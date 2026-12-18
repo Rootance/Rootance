@@ -382,11 +382,24 @@ fn load_pending_erasures(dir: &Path) -> Result<BTreeSet<PendingEraseTarget>, Str
     Ok(repr.targets)
 }
 
+fn sync_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let d = std::fs::File::open(dir)
+            .map_err(|e| format!("beacon vault dir open for fsync: {e}"))?;
+        d.sync_all()
+            .map_err(|e| format!("beacon vault dir fsync: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
 fn save_pending_erasures(dir: &Path, targets: &BTreeSet<PendingEraseTarget>) -> Result<(), String> {
     let path = pending_erase_path(dir);
     if targets.is_empty() {
         return match std::fs::remove_file(&path) {
-            Ok(()) => Ok(()),
+            Ok(()) => sync_dir(dir),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(format!("BEACON_PENDING_ERASURE_CLEAR_FAILED: {e}")),
         };
@@ -417,6 +430,7 @@ fn save_pending_erasures(dir: &Path, targets: &BTreeSet<PendingEraseTarget>) -> 
         .map_err(|e| format!("BEACON_PENDING_ERASURE_WRITE_FAILED: {e}"))?;
     std::fs::rename(&tmp, &path)
         .map_err(|e| format!("BEACON_PENDING_ERASURE_RENAME_FAILED: {e}"))?;
+    sync_dir(dir)?;
     Ok(())
 }
 
@@ -545,6 +559,9 @@ fn write_encrypted_0600(
         .and_then(|_| f.sync_all())
         .map_err(|e| format!("beacon vault write: {e}"))?;
     std::fs::rename(&tmp, final_path).map_err(|e| format!("beacon vault rename: {e}"))?;
+    // `P2-4`: Persist the directory entry on Unix filesystems before returning so power loss
+    // cannot revert a signed batch header (`signed = true`) back to the unsigned version.
+    sync_dir(dir)?;
     Ok(())
 }
 
@@ -592,24 +609,48 @@ fn store_vault(
 
     let new_share_root = vault.share_root();
     let mut preserve_signed = false;
-    if vault_path(dir, vault.batch_id).is_file() {
-        if let Ok(LoadedBatchHeader::Sharded(existing)) =
-            load_batch_header(chain_id, dir, data, vault.batch_id)
-        {
-            let same_transcript = *existing.share_root == new_share_root
-                && existing.verified_batch_pk_root.map(|x| *x)
-                    == verified_meta.map(|(pk_root, _, _)| pk_root)
-                && existing.verified_transcript_root.map(|x| *x)
-                    == verified_meta.map(|(_, tr_root, _)| tr_root)
-                && existing.verified_params_digest.map(|x| *x)
-                    == verified_meta.map(|(_, _, p_dig)| p_dig);
-            if existing.signed && !same_transcript {
-                return Err(format!(
-                    "refusing to overwrite already-signed beacon batch {} with conflicting transcript",
+    match std::fs::metadata(vault_path(dir, vault.batch_id)) {
+        Ok(_) => {
+            // `P2-4`: Never swallow read/decryption errors on an existing batch header — a corrupt
+            // or unreadable `batch-{id}.vault` could already be signed and MUST NOT be overwritten.
+            match load_batch_header(chain_id, dir, data, vault.batch_id).map_err(|e| {
+                format!(
+                    "refusing to overwrite unreadable beacon batch {}: {e}",
                     vault.batch_id
-                ));
+                )
+            })? {
+                LoadedBatchHeader::Sharded(existing) => {
+                    let same_transcript = *existing.share_root == new_share_root
+                        && existing.verified_batch_pk_root.map(|x| *x)
+                            == verified_meta.map(|(pk_root, _, _)| pk_root)
+                        && existing.verified_transcript_root.map(|x| *x)
+                            == verified_meta.map(|(_, tr_root, _)| tr_root)
+                        && existing.verified_params_digest.map(|x| *x)
+                            == verified_meta.map(|(_, _, p_dig)| p_dig);
+                    if existing.signed && !same_transcript {
+                        return Err(format!(
+                            "refusing to overwrite already-signed beacon batch {} with conflicting transcript",
+                            vault.batch_id
+                        ));
+                    }
+                    preserve_signed = existing.signed && same_transcript;
+                }
+                LoadedBatchHeader::Legacy(existing) => {
+                    if existing.share_root() != new_share_root {
+                        return Err(format!(
+                            "refusing to overwrite legacy beacon batch {} with conflicting transcript",
+                            vault.batch_id
+                        ));
+                    }
+                }
             }
-            preserve_signed = existing.signed && same_transcript;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "refusing to overwrite unreadable beacon batch {}: {e}",
+                vault.batch_id
+            ));
         }
     }
 
@@ -1404,6 +1445,28 @@ mod tests {
         );
         assert!(vault_path(&dir, 3).is_file());
         assert!(vault_path(&dir, 4).is_file());
+
+        // 4b. `P2-4`: A corrupt/unreadable existing vault header MUST fail closed instead of being
+        //     silently skipped and overwritten!
+        let saved_v4 = std::fs::read(vault_path(&dir, 4)).unwrap();
+        std::fs::write(vault_path(&dir, 4), b"corrupted-batch-header").unwrap();
+        let corrupt_err = accept_verified(
+            chain_id,
+            &m1,
+            &dir,
+            &p4,
+            &s4_m1,
+            &o4,
+            &sigs4,
+            &verified_auth_pks,
+            Some(3),
+        )
+        .unwrap_err();
+        assert!(
+            corrupt_err.contains("refusing to overwrite unreadable beacon batch 4"),
+            "expected fail-closed overwrite refusal on corrupt header, got: {corrupt_err}"
+        );
+        std::fs::write(vault_path(&dir, 4), saved_v4).unwrap();
 
         // 5. Rotating epoch `kem_dk` cryptographically erases leftover vault files.
         m1.kem_dk[0] ^= 0xFF;

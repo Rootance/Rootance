@@ -1481,12 +1481,12 @@ impl WorkerNetwork {
         &self,
         v: &mut IsolatedSignerVault<E>,
         pass: &[u8],
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let Some(local) = v.data.offline.as_ref() else {
-            return Ok(());
+            return Ok(false);
         };
         let Some((_, _, _, scope)) = v.verified_checkpoint()? else {
-            return Ok(());
+            return Ok(false);
         };
         if local.chain != self.genesis.chain_id {
             return Err("foreign chain".into());
@@ -1500,7 +1500,7 @@ impl WorkerNetwork {
             return Err("missing committee".into());
         };
         if state.epoch <= v.data.epoch {
-            return Ok(());
+            return Ok(false);
         }
         let DecodedStateEntry::Global(g) = head.lookup(&proofs, global_state_key())? else {
             return Err("missing global".into());
@@ -1527,7 +1527,8 @@ impl WorkerNetwork {
         };
         v.checkpoint(h, d, used, scope).await?;
         v.erase_superseded(pass).await?;
-        v.unlink_dispute_inputs(&preserved).await
+        v.unlink_dispute_inputs(&preserved).await?;
+        Ok(true)
     }
     /// Resolve a staged rotation at worker startup. A failed test keeps
     /// the prior epoch usable; activation retires the encrypted backup.
@@ -1537,7 +1538,7 @@ impl WorkerNetwork {
         pass: &[u8],
     ) -> Result<(), String> {
         let Some(rotation) = v.pending_rotation()? else {
-            return self.retire_superseded(v, pass).await;
+            return self.retire_superseded(v, pass).await.map(|_| ());
         };
         let next = v.staged.as_ref().ok_or("no staged key")?;
         let node = next.node_id;
@@ -1768,14 +1769,14 @@ impl WorkerNetwork {
             reg.active &= a.is_l2_signer && a.locked_bond_uqtn >= MIN_L2_SIGNER_BOND_UQTN;
             regs.insert(*account, reg);
         }
-        let (key_id, binding) = match job {
+        let (key_id, binding, check_next_slot) = match job {
             Job::ApproveTest { grant } => {
                 let t = &grant.target;
                 if t != &TestTarget::next(chain, usage, &current, &regs, height)? {
                     return Err("wrong self-test grant".into());
                 }
                 grant.verify_inputs(master)?;
-                (t.key_id, proposed)
+                (t.key_id, proposed, None)
             }
             Job::ApproveDerivation { signers, .. } => {
                 let e = call
@@ -1801,15 +1802,7 @@ impl WorkerNetwork {
                 {
                     return Err("derivation not authorized".into());
                 }
-                // `V04`: Verify local perturbation slot availability BEFORE voting for `AuthorizeVetKdAttempt`!
                 let next_slot_id = *usage.vetkd_epoch_used.get(&target.epoch).unwrap_or(&0);
-                let local_rep =
-                    v.load_cached_vetkd_share(target.epoch, master.for_epoch(&target)?.as_ref())?;
-                if !local_rep.has_available_slot(next_slot_id) {
-                    return Err(format!(
-                        "VETKD_PERTURBATION_POOL_EXHAUSTED: local vault missing slot_id={next_slot_id}"
-                    ));
-                }
                 if let Some(t) = test {
                     t.resolve(chain, usage, &current, &regs, height)?;
                 }
@@ -1818,7 +1811,7 @@ impl WorkerNetwork {
                     registrations: &regs,
                 };
                 let a = e.authorization(&roster, &(signers, roster.pair_root()?))?;
-                (e.context.key_id, *a.authorization_id)
+                (e.context.key_id, *a.authorization_id, Some(next_slot_id))
             }
             _ => return Err("unexpected job".into()),
         };
@@ -1837,6 +1830,20 @@ impl WorkerNetwork {
             if let Some(exp) = target.share_commitments.get(&node) {
                 v.accept_staged_master_pool(target.epoch, &key_id, exp)
                     .await?;
+            }
+        }
+        // `V04` & `P2-2`: Verify local perturbation slot availability AFTER promoting any
+        // L1-finalized staged replenishment so the first order using a newly replenished slot
+        // sees the promoted `HEADER` / `SLOT_INDEX` immediately!
+        if let Some(next_slot_id) = check_next_slot {
+            let local_rep =
+                v.load_cached_vetkd_share(target.epoch, master.for_epoch(&target)?.as_ref())?;
+            if !local_rep.has_available_slot(next_slot_id)
+                || (v.imported_mode() && !v.has_scoped_slot(target.epoch, next_slot_id, &key_id))
+            {
+                return Err(format!(
+                    "VETKD_PERTURBATION_POOL_EXHAUSTED: local vault missing slot_id={next_slot_id}"
+                ));
             }
         }
         v.checkpoint_accounting(height, digest, usage, scope)
@@ -2545,7 +2552,7 @@ impl WorkerNetwork {
             }
             Job::BeaconDeal { params, recipients } => {
                 self.beacon_member(v)?;
-                let (head, verified_recipients, _) =
+                let (_initial_head, verified_recipients, verified_auth_pks) =
                     self.confirm_beacon_committee_and_batch(v, &params, None, false)?;
                 if !recipients.is_empty() && recipients != verified_recipients {
                     return Err("unauthenticated beacon recipient keys".into());
@@ -2557,7 +2564,16 @@ impl WorkerNetwork {
                         &params,
                         &verified_recipients,
                     )?;
-                head.still_fresh()?;
+                // `P1-2`: Generating `BeaconShortnessAir` STARK chunks across a 64-round batch can
+                // exceed the 8-second head challenge window on low-thread workers. Re-authenticate
+                // a fresh finalized committee/batch head AFTER proving and verify that neither the
+                // epoch/roster nor recipient keys changed before releasing the dealt output.
+                let (fresh_head, fresh_recipients, fresh_auth_pks) =
+                    self.confirm_beacon_committee_and_batch(v, &params, None, false)?;
+                if fresh_recipients != verified_recipients || fresh_auth_pks != verified_auth_pks {
+                    return Err("beacon committee changed during dealing".into());
+                }
+                fresh_head.still_fresh()?;
                 return Ok(Reply::BeaconDealt {
                     pk_contributions,
                     sealed,
@@ -2573,25 +2589,55 @@ impl WorkerNetwork {
                 dealer_signatures,
             } => {
                 let dir = self.beacon_member(v)?;
-                let (head, _, verified_auth_pks) = self.confirm_beacon_committee_and_batch(
+                let (_initial_head, _, verified_auth_pks) = self.confirm_beacon_committee_and_batch(
                     v,
                     &params,
                     active_batch_id,
                     true,
                 )?;
                 live.staged_beacon_accept = None;
-                let (root, tr_root) = crate::signer_beacon::accept_verified(
+                // `P1-2`: Verify all dealer proofs in memory first, then re-confirm a fresh
+                // finalized head BEFORE persisting shares so multi-dealer verification never races
+                // the 8-second freshness window or overwrites an already-activated batch.
+                let mut staged_accept = crate::signer_beacon::StagedBeaconAccept::begin(
                     &chain_id,
-                    &v.data,
-                    dir,
-                    &params,
-                    &sealed,
-                    &dealer_outputs,
-                    &dealer_signatures,
-                    &verified_auth_pks,
+                    v.data.epoch,
+                    params.clone(),
                     active_batch_id,
+                    verified_auth_pks.clone(),
                 )?;
-                head.still_fresh()?;
+                for &dealer in &params.members {
+                    let sealed_share = sealed
+                        .get(&dealer)
+                        .ok_or_else(|| format!("missing dealer {dealer} sealed share"))?;
+                    let (pks, proof) = dealer_outputs
+                        .get(&dealer)
+                        .ok_or_else(|| format!("missing dealer {dealer} verified output"))?;
+                    let sig = dealer_signatures
+                        .get(&dealer)
+                        .ok_or_else(|| format!("missing dealer {dealer} signature"))?;
+                    staged_accept.accept_dealer(
+                        &chain_id,
+                        &v.data,
+                        params.batch_id,
+                        dealer,
+                        sealed_share,
+                        pks.clone(),
+                        proof,
+                        sig,
+                    )?;
+                }
+                let (fresh_head, _, fresh_auth_pks) = self.confirm_beacon_committee_and_batch(
+                    v,
+                    &params,
+                    active_batch_id,
+                    true,
+                )?;
+                if fresh_auth_pks != verified_auth_pks {
+                    return Err("beacon committee changed during acceptance".into());
+                }
+                let (root, tr_root) = staged_accept.finish(&chain_id, &v.data, dir)?;
+                fresh_head.still_fresh()?;
                 return Ok(Reply::BeaconAccepted {
                     share_root: ByteArray::new(root),
                     dealer_transcript_root: ByteArray::new(tr_root),
@@ -2902,8 +2948,10 @@ impl WorkerNetwork {
             Job::Sweep if v.staged.is_none() && (v.data.offline.is_some() || v.imported_mode()) => {
                 self.reconcile_pool(v, pass).await?;
                 let reply = self.run(v, live, Job::Sweep).await?;
-                self.retire_superseded(v, pass).await?;
-                if v.data.offline.is_none() {
+                // `P1-6`: Only clear active `SampleG`/pool sessions when `retire_superseded`
+                // ACTUALLY retired and erased the vault — never on an active `imported_mode()`
+                // multi-master vault (whose `v.data.offline` is always `None`).
+                if self.retire_superseded(v, pass).await? {
                     *live = Session::default();
                 }
                 Ok(reply)

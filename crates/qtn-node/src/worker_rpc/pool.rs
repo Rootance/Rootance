@@ -146,14 +146,39 @@ impl WorkerNetwork {
             }
             let (height, digest) = head.checkpoint();
             let checkpoint_scope = v.verified_checkpoint()?.map(|c| c.3);
+            let active_dir_ids: BTreeSet<[u8; 32]> = match head
+                .lookup_optional(&proofs, vetkd_directory_state_key())?
+            {
+                Some(DecodedStateEntry::VetKdDirectory(dir)) => dir
+                    .entries
+                    .into_iter()
+                    .filter(|e| {
+                        !matches!(
+                            e.status,
+                            qtn_core::pq_vetkd::lifecycle::MasterLifecycleStatus::Retired { .. }
+                        )
+                    })
+                    .map(|e| *e.master_key_id)
+                    .collect(),
+                None => BTreeSet::new(),
+                Some(_) => return Err("invalid vetKD directory proof".into()),
+            };
             head.still_fresh()?;
             for master_id in staged_ids {
                 let Some(info) = v.staged_master_pool_info(v.data.epoch, &master_id)? else {
                     continue;
                 };
+                // `P1-5`: `threshold_proofs` only attaches `VetKdMaster` proofs for masters in the
+                // active directory. If L1 retired (or removed) `master_id`, clear its stale staged
+                // candidate cleanly instead of failing startup with `missing state proof`!
+                if !active_dir_ids.contains(&master_id) {
+                    v.clear_staged_master_pool(v.data.epoch, &master_id).await?;
+                    continue;
+                }
                 let Some(DecodedStateEntry::VetKdMaster(rec)) =
                     head.lookup_optional(&proofs, vetkd_master_state_key(&master_id))?
                 else {
+                    v.clear_staged_master_pool(v.data.epoch, &master_id).await?;
                     continue;
                 };
                 if rec.activated_epoch != v.data.epoch {

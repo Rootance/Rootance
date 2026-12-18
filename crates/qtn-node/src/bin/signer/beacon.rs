@@ -87,6 +87,57 @@ pub(super) struct Scheduler {
     register_after: Option<Instant>,
     pruned_before: Option<u64>,
     settle_after: BTreeMap<u64, Instant>,
+    /// Bounded grace deadline per outgoing `(batch_id, round)` while waiting for a just-submitted
+    /// `SettleEphemeralBeaconRound` to finalize before rotating/erasing outgoing epoch keys (`P1-4`).
+    outgoing_settle_until: Option<((u64, u64), Instant)>,
+}
+
+/// Durable pre-signature checkpoint persisted BEFORE issuing the first `Job::BeaconSign` (`P1-3`),
+/// allowing a restarted driver to resume signature collection for the exact same manifest without
+/// re-dealing a conflicting transcript that already-signed workers would refuse to overwrite.
+#[derive(Clone, Debug, PartialEq, Eq, cbor2::Cbor)]
+struct PendingSignBatch {
+    #[cbor(key = 1)]
+    params: BeaconBatchParams,
+    #[cbor(key = 2)]
+    manifest: qtn_core::beacon_pke::BeaconPkBatchManifest,
+    #[cbor(key = 3)]
+    round_pks: Vec<ByteBuf>,
+}
+
+fn pending_sign_path(dir: &Path, batch_id: u64) -> PathBuf {
+    dir.join(format!("beacon-pending-sign-{batch_id}.cbor"))
+}
+
+fn load_latest_pending_sign(dir: &Path) -> Option<PendingSignBatch> {
+    let id = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            e.file_name()
+                .to_str()?
+                .strip_prefix("beacon-pending-sign-")?
+                .strip_suffix(".cbor")?
+                .parse::<u64>()
+                .ok()
+        })
+        .max()?;
+    cbor2::from_slice(&std::fs::read(pending_sign_path(dir, id)).ok()?).ok()
+}
+
+fn remove_pending_sign(dir: &Path, batch_id: u64) {
+    let _ = std::fs::remove_file(pending_sign_path(dir, batch_id));
+}
+
+fn pending_sign_eligible(
+    pending: &PendingSignBatch,
+    active_id: Option<u64>,
+    next_round: u64,
+    vetkd_epoch: Option<u64>,
+) -> bool {
+    active_id.is_none_or(|id| pending.manifest.batch_id > id)
+        && pending.manifest.end_round > next_round.saturating_add(1)
+        && vetkd_epoch.is_none_or(|ep| pending.manifest.epoch == ep)
 }
 
 fn refusal(id: u32, reply: Reply) -> String {
@@ -144,13 +195,24 @@ fn prune_records(dir: &Path, active: u64) -> Result<(), String> {
     for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
-        let id = name
+        if let Some(id) = name
             .to_str()
             .and_then(|n| n.strip_prefix("beacon-batch-"))
             .and_then(|n| n.strip_suffix(".cbor"))
-            .and_then(|s| s.parse::<u64>().ok());
-        if id.is_some_and(|id| id < active) {
-            std::fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            if id < active {
+                std::fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
+            }
+        } else if let Some(id) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("beacon-pending-sign-"))
+            .and_then(|n| n.strip_suffix(".cbor"))
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            if id <= active {
+                std::fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
+            }
         }
     }
     Ok(())
@@ -189,6 +251,105 @@ impl Scheduler {
             match prune_records(dir, id) {
                 Ok(()) => self.pruned_before = Some(id),
                 Err(e) => eprintln!("[driver] pruning historical beacon records: {e}"),
+            }
+        }
+    }
+
+    /// `P1-4`: Attempts to settle any currently frozen StrongBeacon round BEFORE `ReconcileRotation`
+    /// rotates/erases outgoing epoch keys (never initiates new batch keygen/dealing).
+    ///
+    /// Returns `true` only when an outgoing-epoch frozen round (`active_batch.epoch != vetkd_epoch`)
+    /// has a live settlement submission within a bounded 15-second grace window so `qtn-signer`
+    /// avoids erasing outgoing epoch shares right before the frozen round finalizes.
+    pub(super) fn poll_settle_frozen_before_rotation(
+        &mut self,
+        workers: &mut Workers,
+        upstream: &str,
+        submit_target: &str,
+        submit_path: &str,
+        dir: &Path,
+        chain: &str,
+    ) -> bool {
+        let Ok((200, _, _, body)) = forward_http_once(
+            upstream,
+            "GET",
+            "/rpc/beacon/status",
+            "",
+            &[],
+            Duration::from_secs(5),
+        ) else {
+            return false;
+        };
+        let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+            return false;
+        };
+        if v["chain_id"].as_str() != Some(chain) || v["strong_beacon_enabled"] != true {
+            return false;
+        }
+        let Some(next_round) = v["next_round"].as_u64() else {
+            return false;
+        };
+        let active = &v["active_batch"];
+        let Some(batch_id) = should_attempt_frozen_round_settle(
+            active,
+            next_round,
+            v["next_round_frozen"] == true,
+            v["next_round_seeds"].as_u64().unwrap_or(0),
+        ) else {
+            self.outgoing_settle_until = None;
+            return false;
+        };
+        let outgoing_epoch = active["epoch"].as_u64().is_some_and(|active_ep| {
+            v["vetkd_epoch"]
+                .as_u64()
+                .is_some_and(|cur_ep| active_ep != cur_ep)
+        });
+        let Some(root_hex) = v["frozen_seed_root"].as_str() else {
+            return false;
+        };
+        let mut root = [0u8; 32];
+        if hex::decode_to_slice(root_hex, &mut root).is_err() {
+            return false;
+        }
+        if self.record.is_none() {
+            self.record = latest_record(dir);
+        }
+        let now = Instant::now();
+        let already_in_grace = self
+            .outgoing_settle_until
+            .is_some_and(|(key, until)| key == (batch_id, next_round) && until > now);
+        match self.settle(
+            workers,
+            submit_target,
+            submit_path,
+            dir,
+            chain,
+            batch_id,
+            next_round,
+            root.into(),
+        ) {
+            Ok(()) => {
+                if !outgoing_epoch {
+                    return false;
+                }
+                if !already_in_grace {
+                    let started_new = self
+                        .outgoing_settle_until
+                        .is_none_or(|(key, _)| key != (batch_id, next_round));
+                    if started_new {
+                        self.outgoing_settle_until =
+                            Some(((batch_id, next_round), now + Duration::from_secs(15)));
+                        return true;
+                    }
+                    return false;
+                }
+                true
+            }
+            Err(err) => {
+                eprintln!(
+                    "[driver] pre-rotation beacon round {next_round} settle attempt deferred: {err}"
+                );
+                false
             }
         }
     }
@@ -279,6 +440,21 @@ impl Scheduler {
                         },
                     )?;
                 }
+            }
+        } else if let Some(staged) = load_latest_pending_sign(dir) {
+            // `P1-3`: Resume signature collection for a batch that crashed after workers accepted
+            // shares and before all `Job::BeaconSign` replies were saved into `beacon-batch-*.cbor`.
+            if pending_sign_eligible(&staged, active_id, next_round, vetkd_epoch)
+                && staged.params.members.iter().all(|id| workers.contains_key(id))
+            {
+                if self.keygen_after.is_none_or(|t| t <= Instant::now()) {
+                    self.keygen_after = Some(Instant::now() + Duration::from_secs(15));
+                    let _ = self.identities(workers, &staged.params.members)?;
+                    self.finish_signing_pending(workers, dir, chain, staged)?;
+                    self.register_after = None;
+                }
+            } else {
+                remove_pending_sign(dir, staged.manifest.batch_id);
             }
         } else if (active["end_round"].as_u64().unwrap_or(0)
             <= next_round.saturating_add(LOW_WATER_ROUNDS)
@@ -474,10 +650,32 @@ impl Scheduler {
             roots,
             Some(expected_transcript_root),
         )?;
+        let pending = PendingSignBatch {
+            params,
+            manifest,
+            round_pks: pks.into_iter().map(|pk| pk.pk_packed).collect(),
+        };
+        // `P1-3`: Persist the exact pre-sign `(params, manifest, round_pks)` BEFORE sending any
+        // `Job::BeaconSign` so a crash mid-signing resumes collecting signatures for this manifest
+        // instead of re-dealing a conflicting transcript under the same `batch_id`.
+        let pending_raw = cbor2::to_canonical_vec(&pending).map_err(|e| e.to_string())?;
+        save_driver_command(&pending_sign_path(dir, pending.manifest.batch_id), &pending_raw)?;
+        self.finish_signing_pending(workers, dir, chain, pending)
+    }
+
+    fn finish_signing_pending(
+        &mut self,
+        workers: &mut Workers,
+        dir: &Path,
+        chain: &str,
+        pending: PendingSignBatch,
+    ) -> Result<(), String> {
+        let members = pending.params.members.clone();
+        let batch_id = pending.manifest.batch_id;
         let sign = Job::BeaconSign {
-            params: params.clone(),
+            params: pending.params,
             contributions: BTreeMap::new(),
-            beacon_manifest: manifest.clone(),
+            beacon_manifest: pending.manifest.clone(),
         };
         let mut committee_signatures = BTreeMap::new();
         for (id, reply) in exchange(workers, &members, &sign)? {
@@ -487,16 +685,17 @@ impl Scheduler {
             committee_signatures.insert(id, batch_signature);
         }
         let record = BeaconPkBatchRecord {
-            manifest,
+            manifest: pending.manifest,
             committee_signatures,
-            round_pks: pks.into_iter().map(|pk| pk.pk_packed).collect(),
+            round_pks: pending.round_pks,
         };
         verify_beacon_batch_record(chain, &record, &self.auth_pks)?;
         let raw = cbor2::to_canonical_vec(&record).map_err(|e| e.to_string())?;
-        save_driver_command(&record_path(dir, params.batch_id), &raw)?;
+        save_driver_command(&record_path(dir, batch_id), &raw)?;
+        remove_pending_sign(dir, batch_id);
         eprintln!(
             "[driver] beacon batch {} dealt by {} workers for rounds {}..{}",
-            params.batch_id,
+            batch_id,
             members.len(),
             record.manifest.start_round,
             record.manifest.end_round
@@ -772,5 +971,75 @@ mod tests {
                 .unwrap_or_else(|e| panic!("BeaconSign overflowed MAX_JOB for {t}-of-{n}: {e}"));
             assert!(buf.len() - 4 <= MAX_JOB);
         }
+    }
+
+    #[test]
+    fn pending_sign_batch_persists_resumes_eligibility_and_prunes_once_active() {
+        let dir = std::env::temp_dir().join(format!(
+            "qtn-beacon-pending-sign-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mk_pending = |batch_id: u64, epoch: u64, start_round: u64, count: u64| {
+            let params = BeaconBatchParams {
+                batch_id,
+                epoch,
+                start_round,
+                count,
+                threshold: 2,
+                members: vec![1, 2, 3],
+            };
+            let manifest = beacon_batch_manifest_with_transcript(
+                &params,
+                [batch_id as u8; 32],
+                BTreeMap::from([
+                    (1, ByteArray::new([0x11; 32])),
+                    (2, ByteArray::new([0x22; 32])),
+                    (3, ByteArray::new([0x33; 32])),
+                ]),
+                Some([0xAA; 32]),
+            )
+            .unwrap();
+            PendingSignBatch {
+                params,
+                manifest,
+                round_pks: vec![ByteBuf::from(vec![0x55; 32]); count as usize],
+            }
+        };
+
+        let p2 = mk_pending(2, 1, 20, 64);
+        let p3 = mk_pending(3, 1, 80, 64);
+        save_driver_command(
+            &pending_sign_path(&dir, 2),
+            &cbor2::to_canonical_vec(&p2).unwrap(),
+        )
+        .unwrap();
+        save_driver_command(
+            &pending_sign_path(&dir, 3),
+            &cbor2::to_canonical_vec(&p3).unwrap(),
+        )
+        .unwrap();
+
+        // `load_latest_pending_sign` picks the highest pending-sign batch ID (`3`).
+        let loaded = load_latest_pending_sign(&dir).unwrap();
+        assert_eq!(loaded, p3);
+
+        // Eligibility checks active batch ID, remaining round window, and committee epoch (`P1-3`).
+        assert!(pending_sign_eligible(&loaded, Some(2), 80, Some(1)));
+        assert!(!pending_sign_eligible(&loaded, Some(3), 80, Some(1)));
+        assert!(!pending_sign_eligible(&loaded, Some(2), 143, Some(1)));
+        assert!(!pending_sign_eligible(&loaded, Some(2), 80, Some(2)));
+
+        // `prune_records` deletes `beacon-pending-sign-{id}` for `id <= active` and retains newer.
+        prune_records(&dir, 2).unwrap();
+        assert!(!pending_sign_path(&dir, 2).exists());
+        assert!(pending_sign_path(&dir, 3).exists());
+
+        remove_pending_sign(&dir, 3);
+        assert!(load_latest_pending_sign(&dir).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -815,6 +815,17 @@ mod tests {
         let t1 = std::time::Instant::now();
         verify_beacon_shortness_chunk(&stmt, &proof).unwrap();
         let verify_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        // `P2-6`: Pin the exact decoded Plonky3 `quotient_chunks` count (`8` for degree-3 AIR
+        // under `HidingFriPcs` `is_zk = 1`: `1 << (log2_ceil(3 + 1 - 1) + 1) = 8`) to keep
+        // `scripts/verify_lattice_security.py` locked to the actual proof layout.
+        let decoded_env = ZkStarkProofV3::open_and_check(
+            AIR_ID_BEACON_SHORTNESS,
+            &stmt.public_values().unwrap(),
+            &proof,
+        )
+        .unwrap();
+        let decoded_stark: QtnStarkProof = strict_postcard(&decoded_env.fri_proof_bytes).unwrap();
+        assert_eq!(decoded_stark.opened_values.quotient_chunks.len(), 8);
         eprintln!(
             "BeaconShortnessAir (4096x{BEACON_AIR_TRACE_WIDTH}): prove={prove_ms:.1} ms, verify={verify_ms:.2} ms, bytes={}",
             proof.len()

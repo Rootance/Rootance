@@ -299,6 +299,10 @@ fn pair_seed_only_opens_one_session() {
     let proof = s.prove(&k).unwrap();
     eprintln!("PairSeedDeriveAir (KoalaBear V3) bytes={}", proof.len());
     s.verify(&proof).unwrap();
+    let env = ZkStarkProofV3::open_and_check(AIR_ID_PAIR_SEED_DERIVE, &s.inputs().unwrap(), &proof)
+        .unwrap();
+    let decoded: QtnStarkProof = strict_postcard(&env.fri_proof_bytes).unwrap();
+    assert_eq!(decoded.opened_values.quotient_chunks.len(), 8);
     s.session_context[29] ^= 1;
     assert!(s.verify(&proof).is_err());
     assert!(s.prove(&k).is_err());

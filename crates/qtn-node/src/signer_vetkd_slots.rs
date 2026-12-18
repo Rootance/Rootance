@@ -229,7 +229,14 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             return Ok(());
         }
         if self.imported_mode() {
-            return self.expire_imported_slots(h, observed).await;
+            self.expire_imported_slots(h, observed).await?;
+            // `P2-1`: A retired legacy `K_0` vault has `vetkd_mp12_payload == None` (so
+            // `imported_mode()` is true), yet still carries legacy `VETKD_DERIVED_BINDING_PREFIX`
+            // bindings and archived `DISPUTE_PROOF` blobs in `vault_meta`; fall through whenever
+            // any legacy binding/watermark remains so expired `K_0` proofs are reclaimed cleanly.
+            if !self.has_legacy_vetkd_bindings() {
+                return Ok(());
+            }
         }
         let meta = self.vault_meta.as_ref().ok_or("missing vault")?;
         let mut expired = BTreeSet::new();

@@ -173,10 +173,10 @@ bc69dd27e8621e04dd3d7ed2799d6904964afb8fc949dce27dc2874e04a73133  docs/research/
 77ac3c72574d65092a1320b963e1513904ece069844fdd06bb4d7c3981b9434d  docs/research/pq-vetkd/benchmark.py
 a0ab0e73330bb1a8e47fadb791b4857ba2fdc0c85619ec21ac77a69d638b3a86  crates/qtn-core/src/pq_vetkd/measurements.rs
 80c61c1cc66f3f1e5520553952a4bbfcdac68282f9f0e3836c74c244a9936228  crates/qtn-core/src/mp12_mpc.rs
-57a58b72eb883b979f755b88e6004b8cadcd8615e45c6d21612ce6caddcbcea8  crates/qtn-node/src/signer_vetkd_masters.rs
-c3b0896d6c07da07ab241c9a599664cfa437e92bf7bd13c98d3d2ba51d577aeb  docs/research/pq-vetkd/paper.zh-CN.md
+4b2b8818a92e885456e6b1b9f27bd94262fab5574c6159b05b1e2cf23382d662  crates/qtn-node/src/signer_vetkd_masters.rs
+cde063e45d86cbb3789bc6a6bbc4bdac0fafa0f63b81d9721a8e020649990910  docs/research/pq-vetkd/paper.zh-CN.md
 ee4a6cfbe90e3e7e2fe3db7262b6611e2708a0c65a289843be09749ac1ec0a67  docs/research/pq-vetkd/render.py
-6ea3c37d8b8380188d6f9f4ce33ea6bf2b4a94dcc47e620a249d540256c9bea2  docs/research/pq-vetkd/paper.zh-CN.pdf
+4a0979906c7ad1480e05cab487d1c51dc9ff36fc575b91b73cd66aebaafbe190  docs/research/pq-vetkd/paper.zh-CN.pdf
 
 Regression acceptance for the repairs
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run -p qtn-core -p qtn-node -p qtn-cli -p qtn-mpc --lib --bin qtn-cli --bin qtn-signer --test bft_clock_and_beacon --test-threads=1 --no-fail-fast --success-output=final -E 'binary(qtn-cli) | test(/registered_master_signed|multi_master|ephemeral|key_scoped_timelock|beacon_pke::tests|threshold::budget|pq_vetkd::envelope|pq_vetkd::lifecycle|vetkd_directory|scoped_extraction|fold_basis_matches|active_checks_reject|prepared_three_of_five|pinned_plan_three_of_five|cached_epoch_factor_refills|scoped_vault|signer_vault::|signer_beacon::|beacon::tests|beacon_op|stateless_gateway_proxies|fresh_reports_require|pruned_beacon_seeds_replay|permanent_timelock_replays|test_block_replay_reproduces_every_state_root|test_wave4_vetkd_identity_scopes_and_block_replay|simplex_threshold_authorization_is_persistent|offline_ibe_10k|nine_of_thirteen_vetkd_contributions/)'

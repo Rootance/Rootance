@@ -1054,7 +1054,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .get(&(epoch, *master))
             .cloned()
             .unwrap_or_default();
-        let mut staged_index_map = live_index_map.clone();
+        // `P2-5`: Stage ONLY newly generated slots (`start..new_cap`) in `STAGED_MASTER_INDEX` so
+        // pending candidates never pin historical chunks whose live slots expire before L1 finality.
+        let mut staged_index_map = BTreeMap::<u64, SlotBlobLoc>::new();
 
         // 1. Verify every retained historical slot (`< start` or selftest) in
         //    `updated_share.public_anchor` matches `existing_share` and opens cleanly from stored
@@ -1188,6 +1190,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
 
         let next_chunk_base = live_chunks
             .iter()
+            .chain(obsolete_staged_chunks.iter())
             .copied()
             .max()
             .map_or(0, |c| c.saturating_add(1));
@@ -1367,6 +1370,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         if !self.imported_mode() || epoch != self.data.epoch {
             return Ok(false);
         }
+        let Some(info) = self.staged_master_pool_info(epoch, master)? else {
+            return Ok(false);
+        };
         let header_key = address(HEADER, epoch, 0, master);
         if self
             .scoped_store()?
@@ -1374,12 +1380,14 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .and_then(|r| r.get(..32))
             == Some(expected_new_anchor.as_slice())
         {
-            self.clear_staged_master_pool(epoch, master).await?;
+            // `P1-1`: Only remove a residual staged record when L1 ALREADY finalized `info.new_anchor`
+            // and live `HEADER` already matches it. When L1 still holds `info.old_anchor`, keep the
+            // pending staged candidate intact so in-flight replenishment proposals survive restarts!
+            if info.new_anchor == *expected_new_anchor {
+                self.clear_staged_master_pool(epoch, master).await?;
+            }
             return Ok(false);
         }
-        let Some(info) = self.staged_master_pool_info(epoch, master)? else {
-            return Ok(false);
-        };
         if info.new_anchor != *expected_new_anchor {
             return Ok(false);
         }
@@ -1410,23 +1418,21 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             (old_anchor_arr, old_raw, sealed_new_header, staged_index)
         };
 
-        let current_live_index = self
+        let mut merged_index = self
             .scoped_cache
             .slot_index
             .get(&(epoch, *master))
             .cloned()
             .unwrap_or_default();
-        let mut merged_index = BTreeMap::new();
         let mut dropped_staged_chunks = BTreeSet::<u32>::new();
         for (&slot, &loc) in &staged_index {
-            if slot < info.start || slot == VETKD_RESHARE_SELFTEST_SLOT_ID {
-                if let Some(&live_loc) = current_live_index.get(&slot) {
-                    merged_index.insert(slot, live_loc);
-                } else {
-                    dropped_staged_chunks.insert(loc.chunk_id);
-                }
-            } else if slot < info.new_cap {
+            if slot >= info.start
+                && slot < info.new_cap
+                && slot != VETKD_RESHARE_SELFTEST_SLOT_ID
+            {
                 merged_index.insert(slot, loc);
+            } else {
+                dropped_staged_chunks.insert(loc.chunk_id);
             }
         }
         for loc in merged_index.values() {
@@ -2254,35 +2260,48 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 }
             }
         }
+        let mut cleanup_sync_err: Option<String> = None;
         if !old_meta_keys.is_empty() {
             if let Some(store) = self.vetkd_slots.as_mut() {
                 for k in &old_meta_keys {
                     store.remove(k);
                 }
-                let _ = self.sync_scoped().await;
+                if let Err(e) = self.sync_scoped().await {
+                    cleanup_sync_err = Some(format!("vetkd_slots sync: {e}"));
+                }
             }
         }
-        if let Ok(rt_store) = self.scoped_runtime_store() {
-            let old_rt_obs: Vec<SlotKey> = rt_store
-                .keys()
-                .filter(|k| {
-                    let raw: &[u8] = k.as_ref();
-                    raw[0] == OBSERVED
-                        && u64::from_be_bytes(raw[1..9].try_into().unwrap()) < new_epoch
-                })
-                .cloned()
-                .collect();
-            if !old_rt_obs.is_empty() {
-                if let Some(rt) = self.scoped_runtime_meta.as_mut() {
-                    for k in &old_rt_obs {
-                        rt.remove(k);
+        if cleanup_sync_err.is_none() {
+            if let Ok(rt_store) = self.scoped_runtime_store() {
+                let old_rt_obs: Vec<SlotKey> = rt_store
+                    .keys()
+                    .filter(|k| {
+                        let raw: &[u8] = k.as_ref();
+                        raw[0] == OBSERVED
+                            && u64::from_be_bytes(raw[1..9].try_into().unwrap()) < new_epoch
+                    })
+                    .cloned()
+                    .collect();
+                if !old_rt_obs.is_empty() {
+                    if let Some(rt) = self.scoped_runtime_meta.as_mut() {
+                        for k in &old_rt_obs {
+                            rt.remove(k);
+                        }
+                        if let Err(e) = self.sync_scoped_runtime().await {
+                            cleanup_sync_err = Some(format!("scoped_runtime_meta sync: {e}"));
+                        }
                     }
-                    let _ = self.sync_scoped_runtime().await;
                 }
             }
         }
         for (epoch, master, chunk_id) in old_chunks {
             self.remove_slot_chunk_blob(epoch, chunk_id, &master).await;
+        }
+        if let Some(err) = cleanup_sync_err {
+            // `P2-3`: Never return `Ok(())` while `self.poisoned == true` after a failed
+            // post-commit Metadata sync — surface an explicit reopen-required error so the
+            // caller reopens the committed vault cleanly!
+            return Err(format!("ROTATION_COMMITTED_VAULT_REOPEN_REQUIRED: {err}"));
         }
         Ok(())
     }
@@ -2963,6 +2982,13 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.read_dispute_blob(DISPUTE_PROOF, f).await.is_ok()
     }
 
+    pub(crate) fn has_legacy_vetkd_bindings(&self) -> bool {
+        self.vault_meta.as_ref().is_some_and(|meta| {
+            meta.keys()
+                .any(|k| k.prefix() == VETKD_DERIVED_BINDING_PREFIX || k.prefix() == 121)
+        })
+    }
+
     pub(crate) async fn checkpoint_accounting(
         &mut self,
         h: u64,
@@ -2987,8 +3013,21 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                     usage.master.master_key_id,
                 )
                 .await
-            } else {
+            } else if self.first_imported_master_id().is_some() {
                 self.checkpoint_inner(h, digest, 0, scope, None, None).await
+            } else {
+                // `P2-1`: A retired legacy `K_0` vault (`erase_superseded` cleared `vetkd_mp12_payload`
+                // while retaining its `U64(0, 2)` monotonic `used` watermark and/or legacy
+                // `VETKD_DERIVED_BINDING_PREFIX` records) must keep advancing with `usage.master.used`
+                // so expired `DISPUTE_PROOF` records can be reclaimed without triggering rollback errors.
+                let prior_used = self.verified_checkpoint()?.map_or(0, |c| c.2);
+                let keep_used = if prior_used > 0 || self.has_legacy_vetkd_bindings() {
+                    usage.master.used
+                } else {
+                    0
+                };
+                self.checkpoint_inner(h, digest, keep_used, scope, None, None)
+                    .await
             }
         } else {
             self.checkpoint(h, digest, usage.master.used, scope).await?;
@@ -4408,6 +4447,18 @@ mod tests {
             v.local_identity("staged-chain", Id::new(k1), &make_state(new_anchor), &member)
                 .unwrap();
 
+            // `P1-1`: Observing `old_anchor` still on L1 after restart MUST NOT delete the pending
+            // staged candidate (retrying replenishment or serving orders before finality calls this).
+            assert!(!v
+                .accept_staged_master_pool(1, &k1, &old_anchor)
+                .await
+                .unwrap());
+            assert_eq!(
+                v.staged_master_pool_info(1, &k1).unwrap().unwrap().new_anchor,
+                new_anchor
+            );
+            assert_eq!(v.imported_commitment(&k1).unwrap(), old_anchor);
+
             // 4. Promote staged pool after L1 finalization (`P1-3`), then verify that a
             //    pre-replenishment order on `slot 1` that has NOT yet started `SampleG` (`P1-2`)
             //    STILL passes `local_identity` under `old_anchor` AND opens its `PRIOR_HEADER` slot!
@@ -4598,6 +4649,9 @@ mod tests {
             .await
             .unwrap();
             v.record_frame_binding(&frame, &binding).await.unwrap();
+            // Record pre-exit `K_0` accounting watermark (`used = 1`) so post-exit advancement to
+            // height `121` exercises the `P2-1` retired-`K_0` monotonic counter & cleanup path.
+            v.checkpoint(10, [10; 32], 1, [0x77; 32]).await.unwrap();
 
             // Exact `K_0` committee-exit sequence (`worker_rpc.rs:1512`, `P1-5`):
             // archive STARK proof -> `erase_superseded` (keeping `epoch = 1`, clearing payload) -> unlink input.
@@ -4641,6 +4695,198 @@ mod tests {
                 session.aggregate(&contributions, &keys, &anchors).unwrap(),
                 expected_agg
             );
+
+            // `P2-1`: Once finalized height passes `retain_through` (`120 -> 121`), advancing via
+            // `checkpoint_accounting` MUST NOT fail with `"rollback or foreign vault"` and MUST
+            // reclaim the expired legacy `K_0` binding and archived `DISPUTE_PROOF` blob!
+            let acc = qtn_core::threshold::Accounting {
+                master: qtn_core::threshold::MasterUsage {
+                    master_key_id: k0.into(),
+                    used: 1,
+                    limit: qtn_core::threshold::MASTER_LIMIT,
+                    retired: true,
+                },
+                spent_bundles: BTreeMap::new(),
+                retired_masters: BTreeMap::new(),
+                rotation_seq: BTreeMap::new(),
+                signed_genesis: true,
+                crls: BTreeMap::new(),
+                ceremonies: BTreeMap::new(),
+                vetkd_epoch_used: BTreeMap::from([(1, 1)]),
+                vetkd_epoch_capacity: BTreeMap::new(),
+                vetkd_policy: None,
+            };
+            v.checkpoint_accounting(121, [121; 32], &acc, [0x77; 32])
+                .await
+                .unwrap();
+            assert_eq!(v.frame_binding(&frame).unwrap(), None);
+            assert!(v.read_dispute_blob(DISPUTE_PROOF, &frame).await.is_err());
+            assert!(!v.has_legacy_vetkd_bindings());
+            // Subsequent height advancement after all legacy bindings are gone stays monotonic.
+            v.checkpoint_accounting(122, [122; 32], &acc, [0x77; 32])
+                .await
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn staged_master_index_does_not_pin_expired_historical_chunks() {
+        let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(617);
+        let books = setup_pairwise_prf_network(3, &mut rng);
+        let data = SignerVaultData::generate_fresh_vetkd(
+            1,
+            1,
+            Zeroizing::new(vec![]),
+            books[&1].peer_seeds.clone(),
+        );
+        let rho = [0x67; 32];
+        let (mpk, mut committee) =
+            run_pq_vetkd_dkg_with_rho(1, 2, &[1, 2, 3], 2, &books, rho, &mut rng).unwrap();
+        let k1 = mpk.master_key_id().unwrap();
+        let rep1 = committee[&1].clone();
+        let old_anchor = rep1.public_anchor.anchor_commitment(1, 1).unwrap();
+
+        deterministic::Runner::seeded(618).start(|ctx| async move {
+            let mut v = IsolatedSignerVault::create_with_rounds(
+                ctx.child("p2_5_writer"),
+                "staged_no_pin",
+                data,
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            v.import_vetkd_master(&k1, &rho, &old_anchor, &rep1)
+                .await
+                .unwrap();
+            assert_eq!(
+                v.storage_ctx.scan(&v.slot_blob_partition).await.unwrap().len(),
+                1,
+                "initial 2 slots live in chunk 0"
+            );
+
+            // Stage slots `2, 3` in chunk 1 while slots `0, 1` remain live in chunk 0.
+            let added = qtn_core::pq_vetkd::replenish_vetkd_perturbation_pool_dev(
+                &mut committee,
+                2,
+                &mut rng,
+            )
+            .unwrap();
+            assert_eq!(added, vec![2, 3]);
+            let mut candidate = (*v.load_cached_vetkd_share(1, &mpk).unwrap()).clone();
+            v.restore_imported_public_slots(1, &k1, &mut candidate)
+                .await
+                .unwrap();
+            for sid in [2u64, 3] {
+                candidate
+                    .public_anchor
+                    .perturb_commitments
+                    .insert(sid, committee[&1].public_anchor.perturb_commitments[&sid]);
+                candidate
+                    .public_anchor
+                    .pool_v_off_packed
+                    .insert(sid, committee[&1].public_anchor.pool_v_off_packed[&sid].clone());
+                candidate
+                    .perturbation_pool
+                    .insert(sid, committee[&1].perturbation_pool[&sid].clone());
+            }
+            let new_anchor = candidate.public_anchor.anchor_commitment(1, 1).unwrap();
+            v.stage_imported_master_slots(&k1, &rho, 2, 4, &new_anchor, [0x71; 32], &candidate)
+                .await
+                .unwrap();
+            assert_eq!(
+                v.storage_ctx.scan(&v.slot_blob_partition).await.unwrap().len(),
+                2,
+                "live chunk 0 + staged chunk 1"
+            );
+
+            // Consume and expire ALL historical slots (`0, 1`) in chunk 0 while the staged
+            // candidate is still pending (`P2-5`): chunk 0 MUST be reclaimed immediately!
+            let loaded = v.load_cached_vetkd_share(1, &mpk).unwrap();
+            for sid in [0u64, 1] {
+                let f = ConsumedNonceFrame {
+                    kind: NonceTombstoneKind::VetKdSession,
+                    key_slot: ThresholdKeySlot::VetKd,
+                    epoch: 1,
+                    primary_id: sid + 1,
+                    sub_slot: (sid + 1) as u32,
+                    bitmap: sid as u32,
+                    key_id: k1,
+                    request_digest: [0x80 + sid as u8; 32],
+                    binding_digest: [0x90 + sid as u8; 32],
+                };
+                v.record_authorized(f).await.unwrap();
+                v.open_reserved_slot(&loaded, &f).await.unwrap();
+                v.record_frame_binding(
+                    &f,
+                    &VetKdDerivedBinding {
+                        decision: f.binding_digest.into(),
+                        epoch: 1,
+                        session_id: sid + 1,
+                        slot_id: sid,
+                        delta_z_digest: [0xA0; 32].into(),
+                        transcript_digest: [0xA1; 32].into(),
+                        output_digest: [0xA2; 32].into(),
+                        retain_through: 20,
+                        path: None,
+                        public_tpk_verified: true,
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            v.checkpoint_master(21, [21; 32], 2, 2, [0x55; 32], k1.into())
+                .await
+                .unwrap();
+            assert!(!v.has_scoped_slot(1, 0, &k1));
+            assert!(!v.has_scoped_slot(1, 1, &k1));
+            assert_eq!(
+                v.storage_ctx.scan(&v.slot_blob_partition).await.unwrap().len(),
+                1,
+                "P2-5: pending STAGED_MASTER_INDEX must NOT pin expired historical chunk 0"
+            );
+
+            // Reopen from disk while still pending, then promote `new_anchor`: only staged chunk 1
+            // survives and slots `2, 3` open cleanly.
+            drop(v);
+            let mut v = IsolatedSignerVault::open_with_rounds(
+                ctx.child("p2_5_reopen"),
+                "staged_no_pin",
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                v.storage_ctx.scan(&v.slot_blob_partition).await.unwrap().len(),
+                1
+            );
+            assert!(v.accept_staged_master_pool(1, &k1, &new_anchor).await.unwrap());
+            assert!(!v.has_scoped_slot(1, 0, &k1));
+            assert!(!v.has_scoped_slot(1, 1, &k1));
+            assert!(v.has_scoped_slot(1, 2, &k1));
+            assert!(v.has_scoped_slot(1, 3, &k1));
+            let promoted = v
+                .load_cached_vetkd_share_for_anchor(1, &mpk, Some(&new_anchor))
+                .unwrap();
+            let f2 = ConsumedNonceFrame {
+                kind: NonceTombstoneKind::VetKdSession,
+                key_slot: ThresholdKeySlot::VetKd,
+                epoch: 1,
+                primary_id: 3,
+                sub_slot: 3,
+                bitmap: 2,
+                key_id: k1,
+                request_digest: [0xB1; 32],
+                binding_digest: [0xB2; 32],
+            };
+            v.record_authorized(f2).await.unwrap();
+            v.open_reserved_slot(&promoted, &f2).await.unwrap();
+            promoted
+                .open_anchor_slot(2)
+                .unwrap()
+                .verify_against_commitment(1, 1, &new_anchor, 2)
+                .unwrap();
         });
     }
 }

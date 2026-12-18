@@ -749,8 +749,10 @@ def verify_protocol_21() -> bool:
         ("SignAndShareAir (B=16, Q=58)", 65536, mldsa_columns, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 516.0 / (Q_MLDSA**6 - 1), 128.0),
         ("NonceBindAir", 4096, mldsa_columns, 4, (8, 4), "zk", 1, (mldsa_frac_cols * 3 + 1), 33, 280.0 / (Q_MLDSA**6 - 1), 75.5),
         ("DkgBindAir (ML-DSA-65)", 2048, mldsa_columns, 4, (8, 4), "zk", 1, (mldsa_frac_cols * 3 + 1), 33, 263.0 / (Q_MLDSA**6 - 1), 75.5),
-        ("PairSeedDeriveAir", 128, 220, 3, (4,), "zk", 1, 0, 0, 0.0, 75.5),
-        ("BeaconShortnessAir (Q=58)", 4096, 613, 3, (2,), "johnson", 1, 0, 0, (2.0**-140) + (21504.0 / KOALABEAR_P) ** 9, 128.0),
+        # `p3-uni-stark` with `HidingFriPcs` (`is_zk = 1`) and `max_constraint_degree = 3`
+        # emits `1 << (log2_ceil(3 + 1 - 1) + 1) = 8` quotient chunks (verified in Rust unit tests).
+        ("PairSeedDeriveAir", 128, 220, 3, (8,), "zk", 1, 0, 0, 0.0, 75.5),
+        ("BeaconShortnessAir (Q=58)", 4096, 613, 3, (8,), "johnson", 1, 0, 0, (2.0**-140) + (21504.0 / KOALABEAR_P) ** 9, 128.0),
         ("FinalityAggregateAir (43/64)", 16384, 223, 4, (4,), "pub", 1, 0, 0, (127.0 / KOALABEAR_P) ** 6, 128.0),
     )
 

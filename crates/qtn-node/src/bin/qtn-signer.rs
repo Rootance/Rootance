@@ -1035,6 +1035,7 @@ fn exchange(workers: &mut Workers, ids: &[u32], job: &Job) -> Result<Vec<(u32, R
                     ..
                 } => 12,
                 Job::Signing { .. } | Job::Prepare { .. } => 35,
+                Job::BeaconDeal { .. } | Job::BeaconAccept { .. } => 90,
                 _ => 30,
             });
         for &id in group {
@@ -2096,7 +2097,17 @@ fn run_autonomous_order_driver(
                         v["vetkd_capacity"].as_u64(),
                         master_caps,
                     );
-                    if last_capacity.as_ref() != Some(&current) {
+                    // `P1-4`: Settle any already-frozen outgoing-epoch StrongBeacon round BEFORE
+                    // `Job::ReconcileRotation` rotates/erases outgoing epoch shares!
+                    let settling_outgoing_beacon = beacon.poll_settle_frozen_before_rotation(
+                        &mut workers,
+                        &upstream,
+                        &submit,
+                        beacon_submit_path,
+                        &dir,
+                        chain,
+                    );
+                    if !settling_outgoing_beacon && last_capacity.as_ref() != Some(&current) {
                         refill.cancel(&mut workers);
                         health.cancel_preparation(&mut workers);
                         let all: Vec<_> = workers.keys().copied().collect();
@@ -2111,9 +2122,10 @@ fn run_autonomous_order_driver(
                             refill = PoolScheduler::default();
                         }
                     }
-                    // `P1-6`: Poll StrongBeacon ONLY AFTER `ReconcileRotation` has synchronized
-                    // local workers to the active epoch (`last_capacity == Some(current)`), so a
-                    // newly rotated batch is never dealt or sealed under outgoing-epoch keys!
+                    // `P1-6`: Poll StrongBeacon new-batch dealing & registration ONLY AFTER
+                    // `ReconcileRotation` has synchronized local workers to the active epoch
+                    // (`last_capacity == Some(current)`), so a newly rotated batch is never dealt
+                    // or sealed under outgoing-epoch keys!
                     if last_capacity.as_ref() == Some(&current) {
                         beacon.poll(
                             &mut workers,
