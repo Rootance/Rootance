@@ -378,7 +378,8 @@ fn bft_wall_clock_same_slot_burst_emission_unbond_cooldown_and_randao_enforcemen
 #[test]
 fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa() {
     let mut rng = ChaCha20Rng::seed_from_u64(0x57B0_0021);
-    let (_addr, shared_st) = qtn_core::acme_server::start_networked_qtn_acme_cluster("127.0.0.1:0", 19998);
+    let (_addr, shared_st) =
+        qtn_core::acme_server::start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19998, 0, false);
     let mut chain = Box::new(shared_st.lock().unwrap().detach_chain_for_test());
     chain.clock = ChainClock::Manual;
     chain.genesis_unix_ms = 1_750_000_000_000;
@@ -866,7 +867,8 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
 #[test]
 fn r2_tb_strong_beacon_sybil_frozen_window_weak_round_and_unbond_lock() {
     let mut rng = ChaCha20Rng::seed_from_u64(0x57B0_0099);
-    let (_addr, shared_st) = qtn_core::acme_server::start_networked_qtn_acme_cluster("127.0.0.1:0", 21050);
+    let (_addr, shared_st) =
+        qtn_core::acme_server::start_cached_test_qtn_acme_cluster("127.0.0.1:0", 21050, 0, false);
     let mut chain = Box::new(shared_st.lock().unwrap().detach_chain_for_test());
     chain.clock = ChainClock::Manual;
     chain.genesis_unix_ms = 1_750_000_000_000;

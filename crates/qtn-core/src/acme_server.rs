@@ -91,8 +91,8 @@ use crate::pki_chain::{
     GenesisCertificates, PkiBlockHeader, QuantumTrustPkiBlockchain, DEFAULT_PUBLIC_ROOT_CRL_URL,
 };
 use crate::pq_vetkd::{
-    run_pq_vetkd_dkg, PqTransportPublicKey, PqVetKdCiphertext, VetKdIbeMasterPublicKeyV3,
-    VetKdIdentityScope,
+    run_pq_vetkd_dkg_with_ids, PqTransportPublicKey, PqVetKdCiphertext, VetKdIbeMasterPublicKeyV3,
+    VetKdIdentityScope, DEFAULT_PERTURBATION_POOL_SLOTS,
 };
 use crate::ring::{
     compute_tr, ct_eq_bytes, derive_subseed, expand_a, hedged_rng, os_seeded_rng, pk_encode,
@@ -102,10 +102,10 @@ use crate::shamir::{setup_pairwise_prf_network, NodeId, PairwisePrfBook};
 use crate::stash::PreSignatureBundlePublic;
 use crate::state_delta::{cert_state_key, prove_standalone_v8_state_key, V8StateProof};
 use crate::storage::{
-    committee_transcripts_path, load_cbor_if_exists, load_compact_cbor_if_exists,
-    load_or_create_devnet_keystore, persist_genesis_certificates, replica_vault_path,
-    replica_wal_path, root_replica_wal_path, save_cbor_atomic, save_compact_cbor_atomic,
-    state_snapshot_path, DevnetKeystoreFile, STORAGE_SCHEMA_VERSION,
+    committee_transcripts_path, devnet_keystore_path, load_cbor_if_exists,
+    load_compact_cbor_if_exists, load_or_create_devnet_keystore, persist_genesis_certificates,
+    replica_vault_path, replica_wal_path, root_replica_wal_path, save_cbor_atomic,
+    save_compact_cbor_atomic, state_snapshot_path, DevnetKeystoreFile, STORAGE_SCHEMA_VERSION,
 };
 use crate::time_util::{
     compute_ari_window_rfc3339, format_rfc3339_from_unix, format_x509_time_from_unix,
@@ -208,6 +208,17 @@ pub struct GatewayConfig {
     /// `qtn-core` simulator derives Root/ICA `ML-DSA-65` and `PQ-vetKD` trapdoor keys from a local
     /// `genesis_seed` (`X-02`). Defaults to `false` (fails closed in [`start_gateway_with_config`]).
     pub dev_simulation_acknowledged: bool,
+    /// Number of 16-slot ICA pre-signature bundles to warm at startup (default `2`).
+    pub initial_presig_bundles: usize,
+    /// Number of Module-MP12 `PQ-vetKD` perturbation pool slots generated on fresh genesis DKG
+    /// (default [`DEFAULT_PERTURBATION_POOL_SLOTS`] = `64`).
+    pub vetkd_pool_slots: usize,
+    /// Optional read-only directory containing pre-generated genesis files (`devnet_keys.cbor`,
+    /// `committee_transcripts.cbor`, and `replicas/*.cbor`) so ephemeral test clusters reload
+    /// verified `11-of-16` Root & `9-of-13` ICA/vetKD replicas without repeating DKG or genesis signing.
+    pub genesis_template_dir: Option<PathBuf>,
+    /// Whether to sign initial ICA & Root CRLs eagerly during startup (default `true`).
+    pub eager_initial_crls: bool,
 }
 
 impl Default for GatewayConfig {
@@ -227,6 +238,10 @@ impl Default for GatewayConfig {
             mtc_landmark_interval_secs: DEFAULT_MTC_LANDMARK_INTERVAL_SECS,
             external_mtc_mirrors: Vec::new(),
             dev_simulation_acknowledged: false,
+            initial_presig_bundles: 2,
+            vetkd_pool_slots: DEFAULT_PERTURBATION_POOL_SLOTS,
+            genesis_template_dir: None,
+            eager_initial_crls: true,
         }
     }
 }
@@ -3857,6 +3872,121 @@ pub fn start_networked_qtn_acme_cluster(
     (addr, st)
 }
 
+/// Ensures a cross-process read-only genesis template directory exists under `temp_dir()` so
+/// isolated `cargo nextest` test processes reuse the same verified `11-of-16` Root + `9-of-13`
+/// ICA/vetKD `0o600` vaults and genesis certificates without repeating DKG and Root MPC ceremonies.
+fn ensure_cached_test_genesis_template_dir() -> Result<PathBuf, String> {
+    struct LockGuard(PathBuf);
+    impl Drop for LockGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let tag = format!("qtn-test-genesis-s{}-slots16-v1", STORAGE_SCHEMA_VERSION);
+    let cache_dir = std::env::temp_dir().join(&tag);
+    let ready_marker = cache_dir.join("ready");
+    if ready_marker.exists() {
+        return Ok(cache_dir);
+    }
+
+    let lock_path = std::env::temp_dir().join(format!("{tag}.lock"));
+    let deadline = Instant::now() + Duration::from_secs(300);
+    loop {
+        if ready_marker.exists() {
+            return Ok(cache_dir);
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut f) => {
+                let _ = writeln!(f, "{}", std::process::id());
+                let _guard = LockGuard(lock_path.clone());
+                if ready_marker.exists() {
+                    return Ok(cache_dir);
+                }
+                let staging = std::env::temp_dir().join(format!(
+                    "{tag}.staging-{}",
+                    std::process::id()
+                ));
+                let _ = std::fs::remove_dir_all(&staging);
+                std::fs::create_dir_all(&staging)
+                    .map_err(|e| format!("create genesis template staging dir: {e}"))?;
+                let cfg = GatewayConfig {
+                    bind_addr: "127.0.0.1:0".into(),
+                    default_http01_port: 19999,
+                    data_dir: Some(staging.clone()),
+                    initial_presig_bundles: 0,
+                    vetkd_pool_slots: 16,
+                    eager_initial_crls: false,
+                    ..GatewayConfig::devnet_local()
+                };
+                let (_, _, shutdown) = start_gateway_with_config(cfg)?;
+                shutdown.stop();
+
+                // Strip mutable runtime state so only immutable genesis keystore, committee
+                // transcripts, and per-replica `0o600` vaults remain in the shared template.
+                let _ = std::fs::remove_file(state_snapshot_path(&staging));
+                let _ = std::fs::remove_file(staging.join("gateway.wal"));
+                let _ = std::fs::remove_dir_all(staging.join("wal"));
+                let _ = std::fs::remove_dir_all(staging.join("mtc_tiles"));
+                let _ = std::fs::remove_dir_all(staging.join("mirrors"));
+                std::fs::write(staging.join("ready"), b"ok\n")
+                    .map_err(|e| format!("write template ready marker: {e}"))?;
+
+                if let Err(rename_err) = std::fs::rename(&staging, &cache_dir) {
+                    let _ = std::fs::remove_dir_all(&staging);
+                    if !ready_marker.exists() {
+                        return Err(format!("publish genesis template dir: {rename_err}"));
+                    }
+                }
+                return Ok(cache_dir);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Ok(meta) = std::fs::metadata(&lock_path) {
+                    if let Ok(modified) = meta.modified() {
+                        if modified.elapsed().unwrap_or_default() > Duration::from_secs(240) {
+                            let _ = std::fs::remove_file(&lock_path);
+                            continue;
+                        }
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return Err("timed out waiting for cached test genesis template".into());
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(format!("acquire genesis template lock: {e}")),
+        }
+    }
+}
+
+/// Fast test launcher backed by a cross-process read-only genesis template (`11-of-16` Root &
+/// `9-of-13` ICA/vetKD live TCP daemons, ephemeral in-memory WAL/state per test process).
+#[doc(hidden)]
+pub fn start_cached_test_qtn_acme_cluster(
+    bind_addr: &str,
+    default_http01_port: u16,
+    initial_presig_bundles: usize,
+    eager_initial_crls: bool,
+) -> (SocketAddr, Arc<Mutex<AcmeGatewayState>>) {
+    let tpl_dir = ensure_cached_test_genesis_template_dir()
+        .expect("prepare cached test genesis template");
+    let cfg = GatewayConfig {
+        bind_addr: bind_addr.to_string(),
+        default_http01_port,
+        genesis_template_dir: Some(tpl_dir),
+        initial_presig_bundles,
+        eager_initial_crls,
+        ..GatewayConfig::devnet_local()
+    };
+    let (addr, st, _handle) =
+        start_gateway_with_config(cfg).expect("start cached test qtn acme cluster");
+    (addr, st)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 struct PersistedCommitteeTranscriptCbor {
     #[cbor(key = 1)]
@@ -4347,9 +4477,27 @@ pub fn start_gateway_with_config(
          trapdoor shares in this process derive from genesis_seed. Use multi-host qtn-validator + \
          qtn-signer + qtn-gateway for non-simulation deployments."
     );
+    if config.data_dir.is_some() && config.genesis_template_dir.is_some() {
+        return Err("GatewayConfig: data_dir and genesis_template_dir are mutually exclusive".into());
+    }
+    let vault_source_dir = config
+        .data_dir
+        .as_ref()
+        .or(config.genesis_template_dir.as_ref());
     let mut os_rng = os_seeded_rng();
     let (mut keystore, fresh_keystore) = if let Some(ref dir) = config.data_dir {
         load_or_create_devnet_keystore(dir, &mut os_rng)?
+    } else if let Some(ref tpl_dir) = config.genesis_template_dir {
+        let kp = devnet_keystore_path(tpl_dir);
+        let ks = load_compact_cbor_if_exists::<DevnetKeystoreFile>(&kp)?
+            .ok_or_else(|| format!("missing genesis template keystore {}", kp.display()))?;
+        if ks.schema_version != STORAGE_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported template devnet_keys.cbor schema_version {} (expected {})",
+                ks.schema_version, STORAGE_SCHEMA_VERSION
+            ));
+        }
+        (ks, false)
     } else {
         let mut s = [0u8; 32];
         os_rng.fill(&mut s);
@@ -4393,7 +4541,7 @@ pub fn start_gateway_with_config(
     // Either reload each isolated Root (`1..=16`) & ICA (`1..=13`) replica from its own `0o600`
     // vault file on cold restart, OR run multi-contributor DKG once on fresh boot and persist
     // per-replica `0o600` vaults before moving every share into isolated TCP daemons (`T01`).
-    let loaded_dir_opt: Option<PersistedCommitteeDirectoryCbor> = match config.data_dir.as_ref() {
+    let loaded_dir_opt: Option<PersistedCommitteeDirectoryCbor> = match vault_source_dir {
         Some(dir) if !fresh_keystore => {
             let cp = committee_transcripts_path(dir);
             let dir_meta = load_cbor_if_exists::<PersistedCommitteeDirectoryCbor>(&cp)?
@@ -4424,7 +4572,7 @@ pub fn start_gateway_with_config(
         p2p_cluster,
         min_next_root_bundle_id,
         min_next_ica_bundle_id,
-    ) = if let (Some(dir), Some(dir_meta)) = (config.data_dir.as_ref(), loaded_dir_opt) {
+    ) = if let (Some(dir), Some(dir_meta)) = (vault_source_dir, loaded_dir_opt) {
         let root_tr = dir_meta.root_transcript.try_into_native()?;
         let ica_tr = dir_meta.ica_transcript.try_into_native()?;
         let v_mpk = dir_meta.vetkd_mpk;
@@ -4444,10 +4592,15 @@ pub fn start_gateway_with_config(
                 .ok_or_else(|| format!("missing Root replica vault {}", vp.display()))?;
             let (rep_secret, identity, _) =
                 vault_cbor.into_verified_native(id, ThresholdKeySlot::Root, &root_tr, None)?;
-            let wal_p = root_replica_wal_path(dir, id);
-            let (consumed_bids, _, _) = load_wal_tombstones(&wal_p)?;
-            if let Some(&max_b) = consumed_bids.iter().next_back() {
-                min_root_bid = min_root_bid.max(max_b.saturating_add(1));
+            let wal_opt = config
+                .data_dir
+                .as_ref()
+                .map(|d| root_replica_wal_path(d, id));
+            if let Some(ref wal_p) = wal_opt {
+                let (consumed_bids, _, _) = load_wal_tombstones(wal_p)?;
+                if let Some(&max_b) = consumed_bids.iter().next_back() {
+                    min_root_bid = min_root_bid.max(max_b.saturating_add(1));
+                }
             }
             let (sock, auth_pk) = try_spawn_replica_tcp_daemon_with_identity_on(
                 "127.0.0.1:0",
@@ -4456,7 +4609,7 @@ pub fn start_gateway_with_config(
                 None,
                 identity,
                 coord_pk_bytes,
-                Some(wal_p),
+                wal_opt,
             )?;
             root_addrs.insert(id, sock);
             root_auth_pks.insert(id, auth_pk);
@@ -4479,13 +4632,15 @@ pub fn start_gateway_with_config(
                 &ica_tr,
                 Some((&v_mpk, v_epoch, expected_anchor)),
             )?;
-            let wal_p = replica_wal_path(dir, id);
-            let (consumed_bids, _, slots) = load_wal_tombstones(&wal_p)?;
-            if let Some(&max_b) = consumed_bids.iter().next_back() {
-                min_ica_bid = min_ica_bid.max(max_b.saturating_add(1));
-            }
-            for &(_ep, sl) in &slots {
-                min_next_vetkd_slot = min_next_vetkd_slot.max(sl.saturating_add(1));
+            let wal_opt = config.data_dir.as_ref().map(|d| replica_wal_path(d, id));
+            if let Some(ref wal_p) = wal_opt {
+                let (consumed_bids, _, slots) = load_wal_tombstones(wal_p)?;
+                if let Some(&max_b) = consumed_bids.iter().next_back() {
+                    min_ica_bid = min_ica_bid.max(max_b.saturating_add(1));
+                }
+                for &(_ep, sl) in &slots {
+                    min_next_vetkd_slot = min_next_vetkd_slot.max(sl.saturating_add(1));
+                }
             }
             let (sock, auth_pk) = try_spawn_replica_tcp_daemon_with_identity_on(
                 "127.0.0.1:0",
@@ -4494,7 +4649,7 @@ pub fn start_gateway_with_config(
                 vet_secret,
                 identity,
                 coord_pk_bytes,
-                Some(wal_p),
+                wal_opt,
             )?;
             node_addrs.insert(id, sock);
             node_auth_pks.insert(id, auth_pk);
@@ -4542,12 +4697,15 @@ pub fn start_gateway_with_config(
         );
         let vetkd_prf =
             setup_pairwise_prf_network(13, &mut subseed_rng(&genesis_seed, "vetkd/pairwise-prf"));
-        let (v_mpk, mut vetkd_rep_shares) = run_pq_vetkd_dkg(
+        let vetkd_ids: Vec<NodeId> = (1..=13).collect();
+        let (v_mpk, mut vetkd_rep_shares) = run_pq_vetkd_dkg_with_ids(
+            1,
             9,
-            13,
+            &vetkd_ids,
+            config.vetkd_pool_slots.max(1),
             &vetkd_prf,
             &mut subseed_rng(&genesis_seed, "vetkd/dkg-9-of-13"),
-        );
+        )?;
 
         let mut v_anchors = BTreeMap::new();
         let mut v_epoch = 1u64;
@@ -4845,8 +5003,10 @@ pub fn start_gateway_with_config(
     genesis_seed.zeroize();
     drop(keystore);
 
-    // Ensure 2 dealerless 16-slot pre-signature bundles (32 parallel slots) are warm on startup.
-    chain.ensure_presig_bundles(2, 2)?;
+    // Ensure configured dealerless 16-slot pre-signature bundles are warm on startup.
+    if config.initial_presig_bundles > 0 {
+        chain.ensure_presig_bundles(config.initial_presig_bundles, config.initial_presig_bundles)?;
+    }
 
     let http_listener = TcpListener::bind(&config.bind_addr)
         .map_err(|e| format!("bind ACME HTTP listener {}: {}", config.bind_addr, e))?;
@@ -5105,13 +5265,17 @@ pub fn start_gateway_with_config(
         let cur_h = state.chain.height;
         let cur_r = state.chain.v8_state_root();
         state.certify_smt_root(cur_h, cur_r);
-        let now_utc = x509_now_utc();
-        state.rebuild_and_sign_crl(&now_utc)?;
+        if state.config.eager_initial_crls {
+            let now_utc = x509_now_utc();
+            state.rebuild_and_sign_crl(&now_utc)?;
+        }
         state.persist_snapshot();
     }
-    // The Root CRL is cheap to re-sign and not persisted: issue it on every start and compact
-    // `state.cbor` + truncate `gateway.wal` so subsequent operations stream lightweight WAL frames.
-    state.rebuild_and_sign_root_crl()?;
+    // The Root CRL is not persisted: issue it eagerly when enabled and compact `state.cbor` +
+    // truncate `gateway.wal` so subsequent operations stream lightweight WAL frames.
+    if state.config.eager_initial_crls {
+        state.rebuild_and_sign_root_crl()?;
+    }
     state.persist_full_compacted_snapshot();
 
     let shared = Arc::new(Mutex::new(state));

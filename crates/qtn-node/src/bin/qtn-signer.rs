@@ -496,62 +496,16 @@ fn main() {
     }
     #[cfg(feature = "simulation")]
     if mpc_self_test {
-        use qtn_node::mpc_offline::ProfileP2CommitteeRuntime;
-        use rand::SeedableRng;
-        use rand_chacha::ChaCha20Rng;
-        let mut rng = ChaCha20Rng::seed_from_u64(0x5174_6E50);
-        let mut keys = BTreeMap::new();
-        for id in 1..=5u32 {
-            let mut seed = [0u8; 32];
-            seed[0..4].copy_from_slice(&id.to_be_bytes());
-            seed[4] = 0xA4;
-            keys.insert(id, MlDsa65PrivateKey::from_seed_bytes(seed));
+        match run_mpc_self_test() {
+            Ok(report_json) => {
+                println!("{}", serde_json::to_string_pretty(&report_json).unwrap());
+                return;
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
         }
-        let mut rt = ProfileP2CommitteeRuntime::bootstrap_dealerless(
-            "qtn-mpc-selftest",
-            "selftest-ica",
-            2,
-            3,
-            5,
-            keys,
-            &mut rng,
-        )
-        .unwrap_or_else(|e| {
-            eprintln!("error: Profile P2 dealerless DKG failed: {e}");
-            std::process::exit(1);
-        });
-        let (bundle, _) = rt
-            .preprocess_offline_bundle(16, &mut rng)
-            .unwrap_or_else(|e| {
-                eprintln!("error: Profile P2 offline Nonce MPC failed: {e}");
-                std::process::exit(1);
-            });
-        let tbs = b"qtn-signer Profile P2 self-test TBS";
-        let (sig, report, _) = rt
-            .sign_private(&bundle, &[1, 3, 5], tbs, b"", &mut rng)
-            .unwrap_or_else(|e| {
-                eprintln!("error: Profile P2 private rejection signing failed: {e:?}");
-                std::process::exit(1);
-            });
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "status": "ok",
-                "protocol_version": 21,
-                "signing_ready": false,
-                "mpc_profile": "profile-p2-in-process-simulation",
-                "committee": "3-of-5",
-                "simulation": true,
-                "in_process_self_test": true,
-                "private_rejection_mpc": true,
-                "winning_slot": sig.winning_slot,
-                "rejected_slots_zeroized": report.rejected_slots_zeroized,
-                "opened_z_slots": report.opened_z_slots,
-                "fips204_release_gate_verified": true,
-            }))
-            .unwrap()
-        );
-        return;
     }
 
     // Security invariant: refuse if the user pointed --vault-dir directly at a legacy devnet_keys.cbor.
@@ -3315,4 +3269,61 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg(feature = "simulation")]
+    #[test]
+    fn mpc_self_test_profile_p2_3_of_5_passes() {
+        let report = run_mpc_self_test().expect("Profile P2 3-of-5 self-test must pass");
+        assert_eq!(report["status"], "ok");
+        assert_eq!(report["protocol_version"], 21);
+        assert_eq!(report["committee"], "3-of-5");
+        assert_eq!(report["opened_z_slots"], 1);
+        assert_eq!(report["fips204_release_gate_verified"], true);
+    }
+}
+
+#[cfg(feature = "simulation")]
+fn run_mpc_self_test() -> Result<serde_json::Value, String> {
+    use qtn_node::mpc_offline::ProfileP2CommitteeRuntime;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha20Rng;
+    let mut rng = ChaCha20Rng::seed_from_u64(0x5174_6E50);
+    let mut keys = BTreeMap::new();
+    for id in 1..=5u32 {
+        let mut seed = [0u8; 32];
+        seed[0..4].copy_from_slice(&id.to_be_bytes());
+        seed[4] = 0xA4;
+        keys.insert(id, MlDsa65PrivateKey::from_seed_bytes(seed));
+    }
+    let mut rt = ProfileP2CommitteeRuntime::bootstrap_dealerless(
+        "qtn-mpc-selftest",
+        "selftest-ica",
+        2,
+        3,
+        5,
+        keys,
+        &mut rng,
+    )
+    .map_err(|e| format!("Profile P2 dealerless DKG failed: {e}"))?;
+    let (bundle, _) = rt
+        .preprocess_offline_bundle(16, &mut rng)
+        .map_err(|e| format!("Profile P2 offline Nonce MPC failed: {e}"))?;
+    let tbs = b"qtn-signer Profile P2 self-test TBS";
+    let (sig, report, _) = rt
+        .sign_private(&bundle, &[1, 3, 5], tbs, b"", &mut rng)
+        .map_err(|e| format!("Profile P2 private rejection signing failed: {e:?}"))?;
+    Ok(json!({
+        "status": "ok",
+        "protocol_version": 21,
+        "signing_ready": false,
+        "mpc_profile": "profile-p2-in-process-simulation",
+        "committee": "3-of-5",
+        "simulation": true,
+        "in_process_self_test": true,
+        "private_rejection_mpc": true,
+        "winning_slot": sig.winning_slot,
+        "rejected_slots_zeroized": report.rejected_slots_zeroized,
+        "opened_z_slots": report.opened_z_slots,
+        "fips204_release_gate_verified": true,
+    }))
 }

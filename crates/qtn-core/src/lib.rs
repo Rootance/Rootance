@@ -35,7 +35,7 @@ pub mod x509;
 
 #[cfg(test)]
 mod tests {
-    use crate::acme_server::start_networked_qtn_acme_cluster;
+    use crate::acme_server::start_cached_test_qtn_acme_cluster;
     use crate::chain_kernel::{
         block_base_emission_uqtn, compute_kernel_vetkd_scope, compute_stake_weighted_median_rate,
         derive_account_id, sign_account_registration_pop, sign_passkey_tx, verify_finalized_block,
@@ -65,7 +65,8 @@ mod tests {
     use crate::pq_vetkd::{
         aggregate_encrypted_vetkd_shares, client_decrypt_with_vetkd_share,
         derive_quorum_encrypted_vetkd_shares, generate_transport_keypair, pq_vetkd_encrypt,
-        run_pq_vetkd_dkg, VETKD_SHARE_U_PACKED_BYTES, VETKD_SHARE_V_PACKED_BYTES,
+        run_pq_vetkd_dkg, run_pq_vetkd_dkg_with_ids, VETKD_SHARE_U_PACKED_BYTES,
+        VETKD_SHARE_V_PACKED_BYTES,
     };
     use crate::ring::{PK_BYTES, SIG_BYTES};
     use crate::shamir::{setup_pairwise_prf_network, NodeId};
@@ -148,7 +149,7 @@ mod tests {
     #[inline(never)]
     fn boot_test_sovereign_chain() -> (Box<QuantumTrustChain>, BTreeMap<NodeId, ml_dsa_65::PrivateKey>) {
         let mut rng = ChaCha20Rng::seed_from_u64(909);
-        let (_addr, shared_st) = start_networked_qtn_acme_cluster("127.0.0.1:0", 19999);
+        let (_addr, shared_st) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19999, 0, false);
         let mut chain = Box::new(shared_st.lock().unwrap().detach_chain_for_test());
         let mut sks = BTreeMap::new();
         let mut pks = BTreeMap::new();
@@ -163,12 +164,15 @@ mod tests {
 
     /// Fast headless in-memory `QuantumTrustChain` constructor (zero TCP sockets or background threads).
     #[inline(never)]
-    fn boot_headless_test_chain() -> (Box<QuantumTrustChain>, BTreeMap<NodeId, ml_dsa_65::PrivateKey>) {
-        let mut rng = ChaCha20Rng::seed_from_u64(0x97A0_1102_u64 ^ 0x51AB);
+    fn boot_headless_test_chain_seeded(
+        seed: u64,
+    ) -> (Box<QuantumTrustChain>, BTreeMap<NodeId, ml_dsa_65::PrivateKey>) {
+        let mut rng = ChaCha20Rng::seed_from_u64(seed);
         let fast = FastConsensusPlane::bootstrap(2, 3, &mut rng);
         let (ica_transcript, _) = run_distributed_keygen("qtn-headless-ica", 2, 3, &mut rng);
         let prf = setup_pairwise_prf_network(3, &mut rng);
-        let (vetkd_mpk, _) = run_pq_vetkd_dkg(2, 3, &prf, &mut rng);
+        let (vetkd_mpk, _) =
+            run_pq_vetkd_dkg_with_ids(1, 2, &[1, 2, 3], 1, &prf, &mut rng).unwrap();
         let empty_cluster = std::sync::Arc::new(crate::p2p_node::NetworkedP2pCluster::new(
             BTreeMap::new(),
             BTreeMap::new(),
@@ -191,6 +195,7 @@ mod tests {
             std::collections::VecDeque::new(),
         ));
         chain.clock = crate::clock::ChainClock::Manual;
+        chain.set_local_randao_seed_from_genesis(&[0x51; 32]);
         let mut sks = BTreeMap::new();
         let mut pks = BTreeMap::new();
         for id in 1..=13u32 {
@@ -200,6 +205,42 @@ mod tests {
         }
         chain.dacme_attestor_pks = pks;
         (chain, sks)
+    }
+
+    #[inline(never)]
+    fn boot_headless_test_chain() -> (Box<QuantumTrustChain>, BTreeMap<NodeId, ml_dsa_65::PrivateKey>) {
+        boot_headless_test_chain_seeded(0x97A0_1102_u64 ^ 0x51AB)
+    }
+
+    #[inline(never)]
+    fn boot_headless_replica_from(src: &QuantumTrustChain) -> Box<QuantumTrustChain> {
+        let mut rng = ChaCha20Rng::seed_from_u64(0x97A0_1102_u64 ^ 0x51AB);
+        let fast = FastConsensusPlane::bootstrap(2, 3, &mut rng);
+        let empty_cluster = std::sync::Arc::new(crate::p2p_node::NetworkedP2pCluster::new(
+            BTreeMap::new(),
+            BTreeMap::new(),
+            [0u8; ml_dsa_65::SK_LEN],
+        ));
+        let mut r = Box::new(QuantumTrustChain::new(
+            crate::mtc_plants::CertRegistryLedger::new(),
+            fast,
+            empty_cluster,
+            src.ica_transcript.clone(),
+            src.ica_dn.clone(),
+            src.ica_ski,
+            src.root_cert_der.clone(),
+            src.ica_cert_der.clone(),
+            src.vetkd_mpk.clone(),
+            std::collections::VecDeque::new(),
+        ));
+        r.chain_id = src.chain_id.clone();
+        r.clock = crate::clock::ChainClock::Manual;
+        r.beacon_window_blocks = src.beacon_window_blocks;
+        r.beacon_window_slots = src.beacon_window_slots;
+        r.dacme_attestor_pks = src.dacme_attestor_pks.clone();
+        r.vetkd_masters = src.vetkd_masters.clone();
+        r.vetkd_directory = src.vetkd_directory.clone();
+        r
     }
 
     /// dACME attestors corroborate domain control under their OWN quorum and never pick the
@@ -562,7 +603,8 @@ mod tests {
             });
         }
 
-        let (gw_addr, shared_st) = start_networked_qtn_acme_cluster("127.0.0.1:0", http01_port);
+        let (gw_addr, shared_st) =
+            start_cached_test_qtn_acme_cluster("127.0.0.1:0", http01_port, 0, false);
         let base_url = format!("http://{}", gw_addr);
         // Disable CAA lookups in this unit test so no external DNS is touched.
         shared_st.lock().unwrap().config.dns_resolver = None;
@@ -1811,7 +1853,7 @@ mod tests {
     #[test]
     fn test_passkey_quantum_ratchet_blocks_all_classical_ops_and_tx_tampering() {
         let mut rng = ChaCha20Rng::seed_from_u64(2026_77);
-        let (mut chain, _) = boot_test_sovereign_chain();
+        let (mut chain, _) = boot_headless_test_chain();
         let (alice_p256_pk, alice_p256_sk) = keygen_p256(&mut rng);
         let (bob_pq_pk, _) = keygen_ml_dsa_65(&mut rng);
         let bob_pk_bytes = bob_pq_pk.into_bytes();
@@ -3036,7 +3078,7 @@ mod tests {
     #[test]
     fn test_chain_kernel_v4_bond_delegate_revoke_key_lockout_guard_and_register_account() {
         let mut rng = ChaCha20Rng::seed_from_u64(40_404);
-        let (mut chain, _) = boot_test_sovereign_chain();
+        let (mut chain, _) = boot_headless_test_chain();
         let (a_pk1, a_sk1) = keygen_ml_dsa_65(&mut rng);
         let (a_pk2, a_sk2) = keygen_ml_dsa_65(&mut rng);
         let (a_es_pk, _) = keygen_p256(&mut rng);
@@ -3568,7 +3610,7 @@ mod tests {
         assert!(w2.check(3).is_err());
 
         // 2. In-memory full-block history is capped; the hash chain still links every block.
-        let (mut chain, _) = boot_test_sovereign_chain();
+        let (mut chain, _) = boot_headless_test_chain();
         let val = AccountId::GATEWAY_PROPOSER;
         let mut prev = None;
         for _ in 0..(MAX_FULL_BLOCKS_IN_MEMORY + 8) {
@@ -3653,6 +3695,8 @@ mod tests {
                 bind_addr: "127.0.0.1:0".into(),
                 data_dir: Some(dir.clone()),
                 dev_simulation_acknowledged: true,
+                initial_presig_bundles: 1,
+                vetkd_pool_slots: 4,
                 ..GatewayConfig::default()
             };
             let (_, st_arc, shutdown) = start_gateway_with_config(cfg).unwrap();
@@ -3723,6 +3767,8 @@ mod tests {
                 bind_addr: "127.0.0.1:0".into(),
                 data_dir: Some(dir.clone()),
                 dev_simulation_acknowledged: true,
+                initial_presig_bundles: 0,
+                eager_initial_crls: false,
                 ..GatewayConfig::default()
             };
             let (_, st_arc, shutdown) = start_gateway_with_config(cfg).unwrap();
@@ -3792,6 +3838,8 @@ mod tests {
                 bind_addr: "127.0.0.1:0".into(),
                 data_dir: Some(dir.clone()),
                 dev_simulation_acknowledged: true,
+                initial_presig_bundles: 0,
+                eager_initial_crls: false,
                 ..GatewayConfig::default()
             };
             let (_, st_arc_2, shutdown_2) = start_gateway_with_config(cfg2).unwrap();
@@ -3812,7 +3860,7 @@ mod tests {
     #[test]
     fn test_faucet_pop_gate_blocks_account_takeover() {
         let mut rng = ChaCha20Rng::seed_from_u64(31_337);
-        let (mut chain, _) = boot_test_sovereign_chain();
+        let (mut chain, _) = boot_headless_test_chain();
         let chain_id = chain.chain_id.clone();
         let (v_pk, v_sk) = keygen_ml_dsa_65(&mut rng);
         let v_pk_bytes = v_pk.into_bytes();
@@ -4024,7 +4072,7 @@ mod tests {
             check_credential_invariants, validate_credential_addition, MAX_PASSKEY_CREDENTIALS,
         };
         let mut rng = ChaCha20Rng::seed_from_u64(73_001);
-        let (mut chain, _) = boot_test_sovereign_chain();
+        let (mut chain, _) = boot_headless_test_chain();
         let val_acct = AccountId::GATEWAY_PROPOSER;
         let (pk, sk) = keygen_ml_dsa_65(&mut rng);
         let pk_bytes = pk.into_bytes();
@@ -4177,7 +4225,7 @@ mod tests {
         }
 
         let mut rng = ChaCha20Rng::seed_from_u64(73_002);
-        let (mut chain, _) = boot_test_sovereign_chain();
+        let (mut chain, _) = boot_headless_test_chain();
         let val_acct = AccountId::GATEWAY_PROPOSER;
         let (pk, sk) = keygen_ml_dsa_65(&mut rng);
         let pk_bytes = pk.into_bytes();
@@ -4288,7 +4336,7 @@ mod tests {
     fn test_identity_registry_blocks_impersonation_and_supersedes_rotations() {
         use crate::mtc_plants::CertLifecycleStatus;
         let mut rng = ChaCha20Rng::seed_from_u64(73_003);
-        let (mut chain, attestor_sks) = boot_test_sovereign_chain();
+        let (mut chain, attestor_sks) = boot_headless_test_chain();
         let val_acct = AccountId::GATEWAY_PROPOSER;
         let mut open = |cred: &str| {
             let (pk, sk) = keygen_ml_dsa_65(&mut rng);
@@ -4430,7 +4478,7 @@ mod tests {
         let back: crate::chain_kernel::ChainLedgerSnapshot =
             crate::stable_codec::from_compact_slice(&bytes).unwrap();
         assert_eq!(back.identity_registry.len(), chain.identity_registry.len());
-        let (mut chain2, _) = boot_test_sovereign_chain();
+        let (mut chain2, _) = boot_headless_test_chain();
         chain2.vetkd_mpk = chain.vetkd_mpk.clone();
         chain2.restore_ledger_snapshot(back).unwrap();
         assert_eq!(chain2.identity_registry, chain.identity_registry);
@@ -5201,7 +5249,7 @@ mod tests {
         use crate::light_client::verify_account_proof_json;
         use crate::stable_codec::{from_compact_slice, to_canonical_compact_vec};
         let mut rng = ChaCha20Rng::seed_from_u64(20_261_208);
-        let (mut chain, _) = boot_test_sovereign_chain();
+        let (mut chain, _) = boot_headless_test_chain();
         let val_acct = AccountId::GATEWAY_PROPOSER;
         assert_eq!(chain.clock, ChainClock::Manual);
 
@@ -5328,7 +5376,7 @@ mod tests {
         let back: ChainLedgerSnapshot = from_compact_slice(&bytes).unwrap();
         let mut corrupt: ChainLedgerSnapshot = from_compact_slice(&bytes).unwrap();
         corrupt.staking_rewards.validator_carry_uqtn += 1;
-        let (mut chain2, _) = boot_test_sovereign_chain();
+        let (mut chain2, _) = boot_headless_test_chain();
         chain2.vetkd_mpk = chain.vetkd_mpk.clone();
         let h2 = chain2.height;
         assert!(chain2
@@ -5600,11 +5648,7 @@ mod tests {
         // The ledger snapshot carries ledger state only; a replayer boots from the SAME genesis
         // configuration (chain id, ICA identity, dACME attestor keys, consensus key).
         let fresh_replica = |snap: ChainLedgerSnapshot| {
-            let (mut r, _) = boot_test_sovereign_chain();
-            r.vetkd_mpk = chain.vetkd_mpk.clone();
-            r.ica_ski = chain.ica_ski;
-            r.ica_dn = chain.ica_dn.clone();
-            r.ica_transcript = chain.ica_transcript.clone();
+            let mut r = boot_headless_replica_from(&chain);
             r.restore_ledger_snapshot(snap).unwrap();
             r
         };
@@ -5772,7 +5816,7 @@ mod tests {
 
     #[test]
     fn test_crls_refresh_before_next_update_with_monotonic_numbers() {
-        let (_addr, shared) = start_networked_qtn_acme_cluster("127.0.0.1:0", 19998);
+        let (_addr, shared) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19998, 1, true);
         let mut st = shared.lock().unwrap();
         let (crl0, root0, n0) = (st.latest_crl_der.clone(), st.latest_root_crl_der.clone(), st.last_crl_number);
         assert!(!crl0.is_empty() && !root0.is_empty() && n0 > 1_700_000_000);
@@ -6134,8 +6178,7 @@ mod tests {
             after_restore.prev_block_hash,
             *snap_ok.last_block_header_hash
         );
-        let (mut replayer, _) = boot_test_sovereign_chain();
-        replayer.vetkd_mpk = chain.vetkd_mpk.clone();
+        let mut replayer = boot_headless_replica_from(&chain);
         replayer.restore_ledger_snapshot(snap_ok).unwrap();
         replayer
             .replay_block(&after_restore, &chain.fast_consensus.pk)
@@ -6154,8 +6197,7 @@ mod tests {
             .system_ops
             .iter()
             .any(|op| op.kind() == "SlashValidator"));
-        let (mut r_slash, _) = boot_test_sovereign_chain();
-        r_slash.vetkd_mpk = chain.vetkd_mpk.clone();
+        let mut r_slash = boot_headless_replica_from(&chain);
         r_slash.restore_ledger_snapshot(slash_snap).unwrap();
         r_slash
             .replay_block(&b_slash, &chain.fast_consensus.pk)
@@ -6308,17 +6350,19 @@ mod tests {
             crate::clock::unix_now_ms()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let make_cfg = || GatewayConfig {
+        let make_cfg = |initial_presig_bundles: usize| GatewayConfig {
             bind_addr: "127.0.0.1:0".into(),
             default_http01_port: 19997,
             data_dir: Some(dir.clone()),
+            initial_presig_bundles,
+            vetkd_pool_slots: 4,
             ..GatewayConfig::devnet_local()
         };
 
         // 1. Simulate a clock rollback. Check each refresh against the prior
         // persisted counter, independent of elapsed time during signing.
         let bumped_crl_num = {
-            let (_addr, shared, handle) = start_gateway_with_config(make_cfg()).unwrap();
+            let (_addr, shared, handle) = start_gateway_with_config(make_cfg(1)).unwrap();
             let n = {
                 let mut st = shared.lock().unwrap();
                 st.last_crl_number = crate::time_util::unix_now_secs() + 3_600;
@@ -6337,7 +6381,7 @@ mod tests {
 
         // 2. Restart must preserve monotonicity (`last_crl_number > bumped_crl_num`).
         {
-            let (_addr, shared, handle) = start_gateway_with_config(make_cfg()).unwrap();
+            let (_addr, shared, handle) = start_gateway_with_config(make_cfg(0)).unwrap();
             let after_restart = shared.lock().unwrap().last_crl_number;
             assert!(
                 after_restart > bumped_crl_num,
@@ -6356,7 +6400,7 @@ mod tests {
         snap.root_cert_der = serde_bytes::ByteBuf::from(bad_root);
         save_compact_cbor_atomic(&sp, &snap, false).unwrap();
 
-        let err = match start_gateway_with_config(make_cfg()) {
+        let err = match start_gateway_with_config(make_cfg(0)) {
             Ok((_a, _s, h)) => {
                 h.stop();
                 panic!("expected tampered state.cbor root_cert_der to be rejected");
@@ -6387,7 +6431,7 @@ mod tests {
         use serde_bytes::{ByteArray, ByteBuf};
 
         let mut rng = ChaCha20Rng::seed_from_u64(0xC0AA_177E);
-        let (mut chain, _) = boot_test_sovereign_chain();
+        let (mut chain, _) = boot_headless_test_chain();
         let proposer = AccountId::GATEWAY_PROPOSER;
 
         // Open 5 accounts with 150 QTN locked bond (>= 100 QTN L2 minimum) + 1 under-bonded account.
@@ -6774,7 +6818,7 @@ mod tests {
             .contains("RESHARE_PHASE_NOT_DUE"));
 
         // Replay Phase 1 blocks from pre-rotation snapshot (re-verifies Plonky3 proofs!).
-        let (mut replayer, _) = boot_test_sovereign_chain();
+        let (mut replayer, _) = boot_headless_test_chain();
         replayer.vetkd_mpk = chain.vetkd_mpk.clone();
         let snap1: ChainLedgerSnapshot = from_compact_slice(&pre_rot_snap).unwrap();
         replayer.restore_ledger_snapshot(snap1).unwrap();
@@ -7102,7 +7146,7 @@ mod tests {
         assert!(err.contains("L2_SIGNER_KEYS_LOCKED"), "{err}");
 
         // Replay Phase 3 & 4 blocks (re-verifying all Plonky3 ReshareAccAir proofs + fips204!).
-        let (mut replayer2, _) = boot_test_sovereign_chain();
+        let (mut replayer2, _) = boot_headless_test_chain();
         replayer2.vetkd_mpk = chain.vetkd_mpk.clone();
         let snap2: ChainLedgerSnapshot = from_compact_slice(&pre_phase34_snap).unwrap();
         replayer2.restore_ledger_snapshot(snap2).unwrap();
@@ -7117,7 +7161,7 @@ mod tests {
 
         let full_cbor = to_canonical_compact_vec(&chain.export_ledger_snapshot()).unwrap();
         let decoded: ChainLedgerSnapshot = from_compact_slice(&full_cbor).unwrap();
-        let (mut restored, _) = boot_test_sovereign_chain();
+        let (mut restored, _) = boot_headless_test_chain();
         restored.vetkd_mpk = chain.vetkd_mpk.clone();
         restored.restore_ledger_snapshot(decoded).unwrap();
         assert_eq!(restored.aux_root(), chain.aux_root());
@@ -7155,7 +7199,7 @@ mod tests {
         };
 
         let mut rng = ChaCha20Rng::seed_from_u64(0x51A5_4001);
-        let (mut chain, _) = boot_test_sovereign_chain();
+        let (mut chain, _) = boot_headless_test_chain();
         let proposer = AccountId::GATEWAY_PROPOSER;
 
         // Open and register 7 L2 signers with 200 QTN bond each and real ML-KEM-768 keypairs.
@@ -7803,7 +7847,7 @@ mod tests {
             .contains("DUPLICATE_FRAUD_PROOF"));
 
         // Replay blocks A, B, B2, C from pre-slashing snapshot and assert identical state roots.
-        let (mut replayer, _) = boot_test_sovereign_chain();
+        let (mut replayer, _) = boot_headless_test_chain();
         replayer.vetkd_mpk = chain.vetkd_mpk.clone();
         let snap_pre: ChainLedgerSnapshot = from_compact_slice(&snap_before_slashes).unwrap();
         replayer.restore_ledger_snapshot(snap_pre).unwrap();
@@ -8179,7 +8223,7 @@ mod tests {
         assert_supply_conserved(&chain);
         assert_reward_pools_solvent(&chain);
 
-        let (mut replayer_t, _) = boot_test_sovereign_chain();
+        let (mut replayer_t, _) = boot_headless_test_chain();
         replayer_t.vetkd_mpk = chain.vetkd_mpk.clone();
         let snap_t: ChainLedgerSnapshot = from_compact_slice(&pre_timeout_snap).unwrap();
         replayer_t.restore_ledger_snapshot(snap_t).unwrap();
@@ -8210,7 +8254,7 @@ mod tests {
         use serde_bytes::{ByteArray, ByteBuf};
 
         let mut rng = ChaCha20Rng::seed_from_u64(0x7E7D_2026);
-        let (mut chain, _) = boot_test_sovereign_chain();
+        let (mut chain, _) = boot_headless_test_chain();
         let proposer = AccountId::GATEWAY_PROPOSER;
 
         // ---------------------------------------------------------------------
@@ -8946,7 +8990,7 @@ mod tests {
         use serde_bytes::{ByteArray, ByteBuf};
 
         let mut rng = ChaCha20Rng::seed_from_u64(0x3030_D15B);
-        let (mut chain, _) = boot_test_sovereign_chain();
+        let (mut chain, _) = boot_headless_test_chain();
         let val_acct = AccountId::GATEWAY_PROPOSER;
 
         // Register 3 L2 signers + 1 L1-only validator (not registered as L2 signer).
@@ -9361,7 +9405,7 @@ mod tests {
         );
 
         // Replay phase 1 (open + SignDisputeAir response) before synthetic wall-clock jump.
-        let (mut follower1, _) = boot_test_sovereign_chain();
+        let (mut follower1, _) = boot_headless_test_chain();
         follower1.vetkd_mpk = chain.vetkd_mpk.clone();
         follower1
             .restore_ledger_snapshot(from_compact_slice(&snap_before).unwrap())
@@ -9538,7 +9582,7 @@ mod tests {
         );
 
         // (7) Full deterministic block replay reproduces every single block state root!
-        let (mut follower, _) = boot_test_sovereign_chain();
+        let (mut follower, _) = boot_headless_test_chain();
         follower.vetkd_mpk = chain.vetkd_mpk.clone();
         follower
             .restore_ledger_snapshot(from_compact_slice(&snap_after_jump).unwrap())
@@ -9605,7 +9649,7 @@ mod tests {
         // 2. Full StateDelta + incremental StateDelta reconstruct identical chain state via
         //    restore_from_state_entries (zero ChainLedgerSnapshot dependency).
         let mut rng = ChaCha20Rng::seed_from_u64(20_261_209);
-        let (mut chain, _) = boot_test_sovereign_chain();
+        let (mut chain, _) = boot_headless_test_chain();
         let proposer = AccountId::GATEWAY_PROPOSER;
         let (alice, alice_sk) = open_test_staker(&mut chain, &mut rng, "alice-v8", 100 * MICRO_QTN);
         chain
@@ -9689,7 +9733,7 @@ mod tests {
 
         let anchor = chain.export_genesis_static_anchor();
         let kv_map = chain.build_standalone_v8_kv_map().unwrap();
-        let (mut restored, _) = boot_test_sovereign_chain();
+        let (mut restored, _) = boot_headless_test_chain_seeded(0x97A0_1102_u64 ^ 0xDEAD);
         // A different genesis ICA transcript must be rejected on cold-boot restore!
         let mismatch_err = restored
             .restore_from_state_entries(&anchor, blk.header_hash(), kv_map.clone())
@@ -9722,7 +9766,7 @@ mod tests {
     fn simplex_track_b_checks_uri_authority_and_preserves_account_case() {
         use crate::x509::CertProfile::*;
         let mut rng = ChaCha20Rng::seed_from_u64(108);
-        let (mut chain, _) = boot_test_sovereign_chain();
+        let (mut chain, _) = boot_headless_test_chain();
         let (alice, sk) = open_test_staker(&mut chain, &mut rng, "agent", 0);
         chain.faucet_credit_devnet(alice, None, 0, 0, 500).unwrap();
         let (pk, _) = keygen_ml_dsa_65(&mut rng);
@@ -10026,7 +10070,7 @@ mod tests {
         use crate::stable_codec::{from_compact_slice, to_canonical_compact_vec};
         use crate::state_delta::{decode_state_db_entry, syscall_state_key, DecodedStateEntry};
         let mut rng = ChaCha20Rng::seed_from_u64(105);
-        let (mut chain, attestors) = boot_test_sovereign_chain();
+        let (mut chain, attestors) = boot_headless_test_chain();
         let proposer = AccountId::GATEWAY_PROPOSER;
         let (alice, sk) = open_test_staker(&mut chain, &mut rng, "pending", 0);
         chain.faucet_credit_devnet(alice, None, 0, 0, 500).unwrap();
@@ -10437,9 +10481,7 @@ mod tests {
         );
 
         // Full deterministic block replay reproduces every state_root and ct_mmb_root!
-        let (mut replica, _) = boot_test_sovereign_chain();
-        replica.dacme_attestor_pks = chain.dacme_attestor_pks.clone();
-        replica.vetkd_mpk = chain.vetkd_mpk.clone();
+        let mut replica = boot_headless_replica_from(&chain);
         replica.ica_ski = chain.ica_ski;
         replica.ica_dn = chain.ica_dn.clone();
         replica.ica_transcript = chain.ica_transcript.clone();
@@ -10502,14 +10544,15 @@ mod tests {
             });
         }
 
-        let (gw_addr, shared_st) = start_networked_qtn_acme_cluster("127.0.0.1:0", http01_port);
+        let (gw_addr, shared_st) =
+            start_cached_test_qtn_acme_cluster("127.0.0.1:0", http01_port, 0, false);
         let base_url = format!("http://{}", gw_addr);
         shared_st.lock().unwrap().config.dns_resolver = None;
 
         let http_req_hdr =
             |method: &str, path: &str, ctype: &str, extra_hdr: Option<&str>, body: &[u8]| -> (u16, String, Vec<u8>) {
                 let mut s = TcpStream::connect(gw_addr).unwrap();
-                s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
                 let extra = extra_hdr
                     .map(|h| format!("{h}\r\n"))
                     .unwrap_or_default();

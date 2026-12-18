@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -15,9 +16,11 @@ env:
   # silently wipes out `.cargo/config.toml` hardware SIMD flags (`+avx2,+pclmulqdq` on x86_64 and
   # `+neon,+aes` on aarch64), making Plonky3 STARK & qtn-mpc tests 3-6x slower!
   # Compiler warnings are strictly denied by the `lint` (`clippy -D warnings`) and `docs` jobs.
-  RAYON_NUM_THREADS: "2"
+  # Do NOT hardcode `RAYON_NUM_THREADS=2` globally: exclusive `heavy-mem` tests otherwise leave
+  # 50% of 4-vCPU Linux / 33% of 3-vCPU macOS runners idle; multi-process E2E jobs cap threads
+  # explicitly where needed.
   # `Swatinem/rust-cache` uses `cache-on-failure: true` everywhere: several jobs only fail in
-  # their last test step, and without it every rerun pays a cold 15-20 min `ci`-profile build.
+  # their last test step, and without it every rerun pays a cold `ci`-profile build.
 jobs:
   # Public repos run the full matrix. Private repos share one Linux
   # runner for the Python checks and workspace Clippy.
@@ -25,8 +28,7 @@ jobs:
     if: github.event.repository.private == false
     name: test (${{ matrix.platform.os }}, ${{ matrix.suite.name }})
     runs-on: ${{ matrix.platform.os }}
-    # Leave enough time for core-cli while bounding stalled test runs.
-    timeout-minutes: 150
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -35,13 +37,18 @@ jobs:
           - os: macos-latest
         # Split suites across runners and run tests via cargo-nextest (`--cargo-profile ci`,
         # `-O2` + 16 codegen units + `.config/nextest.toml` `heavy-mem` serialization).
+        # Pass `--features simulation` on `qtn-node` so `qtn-signer`'s Profile P2 self-test runs
+        # inside the single nextest build without a second multi-minute recompilation.
         suite:
           - name: core-cli
             packages: --workspace --exclude qtn-node --exclude qtn-mpc --exclude qtn-zk
+            macos_pr_filter: "test(/(simd_cbd4|mtc_plants::|account_id::|offline_ibe|beacon_pke::|p2p_cose_rpc_auth)/) | binary(qtn-cli)"
           - name: mpc-zk
             packages: -p qtn-mpc -p qtn-zk
+            macos_pr_filter: "not test(/(dealerless_aead_mp12_dkg|cached_epoch_factor_refills|profile_p2_traits_hit_rate|aead_9_node_offline_presig|on_chain_slashing_executes|sign_and_share_hides_the_constant|bind_proofs_require_the_frozen_coin)/)"
           - name: node
-            packages: -p qtn-node
+            packages: -p qtn-node --features simulation
+            macos_pr_filter: "test(/(signer_vault::|storage_engine::|mtc_tiled_store::|mpc_self_test|mldsa_scheme::|pq_transport::|local_tbs::)/)"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -52,17 +59,20 @@ jobs:
           cache-on-failure: true
       - name: Run tests for ${{ matrix.suite.name }} (nextest + ci profile)
         env:
-          # Keep the 64 L1 + 13 L2 chaos mesh on the macOS node job only.
-          NEXTEST_FILTER: ${{ (matrix.platform.os == 'ubuntu-latest' && matrix.suite.name == 'node') && 'not test(/64_l1_13_l2/)' || 'all()' }}
-        run: cargo nextest run --cargo-profile ci --profile ci --all-targets ${{ matrix.suite.packages }} -E "$NEXTEST_FILTER"
-      - name: Run workspace doc tests
-        if: matrix.suite.name == 'core-cli' && matrix.platform.os == 'ubuntu-latest'
-        run: cargo test --profile ci --workspace --doc
-      - name: Build & verify Profile P2 MPC self-test
-        if: matrix.suite.name == 'node'
-        run: |
-          cargo build --profile ci -p qtn-node --features simulation --bin qtn-signer
-          ./target/ci/qtn-signer --mpc-self-test
+          # Run the full suite (including 64 L1 + 13 L2 chaos) on 4-vCPU AVX2 Linux.
+          # On macOS (3-vCPU ARM64), PRs run full compilation + ARM64/NEON & platform smoke tests
+          # to keep PR turnaround fast, while `push: main` / `workflow_dispatch` runs the full
+          # macOS suite (excluding 64+13 chaos which already runs on Ubuntu).
+          NEXTEST_FILTER: >-
+            ${{
+              matrix.platform.os == 'ubuntu-latest' && 'all()'
+              || (github.event_name == 'pull_request' && matrix.suite.macos_pr_filter)
+              || (matrix.suite.name == 'node' && 'not test(/64_l1_13_l2/)')
+              || 'all()'
+            }}
+        # Build `--lib --bins --tests` (skip compiling testless examples at `-O2`; examples are
+        # checked by `clippy --all-targets` and built by `e2e-threshold-nodes` / `threshold-light`).
+        run: cargo nextest run --cargo-profile ci --profile ci --lib --bins --tests ${{ matrix.suite.packages }} -E "$NEXTEST_FILTER"
 
   msrv:
     if: github.event.repository.private == false

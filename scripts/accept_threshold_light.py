@@ -162,6 +162,7 @@ def build_example(row, profile=DEFAULT_PROFILE):
     command += ["--profile", "test"] if profile == "test" else [
         "--config", "profile.dev.incremental=false",
         "--config", "profile.dev.package.qtn-core.codegen-units=256",
+        "--config", "profile.dev.package.qtn-core.opt-level=1",
         "--config", "profile.dev.package.qtn-node.codegen-units=256",
         "--config", "profile.dev.package.qtn-zk.opt-level=1",
         "--config", "profile.dev.package.qtn-mpc.opt-level=2",
