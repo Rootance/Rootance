@@ -137,7 +137,8 @@ fn beacon_op_rank(op: &SystemOp) -> Option<u8> {
         SystemOp::RegisterBeaconPkBatch { .. } => Some(1),
         SystemOp::RegisterVetKdMaster { .. }
         | SystemOp::TransitionVetKdMasterStatus { .. }
-        | SystemOp::CompleteVetKdBatchHandover { .. } => Some(2),
+        | SystemOp::CompleteVetKdBatchHandover { .. }
+        | SystemOp::ReplenishVetKdMasterPool { .. } => Some(2),
         _ => None,
     }
 }
@@ -1847,6 +1848,9 @@ fn transient_proposal_error(err: &str) -> bool {
         "TIMELOCK_LOCKED",
         "RESHARE_PHASE_NOT_DUE",
         "VETKD_DELIVERY_RESPONSE_WINDOW_STILL_OPEN",
+        "VETKD_MASTER_COMMITTEE_NOT_READY",
+        "VETKD_MIGRATION_DRAINING",
+        "VETKD_PREVIOUS_HANDOVER_INCOMPLETE",
     ]
     .iter()
     .any(|e| err.contains(e))
@@ -2014,7 +2018,8 @@ impl QtnConsensusState {
                 }
                 SystemOp::RegisterVetKdMaster { .. }
                 | SystemOp::TransitionVetKdMasterStatus { .. }
-                | SystemOp::CompleteVetKdBatchHandover { .. } => true,
+                | SystemOp::CompleteVetKdBatchHandover { .. }
+                | SystemOp::ReplenishVetKdMasterPool { .. } => true,
                 _ => false,
             }
         })
@@ -2044,6 +2049,18 @@ impl QtnConsensusState {
         self.mempool_revision = self.mempool_revision.wrapping_add(1);
         self.wake_proposer();
         Ok(true)
+    }
+
+    /// Returns the legacy genesis `K_0` master key ID and public key for `/pki/vetkd/keys*`.
+    pub fn legacy_vetkd_mpk(&self) -> ([u8; 32], qtn_core::pq_vetkd::PqVetKdMasterPublicKey) {
+        (
+            *self
+                .canonical_chain
+                .threshold_accounting
+                .master
+                .master_key_id,
+            self.canonical_chain.vetkd_mpk.clone(),
+        )
     }
 
     /// Ingests pre-verified transactions from a network [`MicroBatch`] into `mempool` without
@@ -2275,6 +2292,50 @@ impl QtnConsensusState {
                 })
             })
             .collect();
+        let cur_h = self.canonical_chain.height;
+        let open_challenges: Vec<serde_json::Value> = self
+            .canonical_chain
+            .threshold_history
+            .iter()
+            .filter_map(|(anchor_id, rec)| {
+                if cur_h > rec.until {
+                    return None;
+                }
+                let qtn_core::threshold_history::EvidenceRecord::VetKdDelivery {
+                    derivation_anchor,
+                    response_deadline_height,
+                    proven_signers,
+                    resolved,
+                    ..
+                } = &rec.body
+                else {
+                    return None;
+                };
+                if *resolved
+                    || *response_deadline_height == 0
+                    || cur_h > *response_deadline_height
+                {
+                    return None;
+                }
+                let signers = self
+                    .canonical_chain
+                    .threshold_history
+                    .get(derivation_anchor)
+                    .and_then(|drec| match &drec.body {
+                        qtn_core::threshold_history::EvidenceRecord::Derivation {
+                            derivation,
+                            ..
+                        } => Some(derivation.signers.clone()),
+                        _ => None,
+                    })?;
+                Some(serde_json::json!({
+                    "delivery_anchor_hex": hex::encode(**anchor_id),
+                    "response_deadline_height": response_deadline_height,
+                    "signers": signers,
+                    "proven_signers": proven_signers,
+                }))
+            })
+            .collect();
         serde_json::json!({
             "chain_id": self.canonical_chain.chain_id,
             "height": self.canonical_chain.height,
@@ -2284,6 +2345,7 @@ impl QtnConsensusState {
             "vetkd_threshold": vetkd_threshold,
             "vetkd_epoch_remaining_slots": remaining_slots,
             "pending_orders": orders,
+            "open_vetkd_challenges": open_challenges,
         })
     }
 
@@ -3010,12 +3072,13 @@ impl QtnConsensusState {
         );
         if st.tip_digest != expected_tip
             && (cur_beacon_state != expected_beacon_state
-                || matches!(
+                || c.is_beacon_pool_op_stale(&op)
+                || (matches!(
                     op,
                     SystemOp::RegisterVetKdMaster { .. }
-                        | SystemOp::TransitionVetKdMasterStatus { .. }
                         | SystemOp::CompleteVetKdBatchHandover { .. }
-                ))
+                        | SystemOp::ReplenishVetKdMasterPool { .. }
+                ) && c.capture_beacon_op_preflight(&op).and_then(|p| p.verify(&op)).is_err()))
         {
             return Err("head advanced, retry against new state".into());
         }
@@ -3971,6 +4034,7 @@ impl QtnConsensusState {
                     | SystemOp::RegisterVetKdMaster { .. }
                     | SystemOp::TransitionVetKdMasterStatus { .. }
                     | SystemOp::CompleteVetKdBatchHandover { .. }
+                    | SystemOp::ReplenishVetKdMasterPool { .. }
             )
         }) {
             return Err("unauthorized standalone operation in Simplex proposal".into());
@@ -4613,6 +4677,8 @@ pub enum ArchiveRequest {
     Info(u64, oneshot::Sender<Option<FinalizedBlockInfo>>),
     /// Atomically anchored verifiable `QtnStateDb` proof (`KeyValueProof` or `ExclusionProof`).
     ProveState([u8; 32], oneshot::Sender<Option<AnchoredStateProof>>),
+    /// Multi-key `QtnStateDb` proofs anchored to one atomic commit turn (no intervening commit).
+    ProveStateMany(Vec<[u8; 32]>, oneshot::Sender<Option<Vec<AnchoredStateProof>>>),
     /// Point lookup for archive-only proof servers. No QMDB inclusion path is needed.
     ReadBeacon(
         [u8; 32],
@@ -6771,6 +6837,17 @@ where
                     }
                     ArchiveRequest::ProveState(state_key, reply) => {
                         reply.send_lossy(store.prove_state_key_anchored(&state_key).await.ok());
+                    }
+                    ArchiveRequest::ProveStateMany(keys, reply) => {
+                        let out = async {
+                            let mut proofs = Vec::with_capacity(keys.len());
+                            for k in keys {
+                                proofs.push(store.prove_state_key_anchored(&k).await.ok()?);
+                            }
+                            Some(proofs)
+                        }
+                        .await;
+                        reply.send_lossy(out);
                     }
                     ArchiveRequest::ProveBlockMmb(leaf_idx, reply) => {
                         reply.send_lossy(store.prove_block_inclusion_anchored(leaf_idx).await.ok());

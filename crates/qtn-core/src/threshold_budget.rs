@@ -71,10 +71,12 @@ impl VetKdMasterRecord {
         let mut usage = Accounting::genesis(*self.master_key_id);
         usage.signed_genesis = base.signed_genesis;
         usage.ceremonies.clone_from(&base.ceremonies);
-        usage.vetkd_policy.clone_from(&base.vetkd_policy);
-        if base.vetkd_active() {
-            usage.store_holds(&self.budget);
-        }
+        // Registered multi-masters (`K_1..K_16`) always carry an authoritative `MasterBudget`
+        // regardless of whether legacy `K_0` opted into `base.vetkd_policy`.
+        usage.vetkd_policy = Some(
+            VetKdPolicy::at_height(self.activated_height.max(1)).expect("non-zero activation"),
+        );
+        usage.store_holds(&self.budget);
         usage.master.used = self.budget.used;
         usage.master.retired = matches!(self.status, MasterLifecycleStatus::Retired { .. });
         usage.vetkd_epoch_used.clone_from(&self.epoch_slots_used);
@@ -184,16 +186,21 @@ pub(crate) fn verify_registered_queue<'a>(
     for rec in records {
         let b = &rec.budget;
         b.free()?;
+        let is_retired = matches!(rec.status, MasterLifecycleStatus::Retired { .. });
+        let slots_sum_invalid = if is_retired && rec.epoch_slots_used.is_empty() {
+            b.pending != 0 || b.pending_new != 0
+        } else {
+            rec.epoch_slots_used
+                .values()
+                .try_fold(0u64, |s, n| s.checked_add(*n))
+                != Some(b.used)
+        };
         if b.key_id != rec.master_key_id
             || !(1..=super::MASTER_LIMIT).contains(&rec.pool_capacity())
             || rec.epoch_slots_used.iter().any(|(&epoch, &n)| {
                 epoch == 0 || epoch > rec.activated_epoch || n == 0 || n > rec.pool_capacity()
             })
-            || rec
-                .epoch_slots_used
-                .values()
-                .try_fold(0u64, |s, n| s.checked_add(*n))
-                != Some(b.used)
+            || slots_sum_invalid
             || held.insert(rec.master_key_id, (rec, 0u64, 0u64)).is_some()
         {
             return Err("VETKD_REGISTERED_QUEUE_BUDGET_MISMATCH".into());

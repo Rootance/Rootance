@@ -18,8 +18,9 @@ use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen as _, SerDes as _};
 use qtn_core::beacon_pke::{
     assemble_beacon_round_pks, beacon_batch_manifest, beacon_deal_batch,
-    sign_beacon_batch_manifest, BeaconBatchParams, BeaconMemberBatchVault, BeaconPkBatchManifest,
-    BeaconRevealShare,
+    sign_beacon_batch_manifest, verify_and_sign_packed_round_reveal, verify_beacon_dealer_share,
+    BeaconBatchParams, BeaconDealerProof, BeaconMemberBatchVault, BeaconMerkleProof,
+    BeaconPkBatchManifest, BeaconRevealShare,
 };
 use qtn_core::shamir::NodeId;
 use rand::RngExt as _;
@@ -142,7 +143,7 @@ pub fn deal(
     data: &SignerVaultData,
     params: &BeaconBatchParams,
     recipients: &BTreeMap<NodeId, ByteBuf>,
-) -> Result<(Vec<ByteBuf>, BTreeMap<NodeId, ByteBuf>), String> {
+) -> Result<(Vec<ByteBuf>, BeaconDealerProof, BTreeMap<NodeId, ByteBuf>), String> {
     params.validate()?;
     if !params.members.contains(&data.node_id) || !recipients.keys().eq(params.members.iter()) {
         return Err("beacon dealing roster mismatch".into());
@@ -158,7 +159,7 @@ pub fn deal(
             ByteBuf::from(seal_share(&recipients[id], &aad, share)?),
         );
     }
-    Ok((dealing.pk_contributions, sealed))
+    Ok((dealing.pk_contributions, dealing.dealer_proof, sealed))
 }
 
 fn vault_key(chain_id: &str, data: &SignerVaultData, batch_id: u64) -> Result<Zeroizing<[u8; 32]>, String> {
@@ -187,8 +188,124 @@ fn vault_aad(chain_id: &str, node_id: NodeId, batch_id: u64) -> Vec<u8> {
     aad
 }
 
+fn round_vault_aad(chain_id: &str, node_id: NodeId, batch_id: u64, round: u64) -> Vec<u8> {
+    let mut aad = b"QTN-BEACON-ROUND-SHARE-V2|".to_vec();
+    aad.extend_from_slice(&(chain_id.len() as u32).to_be_bytes());
+    aad.extend_from_slice(chain_id.as_bytes());
+    aad.extend_from_slice(&node_id.to_be_bytes());
+    aad.extend_from_slice(&batch_id.to_be_bytes());
+    aad.extend_from_slice(&round.to_be_bytes());
+    aad
+}
+
 fn vault_path(dir: &Path, batch_id: u64) -> PathBuf {
     dir.join(format!("batch-{batch_id}.vault"))
+}
+
+fn round_share_path(dir: &Path, batch_id: u64, round: u64) -> PathBuf {
+    dir.join(format!("batch-{batch_id}.r{round}.share"))
+}
+
+#[derive(cbor2::Cbor)]
+struct ShardedBatchHeaderRepr {
+    #[cbor(key = 1)]
+    version: u8,
+    #[cbor(key = 2)]
+    node_id: NodeId,
+    #[cbor(key = 3)]
+    batch_id: u64,
+    #[cbor(key = 4)]
+    start_round: u64,
+    #[cbor(key = 5)]
+    end_round: u64,
+    #[cbor(key = 6)]
+    share_root: ByteArray<32>,
+}
+
+#[derive(cbor2::Cbor)]
+struct ShardedRoundShareRepr {
+    #[cbor(key = 1)]
+    round: u64,
+    #[cbor(key = 2)]
+    packed_se: ByteBuf,
+    #[cbor(key = 3)]
+    proof: BeaconMerkleProof,
+}
+
+impl Drop for ShardedRoundShareRepr {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.packed_se.as_mut_slice().zeroize();
+    }
+}
+
+fn write_encrypted_0600(
+    dir: &Path,
+    final_path: &Path,
+    key: &[u8; 32],
+    aad: &[u8],
+    plain: &[u8],
+) -> Result<(), String> {
+    let nonce: [u8; 12] = qtn_core::ring::os_seeded_rng().random();
+    let cipher = ChaCha20Poly1305::new_from_slice(key).map_err(|_| "beacon vault key")?;
+    let mut out = nonce.to_vec();
+    out.extend(
+        cipher
+            .encrypt(
+                (&nonce).into(),
+                Payload { msg: plain, aad },
+            )
+            .map_err(|_| "beacon vault encryption failed")?,
+    );
+    let file_name = final_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("beacon.vault");
+    let tmp = dir.join(format!("{file_name}.tmp-{}", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp)
+        .map_err(|e| format!("beacon vault write: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|_| "beacon vault chmod failed".to_string())?;
+    }
+    f.write_all(&out)
+        .and_then(|_| f.sync_all())
+        .map_err(|e| format!("beacon vault write: {e}"))?;
+    std::fs::rename(&tmp, final_path).map_err(|e| format!("beacon vault rename: {e}"))?;
+    Ok(())
+}
+
+fn read_decrypted_file(
+    path: &Path,
+    key: &[u8; 32],
+    aad: &[u8],
+    missing_msg: &str,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let raw = std::fs::read(path).map_err(|_| missing_msg.to_string())?;
+    if raw.len() < 12 + 16 {
+        return Err("beacon vault corrupt".into());
+    }
+    let cipher = ChaCha20Poly1305::new_from_slice(key).map_err(|_| "beacon vault key")?;
+    cipher
+        .decrypt(
+            raw[..12].try_into().map_err(|_| "beacon vault corrupt")?,
+            Payload {
+                msg: &raw[12..],
+                aad,
+            },
+        )
+        .map(Zeroizing::new)
+        .map_err(|_| "beacon vault failed authentication".into())
 }
 
 fn store_vault(
@@ -209,101 +326,95 @@ fn store_vault(
     #[cfg(not(unix))]
     std::fs::create_dir_all(dir).map_err(|e| format!("beacon vault dir: {e}"))?;
 
-    let plain = vault.to_bytes()?;
     let key = vault_key(chain_id, data, vault.batch_id)?;
+    for (round, packed_se, proof) in vault.export_packed_rounds()? {
+        let repr = ShardedRoundShareRepr {
+            round,
+            packed_se: ByteBuf::from(packed_se.to_vec()),
+            proof,
+        };
+        let plain = Zeroizing::new(
+            cbor2::to_canonical_vec(&repr).map_err(|e| format!("BEACON_ROUND_CBOR: {e}"))?,
+        );
+        let r_aad = round_vault_aad(chain_id, data.node_id, vault.batch_id, round);
+        let r_path = round_share_path(dir, vault.batch_id, round);
+        write_encrypted_0600(dir, &r_path, &key, &r_aad, &plain)?;
+    }
+
+    let hdr = ShardedBatchHeaderRepr {
+        version: 2,
+        node_id: vault.node_id,
+        batch_id: vault.batch_id,
+        start_round: vault.start_round,
+        end_round: vault.end_round,
+        share_root: ByteArray::new(vault.share_root()),
+    };
+    let hdr_plain =
+        cbor2::to_canonical_vec(&hdr).map_err(|e| format!("BEACON_HEADER_CBOR: {e}"))?;
     let aad = vault_aad(chain_id, data.node_id, vault.batch_id);
-    let nonce: [u8; 12] = qtn_core::ring::os_seeded_rng().random();
-    let cipher =
-        ChaCha20Poly1305::new_from_slice(key.as_slice()).map_err(|_| "beacon vault key")?;
-    let mut out = nonce.to_vec();
-    out.extend(
-        cipher
-            .encrypt(
-                (&nonce).into(),
-                Payload {
-                    msg: plain.as_slice(),
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| "beacon vault encryption failed")?,
-    );
     let path = vault_path(dir, vault.batch_id);
-    let tmp = dir.join(format!(
-        "batch-{}.vault.tmp-{}",
-        vault.batch_id,
-        std::process::id()
-    ));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    let mut f = opts
-        .open(&tmp)
-        .map_err(|e| format!("beacon vault write: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("beacon vault chmod: {e}"))?;
-    }
-    f.write_all(&out)
-        .and_then(|_| f.sync_all())
-        .map_err(|e| format!("beacon vault write: {e}"))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("beacon vault rename: {e}"))?;
+    write_encrypted_0600(dir, &path, &key, &aad, &hdr_plain)?;
     if let Ok(d) = std::fs::File::open(dir) {
         let _ = d.sync_all();
     }
     Ok(())
 }
 
-fn load_vault(
+enum LoadedBatchHeader {
+    Sharded(ShardedBatchHeaderRepr),
+    Legacy(Box<BeaconMemberBatchVault>),
+}
+
+fn load_batch_header(
     chain_id: &str,
     dir: &Path,
     data: &SignerVaultData,
     batch_id: u64,
-) -> Result<BeaconMemberBatchVault, String> {
-    let raw = std::fs::read(vault_path(dir, batch_id))
-        .map_err(|_| format!("no beacon share for batch {batch_id}"))?;
-    if raw.len() < 12 + 16 {
-        return Err("beacon vault corrupt".into());
-    }
+) -> Result<LoadedBatchHeader, String> {
     let key = vault_key(chain_id, data, batch_id)?;
     let aad = vault_aad(chain_id, data.node_id, batch_id);
-    let cipher =
-        ChaCha20Poly1305::new_from_slice(key.as_slice()).map_err(|_| "beacon vault key")?;
-    let plain = Zeroizing::new(
-        cipher
-            .decrypt(
-                raw[..12].try_into().map_err(|_| "beacon vault corrupt")?,
-                Payload {
-                    msg: &raw[12..],
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| "beacon vault failed authentication")?,
-    );
+    let plain = read_decrypted_file(
+        &vault_path(dir, batch_id),
+        &key,
+        &aad,
+        &format!("no beacon share for batch {batch_id}"),
+    )?;
+    if let Ok(hdr) = cbor2::from_slice::<ShardedBatchHeaderRepr>(&plain) {
+        if hdr.version == 2 {
+            if hdr.node_id != data.node_id || hdr.batch_id != batch_id || hdr.start_round >= hdr.end_round {
+                return Err("beacon vault belongs to another member or batch".into());
+            }
+            return Ok(LoadedBatchHeader::Sharded(hdr));
+        }
+    }
     let vault = BeaconMemberBatchVault::from_bytes(&plain)?;
     if vault.node_id != data.node_id || vault.batch_id != batch_id {
         return Err("beacon vault belongs to another member or batch".into());
     }
-    Ok(vault)
+    Ok(LoadedBatchHeader::Legacy(Box::new(vault)))
 }
 
-/// Opens this member's shares from every dealer, aggregates and persists them, and returns the
-/// share-commitment root that goes into the manifest.
-///
-/// Refuses to overwrite an already-active or past batch (`params.batch_id <= active_batch_id`),
-/// and only erases shares strictly superseded on-chain (`< active_batch_id`, or `id + 1 < new`
-/// when no batch is active yet) so an active on-chain batch's vault is never deleted prematurely.
-pub fn accept(
+fn parse_batch_artifact_id(file_name: &str) -> Option<u64> {
+    let rest = file_name.strip_prefix("batch-")?;
+    if let Some(id_str) = rest.strip_suffix(".vault") {
+        return id_str.parse::<u64>().ok();
+    }
+    let (id_str, tail) = rest.split_once(".r")?;
+    let round_str = tail.strip_suffix(".share")?;
+    let _ = round_str.parse::<u64>().ok()?;
+    id_str.parse::<u64>().ok()
+}
+
+/// Opens this member's shares from every dealer, verifies each dealer's batched Feldman proof
+/// (when `dealer_outputs` is supplied), aggregates and persists per-round sharded shares, and
+/// returns the share-commitment root that goes into the manifest.
+pub fn accept_verified(
     chain_id: &str,
     data: &SignerVaultData,
     dir: &Path,
     params: &BeaconBatchParams,
     sealed: &BTreeMap<NodeId, ByteBuf>,
+    dealer_outputs: &BTreeMap<NodeId, (Vec<ByteBuf>, BeaconDealerProof)>,
     active_batch_id: Option<u64>,
 ) -> Result<[u8; 32], String> {
     params.validate()?;
@@ -316,14 +427,29 @@ pub fn accept(
     if !sealed.keys().eq(params.members.iter()) {
         return Err("beacon dealings incomplete".into());
     }
+    if !dealer_outputs.is_empty() && !dealer_outputs.keys().eq(params.members.iter()) {
+        return Err("beacon dealer proofs incomplete".into());
+    }
     let digest = params_digest(chain_id, params)?;
     let mut opened = Vec::with_capacity(sealed.len());
     for (dealer, s) in sealed {
-        opened.push(open_share(
+        let share = open_share(
             &data.kem_dk,
             &share_aad(&digest, *dealer, data.node_id),
             s,
-        )?);
+        )?;
+        if let Some((pk_contribs, proof)) = dealer_outputs.get(dealer) {
+            verify_beacon_dealer_share(
+                chain_id,
+                params,
+                data.node_id,
+                &share,
+                pk_contribs,
+                proof,
+            )
+            .map_err(|e| format!("dealer {dealer} failed Feldman verification: {e}"))?;
+        }
+        opened.push(share);
     }
     let bufs: Vec<&[u8]> = opened.iter().map(|b| b.as_slice()).collect();
     let vault = BeaconMemberBatchVault::aggregate(params, data.node_id, &bufs)?;
@@ -331,11 +457,7 @@ pub fn accept(
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
-            let old = name
-                .to_str()
-                .and_then(|n| n.strip_prefix("batch-"))
-                .and_then(|n| n.strip_suffix(".vault"))
-                .and_then(|n| n.parse::<u64>().ok());
+            let old = name.to_str().and_then(parse_batch_artifact_id);
             let should_delete = match (old, active_batch_id) {
                 (Some(id), Some(aid)) => id < aid && id != params.batch_id,
                 (Some(id), None) => id.saturating_add(1) < params.batch_id,
@@ -349,6 +471,26 @@ pub fn accept(
     Ok(vault.share_root())
 }
 
+/// Convenience wrapper without explicit `dealer_outputs` (used by local storage unit tests).
+pub fn accept(
+    chain_id: &str,
+    data: &SignerVaultData,
+    dir: &Path,
+    params: &BeaconBatchParams,
+    sealed: &BTreeMap<NodeId, ByteBuf>,
+    active_batch_id: Option<u64>,
+) -> Result<[u8; 32], String> {
+    accept_verified(
+        chain_id,
+        data,
+        dir,
+        params,
+        sealed,
+        &BTreeMap::new(),
+        active_batch_id,
+    )
+}
+
 /// Signs `manifest` only if it is exactly the manifest for `params`, this member's own share
 /// root, and the `batch_pk_root` this member recomputes from every public contribution.
 pub fn sign(
@@ -359,8 +501,11 @@ pub fn sign(
     contributions: &BTreeMap<NodeId, Vec<ByteBuf>>,
     manifest: &BeaconPkBatchManifest,
 ) -> Result<ByteBuf, String> {
-    let vault = load_vault(chain_id, dir, data, params.batch_id)?;
-    if manifest.member_share_roots.get(&data.node_id).map(|r| **r) != Some(vault.share_root()) {
+    let local_root = match load_batch_header(chain_id, dir, data, params.batch_id)? {
+        LoadedBatchHeader::Sharded(hdr) => *hdr.share_root,
+        LoadedBatchHeader::Legacy(v) => v.share_root(),
+    };
+    if manifest.member_share_roots.get(&data.node_id).map(|r| **r) != Some(local_root) {
         return Err("manifest does not commit to this member's share".into());
     }
     let (_, batch_pk_root, _) = assemble_beacon_round_pks(params, contributions)?;
@@ -374,7 +519,9 @@ pub fn sign(
     sign_beacon_batch_manifest(chain_id, manifest, &seed)
 }
 
-/// Reveals this member's share of `round` (the driver calls it only once the round is frozen).
+/// Reveals this member's share of `round` (called only once L1 proves `round` frozen at
+/// `latest_strong_beacon_round + 1 == round`), physically erasing all finalized past round shares
+/// `< round` while keeping `round` idempotently revealable until L1 advances past `round`.
 pub fn reveal(
     chain_id: &str,
     data: &SignerVaultData,
@@ -383,13 +530,66 @@ pub fn reveal(
     round: u64,
     expected_root: &[u8; 32],
 ) -> Result<BeaconRevealShare, String> {
-    let vault = load_vault(chain_id, dir, data, batch_id)?;
-    if vault.share_root() != *expected_root {
-        return Err("local beacon share differs from finalized commitment".into());
-    }
     let mut seed = Zeroizing::new([0u8; 32]);
     seed.copy_from_slice(data.auth_sk_seed.as_slice());
-    vault.reveal_round(chain_id, round, &seed)
+    match load_batch_header(chain_id, dir, data, batch_id)? {
+        LoadedBatchHeader::Sharded(hdr) => {
+            if *hdr.share_root != *expected_root {
+                return Err("local beacon share differs from finalized commitment".into());
+            }
+            if round < hdr.start_round || round >= hdr.end_round {
+                return Err(format!("BEACON_SHARE_MISSING_ROUND: {round}"));
+            }
+            for past in hdr.start_round..round {
+                let past_path = round_share_path(dir, batch_id, past);
+                if past_path.exists() {
+                    let _ = std::fs::remove_file(&past_path);
+                }
+            }
+            let key = vault_key(chain_id, data, batch_id)?;
+            let r_aad = round_vault_aad(chain_id, data.node_id, batch_id, round);
+            let r_plain = read_decrypted_file(
+                &round_share_path(dir, batch_id, round),
+                &key,
+                &r_aad,
+                &format!("BEACON_SHARE_MISSING_ROUND: {round}"),
+            )?;
+            let repr: ShardedRoundShareRepr =
+                cbor2::from_slice(&r_plain).map_err(|_| "beacon round share corrupt".to_string())?;
+            if repr.round != round {
+                return Err("beacon round share mismatch".into());
+            }
+            verify_and_sign_packed_round_reveal(
+                chain_id,
+                hdr.node_id,
+                hdr.batch_id,
+                hdr.start_round,
+                hdr.end_round,
+                &hdr.share_root,
+                round,
+                &repr.packed_se,
+                repr.proof.clone(),
+                &seed,
+            )
+        }
+        LoadedBatchHeader::Legacy(mut vault) => {
+            if vault.share_root() != *expected_root {
+                return Err("local beacon share differs from finalized commitment".into());
+            }
+            let mut erased_any = false;
+            for past in vault.start_round..round {
+                if vault.remaining_rounds().any(|r| r == past) {
+                    vault.discard_round(past);
+                    erased_any = true;
+                }
+            }
+            let share = vault.reveal_round(chain_id, round, &seed)?;
+            if erased_any {
+                store_vault(chain_id, dir, data, &vault)?;
+            }
+            Ok(share)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -455,45 +655,66 @@ mod tests {
                 threshold: 2,
                 members: vec![1, 2],
             };
-            let (_, s1) = deal(chain_id, &m1, &params, &recipients).unwrap();
-            let (_, s2) = deal(chain_id, &m2, &params, &recipients).unwrap();
+            let (pk1, prf1, s1) = deal(chain_id, &m1, &params, &recipients).unwrap();
+            let (pk2, prf2, s2) = deal(chain_id, &m2, &params, &recipients).unwrap();
             let sealed = BTreeMap::from([(1, s1[&1].clone()), (2, s2[&1].clone())]);
-            (params, sealed)
+            let outputs = BTreeMap::from([(1, (pk1, prf1)), (2, (pk2, prf2))]);
+            (params, sealed, outputs)
         };
 
         // 1. Accept batch 1 (cold start, no active batch yet); check 0600 permissions & reveal.
-        let (p1, s1) = deal_for_m1(1, 1);
-        let root1 = accept(chain_id, &m1, &dir, &p1, &s1, None).unwrap();
+        let (p1, s1, o1) = deal_for_m1(1, 1);
+        let root1 = accept_verified(chain_id, &m1, &dir, &p1, &s1, &o1, None).unwrap();
         let v1_path = vault_path(&dir, 1);
         assert!(v1_path.is_file());
+        assert!(round_share_path(&dir, 1, 1).is_file());
+        assert!(round_share_path(&dir, 1, 2).is_file());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
             let mode = std::fs::metadata(&v1_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "beacon share vault must be chmod 0600");
+            let rmode = std::fs::metadata(round_share_path(&dir, 1, 1))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(rmode, 0o600, "per-round beacon share file must be chmod 0600");
         }
         assert!(reveal(chain_id, &m1, &dir, 1, 1, &[0; 32]).is_err());
         reveal(chain_id, &m1, &dir, 1, 1, &root1).unwrap();
+        // Revealing round 1 again (e.g. crash retry before L1 finalizes round 1) remains idempotent!
+        reveal(chain_id, &m1, &dir, 1, 1, &root1).unwrap();
 
         // 2. Refuse to overwrite active batch 1.
-        assert!(accept(chain_id, &m1, &dir, &p1, &s1, Some(1))
+        assert!(accept_verified(chain_id, &m1, &dir, &p1, &s1, &o1, Some(1))
             .unwrap_err()
             .contains("refusing to overwrite active or past beacon batch"));
 
         // 3. Accept batch 3 while batch 1 is STILL active on-chain (e.g. batch 2 skipped):
-        //    batch-1.vault MUST NOT be deleted!
-        let (p3, s3) = deal_for_m1(3, 3);
-        accept(chain_id, &m1, &dir, &p3, &s3, Some(1)).unwrap();
+        //    batch-1.vault MUST NOT be deleted, and revealing round 2 physically erases round 1!
+        let (p3, s3, o3) = deal_for_m1(3, 3);
+        accept_verified(chain_id, &m1, &dir, &p3, &s3, &o3, Some(1)).unwrap();
         assert!(
             v1_path.is_file(),
             "active on-chain batch-1.vault must be preserved when accepting batch 3"
         );
         reveal(chain_id, &m1, &dir, 1, 2, &root1).unwrap();
+        assert!(
+            !round_share_path(&dir, 1, 1).exists(),
+            "revealing round 2 must physically erase finalized past round 1"
+        );
+        assert!(round_share_path(&dir, 1, 2).is_file());
 
-        // 4. Once on-chain active batch advances to 3, accepting batch 4 prunes superseded batch 1.
-        let (p4, s4) = deal_for_m1(4, 5);
-        let root4 = accept(chain_id, &m1, &dir, &p4, &s4, Some(3)).unwrap();
+        // 4. Once on-chain active batch advances to 3, accepting batch 4 prunes superseded batch 1
+        //    (both header and remaining per-round share files).
+        let (p4, s4, o4) = deal_for_m1(4, 5);
+        let root4 = accept_verified(chain_id, &m1, &dir, &p4, &s4, &o4, Some(3)).unwrap();
         assert!(!v1_path.exists(), "superseded batch-1.vault should now be pruned");
+        assert!(
+            !round_share_path(&dir, 1, 2).exists(),
+            "superseded batch-1 round share files should now be pruned"
+        );
         assert!(vault_path(&dir, 3).is_file());
         assert!(vault_path(&dir, 4).is_file());
 

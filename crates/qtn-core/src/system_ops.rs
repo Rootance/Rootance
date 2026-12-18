@@ -298,6 +298,20 @@ pub enum SystemOp {
         #[cbor(key = 46)]
         readiness_signatures: std::collections::BTreeMap<crate::shamir::NodeId, ByteBuf>,
     },
+    /// Replenishes intra-epoch perturbation pool slots (`new_pool_slots > current_pool_slots`)
+    /// and updates per-member anchor commitments for a live registered multi-master `PQ-vetKD` key.
+    ReplenishVetKdMasterPool {
+        #[cbor(key = 47)]
+        target_master_key_id: ByteArray<32>,
+        #[cbor(key = 49)]
+        target_epoch: u64,
+        #[cbor(key = 52)]
+        new_pool_slots: u64,
+        #[cbor(key = 53)]
+        anchor_commitments: std::collections::BTreeMap<crate::shamir::NodeId, ByteArray<32>>,
+        #[cbor(key = 46)]
+        readiness_signatures: std::collections::BTreeMap<crate::shamir::NodeId, ByteBuf>,
+    },
 }
 
 impl SystemOp {
@@ -327,6 +341,7 @@ impl SystemOp {
             Self::RegisterVetKdMaster { .. } => "RegisterVetKdMaster",
             Self::TransitionVetKdMasterStatus { .. } => "TransitionVetKdMasterStatus",
             Self::CompleteVetKdBatchHandover { .. } => "CompleteVetKdBatchHandover",
+            Self::ReplenishVetKdMasterPool { .. } => "ReplenishVetKdMasterPool",
         }
     }
 
@@ -988,13 +1003,12 @@ impl QuantumTrustChain {
                 height,
                 readiness_signatures,
             } => {
-                if Some(*height) != self.height.checked_add(1) {
-                    return Err("INVALID_TRANSITION_HEIGHT".into());
-                }
+                let exec_h = self.height.checked_add(1).ok_or("block height overflow")?;
                 self.transition_vetkd_master_status(
                     target_master_key_id.as_ref(),
                     *new_status,
                     *height,
+                    exec_h,
                     readiness_signatures,
                     dirty.as_deref_mut(),
                 )?;
@@ -1009,6 +1023,22 @@ impl QuantumTrustChain {
                     *target_epoch,
                     master_anchors,
                     master_pairs,
+                    readiness_signatures,
+                    dirty.as_deref_mut(),
+                )?;
+            }
+            SystemOp::ReplenishVetKdMasterPool {
+                target_master_key_id,
+                target_epoch,
+                new_pool_slots,
+                anchor_commitments,
+                readiness_signatures,
+            } => {
+                self.replenish_vetkd_master_pool(
+                    target_master_key_id.as_ref(),
+                    *target_epoch,
+                    *new_pool_slots,
+                    anchor_commitments,
                     readiness_signatures,
                     dirty.as_deref_mut(),
                 )?;

@@ -274,13 +274,29 @@ impl<E: Context> IsolatedSignerVault<E> {
         let claim = contrib.claim()?;
         // `V02`: Persist `(decision, epoch, session_id, slot_id, delta_z_digest, transcript_digest, output_digest)`
         // durably in `vault_meta` BEFORE returning the optimistic share!
-        if self.imported_mode() {
+        let is_public_tpk = e.beacon_round.is_some()
+            || qtn_core::chain_kernel::parse_chain_timelock_utc_scope(
+                &e.context.chain_id,
+                enforced_scope,
+            )
+            .is_some_and(|_| {
+                (identity.is_empty()
+                    || identity == qtn_core::pq_vetkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY)
+                    && *tpk
+                        == qtn_core::pq_vetkd::derive_public_transport_keypair(
+                            &e.context.chain_id,
+                            enforced_scope,
+                            identity,
+                        )
+                        .0
+            });
+        if self.imported_mode() && !is_public_tpk {
             self.save_dispute_input(
                 &frame,
                 &crate::signer_vault::DisputeInput {
                     decision: d.clone(),
                     input: qtn_core::pq_vetkd::protocol::ShareInput::from_call(call, d)?,
-                    mpk: mpk.clone(),
+                    mpk_digest: mpk.mpk_digest,
                     versions: auth.state.pair_versions.clone(),
                     delta: ByteBuf::from(delta_z_packed.to_vec()),
                     ciphertext: ciphertext.clone(),
@@ -288,6 +304,17 @@ impl<E: Context> IsolatedSignerVault<E> {
             )
             .await?;
         }
+        let retain_through = if is_public_tpk {
+            e.attempt_deadline
+        } else {
+            e.attempt_deadline
+                .saturating_add(
+                    qtn_core::threshold_history::VETKD_DISPUTE_CHALLENGE_WINDOW_BLOCKS,
+                )
+                .saturating_add(
+                    qtn_core::threshold_history::VETKD_DISPUTE_RESPONSE_WINDOW_BLOCKS,
+                )
+        };
         self.record_frame_binding(
             &frame,
             &VetKdDerivedBinding {
@@ -299,14 +326,8 @@ impl<E: Context> IsolatedSignerVault<E> {
                 transcript_digest: serde_bytes::ByteArray::new(transcript_digest),
                 output_digest: claim.output_digest,
                 path: Some(contrib.delivery_path()?),
-                retain_through: e
-                    .attempt_deadline
-                    .saturating_add(
-                        qtn_core::threshold_history::VETKD_DISPUTE_CHALLENGE_WINDOW_BLOCKS,
-                    )
-                    .saturating_add(
-                        qtn_core::threshold_history::VETKD_DISPUTE_RESPONSE_WINDOW_BLOCKS,
-                    ),
+                retain_through,
+                public_tpk_verified: is_public_tpk,
             },
         )
         .await?;
@@ -433,7 +454,7 @@ impl<E: Context> IsolatedSignerVault<E> {
             return Err("VETKD_DISPUTE_DELTA_Z_BINDING_MISMATCH".into());
         }
         if frame.epoch != self.data.epoch {
-            let proof = self.archived_dispute(&frame, input).await?;
+            let proof = self.archived_dispute(&frame, input, mpk).await?;
             if proof.claim()?.output_digest != binding.output_digest
                 || proof.delta_z_packed.as_slice() != delta_z_packed
             {

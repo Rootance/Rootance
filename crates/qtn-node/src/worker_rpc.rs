@@ -131,6 +131,13 @@ pub enum Job {
         #[cbor(key = 21)]
         delta_z_packed: ByteBuf,
     },
+    /// Automatically loads the retained `(ShareInput, delta_z_packed)` request archived locally by
+    /// the holder, generates/loads the post-delivery dispute STARK proof, and returns a canonical
+    /// `SystemPrimitivePayload::SubmitVetKdDisputeProof` CBOR payload ready for operator submission.
+    ProveRetainedDeliveryAuto {
+        #[cbor(key = 49)]
+        delivery_anchor: Id,
+    },
     ProveDisputedDerivation {
         #[cbor(key = 2)]
         call_id: u64,
@@ -235,7 +242,7 @@ pub enum Job {
         #[cbor(key = 41)]
         recipients: BTreeMap<u32, ByteBuf>,
     },
-    /// Opens, aggregates and persists this member's shares from every dealer.
+    /// Opens, verifies each dealer's Feldman proof, aggregates and persists this member's shares.
     BeaconAccept {
         #[cbor(key = 40)]
         params: qtn_core::beacon_pke::BeaconBatchParams,
@@ -246,6 +253,10 @@ pub enum Job {
         #[cbor(key = 47)]
         #[serde(default)]
         active_batch_id: Option<u64>,
+        #[cbor(key = 51)]
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        dealer_outputs:
+            BTreeMap<u32, (Vec<ByteBuf>, qtn_core::beacon_pke::BeaconDealerProof)>,
     },
     /// Signs the batch manifest after recomputing `batch_pk_root` from every contribution.
     BeaconSign {
@@ -438,6 +449,9 @@ pub enum Reply {
         pk_contributions: Vec<ByteBuf>,
         #[cbor(key = 73)]
         sealed: BTreeMap<u32, ByteBuf>,
+        #[cbor(key = 77)]
+        #[serde(default)]
+        dealer_proof: qtn_core::beacon_pke::BeaconDealerProof,
     },
     BeaconAccepted {
         #[cbor(key = 74)]
@@ -450,6 +464,10 @@ pub enum Reply {
     BeaconRevealed {
         #[cbor(key = 76)]
         share: qtn_core::beacon_pke::BeaconRevealShare,
+    },
+    RetainedDisputePayload {
+        #[cbor(key = 78)]
+        dispute_payload: ByteBuf,
     },
     SampleGPreparation {
         #[cbor(key = 39)]
@@ -1444,8 +1462,12 @@ impl WorkerNetwork {
             .validate(self.genesis.vetkd_mpk.master_key_id()?)?;
         g.threshold_accounting.require_active(Some(&state), slot)?;
         head.still_fresh()?;
-        v.checkpoint(h, d, g.threshold_accounting.master.used, scope)
-            .await?;
+        let used = if v.imported_mode() {
+            0
+        } else {
+            g.threshold_accounting.master.used
+        };
+        v.checkpoint(h, d, used, scope).await?;
         v.erase_superseded(pass).await
     }
     /// Resolve a staged rotation at worker startup. A failed test keeps
@@ -1945,9 +1967,10 @@ impl WorkerNetwork {
                 if matches!(job, Job::Sweep) {
                     let previous = v.verified_checkpoint()?.map(|c| c.3);
                     // A spare holder may never have signed an order. Its
-                    // pinned issuer identifies the initial sweep challenge.
-                    if let Some(binding) =
-                        previous.or_else(|| v.data.offline.as_ref().map(|k| *k.key_id))
+                    // pinned issuer (or first imported master) identifies the initial sweep challenge.
+                    if let Some(binding) = previous
+                        .or_else(|| v.data.offline.as_ref().map(|k| *k.key_id))
+                        .or_else(|| v.imported_mode().then(|| v.first_imported_master_id()).flatten())
                     {
                         // Fixture holders may have no offline transcript. Bind
                         // them to this chain via the verified local identity below.
@@ -1971,9 +1994,26 @@ impl WorkerNetwork {
                         if !g.threshold_accounting.signed_genesis || g.height != height {
                             return Err("invalid sweep checkpoint".into());
                         }
-                        let scoped_sweep = v.imported_mode() && previous.is_some();
-                        let scope = if scoped_sweep {
+                        let scoped_sweep = v.imported_mode();
+                        let scope = if scoped_sweep && previous.is_some() {
                             binding
+                        } else if scoped_sweep {
+                            let DecodedStateEntry::CommitteeEpoch(state) =
+                                head.lookup(&proofs, comm_state_key(Slot::VetKd))?
+                            else {
+                                return Err("missing sweep committee".into());
+                            };
+                            let who = state.members.get(&node).ok_or("missing sweep member")?;
+                            let DecodedStateEntry::L2Signer(mut m) =
+                                head.lookup(&proofs, signer_state_key(who))?
+                            else {
+                                return Err("missing signer".into());
+                            };
+                            if let Some(ek) = state.transport_keys.get(&node) {
+                                m.kem_ek = ek.clone();
+                            }
+                            v.local_identity(&self.genesis.chain_id, Id::new(binding), &state, &m)?
+                                .0
                         } else if previous.is_none() || v.data.offline.is_none() {
                             let slot = v.data.key_slot;
                             let DecodedStateEntry::CommitteeEpoch(state) =
@@ -2249,32 +2289,78 @@ impl WorkerNetwork {
                     contribution: proof,
                 });
             }
+            Job::ProveRetainedDeliveryAuto { delivery_anchor } => {
+                if v.data.key_slot != Slot::VetKd {
+                    return Err("expected vetKD holder".into());
+                }
+                let action =
+                    action_digest("ProveRetainedDelivery", v.data.node_id, &delivery_anchor)?;
+                let (head, proofs) =
+                    self.fresh_with_history(v, 0, action, Some(delivery_anchor))?;
+                let (d, state, input, output) =
+                    head.historical_delivery(&proofs, delivery_anchor, v.data.node_id)?;
+                let (share_input, delta_z_packed) = v.load_retained_dispute_request(&d).await?;
+                if share_input.digest()? != input {
+                    return Err("wrong historical delivery input".into());
+                }
+                let mpk: qtn_core::pq_vetkd::PqVetKdMasterPublicKey =
+                    cbor2::from_slice(&state.public_key_bytes).map_err(|e| e.to_string())?;
+                let contribution = v
+                    .prove_disputed_derivation_post_delivery(
+                        &d,
+                        &share_input,
+                        mpk.for_epoch(&state)?.as_ref(),
+                        &state.pair_versions,
+                        &delta_z_packed,
+                    )
+                    .await?;
+                if contribution.claim()?.output_digest != output {
+                    return Err("wrong historical delivery output".into());
+                }
+                let (head, proofs) =
+                    self.fresh_with_history(v, 0, action, Some(delivery_anchor))?;
+                head.historical_delivery(&proofs, delivery_anchor, v.data.node_id)?;
+                let tx_payload =
+                    qtn_core::chain_kernel::SystemPrimitivePayload::SubmitVetKdDisputeProof {
+                        delivery_anchor,
+                        share_input,
+                        contribution,
+                    };
+                return Ok(Reply::RetainedDisputePayload {
+                    dispute_payload: ByteBuf::from(
+                        cbor2::to_canonical_vec(&tx_payload).map_err(|e| e.to_string())?,
+                    ),
+                });
+            }
             Job::BeaconIdentity => {
                 let (auth_pk, kem_ek) = crate::signer_beacon::identity(&v.data)?;
                 return Ok(Reply::BeaconIdentity { auth_pk, kem_ek });
             }
             Job::BeaconDeal { params, recipients } => {
                 self.beacon_member(v)?;
-                let (pk_contributions, sealed) =
+                let (pk_contributions, dealer_proof, sealed) =
                     crate::signer_beacon::deal(&chain_id, &v.data, &params, &recipients)?;
                 return Ok(Reply::BeaconDealt {
                     pk_contributions,
                     sealed,
+                    dealer_proof,
                 });
             }
             Job::BeaconAccept {
                 params,
                 sealed,
                 active_batch_id,
+                dealer_outputs,
             } => {
                 let dir = self.beacon_member(v)?;
                 self.confirm_beacon_batch(v, active_batch_id)?;
-                let root = crate::signer_beacon::accept(
+                let root = crate::signer_beacon::accept_verified(
                     &chain_id,
                     &v.data,
                     dir,
                     &params,
                     &sealed,
+                    &dealer_outputs,
                     active_batch_id,
                 )?;
                 return Ok(Reply::BeaconAccepted {

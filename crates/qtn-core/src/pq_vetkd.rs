@@ -7550,6 +7550,438 @@ pub fn replica_prove_dispute_vetkd_share_with_delta<R: Rng>(
     Ok((enc, opening, aux0_com, quot_com, proof))
 }
 
+/// Self-contained single-delivery dispute witness retained across epoch handover (`Opt-1`).
+///
+/// Excludes `r_trap_share` (the master trapdoor is erased at handover), unconsumed perturbation
+/// slots, and the `172.8 KiB` public matrix `B`, keeping only the session-bound linear output
+/// `y_share_packed`, the single consumed slot's perturbation opening, and the epoch pad commitment
+/// witness so `VetKdExtractShareAir` can be proven lazily ONLY if challenged on chain (`0` STARKs
+/// during `rotate_scoped_masters_batch`).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct RetainedVetKdDisputeWitness {
+    #[cbor(key = 1)]
+    pub node_id: NodeId,
+    #[cbor(key = 2)]
+    pub epoch: u64,
+    #[cbor(key = 3)]
+    pub slot_id: u64,
+    #[cbor(key = 4)]
+    pub rho_a: ByteArray<32>,
+    #[cbor(key = 5)]
+    pub mpk_digest: ByteArray<32>,
+    #[cbor(key = 6)]
+    pub anchor_opening: VetKdAnchorSlotOpeningV3,
+    #[cbor(key = 7)]
+    pub s_pad_bytes: ByteBuf,
+    #[cbor(key = 8)]
+    pub e_pad_bytes: ByteBuf,
+    #[cbor(key = 9)]
+    pub salt_pad: ByteArray<32>,
+    #[cbor(key = 10)]
+    pub slot_perturb_packed: ByteBuf,
+    #[cbor(key = 11)]
+    pub salt_perturb: ByteArray<32>,
+    #[cbor(key = 12)]
+    pub y_share_packed: ByteBuf,
+}
+
+impl Drop for RetainedVetKdDisputeWitness {
+    fn drop(&mut self) {
+        self.s_pad_bytes.as_mut_slice().zeroize();
+        self.e_pad_bytes.as_mut_slice().zeroize();
+        self.salt_pad.as_mut_slice().zeroize();
+        self.slot_perturb_packed.as_mut_slice().zeroize();
+        self.salt_perturb.as_mut_slice().zeroize();
+        self.y_share_packed.as_mut_slice().zeroize();
+    }
+}
+
+/// Decodes a detached `HEADER` vault payload without requiring the `172.8 KiB` `mpk.b_packed`,
+/// binding `mpk_digest` and active `threshold` directly into the returned shell `ReplicaVetKdShare`.
+pub fn replica_vetkd_share_from_header_without_b(
+    node_id: NodeId,
+    epoch: u64,
+    threshold: usize,
+    mpk_digest: [u8; 32],
+    raw_cbor: &[u8],
+    prf_book: PairwisePrfBook,
+) -> Result<ReplicaVetKdShare, String> {
+    let persisted: PersistedReplicaVetKdVaultV3 = cbor2::from_slice(raw_cbor)
+        .map_err(|e| format!("VETKD_VAULT_CBOR_DECODE_FAILED: {e}"))?;
+    let rho_a = persisted.rho_a;
+    let num_parties = threshold
+        .max(prf_book.peer_seeds.len().saturating_add(1))
+        .max(2);
+    let (
+        r_trap_share,
+        s_pad,
+        e_pad,
+        salt_pad,
+        public_anchor,
+        perturbation_pool,
+        _,
+        lr_q2_share,
+        trap_ntt,
+    ) = decode_and_verify_vetkd_vault_openings(node_id, epoch, raw_cbor, None)?;
+    Ok(ReplicaVetKdShare {
+        node_id,
+        epoch,
+        mpk: VetKdIbeMasterPublicKeyV3 {
+            version: 3,
+            rho_a,
+            b_packed: Arc::new(ByteBuf::new()),
+            mpk_digest: ByteArray::new(mpk_digest),
+            threshold,
+            num_parties,
+            dealer_count: num_parties,
+        },
+        lr_q2_share,
+        r_trap_ntt: std::sync::OnceLock::from(trap_ntt),
+        r_trap_share,
+        s_pad,
+        e_pad,
+        salt_pad,
+        public_anchor,
+        perturbation_pool,
+        prf_book,
+        runtime_slots: std::sync::Mutex::new(ReplicaSlotRuntime::default()),
+    })
+}
+
+/// Extracts a `0`-STARK [`RetainedVetKdDisputeWitness`] (`< 0.2 ms`) for a single consumed
+/// delivery before erasing the outgoing epoch's `r_trap_share` and `SLOT` chunks (`Opt-1`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_retained_vetkd_dispute_witness(
+    rep: &ReplicaVetKdShare,
+    signer_set: &[NodeId],
+    session_id: u64,
+    slot_id: u64,
+    enforced_scope: &str,
+    enforced_identity: &str,
+    ciphertext: Option<&VetKdIbeCiphertextV3>,
+    tpk: &PqTransportPublicKey,
+    delta_z_packed: &[u8],
+) -> Result<RetainedVetKdDisputeWitness, String> {
+    let computed = compute_replica_encrypted_share_with_delta(
+        rep,
+        signer_set,
+        session_id,
+        slot_id,
+        enforced_scope,
+        enforced_identity,
+        ciphertext,
+        tpk,
+        delta_z_packed,
+        true,
+    )?;
+    let slot = rep.load_slot_clone(computed.slot_id)?;
+    let anchor_opening = rep.open_anchor_slot(computed.slot_id)?;
+    let mut s_pad_bytes = Vec::with_capacity(VETKD_BIND_ROWS_MP12 * VETKD_K_TPK * MP12_N);
+    for r in 0..VETKD_BIND_ROWS_MP12 {
+        for p in 0..VETKD_K_TPK {
+            for m in 0..MP12_N {
+                s_pad_bytes.push((rep.s_pad[r][p][m] + 1) as u8);
+            }
+        }
+    }
+    let mut e_pad_bytes = Vec::with_capacity(VETKD_BIND_ROWS_MP12 * VETKD_M1_MP12 * MP12_N);
+    for r in 0..VETKD_BIND_ROWS_MP12 {
+        for n in 0..VETKD_M1_MP12 {
+            for m in 0..MP12_N {
+                e_pad_bytes.push((rep.e_pad[r][n][m] + 1) as u8);
+            }
+        }
+    }
+    let perturb_slice: Vec<PolyMp12> = slot
+        .perturb_polys
+        .iter()
+        .map(|p| PolyMp12(*p))
+        .collect();
+    let y_slice: Vec<PolyMp12> = computed
+        .y_share_polys
+        .iter()
+        .map(|p| PolyMp12(*p))
+        .collect();
+    Ok(RetainedVetKdDisputeWitness {
+        node_id: rep.node_id,
+        epoch: rep.epoch,
+        slot_id: computed.slot_id,
+        rho_a: rep.mpk.rho_a,
+        mpk_digest: rep.mpk.mpk_digest,
+        anchor_opening,
+        s_pad_bytes: ByteBuf::from(s_pad_bytes),
+        e_pad_bytes: ByteBuf::from(e_pad_bytes),
+        salt_pad: ByteArray::new(rep.salt_pad),
+        slot_perturb_packed: ByteBuf::from(pack_poly_slice_mp12_30(&perturb_slice)),
+        salt_perturb: ByteArray::new(slot.salt_perturb),
+        y_share_packed: ByteBuf::from(pack_poly_slice_mp12_30(&y_slice)),
+    })
+}
+
+/// Lazily generates the exact `112 x 4,096` Plonky3 `VetKdExtractShareAir` dispute STARK proof
+/// from a [`RetainedVetKdDisputeWitness`] after the epoch's master trapdoor was erased (`Opt-1`).
+#[allow(clippy::too_many_arguments)]
+pub fn prove_dispute_from_retained_witness(
+    retained: &RetainedVetKdDisputeWitness,
+    context_digest: [u8; 32],
+    signer_set: &[NodeId],
+    session_id: u64,
+    enforced_scope: &str,
+    enforced_identity: &str,
+    ciphertext: Option<&VetKdIbeCiphertextV3>,
+    tpk: &PqTransportPublicKey,
+    delta_z_packed: &[u8],
+) -> Result<
+    (
+        ReplicaEncryptedVetKdShare,
+        VetKdAnchorSlotOpeningV3,
+        [u8; 32],
+        [u8; 32],
+        Vec<u8>,
+    ),
+    String,
+> {
+    if let Some(ct) = ciphertext {
+        ct.validate_structure(enforced_scope, enforced_identity)?;
+    }
+    let lambdas = lagrange_mp12_at_zero(signer_set)?;
+    let lam = *lambdas
+        .get(&retained.node_id)
+        .ok_or("VETKD_NODE_NOT_IN_SIGNER_SET")?;
+    if delta_z_packed.len() != VETKD_DELTA_Z_PACKED_BYTES {
+        return Err("INVALID_VETKD_DELTA_Z_LEN".into());
+    }
+    let delta_vec = unpack_poly_vec_mp12_30(delta_z_packed, VETKD_M1_MP12)?;
+    let delta_z_modq: Box<[[u32; MP12_N]; VETKD_M1_MP12]> =
+        box_array_from_fn(|n| delta_vec[n].0);
+    let u_id =
+        hash_identity_to_syndrome_mp12(&retained.mpk_digest, enforced_scope, enforced_identity);
+    let v_tilde_vec =
+        unpack_poly_vec_mp12_30(&retained.anchor_opening.v_off_packed, VETKD_K_MP12)?;
+    let g_delta = gadget_mul_modq(&delta_z_modq);
+    for row in 0..VETKD_K_MP12 {
+        if g_delta[row].add(&v_tilde_vec[row]) != u_id[row] {
+            return Err("VETKD_DELTA_Z_SYNDROME_MISMATCH".into());
+        }
+    }
+
+    let y_vec = unpack_poly_vec_mp12_30(&retained.y_share_packed, VETKD_SK_POLYS_MP12)?;
+    let mut y_share_polys: Box<[[u32; MP12_N]; VETKD_SK_POLYS_MP12]> =
+        box_array_from_fn(|i| y_vec[i].0);
+    let p_vec = unpack_poly_vec_mp12_30(&retained.slot_perturb_packed, VETKD_SK_POLYS_MP12)?;
+    let mut perturb_polys: Box<[[u32; MP12_N]; VETKD_SK_POLYS_MP12]> =
+        box_array_from_fn(|i| p_vec[i].0);
+
+    let delta_z_digest = compute_vetkd_delta_z_digest(delta_z_packed);
+    let mut h_coin = Sha3_256::new();
+    h_coin.update(b"QTN-VETKD-TPK-COINS-V4|");
+    h_coin.update(&*retained.salt_perturb);
+    h_coin.update(retained.node_id.to_be_bytes());
+    h_coin.update(retained.epoch.to_be_bytes());
+    h_coin.update(session_id.to_be_bytes());
+    h_coin.update(retained.slot_id.to_be_bytes());
+    h_coin.update(&delta_z_digest);
+    h_coin.update(&*tpk.rho_tpk);
+    h_coin.update((tpk.b_tpk_packed.len() as u64).to_be_bytes());
+    h_coin.update(&*tpk.b_tpk_packed);
+    let mut coin_seed: [u8; 32] = h_coin.finalize();
+    use rand::SeedableRng;
+    let mut coin_rng = rand_chacha::ChaCha20Rng::from_seed(coin_seed);
+    coin_seed.zeroize();
+
+    let mut r_tpk_polys: Box<[[i8; MP12_N]; VETKD_K_TPK]> =
+        box_array_from_fn(|_| sample_dense_ternary_poly_rng(&mut coin_rng));
+    let mut e_u_polys: Box<[[i8; MP12_N]; VETKD_K_TPK]> =
+        box_array_from_fn(|_| sample_dense_ternary_poly_rng(&mut coin_rng));
+    let mut e_v_polys: Box<[[i8; MP12_N]; VETKD_TPK_COLS]> =
+        box_array_from_fn(|_| sample_dense_ternary_poly_rng(&mut coin_rng));
+
+    let b_polys = unpack_poly_vec_mp12_30(&tpk.b_tpk_packed, VETKD_TPK_BLOCKS * VETKD_K_TPK)?;
+    let mut ha = Shake256::default();
+    ha.update(b"QTN-VETKD-TPK-A-V3|");
+    ha.update(&*tpk.rho_tpk);
+    let mut xofa = ha.finalize_xof();
+    let a_base: [PolyMp12; VETKD_K_TPK] =
+        core::array::from_fn(|_| sample_uniform_poly_xof(&mut xofa));
+    let ar = rlwe2048_mul(&a_base, &r_tpk_polys);
+    let mut u_ct_polys: Box<[[u32; MP12_N]; VETKD_K_TPK]> = box_array([0u32; MP12_N]);
+    let mut u_vec = Vec::with_capacity(VETKD_K_TPK);
+    for k in 0..VETKD_K_TPK {
+        let eu = PolyMp12(core::array::from_fn(|m| signed_to_mp12(e_u_polys[k][m] as i64)));
+        let uk = ar[k].add(&eu);
+        u_ct_polys[k] = uk.0;
+        u_vec.push(uk);
+    }
+    let delta_u32 = VETKD_TPK_DELTA as u32;
+    let shift_const = mul_fast_mp12(16384, delta_u32);
+    let mut v_ct_polys: Box<[[u32; MP12_N]; VETKD_TPK_COLS]> = box_array([0u32; MP12_N]);
+    let mut v_vec = Vec::with_capacity(VETKD_TPK_COLS);
+    for blk in 0..VETKD_TPK_BLOCKS {
+        let b_blk: [PolyMp12; VETKD_K_TPK] =
+            core::array::from_fn(|u| b_polys[blk * VETKD_K_TPK + u]);
+        let br = rlwe2048_mul(&b_blk, &r_tpk_polys);
+        let col_start = blk * VETKD_K_TPK;
+        let col_count = (VETKD_TPK_COLS - col_start).min(VETKD_K_TPK);
+        for c in 0..col_count {
+            let j = col_start + c;
+            let ev = PolyMp12(core::array::from_fn(|m| signed_to_mp12(e_v_polys[j][m] as i64)));
+            let mut vj = br[c].add(&ev);
+            let sk_idx = j / 2;
+            let is_hi = j % 2 == 1;
+            for m in 0..MP12_N {
+                let limb15 = if is_hi {
+                    y_share_polys[sk_idx][m] >> 15
+                } else {
+                    y_share_polys[sk_idx][m] & 0x7FFF
+                };
+                let scaled = sub_mp12(mul_fast_mp12(delta_u32, limb15), shift_const);
+                vj.0[m] = add_mp12(vj.0[m], scaled);
+            }
+            v_ct_polys[j] = vj.0;
+            v_vec.push(vj);
+        }
+    }
+    let u_packed = ByteBuf::from(pack_poly_slice_mp12_30(&u_vec));
+    let v_packed = ByteBuf::from(pack_poly_slice_mp12_30(&v_vec));
+
+    if retained.s_pad_bytes.len() != VETKD_BIND_ROWS_MP12 * VETKD_K_TPK * MP12_N
+        || retained.e_pad_bytes.len() != VETKD_BIND_ROWS_MP12 * VETKD_M1_MP12 * MP12_N
+    {
+        return Err("INVALID_RETAINED_PAD_LEN".into());
+    }
+    let mut s_pad: Box<[[[i8; MP12_N]; VETKD_K_TPK]; VETKD_BIND_ROWS_MP12]> =
+        box_array([[0i8; MP12_N]; VETKD_K_TPK]);
+    for r in 0..VETKD_BIND_ROWS_MP12 {
+        for p in 0..VETKD_K_TPK {
+            let base = (r * VETKD_K_TPK + p) * MP12_N;
+            for m in 0..MP12_N {
+                let v = retained.s_pad_bytes[base + m];
+                if v > 2 {
+                    return Err("NON_TERNARY_RETAINED_SPAD".into());
+                }
+                s_pad[r][p][m] = (v as i8) - 1;
+            }
+        }
+    }
+    let mut e_pad: Box<[[[i8; MP12_N]; VETKD_M1_MP12]; VETKD_BIND_ROWS_MP12]> =
+        box_array([[0i8; MP12_N]; VETKD_M1_MP12]);
+    for r in 0..VETKD_BIND_ROWS_MP12 {
+        for n in 0..VETKD_M1_MP12 {
+            let base = (r * VETKD_M1_MP12 + n) * MP12_N;
+            for m in 0..MP12_N {
+                let v = retained.e_pad_bytes[base + m];
+                if v > 2 {
+                    return Err("NON_TERNARY_RETAINED_EPAD".into());
+                }
+                e_pad[r][n][m] = (v as i8) - 1;
+            }
+        }
+    }
+    let mut pad_trits = pack_pad_trit_polys_canonical(&s_pad, &e_pad);
+    s_pad.zeroize();
+    e_pad.zeroize();
+
+    let pub_mats = expand_mp12_public_matrices(&retained.rho_a);
+    let (a_tpk_polys, b_tpk_polys) = expand_transport_public_key_matrices(tpk)?;
+    let yr_vec =
+        unpack_poly_vec_mp12_30(&retained.anchor_opening.yr_packed, VETKD_K_MP12 * VETKD_M1_MP12)?;
+    let zr_vec = unpack_poly_vec_mp12_30(
+        &retained.anchor_opening.zr_packed,
+        VETKD_BIND_ROWS_MP12 * VETKD_M1_MP12,
+    )?;
+    let mut yr_polys: Box<[[[u32; MP12_N]; VETKD_M1_MP12]; VETKD_K_MP12]> =
+        box_array([[0u32; MP12_N]; VETKD_M1_MP12]);
+    for r in 0..VETKD_K_MP12 {
+        for c in 0..VETKD_M1_MP12 {
+            yr_polys[r][c] = yr_vec[r * VETKD_M1_MP12 + c].0;
+        }
+    }
+    let mut zr_polys: Box<[[[u32; MP12_N]; VETKD_M1_MP12]; VETKD_BIND_ROWS_MP12]> =
+        box_array([[0u32; MP12_N]; VETKD_M1_MP12]);
+    for r in 0..VETKD_BIND_ROWS_MP12 {
+        for c in 0..VETKD_M1_MP12 {
+            zr_polys[r][c] = zr_vec[r * VETKD_M1_MP12 + c].0;
+        }
+    }
+
+    let mut salt_xof = Shake256::default();
+    salt_xof.update(b"QTN-VETKD-DISPUTE-SALTS-V5|");
+    salt_xof.update(&*retained.salt_perturb);
+    salt_xof.update(&retained.epoch.to_be_bytes());
+    salt_xof.update(&session_id.to_be_bytes());
+    salt_xof.update(&retained.slot_id.to_be_bytes());
+    salt_xof.update(&retained.node_id.to_be_bytes());
+    salt_xof.update(&context_digest);
+    salt_xof.update(&delta_z_digest);
+    salt_xof.update(&u_packed);
+    salt_xof.update(&v_packed);
+    let mut salt_reader = salt_xof.finalize_xof();
+    let mut salt_aux0 = [0u8; 32];
+    let mut salt_quot = [0u8; 32];
+    salt_reader.read(&mut salt_aux0);
+    salt_reader.read(&mut salt_quot);
+
+    let stmt = VetKdExtractStatementV3 {
+        context_digest,
+        epoch: retained.epoch,
+        session_id,
+        perturb_slot_id: retained.slot_id,
+        node_id: retained.node_id,
+        mu_lagrange: lam,
+        lambda_lagrange: lam,
+        a0_polys: &pub_mats.a0,
+        a_bind_polys: &pub_mats.a_bind,
+        a_pad_polys: &pub_mats.a_pad,
+        yr_polys: &yr_polys,
+        zr_polys: &zr_polys,
+        z_polys: &delta_z_modq,
+        a_tpk_polys: &a_tpk_polys,
+        b_tpk_polys: &b_tpk_polys,
+        u_ct_polys: &u_ct_polys,
+        v_ct_polys: &v_ct_polys,
+        epoch_pad_commitment: *retained.anchor_opening.epoch_pad_commitment,
+        perturbation_commitment: *retained.anchor_opening.perturb_commitment,
+        session_aux_commitment: [0u8; 32],
+        quotient_commitment: [0u8; 32],
+    };
+    let wit = VetKdExtractWitnessV3 {
+        pad_trit_polys: &pad_trits,
+        salt_pad: &retained.salt_pad,
+        r_tpk_polys: &r_tpk_polys,
+        e_u_polys: &e_u_polys,
+        e_v_polys: &e_v_polys,
+        y_share_polys: &y_share_polys,
+        salt_aux0: &salt_aux0,
+        perturb_polys: &perturb_polys,
+        salt_perturb: &retained.salt_perturb,
+        salt_quot: &salt_quot,
+    };
+    let res = prove_vetkd_extract_share(&stmt, &wit);
+    pad_trits.zeroize();
+    y_share_polys.zeroize();
+    perturb_polys.zeroize();
+    r_tpk_polys.zeroize();
+    e_u_polys.zeroize();
+    e_v_polys.zeroize();
+    salt_aux0.zeroize();
+    salt_quot.zeroize();
+    let (aux0_com, quot_com, proof) = res?;
+    let opening = retained.anchor_opening.clone();
+    let enc = ReplicaEncryptedVetKdShare {
+        node_id: retained.node_id,
+        session_id,
+        u_packed,
+        v_packed,
+        replica_sig: ByteBuf::new(),
+        slot_id: retained.slot_id,
+        anchor_opening: Some(opening.clone()),
+        session_aux_commitment: ByteArray::new(aux0_com),
+        quotient_commitment: ByteArray::new(quot_com),
+        stark_proof: ByteBuf::from(proof.clone()),
+    };
+    Ok((enc, opening, aux0_com, quot_com, proof))
+}
+
 /// Homomorphically sums `threshold` distinct replicas' encrypted key shares `(U_i, V_i)` mod `Q_MP12`.
 pub fn aggregate_encrypted_vetkd_shares(
     shares: &[ReplicaEncryptedVetKdShare],

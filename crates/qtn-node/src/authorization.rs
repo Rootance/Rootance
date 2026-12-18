@@ -311,8 +311,7 @@ impl VerifiedHead {
         if e.registered_hold.is_none() {
             return Ok(None);
         }
-        if !usage.vetkd_active()
-            || e.context.key_slot != qtn_core::committee::ThresholdKeySlot::VetKd
+        if e.context.key_slot != qtn_core::committee::ThresholdKeySlot::VetKd
             || e.context.key_id == usage.master.master_key_id
         {
             return Err("invalid registered master order".into());

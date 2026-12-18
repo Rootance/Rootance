@@ -150,7 +150,7 @@ impl WorkerNetwork {
         let (height, digest) = head.checkpoint();
         let (_, _, _, scope) = v.verified_checkpoint()?.ok_or("missing pool checkpoint")?;
         head.still_fresh()?;
-        v.checkpoint(height, digest, g.threshold_accounting.master.used, scope)
+        v.checkpoint_accounting(height, digest, &g.threshold_accounting, scope)
             .await?;
         v.accept_pool(next, proposed).await
     }

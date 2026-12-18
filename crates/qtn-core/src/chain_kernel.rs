@@ -92,6 +92,10 @@ pub use crate::state_delta::{
     NS_BEACON, NS_BEACON_BUF,
 };
 use crate::system_ops::{compute_system_ops_root, GatewayFeeRecord, SystemOp};
+
+/// Bounded finality window (`64` blocks, `~2 min` at 2 s slots) during which a quorum-signed
+/// multi-master `TransitionVetKdMasterStatus` operation remains valid after `signed_height`.
+pub const VETKD_MASTER_OP_HEIGHT_WINDOW_BLOCKS: u64 = 64;
 pub use crate::block::{
     build_tx_inclusion_proof, compute_receipts_subtree_root, compute_tx_subtree_root,
     tx_id_leaf_hash, verify_block_body_and_invariants, verify_block_body_and_invariants_with_clock,
@@ -445,7 +449,7 @@ fn spent_scheduled_pulse(
     })
 }
 
-pub(crate) fn parse_chain_timelock_utc_scope(chain_id: &str, enforced_scope: &str) -> Option<u64> {
+pub fn parse_chain_timelock_utc_scope(chain_id: &str, enforced_scope: &str) -> Option<u64> {
     let rest = enforced_scope.strip_prefix("chain:")?;
     let (embedded_chain, inner) = rest.split_once('|')?;
     if embedded_chain != chain_id {
@@ -4854,6 +4858,28 @@ impl QuantumTrustChain {
         Ok(h.finalize().into())
     }
 
+    /// Canonical committee signing digest for `SystemOp::ReplenishVetKdMasterPool`.
+    pub fn vetkd_master_pool_replenish_digest(
+        chain_id: &str,
+        target_master_key_id: &Hash256,
+        target_epoch: u64,
+        new_pool_slots: u64,
+        anchor_commitments: &BTreeMap<NodeId, ByteArray<32>>,
+    ) -> Result<Hash256, String> {
+        use sha3::Digest;
+        let raw = cbor2::to_canonical_vec(anchor_commitments)
+            .map_err(|e| format!("VETKD_MASTER_REPLENISH_CBOR: {e}"))?;
+        let mut h = Sha3_256::new();
+        h.update(b"QTN-VETKD-MASTER-REPLENISH-V1|");
+        h.update((chain_id.len() as u32).to_be_bytes());
+        h.update(chain_id.as_bytes());
+        h.update(target_master_key_id);
+        h.update(target_epoch.to_be_bytes());
+        h.update(new_pool_slots.to_be_bytes());
+        h.update(&raw);
+        Ok(h.finalize().into())
+    }
+
     fn verify_committee_quorum_sigs_with(
         threshold: usize,
         auth_pks: &BTreeMap<NodeId, [u8; PK_BYTES]>,
@@ -4935,13 +4961,18 @@ impl QuantumTrustChain {
                 new_status,
                 height,
                 ..
-            } => *height <= self.height || self
-                .vetkd_masters
-                .get(target_master_key_id.as_ref())
-                .is_none_or(|rec| {
-                    rec.status == *new_status
-                        || matches!(rec.status, MasterLifecycleStatus::Retired { .. })
-                }),
+            } => {
+                *height == 0
+                    || self.height.saturating_add(1)
+                        > height.saturating_add(VETKD_MASTER_OP_HEIGHT_WINDOW_BLOCKS)
+                    || self
+                        .vetkd_masters
+                        .get(target_master_key_id.as_ref())
+                        .is_none_or(|rec| {
+                            rec.status == *new_status
+                                || matches!(rec.status, MasterLifecycleStatus::Retired { .. })
+                        })
+            }
             SystemOp::CompleteVetKdBatchHandover { target_epoch, .. } => {
                 let mut has_live = false;
                 for rec in self.vetkd_masters.values() {
@@ -4954,6 +4985,26 @@ impl QuantumTrustChain {
                     }
                 }
                 !has_live
+            }
+            SystemOp::ReplenishVetKdMasterPool {
+                target_master_key_id,
+                target_epoch,
+                new_pool_slots,
+                ..
+            } => {
+                let cur_ep = self
+                    .committee_epochs
+                    .get(&ThresholdKeySlot::VetKd)
+                    .map(|st| st.epoch);
+                cur_ep != Some(*target_epoch)
+                    || self
+                        .vetkd_masters
+                        .get(target_master_key_id.as_ref())
+                        .is_none_or(|rec| {
+                            matches!(rec.status, MasterLifecycleStatus::Retired { .. })
+                                || rec.activated_epoch != *target_epoch
+                                || *new_pool_slots <= rec.pool_capacity()
+                        })
             }
             _ => false,
         }
@@ -5089,6 +5140,35 @@ impl QuantumTrustChain {
                     live_masters,
                 }
             }
+            SystemOp::ReplenishVetKdMasterPool {
+                target_master_key_id,
+                ..
+            } => {
+                let rec = self
+                    .vetkd_masters
+                    .get(target_master_key_id.as_ref())
+                    .ok_or("UNKNOWN_VETKD_MASTER")?;
+                let threshold = vetkd_committee
+                    .map(|(_, t)| t)
+                    .unwrap_or(self.vetkd_mpk.threshold)
+                    .max(1);
+                BeaconOpPreflightKind::ReplenishVetKdMasterPool {
+                    roster_ids: self
+                        .committee_epochs
+                        .get(&ThresholdKeySlot::VetKd)
+                        .ok_or("MISSING_VETKD_COMMITTEE")?
+                        .members
+                        .keys()
+                        .copied()
+                        .collect(),
+                    active_committee_epoch: vetkd_committee.map(|(ep, _)| ep),
+                    master_activated_epoch: rec.activated_epoch,
+                    master_status: rec.status,
+                    current_pool_capacity: rec.pool_capacity(),
+                    threshold,
+                    auth_pks,
+                }
+            }
             _ => return Err("unsupported beacon system op".into()),
         };
         Ok(BeaconOpPreflight { chain_id, kind })
@@ -5145,7 +5225,7 @@ impl QuantumTrustChain {
         if rec.generation == 0 || rec.status != MasterLifecycleStatus::Active {
             return Err("INVALID_VETKD_MASTER_REGISTRATION_STATE".into());
         }
-        if rec.activated_height > self.height.saturating_add(1) {
+        if rec.activated_height == 0 || rec.activated_height > self.height.saturating_add(1) {
             return Err("INVALID_VETKD_ACTIVATION_HEIGHT".into());
         }
         if !rec.epoch_slots_used.is_empty()
@@ -5164,9 +5244,7 @@ impl QuantumTrustChain {
         {
             return Err("VETKD_MASTER_KEY_OR_RHO_MISMATCH".into());
         }
-        if !rec.pair_commitments.is_empty() {
-            VetKdMasterRecord::validate_pair_roots(&rec.pair_commitments, &rec.anchor_commitments)?;
-        }
+        VetKdMasterRecord::validate_pair_roots(&rec.pair_commitments, &rec.anchor_commitments)?;
         let expected_budget = MasterBudget::prepare(rec.master_key_id, rec.purpose)?;
         if rec.budget != expected_budget {
             return Err("INVALID_INITIAL_VETKD_BUDGET".into());
@@ -5265,15 +5343,24 @@ impl QuantumTrustChain {
     }
 
     /// Transitions a registered master through its signed lifecycle.
+    /// `signed_height` is the committee-signed anchor height; `executing_height` must lie within
+    /// `[signed_height, signed_height + VETKD_MASTER_OP_HEIGHT_WINDOW_BLOCKS]`.
     pub(crate) fn transition_vetkd_master_status(
         &mut self,
         key_id: &Hash256,
         new_status: crate::pq_vetkd::lifecycle::MasterLifecycleStatus,
-        height: u64,
+        signed_height: u64,
+        executing_height: u64,
         readiness_signatures: &BTreeMap<NodeId, ByteBuf>,
         mut dirty: Option<&mut DirtyStateTracker>,
     ) -> Result<(), String> {
         use crate::pq_vetkd::lifecycle::MasterLifecycleStatus;
+        if signed_height == 0
+            || executing_height < signed_height
+            || executing_height > signed_height.saturating_add(VETKD_MASTER_OP_HEIGHT_WINDOW_BLOCKS)
+        {
+            return Err("INVALID_TRANSITION_HEIGHT".into());
+        }
         let current_status = self
             .vetkd_masters
             .get(key_id)
@@ -5282,7 +5369,7 @@ impl QuantumTrustChain {
         let has_open_orders = self.has_vetkd_open_orders(key_id);
         match (current_status, new_status) {
             (MasterLifecycleStatus::Active, MasterLifecycleStatus::ExtractOnly { sunset_height }) => {
-                if sunset_height <= height {
+                if sunset_height <= executing_height || sunset_height <= signed_height {
                     return Err("INVALID_VETKD_SUNSET_HEIGHT".into());
                 }
             }
@@ -5290,7 +5377,11 @@ impl QuantumTrustChain {
                 MasterLifecycleStatus::ExtractOnly { sunset_height },
                 MasterLifecycleStatus::Retired { retired_height },
             ) => {
-                if retired_height != height || height < sunset_height {
+                if retired_height < sunset_height
+                    || signed_height < sunset_height
+                    || retired_height > executing_height
+                    || executing_height < sunset_height
+                {
                     return Err("VETKD_MASTER_BEFORE_SUNSET".into());
                 }
                 if has_open_orders {
@@ -5299,18 +5390,95 @@ impl QuantumTrustChain {
             }
             _ => return Err("INVALID_VETKD_STATUS_TRANSITION".into()),
         }
-        let digest =
-            Self::vetkd_master_status_transition_digest(&self.chain_id, key_id, new_status, height)?;
+        let digest = Self::vetkd_master_status_transition_digest(
+            &self.chain_id,
+            key_id,
+            new_status,
+            signed_height,
+        )?;
         self.verify_vetkd_committee_quorum_sigs(
             &digest,
             b"QTN-VETKD-MASTER-STATUS-SIG-V1",
             readiness_signatures,
         )?;
-        self.vetkd_masters.get_mut(key_id).unwrap().status = new_status;
+        let rec = self.vetkd_masters.get_mut(key_id).unwrap();
+        rec.status = new_status;
+        if matches!(new_status, MasterLifecycleStatus::Retired { .. }) {
+            // Reclaim the 172.8 KiB public matrix B and per-epoch routing maps once retired,
+            // preserving `master_key_id`, `mpk_digest`, `purpose`, `retired_height`, and `budget`.
+            rec.mpk.b_packed = Arc::new(ByteBuf::new());
+            rec.anchor_commitments.clear();
+            rec.pair_commitments.clear();
+            rec.epoch_slots_used.clear();
+        }
         self.rebuild_vetkd_directory_summary();
         if let Some(d) = dirty.as_deref_mut() {
             d.vetkd_masters.insert(*key_id);
             d.vetkd_directory_dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Replenishes intra-epoch perturbation pool slots for a live registered multi-master key.
+    pub(crate) fn replenish_vetkd_master_pool(
+        &mut self,
+        key_id: &Hash256,
+        target_epoch: u64,
+        new_pool_slots: u64,
+        anchor_commitments: &BTreeMap<NodeId, ByteArray<32>>,
+        readiness_signatures: &BTreeMap<NodeId, ByteBuf>,
+        mut dirty: Option<&mut DirtyStateTracker>,
+    ) -> Result<(), String> {
+        use crate::pq_vetkd::lifecycle::MasterLifecycleStatus;
+        let state = self
+            .committee_epochs
+            .get(&ThresholdKeySlot::VetKd)
+            .ok_or("MISSING_VETKD_COMMITTEE")?;
+        if target_epoch == 0 || target_epoch != state.epoch {
+            return Err(format!(
+                "VETKD_MASTER_EPOCH_MISMATCH: target={target_epoch} active={}",
+                state.epoch
+            ));
+        }
+        let rec = self
+            .vetkd_masters
+            .get(key_id)
+            .ok_or("UNKNOWN_VETKD_MASTER")?;
+        if matches!(rec.status, MasterLifecycleStatus::Retired { .. }) {
+            return Err("VETKD_MASTER_RETIRED".into());
+        }
+        if rec.activated_epoch != target_epoch {
+            return Err(format!(
+                "VETKD_MASTER_EPOCH_MISMATCH: master_epoch={} target={target_epoch}",
+                rec.activated_epoch
+            ));
+        }
+        let cur_cap = rec.pool_capacity();
+        if new_pool_slots <= cur_cap || new_pool_slots > crate::threshold::MASTER_LIMIT {
+            return Err(format!(
+                "VETKD_POOL_REPLENISH_INVALID_CAPACITY: new={new_pool_slots} current={cur_cap}"
+            ));
+        }
+        if !anchor_commitments.keys().eq(state.members.keys()) {
+            return Err("INVALID_VETKD_MASTER_ANCHORS".into());
+        }
+        let digest = Self::vetkd_master_pool_replenish_digest(
+            &self.chain_id,
+            key_id,
+            target_epoch,
+            new_pool_slots,
+            anchor_commitments,
+        )?;
+        self.verify_vetkd_committee_quorum_sigs(
+            &digest,
+            b"QTN-VETKD-MASTER-REPLENISH-SIG-V1",
+            readiness_signatures,
+        )?;
+        let rec = self.vetkd_masters.get_mut(key_id).unwrap();
+        rec.pool_slots = Some(new_pool_slots);
+        rec.anchor_commitments = anchor_commitments.clone();
+        if let Some(d) = dirty.as_deref_mut() {
+            d.vetkd_masters.insert(*key_id);
         }
         Ok(())
     }
@@ -7511,6 +7679,7 @@ impl QuantumTrustChain {
                         | SystemOp::RegisterVetKdMaster { .. }
                         | SystemOp::TransitionVetKdMasterStatus { .. }
                         | SystemOp::CompleteVetKdBatchHandover { .. }
+                        | SystemOp::ReplenishVetKdMasterPool { .. }
                 )
             })
         {
@@ -7568,13 +7737,31 @@ impl QuantumTrustChain {
         snap.threshold_accounting
             .verify_vetkd_queue(snap.height, &snap.pending_syscalls)?;
         for rec in &snap.vetkd_masters {
+            let is_retired = matches!(
+                rec.status,
+                crate::pq_vetkd::lifecycle::MasterLifecycleStatus::Retired { .. }
+            );
+            let mpk_id_ok = if is_retired && rec.mpk.b_packed.is_empty() {
+                rec.anchor_commitments.is_empty()
+                    && rec.pair_commitments.is_empty()
+                    && rec.budget.pending == 0
+                    && rec.budget.pending_new == 0
+            } else {
+                rec.mpk.master_key_id()? == *rec.master_key_id
+            };
             if rec.master_key_id == snap.threshold_accounting.master.master_key_id
-                || rec.mpk.master_key_id()? != *rec.master_key_id || rec.mpk.rho_a != self.vetkd_mpk.rho_a
-                || rec.generation == 0 || rec.activated_epoch == 0 {
+                || !mpk_id_ok
+                || rec.mpk.rho_a != self.vetkd_mpk.rho_a
+                || rec.generation == 0
+                || rec.activated_epoch == 0
+            {
                 return Err("INVALID_VETKD_REGISTRY_SNAPSHOT".into());
             }
-            if !rec.pair_commitments.is_empty() {
-                VetKdMasterRecord::validate_pair_roots(&rec.pair_commitments, &rec.anchor_commitments)?;
+            if !is_retired {
+                VetKdMasterRecord::validate_pair_roots(
+                    &rec.pair_commitments,
+                    &rec.anchor_commitments,
+                )?;
             }
         }
         crate::threshold::verify_registered_queue(&snap.vetkd_masters, &snap.pending_syscalls)?;
@@ -8918,8 +9105,26 @@ impl QuantumTrustChain {
                         }
                     }
                 }
-                SystemOp::TransitionVetKdMasterStatus { height, .. } if *height != new_height => {
-                    return Err("INVALID_TRANSITION_HEIGHT".into());
+                SystemOp::TransitionVetKdMasterStatus {
+                    height,
+                    new_status,
+                    ..
+                } => {
+                    if *height == 0
+                        || new_height < *height
+                        || new_height
+                            > height.saturating_add(VETKD_MASTER_OP_HEIGHT_WINDOW_BLOCKS)
+                    {
+                        return Err("INVALID_TRANSITION_HEIGHT".into());
+                    }
+                    if let crate::pq_vetkd::lifecycle::MasterLifecycleStatus::ExtractOnly {
+                        sunset_height,
+                    } = new_status
+                    {
+                        if *sunset_height <= new_height {
+                            return Err("INVALID_VETKD_SUNSET_HEIGHT".into());
+                        }
+                    }
                 }
                 SystemOp::SettleEphemeralBeaconRound {
                     round,
@@ -9272,6 +9477,7 @@ impl QuantumTrustChain {
                         | SystemOp::RegisterVetKdMaster { .. }
                         | SystemOp::TransitionVetKdMasterStatus { .. }
                         | SystemOp::CompleteVetKdBatchHandover { .. }
+                        | SystemOp::ReplenishVetKdMasterPool { .. }
                 )
             {
                 rejected_pre_sys_op_errors
@@ -10704,7 +10910,7 @@ impl QuantumTrustChain {
                     ..
                 } = &tx.payload
                 {
-                    if !simplex || !accounting.vetkd_active() {
+                    if !simplex || (registered_key.is_none() && !accounting.vetkd_active()) {
                         return Err("MASTER_NOT_READY".into());
                     }
                     let tpk = transport.resolve_legacy(&self.chain_id, scope, sub_identity)?;
@@ -14191,8 +14397,13 @@ impl QuantumTrustChain {
                                 })
                             }
                             QueuedThresholdSyscall::VetKdDerive { .. } => {
+                                // Only genuine master retirement (or missing master) invalidates an
+                                // in-flight order; during the 1-block epoch gap between
+                                // `ActivateResharedEpoch` and `CompleteVetKdBatchHandover`,
+                                // `committee` is temporarily `None` so any open attempt closes
+                                // below while preserving the order and its reserved hold.
                                 accounting.master.retired
-                                    || (registered_key.is_some() && committee.is_none())
+                                    || registered_key.is_some_and(|_| record.is_none())
                             }
                         }
                     };
@@ -14234,7 +14445,13 @@ impl QuantumTrustChain {
                         });
                         let mut cmd_dirty = DirtyStateTracker::default();
                         let cmd_res: Result<Option<Result<ThresholdSyscallReceipt, String>>, String> = (|| {
-                            let state = committee.ok_or("committee not active")?;
+                            let state = match committee {
+                                Some(st) => st,
+                                None if is_filtering_cmd && registered_key.is_some() => {
+                                    return Err("DEFER:VETKD_MASTER_COMMITTEE_NOT_READY".into());
+                                }
+                                None => return Err("committee not active".into()),
+                            };
                             let eligible = stake_checked_members(
                                 state.members.values(),
                                 &staged_l2_signers,
@@ -16497,6 +16714,15 @@ impl LedgerUndo {
                         vetkd_masters.entry(*kid).or_insert_with(|| Some(rec.clone()));
                     }
                 }
+                SystemOp::ReplenishVetKdMasterPool {
+                    target_master_key_id,
+                    ..
+                } => {
+                    let kid = **target_master_key_id;
+                    vetkd_masters
+                        .entry(kid)
+                        .or_insert_with(|| c.vetkd_masters.get(&kid).cloned());
+                }
             }
         }
 
@@ -16949,6 +17175,15 @@ enum BeaconOpPreflightKind {
         auth_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
         live_masters: BTreeMap<Hash256, u64>,
     },
+    ReplenishVetKdMasterPool {
+        roster_ids: Vec<NodeId>,
+        active_committee_epoch: Option<u64>,
+        master_activated_epoch: u64,
+        master_status: crate::pq_vetkd::lifecycle::MasterLifecycleStatus,
+        current_pool_capacity: u64,
+        threshold: usize,
+        auth_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
+    },
 }
 
 impl BeaconOpPreflight {
@@ -17065,7 +17300,7 @@ impl BeaconOpPreflight {
                 if rec.generation == 0 || rec.status != MasterLifecycleStatus::Active {
                     return Err("INVALID_VETKD_MASTER_REGISTRATION_STATE".into());
                 }
-                if rec.activated_height > height.saturating_add(1) {
+                if rec.activated_height == 0 || rec.activated_height > height.saturating_add(1) {
                     return Err("INVALID_VETKD_ACTIVATION_HEIGHT".into());
                 }
                 if !rec.epoch_slots_used.is_empty()
@@ -17084,12 +17319,10 @@ impl BeaconOpPreflight {
                 {
                     return Err("VETKD_MASTER_KEY_OR_RHO_MISMATCH".into());
                 }
-                if !rec.pair_commitments.is_empty() {
-                    VetKdMasterRecord::validate_pair_roots(
-                        &rec.pair_commitments,
-                        &rec.anchor_commitments,
-                    )?;
-                }
+                VetKdMasterRecord::validate_pair_roots(
+                    &rec.pair_commitments,
+                    &rec.anchor_commitments,
+                )?;
                 let expected_budget = MasterBudget::prepare(rec.master_key_id, rec.purpose)?;
                 if rec.budget != expected_budget {
                     return Err("INVALID_INITIAL_VETKD_BUDGET".into());
@@ -17152,10 +17385,14 @@ impl BeaconOpPreflight {
                     readiness_signatures,
                 },
             ) => {
-                if Some(*height) != chain_height.checked_add(1) {
+                let next_height = chain_height.checked_add(1).ok_or("block height overflow")?;
+                if *height == 0
+                    || next_height < *height
+                    || next_height
+                        > height.saturating_add(VETKD_MASTER_OP_HEIGHT_WINDOW_BLOCKS)
+                {
                     return Err(format!(
-                        "INVALID_TRANSITION_HEIGHT: op_height={height}, next_height={}",
-                        chain_height.saturating_add(1)
+                        "INVALID_TRANSITION_HEIGHT: op_height={height}, next_height={next_height}"
                     ));
                 }
                 match (*current_status, *new_status) {
@@ -17163,7 +17400,7 @@ impl BeaconOpPreflight {
                         MasterLifecycleStatus::Active,
                         MasterLifecycleStatus::ExtractOnly { sunset_height },
                     ) => {
-                        if sunset_height <= *height {
+                        if sunset_height <= next_height || sunset_height <= *height {
                             return Err("INVALID_VETKD_SUNSET_HEIGHT".into());
                         }
                     }
@@ -17171,7 +17408,11 @@ impl BeaconOpPreflight {
                         MasterLifecycleStatus::ExtractOnly { sunset_height },
                         MasterLifecycleStatus::Retired { retired_height },
                     ) => {
-                        if retired_height != *height || *height < sunset_height {
+                        if retired_height < sunset_height
+                            || *height < sunset_height
+                            || retired_height > next_height
+                            || next_height < sunset_height
+                        {
                             return Err("VETKD_MASTER_BEFORE_SUNSET".into());
                         }
                         if *has_open_orders {
@@ -17248,6 +17489,56 @@ impl BeaconOpPreflight {
                     auth_pks,
                     &digest,
                     b"QTN-VETKD-BATCH-HANDOVER-SIG-V1",
+                    readiness_signatures,
+                )
+            }
+            (
+                BeaconOpPreflightKind::ReplenishVetKdMasterPool {
+                    roster_ids,
+                    active_committee_epoch,
+                    master_activated_epoch,
+                    master_status,
+                    current_pool_capacity,
+                    threshold,
+                    auth_pks,
+                },
+                SystemOp::ReplenishVetKdMasterPool {
+                    target_master_key_id,
+                    target_epoch,
+                    new_pool_slots,
+                    anchor_commitments,
+                    readiness_signatures,
+                },
+            ) => {
+                if *target_epoch == 0 || Some(*target_epoch) != *active_committee_epoch {
+                    return Err("VETKD_MASTER_EPOCH_MISMATCH".into());
+                }
+                if matches!(master_status, MasterLifecycleStatus::Retired { .. }) {
+                    return Err("VETKD_MASTER_RETIRED".into());
+                }
+                if *master_activated_epoch != *target_epoch {
+                    return Err("VETKD_MASTER_EPOCH_MISMATCH".into());
+                }
+                if *new_pool_slots <= *current_pool_capacity
+                    || *new_pool_slots > crate::threshold::MASTER_LIMIT
+                {
+                    return Err("VETKD_POOL_REPLENISH_INVALID_CAPACITY".into());
+                }
+                if !anchor_commitments.keys().eq(roster_ids.iter()) {
+                    return Err("INVALID_VETKD_MASTER_ANCHORS".into());
+                }
+                let digest = QuantumTrustChain::vetkd_master_pool_replenish_digest(
+                    &self.chain_id,
+                    target_master_key_id.as_ref(),
+                    *target_epoch,
+                    *new_pool_slots,
+                    anchor_commitments,
+                )?;
+                QuantumTrustChain::verify_committee_quorum_sigs_with(
+                    *threshold,
+                    auth_pks,
+                    &digest,
+                    b"QTN-VETKD-MASTER-REPLENISH-SIG-V1",
                     readiness_signatures,
                 )
             }

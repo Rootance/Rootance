@@ -264,6 +264,8 @@ fn upstream_response_body_limit(method: &str, path: &str) -> usize {
             || path.starts_with("/rpc/state/proof/")
             || path.starts_with("/rpc/mtc/")
             || path.starts_with("/mtc/")
+            || path.starts_with("/pki/vetkd/keys")
+            || path.starts_with("/rpc/vetkd/keys")
             || path.ends_with("/proof"))
     {
         16 * 1024 * 1024
@@ -618,6 +620,8 @@ fn forward_http_once_with_headers_and_accept(
             || path.starts_with("/rpc/state/proof/")
             || path.starts_with("/rpc/mtc/")
             || path.starts_with("/mtc/")
+            || path.starts_with("/pki/vetkd/keys")
+            || path.starts_with("/rpc/vetkd/keys")
             || path.ends_with("/proof"))
     {
         16 * 1024 * 1024
@@ -1822,9 +1826,29 @@ fn handle_gateway_connection(
             );
         }
         ("POST", "/pki/vetkd/derive")
-            if req.content_type.split(';').next().is_some_and(|ty| ty.trim().eq_ignore_ascii_case("application/cbor")) =>
+            if acme_upstream.is_none()
+                || req
+                    .content_type
+                    .split(';')
+                    .next()
+                    .is_some_and(|ty| ty.trim().eq_ignore_ascii_case("application/cbor")) =>
         {
             proxy_tx_primary_backup(stream, upstreams, rr_cursor, pool, routes, &req, timeout);
+        }
+        ("GET", p) if p == "/pki/vetkd/keys" || p.starts_with("/pki/vetkd/keys/") => {
+            let upstream_path = append_query(p.to_string(), &req.query);
+            proxy_to_validators_accept(
+                stream,
+                upstreams,
+                rr_cursor,
+                pool,
+                "GET",
+                &upstream_path,
+                "",
+                &req.accept,
+                &[],
+                timeout,
+            );
         }
         (_, p) if p.starts_with("/acme/") || p.starts_with("/pki/") => {
             // Proxy ACME & PKI routes to the configured `--acme-upstream` service (`M09`).

@@ -2191,15 +2191,236 @@ fn handle_validator_rpc_connection(
                 }),
             );
         }
-        ("POST", "/rpc/tx") => {
-            let raw_cbor = if req
+        ("GET", p)
+            if p == "/pki/vetkd/keys"
+                || p.starts_with("/pki/vetkd/keys/")
+                || p == "/rpc/vetkd/keys"
+                || p.starts_with("/rpc/vetkd/keys/") =>
+        {
+            let requested = p
+                .strip_prefix("/pki/vetkd/keys/")
+                .or_else(|| p.strip_prefix("/rpc/vetkd/keys/"));
+            let known_lm = match parse_query_u64(&req.query, "known_landmark") {
+                Ok(v) => v,
+                Err(e) => return write_json(stream, 400, "Bad Request", json!({ "error": e })),
+            };
+            let omit = wants_omit_pks(&req);
+            let (legacy_key_bytes, legacy_mpk) = state.lock().unwrap().legacy_vetkd_mpk();
+            let legacy_key_hex = hex::encode(legacy_key_bytes);
+
+            let (keys_to_prove, is_specific_registered) = if let Some(req_id) = requested {
+                if req_id == legacy_key_hex {
+                    (
+                        vec![
+                            global_state_key(),
+                            qtn_core::state_delta::vetkd_directory_state_key(),
+                        ],
+                        None,
+                    )
+                } else {
+                    let Ok(parsed) = parse_hex_32(req_id, "key_id") else {
+                        return write_json(
+                            stream,
+                            404,
+                            "Not Found",
+                            json!({ "error": "UNKNOWN_MASTER" }),
+                        );
+                    };
+                    (
+                        vec![
+                            qtn_core::state_delta::vetkd_master_state_key(&parsed),
+                            qtn_core::state_delta::vetkd_budget_state_key(&parsed),
+                            qtn_core::state_delta::vetkd_directory_state_key(),
+                        ],
+                        Some(parsed),
+                    )
+                }
+            } else {
+                (
+                    vec![
+                        global_state_key(),
+                        qtn_core::state_delta::vetkd_directory_state_key(),
+                    ],
+                    None,
+                )
+            };
+
+            let Some(anchored_vec) = query_archive_blocking(archive, |tx| {
+                ArchiveRequest::ProveStateMany(keys_to_prove, tx)
+            }) else {
+                return write_json(
+                    stream,
+                    503,
+                    "Service Unavailable",
+                    json!({ "error": "storage proof engine unavailable" }),
+                );
+            };
+            let primary = &anchored_vec[0];
+            let Some((header, auth)) = build_simplex_header_and_auth(
+                state,
+                archive,
+                primary.anchor.height,
+                known_lm,
+                omit,
+                true,
+            )
+            .filter(|(h, _)| {
+                h.height == primary.anchor.height
+                    && h.state_root == primary.anchor.state_root
+                    && h.simplex_digest() == *primary.anchor.simplex_digest
+            }) else {
+                return write_json(
+                    stream,
+                    503,
+                    "Service Unavailable",
+                    json!({ "error": "state finality unavailable" }),
+                );
+            };
+
+            let build_proof_json = |anc: &AnchoredStateProof| -> Option<serde_json::Value> {
+                let mut v = serialize_anchored_state_proof_json(anc);
+                attach_simplex_auth(
+                    &mut v,
+                    header.clone(),
+                    auth.clone(),
+                    !omit && known_lm.is_none(),
+                    true,
+                )
+                .then_some(v)
+            };
+
+            let Some(mut body) = build_proof_json(primary) else {
+                return write_json(
+                    stream,
+                    500,
+                    "Internal Server Error",
+                    json!({ "error": "encode state finality" }),
+                );
+            };
+            body["legacyMasterKeyId"] = json!(legacy_key_hex);
+
+            if let Some(target_id) = is_specific_registered {
+                let QtnVerifiableStateProof::Inclusion { encoded_value, .. } = &primary.proof
+                else {
+                    return write_json(
+                        stream,
+                        404,
+                        "Not Found",
+                        json!({ "error": "UNKNOWN_MASTER" }),
+                    );
+                };
+                let Ok(DecodedStateEntry::VetKdMaster(rec)) =
+                    decode_state_db_entry(&primary.state_key, encoded_value.as_slice())
+                else {
+                    return write_json(
+                        stream,
+                        500,
+                        "Internal Server Error",
+                        json!({ "error": "corrupt VetKdMaster state entry" }),
+                    );
+                };
+                if *rec.master_key_id != target_id {
+                    return write_json(
+                        stream,
+                        404,
+                        "Not Found",
+                        json!({ "error": "UNKNOWN_MASTER" }),
+                    );
+                }
+                body["masterKeyId"] = json!(hex::encode(*rec.master_key_id));
+                body["generation"] = json!(rec.generation);
+                body["activatedEpoch"] = json!(rec.activated_epoch);
+                body["status"] = json!(format!("{:?}", rec.status));
+                body["purpose"] = json!(format!("{:?}", rec.purpose));
+                if !rec.mpk.b_packed.is_empty() {
+                    if let Ok(mpk_bytes) = cbor2::to_canonical_vec(&rec.mpk) {
+                        body["mpkCborHex"] = json!(hex::encode(mpk_bytes));
+                    }
+                }
+                if let Some(budget_anc) = anchored_vec.get(1) {
+                    if matches!(budget_anc.proof, QtnVerifiableStateProof::Inclusion { .. }) {
+                        if let Some(b_json) = build_proof_json(budget_anc) {
+                            body["budgetProof"] = b_json;
+                        }
+                    }
+                }
+                if let Some(dir_anc) = anchored_vec.get(2) {
+                    if matches!(dir_anc.proof, QtnVerifiableStateProof::Inclusion { .. }) {
+                        if let Some(d_json) = build_proof_json(dir_anc) {
+                            body["directoryProof"] = d_json;
+                        }
+                    }
+                }
+            } else {
+                if requested.is_some() {
+                    if let Ok(mpk_bytes) = cbor2::to_canonical_vec(&legacy_mpk) {
+                        body["mpkCborHex"] = json!(hex::encode(mpk_bytes));
+                    }
+                }
+                if let Some(dir_anc) = anchored_vec.get(1) {
+                    if let QtnVerifiableStateProof::Inclusion { encoded_value, .. } = &dir_anc.proof
+                    {
+                        if let Ok(DecodedStateEntry::VetKdDirectory(dir)) =
+                            decode_state_db_entry(&dir_anc.state_key, encoded_value.as_slice())
+                        {
+                            if let Some(d_json) = build_proof_json(dir_anc) {
+                                body["directoryProof"] = d_json;
+                            }
+                            let entries: Vec<serde_json::Value> = dir
+                                .entries
+                                .iter()
+                                .map(|e| {
+                                    json!({
+                                        "masterKeyId": hex::encode(*e.master_key_id),
+                                        "generation": e.generation,
+                                        "mpkDigestHex": hex::encode(*e.mpk_digest),
+                                        "activatedEpoch": e.activated_epoch,
+                                        "status": format!("{:?}", e.status),
+                                        "purpose": format!("{:?}", e.purpose),
+                                    })
+                                })
+                                .collect();
+                            body["directoryVersion"] = json!(dir.version);
+                            body["activeIdentityKeyId"] =
+                                json!(dir.active_identity_key.map(|k| hex::encode(*k)));
+                            body["masters"] = json!(entries);
+                        }
+                    }
+                }
+            }
+            write_json(stream, 200, "OK", body);
+        }
+        ("POST", "/rpc/tx" | "/chain/tx" | "/pki/vetkd/derive") => {
+            if req.body.len() > MAX_TX_HTTP_BYTES {
+                write_json(
+                    stream,
+                    413,
+                    "Payload Too Large",
+                    json!({"error":"transaction exceeds HTTP limit"}),
+                );
+                return;
+            }
+            let tx: SignedPasskeyTx = if req
                 .content_type
                 .to_ascii_lowercase()
                 .contains("application/cbor")
             {
-                req.body
+                match cbor2::from_slice(&req.body) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        write_json(
+                            stream,
+                            400,
+                            "Bad Request",
+                            json!({ "error": format!("invalid SignedPasskeyTx CBOR: {e}") }),
+                        );
+                        return;
+                    }
+                }
+            } else if let Ok(t) = serde_json::from_slice::<SignedPasskeyTx>(&req.body) {
+                t
             } else {
-                match serde_json::from_slice::<serde_json::Value>(&req.body) {
+                let raw_cbor = match serde_json::from_slice::<serde_json::Value>(&req.body) {
                     Ok(v) => match v.get("tx_cbor_hex").and_then(|x| x.as_str()) {
                         Some(h) => match hex::decode(h) {
                             Ok(b) => b,
@@ -2218,34 +2439,33 @@ fn handle_validator_rpc_connection(
                                 stream,
                                 400,
                                 "Bad Request",
-                                json!({ "error": "expected application/cbor or JSON {tx_cbor_hex}" }),
+                                json!({ "error": "expected application/cbor, SignedPasskeyTx JSON, or JSON {tx_cbor_hex}" }),
                             );
                             return;
                         }
                     },
                     Err(_) => req.body,
-                }
-            };
-
-            if raw_cbor.len() > MAX_TX_CBOR_BYTES {
-                write_json(
-                    stream,
-                    413,
-                    "Payload Too Large",
-                    json!({"error":"transaction exceeds 1 MiB"}),
-                );
-                return;
-            }
-            let tx: SignedPasskeyTx = match cbor2::from_slice(&raw_cbor) {
-                Ok(t) => t,
-                Err(e) => {
+                };
+                if raw_cbor.len() > MAX_TX_CBOR_BYTES {
                     write_json(
                         stream,
-                        400,
-                        "Bad Request",
-                        json!({ "error": format!("invalid SignedPasskeyTx CBOR: {e}") }),
+                        413,
+                        "Payload Too Large",
+                        json!({"error":"transaction exceeds 1 MiB"}),
                     );
                     return;
+                }
+                match cbor2::from_slice(&raw_cbor) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        write_json(
+                            stream,
+                            400,
+                            "Bad Request",
+                            json!({ "error": format!("invalid SignedPasskeyTx CBOR: {e}") }),
+                        );
+                        return;
+                    }
                 }
             };
 
@@ -2478,6 +2698,165 @@ mod tests {
                 pq_lock: true,
             })
             .unwrap();
+        genesis_chain
+            .apply_system_op(SystemOp::FaucetCredit {
+                account: val_acct,
+                opening: None,
+                add_bond_uqtn: 0,
+                add_liquid_uqtn: 0,
+                add_gas: 5_000,
+            })
+            .unwrap();
+        let mut vetkd_rng = <rand_chacha::ChaCha20Rng as rand::SeedableRng>::seed_from_u64(0x61);
+        let mut l2_seeds = BTreeMap::new();
+        let mut l2_members = BTreeMap::new();
+        let mut l2_coms = BTreeMap::new();
+        for nid in [1u32, 2] {
+            let seed = [0x90 + nid as u8; 32];
+            let l2_sk = MlDsa65PrivateKey::from_seed_bytes(seed);
+            let l2_pk = *l2_sk.raw_pk_bytes();
+            let acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &l2_pk, 0);
+            genesis_chain
+                .apply_system_op(SystemOp::RegisterAccount {
+                    account: acct,
+                    add_bond_uqtn: 5_000 * MICRO_QTN,
+                    add_liquid_uqtn: 0,
+                    credential: PasskeyCredential {
+                        cred_id: format!("rpc-l2-{nid}"),
+                        alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                        public_key_bytes: l2_pk.to_vec().into(),
+                    },
+                    derivation_nonce: 0,
+                    pq_lock: true,
+                })
+                .unwrap();
+            genesis_chain.accounts.get_mut(&acct).unwrap().is_l2_signer = true;
+            let ek = qtn_zk::kem_delivery::ml_kem_768_keygen_from_seed([nid as u8; 32], [nid as u8; 32]).0;
+            genesis_chain.l2_signers.insert(
+                acct,
+                qtn_core::committee::L2SignerRegistration {
+                    account: acct,
+                    auth_pk: ByteArray::new(l2_pk),
+                    kem_ek: ByteBuf::from(ek.to_vec()),
+                    endpoint_hint: format!("127.0.0.1:{}", 39_000 + nid),
+                    registered_height: 0,
+                    active: true,
+                    key_lock_until_height: 0,
+                },
+            );
+            l2_members.insert(nid, acct);
+            l2_coms.insert(nid, ByteArray::new([nid as u8; 32]));
+            l2_seeds.insert(nid, l2_sk);
+        }
+        let mpk_cbor = cbor2::to_canonical_vec(&genesis_chain.vetkd_mpk).unwrap();
+        genesis_chain
+            .bootstrap_committee_epoch(qtn_core::committee::CommitteeEpochState {
+                key_slot: qtn_core::committee::ThresholdKeySlot::VetKd,
+                epoch: 1,
+                threshold: 2,
+                public_key_bytes: ByteBuf::from(mpk_cbor),
+                members: l2_members,
+                share_commitments: l2_coms,
+                pending_reshare: None,
+                transport_keys: BTreeMap::new(),
+                pair_versions: BTreeMap::from([((1, 2), 1)]),
+                pairwise_seed_commitments: BTreeMap::from([((1, 2), ByteArray::new([0x01; 32]))]),
+                active_signing_disputes: BTreeMap::new(),
+            })
+            .unwrap();
+        genesis_chain.pending_system_ops.clear();
+        // Keep legacy `K_0` `vetkd_policy == None` to verify `[P0-2]` Simplex multi-master RPCs!
+        genesis_chain.threshold_accounting.vetkd_policy = None;
+        let legacy_k0_id = *genesis_chain.threshold_accounting.master.master_key_id;
+        let books_k1 = qtn_core::shamir::setup_pairwise_prf_network(2, &mut vetkd_rng);
+        let (k1_mpk, k1_shares) = qtn_core::pq_vetkd::run_pq_vetkd_dkg_with_rho(
+            1,
+            2,
+            &[1, 2],
+            2,
+            &books_k1,
+            *genesis_chain.vetkd_mpk.rho_a,
+            &mut vetkd_rng,
+        )
+        .unwrap();
+        let k1_id = k1_mpk.master_key_id().unwrap();
+        let k1_purpose = qtn_core::pq_vetkd::lifecycle::Purpose::UtcLong {
+            first_year: 2025,
+            span_years: 2,
+            tiered: true,
+        };
+        let k1_rec = qtn_core::state_delta::VetKdMasterRecord {
+            master_key_id: ByteArray::new(k1_id),
+            generation: 1,
+            purpose: k1_purpose,
+            status: qtn_core::pq_vetkd::lifecycle::MasterLifecycleStatus::Active,
+            plan_id: ByteArray::new([0x51; 32]),
+            activated_height: 1,
+            activated_epoch: 1,
+            mpk: k1_mpk,
+            anchor_commitments: k1_shares
+                .iter()
+                .map(|(&id, sh)| {
+                    (
+                        id,
+                        ByteArray::new(sh.public_anchor.anchor_commitment(1, id).unwrap()),
+                    )
+                })
+                .collect(),
+            budget: qtn_core::pq_vetkd::lifecycle::MasterBudget::prepare(
+                ByteArray::new(k1_id),
+                k1_purpose,
+            )
+            .unwrap(),
+            epoch_slots_used: BTreeMap::new(),
+            pool_slots: Some(2),
+            pair_commitments: BTreeMap::from([(
+                (1, 2),
+                ByteArray::new(
+                    qtn_core::pq_vetkd::protocol::epoch_pair_commitment(
+                        &genesis_chain.chain_id,
+                        &k1_id,
+                        1,
+                        (1, 2),
+                        1,
+                        books_k1[&1].peer_seed(2).unwrap(),
+                    )
+                    .unwrap(),
+                ),
+            )]),
+        };
+        let k1_ready_digest =
+            qtn_core::chain_kernel::QuantumTrustChain::vetkd_master_readiness_digest(
+                &genesis_chain.chain_id,
+                &k1_rec,
+            )
+            .unwrap();
+        let k1_ready_sigs: BTreeMap<u32, ByteBuf> = l2_seeds
+            .iter()
+            .map(|(&nid, s)| {
+                let (_, fips_l2_sk) =
+                    <fips204::ml_dsa_65::KG as fips204::traits::KeyGen>::keygen_from_seed(
+                        s.seed_bytes(),
+                    );
+                (
+                    nid,
+                    ByteBuf::from(
+                        fips204::traits::Signer::try_sign(
+                            &fips_l2_sk,
+                            &k1_ready_digest,
+                            b"QTN-VETKD-MASTER-READY-SIG-V1",
+                        )
+                        .unwrap()
+                        .to_vec(),
+                    ),
+                )
+            })
+            .collect();
+        let reg_k1_op = SystemOp::RegisterVetKdMaster {
+            master_record: k1_rec,
+            readiness_signatures: k1_ready_sigs,
+        };
+        let chain_id_for_rpc = genesis_chain.chain_id.clone();
         template.set_genesis_state_from_chain(&mut genesis_chain);
         let genesis_digest = template.genesis_digest();
         let ica_ski = genesis_chain.ica_ski;
@@ -2572,16 +2951,19 @@ mod tests {
                 status: CertLifecycleStatus::Active,
                 expires_at_unix_secs: 0,
             };
-            let sys_ops = vec![SystemOp::AppendMtcLogEntry {
-                track: track_a,
-                expected_log_number: 1,
-                expected_index: 0,
-                entry_tls: ByteBuf::from(mtc_entry_bytes.clone()),
-                record_key: ByteArray::new(smt_key),
-                height: 1,
-                record: ct_rec.clone(),
-                owner: val_acct,
-            }];
+            let sys_ops = vec![
+                SystemOp::AppendMtcLogEntry {
+                    track: track_a,
+                    expected_log_number: 1,
+                    expected_index: 0,
+                    entry_tls: ByteBuf::from(mtc_entry_bytes.clone()),
+                    record_key: ByteArray::new(smt_key),
+                    height: 1,
+                    record: ct_rec.clone(),
+                    owner: val_acct,
+                },
+                reg_k1_op,
+            ];
             let prep1 = chain
                 .prepare_simplex_block(
                     val_acct,
@@ -2750,6 +3132,8 @@ mod tests {
             let gw_clone = gw_addr.clone();
             let sdigest1_bytes: [u8; 32] = sdigest1.as_ref().try_into().unwrap();
             let expected_entry_bytes = mtc_entry_bytes.clone();
+            let (_, tx_fips_sk) =
+                <fips204::ml_dsa_65::KG as fips204::traits::KeyGen>::keygen_from_seed(&[0x55; 32]);
             let res = std::thread::spawn(move || {
                 for _ in 0..80 {
                     let (code, _, _, body) = forward_http_once(
@@ -3000,6 +3384,120 @@ mod tests {
                 assert_eq!(
                     bad_code, 400,
                     "inactive_peaks > 0 must be rejected with 400 Bad Request until headers commit it"
+                );
+
+                // 5. `[P0-2]` Simplex `/pki/vetkd/keys*` & `POST /pki/vetkd/derive` via stateless gateway!
+                let (dir_code, _, _, dir_body) = forward_http_once(
+                    &gw_clone,
+                    "GET",
+                    "/pki/vetkd/keys",
+                    "",
+                    &[],
+                    Duration::from_secs(2),
+                )
+                .unwrap();
+                assert_eq!(dir_code, 200);
+                let dir_json: serde_json::Value = serde_json::from_slice(&dir_body).unwrap();
+                let (dir_h, verified_dir) = qtn_core::light_client::verify_vetkd_directory_json(
+                    &dir_json,
+                    &chain_id_for_rpc,
+                    2,
+                    &pin,
+                )
+                .unwrap();
+                assert_eq!(dir_h, 2);
+                assert_eq!(verified_dir.entries.len(), 1);
+                assert_eq!(verified_dir.entries[0].master_key_id.as_slice(), k1_id);
+                let (leg_code, _, _, leg_body) = forward_http_once(
+                    &gw_clone,
+                    "GET",
+                    &format!("/pki/vetkd/keys/{}", hex::encode(legacy_k0_id)),
+                    "",
+                    &[],
+                    Duration::from_secs(2),
+                )
+                .unwrap();
+                assert_eq!(leg_code, 200);
+                let leg_json: serde_json::Value = serde_json::from_slice(&leg_body).unwrap();
+                let (leg_h, verified_leg) = qtn_core::light_client::verify_vetkd_legacy_key_json(
+                    &leg_json,
+                    &chain_id_for_rpc,
+                    2,
+                    &pin,
+                    &legacy_k0_id,
+                )
+                .unwrap();
+                assert_eq!(leg_h, 2);
+                assert_eq!(verified_leg.master_key_id(), legacy_k0_id);
+
+                let (k1_code, _, _, k1_body) = forward_http_once(
+                    &gw_clone,
+                    "GET",
+                    &format!("/pki/vetkd/keys/{}", hex::encode(k1_id)),
+                    "",
+                    &[],
+                    Duration::from_secs(2),
+                )
+                .unwrap();
+                assert_eq!(k1_code, 200);
+                let k1_json: serde_json::Value = serde_json::from_slice(&k1_body).unwrap();
+                let (k1_h, verified_rec, verified_mpk) =
+                    qtn_core::light_client::verify_vetkd_master_json(
+                        &k1_json,
+                        &chain_id_for_rpc,
+                        2,
+                        &pin,
+                        &k1_id,
+                    )
+                    .unwrap();
+                assert_eq!(k1_h, 2);
+                assert_eq!(verified_rec.activated_epoch, 1);
+                assert_eq!(verified_mpk.master_key_id(), k1_id);
+
+                let (nf_code, _, _, _) = forward_http_once(
+                    &gw_clone,
+                    "GET",
+                    &format!("/pki/vetkd/keys/{}", hex::encode([0xDD; 32])),
+                    "",
+                    &[],
+                    Duration::from_secs(2),
+                )
+                .unwrap();
+                assert_eq!(nf_code, 404);
+
+                let derive_payload =
+                    qtn_core::chain_kernel::SystemPrimitivePayload::DeriveVetKdByKey {
+                        master_key_id: ByteArray::new(k1_id),
+                        scope: qtn_core::pq_vetkd::VetKdIdentityScope::TimeLockUnixSec {
+                            unlock_unix_secs: 1_750_000_600,
+                        },
+                        sub_identity: String::new(),
+                        transport: qtn_core::pq_vetkd::TransportKeyRef::PublicDeterministic,
+                    };
+                let derive_tx = qtn_core::chain_kernel::sign_passkey_tx_for_chain(
+                    &chain_id_for_rpc,
+                    val_acct,
+                    "val-0",
+                    1,
+                    derive_payload,
+                    Some(&tx_fips_sk),
+                    None,
+                );
+                let derive_cbor = cbor2::to_canonical_vec(&derive_tx).unwrap();
+                let (drv_code, _, _, drv_body) = forward_http_once(
+                    &gw_clone,
+                    "POST",
+                    "/pki/vetkd/derive",
+                    "application/cbor",
+                    &derive_cbor,
+                    Duration::from_secs(2),
+                )
+                .unwrap();
+                assert_eq!(
+                    drv_code,
+                    202,
+                    "POST /pki/vetkd/derive failed: {}",
+                    String::from_utf8_lossy(&drv_body)
                 );
             });
             res.join().unwrap();

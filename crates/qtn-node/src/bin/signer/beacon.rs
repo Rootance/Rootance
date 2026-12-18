@@ -191,7 +191,10 @@ impl Scheduler {
             active["start_round"].as_u64(),
             active["end_round"].as_u64(),
         ) {
-            if v["next_round_frozen"] == true
+            let epoch_matches =
+                vetkd_epoch.is_none_or(|ep| active["epoch"].as_u64().is_none_or(|a_ep| a_ep == ep));
+            if epoch_matches
+                && v["next_round_frozen"] == true
                 && v["next_round_seeds"].as_u64().unwrap_or(0) > 0
                 && (start..end).contains(&next_round)
             {
@@ -203,7 +206,7 @@ impl Scheduler {
                     &mut root,
                 )
                 .map_err(|_| "invalid frozen root")?;
-                self.settle(
+                if let Err(err) = self.settle(
                     workers,
                     submit_target,
                     submit_path,
@@ -212,7 +215,9 @@ impl Scheduler {
                     id,
                     next_round,
                     root.into(),
-                )?;
+                ) {
+                    eprintln!("[driver] beacon round {next_round} settle attempt deferred: {err}");
+                }
             }
         }
         let pending = pending_record_eligible(self.record.as_ref(), active_id, next_round, vetkd_epoch);
@@ -318,6 +323,7 @@ impl Scheduler {
         params.validate()?;
         let recipients = self.identities(workers, &members)?;
         let mut contributions = BTreeMap::new();
+        let mut dealer_outputs = BTreeMap::new();
         let mut to_member: BTreeMap<u32, BTreeMap<u32, ByteBuf>> = BTreeMap::new();
         let deal = Job::BeaconDeal {
             params: params.clone(),
@@ -327,10 +333,12 @@ impl Scheduler {
             let Reply::BeaconDealt {
                 pk_contributions,
                 sealed,
+                dealer_proof,
             } = reply
             else {
                 return Err(refusal(dealer, reply));
             };
+            dealer_outputs.insert(dealer, (pk_contributions.clone(), dealer_proof));
             contributions.insert(dealer, pk_contributions);
             for (id, share) in sealed {
                 to_member.entry(id).or_default().insert(dealer, share);
@@ -346,6 +354,7 @@ impl Scheduler {
                         params: params.clone(),
                         sealed,
                         active_batch_id: active_id,
+                        dealer_outputs: dealer_outputs.clone(),
                     },
                 )
             })

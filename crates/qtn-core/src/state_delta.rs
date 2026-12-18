@@ -1143,8 +1143,26 @@ pub fn decode_state_db_entry(
             let rec: VetKdMasterRecord =
                 cbor2::from_slice(body).map_err(|e| format!("decode VK master: {e}"))?;
             rec.budget.free()?;
+            let is_retired = matches!(
+                rec.status,
+                crate::pq_vetkd::lifecycle::MasterLifecycleStatus::Retired { .. }
+            );
+            let mpk_valid = if is_retired && rec.mpk.b_packed.is_empty() {
+                rec.anchor_commitments.is_empty()
+                    && rec.pair_commitments.is_empty()
+                    && rec.budget.pending == 0
+                    && rec.budget.pending_new == 0
+            } else {
+                rec.mpk.master_key_id()? == *rec.master_key_id
+                    && (is_retired
+                        || VetKdMasterRecord::validate_pair_roots(
+                            &rec.pair_commitments,
+                            &rec.anchor_commitments,
+                        )
+                        .is_ok())
+            };
             if &vetkd_master_state_key(&rec.master_key_id) != expected_key
-                || rec.mpk.master_key_id()? != *rec.master_key_id
+                || !mpk_valid
                 || rec.budget.key_id != rec.master_key_id
             {
                 return Err("corrupt QtnStateDb VK master".into());

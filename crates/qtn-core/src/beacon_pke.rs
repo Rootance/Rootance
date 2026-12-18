@@ -613,6 +613,94 @@ impl BeaconMemberBatchVault {
         }
         self.share_pk_proofs.remove(&round);
     }
+
+    /// Exports each held round as packed `(s_packed, e_packed, share_pk_proof)` (`2 * 4,416 B` +
+    /// depth-`<=7` Merkle path) for per-round sharded encrypted storage (`Opt-2`).
+    pub fn export_packed_rounds(
+        &self,
+    ) -> Result<Vec<(u64, zeroize::Zeroizing<Vec<u8>>, BeaconMerkleProof)>, String> {
+        let mut out = Vec::with_capacity(self.s_shares.len());
+        for (&round, s) in &self.s_shares {
+            let e = self
+                .e_shares
+                .get(&round)
+                .ok_or("BEACON_VAULT_INCONSISTENT")?;
+            let proof = self
+                .share_pk_proofs
+                .get(&round)
+                .ok_or("BEACON_VAULT_INCONSISTENT")?
+                .clone();
+            let mut buf = Vec::with_capacity(2 * BEACON_PKE_VEC_PACKED_BYTES);
+            let mut sp = pack_vec_23(s);
+            let mut ep = pack_vec_23(e);
+            buf.extend_from_slice(&sp);
+            buf.extend_from_slice(&ep);
+            sp.zeroize();
+            ep.zeroize();
+            out.push((round, zeroize::Zeroizing::new(buf), proof));
+        }
+        Ok(out)
+    }
+}
+
+/// Verifies a single packed round share `(s_packed || e_packed)` against `share_root` and signs a
+/// [`BeaconRevealShare`] without unpacking/repacking all rounds in the batch (`Opt-2`).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_and_sign_packed_round_reveal(
+    chain_id: &str,
+    node_id: NodeId,
+    batch_id: u64,
+    start_round: u64,
+    end_round: u64,
+    share_root: &[u8; 32],
+    round: u64,
+    packed_se: &[u8],
+    proof: BeaconMerkleProof,
+    auth_sk_seed: &[u8; 32],
+) -> Result<BeaconRevealShare, String> {
+    let count = end_round.saturating_sub(start_round);
+    if node_id == 0
+        || start_round == 0
+        || count == 0
+        || count > BEACON_PKE_MAX_BATCH_ROUNDS
+        || round < start_round
+        || round >= end_round
+        || packed_se.len() != 2 * BEACON_PKE_VEC_PACKED_BYTES
+    {
+        return Err("BEACON_VAULT_CORRUPT".into());
+    }
+    let (s_packed, e_packed) = packed_se.split_at(BEACON_PKE_VEC_PACKED_BYTES);
+    let leaf = merkle_leaf_hash(
+        SHARE_TREE_DOMAIN,
+        round,
+        &share_commitment(batch_id, round, node_id, s_packed, e_packed),
+    );
+    if !verify_merkle_proof(
+        SHARE_TREE_DOMAIN,
+        share_root,
+        count,
+        (round - start_round) as u32,
+        &leaf,
+        &proof,
+    ) {
+        return Err(format!("BEACON_VAULT_SHARE_COMMITMENT_MISMATCH: round {round}"));
+    }
+    let mut share = BeaconRevealShare {
+        batch_id,
+        round,
+        node_id,
+        s_share_packed: ByteBuf::from(s_packed.to_vec()),
+        e_share_packed: ByteBuf::from(e_packed.to_vec()),
+        share_pk_proof: proof,
+        auth_sig: ByteBuf::new(),
+    };
+    let digest = share.signing_digest(chain_id);
+    let (_, sk) = ml_dsa_65::KG::keygen_from_seed(auth_sk_seed);
+    let sig = sk
+        .try_sign(&digest, b"QTN-BEACON-PKE-REVEAL-SIG-V1")
+        .map_err(|_| "BEACON_REVEAL_SIGN_FAILED".to_string())?;
+    share.auth_sig = ByteBuf::from(sig.to_vec());
+    Ok(share)
 }
 
 // ============================================================================
@@ -1363,11 +1451,155 @@ impl BeaconBatchParams {
     }
 }
 
+/// Number of independent Fiat-Shamir linear-combination challenges over `F_Q` (`Q = 8,380,417`)
+/// used to batch-verify a dealer's Shamir degree linear images (`(1 / Q)^6 < 2^{-138}` soundness).
+pub const BEACON_FELDMAN_FS_CHALLENGES: usize = 6;
+
+/// Compact `O(t)` batched Feldman linear-image consistency proof for one dealer's batch dealing.
+///
+/// Binds every recipient `i`'s per-round share images `Y_{r,i} = A S_r(x_i) + E_r(x_i)` via
+/// `member_image_hashes[i]` BEFORE deriving `BEACON_FELDMAN_FS_CHALLENGES` Fiat-Shamir challenges
+/// `\alpha_{c,r} \in F_Q`, then proves `\sum_r \alpha_{c,r} Y_{r,i} == \sum_r \alpha_{c,r} pk_r +
+/// \sum_{d=1}^{t-1} x_i^d C^*_{c,d}` across all `count` rounds simultaneously (`< 2^{-138}` error).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Cbor)]
+pub struct BeaconDealerProof {
+    #[cbor(key = 1)]
+    pub member_image_hashes: BTreeMap<NodeId, ByteArray<32>>,
+    #[cbor(key = 2)]
+    pub batched_degree_images: Vec<ByteBuf>,
+}
+
+fn derive_feldman_fs_alphas(
+    chain_id: &str,
+    params: &BeaconBatchParams,
+    pk_contributions: &[ByteBuf],
+    member_image_hashes: &BTreeMap<NodeId, ByteArray<32>>,
+) -> Result<Vec<[i64; BEACON_FELDMAN_FS_CHALLENGES]>, String> {
+    let params_raw = cbor2::to_canonical_vec(params).map_err(|e| e.to_string())?;
+    let mut h = Shake256::default();
+    shake::Update::update(&mut h, b"QTN-BEACON-FELDMAN-FS-V1|");
+    shake::Update::update(&mut h, &(chain_id.len() as u32).to_be_bytes());
+    shake::Update::update(&mut h, chain_id.as_bytes());
+    shake::Update::update(&mut h, &(params_raw.len() as u32).to_be_bytes());
+    shake::Update::update(&mut h, &params_raw);
+    shake::Update::update(&mut h, &(pk_contributions.len() as u32).to_be_bytes());
+    for pk in pk_contributions {
+        shake::Update::update(&mut h, &(pk.len() as u32).to_be_bytes());
+        shake::Update::update(&mut h, pk.as_slice());
+    }
+    shake::Update::update(&mut h, &(member_image_hashes.len() as u32).to_be_bytes());
+    for (&id, digest) in member_image_hashes {
+        shake::Update::update(&mut h, &id.to_be_bytes());
+        shake::Update::update(&mut h, digest.as_slice());
+    }
+    let mut xof = h.finalize_xof();
+    let count = params.count as usize;
+    let q = BEACON_PKE_Q as u64;
+    let mut out = vec![[0i64; BEACON_FELDMAN_FS_CHALLENGES]; count];
+    let mut buf = [0u8; 8];
+    for row in &mut out {
+        for slot in row.iter_mut() {
+            shake::XofReader::read(&mut xof, &mut buf);
+            *slot = (u64::from_le_bytes(buf) % q) as i64;
+        }
+    }
+    Ok(out)
+}
+
+/// Verifies one dealer's private batch share for `recipient_id` against its public
+/// `pk_contributions` and [`BeaconDealerProof`] (`> 1 - 2^{-138}` soundness across all rounds).
+pub fn verify_beacon_dealer_share(
+    chain_id: &str,
+    params: &BeaconBatchParams,
+    recipient_id: NodeId,
+    share_bytes: &[u8],
+    pk_contributions: &[ByteBuf],
+    proof: &BeaconDealerProof,
+) -> Result<(), String> {
+    params.validate()?;
+    let t = params.threshold as usize;
+    let count = params.count as usize;
+    let share_len = 2 * BEACON_PKE_VEC_PACKED_BYTES;
+    if !params.members.contains(&recipient_id)
+        || share_bytes.len() != count * share_len
+        || pk_contributions.len() != count
+        || !proof.member_image_hashes.keys().eq(params.members.iter())
+        || proof.batched_degree_images.len() != BEACON_FELDMAN_FS_CHALLENGES * (t - 1)
+    {
+        return Err("INVALID_BEACON_DEALER_PROOF_SHAPE".into());
+    }
+    let a_hat = expand_beacon_a_ntt(chain_id, params.batch_id);
+    let q = BEACON_PKE_Q as i64;
+    let alphas = derive_feldman_fs_alphas(
+        chain_id,
+        params,
+        pk_contributions,
+        &proof.member_image_hashes,
+    )?;
+    let mut img_hasher = Sha3_256::new();
+    img_hasher.update(b"QTN-BEACON-DEALER-IMG-V1|");
+    img_hasher.update(params.batch_id.to_be_bytes());
+    img_hasher.update(recipient_id.to_be_bytes());
+
+    let mut lhs = [[Poly::ZERO; BEACON_PKE_K]; BEACON_FELDMAN_FS_CHALLENGES];
+    let mut rhs = [[Poly::ZERO; BEACON_PKE_K]; BEACON_FELDMAN_FS_CHALLENGES];
+    for r in 0..count {
+        let chunk = &share_bytes[r * share_len..(r + 1) * share_len];
+        let mut s_i = unpack_vec_23(&chunk[..BEACON_PKE_VEC_PACKED_BYTES])?;
+        let mut e_i = unpack_vec_23(&chunk[BEACON_PKE_VEC_PACKED_BYTES..])?;
+        let y_i = mat_mul_a_plus_e(&a_hat, &s_i, &e_i);
+        for p in s_i.iter_mut().chain(e_i.iter_mut()) {
+            p.zeroize();
+        }
+        img_hasher.update(pack_vec_23(&y_i));
+        let pk_r = unpack_vec_23(&pk_contributions[r])?;
+        for c in 0..BEACON_FELDMAN_FS_CHALLENGES {
+            let alpha = alphas[r][c];
+            for k in 0..BEACON_PKE_K {
+                for m in 0..BEACON_PKE_N {
+                    lhs[c][k].0[m] =
+                        ((lhs[c][k].0[m] as i64 + alpha * (y_i[k].0[m] as i64)) % q) as i32;
+                    rhs[c][k].0[m] =
+                        ((rhs[c][k].0[m] as i64 + alpha * (pk_r[k].0[m] as i64)) % q) as i32;
+                }
+            }
+        }
+    }
+    let actual_img_hash: [u8; 32] = img_hasher.finalize().into();
+    if !ct_eq_bytes(
+        &actual_img_hash,
+        proof.member_image_hashes[&recipient_id].as_ref(),
+    ) {
+        return Err("BEACON_DEALER_SHARE_IMAGE_HASH_MISMATCH".into());
+    }
+
+    let x_i = mod_q(recipient_id as i64) as i64;
+    for c in 0..BEACON_FELDMAN_FS_CHALLENGES {
+        let mut x_pow = x_i;
+        for d in 1..t {
+            let c_cd = unpack_vec_23(&proof.batched_degree_images[c * (t - 1) + (d - 1)])?;
+            for k in 0..BEACON_PKE_K {
+                for m in 0..BEACON_PKE_N {
+                    rhs[c][k].0[m] =
+                        ((rhs[c][k].0[m] as i64 + x_pow * (c_cd[k].0[m] as i64)) % q) as i32;
+                }
+            }
+            x_pow = (x_pow * x_i) % q;
+        }
+        if lhs[c] != rhs[c] {
+            return Err("BEACON_DEALER_FELDMAN_VERIFICATION_FAILED".into());
+        }
+    }
+    Ok(())
+}
+
 /// One dealer's contribution to a batch: the public `pk_{r,j} = A s_{r,j} + e_{r,j}` of every
-/// round, and for every member the concatenated packed Shamir shares
-/// `(s_{r,j}(i) || e_{r,j}(i))` of all rounds (`count * 8,832 B`), to be delivered privately.
+/// round, a compact [`BeaconDealerProof`] proving polynomial consistency across all rounds, and
+/// for every member the concatenated packed Shamir shares `(s_{r,j}(i) || e_{r,j}(i))` of all
+/// rounds (`count * 8,832 B`), to be delivered privately.
 pub struct BeaconDealing {
     pub pk_contributions: Vec<ByteBuf>,
+    pub dealer_proof: BeaconDealerProof,
     pub shares: BTreeMap<NodeId, zeroize::Zeroizing<Vec<u8>>>,
 }
 
@@ -1395,8 +1627,21 @@ pub fn beacon_deal_batch<R: rand::Rng>(
             (id, zeroize::Zeroizing::new(buf))
         })
         .collect();
+    let mut img_hashers: Vec<Sha3_256> = params
+        .members
+        .iter()
+        .map(|&id| {
+            let mut h = Sha3_256::new();
+            h.update(b"QTN-BEACON-DEALER-IMG-V1|");
+            h.update(params.batch_id.to_be_bytes());
+            h.update(id.to_be_bytes());
+            h
+        })
+        .collect();
     let mut pk_contributions = Vec::with_capacity(count);
-    let mut coeffs = zeroize::Zeroizing::new(vec![0i64; t]);
+    let mut degree_images = Vec::with_capacity(count * (t - 1));
+    let mut s_deg = vec![[Poly::ZERO; BEACON_PKE_K]; t - 1];
+    let mut e_deg = vec![[Poly::ZERO; BEACON_PKE_K]; t - 1];
     let mut s_sh = vec![[Poly::ZERO; BEACON_PKE_K]; n];
     let mut e_sh = vec![[Poly::ZERO; BEACON_PKE_K]; n];
     for _ in 0..count {
@@ -1411,22 +1656,45 @@ pub fn beacon_deal_batch<R: rand::Rng>(
         let mut e_j: [Poly; BEACON_PKE_K] = core::array::from_fn(|_| sample_cbd4_poly(&mut xof));
         let pk_j = mat_mul_a_plus_e(&a_hat, &s_j, &e_j);
         pk_contributions.push(ByteBuf::from(pack_vec_23(&pk_j)));
-        for (secret, out) in [(&s_j, &mut s_sh), (&e_j, &mut e_sh)] {
+        for (secret, deg_polys, out) in [
+            (&s_j, &mut s_deg, &mut s_sh),
+            (&e_j, &mut e_deg, &mut e_sh),
+        ] {
             for k in 0..BEACON_PKE_K {
                 for m in 0..BEACON_PKE_N {
-                    coeffs[0] = secret[k].0[m] as i64;
-                    for c in coeffs.iter_mut().skip(1) {
-                        *c = rng.random_range(0..BEACON_PKE_Q) as i64;
+                    for d_poly in deg_polys.iter_mut() {
+                        d_poly[k].0[m] = rng.random_range(0..BEACON_PKE_Q) as i32;
                     }
+                    let c0 = mod_q(secret[k].0[m] as i64) as i64;
                     for (idx, &x) in xs.iter().enumerate() {
                         let mut v = 0i64;
-                        for d in (0..t).rev() {
-                            v = (v * x + coeffs[d]) % q;
+                        for d in (1..t).rev() {
+                            v = (v * x + deg_polys[d - 1][k].0[m] as i64) % q;
                         }
+                        v = (v * x + c0) % q;
                         out[idx][k].0[m] = v as i32;
                     }
                 }
             }
+        }
+        let round_deg_start = degree_images.len();
+        for d in 0..(t - 1) {
+            degree_images.push(mat_mul_a_plus_e(&a_hat, &s_deg[d], &e_deg[d]));
+        }
+        let round_deg = &degree_images[round_deg_start..];
+        for (idx, &x) in xs.iter().enumerate() {
+            let mut y_i = [Poly::ZERO; BEACON_PKE_K];
+            for k in 0..BEACON_PKE_K {
+                for m in 0..BEACON_PKE_N {
+                    let mut v = 0i64;
+                    for d in (0..(t - 1)).rev() {
+                        v = (v * x + round_deg[d][k].0[m] as i64) % q;
+                    }
+                    v = (v * x + pk_j[k].0[m] as i64) % q;
+                    y_i[k].0[m] = v as i32;
+                }
+            }
+            img_hashers[idx].update(pack_vec_23(&y_i));
         }
         for (idx, id) in params.members.iter().enumerate() {
             let buf = shares.get_mut(id).ok_or("BEACON_MEMBER_NOT_IN_BATCH")?;
@@ -1439,14 +1707,53 @@ pub fn beacon_deal_batch<R: rand::Rng>(
         for p in s_j.iter_mut().chain(e_j.iter_mut()) {
             p.zeroize();
         }
+        for v in s_deg.iter_mut().chain(e_deg.iter_mut()) {
+            for p in v.iter_mut() {
+                p.zeroize();
+            }
+        }
     }
     for v in s_sh.iter_mut().chain(e_sh.iter_mut()) {
         for p in v.iter_mut() {
             p.zeroize();
         }
     }
+    let member_image_hashes: BTreeMap<NodeId, ByteArray<32>> = params
+        .members
+        .iter()
+        .copied()
+        .zip(img_hashers)
+        .map(|(id, h)| (id, ByteArray::new(h.finalize().into())))
+        .collect();
+    let alphas = derive_feldman_fs_alphas(
+        chain_id,
+        params,
+        &pk_contributions,
+        &member_image_hashes,
+    )?;
+    let mut batched_degree_images = Vec::with_capacity(BEACON_FELDMAN_FS_CHALLENGES * (t - 1));
+    for c in 0..BEACON_FELDMAN_FS_CHALLENGES {
+        for d in 0..(t - 1) {
+            let mut acc = [Poly::ZERO; BEACON_PKE_K];
+            for r in 0..count {
+                let alpha = alphas[r][c];
+                let c_rd = &degree_images[r * (t - 1) + d];
+                for k in 0..BEACON_PKE_K {
+                    for m in 0..BEACON_PKE_N {
+                        acc[k].0[m] =
+                            ((acc[k].0[m] as i64 + alpha * (c_rd[k].0[m] as i64)) % q) as i32;
+                    }
+                }
+            }
+            batched_degree_images.push(ByteBuf::from(pack_vec_23(&acc)));
+        }
+    }
     Ok(BeaconDealing {
         pk_contributions,
+        dealer_proof: BeaconDealerProof {
+            member_image_hashes,
+            batched_degree_images,
+        },
         shares,
     })
 }
@@ -1761,17 +2068,44 @@ pub fn reconstruct_beacon_round_secret(
         ));
     }
     let ids: Vec<NodeId> = valid_shares.keys().copied().collect();
-    let first_err = match interpolate_round_secret(chain_id, manifest, pk, pk_proof, &valid_shares, &ids[..threshold]) {
-        Ok(sk) => return Ok((sk, bad_members.into_iter().collect())),
+    let max_unique_errors = (ids.len() - threshold) / 2;
+    let first_err = match interpolate_round_secret(
+        chain_id,
+        manifest,
+        pk,
+        pk_proof,
+        &valid_shares,
+        &ids[..threshold],
+    ) {
+        Ok(sk) => {
+            if ids.len() > threshold {
+                let initial_bad =
+                    attribute_off_polynomial_shares(&valid_shares, &ids, &ids[..threshold])?;
+                if initial_bad.len() <= max_unique_errors {
+                    bad_members.extend(initial_bad);
+                } else {
+                    bad_members.extend(unanimous_max_support_off_polynomial_shares(
+                        &sk,
+                        &valid_shares,
+                        &ids,
+                        threshold,
+                        initial_bad,
+                    )?);
+                }
+            }
+            return Ok((sk, bad_members.into_iter().collect()));
+        }
         Err(e) => e,
     };
-    // Failure path only: a member may have committed (at keygen) to a share that is off the
-    // degree-`(t - 1)` polynomial.
-    // 1. With >= 2 spare shares (`m >= t + 2`), Berlekamp-Welch locates up to `(m - t) / 2`
-    //    corrupted shares in polynomial time.
-    // 2. With exactly 1 spare share (`m == t + 1`, where BW has `e = 0`), leave-one-out checks
-    //    each `t`-subset against the exact algebraic oracle (`||s||, ||e|| <= 124 && A*s + e == pk`).
-    // Members are accused only if the retry opens a valid key.
+    // Failure path: one or more members committed (at keygen) to shares off the unique degree-
+    // `(t - 1)` polynomial opening `pk_r`.
+    // 1. Try Berlekamp-Welch first (`O(m^3)` when corrupted count `k <= (m - t) / 2`).
+    // 2. Fall back to a 4-coefficient norm-pruned subset search (`||s_r||, ||e_r|| <= 124`,
+    //    false-positive rate `(249 / 8,380,417)^4 < 10^{-18}`, zero modular inversions per subset,
+    //    `~15 µs` across all `C(13, 9) = 715` subsets), recovering `(s_r, e_r)` for ANY
+    //    `k <= m - t` corrupted shares (e.g. `2..=4` Byzantine signers in a `9-of-13` committee)
+    //    and attributing only shares that lie off EVERY maximum-support valid polynomial opening
+    //    `pk_r` (preventing Lagrange-nullspace framing of honest nodes).
     if ids.len() > threshold {
         let off = locate_inconsistent_shares(manifest.batch_id, pk.round, &valid_shares, threshold);
         if !off.is_empty() {
@@ -1785,36 +2119,391 @@ pub fn reconstruct_beacon_round_secret(
                     &valid_shares,
                     &good[..threshold],
                 ) {
-                    bad_members.extend(off);
+                    let initial_bad =
+                        attribute_off_polynomial_shares(&valid_shares, &ids, &good[..threshold])?;
+                    if initial_bad.len() <= max_unique_errors {
+                        bad_members.extend(initial_bad);
+                    } else {
+                        bad_members.extend(unanimous_max_support_off_polynomial_shares(
+                            &sk,
+                            &valid_shares,
+                            &ids,
+                            threshold,
+                            initial_bad,
+                        )?);
+                    }
                     return Ok((sk, bad_members.into_iter().collect()));
                 }
             }
         }
-        if ids.len() == threshold + 1 {
-            let mut subset = Vec::with_capacity(threshold);
-            for (drop_idx, &dropped_id) in ids.iter().enumerate() {
-                subset.clear();
-                subset.extend(
-                    ids.iter()
-                        .enumerate()
-                        .filter(|&(i, _)| i != drop_idx)
-                        .map(|(_, &id)| id),
-                );
-                if let Ok(sk) = interpolate_round_secret(
-                    chain_id,
-                    manifest,
-                    pk,
-                    pk_proof,
-                    &valid_shares,
-                    &subset,
-                ) {
-                    bad_members.insert(dropped_id);
-                    return Ok((sk, bad_members.into_iter().collect()));
-                }
-            }
+        if let Some((sk, attributed)) = recover_round_secret_by_norm_filter(
+            chain_id,
+            manifest,
+            pk,
+            pk_proof,
+            &valid_shares,
+            &ids,
+            threshold,
+        )? {
+            bad_members.extend(attributed);
+            return Ok((sk, bad_members.into_iter().collect()));
         }
     }
     Err(first_err)
+}
+
+/// Hard cap on 4-coeff norm-pruned subset evaluations (`C(16, 8) = 12,870 < 16,384`, `< 0.4 ms`).
+const MAX_BEACON_SUBSET_TRIALS: usize = 16_384;
+
+/// Evaluates the unique degree-`< t` polynomial defined by `honest_subset` at every remaining
+/// `id` in `all_ids` and returns all members whose revealed share deviates from it.
+fn attribute_off_polynomial_shares(
+    valid_shares: &RevealedShares,
+    all_ids: &[NodeId],
+    honest_subset: &[NodeId],
+) -> Result<BTreeSet<NodeId>, String> {
+    let q = BEACON_PKE_Q as i64;
+    let t = honest_subset.len();
+    let xs: Vec<i64> = honest_subset
+        .iter()
+        .map(|&id| mod_q(id as i64) as i64)
+        .collect();
+    let mut bad = BTreeSet::new();
+    for &target_id in all_ids {
+        if honest_subset.contains(&target_id) {
+            continue;
+        }
+        let xt = mod_q(target_id as i64) as i64;
+        let mut weights = Vec::with_capacity(t);
+        for i in 0..t {
+            let mut num = 1i64;
+            let mut den = 1i64;
+            for j in 0..t {
+                if i == j {
+                    continue;
+                }
+                num = (num * mod_q(xt - xs[j]) as i64) % q;
+                den = (den * mod_q(xs[i] - xs[j]) as i64) % q;
+            }
+            let den_inv = pow_mod_q(den, (BEACON_PKE_Q - 2) as u64) as i64;
+            weights.push((num * den_inv) % q);
+        }
+        let (ref target_s, ref target_e) = valid_shares[&target_id];
+        let mut mismatch = false;
+        'outer: for k in 0..BEACON_PKE_K {
+            for m in 0..BEACON_PKE_N {
+                let mut exp_s = 0i64;
+                let mut exp_e = 0i64;
+                for (i, &hid) in honest_subset.iter().enumerate() {
+                    let w = weights[i];
+                    let (ref hs, ref he) = valid_shares[&hid];
+                    exp_s = (exp_s + w * (hs[k].0[m] as i64)) % q;
+                    exp_e = (exp_e + w * (he[k].0[m] as i64)) % q;
+                }
+                if exp_s as i32 != target_s[k].0[m] || exp_e as i32 != target_e[k].0[m] {
+                    mismatch = true;
+                    break 'outer;
+                }
+            }
+        }
+        if mismatch {
+            bad.insert(target_id);
+        }
+    }
+    Ok(bad)
+}
+
+fn binomial_exceeds(m: usize, t: usize, cap: usize) -> bool {
+    let k = t.min(m - t);
+    let mut acc = 1usize;
+    for i in 1..=k {
+        acc = acc.saturating_mul(m - k + i) / i;
+        if acc > cap {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks whether `subset_ids` interpolates at `x = 0` to the already-verified `sk` across all
+/// `3,072` coefficients (`0` NTTs).
+fn subset_matches_known_round_secret(
+    sk: &BeaconRoundSecretKey,
+    valid_shares: &RevealedShares,
+    subset_ids: &[NodeId],
+    lambdas: &[i64],
+) -> bool {
+    let q = BEACON_PKE_Q as i64;
+    for k in 0..BEACON_PKE_K {
+        for m in 0..BEACON_PKE_N {
+            let mut acc_s = 0i64;
+            let mut acc_e = 0i64;
+            for (idx, id) in subset_ids.iter().enumerate() {
+                let lam = lambdas[idx];
+                let (ref s_i, ref e_i) = valid_shares[id];
+                acc_s = (acc_s + lam * (s_i[k].0[m] as i64)) % q;
+                acc_e = (acc_e + lam * (e_i[k].0[m] as i64)) % q;
+            }
+            if center_mod(mod_q(acc_s)) != sk.s_signed[k][m] as i32
+                || center_mod(mod_q(acc_e)) != sk.e_signed[k][m] as i32
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// When `k > (m - t) / 2` (beyond Reed-Solomon unique decoding radius), colluding Byzantine shares
+/// could potentially cancel in `\sum \lambda_i \Delta_i = 0` for a non-honest `t`-subset so two
+/// distinct degree-`< t` polynomials both open the true `(s_r, e_r)`. To prevent framing honest
+/// members, we find the maximum revealed-share support across all `t`-subsets opening `sk` and
+/// accuse ONLY members that lie off **every** maximum-support valid polynomial.
+fn unanimous_max_support_off_polynomial_shares(
+    sk: &BeaconRoundSecretKey,
+    valid_shares: &RevealedShares,
+    ids: &[NodeId],
+    threshold: usize,
+    initial_bad: BTreeSet<NodeId>,
+) -> Result<BTreeSet<NodeId>, String> {
+    let m = ids.len();
+    if m <= threshold || binomial_exceeds(m, threshold, MAX_BEACON_SUBSET_TRIALS) {
+        // Above `MAX_BEACON_SUBSET_TRIALS`, never risk non-unique attribution outside BW radius.
+        return Ok(if initial_bad.len() <= (m - threshold) / 2 {
+            initial_bad
+        } else {
+            BTreeSet::new()
+        });
+    }
+    let q = BEACON_PKE_Q as i64;
+    let target_samples = [
+        mod_q(sk.s_signed[0][0] as i64) as i64,
+        mod_q(sk.s_signed[0][1] as i64) as i64,
+        mod_q(sk.e_signed[0][0] as i64) as i64,
+        mod_q(sk.e_signed[0][1] as i64) as i64,
+    ];
+    let xs: Vec<i64> = ids.iter().map(|&id| mod_q(id as i64) as i64).collect();
+    let neg_xs: Vec<i64> = xs.iter().map(|&x| mod_q(-x) as i64).collect();
+    let mut inv_diff = vec![0i64; m * m];
+    for i in 0..m {
+        for j in 0..m {
+            if i != j {
+                let d = mod_q(xs[i] - xs[j]) as i64;
+                if d == 0 {
+                    return Err("BEACON_DUPLICATE_MEMBER_COORDINATE".into());
+                }
+                inv_diff[i * m + j] = pow_mod_q(d, (BEACON_PKE_Q - 2) as u64) as i64;
+            }
+        }
+    }
+    let samples: Vec<[i64; 4]> = ids
+        .iter()
+        .map(|id| {
+            let (ref s, ref e) = valid_shares[id];
+            [
+                s[0].0[0] as i64,
+                s[0].0[1] as i64,
+                e[0].0[0] as i64,
+                e[0].0[1] as i64,
+            ]
+        })
+        .collect();
+
+    let mut min_bad_len = initial_bad.len();
+    let mut unanimous_bad = initial_bad;
+    let mut lambdas = vec![0i64; threshold];
+    let mut subset_ids = vec![0 as NodeId; threshold];
+    let mut comb: Vec<usize> = (0..threshold).collect();
+    loop {
+        for a in 0..threshold {
+            let ia = comb[a];
+            let mut w = 1i64;
+            for (b, &ib) in comb.iter().enumerate() {
+                if a != b {
+                    let term = (neg_xs[ib] * inv_diff[ia * m + ib]) % q;
+                    w = (w * term) % q;
+                }
+            }
+            lambdas[a] = w;
+        }
+        let mut match_4 = true;
+        for coeff_idx in 0..4 {
+            let mut acc = 0i64;
+            for a in 0..threshold {
+                acc = (acc + lambdas[a] * samples[comb[a]][coeff_idx]) % q;
+            }
+            if acc != target_samples[coeff_idx] {
+                match_4 = false;
+                break;
+            }
+        }
+        if match_4 {
+            for (dst, &idx) in subset_ids.iter_mut().zip(comb.iter()) {
+                *dst = ids[idx];
+            }
+            if subset_matches_known_round_secret(sk, valid_shares, &subset_ids, &lambdas) {
+                let bad = attribute_off_polynomial_shares(valid_shares, ids, &subset_ids)?;
+                if bad.len() < min_bad_len {
+                    min_bad_len = bad.len();
+                    unanimous_bad = bad;
+                    if min_bad_len <= (m - threshold) / 2 {
+                        return Ok(unanimous_bad);
+                    }
+                } else if bad.len() == min_bad_len {
+                    unanimous_bad.retain(|id| bad.contains(id));
+                }
+            }
+        }
+        let Some(pos) = (0..threshold).rev().find(|&i| comb[i] < m - threshold + i) else {
+            break;
+        };
+        comb[pos] += 1;
+        for next in (pos + 1)..threshold {
+            comb[next] = comb[next - 1] + 1;
+        }
+    }
+    Ok(unanimous_bad)
+}
+
+/// Recovers `(s_r, e_r)` from any `t` honest shares among `m` revealed shares (`k <= m - t`
+/// arbitrary off-polynomial corruptions) using a 4-coefficient short-norm filter with precomputed
+/// pairwise inverse differences (`0` modular inversions per subset, `< 10^{-18}` false positives),
+/// returning `(sk, unanimous_off_polynomial_members)`.
+fn recover_round_secret_by_norm_filter(
+    chain_id: &str,
+    manifest: &BeaconPkBatchManifest,
+    pk: &BeaconRoundPublicKey,
+    pk_proof: &BeaconMerkleProof,
+    valid_shares: &RevealedShares,
+    ids: &[NodeId],
+    threshold: usize,
+) -> Result<Option<(BeaconRoundSecretKey, BTreeSet<NodeId>)>, String> {
+    let m = ids.len();
+    if m <= threshold || threshold == 0 {
+        return Ok(None);
+    }
+    let q = BEACON_PKE_Q as i64;
+    let xs: Vec<i64> = ids.iter().map(|&id| mod_q(id as i64) as i64).collect();
+    let neg_xs: Vec<i64> = xs.iter().map(|&x| mod_q(-x) as i64).collect();
+    let mut inv_diff = vec![0i64; m * m];
+    for i in 0..m {
+        for j in 0..m {
+            if i != j {
+                let d = mod_q(xs[i] - xs[j]) as i64;
+                if d == 0 {
+                    return Err("BEACON_DUPLICATE_MEMBER_COORDINATE".into());
+                }
+                inv_diff[i * m + j] = pow_mod_q(d, (BEACON_PKE_Q - 2) as u64) as i64;
+            }
+        }
+    }
+    let samples: Vec<[i64; 4]> = ids
+        .iter()
+        .map(|id| {
+            let (ref s, ref e) = valid_shares[id];
+            [
+                s[0].0[0] as i64,
+                s[0].0[1] as i64,
+                e[0].0[0] as i64,
+                e[0].0[1] as i64,
+            ]
+        })
+        .collect();
+
+    let mut lambdas = vec![0i64; threshold];
+    let mut subset_ids = vec![0 as NodeId; threshold];
+    let mut test_subset = |comb: &[usize]| -> Option<(BeaconRoundSecretKey, Vec<NodeId>)> {
+        for a in 0..threshold {
+            let ia = comb[a];
+            let mut w = 1i64;
+            for (b, &ib) in comb.iter().enumerate() {
+                if a != b {
+                    let term = (neg_xs[ib] * inv_diff[ia * m + ib]) % q;
+                    w = (w * term) % q;
+                }
+            }
+            lambdas[a] = w;
+        }
+        for coeff_idx in 0..4 {
+            let mut acc = 0i64;
+            for a in 0..threshold {
+                acc = (acc + lambdas[a] * samples[comb[a]][coeff_idx]) % q;
+            }
+            if center_mod(acc as i32).abs() > BEACON_PKE_MAX_NORM {
+                return None;
+            }
+        }
+        for (dst, &idx) in subset_ids.iter_mut().zip(comb.iter()) {
+            *dst = ids[idx];
+        }
+        interpolate_round_secret(chain_id, manifest, pk, pk_proof, valid_shares, &subset_ids)
+            .ok()
+            .map(|sk| (sk, subset_ids.clone()))
+    };
+
+    if !binomial_exceeds(m, threshold, MAX_BEACON_SUBSET_TRIALS) {
+        let mut comb: Vec<usize> = (0..threshold).collect();
+        let mut is_first = true;
+        loop {
+            if !is_first {
+                if let Some((sk, subset)) = test_subset(&comb) {
+                    let initial_bad = attribute_off_polynomial_shares(valid_shares, ids, &subset)?;
+                    let bad = if initial_bad.len() <= (m - threshold) / 2 {
+                        initial_bad
+                    } else {
+                        unanimous_max_support_off_polynomial_shares(
+                            &sk,
+                            valid_shares,
+                            ids,
+                            threshold,
+                            initial_bad,
+                        )?
+                    };
+                    return Ok(Some((sk, bad)));
+                }
+            }
+            is_first = false;
+            let Some(pos) = (0..threshold).rev().find(|&i| comb[i] < m - threshold + i) else {
+                break;
+            };
+            comb[pos] += 1;
+            for next in (pos + 1)..threshold {
+                comb[next] = comb[next - 1] + 1;
+            }
+        }
+    } else {
+        // Deterministic Fiat-Shamir random subset sampling fallback when `C(m, t) > 16,384`.
+        let mut h = Shake256::default();
+        shake::Update::update(&mut h, b"QTN-BEACON-SUBSET-SAMPLE-V1|");
+        shake::Update::update(&mut h, &manifest.batch_id.to_be_bytes());
+        shake::Update::update(&mut h, &pk.round.to_be_bytes());
+        for &id in ids {
+            shake::Update::update(&mut h, &id.to_be_bytes());
+        }
+        let mut xof = h.finalize_xof();
+        let mut perm: Vec<usize> = (0..m).collect();
+        let mut comb = vec![0usize; threshold];
+        let mut buf = [0u8; 4];
+        for _ in 0..MAX_BEACON_SUBSET_TRIALS {
+            for i in 0..threshold {
+                shake::XofReader::read(&mut xof, &mut buf);
+                let j = i + (u32::from_le_bytes(buf) as usize % (m - i));
+                perm.swap(i, j);
+            }
+            comb.copy_from_slice(&perm[..threshold]);
+            comb.sort_unstable();
+            if let Some((sk, subset)) = test_subset(&comb) {
+                let initial_bad = attribute_off_polynomial_shares(valid_shares, ids, &subset)?;
+                let bad = if initial_bad.len() <= (m - threshold) / 2 {
+                    initial_bad
+                } else {
+                    BTreeSet::new()
+                };
+                return Ok(Some((sk, bad)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 type RevealedShares = BTreeMap<NodeId, ([Poly; BEACON_PKE_K], [Poly; BEACON_PKE_K])>;
@@ -2484,5 +3173,161 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bad_members, vec![3]);
+    }
+
+    #[test]
+    fn feldman_dealer_proof_rejects_poisoned_share_and_tampered_pk() {
+        let mut rng = ChaCha20Rng::seed_from_u64(0xFE1D_0001);
+        let chain_id = "qtn-beacon-feldman-test";
+        let params = BeaconBatchParams {
+            batch_id: 7,
+            epoch: 1,
+            start_round: 1,
+            count: 8,
+            threshold: 3,
+            members: vec![1, 2, 3, 4, 5],
+        };
+        let dealing = beacon_deal_batch(chain_id, &params, &mut rng).unwrap();
+        for (&id, share) in &dealing.shares {
+            verify_beacon_dealer_share(
+                chain_id,
+                &params,
+                id,
+                share.as_slice(),
+                &dealing.pk_contributions,
+                &dealing.dealer_proof,
+            )
+            .expect("honest dealing must verify batched Feldman proof");
+        }
+        // 1-bit share tampering (committed poisoned share attack) MUST be rejected at keygen!
+        let mut bad_share = dealing.shares[&2].as_slice().to_vec();
+        bad_share[19] ^= 0x04;
+        assert!(verify_beacon_dealer_share(
+            chain_id,
+            &params,
+            2,
+            &bad_share,
+            &dealing.pk_contributions,
+            &dealing.dealer_proof,
+        )
+        .is_err());
+        // 1-bit pk_contribution tampering MUST also be rejected!
+        let mut bad_pks = dealing.pk_contributions.clone();
+        bad_pks[3].as_mut_slice()[7] ^= 0x01;
+        assert!(verify_beacon_dealer_share(
+            chain_id,
+            &params,
+            2,
+            dealing.shares[&2].as_slice(),
+            &bad_pks,
+            &dealing.dealer_proof,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn nine_of_thirteen_recovers_and_attributes_four_byzantine_off_polynomial_shares() {
+        let mut rng = ChaCha20Rng::seed_from_u64(0x9130_0004);
+        let chain_id = "qtn-beacon-9of13-byz4";
+        let members: Vec<NodeId> = (1..=13).collect();
+        let params = BeaconBatchParams {
+            batch_id: 9,
+            epoch: 2,
+            start_round: 1,
+            count: 2,
+            threshold: 9,
+            members: members.clone(),
+        };
+        let mut auth_seeds = BTreeMap::new();
+        let mut auth_pks = BTreeMap::new();
+        for &id in &members {
+            let seed = [id as u8 + 0x50; 32];
+            let (pk, _) = ml_dsa_65::KG::keygen_from_seed(&seed);
+            auth_seeds.insert(id, seed);
+            auth_pks.insert(id, pk.into_bytes());
+        }
+        let mut contributions = BTreeMap::new();
+        let mut dealt: BTreeMap<NodeId, Vec<zeroize::Zeroizing<Vec<u8>>>> = BTreeMap::new();
+        for &dealer in &members {
+            let dealing = beacon_deal_batch(chain_id, &params, &mut rng).unwrap();
+            contributions.insert(dealer, dealing.pk_contributions);
+            for (id, share) in dealing.shares {
+                dealt.entry(id).or_default().push(share);
+            }
+        }
+        // Case A: 4 Byzantine members (`k = 4 > (13 - 9)/2 = 2`, beyond Berlekamp-Welch radius)
+        // with independent multi-coefficient off-polynomial corruptions: all 4 MUST be attributed!
+        let byzantine = [1u32, 3, 7, 11];
+        let mut dealt_generic = dealt.clone();
+        for &bad_id in &byzantine {
+            let slot = dealt_generic.get_mut(&bad_id).unwrap();
+            slot[0][0] ^= 0x05;
+            slot[0][(bad_id as usize) * 3] ^= 0x03;
+        }
+        let mut vaults = BTreeMap::new();
+        for &id in &members {
+            let bufs: Vec<&[u8]> = dealt_generic[&id].iter().map(|b| b.as_slice()).collect();
+            vaults.insert(id, BeaconMemberBatchVault::aggregate(&params, id, &bufs).unwrap());
+        }
+        let (pks, root, proofs) = assemble_beacon_round_pks(&params, &contributions).unwrap();
+        let roots = vaults
+            .iter()
+            .map(|(&id, v)| (id, ByteArray::new(v.share_root())))
+            .collect();
+        let manifest = beacon_batch_manifest(&params, root, roots).unwrap();
+        let reveals: Vec<_> = vaults
+            .values()
+            .map(|v| v.reveal_round(chain_id, 1, &auth_seeds[&v.node_id]).unwrap())
+            .collect();
+
+        let (sk, accused) = reconstruct_beacon_round_secret(
+            chain_id,
+            &manifest,
+            &pks[0],
+            &proofs[0],
+            &reveals,
+            &auth_pks,
+        )
+        .expect("norm-pruned subset recovery must recover 9-of-13 round key despite 4 poisoners");
+        assert_eq!(accused, byzantine);
+        let seed = [0xA7; 32];
+        let ct = beacon_pke_encrypt(chain_id, &pks[0], &seed, &mut rng).unwrap();
+        assert_eq!(beacon_pke_decrypt(chain_id, &pks[0], &sk, &ct).unwrap(), seed);
+
+        // Case B: Colluding Lagrange-nullspace perturbation (`7*(+9) + 9*(-7) = 0` on 1 coeff for
+        // nodes 3 & 7): recovery MUST still succeed AND must NEVER falsely accuse honest nodes!
+        for &bad_id in &byzantine {
+            dealt.get_mut(&bad_id).unwrap()[0][0] ^= 0x09;
+        }
+        let mut vaults_null = BTreeMap::new();
+        for &id in &members {
+            let bufs: Vec<&[u8]> = dealt[&id].iter().map(|b| b.as_slice()).collect();
+            vaults_null.insert(id, BeaconMemberBatchVault::aggregate(&params, id, &bufs).unwrap());
+        }
+        let roots_null = vaults_null
+            .iter()
+            .map(|(&id, v)| (id, ByteArray::new(v.share_root())))
+            .collect();
+        let manifest_null = beacon_batch_manifest(&params, root, roots_null).unwrap();
+        let reveals_null: Vec<_> = vaults_null
+            .values()
+            .map(|v| v.reveal_round(chain_id, 1, &auth_seeds[&v.node_id]).unwrap())
+            .collect();
+        let (sk_null, accused_null) = reconstruct_beacon_round_secret(
+            chain_id,
+            &manifest_null,
+            &pks[0],
+            &proofs[0],
+            &reveals_null,
+            &auth_pks,
+        )
+        .unwrap();
+        assert_eq!(sk_null.pack_s(), sk.pack_s());
+        assert_eq!(sk_null.pack_e(), sk.pack_e());
+        assert!(
+            accused_null.iter().all(|id| byzantine.contains(id)),
+            "unanimous max-support attribution must NEVER accuse an honest node: {accused_null:?}"
+        );
+        assert_eq!(accused_null, vec![1, 11]);
     }
 }

@@ -1924,6 +1924,83 @@ fn run_autonomous_order_driver(
                             Err(e) => eprintln!("[driver] call={call_id} {e}"),
                         }
                     }
+                    if let Some(challenges) = v["open_vetkd_challenges"].as_array() {
+                        for ch in challenges {
+                            let Some(anchor_hex) = ch["delivery_anchor_hex"].as_str() else {
+                                continue;
+                            };
+                            let mut anchor_bytes = [0u8; 32];
+                            if hex::decode_to_slice(anchor_hex, &mut anchor_bytes).is_err() {
+                                continue;
+                            }
+                            let deadline = ch["response_deadline_height"].as_u64().unwrap_or(0);
+                            if deadline > 0 && height >= deadline {
+                                continue;
+                            }
+                            let proven: std::collections::BTreeSet<u32> = ch["proven_signers"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+                                .collect();
+                            let signers: Vec<u32> = ch["signers"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+                                .collect();
+                            let delivery_anchor = Id::new(anchor_bytes);
+                            for node_id in signers {
+                                if proven.contains(&node_id) || !workers.contains_key(&node_id) {
+                                    continue;
+                                }
+                                let path =
+                                    dir.join(format!("dispute-{anchor_hex}-{node_id}.cbor"));
+                                active.insert(path.clone());
+                                if path.is_file()
+                                    || retry.get(&path).is_some_and(|t| *t > Instant::now())
+                                {
+                                    continue;
+                                }
+                                retry.insert(path.clone(), Instant::now() + Duration::from_secs(10));
+                                match exchange(
+                                    &mut workers,
+                                    &[node_id],
+                                    &Job::ProveRetainedDeliveryAuto { delivery_anchor },
+                                ) {
+                                    Ok(mut replies) => match replies.pop() {
+                                        Some((_, Reply::RetainedDisputePayload { dispute_payload })) => {
+                                            if let Err(e) = save_driver_command(&path, &dispute_payload) {
+                                                eprintln!(
+                                                    "[driver] dispute={anchor_hex} node={node_id} save failed: {e}"
+                                                );
+                                            } else {
+                                                eprintln!(
+                                                    "[driver] vetKD dispute proof staged for operator signing: {}",
+                                                    path.display()
+                                                );
+                                            }
+                                        }
+                                        Some((_, Reply::Refused { reason })) => {
+                                            eprintln!(
+                                                "[driver] dispute={anchor_hex} node={node_id} refused: {reason}"
+                                            );
+                                        }
+                                        _ => {
+                                            eprintln!(
+                                                "[driver] dispute={anchor_hex} node={node_id} unexpected reply"
+                                            );
+                                        }
+                                    },
+                                    Err(e) => {
+                                        eprintln!(
+                                            "[driver] dispute={anchor_hex} node={node_id} {e}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if last_capacity == Some(current)
                         && specs.iter().all(|sp| sp.mpc_peers.is_some())
                     {
@@ -1956,7 +2033,10 @@ fn run_autonomous_order_driver(
                         if entry
                             .file_name()
                             .to_str()
-                            .is_some_and(|s| s.starts_with("call-") && s.ends_with(".cbor"))
+                            .is_some_and(|s| {
+                                (s.starts_with("call-") || s.starts_with("dispute-"))
+                                    && s.ends_with(".cbor")
+                            })
                             && !active.contains(&path)
                         {
                             std::fs::remove_file(path).map_err(|e| e.to_string())?;

@@ -809,6 +809,7 @@ COMMANDS:
   tx <SUBCOMMAND> --key <key.json> [--cbor]
       Sign & submit a COSE_Sign1 transaction (use --cbor for compact RFC 8949 binary CBOR):
         replenish-vetkd  --cbor-file <pool.cbor> (committee-approved capacity change)
+        submit-vetkd-dispute --cbor-file <dispute.cbor> (submit staged post-delivery vetKD dispute STARK proof)
         burn-gas         --gas <UNITS> [--to <22-b64url>] [--max-qtn <QTN>] [--slippage-bps 1250]
                          (100% permanent QTN burn -> 1-hop minted_gas; works even at 0 Gas balance!)
         transfer-gas     --to <22-b64url> --gas <UNITS>
@@ -2322,7 +2323,8 @@ fn run() -> Result<(), String> {
             let sub = args.get(1).ok_or("tx requires a subcommand (see --help)")?;
             let kp = get_opt(&args, "--key").ok_or("tx requires --key <key.json>")?;
             let kf = KeyFile::load(&kp)?;
-            let use_cbor = has_flag(&args, "--cbor") || sub == "replenish-vetkd";
+            let use_cbor =
+                has_flag(&args, "--cbor") || matches!(sub.as_str(), "replenish-vetkd" | "submit-vetkd-dispute");
             let (chain_id, nonce) = fetch_next_nonce(&base_url, &kf.account_id)?;
             let payload = match sub.as_str() {
                 "replenish-vetkd" => {
@@ -2337,6 +2339,21 @@ fn run() -> Result<(), String> {
                     ) || cbor2::to_canonical_vec(&payload).map_err(|e| e.to_string())? != raw
                     {
                         return Err("expected canonical ReplenishVetKdPerturbationPool".into());
+                    }
+                    payload
+                }
+                "submit-vetkd-dispute" => {
+                    let file =
+                        get_opt_checked(&args, "--cbor-file")?.ok_or("expected --cbor-file")?;
+                    let raw = fs::read(file).map_err(|e| e.to_string())?;
+                    let payload: SystemPrimitivePayload =
+                        cbor2::from_slice(&raw).map_err(|e| e.to_string())?;
+                    if !matches!(
+                        payload,
+                        SystemPrimitivePayload::SubmitVetKdDisputeProof { .. }
+                    ) || cbor2::to_canonical_vec(&payload).map_err(|e| e.to_string())? != raw
+                    {
+                        return Err("expected canonical SubmitVetKdDisputeProof".into());
                     }
                     payload
                 }

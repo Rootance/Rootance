@@ -92,6 +92,9 @@ pub struct VetKdDerivedBinding {
     pub retain_through: u64,
     #[cbor(key = 9)]
     pub path: Option<qtn_core::pq_vetkd::protocol::DeliveryPath>,
+    #[cbor(key = 10)]
+    #[serde(default)]
+    pub public_tpk_verified: bool,
 }
 
 /// Sentinel `sub_slot` written by [`IsolatedSignerVault::consume_bundle`] to tombstone an entire
@@ -2384,6 +2387,7 @@ mod tests {
             let mut binding = VetKdDerivedBinding {
                 retain_through: u64::MAX,
                 path: None,
+                public_tpk_verified: false,
                 decision: ByteArray::new([1; 32]),
                 epoch: 1,
                 session_id: 9,
@@ -2968,6 +2972,7 @@ mod tests {
             output_digest: ByteArray::new([5; 32]),
             retain_through: 101,
             path: None,
+            public_tpk_verified: false,
         };
         deterministic::Runner::seeded(351).start(|ctx| async move {
             let mut v = IsolatedSignerVault::create_with_rounds(
