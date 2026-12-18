@@ -29,10 +29,11 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
 /// Clean-Slate V3.5 / RFC-004 + Multi-Master PQ-vetKD & Ephemeral Batch StrongBeacon
-/// (`STORAGE_SCHEMA_VERSION = 24`: adds `BeaconPkBatchRecord` / 1-round ephemeral StrongBeacon
-/// settlement, key-scoped UTC timelock archives `"TL2|"`, and bounded `NS_VETKD_KEY` multi-master
+/// (`STORAGE_SCHEMA_VERSION = 25`: adds inline `BeaconPkBatchRecord.round_pks`, binding
+/// `SHARE_TREE_DOMAIN` V2 share commitments, active-only `NS_BEACON` batch retention,
+/// key-scoped UTC timelock archives `"TL2|"`, and bounded `NS_VETKD_KEY` multi-master
 /// registry/directory records).
-pub const STORAGE_SCHEMA_VERSION: u32 = 24;
+pub const STORAGE_SCHEMA_VERSION: u32 = 25;
 
 /// `<data_dir>/devnet_keys.cbor` (encoded via `stable_codec::DevnetKeystoreRepr`).
 #[derive(Clone, Debug, PartialEq, Eq)]

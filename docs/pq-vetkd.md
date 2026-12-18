@@ -1,6 +1,6 @@
 # `PQ-vetKD`: Post-Quantum Threshold Key Derivation & Offline Encryption
 
-> **Language**: English | [简体中文](pq-vetkd.zh-CN.md) · **Related**: [Whitepaper](whitepaper.md) · [Threshold ML-DSA-65 Guide](threshold-mldsa65.md) · [MTC Certificates Guide](merkle-tree-certificates.md) · [Trusted Time & Beacon Guide](trusted-time-and-randomness-beacon.md) · [Protocol Blueprint](blueprint.md) · [AccountId Spec](account-id-design.md) · [User Guide](user-guide.md)
+> **Language**: English | [简体中文](pq-vetkd.zh-CN.md) · **Related**: [Master Key Custody Explained](master-key-custody-explained.md) · [Whitepaper](whitepaper.md) · [Threshold ML-DSA-65 Guide](threshold-mldsa65.md) · [MTC Certificates Guide](merkle-tree-certificates.md) · [Trusted Time & Beacon Guide](trusted-time-and-randomness-beacon.md) · [Protocol Blueprint](blueprint.md) · [AccountId Spec](account-id-design.md) · [User Guide](user-guide.md)
 
 This guide introduces **`PQ-vetKD`** (*Post-Quantum Verifiably Encrypted Threshold Key Derivation*), QuantumTrust Network's decentralized key-derivation and offline Identity-Based Encryption (`IBE`) subsystem. It is written for application developers and general technical readers who want to understand what `PQ-vetKD` unlocks, how it stays private even from the nodes running it, and how to use it in real applications.
 

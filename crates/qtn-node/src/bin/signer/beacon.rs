@@ -42,12 +42,12 @@ fn refusal(id: u32, reply: Reply) -> String {
     }
 }
 
-fn post_op(upstream: &str, op: &SystemOp) -> Result<(), String> {
+fn post_op(target: &str, path: &str, op: &SystemOp) -> Result<(), String> {
     let bytes = cbor2::to_canonical_vec(op).map_err(|e| e.to_string())?;
     match forward_http_once(
-        upstream,
+        target,
         "POST",
-        "/rpc/beacon/op",
+        path,
         "application/cbor",
         &bytes,
         Duration::from_secs(10),
@@ -85,8 +85,42 @@ fn latest_record(dir: &Path) -> Option<BeaconPkBatchRecord> {
     load_record(dir, id)
 }
 
+fn pending_record_eligible(
+    record: Option<&BeaconPkBatchRecord>,
+    active_id: Option<u64>,
+    next_round: u64,
+    vetkd_epoch: Option<u64>,
+) -> bool {
+    record.is_some_and(|r| {
+        active_id.is_none_or(|id| r.manifest.batch_id > id)
+            && r.manifest.end_round > next_round.saturating_add(1)
+            && vetkd_epoch.is_none_or(|ep| r.manifest.epoch == ep)
+    })
+}
+
+fn next_batch_start_round(
+    active_id: Option<u64>,
+    next_round: u64,
+    next_round_seeds: u64,
+    next_round_frozen: bool,
+) -> u64 {
+    if active_id.is_none() && next_round_seeds == 0 && !next_round_frozen {
+        next_round
+    } else {
+        next_round.saturating_add(1)
+    }
+}
+
 impl Scheduler {
-    pub(super) fn poll(&mut self, workers: &mut Workers, upstream: &str, dir: &Path, chain: &str) {
+    pub(super) fn poll(
+        &mut self,
+        workers: &mut Workers,
+        upstream: &str,
+        submit_target: &str,
+        submit_path: &str,
+        dir: &Path,
+        chain: &str,
+    ) {
         let Ok((200, _, _, body)) = forward_http_once(
             upstream,
             "GET",
@@ -103,7 +137,7 @@ impl Scheduler {
         if v["chain_id"].as_str() != Some(chain) || v["strong_beacon_enabled"] != true {
             return;
         }
-        if let Err(e) = self.step(workers, upstream, dir, chain, &v) {
+        if let Err(e) = self.step(workers, submit_target, submit_path, dir, chain, &v) {
             eprintln!("[driver] beacon: {e}");
         }
     }
@@ -111,12 +145,14 @@ impl Scheduler {
     fn step(
         &mut self,
         workers: &mut Workers,
-        upstream: &str,
+        submit_target: &str,
+        submit_path: &str,
         dir: &Path,
         chain: &str,
         v: &Value,
     ) -> Result<(), String> {
         let next_round = v["next_round"].as_u64().ok_or("malformed beacon status")?;
+        let vetkd_epoch = v["vetkd_epoch"].as_u64();
         let active = &v["active_batch"];
         let active_id = active["batch_id"].as_u64();
         if self.record.is_none() {
@@ -131,34 +167,37 @@ impl Scheduler {
                 && v["next_round_seeds"].as_u64().unwrap_or(0) > 0
                 && (start..end).contains(&next_round)
             {
-                self.settle(workers, upstream, dir, chain, id, next_round)?;
+                self.settle(workers, submit_target, submit_path, dir, chain, id, next_round)?;
             }
         }
-        let pending = self.record.as_ref().is_some_and(|r| {
-            active_id.is_none_or(|id| r.manifest.batch_id > id)
-                && r.manifest.end_round > next_round.saturating_add(1)
-        });
+        let pending = pending_record_eligible(self.record.as_ref(), active_id, next_round, vetkd_epoch);
         if pending {
             if self.register_after.is_none_or(|t| t <= Instant::now()) {
                 self.register_after = Some(Instant::now() + Duration::from_secs(30));
                 if let Some(record) = &self.record {
                     post_op(
-                        upstream,
+                        submit_target,
+                        submit_path,
                         &SystemOp::RegisterBeaconPkBatch {
                             batch: record.clone(),
                         },
                     )?;
                 }
             }
-        } else if active["end_round"].as_u64().unwrap_or(0)
+        } else if (active["end_round"].as_u64().unwrap_or(0)
             <= next_round.saturating_add(LOW_WATER_ROUNDS)
+            || vetkd_epoch.is_some_and(|ep| {
+                active["epoch"]
+                    .as_u64()
+                    .is_some_and(|active_ep| active_ep != ep)
+            }))
             && self.keygen_after.is_none_or(|t| t <= Instant::now())
         {
             self.keygen_after = Some(Instant::now() + Duration::from_secs(60));
             let floor = active_id
                 .unwrap_or(0)
                 .max(self.record.as_ref().map_or(0, |r| r.manifest.batch_id));
-            self.keygen(workers, dir, chain, v, next_round, floor)?;
+            self.keygen(workers, dir, chain, v, next_round, active_id, floor)?;
             self.register_after = None;
         }
         Ok(())
@@ -180,6 +219,7 @@ impl Scheduler {
         Ok(recipients)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn keygen(
         &mut self,
         workers: &mut Workers,
@@ -187,6 +227,7 @@ impl Scheduler {
         chain: &str,
         v: &Value,
         next_round: u64,
+        active_id: Option<u64>,
         floor_batch_id: u64,
     ) -> Result<(), String> {
         let epoch = v["vetkd_epoch"]
@@ -213,10 +254,18 @@ impl Scheduler {
         }
         let per_round = members.len() as u64 * 2 * BEACON_PKE_VEC_PACKED_BYTES as u64
             + BEACON_PKE_VEC_PACKED_BYTES as u64;
+        // On cold start (`active_batch == None`, no seeds yet, round still open), start at
+        // `next_round` directly so round 1 is covered immediately with 0 MP12 derivations.
+        let start_round = next_batch_start_round(
+            active_id,
+            next_round,
+            v["next_round_seeds"].as_u64().unwrap_or(0),
+            v["next_round_frozen"] == true,
+        );
         let params = BeaconBatchParams {
             batch_id: floor_batch_id.checked_add(1).ok_or("batch id overflow")?,
             epoch,
-            start_round: next_round.saturating_add(1),
+            start_round,
             count: BATCH_ROUNDS.min(MAX_DEALING_FRAME_BYTES / per_round).max(1),
             threshold,
             members: members.clone(),
@@ -251,6 +300,7 @@ impl Scheduler {
                     Job::BeaconAccept {
                         params: params.clone(),
                         sealed,
+                        active_batch_id: active_id,
                     },
                 )
             })
@@ -299,10 +349,12 @@ impl Scheduler {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn settle(
         &mut self,
         workers: &mut Workers,
-        upstream: &str,
+        submit_target: &str,
+        submit_path: &str,
         dir: &Path,
         chain: &str,
         batch_id: u64,
@@ -364,7 +416,8 @@ impl Scheduler {
         }
         // The proposer stamps the settling block's height and timestamp.
         post_op(
-            upstream,
+            submit_target,
+            submit_path,
             &SystemOp::SettleEphemeralBeaconRound {
                 round,
                 height: 0,
@@ -375,5 +428,37 @@ impl Scheduler {
                 sk_e_packed: ByteBuf::from(sk.pack_e()),
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qtn_core::beacon_pke::BeaconPkBatchManifest;
+    use serde_bytes::ByteArray;
+
+    #[test]
+    fn cold_start_covers_round_one_and_epoch_rotation_invalidates_pending_batch() {
+        assert_eq!(next_batch_start_round(None, 1, 0, false), 1);
+        assert_eq!(next_batch_start_round(None, 1, 1, false), 2);
+        assert_eq!(next_batch_start_round(None, 1, 0, true), 2);
+        assert_eq!(next_batch_start_round(Some(1), 49, 0, false), 50);
+
+        let rec = BeaconPkBatchRecord {
+            manifest: BeaconPkBatchManifest {
+                batch_id: 2,
+                epoch: 1,
+                start_round: 49,
+                end_round: 113,
+                threshold: 2,
+                batch_pk_root: ByteArray::new([0u8; 32]),
+                member_share_roots: BTreeMap::new(),
+            },
+            committee_signatures: BTreeMap::new(),
+            round_pks: Vec::new(),
+        };
+        assert!(pending_record_eligible(Some(&rec), Some(1), 49, Some(1)));
+        // Committee rotated from epoch 1 -> 2: stale epoch-1 batch must NOT block new keygen!
+        assert!(!pending_record_eligible(Some(&rec), Some(1), 49, Some(2)));
     }
 }

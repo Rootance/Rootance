@@ -1,6 +1,6 @@
 # `PQ-vetKD`：后量子门限密钥派生与离线身份加密指南（通俗读本）
 
-> **语言**: [English](pq-vetkd.md) | 简体中文 · **关联文档**: [技术白皮书](whitepaper.zh-CN.md) · [门限签名 ML-DSA-65 指南](threshold-mldsa65.zh-CN.md) · [MTC 证书指南](merkle-tree-certificates.zh-CN.md) · [可信时间与随机信标指南](trusted-time-and-randomness-beacon.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md)
+> **语言**: [English](pq-vetkd.md) | 简体中文 · **关联文档**: [主密钥托管通俗科普](master-key-custody-explained.zh-CN.md) · [技术白皮书](whitepaper.zh-CN.md) · [门限签名 ML-DSA-65 指南](threshold-mldsa65.zh-CN.md) · [MTC 证书指南](merkle-tree-certificates.zh-CN.md) · [可信时间与随机信标指南](trusted-time-and-randomness-beacon.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md)
 
 本文面向应用开发者与普通技术读者，通俗讲解 QuantumTrust Network 的 **`PQ-vetKD`**（*Post-Quantum Verifiably Encrypted Threshold Key Derivation*，后量子可验证加密门限密钥派生）子系统：它解决了什么真实痛点、为什么连参与计算的节点都偷看不到你的密钥，以及如何在应用里直接使用它。
 

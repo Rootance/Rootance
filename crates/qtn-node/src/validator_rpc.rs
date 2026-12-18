@@ -62,7 +62,9 @@ fn body_limit(method: &str, path: &str, default: usize) -> usize {
             | "/chain/threshold/order",
             MAX_RPC_BODY_BYTES,
         ) => MAX_TX_CBOR_BYTES,
-        ("POST", "/rpc/beacon/op", MAX_RPC_BODY_BYTES) => MAX_BEACON_OP_HTTP_BYTES,
+        ("POST", "/rpc/beacon/op" | "/chain/beacon/op", MAX_RPC_BODY_BYTES) => {
+            MAX_BEACON_OP_HTTP_BYTES
+        }
         _ => default,
     }
 }

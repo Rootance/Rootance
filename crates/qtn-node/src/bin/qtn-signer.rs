@@ -1737,10 +1737,10 @@ fn run_autonomous_order_driver(
     }
     let upstream = strip_http_prefix(validator_rpc);
     let submit = strip_http_prefix(submit_target);
-    let submit_path = if submit == upstream {
-        "/rpc/threshold"
+    let (submit_path, beacon_submit_path) = if submit == upstream {
+        ("/rpc/threshold", "/rpc/beacon/op")
     } else {
-        "/chain/threshold"
+        ("/chain/threshold", "/chain/beacon/op")
     };
     let dir = specs_path.with_extension("driver");
     std::fs::create_dir_all(&dir).map_err(|e| format!("driver outbox: {e}"))?;
@@ -1776,7 +1776,14 @@ fn run_autonomous_order_driver(
         }
         // The vetKD driver also keeps the ephemeral StrongBeacon batches and settlements going.
         if issuer_jobs.is_none() {
-            beacon.poll(&mut workers, &upstream, &dir, chain);
+            beacon.poll(
+                &mut workers,
+                &upstream,
+                &submit,
+                beacon_submit_path,
+                &dir,
+                chain,
+            );
         }
         if let Ok((200, _, _, body)) = forward_http_once(
             &upstream,

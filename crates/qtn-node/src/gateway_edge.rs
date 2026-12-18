@@ -773,6 +773,10 @@ const DUAL_DELIVERY_PEER_GRACE: Duration = Duration::from_millis(100);
 /// validator-local (not P2P-gossiped), delivering only to one round-robin validator stalls
 /// inclusion until that single node wins a leader slot — risking `ATTEMPT_TTL` expiry under load.
 const MAX_THRESHOLD_FANOUT: usize = 4;
+/// Maximum number of upstream validators fanned out to concurrently for ephemeral beacon /
+/// multi-master `SystemOp`s (`/chain/beacon/op`), which are rare (~2/min) and need fast round-
+/// boundary inclusion across multi-validator clusters.
+const MAX_BEACON_FANOUT: usize = 8;
 /// Hard cap on concurrent detached dual-delivery worker threads across the gateway process.
 const MAX_BG_DELIVERY_WORKERS: usize = 256;
 static ACTIVE_BG_DELIVERY_WORKERS: AtomicUsize = AtomicUsize::new(0);
@@ -2058,6 +2062,28 @@ fn handle_gateway_connection(
                 stream, upstreams, rr_cursor, pool, "GET", &path, "", &[], timeout,
             )
         }
+        ("GET", "/chain/beacon/status") => proxy_to_validators(
+            stream,
+            upstreams,
+            rr_cursor,
+            pool,
+            "GET",
+            "/rpc/beacon/status",
+            "",
+            &[],
+            timeout,
+        ),
+        ("POST", "/chain/beacon/op") => proxy_threshold_fanout(
+            stream,
+            upstreams,
+            rr_cursor,
+            pool,
+            "/rpc/beacon/op",
+            &req.content_type,
+            &req.body,
+            timeout,
+            MAX_BEACON_FANOUT,
+        ),
         ("POST", "/chain/threshold/order") => proxy_threshold_fanout(
             stream,
             upstreams,
@@ -2067,6 +2093,7 @@ fn handle_gateway_connection(
             &req.content_type,
             &req.body,
             timeout,
+            MAX_THRESHOLD_FANOUT,
         ),
         ("POST", "/chain/threshold") => proxy_threshold_fanout(
             stream,
@@ -2077,6 +2104,7 @@ fn handle_gateway_connection(
             &req.content_type,
             &req.body,
             timeout,
+            MAX_THRESHOLD_FANOUT,
         ),
         ("POST", "/chain/tx/batch") => {
             handle_gateway_tx_batch(stream, upstreams, pool, routes, &req, timeout);
@@ -2113,6 +2141,7 @@ fn proxy_threshold_fanout(
     content_type: &str,
     body: &[u8],
     timeout: Duration,
+    max_fanout: usize,
 ) {
     let ct = if content_type.is_empty() {
         "application/cbor"
@@ -2132,7 +2161,7 @@ fn proxy_threshold_fanout(
             timeout,
         )
     } else {
-        let fanout = upstreams.len().min(MAX_THRESHOLD_FANOUT);
+        let fanout = upstreams.len().min(max_fanout);
         let Some(guards) = BgDeliveryWorkerGuard::try_acquire_n(fanout) else {
             return proxy_to_validators(
                 stream,

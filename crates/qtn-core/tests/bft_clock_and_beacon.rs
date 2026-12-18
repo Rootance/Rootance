@@ -3175,3 +3175,132 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     assert_eq!(restored.vetkd_masters.len(), 3);
     assert_eq!(restored.vetkd_masters[&k3_id].activated_epoch, 2);
 }
+
+#[test]
+fn ephemeral_batch_switch_prunes_superseded_batch_and_supports_rollback() {
+    use qtn_core::beacon_pke::{
+        run_beacon_batch_keygen, sign_beacon_batch_manifest, BeaconPkBatchRecord,
+    };
+    use qtn_core::state_delta::beacon_batch_state_key;
+
+    let (mut chain, mut rng) = build_headless_test_chain(0xBE4C_9001);
+    chain.beacon_window_blocks = 3;
+    chain.beacon_window_slots = 0;
+    let (l2_seeds, _) = setup_3_of_3_l2_committee(&mut chain, &mut rng);
+    let chain_id = chain.chain_id.clone();
+
+    let make_batch = |batch_id: u64, rng: &mut ChaCha20Rng| {
+        let (manifest, pks, _) =
+            run_beacon_batch_keygen(&chain_id, batch_id, 1, 1, 4, 2, &[1, 2, 3], rng).unwrap();
+        let mut sigs = BTreeMap::new();
+        for nid in [1u32, 2, 3] {
+            sigs.insert(
+                nid,
+                sign_beacon_batch_manifest(&chain_id, &manifest, &l2_seeds[&nid]).unwrap(),
+            );
+        }
+        BeaconPkBatchRecord {
+            manifest,
+            committee_signatures: sigs,
+            round_pks: pks.values().map(|(pk, _)| pk.pk_packed.clone()).collect(),
+        }
+    };
+
+    let pre_snap = chain.export_ledger_snapshot();
+    let batch1 = make_batch(1, &mut rng);
+    chain
+        .apply_system_op(SystemOp::RegisterBeaconPkBatch { batch: batch1 })
+        .unwrap();
+    let b1 = chain
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
+        .unwrap();
+    assert_eq!(chain.active_beacon_batch_id, Some(1));
+    assert!(chain.beacon_entries.contains_key(&beacon_batch_state_key(1)));
+
+    // Speculative Simplex filter registering batch 2 must emit a Delete (`None`) for batch 1
+    // AND roll `chain` cleanly back to batch 1 when speculative execution returns!
+    let batch2 = make_batch(2, &mut rng);
+    let proposer = *chain
+        .accounts
+        .keys()
+        .find(|id| !id.is_system_reserved())
+        .unwrap();
+    let filt = chain
+        .prepare_simplex_block_filtered_with_randao(
+            proposer,
+            chain.next_block_height().unwrap(),
+            chain.last_block_timestamp_ms + 2_000,
+            1,
+            [0x22; 32],
+            None,
+            vec![SystemOp::RegisterBeaconPkBatch {
+                batch: batch2.clone(),
+            }],
+            vec![],
+            vec![],
+            vec![],
+            false,
+        )
+        .unwrap();
+    assert!(filt.rejected_pre_sys_ops.is_empty());
+    assert_eq!(
+        filt.prepared
+            .state_delta()
+            .beacon_entries
+            .get(&beacon_batch_state_key(1)),
+        Some(&None),
+        "StateDelta must explicitly delete superseded batch 1 on batch switch"
+    );
+    assert!(
+        filt.prepared
+            .state_delta()
+            .beacon_entries
+            .get(&beacon_batch_state_key(2))
+            .is_some_and(Option::is_some),
+        "StateDelta must insert active batch 2"
+    );
+    // Rollback verified: `chain` still holds batch 1 and NOT batch 2.
+    assert_eq!(chain.active_beacon_batch_id, Some(1));
+    assert!(chain.beacon_entries.contains_key(&beacon_batch_state_key(1)));
+    assert!(!chain.beacon_entries.contains_key(&beacon_batch_state_key(2)));
+
+    // Now actually apply and finalize batch 2: batch 1 must be pruned from live `beacon_entries`.
+    chain
+        .apply_system_op(SystemOp::RegisterBeaconPkBatch { batch: batch2 })
+        .unwrap();
+    let b2 = chain
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
+        .unwrap();
+    assert_eq!(chain.active_beacon_batch_id, Some(2));
+    assert!(!chain.beacon_entries.contains_key(&beacon_batch_state_key(1)));
+    assert!(chain.beacon_entries.contains_key(&beacon_batch_state_key(2)));
+
+    // Replay and V8 cold restore reproduce bit-exact roots with only batch 2 present.
+    let expected_root = chain.v8_state_root();
+    let exported_entries: Vec<([u8; 32], Vec<u8>)> = chain
+        .export_full_state_delta()
+        .to_kv_writes()
+        .unwrap()
+        .into_iter()
+        .filter_map(|(k, v)| Some((k, v?)))
+        .collect();
+    let static_anchor = chain.export_genesis_static_anchor();
+    let last_hdr = chain.last_block_header_hash;
+    let fast_pk = chain.fast_consensus.pk.clone();
+    chain.restore_ledger_snapshot(pre_snap).unwrap();
+    for blk in [&b1, &b2] {
+        chain.replay_block(blk, &fast_pk).unwrap();
+        assert_eq!(chain.v8_state_root(), blk.state_root);
+    }
+    assert_eq!(chain.v8_state_root(), expected_root);
+    assert!(!chain.beacon_entries.contains_key(&beacon_batch_state_key(1)));
+
+    let (mut restored, _) = build_headless_test_chain(0xBE4C_9001);
+    restored
+        .restore_from_state_entries(&static_anchor, last_hdr, exported_entries)
+        .unwrap();
+    assert_eq!(restored.v8_state_root(), expected_root);
+    assert_eq!(restored.active_beacon_batch_id, Some(2));
+    assert!(!restored.beacon_entries.contains_key(&beacon_batch_state_key(1)));
+    assert!(restored.beacon_entries.contains_key(&beacon_batch_state_key(2)));
+}

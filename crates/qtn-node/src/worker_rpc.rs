@@ -234,6 +234,11 @@ pub enum Job {
         params: qtn_core::beacon_pke::BeaconBatchParams,
         #[cbor(key = 42)]
         sealed: BTreeMap<u32, ByteBuf>,
+        /// Currently active on-chain batch id (when known), preventing premature vault erasure
+        /// or accidental overwrite of an active/past batch.
+        #[cbor(key = 47)]
+        #[serde(default)]
+        active_batch_id: Option<u64>,
     },
     /// Signs the batch manifest after recomputing `batch_pk_root` from every contribution.
     BeaconSign {
@@ -2138,9 +2143,20 @@ impl WorkerNetwork {
                     sealed,
                 });
             }
-            Job::BeaconAccept { params, sealed } => {
+            Job::BeaconAccept {
+                params,
+                sealed,
+                active_batch_id,
+            } => {
                 let dir = self.beacon_member(v)?;
-                let root = crate::signer_beacon::accept(&chain_id, &v.data, dir, &params, &sealed)?;
+                let root = crate::signer_beacon::accept(
+                    &chain_id,
+                    &v.data,
+                    dir,
+                    &params,
+                    &sealed,
+                    active_batch_id,
+                )?;
                 return Ok(Reply::BeaconAccepted {
                     share_root: ByteArray::new(root),
                 });

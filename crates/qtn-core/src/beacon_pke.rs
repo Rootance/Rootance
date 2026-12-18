@@ -1702,9 +1702,21 @@ pub fn verify_beacon_reveal_share(
             share.node_id
         ));
     }
-    // A committed share is the canonical honest encoding, so these cannot fail here.
-    let s_i = unpack_vec_23(&share.s_share_packed)?;
-    let e_i = unpack_vec_23(&share.e_share_packed)?;
+    // The member signed both the packed share and its Merkle inclusion path under
+    // `manifest.member_share_roots[node_id]`, so any non-canonical coefficient (`>= Q`)
+    // committed at keygen is provably attributable to this member.
+    let s_i = unpack_vec_23(&share.s_share_packed).map_err(|e| {
+        format!(
+            "BEACON_REVEAL_INVALID_SHARE_ATTRIBUTED: node_id={} ({e})",
+            share.node_id
+        )
+    })?;
+    let e_i = unpack_vec_23(&share.e_share_packed).map_err(|e| {
+        format!(
+            "BEACON_REVEAL_INVALID_SHARE_ATTRIBUTED: node_id={} ({e})",
+            share.node_id
+        )
+    })?;
     Ok((s_i, e_i))
 }
 
@@ -1750,8 +1762,12 @@ pub fn reconstruct_beacon_round_secret(
         Err(e) => e,
     };
     // Failure path only: a member may have committed (at keygen) to a share that is off the
-    // degree-`(t - 1)` polynomial. With spare shares, locate such members by Berlekamp-Welch and
-    // retry without them. They are accused only if the retry then opens a valid key.
+    // degree-`(t - 1)` polynomial.
+    // 1. With >= 2 spare shares (`m >= t + 2`), Berlekamp-Welch locates up to `(m - t) / 2`
+    //    corrupted shares in polynomial time.
+    // 2. With exactly 1 spare share (`m == t + 1`, where BW has `e = 0`), leave-one-out checks
+    //    each `t`-subset against the exact algebraic oracle (`||s||, ||e|| <= 124 && A*s + e == pk`).
+    // Members are accused only if the retry opens a valid key.
     if ids.len() > threshold {
         let off = locate_inconsistent_shares(manifest.batch_id, pk.round, &valid_shares, threshold);
         if !off.is_empty() {
@@ -1766,6 +1782,29 @@ pub fn reconstruct_beacon_round_secret(
                     &good[..threshold],
                 ) {
                     bad_members.extend(off);
+                    return Ok((sk, bad_members.into_iter().collect()));
+                }
+            }
+        }
+        if ids.len() == threshold + 1 {
+            let mut subset = Vec::with_capacity(threshold);
+            for (drop_idx, &dropped_id) in ids.iter().enumerate() {
+                subset.clear();
+                subset.extend(
+                    ids.iter()
+                        .enumerate()
+                        .filter(|&(i, _)| i != drop_idx)
+                        .map(|(_, &id)| id),
+                );
+                if let Ok(sk) = interpolate_round_secret(
+                    chain_id,
+                    manifest,
+                    pk,
+                    pk_proof,
+                    &valid_shares,
+                    &subset,
+                ) {
+                    bad_members.insert(dropped_id);
                     return Ok((sk, bad_members.into_iter().collect()));
                 }
             }
@@ -2275,5 +2314,150 @@ mod tests {
         let seed = [0x42u8; 32];
         let ct = beacon_pke_encrypt(chain_id, &pk12, &seed, &mut rng).unwrap();
         assert_eq!(beacon_pke_decrypt(chain_id, &pk12, &sk, &ct).unwrap(), seed);
+    }
+
+    #[test]
+    fn leave_one_out_recovers_and_attributes_single_corrupt_share_at_t_plus_1() {
+        let mut rng = ChaCha20Rng::seed_from_u64(0xE10E_0001);
+        let chain_id = "qtn-beacon-loo-test";
+        let params = BeaconBatchParams {
+            batch_id: 2,
+            epoch: 1,
+            start_round: 1,
+            count: 2,
+            threshold: 2,
+            members: vec![1, 2, 3], // m = t + 1 = 3 -> BW has e = (3 - 2) / 2 = 0
+        };
+        let mut auth_seeds = BTreeMap::new();
+        let mut auth_pks = BTreeMap::new();
+        for &id in &params.members {
+            let seed = [id as u8 + 0x20; 32];
+            let (pk, _) = ml_dsa_65::KG::keygen_from_seed(&seed);
+            auth_seeds.insert(id, seed);
+            auth_pks.insert(id, pk.into_bytes());
+        }
+        let mut contributions = BTreeMap::new();
+        let mut dealt: BTreeMap<NodeId, Vec<zeroize::Zeroizing<Vec<u8>>>> = BTreeMap::new();
+        for &dealer in &params.members {
+            let dealing = beacon_deal_batch(chain_id, &params, &mut rng).unwrap();
+            contributions.insert(dealer, dealing.pk_contributions);
+            for (id, share) in dealing.shares {
+                dealt.entry(id).or_default().push(share);
+            }
+        }
+        // Corrupt member 1's share BEFORE aggregation so member 1 commits to an off-polynomial share.
+        dealt.get_mut(&1).unwrap()[0][0] ^= 0x05;
+
+        let mut vaults = BTreeMap::new();
+        for &id in &params.members {
+            let bufs: Vec<&[u8]> = dealt[&id].iter().map(|b| b.as_slice()).collect();
+            vaults.insert(id, BeaconMemberBatchVault::aggregate(&params, id, &bufs).unwrap());
+        }
+        let (pks, root, proofs) = assemble_beacon_round_pks(&params, &contributions).unwrap();
+        let roots = vaults
+            .iter()
+            .map(|(&id, v)| (id, ByteArray::new(v.share_root())))
+            .collect();
+        let manifest = beacon_batch_manifest(&params, root, roots).unwrap();
+        let reveals: Vec<_> = vaults
+            .values()
+            .map(|v| v.reveal_round(chain_id, 1, &auth_seeds[&v.node_id]).unwrap())
+            .collect();
+
+        // Exactly `t + 1` reveals with 1 corrupted share (lowest-t set {1, 2} fails, BW has e=0):
+        // leave-one-out must recover the key and uniquely attribute member 1.
+        let (sk, accused) = reconstruct_beacon_round_secret(
+            chain_id,
+            &manifest,
+            &pks[0],
+            &proofs[0],
+            &reveals,
+            &auth_pks,
+        )
+        .unwrap();
+        assert_eq!(accused, vec![1]);
+        verify_opened_beacon_round_secret(
+            chain_id,
+            &manifest,
+            &pks[0],
+            &proofs[0],
+            &sk.pack_s(),
+            &sk.pack_e(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn non_canonical_committed_share_is_attributed_on_reveal() {
+        let mut rng = ChaCha20Rng::seed_from_u64(0xE10E_0002);
+        let chain_id = "qtn-beacon-noncanon-test";
+        let (mut manifest, pks, vaults) =
+            run_beacon_batch_keygen(chain_id, 3, 1, 1, 2, 2, &[1, 2, 3], &mut rng).unwrap();
+        let mut auth_seeds = BTreeMap::new();
+        let mut auth_pks = BTreeMap::new();
+        for id in [1u32, 2, 3] {
+            let seed = [id as u8 + 0x40; 32];
+            let (pk, _) = ml_dsa_65::KG::keygen_from_seed(&seed);
+            auth_seeds.insert(id, seed);
+            auth_pks.insert(id, pk.into_bytes());
+        }
+        // Member 3 commits raw non-canonical 23-bit words (`0x7FFFFF = 8,388,607 >= Q_MLDSA`)
+        // into `member_share_roots[3]` at keygen and signs the matching Merkle proof at reveal.
+        let non_canon_s = vec![0xFFu8; BEACON_PKE_VEC_PACKED_BYTES];
+        let zero_e = vec![0x00u8; BEACON_PKE_VEC_PACKED_BYTES];
+        let leaves = vec![
+            merkle_leaf_hash(
+                SHARE_TREE_DOMAIN,
+                1,
+                &share_commitment(3, 1, 3, &non_canon_s, &zero_e),
+            ),
+            merkle_leaf_hash(
+                SHARE_TREE_DOMAIN,
+                2,
+                &share_commitment(3, 2, 3, &non_canon_s, &zero_e),
+            ),
+        ];
+        let (bad_root, bad_proofs) = build_merkle_tree(SHARE_TREE_DOMAIN, &leaves);
+        manifest
+            .member_share_roots
+            .insert(3, ByteArray::new(bad_root));
+
+        let mut bad_reveal = BeaconRevealShare {
+            batch_id: 3,
+            round: 1,
+            node_id: 3,
+            s_share_packed: ByteBuf::from(non_canon_s),
+            e_share_packed: ByteBuf::from(zero_e),
+            share_pk_proof: bad_proofs[0].clone(),
+            auth_sig: ByteBuf::new(),
+        };
+        let digest = bad_reveal.signing_digest(chain_id);
+        let (_, sk3) = ml_dsa_65::KG::keygen_from_seed(&auth_seeds[&3]);
+        bad_reveal.auth_sig = ByteBuf::from(
+            sk3.try_sign(&digest, b"QTN-BEACON-PKE-REVEAL-SIG-V1")
+                .unwrap()
+                .to_vec(),
+        );
+
+        let err = verify_beacon_reveal_share(chain_id, &manifest, &bad_reveal, &auth_pks[&3])
+            .unwrap_err();
+        assert!(
+            err.starts_with("BEACON_REVEAL_INVALID_SHARE_ATTRIBUTED: node_id=3"),
+            "non-canonical committed share must be attributed: {err}"
+        );
+
+        let r1 = vaults[&1].reveal_round(chain_id, 1, &auth_seeds[&1]).unwrap();
+        let r2 = vaults[&2].reveal_round(chain_id, 1, &auth_seeds[&2]).unwrap();
+        let (ref pk1, ref proof1) = pks[&1];
+        let (_sk, bad_members) = reconstruct_beacon_round_secret(
+            chain_id,
+            &manifest,
+            pk1,
+            proof1,
+            &[r1, r2, bad_reveal],
+            &auth_pks,
+        )
+        .unwrap();
+        assert_eq!(bad_members, vec![3]);
     }
 }
