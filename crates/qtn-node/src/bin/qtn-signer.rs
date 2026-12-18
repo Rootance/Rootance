@@ -1580,18 +1580,100 @@ mod issuer;
 #[path = "signer/beacon.rs"]
 mod beacon;
 
-/// Produce a quorum-signed payload for the operator. No account key or
-/// transaction nonce is entrusted to the background worker.
+/// Produce a quorum-signed payload for the operator (legacy `K_0`) or submit a quorum-signed
+/// [`qtn_core::system_ops::SystemOp::ReplenishVetKdMasterPool`] directly to `/rpc/beacon/op`
+/// (registered multi-master `NS_VETKD_KEY`). No account key or tx nonce is held by workers.
 #[derive(Default)]
 struct PoolScheduler {
-    in_flight: bool,
-    after: Option<Instant>,
-    failures: u32,
+    in_flight: Option<(Option<Id>, u64)>,
+    backoff: BTreeMap<Option<Id>, (u32, Instant)>,
+}
+
+fn master_pool_outbox_path(dir: &std::path::Path, master: Option<Id>, epoch: u64, target: u64) -> PathBuf {
+    match master {
+        Some(kid) => {
+            let hex_id = hex::encode(*kid);
+            dir.join(format!("pool-master-{}-{epoch}-{target}.cbor", &hex_id[..16]))
+        }
+        None => dir.join(format!("pool-{epoch}-{target}.cbor")),
+    }
+}
+
+fn order_proposal_cache_tag(
+    ord: &serde_json::Value,
+    attempt: u64,
+    fallback_epoch: u64,
+    fallback_capacity: u64,
+    decision: Option<Id>,
+) -> String {
+    decision.map_or_else(
+        || {
+            if let (Some(kid), Some(mcap)) = (ord["key_id"].as_str(), ord["pool_capacity"].as_u64())
+            {
+                let prefix = &kid[..kid.len().min(16)];
+                format!("a{attempt}-{fallback_epoch}-{prefix}-{mcap}")
+            } else {
+                format!("a{attempt}-{fallback_epoch}-{fallback_capacity}")
+            }
+        },
+        |d| hex::encode(*d),
+    )
+}
+
+fn collect_active_challenge_disputes(
+    dir: &std::path::Path,
+    height: u64,
+    challenges: &[serde_json::Value],
+    configured_nodes: &std::collections::BTreeSet<u32>,
+    active: &mut std::collections::BTreeSet<PathBuf>,
+) -> Vec<(Id, String, u32, PathBuf)> {
+    let mut work = Vec::new();
+    for ch in challenges {
+        let Some(anchor_hex) = ch["delivery_anchor_hex"].as_str() else {
+            continue;
+        };
+        let mut anchor_bytes = [0u8; 32];
+        if hex::decode_to_slice(anchor_hex, &mut anchor_bytes).is_err() {
+            continue;
+        }
+        let deadline = ch["response_deadline_height"].as_u64().unwrap_or(0);
+        if deadline > 0 && height >= deadline {
+            continue;
+        }
+        let proven: std::collections::BTreeSet<u32> = ch["proven_signers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+            .collect();
+        let signers: Vec<u32> = ch["signers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+            .collect();
+        let delivery_anchor = Id::new(anchor_bytes);
+        for node_id in signers {
+            if proven.contains(&node_id) || !configured_nodes.contains(&node_id) {
+                continue;
+            }
+            let path = dir.join(format!("dispute-{anchor_hex}-{node_id}.cbor"));
+            // Mark staged dispute artifacts active BEFORE checking live `workers`, so a temporary
+            // worker restart never garbage-collects an already-staged dispute proof (`P2-6`)!
+            active.insert(path.clone());
+            work.push((delivery_anchor, anchor_hex.to_string(), node_id, path));
+        }
+    }
+    work
 }
 
 impl PoolScheduler {
+    fn is_in_flight(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
     fn cancel(&mut self, workers: &mut Workers) {
-        if std::mem::take(&mut self.in_flight) {
+        if self.in_flight.take().is_some() {
             let all: Vec<_> = workers.keys().copied().collect();
             let _ = exchange(
                 workers,
@@ -1599,11 +1681,13 @@ impl PoolScheduler {
                 &Job::Refill {
                     capacity: 0,
                     finish: false,
+                    master_key_id: None,
                 },
             );
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn poll(
         &mut self,
         workers: &mut Workers,
@@ -1611,37 +1695,149 @@ impl PoolScheduler {
         count: usize,
         dir: &std::path::Path,
         epoch: u64,
-        capacity: u64,
-        remaining: u64,
+        k0_capacity: u64,
+        k0_remaining: u64,
+        vetkd_masters: Option<&Vec<serde_json::Value>>,
+        submit: &str,
+        beacon_submit_path: &str,
     ) {
         let now = Instant::now();
-        if remaining > worker_rpc::VETKD_LOW_WATER
-            || self.after.is_some_and(|t| now < t)
-            || capacity >= qtn_core::threshold::MASTER_LIMIT
-        {
-            return;
+        let mut candidates: Vec<(Option<Id>, u64, u64)> = Vec::new();
+        let mut live_master_caps: BTreeMap<String, u64> = BTreeMap::new();
+        if let Some(masters) = vetkd_masters {
+            for m in masters {
+                if m["retired"].as_bool().unwrap_or(false)
+                    || m["activated_epoch"].as_u64() != Some(epoch)
+                {
+                    continue;
+                }
+                let (Some(hex_str), Some(cap), Some(rem)) = (
+                    m["key_id"].as_str(),
+                    m["pool_capacity"].as_u64(),
+                    m["remaining_slots"].as_u64(),
+                ) else {
+                    continue;
+                };
+                let mut kid = [0u8; 32];
+                if hex::decode_to_slice(hex_str, &mut kid).is_err() {
+                    continue;
+                }
+                live_master_caps.insert(hex_str[..16].to_string(), cap);
+                if rem <= worker_rpc::VETKD_LOW_WATER && cap < qtn_core::threshold::MASTER_LIMIT {
+                    candidates.push((Some(Id::new(kid)), cap, rem));
+                }
+            }
         }
-        let target = capacity
-            .saturating_add(worker_rpc::VETKD_LOW_WATER)
-            .min(qtn_core::threshold::MASTER_LIMIT);
-        let path = dir.join(format!("pool-{epoch}-{target}.cbor"));
-        if path.is_file() {
+        // Clean up superseded `pool-master-*` files once finalized capacity reaches target.
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if let Some(rest) = name
+                        .strip_prefix("pool-master-")
+                        .and_then(|s| s.strip_suffix(".cbor"))
+                    {
+                        let parts: Vec<&str> = rest.split('-').collect();
+                        if parts.len() == 3 {
+                            let prefix = parts[0];
+                            let ep_ok = parts[1].parse::<u64>().ok();
+                            let tgt_ok = parts[2].parse::<u64>().ok();
+                            if ep_ok.is_some_and(|ep| ep < epoch)
+                                || (ep_ok == Some(epoch)
+                                    && tgt_ok.is_some_and(|tgt| {
+                                        live_master_caps.get(prefix).is_some_and(|&c| c >= tgt)
+                                    }))
+                            {
+                                let _ = std::fs::remove_file(entry.path());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if k0_remaining <= worker_rpc::VETKD_LOW_WATER
+            && k0_capacity < qtn_core::threshold::MASTER_LIMIT
+        {
+            candidates.push((None, k0_capacity, k0_remaining));
+        }
+
+        let selected = if let Some((active_key, active_target)) = self.in_flight {
+            if let Some(&(_, cap, rem)) = candidates.iter().find(|&&(k, _, _)| k == active_key) {
+                let expected_target = cap
+                    .saturating_add(worker_rpc::VETKD_LOW_WATER)
+                    .min(qtn_core::threshold::MASTER_LIMIT);
+                if expected_target == active_target {
+                    Some((active_key, cap, rem, active_target))
+                } else {
+                    self.cancel(workers);
+                    None
+                }
+            } else {
+                self.cancel(workers);
+                None
+            }
+        } else {
+            None
+        }
+        .or_else(|| {
+            candidates.into_iter().find_map(|(key, cap, rem)| {
+                if self.backoff.get(&key).is_some_and(|&(_, t)| now < t) {
+                    return None;
+                }
+                let target = cap
+                    .saturating_add(worker_rpc::VETKD_LOW_WATER)
+                    .min(qtn_core::threshold::MASTER_LIMIT);
+                let path = master_pool_outbox_path(dir, key, epoch, target);
+                if key.is_none() && path.is_file() {
+                    return None;
+                }
+                Some((key, cap, rem, target))
+            })
+        });
+
+        let Some((master_key_id, _capacity, remaining, target)) = selected else {
+            return;
+        };
+        let path = master_pool_outbox_path(dir, master_key_id, epoch, target);
+        if master_key_id.is_some() && path.is_file() {
             self.cancel(workers);
+            if let Ok(raw) = std::fs::read(&path) {
+                let ok = forward_http_once(
+                    submit,
+                    "POST",
+                    beacon_submit_path,
+                    "application/cbor",
+                    &raw,
+                    Duration::from_secs(5),
+                )
+                .is_ok_and(|(code, _, _, _)| (200..300).contains(&code));
+                if !ok {
+                    eprintln!(
+                        "[driver] master vetKD pool replenishment submission unconfirmed: {}",
+                        path.display()
+                    );
+                }
+            }
+            self.backoff
+                .insert(master_key_id, (0, now + Duration::from_secs(2)));
             return;
         }
         let ids: Vec<_> = workers.keys().copied().collect();
         if ids.len() != count {
             self.cancel(workers);
-            self.failures = (self.failures + 1).min(5);
-            let delay = 5 << self.failures;
-            self.after = Some(Instant::now() + Duration::from_secs(delay));
+            let fails = self
+                .backoff
+                .get(&master_key_id)
+                .map_or(1, |&(f, _)| (f + 1).min(5));
+            let delay = 5 << fails;
+            self.backoff
+                .insert(master_key_id, (fails, Instant::now() + Duration::from_secs(delay)));
             eprintln!(
                 "[driver] vetKD pool refill failed ({remaining} slots remaining), retry in {delay}s: missing holder"
             );
             return;
         }
         health.cancel_preparation(workers);
-        self.in_flight = true;
+        self.in_flight = Some((master_key_id, target));
         let mut run = || -> Result<bool, String> {
             let replies = exchange(
                 workers,
@@ -1649,6 +1845,7 @@ impl PoolScheduler {
                 &Job::Refill {
                     capacity: target,
                     finish: false,
+                    master_key_id,
                 },
             )?;
             let mut ready = true;
@@ -1662,55 +1859,113 @@ impl PoolScheduler {
             if !ready {
                 return Ok(false);
             }
-            let mut proposal = None;
+            let mut proposal: Option<(serde_bytes::ByteBuf, bool)> = None;
             for (_, r) in exchange(
                 workers,
                 &ids,
                 &Job::Refill {
                     capacity: target,
                     finish: true,
+                    master_key_id,
                 },
             )? {
                 match r {
-                    Reply::Refilled { payload } => {
-                        if proposal.as_ref().is_some_and(|old| old != &payload) {
+                    Reply::Refilled {
+                        payload,
+                        is_beacon_system_op,
+                    } => {
+                        if proposal
+                            .as_ref()
+                            .is_some_and(|(old, old_sys)| old != &payload || *old_sys != is_beacon_system_op)
+                        {
                             return Err("pool payload disagreement".into());
                         }
-                        proposal = Some(payload);
+                        proposal = Some((payload, is_beacon_system_op));
                     }
                     Reply::Refused { reason } => return Err(reason),
                     _ => return Err("unexpected pool completion".into()),
                 }
             }
-            let raw = proposal.ok_or("no pool votes")?;
-            let payload: qtn_core::chain_kernel::SystemPrimitivePayload =
-                qtn_zk::threshold::decode(&raw, worker_rpc::MAX_JOB)?;
-            if !matches!(payload,qtn_core::chain_kernel::SystemPrimitivePayload::ReplenishVetKdPerturbationPool {
-                epoch:e,new_capacity:c,ref votes,..} if epoch==e && target==c && votes.keys().eq(ids.iter()))
-            {
-                return Err("wrong epoch, capacity or incomplete pool votes".into());
+            let (raw, is_beacon_system_op) = proposal.ok_or("no pool votes")?;
+            if let Some(kid) = master_key_id {
+                if !is_beacon_system_op {
+                    return Err("expected SystemOp::ReplenishVetKdMasterPool from worker".into());
+                }
+                let op: qtn_core::system_ops::SystemOp =
+                    qtn_zk::threshold::decode(&raw, worker_rpc::MAX_JOB)?;
+                if !matches!(
+                    op,
+                    qtn_core::system_ops::SystemOp::ReplenishVetKdMasterPool {
+                        target_master_key_id,
+                        target_epoch: e,
+                        new_pool_slots: c,
+                        ref readiness_signatures,
+                        ..
+                    } if *target_master_key_id == *kid
+                        && e == epoch
+                        && c == target
+                        && readiness_signatures.keys().eq(ids.iter())
+                ) {
+                    return Err("wrong master, epoch, capacity or incomplete readiness signatures".into());
+                }
+                save_driver_command(&path, &raw)?;
+                let submitted = forward_http_once(
+                    submit,
+                    "POST",
+                    beacon_submit_path,
+                    "application/cbor",
+                    &raw,
+                    Duration::from_secs(5),
+                )
+                .is_ok_and(|(code, _, _, _)| (200..300).contains(&code));
+                if submitted {
+                    eprintln!(
+                        "[driver] master vetKD pool replenishment submitted (`target={target}`): {}",
+                        path.display()
+                    );
+                } else {
+                    eprintln!(
+                        "[driver] master vetKD pool replenishment staged for retry: {}",
+                        path.display()
+                    );
+                }
+            } else {
+                let payload: qtn_core::chain_kernel::SystemPrimitivePayload =
+                    qtn_zk::threshold::decode(&raw, worker_rpc::MAX_JOB)?;
+                if !matches!(payload,qtn_core::chain_kernel::SystemPrimitivePayload::ReplenishVetKdPerturbationPool {
+                    epoch:e,new_capacity:c,ref votes,..} if epoch==e && target==c && votes.keys().eq(ids.iter()))
+                {
+                    return Err("wrong epoch, capacity or incomplete pool votes".into());
+                }
+                save_driver_command(&path, &raw)?;
+                eprintln!(
+                    "[driver] vetKD pool ready for operator signing: {}",
+                    path.display()
+                );
             }
-            save_driver_command(&path, &raw)?;
-            eprintln!(
-                "[driver] vetKD pool ready for operator signing: {}",
-                path.display()
-            );
             Ok(true)
         };
 
         match run() {
             Ok(finished) => {
-                self.in_flight = !finished;
                 if finished {
-                    self.failures = 0;
+                    self.in_flight = None;
+                    self.backoff
+                        .insert(master_key_id, (0, Instant::now() + Duration::from_secs(1)));
+                } else {
+                    self.backoff
+                        .insert(master_key_id, (0, Instant::now() + Duration::from_secs(1)));
                 }
-                self.after = Some(Instant::now() + Duration::from_secs(1));
             }
             Err(e) => {
                 self.cancel(workers);
-                self.failures = (self.failures + 1).min(5);
-                let delay = 5 << self.failures;
-                self.after = Some(Instant::now() + Duration::from_secs(delay));
+                let fails = self
+                    .backoff
+                    .get(&master_key_id)
+                    .map_or(1, |&(f, _)| (f + 1).min(5));
+                let delay = 5 << fails;
+                self.backoff
+                    .insert(master_key_id, (fails, Instant::now() + Duration::from_secs(delay)));
                 eprintln!("[driver] vetKD pool refill failed ({remaining} slots remaining), retry in {delay}s: {e}");
             }
         }
@@ -1870,16 +2125,13 @@ fn run_autonomous_order_driver(
                             None
                         };
                         // Replenishment changes roster commitments even without
-                        // changing the attempt number. Rebuild only the proposal.
-                        let tag = decision.map_or_else(
-                            || {
-                                format!(
-                                    "a{attempt}-{}-{}",
-                                    current.0.unwrap_or_default(),
-                                    current.1.unwrap_or_default()
-                                )
-                            },
-                            |d| hex::encode(*d),
+                        // changing the attempt number. Rebuild only that master's proposal.
+                        let tag = order_proposal_cache_tag(
+                            ord,
+                            attempt,
+                            current.0.unwrap_or_default(),
+                            current.1.unwrap_or_default(),
+                            decision,
                         );
                         let path = dir.join(format!("call-{call_id}-{tag}.cbor"));
                         active.insert(path.clone());
@@ -1925,78 +2177,56 @@ fn run_autonomous_order_driver(
                         }
                     }
                     if let Some(challenges) = v["open_vetkd_challenges"].as_array() {
-                        for ch in challenges {
-                            let Some(anchor_hex) = ch["delivery_anchor_hex"].as_str() else {
-                                continue;
-                            };
-                            let mut anchor_bytes = [0u8; 32];
-                            if hex::decode_to_slice(anchor_hex, &mut anchor_bytes).is_err() {
+                        let configured_nodes: std::collections::BTreeSet<u32> =
+                            specs.iter().map(|s| s.node_id).collect();
+                        let dispute_work = collect_active_challenge_disputes(
+                            &dir,
+                            height,
+                            challenges,
+                            &configured_nodes,
+                            &mut active,
+                        );
+                        for (delivery_anchor, anchor_hex, node_id, path) in dispute_work {
+                            if !workers.contains_key(&node_id)
+                                || path.is_file()
+                                || retry.get(&path).is_some_and(|t| *t > Instant::now())
+                            {
                                 continue;
                             }
-                            let deadline = ch["response_deadline_height"].as_u64().unwrap_or(0);
-                            if deadline > 0 && height >= deadline {
-                                continue;
-                            }
-                            let proven: std::collections::BTreeSet<u32> = ch["proven_signers"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
-                                .collect();
-                            let signers: Vec<u32> = ch["signers"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
-                                .collect();
-                            let delivery_anchor = Id::new(anchor_bytes);
-                            for node_id in signers {
-                                if proven.contains(&node_id) || !workers.contains_key(&node_id) {
-                                    continue;
-                                }
-                                let path =
-                                    dir.join(format!("dispute-{anchor_hex}-{node_id}.cbor"));
-                                active.insert(path.clone());
-                                if path.is_file()
-                                    || retry.get(&path).is_some_and(|t| *t > Instant::now())
-                                {
-                                    continue;
-                                }
-                                retry.insert(path.clone(), Instant::now() + Duration::from_secs(10));
-                                match exchange(
-                                    &mut workers,
-                                    &[node_id],
-                                    &Job::ProveRetainedDeliveryAuto { delivery_anchor },
-                                ) {
-                                    Ok(mut replies) => match replies.pop() {
-                                        Some((_, Reply::RetainedDisputePayload { dispute_payload })) => {
-                                            if let Err(e) = save_driver_command(&path, &dispute_payload) {
-                                                eprintln!(
-                                                    "[driver] dispute={anchor_hex} node={node_id} save failed: {e}"
-                                                );
-                                            } else {
-                                                eprintln!(
-                                                    "[driver] vetKD dispute proof staged for operator signing: {}",
-                                                    path.display()
-                                                );
-                                            }
-                                        }
-                                        Some((_, Reply::Refused { reason })) => {
+                            retry.insert(path.clone(), Instant::now() + Duration::from_secs(10));
+                            match exchange(
+                                &mut workers,
+                                &[node_id],
+                                &Job::ProveRetainedDeliveryAuto { delivery_anchor },
+                            ) {
+                                Ok(mut replies) => match replies.pop() {
+                                    Some((_, Reply::RetainedDisputePayload { dispute_payload })) => {
+                                        if let Err(e) = save_driver_command(&path, &dispute_payload) {
                                             eprintln!(
-                                                "[driver] dispute={anchor_hex} node={node_id} refused: {reason}"
+                                                "[driver] dispute={anchor_hex} node={node_id} save failed: {e}"
+                                            );
+                                        } else {
+                                            eprintln!(
+                                                "[driver] vetKD dispute proof staged for operator signing: {}",
+                                                path.display()
                                             );
                                         }
-                                        _ => {
-                                            eprintln!(
-                                                "[driver] dispute={anchor_hex} node={node_id} unexpected reply"
-                                            );
-                                        }
-                                    },
-                                    Err(e) => {
+                                    }
+                                    Some((_, Reply::Refused { reason })) => {
                                         eprintln!(
-                                            "[driver] dispute={anchor_hex} node={node_id} {e}"
+                                            "[driver] dispute={anchor_hex} node={node_id} refused: {reason}"
                                         );
                                     }
+                                    _ => {
+                                        eprintln!(
+                                            "[driver] dispute={anchor_hex} node={node_id} unexpected reply"
+                                        );
+                                    }
+                                },
+                                Err(e) => {
+                                    eprintln!(
+                                        "[driver] dispute={anchor_hex} node={node_id} {e}"
+                                    );
                                 }
                             }
                         }
@@ -2005,9 +2235,21 @@ fn run_autonomous_order_driver(
                         && specs.iter().all(|sp| sp.mpc_peers.is_some())
                     {
                         if let (Some(epoch), Some(capacity)) = current {
+                            let masters_arr = v["vetkd_masters"].as_array();
+                            let any_master_exhausted = masters_arr.is_some_and(|arr| {
+                                arr.iter().any(|m| {
+                                    !m["retired"].as_bool().unwrap_or(false)
+                                        && m["activated_epoch"].as_u64() == Some(epoch)
+                                        && m["remaining_slots"].as_u64() == Some(0)
+                                })
+                            });
                             // Preserve a warm group between approval and delivery.
                             // Otherwise keep replenishing even under sustained load.
-                            if health.preparing.is_empty() || active.is_empty() || remaining == 0 {
+                            if health.preparing.is_empty()
+                                || active.is_empty()
+                                || remaining == 0
+                                || any_master_exhausted
+                            {
                                 refill.poll(
                                     &mut workers,
                                     &mut health,
@@ -2016,9 +2258,15 @@ fn run_autonomous_order_driver(
                                     epoch,
                                     capacity,
                                     remaining,
+                                    masters_arr,
+                                    &submit,
+                                    beacon_submit_path,
                                 );
                             }
-                            if !refill.in_flight && remaining > 0 && active.is_empty() {
+                            if !refill.is_in_flight()
+                                && (remaining > 0 || !any_master_exhausted)
+                                && active.is_empty()
+                            {
                                 health.precompute(&mut workers, threshold);
                             }
                         }
@@ -2242,15 +2490,48 @@ mod tests {
         let mut pool = PoolScheduler::default();
         let dir = std::env::temp_dir().join(format!("qtn-refill-test-{}", std::process::id()));
         // A missing holder must not cancel a warm preparation before any refill can start.
-        pool.poll(&mut workers, &mut health, 5, &dir, 1, 64, 32);
-        assert!(!pool.in_flight && health.prepared == Some(digest));
-        pool.after = None;
-        pool.poll(&mut workers, &mut health, 4, &dir, 1, 64, 32);
-        assert!(pool.in_flight && health.preparing.is_empty() && health.prepared.is_none());
-        pool.poll(&mut workers, &mut health, 4, &dir, 1, 64, 32);
-        assert!(pool.in_flight);
+        pool.poll(
+            &mut workers,
+            &mut health,
+            5,
+            &dir,
+            1,
+            64,
+            32,
+            None,
+            "127.0.0.1:9",
+            "/rpc/beacon/op",
+        );
+        assert!(!pool.is_in_flight() && health.prepared == Some(digest));
+        pool.backoff.clear();
+        pool.poll(
+            &mut workers,
+            &mut health,
+            4,
+            &dir,
+            1,
+            64,
+            32,
+            None,
+            "127.0.0.1:9",
+            "/rpc/beacon/op",
+        );
+        assert!(pool.is_in_flight() && health.preparing.is_empty() && health.prepared.is_none());
+        pool.poll(
+            &mut workers,
+            &mut health,
+            4,
+            &dir,
+            1,
+            64,
+            32,
+            None,
+            "127.0.0.1:9",
+            "/rpc/beacon/op",
+        );
+        assert!(pool.is_in_flight());
         pool.cancel(&mut workers);
-        assert!(!pool.in_flight);
+        assert!(!pool.is_in_flight());
     }
 
     #[test]
@@ -2400,5 +2681,59 @@ mod tests {
         let ok = read_passphrase_from_file(&path).unwrap();
         assert_eq!(ok.as_slice(), b"battery-staple-secret");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn disconnected_worker_preserves_staged_dispute_and_per_master_proposal_tags() {
+        let dir = std::env::temp_dir().join(format!(
+            "qtn-signer-dispute-gc-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // `[P2-6]`: Even if worker 2 is temporarily disconnected (`workers` empty), an already-staged
+        // `dispute-<anchor>-2.cbor` for an open challenge MUST stay in `active` (not GC'd), whereas
+        // already-proven worker 1's file is NOT in `active` and gets cleaned up!
+        let anchor_hex = hex::encode([0xAB; 32]);
+        let staged_n1 = dir.join(format!("dispute-{anchor_hex}-1.cbor"));
+        let staged_n2 = dir.join(format!("dispute-{anchor_hex}-2.cbor"));
+        save_driver_command(&staged_n1, b"proven-node-1").unwrap();
+        save_driver_command(&staged_n2, b"pending-operator-submit-node-2").unwrap();
+
+        let configured: std::collections::BTreeSet<u32> = [1, 2, 3].into_iter().collect();
+        let challenges = vec![json!({
+            "delivery_anchor_hex": anchor_hex,
+            "response_deadline_height": 500,
+            "signers": [1, 2],
+            "proven_signers": [1],
+        })];
+        let mut active = std::collections::BTreeSet::new();
+        let work = collect_active_challenge_disputes(&dir, 200, &challenges, &configured, &mut active);
+        assert_eq!(work.len(), 1);
+        assert_eq!(work[0].2, 2);
+        assert!(
+            active.contains(&staged_n2),
+            "staged dispute file for temporarily disconnected worker 2 must remain protected from GC"
+        );
+        assert!(
+            !active.contains(&staged_n1),
+            "already-proven worker 1 dispute file should be eligible for GC"
+        );
+
+        // `[P1-5]`: Per-master `pool_capacity` invalidates stale proposals for replenished `K_1`
+        // without invalidating `K_2` or legacy `K_0`.
+        let k1_hex = hex::encode([0x11; 32]);
+        let k2_hex = hex::encode([0x22; 32]);
+        let ord_k1_pre = json!({ "key_id": k1_hex, "pool_capacity": 64 });
+        let ord_k1_post = json!({ "key_id": k1_hex, "pool_capacity": 96 });
+        let ord_k2 = json!({ "key_id": k2_hex, "pool_capacity": 64 });
+        let tag_k1_pre = order_proposal_cache_tag(&ord_k1_pre, 0, 2, 64, None);
+        let tag_k1_post = order_proposal_cache_tag(&ord_k1_post, 0, 2, 64, None);
+        let tag_k2 = order_proposal_cache_tag(&ord_k2, 0, 2, 64, None);
+        assert_ne!(tag_k1_pre, tag_k1_post);
+        assert_ne!(tag_k1_pre, tag_k2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

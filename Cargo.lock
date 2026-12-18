@@ -3602,6 +3602,7 @@ dependencies = [
  "fips204",
  "hex",
  "p256",
+ "qtn-core",
  "qtn-zk",
  "rand 0.10.5",
  "rand_chacha 0.10.0",

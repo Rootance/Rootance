@@ -942,9 +942,18 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         epoch: u64,
         mpk: &qtn_core::pq_vetkd::PqVetKdMasterPublicKey,
     ) -> Result<Arc<qtn_core::pq_vetkd::ReplicaVetKdShare>, String> {
+        self.load_cached_vetkd_share_for_anchor(epoch, mpk, None)
+    }
+
+    pub fn load_cached_vetkd_share_for_anchor(
+        &mut self,
+        epoch: u64,
+        mpk: &qtn_core::pq_vetkd::PqVetKdMasterPublicKey,
+        expected_anchor: Option<&[u8; 32]>,
+    ) -> Result<Arc<qtn_core::pq_vetkd::ReplicaVetKdShare>, String> {
         self.check_not_poisoned()?;
         if self.data.vetkd_mp12_payload.is_none() {
-            return self.load_imported_master(epoch, mpk);
+            return self.load_imported_master_for_anchor(epoch, mpk, expected_anchor);
         }
         let raw_payload = self
             .data
@@ -1424,7 +1433,10 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 return Err("rollback or foreign vault".into());
             }
         }
-        if watermarks.is_none() && self.verified_checkpoint()? == Some((h, digest, usage, scope)) {
+        if watermarks.is_none()
+            && observed.is_none()
+            && self.verified_checkpoint()? == Some((h, digest, usage, scope))
+        {
             return Ok(());
         }
         self.retire_allocations(Some(h)).await?;

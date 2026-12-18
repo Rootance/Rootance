@@ -17,20 +17,32 @@ use qtn_zk::{
 use serde_bytes::{ByteArray, ByteBuf, Bytes};
 use std::collections::BTreeMap;
 
-/// Immutable snapshots share tree nodes. Both indices change together in the
-/// staged snapshot. Only records are encoded, never the derived expiry index.
+/// Immutable snapshots share tree nodes. Derived indices change together in the
+/// staged snapshot. Only records are encoded, never the derived indices.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct History {
     records: rpds::RedBlackTreeMapSync<Id, Record>,
     expiry: rpds::RedBlackTreeMapSync<(u64, Id), ()>,
+    open_vetkd_challenges: rpds::RedBlackTreeMapSync<Id, ()>,
 }
 impl Default for History {
     fn default() -> Self {
         Self {
             records: rpds::RedBlackTreeMapSync::new_sync(),
             expiry: rpds::RedBlackTreeMapSync::new_sync(),
+            open_vetkd_challenges: rpds::RedBlackTreeMapSync::new_sync(),
         }
     }
+}
+fn is_open_vetkd_challenge_record(r: &Record) -> bool {
+    matches!(
+        &r.body,
+        EvidenceRecord::VetKdDelivery {
+            resolved: false,
+            response_deadline_height,
+            ..
+        } if *response_deadline_height > 0
+    )
 }
 impl History {
     pub(crate) fn has_expired(&self, height: u64) -> bool {
@@ -47,12 +59,20 @@ impl History {
     pub fn iter(&self) -> impl Iterator<Item = (&Id, &Record)> {
         self.records.iter()
     }
+    pub fn open_vetkd_challenge_ids(&self) -> impl Iterator<Item = &Id> {
+        self.open_vetkd_challenges.keys()
+    }
     pub fn contains_key(&self, id: &Id) -> bool {
         self.records.contains_key(id)
     }
     pub(crate) fn put(&mut self, r: Record) {
         if let Some(old) = self.records.get(&r.id) {
             self.expiry.remove_mut(&(old.until, r.id));
+        }
+        if is_open_vetkd_challenge_record(&r) {
+            self.open_vetkd_challenges.insert_mut(r.id, ());
+        } else {
+            self.open_vetkd_challenges.remove_mut(&r.id);
         }
         self.expiry.insert_mut((r.until, r.id), ());
         self.records.insert_mut(r.id, r);
@@ -61,6 +81,7 @@ impl History {
         if let Some(old) = self.records.get(id) {
             let until = old.until;
             self.expiry.remove_mut(&(until, *id));
+            self.open_vetkd_challenges.remove_mut(id);
             self.records.remove_mut(id);
         }
     }
@@ -78,6 +99,7 @@ impl History {
                 break;
             }
             self.expiry.remove_mut(&(until, id));
+            self.open_vetkd_challenges.remove_mut(&id);
             self.records.remove_mut(&id);
             dirty.insert(id);
         }

@@ -2640,6 +2640,8 @@ fn key_scoped_timelock_utc_archive_isolation_and_replay() {
         epoch_slots_used: BTreeMap::new(),
         pool_slots: None,
         pair_commitments: k1_pairs,
+        prior_anchor_generations: BTreeMap::new(),
+        retired_effective_height: None,
         plan_id: ByteArray::new([0xAA; 32]),
     };
     let ready_digest =
@@ -2957,6 +2959,8 @@ fn registered_master_signed_order_authorization_delivery_archive_and_replay() {
         epoch_slots_used: BTreeMap::new(),
         pool_slots: Some(2),
         pair_commitments: pair_roots,
+        prior_anchor_generations: BTreeMap::new(),
+        retired_effective_height: None,
     };
     let h = QuantumTrustChain::vetkd_master_readiness_digest(&c.chain_id, &rec).unwrap();
     let signatures = [1, 2]
@@ -3382,6 +3386,8 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
             epoch_slots_used: BTreeMap::new(),
             pool_slots: None,
             pair_commitments: pair_roots,
+            prior_anchor_generations: BTreeMap::new(),
+            retired_effective_height: None,
             plan_id: ByteArray::new([gen as u8; 32]),
         };
         (kid, rec, shares)
@@ -3570,10 +3576,14 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     assert_eq!(chain.vetkd_directory.as_ref().unwrap().entries.len(), 3);
 
     // 4. Cross-epoch batch handover (epoch 1 -> epoch 2) across ALL 3 live masters (K1, K2, K3).
+    // Canonical 8-limb KoalaBear Poseidon2 digests (`< 2,130,706,433` per limb, `P1-6`).
     let make_epoch2_anchors = |tag: u8| -> BTreeMap<u32, ByteArray<32>> {
         [1u32, 2, 3]
             .into_iter()
-            .map(|nid| (nid, ByteArray::new([tag.wrapping_add(nid as u8); 32])))
+            .map(|nid| {
+                let d = qtn_zk::vetkd_air::pair::derive(&[tag; 32], &[nid as u8; 32]);
+                (nid, ByteArray::new(d))
+            })
             .collect()
     };
     let mut full_anchors = BTreeMap::new();
@@ -3737,30 +3747,96 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         "INVALID_TRANSITION_HEIGHT"
     );
 
-    let retired_status = MasterLifecycleStatus::Retired {
+    // `[P2-12]`: `retired_height` earlier than `signed_height` (`retire_h - 1 >= sunset_h` when
+    // advancing 1 block, or mismatching `signed_height`) MUST be rejected so tombstones always
+    // distinguish exact `signed_height` from `retired_effective_height`!
+    blocks.push(
+        chain
+            .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
+            .unwrap(),
+    );
+    let signed_retire_h = chain.next_block_height().unwrap();
+    let backdated_retired = MasterLifecycleStatus::Retired {
         retired_height: retire_h,
+    };
+    let backdated_d = QuantumTrustChain::vetkd_master_status_transition_digest(
+        &chain.chain_id,
+        &k2_id,
+        backdated_retired,
+        signed_retire_h,
+    )
+    .unwrap();
+    assert_eq!(
+        chain
+            .apply_system_op(SystemOp::TransitionVetKdMasterStatus {
+                target_master_key_id: ByteArray::new(k2_id),
+                new_status: backdated_retired,
+                height: signed_retire_h,
+                readiness_signatures: sign_quorum(&backdated_d, b"QTN-VETKD-MASTER-STATUS-SIG-V1"),
+            })
+            .unwrap_err(),
+        "VETKD_MASTER_BEFORE_SUNSET"
+    );
+
+    let retired_status = MasterLifecycleStatus::Retired {
+        retired_height: signed_retire_h,
     };
     let r_digest = QuantumTrustChain::vetkd_master_status_transition_digest(
         &chain.chain_id,
         &k2_id,
         retired_status,
-        retire_h,
+        signed_retire_h,
     )
     .unwrap();
     chain
         .apply_system_op(SystemOp::TransitionVetKdMasterStatus {
             target_master_key_id: ByteArray::new(k2_id),
             new_status: retired_status,
-            height: retire_h,
+            height: signed_retire_h,
             readiness_signatures: sign_quorum(&r_digest, b"QTN-VETKD-MASTER-STATUS-SIG-V1"),
         })
         .unwrap();
-    // `Opt-4`: Retired master drops 172.8 KiB `mpk.b_packed` + epoch anchors/pairs in live state!
-    assert!(chain.vetkd_masters[&k2_id].mpk.b_packed.is_empty());
+    // `[P1-8]` & `[P2-12]`: Retired master preserves read-only `mpk.b_packed` for historical
+    // timelock verification while clearing mutable epoch anchors/pairs and recording effective height!
+    assert!(!chain.vetkd_masters[&k2_id].mpk.b_packed.is_empty());
     assert!(chain.vetkd_masters[&k2_id].anchor_commitments.is_empty());
     assert!(chain.vetkd_masters[&k2_id].pair_commitments.is_empty());
+    assert_eq!(
+        chain.vetkd_masters[&k2_id].retired_effective_height,
+        Some(signed_retire_h)
+    );
 
-    // `[P1-3]`: Online intra-epoch perturbation pool replenishment for K3 (`32 -> 160` slots)!
+    // `[P1-6]`: Non-canonical Poseidon2 anchor bytes (`0xFF >= Q_KOALA`) MUST be rejected!
+    let bad_poseidon_anchors: BTreeMap<u32, ByteArray<32>> = [1u32, 2, 3]
+        .into_iter()
+        .map(|nid| (nid, ByteArray::new([0xFF; 32])))
+        .collect();
+    let bad_repl_d = QuantumTrustChain::vetkd_master_pool_replenish_digest(
+        &chain.chain_id,
+        &k3_id,
+        2,
+        160,
+        &bad_poseidon_anchors,
+    )
+    .unwrap();
+    assert_eq!(
+        chain
+            .apply_system_op(SystemOp::ReplenishVetKdMasterPool {
+                target_master_key_id: ByteArray::new(k3_id),
+                target_epoch: 2,
+                new_pool_slots: 160,
+                anchor_commitments: bad_poseidon_anchors,
+                readiness_signatures: sign_quorum(
+                    &bad_repl_d,
+                    b"QTN-VETKD-MASTER-REPLENISH-SIG-V1",
+                ),
+            })
+            .unwrap_err(),
+        "INVALID_VETKD_MASTER_ANCHORS"
+    );
+
+    // `[P1-6]`: Online intra-epoch perturbation pool replenishment for K3 (`32 -> 160` slots)
+    // with canonical Poseidon2 anchor commitments!
     let repl_anchors = make_epoch2_anchors(0xD8);
     let repl_digest = QuantumTrustChain::vetkd_master_pool_replenish_digest(
         &chain.chain_id,
@@ -3845,6 +3921,21 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     assert!(
         verify_vetkd_master_json(&k3_bundle, &chain.chain_id, chain.height, &pin, &k1_id).is_err()
     );
+
+    // `[P1-8]`: Retired master `k2_id` remains light-client verifiable and returns its full
+    // read-only `ValidatedVetKdMpk` for historical timelock decryption!
+    let mut k2_bundle = build_standalone_proof_bundle(&chain, &vetkd_master_state_key(&k2_id));
+    k2_bundle["masterKeyId"] = json!(hex::encode(k2_id));
+    let (k2_h, k2_verified_rec, k2_validated_mpk) =
+        verify_vetkd_master_json(&k2_bundle, &chain.chain_id, chain.height, &pin, &k2_id).unwrap();
+    assert_eq!(k2_h, chain.height);
+    assert_eq!(
+        k2_verified_rec.status,
+        MasterLifecycleStatus::Retired {
+            retired_height: signed_retire_h
+        }
+    );
+    assert_eq!(k2_validated_mpk.master_key_id(), k2_id);
 
     // 7. Replay EVERY block & cold restore from raw KV entries — assert bit-exact V8 roots!
     let expected_root = chain.v8_state_root();
@@ -3933,7 +4024,8 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     assert_eq!(restored.vetkd_masters.len(), 3);
     assert_eq!(restored.vetkd_masters[&k3_id].activated_epoch, 2);
     assert_eq!(restored.vetkd_masters[&k3_id].pool_slots, Some(160));
-    assert!(restored.vetkd_masters[&k2_id].mpk.b_packed.is_empty());
+    assert!(!restored.vetkd_masters[&k2_id].mpk.b_packed.is_empty());
+    assert!(restored.vetkd_masters[&k2_id].retired_effective_height.is_some());
 }
 
 #[test]
@@ -4028,7 +4120,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
 
     let books1 = setup_pairwise_prf_network(3, &mut rng);
     let (mpk, shares1) =
-        run_pq_vetkd_dkg_with_rho(1, 2, &[1, 2, 3], 4, &books1, *c.vetkd_mpk.rho_a, &mut rng)
+        run_pq_vetkd_dkg_with_rho(1, 2, &[1, 2, 3], 2, &books1, *c.vetkd_mpk.rho_a, &mut rng)
             .unwrap();
     let key = mpk.master_key_id().unwrap();
     let anchors1: BTreeMap<_, _> = shares1
@@ -4070,8 +4162,10 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         anchor_commitments: anchors1,
         budget: MasterBudget::prepare(key.into(), purpose).unwrap(),
         epoch_slots_used: BTreeMap::new(),
-        pool_slots: Some(4),
+        pool_slots: Some(2),
         pair_commitments: pairs1,
+        prior_anchor_generations: BTreeMap::new(),
+        retired_effective_height: None,
     };
     let ready_d = QuantumTrustChain::vetkd_master_readiness_digest(&c.chain_id, &rec).unwrap();
     let sign_quorum = |msg: &[u8], ctx: &[u8]| -> BTreeMap<u32, ByteBuf> {
@@ -4522,6 +4616,282 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         vec![],
     ));
     assert_eq!(c.pending_syscalls.len(), 1, "Order A delivered, Order B still live");
+
+    // `[P1-5]` & `[P1-6]` end-to-end verification:
+    // 1. Authorize Order B (`slot_id = 1`, exhausting initial `pool_slots = 2`).
+    let call_b_id = c.pending_syscalls[0].call_id();
+    let roster2_b = Roster {
+        state: &st2,
+        registrations: &c.l2_signers,
+    };
+    let auth_b = c.pending_syscalls[0]
+        .execution()
+        .unwrap()
+        .authorization(&roster2_b, &(&ids, roster2_b.pair_root().unwrap()))
+        .unwrap();
+    post_act_blocks.push(next(
+        &mut c,
+        vec![SystemOp::Threshold {
+            command: Command {
+                call_id: call_b_id,
+                action: Action::AuthorizeVetKdAttempt {
+                    signers: ids.clone(),
+                    votes: votes("AuthorizeVetKdAttempt", &auth_b.authorization_id),
+                },
+            },
+        }],
+        vec![],
+    ));
+    let d_b = c.pending_syscalls[0]
+        .execution()
+        .unwrap()
+        .derivation
+        .clone()
+        .unwrap();
+    assert_eq!(d_b.slot_id, 1);
+
+    // 2. Compute Order B's shares BEFORE replenishment (bound to pre-replenishment `anchors2`),
+    //    then replenish the SAME master key (`2 -> 4` slots) on chain WHILE Order B is in flight!
+    let tag_b = scope_b.canonical_scope_for_chain(&c.chain_id);
+    let (tpk_b, tsk_b) = derive_public_transport_keypair(&c.chain_id, &tag_b, "public");
+    let session_b = Session {
+        chain: &c.chain_id,
+        epoch: 2,
+        sid: d_b.session_id,
+        use_index: d_b.use_index,
+        slot_id: d_b.slot_id,
+        decision: hash("VetKdDecision", &d_b).unwrap(),
+        request: *c.pending_syscalls[0].execution().unwrap().context.request_digest,
+        signers: &ids,
+        master: &mpk,
+        scope: &tag_b,
+        identity: "public",
+        ct: None,
+        tpk: &tpk_b,
+        versions: &st2.pair_versions,
+    };
+    let (delta_b, _) = run_quorum_distributed_sample_g(
+        &shares2,
+        &ids,
+        d_b.session_id,
+        d_b.slot_id,
+        &tag_b,
+        "public",
+        &mut rng,
+    )
+    .unwrap();
+    let contributions_b: Vec<_> = ids
+        .iter()
+        .map(|i| {
+            session_b
+                .contribute(
+                    &shares2[i],
+                    &delta_b,
+                    &ml_dsa_65::KG::keygen_from_seed(&seeds[i]).1.into_bytes(),
+                )
+                .unwrap()
+        })
+        .collect();
+    let aggregate_b = session_b
+        .aggregate(&contributions_b, &keys, &anchors2)
+        .unwrap();
+    let _ =
+        client_recover_and_verify_identity_key(&mpk, &tsk_b, &tag_b, "public", &aggregate_b)
+            .unwrap();
+
+    let mut shares2_repl = shares2.clone();
+    let added = qtn_core::pq_vetkd::replenish_vetkd_perturbation_pool_dev(
+        &mut shares2_repl,
+        2,
+        &mut rng,
+    )
+    .unwrap();
+    assert_eq!(added, vec![2, 3]);
+    let anchors2_repl: BTreeMap<_, _> = shares2_repl
+        .iter()
+        .map(|(&id, sh)| (id, sh.public_anchor.anchor_commitment(2, id).unwrap().into()))
+        .collect();
+    let repl_d = QuantumTrustChain::vetkd_master_pool_replenish_digest(
+        &c.chain_id,
+        &key,
+        2,
+        4,
+        &anchors2_repl,
+    )
+    .unwrap();
+    // Also enqueue Order C (which will consume newly replenished `slot_id = 2`)!
+    let tau_c = tau_b + 5;
+    let scope_c = VetKdIdentityScope::TimeLockUnixSec {
+        unlock_unix_secs: tau_c,
+    };
+    let (tag_c, _) = scope_c.extraction_input(&c.chain_id, "").unwrap();
+    let (tpk_c, tsk_c) =
+        qtn_core::pq_vetkd::derive_public_transport_keypair(&c.chain_id, &tag_c, "public");
+    let tx_c = sign_passkey_tx(
+        alice,
+        "alice",
+        c.accounts[&alice].tx_nonce + 1,
+        SystemPrimitivePayload::DeriveVetKdByKey {
+            master_key_id: key.into(),
+            scope: scope_c,
+            sub_identity: String::new(),
+            transport: TransportKeyRef::PublicDeterministic,
+        },
+        Some(&sk_a),
+        None,
+    );
+    post_act_blocks.push(next(
+        &mut c,
+        vec![SystemOp::ReplenishVetKdMasterPool {
+            target_master_key_id: key.into(),
+            target_epoch: 2,
+            new_pool_slots: 4,
+            anchor_commitments: anchors2_repl.clone(),
+            readiness_signatures: sign_quorum(&repl_d, b"QTN-VETKD-MASTER-REPLENISH-SIG-V1"),
+        }],
+        vec![tx_c],
+    ));
+    assert_eq!(c.vetkd_masters[&key].pool_slots, Some(4));
+    assert!(
+        c.vetkd_masters[&key].prior_anchor_generations.contains_key(&2),
+        "in-flight attempt at slot_id=1 < 2 must retain prior anchor generation"
+    );
+
+    // 3. `[P1-5]`: Deliver Order B AFTER `ReplenishVetKdMasterPool` — MUST NOT hit `stale attempt`!
+    //    AND simultaneously authorize Order C on newly replenished `slot_id = 2`!
+    let call_c_id = c.pending_syscalls[1].call_id();
+    let st2_repl = c.vetkd_masters[&key]
+        .order_committee(&c.committee_epochs[&ThresholdKeySlot::VetKd])
+        .unwrap();
+    let roster2_repl = Roster {
+        state: &st2_repl,
+        registrations: &c.l2_signers,
+    };
+    let auth_c = c.pending_syscalls[1]
+        .execution()
+        .unwrap()
+        .authorization(&roster2_repl, &(&ids, roster2_repl.pair_root().unwrap()))
+        .unwrap();
+    let out_digests_b: BTreeMap<_, _> = contributions_b
+        .iter()
+        .map(|ch| (ch.node, ch.claim().unwrap().output_digest))
+        .collect();
+    let contrib_root_b = ByteArray::new(hash("VetKdContributions", &contributions_b).unwrap());
+    let sig_hash_b = hash(
+        "VetKdAggregatedReceipt",
+        &(&d_b, contrib_root_b, &out_digests_b, &aggregate_b),
+    )
+    .unwrap();
+    post_act_blocks.push(next(
+        &mut c,
+        vec![
+            SystemOp::Threshold {
+                command: Command {
+                    call_id: call_b_id,
+                    action: Action::DeliverVetKdReceipt {
+                        derivation: VetKdAggregatedReceipt {
+                            aggregate: aggregate_b,
+                            contributions_root: contrib_root_b,
+                            output_digests: out_digests_b,
+                            witnesses: votes("VetKdAggregatedReceipt", &sig_hash_b),
+                        },
+                    },
+                },
+            },
+            SystemOp::Threshold {
+                command: Command {
+                    call_id: call_c_id,
+                    action: Action::AuthorizeVetKdAttempt {
+                        signers: ids.clone(),
+                        votes: votes("AuthorizeVetKdAttempt", &auth_c.authorization_id),
+                    },
+                },
+            },
+        ],
+        vec![],
+    ));
+    assert_eq!(c.pending_syscalls.len(), 1, "Order B delivered post-replenishment; Order C authorized");
+
+    // 4. `[P1-6]`: Extract & deliver Order C using newly replenished `slot_id = 2` on the SAME master key!
+    let d_c = c.pending_syscalls[0]
+        .execution()
+        .unwrap()
+        .derivation
+        .clone()
+        .unwrap();
+    assert_eq!(d_c.slot_id, 2);
+    let session_c = Session {
+        chain: &c.chain_id,
+        epoch: 2,
+        sid: d_c.session_id,
+        use_index: d_c.use_index,
+        slot_id: d_c.slot_id,
+        decision: hash("VetKdDecision", &d_c).unwrap(),
+        request: *c.pending_syscalls[0].execution().unwrap().context.request_digest,
+        signers: &ids,
+        master: &mpk,
+        scope: &tag_c,
+        identity: "public",
+        ct: None,
+        tpk: &tpk_c,
+        versions: &st2_repl.pair_versions,
+    };
+    let (delta_c, _) = run_quorum_distributed_sample_g(
+        &shares2_repl,
+        &ids,
+        d_c.session_id,
+        d_c.slot_id,
+        &tag_c,
+        "public",
+        &mut rng,
+    )
+    .unwrap();
+    let contributions_c: Vec<_> = ids
+        .iter()
+        .map(|i| {
+            session_c
+                .contribute(
+                    &shares2_repl[i],
+                    &delta_c,
+                    &ml_dsa_65::KG::keygen_from_seed(&seeds[i]).1.into_bytes(),
+                )
+                .unwrap()
+        })
+        .collect();
+    let aggregate_c = session_c
+        .aggregate(&contributions_c, &keys, &anchors2_repl)
+        .unwrap();
+    let _ =
+        client_recover_and_verify_identity_key(&mpk, &tsk_c, &tag_c, "public", &aggregate_c)
+            .unwrap();
+    let out_digests_c: BTreeMap<_, _> = contributions_c
+        .iter()
+        .map(|ch| (ch.node, ch.claim().unwrap().output_digest))
+        .collect();
+    let contrib_root_c = ByteArray::new(hash("VetKdContributions", &contributions_c).unwrap());
+    let sig_hash_c = hash(
+        "VetKdAggregatedReceipt",
+        &(&d_c, contrib_root_c, &out_digests_c, &aggregate_c),
+    )
+    .unwrap();
+    post_act_blocks.push(next(
+        &mut c,
+        vec![SystemOp::Threshold {
+            command: Command {
+                call_id: call_c_id,
+                action: Action::DeliverVetKdReceipt {
+                    derivation: VetKdAggregatedReceipt {
+                        aggregate: aggregate_c,
+                        contributions_root: contrib_root_c,
+                        output_digests: out_digests_c,
+                        witnesses: votes("VetKdAggregatedReceipt", &sig_hash_c),
+                    },
+                },
+            },
+        }],
+        vec![],
+    ));
+    assert!(c.pending_syscalls.is_empty());
 
     // Verify full Simplex replay & cold KV restore reproduce bit-exact V8 state roots!
     let expected_root = c.v8_state_root();

@@ -3713,6 +3713,19 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             {
                 keys.push(qtn_core::state_delta::beacon_batch_state_key(batch));
             }
+            let dir_key = qtn_core::state_delta::vetkd_directory_state_key();
+            keys.push(dir_key);
+            if let Some(raw_dir) = self.get_raw_state(&dir_key).await? {
+                if let Ok(DecodedStateEntry::VetKdDirectory(dir)) =
+                    decode_state_db_entry(&dir_key, &raw_dir)
+                {
+                    for entry in &dir.entries {
+                        keys.push(qtn_core::state_delta::vetkd_master_state_key(
+                            &entry.master_key_id,
+                        ));
+                    }
+                }
+            }
         }
         let mut accounts: std::collections::BTreeSet<_> = state.members.values().copied().collect();
         if let Some(r) = state.pending_reshare {

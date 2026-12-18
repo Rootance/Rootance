@@ -424,6 +424,17 @@ pub struct VetKdMasterRecord {
     #[cbor(key = 13)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pair_commitments: VetKdPairRoots,
+    /// Intra-epoch historical `(end_slot_exclusive, anchor_commitments)` snapshots retained while
+    /// earlier authorized attempts (`slot_id < end_slot`) are still in flight (`P1-5`).
+    #[cbor(key = 14)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prior_anchor_generations:
+        BTreeMap<u64, BTreeMap<crate::shamir::NodeId, ByteArray<32>>>,
+    /// Exact block height at which `TransitionVetKdMasterStatus(Retired)` took effect on chain,
+    /// distinguishing `retired_height` (`signed_height`) from execution height (`P2-12`).
+    #[cbor(key = 15)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_effective_height: Option<u64>,
 }
 
 /// Compact summary row inside [`VetKdDirectorySummary`] (`id = [0]` under `NS_VETKD_KEY`).
@@ -1150,16 +1161,28 @@ pub fn decode_state_db_entry(
             let mpk_valid = if is_retired && rec.mpk.b_packed.is_empty() {
                 rec.anchor_commitments.is_empty()
                     && rec.pair_commitments.is_empty()
+                    && rec.prior_anchor_generations.is_empty()
                     && rec.budget.pending == 0
                     && rec.budget.pending_new == 0
             } else {
                 rec.mpk.master_key_id()? == *rec.master_key_id
                     && (is_retired
-                        || VetKdMasterRecord::validate_pair_roots(
-                            &rec.pair_commitments,
-                            &rec.anchor_commitments,
-                        )
-                        .is_ok())
+                        || (rec
+                            .anchor_commitments
+                            .values()
+                            .all(|c| qtn_zk::poseidon::bytes_to_digest(c).is_ok())
+                            && rec.prior_anchor_generations.iter().all(|(&cap, anchors)| {
+                                cap < rec.pool_capacity()
+                                    && anchors.keys().eq(rec.anchor_commitments.keys())
+                                    && anchors
+                                        .values()
+                                        .all(|c| qtn_zk::poseidon::bytes_to_digest(c).is_ok())
+                            })
+                            && VetKdMasterRecord::validate_pair_roots(
+                                &rec.pair_commitments,
+                                &rec.anchor_commitments,
+                            )
+                            .is_ok()))
             };
             if &vetkd_master_state_key(&rec.master_key_id) != expected_key
                 || !mpk_valid

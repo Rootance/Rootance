@@ -15,10 +15,12 @@ use qtn_mpc::vetkd_trapdoor_dkg::{
 type Generated = (LocalMpcParticipant<Mesh>, Option<ReplicaVetKdShare>);
 
 pub(super) struct PendingPool {
+    pub master_key_id: Option<Id>,
     pub capacity: u64,
     start: u64,
     state: CommitteeEpochState,
     current: Hash,
+    registered_mpk: Option<qtn_core::pq_vetkd::PqVetKdMasterPublicKey>,
     resume: Option<crate::signer_vault::SignerVaultData>,
     abort: MeshAbort,
     generation: Option<std::thread::JoinHandle<Result<Generated, String>>>,
@@ -163,6 +165,359 @@ impl WorkerNetwork {
     ) -> Result<SystemPrimitivePayload, String> {
         let pending = self.start_pool(v, pass, new_capacity, false).await?;
         self.finish_pool(v, pass, pending).await
+    }
+
+    /// Replenishes an active registered multi-master (`NS_VETKD_KEY`) online across the MPC mesh
+    /// and returns a committee-quorum-signed [`qtn_core::system_ops::SystemOp::ReplenishVetKdMasterPool`].
+    pub async fn replenish_master_pool<E: Context>(
+        &self,
+        v: &mut IsolatedSignerVault<E>,
+        pass: &[u8],
+        master_key_id: Id,
+        new_capacity: u64,
+    ) -> Result<qtn_core::system_ops::SystemOp, String> {
+        let pending = self
+            .start_pool_for_target(v, pass, Some(master_key_id), new_capacity, false)
+            .await?;
+        self.finish_master_pool(v, pending).await
+    }
+
+    pub(super) async fn start_pool_for_target<E: Context>(
+        &self,
+        v: &mut IsolatedSignerVault<E>,
+        pass: &[u8],
+        master_key_id: Option<Id>,
+        new_capacity: u64,
+        automatic: bool,
+    ) -> Result<PendingPool, String> {
+        if let Some(target_id) = master_key_id {
+            return self
+                .start_master_pool(v, target_id, new_capacity, automatic)
+                .await;
+        }
+        self.start_pool(v, pass, new_capacity, automatic).await
+    }
+
+    pub(super) async fn finish_pool_raw<E: Context>(
+        &self,
+        v: &mut IsolatedSignerVault<E>,
+        pass: &[u8],
+        pending: PendingPool,
+    ) -> Result<(Vec<u8>, bool), String> {
+        if pending.master_key_id.is_some() {
+            let op = self.finish_master_pool(v, pending).await?;
+            let bytes = cbor2::to_canonical_vec(&op).map_err(|e| e.to_string())?;
+            Ok((bytes, true))
+        } else {
+            let payload = self.finish_pool(v, pass, pending).await?;
+            let bytes = cbor2::to_canonical_vec(&payload).map_err(|e| e.to_string())?;
+            Ok((bytes, false))
+        }
+    }
+
+    async fn start_master_pool<E: Context>(
+        &self,
+        v: &mut IsolatedSignerVault<E>,
+        target_id: Id,
+        new_capacity: u64,
+        automatic: bool,
+    ) -> Result<PendingPool, String> {
+        use qtn_core::pq_vetkd::lifecycle::MasterLifecycleStatus;
+
+        let node = v.data.node_id;
+        let epoch = v.data.epoch;
+        if v.data.key_slot != Slot::VetKd || !v.imported_mode() || v.pending_rotation()?.is_some() {
+            return Err("registered master replenishment requires an active multi-master vetKD vault".into());
+        }
+        let chain = &self.genesis.chain_id;
+        let intent = hash(
+            "ReplenishVetKdMasterPool",
+            &(chain, target_id, epoch, new_capacity),
+        )?;
+        let (head, proofs) = self.fresh(
+            v,
+            0,
+            action_digest("ReplenishVetKdMasterPool", node, &intent)?,
+        )?;
+        let DecodedStateEntry::CommitteeEpoch(base_state) =
+            head.lookup(&proofs, comm_state_key(Slot::VetKd))?
+        else {
+            return Err("missing pool committee".into());
+        };
+        let DecodedStateEntry::Global(g) = head.lookup(&proofs, global_state_key())? else {
+            return Err("missing pool accounting".into());
+        };
+        let DecodedStateEntry::VetKdMaster(rec) =
+            head.lookup(&proofs, vetkd_master_state_key(&target_id))?
+        else {
+            return Err("missing registered vetKD master proof".into());
+        };
+        let usage = &g.threshold_accounting;
+        usage.validate(self.genesis.vetkd_mpk.master_key_id()?)?;
+        if !usage.signed_genesis
+            || matches!(rec.status, MasterLifecycleStatus::Retired { .. })
+            || rec.activated_epoch != epoch
+            || base_state.epoch != epoch
+            || base_state.pending_reshare.is_some()
+        {
+            return Err("wrong epoch or retired master for pool replenishment".into());
+        }
+        let state = rec.order_committee(&base_state)?;
+        let master = rec.mpk.for_epoch(&state)?;
+        let start = rec.pool_capacity();
+        let used = rec.epoch_slots_used.get(&epoch).copied().unwrap_or(0);
+        let remaining = start.saturating_sub(used);
+        if new_capacity <= start
+            || new_capacity > qtn_core::threshold::MASTER_LIMIT
+            || !self.peers.keys().eq(state.members.keys())
+        {
+            return Err("wrong capacity or peer set for master pool".into());
+        }
+        if automatic
+            && (remaining > LOW_WATER
+                || new_capacity
+                    != start
+                        .saturating_add(LOW_WATER)
+                        .min(qtn_core::threshold::MASTER_LIMIT))
+        {
+            return Err("unconfirmed automatic master refill request".into());
+        }
+        if new_capacity - start > 4095 {
+            return Err("requested batch exceeds the active anchor window".into());
+        }
+        let mut regs = BTreeMap::new();
+        for (&id, who) in &state.members {
+            let DecodedStateEntry::L2Signer(mut reg) =
+                head.lookup(&proofs, signer_state_key(who))?
+            else {
+                return Err("missing pool member".into());
+            };
+            if let Some(ek) = state.transport_keys.get(&id) {
+                reg.kem_ek = ek.clone();
+            }
+            if !reg.active
+                || self.peers[&id].auth != reg.auth_pk
+                || self.peers[&id].transport != reg.kem_ek
+            {
+                return Err("unavailable or unpinned pool member".into());
+            }
+            regs.insert(*who, reg);
+        }
+        let roster = Roster {
+            state: &state,
+            registrations: &regs,
+        }
+        .root()?;
+        let (scope, sk) = v.local_identity(
+            chain,
+            target_id,
+            &state,
+            &local_member(node, &state, &regs)?,
+        )?;
+        let (h, d) = head.checkpoint();
+        head.still_fresh()?;
+        v.checkpoint_master(h, d, rec.budget.used, used, scope, target_id)
+            .await?;
+
+        let net = Network {
+            plan: Plan {
+                chain: chain.clone(),
+                slot: Slot::VetKd,
+                key: target_id,
+                epoch,
+                number: new_capacity,
+                participants: state.members.keys().copied().collect(),
+                roster_root: Network::root(&self.peers)?,
+                width: 0,
+                proving_parallelism: 1,
+            },
+            peers: self.peers.clone(),
+        };
+        let session = hash(
+            "ReplenishVetKdMasterPool",
+            &(chain, target_id, epoch, start, new_capacity, roster),
+        )?;
+        let io = SealedDelivery::for_network(&net, &v.data)?;
+        let mesh = if automatic {
+            Mesh::connect_online(&net, &v.data, &io, session)?
+        } else {
+            Mesh::connect_for(&net, &v.data, &io, session)?
+        };
+        let abort = mesh.abort_handle()?;
+        let keys = net.peers.iter().map(|(&id, p)| (id, *p.auth)).collect();
+        let mut actor = LocalMpcParticipant::new(
+            node,
+            (state.threshold - 1) / 2,
+            session,
+            keys,
+            Zeroizing::new(*sk.raw_sk_bytes()),
+            mesh,
+        )?;
+
+        let loaded = v.load_cached_vetkd_share(epoch, &master)?;
+        let local_cap = loaded
+            .public_anchor
+            .perturb_commitments
+            .keys()
+            .copied()
+            .filter(|&s| s != VETKD_RESHARE_SELFTEST_SLOT_ID)
+            .max()
+            .map_or(0, |m| m + 1);
+        let current_anchor = loaded.public_anchor.anchor_commitment(epoch, node)?;
+        let already_appended = local_cap == new_capacity;
+        let flags = actor.broadcast_public(40, &[u8::from(already_appended)])?;
+        if flags.len() != state.members.len()
+            || flags.iter().any(|f| !matches!(f.as_slice(), [0] | [1]))
+        {
+            return Err("invalid master refill resume flag".into());
+        }
+        let resume = flags.iter().all(|f| f.as_slice() == [1]);
+        if !resume && flags.iter().any(|f| f.as_slice() == [1]) {
+            return Err("partially committed master refill requires peer catch-up".into());
+        }
+        let work = if resume {
+            None
+        } else {
+            if local_cap != start
+                || state.share_commitments.get(&node).map(|x| **x) != Some(current_anchor)
+            {
+                return Err("local master anchor out of sync with on-chain record".into());
+            }
+            let mut rep = (*loaded).clone();
+            v.restore_imported_public_slots(epoch, &target_id, &mut rep)
+                .await?;
+            if rep.public_anchor.perturb_commitments.len() + (new_capacity - start) as usize > 4096
+            {
+                return Err("active vetKD anchor window full".into());
+            }
+            rep.runtime_slots
+                .lock()
+                .map_err(|_| "poisoned slot cache")?
+                .loaded_spill_cache
+                .clear();
+            Some(rep)
+        };
+        let generation = std::thread::Builder::new()
+            .name("vetkd-master-refill".into())
+            .spawn(move || {
+                let Some(mut rep) = work else {
+                    return Ok((actor, None));
+                };
+                generate_slots(&mut actor, &mut rep, start, new_capacity)?;
+                Ok((actor, Some(rep)))
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(PendingPool {
+            master_key_id: Some(target_id),
+            capacity: new_capacity,
+            start,
+            state,
+            current: current_anchor,
+            registered_mpk: Some((*master).clone()),
+            resume: None,
+            abort,
+            generation: Some(generation),
+        })
+    }
+
+    async fn finish_master_pool<E: Context>(
+        &self,
+        v: &mut IsolatedSignerVault<E>,
+        mut pending: PendingPool,
+    ) -> Result<qtn_core::system_ops::SystemOp, String> {
+        use fips204::ml_dsa_65;
+        use fips204::traits::{SerDes, Signer, Verifier};
+
+        let target_id = pending
+            .master_key_id
+            .ok_or("missing registered master_key_id")?;
+        let master = pending
+            .registered_mpk
+            .take()
+            .ok_or("missing registered master MPK")?;
+        let (mut actor, generated) = pending
+            .generation
+            .take()
+            .ok_or("missing refill task")?
+            .join()
+            .map_err(|_| "refill thread stopped")??;
+        let new_capacity = pending.capacity;
+        let current = pending.current;
+        let state = &pending.state;
+        let node = v.data.node_id;
+        let epoch = state.epoch;
+        if v.data.epoch != epoch || !v.imported_mode() || v.pending_rotation()?.is_some() {
+            return Err("master pool epoch changed".into());
+        }
+        let local = if let Some(rep) = generated {
+            let existing = v.load_cached_vetkd_share(epoch, &master)?;
+            if existing.public_anchor.anchor_commitment(epoch, node)? != current {
+                return Err("master active anchor changed during refill".into());
+            }
+            let new_anchor = rep.public_anchor.anchor_commitment(epoch, node)?;
+            v.append_imported_master_slots(&target_id, &master.rho_a, &new_anchor, &rep)
+                .await?;
+            new_anchor
+        } else {
+            let existing = v.load_cached_vetkd_share(epoch, &master)?;
+            existing.public_anchor.anchor_commitment(epoch, node)?
+        };
+        if !v.has_scoped_slot(epoch, pending.start, &target_id)
+            || !v.has_scoped_slot(epoch, new_capacity - 1, &target_id)
+            || v.has_scoped_slot(epoch, new_capacity, &target_id)
+        {
+            return Err("wrong appended master pool boundary".into());
+        }
+        let commitments = actor.broadcast_public(41, &local)?;
+        let mut headers = Headers::new();
+        let mut anchor_commitments = BTreeMap::new();
+        for (&id, raw) in state.members.keys().zip(commitments) {
+            let digest: [u8; 32] = raw.try_into().map_err(|_| "wrong commitment length")?;
+            let _ = qtn_zk::poseidon::bytes_to_digest(&digest)?;
+            headers.insert(id, Id::new(digest));
+            anchor_commitments.insert(id, ByteArray::new(digest));
+        }
+        let output = pool_output(state, &headers)?;
+        if actor
+            .broadcast_public(42, output.as_slice())?
+            .iter()
+            .any(|b| b.as_slice() != output.as_slice())
+        {
+            return Err("master pool readiness disagreement".into());
+        }
+        let digest = qtn_core::chain_kernel::QuantumTrustChain::vetkd_master_pool_replenish_digest(
+            &self.genesis.chain_id,
+            &target_id,
+            epoch,
+            new_capacity,
+            &anchor_commitments,
+        )?;
+        let sk = MlDsa65PrivateKey::from_seed_bytes(*v.data.auth_sk_seed);
+        let priv_key = ml_dsa_65::PrivateKey::try_from_bytes(*sk.raw_sk_bytes())
+            .map_err(|_| "invalid local ML-DSA-65 private key".to_string())?;
+        let sig = priv_key
+            .try_sign(&digest, b"QTN-VETKD-MASTER-REPLENISH-SIG-V1")
+            .map_err(|_| "failed to sign master pool replenishment".to_string())?;
+        let mut readiness_signatures = BTreeMap::new();
+        for (&id, raw_sig) in state.members.keys().zip(actor.broadcast_public(43, &sig)?) {
+            let sig_arr: [u8; ml_dsa_65::SIG_LEN] = raw_sig
+                .as_slice()
+                .try_into()
+                .map_err(|_| "invalid peer replenishment signature length".to_string())?;
+            let pub_key = ml_dsa_65::PublicKey::try_from_bytes(*self.peers[&id].auth)
+                .map_err(|_| "invalid peer ML-DSA-65 public key".to_string())?;
+            if !pub_key.verify(&digest, &sig_arr, b"QTN-VETKD-MASTER-REPLENISH-SIG-V1") {
+                return Err(format!("invalid master pool replenishment signature from node {id}"));
+            }
+            readiness_signatures.insert(id, ByteBuf::from(raw_sig));
+        }
+        Ok(qtn_core::system_ops::SystemOp::ReplenishVetKdMasterPool {
+            target_master_key_id: ByteArray::new(*target_id),
+            target_epoch: epoch,
+            new_pool_slots: new_capacity,
+            anchor_commitments,
+            readiness_signatures,
+        })
     }
 
     pub(super) async fn start_pool<E: Context>(
@@ -341,10 +696,12 @@ impl WorkerNetwork {
             })
             .map_err(|e| e.to_string())?;
         Ok(PendingPool {
+            master_key_id: None,
             capacity: new_capacity,
             start,
             state,
             current,
+            registered_mpk: None,
             resume: pending.filter(|_| resume),
             abort,
             generation: Some(generation),
@@ -592,9 +949,11 @@ fn cancelling_a_refill_interrupts_the_actor_before_rebinding() {
             Ok((actor, None))
         });
         PendingPool {
+            master_key_id: None,
             capacity: 2,
             start: 1,
             current: [1; 32],
+            registered_mpk: None,
             resume: None,
             state: test_pool_state(),
             abort,

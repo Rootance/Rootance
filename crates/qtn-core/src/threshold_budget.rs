@@ -41,6 +41,21 @@ impl RegisteredHold {
 }
 
 impl VetKdMasterRecord {
+    pub fn validate_anchor_commitments(
+        anchors: &BTreeMap<u32, Id>,
+        expected_ids: impl ExactSizeIterator<Item = u32>,
+    ) -> Result<(), String> {
+        if anchors.len() != expected_ids.len()
+            || !anchors.keys().copied().eq(expected_ids)
+            || anchors
+                .values()
+                .any(|c| qtn_zk::poseidon::bytes_to_digest(c).is_err())
+        {
+            return Err("INVALID_VETKD_MASTER_ANCHORS".into());
+        }
+        Ok(())
+    }
+
     pub fn validate_pair_roots(
         roots: &crate::state_delta::VetKdPairRoots,
         anchors: &BTreeMap<u32, Id>,
@@ -96,6 +111,10 @@ impl VetKdMasterRecord {
         {
             return Err("VETKD_MASTER_COMMITTEE_NOT_READY".into());
         }
+        Self::validate_anchor_commitments(
+            &self.anchor_commitments,
+            current.members.keys().copied(),
+        )?;
         Self::validate_pair_roots(&self.pair_commitments, &self.anchor_commitments)?;
         let mut committee = current.clone();
         committee.pair_versions = self
@@ -112,6 +131,31 @@ impl VetKdMasterRecord {
         committee
             .share_commitments
             .clone_from(&self.anchor_commitments);
+        Ok(committee)
+    }
+
+    /// Projects the committee state for `call`, preserving the exact intra-epoch `anchor_commitments`
+    /// generation under which an already-authorized `VetKdDecision` (`d.slot_id < cap`) was locked
+    /// across subsequent `ReplenishVetKdMasterPool` operations (`P1-5`).
+    pub fn order_committee_for_call(
+        &self,
+        current: &CommitteeEpochState,
+        call: &Call,
+    ) -> Result<CommitteeEpochState, String> {
+        let mut committee = self.order_committee(current)?;
+        if let Some(d) = call.execution().and_then(|e| e.derivation.as_ref()) {
+            if d.attempt.exec_epoch == self.activated_epoch {
+                if let Some((&_cap, prior_anchors)) =
+                    self.prior_anchor_generations.range((d.slot_id + 1)..).next()
+                {
+                    Self::validate_anchor_commitments(
+                        prior_anchors,
+                        current.members.keys().copied(),
+                    )?;
+                    committee.share_commitments.clone_from(prior_anchors);
+                }
+            }
+        }
         Ok(committee)
     }
 
@@ -200,6 +244,15 @@ pub(crate) fn verify_registered_queue<'a>(
             || rec.epoch_slots_used.iter().any(|(&epoch, &n)| {
                 epoch == 0 || epoch > rec.activated_epoch || n == 0 || n > rec.pool_capacity()
             })
+            || (is_retired && !rec.prior_anchor_generations.is_empty())
+            || (!is_retired
+                && rec.prior_anchor_generations.iter().any(|(&cap, anchors)| {
+                    cap >= rec.pool_capacity()
+                        || !anchors.keys().eq(rec.anchor_commitments.keys())
+                        || anchors
+                            .values()
+                            .any(|c| qtn_zk::poseidon::bytes_to_digest(c).is_err())
+                }))
             || slots_sum_invalid
             || held.insert(rec.master_key_id, (rec, 0u64, 0u64)).is_some()
         {

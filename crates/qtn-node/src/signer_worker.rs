@@ -153,7 +153,8 @@ impl<E: Context> IsolatedSignerVault<E> {
         if !d.signers.contains(&node) || mpk.master_key_id()? != *e.context.key_id {
             return Err("unauthorized derivation".into());
         }
-        let rep = self.load_cached_vetkd_share(auth.state.epoch, mpk)?;
+        let expected_anchor = auth.state.share_commitments.get(&node).map(|a| &**a);
+        let rep = self.load_cached_vetkd_share_for_anchor(auth.state.epoch, mpk, expected_anchor)?;
         let session = Session {
             chain: &e.context.chain_id,
             epoch: auth.state.epoch,
@@ -249,7 +250,8 @@ impl<E: Context> IsolatedSignerVault<E> {
         if prior.binding_digest != frame.binding_digest {
             return Err("conflicting WAL reservation for VetKd session".into());
         }
-        let rep = self.load_cached_vetkd_share(auth.state.epoch, mpk)?;
+        let expected_anchor = auth.state.share_commitments.get(&node).map(|a| &**a);
+        let rep = self.load_cached_vetkd_share_for_anchor(auth.state.epoch, mpk, expected_anchor)?;
         let decision_hash = hash("VetKdDecision", d)?;
         let session = Session {
             chain: &e.context.chain_id,
@@ -290,7 +292,7 @@ impl<E: Context> IsolatedSignerVault<E> {
                         )
                         .0
             });
-        if self.imported_mode() && !is_public_tpk {
+        if !is_public_tpk {
             self.save_dispute_input(
                 &frame,
                 &crate::signer_vault::DisputeInput {
@@ -382,7 +384,8 @@ impl<E: Context> IsolatedSignerVault<E> {
         {
             return Err("VETKD_DISPUTE_DELTA_Z_BINDING_MISMATCH".into());
         }
-        let rep = self.load_cached_vetkd_share(auth.state.epoch, mpk)?;
+        let expected_anchor = auth.state.share_commitments.get(&node).map(|a| &**a);
+        let rep = self.load_cached_vetkd_share_for_anchor(auth.state.epoch, mpk, expected_anchor)?;
         let session = Session {
             chain: &e.context.chain_id,
             epoch: auth.state.epoch,
@@ -462,11 +465,7 @@ impl<E: Context> IsolatedSignerVault<E> {
             }
             return Ok(proof);
         }
-        let ciphertext = if self.imported_mode() {
-            self.retained_ciphertext(&frame, input).await?
-        } else {
-            None
-        };
+        let ciphertext = self.retained_ciphertext(&frame, input).await?;
         self.prove_current_bound_delivery(
             d,
             input,
@@ -492,7 +491,12 @@ impl<E: Context> IsolatedSignerVault<E> {
             .frame_binding(&frame)?
             .ok_or("missing delivery binding")?;
         let decision_hash = frame.binding_digest;
-        let rep = self.load_cached_vetkd_share(d.attempt.exec_epoch, mpk)?;
+        let expected_anchor = binding.path.as_ref().map(|p| p.anchor_commitment());
+        let rep = self.load_cached_vetkd_share_for_anchor(
+            d.attempt.exec_epoch,
+            mpk,
+            expected_anchor,
+        )?;
         let key = MlDsa65PrivateKey::from_seed_bytes(*self.data.auth_sk_seed);
         let session = Session {
             chain: &d.attempt.order.chain_id,

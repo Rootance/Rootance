@@ -5253,9 +5253,10 @@ impl QuantumTrustChain {
         if rec.activated_epoch != state.epoch {
             return Err(format!("VETKD_MASTER_EPOCH_MISMATCH: record={} active={}",rec.activated_epoch,state.epoch));
         }
-        if !rec.anchor_commitments.keys().eq(state.members.keys()) {
-            return Err("INVALID_VETKD_MASTER_ANCHORS".into());
-        }
+        VetKdMasterRecord::validate_anchor_commitments(
+            &rec.anchor_commitments,
+            state.members.keys().copied(),
+        )?;
         rec.purpose.range()?;
         if self.vetkd_masters.contains_key(&computed_id) {
             return Err("DUPLICATE_VETKD_MASTER_KEY".into());
@@ -5379,7 +5380,7 @@ impl QuantumTrustChain {
             ) => {
                 if retired_height < sunset_height
                     || signed_height < sunset_height
-                    || retired_height > executing_height
+                    || retired_height != signed_height
                     || executing_height < sunset_height
                 {
                     return Err("VETKD_MASTER_BEFORE_SUNSET".into());
@@ -5404,12 +5405,15 @@ impl QuantumTrustChain {
         let rec = self.vetkd_masters.get_mut(key_id).unwrap();
         rec.status = new_status;
         if matches!(new_status, MasterLifecycleStatus::Retired { .. }) {
-            // Reclaim the 172.8 KiB public matrix B and per-epoch routing maps once retired,
-            // preserving `master_key_id`, `mpk_digest`, `purpose`, `retired_height`, and `budget`.
-            rec.mpk.b_packed = Arc::new(ByteBuf::new());
+            // `P1-8` & `P2-12`: Preserve the immutable `172.8 KiB` read-only `rec.mpk` so
+            // historical timelock verifiers without a pre-cached MPK can still fetch and verify
+            // `GET /pki/vetkd/keys/{K}` after retirement, while clearing mutable per-epoch maps
+            // and recording the exact `executing_height` alongside `retired_height == signed_height`.
+            rec.retired_effective_height = Some(executing_height);
             rec.anchor_commitments.clear();
             rec.pair_commitments.clear();
             rec.epoch_slots_used.clear();
+            rec.prior_anchor_generations.clear();
         }
         self.rebuild_vetkd_directory_summary();
         if let Some(d) = dirty.as_deref_mut() {
@@ -5459,9 +5463,10 @@ impl QuantumTrustChain {
                 "VETKD_POOL_REPLENISH_INVALID_CAPACITY: new={new_pool_slots} current={cur_cap}"
             ));
         }
-        if !anchor_commitments.keys().eq(state.members.keys()) {
-            return Err("INVALID_VETKD_MASTER_ANCHORS".into());
-        }
+        VetKdMasterRecord::validate_anchor_commitments(
+            anchor_commitments,
+            state.members.keys().copied(),
+        )?;
         let digest = Self::vetkd_master_pool_replenish_digest(
             &self.chain_id,
             key_id,
@@ -5474,7 +5479,26 @@ impl QuantumTrustChain {
             b"QTN-VETKD-MASTER-REPLENISH-SIG-V1",
             readiness_signatures,
         )?;
+        let min_inflight_slot = self
+            .pending_syscalls
+            .iter()
+            .filter_map(QueuedThresholdSyscall::execution)
+            .filter(|e| e.registered_hold.is_some() && *e.context.key_id == *key_id)
+            .filter_map(|e| e.derivation.as_ref())
+            .filter(|d| d.attempt.exec_epoch == target_epoch)
+            .map(|d| d.slot_id)
+            .min();
         let rec = self.vetkd_masters.get_mut(key_id).unwrap();
+        if let Some(min_slot) = min_inflight_slot {
+            rec.prior_anchor_generations
+                .retain(|&cap, _| min_slot < cap);
+            if min_slot < cur_cap {
+                rec.prior_anchor_generations
+                    .insert(cur_cap, rec.anchor_commitments.clone());
+            }
+        } else {
+            rec.prior_anchor_generations.clear();
+        }
         rec.pool_slots = Some(new_pool_slots);
         rec.anchor_commitments = anchor_commitments.clone();
         if let Some(d) = dirty.as_deref_mut() {
@@ -5526,7 +5550,11 @@ impl QuantumTrustChain {
                 return Err("MISSING_MASTER_IN_BATCH_HANDOVER".into());
             };
             VetKdMasterRecord::validate_pair_roots(&master_pairs[&rec.master_key_id], anchors)?;
-            if !anchors.keys().eq(target.members.keys()) {
+            if !anchors.keys().eq(target.members.keys())
+                || anchors
+                    .values()
+                    .any(|c| qtn_zk::poseidon::bytes_to_digest(c).is_err())
+            {
                 return Err("INVALID_HANDOVER_ANCHORS".into());
             }
         }
@@ -5549,6 +5577,7 @@ impl QuantumTrustChain {
                     .clone_from(&master_pairs[&rec.master_key_id]);
                 rec.activated_epoch = target_epoch;
                 rec.anchor_commitments = anchors;
+                rec.prior_anchor_generations.clear();
             }
             if let Some(d) = dirty.as_deref_mut() {
                 d.vetkd_masters.insert(id);
@@ -7924,7 +7953,7 @@ impl QuantumTrustChain {
                             records
                                 .get(&e.context.key_id)
                                 .ok_or("UNKNOWN_VETKD_MASTER")?
-                                .order_committee(state)
+                                .order_committee_for_call(state, call)
                         })
                         .transpose()?;
                     let state = registered.as_ref().or(target.as_ref()).unwrap_or(state);
@@ -14316,7 +14345,6 @@ impl QuantumTrustChain {
                     }
                 }
             }
-            let mut order_committees = BTreeMap::new();
             let mut pending = self.pending_syscalls.clone();
             pending.sort_by_key(QueuedThresholdSyscall::call_id);
             for mut call in pending {
@@ -14341,11 +14369,10 @@ impl QuantumTrustChain {
                 let until = e.context.expires_at_height;
                 let slot = e.context.key_slot;
                 let current = staged_committee_epochs.get(&slot);
-                let current = if let Some(rec) = record {
-                    order_committees
-                        .entry(rec.master_key_id)
-                        .or_insert_with(|| current.and_then(|st| rec.order_committee(st).ok()))
-                        .as_ref()
+                let projected_comm = record
+                    .and_then(|rec| current.and_then(|st| rec.order_committee_for_call(st, &call).ok()));
+                let current = if record.is_some() {
+                    projected_comm.as_ref()
                 } else {
                     current
                 };
@@ -17335,9 +17362,10 @@ impl BeaconOpPreflight {
                         ));
                     }
                 }
-                if !rec.anchor_commitments.keys().eq(roster_ids.iter()) {
-                    return Err("INVALID_VETKD_MASTER_ANCHORS".into());
-                }
+                VetKdMasterRecord::validate_anchor_commitments(
+                    &rec.anchor_commitments,
+                    roster_ids.iter().copied(),
+                )?;
                 rec.purpose.range()?;
                 if existing_masters.iter().any(|(id, ..)| *id == computed_id) {
                     return Err("DUPLICATE_VETKD_MASTER_KEY".into());
@@ -17410,7 +17438,7 @@ impl BeaconOpPreflight {
                     ) => {
                         if retired_height < sunset_height
                             || *height < sunset_height
-                            || retired_height > next_height
+                            || retired_height != *height
                             || next_height < sunset_height
                         {
                             return Err("VETKD_MASTER_BEFORE_SUNSET".into());
@@ -17473,7 +17501,11 @@ impl BeaconOpPreflight {
                         &master_pairs[&ByteArray::new(*id)],
                         anchors,
                     )?;
-                    if !anchors.keys().eq(roster_ids.iter()) {
+                    if !anchors.keys().eq(roster_ids.iter())
+                        || anchors
+                            .values()
+                            .any(|c| qtn_zk::poseidon::bytes_to_digest(c).is_err())
+                    {
                         return Err("INVALID_HANDOVER_ANCHORS".into());
                     }
                 }
@@ -17524,9 +17556,10 @@ impl BeaconOpPreflight {
                 {
                     return Err("VETKD_POOL_REPLENISH_INVALID_CAPACITY".into());
                 }
-                if !anchor_commitments.keys().eq(roster_ids.iter()) {
-                    return Err("INVALID_VETKD_MASTER_ANCHORS".into());
-                }
+                VetKdMasterRecord::validate_anchor_commitments(
+                    anchor_commitments,
+                    roster_ids.iter().copied(),
+                )?;
                 let digest = QuantumTrustChain::vetkd_master_pool_replenish_digest(
                     &self.chain_id,
                     target_master_key_id.as_ref(),

@@ -293,24 +293,23 @@ pub fn verify_v8_state_proof_json(
 }
 
 /// Verifies either a standalone `V8` state proof JSON bundle or a multi-host Simplex QMDB state
-/// proof JSON bundle (`SimplexStateProofCbor::from_json`) against `pinned_consensus_pk_digest`.
-fn verify_vetkd_state_entry_json(
+/// proof JSON bundle (`SimplexStateProofCbor::from_json_with_parent`) against `trust` (`P2-7`, `P2-8`).
+fn verify_vetkd_state_entry_json_with_trust(
     bundle: &Value,
+    parent: Option<&Value>,
     expected_key: &Hash256,
-    pinned_consensus_pk_digest: &Hash256,
+    trust: &SimplexVerifierTrust<'_>,
 ) -> Result<(String, u64, u64, Option<DecodedStateEntry>), String> {
-    if bundle.get("simplexHeaderCborHex").is_some() {
-        let env = SimplexStateProofCbor::from_json(bundle)?;
-        let trust = SimplexVerifierTrust {
-            pinned_validator_set_digest: Some(pinned_consensus_pk_digest),
-            ..Default::default()
-        };
+    if bundle.get("simplexHeaderCborHex").is_some()
+        || parent.is_some_and(|p| p.get("simplexHeaderCborHex").is_some())
+    {
+        let env = SimplexStateProofCbor::from_json_with_parent(bundle, parent)?;
         let (opt_bytes, _, pinned) = env.verify(
             expected_key,
-            &trust,
+            trust,
             verify_qmdb_verifiable_state_proof_cbor,
         )?;
-        if !pinned {
+        if !pinned && !trust.allow_unpinned {
             return Err("SIMPLEX_PROOF_UNPINNED".into());
         }
         let entry = opt_bytes
@@ -323,10 +322,13 @@ fn verify_vetkd_state_entry_json(
             entry,
         ))
     } else {
+        if !trust.allow_unpinned && trust.pinned_validator_set_digest.is_none() {
+            return Err("V8_STATE_PROOF_UNPINNED".into());
+        }
         let proof = verify_v8_state_proof_json(
             bundle,
             Some(expected_key),
-            Some(pinned_consensus_pk_digest),
+            trust.pinned_validator_set_digest,
         )?;
         Ok((
             proof.chain_id,
@@ -337,20 +339,21 @@ fn verify_vetkd_state_entry_json(
     }
 }
 
-/// Verify the standalone or Simplex K0 directory against a pinned consensus key / validator-set
-/// digest and a caller-maintained minimum finalized height. Only the immutable encryption
-/// parameters are certified by K. Never take a signer roster from this MPK.
-pub fn verify_vetkd_legacy_key_json(
+/// Verify the standalone or Simplex K0 directory against a full [`SimplexVerifierTrust`] context
+/// (`simplex-landmark`, `simplex-stark`, or `simplex-mldsa65` with optional cached PKs, `P2-7`)
+/// and a caller-maintained minimum finalized height.
+pub fn verify_vetkd_legacy_key_json_with_trust(
     bundle: &Value,
     chain: &str,
     minimum_height: u64,
-    pinned_consensus_pk_digest: &Hash256,
+    trust: &SimplexVerifierTrust<'_>,
     expected_key: &Hash256,
 ) -> Result<(u64, crate::pq_vetkd::ValidatedVetKdMpk), String> {
-    let (chain_id, height, timestamp_unix_ms, entry) = verify_vetkd_state_entry_json(
+    let (chain_id, height, timestamp_unix_ms, entry) = verify_vetkd_state_entry_json_with_trust(
         bundle,
+        None,
         &crate::state_delta::global_state_key(),
-        pinned_consensus_pk_digest,
+        trust,
     )?;
     let Some(DecodedStateEntry::Global(g)) = entry else {
         return Err("MISSING_VETKD_DIRECTORY".into());
@@ -375,25 +378,46 @@ pub fn verify_vetkd_legacy_key_json(
     Ok((height, mpk))
 }
 
-/// Verifies a finalized V8 or Simplex state proof for the bounded on-chain multi-master `PQ-vetKD`
-/// directory (`GET /pki/vetkd/keys` -> `NS_VETKD_KEY` `id = [0]`, Phase 5).
-///
-/// Accepts either the outer `/pki/vetkd/keys` response (containing `directoryProof`) or a direct
-/// state proof bundle for `vetkd_directory_state_key()`.
-pub fn verify_vetkd_directory_json(
+/// Verify the standalone or Simplex K0 directory against a pinned consensus key / validator-set
+/// digest and a caller-maintained minimum finalized height.
+pub fn verify_vetkd_legacy_key_json(
     bundle: &Value,
     chain: &str,
     minimum_height: u64,
     pinned_consensus_pk_digest: &Hash256,
+    expected_key: &Hash256,
+) -> Result<(u64, crate::pq_vetkd::ValidatedVetKdMpk), String> {
+    let trust = SimplexVerifierTrust {
+        pinned_validator_set_digest: Some(pinned_consensus_pk_digest),
+        ..Default::default()
+    };
+    verify_vetkd_legacy_key_json_with_trust(bundle, chain, minimum_height, &trust, expected_key)
+}
+
+/// Verifies a finalized V8 or Simplex state proof for the bounded on-chain multi-master `PQ-vetKD`
+/// directory (`GET /pki/vetkd/keys` -> `NS_VETKD_KEY` `id = [0]`, Phase 5) against `trust` (`P2-7`).
+///
+/// Accepts either the outer `/pki/vetkd/keys` response (containing `directoryProof`, including an
+/// authenticated `Exclusion` proof for an empty directory on a fresh `K0`-only chain) or a direct
+/// state proof bundle for `vetkd_directory_state_key()`.
+pub fn verify_vetkd_directory_json_with_trust(
+    bundle: &Value,
+    chain: &str,
+    minimum_height: u64,
+    trust: &SimplexVerifierTrust<'_>,
 ) -> Result<(u64, crate::state_delta::VetKdDirectorySummary), String> {
+    let has_outer = bundle.get("directoryProof").is_some();
     let dir_bundle = bundle.get("directoryProof").unwrap_or(bundle);
-    let (chain_id, height, _, entry) = verify_vetkd_state_entry_json(
+    let (chain_id, height, _, entry) = verify_vetkd_state_entry_json_with_trust(
         dir_bundle,
+        has_outer.then_some(bundle),
         &crate::state_delta::vetkd_directory_state_key(),
-        pinned_consensus_pk_digest,
+        trust,
     )?;
-    let Some(DecodedStateEntry::VetKdDirectory(summary)) = entry else {
-        return Err("MISSING_VETKD_DIRECTORY".into());
+    let summary = match entry {
+        Some(DecodedStateEntry::VetKdDirectory(summary)) => summary,
+        None => crate::state_delta::VetKdDirectorySummary::default(),
+        Some(_) => return Err("MISSING_VETKD_DIRECTORY".into()),
     };
     if chain_id != chain
         || height < minimum_height
@@ -401,11 +425,12 @@ pub fn verify_vetkd_directory_json(
     {
         return Err("VETKD_DIRECTORY_MISMATCH".into());
     }
-    if bundle.get("directoryProof").is_some() {
-        let (g_chain, g_height, _, g_entry) = verify_vetkd_state_entry_json(
+    if has_outer {
+        let (g_chain, g_height, _, g_entry) = verify_vetkd_state_entry_json_with_trust(
             bundle,
+            None,
             &crate::state_delta::global_state_key(),
-            pinned_consensus_pk_digest,
+            trust,
         )?;
         let Some(DecodedStateEntry::Global(g)) = g_entry else {
             return Err("MISSING_GLOBAL_STATE".into());
@@ -417,9 +442,82 @@ pub fn verify_vetkd_directory_json(
     Ok((height, summary))
 }
 
+/// Verifies a finalized V8 or Simplex state proof for the bounded on-chain multi-master `PQ-vetKD`
+/// directory (`GET /pki/vetkd/keys`) against a pinned validator-set / consensus key digest.
+pub fn verify_vetkd_directory_json(
+    bundle: &Value,
+    chain: &str,
+    minimum_height: u64,
+    pinned_consensus_pk_digest: &Hash256,
+) -> Result<(u64, crate::state_delta::VetKdDirectorySummary), String> {
+    let trust = SimplexVerifierTrust {
+        pinned_validator_set_digest: Some(pinned_consensus_pk_digest),
+        ..Default::default()
+    };
+    verify_vetkd_directory_json_with_trust(bundle, chain, minimum_height, &trust)
+}
+
 /// Verifies a finalized V8 or Simplex state proof for a specific registered `PQ-vetKD` master key
-/// record (`GET /pki/vetkd/keys/{keyId}` -> `NS_VETKD_KEY` `id = [2, K]`, Phase 5) and returns the
-/// authenticated record together with a validated, NTT-cached [`ValidatedVetKdMpk`].
+/// record (`GET /pki/vetkd/keys/{keyId}` -> `NS_VETKD_KEY` `id = [2, K]`, Phase 5) against `trust`
+/// (`P1-8`, `P2-7`, `P2-8`), returning the authenticated record (including `Retired` read-only
+/// historical masters for archived timelock verification) together with a [`ValidatedVetKdMpk`].
+pub fn verify_vetkd_master_json_with_trust(
+    bundle: &Value,
+    chain: &str,
+    minimum_height: u64,
+    trust: &SimplexVerifierTrust<'_>,
+    expected_key: &Hash256,
+) -> Result<
+    (
+        u64,
+        crate::state_delta::VetKdMasterRecord,
+        crate::pq_vetkd::ValidatedVetKdMpk,
+    ),
+    String,
+> {
+    let (chain_id, height, _, entry) = verify_vetkd_state_entry_json_with_trust(
+        bundle,
+        None,
+        &crate::state_delta::vetkd_master_state_key(expected_key),
+        trust,
+    )?;
+    let Some(DecodedStateEntry::VetKdMaster(rec)) = entry else {
+        return Err("MISSING_VETKD_MASTER_RECORD".into());
+    };
+    if chain_id != chain
+        || height < minimum_height
+        || *rec.master_key_id != *expected_key
+    {
+        return Err("VETKD_MASTER_MISMATCH".into());
+    }
+    if let Some(hex_key) = bundle.get("masterKeyId").and_then(|v| v.as_str()) {
+        let parsed = hex::decode(hex_key)
+            .ok()
+            .and_then(|b| Hash256::try_from(b.as_slice()).ok())
+            .ok_or("INVALID_MASTER_KEY_ID_HEX")?;
+        if parsed != *expected_key {
+            return Err("VETKD_MASTER_MISMATCH".into());
+        }
+    }
+    if let Some(budget_proof) = bundle.get("budgetProof") {
+        let (_, b_height, _, b_entry) = verify_vetkd_state_entry_json_with_trust(
+            budget_proof,
+            Some(bundle),
+            &crate::state_delta::vetkd_budget_state_key(expected_key),
+            trust,
+        )?;
+        if let Some(DecodedStateEntry::VetKdBudget(b)) = b_entry {
+            if b_height != height || b != rec.budget {
+                return Err("VETKD_MASTER_BUDGET_PROOF_MISMATCH".into());
+            }
+        }
+    }
+    let validated = crate::pq_vetkd::ValidatedVetKdMpk::try_new(rec.mpk.clone())?;
+    Ok((height, rec, validated))
+}
+
+/// Verifies a finalized V8 or Simplex state proof for a specific registered `PQ-vetKD` master key
+/// record (`GET /pki/vetkd/keys/{keyId}`) against a pinned validator-set / consensus key digest.
 pub fn verify_vetkd_master_json(
     bundle: &Value,
     chain: &str,
@@ -434,40 +532,11 @@ pub fn verify_vetkd_master_json(
     ),
     String,
 > {
-    let (chain_id, height, _, entry) = verify_vetkd_state_entry_json(
-        bundle,
-        &crate::state_delta::vetkd_master_state_key(expected_key),
-        pinned_consensus_pk_digest,
-    )?;
-    let Some(DecodedStateEntry::VetKdMaster(rec)) = entry else {
-        return Err("MISSING_VETKD_MASTER_RECORD".into());
+    let trust = SimplexVerifierTrust {
+        pinned_validator_set_digest: Some(pinned_consensus_pk_digest),
+        ..Default::default()
     };
-    if chain_id != chain
-        || height < minimum_height
-        || *rec.master_key_id != *expected_key
-    {
-        return Err("VETKD_MASTER_MISMATCH".into());
-    }
-    // `decode_state_db_entry` already bound `rec.mpk.master_key_id() == rec.master_key_id`
-    // (hashing the 172.8 KB MPK once), so the key id is checked BEFORE expanding NTT / public
-    // matrix caches (Phase 1.3 guardrail) without hashing the MPK a second time.
-    if let Some(hex_key) = bundle.get("masterKeyId").and_then(|v| v.as_str()) {
-        let parsed = hex::decode(hex_key)
-            .ok()
-            .and_then(|b| Hash256::try_from(b.as_slice()).ok())
-            .ok_or("INVALID_MASTER_KEY_ID_HEX")?;
-        if parsed != *expected_key {
-            return Err("VETKD_MASTER_MISMATCH".into());
-        }
-    }
-    if matches!(
-        rec.status,
-        crate::pq_vetkd::lifecycle::MasterLifecycleStatus::Retired { .. }
-    ) {
-        return Err("VETKD_MASTER_RETIRED".into());
-    }
-    let validated = crate::pq_vetkd::ValidatedVetKdMpk::try_new(rec.mpk.clone())?;
-    Ok((height, rec, validated))
+    verify_vetkd_master_json_with_trust(bundle, chain, minimum_height, &trust, expected_key)
 }
 
 /// Wire-compatible pure-Rust mirror of `qtn_node::consensus_node::QtnSimplexBlock` allowing
@@ -2149,11 +2218,36 @@ pub struct SimplexStateProofCbor {
 
 impl SimplexStateProofCbor {
     pub fn from_json(body: &Value) -> Result<Self, String> {
+        Self::from_json_with_parent(body, None)
+    }
+
+    /// Parses a Simplex state proof JSON object, inheriting shared `simplexHeaderCborHex`,
+    /// `simplexAuthCborHex`, `state_root_hex`, and `anchor_height` from `parent` when omitted on
+    /// nested sub-proofs (`budgetProof`, `directoryProof`, `P2-8`).
+    pub fn from_json_with_parent(body: &Value, parent: Option<&Value>) -> Result<Self, String> {
+        let header_src = if body.get("simplexHeaderCborHex").is_some() {
+            body
+        } else {
+            parent.ok_or("missing simplexHeaderCborHex")?
+        };
+        let auth_src = if body.get("simplexAuthCborHex").is_some() {
+            body
+        } else {
+            parent.ok_or("missing simplexAuthCborHex")?
+        };
         let target_header: SimplexHeader =
-            cbor2::from_slice(&hex_field(body, "simplexHeaderCborHex")?)
+            cbor2::from_slice(&hex_field(header_src, "simplexHeaderCborHex")?)
                 .map_err(|e| e.to_string())?;
-        if hex_field(body, "state_root_hex")? != *target_header.state_root
-            || body["anchor_height"].as_u64() != Some(target_header.height)
+        let root_src = if body.get("state_root_hex").is_some() {
+            body
+        } else {
+            parent.unwrap_or(body)
+        };
+        let anchor_h = body["anchor_height"]
+            .as_u64()
+            .or_else(|| parent.and_then(|p| p["anchor_height"].as_u64()));
+        if hex_field(root_src, "state_root_hex")? != *target_header.state_root
+            || anchor_h != Some(target_header.height)
         {
             return Err("SIMPLEX_STATE_ANCHOR_MISMATCH".into());
         }
@@ -2165,7 +2259,7 @@ impl SimplexStateProofCbor {
             ),
             verifiable_proof_cbor: hex_field(body, "verifiable_proof_cbor_hex")?.into(),
             target_header,
-            auth: cbor2::from_slice(&hex_field(body, "simplexAuthCborHex")?)
+            auth: cbor2::from_slice(&hex_field(auth_src, "simplexAuthCborHex")?)
                 .map_err(|e| e.to_string())?,
         })
     }

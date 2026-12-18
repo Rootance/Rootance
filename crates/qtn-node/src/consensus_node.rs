@@ -2267,6 +2267,12 @@ impl QtnConsensusState {
                     )),
                     "key_slot": exec.map(|e| e.context.key_slot.tag_byte()),
                     "key_id": exec.map(|e| hex::encode(*e.context.key_id)),
+                    "pool_capacity": exec.filter(|e| e.registered_hold.is_some())
+                        .and_then(|e| self.canonical_chain.vetkd_masters.get(&*e.context.key_id))
+                        .map_or(
+                            self.canonical_chain.threshold_accounting.vetkd_epoch_pool_capacity(vetkd_epoch),
+                            |rec| rec.pool_capacity(),
+                        ),
                     "remaining_slots": exec.filter(|e| e.registered_hold.is_some())
                         .and_then(|e| self.canonical_chain.vetkd_masters.get(&*e.context.key_id))
                         .map_or(remaining_slots, |rec| rec.pool_capacity().saturating_sub(rec.epoch_slots_used.get(&vetkd_epoch).copied().unwrap_or(0))),
@@ -2296,8 +2302,9 @@ impl QtnConsensusState {
         let open_challenges: Vec<serde_json::Value> = self
             .canonical_chain
             .threshold_history
-            .iter()
-            .filter_map(|(anchor_id, rec)| {
+            .open_vetkd_challenge_ids()
+            .filter_map(|anchor_id| {
+                let rec = self.canonical_chain.threshold_history.get(anchor_id)?;
                 if cur_h > rec.until {
                     return None;
                 }
@@ -2336,6 +2343,30 @@ impl QtnConsensusState {
                 }))
             })
             .collect();
+        let vetkd_masters: Vec<serde_json::Value> = self
+            .canonical_chain
+            .vetkd_masters
+            .values()
+            .map(|rec| {
+                let cap = rec.pool_capacity();
+                let used = rec
+                    .epoch_slots_used
+                    .get(&vetkd_epoch)
+                    .copied()
+                    .unwrap_or(0);
+                let is_retired = matches!(
+                    rec.status,
+                    qtn_core::pq_vetkd::lifecycle::MasterLifecycleStatus::Retired { .. }
+                );
+                serde_json::json!({
+                    "key_id": hex::encode(*rec.master_key_id),
+                    "activated_epoch": rec.activated_epoch,
+                    "pool_capacity": cap,
+                    "remaining_slots": cap.saturating_sub(used),
+                    "retired": is_retired,
+                })
+            })
+            .collect();
         serde_json::json!({
             "chain_id": self.canonical_chain.chain_id,
             "height": self.canonical_chain.height,
@@ -2344,6 +2375,7 @@ impl QtnConsensusState {
             "vetkd_capacity": self.canonical_chain.threshold_accounting.vetkd_epoch_pool_capacity(vetkd_epoch),
             "vetkd_threshold": vetkd_threshold,
             "vetkd_epoch_remaining_slots": remaining_slots,
+            "vetkd_masters": vetkd_masters,
             "pending_orders": orders,
             "open_vetkd_challenges": open_challenges,
         })
@@ -3052,62 +3084,74 @@ impl QtnConsensusState {
             (st.tip_digest, beacon_state, preflight)
         };
 
-        // Phase 2 (lock-free): full cryptographic signature & invariant verification.
-        preflight.verify(&op)?;
+        // Phase 2 & 3: ALWAYS run `preflight.verify(&op)` completely OUTSIDE `state.lock()` (`P2-10`)!
+        let mut expected_tip = expected_tip;
+        let mut expected_beacon_state = expected_beacon_state;
+        let mut preflight = preflight;
+        for attempt in 0..3u8 {
+            preflight.verify(&op)?;
 
-        // Phase 3 (brief lock): re-verify head/beacon state did not invalidate preflight, then insert.
-        let mut st = state.lock().map_err(|_| "consensus unavailable")?;
-        let c = &st.canonical_chain;
-        if beacon_op_stale(c, &op) {
-            return Err("stale beacon system op".into());
+            let mut st = state.lock().map_err(|_| "consensus unavailable")?;
+            let c = &st.canonical_chain;
+            if beacon_op_stale(c, &op) {
+                return Err("stale beacon system op".into());
+            }
+            let cur_vetkd_epoch = c
+                .committee_epochs
+                .get(&qtn_core::committee::ThresholdKeySlot::VetKd)
+                .map(|e| e.epoch);
+            let cur_beacon_state = (
+                c.active_beacon_batch_id,
+                c.latest_strong_beacon_round,
+                cur_vetkd_epoch,
+            );
+            if st.tip_digest != expected_tip
+                && (cur_beacon_state != expected_beacon_state
+                    || c.is_beacon_pool_op_stale(&op)
+                    || matches!(
+                        op,
+                        SystemOp::RegisterVetKdMaster { .. }
+                            | SystemOp::CompleteVetKdBatchHandover { .. }
+                            | SystemOp::ReplenishVetKdMasterPool { .. }
+                    ))
+            {
+                if attempt == 2 {
+                    return Err("head advanced, retry against new state".into());
+                }
+                expected_tip = st.tip_digest;
+                expected_beacon_state = cur_beacon_state;
+                preflight = c.capture_beacon_op_preflight(&op)?;
+                drop(st);
+                continue;
+            }
+            if st
+                .beacon_op_pool
+                .iter()
+                .any(|(_, o)| beacon_op_key(o).is_ok_and(|k| k == key))
+            {
+                return Ok(false);
+            }
+            if st.beacon_op_pool.len() >= MAX_BEACON_OP_POOL {
+                return Err("beacon op pool full".into());
+            }
+            let current_pool_bytes: usize = st
+                .beacon_op_pool
+                .iter()
+                .map(|(_, o)| cbor2::serialized_size(o.as_ref()).unwrap_or(0) as usize)
+                .sum();
+            if current_pool_bytes.saturating_add(op_bytes) > MAX_BEACON_OP_POOL_BYTES {
+                return Err("beacon op pool byte budget full".into());
+            }
+            let height = st.canonical_chain.height;
+            let at = st
+                .beacon_op_pool
+                .partition_point(|(_, o)| beacon_op_rank(o).unwrap_or(u8::MAX) <= rank);
+            st.beacon_op_pool.insert(at, (height, Arc::new(op)));
+            st.beacon_op_revision = st.beacon_op_revision.wrapping_add(1);
+            st.wake_proposer();
+            return Ok(true);
         }
-        let cur_vetkd_epoch = c
-            .committee_epochs
-            .get(&qtn_core::committee::ThresholdKeySlot::VetKd)
-            .map(|e| e.epoch);
-        let cur_beacon_state = (
-            c.active_beacon_batch_id,
-            c.latest_strong_beacon_round,
-            cur_vetkd_epoch,
-        );
-        if st.tip_digest != expected_tip
-            && (cur_beacon_state != expected_beacon_state
-                || c.is_beacon_pool_op_stale(&op)
-                || (matches!(
-                    op,
-                    SystemOp::RegisterVetKdMaster { .. }
-                        | SystemOp::CompleteVetKdBatchHandover { .. }
-                        | SystemOp::ReplenishVetKdMasterPool { .. }
-                ) && c.capture_beacon_op_preflight(&op).and_then(|p| p.verify(&op)).is_err()))
-        {
-            return Err("head advanced, retry against new state".into());
-        }
-        if st
-            .beacon_op_pool
-            .iter()
-            .any(|(_, o)| beacon_op_key(o).is_ok_and(|k| k == key))
-        {
-            return Ok(false);
-        }
-        if st.beacon_op_pool.len() >= MAX_BEACON_OP_POOL {
-            return Err("beacon op pool full".into());
-        }
-        let current_pool_bytes: usize = st
-            .beacon_op_pool
-            .iter()
-            .map(|(_, o)| cbor2::serialized_size(o.as_ref()).unwrap_or(0) as usize)
-            .sum();
-        if current_pool_bytes.saturating_add(op_bytes) > MAX_BEACON_OP_POOL_BYTES {
-            return Err("beacon op pool byte budget full".into());
-        }
-        let height = st.canonical_chain.height;
-        let at = st
-            .beacon_op_pool
-            .partition_point(|(_, o)| beacon_op_rank(o).unwrap_or(u8::MAX) <= rank);
-        st.beacon_op_pool.insert(at, (height, Arc::new(op)));
-        st.beacon_op_revision = st.beacon_op_revision.wrapping_add(1);
-        st.wake_proposer();
-        Ok(true)
+        Err("head advanced, retry against new state".into())
     }
 
     /// Snapshot the `qtn-signer --driver` beacon scheduler polls (`GET /rpc/beacon/status`).
@@ -3387,7 +3431,7 @@ impl QtnConsensusState {
                     })
                     .transpose()?;
                 let committee = match registered {
-                    Some(rec) => rec.order_committee(base_comm)?,
+                    Some(rec) => rec.order_committee_for_call(base_comm, &call)?,
                     None => projected.unwrap_or_else(|| base_comm.clone()),
                 };
                 let accounting = registered.map_or_else(
@@ -8013,6 +8057,8 @@ mod tests {
                 epoch_slots_used: BTreeMap::new(),
                 pool_slots: None,
                 pair_commitments: BTreeMap::new(),
+                prior_anchor_generations: BTreeMap::new(),
+                retired_effective_height: None,
             },
             readiness_signatures: BTreeMap::new(),
         };

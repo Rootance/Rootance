@@ -86,6 +86,9 @@ pub enum Job {
         capacity: u64,
         #[cbor(key = 24)]
         finish: bool,
+        #[cbor(key = 56)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        master_key_id: Option<Id>,
     },
     PrepareSampleG {
         #[cbor(key = 3)]
@@ -258,11 +261,39 @@ pub enum Job {
         dealer_outputs:
             BTreeMap<u32, (Vec<ByteBuf>, qtn_core::beacon_pke::BeaconDealerProof)>,
     },
-    /// Signs the batch manifest after recomputing `batch_pk_root` from every contribution.
+    /// Begins a streamed per-dealer `StrongBeacon` acceptance session (`P1-7`), keeping each frame
+    /// `< 4.5 MiB` (`< MAX_JOB = 18 MiB`) across `13-of-19`, `21-of-31`, and `43-of-64` committees.
+    BeaconAcceptBegin {
+        #[cbor(key = 40)]
+        params: qtn_core::beacon_pke::BeaconBatchParams,
+        #[cbor(key = 47)]
+        #[serde(default)]
+        active_batch_id: Option<u64>,
+    },
+    /// Streams one dealer's sealed share, public-key contributions, and `BeaconDealerProof`.
+    BeaconAcceptDealer {
+        #[cbor(key = 45)]
+        batch_id: u64,
+        #[cbor(key = 52)]
+        dealer: u32,
+        #[cbor(key = 53)]
+        sealed_share: ByteBuf,
+        #[cbor(key = 54)]
+        pk_contributions: Vec<ByteBuf>,
+        #[cbor(key = 55)]
+        dealer_proof: qtn_core::beacon_pke::BeaconDealerProof,
+    },
+    /// Finalizes a streamed `StrongBeacon` acceptance session and persists verified commitments.
+    BeaconAcceptFinish {
+        #[cbor(key = 45)]
+        batch_id: u64,
+    },
+    /// Signs the batch manifest after verifying against persisted accepted dealer commitments.
     BeaconSign {
         #[cbor(key = 40)]
         params: qtn_core::beacon_pke::BeaconBatchParams,
         #[cbor(key = 43)]
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         contributions: BTreeMap<u32, Vec<ByteBuf>>,
         #[cbor(key = 44)]
         beacon_manifest: qtn_core::beacon_pke::BeaconPkBatchManifest,
@@ -365,6 +396,7 @@ struct Session {
     deferred: Option<(u64, DeferredProof)>,
     winner: Option<(u64, CheckedWinner<Mesh>)>,
     staged_witness: Option<(u64, Id, u32, Id, Vec<Contribution>)>,
+    staged_beacon_accept: Option<crate::signer_beacon::StagedBeaconAccept>,
     /// Concurrent Oblivious `SampleG` sessions keyed by `(call_id, decision)` (`V10`, cap `4`).
     vetkd_sample_g: BTreeMap<(u64, Id), (std::time::Instant, u64, Id, InteractiveObliviousSampleG)>,
     // One-shot reuse only for the very same call and pinned certified head.
@@ -456,6 +488,13 @@ pub enum Reply {
     BeaconAccepted {
         #[cbor(key = 74)]
         share_root: ByteArray<32>,
+        #[cbor(key = 80)]
+        #[serde(default)]
+        dealer_transcript_root: ByteArray<32>,
+    },
+    BeaconAcceptAck {
+        #[cbor(key = 79)]
+        accepted_dealers: u32,
     },
     BeaconSigned {
         #[cbor(key = 75)]
@@ -480,6 +519,9 @@ pub enum Reply {
     Refilled {
         #[cbor(key = 37)]
         payload: ByteBuf,
+        #[cbor(key = 81)]
+        #[serde(default)]
+        is_beacon_system_op: bool,
     },
     Vote {
         #[cbor(key = 1)]
@@ -1467,8 +1509,16 @@ impl WorkerNetwork {
         } else {
             g.threshold_accounting.master.used
         };
+        let preserved = if v.data.key_slot == Slot::VetKd && v.data.vetkd_mp12_payload.is_some() {
+            let k0 = self.genesis.vetkd_mpk.master_key_id()?;
+            let mpks = BTreeMap::from([(k0, self.genesis.vetkd_mpk.as_ref())]);
+            v.preserve_dispute_proofs(&mpks).await?
+        } else {
+            Vec::new()
+        };
         v.checkpoint(h, d, used, scope).await?;
-        v.erase_superseded(pass).await
+        v.erase_superseded(pass).await?;
+        v.unlink_dispute_inputs(&preserved).await
     }
     /// Resolve a staged rotation at worker startup. A failed test keeps
     /// the prior epoch usable; activation retires the encrypted backup.
@@ -1546,7 +1596,16 @@ impl WorkerNetwork {
         if testing {
             return Ok(());
         }
-        v.resolve_rotation(activate, pass).await
+        let preserved =
+            if activate && v.data.key_slot == Slot::VetKd && v.data.vetkd_mp12_payload.is_some() {
+                let k0 = self.genesis.vetkd_mpk.master_key_id()?;
+                let mpks = BTreeMap::from([(k0, self.genesis.vetkd_mpk.as_ref())]);
+                v.preserve_dispute_proofs(&mpks).await?
+            } else {
+                Vec::new()
+            };
+        v.resolve_rotation(activate, pass).await?;
+        v.unlink_dispute_inputs(&preserved).await
     }
 
     /// Local resharing caller supplies only its new private material. Obtain
@@ -1575,6 +1634,17 @@ impl WorkerNetwork {
         let (head, proofs) = self.fresh(v, 0, action)?;
         let verified = head.rotation(&proofs, rotation, &v.data)?;
         let epoch = v.data.epoch.checked_add(1).ok_or("epoch overflow")?;
+        let immediate_cutover = verified.pending.is_none();
+        let preserved = if immediate_cutover
+            && v.data.key_slot == Slot::VetKd
+            && v.data.vetkd_mp12_payload.is_some()
+        {
+            let k0 = self.genesis.vetkd_mpk.master_key_id()?;
+            let mpks = BTreeMap::from([(k0, self.genesis.vetkd_mpk.as_ref())]);
+            v.preserve_dispute_proofs(&mpks).await?
+        } else {
+            Vec::new()
+        };
         let res = v
             .install_rotation(
                 epoch,
@@ -1592,7 +1662,11 @@ impl WorkerNetwork {
         if let Some(mut buf) = vetkd_payload {
             buf.as_mut().zeroize();
         }
-        res
+        res?;
+        if immediate_cutover {
+            v.unlink_dispute_inputs(&preserved).await?;
+        }
+        Ok(())
     }
 
     async fn approve<E: Context>(
@@ -1653,9 +1727,10 @@ impl WorkerNetwork {
         let projected = registered.as_ref().map(|r| r.order_accounting(usage));
         let usage = projected.as_ref().unwrap_or(usage);
         let master = registered.as_ref().map_or(master.as_ref(), |r| &r.mpk);
-        let current = match &registered {
-            Some(r) => r.order_committee(&current)?,
-            None => current,
+        let current = match (&registered, &call) {
+            (Some(r), Some(c)) => r.order_committee_for_call(&current, c)?,
+            (Some(r), None) => r.order_committee(&current)?,
+            (None, _) => current,
         };
         if let Some(c) = &call {
             c.validate_pending(chain, usage, &self.genesis.ica_transcript.pk_bytes)?;
@@ -1817,7 +1892,7 @@ impl WorkerNetwork {
             return Err("missing committee".into());
         };
         let state = match &registered {
-            Some(r) => r.order_committee(&state)?,
+            Some(r) => r.order_committee_for_call(&state, &call)?,
             None => state,
         };
         let target = if let Some(t) = &e.self_test {
@@ -2012,8 +2087,24 @@ impl WorkerNetwork {
                             if let Some(ek) = state.transport_keys.get(&node) {
                                 m.kem_ek = ek.clone();
                             }
-                            v.local_identity(&self.genesis.chain_id, Id::new(binding), &state, &m)?
-                                .0
+                            let target_state =
+                                if Id::new(binding) == g.threshold_accounting.master.master_key_id {
+                                    state
+                                } else {
+                                    let DecodedStateEntry::VetKdMaster(master_rec) =
+                                        head.lookup(&proofs, vetkd_master_state_key(&binding))?
+                                    else {
+                                        return Err("missing authenticated imported master".into());
+                                    };
+                                    master_rec.order_committee(&state)?
+                                };
+                            v.local_identity(
+                                &self.genesis.chain_id,
+                                Id::new(binding),
+                                &target_state,
+                                &m,
+                            )?
+                            .0
                         } else if previous.is_none() || v.data.offline.is_none() {
                             let slot = v.data.key_slot;
                             let DecodedStateEntry::CommitteeEpoch(state) =
@@ -2045,14 +2136,46 @@ impl WorkerNetwork {
                             binding
                         };
                         head.still_fresh()?;
-                        if scoped_sweep
-                            && !v
-                                .has_imported_master(&g.threshold_accounting.master.master_key_id)?
-                        {
-                            v.checkpoint(height, digest, 0, scope).await?;
-                        } else {
-                            v.checkpoint_accounting(height, digest, &g.threshold_accounting, scope)
-                                .await?;
+                        v.checkpoint_accounting(height, digest, &g.threshold_accounting, scope)
+                            .await?;
+                        if scoped_sweep {
+                            let dir_key = vetkd_directory_state_key();
+                            if proofs.contains_key(&dir_key) {
+                                if let Some(entry) = head.lookup_optional(&proofs, dir_key)? {
+                                    let DecodedStateEntry::VetKdDirectory(dir) = entry else {
+                                        return Err("invalid vetKD directory proof".into());
+                                    };
+                                    for entry in &dir.entries {
+                                        if !matches!(
+                                            entry.status,
+                                            qtn_core::pq_vetkd::lifecycle::MasterLifecycleStatus::Retired { .. }
+                                        ) && v.has_imported_master(&entry.master_key_id)?
+                                        {
+                                            let DecodedStateEntry::VetKdMaster(rec) = head.lookup(
+                                                &proofs,
+                                                vetkd_master_state_key(&entry.master_key_id),
+                                            )?
+                                            else {
+                                                return Err("missing imported master proof".into());
+                                            };
+                                            let slots_used = rec
+                                                .epoch_slots_used
+                                                .get(&v.data.epoch)
+                                                .copied()
+                                                .unwrap_or(0);
+                                            v.checkpoint_master(
+                                                height,
+                                                digest,
+                                                rec.budget.used,
+                                                slots_used,
+                                                scope,
+                                                entry.master_key_id,
+                                            )
+                                            .await?;
+                                        }
+                                    }
+                                }
+                            }
                         }
                         if let Some(local) = &v.data.offline {
                             let issuer = (v.data.key_slot.tag_byte(), local.key_id, v.data.epoch);
@@ -2354,7 +2477,8 @@ impl WorkerNetwork {
             } => {
                 let dir = self.beacon_member(v)?;
                 self.confirm_beacon_batch(v, active_batch_id)?;
-                let root = crate::signer_beacon::accept_verified(
+                live.staged_beacon_accept = None;
+                let (root, tr_root) = crate::signer_beacon::accept_verified(
                     &chain_id,
                     &v.data,
                     dir,
@@ -2365,6 +2489,65 @@ impl WorkerNetwork {
                 )?;
                 return Ok(Reply::BeaconAccepted {
                     share_root: ByteArray::new(root),
+                    dealer_transcript_root: ByteArray::new(tr_root),
+                });
+            }
+            Job::BeaconAcceptBegin {
+                params,
+                active_batch_id,
+            } => {
+                let _dir = self.beacon_member(v)?;
+                self.confirm_beacon_batch(v, active_batch_id)?;
+                live.staged_beacon_accept = Some(crate::signer_beacon::StagedBeaconAccept::begin(
+                    &chain_id,
+                    params,
+                    active_batch_id,
+                )?);
+                return Ok(Reply::BeaconAcceptAck {
+                    accepted_dealers: 0,
+                });
+            }
+            Job::BeaconAcceptDealer {
+                batch_id,
+                dealer,
+                sealed_share,
+                pk_contributions,
+                dealer_proof,
+            } => {
+                let _dir = self.beacon_member(v)?;
+                let Some(ref mut staged_accept) = live.staged_beacon_accept else {
+                    return Err("no active BeaconAcceptBegin stream".into());
+                };
+                match staged_accept.accept_dealer(
+                    &chain_id,
+                    &v.data,
+                    batch_id,
+                    dealer,
+                    &sealed_share,
+                    pk_contributions,
+                    &dealer_proof,
+                ) {
+                    Ok(accepted_dealers) => {
+                        return Ok(Reply::BeaconAcceptAck { accepted_dealers });
+                    }
+                    Err(e) => {
+                        live.staged_beacon_accept = None;
+                        return Err(e);
+                    }
+                }
+            }
+            Job::BeaconAcceptFinish { batch_id } => {
+                let dir = self.beacon_member(v)?;
+                let Some(staged_accept) = live.staged_beacon_accept.take() else {
+                    return Err("no active BeaconAcceptBegin stream".into());
+                };
+                if staged_accept.batch_id() != batch_id {
+                    return Err("mismatched BeaconAcceptFinish batch_id".into());
+                }
+                let (root, tr_root) = staged_accept.finish(&chain_id, &v.data, dir)?;
+                return Ok(Reply::BeaconAccepted {
+                    share_root: ByteArray::new(root),
+                    dealer_transcript_root: ByteArray::new(tr_root),
                 });
             }
             Job::BeaconSign {
@@ -2422,12 +2605,18 @@ impl WorkerNetwork {
                 head.still_fresh()?;
                 return Ok(Reply::BeaconRevealed { share });
             }
-            Job::Refill { capacity, finish } => {
+            Job::Refill {
+                capacity,
+                finish,
+                master_key_id,
+            } => {
                 if capacity == 0 {
                     live.pool = None;
                     return Ok(Reply::Discarded);
                 }
-                if live.pool.as_ref().is_some_and(|p| p.capacity != capacity) {
+                if live.pool.as_ref().is_some_and(|p| {
+                    p.capacity != capacity || p.master_key_id != master_key_id
+                }) {
                     return Err("different refill in progress".into());
                 }
                 if finish {
@@ -2436,16 +2625,18 @@ impl WorkerNetwork {
                         .take()
                         .filter(|p| p.ready())
                         .ok_or("refill not ready")?;
-                    let payload = self.finish_pool(v, pass, p).await?;
+                    let (payload, is_beacon_system_op) = self.finish_pool_raw(v, pass, p).await?;
                     return Ok(Reply::Refilled {
-                        payload: ByteBuf::from(
-                            cbor2::to_canonical_vec(&payload).map_err(|e| e.to_string())?,
-                        ),
+                        payload: ByteBuf::from(payload),
+                        is_beacon_system_op,
                     });
                 }
                 if live.pool.is_none() {
                     live.preparation = None;
-                    live.pool = Some(self.start_pool(v, pass, capacity, true).await?);
+                    live.pool = Some(
+                        self.start_pool_for_target(v, pass, master_key_id, capacity, true)
+                            .await?,
+                    );
                 }
                 return Ok(Reply::Refilling {
                     pool_ready: live.pool.as_ref().is_some_and(|p| p.ready()),

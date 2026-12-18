@@ -110,6 +110,12 @@ pub struct DeliveryPath {
     commitment: ByteArray<32>,
 }
 
+impl DeliveryPath {
+    pub fn anchor_commitment(&self) -> &[u8; 32] {
+        &self.commitment
+    }
+}
+
 impl Contribution {
     pub fn delivery_path(&self) -> Result<DeliveryPath, String> {
         let opening = &self.anchor_opening;
@@ -695,73 +701,6 @@ impl Session<'_> {
             if *c.claim()?.output_digest != *expected {
                 return Err("VETKD_DISPUTE_OUTPUT_DIGEST_DRIFT".into());
             }
-        }
-        c.signature = sign_threshold_vote(id, "VetKdShare", &self.message(&c)?, sk)?;
-        Ok(c)
-    }
-
-    /// Lazily proves a post-handover dispute from a [`RetainedVetKdDisputeWitness`] (`Opt-1`).
-    pub fn prove_retained_dispute(
-        &self,
-        retained: &RetainedVetKdDisputeWitness,
-        delta_z_packed: &[u8],
-        sk: &[u8; 4032],
-        delivery: (&DeliveryPath, &[u8; 32]),
-    ) -> Result<Contribution, String> {
-        let input = self.share_input()?;
-        let id = retained.node_id;
-        if !self.signers.contains(&id)
-            || retained.mpk_digest != self.master.mpk_digest
-            || retained.epoch != self.epoch
-            || retained.slot_id != self.slot_id
-        {
-            return Err("unselected or mismatched-epoch retained witness".into());
-        }
-        let delta_digest = compute_vetkd_delta_z_digest(delta_z_packed);
-        let stmt_ctx = hash("VetKdStmtCtx", &(*input.context, delta_digest))?;
-        let (enc_sh, mut anchor_opening, aux0_com, quot_com, proof) =
-            prove_dispute_from_retained_witness(
-                retained,
-                stmt_ctx,
-                self.signers,
-                self.sid,
-                self.scope,
-                self.identity,
-                self.ct,
-                self.tpk,
-                delta_z_packed,
-            )?;
-        let (path, expected) = delivery;
-        anchor_opening.slot_merkle_siblings = path.siblings.clone();
-        anchor_opening.slot_index = path.index;
-        anchor_opening.total_slots = path.count;
-        anchor_opening.slots_root = path.root;
-        anchor_opening.verify_against_commitment(
-            self.epoch,
-            id,
-            &path.commitment,
-            self.slot_id,
-        )?;
-        let commitments = vec![
-            ByteArray::new(*path.commitment),
-            ByteArray::new(aux0_com),
-            ByteArray::new(quot_com),
-        ];
-        let mut c = Contribution {
-            node: id,
-            output: AggregatedEncryptedVetKdShare {
-                u_sum_packed: enc_sh.u_packed,
-                v_sum_packed: enc_sh.v_packed,
-                share_count: 1,
-            },
-            commitments,
-            proof: ByteBuf::from(proof),
-            signature: ByteBuf::new(),
-            anchor_opening,
-            delta_z_packed: ByteBuf::from(delta_z_packed.to_vec()),
-        };
-        if *c.claim()?.output_digest != *expected {
-            return Err("VETKD_DISPUTE_OUTPUT_DIGEST_DRIFT".into());
         }
         c.signature = sign_threshold_vote(id, "VetKdShare", &self.message(&c)?, sk)?;
         Ok(c)

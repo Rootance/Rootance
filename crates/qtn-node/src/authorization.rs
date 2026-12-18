@@ -268,6 +268,21 @@ impl VerifiedHead {
         }
         Ok(receipt)
     }
+    pub(crate) fn lookup_optional(
+        &self,
+        proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
+        key: Hash,
+    ) -> Result<Option<DecodedStateEntry>, String> {
+        let proof = proofs.get(&key).ok_or("missing state proof")?;
+        if proof
+            .verify(&key, &Sha256Digest::from(self.state_root))?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        self.lookup(proofs, key).map(Some)
+    }
+
     pub(crate) fn lookup(
         &self,
         proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
@@ -289,6 +304,9 @@ impl VerifiedHead {
             }
             DecodedStateEntry::VetKdMaster(m) => {
                 qtn_core::state_delta::encode_vetkd_master_value(m)?
+            }
+            DecodedStateEntry::VetKdDirectory(d) => {
+                qtn_core::state_delta::encode_vetkd_directory_value(d)?
             }
             DecodedStateEntry::CommitteeEpoch(s) => encode_comm_value(s)?,
             DecodedStateEntry::L2Signer(r) => encode_signer_value(r)?,
@@ -460,7 +478,7 @@ impl VerifiedHead {
             return Err("missing committee".into());
         };
         let state = match &registered {
-            Some(r) => r.order_committee(&state)?,
+            Some(r) => r.order_committee_for_call(&state, &call)?,
             None => state,
         };
         let target = if let Some(t) = &e.self_test {

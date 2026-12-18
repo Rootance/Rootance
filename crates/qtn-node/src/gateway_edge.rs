@@ -756,6 +756,12 @@ fn decode_single_tx_for_routing(req: &SimpleHttpRequest) -> Option<(SignedPasske
         }
         let tx: SignedPasskeyTx = cbor2::from_slice(&req.body).ok()?;
         Some((tx, req.body.clone()))
+    } else if let Ok(tx) = serde_json::from_slice::<SignedPasskeyTx>(&req.body) {
+        let raw = cbor2::to_canonical_vec(&tx).ok()?;
+        if raw.len() > MAX_TX_CBOR_BYTES {
+            return None;
+        }
+        Some((tx, raw))
     } else {
         let v: serde_json::Value = serde_json::from_slice(&req.body).ok()?;
         let hex_str = v.get("tx_cbor_hex")?.as_str()?;
@@ -1831,7 +1837,8 @@ fn handle_gateway_connection(
                     .content_type
                     .split(';')
                     .next()
-                    .is_some_and(|ty| ty.trim().eq_ignore_ascii_case("application/cbor")) =>
+                    .is_some_and(|ty| ty.trim().eq_ignore_ascii_case("application/cbor"))
+                || decode_single_tx_for_routing(&req).is_some() =>
         {
             proxy_tx_primary_backup(stream, upstreams, rr_cursor, pool, routes, &req, timeout);
         }

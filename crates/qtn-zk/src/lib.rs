@@ -17,6 +17,7 @@
 //! - [`kem_delivery`] & [`delivery`]: FIPS 203 `ML-KEM-768` encrypted sub-share delivery & complaint replay.
 //! - [`reshare`], [`threshold`], & [`finality_air`].
 
+pub mod beacon_air;
 pub mod delivery;
 pub mod field_ext;
 pub mod finality_air;
@@ -30,6 +31,12 @@ pub mod stark_config;
 pub mod threshold;
 pub mod vetkd_air;
 
+pub use beacon_air::{
+    compute_beacon_shortness_commitment, prove_beacon_shortness_chunk,
+    verify_beacon_shortness_chunk, BeaconShortnessAir, BeaconShortnessStatement,
+    BEACON_AIR_ALPHA_BOUND, BEACON_AIR_CHUNK_ROUNDS, BEACON_AIR_COORDS, BEACON_AIR_NUM_MASKS,
+    BEACON_AIR_NUM_RLC,
+};
 pub use finality_air::{
     build_validator_merkle_tree, compute_finality_checkpoint_digest,
     compute_landmark_checkpoint_digest, compute_wots_validator_set_anchor, derive_wots_digits,

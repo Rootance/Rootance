@@ -2632,10 +2632,11 @@ fn run() -> Result<(), String> {
                     }
                     let body: serde_json::Value =
                         serde_json::from_slice(&response.body).map_err(|e| e.to_string())?;
-                    let (height, mpk) = if body.get("masterKeyId").is_some() {
+                    let (height, mpk, status_str) = if body.get("masterKeyId").is_some() {
                         let (h, rec, validated) = qtn_core::light_client::verify_vetkd_master_json(
                             &body, &chain, minimum, &pin, &key,
                         )?;
+                        let st = format!("{:?}", rec.status);
                         if let Some(file) = get_opt_checked(&args, "--record-out")? {
                             if file == out {
                                 return Err("--record-out and --out must be distinct".into());
@@ -2646,19 +2647,23 @@ fn run() -> Result<(), String> {
                             )
                             .map_err(|e| e.to_string())?;
                         }
-                        (h, validated)
+                        (h, validated, st)
                     } else {
                         if get_opt_checked(&args, "--record-out")?.is_some() {
                             return Err("legacy K0 has no registered master record".into());
                         }
-                        qtn_core::light_client::verify_vetkd_legacy_key_json(
+                        let (h, validated) = qtn_core::light_client::verify_vetkd_legacy_key_json(
                             &body, &chain, minimum, &pin, &key,
-                        )?
+                        )?;
+                        (h, validated, "Active".to_string())
                     };
                     let bytes = cbor2::to_canonical_vec(mpk.raw_mpk()).map_err(|e| e.to_string())?;
                     fs::write(&out, bytes).map_err(|e| e.to_string())?;
-                    println!("{}", json!({"masterKeyId": hex::encode(key),
-                        "chainId": chain, "height": height, "out": out}));
+                    println!(
+                        "{}",
+                        json!({"masterKeyId": hex::encode(key), "status": status_str,
+                        "chainId": chain, "height": height, "out": out})
+                    );
                 }
                 "keygen-tpk" => {
                     let out_tpk = get_opt(&args, "--out-tpk")

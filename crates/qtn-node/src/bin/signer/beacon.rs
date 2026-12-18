@@ -9,21 +9,74 @@
 
 use super::*;
 use qtn_core::beacon_pke::{
-    assemble_beacon_round_pks, beacon_batch_manifest, reconstruct_beacon_round_secret,
+    assemble_beacon_round_pks, beacon_batch_manifest_with_transcript,
+    compute_beacon_dealer_transcript_root, reconstruct_beacon_round_secret,
     verify_beacon_batch_record, BeaconBatchParams, BeaconPkBatchRecord,
-    BEACON_PKE_VEC_PACKED_BYTES,
+    BEACON_DEALER_CHUNK_ROUNDS, BEACON_DEALER_MASK_COUNT, BEACON_PKE_VEC_PACKED_BYTES,
 };
 use qtn_core::system_ops::SystemOp;
 use serde_bytes::ByteBuf;
 use serde_json::Value;
 use std::path::Path;
 
-/// Rounds per generated batch (`~64 min` at one round per minute).
+/// Maximum rounds per generated batch (`~64 min` at one round per minute).
 const BATCH_ROUNDS: u64 = 64;
 /// Deal the next batch once the active one covers this few rounds ahead.
 const LOW_WATER_ROUNDS: u64 = 16;
-/// Keep every worker frame (sealed shares for all members) well below `MAX_JOB`.
-const MAX_DEALING_FRAME_BYTES: u64 = 16 * 1024 * 1024;
+/// Keep every worker RPC frame (including `Reply::BeaconDealt` with `7` sacrificial mask shares
+/// and `BeaconShortnessAir` STARK chunk proofs) strictly below `worker_rpc::MAX_JOB` (`18 MiB`).
+const MAX_DEALING_FRAME_BYTES: u64 = 15 * 1024 * 1024;
+/// Conservative upper bound on one serialized `BeaconShortnessChunkProof` (`61.8 KB` masked
+/// constants + `~305 KB` 58-query STARK proof + framing margin).
+const MAX_CHUNK_PROOF_WIRE_BYTES: u64 = 420_000;
+
+fn estimated_max_beacon_dealt_frame_bytes(
+    member_count: usize,
+    threshold: u32,
+    count: u64,
+) -> u64 {
+    let n = member_count as u64;
+    let t = threshold.max(2) as u64;
+    let vec_bytes = BEACON_PKE_VEC_PACKED_BYTES as u64;
+    let pair_bytes = 2 * vec_bytes;
+    let masks = BEACON_DEALER_MASK_COUNT as u64;
+    let per_member_sealed = (count + masks) * pair_bytes + 1_280;
+    let all_sealed = n * per_member_sealed;
+    let pk_contribs = count * (vec_bytes + 16);
+    let num_chunks = count.div_ceil(BEACON_DEALER_CHUNK_ROUNDS as u64);
+    let proof_bytes = n * 48
+        + masks * (vec_bytes + 16)
+        + masks * (t - 1) * (pair_bytes + 16)
+        + num_chunks * MAX_CHUNK_PROOF_WIRE_BYTES;
+    all_sealed + pk_contribs + proof_bytes + 4_096
+}
+
+fn select_beacon_batch_rounds(member_count: usize, threshold: u32) -> u64 {
+    for count in (1..=BATCH_ROUNDS).rev() {
+        if estimated_max_beacon_dealt_frame_bytes(member_count, threshold, count)
+            <= MAX_DEALING_FRAME_BYTES
+        {
+            return count;
+        }
+    }
+    1
+}
+
+fn should_attempt_frozen_round_settle(
+    active: &Value,
+    next_round: u64,
+    next_round_frozen: bool,
+    next_round_seeds: u64,
+) -> Option<u64> {
+    let id = active["batch_id"].as_u64()?;
+    let start = active["start_round"].as_u64()?;
+    let end = active["end_round"].as_u64()?;
+    // `P2-1`: Do NOT gate frozen-round settlement on `vetkd_epoch == active["epoch"]`. If an epoch
+    // rotation lands while `next_round` has buffered seeds, L1 forbids switching batches until the
+    // frozen round settles, and surviving/outgoing holders still at `batch.manifest.epoch` can
+    // reveal and settle `next_round` cleanly without waiting for weak-beacon timeout.
+    (next_round_frozen && next_round_seeds > 0 && (start..end).contains(&next_round)).then_some(id)
+}
 
 #[derive(Default)]
 pub(super) struct Scheduler {
@@ -186,38 +239,31 @@ impl Scheduler {
         if self.record.is_none() {
             self.record = latest_record(dir);
         }
-        if let (Some(id), Some(start), Some(end)) = (
-            active_id,
-            active["start_round"].as_u64(),
-            active["end_round"].as_u64(),
+        if let Some(id) = should_attempt_frozen_round_settle(
+            active,
+            next_round,
+            v["next_round_frozen"] == true,
+            v["next_round_seeds"].as_u64().unwrap_or(0),
         ) {
-            let epoch_matches =
-                vetkd_epoch.is_none_or(|ep| active["epoch"].as_u64().is_none_or(|a_ep| a_ep == ep));
-            if epoch_matches
-                && v["next_round_frozen"] == true
-                && v["next_round_seeds"].as_u64().unwrap_or(0) > 0
-                && (start..end).contains(&next_round)
-            {
-                let mut root = [0; 32];
-                hex::decode_to_slice(
-                    v["frozen_seed_root"]
-                        .as_str()
-                        .ok_or("missing frozen root")?,
-                    &mut root,
-                )
-                .map_err(|_| "invalid frozen root")?;
-                if let Err(err) = self.settle(
-                    workers,
-                    submit_target,
-                    submit_path,
-                    dir,
-                    chain,
-                    id,
-                    next_round,
-                    root.into(),
-                ) {
-                    eprintln!("[driver] beacon round {next_round} settle attempt deferred: {err}");
-                }
+            let mut root = [0; 32];
+            hex::decode_to_slice(
+                v["frozen_seed_root"]
+                    .as_str()
+                    .ok_or("missing frozen root")?,
+                &mut root,
+            )
+            .map_err(|_| "invalid frozen root")?;
+            if let Err(err) = self.settle(
+                workers,
+                submit_target,
+                submit_path,
+                dir,
+                chain,
+                id,
+                next_round,
+                root.into(),
+            ) {
+                eprintln!("[driver] beacon round {next_round} settle attempt deferred: {err}");
             }
         }
         let pending = pending_record_eligible(self.record.as_ref(), active_id, next_round, vetkd_epoch);
@@ -302,8 +348,6 @@ impl Scheduler {
                 members.len()
             ));
         }
-        let per_round = members.len() as u64 * 2 * BEACON_PKE_VEC_PACKED_BYTES as u64
-            + BEACON_PKE_VEC_PACKED_BYTES as u64;
         // On cold start (`active_batch == None`, no seeds yet, round still open), start at
         // `next_round` directly so round 1 is covered immediately with 0 MP12 derivations.
         let start_round = next_batch_start_round(
@@ -316,7 +360,7 @@ impl Scheduler {
             batch_id: floor_batch_id.checked_add(1).ok_or("batch id overflow")?,
             epoch,
             start_round,
-            count: BATCH_ROUNDS.min(MAX_DEALING_FRAME_BYTES / per_round).max(1),
+            count: select_beacon_batch_rounds(members.len(), threshold),
             threshold,
             members: members.clone(),
         };
@@ -344,38 +388,90 @@ impl Scheduler {
                 to_member.entry(id).or_default().insert(dealer, share);
             }
         }
-        let requests: Vec<(u32, Job)> = members
-            .iter()
-            .map(|&id| {
-                let sealed = to_member.remove(&id).unwrap_or_default();
-                (
-                    id,
-                    Job::BeaconAccept {
-                        params: params.clone(),
-                        sealed,
-                        active_batch_id: active_id,
-                        dealer_outputs: dealer_outputs.clone(),
-                    },
-                )
-            })
-            .collect();
-        let accepted = exchange_each(workers, &requests, Instant::now() + Duration::from_secs(60))?;
-        if let Some(id) = accepted.failed.first() {
-            return Err(format!("worker {id} did not accept its beacon shares"));
-        }
-        let mut roots = BTreeMap::new();
-        for (id, reply) in accepted.replies {
-            let Reply::BeaconAccepted { share_root } = reply else {
+        let expected_transcript_root =
+            compute_beacon_dealer_transcript_root(chain, &params, &dealer_outputs)?;
+
+        // Stream dealer records one frame per dealer (`P1-7`), keeping every frame `< 4.5 MiB`
+        // (`< MAX_JOB = 18 MiB`) across `9-of-13`, `13-of-19`, `21-of-31`, and `43-of-64`.
+        let begin_job = Job::BeaconAcceptBegin {
+            params: params.clone(),
+            active_batch_id: active_id,
+        };
+        for (id, reply) in exchange(workers, &members, &begin_job)? {
+            let Reply::BeaconAcceptAck { accepted_dealers } = reply else {
                 return Err(refusal(id, reply));
             };
+            if accepted_dealers != 0 {
+                return Err(format!("worker {id} returned non-zero initial beacon ack"));
+            }
+        }
+        for (idx, &dealer) in params.members.iter().enumerate() {
+            let (ref dealer_pks, ref dealer_proof) = dealer_outputs[&dealer];
+            let mut requests = Vec::with_capacity(members.len());
+            for &id in &members {
+                let sealed_share = to_member
+                    .get_mut(&id)
+                    .and_then(|m| m.remove(&dealer))
+                    .ok_or_else(|| format!("missing dealer {dealer} share for worker {id}"))?;
+                requests.push((
+                    id,
+                    Job::BeaconAcceptDealer {
+                        batch_id: params.batch_id,
+                        dealer,
+                        sealed_share,
+                        pk_contributions: dealer_pks.clone(),
+                        dealer_proof: dealer_proof.clone(),
+                    },
+                ));
+            }
+            let acked =
+                exchange_each(workers, &requests, Instant::now() + Duration::from_secs(60))?;
+            if let Some(id) = acked.failed.first() {
+                return Err(format!(
+                    "worker {id} did not accept dealer {dealer}'s beacon share"
+                ));
+            }
+            for (id, reply) in acked.replies {
+                let Reply::BeaconAcceptAck { accepted_dealers } = reply else {
+                    return Err(refusal(id, reply));
+                };
+                if accepted_dealers != (idx + 1) as u32 {
+                    return Err(format!(
+                        "worker {id} beacon dealer stream desync at dealer {dealer}"
+                    ));
+                }
+            }
+        }
+        let finish_job = Job::BeaconAcceptFinish {
+            batch_id: params.batch_id,
+        };
+        let mut roots = BTreeMap::new();
+        for (id, reply) in exchange(workers, &members, &finish_job)? {
+            let Reply::BeaconAccepted {
+                share_root,
+                dealer_transcript_root,
+            } = reply
+            else {
+                return Err(refusal(id, reply));
+            };
+            if *dealer_transcript_root != expected_transcript_root {
+                return Err(format!(
+                    "worker {id} dealer transcript root mismatch against coordinator"
+                ));
+            }
             roots.insert(id, share_root);
         }
         let (pks, batch_pk_root, _) = assemble_beacon_round_pks(&params, &contributions)?;
         self.prune_verified_batch(dir, active_id);
-        let manifest = beacon_batch_manifest(&params, batch_pk_root, roots)?;
+        let manifest = beacon_batch_manifest_with_transcript(
+            &params,
+            batch_pk_root,
+            roots,
+            Some(expected_transcript_root),
+        )?;
         let sign = Job::BeaconSign {
             params: params.clone(),
-            contributions,
+            contributions: BTreeMap::new(),
             beacon_manifest: manifest.clone(),
         };
         let mut committee_signatures = BTreeMap::new();
@@ -536,6 +632,7 @@ mod tests {
                 threshold: 2,
                 batch_pk_root: ByteArray::new([0u8; 32]),
                 member_share_roots: BTreeMap::new(),
+                dealer_transcript_root: None,
             },
             committee_signatures: BTreeMap::new(),
             round_pks: Vec::new(),
@@ -543,5 +640,130 @@ mod tests {
         assert!(pending_record_eligible(Some(&rec), Some(1), 49, Some(1)));
         // Committee rotated from epoch 1 -> 2: stale epoch-1 batch must NOT block new keygen!
         assert!(!pending_record_eligible(Some(&rec), Some(1), 49, Some(2)));
+
+        // `P2-1`: A frozen round with buffered seeds in active epoch-1 batch MUST still attempt
+        // settlement even after the chain's vetKD committee rotates to epoch 2!
+        let active_json = serde_json::json!({
+            "batch_id": 1,
+            "epoch": 1,
+            "start_round": 1,
+            "end_round": 65
+        });
+        assert_eq!(
+            should_attempt_frozen_round_settle(&active_json, 12, true, 3),
+            Some(1)
+        );
+        assert_eq!(
+            should_attempt_frozen_round_settle(&active_json, 12, false, 3),
+            None
+        );
+        assert_eq!(
+            should_attempt_frozen_round_settle(&active_json, 12, true, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn large_committee_beacon_rpc_frames_fit_max_job_budget() {
+        use qtn_core::beacon_pke::{BeaconDealerProof, BeaconShortnessChunkProof};
+        use qtn_node::worker_rpc::{read_frame, write_frame, MAX_JOB};
+
+        let vec_bytes = BEACON_PKE_VEC_PACKED_BYTES;
+        let pair_bytes = 2 * vec_bytes;
+        for (n, t) in [(13usize, 9u32), (19, 13), (25, 17), (31, 21)] {
+            let count = select_beacon_batch_rounds(n, t);
+            assert!(count >= 32, "unexpectedly small batch count {count} for {t}-of-{n}");
+            let members: Vec<u32> = (1..=n as u32).collect();
+            let params = BeaconBatchParams {
+                batch_id: 7,
+                epoch: 3,
+                start_round: 100,
+                count,
+                threshold: t,
+                members: members.clone(),
+            };
+            let per_member_sealed_len =
+                (count as usize + BEACON_DEALER_MASK_COUNT) * pair_bytes + 1088 + 12 + 16;
+            let sealed: BTreeMap<u32, ByteBuf> = members
+                .iter()
+                .map(|&id| (id, ByteBuf::from(vec![0x42; per_member_sealed_len])))
+                .collect();
+            let pk_contributions: Vec<ByteBuf> = (0..count)
+                .map(|_| ByteBuf::from(vec![0x11; vec_bytes]))
+                .collect();
+            let num_chunks = (count as usize).div_ceil(BEACON_DEALER_CHUNK_ROUNDS);
+            let chunk_proofs: Vec<BeaconShortnessChunkProof> = (0..num_chunks)
+                .map(|_| BeaconShortnessChunkProof {
+                    const_commitment: ByteArray::new([0x33; 32]),
+                    chunk_masked_consts: (0..BEACON_DEALER_MASK_COUNT)
+                        .map(|_| ByteBuf::from(vec![0x22; pair_bytes]))
+                        .collect(),
+                    // Measured `BeaconShortnessAir` proof is ~304 KB; test with 320 KB.
+                    stark_proof: ByteBuf::from(vec![0x55; 320_000]),
+                })
+                .collect();
+            let dealer_proof = BeaconDealerProof {
+                member_share_hashes: members
+                    .iter()
+                    .map(|&id| (id, ByteArray::new([0x66; 32])))
+                    .collect(),
+                mask_pks: (0..BEACON_DEALER_MASK_COUNT)
+                    .map(|_| ByteBuf::from(vec![0x77; vec_bytes]))
+                    .collect(),
+                masked_higher_degrees: (0..BEACON_DEALER_MASK_COUNT * (t as usize - 1))
+                    .map(|_| ByteBuf::from(vec![0x88; pair_bytes]))
+                    .collect(),
+                chunk_proofs,
+            };
+
+            // 1. `Reply::BeaconDealt` must fit `MAX_JOB` (`18 MiB`).
+            let dealt = Reply::BeaconDealt {
+                pk_contributions: pk_contributions.clone(),
+                sealed: sealed.clone(),
+                dealer_proof: dealer_proof.clone(),
+            };
+            let mut buf = Vec::new();
+            write_frame(&mut buf, &dealt)
+                .unwrap_or_else(|e| panic!("BeaconDealt overflowed MAX_JOB for {t}-of-{n}: {e}"));
+            assert!(buf.len() - 4 <= MAX_JOB);
+            let mut cur = std::io::Cursor::new(&buf);
+            assert!(read_frame(&mut cur).unwrap().is_some());
+
+            // 2. `Job::BeaconAcceptDealer` (streamed per-dealer) must fit `MAX_JOB`.
+            let accept_dealer = Job::BeaconAcceptDealer {
+                batch_id: params.batch_id,
+                dealer: 1,
+                sealed_share: sealed[&1].clone(),
+                pk_contributions,
+                dealer_proof,
+            };
+            buf.clear();
+            write_frame(&mut buf, &accept_dealer).unwrap_or_else(|e| {
+                panic!("BeaconAcceptDealer overflowed MAX_JOB for {t}-of-{n}: {e}")
+            });
+            assert!(buf.len() - 4 <= MAX_JOB);
+
+            // 3. `Job::BeaconSign` must fit `MAX_JOB`.
+            let roots = members
+                .iter()
+                .map(|&id| (id, ByteArray::new([0x99; 32])))
+                .collect();
+            let manifest = beacon_batch_manifest_with_transcript(
+                &params,
+                [0xAA; 32],
+                roots,
+                Some([0xBB; 32]),
+            )
+            .unwrap();
+            let sign = Job::BeaconSign {
+                params,
+                contributions: BTreeMap::new(),
+                beacon_manifest: manifest,
+            };
+            buf.clear();
+            write_frame(&mut buf, &sign)
+                .unwrap_or_else(|e| panic!("BeaconSign overflowed MAX_JOB for {t}-of-{n}: {e}"));
+            assert!(buf.len() - 4 <= MAX_JOB);
+        }
     }
 }

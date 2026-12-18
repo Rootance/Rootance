@@ -309,11 +309,25 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 .ok_or("missing vault")?
                 .remove(&watermark);
         }
-        for (_, _, sid) in expired {
+        let expired_frames: Vec<ConsumedNonceFrame> = self
+            .journal_index
+            .derived
+            .values()
+            .filter(|f| {
+                expired
+                    .iter()
+                    .any(|&(e, _, sid)| f.epoch == e && f.primary_id == sid)
+            })
+            .copied()
+            .collect();
+        for ( _, _, sid) in expired {
             self.vault_meta
                 .as_mut()
                 .ok_or("missing vault")?
                 .remove(&Self::vetkd_binding_meta_key(sid));
+        }
+        for f in &expired_frames {
+            self.remove_dispute_blobs_for_frame(f).await?;
         }
         Ok(())
     }

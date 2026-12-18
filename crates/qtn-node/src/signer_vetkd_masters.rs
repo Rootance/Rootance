@@ -10,9 +10,8 @@
 use super::*;
 use commonware_runtime::{Blob, WriteOptions};
 use qtn_core::pq_vetkd::{
-    build_retained_vetkd_dispute_witness, replica_vetkd_share_from_header_without_b,
     replica_vetkd_share_from_vault_bytes, verify_vetkd_vault_bytes_and_anchor_commitment,
-    vetkd_epoch_header, PqVetKdMasterPublicKey, ReplicaVetKdShare, RetainedVetKdDisputeWitness,
+    vetkd_epoch_header, PqVetKdMasterPublicKey, ReplicaVetKdShare,
 };
 use slots::SlotKey;
 
@@ -25,7 +24,7 @@ const OBSERVED: u8 = 47;
 const SLOT_INDEX: u8 = 48;
 const DISPUTE_INPUT: u8 = 49;
 const DISPUTE_PROOF: u8 = 50;
-const DISPUTE_WITNESS: u8 = 51;
+const PRIOR_HEADER: u8 = 51;
 
 use qtn_core::pq_vetkd::protocol::{Contribution, ShareInput};
 use qtn_core::threshold::VetKdDecision;
@@ -46,24 +45,6 @@ pub(crate) struct DisputeInput {
     pub delta: ByteBuf,
     #[cbor(key = 6)]
     pub ciphertext: Option<qtn_core::pq_vetkd::PqVetKdCiphertext>,
-}
-
-/// Self-contained `0`-STARK dispute bundle archived at epoch handover (`Opt-1`), preserving zero
-/// `r_trap_share` master trapdoors and zero unconsumed slots across `kem_dk` rotation.
-#[derive(Cbor)]
-struct ArchivedDisputeWitness {
-    #[cbor(key = 1)]
-    decision: VetKdDecision,
-    #[cbor(key = 2)]
-    input: ShareInput,
-    #[cbor(key = 3)]
-    versions: BTreeMap<(u32, u32), u64>,
-    #[cbor(key = 4)]
-    delta: ByteBuf,
-    #[cbor(key = 5)]
-    ciphertext: Option<qtn_core::pq_vetkd::PqVetKdCiphertext>,
-    #[cbor(key = 6)]
-    witness: RetainedVetKdDisputeWitness,
 }
 
 const SLOT_INDEX_MAGIC: &[u8; 4] = b"VSI1";
@@ -330,7 +311,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         Ok(self.scoped_store()?.keys().any(|k| {
             matches!(
                 k.as_ref()[0],
-                HEADER | SLOT | SLOT_INDEX | BINDING | RETIRED | OBSERVED
+                HEADER | PRIOR_HEADER | SLOT | SLOT_INDEX | BINDING | RETIRED | OBSERVED
             )
         }) || self
             .scoped_runtime_store()?
@@ -493,7 +474,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .keys()
             .filter(|k| {
                 let raw: &[u8] = k.as_ref();
-                matches!(raw[0], HEADER | SLOT | SLOT_INDEX | OBSERVED)
+                matches!(raw[0], HEADER | PRIOR_HEADER | SLOT | SLOT_INDEX | OBSERVED)
                     && u64::from_be_bytes(raw[1..9].try_into().unwrap()) != cur_epoch
             })
             .cloned()
@@ -537,13 +518,20 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             }
         }
         if let Ok(blobs) = self.storage_ctx.scan(&self.slot_blob_partition).await {
+            let blob_set: BTreeSet<Vec<u8>> = blobs.iter().cloned().collect();
             for name in blobs {
-                if name.len() == 49
-                    && matches!(name[0], DISPUTE_INPUT | DISPUTE_PROOF | DISPUTE_WITNESS)
-                {
+                if name.len() == 49 && matches!(name[0], DISPUTE_INPUT | DISPUTE_PROOF) {
                     let mut key: [u8; 49] = name.as_slice().try_into().unwrap();
                     key[0] = BINDING;
-                    if !self.scoped_cache.bindings.contains_key(&SlotKey::new(key)) {
+                    let blob_epoch = u64::from_be_bytes(name[1..9].try_into().unwrap());
+                    let mut proof_name = key;
+                    proof_name[0] = DISPUTE_PROOF;
+                    let superseded_input = name[0] == DISPUTE_INPUT
+                        && blob_epoch < cur_epoch
+                        && blob_set.contains(proof_name.as_slice());
+                    if !self.scoped_cache.bindings.contains_key(&SlotKey::new(key))
+                        || superseded_input
+                    {
                         self.storage_ctx
                             .remove(&self.slot_blob_partition, Some(&name))
                             .await
@@ -579,7 +567,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .keys()
             .filter(|k| {
                 let raw: &[u8] = k.as_ref();
-                matches!(raw[0], HEADER | SLOT | SLOT_INDEX | OBSERVED)
+                matches!(raw[0], HEADER | PRIOR_HEADER | SLOT | SLOT_INDEX | OBSERVED)
                     && u64::from_be_bytes(raw[1..9].try_into().unwrap()) == epoch
             })
             .cloned()
@@ -841,9 +829,59 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         Ok(())
     }
 
+    /// Restores full public `v_off_packed` slot openings from chunked `SLOT` blobs into
+    /// `rep.public_anchor.pool_v_off_packed` so `vetkd_epoch_header` can recompute slot leaf
+    /// hashes after intra-epoch slot replenishment (`P1-6` / `P2-3`).
+    pub(crate) async fn restore_imported_public_slots(
+        &self,
+        epoch: u64,
+        master: &[u8; 32],
+        rep: &mut ReplicaVetKdShare,
+    ) -> Result<(), String> {
+        self.check_not_poisoned()?;
+        self.check_master_live(master)?;
+        if epoch != self.data.epoch || rep.epoch != epoch || rep.node_id != self.data.node_id {
+            return Err("wrong imported master epoch for slot restoration".into());
+        }
+        let mut loaded = BTreeMap::new();
+        for (&id, com) in &rep.public_anchor.perturb_commitments {
+            if !self.has_scoped_slot(epoch, id, master) {
+                continue;
+            }
+            let key = address(SLOT, epoch, id, master);
+            let raw = if let Some(loc) = self
+                .scoped_cache
+                .slot_index
+                .get(&(epoch, *master))
+                .and_then(|m| m.get(&id))
+                .copied()
+            {
+                let sealed = self.read_slot_from_chunk_blob(epoch, master, loc).await?;
+                self.data.open_material(&key, com.as_ref(), &sealed)?
+            } else {
+                let record = self
+                    .scoped_store()?
+                    .get(&key)
+                    .ok_or("missing imported slot")?;
+                self.data.open_material(&key, com.as_ref(), record)?
+            };
+            let v_off = ReplicaVetKdShare::verify_vault_slot_and_extract_public_v_off(
+                epoch,
+                self.data.node_id,
+                &rep.public_anchor,
+                id,
+                &raw,
+            )?;
+            loaded.insert(id, v_off);
+        }
+        rep.public_anchor
+            .restore_public_slots(|id, _| loaded.remove(&id))
+    }
+
     /// Appends newly replenished intra-epoch perturbation slots (`new_slots > current_slots`) in
-    /// 64-slot `VSK1` chunk blobs (`O(Δ_slots)` I/O and RAM) and updates `HEADER` + `SLOT_INDEX`
-    /// atomically without rewriting existing slot chunks (`[P1-3]`).
+    /// 64-slot `VSK1` chunk blobs (`O(Δ_slots)` I/O and RAM), archives `PRIOR_HEADER` for
+    /// pre-replenishment in-flight orders (`[P1-5]`), verifies every retained and newly appended
+    /// slot opening (`[P1-6]`), and updates `HEADER` + `SLOT_INDEX` atomically.
     pub async fn append_imported_master_slots(
         &mut self,
         master: &[u8; 32],
@@ -851,6 +889,11 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         new_anchor: &[u8; 32],
         updated_share: &ReplicaVetKdShare,
     ) -> Result<(), String> {
+        use qtn_core::pq_vetkd::{
+            POLY_MP12_PACKED_BYTES, VETKD_K_MP12, VETKD_RESHARE_SELFTEST_SLOT_ID,
+        };
+        let expected_voff_bytes = VETKD_K_MP12 * POLY_MP12_PACKED_BYTES;
+
         self.check_not_poisoned()?;
         self.check_master_live(master)?;
         let epoch = self.data.epoch;
@@ -865,10 +908,157 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 .public_anchor
                 .anchor_commitment(epoch, updated_share.node_id)?
                 != *new_anchor
-            || self.scoped_store()?.get(&header_key).is_none()
         {
             return Err("INVALID_VETKD_MASTER_SLOT_REPLENISHMENT".into());
         }
+
+        let (old_anchor, old_raw) = {
+            let store = self.scoped_store()?;
+            let Some(old_rec) = store.get(&header_key) else {
+                return Err("INVALID_VETKD_MASTER_SLOT_REPLENISHMENT".into());
+            };
+            let old_anchor_slice = old_rec.get(..32).ok_or("truncated vetKD header")?;
+            let old_anchor_arr: [u8; 32] = old_anchor_slice.try_into().unwrap();
+            let raw = self
+                .data
+                .open_material(&header_key, &old_anchor_arr, &old_rec[32..])?;
+            (old_anchor_arr, raw)
+        };
+        let existing_share = replica_vetkd_share_from_vault_bytes(
+            self.data.node_id,
+            epoch,
+            &updated_share.mpk,
+            &old_raw,
+            self.data.pairwise_prf_book(),
+        )?;
+        if existing_share
+            .public_anchor
+            .anchor_commitment(epoch, existing_share.node_id)?
+            != old_anchor
+        {
+            return Err("mismatched existing imported anchor".into());
+        }
+        if existing_share.public_anchor.yr_packed != updated_share.public_anchor.yr_packed
+            || existing_share.public_anchor.zr_packed != updated_share.public_anchor.zr_packed
+            || existing_share.public_anchor.epoch_pad_commitment
+                != updated_share.public_anchor.epoch_pad_commitment
+        {
+            return Err("VETKD_REPLENISHMENT_TRAPDOOR_ANCHOR_DRIFT".into());
+        }
+
+        let old_cap = existing_share
+            .public_anchor
+            .perturb_commitments
+            .keys()
+            .copied()
+            .filter(|&s| s != VETKD_RESHARE_SELFTEST_SLOT_ID)
+            .max()
+            .map_or(0, |m| m + 1);
+        let new_cap = updated_share
+            .public_anchor
+            .perturb_commitments
+            .keys()
+            .copied()
+            .filter(|&s| s != VETKD_RESHARE_SELFTEST_SLOT_ID)
+            .max()
+            .map_or(0, |m| m + 1);
+        if new_cap <= old_cap {
+            return Err("NO_NEW_VETKD_SLOTS_TO_APPEND".into());
+        }
+
+        let mut index_map = self
+            .scoped_cache
+            .slot_index
+            .get(&(epoch, *master))
+            .cloned()
+            .unwrap_or_default();
+
+        // 1. Verify every existing slot (`< old_cap` or selftest) in `updated_share.public_anchor`
+        //    matches `existing_share` and opens cleanly from stored chunk / slot records (`P1-6`).
+        for (&slot, new_com) in &updated_share.public_anchor.perturb_commitments {
+            if slot < old_cap || slot == VETKD_RESHARE_SELFTEST_SLOT_ID {
+                let Some(old_com) = existing_share.public_anchor.perturb_commitments.get(&slot)
+                else {
+                    return Err("UNEXPECTED_HISTORICAL_VETKD_SLOT_IN_REPLENISHMENT".into());
+                };
+                if old_com != new_com {
+                    return Err("HISTORICAL_VETKD_SLOT_COMMITMENT_CHANGED".into());
+                }
+                let Some(new_voff) = updated_share.public_anchor.pool_v_off_packed.get(&slot)
+                else {
+                    return Err("MISSING_VETKD_SLOT_PUBLIC_VOFF".into());
+                };
+                if new_voff.len() != expected_voff_bytes {
+                    return Err("UNRESTORED_VETKD_SLOT_PUBLIC_VOFF".into());
+                }
+                if let Some(&loc) = index_map.get(&slot) {
+                    let key = address(SLOT, epoch, slot, master);
+                    let sealed = self.read_slot_from_chunk_blob(epoch, master, loc).await?;
+                    let raw = self.data.open_material(&key, old_com.as_ref(), &sealed)?;
+                    let stored_voff = ReplicaVetKdShare::verify_vault_slot_and_extract_public_v_off(
+                        epoch,
+                        self.data.node_id,
+                        &existing_share.public_anchor,
+                        slot,
+                        &raw,
+                    )?;
+                    if stored_voff.as_slice() != new_voff.as_slice() {
+                        return Err("HISTORICAL_VETKD_SLOT_VOFF_MISMATCH".into());
+                    }
+                } else {
+                    let key = address(SLOT, epoch, slot, master);
+                    let Some(record) = self.scoped_store()?.get(&key) else {
+                        return Err("MISSING_STORED_VETKD_SLOT_FOR_ANCHOR".into());
+                    };
+                    let raw = self.data.open_material(&key, old_com.as_ref(), record)?;
+                    let stored_voff = ReplicaVetKdShare::verify_vault_slot_and_extract_public_v_off(
+                        epoch,
+                        self.data.node_id,
+                        &existing_share.public_anchor,
+                        slot,
+                        &raw,
+                    )?;
+                    if stored_voff.as_slice() != new_voff.as_slice() {
+                        return Err("HISTORICAL_VETKD_SLOT_VOFF_MISMATCH".into());
+                    }
+                }
+            } else if slot >= new_cap {
+                return Err("INCOMPLETE_VETKD_SLOT_REPLENISHMENT_DELTA".into());
+            }
+        }
+        for &slot in index_map.keys() {
+            if !updated_share
+                .public_anchor
+                .perturb_commitments
+                .contains_key(&slot)
+            {
+                return Err("LIVE_STORED_VETKD_SLOT_DROPPED_DURING_REPLENISHMENT".into());
+            }
+        }
+
+        // 2. Enforce that EVERY new slot in `old_cap..new_cap` is contiguous, previously unused,
+        //    and carries a complete verified private opening + public `v_off_packed` (`P1-6`).
+        for slot in old_cap..new_cap {
+            if index_map.contains_key(&slot)
+                || self
+                    .scoped_cache
+                    .retained_by_slot
+                    .contains_key(&(epoch, *master, slot))
+                || !updated_share.perturbation_pool.contains_key(&slot)
+                || !updated_share
+                    .public_anchor
+                    .perturb_commitments
+                    .contains_key(&slot)
+                || !updated_share
+                    .public_anchor
+                    .pool_v_off_packed
+                    .get(&slot)
+                    .is_some_and(|v| v.len() == expected_voff_bytes)
+            {
+                return Err("INCOMPLETE_VETKD_SLOT_REPLENISHMENT_DELTA".into());
+            }
+        }
+
         let header = vetkd_epoch_header(updated_share)?;
         if verify_vetkd_vault_bytes_and_anchor_commitment(epoch, updated_share.node_id, &header)?
             != *new_anchor
@@ -880,12 +1070,14 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         check_value_size(header_val.len())?;
         drop(header);
 
-        let mut index_map = self
-            .scoped_cache
-            .slot_index
-            .get(&(epoch, *master))
-            .cloned()
-            .unwrap_or_default();
+        let prior_key = address(PRIOR_HEADER, epoch, old_cap, master);
+        let mut prior_val = old_anchor.to_vec();
+        prior_val.extend(
+            self.data
+                .seal_material(&prior_key, &old_anchor, &old_raw)?,
+        );
+        check_value_size(prior_val.len())?;
+
         let next_chunk_base = index_map
             .values()
             .map(|l| l.chunk_id)
@@ -893,17 +1085,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .map_or(0, |c| c.saturating_add(1));
         let mut chunk_id = next_chunk_base;
         let mut buf = Vec::new();
-        let mut added_slots = Vec::new();
-        for (&slot, commitment) in &updated_share.public_anchor.perturb_commitments {
-            if index_map.contains_key(&slot)
-                || self
-                    .scoped_cache
-                    .retained_by_slot
-                    .contains_key(&(epoch, *master, slot))
-                || !updated_share.perturbation_pool.contains_key(&slot)
-            {
-                continue;
-            }
+        let mut added_slots = Vec::with_capacity((new_cap - old_cap) as usize);
+        for slot in old_cap..new_cap {
+            let commitment = &updated_share.public_anchor.perturb_commitments[&slot];
             let opening = updated_share.encode_vault_slot(slot)?;
             let sealed = self.data.seal_material(
                 &address(SLOT, epoch, slot, master),
@@ -930,9 +1114,6 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 chunk_id = chunk_id.checked_add(1).ok_or("slot chunk overflow")?;
             }
         }
-        if added_slots.is_empty() {
-            return Err("NO_NEW_VETKD_SLOTS_TO_APPEND".into());
-        }
         if !buf.is_empty() {
             self.write_slot_chunk_blob(epoch, chunk_id, master, buf)
                 .await?;
@@ -940,6 +1121,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         let encoded_index = encode_slot_index(&index_map)?;
         let index_key = address(SLOT_INDEX, epoch, 0, master);
         let store = self.vetkd_slots.as_mut().ok_or("missing vetKD slots")?;
+        store.put(prior_key, prior_val);
         store.put(index_key, encoded_index);
         store.put(header_key, header_val);
         self.sync_scoped().await?;
@@ -957,10 +1139,11 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         Ok(())
     }
 
-    pub(super) fn load_imported_master(
+    pub(super) fn load_imported_master_for_anchor(
         &mut self,
         epoch: u64,
         mpk: &PqVetKdMasterPublicKey,
+        expected_anchor: Option<&[u8; 32]>,
     ) -> Result<Arc<ReplicaVetKdShare>, String> {
         let master = mpk.master_key_id()?;
         self.check_master_live(&master)?;
@@ -969,7 +1152,12 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
         let key = address(HEADER, epoch, 0, &master);
         let dk_hash = kem_dk_hash(&self.data);
-        if self.scoped_store()?.get(&key).is_some() {
+        let header_matches_expected = self
+            .scoped_store()?
+            .get(&key)
+            .and_then(|rec| rec.get(..32))
+            .is_some_and(|anc| expected_anchor.is_none_or(|exp| anc == exp));
+        if header_matches_expected {
             if let Some(entry) = self.scoped_cache.loaded_masters.get_mut(&(epoch, master)) {
                 if entry.kem_dk_hash == dk_hash
                     && entry.mpk_digest == *mpk.mpk_digest
@@ -981,6 +1169,69 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                     return Ok(Arc::clone(&entry.share));
                 }
             }
+        }
+        if let Some(exp_anchor) = expected_anchor.filter(|_| !header_matches_expected) {
+            let store = self.scoped_store()?;
+            let mut matched_prior: Option<SlotKey> = None;
+            for k in store.keys() {
+                let raw_k: &[u8] = k.as_ref();
+                if raw_k[0] == PRIOR_HEADER
+                    && u64::from_be_bytes(raw_k[1..9].try_into().unwrap()) == epoch
+                    && raw_k[17..] == master
+                    && store
+                        .get(k)
+                        .and_then(|rec| rec.get(..32))
+                        .is_some_and(|anc| anc == exp_anchor)
+                {
+                    matched_prior = Some(k.clone());
+                    break;
+                }
+            }
+            let prior_key = matched_prior.ok_or("UNKNOWN_PRIOR_MASTER_ANCHOR")?;
+            let record = store.get(&prior_key).ok_or("UNKNOWN_PRIOR_MASTER_ANCHOR")?;
+            let anchor = record.get(..32).ok_or("truncated vetKD prior header")?;
+            let raw = self.data.open_material(&prior_key, anchor, &record[32..])?;
+            let share = replica_vetkd_share_from_vault_bytes(
+                self.data.node_id,
+                epoch,
+                mpk,
+                &raw,
+                self.data.pairwise_prf_book(),
+            )?;
+            if share
+                .public_anchor
+                .anchor_commitment(epoch, share.node_id)?
+                != anchor
+            {
+                return Err("mismatched imported prior anchor".into());
+            }
+            {
+                let mut rt = share
+                    .runtime_slots
+                    .lock()
+                    .map_err(|_| "poisoned slot cache")?;
+                for &slot in share.public_anchor.perturb_commitments.keys() {
+                    if self.has_scoped_slot(epoch, slot, &master) {
+                        rt.detached_slots.insert(slot);
+                    }
+                }
+                for (_, frame) in self
+                    .journal_index
+                    .derived
+                    .range((master, 0)..=(master, u64::MAX))
+                {
+                    if frame.epoch != epoch {
+                        continue;
+                    }
+                    let slot = u64::from(frame.bitmap);
+                    rt.reserved_slots.insert(slot, frame.primary_id);
+                    if let Some(b) = self.frame_binding(frame)? {
+                        rt.consumed_slots
+                            .insert(slot, (frame.primary_id, *b.delta_z_digest));
+                    }
+                }
+            }
+            return Ok(Arc::new(share));
         }
         let store = self.scoped_store()?;
         let record = store.get(&key).ok_or("UNKNOWN_MASTER")?;
@@ -1204,7 +1455,10 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         for k in store.keys() {
             let raw: &[u8] = k.as_ref();
             if raw[17..] != *master
-                || !matches!(raw[0], HEADER | SLOT | SLOT_INDEX | BINDING | OBSERVED)
+                || !matches!(
+                    raw[0],
+                    HEADER | PRIOR_HEADER | SLOT | SLOT_INDEX | BINDING | OBSERVED
+                )
             {
                 continue;
             }
@@ -1438,7 +1692,11 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             });
         }
 
-        self.preserve_dispute_proofs().await?;
+        let next_mpks: BTreeMap<[u8; 32], &PqVetKdMasterPublicKey> = next_masters
+            .iter()
+            .map(|&(master, _, share)| (master, &share.mpk))
+            .collect();
+        let preserved_frames = self.preserve_dispute_proofs(&next_mpks).await?;
 
         // 3. Atomically publish all new-epoch SLOT_INDEX + HEADER entries into `vetkd_slots`.
         {
@@ -1467,11 +1725,13 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             }
         }
 
-        // 5. Swap live epoch in memory, update caches, and erase prior-epoch secret headers/slots
-        //    while STRICTLY preserving `retention_key`-sealed prior-epoch `BINDING` records!
+        // 5. Swap live epoch in memory, update caches, unlink superseded `DISPUTE_INPUT` blobs
+        //    ONLY AFTER `vault_meta` committed `new_epoch`, and erase prior-epoch secret headers/slots
+        //    while STRICTLY preserving `retention_key`-sealed prior-epoch `BINDING` + public `DISPUTE_PROOF`!
         self.cached_vetkd_share = None;
         self.data = next;
         self.poisoned = false;
+        self.unlink_dispute_inputs(&preserved_frames).await?;
 
         let new_dk_hash = kem_dk_hash(&self.data);
         self.scoped_cache.clear_epoch_caches();
@@ -1506,7 +1766,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             let store = self.scoped_store()?;
             for k in store.keys() {
                 let raw: &[u8] = k.as_ref();
-                if !matches!(raw[0], HEADER | SLOT | SLOT_INDEX | OBSERVED) {
+                if !matches!(raw[0], HEADER | PRIOR_HEADER | SLOT | SLOT_INDEX | OBSERVED) {
                     continue;
                 }
                 let epoch = u64::from_be_bytes(raw[1..9].try_into().unwrap());
@@ -1604,6 +1864,14 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         f: &ConsumedNonceFrame,
     ) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
         let key = Self::dispute_key(tag, f);
+        let exists = match self.storage_ctx.scan(&self.slot_blob_partition).await {
+            Ok(names) => names.iter().any(|n| n.as_slice() == key.as_ref()),
+            Err(commonware_runtime::Error::PartitionMissing(_)) => false,
+            Err(e) => return Err(e.to_string()),
+        };
+        if !exists {
+            return Err("VETKD_DISPUTE_MATERIAL_REQUIRED".into());
+        }
         let (blob, len) = self
             .storage_ctx
             .open(&self.slot_blob_partition, key.as_ref())
@@ -1664,9 +1932,10 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             let r: DisputeInput = cbor2::from_slice(&raw).map_err(|e| e.to_string())?;
             return Ok((r.input, r.delta));
         }
-        let raw = self.read_dispute_blob(DISPUTE_WITNESS, &f).await?;
-        let w: ArchivedDisputeWitness = cbor2::from_slice(&raw).map_err(|e| e.to_string())?;
-        Ok((w.input, w.delta))
+        let raw = self.read_dispute_blob(DISPUTE_PROOF, &f).await?;
+        let (input, proof): (ShareInput, Contribution) =
+            cbor2::from_slice(&raw).map_err(|e| e.to_string())?;
+        Ok((input, proof.delta_z_packed))
     }
 
     pub(crate) async fn archived_dispute(
@@ -1675,82 +1944,79 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         input: &ShareInput,
         mpk: &PqVetKdMasterPublicKey,
     ) -> Result<Contribution, String> {
-        if let Ok(raw) = self.read_dispute_blob(DISPUTE_PROOF, f).await {
-            let (digest, proof): (ByteArray<32>, Contribution) =
-                cbor2::from_slice(&raw).map_err(|e| e.to_string())?;
-            if digest != input.digest()? {
-                return Err("VETKD_DISPUTE_INPUT_MISMATCH".into());
-            }
-            return Ok(proof);
+        if mpk.master_key_id()? != f.key_id {
+            return Err("VETKD_DISPUTE_INPUT_MISMATCH".into());
         }
-        let raw = self.read_dispute_blob(DISPUTE_WITNESS, f).await?;
-        let archived: ArchivedDisputeWitness =
+        let raw = self.read_dispute_blob(DISPUTE_PROOF, f).await?;
+        let (saved_input, proof): (ShareInput, Contribution) =
             cbor2::from_slice(&raw).map_err(|e| e.to_string())?;
-        if &archived.input != input
-            || crate::signer_worker::derivation_frame(&archived.decision)? != *f
-            || archived.witness.mpk_digest != mpk.mpk_digest
-        {
+        if &saved_input != input {
             return Err("VETKD_DISPUTE_INPUT_MISMATCH".into());
         }
-        let binding = self.frame_binding(f)?.ok_or("missing delivery binding")?;
-        let key = crate::mldsa_scheme::MlDsa65PrivateKey::from_seed_bytes(*self.data.auth_sk_seed);
-        let session = qtn_core::pq_vetkd::protocol::Session {
-            chain: &archived.decision.attempt.order.chain_id,
-            epoch: archived.decision.attempt.exec_epoch,
-            sid: archived.decision.session_id,
-            use_index: archived.decision.use_index,
-            slot_id: archived.decision.slot_id,
-            decision: f.binding_digest,
-            request: *archived.decision.attempt.order.request_digest,
-            signers: &archived.decision.signers,
-            master: mpk,
-            scope: &archived.input.scope,
-            identity: &archived.input.identity,
-            ct: archived.ciphertext.as_ref(),
-            tpk: &archived.input.tpk,
-            versions: &archived.versions,
-        };
-        if &session.share_input()? != input {
-            return Err("VETKD_DISPUTE_INPUT_MISMATCH".into());
-        }
-        let proof = session.prove_retained_dispute(
-            &archived.witness,
-            &archived.delta,
-            key.raw_sk_bytes(),
-            (
-                binding.path.as_ref().ok_or("missing delivery path")?,
-                &binding.output_digest,
-            ),
-        )?;
-        let bytes = cbor2::to_canonical_vec(&(input.digest()?, proof.clone()))
-            .map_err(|e| e.to_string())?;
-        self.write_dispute_blob(DISPUTE_PROOF, f, &bytes).await?;
         Ok(proof)
     }
 
-    /// Archive `0`-STARK self-contained dispute witnesses (`< 0.2 ms` per binding) for
-    /// challengeable private-`tpk` deliveries before erasing epoch secrets (`Opt-1`).
-    /// Public deterministic `tpk` bindings (verified on-chain at delivery) need zero archival, and
-    /// already-archived bindings are skipped idempotently across crash retries.
-    async fn preserve_dispute_proofs(&mut self) -> Result<(), String> {
-        let frames: Vec<_> = self
-            .scoped_cache
-            .bindings
-            .iter()
-            .filter(|(_, b)| b.epoch == self.data.epoch && !b.public_tpk_verified)
-            .map(|(key, b)| {
-                let sid = u64::from_be_bytes(key.as_ref()[9..17].try_into().unwrap());
-                self.journal_index
-                    .derived
-                    .get(&(b.master, sid))
-                    .copied()
-                    .ok_or("missing WAL reservation")
-            })
-            .collect::<Result<_, _>>()?;
-        for f in frames {
-            if self.read_dispute_blob(DISPUTE_WITNESS, &f).await.is_ok()
-                || self.read_dispute_blob(DISPUTE_PROOF, &f).await.is_ok()
+    /// Generate and archive public `Contribution` STARK proofs (`DISPUTE_PROOF`) for all
+    /// challengeable private-`tpk` deliveries in the outgoing epoch before erasing epoch secrets.
+    ///
+    /// Preserves strict cross-epoch forward secrecy: ZERO secret shares, ZERO epoch pads, and ZERO
+    /// slot perturbations survive `kem_dk` rotation under `retention_key`. Public deterministic
+    /// `tpk` bindings (verified on-chain at delivery) need zero archival, and `DISPUTE_INPUT` is
+    /// retained until AFTER `vault_meta.sync()` commits the new epoch (`P2-5`).
+    pub(crate) async fn preserve_dispute_proofs(
+        &mut self,
+        mpks: &BTreeMap<[u8; 32], &PqVetKdMasterPublicKey>,
+    ) -> Result<Vec<ConsumedNonceFrame>, String> {
+        let frames: Vec<ConsumedNonceFrame> = if self.imported_mode() {
+            self.scoped_cache
+                .bindings
+                .iter()
+                .filter(|(_, b)| b.epoch == self.data.epoch && !b.public_tpk_verified)
+                .map(|(key, b)| {
+                    let sid = u64::from_be_bytes(key.as_ref()[9..17].try_into().unwrap());
+                    self.journal_index
+                        .derived
+                        .get(&(b.master, sid))
+                        .copied()
+                        .ok_or_else(|| "missing WAL reservation".to_string())
+                })
+                .collect::<Result<_, _>>()?
+        } else if self.data.key_slot == ThresholdKeySlot::VetKd
+            && self.data.vetkd_mp12_payload.is_some()
+        {
+            let meta = self.vault_meta.as_ref().ok_or("missing vault")?;
+            let mut out = Vec::new();
+            for k in meta
+                .keys()
+                .filter(|k| k.prefix() == VETKD_DERIVED_BINDING_PREFIX)
             {
+                let b: VetKdDerivedBinding =
+                    cbor2::from_slice(meta.get(k).ok_or("missing binding")?)
+                        .map_err(|e| format!("invalid vetKD binding: {e}"))?;
+                if b.epoch == self.data.epoch && !b.public_tpk_verified {
+                    let frame = self
+                        .journal_index
+                        .derived
+                        .values()
+                        .find(|f| {
+                            f.epoch == b.epoch
+                                && f.primary_id == b.session_id
+                                && f.binding_digest == *b.decision
+                        })
+                        .copied()
+                        .ok_or_else(|| "missing WAL reservation".to_string())?;
+                    out.push(frame);
+                }
+            }
+            out
+        } else {
+            return Ok(Vec::new());
+        };
+
+        let mut preserved = Vec::with_capacity(frames.len());
+        for f in frames {
+            if self.read_dispute_blob(DISPUTE_PROOF, &f).await.is_ok() {
+                preserved.push(f);
                 continue;
             }
             let raw = self.read_dispute_blob(DISPUTE_INPUT, &f).await?;
@@ -1758,70 +2024,61 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             if crate::signer_worker::derivation_frame(&r.decision)? != f {
                 return Err("VETKD_DISPUTE_INPUT_MISMATCH".into());
             }
-            let hdr_key = address(HEADER, f.epoch, 0, &f.key_id);
-            let record = self
-                .scoped_store()?
-                .get(&hdr_key)
-                .ok_or("UNKNOWN_MASTER")?
-                .to_vec();
-            let anchor = record.get(..32).ok_or("truncated vetKD header")?;
-            let hdr_raw = self.data.open_material(&hdr_key, anchor, &record[32..])?;
-            let rep = replica_vetkd_share_from_header_without_b(
-                self.data.node_id,
-                f.epoch,
-                r.decision.signers.len(),
-                *r.mpk_digest,
-                &hdr_raw,
-                self.data.pairwise_prf_book(),
-            )?;
-            {
-                let mut rt = rep
-                    .runtime_slots
-                    .lock()
-                    .map_err(|_| "poisoned slot cache")?;
-                let slot = u64::from(f.bitmap);
-                if self.has_scoped_slot(f.epoch, slot, &f.key_id) {
-                    rt.detached_slots.insert(slot);
-                }
-                rt.reserved_slots.insert(slot, f.primary_id);
-                if let Some(b) = self.frame_binding(&f)? {
-                    rt.consumed_slots
-                        .insert(slot, (f.primary_id, *b.delta_z_digest));
-                }
+            let base_mpk = *mpks.get(&f.key_id).ok_or("UNKNOWN_MASTER")?;
+            if base_mpk.master_key_id()? != f.key_id || base_mpk.mpk_digest != r.mpk_digest {
+                return Err("VETKD_DISPUTE_INPUT_MISMATCH".into());
             }
-            self.open_reserved_slot(&rep, &f).await?;
-            let witness = build_retained_vetkd_dispute_witness(
-                &rep,
-                &r.decision.signers,
-                r.decision.session_id,
-                r.decision.slot_id,
-                &r.input.scope,
-                &r.input.identity,
-                r.ciphertext.as_ref(),
-                &r.input.tpk,
-                &r.delta,
-            )?;
-            let archived = ArchivedDisputeWitness {
-                decision: r.decision,
-                input: r.input,
-                versions: r.versions,
-                delta: r.delta,
-                ciphertext: r.ciphertext,
-                witness,
-            };
-            let bytes = cbor2::to_canonical_vec(&archived).map_err(|e| e.to_string())?;
-            self.write_dispute_blob(DISPUTE_WITNESS, &f, &bytes).await?;
-            let in_key = Self::dispute_key(DISPUTE_INPUT, &f);
-            let _ = self
+            let mut epoch_mpk = base_mpk.clone();
+            epoch_mpk.threshold = r.decision.signers.len();
+            epoch_mpk.num_parties = epoch_mpk.num_parties.max(epoch_mpk.threshold);
+            let proof = self
+                .prove_current_bound_delivery(
+                    &r.decision,
+                    &r.input,
+                    &epoch_mpk,
+                    &r.versions,
+                    &r.delta,
+                    r.ciphertext.as_ref(),
+                )
+                .await?;
+            let bytes =
+                cbor2::to_canonical_vec(&(&r.input, &proof)).map_err(|e| e.to_string())?;
+            self.write_dispute_blob(DISPUTE_PROOF, &f, &bytes).await?;
+            preserved.push(f);
+        }
+        Ok(preserved)
+    }
+
+    pub(crate) async fn unlink_dispute_inputs(
+        &self,
+        frames: &[ConsumedNonceFrame],
+    ) -> Result<(), String> {
+        for f in frames {
+            let in_key = Self::dispute_key(DISPUTE_INPUT, f);
+            match self
                 .storage_ctx
                 .remove(&self.slot_blob_partition, Some(in_key.as_ref()))
-                .await;
+                .await
+            {
+                Ok(())
+                | Err(commonware_runtime::Error::BlobMissing(_, _))
+                | Err(commonware_runtime::Error::PartitionMissing(_)) => {}
+                Err(e) => return Err(e.to_string()),
+            }
         }
         Ok(())
     }
 
+    pub(super) async fn remove_dispute_blobs_for_frame(
+        &self,
+        f: &ConsumedNonceFrame,
+    ) -> Result<(), String> {
+        let binding = address(BINDING, f.epoch, f.primary_id, &f.key_id);
+        self.remove_dispute_blobs(&binding).await
+    }
+
     async fn remove_dispute_blobs(&self, binding: &SlotKey) -> Result<(), String> {
-        for tag in [DISPUTE_INPUT, DISPUTE_PROOF, DISPUTE_WITNESS] {
+        for tag in [DISPUTE_INPUT, DISPUTE_PROOF] {
             let mut key: [u8; 49] = binding.as_ref().try_into().unwrap();
             key[0] = tag;
             match self
@@ -1829,7 +2086,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 .remove(&self.slot_blob_partition, Some(&key))
                 .await
             {
-                Ok(()) | Err(commonware_runtime::Error::BlobMissing(_, _)) => {}
+                Ok(())
+                | Err(commonware_runtime::Error::BlobMissing(_, _))
+                | Err(commonware_runtime::Error::PartitionMissing(_)) => {}
                 Err(e) => return Err(e.to_string()),
             }
         }
@@ -2833,6 +3092,7 @@ mod tests {
         let rho = [88u8; 32];
         let mut e1_reps = Vec::new();
         let mut e2_reps = Vec::new();
+        let mut e2_k1_all = None;
         let mut original = None;
         for i in 0..3 {
             let (mpk, shares_e1) = run_pq_vetkd_dkg_with_rho(
@@ -2856,6 +3116,9 @@ mod tests {
             )
             .unwrap();
             assert_eq!(mpk.master_key_id().unwrap(), mpk2.master_key_id().unwrap());
+            if i == 1 {
+                e2_k1_all = Some(shares_e2.clone());
+            }
             e1_reps.push((mpk.master_key_id().unwrap(), shares_e1[&1].clone()));
             e2_reps.push((mpk2.master_key_id().unwrap(), shares_e2.remove(&1).unwrap()));
             if i == 0 {
@@ -3087,12 +3350,12 @@ mod tests {
             assert!(!v.has_scoped_slot(1, 0, &k0));
             assert!(v.has_scoped_slot(2, 0, &k0));
 
-            // `Opt-1` verification: 0 STARKs were computed at handover (`DISPUTE_PROOF` absent,
-            // compact `DISPUTE_WITNESS` present, `DISPUTE_INPUT` unlinked, public-tpk skipped)!
-            assert!(v.read_dispute_blob(DISPUTE_WITNESS, &e1_frame).await.is_ok());
-            assert!(v.read_dispute_blob(DISPUTE_PROOF, &e1_frame).await.is_err());
+            // Strict cross-epoch forward secrecy: only the public `DISPUTE_PROOF` survives
+            // `kem_dk` rotation (`DISPUTE_INPUT` unlinked post-commit, public-tpk skipped)!
+            assert!(v.read_dispute_blob(DISPUTE_PROOF, &e1_frame).await.is_ok());
             assert!(v.read_dispute_blob(DISPUTE_INPUT, &e1_frame).await.is_err());
-            assert!(v.read_dispute_blob(DISPUTE_WITNESS, &pub_frame).await.is_err());
+            assert!(v.read_dispute_blob(DISPUTE_PROOF, &pub_frame).await.is_err());
+            assert!(v.read_dispute_blob(DISPUTE_INPUT, &pub_frame).await.is_err());
             assert_eq!(
                 v.load_retained_dispute_request(&d).await.unwrap(),
                 (input.clone(), ByteBuf::from(delta.to_vec()))
@@ -3126,6 +3389,14 @@ mod tests {
             .unwrap();
             assert_eq!(v.data.epoch, 2);
             assert_eq!(v.frame_binding(&e1_frame).unwrap(), Some(e1_binding));
+            assert!(
+                v.read_dispute_blob(DISPUTE_PROOF, &e1_frame).await.is_ok(),
+                "public DISPUTE_PROOF must be archived during handover before old secrets are erased"
+            );
+            assert!(
+                v.read_dispute_blob(DISPUTE_INPUT, &e1_frame).await.is_err(),
+                "DISPUTE_INPUT must be unlinked after epoch cutover commits"
+            );
             contributions[0] = v
                 .prove_disputed_derivation_post_delivery(
                     &d,
@@ -3137,41 +3408,82 @@ mod tests {
                 .await
                 .unwrap();
             assert!(!contributions[0].proof.is_empty());
-            assert!(
-                v.read_dispute_blob(DISPUTE_PROOF, &e1_frame).await.is_ok(),
-                "lazy post-delivery dispute STARK proof must be cached on first challenge"
-            );
 
-            // `[P1-3]` verification: online intra-epoch slot replenishment (`4 -> 8` slots) on `k1`!
-            let mut replenished_k1 = (*v.load_cached_vetkd_share(2, &e2_reps[1].1.mpk).unwrap()).clone();
-            let (_, extra_shares) = run_pq_vetkd_dkg_with_rho(
-                2,
-                3,
-                &[1, 2, 3, 4, 5],
-                8,
-                &books_e2,
-                rho,
+            // `[P1-5]` & `[P1-6]` verification: online intra-epoch slot replenishment (`4 -> 8` slots)
+            // on the SAME `k1` trapdoor, rejecting incomplete slot deltas, preserving `PRIOR_HEADER`
+            // for pre-replenishment in-flight sessions, and extracting cleanly on newly appended slot 7!
+            let old_k1_anchor = e2_reps[1]
+                .1
+                .public_anchor
+                .anchor_commitment(2, 1)
+                .unwrap();
+            let mut e2_k1_committee = e2_k1_all.take().unwrap();
+            qtn_core::pq_vetkd::replenish_vetkd_perturbation_pool_dev(
+                &mut e2_k1_committee,
+                4,
                 &mut rng,
             )
             .unwrap();
-            let extra_rep1 = &extra_shares[&1];
+            let mut replenished_k1 = (*v.load_cached_vetkd_share(2, &e2_reps[1].1.mpk).unwrap()).clone();
+            v.restore_imported_public_slots(2, &k1, &mut replenished_k1)
+                .await
+                .unwrap();
             for sid in 4..8u64 {
-                replenished_k1
-                    .perturbation_pool
-                    .insert(sid, extra_rep1.perturbation_pool[&sid].clone());
+                let sl = e2_k1_committee[&1].perturbation_pool[&sid].clone();
                 replenished_k1
                     .public_anchor
                     .perturb_commitments
-                    .insert(sid, extra_rep1.public_anchor.perturb_commitments[&sid]);
+                    .insert(sid, e2_k1_committee[&1].public_anchor.perturb_commitments[&sid]);
+                replenished_k1
+                    .public_anchor
+                    .pool_v_off_packed
+                    .insert(sid, e2_k1_committee[&1].public_anchor.pool_v_off_packed[&sid].clone());
+                replenished_k1.perturbation_pool.insert(sid, sl);
             }
             let new_k1_anchor = replenished_k1
                 .public_anchor
                 .anchor_commitment(2, 1)
                 .unwrap();
+            // `[P1-6]` negative test: omitting a private slot opening for an anchored new slot MUST fail!
+            let mut missing_slot_k1 = replenished_k1.clone();
+            missing_slot_k1.perturbation_pool.remove(&5);
+            assert_eq!(
+                v.append_imported_master_slots(&k1, &rho, &new_k1_anchor, &missing_slot_k1)
+                    .await
+                    .unwrap_err(),
+                "INCOMPLETE_VETKD_SLOT_REPLENISHMENT_DELTA"
+            );
+
             v.append_imported_master_slots(&k1, &rho, &new_k1_anchor, &replenished_k1)
                 .await
                 .unwrap();
             assert!(v.has_scoped_slot(2, 7, &k1));
+
+            // `[P1-5]`: Pre-replenishment in-flight order bound to `old_k1_anchor` at `slot_id = 1`
+            // still loads `PRIOR_HEADER` and opens its 4-slot Merkle anchor cleanly!
+            let prior_k1 = v
+                .load_cached_vetkd_share_for_anchor(2, &e2_reps[1].1.mpk, Some(&old_k1_anchor))
+                .unwrap();
+            let f_inflight = ConsumedNonceFrame {
+                kind: NonceTombstoneKind::VetKdSession,
+                key_slot: ThresholdKeySlot::VetKd,
+                epoch: 2,
+                primary_id: 76,
+                sub_slot: 2,
+                bitmap: 1,
+                key_id: k1,
+                request_digest: [0x86; 32],
+                binding_digest: [0x87; 32],
+            };
+            v.record_authorized(f_inflight).await.unwrap();
+            v.open_reserved_slot(&prior_k1, &f_inflight).await.unwrap();
+            prior_k1
+                .open_anchor_slot(1)
+                .unwrap()
+                .verify_against_commitment(2, 1, &old_k1_anchor, 1)
+                .unwrap();
+
+            // `[P1-6]`: Real threshold derivation & client decryption on replenished `slot_id = 7` of `k1`!
             let loaded_repl_k1 = v.load_cached_vetkd_share(2, &e2_reps[1].1.mpk).unwrap();
             let f_repl = ConsumedNonceFrame {
                 kind: NonceTombstoneKind::VetKdSession,
@@ -3186,6 +3498,88 @@ mod tests {
             };
             v.record_authorized(f_repl).await.unwrap();
             v.open_reserved_slot(&loaded_repl_k1, &f_repl).await.unwrap();
+            let (tpk_repl, tsk_repl) = generate_transport_keypair(&mut rng);
+            let ct_repl = qtn_core::pq_vetkd::vetkd_ibe_encrypt(
+                &e2_reps[1].1.mpk,
+                "chain:handover|repl",
+                "slot7",
+                b"replenished-k1-slot7-secret",
+                &mut rng,
+            );
+            let repl_signers = [1u32, 2, 3];
+            let (delta_repl, _) = run_quorum_distributed_sample_g(
+                &e2_k1_committee,
+                &repl_signers,
+                77,
+                7,
+                "chain:handover|repl",
+                "slot7",
+                &mut rng,
+            )
+            .unwrap();
+            let repl_versions: BTreeMap<(u32, u32), u64> = [(1, 2), (1, 3), (2, 3)]
+                .into_iter()
+                .map(|p| (p, 1u64))
+                .collect();
+            let repl_session = Session {
+                chain: "handover",
+                epoch: 2,
+                sid: 77,
+                use_index: 1,
+                slot_id: 7,
+                decision: [0x89; 32],
+                request: [0x88; 32],
+                signers: &repl_signers,
+                master: &e2_reps[1].1.mpk,
+                scope: "chain:handover|repl",
+                identity: "slot7",
+                ct: Some(&ct_repl),
+                tpk: &tpk_repl,
+                versions: &repl_versions,
+            };
+            let mut repl_keys = BTreeMap::new();
+            let mut repl_anchors = BTreeMap::new();
+            let mut repl_contribs = Vec::new();
+            for &nid in &repl_signers {
+                let sk_n = if nid == 1 {
+                    crate::mldsa_scheme::MlDsa65PrivateKey::from_seed_bytes(*v.data.auth_sk_seed)
+                } else {
+                    crate::mldsa_scheme::MlDsa65PrivateKey::from_seed_bytes([nid as u8; 32])
+                };
+                repl_keys.insert(nid, *sk_n.raw_pk_bytes());
+                let rep_ref: &ReplicaVetKdShare = if nid == 1 {
+                    &loaded_repl_k1
+                } else {
+                    &e2_k1_committee[&nid]
+                };
+                repl_anchors.insert(
+                    nid,
+                    ByteArray::new(
+                        e2_k1_committee[&nid]
+                            .public_anchor
+                            .anchor_commitment(2, nid)
+                            .unwrap(),
+                    ),
+                );
+                repl_contribs.push(
+                    repl_session
+                        .contribute(rep_ref, &delta_repl, sk_n.raw_sk_bytes())
+                        .unwrap(),
+                );
+            }
+            let repl_agg = repl_session
+                .aggregate(&repl_contribs, &repl_keys, &repl_anchors)
+                .unwrap();
+            assert_eq!(
+                qtn_core::pq_vetkd::client_decrypt_with_vetkd_share(
+                    &e2_reps[1].1.mpk,
+                    &tsk_repl,
+                    &ct_repl,
+                    &repl_agg,
+                )
+                .unwrap(),
+                b"replenished-k1-slot7-secret"
+            );
             eprintln!("vault_handover,3,4,1,{handover_ns},{}", contributions[0].proof.len());
             assert_eq!(
                 session.aggregate(&contributions, &keys, &anchors).unwrap(),
@@ -3226,7 +3620,7 @@ mod tests {
                     key_slot: ThresholdKeySlot::VetKd,
                     epoch: 2,
                     primary_id: 10 + i as u64,
-                    sub_slot: 2,
+                    sub_slot: if i == 1 { 4 } else { 2 },
                     bitmap: 0,
                     key_id: *kid,
                     request_digest: [0x60 + i as u8; 32],
