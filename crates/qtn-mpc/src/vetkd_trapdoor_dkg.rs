@@ -2051,7 +2051,7 @@ fn participant_dkg<C: TrapdoorMpcChannel>(
     let mpk = VetKdIbeMasterPublicKeyV3 {
         version: 3,
         rho_a: ByteArray::new(rho_a),
-        b_packed: ByteBuf::from(b_packed),
+        b_packed: std::sync::Arc::new(ByteBuf::from(b_packed)),
         mpk_digest: ByteArray::new(mpk_digest),
         threshold,
         num_parties: n,

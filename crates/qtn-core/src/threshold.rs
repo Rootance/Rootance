@@ -2775,7 +2775,7 @@ mod tests {
         let master = crate::pq_vetkd::PqVetKdMasterPublicKey {
             version: 3,
             rho_a: Id::new([11; 32]),
-            b_packed: ByteBuf::new(),
+            b_packed: std::sync::Arc::new(ByteBuf::new()),
             mpk_digest: Id::new([0; 32]),
             threshold: 9,
             num_parties: 13,

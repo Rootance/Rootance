@@ -1,7 +1,14 @@
 //! Same-roster multi-master vault. The existing FixedBytes<49> keys fit a
 //! full K, epoch and slot/session, so an ordinal allocator and its crash
 //! consistency boundary are unnecessary. Legacy slot tag 42 is disjoint.
+//!
+//! Static encrypted `SLOT` ciphertexts (`~80.8 KiB` each) are stored on disk in
+//! chunked Commonware `Storage` blobs (`64` slots per chunk) and indexed by a
+//! compact `SLOT_INDEX` (`20 B/slot`) inside `vetkd_slots` Metadata, keeping
+//! `Metadata` RAM and sync amplification orders of magnitude smaller while
+//! preserving atomic ping-pong publication and `storage::faulty` crash safety.
 use super::*;
+use commonware_runtime::{Blob, WriteOptions};
 use qtn_core::pq_vetkd::{
     replica_vetkd_share_from_vault_bytes, split_vetkd_provisioning,
     try_replica_vetkd_share_to_vault_bytes, PqVetKdMasterPublicKey, ReplicaVetKdShare,
@@ -14,6 +21,194 @@ const HEADER: u8 = 44;
 const BINDING: u8 = 45;
 const RETIRED: u8 = 46;
 const OBSERVED: u8 = 47;
+const SLOT_INDEX: u8 = 48;
+
+const SLOT_INDEX_MAGIC: &[u8; 4] = b"VSI1";
+const SLOT_CHUNK_MAGIC: &[u8; 4] = b"VSK1";
+const SLOTS_PER_CHUNK: usize = 64;
+const MAX_CACHED_IMPORTED_MASTERS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SlotBlobLoc {
+    chunk_id: u32,
+    offset: u32,
+    len: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BindingMeta {
+    retain_through: u64,
+    epoch: u64,
+    slot_id: u64,
+    master: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ObservationMeta {
+    seen: u64,
+    epoch: u64,
+    used: u64,
+    master: [u8; 32],
+}
+
+struct CachedImportedMaster {
+    kem_dk_hash: [u8; 32],
+    mpk_digest: [u8; 32],
+    share: Arc<ReplicaVetKdShare>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+pub(super) struct ScopedMasterRuntime {
+    slot_index: BTreeMap<(u64, [u8; 32]), BTreeMap<u64, SlotBlobLoc>>,
+    bindings: BTreeMap<SlotKey, BindingMeta>,
+    /// Min-ordered expiry index `(retain_through, key)` for `O(1)` fast-path / `O(expired)` cleanup.
+    binding_expiry: BTreeSet<(u64, SlotKey)>,
+    observations: BTreeMap<SlotKey, ObservationMeta>,
+    /// Min-ordered expiry index `(seen + ATTEMPT_TTL, key)` for `O(1)` fast-path / `O(expired)` cleanup.
+    observation_expiry: BTreeSet<(u64, SlotKey)>,
+    verified_anchors: BTreeMap<(u64, [u8; 32]), ([u8; 32], [u8; 32])>,
+    loaded_masters: BTreeMap<(u64, [u8; 32]), CachedImportedMaster>,
+    lru_tick: u64,
+}
+
+impl ScopedMasterRuntime {
+    pub(super) fn clear_epoch_caches(&mut self) {
+        self.verified_anchors.clear();
+        self.loaded_masters.clear();
+    }
+
+    pub(super) fn note_reserved_slot(&self, epoch: u64, master: &[u8; 32], slot: u64, session: u64) {
+        if let Some(entry) = self.loaded_masters.get(&(epoch, *master)) {
+            if let Ok(mut rt) = entry.share.runtime_slots.lock() {
+                rt.reserved_slots.insert(slot, session);
+            }
+        }
+    }
+
+    fn insert_binding(&mut self, key: SlotKey, meta: BindingMeta) {
+        if let Some(prev) = self.bindings.insert(key.clone(), meta) {
+            self.binding_expiry.remove(&(prev.retain_through, key.clone()));
+        }
+        self.binding_expiry.insert((meta.retain_through, key));
+    }
+
+    fn remove_binding(&mut self, key: &SlotKey) {
+        if let Some(prev) = self.bindings.remove(key) {
+            self.binding_expiry.remove(&(prev.retain_through, key.clone()));
+        }
+    }
+
+    fn insert_observation(&mut self, key: SlotKey, meta: ObservationMeta) {
+        let exp = meta.seen.saturating_add(qtn_core::threshold::ATTEMPT_TTL);
+        if let Some(prev) = self.observations.insert(key.clone(), meta) {
+            let prev_exp = prev.seen.saturating_add(qtn_core::threshold::ATTEMPT_TTL);
+            self.observation_expiry.remove(&(prev_exp, key.clone()));
+        }
+        self.observation_expiry.insert((exp, key));
+    }
+
+    fn remove_observation(&mut self, key: &SlotKey) {
+        if let Some(prev) = self.observations.remove(key) {
+            let prev_exp = prev.seen.saturating_add(qtn_core::threshold::ATTEMPT_TTL);
+            self.observation_expiry.remove(&(prev_exp, key.clone()));
+        }
+    }
+
+    fn retain_bindings_by_master(&mut self, keep_master: impl Fn(&[u8; 32]) -> bool) {
+        let drop_keys: Vec<SlotKey> = self
+            .bindings
+            .iter()
+            .filter(|(_, m)| !keep_master(&m.master))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in drop_keys {
+            self.remove_binding(&k);
+        }
+    }
+
+    fn retain_observations(&mut self, keep: impl Fn(&ObservationMeta) -> bool) {
+        let drop_keys: Vec<SlotKey> = self
+            .observations
+            .iter()
+            .filter(|(_, o)| !keep(o))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in drop_keys {
+            self.remove_observation(&k);
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.lru_tick = self.lru_tick.wrapping_add(1);
+        self.lru_tick
+    }
+}
+
+fn parse_slot_chunk_blob_name(name: &[u8]) -> Option<(u64, u32, [u8; 32])> {
+    if name.len() != 48 || &name[..4] != SLOT_CHUNK_MAGIC {
+        return None;
+    }
+    let epoch = u64::from_be_bytes(name[4..12].try_into().ok()?);
+    let chunk_id = u32::from_be_bytes(name[12..16].try_into().ok()?);
+    let master: [u8; 32] = name[16..48].try_into().ok()?;
+    Some((epoch, chunk_id, master))
+}
+
+fn kem_dk_hash(data: &SignerVaultData) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"QTN-VETKD-VAULT-KEM-HASH-V1|");
+    h.update(data.node_id.to_be_bytes());
+    h.update(data.epoch.to_be_bytes());
+    h.update(data.kem_dk.as_slice());
+    h.finalize().into()
+}
+
+fn slot_chunk_blob_name(epoch: u64, chunk_id: u32, master: &[u8; 32]) -> [u8; 48] {
+    let mut name = [0u8; 48];
+    name[..4].copy_from_slice(SLOT_CHUNK_MAGIC);
+    name[4..12].copy_from_slice(&epoch.to_be_bytes());
+    name[12..16].copy_from_slice(&chunk_id.to_be_bytes());
+    name[16..].copy_from_slice(master);
+    name
+}
+
+fn encode_slot_index(slots: &BTreeMap<u64, SlotBlobLoc>) -> Result<Vec<u8>, String> {
+    let count = u32::try_from(slots.len()).map_err(|_| "VETKD_SLOT_INDEX_TOO_LARGE".to_string())?;
+    let mut out = Vec::with_capacity(8 + slots.len() * 20);
+    out.extend_from_slice(SLOT_INDEX_MAGIC);
+    out.extend_from_slice(&count.to_be_bytes());
+    for (&slot_id, loc) in slots {
+        out.extend_from_slice(&slot_id.to_be_bytes());
+        out.extend_from_slice(&loc.chunk_id.to_be_bytes());
+        out.extend_from_slice(&loc.offset.to_be_bytes());
+        out.extend_from_slice(&loc.len.to_be_bytes());
+    }
+    check_value_size(out.len())?;
+    Ok(out)
+}
+
+fn decode_slot_index(raw: &[u8]) -> Result<BTreeMap<u64, SlotBlobLoc>, String> {
+    if raw.len() < 8 || &raw[..4] != SLOT_INDEX_MAGIC {
+        return Err("invalid vetKD slot index header".into());
+    }
+    let count = u32::from_be_bytes(raw[4..8].try_into().unwrap()) as usize;
+    if raw.len() != 8 + count * 20 {
+        return Err("invalid vetKD slot index length".into());
+    }
+    let mut out = BTreeMap::new();
+    for i in 0..count {
+        let base = 8 + i * 20;
+        let slot_id = u64::from_be_bytes(raw[base..base + 8].try_into().unwrap());
+        let chunk_id = u32::from_be_bytes(raw[base + 8..base + 12].try_into().unwrap());
+        let offset = u32::from_be_bytes(raw[base + 12..base + 16].try_into().unwrap());
+        let len = u32::from_be_bytes(raw[base + 16..base + 20].try_into().unwrap());
+        if len == 0 || out.insert(slot_id, SlotBlobLoc { chunk_id, offset, len }).is_some() {
+            return Err("invalid or duplicate vetKD slot index entry".into());
+        }
+    }
+    Ok(out)
+}
 
 // The same 49-byte storage address, in a distinct material-key namespace.
 // Only retention records survive erasure of the old transport key. Never
@@ -51,8 +246,265 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .ok_or_else(|| "missing vetKD slot partition".into())
     }
 
-    pub(super) fn has_scoped_masters(&self) -> Result<bool, String> {
-        Ok(self.scoped_store()?.keys().any(|k| k.as_ref()[0] == HEADER))
+    fn scoped_runtime_store(&self) -> Result<&Metadata<E, SlotKey, Vec<u8>>, String> {
+        self.check_not_poisoned()?;
+        self.scoped_runtime_meta
+            .as_ref()
+            .ok_or_else(|| "missing vetKD scoped runtime partition".into())
+    }
+
+    fn get_runtime_record(&self, key: &SlotKey) -> Result<Option<&Vec<u8>>, String> {
+        if let Some(v) = self.scoped_runtime_store()?.get(key) {
+            return Ok(Some(v));
+        }
+        Ok(self.scoped_store()?.get(key))
+    }
+
+    pub(crate) fn has_scoped_masters(&self) -> Result<bool, String> {
+        Ok(self.scoped_store()?.keys().any(|k| {
+            matches!(
+                k.as_ref()[0],
+                HEADER | SLOT | SLOT_INDEX | BINDING | RETIRED | OBSERVED
+            )
+        }) || self
+            .scoped_runtime_store()?
+            .keys()
+            .any(|k| matches!(k.as_ref()[0], BINDING | OBSERVED)))
+    }
+
+    pub(crate) fn has_scoped_slot(&self, epoch: u64, slot_id: u64, master: &[u8; 32]) -> bool {
+        self.scoped_cache
+            .slot_index
+            .get(&(epoch, *master))
+            .is_some_and(|m| m.contains_key(&slot_id))
+            || self
+                .vetkd_slots
+                .as_ref()
+                .is_some_and(|s| s.get(&address(SLOT, epoch, slot_id, master)).is_some())
+    }
+
+    /// Populates in-memory scoped slot index, expiry min-indices, and current-epoch
+    /// verified anchors once on vault open/create (`O(live metadata)`).
+    pub(super) fn hydrate_scoped_cache(&mut self) -> Result<(), String> {
+        self.scoped_cache = ScopedMasterRuntime::default();
+        if self.data.key_slot != ThresholdKeySlot::VetKd {
+            return Ok(());
+        }
+        let dk_hash = kem_dk_hash(&self.data);
+        let cur_epoch = self.data.epoch;
+        let mut all_keys: Vec<SlotKey> = self.scoped_store()?.keys().cloned().collect();
+        for k in self.scoped_runtime_store()?.keys() {
+            if !all_keys.contains(k) {
+                all_keys.push(k.clone());
+            }
+        }
+        for key in all_keys {
+            let raw_k: &[u8] = key.as_ref();
+            let tag = raw_k[0];
+            let epoch = u64::from_be_bytes(raw_k[1..9].try_into().unwrap());
+            let id = u64::from_be_bytes(raw_k[9..17].try_into().unwrap());
+            let master: [u8; 32] = raw_k[17..].try_into().unwrap();
+            match tag {
+                SLOT_INDEX => {
+                    if let Some(record) = self.scoped_store()?.get(&key) {
+                        let map = decode_slot_index(record)?;
+                        if !map.is_empty() {
+                            self.scoped_cache.slot_index.insert((epoch, master), map);
+                        }
+                    }
+                }
+                BINDING => {
+                    let b = self.binding_at(&key)?;
+                    self.scoped_cache.insert_binding(
+                        key,
+                        BindingMeta {
+                            retain_through: b.retain_through,
+                            epoch: b.epoch,
+                            slot_id: b.slot_id,
+                            master,
+                        },
+                    );
+                }
+                OBSERVED => {
+                    let record = self
+                        .get_runtime_record(&key)?
+                        .ok_or("missing slot observation")?;
+                    let bytes = self.data.open_material(&retention_key(&key), &[], record)?;
+                    let seen = u64::from_be_bytes(
+                        bytes
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| "invalid scoped slot observation")?,
+                    );
+                    self.scoped_cache.insert_observation(
+                        key,
+                        ObservationMeta {
+                            seen,
+                            epoch,
+                            used: id,
+                            master,
+                        },
+                    );
+                }
+                HEADER if epoch == cur_epoch => {
+                    if let Some(record) = self.scoped_store()?.get(&key) {
+                        if let Some(anchor) = record.get(..32) {
+                            if self.data.open_material(&key, anchor, &record[32..]).is_ok() {
+                                self.scoped_cache.verified_anchors.insert(
+                                    (epoch, master),
+                                    (dk_hash, anchor.try_into().unwrap()),
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Crash-recovery self-healer executed once on vault open/create (`imported_mode()` only):
+    /// 1. Completes or rolls back any interrupted `rotate_scoped_masters_batch` by removing
+    ///    stale (`epoch != self.data.epoch`) `HEADER | SLOT | SLOT_INDEX | OBSERVED` records
+    ///    while STRICTLY preserving `retention_key`-sealed prior-epoch `BINDING` dispute records.
+    /// 2. Scans `self.slot_blob_partition` and unlinks any orphaned `VSK1` chunk blobs not
+    ///    referenced by a live `slot_index` entry (recovering from crashes during import,
+    ///    expiry, retirement, or rotation).
+    pub(super) async fn reconcile_scoped_storage_on_open(&mut self) -> Result<(), String> {
+        if !self.imported_mode() {
+            return Ok(());
+        }
+        let cur_epoch = self.data.epoch;
+        let stale_static_keys: Vec<SlotKey> = self
+            .scoped_store()?
+            .keys()
+            .filter(|k| {
+                let raw: &[u8] = k.as_ref();
+                matches!(raw[0], HEADER | SLOT | SLOT_INDEX | OBSERVED)
+                    && u64::from_be_bytes(raw[1..9].try_into().unwrap()) != cur_epoch
+            })
+            .cloned()
+            .collect();
+        if !stale_static_keys.is_empty() {
+            let store = self.vetkd_slots.as_mut().ok_or("missing vetKD slots")?;
+            for k in &stale_static_keys {
+                store.remove(k);
+            }
+            self.sync_scoped().await?;
+        }
+        let stale_runtime_obs: Vec<SlotKey> = self
+            .scoped_runtime_store()?
+            .keys()
+            .filter(|k| {
+                let raw: &[u8] = k.as_ref();
+                raw[0] == OBSERVED && u64::from_be_bytes(raw[1..9].try_into().unwrap()) != cur_epoch
+            })
+            .cloned()
+            .collect();
+        if !stale_runtime_obs.is_empty() {
+            let rt = self
+                .scoped_runtime_meta
+                .as_mut()
+                .ok_or("missing vetKD scoped runtime partition")?;
+            for k in &stale_runtime_obs {
+                rt.remove(k);
+            }
+            self.sync_scoped_runtime().await?;
+        }
+        self.scoped_cache
+            .slot_index
+            .retain(|&(epoch, _), _| epoch == cur_epoch);
+        self.scoped_cache
+            .retain_observations(|o| o.epoch == cur_epoch);
+
+        let mut live_chunks = BTreeSet::<(u64, u32, [u8; 32])>::new();
+        for (&(epoch, master), slots) in &self.scoped_cache.slot_index {
+            for loc in slots.values() {
+                live_chunks.insert((epoch, loc.chunk_id, master));
+            }
+        }
+        if let Ok(blobs) = self.storage_ctx.scan(&self.slot_blob_partition).await {
+            for name in blobs {
+                if let Some((epoch, chunk_id, master)) = parse_slot_chunk_blob_name(&name) {
+                    if !live_chunks.contains(&(epoch, chunk_id, master)) {
+                        self.remove_slot_chunk_blob(epoch, chunk_id, &master).await;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Erases scoped epoch-bound trapdoor material (`HEADER | SLOT | SLOT_INDEX | OBSERVED` +
+    /// chunk blobs) for `epoch` while strictly preserving `BINDING` dispute records.
+    /// Safe to call during epoch cutover while `self.poisoned` is set (`install_rotation`).
+    pub(super) async fn erase_scoped_epoch(&mut self, epoch: u64) -> Result<(), String> {
+        let was_poisoned = self.poisoned;
+        let mut chunks = BTreeSet::<([u8; 32], u32)>::new();
+        for (&(ep, master), slots) in &self.scoped_cache.slot_index {
+            if ep == epoch {
+                for loc in slots.values() {
+                    chunks.insert((master, loc.chunk_id));
+                }
+            }
+        }
+        let static_keys: Vec<SlotKey> = self
+            .vetkd_slots
+            .as_ref()
+            .ok_or("missing vetKD slots")?
+            .keys()
+            .filter(|k| {
+                let raw: &[u8] = k.as_ref();
+                matches!(raw[0], HEADER | SLOT | SLOT_INDEX | OBSERVED)
+                    && u64::from_be_bytes(raw[1..9].try_into().unwrap()) == epoch
+            })
+            .cloned()
+            .collect();
+        if !static_keys.is_empty() {
+            let store = self.vetkd_slots.as_mut().ok_or("missing vetKD slots")?;
+            for k in &static_keys {
+                store.remove(k);
+            }
+            self.poisoned = true;
+            slots::sync(&mut self.vetkd_slots).await?;
+            self.poisoned = was_poisoned;
+        }
+        let rt_obs: Vec<SlotKey> = self
+            .scoped_runtime_meta
+            .as_ref()
+            .ok_or("missing vetKD scoped runtime partition")?
+            .keys()
+            .filter(|k| {
+                let raw: &[u8] = k.as_ref();
+                raw[0] == OBSERVED && u64::from_be_bytes(raw[1..9].try_into().unwrap()) == epoch
+            })
+            .cloned()
+            .collect();
+        if !rt_obs.is_empty() {
+            let rt = self
+                .scoped_runtime_meta
+                .as_mut()
+                .ok_or("missing vetKD scoped runtime partition")?;
+            for k in &rt_obs {
+                rt.remove(k);
+            }
+            self.poisoned = true;
+            slots::sync(&mut self.scoped_runtime_meta).await?;
+            self.poisoned = was_poisoned;
+        }
+        self.scoped_cache.slot_index.retain(|&(ep, _), _| ep != epoch);
+        self.scoped_cache.retain_observations(|o| o.epoch != epoch);
+        self.scoped_cache
+            .verified_anchors
+            .retain(|&(ep, _), _| ep != epoch);
+        self.scoped_cache
+            .loaded_masters
+            .retain(|&(ep, _), _| ep != epoch);
+        for (master, chunk_id) in chunks {
+            self.remove_slot_chunk_blob(epoch, chunk_id, &master).await;
+        }
+        Ok(())
     }
 
     fn check_master_live(&self, master: &[u8; 32]) -> Result<(), String> {
@@ -71,6 +523,74 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         slots::sync(&mut self.vetkd_slots).await?;
         self.poisoned = false;
         Ok(())
+    }
+
+    async fn sync_scoped_runtime(&mut self) -> Result<(), String> {
+        self.poisoned = true;
+        slots::sync(&mut self.scoped_runtime_meta).await?;
+        self.poisoned = false;
+        Ok(())
+    }
+
+    async fn write_slot_chunk_blob(
+        &self,
+        epoch: u64,
+        chunk_id: u32,
+        master: &[u8; 32],
+        bytes: Vec<u8>,
+    ) -> Result<(), String> {
+        let name = slot_chunk_blob_name(epoch, chunk_id, master);
+        let len = bytes.len() as u64;
+        let (blob, existing_len) = self
+            .storage_ctx
+            .open(&self.slot_blob_partition, &name)
+            .await
+            .map_err(|e| format!("open vetKD slot chunk blob: {e}"))?;
+        if existing_len != len {
+            blob.resize(len)
+                .await
+                .map_err(|e| format!("resize vetKD slot chunk blob: {e}"))?;
+        }
+        blob.write_at(0, bytes, WriteOptions::default())
+            .await
+            .map_err(|e| format!("write vetKD slot chunk blob: {e}"))?;
+        blob.sync()
+            .await
+            .map_err(|e| format!("sync vetKD slot chunk blob: {e}"))?;
+        Ok(())
+    }
+
+    async fn read_slot_from_chunk_blob(
+        &self,
+        epoch: u64,
+        master: &[u8; 32],
+        loc: SlotBlobLoc,
+    ) -> Result<Vec<u8>, String> {
+        let name = slot_chunk_blob_name(epoch, loc.chunk_id, master);
+        let (blob, size) = self
+            .storage_ctx
+            .open(&self.slot_blob_partition, &name)
+            .await
+            .map_err(|e| format!("open vetKD slot chunk blob: {e}"))?;
+        let end = u64::from(loc.offset)
+            .checked_add(u64::from(loc.len))
+            .ok_or("vetKD slot chunk offset overflow")?;
+        if end > size {
+            return Err("truncated vetKD slot chunk blob".into());
+        }
+        let buf = blob
+            .read_at(u64::from(loc.offset), loc.len as usize, ReadOptions::default())
+            .await
+            .map_err(|e| format!("read vetKD slot chunk blob: {e}"))?;
+        Ok(buf.coalesce().as_ref().to_vec())
+    }
+
+    async fn remove_slot_chunk_blob(&self, epoch: u64, chunk_id: u32, master: &[u8; 32]) {
+        let name = slot_chunk_blob_name(epoch, chunk_id, master);
+        let _ = self
+            .storage_ctx
+            .remove(&self.slot_blob_partition, Some(&name))
+            .await;
     }
 
     /// Provision after validating the finalized (K, epoch, node) anchor and
@@ -102,30 +622,84 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             return Err("INVALID_VETKD_MASTER_PROVISIONING".into());
         }
         let payload = try_replica_vetkd_share_to_vault_bytes(share)?;
-        // Do not mutate Metadata before validating and sealing every record.
-        // One partition sync publishes the complete package and header.
-        let mut writes = Vec::new();
+        // Seal every slot and header before mutating storage. Static encrypted
+        // slots are flushed & synced to chunked blobs BEFORE publishing the
+        // compact SLOT_INDEX + HEADER atomically in ping-pong Metadata.
+        let mut sealed_slots: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
         let header =
             split_vetkd_provisioning(epoch, share.node_id, &payload, |slot, com, _, bytes| {
                 let key = address(SLOT, epoch, slot, master);
                 let sealed = self.data.seal_material(&key, com, bytes)?;
                 check_value_size(sealed.len())?;
-                writes.push((key, sealed));
+                sealed_slots.insert(slot, sealed);
                 Ok(())
             })?;
-        let mut value = anchor.to_vec();
-        value.extend(self.data.seal_material(&header_key, anchor, &header)?);
-        check_value_size(value.len())?;
-        let store = self.vetkd_slots.as_mut().ok_or("missing vetKD slots")?;
-        for (key, value) in writes {
-            store.put(key, value);
+        let mut header_val = anchor.to_vec();
+        header_val.extend(self.data.seal_material(&header_key, anchor, &header)?);
+        check_value_size(header_val.len())?;
+
+        // Pack slots into 64-slot chunks and sync every chunk blob to disk first.
+        let mut index_map = BTreeMap::<u64, SlotBlobLoc>::new();
+        let mut chunk_id = 0u32;
+        let mut chunk_buf = Vec::new();
+        let mut in_chunk = 0usize;
+        for (slot_id, sealed) in sealed_slots {
+            if in_chunk == SLOTS_PER_CHUNK {
+                self.write_slot_chunk_blob(
+                    epoch,
+                    chunk_id,
+                    master,
+                    std::mem::take(&mut chunk_buf),
+                )
+                .await?;
+                chunk_id = chunk_id
+                    .checked_add(1)
+                    .ok_or("VETKD_SLOT_CHUNK_OVERFLOW")?;
+                in_chunk = 0;
+            }
+            let offset = u32::try_from(chunk_buf.len())
+                .map_err(|_| "VETKD_SLOT_CHUNK_OFFSET_OVERFLOW".to_string())?;
+            let len = u32::try_from(sealed.len())
+                .map_err(|_| "VETKD_SLOT_LEN_OVERFLOW".to_string())?;
+            chunk_buf.extend_from_slice(&sealed);
+            index_map.insert(
+                slot_id,
+                SlotBlobLoc {
+                    chunk_id,
+                    offset,
+                    len,
+                },
+            );
+            in_chunk += 1;
         }
-        store.put(header_key, value);
-        self.sync_scoped().await
+        if !chunk_buf.is_empty() {
+            self.write_slot_chunk_blob(epoch, chunk_id, master, chunk_buf)
+                .await?;
+        }
+        let encoded_index = encode_slot_index(&index_map)?;
+        let index_key = address(SLOT_INDEX, epoch, 0, master);
+
+        let store = self.vetkd_slots.as_mut().ok_or("missing vetKD slots")?;
+        if !index_map.is_empty() {
+            store.put(index_key, encoded_index);
+        }
+        store.put(header_key, header_val);
+        self.sync_scoped().await?;
+
+        if !index_map.is_empty() {
+            self.scoped_cache
+                .slot_index
+                .insert((epoch, *master), index_map);
+        }
+        self.scoped_cache
+            .verified_anchors
+            .insert((epoch, *master), (kem_dk_hash(&self.data), *anchor));
+        self.scoped_cache.loaded_masters.remove(&(epoch, *master));
+        Ok(())
     }
 
     pub(super) fn load_imported_master(
-        &self,
+        &mut self,
         epoch: u64,
         mpk: &PqVetKdMasterPublicKey,
     ) -> Result<Arc<ReplicaVetKdShare>, String> {
@@ -134,8 +708,22 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         if self.data.key_slot != ThresholdKeySlot::VetKd || epoch != self.data.epoch {
             return Err("wrong imported master epoch".into());
         }
-        let store = self.scoped_store()?;
         let key = address(HEADER, epoch, 0, &master);
+        let dk_hash = kem_dk_hash(&self.data);
+        if self.scoped_store()?.get(&key).is_some() {
+            if let Some(entry) = self.scoped_cache.loaded_masters.get_mut(&(epoch, master)) {
+                if entry.kem_dk_hash == dk_hash
+                    && entry.mpk_digest == *mpk.mpk_digest
+                    && &entry.share.mpk == mpk
+                {
+                    let tick = self.scoped_cache.lru_tick.wrapping_add(1);
+                    self.scoped_cache.lru_tick = tick;
+                    entry.last_used = tick;
+                    return Ok(Arc::clone(&entry.share));
+                }
+            }
+        }
+        let store = self.scoped_store()?;
         let record = store.get(&key).ok_or("UNKNOWN_MASTER")?;
         let anchor = record.get(..32).ok_or("truncated vetKD header")?;
         let raw = self.data.open_material(&key, anchor, &record[32..])?;
@@ -159,7 +747,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 .lock()
                 .map_err(|_| "poisoned slot cache")?;
             for &slot in share.public_anchor.perturb_commitments.keys() {
-                if store.get(&address(SLOT, epoch, slot, &master)).is_some() {
+                if self.has_scoped_slot(epoch, slot, &master) {
                     rt.detached_slots.insert(slot);
                 }
             }
@@ -179,10 +767,38 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 }
             }
         }
-        Ok(Arc::new(share))
+        let arc = Arc::new(share);
+        let anchor_arr: [u8; 32] = anchor.try_into().unwrap();
+        self.scoped_cache
+            .verified_anchors
+            .insert((epoch, master), (dk_hash, anchor_arr));
+        if self.scoped_cache.loaded_masters.len() >= MAX_CACHED_IMPORTED_MASTERS
+            && !self.scoped_cache.loaded_masters.contains_key(&(epoch, master))
+        {
+            if let Some(evict_key) = self
+                .scoped_cache
+                .loaded_masters
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(&k, _)| k)
+            {
+                self.scoped_cache.loaded_masters.remove(&evict_key);
+            }
+        }
+        let tick = self.scoped_cache.next_tick();
+        self.scoped_cache.loaded_masters.insert(
+            (epoch, master),
+            CachedImportedMaster {
+                kem_dk_hash: dk_hash,
+                mpk_digest: *mpk.mpk_digest,
+                share: Arc::clone(&arc),
+                last_used: tick,
+            },
+        );
+        Ok(arc)
     }
 
-    pub(super) fn open_imported_slot(
+    pub(super) async fn open_imported_slot(
         &self,
         rep: &ReplicaVetKdShare,
         frame: &ConsumedNonceFrame,
@@ -191,11 +807,25 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.check_master_live(&frame.key_id)?;
         let id = u64::from(frame.bitmap);
         let key = address(SLOT, frame.epoch, id, &frame.key_id);
-        let record = self
-            .scoped_store()?
-            .get(&key)
-            .ok_or("missing imported slot")?;
-        let raw = self.data.open_material(&key, com, record)?;
+        let raw = if let Some(loc) = self
+            .scoped_cache
+            .slot_index
+            .get(&(frame.epoch, frame.key_id))
+            .and_then(|m| m.get(&id))
+            .copied()
+        {
+            let sealed = self
+                .read_slot_from_chunk_blob(frame.epoch, &frame.key_id, loc)
+                .await?;
+            self.data.open_material(&key, com, &sealed)?
+        } else {
+            // Backward-compatible read fallback for vaults provisioned before blob chunking.
+            let record = self
+                .scoped_store()?
+                .get(&key)
+                .ok_or("missing imported slot")?;
+            self.data.open_material(&key, com, record)?
+        };
         // open_reserved_slot has verified the exact durable WAL frame.
         rep.runtime_slots
             .lock()
@@ -217,7 +847,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
         self.check_master_live(&frame.key_id)?;
         let key = address(BINDING, frame.epoch, frame.primary_id, &frame.key_id);
-        let Some(record) = self.scoped_store()?.get(&key) else {
+        let Some(record) = self.get_runtime_record(&key)? else {
             return Ok(None);
         };
         let raw = self
@@ -254,22 +884,40 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
         let key = address(BINDING, frame.epoch, frame.primary_id, &frame.key_id);
         let raw = Zeroizing::new(cbor2::to_canonical_vec(b).map_err(|e| e.to_string())?);
-        if self
-            .scoped_store()?
-            .get(&address(SLOT, frame.epoch, b.slot_id, &frame.key_id))
-            .is_none()
-        {
+        if !self.has_scoped_slot(frame.epoch, b.slot_id, &frame.key_id) {
             return Err("missing imported slot".into());
         }
         let sealed = self
             .data
             .seal_material(&retention_key(&key), &frame.binding_digest, &raw)?;
         check_value_size(sealed.len())?;
-        self.vetkd_slots
+        // Write hot-path BINDING strictly to the tiny `scoped_runtime_meta` partition so
+        // derivations NEVER trigger full-partition rewrites of `HEADER`/`SLOT_INDEX`.
+        self.scoped_runtime_meta
             .as_mut()
-            .ok_or("missing vetKD slots")?
-            .put(key, sealed);
-        self.sync_scoped().await
+            .ok_or("missing vetKD scoped runtime partition")?
+            .put(key.clone(), sealed);
+        self.sync_scoped_runtime().await?;
+        self.scoped_cache.insert_binding(
+            key,
+            BindingMeta {
+                retain_through: b.retain_through,
+                epoch: b.epoch,
+                slot_id: b.slot_id,
+                master: frame.key_id,
+            },
+        );
+        if let Some(entry) = self
+            .scoped_cache
+            .loaded_masters
+            .get(&(frame.epoch, frame.key_id))
+        {
+            if let Ok(mut rt) = entry.share.runtime_slots.lock() {
+                rt.consumed_slots
+                    .insert(b.slot_id, (frame.primary_id, *b.delta_z_digest));
+            }
+        }
+        Ok(())
     }
 
     /// Local storage primitive, called only after external finality and
@@ -280,32 +928,386 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         height: u64,
     ) -> Result<(), String> {
         self.check_master_live(master)?;
+        if height == 0 {
+            return Err("UNKNOWN_MASTER".into());
+        }
+        for meta in self.scoped_cache.bindings.values() {
+            if meta.master == *master && meta.retain_through >= height {
+                return Err("VETKD_DISPUTE_RETENTION".into());
+            }
+        }
         let store = self.scoped_store()?;
-        let mut keys = Vec::new();
+        let rt_store = self.scoped_runtime_store()?;
+        let mut static_keys = Vec::new();
+        let mut rt_keys = Vec::new();
         let mut found = false;
         for k in store.keys() {
             let raw: &[u8] = k.as_ref();
-            if raw[17..] != *master || !matches!(raw[0], HEADER | SLOT | BINDING | OBSERVED) {
+            if raw[17..] != *master
+                || !matches!(raw[0], HEADER | SLOT | SLOT_INDEX | BINDING | OBSERVED)
+            {
                 continue;
             }
             found |= raw[0] == HEADER;
-            if raw[0] == BINDING && self.binding_at(k)?.retain_through >= height {
+            // Defensive check in case a binding was inserted outside cache.
+            if raw[0] == BINDING
+                && !self.scoped_cache.bindings.contains_key(k)
+                && self.binding_at(k)?.retain_through >= height
+            {
                 return Err("VETKD_DISPUTE_RETENTION".into());
             }
-            keys.push(k.clone());
+            static_keys.push(k.clone());
         }
-        if height == 0 || !found {
+        for k in rt_store.keys() {
+            let raw: &[u8] = k.as_ref();
+            if raw[17..] != *master || !matches!(raw[0], BINDING | OBSERVED) {
+                continue;
+            }
+            if raw[0] == BINDING
+                && !self.scoped_cache.bindings.contains_key(k)
+                && self.binding_at(k)?.retain_through >= height
+            {
+                return Err("VETKD_DISPUTE_RETENTION".into());
+            }
+            rt_keys.push(k.clone());
+        }
+        if !found {
             return Err("UNKNOWN_MASTER".into());
         }
+        let mut chunks_to_remove = BTreeSet::<(u64, u32)>::new();
+        for (&(epoch, m), slots) in &self.scoped_cache.slot_index {
+            if m == *master {
+                for loc in slots.values() {
+                    chunks_to_remove.insert((epoch, loc.chunk_id));
+                }
+            }
+        }
         let store = self.vetkd_slots.as_mut().ok_or("missing vetKD slots")?;
-        for k in keys {
-            store.remove(&k);
+        for k in &static_keys {
+            store.remove(k);
         }
         store.put(
             address(RETIRED, 0, 0, master),
             height.to_be_bytes().to_vec(),
         );
-        self.sync_scoped().await
+        self.sync_scoped().await?;
+        if !rt_keys.is_empty() {
+            let rt = self
+                .scoped_runtime_meta
+                .as_mut()
+                .ok_or("missing vetKD scoped runtime partition")?;
+            for k in &rt_keys {
+                rt.remove(k);
+            }
+            self.sync_scoped_runtime().await?;
+        }
+
+        self.scoped_cache.slot_index.retain(|&(_, m), _| m != *master);
+        self.scoped_cache.retain_bindings_by_master(|m| *m != *master);
+        self.scoped_cache.retain_observations(|o| o.master != *master);
+        self.scoped_cache
+            .verified_anchors
+            .retain(|&(_, m), _| m != *master);
+        self.scoped_cache
+            .loaded_masters
+            .retain(|&(_, m), _| m != *master);
+        for (epoch, chunk_id) in chunks_to_remove {
+            self.remove_slot_chunk_blob(epoch, chunk_id, master).await;
+        }
+        Ok(())
+    }
+
+    /// Atomically rotates ALL live (`Active` + `ExtractOnly`) scoped multi-master `PQ-vetKD` keys
+    /// from `self.data.epoch` to `new_epoch = self.data.epoch + 1` in a single batch handover (`Phase 5`).
+    ///
+    /// Crash-safety & dispute retention order:
+    /// 1. Validate `self.imported_mode()`, `new_epoch == self.data.epoch + 1`, fresh valid ML-KEM-768
+    ///    epoch transport keypair, and that `next_masters` matches the EXACT set of live masters at
+    ///    `self.data.epoch` (no live master skipped, no retired master resurrected).
+    /// 2. Seal and flush + sync all `new_epoch` 64-slot chunk blobs (`VSK1`) to `self.storage_ctx` FIRST.
+    /// 3. Write all `new_epoch` `SLOT_INDEX` + `HEADER` keys into `self.vetkd_slots` and `sync_scoped()`.
+    /// 4. Atomically commit `next` (`SignerVaultData`) into `vault_meta` (`sync()`).
+    /// 5. Swap `self.data = next`, update `self.scoped_cache`, erase prior-epoch `HEADER`/`SLOT`/
+    ///    `SLOT_INDEX`/`OBSERVED` keys + prior-epoch chunk blobs from disk — strictly preserving
+    ///    `retention_key`-sealed prior-epoch `BINDING` dispute records until `retain_through`!
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rotate_scoped_masters_batch(
+        &mut self,
+        new_epoch: u64,
+        new_share_salt: [u8; 32],
+        new_pairwise_seeds: BTreeMap<NodeId, [u8; 32]>,
+        new_kem_ek: [u8; ml_kem_768::EK_LEN],
+        new_kem_dk: Zeroizing<[u8; ml_kem_768::DK_LEN]>,
+        rho: &[u8; 32],
+        next_masters: &[([u8; 32], [u8; 32], &ReplicaVetKdShare)],
+        passphrase: &[u8],
+    ) -> Result<(), String> {
+        self.check_not_poisoned()?;
+        if !self.imported_mode() || self.staged.is_some() {
+            return Err("INVALID_SCOPED_BATCH_HANDOVER_MODE".into());
+        }
+        let old_epoch = self.data.epoch;
+        if old_epoch.checked_add(1) != Some(new_epoch) {
+            return Err(format!(
+                "INVALID_EPOCH_ROTATION: new_epoch {new_epoch} does not follow {old_epoch}"
+            ));
+        }
+        if new_kem_ek.as_slice() == self.data.kem_ek.as_slice() {
+            return Err("reused epoch transport key".into());
+        }
+        let ek = ml_kem_768::EncapsKey::try_from_bytes(new_kem_ek)
+            .map_err(|_| "invalid transport public key")?;
+        let dk = ml_kem_768::DecapsKey::try_from_bytes(*new_kem_dk)
+            .map_err(|_| "invalid transport secret key")?;
+        let (ss, ct) = ek.try_encaps().map_err(|_| "encapsulation failed")?;
+        let recovered = dk.try_decaps(&ct).map_err(|_| "decapsulation failed")?;
+        if ss != recovered {
+            return Err("mismatched epoch transport key pair".into());
+        }
+        if self.pending_rotation()?.is_some() {
+            return Err("resolve existing rotation first".into());
+        }
+
+        // Enumerate the exact set of currently live (non-retired) masters at `old_epoch`.
+        let mut live_masters = BTreeSet::<[u8; 32]>::new();
+        {
+            let store = self.scoped_store()?;
+            for k in store.keys() {
+                let raw: &[u8] = k.as_ref();
+                if raw[0] == HEADER {
+                    let epoch = u64::from_be_bytes(raw[1..9].try_into().unwrap());
+                    if epoch == old_epoch {
+                        let master: [u8; 32] = raw[17..].try_into().unwrap();
+                        if store.get(&address(RETIRED, 0, 0, &master)).is_none() {
+                            live_masters.insert(master);
+                        }
+                    }
+                }
+            }
+        }
+        if live_masters.is_empty() {
+            return Err("NO_LIVE_SCOPED_MASTERS_FOR_HANDOVER".into());
+        }
+        if next_masters.len() != live_masters.len() {
+            return Err(format!(
+                "INCOMPLETE_SCOPED_BATCH_HANDOVER: expected {} live masters, got {}",
+                live_masters.len(),
+                next_masters.len()
+            ));
+        }
+        let mut seen = BTreeSet::<[u8; 32]>::new();
+        for (master, anchor, share) in next_masters {
+            self.check_master_live(master)?;
+            if !live_masters.contains(master) || !seen.insert(*master) {
+                return Err("SCOPED_BATCH_HANDOVER_MASTER_SET_MISMATCH".into());
+            }
+            if share.epoch != new_epoch
+                || share.node_id != self.data.node_id
+                || share.mpk.master_key_id()? != *master
+                || *share.mpk.rho_a != *rho
+                || share
+                    .public_anchor
+                    .anchor_commitment(new_epoch, share.node_id)?
+                    != *anchor
+            {
+                return Err("INVALID_SCOPED_BATCH_HANDOVER_SHARE".into());
+            }
+        }
+
+        let next = SignerVaultData {
+            node_id: self.data.node_id,
+            key_slot: self.data.key_slot,
+            epoch: new_epoch,
+            offline: None,
+            auth_sk_seed: self.data.auth_sk_seed,
+            share_coeffs: Vec::new(),
+            blind_coeffs: Vec::new(),
+            share_salt: ByteArray::new(new_share_salt),
+            pairwise_seeds: new_pairwise_seeds
+                .into_iter()
+                .map(|(k, v)| (k, ByteArray::new(v)))
+                .collect(),
+            kem_ek: ByteBuf::from(new_kem_ek.to_vec()),
+            kem_dk: ByteBuf::from(new_kem_dk.to_vec()),
+            vetkd_mp12_payload: None,
+        };
+
+        // 1–2. Seal and stream 64-slot chunk blobs directly to disk ONE CHUNK AT A TIME
+        //      (`<= 5.2 MiB` peak RAM instead of buffering all masters' slots in memory)
+        //      BEFORE publishing Metadata pointers.
+        struct PreparedMaster {
+            master: [u8; 32],
+            anchor: [u8; 32],
+            header_key: SlotKey,
+            header_val: Vec<u8>,
+            index_map: BTreeMap<u64, SlotBlobLoc>,
+            index_bytes: Option<Vec<u8>>,
+        }
+        let mut prepared = Vec::with_capacity(next_masters.len());
+        for &(master, anchor, share) in next_masters {
+            let payload = try_replica_vetkd_share_to_vault_bytes(share)?;
+            let header_key = address(HEADER, new_epoch, 0, &master);
+            let mut sealed_slots: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+            let header =
+                split_vetkd_provisioning(new_epoch, share.node_id, &payload, |slot, com, _, bytes| {
+                    let key = address(SLOT, new_epoch, slot, &master);
+                    let sealed = next.seal_material(&key, com, bytes)?;
+                    check_value_size(sealed.len())?;
+                    sealed_slots.insert(slot, sealed);
+                    Ok(())
+                })?;
+            let mut header_val = anchor.to_vec();
+            header_val.extend(next.seal_material(&header_key, &anchor, &header)?);
+            check_value_size(header_val.len())?;
+
+            let mut index_map = BTreeMap::<u64, SlotBlobLoc>::new();
+            let mut chunk_id = 0u32;
+            let mut chunk_buf = Vec::new();
+            let mut in_chunk = 0usize;
+            for (slot_id, sealed) in sealed_slots {
+                if in_chunk == SLOTS_PER_CHUNK {
+                    self.write_slot_chunk_blob(
+                        new_epoch,
+                        chunk_id,
+                        &master,
+                        std::mem::take(&mut chunk_buf),
+                    )
+                    .await?;
+                    chunk_id = chunk_id
+                        .checked_add(1)
+                        .ok_or("vetKD slot chunk count overflow")?;
+                    in_chunk = 0;
+                }
+                let offset = u32::try_from(chunk_buf.len())
+                    .map_err(|_| "vetKD slot chunk offset overflow")?;
+                let len =
+                    u32::try_from(sealed.len()).map_err(|_| "vetKD slot chunk length overflow")?;
+                chunk_buf.extend_from_slice(&sealed);
+                index_map.insert(slot_id, SlotBlobLoc { chunk_id, offset, len });
+                in_chunk += 1;
+            }
+            if !chunk_buf.is_empty() {
+                self.write_slot_chunk_blob(new_epoch, chunk_id, &master, chunk_buf)
+                    .await?;
+            }
+            let index_bytes = if index_map.is_empty() {
+                None
+            } else {
+                Some(encode_slot_index(&index_map)?)
+            };
+            prepared.push(PreparedMaster {
+                master,
+                anchor,
+                header_key,
+                header_val,
+                index_map,
+                index_bytes,
+            });
+        }
+
+        // 3. Atomically publish all new-epoch SLOT_INDEX + HEADER entries into `vetkd_slots`.
+        {
+            let store = self.vetkd_slots.as_mut().ok_or("missing vetKD slots")?;
+            for item in &prepared {
+                if let Some(ref enc) = item.index_bytes {
+                    store.put(address(SLOT_INDEX, new_epoch, 0, &item.master), enc.clone());
+                }
+                store.put(item.header_key.clone(), item.header_val.clone());
+            }
+        }
+        self.sync_scoped().await?;
+
+        // 4. Atomically commit the rotated epoch `SignerVaultData` in `vault_meta` (cutover point).
+        let enc = encrypt_vault_bytes(&next, passphrase, self.kdf_rounds)?;
+        let mut meta = self.take_vault_meta()?;
+        self.poisoned = true;
+        meta.put(vault_blob_meta_key(), enc);
+        meta.remove(&U64::new(0, 6));
+        meta.put(U64::new(0, 5), new_epoch.to_be_bytes().to_vec());
+        match meta.sync().await {
+            Ok(meta) => self.vault_meta = Some(meta),
+            Err(e) => {
+                self.poisoned = true;
+                return Err(format!("sync batch-rotated signer vault Metadata failed: {e}"));
+            }
+        }
+
+        // 5. Swap live epoch in memory, update caches, and erase prior-epoch secret headers/slots
+        //    while STRICTLY preserving `retention_key`-sealed prior-epoch `BINDING` records!
+        self.cached_vetkd_share = None;
+        self.data = next;
+        self.poisoned = false;
+
+        let new_dk_hash = kem_dk_hash(&self.data);
+        self.scoped_cache.clear_epoch_caches();
+        for item in prepared {
+            if !item.index_map.is_empty() {
+                self.scoped_cache
+                    .slot_index
+                    .insert((new_epoch, item.master), item.index_map);
+            }
+            self.scoped_cache
+                .verified_anchors
+                .insert((new_epoch, item.master), (new_dk_hash, item.anchor));
+        }
+
+        let mut old_meta_keys = Vec::new();
+        let mut old_chunks = BTreeSet::<(u64, [u8; 32], u32)>::new();
+        for (&(epoch, master), slots) in &self.scoped_cache.slot_index {
+            if epoch < new_epoch {
+                for loc in slots.values() {
+                    old_chunks.insert((epoch, master, loc.chunk_id));
+                }
+            }
+        }
+        {
+            let store = self.scoped_store()?;
+            for k in store.keys() {
+                let raw: &[u8] = k.as_ref();
+                if !matches!(raw[0], HEADER | SLOT | SLOT_INDEX | OBSERVED) {
+                    continue;
+                }
+                let epoch = u64::from_be_bytes(raw[1..9].try_into().unwrap());
+                if epoch < new_epoch {
+                    old_meta_keys.push(k.clone());
+                }
+            }
+        }
+        if !old_meta_keys.is_empty() {
+            let store = self.vetkd_slots.as_mut().ok_or("missing vetKD slots")?;
+            for k in &old_meta_keys {
+                store.remove(k);
+            }
+            self.sync_scoped().await?;
+        }
+        let old_rt_obs: Vec<SlotKey> = self
+            .scoped_runtime_store()?
+            .keys()
+            .filter(|k| {
+                let raw: &[u8] = k.as_ref();
+                raw[0] == OBSERVED && u64::from_be_bytes(raw[1..9].try_into().unwrap()) < new_epoch
+            })
+            .cloned()
+            .collect();
+        if !old_rt_obs.is_empty() {
+            let rt = self
+                .scoped_runtime_meta
+                .as_mut()
+                .ok_or("missing vetKD scoped runtime partition")?;
+            for k in &old_rt_obs {
+                rt.remove(k);
+            }
+            self.sync_scoped_runtime().await?;
+        }
+        self.scoped_cache
+            .slot_index
+            .retain(|&(epoch, _), _| epoch >= new_epoch);
+        self.scoped_cache
+            .retain_observations(|o| o.epoch >= new_epoch);
+        for (epoch, master, chunk_id) in old_chunks {
+            self.remove_slot_chunk_blob(epoch, chunk_id, &master).await;
+        }
+        Ok(())
     }
 
     /// Scan live records, not the entire lifetime WAL. A missing or mismatched
@@ -327,93 +1329,280 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
 
     /// A certified prefix is epoch-local. Keep its first observation until
     /// the attempt deadline passes, even if other masters advance faster.
-    /// Delete each expired binding and slot in the same Metadata sync.
+    /// Delete each expired binding and slot index entry in the same Metadata
+    /// sync, then reclaim empty slot chunk blobs from disk.
     pub(super) async fn expire_imported_slots(
         &mut self,
         h: u64,
         observation: Option<([u8; 32], u64)>,
     ) -> Result<(), String> {
-        let store = self.scoped_store()?;
-        let mut retired = BTreeSet::new();
-        let mut retained = BTreeSet::new();
-        let mut before = BTreeMap::<([u8; 32], u64), u64>::new();
-        for key in store.keys() {
-            let raw: &[u8] = key.as_ref();
-            let master: [u8; 32] = raw[17..].try_into().unwrap();
-            match raw[0] {
-                BINDING => {
-                    let b = self.binding_at(key)?;
-                    let slot = address(SLOT, b.epoch, b.slot_id, &master);
-                    if h > b.retain_through {
-                        retired.insert(slot);
-                        retired.insert(key.clone());
-                    } else {
-                        retained.insert(slot);
-                    }
-                }
-                OBSERVED => {
-                    let epoch = u64::from_be_bytes(raw[1..9].try_into().unwrap());
-                    let record = store.get(key).ok_or("missing slot observation")?;
-                    let bytes = self.data.open_material(&retention_key(key), &[], record)?;
-                    let seen = u64::from_be_bytes(
-                        bytes
-                            .as_slice()
-                            .try_into()
-                            .map_err(|_| "invalid scoped slot observation")?,
-                    );
-                    let used = u64::from_be_bytes(raw[9..17].try_into().unwrap());
-                    if h > seen.saturating_add(qtn_core::threshold::ATTEMPT_TTL) {
-                        let end = before.entry((master, epoch)).or_default();
-                        *end = (*end).max(used);
-                        retired.insert(key.clone());
-                    }
-                }
-                _ => {}
-            }
-        }
-        // Store each distinct, still-relevant prefix once. A later advance
-        // must neither extend the first deadline nor require a future vote
-        // on this K before the newer slots can be reclaimed.
+        self.check_not_poisoned()?;
+
+        // O(1) zero-allocation fast path when nothing expired and no new observation is pending.
+        let has_expired_binding = self
+            .scoped_cache
+            .binding_expiry
+            .first()
+            .is_some_and(|(rt, _)| h > *rt);
+        let has_expired_obs = self
+            .scoped_cache
+            .observation_expiry
+            .first()
+            .is_some_and(|(exp, _)| h > *exp);
         let pending = observation.filter(|(k, used)| {
             *used != 0
-                && store
-                    .get(&address(OBSERVED, self.data.epoch, *used, k))
-                    .is_none()
+                && !self
+                    .scoped_cache
+                    .observations
+                    .contains_key(&address(OBSERVED, self.data.epoch, *used, k))
         });
-        let mut put = None;
-        if !before.is_empty() || pending.is_some() {
+        if !has_expired_binding && !has_expired_obs && pending.is_none() {
+            return Ok(());
+        }
+
+        let mut retired_runtime_keys = BTreeSet::<SlotKey>::new();
+        let mut retired_static_keys = BTreeSet::<SlotKey>::new();
+        let mut retired_slots = BTreeSet::<(u64, [u8; 32], u64)>::new();
+        let mut before = BTreeMap::<([u8; 32], u64), u64>::new();
+
+        if has_expired_binding {
+            let max_key = SlotKey::new([0xFF; 49]);
+            let cutoff = h.saturating_sub(1);
+            for &(_, ref key) in self
+                .scoped_cache
+                .binding_expiry
+                .range(..=(cutoff, max_key))
+            {
+                if let Some(meta) = self.scoped_cache.bindings.get(key) {
+                    retired_slots.insert((meta.epoch, meta.master, meta.slot_id));
+                    retired_runtime_keys.insert(key.clone());
+                }
+            }
+        }
+        if has_expired_obs {
+            let max_key = SlotKey::new([0xFF; 49]);
+            let cutoff = h.saturating_sub(1);
+            for &(_, ref key) in self
+                .scoped_cache
+                .observation_expiry
+                .range(..=(cutoff, max_key))
+            {
+                if let Some(obs) = self.scoped_cache.observations.get(key) {
+                    let end = before.entry((obs.master, obs.epoch)).or_default();
+                    *end = (*end).max(obs.used);
+                    retired_runtime_keys.insert(key.clone());
+                }
+            }
+        }
+
+        // Only collect active retained triples when there is actually something to retire or observe.
+        let mut retained_slots = BTreeSet::<(u64, [u8; 32], u64)>::new();
+        for meta in self.scoped_cache.bindings.values() {
+            if h <= meta.retain_through {
+                retained_slots.insert((meta.epoch, meta.master, meta.slot_id));
+            }
+        }
+        retired_slots.retain(|t| !retained_slots.contains(t));
+
+        // Expand expired `before` prefixes against in-memory slot_index (zero decrypt!).
+        for (&(master, epoch), &end) in &before {
+            if let Some(slots) = self.scoped_cache.slot_index.get(&(epoch, master)) {
+                for &slot_id in slots.range(..end).map(|(s, _)| s) {
+                    let triple = (epoch, master, slot_id);
+                    if !retained_slots.contains(&triple) {
+                        retired_slots.insert(triple);
+                    }
+                }
+            }
+        }
+
+        let store = self.scoped_store()?;
+        let mut has_pending_unexpired_slot = false;
+        if let Some((k, used)) = pending {
+            if let Some(slots) = self.scoped_cache.slot_index.get(&(self.data.epoch, k)) {
+                for &slot_id in slots.range(..used).map(|(s, _)| s) {
+                    let triple = (self.data.epoch, k, slot_id);
+                    if !retained_slots.contains(&triple) && !retired_slots.contains(&triple) {
+                        has_pending_unexpired_slot = true;
+                        break;
+                    }
+                }
+            }
+        }
+        // Check legacy SLOT keys in Metadata if any exist.
+        if !before.is_empty() || (pending.is_some() && !has_pending_unexpired_slot) {
             for key in store.keys() {
                 let raw: &[u8] = key.as_ref();
-                if raw[0] != SLOT || retained.contains(key) || retired.contains(key) {
+                if raw[0] != SLOT {
                     continue;
                 }
                 let epoch = u64::from_be_bytes(raw[1..9].try_into().unwrap());
                 let slot = u64::from_be_bytes(raw[9..17].try_into().unwrap());
                 let master: [u8; 32] = raw[17..].try_into().unwrap();
+                let triple = (epoch, master, slot);
+                if retained_slots.contains(&triple) || retired_slots.contains(&triple) {
+                    continue;
+                }
                 if before.get(&(master, epoch)).is_some_and(|&end| slot < end) {
-                    retired.insert(key.clone());
+                    retired_slots.insert(triple);
+                    retired_static_keys.insert(key.clone());
                 } else if let Some((k, used)) = pending {
-                    if put.is_none() && master == k && epoch == self.data.epoch && slot < used {
-                        let key = address(OBSERVED, epoch, used, &master);
-                        let sealed =
-                            self.data
-                                .seal_material(&retention_key(&key), &[], &h.to_be_bytes())?;
-                        put = Some((key, sealed));
+                    if master == k && epoch == self.data.epoch && slot < used {
+                        has_pending_unexpired_slot = true;
                     }
                 }
             }
         }
-        if retired.is_empty() && put.is_none() {
+        for &(epoch, master, slot_id) in &retired_slots {
+            let legacy_key = address(SLOT, epoch, slot_id, &master);
+            if store.get(&legacy_key).is_some() {
+                retired_static_keys.insert(legacy_key);
+            }
+        }
+        // Also remove any legacy pre-split BINDING/OBSERVED keys still stored in `vetkd_slots`.
+        for key in &retired_runtime_keys {
+            if store.get(key).is_some() {
+                retired_static_keys.insert(key.clone());
+            }
+        }
+
+        let put = if has_pending_unexpired_slot {
+            let (k, used) = pending.unwrap();
+            let key = address(OBSERVED, self.data.epoch, used, &k);
+            let sealed = self
+                .data
+                .seal_material(&retention_key(&key), &[], &h.to_be_bytes())?;
+            Some((
+                key,
+                sealed,
+                ObservationMeta {
+                    seen: h,
+                    epoch: self.data.epoch,
+                    used,
+                    master: k,
+                },
+            ))
+        } else {
+            None
+        };
+
+        if retired_runtime_keys.is_empty()
+            && retired_static_keys.is_empty()
+            && retired_slots.is_empty()
+            && put.is_none()
+        {
             return Ok(());
         }
-        let store = self.vetkd_slots.as_mut().ok_or("missing vetKD slots")?;
-        for key in retired {
-            store.remove(&key);
+
+        // Prepare updated SLOT_INDEX payloads for every affected (epoch, master).
+        let mut affected_masters = BTreeSet::<(u64, [u8; 32])>::new();
+        for &(epoch, master, _) in &retired_slots {
+            affected_masters.insert((epoch, master));
         }
-        if let Some((key, value)) = put {
-            store.put(key, value);
+        let mut updated_indices: BTreeMap<(u64, [u8; 32]), Option<(BTreeMap<u64, SlotBlobLoc>, Vec<u8>)>> =
+            BTreeMap::new();
+        let mut candidate_empty_chunks = BTreeSet::<(u64, [u8; 32], u32)>::new();
+        for &(epoch, master) in &affected_masters {
+            if let Some(orig) = self.scoped_cache.slot_index.get(&(epoch, master)) {
+                let mut next = orig.clone();
+                for &(e, m, slot_id) in &retired_slots {
+                    if e == epoch && m == master {
+                        if let Some(loc) = next.remove(&slot_id) {
+                            candidate_empty_chunks.insert((epoch, master, loc.chunk_id));
+                        }
+                    }
+                }
+                if next.len() != orig.len() {
+                    if next.is_empty() {
+                        updated_indices.insert((epoch, master), None);
+                    } else {
+                        let enc = encode_slot_index(&next)?;
+                        updated_indices.insert((epoch, master), Some((next, enc)));
+                    }
+                }
+            }
         }
-        self.sync_scoped().await
+
+        // 1. Sync tiny hot-path `scoped_runtime_meta` partition when BINDING/OBSERVED changed.
+        let mut runtime_dirty = false;
+        if !retired_runtime_keys.is_empty() || put.is_some() {
+            let rt = self
+                .scoped_runtime_meta
+                .as_mut()
+                .ok_or("missing vetKD scoped runtime partition")?;
+            for key in &retired_runtime_keys {
+                if rt.remove(key).is_some() {
+                    runtime_dirty = true;
+                }
+            }
+            if let Some((ref key, ref value, _)) = put {
+                rt.put(key.clone(), value.clone());
+                runtime_dirty = true;
+            }
+        }
+        if runtime_dirty {
+            self.sync_scoped_runtime().await?;
+        }
+
+        // 2. Sync quasi-static `vetkd_slots` ONLY when `SLOT_INDEX` or legacy keys actually changed!
+        if !retired_static_keys.is_empty() || !updated_indices.is_empty() {
+            let store = self.vetkd_slots.as_mut().ok_or("missing vetKD slots")?;
+            for key in &retired_static_keys {
+                store.remove(key);
+            }
+            for (&(epoch, master), next_opt) in &updated_indices {
+                let idx_key = address(SLOT_INDEX, epoch, 0, &master);
+                match next_opt {
+                    Some((_, enc)) => {
+                        store.put(idx_key, enc.clone());
+                    }
+                    None => {
+                        store.remove(&idx_key);
+                    }
+                }
+            }
+            self.sync_scoped().await?;
+        }
+
+        // Metadata is now durably synced: apply in-memory cache updates & unlink empty chunk blobs.
+        for key in &retired_runtime_keys {
+            self.scoped_cache.remove_binding(key);
+            self.scoped_cache.remove_observation(key);
+        }
+        if let Some((key, _, obs_meta)) = put {
+            self.scoped_cache.insert_observation(key, obs_meta);
+        }
+        for ((epoch, master), next_opt) in updated_indices {
+            match next_opt {
+                Some((next_map, _)) => {
+                    self.scoped_cache
+                        .slot_index
+                        .insert((epoch, master), next_map);
+                }
+                None => {
+                    self.scoped_cache.slot_index.remove(&(epoch, master));
+                }
+            }
+        }
+        for &(epoch, master, slot_id) in &retired_slots {
+            if let Some(entry) = self.scoped_cache.loaded_masters.get(&(epoch, master)) {
+                if let Ok(mut rt) = entry.share.runtime_slots.lock() {
+                    rt.loaded_spill_cache.remove(&slot_id);
+                    rt.detached_slots.remove(&slot_id);
+                }
+            }
+        }
+        for (epoch, master, chunk_id) in candidate_empty_chunks {
+            let still_used = self
+                .scoped_cache
+                .slot_index
+                .get(&(epoch, master))
+                .is_some_and(|m| m.values().any(|loc| loc.chunk_id == chunk_id));
+            if !still_used {
+                self.remove_slot_chunk_blob(epoch, chunk_id, &master).await;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn check_scoped_reservation(
@@ -421,17 +1610,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         frame: &ConsumedNonceFrame,
     ) -> Result<(), String> {
         self.check_master_live(&frame.key_id)?;
-        if self.data.vetkd_mp12_payload.is_none()
-            && self.has_scoped_masters()?
-            && self
-                .scoped_store()?
-                .get(&address(
-                    SLOT,
-                    frame.epoch,
-                    u64::from(frame.bitmap),
-                    &frame.key_id,
-                ))
-                .is_none()
+        if self.imported_mode()
+            && !self.has_scoped_slot(frame.epoch, u64::from(frame.bitmap), &frame.key_id)
         {
             return Err("UNKNOWN_MASTER_OR_SLOT".into());
         }
@@ -464,6 +1644,16 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.check_master_live(master)?;
         let key = address(HEADER, self.data.epoch, 0, master);
         let record = self.scoped_store()?.get(&key).ok_or("UNKNOWN_MASTER")?;
+        let dk_hash = kem_dk_hash(&self.data);
+        if let Some(&(cached_hash, cached_anchor)) = self
+            .scoped_cache
+            .verified_anchors
+            .get(&(self.data.epoch, *master))
+        {
+            if cached_hash == dk_hash && record.get(..32) == Some(cached_anchor.as_slice()) {
+                return Ok(cached_anchor);
+            }
+        }
         let anchor = record.get(..32).ok_or("truncated vetKD header")?;
         // Authenticate the header before treating it as evidence of custody.
         let _raw = self.data.open_material(&key, anchor, &record[32..])?;
@@ -551,13 +1741,13 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_runtime::{deterministic, Runner as _, Supervisor as _};
+    use commonware_runtime::{deterministic, Runner as _, Storage as _, Supervisor as _};
     use qtn_core::{pq_vetkd::run_pq_vetkd_dkg_with_rho, shamir::setup_pairwise_prf_network};
     use rand::SeedableRng;
 
     type Fixture = (ReplicaVetKdShare, ConsumedNonceFrame, VetKdDerivedBinding);
 
-    fn fixture(n: u8) -> (SignerVaultData, [u8; 32], Vec<Fixture>) {
+    fn fixture_with_slots(n: u8, pool_slots: usize) -> (SignerVaultData, [u8; 32], Vec<Fixture>) {
         let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(147);
         let books = setup_pairwise_prf_network(5, &mut rng);
         let data = SignerVaultData::generate_fresh_vetkd(
@@ -569,9 +1759,16 @@ mod tests {
         let rho = [47; 32];
         let mut fixtures = vec![];
         for tag in 1..=n {
-            let (mpk, mut shares) =
-                run_pq_vetkd_dkg_with_rho(1, 3, &[1, 2, 3, 4, 5], 1, &books, rho, &mut rng)
-                    .unwrap();
+            let (mpk, mut shares) = run_pq_vetkd_dkg_with_rho(
+                1,
+                3,
+                &[1, 2, 3, 4, 5],
+                pool_slots,
+                &books,
+                rho,
+                &mut rng,
+            )
+            .unwrap();
             let rep = shares.remove(&1).unwrap();
             let frame = ConsumedNonceFrame {
                 kind: NonceTombstoneKind::VetKdSession,
@@ -598,6 +1795,10 @@ mod tests {
             fixtures.push((rep, frame, binding));
         }
         (data, rho, fixtures)
+    }
+
+    fn fixture(n: u8) -> (SignerVaultData, [u8; 32], Vec<Fixture>) {
+        fixture_with_slots(n, 1)
     }
 
     #[test]
@@ -635,7 +1836,7 @@ mod tests {
                 let (other, tail, b2) = &fixtures[1];
                 let loaded = v.load_cached_vetkd_share(1, &other.mpk).unwrap();
                 v.append_unsynced_frame_for_fault_test(*tail).await.unwrap();
-                assert!(v.open_reserved_slot(&loaded, tail).is_err());
+                assert!(v.open_reserved_slot(&loaded, tail).await.is_err());
                 assert!(v.record_frame_binding(tail, b2).await.is_err());
                 (*f, b.clone(), *tail)
             });
@@ -687,7 +1888,6 @@ mod tests {
             let (_, first, b) = &fixtures[0];
             let (_, other, longer) = &fixtures[1];
             let (_, skipped, _) = &fixtures[2];
-            let slot = |f: &ConsumedNonceFrame| address(SLOT, 1, 0, &f.key_id);
             let scope = [52; 32];
             // Lifetime use is independent of the physical cursor. The third
             // key has no allocation in this epoch until the following block.
@@ -706,25 +1906,25 @@ mod tests {
                     .unwrap();
             let ttl = qtn_core::threshold::ATTEMPT_TTL;
             v.checkpoint(41 + ttl, [71; 32], 0, scope).await.unwrap();
-            assert!(v.scoped_store().unwrap().get(&slot(skipped)).is_some());
+            assert!(v.has_scoped_slot(1, 0, &skipped.key_id));
             v.checkpoint(42 + ttl, [72; 32], 0, scope).await.unwrap();
-            assert!(v.scoped_store().unwrap().get(&slot(skipped)).is_none());
+            assert!(!v.has_scoped_slot(1, 0, &skipped.key_id));
             v.checkpoint(101, [101; 32], 0, scope).await.unwrap();
             assert_eq!(v.frame_binding(first).unwrap().as_ref(), Some(b));
-            assert!(v.scoped_store().unwrap().get(&slot(first)).is_some());
+            assert!(v.has_scoped_slot(1, 0, &first.key_id));
             v.checkpoint(102, [102; 32], 0, scope).await.unwrap();
             drop(v);
             let mut v =
                 IsolatedSignerVault::open_with_rounds(ctx.child("after"), "prune", b"pass", 50)
                     .await
                     .unwrap();
-            assert!(v.scoped_store().unwrap().get(&slot(first)).is_none());
+            assert!(!v.has_scoped_slot(1, 0, &first.key_id));
             assert!(v.frame_binding(first).unwrap().is_none());
             assert!(v.record_frame_binding(first, b).await.is_err());
             assert!(v.record_authorized(*first).await.is_err());
             assert_eq!(v.consumed_vetkd_count(), 2);
             assert_eq!(v.frame_binding(other).unwrap().as_ref(), Some(longer));
-            assert!(v.scoped_store().unwrap().get(&slot(other)).is_some());
+            assert!(v.has_scoped_slot(1, 0, &other.key_id));
 
             // Simulate an old, unreshared header with its transport key gone.
             // The public rotation path still requires explicit reprovisioning.
@@ -743,8 +1943,8 @@ mod tests {
                 v.check_master_live(&other.key_id).unwrap_err(),
                 "MASTER_RETIRED"
             );
+            assert!(!v.has_scoped_slot(1, 0, &other.key_id));
             let store = v.scoped_store().unwrap();
-            assert!(store.get(&slot(other)).is_none());
             assert!(store.get(&address(HEADER, 1, 0, &other.key_id)).is_none());
             assert!(store.get(&address(BINDING, 1, 1, &other.key_id)).is_none());
             assert!(store.get(&address(HEADER, 1, 0, &first.key_id)).is_some());
@@ -785,10 +1985,12 @@ mod tests {
                 .await
                 .unwrap();
                 let loaded = v.load_cached_vetkd_share(1, &rep.mpk).unwrap();
-                assert!(v.open_reserved_slot(&loaded, f).is_err());
+                let loaded_again = v.load_cached_vetkd_share(1, &rep.mpk).unwrap();
+                assert!(Arc::ptr_eq(&loaded, &loaded_again));
+                assert!(v.open_reserved_slot(&loaded, f).await.is_err());
                 assert!(v.record_frame_binding(f, b).await.is_err());
                 v.record_authorized(*f).await.unwrap();
-                v.open_reserved_slot(&loaded, f).unwrap();
+                v.open_reserved_slot(&loaded, f).await.unwrap();
                 v.record_frame_binding(f, b).await.unwrap();
                 assert!(v.is_vetkd_session_consumed_for(&f.key_id, f.primary_id));
                 assert_eq!(v.consumed_vetkd_count(), i + 1);
@@ -846,6 +2048,411 @@ mod tests {
             let (other, next, b) = &fixtures[1];
             assert!(v.load_cached_vetkd_share(1, &other.mpk).is_ok());
             assert_eq!(v.frame_binding(next).unwrap().as_ref(), Some(b));
+        });
+    }
+
+    #[test]
+    fn multi_master_chunked_blob_storage_64_slots_x_5_masters_and_cache() {
+        // 5 masters × 64 slots = 320 encrypted slots (~26 MiB) stored strictly in on-disk
+        // chunked blobs, never inside Metadata RAM!
+        let (data, rho, fixtures) = fixture_with_slots(5, 64);
+        deterministic::Runner::seeded(151).start(|ctx| async move {
+            let mut v = IsolatedSignerVault::create_with_rounds(
+                ctx.child("writer"),
+                "chunked64",
+                data,
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            for (rep, f, _) in &fixtures {
+                let anchor = rep.public_anchor.anchor_commitment(1, 1).unwrap();
+                v.import_vetkd_master(&f.key_id, &rho, &anchor, rep)
+                    .await
+                    .unwrap();
+            }
+            // Verify ZERO raw SLOT (tag=43) / BINDING / OBSERVED records live in `vetkd_slots`
+            // (hot-path BINDING & OBSERVED live strictly in the tiny `scoped_runtime_meta` partition!).
+            let raw_slot_keys = v
+                .scoped_store()
+                .unwrap()
+                .keys()
+                .filter(|k| matches!(k.as_ref()[0], SLOT | BINDING | OBSERVED))
+                .count();
+            assert_eq!(raw_slot_keys, 0, "static slots & runtime metadata must stay separated");
+            // Verify 5 chunk blobs exist on disk (1 per master for 64 slots).
+            let blobs = v
+                .storage_ctx
+                .scan(&v.slot_blob_partition)
+                .await
+                .unwrap();
+            assert_eq!(blobs.len(), 5);
+
+            // Exercise O(1) cache hits + random slot reads (0, 31, 63) across all 5 masters.
+            for (i, (rep, f, _)) in fixtures.iter().enumerate() {
+                let loaded1 = v.load_cached_vetkd_share(1, &rep.mpk).unwrap();
+                let loaded2 = v.load_cached_vetkd_share(1, &rep.mpk).unwrap();
+                assert!(Arc::ptr_eq(&loaded1, &loaded2));
+                assert!(loaded1.has_available_slot(0));
+                assert!(loaded1.has_available_slot(63));
+                let slot_id = match i % 3 {
+                    0 => 0u32,
+                    1 => 31u32,
+                    _ => 63u32,
+                };
+                let frame = ConsumedNonceFrame {
+                    bitmap: slot_id,
+                    ..*f
+                };
+                v.record_authorized(frame).await.unwrap();
+                assert!(!loaded1.has_available_slot(u64::from(slot_id)));
+                v.open_reserved_slot(&loaded1, &frame).await.unwrap();
+            }
+
+            // Expire all 64 slots of master 0 via prefix observation + ATTEMPT_TTL and verify
+            // its chunk blob is physically unlinked from storage!
+            let k0 = fixtures[0].1.key_id;
+            let scope = [77; 32];
+            v.checkpoint_master(10, [10; 32], 64, 64, scope, ByteArray::new(k0))
+                .await
+                .unwrap();
+            v.checkpoint(
+                10 + qtn_core::threshold::ATTEMPT_TTL + 1,
+                [11; 32],
+                0,
+                scope,
+            )
+            .await
+            .unwrap();
+            assert!(!v.has_scoped_slot(1, 0, &k0));
+            assert!(!v.has_scoped_slot(1, 63, &k0));
+            let blobs_after = v
+                .storage_ctx
+                .scan(&v.slot_blob_partition)
+                .await
+                .unwrap();
+            assert_eq!(blobs_after.len(), 4, "drained chunk blob must be unlinked");
+
+            // Cold reopen must recover remaining 4 masters × 64 slots cleanly.
+            drop(v);
+            let mut v = IsolatedSignerVault::open_with_rounds(
+                ctx.child("reader"),
+                "chunked64",
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            assert!(!v.has_scoped_slot(1, 0, &k0));
+            let (rep1, f1, _) = &fixtures[1];
+            let loaded = v.load_cached_vetkd_share(1, &rep1.mpk).unwrap();
+            assert!(loaded.has_available_slot(62));
+            let f_next = ConsumedNonceFrame {
+                primary_id: 2,
+                sub_slot: 2,
+                bitmap: 62,
+                ..*f1
+            };
+            v.record_authorized(f_next).await.unwrap();
+            v.open_reserved_slot(&loaded, &f_next).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn scoped_vault_blocks_legacy_dkg_pool_and_unbacked_sessions() {
+        let (data, rho, fixtures) = fixture(1);
+        deterministic::Runner::seeded(149).start(|ctx| async move {
+            let mut v = IsolatedSignerVault::create_with_rounds(
+                ctx.child("writer"),
+                "iso",
+                data.clone(),
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            let (rep, frame, _) = &fixtures[0];
+            // Even an empty imported-mode vault must refuse unbacked VetKdSession WAL writes.
+            assert_eq!(
+                v.record_authorized(*frame).await.unwrap_err(),
+                "UNKNOWN_MASTER_OR_SLOT"
+            );
+            let anchor = rep.public_anchor.anchor_commitment(1, 1).unwrap();
+            v.import_vetkd_master(&frame.key_id, &rho, &anchor, rep)
+                .await
+                .unwrap();
+            assert!(v.has_scoped_masters().unwrap());
+            assert!(v.stage_pool(&data, b"pass").await.is_err());
+            let mut legacy = data.clone();
+            legacy.vetkd_mp12_payload = Some(ByteBuf::from(
+                try_replica_vetkd_share_to_vault_bytes(rep)
+                    .unwrap()
+                    .to_vec(),
+            ));
+            assert!(v.install_dkg(legacy.clone(), b"pass").await.is_err());
+            v.retire_imported_vetkd_master(&frame.key_id, 200)
+                .await
+                .unwrap();
+            // Even after all masters retire, RETIRED tombstones preserve scoped-vault isolation.
+            assert!(v.has_scoped_masters().unwrap());
+            assert!(v.stage_pool(&data, b"pass").await.is_err());
+            assert!(v.install_dkg(legacy, b"pass").await.is_err());
+            let mut other_master = *frame;
+            other_master.key_id = [99; 32];
+            assert_eq!(
+                v.record_authorized(other_master).await.unwrap_err(),
+                "UNKNOWN_MASTER_OR_SLOT"
+            );
+        });
+    }
+
+    #[test]
+    fn multi_master_cross_epoch_batch_handover_preserves_dispute_retention() {
+        use fips203::traits::KeyGen as _;
+        use qtn_core::pq_vetkd::reshare_pq_vetkd_committee_with_ids;
+
+        let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(505);
+        let books_e1 = setup_pairwise_prf_network(5, &mut rng);
+        let books_e2 = setup_pairwise_prf_network(5, &mut rng);
+        let data = SignerVaultData::generate_fresh_vetkd(
+            1,
+            1,
+            Zeroizing::new(vec![]),
+            books_e1[&1].peer_seeds.clone(),
+        );
+        let rho = [88u8; 32];
+        let mut e1_reps = Vec::new();
+        let mut e2_reps = Vec::new();
+        for _ in 0..3 {
+            let (mpk, shares_e1) = run_pq_vetkd_dkg_with_rho(
+                1,
+                3,
+                &[1, 2, 3, 4, 5],
+                4,
+                &books_e1,
+                rho,
+                &mut rng,
+            )
+            .unwrap();
+            let (mpk2, mut shares_e2) = reshare_pq_vetkd_committee_with_ids(
+                &shares_e1,
+                2,
+                3,
+                &[1, 2, 3, 4, 5],
+                4,
+                &books_e2,
+                &mut rng,
+            )
+            .unwrap();
+            assert_eq!(mpk.master_key_id().unwrap(), mpk2.master_key_id().unwrap());
+            e1_reps.push((mpk.master_key_id().unwrap(), shares_e1[&1].clone()));
+            e2_reps.push((mpk2.master_key_id().unwrap(), shares_e2.remove(&1).unwrap()));
+        }
+        let (ek2, dk2) = ml_kem_768::KG::try_keygen().unwrap();
+        let new_kem_ek = ek2.into_bytes();
+        let new_kem_dk = Zeroizing::new(dk2.into_bytes());
+        let new_seeds = books_e2[&1].peer_seeds.clone();
+
+        deterministic::Runner::seeded(509).start(|ctx| async move {
+            let mut v = IsolatedSignerVault::create_with_rounds(
+                ctx.child("writer"),
+                "handover",
+                data,
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            for (kid, rep) in &e1_reps {
+                let anchor = rep.public_anchor.anchor_commitment(1, 1).unwrap();
+                v.import_vetkd_master(kid, &rho, &anchor, rep)
+                    .await
+                    .unwrap();
+            }
+
+            // Record an epoch-1 derivation & dispute retention binding on master 0 (`retain_through = 150`).
+            let k0 = e1_reps[0].0;
+            let e1_frame = ConsumedNonceFrame {
+                kind: NonceTombstoneKind::VetKdSession,
+                key_slot: ThresholdKeySlot::VetKd,
+                epoch: 1,
+                primary_id: 1,
+                sub_slot: 1,
+                bitmap: 0,
+                key_id: k0,
+                request_digest: [0x11; 32],
+                binding_digest: [0x22; 32],
+            };
+            let e1_binding = VetKdDerivedBinding {
+                decision: ByteArray::new(e1_frame.binding_digest),
+                epoch: 1,
+                session_id: 1,
+                slot_id: 0,
+                delta_z_digest: ByteArray::new([0x33; 32]),
+                transcript_digest: ByteArray::new([0x44; 32]),
+                output_digest: ByteArray::new([0x55; 32]),
+                retain_through: 150,
+                path: None,
+            };
+            let loaded_e1 = v.load_cached_vetkd_share(1, &e1_reps[0].1.mpk).unwrap();
+            v.record_authorized(e1_frame).await.unwrap();
+            v.open_reserved_slot(&loaded_e1, &e1_frame).await.unwrap();
+            v.record_frame_binding(&e1_frame, &e1_binding).await.unwrap();
+
+            // Incomplete handover (only 2 of 3 live masters) MUST fail atomically without mutating epoch!
+            let partial: Vec<([u8; 32], [u8; 32], &ReplicaVetKdShare)> = e2_reps[..2]
+                .iter()
+                .map(|(kid, rep)| (*kid, rep.public_anchor.anchor_commitment(2, 1).unwrap(), rep))
+                .collect();
+            assert!(v
+                .rotate_scoped_masters_batch(
+                    2,
+                    [0x77; 32],
+                    new_seeds.clone(),
+                    new_kem_ek,
+                    new_kem_dk.clone(),
+                    &rho,
+                    &partial,
+                    b"pass",
+                )
+                .await
+                .unwrap_err()
+                .contains("INCOMPLETE_SCOPED_BATCH_HANDOVER"));
+            assert_eq!(v.data.epoch, 1);
+
+            // Complete batch handover across ALL 3 live masters atomically!
+            let full: Vec<([u8; 32], [u8; 32], &ReplicaVetKdShare)> = e2_reps
+                .iter()
+                .map(|(kid, rep)| (*kid, rep.public_anchor.anchor_commitment(2, 1).unwrap(), rep))
+                .collect();
+            v.rotate_scoped_masters_batch(
+                2,
+                [0x77; 32],
+                new_seeds,
+                new_kem_ek,
+                new_kem_dk,
+                &rho,
+                &full,
+                b"pass",
+            )
+            .await
+            .unwrap();
+            assert_eq!(v.data.epoch, 2);
+
+            // Prior-epoch chunk blobs & headers are erased; only the 3 epoch-2 chunk blobs remain!
+            let blobs = v
+                .storage_ctx
+                .scan(&v.slot_blob_partition)
+                .await
+                .unwrap();
+            assert_eq!(blobs.len(), 3, "epoch-1 chunk blobs must be physically unlinked");
+            assert!(!v.has_scoped_slot(1, 0, &k0));
+            assert!(v.has_scoped_slot(2, 0, &k0));
+
+            // Epoch-1 dispute retention BINDING MUST survive kem_dk rotation & block premature retirement!
+            assert_eq!(v.frame_binding(&e1_frame).unwrap(), Some(e1_binding.clone()));
+            assert_eq!(
+                v.retire_imported_vetkd_master(&k0, 150).await.unwrap_err(),
+                "VETKD_DISPUTE_RETENTION"
+            );
+
+            // Cold restart verifies epoch-2 persistence, all 3 masters usable, and epoch-1 binding readable!
+            drop(v);
+            let mut v = IsolatedSignerVault::open_with_rounds(
+                ctx.child("reader"),
+                "handover",
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            assert_eq!(v.data.epoch, 2);
+            assert_eq!(v.frame_binding(&e1_frame).unwrap(), Some(e1_binding));
+            for (i, (kid, rep2)) in e2_reps.iter().enumerate() {
+                let loaded = v.load_cached_vetkd_share(2, &rep2.mpk).unwrap();
+                // Per-master lifetime use index (`sub_slot`) never resets across epochs,
+                // while epoch-local `bitmap` (slot_id) resets cleanly to 0 in epoch 2.
+                if i == 0 {
+                    let reused_use = ConsumedNonceFrame {
+                        kind: NonceTombstoneKind::VetKdSession,
+                        key_slot: ThresholdKeySlot::VetKd,
+                        epoch: 2,
+                        primary_id: 99,
+                        sub_slot: 1,
+                        bitmap: 0,
+                        key_id: *kid,
+                        request_digest: [0xEE; 32],
+                        binding_digest: [0xEF; 32],
+                    };
+                    assert!(v.record_authorized(reused_use).await.is_err());
+                }
+                let f2 = ConsumedNonceFrame {
+                    kind: NonceTombstoneKind::VetKdSession,
+                    key_slot: ThresholdKeySlot::VetKd,
+                    epoch: 2,
+                    primary_id: 10 + i as u64,
+                    sub_slot: 2,
+                    bitmap: 0,
+                    key_id: *kid,
+                    request_digest: [0x60 + i as u8; 32],
+                    binding_digest: [0x70 + i as u8; 32],
+                };
+                v.record_authorized(f2).await.unwrap();
+                v.open_reserved_slot(&loaded, &f2).await.unwrap();
+            }
+
+            // Once height > 150, `expire_imported_slots` reclaims the epoch-1 dispute binding!
+            v.checkpoint(151, [151; 32], 0, [99; 32]).await.unwrap();
+            assert_eq!(v.frame_binding(&e1_frame).unwrap(), None);
+            v.retire_imported_vetkd_master(&k0, 151).await.unwrap();
+
+            // Simulate an orphaned VSK1 chunk blob (e.g. from a mid-import or mid-rotation crash)
+            // plus a stale prior-epoch HEADER; cold reopen MUST self-heal both automatically!
+            v.write_slot_chunk_blob(1, 7, &[0xAB; 32], vec![0xDE, 0xAD, 0xBE, 0xEF])
+                .await
+                .unwrap();
+            v.vetkd_slots
+                .as_mut()
+                .unwrap()
+                .put(address(HEADER, 1, 0, &[0xAB; 32]), vec![0u8; 40]);
+            v.sync_scoped().await.unwrap();
+            drop(v);
+            let mut v = IsolatedSignerVault::open_with_rounds(
+                ctx.child("self_heal"),
+                "handover",
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            let healed_blobs = v
+                .storage_ctx
+                .scan(&v.slot_blob_partition)
+                .await
+                .unwrap();
+            assert_eq!(
+                healed_blobs.len(),
+                2,
+                "open must self-heal orphaned chunk blobs (only k1 & k2 epoch-2 remain)"
+            );
+            assert!(v
+                .scoped_store()
+                .unwrap()
+                .get(&address(HEADER, 1, 0, &[0xAB; 32]))
+                .is_none());
+
+            // `erase_superseded` must also erase scoped headers & chunk blobs for the current epoch.
+            v.erase_superseded(b"pass").await.unwrap();
+            assert_eq!(
+                v.storage_ctx
+                    .scan(&v.slot_blob_partition)
+                    .await
+                    .unwrap()
+                    .len(),
+                0,
+                "erase_superseded must unlink all scoped chunk blobs for the erased epoch"
+            );
         });
     }
 }

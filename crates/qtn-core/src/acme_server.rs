@@ -6186,6 +6186,41 @@ impl AcmeGatewayState {
     }
 }
 
+fn cached_mpk_cbor_hex(mpk: &VetKdIbeMasterPublicKeyV3) -> Result<String, (u16, String)> {
+    use std::collections::VecDeque;
+    use std::sync::{Mutex, OnceLock};
+    type Key = (u8, [u8; 32], [u8; 32], usize, usize, usize);
+    static CACHE: OnceLock<Mutex<VecDeque<(Key, Arc<String>)>>> = OnceLock::new();
+    let key = (
+        mpk.version,
+        *mpk.rho_a,
+        *mpk.mpk_digest,
+        mpk.threshold,
+        mpk.num_parties,
+        mpk.dealer_count,
+    );
+    let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
+    if let Some(hit) = cache
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| Arc::clone(v))
+    {
+        return Ok((*hit).clone());
+    }
+    let bytes = cbor2::to_canonical_vec(mpk).map_err(|e| (500, e.to_string()))?;
+    let encoded = Arc::new(hex::encode(bytes));
+    let mut guard = cache.lock().unwrap();
+    if !guard.iter().any(|(k, _)| *k == key) {
+        if guard.len() >= 16 {
+            guard.pop_back();
+        }
+        guard.push_front((key, Arc::clone(&encoded)));
+    }
+    Ok((*encoded).clone())
+}
+
 fn state_proof_json_from_index(
     idx: &CachedV8ProofIndex,
     state_key: &Hash256,
@@ -7121,28 +7156,104 @@ fn handle_http_connection(
         return;
     }
 
-    // Project only the single K0 actually committed in GLOBAL. Never label
-    // the simulator's use counter as a Protocol 21 budget or fabricate routes.
+    // Project legacy K0 from GLOBAL and any registered bounded multi-master directory
+    // records from NS_VETKD_KEY (`id = [0]` directory summary, `id = [2, K]` master record).
     if req.method == "GET"
         && (req.path == "/pki/vetkd/keys" || req.path.starts_with("/pki/vetkd/keys/"))
     {
         let result = (|| -> Result<Value, (u16, String)> {
             let requested = req.path.strip_prefix("/pki/vetkd/keys/");
-            let (idx, key, mpk) = {
+            let (idx, legacy_key, mpk, dir_opt, master_rec_opt) = {
                 let st = shared_state.lock().unwrap();
-                let key = hex::encode(*st.chain.threshold_accounting.master.master_key_id);
-                if requested.is_some_and(|id| id != key) {
-                    return Err((404, "UNKNOWN_MASTER".into()));
+                let legacy_key = hex::encode(*st.chain.threshold_accounting.master.master_key_id);
+                let dir_opt = st.chain.vetkd_directory.clone();
+                if let Some(req_id) = requested {
+                    if req_id == legacy_key {
+                        (
+                            st.get_or_build_v8_proof_index()?,
+                            legacy_key,
+                            Some(st.chain.vetkd_mpk.clone()),
+                            dir_opt,
+                            None,
+                        )
+                    } else {
+                        let parsed = hex::decode(req_id)
+                            .ok()
+                            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+                            .ok_or_else(|| (404, "UNKNOWN_MASTER".to_string()))?;
+                        let rec = st
+                            .chain
+                            .vetkd_masters
+                            .get(&parsed)
+                            .cloned()
+                            .ok_or_else(|| (404, "UNKNOWN_MASTER".to_string()))?;
+                        (
+                            st.get_or_build_v8_proof_index()?,
+                            legacy_key,
+                            Some(rec.mpk.clone()),
+                            dir_opt,
+                            Some(rec),
+                        )
+                    }
+                } else {
+                    (
+                        st.get_or_build_v8_proof_index()?,
+                        legacy_key,
+                        None,
+                        dir_opt,
+                        None,
+                    )
                 }
-                let mpk = requested.map(|_| st.chain.vetkd_mpk.clone());
-                (st.get_or_build_v8_proof_index()?, key, mpk)
             };
-            let mut body =
-                state_proof_json_from_index(&idx, &crate::state_delta::global_state_key())?;
-            body["legacyMasterKeyId"] = json!(key);
+            let mut body = if let Some(ref rec) = master_rec_opt {
+                state_proof_json_from_index(
+                    &idx,
+                    &crate::state_delta::vetkd_master_state_key(&rec.master_key_id),
+                )?
+            } else {
+                state_proof_json_from_index(&idx, &crate::state_delta::global_state_key())?
+            };
+            body["legacyMasterKeyId"] = json!(legacy_key);
+            if let Some(dir) = dir_opt {
+                if let Ok(dir_proof) = state_proof_json_from_index(
+                    &idx,
+                    &crate::state_delta::vetkd_directory_state_key(),
+                ) {
+                    body["directoryProof"] = dir_proof;
+                }
+                let entries: Vec<Value> = dir
+                    .entries
+                    .iter()
+                    .map(|e| {
+                        json!({
+                            "masterKeyId": hex::encode(*e.master_key_id),
+                            "generation": e.generation,
+                            "mpkDigestHex": hex::encode(*e.mpk_digest),
+                            "activatedEpoch": e.activated_epoch,
+                            "status": format!("{:?}", e.status),
+                            "purpose": format!("{:?}", e.purpose),
+                        })
+                    })
+                    .collect();
+                body["directoryVersion"] = json!(dir.version);
+                body["activeIdentityKeyId"] = json!(dir.active_identity_key.map(|k| hex::encode(*k)));
+                body["masters"] = json!(entries);
+            }
+            if let Some(ref rec) = master_rec_opt {
+                body["masterKeyId"] = json!(hex::encode(*rec.master_key_id));
+                body["generation"] = json!(rec.generation);
+                body["activatedEpoch"] = json!(rec.activated_epoch);
+                body["status"] = json!(format!("{:?}", rec.status));
+                body["purpose"] = json!(format!("{:?}", rec.purpose));
+                if let Ok(b_proof) = state_proof_json_from_index(
+                    &idx,
+                    &crate::state_delta::vetkd_budget_state_key(&rec.master_key_id),
+                ) {
+                    body["budgetProof"] = b_proof;
+                }
+            }
             if let Some(mpk) = mpk {
-                let bytes = cbor2::to_canonical_vec(&mpk).map_err(|e| (500, e.to_string()))?;
-                body["mpkCborHex"] = json!(hex::encode(bytes));
+                body["mpkCborHex"] = json!(cached_mpk_cbor_hex(&mpk)?);
             }
             Ok(body)
         })();
@@ -7801,26 +7912,33 @@ fn handle_http_connection(
     if req.method == "GET"
         && (req.path.starts_with("/chain/timelock/utc/") || req.path.starts_with("/chain/timelock/"))
     {
-        if let Some(requested) = req.query.get("key_id") {
-            let key = *shared_state
-                .lock()
-                .unwrap()
-                .chain
-                .threshold_accounting
-                .master
-                .master_key_id;
-            if requested != &hex::encode(key) {
-                write_http_response(
-                    &mut stream,
-                    404,
-                    "Not Found",
-                    "application/json",
-                    &[],
-                    br#"{"error":"UNKNOWN_MASTER"}"#,
-                );
-                return;
+        let scoped_master: Option<[u8; 32]> = if let Some(requested) = req.query.get("key_id") {
+            let st = shared_state.lock().unwrap();
+            let legacy_key = *st.chain.threshold_accounting.master.master_key_id;
+            if requested == &hex::encode(legacy_key) {
+                None
+            } else {
+                let parsed = hex::decode(requested)
+                    .ok()
+                    .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
+                match parsed {
+                    Some(kid) if st.chain.vetkd_masters.contains_key(&kid) => Some(kid),
+                    _ => {
+                        write_http_response(
+                            &mut stream,
+                            404,
+                            "Not Found",
+                            "application/json",
+                            &[],
+                            br#"{"error":"UNKNOWN_MASTER"}"#,
+                        );
+                        return;
+                    }
+                }
             }
-        }
+        } else {
+            None
+        };
         let raw_secs = req
             .path
             .strip_prefix("/chain/timelock/utc/")
@@ -7834,7 +7952,12 @@ fn handle_http_connection(
             write_http_response(&mut stream, 400, "Bad Request", "application/json", &[], &body);
             return;
         };
-        let tl_key = crate::state_delta::timelock_utc_state_key(unlock_unix_secs);
+        let tl_key = match scoped_master {
+            Some(kid) => {
+                crate::state_delta::timelock_utc_key_scoped_state_key(&kid, unlock_unix_secs)
+            }
+            None => crate::state_delta::timelock_utc_state_key(unlock_unix_secs),
+        };
         let fetched = {
             let st = shared_state.lock().unwrap();
             let c = &st.chain;
@@ -8997,6 +9120,7 @@ fn handle_http_connection(
                                             height: next_h,
                                             timestamp_unix_ms: bft_ts_ms,
                                             packed_sk_cbor: ByteBuf::from(packed_cbor),
+                                            master_key_id: None,
                                         });
                                     }
                                 }

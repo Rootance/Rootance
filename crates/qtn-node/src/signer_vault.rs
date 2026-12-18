@@ -853,12 +853,15 @@ pub type SignerVault<E> = IsolatedSignerVault<E>;
 ///   `PageCache` pages) for crash-safe Nonce and `PQ-vetKD` session tombstones.
 pub struct IsolatedSignerVault<E: StorageContext> {
     kdf_rounds: u32,
+    storage_ctx: E,
+    slot_blob_partition: String,
     pub data: SignerVaultData,
     pub(crate) staged: Option<SignerVaultData>,
     pub(crate) using_staged: bool,
     vault_meta: Option<Metadata<E, U64, Vec<u8>>>,
     nonce_meta: Option<Metadata<E, U64, Vec<u8>>>,
     vetkd_slots: Option<Metadata<E, slots::SlotKey, Vec<u8>>>,
+    scoped_runtime_meta: Option<Metadata<E, slots::SlotKey, Vec<u8>>>,
     dispute_meta: Option<Metadata<E, material::DeliveryKey, Vec<u8>>>,
     wal: Option<FixedJournal<E, ConsumedNonceFrame>>,
     poisoned: bool,
@@ -868,6 +871,7 @@ pub struct IsolatedSignerVault<E: StorageContext> {
     consumed_any_slot_bundles: BTreeSet<u64>,
     legacy_vetkd_sessions: BTreeSet<u64>,
     cached_vetkd_share: Option<VerifiedPool>,
+    scoped_cache: masters::ScopedMasterRuntime,
 }
 
 // The public data field is also used by fixture builders. Compare the exact
@@ -1121,11 +1125,16 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
         let mut vault = Self {
             kdf_rounds,
+            storage_ctx: context.child("vetkd_slot_blobs"),
+            slot_blob_partition: format!("{partition_prefix}-vetkd-slot-blobs"),
             staged: None,
             using_staged: false,
             data,
             vault_meta: Some(vault_meta),
             vetkd_slots,
+            scoped_runtime_meta: Some(
+                material::partition(&context, partition_prefix, "vetkd_scoped_meta").await?,
+            ),
             nonce_meta: Some(material::partition(&context, partition_prefix, "nonce_stock").await?),
             dispute_meta: Some(
                 material::partition(&context, partition_prefix, "dispute_seeds").await?,
@@ -1138,6 +1147,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             consumed_any_slot_bundles: BTreeSet::new(),
             legacy_vetkd_sessions: BTreeSet::new(),
             cached_vetkd_share: None,
+            scoped_cache: masters::ScopedMasterRuntime::default(),
         };
         vault.replay_existing_wal().await?;
         vault.discard_interrupted().await?;
@@ -1161,6 +1171,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             vault.swap_staged()?;
         }
         vault.journal_index.retire();
+        vault.hydrate_scoped_cache()?;
+        vault.reconcile_scoped_storage_on_open().await?;
         Ok(vault)
     }
 
@@ -1217,11 +1229,16 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
         let mut vault = Self {
             kdf_rounds,
+            storage_ctx: context.child("vetkd_slot_blobs"),
+            slot_blob_partition: format!("{partition_prefix}-vetkd-slot-blobs"),
             staged: None,
             using_staged: false,
             data,
             vault_meta: Some(vault_meta),
             vetkd_slots,
+            scoped_runtime_meta: Some(
+                material::partition(&context, partition_prefix, "vetkd_scoped_meta").await?,
+            ),
             nonce_meta: Some(material::partition(&context, partition_prefix, "nonce_stock").await?),
             dispute_meta: Some(
                 material::partition(&context, partition_prefix, "dispute_seeds").await?,
@@ -1234,6 +1251,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             consumed_any_slot_bundles: BTreeSet::new(),
             legacy_vetkd_sessions: BTreeSet::new(),
             cached_vetkd_share: None,
+            scoped_cache: masters::ScopedMasterRuntime::default(),
         };
         vault.replay_existing_wal().await?;
         vault.discard_interrupted().await?;
@@ -1257,6 +1275,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             vault.swap_staged()?;
         }
         vault.journal_index.retire();
+        vault.hydrate_scoped_cache()?;
+        vault.reconcile_scoped_storage_on_open().await?;
         Ok(vault)
     }
 
@@ -1345,6 +1365,12 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                             .reserved_slots
                             .insert(u64::from(frame.bitmap), frame.primary_id);
                     }
+                    self.scoped_cache.note_reserved_slot(
+                        frame.epoch,
+                        &frame.key_id,
+                        u64::from(frame.bitmap),
+                        frame.primary_id,
+                    );
                 }
             }
             _ => {}
@@ -1795,6 +1821,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     ) -> Result<(), String> {
         if self.data.has_active_share()
             || self.data.offline.is_some()
+            || self.has_scoped_masters()?
             || self.data.key_slot != next.key_slot
             || self.data.node_id != next.node_id
             || self.data.epoch != next.epoch
@@ -1831,7 +1858,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         next: &SignerVaultData,
         pass: &[u8],
     ) -> Result<(), String> {
-        if next.node_id != self.data.node_id
+        if self.has_scoped_masters()?
+            || next.node_id != self.data.node_id
             || next.epoch != self.data.epoch
             || next.key_slot != ThresholdKeySlot::VetKd
             || self.data.key_slot != next.key_slot
@@ -1915,6 +1943,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         meta.put(vault_blob_meta_key(), sealed);
         self.vault_meta = Some(meta.sync().await.map_err(|e| format!("retire sync: {e}"))?);
         self.cached_vetkd_share = None;
+        self.scoped_cache.clear_epoch_caches();
         self.data = blank;
         self.poisoned = false;
         self.erase_vetkd_epoch(self.data.epoch).await?;
@@ -2959,10 +2988,10 @@ mod tests {
             let loaded = v.load_cached_vetkd_share(2, &master).unwrap();
             assert!(loaded.has_available_slot(440));
             assert!(loaded.perturbation_pool.is_empty());
-            assert!(v.open_reserved_slot(&loaded, &frame).is_err());
+            assert!(v.open_reserved_slot(&loaded, &frame).await.is_err());
             v.record_authorized(frame).await.unwrap();
             assert!(!loaded.has_available_slot(440));
-            v.open_reserved_slot(&loaded, &frame).unwrap();
+            v.open_reserved_slot(&loaded, &frame).await.unwrap();
             v.record_vetkd_derived_binding(&binding).await.unwrap();
             drop(loaded);
             drop(v);
@@ -2986,9 +3015,9 @@ mod tests {
                 .is_err());
             v.observe_legacy_slot_usage(2, 60, 439).unwrap();
             v.checkpoint(101, [1; 32], 810, [11; 32]).await.unwrap();
-            v.open_reserved_slot(&loaded, &frame).unwrap();
+            v.open_reserved_slot(&loaded, &frame).await.unwrap();
             v.checkpoint(102, [2; 32], 810, [11; 32]).await.unwrap();
-            assert!(v.open_reserved_slot(&loaded, &frame).is_err());
+            assert!(v.open_reserved_slot(&loaded, &frame).await.is_err());
             assert!(v.has_slot_record(&loaded, 439));
             assert!(!v.has_slot_record(&loaded, 438));
             assert!(v

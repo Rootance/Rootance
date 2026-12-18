@@ -2581,10 +2581,19 @@ fn run() -> Result<(), String> {
                     if response.status != 200 {
                         return Err(format!("vetKD key directory HTTP {}", response.status));
                     }
-                    let body = serde_json::from_slice(&response.body).map_err(|e| e.to_string())?;
-                    let (height, mpk) = qtn_core::light_client::verify_vetkd_legacy_key_json(
-                        &body, &chain, minimum, &pin, &key,
-                    )?;
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&response.body).map_err(|e| e.to_string())?;
+                    let (height, mpk) = if body.get("masterKeyId").is_some() {
+                        let (h, _rec, validated) =
+                            qtn_core::light_client::verify_vetkd_master_json(
+                                &body, &chain, minimum, &pin, &key,
+                            )?;
+                        (h, validated)
+                    } else {
+                        qtn_core::light_client::verify_vetkd_legacy_key_json(
+                            &body, &chain, minimum, &pin, &key,
+                        )?
+                    };
                     let bytes = cbor2::to_canonical_vec(mpk.raw_mpk()).map_err(|e| e.to_string())?;
                     fs::write(&out, bytes).map_err(|e| e.to_string())?;
                     println!("{}", json!({"masterKeyId": hex::encode(key),

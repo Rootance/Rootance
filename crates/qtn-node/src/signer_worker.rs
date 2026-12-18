@@ -187,7 +187,7 @@ impl<E: Context> IsolatedSignerVault<E> {
         }
         let frame = derivation_frame(d)?;
         self.record_authorized(frame).await?;
-        self.open_reserved_slot(&rep, &frame)?;
+        self.open_reserved_slot(&rep, &frame).await?;
         auth.call()?;
         let (state, round0_msg) = InteractiveObliviousSampleG::start_prepared(
             &rep,
@@ -269,7 +269,7 @@ impl<E: Context> IsolatedSignerVault<E> {
         };
         session.check_local_roots(&rep, &auth.state.pairwise_seed_commitments)?;
         auth.call()?;
-        self.open_reserved_slot(&rep, &frame)?;
+        self.open_reserved_slot(&rep, &frame).await?;
         let contrib = session.contribute(&rep, delta_z_packed, key.raw_sk_bytes())?;
         let claim = contrib.claim()?;
         // `V02`: Persist `(decision, epoch, session_id, slot_id, delta_z_digest, transcript_digest, output_digest)`
@@ -366,7 +366,7 @@ impl<E: Context> IsolatedSignerVault<E> {
         };
         session.check_local_roots(&rep, &auth.state.pairwise_seed_commitments)?;
         auth.call()?;
-        self.open_reserved_slot(&rep, &frame)?;
+        self.open_reserved_slot(&rep, &frame).await?;
         let contrib = session.prove_bound_dispute(
             &rep,
             delta_z_packed,
@@ -437,7 +437,7 @@ impl<E: Context> IsolatedSignerVault<E> {
             tpk: &input.tpk,
             versions: pair_versions,
         };
-        self.open_reserved_slot(&rep, &frame)?;
+        self.open_reserved_slot(&rep, &frame).await?;
         let contrib = session.prove_bound_dispute(
             &rep,
             delta_z_packed,

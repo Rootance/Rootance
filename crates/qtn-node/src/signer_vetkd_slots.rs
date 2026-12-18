@@ -145,7 +145,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             })
     }
 
-    pub(crate) fn open_reserved_slot(
+    pub(crate) async fn open_reserved_slot(
         &self,
         rep: &ReplicaVetKdShare,
         frame: &ConsumedNonceFrame,
@@ -166,7 +166,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .get(&id)
             .ok_or("unanchored vetKD slot")?;
         if self.data.vetkd_mp12_payload.is_none() {
-            return self.open_imported_slot(rep, frame, com);
+            return self.open_imported_slot(rep, frame, com).await;
         }
         let key = slot_key(rep.epoch, id, com);
         let record = self
@@ -188,15 +188,15 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .filter(|k| k.as_ref()[0] == 42 && k.as_ref()[1..9] == epoch.to_be_bytes())
             .cloned()
             .collect();
-        if keys.is_empty() {
-            return Ok(());
+        if !keys.is_empty() {
+            for key in keys {
+                store.remove(&key);
+            }
+            self.poisoned = true;
+            sync(&mut self.vetkd_slots).await?;
+            self.poisoned = false;
         }
-        for key in keys {
-            store.remove(&key);
-        }
-        self.poisoned = true;
-        sync(&mut self.vetkd_slots).await?;
-        self.poisoned = false;
+        self.erase_scoped_epoch(epoch).await?;
         Ok(())
     }
 

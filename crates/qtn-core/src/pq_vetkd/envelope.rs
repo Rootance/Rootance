@@ -144,18 +144,35 @@ impl ValidatedVetKdMpk {
         }
         let tag = e.canonical_scope()?;
         let binding = header_digest(expected_chain, e.master_key_id, &e.scope, &e.identity)?;
-        decrypt_cached(
+        decrypt_cached_owned(
             &binding,
             sk,
-            &VetKdIbeCiphertextV3 {
-                version: VETKD_IBE_CT_VERSION,
-                canister_scope: tag,
-                identity: e.identity,
-                kem_packed: e.kem_packed,
-                encrypted_payload: e.encrypted_payload,
-                aead_tag: e.aead_tag,
-            },
+            &tag,
+            &e.identity,
+            &e.kem_packed,
+            e.encrypted_payload.into_vec(),
+            &e.aead_tag,
         )
+    }
+}
+
+/// Write canonical CBOR major-type-2 (byte string) header for `len` into `out`.
+fn write_canonical_bstr_header(len: usize, out: &mut Vec<u8>) {
+    let n = len as u64;
+    if n < 24 {
+        out.push(0x40 | (n as u8));
+    } else if n <= u8::MAX as u64 {
+        out.push(0x58);
+        out.push(n as u8);
+    } else if n <= u16::MAX as u64 {
+        out.push(0x59);
+        out.extend_from_slice(&(n as u16).to_be_bytes());
+    } else if n <= u32::MAX as u64 {
+        out.push(0x5a);
+        out.extend_from_slice(&(n as u32).to_be_bytes());
+    } else {
+        out.push(0x5b);
+        out.extend_from_slice(&n.to_be_bytes());
     }
 }
 
@@ -170,12 +187,61 @@ impl VetKdEnvelope {
         Ok(tag)
     }
 
+    /// Verify exact RFC 8949 canonical CBOR layout without re-allocating or copying
+    /// `kem_packed` (`40.6 KiB`) or arbitrarily large `encrypted_payload`.
+    fn matches_canonical_wire(&self, bytes: &[u8]) -> Result<bool, String> {
+        let mut head = Vec::with_capacity(128 + self.chain_id.len() + self.identity.len());
+        head.push(0xa9); // 9-entry map
+        head.extend_from_slice(&[0x01, 0x18, ENVELOPE_FORMAT]); // 1 => 0x51
+        head.extend_from_slice(&[0x02, EXACT_SUITE]); // 2 => 1
+        head.push(0x03);
+        cbor2::to_canonical_vec_into(&self.chain_id, &mut head).map_err(|e| e.to_string())?;
+        head.extend_from_slice(&[0x04, 0x58, 0x20]);
+        head.extend_from_slice(&*self.master_key_id);
+        head.push(0x05);
+        cbor2::to_canonical_vec_into(&self.scope, &mut head).map_err(|e| e.to_string())?;
+        head.push(0x06);
+        cbor2::to_canonical_vec_into(&self.identity, &mut head).map_err(|e| e.to_string())?;
+        head.push(0x07);
+        write_canonical_bstr_header(self.kem_packed.len(), &mut head);
+
+        let mut mid = Vec::with_capacity(10);
+        mid.push(0x08);
+        write_canonical_bstr_header(self.encrypted_payload.len(), &mut mid);
+
+        let tail_hdr = [0x09u8, 0x50u8]; // key 9 => 16-byte bstr
+        let total_len = head
+            .len()
+            .checked_add(self.kem_packed.len())
+            .and_then(|v| v.checked_add(mid.len()))
+            .and_then(|v| v.checked_add(self.encrypted_payload.len()))
+            .and_then(|v| v.checked_add(tail_hdr.len()))
+            .and_then(|v| v.checked_add(16));
+        if total_len != Some(bytes.len()) {
+            return Ok(false);
+        }
+        let mut pos = 0usize;
+        let check = |pos: &mut usize, expected: &[u8]| -> bool {
+            let end = *pos + expected.len();
+            let ok = bytes.get(*pos..end) == Some(expected);
+            *pos = end;
+            ok
+        };
+        Ok(check(&mut pos, &head)
+            && check(&mut pos, &self.kem_packed)
+            && check(&mut pos, &mid)
+            && check(&mut pos, &self.encrypted_payload)
+            && check(&mut pos, &tail_hdr)
+            && check(&mut pos, &*self.aead_tag)
+            && pos == bytes.len())
+    }
+
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, String> {
         let e: Self = cbor2::from_slice(bytes).map_err(|e| e.to_string())?;
         if e.format != ENVELOPE_FORMAT
             || e.suite != EXACT_SUITE
             || e.kem_packed.len() != VETKD_CT_KEM_PACKED_BYTES
-            || cbor2::to_canonical_vec(&e).map_err(|e| e.to_string())? != bytes
+            || !e.matches_canonical_wire(bytes)?
         {
             return Err("INVALID_VETKD_ENVELOPE".into());
         }
@@ -354,7 +420,7 @@ mod tests {
             };
             assert!(handle.decrypt(&sk, &stripped).is_err());
             let mut bad = mpk;
-            bad.b_packed.as_mut()[5] ^= 1;
+            Arc::make_mut(&mut bad.b_packed).as_mut()[5] ^= 1;
             assert!(bad.master_key_id().is_err());
             let legacy = handle.encrypt(&tag, "public", b"legacy", &mut rng).unwrap();
             assert!(vetkd_ibe_decrypt(&bad, &sk, &legacy).is_err());
@@ -466,7 +532,7 @@ mod tests {
         assert!(dir.for_extraction(id(3), &business).is_ok());
         for (a, _, ct) in &handles {
             for (b, sk, _) in &handles {
-                assert!(Arc::ptr_eq(&a.cached.pub_mats, &b.cached.pub_mats));
+                assert!(Arc::ptr_eq(&a.cached.a0, &b.cached.a0));
                 if a.master_key_id() != b.master_key_id() {
                     let mut swapped = ct.clone();
                     swapped.master_key_id = ByteArray::new(b.master_key_id());
@@ -474,5 +540,31 @@ mod tests {
                 }
             }
         }
+        // Exhausting free() via recovery/targeted before used_new reaches 60% must
+        // still allow switching the identity master (no rotation deadlock).
+        let mut dir2 = PinnedDirectory::new(chain, &handles[0].0).unwrap();
+        dir2.publish(1, 1, Purpose::Identity, id(3), handles[3].0.clone())
+            .unwrap();
+        let mut drained = MasterBudget::prepare(id(3).into(), Purpose::Identity).unwrap();
+        drained.recovery += drained.free().unwrap();
+        assert_eq!(drained.used_new, 0);
+        assert_eq!(drained.free().unwrap(), 0);
+        assert!(drained.plan_identity_successor().unwrap());
+        assert!(drained.should_switch_identity().unwrap());
+        dir2.switch_identity(2, 2, &drained, id(4), handles[4].0.clone())
+            .unwrap();
+        assert_eq!(dir2.select(&business).unwrap().master_key_id(), id(4));
+
+        // Zero-copy canonical wire verifier rejects non-canonical framing and trailing bytes.
+        let canonical = cbor2::to_canonical_vec(&handles[0].2).unwrap();
+        assert!(VetKdEnvelope::from_canonical_bytes(&canonical).is_ok());
+        let mut trailing = canonical.clone();
+        trailing.push(0x00);
+        assert!(VetKdEnvelope::from_canonical_bytes(&trailing).is_err());
+        // Replace key-2 value `0x01` with non-minimal 2-byte integer `0x18 0x01`.
+        let mut non_minimal = canonical[..4].to_vec();
+        non_minimal.extend_from_slice(&[0x18, 0x01]);
+        non_minimal.extend_from_slice(&canonical[5..]);
+        assert!(VetKdEnvelope::from_canonical_bytes(&non_minimal).is_err());
     }
 }

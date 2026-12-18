@@ -1098,7 +1098,7 @@ impl Network {
             })
             .collect::<Result<BTreeMap<_, _>, String>>()?;
         let tr = if plan.width == 0 {
-            if v.data.has_active_share() || v.data.offline.is_some() {
+            if v.data.has_active_share() || v.data.offline.is_some() || v.has_scoped_masters()? {
                 return Err("DKG needs an unprovisioned vault".into());
             }
             None

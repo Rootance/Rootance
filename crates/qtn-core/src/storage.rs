@@ -28,13 +28,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
-/// Clean-Slate V3.5 / RFC-004 (`L1HeaderTiledLog` RFC 9162 block header transparency log,
-/// `SimplexHeader`, surgical PQ detached witnesses & `CanonicalTxEntry::tx_id() == signing_digest()`,
-/// intra-block RFC 9162 subtrees, two-layer asymmetric `FinalityAggregateAir` landmarks, and
-/// `Accept: application/cbor` 0-signature `"simplex-landmark"` proofs). Version 23 commits
-/// `StrongBeacon` seeds by ciphertext digest (`BBUF` key 5, compact seed entries and signing
-/// digests) and adds expiring dACME sampling checkpoints under `NS_BEACON`.
-pub const STORAGE_SCHEMA_VERSION: u32 = 23;
+/// Clean-Slate V3.5 / RFC-004 + Multi-Master PQ-vetKD & Ephemeral Batch StrongBeacon
+/// (`STORAGE_SCHEMA_VERSION = 24`: adds `BeaconPkBatchRecord` / 1-round ephemeral StrongBeacon
+/// settlement, key-scoped UTC timelock archives `"TL2|"`, and bounded `NS_VETKD_KEY` multi-master
+/// registry/directory records).
+pub const STORAGE_SCHEMA_VERSION: u32 = 24;
 
 /// `<data_dir>/devnet_keys.cbor` (encoded via `stable_codec::DevnetKeystoreRepr`).
 #[derive(Clone, Debug, PartialEq, Eq)]

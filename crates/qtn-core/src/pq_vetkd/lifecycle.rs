@@ -14,6 +14,24 @@ pub const MAINTENANCE: u64 = 4096;
 pub const IDENTITY_CAP: u64 = MASTER_LIMIT / 4 * 3;
 pub const BEACON_ROUNDS: u64 = 1 << 17;
 pub const PULSE_SECONDS: u64 = 600;
+/// Short-horizon (`0..1y`) public UTC pulse granularity (`10 minutes`).
+pub const PULSE_SHORT_SECS: u64 = 600;
+/// Medium-horizon (`1..5y`) public UTC pulse granularity (`1 hour`).
+pub const PULSE_MEDIUM_SECS: u64 = 3_600;
+/// Long-horizon (`5..30y`) public UTC pulse granularity (`1 day`).
+pub const PULSE_LONG_SECS: u64 = 86_400;
+/// Default shared retry insurance pool (`15%` of `MASTER_LIMIT = 157,286` attempts) for
+/// `Purpose::UtcLong` masters so a single master covers 15 years at 600 s or 30 years tiered.
+pub const RETRY_POOL_DEFAULT: u64 = (MASTER_LIMIT * 15) / 100;
+/// Hard ceiling on long-horizon UTC master span in years.
+pub const MAX_UTC_LONG_SPAN_YEARS: u8 = 30;
+const SECS_PER_DAY: u64 = 86_400;
+const SHORT_HORIZON_SECS: u64 = 365 * SECS_PER_DAY;
+const MEDIUM_HORIZON_SECS: u64 = 5 * 365 * SECS_PER_DAY;
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
 
 /// Explicit opt-in. The default legacy CLI continues to mean exact seconds.
 pub fn public_pulse(earliest: u64) -> Result<u64, String> {
@@ -23,12 +41,93 @@ pub fn public_pulse(earliest: u64) -> Result<u64, String> {
         .ok_or_else(|| "TIMELOCK_OVERFLOW".into())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Tiered long-horizon public UTC pulse alignment relative to `now_unix_secs`:
+/// - `< 1 year`: `600 s` (10-minute pulses)
+/// - `1..5 years`: `3,600 s` (1-hour pulses)
+/// - `>= 5 years`: `86,400 s` (1-day pulses)
+pub fn tiered_public_pulse(now_unix_secs: u64, earliest: u64) -> Result<u64, String> {
+    let horizon = earliest.saturating_sub(now_unix_secs);
+    let step = if horizon < SHORT_HORIZON_SECS {
+        PULSE_SHORT_SECS
+    } else if horizon < MEDIUM_HORIZON_SECS {
+        PULSE_MEDIUM_SECS
+    } else {
+        PULSE_LONG_SECS
+    };
+    earliest
+        .div_ceil(step)
+        .checked_mul(step)
+        .ok_or_else(|| "TIMELOCK_OVERFLOW".into())
+}
+
+/// Exact integer count of tiered public pulses in `[start_unix_secs, end_unix_secs)` anchored at
+/// `anchor_unix_secs` (`< 1y`: 600 s, `1..5y`: 3,600 s, `>= 5y`: 86,400 s).
+pub fn count_tiered_pulses(
+    start_unix_secs: u64,
+    end_unix_secs: u64,
+    anchor_unix_secs: u64,
+) -> u64 {
+    if end_unix_secs <= start_unix_secs {
+        return 0;
+    }
+    let b1 = anchor_unix_secs.saturating_add(SHORT_HORIZON_SECS);
+    let b2 = anchor_unix_secs.saturating_add(MEDIUM_HORIZON_SECS);
+    let count_step = |lo: u64, hi: u64, step: u64| -> u64 {
+        if hi <= lo {
+            0
+        } else {
+            (hi - lo).div_ceil(step)
+        }
+    };
+    let s1_end = end_unix_secs.min(b1);
+    let s2_start = start_unix_secs.max(b1);
+    let s2_end = end_unix_secs.min(b2);
+    let s3_start = start_unix_secs.max(b2);
+    count_step(start_unix_secs, s1_end, PULSE_SHORT_SECS)
+        .saturating_add(count_step(s2_start, s2_end, PULSE_MEDIUM_SECS))
+        .saturating_add(count_step(s3_start, end_unix_secs, PULSE_LONG_SECS))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
+pub enum MasterLifecycleStatus {
+    Active,
+    ExtractOnly {
+        #[cbor(key = 1)]
+        sunset_height: u64,
+    },
+    Retired {
+        #[cbor(key = 2)]
+        retired_height: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
 pub enum Purpose {
-    Beacon { first: u64 },
-    Utc { first_year: u16 },
-    Height { start: u64, end: u64 },
+    Beacon {
+        #[cbor(key = 1)]
+        first: u64,
+    },
+    Utc {
+        #[cbor(key = 2)]
+        first_year: u16,
+    },
+    Height {
+        #[cbor(key = 3)]
+        start: u64,
+        #[cbor(key = 4)]
+        end: u64,
+    },
     Identity,
+    /// Long-horizon UTC timelock master (`1..=30` years) backed by `1x` scheduled base plus a
+    /// shared `retry_pool` (and optional tiered `10m / 1h / 1d` public pulse schedule).
+    UtcLong {
+        #[cbor(key = 2)]
+        first_year: u16,
+        #[cbor(key = 5)]
+        span_years: u8,
+        #[cbor(key = 6)]
+        tiered: bool,
+    },
 }
 
 impl Purpose {
@@ -44,6 +143,16 @@ impl Purpose {
                 let jan = |year| days_from_civil(year, 1, 1) as u64 * 86_400;
                 jan(i64::from(first_year))..jan(i64::from(first_year) + 3)
             }
+            Self::UtcLong {
+                first_year,
+                span_years,
+                ..
+            } if (1..=MAX_UTC_LONG_SPAN_YEARS).contains(&span_years)
+                && (1970..=9999 - u16::from(span_years)).contains(&first_year) =>
+            {
+                let jan = |year| days_from_civil(year, 1, 1) as u64 * 86_400;
+                jan(i64::from(first_year))..jan(i64::from(first_year) + i64::from(span_years))
+            }
             _ => return Err("INVALID_MASTER_RANGE".into()),
         };
         Ok(Some(range))
@@ -53,7 +162,9 @@ impl Purpose {
         use VetKdIdentityScope::*;
         let coordinate = match (self, scope) {
             (Self::Beacon { .. }, BeaconRound { round }) => *round,
-            (Self::Utc { .. }, TimeLockUnixSec { unlock_unix_secs }) => *unlock_unix_secs,
+            (Self::Utc { .. } | Self::UtcLong { .. }, TimeLockUnixSec { unlock_unix_secs }) => {
+                *unlock_unix_secs
+            }
             (Self::Height { .. }, TimeLock { unlock_height }) => *unlock_height,
             (Self::Identity, AccountPrivate { .. } | VerifiedDomain { .. }) => return Ok(()),
             _ => return Err("KEY_SCOPE_MISMATCH".into()),
@@ -62,6 +173,20 @@ impl Purpose {
             return Err("KEY_SCOPE_MISMATCH".into());
         }
         Ok(())
+    }
+
+    /// Aligns `earliest` strictly onto this UTC master's budgeted public pulse grid so
+    /// tiered long-horizon masters (`Purpose::UtcLong { tiered: true }`) never receive
+    /// unbudgeted fine-grained pulses in years 2..30.
+    pub fn align_public_pulse(self, earliest: u64) -> Result<u64, String> {
+        match self {
+            Self::Utc { .. } | Self::UtcLong { tiered: false, .. } => public_pulse(earliest),
+            Self::UtcLong { tiered: true, .. } => {
+                let range = self.range()?.ok_or("INVALID_MASTER_RANGE")?;
+                tiered_public_pulse(range.start, earliest)
+            }
+            _ => Err("KEY_SCOPE_MISMATCH".into()),
+        }
     }
 }
 
@@ -96,6 +221,11 @@ pub struct MasterBudget {
     pub used_new: u64,
     #[cbor(key = 9)]
     pub pending_new: u64,
+    /// Shared retry insurance pool for long-horizon scheduled pulses (`Purpose::UtcLong`).
+    /// Omitted in CBOR when zero to preserve bit-identical legacy encodings.
+    #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub retry_pool: u64,
 }
 
 impl MasterBudget {
@@ -110,6 +240,7 @@ impl MasterBudget {
             recovery: 0,
             used_new: 0,
             pending_new: 0,
+            retry_pool: 0,
         };
         b.maintenance = MAINTENANCE.min(b.free()?);
         Ok(b)
@@ -123,6 +254,18 @@ impl MasterBudget {
             Purpose::Utc { .. } => {
                 let range = range.ok_or("INVALID_MASTER_RANGE")?;
                 b.scheduled = (range.end - range.start) / PULSE_SECONDS * ATTEMPTS;
+            }
+            Purpose::UtcLong { tiered, .. } => {
+                let range = range.ok_or("INVALID_MASTER_RANGE")?;
+                let pulses = if tiered {
+                    count_tiered_pulses(range.start, range.end, range.start)
+                } else {
+                    (range.end - range.start) / PULSE_SECONDS
+                };
+                b.scheduled = pulses;
+                b.retry_pool = pulses
+                    .saturating_mul(ATTEMPTS - 1)
+                    .min(RETRY_POOL_DEFAULT);
             }
             Purpose::Identity => b.recovery = MASTER_LIMIT - IDENTITY_CAP - MAINTENANCE,
             Purpose::Height { .. } => {}
@@ -149,6 +292,7 @@ impl MasterBudget {
             self.pending,
             self.maintenance,
             self.recovery,
+            self.retry_pool,
         ]
         .into_iter()
         .try_fold(MASTER_LIMIT, |n, v| n.checked_sub(v))
@@ -156,8 +300,11 @@ impl MasterBudget {
     }
 
     pub fn plan_identity_successor(&self) -> Result<bool, String> {
-        self.free()?;
-        Ok(100 * self.used_new >= 60 * MASTER_LIMIT)
+        let free = self.free()?;
+        // Plan once finalized new business reaches 60% of MASTER_LIMIT, or
+        // earlier if free capacity is permanently exhausted even if all
+        // pending holds were released back to Free.
+        Ok(100 * self.used_new >= 60 * MASTER_LIMIT || free.saturating_add(self.pending) < ATTEMPTS)
     }
 
     pub fn should_switch_identity(&self) -> Result<bool, String> {
@@ -222,6 +369,63 @@ impl MasterBudget {
             Ok(())
         })?;
         Ok(self.used)
+    }
+
+    /// Holds `1` attempt from `scheduled` plus `n - 1` attempts from `retry_pool` into `pending`
+    /// for a long-horizon scheduled UTC pulse (`Purpose::UtcLong`).
+    pub fn hold_pooled_scheduled(&mut self, n: u64) -> Result<(), String> {
+        if !(1..=ATTEMPTS).contains(&n) {
+            return Err("INVALID_ATTEMPT_COUNT".into());
+        }
+        self.apply(|b| {
+            b.scheduled = b.scheduled.checked_sub(1).ok_or("NO_UNRESERVED_CAPACITY")?;
+            let retries = n - 1;
+            b.retry_pool = b
+                .retry_pool
+                .checked_sub(retries)
+                .ok_or("NO_UNRESERVED_CAPACITY")?;
+            b.pending += n;
+            Ok(())
+        })
+    }
+
+    /// Releases unused attempts from a pooled scheduled hold.
+    pub fn release_pooled_scheduled(
+        &mut self,
+        unused: u64,
+        zero_authorized: bool,
+        return_base_to_scheduled: bool,
+    ) -> Result<(), String> {
+        if unused > ATTEMPTS
+            || (!zero_authorized && unused >= ATTEMPTS)
+            || (return_base_to_scheduled && (!zero_authorized || unused == 0))
+        {
+            return Err("INVALID_RETURN_BUCKET".into());
+        }
+        self.apply(|b| {
+            b.pending = b.pending.checked_sub(unused).ok_or("UNRESERVED_ATTEMPT")?;
+            if zero_authorized && unused > 0 {
+                if return_base_to_scheduled {
+                    b.scheduled += 1;
+                }
+                b.retry_pool += unused - 1;
+            } else {
+                b.retry_pool += unused;
+            }
+            Ok(())
+        })
+    }
+
+    /// Deterministically releases `count` unused `scheduled` base pulses whose UTC windows have
+    /// passed without ever triggering an extraction, reclaiming them into `free()`.
+    pub fn reclaim_expired_scheduled(&mut self, count: u64) -> Result<(), String> {
+        self.apply(|b| {
+            b.scheduled = b
+                .scheduled
+                .checked_sub(count)
+                .ok_or("NO_UNRESERVED_CAPACITY")?;
+            Ok(())
+        })
     }
 
     /// Return only the *unused* attempts. The caller selects the destination
@@ -357,5 +561,91 @@ mod tests {
         assert_eq!(b, held);
         b.release(Source::NewIdentity, Source::Recovery, 5).unwrap();
         assert_eq!(b.free().unwrap(), 0);
+    }
+
+    #[test]
+    fn long_horizon_utc_15y_uniform_and_30y_tiered_with_retry_pool() {
+        let id = Id::new([4; 32]);
+        // 15-year uniform 600s master fits cleanly in ONE 2^20 master key with ~98k free!
+        let p15 = Purpose::UtcLong {
+            first_year: 2027,
+            span_years: 15,
+            tiered: false,
+        };
+        let mut b15 = MasterBudget::prepare(id, p15).unwrap();
+        assert!(b15.scheduled > 780_000 && b15.scheduled < 800_000);
+        assert_eq!(b15.retry_pool, RETRY_POOL_DEFAULT);
+        assert!(b15.free().unwrap() > 95_000);
+
+        // Hold 5 (1 scheduled + 4 retry_pool), succeed on 1st attempt, return 4 to retry_pool!
+        let orig_retry = b15.retry_pool;
+        let orig_sched = b15.scheduled;
+        b15.hold_pooled_scheduled(ATTEMPTS).unwrap();
+        assert_eq!(b15.scheduled, orig_sched - 1);
+        assert_eq!(b15.retry_pool, orig_retry - 4);
+        assert_eq!(b15.pending, 5);
+        assert_eq!(b15.authorize(Source::Scheduled).unwrap(), 1);
+        b15.release_pooled_scheduled(4, false, false).unwrap();
+        assert_eq!(b15.retry_pool, orig_retry, "unused retries return to pool");
+        assert_eq!(b15.pending, 0);
+
+        // Reject stealing scheduled base into retry_pool when an attempt was authorized.
+        assert_eq!(
+            b15.release_pooled_scheduled(ATTEMPTS, false, false)
+                .unwrap_err(),
+            "INVALID_RETURN_BUCKET"
+        );
+
+        // 30-year tiered master (10m <1y, 1h 1-5y, 1d 5-30y): ~96,899 pulses total!
+        let p30 = Purpose::UtcLong {
+            first_year: 2027,
+            span_years: 30,
+            tiered: true,
+        };
+        let r30 = p30.range().unwrap().unwrap();
+        assert_eq!(p30.align_public_pulse(r30.start + 1).unwrap() % PULSE_SHORT_SECS, 0);
+        assert_eq!(
+            p30.align_public_pulse(r30.start + SHORT_HORIZON_SECS + 1).unwrap() % PULSE_MEDIUM_SECS,
+            0
+        );
+        assert_eq!(
+            p30.align_public_pulse(r30.start + MEDIUM_HORIZON_SECS + 1).unwrap() % PULSE_LONG_SECS,
+            0
+        );
+        let mut b30 = MasterBudget::prepare(id, p30).unwrap();
+        assert!(b30.scheduled < 98_000, "30y tiered pulses = {}", b30.scheduled);
+        assert!(
+            b30.scheduled * ATTEMPTS < MASTER_LIMIT / 2,
+            "even 5x worst-case stays under 50% of 2^20"
+        );
+        let free_before = b30.free().unwrap();
+        b30.reclaim_expired_scheduled(100).unwrap();
+        assert_eq!(b30.free().unwrap(), free_before + 100);
+
+        // Tiered alignment checks:
+        let now = 1_800_000_000u64;
+        assert_eq!(
+            tiered_public_pulse(now, now + 1).unwrap() % PULSE_SHORT_SECS,
+            0
+        );
+        assert_eq!(
+            tiered_public_pulse(now, now + SHORT_HORIZON_SECS + 1).unwrap() % PULSE_MEDIUM_SECS,
+            0
+        );
+        assert_eq!(
+            tiered_public_pulse(now, now + MEDIUM_HORIZON_SECS + 1).unwrap() % PULSE_LONG_SECS,
+            0
+        );
+
+        // Span > 30 years must be rejected.
+        assert!(MasterBudget::prepare(
+            id,
+            Purpose::UtcLong {
+                first_year: 2027,
+                span_years: 31,
+                tiered: true,
+            }
+        )
+        .is_err());
     }
 }

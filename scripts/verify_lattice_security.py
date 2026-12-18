@@ -253,7 +253,46 @@ def qtn_mlwe_instances() -> list[MlweInstance]:
             min_classical_bits=175.0,
             min_quantum_bits=160.0,
         ),
+        MlweInstance(
+            name="StrongBeacon Ephemeral Threshold RLWE-PKE (Q_MLDSA, k=6, CBD_4, 1-honest dealer)",
+            n=MLDSA_K * MLDSA_N,
+            m_max=(MLDSA_K + 1) * MLDSA_N,
+            q=Q_MLDSA,
+            sigma_s=cbd_sigma(4),
+            sigma_e=cbd_sigma(4),
+            dist_desc="CBD_4(sigma=sqrt(2))",
+            min_classical_bits=195.0,
+            min_quantum_bits=180.0,
+        ),
     ]
+
+
+def verify_beacon_ephemeral_pke_bounds() -> bool:
+    """Exact deterministic zero-failure & MSIS uniqueness audit for BeaconPke (Phase 4 Scheme A)."""
+    print("\n=== 2b. StrongBeacon Ephemeral RLWE-PKE Zero-Failure & MSIS Audit ===")
+    k = MLDSA_K
+    n = k * MLDSA_N
+    max_dealers = 31
+    max_norm = max_dealers * 4  # 124
+    max_r = 4
+    # Deterministic worst-case decryption error: |<e, r>| + |<e1, s>| + |e2| + round_v(8-bit)
+    max_round_v = (Q_MLDSA + 511) // 512  # 16,369
+    det_max_err = n * (2 * max_norm * max_r) + max_r + max_round_v
+    q_quarter = Q_MLDSA // 4  # 2,095,104
+    det_zero_fail = det_max_err < q_quarter
+    # MSIS uniqueness bound for A(s - s') + (e - e') == 0 (mod Q_MLDSA) with ||s||_inf, ||e||_inf <= 124
+    sis_l2_bound = math.sqrt(2 * n) * (2 * max_norm)
+    sis_ok = sis_l2_bound < Q_MLDSA / 500.0
+    print(
+        f"  Deterministic error: {det_max_err:,} < Q/4 = {q_quarter:,} "
+        f"(ratio={det_max_err / q_quarter:.4f}, 0.000% false-slash guarantee) "
+        f"[{'PASS' if det_zero_fail else 'FAIL'}]"
+    )
+    print(
+        f"  MSIS uniqueness:     ||v||_2 <= {sis_l2_bound:.1f} << Q_MLDSA={Q_MLDSA:,} "
+        f"[{'PASS' if sis_ok else 'FAIL'}]"
+    )
+    return det_zero_fail and sis_ok
 
 
 def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:
@@ -801,6 +840,7 @@ def main() -> int:
         )
 
     all_ok &= verify_vetkd_mp12_noise_and_trapdoor_leakage()
+    all_ok &= verify_beacon_ephemeral_pke_bounds()
     all_ok &= verify_stark_and_protocol_soundness()
     all_ok &= verify_protocol_21()
 

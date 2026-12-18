@@ -52,13 +52,30 @@ pub const NS_BEACON_BUF: &str = "BBUF";
 pub const NS_BEACON: &str = "BEACON";
 pub const NS_VETKD_KEY: &str = "VK";
 
-/// Budget projection, independent of static MPK material.
+/// Authenticated directory summary key under `NS_VETKD_KEY` (`id = [0]`).
+pub fn vetkd_directory_state_key() -> Hash256 {
+    state_db_key(NS_VETKD_KEY, &[0])
+}
+
+/// Budget projection, independent of static MPK material (`id = [1, key_id..]`).
 pub fn vetkd_budget_state_key(key_id: &Hash256) -> Hash256 {
     let mut id = [0; 33];
     id[0] = 1;
     id[1..].copy_from_slice(key_id);
     state_db_key(NS_VETKD_KEY, &id)
 }
+
+/// On-chain authenticated multi-master registry record (`id = [2, key_id..]`).
+pub fn vetkd_master_state_key(key_id: &Hash256) -> Hash256 {
+    let mut id = [0; 33];
+    id[0] = 2;
+    id[1..].copy_from_slice(key_id);
+    state_db_key(NS_VETKD_KEY, &id)
+}
+
+/// Hard cap on live (`Active` + `ExtractOnly`) on-chain multi-master `PQ-vetKD` keys
+/// so cross-epoch batch resharing stays strictly bounded (`<= 16` masters).
+pub const MAX_ACTIVE_VETKD_MASTERS: usize = 16;
 
 // Value-prefix discriminants so `QtnStateDb::stream_range(..)` can losslessly reconstruct
 // preimage-keyed records from hashed 32-byte keys and verify key preimage integrity on cold boot.
@@ -80,6 +97,8 @@ const TAG_SYSOP: u8 = 0x0E;
 const TAG_BEACON_BUF: u8 = 0x10;
 const TAG_BEACON: u8 = 0x11;
 const TAG_VETKD_BUDGET: u8 = 0x12;
+const TAG_VETKD_MASTER: u8 = 0x13;
+const TAG_VETKD_DIRECTORY: u8 = 0x14;
 
 /// Computes the canonical 32-byte `QtnStateDb` key `Sha256("QTN-STATE-V8|<ns>|" || canonical_id)`.
 pub fn state_db_key(ns: &str, canonical_id: &[u8]) -> Hash256 {
@@ -196,6 +215,29 @@ pub fn timelock_utc_state_key(unlock_unix_secs: u64) -> Hash256 {
     let mut id = [0u8; 11];
     id[..3].copy_from_slice(b"TL|");
     id[3..].copy_from_slice(&unlock_unix_secs.to_be_bytes());
+    state_db_key(NS_BEACON, &id)
+}
+
+/// Key-scoped public UTC timelock archive key (`"TL2|" || master_key_id || unlock_unix_secs_be8`),
+/// preventing collisions when distinct `PQ-vetKD` masters archive keys for the same UTC second.
+#[inline]
+pub fn timelock_utc_key_scoped_state_key(
+    master_key_id: &Hash256,
+    unlock_unix_secs: u64,
+) -> Hash256 {
+    let mut id = [0u8; 44];
+    id[..4].copy_from_slice(b"TL2|");
+    id[4..36].copy_from_slice(master_key_id);
+    id[36..].copy_from_slice(&unlock_unix_secs.to_be_bytes());
+    state_db_key(NS_BEACON, &id)
+}
+
+/// Ephemeral threshold RLWE-PKE `StrongBeacon` batch record key (`"EBATCH|" || batch_id_be8`).
+#[inline]
+pub fn beacon_batch_state_key(batch_id: u64) -> Hash256 {
+    let mut id = [0u8; 15];
+    id[..7].copy_from_slice(b"EBATCH|");
+    id[7..].copy_from_slice(&batch_id.to_be_bytes());
     state_db_key(NS_BEACON, &id)
 }
 
@@ -329,6 +371,68 @@ pub struct GlobalEconomicsState {
     /// collection window (`R2-TB-03`, `B04` — prevents empty catch-up rounds after L2 downtime).
     pub active_beacon_round_start_height: u64,
     pub active_beacon_round_start_slot: u64,
+    /// Active ephemeral threshold RLWE-PKE batch ID covering `StrongBeacon` rounds without
+    /// consuming any Module-MP12 `PQ-vetKD` master key derivations (Phase 4 Scheme A).
+    pub active_beacon_batch_id: Option<u64>,
+}
+
+/// Authenticated per-master `PQ-vetKD` registry record stored under `NS_VETKD_KEY` (`id = [2, K]`).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct VetKdMasterRecord {
+    #[cbor(key = 1)]
+    pub master_key_id: ByteArray<32>,
+    #[cbor(key = 2)]
+    pub generation: u64,
+    #[cbor(key = 3)]
+    pub purpose: crate::pq_vetkd::lifecycle::Purpose,
+    #[cbor(key = 4)]
+    pub status: crate::pq_vetkd::lifecycle::MasterLifecycleStatus,
+    #[cbor(key = 5)]
+    pub plan_id: ByteArray<32>,
+    #[cbor(key = 6)]
+    pub activated_height: u64,
+    #[cbor(key = 7)]
+    pub activated_epoch: u64,
+    #[cbor(key = 8)]
+    pub mpk: PqVetKdMasterPublicKey,
+    #[cbor(key = 9)]
+    pub anchor_commitments: BTreeMap<crate::shamir::NodeId, ByteArray<32>>,
+    #[cbor(key = 10)]
+    pub budget: crate::pq_vetkd::lifecycle::MasterBudget,
+    #[cbor(key = 11)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub epoch_slots_used: BTreeMap<u64, u64>,
+}
+
+/// Compact summary row inside [`VetKdDirectorySummary`] (`id = [0]` under `NS_VETKD_KEY`).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct VetKdDirectoryEntry {
+    #[cbor(key = 1)]
+    pub master_key_id: ByteArray<32>,
+    #[cbor(key = 2)]
+    pub generation: u64,
+    #[cbor(key = 3)]
+    pub purpose: crate::pq_vetkd::lifecycle::Purpose,
+    #[cbor(key = 4)]
+    pub status: crate::pq_vetkd::lifecycle::MasterLifecycleStatus,
+    #[cbor(key = 5)]
+    pub mpk_digest: ByteArray<32>,
+    #[cbor(key = 6)]
+    pub activated_epoch: u64,
+}
+
+/// Authenticated on-chain multi-master `PQ-vetKD` directory root (`<= 16` live masters).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Cbor)]
+pub struct VetKdDirectorySummary {
+    #[cbor(key = 1)]
+    pub version: u64,
+    #[cbor(key = 2)]
+    pub rho_a: ByteArray<32>,
+    #[cbor(key = 3)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_identity_key: Option<ByteArray<32>>,
+    #[cbor(key = 4)]
+    pub entries: Vec<VetKdDirectoryEntry>,
 }
 
 /// Historical draw inputs. Only current keys may authenticate the sampled
@@ -362,6 +466,11 @@ pub struct BeaconSeedCommitmentRecord {
     pub ciphertext: Option<std::sync::Arc<PqVetKdCiphertext>>,
     #[cbor(key = 5)]
     pub ciphertext_digest: ByteArray<32>,
+    /// Optional compact ephemeral RLWE-PKE ciphertext (`4.7 KiB`) used when an active
+    /// `BeaconPkBatchRecord` covers `round` (zero MP12 trapdoor usage).
+    #[cbor(key = 6)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral_ciphertext: Option<std::sync::Arc<crate::beacon_pke::BeaconPkeCiphertext>>,
 }
 
 impl BeaconSeedCommitmentRecord {
@@ -378,6 +487,24 @@ impl BeaconSeedCommitmentRecord {
             committed_height,
             ciphertext_digest,
             ciphertext: (!ct.is_pruned_seed()).then(|| std::sync::Arc::new(ct)),
+            ephemeral_ciphertext: None,
+        }
+    }
+
+    pub(crate) fn new_ephemeral(
+        round: u64,
+        contributor: AccountId,
+        committed_height: u64,
+        ct: crate::beacon_pke::BeaconPkeCiphertext,
+    ) -> Self {
+        let ciphertext_digest = ct.beacon_digest();
+        Self {
+            round,
+            contributor,
+            committed_height,
+            ciphertext_digest,
+            ciphertext: None,
+            ephemeral_ciphertext: Some(std::sync::Arc::new(ct)),
         }
     }
 
@@ -386,6 +513,17 @@ impl BeaconSeedCommitmentRecord {
             return Err("BEACON_SEED_WITNESS_MISMATCH".into());
         }
         self.ciphertext = Some(std::sync::Arc::new(ct.clone()));
+        Ok(())
+    }
+
+    pub fn restore_ephemeral_witness(
+        &mut self,
+        ct: &crate::beacon_pke::BeaconPkeCiphertext,
+    ) -> Result<(), String> {
+        if ct.beacon_digest() != self.ciphertext_digest {
+            return Err("BEACON_EPHEMERAL_SEED_WITNESS_MISMATCH".into());
+        }
+        self.ephemeral_ciphertext = Some(std::sync::Arc::new(ct.clone()));
         Ok(())
     }
 }
@@ -430,7 +568,8 @@ pub struct StrongBeaconRecord {
     pub master_key_id: Option<ByteArray<32>>,
 }
 
-/// Publicly extracted `TimeLockUnixSec` identity private key archived in `NS_BEACON` (`"TL|" || secs_be64`).
+/// Publicly extracted `TimeLockUnixSec` identity private key archived in `NS_BEACON`
+/// (`"TL|" || secs_be64` for legacy K0, or `"TL2|" || master_key_id || secs_be64` when key-scoped).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct PublicTimelockKeyRecord {
     #[cbor(key = 1)]
@@ -443,6 +582,11 @@ pub struct PublicTimelockKeyRecord {
     pub mpk_digest: ByteArray<32>,
     #[cbor(key = 5)]
     pub packed_sk_cbor: ByteBuf,
+    /// Present for key-scoped multi-master UTC timelock archives (`"TL2|" || K || secs_be64`);
+    /// omitted when `None` for legacy single-key `K0` compatibility.
+    #[cbor(key = 6)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_key_id: Option<ByteArray<32>>,
 }
 
 /// Position in the sealed block, after proposer filtering and reordering.
@@ -497,6 +641,10 @@ pub enum BeaconNamespaceEntry {
         #[cbor(key = 4)]
         anchor: DacmeAnchor,
     },
+    EphemeralBatch {
+        #[cbor(key = 5)]
+        batch: crate::beacon_pke::BeaconPkBatchRecord,
+    },
 }
 
 impl BeaconNamespaceEntry {
@@ -504,12 +652,14 @@ impl BeaconNamespaceEntry {
         match self {
             Self::DacmeCheckpoint { anchor } => dacme_anchor_state_key(anchor.height),
             Self::StrongBeacon { strong_beacon } => beacon_round_state_key(strong_beacon.round),
-            Self::PublicTimelockKey { timelock_key } => {
-                timelock_utc_state_key(timelock_key.unlock_unix_secs)
-            }
+            Self::PublicTimelockKey { timelock_key } => match timelock_key.master_key_id {
+                Some(k) => timelock_utc_key_scoped_state_key(&k, timelock_key.unlock_unix_secs),
+                None => timelock_utc_state_key(timelock_key.unlock_unix_secs),
+            },
             Self::TimestampAnchor { timestamp_anchor } => {
                 tsa_digest_state_key(timestamp_anchor.digest.as_ref())
             }
+            Self::EphemeralBatch { batch } => beacon_batch_state_key(batch.manifest.batch_id),
         }
     }
 }
@@ -577,6 +727,9 @@ struct GlobalEconomicsStateWire {
     #[cbor(key = 36)]
     #[serde(default)]
     active_beacon_round_start_slot: u64,
+    #[cbor(key = 37)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_beacon_batch_id: Option<u64>,
 }
 
 impl GlobalEconomicsState {
@@ -614,6 +767,7 @@ impl GlobalEconomicsState {
             beacon_window_slots: self.beacon_window_slots,
             active_beacon_round_start_height: self.active_beacon_round_start_height,
             active_beacon_round_start_slot: self.active_beacon_round_start_slot,
+            active_beacon_batch_id: self.active_beacon_batch_id,
         };
         cbor2::to_canonical_vec_into(&wire, out)
             .map_err(|e| format!("encode GlobalEconomicsState: {e}"))
@@ -649,6 +803,7 @@ impl GlobalEconomicsState {
             beacon_window_slots: wire.beacon_window_slots,
             active_beacon_round_start_height: wire.active_beacon_round_start_height,
             active_beacon_round_start_slot: wire.active_beacon_round_start_slot,
+            active_beacon_batch_id: wire.active_beacon_batch_id,
         })
     }
 }
@@ -829,6 +984,7 @@ pub fn encode_beacon_buf_value(rec: &BeaconSeedCommitmentRecord) -> Result<Vec<u
     let mut out = vec![TAG_BEACON_BUF];
     let commitment = BeaconSeedCommitmentRecord {
         ciphertext: None,
+        ephemeral_ciphertext: None,
         ..rec.clone()
     };
     cbor2::to_canonical_vec_into(&commitment, &mut out)
@@ -843,11 +999,27 @@ pub fn encode_beacon_entry_value(entry: &BeaconNamespaceEntry) -> Result<Vec<u8>
     Ok(out)
 }
 
+pub fn encode_vetkd_master_value(rec: &VetKdMasterRecord) -> Result<Vec<u8>, String> {
+    let mut out = vec![TAG_VETKD_MASTER];
+    cbor2::to_canonical_vec_into(rec, &mut out)
+        .map_err(|e| format!("encode VK master record: {e}"))?;
+    Ok(out)
+}
+
+pub fn encode_vetkd_directory_value(dir: &VetKdDirectorySummary) -> Result<Vec<u8>, String> {
+    let mut out = vec![TAG_VETKD_DIRECTORY];
+    cbor2::to_canonical_vec_into(dir, &mut out)
+        .map_err(|e| format!("encode VK directory record: {e}"))?;
+    Ok(out)
+}
+
 /// Decoded live entry from `QtnStateDb::stream_range(..)`.
 #[derive(Clone, Debug)]
 pub enum DecodedStateEntry {
     Global(GlobalEconomicsState),
     VetKdBudget(crate::pq_vetkd::lifecycle::MasterBudget),
+    VetKdMaster(VetKdMasterRecord),
+    VetKdDirectory(VetKdDirectorySummary),
     Account(PasskeyAccountState),
     Delegation {
         delegator: AccountId,
@@ -912,6 +1084,28 @@ pub fn decode_state_db_entry(
                 return Err("corrupt QtnStateDb VK budget".into());
             }
             Ok(DecodedStateEntry::VetKdBudget(b))
+        }
+        TAG_VETKD_MASTER => {
+            let rec: VetKdMasterRecord =
+                cbor2::from_slice(body).map_err(|e| format!("decode VK master: {e}"))?;
+            rec.budget.free()?;
+            if &vetkd_master_state_key(&rec.master_key_id) != expected_key
+                || rec.mpk.master_key_id()? != *rec.master_key_id
+                || rec.budget.key_id != rec.master_key_id
+            {
+                return Err("corrupt QtnStateDb VK master".into());
+            }
+            Ok(DecodedStateEntry::VetKdMaster(rec))
+        }
+        TAG_VETKD_DIRECTORY => {
+            let dir: VetKdDirectorySummary =
+                cbor2::from_slice(body).map_err(|e| format!("decode VK directory: {e}"))?;
+            if &vetkd_directory_state_key() != expected_key
+                || dir.entries.len() > MAX_ACTIVE_VETKD_MASTERS
+            {
+                return Err("corrupt QtnStateDb VK directory".into());
+            }
+            Ok(DecodedStateEntry::VetKdDirectory(dir))
         }
         TAG_GLOBAL => {
             if &global_state_key() != expected_key {
@@ -1153,6 +1347,10 @@ pub struct StateDelta {
     pub beacon_buffer: BTreeMap<(u64, AccountId), Option<BeaconSeedCommitmentRecord>>,
     /// Permanent beacon records and expiring dACME checkpoints keyed by `entry.state_key()`.
     pub beacon_entries: BTreeMap<Hash256, Option<BeaconNamespaceEntry>>,
+    /// Multi-master `PQ-vetKD` registry updates (`NS_VETKD_KEY`, `id = [2, K]`).
+    pub vetkd_masters: BTreeMap<Hash256, Option<VetKdMasterRecord>>,
+    /// Optional multi-master `PQ-vetKD` directory summary update (`NS_VETKD_KEY`, `id = [0]`).
+    pub vetkd_directory: Option<VetKdDirectorySummary>,
     pub appended_ct_records: Vec<CtCertRecord>,
     /// Ordered dual-track IETF PLANTS `MtcLogEntry` leaves appended in this block (`W4.2`).
     pub appended_mtc_entries: Vec<(MtcCaTrack, MtcLogEntry)>,
@@ -1276,6 +1474,30 @@ impl StateDelta {
                 None => None,
             };
             writes.insert(*state_key, val);
+        }
+        for (master_key_id, opt) in &self.vetkd_masters {
+            let val = match opt {
+                Some(rec) => Some(encode_vetkd_master_value(rec)?),
+                None => None,
+            };
+            writes.insert(vetkd_master_state_key(master_key_id), val);
+            match opt {
+                Some(rec) => {
+                    let mut b_val = vec![TAG_VETKD_BUDGET];
+                    cbor2::to_canonical_vec_into(&rec.budget, &mut b_val)
+                        .map_err(|e| e.to_string())?;
+                    writes.insert(vetkd_budget_state_key(master_key_id), Some(b_val));
+                }
+                None => {
+                    writes.insert(vetkd_budget_state_key(master_key_id), None);
+                }
+            }
+        }
+        if let Some(dir) = &self.vetkd_directory {
+            writes.insert(
+                vetkd_directory_state_key(),
+                Some(encode_vetkd_directory_value(dir)?),
+            );
         }
         Ok(writes.into_iter().collect())
     }

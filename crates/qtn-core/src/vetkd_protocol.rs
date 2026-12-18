@@ -18,7 +18,20 @@ use serde_bytes::Bytes;
 
 impl VetKdIbeMasterPublicKeyV3 {
     pub fn master_key_id(&self) -> Result<Hash, String> {
-        Ok(get_cached_mpk_ntt(self)?.key_id)
+        if let Some(id) = lookup_cached_mpk_key_id(self)? {
+            return Ok(id);
+        }
+        // Cache miss: verify canonical 30-bit coefficients and digest without
+        // expanding public matrices, running 180 NTTs, or evicting MPK_CACHE.
+        validate_packed_poly_vec_mp12_30(&self.b_packed, VETKD_K_MP12 * VETKD_M1_MP12)?;
+        let expected = compute_mpk_digest(&self.rho_a, &self.b_packed);
+        if !ct_eq_bytes(&expected, &*self.mpk_digest) {
+            return Err("INVALID_VETKD_MPK_DIGEST".into());
+        }
+        hash(
+            "VetKdMaster",
+            &("MP12-6x12-V3", self.rho_a, &self.b_packed, self.mpk_digest),
+        )
     }
 }
 

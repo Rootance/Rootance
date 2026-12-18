@@ -320,12 +320,107 @@ pub fn verify_vetkd_legacy_key_json(
         return Err("VETKD_DIRECTORY_MISMATCH".into());
     }
     let bytes = hex_field(bundle, "mpkCborHex")?;
-    let raw = qtn_zk::threshold::decode(&bytes, crate::pq_vetkd::VETKD_MPK_B_PACKED_BYTES + 256)?;
-    let mpk = crate::pq_vetkd::ValidatedVetKdMpk::try_new(raw)?;
-    if mpk.master_key_id() != *expected_key {
+    let raw: crate::pq_vetkd::VetKdIbeMasterPublicKeyV3 =
+        qtn_zk::threshold::decode(&bytes, crate::pq_vetkd::VETKD_MPK_B_PACKED_BYTES + 256)?;
+    // Verify expected master_key_id before expanding NTT / public matrix caches.
+    if raw.master_key_id()? != *expected_key {
         return Err("UNKNOWN_MASTER".into());
     }
+    let mpk = crate::pq_vetkd::ValidatedVetKdMpk::try_new(raw)?;
     Ok((proof.height, mpk))
+}
+
+/// Verifies a finalized V8 state proof for the bounded on-chain multi-master `PQ-vetKD` directory
+/// (`GET /pki/vetkd/keys` -> `NS_VETKD_KEY` `id = [0]`, Phase 5).
+///
+/// Accepts either the outer `/pki/vetkd/keys` response (containing `directoryProof`) or a direct
+/// V8 proof bundle for `vetkd_directory_state_key()`.
+pub fn verify_vetkd_directory_json(
+    bundle: &Value,
+    chain: &str,
+    minimum_height: u64,
+    pinned_consensus_pk_digest: &Hash256,
+) -> Result<(u64, crate::state_delta::VetKdDirectorySummary), String> {
+    let dir_bundle = bundle.get("directoryProof").unwrap_or(bundle);
+    let proof = verify_v8_state_proof_json(
+        dir_bundle,
+        Some(&crate::state_delta::vetkd_directory_state_key()),
+        Some(pinned_consensus_pk_digest),
+    )?;
+    let Some(DecodedStateEntry::VetKdDirectory(summary)) = proof.entry else {
+        return Err("MISSING_VETKD_DIRECTORY".into());
+    };
+    if proof.chain_id != chain
+        || proof.height < minimum_height
+        || summary.entries.len() > crate::state_delta::MAX_ACTIVE_VETKD_MASTERS
+    {
+        return Err("VETKD_DIRECTORY_MISMATCH".into());
+    }
+    if bundle.get("directoryProof").is_some() {
+        let global_proof = verify_v8_state_proof_json(
+            bundle,
+            Some(&crate::state_delta::global_state_key()),
+            Some(pinned_consensus_pk_digest),
+        )?;
+        let Some(DecodedStateEntry::Global(g)) = global_proof.entry else {
+            return Err("MISSING_GLOBAL_STATE".into());
+        };
+        if global_proof.chain_id != chain
+            || global_proof.height != proof.height
+            || global_proof.height != g.height
+        {
+            return Err("VETKD_DIRECTORY_HEIGHT_MISMATCH".into());
+        }
+    }
+    Ok((proof.height, summary))
+}
+
+/// Verifies a finalized V8 state proof for a specific registered `PQ-vetKD` master key record
+/// (`GET /pki/vetkd/keys/{keyId}` -> `NS_VETKD_KEY` `id = [2, K]`, Phase 5) and returns the
+/// authenticated record together with a validated, NTT-cached [`ValidatedVetKdMpk`].
+pub fn verify_vetkd_master_json(
+    bundle: &Value,
+    chain: &str,
+    minimum_height: u64,
+    pinned_consensus_pk_digest: &Hash256,
+    expected_key: &Hash256,
+) -> Result<
+    (
+        u64,
+        crate::state_delta::VetKdMasterRecord,
+        crate::pq_vetkd::ValidatedVetKdMpk,
+    ),
+    String,
+> {
+    let proof = verify_v8_state_proof_json(
+        bundle,
+        Some(&crate::state_delta::vetkd_master_state_key(expected_key)),
+        Some(pinned_consensus_pk_digest),
+    )?;
+    let Some(DecodedStateEntry::VetKdMaster(rec)) = proof.entry else {
+        return Err("MISSING_VETKD_MASTER_RECORD".into());
+    };
+    if proof.chain_id != chain
+        || proof.height < minimum_height
+        || *rec.master_key_id != *expected_key
+    {
+        return Err("VETKD_MASTER_MISMATCH".into());
+    }
+    // Check master_key_id BEFORE expanding NTT / public matrix caches (Phase 1.3 guardrail).
+    if rec.mpk.master_key_id()? != *expected_key {
+        return Err("UNKNOWN_MASTER".into());
+    }
+    if let Some(hex_key) = bundle.get("masterKeyId").and_then(|v| v.as_str()) {
+        let parsed = hex::decode(hex_key)
+            .ok()
+            .and_then(|b| Hash256::try_from(b.as_slice()).ok())
+            .ok_or("INVALID_MASTER_KEY_ID_HEX")?;
+        if parsed != *expected_key {
+            return Err("VETKD_MASTER_MISMATCH".into());
+        }
+    }
+    let validated = crate::pq_vetkd::ValidatedVetKdMpk::try_new(rec.mpk.clone())?;
+    Ok((proof.height, rec, validated))
 }
 
 /// Wire-compatible pure-Rust mirror of `qtn_node::consensus_node::QtnSimplexBlock` allowing

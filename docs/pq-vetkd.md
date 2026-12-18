@@ -128,6 +128,7 @@ In QuantumTrust:
 
 - Committee resharing (`ReshareDealAir` and `ReshareAccAir`, supporting arbitrary dynamic `t-of-n` $\rightarrow$ `t'-of-n'` rosters and `NodeId > 20`) re-splits the secret trapdoor shares $R$ over $Q = 1{,}073{,}479{,}681$ while keeping **`MPK = (rho_A, B)` bit-for-bit identical**.
 - Protocol 21 enforces **1,048,576 authorizations per master over its lifetime** (`threshold::MASTER_LIMIT`). Neither replenishment nor resharing resets usage. A policy cap alone does not establish the statistical security of repeated sampling.
+- **Bounded On-Chain Multi-Master Directory & Long-Horizon Time-Locks (`NS_VETKD_KEY`)**: To decouple decades-long time-locks and high-volume identity traffic from a single master's `2^20` ceiling, L1 maintains a bounded multi-master directory (`<= 16` live masters sharing genesis `rho_A` via a `72 KiB` `CachedA0` NTT table and `Arc<ByteBuf>` MPK payloads) with quorum-signed registration (`SystemOp::RegisterVetKdMaster`), lifecycle transitions (`Active -> ExtractOnly { sunset_height } -> Retired { retired_height }` via `SystemOp::TransitionVetKdMasterStatus`), and atomic cross-epoch batch handover (`SystemOp::CompleteVetKdBatchHandover` + signer `rotate_scoped_masters_batch`). Long-horizon UTC masters (`Purpose::UtcLong { first_year, span_years: 1..=30, tiered }`) support up to **30-year** tiered public time-lock pulses (`600 s` <1y, `3,600 s` 1–5y, `86,400 s` 5–30y) with pooled retry holds, key-scoped `"TL2|"` archives, and offline light-client verification (`verify_vetkd_directory_json` / `verify_vetkd_master_json`, `qtn-cli vetkd verify-key`). Meanwhile, periodic `StrongBeacon` rounds can run on a dedicated batch ephemeral threshold RLWE-PKE (`beacon_pke.rs`), consuming **0** MP12 trapdoor derivations.
 
 ---
 
@@ -233,7 +234,9 @@ cargo run --release -p qtn-cli -- vetkd timelock-decrypt \
 
 | Module | Role |
 | :--- | :--- |
-| [`crates/qtn-core/src/pq_vetkd.rs`](../crates/qtn-core/src/pq_vetkd.rs) | Module-MP12 Gadget Trapdoor, `VetKdIdentityScope`, Dual-Regev FO-IBE offline `encrypt` / `decrypt`, `RLWE-2048` transport blinding, and algebraic key verification |
+| [`crates/qtn-core/src/pq_vetkd.rs`](../crates/qtn-core/src/pq_vetkd.rs) | Module-MP12 Gadget Trapdoor, `CachedA0` shared `rho_A`, SIMD (`NEON`/`AVX2`) NTT/`CBD_4`/`6×7` Montgomery dot products, `VetKdIdentityScope`, Dual-Regev FO-IBE offline `encrypt` / `decrypt`, `RLWE-2048` transport blinding, and algebraic key verification |
+| [`crates/qtn-core/src/pq_vetkd/`](../crates/qtn-core/src/pq_vetkd/) | Canonical `0x51` envelope codec (`envelope.rs`), multi-master lifecycle & 30-year tiered `UtcLong` budgets (`lifecycle.rs`), and pinned client key directory (`directory.rs`) |
+| [`crates/qtn-core/src/beacon_pke.rs`](../crates/qtn-core/src/beacon_pke.rs) | Batch ephemeral threshold RLWE-PKE (`Q_MLDSA, k=6, CBD_4`, `4.7 KiB` CT, `208.2b/188.9b` Core-SVP, 0% DFR) decoupling `StrongBeacon` from MP12 trapdoor budgets |
 | [`crates/qtn-core/src/mp12_mpc.rs`](../crates/qtn-core/src/mp12_mpc.rs) | Active-secure oblivious `SampleG` (`sample_g_draws = 1`) over `R_Q` with MAC-verified secret syndrome projection |
 | [`crates/qtn-mpc/src/vetkd_trapdoor_dkg.rs`](../crates/qtn-mpc/src/vetkd_trapdoor_dkg.rs) | Distributed Schur-complement trapdoor generation, perturbation pool replenishment, and `MPK`-invariant dynamic `t-of-n` resharing |
 | [`crates/qtn-core/src/vetkd_protocol.rs`](../crates/qtn-core/src/vetkd_protocol.rs) | Threshold extraction session state machine, `VetKdSelfTestAttestation`, and share aggregation |

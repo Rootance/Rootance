@@ -1,6 +1,7 @@
 pub mod account_id;
 #[cfg(any(test, feature = "standalone-gateway"))]
 pub mod acme_server;
+pub mod beacon_pke;
 pub mod block;
 pub mod chain_kernel;
 pub mod clock;

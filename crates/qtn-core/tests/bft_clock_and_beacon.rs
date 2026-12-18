@@ -672,6 +672,7 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
             height: next_h,
             timestamp_unix_ms: unlock_secs * 1_000,
             packed_sk_cbor: tl_compact.clone().into(),
+            master_key_id: None,
         })
         .unwrap_err()
         .contains("TIMELOCK_LOCKED"));
@@ -682,6 +683,7 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
             height: next_h,
             timestamp_unix_ms: chain.last_block_timestamp_ms + 1_000,
             packed_sk_cbor: tl_compact.into(),
+            master_key_id: None,
         })
         .unwrap();
     let doc_digest = [0xD0; 32];
@@ -784,6 +786,7 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
             height: blk5.height + 1,
             timestamp_unix_ms: blk5.timestamp_unix_ms + 2_000,
             packed_sk_cbor: timelock_key.packed_sk_cbor.clone(),
+            master_key_id: None,
         })
         .unwrap_err()
         .contains("TIMELOCK_ALREADY_ARCHIVED"));
@@ -1900,6 +1903,7 @@ fn permanent_timelock_replays_from_canonical_gateway_block() {
                     height: 1,
                     timestamp_unix_ms: 1_000,
                     packed_sk_cbor: packed.clone().into(),
+                    master_key_id: None,
                 }],
                 at_height: Some(1),
             },
@@ -2142,4 +2146,1029 @@ fn vetkd_directory_requires_a_pinned_finalized_key_and_fresh_height() {
     };
     private.identity_suffix = "private".to_string();
     assert!(private.resolve(&chain.chain_id, &key).is_err());
+}
+
+fn setup_3_of_3_l2_committee(
+    chain: &mut QuantumTrustChain,
+    rng: &mut ChaCha20Rng,
+) -> (
+    BTreeMap<u32, [u8; 32]>,
+    BTreeMap<u32, [u8; ml_dsa_65::PK_LEN]>,
+) {
+    let mpk_cbor = cbor2::to_canonical_vec(&chain.vetkd_mpk).unwrap();
+    let mut seeds = BTreeMap::new();
+    let mut auth_pks = BTreeMap::new();
+    let mut members = BTreeMap::new();
+    let mut share_coms = BTreeMap::new();
+    for i in 1..=3u32 {
+        let mut seed = [0u8; 32];
+        rng.fill(&mut seed);
+        let (pk, _) = ml_dsa_65::KG::keygen_from_seed(&seed);
+        let pk_bytes = pk.into_bytes();
+        let acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk_bytes, 0);
+        chain
+            .apply_system_op(SystemOp::RegisterAccount {
+                account: acct,
+                add_bond_uqtn: 5_000 * MICRO_QTN,
+                add_liquid_uqtn: 0,
+                credential: PasskeyCredential {
+                    cred_id: format!("l2-p4-{i}"),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: ByteBuf::from(pk_bytes.to_vec()),
+                },
+                derivation_nonce: 0,
+                pq_lock: true,
+            })
+            .unwrap();
+        chain.accounts.get_mut(&acct).unwrap().is_l2_signer = true;
+        let ek = qtn_zk::kem_delivery::ml_kem_768_keygen_from_seed([i as u8; 32], [i as u8; 32]).0;
+        chain.l2_signers.insert(
+            acct,
+            L2SignerRegistration {
+                account: acct,
+                auth_pk: ByteArray::new(pk_bytes),
+                kem_ek: ByteBuf::from(ek.to_vec()),
+                endpoint_hint: format!("127.0.0.1:{}", 34_000 + i),
+                registered_height: chain.height,
+                active: true,
+                key_lock_until_height: 0,
+            },
+        );
+        members.insert(i, acct);
+        share_coms.insert(i, ByteArray::new([i as u8; 32]));
+        seeds.insert(i, seed);
+        auth_pks.insert(i, pk_bytes);
+    }
+    chain
+        .bootstrap_committee_epoch(CommitteeEpochState {
+            key_slot: ThresholdKeySlot::VetKd,
+            epoch: 1,
+            threshold: 2,
+            public_key_bytes: ByteBuf::from(mpk_cbor),
+            members,
+            share_commitments: share_coms,
+            pending_reshare: None,
+            transport_keys: BTreeMap::new(),
+            pair_versions: BTreeMap::new(),
+            pairwise_seed_commitments: BTreeMap::new(),
+            active_signing_disputes: BTreeMap::new(),
+        })
+        .unwrap();
+    chain.pending_system_ops.clear();
+    (seeds, auth_pks)
+}
+
+#[test]
+fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
+    use fips204::traits::Signer;
+    use qtn_core::beacon_pke::{
+        beacon_pke_encrypt, reconstruct_beacon_round_secret, run_beacon_batch_keygen,
+        sign_beacon_batch_manifest, verify_beacon_reveal_share, BeaconPkBatchRecord,
+        BEACON_PKE_CT_KEM_BYTES,
+    };
+    use qtn_core::state_delta::beacon_batch_state_key;
+
+    let (mut chain, mut rng) = build_headless_test_chain(0xBE4C_004A);
+    let genesis_ms = 1_760_000_000_000u64;
+    chain.genesis_unix_ms = genesis_ms;
+    chain.last_block_timestamp_ms = genesis_ms;
+    chain.beacon_window_blocks = 4;
+    chain.beacon_window_slots = 0;
+    chain.active_beacon_round_start_height = 0;
+
+    let (l2_seeds, l2_auth_pks) = setup_3_of_3_l2_committee(&mut chain, &mut rng);
+
+    let (val1, _, _) =
+        register_pq_account(&mut chain, &mut rng, "val1", 1_000 * MICRO_QTN, 0);
+    let (val2, _, _) =
+        register_pq_account(&mut chain, &mut rng, "val2", 1_000 * MICRO_QTN, 0);
+    let (val3, _, _) =
+        register_pq_account(&mut chain, &mut rng, "val3", 1_000 * MICRO_QTN, 0);
+    let mut l1_roster: std::collections::BTreeSet<AccountId> = [val1, val2, val3].into_iter().collect();
+    // 7-validator roster -> f = 2, K = f + 1 = 3 commitments per round.
+    for extra in 4..=7u128 {
+        l1_roster.insert(AccountId::from_u128((1u128 << 64) + extra));
+    }
+    chain.beacon_l1_validators = l1_roster;
+    assert_eq!(chain.max_beacon_seed_contributors(), 3);
+    chain.pending_system_ops.clear();
+
+    // Advance height 1 baseline so pre-batch snapshot has genesis state.
+    chain.last_block_timestamp_ms = genesis_ms + 2_000;
+    chain
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
+        .unwrap();
+    let pre_batch_snap = chain.export_ledger_snapshot();
+    let mut recorded_blocks = Vec::new();
+
+    // 0. Guardrails: forged wrong-epoch batch must be rejected before registering valid batch 1.
+    let (bad_ep_manifest, _, _) =
+        run_beacon_batch_keygen(&chain.chain_id, 99, 99, 1, 4, 2, &[1, 2, 3], &mut rng).unwrap();
+    let mut bad_ep_sigs = BTreeMap::new();
+    for nid in [1u32, 2] {
+        bad_ep_sigs.insert(
+            nid,
+            sign_beacon_batch_manifest(&chain.chain_id, &bad_ep_manifest, &l2_seeds[&nid]).unwrap(),
+        );
+    }
+    assert!(chain
+        .apply_system_op(SystemOp::RegisterBeaconPkBatch {
+            batch: BeaconPkBatchRecord {
+                manifest: bad_ep_manifest,
+                committee_signatures: bad_ep_sigs,
+            },
+        })
+        .unwrap_err()
+        .contains("BEACON_BATCH_EPOCH_MISMATCH"));
+
+    // 1. Dealerless 2-of-3 batch keygen for rounds 1..=4 (zero MP12 interaction).
+    let (manifest, round_pks, vaults) = run_beacon_batch_keygen(
+        &chain.chain_id,
+        1,
+        1,
+        1,
+        4,
+        2,
+        &[1, 2, 3],
+        &mut rng,
+    )
+    .unwrap();
+    let mut batch_sigs = BTreeMap::new();
+    for nid in [1u32, 2] {
+        batch_sigs.insert(
+            nid,
+            sign_beacon_batch_manifest(&chain.chain_id, &manifest, &l2_seeds[&nid]).unwrap(),
+        );
+    }
+    let batch_record = BeaconPkBatchRecord {
+        manifest: manifest.clone(),
+        committee_signatures: batch_sigs,
+    };
+    chain
+        .apply_system_op(SystemOp::RegisterBeaconPkBatch {
+            batch: batch_record,
+        })
+        .unwrap();
+    let b1 = chain
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
+        .unwrap();
+    recorded_blocks.push(b1);
+    assert_eq!(chain.active_beacon_batch_id, Some(1));
+    assert!(chain
+        .beacon_entries
+        .contains_key(&beacon_batch_state_key(1)));
+
+    // 2. Submit 2 honest compact 4.7 KiB ephemeral seeds (val1, val2) + 1 garbage seed (val3).
+    let (ref pk1, ref pk1_proof) = round_pks[&1];
+    let seed1 = [0x11u8; 32];
+    let seed2 = [0x22u8; 32];
+    let ct1 = beacon_pke_encrypt(&chain.chain_id, pk1, &seed1, &mut rng).unwrap();
+    let ct2 = beacon_pke_encrypt(&chain.chain_id, pk1, &seed2, &mut rng).unwrap();
+    assert_eq!(ct1.kem_packed.len(), BEACON_PKE_CT_KEM_BYTES);
+    let mut ct3_bad = beacon_pke_encrypt(&chain.chain_id, pk1, &[0x33u8; 32], &mut rng).unwrap();
+    ct3_bad.aead_tag[0] ^= 0xFF;
+
+    // Guardrail: legacy MP12 SubmitBeaconSeed MUST be rejected while ephemeral batch covers round 1!
+    let legacy_scope = VetKdIdentityScope::BeaconRound { round: 1 }
+        .canonical_scope_for_chain(&chain.chain_id);
+    let legacy_ct = pq_vetkd_encrypt(
+        &chain.vetkd_mpk,
+        &legacy_scope,
+        DEFAULT_STRONG_BEACON_IDENTITY,
+        &seed1,
+        &mut rng,
+    );
+    assert_eq!(
+        chain
+            .apply_system_op(SystemOp::SubmitBeaconSeed {
+                round: 1,
+                account: val1,
+                ciphertext: legacy_ct,
+            })
+            .unwrap_err(),
+        "USE_EPHEMERAL_BEACON_SEED_FOR_ACTIVE_BATCH"
+    );
+
+    chain
+        .apply_system_op(SystemOp::SubmitEphemeralBeaconSeed {
+            round: 1,
+            account: val1,
+            ephemeral_ciphertext: ct1,
+        })
+        .unwrap();
+    // Guardrail: cannot switch batches mid-round once commitments are buffered for round 1!
+    let (mid_manifest, _, _) =
+        run_beacon_batch_keygen(&chain.chain_id, 2, 1, 1, 4, 2, &[1, 2, 3], &mut rng).unwrap();
+    let mut mid_sigs = BTreeMap::new();
+    for nid in [1u32, 2] {
+        mid_sigs.insert(
+            nid,
+            sign_beacon_batch_manifest(&chain.chain_id, &mid_manifest, &l2_seeds[&nid]).unwrap(),
+        );
+    }
+    assert!(chain
+        .apply_system_op(SystemOp::RegisterBeaconPkBatch {
+            batch: BeaconPkBatchRecord {
+                manifest: mid_manifest,
+                committee_signatures: mid_sigs,
+            },
+        })
+        .unwrap_err()
+        .contains("BEACON_BATCH_SWITCH_MID_ROUND_FORBIDDEN"));
+    chain
+        .apply_system_op(SystemOp::SubmitEphemeralBeaconSeed {
+            round: 1,
+            account: val2,
+            ephemeral_ciphertext: ct2,
+        })
+        .unwrap();
+    chain
+        .apply_system_op(SystemOp::SubmitEphemeralBeaconSeed {
+            round: 1,
+            account: val3,
+            ephemeral_ciphertext: ct3_bad,
+        })
+        .unwrap();
+    let b2 = chain
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
+        .unwrap();
+    recorded_blocks.push(b2);
+
+    // At height 3 (window = 3), collection freezes — verify ZERO MP12 StrongBeacon syscall was enqueued!
+    assert!(
+        chain.pending_syscalls.is_empty(),
+        "ephemeral beacon batch must NOT enqueue MP12 vetKD StrongBeacon syscalls"
+    );
+
+    // 3. 1-round reveal: corrupt node 3's share and re-sign to verify 0-STARK linear attribution!
+    let r1 = vaults[&1]
+        .reveal_round(&chain.chain_id, 1, &l2_seeds[&1])
+        .unwrap();
+    let r2 = vaults[&2]
+        .reveal_round(&chain.chain_id, 1, &l2_seeds[&2])
+        .unwrap();
+    let mut r3_bad = vaults[&3]
+        .reveal_round(&chain.chain_id, 1, &l2_seeds[&3])
+        .unwrap();
+    r3_bad.s_share_packed[0] ^= 0x01;
+    let d3 = r3_bad.signing_digest(&chain.chain_id);
+    let (_, sk3) = ml_dsa_65::KG::keygen_from_seed(&l2_seeds[&3]);
+    r3_bad.auth_sig = ByteBuf::from(
+        sk3.try_sign(&d3, b"QTN-BEACON-PKE-REVEAL-SIG-V1")
+            .unwrap()
+            .to_vec(),
+    );
+    assert!(verify_beacon_reveal_share(&chain.chain_id, &manifest, &r3_bad, &l2_auth_pks[&3])
+        .unwrap_err()
+        .starts_with("BEACON_REVEAL_INVALID_SHARE_ATTRIBUTED"));
+
+    let (sk1, bad_members) = reconstruct_beacon_round_secret(
+        &chain.chain_id,
+        &manifest,
+        pk1,
+        pk1_proof,
+        &[r1, r2, r3_bad],
+        &l2_auth_pks,
+    )
+    .unwrap();
+    assert_eq!(bad_members, vec![3]);
+
+    // 4. Settle round 1 on-chain via 1-round `SettleEphemeralBeaconRound`.
+    let val1_bond_before = chain.accounts[&val1].locked_bond_uqtn;
+    let val2_bond_before = chain.accounts[&val2].locked_bond_uqtn;
+    let val3_bond_before = chain.accounts[&val3].locked_bond_uqtn;
+    let settle_h = chain.next_block_height().unwrap();
+    let settle_ts = chain.last_block_timestamp_ms + 2_000;
+    chain
+        .apply_system_op(SystemOp::SettleEphemeralBeaconRound {
+            round: 1,
+            height: settle_h,
+            timestamp_unix_ms: settle_ts,
+            pk: pk1.clone(),
+            pk_proof: pk1_proof.clone(),
+            sk_s_packed: ByteBuf::from(sk1.pack_s()),
+            sk_e_packed: ByteBuf::from(sk1.pack_e()),
+        })
+        .unwrap();
+    let b3 = chain
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
+        .unwrap();
+    recorded_blocks.push(b3);
+
+    assert_eq!(chain.latest_strong_beacon_round, 1);
+    assert_ne!(chain.latest_strong_beacon, [0u8; 32]);
+    assert_eq!(
+        chain.threshold_accounting.master.used, 0,
+        "ephemeral StrongBeacon settlement MUST consume 0 MP12 trapdoor derivations"
+    );
+    assert_eq!(chain.accounts[&val1].locked_bond_uqtn, val1_bond_before);
+    assert_eq!(chain.accounts[&val2].locked_bond_uqtn, val2_bond_before);
+    assert_eq!(
+        chain.accounts[&val3].locked_bond_uqtn,
+        val3_bond_before - val3_bond_before / 100
+    );
+    assert!(chain.beacon_buffer.is_empty());
+    let Some(BeaconNamespaceEntry::StrongBeacon { strong_beacon }) =
+        chain.beacon_entries.get(&beacon_round_state_key(1))
+    else {
+        panic!("missing settled StrongBeacon record for round 1");
+    };
+    assert!(!strong_beacon.weak);
+    assert_eq!(strong_beacon.contributor_count, 2);
+    assert_eq!(strong_beacon.slashed_contributors, vec![val3]);
+    assert_eq!(strong_beacon.master_key_id, None);
+
+    // 5. Replay EVERY recorded block from pre-batch snapshot and assert bit-exact state roots!
+    let expected_root = chain.v8_state_root();
+    let expected_beacon = chain.latest_strong_beacon;
+    let exported_entries: Vec<([u8; 32], Vec<u8>)> = chain
+        .export_full_state_delta()
+        .to_kv_writes()
+        .unwrap()
+        .into_iter()
+        .filter_map(|(k, v)| Some((k, v?)))
+        .collect();
+    let static_anchor = chain.export_genesis_static_anchor();
+    let last_hdr = chain.last_block_header_hash;
+
+    let fast_pk = chain.fast_consensus.pk.clone();
+    chain.restore_ledger_snapshot(pre_batch_snap).unwrap();
+    for blk in &recorded_blocks {
+        chain.replay_block(blk, &fast_pk).unwrap();
+        assert_eq!(chain.v8_state_root(), blk.state_root);
+    }
+    assert_eq!(chain.v8_state_root(), expected_root);
+    assert_eq!(chain.latest_strong_beacon, expected_beacon);
+
+    // 6. Cold restore from raw V8 KV entries reproduces `active_beacon_batch_id` & `EphemeralBatch`.
+    let (mut restored, _) = build_headless_test_chain(0xBE4C_004A);
+    restored
+        .restore_from_state_entries(&static_anchor, last_hdr, exported_entries)
+        .unwrap();
+    assert_eq!(restored.v8_state_root(), expected_root);
+    assert_eq!(restored.active_beacon_batch_id, Some(1));
+    assert_eq!(restored.latest_strong_beacon, expected_beacon);
+    assert!(restored
+        .beacon_entries
+        .contains_key(&beacon_batch_state_key(1)));
+}
+
+#[test]
+fn key_scoped_timelock_utc_archive_isolation_and_replay() {
+    use fips204::traits::Signer;
+    use qtn_core::pq_vetkd::lifecycle::{MasterBudget, MasterLifecycleStatus, Purpose};
+    use qtn_core::pq_vetkd::run_pq_vetkd_dkg_with_rho;
+    use qtn_core::state_delta::{timelock_utc_key_scoped_state_key, VetKdMasterRecord};
+
+    let (mut chain, mut rng, k0_shares) = headless_chain_with_shares(0x71E1_0C4B);
+    let unlock_secs = 1_800_000_000u64; // 2027-01-15 UTC (inside 2027..2057 UtcLong)
+    let genesis_ms = (unlock_secs + 2) * 1_000;
+    chain.genesis_unix_ms = genesis_ms;
+    chain.last_block_timestamp_ms = genesis_ms;
+    chain.beacon_window_blocks = 0;
+    chain.beacon_window_slots = 0;
+
+    let (l2_seeds, _) = setup_3_of_3_l2_committee(&mut chain, &mut rng);
+
+    // Derive K_1 sharing `rho_a = chain.vetkd_mpk.rho_a` for 30-year tiered `UtcLong`.
+    let prf = setup_pairwise_prf_network(3, &mut rng);
+    let (k1_mpk, k1_shares) = run_pq_vetkd_dkg_with_rho(
+        1,
+        2,
+        &[1, 2, 3],
+        4,
+        &prf,
+        *chain.vetkd_mpk.rho_a,
+        &mut rng,
+    )
+    .unwrap();
+    let k1_id = k1_mpk.master_key_id().unwrap();
+    let mut k1_anchors = BTreeMap::new();
+    for (&nid, sh) in &k1_shares {
+        k1_anchors.insert(
+            nid,
+            ByteArray::new(sh.public_anchor.anchor_commitment(sh.epoch, sh.node_id).unwrap()),
+        );
+    }
+    let k1_purpose = Purpose::UtcLong {
+        first_year: 2027,
+        span_years: 30,
+        tiered: true,
+    };
+    let k1_rec = VetKdMasterRecord {
+        master_key_id: ByteArray::new(k1_id),
+        generation: 1,
+        purpose: k1_purpose,
+        status: MasterLifecycleStatus::Active,
+        mpk: k1_mpk.clone(),
+        budget: MasterBudget::prepare(k1_id.into(), k1_purpose).unwrap(),
+        activated_epoch: 1,
+        activated_height: chain.next_block_height().unwrap(),
+        anchor_commitments: k1_anchors,
+        epoch_slots_used: BTreeMap::new(),
+        plan_id: ByteArray::new([0xAA; 32]),
+    };
+    let ready_digest =
+        QuantumTrustChain::vetkd_master_readiness_digest(&chain.chain_id, &k1_rec).unwrap();
+    let mut ready_sigs = BTreeMap::new();
+    for nid in [1u32, 2] {
+        let (_, sk) = ml_dsa_65::KG::keygen_from_seed(&l2_seeds[&nid]);
+        ready_sigs.insert(
+            nid,
+            ByteBuf::from(
+                sk.try_sign(&ready_digest, b"QTN-VETKD-MASTER-READY-SIG-V1")
+                    .unwrap()
+                    .to_vec(),
+            ),
+        );
+    }
+
+    let pre_snap = chain.export_ledger_snapshot();
+    let mut blocks = Vec::new();
+    chain
+        .apply_system_op(SystemOp::RegisterVetKdMaster {
+            master_record: k1_rec,
+            readiness_signatures: ready_sigs,
+        })
+        .unwrap();
+    blocks.push(
+        chain
+            .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
+            .unwrap(),
+    );
+
+    // Encrypt two distinct plaintexts to the SAME `unlock_secs`, one under K0 and one under K1.
+    let scope = VetKdIdentityScope::TimeLockUnixSec {
+        unlock_unix_secs: unlock_secs,
+    };
+    let canister_scope = scope.canonical_scope_for_chain(&chain.chain_id);
+    let ct_k0 = pq_vetkd_encrypt(
+        &chain.vetkd_mpk,
+        &canister_scope,
+        DEFAULT_PUBLIC_TIMELOCK_IDENTITY,
+        b"legacy-k0-secret",
+        &mut rng,
+    );
+    let ct_k1 = pq_vetkd_encrypt(
+        &k1_mpk,
+        &canister_scope,
+        DEFAULT_PUBLIC_TIMELOCK_IDENTITY,
+        b"long-horizon-k1-secret",
+        &mut rng,
+    );
+
+    // Derive and archive BOTH K0 (legacy key) and K1 (key-scoped `"TL2|"`) at the exact same unlock_secs!
+    let (tpk, tsk) = derive_public_transport_keypair(
+        &chain.chain_id,
+        &canister_scope,
+        DEFAULT_PUBLIC_TIMELOCK_IDENTITY,
+    );
+    let derive_packed = |mpk: &qtn_core::pq_vetkd::VetKdIbeMasterPublicKeyV3,
+                         shares: &BTreeMap<u32, qtn_core::pq_vetkd::ReplicaVetKdShare>,
+                         sid: u64,
+                         r: &mut ChaCha20Rng| {
+        let (enc_shares, _) = derive_quorum_encrypted_vetkd_shares(
+            shares,
+            &[1, 2],
+            sid,
+            1,
+            &canister_scope,
+            DEFAULT_PUBLIC_TIMELOCK_IDENTITY,
+            None,
+            &tpk,
+            r,
+        )
+        .unwrap();
+        let agg = aggregate_encrypted_vetkd_shares(&enc_shares, 2).unwrap();
+        let sk = client_recover_and_verify_identity_key(
+            mpk,
+            &tsk,
+            &canister_scope,
+            DEFAULT_PUBLIC_TIMELOCK_IDENTITY,
+            &agg,
+        )
+        .unwrap();
+        ByteBuf::from(sk.to_compact_cbor_bytes().unwrap())
+    };
+    let packed_k0 = derive_packed(&chain.vetkd_mpk, &k0_shares, 101, &mut rng);
+    let packed_k1 = derive_packed(&k1_mpk, &k1_shares, 102, &mut rng);
+
+    let archive_h = chain.next_block_height().unwrap();
+    let archive_ts = chain.last_block_timestamp_ms + 2_000;
+    // Guardrail: legacy K0 archive MUST use `master_key_id: None`, never `Some(k0_id)`.
+    let k0_id = chain.vetkd_mpk.master_key_id().unwrap();
+    assert_eq!(
+        chain
+            .apply_system_op(SystemOp::ArchivePublicTimelockKey {
+                unlock_unix_secs: unlock_secs,
+                height: archive_h,
+                timestamp_unix_ms: archive_ts,
+                packed_sk_cbor: packed_k0.clone(),
+                master_key_id: Some(ByteArray::new(k0_id)),
+            })
+            .unwrap_err(),
+        "USE_LEGACY_ARCHIVE_FOR_K0"
+    );
+    chain
+        .apply_system_op(SystemOp::ArchivePublicTimelockKey {
+            unlock_unix_secs: unlock_secs,
+            height: archive_h,
+            timestamp_unix_ms: archive_ts,
+            packed_sk_cbor: packed_k0,
+            master_key_id: None,
+        })
+        .unwrap();
+    chain
+        .apply_system_op(SystemOp::ArchivePublicTimelockKey {
+            unlock_unix_secs: unlock_secs,
+            height: archive_h,
+            timestamp_unix_ms: archive_ts,
+            packed_sk_cbor: packed_k1,
+            master_key_id: Some(ByteArray::new(k1_id)),
+        })
+        .unwrap();
+    blocks.push(
+        chain
+            .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
+            .unwrap(),
+    );
+
+    // Verify both entries coexist cleanly without colliding and decrypt strictly their own ciphertexts!
+    let k0_entry = chain.beacon_entries.get(&timelock_utc_state_key(unlock_secs)).unwrap();
+    let k1_entry = chain
+        .beacon_entries
+        .get(&timelock_utc_key_scoped_state_key(&k1_id, unlock_secs))
+        .unwrap();
+    let BeaconNamespaceEntry::PublicTimelockKey { timelock_key: tl0 } = k0_entry else {
+        panic!("expected K0 timelock");
+    };
+    let BeaconNamespaceEntry::PublicTimelockKey { timelock_key: tl1 } = k1_entry else {
+        panic!("expected K1 timelock");
+    };
+    assert_eq!(tl0.master_key_id, None);
+    assert_eq!(tl1.master_key_id, Some(ByteArray::new(k1_id)));
+    let rec_sk0 =
+        VetKdDerivedIdentityKeyV3::from_cbor_bytes(&chain.vetkd_mpk, &tl0.packed_sk_cbor).unwrap();
+    let rec_sk1 =
+        VetKdDerivedIdentityKeyV3::from_cbor_bytes(&k1_mpk, &tl1.packed_sk_cbor).unwrap();
+    assert_eq!(
+        vetkd_ibe_decrypt(&chain.vetkd_mpk, &rec_sk0, &ct_k0).unwrap(),
+        b"legacy-k0-secret"
+    );
+    assert_eq!(
+        vetkd_ibe_decrypt(&k1_mpk, &rec_sk1, &ct_k1).unwrap(),
+        b"long-horizon-k1-secret"
+    );
+    // Cross-master decryption MUST fail!
+    assert!(vetkd_ibe_decrypt(&k1_mpk, &rec_sk1, &ct_k0).is_err());
+    assert!(vetkd_ibe_decrypt(&chain.vetkd_mpk, &rec_sk0, &ct_k1).is_err());
+    assert!(k1_purpose.check_scope(&scope).is_ok());
+
+    // Replay & cold restore verify bit-identical V8 roots.
+    let expected_root = chain.v8_state_root();
+    let exported_entries: Vec<([u8; 32], Vec<u8>)> = chain
+        .export_full_state_delta()
+        .to_kv_writes()
+        .unwrap()
+        .into_iter()
+        .filter_map(|(k, v)| Some((k, v?)))
+        .collect();
+    let static_anchor = chain.export_genesis_static_anchor();
+    let last_hdr = chain.last_block_header_hash;
+    let fast_pk = chain.fast_consensus.pk.clone();
+
+    chain.restore_ledger_snapshot(pre_snap).unwrap();
+    for blk in &blocks {
+        chain.replay_block(blk, &fast_pk).unwrap();
+        assert_eq!(chain.v8_state_root(), blk.state_root);
+    }
+    assert_eq!(chain.v8_state_root(), expected_root);
+
+    let (mut restored, _) = build_headless_test_chain(0x71E1_0C4B);
+    restored
+        .restore_from_state_entries(&static_anchor, last_hdr, exported_entries)
+        .unwrap();
+    assert_eq!(restored.v8_state_root(), expected_root);
+    assert!(restored
+        .beacon_entries
+        .contains_key(&timelock_utc_state_key(unlock_secs)));
+    assert!(restored
+        .beacon_entries
+        .contains_key(&timelock_utc_key_scoped_state_key(&k1_id, unlock_secs)));
+    assert!(restored.vetkd_masters.contains_key(&k1_id));
+}
+
+#[test]
+fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
+    use fips204::traits::Signer;
+    use qtn_core::light_client::{verify_vetkd_directory_json, verify_vetkd_master_json};
+    use qtn_core::pq_vetkd::lifecycle::{MasterBudget, MasterLifecycleStatus, Purpose};
+    use qtn_core::pq_vetkd::run_pq_vetkd_dkg_with_rho;
+    use qtn_core::state_delta::{
+        vetkd_directory_state_key, vetkd_master_state_key, VetKdMasterRecord,
+    };
+
+    let (mut chain, mut rng) = build_headless_test_chain(0x5A5E_0005);
+    let genesis_ms = 1_780_000_000_000u64;
+    chain.genesis_unix_ms = genesis_ms;
+    chain.last_block_timestamp_ms = genesis_ms;
+    chain.beacon_window_blocks = 0;
+    chain.beacon_window_slots = 0;
+
+    let (l2_seeds, _) = setup_3_of_3_l2_committee(&mut chain, &mut rng);
+    let rho = *chain.vetkd_mpk.rho_a;
+    let prf_e1 = setup_pairwise_prf_network(3, &mut rng);
+
+    let sign_quorum = |digest: &[u8; 32], domain: &[u8]| -> BTreeMap<u32, ByteBuf> {
+        let mut sigs = BTreeMap::new();
+        for nid in [1u32, 2] {
+            let (_, sk) = ml_dsa_65::KG::keygen_from_seed(&l2_seeds[&nid]);
+            sigs.insert(
+                nid,
+                ByteBuf::from(sk.try_sign(digest, domain).unwrap().to_vec()),
+            );
+        }
+        sigs
+    };
+    let make_master = |gen: u64,
+                       purpose: Purpose,
+                       activated_height: u64,
+                       rho_val: [u8; 32],
+                       r: &mut ChaCha20Rng| {
+        let (mpk, shares) =
+            run_pq_vetkd_dkg_with_rho(1, 2, &[1, 2, 3], 2, &prf_e1, rho_val, r).unwrap();
+        let kid = mpk.master_key_id().unwrap();
+        let anchors: BTreeMap<u32, ByteArray<32>> = shares
+            .iter()
+            .map(|(&nid, sh)| {
+                (
+                    nid,
+                    ByteArray::new(sh.public_anchor.anchor_commitment(1, nid).unwrap()),
+                )
+            })
+            .collect();
+        let rec = VetKdMasterRecord {
+            master_key_id: ByteArray::new(kid),
+            generation: gen,
+            purpose,
+            status: MasterLifecycleStatus::Active,
+            mpk,
+            budget: MasterBudget::prepare(kid.into(), purpose).unwrap(),
+            activated_epoch: 1,
+            activated_height,
+            anchor_commitments: anchors,
+            epoch_slots_used: BTreeMap::new(),
+            plan_id: ByteArray::new([gen as u8; 32]),
+        };
+        (kid, rec, shares)
+    };
+
+    let pre_snap = chain.export_ledger_snapshot();
+    let mut blocks = Vec::new();
+
+    // 1. Register K1 (30-year tiered UtcLong) and K2 (Identity gen 2).
+    let next_h = chain.next_block_height().unwrap();
+    let (k1_id, k1_rec, _) = make_master(
+        1,
+        Purpose::UtcLong {
+            first_year: 2027,
+            span_years: 30,
+            tiered: true,
+        },
+        next_h,
+        rho,
+        &mut rng,
+    );
+    let (k2_id, k2_rec, _) = make_master(2, Purpose::Identity, next_h, rho, &mut rng);
+
+    let d1 = QuantumTrustChain::vetkd_master_readiness_digest(&chain.chain_id, &k1_rec).unwrap();
+    let d2 = QuantumTrustChain::vetkd_master_readiness_digest(&chain.chain_id, &k2_rec).unwrap();
+    chain
+        .apply_system_op(SystemOp::RegisterVetKdMaster {
+            master_record: k1_rec,
+            readiness_signatures: sign_quorum(&d1, b"QTN-VETKD-MASTER-READY-SIG-V1"),
+        })
+        .unwrap();
+    chain
+        .apply_system_op(SystemOp::RegisterVetKdMaster {
+            master_record: k2_rec,
+            readiness_signatures: sign_quorum(&d2, b"QTN-VETKD-MASTER-READY-SIG-V1"),
+        })
+        .unwrap();
+    blocks.push(
+        chain
+            .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
+            .unwrap(),
+    );
+
+    let dir = chain.vetkd_directory.as_ref().unwrap();
+    assert_eq!(dir.entries.len(), 2);
+    assert_eq!(dir.active_identity_key, Some(ByteArray::new(k2_id)));
+
+    // 2. Reject overlapping UTC range, premature Identity switch, and mismatched rho_a!
+    let next_h2 = chain.next_block_height().unwrap();
+    let (_, overlap_rec, _) = make_master(
+        3,
+        Purpose::Utc { first_year: 2030 },
+        next_h2,
+        rho,
+        &mut rng,
+    );
+    let do_ov =
+        QuantumTrustChain::vetkd_master_readiness_digest(&chain.chain_id, &overlap_rec).unwrap();
+    assert_eq!(
+        chain
+            .apply_system_op(SystemOp::RegisterVetKdMaster {
+                master_record: overlap_rec,
+                readiness_signatures: sign_quorum(&do_ov, b"QTN-VETKD-MASTER-READY-SIG-V1"),
+            })
+            .unwrap_err(),
+        "OVERLAPPING_VETKD_MASTER_RANGE"
+    );
+
+    let (k3_id, k3_rec, _) = make_master(3, Purpose::Identity, next_h2, rho, &mut rng);
+    let d3 = QuantumTrustChain::vetkd_master_readiness_digest(&chain.chain_id, &k3_rec).unwrap();
+    assert_eq!(
+        chain
+            .apply_system_op(SystemOp::RegisterVetKdMaster {
+                master_record: k3_rec.clone(),
+                readiness_signatures: sign_quorum(&d3, b"QTN-VETKD-MASTER-READY-SIG-V1"),
+            })
+            .unwrap_err(),
+        "PREMATURE_IDENTITY_MASTER_SWITCH"
+    );
+
+    let mut bad_rho = rho;
+    bad_rho[0] ^= 0xFF;
+    let (_, bad_rho_rec, _) = make_master(
+        4,
+        Purpose::Height {
+            start: 1000,
+            end: 2000,
+        },
+        next_h2,
+        bad_rho,
+        &mut rng,
+    );
+    let d_bad =
+        QuantumTrustChain::vetkd_master_readiness_digest(&chain.chain_id, &bad_rho_rec).unwrap();
+    assert_eq!(
+        chain
+            .apply_system_op(SystemOp::RegisterVetKdMaster {
+                master_record: bad_rho_rec,
+                readiness_signatures: sign_quorum(&d_bad, b"QTN-VETKD-MASTER-READY-SIG-V1"),
+            })
+            .unwrap_err(),
+        "VETKD_MASTER_KEY_OR_RHO_MISMATCH"
+    );
+
+    // 3. Unauthorized status transition MUST fail; quorum-signed Active -> ExtractOnly succeeds,
+    //    allowing K3 (Identity gen 3) to register as the new active identity master!
+    let sunset_h = next_h2 + 2;
+    let extract_only = MasterLifecycleStatus::ExtractOnly {
+        sunset_height: sunset_h,
+    };
+    assert!(chain
+        .apply_system_op(SystemOp::TransitionVetKdMasterStatus {
+            target_master_key_id: ByteArray::new(k2_id),
+            new_status: extract_only,
+            height: next_h2,
+            readiness_signatures: BTreeMap::new(),
+        })
+        .unwrap_err()
+        .contains("VETKD_COMMITTEE_QUORUM_INSUFFICIENT"));
+
+    let t_digest = QuantumTrustChain::vetkd_master_status_transition_digest(
+        &chain.chain_id,
+        &k2_id,
+        extract_only,
+        next_h2,
+    )
+    .unwrap();
+    chain
+        .apply_system_op(SystemOp::TransitionVetKdMasterStatus {
+            target_master_key_id: ByteArray::new(k2_id),
+            new_status: extract_only,
+            height: next_h2,
+            readiness_signatures: sign_quorum(&t_digest, b"QTN-VETKD-MASTER-STATUS-SIG-V1"),
+        })
+        .unwrap();
+    // K2 in ExtractOnly is still permitted for extraction!
+    let id_scope = VetKdIdentityScope::AccountPrivate {
+        owner: AccountId::from_bytes([7; 16]),
+    };
+    assert!(chain
+        .resolve_vetkd_master_for_extraction(&k2_id, &id_scope)
+        .is_ok());
+
+    // Now K3 can activate as Identity gen 3!
+    chain
+        .apply_system_op(SystemOp::RegisterVetKdMaster {
+            master_record: k3_rec,
+            readiness_signatures: sign_quorum(&d3, b"QTN-VETKD-MASTER-READY-SIG-V1"),
+        })
+        .unwrap();
+    blocks.push(
+        chain
+            .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
+            .unwrap(),
+    );
+    assert_eq!(
+        chain.vetkd_directory.as_ref().unwrap().active_identity_key,
+        Some(ByteArray::new(k3_id))
+    );
+    assert_eq!(chain.vetkd_directory.as_ref().unwrap().entries.len(), 3);
+
+    // 4. Cross-epoch batch handover (epoch 1 -> epoch 2) across ALL 3 live masters (K1, K2, K3).
+    let make_epoch2_anchors = |tag: u8| -> BTreeMap<u32, ByteArray<32>> {
+        [1u32, 2, 3]
+            .into_iter()
+            .map(|nid| (nid, ByteArray::new([tag.wrapping_add(nid as u8); 32])))
+            .collect()
+    };
+    let mut full_anchors = BTreeMap::new();
+    full_anchors.insert(ByteArray::new(k1_id), make_epoch2_anchors(0xA0));
+    full_anchors.insert(ByteArray::new(k2_id), make_epoch2_anchors(0xB0));
+    full_anchors.insert(ByteArray::new(k3_id), make_epoch2_anchors(0xC0));
+
+    // Incomplete handover (missing K3) MUST fail!
+    let mut partial_anchors = full_anchors.clone();
+    partial_anchors.remove(&ByteArray::new(k3_id));
+    let dp = QuantumTrustChain::vetkd_batch_handover_digest(&chain.chain_id, 2, &partial_anchors)
+        .unwrap();
+    assert_eq!(
+        chain
+            .apply_system_op(SystemOp::CompleteVetKdBatchHandover {
+                target_epoch: 2,
+                master_anchors: partial_anchors,
+                readiness_signatures: sign_quorum(&dp, b"QTN-VETKD-BATCH-HANDOVER-SIG-V1"),
+            })
+            .unwrap_err(),
+        "INCOMPLETE_VETKD_BATCH_HANDOVER"
+    );
+
+    let dh =
+        QuantumTrustChain::vetkd_batch_handover_digest(&chain.chain_id, 2, &full_anchors).unwrap();
+    chain
+        .apply_system_op(SystemOp::CompleteVetKdBatchHandover {
+            target_epoch: 2,
+            master_anchors: full_anchors.clone(),
+            readiness_signatures: sign_quorum(&dh, b"QTN-VETKD-BATCH-HANDOVER-SIG-V1"),
+        })
+        .unwrap();
+    blocks.push(
+        chain
+            .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
+            .unwrap(),
+    );
+    for id in [k1_id, k2_id, k3_id] {
+        assert_eq!(chain.vetkd_masters[&id].activated_epoch, 2);
+        assert_eq!(
+            chain.vetkd_masters[&id].anchor_commitments,
+            full_anchors[&ByteArray::new(id)]
+        );
+    }
+
+    // 5. Retire K2 at `sunset_h` (`chain.next_block_height() == sunset_h`) and verify exclusion from directory & extraction!
+    let retire_h = chain.next_block_height().unwrap();
+    assert_eq!(retire_h, sunset_h);
+    let retired_status = MasterLifecycleStatus::Retired {
+        retired_height: retire_h,
+    };
+    let r_digest = QuantumTrustChain::vetkd_master_status_transition_digest(
+        &chain.chain_id,
+        &k2_id,
+        retired_status,
+        retire_h,
+    )
+    .unwrap();
+    chain
+        .apply_system_op(SystemOp::TransitionVetKdMasterStatus {
+            target_master_key_id: ByteArray::new(k2_id),
+            new_status: retired_status,
+            height: retire_h,
+            readiness_signatures: sign_quorum(&r_digest, b"QTN-VETKD-MASTER-STATUS-SIG-V1"),
+        })
+        .unwrap();
+    blocks.push(
+        chain
+            .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
+            .unwrap(),
+    );
+    assert_eq!(chain.vetkd_directory.as_ref().unwrap().entries.len(), 2);
+    assert_eq!(
+        chain
+            .resolve_vetkd_master_for_extraction(&k2_id, &id_scope)
+            .unwrap_err(),
+        "VETKD_MASTER_RETIRED"
+    );
+
+    // 6. Verify light-client V8 state proofs for directory (`/pki/vetkd/keys`) and master (`/pki/vetkd/keys/{K3}`)!
+    let pin = chain.fast_consensus.pk.digest();
+    let mut dir_outer = build_standalone_proof_bundle(&chain, &global_state_key());
+    dir_outer["directoryProof"] =
+        build_standalone_proof_bundle(&chain, &vetkd_directory_state_key());
+    let (dir_h, verified_dir) =
+        verify_vetkd_directory_json(&dir_outer, &chain.chain_id, chain.height, &pin).unwrap();
+    assert_eq!(dir_h, chain.height);
+    assert_eq!(verified_dir.entries.len(), 2);
+    assert_eq!(verified_dir.active_identity_key, Some(ByteArray::new(k3_id)));
+    assert!(verify_vetkd_directory_json(&dir_outer, &chain.chain_id, chain.height, &[0u8; 32]).is_err());
+
+    let mut k3_bundle = build_standalone_proof_bundle(&chain, &vetkd_master_state_key(&k3_id));
+    k3_bundle["masterKeyId"] = json!(hex::encode(k3_id));
+    let (m_h, verified_rec, validated_mpk) =
+        verify_vetkd_master_json(&k3_bundle, &chain.chain_id, chain.height, &pin, &k3_id).unwrap();
+    assert_eq!(m_h, chain.height);
+    assert_eq!(verified_rec.activated_epoch, 2);
+    assert_eq!(validated_mpk.master_key_id(), k3_id);
+    assert!(
+        verify_vetkd_master_json(&k3_bundle, &chain.chain_id, chain.height, &pin, &k1_id).is_err()
+    );
+
+    // 7. Replay EVERY block & cold restore from raw KV entries — assert bit-exact V8 roots!
+    let expected_root = chain.v8_state_root();
+    let expected_dir = chain.vetkd_directory.clone();
+    let exported_entries: Vec<([u8; 32], Vec<u8>)> = chain
+        .export_full_state_delta()
+        .to_kv_writes()
+        .unwrap()
+        .into_iter()
+        .filter_map(|(k, v)| Some((k, v?)))
+        .collect();
+    let static_anchor = chain.export_genesis_static_anchor();
+    let last_hdr = chain.last_block_header_hash;
+    let fast_pk = chain.fast_consensus.pk.clone();
+
+    chain.restore_ledger_snapshot(pre_snap).unwrap();
+    for blk in &blocks {
+        chain.replay_block(blk, &fast_pk).unwrap();
+        assert_eq!(chain.v8_state_root(), blk.state_root);
+    }
+    assert_eq!(chain.v8_state_root(), expected_root);
+    assert_eq!(chain.vetkd_directory, expected_dir);
+
+    // Guardrail: Simplex proposal filter under `signed_genesis = true` MUST accept
+    // Phase 4-5 quorum-signed `SystemOp`s (not silently drop them).
+    let (k4_id, k4_rec, _) = make_master(
+        5,
+        Purpose::Height {
+            start: 5000,
+            end: 6000,
+        },
+        chain.next_block_height().unwrap(),
+        rho,
+        &mut rng,
+    );
+    let d4 = QuantumTrustChain::vetkd_master_readiness_digest(&chain.chain_id, &k4_rec).unwrap();
+    let reg_k4_op = SystemOp::RegisterVetKdMaster {
+        master_record: k4_rec,
+        readiness_signatures: sign_quorum(&d4, b"QTN-VETKD-MASTER-READY-SIG-V1"),
+    };
+    let proposer = *chain
+        .accounts
+        .keys()
+        .find(|id| !id.is_system_reserved())
+        .unwrap();
+    let prev_randao_commit = chain.accounts[&proposer].randao_commit;
+    let randao_nonce = chain.accounts[&proposer].randao_nonce;
+    let randao_reveal = [0x55; 32];
+    let randao_c0 = compute_randao_commit(&chain.chain_id, proposer, randao_nonce, &randao_reveal);
+    chain.accounts.get_mut(&proposer).unwrap().randao_commit = ByteArray::new(randao_c0);
+    let prev_signed_gen = chain.threshold_accounting.signed_genesis;
+    chain.threshold_accounting.signed_genesis = true;
+    let filt = chain
+        .prepare_simplex_block_filtered_with_randao(
+            proposer,
+            chain.next_block_height().unwrap(),
+            chain.last_block_timestamp_ms + 2_000,
+            1,
+            [0x44; 32],
+            Some((randao_reveal, [0x66; 32])),
+            vec![reg_k4_op],
+            vec![],
+            vec![],
+            vec![],
+            false,
+        )
+        .unwrap();
+    chain.threshold_accounting.signed_genesis = prev_signed_gen;
+    chain.accounts.get_mut(&proposer).unwrap().randao_commit = prev_randao_commit;
+    assert!(
+        filt.rejected_pre_sys_ops.is_empty(),
+        "Simplex filter must accept RegisterVetKdMaster under signed_genesis=true"
+    );
+    assert!(
+        filt.prepared.state_delta().vetkd_masters.contains_key(&k4_id),
+        "Simplex filter delta must include newly registered multi-master"
+    );
+
+    let (mut restored, _) = build_headless_test_chain(0x5A5E_0005);
+    restored
+        .restore_from_state_entries(&static_anchor, last_hdr, exported_entries)
+        .unwrap();
+    assert_eq!(restored.v8_state_root(), expected_root);
+    assert_eq!(restored.vetkd_directory, expected_dir);
+    assert_eq!(restored.vetkd_masters.len(), 3);
+    assert_eq!(restored.vetkd_masters[&k3_id].activated_epoch, 2);
 }

@@ -796,7 +796,58 @@ pub fn inv_ntt256_in_place(a: &mut [u32; MP12_N]) {
             len <<= 1;
         }
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use core::arch::aarch64::*;
+        #[inline(always)]
+        unsafe fn neon_shoup_mul_2q_4(
+            v: uint32x4_t,
+            w: uint32x4_t,
+            ws: uint32x4_t,
+            vq: uint32x4_t,
+        ) -> uint32x4_t {
+            let lo = vmull_u32(vget_low_u32(v), vget_low_u32(ws));
+            let hi = vmull_high_u32(v, ws);
+            let q = vuzp2q_u32(vreinterpretq_u32_u64(lo), vreinterpretq_u32_u64(hi));
+            vmlsq_u32(vmulq_u32(v, w), q, vq)
+        }
+        let vq = vdupq_n_u32(Q_MP12);
+        let v2q = vdupq_n_u32(TWO_Q_MP12);
+        let mut len = 4usize;
+        while len <= 128 {
+            let mut k = 128 / len;
+            for block in a.chunks_exact_mut(2 * len) {
+                let viw = vdupq_n_u32(NTT256_TABLES.inv_zetas[k]);
+                let viws = vdupq_n_u32(NTT256_TABLES.inv_zetas_shoup[k]);
+                k += 1;
+                let (lo, hi) = block.split_at_mut(len);
+                for off in (0..len).step_by(4) {
+                    let u = vld1q_u32(lo.as_ptr().add(off));
+                    let v = vld1q_u32(hi.as_ptr().add(off));
+                    let s = vaddq_u32(u, v);
+                    let sum = vminq_u32(s, vsubq_u32(s, v2q));
+                    let diff = vsubq_u32(vaddq_u32(u, v2q), v);
+                    let prod = neon_shoup_mul_2q_4(diff, viw, viws, vq);
+                    vst1q_u32(lo.as_mut_ptr().add(off), sum);
+                    vst1q_u32(hi.as_mut_ptr().add(off), prod);
+                }
+            }
+            len <<= 1;
+        }
+        let vf = vdupq_n_u32(NTT256_TABLES.inv_256);
+        let vfs = vdupq_n_u32(NTT256_TABLES.inv_256_shoup);
+        for off in (0..MP12_N).step_by(4) {
+            let x = vld1q_u32(a.as_ptr().add(off));
+            let p = neon_shoup_mul_2q_4(x, vf, vfs, vq);
+            let canon = vminq_u32(p, vsubq_u32(p, vq));
+            vst1q_u32(a.as_mut_ptr().add(off), canon);
+        }
+        return;
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "x86_64", target_feature = "avx2")
+    )))]
     {
         let mut len = 4usize;
         while len <= 128 {
@@ -816,10 +867,13 @@ pub fn inv_ntt256_in_place(a: &mut [u32; MP12_N]) {
             len <<= 1;
         }
     }
-    let f = NTT256_TABLES.inv_256;
-    let fs = NTT256_TABLES.inv_256_shoup;
-    for x in a.iter_mut() {
-        *x = shrink_q(shoup_mul_2q(*x, f, fs));
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let f = NTT256_TABLES.inv_256;
+        let fs = NTT256_TABLES.inv_256_shoup;
+        for x in a.iter_mut() {
+            *x = shrink_q(shoup_mul_2q(*x, f, fs));
+        }
     }
 }
 
@@ -996,6 +1050,37 @@ pub fn unpack_poly_vec_mp12_30(
         out.push(unpack_poly_mp12_30(chunk)?);
     }
     Ok(out)
+}
+
+/// Zero-allocation streaming validation that `bytes` packs `expected_polys` canonical
+/// `< Q_MP12` polynomials (15 bytes per 4 coefficients).
+pub(crate) fn validate_packed_poly_vec_mp12_30(
+    bytes: &[u8],
+    expected_polys: usize,
+) -> Result<(), String> {
+    let expected_bytes = expected_polys
+        .checked_mul(POLY_MP12_PACKED_BYTES)
+        .ok_or("INVALID_MP12_PACKED_VEC_LEN")?;
+    if bytes.len() != expected_bytes {
+        return Err(format!(
+            "INVALID_MP12_PACKED_VEC_LEN: expected {} B ({} polys), got {} B",
+            expected_bytes,
+            expected_polys,
+            bytes.len()
+        ));
+    }
+    for chunk in bytes.chunks_exact(15) {
+        let mut buf = [0u8; 16];
+        buf[..15].copy_from_slice(chunk);
+        let w = u128::from_le_bytes(buf);
+        for j in 0..4 {
+            let c = ((w >> (30 * j)) & 0x3FFF_FFFF) as u32;
+            if c >= Q_MP12 {
+                return Err(format!("NON_CANONICAL_MP12_COEFF: {c} >= {Q_MP12}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[inline(always)]
@@ -1221,17 +1306,67 @@ fn build_public_matrices(rho_a: &[u8; 32]) -> Arc<Mp12PublicMatrices> {
     })
 }
 
-// Store a byte-exact public input alongside the transform. A digest supplied
-// by an untrusted caller is only an index, never proof of a cache hit.
+/// Lightweight shared `A_0^T * 2^32 mod Q_MP12` cache (`72 KiB` per `rho_a`, shared
+/// across all master keys under the same `rho_a`). Clients, gateways, and light clients
+/// never need `a_bind`, `a_pad`, or the 256-slot 12x12 invertibility search.
+pub(crate) struct CachedA0 {
+    a0_t_mont_centered: Box<[[[i32; MP12_N]; VETKD_K_MP12]; VETKD_M0_MP12]>,
+}
+
+fn expand_a0_only(rho_a: &[u8; 32]) -> Arc<CachedA0> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    type Entry = (Arc<OnceLock<Arc<CachedA0>>>, AtomicU64);
+    static A0_CACHE: OnceLock<RwLock<BTreeMap<[u8; 32], Entry>>> = OnceLock::new();
+    let cache = A0_CACHE.get_or_init(Default::default);
+    let hit = cache.read().unwrap().get(rho_a).map(|(cell, tick)| {
+        tick.store(next_vetkd_lru_tick(), Ordering::Relaxed);
+        Arc::clone(cell)
+    });
+    let cell = hit.unwrap_or_else(|| {
+        let mut w = cache.write().unwrap();
+        if w.len() >= 32 && !w.contains_key(rho_a) {
+            if let Some(key) = w
+                .iter()
+                .min_by_key(|(_, (_, t))| t.load(Ordering::Relaxed))
+                .map(|(key, _)| *key)
+            {
+                w.remove(&key);
+            }
+        }
+        Arc::clone(
+            &w.entry(*rho_a)
+                .or_insert_with(|| (Arc::default(), AtomicU64::new(next_vetkd_lru_tick())))
+                .0,
+        )
+    });
+    Arc::clone(cell.get_or_init(|| {
+        let mut h0 = Shake256::default();
+        h0.update(b"QTN-VETKD-MP12-A0-V3|");
+        h0.update(rho_a);
+        let mut xof0 = h0.finalize_xof();
+        let mut a0_t_mont_centered = box_array([[0i32; MP12_N]; VETKD_K_MP12]);
+        for row in 0..VETKD_K_MP12 {
+            for col in 0..VETKD_M0_MP12 {
+                let p_ntt = sample_uniform_poly_xof(&mut xof0).ntt();
+                a0_t_mont_centered[col][row] =
+                    core::array::from_fn(|s| center_mp12(to_mont_mp12(p_ntt.0[s])));
+            }
+        }
+        Arc::new(CachedA0 { a0_t_mont_centered })
+    }))
+}
+
+// Store a shared reference to the verified packed bytes alongside only `B^T`
+// (`184,320 B`). `A_0^T` (`73,728 B`) is shared once per `rho_a` in `CachedA0`,
+// and `b_ntt` (`184,320 B`) is eliminated because `[A_0 | B] * v` uses the same
+// signed Montgomery tables directly.
 pub(crate) struct CachedMpkNtt {
     rho_a: [u8; 32],
-    b_packed: Box<[u8]>,
+    b_packed: Arc<ByteBuf>,
     key_id: [u8; 32],
-    pub_mats: Arc<Mp12PublicMatrices>,
-    b_ntt: Box<[[NttPolyMp12; VETKD_M1_MP12]; VETKD_K_MP12]>,
-    /// Contiguous column-major `[A_0 | B]^T * 2^32 mod Q_MP12` centered in `[-Q/2, Q/2]` (`42 x 6`)
-    /// for 1-pass signed Montgomery NEON/AVX2 FO-IBE KEM inner products.
-    ab_t_mont_centered: Box<[[[i32; MP12_N]; VETKD_K_MP12]; VETKD_SK_POLYS_MP12]>,
+    pub(crate) a0: Arc<CachedA0>,
+    /// Contiguous column-major `B^T * 2^32 mod Q_MP12` centered in `[-Q/2, Q/2]` (`30 x 6`).
+    b_t_mont_centered: Box<[[[i32; MP12_N]; VETKD_K_MP12]; VETKD_M1_MP12]>,
 }
 
 /// Type-safe pre-validated & NTT-expanded Master Public Key (`VK-08`: validates `172,800 B`
@@ -1276,13 +1411,54 @@ impl ValidatedVetKdMpk {
     }
 }
 
+type MpkCacheEntry = (Arc<OnceLock<Arc<CachedMpkNtt>>>, std::sync::atomic::AtomicU64);
+
+fn mpk_cache() -> &'static RwLock<BTreeMap<[u8; 32], MpkCacheEntry>> {
+    static MPK_CACHE: OnceLock<RwLock<BTreeMap<[u8; 32], MpkCacheEntry>>> = OnceLock::new();
+    MPK_CACHE.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+/// Read-only cache lookup for `master_key_id()`. Never expands public matrices,
+/// runs NTTs, blocks on in-flight builds, or evicts entries on a cache miss.
+pub(crate) fn lookup_cached_mpk_key_id(
+    mpk: &VetKdIbeMasterPublicKeyV3,
+) -> Result<Option<[u8; 32]>, String> {
+    use std::sync::atomic::Ordering;
+    if mpk.version != 3 {
+        return Err(format!("UNSUPPORTED_VETKD_MPK_VERSION: {}", mpk.version));
+    }
+    if mpk.b_packed.len() != VETKD_MPK_B_PACKED_BYTES {
+        return Err(format!(
+            "INVALID_VETKD_MPK_B_LEN: expected {VETKD_MPK_B_PACKED_BYTES}, got {}",
+            mpk.b_packed.len()
+        ));
+    }
+    let hit = mpk_cache()
+        .read()
+        .unwrap()
+        .get(&*mpk.mpk_digest)
+        .and_then(|(cell, last_used)| {
+            let found = cell.get()?;
+            last_used.store(next_vetkd_lru_tick(), Ordering::Relaxed);
+            Some(Arc::clone(found))
+        });
+    if let Some(found) = hit {
+        if *mpk.rho_a == found.rho_a
+            && (Arc::ptr_eq(&mpk.b_packed, &found.b_packed)
+                || mpk.b_packed.as_slice() == found.b_packed.as_slice())
+        {
+            return Ok(Some(found.key_id));
+        }
+        return Err("INVALID_VETKD_MPK_DIGEST".into());
+    }
+    Ok(None)
+}
+
 fn build_or_lookup_verified_mpk_ntt(
     mpk: &VetKdIbeMasterPublicKeyV3,
 ) -> Result<Arc<CachedMpkNtt>, String> {
     use std::sync::atomic::{AtomicU64, Ordering};
-    static MPK_CACHE: OnceLock<RwLock<BTreeMap<[u8; 32], (Arc<CachedMpkNtt>, AtomicU64)>>> =
-        OnceLock::new();
-    let cache = MPK_CACHE.get_or_init(|| RwLock::new(BTreeMap::new()));
+    let cache = mpk_cache();
     if mpk.version != 3 {
         return Err(format!("UNSUPPORTED_VETKD_MPK_VERSION: {}", mpk.version));
     }
@@ -1296,74 +1472,80 @@ fn build_or_lookup_verified_mpk_ntt(
         .read()
         .unwrap()
         .get(&*mpk.mpk_digest)
-        .map(|(found, last_used)| {
+        .and_then(|(cell, last_used)| {
+            let found = cell.get()?;
             last_used.store(next_vetkd_lru_tick(), Ordering::Relaxed);
-            Arc::clone(found)
+            Some(Arc::clone(found))
         });
     if let Some(found) = hit {
-        if *mpk.rho_a == found.rho_a && mpk.b_packed.as_slice() == found.b_packed.as_ref() {
+        if *mpk.rho_a == found.rho_a
+            && (Arc::ptr_eq(&mpk.b_packed, &found.b_packed)
+                || mpk.b_packed.as_slice() == found.b_packed.as_slice())
+        {
             return Ok(found);
         }
         return Err("INVALID_VETKD_MPK_DIGEST".into());
     }
+    // Validate untrusted MPK digest, canonical 30-bit coefficients, and master_key_id
+    // BEFORE inserting a single-flight OnceLock slot so forged MPKs can never evict or
+    // poison MPK_CACHE.
     let expected_digest = compute_mpk_digest(&mpk.rho_a, &mpk.b_packed);
     if !ct_eq_bytes(&expected_digest, &*mpk.mpk_digest) {
         return Err("INVALID_VETKD_MPK_DIGEST".into());
     }
-    let b_polys = unpack_poly_vec_mp12_30(&mpk.b_packed, VETKD_K_MP12 * VETKD_M1_MP12)?;
-    let mut b_ntt = box_array([NttPolyMp12::ZERO; VETKD_M1_MP12]);
-    for r in 0..VETKD_K_MP12 {
-        for c in 0..VETKD_M1_MP12 {
-            b_ntt[r][c] = b_polys[r * VETKD_M1_MP12 + c].ntt();
-        }
-    }
-    let pub_mats = expand_mp12_public_matrices(&mpk.rho_a);
-    let mut ab_t_mont_centered = box_array([[0i32; MP12_N]; VETKD_K_MP12]);
-    for col in 0..VETKD_M0_MP12 {
-        for row in 0..VETKD_K_MP12 {
-            ab_t_mont_centered[col][row] = core::array::from_fn(|s| {
-                center_mp12(to_mont_mp12(pub_mats.a0_ntt[row][col].0[s]))
-            });
-        }
-    }
-    for col in 0..VETKD_M1_MP12 {
-        for row in 0..VETKD_K_MP12 {
-            ab_t_mont_centered[VETKD_M0_MP12 + col][row] =
-                core::array::from_fn(|s| center_mp12(to_mont_mp12(b_ntt[row][col].0[s])));
-        }
-    }
-    let built = Arc::new(CachedMpkNtt {
-        b_packed: mpk.b_packed.as_slice().into(),
-        key_id: qtn_zk::threshold::hash(
-            "VetKdMaster",
-            &("MP12-6x12-V3", mpk.rho_a, &mpk.b_packed, mpk.mpk_digest),
-        )?,
-        rho_a: *mpk.rho_a,
-        pub_mats,
-        b_ntt,
-        ab_t_mont_centered,
-    });
-    let mut w = cache.write().unwrap();
-    if let Some((existing, _)) = w.get(&*mpk.mpk_digest) {
-        return Ok(Arc::clone(existing));
-    }
-    // 32 x 615,168 bytes for the three per-key arrays (<19 MiB).
-    // Validated handles can outlive eviction. Public matrices have a separate cache.
+    validate_packed_poly_vec_mp12_30(&mpk.b_packed, VETKD_K_MP12 * VETKD_M1_MP12)?;
+    let key_id = qtn_zk::threshold::hash(
+        "VetKdMaster",
+        &("MP12-6x12-V3", mpk.rho_a, &mpk.b_packed, mpk.mpk_digest),
+    )?;
+    // 32 x (184,320 B B^T + shared Arc<ByteBuf> b_packed) <= ~10.9 MiB.
+    // Validated handles share the same Arc<ByteBuf> and CachedA0 (72 KiB per rho_a).
     const MAX_CACHED_MPKS: usize = 32;
-    if w.len() >= MAX_CACHED_MPKS {
-        if let Some(evict_key) = w
-            .iter()
-            .min_by_key(|(_, (_, tick))| tick.load(Ordering::Relaxed))
-            .map(|(k, _)| *k)
-        {
-            w.remove(&evict_key);
+    let cell = {
+        let mut w = cache.write().unwrap();
+        if w.len() >= MAX_CACHED_MPKS && !w.contains_key(&*mpk.mpk_digest) {
+            if let Some(evict_key) = w
+                .iter()
+                .min_by_key(|(_, (_, tick))| tick.load(Ordering::Relaxed))
+                .map(|(k, _)| *k)
+            {
+                w.remove(&evict_key);
+            }
         }
+        let (cell, tick) = w
+            .entry(*mpk.mpk_digest)
+            .or_insert_with(|| (Arc::default(), AtomicU64::new(next_vetkd_lru_tick())));
+        tick.store(next_vetkd_lru_tick(), Ordering::Relaxed);
+        Arc::clone(cell)
+    };
+    let found = Arc::clone(cell.get_or_init(|| {
+        let b_polys = unpack_poly_vec_mp12_30(&mpk.b_packed, VETKD_K_MP12 * VETKD_M1_MP12)
+            .expect("already validated 30-bit canonical coefficients");
+        let mut b_t_mont_centered = box_array([[0i32; MP12_N]; VETKD_K_MP12]);
+        for row in 0..VETKD_K_MP12 {
+            for col in 0..VETKD_M1_MP12 {
+                let p_ntt = b_polys[row * VETKD_M1_MP12 + col].ntt();
+                b_t_mont_centered[col][row] =
+                    core::array::from_fn(|s| center_mp12(to_mont_mp12(p_ntt.0[s])));
+            }
+        }
+        let a0 = expand_a0_only(&mpk.rho_a);
+        Arc::new(CachedMpkNtt {
+            b_packed: Arc::clone(&mpk.b_packed),
+            key_id,
+            rho_a: *mpk.rho_a,
+            a0,
+            b_t_mont_centered,
+        })
+    }));
+    if *mpk.rho_a == found.rho_a
+        && (Arc::ptr_eq(&mpk.b_packed, &found.b_packed)
+            || mpk.b_packed.as_slice() == found.b_packed.as_slice())
+    {
+        Ok(found)
+    } else {
+        Err("INVALID_VETKD_MPK_DIGEST".into())
     }
-    w.insert(
-        *mpk.mpk_digest,
-        (Arc::clone(&built), AtomicU64::new(next_vetkd_lru_tick())),
-    );
-    Ok(built)
 }
 
 #[inline]
@@ -1980,7 +2162,7 @@ pub struct VetKdIbeMasterPublicKeyV3 {
     #[cbor(key = 2)]
     pub rho_a: ByteArray<32>,
     #[cbor(key = 3)]
-    pub b_packed: ByteBuf,
+    pub b_packed: Arc<ByteBuf>,
     #[cbor(key = 4)]
     pub mpk_digest: ByteArray<32>,
     #[cbor(key = 5)]
@@ -2283,7 +2465,7 @@ pub struct PqTransportPublicKey {
 
 impl PqTransportPublicKey {
     pub fn validate(&self) -> Result<(), String> {
-        unpack_poly_vec_mp12_30(&self.b_tpk_packed, VETKD_TPK_BLOCKS * VETKD_K_TPK).map(|_| ())
+        validate_packed_poly_vec_mp12_30(&self.b_tpk_packed, VETKD_TPK_BLOCKS * VETKD_K_TPK)
     }
 }
 
@@ -3151,17 +3333,215 @@ pub fn derive_public_transport_keypair(
 // Fast Offline Fujisaki-Okamoto IND-CCA2 IBE (`vetkd_ibe_encrypt` / `decrypt`)
 // ============================================================================
 
-/// Constant-time SWAR `CBD_4` (`[-4, 4]`, `\sigma = \sqrt{2}`) sampler driven by `SHAKE256` (`VK-04`).
-#[inline]
-fn sample_cbd4_signed_shake256(xof: &mut impl XofReader, out: &mut [i32; MP12_N]) {
-    let mut buf = [0u8; MP12_N];
-    xof.read(&mut buf);
-    for (dst, &b) in out.iter_mut().zip(buf.iter()) {
+/// Constant-time SIMD `CBD_4` (`[-4, 4]`, `\sigma = \sqrt{2}`) converter from 256 random bytes.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn cbd4_from_bytes(src: &[u8; MP12_N], out: &mut [i32; MP12_N]) {
+    unsafe {
+        use core::arch::aarch64::*;
+        let mask = vdupq_n_u8(0x0F);
+        for i in (0..MP12_N).step_by(16) {
+            let v = vld1q_u8(src.as_ptr().add(i));
+            let lo = vcntq_u8(vandq_u8(v, mask));
+            let hi = vcntq_u8(vshrq_n_u8::<4>(v));
+            let diff = vreinterpretq_s8_u8(vsubq_u8(lo, hi));
+            let d0 = vmovl_s8(vget_low_s8(diff));
+            let d1 = vmovl_high_s8(diff);
+            let dst = out.as_mut_ptr().add(i);
+            vst1q_s32(dst, vmovl_s16(vget_low_s16(d0)));
+            vst1q_s32(dst.add(4), vmovl_high_s16(d0));
+            vst1q_s32(dst.add(8), vmovl_s16(vget_low_s16(d1)));
+            vst1q_s32(dst.add(12), vmovl_high_s16(d1));
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(always)]
+fn cbd4_from_bytes(src: &[u8; MP12_N], out: &mut [i32; MP12_N]) {
+    unsafe {
+        use core::arch::x86_64::*;
+        let lut = _mm256_setr_epi8(
+            0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2,
+            3, 3, 4,
+        );
+        let mask = _mm256_set1_epi8(0x0F);
+        for i in (0..MP12_N).step_by(32) {
+            let v = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
+            let lo = _mm256_shuffle_epi8(lut, _mm256_and_si256(v, mask));
+            let hi = _mm256_shuffle_epi8(
+                lut,
+                _mm256_and_si256(_mm256_srli_epi16::<4>(v), mask),
+            );
+            let diff = _mm256_sub_epi8(lo, hi);
+            let lo128 = _mm256_castsi256_si128(diff);
+            let hi128 = _mm256_extracti128_si256::<1>(diff);
+            let dst = out.as_mut_ptr().add(i) as *mut __m256i;
+            _mm256_storeu_si256(dst, _mm256_cvtepi8_epi32(lo128));
+            _mm256_storeu_si256(
+                dst.add(1),
+                _mm256_cvtepi8_epi32(_mm_srli_si128::<8>(lo128)),
+            );
+            _mm256_storeu_si256(dst.add(2), _mm256_cvtepi8_epi32(hi128));
+            _mm256_storeu_si256(
+                dst.add(3),
+                _mm256_cvtepi8_epi32(_mm_srli_si128::<8>(hi128)),
+            );
+        }
+    }
+}
+
+#[cfg(not(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", target_feature = "avx2")
+)))]
+#[inline(always)]
+fn cbd4_from_bytes(src: &[u8; MP12_N], out: &mut [i32; MP12_N]) {
+    for (dst, &b) in out.iter_mut().zip(src.iter()) {
         let b2 = (b & 0x55) + ((b >> 1) & 0x55);
         let b4 = (b2 & 0x33) + ((b2 >> 2) & 0x33);
         *dst = ((b4 & 0x0F) as i32) - ((b4 >> 4) as i32);
     }
-    buf.zeroize();
+}
+
+/// Branchless centered conversion `[0, Q_MP12) -> [-Q_MP12/2, Q_MP12/2]`.
+#[inline(always)]
+fn center_u32_to_i32_mp12(src: &[u32; MP12_N], dst: &mut [i32; MP12_N]) {
+    let half_q = Q_MP12 / 2;
+    for slot in 0..MP12_N {
+        let raw = src[slot];
+        let mask = 0i32.wrapping_sub((raw > half_q) as i32);
+        dst[slot] = (raw as i32) - (mask & Q_I32_MP12);
+    }
+}
+
+/// SIMD 7-way signed Montgomery dot-product accumulate (`7 * (Q/2)^2 < (Q << 31)` — provably
+/// overflow-free for `mont_reduce_signed_mp12`, fitting 42-poly inner products in 6 chunks).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn dot7_mont_add_canon(
+    lhs_mont: [&[i32; MP12_N]; 7],
+    rhs_centered: [&[i32; MP12_N]; 7],
+    c_canon: &mut [u32; MP12_N],
+) {
+    unsafe {
+        use core::arch::aarch64::*;
+        let vq = vdupq_n_s32(Q_I32_MP12);
+        let uq = vdupq_n_u32(Q_MP12);
+        let vq_inv = vdupq_n_s32(Q_INV_I32_MP12);
+        for slot in (0..MP12_N).step_by(4) {
+            let a0 = vld1q_s32(lhs_mont[0].as_ptr().add(slot));
+            let b0 = vld1q_s32(rhs_centered[0].as_ptr().add(slot));
+            let mut lo = vmull_s32(vget_low_s32(a0), vget_low_s32(b0));
+            let mut hi = vmull_high_s32(a0, b0);
+            for r in 1..7 {
+                let ar = vld1q_s32(lhs_mont[r].as_ptr().add(slot));
+                let br = vld1q_s32(rhs_centered[r].as_ptr().add(slot));
+                lo = vmlal_s32(lo, vget_low_s32(ar), vget_low_s32(br));
+                hi = vmlal_high_s32(hi, ar, br);
+            }
+            let p_low32 = vuzp1q_s32(vreinterpretq_s32_s64(lo), vreinterpretq_s32_s64(hi));
+            let m = vmulq_s32(p_low32, vq_inv);
+            lo = vmlsl_s32(lo, vget_low_s32(m), vget_low_s32(vq));
+            hi = vmlsl_high_s32(hi, m, vq);
+            let red = vuzp2q_s32(vreinterpretq_s32_s64(lo), vreinterpretq_s32_s64(hi));
+            let x = vreinterpretq_s32_u32(vld1q_u32(c_canon.as_ptr().add(slot)));
+            let sum = vaddq_s32(x, red);
+            let pos = vreinterpretq_u32_s32(vaddq_s32(sum, vandq_s32(vshrq_n_s32(sum, 31), vq)));
+            let canon = vminq_u32(pos, vsubq_u32(pos, uq));
+            vst1q_u32(c_canon.as_mut_ptr().add(slot), canon);
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(always)]
+fn dot7_mont_add_canon(
+    lhs_mont: [&[i32; MP12_N]; 7],
+    rhs_centered: [&[i32; MP12_N]; 7],
+    c_canon: &mut [u32; MP12_N],
+) {
+    unsafe {
+        use core::arch::x86_64::*;
+        let vq = _mm256_set1_epi32(Q_I32_MP12);
+        let vq_inv = _mm256_set1_epi32(Q_INV_I32_MP12);
+        for slot in (0..MP12_N).step_by(8) {
+            let a0 = _mm256_loadu_si256(lhs_mont[0].as_ptr().add(slot) as *const __m256i);
+            let b0 = _mm256_loadu_si256(rhs_centered[0].as_ptr().add(slot) as *const __m256i);
+            let mut sum_ev = _mm256_mul_epi32(a0, b0);
+            let mut sum_od = _mm256_mul_epi32(
+                _mm256_srli_epi64::<32>(a0),
+                _mm256_srli_epi64::<32>(b0),
+            );
+            for r in 1..7 {
+                let ar = _mm256_loadu_si256(lhs_mont[r].as_ptr().add(slot) as *const __m256i);
+                let br = _mm256_loadu_si256(rhs_centered[r].as_ptr().add(slot) as *const __m256i);
+                sum_ev = _mm256_add_epi64(sum_ev, _mm256_mul_epi32(ar, br));
+                sum_od = _mm256_add_epi64(
+                    sum_od,
+                    _mm256_mul_epi32(_mm256_srli_epi64::<32>(ar), _mm256_srli_epi64::<32>(br)),
+                );
+            }
+            let m_ev = _mm256_mul_epi32(sum_ev, vq_inv);
+            let diff_ev = _mm256_sub_epi64(sum_ev, _mm256_mul_epi32(m_ev, vq));
+            let m_od = _mm256_mul_epi32(sum_od, vq_inv);
+            let diff_od = _mm256_sub_epi64(sum_od, _mm256_mul_epi32(m_od, vq));
+            let red = _mm256_blend_epi32::<0xAA>(_mm256_srli_epi64::<32>(diff_ev), diff_od);
+
+            let x = _mm256_loadu_si256(c_canon.as_ptr().add(slot) as *const __m256i);
+            let sum = _mm256_add_epi32(x, red);
+            let pos = _mm256_add_epi32(sum, _mm256_and_si256(_mm256_srai_epi32::<31>(sum), vq));
+            let canon = _mm256_min_epu32(pos, _mm256_sub_epi32(pos, vq));
+            _mm256_storeu_si256(c_canon.as_mut_ptr().add(slot) as *mut __m256i, canon);
+        }
+    }
+}
+
+#[cfg(not(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", target_feature = "avx2")
+)))]
+#[inline]
+fn dot7_mont_add_canon(
+    lhs_mont: [&[i32; MP12_N]; 7],
+    rhs_centered: [&[i32; MP12_N]; 7],
+    c_canon: &mut [u32; MP12_N],
+) {
+    for slot in 0..MP12_N {
+        let sum = (lhs_mont[0][slot] as i64) * (rhs_centered[0][slot] as i64)
+            + (lhs_mont[1][slot] as i64) * (rhs_centered[1][slot] as i64)
+            + (lhs_mont[2][slot] as i64) * (rhs_centered[2][slot] as i64)
+            + (lhs_mont[3][slot] as i64) * (rhs_centered[3][slot] as i64)
+            + (lhs_mont[4][slot] as i64) * (rhs_centered[4][slot] as i64)
+            + (lhs_mont[5][slot] as i64) * (rhs_centered[5][slot] as i64)
+            + (lhs_mont[6][slot] as i64) * (rhs_centered[6][slot] as i64);
+        let red = mont_reduce_signed_mp12(sum);
+        c_canon[slot] = canon_signed_2q_mp12((c_canon[slot] as i32) + red);
+    }
+}
+
+/// Computes `([A_0 | B] * vec)_row` in NTT domain directly from `CachedMpkNtt`'s Montgomery-cached
+/// `a0_t_mont_centered` and `b_t_mont_centered` via 6 × 7 SIMD dot products.
+fn mul_ab_ntt_row(
+    cached: &CachedMpkNtt,
+    row: usize,
+    vec_centered: &[[i32; MP12_N]; VETKD_SK_POLYS_MP12],
+) -> [u32; MP12_N] {
+    let mut acc = [0u32; MP12_N];
+    let col_ref = |col: usize| -> &[i32; MP12_N] {
+        if col < VETKD_M0_MP12 {
+            &cached.a0.a0_t_mont_centered[col][row]
+        } else {
+            &cached.b_t_mont_centered[col - VETKD_M0_MP12][row]
+        }
+    };
+    for chunk in 0..6 {
+        let base = chunk * 7;
+        let lhs = core::array::from_fn(|j| col_ref(base + j));
+        let rhs = core::array::from_fn(|j| &vec_centered[base + j]);
+        dot7_mont_add_canon(lhs, rhs, &mut acc);
+    }
+    acc
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -3373,39 +3753,55 @@ fn build_ibe_aad(mpk_digest: &[u8; 32], canister_scope: &str, identity: &str) ->
     aad
 }
 
-/// Streaming L1-hot KEM packer (`SHAKE256` constant-time `CBD_4` + 2-pass SIMD NTT + signed Mont6).
+/// Streaming L1-hot KEM packer (single-squeeze `SHAKE256` + SIMD `CBD_4` + 2-pass SIMD NTT + signed Mont6).
 fn pack_deterministic_kem_streaming(
     cached: &CachedMpkNtt,
     u_mont_centered: &[[i32; MP12_N]; VETKD_K_MP12],
     seed_m: &[u8; 32],
     r_coins: &[u8; 32],
 ) -> Vec<u8> {
+    const TOTAL_CBD_POLYS: usize = VETKD_K_MP12 + VETKD_SK_POLYS_MP12 + 1;
     let mut h = Shake256::default();
     h.update(b"QTN-VETKD-FO-CBD4-V4|");
     h.update(r_coins);
     let mut xof = h.finalize_xof();
+    let mut raw_cbd = Zeroizing::new([0u8; TOTAL_CBD_POLYS * MP12_N]);
+    xof.read(&mut *raw_cbd);
+    let cbd_slice = |idx: usize| -> &[u8; MP12_N] {
+        raw_cbd[idx * MP12_N..(idx + 1) * MP12_N]
+            .try_into()
+            .unwrap()
+    };
     let mut cbd_buf = [0i32; MP12_N];
 
     let mut s_centered = [[0i32; MP12_N]; VETKD_K_MP12];
-    for s_row in s_centered.iter_mut() {
-        sample_cbd4_signed_shake256(&mut xof, &mut cbd_buf);
+    for (row_idx, s_row) in s_centered.iter_mut().enumerate() {
+        cbd4_from_bytes(cbd_slice(row_idx), &mut cbd_buf);
         let sp = ntt256_small_signed_to_canon(&mut cbd_buf);
-        *s_row = core::array::from_fn(|i| center_mp12(sp[i]));
+        center_u32_to_i32_mp12(&sp, s_row);
     }
 
     let mut kem_packed = vec![0u8; VETKD_CT_KEM_PACKED_BYTES];
-    for col in 0..VETKD_SK_POLYS_MP12 {
-        sample_cbd4_signed_shake256(&mut xof, &mut cbd_buf);
+    for col in 0..VETKD_M0_MP12 {
+        cbd4_from_bytes(cbd_slice(VETKD_K_MP12 + col), &mut cbd_buf);
         let mut c_ntt = ntt256_small_signed_to_canon(&mut cbd_buf);
-        dot6_mont_add_canon(&cached.ab_t_mont_centered[col], &s_centered, &mut c_ntt);
+        dot6_mont_add_canon(&cached.a0.a0_t_mont_centered[col], &s_centered, &mut c_ntt);
         let off = col * VETKD_CT_C_POLY_BYTES;
+        pack_one_poly_30_fast(&c_ntt, &mut kem_packed[off..off + VETKD_CT_C_POLY_BYTES]);
+    }
+    for col in 0..VETKD_M1_MP12 {
+        let abs_col = VETKD_M0_MP12 + col;
+        cbd4_from_bytes(cbd_slice(VETKD_K_MP12 + abs_col), &mut cbd_buf);
+        let mut c_ntt = ntt256_small_signed_to_canon(&mut cbd_buf);
+        dot6_mont_add_canon(&cached.b_t_mont_centered[col], &s_centered, &mut c_ntt);
+        let off = abs_col * VETKD_CT_C_POLY_BYTES;
         pack_one_poly_30_fast(&c_ntt, &mut kem_packed[off..off + VETKD_CT_C_POLY_BYTES]);
     }
 
     let mut acc = [0u32; MP12_N];
     dot6_mont_add_canon(u_mont_centered, &s_centered, &mut acc);
     inv_ntt256_in_place(&mut acc);
-    sample_cbd4_signed_shake256(&mut xof, &mut cbd_buf);
+    cbd4_from_bytes(cbd_slice(VETKD_K_MP12 + VETKD_SK_POLYS_MP12), &mut cbd_buf);
     let half_q = (Q_MP12 + 1) / 2;
     let cv_off = VETKD_SK_POLYS_MP12 * VETKD_CT_C_POLY_BYTES;
     for bit_idx in 0..MP12_N {
@@ -3420,7 +3816,7 @@ fn pack_deterministic_kem_streaming(
     kem_packed
 }
 
-/// Streaming constant-time FO re-encryption verifier (`SHAKE256` `CBD_4` + 2-pass SIMD NTT + signed Mont6).
+/// Streaming constant-time FO re-encryption verifier (single-squeeze `SHAKE256` + SIMD `CBD_4` + 2-pass SIMD NTT + signed Mont6).
 fn verify_deterministic_kem_streaming(
     cached: &CachedMpkNtt,
     u_mont_centered: &[[i32; MP12_N]; VETKD_K_MP12],
@@ -3428,25 +3824,44 @@ fn verify_deterministic_kem_streaming(
     r_coins: &[u8; 32],
     kem_packed: &[u8],
 ) -> u64 {
+    const TOTAL_CBD_POLYS: usize = VETKD_K_MP12 + VETKD_SK_POLYS_MP12 + 1;
     let mut h = Shake256::default();
     h.update(b"QTN-VETKD-FO-CBD4-V4|");
     h.update(r_coins);
     let mut xof = h.finalize_xof();
+    let mut raw_cbd = Zeroizing::new([0u8; TOTAL_CBD_POLYS * MP12_N]);
+    xof.read(&mut *raw_cbd);
+    let cbd_slice = |idx: usize| -> &[u8; MP12_N] {
+        raw_cbd[idx * MP12_N..(idx + 1) * MP12_N]
+            .try_into()
+            .unwrap()
+    };
     let mut cbd_buf = [0i32; MP12_N];
 
     let mut s_centered = [[0i32; MP12_N]; VETKD_K_MP12];
-    for s_row in s_centered.iter_mut() {
-        sample_cbd4_signed_shake256(&mut xof, &mut cbd_buf);
+    for (row_idx, s_row) in s_centered.iter_mut().enumerate() {
+        cbd4_from_bytes(cbd_slice(row_idx), &mut cbd_buf);
         let sp = ntt256_small_signed_to_canon(&mut cbd_buf);
-        *s_row = core::array::from_fn(|i| center_mp12(sp[i]));
+        center_u32_to_i32_mp12(&sp, s_row);
     }
 
     let mut diff_acc = 0u64;
-    for col in 0..VETKD_SK_POLYS_MP12 {
-        sample_cbd4_signed_shake256(&mut xof, &mut cbd_buf);
+    for col in 0..VETKD_M0_MP12 {
+        cbd4_from_bytes(cbd_slice(VETKD_K_MP12 + col), &mut cbd_buf);
         let mut c_ntt = ntt256_small_signed_to_canon(&mut cbd_buf);
-        dot6_mont_add_canon(&cached.ab_t_mont_centered[col], &s_centered, &mut c_ntt);
+        dot6_mont_add_canon(&cached.a0.a0_t_mont_centered[col], &s_centered, &mut c_ntt);
         let off = col * VETKD_CT_C_POLY_BYTES;
+        diff_acc |= diff_one_poly_30_against_packed(
+            &c_ntt,
+            &kem_packed[off..off + VETKD_CT_C_POLY_BYTES],
+        );
+    }
+    for col in 0..VETKD_M1_MP12 {
+        let abs_col = VETKD_M0_MP12 + col;
+        cbd4_from_bytes(cbd_slice(VETKD_K_MP12 + abs_col), &mut cbd_buf);
+        let mut c_ntt = ntt256_small_signed_to_canon(&mut cbd_buf);
+        dot6_mont_add_canon(&cached.b_t_mont_centered[col], &s_centered, &mut c_ntt);
+        let off = abs_col * VETKD_CT_C_POLY_BYTES;
         diff_acc |= diff_one_poly_30_against_packed(
             &c_ntt,
             &kem_packed[off..off + VETKD_CT_C_POLY_BYTES],
@@ -3456,7 +3871,7 @@ fn verify_deterministic_kem_streaming(
     let mut acc = [0u32; MP12_N];
     dot6_mont_add_canon(u_mont_centered, &s_centered, &mut acc);
     inv_ntt256_in_place(&mut acc);
-    sample_cbd4_signed_shake256(&mut xof, &mut cbd_buf);
+    cbd4_from_bytes(cbd_slice(VETKD_K_MP12 + VETKD_SK_POLYS_MP12), &mut cbd_buf);
     let half_q = (Q_MP12 + 1) / 2;
     let cv_raw = &kem_packed[VETKD_SK_POLYS_MP12 * VETKD_CT_C_POLY_BYTES..];
     for bit_idx in 0..MP12_N {
@@ -3573,38 +3988,28 @@ pub fn verify_derived_identity_key(
     }
     let cached = get_cached_mpk_ntt(mpk)?;
     let mut sk_ntt = box_array([0u32; MP12_N]);
+    let mut sk_centered = box_array([0i32; MP12_N]);
     for k in 0..VETKD_SK_POLYS_MP12 {
         let p = PolyMp12(core::array::from_fn(|m| signed_to_mp12(sk_signed[k][m] as i64)));
         sk_ntt[k] = p.ntt().0;
+        center_u32_to_i32_mp12(&sk_ntt[k], &mut sk_centered[k]);
     }
 
     let u_expected = hash_identity_to_syndrome_mp12(&mpk.mpk_digest, canister_scope, identity);
     for row in 0..VETKD_K_MP12 {
-        let mut row_ntt = NttPolyMp12::ZERO;
-        for slot in 0..MP12_N {
-            let mut s0 = 0u64;
-            for l in 0..VETKD_M0_MP12 {
-                s0 += (cached.pub_mats.a0_ntt[row][l].0[slot] as u64) * (sk_ntt[l][slot] as u64);
+        let mut row_ntt = mul_ab_ntt_row(&cached, row, &sk_centered);
+        inv_ntt256_in_place(&mut row_ntt);
+        if row_ntt != u_expected[row].0 {
+            for p in sk_centered.iter_mut() {
+                p.zeroize();
             }
-            let mut s1 = 0u64;
-            for n in 0..15 {
-                s1 += (cached.b_ntt[row][n].0[slot] as u64)
-                    * (sk_ntt[VETKD_M0_MP12 + n][slot] as u64);
-            }
-            let mut s2 = 0u64;
-            for n in 15..VETKD_M1_MP12 {
-                s2 += (cached.b_ntt[row][n].0[slot] as u64)
-                    * (sk_ntt[VETKD_M0_MP12 + n][slot] as u64);
-            }
-            let r01 = add_mp12(reduce_mp12_u64(s0), reduce_mp12_u64(s1));
-            row_ntt.0[slot] = add_mp12(r01, reduce_mp12_u64(s2));
-        }
-        let lhs = row_ntt.inv_ntt();
-        if lhs != u_expected[row] {
             return Err(format!(
                 "VETKD_SK_SYNDROME_MISMATCH: [A_0 | B] * sk_id != H_id on row {row}"
             ));
         }
+    }
+    for p in sk_centered.iter_mut() {
+        p.zeroize();
     }
     Ok(sk_ntt)
 }
@@ -3686,7 +4091,8 @@ pub fn vetkd_ibe_decrypt(
         || mpk.b_packed.len() != VETKD_MPK_B_PACKED_BYTES
         || !ct_eq_bytes(&*mpk.mpk_digest, &sk_id.mpk_digest)
         || !ct_eq_bytes(&*mpk.rho_a, &sk_id.cached_mpk.rho_a)
-        || mpk.b_packed.as_slice() != sk_id.cached_mpk.b_packed.as_ref()
+        || (!Arc::ptr_eq(&mpk.b_packed, &sk_id.cached_mpk.b_packed)
+            && mpk.b_packed.as_slice() != sk_id.cached_mpk.b_packed.as_slice())
     {
         return Err("VETKD_MPK_DIGEST_MISMATCH".into());
     }
@@ -3701,42 +4107,66 @@ fn decrypt_cached(
     let id_str = core::str::from_utf8(&sk_id.sub_identity)
         .map_err(|_| "INVALID_UTF8_IDENTITY".to_string())?;
     ciphertext.validate_structure(&sk_id.canister_scope, id_str)?;
+    decrypt_cached_owned(
+        binding,
+        sk_id,
+        &ciphertext.canister_scope,
+        &ciphertext.identity,
+        &ciphertext.kem_packed,
+        ciphertext.encrypted_payload.to_vec(),
+        &ciphertext.aead_tag,
+    )
+}
+
+fn decrypt_cached_owned(
+    binding: &[u8; 32],
+    sk_id: &VetKdDerivedIdentityKeyV3,
+    canister_scope: &str,
+    identity: &str,
+    kem_packed: &[u8],
+    mut buf: Vec<u8>,
+    aead_tag: &[u8; 16],
+) -> Result<Vec<u8>, String> {
+    let id_str = core::str::from_utf8(&sk_id.sub_identity)
+        .map_err(|_| "INVALID_UTF8_IDENTITY".to_string())?;
+    if canister_scope != sk_id.canister_scope || identity != id_str {
+        buf.zeroize();
+        return Err("VETKD_IBE_CT_IDENTITY_MISMATCH".into());
+    }
+    if kem_packed.len() != VETKD_CT_KEM_PACKED_BYTES {
+        buf.zeroize();
+        return Err(format!(
+            "INVALID_VETKD_IBE_KEM_LEN: expected {VETKD_CT_KEM_PACKED_BYTES}, got {}",
+            kem_packed.len()
+        ));
+    }
 
     let cached = &sk_id.cached_mpk;
 
-    // Zero-NTT inner product `<c_ntt, sk_ntt>` (`6` chunks of `7` signed Montgomery dot products!):
+    // Zero-NTT inner product `<c_ntt, sk_ntt>` (SIMD 6 × 7 signed Montgomery dot products):
     let mut inner = [0u32; MP12_N];
     let mut c_ntt_buf = [0u32; MP12_N];
-    let half_q_u32 = Q_MP12 / 2;
+    let mut c_chunk = [[0i32; MP12_N]; 7];
     for chunk in 0..6 {
-        let mut sums = [0i64; MP12_N];
+        let base = chunk * 7;
         for j in 0..7 {
-            let k = chunk * 7 + j;
-            let off = k * VETKD_CT_C_POLY_BYTES;
+            let off = (base + j) * VETKD_CT_C_POLY_BYTES;
             unpack_one_poly_30_fast(
-                &ciphertext.kem_packed[off..off + VETKD_CT_C_POLY_BYTES],
+                &kem_packed[off..off + VETKD_CT_C_POLY_BYTES],
                 &mut c_ntt_buf,
             );
-            let sk_p = &sk_id.sk_ntt_mont_centered[k];
-            for slot in 0..MP12_N {
-                let raw = c_ntt_buf[slot];
-                let c_centered = if raw > half_q_u32 {
-                    (raw as i32) - Q_I32_MP12
-                } else {
-                    raw as i32
-                };
-                sums[slot] += (c_centered as i64) * (sk_p[slot] as i64);
-            }
+            center_u32_to_i32_mp12(&c_ntt_buf, &mut c_chunk[j]);
         }
-        for slot in 0..MP12_N {
-            let red = mont_reduce_signed_mp12(sums[slot]);
-            inner[slot] = canon_signed_2q_mp12((inner[slot] as i32) + red);
-        }
+        let sk_refs = core::array::from_fn(|j| &sk_id.sk_ntt_mont_centered[base + j]);
+        let c_refs = core::array::from_fn(|j| &c_chunk[j]);
+        dot7_mont_add_canon(sk_refs, c_refs, &mut inner);
     }
+    c_ntt_buf.zeroize();
+    c_chunk.zeroize();
     inv_ntt256_in_place(&mut inner);
 
     // Decode 256-bit `seed_m` from `cv - inner` around `0` vs `Q/2`:
-    let cv_raw = &ciphertext.kem_packed[VETKD_SK_POLYS_MP12 * VETKD_CT_C_POLY_BYTES..];
+    let cv_raw = &kem_packed[VETKD_SK_POLYS_MP12 * VETKD_CT_C_POLY_BYTES..];
     let mut seed_m = [0u8; 32];
     let q_quarter = (Q_MP12 / 4) as i32;
     for bit_idx in 0..MP12_N {
@@ -3756,7 +4186,7 @@ fn decrypt_cached(
         &sk_id.u_id_mont_centered,
         &seed_m,
         &r_coins,
-        &ciphertext.kem_packed,
+        kem_packed,
     );
     let (mut k_rej, n_rej) = derive_fo_reject_key_nonce(&sk_id.fo_reject_seed, &seed_m);
 
@@ -3770,14 +4200,13 @@ fn decrypt_cached(
         n_use[i] = (n_honest[i] & ok_mask) | (n_rej[i] & !ok_mask);
     }
 
-    let aad = build_ibe_aad(binding, &ciphertext.canister_scope, &ciphertext.identity);
-    let mut buf = ciphertext.encrypted_payload.to_vec();
+    let aad = build_ibe_aad(binding, canister_scope, identity);
     let cipher = ChaCha20Poly1305::new((&k_use).into());
     let res = cipher.decrypt_inout_detached(
         (&n_use).into(),
         &aad,
         buf.as_mut_slice().into(),
-        (&*ciphertext.aead_tag).into(),
+        aead_tag.into(),
     );
 
     seed_m.zeroize();
@@ -3984,20 +4413,21 @@ fn generate_masked_perturbation_slot_for_members<R: Rng>(
     }
 
     // Compute exact secret `v_off = [A_0 | B] * p_unmasked mod Q_MP12` to share at degree `f_priv`:
-    let mut p_un_ntt: Box<[NttPolyMp12; VETKD_MP12_PERTURB_POLYS]> =
-        box_array_from_fn(|idx| PolyMp12(p_unmasked[idx]).ntt());
+    let mut p_un_centered: Box<[[i32; MP12_N]; VETKD_MP12_PERTURB_POLYS]> =
+        box_array([0i32; MP12_N]);
+    for idx in 0..VETKD_MP12_PERTURB_POLYS {
+        let ntt = PolyMp12(p_unmasked[idx]).ntt().0;
+        center_u32_to_i32_mp12(&ntt, &mut p_un_centered[idx]);
+    }
     let mut v_off_true: Box<[[u32; MP12_N]; VETKD_K_MP12]> = box_array([0u32; MP12_N]);
     for row in 0..VETKD_K_MP12 {
-        let mut acc = NttPolyMp12::ZERO;
-        for l in 0..VETKD_M0_MP12 {
-            acc.add_assign(&cached.pub_mats.a0_ntt[row][l].pointwise_mul(&p_un_ntt[l]));
-        }
-        for n in 0..VETKD_M1_MP12 {
-            acc.add_assign(&cached.b_ntt[row][n].pointwise_mul(&p_un_ntt[VETKD_M0_MP12 + n]));
-        }
-        v_off_true[row] = acc.inv_ntt().0;
+        let mut acc = mul_ab_ntt_row(cached, row, &p_un_centered);
+        inv_ntt256_in_place(&mut acc);
+        v_off_true[row] = acc;
     }
-    p_un_ntt.zeroize();
+    for p in p_un_centered.iter_mut() {
+        p.zeroize();
+    }
 
     // Sample uniform one-time mask `b_slot <- U(R_Q^{30})` and compute `\tilde{p} = (p_0 + R b_slot, p_1 + b_slot) mod Q`:
     let mut b_slot: Box<[[u32; MP12_N]; VETKD_M1_MP12]> =
@@ -4005,8 +4435,8 @@ fn generate_masked_perturbation_slot_for_members<R: Rng>(
     let mut b_ntt: Box<[NttPolyMp12; VETKD_M1_MP12]> =
         box_array_from_fn(|n| PolyMp12(b_slot[n]).ntt());
     let mut p_masked: Box<[[u32; MP12_N]; VETKD_MP12_PERTURB_POLYS]> = box_array([0u32; MP12_N]);
-    let mut p_masked_ntt: Box<[NttPolyMp12; VETKD_MP12_PERTURB_POLYS]> =
-        box_array(NttPolyMp12::ZERO);
+    let mut p_masked_centered: Box<[[i32; MP12_N]; VETKD_MP12_PERTURB_POLYS]> =
+        box_array([0i32; MP12_N]);
 
     for l in 0..VETKD_M0_MP12 {
         let mut rb_ntt = NttPolyMp12::ZERO;
@@ -4017,30 +4447,29 @@ fn generate_masked_perturbation_slot_for_members<R: Rng>(
         for m in 0..MP12_N {
             p_masked[l][m] = add_mp12(p_unmasked[l][m], rb.0[m]);
         }
-        p_masked_ntt[l] = PolyMp12(p_masked[l]).ntt();
+        let ntt = PolyMp12(p_masked[l]).ntt().0;
+        center_u32_to_i32_mp12(&ntt, &mut p_masked_centered[l]);
     }
     for n in 0..VETKD_M1_MP12 {
         for m in 0..MP12_N {
             p_masked[VETKD_M0_MP12 + n][m] = add_mp12(p_unmasked[VETKD_M0_MP12 + n][m], b_slot[n][m]);
         }
-        p_masked_ntt[VETKD_M0_MP12 + n] = PolyMp12(p_masked[VETKD_M0_MP12 + n]).ntt();
+        let ntt = PolyMp12(p_masked[VETKD_M0_MP12 + n]).ntt().0;
+        center_u32_to_i32_mp12(&ntt, &mut p_masked_centered[VETKD_M0_MP12 + n]);
     }
     b_ntt.zeroize();
 
     // Public `\tilde{v}_{off} = [A_0 | B] * \tilde{p} = v_off + G * b_slot mod Q` (uniform over `R_Q^6`!):
     let mut v_tilde_polys = [PolyMp12::ZERO; VETKD_K_MP12];
     for row in 0..VETKD_K_MP12 {
-        let mut acc = NttPolyMp12::ZERO;
-        for l in 0..VETKD_M0_MP12 {
-            acc.add_assign(&cached.pub_mats.a0_ntt[row][l].pointwise_mul(&p_masked_ntt[l]));
-        }
-        for n in 0..VETKD_M1_MP12 {
-            acc.add_assign(&cached.b_ntt[row][n].pointwise_mul(&p_masked_ntt[VETKD_M0_MP12 + n]));
-        }
-        v_tilde_polys[row] = acc.inv_ntt();
+        let mut acc = mul_ab_ntt_row(cached, row, &p_masked_centered);
+        inv_ntt256_in_place(&mut acc);
+        v_tilde_polys[row] = PolyMp12(acc);
     }
     let v_tilde_packed = pack_poly_slice_mp12_30(&v_tilde_polys);
-    p_masked_ntt.zeroize();
+    for p in p_masked_centered.iter_mut() {
+        p.zeroize();
+    }
 
     // Share `\tilde{p}` at degree `threshold - 1` (full threshold secrecy for linear share derivation)
     // and `(v_off, b_slot)` at degree `f_priv = (threshold - 1) / 2` for oblivious active-secure `SampleG` (`R2-VK-01`):
@@ -4111,12 +4540,13 @@ fn build_epoch_anchors_and_pool<R: Rng>(
     });
 
     // Pre-compute NTTs of `A_bind` and `A_pad` once for this epoch ceremony:
+    let pub_mats = expand_mp12_public_matrices(&cached.rho_a);
     let a_bind_ntt: Box<[[NttPolyMp12; VETKD_M0_MP12]; VETKD_BIND_ROWS_MP12]> =
         box_array_from_fn(|r| {
-            core::array::from_fn(|c| PolyMp12(cached.pub_mats.a_bind[r][c]).ntt())
+            core::array::from_fn(|c| PolyMp12(pub_mats.a_bind[r][c]).ntt())
         });
     let a_pad_ntt: Box<[[NttPolyMp12; VETKD_M1_MP12]; VETKD_K_TPK]> = box_array_from_fn(|r| {
-        core::array::from_fn(|c| PolyMp12(cached.pub_mats.a_pad[r][c]).ntt())
+        core::array::from_fn(|c| PolyMp12(pub_mats.a_pad[r][c]).ntt())
     });
 
     let num_slots = pool_slots.max(1);
@@ -4173,7 +4603,7 @@ fn build_epoch_anchors_and_pool<R: Rng>(
             for col in 0..VETKD_M1_MP12 {
                 let mut acc = NttPolyMp12::ZERO;
                 for l in 0..VETKD_M0_MP12 {
-                    acc.add_assign(&cached.pub_mats.a0_ntt[row][l].pointwise_mul(&r_i_ntt[l][col]));
+                    acc.add_assign(&pub_mats.a0_ntt[row][l].pointwise_mul(&r_i_ntt[l][col]));
                 }
                 yr_vec.push(acc.inv_ntt());
             }
@@ -4360,7 +4790,7 @@ pub fn run_pq_vetkd_dkg_with_rho<R: Rng>(
     let mpk = VetKdIbeMasterPublicKeyV3 {
         version: 3,
         rho_a: ByteArray::new(rho_a),
-        b_packed: ByteBuf::from(b_packed),
+        b_packed: Arc::new(ByteBuf::from(b_packed)),
         mpk_digest: ByteArray::new(mpk_digest),
         threshold,
         num_parties: member_ids.len(),
@@ -5413,7 +5843,7 @@ pub fn verify_mp12_reshare_accumulate(
         dealer_count: dealer_ids.len(),
         rho_a: proof.rho_a,
         mpk_digest: proof.mpk_digest,
-        b_packed: ByteBuf::new(),
+        b_packed: Arc::new(ByteBuf::new()),
     };
     let selftest_tpk = derive_reshare_selftest_tpk(rotation_id, target_epoch, receiver_id);
     let selftest_signers = [receiver_id];
@@ -7969,9 +8399,74 @@ mod tests {
             "vault loader must reject trapdoor share that contradicts embedded Y_R/Z_R anchor"
         );
         let mut bad_mpk = mpk2.clone();
-        bad_mpk.b_packed.as_mut()[0] ^= 0x01; // corrupt B while keeping cached mpk_digest & rho_a!
+        Arc::make_mut(&mut bad_mpk.b_packed).as_mut()[0] ^= 0x01; // corrupt B while keeping cached mpk_digest & rho_a!
         assert!(bad_mpk.validate().is_err());
         assert!(try_vetkd_ibe_encrypt(&bad_mpk, scope, identity, b"x", &mut rng).is_err());
+    }
+
+    #[test]
+    fn simd_cbd4_inv_ntt_and_dot7_match_scalar_reference() {
+        let mut raw = [0u8; MP12_N];
+        for i in 0..MP12_N {
+            raw[i] = i as u8;
+        }
+        let mut cbd_out = [0i32; MP12_N];
+        cbd4_from_bytes(&raw, &mut cbd_out);
+        for i in 0..MP12_N {
+            let b = raw[i];
+            let expected = (b & 0x0F).count_ones() as i32 - (b >> 4).count_ones() as i32;
+            assert_eq!(cbd_out[i], expected, "cbd4 mismatch at byte {i}");
+        }
+
+        let mut rng = ChaCha20Rng::seed_from_u64(0x51AD_0001);
+        for _ in 0..16 {
+            let orig: [u32; MP12_N] = core::array::from_fn(|_| rng.random_range(0..Q_MP12));
+            let mut work = orig;
+            ntt256_in_place(&mut work);
+            inv_ntt256_in_place(&mut work);
+            assert_eq!(work, orig, "inv_ntt256_in_place roundtrip mismatch");
+        }
+
+        let half = (Q_MP12 / 2) as i32;
+        let lhs: [[i32; MP12_N]; 7] = core::array::from_fn(|r| {
+            core::array::from_fn(|s| match s {
+                0 => half,
+                1 => -half,
+                2 => if r % 2 == 0 { half } else { -half },
+                _ => rng.random_range(-half..=half),
+            })
+        });
+        let rhs: [[i32; MP12_N]; 7] = core::array::from_fn(|r| {
+            core::array::from_fn(|s| match s {
+                0 => half,
+                1 => half,
+                2 => if r % 2 == 0 { -half } else { half },
+                _ => rng.random_range(-half..=half),
+            })
+        });
+        let init: [u32; MP12_N] = core::array::from_fn(|s| match s {
+            0 => Q_MP12 - 1,
+            1 => 0,
+            _ => rng.random_range(0..Q_MP12),
+        });
+        let mut got = init;
+        dot7_mont_add_canon(
+            core::array::from_fn(|r| &lhs[r]),
+            core::array::from_fn(|r| &rhs[r]),
+            &mut got,
+        );
+        let q_i128 = Q_MP12 as i128;
+        let mont_r = ((1u64 << 32) % (Q_MP12 as u64)) as u32;
+        let inv_r = pow_mp12(mont_r, (Q_MP12 - 2) as u64) as i128;
+        for s in 0..MP12_N {
+            let mut sum = 0i128;
+            for r in 0..7 {
+                sum += (lhs[r][s] as i128) * (rhs[r][s] as i128);
+            }
+            let prod = (sum.rem_euclid(q_i128) * inv_r).rem_euclid(q_i128);
+            let expected = ((init[s] as i128 + prod) % q_i128) as u32;
+            assert_eq!(got[s], expected, "dot7_mont_add_canon mismatch at slot {s}");
+        }
     }
 
     #[test]

@@ -213,7 +213,8 @@ pub enum SystemOp {
         owner: AccountId,
     },
     /// Archives a verified public `TimeLockUnixSec` identity private key (`PackedVetKdIdentityKeyV3`)
-    /// into `NS_BEACON` (`"TL|" || unlock_unix_secs_be64`).
+    /// into `NS_BEACON` (`"TL|" || unlock_unix_secs_be64`, or `"TL2|" || master_key_id || secs_be64`
+    /// when `master_key_id` is present).
     ArchivePublicTimelockKey {
         #[cbor(key = 36)]
         unlock_unix_secs: u64,
@@ -223,6 +224,76 @@ pub enum SystemOp {
         timestamp_unix_ms: u64,
         #[cbor(key = 37)]
         packed_sk_cbor: ByteBuf,
+        #[cbor(key = 38)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        master_key_id: Option<ByteArray<32>>,
+    },
+    /// Registers a committee-signed ephemeral threshold RLWE-PKE public key batch covering
+    /// `StrongBeacon` rounds `[start_round, end_round)` with zero MP12 trapdoor usage (Phase 4A).
+    RegisterBeaconPkBatch {
+        #[cbor(key = 39)]
+        batch: crate::beacon_pke::BeaconPkBatchRecord,
+    },
+    /// Pre-commits an L1 validator's compact `4.7 KiB` ephemeral RLWE-PKE encrypted `StrongBeacon`
+    /// seed for `round` under the active `BeaconPkBatchRecord` (Phase 4A).
+    SubmitEphemeralBeaconSeed {
+        #[cbor(key = 32)]
+        round: u64,
+        #[cbor(key = 1)]
+        account: AccountId,
+        #[cbor(key = 40)]
+        ephemeral_ciphertext: crate::beacon_pke::BeaconPkeCiphertext,
+    },
+    /// Settles a frozen `StrongBeacon` round in 1 round using the verified opened short RLWE
+    /// keypair `(s_r, e_r)` (`A s_r + e_r == pk_r`), decrypting all frozen validator seeds,
+    /// slashing garbage seeds `1%`, and consuming `0` MP12 master key derivations (Phase 4A).
+    SettleEphemeralBeaconRound {
+        #[cbor(key = 32)]
+        round: u64,
+        #[cbor(key = 15)]
+        height: u64,
+        #[cbor(key = 35)]
+        timestamp_unix_ms: u64,
+        #[cbor(key = 41)]
+        pk: crate::beacon_pke::BeaconRoundPublicKey,
+        #[cbor(key = 42)]
+        pk_proof: crate::beacon_pke::BeaconMerkleProof,
+        #[cbor(key = 43)]
+        sk_s_packed: ByteBuf,
+        #[cbor(key = 44)]
+        sk_e_packed: ByteBuf,
+    },
+    /// Registers a committee-signed `PQ-vetKD` master key (`K_1, K_2, ...`) into the bounded
+    /// on-chain multi-master directory (`NS_VETKD_KEY`, `<= 16` live masters; Phase 5).
+    RegisterVetKdMaster {
+        #[cbor(key = 45)]
+        master_record: crate::state_delta::VetKdMasterRecord,
+        #[cbor(key = 46)]
+        readiness_signatures: std::collections::BTreeMap<crate::shamir::NodeId, ByteBuf>,
+    },
+    /// Transitions a registered multi-master `PQ-vetKD` key (`Active -> ExtractOnly -> Retired`; Phase 5).
+    TransitionVetKdMasterStatus {
+        #[cbor(key = 47)]
+        target_master_key_id: ByteArray<32>,
+        #[cbor(key = 48)]
+        new_status: crate::pq_vetkd::lifecycle::MasterLifecycleStatus,
+        #[cbor(key = 15)]
+        height: u64,
+        #[cbor(key = 46)]
+        readiness_signatures: std::collections::BTreeMap<crate::shamir::NodeId, ByteBuf>,
+    },
+    /// Atomically updates per-member anchor commitments for all live (`Active` + `ExtractOnly`)
+    /// multi-master `PQ-vetKD` keys across an epoch handover (`target_epoch`; Phase 5).
+    CompleteVetKdBatchHandover {
+        #[cbor(key = 49)]
+        target_epoch: u64,
+        #[cbor(key = 50)]
+        master_anchors: std::collections::BTreeMap<
+            ByteArray<32>,
+            std::collections::BTreeMap<crate::shamir::NodeId, ByteArray<32>>,
+        >,
+        #[cbor(key = 46)]
+        readiness_signatures: std::collections::BTreeMap<crate::shamir::NodeId, ByteBuf>,
     },
 }
 
@@ -247,6 +318,12 @@ impl SystemOp {
             Self::SubmitBeaconSeed { .. } => "SubmitBeaconSeed",
             Self::AnchorTimestampDigest { .. } => "AnchorTimestampDigest",
             Self::ArchivePublicTimelockKey { .. } => "ArchivePublicTimelockKey",
+            Self::RegisterBeaconPkBatch { .. } => "RegisterBeaconPkBatch",
+            Self::SubmitEphemeralBeaconSeed { .. } => "SubmitEphemeralBeaconSeed",
+            Self::SettleEphemeralBeaconRound { .. } => "SettleEphemeralBeaconRound",
+            Self::RegisterVetKdMaster { .. } => "RegisterVetKdMaster",
+            Self::TransitionVetKdMasterStatus { .. } => "TransitionVetKdMasterStatus",
+            Self::CompleteVetKdBatchHandover { .. } => "CompleteVetKdBatchHandover",
         }
     }
 
@@ -783,6 +860,7 @@ impl QuantumTrustChain {
                 height,
                 timestamp_unix_ms,
                 packed_sk_cbor,
+                master_key_id,
             } => {
                 future_height(*height)?;
                 if timestamp_unix_ms / 1_000 < *unlock_unix_secs {
@@ -792,8 +870,28 @@ impl QuantumTrustChain {
                     unlock_unix_secs: *unlock_unix_secs,
                 }
                 .canonical_scope_for_chain(&self.chain_id);
+                let target_mpk = match master_key_id {
+                    Some(kid) => {
+                        if let Some(rec) = self.vetkd_masters.get(kid.as_ref()) {
+                            rec.purpose.check_scope(
+                                &crate::pq_vetkd::VetKdIdentityScope::TimeLockUnixSec {
+                                    unlock_unix_secs: *unlock_unix_secs,
+                                },
+                            )?;
+                            &rec.mpk
+                        } else if self.vetkd_mpk.master_key_id()? == **kid {
+                            // Legacy K0 archives MUST use `master_key_id: None` (`"TL|"`) so
+                            // `/chain/timelock/utc/{secs}?key_id=<K0>` and write-once uniqueness
+                            // stay single-canonical.
+                            return Err("USE_LEGACY_ARCHIVE_FOR_K0".into());
+                        } else {
+                            return Err("UNKNOWN_TIMELOCK_MASTER_KEY".into());
+                        }
+                    }
+                    None => &self.vetkd_mpk,
+                };
                 let sk = crate::pq_vetkd::VetKdDerivedIdentityKeyV3::from_cbor_bytes(
-                    &self.vetkd_mpk,
+                    target_mpk,
                     packed_sk_cbor,
                 )?;
                 let id_str = core::str::from_utf8(&sk.sub_identity)
@@ -807,7 +905,13 @@ impl QuantumTrustChain {
                             .into(),
                     );
                 }
-                let tl_key = crate::state_delta::timelock_utc_state_key(*unlock_unix_secs);
+                let tl_key = match master_key_id {
+                    Some(kid) => crate::state_delta::timelock_utc_key_scoped_state_key(
+                        kid.as_ref(),
+                        *unlock_unix_secs,
+                    ),
+                    None => crate::state_delta::timelock_utc_state_key(*unlock_unix_secs),
+                };
                 if self.beacon_entries.contains_key(&tl_key) {
                     return Err("TIMELOCK_ALREADY_ARCHIVED: public UTC timelock key is write-once and cannot be overwritten".into());
                 }
@@ -818,12 +922,89 @@ impl QuantumTrustChain {
                         resolved_timestamp_unix_ms: *timestamp_unix_ms,
                         mpk_digest: ByteArray::new(sk.mpk_digest),
                         packed_sk_cbor: packed_sk_cbor.clone(),
+                        master_key_id: *master_key_id,
                     },
                 };
                 self.beacon_entries.insert(tl_key, entry);
                 if let Some(d) = dirty.as_deref_mut() {
                     d.beacon_entries.insert(tl_key);
                 }
+            }
+            SystemOp::RegisterBeaconPkBatch { batch } => {
+                self.register_beacon_pk_batch(batch.clone(), dirty.as_deref_mut())?;
+            }
+            SystemOp::SubmitEphemeralBeaconSeed {
+                round,
+                account,
+                ephemeral_ciphertext,
+            } => {
+                self.record_ephemeral_beacon_seed_commitment(
+                    *round,
+                    *account,
+                    self.height.saturating_add(1),
+                    ephemeral_ciphertext.clone(),
+                )?;
+                if let Some(d) = dirty.as_deref_mut() {
+                    d.beacon_buffer.insert((*round, *account));
+                }
+            }
+            SystemOp::SettleEphemeralBeaconRound {
+                round,
+                height,
+                timestamp_unix_ms,
+                pk,
+                pk_proof,
+                sk_s_packed,
+                sk_e_packed,
+            } => {
+                future_height(*height)?;
+                self.settle_ephemeral_beacon_round(
+                    *round,
+                    *height,
+                    *timestamp_unix_ms,
+                    pk,
+                    pk_proof,
+                    sk_s_packed,
+                    sk_e_packed,
+                    dirty.as_deref_mut(),
+                )?;
+            }
+            SystemOp::RegisterVetKdMaster {
+                master_record,
+                readiness_signatures,
+            } => {
+                self.register_vetkd_master_on_chain(
+                    master_record.clone(),
+                    readiness_signatures,
+                    dirty.as_deref_mut(),
+                )?;
+            }
+            SystemOp::TransitionVetKdMasterStatus {
+                target_master_key_id,
+                new_status,
+                height,
+                readiness_signatures,
+            } => {
+                future_height(*height)?;
+                self.transition_vetkd_master_status(
+                    target_master_key_id.as_ref(),
+                    *new_status,
+                    *height,
+                    readiness_signatures,
+                    dirty.as_deref_mut(),
+                )?;
+            }
+            SystemOp::CompleteVetKdBatchHandover {
+                target_epoch,
+                master_anchors,
+                readiness_signatures,
+            } => {
+                self.complete_vetkd_batch_handover(
+                    *target_epoch,
+                    master_anchors,
+                    readiness_signatures,
+                    dirty.as_deref_mut(),
+                )?;
             }
         }
         self.pending_system_ops.push(op);

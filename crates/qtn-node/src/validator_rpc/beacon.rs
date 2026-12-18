@@ -6,7 +6,9 @@ use qtn_core::{
     chain_kernel::{QuantumTrustChain, SystemPrimitivePayload},
     light_client::{SimplexBeaconProofCbor, SimplexTsaProofCbor},
     mtc_plants::mtc_node_hash,
-    state_delta::{TimestampAnchorRecord, TimestampSource},
+    state_delta::{
+        timelock_utc_key_scoped_state_key, TimestampAnchorRecord, TimestampSource,
+    },
     system_ops::SystemOp,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,6 +23,7 @@ pub(crate) struct TipBeaconBundleCache {
     height: u64,
     header_hash: [u8; 32],
     legacy_key: [u8; 32],
+    known_masters: BTreeSet<[u8; 32]>,
     replies: [OnceLock<Bytes>; 2],
     building: [Mutex<()>; 2],
 }
@@ -31,6 +34,7 @@ impl TipBeaconBundleCache {
             height: chain.height,
             header_hash: chain.last_block_header_hash,
             legacy_key: *chain.threshold_accounting.master.master_key_id,
+            known_masters: chain.vetkd_masters.keys().copied().collect(),
             replies: Default::default(),
             building: Default::default(),
         }
@@ -66,7 +70,7 @@ enum Target {
     Height(u64),
     Round(u64),
     Timestamp([u8; 32]),
-    Timelock(u64),
+    Timelock(u64, Option<[u8; 32]>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -102,12 +106,19 @@ impl Key {
                 .or_else(|| path.strip_prefix("/rpc/timelock/"))
                 .and_then(|s| s.parse().ok())
                 .ok_or(Error::Bad("invalid unlock_unix_secs"))?;
-            Target::Timelock(secs)
+            let scoped = match parse_query_str(&req.query, "key_id") {
+                Some(raw) => Some(
+                    parse_hex_32(raw, "key_id")
+                        .map_err(|_| Error::Missing(json!({"error":"UNKNOWN_MASTER"})))?,
+                ),
+                None => None,
+            };
+            Target::Timelock(secs, scoped)
         };
         let cbor = wants_cbor(req);
         let landmark = parse_query_u64(&req.query, "known_landmark")
             .map_err(|_| Error::Bad("invalid known_landmark"))?;
-        let portable = cbor && !matches!(target, Target::Timelock(_));
+        let portable = cbor && !matches!(target, Target::Timelock(_, _));
         Ok(Self {
             target,
             cbor,
@@ -183,13 +194,14 @@ impl ProofCache {
         archive: Option<&ArchiveSender>,
     ) {
         let result = Key::parse(req).and_then(|key| {
+            let mut key = key;
             let tip = self.tip.read().unwrap().clone();
             // Enforce the explicit key even on immutable-cache hits.
-            if matches!(key.target, Target::Timelock(_)) {
-                if let Some(id) = parse_query_str(&req.query, "key_id") {
-                    if id != hex::encode(tip.legacy_key) {
-                        return Err(Error::Missing(json!({"error":"UNKNOWN_MASTER"})));
-                    }
+            if let Target::Timelock(secs, Some(id)) = key.target {
+                if id == tip.legacy_key {
+                    key.target = Target::Timelock(secs, None);
+                } else if !tip.known_masters.contains(&id) {
+                    return Err(Error::Missing(json!({"error":"UNKNOWN_MASTER"})));
                 }
             }
             let build = || {
@@ -309,7 +321,8 @@ impl ProofCache {
                 let k = match target {
                     Target::Round(r) => beacon_round_state_key(r),
                     Target::Timestamp(d) => tsa_digest_state_key(&d),
-                    Target::Timelock(t) => timelock_utc_state_key(t),
+                    Target::Timelock(t, Some(kid)) => timelock_utc_key_scoped_state_key(&kid, t),
+                    Target::Timelock(t, None) => timelock_utc_state_key(t),
                     _ => unreachable!(),
                 };
                 let entry = if key.cbor {
@@ -373,7 +386,7 @@ impl ProofCache {
                         (height, "timestamp")
                     }
                     (
-                        Target::Timelock(t),
+                        Target::Timelock(t, _),
                         Some(BeaconNamespaceEntry::PublicTimelockKey { timelock_key: tl }),
                     ) if tl.unlock_unix_secs == t => {
                         let resolved = tl.resolved_height;
@@ -385,13 +398,16 @@ impl ProofCache {
                         body["extracted_height"] = json!(tl.resolved_height);
                         body["extracted_timestamp_unix_ms"] = json!(tl.resolved_timestamp_unix_ms);
                         body["mpk_digest_hex"] = json!(hex::encode(*tl.mpk_digest));
+                        if let Some(kid) = tl.master_key_id {
+                            body["master_key_id"] = json!(hex::encode(*kid));
+                        }
                         body["packed_sk_bytes"] = json!(tl.packed_sk_cbor.len());
                         body["packed_sk_cbor_hex"] = json!(hex::encode(&tl.packed_sk_cbor));
                         return serde_json::to_vec(&body)
                             .map(|bytes| (bytes, resolved))
                             .map_err(|_| Error::Unavailable);
                     }
-                    (Target::Timelock(t), None) => {
+                    (Target::Timelock(t, _), None) => {
                         let s = state.lock().unwrap().status_summary();
                         let wait = t.saturating_sub(s.last_block_timestamp_ms / 1000);
                         let mut err = json!({
@@ -670,6 +686,7 @@ mod tests {
             height: h,
             header_hash: [h as u8; 32],
             legacy_key: [0; 32],
+            known_masters: Default::default(),
             replies: Default::default(),
             building: Default::default(),
         };

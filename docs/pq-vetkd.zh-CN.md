@@ -128,6 +128,7 @@ QuantumTrust 从底层解决了这一寿命难题：
 
 - 当委员会发生动态 `(t, n) \to (t', n')` 换届时（支持 `NodeId > 20`），成员通过 `ReshareDealAir` / `ReshareAccAir` 在模 $Q = 1{,}073{,}479{,}681$ 上对秘密陷门 $R$ 进行零膨胀重分享，**主公钥 `MPK = (rho_A, B)` 连 1 个比特都不会改变**。
 - Protocol 21 按主钥终身累计至多 **1,048,576 次授权**（`threshold::MASTER_LIMIT`）。重分享与补池均不重置累计值。该策略本身不能证明多次采样的统计安全性。
+- **有界链上多主密钥目录与 30 年长周期时间锁（`NS_VETKD_KEY`）**：为将数十年时间锁与高频身份业务从单把主密钥 `2^20` 上限中彻底解耦，L1 维护有界多主密钥目录（最多 `16` 把在役主密钥，共享创世 `rho_A` 仅 `72 KiB` `CachedA0` NTT 缓存与 `Arc<ByteBuf>` MPK 共享），通过委员会门限签名执行注册（`SystemOp::RegisterVetKdMaster`）、状态迁移（`Active -> ExtractOnly { sunset_height } -> Retired { retired_height }`，`SystemOp::TransitionVetKdMasterStatus`）与原子跨届批量交接（`SystemOp::CompleteVetKdBatchHandover` + 签名端 `rotate_scoped_masters_batch`）。长周期 UTC 主密钥（`Purpose::UtcLong { first_year, span_years: 1..=30, tiered }`）支持最长 **30 年**分层公共时间锁脉冲（`<1` 年 `600 s`、`1–5` 年 `3,600 s`、`5–30` 年 `86,400 s`）、共享重试预留池、按主密钥隔离的 `"TL2|"` 归档及零依赖轻客户端校验（`verify_vetkd_directory_json` / `verify_vetkd_master_json`、`qtn-cli vetkd verify-key`）。同时，周期性 `StrongBeacon` 轮次可切至批量一次性门限 RLWE-PKE（`beacon_pke.rs`），**消耗 `0` 次** MP12 陷门主密钥提取额度。
 
 ---
 
@@ -233,7 +234,9 @@ cargo run --release -p qtn-cli -- vetkd timelock-decrypt \
 
 | 代码路径 | 职责说明 |
 | :--- | :--- |
-| [`crates/qtn-core/src/pq_vetkd.rs`](../crates/qtn-core/src/pq_vetkd.rs) | Module-MP12 格陷门、`VetKdIdentityScope`、Dual-Regev FO-IBE 离线加解密、`RLWE-2048` 传输层盲化与客户端代数自检 |
+| [`crates/qtn-core/src/pq_vetkd.rs`](../crates/qtn-core/src/pq_vetkd.rs) | Module-MP12 格陷门、`CachedA0` 共享 `rho_A`、SIMD（`NEON`/`AVX2`）NTT/`CBD_4`/`6×7` 蒙哥马利点积、`VetKdIdentityScope`、Dual-Regev FO-IBE 离线加解密、`RLWE-2048` 传输层盲化与客户端代数自检 |
+| [`crates/qtn-core/src/pq_vetkd/`](../crates/qtn-core/src/pq_vetkd/) | 规范 `0x51` 信封编解码（`envelope.rs`）、多主密钥生命周期与 30 年分层 `UtcLong` 预算（`lifecycle.rs`）及钉扎客户端密钥目录（`directory.rs`） |
+| [`crates/qtn-core/src/beacon_pke.rs`](../crates/qtn-core/src/beacon_pke.rs) | 批量一次性门限 RLWE-PKE（`Q_MLDSA, k=6, CBD_4`、`4.7 KiB` 密文、`208.2b/188.9b` Core-SVP、0% 解密失败率），将 `StrongBeacon` 与 MP12 陷门额度彻底解耦 |
 | [`crates/qtn-core/src/mp12_mpc.rs`](../crates/qtn-core/src/mp12_mpc.rs) | 主动安全不经意 `SampleG`（`sample_g_draws = 1`）与 MAC 保护的密态综合征投影 |
 | [`crates/qtn-mpc/src/vetkd_trapdoor_dkg.rs`](../crates/qtn-mpc/src/vetkd_trapdoor_dkg.rs) | 基于 Schur 补的分布式格陷门生成、扰动池续池与 `MPK` 不变的动态 `t-of-n` 委员会重分享 |
 | [`crates/qtn-core/src/vetkd_protocol.rs`](../crates/qtn-core/src/vetkd_protocol.rs) | 门限提取会话状态机、`VetKdSelfTestAttestation` 激活自检与密态份额聚合 |

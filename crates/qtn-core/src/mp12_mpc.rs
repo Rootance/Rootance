@@ -1421,7 +1421,7 @@ where
                                 for i in 0..16 {
                                     sum += u64::from(a[i]) * u64::from(b[i]);
                                 }
-                                acc = add_mp12(acc, (sum % u64::from(Q_MP12)) as u32);
+                                acc = add_mp12(acc, crate::pq_vetkd::reduce_mp12_u64(sum));
                             }
                             acc
                         };

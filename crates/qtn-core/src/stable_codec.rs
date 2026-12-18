@@ -1347,6 +1347,15 @@ pub struct ChainLedgerSnapshotRepr {
     #[cbor(key = 46)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub header_log_tree_size: u64,
+    #[cbor(key = 47)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_beacon_batch_id: Option<u64>,
+    #[cbor(key = 48)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vetkd_masters: Vec<crate::state_delta::VetKdMasterRecord>,
+    #[cbor(key = 49)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vetkd_directory: Option<crate::state_delta::VetKdDirectorySummary>,
 }
 
 impl StableCodec for ChainLedgerSnapshot {
@@ -1416,6 +1425,9 @@ impl StableCodec for ChainLedgerSnapshot {
             active_beacon_round_start_slot: self.active_beacon_round_start_slot,
             header_log_peaks: self.header_log_peaks.clone(),
             header_log_tree_size: self.header_log_tree_size,
+            active_beacon_batch_id: self.active_beacon_batch_id,
+            vetkd_masters: self.vetkd_masters.clone(),
+            vetkd_directory: self.vetkd_directory.clone(),
         })
     }
 
@@ -1483,6 +1495,9 @@ impl StableCodec for ChainLedgerSnapshot {
             active_beacon_round_start_slot: repr.active_beacon_round_start_slot,
             header_log_peaks: repr.header_log_peaks,
             header_log_tree_size: repr.header_log_tree_size,
+            active_beacon_batch_id: repr.active_beacon_batch_id,
+            vetkd_masters: repr.vetkd_masters,
+            vetkd_directory: repr.vetkd_directory,
         })
     }
 }

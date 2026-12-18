@@ -1,7 +1,7 @@
 //! Offline routing over locally pinned, already approved MPKs. This is not a
 //! verifier for a remote publication or for a DKG readiness certificate.
 use super::{
-    lifecycle::{public_pulse, MasterBudget, Purpose},
+    lifecycle::{public_pulse, tiered_public_pulse, MasterBudget, Purpose},
     *,
 };
 
@@ -62,7 +62,7 @@ impl PinnedDirectory {
             return Err("INVALID_VETKD_MASTER".into());
         }
         let index = match purpose {
-            Purpose::Utc { .. } => Some(&mut self.utc),
+            Purpose::Utc { .. } | Purpose::UtcLong { .. } => Some(&mut self.utc),
             Purpose::Beacon { .. } => Some(&mut self.beacon),
             Purpose::Height { .. } => Some(&mut self.height),
             Purpose::Identity => None,
@@ -130,7 +130,6 @@ impl PinnedDirectory {
         let old = self.identity.ok_or("MASTER_NOT_READY")?;
         if *previous.key_id != old
             || generation <= self.entries[&old].generation
-            || !previous.plan_identity_successor()?
             || !previous.should_switch_identity()?
         {
             return Err("PREMATURE_IDENTITY_SWITCH".into());
@@ -177,6 +176,45 @@ impl PinnedDirectory {
     ) -> Result<VetKdEnvelope, String> {
         let scope = VetKdIdentityScope::TimeLockUnixSec {
             unlock_unix_secs: public_pulse(earliest)?,
+        };
+        self.select(&scope)?.seal(
+            &self.chain,
+            scope,
+            DEFAULT_PUBLIC_TIMELOCK_IDENTITY,
+            plaintext,
+            rng,
+        )
+    }
+
+    pub fn seal_tiered_public_pulse<R: Rng>(
+        &self,
+        now_unix_secs: u64,
+        earliest: u64,
+        plaintext: &[u8],
+        rng: &mut R,
+    ) -> Result<VetKdEnvelope, String> {
+        // Align strictly onto the covering UTC master's budgeted pulse grid so long-horizon
+        // tiered masters (`Purpose::UtcLong { tiered: true }`) never receive off-grid 600 s
+        // pulses in years 2..30. Fall back to `now_unix_secs` only when no master covers
+        // `earliest` yet (which `select` then rejects with `MASTER_NOT_READY`).
+        let aligned = if let Some((_, key)) = self.utc.range(..=earliest).next_back() {
+            let entry = &self.entries[key];
+            if entry
+                .purpose
+                .check_scope(&VetKdIdentityScope::TimeLockUnixSec {
+                    unlock_unix_secs: earliest,
+                })
+                .is_ok()
+            {
+                entry.purpose.align_public_pulse(earliest)?
+            } else {
+                tiered_public_pulse(now_unix_secs, earliest)?
+            }
+        } else {
+            tiered_public_pulse(now_unix_secs, earliest)?
+        };
+        let scope = VetKdIdentityScope::TimeLockUnixSec {
+            unlock_unix_secs: aligned,
         };
         self.select(&scope)?.seal(
             &self.chain,
