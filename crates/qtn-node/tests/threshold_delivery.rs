@@ -17,7 +17,7 @@ use qtn_core::{
     p2p_node::sign_threshold_vote,
     pq_vetkd::{
         client_decrypt_with_vetkd_share, generate_transport_keypair, pq_vetkd_encrypt,
-        protocol::Session, run_pq_vetkd_dkg,
+        protocol::Session, run_pq_vetkd_dkg_with_ids,
     },
     shamir::setup_pairwise_prf_network,
     system_ops::SystemOp,
@@ -38,7 +38,9 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
     let ts = 1_780_000_000_000;
     let mut genesis = QtnGenesisTemplate::deterministic(chain_id, 31, ts, BTreeMap::new());
     let books = setup_pairwise_prf_network(13, &mut rng);
-    let (master, replicas) = run_pq_vetkd_dkg(9, 13, &books, &mut rng);
+    let committee_ids: Vec<u32> = (1..=13).collect();
+    let (master, replicas) =
+        run_pq_vetkd_dkg_with_ids(1, 9, &committee_ids, 4, &books, &mut rng).unwrap();
     let master_id = Id::new(master.master_key_id().unwrap());
     let mut leader = genesis
         .instantiate_chain(&genesis.genesis_snapshot)

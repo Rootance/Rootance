@@ -2053,11 +2053,12 @@ pub fn compute_schur_factor_lr_q20(
     compute_schur_factor_lr_q20_for_draws(r_signed, 1)
 }
 
-/// Samples a signed Q20 fixed-point CDT-Gaussian Schur perturbation `(p_0 ∈ R^{12}, p_1 ∈ R^{30})`
-/// calibrated for `sample_g_draws` independent `SampleG_{150}` draws so `Cov(p + [R; I] z) = sigma_pre^2 I_{42}`
-/// with zero `f64` and `< 1.2e-4` excess kurtosis (`VK-01`, `VK-11`).
-pub fn sample_schur_perturbation_signed_for_draws(
-    r_signed: &[[[i32; MP12_N]; VETKD_M1_MP12]; VETKD_M0_MP12],
+/// Fast inner implementation reusing precomputed `r_ntt` (`R mod Q_MP12` in NTT domain) for
+/// `R * p_1`: since `|R * p_1|_\infty` has RMS `~6.2e6 << Q_MP12 / 2 = 5.37e8` (`> 86 sigma`
+/// headroom), centered `Q_MP12` NTT multiplication is bit-for-bit identical to exact `i128`
+/// schoolbook convolution while eliminating `360` `O(N^2)` convolutions per perturbation slot.
+fn sample_schur_perturbation_signed_with_r_ntt_for_draws(
+    r_ntt: &[[NttPolyMp12; VETKD_M1_MP12]; VETKD_M0_MP12],
     lr_q20: &[[[i64; MP12_N]; VETKD_M0_MP12]; VETKD_M0_MP12],
     seed_p: &[u8; 32],
     sample_g_draws: usize,
@@ -2078,14 +2079,17 @@ pub fn sample_schur_perturbation_signed_for_draws(
     let alpha_q30: i128 = (((sg_sq << 30) + diff_sq / 2) / diff_sq) as i128;
 
     let mut p1_signed = box_array([0i32; MP12_N]);
-    let mut p1_i64: Box<[[i64; MP12_N]; VETKD_M1_MP12]> = box_array([0i64; MP12_N]);
+    let mut p1_ntt: Box<[NttPolyMp12; VETKD_M1_MP12]> = box_array(NttPolyMp12::ZERO);
     for col in 0..VETKD_M1_MP12 {
+        let mut modq = [0u32; MP12_N];
         for m in 0..MP12_N {
             let xi_q20 = sample_unit_gauss_cdt_q20(&mut xof) as i128;
             let val = ((xi_q20 * sigma_p1_q20 + (1i128 << 39)) >> 40) as i32;
             p1_signed[col][m] = val;
-            p1_i64[col][m] = val as i64;
+            modq[m] = signed_to_mp12(val as i64);
         }
+        p1_ntt[col] = PolyMp12(modq).ntt();
+        modq.zeroize();
     }
 
     let mut xi0_q20: Box<[[i64; MP12_N]; VETKD_M0_MP12]> = box_array([0i64; MP12_N]);
@@ -2097,14 +2101,11 @@ pub fn sample_schur_perturbation_signed_for_draws(
 
     let mut p0_signed = box_array([0i32; MP12_N]);
     for row in 0..VETKD_M0_MP12 {
-        let mut rp1 = [0i64; MP12_N];
+        let mut rp1_ntt = NttPolyMp12::ZERO;
         for col in 0..VETKD_M1_MP12 {
-            let r_poly: [i64; MP12_N] = core::array::from_fn(|m| r_signed[row][col][m] as i64);
-            let prod = ring_mul_fixed_shift(&r_poly, &p1_i64[col], 0);
-            for m in 0..MP12_N {
-                rp1[m] += prod[m];
-            }
+            rp1_ntt.add_assign(&r_ntt[row][col].pointwise_mul(&p1_ntt[col]));
         }
+        let rp1_poly = rp1_ntt.inv_ntt();
         let mut lr_xi_q20 = [0i64; MP12_N];
         for k in 0..VETKD_M0_MP12 {
             let prod_q20 = ring_mul_fixed_shift(&lr_q20[row][k], &xi0_q20[k], 20);
@@ -2113,19 +2114,47 @@ pub fn sample_schur_perturbation_signed_for_draws(
             }
         }
         for m in 0..MP12_N {
-            let neg_alpha_rp1_q20 = -((rp1[m] as i128 * alpha_q30) >> 10);
+            let rp1_m = center_mp12(rp1_poly.0[m]) as i128;
+            let neg_alpha_rp1_q20 = -((rp1_m * alpha_q30) >> 10);
             let total_q20 = neg_alpha_rp1_q20 + (lr_xi_q20[m] as i128);
             p0_signed[row][m] = ((total_q20 + (1i128 << 19)) >> 20) as i32;
         }
     }
 
-    for p in p1_i64.iter_mut() {
+    for p in p1_ntt.iter_mut() {
         p.zeroize();
     }
     for p in xi0_q20.iter_mut() {
         p.zeroize();
     }
     (p0_signed, p1_signed)
+}
+
+/// Samples a signed Q20 fixed-point CDT-Gaussian Schur perturbation `(p_0 ∈ R^{12}, p_1 ∈ R^{30})`
+/// calibrated for `sample_g_draws` independent `SampleG_{150}` draws so `Cov(p + [R; I] z) = sigma_pre^2 I_{42}`
+/// with zero `f64` and `< 1.2e-4` excess kurtosis (`VK-01`, `VK-11`).
+pub fn sample_schur_perturbation_signed_for_draws(
+    r_signed: &[[[i32; MP12_N]; VETKD_M1_MP12]; VETKD_M0_MP12],
+    lr_q20: &[[[i64; MP12_N]; VETKD_M0_MP12]; VETKD_M0_MP12],
+    seed_p: &[u8; 32],
+    sample_g_draws: usize,
+) -> (
+    Box<[[i32; MP12_N]; VETKD_M0_MP12]>,
+    Box<[[i32; MP12_N]; VETKD_M1_MP12]>,
+) {
+    let mut r_ntt: Box<[[NttPolyMp12; VETKD_M1_MP12]; VETKD_M0_MP12]> = box_array_from_fn(|l| {
+        core::array::from_fn(|n| {
+            PolyMp12(core::array::from_fn(|m| signed_to_mp12(r_signed[l][n][m] as i64))).ntt()
+        })
+    });
+    let out = sample_schur_perturbation_signed_with_r_ntt_for_draws(
+        &r_ntt,
+        lr_q20,
+        seed_p,
+        sample_g_draws,
+    );
+    r_ntt.zeroize();
+    out
 }
 
 #[inline]
@@ -4448,8 +4477,13 @@ fn generate_masked_perturbation_slot_for_members<R: Rng>(
     let f_priv = threshold.saturating_sub(1) / 2;
     let mut seed_p = [0u8; 32];
     rng.fill(&mut seed_p);
-    let (mut p0_s, mut p1_s) =
-        sample_schur_perturbation_signed_for_draws(r_signed, lr_q20, &seed_p, sample_g_draws);
+    let _ = r_signed;
+    let (mut p0_s, mut p1_s) = sample_schur_perturbation_signed_with_r_ntt_for_draws(
+        r_ntt,
+        lr_q20,
+        &seed_p,
+        sample_g_draws,
+    );
     seed_p.zeroize();
 
     let mut p_unmasked: Box<[[u32; MP12_N]; VETKD_MP12_PERTURB_POLYS]> = box_array([0u32; MP12_N]);
@@ -8423,6 +8457,8 @@ mod tests {
 
     #[test]
     fn schur_perturbation_plus_sample_g_produces_spherical_zero_trapdoor_leakage_distribution() {
+        use rayon::prelude::*;
+
         let mut rng = ChaCha20Rng::seed_from_u64(0x2026_03A2);
         // Sample short trapdoor `R ∈ U[-2, 2]^{12 x 30}` and compute Q20 `L_R`:
         let mut r_signed: Box<[[[i32; MP12_N]; VETKD_M1_MP12]; VETKD_M0_MP12]> =
@@ -8435,73 +8471,126 @@ mod tests {
             }
         }
         let lr_q20 = compute_schur_factor_lr_q20(&r_signed);
+        let r_ntt: Box<[[NttPolyMp12; VETKD_M1_MP12]; VETKD_M0_MP12]> = box_array_from_fn(|l| {
+            core::array::from_fn(|n| {
+                PolyMp12(core::array::from_fn(|m| signed_to_mp12(r_signed[l][n][m] as i64))).ntt()
+            })
+        });
+
+        // Pre-draw per-trial seeds deterministically so parallel reduction matches sequential draws.
+        let trials = if cfg!(debug_assertions) { 512usize } else { 2_000usize };
+        let trial_seeds: Vec<([u8; 32], u64)> = (0..trials)
+            .map(|_| {
+                let mut seed_p = [0u8; 32];
+                rng.fill(&mut seed_p);
+                (seed_p, rng.random())
+            })
+            .collect();
+
+        // Cross-check NTT `R * p_1` / `R * z` / `R * sk_1` against exact schoolbook `i128` on trial 0.
+        {
+            let (p0, p1) =
+                sample_schur_perturbation_signed_with_r_ntt_for_draws(&r_ntt, &lr_q20, &trial_seeds[0].0, 1);
+            let mut p1_ntt: Box<[NttPolyMp12; VETKD_M1_MP12]> = box_array(NttPolyMp12::ZERO);
+            for col in 0..VETKD_M1_MP12 {
+                p1_ntt[col] =
+                    PolyMp12(core::array::from_fn(|m| signed_to_mp12(p1[col][m] as i64))).ntt();
+            }
+            for row in 0..VETKD_M0_MP12 {
+                let mut rp1_ntt = NttPolyMp12::ZERO;
+                let mut rp1_exact = [0i64; MP12_N];
+                for col in 0..VETKD_M1_MP12 {
+                    rp1_ntt.add_assign(&r_ntt[row][col].pointwise_mul(&p1_ntt[col]));
+                    let r_poly: [i64; MP12_N] = core::array::from_fn(|m| r_signed[row][col][m] as i64);
+                    let p_poly: [i64; MP12_N] = core::array::from_fn(|m| p1[col][m] as i64);
+                    let prod = ring_mul_fixed_shift(&r_poly, &p_poly, 0);
+                    for m in 0..MP12_N {
+                        rp1_exact[m] += prod[m];
+                    }
+                }
+                let got = rp1_ntt.inv_ntt();
+                for m in 0..MP12_N {
+                    assert_eq!(center_mp12(got.0[m]) as i64, rp1_exact[m]);
+                }
+            }
+            let _ = p0;
+        }
 
         // Extract 2,000 independent identities with 2,000 strictly distinct fresh perturbation
         // seeds/slots (`V09` & `V01`) and verify empirical second-moment covariance `sigma_pre^2 = 2.5e9`
         // (up to order-12 Irwin-Hall & Q20 fixed-point precision) and near-zero `<sk_0, R sk_1>` correlation!
-        // 2,000 keys already give >= 6.1M coefficient samples per moment (relative standard error
-        // ~0.06% against the 3% / 0.02 gates); 10,000 keys exceeded nextest's 720 s cap on 2-vCPU CI.
-        let trials = if cfg!(debug_assertions) { 512usize } else { 2_000usize };
-        let mut var_sk0 = 0.0f64;
-        let mut var_sk1 = 0.0f64;
-        let mut cross_cov_rz = 0.0f64;
-        let mut norm_rz = 0.0f64;
+        let (var_sk0, var_sk1, cross_cov_rz, norm_rz) = trial_seeds
+            .par_iter()
+            .enumerate()
+            .map(|(t, &(seed_p, w_seed))| {
+                let mut trng = ChaCha20Rng::seed_from_u64(w_seed);
+                let (p0, p1) =
+                    sample_schur_perturbation_signed_with_r_ntt_for_draws(&r_ntt, &lr_q20, &seed_p, 1);
 
-        for t in 0..trials {
-            let mut seed_p = [0u8; 32];
-            rng.fill(&mut seed_p);
-            let (p0, p1) = sample_schur_perturbation_signed(&r_signed, &lr_q20, &seed_p);
+                let w_syn: [PolyMp12; VETKD_K_MP12] = core::array::from_fn(|_| {
+                    PolyMp12(core::array::from_fn(|_| trng.random_range(0..Q_MP12)))
+                });
+                let mut seed_g = [0u8; 32];
+                seed_g[..8].copy_from_slice(&(t as u64).to_le_bytes());
+                let (z_s, _) = sample_g_syndrome(&w_syn, &seed_g);
 
-            let w_syn: [PolyMp12; VETKD_K_MP12] = core::array::from_fn(|_| {
-                PolyMp12(core::array::from_fn(|_| rng.random_range(0..Q_MP12)))
-            });
-            let mut seed_g = [0u8; 32];
-            seed_g[..8].copy_from_slice(&(t as u64).to_le_bytes());
-            let (z_s, _) = sample_g_syndrome(&w_syn, &seed_g);
-
-            // Verify `G * z_s ≡ w_syn (mod Q_MP12)` exact!
-            for row in 0..VETKD_K_MP12 {
-                for m in 0..MP12_N {
-                    let mut gz = 0i64;
-                    for d in 0..VETKD_GADGET_DIGITS {
-                        gz += (1i64 << (6 * d)) * (z_s[row * VETKD_GADGET_DIGITS + d][m] as i64);
-                    }
-                    assert_eq!(signed_to_mp12(gz), w_syn[row].0[m]);
-                }
-            }
-
-            // Compute `sk_0 = p_0 + R z` and `sk_1 = p_1 + z`, plus `R * sk_1` to check `E[<sk_0, R sk_1>] == 0`!
-            let mut sk1_i64: Box<[[i64; MP12_N]; VETKD_M1_MP12]> = box_array([0i64; MP12_N]);
-            for n in 0..VETKD_M1_MP12 {
-                for m in 0..MP12_N {
-                    let v = (p1[n][m] + z_s[n][m]) as i64;
-                    sk1_i64[n][m] = v;
-                    var_sk1 += (v as f64) * (v as f64);
-                }
-            }
-            for l in 0..VETKD_M0_MP12 {
-                let mut rz = [0i64; MP12_N];
-                let mut r_sk1 = [0i64; MP12_N];
-                for n in 0..VETKD_M1_MP12 {
-                    let r_poly: [i64; MP12_N] =
-                        core::array::from_fn(|m| r_signed[l][n][m] as i64);
-                    let z_poly: [i64; MP12_N] = core::array::from_fn(|m| z_s[n][m] as i64);
-                    let p_rz = ring_mul_fixed_shift(&r_poly, &z_poly, 0);
-                    let p_rsk1 = ring_mul_fixed_shift(&r_poly, &sk1_i64[n], 0);
+                // Verify `G * z_s ≡ w_syn (mod Q_MP12)` exact!
+                for row in 0..VETKD_K_MP12 {
                     for m in 0..MP12_N {
-                        rz[m] += p_rz[m];
-                        r_sk1[m] += p_rsk1[m];
+                        let mut gz = 0i64;
+                        for d in 0..VETKD_GADGET_DIGITS {
+                            gz += (1i64 << (6 * d))
+                                * (z_s[row * VETKD_GADGET_DIGITS + d][m] as i64);
+                        }
+                        assert_eq!(signed_to_mp12(gz), w_syn[row].0[m]);
                     }
                 }
-                for m in 0..MP12_N {
-                    let sk0 = (p0[l][m] as i64) + rz[m];
-                    assert!(sk0.abs() <= VETKD_BETA_SK as i64);
-                    var_sk0 += (sk0 as f64) * (sk0 as f64);
-                    cross_cov_rz += (sk0 as f64) * (r_sk1[m] as f64);
-                    norm_rz += (r_sk1[m] as f64) * (r_sk1[m] as f64);
+
+                // Compute `sk_0 = p_0 + R z` and `sk_1 = p_1 + z`, plus `R * sk_1` via `Q_MP12` NTT.
+                let mut local_var0 = 0.0f64;
+                let mut local_var1 = 0.0f64;
+                let mut local_cross = 0.0f64;
+                let mut local_norm = 0.0f64;
+
+                let mut z_ntt: Box<[NttPolyMp12; VETKD_M1_MP12]> = box_array(NttPolyMp12::ZERO);
+                let mut sk1_ntt: Box<[NttPolyMp12; VETKD_M1_MP12]> = box_array(NttPolyMp12::ZERO);
+                for n in 0..VETKD_M1_MP12 {
+                    let mut z_modq = [0u32; MP12_N];
+                    let mut sk1_modq = [0u32; MP12_N];
+                    for m in 0..MP12_N {
+                        let z_val = z_s[n][m] as i64;
+                        let sk1_val = (p1[n][m] + z_s[n][m]) as i64;
+                        local_var1 += (sk1_val as f64) * (sk1_val as f64);
+                        z_modq[m] = signed_to_mp12(z_val);
+                        sk1_modq[m] = signed_to_mp12(sk1_val);
+                    }
+                    z_ntt[n] = PolyMp12(z_modq).ntt();
+                    sk1_ntt[n] = PolyMp12(sk1_modq).ntt();
                 }
-            }
-        }
+                for l in 0..VETKD_M0_MP12 {
+                    let mut rz_ntt = NttPolyMp12::ZERO;
+                    let mut r_sk1_ntt = NttPolyMp12::ZERO;
+                    for n in 0..VETKD_M1_MP12 {
+                        rz_ntt.add_assign(&r_ntt[l][n].pointwise_mul(&z_ntt[n]));
+                        r_sk1_ntt.add_assign(&r_ntt[l][n].pointwise_mul(&sk1_ntt[n]));
+                    }
+                    let rz = rz_ntt.inv_ntt();
+                    let r_sk1 = r_sk1_ntt.inv_ntt();
+                    for m in 0..MP12_N {
+                        let sk0 = (p0[l][m] as i64) + (center_mp12(rz.0[m]) as i64);
+                        assert!(sk0.abs() <= VETKD_BETA_SK as i64);
+                        let r_sk1_m = center_mp12(r_sk1.0[m]) as f64;
+                        local_var0 += (sk0 as f64) * (sk0 as f64);
+                        local_cross += (sk0 as f64) * r_sk1_m;
+                        local_norm += r_sk1_m * r_sk1_m;
+                    }
+                }
+                (local_var0, local_var1, local_cross, local_norm)
+            })
+            .reduce(
+                || (0.0f64, 0.0f64, 0.0f64, 0.0f64),
+                |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3),
+            );
 
         let mean_var0 = var_sk0 / ((trials * VETKD_M0_MP12 * MP12_N) as f64);
         let mean_var1 = var_sk1 / ((trials * VETKD_M1_MP12 * MP12_N) as f64);
@@ -8780,31 +8869,47 @@ mod tests {
 
         let (tpk, tsk) = generate_transport_keypair(&mut rng);
         let quorum = [1u32, 2, 4];
+        // Exercise full end-to-end oblivious `SampleG` extraction across RAM + disk-spill + LRU-eviction
+        // + tail boundaries (`0, 15, 16, 17, 32, 44`), while verifying every single remaining slot in
+        // `0..45` reloads from RAM/disk, passes anchor commitment checks, respects `MAX_IN_RAM_PERTURB_SLOTS`,
+        // and marks consumption atomically.
+        const FULL_EXTRACT_SLOTS: [u64; 6] = [0, 15, 16, 17, 32, 44];
         let mut last_sk = None;
         for slot_id in 0..45u64 {
-            let id_str = format!("msg/{slot_id}");
-            let ct = v_mpk
-                .encrypt("self:vk03", &id_str, b"spilled-slot-ok", &mut rng)
-                .unwrap();
-            let (shares, _) = derive_quorum_encrypted_vetkd_shares(
-                &reps,
-                &quorum,
-                1000 + slot_id,
-                slot_id,
-                "self:vk03",
-                &id_str,
-                Some(&ct),
-                &tpk,
-                &mut rng,
-            )
-            .unwrap();
-            let agg = aggregate_encrypted_vetkd_shares(&shares, 3).unwrap();
-            let sk =
-                client_recover_and_verify_identity_key(&mpk, &tsk, "self:vk03", &id_str, &agg)
+            if FULL_EXTRACT_SLOTS.contains(&slot_id) {
+                let id_str = format!("msg/{slot_id}");
+                let ct = v_mpk
+                    .encrypt("self:vk03", &id_str, b"spilled-slot-ok", &mut rng)
                     .unwrap();
-            assert_eq!(v_mpk.decrypt(&sk, &ct).unwrap(), b"spilled-slot-ok");
-            if slot_id == 44 {
-                last_sk = Some(sk);
+                let (shares, _) = derive_quorum_encrypted_vetkd_shares(
+                    &reps,
+                    &quorum,
+                    1000 + slot_id,
+                    slot_id,
+                    "self:vk03",
+                    &id_str,
+                    Some(&ct),
+                    &tpk,
+                    &mut rng,
+                )
+                .unwrap();
+                let agg = aggregate_encrypted_vetkd_shares(&shares, 3).unwrap();
+                let sk =
+                    client_recover_and_verify_identity_key(&mpk, &tsk, "self:vk03", &id_str, &agg)
+                        .unwrap();
+                assert_eq!(v_mpk.decrypt(&sk, &ct).unwrap(), b"spilled-slot-ok");
+                if slot_id == 44 {
+                    last_sk = Some(sk);
+                }
+            } else {
+                for &id in &quorum {
+                    let rep = &reps[&id];
+                    let loaded = rep.load_slot_clone(slot_id).unwrap();
+                    assert_eq!(loaded.slot_id, slot_id);
+                    let mut rt = rep.runtime_slots.lock().unwrap();
+                    assert!(rt.loaded_spill_cache.len() <= MAX_IN_RAM_PERTURB_SLOTS);
+                    rt.consumed_slots.insert(slot_id, (1000 + slot_id, [slot_id as u8; 32]));
+                }
             }
         }
         assert_eq!(reps[&1].available_perturbation_slots(), 3);

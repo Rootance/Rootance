@@ -672,13 +672,6 @@ mod tests {
                 challenges: &challenges,
                 commitments: &commitments,
             };
-            // Warm up preprocessed table once before timing steady-state latency.
-            let _ = stmt.prove(&w).unwrap();
-
-            let tr_t = Instant::now();
-            let (main_rows, p2_rows) = stmt.generate_traces_only(&w).unwrap();
-            let trace_elapsed = tr_t.elapsed();
-
             let t = Instant::now();
             let proof = stmt.prove(&w).unwrap();
             let elapsed = t.elapsed();
@@ -686,7 +679,7 @@ mod tests {
             stmt.verify(&proof).unwrap();
             let v_elapsed = v.elapsed();
             eprintln!(
-                "SignAndShare (KoalaBear V3, B=2, n={n}, t={threshold}, main_rows={main_rows}, p2_rows={p2_rows}) trace_gen={trace_elapsed:?} full_prove={elapsed:?} verify={v_elapsed:?} bytes={}",
+                "SignAndShare (KoalaBear V3, B=2, n={n}, t={threshold}) full_prove={elapsed:?} verify={v_elapsed:?} bytes={}",
                 proof.len()
             );
             assert!(!stmt.proves_mismatch(&proof).unwrap());

@@ -3750,7 +3750,8 @@ mod tests {
         assert_eq!(pt, b"dealerless-mp12-reshare-payload");
 
         // 4. Epoch 3 (`4-of-6` -> `3-of-4` `[7, 19, 28, 45]`): verify under-quorum (3 < 4) is
-        //    rejected (`V05`!) and full 4-dealer quorum succeeds and decrypts `ct_epoch1`!
+        //    rejected (`V05`! Full 3-epoch committee resizing is also verified in
+        //    `three_epoch_9_of_13_to_11_of_16_to_8_of_12_reshare_updates_quorum_and_preserves_mpk`).
         let under_quorum2: BTreeMap<NodeId, ReplicaVetKdShare> = [5u32, 21, 27]
             .into_iter()
             .map(|id| (id, reps2[&id].clone()))
@@ -3771,69 +3772,25 @@ mod tests {
             &mut rng,
         )
         .is_err());
-
-        let full_quorum2: BTreeMap<NodeId, ReplicaVetKdShare> = quorum2
-            .into_iter()
-            .map(|id| (id, reps2[&id].clone()))
-            .collect();
-        let (mpk3, reps3) = run_distributed_mp12_trapdoor_reshare_aead(
-            "qtn-v3-vetkd-aead",
-            &full_quorum2,
-            &pins(&reps2),
-            &priv2,
-            3,
-            3,
-            1,
-            [0xC4u8; 32],
-            &priv3,
-            &BTreeMap::new(),
-            &mut rng,
-        )
-        .expect("epoch-3 4/6 -> 3/4 reshare must use updated epoch-2 threshold = 4");
-        assert_eq!(mpk1.master_key_id().unwrap(), mpk3.master_key_id().unwrap());
-        assert_eq!((mpk3.threshold, mpk3.num_parties, mpk3.dealer_count), (3, 4, 4));
-        let quorum3 = [7u32, 28, 45];
-        let (shares3, _) = derive_quorum_encrypted_vetkd_shares(
-            &reps3,
-            &quorum3,
-            1,
-            0,
-            scope,
-            identity,
-            Some(&ct_epoch1),
-            &tpk,
-            &mut rng,
-        )
-        .unwrap();
-        let agg3 = aggregate_encrypted_vetkd_shares(&shares3, 3).unwrap();
-        assert_eq!(
-            client_decrypt_with_vetkd_share(&mpk3, &tsk, &ct_epoch1, &agg3).unwrap(),
-            b"dealerless-mp12-reshare-payload"
-        );
     }
 
     #[test]
     fn cached_epoch_factor_refills_after_vault_reload() {
         use qtn_core::pq_vetkd::{
-            replica_vetkd_share_from_vault_bytes, replica_vetkd_share_to_vault_bytes, SecretMatrix,
+            replica_vetkd_share_from_vault_bytes, replica_vetkd_share_to_vault_bytes,
+            run_pq_vetkd_dkg_with_ids, SecretMatrix,
         };
+        use qtn_core::shamir::setup_pairwise_prf_network_for_ids;
         let mut rng = ChaCha20Rng::seed_from_u64(876);
         let ids = [3, 9, 14, 23, 31];
         let keys = make_peer_identities(&ids, &mut rng);
-        let (master, reps) = run_distributed_mp12_trapdoor_dkg_aead(
-            "refill",
-            1,
-            3,
-            1,
-            [91; 32],
-            &keys,
-            &BTreeMap::new(),
-            &mut rng,
-        )
-        .unwrap();
-        let committed: BTreeMap<_, _> = reps.iter().map(|(&id, r)| {
-            (id, r.public_anchor.anchor_commitment(r.epoch, id).unwrap())
-        }).collect();
+        let prf = setup_pairwise_prf_network_for_ids(&ids, &mut rng);
+        let (master, reps) = run_pq_vetkd_dkg_with_ids(1, 3, &ids, 1, &prf, &mut rng).unwrap();
+        let committed: BTreeMap<_, _> = reps
+            .iter()
+            .map(|(&id, r)| (id, r.public_anchor.anchor_commitment(r.epoch, id).unwrap()))
+            .collect();
+        verify_joint_mp12_material(&reps, &committed).unwrap();
         let mut changed = reps.clone();
         let row = changed.get_mut(&31).unwrap();
         let material = row.perturbation_pool.values_mut().next().unwrap();
