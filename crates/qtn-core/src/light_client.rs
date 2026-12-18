@@ -406,10 +406,9 @@ pub fn verify_vetkd_master_json(
     {
         return Err("VETKD_MASTER_MISMATCH".into());
     }
-    // Check master_key_id BEFORE expanding NTT / public matrix caches (Phase 1.3 guardrail).
-    if rec.mpk.master_key_id()? != *expected_key {
-        return Err("UNKNOWN_MASTER".into());
-    }
+    // `decode_state_db_entry` already bound `rec.mpk.master_key_id() == rec.master_key_id`
+    // (hashing the 172.8 KB MPK once), so the key id is checked BEFORE expanding NTT / public
+    // matrix caches (Phase 1.3 guardrail) without hashing the MPK a second time.
     if let Some(hex_key) = bundle.get("masterKeyId").and_then(|v| v.as_str()) {
         let parsed = hex::decode(hex_key)
             .ok()

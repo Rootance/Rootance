@@ -17,6 +17,7 @@ pub mod mldsa_scheme;
 pub mod mpc_offline;
 pub mod mtc_tiled_store;
 pub mod pq_transport;
+pub mod signer_beacon;
 pub mod signer_vault;
 pub mod signer_worker;
 pub mod storage_engine;

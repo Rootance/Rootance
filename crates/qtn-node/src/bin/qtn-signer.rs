@@ -729,6 +729,7 @@ fn main() {
             .map_err(|e| e.to_string())
             .and_then(|raw| {
                 qtn_node::worker_rpc::WorkerNetwork::load(&chain, &raw, &pins, dev).and_then(|w| {
+                    let w = w.with_beacon_dir(PathBuf::from(&vault_dir_display).join("beacon"));
                     let w = if let Some(path) = successor_peers {
                         w.with_successor_peers(&std::fs::read(path).map_err(|e| e.to_string())?)?
                     } else {
@@ -1576,6 +1577,8 @@ fn pending_command(
 
 #[path = "signer/issuer.rs"]
 mod issuer;
+#[path = "signer/beacon.rs"]
+mod beacon;
 
 /// Produce a quorum-signed payload for the operator. No account key or
 /// transaction nonce is entrusted to the background worker.
@@ -1756,6 +1759,7 @@ fn run_autonomous_order_driver(
         eprintln!("[driver] vetKD and StrongBeacon enabled. Use a separate --issuer-jobs driver for each issuer.");
     }
     let mut issuer = issuer::Scheduler::default();
+    let mut beacon = beacon::Scheduler::default();
     let mut health = VetKdHealth::default();
     let mut refill = PoolScheduler::default();
     loop {
@@ -1769,6 +1773,10 @@ fn run_autonomous_order_driver(
                     Err(e) => eprintln!("[driver] {e}"),
                 }
             }
+        }
+        // The vetKD driver also keeps the ephemeral StrongBeacon batches and settlements going.
+        if issuer_jobs.is_none() {
+            beacon.poll(&mut workers, &upstream, &dir, chain);
         }
         if let Ok((200, _, _, body)) = forward_http_once(
             &upstream,

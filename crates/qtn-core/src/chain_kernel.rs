@@ -196,6 +196,23 @@ pub const MIN_BEACON_CONTRIBUTOR_BOND_UQTN: u64 = ACCOUNT_STAKE_BOND_UQTN;
 /// `NS_BEACON_BUF` ciphertext whose FO-IBE payload fails decryption or 32-byte length check.
 pub const SLASH_BPS_BEACON_GARBAGE: u64 = 100;
 
+/// Splits a `bps` slash of `acct`'s slashable stake (`locked_bond + unbonding`) into
+/// `(from_bond, from_unbonding, slash, burned, to_insurance)` (50% burned, 50% insurance), shared
+/// by every slashing path so the arithmetic cannot drift between them.
+fn stake_slash_split(
+    acct: &PasskeyAccountState,
+    bps: u64,
+) -> Result<(u64, u64, u64, u64, u64), String> {
+    let slashable = acct
+        .locked_bond_uqtn
+        .checked_add(acct.unbonding_uqtn)
+        .ok_or("slashable stake overflow")?;
+    let slash = compute_slash_amount_uqtn(slashable, bps);
+    let from_bond = acct.locked_bond_uqtn.min(slash);
+    let burned = slash / 2;
+    Ok((from_bond, slash - from_bond, slash, burned, slash - burned))
+}
+
 /// Computes the canonical `SHA3-256` root over the frozen `NS_BEACON_BUF` seed commitment set
 /// for `StrongBeacon` round `round` (`R2-TB-01`, `V07`). Sorted by `AccountId`.
 pub fn compute_beacon_seed_set_root(
@@ -4642,15 +4659,8 @@ impl QuantumTrustChain {
                 if let Some((from_bond, from_unbonding, slash_amt, burned, to_insurance)) = self
                     .accounts
                     .get(&rec.contributor)
-                    .map(|acct| {
-                        let slashable = acct.locked_bond_uqtn.saturating_add(acct.unbonding_uqtn);
-                        let slash_amt = compute_slash_amount_uqtn(slashable, SLASH_BPS_BEACON_GARBAGE);
-                        let from_bond = acct.locked_bond_uqtn.min(slash_amt);
-                        let from_unbonding = slash_amt - from_bond;
-                        let burned = slash_amt / 2;
-                        let to_insurance = slash_amt - burned;
-                        (from_bond, from_unbonding, slash_amt, burned, to_insurance)
-                    })
+                    .map(|acct| stake_slash_split(acct, SLASH_BPS_BEACON_GARBAGE))
+                    .transpose()?
                 {
                     if slash_amt > 0 {
                         let new_ins = self
@@ -15065,12 +15075,20 @@ impl QuantumTrustChain {
                 )
             };
             // A round which never entered the queue has no syscall TTL to release its bonds.
-            if !ephemeral_batch_covers_next && empty_fast_path && !already_pending && window_reached
+            // Only an actually empty frozen set may bypass extraction (MP12) or ephemeral
+            // settlement: either way it could only resolve weak, so retire it at the window
+            // instead of waiting `max(4W, TTL)`. Frozen rounds accept no further seeds.
+            if (empty_fast_path || ephemeral_batch_covers_next && buffered_for_next.is_empty())
+                && !already_pending
+                && window_reached
             {
-                // Only an actually empty frozen set may bypass extraction.
                 // The legacy weak-round path also commits its canonical empty root.
                 self.retire_failed_strong_beacon_round(
-                    accounting.active_vetkd_master(),
+                    if ephemeral_batch_covers_next {
+                        None
+                    } else {
+                        accounting.active_vetkd_master()
+                    },
                     next_round,
                     new_height,
                     None,
@@ -15443,18 +15461,11 @@ impl QuantumTrustChain {
         let Some(acct) = staged_accounts.map_get(&culprit) else {
             return Ok(0);
         };
-        let slashable = acct
-            .locked_bond_uqtn
-            .checked_add(acct.unbonding_uqtn)
-            .ok_or("slashable stake overflow")?;
-        let slash_uqtn = compute_slash_amount_uqtn(slashable, bps);
+        let (from_bond, from_unbonding, slash_uqtn, burned, to_insurance) =
+            stake_slash_split(acct, bps)?;
         if slash_uqtn == 0 {
             return Ok(0);
         }
-        let from_bond = acct.locked_bond_uqtn.min(slash_uqtn);
-        let from_unbonding = slash_uqtn - from_bond;
-        let burned = slash_uqtn / 2;
-        let to_insurance = slash_uqtn - burned;
         let new_ins = staged_accounts
             .map_get(&insurance_pool_account)
             .ok_or("insurance pool account missing")?
@@ -15502,18 +15513,11 @@ impl QuantumTrustChain {
         let Some(acct) = staged_accounts.map_get(&culprit) else {
             return Ok(0);
         };
-        let slashable = acct
-            .locked_bond_uqtn
-            .checked_add(acct.unbonding_uqtn)
-            .ok_or("slashable stake overflow")?;
-        let slash_uqtn = compute_slash_amount_uqtn(slashable, bps);
+        let (from_bond, from_unbonding, slash_uqtn, burned, to_insurance) =
+            stake_slash_split(acct, bps)?;
         if slash_uqtn == 0 {
             return Ok(0);
         }
-        let from_bond = acct.locked_bond_uqtn.min(slash_uqtn);
-        let from_unbonding = slash_uqtn - from_bond;
-        let burned = slash_uqtn / 2;
-        let to_insurance = slash_uqtn - burned;
 
         let new_ins = staged_accounts
             .map_get(&insurance_pool_account)

@@ -393,7 +393,7 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; To page through history start with ?after=0 and repeat with the last ID until an empty page.
 ; Each page has at most eight records in either JSON or CBOR.
 ; GET /rpc/timelock/utc/{unlock_unix_secs}, GET /rpc/tsa/{digest_hex}, GET /rpc/tx/{height}/{ordinal}/proof,
-; GET /rpc/threshold/pending, POST /rpc/mtc/{track}/publish-checkpoint, GET /rpc/mmb/block/{leaf_idx}/proof,
+; GET /rpc/threshold/pending, GET /rpc/beacon/status, POST /rpc/beacon/op, POST /rpc/mtc/{track}/publish-checkpoint, GET /rpc/mmb/block/{leaf_idx}/proof,
 ; GET /rpc/mmb/ct/{track}/{leaf_idx}/proof (AnchoredMtcInclusionProof), GET /rpc/mtc/{track}/{log_no}/*,
 ; GET /rpc/block/{height}, POST /rpc/tx, and POST /rpc/tx/batch (<= 64 txs, lock-free Rayon parallel auth)
 ; (account, certificate, state, randomness, TSA and transaction proofs support JSON
@@ -461,6 +461,8 @@ The routes below belong to `qtn-gateway` and `qtn-validator`. See [implementatio
 | POST | Direct to validator | `/rpc/threshold/head` | Raw 32-byte challenge followed by a 32-byte action digest. Returns canonical CBOR `HeadReport` |
 | GET | Direct to validator | `/rpc/threshold/proofs/{slot}/0/{anchor}` | Current proofs for the immutable batch and its historical roster. The anchor is a hex-encoded 32-byte history record ID |
 | GET | Direct to validator | `/rpc/threshold/pending` | Finalized scheduler hints including height, `vetkd_epoch`, `vetkd_capacity`, `vetkd_threshold`, `vetkd_epoch_remaining_slots` and `pending_orders` |
+| GET | Direct to validator | `/rpc/beacon/status` | Ephemeral `StrongBeacon` scheduler hints: `next_round`, `next_round_frozen`, `next_round_seeds`, `vetkd_epoch`, `vetkd_threshold`, committee `NodeId`s, `active_batch` (`batch_id`, `epoch`, `start_round`, `end_round`, `threshold`, `members`) and `pending_ops` |
+| POST | Direct to validator | `/rpc/beacon/op` | Canonical CBOR `SystemOp`: `RegisterBeaconPkBatch`, `SettleEphemeralBeaconRound` (height and timestamp are stamped by the including proposer), `RegisterVetKdMaster`, `TransitionVetKdMasterStatus` or `CompleteVetKdBatchHandover`. Admission checks the batch's committee signatures and round keys or the opened round key; inclusion re-runs full kernel validation. Up to 2 MiB, at most 16 pooled ops, dropped after 1,800 finalized blocks |
 | GET | Direct to validator | `/rpc/threshold/proofs/{slot}/{call_id}` | Canonical CBOR `ProofBundle` at a single Current root. Use ID 0 before a test grant. Missing material, excessive size or a path longer than 32 blocks returns 503 |
 
 Admission returns HTTP 202 with `accepted` and `deduplicated`. It supplies no execution authority. A malformed or ineligible submission returns 400 and a JSON `error`. Raw threshold commands and orders are limited to 1 MiB. Transaction requests allow 2 MiB on the wire and 1 MiB of decoded CBOR. Oversized bodies return 413. Other validator requests default to 512 KiB. Status can return 404 for a call absent from Current, or 503 when a proof is unavailable. Absence gives no authority to retry with old signing material.
@@ -605,7 +607,7 @@ The optional `Accounting` key 10 contains the activation height (1) and live hol
 
 `NS_BEACON` (`0x11`) additionally stores:
 - `"TL2|" || K || unlock_unix_secs_be8`: key-scoped write-once `PublicTimelockKeyRecord` (`master_key_id: Some(K)`) archived via `SystemOp::ArchivePublicTimelockKey` (key 38), coexisting without collision alongside legacy `"TL|" || unlock_unix_secs_be8`;
-- `"EBATCH|" || batch_id_be8`: committee-signed `BeaconPkBatchRecord` registered via `SystemOp::RegisterBeaconPkBatch` (key 39), paired with compact `4,720 B` `SystemOp::SubmitEphemeralBeaconSeed` (keys 32, 1, 40) and 1-round `SystemOp::SettleEphemeralBeaconRound` (keys 32, 15, 35, 41–44) consuming `0` MP12 master key derivations.
+- `"EBATCH|" || batch_id_be8`: committee-signed `BeaconPkBatchRecord` (keys 1 `manifest`, 2 `committee_signatures`, 3 `round_pks`: one packed `4,416 B` public key per round, at most `128` rounds, hashing to `manifest.batch_pk_root`) registered via `SystemOp::RegisterBeaconPkBatch` (key 39), paired with compact `4,720 B` `SystemOp::SubmitEphemeralBeaconSeed` (keys 32, 1, 40) and 1-round `SystemOp::SettleEphemeralBeaconRound` (keys 32, 15, 35, 41–44) consuming `0` MP12 master key derivations.
 
 Multi-master lifecycle transitions use quorum-signed `SystemOp::RegisterVetKdMaster` (keys 45, 46), `SystemOp::TransitionVetKdMasterStatus` (keys 47, 48, 15, 46), and `SystemOp::CompleteVetKdBatchHandover` (keys 49, 50, 46).
 

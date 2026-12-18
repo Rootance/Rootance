@@ -218,6 +218,39 @@ pub enum Job {
         #[cbor(key = 4)]
         decision: Id,
     },
+    /// Reports this member's auth / transport public keys for an ephemeral beacon batch.
+    BeaconIdentity,
+    /// Deals this member's ephemeral `StrongBeacon` batch contribution with its own randomness
+    /// and seals every member's shares to that member's transport key (`Phase 4A`).
+    BeaconDeal {
+        #[cbor(key = 40)]
+        params: qtn_core::beacon_pke::BeaconBatchParams,
+        #[cbor(key = 41)]
+        recipients: BTreeMap<u32, ByteBuf>,
+    },
+    /// Opens, aggregates and persists this member's shares from every dealer.
+    BeaconAccept {
+        #[cbor(key = 40)]
+        params: qtn_core::beacon_pke::BeaconBatchParams,
+        #[cbor(key = 42)]
+        sealed: BTreeMap<u32, ByteBuf>,
+    },
+    /// Signs the batch manifest after recomputing `batch_pk_root` from every contribution.
+    BeaconSign {
+        #[cbor(key = 40)]
+        params: qtn_core::beacon_pke::BeaconBatchParams,
+        #[cbor(key = 43)]
+        contributions: BTreeMap<u32, Vec<ByteBuf>>,
+        #[cbor(key = 44)]
+        beacon_manifest: qtn_core::beacon_pke::BeaconPkBatchManifest,
+    },
+    /// Reveals this member's share of a frozen round.
+    BeaconReveal {
+        #[cbor(key = 45)]
+        batch_id: u64,
+        #[cbor(key = 46)]
+        round: u64,
+    },
 }
 
 /// Canonical issuer input supplied by the offline scheduler for one
@@ -380,6 +413,30 @@ pub struct DefenseContext {
 
 #[derive(Cbor)]
 pub enum Reply {
+    BeaconIdentity {
+        #[cbor(key = 70)]
+        auth_pk: ByteArray<{ qtn_core::ring::PK_BYTES }>,
+        #[cbor(key = 71)]
+        kem_ek: ByteBuf,
+    },
+    BeaconDealt {
+        #[cbor(key = 72)]
+        pk_contributions: Vec<ByteBuf>,
+        #[cbor(key = 73)]
+        sealed: BTreeMap<u32, ByteBuf>,
+    },
+    BeaconAccepted {
+        #[cbor(key = 74)]
+        share_root: ByteArray<32>,
+    },
+    BeaconSigned {
+        #[cbor(key = 75)]
+        batch_signature: ByteBuf,
+    },
+    BeaconRevealed {
+        #[cbor(key = 76)]
+        share: qtn_core::beacon_pke::BeaconRevealShare,
+    },
     SampleGPreparation {
         #[cbor(key = 39)]
         prepared: Option<Id>,
@@ -954,6 +1011,7 @@ pub struct WorkerNetwork {
     peers: BTreeMap<u32, Peer>,
     successor_peers: BTreeMap<u32, Peer>,
     dev: bool,
+    beacon_dir: Option<std::path::PathBuf>,
 }
 
 fn fetch(
@@ -1107,7 +1165,23 @@ impl WorkerNetwork {
             peers: BTreeMap::new(),
             successor_peers: BTreeMap::new(),
             dev,
+            beacon_dir: None,
         })
+    }
+
+    /// Directory holding this member's encrypted ephemeral beacon shares (one file per batch).
+    pub fn with_beacon_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.beacon_dir = Some(dir);
+        self
+    }
+
+    fn beacon_member<E: Context>(&self, v: &IsolatedSignerVault<E>) -> Result<&std::path::Path, String> {
+        if v.data.key_slot != Slot::VetKd {
+            return Err("ephemeral beacon shares live on vetKD workers".into());
+        }
+        self.beacon_dir
+            .as_deref()
+            .ok_or_else(|| "worker has no beacon share directory".into())
     }
     fn vetkd_key<'a, E: Context>(
         &'a self,
@@ -2049,7 +2123,51 @@ impl WorkerNetwork {
         pass: &[u8],
         job: Job,
     ) -> Result<Reply, String> {
+        let chain_id = self.genesis.chain_id.clone();
         match job {
+            Job::BeaconIdentity => {
+                let (auth_pk, kem_ek) = crate::signer_beacon::identity(&v.data)?;
+                return Ok(Reply::BeaconIdentity { auth_pk, kem_ek });
+            }
+            Job::BeaconDeal { params, recipients } => {
+                self.beacon_member(v)?;
+                let (pk_contributions, sealed) =
+                    crate::signer_beacon::deal(&chain_id, &v.data, &params, &recipients)?;
+                return Ok(Reply::BeaconDealt {
+                    pk_contributions,
+                    sealed,
+                });
+            }
+            Job::BeaconAccept { params, sealed } => {
+                let dir = self.beacon_member(v)?;
+                let root = crate::signer_beacon::accept(&chain_id, &v.data, dir, &params, &sealed)?;
+                return Ok(Reply::BeaconAccepted {
+                    share_root: ByteArray::new(root),
+                });
+            }
+            Job::BeaconSign {
+                params,
+                contributions,
+                beacon_manifest,
+            } => {
+                let dir = self.beacon_member(v)?;
+                let signature = crate::signer_beacon::sign(
+                    &chain_id,
+                    &v.data,
+                    dir,
+                    &params,
+                    &contributions,
+                    &beacon_manifest,
+                )?;
+                return Ok(Reply::BeaconSigned {
+                    batch_signature: signature,
+                });
+            }
+            Job::BeaconReveal { batch_id, round } => {
+                let dir = self.beacon_member(v)?;
+                let share = crate::signer_beacon::reveal(&chain_id, &v.data, dir, batch_id, round)?;
+                return Ok(Reply::BeaconRevealed { share });
+            }
             Job::Refill { capacity, finish } => {
                 if capacity == 0 {
                     live.pool = None;

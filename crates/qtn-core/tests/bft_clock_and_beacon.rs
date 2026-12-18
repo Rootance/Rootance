@@ -2276,6 +2276,7 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
             batch: BeaconPkBatchRecord {
                 manifest: bad_ep_manifest,
                 committee_signatures: bad_ep_sigs,
+                round_pks: Vec::new(),
             },
         })
         .unwrap_err()
@@ -2303,6 +2304,7 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
     let batch_record = BeaconPkBatchRecord {
         manifest: manifest.clone(),
         committee_signatures: batch_sigs,
+        round_pks: round_pks.values().map(|(pk, _)| pk.pk_packed.clone()).collect(),
     };
     chain
         .apply_system_op(SystemOp::RegisterBeaconPkBatch {
@@ -2357,7 +2359,7 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
         })
         .unwrap();
     // Guardrail: cannot switch batches mid-round once commitments are buffered for round 1!
-    let (mid_manifest, _, _) =
+    let (mid_manifest, mid_pks, _) =
         run_beacon_batch_keygen(&chain.chain_id, 2, 1, 1, 4, 2, &[1, 2, 3], &mut rng).unwrap();
     let mut mid_sigs = BTreeMap::new();
     for nid in [1u32, 2] {
@@ -2371,6 +2373,7 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
             batch: BeaconPkBatchRecord {
                 manifest: mid_manifest,
                 committee_signatures: mid_sigs,
+                round_pks: mid_pks.values().map(|(pk, _)| pk.pk_packed.clone()).collect(),
             },
         })
         .unwrap_err()

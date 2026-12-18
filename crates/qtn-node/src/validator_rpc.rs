@@ -43,6 +43,9 @@ pub(crate) use beacon::TipBeaconBundleCache;
 pub const MAX_RPC_BODY_BYTES: usize = 512 * 1024;
 pub const MAX_TX_HTTP_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_TX_CBOR_BYTES: usize = 1024 * 1024;
+/// `POST /rpc/beacon/op` body cap: a 128-round `RegisterBeaconPkBatch` with its round keys and
+/// up to 31 committee signatures is `< 700 KB`.
+pub const MAX_BEACON_OP_HTTP_BYTES: usize = 2 * 1024 * 1024;
 
 fn body_limit(method: &str, path: &str, default: usize) -> usize {
     match (method, path, default) {
@@ -59,6 +62,7 @@ fn body_limit(method: &str, path: &str, default: usize) -> usize {
             | "/chain/threshold/order",
             MAX_RPC_BODY_BYTES,
         ) => MAX_TX_CBOR_BYTES,
+        ("POST", "/rpc/beacon/op", MAX_RPC_BODY_BYTES) => MAX_BEACON_OP_HTTP_BYTES,
         _ => default,
     }
 }
@@ -1268,6 +1272,24 @@ fn handle_validator_rpc_connection(
         ("GET", "/rpc/threshold/pending") => {
             let body = state.lock().unwrap().pending_threshold_orders_summary();
             write_json(stream, 200, "OK", body);
+        }
+        ("GET", "/rpc/beacon/status") => {
+            let body = state.lock().unwrap().beacon_status_summary();
+            write_json(stream, 200, "OK", body);
+        }
+        ("POST", "/rpc/beacon/op") => {
+            let res = cbor2::from_slice::<qtn_core::system_ops::SystemOp>(&req.body)
+                .map_err(|e| format!("invalid system op CBOR: {e}"))
+                .and_then(|op| QtnConsensusState::submit_beacon_op(state, op));
+            match res {
+                Ok(added) => write_json(
+                    stream,
+                    202,
+                    "Accepted",
+                    json!({"accepted":true,"deduplicated":!added}),
+                ),
+                Err(e) => write_json(stream, 400, "Bad Request", json!({"error":e})),
+            }
         }
         ("GET", p) if p.starts_with("/rpc/threshold/proofs/") => {
             let result = (|| -> Result<Vec<u8>, String> {

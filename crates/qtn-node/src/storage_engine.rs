@@ -2445,6 +2445,23 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 .ok_or("missing beacon commitment block")?;
             let block: crate::consensus_node::QtnSimplexBlock =
                 cbor2::from_slice(&rec.simplex_block).map_err(|e| e.to_string())?;
+            // Ephemeral RLWE-PKE seeds travel inline in their canonical system op
+            // (no detached witness), so restore them even from witness-pruned blocks.
+            for op in &block.canonical_sys_ops {
+                if let qtn_core::block::CanonicalSysOpEntry::Standard {
+                    op:
+                        qtn_core::system_ops::SystemOp::SubmitEphemeralBeaconSeed {
+                            round,
+                            account,
+                            ephemeral_ciphertext,
+                        },
+                } = op
+                {
+                    if let Some(seed) = chain.beacon_buffer.get_mut(&(*round, *account)) {
+                        seed.restore_ephemeral_witness(ephemeral_ciphertext)?;
+                    }
+                }
+            }
             let Some(w) = &block.detached_witnesses else {
                 // A restart in the middle of cold catch-up continues from the
                 // authenticated settlement. Live settlement rejects a missing seed.
@@ -2481,11 +2498,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                     }
                 }
             }
-            if chain
-                .beacon_buffer
-                .values()
-                .any(|r| r.committed_height == h && r.ciphertext.is_none())
-            {
+            if chain.beacon_buffer.values().any(|r| {
+                r.committed_height == h
+                    && r.ciphertext.is_none()
+                    && r.ephemeral_ciphertext.is_none()
+            }) {
                 return Err("incomplete hot beacon witness bundle".into());
             }
         }
