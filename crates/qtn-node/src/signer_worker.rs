@@ -58,6 +58,12 @@ impl<E: Context> IsolatedSignerVault<E> {
             return Err("wrong signer action".into());
         }
         let member = auth.members.get(&id).ok_or("unregistered holder")?;
+        if self.imported_mode() {
+            if let Some(exp) = auth.state.share_commitments.get(&id) {
+                self.accept_staged_master_pool(auth.state.epoch, &e.context.key_id, exp)
+                    .await?;
+            }
+        }
         let (scope, key) =
             self.local_identity(&e.context.chain_id, e.context.key_id, &auth.state, member)?;
         if self.imported_mode() {
@@ -99,12 +105,13 @@ impl<E: Context> IsolatedSignerVault<E> {
         {
             return Err("incorrect identity or action".into());
         }
+        let expected_share = state.share_commitments.get(&id).map(|v| &**v);
         let share = if self.imported_mode() {
-            self.imported_commitment(&key_id)?
+            self.imported_commitment_for_expected(&key_id, expected_share)?
         } else {
             self.verified_commitment()?
         };
-        if state.share_commitments.get(&id).map(|v| **v) != Some(share) {
+        if expected_share.copied() != Some(share) {
             return Err("inactive share".into());
         }
         let scope = hash(
@@ -456,7 +463,12 @@ impl<E: Context> IsolatedSignerVault<E> {
         {
             return Err("VETKD_DISPUTE_DELTA_Z_BINDING_MISMATCH".into());
         }
-        if frame.epoch != self.data.epoch {
+        let local_epoch_erased =
+            self.data.kem_dk.is_empty() && self.data.vetkd_mp12_payload.is_none();
+        if frame.epoch != self.data.epoch
+            || local_epoch_erased
+            || self.has_archived_dispute(&frame).await
+        {
             let proof = self.archived_dispute(&frame, input, mpk).await?;
             if proof.claim()?.output_digest != binding.output_digest
                 || proof.delta_z_packed.as_slice() != delta_z_packed

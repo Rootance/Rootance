@@ -2029,17 +2029,6 @@ fn run_autonomous_order_driver(
                 }
             }
         }
-        // The vetKD driver also keeps the ephemeral StrongBeacon batches and settlements going.
-        if issuer_jobs.is_none() {
-            beacon.poll(
-                &mut workers,
-                &upstream,
-                &submit,
-                beacon_submit_path,
-                &dir,
-                chain,
-            );
-        }
         if let Ok((200, _, _, body)) = forward_http_once(
             &upstream,
             "GET",
@@ -2087,8 +2076,27 @@ fn run_autonomous_order_driver(
                         std::thread::sleep(idle);
                         continue;
                     }
-                    let current = (v["vetkd_epoch"].as_u64(), v["vetkd_capacity"].as_u64());
-                    if last_capacity != Some(current) {
+                    let master_caps: Vec<(String, Option<u64>, Option<u64>)> = v["vetkd_masters"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter(|m| !m["retired"].as_bool().unwrap_or(false))
+                                .map(|m| {
+                                    (
+                                        m["key_id"].as_str().unwrap_or_default().to_string(),
+                                        m["activated_epoch"].as_u64(),
+                                        m["pool_capacity"].as_u64(),
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let current = (
+                        v["vetkd_epoch"].as_u64(),
+                        v["vetkd_capacity"].as_u64(),
+                        master_caps,
+                    );
+                    if last_capacity.as_ref() != Some(&current) {
                         refill.cancel(&mut workers);
                         health.cancel_preparation(&mut workers);
                         let all: Vec<_> = workers.keys().copied().collect();
@@ -2099,9 +2107,22 @@ fn run_autonomous_order_driver(
                                     .all(|(_, r)| matches!(r, Reply::Status { .. }))
                             },
                         ) {
-                            last_capacity = Some(current);
+                            last_capacity = Some(current.clone());
                             refill = PoolScheduler::default();
                         }
+                    }
+                    // `P1-6`: Poll StrongBeacon ONLY AFTER `ReconcileRotation` has synchronized
+                    // local workers to the active epoch (`last_capacity == Some(current)`), so a
+                    // newly rotated batch is never dealt or sealed under outgoing-epoch keys!
+                    if last_capacity.as_ref() == Some(&current) {
+                        beacon.poll(
+                            &mut workers,
+                            &upstream,
+                            &submit,
+                            beacon_submit_path,
+                            &dir,
+                            chain,
+                        );
                     }
                     let mut active = std::collections::BTreeSet::new();
                     for ord in orders {
@@ -2231,10 +2252,11 @@ fn run_autonomous_order_driver(
                             }
                         }
                     }
-                    if last_capacity == Some(current)
+                    if last_capacity.as_ref() == Some(&current)
                         && specs.iter().all(|sp| sp.mpc_peers.is_some())
                     {
-                        if let (Some(epoch), Some(capacity)) = current {
+                        if let (Some(epoch), Some(capacity), _) = &current {
+                            let (epoch, capacity) = (*epoch, *capacity);
                             let masters_arr = v["vetkd_masters"].as_array();
                             let any_master_exhausted = masters_arr.is_some_and(|arr| {
                                 arr.iter().any(|m| {

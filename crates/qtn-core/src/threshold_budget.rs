@@ -134,29 +134,50 @@ impl VetKdMasterRecord {
         Ok(committee)
     }
 
+    /// Returns `Some(used_cutoff)` when `call` carries an intra-epoch pre-replenishment
+    /// `VetKdDecision` whose `slot_id < used_cutoff` was locked under
+    /// `self.prior_anchor_generations[&used_cutoff]`, or `None` when `call` uses the master's
+    /// current `anchor_commitments`.
+    pub fn anchor_generation_cutoff_for_call(&self, call: &Call) -> Option<u64> {
+        let d = call.execution()?.derivation.as_ref()?;
+        if d.attempt.exec_epoch != self.activated_epoch {
+            return None;
+        }
+        self.prior_anchor_generations
+            .range((d.slot_id + 1)..)
+            .next()
+            .map(|(&cutoff, _)| cutoff)
+    }
+
+    /// Projects the committee state for a specific intra-epoch `anchor_commitments` generation
+    /// (`None` = active `self.anchor_commitments`, `Some(cutoff)` = `self.prior_anchor_generations[&cutoff]`).
+    pub fn order_committee_for_generation(
+        &self,
+        current: &CommitteeEpochState,
+        generation_cutoff: Option<u64>,
+    ) -> Result<CommitteeEpochState, String> {
+        let mut committee = self.order_committee(current)?;
+        if let Some(cutoff) = generation_cutoff {
+            let prior_anchors = self
+                .prior_anchor_generations
+                .get(&cutoff)
+                .ok_or("UNKNOWN_VETKD_PRIOR_ANCHOR_GENERATION")?;
+            Self::validate_anchor_commitments(prior_anchors, current.members.keys().copied())?;
+            committee.share_commitments.clone_from(prior_anchors);
+        }
+        Ok(committee)
+    }
+
     /// Projects the committee state for `call`, preserving the exact intra-epoch `anchor_commitments`
-    /// generation under which an already-authorized `VetKdDecision` (`d.slot_id < cap`) was locked
-    /// across subsequent `ReplenishVetKdMasterPool` operations (`P1-5`).
+    /// generation under which an already-authorized `VetKdDecision` (`d.slot_id < used_cutoff`) was
+    /// locked across subsequent `ReplenishVetKdMasterPool` operations (`P1-1` / `P1-5`).
     pub fn order_committee_for_call(
         &self,
         current: &CommitteeEpochState,
         call: &Call,
     ) -> Result<CommitteeEpochState, String> {
-        let mut committee = self.order_committee(current)?;
-        if let Some(d) = call.execution().and_then(|e| e.derivation.as_ref()) {
-            if d.attempt.exec_epoch == self.activated_epoch {
-                if let Some((&_cap, prior_anchors)) =
-                    self.prior_anchor_generations.range((d.slot_id + 1)..).next()
-                {
-                    Self::validate_anchor_commitments(
-                        prior_anchors,
-                        current.members.keys().copied(),
-                    )?;
-                    committee.share_commitments.clone_from(prior_anchors);
-                }
-            }
-        }
-        Ok(committee)
+        let cutoff = self.anchor_generation_cutoff_for_call(call);
+        self.order_committee_for_generation(current, cutoff)
     }
 
     pub(crate) fn funding(

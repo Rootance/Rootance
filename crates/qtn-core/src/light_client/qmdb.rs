@@ -333,6 +333,47 @@ fn reconstruct_root(key: &Hash256, value: Option<&[u8]>, bytes: &[u8]) -> Option
     Some(h.finalize().into())
 }
 
+/// Deterministic 1-leaf QMDB inclusion proof fixture for offline light-client and CLI unit tests.
+#[cfg(feature = "dev-single-host")]
+#[doc(hidden)]
+pub fn test_single_leaf_qmdb_inclusion_proof(key: &Hash256, value: &[u8]) -> (Hash256, Vec<u8>) {
+    let mut bitmap = [0u8; 32];
+    bitmap[0] = 1;
+    let mut proof = vec![0]; // loc = 0
+    proof.extend_from_slice(&bitmap);
+    proof.extend_from_slice(&[1, 0, 0, 0, 1]); // leaves=1, inactive=0, n=0, pending=None, partial=Some
+    proof.extend_from_slice(&Sha256::digest(bitmap));
+    proof.extend_from_slice(&[8u8; 32]); // ops_root
+    proof.extend_from_slice(key); // next_key wraps to key
+    let root = reconstruct_root(key, Some(value), &proof).expect("1-leaf inclusion proof");
+    let cbor = cbor2::to_canonical_vec(&WireProof::Inclusion {
+        encoded_value: value.to_vec().into(),
+        proof_bytes: proof.into(),
+    })
+    .expect("encode WireProof::Inclusion");
+    (root, cbor)
+}
+
+/// Deterministic 1-leaf QMDB empty-commit exclusion proof fixture for offline light-client unit tests.
+#[cfg(feature = "dev-single-host")]
+#[doc(hidden)]
+pub fn test_single_leaf_qmdb_exclusion_proof(key: &Hash256) -> (Hash256, Vec<u8>) {
+    let mut bitmap = [0u8; 32];
+    bitmap[0] = 1;
+    let mut proof = vec![1, 0]; // Claim::Empty, loc = 0
+    proof.extend_from_slice(&bitmap);
+    proof.extend_from_slice(&[1, 0, 0, 0, 1]);
+    proof.extend_from_slice(&Sha256::digest(bitmap));
+    proof.extend_from_slice(&[8u8; 32]);
+    proof.push(0);
+    let root = reconstruct_root(key, None, &proof).expect("1-leaf exclusion proof");
+    let cbor = cbor2::to_canonical_vec(&WireProof::Exclusion {
+        proof_bytes: proof.into(),
+    })
+    .expect("encode WireProof::Exclusion");
+    (root, cbor)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

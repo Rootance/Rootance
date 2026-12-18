@@ -260,6 +260,9 @@ pub enum Job {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         dealer_outputs:
             BTreeMap<u32, (Vec<ByteBuf>, qtn_core::beacon_pke::BeaconDealerProof)>,
+        #[cbor(key = 57)]
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        dealer_signatures: BTreeMap<u32, ByteBuf>,
     },
     /// Begins a streamed per-dealer `StrongBeacon` acceptance session (`P1-7`), keeping each frame
     /// `< 4.5 MiB` (`< MAX_JOB = 18 MiB`) across `13-of-19`, `21-of-31`, and `43-of-64` committees.
@@ -282,6 +285,9 @@ pub enum Job {
         pk_contributions: Vec<ByteBuf>,
         #[cbor(key = 55)]
         dealer_proof: qtn_core::beacon_pke::BeaconDealerProof,
+        #[cbor(key = 58)]
+        #[serde(default)]
+        dealer_signature: ByteBuf,
     },
     /// Finalizes a streamed `StrongBeacon` acceptance session and persists verified commitments.
     BeaconAcceptFinish {
@@ -484,6 +490,9 @@ pub enum Reply {
         #[cbor(key = 77)]
         #[serde(default)]
         dealer_proof: qtn_core::beacon_pke::BeaconDealerProof,
+        #[cbor(key = 82)]
+        #[serde(default)]
+        dealer_signature: ByteBuf,
     },
     BeaconAccepted {
         #[cbor(key = 74)]
@@ -1821,11 +1830,17 @@ impl WorkerNetwork {
             member.kem_ek = k.clone();
         }
         let (scope, key) = v.local_identity(chain, key_id, &target, &member)?;
-        v.checkpoint_accounting(height, digest, usage, scope)
-            .await?;
         // These are competing public proposals. Only a finalized
         // authorization can consume a session or release a share.
         head.still_fresh()?;
+        if v.imported_mode() {
+            if let Some(exp) = target.share_commitments.get(&node) {
+                v.accept_staged_master_pool(target.epoch, &key_id, exp)
+                    .await?;
+            }
+        }
+        v.checkpoint_accounting(height, digest, usage, scope)
+            .await?;
         let signature = sign_threshold_vote(node, stage, &binding, key.raw_sk_bytes())?;
         Ok(Reply::Vote {
             node,
@@ -2158,6 +2173,17 @@ impl WorkerNetwork {
                                             else {
                                                 return Err("missing imported master proof".into());
                                             };
+                                            if rec.activated_epoch == v.data.epoch {
+                                                if let Some(exp) = rec.anchor_commitments.get(&node)
+                                                {
+                                                    v.accept_staged_master_pool(
+                                                        v.data.epoch,
+                                                        &entry.master_key_id,
+                                                        exp,
+                                                    )
+                                                    .await?;
+                                                }
+                                            }
                                             let slots_used = rec
                                                 .epoch_slots_used
                                                 .get(&v.data.epoch)
@@ -2344,24 +2370,82 @@ impl WorkerNetwork {
         }
     }
 
-    fn confirm_beacon_batch<E: Context>(
+    #[allow(clippy::type_complexity)]
+    fn confirm_beacon_committee_and_batch<E: Context>(
         &self,
         v: &IsolatedSignerVault<E>,
-        expected: Option<u64>,
-    ) -> Result<(), String> {
+        params: &qtn_core::beacon_pke::BeaconBatchParams,
+        expected_active: Option<u64>,
+        require_exact_active: bool,
+    ) -> Result<
+        (
+            VerifiedHead,
+            BTreeMap<u32, ByteBuf>,
+            BTreeMap<u32, [u8; qtn_core::ring::PK_BYTES]>,
+        ),
+        String,
+    > {
+        params.validate()?;
         let action = action_digest(
             "ConfirmBeaconBatch",
             v.data.node_id,
-            &hash("ActiveBeaconBatch", &expected)?,
+            &hash(
+                "BeaconBatchCeremony",
+                &(params.batch_id, params.epoch, &expected_active),
+            )?,
         )?;
         let (head, proofs) = self.fresh(v, 0, action)?;
         let DecodedStateEntry::Global(g) = head.lookup(&proofs, global_state_key())? else {
             return Err("missing authenticated beacon head".into());
         };
-        if g.height != head.checkpoint().0 || g.active_beacon_batch_id != expected {
+        if g.height != head.checkpoint().0
+            || (require_exact_active && g.active_beacon_batch_id != expected_active)
+            || g.active_beacon_batch_id
+                .is_some_and(|aid| params.batch_id <= aid)
+        {
             return Err("beacon batch is not current at finalized head".into());
         }
-        head.still_fresh()
+        let DecodedStateEntry::CommitteeEpoch(state) =
+            head.lookup(&proofs, comm_state_key(Slot::VetKd))?
+        else {
+            return Err("missing authenticated vetKD committee for beacon batch".into());
+        };
+        if state.epoch != v.data.epoch
+            || params.epoch != state.epoch
+            || (params.threshold as usize) < state.threshold.max(2)
+        {
+            return Err("beacon batch epoch or threshold mismatches finalized committee".into());
+        }
+        let local_auth_pk =
+            *MlDsa65PrivateKey::from_seed_bytes(*v.data.auth_sk_seed).raw_pk_bytes();
+        let mut verified_recipients = BTreeMap::new();
+        let mut verified_auth_pks = BTreeMap::new();
+        for &id in &params.members {
+            let who = state
+                .members
+                .get(&id)
+                .ok_or("beacon batch member not in finalized vetKD committee")?;
+            let DecodedStateEntry::L2Signer(mut reg) =
+                head.lookup(&proofs, signer_state_key(who))?
+            else {
+                return Err("missing finalized L2Signer proof for beacon batch member".into());
+            };
+            if let Some(ek) = state.transport_keys.get(&id) {
+                reg.kem_ek = ek.clone();
+            }
+            if !reg.active {
+                return Err("inactive L2Signer in beacon batch roster".into());
+            }
+            if id == v.data.node_id
+                && (*reg.auth_pk != local_auth_pk || reg.kem_ek != v.data.kem_ek)
+            {
+                return Err("local worker identity mismatches finalized committee state".into());
+            }
+            verified_recipients.insert(id, reg.kem_ek);
+            verified_auth_pks.insert(id, *reg.auth_pk);
+        }
+        head.still_fresh()?;
+        Ok((head, verified_recipients, verified_auth_pks))
     }
 
     async fn dispatch<E: Context>(
@@ -2461,12 +2545,24 @@ impl WorkerNetwork {
             }
             Job::BeaconDeal { params, recipients } => {
                 self.beacon_member(v)?;
-                let (pk_contributions, dealer_proof, sealed) =
-                    crate::signer_beacon::deal(&chain_id, &v.data, &params, &recipients)?;
+                let (head, verified_recipients, _) =
+                    self.confirm_beacon_committee_and_batch(v, &params, None, false)?;
+                if !recipients.is_empty() && recipients != verified_recipients {
+                    return Err("unauthenticated beacon recipient keys".into());
+                }
+                let (pk_contributions, dealer_proof, dealer_signature, sealed) =
+                    crate::signer_beacon::deal(
+                        &chain_id,
+                        &v.data,
+                        &params,
+                        &verified_recipients,
+                    )?;
+                head.still_fresh()?;
                 return Ok(Reply::BeaconDealt {
                     pk_contributions,
                     sealed,
                     dealer_proof,
+                    dealer_signature,
                 });
             }
             Job::BeaconAccept {
@@ -2474,9 +2570,15 @@ impl WorkerNetwork {
                 sealed,
                 active_batch_id,
                 dealer_outputs,
+                dealer_signatures,
             } => {
                 let dir = self.beacon_member(v)?;
-                self.confirm_beacon_batch(v, active_batch_id)?;
+                let (head, _, verified_auth_pks) = self.confirm_beacon_committee_and_batch(
+                    v,
+                    &params,
+                    active_batch_id,
+                    true,
+                )?;
                 live.staged_beacon_accept = None;
                 let (root, tr_root) = crate::signer_beacon::accept_verified(
                     &chain_id,
@@ -2485,8 +2587,11 @@ impl WorkerNetwork {
                     &params,
                     &sealed,
                     &dealer_outputs,
+                    &dealer_signatures,
+                    &verified_auth_pks,
                     active_batch_id,
                 )?;
+                head.still_fresh()?;
                 return Ok(Reply::BeaconAccepted {
                     share_root: ByteArray::new(root),
                     dealer_transcript_root: ByteArray::new(tr_root),
@@ -2497,11 +2602,18 @@ impl WorkerNetwork {
                 active_batch_id,
             } => {
                 let _dir = self.beacon_member(v)?;
-                self.confirm_beacon_batch(v, active_batch_id)?;
+                let (_, _, verified_auth_pks) = self.confirm_beacon_committee_and_batch(
+                    v,
+                    &params,
+                    active_batch_id,
+                    true,
+                )?;
                 live.staged_beacon_accept = Some(crate::signer_beacon::StagedBeaconAccept::begin(
                     &chain_id,
+                    v.data.epoch,
                     params,
                     active_batch_id,
+                    verified_auth_pks,
                 )?);
                 return Ok(Reply::BeaconAcceptAck {
                     accepted_dealers: 0,
@@ -2513,6 +2625,7 @@ impl WorkerNetwork {
                 sealed_share,
                 pk_contributions,
                 dealer_proof,
+                dealer_signature,
             } => {
                 let _dir = self.beacon_member(v)?;
                 let Some(ref mut staged_accept) = live.staged_beacon_accept else {
@@ -2526,6 +2639,7 @@ impl WorkerNetwork {
                     &sealed_share,
                     pk_contributions,
                     &dealer_proof,
+                    &dealer_signature,
                 ) {
                     Ok(accepted_dealers) => {
                         return Ok(Reply::BeaconAcceptAck { accepted_dealers });
@@ -2544,7 +2658,14 @@ impl WorkerNetwork {
                 if staged_accept.batch_id() != batch_id {
                     return Err("mismatched BeaconAcceptFinish batch_id".into());
                 }
+                let (head, _, _) = self.confirm_beacon_committee_and_batch(
+                    v,
+                    staged_accept.params(),
+                    staged_accept.active_batch_id(),
+                    true,
+                )?;
                 let (root, tr_root) = staged_accept.finish(&chain_id, &v.data, dir)?;
+                head.still_fresh()?;
                 return Ok(Reply::BeaconAccepted {
                     share_root: ByteArray::new(root),
                     dealer_transcript_root: ByteArray::new(tr_root),
@@ -2778,7 +2899,7 @@ impl WorkerNetwork {
                 *staged = Session::default();
                 self.run(v, live, Job::Status).await
             }
-            Job::Sweep if v.staged.is_none() && v.data.offline.is_some() => {
+            Job::Sweep if v.staged.is_none() && (v.data.offline.is_some() || v.imported_mode()) => {
                 self.reconcile_pool(v, pass).await?;
                 let reply = self.run(v, live, Job::Sweep).await?;
                 self.retire_superseded(v, pass).await?;

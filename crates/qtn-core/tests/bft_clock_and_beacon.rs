@@ -4120,7 +4120,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
 
     let books1 = setup_pairwise_prf_network(3, &mut rng);
     let (mpk, shares1) =
-        run_pq_vetkd_dkg_with_rho(1, 2, &[1, 2, 3], 2, &books1, *c.vetkd_mpk.rho_a, &mut rng)
+        run_pq_vetkd_dkg_with_rho(1, 2, &[1, 2, 3], 3, &books1, *c.vetkd_mpk.rho_a, &mut rng)
             .unwrap();
     let key = mpk.master_key_id().unwrap();
     let anchors1: BTreeMap<_, _> = shares1
@@ -4162,7 +4162,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         anchor_commitments: anchors1,
         budget: MasterBudget::prepare(key.into(), purpose).unwrap(),
         epoch_slots_used: BTreeMap::new(),
-        pool_slots: Some(2),
+        pool_slots: Some(3),
         pair_commitments: pairs1,
         prior_anchor_generations: BTreeMap::new(),
         retired_effective_height: None,
@@ -4617,8 +4617,8 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
     ));
     assert_eq!(c.pending_syscalls.len(), 1, "Order A delivered, Order B still live");
 
-    // `[P1-5]` & `[P1-6]` end-to-end verification:
-    // 1. Authorize Order B (`slot_id = 1`, exhausting initial `pool_slots = 2`).
+    // `[P1-1]`, `[P1-5]` & `[P1-6]` end-to-end verification:
+    // 1. Authorize Order B (`slot_id = 1`, leaving `slot_id = 2` unallocated in `pool_slots = 3`!).
     let call_b_id = c.pending_syscalls[0].call_id();
     let roster2_b = Roster {
         state: &st2,
@@ -4706,20 +4706,42 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         &mut rng,
     )
     .unwrap();
-    assert_eq!(added, vec![2, 3]);
+    assert_eq!(added, vec![3, 4]);
+    let anchors2_repl1: BTreeMap<_, _> = shares2_repl
+        .iter()
+        .map(|(&id, sh)| (id, sh.public_anchor.anchor_commitment(2, id).unwrap().into()))
+        .collect();
+    let repl_d1 = QuantumTrustChain::vetkd_master_pool_replenish_digest(
+        &c.chain_id,
+        &key,
+        2,
+        5,
+        &anchors2_repl1,
+    )
+    .unwrap();
+    // Back-to-back second early replenishment (`5 -> 6`) with zero authorizations in between
+    // (`epoch_slots_used == 2`) must preserve `anchors2` at cutoff `2` without clobbering it!
+    let added2 = qtn_core::pq_vetkd::replenish_vetkd_perturbation_pool_dev(
+        &mut shares2_repl,
+        1,
+        &mut rng,
+    )
+    .unwrap();
+    assert_eq!(added2, vec![5]);
     let anchors2_repl: BTreeMap<_, _> = shares2_repl
         .iter()
         .map(|(&id, sh)| (id, sh.public_anchor.anchor_commitment(2, id).unwrap().into()))
         .collect();
-    let repl_d = QuantumTrustChain::vetkd_master_pool_replenish_digest(
+    let repl_d2 = QuantumTrustChain::vetkd_master_pool_replenish_digest(
         &c.chain_id,
         &key,
         2,
-        4,
+        6,
         &anchors2_repl,
     )
     .unwrap();
-    // Also enqueue Order C (which will consume newly replenished `slot_id = 2`)!
+    // Also enqueue Order C (which will be authorized AFTER replenishment on `slot_id = 2`,
+    // testing the exact `P1-1` low-water boundary where `slot_id = 2 < old_pool_slots = 3`!).
     let tau_c = tau_b + 5;
     let scope_c = VetKdIdentityScope::TimeLockUnixSec {
         unlock_unix_secs: tau_c,
@@ -4742,20 +4764,31 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
     );
     post_act_blocks.push(next(
         &mut c,
-        vec![SystemOp::ReplenishVetKdMasterPool {
-            target_master_key_id: key.into(),
-            target_epoch: 2,
-            new_pool_slots: 4,
-            anchor_commitments: anchors2_repl.clone(),
-            readiness_signatures: sign_quorum(&repl_d, b"QTN-VETKD-MASTER-REPLENISH-SIG-V1"),
-        }],
+        vec![
+            SystemOp::ReplenishVetKdMasterPool {
+                target_master_key_id: key.into(),
+                target_epoch: 2,
+                new_pool_slots: 5,
+                anchor_commitments: anchors2_repl1,
+                readiness_signatures: sign_quorum(&repl_d1, b"QTN-VETKD-MASTER-REPLENISH-SIG-V1"),
+            },
+            SystemOp::ReplenishVetKdMasterPool {
+                target_master_key_id: key.into(),
+                target_epoch: 2,
+                new_pool_slots: 6,
+                anchor_commitments: anchors2_repl.clone(),
+                readiness_signatures: sign_quorum(&repl_d2, b"QTN-VETKD-MASTER-REPLENISH-SIG-V1"),
+            },
+        ],
         vec![tx_c],
     ));
-    assert_eq!(c.vetkd_masters[&key].pool_slots, Some(4));
-    assert!(
-        c.vetkd_masters[&key].prior_anchor_generations.contains_key(&2),
-        "in-flight attempt at slot_id=1 < 2 must retain prior anchor generation"
+    assert_eq!(c.vetkd_masters[&key].pool_slots, Some(6));
+    assert_eq!(
+        c.vetkd_masters[&key].prior_anchor_generations.get(&2),
+        Some(&anchors2),
+        "P1-1: prior_anchor_generations must be keyed by epoch_slots_used=2 (not old pool_slots=3) and preserved across back-to-back refills"
     );
+    assert!(!c.vetkd_masters[&key].prior_anchor_generations.contains_key(&3));
 
     // 3. `[P1-5]`: Deliver Order B AFTER `ReplenishVetKdMasterPool` — MUST NOT hit `stale attempt`!
     //    AND simultaneously authorize Order C on newly replenished `slot_id = 2`!

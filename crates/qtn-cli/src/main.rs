@@ -850,7 +850,7 @@ COMMANDS:
       revocation & retired-generation status.
 
   vetkd <keygen-tpk|verify-key|encrypt|request-key|extract-key|recover-key|decrypt|derive|timelock-encrypt|timelock-decrypt>
-      verify-key       --chain-id <id> --key-id <64-hex> --min-height <h> --consensus-pk-digest <64-hex> --out <mpk.cbor> [--record-out <record.cbor>]
+      verify-key       --chain-id <id> --key-id <64-hex> --min-height <h> (--trusted-pk <file> | --consensus-pk-digest <64-hex> | --validator-set-digest <64-hex> | --wots-root <64-hex> | --landmarks <landmarks.cbor|json>) [--known-landmark <id>] [--omit-pks] --out <mpk.cbor> [--record-out <record.cbor>]
       keygen-tpk       --out-tpk <tpk.cbor> --out-tsk <tsk.cbor>
       encrypt          [--mpk <mpk.cbor|json>] [--key <key.json>] [--scope-account <id> | --scope-domain <uri> | --scope-timelock <h> | --scope-timelock-utc <secs>] --suffix <id> --message <text> --out <ct.json|cbor>
                        [--envelope --chain-id <id>] (explicit typed scope, canonical CBOR)
@@ -1475,6 +1475,84 @@ fn verify_cli_account_proof(args: &[String], base_url: &str) -> Result<Value, St
         "consensusKeyPinned": pinned,
         "exists": account.is_some(),
         "account": account.as_ref().map(account_summary),
+    }))
+}
+
+fn verify_cli_vetkd_key(args: &[String], base_url: &str) -> Result<Value, String> {
+    if has_flag(args, "--allow-unpinned") {
+        return Err(
+            "verify-key writes a trusted local MPK and does not accept --allow-unpinned".into(),
+        );
+    }
+    if has_flag(args, "--cbor") {
+        return Err("verify-key expects JSON directory proofs (omit --cbor)".into());
+    }
+    let chain = get_opt_checked(args, "--chain-id")?.ok_or("missing --chain-id")?;
+    let key: [u8; 32] = hex::decode(get_opt_checked(args, "--key-id")?.ok_or("missing --key-id")?)
+        .ok()
+        .and_then(|v| v.try_into().ok())
+        .ok_or("--key-id requires 64 hex digits")?;
+    let minimum = get_opt_checked(args, "--min-height")?
+        .ok_or("missing --min-height")?
+        .parse::<u64>()
+        .map_err(|_| "invalid --min-height")?;
+    let trust_bundle = load_cli_simplex_trust_bundle(args)?;
+    if trust_bundle.pinned_digest.is_none()
+        && trust_bundle.wots_root.is_none()
+        && trust_bundle.trusted_landmarks.is_empty()
+    {
+        return Err(
+            "verify-key requires a pinned trust anchor (--trusted-pk, --consensus-pk-digest, --validator-set-digest, --wots-root, or --landmarks)"
+                .into(),
+        );
+    }
+    let out = get_opt_checked(args, "--out")?
+        .filter(|p| p.ends_with(".cbor"))
+        .ok_or("verify-key requires --out <mpk.cbor>")?;
+    let (url, accept) =
+        proof_request(format!("{base_url}/pki/vetkd/keys/{}", hex::encode(key)), args)?;
+    let response = http_request("GET", &url, None, Some(accept), &[])?;
+    if response.status != 200 {
+        return Err(format!("vetKD key directory HTTP {}", response.status));
+    }
+    let body: serde_json::Value =
+        serde_json::from_slice(&response.body).map_err(|e| e.to_string())?;
+    let trust = trust_bundle.verifier();
+    let (height, mpk, status_str) = if body.get("masterKeyId").is_some() {
+        let (h, rec, validated) = qtn_core::light_client::verify_vetkd_master_json_with_trust(
+            &body, &chain, minimum, &trust, &key,
+        )?;
+        let st = format!("{:?}", rec.status);
+        if let Some(file) = get_opt_checked(args, "--record-out")? {
+            if file == out {
+                return Err("--record-out and --out must be distinct".into());
+            }
+            fs::write(
+                file,
+                cbor2::to_canonical_vec(&rec).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        (h, validated, st)
+    } else {
+        if get_opt_checked(args, "--record-out")?.is_some() {
+            return Err("legacy K0 has no registered master record".into());
+        }
+        let (h, retired, validated) =
+            qtn_core::light_client::verify_vetkd_legacy_key_status_json_with_trust(
+                &body, &chain, minimum, &trust, &key,
+            )?;
+        let st = if retired { "Retired" } else { "Active" }.to_string();
+        (h, validated, st)
+    };
+    let bytes = cbor2::to_canonical_vec(mpk.raw_mpk()).map_err(|e| e.to_string())?;
+    fs::write(&out, bytes).map_err(|e| e.to_string())?;
+    Ok(json!({
+        "masterKeyId": hex::encode(key),
+        "status": status_str,
+        "chainId": chain,
+        "height": height,
+        "out": out,
     }))
 }
 
@@ -2609,61 +2687,7 @@ fn run() -> Result<(), String> {
             };
             match sub {
                 "verify-key" => {
-                    let chain = get_opt_checked(&args, "--chain-id")?.ok_or("missing --chain-id")?;
-                    let key: [u8; 32] = hex::decode(
-                        get_opt_checked(&args, "--key-id")?.ok_or("missing --key-id")?,
-                    )
-                    .ok()
-                    .and_then(|v| v.try_into().ok())
-                    .ok_or("--key-id requires 64 hex digits")?;
-                    let minimum = get_opt_checked(&args, "--min-height")?
-                        .ok_or("missing --min-height")?
-                        .parse::<u64>()
-                        .map_err(|_| "invalid --min-height")?;
-                    let pin = resolve_cli_pinned_consensus_digest(&args)?
-                        .ok_or("verify-key requires a pinned consensus key digest")?;
-                    let out = get_opt_checked(&args, "--out")?
-                        .filter(|p| p.ends_with(".cbor"))
-                        .ok_or("verify-key requires --out <mpk.cbor>")?;
-                    let url = format!("{base_url}/pki/vetkd/keys/{}", hex::encode(key));
-                    let response = http_request("GET", &url, None, None, &[])?;
-                    if response.status != 200 {
-                        return Err(format!("vetKD key directory HTTP {}", response.status));
-                    }
-                    let body: serde_json::Value =
-                        serde_json::from_slice(&response.body).map_err(|e| e.to_string())?;
-                    let (height, mpk, status_str) = if body.get("masterKeyId").is_some() {
-                        let (h, rec, validated) = qtn_core::light_client::verify_vetkd_master_json(
-                            &body, &chain, minimum, &pin, &key,
-                        )?;
-                        let st = format!("{:?}", rec.status);
-                        if let Some(file) = get_opt_checked(&args, "--record-out")? {
-                            if file == out {
-                                return Err("--record-out and --out must be distinct".into());
-                            }
-                            fs::write(
-                                file,
-                                cbor2::to_canonical_vec(&rec).map_err(|e| e.to_string())?,
-                            )
-                            .map_err(|e| e.to_string())?;
-                        }
-                        (h, validated, st)
-                    } else {
-                        if get_opt_checked(&args, "--record-out")?.is_some() {
-                            return Err("legacy K0 has no registered master record".into());
-                        }
-                        let (h, validated) = qtn_core::light_client::verify_vetkd_legacy_key_json(
-                            &body, &chain, minimum, &pin, &key,
-                        )?;
-                        (h, validated, "Active".to_string())
-                    };
-                    let bytes = cbor2::to_canonical_vec(mpk.raw_mpk()).map_err(|e| e.to_string())?;
-                    fs::write(&out, bytes).map_err(|e| e.to_string())?;
-                    println!(
-                        "{}",
-                        json!({"masterKeyId": hex::encode(key), "status": status_str,
-                        "chainId": chain, "height": height, "out": out})
-                    );
+                    println!("{}", verify_cli_vetkd_key(&args, &base_url)?);
                 }
                 "keygen-tpk" => {
                     let out_tpk = get_opt(&args, "--out-tpk")
@@ -4051,6 +4075,171 @@ mod tests {
             trust.read_landmark(&forged_record, true).is_err(),
             "--allow-unpinned must still verify the STARK proof instead of accepting empty bytes"
         );
+    }
+
+    #[test]
+    fn verify_vetkd_key_accepts_wots_root_landmarks_and_reports_retired_k0() {
+        use qtn_core::chain_kernel::{EmissionEmaState, GasRateState};
+        use qtn_core::light_client::{
+            test_single_leaf_qmdb_inclusion_proof, test_stark_landmark, SimplexProofAuthCbor,
+        };
+        use qtn_core::pq_vetkd::run_pq_vetkd_dkg_with_rho;
+        use qtn_core::shamir::setup_pairwise_prf_network;
+        use qtn_core::state_delta::{encode_global_value, global_state_key, GlobalEconomicsState};
+
+        let mut rng = os_seeded_rng();
+        let books = setup_pairwise_prf_network(3, &mut rng);
+        let (mpk, _) =
+            run_pq_vetkd_dkg_with_rho(1, 2, &[1, 2, 3], 1, &books, [0x59; 32], &mut rng).unwrap();
+        let key_id = mpk.master_key_id().unwrap();
+        let mpk_cbor = cbor2::to_canonical_vec(&mpk).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("qtn-verify-vetkd-key-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let out_mpk = dir.join("mpk.cbor");
+        let landmarks_file = dir.join("landmarks.cbor");
+
+        for (retired, use_landmark) in [(false, false), (true, true)] {
+            let mut header = first_header();
+            let mut accounting = qtn_core::threshold::Accounting::genesis(key_id);
+            accounting.master.retired = retired;
+            let g = GlobalEconomicsState {
+                height: header.height,
+                last_block_timestamp_ms: header.timestamp_unix_ms,
+                total_liquid_and_locked_supply_uqtn: 0,
+                cumulative_burned_uqtn: 0,
+                cumulative_slashed_uqtn: 0,
+                total_gas_supply: 0,
+                cumulative_gas_minted: 0,
+                cumulative_gas_consumed: 0,
+                cumulative_gas_refunded: 0,
+                gas_rate: GasRateState::genesis(header.height),
+                emission_ema: EmissionEmaState::genesis(header.height),
+                validator_reward_carry_uqtn: 0,
+                signer_reward_carry_uqtn: 0,
+                next_call_id: 1,
+                threshold_accounting: accounting,
+                next_bundle_id: 1,
+                clock_genesis_unix_ms: 0,
+                genesis_unix_ms: 0,
+                fast_beacon: [0u8; 32].into(),
+                latest_strong_beacon: [0u8; 32].into(),
+                latest_strong_beacon_round: 0,
+                beacon_window_blocks: 30,
+                beacon_l1_validators: Vec::new(),
+                beacon_window_slots: 30,
+                active_beacon_round_start_height: 1,
+                active_beacon_round_start_slot: 0,
+                active_beacon_batch_id: None,
+                frozen_beacon: None,
+            };
+            let g_key = global_state_key();
+            let g_val = encode_global_value(&g).unwrap();
+            let (state_root, qmdb_proof) = test_single_leaf_qmdb_inclusion_proof(&g_key, &g_val);
+            header.state_root = state_root.into();
+
+            let (lm, wots_pin) = test_stark_landmark(&header);
+            let anchor = verify_l1_landmark_record(&lm, None, Some(&wots_pin)).unwrap();
+            fs::write(&landmarks_file, cbor2::to_canonical_vec(&vec![anchor]).unwrap()).unwrap();
+
+            let auth = if use_landmark {
+                SimplexProofAuthCbor::Landmark {
+                    landmark_id: 1,
+                    landmark_tree_size: 1,
+                    inclusion_proof: vec![].into(),
+                }
+            } else {
+                SimplexProofAuthCbor::Stark {
+                    landmark: Box::new(lm),
+                    inclusion_proof: vec![].into(),
+                }
+            };
+            let body = json!({
+                "legacyMasterKeyId": hex::encode(key_id),
+                "mpkCborHex": hex::encode(&mpk_cbor),
+                "anchor_height": header.height,
+                "state_root_hex": hex::encode(state_root),
+                "state_key_hex": hex::encode(g_key),
+                "verifiable_proof_cbor_hex": hex::encode(qmdb_proof),
+                "simplexHeaderCborHex": hex::encode(cbor2::to_canonical_vec(&header).unwrap()),
+                "simplexAuthCborHex": hex::encode(cbor2::to_canonical_vec(&auth).unwrap()),
+            })
+            .to_string();
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let expected_path = if use_landmark {
+                format!("GET /pki/vetkd/keys/{}?known_landmark=1 HTTP/1.1", hex::encode(key_id))
+            } else {
+                format!("GET /pki/vetkd/keys/{} HTTP/1.1", hex::encode(key_id))
+            };
+            let server = std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader};
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut req = BufReader::new(&socket).lines().map(Result::unwrap);
+                assert_eq!(req.next().unwrap(), expected_path);
+                let _headers: Vec<_> = req.take_while(|s| !s.is_empty()).collect();
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                socket.write_all(body.as_bytes()).unwrap();
+            });
+
+            let mut args = vec![
+                "vetkd".to_string(),
+                "verify-key".to_string(),
+                "--chain-id".to_string(),
+                header.chain_id.clone(),
+                "--key-id".to_string(),
+                hex::encode(key_id),
+                "--min-height".to_string(),
+                "1".to_string(),
+                "--out".to_string(),
+                out_mpk.display().to_string(),
+            ];
+            if use_landmark {
+                args.extend([
+                    "--landmarks".to_string(),
+                    landmarks_file.display().to_string(),
+                    "--known-landmark".to_string(),
+                    "1".to_string(),
+                ]);
+            } else {
+                args.extend(["--wots-root".to_string(), hex::encode(wots_pin)]);
+            }
+            let report = verify_cli_vetkd_key(&args, &url).unwrap();
+            server.join().unwrap();
+
+            assert_eq!(
+                report["status"],
+                if retired { "Retired" } else { "Active" }
+            );
+            assert_eq!(fs::read(&out_mpk).unwrap(), mpk_cbor);
+        }
+
+        // Reject missing trust or `--allow-unpinned`.
+        let unpinned_args = [
+            "vetkd",
+            "verify-key",
+            "--chain-id",
+            DEFAULT_CHAIN_ID,
+            "--key-id",
+            &hex::encode(key_id),
+            "--min-height",
+            "1",
+            "--out",
+            out_mpk.to_str().unwrap(),
+        ]
+        .map(String::from);
+        assert!(verify_cli_vetkd_key(&unpinned_args, "http://127.0.0.1:9").is_err());
+        let mut allow_flag = unpinned_args.to_vec();
+        allow_flag.push("--allow-unpinned".into());
+        assert!(verify_cli_vetkd_key(&allow_flag, "http://127.0.0.1:9").is_err());
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }
 

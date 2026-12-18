@@ -9,6 +9,7 @@
 //! The local driver provisions recipients and holds worker passphrases. Each worker independently
 //! verifies the certified freeze, batch and local share commitment before releasing its share.
 
+use crate::mldsa_scheme::MlDsa65PrivateKey;
 use crate::signer_vault::SignerVaultData;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::ChaCha20Poly1305;
@@ -144,21 +145,125 @@ fn open_share(dk: &[u8], aad: &[u8], sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>
         .map_err(|_| "sealed share failed authentication".into())
 }
 
-/// Deals this member's contribution and seals every member's real + sacrificial mask shares to its
-/// transport key (`P1-3`).
+fn dealer_contribution_digest(
+    chain_id: &str,
+    params_digest: &[u8; 32],
+    dealer: NodeId,
+    pk_contributions: &[ByteBuf],
+    dealer_proof: &BeaconDealerProof,
+) -> Result<[u8; 32], String> {
+    let proof_raw = cbor2::to_canonical_vec(dealer_proof).map_err(|e| e.to_string())?;
+    let mut h = Sha3_256::new();
+    h.update(b"QTN-BEACON-DEALER-CONTRIB-V1|");
+    h.update((chain_id.len() as u32).to_be_bytes());
+    h.update(chain_id.as_bytes());
+    h.update(params_digest);
+    h.update(dealer.to_be_bytes());
+    h.update((pk_contributions.len() as u32).to_be_bytes());
+    for pk in pk_contributions {
+        h.update((pk.len() as u32).to_be_bytes());
+        h.update(pk.as_slice());
+    }
+    h.update((proof_raw.len() as u64).to_be_bytes());
+    h.update(&proof_raw);
+    Ok(h.finalize().into())
+}
+
+pub fn sign_dealer_contribution(
+    chain_id: &str,
+    params_digest: &[u8; 32],
+    dealer: NodeId,
+    pk_contributions: &[ByteBuf],
+    dealer_proof: &BeaconDealerProof,
+    auth_sk_seed: &[u8; 32],
+) -> Result<ByteBuf, String> {
+    use fips204::ml_dsa_65;
+    use fips204::traits::{SerDes, Signer};
+    let digest = dealer_contribution_digest(
+        chain_id,
+        params_digest,
+        dealer,
+        pk_contributions,
+        dealer_proof,
+    )?;
+    let sk = MlDsa65PrivateKey::from_seed_bytes(*auth_sk_seed);
+    let priv_key = ml_dsa_65::PrivateKey::try_from_bytes(*sk.raw_sk_bytes())
+        .map_err(|_| "invalid local ML-DSA-65 private key".to_string())?;
+    let sig = priv_key
+        .try_sign(&digest, b"QTN-BEACON-DEALER-SIG-V1")
+        .map_err(|_| "failed to sign beacon dealer contribution".to_string())?;
+    Ok(ByteBuf::from(sig.to_vec()))
+}
+
+pub fn verify_dealer_contribution_signature(
+    chain_id: &str,
+    params_digest: &[u8; 32],
+    dealer: NodeId,
+    pk_contributions: &[ByteBuf],
+    dealer_proof: &BeaconDealerProof,
+    signature: &[u8],
+    dealer_auth_pk: &[u8; qtn_core::ring::PK_BYTES],
+) -> Result<(), String> {
+    use fips204::ml_dsa_65;
+    use fips204::traits::{SerDes, Verifier};
+    let sig_arr: [u8; ml_dsa_65::SIG_LEN] = signature
+        .try_into()
+        .map_err(|_| format!("invalid beacon dealer {dealer} ML-DSA-65 signature length"))?;
+    let pub_key = ml_dsa_65::PublicKey::try_from_bytes(*dealer_auth_pk)
+        .map_err(|_| format!("invalid beacon dealer {dealer} ML-DSA-65 public key"))?;
+    let digest = dealer_contribution_digest(
+        chain_id,
+        params_digest,
+        dealer,
+        pk_contributions,
+        dealer_proof,
+    )?;
+    if !pub_key.verify(&digest, &sig_arr, b"QTN-BEACON-DEALER-SIG-V1") {
+        return Err(format!(
+            "beacon dealer {dealer} ML-DSA-65 contribution signature verification failed"
+        ));
+    }
+    Ok(())
+}
+
+/// Deals this member's contribution, signs `(pk_contributions, dealer_proof)` under this member's
+/// `ML-DSA-65` identity (`P1-6`), and seals every member's real + sacrificial mask shares to its
+/// L1-authenticated transport key (`P1-3`, `P1-6`).
 pub fn deal(
     chain_id: &str,
     data: &SignerVaultData,
     params: &BeaconBatchParams,
     recipients: &BTreeMap<NodeId, ByteBuf>,
-) -> Result<(Vec<ByteBuf>, BeaconDealerProof, BTreeMap<NodeId, ByteBuf>), String> {
+) -> Result<
+    (
+        Vec<ByteBuf>,
+        BeaconDealerProof,
+        ByteBuf,
+        BTreeMap<NodeId, ByteBuf>,
+    ),
+    String,
+> {
     params.validate()?;
+    if params.epoch != data.epoch {
+        return Err(format!(
+            "beacon dealing epoch mismatch: params={} local={}",
+            params.epoch, data.epoch
+        ));
+    }
     if !params.members.contains(&data.node_id) || !recipients.keys().eq(params.members.iter()) {
         return Err("beacon dealing roster mismatch".into());
     }
     let digest = params_digest(chain_id, params)?;
     let mut rng = qtn_core::ring::os_seeded_rng();
     let dealing = beacon_deal_batch(chain_id, params, &mut rng)?;
+    let dealer_sig = sign_dealer_contribution(
+        chain_id,
+        &digest,
+        data.node_id,
+        &dealing.pk_contributions,
+        &dealing.dealer_proof,
+        &data.auth_sk_seed,
+    )?;
     let mut sealed = BTreeMap::new();
     for (id, share) in &dealing.shares {
         let mask_share = dealing
@@ -174,7 +279,12 @@ pub fn deal(
             ByteBuf::from(seal_share(&recipients[id], &aad, &combined)?),
         );
     }
-    Ok((dealing.pk_contributions, dealing.dealer_proof, sealed))
+    Ok((
+        dealing.pk_contributions,
+        dealing.dealer_proof,
+        dealer_sig,
+        sealed,
+    ))
 }
 
 fn vault_key(chain_id: &str, data: &SignerVaultData, batch_id: u64) -> Result<Zeroizing<[u8; 32]>, String> {
@@ -225,65 +335,126 @@ fn pending_erase_path(dir: &Path) -> PathBuf {
     dir.join("pending-erase.cbor")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, cbor2::Cbor)]
+enum PendingEraseTarget {
+    BatchHeader {
+        #[cbor(key = 1)]
+        batch_id: u64,
+    },
+    RoundShare {
+        #[cbor(key = 1)]
+        batch_id: u64,
+        #[cbor(key = 2)]
+        round: u64,
+    },
+}
+
+impl PendingEraseTarget {
+    fn resolve_path(self, dir: &Path) -> PathBuf {
+        match self {
+            Self::BatchHeader { batch_id } => vault_path(dir, batch_id),
+            Self::RoundShare { batch_id, round } => round_share_path(dir, batch_id, round),
+        }
+    }
+
+    fn label(self) -> String {
+        match self {
+            Self::BatchHeader { batch_id } => format!("batch-{batch_id}.vault"),
+            Self::RoundShare { batch_id, round } => format!("batch-{batch_id}.r{round}.share"),
+        }
+    }
+}
+
 #[derive(Default, cbor2::Cbor)]
 struct PendingErasuresRepr {
-    #[cbor(key = 1)]
-    files: BTreeSet<String>,
+    #[cbor(key = 2)]
+    targets: BTreeSet<PendingEraseTarget>,
 }
 
-fn load_pending_erasures(dir: &Path) -> BTreeSet<String> {
-    std::fs::read(pending_erase_path(dir))
-        .ok()
-        .and_then(|raw| cbor2::from_slice::<PendingErasuresRepr>(&raw).ok())
-        .map(|r| r.files)
-        .unwrap_or_default()
+fn load_pending_erasures(dir: &Path) -> Result<BTreeSet<PendingEraseTarget>, String> {
+    let raw = match std::fs::read(pending_erase_path(dir)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => return Err(format!("BEACON_PENDING_ERASURE_READ_FAILED: {e}")),
+    };
+    let repr: PendingErasuresRepr = cbor2::from_slice(&raw)
+        .map_err(|e| format!("BEACON_PENDING_ERASURE_CORRUPT: {e}"))?;
+    Ok(repr.targets)
 }
 
-fn save_pending_erasures(dir: &Path, files: &BTreeSet<String>) {
+fn save_pending_erasures(dir: &Path, targets: &BTreeSet<PendingEraseTarget>) -> Result<(), String> {
     let path = pending_erase_path(dir);
-    if files.is_empty() {
-        let _ = std::fs::remove_file(path);
-        return;
+    if targets.is_empty() {
+        return match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("BEACON_PENDING_ERASURE_CLEAR_FAILED: {e}")),
+        };
     }
-    if let Ok(raw) = cbor2::to_canonical_vec(&PendingErasuresRepr {
-        files: files.clone(),
-    }) {
-        let _ = std::fs::write(path, raw);
+    let raw = cbor2::to_canonical_vec(&PendingErasuresRepr {
+        targets: targets.clone(),
+    })
+    .map_err(|e| format!("BEACON_PENDING_ERASURE_ENCODE_FAILED: {e}"))?;
+    let tmp = dir.join(format!("pending-erase.cbor.tmp-{}", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
     }
+    let mut f = opts
+        .open(&tmp)
+        .map_err(|e| format!("BEACON_PENDING_ERASURE_WRITE_FAILED: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("BEACON_PENDING_ERASURE_CHMOD_FAILED: {e}"))?;
+    }
+    f.write_all(&raw)
+        .and_then(|_| f.sync_all())
+        .map_err(|e| format!("BEACON_PENDING_ERASURE_WRITE_FAILED: {e}"))?;
+    std::fs::rename(&tmp, &path)
+        .map_err(|e| format!("BEACON_PENDING_ERASURE_RENAME_FAILED: {e}"))?;
+    Ok(())
 }
 
-/// Strictly unlinks `targets` (plus any previously failed pending erasures in `dir`), recording
-/// any remaining unlinked files in `pending-erase.cbor` for retry and failing if any share could
-/// not be erased (`P2-11`).
+/// Strictly unlinks structured `targets` (plus any previously failed pending erasures in `dir`),
+/// atomically persisting any remaining unlinked targets in `pending-erase.cbor` for retry and
+/// failing if any share or manifest update failed (`P2-2`, `P2-11`).
 fn erase_share_files_strict(
     dir: &Path,
-    targets: impl IntoIterator<Item = String>,
+    targets: impl IntoIterator<Item = PendingEraseTarget>,
 ) -> Result<(), String> {
-    let mut pending = load_pending_erasures(dir);
+    let mut pending = load_pending_erasures(dir)?;
     pending.extend(targets);
     if pending.is_empty() {
         return Ok(());
     }
     let mut still_pending = BTreeSet::new();
     let mut first_err: Option<String> = None;
-    for name in pending {
-        let target_path = dir.join(&name);
+    for target in pending {
+        let target_path = target.resolve_path(dir);
         match std::fs::remove_file(&target_path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 if first_err.is_none() {
-                    first_err = Some(format!("BEACON_SHARE_ERASURE_FAILED ({name}): {e}"));
+                    first_err = Some(format!(
+                        "BEACON_SHARE_ERASURE_FAILED ({}): {e}",
+                        target.label()
+                    ));
                 }
-                still_pending.insert(name);
+                still_pending.insert(target);
             }
         }
     }
-    save_pending_erasures(dir, &still_pending);
+    let save_res = save_pending_erasures(dir, &still_pending);
     if let Some(err) = first_err {
         return Err(err);
     }
-    Ok(())
+    save_res
 }
 
 #[derive(cbor2::Cbor)]
@@ -309,6 +480,9 @@ struct ShardedBatchHeaderRepr {
     #[cbor(key = 9)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     verified_params_digest: Option<ByteArray<32>>,
+    #[cbor(key = 10)]
+    #[serde(default)]
+    signed: bool,
 }
 
 #[derive(cbor2::Cbor)]
@@ -416,6 +590,29 @@ fn store_vault(
     #[cfg(not(unix))]
     std::fs::create_dir_all(dir).map_err(|e| format!("beacon vault dir: {e}"))?;
 
+    let new_share_root = vault.share_root();
+    let mut preserve_signed = false;
+    if vault_path(dir, vault.batch_id).is_file() {
+        if let Ok(LoadedBatchHeader::Sharded(existing)) =
+            load_batch_header(chain_id, dir, data, vault.batch_id)
+        {
+            let same_transcript = *existing.share_root == new_share_root
+                && existing.verified_batch_pk_root.map(|x| *x)
+                    == verified_meta.map(|(pk_root, _, _)| pk_root)
+                && existing.verified_transcript_root.map(|x| *x)
+                    == verified_meta.map(|(_, tr_root, _)| tr_root)
+                && existing.verified_params_digest.map(|x| *x)
+                    == verified_meta.map(|(_, _, p_dig)| p_dig);
+            if existing.signed && !same_transcript {
+                return Err(format!(
+                    "refusing to overwrite already-signed beacon batch {} with conflicting transcript",
+                    vault.batch_id
+                ));
+            }
+            preserve_signed = existing.signed && same_transcript;
+        }
+    }
+
     let key = vault_key(chain_id, data, vault.batch_id)?;
     for (round, packed_se, proof) in vault.export_packed_rounds()? {
         let repr = ShardedRoundShareRepr {
@@ -437,10 +634,11 @@ fn store_vault(
         batch_id: vault.batch_id,
         start_round: vault.start_round,
         end_round: vault.end_round,
-        share_root: ByteArray::new(vault.share_root()),
+        share_root: ByteArray::new(new_share_root),
         verified_batch_pk_root: verified_meta.map(|(pk_root, _, _)| ByteArray::new(pk_root)),
         verified_transcript_root: verified_meta.map(|(_, tr_root, _)| ByteArray::new(tr_root)),
         verified_params_digest: verified_meta.map(|(_, _, p_dig)| ByteArray::new(p_dig)),
+        signed: preserve_signed,
     };
     let hdr_plain =
         cbor2::to_canonical_vec(&hdr).map_err(|e| format!("BEACON_HEADER_CBOR: {e}"))?;
@@ -490,24 +688,27 @@ fn load_batch_header(
     Ok(LoadedBatchHeader::Legacy(Box::new(vault)))
 }
 
-fn parse_batch_artifact_id(file_name: &str) -> Option<u64> {
+fn parse_batch_artifact(file_name: &str) -> Option<(u64, PendingEraseTarget)> {
     let rest = file_name.strip_prefix("batch-")?;
     if let Some(id_str) = rest.strip_suffix(".vault") {
-        return id_str.parse::<u64>().ok();
+        let batch_id = id_str.parse::<u64>().ok()?;
+        return Some((batch_id, PendingEraseTarget::BatchHeader { batch_id }));
     }
     let (id_str, tail) = rest.split_once(".r")?;
     let round_str = tail.strip_suffix(".share")?;
-    let _ = round_str.parse::<u64>().ok()?;
-    id_str.parse::<u64>().ok()
+    let batch_id = id_str.parse::<u64>().ok()?;
+    let round = round_str.parse::<u64>().ok()?;
+    Some((batch_id, PendingEraseTarget::RoundShare { batch_id, round }))
 }
 
-/// Streaming per-dealer acceptance session (`P1-4`, `P1-7`), keeping each worker RPC frame
+/// Streaming per-dealer acceptance session (`P1-4`, `P1-6`, `P1-7`), keeping each worker RPC frame
 /// `< 4.5 MiB` (`4x` below `MAX_JOB = 18 MiB`) and peak dealer-proof verification RAM `O(1)`
 /// even for large committees (`13-of-19`, `21-of-31`, `43-of-64`).
 pub struct StagedBeaconAccept {
     params: BeaconBatchParams,
     params_digest: [u8; 32],
     active_batch_id: Option<u64>,
+    verified_auth_pks: BTreeMap<NodeId, [u8; qtn_core::ring::PK_BYTES]>,
     transcript_hasher: Sha3_256,
     contributions: BTreeMap<NodeId, Vec<ByteBuf>>,
     opened_shares: Vec<Zeroizing<Vec<u8>>>,
@@ -518,12 +719,31 @@ impl StagedBeaconAccept {
         self.params.batch_id
     }
 
+    pub fn params(&self) -> &BeaconBatchParams {
+        &self.params
+    }
+
+    pub fn active_batch_id(&self) -> Option<u64> {
+        self.active_batch_id
+    }
+
     pub fn begin(
         chain_id: &str,
+        local_epoch: u64,
         params: BeaconBatchParams,
         active_batch_id: Option<u64>,
+        verified_auth_pks: BTreeMap<NodeId, [u8; qtn_core::ring::PK_BYTES]>,
     ) -> Result<Self, String> {
         params.validate()?;
+        if params.epoch != local_epoch {
+            return Err(format!(
+                "beacon accept epoch mismatch: params={} local={local_epoch}",
+                params.epoch
+            ));
+        }
+        if !verified_auth_pks.keys().eq(params.members.iter()) {
+            return Err("unauthenticated beacon committee auth_pks".into());
+        }
         if active_batch_id.is_some_and(|aid| params.batch_id <= aid) {
             return Err(format!(
                 "refusing to overwrite active or past beacon batch {} (active={:?})",
@@ -543,6 +763,7 @@ impl StagedBeaconAccept {
             params,
             params_digest: p_digest,
             active_batch_id,
+            verified_auth_pks,
             transcript_hasher,
             contributions: BTreeMap::new(),
             opened_shares: Vec::with_capacity(cap),
@@ -559,9 +780,13 @@ impl StagedBeaconAccept {
         sealed_share: &[u8],
         pk_contributions: Vec<ByteBuf>,
         dealer_proof: &BeaconDealerProof,
+        dealer_signature: &[u8],
     ) -> Result<u32, String> {
         if batch_id != self.params.batch_id {
             return Err("mismatched beacon accept batch_id".into());
+        }
+        if data.epoch != self.params.epoch {
+            return Err("worker epoch changed during beacon acceptance".into());
         }
         let expected_dealer = *self
             .params
@@ -573,6 +798,19 @@ impl StagedBeaconAccept {
                 "out-of-order beacon dealer: got {dealer}, expected {expected_dealer}"
             ));
         }
+        let dealer_auth_pk = self
+            .verified_auth_pks
+            .get(&dealer)
+            .ok_or("missing L1-authenticated dealer auth_pk")?;
+        verify_dealer_contribution_signature(
+            chain_id,
+            &self.params_digest,
+            dealer,
+            &pk_contributions,
+            dealer_proof,
+            dealer_signature,
+            dealer_auth_pk,
+        )?;
         let combined = open_share(
             &data.kem_dk,
             &share_aad(&self.params_digest, dealer, data.node_id),
@@ -646,28 +884,30 @@ impl StagedBeaconAccept {
                 let Some(name_str) = name.to_str() else {
                     continue;
                 };
-                let old = parse_batch_artifact_id(name_str);
-                let should_delete = match (old, self.active_batch_id) {
-                    (Some(id), Some(aid)) => id < aid && id != self.params.batch_id,
-                    (Some(id), None) => id.saturating_add(1) < self.params.batch_id,
-                    (None, _) => false,
+                let Some((old_id, erase_target)) = parse_batch_artifact(name_str) else {
+                    continue;
+                };
+                let should_delete = match self.active_batch_id {
+                    Some(aid) => old_id < aid && old_id != self.params.batch_id,
+                    None => old_id.saturating_add(1) < self.params.batch_id,
                 };
                 if should_delete {
-                    prune_targets.push(name_str.to_string());
+                    prune_targets.push(erase_target);
                 }
             }
         }
         // Best-effort prune of superseded batches while recording any failed unlinks in
-        // `pending-erase.cbor` so subsequent `accept` / `reveal` calls retry deletion (`P2-11`).
+        // `pending-erase.cbor` so subsequent `accept` / `reveal` calls retry deletion (`P2-2`, `P2-11`).
         let _ = erase_share_files_strict(dir, prune_targets);
         Ok((vault.share_root(), verified_transcript_root))
     }
 }
 
-/// Opens this member's shares from every dealer, verifies every dealer's zero-knowledge proof
-/// (`P1-3`, `P1-4` — empty `dealer_outputs` is strictly rejected), aggregates and persists
-/// per-round sharded shares together with `(verified_batch_pk_root, verified_transcript_root)`,
-/// and returns `(share_root, verified_transcript_root)`.
+/// Opens this member's shares from every dealer, verifies every dealer's `ML-DSA-65` signature
+/// and zero-knowledge proof (`P1-3`, `P1-4`, `P1-6` — empty `dealer_outputs` or unauthenticated
+/// signatures are strictly rejected), aggregates and persists per-round sharded shares together
+/// with `(verified_batch_pk_root, verified_transcript_root)`, and returns `(share_root, verified_transcript_root)`.
+#[allow(clippy::too_many_arguments)]
 pub fn accept_verified(
     chain_id: &str,
     data: &SignerVaultData,
@@ -675,16 +915,26 @@ pub fn accept_verified(
     params: &BeaconBatchParams,
     sealed: &BTreeMap<NodeId, ByteBuf>,
     dealer_outputs: &BTreeMap<NodeId, (Vec<ByteBuf>, BeaconDealerProof)>,
+    dealer_signatures: &BTreeMap<NodeId, ByteBuf>,
+    verified_auth_pks: &BTreeMap<NodeId, [u8; qtn_core::ring::PK_BYTES]>,
     active_batch_id: Option<u64>,
 ) -> Result<([u8; 32], [u8; 32]), String> {
     params.validate()?;
     if !sealed.keys().eq(params.members.iter()) {
         return Err("beacon dealings incomplete".into());
     }
-    if !dealer_outputs.keys().eq(params.members.iter()) {
+    if !dealer_outputs.keys().eq(params.members.iter())
+        || !dealer_signatures.keys().eq(params.members.iter())
+    {
         return Err("beacon dealer proofs incomplete".into());
     }
-    let mut staged = StagedBeaconAccept::begin(chain_id, params.clone(), active_batch_id)?;
+    let mut staged = StagedBeaconAccept::begin(
+        chain_id,
+        data.epoch,
+        params.clone(),
+        active_batch_id,
+        verified_auth_pks.clone(),
+    )?;
     for &dealer in &params.members {
         let (ref pk_contribs, ref proof) = dealer_outputs[&dealer];
         staged.accept_dealer(
@@ -695,13 +945,16 @@ pub fn accept_verified(
             &sealed[&dealer],
             pk_contribs.clone(),
             proof,
+            &dealer_signatures[&dealer],
         )?;
     }
     staged.finish(chain_id, data, dir)
 }
 
 /// Signs `manifest` ONLY if it matches the persisted verified `(params_digest, batch_pk_root,
-/// dealer_transcript_root, share_root)` from `accept_verified` / `StagedBeaconAccept` (`P1-4`).
+/// dealer_transcript_root, share_root)` from `accept_verified` / `StagedBeaconAccept` (`P1-4`),
+/// and marks `batch-{batch_id}.vault` as `signed = true` so no late conflicting `BeaconAcceptFinish`
+/// can overwrite the signed batch (`P1-7`).
 pub fn sign(
     chain_id: &str,
     data: &SignerVaultData,
@@ -710,7 +963,10 @@ pub fn sign(
     contributions: &BTreeMap<NodeId, Vec<ByteBuf>>,
     manifest: &BeaconPkBatchManifest,
 ) -> Result<ByteBuf, String> {
-    let hdr = match load_batch_header(chain_id, dir, data, params.batch_id)? {
+    if params.epoch != data.epoch || manifest.epoch != data.epoch {
+        return Err("beacon sign epoch mismatch".into());
+    }
+    let mut hdr = match load_batch_header(chain_id, dir, data, params.batch_id)? {
         LoadedBatchHeader::Sharded(hdr) => hdr,
         LoadedBatchHeader::Legacy(_) => {
             return Err("legacy beacon batch header lacks verified dealer commitment".into());
@@ -745,6 +1001,15 @@ pub fn sign(
     if &expected != manifest {
         return Err("manifest does not match the verified dealt batch".into());
     }
+    if !hdr.signed {
+        hdr.signed = true;
+        let key = vault_key(chain_id, data, params.batch_id)?;
+        let hdr_plain =
+            cbor2::to_canonical_vec(&hdr).map_err(|e| format!("BEACON_HEADER_CBOR: {e}"))?;
+        let aad = vault_aad(chain_id, data.node_id, params.batch_id);
+        let path = vault_path(dir, params.batch_id);
+        write_encrypted_0600(dir, &path, &key, &aad, &hdr_plain)?;
+    }
     let mut seed = Zeroizing::new([0u8; 32]);
     seed.copy_from_slice(data.auth_sk_seed.as_slice());
     sign_beacon_batch_manifest(chain_id, manifest, &seed)
@@ -773,7 +1038,8 @@ pub fn reveal(
             }
             erase_share_files_strict(
                 dir,
-                (hdr.start_round..round).map(|past| format!("batch-{batch_id}.r{past}.share")),
+                (hdr.start_round..round)
+                    .map(|past| PendingEraseTarget::RoundShare { batch_id, round: past }),
             )?;
             let key = vault_key(chain_id, data, batch_id)?;
             let r_aad = round_vault_aad(chain_id, data.node_id, batch_id, round);
@@ -874,6 +1140,16 @@ mod tests {
         let mut m1 = make_member(1, 0x11);
         let m2 = make_member(2, 0x22);
         let recipients = BTreeMap::from([(1, m1.kem_ek.clone()), (2, m2.kem_ek.clone())]);
+        let verified_auth_pks = BTreeMap::from([
+            (
+                1,
+                *MlDsa65PrivateKey::from_seed_bytes(*m1.auth_sk_seed).raw_pk_bytes(),
+            ),
+            (
+                2,
+                *MlDsa65PrivateKey::from_seed_bytes(*m2.auth_sk_seed).raw_pk_bytes(),
+            ),
+        ]);
 
         let deal_for_m1 = |batch_id: u64, start_round: u64| {
             let params = BeaconBatchParams {
@@ -884,27 +1160,90 @@ mod tests {
                 threshold: 2,
                 members: vec![1, 2],
             };
-            let (pk1, prf1, s1) = deal(chain_id, &m1, &params, &recipients).unwrap();
-            let (pk2, prf2, s2) = deal(chain_id, &m2, &params, &recipients).unwrap();
+            let (pk1, prf1, sig1, s1) = deal(chain_id, &m1, &params, &recipients).unwrap();
+            let (pk2, prf2, sig2, s2) = deal(chain_id, &m2, &params, &recipients).unwrap();
             let sealed_m1 = BTreeMap::from([(1, s1[&1].clone()), (2, s2[&1].clone())]);
             let sealed_m2 = BTreeMap::from([(1, s1[&2].clone()), (2, s2[&2].clone())]);
             let outputs = BTreeMap::from([(1, (pk1, prf1)), (2, (pk2, prf2))]);
-            (params, sealed_m1, sealed_m2, outputs)
+            let sigs = BTreeMap::from([(1, sig1), (2, sig2)]);
+            (params, sealed_m1, sealed_m2, outputs, sigs)
         };
 
-        // 0. `P1-4`: Empty `dealer_outputs` MUST be rejected (never skip dealer verification).
-        let (p1, s1_m1, s1_m2, o1) = deal_for_m1(1, 1);
+        // `P1-6`: Wrong epoch MUST be rejected by `deal` and `accept_verified`!
+        let mut wrong_epoch_params = BeaconBatchParams {
+            batch_id: 1,
+            epoch: 2,
+            start_round: 1,
+            count: 2,
+            threshold: 2,
+            members: vec![1, 2],
+        };
+        assert!(deal(chain_id, &m1, &wrong_epoch_params, &recipients)
+            .unwrap_err()
+            .contains("epoch mismatch"));
+        wrong_epoch_params.epoch = 1;
+
+        // 0. `P1-4` & `P1-6`: Empty `dealer_outputs` or forged `dealer_signatures` MUST be rejected!
+        let (p1, s1_m1, s1_m2, o1, sigs1) = deal_for_m1(1, 1);
         assert!(
-            accept_verified(chain_id, &m1, &dir, &p1, &s1_m1, &BTreeMap::new(), None)
-                .unwrap_err()
-                .contains("beacon dealer proofs incomplete")
+            accept_verified(
+                chain_id,
+                &m1,
+                &dir,
+                &p1,
+                &s1_m1,
+                &BTreeMap::new(),
+                &sigs1,
+                &verified_auth_pks,
+                None,
+            )
+            .unwrap_err()
+            .contains("beacon dealer proofs incomplete")
+        );
+        let mut forged_sigs = sigs1.clone();
+        forged_sigs.get_mut(&2).unwrap().as_mut_slice()[0] ^= 0x01;
+        assert!(
+            accept_verified(
+                chain_id,
+                &m1,
+                &dir,
+                &p1,
+                &s1_m1,
+                &o1,
+                &forged_sigs,
+                &verified_auth_pks,
+                None,
+            )
+            .unwrap_err()
+            .contains("signature verification failed")
         );
 
         // 1. Accept batch 1 (cold start, no active batch yet); check 0600 permissions & sign binding.
-        let (root1, tr1) = accept_verified(chain_id, &m1, &dir, &p1, &s1_m1, &o1, None).unwrap();
+        let (root1, tr1) = accept_verified(
+            chain_id,
+            &m1,
+            &dir,
+            &p1,
+            &s1_m1,
+            &o1,
+            &sigs1,
+            &verified_auth_pks,
+            None,
+        )
+        .unwrap();
         let dir2 = dir.join("m2");
-        let (root1_m2, tr1_m2) =
-            accept_verified(chain_id, &m2, &dir2, &p1, &s1_m2, &o1, None).unwrap();
+        let (root1_m2, tr1_m2) = accept_verified(
+            chain_id,
+            &m2,
+            &dir2,
+            &p1,
+            &s1_m2,
+            &o1,
+            &sigs1,
+            &verified_auth_pks,
+            None,
+        )
+        .unwrap();
         assert_eq!(tr1, tr1_m2);
         let contribs1: BTreeMap<NodeId, Vec<ByteBuf>> =
             o1.iter().map(|(&id, (pks, _))| (id, pks.clone())).collect();
@@ -925,7 +1264,7 @@ mod tests {
         wrong_pk_manifest.batch_pk_root = ByteArray::new([0xBB; 32]);
         assert!(sign(chain_id, &m1, &dir, &p1, &BTreeMap::new(), &wrong_pk_manifest).is_err());
 
-        let (_, _, _, o_alt) = deal_for_m1(1, 1);
+        let (_, s_alt_m1, _, o_alt, sigs_alt) = deal_for_m1(1, 1);
         let alt_contribs: BTreeMap<NodeId, Vec<ByteBuf>> = o_alt
             .iter()
             .map(|(&id, (pks, _))| (id, pks.clone()))
@@ -933,6 +1272,24 @@ mod tests {
         assert!(sign(chain_id, &m1, &dir, &p1, &alt_contribs, &good_manifest)
             .unwrap_err()
             .contains("contributions differ from accepted dealer records"));
+
+        // `P1-7`: Once `sign` has signed batch 1, a delayed/conflicting `accept_verified` for
+        // `batch_id = 1` with a different dealing MUST be refused without clobbering `batch-1.vault`!
+        assert!(
+            accept_verified(
+                chain_id,
+                &m1,
+                &dir,
+                &p1,
+                &s_alt_m1,
+                &o_alt,
+                &sigs_alt,
+                &verified_auth_pks,
+                None,
+            )
+            .unwrap_err()
+            .contains("refusing to overwrite already-signed beacon batch")
+        );
 
         let v1_path = vault_path(&dir, 1);
         assert!(v1_path.is_file());
@@ -956,18 +1313,49 @@ mod tests {
         reveal(chain_id, &m1, &dir, 1, 1, &root1).unwrap();
 
         // 2. Refuse to overwrite active batch 1.
-        assert!(accept_verified(chain_id, &m1, &dir, &p1, &s1_m1, &o1, Some(1))
+        assert!(
+            accept_verified(
+                chain_id,
+                &m1,
+                &dir,
+                &p1,
+                &s1_m1,
+                &o1,
+                &sigs1,
+                &verified_auth_pks,
+                Some(1),
+            )
             .unwrap_err()
-            .contains("refusing to overwrite active or past beacon batch"));
+            .contains("refusing to overwrite active or past beacon batch")
+        );
 
         // 3. Accept batch 3 while batch 1 is STILL active on-chain (e.g. batch 2 skipped):
         //    batch-1.vault MUST NOT be deleted, and revealing round 2 physically erases round 1!
-        let (p3, s3_m1, _, o3) = deal_for_m1(3, 3);
-        accept_verified(chain_id, &m1, &dir, &p3, &s3_m1, &o3, Some(1)).unwrap();
+        let (p3, s3_m1, _, o3, sigs3) = deal_for_m1(3, 3);
+        accept_verified(
+            chain_id,
+            &m1,
+            &dir,
+            &p3,
+            &s3_m1,
+            &o3,
+            &sigs3,
+            &verified_auth_pks,
+            Some(1),
+        )
+        .unwrap();
         assert!(
             v1_path.is_file(),
             "active on-chain batch-1.vault must be preserved when accepting batch 3"
         );
+
+        // `P2-2`: A corrupt `pending-erase.cbor` MUST fail explicitly rather than silently dropping
+        // erasure retries!
+        std::fs::write(pending_erase_path(&dir), b"corrupt-cbor").unwrap();
+        assert!(reveal(chain_id, &m1, &dir, 1, 2, &root1)
+            .unwrap_err()
+            .contains("BEACON_PENDING_ERASURE_CORRUPT"));
+        std::fs::remove_file(pending_erase_path(&dir)).unwrap();
 
         // `P2-11`: If `dir` is read-only so unlinking `batch-1.r1.share` fails, `reveal` MUST fail
         // instead of silently returning round 2's share, and succeed once permissions are restored!
@@ -996,8 +1384,19 @@ mod tests {
 
         // 4. Once on-chain active batch advances to 3, accepting batch 4 prunes superseded batch 1
         //    (both header and remaining per-round share files).
-        let (p4, s4_m1, _, o4) = deal_for_m1(4, 5);
-        let (root4, _) = accept_verified(chain_id, &m1, &dir, &p4, &s4_m1, &o4, Some(3)).unwrap();
+        let (p4, s4_m1, _, o4, sigs4) = deal_for_m1(4, 5);
+        let (root4, _) = accept_verified(
+            chain_id,
+            &m1,
+            &dir,
+            &p4,
+            &s4_m1,
+            &o4,
+            &sigs4,
+            &verified_auth_pks,
+            Some(3),
+        )
+        .unwrap();
         assert!(!v1_path.exists(), "superseded batch-1.vault should now be pruned");
         assert!(
             !round_share_path(&dir, 1, 2).exists(),

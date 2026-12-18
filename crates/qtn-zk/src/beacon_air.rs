@@ -12,11 +12,14 @@
 //!   (zero slack, zero LogUp range tables, degree-2 boolean constraints).
 //! - Enforces exact `\mathbb{Z}` / `\bmod Q_{MLDSA}` (`Q = 8,380,417`) linear consistency against the
 //!   dealer's published masked degree-`< t` polynomial constant terms `(S^*_c(0), E^*_c(0))`:
-//!   `m_{c,j} + \sum_{r=0}^{chunk_rounds-1} \alpha_{c,r} x_{r,j} - q_{c,j} \cdot Q == W^*_{c,j}`
-//!   with `q_{c,j} \in [-16, 15]` (`max |LHS - W^*| <= 218M < (p_{KB} - 1) / 2 = 1,065.3M`, zero
-//!   `KoalaBear` wraparound) folded across all `3,072 * 7 = 21,504` outputs via `9` independent
-//!   `KoalaBear` RLC challenges (`< 2^{-149.3}` RLC error, `2^{-140.0}` `\alpha` error, `>= 131.8`-bit
-//!   Proven Johnson-Bound composite soundness under `HidingFriPcs`).
+//!   `m_{c,j} + \sum_{r=0}^{chunk_rounds-1} \alpha_{c,r} x_{r,j} - q_{c,j} \cdot Q == w_{c,j}`
+//!   with `q_{c,j} \in [-16, 15]` AND canonical remainder `w_{c,j} \in [0, Q - 1]` enforced directly
+//!   in-AIR (`23`-bit unsigned `w = w_{lo13} + 2^{13} w_{hi10}` with `(w_{hi10} == 1023) => (w_{lo13} == 0)`,
+//!   uniquely fixing both `q_{c,j}` and `w_{c,j}` before Fiat-Shamir RLC challenges `\beta_0..\beta_8`
+//!   are drawn; `max |LHS - w| <= 218M < (p_{KB} - 1) / 2 = 1,065.3M`, zero `KoalaBear` wraparound)
+//!   folded across all `3,072 * 7 = 21,504` outputs via `9` independent `KoalaBear` RLC challenges
+//!   (`< 2^{-149.3}` RLC error, `2^{-140.0}` `\alpha` error, `>= 131.8`-bit Proven Johnson-Bound
+//!   composite soundness under `HidingFriPcs`).
 
 use crate::lookup_range::{ab_assert_zero, ab_assert_zero_tr, eval_poseidon2_koala16_air};
 use crate::poseidon::{
@@ -32,7 +35,7 @@ use crate::stark_config::{
 };
 use crate::threshold::{strict_postcard, MAX_PROOF};
 use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
-use p3_field::{PrimeCharacteristicRing, PrimeField32};
+use p3_field::{Field, PrimeCharacteristicRing, PrimeField32};
 use p3_koala_bear::default_koalabear_poseidon2_16;
 use p3_symmetric::Permutation;
 use p3_uni_stark::{prove, verify};
@@ -64,18 +67,30 @@ const NUM_SELS: usize = 4;
 
 const COL_COORD_REM: usize = SEL_START + NUM_SELS; // 168
 
-// Shared boolean bit pool (`16*4 + 7*23 + 7*5 = 64 + 161 + 35 = 260` bits; `>= 8*16 = 128` salt bits).
+// Shared boolean bit pool:
+// - `16 * 4 = 64` bits for `u_n \in [0, 8]` (`x_n = u_n - 4 \in [-4, 4]`)
+// - `7 * 23 = 161` bits for `m_c \in [0, 2^{23})`
+// - `7 * 5 = 35` bits for `q_c + 16 \in [0, 31]` (`q_c \in [-16, 15]`)
+// - `7 * 23 = 161` bits for canonical remainder `w_c \in [0, 2^{23})`
+// - `7 * 1 = 7` bits for `top_full_c \in {0, 1}` (`w_{hi10,c} == 1023` indicator, enforcing `w_c < Q_MLDSA`)
+// Total boolean bits = `64 + 161 + 35 + 161 + 7 = 428` (`>= 8 * 16 = 128` salt bits).
 const QUOT_BITS: usize = 5;
 const QUOT_BIAS: i64 = 16; // `q_c in [-16, 15]` (actual honest range `[-9, 9]`)
-const SHARED_BITS_LEN: usize =
-    BEACON_AIR_CHUNK_ROUNDS * 4 + BEACON_AIR_NUM_MASKS * 23 + BEACON_AIR_NUM_MASKS * QUOT_BITS; // 260
+const SHARED_BITS_LEN: usize = BEACON_AIR_CHUNK_ROUNDS * 4
+    + BEACON_AIR_NUM_MASKS * 23
+    + BEACON_AIR_NUM_MASKS * QUOT_BITS
+    + BEACON_AIR_NUM_MASKS * 23
+    + BEACON_AIR_NUM_MASKS; // 428
 const BITS_START: usize = COL_COORD_REM + 1; // 169
 
-// Running RLC accumulators across coordinates `j = 0..3071` (`9` cols).
-const RLC_ACC_START: usize = BITS_START + SHARED_BITS_LEN; // 429
+// Auxiliary field witnesses `inv_hi_gap[c] = (1023 - w_{hi10,c})^{-1}` when `w_{hi10,c} < 1023` (`7` cols).
+const INV_HI_GAP_START: usize = BITS_START + SHARED_BITS_LEN; // 597
 
-/// Exact main-trace width of [`BeaconShortnessAir`] (`438` columns).
-pub const BEACON_AIR_TRACE_WIDTH: usize = RLC_ACC_START + BEACON_AIR_NUM_RLC; // 438
+// Running RLC accumulators across coordinates `j = 0..3071` (`9` cols).
+const RLC_ACC_START: usize = INV_HI_GAP_START + BEACON_AIR_NUM_MASKS; // 604
+
+/// Exact main-trace width of [`BeaconShortnessAir`] (`613` columns).
+pub const BEACON_AIR_TRACE_WIDTH: usize = RLC_ACC_START + BEACON_AIR_NUM_RLC; // 613
 
 // Public value layout (`8 + 8 + 7*16 + 9*7 + 9 = 200` `KoalaBear` elements):
 const PI_CAP_IV: usize = 0; // 8
@@ -418,15 +433,26 @@ impl BeaconShortnessAir {
             ab_assert_zero_tr(b, next_cap_k - keep_state.clone() * post_cap_k);
         }
 
-        // 4. Exact `[-4, 4]` inner-product & quotient check + 9-way RLC folding.
+        // 4. Exact `[-4, 4]` inner-product, canonical `[0, Q_MLDSA)` remainder check (`P1-8`), &
+        //    9-way RLC folding.
+        //    Note `Q_MLDSA - 1 = 8,380,416 = 1023 * 2^{13}`, so a 23-bit unsigned integer
+        //    `w_c = w_{lo13,c} + 2^{13} w_{hi10,c}` satisfies `0 <= w_c < Q_MLDSA` iff
+        //    `(w_{hi10,c} == 1023) => (w_{lo13,c} == 0)`. Because `|acc_c - q_c * Q_MLDSA - w_c| < p_{KB}/2`,
+        //    `acc_c - q_c * Q_MLDSA == w_c` uniquely fixes both `q_c` and `w_c` over `\mathbb{Z}`
+        //    from the pre-`\beta` committed `(m_c, x_n)` and `\alpha_{c,n}`!
         let bits = &local[BITS_START..BITS_START + SHARED_BITS_LEN];
         let four = AB::Expr::from_u32(4);
-        let x_rounds: [AB::Expr; BEACON_AIR_CHUNK_ROUNDS] =
-            core::array::from_fn(|n| Self::decode_nibble_var::<_, AB::Expr>(bits, 4 * n) - four.clone());
+        let x_rounds: [AB::Expr; BEACON_AIR_CHUNK_ROUNDS] = core::array::from_fn(|n| {
+            Self::decode_nibble_var::<_, AB::Expr>(bits, 4 * n) - four.clone()
+        });
         let m_base = BEACON_AIR_CHUNK_ROUNDS * 4;
         let q_base = m_base + BEACON_AIR_NUM_MASKS * 23;
+        let w_base = q_base + BEACON_AIR_NUM_MASKS * QUOT_BITS;
+        let top_full_base = w_base + BEACON_AIR_NUM_MASKS * 23;
         let q_mldsa = AB::Expr::from_u32(Q_MLDSA as u32);
         let q_bias = AB::Expr::from_u32(QUOT_BIAS as u32);
+        let hi10_max = AB::Expr::from_u32(1023);
+        let shift_13 = AB::Expr::from_u32(1u32 << 13);
 
         let w_star: [AB::Expr; BEACON_AIR_NUM_MASKS] = core::array::from_fn(|c| {
             let mut acc = Self::decode_unsigned_var::<_, AB::Expr>(bits, m_base + 23 * c, 23);
@@ -437,7 +463,26 @@ impl BeaconShortnessAir {
             let q_c =
                 Self::decode_unsigned_var::<_, AB::Expr>(bits, q_base + QUOT_BITS * c, QUOT_BITS)
                     - q_bias.clone();
-            acc - q_c * q_mldsa.clone()
+            let lhs = acc - q_c * q_mldsa.clone();
+
+            let w_lo13 = Self::decode_unsigned_var::<_, AB::Expr>(bits, w_base + 23 * c, 13);
+            let w_hi10 = Self::decode_unsigned_var::<_, AB::Expr>(bits, w_base + 23 * c + 13, 10);
+            let w_c = w_lo13.clone() + shift_13.clone() * w_hi10.clone();
+
+            let top_full_c: AB::Expr = bits[top_full_base + c].into();
+            let inv_gap_c: AB::Expr = local[INV_HI_GAP_START + c].into();
+            let gap_c = hi10_max.clone() - w_hi10;
+
+            // Degree-2: exact integer equality `acc - q_c * Q_MLDSA == w_c`.
+            ab_assert_zero(b, s_coord.clone() * (lhs - w_c.clone()));
+            // Degree-3: if `gap_c == 0` (`w_hi10 == 1023`), `top_full_c` MUST equal `1`.
+            ab_assert_zero(
+                b,
+                s_coord.clone() * ((AB::Expr::ONE - top_full_c.clone()) - gap_c * inv_gap_c),
+            );
+            // Degree-3: whenever `top_full_c == 1`, `w_lo13` MUST equal `0` (`w_c <= 8,380,416`).
+            ab_assert_zero(b, s_coord.clone() * top_full_c * w_lo13);
+            w_c
         });
 
         let not_coord = AB::Expr::ONE - s_coord.clone();
@@ -498,6 +543,8 @@ pub fn prove_beacon_shortness_chunk(
     let coord_rows_end = BEACON_AIR_COORDS * BEACON_AIR_TRACE_WIDTH;
     let m_base = BEACON_AIR_CHUNK_ROUNDS * 4;
     let q_base = m_base + BEACON_AIR_NUM_MASKS * 23;
+    let w_base = q_base + BEACON_AIR_NUM_MASKS * QUOT_BITS;
+    let top_full_base = w_base + BEACON_AIR_NUM_MASKS * 23;
     let q_i64 = Q_MLDSA as i64;
 
     slice[..coord_rows_end]
@@ -529,17 +576,29 @@ pub fn prove_beacon_shortness_chunk(
                 for n in 0..BEACON_AIR_CHUNK_ROUNDS {
                     full += (stmt.alphas[c][n] as i64) * x_vals[n];
                 }
-                let diff = full - (stmt.masked_const_evals[c][j] as i64);
-                if diff % q_i64 != 0 {
+                let w = full.rem_euclid(q_i64) as u32;
+                if w != stmt.masked_const_evals[c][j] {
                     return Err("BEACON_SHORTNESS_LINEAR_EVAL_MISMATCH".into());
                 }
-                let q_c = diff / q_i64;
+                let q_c = full.div_euclid(q_i64);
                 if !(-QUOT_BIAS..=(QUOT_BIAS - 1)).contains(&q_c) {
                     return Err("BEACON_SHORTNESS_QUOTIENT_OUT_OF_RANGE".into());
                 }
                 let q_shifted = (q_c + QUOT_BIAS) as u32;
                 for k in 0..QUOT_BITS {
                     row[BITS_START + q_base + QUOT_BITS * c + k] = Val::new((q_shifted >> k) & 1);
+                }
+                for k in 0..23 {
+                    row[BITS_START + w_base + 23 * c + k] = Val::new((w >> k) & 1);
+                }
+                let w_hi10 = w >> 13;
+                let gap = 1023u32 - w_hi10;
+                if gap == 0 {
+                    row[BITS_START + top_full_base + c] = Val::ONE;
+                    row[INV_HI_GAP_START + c] = Val::ZERO;
+                } else {
+                    row[BITS_START + top_full_base + c] = Val::ZERO;
+                    row[INV_HI_GAP_START + c] = Val::new(gap).inverse();
                 }
             }
             Ok(())
@@ -703,7 +762,7 @@ mod tests {
             }
         }
         let salt = [0x5Au8; 32];
-        let com =
+        let _com =
             compute_beacon_shortness_commitment(7, 0, &short_coeffs, &mask_consts, &salt).unwrap();
 
         let mut alphas = [[0u32; BEACON_AIR_CHUNK_ROUNDS]; BEACON_AIR_NUM_MASKS];
@@ -727,6 +786,19 @@ mod tests {
         let rlc_betas: [u32; BEACON_AIR_NUM_RLC] =
             core::array::from_fn(|g| 1_234_567 + (g as u32) * 98_765);
 
+        // Force exact boundary value `w = Q_MLDSA - 1 = 8,380,416` (`w_hi10 = 1023, w_lo13 = 0`)
+        // on coordinate 0 so the `gap == 0 => top_full == 1 => w_lo13 == 0` branch is exercised!
+        {
+            let mut sum0 = 0i64;
+            for r in 0..chunk_rounds {
+                sum0 += (alphas[0][r] as i64) * (short_coeffs[r][0] as i64);
+            }
+            mask_consts[0][0] = ((Q_MLDSA as i64 - 1 - sum0).rem_euclid(q)) as u32;
+            masked_evals[0][0] = (Q_MLDSA - 1) as u32;
+        }
+        let com =
+            compute_beacon_shortness_commitment(7, 0, &short_coeffs, &mask_consts, &salt).unwrap();
+
         let stmt = BeaconShortnessStatement {
             batch_id: 7,
             chunk_idx: 0,
@@ -744,7 +816,7 @@ mod tests {
         verify_beacon_shortness_chunk(&stmt, &proof).unwrap();
         let verify_ms = t1.elapsed().as_secs_f64() * 1000.0;
         eprintln!(
-            "BeaconShortnessAir (4096x438): prove={prove_ms:.1} ms, verify={verify_ms:.2} ms, bytes={}",
+            "BeaconShortnessAir (4096x{BEACON_AIR_TRACE_WIDTH}): prove={prove_ms:.1} ms, verify={verify_ms:.2} ms, bytes={}",
             proof.len()
         );
 
@@ -757,8 +829,197 @@ mod tests {
         assert!(verify_beacon_shortness_chunk(&bad_stmt, &proof).is_err());
 
         // Norm 5 (`> 4`) MUST be rejected!
-        let mut norm5 = short_coeffs;
+        let mut norm5 = short_coeffs.clone();
         norm5[0][0] = 5;
         assert!(compute_beacon_shortness_commitment(7, 0, &norm5, &mask_consts, &salt).is_err());
+
+        // `P1-8`: Non-canonical quotient / remainder (`w = Q_MLDSA = 8,380,417 < 2^23` with
+        // `q_c` shifted by `-1` from `w_true = 0`) MUST violate the in-AIR `[0, Q_MLDSA)` range
+        // constraint (`w_hi10 = 1023 => top_full = 1 => w_lo13 == 0`) and fail STARK verification!
+        {
+            let mut sc = short_coeffs;
+            let mut mc = mask_consts;
+            let mut me = masked_evals;
+            let mut sum0 = 0i64;
+            for r in 0..chunk_rounds {
+                sum0 += (alphas[0][r] as i64) * (sc[r][0] as i64);
+            }
+            // Set `m_0[0]` so `m_0[0] + sum0 === 0 (mod Q_MLDSA)` (`w_true = 0`, forged `w' = Q_MLDSA`).
+            mc[0][0] = ((-sum0).rem_euclid(q)) as u32;
+            me[0][0] = 0;
+            sc.truncate(chunk_rounds);
+            let com2 =
+                compute_beacon_shortness_commitment(7, 0, &sc, &mc, &salt).unwrap();
+            let stmt2 = BeaconShortnessStatement {
+                batch_id: 7,
+                chunk_idx: 0,
+                chunk_rounds,
+                const_commitment: com2,
+                alphas,
+                rlc_betas,
+                masked_const_evals: &me,
+            };
+            let mut public = stmt2.public_values().unwrap();
+            let mut trace_mat =
+                ZeroizingFlatMatrix::<Val>::new_zeroed(BEACON_AIR_ROWS, BEACON_AIR_TRACE_WIDTH);
+            let mut p2_inputs = SecretVec(vec![[Val::ZERO; P2_WIDTH]; BEACON_AIR_ROWS]);
+            let slice = trace_mat.as_mut_slice();
+            let m_base = BEACON_AIR_CHUNK_ROUNDS * 4;
+            let q_base = m_base + BEACON_AIR_NUM_MASKS * 23;
+            let w_base = q_base + BEACON_AIR_NUM_MASKS * QUOT_BITS;
+            let top_full_base = w_base + BEACON_AIR_NUM_MASKS * 23;
+
+            let mut beta_pows = [[Val::ZERO; BEACON_AIR_NUM_MASKS]; BEACON_AIR_NUM_RLC];
+            for g in 0..BEACON_AIR_NUM_RLC {
+                let beta = Val::new(stmt2.rlc_betas[g]);
+                let mut cur = Val::ONE;
+                for p in 0..BEACON_AIR_NUM_MASKS {
+                    cur *= beta;
+                    beta_pows[g][p] = cur;
+                }
+            }
+            let perm = default_koalabear_poseidon2_16();
+            let mut state = [Val::ZERO; P2_WIDTH];
+            state[8..16].copy_from_slice(&capacity_iv(7, 0, chunk_rounds as u32));
+            let mut rlc_acc = [Val::ZERO; BEACON_AIR_NUM_RLC];
+
+            for j in 0..BEACON_AIR_COORDS {
+                let row = &mut slice[j * BEACON_AIR_TRACE_WIDTH..(j + 1) * BEACON_AIR_TRACE_WIDTH];
+                row[S_COORD] = Val::ONE;
+                row[COL_COORD_REM] = Val::new((BEACON_AIR_COORDS - j) as u32);
+                let mut u = [4u32; BEACON_AIR_CHUNK_ROUNDS];
+                for r in 0..chunk_rounds {
+                    u[r] = (sc[r][j] + 4) as u32;
+                }
+                for n in 0..BEACON_AIR_CHUNK_ROUNDS {
+                    let bits = encode_nibble_0_to_8(u[n] as u8);
+                    for k in 0..4 {
+                        row[BITS_START + 4 * n + k] = Val::from_u8(bits[k]);
+                    }
+                }
+                let mut row_w = [0u32; BEACON_AIR_NUM_MASKS];
+                for c in 0..BEACON_AIR_NUM_MASKS {
+                    let m = mc[c][j];
+                    for k in 0..23 {
+                        row[BITS_START + m_base + 23 * c + k] = Val::new((m >> k) & 1);
+                    }
+                    let mut full = m as i64;
+                    for r in 0..chunk_rounds {
+                        full += (alphas[c][r] as i64) * (sc[r][j] as i64);
+                    }
+                    // On `(j=0, c=0)`, shift `q_c` by `-1` so forged `w = Q_MLDSA = 8,380,417 < 2^23`!
+                    let (q_c, w) = if j == 0 && c == 0 {
+                        (full.div_euclid(q) - 1, Q_MLDSA as u32)
+                    } else {
+                        (full.div_euclid(q), full.rem_euclid(q) as u32)
+                    };
+                    row_w[c] = w;
+                    let q_shifted = (q_c + QUOT_BIAS) as u32;
+                    for k in 0..QUOT_BITS {
+                        row[BITS_START + q_base + QUOT_BITS * c + k] =
+                            Val::new((q_shifted >> k) & 1);
+                    }
+                    for k in 0..23 {
+                        row[BITS_START + w_base + 23 * c + k] = Val::new((w >> k) & 1);
+                    }
+                    let gap = 1023u32 - (w >> 13);
+                    if gap == 0 {
+                        // Try setting `top_full = 0` or `1` — either violates degree-3 constraints!
+                        row[BITS_START + top_full_base + c] = Val::ONE;
+                        row[INV_HI_GAP_START + c] = Val::ZERO;
+                    } else {
+                        row[BITS_START + top_full_base + c] = Val::ZERO;
+                        row[INV_HI_GAP_START + c] = Val::new(gap).inverse();
+                    }
+                }
+                let m_arr: [u32; BEACON_AIR_NUM_MASKS] = core::array::from_fn(|c| mc[c][j]);
+                let rate = pack_coord_rate_lanes(&u, &m_arr);
+                for k in 0..P2_RATE {
+                    state[k] += rate[k];
+                }
+                p2_inputs[j] = state;
+                perm.permute_mut(&mut state);
+                row[RLC_ACC_START..RLC_ACC_START + BEACON_AIR_NUM_RLC].copy_from_slice(&rlc_acc);
+                for g in 0..BEACON_AIR_NUM_RLC {
+                    let mut next_acc = beta_pows[g][BEACON_AIR_NUM_MASKS - 1] * rlc_acc[g];
+                    for c in 0..BEACON_AIR_NUM_MASKS {
+                        let pow = beta_pows[g][BEACON_AIR_NUM_MASKS - 1 - c];
+                        next_acc += pow * Val::new(row_w[c]);
+                    }
+                    rlc_acc[g] = next_acc;
+                }
+            }
+            let salt_words = salt_bytes_to_u16_limbs(&salt);
+            for s_idx in 0..2 {
+                let row_idx = BEACON_AIR_COORDS + s_idx;
+                let row = &mut slice
+                    [row_idx * BEACON_AIR_TRACE_WIDTH..(row_idx + 1) * BEACON_AIR_TRACE_WIDTH];
+                row[if s_idx == 0 { S_SALT0 } else { S_SALT1 }] = Val::ONE;
+                for l in 0..P2_RATE {
+                    let word = salt_words[s_idx * P2_RATE + l].as_canonical_u32();
+                    state[l] += salt_words[s_idx * P2_RATE + l];
+                    for k in 0..16 {
+                        row[BITS_START + 16 * l + k] = Val::new((word >> k) & 1);
+                    }
+                }
+                p2_inputs[row_idx] = state;
+                perm.permute_mut(&mut state);
+                row[RLC_ACC_START..RLC_ACC_START + BEACON_AIR_NUM_RLC].copy_from_slice(&rlc_acc);
+            }
+            for row_idx in (BEACON_AIR_COORDS + 2)..BEACON_AIR_ROWS {
+                let row = &mut slice
+                    [row_idx * BEACON_AIR_TRACE_WIDTH..(row_idx + 1) * BEACON_AIR_TRACE_WIDTH];
+                row[S_PAD] = Val::ONE;
+                row[RLC_ACC_START..RLC_ACC_START + BEACON_AIR_NUM_RLC].copy_from_slice(&rlc_acc);
+            }
+            let simd_p2 = (BEACON_AIR_COORDS + 2 + 7) & !7;
+            permutation_rows_koala16(
+                &mut slice[..simd_p2 * BEACON_AIR_TRACE_WIDTH],
+                BEACON_AIR_TRACE_WIDTH,
+                &p2_inputs[..simd_p2],
+            );
+            let zero_p2_start = (simd_p2 - 1) * BEACON_AIR_TRACE_WIDTH;
+            let zero_p2: [Val; P2_KOALA16_NUM_COLS] = slice
+                [zero_p2_start..zero_p2_start + P2_KOALA16_NUM_COLS]
+                .try_into()
+                .unwrap();
+            for row_idx in simd_p2..BEACON_AIR_ROWS {
+                slice[row_idx * BEACON_AIR_TRACE_WIDTH
+                    ..row_idx * BEACON_AIR_TRACE_WIDTH + P2_KOALA16_NUM_COLS]
+                    .copy_from_slice(&zero_p2);
+            }
+            public[PI_RLC_TARGETS..PI_RLC_TARGETS + BEACON_AIR_NUM_RLC].copy_from_slice(&rlc_acc);
+            let row_major = trace_mat.into_row_major();
+            for forged_top_full in [Val::ZERO, Val::ONE] {
+                let mut mat = row_major.clone();
+                mat.values[BITS_START + top_full_base] = forged_top_full;
+                mat.values[INV_HI_GAP_START] = Val::new(12345);
+                let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    prove(
+                        &prover_johnson_stark_config(),
+                        &BeaconShortnessAir,
+                        mat,
+                        &public,
+                    )
+                }));
+                match attempt {
+                    // Under `debug_assertions`, Plonky3 `check_constraints` rejects the invalid trace on row 0.
+                    Err(_) => {}
+                    Ok(Err(_)) => {}
+                    Ok(Ok(forged_proof)) => {
+                        assert!(
+                            verify(
+                                verifier_johnson_stark_config(),
+                                &BeaconShortnessAir,
+                                &forged_proof,
+                                &public,
+                            )
+                            .is_err(),
+                            "non-canonical remainder w = Q_MLDSA (forged quotient q_c - 1) must fail STARK verification"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

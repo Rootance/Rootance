@@ -5489,12 +5489,18 @@ impl QuantumTrustChain {
             .map(|d| d.slot_id)
             .min();
         let rec = self.vetkd_masters.get_mut(key_id).unwrap();
+        let used_cutoff = rec
+            .epoch_slots_used
+            .get(&target_epoch)
+            .copied()
+            .unwrap_or(0);
         if let Some(min_slot) = min_inflight_slot {
             rec.prior_anchor_generations
-                .retain(|&cap, _| min_slot < cap);
-            if min_slot < cur_cap {
+                .retain(|&cutoff, _| min_slot < cutoff);
+            if min_slot < used_cutoff {
                 rec.prior_anchor_generations
-                    .insert(cur_cap, rec.anchor_commitments.clone());
+                    .entry(used_cutoff)
+                    .or_insert_with(|| rec.anchor_commitments.clone());
             }
         } else {
             rec.prior_anchor_generations.clear();
@@ -14347,6 +14353,10 @@ impl QuantumTrustChain {
             }
             let mut pending = self.pending_syscalls.clone();
             pending.sort_by_key(QueuedThresholdSyscall::call_id);
+            let mut projected_master_committees: BTreeMap<
+                (Hash256, Option<u64>),
+                Option<CommitteeEpochState>,
+            > = BTreeMap::new();
             for mut call in pending {
                 if call
                     .execution()
@@ -14369,10 +14379,18 @@ impl QuantumTrustChain {
                 let until = e.context.expires_at_height;
                 let slot = e.context.key_slot;
                 let current = staged_committee_epochs.get(&slot);
-                let projected_comm = record
-                    .and_then(|rec| current.and_then(|st| rec.order_committee_for_call(st, &call).ok()));
-                let current = if record.is_some() {
-                    projected_comm.as_ref()
+                let current = if let Some(rec) = record {
+                    let gen_cutoff = rec.anchor_generation_cutoff_for_call(&call);
+                    let cache_key = (*rec.master_key_id, gen_cutoff);
+                    if !projected_master_committees.contains_key(&cache_key) {
+                        let built = current.and_then(|st| {
+                            rec.order_committee_for_generation(st, gen_cutoff).ok()
+                        });
+                        projected_master_committees.insert(cache_key, built);
+                    }
+                    projected_master_committees
+                        .get(&cache_key)
+                        .and_then(Option::as_ref)
                 } else {
                     current
                 };

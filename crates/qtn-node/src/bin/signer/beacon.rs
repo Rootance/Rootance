@@ -48,7 +48,7 @@ fn estimated_max_beacon_dealt_frame_bytes(
         + masks * (vec_bytes + 16)
         + masks * (t - 1) * (pair_bytes + 16)
         + num_chunks * MAX_CHUNK_PROOF_WIRE_BYTES;
-    all_sealed + pk_contribs + proof_bytes + 4_096
+    all_sealed + pk_contribs + proof_bytes + 8_192
 }
 
 fn select_beacon_batch_rounds(member_count: usize, threshold: u32) -> u64 {
@@ -368,6 +368,7 @@ impl Scheduler {
         let recipients = self.identities(workers, &members)?;
         let mut contributions = BTreeMap::new();
         let mut dealer_outputs = BTreeMap::new();
+        let mut dealer_signatures = BTreeMap::new();
         let mut to_member: BTreeMap<u32, BTreeMap<u32, ByteBuf>> = BTreeMap::new();
         let deal = Job::BeaconDeal {
             params: params.clone(),
@@ -378,11 +379,13 @@ impl Scheduler {
                 pk_contributions,
                 sealed,
                 dealer_proof,
+                dealer_signature,
             } = reply
             else {
                 return Err(refusal(dealer, reply));
             };
             dealer_outputs.insert(dealer, (pk_contributions.clone(), dealer_proof));
+            dealer_signatures.insert(dealer, dealer_signature);
             contributions.insert(dealer, pk_contributions);
             for (id, share) in sealed {
                 to_member.entry(id).or_default().insert(dealer, share);
@@ -407,6 +410,7 @@ impl Scheduler {
         }
         for (idx, &dealer) in params.members.iter().enumerate() {
             let (ref dealer_pks, ref dealer_proof) = dealer_outputs[&dealer];
+            let dealer_sig = &dealer_signatures[&dealer];
             let mut requests = Vec::with_capacity(members.len());
             for &id in &members {
                 let sealed_share = to_member
@@ -421,6 +425,7 @@ impl Scheduler {
                         sealed_share,
                         pk_contributions: dealer_pks.clone(),
                         dealer_proof: dealer_proof.clone(),
+                        dealer_signature: dealer_sig.clone(),
                     },
                 ));
             }
@@ -721,6 +726,7 @@ mod tests {
                 pk_contributions: pk_contributions.clone(),
                 sealed: sealed.clone(),
                 dealer_proof: dealer_proof.clone(),
+                dealer_signature: ByteBuf::from(vec![0xAB; 3309]),
             };
             let mut buf = Vec::new();
             write_frame(&mut buf, &dealt)
@@ -736,6 +742,7 @@ mod tests {
                 sealed_share: sealed[&1].clone(),
                 pk_contributions,
                 dealer_proof,
+                dealer_signature: ByteBuf::from(vec![0xAB; 3309]),
             };
             buf.clear();
             write_frame(&mut buf, &accept_dealer).unwrap_or_else(|e| {

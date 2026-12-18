@@ -53,7 +53,7 @@ mod material;
 mod slots;
 #[path = "signer_vetkd_masters.rs"]
 mod masters;
-pub(crate) use masters::DisputeInput;
+pub(crate) use masters::{DisputeInput, StagedMasterPoolInfo};
 
 const VAULT_MAGIC: &[u8; 8] = b"QTNVLT21";
 const VAULT_FORMAT_VERSION: u16 = 26;

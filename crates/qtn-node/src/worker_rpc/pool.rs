@@ -125,6 +125,72 @@ impl WorkerNetwork {
         v: &mut IsolatedSignerVault<E>,
         pass: &[u8],
     ) -> Result<(), String> {
+        if v.imported_mode() {
+            let staged_ids = v.staged_master_ids()?;
+            if staged_ids.is_empty() {
+                return Ok(());
+            }
+            let node = v.data.node_id;
+            let (head, proofs) = self.fresh(
+                v,
+                0,
+                action_digest("ReplenishVetKdMasterPool", node, &staged_ids[0])?,
+            )?;
+            let DecodedStateEntry::CommitteeEpoch(base_state) =
+                head.lookup(&proofs, comm_state_key(Slot::VetKd))?
+            else {
+                return Err("missing pool committee".into());
+            };
+            if base_state.epoch != v.data.epoch {
+                return Ok(());
+            }
+            let (height, digest) = head.checkpoint();
+            let checkpoint_scope = v.verified_checkpoint()?.map(|c| c.3);
+            head.still_fresh()?;
+            for master_id in staged_ids {
+                let Some(info) = v.staged_master_pool_info(v.data.epoch, &master_id)? else {
+                    continue;
+                };
+                let Some(DecodedStateEntry::VetKdMaster(rec)) =
+                    head.lookup_optional(&proofs, vetkd_master_state_key(&master_id))?
+                else {
+                    continue;
+                };
+                if rec.activated_epoch != v.data.epoch {
+                    continue;
+                }
+                if rec.anchor_commitments.get(&node).map(|x| **x) == Some(info.new_anchor) {
+                    let state = rec.order_committee(&base_state)?;
+                    let output = pool_output(&state, &state.share_commitments)?;
+                    if *output != info.output {
+                        return Err("different finalized master pool roster".into());
+                    }
+                    v.accept_staged_master_pool(v.data.epoch, &master_id, &info.new_anchor)
+                        .await?;
+                    if let Some(scope) = checkpoint_scope {
+                        let used = rec
+                            .epoch_slots_used
+                            .get(&v.data.epoch)
+                            .copied()
+                            .unwrap_or(0);
+                        v.checkpoint_master(
+                            height,
+                            digest,
+                            rec.budget.used,
+                            used,
+                            scope,
+                            ByteArray::new(master_id),
+                        )
+                        .await?;
+                    }
+                } else if rec.pool_capacity() > info.start
+                    || rec.anchor_commitments.get(&node).map(|x| **x) != Some(info.old_anchor)
+                {
+                    v.clear_staged_master_pool(v.data.epoch, &master_id).await?;
+                }
+            }
+            return Ok(());
+        }
         let Some(next) = v.pending_pool(pass)? else {
             return Ok(());
         };
@@ -308,14 +374,17 @@ impl WorkerNetwork {
             registrations: &regs,
         }
         .root()?;
+        let (h, d) = head.checkpoint();
+        head.still_fresh()?;
+        if let Some(exp) = state.share_commitments.get(&node) {
+            v.accept_staged_master_pool(epoch, &target_id, exp).await?;
+        }
         let (scope, sk) = v.local_identity(
             chain,
             target_id,
             &state,
             &local_member(node, &state, &regs)?,
         )?;
-        let (h, d) = head.checkpoint();
-        head.still_fresh()?;
         v.checkpoint_master(h, d, rec.budget.used, used, scope, target_id)
             .await?;
 
@@ -355,39 +424,60 @@ impl WorkerNetwork {
         )?;
 
         let loaded = v.load_cached_vetkd_share(epoch, &master)?;
-        let local_cap = loaded
-            .public_anchor
-            .perturb_commitments
-            .keys()
-            .copied()
-            .filter(|&s| s != VETKD_RESHARE_SELFTEST_SLOT_ID)
-            .max()
-            .map_or(0, |m| m + 1);
         let current_anchor = loaded.public_anchor.anchor_commitment(epoch, node)?;
-        let already_appended = local_cap == new_capacity;
-        let flags = actor.broadcast_public(40, &[u8::from(already_appended)])?;
-        if flags.len() != state.members.len()
-            || flags.iter().any(|f| !matches!(f.as_slice(), [0] | [1]))
+        if state.share_commitments.get(&node).map(|x| **x) != Some(current_anchor) {
+            return Err("local master anchor out of sync with on-chain record".into());
+        }
+        let staged = v
+            .staged_master_pool_info(epoch, &target_id)?
+            .filter(|info| {
+                info.old_anchor == current_anchor
+                    && info.start == start
+                    && info.new_cap == new_capacity
+            });
+        let versions = actor.broadcast_public(
+            40,
+            staged
+                .as_ref()
+                .map_or(&[], |info| info.output.as_slice()),
+        )?;
+        if versions.len() != state.members.len()
+            || versions.iter().any(|f| !f.is_empty() && f.len() != 32)
         {
             return Err("invalid master refill resume flag".into());
         }
-        let resume = flags.iter().all(|f| f.as_slice() == [1]);
-        if !resume && flags.iter().any(|f| f.as_slice() == [1]) {
-            return Err("partially committed master refill requires peer catch-up".into());
+        let resume = !versions[0].is_empty() && versions.iter().all(|f| f == &versions[0]);
+        if !resume && staged.is_some() {
+            v.clear_staged_master_pool(epoch, &target_id).await?;
         }
         let work = if resume {
             None
         } else {
-            if local_cap != start
-                || state.share_commitments.get(&node).map(|x| **x) != Some(current_anchor)
-            {
-                return Err("local master anchor out of sync with on-chain record".into());
-            }
             let mut rep = (*loaded).clone();
+            if rep
+                .public_anchor
+                .perturb_commitments
+                .keys()
+                .any(|&slot| slot >= start && slot != VETKD_RESHARE_SELFTEST_SLOT_ID)
+            {
+                return Err("overlapping master pool slots".into());
+            }
             v.restore_imported_public_slots(epoch, &target_id, &mut rep)
                 .await?;
-            if rep.public_anchor.perturb_commitments.len() + (new_capacity - start) as usize > 4096
-            {
+            let live: BTreeSet<_> = rep
+                .public_anchor
+                .perturb_commitments
+                .keys()
+                .copied()
+                .filter(|&id| v.has_scoped_slot(epoch, id, &target_id))
+                .collect();
+            rep.public_anchor
+                .perturb_commitments
+                .retain(|id, _| live.contains(id));
+            rep.public_anchor
+                .pool_v_off_packed
+                .retain(|id, _| live.contains(id));
+            if live.len() + (new_capacity - start) as usize > 4096 {
                 return Err("active vetKD anchor window full".into());
             }
             rep.runtime_slots
@@ -449,25 +539,24 @@ impl WorkerNetwork {
         if v.data.epoch != epoch || !v.imported_mode() || v.pending_rotation()?.is_some() {
             return Err("master pool epoch changed".into());
         }
-        let local = if let Some(rep) = generated {
+        let (local, saved_output) = if let Some(ref rep) = generated {
             let existing = v.load_cached_vetkd_share(epoch, &master)?;
             if existing.public_anchor.anchor_commitment(epoch, node)? != current {
                 return Err("master active anchor changed during refill".into());
             }
-            let new_anchor = rep.public_anchor.anchor_commitment(epoch, node)?;
-            v.append_imported_master_slots(&target_id, &master.rho_a, &new_anchor, &rep)
-                .await?;
-            new_anchor
+            (rep.public_anchor.anchor_commitment(epoch, node)?, None)
         } else {
-            let existing = v.load_cached_vetkd_share(epoch, &master)?;
-            existing.public_anchor.anchor_commitment(epoch, node)?
+            let info = v
+                .staged_master_pool_info(epoch, &target_id)?
+                .ok_or("missing staged master pool")?;
+            if info.old_anchor != current
+                || info.start != pending.start
+                || info.new_cap != new_capacity
+            {
+                return Err("staged master pool boundary mismatch".into());
+            }
+            (info.new_anchor, Some(info.output))
         };
-        if !v.has_scoped_slot(epoch, pending.start, &target_id)
-            || !v.has_scoped_slot(epoch, new_capacity - 1, &target_id)
-            || v.has_scoped_slot(epoch, new_capacity, &target_id)
-        {
-            return Err("wrong appended master pool boundary".into());
-        }
         let commitments = actor.broadcast_public(41, &local)?;
         let mut headers = Headers::new();
         let mut anchor_commitments = BTreeMap::new();
@@ -478,6 +567,34 @@ impl WorkerNetwork {
             anchor_commitments.insert(id, ByteArray::new(digest));
         }
         let output = pool_output(state, &headers)?;
+        if let Some(old_out) = saved_output {
+            if old_out != *output {
+                return Err("inconsistent saved master pool".into());
+            }
+        }
+        if let Some(rep) = generated {
+            v.stage_imported_master_slots(
+                &target_id,
+                &master.rho_a,
+                pending.start,
+                new_capacity,
+                &local,
+                *output,
+                &rep,
+            )
+            .await?;
+        }
+        if v.staged_master_pool_info(epoch, &target_id)?
+            != Some(crate::signer_vault::StagedMasterPoolInfo {
+                new_anchor: local,
+                output: *output,
+                old_anchor: current,
+                start: pending.start,
+                new_cap: new_capacity,
+            })
+        {
+            return Err("wrong staged master pool boundary".into());
+        }
         if actor
             .broadcast_public(42, output.as_slice())?
             .iter()

@@ -1064,6 +1064,15 @@ pub fn encode_beacon_entry_value(entry: &BeaconNamespaceEntry) -> Result<Vec<u8>
     Ok(out)
 }
 
+pub fn encode_vetkd_budget_value(
+    b: &crate::pq_vetkd::lifecycle::MasterBudget,
+) -> Result<Vec<u8>, String> {
+    let mut out = vec![TAG_VETKD_BUDGET];
+    cbor2::to_canonical_vec_into(b, &mut out)
+        .map_err(|e| format!("encode VK budget record: {e}"))?;
+    Ok(out)
+}
+
 pub fn encode_vetkd_master_value(rec: &VetKdMasterRecord) -> Result<Vec<u8>, String> {
     let mut out = vec![TAG_VETKD_MASTER];
     cbor2::to_canonical_vec_into(rec, &mut out)
@@ -1578,10 +1587,10 @@ impl StateDelta {
             writes.insert(vetkd_master_state_key(master_key_id), val);
             match opt {
                 Some(rec) => {
-                    let mut b_val = vec![TAG_VETKD_BUDGET];
-                    cbor2::to_canonical_vec_into(&rec.budget, &mut b_val)
-                        .map_err(|e| e.to_string())?;
-                    writes.insert(vetkd_budget_state_key(master_key_id), Some(b_val));
+                    writes.insert(
+                        vetkd_budget_state_key(master_key_id),
+                        Some(encode_vetkd_budget_value(&rec.budget)?),
+                    );
                 }
                 None => {
                     writes.insert(vetkd_budget_state_key(master_key_id), None);

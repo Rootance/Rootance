@@ -750,7 +750,7 @@ def verify_protocol_21() -> bool:
         ("NonceBindAir", 4096, mldsa_columns, 4, (8, 4), "zk", 1, (mldsa_frac_cols * 3 + 1), 33, 280.0 / (Q_MLDSA**6 - 1), 75.5),
         ("DkgBindAir (ML-DSA-65)", 2048, mldsa_columns, 4, (8, 4), "zk", 1, (mldsa_frac_cols * 3 + 1), 33, 263.0 / (Q_MLDSA**6 - 1), 75.5),
         ("PairSeedDeriveAir", 128, 220, 3, (4,), "zk", 1, 0, 0, 0.0, 75.5),
-        ("BeaconShortnessAir (Q=58)", 4096, 438, 3, (2,), "johnson", 1, 0, 0, (2.0**-140) + (21504.0 / KOALABEAR_P) ** 9, 128.0),
+        ("BeaconShortnessAir (Q=58)", 4096, 613, 3, (2,), "johnson", 1, 0, 0, (2.0**-140) + (21504.0 / KOALABEAR_P) ** 9, 128.0),
         ("FinalityAggregateAir (43/64)", 16384, 223, 4, (4,), "pub", 1, 0, 0, (127.0 / KOALABEAR_P) ** 6, 128.0),
     )
 

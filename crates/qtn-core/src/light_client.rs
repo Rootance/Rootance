@@ -293,13 +293,13 @@ pub fn verify_v8_state_proof_json(
 }
 
 /// Verifies either a standalone `V8` state proof JSON bundle or a multi-host Simplex QMDB state
-/// proof JSON bundle (`SimplexStateProofCbor::from_json_with_parent`) against `trust` (`P2-7`, `P2-8`).
+/// proof JSON bundle (`SimplexStateProofCbor::from_json_with_parent`) against `trust` (`P2-4`, `P2-7`, `P2-8`).
 fn verify_vetkd_state_entry_json_with_trust(
     bundle: &Value,
     parent: Option<&Value>,
     expected_key: &Hash256,
     trust: &SimplexVerifierTrust<'_>,
-) -> Result<(String, u64, u64, Option<DecodedStateEntry>), String> {
+) -> Result<(String, u64, u64, Hash256, Option<DecodedStateEntry>), String> {
     if bundle.get("simplexHeaderCborHex").is_some()
         || parent.is_some_and(|p| p.get("simplexHeaderCborHex").is_some())
     {
@@ -319,6 +319,7 @@ fn verify_vetkd_state_entry_json_with_trust(
             env.target_header.chain_id,
             env.target_header.height,
             env.target_header.timestamp_unix_ms,
+            *env.target_header.state_root,
             entry,
         ))
     } else {
@@ -334,22 +335,23 @@ fn verify_vetkd_state_entry_json_with_trust(
             proof.chain_id,
             proof.height,
             proof.timestamp_unix_ms,
+            proof.state_root,
             proof.entry,
         ))
     }
 }
 
 /// Verify the standalone or Simplex K0 directory against a full [`SimplexVerifierTrust`] context
-/// (`simplex-landmark`, `simplex-stark`, or `simplex-mldsa65` with optional cached PKs, `P2-7`)
-/// and a caller-maintained minimum finalized height.
-pub fn verify_vetkd_legacy_key_json_with_trust(
+/// (`simplex-landmark`, `simplex-stark`, or `simplex-mldsa65` with optional cached PKs, `P2-3`, `P2-7`)
+/// and a caller-maintained minimum finalized height, also returning whether `K0` is retired.
+pub fn verify_vetkd_legacy_key_status_json_with_trust(
     bundle: &Value,
     chain: &str,
     minimum_height: u64,
     trust: &SimplexVerifierTrust<'_>,
     expected_key: &Hash256,
-) -> Result<(u64, crate::pq_vetkd::ValidatedVetKdMpk), String> {
-    let (chain_id, height, timestamp_unix_ms, entry) = verify_vetkd_state_entry_json_with_trust(
+) -> Result<(u64, bool, crate::pq_vetkd::ValidatedVetKdMpk), String> {
+    let (chain_id, height, timestamp_unix_ms, _, entry) = verify_vetkd_state_entry_json_with_trust(
         bundle,
         None,
         &crate::state_delta::global_state_key(),
@@ -375,6 +377,26 @@ pub fn verify_vetkd_legacy_key_json_with_trust(
         return Err("UNKNOWN_MASTER".into());
     }
     let mpk = crate::pq_vetkd::ValidatedVetKdMpk::try_new(raw)?;
+    Ok((height, g.threshold_accounting.master.retired, mpk))
+}
+
+/// Verify the standalone or Simplex K0 directory against a full [`SimplexVerifierTrust`] context
+/// (`simplex-landmark`, `simplex-stark`, or `simplex-mldsa65` with optional cached PKs, `P2-7`)
+/// and a caller-maintained minimum finalized height.
+pub fn verify_vetkd_legacy_key_json_with_trust(
+    bundle: &Value,
+    chain: &str,
+    minimum_height: u64,
+    trust: &SimplexVerifierTrust<'_>,
+    expected_key: &Hash256,
+) -> Result<(u64, crate::pq_vetkd::ValidatedVetKdMpk), String> {
+    let (height, _retired, mpk) = verify_vetkd_legacy_key_status_json_with_trust(
+        bundle,
+        chain,
+        minimum_height,
+        trust,
+        expected_key,
+    )?;
     Ok((height, mpk))
 }
 
@@ -408,7 +430,7 @@ pub fn verify_vetkd_directory_json_with_trust(
 ) -> Result<(u64, crate::state_delta::VetKdDirectorySummary), String> {
     let has_outer = bundle.get("directoryProof").is_some();
     let dir_bundle = bundle.get("directoryProof").unwrap_or(bundle);
-    let (chain_id, height, _, entry) = verify_vetkd_state_entry_json_with_trust(
+    let (chain_id, height, _, state_root, entry) = verify_vetkd_state_entry_json_with_trust(
         dir_bundle,
         has_outer.then_some(bundle),
         &crate::state_delta::vetkd_directory_state_key(),
@@ -426,16 +448,21 @@ pub fn verify_vetkd_directory_json_with_trust(
         return Err("VETKD_DIRECTORY_MISMATCH".into());
     }
     if has_outer {
-        let (g_chain, g_height, _, g_entry) = verify_vetkd_state_entry_json_with_trust(
-            bundle,
-            None,
-            &crate::state_delta::global_state_key(),
-            trust,
-        )?;
+        let (g_chain, g_height, _, g_state_root, g_entry) =
+            verify_vetkd_state_entry_json_with_trust(
+                bundle,
+                None,
+                &crate::state_delta::global_state_key(),
+                trust,
+            )?;
         let Some(DecodedStateEntry::Global(g)) = g_entry else {
             return Err("MISSING_GLOBAL_STATE".into());
         };
-        if g_chain != chain || g_height != height || g_height != g.height {
+        if g_chain != chain
+            || g_height != height
+            || g_state_root != state_root
+            || g_height != g.height
+        {
             return Err("VETKD_DIRECTORY_HEIGHT_MISMATCH".into());
         }
     }
@@ -475,7 +502,7 @@ pub fn verify_vetkd_master_json_with_trust(
     ),
     String,
 > {
-    let (chain_id, height, _, entry) = verify_vetkd_state_entry_json_with_trust(
+    let (chain_id, height, _, state_root, entry) = verify_vetkd_state_entry_json_with_trust(
         bundle,
         None,
         &crate::state_delta::vetkd_master_state_key(expected_key),
@@ -500,16 +527,22 @@ pub fn verify_vetkd_master_json_with_trust(
         }
     }
     if let Some(budget_proof) = bundle.get("budgetProof") {
-        let (_, b_height, _, b_entry) = verify_vetkd_state_entry_json_with_trust(
-            budget_proof,
-            Some(bundle),
-            &crate::state_delta::vetkd_budget_state_key(expected_key),
-            trust,
-        )?;
-        if let Some(DecodedStateEntry::VetKdBudget(b)) = b_entry {
-            if b_height != height || b != rec.budget {
-                return Err("VETKD_MASTER_BUDGET_PROOF_MISMATCH".into());
-            }
+        let (b_chain, b_height, _, b_state_root, b_entry) =
+            verify_vetkd_state_entry_json_with_trust(
+                budget_proof,
+                Some(bundle),
+                &crate::state_delta::vetkd_budget_state_key(expected_key),
+                trust,
+            )?;
+        let Some(DecodedStateEntry::VetKdBudget(b)) = b_entry else {
+            return Err("VETKD_MASTER_BUDGET_PROOF_MISMATCH".into());
+        };
+        if b_chain != chain
+            || b_height != height
+            || b_state_root != state_root
+            || b != rec.budget
+        {
+            return Err("VETKD_MASTER_BUDGET_PROOF_MISMATCH".into());
         }
     }
     let validated = crate::pq_vetkd::ValidatedVetKdMpk::try_new(rec.mpk.clone())?;
@@ -2201,6 +2234,9 @@ pub fn test_stark_landmark(header: &SimplexHeader) -> (L1LandmarkRecord, Hash256
 }
 
 mod qmdb;
+#[cfg(feature = "dev-single-host")]
+#[doc(hidden)]
+pub use qmdb::{test_single_leaf_qmdb_exclusion_proof, test_single_leaf_qmdb_inclusion_proof};
 pub use qmdb::verify_qmdb_verifiable_state_proof_cbor;
 
 /// QMDB state inclusion/exclusion plus portable Simplex finality.
@@ -2597,5 +2633,129 @@ fn light_client_unpinned_cbor_is_not_a_trust_anchor() {
     assert_eq!(
         auth.verify_header(&header, &trust).unwrap_err(),
         "SIMPLEX_CBOR_PROOF_MISSING_VALIDATOR_PKS"
+    );
+}
+
+#[cfg(all(test, feature = "dev-single-host"))]
+#[test]
+fn vetkd_master_proof_rejects_exclusion_or_mismatched_budget_subproof() {
+    use crate::pq_vetkd::lifecycle::{MasterBudget, MasterLifecycleStatus, Purpose};
+    use crate::pq_vetkd::run_pq_vetkd_dkg_with_rho;
+    use crate::shamir::setup_pairwise_prf_network;
+    use crate::state_delta::{
+        encode_vetkd_budget_value, encode_vetkd_master_value, vetkd_budget_state_key,
+        vetkd_master_state_key, VetKdMasterRecord,
+    };
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha20Rng;
+    use serde_json::json;
+
+    let mut rng = ChaCha20Rng::from_seed([0x41; 32]);
+    let books = setup_pairwise_prf_network(3, &mut rng);
+    let (mpk, _) =
+        run_pq_vetkd_dkg_with_rho(1, 2, &[1, 2, 3], 1, &books, [0x42; 32], &mut rng).unwrap();
+    let key_id = mpk.master_key_id().unwrap();
+    let rec = VetKdMasterRecord {
+        master_key_id: key_id.into(),
+        generation: 1,
+        purpose: Purpose::Identity,
+        status: MasterLifecycleStatus::Active,
+        plan_id: [0x21; 32].into(),
+        activated_height: 1,
+        activated_epoch: 1,
+        mpk,
+        anchor_commitments: Default::default(),
+        budget: MasterBudget::prepare(key_id.into(), Purpose::Identity).unwrap(),
+        epoch_slots_used: Default::default(),
+        pool_slots: Some(4),
+        pair_commitments: Default::default(),
+        prior_anchor_generations: Default::default(),
+        retired_effective_height: None,
+    };
+    let master_key = vetkd_master_state_key(&key_id);
+    let master_val = encode_vetkd_master_value(&rec).unwrap();
+    let (master_root, master_proof) = test_single_leaf_qmdb_inclusion_proof(&master_key, &master_val);
+
+    let mut header = crate::block::epoch_test_header();
+    header.height = 1;
+    header.parent_header_log_root = crate::mtc_plants::MtcSingleLogFrontier::new(1)
+        .root_hash()
+        .into();
+    header.state_root = master_root.into();
+    let (lm, wots_pin) = test_stark_landmark(&header);
+    let auth = SimplexProofAuthCbor::Stark {
+        landmark: Box::new(lm),
+        inclusion_proof: vec![].into(),
+    };
+    let trust = SimplexVerifierTrust {
+        pinned_wots_validator_root: Some(&wots_pin),
+        ..Default::default()
+    };
+
+    let base_bundle = json!({
+        "masterKeyId": hex::encode(key_id),
+        "anchor_height": 1,
+        "state_root_hex": hex::encode(master_root),
+        "state_key_hex": hex::encode(master_key),
+        "verifiable_proof_cbor_hex": hex::encode(&master_proof),
+        "simplexHeaderCborHex": hex::encode(cbor2::to_canonical_vec(&header).unwrap()),
+        "simplexAuthCborHex": hex::encode(cbor2::to_canonical_vec(&auth).unwrap()),
+    });
+    let (h, verified_rec, _) =
+        verify_vetkd_master_json_with_trust(&base_bundle, &header.chain_id, 1, &trust, &key_id)
+            .unwrap();
+    assert_eq!(h, 1);
+    assert_eq!(verified_rec, rec);
+
+    // 1. An `Exclusion` `budgetProof` (even under its own valid finalized header) must be rejected (`P2-4`).
+    let budget_key = vetkd_budget_state_key(&key_id);
+    let (excl_root, excl_proof) = test_single_leaf_qmdb_exclusion_proof(&budget_key);
+    let mut excl_header = header.clone();
+    excl_header.state_root = excl_root.into();
+    let (excl_lm, _) = test_stark_landmark(&excl_header);
+    let excl_auth = SimplexProofAuthCbor::Stark {
+        landmark: Box::new(excl_lm),
+        inclusion_proof: vec![].into(),
+    };
+    let mut with_exclusion = base_bundle.clone();
+    with_exclusion["budgetProof"] = json!({
+        "anchor_height": 1,
+        "state_root_hex": hex::encode(excl_root),
+        "state_key_hex": hex::encode(budget_key),
+        "verifiable_proof_cbor_hex": hex::encode(excl_proof),
+        "simplexHeaderCborHex": hex::encode(cbor2::to_canonical_vec(&excl_header).unwrap()),
+        "simplexAuthCborHex": hex::encode(cbor2::to_canonical_vec(&excl_auth).unwrap()),
+    });
+    assert_eq!(
+        verify_vetkd_master_json_with_trust(&with_exclusion, &header.chain_id, 1, &trust, &key_id)
+            .unwrap_err(),
+        "VETKD_MASTER_BUDGET_PROOF_MISMATCH"
+    );
+
+    // 2. An `Inclusion` `budgetProof` with matching budget value & height/chain, but from a
+    // different `state_root`, must also be rejected (`P2-4`).
+    let budget_val = encode_vetkd_budget_value(&rec.budget).unwrap();
+    let (b_root, b_proof) = test_single_leaf_qmdb_inclusion_proof(&budget_key, &budget_val);
+    assert_ne!(b_root, master_root);
+    let mut b_header = header.clone();
+    b_header.state_root = b_root.into();
+    let (b_lm, _) = test_stark_landmark(&b_header);
+    let b_auth = SimplexProofAuthCbor::Stark {
+        landmark: Box::new(b_lm),
+        inclusion_proof: vec![].into(),
+    };
+    let mut with_diff_root = base_bundle;
+    with_diff_root["budgetProof"] = json!({
+        "anchor_height": 1,
+        "state_root_hex": hex::encode(b_root),
+        "state_key_hex": hex::encode(budget_key),
+        "verifiable_proof_cbor_hex": hex::encode(b_proof),
+        "simplexHeaderCborHex": hex::encode(cbor2::to_canonical_vec(&b_header).unwrap()),
+        "simplexAuthCborHex": hex::encode(cbor2::to_canonical_vec(&b_auth).unwrap()),
+    });
+    assert_eq!(
+        verify_vetkd_master_json_with_trust(&with_diff_root, &header.chain_id, 1, &trust, &key_id)
+            .unwrap_err(),
+        "VETKD_MASTER_BUDGET_PROOF_MISMATCH"
     );
 }
