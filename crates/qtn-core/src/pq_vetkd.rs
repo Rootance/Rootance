@@ -6372,13 +6372,17 @@ fn encode_replica_vault(
         }
     }
 
-    let mut all_sids: BTreeSet<u64> = rep.perturbation_pool.keys().copied().collect();
-    {
-        let rt = rep.runtime_slots.lock().unwrap();
-        all_sids.extend(rt.spilled_slots.keys().copied());
-    }
-    if detached {
-        all_sids.clear();
+    let mut all_sids = BTreeSet::new();
+    if !detached {
+        all_sids.extend(rep.perturbation_pool.keys().copied());
+        all_sids.extend(
+            rep.runtime_slots
+                .lock()
+                .unwrap()
+                .spilled_slots
+                .keys()
+                .copied(),
+        );
     }
     let mut pool_slots = Vec::with_capacity(all_sids.len());
     for sid in all_sids {
@@ -6394,10 +6398,26 @@ fn encode_replica_vault(
             poly.0.zeroize();
         }
     }
-    let mut public_anchor = rep.public_anchor.clone();
-    if detached {
-        public_anchor.compress_slots()?;
-    }
+    let public_anchor = if detached {
+        let a = &rep.public_anchor;
+        if a.pool_v_off_packed.len() != a.perturb_commitments.len() {
+            return Err("invalid public slot count".into());
+        }
+        let mut leaves = BTreeMap::new();
+        for (pos, &id) in a.perturb_commitments.keys().enumerate() {
+            let opening = a.pool_v_off_packed.get(&id).ok_or("missing public slot")?;
+            leaves.insert(id, ByteBuf::from(a.leaf(pos, id, opening)?.to_vec()));
+        }
+        VetKdMemberPublicAnchorV3 {
+            yr_packed: a.yr_packed.clone(),
+            zr_packed: a.zr_packed.clone(),
+            epoch_pad_commitment: a.epoch_pad_commitment,
+            perturb_commitments: a.perturb_commitments.clone(),
+            pool_v_off_packed: leaves,
+        }
+    } else {
+        rep.public_anchor.clone()
+    };
     let persisted = PersistedReplicaVetKdVaultV3 {
         lr_q2_packed,
         detached,

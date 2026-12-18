@@ -201,3 +201,7 @@ L1 验证者驱动 `43-of-64` 后量子 BFT 终局平面（`2.0 秒`墙钟槽位
 - **[G2]** [crates/qtn-core/src/chain_kernel.rs](../crates/qtn-core/src/chain_kernel.rs)：`MAINNET_GENESIS_SUPPLY_UQTN`、`UNBOND_COOLDOWN_BLOCKS`（14 天）、`L2_SIGNER_UNBOND_COOLDOWN_BLOCKS`（28 天）、`INSURANCE_POOL_CAP_BPS`（5%）、`TREASURY_POOL_MAX_BPS`（10%）、`GAS_COST_REVOCATION = 0`、`pq_lock` 与 `SetReserveGasRateVote` 状态机实现。
 - **[G3]** [user-guide.zh-CN.md](user-guide.zh-CN.md)：`BurnQtnForGas`、`TransferGas` 一跳转让规则、`--sponsor-eab` 零持币代付流程与 ACME v2 全生命周期操作。
 - **[G4]** [account-id-design.zh-CN.md](account-id-design.zh-CN.md)：系统保留账户隔离、`PasskeyCredential` 防锁死护栏与 `SetGuardianRecovery` 守护恢复权限边界。
+
+## vetKD 交接的认证职责
+
+已激活的目标委员会为完整在役主钥集合、成员锚点和逐钥成对承诺签名。签名覆盖的名册包括届次、门限、账户、认证公钥和传输公钥。每次交接使主钥推进一届。已授权交付的订单或争议窗口仍开放时，链上退役或本地擦除可能需要推迟。

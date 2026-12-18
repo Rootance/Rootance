@@ -1156,7 +1156,7 @@ def main():
                                  "--sk-id", tl_sk_path, "--ct", typed_path))
         assert dec["plaintextUtf8"] == "bound"
         pulse = json.loads(run_cli("vetkd", "timelock-encrypt", "--mpk", mpk_pin_path, "--envelope",
-                                   "--unlock-utc", "1893455701", "--public-pulse",
+                                   "--unlock-utc", "1893455701", "--public-pulse", "--legacy-k0",
                                    "--message", "future", "--out", os.path.join(cli_tmp, "pulse.cbor")))
         assert (pulse["unlockUnixSecs"], pulse["alignmentDelaySecs"]) == (1893456000, 299)
         assert pulse["masterKeyId"] == key_id

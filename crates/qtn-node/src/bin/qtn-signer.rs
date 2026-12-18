@@ -1886,7 +1886,8 @@ fn run_autonomous_order_driver(
                         if height >= ord["expires_at_height"].as_u64().unwrap_or(0)
                             || decision.is_some()
                                 && height >= ord["attempt_deadline"].as_u64().unwrap_or(0)
-                            || decision.is_none() && remaining == 0
+                            || decision.is_none()
+                                && ord["remaining_slots"].as_u64().unwrap_or(remaining) == 0
                             || retry.get(&path).is_some_and(|t| *t > Instant::now())
                         {
                             continue;

@@ -953,7 +953,7 @@ pub fn verify_vetkd_invalid_delivery_refund_proof(
     delivered_aggregate: &crate::pq_vetkd::AggregatedEncryptedVetKdShare,
     tsk_cbor: &[u8],
 ) -> Result<(), String> {
-    let (_d, state, _registration, digest) =
+    let (d, state, _registration, digest) =
         derivation_anchor(chain, height, history, derivation_anchor_id)?;
     if input.digest()? != digest {
         return Err("VETKD_REFUND_PROOF_INPUT_MISMATCH".into());
@@ -964,6 +964,18 @@ pub fn verify_vetkd_invalid_delivery_refund_proof(
     }
     let tsk = crate::pq_vetkd::PqTransportSecretKey::from_cbor_bytes(tsk_cbor)?;
     crate::pq_vetkd::verify_transport_keypair(&input.tpk, &tsk)?;
+    let historical;
+    let base_mpk = if base_mpk.master_key_id()? == *d.attempt.order.key_id {
+        base_mpk
+    } else {
+        historical =
+            cbor2::from_slice::<crate::pq_vetkd::PqVetKdMasterPublicKey>(&state.public_key_bytes)
+                .map_err(|e| e.to_string())?;
+        if historical.master_key_id()? != *d.attempt.order.key_id {
+            return Err("VETKD_REFUND_MASTER_MISMATCH".into());
+        }
+        &historical
+    };
     let master = base_mpk.for_epoch(state)?;
     if crate::pq_vetkd::client_recover_and_verify_identity_key(
         &master,

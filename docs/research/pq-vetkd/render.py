@@ -32,7 +32,7 @@ INK, TEAL, NOTE = "#162739", "#00645F", "#4E6070"
 RULE, FILL = "#CAD8DC", "#F0F6F5"
 c = canvas.Canvas(str(DEST), pagesize=A4, pageCompression=1, invariant=1)
 c.setTitle("多主密钥门限身份加密的正确性与资源隔离")
-c.setAuthor("QuantumTrust Network")
+c.setAuthor("QuantumTrust Network, OpenAI Codex (工程实现与实验复核)")
 c.setSubject("PQ-vetKD 条件正确性、配对量化实验与崩溃恢复")
 
 
@@ -73,7 +73,7 @@ def para(raw, width=LINE, size=11, leading=18.5, face="Song", color=INK, shift=0
 def table(rows, idx):
     global y
     sizes = {2: [.28,.49,.23], 3: [.36,.32,.32], 5:[.18,.22,.30,.30],
-             7:[.43,.19,.19,.19],9:[.26,.13,.31,.30],10:[.26,.37,.37]}[idx]
+             7:[.43,.19,.19,.19],9:[.26,.13,.31,.30],10:[.40,.30,.30],11:[.26,.37,.37]}[idx]
     numeric = [cell.endswith(":") for cell in rows[1]]
     top = y - 2
     dy = 24 if idx in (5, 7) else 23

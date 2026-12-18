@@ -350,19 +350,19 @@ curl -s http://127.0.0.1:18880/pki/root-crl.pem -o root-crl.pem
 
 多机验证者可按轨道配置 [检查点信任文件](merkle-tree-certificates.zh-CN.md)（`--mtc-trust`）。`mtc-verify` 优先发现 HTTPS 地址。内置客户端不提供 TLS，可使用离线证据，或显式指定受控环境中的 HTTP 地址。信标和 TSA 的 CBOR 验证默认拒绝未固定的信任锚（`SIMPLEX_PROOF_UNPINNED`）。`--allow-unpinned` 仅用于诊断。
 
-### 5.3 Module-MP12 真正离线 `PQ-vetKD` 门限身份加解密（FO IND-CCA2）
+### 5.3 Module-MP12 门限身份加解密
 
-发送方直接针对静态主公钥 `MPK = (rho_A, B = G - A_0 R mod Q)`（`k = 6, m_0 = 12, b = 64, ell = 5, m_1 = 30, sk = 42`，$Q = 2^{30} - 2^{18} + 1$，具备 `134.4-bit` 量子 / `148.0-bit` 经典 Core-SVP 强度）与目标授权域（`AccountPrivate`、`VerifiedDomain`、`TimeLock`）在本地 **100% 纯离线加密**（`ValidatedMpk` 耗时约 `30 µs`，**0 STARK 证明、0 Gas、0 RPC 调用**）。接收方仅需提取 **1 次**可复用身份私钥 `sk_id`（各副本采用私有分布式 `SampleG` 扰动与稠密三元 `Z_Q[Y]/(Y^2048 + 1)` Ring-LWE 传输盲化，乐观正常路径 `0` STARK、`112 × 4,096` `VetKdExtractShareAir` 仅争议裁决按需触发，客户端本地执行 `[A_0 | B] sk_id ≡ u_id (mod Q)` 与范数界代数自检），即可在本地无限次离线解密历史与未来密文（约 `34 µs`，**0 网络交互**）：
+发送方使用已认证的主公钥及目标作用域离线加密。接收方申请提取，使用本地传输私钥恢复身份密钥，核对代数等式和范数后即可离线解密。提取前后的本地运算和在线等待分别计时。[性能实验](research/pq-vetkd/README.md)
 
 ```bash
-# 1. 纯离线加密（约 30 µs，0 STARK，0 Gas；支持 --scope-account / --scope-domain / --scope-timelock）
+# 1. 纯离线加密（52.75 µs，0 STARK，0 Gas；支持 --scope-account / --scope-domain / --scope-timelock）
 ./target/release/qtn-cli vetkd encrypt \
   --key ./alice.json \
   --suffix "vault-2026" \
   --message "top-secret-api-token" \
   --out ./vault.ct.json
 
-# 2a. 一次提取可复用身份私钥（0600 权限原子落盘），随后本地 0-RPC 无限次离线解密（约 34 µs）：
+# 2a. 一次提取可复用身份私钥（0600 权限原子落盘），随后本地 0-RPC 无限次离线解密（60.25 µs）：
 ./target/release/qtn-cli vetkd extract-key \
   --key ./alice.json \
   --suffix "vault-2026" \
@@ -397,7 +397,7 @@ sleep 3
 ./target/release/qtn-cli verify timestamp-token --token ./tsa_token.json --file ./vault.ct.json
 ```
 
-> 紧凑传输体积与耗时参考：单条 Module-MP12 FO-IBE 离线密文约 `40.7 KB`（`m_0 + m_1 = 42` 个 30-bit 打包多项式 `42 × 960 B = 40,320 B` 加 FO-AEAD 帧头，**0 客户端 STARK 开销**；含每次冷展开 `mpk.validate()` 的完整 `encrypt + decrypt` 实测均值约 `263 µs`，预展开 `A_0` 缓存下约 `30 µs` / `34 µs`），且 `MPK = (rho_A, B)` 在 `t-of-n -> t'-of-n'` 跨届重分享后逐比特保持不变。
+> 使用精确的 30 位编码时，紧凑密文比明文多 40,592 字节。委员会换届重分享保留原主公钥。签名者使用新届材料交付身份密钥。
 
 ### 5.4 轻客户端账户证明
 
@@ -517,3 +517,7 @@ sleep 3
 ### 核验门限订单状态
 
 用 `qtn-cli threshold status --call-id 1 --url URL --chain-id CHAIN --validator-keys keys.json` 核验指定高度的包含证明。固定本地信任的验证者公钥十六进制 JSON 数组，并在 CLI 同目录安装相同版本的 `qtn-validator`。省略密钥列表时输出标明未核验。历史证明不能证明状态仍是最新。部署验证者通过 `QTN_VALIDATOR_SEED` 传入种子。`--key-seed` 只供 `--dev` 使用。
+
+## 使用注册主钥提取 PQ-vetKD 密钥
+
+使用加密时的原始认证主公钥。对私密作用域，妥善保存 `vetkd keygen-tpk` 生成的传输私钥，只提交对应公钥。Simplex 网关接受 `vetkd request-key` 签署的交易。公共 UTC 时间锁使用 `--scope-timelock-utc` 和 `--public-tpk`。交付后，`timelock-decrypt` 按信封中的主钥和 UTC 秒获取公开密钥。[完整命令与证明校验](pq-vetkd.zh-CN.md)

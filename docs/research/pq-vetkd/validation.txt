@@ -137,3 +137,58 @@ UTC cases cover old JSON and CBOR, canonical envelopes, a local identity key,
 a recorded key_id query against a local archive fixture, and refusals before
 archive access for a bad pin, wrong chain, wrong second, absent MPK, disabled
 suite and explicit envelope requirement on a legacy file.
+
+Direct review-parent comparison and thirteen regression items
+2026-12-18 | Apple M1 Pro, 16 GiB | rustc 1.99.1 | aarch64-apple-darwin
+Control 133642064b5f2eee2d3bc6d98615d30233892fd1. The control archive received only the test measurement fixtures.
+Builds serialized with two Cargo jobs. Measurement executables ran sequentially with two Rayon threads.
+Exact coefficient encoding reproduced all 24 seeded rounding rows on both revisions.
+15 batch means per CPU or sweep condition. Four independent 9-of-13 extraction processes, both RTTs in each, balanced in order.
+Offline, warm validated key, 64-byte plaintext, median microseconds
+  control: encrypt 49.86, decrypt 57.77
+  repairs: encrypt 52.75, decrypt 60.25
+Unchanged observed prefix with 20,000 unrelated live bindings, median microseconds: 2289.699 to 0.042
+Five masters x 65 slots, single import per revision: 0.556 to 0.499 s, process peak RSS 204.84 to 161.39 MiB
+Actual maximum serialized chunk on both revisions: 5,168,488 bytes; total: 26,246,230 bytes
+Three-master handover, one challengeable delivery, one observation: 3.115 s, 462,155 proof bytes
+Prepared online extraction, median through recovery: 194.0 ms at 2 ms RTT, 458.4 ms at 10 ms RTT
+One 3-of-5 single-slot refill after reloading the vault: 53.92967575 s recomputed, 1.748168 s cached.
+Parameter checker: honest beacon coefficient bound 1,540,085 < 2,095,104. No MSIS uniqueness test.
+
+SHA-256, current measurement material
+5b6bd33b5825c559149ab9828d08c1234e8fa9b45e475e994f6ed7441c618410  docs/research/pq-vetkd/after.csv
+69c015c7b61192262eeecbf596ba3390de5a78ca7d9fceb17489ea3b773016f5  docs/research/pq-vetkd/before.csv
+26b6cd49af1be47b27ffeb4531d73b2c8ea21fba39238fcc0d4c2518ae7976bf  docs/research/pq-vetkd/current-id.csv
+9e4840864335e2b5e3d2c4ecab397b6a283f4723dcc6d274e4aa6eac83d2b405  docs/research/pq-vetkd/current-sweep.csv
+62f69a0a58451a9efc1044fb0c64bbc3688a01190ce0ad4fe0f321459a35de86  docs/research/pq-vetkd/current-vault.csv
+59186e089e9c394349cd40fcd19cd64c9315a1c04793ec7a16f13b901357ac6c  docs/research/pq-vetkd/current.csv
+618e2e1ae4c5fec69b8e793e2e49d654cfb140e2adf0ad26296b739b739223aa  docs/research/pq-vetkd/handover.csv
+059de4f115cf5652f48ea7e72a5119148b4360f24c9f855cf6aa424999732a5a  docs/research/pq-vetkd/order.csv
+b4ea85c2c72aaa6b40bdccacd5b5c41598f301dcd1d650bf2095fe66b900d60f  docs/research/pq-vetkd/review-base-id.csv
+7f79e7924ed928f7755b82a04093271efc6aab44536a3c2b72f38fe9c6746f4b  docs/research/pq-vetkd/review-base-sweep.csv
+b2d7e38ee47a1ac20713b53ddd1e7ed3393ccee9198e07c4912da3967846e8cc  docs/research/pq-vetkd/review-base-vault.csv
+3d966aa2354132302a33ea5a7c544ce2e303094a2d3b08438eaadbda792484e8  docs/research/pq-vetkd/review-base.csv
+bc69dd27e8621e04dd3d7ed2799d6904964afb8fc949dce27dc2874e04a73133  docs/research/pq-vetkd/rounding.csv
+838c7bbdb82820f2d0662f80d25854d802a5be66f448ed91fde7b53faf1444e5  docs/research/pq-vetkd/analyze.py
+77ac3c72574d65092a1320b963e1513904ece069844fdd06bb4d7c3981b9434d  docs/research/pq-vetkd/benchmark.py
+a0ab0e73330bb1a8e47fadb791b4857ba2fdc0c85619ec21ac77a69d638b3a86  crates/qtn-core/src/pq_vetkd/measurements.rs
+80c61c1cc66f3f1e5520553952a4bbfcdac68282f9f0e3836c74c244a9936228  crates/qtn-core/src/mp12_mpc.rs
+f19be15eb565e7289c83ddd3bc838e6bfbccd683a0cf38240b878b9e24e61cda  crates/qtn-node/src/signer_vetkd_masters.rs
+a9f60c1b99861b89cd81dc5003943357e59deb7c41ae42ba920faae06537b3da  docs/research/pq-vetkd/paper.zh-CN.md
+ee4a6cfbe90e3e7e2fe3db7262b6611e2708a0c65a289843be09749ac1ec0a67  docs/research/pq-vetkd/render.py
+9354e7cec7fd63a5c1f5b7dc563abbd0da4093be4ae77bf8d5c2a7bc4a9e2e91  docs/research/pq-vetkd/paper.zh-CN.pdf
+
+Regression acceptance for the repairs
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run -p qtn-core -p qtn-node -p qtn-cli -p qtn-mpc --lib --bin qtn-cli --bin qtn-signer --test bft_clock_and_beacon --test-threads=1 --no-fail-fast --success-output=final -E 'binary(qtn-cli) | test(/registered_master_signed|multi_master|ephemeral|key_scoped_timelock|beacon_pke::tests|threshold::budget|pq_vetkd::envelope|pq_vetkd::lifecycle|vetkd_directory|scoped_extraction|fold_basis_matches|active_checks_reject|prepared_three_of_five|pinned_plan_three_of_five|cached_epoch_factor_refills|scoped_vault|signer_vault::|signer_beacon::|beacon::tests|beacon_op|stateless_gateway_proxies|fresh_reports_require|pruned_beacon_seeds_replay|permanent_timelock_replays|test_block_replay_reproduces_every_state_root|test_wave4_vetkd_identity_scopes_and_block_replay|simplex_threshold_authorization_is_persistent|offline_ibe_10k|nine_of_thirteen_vetkd_contributions/)'
+73 distinct tests across six binaries. The combined run passed 72. Its CLI malformed-receipt fixture was rejected by the producer before it reached the decoder. After supplying malformed CBOR directly, the complete CLI suite passed 7/7, including that test. Six CLI passes overlap with the combined run.
+cargo check --locked --workspace --all-targets completed without warnings.
+qtn-cli::bin/qtn-cli: 7 distinct passes
+qtn-core: 25 distinct passes
+qtn-core::bft_clock_and_beacon: 8 distinct passes
+qtn-mpc: 2 distinct passes
+qtn-node: 29 distinct passes
+qtn-node::bin/qtn-signer: 2 distinct passes
+
+Loopback end-to-end verification on fresh ci-profile qtn-core and qtn-cli binaries passed all 16 stages. The final stage restarted the service at height 67 and checked persisted state. CLI scenarios exercised local IBE key recovery, scoped archive query binding, explicit K0 pulse rounding and pinned proof validation. Live local network services and deterministic signed Simplex K1 execution are distinct test environments.
+Commands: cargo build --locked --profile ci -p qtn-core -p qtn-cli --bins, then QTN_PROFILE=ci RAYON_NUM_THREADS=1 TOKIO_WORKER_THREADS=2 python3 -B scripts/e2e_acme_client.py
+PDF: 11 A4 pages, all pages rasterized and inspected. The committed PDF and the locally rendered output have identical SHA-256 digests.

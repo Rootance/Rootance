@@ -268,8 +268,8 @@ def qtn_mlwe_instances() -> list[MlweInstance]:
 
 
 def verify_beacon_ephemeral_pke_bounds() -> bool:
-    """Exact deterministic zero-failure & MSIS uniqueness audit for BeaconPke (Phase 4 Scheme A)."""
-    print("\n=== 2b. StrongBeacon Ephemeral RLWE-PKE Zero-Failure & MSIS Audit ===")
+    """Honest-decoding arithmetic and a conditional bound on a difference of valid openings."""
+    print("\n=== 2b. StrongBeacon Ephemeral RLWE-PKE Honest Decoding and Relation Norm ===")
     k = MLDSA_K
     n = k * MLDSA_N
     max_dealers = 31
@@ -280,19 +280,18 @@ def verify_beacon_ephemeral_pke_bounds() -> bool:
     det_max_err = n * (2 * max_norm * max_r) + max_r + max_round_v
     q_quarter = Q_MLDSA // 4  # 2,095,104
     det_zero_fail = det_max_err < q_quarter
-    # MSIS uniqueness bound for A(s - s') + (e - e') == 0 (mod Q_MLDSA) with ||s||_inf, ||e||_inf <= 124
+    # Conditional norm bound for A(s - s') + (e - e') == 0 (mod Q_MLDSA) with ||s||_inf, ||e||_inf <= 124
     sis_l2_bound = math.sqrt(2 * n) * (2 * max_norm)
-    sis_ok = sis_l2_bound < Q_MLDSA / 500.0
     print(
         f"  Deterministic error: {det_max_err:,} < Q/4 = {q_quarter:,} "
-        f"(ratio={det_max_err / q_quarter:.4f}, 0.000% false-slash guarantee) "
+        f"(ratio={det_max_err / q_quarter:.4f}, valid bounded keys and honest ciphertext) "
         f"[{'PASS' if det_zero_fail else 'FAIL'}]"
     )
     print(
-        f"  MSIS uniqueness:     ||v||_2 <= {sis_l2_bound:.1f} << Q_MLDSA={Q_MLDSA:,} "
-        f"[{'PASS' if sis_ok else 'FAIL'}]"
+        f"  Two distinct bounded openings would give ||v||_2 <= {sis_l2_bound:.1f}. "
+        "Computational binding and subset independence require a separate proof."
     )
-    return det_zero_fail and sis_ok
+    return det_zero_fail
 
 
 def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:

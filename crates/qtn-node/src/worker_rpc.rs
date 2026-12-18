@@ -52,9 +52,8 @@ pub use pool::LOW_WATER as VETKD_LOW_WATER;
 pub(crate) mod sample_g;
 
 pub const MAX_BUNDLE: usize = 16 * 1024 * 1024;
-/// Maximum single worker RPC frame (`18 MiB`, comfortably accommodating up to
-/// `MAX_VETKD_THRESHOLD = 21` `~706 KB` Module-MP12 `Contribution`s; callers may also stream one
-/// contribution per frame via [`Job::WitnessBegin`]/[`Job::WitnessPart`]/[`Job::WitnessFinish`], `V12`).
+/// Maximum single worker RPC frame. Stream larger quorums one contribution per frame with
+/// [`Job::WitnessBegin`], [`Job::WitnessPart`] and [`Job::WitnessFinish`].
 pub const MAX_JOB: usize = 18 * 1024 * 1024;
 type Proofs = BTreeMap<Hash, QtnVerifiableStateProof>;
 
@@ -122,6 +121,14 @@ pub enum Job {
         decision: Id,
         #[cbor(key = 21)]
         #[serde(default)]
+        delta_z_packed: ByteBuf,
+    },
+    ProveRetainedDelivery {
+        #[cbor(key = 49)]
+        delivery_anchor: Id,
+        #[cbor(key = 50)]
+        share_input: qtn_core::pq_vetkd::protocol::ShareInput,
+        #[cbor(key = 21)]
         delta_z_packed: ByteBuf,
     },
     ProveDisputedDerivation {
@@ -255,6 +262,8 @@ pub enum Job {
         batch_id: u64,
         #[cbor(key = 46)]
         round: u64,
+        #[cbor(key = 48)]
+        frozen_root: Id,
     },
 }
 
@@ -346,7 +355,7 @@ struct Session {
     winner: Option<(u64, CheckedWinner<Mesh>)>,
     staged_witness: Option<(u64, Id, u32, Id, Vec<Contribution>)>,
     /// Concurrent Oblivious `SampleG` sessions keyed by `(call_id, decision)` (`V10`, cap `4`).
-    vetkd_sample_g: BTreeMap<(u64, Id), (std::time::Instant, u64, InteractiveObliviousSampleG)>,
+    vetkd_sample_g: BTreeMap<(u64, Id), (std::time::Instant, u64, Id, InteractiveObliviousSampleG)>,
     // One-shot reuse only for the very same call and pinned certified head.
     vetkd_witness: Option<(u64, Id, VerifiedOrder)>,
     /// Completed `SampleG` `(delta_z_digest, final_transcript_digest)` bindings ready for `Job::Derive`.
@@ -373,7 +382,7 @@ impl Session {
     }
     fn reap<E: Context>(&mut self, v: &IsolatedSignerVault<E>) {
         self.vetkd_sample_g
-            .retain(|_, (last, _, _)| last.elapsed() < Duration::from_secs(90));
+            .retain(|_, (last, _, _, _)| last.elapsed() < Duration::from_secs(90));
         self.prep.retain(|(b, _), _| !v.closed(*b));
         if self.deferred.as_ref().is_some_and(|x| v.closed(x.0)) {
             self.deferred = None;
@@ -597,7 +606,7 @@ pub fn witness_session_digest(
 }
 
 /// Streams a `Contribution` slice to a worker over `WitnessBegin -> WitnessPart* -> WitnessFinish`
-/// so every individual CBOR wire frame stays `< 1 MiB` regardless of committee threshold (`V12`).
+/// so the size of an individual CBOR frame is independent of committee threshold.
 pub fn stream_witness_to_worker(
     reader: &mut impl Read,
     writer: &mut impl Write,
@@ -1374,7 +1383,11 @@ impl WorkerNetwork {
                             let proofs = bundle.proofs.into_iter().map(|(k, p)| (*k, p)).collect();
                             head.check_bundle(v.data.key_slot, id, &proofs)?;
                             if let Some(key) = history {
-                                head.historical_batch(&proofs, key)?;
+                                if v.data.key_slot == Slot::VetKd {
+                                    head.historical_delivery(&proofs, key, v.data.node_id)?;
+                                } else {
+                                    head.historical_batch(&proofs, key)?;
+                                }
                             }
                             Ok((head, proofs))
                         })();
@@ -1608,9 +1621,23 @@ impl WorkerNetwork {
             let DecodedStateEntry::PendingSyscall(call) = read(syscall_state_key(id))? else {
                 return Err("missing order".into());
             };
-            call.validate_pending(chain, usage, &self.genesis.ica_transcript.pk_bytes)?;
             Some(call)
         };
+        let registered = call
+            .as_ref()
+            .map(|c| head.registered_master(&proofs, c, usage))
+            .transpose()?
+            .flatten();
+        let projected = registered.as_ref().map(|r| r.order_accounting(usage));
+        let usage = projected.as_ref().unwrap_or(usage);
+        let master = registered.as_ref().map_or(master.as_ref(), |r| &r.mpk);
+        let current = match &registered {
+            Some(r) => r.order_committee(&current)?,
+            None => current,
+        };
+        if let Some(c) = &call {
+            c.validate_pending(chain, usage, &self.genesis.ica_transcript.pk_bytes)?;
+        }
         let test = match job {
             Job::ApproveTest { grant } => Some(&grant.target),
             _ => call
@@ -1734,6 +1761,9 @@ impl WorkerNetwork {
         let usage = &g.threshold_accounting;
         let (h, d) = head.checkpoint();
         usage.validate(self.genesis.vetkd_mpk.master_key_id()?)?;
+        let registered = head.registered_master(&proofs, &call, usage)?;
+        let projected = registered.as_ref().map(|r| r.order_accounting(usage));
+        let usage = projected.as_ref().unwrap_or(usage);
         call.validate_pending(
             &self.genesis.chain_id,
             usage,
@@ -1763,6 +1793,10 @@ impl WorkerNetwork {
         }
         let DecodedStateEntry::CommitteeEpoch(state) = read(comm_state_key(slot))? else {
             return Err("missing committee".into());
+        };
+        let state = match &registered {
+            Some(r) => r.order_committee(&state)?,
+            None => state,
         };
         let target = if let Some(t) = &e.self_test {
             candidate(&state, t.rotation, h)?
@@ -1825,7 +1859,8 @@ impl WorkerNetwork {
                 incoming,
             } => {
                 let key = (call_id, decision);
-                let Some((last, deadline, st)) = live.vetkd_sample_g.get_mut(&key) else {
+                let Some((last, deadline, mpk_digest, st)) = live.vetkd_sample_g.get_mut(&key)
+                else {
                     return Err("no active VetKdSampleGBegin session for order".into());
                 };
                 if v.data.epoch != st.epoch
@@ -1843,7 +1878,7 @@ impl WorkerNetwork {
                 return match st.step(incoming) {
                     Ok(ObliviousSampleGStepOut::NextRound(msg)) => Ok(Reply::VetKdSampleGRound {
                         node,
-                        mpk_digest: Id::new(*self.genesis.vetkd_mpk.mpk_digest),
+                        mpk_digest: *mpk_digest,
                         epoch: v.data.epoch,
                         session_id,
                         slot_id,
@@ -1936,7 +1971,10 @@ impl WorkerNetwork {
                         if !g.threshold_accounting.signed_genesis || g.height != height {
                             return Err("invalid sweep checkpoint".into());
                         }
-                        let scope = if previous.is_none() || v.data.offline.is_none() {
+                        let scoped_sweep = v.imported_mode() && previous.is_some();
+                        let scope = if scoped_sweep {
+                            binding
+                        } else if previous.is_none() || v.data.offline.is_none() {
                             let slot = v.data.key_slot;
                             let DecodedStateEntry::CommitteeEpoch(state) =
                                 head.lookup(&proofs, comm_state_key(slot))?
@@ -1967,8 +2005,15 @@ impl WorkerNetwork {
                             binding
                         };
                         head.still_fresh()?;
-                        v.checkpoint_accounting(height, digest, &g.threshold_accounting, scope)
-                            .await?;
+                        if scoped_sweep
+                            && !v
+                                .has_imported_master(&g.threshold_accounting.master.master_key_id)?
+                        {
+                            v.checkpoint(height, digest, 0, scope).await?;
+                        } else {
+                            v.checkpoint_accounting(height, digest, &g.threshold_accounting, scope)
+                                .await?;
+                        }
                         if let Some(local) = &v.data.offline {
                             let issuer = (v.data.key_slot.tag_byte(), local.key_id, v.data.epoch);
                             if let Some(ranges) = g.threshold_accounting.spent_bundles.get(&issuer)
@@ -2028,7 +2073,12 @@ impl WorkerNetwork {
             Some(auth) => auth,
             None => self.authorize_vetkd(v, call_id, decision, action)?,
         };
-        let master = self.genesis.vetkd_mpk.for_epoch(&auth.state)?;
+        let base_mpk = auth
+            .registered_mpk
+            .as_ref()
+            .unwrap_or(&self.genesis.vetkd_mpk)
+            .clone();
+        let master = base_mpk.for_epoch(&auth.state)?;
         match job {
             Job::RunVetKdSampleG { prepared, .. } => {
                 if live.vetkd_sample_g.len() >= MAX_CONCURRENT_SAMPLE_G_SESSIONS {
@@ -2049,7 +2099,11 @@ impl WorkerNetwork {
                 let (delta, binding) = sample_g::run(&mut mesh, session, state, msg)?;
                 let action = action_digest("DeriveAndWitness", node, &decision)?;
                 let fresh = self.authorize_vetkd(v, call_id, decision, action)?;
-                let fresh_master = self.genesis.vetkd_mpk.for_epoch(&fresh.state)?;
+                let fresh_master = fresh
+                    .registered_mpk
+                    .as_ref()
+                    .unwrap_or(&self.genesis.vetkd_mpk)
+                    .for_epoch(&fresh.state)?;
                 let contribution = v
                     .derive_once(&fresh, &fresh_master, &delta, Some(binding))
                     .await?;
@@ -2074,12 +2128,19 @@ impl WorkerNetwork {
                     .attempt_deadline
                     .min(e.context.expires_at_height)
                     .min(e.valid_through);
-                live.vetkd_sample_g
-                    .insert(key, (std::time::Instant::now(), deadline, state));
+                live.vetkd_sample_g.insert(
+                    key,
+                    (
+                        std::time::Instant::now(),
+                        deadline,
+                        master.mpk_digest,
+                        state,
+                    ),
+                );
                 live.vetkd_ready_slots.remove(&key);
                 Ok(Reply::VetKdSampleGRound {
                     node,
-                    mpk_digest: Id::new(*self.genesis.vetkd_mpk.mpk_digest),
+                    mpk_digest: master.mpk_digest,
                     epoch: v.data.epoch,
                     session_id,
                     slot_id,
@@ -2120,6 +2181,26 @@ impl WorkerNetwork {
         }
     }
 
+    fn confirm_beacon_batch<E: Context>(
+        &self,
+        v: &IsolatedSignerVault<E>,
+        expected: Option<u64>,
+    ) -> Result<(), String> {
+        let action = action_digest(
+            "ConfirmBeaconBatch",
+            v.data.node_id,
+            &hash("ActiveBeaconBatch", &expected)?,
+        )?;
+        let (head, proofs) = self.fresh(v, 0, action)?;
+        let DecodedStateEntry::Global(g) = head.lookup(&proofs, global_state_key())? else {
+            return Err("missing authenticated beacon head".into());
+        };
+        if g.height != head.checkpoint().0 || g.active_beacon_batch_id != expected {
+            return Err("beacon batch is not current at finalized head".into());
+        }
+        head.still_fresh()
+    }
+
     async fn dispatch<E: Context>(
         &self,
         v: &mut IsolatedSignerVault<E>,
@@ -2130,6 +2211,44 @@ impl WorkerNetwork {
     ) -> Result<Reply, String> {
         let chain_id = self.genesis.chain_id.clone();
         match job {
+            Job::ProveRetainedDelivery {
+                delivery_anchor,
+                share_input,
+                delta_z_packed,
+            } => {
+                if v.data.key_slot != Slot::VetKd {
+                    return Err("expected vetKD holder".into());
+                }
+                let action =
+                    action_digest("ProveRetainedDelivery", v.data.node_id, &delivery_anchor)?;
+                let (head, proofs) =
+                    self.fresh_with_history(v, 0, action, Some(delivery_anchor))?;
+                let (d, state, input, output) =
+                    head.historical_delivery(&proofs, delivery_anchor, v.data.node_id)?;
+                if share_input.digest()? != input {
+                    return Err("wrong historical delivery input".into());
+                }
+                let mpk: qtn_core::pq_vetkd::PqVetKdMasterPublicKey =
+                    cbor2::from_slice(&state.public_key_bytes).map_err(|e| e.to_string())?;
+                let proof = v
+                    .prove_disputed_derivation_post_delivery(
+                        &d,
+                        &share_input,
+                        mpk.for_epoch(&state)?.as_ref(),
+                        &state.pair_versions,
+                        &delta_z_packed,
+                    )
+                    .await?;
+                if proof.claim()?.output_digest != output {
+                    return Err("wrong historical delivery output".into());
+                }
+                let (head, proofs) =
+                    self.fresh_with_history(v, 0, action, Some(delivery_anchor))?;
+                head.historical_delivery(&proofs, delivery_anchor, v.data.node_id)?;
+                return Ok(Reply::Share {
+                    contribution: proof,
+                });
+            }
             Job::BeaconIdentity => {
                 let (auth_pk, kem_ek) = crate::signer_beacon::identity(&v.data)?;
                 return Ok(Reply::BeaconIdentity { auth_pk, kem_ek });
@@ -2149,6 +2268,7 @@ impl WorkerNetwork {
                 active_batch_id,
             } => {
                 let dir = self.beacon_member(v)?;
+                self.confirm_beacon_batch(v, active_batch_id)?;
                 let root = crate::signer_beacon::accept(
                     &chain_id,
                     &v.data,
@@ -2179,9 +2299,41 @@ impl WorkerNetwork {
                     batch_signature: signature,
                 });
             }
-            Job::BeaconReveal { batch_id, round } => {
+            Job::BeaconReveal {
+                batch_id,
+                round,
+                frozen_root,
+            } => {
                 let dir = self.beacon_member(v)?;
-                let share = crate::signer_beacon::reveal(&chain_id, &v.data, dir, batch_id, round)?;
+                let request = hash("BeaconReveal", &(batch_id, round, frozen_root))?;
+                let action = action_digest("BeaconReveal", v.data.node_id, &request)?;
+                let (head, proofs) = self.fresh(v, 0, action)?;
+                let DecodedStateEntry::Global(g) = head.lookup(&proofs, global_state_key())? else {
+                    return Err("missing beacon freeze proof".into());
+                };
+                g.require_frozen_beacon(head.checkpoint().0, batch_id, round, frozen_root)?;
+                let key = qtn_core::state_delta::beacon_batch_state_key(batch_id);
+                let DecodedStateEntry::BeaconEntry(
+                    qtn_core::state_delta::BeaconNamespaceEntry::EphemeralBatch { batch },
+                ) = head.lookup(&proofs, key)?
+                else {
+                    return Err("missing beacon batch proof".into());
+                };
+                if batch.manifest.epoch != v.data.epoch
+                    || batch.manifest.batch_id != batch_id
+                    || !batch.manifest.contains_round(round)
+                {
+                    return Err("wrong finalized beacon batch".into());
+                }
+                let root = batch
+                    .manifest
+                    .member_share_roots
+                    .get(&v.data.node_id)
+                    .ok_or("holder absent from finalized beacon batch")?;
+                head.still_fresh()?;
+                let share =
+                    crate::signer_beacon::reveal(&chain_id, &v.data, dir, batch_id, round, root)?;
+                head.still_fresh()?;
                 return Ok(Reply::BeaconRevealed { share });
             }
             Job::Refill { capacity, finish } => {
@@ -3023,8 +3175,8 @@ mod tests {
                 ByteArray::new([0x02; 32]),
                 ByteArray::new([0x03; 32]),
             ],
-            // Real 112x4096 VetKdExtractShareAir STARK proof is ~260-264 KB:
-            proof: ByteBuf::from(vec![node as u8; 264_000]),
+            // Exercise the full protocol allowance for a dispute proof.
+            proof: ByteBuf::from(vec![node as u8; qtn_core::pq_vetkd::MAX_VETKD_STARK_PROOF_BYTES]),
             signature: ByteBuf::from(vec![0x5A; 3_400]),
             anchor_opening: VetKdAnchorSlotOpeningV3 {
                 yr_packed: ByteBuf::from(vec![0x33; 172_800]),
@@ -3047,8 +3199,7 @@ mod tests {
         let shares: Vec<Contribution> = (1..=9).map(realistic_full_size_contribution).collect();
         let decision = Id::new([0xAB; 32]);
 
-        // 1. Single-frame `Job::Witness` with 9 full-size (~707 KB each, > 6.35 MB total)
-        //    Module-MP12 contributions succeeds cleanly through `write_frame` -> `read_frame` (`V12`).
+        // A quorum of nine proof-bearing contributions fits a single worker job.
         let full_job = Job::Witness {
             call_id: 7,
             decision,
@@ -3056,7 +3207,7 @@ mod tests {
         };
         let mut wire = Vec::new();
         write_frame(&mut wire, &full_job).expect("9-share Job::Witness must fit MAX_JOB");
-        assert!(wire.len() > 6 * 1024 * 1024);
+        assert!(wire.len() > 9 * qtn_core::pq_vetkd::MAX_VETKD_STARK_PROOF_BYTES);
         let mut cursor = std::io::Cursor::new(wire);
         let raw = read_frame(&mut cursor).unwrap().unwrap();
         let decoded: Job = decode(&raw, MAX_JOB).unwrap();
@@ -3072,7 +3223,7 @@ mod tests {
             _ => panic!("expected Job::Witness"),
         }
 
-        // 2. Chunked per-contribution `stream_witness_to_worker` keeps EVERY individual frame < 800 KiB
+        // Streaming bounds each frame to one proof and its public inputs
         //    and binds exact count, order, and `session_digest` (`V12`).
         let expected_digest = witness_session_digest(7, decision, &shares).unwrap();
         let mut swapped = shares.clone();
@@ -3091,8 +3242,8 @@ mod tests {
             loop {
                 let frame = read_frame(&mut worker_sock).unwrap().unwrap();
                 assert!(
-                    frame.len() < 800 * 1024,
-                    "chunked witness frame must stay < 800 KiB, got {} B",
+                    frame.len() < qtn_core::pq_vetkd::MAX_VETKD_STARK_PROOF_BYTES + 512 * 1024,
+                    "frame exceeds the proof plus public input allowance: {} B",
                     frame.len()
                 );
                 let job: Job = decode(&frame, MAX_JOB).unwrap();

@@ -326,7 +326,7 @@ sequenceDiagram
 | `QTN-ACCT-V6\|` | `AccountState::canonical_hash()` |
 | `QTN-STATE-V8\|<NS>\|` | Unified 17-namespace `QtnStateDb` hashed state keys ([RFC-002](storage-architecture-rfc.md)) |
 | `QTN-RANDAO-SEED-V1\|` / `QTN-RANDAO-SECRET-V1\|` / `QTN-RANDAO-COMMIT-V1\|` | Validator stateless-seed `RANDAO` derivation & commitment verification |
-| `QTN-FAST-BEACON-V1\|` / `QTN-STRONG-BEACON-V1\|` / `QTN-RANDOM-TAPE-V1\|` | Per-block `FastBeacon`, zero-bias `PQ-vetKD` `StrongBeacon`, and `derive_onchain_randomness` |
+| `QTN-FAST-BEACON-V1\|` / `QTN-STRONG-BEACON-V1\|` / `QTN-RANDOM-TAPE-V1\|` | Per-block `FastBeacon`, round-finalized `StrongBeacon`, and `derive_onchain_randomness` |
 | `QTN-VETKD-PUBLIC-TPK-SEED-V1\|` | Deterministic public `RLWE-2048` transport keypair `derive_public_transport_keypair` |
 | `QTN-STATE-ROOT-V8\|` | Standalone state root binding `(leaf_count, merkle_root)` |
 | `QTN-STATE-LEAF-V8\|` / `QTN-STATE-NODE-V8\|` | Standalone binary Merkle leaf & internal node domain tags (`state_delta.rs`) |

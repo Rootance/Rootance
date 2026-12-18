@@ -23,7 +23,8 @@ mod ceremony;
 pub use ceremony::*;
 #[path = "threshold_budget.rs"]
 mod budget;
-pub use budget::VetKdPolicy;
+pub(crate) use budget::verify_registered_queue;
+pub use budget::{RegisteredHold, VetKdPolicy};
 pub type Id = ByteArray<32>;
 pub const TTL: u64 = 150;
 pub const ATTEMPT_TTL: u64 = 30;
@@ -455,6 +456,9 @@ pub struct PendingSyscallEntry {
     #[cbor(key = 16)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vetkd_base_fee: Option<u64>,
+    #[cbor(key = 17)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registered_hold: Option<RegisteredHold>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -1287,6 +1291,7 @@ impl Call {
             self_test: None,
             beacon_round: None,
             beacon_seed_set_root: None,
+            registered_hold: None,
             vetkd_base_fee: if key_slot == Slot::VetKd {
                 usage.vetkd_base_fee(self.enqueued_height())
             } else {
@@ -1346,6 +1351,7 @@ impl Call {
             self_test: None,
             beacon_round: Some(round),
             beacon_seed_set_root: Some(seed_root_id),
+            registered_hold: None,
             vetkd_base_fee: None,
         };
         Ok(Self::VetKdDerive {
@@ -1399,6 +1405,7 @@ impl Call {
             self_test: None,
             beacon_round: None,
             beacon_seed_set_root: None,
+            registered_hold: None,
             vetkd_base_fee: None,
         };
         Ok(Self::ThresholdX509Sign {

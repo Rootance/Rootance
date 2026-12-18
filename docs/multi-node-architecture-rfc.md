@@ -294,3 +294,7 @@ flowchart LR
 | **Public Testnet Launch Gate** | Complete M1–M4 and pass deterministic + live multi-host Byzantine fault suites | None |
 
 The Simplex threshold protocol binds the rotation ID in signed resharing operations, dealing and accumulation transcripts and delivery AAD. Use fresh partitions. See [rotation and evidence rules](threshold-protocol-21.md).
+
+## Registered-key extraction across hosts
+
+The public gateway routes a CBOR `DeriveVetKdByKey` passkey transaction to the sender's primary and backup validators. A signer proves the finalized order, master record and committee under one root. Operators provision the corresponding member share and pair seeds on the selected holders. A quorum certificate over the target roster and every live master's new anchors activates the next per-master epoch. An unprovisioned holder cannot approve the next physical slot. [Wire contract](api-reference.md)

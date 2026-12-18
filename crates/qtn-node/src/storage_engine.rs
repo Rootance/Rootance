@@ -2462,6 +2462,13 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                     }
                 }
             }
+            if chain.beacon_buffer.values().any(|r| {
+                r.committed_height == h
+                    && chain.active_beacon_batch_covers_base(r.round)
+                    && r.ephemeral_ciphertext.is_none()
+            }) {
+                return Err("missing inline ephemeral seed on restore".into());
+            }
             let Some(w) = &block.detached_witnesses else {
                 // A restart in the middle of cold catch-up continues from the
                 // authenticated settlement. Live settlement rejects a missing seed.
@@ -3698,6 +3705,15 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             .await?
             .ok_or("missing slot")?;
         let mut keys = vec![global_state_key(), comm_state_key(slot)];
+        if slot == ThresholdKeySlot::VetKd && id == 0 && history.is_none() {
+            if let Some((batch, _, _)) = self
+                .get_global_economics()
+                .await?
+                .and_then(|g| g.frozen_beacon)
+            {
+                keys.push(qtn_core::state_delta::beacon_batch_state_key(batch));
+            }
+        }
         let mut accounts: std::collections::BTreeSet<_> = state.members.values().copied().collect();
         if let Some(r) = state.pending_reshare {
             accounts.extend(r.target_members.values().copied());
@@ -3716,15 +3732,34 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             let DecodedStateEntry::ThresholdHistory(r) = decode_state_db_entry(&k, &raw)? else {
                 return Err("not history".into());
             };
-            let EvidenceRecord::Batch {
-                signing, roster, ..
-            } = r.body
-            else {
-                return Err("not a batch".into());
-            };
-            if id != 0 || signing.batch.attempt.order.key_slot != slot {
-                return Err("wrong historical slot".into());
+            if id != 0 {
+                return Err("history requires a terminal proof request".into());
             }
+            let roster = match r.body {
+                EvidenceRecord::Batch {
+                    signing, roster, ..
+                } if signing.batch.attempt.order.key_slot == slot => roster,
+                EvidenceRecord::VetKdDelivery {
+                    derivation_anchor, ..
+                } if slot == ThresholdKeySlot::VetKd => {
+                    let deriv_key = history_state_key(&derivation_anchor);
+                    let raw = self
+                        .get_raw_state(&deriv_key)
+                        .await?
+                        .ok_or("missing derivation anchor")?;
+                    let DecodedStateEntry::ThresholdHistory(d) =
+                        decode_state_db_entry(&deriv_key, &raw)?
+                    else {
+                        return Err("wrong history".into());
+                    };
+                    let EvidenceRecord::Derivation { roster, .. } = d.body else {
+                        return Err("wrong historical delivery".into());
+                    };
+                    keys.push(deriv_key);
+                    roster
+                }
+                _ => return Err("wrong historical slot".into()),
+            };
             keys.extend([k, history_state_key(&roster)]);
         }
         if id != 0 {
@@ -3738,6 +3773,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 return Err("wrong slot".into());
             }
             keys.push(key);
+            if e.registered_hold.is_some() {
+                keys.push(qtn_core::state_delta::vetkd_master_state_key(
+                    &e.context.key_id,
+                ));
+            }
             if let Some(spec) = &e.spec {
                 let k = qtn_core::mtc_plants::cert_smt_key(
                     &spec.issuer_ski,

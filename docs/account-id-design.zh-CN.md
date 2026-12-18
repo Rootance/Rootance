@@ -326,7 +326,7 @@ sequenceDiagram
 | `QTN-ACCT-V6\|` | `AccountState::canonical_hash()` |
 | `QTN-STATE-V8\|<NS>\|` | 统一 17 命名空间 `QtnStateDb` 状态键域分离前缀（[RFC-002](storage-architecture-rfc.zh-CN.md)） |
 | `QTN-RANDAO-SEED-V1\|` / `QTN-RANDAO-SECRET-V1\|` / `QTN-RANDAO-COMMIT-V1\|` | 验证者无状态种子 `RANDAO` 派生与哈希承诺校验 |
-| `QTN-FAST-BEACON-V1\|` / `QTN-STRONG-BEACON-V1\|` / `QTN-RANDOM-TAPE-V1\|` | 逐块 `FastBeacon`、零偏置 `PQ-vetKD` `StrongBeacon` 与 `derive_onchain_randomness` 派生 |
+| `QTN-FAST-BEACON-V1\|` / `QTN-STRONG-BEACON-V1\|` / `QTN-RANDOM-TAPE-V1\|` | 逐块 `FastBeacon`、按轮次终局确认的 `StrongBeacon` 与 `derive_onchain_randomness` 派生 |
 | `QTN-VETKD-PUBLIC-TPK-SEED-V1\|` | 确定性公开 `RLWE-2048` 传输密钥对 `derive_public_transport_keypair` |
 | `QTN-STATE-ROOT-V8\|` | 单机状态根域标签（绑定 `(leaf_count, merkle_root)`） |
 | `QTN-STATE-LEAF-V8\|` / `QTN-STATE-NODE-V8\|` | 单机二叉 Merkle 叶子与内部节点域标签（`state_delta.rs`） |

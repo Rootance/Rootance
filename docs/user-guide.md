@@ -350,19 +350,19 @@ Add `--save-evidence proof.json` to export verification inputs for this certific
 
 Multi-host validators can pin [checkpoint trust files](merkle-tree-certificates.md) per track with `--mtc-trust`. `mtc-verify` prefers discovered HTTPS prefixes. The built-in client lacks TLS, so use offline evidence or explicitly select an HTTP endpoint in a controlled environment. CBOR beacon and TSA verification rejects missing pins by default with `SIMPLEX_PROOF_UNPINNED`. Reserve `--allow-unpinned` for diagnostics.
 
-### 5.3 Module-MP12 True Offline `PQ-vetKD` (FO IND-CCA2)
+### 5.3 Module-MP12 threshold identity encryption
 
-Senders encrypt **100% offline** in `~30 µs` (`ValidatedMpk`, **0 STARK proofs, 0 Gas, 0 RPC calls**) against the static `MPK = (rho_A, B = G - A_0 R mod Q)` (`k = 6, m_0 = 12, b = 64, ell = 5, m_1 = 30, sk = 42` over `Q = 2^30 - 2^18 + 1`, `134.4`-bit quantum / `148.0`-bit classical Core-SVP) under `AccountPrivate`, `VerifiedDomain`, or `TimeLock` scopes. Receivers extract their reusable identity secret key `sk_id` **once** (using private distributed `SampleG` draws and dense-ternary `Z_Q[Y]/(Y^2048 + 1)` Ring-LWE transport blinding with `0` STARKs on the optimistic happy path — `112 × 4,096` `VetKdExtractShareAir` is dispute-only — and algebraically self-verified via `[A_0 | B] sk_id ≡ u_id (mod Q)` and norm bounds), and decrypt unlimited past and future ciphertexts **100% offline** in `~34 µs`:
+Senders encrypt offline with the authenticated master public key and target scope. Receivers request extraction, recover the identity key with their local transport secret, and check its algebraic relation and norm bounds before offline decryption. The study measures local computation separately from online extraction. [Performance study](research/pq-vetkd/README.md)
 
 ```bash
-# 1. Pure offline encryption (~30 µs, 0 STARK, 0 Gas; supports --scope-account / --scope-domain / --scope-timelock)
+# 1. Pure offline encryption (52.75 µs, 0 STARK, 0 Gas; supports --scope-account / --scope-domain / --scope-timelock)
 ./target/release/qtn-cli vetkd encrypt \
   --key ./alice.json \
   --suffix "vault-2026" \
   --message "top-secret-api-token" \
   --out ./vault.ct.json
 
-# 2a. Extract reusable identity secret key ONCE (saved with 0600 permissions), then decrypt unlimited ciphertexts offline (~34 µs, 0 RPC):
+# 2a. Extract reusable identity secret key ONCE (saved with 0600 permissions), then decrypt unlimited ciphertexts offline (60.25 µs, 0 RPC):
 ./target/release/qtn-cli vetkd extract-key \
   --key ./alice.json \
   --suffix "vault-2026" \
@@ -397,7 +397,7 @@ sleep 3
 ./target/release/qtn-cli verify timestamp-token --token ./tsa_token.json --file ./vault.ct.json
 ```
 
-> Compact wire sizes & timings for reference: one offline Module-MP12 FO-IBE ciphertext is ~`40.7 KB` (`42 × 960 B = 40,320 B` for `m_0 + m_1 = 42` packed 30-bit polynomials plus FO-AEAD framing, **0 client STARK overhead**; full uncached `mpk.validate()` + `encrypt` + `decrypt` pair averages `~263 µs`, or `~30 µs` / `~34 µs` with pre-expanded `A_0`), and `MPK = (rho_A, B)` remains bit-for-bit invariant across `t-of-n -> t'-of-n'` committee reshares.
+> With exact 30-bit coefficients, the compact ciphertext adds 40,592 bytes to the plaintext. Resharing preserves the master public key. Signers use the new epoch’s material for delivery.
 
 ### 5.4 Light-Client Account Proofs
 
@@ -517,3 +517,7 @@ The current codebase cleanly distinguishes **three deployment & security tiers**
 ### Verifying a threshold order
 
 Run `qtn-cli threshold status --call-id 1 --url URL --chain-id CHAIN --validator-keys keys.json` with a trusted JSON array of hexadecimal validator public keys. Install a matching `qtn-validator` beside the CLI. Without pinned keys the CLI marks results unverified. The proof establishes inclusion at the returned height, with no guarantee of freshness. Use `QTN_VALIDATOR_SEED` for a deployed validator. The `--key-seed` option requires `--dev`.
+
+## Extracting with a registered PQ-vetKD key
+
+Use the authenticated master public key originally used for encryption. For a private scope, retain the secret half of the transport keypair created by `vetkd keygen-tpk` and send only the public half. The Simplex gateway accepts a signed `vetkd request-key` transaction. For a public UTC lock, supply `--scope-timelock-utc` and `--public-tpk`. After delivery, `timelock-decrypt` uses the envelope's master and second to retrieve the public key. [Commands and proof verification](pq-vetkd.md)

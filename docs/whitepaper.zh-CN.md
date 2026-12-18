@@ -16,7 +16,7 @@
 
 当代互联网的数字信任建立在两大脆弱前提之上：其一，基于椭圆曲线（ECDSA `P-256`）与大整数分解（RSA）的传统公钥密码学在容错量子计算机面前具备已知的多项式时间破解路径，且“先截获、后解密”（Harvest Now, Decrypt Later, HNDL）威胁已在当下发生；其二，尽管主流浏览器根计划与 IETF 标准工作组（如 IETF PLANTS 默克尔树证书、TLS 证书压缩与信任锚协商）正在积极推进握手层面的后量子体积优化，传统证书颁发机构（CA）与云端密钥托管服务（KMS）在信任根层面依然依赖单点硬件安全模块（HSM）密钥库与封闭运维控制平面——当海量证书被浓缩为默克尔树头时，单点私钥泄露、内部越权或违规签发所引发的全局性信任风险反而愈发集中。
 
-**QuantumTrust Network（QTN）** 是一条经济自维持（Self-Sustaining）、开源（Apache-2.0）的后量子门限公钥基础设施与机密密钥派生专用主权公链。QTN 将根与中间 CA 私钥以及去中心化密钥管理服务（dKMS）主密钥彻底消除单点存在形态，拆分为独立节点委员会持有的格密码门限分片：通过 **`11-of-16` / `9-of-13` 门限 `ML-DSA-65`（FIPS 204）** 签发标准后量子证书与树头，通过 **`43-of-64` 后量子 Simplex BFT 终局平面（`2.0 s` 墙钟槽位）与 L1 默克尔树区块（`MTB`）** 锚定 **双轨高度-8 瓦片 IETF PLANTS 默克尔树证书（`ct_mmb_root`）及统一区块头历史树（`L1HeaderTiledLog`）**——0 签名 Landmark-Relative 内联包含证明与历史区块地标证明均恒控制在 **`< 1 KB`（微秒级纯哈希离线验真）**；并通过零知识可追责的 **Module-MP12 真正离线 `PQ-vetKD`** 委员会（发送方 `~30 µs` 0-STARK 纯离线加密、乐观单轮盲化密钥提取、争议按需触发 `112 × 4,096` `KoalaBear` `VetKdExtractShareAir` 追责、接收方 `~34 µs` 无限次离线解密）向链上应用、跨网 AI 智能体与端到端加密系统交付可复用的后量子身份密钥。
+**QuantumTrust Network（QTN）** 是一条经济自维持（Self-Sustaining）、开源（Apache-2.0）的后量子门限公钥基础设施与机密密钥派生专用主权公链。QTN 将根与中间 CA 私钥以及去中心化密钥管理服务（dKMS）主密钥彻底消除单点存在形态，拆分为独立节点委员会持有的格密码门限分片：通过 **`11-of-16` / `9-of-13` 门限 `ML-DSA-65`（FIPS 204）** 签发标准后量子证书与树头，通过 **`43-of-64` 后量子 Simplex BFT 终局平面（`2.0 s` 墙钟槽位）与 L1 默克尔树区块（`MTB`）** 锚定 **双轨高度-8 瓦片 IETF PLANTS 默克尔树证书（`ct_mmb_root`）及统一区块头历史树（`L1HeaderTiledLog`）**——0 签名 Landmark-Relative 内联包含证明与历史区块地标证明均恒控制在 **`< 1 KB`（微秒级纯哈希离线验真）**；并通过零知识可追责的 **Module-MP12 真正离线 `PQ-vetKD`** 委员会（发送方 `52.75 µs` 0-STARK 纯离线加密、乐观单轮盲化密钥提取、争议按需触发 `112 × 4,096` `KoalaBear` `VetKdExtractShareAir` 追责、接收方 `60.25 µs` 可复用身份密钥离线解密）向链上应用、跨网 AI 智能体与端到端加密系统交付可复用的后量子身份密钥。
 
 在架构演进与合规策略上，QTN 首创**双根并行架构（Dual-Root Architecture）**：**Track B（主权原生信任根）** 率先面向跨网 AI 智能体（`PQ-ICCSA`）、零信任微服务（SPIFFE / `mTLS`）、端到端加密私密工作台（`dMsg 端密`）、物联网与 Web3 轻客户端提供离线自验证信任闭环；**Track A（公共 WebPKI 合规根）** 从创世区块起内置 CA/Browser Forum 基线要求与 Chrome 抗量子根计划（`CQRP`）的严苛约束，在非营利法人实体 **`QuantumTrust Authority`** 治理下平滑衔接主流浏览器根库审计。在经济学上，QTN 采用**均衡信任根（Equilibrium Root-of-Trust, E-RoT）服务质押型 PoS-BFT 与纯销毁铸造均衡（Pure-BME）模型**：原生资产 `QTN` 承担抗女巫质押担保与汇率底价治理，网络操作严格以单跳可转移、不可反向赎回的容量锚定燃料 **`Gas`** 计费；证书与身份紧急吊销在签发时预付（恒为 **`0 Gas` 且豁免限流**），每笔销毁的 `75%` 永久退出流通，`25%` 经 30 天指数移动平均（EMA）平滑回流至五池服务证明分配矩阵，从数学上根除了刷量套利与通胀失衡。
 
@@ -143,7 +143,7 @@ QTN 在核心信任平面彻底淘汰对大整数分解、椭圆曲线离散对�
 | :--- | :--- | :--- | :--- |
 | **门限 `ML-DSA-65` 证书签名** | Root `11-of-16` ( $f = 5$ ) / ICA `9-of-13` ( $f = 4$ ) <br> $q = 8,380,417$ (23-bit NTT), $(K, L) = (6, 5)$, $N = 1,280$ | 标准 FIPS 204 输出（公钥 `1,952 B`，签名 `3,309 B`）；分片具备 `~182-bit` 经典 / `~165-bit` 量子 MLWE 强度 | 经硬件加速 $\mathrm{GF}(2^4) \subset \mathrm{GF}(2^{128})$ 可归责位切片 MPC 签发与所有 FIPS 204 / RFC 9881 验证器逐比特兼容的 X.509 证书链与双层 CRL |
 | **Simplex BFT 终局与 WOTS-C 地标 STARK** | `43-of-64` ( $f = 21$ ) 可归因 `ML-DSA-65` 投票 <br> `KoalaBear` $p = 2^{31} - 2^{24} + 1$ 5 次扩域 + 58 查询 FRI | FIPS 204 L3 区块头投票 + 双层非对称 `FinalityAggregateAir` **`>= 131.8-bit` 无条件 Proven Johnson-Bound**（单机模拟器兼容层保留 $Q_C = 2^{52} - 4095$ 快速格签名） | 面向定长 `~460 B` `SimplexHeader` 的 `2.0 s` 墙钟槽位终局（突发 `250 ms`）及每 30 槽 `< 1 KB` 零签名地标历史锚定 |
-| **Module-MP12 真正离线 `PQ-vetKD`** | 动态 `t-of-n`（`9-of-13` / `11-of-16`） <br> $Q = 2^{30} - 2^{18} + 1$, $(k, m_0, m_1) = (6, 12, 30)$, $\mathrm{sk} = 42$ | `148.0-bit` 经典 / `134.4-bit` 量子 Core-SVP 陷门与 FO-IBE；稠密三元 `188.3b / 170.9b` $\mathbb{Z}_Q[Y] / (Y^{2048} + 1)$ Ring-LWE 传输盲化；争议按需触发 `131.70b` Proven Johnson-Bound `VetKdExtractShareAir` | 发送方 `~30 µs` 0-STARK 纯离线加密 + 接收方乐观 0-STARK 单轮盲化提取可复用身份密钥（`~34 µs` 无限次离线解密），支持 `AccountPrivate`、`VerifiedDomain`、`TimeLock`、`TimeLockUnixSec` 与零偏置 `StrongBeacon` |
+| **Module-MP12 真正离线 `PQ-vetKD`** | 动态 `t-of-n`（`9-of-13` / `11-of-16`） <br> $Q = 2^{30} - 2^{18} + 1$, $(k, m_0, m_1) = (6, 12, 30)$, $\mathrm{sk} = 42$ | `148.0-bit` 经典 / `134.4-bit` 量子 Core-SVP 陷门与 FO-IBE；稠密三元 `188.3b / 170.9b` $\mathbb{Z}_Q[Y] / (Y^{2048} + 1)$ Ring-LWE 传输盲化；争议按需触发 `131.70b` Proven Johnson-Bound `VetKdExtractShareAir` | 发送方 `52.75 µs` 0-STARK 纯离线加密 + 接收方乐观 0-STARK 单轮盲化提取可复用身份密钥（`60.25 µs` 可复用身份密钥离线解密），支持 `AccountPrivate`、`VerifiedDomain`、`TimeLock`、`TimeLockUnixSec` 与按轮次终局确认的 `StrongBeacon` |
 | **传输编码与账户认证** | `cbor2`（RFC 8949）+ `cose2`（RFC 9052 / 9053 / 9964） | `ML-DSA-65`（`COSE -49`, `kty: AKP`）后量子；`ES256`（`COSE -7`, `33 B` 压缩 SEC1）过渡期兼容 | 规范化整数键序列化、开户私钥持有证明（PoP）、链上签名交易与 `X25519 + ML-KEM-768 + ML-DSA-65` 混合后量子 P2P 鉴权 |
 
 ### 4.1 门限 `ML-DSA-65`（零修改兼容 NIST FIPS 204）
@@ -164,15 +164,17 @@ QTN 在核心信任平面彻底淘汰对大整数分解、椭圆曲线离散对�
 - **定长 `~460 B` `SimplexHeader` 投票与物理墙钟槽解耦**：验证者仅对定长区块头摘要投票（以 2 字节排序验证者下标替代 `1,952 B` 内联公钥），支持有待办任务时 `250 ms` 突发快块、稳态 `2.0 s` 物理墙钟槽位（每年 `15,768,000` 个槽位），同槽突发块零额外基础增发。
 - **双层非对称 58 查询 `FinalityAggregateAir` 地标证明**：每个验证者在纪元启动时仅在本地派生自身 `2,048` 个地标槽位的 WOTS-C 公钥（`< 15 ms`）；每跨越 30 个墙钟槽位，后台异步将 $2f + 1$ 份验证者背书聚合为单份 **`>= 131.8-bit` 无条件 Proven Johnson-Bound** 的 Plonky3 `KoalaBear` STARK，使此后一切历史区块、随机信标与时间戳均可通过 `< 1 KB` 零签名路径离线验真。
 
-### 4.3 Module-MP12 真正离线门限机密密钥派生（`PQ-vetKD`，FO IND-CCA2）
+### 4.3 Module-MP12 真正离线门限机密密钥派生（`PQ-vetKD`，FO-IBE）
 
-[多主钥正确性研究](research/pq-vetkd/paper.zh-CN.md) 在当前参数下排除了 17 位量化方案。精确 30 位套件的条件解码界针对诚实加密，不能推出完整构造的主动安全性。现有共识只接入可选的 K₀ 额度策略。
+[多主钥正确性研究](research/pq-vetkd/paper.zh-CN.md) 在当前参数下排除了 17 位量化方案。精确 30 位套件的条件解码界针对诚实加密，不能推出完整构造的主动安全性。Simplex 显式主钥订单独立预留和消费指定主钥的额度，公共 UTC 交付按主钥归档。
+
+离线加密与解密的耗时来自同一台 M1 Pro 上 64 字节消息的成对复测，使用已验证公钥及仓库 test 配置，报告 15 批均值的中位数。[实验方法和数据](research/pq-vetkd/README.md)
 
 QTN 基于 **Module-MP12 格陷门**（参数 $k = 6, m_0 = 12, b = 64, \ell = 5, m_1 = 30, \mathrm{sk} = 42$ ，多项式环 $R_Q = \mathbb{Z}_Q[X] / (X^{256} + 1)$ ，模数 $Q = 2^{30} - 2^{18} + 1 = 1,073,479,681$ ，具备 `148.0-bit` 经典 / `134.4-bit` 量子 Core-SVP 强度）构建真正离线的门限身份密钥提取与加解密：
 
-1. **发送方纯离线加密（`~30 µs`，`0` STARK、`0` Gas、`0` RPC）**：发送方直接面向静态主公钥 $\mathsf{MPK} = (\rho_A, B = G - A_0 R \bmod Q)$ 与链 ID 绑定的目标授权域（`AccountPrivate`、`VerifiedDomain`、`TimeLock`、`TimeLockUnixSec`）执行 Fujisaki-Okamoto IND-CCA2 确定性重加密变换，无需按密文生成任何零知识证明或上链交互。
+1. **发送方纯离线加密（`52.75 µs`，`0` STARK、`0` Gas、`0` RPC）**：发送方直接面向静态主公钥 $\mathsf{MPK} = (\rho_A, B = G - A_0 R \bmod Q)$ 与链 ID 绑定的目标授权域（`AccountPrivate`、`VerifiedDomain`、`TimeLock`、`TimeLockUnixSec`）执行 Fujisaki–Okamoto 重加密校验与认证加密，无需按密文生成任何零知识证明或上链交互。
 2. **乐观单轮盲化可复用密钥提取（争议按需触发 58 查询 Proven Johnson-Bound `112 × 4,096` `KoalaBear` `VetKdExtractShareAir`）**：获授权接收方仅需提取 **1 次**可复用身份私钥 $\mathbf{sk} _ {\mathsf{id}}$ 。各参与副本运行主动安全不经意 `SampleG`（`sample_g_draws = 1` ，参数 $\sigma _ G = 150$ 、 $\sigma _ {\mathrm{pre}} = 150,000$ 、 $\beta _ {\mathrm{sk}} = 1,125,000$ ，零公开 `SampleG` 种子）与稠密三元 $\mathbb{Z}_Q[Y] / (Y^{2048} + 1)$ Ring-LWE 传输盲化，在物理 `fsync` `128 B` WAL 墓碑后释放盲化分片（乐观正常路径 `0` STARK，争议裁决按需触发 `58` 查询 `131.70-bit` Proven Johnson-Bound / `134.12-bit` 猜想口径 `VetKdExtractShareAir`）。 “单轮”指接收方只需一轮请求和回执。签名者内部使用多轮认证 Mesh 交互，先持久化真实槽号，再读取一次性材料。返回贡献前，密钥库同步写入争议所需的原始路径和摘要。
-3. **代数自检、无限次离线解密（`~34 µs`）与跨届 MPK 不变**：接收方解盲后在本地核验 $[A_0 \mid B] \mathbf{sk} _ {\mathsf{id}} \equiv \mathbf{u} _ {\mathsf{id}} \pmod Q$ 及 $\lVert \mathbf{sk} _ {\mathsf{id}} \rVert _ {\infty} \le \beta _ {\mathrm{sk}}$ ，即可完全离线解密任意历史与未来密文；在动态委员会换届重分享后，主公钥 $\mathsf{MPK} = (\rho_A, B)$ 逐比特保持不变。
+3. **代数自检、可复用身份密钥离线解密（`60.25 µs`）与跨届 MPK 不变**：接收方解盲后在本地核验 $[A_0 \mid B] \mathbf{sk} _ {\mathsf{id}} \equiv \mathbf{u} _ {\mathsf{id}} \pmod Q$ 及 $\lVert \mathbf{sk} _ {\mathsf{id}} \rVert _ {\infty} \le \beta _ {\mathrm{sk}}$ ，即可完全离线解密任意历史与未来密文；在动态委员会换届重分享后，主公钥 $\mathsf{MPK} = (\rho_A, B)$ 逐比特保持不变。
 
 ---
 
@@ -201,7 +203,7 @@ QTN 将 IETF PLANTS 的瓦片化默克尔树与地标思想进一步下沉至 L1
 - **`parent_header_log_root` 与 `ct_mmb_root`**：全链路统一的高度-8 RFC 9162 区块头历史瓦片树根（`L1HeaderTiledLog`，使子孙块终局证书与每 30 槽 `L1LandmarkRecord` 地标天然背书全部祖先历史，导出 `< 1 KB` 0 签名 `"simplex-landmark"` 离线证明与 `/chain/tlog/tile/*` 静态 CDN 瓦片）及双轨 IETF PLANTS 证书透明日志根；
 - **外科手术式后量子分离见证与四棵块内 RFC 9162 子树（`tx_subtree_root`、`system_ops_subtree_root`、`receipts_subtree_root`、`witness_subtree_root`）**：将 `3,309 B` 一次性鉴权大签名剥离至 `DetachedWitnessBundle`（实时验块全量核验，地标覆盖满 24 小时后可从 `PrunableAuthArchive` 安全裁剪，归档体积缩减 `92%–96%`），配合锁外 `ChainAuthSnapshot` 多核并行预验签、单遍三态回滚点 `MapSavepoint`、`CH_MEMPOOL_BATCH` 主备静默去重微批与 `~1.35 KB` `CompactProposal`，支撑单块最高 **`1,024` 笔后量子交易**；
 - **[Simplex 门限协议](threshold-protocol-21.zh-CN.md) 与 17 类强类型系统操作（`SystemOp`）**：对付款人、截止高度、执行锁、主密钥用量和历史证据作承诺（每次 vetKD 终局授权消耗预付 50 Gas 中的 10 Gas，失败或过期自动向付款人退回余额；签名创世网络中各密钥槽经链上委员会自测验证通过后激活），并完整记录 `FaucetCredit`、`RegisterAccount`、`SeedSponsorAccount`、`MintGasByBurn`、`UpsertCertRecord`、`AppendMtcLogEntry`、`RevokeCertRecord`、`SetCertOwner`、`BindIdentity`、`SupersedeIdentity`、`RotateCredential`、`SlashValidator`、`SubmitBeaconSeed`、`AnchorTimestampDigest`、`ArchivePublicTimelockKey`、`Threshold` 与 `EnqueueGatewayOrder`；
-- **区块账务根、BFT 可信时钟与双层后量子随机信标**：按 2 秒物理墙钟槽位计算的排放（同槽突发快块排放为 `0`）、`30 天 EMA` 回流额、五池分账明细、保险池超额自动销毁额、全网流通总量、累计永久销毁量、未消耗 `Gas` 总存量、当前铸造汇率与保留底价，以及由提案者无状态种子 `RANDAO` 揭示值与零偏置 `PQ-vetKD` `StrongBeacon` 混合导出的 `block_entropy`（`FastBeacon`）。
+- **区块账务根、BFT 可信时钟与双层后量子随机信标**：按 2 秒物理墙钟槽位计算的排放（同槽突发快块排放为 `0`）、`30 天 EMA` 回流额、五池分账明细、保险池超额自动销毁额、全网流通总量、累计永久销毁量、未消耗 `Gas` 总存量、当前铸造汇率与保留底价，以及由提案者无状态种子 `RANDAO` 揭示值与按轮次终局确认的 `StrongBeacon` 混合导出的 `block_entropy`（`FastBeacon`）。
 
 通过 `replay_block` 与无见证 `replay_canonical_block`，任何审计节点即使在 24 小时前的一次性签名见证被裁剪后，依然能从父状态起逐块确定性重放并 100% 逐比特复现每一个历史状态根；零 `commonware-*` 依赖的 `qtn-cli` 可直接离线核验账户、证书、随机信标与后量子时间戳证明。
 
@@ -399,7 +401,7 @@ QTN 拒绝以营销日历倒推安全发布，严格按**可公开复核的安�
 
 | 演进阶段 | 核心工程范围 | 准出安全门控（Mandatory Exit Gate） |
 | :--- | :--- | :--- |
-| **Phase 0：全栈核心子系统、L1 默克尔树区块（`MTB`）与多节点 BFT 原型**<br>*（仓库当前已落地）* | 开源 `qtn-zk`（`KoalaBear` 5 次扩域 + 58 查询 Proven Johnson-Bound STARK）、`qtn-core`、`qtn-mpc`、`qtn-node`（Commonware `simplex` BFT、L1 `MTB` 分离见证与 `1,024` 笔/块紧凑提案、高度-8 RFC 9162 `L1HeaderTiledLog`、`< 1 KB` 零签名地标证明、有界单调时钟 + `RANDAO`、混合后量子 P2P、四支柱 `QtnStorageEngine`）与零依赖 `qtn-cli`；统一 16B `AccountId`；Module-MP12 离线 FO-IBE `PQ-vetKD`、零偏置 `StrongBeacon`、公共 UTC 时间锁与后量子 TSA；双轨 IETF PLANTS 高度-8 瓦片 MTC；动态 ARI、双层 CRL 与纯整数 E-RoT 经济内核 | 可复现格密码/STARK 安全核算脚本、门限轻量验收、OpenSSL 4.1+ 独立 X.509v3/CRL 核验、16 阶段实机 ACME E2E 与拜占庭 + `storage::faulty` 混沌测试全绿通过 |
+| **Phase 0：全栈核心子系统、L1 默克尔树区块（`MTB`）与多节点 BFT 原型**<br>*（仓库当前已落地）* | 开源 `qtn-zk`（`KoalaBear` 5 次扩域 + 58 查询 Proven Johnson-Bound STARK）、`qtn-core`、`qtn-mpc`、`qtn-node`（Commonware `simplex` BFT、L1 `MTB` 分离见证与 `1,024` 笔/块紧凑提案、高度-8 RFC 9162 `L1HeaderTiledLog`、`< 1 KB` 零签名地标证明、有界单调时钟 + `RANDAO`、混合后量子 P2P、四支柱 `QtnStorageEngine`）与零依赖 `qtn-cli`；统一 16B `AccountId`；Module-MP12 离线 FO-IBE `PQ-vetKD`、按轮次终局确认的 `StrongBeacon`、公共 UTC 时间锁与后量子 TSA；双轨 IETF PLANTS 高度-8 瓦片 MTC；动态 ARI、双层 CRL 与纯整数 E-RoT 经济内核 | 可复现格密码/STARK 安全核算脚本、门限轻量验收、OpenSSL 4.1+ 独立 X.509v3/CRL 核验、16 阶段实机 ACME E2E 与拜占庭 + `storage::faulty` 混沌测试全绿通过 |
 | **Phase 1：密码加固、应用状态层与公开多机测试网**<br>*（公开测试网创世时版本号统一重置为 `1`）* | 单一诚实多数恶意安全位切片 MPC 引擎收敛、可验证应用状态与声明式策略原语（原生 WebAuthn 断言与时间锁恢复）、跨分布式 L1 验证者的多 ASN MPIC 域名校验网络及首轮独立第三方密码学审计 | 跨云独立验证者与门限签名集群经广域网混沌故障注入持续零分叉运行，全部严重/高危密码审计发现项闭环修复 |
 | **Phase 2：Track B 主权主网上线**<br>*（Track B Sovereign Mainnet）* | QTN 主网创世启动（`100M QTN` + `5M INSURANCE_POOL` 首日种子）；Track B 正式投产服务 `PQ-ICCSA` AI 智能体、`dMsg 端密` 加密工作台、离线 `PQ-vetKD` 与多云零信任 `mTLS`；发布多语言轻客户端 SDK | 无发牌方创世仪式公开可复核存证发布，链上双层汇率控制器、L2 节点准入与五池奖励结算稳定运行 |
 | **Phase 3：Track A HSM 硬件仪式与公共根库准入**<br>*（Public WebPKI & `CQRP` Inclusion）* | `QuantumTrust Authority` 在经认证的跨司法辖区 FIPS 140-3 Level 3 HSM 集群上执行见证仪式，完成浏览器 MTC 互通验收与 WebTrust / ETSI 年度审计，向 Chrome `CQRP`、Mozilla 与 Apple 提交根库申请 | 取得无保留意见 WebTrust / ETSI 审计报告，正式进入主流公共浏览器抗量子信任锚列表 |

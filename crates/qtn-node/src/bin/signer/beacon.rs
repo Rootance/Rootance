@@ -32,6 +32,7 @@ pub(super) struct Scheduler {
     auth_pks: BTreeMap<u32, [u8; qtn_core::ring::PK_BYTES]>,
     keygen_after: Option<Instant>,
     register_after: Option<Instant>,
+    pruned_before: Option<u64>,
     settle_after: BTreeMap<u64, Instant>,
 }
 
@@ -85,6 +86,23 @@ fn latest_record(dir: &Path) -> Option<BeaconPkBatchRecord> {
     load_record(dir, id)
 }
 
+/// Retain the active and any newer pending batch. Historical records are in the block archive.
+fn prune_records(dir: &Path, active: u64) -> Result<(), String> {
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        let id = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("beacon-batch-"))
+            .and_then(|n| n.strip_suffix(".cbor"))
+            .and_then(|s| s.parse::<u64>().ok());
+        if id.is_some_and(|id| id < active) {
+            std::fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 fn pending_record_eligible(
     record: Option<&BeaconPkBatchRecord>,
     active_id: Option<u64>,
@@ -112,6 +130,16 @@ fn next_batch_start_round(
 }
 
 impl Scheduler {
+    /// Both accept and reveal workers authenticate the active batch at a finalized head.
+    fn prune_verified_batch(&mut self, dir: &Path, active: Option<u64>) {
+        if let Some(id) = active.filter(|id| self.pruned_before.is_none_or(|prior| *id > prior)) {
+            match prune_records(dir, id) {
+                Ok(()) => self.pruned_before = Some(id),
+                Err(e) => eprintln!("[driver] pruning historical beacon records: {e}"),
+            }
+        }
+    }
+
     pub(super) fn poll(
         &mut self,
         workers: &mut Workers,
@@ -167,7 +195,24 @@ impl Scheduler {
                 && v["next_round_seeds"].as_u64().unwrap_or(0) > 0
                 && (start..end).contains(&next_round)
             {
-                self.settle(workers, submit_target, submit_path, dir, chain, id, next_round)?;
+                let mut root = [0; 32];
+                hex::decode_to_slice(
+                    v["frozen_seed_root"]
+                        .as_str()
+                        .ok_or("missing frozen root")?,
+                    &mut root,
+                )
+                .map_err(|_| "invalid frozen root")?;
+                self.settle(
+                    workers,
+                    submit_target,
+                    submit_path,
+                    dir,
+                    chain,
+                    id,
+                    next_round,
+                    root.into(),
+                )?;
             }
         }
         let pending = pending_record_eligible(self.record.as_ref(), active_id, next_round, vetkd_epoch);
@@ -317,6 +362,7 @@ impl Scheduler {
             roots.insert(id, share_root);
         }
         let (pks, batch_pk_root, _) = assemble_beacon_round_pks(&params, &contributions)?;
+        self.prune_verified_batch(dir, active_id);
         let manifest = beacon_batch_manifest(&params, batch_pk_root, roots)?;
         let sign = Job::BeaconSign {
             params: params.clone(),
@@ -359,6 +405,7 @@ impl Scheduler {
         chain: &str,
         batch_id: u64,
         round: u64,
+        frozen_root: Id,
     ) -> Result<(), String> {
         if self
             .settle_after
@@ -387,9 +434,19 @@ impl Scheduler {
         }
         let requests: Vec<(u32, Job)> = members
             .iter()
-            .map(|&id| (id, Job::BeaconReveal { batch_id, round }))
+            .map(|&id| {
+                (
+                    id,
+                    Job::BeaconReveal {
+                        batch_id,
+                        round,
+                        frozen_root,
+                    },
+                )
+            })
             .collect();
-        let revealed = exchange_each(workers, &requests, Instant::now() + Duration::from_secs(10))?;
+        // A holder can try four eight-second finalized-head challenges before opening its share.
+        let revealed = exchange_each(workers, &requests, Instant::now() + Duration::from_secs(40))?;
         let reveals: Vec<_> = revealed
             .replies
             .into_iter()
@@ -409,6 +466,7 @@ impl Scheduler {
             &reveals,
             &self.auth_pks,
         )?;
+        self.prune_verified_batch(dir, Some(batch_id));
         if !inconsistent.is_empty() {
             eprintln!(
                 "[driver] beacon round {round}: shares off the polynomial from {inconsistent:?}"
@@ -436,6 +494,22 @@ mod tests {
     use super::*;
     use qtn_core::beacon_pke::BeaconPkBatchManifest;
     use serde_bytes::ByteArray;
+
+    #[test]
+    fn prune_only_superseded_batch_records() {
+        let dir = std::env::temp_dir().join(format!("qtn-beacon-prune-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for id in 1..=3 {
+            std::fs::write(record_path(&dir, id), []).unwrap();
+        }
+        std::fs::write(dir.join("call-1.cbor"), []).unwrap();
+        prune_records(&dir, 2).unwrap();
+        prune_records(&dir, 2).unwrap();
+        assert!(!record_path(&dir, 1).exists());
+        assert!(record_path(&dir, 2).exists() && record_path(&dir, 3).exists());
+        assert!(dir.join("call-1.cbor").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn cold_start_covers_round_one_and_epoch_rotation_invalidates_pending_batch() {

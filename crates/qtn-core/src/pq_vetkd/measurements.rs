@@ -149,3 +149,31 @@ fn offline_timings() {
         });
     }
 }
+
+/// Separate the immutable-buffer fast path, an independently decoded equal key,
+/// and an uncached key. Exclude fixture generation and cache management from the timer.
+#[test]
+#[ignore = "machine-dependent timing, no latency assertion"]
+fn master_id_cache_paths() {
+    let (handle, _, _) = fixture(0x514d_0000);
+    let shared = handle.raw_mpk();
+    let mut independent = shared.clone();
+    independent.b_packed = Arc::new(shared.b_packed.as_ref().clone());
+    assert!(!Arc::ptr_eq(&shared.b_packed, &independent.b_packed));
+    let measure = |trial, path, key: &PqVetKdMasterPublicKey| {
+        let start = Instant::now();
+        for _ in 0..32 {
+            black_box(black_box(key).master_key_id().unwrap());
+        }
+        let ns = start.elapsed().as_nanos();
+        if trial != 0 { eprintln!("id_path,{trial},{path},32,{ns}"); }
+    };
+    for trial in 0..=15 {
+        get_cached_mpk_ntt(shared).unwrap();
+        assert_eq!(independent.master_key_id().unwrap(),handle.master_key_id());
+        measure(trial, "shared", shared);
+        measure(trial, "equal_bytes", &independent);
+        mpk_cache().write().unwrap().remove(&*shared.mpk_digest);
+        measure(trial, "uncached", &independent);
+    }
+}

@@ -198,3 +198,7 @@ Includes public web browsers (Track A) and services/SDKs verifying offline light
 - **[G2]** [crates/qtn-core/src/chain_kernel.rs](../crates/qtn-core/src/chain_kernel.rs): `MAINNET_GENESIS_SUPPLY_UQTN`, `UNBOND_COOLDOWN_BLOCKS` (14d), `L2_SIGNER_UNBOND_COOLDOWN_BLOCKS` (28d), `INSURANCE_POOL_CAP_BPS` (5%), `TREASURY_POOL_MAX_BPS` (10%), `GAS_COST_REVOCATION = 0`, `pq_lock`, and `SetReserveGasRateVote`.
 - **[G3]** [user-guide.md](user-guide.md): `BurnQtnForGas`, one-hop `TransferGas`, `--sponsor-eab` zero-crypto billing workflow, and ACME v2 lifecycle.
 - **[G4]** [account-id-design.md](account-id-design.md): System-reserved account isolation, `PasskeyCredential` lockout guards, and `SetGuardianRecovery` boundaries.
+
+## Certifying a vetKD handover
+
+The active target committee signs the complete live master set, member anchors and master-specific pair commitments. The signed target roster includes the epoch, threshold, account identities, authentication keys and transport keys. A master advances one epoch per handover. An already-authorized delivery can keep a retirement or local erasure pending until its order or dispute window closes.

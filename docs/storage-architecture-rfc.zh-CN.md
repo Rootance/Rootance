@@ -136,7 +136,11 @@ flowchart TB
 - `GET /rpc/account/{id}/proof`（网关：`/chain/account/{id}/proof`）：返回自验证账户 `QtnStateDb` `KeyValueProof`（存在时附解码账户状态）或 `ExclusionProof`（未注册）。
 - `GET /rpc/cert/{smt_key_hex}/proof`（网关：`/chain/cert/{smt_key_hex}/proof`）：返回自验证证书 `KeyValueProof`（直接证明当前为 `active` 或 `revoked`）或 `ExclusionProof`（证明 `never_issued`）。
 - `GET /rpc/state/proof/{state_key_hex}`（网关：`/chain/state/proof/{state_key_hex}`）：任意 32 字节 `QTN-STATE-V8` 状态键的通用存在/不存在自验证证明。
-- `GET /rpc/randomness/{latest,{height},round/{round}}`（网关：`/chain/randomness/*`）：自验证后量子 `drand` 级随机信标载荷（经 `NS_GLOBAL` 锚定的实时 `FastBeacon` 与经 `NS_BEACON` 锚定的零偏置 `StrongBeaconRecord`）。
-- `GET /rpc/timelock/utc/{unlock_unix_secs}[?key_id=<hex>]`（网关：`/chain/timelock/utc/{unlock_unix_secs}[?key_id=<hex>]`）：受 BFT 物理时钟门控的公共 UTC 时间锁密钥查询（到点前返回 `425 Too Early` + `Retry-After`；`PublicTimelockKeyRecord` 归档入 `NS_BEACON` 旧键 `"TL|"` 或按主密钥隔离键 `"TL2|" || K || secs` 后返回 `200 OK` + `Cache-Control: public, max-age=31536000, immutable`）。链上多主密钥目录与记录存储在 `NS_VETKD_KEY`（`id = [0]` `VetKdDirectorySummary`、`id = [1, K]` `MasterBudget`、`id = [2, K]` `VetKdMasterRecord`，`STORAGE_SCHEMA_VERSION = 24`）。
+- `GET /rpc/randomness/{latest,{height},round/{round}}`（网关：`/chain/randomness/*`）：自验证后量子 `drand` 级随机信标载荷（经 `NS_GLOBAL` 锚定的实时 `FastBeacon` 与经 `NS_BEACON` 锚定的`StrongBeaconRecord`）。
+- `GET /rpc/timelock/utc/{unlock_unix_secs}[?key_id=<hex>]`（网关：`/chain/timelock/utc/{unlock_unix_secs}[?key_id=<hex>]`）：受 BFT 物理时钟门控的公共 UTC 时间锁密钥查询（到点前返回 `425 Too Early` + `Retry-After`；`PublicTimelockKeyRecord` 归档入 `NS_BEACON` 旧键 `"TL|"` 或按主密钥隔离键 `"TL2|" || K || secs` 后返回 `200 OK` + `Cache-Control: public, max-age=31536000, immutable`）。链上多主密钥目录与记录存储在 `NS_VETKD_KEY`（`id = [0]` `VetKdDirectorySummary`、`id = [1, K]` `MasterBudget`、`id = [2, K]` `VetKdMasterRecord`）。
 - `GET /rpc/mmb/block/{leaf_idx}/proof`（网关：`/chain/mmb/block/{leaf_idx}/proof`）：自验证区块头 `BlockMmb`（`BackwardFold`）包含证明（对任意历史块 `leaf_idx + 1 < anchor_height`，使用 `historical_proof` 直接锚定至终局头块已签名承诺的 `block_mmb_root`）。
 - `GET /rpc/mmb/ct/{track}/{leaf_idx}/proof`（网关：`/chain/mmb/ct/{track}/{leaf_idx}/proof`）：自验证按轨 `AnchoredMtcInclusionProof`（RFC 9162 / IETF PLANTS §4.4 子树包含证明 + 姊妹轨道树头 + `historical_generations_digest`），直接锚定校验终局区块头的 `ct_mmb_root`；同时 `GET /rpc/mtc/{track}/{log_no}/*`（网关：`/mtc/{track}/{log_no}/*`）提供 `c2sp.org/signed-note` 检查点、地标、一致性证明与 `8,192 B` 不可变瓦片（区分 `immutable` 与 `no-store` `Cache-Control` 响应头）。
+
+## 已导入 vetKD 主钥的恢复
+
+写入端逐槽认证开口，每批至多 64 个加密槽，先同步分块再发布独立的头部和索引。启动时优先处理持久退役墓碑，再加载残留绑定。按槽的留存索引及未绑定槽前缀索引使检查点无须遍历存活交付。切换届密钥前，持有人为有效争议期内的每次交付保存可验证证明，以持久留存密钥保护，并绑定决策、份额输入和原始输出。缺少必要输入的旧交付会使换届推迟到有效期结束。存储出错会中止切换。

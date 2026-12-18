@@ -463,75 +463,56 @@ impl ShareInput {
     }
 }
 
-pub(crate) struct Pair {
-    root: Hash,
-}
-
-impl Pair {
-    #[allow(clippy::too_many_arguments)]
-    fn from_context(
-        chain: &str,
-        master: Hash,
-        epoch: u64,
-        ab: (u32, u32),
-        version: u64,
-        _request: Hash,
-        _sid: u64,
-        _use_index: u64,
-        _signers: &[u32],
-        _decision: Hash,
-    ) -> Result<Self, String> {
-        let p = (
+/// Public commitment to one pair's private seed in the domain of a registered master.
+pub fn epoch_pair_commitment(
+    chain: &str,
+    master: &Hash,
+    epoch: u64,
+    pair: (u32, u32),
+    version: u64,
+    seed: &[u8; 32],
+) -> Result<Hash, String> {
+    if pair.0 == 0 || pair.0 >= pair.1 || version == 0 {
+        return Err("invalid vetKD pair".into());
+    }
+    let domain = hash(
+        "PairRoot",
+        &(
             VERSION,
             chain,
             3u8,
-            Bytes::new(&master),
+            Bytes::new(master),
             epoch,
-            ab.0,
-            ab.1,
+            pair.0,
+            pair.1,
             version,
-        );
-        Ok(Self {
-            root: hash("PairRoot", &p)?,
-        })
-    }
+        ),
+    )?;
+    Ok(pair::derive(&domain, seed))
 }
 
 impl Session<'_> {
-    fn pair(&self, i: u32, j: u32) -> Result<Pair, String> {
-        let ab = (i.min(j), i.max(j));
-        let version = *self.versions.get(&ab).ok_or("missing pair version")?;
-        Pair::from_context(
-            self.chain,
-            self.master.master_key_id()?,
-            self.epoch,
-            ab,
-            version,
-            self.request,
-            self.sid,
-            self.use_index,
-            self.signers,
-            self.decision,
-        )
-    }
-
     pub fn check_local_roots(
         &self,
         rep: &ReplicaVetKdShare,
         roots: &BTreeMap<(u32, u32), ByteArray<32>>,
     ) -> Result<(), String> {
+        let master = self.master.master_key_id()?;
         for j in self.peers(rep.node_id) {
-            let pair = self.pair(rep.node_id, j)?;
             let ab = (j.min(rep.node_id), j.max(rep.node_id));
             let seed = rep.prf_book.peer_seed(j).ok_or("missing peer seed")?;
-            if roots.get(&ab).map(|v| **v) != Some(pair::derive(&pair.root, seed)) {
+            let version = *self.versions.get(&ab).ok_or("missing pair version")?;
+            let expected =
+                epoch_pair_commitment(self.chain, &master, self.epoch, ab, version, seed)?;
+            if roots.get(&ab).map(|v| **v) != Some(expected) {
                 return Err("wrong local pair root".into());
             }
         }
         Ok(())
     }
 
-    fn share_input(&self) -> Result<ShareInput, String> {
+    /// Canonical public input for the delivery proof and its retained transcript.
+    pub fn share_input(&self) -> Result<ShareInput, String> {
         if !(2..=MAX_VETKD_THRESHOLD).contains(&self.signers.len())
             || self.signers.len() != self.master.threshold
             || self.signers.windows(2).any(|w| w[0] >= w[1])

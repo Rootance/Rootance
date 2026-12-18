@@ -3026,7 +3026,12 @@ mod tests {
 #[test]
 #[ignore = "opt-in single-order 9-of-13 latency measurement"]
 fn sample_g_order_latency() {
-    check_prepared_orders(&(1..=13).collect::<Vec<_>>(), 9, &[2, 10]);
+    let delays = if std::env::var("QTN_BENCH_REVERSE_RTT").as_deref() == Ok("1") {
+        [10, 2]
+    } else {
+        [2, 10]
+    };
+    check_prepared_orders(&(1..=13).collect::<Vec<_>>(), 9, &delays);
 }
 
 #[cfg(test)]

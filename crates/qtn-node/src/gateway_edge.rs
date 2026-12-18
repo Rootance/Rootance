@@ -1220,7 +1220,12 @@ fn proxy_tx_primary_backup(
     req: &SimpleHttpRequest,
     timeout: Duration,
 ) {
+    let keyed = req.path == "/pki/vetkd/derive";
     let Some((tx, raw_cbor)) = decode_single_tx_for_routing(req) else {
+        if keyed {
+            write_json(stream, 400, "Bad Request", json!({"error":"expected signed DeriveVetKdByKey transaction"}));
+            return;
+        }
         // Malformed payload: forward once so validator returns its canonical 400/413 error JSON.
         proxy_to_validators(
             stream,
@@ -1235,6 +1240,10 @@ fn proxy_tx_primary_backup(
         );
         return;
     };
+    if keyed && !matches!(tx.payload, qtn_core::chain_kernel::SystemPrimitivePayload::DeriveVetKdByKey { .. }) {
+        write_json(stream, 400, "Bad Request", json!({"error":"expected signed DeriveVetKdByKey transaction"}));
+        return;
+    }
     let (primary, backup) = routes.route(&tx.sender, upstreams, pool, timeout);
     let Some(deadline) = Instant::now().checked_add(timeout) else {
         write_json(
@@ -1811,6 +1820,11 @@ fn handle_gateway_connection(
                 &[],
                 timeout,
             );
+        }
+        ("POST", "/pki/vetkd/derive")
+            if req.content_type.split(';').next().is_some_and(|ty| ty.trim().eq_ignore_ascii_case("application/cbor")) =>
+        {
+            proxy_tx_primary_backup(stream, upstreams, rr_cursor, pool, routes, &req, timeout);
         }
         (_, p) if p.starts_with("/acme/") || p.starts_with("/pki/") => {
             // Proxy ACME & PKI routes to the configured `--acme-upstream` service (`M09`).
@@ -2802,6 +2816,19 @@ mod tests {
         let tx_resp: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(tx_resp["accepted"], true);
         assert_eq!(tx_resp["deduplicated"], false);
+
+        // The explicit-master endpoint uses the same verified transaction ingress, including
+        // when an ACME upstream is absent. Only key derivation is admissible on this route.
+        let post_keyed = |raw: &[u8]| forward_http_once(&gw, "POST", "/pki/vetkd/derive",
+            "application/cbor", raw, Duration::from_secs(2)).unwrap().0;
+        assert_eq!(post_keyed(&tx_cbor),400);
+        let keyed = sign_passkey_tx(alice_acct, "alice-pq", 2,
+            SystemPrimitivePayload::DeriveVetKdByKey {
+                master_key_id: [7;32].into(),
+                scope: qtn_core::pq_vetkd::VetKdIdentityScope::TimeLockUnixSec {unlock_unix_secs:600},
+                sub_identity:"public".into(),transport:qtn_core::pq_vetkd::TransportKeyRef::PublicDeterministic,
+            }, Some(&alice_fips_sk),None);
+        assert_eq!(post_keyed(&cbor2::to_canonical_vec(&keyed).unwrap()),202);
 
         // 4. Forged tx signature is rejected (400) by validator RPC through gateway.
         let mut forged = tx.clone();

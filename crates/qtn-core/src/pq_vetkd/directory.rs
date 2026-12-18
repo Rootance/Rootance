@@ -1,7 +1,7 @@
 //! Offline routing over locally pinned, already approved MPKs. This is not a
 //! verifier for a remote publication or for a DKG readiness certificate.
 use super::{
-    lifecycle::{public_pulse, tiered_public_pulse, MasterBudget, Purpose},
+    lifecycle::{tiered_public_pulse, MasterBudget, Purpose},
     *,
 };
 
@@ -71,13 +71,7 @@ impl PinnedDirectory {
             let range = purpose.range()?.ok_or("INVALID_MASTER_RANGE")?;
             if let Some((_, last)) = index.last_key_value() {
                 let prev = &self.entries[last];
-                let end = prev.purpose.range()?.ok_or("INVALID_MASTER_RANGE")?.end;
-                if generation <= prev.generation {
-                    return Err("STALE_VETKD_DIRECTORY".into());
-                }
-                if range.start < end {
-                    return Err("OVERLAPPING_VETKD_DIRECTORY".into());
-                }
+                purpose.follows(generation, prev.purpose, prev.generation)?;
             }
             index.insert(range.start, expected);
         } else if self.identity.is_some() {
@@ -174,16 +168,7 @@ impl PinnedDirectory {
         plaintext: &[u8],
         rng: &mut R,
     ) -> Result<VetKdEnvelope, String> {
-        let scope = VetKdIdentityScope::TimeLockUnixSec {
-            unlock_unix_secs: public_pulse(earliest)?,
-        };
-        self.select(&scope)?.seal(
-            &self.chain,
-            scope,
-            DEFAULT_PUBLIC_TIMELOCK_IDENTITY,
-            plaintext,
-            rng,
-        )
+        self.seal_tiered_public_pulse(earliest, earliest, plaintext, rng)
     }
 
     pub fn seal_tiered_public_pulse<R: Rng>(

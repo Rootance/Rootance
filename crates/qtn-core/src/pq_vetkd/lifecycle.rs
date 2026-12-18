@@ -76,7 +76,7 @@ pub fn count_tiered_pulses(
         if hi <= lo {
             0
         } else {
-            (hi - lo).div_ceil(step)
+            hi.div_ceil(step) - lo.div_ceil(step)
         }
     };
     let s1_end = end_unix_secs.min(b1);
@@ -131,6 +131,34 @@ pub enum Purpose {
 }
 
 impl Purpose {
+    /// Check against every earlier publication of this purpose, including retired keys.
+    pub fn follows(
+        self,
+        generation: u64,
+        previous: Self,
+        prev_generation: u64,
+    ) -> Result<(), String> {
+        use Purpose::*;
+        let same = matches!(
+            (self, previous),
+            (Identity, Identity)
+                | (Height { .. }, Height { .. })
+                | (Beacon { .. }, Beacon { .. })
+                | (Utc { .. } | UtcLong { .. }, Utc { .. } | UtcLong { .. })
+        );
+        if same {
+            if let (Some(new), Some(old)) = (self.range()?, previous.range()?) {
+                if new.start < old.end {
+                    return Err("OVERLAPPING_VETKD_MASTER_RANGE".into());
+                }
+            }
+            if generation <= prev_generation {
+                return Err("STALE_VETKD_DIRECTORY".into());
+            }
+        }
+        Ok(())
+    }
+
     /// Half-open interval. No wall-clock/height conversion is allowed.
     pub fn range(self) -> Result<Option<std::ops::Range<u64>>, String> {
         let range = match self {
@@ -602,6 +630,14 @@ mod tests {
             span_years: 30,
             tiered: true,
         };
+        for boundary in [SHORT_HORIZON_SECS, MEDIUM_HORIZON_SECS] {
+            let start = boundary - 613;
+            let end = boundary + 4011;
+            let counted = (start..end)
+                .filter(|&t| tiered_public_pulse(0, t).unwrap() == t)
+                .count() as u64;
+            assert_eq!(count_tiered_pulses(start, end, 0), counted);
+        }
         let r30 = p30.range().unwrap().unwrap();
         assert_eq!(p30.align_public_pulse(r30.start + 1).unwrap() % PULSE_SHORT_SECS, 0);
         assert_eq!(

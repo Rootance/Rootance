@@ -10,7 +10,7 @@
 //!   hash commitment to the packed `(S_{r,i}, E_{r,i})` under `member_share_roots[i]` (a linear
 //!   image `A * S + E` would not bind it: any `(S', PK - A * S')` reproduces the same image), and the
 //!   reconstructed short pair `(s_r, e_r)` is verified on L1 via `||s_r||_inf, ||e_r||_inf <= 124`
-//!   and `A * s_r + e_r == pk_r (mod Q_MLDSA)` (unique by MSIS hardness, zero subset grinding).
+//!   and `A * s_r + e_r == pk_r (mod Q_MLDSA)` (binding to a unique bounded opening is a computational assumption).
 //! - **Deterministic zero decryption failure**: over `R_Q = Z_Q[X]/(X^256 + 1)` with
 //!   `Q = Q_MLDSA = 8,380,417`, `K = 6` (`n = 1,536`, `208.2b` classical / `188.9b` quantum
 //!   Core-SVP even with only 1 honest dealer), `CBD_4` noise, up to `31` dealers (`||s||_inf <= 124`),
@@ -1736,6 +1736,10 @@ pub fn reconstruct_beacon_round_secret(
     let mut valid_shares = BTreeMap::<NodeId, ([Poly; BEACON_PKE_K], [Poly; BEACON_PKE_K])>::new();
     let mut bad_members = BTreeSet::new();
     for share in reveals {
+        // Late responses from other rounds are neither votes nor fault evidence.
+        if share.round != pk.round || share.batch_id != pk.batch_id {
+            continue;
+        }
         let Some(auth_pk) = member_auth_pks.get(&share.node_id) else {
             continue;
         };
@@ -2096,6 +2100,27 @@ mod tests {
             vaults[&7].reveal_round(chain_id, 4, &auth_seeds[&7]).unwrap(),
             vaults[&15].reveal_round(chain_id, 4, &auth_seeds[&15]).unwrap(),
         ];
+
+        let stale = vaults[&2]
+            .reveal_round(chain_id, 3, &auth_seeds[&2])
+            .unwrap();
+        let mut mixed = vec![stale];
+        mixed.extend_from_slice(&reveals[1..]);
+        let (_, faults) =
+            reconstruct_beacon_round_secret(chain_id, &manifest, pk4, proof4, &mixed, &auth_pks)
+                .unwrap();
+        assert!(faults.is_empty());
+        assert!(reconstruct_beacon_round_secret(
+            chain_id,
+            &manifest,
+            pk4,
+            proof4,
+            &mixed[..3],
+            &auth_pks
+        )
+        .err()
+        .unwrap()
+        .contains("INSUFFICIENT_VALID_SHARES"));
 
         let (sk4, accused) = reconstruct_beacon_round_secret(
             chain_id, &manifest, pk4, proof4, &reveals, &auth_pks,

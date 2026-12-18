@@ -22,7 +22,7 @@ For example, a deployment tool can encrypt a bootstrap secret for a domain befor
 | [Verify a Merkle Tree Certificate (MTC)](docs/merkle-tree-certificates.md) | Check an inclusion proof against a cosigned checkpoint or a previously trusted landmark. Export the evidence for offline verification. |
 | [Encrypt for an identity](docs/pq-vetkd.md) | Use the master public key to encrypt offline. PQ-vetKD controls who can obtain a decryption key for an account or verified identity. |
 | [Can a node operator steal the master key?](docs/master-key-custody-explained.md) | Plain-language guide to dealerless threshold custody, 4-layer signer vaults, proactive resharing, insider attack scenarios and honest security boundaries. |
-| [PQ-vetKD research](docs/research/pq-vetkd/README.md) | Reproduce the conditional correctness bound, the 17-bit rounding experiment, master isolation tests and cache measurements. |
+| [PQ-vetKD research](docs/research/pq-vetkd/README.md) · [Chinese paper (PDF)](docs/research/pq-vetkd/paper.zh-CN.pdf) | Reproduce the conditional correctness bound, the 17-bit rounding experiment, signed per-master extraction, cross-epoch dispute recovery and cache measurements. |
 | [Use consensus time and randomness](docs/trusted-time-and-randomness-beacon.md) | Timestamp a file digest, schedule public decryption at a UTC time or verify a randomness beacon. |
 | [Verify ledger state](docs/merkle-tree-blocks.md) | A light client checks a record against a finalized block. Merkle Tree Blocks (MTB) let it verify historical headers against a cached landmark. |
 

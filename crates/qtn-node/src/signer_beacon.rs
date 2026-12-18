@@ -6,9 +6,8 @@
 //! ([`BeaconMemberBatchVault`]), encrypted at rest under a key derived from its vault auth seed.
 //! The driver only relays sealed shares and public contributions.
 //!
-//! Trust caveat: recipients' transport keys and the reveal timing come from the driver, which in
-//! the current deployment model already spawns the workers and holds their passphrases. A worker
-//! does not independently verify that a round's collection window has closed before revealing.
+//! The local driver provisions recipients and holds worker passphrases. Each worker independently
+//! verifies the certified freeze, batch and local share commitment before releasing its share.
 
 use crate::signer_vault::SignerVaultData;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -382,8 +381,12 @@ pub fn reveal(
     dir: &Path,
     batch_id: u64,
     round: u64,
+    expected_root: &[u8; 32],
 ) -> Result<BeaconRevealShare, String> {
     let vault = load_vault(chain_id, dir, data, batch_id)?;
+    if vault.share_root() != *expected_root {
+        return Err("local beacon share differs from finalized commitment".into());
+    }
     let mut seed = Zeroizing::new([0u8; 32]);
     seed.copy_from_slice(data.auth_sk_seed.as_slice());
     vault.reveal_round(chain_id, round, &seed)
@@ -460,7 +463,7 @@ mod tests {
 
         // 1. Accept batch 1 (cold start, no active batch yet); check 0600 permissions & reveal.
         let (p1, s1) = deal_for_m1(1, 1);
-        accept(chain_id, &m1, &dir, &p1, &s1, None).unwrap();
+        let root1 = accept(chain_id, &m1, &dir, &p1, &s1, None).unwrap();
         let v1_path = vault_path(&dir, 1);
         assert!(v1_path.is_file());
         #[cfg(unix)]
@@ -469,7 +472,8 @@ mod tests {
             let mode = std::fs::metadata(&v1_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "beacon share vault must be chmod 0600");
         }
-        reveal(chain_id, &m1, &dir, 1, 1).unwrap();
+        assert!(reveal(chain_id, &m1, &dir, 1, 1, &[0; 32]).is_err());
+        reveal(chain_id, &m1, &dir, 1, 1, &root1).unwrap();
 
         // 2. Refuse to overwrite active batch 1.
         assert!(accept(chain_id, &m1, &dir, &p1, &s1, Some(1))
@@ -484,18 +488,18 @@ mod tests {
             v1_path.is_file(),
             "active on-chain batch-1.vault must be preserved when accepting batch 3"
         );
-        reveal(chain_id, &m1, &dir, 1, 2).unwrap();
+        reveal(chain_id, &m1, &dir, 1, 2, &root1).unwrap();
 
         // 4. Once on-chain active batch advances to 3, accepting batch 4 prunes superseded batch 1.
         let (p4, s4) = deal_for_m1(4, 5);
-        accept(chain_id, &m1, &dir, &p4, &s4, Some(3)).unwrap();
+        let root4 = accept(chain_id, &m1, &dir, &p4, &s4, Some(3)).unwrap();
         assert!(!v1_path.exists(), "superseded batch-1.vault should now be pruned");
         assert!(vault_path(&dir, 3).is_file());
         assert!(vault_path(&dir, 4).is_file());
 
         // 5. Rotating epoch `kem_dk` cryptographically erases leftover vault files.
         m1.kem_dk[0] ^= 0xFF;
-        assert!(reveal(chain_id, &m1, &dir, 4, 5)
+        assert!(reveal(chain_id, &m1, &dir, 4, 5, &root4)
             .unwrap_err()
             .contains("failed authentication"));
 

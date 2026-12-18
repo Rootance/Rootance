@@ -232,6 +232,15 @@ pub fn timelock_utc_key_scoped_state_key(
     state_db_key(NS_BEACON, &id)
 }
 
+/// Records a previously authorized public pulse whose delivery failed. Retrying it uses free capacity.
+pub fn spent_pulse_state_key(key: &Hash256, secs: u64) -> Hash256 {
+    let mut name = [0; 44];
+    name[..4].copy_from_slice(b"VPS|");
+    name[4..36].copy_from_slice(key);
+    name[36..].copy_from_slice(&secs.to_be_bytes());
+    state_db_key(NS_BEACON, &name)
+}
+
 /// Ephemeral threshold RLWE-PKE `StrongBeacon` batch record key (`"EBATCH|" || batch_id_be8`).
 #[inline]
 pub fn beacon_batch_state_key(batch_id: u64) -> Hash256 {
@@ -374,7 +383,12 @@ pub struct GlobalEconomicsState {
     /// Active ephemeral threshold RLWE-PKE batch ID covering `StrongBeacon` rounds without
     /// consuming any Module-MP12 `PQ-vetKD` master key derivations (Phase 4 Scheme A).
     pub active_beacon_batch_id: Option<u64>,
+    /// Nonempty frozen ephemeral round (batch, round, committed seed set).
+    pub frozen_beacon: Option<(u64, u64, ByteArray<32>)>,
 }
+
+/// Certified per-pair PRF commitments in one master and epoch.
+pub type VetKdPairRoots = BTreeMap<(u32, u32), ByteArray<32>>;
 
 /// Authenticated per-master `PQ-vetKD` registry record stored under `NS_VETKD_KEY` (`id = [2, K]`).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -402,6 +416,14 @@ pub struct VetKdMasterRecord {
     #[cbor(key = 11)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub epoch_slots_used: BTreeMap<u64, u64>,
+    /// Quorum-attested slot count provisioned per epoch. Older records use the original default.
+    #[cbor(key = 12)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_slots: Option<u64>,
+    /// Pair roots are domain-separated by K. Legacy offline-only records omit this map.
+    #[cbor(key = 13)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pair_commitments: VetKdPairRoots,
 }
 
 /// Compact summary row inside [`VetKdDirectorySummary`] (`id = [0]` under `NS_VETKD_KEY`).
@@ -625,6 +647,12 @@ pub struct TimestampAnchorRecord {
 /// Discriminated record stored under `NS_BEACON`.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum BeaconNamespaceEntry {
+    SpentPublicPulse {
+        #[cbor(key = 6)]
+        master_key_id: ByteArray<32>,
+        #[cbor(key = 7)]
+        unlock_unix_secs: u64,
+    },
     StrongBeacon {
         #[cbor(key = 1)]
         strong_beacon: StrongBeaconRecord,
@@ -650,6 +678,10 @@ pub enum BeaconNamespaceEntry {
 impl BeaconNamespaceEntry {
     pub fn state_key(&self) -> Hash256 {
         match self {
+            Self::SpentPublicPulse {
+                master_key_id,
+                unlock_unix_secs,
+            } => spent_pulse_state_key(master_key_id, *unlock_unix_secs),
             Self::DacmeCheckpoint { anchor } => dacme_anchor_state_key(anchor.height),
             Self::StrongBeacon { strong_beacon } => beacon_round_state_key(strong_beacon.round),
             Self::PublicTimelockKey { timelock_key } => match timelock_key.master_key_id {
@@ -730,9 +762,29 @@ struct GlobalEconomicsStateWire {
     #[cbor(key = 37)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     active_beacon_batch_id: Option<u64>,
+    #[cbor(key = 38)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frozen_beacon: Option<(u64, u64, ByteArray<32>)>,
 }
 
 impl GlobalEconomicsState {
+    pub fn require_frozen_beacon(
+        &self,
+        height: u64,
+        batch: u64,
+        round: u64,
+        root: ByteArray<32>,
+    ) -> Result<(), String> {
+        if self.height != height
+            || self.active_beacon_batch_id != Some(batch)
+            || self.latest_strong_beacon_round.checked_add(1) != Some(round)
+            || self.frozen_beacon != Some((batch, round, root))
+        {
+            return Err("BEACON_FREEZE_PROOF_MISMATCH".into());
+        }
+        Ok(())
+    }
+
     pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
         self.to_canonical_bytes_into(&mut out)?;
@@ -768,6 +820,7 @@ impl GlobalEconomicsState {
             active_beacon_round_start_height: self.active_beacon_round_start_height,
             active_beacon_round_start_slot: self.active_beacon_round_start_slot,
             active_beacon_batch_id: self.active_beacon_batch_id,
+            frozen_beacon: self.frozen_beacon,
         };
         cbor2::to_canonical_vec_into(&wire, out)
             .map_err(|e| format!("encode GlobalEconomicsState: {e}"))
@@ -804,6 +857,7 @@ impl GlobalEconomicsState {
             active_beacon_round_start_height: wire.active_beacon_round_start_height,
             active_beacon_round_start_slot: wire.active_beacon_round_start_slot,
             active_beacon_batch_id: wire.active_beacon_batch_id,
+            frozen_beacon: wire.frozen_beacon,
         })
     }
 }

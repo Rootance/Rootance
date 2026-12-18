@@ -203,7 +203,7 @@ impl<E: Context> IsolatedSignerVault<E> {
         Ok((state, d.session_id, d.slot_id, round0_msg))
     }
 
-    /// Optimistic (`0`-STARK, `< 1.5 ms`) encrypted share derivation after Oblivious `SampleG` (`VK-06`, `V02`).
+    /// Optimistic encrypted share derivation after oblivious SampleG. Imported shares sync dispute inputs before return.
     pub(crate) async fn derive_once(
         &mut self,
         auth: &VerifiedOrder,
@@ -274,6 +274,20 @@ impl<E: Context> IsolatedSignerVault<E> {
         let claim = contrib.claim()?;
         // `V02`: Persist `(decision, epoch, session_id, slot_id, delta_z_digest, transcript_digest, output_digest)`
         // durably in `vault_meta` BEFORE returning the optimistic share!
+        if self.imported_mode() {
+            self.save_dispute_input(
+                &frame,
+                &crate::signer_vault::DisputeInput {
+                    decision: d.clone(),
+                    input: qtn_core::pq_vetkd::protocol::ShareInput::from_call(call, d)?,
+                    mpk: mpk.clone(),
+                    versions: auth.state.pair_versions.clone(),
+                    delta: ByteBuf::from(delta_z_packed.to_vec()),
+                    ciphertext: ciphertext.clone(),
+                },
+            )
+            .await?;
+        }
         self.record_frame_binding(
             &frame,
             &VetKdDerivedBinding {
@@ -407,7 +421,6 @@ impl<E: Context> IsolatedSignerVault<E> {
         if prior.binding_digest != frame.binding_digest {
             return Err("conflicting WAL reservation for post-delivery dispute".into());
         }
-        let decision_hash = hash("VetKdDecision", d)?;
         let delta_z_digest = compute_vetkd_delta_z_digest(delta_z_packed);
         let Some(binding) = self.frame_binding(&frame)? else {
             return Err("VETKD_DISPUTE_MISSING_PERSISTED_BINDING".into());
@@ -419,6 +432,45 @@ impl<E: Context> IsolatedSignerVault<E> {
         {
             return Err("VETKD_DISPUTE_DELTA_Z_BINDING_MISMATCH".into());
         }
+        if frame.epoch != self.data.epoch {
+            let proof = self.archived_dispute(&frame, input).await?;
+            if proof.claim()?.output_digest != binding.output_digest
+                || proof.delta_z_packed.as_slice() != delta_z_packed
+            {
+                return Err("VETKD_DISPUTE_OUTPUT_DIGEST_DRIFT".into());
+            }
+            return Ok(proof);
+        }
+        let ciphertext = if self.imported_mode() {
+            self.retained_ciphertext(&frame, input).await?
+        } else {
+            None
+        };
+        self.prove_current_bound_delivery(
+            d,
+            input,
+            mpk,
+            pair_versions,
+            delta_z_packed,
+            ciphertext.as_ref(),
+        )
+        .await
+    }
+
+    pub(crate) async fn prove_current_bound_delivery(
+        &mut self,
+        d: &VetKdDecision,
+        input: &qtn_core::pq_vetkd::protocol::ShareInput,
+        mpk: &PqVetKdMasterPublicKey,
+        pair_versions: &BTreeMap<(u32, u32), u64>,
+        delta_z_packed: &[u8],
+        ciphertext: Option<&qtn_core::pq_vetkd::PqVetKdCiphertext>,
+    ) -> Result<Contribution, String> {
+        let frame = derivation_frame(d)?;
+        let binding = self
+            .frame_binding(&frame)?
+            .ok_or("missing delivery binding")?;
+        let decision_hash = frame.binding_digest;
         let rep = self.load_cached_vetkd_share(d.attempt.exec_epoch, mpk)?;
         let key = MlDsa65PrivateKey::from_seed_bytes(*self.data.auth_sk_seed);
         let session = Session {
@@ -433,10 +485,13 @@ impl<E: Context> IsolatedSignerVault<E> {
             master: mpk,
             scope: &input.scope,
             identity: &input.identity,
-            ct: None,
+            ct: ciphertext,
             tpk: &input.tpk,
             versions: pair_versions,
         };
+        if &session.share_input()? != input {
+            return Err("VETKD_DISPUTE_INPUT_MISMATCH".into());
+        }
         self.open_reserved_slot(&rep, &frame).await?;
         let contrib = session.prove_bound_dispute(
             &rep,
@@ -670,7 +725,7 @@ impl<E: Context> IsolatedSignerVault<E> {
         Ok(digest)
     }
 }
-fn derivation_frame(d: &VetKdDecision) -> Result<ConsumedNonceFrame, String> {
+pub(crate) fn derivation_frame(d: &VetKdDecision) -> Result<ConsumedNonceFrame, String> {
     let c = &d.attempt.order;
     Ok(ConsumedNonceFrame {
         kind: Kind::VetKdSession,

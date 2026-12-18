@@ -8774,6 +8774,15 @@ fn handle_http_connection(
                 return;
             };
             let vreq = match serde_json::from_slice::<KeyedVetKdDeriveHttpRequest>(&payload) {
+                Ok(keyed)
+                    if hex::decode(&keyed.master_key_id)
+                        .ok()
+                        .and_then(|raw| <[u8; 32]>::try_from(raw).ok())
+                        .is_some_and(|key| st.chain.vetkd_masters.contains_key(&key)) =>
+                {
+                    send_acme_problem(&mut stream, &mut st, 409, "urn:qtn:error:simplexOrderRequired", "Submit a signed DeriveVetKdByKey order to POST /chain/tx on the Simplex gateway");
+                    return;
+                }
                 Ok(keyed) => match keyed.resolve(
                     &st.chain.chain_id,
                     &st.chain.threshold_accounting.master.master_key_id,

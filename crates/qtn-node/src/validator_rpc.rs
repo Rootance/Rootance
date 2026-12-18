@@ -51,7 +51,7 @@ fn body_limit(method: &str, path: &str, default: usize) -> usize {
     match (method, path, default) {
         (
             "POST",
-            "/rpc/tx" | "/chain/tx" | "/rpc/tx/batch" | "/chain/tx/batch",
+            "/rpc/tx" | "/chain/tx" | "/pki/vetkd/derive" | "/rpc/tx/batch" | "/chain/tx/batch",
             MAX_RPC_BODY_BYTES,
         ) => MAX_TX_HTTP_BYTES,
         (

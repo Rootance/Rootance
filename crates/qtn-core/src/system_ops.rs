@@ -292,6 +292,9 @@ pub enum SystemOp {
             ByteArray<32>,
             std::collections::BTreeMap<crate::shamir::NodeId, ByteArray<32>>,
         >,
+        #[cbor(key = 51)]
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        master_pairs: std::collections::BTreeMap<ByteArray<32>, crate::state_delta::VetKdPairRoots>,
         #[cbor(key = 46)]
         readiness_signatures: std::collections::BTreeMap<crate::shamir::NodeId, ByteBuf>,
     },
@@ -985,7 +988,9 @@ impl QuantumTrustChain {
                 height,
                 readiness_signatures,
             } => {
-                future_height(*height)?;
+                if Some(*height) != self.height.checked_add(1) {
+                    return Err("INVALID_TRANSITION_HEIGHT".into());
+                }
                 self.transition_vetkd_master_status(
                     target_master_key_id.as_ref(),
                     *new_status,
@@ -997,11 +1002,13 @@ impl QuantumTrustChain {
             SystemOp::CompleteVetKdBatchHandover {
                 target_epoch,
                 master_anchors,
+                master_pairs,
                 readiness_signatures,
             } => {
                 self.complete_vetkd_batch_handover(
                     *target_epoch,
                     master_anchors,
+                    master_pairs,
                     readiness_signatures,
                     dirty.as_deref_mut(),
                 )?;

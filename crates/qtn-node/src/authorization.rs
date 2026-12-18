@@ -216,6 +216,7 @@ pub struct VerifiedOrder {
     pub(crate) members: BTreeMap<u32, qtn_core::committee::L2SignerRegistration>,
     pub(crate) usage: u64,
     pub(crate) epoch_slots_used: u64,
+    pub(crate) registered_mpk: Option<qtn_core::pq_vetkd::PqVetKdMasterPublicKey>,
     pub(crate) action: Hash,
     pub(crate) expected: Hash,
 }
@@ -283,6 +284,12 @@ impl VerifiedHead {
             DecodedStateEntry::Account(a) => encode_acct_value(a)?,
             DecodedStateEntry::PendingSyscall(c) => encode_syscall_value(c)?,
             DecodedStateEntry::Global(g) => encode_global_value(g)?,
+            DecodedStateEntry::BeaconEntry(b) => {
+                qtn_core::state_delta::encode_beacon_entry_value(b)?
+            }
+            DecodedStateEntry::VetKdMaster(m) => {
+                qtn_core::state_delta::encode_vetkd_master_value(m)?
+            }
             DecodedStateEntry::CommitteeEpoch(s) => encode_comm_value(s)?,
             DecodedStateEntry::L2Signer(r) => encode_signer_value(r)?,
             DecodedStateEntry::Certificate { smt_key, state } => encode_cert_value(smt_key, state)?,
@@ -292,6 +299,29 @@ impl VerifiedHead {
             return Err("noncanonical state proof".into());
         }
         Ok(entry)
+    }
+
+    pub(crate) fn registered_master(
+        &self,
+        proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
+        call: &QueuedThresholdSyscall,
+        usage: &qtn_core::threshold::Accounting,
+    ) -> Result<Option<qtn_core::state_delta::VetKdMasterRecord>, String> {
+        let e = call.execution().ok_or("missing execution")?;
+        if e.registered_hold.is_none() {
+            return Ok(None);
+        }
+        if !usage.vetkd_active()
+            || e.context.key_slot != qtn_core::committee::ThresholdKeySlot::VetKd
+            || e.context.key_id == usage.master.master_key_id
+        {
+            return Err("invalid registered master order".into());
+        }
+        let key = qtn_core::state_delta::vetkd_master_state_key(&e.context.key_id);
+        let DecodedStateEntry::VetKdMaster(master) = self.lookup(proofs, key)? else {
+            return Err("missing authenticated master".into());
+        };
+        Ok(Some(master))
     }
 
     /// Reject malformed or incomplete source responses before selecting a
@@ -321,6 +351,11 @@ impl VerifiedHead {
             else {
                 return Err("missing order".into());
             };
+            if let Some(e) = call.execution().filter(|e| e.registered_hold.is_some()) {
+                keys.push(qtn_core::state_delta::vetkd_master_state_key(
+                    &e.context.key_id,
+                ));
+            }
             if let Some(spec) = call.execution().and_then(|e| e.spec.as_ref()) {
                 keys.push(cert_state_key(&qtn_core::mtc_plants::cert_smt_key(
                     &spec.issuer_ski,
@@ -397,6 +432,9 @@ impl VerifiedHead {
             return Err("wrong genesis issuer".into());
         }
         usage.validate(self.trust.anchor.vetkd_mpk.master_key_id()?)?;
+        let registered = self.registered_master(proofs, &call, usage)?;
+        let scoped = registered.as_ref().map(|r| r.order_accounting(usage));
+        let usage = scoped.as_ref().unwrap_or(usage);
         call.validate_pending(&self.chain, usage, issuer)?;
         let e = call.execution().ok_or("missing execution")?;
         if proposal.is_some() {
@@ -421,6 +459,10 @@ impl VerifiedHead {
         let DecodedStateEntry::CommitteeEpoch(state) = lookup(comm_state_key(e.context.key_slot))?
         else {
             return Err("missing committee".into());
+        };
+        let state = match &registered {
+            Some(r) => r.order_committee(&state)?,
+            None => state,
         };
         let target = if let Some(t) = &e.self_test {
             qtn_core::threshold::candidate(&state, t.rotation, self.height)?
@@ -601,6 +643,7 @@ impl VerifiedHead {
             })
             .collect();
         Ok(VerifiedOrder {
+            registered_mpk: registered.map(|r| r.mpk),
             head: self.digest,
             call,
             started: self.started,
@@ -1048,6 +1091,81 @@ fn rotated_roster_survives_restart_and_abort_restores_prior_epoch() {
 }
 
 impl VerifiedHead {
+    fn historical_record(
+        &self,
+        proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
+        id: Id,
+    ) -> Result<qtn_core::threshold_history::EvidenceRecord, String> {
+        let DecodedStateEntry::ThresholdHistory(r) = self.lookup(proofs, history_state_key(&id))?
+        else {
+            return Err("missing historical record".into());
+        };
+        r.validate()?;
+        if r.until < self.height || r.id != id {
+            return Err("expired history".into());
+        }
+        Ok(r.body)
+    }
+
+    pub(crate) fn historical_delivery(
+        &self,
+        proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
+        anchor: Id,
+        node: u32,
+    ) -> Result<
+        (
+            qtn_core::threshold::VetKdDecision,
+            qtn_core::committee::CommitteeEpochState,
+            Id,
+            Id,
+        ),
+        String,
+    > {
+        use qtn_core::threshold_history::EvidenceRecord;
+        let EvidenceRecord::VetKdDelivery {
+            derivation_anchor,
+            response_deadline_height,
+            resolved,
+            output_digests,
+            proven_signers,
+            ..
+        } = self.historical_record(proofs, anchor)?
+        else {
+            return Err("not a delivery".into());
+        };
+        if resolved
+            || response_deadline_height == 0
+            || self.height >= response_deadline_height
+            || proven_signers.contains(&node)
+        {
+            return Err("no open delivery challenge".into());
+        }
+        let output = *output_digests
+            .get(&node)
+            .ok_or("holder has no certified output")?;
+        let EvidenceRecord::Derivation {
+            derivation,
+            roster,
+            input_digest,
+        } = self.historical_record(proofs, derivation_anchor)?
+        else {
+            return Err("missing original derivation".into());
+        };
+        let EvidenceRecord::Committee { state, .. } = self.historical_record(proofs, roster)?
+        else {
+            return Err("missing original roster".into());
+        };
+        if derivation.attempt.order.chain_id != self.chain
+            || state.epoch != derivation.attempt.exec_epoch
+            || state.key_slot != qtn_core::committee::ThresholdKeySlot::VetKd
+            || !derivation.signers.contains(&node)
+        {
+            return Err("wrong historical delivery".into());
+        }
+        self.still_fresh()?;
+        Ok((derivation, state, input_digest, output))
+    }
+
     pub(crate) fn historical_batch(
         &self,
         proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
@@ -1061,18 +1179,7 @@ impl VerifiedHead {
         String,
     > {
         use qtn_core::threshold_history::EvidenceRecord;
-        let read = |id: Id| {
-            let DecodedStateEntry::ThresholdHistory(r) =
-                self.lookup(proofs, history_state_key(&id))?
-            else {
-                return Err("missing historical record".to_string());
-            };
-            r.validate()?;
-            if r.until < self.height || r.id != id {
-                return Err("expired history".into());
-            }
-            Ok(r.body)
-        };
+        let read = |id| self.historical_record(proofs, id);
         let EvidenceRecord::Batch {
             signing, roster, ..
         } = read(anchor)?

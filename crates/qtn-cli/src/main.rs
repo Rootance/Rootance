@@ -8,7 +8,7 @@
 //!   `burn-gas`, `transfer-gas`, `transfer`, `bond`, `unbond`, `claim`, `delegate`, `undelegate`,
 //!   `add-key`, `revoke-key`, `register-account`, `set-guardian`
 //! - Track B **`PQ-ICCSA`** register / rotate / get / revoke (JWS authenticated)
-//! - Track B **Module-MP12 Offline `PQ-vetKD` V3** (`vetkd keygen-tpk|encrypt|extract-key|recover-key|decrypt|derive`)
+//! - Track B **Module-MP12 Offline `PQ-vetKD` V3** (`vetkd keygen-tpk|encrypt|request-key|extract-key|recover-key|decrypt|derive`)
 //! - Dual-Track **IETF PLANTS MTC** (`draft-ietf-plants-merkle-tree-certs-09`) `C2SP mtc-tlog` fetch
 //! - Offline cryptographic **`verify cert`** (RFC 9881 `ML-DSA-65`) and **`mtc-verify` / `verify mtc`**
 //!   (mandatory clock-anchored 12-step IETF PLANTS verifier for Standalone & 0-sig Landmark-Relative MTCs)
@@ -437,6 +437,27 @@ fn http_until(
     })
 }
 
+fn vetkd_receipt_aggregate(
+    status: &Value,
+    call_id: u64,
+) -> Result<AggregatedEncryptedVetKdShare, String> {
+    let key = qtn_core::state_delta::receipt_state_key(call_id);
+    let encoded = status["encoded_value_hex"]
+        .as_str()
+        .ok_or("missing receipt value")?;
+    let bytes = hex::decode(encoded).map_err(|e| e.to_string())?;
+    let qtn_core::state_delta::DecodedStateEntry::CompletedReceipt(
+        qtn_core::chain_kernel::ThresholdSyscallReceipt::VetKdDerived {
+            aggregated_share, ..
+        },
+    ) = qtn_core::state_delta::decode_state_db_entry(&key, &bytes)?
+    else {
+        return Err("expected a delivered vetKD receipt".into());
+    };
+    aggregated_share.validate()?;
+    Ok(aggregated_share)
+}
+
 // QMDB and Simplex stay in the optional local validator binary. Only
 // explicitly pinned local keys are passed into its offline verifier.
 fn verify_threshold_status(
@@ -712,7 +733,11 @@ fn submit_signed_tx(
     use_cbor: bool,
 ) -> Result<(), String> {
     let tx = key.sign_passkey_tx_payload(chain_id, nonce, payload)?;
-    let url = format!("{}/chain/tx", base_url);
+    let path = match &tx.payload {
+        SystemPrimitivePayload::DeriveVetKdByKey { .. } => "/pki/vetkd/derive",
+        _ => "/chain/tx",
+    };
+    let url = format!("{base_url}{path}");
     let resp = if use_cbor {
         let cbor = cbor2::to_canonical_vec(&tx).map_err(|e| e.to_string())?;
         http_request("POST", &url, Some("application/cbor"), Some("application/json"), &cbor)?
@@ -752,7 +777,7 @@ NOTE ON ACCOUNT IDS:
   --id=-xxx or --to=-xxx.
 
 COMMANDS:
-  threshold status --call-id <id> --url <gateway> [--validator-keys <keys.json> --chain-id <chain> [--dev]]
+  threshold status --call-id <id> --url <gateway> [--aggregate-out <agg.cbor>] [--validator-keys <keys.json> --chain-id <chain> [--dev]]
       Fetch the pending order or receipt and its unverified QMDB proof.
   threshold order --cbor-file <order.cbor> --url <gateway>
       Submit a signed protocol 21 GatewayOrder. HTTP 202 only confirms queue admission.
@@ -823,8 +848,8 @@ COMMANDS:
       & `/consistency` proofs before trusting any Landmark (`§7.4`), and enforces CA-signed fresh
       revocation & retired-generation status.
 
-  vetkd <keygen-tpk|verify-key|encrypt|extract-key|recover-key|decrypt|derive|timelock-encrypt|timelock-decrypt>
-      verify-key       --chain-id <id> --key-id <64-hex> --min-height <h> --consensus-pk-digest <64-hex> --out <mpk.cbor>
+  vetkd <keygen-tpk|verify-key|encrypt|request-key|extract-key|recover-key|decrypt|derive|timelock-encrypt|timelock-decrypt>
+      verify-key       --chain-id <id> --key-id <64-hex> --min-height <h> --consensus-pk-digest <64-hex> --out <mpk.cbor> [--record-out <record.cbor>]
       keygen-tpk       --out-tpk <tpk.cbor> --out-tsk <tsk.cbor>
       encrypt          [--mpk <mpk.cbor|json>] [--key <key.json>] [--scope-account <id> | --scope-domain <uri> | --scope-timelock <h> | --scope-timelock-utc <secs>] --suffix <id> --message <text> --out <ct.json|cbor>
                        [--envelope --chain-id <id>] (explicit typed scope, canonical CBOR)
@@ -834,7 +859,8 @@ COMMANDS:
       decrypt          --mpk <mpk.cbor|json> --sk-id <sk_id.cbor> --ct <ct.json|cbor>
                        [--envelope --chain-id <id>] (requires a matching MPK and identity key)
       derive           --key <key.json> --ct <ct.json>
-      timelock-encrypt --mpk <mpk.cbor|json> --unlock-utc <unix_secs> [--public-pulse] [--chain-id <id>] [--identity <id>] (--in <plain> | --message <text>) --out <ct.cbor|json>
+      request-key --key <passkey.json> --mpk <pinned.cbor> [--master-key-id <hex>] [--scope-account <id> | --scope-timelock-utc <secs>] [--suffix <id>] (--tpk <public.cbor> | --public-tpk)
+      timelock-encrypt --mpk <mpk.cbor|json> --unlock-utc <unix_secs> [--public-pulse --master-record <record.cbor> | --public-pulse --legacy-k0] [--chain-id <id>] [--identity <id>] (--in <plain> | --message <text>) --out <ct.cbor|json>
                        [--envelope] [--master-key-id <64hex>] (either selects canonical CBOR)
       timelock-decrypt --mpk <mpk.cbor|json> [--key <tl_key.cbor|json>] --in <ct.cbor|json> [--out <plain>]
                        [--chain-id <id>] [--envelope] [--master-key-id <64hex>] (auto-detects envelopes, fetches public key material if --key is omitted)
@@ -2006,7 +2032,13 @@ fn run() -> Result<(), String> {
                     deadline,
                 )?;
             } else {
-                println!("{}", serde_json::json!({"verified":false,"response":data}));
+                println!("{}", serde_json::json!({"verified":false,"response":&data}));
+            }
+            if let Some(out) = get_opt_checked(&args, "--aggregate-out")? {
+                let id = status_id.ok_or("--aggregate-out requires threshold status")?;
+                let aggregated_share = vetkd_receipt_aggregate(&data, id)?;
+                let bytes = cbor2::to_canonical_vec(&aggregated_share).map_err(|e| e.to_string())?;
+                fs::write(out, bytes).map_err(|e| e.to_string())?;
             }
         }
         "keygen" => {
@@ -2556,7 +2588,7 @@ fn run() -> Result<(), String> {
                 _ => args
                     .get(1)
                     .map(String::as_str)
-                    .ok_or("vetkd requires keygen-tpk|verify-key|encrypt|extract-key|recover-key|decrypt|derive")?,
+                    .ok_or("vetkd requires keygen-tpk|verify-key|encrypt|request-key|extract-key|recover-key|decrypt|derive")?,
             };
             match sub {
                 "verify-key" => {
@@ -2584,12 +2616,24 @@ fn run() -> Result<(), String> {
                     let body: serde_json::Value =
                         serde_json::from_slice(&response.body).map_err(|e| e.to_string())?;
                     let (height, mpk) = if body.get("masterKeyId").is_some() {
-                        let (h, _rec, validated) =
-                            qtn_core::light_client::verify_vetkd_master_json(
-                                &body, &chain, minimum, &pin, &key,
-                            )?;
+                        let (h, rec, validated) = qtn_core::light_client::verify_vetkd_master_json(
+                            &body, &chain, minimum, &pin, &key,
+                        )?;
+                        if let Some(file) = get_opt_checked(&args, "--record-out")? {
+                            if file == out {
+                                return Err("--record-out and --out must be distinct".into());
+                            }
+                            fs::write(
+                                file,
+                                cbor2::to_canonical_vec(&rec).map_err(|e| e.to_string())?,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        }
                         (h, validated)
                     } else {
+                        if get_opt_checked(&args, "--record-out")?.is_some() {
+                            return Err("legacy K0 has no registered master record".into());
+                        }
                         qtn_core::light_client::verify_vetkd_legacy_key_json(
                             &body, &chain, minimum, &pin, &key,
                         )?
@@ -2697,6 +2741,49 @@ fn run() -> Result<(), String> {
                         wire_len,
                         out
                     );
+                }
+                "request-key" => {
+                    let kf = KeyFile::load(
+                        &get_opt_checked(&args, "--key")?.ok_or("request-key requires --key")?,
+                    )?;
+                    let (mpk, _) = timelock_mpk(&args, &base_url, true)?;
+                    let owner = kf.account_id()?;
+                    let scope = resolve_cli_vetkd_scope(&args)?
+                        .unwrap_or(VetKdIdentityScope::AccountPrivate { owner });
+                    let (chain, nonce) = fetch_next_nonce(&base_url, &owner.to_string())?;
+                    if get_opt_checked(&args, "--chain-id")?
+                        .is_some_and(|expected| expected != chain)
+                    {
+                        return Err("chain id mismatch".into());
+                    }
+                    let suffix = get_opt_checked(&args, "--suffix")?.unwrap_or_default();
+                    let (_, identity) = scope.extraction_input(&chain, &suffix)?;
+                    let transport = if has_flag(&args, "--public-tpk") {
+                        if get_opt_checked(&args, "--tpk")?.is_some() {
+                            return Err("choose one transport key".into());
+                        }
+                        TransportKeyRef::PublicDeterministic
+                    } else {
+                        let path = get_opt_checked(&args, "--tpk")?
+                            .ok_or("request-key requires --tpk or --public-tpk")?;
+                        let tpk = cbor2::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
+                            .map_err(|e| e.to_string())?;
+                        TransportKeyRef::Inline { tpk }
+                    };
+                    transport.resolve_legacy(&chain, &scope, identity)?;
+                    submit_signed_tx(
+                        &base_url,
+                        &chain,
+                        nonce,
+                        &kf,
+                        SystemPrimitivePayload::DeriveVetKdByKey {
+                            master_key_id: mpk.master_key_id()?.into(),
+                            sub_identity: identity.to_owned(),
+                            scope,
+                            transport,
+                        },
+                        true,
+                    )?;
                 }
                 "extract-key" => {
                     let kp = get_opt(&args, "--key")
@@ -2973,7 +3060,34 @@ fn run() -> Result<(), String> {
                         {
                             return Err("--public-pulse requires the public identity".into());
                         }
-                        let aligned = qtn_core::pq_vetkd::lifecycle::public_pulse(requested)?;
+                        let aligned = if let Some(file) = get_opt_checked(&args, "--master-record")?
+                        {
+                            let record: qtn_core::state_delta::VetKdMasterRecord =
+                                cbor2::from_slice(&fs::read(file).map_err(|e| e.to_string())?)
+                                    .map_err(|e| e.to_string())?;
+                            if record.status
+                                != qtn_core::pq_vetkd::lifecycle::MasterLifecycleStatus::Active
+                                || Some(*record.master_key_id) != master
+                                || record.mpk.master_key_id()? != *record.master_key_id
+                            {
+                                return Err(
+                                    "master record does not match active pinned encryption key"
+                                        .into(),
+                                );
+                            }
+                            let t = record.purpose.align_public_pulse(requested)?;
+                            record
+                                .purpose
+                                .check_scope(&VetKdIdentityScope::TimeLockUnixSec {
+                                    unlock_unix_secs: t,
+                                })?;
+                            t
+                        } else {
+                            if master.is_some() && !has_flag(&args, "--legacy-k0") {
+                                return Err("keyed --public-pulse requires the pinned --master-record or --legacy-k0".into());
+                            }
+                            qtn_core::pq_vetkd::lifecycle::public_pulse(requested)?
+                        };
                         eprintln!(
                             "Requested UTC {requested}, effective UTC {aligned}, delay {} s",
                             aligned - requested
@@ -3600,6 +3714,36 @@ fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vetkd_receipt_export_is_bound_to_call_and_aggregate_shape() {
+        use qtn_core::pq_vetkd::{VETKD_SHARE_U_PACKED_BYTES, VETKD_SHARE_V_PACKED_BYTES};
+        let aggregate = AggregatedEncryptedVetKdShare {
+            u_sum_packed: vec![0; VETKD_SHARE_U_PACKED_BYTES].into(),
+            v_sum_packed: vec![0; VETKD_SHARE_V_PACKED_BYTES].into(),
+            share_count: 2,
+        };
+        use qtn_core::stable_codec::StableCodec;
+        let receipt = qtn_core::chain_kernel::ThresholdSyscallReceipt::VetKdDerived {
+            call_id: 7,
+            completed_height: 9,
+            enforced_scope: "x".into(),
+            identity: "public".into(),
+            aggregated_share: aggregate.clone(),
+        };
+        let raw = qtn_core::state_delta::encode_receipt_value(&receipt).unwrap();
+        let status = |bytes: &[u8]| json!({"encoded_value_hex": hex::encode(bytes)});
+        let valid = status(&raw);
+        assert_eq!(vetkd_receipt_aggregate(&valid, 7).unwrap(), aggregate);
+        assert!(vetkd_receipt_aggregate(&valid, 8).is_err());
+
+        // Simulate a well-formed CBOR receipt with an incomplete packed share.
+        let mut repr = receipt.to_repr().unwrap();
+        repr.aggregated_share.as_mut().unwrap().u_sum_packed = Vec::new().into();
+        let mut malformed = vec![raw[0]];
+        cbor2::to_canonical_vec_into(&repr, &mut malformed).unwrap();
+        assert!(vetkd_receipt_aggregate(&status(&malformed), 7).is_err());
+    }
 
     #[test]
     fn account_tsa_and_beacon_fetch_use_the_same_proof_options() {

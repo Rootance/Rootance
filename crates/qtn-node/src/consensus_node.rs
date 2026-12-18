@@ -2250,6 +2250,9 @@ impl QtnConsensusState {
                     )),
                     "key_slot": exec.map(|e| e.context.key_slot.tag_byte()),
                     "key_id": exec.map(|e| hex::encode(*e.context.key_id)),
+                    "remaining_slots": exec.filter(|e| e.registered_hold.is_some())
+                        .and_then(|e| self.canonical_chain.vetkd_masters.get(&*e.context.key_id))
+                        .map_or(remaining_slots, |rec| rec.pool_capacity().saturating_sub(rec.epoch_slots_used.get(&vetkd_epoch).copied().unwrap_or(0))),
                     "issuer_threshold": exec.filter(|_| kind == "x509_sign")
                         .and_then(|e| self.canonical_chain.committee_epochs.get(&e.context.key_slot)).map(|s| s.threshold),
                     "signing_batch": exec.and_then(|e| e.signing.as_ref()).map(|s| serde_json::json!({
@@ -3048,13 +3051,7 @@ impl QtnConsensusState {
     pub fn beacon_status_summary(&self) -> serde_json::Value {
         let c = &self.canonical_chain;
         let next_round = c.latest_strong_beacon_round.saturating_add(1);
-        let next_height = c.height.saturating_add(1);
-        let next_ts = self.next_proposal_timestamp_ms(c.last_block_timestamp_ms);
-        let next_slot = if c.genesis_unix_ms > 0 {
-            qtn_core::clock::wall_slot(c.genesis_unix_ms, next_ts)
-        } else {
-            next_height
-        };
+        let frozen = c.frozen_ephemeral_beacon();
         let seeds = c
             .beacon_buffer
             .range((next_round, AccountId::MIN)..=(next_round, AccountId::MAX))
@@ -3084,7 +3081,8 @@ impl QtnConsensusState {
             "strong_beacon_enabled": c.strong_beacon_enabled(),
             "latest_round": c.latest_strong_beacon_round,
             "next_round": next_round,
-            "next_round_frozen": c.is_beacon_round_frozen_at(next_round, next_height, next_slot),
+            "next_round_frozen": frozen.is_some() || c.beacon_round_frozen_at_tip(next_round),
+            "frozen_seed_root": frozen.map(|(_, _, root)| hex::encode(*root)),
             "next_round_seeds": seeds,
             "vetkd_epoch": vetkd.map(|st| st.epoch),
             "vetkd_threshold": vetkd.map(|st| st.threshold),
@@ -3248,6 +3246,7 @@ impl QtnConsensusState {
                 committee: qtn_core::committee::CommitteeEpochState,
                 registrations: BTreeMap<AccountId, qtn_core::committee::L2SignerRegistration>,
                 accounting: qtn_core::threshold::Accounting,
+                order_master: Option<qtn_core::pq_vetkd::PqVetKdMasterPublicKey>,
                 tbs: Option<Vec<u8>>,
             },
         }
@@ -3316,7 +3315,23 @@ impl QtnConsensusState {
                     .as_ref()
                     .map(|test| qtn_core::threshold::candidate(base_comm, test.rotation, height))
                     .transpose()?;
-                let committee = projected.unwrap_or_else(|| base_comm.clone());
+                let registered = e
+                    .registered_hold
+                    .map(|_| {
+                        c.vetkd_masters
+                            .get(&*e.context.key_id)
+                            .ok_or("UNKNOWN_VETKD_MASTER")
+                    })
+                    .transpose()?;
+                let committee = match registered {
+                    Some(rec) => rec.order_committee(base_comm)?,
+                    None => projected.unwrap_or_else(|| base_comm.clone()),
+                };
+                let accounting = registered.map_or_else(
+                    || c.threshold_accounting.clone(),
+                    |rec| rec.order_accounting(&c.threshold_accounting),
+                );
+                let order_master = registered.map(|rec| rec.mpk.clone());
                 let members: BTreeSet<_> = committee.members.values().copied().collect();
                 let registrations = c
                     .l2_signers
@@ -3340,7 +3355,8 @@ impl QtnConsensusState {
                     call,
                     committee,
                     registrations,
-                    accounting: c.threshold_accounting.clone(),
+                    accounting,
+                    order_master,
                     tbs,
                 }
             };
@@ -3378,6 +3394,7 @@ impl QtnConsensusState {
                 committee,
                 registrations,
                 accounting,
+                order_master,
                 tbs,
             } => {
                 let roster = qtn_core::threshold::Roster {
@@ -3390,7 +3407,7 @@ impl QtnConsensusState {
                     &roster,
                     &accounting,
                     tbs.as_deref(),
-                    &master,
+                    order_master.as_ref().unwrap_or(&master),
                 )?;
             }
         }
@@ -7917,6 +7934,8 @@ mod tests {
                 plan_id: ByteArray::new([0x11; 32]),
                 anchor_commitments: BTreeMap::new(),
                 epoch_slots_used: BTreeMap::new(),
+                pool_slots: None,
+                pair_commitments: BTreeMap::new(),
             },
             readiness_signatures: BTreeMap::new(),
         };
@@ -7929,6 +7948,7 @@ mod tests {
         let bogus_handover = SystemOp::CompleteVetKdBatchHandover {
             target_epoch: 2,
             master_anchors: BTreeMap::new(),
+            master_pairs: BTreeMap::new(),
             readiness_signatures: BTreeMap::new(),
         };
         // Wrong-epoch batch signed by the same keys must also fail admission.

@@ -46,8 +46,8 @@ pub enum TransportKeyRef {
 }
 
 impl TransportKeyRef {
-    /// Legacy K0 compatibility. Resolve only after authenticating the caller
-    /// and matching its explicit K against the chain's frozen K0.
+    /// Resolve the legacy-compatible transport encoding after authenticating the signed request.
+    /// The order and its extraction proof bind the selected master independently.
     pub fn resolve_legacy(
         &self,
         chain: &str,
@@ -485,6 +485,36 @@ mod tests {
                 "a",
                 b"x",
                 &mut rng
+            )
+            .is_err());
+        let mut tiered = PinnedDirectory::new(chain, &handles[0].0).unwrap();
+        let long = Purpose::UtcLong {
+            first_year: 2027,
+            span_years: 30,
+            tiered: true,
+        };
+        tiered
+            .publish(1, 1, long, id(0), handles[0].0.clone())
+            .unwrap();
+        let far = long.range().unwrap().unwrap().start + 6 * 365 * 86400 + 600;
+        let envelope = tiered.seal_public_pulse(far, b"later", &mut rng).unwrap();
+        assert_eq!(
+            envelope.scope,
+            VetKdIdentityScope::TimeLockUnixSec {
+                unlock_unix_secs: far.div_ceil(86400) * 86400
+            }
+        );
+        let future = Purpose::Utc { first_year: 2057 };
+        assert!(tiered
+            .publish(2, 1, future, id(1), handles[1].0.clone())
+            .is_err());
+        assert!(tiered
+            .publish(
+                2,
+                2,
+                Purpose::Utc { first_year: 2024 },
+                id(1),
+                handles[1].0.clone()
             )
             .is_err());
         let end = 1_893_456_000;

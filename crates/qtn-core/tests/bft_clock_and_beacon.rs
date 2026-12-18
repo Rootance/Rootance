@@ -2440,19 +2440,70 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
     let val1_bond_before = chain.accounts[&val1].locked_bond_uqtn;
     let val2_bond_before = chain.accounts[&val2].locked_bond_uqtn;
     let val3_bond_before = chain.accounts[&val3].locked_bond_uqtn;
-    let settle_h = chain.next_block_height().unwrap();
-    let settle_ts = chain.last_block_timestamp_ms + 2_000;
-    chain
-        .apply_system_op(SystemOp::SettleEphemeralBeaconRound {
-            round: 1,
-            height: settle_h,
-            timestamp_unix_ms: settle_ts,
-            pk: pk1.clone(),
-            pk_proof: pk1_proof.clone(),
-            sk_s_packed: ByteBuf::from(sk1.pack_s()),
-            sk_e_packed: ByteBuf::from(sk1.pack_e()),
-        })
+    let settlement = |c: &QuantumTrustChain| SystemOp::SettleEphemeralBeaconRound {
+        round: 1,
+        height: c.next_block_height().unwrap(),
+        timestamp_unix_ms: c.last_block_timestamp_ms + 2_000,
+        pk: pk1.clone(),
+        pk_proof: pk1_proof.clone(),
+        sk_s_packed: sk1.pack_s().into(),
+        sk_e_packed: sk1.pack_e().into(),
+    };
+    let prior = (chain.active_beacon_round_start_slot,chain.beacon_window_slots);
+    let certified_slot = qtn_core::clock::wall_slot(chain.genesis_unix_ms,chain.last_block_timestamp_ms);
+    chain.active_beacon_round_start_slot = certified_slot;
+    chain.beacon_window_slots = 2;
+    assert!(chain.is_beacon_round_frozen_at(1,chain.height+1,certified_slot+2));
+    assert!(chain.export_global_economics_state().frozen_beacon.is_none());
+    (chain.active_beacon_round_start_slot,chain.beacon_window_slots) = prior;
+    assert!(chain.frozen_ephemeral_beacon().is_none());
+    assert_eq!(
+        chain.apply_system_op(settlement(&chain)).unwrap_err(),
+        "BEACON_FREEZE_NOT_FINALIZED"
+    );
+    recorded_blocks.push(
+        chain
+            .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
+            .unwrap(),
+    );
+    let g = chain.export_global_economics_state();
+    let (batch, round, root) = g.frozen_beacon.unwrap();
+    g.require_frozen_beacon(chain.height, batch, round, root)
         .unwrap();
+    assert!(g
+        .require_frozen_beacon(chain.height, batch, round, [0; 32].into())
+        .is_err());
+    assert!(g
+        .require_frozen_beacon(chain.height - 1, batch, round, root)
+        .is_err());
+    assert!(g
+        .require_frozen_beacon(chain.height, batch, round + 1, root)
+        .is_err());
+    let op = settlement(&chain);
+    let commit = chain.beacon_buffer[&(1, val1)].clone();
+    chain
+        .beacon_buffer
+        .get_mut(&(1, val1))
+        .unwrap()
+        .ephemeral_ciphertext = None;
+    assert_eq!(
+        chain.apply_system_op(op.clone()).unwrap_err(),
+        "BEACON_SEED_WITNESS_MISSING"
+    );
+    let other = chain.beacon_buffer[&(1, val2)].ephemeral_ciphertext.clone();
+    chain
+        .beacon_buffer
+        .get_mut(&(1, val1))
+        .unwrap()
+        .ephemeral_ciphertext = other;
+    assert_eq!(
+        chain.apply_system_op(op.clone()).unwrap_err(),
+        "BEACON_EPHEMERAL_SEED_WITNESS_MISMATCH"
+    );
+    assert_eq!(chain.accounts[&val1].locked_bond_uqtn, val1_bond_before);
+    assert_eq!(chain.beacon_buffer.len(), 3);
+    chain.beacon_buffer.insert((1, val1), commit);
+    chain.apply_system_op(op).unwrap();
     let b3 = chain
         .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
         .unwrap();
@@ -2569,6 +2620,8 @@ fn key_scoped_timelock_utc_archive_isolation_and_replay() {
         activated_height: chain.next_block_height().unwrap(),
         anchor_commitments: k1_anchors,
         epoch_slots_used: BTreeMap::new(),
+        pool_slots: None,
+        pair_commitments: BTreeMap::new(),
         plan_id: ByteArray::new([0xAA; 32]),
     };
     let ready_digest =
@@ -2762,6 +2815,475 @@ fn key_scoped_timelock_utc_archive_isolation_and_replay() {
 }
 
 #[test]
+fn registered_master_signed_order_authorization_delivery_archive_and_replay() {
+    use fips204::traits::Signer;
+    use qtn_core::{
+        p2p_node::sign_threshold_vote,
+        pq_vetkd::{
+            lifecycle::{MasterBudget, MasterLifecycleStatus, Purpose},
+            protocol::{epoch_pair_commitment, Session},
+            run_pq_vetkd_dkg_with_rho, run_quorum_distributed_sample_g, TransportKeyRef,
+        },
+        state_delta::{timelock_utc_key_scoped_state_key, VetKdMasterRecord},
+        threshold::{Action, Command, RegisteredHold, Roster, VetKdAggregatedReceipt, VetKdPolicy},
+    };
+    use qtn_zk::threshold::hash;
+    let (mut c, mut rng, genesis_shares) = headless_chain_with_shares(0x40c1);
+    let purpose = Purpose::UtcLong {
+        first_year: 2027,
+        span_years: 2,
+        tiered: true,
+    };
+    let tau = purpose.range().unwrap().unwrap().start;
+    c.genesis_unix_ms = tau * 1000;
+    c.last_block_timestamp_ms = c.genesis_unix_ms;
+    c.beacon_window_blocks = 0;
+    c.beacon_window_slots = 0;
+    let (seeds, keys) = setup_3_of_3_l2_committee(&mut c, &mut rng);
+    let genesis_key = c.vetkd_mpk.master_key_id().unwrap();
+    let genesis_committee = c
+        .committee_epochs
+        .get_mut(&ThresholdKeySlot::VetKd)
+        .unwrap();
+    for (&id, rep) in &genesis_shares {
+        genesis_committee.share_commitments.insert(
+            id,
+            rep.public_anchor.anchor_commitment(1, id).unwrap().into(),
+        );
+        for j in 1..id {
+            genesis_committee.pair_versions.insert((j, id), 1);
+            let root = epoch_pair_commitment(
+                &c.chain_id,
+                &genesis_key,
+                1,
+                (j, id),
+                1,
+                rep.prf_book.peer_seed(j).unwrap(),
+            )
+            .unwrap();
+            genesis_committee
+                .pairwise_seed_commitments
+                .insert((j, id), root.into());
+        }
+    }
+    let (alice, _, sk) =
+        register_pq_account(&mut c, &mut rng, "alice", 5_000 * MICRO_QTN, MICRO_QTN);
+    c.apply_system_op(SystemOp::FaucetCredit {
+        account: alice,
+        opening: None,
+        add_bond_uqtn: 0,
+        add_liquid_uqtn: 0,
+        add_gas: 1_000,
+    })
+    .unwrap();
+    c.pending_system_ops.clear();
+    c.threshold_accounting.vetkd_policy = Some(VetKdPolicy::at_height(1).unwrap());
+    c.threshold_accounting.signed_genesis = true;
+    c.threshold_accounting.master.used = qtn_core::threshold::MASTER_LIMIT;
+    c.threshold_accounting.ceremonies.insert(
+        ThresholdKeySlot::VetKd,
+        qtn_core::threshold::CeremonyState {
+            active_epoch: 1,
+            sequence: 1,
+            passed_rotation: None,
+        },
+    );
+    let randao_seed = [42; 32];
+    let reveal = derive_randao_step(&randao_seed, &c.chain_id, alice, 0).0;
+    let initial = compute_randao_commit(&c.chain_id, alice, 0, &reveal);
+    c.accounts.get_mut(&alice).unwrap().randao_commit = initial.into();
+    let books = setup_pairwise_prf_network(3, &mut rng);
+    let (mpk, shares) =
+        run_pq_vetkd_dkg_with_rho(1, 2, &[1, 2, 3], 2, &books, *c.vetkd_mpk.rho_a, &mut rng)
+            .unwrap();
+    let key = mpk.master_key_id().unwrap();
+    let anchors: BTreeMap<_, _> = shares
+        .iter()
+        .map(|(&id, sh)| {
+            (
+                id,
+                sh.public_anchor.anchor_commitment(1, id).unwrap().into(),
+            )
+        })
+        .collect();
+    let pair_roots = [(1, 2), (1, 3), (2, 3)]
+        .map(|(i, j)| {
+            (
+                (i, j),
+                epoch_pair_commitment(
+                    &c.chain_id,
+                    &key,
+                    1,
+                    (i, j),
+                    1,
+                    books[&i].peer_seed(j).unwrap(),
+                )
+                .unwrap()
+                .into(),
+            )
+        })
+        .into_iter()
+        .collect();
+    let budget = MasterBudget::prepare(key.into(), purpose).unwrap();
+    let rec = VetKdMasterRecord {
+        master_key_id: key.into(),
+        generation: 1,
+        purpose,
+        status: MasterLifecycleStatus::Active,
+        plan_id: [1; 32].into(),
+        activated_height: 1,
+        activated_epoch: 1,
+        mpk: mpk.clone(),
+        anchor_commitments: anchors.clone(),
+        budget: budget.clone(),
+        epoch_slots_used: BTreeMap::new(),
+        pool_slots: Some(2),
+        pair_commitments: pair_roots,
+    };
+    let h = QuantumTrustChain::vetkd_master_readiness_digest(&c.chain_id, &rec).unwrap();
+    let signatures = [1, 2]
+        .map(|i| {
+            (
+                i,
+                ByteBuf::from(
+                    ml_dsa_65::KG::keygen_from_seed(&seeds[&i])
+                        .1
+                        .try_sign(&h, b"QTN-VETKD-MASTER-READY-SIG-V1")
+                        .unwrap()
+                        .to_vec(),
+                ),
+            )
+        })
+        .into_iter()
+        .collect();
+    let start = c.export_ledger_snapshot();
+    let next = |c: &mut QuantumTrustChain,
+                ops: Vec<SystemOp>,
+                txs: Vec<qtn_core::chain_kernel::SignedPasskeyTx>| {
+        let h = c.height + 1;
+        let randao = derive_randao_step(
+            &randao_seed,
+            &c.chain_id,
+            alice,
+            c.accounts[&alice].randao_nonce,
+        );
+        let projected = if !ops.is_empty() || !txs.is_empty() {
+            let before = c.v8_state_root();
+            let candidate = c
+                .prepare_simplex_block_speculative_with_randao(
+                    alice,
+                    h,
+                    c.genesis_unix_ms + h * 2000,
+                    h,
+                    [h as u8; 32],
+                    Some(randao),
+                    ops.clone(),
+                    txs.clone(),
+                    true,
+                )
+                .unwrap();
+            assert_eq!(
+                c.v8_state_root(),
+                before,
+                "speculation changed the committed tip"
+            );
+            Some(candidate.state_delta().vetkd_masters[&key].clone().unwrap())
+        } else {
+            None
+        };
+        let block = c
+            .execute_simplex_block_with_randao(
+                alice,
+                h,
+                c.genesis_unix_ms + h * 2000,
+                h,
+                [h as u8; 32],
+                Some(randao),
+                ops,
+                txs,
+            )
+            .unwrap();
+        if let Some(master) = projected {
+            assert_eq!(master, c.vetkd_masters[&key]);
+        }
+        block
+    };
+    let scope = VetKdIdentityScope::TimeLockUnixSec {
+        unlock_unix_secs: tau,
+    };
+    let tag = scope.canonical_scope_for_chain(&c.chain_id);
+    let ct = pq_vetkd_encrypt(&mpk, &tag, "public", b"online delivery", &mut rng);
+    let tx = sign_passkey_tx(
+        alice,
+        "alice",
+        1,
+        SystemPrimitivePayload::DeriveVetKdByKey {
+            master_key_id: key.into(),
+            scope: scope.clone(),
+            sub_identity: String::new(),
+            transport: TransportKeyRef::PublicDeterministic,
+        },
+        Some(&sk),
+        None,
+    );
+    let mut blocks = vec![next(
+        &mut c,
+        vec![SystemOp::RegisterVetKdMaster {
+            master_record: rec,
+            readiness_signatures: signatures,
+        }],
+        vec![tx],
+    )];
+    let call = c.pending_syscalls[0].clone();
+    let e = call.execution().unwrap();
+    assert_eq!(e.context.key_id.as_slice(), key);
+    assert_eq!(e.registered_hold, Some(RegisteredHold::Pooled));
+    assert_eq!(c.vetkd_masters[&key].budget.pending, 5);
+    assert_eq!(
+        c.vetkd_masters[&key].budget.retry_pool,
+        budget.retry_pool - 4
+    );
+    let k0 = c.threshold_accounting.clone();
+    assert_eq!(k0.vetkd_budget().unwrap().unwrap().pending, 0);
+    let st = c.vetkd_masters[&key]
+        .order_committee(&c.committee_epochs[&ThresholdKeySlot::VetKd])
+        .unwrap();
+    let ids = vec![1, 2];
+    let roster = Roster {
+        state: &st,
+        registrations: &c.l2_signers,
+    };
+    let auth = e
+        .authorization(&roster, &(&ids, roster.pair_root().unwrap()))
+        .unwrap();
+    let votes = |stage: &str, msg: &[u8; 32]| {
+        [1, 2]
+            .map(|i| {
+                (
+                    i,
+                    sign_threshold_vote(
+                        i,
+                        stage,
+                        msg,
+                        &ml_dsa_65::KG::keygen_from_seed(&seeds[&i]).1.into_bytes(),
+                    )
+                    .unwrap(),
+                )
+            })
+            .into_iter()
+            .collect()
+    };
+    let cmd = |action| SystemOp::Threshold {
+        command: Command {
+            call_id: call.call_id(),
+            action,
+        },
+    };
+    blocks.push(next(
+        &mut c,
+        vec![cmd(Action::AuthorizeVetKdAttempt {
+            signers: ids.clone(),
+            votes: votes("AuthorizeVetKdAttempt", &auth.authorization_id),
+        })],
+        vec![],
+    ));
+    let pending = c.export_ledger_snapshot();
+    c.restore_ledger_snapshot(pending.clone()).unwrap();
+    let mut bad_source = pending.clone();
+    let qtn_core::chain_kernel::QueuedThresholdSyscall::VetKdDerive {
+        execution: Some(bad_execution), ..
+    } = &mut bad_source.pending_syscalls[0]
+    else {
+        panic!("expected a pending derivation")
+    };
+    bad_execution.registered_hold = Some(RegisteredHold::Recovery);
+    assert!(c.restore_ledger_snapshot(bad_source).is_err());
+    let mut bad = pending.clone();
+    bad.vetkd_masters[0].budget.pending += 1;
+    assert!(c.restore_ledger_snapshot(bad).is_err());
+    let d = c.pending_syscalls[0]
+        .execution()
+        .unwrap()
+        .derivation
+        .clone()
+        .unwrap();
+    assert_eq!((d.slot_id, d.use_index), (0, 1));
+    let (tpk, tsk) = derive_public_transport_keypair(&c.chain_id, &tag, "public");
+    let session = Session {
+        chain: &c.chain_id,
+        epoch: 1,
+        sid: d.session_id,
+        use_index: 1,
+        slot_id: 0,
+        decision: hash("VetKdDecision", &d).unwrap(),
+        request: *e.context.request_digest,
+        signers: &ids,
+        master: &mpk,
+        scope: &tag,
+        identity: "public",
+        ct: None,
+        tpk: &tpk,
+        versions: &st.pair_versions,
+    };
+    let (delta, _) =
+        run_quorum_distributed_sample_g(&shares, &ids, d.session_id, 0, &tag, "public", &mut rng)
+            .unwrap();
+    let contributions: Vec<_> = ids
+        .iter()
+        .map(|i| {
+            session
+                .check_local_roots(&shares[i], &st.pairwise_seed_commitments)
+                .unwrap();
+            session
+                .contribute(
+                    &shares[i],
+                    &delta,
+                    &ml_dsa_65::KG::keygen_from_seed(&seeds[i]).1.into_bytes(),
+                )
+                .unwrap()
+        })
+        .collect();
+    let aggregate = session.aggregate(&contributions, &keys, &anchors).unwrap();
+    let identity =
+        client_recover_and_verify_identity_key(&mpk, &tsk, &tag, "public", &aggregate).unwrap();
+    assert_eq!(
+        vetkd_ibe_decrypt(&mpk, &identity, &ct).unwrap(),
+        b"online delivery"
+    );
+    let output_digests: BTreeMap<_, _> = contributions
+        .iter()
+        .map(|c| (c.node, c.claim().unwrap().output_digest))
+        .collect();
+    let contributions_root = ByteArray::new(hash("VetKdContributions", &contributions).unwrap());
+    let sig_hash = hash(
+        "VetKdAggregatedReceipt",
+        &(&d, contributions_root, &output_digests, &aggregate),
+    )
+    .unwrap();
+    blocks.push(next(
+        &mut c,
+        vec![cmd(Action::DeliverVetKdReceipt {
+            derivation: VetKdAggregatedReceipt {
+                aggregate,
+                contributions_root,
+                output_digests,
+                witnesses: votes("VetKdAggregatedReceipt", &sig_hash),
+            },
+        })],
+        vec![],
+    ));
+    assert!(c.pending_syscalls.is_empty());
+    let (derivation_anchor, aggregate_digest) = c
+        .threshold_history
+        .iter()
+        .find_map(|(_, record)| match &record.body {
+            qtn_core::threshold_history::EvidenceRecord::VetKdDelivery {
+                derivation_anchor,
+                aggregate_digest,
+                ..
+            } => Some((*derivation_anchor, *aggregate_digest)),
+            _ => None,
+        })
+        .unwrap();
+    let qtn_core::chain_kernel::ThresholdSyscallReceipt::VetKdDerived {
+        aggregated_share, ..
+    } = &c.completed_receipts[&call.call_id()]
+    else {
+        panic!("expected a delivered key")
+    };
+    let input = qtn_core::pq_vetkd::protocol::ShareInput::from_call(&call, &d).unwrap();
+    assert_eq!(
+        qtn_core::threshold_history::verify_vetkd_invalid_delivery_refund_proof(
+            &c.chain_id,
+            c.height,
+            &c.threshold_history,
+            derivation_anchor,
+            aggregate_digest,
+            &c.vetkd_mpk,
+            &input,
+            aggregated_share,
+            &tsk.to_cbor_bytes().unwrap(),
+        )
+        .unwrap_err(),
+        "VETKD_DELIVERED_AGGREGATE_IS_VALID",
+    );
+    assert_eq!(c.threshold_accounting, k0);
+    let b = &c.vetkd_masters[&key].budget;
+    assert_eq!(
+        (b.used, b.pending, b.scheduled, b.retry_pool),
+        (1, 0, budget.scheduled - 1, budget.retry_pool)
+    );
+    let archive = &c.beacon_entries[&timelock_utc_key_scoped_state_key(&key, tau)];
+    let BeaconNamespaceEntry::PublicTimelockKey { timelock_key } = archive else {
+        panic!("missing archive")
+    };
+    assert_eq!(timelock_key.master_key_id, Some(key.into()));
+    assert_eq!(
+        timelock_key.packed_sk_cbor.as_slice(),
+        identity.to_compact_cbor_bytes().unwrap()
+    );
+    assert!(!c.beacon_entries.contains_key(&timelock_utc_state_key(tau)));
+    let anchor = c.export_genesis_static_anchor();
+    let final_root = c.v8_state_root();
+    c.restore_from_state_entries(
+        &anchor,
+        c.last_block_header_hash,
+        c.build_standalone_v8_kv_map().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(c.v8_state_root(), final_root);
+    c.restore_ledger_snapshot(start.clone()).unwrap();
+    for block in &blocks {
+        c.replay_simplex_block(block).unwrap();
+        assert_eq!(c.v8_state_root(), block.state_root);
+    }
+    c.restore_ledger_snapshot(start).unwrap();
+    for block in &blocks {
+        let header = block.to_standalone_simplex_header(c.latest_strong_beacon, 0, None);
+        let cold = qtn_core::block::StoredCanonicalBlock::from_finalized(
+            header,
+            block,
+            "registered master",
+        );
+        c.replay_canonical_block(&cold, None).unwrap();
+        assert_eq!(c.v8_state_root(), block.state_root);
+    }
+    // An interrupted authorized delivery must not charge another UTC instant's scheduled reserve.
+    c.restore_ledger_snapshot(pending).unwrap();
+    let expiry = c.pending_syscalls[0]
+        .execution()
+        .unwrap()
+        .context
+        .expires_at_height;
+    while c.height < expiry {
+        next(&mut c, vec![], vec![]);
+    }
+    assert!(c.pending_syscalls.is_empty());
+    assert!(c
+        .beacon_entries
+        .contains_key(&qtn_core::state_delta::spent_pulse_state_key(&key, tau)));
+    let retry = sign_passkey_tx(
+        alice,
+        "alice",
+        2,
+        SystemPrimitivePayload::DeriveVetKdByKey {
+            master_key_id: key.into(),
+            scope,
+            sub_identity: "public".into(),
+            transport: TransportKeyRef::PublicDeterministic,
+        },
+        Some(&sk),
+        None,
+    );
+    next(&mut c, vec![], vec![retry]);
+    assert_eq!(
+        c.pending_syscalls[0].execution().unwrap().registered_hold,
+        Some(RegisteredHold::Free)
+    );
+    assert_eq!(c.vetkd_masters[&key].budget.scheduled, budget.scheduled - 1);
+}
+
+#[test]
 fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     use fips204::traits::Signer;
     use qtn_core::light_client::{verify_vetkd_directory_json, verify_vetkd_master_json};
@@ -2821,6 +3343,8 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
             activated_height,
             anchor_commitments: anchors,
             epoch_slots_used: BTreeMap::new(),
+            pool_slots: None,
+            pair_commitments: BTreeMap::new(),
             plan_id: ByteArray::new([gen as u8; 32]),
         };
         (kid, rec, shares)
@@ -2884,6 +3408,32 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
             .apply_system_op(SystemOp::RegisterVetKdMaster {
                 master_record: overlap_rec,
                 readiness_signatures: sign_quorum(&do_ov, b"QTN-VETKD-MASTER-READY-SIG-V1"),
+            })
+            .unwrap_err(),
+        "OVERLAPPING_VETKD_MASTER_RANGE"
+    );
+
+    let (_, mut stale, _) =
+        make_master(1, Purpose::Utc { first_year: 2058 }, next_h2, rho, &mut rng);
+    let valid = QuantumTrustChain::vetkd_master_readiness_digest(&chain.chain_id, &stale).unwrap();
+    assert_eq!(
+        chain
+            .apply_system_op(SystemOp::RegisterVetKdMaster {
+                master_record: stale.clone(),
+                readiness_signatures: sign_quorum(&valid, b"QTN-VETKD-MASTER-READY-SIG-V1")
+            })
+            .unwrap_err(),
+        "STALE_VETKD_DIRECTORY"
+    );
+    stale.generation = 7;
+    stale.purpose = Purpose::Utc { first_year: 2023 };
+    stale.budget = MasterBudget::prepare(stale.master_key_id, stale.purpose).unwrap();
+    let valid = QuantumTrustChain::vetkd_master_readiness_digest(&chain.chain_id, &stale).unwrap();
+    assert_eq!(
+        chain
+            .apply_system_op(SystemOp::RegisterVetKdMaster {
+                master_record: stale,
+                readiness_signatures: sign_quorum(&valid, b"QTN-VETKD-MASTER-READY-SIG-V1")
             })
             .unwrap_err(),
         "OVERLAPPING_VETKD_MASTER_RANGE"
@@ -2994,28 +3544,110 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     full_anchors.insert(ByteArray::new(k2_id), make_epoch2_anchors(0xB0));
     full_anchors.insert(ByteArray::new(k3_id), make_epoch2_anchors(0xC0));
 
+    let pairs: BTreeMap<_, _> = full_anchors
+        .keys()
+        .map(|&k| {
+            (
+                k,
+                BTreeMap::from([
+                    ((1, 2), [1; 32].into()),
+                    ((1, 3), [2; 32].into()),
+                    ((2, 3), [3; 32].into()),
+                ]),
+            )
+        })
+        .collect();
+    let dh = QuantumTrustChain::vetkd_batch_handover_digest(
+        &chain.chain_id,
+        2,
+        &full_anchors,
+        &pairs,
+        &chain.vetkd_handover_roster_root().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        chain
+            .apply_system_op(SystemOp::CompleteVetKdBatchHandover {
+                target_epoch: 2,
+                master_anchors: full_anchors.clone(),
+                master_pairs: pairs.clone(),
+                readiness_signatures: sign_quorum(&dh, b"QTN-VETKD-BATCH-HANDOVER-SIG-V1"),
+            })
+            .unwrap_err(),
+        "INVALID_HANDOVER_EPOCH"
+    );
+    let premature_retirement = MasterLifecycleStatus::Retired {
+        retired_height: sunset_h,
+    };
+    let digest = QuantumTrustChain::vetkd_master_status_transition_digest(
+        &chain.chain_id,
+        &k2_id,
+        premature_retirement,
+        sunset_h,
+    )
+    .unwrap();
+    assert!(chain
+        .apply_system_op(SystemOp::TransitionVetKdMasterStatus {
+            target_master_key_id: k2_id.into(),
+            new_status: premature_retirement,
+            height: sunset_h,
+            readiness_signatures: sign_quorum(&digest, b"QTN-VETKD-MASTER-STATUS-SIG-V1")
+        })
+        .is_err());
+    // Replay the epoch-one prefix before installing a fixture for the independently activated target committee.
+    let end = chain.v8_state_root();
+    let pk = chain.fast_consensus.pk.clone();
+    chain.restore_ledger_snapshot(pre_snap).unwrap();
+    for block in blocks.drain(..) {
+        chain.replay_block(&block, &pk).unwrap();
+    }
+    assert_eq!(chain.v8_state_root(), end);
+    chain
+        .committee_epochs
+        .get_mut(&ThresholdKeySlot::VetKd)
+        .unwrap()
+        .epoch = 2;
+    let pre_snap = chain.export_ledger_snapshot();
+    assert!(chain.apply_system_op(SystemOp::CompleteVetKdBatchHandover {
+        target_epoch: 2, master_anchors: full_anchors.clone(), master_pairs: pairs.clone(),
+        readiness_signatures: sign_quorum(&dh,b"QTN-VETKD-BATCH-HANDOVER-SIG-V1"),
+    }).is_err());
     // Incomplete handover (missing K3) MUST fail!
     let mut partial_anchors = full_anchors.clone();
     partial_anchors.remove(&ByteArray::new(k3_id));
-    let dp = QuantumTrustChain::vetkd_batch_handover_digest(&chain.chain_id, 2, &partial_anchors)
-        .unwrap();
+    let dp = QuantumTrustChain::vetkd_batch_handover_digest(
+        &chain.chain_id,
+        2,
+        &partial_anchors,
+        &pairs,
+        &chain.vetkd_handover_roster_root().unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         chain
             .apply_system_op(SystemOp::CompleteVetKdBatchHandover {
                 target_epoch: 2,
                 master_anchors: partial_anchors,
+                master_pairs: pairs.clone(),
                 readiness_signatures: sign_quorum(&dp, b"QTN-VETKD-BATCH-HANDOVER-SIG-V1"),
             })
             .unwrap_err(),
         "INCOMPLETE_VETKD_BATCH_HANDOVER"
     );
 
-    let dh =
-        QuantumTrustChain::vetkd_batch_handover_digest(&chain.chain_id, 2, &full_anchors).unwrap();
+    let dh = QuantumTrustChain::vetkd_batch_handover_digest(
+        &chain.chain_id,
+        2,
+        &full_anchors,
+        &pairs,
+        &chain.vetkd_handover_roster_root().unwrap(),
+    )
+    .unwrap();
     chain
         .apply_system_op(SystemOp::CompleteVetKdBatchHandover {
             target_epoch: 2,
             master_anchors: full_anchors.clone(),
+            master_pairs: pairs.clone(),
             readiness_signatures: sign_quorum(&dh, b"QTN-VETKD-BATCH-HANDOVER-SIG-V1"),
         })
         .unwrap();
@@ -3113,7 +3745,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
 
     // Guardrail: Simplex proposal filter under `signed_genesis = true` MUST accept
     // Phase 4-5 quorum-signed `SystemOp`s (not silently drop them).
-    let (k4_id, k4_rec, _) = make_master(
+    let (k4_id, mut k4_rec, _) = make_master(
         5,
         Purpose::Height {
             start: 5000,
@@ -3123,6 +3755,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         rho,
         &mut rng,
     );
+    k4_rec.activated_epoch = chain.committee_epochs[&ThresholdKeySlot::VetKd].epoch;
     let d4 = QuantumTrustChain::vetkd_master_readiness_digest(&chain.chain_id, &k4_rec).unwrap();
     let reg_k4_op = SystemOp::RegisterVetKdMaster {
         master_record: k4_rec,

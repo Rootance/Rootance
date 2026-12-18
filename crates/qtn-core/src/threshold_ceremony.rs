@@ -384,6 +384,7 @@ impl TestGrant {
             self_test: Some(t.clone()),
             beacon_round: None,
             beacon_seed_set_root: None,
+            registered_hold: None,
             vetkd_base_fee: None,
         });
         if t.slot == Slot::VetKd {

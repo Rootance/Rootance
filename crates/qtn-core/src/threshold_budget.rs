@@ -1,8 +1,248 @@
 //! Genesis-committed activation and K0 migration. Old snapshots omit the
 //! optional policy completely. No local node flag can change its meaning.
 use super::{Accounting, Call, Id, PendingSyscallEntry, Slot, MASTER_LIMIT};
+use crate::committee::CommitteeEpochState;
 use crate::pq_vetkd::lifecycle::{MasterBudget, Source, ATTEMPTS, BASE_ENQUEUE_GAS, MAINTENANCE};
+use crate::pq_vetkd::{
+    lifecycle::{MasterLifecycleStatus, Purpose},
+    VetKdIdentityScope,
+};
+use crate::state_delta::VetKdMasterRecord;
 use cbor2::Cbor;
+use std::collections::BTreeMap;
+
+/// Immutable source of the five attempts reserved at admission, including across a status change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
+pub enum RegisteredHold {
+    Free,
+    NewIdentity,
+    Recovery,
+    Scheduled,
+    Pooled,
+}
+
+impl RegisteredHold {
+    fn source(self) -> Source {
+        match self {
+            Self::Free => Source::Free,
+            Self::NewIdentity => Source::NewIdentity,
+            Self::Recovery => Source::Recovery,
+            Self::Scheduled | Self::Pooled => Source::Scheduled,
+        }
+    }
+
+    pub(crate) fn hold(self, budget: &mut MasterBudget) -> Result<(), String> {
+        if self == Self::Pooled {
+            budget.hold_pooled_scheduled(ATTEMPTS)
+        } else {
+            budget.hold(self.source(), ATTEMPTS)
+        }
+    }
+}
+
+impl VetKdMasterRecord {
+    pub fn validate_pair_roots(
+        roots: &crate::state_delta::VetKdPairRoots,
+        anchors: &BTreeMap<u32, Id>,
+    ) -> Result<(), String> {
+        let n = anchors.len();
+        if roots.len() != n.saturating_mul(n.saturating_sub(1)) / 2
+            || roots.iter().any(|(&(a, b), root)| {
+                a >= b
+                    || !anchors.contains_key(&a)
+                    || !anchors.contains_key(&b)
+                    || qtn_zk::poseidon::bytes_to_digest(root).is_err()
+            })
+        {
+            return Err("INVALID_VETKD_MASTER_PAIR_ROOTS".into());
+        }
+        Ok(())
+    }
+
+    pub fn pool_capacity(&self) -> u64 {
+        self.pool_slots
+            .unwrap_or(crate::pq_vetkd::DEFAULT_PERTURBATION_POOL_SLOTS as u64)
+    }
+
+    /// Protocol 21's transient execution view. The original record owns the funding buckets.
+    pub fn order_accounting(&self, base: &Accounting) -> Accounting {
+        // Protocol 21 needs the activation policy and active epoch for a vetKD order.
+        // Signing bundle ranges and certificate history can be large and are unrelated.
+        let mut usage = Accounting::genesis(*self.master_key_id);
+        usage.signed_genesis = base.signed_genesis;
+        usage.ceremonies.clone_from(&base.ceremonies);
+        usage.vetkd_policy.clone_from(&base.vetkd_policy);
+        if base.vetkd_active() {
+            usage.store_holds(&self.budget);
+        }
+        usage.master.used = self.budget.used;
+        usage.master.retired = matches!(self.status, MasterLifecycleStatus::Retired { .. });
+        usage.vetkd_epoch_used.clone_from(&self.epoch_slots_used);
+        usage
+            .vetkd_epoch_capacity
+            .insert(self.activated_epoch, self.pool_capacity());
+        usage
+    }
+
+    pub fn order_committee(
+        &self,
+        current: &CommitteeEpochState,
+    ) -> Result<CommitteeEpochState, String> {
+        if current.key_slot != Slot::VetKd
+            || self.activated_epoch != current.epoch
+            || !self.anchor_commitments.keys().eq(current.members.keys())
+        {
+            return Err("VETKD_MASTER_COMMITTEE_NOT_READY".into());
+        }
+        Self::validate_pair_roots(&self.pair_commitments, &self.anchor_commitments)?;
+        let mut committee = current.clone();
+        committee.pair_versions = self
+            .pair_commitments
+            .keys()
+            .map(|&pair| (pair, 1))
+            .collect();
+        committee
+            .pairwise_seed_commitments
+            .clone_from(&self.pair_commitments);
+        committee.public_key_bytes = cbor2::to_canonical_vec(self.mpk.for_epoch(current)?.as_ref())
+            .map_err(|e| e.to_string())?
+            .into();
+        committee
+            .share_commitments
+            .clone_from(&self.anchor_commitments);
+        Ok(committee)
+    }
+
+    pub(crate) fn funding(
+        &self,
+        scope: &VetKdIdentityScope,
+        public: bool,
+    ) -> Result<RegisteredHold, String> {
+        self.purpose.check_scope(scope)?;
+        if matches!(self.status, MasterLifecycleStatus::Retired { .. }) {
+            return Err("VETKD_MASTER_RETIRED".into());
+        }
+        if self.purpose == Purpose::Identity {
+            return Ok(if self.status == MasterLifecycleStatus::Active {
+                RegisteredHold::NewIdentity
+            } else {
+                RegisteredHold::Recovery
+            });
+        }
+        if let VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs } = scope {
+            if public && self.purpose.align_public_pulse(*unlock_unix_secs)? == *unlock_unix_secs {
+                return Ok(if matches!(self.purpose, Purpose::UtcLong { .. }) {
+                    RegisteredHold::Pooled
+                } else {
+                    RegisteredHold::Scheduled
+                });
+            }
+        }
+        Ok(RegisteredHold::Free)
+    }
+
+    pub(crate) fn settle_order(&mut self, e: &PendingSyscallEntry) -> Result<(), String> {
+        let hold = e.registered_hold.ok_or("missing registered hold")?;
+        let unused = e.remaining()?;
+        let zero = e.next_attempt == 0;
+        if hold == RegisteredHold::Pooled {
+            return self.budget.release_pooled_scheduled(unused, zero, zero);
+        }
+        let source = hold.source();
+        let destination = match source {
+            Source::NewIdentity if self.status != MasterLifecycleStatus::Active => Source::Recovery,
+            Source::NewIdentity => Source::Free,
+            Source::Scheduled if !zero => Source::Free,
+            other => other,
+        };
+        self.budget.release(source, destination, unused)
+    }
+
+    pub(crate) fn record_attempt(&mut self, e: &PendingSyscallEntry) -> Result<(), String> {
+        let d = e.derivation.as_ref().ok_or("missing authorized decision")?;
+        let epoch = d.attempt.exec_epoch;
+        let expected = self.epoch_slots_used.get(&epoch).copied().unwrap_or(0);
+        if epoch != self.activated_epoch
+            || expected != d.slot_id
+            || expected >= self.pool_capacity()
+            || self.budget.used.checked_add(1) != Some(d.use_index)
+        {
+            return Err("VETKD_MASTER_ATTEMPT_MISMATCH".into());
+        }
+        self.budget
+            .authorize(e.registered_hold.ok_or("missing registered hold")?.source())?;
+        self.epoch_slots_used.insert(epoch, expected + 1);
+        Ok(())
+    }
+}
+
+pub(crate) fn verify_registered_queue<'a>(
+    records: impl IntoIterator<Item = &'a VetKdMasterRecord>,
+    calls: &[Call],
+) -> Result<(), String> {
+    let mut held = BTreeMap::new();
+    for rec in records {
+        let b = &rec.budget;
+        b.free()?;
+        if b.key_id != rec.master_key_id
+            || !(1..=super::MASTER_LIMIT).contains(&rec.pool_capacity())
+            || rec.epoch_slots_used.iter().any(|(&epoch, &n)| {
+                epoch == 0 || epoch > rec.activated_epoch || n == 0 || n > rec.pool_capacity()
+            })
+            || rec
+                .epoch_slots_used
+                .values()
+                .try_fold(0u64, |s, n| s.checked_add(*n))
+                != Some(b.used)
+            || held.insert(rec.master_key_id, (rec, 0u64, 0u64)).is_some()
+        {
+            return Err("VETKD_REGISTERED_QUEUE_BUDGET_MISMATCH".into());
+        }
+    }
+    for e in calls.iter().filter_map(Call::execution) {
+        let Some(hold) = e.registered_hold else {
+            continue;
+        };
+        let (rec, pending, pending_new) = held
+            .get_mut(&e.context.key_id)
+            .ok_or("UNKNOWN_VETKD_MASTER")?;
+        let valid_source = match hold {
+            RegisteredHold::Free => matches!(
+                rec.purpose,
+                Purpose::Height { .. } | Purpose::Utc { .. } | Purpose::UtcLong { .. }
+            ),
+            RegisteredHold::NewIdentity => rec.purpose == Purpose::Identity,
+            RegisteredHold::Recovery => {
+                rec.purpose == Purpose::Identity
+                    && matches!(rec.status, MasterLifecycleStatus::ExtractOnly { .. })
+            }
+            RegisteredHold::Pooled => matches!(rec.purpose, Purpose::UtcLong { .. }),
+            RegisteredHold::Scheduled => matches!(rec.purpose, Purpose::Utc { .. }),
+        };
+        if !valid_source
+            || matches!(rec.status, MasterLifecycleStatus::Retired { .. })
+            || e.context.key_slot != Slot::VetKd
+            || e.self_test.is_some()
+            || e.beacon_round.is_some()
+        {
+            return Err("INVALID_REGISTERED_VETKD_ORDER".into());
+        }
+        let remaining = e.remaining()?;
+        *pending = pending
+            .checked_add(remaining)
+            .ok_or("VETKD_PENDING_OVERFLOW")?;
+        if hold == RegisteredHold::NewIdentity {
+            *pending_new += remaining;
+        }
+    }
+    if held
+        .values()
+        .any(|(rec, p, n)| (rec.budget.pending, rec.budget.pending_new) != (*p, *n))
+    {
+        return Err("VETKD_REGISTERED_QUEUE_BUDGET_MISMATCH".into());
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct VetKdPolicy {
@@ -41,7 +281,13 @@ fn pending_attempts<'a>(calls: impl IntoIterator<Item = &'a Call>, key: Id) -> R
             return Ok(pending);
         }
         let e = call.execution().ok_or("missing vetKD execution")?;
-        if e.context.key_id != key || e.context.key_slot != Slot::VetKd {
+        if e.registered_hold.is_some() && e.context.key_id != key {
+            return Ok(pending);
+        }
+        if e.registered_hold.is_some()
+            || e.context.key_id != key
+            || e.context.key_slot != Slot::VetKd
+        {
             return Err("UNKNOWN_MASTER".into());
         }
         pending
@@ -155,6 +401,9 @@ impl Accounting {
     }
 
     pub(super) fn authorize_hold(&mut self, e: &PendingSyscallEntry) -> Result<(), String> {
+        if e.registered_hold.is_some() {
+            return Ok(());
+        }
         if let Some(mut b) = self.vetkd_budget()? {
             b.authorize(if e.self_test.is_some() {
                 Source::Maintenance

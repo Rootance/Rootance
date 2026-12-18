@@ -53,6 +53,7 @@ mod material;
 mod slots;
 #[path = "signer_vetkd_masters.rs"]
 mod masters;
+pub(crate) use masters::DisputeInput;
 
 const VAULT_MAGIC: &[u8; 8] = b"QTNVLT21";
 const VAULT_FORMAT_VERSION: u16 = 26;
@@ -1171,6 +1172,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             vault.swap_staged()?;
         }
         vault.journal_index.retire();
+        vault.recover_scoped_retirements().await?;
         vault.hydrate_scoped_cache()?;
         vault.reconcile_scoped_storage_on_open().await?;
         Ok(vault)
@@ -1275,6 +1277,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             vault.swap_staged()?;
         }
         vault.journal_index.retire();
+        vault.recover_scoped_retirements().await?;
         vault.hydrate_scoped_cache()?;
         vault.reconcile_scoped_storage_on_open().await?;
         Ok(vault)
