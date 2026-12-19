@@ -56,8 +56,7 @@ fn generate_slots<C: TrapdoorMpcChannel>(
 ) -> Result<(), String> {
     let n = actor.member_ids().len();
     let threshold = rep.mpk.threshold;
-    if rep.node_id != actor.local_id() || n != rep.mpk.num_parties || !(2..=n).contains(&threshold)
-    {
+    if rep.node_id != actor.local_id() || n != rep.mpk.num_parties || !(2..n).contains(&threshold) {
         return Err("wrong refill participant or threshold".into());
     }
     let flags = actor.broadcast_public(44, &[u8::from(rep.lr_q2_share.is_some())])?;
@@ -593,7 +592,22 @@ impl WorkerNetwork {
             }
             (info.new_anchor, Some(info.output))
         };
-        let commitments = actor.broadcast_public(41, &local)?;
+        let commitments = if let Some(rep) = generated.as_ref() {
+            let existing = v.load_cached_vetkd_share(epoch, &master)?;
+            let checked = qtn_mpc::vetkd_trapdoor_dkg::verify_mp12_anchor_exchange(
+                &mut actor,
+                epoch,
+                state.threshold,
+                pending.start..new_capacity,
+                &rep.public_anchor,
+                None,
+                Some((&existing.public_anchor, &state.share_commitments)),
+            )?;
+            checked.into_values().map(|v| v.to_vec()).collect()
+        } else {
+            // Resume only an exact output already checked and sealed by this worker.
+            actor.broadcast_public(41, &local)?
+        };
         let mut headers = Headers::new();
         let mut anchor_commitments = BTreeMap::new();
         for (&id, raw) in state.members.keys().zip(commitments) {
@@ -791,7 +805,40 @@ impl WorkerNetwork {
             Zeroizing::new(*sk.raw_sk_bytes()),
             mesh,
         )?;
-        let pending = v.pending_pool(pass)?;
+        let current = v.verified_commitment()?;
+        let mut pending = v.pending_pool(pass)?;
+        if let Some(candidate) = &pending {
+            let valid = v.pending_pool_matches(start, new_capacity, &current)?
+                && candidate.epoch == epoch
+                && candidate.node_id == node
+                && candidate.key_slot == Slot::VetKd
+                && state.share_commitments.get(&node).map(|id| **id) == Some(current)
+                && candidate.vetkd_mp12_payload.as_ref().is_some_and(|raw| {
+                    qtn_core::committee::vetkd_share_from_vault_bytes(
+                        node,
+                        epoch,
+                        &master,
+                        raw,
+                        candidate.pairwise_prf_book(),
+                    )
+                    .is_ok_and(|rep| {
+                        let slots = &rep.public_anchor.perturb_commitments;
+                        slots
+                            .keys()
+                            .all(|&id| id < new_capacity || id == VETKD_RESHARE_SELFTEST_SLOT_ID)
+                            && (start..new_capacity).all(|id| v.has_slot_record(&rep, id))
+                            && candidate.offline.as_ref().is_some_and(|k| {
+                                k.commitments.get(&node).map(|c| **c)
+                                    == candidate.active_share_commitment().ok()
+                                    && pool_output(&state, &k.commitments).ok() == Some(k.output)
+                            })
+                    })
+                });
+            if !valid {
+                v.clear_pending_pool().await?;
+                pending = None;
+            }
+        }
         let old_output = pending
             .as_ref()
             .and_then(|x| x.offline.as_ref())
@@ -799,7 +846,6 @@ impl WorkerNetwork {
         let versions =
             actor.broadcast_public(40, old_output.as_ref().map_or(&[], |x| x.as_slice()))?;
         let resume = !versions[0].is_empty() && versions.iter().all(|b| b == &versions[0]);
-        let current = v.verified_commitment()?;
         let work = if resume {
             None
         } else {
@@ -893,7 +939,7 @@ impl WorkerNetwork {
             .as_ref()
             .and_then(|n| n.offline.as_ref())
             .map(|k| k.output);
-        let mut next = if let Some(rep) = generated {
+        let mut next = if let Some(ref rep) = generated {
             v.save_pool_slots(&rep, start, new_capacity).await?;
             let mut bytes = vetkd_epoch_header(&rep)?;
             let mut next = v.data.clone();
@@ -921,7 +967,22 @@ impl WorkerNetwork {
             return Err("wrong staged pool boundary".into());
         }
         let local = restored.public_anchor.anchor_commitment(epoch, node)?;
-        let commitments = actor.broadcast_public(41, &local)?;
+        let commitments = if let Some(rep) = generated.as_ref() {
+            let existing = v.load_cached_vetkd_share(epoch, &master)?;
+            let checked = qtn_mpc::vetkd_trapdoor_dkg::verify_mp12_anchor_exchange(
+                &mut actor,
+                epoch,
+                state.threshold,
+                pending.start..new_capacity,
+                &rep.public_anchor,
+                None,
+                Some((&existing.public_anchor, &state.share_commitments)),
+            )?;
+            checked.into_values().map(|v| v.to_vec()).collect()
+        } else {
+            // Resume only an exact output already checked and sealed by this worker.
+            actor.broadcast_public(41, &local)?
+        };
         let mut headers = Headers::new();
         for (&id, raw) in state.members.keys().zip(commitments) {
             let digest = raw.try_into().map_err(|_| "wrong commitment length")?;
@@ -938,7 +999,8 @@ impl WorkerNetwork {
         key.output = output;
         key.commitments.clone_from(&headers);
         next.offline = Some(key);
-        v.stage_pool(&next, pass).await?;
+        v.stage_pool(&next, pass, start, new_capacity, &current)
+            .await?;
         if actor
             .broadcast_public(42, output.as_slice())?
             .iter()
@@ -1032,12 +1094,37 @@ fn dev_epoch_refills_and_repairs_a_single_missing_factor() {
         }
         let links =
             build_scoped_aead_endpoints("test", epoch, [epoch as u8; 32], &keys, &mut rng).unwrap();
+        let bases: BTreeMap<_, _> = reps
+            .iter()
+            .map(|(&id, rep)| {
+                (
+                    id,
+                    ByteArray::new(rep.public_anchor.anchor_commitment(epoch, id).unwrap()),
+                )
+            })
+            .collect();
         let refilled = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for (node, mut link) in links {
                 let mut rep = reload(&reps[&node]);
+                let prior = &reps[&node].public_anchor;
+                let bases = &bases;
                 handles.push(scope.spawn(move || {
                     generate_slots(&mut link, &mut rep, 1, 2).unwrap();
+                    let checked = qtn_mpc::vetkd_trapdoor_dkg::verify_mp12_anchor_exchange(
+                        &mut link,
+                        epoch,
+                        3,
+                        1..2,
+                        &rep.public_anchor,
+                        None,
+                        Some((prior, bases)),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        checked[&node],
+                        rep.public_anchor.anchor_commitment(epoch, node).unwrap()
+                    );
                     assert!(rep.lr_q2_share.is_some());
                     assert!(reload(&rep).lr_q2_share.is_some());
                     (node, rep)

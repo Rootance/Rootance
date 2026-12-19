@@ -166,6 +166,8 @@ To combine attributable double-sign slashing, high-throughput block execution, a
 
 ### 4.3 Module-MP12 True Offline `PQ-vetKD` (FO-IBE)
 
+Every live master requires a public test extraction during handover, charged to its maintenance allowance. Both committees must endorse the handover. Distributed refill requires a threshold below the roster size.
+
 The [multi-master correctness study](research/pq-vetkd/README.md) rules out 17-bit rounding for these parameters. The conditional bound for exact 30-bit encoding covers honest decoding. Active security of the full construction remains an open proof obligation. Simplex explicit-master orders reserve and consume the certified key’s own budget. Covered public UTC deliveries write a key-scoped archive.
 
 Offline encryption and decryption timings are the medians of 15 batch means for a 64-byte message with a warm validated MPK, using the repository test profile on one M1 Pro. [Method and data](research/pq-vetkd/README.md)

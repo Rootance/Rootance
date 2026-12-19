@@ -648,6 +648,31 @@ fn verify_beaver_triples_active<C: TrapdoorMpcChannel>(
     Ok(())
 }
 
+/// Six independent random combinations of a committed batch. The extra zero
+/// sharings are sampled before the joint coin and mask the polynomial coefficients.
+fn check_zero_batch<C: TrapdoorMpcChannel>(
+    ch: &mut C,
+    deg: usize,
+    f_priv: usize,
+    values: &[u32],
+    domain: &[u8],
+) -> Result<(), String> {
+    let mut checks = channel_zero_shares(ch, 47, deg, f_priv, 6)?;
+    let mut rng = ChaCha20Rng::from_seed(channel_coin_toss(ch, domain)?);
+    for check in checks.iter_mut() {
+        for &v in values {
+            *check = add_mp12_fast(*check, mul_fast_mp12(rng.random_range(1..Q_MP12), v));
+        }
+    }
+    if channel_open_degree_checked(ch, 48, deg, &checks)?
+        .iter()
+        .any(|&v| v != 0)
+    {
+        return Err("MP12_NONZERO_BATCH_CHECK".into());
+    }
+    Ok(())
+}
+
 /// Dealerless degree-`deg` scalar multiplication `[z]_deg = [x]_deg * [y]_deg mod Q_MP12`
 /// via on-the-fly degree-`f_low` (`2 * f_low < n`) Damgård-Nielsen Beaver triples reshared to degree `deg`.
 fn channel_mul_scalars_deg<C: TrapdoorMpcChannel>(
@@ -665,8 +690,8 @@ fn channel_mul_scalars_deg<C: TrapdoorMpcChannel>(
         return Ok(Zeroizing::new(Vec::new()));
     }
     let ids = ch.member_ids().to_vec();
-    let f_low = f_priv.min((ids.len() - 1) / 2);
-    if 2 * f_low >= ids.len() {
+    let f_low = f_priv.min(deg).min(ids.len().saturating_sub(1) / 2);
+    if f_low == 0 || deg >= ids.len() || 2 * f_low >= ids.len() {
         return Err("ROSTER_TOO_SMALL_FOR_BEAVER_TRIPLE_GENERATION".into());
     }
 
@@ -725,12 +750,18 @@ fn channel_mul_scalars_deg<C: TrapdoorMpcChannel>(
     // `V08`: Active-secure 6-lane Beaver triple verification BEFORE opening `(x - a, y - b)`!
     verify_beaver_triples_active(ch, deg, f_low, &a_low, &b_low, &c_deg)?;
 
-    let mut de_shares = Zeroizing::new(Vec::with_capacity(2 * m));
+    // Refresh both public differences independently at the input degree.
+    // Validate the zero constants before using the refresh shares.
+    let mut de_shares = if deg > f_low {
+        let masks = channel_zero_shares(ch, 46, deg, f_low, 2 * m)?;
+        check_zero_batch(ch, deg, f_low, &masks, b"MP12-MUL-REFRESH-V1")?;
+        masks
+    } else {
+        Zeroizing::new(vec![0; 2 * m])
+    };
     for i in 0..m {
-        de_shares.push(sub_mp12_fast(xs_share[i], a_low[i]));
-    }
-    for i in 0..m {
-        de_shares.push(sub_mp12_fast(ys_share[i], b_low[i]));
+        de_shares[i] = add_mp12_fast(de_shares[i], sub_mp12_fast(xs_share[i], a_low[i]));
+        de_shares[m + i] = add_mp12_fast(de_shares[m + i], sub_mp12_fast(ys_share[i], b_low[i]));
     }
     let de_open = channel_open_degree_checked(ch, 14, deg, &de_shares)?;
     let (d_pub, e_pub) = de_open.split_at(m);
@@ -1214,7 +1245,7 @@ pub fn run_offline_perturbation_pool_replenish_mpc<C: TrapdoorMpcChannel>(
     String,
 > {
     let n = ch.member_ids().len();
-    if threshold < 2 || threshold > n {
+    if threshold < 2 || threshold >= n {
         return Err(format!(
             "INVALID_VETKD_REPLENISH_THRESHOLD: {threshold} of {n}"
         ));
@@ -1278,6 +1309,9 @@ fn run_offline_perturbation_pool_mpc_from_slot<C: TrapdoorMpcChannel>(
         .position(|&id| id == my_id)
         .ok_or("LOCAL_ID_NOT_IN_ROSTER")?;
     let num_dealers = (f_priv + 1).min(ids.len());
+    if deg == 0 || deg + 1 >= ids.len() || f_priv == 0 {
+        return Err("INVALID_VETKD_POOL_THRESHOLD".into());
+    }
     let num_slots = pool_slots.max(1);
 
     // `R2-VK-01`: Single oblivious `SampleG` draw (`sample_g_draws = 1`, `VETKD_SIGMA_G = 150`).
@@ -1298,62 +1332,82 @@ fn run_offline_perturbation_pool_mpc_from_slot<C: TrapdoorMpcChannel>(
     let per_slot_len = (gauss_polys_per_slot + VETKD_M1_MP12) * MP12_N;
     let total_scalars = num_slots * per_slot_len;
     let mut dealt_acc = Zeroizing::new(vec![0u32; total_scalars]);
-    let mut higher = Zeroizing::new(vec![0u32; deg]);
-    let mut higher_b = Zeroizing::new(vec![0u32; f_sample_g]);
-
-    for chunk_start in (0..total_scalars).step_by(MAX_U32_PER_PACKET) {
-        let chunk_len = (total_scalars - chunk_start).min(MAX_U32_PER_PACKET);
-        let mut out_vecs: Vec<Zeroizing<Vec<u32>>> =
-            (0..ids.len()).map(|_| Zeroizing::new(Vec::new())).collect();
-        if my_pos < num_dealers {
-            for v in &mut out_vecs {
-                v.reserve(chunk_len);
-            }
-            for off in 0..chunk_len {
-                let global_idx = chunk_start + off;
-                let in_slot = global_idx % per_slot_len;
-                if in_slot < gauss_polys_per_slot * MP12_N {
-                    let s0 = if in_slot < VETKD_M1_MP12 * MP12_N {
-                        let xi_q20 = sample_unit_gauss_cdt_q20_rng(ch.rng_mut()) as i128;
-                        signed_to_mp12(((xi_q20 * sigma_p1_q20_dealer + (1i128 << 39)) >> 40) as i64)
-                    } else {
-                        let xi_q20 = sample_unit_gauss_cdt_q20_rng(ch.rng_mut()) as i128;
-                        signed_to_mp12(((xi_q20 * sigma_xi0_q20_dealer + (1i128 << 39)) >> 40) as i64)
-                    };
-                    for c in higher.iter_mut() {
-                        *c = ch.rng_mut().random_range(0..Q_MP12);
+    // The CDT has support below eight standard deviations. Send signed
+    // bit decompositions at degree deg, never an unchecked field element.
+    // Coefficients are reconstructed locally only from verified bit shares.
+    for s_idx in 0..num_slots {
+        let base = s_idx * per_slot_len;
+        let p1_len = VETKD_M1_MP12 * MP12_N;
+        let gaussian_len = gauss_polys_per_slot * MP12_N;
+        for (offset, count, sigma) in [
+            (0, p1_len, sigma_p1_q20_dealer),
+            (p1_len, gaussian_len - p1_len, sigma_xi0_q20_dealer),
+        ] {
+            let bound = ((sigma * 8 + (1 << 19)) >> 20) as u32;
+            let width = (32 - bound.leading_zeros() + 1) as usize;
+            let bias = 1u32 << (width - 1);
+            let mut bits = Zeroizing::new(Vec::with_capacity(count * width * num_dealers));
+            for chunk in (0..count).step_by(MAX_U32_PER_PACKET / width) {
+                let len = (count - chunk).min(MAX_U32_PER_PACKET / width);
+                let mut outgoing = vec![Zeroizing::new(Vec::<u32>::new()); ids.len()];
+                let mut higher = Zeroizing::new(vec![0u32; deg]);
+                if my_pos < num_dealers {
+                    for _ in 0..len {
+                        let sample = sample_unit_gauss_cdt_q20_rng(ch.rng_mut()) as i128;
+                        let centered = (sample * sigma + (1i128 << 39)) >> 40;
+                        let unsigned = (centered + i128::from(bias)) as u32;
+                        for bit in 0..width {
+                            for c in higher.iter_mut() {
+                                *c = ch.rng_mut().random_range(0..Q_MP12);
+                            }
+                            for (out, &x) in outgoing.iter_mut().zip(&eval_xs) {
+                                out.push(eval_poly_mp12((unsigned >> bit) & 1, &higher, x));
+                            }
+                        }
                     }
-                    for (r_idx, &x) in eval_xs.iter().enumerate() {
-                        out_vecs[r_idx].push(eval_poly_mp12(s0, &higher, x));
-                    }
-                } else {
-                    let s0 = ch.rng_mut().random_range(0..Q_MP12);
-                    for c in higher_b.iter_mut() {
-                        *c = ch.rng_mut().random_range(0..Q_MP12);
-                    }
-                    for (r_idx, &x) in eval_xs.iter().enumerate() {
-                        out_vecs[r_idx].push(eval_poly_mp12(s0, &higher_b, x));
+                }
+                let incoming = ch
+                    .exchange_private(20, outgoing.iter().map(|v| encode_u32_slice(v)).collect())?;
+                if incoming.len() != ids.len() {
+                    return Err("INCOMPLETE_MP12_GAUSSIAN_DEALING".into());
+                }
+                for raw in &incoming[..num_dealers] {
+                    let row = decode_u32_slice(raw, len * width)?;
+                    bits.extend_from_slice(&row);
+                    for (j, coeff) in row.chunks_exact(width).enumerate() {
+                        let value = coeff
+                            .iter()
+                            .rev()
+                            .fold(0u32, |a, &b| add_mp12_fast(add_mp12_fast(a, a), b));
+                        let dst = &mut dealt_acc[base + offset + chunk + j];
+                        *dst = add_mp12_fast(*dst, sub_mp12_fast(value, bias));
                     }
                 }
             }
-        }
-        let wire_out: Vec<Zeroizing<Vec<u8>>> = out_vecs
-            .iter()
-            .map(|v| {
-                if v.is_empty() {
-                    Zeroizing::new(Vec::new())
-                } else {
-                    encode_u32_slice(v)
-                }
-            })
-            .collect();
-        let incoming = ch.exchange_private(20, wire_out)?;
-        for row_raw in incoming.iter().take(num_dealers) {
-            let row = decode_u32_slice(row_raw, chunk_len)?;
-            for j in 0..chunk_len {
-                dealt_acc[chunk_start + j] = add_mp12_fast(dealt_acc[chunk_start + j], row[j]);
+            for group in bits.chunks(262_144) {
+                let squares = channel_mul_scalars_deg(ch, deg, f_priv, group, group)?;
+                let residuals = Zeroizing::new(
+                    squares
+                        .iter()
+                        .zip(group)
+                        .map(|(&sq, &bit)| sub_mp12_fast(sq, bit))
+                        .collect::<Vec<_>>(),
+                );
+                check_zero_batch(ch, deg, f_priv, &residuals, b"MP12-GAUSSIAN-BITS-V1")
+                    .map_err(|e| format!("INVALID_MP12_GAUSSIAN_RANGE: {e}"))?;
             }
         }
+        let masks = channel_random_shares(ch, 20, f_sample_g, f_priv, p1_len)?;
+        let mut checks = channel_random_shares(ch, 49, f_sample_g, f_priv, 6)?;
+        let mut rng = ChaCha20Rng::from_seed(channel_coin_toss(ch, b"MP12-SAMPLE-G-DEGREE-V1")?);
+        for check in checks.iter_mut() {
+            for &mask in masks.iter() {
+                *check = add_mp12_fast(*check, mul_fast_mp12(rng.random_range(1..Q_MP12), mask));
+            }
+        }
+        channel_open_degree_checked(ch, 50, f_sample_g, &checks)
+            .map_err(|e| format!("INVALID_MP12_SAMPLE_G_MASK_DEGREE: {e}"))?;
+        dealt_acc[base + gaussian_len..base + per_slot_len].copy_from_slice(&masks);
     }
 
     let mut r_ntt = vec![[[0u32; MP12_N]; VETKD_M1_MP12]; VETKD_M0_MP12];
@@ -1651,7 +1705,12 @@ fn run_offline_perturbation_pool_mpc_from_slot<C: TrapdoorMpcChannel>(
                     .unwrap();
             PolyMp12(arr)
         });
-        let v_off_packed = pack_poly_slice_mp12_30(&v_polys);
+        let mut v_off_packed = pack_poly_slice_mp12_30(&v_polys);
+        let local_image: [PolyMp12; VETKD_K_MP12] = core::array::from_fn(|r| {
+            let at = base + r * MP12_N;
+            PolyMp12(v_tilde_shares_flat[at..at + MP12_N].try_into().unwrap())
+        });
+        v_off_packed.extend(pack_poly_slice_mp12_30(&local_image));
         v_off_map.insert(slot_id, ByteBuf::from(v_off_packed.clone()));
 
         let mut salt_perturb = [0u8; 32];
@@ -1685,6 +1744,144 @@ pub struct DistributedMp12EpochMemberOut {
     pub all_member_commitments: BTreeMap<NodeId, [u8; 32]>,
 }
 
+/// Recompute all member commitments from public data. An epoch setup binds the
+/// just-checked Y values. A refill opens the immutable fields of the prior anchor.
+/// Only the newly allocated slots need full openings, streamed in bounded packets.
+pub fn verify_mp12_anchor_exchange<C: TrapdoorMpcChannel>(
+    ch: &mut C,
+    epoch: u64,
+    threshold: usize,
+    range: std::ops::Range<u64>,
+    local: &VetKdMemberPublicAnchorV3,
+    setup_yr: Option<&[Vec<u8>]>,
+    refill: Option<(&VetKdMemberPublicAnchorV3, &BTreeMap<NodeId, ByteArray<32>>)>,
+) -> Result<BTreeMap<NodeId, [u8; 32]>, String> {
+    use qtn_core::pq_vetkd::VETKD_SLOT_PUBLIC_BYTES;
+    let ids = ch.member_ids().to_vec();
+    if !(2..ids.len()).contains(&threshold)
+        || range.is_empty()
+        || range.end - range.start > 4096
+        || setup_yr.is_some() == refill.is_some()
+        || setup_yr.is_some_and(|ys| ys.len() != ids.len())
+    {
+        return Err("invalid anchor verification context".into());
+    }
+    let prior = refill.map(|(old, _)| old.slots_root()).transpose()?;
+    let compact = local.compact_for_exchange()?;
+    let raw = cbor2::to_canonical_vec(&(compact, prior)).map_err(|e| e.to_string())?;
+    const MAX_HEADER: usize = 1024 * 1024;
+    const CHUNK: usize = 96 * 1024;
+    let lengths = ch.broadcast_public(22, &(raw.len() as u64).to_be_bytes())?;
+    let lengths: Vec<_> = lengths
+        .iter()
+        .map(|v| {
+            let n = u64::from_be_bytes(
+                v.as_slice()
+                    .try_into()
+                    .map_err(|_| "invalid anchor length")?,
+            );
+            if n > MAX_HEADER as u64 {
+                return Err("oversize anchor");
+            }
+            Ok(n as usize)
+        })
+        .collect::<Result<_, _>>()?;
+    if lengths.len() != ids.len() {
+        return Err("missing anchor lengths".into());
+    }
+    let mut buffers = vec![Vec::new(); ids.len()];
+    for off in (0..*lengths.iter().max().unwrap()).step_by(CHUNK) {
+        let chunk = raw.get(off..).unwrap_or_default();
+        let chunks = ch.broadcast_public(22, &chunk[..chunk.len().min(CHUNK)])?;
+        if chunks.len() != ids.len() {
+            return Err("missing anchor messages".into());
+        }
+        for ((buf, part), &len) in buffers.iter_mut().zip(chunks).zip(&lengths) {
+            if part.len() != len.saturating_sub(off).min(CHUNK) {
+                return Err("truncated anchor header".into());
+            }
+            buf.extend(part);
+        }
+    }
+    let mut checked = BTreeMap::new();
+    let mut headers = Vec::new();
+    for (i, (&id, buf)) in ids.iter().zip(buffers).enumerate() {
+        let (anchor, old_root): (VetKdMemberPublicAnchorV3, Option<ByteArray<32>>) =
+            cbor2::from_slice(&buf).map_err(|e| format!("invalid anchor from {id}: {e}"))?;
+        if anchor.perturb_commitments.len() > 4096
+            || anchor.pool_v_off_packed.values().any(|v| v.len() != 32)
+            || anchor.perturb_commitments.keys().any(|&slot| {
+                slot >= range.end && slot != qtn_core::pq_vetkd::VETKD_RESHARE_SELFTEST_SLOT_ID
+            })
+        {
+            return Err(format!("invalid slot window from {id}"));
+        }
+        unpack_poly_vec_mp12_30(&anchor.yr_packed, VETKD_K_MP12 * VETKD_M1_MP12)?;
+        unpack_poly_vec_mp12_30(&anchor.zr_packed, VETKD_BIND_ROWS_MP12 * VETKD_M1_MP12)?;
+        let _ = qtn_zk::poseidon::bytes_to_digest(&anchor.epoch_pad_commitment)?;
+        for c in anchor.perturb_commitments.values() {
+            let _ = qtn_zk::poseidon::bytes_to_digest(c)?;
+        }
+        if let Some(ys) = setup_yr {
+            if anchor.yr_packed.as_slice() != ys[i].as_slice() || old_root.is_some() {
+                return Err(format!("unverified setup anchor from {id}"));
+            }
+        } else if let Some((_, expected)) = refill {
+            let old =
+                anchor.commitment_for_root(epoch, id, &*old_root.ok_or("missing prior root")?);
+            if expected.get(&id).map(|v| **v) != Some(old) {
+                return Err(format!("changed epoch anchor from {id}"));
+            }
+        }
+        let pos = anchor.perturb_commitments.range(..range.start).count();
+        checked.insert(id, anchor.anchor_commitment(epoch, id)?);
+        headers.push((anchor, pos));
+    }
+    let basis = &ids[..threshold];
+    let at_zero = lagrange_weights_at_mp12(basis, 0)?;
+    let at_rest: Vec<_> = ids[threshold..]
+        .iter()
+        .map(|&id| lagrange_weights_at_mp12(basis, eval_point_mp12(id)?))
+        .collect::<Result<_, String>>()?;
+    for (off, slot) in range.enumerate() {
+        let pair = local
+            .pool_v_off_packed
+            .get(&slot)
+            .ok_or("missing local slot")?;
+        if pair.len() != VETKD_SLOT_PUBLIC_BYTES {
+            return Err("bad local slot size".into());
+        }
+        let (common, image) = pair.split_at(VETKD_SLOT_PUBLIC_BYTES / 2);
+        let common = unpack_poly_vec_mp12_30(common, VETKD_K_MP12)?;
+        let rows = ch.broadcast_public(51, image)?;
+        if rows.len() != ids.len() {
+            return Err("incomplete slot images".into());
+        }
+        let mut values = Vec::new();
+        for ((anchor, pos), image) in headers.iter().zip(rows) {
+            let row = unpack_poly_vec_mp12_30(&image, VETKD_K_MP12)?;
+            let mut opening = pair[..VETKD_SLOT_PUBLIC_BYTES / 2].to_vec();
+            opening.extend(image);
+            anchor.verify_public_leaf(pos + off, slot, &opening)?;
+            values.push(row);
+        }
+        for (weights, expected) in
+            std::iter::once((&at_zero, &common)).chain(at_rest.iter().zip(&values[threshold..]))
+        {
+            for row in 0..VETKD_K_MP12 {
+                let mut v = PolyMp12::ZERO;
+                for (&w, item) in weights.iter().zip(&values) {
+                    v = v.add(&item[row].scale(w));
+                }
+                if v != expected[row] {
+                    return Err(format!("inconsistent public image at slot {slot}"));
+                }
+            }
+        }
+    }
+    Ok(checked)
+}
+
 /// Finalizes a participant's zero-kernel pad `(s_pad, e_pad, salt_pad)`, public anchor
 /// `(Y_R^{(i)}, Z_R^{(i)}, C_pad_i^{(e)})`, offline perturbation pool, and full committee
 /// `Poseidon2KoalaBear` commitment map over `TrapdoorMpcChannel`.
@@ -1701,6 +1898,9 @@ pub fn finalize_mp12_epoch_from_r_share<C: TrapdoorMpcChannel>(
 ) -> Result<DistributedMp12EpochMemberOut, String> {
     let my_id = ch.local_id();
     let ids = ch.member_ids().to_vec();
+    if !(2..ids.len()).contains(&threshold) {
+        return Err("INVALID_VETKD_EPOCH_THRESHOLD".into());
+    }
     let deg = threshold - 1;
     let f_priv = (ids.len() - threshold).min((ids.len() - 1) / 2);
     let pub_mats = expand_mp12_public_matrices(&mpk.rho_a);
@@ -1805,6 +2005,9 @@ pub fn finalize_mp12_epoch_from_r_share<C: TrapdoorMpcChannel>(
 
     // Publicly verify across all `n` members that `Y_R^{(i)}` is degree-`deg` consistent with `G - B`!
     let all_yr_raw = ch.broadcast_public(24, &yr_packed)?;
+    if all_yr_raw.len() != ids.len() {
+        return Err("incomplete MP12 Y roster".into());
+    }
     let b_expected_polys = unpack_poly_vec_mp12_30(&mpk.b_packed, VETKD_K_MP12 * VETKD_M1_MP12)?;
     let mut parsed_yr = Vec::with_capacity(ids.len());
     for raw in &all_yr_raw {
@@ -1837,7 +2040,7 @@ pub fn finalize_mp12_epoch_from_r_share<C: TrapdoorMpcChannel>(
                 exp_p = exp_p.add(&parsed_yr[b_i][p_idx].scale(w));
             }
             if exp_p != parsed_yr[deg + 1 + chk_off][p_idx] {
-                return Err(format!("VETKD_ANCHOR_YR_DEGREE_MISMATCH_AT_NODE_{chk_id}"));
+                return Err(format!("VETKD_ANCHOR_YR_DEGREE_MISMATCH"));
             }
         }
     }
@@ -1853,17 +2056,15 @@ pub fn finalize_mp12_epoch_from_r_share<C: TrapdoorMpcChannel>(
         perturb_commitments,
         pool_v_off_packed,
     };
-    let my_com = public_anchor.anchor_commitment(epoch, my_id)?;
-    let all_coms_raw = ch.broadcast_public(22, &my_com)?;
-    let mut all_member_commitments = BTreeMap::new();
-    for (&peer_id, raw) in ids.iter().zip(&all_coms_raw) {
-        let com: [u8; 32] = raw
-            .as_slice()
-            .try_into()
-            .map_err(|_| "INVALID_ANCHOR_COMMITMENT_LEN".to_string())?;
-        let _ = qtn_zk::poseidon::bytes_to_digest(&com)?;
-        all_member_commitments.insert(peer_id, com);
-    }
+    let all_member_commitments = verify_mp12_anchor_exchange(
+        ch,
+        epoch,
+        threshold,
+        0..pool_slots.max(1) as u64,
+        &public_anchor,
+        Some(&all_yr_raw),
+        None,
+    )?;
 
     // Negotiate pairwise PRF seeds over authenticated AEAD channel if not pre-supplied:
     let mut prf_book = prf_book;
@@ -1958,7 +2159,7 @@ fn participant_dkg<C: TrapdoorMpcChannel>(
 ) -> Result<DistributedMp12EpochMemberOut, String> {
     let ids = ch.member_ids().to_vec();
     let n = ids.len();
-    if threshold < 2 || threshold > n {
+    if threshold < 2 || threshold >= n {
         return Err(format!("INVALID_VETKD_DKG_THRESHOLD: {threshold} of {n}"));
     }
     let deg = threshold - 1;
@@ -2102,9 +2303,11 @@ impl EncryptedTrapdoorReshareEnvelope {
         sender: NodeId,
         receiver: NodeId,
         kem_ct: &[u8; MLKEM768_CT_BYTES],
+        dealer_root: &[u8; 32],
     ) -> Vec<u8> {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-VETKD-RESHARE-AAD-V3|");
+        h.update(b"QTN-VETKD-RESHARE-AAD-V4|");
+        h.update(dealer_root);
         h.update((chain_id.len() as u32).to_be_bytes());
         h.update(chain_id.as_bytes());
         h.update(target_epoch.to_be_bytes());
@@ -2154,6 +2357,9 @@ pub fn run_distributed_mp12_trapdoor_dkg_aead<R: Rng>(
     prf_books: &BTreeMap<NodeId, PairwisePrfBook>,
     rng: &mut R,
 ) -> Result<(VetKdIbeMasterPublicKeyV3, BTreeMap<NodeId, ReplicaVetKdShare>), String> {
+    if !(2..priv_ids.len()).contains(&threshold) {
+        return Err("INVALID_VETKD_DKG_THRESHOLD".into());
+    }
     let endpoints = build_scoped_aead_endpoints(chain_id, epoch, session_id, priv_ids, rng)?;
     let results: BTreeMap<NodeId, Result<DistributedMp12EpochMemberOut, String>> =
         std::thread::scope(|s| {
@@ -2240,7 +2446,7 @@ pub fn run_distributed_mp12_trapdoor_reshare_aead<R: Rng>(
     }
     if new_threshold < 2
         || new_threshold > MAX_VETKD_THRESHOLD
-        || new_threshold > new_priv_ids.len()
+        || new_threshold >= new_priv_ids.len()
         || new_priv_ids.len() > 31
     {
         return Err(format!(
@@ -2285,11 +2491,15 @@ pub fn run_distributed_mp12_trapdoor_reshare_aead<R: Rng>(
     let mut envelopes: BTreeMap<(NodeId, NodeId), EncryptedTrapdoorReshareEnvelope> =
         BTreeMap::new();
 
+    // One common public polynomial per outgoing dealer. Every envelope authenticates
+    // this same transcript, so an invalid subshare is rejected before aggregation.
+    let mut dealer_commitments = BTreeMap::new();
     for &old_id in &old_quorum_ids {
         let old_rep = &old_quorum_shares[&old_id];
         if old_rep.mpk != preserved_mpk {
             return Err("OLD_QUORUM_MPK_MISMATCH".into());
         }
+        let mut coefficients = Zeroizing::new(vec![vec![PolyMp12::ZERO; total_polys]; deg_new]);
         let mut sub_polys_per_new: Vec<Vec<PolyMp12>> = (0..new_member_ids.len())
             .map(|_| Vec::with_capacity(total_polys))
             .collect();
@@ -2298,8 +2508,9 @@ pub fn run_distributed_mp12_trapdoor_reshare_aead<R: Rng>(
                 let mut per_new_coeffs = vec![[0u32; MP12_N]; new_member_ids.len()];
                 for m in 0..MP12_N {
                     let s0 = old_rep.r_trap_share[l][c][m];
-                    for coeff in higher.iter_mut() {
+                    for (d, coeff) in higher.iter_mut().enumerate() {
                         *coeff = rng.random_range(0..Q_MP12);
+                        coefficients[d][l * VETKD_M1_MP12 + c].0[m] = *coeff;
                     }
                     for (r_idx, &x_j) in new_eval_xs.iter().enumerate() {
                         per_new_coeffs[r_idx][m] = eval_poly_mp12(s0, &higher, x_j);
@@ -2311,6 +2522,25 @@ pub fn run_distributed_mp12_trapdoor_reshare_aead<R: Rng>(
             }
         }
 
+        let image_len = VETKD_K_MP12 * VETKD_M1_MP12;
+        let mut images = vec![unpack_poly_vec_mp12_30(
+            &old_rep.public_anchor.yr_packed,
+            image_len,
+        )?];
+        let mut transcript = Sha3_256::new();
+        transcript.update(b"QTN-VETKD-RESHARE-DEALER-V1|");
+        transcript.update(session_id);
+        transcript.update(old_id.to_be_bytes());
+        transcript.update((new_threshold as u32).to_be_bytes());
+        transcript.update(&old_rep.public_anchor.yr_packed);
+        for coeff in coefficients.iter() {
+            let packed = qtn_core::pq_vetkd::mp12_reshare_image(&preserved_mpk.rho_a, coeff)?;
+            transcript.update(&packed);
+            images.push(unpack_poly_vec_mp12_30(&packed, image_len)?);
+        }
+        drop(coefficients);
+        let root: [u8; 32] = transcript.finalize().into();
+        dealer_commitments.insert(old_id, (root, images));
         for (r_idx, &new_id) in new_member_ids.iter().enumerate() {
             let mut packed = Zeroizing::new(pack_poly_slice_mp12_30(&sub_polys_per_new[r_idx]));
             sub_polys_per_new[r_idx].zeroize();
@@ -2329,6 +2559,7 @@ pub fn run_distributed_mp12_trapdoor_reshare_aead<R: Rng>(
                 old_id,
                 new_id,
                 &kem_ct_bytes,
+                &root,
             );
             let (aead_key, nonce) = derive_reshare_aead_key_nonce(&ss_bytes, &aad);
             let cipher = ChaCha20Poly1305::new((&*aead_key).into());
@@ -2379,6 +2610,7 @@ pub fn run_distributed_mp12_trapdoor_reshare_aead<R: Rng>(
                 old_id,
                 new_id,
                 &env.kem_ciphertext,
+                &dealer_commitments[&old_id].0,
             );
             let sig_digest =
                 EncryptedTrapdoorReshareEnvelope::signing_digest(&aad, &env.ciphertext_and_tag);
@@ -2407,7 +2639,22 @@ pub fn run_distributed_mp12_trapdoor_reshare_aead<R: Rng>(
                     )
                     .map_err(|_| format!("RESHARE_AEAD_DECRYPT_FAILED_FROM_{old_id}"))?,
             );
-            let mut sub_polys = unpack_poly_vec_mp12_30(&pt, total_polys)?;
+            let mut sub_polys = Zeroizing::new(
+                unpack_poly_vec_mp12_30(&pt, total_polys)
+                    .map_err(|e| format!("INVALID_RESHARE_ENCODING_FROM_{old_id}: {e}"))?,
+            );
+            let x = eval_point_mp12(new_id)?;
+            let images = &dealer_commitments[&old_id].1;
+            let mut expected = vec![PolyMp12::ZERO; VETKD_K_MP12 * VETKD_M1_MP12];
+            for coeff in images.iter().rev() {
+                for (v, c) in expected.iter_mut().zip(coeff) {
+                    *v = v.scale(x).add(c);
+                }
+            }
+            let actual = qtn_core::pq_vetkd::mp12_reshare_image(&preserved_mpk.rho_a, &sub_polys)?;
+            if actual != pack_poly_slice_mp12_30(&expected) {
+                return Err(format!("INVALID_RESHARE_IMAGE_FROM_{old_id}_TO_{new_id}"));
+            }
             let lam = old_lams[&old_id];
             for l in 0..VETKD_M0_MP12 {
                 for c in 0..VETKD_M1_MP12 {
@@ -2522,6 +2769,31 @@ mod tests {
             );
         }
         out
+    }
+
+    #[test]
+    fn full_threshold_rejected_and_masked_multiplication_preserves_products() {
+        let mut rng = ChaCha20Rng::seed_from_u64(75);
+        let nodes = make_peer_identities(&[1, 2, 3, 4, 5], &mut rng);
+        assert!(matches!(run_distributed_mp12_trapdoor_dkg_aead(
+            "bounds", 1, 5, 1, [1; 32], &nodes, &BTreeMap::new(), &mut rng,
+        ), Err(e) if e.starts_with("INVALID_VETKD_DKG_THRESHOLD")));
+        let endpoints =
+            build_scoped_aead_endpoints("bounds", 1, [2; 32], &nodes, &mut rng).unwrap();
+        std::thread::scope(|scope| {
+            for (id, mut ch) in endpoints {
+                scope.spawn(move || {
+                    let x = eval_point_mp12(id).unwrap();
+                    let a = [eval_poly_mp12(3, &[1, 2, 3], x)];
+                    let b = [eval_poly_mp12(5, &[2, 4, 7], x)];
+                    let product = channel_mul_scalars_deg(&mut ch, 3, 1, &a, &b).unwrap();
+                    assert_eq!(
+                        channel_open_degree_checked(&mut ch, 60, 3, &product).unwrap(),
+                        [15]
+                    );
+                });
+            }
+        });
     }
 
     #[test]
@@ -2883,7 +3155,10 @@ mod tests {
                     .collect::<Vec<_>>()
             });
             timings.push(start.elapsed());
-            assert!(outputs.windows(2).all(|w| w[0] == w[1]));
+            let len = qtn_core::pq_vetkd::VETKD_SLOT_PUBLIC_BYTES / 2;
+            assert!(outputs
+                .windows(2)
+                .all(|w| w[0][&1][..len] == w[1][&1][..len]));
         }
         eprintln!(
             "3-of-5 one slot cold={:?} cached={:?} speedup={:.2}x",

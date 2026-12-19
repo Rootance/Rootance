@@ -241,7 +241,11 @@ impl<'a> BeaconShortnessStatement<'a> {
                 return Err("NON_CANONICAL_BEACON_MASKED_CONST".into());
             }
         }
-        if self.rlc_betas.iter().any(|&b| b >= Val::ORDER_U32) {
+        if self
+            .rlc_betas
+            .iter()
+            .any(|&b| b == 0 || b >= Val::ORDER_U32)
+        {
             return Err("NON_CANONICAL_BEACON_RLC_BETA".into());
         }
 
@@ -808,6 +812,12 @@ mod tests {
             rlc_betas,
             masked_const_evals: &masked_evals,
         };
+        let mut invalid = BeaconShortnessStatement { ..stmt };
+        invalid.rlc_betas[0] = 0;
+        assert_eq!(
+            invalid.public_values().unwrap_err(),
+            "NON_CANONICAL_BEACON_RLC_BETA"
+        );
         let t0 = std::time::Instant::now();
         let proof =
             prove_beacon_shortness_chunk(&stmt, &short_coeffs, &mask_consts, &salt).unwrap();

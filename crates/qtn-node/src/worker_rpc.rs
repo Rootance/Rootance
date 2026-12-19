@@ -49,6 +49,7 @@ use std::{
     time::Duration,
 };
 use zeroize::{Zeroize, Zeroizing};
+mod lifecycle;
 mod pool;
 pub use pool::LOW_WATER as VETKD_LOW_WATER;
 pub(crate) mod sample_g;
@@ -292,7 +293,7 @@ pub enum Job {
         params: qtn_core::beacon_pke::BeaconBatchParams,
         #[cbor(key = 43)]
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        contributions: BTreeMap<u32, Vec<ByteBuf>>,
+        member_images: BTreeMap<u32, Vec<ByteBuf>>,
         #[cbor(key = 44)]
         beacon_manifest: qtn_core::beacon_pke::BeaconPkBatchManifest,
         #[cbor(key = 60)]
@@ -516,8 +517,11 @@ fn finish_beacon_accept(
         }
         *stage = BeaconReceiptStage::Confirmed;
     }
+    let (acceptance_signature, public_images) =
+        crate::signer_beacon::sign_acceptance(chain, params, data, *roots, dir)?;
     Ok(Reply::BeaconAccepted {
-        acceptance_signature: crate::signer_beacon::sign_acceptance(chain, params, data, *roots)?,
+        acceptance_signature,
+        public_images,
         share_root: roots.share.into(),
         dealer_transcript_root: roots.transcript.into(),
     })
@@ -652,6 +656,8 @@ pub enum Reply {
         dealer_transcript_root: ByteArray<32>,
         #[cbor(key = 83)]
         acceptance_signature: ByteBuf,
+        #[cbor(key = 84)]
+        public_images: Vec<ByteBuf>,
     },
     BeaconAcceptAck {
         #[cbor(key = 79)]
@@ -1150,8 +1156,13 @@ fn decode_worker_job(bytes: &[u8]) -> Result<Job, String> {
 
 pub fn read_frame(reader: &mut (impl Read + ?Sized)) -> Result<Option<Vec<u8>>, String> {
     let mut len = [0; 4];
-    if reader.read(&mut len[..1]).map_err(|e| e.to_string())? == 0 {
-        return Ok(None);
+    loop {
+        match reader.read(&mut len[..1]) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.to_string()),
+        }
     }
     reader
         .read_exact(&mut len[1..])
@@ -1717,6 +1728,10 @@ impl WorkerNetwork {
         pass: &[u8],
     ) -> Result<ReconcileOutcome, String> {
         v.flush_pending_dispute_unlinks().await?;
+        let scoped = self.reconcile_scoped_lifecycle(v, pass).await?;
+        if !matches!(scoped, ReconcileOutcome::Unchanged) {
+            return Ok(scoped);
+        }
         if v.data.offline.is_none() && (!v.imported_mode() || v.data.kem_dk.is_empty()) {
             return Ok(ReconcileOutcome::Unchanged);
         }
@@ -1740,6 +1755,21 @@ impl WorkerNetwork {
         };
         if state.epoch <= v.data.epoch {
             return Ok(ReconcileOutcome::Unchanged);
+        }
+        if v.imported_mode() {
+            if let Some(acct) = state.members.get(&v.data.node_id) {
+                let DecodedStateEntry::L2Signer(reg) =
+                    head.lookup(&proofs, signer_state_key(acct))?
+                else {
+                    return Err("missing successor L2 registration".into());
+                };
+                if *reg.auth_pk
+                    == *MlDsa65PrivateKey::from_seed_bytes(*v.data.auth_sk_seed).raw_pk_bytes()
+                {
+                    // Same member awaits the all-master cutover, not an exit.
+                    return Ok(ReconcileOutcome::Unchanged);
+                }
+            }
         }
         let DecodedStateEntry::Global(g) = head.lookup(&proofs, global_state_key())? else {
             return Err("missing global".into());
@@ -2729,7 +2759,7 @@ impl WorkerNetwork {
         if state.epoch != v.data.epoch
             || params.epoch != state.epoch
             || !params.members.iter().eq(state.members.keys())
-            || (params.threshold as usize) < state.threshold.max(2)
+            || (params.threshold as usize) != state.threshold.max(2)
         {
             return Err("beacon batch epoch or threshold mismatches finalized committee".into());
         }
@@ -2972,7 +3002,7 @@ impl WorkerNetwork {
             }
             Job::BeaconSign {
                 params,
-                contributions,
+                member_images,
                 beacon_manifest,
                 acceptance_receipts,
             } => {
@@ -2984,7 +3014,7 @@ impl WorkerNetwork {
                     &v.data,
                     dir,
                     &params,
-                    &contributions,
+                    &member_images,
                     &beacon_manifest,
                     &acceptance_receipts,
                     &keys,
@@ -3908,6 +3938,22 @@ mod tests {
     use serde_bytes::ByteArray;
 
     #[test]
+    fn frame_retries_interrupted_first_byte() {
+        struct Interrupted(bool, std::io::Cursor<Vec<u8>>);
+        impl std::io::Read for Interrupted {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::take(&mut self.0) {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                self.1.read(buf)
+            }
+        }
+        let mut reader = Interrupted(true, std::io::Cursor::new(vec![0, 0, 0, 1, 7]));
+        assert_eq!(read_frame(&mut reader).unwrap(), Some(vec![7]));
+        assert!(read_frame(&mut reader).unwrap().is_none());
+    }
+
+    #[test]
     fn beacon_finish_accepts_both_historical_wire_forms() {
         let compact = hex::decode("a172426561636f6e41636365707446696e697368a1182d09").unwrap();
         let explicit_null =
@@ -4037,6 +4083,7 @@ mod tests {
                 share_root,
                 dealer_transcript_root,
                 acceptance_signature,
+                ..
             } = finish().unwrap()
             else {
                 panic!("expected a receipt")
@@ -4269,6 +4316,7 @@ mod tests {
                     (2, ByteArray::new([0x02; 32])),
                     (3, ByteArray::new([0x03; 32])),
                 ]),
+                member_image_digests: BTreeMap::new(),
                 dealer_transcript_root: Some(ByteArray::new([0xAA; 32])),
             },
             committee_signatures: BTreeMap::new(),

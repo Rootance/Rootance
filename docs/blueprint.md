@@ -224,3 +224,5 @@ Local workers use canonical CBOR. See the [holder interface](api-reference.md#63
 | **WebAuthn Passkeys** | Raw `COSE_Sign1` over the transaction digest (CLI / SDK keys) | WebAuthn assertion verification (`authenticatorData` + `clientDataJSON`) for platform passkeys |
 | **Reusable-Key Offline IBE** | Module-MP12 true offline FO-IBE (`ValidatedMpk` `52.75 µs` encrypt / `60.25 µs` decrypt) + private distributed `SampleG` + dense-ternary `RLWE-2048` `tpk` + optimistic 0-STARK derive (dispute-only `112 × 4,096` `VetKdExtractShareAir`) + Schur-complement trapdoor DKG/reshare | External third-party cryptographic audit sign-off & programmable access policies |
 | **HSM Custody & Audit** | Software prototype (`fips_140_3_l3_hsm_attested = false`) | PKCS#11 / FIPS 140-3 Level 3 HSMs + independent cryptographic & WebTrust / ETSI audits |
+
+Registered keys carry epoch-specific slot limits and outgoing committee pins. L1 verifies both endorsements and each master’s test key before opening the new pool. See the [operator protocol](threshold-protocol-21.md).

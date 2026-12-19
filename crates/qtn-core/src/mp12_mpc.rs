@@ -1969,7 +1969,7 @@ where
 
         // G * Delta should already be public. Open only the zero residual
         // against the slot's public masked offset, never z or its shares.
-        let offsets = unpack_poly_vec_mp12_30(&slot.v_off_packed, VETKD_K_MP12)?;
+        let offsets = unpack_poly_vec_mp12_30(&slot.v_off_packed, 2 * VETKD_K_MP12)?;
         let mut residual = Zeroizing::new(Vec::with_capacity(NUM_W));
         for r in 0..VETKD_K_MP12 {
             for m in 0..MP12_N {

@@ -2671,6 +2671,7 @@ fn vetkd_master_proof_rejects_exclusion_or_mismatched_budget_subproof() {
         pair_commitments: Default::default(),
         prior_anchor_generations: Default::default(),
         retired_effective_height: None,
+        authority: None,
     };
     let master_key = vetkd_master_state_key(&key_id);
     let master_val = encode_vetkd_master_value(&rec).unwrap();

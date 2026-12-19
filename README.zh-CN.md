@@ -68,6 +68,8 @@ curl -fsS http://127.0.0.1:18880/chain/status -o "$demo/devnet.json"
 
 准备部署时，先阅读[多节点架构](docs/multi-node-architecture-rfc.zh-CN.md)和[签名进程配置](docs/threshold-protocol-21.zh-CN.md#issuer-driver)。遇到不兼容的开发版本时，请使用全新的存储分区。每个密钥库必须与自己的日志配套使用。委员会须通过自测，待链上最终确认结果后才能处理请求。完整的跨主机验收尚未完成。
 
+临时信标驱动器采用联合托管。建批须通过本地管道连接全体成员。签名和揭示只需达到门限。主钥交接需要两届委员会背书和逐钥公开自检。
+
 ## 仓库导航
 
 | Rust 包 | 职责 | 相关文档 |

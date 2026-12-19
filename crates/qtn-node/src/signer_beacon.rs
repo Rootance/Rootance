@@ -72,6 +72,7 @@ fn acceptance_digest(
     params: &BeaconBatchParams,
     node: NodeId,
     roots: BeaconReceiptRoots,
+    images: &[ByteArray<32>],
 ) -> Result<[u8; 32], String> {
     let mut h = Sha3_256::new();
     h.update(b"QTN-BEACON-ACCEPT-V1|");
@@ -80,6 +81,9 @@ fn acceptance_digest(
     h.update(roots.batch_pk);
     h.update(roots.transcript);
     h.update(roots.share);
+    for digest in images {
+        h.update(digest.as_ref());
+    }
     Ok(h.finalize().into())
 }
 
@@ -88,14 +92,52 @@ pub(crate) fn sign_acceptance(
     params: &BeaconBatchParams,
     data: &SignerVaultData,
     roots: BeaconReceiptRoots,
-) -> Result<ByteBuf, String> {
+    dir: &Path,
+) -> Result<(ByteBuf, Vec<ByteBuf>), String> {
     use fips204::traits::Signer as _;
-    let digest = acceptance_digest(chain_id, params, data.node_id, roots)?;
+    let _lock = lock_vault_dir(dir)?;
+    let LoadedBatchHeader::Sharded(hdr) = load_batch_header(chain_id, dir, data, params.batch_id)?
+    else {
+        return Err("missing verified beacon header".into());
+    };
+    if hdr.first_live_round.is_some()
+        || *hdr.share_root != roots.share
+        || hdr.verified_batch_pk_root.as_deref() != Some(&roots.batch_pk)
+        || hdr.verified_transcript_root.as_deref() != Some(&roots.transcript)
+        || hdr.verified_params_digest.as_deref() != Some(&params_digest(chain_id, params)?)
+    {
+        return Err("beacon receipt no longer current".into());
+    }
+    let key = vault_key(chain_id, data, hdr.batch_id)?;
+    let mut images = Vec::new();
+    for round in hdr.start_round..hdr.end_round {
+        let share = read_round_file(chain_id, dir, &key, &hdr, round)?;
+        verify_packed_round_share(
+            hdr.node_id,
+            hdr.batch_id,
+            hdr.start_round,
+            hdr.end_round,
+            &hdr.share_root,
+            round,
+            &share.packed_se,
+            &share.proof,
+        )?;
+        images.push(qtn_core::beacon_pke::beacon_member_image(
+            chain_id,
+            hdr.batch_id,
+            &share.packed_se,
+        )?);
+    }
+    let hashes: Vec<_> = images
+        .iter()
+        .map(|raw| qtn_core::beacon_pke::image_digest(raw))
+        .collect();
+    let digest = acceptance_digest(chain_id, params, data.node_id, roots, &hashes)?;
     let (_, key) = ml_dsa_65::KG::keygen_from_seed(&data.auth_sk_seed);
     let signature = key
         .try_sign(&digest, RECEIPT_CONTEXT)
         .map_err(|e| e.to_string())?;
-    Ok(signature.to_vec().into())
+    Ok((signature.to_vec().into(), images))
 }
 
 pub fn verify_acceptance_receipts(
@@ -120,7 +162,11 @@ pub fn verify_acceptance_receipts(
             transcript,
             batch_pk: *manifest.batch_pk_root,
         };
-        let digest = acceptance_digest(chain_id, params, id, roots)?;
+        let hashes = manifest
+            .member_image_digests
+            .get(&id)
+            .ok_or("missing beacon images")?;
+        let digest = acceptance_digest(chain_id, params, id, roots, hashes)?;
         let pk = ml_dsa_65::PublicKey::try_from_bytes(
             *auth_pks.get(&id).ok_or("missing beacon member key")?,
         )
@@ -1576,7 +1622,7 @@ pub(crate) fn sign(
     data: &SignerVaultData,
     dir: &Path,
     params: &BeaconBatchParams,
-    contributions: &BTreeMap<NodeId, Vec<ByteBuf>>,
+    images: &BTreeMap<NodeId, Vec<ByteBuf>>,
     manifest: &BeaconPkBatchManifest,
     receipts: &BTreeMap<NodeId, ByteBuf>,
     auth_pks: &BTreeMap<NodeId, [u8; qtn_core::ring::PK_BYTES]>,
@@ -1605,18 +1651,14 @@ pub(crate) fn sign(
     if manifest.member_share_roots.get(&data.node_id).map(|r| **r) != Some(*hdr.share_root) {
         return Err("manifest does not commit to this member's share".into());
     }
-    if !contributions.is_empty() {
-        let (_, recomputed_pk_root, _) = assemble_beacon_round_pks(params, contributions)?;
-        if recomputed_pk_root != *verified_pk_root {
-            return Err("contributions differ from accepted dealer records".into());
-        }
-    }
-    let expected = beacon_batch_manifest_with_transcript(
+    let mut expected = beacon_batch_manifest_with_transcript(
         params,
         *verified_pk_root,
         manifest.member_share_roots.clone(),
         Some(*verified_tr_root),
     )?;
+    expected.member_image_digests =
+        qtn_core::beacon_pke::verify_beacon_member_images(params, images, &verified_pk_root)?;
     if &expected != manifest {
         return Err("manifest does not match the verified dealt batch".into());
     }
@@ -2235,10 +2277,10 @@ pub(crate) mod tests {
             o1.iter().map(|(&id, (pks, _))| (id, pks.clone())).collect();
         let (_, pk_root1, _) = assemble_beacon_round_pks(&p1, &contribs1).unwrap();
         let roots_map = BTreeMap::from([(1, ByteArray::new(root1)), (2, ByteArray::new(root1_m2))]);
-        let good_manifest =
+        let mut good_manifest =
             beacon_batch_manifest_with_transcript(&p1, pk_root1, roots_map.clone(), Some(tr1))
                 .unwrap();
-        let receipt = |data, share| {
+        let receipt = |data, share, path: &Path| {
             sign_acceptance(
                 chain_id,
                 &p1,
@@ -2248,10 +2290,17 @@ pub(crate) mod tests {
                     transcript: tr1,
                     batch_pk: pk_root1,
                 },
+                path,
             )
             .unwrap()
         };
-        let receipts = BTreeMap::from([(1, receipt(&m1, root1)), (2, receipt(&m2, root1_m2))]);
+        let (sig1, imgs1) = receipt(&m1, root1, &dir);
+        let (sig2, imgs2) = receipt(&m2, root1_m2, &dir2);
+        let receipts = BTreeMap::from([(1, sig1), (2, sig2)]);
+        let images = BTreeMap::from([(1, imgs1), (2, imgs2)]);
+        good_manifest.member_image_digests =
+            qtn_core::beacon_pke::verify_beacon_member_images(&p1, &images, &pk_root1).unwrap();
+
         let sign_manifest = |contributions: &_, manifest: &_| {
             sign(
                 chain_id,
@@ -2266,25 +2315,25 @@ pub(crate) mod tests {
         };
         let mut conflict = good_manifest.clone();
         conflict.member_share_roots.insert(2, [0xAB; 32].into());
-        assert!(sign_manifest(&BTreeMap::new(), &conflict)
+        assert!(sign_manifest(&images, &conflict)
             .unwrap_err()
             .contains("invalid beacon acceptance"));
-        sign_manifest(&BTreeMap::new(), &good_manifest).unwrap();
-        assert!(sign_manifest(&BTreeMap::new(), &conflict)
+        sign_manifest(&images, &good_manifest).unwrap();
+        assert!(sign_manifest(&images, &conflict)
             .unwrap_err()
             .contains("conflicting"));
         let syncs = SYNC_DIR_TEST_CALLS.get();
-        sign_manifest(&BTreeMap::new(), &good_manifest).unwrap();
+        sign_manifest(&images, &good_manifest).unwrap();
         assert!(SYNC_DIR_TEST_CALLS.get() > syncs);
         // `P1-4`: Swapping `batch_pk_root`, `dealer_transcript_root`, or `contributions` at `sign`
         // MUST be rejected against the persisted verified batch header!
         let mut wrong_tr_manifest = good_manifest.clone();
         wrong_tr_manifest.dealer_transcript_root = Some(ByteArray::new([0xAA; 32]));
-        assert!(sign_manifest(&BTreeMap::new(), &wrong_tr_manifest).is_err());
+        assert!(sign_manifest(&images, &wrong_tr_manifest).is_err());
 
         let mut wrong_pk_manifest = good_manifest.clone();
         wrong_pk_manifest.batch_pk_root = ByteArray::new([0xBB; 32]);
-        assert!(sign_manifest(&BTreeMap::new(), &wrong_pk_manifest).is_err());
+        assert!(sign_manifest(&images, &wrong_pk_manifest).is_err());
 
         let (_, s_alt_m1, _, o_alt, sigs_alt) = deal_for_m1(1, 1);
         let alt_contribs: BTreeMap<NodeId, Vec<ByteBuf>> = o_alt
@@ -2293,7 +2342,7 @@ pub(crate) mod tests {
             .collect();
         assert!(sign_manifest(&alt_contribs, &good_manifest)
             .unwrap_err()
-            .contains("contributions differ from accepted dealer records"));
+            .contains("beacon share images differ from accepted public keys"));
 
         // `P1-7`: Once `sign` has signed batch 1, a delayed/conflicting `accept_verified` for
         // `batch_id = 1` with a different dealing MUST be refused without clobbering `batch-1.vault`!
@@ -2434,7 +2483,7 @@ pub(crate) mod tests {
             assert!(!pending_erase_path(&dir).exists());
         }
 
-        assert!(sign_manifest(&BTreeMap::new(), &good_manifest).is_err());
+        assert!(sign_manifest(&images, &good_manifest).is_err());
 
         // The finalized reveal already removed the entire superseded batch.
         assert!(!vault_path(&dir, 1).exists());

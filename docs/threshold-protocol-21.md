@@ -132,6 +132,14 @@ qtn-signer --driver --validator-rpc "$RPC" --worker-specs ica.json --slot ica --
 qtn-signer --driver --validator-rpc "$RPC" --worker-specs root.json --slot root --issuer-jobs root/
 ```
 
+One supervisor needs local access to all member processes and their passphrase files for beacon dealing. Separate single-member supervisors cannot assemble a batch across hosts. Every member signs an acceptance receipt. Signing and reveal then require a quorum. Unix driver directories use mode 0700 and new command files use 0600.
+
+**Operating registered keys**
+
+1. Prepare shares and obtain committee signatures in a separate ceremony. Atomically place each signed public canonical CBOR operation in `vetkd.driver/lifecycle/*.cbor`. Every ten seconds the driver relays outstanding registrations, status changes and complete handovers. Remove the instructions after confirming finality.
+2. Provision `<vault-dir>/masters/epoch-<epoch>-<64-lowercase-hex-master-id>.vault` locally on each worker. Use `encrypt_vault_bytes` with the worker passphrase and `VAULT_KDF_ROUNDS`. Each `SignerVaultData` must contain that member’s full slot payload in `vetkd_mp12_payload` with matching identity, transport keys and pairwise seeds. All keys on one worker in an epoch share the same local transport credentials and pairwise seed book. Their on-chain pair commitments are master-specific. Keep encrypted candidates on the member’s host.
+3. The worker checks the directory, anchors, pool sizes and pair roots against fresh finalized proofs. Rotation requires the complete live set. An outgoing member must serve any seeded round before cutover. The vault archives dispute proofs before erasure and removes imported candidates after publication. Retention can defer retirement. Deploy with fresh partitions and keep prior vaults with their journals throughout evidence retention.
+
 Supply a canonical [IssuerJob](../crates/qtn-node/src/worker_rpc.rs) in `<call_id>-<attempt>.cbor` for each attempt, starting at zero. Include the confirmed authorization ID, sorted holders, all 16 public leaves, dACME evidence and any frozen CRL entries. At least the threshold must hold the same bundle. The driver sorts live holders by ID and rotates the list by `(call_id + attempt) mod live_count`. It selects a threshold quorum and fixes the sorted participant IDs for this bundle. CRLs have priority at the next allocation.
 
 Online connections have a 10-second setup deadline, 2 seconds per handshake and 15 seconds per frame in both directions. The worker pipe has a 35-second deadline. Offline ceremonies retain 90, 3 and 180 seconds respectively. A failed pipe or local refusal triggers a 20-second cooldown. During mesh operations, at least `f + 1` distinct participants must name a peer before reports alone can exclude it. Reporters remain eligible.

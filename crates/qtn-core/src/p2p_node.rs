@@ -5130,7 +5130,7 @@ impl NetworkedP2pCluster {
 
             // Public algebraic check `G * \Delta + \tilde{v}_{off} == u_{id} mod Q_MP12`:
             let delta_vec = unpack_poly_vec_mp12_30(delta_z_packed, VETKD_M1_MP12)?;
-            let v_tilde_vec = unpack_poly_vec_mp12_30(&opening.v_off_packed, VETKD_K_MP12)?;
+            let v_tilde_vec = unpack_poly_vec_mp12_30(&opening.v_off_packed, 2 * VETKD_K_MP12)?;
             let u_id =
                 hash_identity_to_syndrome_mp12(&mpk.mpk_digest, enforced_scope, enforced_identity);
             for row in 0..VETKD_K_MP12 {

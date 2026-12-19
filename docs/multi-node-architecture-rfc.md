@@ -297,4 +297,6 @@ The Simplex threshold protocol binds the rotation ID in signed resharing operati
 
 ## Registered-key extraction across hosts
 
-The public gateway routes a CBOR `DeriveVetKdByKey` passkey transaction to the sender's primary and backup validators. A signer proves the finalized order, master record and committee under one root. Operators provision the corresponding member share and pair seeds on the selected holders. A quorum certificate over the target roster and every live master's new anchors activates the next per-master epoch. An unprovisioned holder cannot approve the next physical slot. [Wire contract](api-reference.md)
+The public gateway routes a CBOR `DeriveVetKdByKey` passkey transaction to the sender's primary and backup validators. A signer proves the finalized order, master record and committee under one root. Operators provision the corresponding member share and pair seeds on the selected holders. The handover commits to the target roster, every live master’s new anchors and its starting slot capacity. An unprovisioned holder cannot approve the next physical slot. [Wire contract](api-reference.md)
+
+The current beacon driver requires joint custody of all local worker pipes during dealing. Registered key handovers require both quorums and a public self-test per master. See [operator setup](threshold-protocol-21.md#issuer-driver).

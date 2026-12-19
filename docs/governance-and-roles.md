@@ -202,3 +202,5 @@ Includes public web browsers (Track A) and services/SDKs verifying offline light
 ## Certifying a vetKD handover
 
 The active target committee signs the complete live master set, member anchors and master-specific pair commitments. The signed target roster includes the epoch, threshold, account identities, authentication keys and transport keys. A master advances one epoch per handover. An already-authorized delivery can keep a retirement or local erasure pending until its order or dispute window closes.
+
+The outgoing quorum endorses the digest under `QTN-VETKD-HANDOVER-OUTGOING-V1`. L1 pins its threshold, accounts and authentication key digests at registration or the last handover. Both quorums must remain active and bonded through inclusion. Publish a test key per live master under `chain:<chain_id>|vetkd-handover:<epoch>` with the lower-case hexadecimal handover digest as identity. Use a dedicated single-use slot outside the user pool. Each successful handover consumes one maintenance authorization per key.

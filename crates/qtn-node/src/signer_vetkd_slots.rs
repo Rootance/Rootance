@@ -15,8 +15,7 @@ fn slot_key(epoch: u64, slot: u64, commitment: &[u8; 32]) -> SlotKey {
     SlotKey::new(key)
 }
 
-const PUBLIC_LEN: usize =
-    qtn_core::pq_vetkd::VETKD_K_MP12 * qtn_core::pq_vetkd::POLY_MP12_PACKED_BYTES;
+const PUBLIC_LEN: usize = qtn_core::pq_vetkd::VETKD_SLOT_PUBLIC_BYTES;
 
 fn save<E: StorageContext>(
     store: &mut SlotStore<E>,

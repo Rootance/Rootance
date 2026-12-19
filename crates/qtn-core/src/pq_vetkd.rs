@@ -2693,6 +2693,26 @@ pub struct VetKdAnchorSlotOpeningV3 {
     pub slots_root: ByteArray<32>,
 }
 
+pub const VETKD_SLOT_PUBLIC_BYTES: usize = 2 * VETKD_K_MP12 * POLY_MP12_PACKED_BYTES;
+
+pub(crate) fn perturbation_statement(
+    mpk: &PqVetKdMasterPublicKey,
+    public: &[u8],
+) -> Result<
+    (
+        Box<[[[u32; MP12_N]; VETKD_M1_MP12]; VETKD_K_MP12]>,
+        [[u32; MP12_N]; VETKD_K_MP12],
+    ),
+    String,
+> {
+    let b = unpack_poly_vec_mp12_30(&mpk.b_packed, VETKD_K_MP12 * VETKD_M1_MP12)?;
+    let both = unpack_poly_vec_mp12_30(public, 2 * VETKD_K_MP12)?;
+    Ok((
+        box_array_from_fn(|r| core::array::from_fn(|n| b[r * VETKD_M1_MP12 + n].0)),
+        core::array::from_fn(|r| both[VETKD_K_MP12 + r].0),
+    ))
+}
+
 fn encode_anchor_slot_leaf(slot_id: u64, perturb_com: &[u8; 32], v_off: &[u8]) -> Vec<u8> {
     let mut leaf = Vec::with_capacity(8 + 32 + 4 + v_off.len());
     leaf.extend_from_slice(&slot_id.to_be_bytes());
@@ -2737,7 +2757,7 @@ impl VetKdAnchorSlotOpeningV3 {
         }
         if self.yr_packed.len() != VETKD_MPK_B_PACKED_BYTES
             || self.zr_packed.len() != VETKD_MPK_B_PACKED_BYTES
-            || self.v_off_packed.len() != VETKD_K_MP12 * POLY_MP12_PACKED_BYTES
+            || self.v_off_packed.len() != VETKD_SLOT_PUBLIC_BYTES
             || self.total_slots == 0
             || self.slot_index >= self.total_slots
         {
@@ -2788,7 +2808,7 @@ pub struct VetKdMemberPublicAnchorV3 {
 
 impl VetKdMemberPublicAnchorV3 {
     fn leaf(&self, pos: usize, id: u64, v_off: &[u8]) -> Result<ByteArray<32>, String> {
-        if v_off.len() != VETKD_K_MP12 * POLY_MP12_PACKED_BYTES {
+        if v_off.len() != VETKD_SLOT_PUBLIC_BYTES {
             return Err("invalid public slot opening".into());
         }
         Tree::leaf_hash(
@@ -2797,6 +2817,39 @@ impl VetKdMemberPublicAnchorV3 {
             self.perturb_commitments.len(),
             &encode_anchor_slot_leaf(id, &self.perturb_commitments[&id], v_off),
         )
+    }
+
+    /// Compact a freshly assembled anchor for peer validation.
+    pub fn compact_for_exchange(&self) -> Result<Self, String> {
+        let mut copy = self.clone();
+        copy.compress_slots()?;
+        Ok(copy)
+    }
+
+    /// The prior tree root authenticates all immutable fields against the finalized anchor.
+    pub fn slots_root(&self) -> Result<ByteArray<32>, String> {
+        Ok(self.build_slots_tree()?.1.root())
+    }
+
+    pub fn commitment_for_root(&self, epoch: u64, node: NodeId, root: &[u8; 32]) -> [u8; 32] {
+        finalize_anchor_commitment_from_slots_root(
+            epoch,
+            node,
+            &self.yr_packed,
+            &self.zr_packed,
+            &self.epoch_pad_commitment,
+            root,
+        )
+    }
+
+    pub fn verify_public_leaf(&self, pos: usize, id: u64, opening: &[u8]) -> Result<(), String> {
+        let expected = self.pool_v_off_packed.get(&id).ok_or("missing slot leaf")?;
+        if !self.perturb_commitments.contains_key(&id)
+            || self.leaf(pos, id, opening)?.as_slice() != expected.as_slice()
+        {
+            return Err("invalid slot image opening".into());
+        }
+        Ok(())
     }
 
     fn compress_slots(&mut self) -> Result<(), String> {
@@ -2913,6 +2966,7 @@ pub struct Mp12ReplicaPerturbationSlot {
     pub v_off_share_packed: Vec<u8>,
     pub salt_perturb: [u8; 32],
     pub perturbation_commitment: [u8; 32],
+    /// Packed pair (shared masked syndrome, member's linear image of p_tilde).
     pub v_off_packed: Vec<u8>,
 }
 
@@ -4503,6 +4557,18 @@ fn generate_masked_perturbation_slot_for_members<R: Rng>(
         }
         let com = compute_mp12_perturbation_commitment(epoch, slot_id, id, &flat, &salt_perturb)?;
         flat.zeroize();
+        let mut centered: Box<[[i32; MP12_N]; VETKD_MP12_PERTURB_POLYS]> = box_array([0; MP12_N]);
+        for (dst, poly) in centered.iter_mut().zip(p_tilde_i.iter()) {
+            center_u32_to_i32_mp12(&PolyMp12(*poly).ntt().0, dst);
+        }
+        let image: [PolyMp12; VETKD_K_MP12] = core::array::from_fn(|row| {
+            let mut value = mul_ab_ntt_row(cached, row, &centered);
+            inv_ntt256_in_place(&mut value);
+            PolyMp12(value)
+        });
+        centered.zeroize();
+        let mut public_pair = v_tilde_packed.clone();
+        public_pair.extend(pack_poly_slice_mp12_30(&image));
         per_member.insert(
             id,
             Mp12ReplicaPerturbationSlot {
@@ -4512,7 +4578,7 @@ fn generate_masked_perturbation_slot_for_members<R: Rng>(
                 v_off_share_packed,
                 salt_perturb,
                 perturbation_commitment: com,
-                v_off_packed: v_tilde_packed.clone(),
+                v_off_packed: public_pair,
             },
         );
     }
@@ -4552,11 +4618,11 @@ fn build_epoch_anchors_and_pool<R: Rng>(
     let num_slots = pool_slots.max(1);
     let mut per_member_pool: BTreeMap<NodeId, BTreeMap<u64, Mp12ReplicaPerturbationSlot>> =
         member_ids.iter().map(|&id| (id, BTreeMap::new())).collect();
-    let mut shared_v_off_map: BTreeMap<u64, ByteBuf> = BTreeMap::new();
+
 
     for slot_idx in 0..num_slots {
         let slot_id = slot_idx as u64;
-        let (mut slot_map, v_tilde_packed) = generate_masked_perturbation_slot_for_members(
+        let (mut slot_map, _) = generate_masked_perturbation_slot_for_members(
             epoch,
             slot_id,
             threshold,
@@ -4567,7 +4633,6 @@ fn build_epoch_anchors_and_pool<R: Rng>(
             &lr_q20,
             rng,
         )?;
-        shared_v_off_map.insert(slot_id, ByteBuf::from(v_tilde_packed));
         for &id in member_ids {
             per_member_pool
                 .get_mut(&id)
@@ -4657,7 +4722,10 @@ fn build_epoch_anchors_and_pool<R: Rng>(
             zr_packed: ByteBuf::from(pack_poly_slice_mp12_30(&zr_vec)),
             epoch_pad_commitment: ByteArray::new(epoch_pad_com),
             perturb_commitments,
-            pool_v_off_packed: shared_v_off_map.clone(),
+            pool_v_off_packed: pool
+                .iter()
+                .map(|(&id, slot)| (id, ByteBuf::from(slot.v_off_packed.clone())))
+                .collect(),
         };
 
         let lr = lr_shares.remove(&id).ok_or("missing Schur share")?;
@@ -5147,6 +5215,17 @@ impl Drop for Mp12DealerReshareOutput {
             seed.zeroize();
         }
     }
+}
+
+/// Computes a dealer's public linear image for a canonically sized MP12 share.
+pub fn mp12_reshare_image(rho: &[u8; 32], polys: &[PolyMp12]) -> Result<Vec<u8>, String> {
+    if polys.len() != VETKD_M0_MP12 * VETKD_M1_MP12 {
+        return Err("invalid MP12 reshare polynomial count".into());
+    }
+    Ok(compute_yr_from_r_polys(
+        &expand_mp12_public_matrices(rho).a0_ntt,
+        polys,
+    ))
 }
 
 fn compute_yr_from_r_polys(
@@ -5705,7 +5784,8 @@ pub fn prove_mp12_reshare_accumulate<R: Rng>(
         );
         let gz = gadget_mul_modq(&selftest_delta_arr);
         let v_tilde: [PolyMp12; VETKD_K_MP12] = core::array::from_fn(|r| u_id[r].sub(&gz[r]));
-        let selftest_v_off = pack_poly_slice_mp12_30(&v_tilde);
+        let mut selftest_v_off = pack_poly_slice_mp12_30(&v_tilde);
+        selftest_v_off.resize(VETKD_SLOT_PUBLIC_BYTES, 0);
         let zero_v_share = pack_poly_slice_mp12_30(&vec![PolyMp12::ZERO; VETKD_K_MP12]);
         new_rep
             .public_anchor
@@ -6306,7 +6386,7 @@ pub fn replenish_vetkd_perturbation_pool_dev<R: Rng>(
     let mut added_ids = Vec::with_capacity(add_slots);
     for offset in 0..add_slots {
         let slot_id = next_slot_id + (offset as u64);
-        let (mut slot_map, v_tilde_packed) = generate_masked_perturbation_slot_for_members(
+        let (mut slot_map, _) = generate_masked_perturbation_slot_for_members(
             epoch,
             slot_id,
             threshold,
@@ -6324,7 +6404,7 @@ pub fn replenish_vetkd_perturbation_pool_dev<R: Rng>(
                 .insert(slot_id, ByteArray::new(sl.perturbation_commitment));
             rep.public_anchor
                 .pool_v_off_packed
-                .insert(slot_id, ByteBuf::from(v_tilde_packed.clone()));
+                .insert(slot_id, ByteBuf::from(sl.v_off_packed.clone()));
             rep.perturbation_pool.insert(slot_id, sl);
         }
         added_ids.push(slot_id);
@@ -6637,7 +6717,7 @@ fn decode_and_verify_vetkd_vault_openings(
             != if persisted.detached {
                 32
             } else {
-                VETKD_K_MP12 * POLY_MP12_PACKED_BYTES
+                VETKD_SLOT_PUBLIC_BYTES
             }
     }) || (persisted.detached && !persisted.pool_slots.is_empty())
         || (!persisted.detached
@@ -6778,7 +6858,7 @@ impl ReplicaVetKdShare {
     }
 
     /// Verifies an encrypted-vault slot's opening against `anchor` and returns its public
-    /// `v_off_packed` (`VETKD_K_MP12 * POLY_MP12_PACKED_BYTES`), zeroizing all secret polynomials.
+    /// Both masked public images (`VETKD_SLOT_PUBLIC_BYTES`), zeroizing all secret polynomials.
     pub fn verify_vault_slot_and_extract_public_v_off(
         epoch: u64,
         node_id: NodeId,
@@ -7057,7 +7137,7 @@ fn compute_replica_encrypted_share_with_delta(
     // Public algebraic syndrome consistency check: `G * \Delta + \tilde{v}_{off} == u_{id} mod Q_MP12`!
     let u_id =
         hash_identity_to_syndrome_mp12(&rep.mpk.mpk_digest, enforced_scope, enforced_identity);
-    let v_tilde_vec = unpack_poly_vec_mp12_30(&slot.v_off_packed, VETKD_K_MP12)?;
+    let v_tilde_vec = unpack_poly_vec_mp12_30(&slot.v_off_packed, 2 * VETKD_K_MP12)?;
     let g_delta = gadget_mul_modq(&delta_z_modq);
     for row in 0..VETKD_K_MP12 {
         if g_delta[row].add(&v_tilde_vec[row]) != u_id[row] {
@@ -7385,7 +7465,7 @@ pub fn verify_replica_vetkd_share_proof_with_delta(
     let yr_vec = unpack_poly_vec_mp12_30(&opening.yr_packed, VETKD_K_MP12 * VETKD_M1_MP12)?;
     let zr_vec =
         unpack_poly_vec_mp12_30(&opening.zr_packed, VETKD_BIND_ROWS_MP12 * VETKD_M1_MP12)?;
-    let v_tilde_vec = unpack_poly_vec_mp12_30(&opening.v_off_packed, VETKD_K_MP12)?;
+    let v_tilde_vec = unpack_poly_vec_mp12_30(&opening.v_off_packed, 2 * VETKD_K_MP12)?;
     let u_ct_vec = unpack_poly_vec_mp12_30(&share.u_packed, VETKD_K_TPK)?;
     let v_ct_vec = unpack_poly_vec_mp12_30(&share.v_packed, VETKD_TPK_COLS)?;
     let delta_vec = unpack_poly_vec_mp12_30(delta_z_packed, VETKD_M1_MP12)?;
@@ -7431,7 +7511,10 @@ pub fn verify_replica_vetkd_share_proof_with_delta(
         tpk,
         &delta_digest,
     );
+    let (b_mpk, image) = perturbation_statement(mpk, &opening.v_off_packed)?;
     let stmt = VetKdExtractStatementV3 {
+        b_mpk_polys: &b_mpk,
+        perturb_image: &image,
         context_digest,
         epoch,
         session_id,
@@ -7537,7 +7620,10 @@ pub fn replica_prove_dispute_vetkd_share_with_delta<R: Rng>(
     salt_reader.read(&mut salt_aux0);
     salt_reader.read(&mut salt_quot);
 
+    let (b_mpk, image) = perturbation_statement(&rep.mpk, &slot.v_off_packed)?;
     let stmt = VetKdExtractStatementV3 {
+        b_mpk_polys: &b_mpk,
+        perturb_image: &image,
         context_digest,
         epoch: rep.epoch,
         session_id,

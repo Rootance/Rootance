@@ -224,3 +224,5 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
 | **WebAuthn Passkey** | 对交易摘要的原始 `COSE_Sign1`（CLI / SDK 密钥） | 支持平台 Passkey 的 WebAuthn 断言校验（`authenticatorData` + `clientDataJSON`） |
 | **可复用密钥离线 IBE** | Module-MP12 真正离线 FO-IBE（`ValidatedMpk` 约 `52.75 µs` 加密 / `60.25 µs` 解密）+ 私有分布式 `SampleG` + 稠密三元 `RLWE-2048` `tpk` + 乐观 0-STARK 提取（争议按需触发 `112 × 4,096` `VetKdExtractShareAir`）+ Schur 补陷门 DKG/重分享 | 外部独立第三方密码学审计签字与可编程访问策略 |
 | **HSM 托管与审计** | 纯软件原型（`fips_140_3_l3_hsm_attested = false`） | PKCS#11 / FIPS 140-3 Level 3 HSM 集成 + 独立第三方密码学与 WebTrust / ETSI 审计 |
+
+注册主钥按纪元记录槽位上限并固定旧委员会身份。L1 核验两届背书及逐钥公开自测后才开放新池。详见[运营协议](threshold-protocol-21.zh-CN.md)。

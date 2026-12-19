@@ -2409,6 +2409,7 @@ impl QtnConsensusState {
                     "pool_capacity": cap,
                     "remaining_slots": cap.saturating_sub(used),
                     "retired": is_retired,
+                    "status": format!("{:?}", rec.status),
                 })
             })
             .collect();
@@ -8129,6 +8130,7 @@ mod tests {
                 pair_commitments: BTreeMap::new(),
                 prior_anchor_generations: BTreeMap::new(),
                 retired_effective_height: None,
+                authority: None,
             },
             readiness_signatures: BTreeMap::new(),
         };
@@ -8143,6 +8145,8 @@ mod tests {
             master_anchors: BTreeMap::new(),
             master_pairs: BTreeMap::new(),
             master_capacities: BTreeMap::new(),
+            outgoing_signatures: BTreeMap::new(),
+            test_keys: BTreeMap::new(),
             readiness_signatures: BTreeMap::new(),
         };
         // Wrong-epoch batch signed by the same keys must also fail admission.

@@ -438,6 +438,18 @@ pub struct VetKdMasterRecord {
     #[cbor(key = 15)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retired_effective_height: Option<u64>,
+    /// Installed by L1 at registration and after each successful handover.
+    #[cbor(key = 16)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<VetKdHandoverAuthority>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct VetKdHandoverAuthority {
+    #[cbor(key = 1)]
+    pub threshold: u32,
+    #[cbor(key = 2)]
+    pub members: BTreeMap<crate::shamir::NodeId, (AccountId, ByteArray<32>)>,
 }
 
 /// Compact summary row inside [`VetKdDirectorySummary`] (`id = [0]` under `NS_VETKD_KEY`).

@@ -144,3 +144,5 @@ Before opening storage, validators check the directory marker. It binds the prot
 ## Recovery of imported vetKD masters
 
 The slot writer authenticates each opening, syncs chunks of at most 64 sealed slots and publishes the detached header and index last. A persistent retirement tombstone takes precedence over residual hot bindings during startup. Slot retention and unbound-prefix indices avoid scanning live deliveries at each checkpoint. Before changing epoch keys, a holder persists a verifiable proof for each unexpired delivery. The proof is sealed under the persistent retention key and linked to the decision, share input and original output. A legacy delivery missing the required inputs postpones cutover until expiry. A returned storage error stops the transition.
+
+A committed blank vault triggers cleanup even if the epoch number is unchanged. Startup reclaims obsolete legacy slots and scoped chunks while keeping authenticated evidence. AEAD authenticates the staged output, prior anchor and both slot bounds. Metadata `(0, 8)` seals the legacy pool boundary. Failed unlinks remain queued at `(0, 7)` for the next open or sweep.

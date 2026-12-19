@@ -200,7 +200,7 @@ impl ProofCache {
             if let Target::Timelock(secs, Some(id)) = key.target {
                 if id == tip.legacy_key {
                     key.target = Target::Timelock(secs, None);
-                } else if !tip.known_masters.contains(&id) {
+                } else if tip.height != 0 && !tip.known_masters.contains(&id) {
                     return Err(Error::Missing(json!({"error":"UNKNOWN_MASTER"})));
                 }
             }

@@ -257,6 +257,11 @@ impl WorkerNetwork {
             return Ok(Reply::Discarded);
         }
         // A completed refill still owns the Mesh used by the final vote.
+        if v.imported_mode() && v.data.offline.is_none() {
+            // Scoped workers learn the correct master and roster from the authorized order.
+            live.preparation = None;
+            return Ok(Reply::Discarded);
+        }
         if live.pool.is_some() {
             return Ok(Reply::SampleGPreparation { prepared: None });
         }

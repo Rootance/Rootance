@@ -1298,6 +1298,12 @@ impl VetKdHealth {
                     }
                 }
                 Reply::SampleGPreparation { prepared: None } => complete = false,
+                Reply::Discarded => {
+                    // A scoped-only worker needs an authorized master before preparing.
+                    self.cancel_preparation(workers);
+                    self.next_prepare = Some(Instant::now() + Duration::from_secs(60));
+                    return Ok(None);
+                }
                 Reply::Refused { reason } => return Err(reason),
                 _ => return Err("unexpected SampleG preparation status".into()),
             }
@@ -1605,8 +1611,19 @@ fn close_attempt(
 }
 
 fn save_driver_command(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    let temp = path.with_extension("tmp");
-    let mut file = std::fs::File::create(&temp).map_err(|e| e.to_string())?;
+    let temp = path.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp).map_err(|e| e.to_string())?;
     file.write_all(bytes)
         .and_then(|_| file.sync_all())
         .and_then(|_| std::fs::rename(&temp, path))
@@ -2094,10 +2111,26 @@ fn run_autonomous_order_driver(
         ("/chain/threshold", "/chain/beacon/op")
     };
     let dir = specs_path.with_extension("driver");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("driver outbox: {e}"))?;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(&dir)
+        .map_err(|e| format!("driver outbox: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("protect driver outbox: {e}"))?;
+    }
     let mut workers = Workers::new();
     let mut retry = BTreeMap::<PathBuf, Instant>::new();
     let mut last_capacity = None;
+    let mut governance_after = Instant::now();
     if let Some((slot, input)) = &issuer_jobs {
         if !input.is_dir() {
             return Err("missing issuer input directory".into());
@@ -2172,6 +2205,14 @@ fn run_autonomous_order_driver(
                         std::thread::sleep(idle);
                         continue;
                     }
+                    if Instant::now() >= governance_after {
+                        governance_after = Instant::now() + Duration::from_secs(10);
+                        if let Err(e) =
+                            beacon::relay_master_ops(&dir, &submit, beacon_submit_path, &v)
+                        {
+                            eprintln!("[driver] master lifecycle deferred: {e}");
+                        }
+                    }
                     let master_caps: Vec<(String, Option<u64>, Option<u64>)> = v["vetkd_masters"]
                         .as_array()
                         .map(|arr| {
@@ -2210,20 +2251,31 @@ fn run_autonomous_order_driver(
                     if need_reconcile && !defer_rotation {
                         refill.cancel(&mut workers);
                         health.cancel_preparation(&mut workers);
-                        let all: Vec<_> = workers.keys().copied().collect();
-                        if exchange(&mut workers, &all, &Job::ReconcileRotation).is_ok_and(
-                            |replies| {
-                                replies
-                                    .iter()
-                                    .all(|(_, r)| matches!(r, Reply::Status { .. }))
+                        let frame = job_frame(&Job::ReconcileRotation)?;
+                        let frames = workers.keys().map(|&id| (id, Arc::clone(&frame))).collect();
+                        let mut confirmed = 0;
+                        exchange_frames(
+                            &mut workers,
+                            frames,
+                            Instant::now() + Duration::from_secs(60),
+                            |id, reply| {
+                                if matches!(reply, Reply::Status { node, .. } if *node == id) {
+                                    confirmed += 1;
+                                }
+                                if confirmed >= threshold {
+                                    AfterReply::Quorum
+                                } else {
+                                    AfterReply::Done
+                                }
                             },
-                        ) {
+                        );
+                        if confirmed >= threshold {
                             last_capacity = Some(current.clone());
                             refill = PoolScheduler::default();
                         }
                     }
                     // `P1-6`: Poll StrongBeacon new-batch dealing & registration ONLY AFTER
-                    // `ReconcileRotation` has synchronized local workers to the active epoch
+                    // A quorum has reconciled. Each job rechecks the finalized roster and epoch
                     // (`last_capacity == Some(current)`), so a newly rotated batch is never dealt
                     // or sealed under outgoing-epoch keys!
                     if last_capacity.as_ref() == Some(&current) {
@@ -2768,6 +2820,14 @@ mod tests {
         };
         let bytes = cbor2::to_canonical_vec(&cmd).unwrap();
         save_driver_command(&path, &bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         let mut workers = Workers::new();
         for _ in 0..2 {
             assert_eq!(

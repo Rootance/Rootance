@@ -148,6 +148,10 @@ In QuantumTrust:
 
 Each registered master records a slot bound for every epoch with usage and for its current epoch (CBOR key 12). Registration pauses until handover completes. The signed handover includes the new bounds for all live keys (key 54). A refill only changes the active epoch.
 
+Distributed key generation and refill require `2 ≤ t < n`. Both multiplication differences receive fresh zero sharings at the input degree before opening. Participants check the signed bit decompositions of Gaussian coefficients and the sharing degree of the SampleG masks. The range checks cannot certify independent sampling from the intended distribution.
+
+Each slot commits to the common offset and the member’s linear image. Peers check the validated `Y_R` at setup, open the prior anchor’s fixed fields on refill and verify that the new images interpolate to the public offset at the required degree. The dispute proof binds the same perturbation vector to the member’s image under `QTN-VETKD-EXTRACT-FS1-V4|`. Resharing uses `QTN-VETKD-RESHARE-DEALER-V1|` and `QTN-VETKD-RESHARE-AAD-V4|` to authenticate the dealer polynomial commitment. Recipients check each outgoing contribution before aggregation.
+
 ---
 
 The client submits one extraction request. With `mpc_peers` configured, the selected holders form an authenticated Mesh. The supervisor starts the job, collects encrypted contributions and streams them to witnesses. Each holder receives the same envelope commitments and only its own private ciphertext. Signatures, AEAD and PRG inputs use a checked, two-byte big-endian round number. Holders authorize approval, sampling and derivation. A witness may reuse a fresh derivation authorization once for the same decision and vault checkpoint. Nine successful holders need 27 authorization checks in this case. Each check can contact multiple validators.

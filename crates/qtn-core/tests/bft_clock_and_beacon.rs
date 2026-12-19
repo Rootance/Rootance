@@ -2698,6 +2698,7 @@ fn key_scoped_timelock_utc_archive_isolation_and_replay() {
         pair_commitments: k1_pairs,
         prior_anchor_generations: BTreeMap::new(),
         retired_effective_height: None,
+        authority: None,
         plan_id: ByteArray::new([0xAA; 32]),
     };
     let ready_digest =
@@ -3017,6 +3018,7 @@ fn registered_master_signed_order_authorization_delivery_archive_and_replay() {
         pair_commitments: pair_roots,
         prior_anchor_generations: BTreeMap::new(),
         retired_effective_height: None,
+        authority: None,
     };
     let h = QuantumTrustChain::vetkd_master_readiness_digest(&c.chain_id, &rec).unwrap();
     let signatures = [1, 2]
@@ -3361,6 +3363,38 @@ fn registered_master_signed_order_authorization_delivery_archive_and_replay() {
     assert_eq!(c.vetkd_masters[&key].budget.scheduled, budget.scheduled - 1);
 }
 
+fn handover_key(
+    chain: &str,
+    challenge: &[u8; 32],
+    shares: &std::collections::BTreeMap<u32, qtn_core::pq_vetkd::ReplicaVetKdShare>,
+    rng: &mut ChaCha20Rng,
+) -> qtn_core::pq_vetkd::PackedVetKdIdentityKeyV3 {
+    use qtn_core::pq_vetkd::*;
+    // Generate separate fixture material so no user slot is ever used for a test.
+    let mut dedicated = shares.clone();
+    let slot = replenish_vetkd_perturbation_pool_dev(&mut dedicated, 1, rng).unwrap()[0];
+    let scope = format!("chain:{chain}|vetkd-handover:2");
+    let identity = hex::encode(challenge);
+    let (tpk, tsk) = derive_public_transport_keypair(chain, &scope, &identity);
+    let (outputs, _) = derive_quorum_encrypted_vetkd_shares(
+        &dedicated,
+        &[1, 2],
+        901,
+        slot,
+        &scope,
+        &identity,
+        None,
+        &tpk,
+        rng,
+    )
+    .unwrap();
+    let agg = aggregate_encrypted_vetkd_shares(&outputs, 2).unwrap();
+    let key =
+        client_recover_and_verify_identity_key(&shares[&1].mpk, &tsk, &scope, &identity, &agg)
+            .unwrap();
+    PackedVetKdIdentityKeyV3::from_derived_key(&key).unwrap()
+}
+
 #[test]
 fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     use fips204::traits::Signer;
@@ -3444,6 +3478,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
             pair_commitments: pair_roots,
             prior_anchor_generations: BTreeMap::new(),
             retired_effective_height: None,
+            authority: None,
             plan_id: ByteArray::new([gen as u8; 32]),
         };
         (kid, rec, shares)
@@ -3454,7 +3489,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
 
     // 1. Register K1 (30-year tiered UtcLong) and K2 (Identity gen 2).
     let next_h = chain.next_block_height().unwrap();
-    let (k1_id, k1_rec, _) = make_master(
+    let (k1_id, k1_rec, k1_shares) = make_master(
         1,
         Purpose::UtcLong {
             first_year: 2027,
@@ -3465,7 +3500,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         rho,
         &mut rng,
     );
-    let (k2_id, k2_rec, _) = make_master(2, Purpose::Identity, next_h, rho, &mut rng);
+    let (k2_id, k2_rec, k2_shares) = make_master(2, Purpose::Identity, next_h, rho, &mut rng);
 
     // A smaller active pool must not invalidate past attempts on replay.
     let mut history = k1_rec.clone();
@@ -3575,7 +3610,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         "OVERLAPPING_VETKD_MASTER_RANGE"
     );
 
-    let (k3_id, k3_rec, _) = make_master(3, Purpose::Identity, next_h2, rho, &mut rng);
+    let (k3_id, k3_rec, k3_shares) = make_master(3, Purpose::Identity, next_h2, rho, &mut rng);
     let d3 = QuantumTrustChain::vetkd_master_readiness_digest(&chain.chain_id, &k3_rec).unwrap();
     assert_eq!(
         chain
@@ -3717,6 +3752,8 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
                 master_anchors: full_anchors.clone(),
                 master_pairs: pairs.clone(),
                 master_capacities: capacities.clone(),
+                outgoing_signatures: sign_quorum(&dh, b"QTN-VETKD-HANDOVER-OUTGOING-V1"),
+                test_keys: BTreeMap::new(),
                 readiness_signatures: sign_quorum(&dh, b"QTN-VETKD-BATCH-HANDOVER-SIG-V1"),
             })
             .unwrap_err(),
@@ -3760,6 +3797,8 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
             master_anchors: full_anchors.clone(),
             master_pairs: pairs.clone(),
             master_capacities: capacities.clone(),
+            outgoing_signatures: sign_quorum(&dh, b"QTN-VETKD-HANDOVER-OUTGOING-V1"),
+            test_keys: BTreeMap::new(),
             readiness_signatures: sign_quorum(&dh, b"QTN-VETKD-BATCH-HANDOVER-SIG-V1"),
         })
         .is_err());
@@ -3805,6 +3844,8 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
                 master_anchors: partial_anchors,
                 master_pairs: pairs.clone(),
                 master_capacities: capacities.clone(),
+                outgoing_signatures: sign_quorum(&dp, b"QTN-VETKD-HANDOVER-OUTGOING-V1"),
+                test_keys: BTreeMap::new(),
                 readiness_signatures: sign_quorum(&dp, b"QTN-VETKD-BATCH-HANDOVER-SIG-V1"),
             })
             .unwrap_err(),
@@ -3820,15 +3861,62 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         &chain.vetkd_handover_roster_root().unwrap(),
     )
     .unwrap();
+    let handover = SystemOp::CompleteVetKdBatchHandover {
+        target_epoch: 2,
+        master_anchors: full_anchors.clone(),
+        master_pairs: pairs.clone(),
+        master_capacities: capacities.clone(),
+        outgoing_signatures: sign_quorum(&dh, b"QTN-VETKD-HANDOVER-OUTGOING-V1"),
+        test_keys: [
+            (
+                k1_id.into(),
+                handover_key(&chain.chain_id, &dh, &k1_shares, &mut rng),
+            ),
+            (
+                k2_id.into(),
+                handover_key(&chain.chain_id, &dh, &k2_shares, &mut rng),
+            ),
+            (
+                k3_id.into(),
+                handover_key(&chain.chain_id, &dh, &k3_shares, &mut rng),
+            ),
+        ]
+        .into(),
+        readiness_signatures: sign_quorum(&dh, b"QTN-VETKD-BATCH-HANDOVER-SIG-V1"),
+    };
+    let mut invalid = handover.clone();
+    if let SystemOp::CompleteVetKdBatchHandover {
+        outgoing_signatures,
+        ..
+    } = &mut invalid
+    {
+        outgoing_signatures.clear();
+    }
+    assert!(chain
+        .capture_beacon_op_preflight(&invalid)
+        .unwrap()
+        .verify(&invalid)
+        .is_err());
+    assert!(chain
+        .apply_system_op(invalid)
+        .unwrap_err()
+        .contains("QUORUM_INSUFFICIENT"));
+    let mut wrong_test = handover.clone();
+    if let SystemOp::CompleteVetKdBatchHandover { test_keys, .. } = &mut wrong_test {
+        test_keys.values_mut().next().unwrap().identity.push('0');
+    }
+    assert_eq!(
+        chain.apply_system_op(wrong_test).unwrap_err(),
+        "INVALID_VETKD_HANDOVER_CHALLENGE"
+    );
+    assert_eq!(chain.vetkd_masters[&k1_id].budget.used, 0);
     chain
-        .apply_system_op(SystemOp::CompleteVetKdBatchHandover {
-            target_epoch: 2,
-            master_anchors: full_anchors.clone(),
-            master_pairs: pairs.clone(),
-            master_capacities: capacities.clone(),
-            readiness_signatures: sign_quorum(&dh, b"QTN-VETKD-BATCH-HANDOVER-SIG-V1"),
-        })
+        .capture_beacon_op_preflight(&handover)
+        .unwrap()
+        .verify(&handover)
         .unwrap();
+    chain.apply_system_op(handover).unwrap();
+    assert_eq!(chain.vetkd_masters[&k1_id].budget.used, 1);
     blocks.push(
         chain
             .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
@@ -4300,6 +4388,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         pair_commitments: pairs1,
         prior_anchor_generations: BTreeMap::new(),
         retired_effective_height: None,
+        authority: None,
     };
     let ready_d = QuantumTrustChain::vetkd_master_readiness_digest(&c.chain_id, &rec).unwrap();
     let sign_quorum = |msg: &[u8], ctx: &[u8]| -> BTreeMap<u32, ByteBuf> {
@@ -4633,6 +4722,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         &c.vetkd_handover_roster_root().unwrap(),
     )
     .unwrap();
+    let test_key = handover_key(&c.chain_id, &dh, &shares2, &mut rng);
     post_act_blocks.push(next(
         &mut c,
         vec![SystemOp::CompleteVetKdBatchHandover {
@@ -4640,6 +4730,8 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
             master_anchors,
             master_pairs,
             master_capacities: [(ByteArray::new(key), 3)].into(),
+            outgoing_signatures: sign_quorum(&dh, b"QTN-VETKD-HANDOVER-OUTGOING-V1"),
+            test_keys: [(key.into(), test_key)].into(),
             readiness_signatures: sign_quorum(&dh, b"QTN-VETKD-BATCH-HANDOVER-SIG-V1"),
         }],
         vec![],

@@ -291,6 +291,7 @@ pub(crate) fn verify_registered_queue<'a>(
             rec.epoch_slots_used
                 .values()
                 .try_fold(0u64, |s, n| s.checked_add(*n))
+                .and_then(|slots| slots.checked_add(MAINTENANCE.checked_sub(b.maintenance)?))
                 != Some(b.used)
         };
         if b.key_id != rec.master_key_id

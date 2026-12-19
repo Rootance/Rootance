@@ -2883,6 +2883,7 @@ mod tests {
             )]),
             prior_anchor_generations: BTreeMap::new(),
             retired_effective_height: None,
+            authority: None,
         };
         let k1_ready_digest =
             qtn_core::chain_kernel::QuantumTrustChain::vetkd_master_readiness_digest(

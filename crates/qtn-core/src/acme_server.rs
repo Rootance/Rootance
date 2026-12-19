@@ -7214,13 +7214,11 @@ fn handle_http_connection(
                 state_proof_json_from_index(&idx, &crate::state_delta::global_state_key())?
             };
             body["legacyMasterKeyId"] = json!(legacy_key);
+            body["directoryProof"] = state_proof_json_from_index(
+                &idx,
+                &crate::state_delta::vetkd_directory_state_key(),
+            )?;
             if let Some(dir) = dir_opt {
-                if let Ok(dir_proof) = state_proof_json_from_index(
-                    &idx,
-                    &crate::state_delta::vetkd_directory_state_key(),
-                ) {
-                    body["directoryProof"] = dir_proof;
-                }
                 let entries: Vec<Value> = dir
                     .entries
                     .iter()
@@ -8780,7 +8778,7 @@ fn handle_http_connection(
                         .and_then(|raw| <[u8; 32]>::try_from(raw).ok())
                         .is_some_and(|key| st.chain.vetkd_masters.contains_key(&key)) =>
                 {
-                    send_acme_problem(&mut stream, &mut st, 409, "urn:qtn:error:simplexOrderRequired", "Submit a signed DeriveVetKdByKey order to POST /chain/tx on the Simplex gateway");
+                    send_acme_problem(&mut stream, &mut st, 409, "urn:qtn:error:simplexOrderRequired", "Submit SignedPasskeyTx(DeriveVetKdByKey) to POST /pki/vetkd/derive on the Simplex gateway. Standalone derivation accepts ACME JWS for K0 only.");
                     return;
                 }
                 Ok(keyed) => match keyed.resolve(

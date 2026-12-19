@@ -103,6 +103,7 @@ fn outgoing_seeded_batch(
 pub(super) struct Scheduler {
     /// Latest batch this driver dealt (registered or still waiting for a round boundary).
     record: Option<BeaconPkBatchRecord>,
+    auth_epoch: Option<u64>,
     auth_pks: BTreeMap<u32, [u8; qtn_core::ring::PK_BYTES]>,
     keygen_after: Option<Instant>,
     register_after: Option<Instant>,
@@ -259,6 +260,9 @@ struct PendingSignBatch {
     #[cbor(key = 4)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     acceptance_receipts: BTreeMap<u32, ByteBuf>,
+    #[cbor(key = 5)]
+    #[serde(default)]
+    member_images: BTreeMap<u32, Vec<ByteBuf>>,
 }
 
 fn pending_sign_path(dir: &Path, batch_id: u64) -> PathBuf {
@@ -305,6 +309,80 @@ fn refusal_ref(id: u32, reply: &Reply) -> String {
 
 fn refusal(id: u32, reply: Reply) -> String {
     refusal_ref(id, &reply)
+}
+
+/// Public operator inbox. Only already authorized operations are relayed. A 202
+/// response is not finality, so keep the candidate until the directory advances.
+pub(super) fn relay_master_ops(
+    dir: &Path,
+    target: &str,
+    path: &str,
+    status: &Value,
+) -> Result<(), String> {
+    let inbox = dir.join("lifecycle");
+    if !inbox.is_dir() {
+        return Ok(());
+    }
+    let masters = status["vetkd_masters"]
+        .as_array()
+        .ok_or("missing master state")?;
+    let mut entries: Vec<_> = std::fs::read_dir(inbox)
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    entries.sort_by_key(|e| e.file_name());
+    let mut first_error = None;
+    for entry in entries {
+        let file = entry.path();
+        if file.extension().is_none_or(|s| s != "cbor")
+            || !entry.file_type().is_ok_and(|t| t.is_file())
+            || !entry.metadata().is_ok_and(|m| m.len() <= 1024 * 1024)
+        {
+            continue;
+        }
+        let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
+        let Ok(op) = cbor2::from_slice::<SystemOp>(&bytes) else {
+            continue;
+        };
+        if cbor2::to_canonical_vec(&op).map_err(|e| e.to_string())? != bytes {
+            continue;
+        }
+        let known = |id: &[u8; 32]| {
+            let key = hex::encode(id);
+            masters.iter().find(|m| m["key_id"] == key)
+        };
+        let done = match &op {
+            SystemOp::RegisterVetKdMaster { master_record, .. } => {
+                known(&master_record.master_key_id).is_some()
+            }
+            SystemOp::TransitionVetKdMasterStatus {
+                target_master_key_id,
+                new_status,
+                ..
+            } => known(target_master_key_id)
+                .is_some_and(|m| m["retired"] == true || m["status"] == format!("{new_status:?}")),
+            SystemOp::CompleteVetKdBatchHandover {
+                target_epoch,
+                master_anchors,
+                ..
+            } => master_anchors.keys().all(|id| {
+                known(id).is_some_and(|m| {
+                    m["retired"] == true
+                        || m["activated_epoch"]
+                            .as_u64()
+                            .is_some_and(|ep| ep >= *target_epoch)
+                })
+            }),
+            _ => continue,
+        };
+        // A lagging status source must not cause a signed command to be lost.
+        if !done {
+            if let Err(e) = post_op(target, path, &op) {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 fn post_op(target: &str, path: &str, op: &SystemOp) -> Result<(), String> {
@@ -419,7 +497,15 @@ fn collect_beacon_accept_finish(
     active_batch_id: Option<u64>,
     expected_transcript_root: [u8; 32],
     reconnect: &mut dyn FnMut(&mut Workers, u32) -> bool,
-) -> Result<(BTreeMap<u32, ByteArray<32>>, BTreeMap<u32, ByteBuf>), String> {
+) -> Result<
+    (
+        BTreeMap<u32, ByteArray<32>>,
+        BTreeMap<u32, ByteBuf>,
+        BTreeMap<u32, Vec<ByteBuf>>,
+    ),
+    String,
+> {
+    let mut images = BTreeMap::new();
     let batch_id = params.batch_id;
     let mut receipts = BTreeMap::new();
     let mut roots = BTreeMap::new();
@@ -452,7 +538,9 @@ fn collect_beacon_accept_finish(
                     share_root,
                     dealer_transcript_root,
                     acceptance_signature,
+                    public_images,
                 } => {
+                    images.insert(id, public_images);
                     if *dealer_transcript_root != expected_transcript_root {
                         return Err(format!(
                             "worker {id} dealer transcript root mismatch against coordinator"
@@ -491,7 +579,7 @@ fn collect_beacon_accept_finish(
             "beacon batch {batch_id} finish unconfirmed by workers {pending_finish:?}"
         ));
     }
-    Ok((roots, receipts))
+    Ok((roots, receipts, images))
 }
 
 impl Scheduler {
@@ -553,6 +641,10 @@ impl Scheduler {
         let seeds = v["next_round_seeds"].as_u64().unwrap_or(0);
         let frozen = v["next_round_frozen"] == true;
         let vetkd_epoch = v["vetkd_epoch"].as_u64();
+        if self.auth_epoch != vetkd_epoch {
+            self.auth_pks.clear();
+            self.auth_epoch = vetkd_epoch;
+        }
         let Some(batch_id) = outgoing_seeded_batch(active, next_round, seeds, vetkd_epoch) else {
             // `P1-2`: Prune ONLY rounds strictly `<= latest_round` finalized on L1, so a lagging
             // validator or zero-seed snapshot can never wipe an unfinalized pending settlement!
@@ -626,6 +718,10 @@ impl Scheduler {
     ) -> Result<(), String> {
         let next_round = v["next_round"].as_u64().ok_or("malformed beacon status")?;
         let vetkd_epoch = v["vetkd_epoch"].as_u64();
+        if self.auth_epoch != vetkd_epoch {
+            self.auth_pks.clear();
+            self.auth_epoch = vetkd_epoch;
+        }
         let active = &v["active_batch"];
         let active_id = active["batch_id"].as_u64();
         if self.record.is_none() {
@@ -665,7 +761,21 @@ impl Scheduler {
         if let Some(ref staged) = active_pending_sign {
             // `P1-1` / `P2-4`: Persist observed batch-ID floor BEFORE removing any expired or
             // wrong-epoch `beacon-pending-sign-*` (protecting upgrades without an existing floor file).
-            if !pending_sign_eligible(staged, active_id, next_round, vetkd_epoch) {
+            let obsolete = !staged
+                .acceptance_receipts
+                .keys()
+                .eq(staged.params.members.iter())
+                || v["committee"].as_array().is_some_and(|ids| {
+                    let current: BTreeSet<_> = ids.iter().filter_map(Value::as_u64).collect();
+                    !staged
+                        .params
+                        .members
+                        .iter()
+                        .copied()
+                        .map(u64::from)
+                        .eq(current)
+                });
+            if obsolete || !pending_sign_eligible(staged, active_id, next_round, vetkd_epoch) {
                 record_allocated_batch_id(dir, staged.manifest.batch_id)?;
                 remove_pending_sign(dir, staged.manifest.batch_id);
                 active_pending_sign = None;
@@ -771,10 +881,11 @@ impl Scheduler {
             .filter(|id| committee.contains(&u64::from(*id)))
             .collect();
         let threshold = u32::try_from(committee_threshold.max(2)).map_err(|_| "bad threshold")?;
-        if (members.len() as u32) < threshold {
+        if (members.len() as u32) < threshold || members.len() != committee.len() {
             return Err(format!(
-                "{} local committee workers cannot cover threshold {threshold}",
-                members.len()
+                "beacon dealing requires local worker pipes for all committee members, have {}/{}",
+                members.len(),
+                committee.len()
             ));
         }
         // On cold start (`active_batch == None`) OR immediately after an epoch rotation once the
@@ -888,7 +999,7 @@ impl Scheduler {
                 }
             }
         }
-        let (roots, acceptance_receipts) = collect_beacon_accept_finish(
+        let (roots, acceptance_receipts, member_images) = collect_beacon_accept_finish(
             workers,
             &params,
             active_id,
@@ -897,11 +1008,16 @@ impl Scheduler {
         )?;
         let (pks, batch_pk_root, _) = assemble_beacon_round_pks(&params, &contributions)?;
         self.prune_verified_batch(dir, active_id);
-        let manifest = beacon_batch_manifest_with_transcript(
+        let mut manifest = beacon_batch_manifest_with_transcript(
             &params,
             batch_pk_root,
             roots,
             Some(expected_transcript_root),
+        )?;
+        manifest.member_image_digests = qtn_core::beacon_pke::verify_beacon_member_images(
+            &params,
+            &member_images,
+            &batch_pk_root,
         )?;
         qtn_node::signer_beacon::verify_acceptance_receipts(
             chain,
@@ -911,6 +1027,7 @@ impl Scheduler {
             &self.auth_pks,
         )?;
         let pending = PendingSignBatch {
+            member_images,
             acceptance_receipts,
             params,
             manifest,
@@ -999,7 +1116,7 @@ impl Scheduler {
         let mut committee_signatures = BTreeMap::new();
         let job = Job::BeaconSign {
             params: pending.params,
-            contributions: BTreeMap::new(),
+            member_images: pending.member_images,
             beacon_manifest: pending.manifest.clone(),
             acceptance_receipts: pending.acceptance_receipts,
         };
@@ -1230,7 +1347,12 @@ mod tests {
         manifest.dealer_transcript_root = Some([0x21; 32].into());
         (
             PendingSignBatch {
-                acceptance_receipts: BTreeMap::new(),
+                member_images: BTreeMap::new(),
+                acceptance_receipts: params
+                    .members
+                    .iter()
+                    .map(|&id| (id, ByteBuf::new()))
+                    .collect(),
                 params,
                 manifest,
                 round_pks: keys.into_values().map(|(k, _)| k.pk_packed).collect(),
@@ -1444,6 +1566,7 @@ mod tests {
                 threshold: 2,
                 batch_pk_root: ByteArray::new([0u8; 32]),
                 member_share_roots: BTreeMap::new(),
+                member_image_digests: BTreeMap::new(),
                 dealer_transcript_root: None,
             },
             committee_signatures: BTreeMap::new(),
@@ -1547,7 +1670,7 @@ mod tests {
                 batch_id: params.batch_id,
                 dealer: 1,
                 sealed_share: sealed[&1].clone(),
-                pk_contributions,
+                pk_contributions: pk_contributions.clone(),
                 dealer_proof,
                 dealer_signature: ByteBuf::from(vec![0xAB; 3309]),
             };
@@ -1562,18 +1685,24 @@ mod tests {
                 .iter()
                 .map(|&id| (id, ByteArray::new([0x99; 32])))
                 .collect();
-            let manifest = beacon_batch_manifest_with_transcript(
-                &params,
-                [0xAA; 32],
-                roots,
-                Some([0xBB; 32]),
-            )
-            .unwrap();
+            let mut manifest =
+                beacon_batch_manifest_with_transcript(&params, [0xAA; 32], roots, Some([0xBB; 32]))
+                    .unwrap();
+            manifest.member_image_digests = members
+                .iter()
+                .map(|&id| (id, vec![ByteArray::new([0x57; 32]); count as usize]))
+                .collect();
             let sign = Job::BeaconSign {
                 params,
-                contributions: BTreeMap::new(),
+                member_images: members
+                    .iter()
+                    .map(|&id| (id, pk_contributions.clone()))
+                    .collect(),
                 beacon_manifest: manifest,
-                acceptance_receipts: BTreeMap::new(),
+                acceptance_receipts: members
+                    .iter()
+                    .map(|&id| (id, vec![9; 3309].into()))
+                    .collect(),
             };
             buf.clear();
             write_frame(&mut buf, &sign)
@@ -1612,7 +1741,12 @@ mod tests {
             )
             .unwrap();
             PendingSignBatch {
-                acceptance_receipts: BTreeMap::new(),
+                member_images: BTreeMap::new(),
+                acceptance_receipts: params
+                    .members
+                    .iter()
+                    .map(|&id| (id, ByteBuf::new()))
+                    .collect(),
                 params,
                 manifest,
                 round_pks: vec![ByteBuf::from(vec![0x55; 32]); count as usize],
@@ -1713,7 +1847,12 @@ mod tests {
             )
             .unwrap();
             PendingSignBatch {
-                acceptance_receipts: BTreeMap::new(),
+                member_images: pk_contribs,
+                acceptance_receipts: params
+                    .members
+                    .iter()
+                    .map(|&id| (id, ByteBuf::new()))
+                    .collect(),
                 params,
                 manifest,
                 round_pks: round_pks_struct
@@ -2118,6 +2257,7 @@ mod tests {
                         } else {
                             Ok(Reply::BeaconAccepted {
                                 acceptance_signature: ByteBuf::new(),
+                                public_images: Vec::new(),
                                 share_root: ByteArray::new([id as u8; 32]),
                                 dealer_transcript_root: ByteArray::new(expected_tr),
                             })
@@ -2128,7 +2268,7 @@ mod tests {
                 (id, w)
             })
             .collect();
-        let (collected_roots, _) = collect_beacon_accept_finish(
+        let (collected_roots, _, _) = collect_beacon_accept_finish(
             &mut finish_workers,
             &finish_params,
             Some(8),
@@ -2337,6 +2477,7 @@ mod tests {
                             } else {
                                 Ok(Reply::BeaconAccepted {
                                     acceptance_signature: ByteBuf::new(),
+                                    public_images: Vec::new(),
                                     share_root: ByteArray::new([id as u8; 32]),
                                     dealer_transcript_root: ByteArray::new(expected_tr),
                                 })
@@ -2372,6 +2513,7 @@ mod tests {
                             }
                             Ok(Reply::BeaconAccepted {
                                 acceptance_signature: ByteBuf::new(),
+                                public_images: Vec::new(),
                                 share_root: ByteArray::new([3u8; 32]),
                                 dealer_transcript_root: ByteArray::new(expected_tr),
                             })
@@ -2384,7 +2526,7 @@ mod tests {
                 );
                 true
             };
-            let (roots_dc, _) = collect_beacon_accept_finish(
+            let (roots_dc, _, _) = collect_beacon_accept_finish(
                 &mut dc_workers,
                 &finish_params,
                 Some(8),

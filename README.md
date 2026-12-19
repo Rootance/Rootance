@@ -68,6 +68,8 @@ Operators stake QTN to secure the network. Users burn QTN to mint Gas, which pay
 
 For deployment, start with the [multi-node architecture](docs/multi-node-architecture-rfc.md) and [signer setup](docs/threshold-protocol-21.md#issuer-driver). Use fresh storage for incompatible development versions. Keep each vault with its own journal. Each committee must pass a self-test and have the result finalized on-chain before serving requests. Full cross-host acceptance is still pending.
 
+The ephemeral beacon driver uses joint custody. Dealing requires local pipes to the whole roster. Signing and reveal require a quorum. Master handover requires both committees and a public test for each key.
+
 ## Repository guide
 
 | Crate | Responsibility | Further reading |

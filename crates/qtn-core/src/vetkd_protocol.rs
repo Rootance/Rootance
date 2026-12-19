@@ -265,7 +265,7 @@ fn verify_contribution_stark(
             Err("non-canonical zr_packed".into())
         };
     };
-    let Ok(v_tilde_vec) = unpack_poly_vec_mp12_30(&c.anchor_opening.v_off_packed, VETKD_K_MP12)
+    let Ok(v_tilde_vec) = unpack_poly_vec_mp12_30(&c.anchor_opening.v_off_packed, 2 * VETKD_K_MP12)
     else {
         return if classify_only {
             Ok(true)
@@ -329,7 +329,11 @@ fn verify_contribution_stark(
     let delta_digest = compute_vetkd_delta_z_digest(&c.delta_z_packed);
     let context_digest = hash("VetKdStmtCtx", &(base_context_digest, delta_digest))?;
 
+    let (b_mpk, image) =
+        crate::pq_vetkd::perturbation_statement(mpk, &c.anchor_opening.v_off_packed)?;
     let stmt = VetKdExtractStatementV3 {
+        b_mpk_polys: &b_mpk,
+        perturb_image: &image,
         context_digest,
         epoch,
         session_id: sid,
@@ -760,7 +764,7 @@ impl Session<'_> {
                 self.slot_id,
             )?;
             let v_tilde_vec =
-                unpack_poly_vec_mp12_30(&c.anchor_opening.v_off_packed, VETKD_K_MP12)?;
+                unpack_poly_vec_mp12_30(&c.anchor_opening.v_off_packed, 2 * VETKD_K_MP12)?;
             for row in 0..VETKD_K_MP12 {
                 if g_delta[row].add(&v_tilde_vec[row]) != u_id[row] {
                     return Err("VETKD_DELTA_Z_SYNDROME_MISMATCH".into());

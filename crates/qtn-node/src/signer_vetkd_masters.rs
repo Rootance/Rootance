@@ -1223,10 +1223,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         output: [u8; 32],
         updated_share: &ReplicaVetKdShare,
     ) -> Result<(), String> {
-        use qtn_core::pq_vetkd::{
-            POLY_MP12_PACKED_BYTES, VETKD_K_MP12, VETKD_RESHARE_SELFTEST_SLOT_ID,
-        };
-        let expected_voff_bytes = VETKD_K_MP12 * POLY_MP12_PACKED_BYTES;
+        use qtn_core::pq_vetkd::VETKD_RESHARE_SELFTEST_SLOT_ID;
+        let expected_voff_bytes = qtn_core::pq_vetkd::VETKD_SLOT_PUBLIC_BYTES;
 
         self.check_not_poisoned()?;
         self.check_master_live(master)?;
@@ -1405,15 +1403,18 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         {
             return Err("VETKD_HEADER_ANCHOR_MISMATCH".into());
         }
-        let sealed_header = self.data.seal_material(&header_key, new_anchor, &header)?;
-        drop(header);
-        let mut staged_header_val = Vec::with_capacity(112 + sealed_header.len());
+        let staged_header_key = address(STAGED_MASTER_HEADER, epoch, 0, master);
+        let mut staged_header_val = Vec::with_capacity(112 + header.len() + 32);
         staged_header_val.extend_from_slice(new_anchor);
         staged_header_val.extend_from_slice(&output);
         staged_header_val.extend_from_slice(&old_anchor);
         staged_header_val.extend_from_slice(&start.to_be_bytes());
         staged_header_val.extend_from_slice(&new_cap.to_be_bytes());
-        staged_header_val.extend_from_slice(&sealed_header);
+        let sealed = self
+            .data
+            .seal_material(&staged_header_key, &staged_header_val, &header)?;
+        drop(header);
+        staged_header_val.extend_from_slice(&sealed);
         check_value_size(staged_header_val.len())?;
 
         let live_chunks: BTreeSet<u32> = live_index_map.values().map(|l| l.chunk_id).collect();
@@ -1473,7 +1474,6 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 .await?;
         }
         let encoded_staged_index = encode_slot_index(&staged_index_map)?;
-        let staged_header_key = address(STAGED_MASTER_HEADER, epoch, 0, master);
         let store = self.vetkd_slots.as_mut().ok_or("missing vetKD slots")?;
         store.put(staged_index_key, encoded_staged_index);
         store.put(staged_header_key, staged_header_val);
@@ -1482,6 +1482,19 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             self.remove_slot_chunk_blob(epoch, stale_chunk, master).await;
         }
         Ok(())
+    }
+
+    fn open_staged_header(
+        &self,
+        key: &SlotKey,
+        record: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+        let (bounds, sealed) = record
+            .split_at_checked(112)
+            .ok_or("truncated staged master header")?;
+        self.data
+            .open_material(key, bounds, sealed)
+            .map_err(|_| "unauthenticated staged master pool boundary".into())
     }
 
     pub(crate) fn staged_master_pool_info(
@@ -1514,10 +1527,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         if new_cap <= start {
             return Ok(None);
         }
-        let header_key = address(HEADER, epoch, 0, master);
-        let Ok(raw) = self.data.open_material(&header_key, &new_anchor, &rec[112..]) else {
-            return Ok(None);
-        };
+        let raw = self.open_staged_header(&staged_header_key, rec)?;
         if verify_vetkd_vault_bytes_and_anchor_commitment(epoch, self.data.node_id, &raw).ok()
             != Some(new_anchor)
         {
@@ -1526,7 +1536,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         let Ok(idx_map) = decode_slot_index(idx_rec) else {
             return Ok(None);
         };
-        if !(start..new_cap).all(|s| idx_map.contains_key(&s)) {
+        if new_cap - start != idx_map.len() as u64 || !idx_map.keys().copied().eq(start..new_cap) {
             return Ok(None);
         }
         Ok(Some(StagedMasterPoolInfo {
@@ -1661,7 +1671,10 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             let staged_rec = store
                 .get(&staged_header_key)
                 .ok_or("missing staged master header")?;
-            let sealed_new_header = staged_rec[112..].to_vec();
+            let raw = self.open_staged_header(&staged_header_key, staged_rec)?;
+            let sealed_new_header = self
+                .data
+                .seal_material(&header_key, &info.new_anchor, &raw)?;
             let staged_idx_rec = store
                 .get(&staged_index_key)
                 .ok_or("missing staged master slot index")?;
@@ -1738,6 +1751,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     /// 64-slot `VSK1` chunk blobs (`O(Δ_slots)` I/O and RAM), archives `PRIOR_HEADER` for
     /// pre-replenishment in-flight orders (`[P1-5]`), verifies every retained and newly appended
     /// slot opening (`[P1-6]`), and updates `HEADER` + `SLOT_INDEX` atomically.
+    #[cfg(test)]
     pub async fn append_imported_master_slots(
         &mut self,
         master: &[u8; 32],
@@ -1874,9 +1888,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                     .get(&staged_key)
                     .filter(|rec| rec.len() > 112 && rec.get(..32) == Some(exp_anchor.as_slice()))
                     .ok_or("UNKNOWN_PRIOR_MASTER_ANCHOR")?;
-                let raw = self
-                    .data
-                    .open_material(&key, exp_anchor, &record[112..])?;
+                let raw = self.open_staged_header(&staged_key, record)?;
                 (*exp_anchor, raw)
             };
             let share = replica_vetkd_share_from_vault_bytes(
@@ -3288,6 +3300,23 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.data.key_slot == ThresholdKeySlot::VetKd && self.data.vetkd_mp12_payload.is_none()
     }
 
+    /// Only a previously finalized master can be retired by directory absence.
+    pub(crate) fn checkpointed_imports(&self) -> Result<Vec<[u8; 32]>, String> {
+        let meta = self.vault_meta.as_ref().ok_or("missing vault metadata")?;
+        let Some(raw) = meta.get(&watermark_key()) else {
+            return Ok(Vec::new());
+        };
+        let marks: BTreeMap<ByteArray<32>, (u64, u64)> =
+            cbor2::from_slice(raw).map_err(|e| e.to_string())?;
+        let mut ids = Vec::new();
+        for id in marks.keys() {
+            if self.has_imported_master(id)? {
+                ids.push(**id);
+            }
+        }
+        Ok(ids)
+    }
+
     pub(crate) fn first_imported_master_id(&self) -> Option<[u8; 32]> {
         let store = self.scoped_store().ok()?;
         let cur_epoch = self.data.epoch;
@@ -3366,8 +3395,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .get(&staged_key)
             .filter(|rec| rec.len() > 112 && rec.get(..32) == Some(exp.as_slice()))
         {
-            let header_key = address(HEADER, epoch, 0, master);
-            if let Ok(raw) = self.data.open_material(&header_key, exp, &record[112..]) {
+            if let Ok(raw) = self.open_staged_header(&staged_key, record) {
                 if verify_vetkd_vault_bytes_and_anchor_commitment(epoch, self.data.node_id, &raw)
                     .ok()
                     == Some(*exp)
@@ -4072,7 +4100,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(v.has_scoped_masters().unwrap());
-            assert!(v.stage_pool(&data, b"pass").await.is_err());
+            assert!(v.stage_pool(&data, b"pass", 1, 2, &[0; 32]).await.is_err());
             let mut legacy = data.clone();
             legacy.vetkd_mp12_payload = Some(ByteBuf::from(
                 try_replica_vetkd_share_to_vault_bytes(rep)
@@ -4085,7 +4113,7 @@ mod tests {
                 .unwrap();
             // Even after all masters retire, RETIRED tombstones preserve scoped-vault isolation.
             assert!(v.has_scoped_masters().unwrap());
-            assert!(v.stage_pool(&data, b"pass").await.is_err());
+            assert!(v.stage_pool(&data, b"pass", 1, 2, &[0; 32]).await.is_err());
             assert!(v.install_dkg(legacy, b"pass").await.is_err());
             let mut other_master = *frame;
             other_master.key_id = [99; 32];
@@ -4945,10 +4973,17 @@ mod tests {
                     .await
                     .unwrap());
                 assert!(v.scoped_store().unwrap().get(&sk).is_some());
-                assert!(!v
+                assert!(v
                     .accept_staged_master_pool(1, &k1, &new_anchor)
                     .await
-                    .unwrap());
+                    .is_err());
+                for offset in [32, 64, 103, 111] {
+                    let mut changed = orig.clone();
+                    changed[offset] ^= 1;
+                    v.vetkd_slots.as_mut().unwrap().put(sk.clone(), changed);
+                    assert!(v.staged_master_pool_info(1, &k1).is_err());
+                    assert_eq!(v.imported_commitment(&k1).unwrap(), old_anchor);
+                }
                 v.vetkd_slots.as_mut().unwrap().put(sk, orig);
             }
 

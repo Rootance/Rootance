@@ -521,3 +521,5 @@ sleep 3
 ## 使用注册主钥提取 PQ-vetKD 密钥
 
 使用加密时的原始认证主公钥。对私密作用域，妥善保存 `vetkd keygen-tpk` 生成的传输私钥，只提交对应公钥。Simplex 网关接受 `vetkd request-key` 签署的交易。公共 UTC 时间锁使用 `--scope-timelock-utc` 和 `--public-tpk`。交付后，`timelock-decrypt` 按信封中的主钥和 UTC 秒获取公开密钥。[完整命令与证明校验](pq-vetkd.zh-CN.md)
+
+签名 CBOR 交易提交至 Simplex 网关的 `POST /pki/vetkd/derive`。独立服务器接受创世主钥的 ACME JWS 请求，尚未建立注册目录时会返回目录排除证明。

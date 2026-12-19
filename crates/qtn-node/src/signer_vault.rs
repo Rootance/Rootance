@@ -56,7 +56,7 @@ mod masters;
 pub(crate) use masters::{DisputeInput, StagedMasterPoolInfo};
 
 const VAULT_MAGIC: &[u8; 8] = b"QTNVLT21";
-const VAULT_FORMAT_VERSION: u16 = 26;
+const VAULT_FORMAT_VERSION: u16 = 27;
 const VAULT_HEADER_LEN: usize = 8 + 2 + 16 + 12; // magic + version + salt + nonce = 38 B
 pub const VAULT_KDF_ROUNDS: u32 = 100_000;
 /// Production RFC 9106 Argon2id memory parameter (`65,536 KiB` = `64 MiB`, `X-03`).
@@ -1947,10 +1947,52 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .transpose()
     }
 
+    pub(crate) async fn clear_pending_pool(&mut self) -> Result<(), String> {
+        let mut meta = self.take_vault_meta()?;
+        self.poisoned = true;
+        meta.remove(&U64::new(0, 6));
+        meta.remove(&U64::new(0, 8));
+        self.vault_meta = Some(
+            meta.sync()
+                .await
+                .map_err(|e| format!("discard stale pool: {e}"))?,
+        );
+        self.poisoned = false;
+        Ok(())
+    }
+
+    /// The pending encrypted vault and its sealed boundary share one metadata sync.
+    pub(crate) fn pending_pool_matches(
+        &self,
+        start: u64,
+        end: u64,
+        current: &[u8; 32],
+    ) -> Result<bool, String> {
+        let meta = self.vault_meta.as_ref().ok_or("missing vault")?;
+        let (Some(blob), Some(seal)) = (meta.get(&U64::new(0, 6)), meta.get(&U64::new(0, 8)))
+        else {
+            return Ok(false);
+        };
+        let boundary =
+            self.data
+                .open_material(b"\x08pool-boundary", &Sha3_256::digest(blob), seal)?;
+        let expected = [
+            self.data.epoch.to_be_bytes().as_slice(),
+            &start.to_be_bytes(),
+            &end.to_be_bytes(),
+            current,
+        ]
+        .concat();
+        Ok(*boundary == expected)
+    }
+
     pub(crate) async fn stage_pool(
         &mut self,
         next: &SignerVaultData,
         pass: &[u8],
+        start: u64,
+        end: u64,
+        current: &[u8; 32],
     ) -> Result<(), String> {
         if self.has_scoped_masters()?
             || next.node_id != self.data.node_id
@@ -1962,8 +2004,19 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             return Err("wrong pool epoch".into());
         }
         let blob = encrypt_vault_bytes(next, pass, self.kdf_rounds)?;
+        let boundary = [
+            self.data.epoch.to_be_bytes().as_slice(),
+            &start.to_be_bytes(),
+            &end.to_be_bytes(),
+            current,
+        ]
+        .concat();
+        let seal =
+            self.data
+                .seal_material(b"\x08pool-boundary", &Sha3_256::digest(&blob), &boundary)?;
         let mut meta = self.take_vault_meta()?;
         self.poisoned = true;
+        meta.put(U64::new(0, 8), seal);
         meta.put(U64::new(0, 6), blob);
         self.vault_meta = Some(meta.sync().await.map_err(|e| format!("stage pool: {e}"))?);
         self.poisoned = false;
@@ -1988,6 +2041,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         let key = U64::new(0, 6);
         let enc = meta.get(&key).ok_or("missing staged pool")?.clone();
         meta.put(vault_blob_meta_key(), enc);
+        meta.remove(&U64::new(0, 8));
         meta.remove(&key);
         self.vault_meta = Some(
             meta.sync()
@@ -2045,6 +2099,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         let mut meta = self.take_vault_meta()?;
         self.poisoned = true;
         meta.remove(&U64::new(0, 6));
+        meta.remove(&U64::new(0, 8));
         meta.put(vault_blob_meta_key(), sealed);
         Self::stage_pending_dispute_unlinks_in_meta(&mut meta, pending_dispute_unlinks)?;
         self.vault_meta = Some(meta.sync().await.map_err(|e| format!("retire sync: {e}"))?);
@@ -2117,6 +2172,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.poisoned = true;
         if active {
             meta.remove(&U64::new(0, 6));
+            meta.remove(&U64::new(0, 8));
             meta.put(vault_blob_meta_key(), raw);
             Self::stage_pending_dispute_unlinks_in_meta(&mut meta, pending_dispute_unlinks)?;
         }
@@ -2285,6 +2341,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
         if pending.is_none() {
             meta.remove(&U64::new(0, 6));
+            meta.remove(&U64::new(0, 8));
             Self::stage_pending_dispute_unlinks_in_meta(&mut meta, pending_dispute_unlinks)?;
         }
         meta.put(U64::new(0, 5), new_epoch.to_be_bytes().to_vec());
@@ -3141,7 +3198,9 @@ mod tests {
             assert!(header.len() < MAX_ENCRYPTED_VAULT_BYTES / 8);
             next.vetkd_mp12_payload = Some(ByteBuf::from(std::mem::take(&mut *header)));
             let root = next.active_share_commitment().unwrap();
-            v.stage_pool(&next, b"pass").await.unwrap();
+            v.stage_pool(&next, b"pass", 1, 441, &[7; 32])
+                .await
+                .unwrap();
             v.accept_pool(next, root).await.unwrap();
             drop(rep);
             let loaded = v.load_cached_vetkd_share(2, &master).unwrap();
@@ -3237,7 +3296,13 @@ mod tests {
             slots::provision(&mut vault.vetkd_slots, &mut next, Some(&mut vault.poisoned))
                 .await
                 .unwrap();
-            vault.stage_pool(&next, b"pass").await.unwrap();
+            vault
+                .stage_pool(&next, b"pass", 64, 96, &[3; 32])
+                .await
+                .unwrap();
+            assert!(vault.pending_pool_matches(64, 96, &[3; 32]).unwrap());
+            assert!(!vault.pending_pool_matches(64, 128, &[3; 32]).unwrap());
+            assert!(!vault.pending_pool_matches(64, 96, &[4; 32]).unwrap());
             drop(vault);
             let mut vault = IsolatedSignerVault::open_with_rounds(
                 context.child("recovery"),

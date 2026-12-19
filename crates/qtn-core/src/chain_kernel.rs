@@ -4506,13 +4506,14 @@ impl QuantumTrustChain {
                     batch.manifest.epoch, st.epoch
                 ));
             }
-            if (batch.manifest.threshold as usize) < st.threshold.max(2) {
+            if (batch.manifest.threshold as usize) != st.threshold.max(2) {
                 return Err(format!(
-                    "BEACON_BATCH_THRESHOLD_TOO_LOW: manifest={} committee={}",
+                    "BEACON_BATCH_THRESHOLD_MISMATCH: manifest={} committee={}",
                     batch.manifest.threshold, st.threshold
                 ));
             }
-            if batch.manifest.dealer_transcript_root.is_none()
+            if !batch.manifest.has_complete_images()
+                || batch.manifest.dealer_transcript_root.is_none()
                 || !batch
                     .manifest
                     .member_share_roots
@@ -4857,6 +4858,72 @@ impl QuantumTrustChain {
         Ok(())
     }
 
+    fn current_master_authority(
+        &self,
+    ) -> Result<crate::state_delta::VetKdHandoverAuthority, String> {
+        let state = self
+            .committee_epochs
+            .get(&ThresholdKeySlot::VetKd)
+            .ok_or("MISSING_VETKD_COMMITTEE")?;
+        let mut members = BTreeMap::new();
+        for (&id, &account) in &state.members {
+            let reg = self
+                .l2_signers
+                .get(&account)
+                .ok_or("missing L2 registration")?;
+            let digest: Hash256 = <Sha3_256 as sha3::Digest>::digest(reg.auth_pk.as_slice()).into();
+            members.insert(id, (account, ByteArray::new(digest)));
+        }
+        Ok(crate::state_delta::VetKdHandoverAuthority {
+            threshold: u32::try_from(state.threshold).map_err(|_| "invalid threshold")?,
+            members,
+        })
+    }
+
+    fn handover_checks(&self) -> Result<HandoverChecks, String> {
+        use crate::pq_vetkd::lifecycle::MasterLifecycleStatus;
+        let mut live = self
+            .vetkd_masters
+            .values()
+            .filter(|m| !matches!(m.status, MasterLifecycleStatus::Retired { .. }));
+        let authority = live
+            .clone()
+            .next()
+            .ok_or("NO_LIVE_VETKD_MASTERS_FOR_HANDOVER")?
+            .authority
+            .as_ref()
+            .ok_or("MISSING_OUTGOING_AUTHORITY")?;
+        let mut outgoing = BTreeMap::new();
+        for (&id, (acct, hash)) in &authority.members {
+            if let Some(reg) = self.l2_signers.get(acct).filter(|r| {
+                r.active
+                    && <Sha3_256 as sha3::Digest>::digest(r.auth_pk.as_slice()).as_slice()
+                        == hash.as_slice()
+                    && self
+                        .accounts
+                        .get(acct)
+                        .is_some_and(|a| a.locked_bond_uqtn >= MIN_L2_SIGNER_BOND_UQTN)
+            }) {
+                outgoing.insert(id, *reg.auth_pk);
+            }
+        }
+        let mut masters = BTreeMap::new();
+        for m in &mut live {
+            if m.authority.as_ref() != Some(authority)
+                || m.budget.maintenance == 0
+                || m.budget.used >= crate::threshold::MASTER_LIMIT
+            {
+                return Err("VETKD_HANDOVER_NOT_READY".into());
+            }
+            masters.insert(m.master_key_id, m.mpk.clone());
+        }
+        Ok(HandoverChecks {
+            outgoing,
+            threshold: authority.threshold as usize,
+            masters,
+        })
+    }
+
     pub fn vetkd_handover_roster_root(&self) -> Result<Hash256, String> {
         let state = self
             .committee_epochs
@@ -5197,6 +5264,7 @@ impl QuantumTrustChain {
                     .collect();
                 BeaconOpPreflightKind::CompleteVetKdBatchHandover {
                     roster_ids: self.committee_epochs.get(&ThresholdKeySlot::VetKd).ok_or("MISSING_VETKD_COMMITTEE")?.members.keys().copied().collect(),
+                    checks: self.handover_checks()?,
                     roster_root: self.vetkd_handover_roster_root()?,
                     target_committee_epoch: vetkd_committee.map(|(ep, _)| ep),
                     threshold,
@@ -5296,7 +5364,7 @@ impl QuantumTrustChain {
     /// directory (`<= MAX_ACTIVE_VETKD_MASTERS = 16`, shared `rho_a`, non-overlapping scope ranges).
     pub(crate) fn register_vetkd_master_on_chain(
         &mut self,
-        rec: VetKdMasterRecord,
+        mut rec: VetKdMasterRecord,
         readiness_signatures: &BTreeMap<NodeId, ByteBuf>,
         mut dirty: Option<&mut DirtyStateTracker>,
     ) -> Result<(), String> {
@@ -5308,13 +5376,18 @@ impl QuantumTrustChain {
         if rec.activated_height == 0 || rec.activated_height > self.height.saturating_add(1) {
             return Err("INVALID_VETKD_ACTIVATION_HEIGHT".into());
         }
-        if !rec.epoch_slots_used.is_empty()
+        if rec.authority.is_some()
+            || !rec.epoch_slots_used.is_empty()
             || !rec.prior_anchor_generations.is_empty()
             || rec.retired_effective_height.is_some()
             || rec.epoch_pool_capacity.len() != 1
             || !(1..=crate::threshold::MASTER_LIMIT).contains(&rec.pool_capacity())
         {
             return Err("INVALID_INITIAL_VETKD_EPOCH_SLOTS".into());
+        }
+        let minimum = self.committee_epochs[&ThresholdKeySlot::VetKd].threshold;
+        if readiness_signatures.len() < minimum {
+            return Err("VETKD_COMMITTEE_QUORUM_INSUFFICIENT".into());
         }
         let digest = Self::vetkd_master_readiness_digest(&self.chain_id, &rec)?;
         self.verify_vetkd_committee_quorum_sigs(
@@ -5390,6 +5463,7 @@ impl QuantumTrustChain {
             }
         }
 
+        rec.authority = Some(self.current_master_authority()?);
         self.vetkd_masters.insert(computed_id, rec);
         self.rebuild_vetkd_directory_summary();
         if let Some(d) = dirty.as_deref_mut() {
@@ -5497,6 +5571,7 @@ impl QuantumTrustChain {
             rec.pair_commitments.clear();
             rec.epoch_slots_used.clear();
             rec.epoch_pool_capacity.clear();
+            rec.authority = None;
             rec.prior_anchor_generations.clear();
         }
         self.rebuild_vetkd_directory_summary();
@@ -5606,6 +5681,8 @@ impl QuantumTrustChain {
         master_anchors: &BTreeMap<ByteArray<32>, BTreeMap<NodeId, ByteArray<32>>>,
         master_pairs: &BTreeMap<ByteArray<32>, crate::state_delta::VetKdPairRoots>,
         master_capacities: &BTreeMap<ByteArray<32>, u64>,
+        outgoing_signatures: &BTreeMap<NodeId, ByteBuf>,
+        test_keys: &BTreeMap<ByteArray<32>, crate::pq_vetkd::PackedVetKdIdentityKeyV3>,
         readiness_signatures: &BTreeMap<NodeId, ByteBuf>,
         mut dirty: Option<&mut DirtyStateTracker>,
     ) -> Result<(), String> {
@@ -5666,6 +5743,14 @@ impl QuantumTrustChain {
             b"QTN-VETKD-BATCH-HANDOVER-SIG-V1",
             readiness_signatures,
         )?;
+        self.handover_checks()?.verify(
+            &self.chain_id,
+            target_epoch,
+            &digest,
+            outgoing_signatures,
+            test_keys,
+        )?;
+        let next_authority = self.current_master_authority()?;
         for id in live_ids {
             let anchors = master_anchors[&ByteArray::new(id)].clone();
             if let Some(rec) = self.vetkd_masters.get_mut(&id) {
@@ -5675,6 +5760,10 @@ impl QuantumTrustChain {
                     .retain(|epoch, _| rec.epoch_slots_used.contains_key(epoch));
                 rec.epoch_pool_capacity
                     .insert(target_epoch, master_capacities[&rec.master_key_id]);
+                rec.authority = Some(next_authority.clone());
+                // One public, domain-bound maintenance extraction per master.
+                rec.budget.maintenance -= 1;
+                rec.budget.used += 1;
                 rec.activated_epoch = target_epoch;
                 rec.anchor_commitments = anchors;
                 rec.prior_anchor_generations.clear();
@@ -17322,6 +17411,43 @@ pub struct BeaconOpPreflight {
     kind: BeaconOpPreflightKind,
 }
 
+struct HandoverChecks {
+    threshold: usize,
+    outgoing: BTreeMap<NodeId, [u8; PK_BYTES]>,
+    masters: BTreeMap<ByteArray<32>, crate::pq_vetkd::PqVetKdMasterPublicKey>,
+}
+
+impl HandoverChecks {
+    fn verify(
+        &self,
+        chain: &str,
+        epoch: u64,
+        digest: &Hash256,
+        signatures: &BTreeMap<NodeId, ByteBuf>,
+        tests: &BTreeMap<ByteArray<32>, crate::pq_vetkd::PackedVetKdIdentityKeyV3>,
+    ) -> Result<(), String> {
+        if self.threshold < 2 || !tests.keys().eq(self.masters.keys()) {
+            return Err("INCOMPLETE_VETKD_HANDOVER_SELF_TEST".into());
+        }
+        QuantumTrustChain::verify_committee_quorum_sigs_with(
+            self.threshold,
+            &self.outgoing,
+            digest,
+            b"QTN-VETKD-HANDOVER-OUTGOING-V1",
+            signatures,
+        )?;
+        let scope = format!("chain:{chain}|vetkd-handover:{epoch}");
+        let identity = hex::encode(digest);
+        for (id, test) in tests {
+            if test.canister_scope != scope || test.identity != identity {
+                return Err("INVALID_VETKD_HANDOVER_CHALLENGE".into());
+            }
+            test.into_verified_key(&self.masters[id])?;
+        }
+        Ok(())
+    }
+}
+
 enum BeaconOpPreflightKind {
     RegisterBeaconPkBatch {
         active_beacon_batch_id: Option<u64>,
@@ -17367,6 +17493,7 @@ enum BeaconOpPreflightKind {
         threshold: usize,
         auth_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
         live_masters: BTreeMap<Hash256, u64>,
+        checks: HandoverChecks,
     },
     ReplenishVetKdMasterPool {
         roster_ids: Vec<NodeId>,
@@ -17420,13 +17547,14 @@ impl BeaconOpPreflight {
                             batch.manifest.epoch
                         ));
                     }
-                    if (batch.manifest.threshold as usize) < (*threshold).max(2) {
+                    if (batch.manifest.threshold as usize) != (*threshold).max(2) {
                         return Err(format!(
-                            "BEACON_BATCH_THRESHOLD_TOO_LOW: manifest={} committee={threshold}",
+                            "BEACON_BATCH_THRESHOLD_MISMATCH: manifest={} committee={threshold}",
                             batch.manifest.threshold
                         ));
                     }
-                    if batch.manifest.dealer_transcript_root.is_none()
+                    if !batch.manifest.has_complete_images()
+                        || batch.manifest.dealer_transcript_root.is_none()
                         || !batch.manifest.member_share_roots.keys().eq(roster.iter())
                     {
                         return Err("BEACON_BATCH_MEMBER_NOT_IN_COMMITTEE".into());
@@ -17500,13 +17628,17 @@ impl BeaconOpPreflight {
                 if rec.activated_height == 0 || rec.activated_height > height.saturating_add(1) {
                     return Err("INVALID_VETKD_ACTIVATION_HEIGHT".into());
                 }
-                if !rec.epoch_slots_used.is_empty()
+                if rec.authority.is_some()
+                    || !rec.epoch_slots_used.is_empty()
                     || !rec.prior_anchor_generations.is_empty()
                     || rec.retired_effective_height.is_some()
                     || rec.epoch_pool_capacity.len() != 1
                     || !(1..=crate::threshold::MASTER_LIMIT).contains(&rec.pool_capacity())
                 {
                     return Err("INVALID_INITIAL_VETKD_EPOCH_SLOTS".into());
+                }
+                if readiness_signatures.len() < *threshold {
+                    return Err("VETKD_COMMITTEE_QUORUM_INSUFFICIENT".into());
                 }
                 let digest = QuantumTrustChain::vetkd_master_readiness_digest(&self.chain_id, rec)?;
                 QuantumTrustChain::verify_committee_quorum_sigs_with(
@@ -17645,12 +17777,15 @@ impl BeaconOpPreflight {
                     threshold,
                     auth_pks,
                     live_masters,
+                    checks,
                 },
                 SystemOp::CompleteVetKdBatchHandover {
                     target_epoch,
                     master_anchors,
                     master_pairs,
                     master_capacities,
+                    outgoing_signatures,
+                    test_keys,
                     readiness_signatures,
                 },
             ) => {
@@ -17702,6 +17837,13 @@ impl BeaconOpPreflight {
                     &digest,
                     b"QTN-VETKD-BATCH-HANDOVER-SIG-V1",
                     readiness_signatures,
+                )?;
+                checks.verify(
+                    &self.chain_id,
+                    *target_epoch,
+                    &digest,
+                    outgoing_signatures,
+                    test_keys,
                 )
             }
             (

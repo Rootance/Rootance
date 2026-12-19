@@ -115,10 +115,10 @@ const K2_HI_SHIFT: u32 = 32767 - K2_HI_MAX;
 
 // Number of `FOLD` groups (`38` pad + `35` aux0 + `13` perturb + `1` quot = `87`).
 const NUM_FOLD_GROUPS: usize = 87;
-const NUM_DATA_MODES: usize = 10;
-const NUM_RED_MODES: usize = NUM_DATA_MODES + NUM_FOLD_GROUPS; // 95
+const NUM_DATA_MODES: usize = DMODE_QUOT_8_BR + 1;
+const NUM_RED_MODES: usize = NUM_DATA_MODES + NUM_FOLD_GROUPS;
 
-// Data-mode indices (`0..10`):
+// Data modes. Each fused column has a regular and a bridge selector.
 const DMODE_TRIT48: usize = 0;
 const DMODE_TRIT48_BR_G1: usize = 1;
 const DMODE_TRIT48_BR_G3: usize = 2;
@@ -127,18 +127,19 @@ const DMODE_Y0_16: usize = 4;
 const DMODE_P0_8: usize = 5;
 const DMODE_FUSED_8: usize = 6;
 const DMODE_FUSED_8_BR: usize = 7;
-const DMODE_QUOT_8: usize = 8;
-const DMODE_QUOT_8_BR: usize = 9;
+// Each fused p1 column has its own B-column weight, including on bridge rows.
+const DMODE_QUOT_8: usize = DMODE_FUSED_8 + 2 * VETKD_M1_MP12;
+const DMODE_QUOT_8_BR: usize = DMODE_QUOT_8 + 1;
 
 // Preprocessed schedule columns (static, cached once globally in `preprocessed_cache`):
 const PRE_HDR_START: usize = 0; // 4 cols (`0..4`: block 0..4 header rows)
 const PRE_DIGEST_START: usize = 4; // 4 cols (`4..8`: block 0..4 digest check rows)
 const PRE_SALT: usize = 8; // 1 col (`salt0` or `salt1` row)
 const PRE_PAD: usize = 9; // 1 col (trailing idle pad rows `3909..4096`)
-const PRE_DMODE_START: usize = 10; // 10 cols (`10..20`: `DMODE_*`)
-const PRE_FOLD_START: usize = 20; // 85 cols (`20..105`: `FOLD` group `0..85`)
-const PRE_TABLE_VAL_START: usize = PRE_FOLD_START + NUM_FOLD_GROUPS; // 8 cols (`105..113`: `8 * r + 0..8`)
-const EXTRACT_PREP_WIDTH: usize = PRE_TABLE_VAL_START + RANGE15_LANES; // 113
+const PRE_DMODE_START: usize = 10;
+const PRE_FOLD_START: usize = PRE_DMODE_START + NUM_DATA_MODES;
+const PRE_TABLE_VAL_START: usize = PRE_FOLD_START + NUM_FOLD_GROUPS;
+const EXTRACT_PREP_WIDTH: usize = PRE_TABLE_VAL_START + RANGE15_LANES;
 
 // Phase-2 LogUp fraction columns (`57` fraction cols, `perm_ext_width = 58`):
 // - `0..16`  (`16` cols): 48 unconditional lane `Range15` queries (`16` triples)
@@ -157,14 +158,14 @@ const PI_HEADERS: usize = 0; // 32
 const PI_COMMITS: usize = 32; // 32
 const PI_TARGET: usize = 64; // 10
 const PI_STEP_SPLITS: usize = 74; // 7 * 30 = 210 (`[a48, b_g1, b_g3, a16, a8, b_fused, b_quot]`)
-const PI_FOLD_SPLITS: usize = PI_STEP_SPLITS + 7 * 30; // 85 * 30 = 2550 (`284..2834`)
+const PI_FOLD_SPLITS: usize = PI_STEP_SPLITS + 7 * 30;
 const PI_A_LO_POWERS: usize = PI_FOLD_SPLITS + NUM_FOLD_GROUPS * 30; // 48 * 15 = 720 (`a^0 .. a^47`)
 const PI_A_FULL_POWERS: usize = PI_A_LO_POWERS + 48 * 15; // 8 * 30 = 240 (`a^0 .. a^7`)
-const PI_FUSED_P_POWERS: usize = PI_A_FULL_POWERS + 8 * 30; // 8 * 30 = 240 (`(-mu) * a^{0..7}`)
-const PI_FUSED_YLO_POWERS: usize = PI_FUSED_P_POWERS + 8 * 30; // 8 * 15 = 120 (`w_ylo * a^{0..7}`)
+const PI_FUSED_P_POWERS: usize = PI_A_FULL_POWERS + 8 * 30;
+const PI_FUSED_YLO_POWERS: usize = PI_FUSED_P_POWERS + VETKD_M1_MP12 * 8 * 30; // 8 * 15 = 120 (`w_ylo * a^{0..7}`)
 const PI_FUSED_YHI_POWERS: usize = PI_FUSED_YLO_POWERS + 8 * 15; // 8 * 15 = 120 (`w_yhi * a^{0..7}`)
-const PI_MODE_BIASES: usize = PI_FUSED_YHI_POWERS + 8 * 15; // 95 * 20 = 1900
-pub const VETKD_EXTRACT_NUM_PUBLIC_VALUES: usize = PI_MODE_BIASES + NUM_RED_MODES * 20; // 6174
+const PI_MODE_BIASES: usize = PI_FUSED_YHI_POWERS + 8 * 15;
+pub const VETKD_EXTRACT_NUM_PUBLIC_VALUES: usize = PI_MODE_BIASES + NUM_RED_MODES * 20;
 
 const STEP_IDX_A48: usize = 0;
 const STEP_IDX_BG1: usize = 1;
@@ -599,6 +600,8 @@ pub struct VetKdExtractStatementV3<'a> {
     /// Nonzero Lagrange coefficient `lambda_i^S ∈ [1, Q_MP12)` for trapdoor share `R^{(i)}`.
     pub lambda_lagrange: u32,
     /// Public left matrix `A_0 ∈ R_Q^{6 x 12}`.
+    pub b_mpk_polys: &'a [[[u32; 256]; VETKD_M1_MP12]; VETKD_K_MP12],
+    pub perturb_image: &'a [[u32; 256]; VETKD_K_MP12],
     pub a0_polys: &'a [[[u32; 256]; VETKD_M0_MP12]; VETKD_K_MP12],
     /// Public zero-kernel binding rows `A_bind ∈ R_Q^{6 x 12}` (`[A_0; A_bind]` invertible in `R_Q^{12 x 12}`).
     pub a_bind_polys: &'a [[[u32; 256]; VETKD_M0_MP12]; VETKD_BIND_ROWS_MP12],
@@ -716,7 +719,17 @@ fn sample_fq5_nonzero(fs: &mut FsChallengeStream) -> Fq5Mp12 {
 /// `(C_pad, P_vetkd, C_aux0)` BEFORE `Q_comb(X)` is computed.
 pub fn derive_extract_gamma(stmt: &VetKdExtractStatementV3<'_>) -> Fq5Mp12 {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-VETKD-EXTRACT-FS1-V3|");
+    h.update(b"QTN-VETKD-EXTRACT-FS1-V4|");
+    for p in stmt
+        .b_mpk_polys
+        .iter()
+        .flatten()
+        .chain(stmt.perturb_image.iter())
+    {
+        for &c in p {
+            h.update(c.to_le_bytes());
+        }
+    }
     h.update(stmt.context_digest);
     h.update(stmt.epoch.to_le_bytes());
     h.update(stmt.session_id.to_le_bytes());
@@ -798,7 +811,7 @@ fn compute_prereduced_public_polys(stmt: &VetKdExtractStatementV3<'_>) -> PreRed
 }
 
 /// Computes the exact 5-polynomial combined wraparound quotient `Q_comb(X) ∈ F_{Q^5}[X]`
-/// (`deg <= 254`) of `sum_{e=0..132} gamma^e E_e(X)` upon division by `(X^256 + 1)` using
+/// (`deg <= 254`) of `sum_{e=0..139} gamma^e E_e(X)` upon division by `(X^256 + 1)` using
 /// `O(N log N)` 512-point cyclic NTTs (`< 0.12 ms`).
 pub fn compute_mp12_fq5_combined_quotient_ntt512(
     stmt: &VetKdExtractStatementV3<'_>,
@@ -807,9 +820,9 @@ pub fn compute_mp12_fq5_combined_quotient_ntt512(
 ) -> [[u32; 256]; VETKD_MP12_QUOT_POLYS] {
     let pre = compute_prereduced_public_polys(stmt);
 
-    // Precompute powers `gamma^0 .. gamma^133`.
-    let mut gp = [Fq5Mp12::ONE; 134];
-    for e in 1..134 {
+    // Precompute powers `gamma^0 .. gamma^139`.
+    let mut gp = [Fq5Mp12::ONE; 140];
+    for e in 1..gp.len() {
         gp[e] = gp[e - 1].mul(gamma);
     }
 
@@ -842,6 +855,22 @@ pub fn compute_mp12_fq5_combined_quotient_ntt512(
                 }
             }
         };
+
+    // Bind the very same committed perturbation coefficients to the member's
+    // degree-checked public syndrome. Include the wraparound terms in Q_comb.
+    for (col, p) in wit.perturb_polys.iter().enumerate() {
+        let mut freq = zeroize::Zeroizing::new([0u32; 512]);
+        freq[..256].copy_from_slice(p);
+        mp12_ntt512_forward(&mut freq);
+        for r in 0..VETKD_K_MP12 {
+            let a = if col < VETKD_M0_MP12 {
+                &stmt.a0_polys[r][col]
+            } else {
+                &stmt.b_mpk_polys[r][col - VETKD_M0_MP12]
+            };
+            add_weighted_conv(&freq, a, gp[134 + r]);
+        }
+    }
 
     // 1. `r_tpk[0..8]` against `A_tpk` (`gp[90..98]`) and `B_tpk` (`gp[98..122]` & `gp[3n+1], gp[3n+2]`).
     for l in 0..VETKD_K_TPK {
@@ -985,7 +1014,7 @@ struct PreparedExtractInputs {
     step_muls: [Fq5Mp12; 7],
     fold_muls: [Fq5Mp12; NUM_FOLD_GROUPS],
     a_powers_48: [Fq5Mp12; 48],
-    w_fused_p: Fq5Mp12,
+    w_fused_p: [Fq5Mp12; VETKD_M1_MP12],
     w_fused_ylo: Fq5Mp12,
     w_fused_yhi: Fq5Mp12,
     mode_biases_u128: [u128; NUM_RED_MODES * 5],
@@ -1004,6 +1033,8 @@ fn prepare_extract_inputs(stmt: &VetKdExtractStatementV3<'_>) -> Result<Prepared
     }
     let check_poly = |p: &[u32; 256]| p.iter().all(|&c| (c as u64) < Q_MP12);
     if stmt.a0_polys.iter().flatten().any(|p| !check_poly(p))
+        || stmt.b_mpk_polys.iter().flatten().any(|p| !check_poly(p))
+        || stmt.perturb_image.iter().any(|p| !check_poly(p))
         || stmt.a_bind_polys.iter().flatten().any(|p| !check_poly(p))
         || stmt.a_pad_polys.iter().flatten().any(|p| !check_poly(p))
         || stmt.yr_polys.iter().flatten().any(|p| !check_poly(p))
@@ -1027,8 +1058,8 @@ fn prepare_extract_inputs(stmt: &VetKdExtractStatementV3<'_>) -> Result<Prepared
     let a_step = alpha.inv()?;
     let a255_inv = a_step.pow_u64(255).inv()?;
 
-    let mut gp = [Fq5Mp12::ONE; 134];
-    for e in 1..134 {
+    let mut gp = [Fq5Mp12::ONE; 140];
+    for e in 1..gp.len() {
         gp[e] = gp[e - 1].mul(gamma);
     }
 
@@ -1114,6 +1145,10 @@ fn prepare_extract_inputs(stmt: &VetKdExtractStatementV3<'_>) -> Result<Prepared
         w_starts[49 + 2 * l] = tl.add(gp[98 + 2 * l].scale(delta_u32));
         w_starts[49 + 2 * l + 1] = tl.scale(32768).add(gp[98 + 2 * l + 1].scale(delta_u32));
         w_starts[73 + l] = tl.scale(neg_mu);
+        for row in 0..VETKD_K_MP12 {
+            let a = Fq5Mp12::eval_poly_u32(&stmt.a0_polys[row][l], alpha);
+            w_starts[73 + l] = w_starts[73 + l].add(gp[134 + row].mul(a));
+        }
     }
 
     w_starts[85] = Fq5Mp12::ONE;
@@ -1172,6 +1207,9 @@ fn prepare_extract_inputs(stmt: &VetKdExtractStatementV3<'_>) -> Result<Prepared
         target_sum = target_sum.add(gp[128 + row].mul(zrz));
     }
 
+    for (row, image) in stmt.perturb_image.iter().enumerate() {
+        target_sum = target_sum.add(gp[134 + row].mul(Fq5Mp12::eval_poly_u32(image, alpha)));
+    }
     let mut sum_g6 = Fq5Mp12::ZERO;
     for r in 0..6 {
         sum_g6 = sum_g6.add(gp[r]);
@@ -1211,7 +1249,15 @@ fn prepare_extract_inputs(stmt: &VetKdExtractStatementV3<'_>) -> Result<Prepared
     let b_quot = u_inv.mul(a248_inv);
     let step_muls = [a48, b_g1, b_g3, a16, a8, b_fused, b_quot];
 
-    let w_fused_p = Fq5Mp12::from_base(neg_mu);
+    // The fused group already multiplies column n by gamma^(3*n).
+    let w_fused_p: [Fq5Mp12; VETKD_M1_MP12] = core::array::from_fn(|n| {
+        let mut w = Fq5Mp12::from_base(neg_mu);
+        for row in 0..VETKD_K_MP12 {
+            let b = Fq5Mp12::eval_poly_u32(&stmt.b_mpk_polys[row][n], alpha);
+            w = w.add(gp[134 + row - 3 * n].mul(b));
+        }
+        w
+    });
     let w_fused_ylo = Fq5Mp12::ONE.add(gamma.scale(delta_u32));
     let w_fused_yhi = Fq5Mp12::from_base(32768).add(gp[2].scale(delta_u32));
 
@@ -1273,8 +1319,10 @@ fn prepare_extract_inputs(stmt: &VetKdExtractStatementV3<'_>) -> Result<Prepared
     for m in 0..8 {
         pvs.extend_from_slice(&encode_fq5_full_30(a_powers_48[m]));
     }
-    for m in 0..8 {
-        pvs.extend_from_slice(&encode_fq5_full_30(w_fused_p.mul(a_powers_48[m])));
+    for weight in &w_fused_p {
+        for power in &a_powers_48[..8] {
+            pvs.extend_from_slice(&encode_fq5_full_30(weight.mul(*power)));
+        }
     }
     for m in 0..8 {
         pvs.extend_from_slice(&encode_fq5_lo_15(w_fused_ylo.mul(a_powers_48[m])));
@@ -1286,25 +1334,30 @@ fn prepare_extract_inputs(stmt: &VetKdExtractStatementV3<'_>) -> Result<Prepared
     let rev48: Vec<Fq5Mp12> = (0..48).map(|m| a_powers_48[47 - m]).collect();
     let rev16: Vec<Fq5Mp12> = (0..16).map(|m| a_powers_48[15 - m]).collect();
     let rev8: Vec<Fq5Mp12> = (0..8).map(|m| a_powers_48[7 - m]).collect();
-    let fused_p_w: Vec<Fq5Mp12> = (0..8).map(|m| w_fused_p.mul(a_powers_48[7 - m])).collect();
+    let fused_p_w: Vec<Vec<Fq5Mp12>> = w_fused_p
+        .iter()
+        .map(|w| rev8.iter().map(|v| w.mul(*v)).collect())
+        .collect();
     let mut fused_y_w: Vec<Fq5Mp12> = Vec::with_capacity(16);
     for m in 0..8 {
         fused_y_w.push(w_fused_ylo.mul(a_powers_48[7 - m]));
         fused_y_w.push(w_fused_yhi.mul(a_powers_48[7 - m]));
     }
 
-    let data_specs: [(Fq5Mp12, &[Fq5Mp12], &[Fq5Mp12]); NUM_DATA_MODES] = [
+    let mut data_specs: Vec<(Fq5Mp12, &[Fq5Mp12], &[Fq5Mp12])> = vec![
         (a48, &[], &rev48),
         (b_g1, &[], &rev48),
         (b_g3, &[], &rev48),
         (a16, &[], &rev16),
         (a16, &[], &rev16),
         (a8, &rev8, &[]),
-        (a8, &fused_p_w, &fused_y_w),
-        (b_fused, &fused_p_w, &fused_y_w),
-        (a8, &rev8, &[]),
-        (b_quot, &rev8, &[]),
     ];
+    for weights in &fused_p_w {
+        data_specs.push((a8, weights, &fused_y_w));
+        data_specs.push((b_fused, weights, &fused_y_w));
+    }
+    data_specs.push((a8, &rev8, &[]));
+    data_specs.push((b_quot, &rev8, &[]));
 
     let mut mode_biases_u128 = [0u128; NUM_RED_MODES * 5];
     let q128 = Q_MP12 as u128;
@@ -1493,11 +1546,7 @@ fn build_row_schedule() -> [RowKind; VETKD_EXTRACT_ROWS] {
     }
     for n in 0..VETKD_M1_MP12 {
         for s in 0..32 {
-            let dm = if n > 0 && s == 0 {
-                DMODE_FUSED_8_BR
-            } else {
-                DMODE_FUSED_8
-            };
+            let dm = DMODE_FUSED_8 + 2 * n + usize::from(n > 0 && s == 0);
             sched[r] = RowKind::Data { dmode: dm };
             r += 1;
         }
@@ -1975,7 +2024,7 @@ fn generate_extract_traces(
                             p0_poly_cursor += 1;
                         }
                     }
-                    DMODE_FUSED_8 | DMODE_FUSED_8_BR => {
+                    dm if (DMODE_FUSED_8..DMODE_QUOT_8).contains(&dm) => {
                         let p_poly = &wit.perturb_polys[VETKD_M0_MP12 + p1_poly_cursor];
                         let y_poly = &wit.y_share_polys[VETKD_M0_MP12 + p1_poly_cursor];
                         let base = p1_sub_row * 8;
@@ -1991,14 +2040,14 @@ fn generate_extract_traces(
                             row[COL_LANES_START + 16 + 2 * m] = Val::new(ylo);
                             row[COL_LANES_START + 16 + 2 * m + 1] = Val::new(yhi);
                             sponge_state[m] += Val::new(pv);
-                            fw_pairs.push((pv, prep_in.w_fused_p.mul(rev8[m])));
+                            fw_pairs.push((pv, prep_in.w_fused_p[p1_poly_cursor].mul(rev8[m])));
                             lw_pairs.push((ylo, prep_in.w_fused_ylo.mul(rev8[m])));
                             lw_pairs.push((yhi, prep_in.w_fused_yhi.mul(rev8[m])));
                         }
                         p2_inputs.0.push(sponge_state);
                         perm.permute_mut(&mut sponge_state);
 
-                        let sm = if dmode == DMODE_FUSED_8_BR {
+                        let sm = if dmode % 2 == 1 {
                             prep_in.step_muls[STEP_IDX_BFUSED]
                         } else {
                             prep_in.step_muls[STEP_IDX_A8]
@@ -2179,8 +2228,13 @@ fn build_extract_row_exprs<VarF: Copy + Algebra<Val>>(
     let s_trit_any = s_trit48 + s_trit16;
     let s_y0 = prep[PRE_DMODE_START + DMODE_Y0_16];
     let s_p0 = prep[PRE_DMODE_START + DMODE_P0_8];
-    let s_fused =
-        prep[PRE_DMODE_START + DMODE_FUSED_8] + prep[PRE_DMODE_START + DMODE_FUSED_8_BR];
+    let mut sel_fused = VarF::ZERO;
+    let mut sel_bfused = VarF::ZERO;
+    for n in 0..VETKD_M1_MP12 {
+        sel_fused += prep[PRE_DMODE_START + DMODE_FUSED_8 + 2 * n];
+        sel_bfused += prep[PRE_DMODE_START + DMODE_FUSED_8_BR + 2 * n];
+    }
+    let s_fused = sel_fused + sel_bfused;
     let s_quot = prep[PRE_DMODE_START + DMODE_QUOT_8] + prep[PRE_DMODE_START + DMODE_QUOT_8_BR];
     let s_salt = prep[PRE_SALT];
 
@@ -2224,9 +2278,7 @@ fn build_extract_row_exprs<VarF: Copy + Algebra<Val>>(
     let sel_bg1 = prep[PRE_DMODE_START + DMODE_TRIT48_BR_G1];
     let sel_bg3 = prep[PRE_DMODE_START + DMODE_TRIT48_BR_G3];
     let sel_a16 = s_trit16 + s_y0;
-    let sel_a8 =
-        s_p0 + prep[PRE_DMODE_START + DMODE_FUSED_8] + prep[PRE_DMODE_START + DMODE_QUOT_8];
-    let sel_bfused = prep[PRE_DMODE_START + DMODE_FUSED_8_BR];
+    let sel_a8 = s_p0 + sel_fused + prep[PRE_DMODE_START + DMODE_QUOT_8];
     let sel_bquot = prep[PRE_DMODE_START + DMODE_QUOT_8_BR];
     let step_sels = [
         sel_a48, sel_bg1, sel_bg3, sel_a16, sel_a8, sel_bfused, sel_bquot,
@@ -2332,20 +2384,28 @@ fn build_extract_row_exprs<VarF: Copy + Algebra<Val>>(
             p2[d] += uc * (s_trit48 * pis[b48 + 3 * d + 2]);
         }
     }
-    // - `8` full 30-bit lanes in `cols 16..32` on `p0_8 + quot_8` (`a^{7..0}`) and `fused_8` (`(-mu)*a^{7..0}`):
+    // - `8` full 30-bit lanes in `cols 16..32` on `p0_8 + quot_8` (`a^{7..0}`) and column-specific `fused_8` weights:
     let s_pq = s_p0 + s_quot;
     for m in 0..8 {
         let ulo = local[COL_LANES_START + 2 * m] - c16384;
         let uhi = local[COL_LANES_START + 2 * m + 1] - c16384;
         let ba = PI_A_FULL_POWERS + (7 - m) * 30;
-        let bf = PI_FUSED_P_POWERS + (7 - m) * 30;
+        let mut fused = [VarF::ZERO; 30];
+        for n in 0..VETKD_M1_MP12 {
+            let selector = prep[PRE_DMODE_START + DMODE_FUSED_8 + 2 * n]
+                + prep[PRE_DMODE_START + DMODE_FUSED_8_BR + 2 * n];
+            let start = PI_FUSED_P_POWERS + (8 * n + 7 - m) * 30;
+            for (j, coefficient) in fused.iter_mut().enumerate() {
+                *coefficient += selector * pis[start + j];
+            }
+        }
         for d in 0..5 {
-            let c0 = s_pq * pis[ba + 6 * d] + s_fused * pis[bf + 6 * d];
-            let c1 = s_pq * pis[ba + 6 * d + 1] + s_fused * pis[bf + 6 * d + 1];
-            let c2_v = s_pq * pis[ba + 6 * d + 2] + s_fused * pis[bf + 6 * d + 2];
-            let d1 = s_pq * pis[ba + 6 * d + 3] + s_fused * pis[bf + 6 * d + 3];
-            let d2 = s_pq * pis[ba + 6 * d + 4] + s_fused * pis[bf + 6 * d + 4];
-            let d3 = s_pq * pis[ba + 6 * d + 5] + s_fused * pis[bf + 6 * d + 5];
+            let c0 = s_pq * pis[ba + 6 * d] + fused[6 * d];
+            let c1 = s_pq * pis[ba + 6 * d + 1] + fused[6 * d + 1];
+            let c2_v = s_pq * pis[ba + 6 * d + 2] + fused[6 * d + 2];
+            let d1 = s_pq * pis[ba + 6 * d + 3] + fused[6 * d + 3];
+            let d2 = s_pq * pis[ba + 6 * d + 4] + fused[6 * d + 4];
+            let d3 = s_pq * pis[ba + 6 * d + 5] + fused[6 * d + 5];
             p0[d] += ulo * c0;
             p1[d] += ulo * c1 + uhi * d1;
             p2[d] += ulo * c2_v + uhi * d2;
@@ -3140,7 +3200,24 @@ mod tests {
         )
         .unwrap();
 
+        let b_mpk: Vec<[[u32; 256]; VETKD_M1_MP12]> = (0..VETKD_K_MP12)
+            .map(|_| core::array::from_fn(|_| sample_poly(&mut fs)))
+            .collect();
+        let image = core::array::from_fn(|r| {
+            let mut v = [0u32; 256];
+            for (p, a) in perturb_polys
+                .iter()
+                .zip(a0_polys[r].iter().chain(&b_mpk[r]))
+            {
+                for (x, y) in v.iter_mut().zip(poly_mul_mod(p, a)) {
+                    *x = add_mp12(*x, y);
+                }
+            }
+            v
+        });
         let mut stmt = VetKdExtractStatementV3 {
+            b_mpk_polys: b_mpk.as_slice().try_into().unwrap(),
+            perturb_image: &image,
             context_digest: [0xABu8; 32],
             epoch,
             session_id,
@@ -3187,6 +3264,14 @@ mod tests {
 
         let t1 = Instant::now();
         verify_vetkd_extract_share(&stmt, &proof).unwrap();
+        let mut changed = image;
+        changed[0][0] = add_mp12(changed[0][0], 1);
+        let inconsistent = VetKdExtractStatementV3 {
+            perturb_image: &changed,
+            ..stmt.clone()
+        };
+        assert!(verify_vetkd_extract_share(&inconsistent, &proof).is_err());
+        assert!(prove_vetkd_extract_share(&inconsistent, &wit).is_err());
         let verify_ms = t1.elapsed().as_secs_f64() * 1_000.0;
         eprintln!(
             "VetKdExtractShareAir (112x4096 KoalaBear V3, node_id={node_id}): proof={} B, prove={prove_ms:.2} ms, verify={verify_ms:.2} ms",
