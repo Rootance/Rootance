@@ -1287,7 +1287,7 @@ fn scripted_worker(node: u32, mut fault: Option<Reply>) -> DriverWorker {
         auth,
         requests,
         replies,
-        stale_replies: 0,
+        discard_next_reply: false,
     }
 }
 
@@ -1645,7 +1645,7 @@ fn exercise_parallel_receive(disconnect: bool, complaints: bool) {
                 requests,
                 replies,
                 auth,
-                stale_replies: 0,
+                discard_next_reply: false,
             },
         );
     }

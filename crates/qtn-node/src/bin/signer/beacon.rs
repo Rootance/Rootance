@@ -2,8 +2,8 @@
 //!
 //! Keeps one committee-signed `BeaconPkBatchRecord` ahead of the chain: every local vetKD worker
 //! deals with its own randomness (`Job::BeaconDeal`), the driver only relays the sealed shares
-//! (`Job::BeaconAccept`), sums the public contributions into the round keys, and collects every
-//! member's manifest signature (`Job::BeaconSign`). Once the validator reports the next round
+//! (`Job::BeaconAccept`), sums the public contributions into the round keys, and collects
+//! available member signatures up to the manifest threshold (`Job::BeaconSign`). Once the validator reports the next round
 //! frozen with at least one seed, the driver collects reveals (`Job::BeaconReveal`), reconstructs
 //! `(s_r, e_r)` and submits `SettleEphemeralBeaconRound`. Both ops go to `POST /rpc/beacon/op`.
 
@@ -910,6 +910,50 @@ impl Scheduler {
         self.finish_signing_pending(workers, dir, chain, pending)
     }
 
+    /// An unknown member gets its identity request and then its operation on the same
+    /// pipe. Known members can complete either signing or reveal concurrently.
+    fn member_jobs(
+        &mut self,
+        workers: &mut Workers,
+        ids: &[u32],
+        job: &Job,
+        timeout: Duration,
+        mut quorum: impl FnMut(u32, &Reply, &BTreeMap<u32, [u8; qtn_core::ring::PK_BYTES]>) -> bool,
+    ) -> Result<DirectedReplies, String> {
+        let operation = job_frame(job)?;
+        let identity = job_frame(&Job::BeaconIdentity)?;
+        let frames = ids
+            .iter()
+            .map(|&id| {
+                let frame = if self.auth_pks.contains_key(&id) {
+                    &operation
+                } else {
+                    &identity
+                };
+                (id, Arc::clone(frame))
+            })
+            .collect();
+        Ok(exchange_frames(
+            workers,
+            frames,
+            Instant::now() + timeout,
+            |id, reply| {
+                if let std::collections::btree_map::Entry::Vacant(entry) = self.auth_pks.entry(id) {
+                    if let Reply::BeaconIdentity { auth_pk, .. } = reply {
+                        entry.insert(**auth_pk);
+                        return AfterReply::Next(Arc::clone(&operation));
+                    }
+                    return AfterReply::Done;
+                }
+                if quorum(id, reply, &self.auth_pks) {
+                    AfterReply::Quorum
+                } else {
+                    AfterReply::Done
+                }
+            },
+        ))
+    }
+
     fn finish_signing_pending(
         &mut self,
         workers: &mut Workers,
@@ -917,6 +961,7 @@ impl Scheduler {
         chain: &str,
         pending: PendingSignBatch,
     ) -> Result<(), String> {
+        pending.params.validate()?;
         let batch_id = pending.manifest.batch_id;
         let threshold = pending.manifest.threshold as usize;
         let online: Vec<u32> = pending
@@ -932,156 +977,36 @@ impl Scheduler {
                 online.len()
             ));
         }
-        // `P1-1` / `P2-8`: Fetch missing `auth_pk`s only when fewer than `threshold` online
-        // members have cached keys, exiting early once `>= threshold` online keys are available so
-        // one slow or flakey worker never blocks signing.
-        let known_online = online
-            .iter()
-            .filter(|id| self.auth_pks.contains_key(id))
-            .count();
-        if known_online < threshold {
-            let missing_ids: Vec<(u32, Job)> = online
-                .iter()
-                .copied()
-                .filter(|id| !self.auth_pks.contains_key(id))
-                .map(|id| (id, Job::BeaconIdentity))
-                .collect();
-            if !missing_ids.is_empty() {
-                let mut have = known_online;
-                let auth_pks = &mut self.auth_pks;
-                let _ = exchange_each_until(
-                    workers,
-                    &missing_ids,
-                    Instant::now() + Duration::from_secs(15),
-                    |id, reply| {
-                        if let Reply::BeaconIdentity { auth_pk, .. } = reply {
-                            if auth_pks.insert(id, **auth_pk).is_none() {
-                                have += 1;
-                            }
-                        }
-                        have >= threshold
-                    },
-                )?;
-            }
-        }
         let signing_digest = pending.manifest.signing_digest(chain)?;
-        let sign_reqs: Vec<(u32, Job)> = online
-            .iter()
-            .copied()
-            .filter(|id| workers.contains_key(id))
-            .map(|id| {
-                (
-                    id,
-                    Job::BeaconSign {
-                        params: pending.params.clone(),
-                        contributions: BTreeMap::new(),
-                        beacon_manifest: pending.manifest.clone(),
-                    },
-                )
-            })
-            .collect();
-        if sign_reqs.len() < threshold {
-            return Err(format!(
-                "only {}/{threshold} beacon batch {batch_id} members remain online for signing",
-                sign_reqs.len()
-            ));
-        }
-        // `P1-3` & `P2-8`: Verify each signature individually BEFORE admitting it into
-        // `committee_signatures`, and exit early the moment `threshold` valid signatures arrive so
-        // a slow straggler never stalls the driver loop and an unverifiable extra signature never
-        // poisons an already-valid threshold batch.
         let mut committee_signatures = BTreeMap::new();
-        let mut unverified_missing_pk: BTreeMap<u32, ByteBuf> = BTreeMap::new();
-        {
-            let manifest = &pending.manifest;
-            let auth_pks = &self.auth_pks;
-            let _ = exchange_each_until(
-                workers,
-                &sign_reqs,
-                Instant::now() + Duration::from_secs(60),
-                |id, reply| {
-                    match reply {
-                        Reply::BeaconSigned { batch_signature } => {
-                            if !auth_pks.contains_key(&id) {
-                                unverified_missing_pk.insert(id, batch_signature.clone());
-                                return false;
-                            }
-                            match verify_beacon_batch_signature_with_digest(
-                                &signing_digest,
-                                manifest,
-                                id,
-                                batch_signature.as_slice(),
-                                auth_pks,
-                            ) {
-                                Ok(()) => {
-                                    committee_signatures.insert(id, batch_signature.clone());
-                                }
-                                Err(err) => {
-                                    eprintln!(
-                                        "[driver] beacon batch {batch_id} dropping invalid signature from worker {id}: {err}"
-                                    );
-                                }
-                            }
+        let job = Job::BeaconSign {
+            params: pending.params,
+            contributions: BTreeMap::new(),
+            beacon_manifest: pending.manifest.clone(),
+        };
+        self.member_jobs(
+            workers,
+            &online,
+            &job,
+            Duration::from_secs(60),
+            |id, reply, keys| {
+                if let Reply::BeaconSigned { batch_signature } = reply {
+                    match verify_beacon_batch_signature_with_digest(
+                        &signing_digest,
+                        &pending.manifest,
+                        id,
+                        batch_signature,
+                        keys,
+                    ) {
+                        Ok(()) => {
+                            committee_signatures.insert(id, batch_signature.clone());
                         }
-                        Reply::Refused { reason } => {
-                            eprintln!(
-                                "[driver] beacon batch {batch_id} sign refused by worker {id}: {reason}"
-                            );
-                        }
-                        other => {
-                            eprintln!(
-                                "[driver] beacon batch {batch_id}: {}",
-                                refusal_ref(id, other)
-                            );
-                        }
-                    }
-                    committee_signatures.len() >= threshold
-                },
-            )?;
-        }
-        // Fallback: if threshold was not yet reached and we received signatures from members whose
-        // `auth_pk` was not yet cached, fetch ONLY those members' identities and verify them now.
-        if committee_signatures.len() < threshold && !unverified_missing_pk.is_empty() {
-            let need_ids: Vec<(u32, Job)> = unverified_missing_pk
-                .keys()
-                .copied()
-                .filter(|id| workers.contains_key(id))
-                .map(|id| (id, Job::BeaconIdentity))
-                .collect();
-            if !need_ids.is_empty() {
-                let id_res = exchange_each(
-                    workers,
-                    &need_ids,
-                    Instant::now() + Duration::from_secs(15),
-                )?;
-                for (id, reply) in id_res.replies {
-                    if let Reply::BeaconIdentity { auth_pk, .. } = reply {
-                        self.auth_pks.insert(id, *auth_pk);
+                        Err(e) => eprintln!("[driver] beacon batch {batch_id}, worker {id}: {e}"),
                     }
                 }
-            }
-            for (id, sig) in unverified_missing_pk {
-                if committee_signatures.len() >= threshold {
-                    break;
-                }
-                match verify_beacon_batch_signature_with_digest(
-                    &signing_digest,
-                    &pending.manifest,
-                    id,
-                    sig.as_slice(),
-                    &self.auth_pks,
-                ) {
-                    Ok(()) => {
-                        committee_signatures.insert(id, sig);
-                    }
-                    Err(err) => {
-                        eprintln!(
-                            "[driver] beacon batch {batch_id} dropping unverifiable signature from worker {id}: {err}"
-                        );
-                    }
-                }
-            }
-        }
+                committee_signatures.len() >= threshold
+            },
+        )?;
         if committee_signatures.len() < threshold {
             return Err(format!(
                 "beacon batch {batch_id} collected only {}/{threshold} valid signatures",
@@ -1169,29 +1094,29 @@ impl Scheduler {
             .copied()
             .filter(|id| workers.contains_key(id))
             .collect();
-        if members.iter().any(|id| !self.auth_pks.contains_key(id)) {
-            self.identities(workers, &members)?;
-        }
-        let requests: Vec<(u32, Job)> = members
-            .iter()
-            .map(|&id| {
-                (
-                    id,
-                    Job::BeaconReveal {
-                        batch_id,
-                        round,
-                        frozen_root,
-                    },
-                )
-            })
-            .collect();
-        // A holder can try four eight-second finalized-head challenges before opening its share.
-        let revealed = exchange_each(workers, &requests, Instant::now() + Duration::from_secs(40))?;
+        let job = Job::BeaconReveal {
+            batch_id,
+            round,
+            frozen_root,
+        };
+        // Collect all available openings for the existing reconstruction and attribution checks.
+        // An identity refusal only removes that member's opening from this attempt.
+        let revealed = self.member_jobs(
+            workers,
+            &members,
+            &job,
+            Duration::from_secs(40),
+            |_, _, _| false,
+        )?;
         let reveals: Vec<_> = revealed
             .replies
             .into_iter()
-            .filter_map(|(_, reply)| match reply {
-                Reply::BeaconRevealed { share } => Some(share),
+            .filter_map(|(id, reply)| match reply {
+                Reply::BeaconRevealed { share }
+                    if share.node_id == id && self.auth_pks.contains_key(&id) =>
+                {
+                    Some(share)
+                }
                 _ => None,
             })
             .collect();
@@ -1249,6 +1174,212 @@ mod tests {
     use super::*;
     use qtn_core::beacon_pke::BeaconPkBatchManifest;
     use serde_bytes::ByteArray;
+
+    const QUORUM_TEST_CHAIN: &str = "beacon-driver-quorum";
+
+    fn quorum_batch() -> (
+        PendingSignBatch,
+        BTreeMap<u32, qtn_core::beacon_pke::BeaconMemberBatchVault>,
+    ) {
+        let params = BeaconBatchParams {
+            batch_id: 6,
+            epoch: 1,
+            start_round: 20,
+            count: 4,
+            threshold: 2,
+            members: vec![1, 2, 3],
+        };
+        let (mut manifest, keys, shares) = qtn_core::beacon_pke::run_beacon_batch_keygen(
+            QUORUM_TEST_CHAIN,
+            6,
+            1,
+            20,
+            4,
+            2,
+            &params.members,
+            &mut qtn_core::ring::os_seeded_rng(),
+        )
+        .unwrap();
+        manifest.dealer_transcript_root = Some([0x21; 32].into());
+        (
+            PendingSignBatch {
+                params,
+                manifest,
+                round_pks: keys.into_values().map(|(k, _)| k.pk_packed).collect(),
+            },
+            shares,
+        )
+    }
+
+    #[test]
+    fn beacon_quorum_retries_a_full_worker_mailbox_until_its_deadline() {
+        let mut worker = DriverWorker::mock(|_| Err("unused mailbox".into()));
+        let (send, receive) = mpsc::sync_channel(0);
+        let (reply, replies) = mpsc::sync_channel(1);
+        worker.requests = send;
+        worker.replies = replies;
+        // A rendezvous mailbox reports Full until the receiver is ready.
+        let mut unsent = Some(job_frame(&Job::Discard).unwrap());
+        assert!(worker.poll_frame(&mut unsent).unwrap().is_none());
+        assert!(unsent.is_some());
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                receive.recv().unwrap();
+                reply.send(Ok(Reply::Discarded)).unwrap();
+            });
+            let mut workers = Workers::from([(3, worker)]);
+            let answer = exchange_each(
+                &mut workers,
+                &[(3, Job::Discard)],
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap();
+            assert!(answer.failed.is_empty() && workers.contains_key(&3));
+            assert!(matches!(answer.replies.as_slice(), [(3, Reply::Discarded)]));
+        });
+    }
+
+    #[test]
+    fn beacon_quorum_uses_fast_uncached_signer_before_slow_cached_reply() {
+        let dir =
+            std::env::temp_dir().join(format!("qtn-beacon-fast-quorum-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (pending, _) = quorum_batch();
+        let mut sched = Scheduler::default();
+        let mut workers = Workers::new();
+        let (release, wait) = mpsc::channel();
+        let mut wait = Some(wait);
+        for id in [1, 2, 3] {
+            let seed = [id as u8; 32];
+            let pk = *MlDsa65PrivateKey::from_seed_bytes(seed).raw_pk_bytes();
+            if id != 3 {
+                sched.auth_pks.insert(id, pk);
+            }
+            let slow = if id == 1 { wait.take() } else { None };
+            workers.insert(
+                id,
+                DriverWorker::mock(move |job| match job {
+                    Job::BeaconIdentity => Ok(Reply::BeaconIdentity {
+                        auth_pk: pk.into(),
+                        kem_ek: ByteBuf::new(),
+                    }),
+                    Job::BeaconSign {
+                        beacon_manifest, ..
+                    } => {
+                        if let Some(wait) = &slow {
+                            let _ = wait.recv_timeout(Duration::from_secs(2));
+                        }
+                        Ok(Reply::BeaconSigned {
+                            batch_signature: qtn_core::beacon_pke::sign_beacon_batch_manifest(
+                                QUORUM_TEST_CHAIN,
+                                &beacon_manifest,
+                                &seed,
+                            )?,
+                        })
+                    }
+                    _ => Err("unexpected quorum test job".into()),
+                }),
+            );
+        }
+        sched
+            .finish_signing_pending(&mut workers, &dir, QUORUM_TEST_CHAIN, pending)
+            .unwrap();
+        let _ = release.send(());
+        let record = sched.record.unwrap();
+        assert_eq!(
+            record
+                .committee_signatures
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            [2, 3]
+        );
+        verify_beacon_batch_record(QUORUM_TEST_CHAIN, &record, &sched.auth_pks).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn beacon_quorum_cold_resume_drains_late_identity_and_settles_with_a_refusal() {
+        let dir =
+            std::env::temp_dir().join(format!("qtn-beacon-settle-quorum-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (pending, mut shares) = quorum_batch();
+        let mut sched = Scheduler::default();
+        let mut workers = Workers::new();
+        let all_started = Arc::new(std::sync::Barrier::new(3));
+        let (release, wait) = mpsc::channel();
+        let mut wait = Some(wait);
+        for id in [1, 2, 3] {
+            let seed = [id as u8; 32];
+            let pk = *MlDsa65PrivateKey::from_seed_bytes(seed).raw_pk_bytes();
+            let share = shares.remove(&id).unwrap();
+            let all_started = Arc::clone(&all_started);
+            let mut first_identity = true;
+            let slow = if id == 3 { wait.take() } else { None };
+            workers.insert(
+                id,
+                DriverWorker::mock(move |job| match job {
+                    Job::BeaconIdentity => {
+                        if first_identity {
+                            first_identity = false;
+                            all_started.wait();
+                            if let Some(wait) = &slow {
+                                wait.recv_timeout(Duration::from_secs(2))
+                                    .map_err(|e| e.to_string())?;
+                            }
+                        } else if id == 3 {
+                            return Ok(Reply::Refused {
+                                reason: "identity temporarily unavailable".into(),
+                            });
+                        }
+                        Ok(Reply::BeaconIdentity {
+                            auth_pk: pk.into(),
+                            kem_ek: ByteBuf::new(),
+                        })
+                    }
+                    Job::BeaconSign {
+                        beacon_manifest, ..
+                    } => Ok(Reply::BeaconSigned {
+                        batch_signature: qtn_core::beacon_pke::sign_beacon_batch_manifest(
+                            QUORUM_TEST_CHAIN,
+                            &beacon_manifest,
+                            &seed,
+                        )?,
+                    }),
+                    Job::BeaconReveal { round, .. } => Ok(Reply::BeaconRevealed {
+                        share: share.reveal_round(QUORUM_TEST_CHAIN, round, &seed)?,
+                    }),
+                    _ => Err("unexpected quorum test job".into()),
+                }),
+            );
+        }
+        sched
+            .finish_signing_pending(&mut workers, &dir, QUORUM_TEST_CHAIN, pending)
+            .unwrap();
+        assert_eq!(sched.auth_pks.keys().copied().collect::<Vec<_>>(), [1, 2]);
+        assert!(workers[&3].discard_next_reply);
+        release.send(()).unwrap();
+        let root = Id::new([0x44; 32]);
+        let outcome = sched
+            .settle(
+                &mut workers,
+                "127.0.0.1:0",
+                "/rpc/beacon/op",
+                &dir,
+                QUORUM_TEST_CHAIN,
+                6,
+                20,
+                root,
+            )
+            .unwrap();
+        assert_eq!(outcome, SettleOutcome::PendingResubmit);
+        assert!(load_pending_settle(&dir, 6, 20, *root).is_some());
+        assert!(
+            workers.contains_key(&3),
+            "a late reply must not cost a healthy pipe"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn prune_only_superseded_batch_records() {

@@ -173,7 +173,7 @@ bc69dd27e8621e04dd3d7ed2799d6904964afb8fc949dce27dc2874e04a73133  docs/research/
 77ac3c72574d65092a1320b963e1513904ece069844fdd06bb4d7c3981b9434d  docs/research/pq-vetkd/benchmark.py
 a0ab0e73330bb1a8e47fadb791b4857ba2fdc0c85619ec21ac77a69d638b3a86  crates/qtn-core/src/pq_vetkd/measurements.rs
 80c61c1cc66f3f1e5520553952a4bbfcdac68282f9f0e3836c74c244a9936228  crates/qtn-core/src/mp12_mpc.rs
-c50946c729465bdf16d4f28038b143b0deb5f49cd9bbcd7096f24922d8132b46  crates/qtn-node/src/signer_vetkd_masters.rs
+7e8ca707939dc143cd33f095abee59450be50e194838a6b92c012da29e77daff  crates/qtn-node/src/signer_vetkd_masters.rs
 cde063e45d86cbb3789bc6a6bbc4bdac0fafa0f63b81d9721a8e020649990910  docs/research/pq-vetkd/paper.zh-CN.md
 ee4a6cfbe90e3e7e2fe3db7262b6611e2708a0c65a289843be09749ac1ec0a67  docs/research/pq-vetkd/render.py
 4a0979906c7ad1480e05cab487d1c51dc9ff36fc575b91b73cd66aebaafbe190  docs/research/pq-vetkd/paper.zh-CN.pdf
@@ -192,3 +192,10 @@ qtn-node::bin/qtn-signer: 2 distinct passes
 Loopback end-to-end verification on fresh ci-profile qtn-core and qtn-cli binaries passed all 16 stages. The final stage restarted the service at height 67 and checked persisted state. CLI scenarios exercised local IBE key recovery, scoped archive query binding, explicit K0 pulse rounding and pinned proof validation. Live local network services and deterministic signed Simplex K1 execution are distinct test environments.
 Commands: cargo build --locked --profile ci -p qtn-core -p qtn-cli --bins, then QTN_PROFILE=ci RAYON_NUM_THREADS=1 TOKIO_WORKER_THREADS=2 python3 -B scripts/e2e_acme_client.py
 PDF: 11 A4 pages, all pages rasterized and inspected. The committed PDF and the locally rendered output have identical SHA-256 digests.
+
+Signer recovery and beacon quorum regressions after 55262c8
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-node -p qtn-core --lib --bin qtn-signer --test bft_clock_and_beacon --test-threads=1 --no-fail-fast -E 'binary(qtn-signer) | test(/beacon_pke_batch_keygen_encrypt_1round_reveal_and_attribution|beacon_distributed_keygen_vault_persistence_round_pks_and_bw_attribution|nine_of_thirteen_vetkd_contributions_round_trip|multi_master_unsynced_tail|multi_master_retention_is_inclusive|staged_master_index_does_not_pin|signer_beacon::tests|beacon_finish_accepts_both_historical_wire_forms|outgoing_beacon_round_guard|threshold_proofs_omits_beacon_batch|legacy_k0_.*(rotated_epoch|cold_restart)|retired_legacy_k0_signer|multi_master_cross_epoch_batch_handover|staged_master_replenishment|ephemeral_batch_switch_prunes|ephemeral_beacon_batch_1round_settle|reshare_ceremony_preserves_inflight_multi_master/)'
+51 tests passed across four test binaries. Fault injection covered directory sync before and after unlink, unreadable live references, and metadata sync after epoch cutover. Reconnect tests checked every stored round and replayed cleanup for replaced generations and retired batches.
+The batch-switch fixture recorded four directory syncs when pruning obsolete files. An idempotent retry recorded one directory sync and preserved the round file's modification time.
+In the local driver test, two of three members signed and produced a persistent settlement request while the third refused identity lookup. A separate chain integration test settled and replayed a beacon round.
+The final tree passed cargo check --locked --workspace --all-targets without warnings. All 21 entries in the measurement-material manifest matched their SHA-256 digests.

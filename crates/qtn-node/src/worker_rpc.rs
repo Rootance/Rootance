@@ -1014,6 +1014,32 @@ pub fn drive_vetkd_dispute_on_pipes(
     (shares, faults)
 }
 
+fn decode_worker_job(bytes: &[u8]) -> Result<Job, String> {
+    // Keep the reconnect-capable writer's explicit key 47 for existing peers.
+    // The original finish frame had just key 45. Check that exact schema canonically too.
+    #[derive(Cbor)]
+    enum OriginalFinish {
+        BeaconAcceptFinish {
+            #[cbor(key = 45)]
+            batch_id: u64,
+        },
+    }
+    decode(bytes, MAX_JOB).or_else(|err| {
+        // Map and field headers take 23 bytes, a u64 at most 9.
+        if bytes.len() > 32 {
+            return Err(err);
+        }
+        match decode::<OriginalFinish>(bytes, MAX_JOB) {
+            Ok(OriginalFinish::BeaconAcceptFinish { batch_id }) => Ok(Job::BeaconAcceptFinish {
+                batch_id,
+                active_batch_id: None,
+                finish_params: None,
+            }),
+            Err(_) => Err(err),
+        }
+    })
+}
+
 pub fn read_frame(reader: &mut (impl Read + ?Sized)) -> Result<Option<Vec<u8>>, String> {
     let mut len = [0; 4];
     if reader.read(&mut len[..1]).map_err(|e| e.to_string())? == 0 {
@@ -1639,7 +1665,7 @@ impl WorkerNetwork {
         v.checkpoint(h, d, used, scope).await?;
         v.erase_superseded_with_dispute_unlinks(pass, &preserved)
             .await?;
-        v.flush_pending_dispute_unlinks().await?;
+        v.flush_committed_dispute_unlinks().await?;
         Ok(ReconcileOutcome::Updated)
     }
 
@@ -1741,7 +1767,7 @@ impl WorkerNetwork {
             };
         v.resolve_rotation_with_dispute_unlinks(activate, pass, &preserved)
             .await?;
-        v.flush_pending_dispute_unlinks().await?;
+        v.flush_committed_dispute_unlinks().await?;
         Ok(if activate {
             ReconcileOutcome::Updated
         } else {
@@ -1820,7 +1846,7 @@ impl WorkerNetwork {
         }
         res?;
         if immediate_cutover {
-            v.flush_pending_dispute_unlinks().await?;
+            v.flush_committed_dispute_unlinks().await?;
         }
         Ok(())
     }
@@ -2774,9 +2800,7 @@ impl WorkerNetwork {
                         sig,
                     )?;
                 }
-                // `P2-5`: Complete disk persistence (single end-of-batch `sync_dir`) OUTSIDE the
-                // 8-second head challenge window, then confirm a fresh finalized head & committee
-                // right before returning `Reply::BeaconAccepted`.
+                // Finish disk persistence before starting the final 8-second head challenge.
                 let (root, tr_root) = staged_accept.finish(&chain_id, &v.data, dir)?;
                 let (fresh_head, _, fresh_auth_pks) = self.confirm_beacon_committee_and_batch(
                     v,
@@ -2864,9 +2888,8 @@ impl WorkerNetwork {
                         let params = staged_accept.params().clone();
                         let staged_active_batch_id = staged_accept.active_batch_id();
                         let verified_auth_pks = staged_accept.verified_auth_pks().clone();
-                        // `P2-5`: Persist round shares + header + single `sync_dir` OUTSIDE the
-                        // 8-second head window; keep `Finished` in `live` so any transient failure
-                        // during post-write head confirmation retries idempotently without disk I/O.
+                        // Persist the files before the final head challenge. Retaining the receipt
+                        // in `live` lets a failed confirmation retry without writing them again.
                         let (share_root, dealer_transcript_root) =
                             staged_accept.finish(&chain_id, &v.data, dir)?;
                         StagedBeaconAcceptState::Finished {
@@ -2907,9 +2930,15 @@ impl WorkerNetwork {
                         if params.batch_id != batch_id {
                             return Err("mismatched BeaconAcceptFinish batch_id".into());
                         }
+                        if active_batch_id.is_some() {
+                            // Older batch files can be erased only under a confirmed cutoff.
+                            self.confirm_beacon_committee_and_batch(
+                                v, &params, active_batch_id, true,
+                            )?;
+                        }
                         let (share_root, dealer_transcript_root) =
-                            crate::signer_beacon::recover_persisted_accept(
-                                &chain_id, &v.data, dir, &params,
+                            crate::signer_beacon::recover_persisted_accept_at_head(
+                                &chain_id, &v.data, dir, &params, active_batch_id,
                             )?;
                         let (head, _, fresh_auth_pks) = self
                             .confirm_beacon_committee_and_batch(v, &params, active_batch_id, true)?;
@@ -3178,6 +3207,7 @@ impl WorkerNetwork {
                         .try_into()
                         .map_err(|_| "wrong DK length")?,
                 );
+                let prior_epoch = v.data.epoch;
                 let joining = v.data.offline.is_none();
                 if joining {
                     let transfer = incoming
@@ -3206,11 +3236,11 @@ impl WorkerNetwork {
                         pass,
                     )
                     .await;
-                if joining && (result.is_err() || *rotation != [0; 32]) {
-                    v.data.offline = None;
-                }
-                if result.is_ok() && *rotation == [0; 32] {
+                if v.data.epoch != prior_epoch {
                     live.clear_active_sessions();
+                    *staged = Session::default();
+                } else if joining {
+                    v.data.offline = None;
                 }
                 result?;
                 *staged = Session::default();
@@ -3278,7 +3308,7 @@ impl WorkerNetwork {
                 if v.pending_rotation()? != Some(rotation) {
                     return Err("wrong staged rotation".into());
                 }
-                let job = decode::<Job>(&request, MAX_JOB)?;
+                let job = decode_worker_job(&request)?;
                 // Candidate and active epochs share the worker's endpoint.
                 if matches!(job, Job::RunVetKdSampleG { .. }) {
                     live.pool = None;
@@ -3304,7 +3334,7 @@ impl WorkerNetwork {
         let mut live = Session::default();
         let mut staged = Session::default();
         while let Some(b) = read_frame(&mut input)? {
-            let reply = match decode(&b, MAX_JOB) {
+            let reply = match decode_worker_job(&b) {
                 Ok(job) => Box::pin(self.dispatch(v, &mut live, &mut staged, pass, job)).await,
                 Err(_) => Err("malformed worker job".into()),
             }
@@ -3913,6 +3943,53 @@ mod tests {
     use super::*;
     use qtn_core::pq_vetkd::{AggregatedEncryptedVetKdShare, VetKdAnchorSlotOpeningV3};
     use serde_bytes::ByteArray;
+
+    #[test]
+    fn beacon_finish_accepts_both_historical_wire_forms() {
+        let compact = hex::decode("a172426561636f6e41636365707446696e697368a1182d09").unwrap();
+        let explicit_null =
+            hex::decode("a172426561636f6e41636365707446696e697368a2182d09182ff6").unwrap();
+        for bytes in [&compact, &explicit_null] {
+            let job = decode_worker_job(bytes).unwrap();
+            assert!(matches!(
+                job,
+                Job::BeaconAcceptFinish {
+                    batch_id: 9,
+                    finish_params: None,
+                    active_batch_id: None,
+                }
+            ));
+            assert_eq!(cbor2::to_canonical_vec(&job).unwrap(), explicit_null);
+        }
+        let params = qtn_core::beacon_pke::BeaconBatchParams {
+            batch_id: 9,
+            epoch: 2,
+            start_round: 3,
+            count: 2,
+            threshold: 2,
+            members: vec![1, 2],
+        };
+        for active_batch_id in [None, Some(8)] {
+            let job = Job::BeaconAcceptFinish {
+                batch_id: 9,
+                finish_params: Some(params.clone()),
+                active_batch_id,
+            };
+            let bytes = cbor2::to_canonical_vec(&job).unwrap();
+            let decoded = decode_worker_job(&bytes).unwrap();
+            assert_eq!(cbor2::to_canonical_vec(&decoded).unwrap(), bytes);
+        }
+        let mut full_width = compact[..compact.len() - 1].to_vec();
+        full_width.push(0x1b);
+        full_width.extend(u64::MAX.to_be_bytes());
+        assert!(matches!(
+            decode_worker_job(&full_width).unwrap(),
+            Job::BeaconAcceptFinish { batch_id: u64::MAX, .. }
+        ));
+        let mut trailing = explicit_null.clone();
+        trailing.push(0);
+        assert!(decode_worker_job(&trailing).is_err());
+    }
 
     fn realistic_full_size_contribution(node: u32) -> Contribution {
         Contribution {

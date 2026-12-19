@@ -905,9 +905,8 @@ struct DriverWorker {
     auth: Option<serde_bytes::ByteArray<{ qtn_core::ring::PK_BYTES }>>,
     requests: mpsc::SyncSender<Arc<Vec<u8>>>,
     replies: mpsc::Receiver<Result<Reply, String>>,
-    /// Count of still-in-flight late replies left behind by threshold early-exit calls (`P2-8`),
-    /// drained and discarded before delivering any reply to a subsequent request.
-    stale_replies: usize,
+    /// A quorum completed while this worker still owed a reply.
+    discard_next_reply: bool,
 }
 impl Drop for DriverWorker {
     fn drop(&mut self) {
@@ -947,20 +946,34 @@ impl DriverWorker {
             auth: None,
             requests,
             replies,
-            stale_replies: 0,
+            discard_next_reply: false,
         }
     }
-    /// Non-blocking drain of any already-arrived late replies left behind by a previous
-    /// threshold early-exit (`P2-8`). Returns `false` if the worker pipe errored or closed.
-    fn drain_ready_stale(&mut self) -> bool {
-        while self.stale_replies > 0 {
+    /// Each pipe has at most one dispatched request. Its next user drains an outstanding
+    /// reply before sending, and retains ownership of a frame while the mailbox is full.
+    fn poll_frame(&mut self, unsent: &mut Option<Arc<Vec<u8>>>) -> Result<Option<Reply>, ()> {
+        if self.discard_next_reply {
             match self.replies.try_recv() {
-                Ok(Ok(_)) => self.stale_replies -= 1,
-                Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => return false,
-                Err(mpsc::TryRecvError::Empty) => break,
+                Ok(Ok(_)) => self.discard_next_reply = false,
+                Err(mpsc::TryRecvError::Empty) => return Ok(None),
+                _ => return Err(()),
             }
         }
-        true
+        if let Some(frame) = unsent.take() {
+            match self.requests.try_send(frame) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(frame)) => {
+                    *unsent = Some(frame);
+                    return Ok(None);
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => return Err(()),
+            }
+        }
+        match self.replies.try_recv() {
+            Ok(Ok(reply)) => Ok(Some(reply)),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            _ => Err(()),
+        }
     }
     fn start(sp: &DriverWorkerSpec) -> Result<Self, String> {
         let auth = if let Some(path) = &sp.mpc_peers {
@@ -1021,7 +1034,7 @@ impl DriverWorker {
             auth,
             requests,
             replies,
-            stale_replies: 0,
+            discard_next_reply: false,
         })
     }
 }
@@ -1044,9 +1057,7 @@ fn restart_worker(workers: &mut Workers, specs: &[DriverWorkerSpec], id: u32) ->
 
 type Workers = BTreeMap<u32, DriverWorker>;
 fn exchange(workers: &mut Workers, ids: &[u32], job: &Job) -> Result<Vec<(u32, Reply)>, String> {
-    let mut frame = Vec::new();
-    worker_rpc::write_frame(&mut frame, job)?;
-    let frame = Arc::new(frame);
+    let frame = job_frame(job)?;
     let mut replies = Vec::with_capacity(ids.len());
     let mut failure = None;
     // Mesh phases require every participant to connect before any peer can finish.
@@ -1091,7 +1102,6 @@ fn exchange(workers: &mut Workers, ids: &[u32], job: &Job) -> Result<Vec<(u32, R
         4
     };
     for group in ids.chunks(fanout) {
-        let mut pending = Vec::new();
         let until = Instant::now()
             + Duration::from_secs(match job {
                 Job::Status | Job::Discard => 3,
@@ -1104,44 +1114,12 @@ fn exchange(workers: &mut Workers, ids: &[u32], job: &Job) -> Result<Vec<(u32, R
                 Job::BeaconDeal { .. } | Job::BeaconAccept { .. } => 90,
                 _ => 30,
             });
-        for &id in group {
-            if workers
-                .get_mut(&id)
-                .is_some_and(|w| w.drain_ready_stale() && w.requests.try_send(frame.clone()).is_ok())
-            {
-                pending.push(id);
-            } else {
-                workers.remove(&id);
-                failure = Some(format!("worker {id} unavailable"));
-            }
+        let frames = group.iter().map(|&id| (id, Arc::clone(&frame))).collect();
+        let flight = exchange_frames(workers, frames, until, |_, _| AfterReply::Done);
+        if let Some(id) = flight.failed.first() {
+            failure = Some(format!("worker {id} exited or timed out"));
         }
-        // Drain every peer even if another refused, so cancellation cannot
-        // consume a stale reply from the last round.
-        // Poll the whole flight against one deadline. A hung pipe must not hide
-        // completed replies, and a timed-out pipe must never be reused.
-        while !pending.is_empty() {
-            pending.retain(|&id| match workers[&id].replies.try_recv() {
-                Ok(Ok(reply)) => {
-                    let w = workers.get_mut(&id).unwrap();
-                    if w.stale_replies > 0 {
-                        w.stale_replies -= 1;
-                        true
-                    } else {
-                        replies.push((id, reply));
-                        false
-                    }
-                }
-                Err(mpsc::TryRecvError::Empty) if Instant::now() < until => true,
-                _ => {
-                    workers.remove(&id);
-                    failure = Some(format!("worker {id} exited or timed out"));
-                    false
-                }
-            });
-            if !pending.is_empty() {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
+        replies.extend(flight.replies);
     }
     if !matches!(job, Job::Status) {
         replies.sort_by_key(|(id, _)| *id);
@@ -1181,90 +1159,96 @@ fn exchange_each(
     requests: &[(u32, Job)],
     until: Instant,
 ) -> Result<DirectedReplies, String> {
-    exchange_each_until(workers, requests, until, |_, _| false)
-}
-
-/// Directed exchange that invokes `on_reply(id, reply)` as each reply arrives and returns
-/// immediately once `on_reply` returns `true` (`P2-8`), marking any still-in-flight stragglers
-/// with `stale_replies += 1` so late replies are discarded on future jobs without stalling the
-/// single-threaded driver loop or unnecessarily killing mildly slow workers.
-fn exchange_each_until<F>(
-    workers: &mut Workers,
-    requests: &[(u32, Job)],
-    until: Instant,
-    mut on_reply: F,
-) -> Result<DirectedReplies, String>
-where
-    F: FnMut(u32, &Reply) -> bool,
-{
-    if requests.is_empty() || requests.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+    if requests.is_empty() || requests.windows(2).any(|p| p[0].0 >= p[1].0) {
         return Err("invalid directed worker order".into());
     }
-    let mut encoded = Vec::with_capacity(requests.len());
-    for (id, job) in requests {
-        let mut frame = Vec::new();
-        worker_rpc::write_frame(&mut frame, job)?;
-        encoded.push((*id, Arc::new(frame)));
-    }
-    let mut replies = Vec::with_capacity(encoded.len());
-    let mut pending = Vec::with_capacity(encoded.len());
-    let mut failed = BTreeSet::new();
+    let frames = requests
+        .iter()
+        .map(|(id, job)| Ok((*id, job_frame(job)?)))
+        .collect::<Result<_, String>>()?;
     if Instant::now() >= until {
         return Err("directed worker deadline expired before dispatch".into());
     }
-    for (id, frame) in encoded {
-        let dispatched = workers
-            .get_mut(&id)
-            .is_some_and(|w| w.drain_ready_stale() && w.requests.try_send(frame).is_ok());
-        if dispatched {
-            pending.push(id);
-        } else {
-            workers.remove(&id);
-            failed.insert(id);
-        }
-    }
-    let mut early_done = false;
-    while !pending.is_empty() && !early_done {
-        let mut idx = 0;
-        while idx < pending.len() {
-            let id = pending[idx];
-            match workers[&id].replies.try_recv() {
-                Ok(Ok(reply)) => {
-                    let w = workers.get_mut(&id).unwrap();
-                    if w.stale_replies > 0 {
-                        w.stale_replies -= 1;
-                        idx += 1;
-                        continue;
+    let mut flight = exchange_frames(workers, frames, until, |_, _| AfterReply::Done);
+    flight.replies.sort_by_key(|(id, _)| *id);
+    Ok(flight)
+}
+
+fn job_frame(job: &Job) -> Result<Arc<Vec<u8>>, String> {
+    let mut frame = Vec::new();
+    worker_rpc::write_frame(&mut frame, job)?;
+    Ok(Arc::new(frame))
+}
+
+enum AfterReply {
+    Done,
+    Next(Arc<Vec<u8>>),
+    Quorum,
+}
+
+/// Poll all pipes against one deadline. A queued frame is still ours until try_send
+/// succeeds. Only a dispatched request can leave a late reply after a quorum exit.
+fn exchange_frames(
+    workers: &mut Workers,
+    frames: Vec<(u32, Arc<Vec<u8>>)>,
+    until: Instant,
+    mut on_reply: impl FnMut(u32, &Reply) -> AfterReply,
+) -> DirectedReplies {
+    let mut flight = DirectedReplies {
+        replies: Vec::new(),
+        failed: BTreeSet::new(),
+    };
+    let mut pending: Vec<_> = frames
+        .into_iter()
+        .map(|(id, frame)| (id, Some(frame)))
+        .collect();
+    let mut quorum = false;
+    while !pending.is_empty() && !quorum {
+        pending.retain_mut(|(id, unsent)| {
+            if quorum || (unsent.is_some() && Instant::now() >= until) {
+                return true;
+            }
+            let polled = workers
+                .get_mut(id)
+                .ok_or(())
+                .and_then(|worker| worker.poll_frame(unsent));
+            match polled {
+                Ok(Some(reply)) => {
+                    match on_reply(*id, &reply) {
+                        AfterReply::Next(frame) => {
+                            *unsent = Some(frame);
+                            return true;
+                        }
+                        AfterReply::Quorum => quorum = true,
+                        AfterReply::Done => {}
                     }
-                    pending.swap_remove(idx);
-                    let stop = on_reply(id, &reply);
-                    replies.push((id, reply));
-                    if stop {
-                        early_done = true;
-                        break;
-                    }
+                    flight.replies.push((*id, reply));
+                    false
                 }
-                Err(mpsc::TryRecvError::Empty) if Instant::now() < until => {
-                    idx += 1;
-                }
-                _ => {
-                    pending.swap_remove(idx);
-                    workers.remove(&id);
-                    failed.insert(id);
+                Ok(None) => true,
+                Err(()) => {
+                    flight.failed.insert(*id);
+                    false
                 }
             }
-        }
-        if !pending.is_empty() && !early_done {
+        });
+        if quorum {
+            for (id, unsent) in &pending {
+                if unsent.is_none() {
+                    workers.get_mut(id).unwrap().discard_next_reply = true;
+                }
+            }
+        } else if Instant::now() >= until {
+            flight.failed.extend(pending.iter().map(|(id, _)| *id));
+            break;
+        } else if !pending.is_empty() {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
-    for id in pending {
-        if let Some(w) = workers.get_mut(&id) {
-            w.stale_replies += 1;
-        }
+    for id in &flight.failed {
+        workers.remove(id);
     }
-    replies.sort_by_key(|(id, _)| *id);
-    Ok(DirectedReplies { replies, failed })
+    flight
 }
 
 #[derive(Default)]
@@ -2598,7 +2582,7 @@ mod tests {
                     auth: None,
                     requests,
                     replies,
-                    stale_replies: 0,
+                    discard_next_reply: false,
                 },
             );
         }
@@ -2753,7 +2737,7 @@ mod tests {
                     child,
                     requests,
                     replies,
-                    stale_replies: 0,
+                    discard_next_reply: false,
                 },
             );
         }

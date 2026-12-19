@@ -111,6 +111,10 @@ Each accepted seed commits to its contributor, round and ciphertext. With an act
 
 Validators check every ciphertext against its commitment before settlement. If a witness is missing or mismatched, settlement stops and the node recovers the payload. Only complete, commitment-matched inputs enter authenticated decryption and the contribution verdict. Valid seeds are folded in account order. Weak rounds preserve the last strong output. Historical driver files older than the verified active batch can be pruned while the current and pending batches remain available.
 
+The driver looks up each missing worker identity while other members sign or reveal. A refused identity query excludes that reply. Batch registration proceeds once the driver verifies the threshold of manifest signatures. A reconnected holder checks every stored round file against its batch commitment and reconciles obsolete files before returning its acceptance receipt. Until the chain finalizes an active batch, accepting a new candidate preserves other candidates.
+
+The local encrypted batch header records the first round still needed in optional CBOR key 12. Older headers default to the batch's start round. Before deleting files, the worker syncs the deletion journal and its parent directory. The journal carries outstanding targets and an optional retired-batch cutoff in key 4. An unreadable retained header leaves its deletion tasks pending.
+
 For correctly generated keys, bounded noise, complete honest ciphertexts and the specified decoder, the deterministic coefficient error is at most 1,540,085, below the decision threshold of 2,095,104. Binding to a unique short opening is a separate computational assumption. Selective aborts, withholding and malicious setup require separate analysis. The fallback MP12 path uses a deterministic public transport key to decrypt the frozen set and consumes the authorized long-term master budget.
 
 ---

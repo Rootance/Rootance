@@ -566,6 +566,7 @@ Within one signing RPC, a verified head and its proofs can be reused for less th
 
 | Job | Required binding |
 | --- | --- |
+| `BeaconAcceptFinish` | Key 45 identifies the batch. A reconnecting driver supplies batch parameters in key 59. Key 47 carries the expected active batch ID or an explicit null if there is no active batch. The worker also accepts the original canonical CBOR frame containing only key 45. |
 | `ApproveTest` | Target and optional test ciphertext, with an empty votes map |
 | `ApproveDerivation` | Positive call ID and exactly the epoch threshold of ordered signers |
 | `Derive` / `Witness` | Call ID and `VetKdDecision` digest. Witnesses also need all contributions from that exact signer set |

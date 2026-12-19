@@ -649,11 +649,9 @@ impl BeaconMemberBatchVault {
     }
 }
 
-/// Verifies a single packed round share `(s_packed || e_packed)` against `share_root` and signs a
-/// [`BeaconRevealShare`] without unpacking/repacking all rounds in the batch (`Opt-2`).
+/// Checks one stored round and its inclusion proof against the member's committed batch root.
 #[allow(clippy::too_many_arguments)]
-pub fn verify_and_sign_packed_round_reveal(
-    chain_id: &str,
+pub fn verify_packed_round_share(
     node_id: NodeId,
     batch_id: u64,
     start_round: u64,
@@ -661,9 +659,8 @@ pub fn verify_and_sign_packed_round_reveal(
     share_root: &[u8; 32],
     round: u64,
     packed_se: &[u8],
-    proof: BeaconMerkleProof,
-    auth_sk_seed: &[u8; 32],
-) -> Result<BeaconRevealShare, String> {
+    proof: &BeaconMerkleProof,
+) -> Result<(), String> {
     let count = end_round.saturating_sub(start_round);
     if node_id == 0
         || start_round == 0
@@ -687,10 +684,40 @@ pub fn verify_and_sign_packed_round_reveal(
         count,
         (round - start_round) as u32,
         &leaf,
-        &proof,
+        proof,
     ) {
-        return Err(format!("BEACON_VAULT_SHARE_COMMITMENT_MISMATCH: round {round}"));
+        return Err(format!(
+            "BEACON_VAULT_SHARE_COMMITMENT_MISMATCH: round {round}"
+        ));
     }
+    Ok(())
+}
+
+/// Checks the stored share and signs the reveal for a finalized frozen round.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_and_sign_packed_round_reveal(
+    chain_id: &str,
+    node_id: NodeId,
+    batch_id: u64,
+    start_round: u64,
+    end_round: u64,
+    share_root: &[u8; 32],
+    round: u64,
+    packed_se: &[u8],
+    proof: BeaconMerkleProof,
+    auth_sk_seed: &[u8; 32],
+) -> Result<BeaconRevealShare, String> {
+    verify_packed_round_share(
+        node_id,
+        batch_id,
+        start_round,
+        end_round,
+        share_root,
+        round,
+        packed_se,
+        &proof,
+    )?;
+    let (s_packed, e_packed) = packed_se.split_at(BEACON_PKE_VEC_PACKED_BYTES);
     let mut share = BeaconRevealShare {
         batch_id,
         round,
