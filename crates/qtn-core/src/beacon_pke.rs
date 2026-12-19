@@ -2377,6 +2377,32 @@ pub fn sign_beacon_batch_manifest(
     Ok(ByteBuf::from(sig.to_vec()))
 }
 
+/// Verifies one L2 member's `ML-DSA-65` signature over a precomputed
+/// [`BeaconPkBatchManifest::signing_digest`] (`P1-3`).
+pub fn verify_beacon_batch_signature_with_digest(
+    digest: &[u8; 32],
+    manifest: &BeaconPkBatchManifest,
+    node_id: NodeId,
+    sig_bytes: &[u8],
+    member_auth_pks: &BTreeMap<NodeId, [u8; crate::ring::PK_BYTES]>,
+) -> Result<(), String> {
+    if !manifest.member_share_roots.contains_key(&node_id) {
+        return Err(format!("BEACON_BATCH_UNKNOWN_SIGNER: {node_id}"));
+    }
+    let pk_bytes = member_auth_pks
+        .get(&node_id)
+        .ok_or_else(|| format!("BEACON_BATCH_SIGNER_NOT_IN_ROSTER: {node_id}"))?;
+    let pk = ml_dsa_65::PublicKey::try_from_bytes(*pk_bytes)
+        .map_err(|_| "INVALID_BEACON_SIGNER_PK".to_string())?;
+    let sig: [u8; crate::ring::SIG_BYTES] = sig_bytes
+        .try_into()
+        .map_err(|_| "INVALID_BEACON_BATCH_SIG_LEN".to_string())?;
+    if !pk.verify(digest, &sig, b"QTN-BEACON-BATCH-SIG-V1") {
+        return Err(format!("INVALID_BEACON_BATCH_SIG: node_id={node_id}"));
+    }
+    Ok(())
+}
+
 /// Verifies a [`BeaconPkBatchRecord`] against the active L2 committee members' `ML-DSA-65` auth PKs.
 pub fn verify_beacon_batch_record(
     chain_id: &str,
@@ -2390,21 +2416,13 @@ pub fn verify_beacon_batch_record(
     }
     let mut valid = 0usize;
     for (&node_id, sig_bytes) in &record.committee_signatures {
-        if !record.manifest.member_share_roots.contains_key(&node_id) {
-            return Err(format!("BEACON_BATCH_UNKNOWN_SIGNER: {node_id}"));
-        }
-        let pk_bytes = member_auth_pks
-            .get(&node_id)
-            .ok_or_else(|| format!("BEACON_BATCH_SIGNER_NOT_IN_ROSTER: {node_id}"))?;
-        let pk = ml_dsa_65::PublicKey::try_from_bytes(*pk_bytes)
-            .map_err(|_| "INVALID_BEACON_SIGNER_PK".to_string())?;
-        let sig: [u8; crate::ring::SIG_BYTES] = sig_bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| "INVALID_BEACON_BATCH_SIG_LEN".to_string())?;
-        if !pk.verify(&digest, &sig, b"QTN-BEACON-BATCH-SIG-V1") {
-            return Err(format!("INVALID_BEACON_BATCH_SIG: node_id={node_id}"));
-        }
+        verify_beacon_batch_signature_with_digest(
+            &digest,
+            &record.manifest,
+            node_id,
+            sig_bytes.as_slice(),
+            member_auth_pks,
+        )?;
         valid += 1;
     }
     if valid < record.manifest.threshold as usize {

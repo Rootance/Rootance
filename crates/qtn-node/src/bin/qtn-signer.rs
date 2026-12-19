@@ -905,6 +905,9 @@ struct DriverWorker {
     auth: Option<serde_bytes::ByteArray<{ qtn_core::ring::PK_BYTES }>>,
     requests: mpsc::SyncSender<Arc<Vec<u8>>>,
     replies: mpsc::Receiver<Result<Reply, String>>,
+    /// Count of still-in-flight late replies left behind by threshold early-exit calls (`P2-8`),
+    /// drained and discarded before delivering any reply to a subsequent request.
+    stale_replies: usize,
 }
 impl Drop for DriverWorker {
     fn drop(&mut self) {
@@ -944,7 +947,20 @@ impl DriverWorker {
             auth: None,
             requests,
             replies,
+            stale_replies: 0,
         }
+    }
+    /// Non-blocking drain of any already-arrived late replies left behind by a previous
+    /// threshold early-exit (`P2-8`). Returns `false` if the worker pipe errored or closed.
+    fn drain_ready_stale(&mut self) -> bool {
+        while self.stale_replies > 0 {
+            match self.replies.try_recv() {
+                Ok(Ok(_)) => self.stale_replies -= 1,
+                Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => return false,
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
+        }
+        true
     }
     fn start(sp: &DriverWorkerSpec) -> Result<Self, String> {
         let auth = if let Some(path) = &sp.mpc_peers {
@@ -1005,7 +1021,24 @@ impl DriverWorker {
             auth,
             requests,
             replies,
+            stale_replies: 0,
         })
+    }
+}
+
+fn restart_worker(workers: &mut Workers, specs: &[DriverWorkerSpec], id: u32) -> bool {
+    let Some(sp) = specs.iter().find(|s| s.node_id == id) else {
+        return false;
+    };
+    match DriverWorker::start(sp) {
+        Ok(w) => {
+            workers.insert(id, w);
+            true
+        }
+        Err(e) => {
+            eprintln!("[driver] worker {id} reconnect failed: {e}");
+            false
+        }
     }
 }
 
@@ -1073,8 +1106,8 @@ fn exchange(workers: &mut Workers, ids: &[u32], job: &Job) -> Result<Vec<(u32, R
             });
         for &id in group {
             if workers
-                .get(&id)
-                .is_some_and(|w| w.requests.try_send(frame.clone()).is_ok())
+                .get_mut(&id)
+                .is_some_and(|w| w.drain_ready_stale() && w.requests.try_send(frame.clone()).is_ok())
             {
                 pending.push(id);
             } else {
@@ -1089,8 +1122,14 @@ fn exchange(workers: &mut Workers, ids: &[u32], job: &Job) -> Result<Vec<(u32, R
         while !pending.is_empty() {
             pending.retain(|&id| match workers[&id].replies.try_recv() {
                 Ok(Ok(reply)) => {
-                    replies.push((id, reply));
-                    false
+                    let w = workers.get_mut(&id).unwrap();
+                    if w.stale_replies > 0 {
+                        w.stale_replies -= 1;
+                        true
+                    } else {
+                        replies.push((id, reply));
+                        false
+                    }
                 }
                 Err(mpsc::TryRecvError::Empty) if Instant::now() < until => true,
                 _ => {
@@ -1142,6 +1181,22 @@ fn exchange_each(
     requests: &[(u32, Job)],
     until: Instant,
 ) -> Result<DirectedReplies, String> {
+    exchange_each_until(workers, requests, until, |_, _| false)
+}
+
+/// Directed exchange that invokes `on_reply(id, reply)` as each reply arrives and returns
+/// immediately once `on_reply` returns `true` (`P2-8`), marking any still-in-flight stragglers
+/// with `stale_replies += 1` so late replies are discarded on future jobs without stalling the
+/// single-threaded driver loop or unnecessarily killing mildly slow workers.
+fn exchange_each_until<F>(
+    workers: &mut Workers,
+    requests: &[(u32, Job)],
+    until: Instant,
+    mut on_reply: F,
+) -> Result<DirectedReplies, String>
+where
+    F: FnMut(u32, &Reply) -> bool,
+{
     if requests.is_empty() || requests.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
         return Err("invalid directed worker order".into());
     }
@@ -1158,31 +1213,54 @@ fn exchange_each(
         return Err("directed worker deadline expired before dispatch".into());
     }
     for (id, frame) in encoded {
-        if workers
-            .get(&id)
-            .is_some_and(|w| w.requests.try_send(frame).is_ok())
-        {
+        let dispatched = workers
+            .get_mut(&id)
+            .is_some_and(|w| w.drain_ready_stale() && w.requests.try_send(frame).is_ok());
+        if dispatched {
             pending.push(id);
         } else {
             workers.remove(&id);
             failed.insert(id);
         }
     }
-    while !pending.is_empty() {
-        pending.retain(|&id| match workers[&id].replies.try_recv() {
-            Ok(Ok(reply)) => {
-                replies.push((id, reply));
-                false
+    let mut early_done = false;
+    while !pending.is_empty() && !early_done {
+        let mut idx = 0;
+        while idx < pending.len() {
+            let id = pending[idx];
+            match workers[&id].replies.try_recv() {
+                Ok(Ok(reply)) => {
+                    let w = workers.get_mut(&id).unwrap();
+                    if w.stale_replies > 0 {
+                        w.stale_replies -= 1;
+                        idx += 1;
+                        continue;
+                    }
+                    pending.swap_remove(idx);
+                    let stop = on_reply(id, &reply);
+                    replies.push((id, reply));
+                    if stop {
+                        early_done = true;
+                        break;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) if Instant::now() < until => {
+                    idx += 1;
+                }
+                _ => {
+                    pending.swap_remove(idx);
+                    workers.remove(&id);
+                    failed.insert(id);
+                }
             }
-            Err(mpsc::TryRecvError::Empty) if Instant::now() < until => true,
-            _ => {
-                workers.remove(&id);
-                failed.insert(id);
-                false
-            }
-        });
-        if !pending.is_empty() {
+        }
+        if !pending.is_empty() && !early_done {
             std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    for id in pending {
+        if let Some(w) = workers.get_mut(&id) {
+            w.stale_replies += 1;
         }
     }
     replies.sort_by_key(|(id, _)| *id);
@@ -2173,6 +2251,7 @@ fn run_autonomous_order_driver(
                                 &dir,
                                 chain,
                                 st,
+                                &mut |w, id| restart_worker(w, &specs, id),
                             );
                         }
                     }
@@ -2519,6 +2598,7 @@ mod tests {
                     auth: None,
                     requests,
                     replies,
+                    stale_replies: 0,
                 },
             );
         }
@@ -2673,6 +2753,7 @@ mod tests {
                     child,
                     requests,
                     replies,
+                    stale_replies: 0,
                 },
             );
         }

@@ -27,6 +27,10 @@ const DISPUTE_PROOF: u8 = 50;
 const PRIOR_HEADER: u8 = 51;
 const STAGED_MASTER_HEADER: u8 = 52;
 const STAGED_MASTER_INDEX: u8 = 53;
+/// Durable `vault_meta` key persisting post-rotation / post-retirement `DISPUTE_INPUT` blob keys
+/// (`Vec<ByteArray<49>>`) atomically alongside epoch cutover so transient unlink failures survive
+/// `Job::Discard`, worker restarts, and legacy `K_0` cold restarts (`P2-6`).
+pub(super) const PENDING_DISPUTE_UNLINKS_KEY: U64 = U64::new(0, 7);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StagedMasterPoolInfo {
@@ -476,18 +480,65 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         Ok(())
     }
 
-    /// Crash-recovery self-healer executed once on vault open/create (`imported_mode()` only):
-    /// 1. Completes or rolls back any interrupted `rotate_scoped_masters_batch` by removing
-    ///    stale (`epoch != self.data.epoch`) `HEADER | SLOT | SLOT_INDEX | OBSERVED` records
-    ///    while STRICTLY preserving `retention_key`-sealed prior-epoch `BINDING` dispute records.
-    /// 2. Scans `self.slot_blob_partition` and unlinks any orphaned `VSK1` chunk blobs not
-    ///    referenced by a live `slot_index` entry (recovering from crashes during import,
-    ///    expiry, retirement, or rotation).
+    /// Crash-recovery self-healer executed once on vault open/create:
+    /// 1. For ALL vaults (including legacy `K_0` vaults holding a rotated or retired epoch),
+    ///    flushes any durable `PENDING_DISPUTE_UNLINKS_KEY` queue and scans `self.slot_blob_partition`
+    ///    to remove orphaned or superseded (`blob_epoch < cur_epoch || local_epoch_erased` with
+    ///    archived `DISPUTE_PROOF`) `DISPUTE_INPUT` blobs (`P2-6`).
+    /// 2. For `imported_mode()` vaults, also completes or rolls back any interrupted
+    ///    `rotate_scoped_masters_batch` by removing stale (`epoch != self.data.epoch`)
+    ///    `HEADER | SLOT | SLOT_INDEX | OBSERVED` records while STRICTLY preserving
+    ///    `retention_key`-sealed prior-epoch `BINDING` dispute records, and unlinks any orphaned
+    ///    `VSK1` chunk blobs not referenced by a live `slot_index` entry.
     pub(super) async fn reconcile_scoped_storage_on_open(&mut self) -> Result<(), String> {
+        self.flush_pending_dispute_unlinks().await?;
+        let cur_epoch = self.data.epoch;
+        let local_epoch_erased =
+            self.data.kem_dk.is_empty() && self.data.vetkd_mp12_payload.is_none();
+        if self.data.key_slot == ThresholdKeySlot::VetKd {
+            if let Ok(blobs) = self.storage_ctx.scan(&self.slot_blob_partition).await {
+                let blob_set: BTreeSet<Vec<u8>> = blobs.iter().cloned().collect();
+                for name in blobs {
+                    if name.len() == 49 && matches!(name[0], DISPUTE_INPUT | DISPUTE_PROOF) {
+                        let mut key: [u8; 49] = name.as_slice().try_into().unwrap();
+                        key[0] = BINDING;
+                        let blob_epoch = u64::from_be_bytes(name[1..9].try_into().unwrap());
+                        let sid = u64::from_be_bytes(name[9..17].try_into().unwrap());
+                        let master: [u8; 32] = name[17..49].try_into().unwrap();
+                        let has_legacy_k0_binding = self
+                            .journal_index
+                            .derived
+                            .get(&(master, sid))
+                            .filter(|f| f.epoch == blob_epoch)
+                            .is_some_and(|f| {
+                                self.load_vetkd_derived_binding(f.primary_id, &f.binding_digest)
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|b| check_binding(f, &b).is_ok())
+                            });
+                        let has_binding = self
+                            .scoped_cache
+                            .bindings
+                            .contains_key(&SlotKey::new(key))
+                            || has_legacy_k0_binding;
+                        let mut proof_name = key;
+                        proof_name[0] = DISPUTE_PROOF;
+                        let superseded_input = name[0] == DISPUTE_INPUT
+                            && (blob_epoch < cur_epoch || local_epoch_erased)
+                            && blob_set.contains(proof_name.as_slice());
+                        if !has_binding || superseded_input {
+                            self.storage_ctx
+                                .remove(&self.slot_blob_partition, Some(&name))
+                                .await
+                                .map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+            }
+        }
         if !self.imported_mode() {
             return Ok(());
         }
-        let cur_epoch = self.data.epoch;
         let stale_static_keys: Vec<SlotKey> = self
             .scoped_store()?
             .keys()
@@ -563,42 +614,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 }
             }
         }
-        let local_epoch_erased =
-            self.data.kem_dk.is_empty() && self.data.vetkd_mp12_payload.is_none();
         if let Ok(blobs) = self.storage_ctx.scan(&self.slot_blob_partition).await {
-            let blob_set: BTreeSet<Vec<u8>> = blobs.iter().cloned().collect();
             for name in blobs {
-                if name.len() == 49 && matches!(name[0], DISPUTE_INPUT | DISPUTE_PROOF) {
-                    let mut key: [u8; 49] = name.as_slice().try_into().unwrap();
-                    key[0] = BINDING;
-                    let blob_epoch = u64::from_be_bytes(name[1..9].try_into().unwrap());
-                    let sid = u64::from_be_bytes(name[9..17].try_into().unwrap());
-                    let master: [u8; 32] = name[17..49].try_into().unwrap();
-                    let has_legacy_k0_binding = self
-                        .journal_index
-                        .derived
-                        .get(&(master, sid))
-                        .filter(|f| f.epoch == blob_epoch)
-                        .is_some_and(|f| {
-                            self.load_vetkd_derived_binding(f.primary_id, &f.binding_digest)
-                                .ok()
-                                .flatten()
-                                .is_some_and(|b| check_binding(f, &b).is_ok())
-                        });
-                    let has_binding = self.scoped_cache.bindings.contains_key(&SlotKey::new(key))
-                        || has_legacy_k0_binding;
-                    let mut proof_name = key;
-                    proof_name[0] = DISPUTE_PROOF;
-                    let superseded_input = name[0] == DISPUTE_INPUT
-                        && (blob_epoch < cur_epoch || local_epoch_erased)
-                        && blob_set.contains(proof_name.as_slice());
-                    if !has_binding || superseded_input {
-                        self.storage_ctx
-                            .remove(&self.slot_blob_partition, Some(&name))
-                            .await
-                            .map_err(|e| e.to_string())?;
-                    }
-                } else if let Some((epoch, chunk_id, master)) = parse_slot_chunk_blob_name(&name) {
+                if let Some((epoch, chunk_id, master)) = parse_slot_chunk_blob_name(&name) {
                     if !live_chunks.contains(&(epoch, chunk_id, master)) {
                         self.remove_slot_chunk_blob(epoch, chunk_id, &master).await;
                     }
@@ -2187,6 +2205,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         meta.put(vault_blob_meta_key(), enc);
         meta.remove(&U64::new(0, 6));
         meta.put(U64::new(0, 5), new_epoch.to_be_bytes().to_vec());
+        Self::stage_pending_dispute_unlinks_in_meta(&mut meta, &preserved_frames)?;
         match meta.sync().await {
             Ok(meta) => self.vault_meta = Some(meta),
             Err(e) => {
@@ -2237,7 +2256,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 .insert((new_epoch, item.master), (new_dk_hash, item.anchor));
         }
 
-        let _ = self.unlink_dispute_inputs(&preserved_frames).await;
+        let _ = self.flush_pending_dispute_unlinks().await;
         let mut old_meta_keys = Vec::new();
         if let Ok(store) = self.scoped_store() {
             for k in store.keys() {
@@ -2553,6 +2572,96 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         Ok(preserved)
     }
 
+    pub(super) fn stage_pending_dispute_unlinks_in_meta(
+        meta: &mut Metadata<E, U64, Vec<u8>>,
+        frames: &[ConsumedNonceFrame],
+    ) -> Result<(), String> {
+        if frames.is_empty() {
+            return Ok(());
+        }
+        let mut keys: BTreeSet<[u8; 49]> = match meta.get(&PENDING_DISPUTE_UNLINKS_KEY) {
+            Some(raw) => cbor2::from_slice::<Vec<ByteArray<49>>>(raw)
+                .map_err(|e| format!("invalid pending dispute unlinks metadata: {e}"))?
+                .into_iter()
+                .map(|k| *k)
+                .collect(),
+            None => BTreeSet::new(),
+        };
+        for f in frames {
+            let key: [u8; 49] = Self::dispute_key(DISPUTE_INPUT, f)
+                .as_ref()
+                .try_into()
+                .map_err(|_| "invalid dispute key length")?;
+            keys.insert(key);
+        }
+        let encoded = cbor2::to_canonical_vec(
+            &keys.into_iter().map(ByteArray::new).collect::<Vec<_>>(),
+        )
+        .map_err(|e| format!("encode pending dispute unlinks metadata failed: {e}"))?;
+        meta.put(PENDING_DISPUTE_UNLINKS_KEY, encoded);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_dispute_unlinks(&self) -> bool {
+        self.vault_meta
+            .as_ref()
+            .and_then(|m| m.get(&PENDING_DISPUTE_UNLINKS_KEY))
+            .is_some()
+    }
+
+    /// Durably drains `PENDING_DISPUTE_UNLINKS_KEY` (`P2-6`), unlinking each archived prior-epoch
+    /// `DISPUTE_INPUT` blob and clearing the `vault_meta` marker ONLY once every unlink succeeds.
+    pub(crate) async fn flush_pending_dispute_unlinks(&mut self) -> Result<(), String> {
+        self.check_not_poisoned()?;
+        let Some(raw) = self
+            .vault_meta
+            .as_ref()
+            .ok_or("missing vault")?
+            .get(&PENDING_DISPUTE_UNLINKS_KEY)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let keys: Vec<ByteArray<49>> = cbor2::from_slice(&raw)
+            .map_err(|e| format!("invalid pending dispute unlinks metadata: {e}"))?;
+        let mut first_err: Option<String> = None;
+        for key in keys {
+            match self
+                .storage_ctx
+                .remove(&self.slot_blob_partition, Some(key.as_ref()))
+                .await
+            {
+                Ok(())
+                | Err(commonware_runtime::Error::BlobMissing(_, _))
+                | Err(commonware_runtime::Error::PartitionMissing(_)) => {}
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        let mut meta = self.take_vault_meta()?;
+        self.poisoned = true;
+        meta.remove(&PENDING_DISPUTE_UNLINKS_KEY);
+        match meta.sync().await {
+            Ok(meta) => {
+                self.vault_meta = Some(meta);
+                self.poisoned = false;
+                Ok(())
+            }
+            Err(e) => {
+                self.poisoned = true;
+                Err(format!("sync cleared pending dispute unlinks failed: {e}"))
+            }
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn unlink_dispute_inputs(
         &self,
         frames: &[ConsumedNonceFrame],
@@ -4920,6 +5029,146 @@ mod tests {
                 .unwrap()
                 .verify_against_commitment(1, 1, &new_anchor, 2)
                 .unwrap();
+        });
+    }
+
+    #[test]
+    fn legacy_k0_rotated_epoch_persists_and_reconciles_dispute_unlinks_on_cold_restart() {
+        use fips203::traits::KeyGen as _;
+        use qtn_core::pq_vetkd::{
+            run_pq_vetkd_dkg_with_rho, try_replica_vetkd_share_to_vault_bytes,
+        };
+
+        let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(621);
+        let books = setup_pairwise_prf_network(3, &mut rng);
+        let (mpk, shares_e1) =
+            run_pq_vetkd_dkg_with_rho(1, 2, &[1, 2, 3], 2, &books, [0x61; 32], &mut rng).unwrap();
+        let (_, shares_e2) =
+            run_pq_vetkd_dkg_with_rho(2, 2, &[1, 2, 3], 2, &books, [0x62; 32], &mut rng).unwrap();
+        let k0 = mpk.master_key_id().unwrap();
+        let payload_e1 = try_replica_vetkd_share_to_vault_bytes(&shares_e1[&1]).unwrap();
+        let payload_e2 = try_replica_vetkd_share_to_vault_bytes(&shares_e2[&1]).unwrap();
+        let data = SignerVaultData::generate_fresh_vetkd(
+            1,
+            1,
+            payload_e1,
+            books[&1].peer_seeds.clone(),
+        );
+        let (ek2, dk2) = fips203::ml_kem_768::KG::keygen_from_seed([0x71; 32], [0x72; 32]);
+        let ek2_bytes = ek2.into_bytes();
+        let dk2_bytes = zeroize::Zeroizing::new(dk2.into_bytes());
+
+        deterministic::Runner::seeded(622).start(|ctx| async move {
+            let mut v = IsolatedSignerVault::create_with_rounds(
+                ctx.child("k0_rot_writer"),
+                "rotated_k0_dispute_cleanup",
+                data,
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            assert!(!v.imported_mode());
+
+            let mk_frame = |sid: u64, use_index: u32, slot_id: u32, tag: u8| ConsumedNonceFrame {
+                kind: NonceTombstoneKind::VetKdSession,
+                key_slot: ThresholdKeySlot::VetKd,
+                epoch: 1,
+                primary_id: sid,
+                sub_slot: use_index,
+                bitmap: slot_id,
+                key_id: k0,
+                request_digest: [tag; 32],
+                binding_digest: [tag.wrapping_add(1); 32],
+            };
+            let f_durable = mk_frame(11, 1, 0, 0x10);
+            let f_scan = mk_frame(12, 2, 1, 0x20);
+            for f in [f_durable, f_scan] {
+                v.record_authorized(f).await.unwrap();
+                let binding = VetKdDerivedBinding {
+                    decision: f.binding_digest.into(),
+                    epoch: 1,
+                    session_id: f.primary_id,
+                    slot_id: u64::from(f.bitmap),
+                    delta_z_digest: [0x33; 32].into(),
+                    transcript_digest: [0x44; 32].into(),
+                    output_digest: [0x55; 32].into(),
+                    retain_through: 500,
+                    path: None,
+                    public_tpk_verified: false,
+                };
+                v.record_frame_binding(&f, &binding).await.unwrap();
+                v.write_dispute_blob(DISPUTE_INPUT, &f, b"archived-dispute-input")
+                    .await
+                    .unwrap();
+                v.write_dispute_blob(DISPUTE_PROOF, &f, b"archived-dispute-proof")
+                    .await
+                    .unwrap();
+            }
+
+            // Rotate legacy `K_0` vault `epoch 1 -> 2` while retaining a new-epoch `K_0` payload
+            // (`imported_mode()` remains `false`!). Stage ONLY `f_durable` in `PENDING_DISPUTE_UNLINKS_KEY`
+            // and deliberately skip calling `flush_pending_dispute_unlinks` before cold restart to
+            // simulate a crash / `Job::Discard` right after epoch cutover; leave `f_scan` unstaged
+            // to also verify legacy `K_0` cold-start blob reconciliation!
+            v.install_rotation_with_dispute_unlinks(
+                2,
+                Vec::new(),
+                Vec::new(),
+                Some(ByteBuf::from(payload_e2.to_vec())),
+                [0x88; 32],
+                books[&1].peer_seeds.clone(),
+                ek2_bytes,
+                dk2_bytes,
+                None,
+                b"pass",
+                &[f_durable],
+            )
+            .await
+            .unwrap();
+            assert_eq!(v.data.epoch, 2);
+            assert!(!v.imported_mode());
+            assert!(
+                v.has_pending_dispute_unlinks(),
+                "P2-6: pending dispute unlink marker must be persisted atomically with epoch rotation"
+            );
+            assert!(v.read_dispute_blob(DISPUTE_INPUT, &f_durable).await.is_ok());
+            assert!(v.read_dispute_blob(DISPUTE_INPUT, &f_scan).await.is_ok());
+            drop(v);
+
+            // Cold restart of the legacy `K_0` epoch-2 vault MUST drain `PENDING_DISPUTE_UNLINKS_KEY`,
+            // unlink BOTH prior-epoch `DISPUTE_INPUT` blobs, clear the metadata marker, and strictly
+            // preserve both archived `DISPUTE_PROOF` blobs!
+            let v2 = IsolatedSignerVault::open_with_rounds(
+                ctx.child("k0_rot_reopen"),
+                "rotated_k0_dispute_cleanup",
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            assert_eq!(v2.data.epoch, 2);
+            assert!(!v2.imported_mode());
+            assert!(
+                !v2.has_pending_dispute_unlinks(),
+                "P2-6: cold restart must flush and clear persisted pending dispute unlinks"
+            );
+            assert!(
+                v2.read_dispute_blob(DISPUTE_INPUT, &f_durable).await.is_err(),
+                "P2-6: durable pending dispute input must be unlinked on cold restart"
+            );
+            assert!(
+                v2.read_dispute_blob(DISPUTE_INPUT, &f_scan).await.is_err(),
+                "P2-6: legacy K_0 rotated vault cold restart must reconcile prior-epoch DISPUTE_INPUT"
+            );
+            assert!(
+                v2.read_dispute_blob(DISPUTE_PROOF, &f_durable).await.is_ok(),
+                "P2-6: archived DISPUTE_PROOF must be preserved on cold restart"
+            );
+            assert!(
+                v2.read_dispute_blob(DISPUTE_PROOF, &f_scan).await.is_ok(),
+                "P2-6: archived DISPUTE_PROOF must be preserved on cold restart"
+            );
         });
     }
 }

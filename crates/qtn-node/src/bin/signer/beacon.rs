@@ -11,8 +11,9 @@ use super::*;
 use qtn_core::beacon_pke::{
     assemble_beacon_round_pks, beacon_batch_manifest_with_transcript,
     compute_beacon_dealer_transcript_root, reconstruct_beacon_round_secret,
-    verify_beacon_batch_record, BeaconBatchParams, BeaconPkBatchRecord,
-    BEACON_DEALER_CHUNK_ROUNDS, BEACON_DEALER_MASK_COUNT, BEACON_PKE_VEC_PACKED_BYTES,
+    verify_beacon_batch_record, verify_beacon_batch_signature_with_digest, BeaconBatchParams,
+    BeaconPkBatchRecord, BEACON_DEALER_CHUNK_ROUNDS, BEACON_DEALER_MASK_COUNT,
+    BEACON_PKE_VEC_PACKED_BYTES,
 };
 use qtn_core::system_ops::SystemOp;
 use serde_bytes::{ByteArray, ByteBuf};
@@ -202,7 +203,10 @@ fn load_pending_settle(
         .then_some(pending)
 }
 
-fn prune_pending_settles(dir: &Path, keep: Option<(u64, u64)>) {
+/// `P1-2`: Removes `beacon-pending-settle-{batch}-{round}.cbor` ONLY for rounds strictly older
+/// than `floor_round` (`r < floor_round`), i.e. rounds already finalized on L1. Never deletes
+/// current or future rounds based on exact `(batch_id, next_round)` equality or `next_round_seeds == 0`.
+fn prune_pending_settles_before(dir: &Path, floor_round: u64) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -217,32 +221,28 @@ fn prune_pending_settles(dir: &Path, keep: Option<(u64, u64)>) {
         else {
             continue;
         };
-        let Some((b_str, r_str)) = rest.split_once('-') else {
+        let Some((_, r_str)) = rest.split_once('-') else {
             continue;
         };
-        let (Ok(b), Ok(r)) = (b_str.parse::<u64>(), r_str.parse::<u64>()) else {
+        let Ok(r) = r_str.parse::<u64>() else {
             continue;
         };
-        if keep != Some((b, r)) {
+        if r < floor_round {
             let _ = std::fs::remove_file(entry.path());
         }
     }
 }
 
-/// `P1-2`: Prune `beacon-pending-settle-*` ONLY for rounds L1 has already settled or abandoned.
-/// Keeps `(active_batch_id, next_round)` whenever L1 still holds buffered seeds (`next_round_seeds > 0`),
-/// regardless of whether the active batch belongs to the current epoch or an outgoing epoch!
-fn prune_obsolete_pending_settles(
-    dir: &Path,
-    active: &Value,
-    next_round: u64,
-    next_round_seeds: u64,
-) {
-    let keep = active["batch_id"]
+/// `P1-2`: Prune `beacon-pending-settle-*` ONLY for rounds strictly `<= latest_round` (already
+/// finalized on L1). A lagging validator reporting an earlier `next_round` or `next_round_seeds == 0`
+/// has `latest_round < file_round`, so durable pending settlements for unfinalized rounds are kept.
+fn prune_obsolete_pending_settles(dir: &Path, status: &Value) {
+    let latest_round = status["latest_round"]
         .as_u64()
-        .filter(|_| next_round_seeds > 0)
-        .map(|id| (id, next_round));
-    prune_pending_settles(dir, keep);
+        .or_else(|| status["next_round"].as_u64().map(|n| n.saturating_sub(1)));
+    if let Some(latest_round) = latest_round {
+        prune_pending_settles_before(dir, latest_round.saturating_add(1));
+    }
 }
 
 /// Durable pre-signature checkpoint persisted BEFORE issuing the first `Job::BeaconSign` (`P1-3`),
@@ -293,11 +293,15 @@ fn pending_sign_eligible(
         && vetkd_epoch.is_none_or(|ep| pending.manifest.epoch == ep)
 }
 
-fn refusal(id: u32, reply: Reply) -> String {
+fn refusal_ref(id: u32, reply: &Reply) -> String {
     match reply {
         Reply::Refused { reason } => format!("worker {id} refused: {reason}"),
         _ => format!("worker {id} sent an unexpected reply"),
     }
+}
+
+fn refusal(id: u32, reply: Reply) -> String {
+    refusal_ref(id, &reply)
 }
 
 fn post_op(target: &str, path: &str, op: &SystemOp) -> Result<(), String> {
@@ -403,16 +407,19 @@ fn next_batch_start_round(
 
 /// `P2-7`: Collects `Job::BeaconAcceptFinish` confirmations across `members` via `exchange_each`,
 /// caching each confirmed worker's `(share_root, dealer_transcript_root)` and retrying ONLY still-
-/// unconfirmed workers up to 3 attempts so a transient post-write head check error never wastes
-/// an entire 64-round batch dealing.
+/// unconfirmed workers up to 3 attempts. If a worker disconnects after persisting `batch-{id}.vault`
+/// to disk, `reconnect` respawns/reconnects it and the retry carries `(params, active_batch_id)` so
+/// the worker recovers its verified receipt from disk and re-confirms against a fresh L1 head.
 fn collect_beacon_accept_finish(
     workers: &mut Workers,
-    members: &[u32],
-    batch_id: u64,
+    params: &BeaconBatchParams,
+    active_batch_id: Option<u64>,
     expected_transcript_root: [u8; 32],
+    reconnect: &mut dyn FnMut(&mut Workers, u32) -> bool,
 ) -> Result<BTreeMap<u32, ByteArray<32>>, String> {
+    let batch_id = params.batch_id;
     let mut roots = BTreeMap::new();
-    let mut pending_finish: Vec<u32> = members.to_vec();
+    let mut pending_finish: Vec<u32> = params.members.clone();
     for attempt in 0..3 {
         if attempt > 0 {
             #[cfg(test)]
@@ -422,7 +429,16 @@ fn collect_beacon_accept_finish(
         }
         let reqs: Vec<(u32, Job)> = pending_finish
             .iter()
-            .map(|&id| (id, Job::BeaconAcceptFinish { batch_id }))
+            .map(|&id| {
+                (
+                    id,
+                    Job::BeaconAcceptFinish {
+                        batch_id,
+                        finish_params: Some(params.clone()),
+                        active_batch_id,
+                    },
+                )
+            })
             .collect();
         let finished = exchange_each(workers, &reqs, Instant::now() + Duration::from_secs(60))?;
         let mut next_pending = Vec::new();
@@ -450,7 +466,7 @@ fn collect_beacon_accept_finish(
             }
         }
         for id in finished.failed {
-            if workers.contains_key(&id) {
+            if workers.contains_key(&id) || reconnect(workers, id) {
                 next_pending.push(id);
             } else {
                 return Err(format!(
@@ -458,6 +474,7 @@ fn collect_beacon_accept_finish(
                 ));
             }
         }
+        next_pending.sort_unstable();
         pending_finish = next_pending;
         if pending_finish.is_empty() {
             break;
@@ -531,9 +548,9 @@ impl Scheduler {
         let frozen = v["next_round_frozen"] == true;
         let vetkd_epoch = v["vetkd_epoch"].as_u64();
         let Some(batch_id) = outgoing_seeded_batch(active, next_round, seeds, vetkd_epoch) else {
-            // `P1-2`: Never wipe a still-live same-epoch `beacon-pending-settle-*` file on driver
-            // restart (`last_capacity == None`); prune ONLY rounds L1 has already finalized/cleared!
-            prune_obsolete_pending_settles(dir, active, next_round, seeds);
+            // `P1-2`: Prune ONLY rounds strictly `<= latest_round` finalized on L1, so a lagging
+            // validator or zero-seed snapshot can never wipe an unfinalized pending settlement!
+            prune_obsolete_pending_settles(dir, v);
             return false;
         };
         if !frozen {
@@ -574,6 +591,7 @@ impl Scheduler {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn poll_with_status(
         &mut self,
         workers: &mut Workers,
@@ -582,12 +600,14 @@ impl Scheduler {
         dir: &Path,
         chain: &str,
         v: &Value,
+        reconnect: &mut dyn FnMut(&mut Workers, u32) -> bool,
     ) {
-        if let Err(e) = self.step(workers, submit_target, submit_path, dir, chain, v) {
+        if let Err(e) = self.step(workers, submit_target, submit_path, dir, chain, v, reconnect) {
             eprintln!("[driver] beacon: {e}");
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn step(
         &mut self,
         workers: &mut Workers,
@@ -596,6 +616,7 @@ impl Scheduler {
         dir: &Path,
         chain: &str,
         v: &Value,
+        reconnect: &mut dyn FnMut(&mut Workers, u32) -> bool,
     ) -> Result<(), String> {
         let next_round = v["next_round"].as_u64().ok_or("malformed beacon status")?;
         let vetkd_epoch = v["vetkd_epoch"].as_u64();
@@ -632,7 +653,7 @@ impl Scheduler {
                 eprintln!("[driver] beacon round {next_round} settle attempt deferred: {err}");
             }
         } else {
-            prune_obsolete_pending_settles(dir, active, next_round, next_round_seeds);
+            prune_obsolete_pending_settles(dir, v);
         }
         let mut active_pending_sign = load_latest_pending_sign(dir);
         if let Some(ref staged) = active_pending_sign {
@@ -692,7 +713,9 @@ impl Scheduler {
                 .unwrap_or(0)
                 .max(self.record.as_ref().map_or(0, |r| r.manifest.batch_id))
                 .max(load_allocated_batch_floor(dir)?);
-            self.keygen(workers, dir, chain, v, next_round, active_id, floor)?;
+            self.keygen(
+                workers, dir, chain, v, next_round, active_id, floor, reconnect,
+            )?;
             self.register_after = None;
         }
         Ok(())
@@ -724,6 +747,7 @@ impl Scheduler {
         next_round: u64,
         active_id: Option<u64>,
         floor_batch_id: u64,
+        reconnect: &mut dyn FnMut(&mut Workers, u32) -> bool,
     ) -> Result<(), String> {
         let epoch = v["vetkd_epoch"]
             .as_u64()
@@ -860,9 +884,10 @@ impl Scheduler {
         }
         let roots = collect_beacon_accept_finish(
             workers,
-            &members,
-            params.batch_id,
+            &params,
+            active_id,
             expected_transcript_root,
+            reconnect,
         )?;
         let (pks, batch_pk_root, _) = assemble_beacon_round_pks(&params, &contributions)?;
         self.prune_verified_batch(dir, active_id);
@@ -907,22 +932,39 @@ impl Scheduler {
                 online.len()
             ));
         }
-        // `P1-1`: Fetch missing `auth_pk`s via fault-tolerant `exchange_each` so one flakey online
-        // member cannot block the remaining `>= threshold` healthy members from signing!
-        let missing_ids: Vec<(u32, Job)> = online
+        // `P1-1` / `P2-8`: Fetch missing `auth_pk`s only when fewer than `threshold` online
+        // members have cached keys, exiting early once `>= threshold` online keys are available so
+        // one slow or flakey worker never blocks signing.
+        let known_online = online
             .iter()
-            .copied()
-            .filter(|id| !self.auth_pks.contains_key(id))
-            .map(|id| (id, Job::BeaconIdentity))
-            .collect();
-        if !missing_ids.is_empty() {
-            let id_res = exchange_each(workers, &missing_ids, Instant::now() + Duration::from_secs(15))?;
-            for (id, reply) in id_res.replies {
-                if let Reply::BeaconIdentity { auth_pk, .. } = reply {
-                    self.auth_pks.insert(id, *auth_pk);
-                }
+            .filter(|id| self.auth_pks.contains_key(id))
+            .count();
+        if known_online < threshold {
+            let missing_ids: Vec<(u32, Job)> = online
+                .iter()
+                .copied()
+                .filter(|id| !self.auth_pks.contains_key(id))
+                .map(|id| (id, Job::BeaconIdentity))
+                .collect();
+            if !missing_ids.is_empty() {
+                let mut have = known_online;
+                let auth_pks = &mut self.auth_pks;
+                let _ = exchange_each_until(
+                    workers,
+                    &missing_ids,
+                    Instant::now() + Duration::from_secs(15),
+                    |id, reply| {
+                        if let Reply::BeaconIdentity { auth_pk, .. } = reply {
+                            if auth_pks.insert(id, **auth_pk).is_none() {
+                                have += 1;
+                            }
+                        }
+                        have >= threshold
+                    },
+                )?;
             }
         }
+        let signing_digest = pending.manifest.signing_digest(chain)?;
         let sign_reqs: Vec<(u32, Job)> = online
             .iter()
             .copied()
@@ -938,24 +980,111 @@ impl Scheduler {
                 )
             })
             .collect();
-        let signed = exchange_each(workers, &sign_reqs, Instant::now() + Duration::from_secs(60))?;
+        if sign_reqs.len() < threshold {
+            return Err(format!(
+                "only {}/{threshold} beacon batch {batch_id} members remain online for signing",
+                sign_reqs.len()
+            ));
+        }
+        // `P1-3` & `P2-8`: Verify each signature individually BEFORE admitting it into
+        // `committee_signatures`, and exit early the moment `threshold` valid signatures arrive so
+        // a slow straggler never stalls the driver loop and an unverifiable extra signature never
+        // poisons an already-valid threshold batch.
         let mut committee_signatures = BTreeMap::new();
-        for (id, reply) in signed.replies {
-            match reply {
-                Reply::BeaconSigned { batch_signature } => {
-                    committee_signatures.insert(id, batch_signature);
+        let mut unverified_missing_pk: BTreeMap<u32, ByteBuf> = BTreeMap::new();
+        {
+            let manifest = &pending.manifest;
+            let auth_pks = &self.auth_pks;
+            let _ = exchange_each_until(
+                workers,
+                &sign_reqs,
+                Instant::now() + Duration::from_secs(60),
+                |id, reply| {
+                    match reply {
+                        Reply::BeaconSigned { batch_signature } => {
+                            if !auth_pks.contains_key(&id) {
+                                unverified_missing_pk.insert(id, batch_signature.clone());
+                                return false;
+                            }
+                            match verify_beacon_batch_signature_with_digest(
+                                &signing_digest,
+                                manifest,
+                                id,
+                                batch_signature.as_slice(),
+                                auth_pks,
+                            ) {
+                                Ok(()) => {
+                                    committee_signatures.insert(id, batch_signature.clone());
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "[driver] beacon batch {batch_id} dropping invalid signature from worker {id}: {err}"
+                                    );
+                                }
+                            }
+                        }
+                        Reply::Refused { reason } => {
+                            eprintln!(
+                                "[driver] beacon batch {batch_id} sign refused by worker {id}: {reason}"
+                            );
+                        }
+                        other => {
+                            eprintln!(
+                                "[driver] beacon batch {batch_id}: {}",
+                                refusal_ref(id, other)
+                            );
+                        }
+                    }
+                    committee_signatures.len() >= threshold
+                },
+            )?;
+        }
+        // Fallback: if threshold was not yet reached and we received signatures from members whose
+        // `auth_pk` was not yet cached, fetch ONLY those members' identities and verify them now.
+        if committee_signatures.len() < threshold && !unverified_missing_pk.is_empty() {
+            let need_ids: Vec<(u32, Job)> = unverified_missing_pk
+                .keys()
+                .copied()
+                .filter(|id| workers.contains_key(id))
+                .map(|id| (id, Job::BeaconIdentity))
+                .collect();
+            if !need_ids.is_empty() {
+                let id_res = exchange_each(
+                    workers,
+                    &need_ids,
+                    Instant::now() + Duration::from_secs(15),
+                )?;
+                for (id, reply) in id_res.replies {
+                    if let Reply::BeaconIdentity { auth_pk, .. } = reply {
+                        self.auth_pks.insert(id, *auth_pk);
+                    }
                 }
-                Reply::Refused { reason } => {
-                    eprintln!("[driver] beacon batch {batch_id} sign refused by worker {id}: {reason}");
+            }
+            for (id, sig) in unverified_missing_pk {
+                if committee_signatures.len() >= threshold {
+                    break;
                 }
-                other => {
-                    eprintln!("[driver] beacon batch {batch_id}: {}", refusal(id, other));
+                match verify_beacon_batch_signature_with_digest(
+                    &signing_digest,
+                    &pending.manifest,
+                    id,
+                    sig.as_slice(),
+                    &self.auth_pks,
+                ) {
+                    Ok(()) => {
+                        committee_signatures.insert(id, sig);
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[driver] beacon batch {batch_id} dropping unverifiable signature from worker {id}: {err}"
+                        );
+                    }
                 }
             }
         }
         if committee_signatures.len() < threshold {
             return Err(format!(
-                "beacon batch {batch_id} collected only {}/{threshold} signatures",
+                "beacon batch {batch_id} collected only {}/{threshold} valid signatures",
                 committee_signatures.len()
             ));
         }
@@ -1104,7 +1233,7 @@ impl Scheduler {
         };
         let pending_raw = cbor2::to_canonical_vec(&pending).map_err(|e| e.to_string())?;
         save_driver_command(&pending_settle_path(dir, batch_id, round), &pending_raw)?;
-        prune_pending_settles(dir, Some((batch_id, round)));
+        prune_pending_settles_before(dir, round);
         match post_op(submit_target, submit_path, &op) {
             Ok(()) => Ok(SettleOutcome::Submitted),
             Err(err) => {
@@ -1519,6 +1648,7 @@ mod tests {
                 &dir,
                 "test-chain",
                 &status_p1,
+                &mut |_, _| false,
             )
             .unwrap();
         assert!(
@@ -1544,6 +1674,7 @@ mod tests {
                 &dir,
                 "test-chain",
                 &status_p1,
+                &mut |_, _| false,
             )
             .unwrap();
         assert!(
@@ -1597,6 +1728,7 @@ mod tests {
             &dir,
             "test-chain",
             &status_p2,
+            &mut |_, _| false,
         );
         assert!(
             !pending_sign_path(&dir, 6).exists(),
@@ -1800,12 +1932,20 @@ mod tests {
         //    transient refusal without re-querying already-confirmed workers 1 and 3!
         let finish_counts: Arc<Mutex<BTreeMap<u32, usize>>> = Arc::new(Mutex::new(BTreeMap::new()));
         let expected_tr = [0xCCu8; 32];
+        let finish_params = BeaconBatchParams {
+            epoch: 1,
+            batch_id: 9,
+            start_round: 1,
+            count: 4,
+            threshold: 2,
+            members: vec![1, 2, 3],
+        };
         let mut finish_workers: Workers = [1u32, 2, 3]
             .into_iter()
             .map(|id| {
                 let counts = Arc::clone(&finish_counts);
                 let w = DriverWorker::mock(move |job| match job {
-                    Job::BeaconAcceptFinish { batch_id: 9 } => {
+                    Job::BeaconAcceptFinish { batch_id: 9, .. } => {
                         let mut map = counts.lock().unwrap();
                         let n = map.entry(id).or_insert(0);
                         *n += 1;
@@ -1825,13 +1965,351 @@ mod tests {
                 (id, w)
             })
             .collect();
-        let collected_roots =
-            collect_beacon_accept_finish(&mut finish_workers, &[1, 2, 3], 9, expected_tr).unwrap();
+        let collected_roots = collect_beacon_accept_finish(
+            &mut finish_workers,
+            &finish_params,
+            Some(8),
+            expected_tr,
+            &mut |_, _| false,
+        )
+        .unwrap();
         assert_eq!(collected_roots.len(), 3);
         let counts = finish_counts.lock().unwrap();
         assert_eq!(counts[&1], 1);
         assert_eq!(counts[&2], 2);
         assert_eq!(counts[&3], 1);
+
+        // 7. `P1-2`: Lagging validator states (`next_round = 24` OR `next_round = 25` with
+        //    `next_round_seeds = 0`) MUST NOT wipe persisted round-25 settlement, and
+        //    `prune_pending_settles_before` must keep `>= round` while deleting `< round`.
+        let pending_24 = PendingSettleOp {
+            batch_id: 5,
+            round: 24,
+            frozen_root: ByteArray::new([0x43; 32]),
+            op_cbor: ByteBuf::from(vec![0xA1, 0x01, 0x01]),
+        };
+        let pending_25 = PendingSettleOp {
+            batch_id: 5,
+            round: 25,
+            frozen_root: ByteArray::new([0x44; 32]),
+            op_cbor: ByteBuf::from(vec![0xA1, 0x01, 0x02]),
+        };
+        let pending_26 = PendingSettleOp {
+            batch_id: 5,
+            round: 26,
+            frozen_root: ByteArray::new([0x45; 32]),
+            op_cbor: ByteBuf::from(vec![0xA1, 0x01, 0x03]),
+        };
+        for p in [&pending_24, &pending_25, &pending_26] {
+            save_driver_command(
+                &pending_settle_path(&dir, p.batch_id, p.round),
+                &cbor2::to_canonical_vec(p).unwrap(),
+            )
+            .unwrap();
+        }
+        let lagging_r24 = serde_json::json!({
+            "chain_id": "test-chain",
+            "strong_beacon_enabled": true,
+            "latest_round": 23,
+            "next_round": 24,
+            "next_round_frozen": false,
+            "next_round_seeds": 0,
+            "vetkd_epoch": 1,
+            "active_batch": { "batch_id": 5, "epoch": 1, "start_round": 1, "end_round": 30 }
+        });
+        assert!(!sched.poll_outgoing_before_rotation(
+            &mut workers2,
+            "127.0.0.1:1",
+            "/rpc/beacon/op",
+            &dir,
+            "test-chain",
+            &lagging_r24,
+        ));
+        assert!(
+            pending_settle_path(&dir, 5, 25).exists(),
+            "P1-2: lagging validator reporting round 24 MUST NOT delete persisted round 25"
+        );
+        let lagging_r25_no_seeds = serde_json::json!({
+            "chain_id": "test-chain",
+            "strong_beacon_enabled": true,
+            "latest_round": 24,
+            "next_round": 25,
+            "next_round_frozen": false,
+            "next_round_seeds": 0,
+            "vetkd_epoch": 1,
+            "active_batch": { "batch_id": 5, "epoch": 1, "start_round": 1, "end_round": 30 }
+        });
+        assert!(!sched.poll_outgoing_before_rotation(
+            &mut workers2,
+            "127.0.0.1:1",
+            "/rpc/beacon/op",
+            &dir,
+            "test-chain",
+            &lagging_r25_no_seeds,
+        ));
+        assert!(
+            !pending_settle_path(&dir, 5, 24).exists(),
+            "round 24 <= latest_round(24) should be pruned"
+        );
+        assert!(
+            pending_settle_path(&dir, 5, 25).exists(),
+            "P1-2: validator reporting round 25 with 0 seeds MUST NOT delete persisted round 25"
+        );
+        // Settling round 25 prunes strictly `< 25` and keeps both 25 and 26.
+        save_driver_command(
+            &pending_settle_path(&dir, 5, 24),
+            &cbor2::to_canonical_vec(&pending_24).unwrap(),
+        )
+        .unwrap();
+        prune_pending_settles_before(&dir, 25);
+        assert!(!pending_settle_path(&dir, 5, 24).exists());
+        assert!(pending_settle_path(&dir, 5, 25).exists());
+        assert!(pending_settle_path(&dir, 5, 26).exists());
+        // Once L1 finalizes round 25 (`latest_round = 25, next_round = 26`), round 25 IS pruned.
+        prune_obsolete_pending_settles(&dir, &status_settled);
+        assert!(!pending_settle_path(&dir, 5, 25).exists());
+        assert!(pending_settle_path(&dir, 5, 26).exists());
+
+        // 8. `P1-3`: In a 2-of-3 batch where workers 1 & 2 return valid signatures, an extra
+        //    unverifiable signature from worker 3 (whose `BeaconIdentity` failed so `auth_pks`
+        //    lacks 3, OR whose signature is corrupted) MUST NOT poison the valid threshold batch!
+        {
+            let p8 = mk_real_pending(8, 1, 20, 4);
+            let mut sched_p13 = Scheduler::default();
+            let mut w_p13: Workers = BTreeMap::from([
+                (
+                    1,
+                    make_mock_worker(1, seeds[&1], auth_pks_real[&1], Arc::clone(&seen_jobs)),
+                ),
+                (
+                    2,
+                    make_mock_worker(2, seeds[&2], auth_pks_real[&2], Arc::clone(&seen_jobs)),
+                ),
+                (
+                    3,
+                    DriverWorker::mock({
+                        let s3 = seeds[&3];
+                        move |job| match job {
+                            Job::BeaconIdentity => Ok(Reply::Refused {
+                                reason: "transient identity failure".into(),
+                            }),
+                            Job::BeaconSign {
+                                beacon_manifest, ..
+                            } => Ok(Reply::BeaconSigned {
+                                batch_signature: sign_beacon_batch_manifest(
+                                    "test-chain",
+                                    &beacon_manifest,
+                                    &s3,
+                                )
+                                .unwrap(),
+                            }),
+                            other => Err(format!(
+                                "unexpected job: {:?}",
+                                std::mem::discriminant(&other)
+                            )),
+                        }
+                    }),
+                ),
+            ]);
+            // Pre-populate ONLY workers 1 & 2's auth_pks? Test WITHOUT pre-populating too!
+            sched_p13
+                .finish_signing_pending(&mut w_p13, &dir, "test-chain", p8.clone())
+                .unwrap();
+            let rec8 = load_record(&dir, 8).expect("P1-3: batch 8 must succeed despite member 3 missing auth_pk");
+            assert_eq!(rec8.committee_signatures.len(), 2);
+            assert!(rec8.committee_signatures.contains_key(&1));
+            assert!(rec8.committee_signatures.contains_key(&2));
+            verify_beacon_batch_record("test-chain", &rec8, &auth_pks_real).unwrap();
+
+            // Also verify corrupted signature from member 3 with known auth_pk does not poison batch 9.
+            let p9 = mk_real_pending(9, 1, 20, 4);
+            let mut sched_bad_sig = Scheduler::default();
+            sched_bad_sig.auth_pks = auth_pks_real.clone();
+            let mut w_bad_sig: Workers = BTreeMap::from([
+                (
+                    1,
+                    make_mock_worker(1, seeds[&1], auth_pks_real[&1], Arc::clone(&seen_jobs)),
+                ),
+                (
+                    2,
+                    make_mock_worker(2, seeds[&2], auth_pks_real[&2], Arc::clone(&seen_jobs)),
+                ),
+                (
+                    3,
+                    DriverWorker::mock(|job| match job {
+                        Job::BeaconSign { .. } => Ok(Reply::BeaconSigned {
+                            batch_signature: ByteBuf::from(vec![0xFF; qtn_core::ring::SIG_BYTES]),
+                        }),
+                        other => Err(format!(
+                            "unexpected job: {:?}",
+                            std::mem::discriminant(&other)
+                        )),
+                    }),
+                ),
+            ]);
+            sched_bad_sig
+                .finish_signing_pending(&mut w_bad_sig, &dir, "test-chain", p9)
+                .unwrap();
+            let rec9 = load_record(&dir, 9).expect("P1-3: corrupted extra signature must be dropped");
+            assert_eq!(rec9.committee_signatures.len(), 2);
+            verify_beacon_batch_record("test-chain", &rec9, &auth_pks_real).unwrap();
+        }
+
+        // 9. `P2-7`: Worker 3 disconnects during `BeaconAcceptFinish` after persisting to disk;
+        //    reconnect callback respawns worker 3 and retries ONLY worker 3 with `finish_params`,
+        //    leaving already-confirmed workers 1 & 2 at exactly 1 request each!
+        {
+            let counts_dc: Arc<Mutex<BTreeMap<u32, usize>>> = Arc::new(Mutex::new(BTreeMap::new()));
+            let saw_params_on_reconnect = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut dc_workers: Workers = [1u32, 2, 3]
+                .into_iter()
+                .map(|id| {
+                    let counts = Arc::clone(&counts_dc);
+                    let w = DriverWorker::mock(move |job| match job {
+                        Job::BeaconAcceptFinish { batch_id: 9, .. } => {
+                            *counts.lock().unwrap().entry(id).or_insert(0) += 1;
+                            if id == 3 {
+                                // Simulate abrupt pipe disconnect right after writing disk.
+                                Err("worker 3 pipe dropped after disk persist".into())
+                            } else {
+                                Ok(Reply::BeaconAccepted {
+                                    share_root: ByteArray::new([id as u8; 32]),
+                                    dealer_transcript_root: ByteArray::new(expected_tr),
+                                })
+                            }
+                        }
+                        other => Err(format!(
+                            "unexpected job: {:?}",
+                            std::mem::discriminant(&other)
+                        )),
+                    });
+                    (id, w)
+                })
+                .collect();
+            let counts_rc = Arc::clone(&counts_dc);
+            let saw_rc = Arc::clone(&saw_params_on_reconnect);
+            let mut reconnect = |w: &mut Workers, id: u32| -> bool {
+                if id != 3 {
+                    return false;
+                }
+                let counts = Arc::clone(&counts_rc);
+                let saw = Arc::clone(&saw_rc);
+                w.insert(
+                    3,
+                    DriverWorker::mock(move |job| match job {
+                        Job::BeaconAcceptFinish {
+                            batch_id: 9,
+                            finish_params,
+                            ..
+                        } => {
+                            *counts.lock().unwrap().entry(3).or_insert(0) += 1;
+                            if finish_params.is_some() {
+                                saw.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            Ok(Reply::BeaconAccepted {
+                                share_root: ByteArray::new([3u8; 32]),
+                                dealer_transcript_root: ByteArray::new(expected_tr),
+                            })
+                        }
+                        other => Err(format!(
+                            "unexpected job on reconnected worker 3: {:?}",
+                            std::mem::discriminant(&other)
+                        )),
+                    }),
+                );
+                true
+            };
+            let roots_dc = collect_beacon_accept_finish(
+                &mut dc_workers,
+                &finish_params,
+                Some(8),
+                expected_tr,
+                &mut reconnect,
+            )
+            .unwrap();
+            assert_eq!(roots_dc.len(), 3);
+            assert!(
+                saw_params_on_reconnect.load(std::sync::atomic::Ordering::SeqCst),
+                "P2-7: reconnected worker 3 must receive finish_params to recover receipt from disk"
+            );
+            let map = counts_dc.lock().unwrap();
+            assert_eq!(map[&1], 1);
+            assert_eq!(map[&2], 1);
+            assert_eq!(map[&3], 2);
+        }
+
+        // 10. `P2-8`: When 2-of-3 valid signatures are already collected and member 3 stalls by
+        //     400 ms, `finish_signing_pending` MUST return early (< 200 ms) AND a subsequent job
+        //     on worker 3 must cleanly discard its late stale reply without desyncing or killing it!
+        {
+            let p10 = mk_real_pending(10, 1, 20, 4);
+            let mut sched_fast = Scheduler::default();
+            sched_fast.auth_pks = auth_pks_real.clone();
+            let pk3 = auth_pks_real[&3];
+            let s3 = seeds[&3];
+            let mut w_fast: Workers = BTreeMap::from([
+                (
+                    1,
+                    make_mock_worker(1, seeds[&1], auth_pks_real[&1], Arc::clone(&seen_jobs)),
+                ),
+                (
+                    2,
+                    make_mock_worker(2, seeds[&2], auth_pks_real[&2], Arc::clone(&seen_jobs)),
+                ),
+                (
+                    3,
+                    DriverWorker::mock(move |job| match job {
+                        Job::BeaconSign {
+                            beacon_manifest, ..
+                        } => {
+                            std::thread::sleep(Duration::from_millis(400));
+                            Ok(Reply::BeaconSigned {
+                                batch_signature: sign_beacon_batch_manifest(
+                                    "test-chain",
+                                    &beacon_manifest,
+                                    &s3,
+                                )
+                                .unwrap(),
+                            })
+                        }
+                        Job::BeaconIdentity => Ok(Reply::BeaconIdentity {
+                            auth_pk: ByteArray::new(pk3),
+                            kem_ek: ByteBuf::from(vec![3u8; 1184]),
+                        }),
+                        other => Err(format!(
+                            "unexpected job on slow worker 3: {:?}",
+                            std::mem::discriminant(&other)
+                        )),
+                    }),
+                ),
+            ]);
+            let t0 = Instant::now();
+            sched_fast
+                .finish_signing_pending(&mut w_fast, &dir, "test-chain", p10)
+                .unwrap();
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(250),
+                "P2-8: driver must return early once threshold valid signatures arrive, took {elapsed:?}"
+            );
+            assert!(
+                w_fast.contains_key(&3),
+                "P2-8: mildly slow worker 3 must remain connected with stale_replies tracking"
+            );
+            // Send a follow-up `Job::BeaconIdentity` to worker 3: the stale late `BeaconSigned`
+            // reply MUST be drained/discarded and the fresh `BeaconIdentity` returned cleanly!
+            let follow = exchange_each(
+                &mut w_fast,
+                &[(3, Job::BeaconIdentity)],
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap();
+            assert!(follow.failed.is_empty());
+            assert!(matches!(
+                follow.replies.as_slice(),
+                [(3, Reply::BeaconIdentity { auth_pk, .. })] if **auth_pk == pk3
+            ));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

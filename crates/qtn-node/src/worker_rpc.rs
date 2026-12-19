@@ -290,9 +290,18 @@ pub enum Job {
         dealer_signature: ByteBuf,
     },
     /// Finalizes a streamed `StrongBeacon` acceptance session and persists verified commitments.
+    /// Optional `finish_params` + `active_batch_id` allow a freshly reconnected worker that already
+    /// persisted `batch-{batch_id}.vault` to disk to recover its verified receipt and re-confirm
+    /// committee & batch eligibility against a fresh L1 head (`P2-7`).
     BeaconAcceptFinish {
         #[cbor(key = 45)]
         batch_id: u64,
+        #[cbor(key = 59)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finish_params: Option<qtn_core::beacon_pke::BeaconBatchParams>,
+        #[cbor(key = 47)]
+        #[serde(default)]
+        active_batch_id: Option<u64>,
     },
     /// Signs the batch manifest after verifying against persisted accepted dealer commitments.
     BeaconSign {
@@ -438,17 +447,13 @@ struct Session {
     vetkd_witness: Option<(u64, Id, VerifiedOrder)>,
     /// Completed `SampleG` `(delta_z_digest, final_transcript_digest)` bindings ready for `Job::Derive`.
     vetkd_ready_slots: BTreeMap<(u64, Id), ([u8; 32], [u8; 32])>,
-    /// Post-retirement/post-rotation dispute inputs whose `unlink_dispute_inputs` failed transiently
-    /// after the vault commit succeeded; retried on subsequent `Sweep`/`ReconcileRotation` (`P2-6`).
-    pending_dispute_unlinks: Vec<ConsumedNonceFrame>,
 }
 impl Session {
-    /// Clears all live cryptographic/protocol sessions while retaining queued post-retirement
-    /// file-cleanup retries (`P2-6`).
+    /// Clears all live cryptographic/protocol sessions. Post-rotation / post-retirement
+    /// `DISPUTE_INPUT` cleanup tasks live durably in `vault_meta` (`PENDING_DISPUTE_UNLINKS_KEY`,
+    /// `P2-6`), so clearing in-memory sessions can never lose pending file erasures.
     fn clear_active_sessions(&mut self) {
-        let queued = std::mem::take(&mut self.pending_dispute_unlinks);
         *self = Self::default();
-        self.pending_dispute_unlinks = queued;
     }
     fn cancel_vetkd(&mut self, key: (u64, Id)) {
         self.vetkd_sample_g.remove(&key);
@@ -1572,16 +1577,12 @@ impl WorkerNetwork {
         Self::beacon_batch_locks_outgoing_epoch(slot, vault_epoch, node_id, g, Some(&batch))
     }
 
-    async fn retire_superseded_with_queue<E: Context>(
+    async fn retire_superseded<E: Context>(
         &self,
         v: &mut IsolatedSignerVault<E>,
         pass: &[u8],
-        pending_unlinks: &mut Vec<ConsumedNonceFrame>,
     ) -> Result<ReconcileOutcome, String> {
-        if !pending_unlinks.is_empty() {
-            v.unlink_dispute_inputs(pending_unlinks).await?;
-            pending_unlinks.clear();
-        }
+        v.flush_pending_dispute_unlinks().await?;
         let Some(local) = v.data.offline.as_ref() else {
             return Ok(ReconcileOutcome::Unchanged);
         };
@@ -1636,11 +1637,9 @@ impl WorkerNetwork {
             Vec::new()
         };
         v.checkpoint(h, d, used, scope).await?;
-        v.erase_superseded(pass).await?;
-        if let Err(err) = v.unlink_dispute_inputs(&preserved).await {
-            pending_unlinks.extend(preserved);
-            return Err(err);
-        }
+        v.erase_superseded_with_dispute_unlinks(pass, &preserved)
+            .await?;
+        v.flush_pending_dispute_unlinks().await?;
         Ok(ReconcileOutcome::Updated)
     }
 
@@ -1650,26 +1649,10 @@ impl WorkerNetwork {
         v: &mut IsolatedSignerVault<E>,
         pass: &[u8],
     ) -> Result<ReconcileOutcome, String> {
-        let mut scratch = Vec::new();
-        self.reconcile_rotation_with_queue(v, pass, &mut scratch)
-            .await
-    }
-
-    async fn reconcile_rotation_with_queue<E: Context>(
-        &self,
-        v: &mut IsolatedSignerVault<E>,
-        pass: &[u8],
-        pending_unlinks: &mut Vec<ConsumedNonceFrame>,
-    ) -> Result<ReconcileOutcome, String> {
         let Some(rotation) = v.pending_rotation()? else {
-            return self
-                .retire_superseded_with_queue(v, pass, pending_unlinks)
-                .await;
+            return self.retire_superseded(v, pass).await;
         };
-        if !pending_unlinks.is_empty() {
-            v.unlink_dispute_inputs(pending_unlinks).await?;
-            pending_unlinks.clear();
-        }
+        v.flush_pending_dispute_unlinks().await?;
         let next = v.staged.as_ref().ok_or("no staged key")?;
         let node = next.node_id;
         let action = action_digest("ResolveEpoch", node, &rotation)?;
@@ -1756,11 +1739,9 @@ impl WorkerNetwork {
             } else {
                 Vec::new()
             };
-        v.resolve_rotation(activate, pass).await?;
-        if let Err(err) = v.unlink_dispute_inputs(&preserved).await {
-            pending_unlinks.extend(preserved);
-            return Err(err);
-        }
+        v.resolve_rotation_with_dispute_unlinks(activate, pass, &preserved)
+            .await?;
+        v.flush_pending_dispute_unlinks().await?;
         Ok(if activate {
             ReconcileOutcome::Updated
         } else {
@@ -1820,7 +1801,7 @@ impl WorkerNetwork {
             Vec::new()
         };
         let res = v
-            .install_rotation(
+            .install_rotation_with_dispute_unlinks(
                 epoch,
                 std::mem::take(&mut *shares),
                 vec![],
@@ -1831,6 +1812,7 @@ impl WorkerNetwork {
                 dk,
                 Some(verified),
                 passphrase,
+                &preserved,
             )
             .await;
         if let Some(mut buf) = vetkd_payload {
@@ -1838,7 +1820,7 @@ impl WorkerNetwork {
         }
         res?;
         if immediate_cutover {
-            v.unlink_dispute_inputs(&preserved).await?;
+            v.flush_pending_dispute_unlinks().await?;
         }
         Ok(())
     }
@@ -2218,7 +2200,7 @@ impl WorkerNetwork {
                     .await
             }
             Job::Discard => {
-                *live = Session::default();
+                live.clear_active_sessions();
                 return Ok(Reply::Discarded);
             }
             _ => {}
@@ -2226,6 +2208,7 @@ impl WorkerNetwork {
         let (call_id, decision, stage) = match &job {
             Job::Status | Job::Sweep => {
                 if matches!(job, Job::Sweep) {
+                    v.flush_pending_dispute_unlinks().await?;
                     let previous = v.verified_checkpoint()?.map(|c| c.3);
                     // A spare holder may never have signed an order. Its
                     // pinned issuer (or first imported master) identifies the initial sweep challenge.
@@ -2867,19 +2850,19 @@ impl WorkerNetwork {
                     }
                 }
             }
-            Job::BeaconAcceptFinish { batch_id } => {
+            Job::BeaconAcceptFinish {
+                batch_id,
+                finish_params,
+                active_batch_id,
+            } => {
                 let dir = self.beacon_member(v)?;
-                let current = live
-                    .staged_beacon_accept
-                    .take()
-                    .ok_or_else(|| "no active BeaconAcceptBegin stream".to_string())?;
-                let finished = match current {
-                    StagedBeaconAcceptState::Collecting(staged_accept) => {
+                let finished = match live.staged_beacon_accept.take() {
+                    Some(StagedBeaconAcceptState::Collecting(staged_accept)) => {
                         if staged_accept.batch_id() != batch_id {
                             return Err("mismatched BeaconAcceptFinish batch_id".into());
                         }
                         let params = staged_accept.params().clone();
-                        let active_batch_id = staged_accept.active_batch_id();
+                        let staged_active_batch_id = staged_accept.active_batch_id();
                         let verified_auth_pks = staged_accept.verified_auth_pks().clone();
                         // `P2-5`: Persist round shares + header + single `sync_dir` OUTSIDE the
                         // 8-second head window; keep `Finished` in `live` so any transient failure
@@ -2888,32 +2871,61 @@ impl WorkerNetwork {
                             staged_accept.finish(&chain_id, &v.data, dir)?;
                         StagedBeaconAcceptState::Finished {
                             params,
-                            active_batch_id,
+                            active_batch_id: staged_active_batch_id,
                             verified_auth_pks,
                             share_root,
                             dealer_transcript_root,
                             confirmed: false,
                         }
                     }
-                    StagedBeaconAcceptState::Finished {
+                    Some(StagedBeaconAcceptState::Finished {
                         params,
-                        active_batch_id,
+                        active_batch_id: staged_active_batch_id,
                         verified_auth_pks,
                         share_root,
                         dealer_transcript_root,
                         confirmed,
-                    } => {
+                    }) => {
                         if params.batch_id != batch_id {
                             return Err("mismatched BeaconAcceptFinish batch_id".into());
                         }
                         StagedBeaconAcceptState::Finished {
                             params,
-                            active_batch_id,
+                            active_batch_id: staged_active_batch_id,
                             verified_auth_pks,
                             share_root,
                             dealer_transcript_root,
                             confirmed,
                         }
+                    }
+                    None => {
+                        // `P2-7`: Reconnected worker recovering a batch already persisted to disk
+                        // before its pipe dropped — validate persisted header + round shares and
+                        // re-confirm committee & batch eligibility against a fresh finalized head.
+                        let params = finish_params
+                            .ok_or_else(|| "no active BeaconAcceptBegin stream".to_string())?;
+                        if params.batch_id != batch_id {
+                            return Err("mismatched BeaconAcceptFinish batch_id".into());
+                        }
+                        let (share_root, dealer_transcript_root) =
+                            crate::signer_beacon::recover_persisted_accept(
+                                &chain_id, &v.data, dir, &params,
+                            )?;
+                        let (head, _, fresh_auth_pks) = self
+                            .confirm_beacon_committee_and_batch(v, &params, active_batch_id, true)?;
+                        head.still_fresh()?;
+                        live.staged_beacon_accept = Some(StagedBeaconAcceptState::Finished {
+                            params,
+                            active_batch_id,
+                            verified_auth_pks: fresh_auth_pks,
+                            share_root,
+                            dealer_transcript_root,
+                            confirmed: true,
+                        });
+                        return Ok(Reply::BeaconAccepted {
+                            share_root: ByteArray::new(share_root),
+                            dealer_transcript_root: ByteArray::new(dealer_transcript_root),
+                        });
                     }
                 };
                 let StagedBeaconAcceptState::Finished {
@@ -3198,7 +3210,7 @@ impl WorkerNetwork {
                     v.data.offline = None;
                 }
                 if result.is_ok() && *rotation == [0; 32] {
-                    *live = Session::default();
+                    live.clear_active_sessions();
                 }
                 result?;
                 *staged = Session::default();
@@ -3208,16 +3220,14 @@ impl WorkerNetwork {
                 self.reconcile_pool(v, pass).await?;
                 let reply = self.run(v, live, Job::Sweep).await?;
                 // `P1-6` & `P2-6`: Clear active sessions whenever `erase_superseded` ACTUALLY
-                // committed (even if post-commit `unlink_dispute_inputs` returned an error — those
-                // failed unlinks stay queued in `live.pending_dispute_unlinks` for automatic retry).
+                // committed (even if post-commit `flush_pending_dispute_unlinks` returned an error —
+                // the pending unlinks remain durably persisted in `vault_meta` for automatic retry).
                 let before_custody = (
                     v.data.epoch,
                     v.data.offline.is_some(),
                     v.data.vetkd_mp12_payload.is_some(),
                 );
-                let res = self
-                    .retire_superseded_with_queue(v, pass, &mut live.pending_dispute_unlinks)
-                    .await;
+                let res = self.retire_superseded(v, pass).await;
                 let after_custody = (
                     v.data.epoch,
                     v.data.offline.is_some(),
@@ -3233,17 +3243,15 @@ impl WorkerNetwork {
             }
             Job::ReconcileRotation => {
                 // `P1-5`, `P2-1`, & `P2-6`: Snapshot live custody BEFORE reconciliation so even if
-                // post-commit `unlink_dispute_inputs` fails, `live.clear_active_sessions()` still
-                // invalidates stale `SampleG`/pool sessions immediately while preserving the cleanup
-                // retry queue; refuse explicit reconciliation when deferred for an outgoing beacon round.
+                // post-commit `flush_pending_dispute_unlinks` fails, `live.clear_active_sessions()`
+                // still invalidates stale `SampleG`/pool sessions immediately while pending unlinks
+                // remain durably persisted in `vault_meta`.
                 let before_custody = (
                     v.data.epoch,
                     v.data.offline.is_some(),
                     v.data.vetkd_mp12_payload.is_some(),
                 );
-                let res = self
-                    .reconcile_rotation_with_queue(v, pass, &mut live.pending_dispute_unlinks)
-                    .await;
+                let res = self.reconcile_rotation(v, pass).await;
                 let after_custody = (
                     v.data.epoch,
                     v.data.offline.is_some(),
@@ -4168,24 +4176,11 @@ mod tests {
         );
 
         // `P2-6`: `Session::clear_active_sessions` clears active protocol sessions (e.g. ready
-        // slots, staged beacon acceptance) while preserving queued post-retirement cleanup frames.
+        // slots, staged beacon acceptance); post-rotation dispute unlinks live durably in `vault_meta`.
         let mut sess = Session::default();
         sess.vetkd_ready_slots
             .insert((7, Id::new([0x11; 32])), ([0x22; 32], [0x33; 32]));
-        let frame = ConsumedNonceFrame {
-            kind: crate::signer_vault::NonceTombstoneKind::VetKdSession,
-            key_slot: Slot::VetKd,
-            epoch: 1,
-            primary_id: 9,
-            sub_slot: 1,
-            bitmap: 0,
-            key_id: [0x44; 32],
-            request_digest: [0x55; 32],
-            binding_digest: [0x66; 32],
-        };
-        sess.pending_dispute_unlinks.push(frame);
         sess.clear_active_sessions();
         assert!(sess.vetkd_ready_slots.is_empty());
-        assert_eq!(sess.pending_dispute_unlinks, vec![frame]);
     }
 }

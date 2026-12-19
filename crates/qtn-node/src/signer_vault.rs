@@ -1934,7 +1934,16 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn erase_superseded(&mut self, pass: &[u8]) -> Result<(), String> {
+        self.erase_superseded_with_dispute_unlinks(pass, &[]).await
+    }
+
+    pub(crate) async fn erase_superseded_with_dispute_unlinks(
+        &mut self,
+        pass: &[u8],
+        pending_dispute_unlinks: &[ConsumedNonceFrame],
+    ) -> Result<(), String> {
         if self.staged.is_some() || self.using_staged {
             return Err("resolve staged epoch first".into());
         }
@@ -1959,6 +1968,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.poisoned = true;
         meta.remove(&U64::new(0, 6));
         meta.put(vault_blob_meta_key(), sealed);
+        Self::stage_pending_dispute_unlinks_in_meta(&mut meta, pending_dispute_unlinks)?;
         self.vault_meta = Some(meta.sync().await.map_err(|e| format!("retire sync: {e}"))?);
         self.cached_vetkd_share = None;
         self.scoped_cache.clear_epoch_caches();
@@ -1984,10 +1994,21 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     }
     /// Consume all abandoned assignments before deleting the losing bank.
     /// Keep both epochs' unexpired, individually encrypted complaint records.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn resolve_rotation(
         &mut self,
         active: bool,
         pass: &[u8],
+    ) -> Result<(), String> {
+        self.resolve_rotation_with_dispute_unlinks(active, pass, &[])
+            .await
+    }
+
+    pub(crate) async fn resolve_rotation_with_dispute_unlinks(
+        &mut self,
+        active: bool,
+        pass: &[u8],
+        pending_dispute_unlinks: &[ConsumedNonceFrame],
     ) -> Result<(), String> {
         self.pending_rotation()?.ok_or("no rotation pending")?;
         if self.using_staged {
@@ -2017,6 +2038,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         if active {
             meta.remove(&U64::new(0, 6));
             meta.put(vault_blob_meta_key(), raw);
+            Self::stage_pending_dispute_unlinks_in_meta(&mut meta, pending_dispute_unlinks)?;
         }
         meta.remove(&U64::new(0, 3));
         meta.remove(&U64::new(0, 4));
@@ -2076,6 +2098,37 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         new_kem_dk: Zeroizing<[u8; ml_kem_768::DK_LEN]>,
         rotation: Option<crate::authorization::VerifiedRotation>,
         passphrase: &[u8],
+    ) -> Result<(), String> {
+        self.install_rotation_with_dispute_unlinks(
+            new_epoch,
+            new_share_coeffs,
+            new_blind_coeffs,
+            new_vetkd_payload,
+            new_share_salt,
+            new_pairwise_seeds,
+            new_kem_ek,
+            new_kem_dk,
+            rotation,
+            passphrase,
+            &[],
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn install_rotation_with_dispute_unlinks(
+        &mut self,
+        new_epoch: u64,
+        new_share_coeffs: Vec<u64>,
+        new_blind_coeffs: Vec<u64>,
+        new_vetkd_payload: Option<ByteBuf>,
+        new_share_salt: [u8; 32],
+        new_pairwise_seeds: BTreeMap<NodeId, [u8; 32]>,
+        new_kem_ek: [u8; ml_kem_768::EK_LEN],
+        new_kem_dk: Zeroizing<[u8; ml_kem_768::DK_LEN]>,
+        rotation: Option<crate::authorization::VerifiedRotation>,
+        passphrase: &[u8],
+        pending_dispute_unlinks: &[ConsumedNonceFrame],
     ) -> Result<(), String> {
         if self.has_scoped_masters()? {
             return Err("batch handover required for imported vetKD masters".into());
@@ -2149,6 +2202,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
         if pending.is_none() {
             meta.remove(&U64::new(0, 6));
+            Self::stage_pending_dispute_unlinks_in_meta(&mut meta, pending_dispute_unlinks)?;
         }
         meta.put(U64::new(0, 5), new_epoch.to_be_bytes().to_vec());
         match meta.sync().await {
