@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
 /// Adds finalized beacon freezes, registered master funding and pair roots, and scoped pulse retry state.
-pub const STORAGE_SCHEMA_VERSION: u32 = 26;
+pub const STORAGE_SCHEMA_VERSION: u32 = 27;
 
 /// `<data_dir>/devnet_keys.cbor` (encoded via `stable_codec::DevnetKeystoreRepr`).
 #[derive(Clone, Debug, PartialEq, Eq)]

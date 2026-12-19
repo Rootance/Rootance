@@ -4,6 +4,8 @@
 
 This guide explains how QuantumTrust Network provides **BFT-trusted physical wall-clock time**, a **two-layer post-quantum public randomness beacon** (`FastBeacon` + round-finalized `StrongBeacon`), **post-quantum UTC time-lock encryption (`tlock`)**, and a **post-quantum Trusted Timestamp Authority (`PQ TSA`)** — all without trusting any single server, NTP operator, or classical elliptic-curve assumption. It is written for application developers, security engineers, and general technical readers.
 
+Every member signs its acceptance under `QTN-BEACON-ACCEPT-SIG-V1`. The digest binds the chain-scoped parameters, node ID, batch public-key root, dealer transcript and member share root. Workers verify all receipts and persist the first manifest digest before signing. The chain requires full committee coverage and rejects switches that open a gap in the current epoch or overlap an outstanding legacy derivation.
+
 ---
 
 ## 1. Why Trust Infrastructure Needs Unforgeable Time & Quantum-Safe Randomness

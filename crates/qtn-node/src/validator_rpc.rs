@@ -2866,7 +2866,7 @@ mod tests {
             )
             .unwrap(),
             epoch_slots_used: BTreeMap::new(),
-            pool_slots: Some(2),
+            epoch_pool_capacity: [(1, 2)].into(),
             pair_commitments: BTreeMap::from([(
                 (1, 2),
                 ByteArray::new(

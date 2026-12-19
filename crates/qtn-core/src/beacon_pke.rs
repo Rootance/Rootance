@@ -2343,11 +2343,16 @@ pub fn run_beacon_batch_keygen<R: rand::Rng>(
     let mut dealt: BTreeMap<NodeId, Vec<zeroize::Zeroizing<Vec<u8>>>> = BTreeMap::new();
     for &dealer in &params.members {
         let dealing = beacon_deal_batch_inner(chain_id, &params, rng, false)?;
-        contributions.insert(dealer, dealing.pk_contributions);
+        contributions.insert(dealer, (dealing.pk_contributions, dealing.dealer_proof));
         for (id, share) in dealing.shares {
             dealt.entry(id).or_default().push(share);
         }
     }
+    let transcript = compute_beacon_dealer_transcript_root(chain_id, &params, &contributions)?;
+    let contributions = contributions
+        .into_iter()
+        .map(|(id, (pks, _))| (id, pks))
+        .collect();
     let (pks, batch_pk_root, proofs) = assemble_beacon_round_pks(&params, &contributions)?;
     let mut vaults = BTreeMap::new();
     for &id in &params.members {
@@ -2358,7 +2363,8 @@ pub fn run_beacon_batch_keygen<R: rand::Rng>(
         .iter()
         .map(|(&id, v)| (id, ByteArray::new(v.share_root())))
         .collect();
-    let manifest = beacon_batch_manifest(&params, batch_pk_root, roots)?;
+    let manifest =
+        beacon_batch_manifest_with_transcript(&params, batch_pk_root, roots, Some(transcript))?;
     let pk_map = pks
         .into_iter()
         .zip(proofs)
@@ -2436,7 +2442,6 @@ pub fn verify_beacon_batch_record(
     record: &BeaconPkBatchRecord,
     member_auth_pks: &BTreeMap<NodeId, [u8; crate::ring::PK_BYTES]>,
 ) -> Result<(), String> {
-    verify_beacon_batch_round_pks(record)?;
     let digest = record.manifest.signing_digest(chain_id)?;
     if record.committee_signatures.len() < record.manifest.threshold as usize {
         return Err("BEACON_BATCH_INSUFFICIENT_SIGNATURES".into());
@@ -2455,7 +2460,7 @@ pub fn verify_beacon_batch_record(
     if valid < record.manifest.threshold as usize {
         return Err("BEACON_BATCH_INSUFFICIENT_VALID_SIGNATURES".into());
     }
-    Ok(())
+    verify_beacon_batch_round_pks(record)
 }
 
 /// Verifies a single L2 member's 1-round [`BeaconRevealShare`] (`0` STARK, two hashes).

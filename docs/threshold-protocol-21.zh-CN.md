@@ -265,6 +265,8 @@ HTTP 状态端继续报告 `signing_ready: false`。仍需用完整分布式库�
 
 `GLOBAL` 中只新增可选的激活配置及在途、维护计数。独立的 `VK` 额度投影可按 K 验证，恢复时须与全局状态和订单队列相符。有界链上多主密钥目录管理（最多 16 把共享创世 `rho_a` 的在役主密钥）已在 `NS_VETKD_KEY`（`id = [0]` `VetKdDirectorySummary`、`id = [1, K]` `MasterBudget`、`id = [2, K]` `VetKdMasterRecord`）中实现，提供委员会门限签名的 `SystemOp::RegisterVetKdMaster`、`SystemOp::TransitionVetKdMasterStatus`（`Active -> ExtractOnly { sunset_height } -> Retired { retired_height }`）与跨届原子批量交接 `SystemOp::CompleteVetKdBatchHandover`（对应签名端 `rotate_scoped_masters_batch`，在轮换 `kem_dk` 时完整保留 `retention_key` 封装的旧届 `BINDING` 争议凭证）。长周期 UTC 主密钥（`Purpose::UtcLong`，最长 30 年分层脉冲 + 共享重试预留池）按 `"TL2|"` 隔离归档于 `NS_BEACON`，而周期性 `StrongBeacon` 轮次可切至批量一次性门限 RLWE-PKE（`SystemOp::RegisterBeaconPkBatch` / `SubmitEphemeralBeaconSeed` / 1 轮 `SettleEphemeralBeaconRound`），消耗 `0` 次 MP12 陷门主密钥额度。默认仍完整兼容旧版 K₀；全多机自动跨届批量仪式与独立第三方密码学审计仍为主网上线前置门禁。离线研究与基线数据见[验收范围](research/pq-vetkd/README.md)。
 
+交接摘要使用 `QTN-VETKD-BATCH-HANDOVER-V3|`，签名同时覆盖锚点、配对根及各主密钥的新纪元容量。若在途订单释放预留后可满足本次申请，提议过滤会暂缓交易。
+
 ## 已注册主钥的提取订单
 
 显式签名请求将 K 绑定到订单。预留、授权、过期、交付和重放均使用该钥的认证预算和届内槽号。签名节点从同一终局根核验主钥记录与订单，并核对自己的份额锚点和按 K 分域的成对承诺。符合网格的公共 UTC 脉冲消耗计划额度，长期主钥的重试消耗共享重试池。驱动器按订单报告物理槽余量，终身授权序号跨届延续。旧目录记录可用于离线加密，持有人处理在线提取前须取得该钥的经认证成对承诺。多机创世策略须显式启用预留。

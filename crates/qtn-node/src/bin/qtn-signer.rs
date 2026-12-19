@@ -1111,7 +1111,7 @@ fn exchange(workers: &mut Workers, ids: &[u32], job: &Job) -> Result<Vec<(u32, R
                     ..
                 } => 12,
                 Job::Signing { .. } | Job::Prepare { .. } => 35,
-                Job::BeaconDeal { .. } | Job::BeaconAccept { .. } => 90,
+                Job::BeaconDeal { .. } => 90,
                 _ => 30,
             });
         let frames = group.iter().map(|&id| (id, Arc::clone(&frame))).collect();

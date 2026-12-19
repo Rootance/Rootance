@@ -550,7 +550,7 @@ impl WorkerNetwork {
             .registered_mpk
             .take()
             .ok_or("missing registered master MPK")?;
-        let (mut actor, generated) = pending
+        let (mut actor, mut generated) = pending
             .generation
             .take()
             .ok_or("missing refill task")?
@@ -564,7 +564,18 @@ impl WorkerNetwork {
         if v.data.epoch != epoch || !v.imported_mode() || v.pending_rotation()?.is_some() {
             return Err("master pool epoch changed".into());
         }
-        let (local, saved_output) = if let Some(ref rep) = generated {
+        let (local, saved_output) = if let Some(ref mut rep) = generated {
+            // A concurrent Sweep may have retired historical slots while MPC ran.
+            let retain_slot = |id: &u64| {
+                (*id >= pending.start && *id < new_capacity)
+                    || v.has_scoped_slot(epoch, *id, &target_id)
+            };
+            rep.public_anchor
+                .perturb_commitments
+                .retain(|id, _| retain_slot(id));
+            rep.public_anchor
+                .pool_v_off_packed
+                .retain(|id, _| retain_slot(id));
             let existing = v.load_cached_vetkd_share(epoch, &master)?;
             if existing.public_anchor.anchor_commitment(epoch, node)? != current {
                 return Err("master active anchor changed during refill".into());

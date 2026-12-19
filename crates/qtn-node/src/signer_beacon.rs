@@ -65,6 +65,79 @@ fn params_digest(chain_id: &str, params: &BeaconBatchParams) -> Result<[u8; 32],
     Ok(h.finalize().into())
 }
 
+const RECEIPT_CONTEXT: &[u8] = b"QTN-BEACON-ACCEPT-SIG-V1";
+
+fn acceptance_digest(
+    chain_id: &str,
+    params: &BeaconBatchParams,
+    node: NodeId,
+    roots: BeaconReceiptRoots,
+) -> Result<[u8; 32], String> {
+    let mut h = Sha3_256::new();
+    h.update(b"QTN-BEACON-ACCEPT-V1|");
+    h.update(params_digest(chain_id, params)?);
+    h.update(node.to_be_bytes());
+    h.update(roots.batch_pk);
+    h.update(roots.transcript);
+    h.update(roots.share);
+    Ok(h.finalize().into())
+}
+
+pub(crate) fn sign_acceptance(
+    chain_id: &str,
+    params: &BeaconBatchParams,
+    data: &SignerVaultData,
+    roots: BeaconReceiptRoots,
+) -> Result<ByteBuf, String> {
+    use fips204::traits::Signer as _;
+    let digest = acceptance_digest(chain_id, params, data.node_id, roots)?;
+    let (_, key) = ml_dsa_65::KG::keygen_from_seed(&data.auth_sk_seed);
+    let signature = key
+        .try_sign(&digest, RECEIPT_CONTEXT)
+        .map_err(|e| e.to_string())?;
+    Ok(signature.to_vec().into())
+}
+
+pub fn verify_acceptance_receipts(
+    chain_id: &str,
+    params: &BeaconBatchParams,
+    manifest: &BeaconPkBatchManifest,
+    receipts: &BTreeMap<NodeId, ByteBuf>,
+    auth_pks: &BTreeMap<NodeId, [u8; qtn_core::ring::PK_BYTES]>,
+) -> Result<(), String> {
+    use fips204::traits::Verifier as _;
+    if !receipts.keys().eq(params.members.iter())
+        || !manifest.member_share_roots.keys().eq(receipts.keys())
+    {
+        return Err("incomplete beacon acceptance receipts".into());
+    }
+    let transcript = *manifest
+        .dealer_transcript_root
+        .ok_or("missing beacon transcript")?;
+    for (&id, signature) in receipts {
+        let roots = BeaconReceiptRoots {
+            share: *manifest.member_share_roots[&id],
+            transcript,
+            batch_pk: *manifest.batch_pk_root,
+        };
+        let digest = acceptance_digest(chain_id, params, id, roots)?;
+        let pk = ml_dsa_65::PublicKey::try_from_bytes(
+            *auth_pks.get(&id).ok_or("missing beacon member key")?,
+        )
+        .map_err(|_| "invalid beacon member key")?;
+        let sig = signature
+            .as_slice()
+            .try_into()
+            .map_err(|_| "invalid receipt length")?;
+        if !pk.verify(&digest, &sig, RECEIPT_CONTEXT) {
+            return Err(format!(
+                "invalid beacon acceptance receipt from member {id}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn share_aad(digest: &[u8; 32], dealer: NodeId, recipient: NodeId) -> Vec<u8> {
     let mut aad = b"QTN-BEACON-SEALED-SHARE-V1|".to_vec();
     aad.extend_from_slice(digest);
@@ -700,6 +773,9 @@ struct ShardedBatchHeaderRepr {
     #[cbor(key = 12)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     first_live_round: Option<u64>,
+    #[cbor(key = 13)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signed_manifest_digest: Option<ByteArray<32>>,
 }
 
 impl ShardedBatchHeaderRepr {
@@ -898,6 +974,7 @@ fn persist_batch(
     let new_share_root = vault.share_root();
     let new_round_tag = round_share_tag(&new_share_root);
     let mut preserve_signed = false;
+    let mut signed_manifest_digest = None;
     let mut repair_root_only = false;
     let first_available = vault.remaining_rounds().next().unwrap_or(vault.end_round);
     let mut first_live_round =
@@ -949,6 +1026,9 @@ fn persist_batch(
                         ));
                     }
                     preserve_signed = existing.signed && same_transcript;
+                    if preserve_signed {
+                        signed_manifest_digest = existing.signed_manifest_digest;
+                    }
                     if same_transcript {
                         first_live_round = first_live_round.max(existing.first_live_round);
                     }
@@ -1027,6 +1107,7 @@ fn persist_batch(
         verified_transcript_root: verified_meta.map(|(_, tr_root, _)| ByteArray::new(tr_root)),
         verified_params_digest: verified_meta.map(|(_, _, p_dig)| ByteArray::new(p_dig)),
         signed: preserve_signed,
+        signed_manifest_digest,
         round_tag: Some(ByteArray::new(new_round_tag)),
         first_live_round,
     };
@@ -1490,13 +1571,15 @@ pub fn accept_verified(
 /// dealer_transcript_root, share_root)` from `accept_verified` / `StagedBeaconAccept` (`P1-4`),
 /// and marks `batch-{batch_id}.vault` as `signed = true` so no late conflicting `BeaconAcceptFinish`
 /// can overwrite the signed batch (`P1-7`).
-pub fn sign(
+pub(crate) fn sign(
     chain_id: &str,
     data: &SignerVaultData,
     dir: &Path,
     params: &BeaconBatchParams,
     contributions: &BTreeMap<NodeId, Vec<ByteBuf>>,
     manifest: &BeaconPkBatchManifest,
+    receipts: &BTreeMap<NodeId, ByteBuf>,
+    auth_pks: &BTreeMap<NodeId, [u8; qtn_core::ring::PK_BYTES]>,
 ) -> Result<ByteBuf, String> {
     if params.epoch != data.epoch || manifest.epoch != data.epoch {
         return Err("beacon sign epoch mismatch".into());
@@ -1537,8 +1620,21 @@ pub fn sign(
     if &expected != manifest {
         return Err("manifest does not match the verified dealt batch".into());
     }
+    let digest = manifest.signing_digest(chain_id)?;
+    if hdr.signed && hdr.signed_manifest_digest.as_deref() != Some(&digest) {
+        return Err("conflicting or unpinned signed beacon manifest".into());
+    }
+    if hdr.first_live_round.is_some() {
+        return Err("cannot sign an already revealed batch".into());
+    }
+    if load_pending_erasures(dir)?.is_some() {
+        return Err("beacon cleanup still pending".into());
+    }
+    verify_acceptance_receipts(chain_id, params, manifest, receipts, auth_pks)?;
+    validate_round_files(chain_id, dir, data, &hdr)?;
     if !hdr.signed {
         hdr.signed = true;
+        hdr.signed_manifest_digest = Some(digest.into());
         write_batch_header(chain_id, dir, data, &hdr)?;
     } else {
         // `P2-3`: If an earlier signing attempt succeeded at `rename` but failed at `sync_dir`,
@@ -1633,15 +1729,7 @@ pub fn reveal(
                 // A previous rename can be visible even when syncing its directory failed.
                 sync_dir(dir).map_err(|e| format!("BEACON_SHARE_ERASURE_FAILED: {e}"))?;
             }
-            let past = (hdr.start_round..round).map(|round| match hdr.round_tag {
-                Some(round_tag) => PendingEraseTarget::TaggedRoundShare {
-                    batch_id,
-                    round,
-                    round_tag,
-                },
-                None => PendingEraseTarget::RoundShare { batch_id, round },
-            });
-            erase_share_files(chain_id, dir, data, past, batch_id, Some(batch_id))?
+            reconcile_batch_files(chain_id, dir, data, &hdr, Some(batch_id))?
                 .require_current_batch(batch_id)?;
             let key = vault_key(chain_id, data, batch_id)?;
             let repr = read_round_file(chain_id, dir, &key, &hdr, round)?;
@@ -1667,7 +1755,7 @@ pub fn reveal(
                 vault.discard_round(past);
             }
             let hdr = persist_batch(chain_id, dir, data, &vault, None, Some(round))?;
-            reconcile_batch_files(chain_id, dir, data, &hdr, None)?
+            reconcile_batch_files(chain_id, dir, data, &hdr, Some(batch_id))?
                 .require_current_batch(batch_id)?;
             Ok(share)
         }
@@ -2150,24 +2238,60 @@ pub(crate) mod tests {
         let good_manifest =
             beacon_batch_manifest_with_transcript(&p1, pk_root1, roots_map.clone(), Some(tr1))
                 .unwrap();
-        sign(chain_id, &m1, &dir, &p1, &BTreeMap::new(), &good_manifest).unwrap();
-
+        let receipt = |data, share| {
+            sign_acceptance(
+                chain_id,
+                &p1,
+                data,
+                BeaconReceiptRoots {
+                    share,
+                    transcript: tr1,
+                    batch_pk: pk_root1,
+                },
+            )
+            .unwrap()
+        };
+        let receipts = BTreeMap::from([(1, receipt(&m1, root1)), (2, receipt(&m2, root1_m2))]);
+        let sign_manifest = |contributions: &_, manifest: &_| {
+            sign(
+                chain_id,
+                &m1,
+                &dir,
+                &p1,
+                contributions,
+                manifest,
+                &receipts,
+                &verified_auth_pks,
+            )
+        };
+        let mut conflict = good_manifest.clone();
+        conflict.member_share_roots.insert(2, [0xAB; 32].into());
+        assert!(sign_manifest(&BTreeMap::new(), &conflict)
+            .unwrap_err()
+            .contains("invalid beacon acceptance"));
+        sign_manifest(&BTreeMap::new(), &good_manifest).unwrap();
+        assert!(sign_manifest(&BTreeMap::new(), &conflict)
+            .unwrap_err()
+            .contains("conflicting"));
+        let syncs = SYNC_DIR_TEST_CALLS.get();
+        sign_manifest(&BTreeMap::new(), &good_manifest).unwrap();
+        assert!(SYNC_DIR_TEST_CALLS.get() > syncs);
         // `P1-4`: Swapping `batch_pk_root`, `dealer_transcript_root`, or `contributions` at `sign`
         // MUST be rejected against the persisted verified batch header!
         let mut wrong_tr_manifest = good_manifest.clone();
         wrong_tr_manifest.dealer_transcript_root = Some(ByteArray::new([0xAA; 32]));
-        assert!(sign(chain_id, &m1, &dir, &p1, &BTreeMap::new(), &wrong_tr_manifest).is_err());
+        assert!(sign_manifest(&BTreeMap::new(), &wrong_tr_manifest).is_err());
 
         let mut wrong_pk_manifest = good_manifest.clone();
         wrong_pk_manifest.batch_pk_root = ByteArray::new([0xBB; 32]);
-        assert!(sign(chain_id, &m1, &dir, &p1, &BTreeMap::new(), &wrong_pk_manifest).is_err());
+        assert!(sign_manifest(&BTreeMap::new(), &wrong_pk_manifest).is_err());
 
         let (_, s_alt_m1, _, o_alt, sigs_alt) = deal_for_m1(1, 1);
         let alt_contribs: BTreeMap<NodeId, Vec<ByteBuf>> = o_alt
             .iter()
             .map(|(&id, (pks, _))| (id, pks.clone()))
             .collect();
-        assert!(sign(chain_id, &m1, &dir, &p1, &alt_contribs, &good_manifest)
+        assert!(sign_manifest(&alt_contribs, &good_manifest)
             .unwrap_err()
             .contains("contributions differ from accepted dealer records"));
 
@@ -2310,25 +2434,12 @@ pub(crate) mod tests {
             assert!(!pending_erase_path(&dir).exists());
         }
 
-        // `P2-3`: Retrying `sign(...)` when `hdr.signed` is ALREADY `true` MUST still call
-        // `sync_dir(dir)` before releasing the signature (recovering from any earlier post-rename
-        // directory sync failure).
-        {
-            let syncs_before = SYNC_DIR_TEST_CALLS.get();
-            let _sig_retry =
-                sign(chain_id, &m1, &dir, &p1, &BTreeMap::new(), &good_manifest).unwrap();
-            let syncs_after = SYNC_DIR_TEST_CALLS.get();
-            assert!(
-                syncs_after > syncs_before,
-                "P2-3: retrying sign on already-signed batch must fsync parent dir (before={syncs_before}, after={syncs_after})"
-            );
-        }
+        assert!(sign_manifest(&BTreeMap::new(), &good_manifest).is_err());
 
-        // 4. Once on-chain active batch advances to 3, accepting batch 4 prunes superseded batch 1
-        //    (both header and remaining per-round share files).
-        // `P2-5`: Batch persistence writes all round files without per-round `sync_dir` and commits
-        // with ONE `sync_dir` on the header (plus the WAL publication, deletion and clear barriers), and an idempotent retry
-        // skips rewriting round files while still syncing `dir`.
+        // The finalized reveal already removed the entire superseded batch.
+        assert!(!vault_path(&dir, 1).exists());
+        assert!(!r1_2_path.exists());
+        // The next batch writes the header with one directory sync and no further pruning.
         let (p4, s4_m1, _, o4, sigs4) = deal_for_m1(4, 5);
         let syncs_before_b4 = SYNC_DIR_TEST_CALLS.get();
         let (root4, _) = accept_verified(
@@ -2345,8 +2456,8 @@ pub(crate) mod tests {
         .unwrap();
         let syncs_after_b4 = SYNC_DIR_TEST_CALLS.get();
         assert!(
-            syncs_after_b4 - syncs_before_b4 == 4,
-            "P2-5: store_vault must sync the header and the three pruning barriers, got {}",
+            syncs_after_b4 - syncs_before_b4 == 1,
+            "expected only the header sync after the reveal already pruned batch 1, got {}",
             syncs_after_b4 - syncs_before_b4
         );
         let r4_5_path = tagged_round_share_path(&dir, 4, &round_share_tag(&root4), 5);

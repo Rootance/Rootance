@@ -256,6 +256,9 @@ struct PendingSignBatch {
     manifest: qtn_core::beacon_pke::BeaconPkBatchManifest,
     #[cbor(key = 3)]
     round_pks: Vec<ByteBuf>,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    acceptance_receipts: BTreeMap<u32, ByteBuf>,
 }
 
 fn pending_sign_path(dir: &Path, batch_id: u64) -> PathBuf {
@@ -416,8 +419,9 @@ fn collect_beacon_accept_finish(
     active_batch_id: Option<u64>,
     expected_transcript_root: [u8; 32],
     reconnect: &mut dyn FnMut(&mut Workers, u32) -> bool,
-) -> Result<BTreeMap<u32, ByteArray<32>>, String> {
+) -> Result<(BTreeMap<u32, ByteArray<32>>, BTreeMap<u32, ByteBuf>), String> {
     let batch_id = params.batch_id;
+    let mut receipts = BTreeMap::new();
     let mut roots = BTreeMap::new();
     let mut pending_finish: Vec<u32> = params.members.clone();
     for attempt in 0..3 {
@@ -447,12 +451,14 @@ fn collect_beacon_accept_finish(
                 Reply::BeaconAccepted {
                     share_root,
                     dealer_transcript_root,
+                    acceptance_signature,
                 } => {
                     if *dealer_transcript_root != expected_transcript_root {
                         return Err(format!(
                             "worker {id} dealer transcript root mismatch against coordinator"
                         ));
                     }
+                    receipts.insert(id, acceptance_signature);
                     roots.insert(id, share_root);
                 }
                 Reply::Refused { reason } => {
@@ -485,7 +491,7 @@ fn collect_beacon_accept_finish(
             "beacon batch {batch_id} finish unconfirmed by workers {pending_finish:?}"
         ));
     }
-    Ok(roots)
+    Ok((roots, receipts))
 }
 
 impl Scheduler {
@@ -882,7 +888,7 @@ impl Scheduler {
                 }
             }
         }
-        let roots = collect_beacon_accept_finish(
+        let (roots, acceptance_receipts) = collect_beacon_accept_finish(
             workers,
             &params,
             active_id,
@@ -897,7 +903,15 @@ impl Scheduler {
             roots,
             Some(expected_transcript_root),
         )?;
+        qtn_node::signer_beacon::verify_acceptance_receipts(
+            chain,
+            &params,
+            &manifest,
+            &acceptance_receipts,
+            &self.auth_pks,
+        )?;
         let pending = PendingSignBatch {
+            acceptance_receipts,
             params,
             manifest,
             round_pks: pks.into_iter().map(|pk| pk.pk_packed).collect(),
@@ -987,6 +1001,7 @@ impl Scheduler {
             params: pending.params,
             contributions: BTreeMap::new(),
             beacon_manifest: pending.manifest.clone(),
+            acceptance_receipts: pending.acceptance_receipts,
         };
         self.member_jobs(
             workers,
@@ -1215,6 +1230,7 @@ mod tests {
         manifest.dealer_transcript_root = Some([0x21; 32].into());
         (
             PendingSignBatch {
+                acceptance_receipts: BTreeMap::new(),
                 params,
                 manifest,
                 round_pks: keys.into_values().map(|(k, _)| k.pk_packed).collect(),
@@ -1557,6 +1573,7 @@ mod tests {
                 params,
                 contributions: BTreeMap::new(),
                 beacon_manifest: manifest,
+                acceptance_receipts: BTreeMap::new(),
             };
             buf.clear();
             write_frame(&mut buf, &sign)
@@ -1595,6 +1612,7 @@ mod tests {
             )
             .unwrap();
             PendingSignBatch {
+                acceptance_receipts: BTreeMap::new(),
                 params,
                 manifest,
                 round_pks: vec![ByteBuf::from(vec![0x55; 32]); count as usize],
@@ -1695,6 +1713,7 @@ mod tests {
             )
             .unwrap();
             PendingSignBatch {
+                acceptance_receipts: BTreeMap::new(),
                 params,
                 manifest,
                 round_pks: round_pks_struct
@@ -2098,6 +2117,7 @@ mod tests {
                             })
                         } else {
                             Ok(Reply::BeaconAccepted {
+                                acceptance_signature: ByteBuf::new(),
                                 share_root: ByteArray::new([id as u8; 32]),
                                 dealer_transcript_root: ByteArray::new(expected_tr),
                             })
@@ -2108,7 +2128,7 @@ mod tests {
                 (id, w)
             })
             .collect();
-        let collected_roots = collect_beacon_accept_finish(
+        let (collected_roots, _) = collect_beacon_accept_finish(
             &mut finish_workers,
             &finish_params,
             Some(8),
@@ -2316,6 +2336,7 @@ mod tests {
                                 Err("worker 3 pipe dropped after disk persist".into())
                             } else {
                                 Ok(Reply::BeaconAccepted {
+                                    acceptance_signature: ByteBuf::new(),
                                     share_root: ByteArray::new([id as u8; 32]),
                                     dealer_transcript_root: ByteArray::new(expected_tr),
                                 })
@@ -2350,6 +2371,7 @@ mod tests {
                                 saw.store(true, std::sync::atomic::Ordering::SeqCst);
                             }
                             Ok(Reply::BeaconAccepted {
+                                acceptance_signature: ByteBuf::new(),
                                 share_root: ByteArray::new([3u8; 32]),
                                 dealer_transcript_root: ByteArray::new(expected_tr),
                             })
@@ -2362,7 +2384,7 @@ mod tests {
                 );
                 true
             };
-            let roots_dc = collect_beacon_accept_finish(
+            let (roots_dc, _) = collect_beacon_accept_finish(
                 &mut dc_workers,
                 &finish_params,
                 Some(8),

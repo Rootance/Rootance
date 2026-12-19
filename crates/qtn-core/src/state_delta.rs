@@ -420,10 +420,9 @@ pub struct VetKdMasterRecord {
     #[cbor(key = 11)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub epoch_slots_used: BTreeMap<u64, u64>,
-    /// Quorum-attested slot count provisioned per epoch. Older records use the original default.
+    /// Quorum-attested exclusive slot bounds for the active epoch and every epoch with usage.
     #[cbor(key = 12)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pool_slots: Option<u64>,
+    pub epoch_pool_capacity: BTreeMap<u64, u64>,
     /// Pair roots are domain-separated by K. Legacy offline-only records omit this map.
     #[cbor(key = 13)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1204,6 +1203,7 @@ pub fn decode_state_db_entry(
             };
             if &vetkd_master_state_key(&rec.master_key_id) != expected_key
                 || !mpk_valid
+                || rec.invalid_epoch_capacities()
                 || rec.budget.key_id != rec.master_key_id
             {
                 return Err("corrupt QtnStateDb VK master".into());

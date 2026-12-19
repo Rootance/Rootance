@@ -119,6 +119,7 @@ impl ImmutableTiles {
 
 struct UpstreamKeepAlivePoolInner {
     tiles: Mutex<ImmutableTiles>,
+    beacon_window: Mutex<(Instant, u32)>,
     idle: Mutex<BTreeMap<String, Vec<TcpStream>>>,
     reused_connections: AtomicU64,
     total_requests: AtomicU64,
@@ -135,11 +136,26 @@ impl UpstreamKeepAlivePool {
         Self {
             inner: Arc::new(UpstreamKeepAlivePoolInner {
                 tiles: Mutex::default(),
+                beacon_window: Mutex::new((Instant::now(), 0)),
                 idle: Mutex::new(BTreeMap::new()),
                 reused_connections: AtomicU64::new(0),
                 total_requests: AtomicU64::new(0),
             }),
         }
+    }
+
+    fn admit_beacon_op(&self) -> bool {
+        let Ok(mut window) = self.inner.beacon_window.lock() else {
+            return false;
+        };
+        if window.0.elapsed() >= Duration::from_secs(1) {
+            *window = (Instant::now(), 0);
+        }
+        if window.1 >= 8 {
+            return false;
+        }
+        window.1 += 1;
+        true
     }
 
     pub fn reused_connections(&self) -> u64 {
@@ -2188,6 +2204,24 @@ fn proxy_threshold_fanout(
     timeout: Duration,
     max_fanout: usize,
 ) {
+    if upstream_path == "/rpc/beacon/op" {
+        if body.len() > crate::consensus_node::MAX_PROPOSAL_BEACON_OP_BYTES {
+            return write_json(
+                stream,
+                413,
+                "Payload Too Large",
+                json!({"error":"beacon op too large"}),
+            );
+        }
+        if !pool.admit_beacon_op() {
+            return write_json(
+                stream,
+                429,
+                "Too Many Requests",
+                json!({"error":"beacon op rate limit"}),
+            );
+        }
+    }
     let ct = if content_type.is_empty() {
         "application/cbor"
     } else {

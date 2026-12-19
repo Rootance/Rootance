@@ -31,6 +31,26 @@ impl RegisteredHold {
         }
     }
 
+    pub(crate) fn release(
+        self,
+        budget: &mut MasterBudget,
+        status: MasterLifecycleStatus,
+        unused: u64,
+        zero: bool,
+    ) -> Result<(), String> {
+        if self == Self::Pooled {
+            return budget.release_pooled_scheduled(unused, zero, zero);
+        }
+        let source = self.source();
+        let destination = match source {
+            Source::NewIdentity if status != MasterLifecycleStatus::Active => Source::Recovery,
+            Source::NewIdentity => Source::Free,
+            Source::Scheduled if !zero => Source::Free,
+            other => other,
+        };
+        budget.release(source, destination, unused)
+    }
+
     pub(crate) fn hold(self, budget: &mut MasterBudget) -> Result<(), String> {
         if self == Self::Pooled {
             budget.hold_pooled_scheduled(ATTEMPTS)
@@ -74,9 +94,29 @@ impl VetKdMasterRecord {
         Ok(())
     }
 
+    pub(crate) fn invalid_epoch_capacities(&self) -> bool {
+        let is_retired = matches!(self.status, MasterLifecycleStatus::Retired { .. });
+        (!is_retired && self.pool_capacity() == 0)
+            || self.epoch_pool_capacity.iter().any(|(&epoch, cap)| {
+                epoch == 0
+                    || epoch > self.activated_epoch
+                    || !(1..=super::MASTER_LIMIT).contains(cap)
+                    || (epoch != self.activated_epoch && !self.epoch_slots_used.contains_key(&epoch))
+            })
+            || self.epoch_slots_used.iter().any(|(epoch, &n)| {
+                n == 0
+                    || self
+                        .epoch_pool_capacity
+                        .get(epoch)
+                        .is_none_or(|&cap| n > cap)
+            })
+    }
+
     pub fn pool_capacity(&self) -> u64 {
-        self.pool_slots
-            .unwrap_or(crate::pq_vetkd::DEFAULT_PERTURBATION_POOL_SLOTS as u64)
+        self.epoch_pool_capacity
+            .get(&self.activated_epoch)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Protocol 21's transient execution view. The original record owns the funding buckets.
@@ -97,7 +137,7 @@ impl VetKdMasterRecord {
         usage.vetkd_epoch_used.clone_from(&self.epoch_slots_used);
         usage
             .vetkd_epoch_capacity
-            .insert(self.activated_epoch, self.pool_capacity());
+            .clone_from(&self.epoch_pool_capacity);
         usage
     }
 
@@ -210,19 +250,12 @@ impl VetKdMasterRecord {
 
     pub(crate) fn settle_order(&mut self, e: &PendingSyscallEntry) -> Result<(), String> {
         let hold = e.registered_hold.ok_or("missing registered hold")?;
-        let unused = e.remaining()?;
-        let zero = e.next_attempt == 0;
-        if hold == RegisteredHold::Pooled {
-            return self.budget.release_pooled_scheduled(unused, zero, zero);
-        }
-        let source = hold.source();
-        let destination = match source {
-            Source::NewIdentity if self.status != MasterLifecycleStatus::Active => Source::Recovery,
-            Source::NewIdentity => Source::Free,
-            Source::Scheduled if !zero => Source::Free,
-            other => other,
-        };
-        self.budget.release(source, destination, unused)
+        hold.release(
+            &mut self.budget,
+            self.status,
+            e.remaining()?,
+            e.next_attempt == 0,
+        )
     }
 
     pub(crate) fn record_attempt(&mut self, e: &PendingSyscallEntry) -> Result<(), String> {
@@ -261,10 +294,7 @@ pub(crate) fn verify_registered_queue<'a>(
                 != Some(b.used)
         };
         if b.key_id != rec.master_key_id
-            || !(1..=super::MASTER_LIMIT).contains(&rec.pool_capacity())
-            || rec.epoch_slots_used.iter().any(|(&epoch, &n)| {
-                epoch == 0 || epoch > rec.activated_epoch || n == 0 || n > rec.pool_capacity()
-            })
+            || rec.invalid_epoch_capacities()
             || (is_retired && !rec.prior_anchor_generations.is_empty())
             || (!is_retired
                 && rec.prior_anchor_generations.iter().any(|(&cap, anchors)| {
@@ -378,7 +408,7 @@ fn pending_attempts<'a>(calls: impl IntoIterator<Item = &'a Call>, key: Id) -> R
 }
 
 impl PendingSyscallEntry {
-    fn remaining(&self) -> Result<u64, String> {
+    pub(crate) fn remaining(&self) -> Result<u64, String> {
         ATTEMPTS
             .checked_sub(u64::from(self.next_attempt))
             .ok_or_else(|| "INVALID_ATTEMPT_COUNT".into())

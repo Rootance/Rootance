@@ -295,6 +295,8 @@ pub enum SystemOp {
         #[cbor(key = 51)]
         #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
         master_pairs: std::collections::BTreeMap<ByteArray<32>, crate::state_delta::VetKdPairRoots>,
+        #[cbor(key = 54)]
+        master_capacities: std::collections::BTreeMap<ByteArray<32>, u64>,
         #[cbor(key = 46)]
         readiness_signatures: std::collections::BTreeMap<crate::shamir::NodeId, ByteBuf>,
     },
@@ -1017,12 +1019,14 @@ impl QuantumTrustChain {
                 target_epoch,
                 master_anchors,
                 master_pairs,
+                master_capacities,
                 readiness_signatures,
             } => {
                 self.complete_vetkd_batch_handover(
                     *target_epoch,
                     master_anchors,
                     master_pairs,
+                    master_capacities,
                     readiness_signatures,
                     dirty.as_deref_mut(),
                 )?;

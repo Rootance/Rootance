@@ -746,9 +746,13 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             }
         }
         self.flush_pending_dispute_unlinks().await?;
-        if !self.imported_mode() {
+        if self.data.key_slot != ThresholdKeySlot::VetKd {
             return Ok(());
         }
+        // A staged legacy epoch is recoverable until the rotation decision is committed.
+        let staged_epoch = self.staged.as_ref().map(|v| v.epoch);
+        let live =
+            |epoch| (epoch == cur_epoch && !local_epoch_erased) || Some(epoch) == staged_epoch;
         let stale_static_keys: Vec<SlotKey> = self
             .scoped_store()?
             .keys()
@@ -756,14 +760,14 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 let raw: &[u8] = k.as_ref();
                 matches!(
                     raw[0],
-                    HEADER
+                    42 | HEADER
                         | PRIOR_HEADER
                         | STAGED_MASTER_HEADER
                         | STAGED_MASTER_INDEX
                         | SLOT
                         | SLOT_INDEX
                         | OBSERVED
-                ) && u64::from_be_bytes(raw[1..9].try_into().unwrap()) != cur_epoch
+                ) && !live(u64::from_be_bytes(raw[1..9].try_into().unwrap()))
             })
             .cloned()
             .collect();
@@ -779,7 +783,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .keys()
             .filter(|k| {
                 let raw: &[u8] = k.as_ref();
-                raw[0] == OBSERVED && u64::from_be_bytes(raw[1..9].try_into().unwrap()) != cur_epoch
+                raw[0] == OBSERVED && !live(u64::from_be_bytes(raw[1..9].try_into().unwrap()))
             })
             .cloned()
             .collect();
@@ -794,10 +798,18 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             self.sync_scoped_runtime().await?;
         }
         self.scoped_cache
-            .slot_index
-            .retain(|&(epoch, _), _| epoch == cur_epoch);
+            .unbound_slots
+            .retain(|(epoch, _, _)| live(*epoch));
         self.scoped_cache
-            .retain_observations(|o| o.epoch == cur_epoch);
+            .verified_anchors
+            .retain(|(epoch, _), _| live(*epoch));
+        self.scoped_cache
+            .loaded_masters
+            .retain(|(epoch, _), _| live(*epoch));
+        self.scoped_cache
+            .slot_index
+            .retain(|(epoch, _), _| live(*epoch));
+        self.scoped_cache.retain_observations(|o| live(o.epoch));
 
         let mut live_chunks = BTreeSet::<(u64, u32, [u8; 32])>::new();
         for (&(epoch, master), slots) in &self.scoped_cache.slot_index {
@@ -812,7 +824,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 if raw[0] == STAGED_MASTER_INDEX {
                     let ep = u64::from_be_bytes(raw[1..9].try_into().unwrap());
                     let master: [u8; 32] = raw[17..49].try_into().unwrap();
-                    if ep == cur_epoch {
+                    if live(ep) {
                         if let Some(rec) = store.get(k) {
                             if let Ok(staged_map) = decode_slot_index(rec) {
                                 for loc in staged_map.values() {
@@ -824,7 +836,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 }
             }
         }
-        if let Ok(blobs) = self.storage_ctx.scan(&self.slot_blob_partition).await {
+        {
+            let blobs = self.slot_blob_names().await?;
             for name in blobs {
                 if let Some((epoch, chunk_id, master)) = parse_slot_chunk_blob_name(&name) {
                     if !live_chunks.contains(&(epoch, chunk_id, master)) {
@@ -875,7 +888,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 let raw: &[u8] = k.as_ref();
                 matches!(
                     raw[0],
-                    HEADER
+                    42 | HEADER
                         | PRIOR_HEADER
                         | STAGED_MASTER_HEADER
                         | STAGED_MASTER_INDEX
@@ -2214,13 +2227,6 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             self.sync_scoped_runtime().await?;
         }
 
-        for key in static_keys
-            .iter()
-            .chain(&rt_keys)
-            .filter(|k| k.as_ref()[0] == BINDING)
-        {
-            self.remove_dispute_blobs(key).await?;
-        }
         self.scoped_cache
             .unbound_slots
             .retain(|(_, m, _)| m != master);
@@ -2240,7 +2246,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         for (epoch, chunk_id) in chunks_to_remove {
             self.remove_slot_chunk_blob(epoch, chunk_id, master).await;
         }
-        Ok(())
+        self.cleanup_expired_disputes(static_keys.iter().chain(&rt_keys))
+            .await
     }
 
     /// Atomically rotates ALL live (`Active` + `ExtractOnly`) scoped multi-master `PQ-vetKD` keys
@@ -2601,14 +2608,18 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         f: &ConsumedNonceFrame,
     ) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
         let key = Self::dispute_key(tag, f);
-        let exists = match self.storage_ctx.scan(&self.slot_blob_partition).await {
-            Ok(names) => names.iter().any(|n| n.as_slice() == key.as_ref()),
-            Err(commonware_runtime::Error::PartitionMissing(_)) => false,
-            Err(e) => return Err(e.to_string()),
-        };
-        if !exists {
+        let names = self.slot_blob_names().await?;
+        if !names.iter().any(|n| n.as_slice() == key.as_ref()) {
             return Err("VETKD_DISPUTE_MATERIAL_REQUIRED".into());
         }
+        self.open_dispute_blob(&key, f).await
+    }
+
+    async fn open_dispute_blob(
+        &self,
+        key: &SlotKey,
+        f: &ConsumedNonceFrame,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
         let (blob, len) = self
             .storage_ctx
             .open(&self.slot_blob_partition, key.as_ref())
@@ -2746,12 +2757,23 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         };
 
         let mut preserved = Vec::with_capacity(frames.len());
+        if frames.is_empty() {
+            return Ok(preserved);
+        }
+        let available: BTreeSet<_> = self.slot_blob_names().await?.into_iter().collect();
         for f in frames {
-            if self.read_dispute_blob(DISPUTE_PROOF, &f).await.is_ok() {
+            let proof = Self::dispute_key(DISPUTE_PROOF, &f);
+            if available.contains(proof.as_ref())
+                && self.open_dispute_blob(&proof, &f).await.is_ok()
+            {
                 preserved.push(f);
                 continue;
             }
-            let raw = self.read_dispute_blob(DISPUTE_INPUT, &f).await?;
+            let input = Self::dispute_key(DISPUTE_INPUT, &f);
+            if !available.contains(input.as_ref()) {
+                return Err("VETKD_DISPUTE_MATERIAL_REQUIRED".into());
+            }
+            let raw = self.open_dispute_blob(&input, &f).await?;
             let r: DisputeInput = cbor2::from_slice(&raw).map_err(|e| e.to_string())?;
             if crate::signer_worker::derivation_frame(&r.decision)? != f {
                 return Err("VETKD_DISPUTE_INPUT_MISMATCH".into());
@@ -2914,6 +2936,42 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     ) -> Result<(), String> {
         let binding = address(BINDING, f.epoch, f.primary_id, &f.key_id);
         self.remove_dispute_blobs(&binding).await
+    }
+
+    // Binding deletion is already durable. On a crash before the retry marker is
+    // committed, the open-time orphan scan also finds both types of orphaned blob.
+    async fn cleanup_expired_disputes<'a>(
+        &mut self,
+        bindings: impl Iterator<Item = &'a SlotKey>,
+    ) -> Result<(), String> {
+        let mut failed = Vec::new();
+        for key in bindings.filter(|key| key.as_ref()[0] == BINDING) {
+            if self.remove_dispute_blobs(key).await.is_err() {
+                for tag in [DISPUTE_INPUT, DISPUTE_PROOF] {
+                    let mut name: [u8; 49] = key.as_ref().try_into().unwrap();
+                    name[0] = tag;
+                    failed.push(ByteArray::new(name));
+                }
+            }
+        }
+        if failed.is_empty() {
+            return Ok(());
+        }
+        let mut meta = self.take_vault_meta()?;
+        self.poisoned = true;
+        if let Some(raw) = meta.get(&PENDING_DISPUTE_UNLINKS_KEY) {
+            failed.extend(cbor2::from_slice::<Vec<ByteArray<49>>>(raw).map_err(|e| e.to_string())?);
+        }
+        failed.sort_unstable();
+        failed.dedup();
+        meta.put(
+            PENDING_DISPUTE_UNLINKS_KEY,
+            cbor2::to_canonical_vec(&failed).map_err(|e| e.to_string())?,
+        );
+        self.vault_meta = Some(meta.sync().await.map_err(|e| e.to_string())?);
+        self.poisoned = false;
+        eprintln!("[signer] deferred {} expired dispute unlinks", failed.len());
+        Ok(())
     }
 
     async fn remove_dispute_blobs(&self, binding: &SlotKey) -> Result<(), String> {
@@ -3143,9 +3201,6 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
 
         // Metadata is now durably synced: apply in-memory cache updates & unlink empty chunk blobs.
         for key in &retired_runtime_keys {
-            if key.as_ref()[0] == BINDING {
-                self.remove_dispute_blobs(key).await?;
-            }
             self.scoped_cache.remove_binding(key);
             self.scoped_cache.remove_observation(key);
         }
@@ -3191,7 +3246,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 self.remove_slot_chunk_blob(epoch, chunk_id, &master).await;
             }
         }
-        Ok(())
+        self.cleanup_expired_disputes(retired_runtime_keys.iter())
+            .await
     }
 
     pub(super) fn check_scoped_reservation(
@@ -3708,6 +3764,31 @@ mod tests {
             assert!(store.get(&address(HEADER, 1, 0, &other.key_id)).is_none());
             assert!(store.get(&address(BINDING, 1, 1, &other.key_id)).is_none());
             assert!(store.get(&address(HEADER, 1, 0, &first.key_id)).is_some());
+        });
+    }
+
+    #[test]
+    fn erased_epoch_recovery_drops_scoped_and_legacy_slots() {
+        let (data, rho, fixtures) = fixture(1);
+        deterministic::Runner::seeded(332).start(|ctx| async move {
+            let mut v = IsolatedSignerVault::create_with_rounds(ctx, "erased", data, b"pass", 50)
+                .await
+                .unwrap();
+            let (rep, frame, _) = &fixtures[0];
+            let anchor = rep.public_anchor.anchor_commitment(1, 1).unwrap();
+            v.import_vetkd_master(&frame.key_id, &rho, &anchor, rep)
+                .await
+                .unwrap();
+            let legacy = address(42, 1, 0, &[1; 32]);
+            v.vetkd_slots.as_mut().unwrap().put(legacy.clone(), vec![1]);
+            v.sync_scoped().await.unwrap();
+            assert!(v.has_scoped_masters().unwrap());
+            v.data.kem_dk = ByteBuf::new();
+            v.reconcile_scoped_storage_on_open().await.unwrap();
+            assert!(!v.has_scoped_masters().unwrap());
+            assert!(v.scoped_store().unwrap().get(&legacy).is_none());
+            assert!(v.scoped_cache.slot_index.is_empty());
+            assert!(v.slot_blob_names().await.unwrap().is_empty());
         });
     }
 

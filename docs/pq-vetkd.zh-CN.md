@@ -146,6 +146,8 @@ QuantumTrust 从底层解决了这一寿命难题：
 - Protocol 21 按主钥终身累计至多 **1,048,576 次授权**（`threshold::MASTER_LIMIT`）。重分享与补池均不重置累计值。该策略本身不能证明多次采样的统计安全性。
 - **有界链上多主密钥目录与 30 年长周期时间锁（`NS_VETKD_KEY`）**：为将数十年时间锁与高频身份业务从单把主密钥 `2^20` 上限中彻底解耦，L1 维护有界多主密钥目录（最多 `16` 把在役主密钥，共享创世 `rho_A` 仅 `72 KiB` `CachedA0` NTT 缓存与 `Arc<ByteBuf>` MPK 共享），通过委员会门限签名执行注册（`SystemOp::RegisterVetKdMaster`）、状态迁移（`Active -> ExtractOnly { sunset_height } -> Retired { retired_height }`，`SystemOp::TransitionVetKdMasterStatus`）与原子跨届批量交接（`SystemOp::CompleteVetKdBatchHandover` + 签名端 `rotate_scoped_masters_batch`）。长周期 UTC 主密钥（`Purpose::UtcLong { first_year, span_years: 1..=30, tiered }`）支持最长 **30 年**分层公共时间锁脉冲（`<1` 年 `600 s`、`1–5` 年 `3,600 s`、`5–30` 年 `86,400 s`）、共享重试预留池、按主密钥隔离的 `"TL2|"` 归档及零依赖轻客户端校验（`verify_vetkd_directory_json` / `verify_vetkd_master_json`、`qtn-cli vetkd verify-key`）。同时，周期性 `StrongBeacon` 轮次可切至批量一次性门限 RLWE-PKE（`beacon_pke.rs`），**消耗 `0` 次** MP12 陷门主密钥提取额度。
 
+各主密钥按纪元保存当前与已有用量的历史池容量（CBOR 键 12）。委员会换届后，注册暂停至交接完成。交接签名覆盖全部在役主密钥的新容量（键 54）。补池只改变当前纪元的容量。
+
 ---
 
 用户发出一次提取请求，委员会内部要做多轮交互。配置 `mpc_peers` 后，签名者按已终局的名单建立认证 Mesh。驱动器只发启动命令、收取加密贡献并逐份发送给见证者。每个节点能看到同一份信封承诺表，只收到自己的私有密文。轮次按双字节大端数绑定到签名摘要、AEAD 和 PRG，耗尽时中止。验证者授权在审批、开始采样和派生时检查。同一决定的见证可复用仍新鲜且与密钥库检查点一致的派生授权，否则重新获取。9 人顺利完成这三个阶段需要 27 次授权检查，每次可能向多台验证者发出请求。

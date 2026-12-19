@@ -137,25 +137,62 @@ fn beacon_op_rank(op: &SystemOp) -> Option<u8> {
         SystemOp::RegisterBeaconPkBatch { .. } => Some(1),
         SystemOp::RegisterVetKdMaster { .. }
         | SystemOp::TransitionVetKdMasterStatus { .. }
-        | SystemOp::CompleteVetKdBatchHandover { .. }
-        | SystemOp::ReplenishVetKdMasterPool { .. } => Some(2),
+        | SystemOp::ReplenishVetKdMasterPool { .. } => Some(3),
+        SystemOp::CompleteVetKdBatchHandover { .. } => Some(2),
         _ => None,
     }
 }
 
-/// Pool identity: one settlement per round, one registration per batch, else the exact op.
+/// Index by the operation being authorized independently of the quorum subset.
 fn beacon_op_key(op: &SystemOp) -> Result<(u8, Vec<u8>), String> {
     let rank = beacon_op_rank(op).ok_or("unsupported beacon system op")?;
-    Ok(match op {
-        SystemOp::SettleEphemeralBeaconRound { round, .. } => (rank, round.to_be_bytes().to_vec()),
-        SystemOp::RegisterBeaconPkBatch { batch } => {
-            (rank, batch.manifest.batch_id.to_be_bytes().to_vec())
+    let key = match op {
+        SystemOp::SettleEphemeralBeaconRound { round, .. } => round.to_be_bytes().to_vec(),
+        SystemOp::RegisterBeaconPkBatch { batch } => batch.manifest.batch_id.to_be_bytes().to_vec(),
+        SystemOp::CompleteVetKdBatchHandover { target_epoch, .. } => {
+            target_epoch.to_be_bytes().to_vec()
         }
-        _ => (
-            rank,
-            Sha3_256::digest(cbor2::to_canonical_vec(op).map_err(|e| e.to_string())?).to_vec(),
-        ),
-    })
+        SystemOp::RegisterVetKdMaster { master_record, .. } => master_record.master_key_id.to_vec(),
+        SystemOp::TransitionVetKdMasterStatus {
+            target_master_key_id,
+            new_status,
+            height,
+            ..
+        } => cbor2::to_canonical_vec(&("status", target_master_key_id, new_status, height))
+            .map_err(|e| e.to_string())?,
+        SystemOp::ReplenishVetKdMasterPool {
+            target_master_key_id,
+            target_epoch,
+            new_pool_slots,
+            ..
+        } => {
+            cbor2::to_canonical_vec(&("refill", target_master_key_id, target_epoch, new_pool_slots))
+                .map_err(|e| e.to_string())?
+        }
+        _ => return Err("unsupported beacon system op".into()),
+    };
+    Ok((rank, key))
+}
+
+/// The pool is rank-sorted. Compute a non-destructive eviction plan before verification
+/// and recompute it under the final lock so rejected operations cannot displace valid ones.
+fn beacon_pool_keep(
+    pool: &[(u64, Arc<SystemOp>)],
+    rank: u8,
+    bytes: usize,
+) -> Result<usize, String> {
+    let mut total = bytes;
+    for (idx, (_, op)) in pool.iter().enumerate() {
+        let len = cbor2::serialized_size(op.as_ref()).map_err(|e| e.to_string())? as usize;
+        total = total.saturating_add(len);
+        if idx + 1 >= MAX_BEACON_OP_POOL || total > MAX_BEACON_OP_POOL_BYTES {
+            if beacon_op_rank(op).is_none_or(|existing| existing <= rank) {
+                return Err("beacon op pool full".into());
+            }
+            return Ok(idx);
+        }
+    }
+    Ok(pool.len())
 }
 
 /// Settlements of past rounds, registrations superseded by the active batch/epoch, and
@@ -169,6 +206,12 @@ fn beacon_op_stale(chain: &QuantumTrustChain, op: &SystemOp) -> bool {
 /// for freeze), so the pool op should be retained for a later block rather than evicted.
 fn transient_beacon_op_error(err: &str) -> bool {
     err.starts_with("BEACON_BATCH_SWITCH_MID_ROUND_FORBIDDEN")
+        || matches!(
+            err,
+            "BEACON_BATCH_SWITCH_TOO_EARLY"
+                | "LEGACY_BEACON_PENDING"
+                | "VETKD_PREVIOUS_HANDOVER_INCOMPLETE"
+        )
         || err.starts_with("BEACON_ROUND_WINDOW_NOT_MATURED")
         || err.starts_with("BEACON_SEED_IN_DELIVERY_BLOCK_FORBIDDEN")
         || err.starts_with("SYSTEM_OP_FUTURE_HEIGHT")
@@ -1849,6 +1892,8 @@ fn transient_proposal_error(err: &str) -> bool {
         "RESHARE_PHASE_NOT_DUE",
         "VETKD_DELIVERY_RESPONSE_WINDOW_STILL_OPEN",
         "VETKD_MASTER_COMMITTEE_NOT_READY",
+        "VETKD_MASTER_CAPACITY_BUSY",
+        "TIMELOCK_DERIVATION_ALREADY_PENDING",
         "VETKD_MIGRATION_DRAINING",
         "VETKD_PREVIOUS_HANDOVER_INCOMPLETE",
     ]
@@ -2014,7 +2059,7 @@ impl QtnConsensusState {
                 SystemOp::RegisterBeaconPkBatch { batch } => {
                     !has_buffered
                         && (batch.manifest.start_round <= next_round
-                            || !c.active_beacon_batch_covers_base(next_round))
+                            || !c.current_beacon_committee_covers(next_round))
                 }
                 SystemOp::RegisterVetKdMaster { .. }
                 | SystemOp::TransitionVetKdMasterStatus { .. }
@@ -3008,7 +3053,7 @@ impl QtnConsensusState {
                 SystemOp::RegisterBeaconPkBatch { batch } => {
                     !selected_register
                         && (batch.manifest.start_round <= boundary
-                            || !chain.active_beacon_batch_covers_base(boundary))
+                            || !chain.current_beacon_committee_covers(boundary))
                 }
                 _ => true,
             };
@@ -3072,17 +3117,7 @@ impl QtnConsensusState {
             {
                 return Ok(false);
             }
-            if st.beacon_op_pool.len() >= MAX_BEACON_OP_POOL {
-                return Err("beacon op pool full".into());
-            }
-            let current_pool_bytes: usize = st
-                .beacon_op_pool
-                .iter()
-                .map(|(_, o)| cbor2::serialized_size(o.as_ref()).unwrap_or(0) as usize)
-                .sum();
-            if current_pool_bytes.saturating_add(op_bytes) > MAX_BEACON_OP_POOL_BYTES {
-                return Err("beacon op pool byte budget full".into());
-            }
+            beacon_pool_keep(&st.beacon_op_pool, rank, op_bytes)?;
             let preflight = c.capture_beacon_op_preflight(&op)?;
             let vetkd_epoch = c
                 .committee_epochs
@@ -3101,7 +3136,11 @@ impl QtnConsensusState {
         let mut expected_beacon_state = expected_beacon_state;
         let mut preflight = preflight;
         for attempt in 0..3u8 {
-            preflight.verify(&op)?;
+            if let Err(err) = preflight.verify(&op) {
+                if err != "BEACON_BATCH_SWITCH_TOO_EARLY" {
+                    return Err(err);
+                }
+            }
 
             let mut st = state.lock().map_err(|_| "consensus unavailable")?;
             let c = &st.canonical_chain;
@@ -3143,17 +3182,8 @@ impl QtnConsensusState {
             {
                 return Ok(false);
             }
-            if st.beacon_op_pool.len() >= MAX_BEACON_OP_POOL {
-                return Err("beacon op pool full".into());
-            }
-            let current_pool_bytes: usize = st
-                .beacon_op_pool
-                .iter()
-                .map(|(_, o)| cbor2::serialized_size(o.as_ref()).unwrap_or(0) as usize)
-                .sum();
-            if current_pool_bytes.saturating_add(op_bytes) > MAX_BEACON_OP_POOL_BYTES {
-                return Err("beacon op pool byte budget full".into());
-            }
+            let keep = beacon_pool_keep(&st.beacon_op_pool, rank, op_bytes)?;
+            st.beacon_op_pool.truncate(keep);
             let height = st.canonical_chain.height;
             let at = st
                 .beacon_op_pool
@@ -3963,12 +3993,17 @@ impl QtnConsensusState {
 
         let header_hash = ledger_block.header_hash();
         let parent_arr: [u8; 32] = pending.parent_digest.as_ref().try_into().ok()?;
-        let settled_strong_beacon = state_delta.beacon_entries.values().find_map(|opt| match opt {
-            Some(qtn_core::state_delta::BeaconNamespaceEntry::StrongBeacon { strong_beacon }) => {
-                Some(strong_beacon.clone())
-            }
-            _ => None,
-        });
+        let settled_strong_beacon = state_delta
+            .beacon_entries
+            .values()
+            .filter_map(|opt| match opt {
+                Some(qtn_core::state_delta::BeaconNamespaceEntry::StrongBeacon {
+                    strong_beacon,
+                }) => Some(strong_beacon),
+                _ => None,
+            })
+            .max_by_key(|record| record.round)
+            .cloned();
         let proposer_validator_idx = self
             .scheme
             .participants()
@@ -4157,12 +4192,17 @@ impl QtnConsensusState {
         let (recomputed, state_delta) =
             prepared.seal_standalone(&self.template.chain_id, external_commitments)?;
         verify_block_body_and_invariants(&recomputed, None)?;
-        let expected_settled_sb = state_delta.beacon_entries.values().find_map(|opt| match opt {
-            Some(qtn_core::state_delta::BeaconNamespaceEntry::StrongBeacon { strong_beacon }) => {
-                Some(strong_beacon.clone())
-            }
-            _ => None,
-        });
+        let expected_settled_sb = state_delta
+            .beacon_entries
+            .values()
+            .filter_map(|opt| match opt {
+                Some(qtn_core::state_delta::BeaconNamespaceEntry::StrongBeacon {
+                    strong_beacon,
+                }) => Some(strong_beacon),
+                _ => None,
+            })
+            .max_by_key(|record| record.round)
+            .cloned();
         if (!block.chain_id.is_empty() && block.chain_id != self.template.chain_id)
             || recomputed.block_entropy != *block.block_entropy
             || recomputed.pos_seal.randao_reveal != block.randao_reveal
@@ -7956,7 +7996,25 @@ mod tests {
             let pk_bytes = pk.into_bytes();
             l2_seeds.insert(id, seed);
             l2_pks.insert(id, pk_bytes);
-            let acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk_bytes, u128::from(id));
+            let acct = derive_account_id(
+                CosePasskeyAlg::MlDsa65PostQuantum,
+                &pk_bytes,
+                u128::from(id),
+            );
+            st.canonical_chain
+                .apply_system_op(SystemOp::RegisterAccount {
+                    account: acct,
+                    add_bond_uqtn: qtn_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN,
+                    add_liquid_uqtn: 0,
+                    credential: qtn_core::chain_kernel::PasskeyCredential {
+                        cred_id: format!("l2-{id}"),
+                        alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                        public_key_bytes: ByteBuf::from(pk_bytes.to_vec()),
+                    },
+                    derivation_nonce: u128::from(id),
+                    pq_lock: true,
+                })
+                .unwrap();
             st.canonical_chain.l2_signers.insert(
                 acct,
                 L2SignerRegistration {
@@ -8067,7 +8125,7 @@ mod tests {
                 plan_id: ByteArray::new([0x11; 32]),
                 anchor_commitments: BTreeMap::new(),
                 epoch_slots_used: BTreeMap::new(),
-                pool_slots: None,
+                epoch_pool_capacity: [(1, 64)].into(),
                 pair_commitments: BTreeMap::new(),
                 prior_anchor_generations: BTreeMap::new(),
                 retired_effective_height: None,
@@ -8084,6 +8142,7 @@ mod tests {
             target_epoch: 2,
             master_anchors: BTreeMap::new(),
             master_pairs: BTreeMap::new(),
+            master_capacities: BTreeMap::new(),
             readiness_signatures: BTreeMap::new(),
         };
         // Wrong-epoch batch signed by the same keys must also fail admission.
@@ -8121,6 +8180,29 @@ mod tests {
 
         let state = Mutex::new(st);
 
+        assert!(transient_proposal_error("VETKD_MASTER_CAPACITY_BUSY"));
+        assert!(transient_proposal_error(
+            "TIMELOCK_DERIVATION_ALREADY_PENDING"
+        ));
+        assert!(!transient_proposal_error("NO_UNRESERVED_CAPACITY"));
+        let mut alternate = bogus_transition.clone();
+        if let SystemOp::TransitionVetKdMasterStatus {
+            readiness_signatures,
+            ..
+        } = &mut alternate
+        {
+            readiness_signatures.insert(2, vec![1; 16].into());
+        }
+        assert_eq!(
+            beacon_op_key(&alternate).unwrap(),
+            beacon_op_key(&bogus_transition).unwrap()
+        );
+        let pool = vec![(1, Arc::new(alternate)); MAX_BEACON_OP_POOL];
+        assert_eq!(
+            beacon_pool_keep(&pool, 0, 1).unwrap(),
+            MAX_BEACON_OP_POOL - 1
+        );
+        assert!(beacon_pool_keep(&pool, 3, 1).is_err());
         // P0-A: Unverified multi-master ops MUST be rejected before admission.
         assert!(QtnConsensusState::submit_beacon_op(&state, bogus_master).is_err());
         assert!(QtnConsensusState::submit_beacon_op(&state, bogus_transition).is_err());

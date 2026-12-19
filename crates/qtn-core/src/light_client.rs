@@ -2667,7 +2667,7 @@ fn vetkd_master_proof_rejects_exclusion_or_mismatched_budget_subproof() {
         anchor_commitments: Default::default(),
         budget: MasterBudget::prepare(key_id.into(), Purpose::Identity).unwrap(),
         epoch_slots_used: Default::default(),
-        pool_slots: Some(4),
+        epoch_pool_capacity: [(1, 4)].into(),
         pair_commitments: Default::default(),
         prior_anchor_generations: Default::default(),
         retired_effective_height: None,
