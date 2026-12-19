@@ -117,7 +117,7 @@ Stop the node with `Ctrl+C` and **restart it with the same `--data-dir ./my-qtn-
 ### 2.2 E-RoT PoS-BFT & Dual-Layer Pure-BME `Gas`
 
 QuantumTrust has no PoW mining. It uses **E-RoT (Equilibrium Root-of-Trust) service-staked PoS-BFT with pure BME (burn-and-mint equilibrium) `Gas`** (mainnet reference genesis supply `100M QTN`; see [Blueprint §2](blueprint.md)):
-- **Wall-clock slot heights**: a block height is a 2-second wall-clock slot number (idle periods skip heights; bursts may run at most 300 slots ahead of the wall clock, otherwise `BLOCK_RATE_LIMITED`). The 24h epoch, the 1h Gas window, the 14/28-day unbonding periods and certificate expiry heights therefore have real time meaning.
+- **Block height and time** are tracked separately. Heights increase by one. BFT timestamps determine two-second wall slots. Idle periods may skip slots and bursts may produce several blocks in one slot. Unbonding uses BFT milliseconds, with a height fallback for clockless tests.
 - **Smooth exponential emission plus 30-day EMA burn recycling (no fixed hard cap)**: no halving cliffs. Emission decays from `1.50 QTN/block` in 30-day steps ($T_{1/2} \approx 2.5$ years) to a perpetual **`0.25 QTN/block`** tail (`3.942M QTN/year`), **paid per elapsed slot** (at most 1 hour of catch-up per block). In addition, **`α = 25%` × the 30-day EMA of daily burns** is recycled into the security budget (**75% is a permanent net burn**, so self-dealing wash traffic is never profitable). Long-run supply is bounded by burns against the low tail.
 - **Five-pool Proof-of-Service split (`R_base(h) + burn_recycled(h)`, zero direct fee sharing)**:
   - `35%` → `VALIDATOR_POOL`, credited pro rata to each account's `self-bond + delegated-out stake`
@@ -127,6 +127,7 @@ QuantumTrust has no PoW mining. It uses **E-RoT (Equilibrium Root-of-Trust) serv
   - `3%` → PKI mis-issuance insurance pool (`INSURANCE_POOL`, capped at **`5%`** of total supply; **overflow is burned automatically** and excluded from the EMA)
   - Rewards are withdrawn with `tx claim-rewards` (`ClaimStakingRewards`); each reward pool balance always equals its total pending rewards plus a rounding carry. L2 signers register on-chain via `RegisterL2Signer`, while automated disbursements from the archive / treasury / insurance pools remain mainnet tasks.
 - **Risk-symmetric tiered staking and slashing (no veToken vote buying)**: self-bond (`bond`) and delegation (`delegate`) only secure PoS consensus and earn rewards; **they never grant free `Gas`**. L1 validator / delegation unbonding takes **14 days** (`UNBOND_COOLDOWN_MS`, enforced against physical BFT wall-clock `unbond_unlock_unix_ms`, or `604,800` slots on clockless test snapshots); L2 threshold-HSM signers (`is_l2_signer = true`) take **28 days**. Slashed stake is split `50%` permanently burned + `50%` into the `INSURANCE_POOL`.
+- If a live vetKD master still names you as an outgoing signer, `tx claim` can pay the excess over the minimum bond at maturity. Claim the remainder after handover or one day after maturity, whichever comes first. Inactive signers have no additional handover wait.
 
 #### Signing-capacity-anchored single-hop `Gas` & dual-layer oracle-free rates
 

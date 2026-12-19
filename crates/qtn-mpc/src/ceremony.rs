@@ -63,6 +63,9 @@ impl Plan {
                 return Err("DKG plan requires at least 4 BFT committee members".into());
             }
             let t = qtn_core::committee::bft_quorum(m);
+            if self.slot == Slot::VetKd {
+                qtn_core::committee::mp12_offline_privacy(m, t)?;
+            }
             let f = (t - 1) / 2;
             if f > max_f {
                 return Err(format!(

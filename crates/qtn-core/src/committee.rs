@@ -826,10 +826,58 @@ pub fn validate_committee_membership(
     Ok(())
 }
 
+/// Common limit for governance, DKG, resharing and replenishment. Honest
+/// evaluations must determine both degree-(t-1) and degree-2f polynomials.
+/// The 31-member cap also bounds a 16-master handover under the proposal limit.
+pub fn mp12_offline_privacy(n: usize, threshold: usize) -> Result<usize, String> {
+    if !(4..=31).contains(&n)
+        || !(2..n).contains(&threshold)
+        || threshold > crate::pq_vetkd::MAX_VETKD_THRESHOLD
+    {
+        return Err("INVALID_VETKD_OFFLINE_ROSTER".into());
+    }
+    let budget = (n - 1) / 3;
+    let f = (threshold - 1).min(n - threshold).min(budget);
+    if f != budget {
+        return Err("INSUFFICIENT_MP12_OFFLINE_PRIVACY".into());
+    }
+    Ok(f)
+}
+
+#[test]
+fn vetkd_offline_roster_is_shared_with_l1() {
+    for (n, t, expected) in [
+        (3, 2, None),
+        (4, 3, Some(1)),
+        (5, 3, Some(1)),
+        (6, 4, Some(1)),
+        (7, 4, Some(2)),
+        (10, 9, None),
+        (13, 9, Some(4)),
+        (16, 16, None),
+        (21, 14, Some(6)),
+        (31, 20, Some(10)),
+        (31, 21, Some(10)),
+        (32, 21, None),
+    ] {
+        let roster = (1..=n as u32).map(|id| {
+            (id, AccountId::from_u128((1u128 << 64) + u128::from(id)))
+        }).collect();
+        assert_eq!(mp12_offline_privacy(n, t).ok(), expected);
+        assert_eq!(
+            validate_committee_membership_for_slot(ThresholdKeySlot::VetKd, &roster, t).is_ok(),
+            expected.is_some()
+        );
+        if let Some(f) = expected {
+            assert!(3 * f < n && t <= n - f);
+        }
+    }
+}
+
 /// Slot-aware committee membership validation enforcing the active MPC engine's capability bounds
 /// at registration/rotation time (`R2-TS-02` / `S02`):
 /// - `Root` / `Ica` (`ML-DSA-65`): `threshold <= MAX_SIGNING_THRESHOLD (15)` (`2f + 1 <= 15` over `GF(2^4)`).
-/// - `VetKd` (`Module-MP12`): `threshold <= MAX_VETKD_THRESHOLD (21)`.
+/// - `VetKd` (`Module-MP12`): `threshold <= MAX_VETKD_THRESHOLD (21)` and [`mp12_offline_privacy`].
 pub fn validate_committee_membership_for_slot(
     key_slot: ThresholdKeySlot,
     members: &BTreeMap<NodeId, AccountId>,
@@ -855,6 +903,7 @@ pub fn validate_committee_membership_for_slot(
                     crate::pq_vetkd::MAX_VETKD_THRESHOLD
                 ));
             }
+            mp12_offline_privacy(members.len(), threshold)?;
         }
     }
     Ok(())
@@ -914,6 +963,7 @@ pub trait ReshareProofVerifier {
         receiver_id: NodeId,
         qualified_subshare_commitments: &BTreeMap<NodeId, [u8; 32]>,
         new_share_commitment: &[u8; 32],
+        committee_public_key: &[u8],
         acc_proof: &[u8],
     ) -> Result<(), String>;
 
@@ -1052,6 +1102,7 @@ impl ReshareProofVerifier for Plonky3ReshareProofVerifier {
         receiver_id: NodeId,
         qualified_subshare_commitments: &BTreeMap<NodeId, [u8; 32]>,
         new_share_commitment: &[u8; 32],
+        committee_public_key: &[u8],
         acc_proof: &[u8],
     ) -> Result<(), String> {
         if qualified_subshare_commitments.is_empty() {
@@ -1070,7 +1121,10 @@ impl ReshareProofVerifier for Plonky3ReshareProofVerifier {
             ));
         }
         if key_slot == ThresholdKeySlot::VetKd {
+            let mpk: VetKdIbeMasterPublicKeyV3 = cbor2::from_slice(committee_public_key)
+                .map_err(|e| format!("INVALID_ACC_PROOF: invalid committee MPK: {e}"))?;
             return verify_mp12_reshare_accumulate(
+                &mpk,
                 rotation_id,
                 target_epoch,
                 receiver_id,

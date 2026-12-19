@@ -9377,6 +9377,12 @@ mod tests {
             &members16,
             16
         )
+        .is_err());
+        assert!(validate_committee_membership_for_slot(
+            ThresholdKeySlot::VetKd,
+            &members16,
+            11
+        )
         .is_ok());
 
         let ids16: Vec<u32> = (1..=16).collect();

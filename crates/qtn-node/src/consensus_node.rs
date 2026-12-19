@@ -7839,6 +7839,44 @@ mod tests {
     }
 
     #[test]
+    fn largest_vetkd_handover_fits_the_http_and_proposal_limit() {
+        use qtn_core::pq_vetkd::PackedVetKdIdentityKeyV3;
+        use serde_bytes::{ByteArray, ByteBuf};
+        let members: Vec<u32> = (65_505..=65_535).collect();
+        let ids: Vec<_> = (0..16).map(|i| ByteArray::new([i; 32])).collect();
+        let anchors: BTreeMap<_, _> = members.iter().map(|&id| (id, ids[0])).collect();
+        let mut pairs = BTreeMap::new();
+        for &i in &members {
+            for &j in &members {
+                if i < j {
+                    pairs.insert((i, j), ids[0]);
+                }
+            }
+        }
+        let signatures: BTreeMap<_, _> = members.iter().map(|&id| {
+            (id, ByteBuf::from(vec![0; qtn_core::ring::SIG_BYTES]))
+        }).collect();
+        let op = SystemOp::CompleteVetKdBatchHandover {
+            target_epoch: u64::MAX,
+            master_anchors: ids.iter().map(|&k| (k, anchors.clone())).collect(),
+            master_pairs: ids.iter().map(|&k| (k, pairs.clone())).collect(),
+            master_capacities: ids.iter().map(|&k| (k, u64::MAX)).collect(),
+            outgoing_signatures: signatures.clone(),
+            readiness_signatures: signatures,
+            test_keys: ids.iter().map(|&k| (k, PackedVetKdIdentityKeyV3 {
+                version: 3,
+                mpk_digest: k,
+                canister_scope: "X".repeat(256),
+                identity: "0".repeat(64),
+                sk_packed_22bit: ByteBuf::from(vec![0; 29_568]),
+            })).collect(),
+        };
+        let size = cbor2::to_canonical_vec(&op).unwrap().len();
+        assert!(size + 16 * 1024 < MAX_PROPOSAL_BEACON_OP_BYTES, "{size}");
+        assert!(size < crate::validator_rpc::MAX_BEACON_OP_HTTP_BYTES);
+    }
+
+    #[test]
     fn proposer_builds_ephemeral_seeds_and_orders_beacon_pool_ops() {
         use qtn_core::beacon_pke::{
             beacon_pke_decrypt, reconstruct_beacon_round_secret, run_beacon_batch_keygen,
@@ -7997,12 +8035,12 @@ mod tests {
         let (template, schemes) = four_validator_setup(0x51);
         let mut st = QtnConsensusState::new(template, schemes[0].clone());
 
-        // Install a 2-of-3 vetKD committee and active batch 1 covering rounds [1, 5).
+        // Install a 2-of-4 vetKD committee and active batch 1 covering rounds [1, 5).
         let mut l2_seeds = BTreeMap::new();
         let mut l2_pks = BTreeMap::new();
         let mut members = BTreeMap::new();
         let mut share_coms = BTreeMap::new();
-        let roster = vec![1u32, 2, 3];
+        let roster = vec![1u32, 2, 3, 4];
         for &id in &roster {
             let seed = [id as u8 + 0x70; 32];
             let (pk, _) = <fips204::ml_dsa_65::KG as fips204::traits::KeyGen>::keygen_from_seed(&seed);

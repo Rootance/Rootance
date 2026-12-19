@@ -5847,7 +5847,10 @@ pub fn prove_mp12_reshare_accumulate<R: Rng>(
 }
 
 /// On-chain Phase 3 verifier for Module-MP12 `ThresholdKeySlot::VetKd` accumulation (`V04`).
+/// The target epoch preserves the registered public matrix. The proof carries
+/// only its identifiers and cannot supply its own verification key.
 pub fn verify_mp12_reshare_accumulate(
+    committee_mpk: &VetKdIbeMasterPublicKeyV3,
     rotation_id: &[u8; 32],
     target_epoch: u64,
     receiver_id: NodeId,
@@ -5865,6 +5868,10 @@ pub fn verify_mp12_reshare_accumulate(
     let proof: VetKdMp12ReshareAccProofV3 = cbor2::from_slice(acc_proof_bytes)
         .map_err(|e| format!("MP12_ACC_CBOR_DECODE_FAILED: {e}"))?;
 
+    if committee_mpk.rho_a != proof.rho_a || committee_mpk.mpk_digest != proof.mpk_digest {
+        return Err("MP12_ACC_COMMITTEE_MPK_MISMATCH".into());
+    }
+    committee_mpk.validate()?;
     let actual_new_com = proof
         .new_public_anchor
         .anchor_commitment(target_epoch, receiver_id)?;
@@ -5916,15 +5923,6 @@ pub fn verify_mp12_reshare_accumulate(
         return Err("MP12_ACC_LINEAR_YR_COMBINATION_MISMATCH".into());
     }
 
-    let synth_mpk = VetKdIbeMasterPublicKeyV3 {
-        version: 3,
-        threshold: 2,
-        num_parties: 2,
-        dealer_count: dealer_ids.len(),
-        rho_a: proof.rho_a,
-        mpk_digest: proof.mpk_digest,
-        b_packed: Arc::new(ByteBuf::new()),
-    };
     let selftest_tpk = derive_reshare_selftest_tpk(rotation_id, target_epoch, receiver_id);
     let selftest_signers = [receiver_id];
     let selftest_scope = "qtn:vetkd:reshare-selftest:v3";
@@ -5932,7 +5930,7 @@ pub fn verify_mp12_reshare_accumulate(
     let (_, selftest_delta_packed) =
         derive_reshare_selftest_delta_z(rotation_id, target_epoch, receiver_id);
     verify_replica_vetkd_share_proof_with_delta(
-        &synth_mpk,
+        committee_mpk,
         target_epoch,
         new_share_commitment,
         &selftest_signers,

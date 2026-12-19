@@ -12549,6 +12549,7 @@ impl QuantumTrustChain {
                         *receiver_id,
                         &qualified_d,
                         new_share_commitment,
+                        &state.public_key_bytes,
                         acc_proof,
                     )?;
                 }

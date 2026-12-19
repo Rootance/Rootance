@@ -63,8 +63,8 @@ fn headless_chain_with_shares(
     let mut rng = ChaCha20Rng::seed_from_u64(seed);
     let fast = FastConsensusPlane::bootstrap(2, 3, &mut rng);
     let (ica_tr, _) = run_distributed_keygen("qtn-test-ica", 2, 3, &mut rng);
-    let prf = setup_pairwise_prf_network(3, &mut rng);
-    let (vetkd_mpk, shares) = run_pq_vetkd_dkg(2, 3, &prf, &mut rng);
+    let prf = setup_pairwise_prf_network(4, &mut rng);
+    let (vetkd_mpk, shares) = run_pq_vetkd_dkg(2, 4, &prf, &mut rng);
     let empty_cluster = Arc::new(NetworkedP2pCluster::new(
         BTreeMap::new(),
         BTreeMap::new(),
@@ -2148,7 +2148,7 @@ fn vetkd_directory_requires_a_pinned_finalized_key_and_fresh_height() {
     assert!(private.resolve(&chain.chain_id, &key).is_err());
 }
 
-fn setup_3_of_3_l2_committee(
+fn setup_2_of_4_l2_committee(
     chain: &mut QuantumTrustChain,
     rng: &mut ChaCha20Rng,
 ) -> (
@@ -2160,7 +2160,7 @@ fn setup_3_of_3_l2_committee(
     let mut auth_pks = BTreeMap::new();
     let mut members = BTreeMap::new();
     let mut share_coms = BTreeMap::new();
-    for i in 1..=3u32 {
+    for i in 1..=4u32 {
         let mut seed = [0u8; 32];
         rng.fill(&mut seed);
         let (pk, _) = ml_dsa_65::KG::keygen_from_seed(&seed);
@@ -2236,7 +2236,7 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
     chain.beacon_window_slots = 0;
     chain.active_beacon_round_start_height = 0;
 
-    let (l2_seeds, l2_auth_pks) = setup_3_of_3_l2_committee(&mut chain, &mut rng);
+    let (l2_seeds, l2_auth_pks) = setup_2_of_4_l2_committee(&mut chain, &mut rng);
 
     let (val1, _, _) =
         register_pq_account(&mut chain, &mut rng, "val1", 1_000 * MICRO_QTN, 0);
@@ -2263,7 +2263,7 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
 
     // 0. Guardrails: forged wrong-epoch batch must be rejected before registering valid batch 1.
     let (bad_ep_manifest, _, _) =
-        run_beacon_batch_keygen(&chain.chain_id, 99, 99, 1, 4, 2, &[1, 2, 3], &mut rng).unwrap();
+        run_beacon_batch_keygen(&chain.chain_id, 99, 99, 1, 4, 2, &[1, 2, 3, 4], &mut rng).unwrap();
     let mut bad_ep_sigs = BTreeMap::new();
     for nid in [1u32, 2] {
         bad_ep_sigs.insert(
@@ -2282,18 +2282,9 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
         .unwrap_err()
         .contains("BEACON_BATCH_EPOCH_MISMATCH"));
 
-    // 1. Dealerless 2-of-3 batch keygen for rounds 1..=4 (zero MP12 interaction).
-    let (manifest, round_pks, vaults) = run_beacon_batch_keygen(
-        &chain.chain_id,
-        1,
-        1,
-        1,
-        4,
-        2,
-        &[1, 2, 3],
-        &mut rng,
-    )
-    .unwrap();
+    // 1. Dealerless 2-of-4 batch keygen for rounds 1..=4 (zero MP12 interaction).
+    let (manifest, round_pks, vaults) =
+        run_beacon_batch_keygen(&chain.chain_id, 1, 1, 1, 4, 2, &[1, 2, 3, 4], &mut rng).unwrap();
     let mut batch_sigs = BTreeMap::new();
     for nid in [1u32, 2] {
         batch_sigs.insert(
@@ -2360,7 +2351,7 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
         .unwrap();
     // Guardrail: cannot switch batches mid-round once commitments are buffered for round 1!
     let (mid_manifest, mid_pks, _) =
-        run_beacon_batch_keygen(&chain.chain_id, 2, 1, 1, 4, 2, &[1, 2, 3], &mut rng).unwrap();
+        run_beacon_batch_keygen(&chain.chain_id, 2, 1, 1, 4, 2, &[1, 2, 3, 4], &mut rng).unwrap();
     let mut mid_sigs = BTreeMap::new();
     for nid in [1u32, 2] {
         mid_sigs.insert(
@@ -2638,14 +2629,14 @@ fn key_scoped_timelock_utc_archive_isolation_and_replay() {
     chain.beacon_window_blocks = 0;
     chain.beacon_window_slots = 0;
 
-    let (l2_seeds, _) = setup_3_of_3_l2_committee(&mut chain, &mut rng);
+    let (l2_seeds, _) = setup_2_of_4_l2_committee(&mut chain, &mut rng);
 
     // Derive K_1 sharing `rho_a = chain.vetkd_mpk.rho_a` for 30-year tiered `UtcLong`.
-    let prf = setup_pairwise_prf_network(3, &mut rng);
+    let prf = setup_pairwise_prf_network(4, &mut rng);
     let (k1_mpk, k1_shares) = run_pq_vetkd_dkg_with_rho(
         1,
         2,
-        &[1, 2, 3],
+        &[1, 2, 3, 4],
         4,
         &prf,
         *chain.vetkd_mpk.rho_a,
@@ -2665,7 +2656,7 @@ fn key_scoped_timelock_utc_archive_isolation_and_replay() {
         span_years: 30,
         tiered: true,
     };
-    let k1_pairs: BTreeMap<_, _> = [(1, 2), (1, 3), (2, 3)]
+    let k1_pairs: BTreeMap<_, _> = [(1, 2), (1, 3), (2, 3), (1, 4), (2, 4), (3, 4)]
         .into_iter()
         .map(|(i, j)| {
             (
@@ -2916,7 +2907,7 @@ fn registered_master_signed_order_authorization_delivery_archive_and_replay() {
     c.last_block_timestamp_ms = c.genesis_unix_ms;
     c.beacon_window_blocks = 0;
     c.beacon_window_slots = 0;
-    let (seeds, keys) = setup_3_of_3_l2_committee(&mut c, &mut rng);
+    let (seeds, keys) = setup_2_of_4_l2_committee(&mut c, &mut rng);
     let genesis_key = c.vetkd_mpk.master_key_id().unwrap();
     let genesis_committee = c
         .committee_epochs
@@ -2969,9 +2960,9 @@ fn registered_master_signed_order_authorization_delivery_archive_and_replay() {
     let reveal = derive_randao_step(&randao_seed, &c.chain_id, alice, 0).0;
     let initial = compute_randao_commit(&c.chain_id, alice, 0, &reveal);
     c.accounts.get_mut(&alice).unwrap().randao_commit = initial.into();
-    let books = setup_pairwise_prf_network(3, &mut rng);
+    let books = setup_pairwise_prf_network(4, &mut rng);
     let (mpk, shares) =
-        run_pq_vetkd_dkg_with_rho(1, 2, &[1, 2, 3], 2, &books, *c.vetkd_mpk.rho_a, &mut rng)
+        run_pq_vetkd_dkg_with_rho(1, 2, &[1, 2, 3, 4], 2, &books, *c.vetkd_mpk.rho_a, &mut rng)
             .unwrap();
     let key = mpk.master_key_id().unwrap();
     let anchors: BTreeMap<_, _> = shares
@@ -2983,7 +2974,7 @@ fn registered_master_signed_order_authorization_delivery_archive_and_replay() {
             )
         })
         .collect();
-    let pair_roots = [(1, 2), (1, 3), (2, 3)]
+    let pair_roots = [(1, 2), (1, 3), (2, 3), (1, 4), (2, 4), (3, 4)]
         .map(|(i, j)| {
             (
                 (i, j),
@@ -3412,10 +3403,10 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     chain.beacon_window_blocks = 0;
     chain.beacon_window_slots = 0;
 
-    let (l2_seeds, _) = setup_3_of_3_l2_committee(&mut chain, &mut rng);
+    let (l2_seeds, _) = setup_2_of_4_l2_committee(&mut chain, &mut rng);
     let rho = *chain.vetkd_mpk.rho_a;
     let chain_id_for_master = chain.chain_id.clone();
-    let prf_e1 = setup_pairwise_prf_network(3, &mut rng);
+    let prf_e1 = setup_pairwise_prf_network(4, &mut rng);
 
     let sign_quorum = |digest: &[u8; 32], domain: &[u8]| -> BTreeMap<u32, ByteBuf> {
         let mut sigs = BTreeMap::new();
@@ -3434,7 +3425,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
                        rho_val: [u8; 32],
                        r: &mut ChaCha20Rng| {
         let (mpk, shares) =
-            run_pq_vetkd_dkg_with_rho(1, 2, &[1, 2, 3], 2, &prf_e1, rho_val, r).unwrap();
+            run_pq_vetkd_dkg_with_rho(1, 2, &[1, 2, 3, 4], 2, &prf_e1, rho_val, r).unwrap();
         let kid = mpk.master_key_id().unwrap();
         let anchors: BTreeMap<u32, ByteArray<32>> = shares
             .iter()
@@ -3445,7 +3436,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
                 )
             })
             .collect();
-        let pair_roots: BTreeMap<_, _> = [(1, 2), (1, 3), (2, 3)]
+        let pair_roots: BTreeMap<_, _> = [(1, 2), (1, 3), (2, 3), (1, 4), (2, 4), (3, 4)]
             .into_iter()
             .map(|(i, j)| {
                 (
@@ -3706,7 +3697,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     // 4. Cross-epoch batch handover (epoch 1 -> epoch 2) across ALL 3 live masters (K1, K2, K3).
     // Canonical 8-limb KoalaBear Poseidon2 digests (`< 2,130,706,433` per limb, `P1-6`).
     let make_epoch2_anchors = |tag: u8| -> BTreeMap<u32, ByteArray<32>> {
-        [1u32, 2, 3]
+        [1u32, 2, 3, 4]
             .into_iter()
             .map(|nid| {
                 let d = qtn_zk::vetkd_air::pair::derive(&[tag; 32], &[nid as u8; 32]);
@@ -3728,6 +3719,9 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
                     ((1, 2), [1; 32].into()),
                     ((1, 3), [2; 32].into()),
                     ((2, 3), [3; 32].into()),
+                    ((1, 4), [4; 32].into()),
+                    ((2, 4), [5; 32].into()),
+                    ((3, 4), [6; 32].into()),
                 ]),
             )
         })
@@ -4162,7 +4156,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     );
 
     // `[P1-6]`: Non-canonical Poseidon2 anchor bytes (`0xFF >= Q_KOALA`) MUST be rejected!
-    let bad_poseidon_anchors: BTreeMap<u32, ByteArray<32>> = [1u32, 2, 3]
+    let bad_poseidon_anchors: BTreeMap<u32, ByteArray<32>> = [1u32, 2, 3, 4]
         .into_iter()
         .map(|nid| (nid, ByteArray::new([0xFF; 32])))
         .collect();
@@ -4416,7 +4410,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
     c.last_block_timestamp_ms = c.genesis_unix_ms;
     c.beacon_window_blocks = 0;
     c.beacon_window_slots = 0;
-    let (seeds, keys) = setup_3_of_3_l2_committee(&mut c, &mut rng);
+    let (seeds, keys) = setup_2_of_4_l2_committee(&mut c, &mut rng);
     let genesis_key = c.vetkd_mpk.master_key_id().unwrap();
     let genesis_committee = c
         .committee_epochs
@@ -4475,10 +4469,17 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
     c.accounts.get_mut(&alice).unwrap().randao_commit =
         compute_randao_commit(&c.chain_id, alice, 0, &reveal0).into();
 
-    let books1 = setup_pairwise_prf_network(3, &mut rng);
-    let (mpk, shares1) =
-        run_pq_vetkd_dkg_with_rho(1, 2, &[1, 2, 3], 3, &books1, *c.vetkd_mpk.rho_a, &mut rng)
-            .unwrap();
+    let books1 = setup_pairwise_prf_network(4, &mut rng);
+    let (mpk, shares1) = run_pq_vetkd_dkg_with_rho(
+        1,
+        2,
+        &[1, 2, 3, 4],
+        3,
+        &books1,
+        *c.vetkd_mpk.rho_a,
+        &mut rng,
+    )
+    .unwrap();
     let key = mpk.master_key_id().unwrap();
     let anchors1: BTreeMap<_, _> = shares1
         .iter()
@@ -4489,7 +4490,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
             )
         })
         .collect();
-    let pairs1: BTreeMap<_, _> = [(1, 2), (1, 3), (2, 3)]
+    let pairs1: BTreeMap<_, _> = [(1, 2), (1, 3), (2, 3), (1, 4), (2, 4), (3, 4)]
         .into_iter()
         .map(|(i, j)| {
             (
@@ -4660,7 +4661,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
 
     // Block 3 (`[P0-1]` regression!): Activate Epoch 2 BEFORE `CompleteVetKdBatchHandover(2)`!
     // Stage a finalized SelfTest rotation on `ThresholdKeySlot::VetKd` and execute `ActivateResharedEpoch`.
-    let books2 = setup_pairwise_prf_network(3, &mut rng);
+    let books2 = setup_pairwise_prf_network(4, &mut rng);
     let shares2: BTreeMap<_, _> = shares1
         .iter()
         .map(|(&id, sh)| {
@@ -4679,7 +4680,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
             .unwrap();
         let mut target_pairs = BTreeMap::new();
         let mut target_pair_versions = BTreeMap::new();
-        for (i, j) in [(1u32, 2u32), (1, 3), (2, 3)] {
+        for (i, j) in [(1u32, 2u32), (1, 3), (2, 3), (1, 4), (2, 4), (3, 4)] {
             target_pair_versions.insert((i, j), 2);
             target_pairs.insert(
                 (i, j),
@@ -4828,7 +4829,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
             )
         })
         .collect();
-    let pairs2: BTreeMap<_, _> = [(1u32, 2u32), (1, 3), (2, 3)]
+    let pairs2: BTreeMap<_, _> = [(1u32, 2u32), (1, 3), (2, 3), (1, 4), (2, 4), (3, 4)]
         .into_iter()
         .map(|(i, j)| {
             (
@@ -5332,12 +5333,12 @@ fn ephemeral_batch_switch_prunes_superseded_batch_and_supports_rollback() {
     let (mut chain, mut rng) = build_headless_test_chain(0xBE4C_9001);
     chain.beacon_window_blocks = 3;
     chain.beacon_window_slots = 0;
-    let (l2_seeds, _) = setup_3_of_3_l2_committee(&mut chain, &mut rng);
+    let (l2_seeds, _) = setup_2_of_4_l2_committee(&mut chain, &mut rng);
     let chain_id = chain.chain_id.clone();
 
     let make_batch = |batch_id: u64, rng: &mut ChaCha20Rng| {
         let (manifest, pks, _) =
-            run_beacon_batch_keygen(&chain_id, batch_id, 1, 1, 4, 2, &[1, 2, 3], rng).unwrap();
+            run_beacon_batch_keygen(&chain_id, batch_id, 1, 1, 4, 2, &[1, 2, 3, 4], rng).unwrap();
         let mut sigs = BTreeMap::new();
         for nid in [1u32, 2, 3] {
             sigs.insert(
@@ -5368,7 +5369,7 @@ fn ephemeral_batch_switch_prunes_superseded_batch_and_supports_rollback() {
     let batch2 = make_batch(2, &mut rng);
     let mut premature = batch2.clone();
     let (manifest, pks, _) =
-        run_beacon_batch_keygen(&chain_id, 2, 1, 2, 4, 2, &[1, 2, 3], &mut rng).unwrap();
+        run_beacon_batch_keygen(&chain_id, 2, 1, 2, 4, 2, &[1, 2, 3, 4], &mut rng).unwrap();
     premature.manifest = manifest;
     premature.round_pks = pks.values().map(|(pk, _)| pk.pk_packed.clone()).collect();
     for (nid, sig) in &mut premature.committee_signatures {

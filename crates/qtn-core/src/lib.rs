@@ -8214,7 +8214,7 @@ mod tests {
         let proposer = AccountId::GATEWAY_PROPOSER;
 
         // ---------------------------------------------------------------------
-        // PART 1: Full PQ-vetKD (52-bit Q_C) On-Chain Plonky3 Resharing (2-of-3 -> 3-of-4)
+        // PART 1: Full PQ-vetKD (52-bit Q_C) On-Chain Plonky3 Resharing (2-of-4 -> 3-of-4)
         // ---------------------------------------------------------------------
         let mut signers = Vec::new();
         for idx in 1..=5u8 {
@@ -8252,16 +8252,16 @@ mod tests {
         }
         let _ = chain.produce_and_finalize_block(proposer, reg_txs).unwrap();
 
-        // Boot epoch 1 (2-of-3) PQ-vetKD DKG and encrypt a secret BEFORE resharing!
-        let prf1 = setup_pairwise_prf_network(3, &mut rng);
-        let (mpk1, reps1) = run_pq_vetkd_dkg(2, 3, &prf1, &mut rng);
+        // Boot epoch 1 (2-of-4) PQ-vetKD DKG and encrypt a secret BEFORE resharing!
+        let prf1 = setup_pairwise_prf_network(4, &mut rng);
+        let (mpk1, reps1) = run_pq_vetkd_dkg(2, 4, &prf1, &mut rng);
         let secret_msg = b"QNT-M2-VetKD-Post-Reshare-Continuity-Secret!";
         let scope = "qtn-m2-test-scope";
         let identity = "alice:vault";
         let ct_before_reshare = pq_vetkd_encrypt(&mpk1, scope, identity, secret_msg, &mut rng);
         let mpk_cbor = cbor2::to_canonical_vec(&mpk1).unwrap();
 
-        let vk_comms1: BTreeMap<NodeId, ByteArray<32>> = (1..=3u32)
+        let vk_comms1: BTreeMap<NodeId, ByteArray<32>> = (1..=4u32)
             .map(|id| {
                 let c = reps1[&id]
                     .public_anchor
@@ -8277,7 +8277,7 @@ mod tests {
                 epoch: 1,
                 threshold: 2,
                 public_key_bytes: ByteBuf::from(mpk_cbor.clone()),
-                members: [(1, signers[0].0), (2, signers[1].0), (3, signers[2].0)].into(),
+                members: (1..=4u32).map(|id| (id, signers[id as usize - 1].0)).collect(),
                 share_commitments: vk_comms1.clone(),
                 pending_reshare: None,
                 pair_versions: BTreeMap::new(),
@@ -8286,7 +8286,7 @@ mod tests {
             })
             .unwrap();
 
-        // Propose 2-of-3 -> 3-of-4 VetKd rotation onto {s1, s2, s4, s5} (including non-contiguous NodeId = 25 > 20!).
+        // Propose 2-of-4 -> 3-of-4 VetKd rotation onto {s1, s2, s4, s5} (including non-contiguous NodeId = 25 > 20!).
         let target_idx = [(1u32, 0usize), (2, 1), (4, 3), (25, 4)];
         let target_members: BTreeMap<NodeId, AccountId> = target_idx
             .iter()
@@ -8504,6 +8504,19 @@ mod tests {
                 &mut rng,
             )
             .unwrap();
+            if rid == target_idx[0].0 {
+                let qualified = q_dealers.iter()
+                    .map(|&id| (id, *d_snap[&id].subshare_commitments[&rid]))
+                    .collect();
+                let mut other = mpk1.clone();
+                other.mpk_digest[0] ^= 1;
+                assert_eq!(
+                    crate::pq_vetkd::verify_mp12_reshare_accumulate(
+                        &other, &rotation_id, 2, rid, &qualified, &ncom, &acc_prf,
+                    ).unwrap_err(),
+                    "MP12_ACC_COMMITTEE_MPK_MISMATCH"
+                );
+            }
             // Round-trip through v23 vault binary format and verify every secret opening (`V14`/`Z07`):
             let vault_bytes = crate::committee::vetkd_share_to_vault_bytes(new_rep);
             let verified_com =

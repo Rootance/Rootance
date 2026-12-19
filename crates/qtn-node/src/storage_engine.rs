@@ -3755,7 +3755,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         if let Some(r) = state.pending_reshare {
             accounts.extend(r.target_members.values().copied());
         }
-        if accounts.len() > 32 {
+        // A completely disjoint rotation needs proofs for both rosters.
+        let max_accounts = if slot == ThresholdKeySlot::VetKd { 2 * 31 } else { 32 };
+        if accounts.len() > max_accounts {
             return Err("invalid proof roster".into());
         }
         for a in accounts {

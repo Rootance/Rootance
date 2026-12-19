@@ -2775,7 +2775,8 @@ mod tests {
         let mut l2_seeds = BTreeMap::new();
         let mut l2_members = BTreeMap::new();
         let mut l2_coms = BTreeMap::new();
-        for nid in [1u32, 2] {
+        let pairs = [(1u32, 2u32), (1, 3), (1, 4), (2, 3), (2, 4), (3, 4)];
+        for nid in [1u32, 2, 3, 4] {
             let seed = [0x90 + nid as u8; 32];
             let l2_sk = MlDsa65PrivateKey::from_seed_bytes(seed);
             let l2_pk = *l2_sk.raw_pk_bytes();
@@ -2823,8 +2824,11 @@ mod tests {
                 share_commitments: l2_coms,
                 pending_reshare: None,
                 transport_keys: BTreeMap::new(),
-                pair_versions: BTreeMap::from([((1, 2), 1)]),
-                pairwise_seed_commitments: BTreeMap::from([((1, 2), ByteArray::new([0x01; 32]))]),
+                pair_versions: pairs.into_iter().map(|pair| (pair, 1)).collect(),
+                pairwise_seed_commitments: pairs
+                    .into_iter()
+                    .map(|pair| (pair, ByteArray::new([0x01; 32])))
+                    .collect(),
                 active_signing_disputes: BTreeMap::new(),
             })
             .unwrap();
@@ -2832,11 +2836,11 @@ mod tests {
         // Keep legacy `K_0` `vetkd_policy == None` to verify `[P0-2]` Simplex multi-master RPCs!
         genesis_chain.threshold_accounting.vetkd_policy = None;
         let legacy_k0_id = *genesis_chain.threshold_accounting.master.master_key_id;
-        let books_k1 = qtn_core::shamir::setup_pairwise_prf_network(2, &mut vetkd_rng);
+        let books_k1 = qtn_core::shamir::setup_pairwise_prf_network(4, &mut vetkd_rng);
         let (k1_mpk, k1_shares) = qtn_core::pq_vetkd::run_pq_vetkd_dkg_with_rho(
             1,
             2,
-            &[1, 2],
+            &[1, 2, 3, 4],
             2,
             &books_k1,
             *genesis_chain.vetkd_mpk.rho_a,
@@ -2874,20 +2878,21 @@ mod tests {
             .unwrap(),
             epoch_slots_used: BTreeMap::new(),
             epoch_pool_capacity: [(1, 2)].into(),
-            pair_commitments: BTreeMap::from([(
-                (1, 2),
-                ByteArray::new(
-                    qtn_core::pq_vetkd::protocol::epoch_pair_commitment(
+            pair_commitments: pairs
+                .into_iter()
+                .map(|(i, j)| {
+                    let root = qtn_core::pq_vetkd::protocol::epoch_pair_commitment(
                         &genesis_chain.chain_id,
                         &k1_id,
                         1,
-                        (1, 2),
+                        (i, j),
                         1,
-                        books_k1[&1].peer_seed(2).unwrap(),
+                        books_k1[&i].peer_seed(j).unwrap(),
                     )
-                    .unwrap(),
-                ),
-            )]),
+                    .unwrap();
+                    ((i, j), ByteArray::new(root))
+                })
+                .collect(),
             prior_anchor_generations: BTreeMap::new(),
             retired_effective_height: None,
             authority: None,

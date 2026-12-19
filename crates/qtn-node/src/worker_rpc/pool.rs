@@ -118,7 +118,104 @@ fn pool_output(state: &CommitteeEpochState, headers: &Headers) -> Result<Id, Str
     .map(Id::new)
 }
 
+fn agreed_refill_cursor(reports: &[Vec<u8>], n: usize, start: u64) -> Result<u64, String> {
+    if reports.len() != n || n == 0 {
+        return Err("missing refill cursors".into());
+    }
+    reports.iter().try_fold(0, |max, raw| {
+        let cursor = u64::from_be_bytes(
+            raw.as_slice()
+                .try_into()
+                .map_err(|_| "invalid refill cursor")?,
+        );
+        if cursor > start {
+            return Err("refill cursor exceeds capacity".into());
+        }
+        Ok(max.max(cursor))
+    })
+}
+
 impl WorkerNetwork {
+    /// Re-read the finalized cursor after generation. The high-water mark
+    /// reported by peers is a synchronization hint, never proof of consumption.
+    fn refill_cursor<E: Context>(
+        &self,
+        v: &IsolatedSignerVault<E>,
+        pending: &PendingPool,
+        actor: &mut impl TrapdoorMpcChannel,
+    ) -> Result<u64, String> {
+        let node = v.data.node_id;
+        let epoch = pending.state.epoch;
+        let chain = &self.genesis.chain_id;
+        let action = if let Some(id) = pending.master_key_id {
+            let intent = hash(
+                "ReplenishVetKdMasterPool",
+                &(chain, id, epoch, pending.capacity),
+            )?;
+            action_digest("ReplenishVetKdMasterPool", node, &intent)?
+        } else {
+            let intent = hash("ReplenishVetKdPool", &(chain, epoch, pending.capacity))?;
+            action_digest("ReplenishVetKdPool", node, &intent)?
+        };
+        let read = || -> Result<u64, String> {
+            let (head, proofs) = self.fresh(v, 0, action)?;
+            let DecodedStateEntry::CommitteeEpoch(base) =
+                head.lookup(&proofs, comm_state_key(Slot::VetKd))?
+            else { return Err("missing refill committee".into()) };
+            let DecodedStateEntry::Global(g) = head.lookup(&proofs, global_state_key())?
+            else { return Err("missing refill accounting".into()) };
+            let usage = &g.threshold_accounting;
+            usage.validate(self.genesis.vetkd_mpk.master_key_id()?)?;
+            if !usage.signed_genesis || base.epoch != epoch || base.pending_reshare.is_some() {
+                return Err("refill committee changed".into());
+            }
+            let (state, capacity, used) = if let Some(id) = pending.master_key_id {
+                let DecodedStateEntry::VetKdMaster(rec) = head.lookup(&proofs, vetkd_master_state_key(&id))?
+                else { return Err("missing finalized refill key".into()) };
+                if rec.master_key_id != id || rec.activated_epoch != epoch
+                    || matches!(rec.status, qtn_core::pq_vetkd::lifecycle::MasterLifecycleStatus::Retired { .. }) {
+                    return Err("registered refill key changed".into());
+                }
+                (
+                    rec.order_committee(&base)?,
+                    rec.pool_capacity(),
+                    rec.epoch_slots_used.get(&epoch).copied().unwrap_or(0),
+                )
+            } else {
+                usage.require_active(Some(&base), Slot::VetKd)?;
+                if usage.master.retired {
+                    return Err("retired refill key".into());
+                }
+                (
+                    base,
+                    usage.vetkd_epoch_pool_capacity(epoch),
+                    usage.vetkd_epoch_used.get(&epoch).copied().unwrap_or(0),
+                )
+            };
+            if capacity != pending.start
+                || state != pending.state
+                || !(pending.first_unused..=capacity).contains(&used)
+            {
+                return Err("finalized refill state changed".into());
+            }
+            head.still_fresh()?;
+            Ok(used)
+        };
+        let mut local = read()?;
+        let reports = actor.broadcast_public(56, &local.to_be_bytes())?;
+        let target = agreed_refill_cursor(&reports, pending.state.members.len(), pending.start)?;
+        for _ in 0..3 {
+            if local >= target {
+                return Ok(target);
+            }
+            local = read()?;
+        }
+        if local < target {
+            return Err("unconfirmed peer refill cursor".into());
+        }
+        Ok(target)
+    }
+
     /// Keep serving the old pool until the exact new commitments are finalized.
     pub async fn reconcile_pool<E: Context>(
         &self,
@@ -565,6 +662,11 @@ impl WorkerNetwork {
         if v.data.epoch != epoch || !v.imported_mode() || v.pending_rotation()?.is_some() {
             return Err("master pool epoch changed".into());
         }
+        let cursor = if generated.is_some() {
+            self.refill_cursor(v, &pending, &mut actor)?
+        } else {
+            pending.first_unused
+        };
         let (local, saved_output) = if let Some(ref mut rep) = generated {
             // A concurrent Sweep may have retired historical slots while MPC ran.
             let retain_slot = |id: &u64| {
@@ -603,7 +705,7 @@ impl WorkerNetwork {
                 pending.start..new_capacity,
                 &rep.public_anchor,
                 None,
-                Some((&existing.public_anchor, &state.share_commitments, pending.first_unused)),
+                Some((&existing.public_anchor, &state.share_commitments, cursor)),
             )?;
             checked.into_values().map(|v| v.to_vec()).collect()
         } else {
@@ -916,7 +1018,7 @@ impl WorkerNetwork {
         pass: &[u8],
         mut pending: PendingPool,
     ) -> Result<SystemPrimitivePayload, String> {
-        let (mut actor, generated) = pending
+        let (mut actor, mut generated) = pending
             .generation
             .take()
             .ok_or("missing refill task")?
@@ -938,6 +1040,21 @@ impl WorkerNetwork {
         let chain = &self.genesis.chain_id;
         let master = self.genesis.vetkd_mpk.for_epoch(state)?;
         let sk = MlDsa65PrivateKey::from_seed_bytes(*v.data.auth_sk_seed);
+        let cursor = if let Some(rep) = generated.as_mut() {
+            let cursor = self.refill_cursor(v, &pending, &mut actor)?;
+            let present: BTreeSet<_> = rep.public_anchor.perturb_commitments.keys().copied()
+                .filter(|&slot| (start..new_capacity).contains(&slot) || v.has_slot_record(rep, slot))
+                .collect();
+            rep.public_anchor
+                .perturb_commitments
+                .retain(|slot, _| present.contains(slot));
+            rep.public_anchor
+                .pool_v_off_packed
+                .retain(|slot, _| present.contains(slot));
+            cursor
+        } else {
+            pending.first_unused
+        };
         let old_output = resume
             .as_ref()
             .and_then(|n| n.offline.as_ref())
@@ -972,7 +1089,7 @@ impl WorkerNetwork {
                 pending.start..new_capacity,
                 &rep.public_anchor,
                 None,
-                Some((&existing.public_anchor, &state.share_commitments, pending.first_unused)),
+                Some((&existing.public_anchor, &state.share_commitments, cursor)),
             )?;
             checked.into_values().map(|v| v.to_vec()).collect()
         } else {
@@ -1039,6 +1156,19 @@ impl WorkerNetwork {
 }
 
 #[cfg(test)]
+#[test]
+fn refill_cursor_requires_complete_bounded_reports() {
+    let mut reports: Vec<_> = [48u64, 49, 48, 49]
+        .into_iter()
+        .map(|n| n.to_be_bytes().to_vec())
+        .collect();
+    assert_eq!(agreed_refill_cursor(&reports, 4, 64).unwrap(), 49);
+    assert!(agreed_refill_cursor(&reports, 5, 64).is_err());
+    assert!(agreed_refill_cursor(&reports, 4, 48).is_err());
+    reports[0].pop();
+    assert!(agreed_refill_cursor(&reports, 4, 64).is_err());
+}
+
 #[test]
 fn dev_epoch_refills_and_repairs_a_single_missing_factor() {
     use qtn_core::{
