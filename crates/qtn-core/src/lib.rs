@@ -9949,10 +9949,12 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.accepted_txs.len(), 1, "{:?}", outcome.rejected_txs);
         assert_eq!(outcome.accepted_txs[0].signing_digest(), a.signing_digest());
+        // `a`'s in-block hold may still release its unused attempts, so the proposer defers `b`
+        // as transient (kept in the mempool) instead of evicting it as permanently out of capacity.
         for (r, reason) in outcome.rejected_txs.iter().zip([
             "UNKNOWN_MASTER",
             "TIMELOCK_LOCKED",
-            "NO_UNRESERVED_CAPACITY",
+            "VETKD_MASTER_CAPACITY_BUSY",
         ]) {
             assert!(r.4.contains(reason), "{r:?}");
         }

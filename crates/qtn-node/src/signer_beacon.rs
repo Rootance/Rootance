@@ -3101,7 +3101,13 @@ pub(crate) mod tests {
             SYNC_DIR_TEST_CALLS.get() > before_unlink,
             "replay must first sync the visible intent"
         );
-        assert!(!r6_10.exists(), "round 10 was already unlinked before crash");
+        // Revealing batch 6 also retires every older batch. Batch 5's header is the first
+        // queued unlink, so the simulated crash lands before round 10 is removed.
+        assert!(
+            !vault_path(&dir, 5).exists(),
+            "the first queued target was already unlinked before crash"
+        );
+        assert!(r6_10.is_file(), "the crash interrupted the remaining unlinks");
         assert!(load_pending_erasures(&dir).unwrap().unwrap().needs_dir_sync);
         let syncs_before_restart = SYNC_DIR_TEST_CALLS.get();
         reveal(chain_id, &m1, &dir, 6, 11, &root6).unwrap();
@@ -3114,6 +3120,10 @@ pub(crate) mod tests {
         assert!(
             !pending_erase_path(&dir).exists(),
             "P2-5: pending-erase.cbor must be cleared after durable sync_dir"
+        );
+        assert!(
+            !r6_10.exists() && !tagged_round_share_path(&dir, 5, &tag5, 11).exists(),
+            "P2-5: the restart must finish every journaled unlink, including retired batch 5"
         );
 
         // 4. `P2-7`: `recover_persisted_accept` recovers persisted `(share_root, transcript_root)`
@@ -3136,8 +3146,8 @@ pub(crate) mod tests {
         let syncs_after_rec = SYNC_DIR_TEST_CALLS.get();
         assert_eq!((rec_root7, rec_tr7), (root7, tr7));
         assert!(syncs_after_rec > syncs_before_rec);
-        // Accepting candidate 7 without a finalized active batch cannot retire batch 5.
-        reveal(chain_id, &m1, &dir, 5, 11, &root5).unwrap();
+        // Accepting candidate 7 without a finalized active batch cannot retire batch 6.
+        reveal(chain_id, &m1, &dir, 6, 11, &root6).unwrap();
         let mut wrong_params = p7.clone();
         wrong_params.start_round = 11;
         assert!(recover_persisted_accept(chain_id, &m1, &dir, &wrong_params).is_err());
