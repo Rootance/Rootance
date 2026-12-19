@@ -117,6 +117,7 @@ pub const AIR_ID_SIGN_DISPUTE: u8 = 7;
 pub const AIR_ID_PAIR_SEED_DERIVE: u8 = 8;
 pub const AIR_ID_FINALITY_AGGREGATE: u8 = 9;
 pub const AIR_ID_BEACON_SHORTNESS: u8 = 10;
+pub const AIR_ID_VETKD_ANCHOR_CHECK: u8 = 11;
 
 /// Unified V3 KoalaBear STARK proof envelope (RFC 8949 §4.2 deterministic CBOR, zero nested
 /// double-`postcard` wrapping).

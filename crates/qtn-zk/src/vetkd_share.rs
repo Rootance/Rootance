@@ -45,7 +45,7 @@ use crate::poseidon::{
 use crate::secret_trace::{wipe, SecretVec, ZeroizingFlatMatrix};
 use crate::stark_config::{
     prover_johnson_stark_config, verifier_johnson_stark_config, Challenge, Val,
-    AIR_ID_VETKD_EXTRACT_SHARE,
+    AIR_ID_VETKD_ANCHOR_CHECK, AIR_ID_VETKD_EXTRACT_SHARE,
 };
 use crate::threshold::MAX_PROOF;
 use p3_field::{
@@ -818,6 +818,15 @@ pub fn compute_mp12_fq5_combined_quotient_ntt512(
     wit: &VetKdExtractWitnessV3<'_>,
     gamma: Fq5Mp12,
 ) -> [[u32; 256]; VETKD_MP12_QUOT_POLYS] {
+    combined_quotient(stmt, wit, gamma, false)
+}
+
+fn combined_quotient(
+    stmt: &VetKdExtractStatementV3<'_>,
+    wit: &VetKdExtractWitnessV3<'_>,
+    gamma: Fq5Mp12,
+    anchor_check: bool,
+) -> [[u32; 256]; VETKD_MP12_QUOT_POLYS] {
     let pre = compute_prereduced_public_polys(stmt);
 
     // Precompute powers `gamma^0 .. gamma^139`.
@@ -921,21 +930,25 @@ pub fn compute_mp12_fq5_combined_quotient_ntt512(
     }
 
     // 2. Trapdoor `l in 0..12`: `(y_{0,l,lo15} + 32768 * y_{0,l,hi15} - mu * p_{0,l}) mod Q` * `T_trap[l](X)`.
-    for l in 0..VETKD_M0_MP12 {
-        let mut diff_ntt = [0u32; 512];
-        for m in 0..256 {
-            let y_val = wit.y_share_polys[l][m];
-            let y_recomb = add_mp12(y_val & 0x7FFF, mul_mp12(32768, y_val >> 15));
-            let mu_p = mul_mp12(stmt.mu_lagrange, wit.perturb_polys[l][m]);
-            diff_ntt[m] = sub_mp12(y_recomb, mu_p);
-        }
-        mp12_ntt512_forward(&mut diff_ntt);
+    // In the anchor proof y0 is a precommitted one-time mask, added
+    // coefficient-wise. It contributes no polynomial wraparound.
+    if !anchor_check {
+        for l in 0..VETKD_M0_MP12 {
+            let mut diff_ntt = [0u32; 512];
+            for m in 0..256 {
+                let y_val = wit.y_share_polys[l][m];
+                let y_recomb = add_mp12(y_val & 0x7FFF, mul_mp12(32768, y_val >> 15));
+                let mu_p = mul_mp12(stmt.mu_lagrange, wit.perturb_polys[l][m]);
+                diff_ntt[m] = sub_mp12(y_recomb, mu_p);
+            }
+            mp12_ntt512_forward(&mut diff_ntt);
 
-        for row in 0..VETKD_K_MP12 {
-            add_weighted_conv(&diff_ntt, &stmt.a0_polys[row][l], gp[122 + row]);
-        }
-        for row in 0..VETKD_BIND_ROWS_MP12 {
-            add_weighted_conv(&diff_ntt, &stmt.a_bind_polys[row][l], gp[128 + row]);
+            for row in 0..VETKD_K_MP12 {
+                add_weighted_conv(&diff_ntt, &stmt.a0_polys[row][l], gp[122 + row]);
+            }
+            for row in 0..VETKD_BIND_ROWS_MP12 {
+                add_weighted_conv(&diff_ntt, &stmt.a_bind_polys[row][l], gp[128 + row]);
+            }
         }
     }
 
@@ -1021,7 +1034,29 @@ struct PreparedExtractInputs {
     target_sum: Fq5Mp12,
 }
 
-fn prepare_extract_inputs(stmt: &VetKdExtractStatementV3<'_>) -> Result<PreparedExtractInputs, String> {
+fn prepare_extract_inputs(
+    stmt: &VetKdExtractStatementV3<'_>,
+) -> Result<PreparedExtractInputs, String> {
+    prepare_inputs(stmt, None)
+}
+
+/// Use the existing committed trit and polynomial traces in a separate
+/// proof domain. The offline verifier supplies two six-row public targets.
+/// No flag from an untrusted proof selects the extraction relation.
+type PadTarget = [[u32; 256]; VETKD_BIND_ROWS_MP12];
+
+fn prepare_inputs(
+    stmt: &VetKdExtractStatementV3<'_>,
+    pad_target: Option<&PadTarget>,
+) -> Result<PreparedExtractInputs, String> {
+    if let Some(target) = pad_target {
+        if stmt.mu_lagrange != 0
+            || stmt.lambda_lagrange != 1
+            || target.iter().flatten().any(|&c| u64::from(c) >= Q_MP12)
+        {
+            return Err("INVALID_MP12_ANCHOR_TARGET".into());
+        }
+    }
     if stmt.node_id == 0 {
         return Err("INVALID_EXTRACT_NODE_ID_ZERO".into());
     }
@@ -1130,7 +1165,13 @@ fn prepare_extract_inputs(stmt: &VetKdExtractStatementV3<'_>) -> Result<Prepared
     group_gs[48] = gamma3;
 
     let neg_mu = sub_mp12(0, stmt.mu_lagrange);
-    let delta_u32 = VETKD_TPK_DELTA as u32;
+    // Offline checks have no ciphertext. The high 30 y polynomials
+    // equal public z, while C_aux0 commits to the low 12 before the coin.
+    let delta_u32 = if pad_target.is_some() {
+        0
+    } else {
+        VETKD_TPK_DELTA as u32
+    };
     for l in 0..12 {
         let mut tl = Fq5Mp12::ZERO;
         for row in 0..6 {
@@ -1142,6 +1183,11 @@ fn prepare_extract_inputs(stmt: &VetKdExtractStatementV3<'_>) -> Result<Prepared
             tl = tl.add(gp[128 + row].mul(ab_rl));
         }
 
+        if pad_target.is_some() {
+            // Equations 134..140 check M0 + H*p. Equations 128..134 check
+            // M1 + (S_pad*A_pad + E_pad)*z. Each mask has six rows.
+            tl = if l < 6 { gp[134 + l] } else { gp[128 + l - 6] };
+        }
         w_starts[49 + 2 * l] = tl.add(gp[98 + 2 * l].scale(delta_u32));
         w_starts[49 + 2 * l + 1] = tl.scale(32768).add(gp[98 + 2 * l + 1].scale(delta_u32));
         w_starts[73 + l] = tl.scale(neg_mu);
@@ -1203,7 +1249,8 @@ fn prepare_extract_inputs(stmt: &VetKdExtractStatementV3<'_>) -> Result<Prepared
         target_sum = target_sum.add(gp[122 + row].mul(yrz));
     }
     for row in 0..6 {
-        let zrz = Fq5Mp12::eval_poly_u32(&pre.zr_z[row], alpha).scale(stmt.lambda_lagrange);
+        let target = pad_target.unwrap_or(&pre.zr_z);
+        let zrz = Fq5Mp12::eval_poly_u32(&target[row], alpha).scale(stmt.lambda_lagrange);
         target_sum = target_sum.add(gp[128 + row].mul(zrz));
     }
 
@@ -2882,8 +2929,34 @@ pub fn prove_vetkd_extract_share(
     stmt_template: &VetKdExtractStatementV3<'_>,
     wit: &VetKdExtractWitnessV3<'_>,
 ) -> Result<([u8; 32], [u8; 32], Vec<u8>), String> {
-    let expected_pad_com =
-        compute_mp12_ternary_pad_commitment(stmt_template.epoch, stmt_template.node_id, wit.pad_trit_polys, wit.salt_pad)?;
+    prove_relation(stmt_template, wit, None)
+}
+
+/// Offline proof of the two masked projections. The caller fixes both
+/// commitments, the projection matrices and the challenge in the transcript.
+pub fn prove_vetkd_anchor_check(
+    stmt: &VetKdExtractStatementV3<'_>,
+    wit: &VetKdExtractWitnessV3<'_>,
+    target: &PadTarget,
+) -> Result<([u8; 32], Vec<u8>), String> {
+    let (aux, quot, proof) = prove_relation(stmt, wit, Some(target))?;
+    if aux != stmt.session_aux_commitment {
+        return Err("ANCHOR_MASK_COMMITMENT_MISMATCH".into());
+    }
+    Ok((quot, proof))
+}
+
+fn prove_relation(
+    stmt_template: &VetKdExtractStatementV3<'_>,
+    wit: &VetKdExtractWitnessV3<'_>,
+    pad_target: Option<&PadTarget>,
+) -> Result<([u8; 32], [u8; 32], Vec<u8>), String> {
+    let expected_pad_com = compute_mp12_ternary_pad_commitment(
+        stmt_template.epoch,
+        stmt_template.node_id,
+        wit.pad_trit_polys,
+        wit.salt_pad,
+    )?;
     if expected_pad_com != stmt_template.epoch_pad_commitment {
         return Err("EPOCH_PAD_COMMITMENT_WITNESS_MISMATCH".into());
     }
@@ -2924,7 +2997,7 @@ pub fn prove_vetkd_extract_share(
     stmt.session_aux_commitment = aux0_com;
     let gamma = derive_extract_gamma(&stmt);
 
-    let mut quot_polys = compute_mp12_fq5_combined_quotient_ntt512(&stmt, wit, gamma);
+    let mut quot_polys = combined_quotient(&stmt, wit, gamma, pad_target.is_some());
     let mut flat_quot = SecretVec(vec![0u32; VETKD_MP12_QUOT_POLYS * 256]);
     for (i, p) in quot_polys.iter().enumerate() {
         flat_quot.0[i * 256..(i + 1) * 256].copy_from_slice(p);
@@ -2938,7 +3011,7 @@ pub fn prove_vetkd_extract_share(
     )?;
     stmt.quotient_commitment = quot_com;
 
-    let prep_in = prepare_extract_inputs(&stmt)?;
+    let prep_in = prepare_inputs(&stmt, pad_target)?;
     let (main_mat, p2_mat) = generate_extract_traces(&stmt, wit, &prep_in, &quot_polys)?;
     for p in quot_polys.iter_mut() {
         p.zeroize();
@@ -2950,11 +3023,14 @@ pub fn prove_vetkd_extract_share(
         (&air_main, main_mat, &prep_in.public_values),
         (&air_p2, p2_mat, &[]),
     ];
-    // `R2-ZK-01`: `VetKdExtractShareAir` is dispute-only slashing evidence; prove under the
-    // 58-query Proven Johnson-Bound configuration (`>= 132.0` bits unconditional soundness).
+    // Both relations use the same 58-query Johnson configuration and distinct proof IDs.
     let proof_bytes = prove_logup_stark_with_config(
         prover_johnson_stark_config(),
-        AIR_ID_VETKD_EXTRACT_SHARE,
+        if pad_target.is_some() {
+            AIR_ID_VETKD_ANCHOR_CHECK
+        } else {
+            AIR_ID_VETKD_EXTRACT_SHARE
+        },
         instances,
         &prep_in.public_values,
     )?;
@@ -2967,10 +3043,26 @@ pub fn verify_vetkd_extract_share(
     stmt: &VetKdExtractStatementV3<'_>,
     proof_bytes: &[u8],
 ) -> Result<(), String> {
+    verify_relation(stmt, proof_bytes, None)
+}
+
+pub fn verify_vetkd_anchor_check(
+    stmt: &VetKdExtractStatementV3<'_>,
+    proof_bytes: &[u8],
+    target: &PadTarget,
+) -> Result<(), String> {
+    verify_relation(stmt, proof_bytes, Some(target))
+}
+
+fn verify_relation(
+    stmt: &VetKdExtractStatementV3<'_>,
+    proof_bytes: &[u8],
+    pad_target: Option<&PadTarget>,
+) -> Result<(), String> {
     if proof_bytes.is_empty() || proof_bytes.len() > MAX_PROOF {
         return Err("INVALID_VETKD_EXTRACT_PROOF_LEN".into());
     }
-    let prep_in = prepare_extract_inputs(stmt)?;
+    let prep_in = prepare_inputs(stmt, pad_target)?;
     let air_main = VetKdExtractShareAir::new();
     let air_p2 = Poseidon2KoalaSubAir;
     let instances: [(&dyn LogUpAirInstance, usize, &[Val]); 2] = [
@@ -2979,7 +3071,11 @@ pub fn verify_vetkd_extract_share(
     ];
     verify_logup_stark_with_config(
         verifier_johnson_stark_config(),
-        AIR_ID_VETKD_EXTRACT_SHARE,
+        if pad_target.is_some() {
+            AIR_ID_VETKD_ANCHOR_CHECK
+        } else {
+            AIR_ID_VETKD_EXTRACT_SHARE
+        },
         &instances,
         &prep_in.public_values,
         proof_bytes,

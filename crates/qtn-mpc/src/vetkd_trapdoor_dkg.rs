@@ -61,6 +61,9 @@ use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use zeroize::{Zeroize, Zeroizing};
 
+mod anchor_check;
+pub use anchor_check::{verify_mp12_private_openings, VerifiedAnchorOpenings};
+
 const DOMAIN_VETKD_DKG: u8 = 23;
 const RESHARE_HANDOVER_SIG_CTX: &[u8] = b"qtn-vetkd-mp12-reshare-v3";
 /// Maximum `u32` elements per MPC packet (`32,768 * 4 = 128 KiB < 256 KiB` `LocalMpcParticipant` cap).
@@ -2044,12 +2047,41 @@ fn retained_slots(
 
 /// Both fresh and retained public openings are streamed in bounded frames.
 /// A refill also carries the finalized cursor and the old compact tree.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_mp12_anchor_exchange<C: TrapdoorMpcChannel>(
     ch: &mut C,
     epoch: u64,
     threshold: usize,
     range: std::ops::Range<u64>,
     local: &VetKdMemberPublicAnchorV3,
+    openings: &VerifiedAnchorOpenings,
+    setup_yr: Option<&[Vec<u8>]>,
+    refill: Option<(
+        &VetKdMemberPublicAnchorV3,
+        &BTreeMap<NodeId, ByteArray<32>>,
+        u64,
+    )>,
+) -> Result<BTreeMap<NodeId, [u8; 32]>, String> {
+    exchange_anchors(
+        ch,
+        epoch,
+        threshold,
+        range,
+        local,
+        Some(openings),
+        setup_yr,
+        refill,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exchange_anchors<C: TrapdoorMpcChannel>(
+    ch: &mut C,
+    epoch: u64,
+    threshold: usize,
+    range: std::ops::Range<u64>,
+    local: &VetKdMemberPublicAnchorV3,
+    openings: Option<&VerifiedAnchorOpenings>,
     setup_yr: Option<&[Vec<u8>]>,
     refill: Option<(&VetKdMemberPublicAnchorV3, &BTreeMap<NodeId, ByteArray<32>>, u64)>,
 ) -> Result<BTreeMap<NodeId, [u8; 32]>, String> {
@@ -2136,6 +2168,11 @@ pub fn verify_mp12_anchor_exchange<C: TrapdoorMpcChannel>(
                 expected.get(&id).ok_or("missing finalized member anchor")?,
                 first_unused, &range)?;
             retained.push((old, slots));
+        }
+        if let Some(verified) = openings {
+            verified.matches(epoch, threshold, &range, id, &anchor)?;
+        } else if refill.is_some() {
+            return Err("missing refill opening checks".into());
         }
         let pos = anchor.perturb_commitments.range(..range.start).count();
         checked.insert(id, anchor.anchor_commitment(epoch, id)?);
@@ -2258,6 +2295,39 @@ pub fn finalize_mp12_epoch_from_r_share<C: TrapdoorMpcChannel>(
     b_ntt: &[[NttPolyMp12; VETKD_M1_MP12]; VETKD_K_MP12],
     r_share: Box<[[[u32; MP12_N]; VETKD_M1_MP12]; VETKD_M0_MP12]>,
     prf_book: PairwisePrfBook,
+) -> Result<DistributedMp12EpochMemberOut, String> {
+    finalize_epoch(
+        ch,
+        epoch,
+        threshold,
+        pool_slots,
+        mpk,
+        b_ntt,
+        r_share,
+        prf_book,
+        Custody::Independent,
+    )
+}
+
+/// Only the two in-process collection helpers can choose Joint. They own every
+/// opening and always verify the raw vectors before releasing any output.
+#[derive(Clone, Copy)]
+enum Custody {
+    Independent,
+    Joint,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_epoch<C: TrapdoorMpcChannel>(
+    ch: &mut C,
+    epoch: u64,
+    threshold: usize,
+    pool_slots: usize,
+    mpk: VetKdIbeMasterPublicKeyV3,
+    b_ntt: &[[NttPolyMp12; VETKD_M1_MP12]; VETKD_K_MP12],
+    r_share: Box<[[[u32; MP12_N]; VETKD_M1_MP12]; VETKD_M0_MP12]>,
+    prf_book: PairwisePrfBook,
+    custody: Custody,
 ) -> Result<DistributedMp12EpochMemberOut, String> {
     let my_id = ch.local_id();
     let ids = ch.member_ids().to_vec();
@@ -2419,16 +2489,6 @@ pub fn finalize_mp12_epoch_from_r_share<C: TrapdoorMpcChannel>(
         perturb_commitments,
         pool_v_off_packed,
     };
-    let all_member_commitments = verify_mp12_anchor_exchange(
-        ch,
-        epoch,
-        threshold,
-        0..pool_slots.max(1) as u64,
-        &public_anchor,
-        Some(&all_yr_raw),
-        None,
-    )?;
-
     // Negotiate pairwise PRF seeds over authenticated AEAD channel if not pre-supplied:
     let mut prf_book = prf_book;
     let mut prf_out: Vec<Zeroizing<Vec<u8>>> =
@@ -2468,6 +2528,25 @@ pub fn finalize_mp12_epoch_from_r_share<C: TrapdoorMpcChannel>(
         prf_book,
         runtime_slots: std::sync::Mutex::new(ReplicaSlotRuntime::default()),
     };
+    let range = 0..pool_slots.max(1) as u64;
+    let openings = match custody {
+        Custody::Independent => Some(verify_mp12_private_openings(
+            ch,
+            &replica_share,
+            range.clone(),
+        )?),
+        Custody::Joint => None,
+    };
+    let all_member_commitments = exchange_anchors(
+        ch,
+        epoch,
+        threshold,
+        range,
+        &replica_share.public_anchor,
+        openings.as_ref(),
+        Some(&all_yr_raw),
+        None,
+    )?;
     Ok(DistributedMp12EpochMemberOut {
         mpk,
         replica_share,
@@ -2484,7 +2563,15 @@ pub fn run_participant_mp12_trapdoor_dkg<C: TrapdoorMpcChannel>(
     pool_slots: usize,
     prf_book: PairwisePrfBook,
 ) -> Result<DistributedMp12EpochMemberOut, String> {
-    participant_dkg(ch, epoch, threshold, pool_slots, prf_book, None)
+    participant_dkg(
+        ch,
+        epoch,
+        threshold,
+        pool_slots,
+        prf_book,
+        None,
+        Custody::Independent,
+    )
 }
 
 /// Independent dealerless DKG under a genesis-pinned matrix. The caller must
@@ -2509,6 +2596,7 @@ pub fn run_participant_mp12_trapdoor_dkg_for_plan<C: TrapdoorMpcChannel>(
         pool_slots,
         prf_book,
         Some((plan_id, *genesis.raw_mpk().rho_a)),
+        Custody::Independent,
     )
 }
 
@@ -2519,6 +2607,7 @@ fn participant_dkg<C: TrapdoorMpcChannel>(
     pool_slots: usize,
     prf_book: PairwisePrfBook,
     plan: Option<([u8; 32], [u8; 32])>,
+    custody: Custody,
 ) -> Result<DistributedMp12EpochMemberOut, String> {
     let ids = ch.member_ids().to_vec();
     let n = ids.len();
@@ -2624,15 +2713,8 @@ fn participant_dkg<C: TrapdoorMpcChannel>(
     let b_ntt_arr: Box<[[NttPolyMp12; VETKD_M1_MP12]; VETKD_K_MP12]> =
         b_ntt.into_boxed_slice().try_into().unwrap();
 
-    finalize_mp12_epoch_from_r_share(
-        ch,
-        epoch,
-        threshold,
-        pool_slots,
-        mpk,
-        &b_ntt_arr,
-        r_share,
-        prf_book,
+    finalize_epoch(
+        ch, epoch, threshold, pool_slots, mpk, &b_ntt_arr, r_share, prf_book, custody,
     )
 }
 
@@ -2739,12 +2821,14 @@ pub fn run_distributed_mp12_trapdoor_dkg_aead<R: Rng>(
                     .name(format!("vetkd-dkg-{id}"))
                     .stack_size(2 * 1024 * 1024)
                     .spawn_scoped(s, move || {
-                        run_participant_mp12_trapdoor_dkg(
+                        participant_dkg(
                             &mut ep,
                             epoch,
                             threshold,
                             pool_slots,
                             book,
+                            None,
+                            Custody::Joint,
                         )
                     })
                     .expect("spawn vetkd-dkg thread");
@@ -3241,7 +3325,7 @@ pub fn run_distributed_mp12_trapdoor_reshare_aead<R: Rng>(
                     .name(format!("vetkd-reshare-{id}"))
                     .stack_size(2 * 1024 * 1024)
                     .spawn_scoped(s, move || {
-                        finalize_mp12_epoch_from_r_share(
+                        finalize_epoch(
                             &mut ep,
                             new_epoch,
                             new_threshold,
@@ -3250,6 +3334,7 @@ pub fn run_distributed_mp12_trapdoor_reshare_aead<R: Rng>(
                             b_ntt_ref,
                             r_j,
                             book,
+                            Custody::Joint,
                         )
                     })
                     .expect("spawn vetkd-reshare thread");

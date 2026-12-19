@@ -10,9 +10,13 @@ use qtn_core::{
 };
 use qtn_mpc::vetkd_trapdoor_dkg::{
     run_offline_perturbation_pool_replenish_mpc, run_schur_factor_lr_mpc, TrapdoorMpcChannel,
+    verify_mp12_private_openings, VerifiedAnchorOpenings,
 };
 
-type Generated = (LocalMpcParticipant<Mesh>, Option<ReplicaVetKdShare>);
+type Generated = (
+    LocalMpcParticipant<Mesh>,
+    Option<(ReplicaVetKdShare, VerifiedAnchorOpenings)>,
+);
 
 pub(super) struct PendingPool {
     pub master_key_id: Option<Id>,
@@ -54,7 +58,7 @@ fn generate_slots<C: TrapdoorMpcChannel>(
     rep: &mut ReplicaVetKdShare,
     start: u64,
     new_capacity: u64,
-) -> Result<(), String> {
+) -> Result<VerifiedAnchorOpenings, String> {
     let n = actor.member_ids().len();
     let threshold = rep.mpk.threshold;
     if rep.node_id != actor.local_id() || n != rep.mpk.num_parties || !(2..n).contains(&threshold) {
@@ -103,7 +107,9 @@ fn generate_slots<C: TrapdoorMpcChannel>(
 
         cursor += count as u64;
     }
-    Ok(())
+    // Keep proving in the cancellable background task. Only the verified
+    // fixed fields and new slot commitments survive into finalization.
+    verify_mp12_private_openings(actor, rep, start..new_capacity)
 }
 
 fn pool_output(state: &CommitteeEpochState, headers: &Headers) -> Result<Id, String> {
@@ -615,8 +621,8 @@ impl WorkerNetwork {
                 let Some(mut rep) = work else {
                     return Ok((actor, None));
                 };
-                generate_slots(&mut actor, &mut rep, start, new_capacity)?;
-                Ok((actor, Some(rep)))
+                let verified = generate_slots(&mut actor, &mut rep, start, new_capacity)?;
+                Ok((actor, Some((rep, verified))))
             })
             .map_err(|e| e.to_string())?;
         Ok(PendingPool {
@@ -648,12 +654,13 @@ impl WorkerNetwork {
             .registered_mpk
             .take()
             .ok_or("missing registered master MPK")?;
-        let (mut actor, mut generated) = pending
+        let (mut actor, output) = pending
             .generation
             .take()
             .ok_or("missing refill task")?
             .join()
             .map_err(|_| "refill thread stopped")??;
+        let (mut generated, openings) = output.unzip();
         let new_capacity = pending.capacity;
         let current = pending.current;
         let state = &pending.state;
@@ -704,6 +711,7 @@ impl WorkerNetwork {
                 state.threshold,
                 pending.start..new_capacity,
                 &rep.public_anchor,
+                openings.as_ref().ok_or("missing private opening checks")?,
                 None,
                 Some((&existing.public_anchor, &state.share_commitments, cursor)),
             )?;
@@ -994,8 +1002,8 @@ impl WorkerNetwork {
                 let Some(mut rep) = work else {
                     return Ok((actor, None));
                 };
-                generate_slots(&mut actor, &mut rep, start, new_capacity)?;
-                Ok((actor, Some(rep)))
+                let verified = generate_slots(&mut actor, &mut rep, start, new_capacity)?;
+                Ok((actor, Some((rep, verified))))
             })
             .map_err(|e| e.to_string())?;
         Ok(PendingPool {
@@ -1018,12 +1026,13 @@ impl WorkerNetwork {
         pass: &[u8],
         mut pending: PendingPool,
     ) -> Result<SystemPrimitivePayload, String> {
-        let (mut actor, mut generated) = pending
+        let (mut actor, output) = pending
             .generation
             .take()
             .ok_or("missing refill task")?
             .join()
             .map_err(|_| "refill thread stopped")??;
+        let (mut generated, openings) = output.unzip();
         let new_capacity = pending.capacity;
         let start = pending.start;
         let current = pending.current;
@@ -1088,6 +1097,7 @@ impl WorkerNetwork {
                 state.threshold,
                 pending.start..new_capacity,
                 &rep.public_anchor,
+                openings.as_ref().ok_or("missing private opening checks")?,
                 None,
                 Some((&existing.public_anchor, &state.share_commitments, cursor)),
             )?;
@@ -1245,13 +1255,14 @@ fn dev_epoch_refills_and_repairs_a_single_missing_factor() {
                 let prior = &reps[&node].public_anchor;
                 let bases = &bases;
                 handles.push(scope.spawn(move || {
-                    generate_slots(&mut link, &mut rep, 1, 2).unwrap();
+                    let checked_openings = generate_slots(&mut link, &mut rep, 1, 2).unwrap();
                     let checked = qtn_mpc::vetkd_trapdoor_dkg::verify_mp12_anchor_exchange(
                         &mut link,
                         epoch,
                         3,
                         1..2,
                         &rep.public_anchor,
+                        &checked_openings,
                         None,
                         Some((prior, bases, 0)),
                     )

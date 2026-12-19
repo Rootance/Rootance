@@ -166,7 +166,7 @@ To combine attributable double-sign slashing, high-throughput block execution, a
 
 ### 4.3 Module-MP12 True Offline `PQ-vetKD` (FO-IBE)
 
-Every live master requires a public test extraction during handover, charged to its maintenance allowance. Both committees must endorse the handover. The incoming quorum attests to the exact test outputs. During distributed preprocessing the triple source limits confidentiality to at most `min(t−1, n−t, floor((n−1)/3))` colluding participants. The [vetKD implementation notes](pq-vetkd.md) describe the remaining reliance on joint custody.
+Every live master requires a public test extraction during handover, charged to its maintenance allowance. Both committees must endorse the handover. The incoming quorum attests to the exact test outputs. During distributed preprocessing the triple source limits confidentiality to at most `min(t−1, n−t, floor((n−1)/3))` colluding participants. Participants verify masked opening proofs during offline ceremonies. Ordinary online extraction remains proof-free. The [vetKD implementation notes](pq-vetkd.md) describe the remaining reliance on joint custody.
 
 The [multi-master correctness study](research/pq-vetkd/README.md) rules out 17-bit rounding for these parameters. The conditional bound for exact 30-bit encoding covers honest decoding. Active security of the full construction remains an open proof obligation. Simplex explicit-master orders reserve and consume the certified key’s own budget. Covered public UTC deliveries write a key-scoped archive.
 
