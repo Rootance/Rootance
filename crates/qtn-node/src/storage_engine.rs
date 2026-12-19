@@ -3710,20 +3710,35 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         id: u64,
         history: Option<[u8; 32]>,
     ) -> Result<(u64, BTreeMap<[u8; 32], QtnVerifiableStateProof>), String> {
+        self.threshold_proofs_with_masters(slot, id, history, &[]).await
+    }
+
+    /// A departing member can still need public keys for retired masters.
+    pub(crate) async fn threshold_proofs_with_masters(
+        &self,
+        slot: ThresholdKeySlot,
+        id: u64,
+        history: Option<[u8; 32]>,
+        masters: &[[u8; 32]],
+    ) -> Result<(u64, BTreeMap<[u8; 32], QtnVerifiableStateProof>), String> {
+        if masters.len() > 17 || (!masters.is_empty() && (slot != ThresholdKeySlot::VetKd || id != 0 || history.is_some())) {
+            return Err("invalid requested master proof set".into());
+        }
         let anchor = self.commit_anchor.as_ref().ok_or("missing proof anchor")?;
         let state = self
             .get_committee_epoch(slot)
             .await?
             .ok_or("missing slot")?;
         let mut keys = vec![global_state_key(), comm_state_key(slot)];
-        if slot == ThresholdKeySlot::VetKd && id == 0 && history.is_none() {
+        if slot == ThresholdKeySlot::VetKd && id == 0 {
+            keys.push(qtn_core::state_delta::vetkd_directory_state_key());
+            keys.extend(masters.iter().map(qtn_core::state_delta::vetkd_master_state_key));
             if let Some(g) = self.get_global_economics().await? {
                 if let Some(batch) = Self::threshold_proof_beacon_batch_id(&g) {
                     keys.push(qtn_core::state_delta::beacon_batch_state_key(batch));
                 }
             }
             let dir_key = qtn_core::state_delta::vetkd_directory_state_key();
-            keys.push(dir_key);
             if let Some(raw_dir) = self.get_raw_state(&dir_key).await? {
                 if let Ok(DecodedStateEntry::VetKdDirectory(dir)) =
                     decode_state_db_entry(&dir_key, &raw_dir)
@@ -3809,6 +3824,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 keys.extend(spec.uri_sans.iter().map(|s| ident_state_key(s)));
             }
         }
+        keys.sort_unstable();
+        keys.dedup();
         let mut proofs = BTreeMap::new();
         for k in keys {
             let (root, p) = self.prove_state_key(&k).await?;

@@ -754,7 +754,15 @@ fn main() {
                 &passphrase,
             )
             .await?;
-            let _ = config.reconcile_rotation(&mut vault, &passphrase).await?;
+            if let Err(e) = config.reconcile_rotation(&mut vault, &passphrase).await {
+                if vault.is_poisoned() || replenish.is_some() || vault.data.key_slot != ThresholdKeySlot::VetKd
+                    || vault.data.offline.is_some() || vault.data.vetkd_mp12_payload.is_some() {
+                    return Err(e);
+                }
+                // A scoped worker can still serve installed keys and respond to
+                // Sweep. Every private operation checks its own fresh L1 proof.
+                eprintln!("[worker] startup reconciliation deferred: {e}");
+            }
             config.reconcile_pool(&mut vault, &passphrase).await?;
             if let Some(capacity) = replenish {
                 let op = config

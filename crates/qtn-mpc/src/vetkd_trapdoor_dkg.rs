@@ -1744,9 +1744,47 @@ pub struct DistributedMp12EpochMemberOut {
     pub all_member_commitments: BTreeMap<NodeId, [u8; 32]>,
 }
 
-/// Recompute all member commitments from public data. An epoch setup binds the
-/// just-checked Y values. A refill opens the immutable fields of the prior anchor.
-/// Only the newly allocated slots need full openings, streamed in bounded packets.
+/// Recompute the old root from compact leaf hashes. A surviving leaf is
+/// opened twice because its index and the size of its tree may have changed.
+fn retained_slots(
+    old: &VetKdMemberPublicAnchorV3,
+    next: &VetKdMemberPublicAnchorV3,
+    epoch: u64,
+    id: NodeId,
+    expected: &[u8; 32],
+    first_unused: u64,
+    range: &std::ops::Range<u64>,
+) -> Result<Vec<(u64, usize, usize)>, String> {
+    const TEST: u64 = qtn_core::pq_vetkd::VETKD_RESHARE_SELFTEST_SLOT_ID;
+    if old.perturb_commitments.len() > 4096
+        || old.pool_v_off_packed.values().any(|v| v.len() != 32)
+        || old.perturb_commitments.keys().any(|&slot| slot >= range.start && slot != TEST)
+        || old.yr_packed != next.yr_packed || old.zr_packed != next.zr_packed
+        || old.epoch_pad_commitment != next.epoch_pad_commitment
+        || old.anchor_commitment(epoch, id)? != *expected
+    {
+        return Err(format!("changed epoch anchor from {id}"));
+    }
+    if first_unused > range.start || range.end - first_unused > 4096
+        || !(first_unused..range.start).all(|slot| next.perturb_commitments.contains_key(&slot))
+    {
+        return Err(format!("missing unspent refill slot from {id}"));
+    }
+    let positions: BTreeMap<_, _> = old.perturb_commitments.keys().enumerate()
+        .map(|(pos, &slot)| (slot, pos)).collect();
+    let mut out = Vec::new();
+    for (new_pos, (&slot, com)) in next.perturb_commitments.iter().enumerate() {
+        if range.contains(&slot) { continue; }
+        if old.perturb_commitments.get(&slot) != Some(com) {
+            return Err(format!("changed retained slot {slot} from {id}"));
+        }
+        out.push((slot, positions[&slot], new_pos));
+    }
+    Ok(out)
+}
+
+/// Both fresh and retained public openings are streamed in bounded frames.
+/// A refill also carries the finalized cursor and the old compact tree.
 pub fn verify_mp12_anchor_exchange<C: TrapdoorMpcChannel>(
     ch: &mut C,
     epoch: u64,
@@ -1754,7 +1792,7 @@ pub fn verify_mp12_anchor_exchange<C: TrapdoorMpcChannel>(
     range: std::ops::Range<u64>,
     local: &VetKdMemberPublicAnchorV3,
     setup_yr: Option<&[Vec<u8>]>,
-    refill: Option<(&VetKdMemberPublicAnchorV3, &BTreeMap<NodeId, ByteArray<32>>)>,
+    refill: Option<(&VetKdMemberPublicAnchorV3, &BTreeMap<NodeId, ByteArray<32>>, u64)>,
 ) -> Result<BTreeMap<NodeId, [u8; 32]>, String> {
     use qtn_core::pq_vetkd::VETKD_SLOT_PUBLIC_BYTES;
     let ids = ch.member_ids().to_vec();
@@ -1766,10 +1804,16 @@ pub fn verify_mp12_anchor_exchange<C: TrapdoorMpcChannel>(
     {
         return Err("invalid anchor verification context".into());
     }
-    let prior = refill.map(|(old, _)| old.slots_root()).transpose()?;
+    let prior = refill.map(|(old, _, _)| {
+        if old.pool_v_off_packed.values().all(|v| v.len() == 32) {
+            Ok(old.clone())
+        } else {
+            old.compact_for_exchange()
+        }
+    }).transpose()?;
     let compact = local.compact_for_exchange()?;
     let raw = cbor2::to_canonical_vec(&(compact, prior)).map_err(|e| e.to_string())?;
-    const MAX_HEADER: usize = 1024 * 1024;
+    const MAX_HEADER: usize = 2 * 1024 * 1024;
     const CHUNK: usize = 96 * 1024;
     let lengths = ch.broadcast_public(22, &(raw.len() as u64).to_be_bytes())?;
     let lengths: Vec<_> = lengths
@@ -1805,8 +1849,9 @@ pub fn verify_mp12_anchor_exchange<C: TrapdoorMpcChannel>(
     }
     let mut checked = BTreeMap::new();
     let mut headers = Vec::new();
+    let mut retained = Vec::new();
     for (i, (&id, buf)) in ids.iter().zip(buffers).enumerate() {
-        let (anchor, old_root): (VetKdMemberPublicAnchorV3, Option<ByteArray<32>>) =
+        let (anchor, old_tree): (VetKdMemberPublicAnchorV3, Option<VetKdMemberPublicAnchorV3>) =
             cbor2::from_slice(&buf).map_err(|e| format!("invalid anchor from {id}: {e}"))?;
         if anchor.perturb_commitments.len() > 4096
             || anchor.pool_v_off_packed.values().any(|v| v.len() != 32)
@@ -1823,19 +1868,39 @@ pub fn verify_mp12_anchor_exchange<C: TrapdoorMpcChannel>(
             let _ = qtn_zk::poseidon::bytes_to_digest(c)?;
         }
         if let Some(ys) = setup_yr {
-            if anchor.yr_packed.as_slice() != ys[i].as_slice() || old_root.is_some() {
+            if anchor.yr_packed.as_slice() != ys[i].as_slice() || old_tree.is_some() || !anchor.perturb_commitments.keys().copied().eq(range.clone()) {
                 return Err(format!("unverified setup anchor from {id}"));
             }
-        } else if let Some((_, expected)) = refill {
-            let old =
-                anchor.commitment_for_root(epoch, id, &*old_root.ok_or("missing prior root")?);
-            if expected.get(&id).map(|v| **v) != Some(old) {
-                return Err(format!("changed epoch anchor from {id}"));
-            }
+        } else if let Some((_, expected, first_unused)) = refill {
+            let old = old_tree.ok_or("missing prior tree")?;
+            let slots = retained_slots(&old, &anchor, epoch, id,
+                expected.get(&id).ok_or("missing finalized member anchor")?,
+                first_unused, &range)?;
+            retained.push((old, slots));
         }
         let pos = anchor.perturb_commitments.range(..range.start).count();
         checked.insert(id, anchor.anchor_commitment(epoch, id)?);
         headers.push((anchor, pos));
+    }
+    if !retained.is_empty() {
+        let me = ids.iter().position(|&id| id == ch.local_id()).ok_or("unknown refill participant")?;
+        let max = retained.iter().map(|(_, slots)| slots.len()).max().unwrap_or_default();
+        for i in 0..max {
+            let opening = match retained[me].1.get(i) {
+                Some((slot, ..)) => local.pool_v_off_packed.get(slot).ok_or("missing retained opening")?.as_slice(),
+                None => &[],
+            };
+            let rows = ch.broadcast_public(52, opening)?;
+            if rows.len() != ids.len() { return Err("missing retained openings".into()); }
+            for (((old, slots), (next, _)), raw) in retained.iter().zip(&headers).zip(rows) {
+                if let Some(&(slot, old_pos, new_pos)) = slots.get(i) {
+                    old.verify_public_leaf(old_pos, slot, &raw)?;
+                    next.verify_public_leaf(new_pos, slot, &raw)?;
+                } else if !raw.is_empty() {
+                    return Err("unexpected retained opening".into());
+                }
+            }
+        }
     }
     let basis = &ids[..threshold];
     let at_zero = lagrange_weights_at_mp12(basis, 0)?;
@@ -2769,6 +2834,36 @@ mod tests {
             );
         }
         out
+    }
+
+    #[test]
+    fn retained_refill_leaves_reopen_at_both_positions() {
+        let make = |ids: &[u64]| VetKdMemberPublicAnchorV3 {
+            yr_packed: ByteBuf::new(),
+            zr_packed: ByteBuf::new(),
+            epoch_pad_commitment: [0; 32].into(),
+            perturb_commitments: ids.iter().map(|&i| (i, [i as u8; 32].into())).collect(),
+            pool_v_off_packed: ids.iter().map(|&i|
+                (i, ByteBuf::from(vec![i as u8; qtn_core::pq_vetkd::VETKD_SLOT_PUBLIC_BYTES]))).collect(),
+        };
+        let old = make(&[0, 1, 2]).compact_for_exchange().unwrap();
+        let expected = old.anchor_commitment(1, 2).unwrap();
+        let mut next = make(&[2, 3, 4]);
+        let compact = next.compact_for_exchange().unwrap();
+        assert_eq!(retained_slots(&old, &compact, 1, 2, &expected, 2, &(3..5)).unwrap(),
+            [(2, 2, 0)]);
+        let opening = &next.pool_v_off_packed[&2];
+        old.verify_public_leaf(2, 2, opening).unwrap();
+        compact.verify_public_leaf(0, 2, opening).unwrap();
+        assert!(retained_slots(&old, &compact, 1, 2, &expected, 1, &(3..5)).is_err());
+        next.perturb_commitments.insert(2, [7; 32].into());
+        assert!(retained_slots(&old, &next, 1, 2, &expected, 2, &(3..5)).is_err());
+        // Compact leaf metadata by itself is untrusted. The old root must
+        // authenticate the exact bytes, including the perturbation commitment.
+        let mut mislabeled = old.clone();
+        mislabeled.perturb_commitments.insert(2, [7; 32].into());
+        assert_eq!(mislabeled.anchor_commitment(1, 2).unwrap(), expected);
+        assert!(mislabeled.verify_public_leaf(2, 2, opening).is_err());
     }
 
     #[test]

@@ -4790,6 +4790,7 @@ pub enum ArchiveRequest {
         qtn_core::committee::ThresholdKeySlot,
         u64,
         Option<[u8; 32]>,
+        Vec<[u8; 32]>,
         oneshot::Sender<
             Option<(
                 u64,
@@ -6917,8 +6918,8 @@ where
                         .await;
                         reply.send_lossy(status);
                     }
-                    ArchiveRequest::ThresholdProofs(slot, id, history, reply) => {
-                        reply.send_lossy(store.threshold_proofs(slot, id, history).await.ok());
+                    ArchiveRequest::ThresholdProofs(slot, id, history, masters, reply) => {
+                        reply.send_lossy(store.threshold_proofs_with_masters(slot, id, history, &masters).await.ok());
                     }
                     ArchiveRequest::ReadBeacon(key, reply) => {
                         use qtn_core::state_delta::{decode_state_db_entry, DecodedStateEntry};

@@ -354,6 +354,23 @@ impl VerifiedHead {
             return Err("missing slot".into());
         };
         let mut keys = vec![global_state_key()];
+        if slot == qtn_core::committee::ThresholdKeySlot::VetKd && id == 0 {
+            use qtn_core::state_delta::{beacon_batch_state_key, vetkd_directory_state_key, vetkd_master_state_key};
+            if let Some(entry) = self.lookup_optional(proofs, vetkd_directory_state_key())? {
+                let DecodedStateEntry::VetKdDirectory(dir) = entry else {
+                    return Err("wrong directory proof".into());
+                };
+                for item in dir.entries {
+                    keys.push(vetkd_master_state_key(&item.master_key_id));
+                }
+            }
+            let DecodedStateEntry::Global(g) = self.lookup(proofs, global_state_key())? else {
+                return Err("wrong global proof".into());
+            };
+            if let Some((batch, _)) = g.seeded_beacon_round.or_else(|| g.frozen_beacon.map(|(b,r,_)| (b,r))) {
+                keys.push(beacon_batch_state_key(batch));
+            }
+        }
         let candidates = state
             .pending_reshare
             .iter()

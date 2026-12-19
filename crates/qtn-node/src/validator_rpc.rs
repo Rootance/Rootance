@@ -1311,8 +1311,15 @@ fn handle_validator_rpc_connection(
                     None => (id, None),
                 };
                 let id = id.parse().map_err(|_| "invalid id")?;
+                let mut masters = Vec::new();
+                if let Some(requested) = parse_query_str(&req.query, "masters") {
+                    for key in requested.split(',') {
+                        if masters.len() >= 17 { return Err("too many master proofs".into()); }
+                        masters.push(parse_hex_32(key, "master ID")?);
+                    }
+                }
                 let (height, proofs) = query_archive_blocking(archive, |tx| {
-                    ArchiveRequest::ThresholdProofs(slot, id, history, tx)
+                    ArchiveRequest::ThresholdProofs(slot, id, history, masters, tx)
                 })
                 .ok_or("threshold proofs unavailable")?;
                 let (entry, suffix) = {

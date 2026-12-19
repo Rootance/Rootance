@@ -18,6 +18,7 @@ pub(super) struct PendingPool {
     pub master_key_id: Option<Id>,
     pub capacity: u64,
     start: u64,
+    first_unused: u64,
     state: CommitteeEpochState,
     current: Hash,
     registered_mpk: Option<qtn_core::pq_vetkd::PqVetKdMasterPublicKey>,
@@ -525,6 +526,7 @@ impl WorkerNetwork {
             master_key_id: Some(target_id),
             capacity: new_capacity,
             start,
+            first_unused: used,
             state,
             current: current_anchor,
             registered_mpk: Some((*master).clone()),
@@ -601,7 +603,7 @@ impl WorkerNetwork {
                 pending.start..new_capacity,
                 &rep.public_anchor,
                 None,
-                Some((&existing.public_anchor, &state.share_commitments)),
+                Some((&existing.public_anchor, &state.share_commitments, pending.first_unused)),
             )?;
             checked.into_values().map(|v| v.to_vec()).collect()
         } else {
@@ -898,6 +900,7 @@ impl WorkerNetwork {
             master_key_id: None,
             capacity: new_capacity,
             start,
+            first_unused: usage.vetkd_epoch_used.get(&epoch).copied().unwrap_or(0),
             state,
             current,
             registered_mpk: None,
@@ -940,7 +943,6 @@ impl WorkerNetwork {
             .and_then(|n| n.offline.as_ref())
             .map(|k| k.output);
         let mut next = if let Some(ref rep) = generated {
-            v.save_pool_slots(&rep, start, new_capacity).await?;
             let mut bytes = vetkd_epoch_header(&rep)?;
             let mut next = v.data.clone();
             if let Some(old) = next.vetkd_mp12_payload.as_mut() {
@@ -960,12 +962,6 @@ impl WorkerNetwork {
                 .ok_or("missing pool payload")?,
             next.pairwise_prf_book(),
         )?;
-        if !v.has_slot_record(&restored, start)
-            || !v.has_slot_record(&restored, new_capacity - 1)
-            || v.has_slot_record(&restored, new_capacity)
-        {
-            return Err("wrong staged pool boundary".into());
-        }
         let local = restored.public_anchor.anchor_commitment(epoch, node)?;
         let commitments = if let Some(rep) = generated.as_ref() {
             let existing = v.load_cached_vetkd_share(epoch, &master)?;
@@ -976,7 +972,7 @@ impl WorkerNetwork {
                 pending.start..new_capacity,
                 &rep.public_anchor,
                 None,
-                Some((&existing.public_anchor, &state.share_commitments)),
+                Some((&existing.public_anchor, &state.share_commitments, pending.first_unused)),
             )?;
             checked.into_values().map(|v| v.to_vec()).collect()
         } else {
@@ -992,6 +988,15 @@ impl WorkerNetwork {
         let output = pool_output(state, &headers)?;
         if old_output.is_some_and(|old| old != output) {
             return Err("inconsistent saved pool".into());
+        }
+        if let Some(rep) = generated.as_ref() {
+            v.save_pool_slots(rep, start, new_capacity).await?;
+        }
+        if !v.has_slot_record(&restored, start)
+            || !v.has_slot_record(&restored, new_capacity - 1)
+            || v.has_slot_record(&restored, new_capacity)
+        {
+            return Err("wrong staged pool boundary".into());
         }
         // A directly provisioned dev vault has no offline DKG record yet.
         // Persist its verified epoch-one context with the new commitments.
@@ -1118,7 +1123,7 @@ fn dev_epoch_refills_and_repairs_a_single_missing_factor() {
                         1..2,
                         &rep.public_anchor,
                         None,
-                        Some((prior, bases)),
+                        Some((prior, bases, 0)),
                     )
                     .unwrap();
                     assert_eq!(
@@ -1192,6 +1197,7 @@ fn cancelling_a_refill_interrupts_the_actor_before_rebinding() {
             master_key_id: None,
             capacity: 2,
             start: 1,
+            first_unused: 0,
             current: [1; 32],
             registered_mpk: None,
             resume: None,

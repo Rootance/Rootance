@@ -2287,15 +2287,46 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         next_masters: &[([u8; 32], [u8; 32], &ReplicaVetKdShare)],
         passphrase: &[u8],
     ) -> Result<(), String> {
+        let live = self.installed_master_ids()?;
+        if live.is_empty() {
+            return Err("NO_LIVE_SCOPED_MASTERS_FOR_HANDOVER".into());
+        }
+        if self.data.epoch.checked_add(1) != Some(new_epoch) {
+            return Err("INVALID_EPOCH_ROTATION".into());
+        }
+        self.rotate_finalized_scoped_batch(new_epoch, new_share_salt, new_pairwise_seeds,
+            new_kem_ek, new_kem_dk, rho, next_masters, passphrase, &live, &BTreeMap::new()).await
+    }
+
+    /// The worker authenticates the *destination* directory and the public keys
+    /// of retired holders against a fresh head before calling this path. Joining
+    /// members and catch-up across multiple epochs may have a different source set.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn rotate_finalized_scoped_batch(
+        &mut self,
+        new_epoch: u64,
+        new_share_salt: [u8; 32],
+        new_pairwise_seeds: BTreeMap<NodeId, [u8; 32]>,
+        new_kem_ek: [u8; ml_kem_768::EK_LEN],
+        new_kem_dk: Zeroizing<[u8; ml_kem_768::DK_LEN]>,
+        rho: &[u8; 32],
+        next_masters: &[([u8; 32], [u8; 32], &ReplicaVetKdShare)],
+        passphrase: &[u8],
+        live_masters: &BTreeSet<[u8; 32]>,
+        retired: &BTreeMap<[u8; 32], PqVetKdMasterPublicKey>,
+    ) -> Result<(), String> {
         self.check_not_poisoned()?;
         if !self.imported_mode() || self.staged.is_some() {
             return Err("INVALID_SCOPED_BATCH_HANDOVER_MODE".into());
         }
         let old_epoch = self.data.epoch;
-        if old_epoch.checked_add(1) != Some(new_epoch) {
-            return Err(format!(
-                "INVALID_EPOCH_ROTATION: new_epoch {new_epoch} does not follow {old_epoch}"
-            ));
+        if old_epoch >= new_epoch {
+            return Err("INVALID_EPOCH_ROTATION".into());
+        }
+        if self.installed_master_ids()?.difference(live_masters).any(|id| {
+            retired.get(id).is_none_or(|mpk| mpk.master_key_id().ok().as_ref() != Some(id))
+        }) {
+            return Err("UNPROVEN_SCOPED_MASTER_RETIREMENT".into());
         }
         if new_kem_ek.as_slice() == self.data.kem_ek.as_slice() {
             return Err("reused epoch transport key".into());
@@ -2313,26 +2344,6 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             return Err("resolve existing rotation first".into());
         }
 
-        // Enumerate the exact set of currently live (non-retired) masters at `old_epoch`.
-        let mut live_masters = BTreeSet::<[u8; 32]>::new();
-        {
-            let store = self.scoped_store()?;
-            for k in store.keys() {
-                let raw: &[u8] = k.as_ref();
-                if raw[0] == HEADER {
-                    let epoch = u64::from_be_bytes(raw[1..9].try_into().unwrap());
-                    if epoch == old_epoch {
-                        let master: [u8; 32] = raw[17..].try_into().unwrap();
-                        if store.get(&address(RETIRED, 0, 0, &master)).is_none() {
-                            live_masters.insert(master);
-                        }
-                    }
-                }
-            }
-        }
-        if live_masters.is_empty() {
-            return Err("NO_LIVE_SCOPED_MASTERS_FOR_HANDOVER".into());
-        }
         if next_masters.len() != live_masters.len() {
             return Err(format!(
                 "INCOMPLETE_SCOPED_BATCH_HANDOVER: expected {} live masters, got {}",
@@ -2412,6 +2423,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         let next_mpks: BTreeMap<[u8; 32], &PqVetKdMasterPublicKey> = next_masters
             .iter()
             .map(|&(master, _, share)| (master, &share.mpk))
+            .chain(retired.iter().map(|(&id, mpk)| (id, mpk)))
             .collect();
         let preserved_frames = self.preserve_dispute_proofs(&next_mpks).await?;
 
@@ -3300,21 +3312,14 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.data.key_slot == ThresholdKeySlot::VetKd && self.data.vetkd_mp12_payload.is_none()
     }
 
-    /// Only a previously finalized master can be retired by directory absence.
-    pub(crate) fn checkpointed_imports(&self) -> Result<Vec<[u8; 32]>, String> {
-        let meta = self.vault_meta.as_ref().ok_or("missing vault metadata")?;
-        let Some(raw) = meta.get(&watermark_key()) else {
-            return Ok(Vec::new());
-        };
-        let marks: BTreeMap<ByteArray<32>, (u64, u64)> =
-            cbor2::from_slice(raw).map_err(|e| e.to_string())?;
-        let mut ids = Vec::new();
-        for id in marks.keys() {
-            if self.has_imported_master(id)? {
-                ids.push(**id);
-            }
-        }
-        Ok(ids)
+    /// Custody starts when a header is published, even before the first order.
+    pub(crate) fn installed_master_ids(&self) -> Result<BTreeSet<[u8; 32]>, String> {
+        let epoch = self.data.epoch.to_be_bytes();
+        Ok(self.scoped_store()?.keys().filter_map(|key| {
+            let bytes: &[u8] = key.as_ref();
+            (bytes[0] == HEADER && bytes[1..9] == epoch)
+                .then(|| bytes[17..].try_into().expect("fixed master address"))
+        }).collect())
     }
 
     pub(crate) fn first_imported_master_id(&self) -> Option<[u8; 32]> {
@@ -4125,6 +4130,31 @@ mod tests {
     }
 
     #[test]
+    fn transport_only_handover_allows_catchup_without_active_masters() {
+        use fips203::traits::KeyGen as _;
+        let data = SignerVaultData::generate_fresh(1, ThresholdKeySlot::VetKd, 1, vec![], vec![], BTreeMap::new());
+        deterministic::Runner::seeded(117).start(|ctx| async move {
+            let mut v = IsolatedSignerVault::create_with_rounds(ctx.child("writer"),
+                "transport-only", data, b"pass", 50).await.unwrap();
+            let (ek, dk) = ml_kem_768::KG::try_keygen().unwrap();
+            let ek = ek.into_bytes();
+            let dk = Zeroizing::new(dk.into_bytes());
+            assert!(v.installed_master_ids().unwrap().is_empty());
+            assert!(v.rotate_finalized_scoped_batch(3, [7;32], BTreeMap::new(),
+                ek, dk.clone(), &[0;32], &[], b"pass", &BTreeSet::from([[9;32]]), &BTreeMap::new()).await.is_err());
+            assert_eq!(v.data.epoch, 1);
+            v.rotate_finalized_scoped_batch(3, [7;32], BTreeMap::new(),
+                ek, dk, &[0;32], &[], b"pass", &BTreeSet::new(), &BTreeMap::new()).await.unwrap();
+            assert_eq!(v.data.epoch, 3);
+            drop(v);
+            let reopened = IsolatedSignerVault::open_with_rounds(ctx.child("reader"),
+                "transport-only", b"pass", 50).await.unwrap();
+            assert_eq!(reopened.data.epoch, 3);
+            assert_eq!(reopened.data.kem_ek.as_slice(), ek);
+        });
+    }
+
+    #[test]
     fn multi_master_cross_epoch_batch_handover_preserves_dispute_retention() {
         run_batch_handover(false);
     }
@@ -4205,6 +4235,8 @@ mod tests {
                     .unwrap();
             }
 
+            assert!(v.verified_checkpoint().unwrap().is_none());
+            assert_eq!(v.installed_master_ids().unwrap(), e1_reps.iter().map(|(id,_)| *id).collect());
             // Record an epoch-1 derivation & dispute retention binding on master 0 (`retain_through = 150`).
             let k0 = e1_reps[0].0;
             use qtn_core::{

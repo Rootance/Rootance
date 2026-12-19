@@ -878,7 +878,7 @@ pub type SignerVault<E> = IsolatedSignerVault<E>;
 /// - Fixed-frame [`FixedJournal<E, ConsumedNonceFrame>`] (`128 B` logical frames inside `CRC32`-protected
 ///   `PageCache` pages) for crash-safe Nonce and `PQ-vetKD` session tombstones.
 pub struct IsolatedSignerVault<E: StorageContext> {
-    kdf_rounds: u32,
+    pub(crate) kdf_rounds: u32,
     storage_ctx: E,
     slot_blob_partition: String,
     pub data: SignerVaultData,

@@ -1512,9 +1512,17 @@ impl WorkerNetwork {
             .map(|(h, d, _, _)| (h, d))
             .unwrap_or((0, digest_bytes(&self.genesis.genesis_digest())));
         let mut path = format!("/rpc/threshold/proofs/{}/{id}", v.data.key_slot.tag_byte());
+        let mut masters = BTreeSet::new();
         if let Some(anchor) = history {
             path.push('/');
             path.push_str(&hex::encode(*anchor));
+        } else if id == 0 && v.imported_mode() {
+            masters = v.installed_master_ids()?;
+            masters.remove(&self.genesis.vetkd_mpk.master_key_id()?);
+            if !masters.is_empty() {
+                path.push_str("?masters=");
+                path.push_str(&masters.iter().map(hex::encode).collect::<Vec<_>>().join(","));
+            }
         }
         let quorum = qtn_core::chain_kernel::bft_quorum(self.validators.len());
         let chain = &self.genesis.chain_id;
@@ -1640,6 +1648,9 @@ impl WorkerNetwork {
                             )?;
                             let proofs = bundle.proofs.into_iter().map(|(k, p)| (*k, p)).collect();
                             head.check_bundle(v.data.key_slot, id, &proofs)?;
+                            for master in &masters {
+                                head.lookup_optional(&proofs, vetkd_master_state_key(master))?;
+                            }
                             if let Some(key) = history {
                                 if v.data.key_slot == Slot::VetKd {
                                     head.historical_delivery(&proofs, key, v.data.node_id)?;
@@ -1735,8 +1746,16 @@ impl WorkerNetwork {
         if v.data.offline.is_none() && (!v.imported_mode() || v.data.kem_dk.is_empty()) {
             return Ok(ReconcileOutcome::Unchanged);
         }
-        let Some((_, _, _, scope)) = v.verified_checkpoint()? else {
-            return Ok(ReconcileOutcome::Unchanged);
+        let scope = match v.verified_checkpoint()? {
+            Some((_, _, _, scope)) => scope,
+            None if v.imported_mode() => {
+                // A never-used spare has no order checkpoint. Bind the retirement
+                // challenge to this pinned genesis, node and local authentication key.
+                let auth = MlDsa65PrivateKey::from_seed_bytes(*v.data.auth_sk_seed);
+                hash("VaultScope", &(21u8, &self.genesis.chain_id, v.data.key_slot.tag_byte(),
+                    v.data.node_id, ByteArray::new(*auth.raw_pk_bytes())))?
+            }
+            None => return Ok(ReconcileOutcome::Unchanged),
         };
         if v.data
             .offline
@@ -1799,21 +1818,16 @@ impl WorkerNetwork {
         };
         let preserved = if v.imported_mode() {
             let mut owned = BTreeMap::new();
-            if let Some(entry) = head.lookup_optional(&proofs, vetkd_directory_state_key())? {
-                let DecodedStateEntry::VetKdDirectory(dir) = entry else {
-                    return Err("invalid vetKD directory".into());
+            // The directory deliberately omits retired keys. Local headers
+            // determine which public keys the finality bundle must also prove.
+            for id in v.installed_master_ids()? {
+                if id == self.genesis.vetkd_mpk.master_key_id()? { continue; }
+                let DecodedStateEntry::VetKdMaster(rec) =
+                    head.lookup(&proofs, vetkd_master_state_key(&id))?
+                else {
+                    return Err("missing imported master proof".into());
                 };
-                for item in dir.entries {
-                    if !v.has_imported_master(&item.master_key_id)? {
-                        continue;
-                    }
-                    let DecodedStateEntry::VetKdMaster(rec) =
-                        head.lookup(&proofs, vetkd_master_state_key(&item.master_key_id))?
-                    else {
-                        return Err("missing imported master proof".into());
-                    };
-                    owned.insert(*item.master_key_id, rec.mpk);
-                }
+                owned.insert(id, rec.mpk);
             }
             let mut mpks: BTreeMap<_, _> = owned.iter().map(|(&id, mpk)| (id, mpk)).collect();
             mpks.insert(
@@ -3237,7 +3251,6 @@ impl WorkerNetwork {
             }
             Job::Sweep if v.staged.is_none() && (v.data.offline.is_some() || v.imported_mode()) => {
                 self.reconcile_pool(v, pass).await?;
-                let reply = self.run(v, live, Job::Sweep).await?;
                 // `P1-6` & `P2-6`: Clear active sessions whenever `erase_superseded` ACTUALLY
                 // committed (even if post-commit `flush_pending_dispute_unlinks` returned an error —
                 // the pending unlinks remain durably persisted in `vault_meta` for automatic retry).
@@ -3260,7 +3273,7 @@ impl WorkerNetwork {
                     live.clear_active_sessions();
                 }
                 let _ = res?;
-                Ok(reply)
+                self.run(v, live, Job::Sweep).await
             }
             Job::ReconcileRotation => {
                 // `P1-5`, `P2-1`, & `P2-6`: Snapshot live custody BEFORE reconciliation so even if
@@ -3292,6 +3305,9 @@ impl WorkerNetwork {
                     ReconcileOutcome::Updated | ReconcileOutcome::Unchanged => {}
                 }
                 self.reconcile_pool(v, pass).await?;
+                if v.imported_mode() && !v.data.kem_dk.is_empty() {
+                    self.confirm_scoped_ready(v)?;
+                }
                 if v.pending_rotation()?.is_none() {
                     *staged = Session::default();
                 }
