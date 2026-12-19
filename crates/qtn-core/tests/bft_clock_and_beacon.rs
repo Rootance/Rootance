@@ -3906,6 +3906,14 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         a.locked_bond_uqtn = 0;
         a.unbonding_uqtn += bond;
     }
+    let old_deadlines = {
+        let mut a = chain.accounts.get_mut(&outgoing).unwrap();
+        let original = (a.unbond_unlock_height, a.unbond_unlock_unix_ms, a.unbonding_uqtn);
+        a.unbond_unlock_height = u64::MAX;
+        a.unbond_unlock_unix_ms = u64::MAX;
+        a.unbonding_uqtn = qtn_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN;
+        original
+    };
     let (_, outgoing_sk) = ml_dsa_65::KG::keygen_from_seed(&l2_seeds[&1]);
     let claim = sign_passkey_tx(
         outgoing,
@@ -3921,6 +3929,10 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![claim])
         .unwrap_err();
     assert!(err.contains("VETKD_HANDOVER_BOND_LOCKED"), "{err}");
+    {
+        let mut a = chain.accounts.get_mut(&outgoing).unwrap();
+        (a.unbond_unlock_height, a.unbond_unlock_unix_ms, a.unbonding_uqtn) = old_deadlines;
+    }
     // Pending authority also pins the registration after the signer exits
     // the active roster and its ordinary key-change cooldown has elapsed.
     let member = chain

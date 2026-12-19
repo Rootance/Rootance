@@ -1886,6 +1886,7 @@ fn transient_proposal_error(err: &str) -> bool {
         "BLOCK_RATE_LIMITED",
         "SIGNING_DISPUTE_STILL_OPEN",
         "UNBOND_COOLDOWN_ACTIVE",
+        "VETKD_HANDOVER_BOND_LOCKED",
         "threshold backlog full",
         "vetKD order already pending for caller",
         "TIMELOCK_LOCKED",
@@ -3088,6 +3089,18 @@ impl QtnConsensusState {
         selected
     }
 
+    fn prune_stale_beacon_ops(&mut self) {
+        let chain = &self.canonical_chain;
+        let len = self.beacon_op_pool.len();
+        self.beacon_op_pool.retain(|(added, op)| {
+            chain.height.saturating_sub(*added) < BEACON_OP_POOL_TTL_BLOCKS
+                && !beacon_op_stale(chain, op)
+        });
+        if len != self.beacon_op_pool.len() {
+            self.beacon_op_revision = self.beacon_op_revision.wrapping_add(1);
+        }
+    }
+
     /// Admits a committee-signed ephemeral beacon or multi-master `SystemOp` into the proposal
     /// pool after full lock-free cryptographic and semantic verification (`true` if new).
     /// Inclusion re-runs the full kernel validation.
@@ -3105,7 +3118,8 @@ impl QtnConsensusState {
 
         // Phase 1 (brief lock): cheap capacity/dedup check + capture immutable preflight snapshot.
         let (expected_tip, expected_beacon_state, preflight) = {
-            let st = state.lock().map_err(|_| "consensus unavailable")?;
+            let mut st = state.lock().map_err(|_| "consensus unavailable")?;
+            st.prune_stale_beacon_ops();
             let c = &st.canonical_chain;
             if beacon_op_stale(c, &op) {
                 return Err("stale beacon system op".into());
@@ -3113,7 +3127,7 @@ impl QtnConsensusState {
             if st
                 .beacon_op_pool
                 .iter()
-                .any(|(_, o)| !beacon_op_stale(c, o) && beacon_op_key(o).is_ok_and(|k| k == key))
+                .any(|(_, o)| beacon_op_key(o).is_ok_and(|k| k == key))
             {
                 return Ok(false);
             }
@@ -3143,6 +3157,7 @@ impl QtnConsensusState {
             }
 
             let mut st = state.lock().map_err(|_| "consensus unavailable")?;
+            st.prune_stale_beacon_ops();
             let c = &st.canonical_chain;
             if beacon_op_stale(c, &op) {
                 return Err("stale beacon system op".into());
@@ -3178,7 +3193,7 @@ impl QtnConsensusState {
             if st
                 .beacon_op_pool
                 .iter()
-                .any(|(_, o)| !beacon_op_stale(c, o) && beacon_op_key(o).is_ok_and(|k| k == key))
+                .any(|(_, o)| beacon_op_key(o).is_ok_and(|k| k == key))
             {
                 return Ok(false);
             }
@@ -3246,11 +3261,7 @@ impl QtnConsensusState {
     /// the parent of the next proposals), verify requests Simplex has abandoned, and finalized
     /// entries beyond the in-memory window.
     fn prune_after_finalization(&mut self, tip_digest: Sha256Digest, tip_height: u64) {
-        let chain = &self.canonical_chain;
-        self.beacon_op_pool.retain(|(added, op)| {
-            tip_height.saturating_sub(*added) < BEACON_OP_POOL_TTL_BLOCKS
-                && !beacon_op_stale(chain, op)
-        });
+        self.prune_stale_beacon_ops();
         self.snapshots
             .retain(|d, s| *d == tip_digest || s.height > tip_height);
         self.parent_received_instant

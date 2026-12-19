@@ -43,8 +43,8 @@ pub(crate) use beacon::TipBeaconBundleCache;
 pub const MAX_RPC_BODY_BYTES: usize = 512 * 1024;
 pub const MAX_TX_HTTP_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_TX_CBOR_BYTES: usize = 1024 * 1024;
-/// `POST /rpc/beacon/op` body cap: a 128-round `RegisterBeaconPkBatch` with its round keys and
-/// up to 31 committee signatures is `< 700 KB`.
+/// Use the proposal limit for signed beacon batches (including masked checks)
+/// and multi-master handovers at both HTTP admission points.
 pub const MAX_BEACON_OP_HTTP_BYTES: usize = crate::consensus_node::MAX_PROPOSAL_BEACON_OP_BYTES;
 
 fn body_limit(method: &str, path: &str, default: usize) -> usize {
@@ -1312,7 +1312,7 @@ fn handle_validator_rpc_connection(
                 };
                 let id = id.parse().map_err(|_| "invalid id")?;
                 let mut masters = Vec::new();
-                if let Some(requested) = parse_query_str(&req.query, "masters") {
+                if let Some(requested) = parse_query_str(&req.query, "masters").filter(|s| !s.is_empty()) {
                     for key in requested.split(',') {
                         if masters.len() >= 17 { return Err("too many master proofs".into()); }
                         masters.push(parse_hex_32(key, "master ID")?);

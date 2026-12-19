@@ -149,7 +149,10 @@ impl UpstreamKeepAlivePool {
         let Ok(mut windows) = self.inner.beacon_windows.lock() else {
             return false;
         };
-        let peer = peer.to_canonical();
+        let peer = match peer.to_canonical() {
+            IpAddr::V6(ip) => IpAddr::V6((u128::from(ip) & (u128::MAX << 64)).into()),
+            ip => ip,
+        };
         let now = Instant::now();
         let period = Duration::from_secs(1);
         if windows.len() >= MAX_PEERS && !windows.contains_key(&peer) {
@@ -2129,7 +2132,10 @@ fn handle_gateway_connection(
             );
         }
         ("GET", p) if p.starts_with("/chain/threshold/") => {
-            let path = format!("/rpc/threshold/{}", &p["/chain/threshold/".len()..]);
+            let path = append_query(
+                format!("/rpc/threshold/{}", &p["/chain/threshold/".len()..]),
+                &req.query,
+            );
             proxy_to_validators(
                 stream, upstreams, rr_cursor, pool, "GET", &path, "", &[], timeout,
             )
@@ -2224,19 +2230,7 @@ fn proxy_threshold_fanout(
                 json!({"error":"beacon op too large"}),
             );
         }
-        // Reject non-pool variants and trailing or non-canonical data before
-        // touching per-peer admission state or opening any upstream connection.
-        if !cbor2::from_slice::<qtn_core::system_ops::SystemOp>(body).is_ok_and(|op| {
-            crate::consensus_node::beacon_op_rank(&op).is_some()
-                && cbor2::to_canonical_vec(&op).is_ok_and(|raw| raw == body)
-        }) {
-            return write_json(
-                stream,
-                400,
-                "Bad Request",
-                json!({"error":"invalid beacon op"}),
-            );
-        }
+        // Charge malformed requests before decoding or canonicalizing up to 1 MiB.
         if !stream
             .peer_addr()
             .is_ok_and(|addr| pool.admit_beacon_op(addr.ip()))
@@ -2246,6 +2240,17 @@ fn proxy_threshold_fanout(
                 429,
                 "Too Many Requests",
                 json!({"error":"beacon op rate limit"}),
+            );
+        }
+        if !cbor2::from_slice::<qtn_core::system_ops::SystemOp>(body).is_ok_and(|op| {
+            crate::consensus_node::beacon_op_rank(&op).is_some()
+                && cbor2::to_canonical_vec(&op).is_ok_and(|raw| raw == body)
+        }) {
+            return write_json(
+                stream,
+                400,
+                "Bad Request",
+                json!({"error":"invalid beacon op"}),
             );
         }
     }
@@ -2555,6 +2560,11 @@ mod tests {
         }
         assert!(!pool.admit_beacon_op("::ffff:192.0.2.1".parse().unwrap()));
         assert!(pool.admit_beacon_op("192.0.2.2".parse().unwrap()));
+        for suffix in 1..=8 {
+            assert!(pool.admit_beacon_op(format!("2001:db8::{}", suffix).parse().unwrap()));
+        }
+        assert!(!pool.admit_beacon_op("2001:db8::900".parse().unwrap()));
+        assert!(pool.admit_beacon_op("2001:db8:0:1::1".parse().unwrap()));
     }
 
     #[test]

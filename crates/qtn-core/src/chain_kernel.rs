@@ -4878,6 +4878,28 @@ impl QuantumTrustChain {
             .is_some_and(|a| a.members.values().any(|(owner, _)| *owner == account))
     }
 
+    // Retain only the amount needed to keep a usable outgoing endorsement.
+    // Anchor the grace period to the original cooldown, never to a later rotation.
+    fn handover_reserve(
+        acct: &AccountState,
+        active_authority: bool,
+        clocked: bool,
+        timestamp_ms: u64,
+        height: u64,
+    ) -> u64 {
+        let within_grace = if clocked {
+            timestamp_ms < acct.unbond_unlock_unix_ms.saturating_add(EPOCH_BLOCKS * SLOT_MS)
+        } else {
+            height < acct.unbond_unlock_height.saturating_add(EPOCH_BLOCKS)
+        };
+        let gap = MIN_L2_SIGNER_BOND_UQTN.saturating_sub(acct.locked_bond_uqtn);
+        if active_authority && within_grace && gap <= acct.unbonding_uqtn {
+            gap
+        } else {
+            0
+        }
+    }
+
     fn handover_checks(&self) -> Result<HandoverChecks, String> {
         use crate::pq_vetkd::lifecycle::MasterLifecycleStatus;
         let mut live = self
@@ -11103,6 +11125,7 @@ impl QuantumTrustChain {
                 _ => None,
             };
             let mut registered_hold = None;
+            let mut unbond_reserve = 0;
             let tx_sender = tx.sender;
             let tx_nonce = tx.nonce;
             let tx_index = accepted_ordinal;
@@ -11818,17 +11841,15 @@ impl QuantumTrustChain {
                     if acct.unbonding_uqtn == 0 {
                         return Err("no unbonding balance to claim".into());
                     }
-                    // A live authority must stay slashable until its successor is installed.
-                    // This includes the last block before committee activation.
-                    let active_epoch = staged_committee_epochs
-                        .get(&ThresholdKeySlot::VetKd)
-                        .map(|st| st.epoch);
-                    if staged_masters.values().any(|m| {
-                        Self::master_requires_authority(m, tx.sender)
-                            && (Some(m.activated_epoch) != active_epoch
-                                || acct.locked_bond_uqtn < MIN_L2_SIGNER_BOND_UQTN)
-                    })
-                    {
+                    unbond_reserve = Self::handover_reserve(
+                        acct,
+                        staged_l2_signers.get(&tx.sender).is_some_and(|reg| reg.active)
+                            && staged_masters.values().any(|m| Self::master_requires_authority(m, tx.sender)),
+                        self.genesis_unix_ms > 0,
+                        timestamp_unix_ms,
+                        new_height,
+                    );
+                    if unbond_reserve == acct.unbonding_uqtn {
                         return Err("VETKD_HANDOVER_BOND_LOCKED".into());
                     }
                     // `B05`: Keep unbonding stake locked while the account has an unsettled
@@ -13511,10 +13532,13 @@ impl QuantumTrustChain {
                 }
                 SystemPrimitivePayload::ClaimUnbonded => {
                     let acct = staged_accounts.get_mut(&tx.sender).unwrap();
-                    let amt = acct.unbonding_uqtn;
-                    acct.unbonding_uqtn = 0;
-                    acct.unbond_unlock_height = 0;
-                    acct.unbond_unlock_unix_ms = 0;
+                    let amt = acct.unbonding_uqtn.checked_sub(unbond_reserve)
+                        .ok_or("invalid handover reserve")?;
+                    acct.unbonding_uqtn = unbond_reserve;
+                    if unbond_reserve == 0 {
+                        acct.unbond_unlock_height = 0;
+                        acct.unbond_unlock_unix_ms = 0;
+                    }
                     acct.liquid_uqtn = acct
                         .liquid_uqtn
                         .checked_add(amt)
@@ -18706,10 +18730,9 @@ impl PresigCoordinator<'_> {
     }
 }
 
-#[test]
-fn block_rewards_index_tracks_edits_and_undo_with_100k_accounts() {
-    use std::{hint::black_box, time::Instant};
-    let template = PasskeyAccountState {
+#[cfg(test)]
+fn test_account_template() -> AccountState {
+    PasskeyAccountState {
         account_id: AccountId::from_u128(1 << 40),
         credentials: BTreeMap::new(),
         pq_lock: true,
@@ -18727,7 +18750,30 @@ fn block_rewards_index_tracks_edits_and_undo_with_100k_accounts() {
         randao_nonce: 0,
         randao_commit: ByteArray::new([0u8; 32]),
         unbond_unlock_unix_ms: 0,
-    };
+    }
+}
+
+#[test]
+fn handover_reserve_expires_and_never_holds_surplus() {
+    let mut acct = test_account_template();
+    acct.unbond_unlock_height = 17;
+    acct.unbond_unlock_unix_ms = 50;
+    acct.unbonding_uqtn = MIN_L2_SIGNER_BOND_UQTN + 1;
+    acct.locked_bond_uqtn = MIN_L2_SIGNER_BOND_UQTN - 7;
+    let reserve = QuantumTrustChain::handover_reserve;
+    assert_eq!(reserve(&acct, true, false, u64::MAX, 17), 7);
+    assert_eq!(reserve(&acct, true, false, 0, 17 + EPOCH_BLOCKS), 0);
+    assert_eq!(reserve(&acct, true, true, 50, u64::MAX), 7);
+    assert_eq!(reserve(&acct, true, true, 50 + EPOCH_BLOCKS * SLOT_MS, 0), 0);
+    assert_eq!(reserve(&acct, false, true, 50, 0), 0);
+    acct.locked_bond_uqtn += 7;
+    assert_eq!(reserve(&acct, true, true, 50, 0), 0);
+}
+
+#[test]
+fn block_rewards_index_tracks_edits_and_undo_with_100k_accounts() {
+    use std::{hint::black_box, time::Instant};
+    let template = test_account_template();
     let mut accounts: IndexedAccounts = (0..100_000u128)
         .map(|i| {
             let id = AccountId::from_u128((1 << 40) + i);
