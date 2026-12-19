@@ -8,6 +8,8 @@ Every member signs its acceptance under `QTN-BEACON-ACCEPT-SIG-V1`. The digest b
 
 Receipts also bind each round’s public image digest. Signers check the degree and constant term of the public images. Reveal verification checks both the raw share Merkle path and the digest at manifest key 9 (`QTN-BEACON-SHARE-IMAGE-V1|`). This filters inconsistent images before interpolation. A linear image alone cannot distinguish different preimages of the same value.
 
+Before accepting a dealer, each recipient verifies that the signed `QTN-BEACON-MEMBER-SHARE-V3|` hash covers the real shares, masking shares and binding pads. The dealer commits to seven additional random masking polynomials in the same hash. Under `QTN-BEACON-DEALER-PADS-V1|`, each recipient checks its evaluations against seven masked combinations of degree below the threshold (dealer proof key 5). Reveal signatures length-prefix the binding pad. Discard incomplete batches from incompatible workers and upgrade all participants together.
+
 Members now commit to the raw opening and seven private mask evaluations before a common challenge. Each signs its masked response under `QTN-BEACON-CHECK-RECEIPT-V1`. A worker pins the challenge before releasing the response, so it cannot answer a second challenge with the same masks. The verifier checks the full response polynomial in manifest key 10 and recomputes each response at reveal using the pad in reveal key 8. This adds a check independent of the linear image before interpolation. The new protocol needs independent cryptographic review. A missing or inconsistent response can still abort dealing.
 
 ---

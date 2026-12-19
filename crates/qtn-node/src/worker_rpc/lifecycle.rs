@@ -69,6 +69,23 @@ impl Candidate {
     }
 }
 
+fn transport_candidate(
+    dir: &Path,
+    local: &SignerVaultData,
+    epoch: u64,
+    ek: &ByteBuf,
+    pass: &[u8],
+    rounds: u32,
+) -> Result<Option<Candidate>, String> {
+    let path = dir.join(format!("epoch-{epoch}-transport.vault"));
+    let Some(input) = Candidate::read(path, pass, rounds)? else { return Ok(None) };
+    input.validate_identity(local, epoch, ek, (local.epoch == epoch).then_some(local))?;
+    if input.data.vetkd_mp12_payload.is_some() {
+        return Err("expected transport-only candidate".into());
+    }
+    Ok(Some(input))
+}
+
 struct Prepared {
     input: Candidate,
     id: Hash,
@@ -95,12 +112,63 @@ fn record(head: &VerifiedHead, proofs: &Proofs, id: &Hash) -> Result<VetKdMaster
     Ok(rec)
 }
 
+type RetiredKeys = BTreeMap<Hash, qtn_core::pq_vetkd::PqVetKdMasterPublicKey>;
+
+fn missing_retired_ids(
+    installed: &BTreeSet<Hash>,
+    dir: &VetKdDirectorySummary,
+    k0: Hash,
+) -> Vec<Hash> {
+    let mut present: BTreeSet<_> = dir.entries.iter().map(|m| *m.master_key_id).collect();
+    present.insert(k0);
+    installed.difference(&present).copied().collect()
+}
+
 impl WorkerNetwork {
-    /// Do not acknowledge a deferred cutover as complete to the driver.
+    /// Normal requests never include local history. For erasure, only immutable
+    /// retired MPKs can cross page boundaries. All mutable policy comes from the
+    /// last verified head. Never mix state proofs from different roots.
+    pub(super) fn fresh_for_custody<E: Context>(
+        &self,
+        v: &IsolatedSignerVault<E>,
+        action: Hash,
+    ) -> Result<(VerifiedHead, Proofs, RetiredKeys), String> {
+        let (mut head, mut proofs) = self.fresh(v, 0, action)?;
+        let mut retired = BTreeMap::new();
+        if v.imported_mode() {
+            let installed = v.installed_master_ids()?;
+            let k0 = self.genesis.vetkd_mpk.master_key_id()?;
+            let missing = missing_retired_ids(&installed, &active_directory(&head, &proofs)?, k0);
+            for page in missing.chunks(16) {
+                let (next, bundle) = self.fresh_with_masters(v, 0, action, None, page)?;
+                let (h, d) = head.checkpoint();
+                let (nh, nd) = next.checkpoint();
+                if nh < h || (nh == h && nd != d) {
+                    return Err("custody proof head regressed".into());
+                }
+                for id in page {
+                    let rec = record(&next, &bundle, id)?;
+                    if !matches!(rec.status, MasterLifecycleStatus::Retired { .. }) {
+                        return Err("master missing from live directory".into());
+                    }
+                    retired.insert(*id, rec.mpk);
+                }
+                (head, proofs) = (next, bundle);
+            }
+            if missing_retired_ids(&installed, &active_directory(&head, &proofs)?, k0) != missing {
+                return Err("master directory changed while collecting retired keys".into());
+            }
+        }
+        head.still_fresh()?;
+        Ok((head, proofs, retired))
+    }
+
+    /// A deferred epoch is unusable. A deferred import affects only its own key.
+    /// Some(empty) requests a later pass for dispute retention cleanup.
     pub(super) fn confirm_scoped_ready<E: Context>(
         &self,
         v: &IsolatedSignerVault<E>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<BTreeSet<Id>>, String> {
         let node = v.data.node_id;
         let (head, proofs) = self.fresh(
             v,
@@ -115,18 +183,39 @@ impl WorkerNetwork {
         if state.epoch != v.data.epoch {
             return Err("waiting for finalized epoch credentials".into());
         }
+        let account = state
+            .members
+            .get(&node)
+            .ok_or("not a current master holder")?;
+        let DecodedStateEntry::L2Signer(reg) = head.lookup(&proofs, signer_state_key(account))?
+        else { return Err("missing current signer".into()) };
+        if *reg.auth_pk != *MlDsa65PrivateKey::from_seed_bytes(*v.data.auth_sk_seed).raw_pk_bytes()
+            || state.transport_keys.get(&node).unwrap_or(&reg.kem_ek) != &v.data.kem_ek
+        {
+            return Err("waiting for current transport credentials".into());
+        }
+        let mut retained = v.installed_master_ids()?;
+        let k0 = self.genesis.vetkd_mpk.master_key_id()?;
+        if let DecodedStateEntry::Global(g) = head.lookup(&proofs, global_state_key())? {
+            if !g.threshold_accounting.master.retired {
+                retained.remove(&k0);
+            }
+        }
+        let mut missing = BTreeSet::new();
         for item in active_directory(&head, &proofs)?.entries {
             let id = *item.master_key_id;
+            retained.remove(&id);
             let rec = record(&head, &proofs, &id)?;
             if rec.activated_epoch != state.epoch
                 || !v.has_imported_master(&id)?
                 || rec.anchor_commitments.get(&node).map(|anchor| **anchor)
                     != Some(v.imported_commitment(&id)?)
             {
-                return Err(format!("waiting for finalized master {}", hex::encode(id)));
+                missing.insert(item.master_key_id);
             }
         }
-        head.still_fresh()
+        head.still_fresh()?;
+        Ok((!retained.is_empty() || !missing.is_empty()).then_some(missing))
     }
 
     fn prepare_master<E: Context>(
@@ -225,9 +314,28 @@ impl WorkerNetwork {
             .as_deref()
             .and_then(Path::parent)
             .map(|base| base.join("masters"));
+        if let Some(dir) = &dir {
+            // The epoch may already be durable despite a crash before unlink.
+            match transport_candidate(
+                dir,
+                &v.data,
+                v.data.epoch,
+                &v.data.kem_ek,
+                pass,
+                v.kdf_rounds,
+            ) {
+                Ok(Some(input)) => {
+                    if let Err(e) = input.cleanup() {
+                        eprintln!("[worker] committed transport cleanup deferred: {e}");
+                    }
+                }
+                Err(e) => eprintln!("[worker] transport cleanup deferred: {e}"),
+                Ok(None) => {}
+            }
+        }
         let node = v.data.node_id;
         let action = action_digest("ScopedMasterLifecycle", node, &[0; 32])?;
-        let (head, proofs) = self.fresh(v, 0, action)?;
+        let (head, proofs, mut past) = self.fresh_for_custody(v, action)?;
         let DecodedStateEntry::CommitteeEpoch(state) =
             head.lookup(&proofs, comm_state_key(Slot::VetKd))?
         else {
@@ -299,11 +407,7 @@ impl WorkerNetwork {
                 }
                 self.genesis.vetkd_mpk.as_ref().clone()
             } else {
-                let rec = record(&head, &proofs, &id)?;
-                if !matches!(rec.status, MasterLifecycleStatus::Retired { .. }) {
-                    return Err("missing live master in directory".into());
-                }
-                rec.mpk
+                past.remove(&id).ok_or("missing retired key")?
             };
             head.still_fresh()?;
             v.checkpoint(height, digest, 0, scope).await?;
@@ -348,20 +452,20 @@ impl WorkerNetwork {
             return Ok(outcome);
         }
         let transport_only = if rotating && live.is_empty() {
-            let path = dir.join(format!("epoch-{}-transport.vault", state.epoch));
-            let Some(input) = Candidate::read(path, pass, v.kdf_rounds)? else {
-                return Ok(outcome);
-            };
-            input.validate_identity(
+            match transport_candidate(
+                &dir,
                 &v.data,
                 state.epoch,
                 state.transport_keys.get(&node).unwrap_or(&reg.kem_ek),
-                None,
-            )?;
-            if input.data.vetkd_mp12_payload.is_some() {
-                return Err("expected transport-only candidate".into());
+                pass,
+                v.kdf_rounds,
+            ) {
+                Ok(input) => input,
+                Err(e) => {
+                    eprintln!("[worker] transport candidate deferred: {e}");
+                    return Ok(outcome);
+                }
             }
-            Some(input)
         } else {
             None
         };
@@ -480,12 +584,37 @@ impl WorkerNetwork {
 }
 
 #[test]
+fn retired_proofs_page_only_absent_non_genesis_ids() {
+    let installed = (0..=39).map(|i| [i; 32]).collect();
+    let ids = missing_retired_ids(&installed, &VetKdDirectorySummary::default(), [0; 32]);
+    assert_eq!(ids.len(), 39);
+    assert_eq!(
+        ids.chunks(16).map(|p| p.len()).collect::<Vec<_>>(),
+        [16, 16, 7]
+    );
+    assert!(!ids.contains(&[0; 32]));
+}
+
+#[test]
 fn local_candidate_uses_vault_kdf_and_checks_cleanup_identity() {
     use crate::signer_vault::encrypt_vault_bytes;
     let path =
         std::env::temp_dir().join(format!("qtn-master-candidate-{}.vault", std::process::id()));
     let data = SignerVaultData::generate_fresh(1, Slot::VetKd, 3, vec![], vec![], BTreeMap::new());
     assert!(Candidate::read(path.clone(), b"pwd", 50).unwrap().is_none());
+    let dir = path.with_extension("transport");
+    std::fs::create_dir_all(&dir).unwrap();
+    let transport = dir.join(format!("epoch-{}-transport.vault", data.epoch));
+    std::fs::write(&transport, b"broken").unwrap();
+    assert!(transport_candidate(&dir, &data, data.epoch, &data.kem_ek, b"pwd", 50).is_err());
+    assert!(transport.exists());
+    std::fs::write(&transport, encrypt_vault_bytes(&data, b"pwd", 50).unwrap()).unwrap();
+    let old = transport_candidate(&dir, &data, data.epoch, &data.kem_ek, b"pwd", 50)
+        .unwrap()
+        .unwrap();
+    old.cleanup().unwrap();
+    assert!(!transport.exists());
+    std::fs::remove_dir(dir).unwrap();
     let raw = encrypt_vault_bytes(&data, b"pwd", 50).unwrap();
     std::fs::write(&path, &raw).unwrap();
     let saved = Candidate::read(path.clone(), b"pwd", 50).unwrap().unwrap();

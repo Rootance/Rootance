@@ -39,7 +39,7 @@ pub const MAX_SEALED_DEALING_BYTES: usize = (BEACON_PKE_MAX_BATCH_ROUNDS as usiz
     + BEACON_DEALER_MASK_COUNT)
     * 2
     * BEACON_PKE_VEC_PACKED_BYTES
-    + BEACON_PKE_MAX_BATCH_ROUNDS as usize * qtn_core::beacon_pke::BEACON_BIND_BYTES
+    + (BEACON_PKE_MAX_BATCH_ROUNDS as usize + 1) * qtn_core::beacon_pke::BEACON_BIND_BYTES
     + kem::CT_LEN
     + 12
     + 16;
@@ -484,7 +484,7 @@ pub fn deal(
     let digest = params_digest(chain_id, params)?;
     let mut rng = qtn_core::ring::os_seeded_rng();
     let dealing = beacon_deal_batch(chain_id, params, &mut rng)?;
-    let pads = qtn_core::beacon_pke::deal_beacon_binding_pads(params, &mut rng)?;
+    let pads = &dealing.pad_shares;
     let dealer_sig = sign_dealer_contribution(
         chain_id,
         &digest,
@@ -499,7 +499,9 @@ pub fn deal(
             .mask_shares
             .get(id)
             .ok_or("missing beacon dealer mask share")?;
-        let mut combined = Zeroizing::new(Vec::with_capacity(share.len() + mask_share.len()));
+        let mut combined = Zeroizing::new(Vec::with_capacity(
+            share.len() + mask_share.len() + pads[id].len(),
+        ));
         combined.extend_from_slice(share.as_slice());
         combined.extend_from_slice(mask_share.as_slice());
         combined.extend_from_slice(&pads[id]);
@@ -1501,7 +1503,8 @@ impl StagedBeaconAccept {
         let real_len = (self.params.count as usize) * pair_len;
         let mask_len = BEACON_DEALER_MASK_COUNT * pair_len;
         let pad_len = self.params.count as usize * qtn_core::beacon_pke::BEACON_BIND_BYTES;
-        if combined.len() != real_len + mask_len + pad_len {
+        if combined.len() != real_len + mask_len + pad_len + qtn_core::beacon_pke::BEACON_BIND_BYTES
+        {
             return Err("invalid opened beacon share length".into());
         }
         let (real_share, extra) = combined.split_at(real_len);
@@ -1512,6 +1515,7 @@ impl StagedBeaconAccept {
             data.node_id,
             real_share,
             mask_share,
+            pads,
             &pk_contributions,
             dealer_proof,
         )
@@ -1533,7 +1537,7 @@ impl StagedBeaconAccept {
         self.contributions.insert(dealer, pk_contributions);
         let mut input = Zeroizing::new(Vec::with_capacity(real_len + pad_len));
         input.extend_from_slice(real_share);
-        input.extend_from_slice(pads);
+        input.extend_from_slice(&pads[..pad_len]);
         self.opened_shares.push(input);
         Ok(self.opened_shares.len() as u32)
     }

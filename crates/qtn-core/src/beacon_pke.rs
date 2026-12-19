@@ -314,6 +314,7 @@ impl BeaconRevealShare {
         h.update(self.s_share_packed.as_slice());
         h.update((self.e_share_packed.len() as u32).to_be_bytes());
         h.update(self.e_share_packed.as_slice());
+        h.update((self.binding_pad.len() as u32).to_be_bytes());
         h.update(self.binding_pad.as_slice());
         // The Merkle path is signed too, so a failed opening is evidence against the member.
         h.update(self.share_pk_proof.leaf_index.to_be_bytes());
@@ -1582,6 +1583,9 @@ pub struct BeaconDealerProof {
     pub masked_higher_degrees: Vec<ByteBuf>,
     #[cbor(key = 4)]
     pub chunk_proofs: Vec<BeaconShortnessChunkProof>,
+    /// Seven masked degree-<t projections of all private binding pads.
+    #[cbor(key = 5)]
+    pub pad_polynomials: ByteBuf,
 }
 
 fn member_share_hash(
@@ -1589,15 +1593,18 @@ fn member_share_hash(
     recipient_id: NodeId,
     real_share_bytes: &[u8],
     mask_share_bytes: &[u8],
+    pad_bytes: &[u8],
 ) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-BEACON-MEMBER-SHARE-V2|");
+    h.update(b"QTN-BEACON-MEMBER-SHARE-V3|");
     h.update(batch_id.to_be_bytes());
     h.update(recipient_id.to_be_bytes());
     h.update((real_share_bytes.len() as u64).to_be_bytes());
     h.update(real_share_bytes);
     h.update((mask_share_bytes.len() as u64).to_be_bytes());
     h.update(mask_share_bytes);
+    h.update((pad_bytes.len() as u64).to_be_bytes());
+    h.update(pad_bytes);
     h.finalize().into()
 }
 
@@ -1742,6 +1749,7 @@ pub fn verify_beacon_dealer_share(
     recipient_id: NodeId,
     real_share_bytes: &[u8],
     mask_share_bytes: &[u8],
+    pad_bytes: &[u8],
     pk_contributions: &[ByteBuf],
     proof: &BeaconDealerProof,
 ) -> Result<(), String> {
@@ -1757,14 +1765,21 @@ pub fn verify_beacon_dealer_share(
         || !proof.member_share_hashes.keys().eq(params.members.iter())
         || proof.mask_pks.len() != BEACON_DEALER_MASK_COUNT
         || proof.masked_higher_degrees.len() != BEACON_DEALER_MASK_COUNT * (t - 1)
+        || pad_bytes.len() != (count + 1) * BEACON_BIND_BYTES
+        || proof.pad_polynomials.len() != t * BEACON_BIND_BYTES
         || proof.chunk_proofs.len() != num_chunks
     {
         return Err("INVALID_BEACON_DEALER_PROOF_SHAPE".into());
     }
 
     // 1. Verify recipient's pre-challenge share hash commitment.
-    let expected_share_hash =
-        member_share_hash(params.batch_id, recipient_id, real_share_bytes, mask_share_bytes);
+    let expected_share_hash = member_share_hash(
+        params.batch_id,
+        recipient_id,
+        real_share_bytes,
+        mask_share_bytes,
+        pad_bytes,
+    );
     if !ct_eq_bytes(
         &expected_share_hash,
         proof.member_share_hashes[&recipient_id].as_ref(),
@@ -1788,6 +1803,13 @@ pub fn verify_beacon_dealer_share(
         &chunk_coms,
     )?;
 
+    verify_dealer_pads(
+        &stage1_seed,
+        recipient_id,
+        pad_bytes,
+        &proof.pad_polynomials,
+        t,
+    )?;
     let q = BEACON_PKE_Q as i64;
     let mut s_star_0 = [[Poly::ZERO; BEACON_PKE_K]; BEACON_DEALER_MASK_COUNT];
     let mut e_star_0 = [[Poly::ZERO; BEACON_PKE_K]; BEACON_DEALER_MASK_COUNT];
@@ -1929,6 +1951,7 @@ pub struct BeaconDealing {
     pub dealer_proof: BeaconDealerProof,
     pub shares: BTreeMap<NodeId, zeroize::Zeroizing<Vec<u8>>>,
     pub mask_shares: BTreeMap<NodeId, zeroize::Zeroizing<Vec<u8>>>,
+    pub pad_shares: BTreeMap<NodeId, zeroize::Zeroizing<Vec<u8>>>,
 }
 
 /// Runs ONE dealer of a batch with the dealer's own private `rng`: draws short
@@ -1963,7 +1986,7 @@ fn beacon_deal_batch_inner<R: rand::Rng>(
     let mut shares: BTreeMap<NodeId, zeroize::Zeroizing<Vec<u8>>> = params
         .members
         .iter()
-        .map(|&id| (id, zeroize::Zeroizing::new(Vec::with_capacity(count * pair_len))))
+        .map(|&id| (id, zeroize::Zeroizing::new(Vec::with_capacity(count * (pair_len + BEACON_BIND_BYTES)))))
         .collect();
     let mut mask_shares: BTreeMap<NodeId, zeroize::Zeroizing<Vec<u8>>> = params
         .members
@@ -2073,6 +2096,7 @@ fn beacon_deal_batch_inner<R: rand::Rng>(
             dealer_proof: BeaconDealerProof::default(),
             shares,
             mask_shares,
+            pad_shares: BTreeMap::new(),
         });
     }
 
@@ -2171,6 +2195,24 @@ fn beacon_deal_batch_inner<R: rand::Rng>(
         chunk_coms.push(com);
     }
 
+    // Commit both the real pads and fresh sacrificial masks before deriving weights.
+    let pad_coeffs = zeroize::Zeroizing::new(
+        (0..(count + 1) * 7 * t)
+            .map(|_| rng.random_range(0..BEACON_PKE_Q))
+            .collect::<Vec<_>>(),
+    );
+    let pad_shares: BTreeMap<_, _> = params
+        .members
+        .iter()
+        .map(|&id| {
+            let mut buf =
+                zeroize::Zeroizing::new(Vec::with_capacity((count + 1) * BEACON_BIND_BYTES));
+            for p in pad_coeffs.chunks_exact(t) {
+                buf.extend_from_slice(&eval_pad(p, id).to_be_bytes());
+            }
+            (id, buf)
+        })
+        .collect();
     let member_share_hashes: BTreeMap<NodeId, ByteArray<32>> = params
         .members
         .iter()
@@ -2180,6 +2222,7 @@ fn beacon_deal_batch_inner<R: rand::Rng>(
                 id,
                 shares[&id].as_slice(),
                 mask_shares[&id].as_slice(),
+                &pad_shares[&id],
             );
             (id, ByteArray::new(digest))
         })
@@ -2194,6 +2237,13 @@ fn beacon_deal_batch_inner<R: rand::Rng>(
         &chunk_coms,
     )?;
 
+    let pad_polynomials = project_dealer_pads(&stage1_seed, &pad_coeffs, t);
+    let pad_polynomials = ByteBuf::from(
+        pad_polynomials
+            .iter()
+            .flat_map(|c| c.to_be_bytes())
+            .collect::<Vec<_>>(),
+    );
     let mut chunk_proofs = Vec::with_capacity(num_chunks);
     for ch in 0..num_chunks {
         let start = ch * BEACON_DEALER_CHUNK_ROUNDS;
@@ -2288,9 +2338,11 @@ fn beacon_deal_batch_inner<R: rand::Rng>(
             mask_pks,
             masked_higher_degrees,
             chunk_proofs,
+            pad_polynomials,
         },
         shares,
         mask_shares,
+        pad_shares,
     })
 }
 
@@ -2345,7 +2397,7 @@ pub fn deal_beacon_binding_pads<R: rand::Rng>(
     let mut pads: BTreeMap<_, _> = params
         .members
         .iter()
-        .map(|&id| (id, zeroize::Zeroizing::new(Vec::new())))
+        .map(|&id| (id, zeroize::Zeroizing::new(Vec::with_capacity(params.count as usize * BEACON_BIND_BYTES))))
         .collect();
     let mut coeffs = zeroize::Zeroizing::new(vec![0i32; params.threshold as usize]);
     for _ in 0..params.count * 7 {
@@ -2358,6 +2410,65 @@ pub fn deal_beacon_binding_pads<R: rand::Rng>(
         }
     }
     Ok(pads)
+}
+
+fn eval_pad(coefficients: &[i32], id: NodeId) -> i32 {
+    coefficients.iter().rev().fold(0, |v, &c| mod_q(i64::from(v) * i64::from(id) + i64::from(c)))
+}
+
+// The last seven polynomials are one-time random masks, including their constants.
+// The same map is applied to coefficients by the dealer and evaluations by each recipient.
+fn project_dealer_pads(
+    seed: &[u8; 32],
+    data: &[i32],
+    width: usize,
+) -> zeroize::Zeroizing<Vec<i32>> {
+    let (pads, masks) = data.split_at(data.len() - 7 * width);
+    let mut out = zeroize::Zeroizing::new(masks.to_vec());
+    let mut h = Shake256::default();
+    shake::Update::update(&mut h, b"QTN-BEACON-DEALER-PADS-V1|");
+    shake::Update::update(&mut h, seed);
+    let mut xof = h.finalize_xof();
+    for lane in out.chunks_exact_mut(width) {
+        for poly in pads.chunks_exact(width) {
+            let weight = loop {
+                let mut raw = [0u8; 4];
+                shake::XofReader::read(&mut xof, &mut raw);
+                let n = u32::from_le_bytes(raw) & 0x7f_ffff;
+                if n < BEACON_PKE_Q as u32 {
+                    break i64::from(n);
+                }
+            };
+            for (v, &c) in lane.iter_mut().zip(poly) {
+                *v = mod_q(i64::from(*v) + weight * i64::from(c));
+            }
+        }
+    }
+    out
+}
+
+fn verify_dealer_pads(
+    seed: &[u8; 32],
+    id: NodeId,
+    pads: &[u8],
+    proof: &[u8],
+    t: usize,
+) -> Result<(), String> {
+    let mut values = zeroize::Zeroizing::new(Vec::with_capacity(pads.len() / 4));
+    for word in pads.chunks_exact(4) {
+        values.push(binding_word(word)?);
+    }
+    let expected = project_dealer_pads(seed, &values, 1);
+    for (&value, raw) in expected.iter().zip(proof.chunks_exact(t * 4)) {
+        let poly = raw
+            .chunks_exact(4)
+            .map(binding_word)
+            .collect::<Result<Vec<_>, _>>()?;
+        if value != eval_pad(&poly, id) {
+            return Err("INVALID_BEACON_DEALER_PAD_POLYNOMIAL".into());
+        }
+    }
+    Ok(())
 }
 
 fn binding_word(raw: &[u8]) -> Result<i32, String> {
@@ -4147,11 +4258,41 @@ mod tests {
                 id,
                 share.as_slice(),
                 dealing.mask_shares[&id].as_slice(),
+                &dealing.pad_shares[&id],
                 &dealing.pk_contributions,
                 &dealing.dealer_proof,
             )
             .expect("honest dealing must verify short-norm STARK + degree-<t proof");
         }
+        let mut altered = dealing.pad_shares[&2].clone();
+        altered[3] ^= 1;
+        assert_eq!(
+            verify_beacon_dealer_share(
+                chain_id,
+                &params,
+                2,
+                &dealing.shares[&2],
+                &dealing.mask_shares[&2],
+                &altered,
+                &dealing.pk_contributions,
+                &dealing.dealer_proof,
+            )
+            .unwrap_err(),
+            "BEACON_DEALER_SHARE_HASH_MISMATCH"
+        );
+        let mut bad_proof = dealing.dealer_proof.clone();
+        bad_proof.pad_polynomials.as_mut_slice()[3] ^= 1;
+        assert!(verify_beacon_dealer_share(
+            chain_id,
+            &params,
+            2,
+            &dealing.shares[&2],
+            &dealing.mask_shares[&2],
+            &dealing.pad_shares[&2],
+            &dealing.pk_contributions,
+            &bad_proof,
+        )
+        .is_err());
         // 1. 1-bit share tampering MUST be rejected!
         let mut bad_share = dealing.shares[&2].as_slice().to_vec();
         bad_share[19] ^= 0x04;
@@ -4161,6 +4302,7 @@ mod tests {
             2,
             &bad_share,
             dealing.mask_shares[&2].as_slice(),
+            &dealing.pad_shares[&2],
             &dealing.pk_contributions,
             &dealing.dealer_proof,
         )
@@ -4175,6 +4317,7 @@ mod tests {
             2,
             dealing.shares[&2].as_slice(),
             dealing.mask_shares[&2].as_slice(),
+            &dealing.pad_shares[&2],
             &bad_pks,
             &dealing.dealer_proof,
         )
@@ -4225,6 +4368,7 @@ mod tests {
                     id,
                     &kernel_shares[&id],
                     dealing.mask_shares[&id].as_slice(),
+                    &dealing.pad_shares[&id],
                 )),
             );
         }
@@ -4235,6 +4379,7 @@ mod tests {
             3,
             &kernel_shares[&3],
             dealing.mask_shares[&3].as_slice(),
+            &dealing.pad_shares[&3],
             &dealing.pk_contributions,
             &forged_proof,
         )

@@ -763,7 +763,17 @@ fn main() {
                 // Sweep. Every private operation checks its own fresh L1 proof.
                 eprintln!("[worker] startup reconciliation deferred: {e}");
             }
-            config.reconcile_pool(&mut vault, &passphrase).await?;
+            if let Err(e) = config.reconcile_pool(&mut vault, &passphrase).await {
+                if vault.is_poisoned()
+                    || replenish.is_some()
+                    || vault.data.key_slot != ThresholdKeySlot::VetKd
+                    || vault.data.offline.is_some()
+                    || vault.data.vetkd_mp12_payload.is_some()
+                {
+                    return Err(e);
+                }
+                eprintln!("[worker] startup pool reconciliation deferred: {e}");
+            }
             if let Some(capacity) = replenish {
                 let op = config
                     .replenish_pool(&mut vault, &passphrase, capacity)
@@ -1465,8 +1475,13 @@ fn approve_derivation(
     call_id: u64,
     threshold: usize,
     offset: usize,
+    eligible: impl Fn(u32) -> bool,
 ) -> Result<Action, String> {
-    let mut candidates = health.candidates(workers.keys().copied(), threshold, offset);
+    let mut candidates = health.candidates(
+        workers.keys().copied().filter(|&id| eligible(id)),
+        threshold,
+        offset,
+    );
     while candidates.len() >= threshold {
         let mut signers = candidates[..threshold].to_vec();
         signers.sort_unstable();
@@ -1648,6 +1663,7 @@ fn pending_command(
     attempt: u64,
     decision: Option<Id>,
     order: &serde_json::Value,
+    rotation: &RotationTracker,
 ) -> Result<Vec<u8>, String> {
     let saved = match std::fs::read(path) {
         Ok(bytes) => Some(bytes),
@@ -1672,6 +1688,9 @@ fn pending_command(
             if signers.len() != threshold || signers.windows(2).any(|x| x[0] >= x[1]) {
                 return Err("missing assigned workers".into());
             }
+            if rotation.order_waits(order, threshold) {
+                return Err("assigned worker is reconciling".into());
+            }
             save_driver_command(path, &[])?;
             let missing: Vec<_> = signers
                 .iter()
@@ -1688,7 +1707,18 @@ fn pending_command(
             }
         }
     } else {
-        approve_derivation(workers, health, call_id, threshold, attempt as usize)?
+        let key = RotationTracker::order_key(order);
+        approve_derivation(
+            workers,
+            health,
+            call_id,
+            threshold,
+            attempt as usize,
+            |id| {
+                rotation.confirmed.contains_key(&id)
+                    && key.as_ref().is_none_or(|k| !rotation.missing(id, k))
+            },
+        )?
     };
     let bytes = cbor2::to_canonical_vec(&ThresholdCommand { call_id, action })
         .map_err(|e| e.to_string())?;
@@ -2098,7 +2128,7 @@ impl PoolScheduler {
 struct RotationRequest {
     worker: DriverWorker,
     frame: Option<Arc<Vec<u8>>>,
-    deadline: Instant,
+    warn_after: Instant,
     superseded: bool,
 }
 
@@ -2106,16 +2136,59 @@ struct RotationRequest {
 struct RotationTracker {
     pending: BTreeMap<u32, RotationRequest>,
     confirmed: BTreeMap<u32, u32>, // Node ID -> child process ID
+    epoch: Option<u64>,
+    maintenance: BTreeMap<u32, (Instant, BTreeSet<Id>)>,
     backoff: BTreeMap<u32, (u8, Instant)>,
 }
 
 impl RotationTracker {
     fn invalidate(&mut self) {
         self.confirmed.clear();
+        self.maintenance.clear();
         self.backoff.clear();
         for request in self.pending.values_mut() {
             request.superseded = true;
         }
+    }
+
+    fn schedule_maintenance(&mut self) {
+        // Revisit withheld files and retired headers one pipe at a time.
+        let now = Instant::now();
+        if !self.pending.keys().any(|id| self.maintenance.contains_key(id)) {
+            if let Some((&id, _)) = self
+                .maintenance
+                .iter()
+                .filter(|(id, (due, _))| *due <= now && self.confirmed.contains_key(*id))
+                .min_by_key(|(_, (due, _))| *due)
+            {
+                self.confirmed.remove(&id);
+            }
+        }
+    }
+
+    fn missing(&self, node: u32, key: &Id) -> bool {
+        self.maintenance
+            .get(&node)
+            .is_some_and(|(_, ids)| ids.contains(key))
+    }
+
+    fn order_key(order: &serde_json::Value) -> Option<Id> {
+        let mut raw = [0; 32];
+        hex::decode_to_slice(order["key_id"].as_str()?, &mut raw).ok()?;
+        Some(Id::new(raw))
+    }
+
+    fn order_waits(&self, order: &serde_json::Value, threshold: usize) -> bool {
+        let key = Self::order_key(order);
+        let waiting = |id| self.pending.contains_key(&id)
+            || key.as_ref().is_some_and(|k| self.missing(id, k));
+        if let Some(signers) = order["active_signers"].as_array().filter(|s| !s.is_empty()) {
+            return signers
+                .iter()
+                .filter_map(|s| u32::try_from(s.as_u64()?).ok())
+                .any(waiting);
+        }
+        self.confirmed.keys().filter(|&&id| !waiting(id)).count() < threshold
     }
 
     fn poll(&mut self, workers: &mut Workers, dispatch: bool) -> Result<(), String> {
@@ -2139,7 +2212,7 @@ impl RotationTracker {
                         RotationRequest {
                             worker: workers.remove(&id).unwrap(),
                             frame: Some(Arc::clone(&frame)),
-                            deadline: now + Duration::from_secs(60),
+                            warn_after: now + Duration::from_secs(60),
                             superseded: false,
                         },
                     );
@@ -2149,12 +2222,34 @@ impl RotationTracker {
         let pending = std::mem::take(&mut self.pending);
         for (id, mut request) in pending {
             let result = request.worker.poll_frame(&mut request.frame);
-            if matches!(result, Ok(None)) && now < request.deadline {
+            if matches!(result, Ok(None)) {
+                // Durable proof generation is CPU-bound and may span many minutes.
+                // A disconnected pipe reports Err. Never interrupt a live commit.
+                if now >= request.warn_after {
+                    eprintln!("[driver] worker {id} reconciliation still in progress");
+                    request.warn_after = now + Duration::from_secs(300);
+                }
                 self.pending.insert(id, request);
                 continue;
             }
             if !request.superseded {
-                if matches!(result, Ok(Some(Reply::Status { node, .. })) if node == id) {
+                let ready = match &result {
+                    Ok(Some(Reply::Status { node, .. })) if *node == id => {
+                        self.maintenance.remove(&id);
+                        true
+                    }
+                    Ok(Some(Reply::ScopedMaintenance {
+                        node,
+                        epoch,
+                        missing_masters,
+                    })) if *node == id && self.epoch == Some(*epoch) => {
+                        self.maintenance
+                            .insert(id, (now + Duration::from_secs(30), missing_masters.clone()));
+                        true
+                    }
+                    _ => false,
+                };
+                if ready {
                     self.confirmed.insert(id, request.worker.child.id());
                     self.backoff.remove(&id);
                 } else {
@@ -2166,7 +2261,7 @@ impl RotationTracker {
                     }
                 }
             }
-            // Recycle a wedged pipe. A late reply must never answer a later request.
+            // A disconnected pipe will be replaced on the next tick.
             if matches!(result, Ok(Some(_))) {
                 workers.insert(id, request.worker);
             }
@@ -2338,6 +2433,8 @@ fn run_autonomous_order_driver(
                         last_capacity = Some(current.clone());
                         refill = PoolScheduler::default();
                     }
+                    rotation.epoch = current.0;
+                    rotation.poll(&mut workers, false)?;
                     let defer_rotation = beacon_status.as_ref().is_some_and(|st| {
                         beacon.poll_outgoing_before_rotation(
                             &mut workers,
@@ -2348,7 +2445,12 @@ fn run_autonomous_order_driver(
                             st,
                         )
                     });
-                    rotation.poll(&mut workers, !defer_rotation)?;
+                    if !defer_rotation {
+                        if !refill.is_in_flight() {
+                            rotation.schedule_maintenance();
+                        }
+                        rotation.poll(&mut workers, true)?;
+                    }
                     let roster: BTreeSet<u32> = v["vetkd_members"]
                         .as_array()
                         .map(|members| {
@@ -2421,6 +2523,11 @@ fn run_autonomous_order_driver(
                         {
                             continue;
                         }
+                        // A temporarily owned pipe is not an absent signer. Do not
+                        // consume an attempt, write a tombstone or change health.
+                        if !path.exists() && rotation.order_waits(ord, threshold) {
+                            continue;
+                        }
                         retry.insert(path.clone(), Instant::now() + Duration::from_secs(5));
                         // A refill is an all-holder exchange. Cancel it on the
                         // whole roster before a subset rebinds for an order.
@@ -2436,6 +2543,7 @@ fn run_autonomous_order_driver(
                             attempt,
                             decision,
                             ord,
+                            &rotation,
                         ) {
                             Ok(bytes) => {
                                 let result = forward_http_once(
@@ -2517,7 +2625,14 @@ fn run_autonomous_order_driver(
                     {
                         if let (Some(epoch), Some(capacity), _) = &current {
                             let (epoch, capacity) = (*epoch, *capacity);
-                            let masters_arr = v["vetkd_masters"].as_array();
+                            let available: Option<Vec<_>> = v["vetkd_masters"].as_array().map(|ms| {
+                                ms.iter().filter(|m| {
+                                    let mut id = [0; 32];
+                                    m["key_id"].as_str().is_some_and(|s| hex::decode_to_slice(s, &mut id).is_ok())
+                                        && roster.iter().all(|&n| !rotation.missing(n, &Id::new(id)))
+                                }).cloned().collect()
+                            });
+                            let masters_arr = available.as_ref();
                             let any_master_exhausted = masters_arr.is_some_and(|arr| {
                                 arr.iter().any(|m| {
                                     !m["retired"].as_bool().unwrap_or(false)
@@ -2608,6 +2723,64 @@ mod tests {
         health.observe(&ids, &errors);
         assert_eq!(health.excluded.keys().copied().collect::<Vec<_>>(), vec![5]);
         assert!(!health.candidates(1..=13, 9, 1)[..9].contains(&5));
+    }
+
+    #[test]
+    fn rotation_defers_assigned_workers_and_isolates_missing_master() {
+        let mut rotation = RotationTracker {
+            epoch: Some(3),
+            ..Default::default()
+        };
+        let key = Id::new([7; 32]);
+        let mut workers = Workers::new();
+        let (send, recv) = mpsc::channel();
+        workers.insert(
+            1,
+            DriverWorker::mock(move |_| {
+                recv.recv_timeout(Duration::from_secs(3)).unwrap();
+                Ok(Reply::ScopedMaintenance {
+                    node: 1,
+                    epoch: 3,
+                    missing_masters: [key].into(),
+                })
+            }),
+        );
+        rotation.poll(&mut workers, true).unwrap();
+        let mut order = serde_json::json!({"active_signers": [1], "key_id": hex::encode([8; 32])});
+        assert!(rotation.order_waits(&order, 1));
+        let path = std::env::temp_dir().join(format!("qtn-wait-{}.cbor", std::process::id()));
+        let mut health = VetKdHealth::default();
+        assert!(pending_command(
+            &mut workers,
+            &mut health,
+            &path,
+            10,
+            1,
+            0,
+            Some(Id::new([1; 32])),
+            &order,
+            &rotation
+        )
+        .unwrap_err()
+        .contains("reconciling"));
+        assert!(!path.exists() && health.excluded.is_empty());
+        rotation.pending.get_mut(&1).unwrap().warn_after = Instant::now();
+        rotation.poll(&mut workers, false).unwrap();
+        assert!(rotation.pending.contains_key(&1));
+        send.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !rotation.pending.is_empty() {
+            rotation.poll(&mut workers, false).unwrap();
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(rotation.confirmed.contains_key(&1));
+        assert!(!rotation.order_waits(&order, 1));
+        order["key_id"] = hex::encode(*key).into();
+        assert!(rotation.order_waits(&order, 1));
+        rotation.maintenance.get_mut(&1).unwrap().0 = Instant::now();
+        rotation.schedule_maintenance();
+        assert!(!rotation.confirmed.contains_key(&1));
     }
 
     #[test]
@@ -2930,7 +3103,8 @@ mod tests {
             );
         }
         let Action::AuthorizeVetKdAttempt { signers, votes } =
-            approve_derivation(&mut workers, &mut VetKdHealth::default(), 8, 3, 0).unwrap()
+            approve_derivation(&mut workers, &mut VetKdHealth::default(), 8, 3, 0, |_| true)
+                .unwrap()
         else {
             panic!("missing proposal")
         };
@@ -2975,7 +3149,8 @@ mod tests {
                     3,
                     1,
                     None,
-                    &json!({})
+                    &json!({}),
+                    &RotationTracker::default(),
                 )
                 .unwrap(),
                 bytes
@@ -2990,7 +3165,8 @@ mod tests {
             3,
             1,
             Some(Id::new([5; 32])),
-            &json!({})
+            &json!({}),
+            &RotationTracker::default(),
         )
         .unwrap_err()
         .contains("close quorum"));

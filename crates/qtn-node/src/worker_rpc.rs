@@ -640,6 +640,8 @@ pub struct DefenseContext {
 #[derive(Cbor)]
 pub enum Reply {
     BeaconIdentity {
+        #[cbor(key = 18)]
+        epoch: u64,
         #[cbor(key = 70)]
         auth_pk: ByteArray<{ qtn_core::ring::PK_BYTES }>,
         #[cbor(key = 71)]
@@ -827,6 +829,15 @@ pub enum Reply {
         complaint: ByteBuf,
         #[cbor(key = 34)]
         context: Box<DefenseContext>,
+    },
+    /// Epoch credentials are usable. Only the listed masters must wait.
+    ScopedMaintenance {
+        #[cbor(key = 1)]
+        node: u32,
+        #[cbor(key = 18)]
+        epoch: u64,
+        #[cbor(key = 87)]
+        missing_masters: BTreeSet<Id>,
     },
 }
 
@@ -1522,22 +1533,34 @@ impl WorkerNetwork {
         action: Hash,
         history: Option<Id>,
     ) -> Result<(VerifiedHead, Proofs), String> {
+        self.fresh_with_masters(v, id, action, history, &[])
+    }
+
+    fn fresh_with_masters<E: Context>(
+        &self,
+        v: &IsolatedSignerVault<E>,
+        id: u64,
+        action: Hash,
+        history: Option<Id>,
+        masters: &[Hash],
+    ) -> Result<(VerifiedHead, Proofs), String> {
         let checkpoint = v
             .verified_checkpoint()?
             .map(|(h, d, _, _)| (h, d))
             .unwrap_or((0, digest_bytes(&self.genesis.genesis_digest())));
         let mut path = format!("/rpc/threshold/proofs/{}/{id}", v.data.key_slot.tag_byte());
-        let mut masters = BTreeSet::new();
         if let Some(anchor) = history {
             path.push('/');
             path.push_str(&hex::encode(*anchor));
-        } else if id == 0 && v.imported_mode() {
-            masters = v.installed_master_ids()?;
-            masters.remove(&self.genesis.vetkd_mpk.master_key_id()?);
-            if !masters.is_empty() {
-                path.push_str("?masters=");
-                path.push_str(&masters.iter().map(hex::encode).collect::<Vec<_>>().join(","));
-            }
+        } else if !masters.is_empty() {
+            path.push_str("?masters=");
+            path.push_str(
+                &masters
+                    .iter()
+                    .map(hex::encode)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
         }
         let quorum = qtn_core::chain_kernel::bft_quorum(self.validators.len());
         let chain = &self.genesis.chain_id;
@@ -1663,8 +1686,8 @@ impl WorkerNetwork {
                             )?;
                             let proofs = bundle.proofs.into_iter().map(|(k, p)| (*k, p)).collect();
                             head.check_bundle(v.data.key_slot, id, &proofs)?;
-                            for master in &masters {
-                                head.lookup_optional(&proofs, vetkd_master_state_key(master))?;
+                            for master in masters {
+                                head.lookup(&proofs, vetkd_master_state_key(master))?;
                             }
                             if let Some(key) = history {
                                 if v.data.key_slot == Slot::VetKd {
@@ -1758,19 +1781,24 @@ impl WorkerNetwork {
         if !matches!(scoped, ReconcileOutcome::Unchanged) {
             return Ok(scoped);
         }
-        if v.data.offline.is_none() && (!v.imported_mode() || v.data.kem_dk.is_empty()) {
+        if v.data.offline.is_none()
+            && v.data.vetkd_mp12_payload.is_none()
+            && v.data.kem_dk.is_empty()
+            && v.data.share_coeffs.is_empty()
+            && v.data.blind_coeffs.is_empty()
+            && v.data.pairwise_seeds.is_empty()
+        {
             return Ok(ReconcileOutcome::Unchanged);
         }
         let scope = match v.verified_checkpoint()? {
             Some((_, _, _, scope)) => scope,
-            None if v.imported_mode() => {
+            None => {
                 // A never-used spare has no order checkpoint. Bind the retirement
                 // challenge to this pinned genesis, node and local authentication key.
                 let auth = MlDsa65PrivateKey::from_seed_bytes(*v.data.auth_sk_seed);
                 hash("VaultScope", &(21u8, &self.genesis.chain_id, v.data.key_slot.tag_byte(),
                     v.data.node_id, ByteArray::new(*auth.raw_pk_bytes())))?
             }
-            None => return Ok(ReconcileOutcome::Unchanged),
         };
         if v.data
             .offline
@@ -1779,8 +1807,8 @@ impl WorkerNetwork {
         {
             return Err("foreign chain".into());
         }
-        let (head, proofs) =
-            self.fresh(v, 0, action_digest("RetireEpoch", v.data.node_id, &scope)?)?;
+        let (head, proofs, mut past) =
+            self.fresh_for_custody(v, action_digest("RetireEpoch", v.data.node_id, &scope)?)?;
         let slot = v.data.key_slot;
         let DecodedStateEntry::CommitteeEpoch(state) =
             head.lookup(&proofs, comm_state_key(slot))?
@@ -1836,7 +1864,13 @@ impl WorkerNetwork {
             // The directory deliberately omits retired keys. Local headers
             // determine which public keys the finality bundle must also prove.
             for id in v.installed_master_ids()? {
-                if id == self.genesis.vetkd_mpk.master_key_id()? { continue; }
+                if id == self.genesis.vetkd_mpk.master_key_id()? {
+                    continue;
+                }
+                if let Some(mpk) = past.remove(&id) {
+                    owned.insert(id, mpk);
+                    continue;
+                }
                 let DecodedStateEntry::VetKdMaster(rec) =
                     head.lookup(&proofs, vetkd_master_state_key(&id))?
                 else {
@@ -2917,7 +2951,11 @@ impl WorkerNetwork {
             }
             Job::BeaconIdentity => {
                 let (auth_pk, kem_ek) = crate::signer_beacon::identity(&v.data)?;
-                return Ok(Reply::BeaconIdentity { auth_pk, kem_ek });
+                return Ok(Reply::BeaconIdentity {
+                    epoch: v.data.epoch,
+                    auth_pk,
+                    kem_ek,
+                });
             }
             Job::BeaconDeal { params, recipients } => {
                 self.beacon_member(v)?;
@@ -3287,7 +3325,7 @@ impl WorkerNetwork {
                 *staged = Session::default();
                 self.run(v, live, Job::Status).await
             }
-            Job::Sweep if v.staged.is_none() && (v.data.offline.is_some() || v.imported_mode()) => {
+            Job::Sweep if v.staged.is_none() => {
                 self.reconcile_pool(v, pass).await?;
                 // `P1-6` & `P2-6`: Clear active sessions whenever `erase_superseded` ACTUALLY
                 // committed (even if post-commit `flush_pending_dispute_unlinks` returned an error —
@@ -3297,6 +3335,7 @@ impl WorkerNetwork {
                     v.data.offline.is_some(),
                     v.data.kem_dk.is_empty(),
                     v.data.vetkd_mp12_payload.is_some(),
+                    v.imported_mode().then(|| v.installed_master_ids()),
                 );
                 let res = self.retire_superseded(v, pass).await;
                 let after_custody = (
@@ -3304,8 +3343,10 @@ impl WorkerNetwork {
                     v.data.offline.is_some(),
                     v.data.kem_dk.is_empty(),
                     v.data.vetkd_mp12_payload.is_some(),
+                    v.imported_mode().then(|| v.installed_master_ids()),
                 );
-                if before_custody != after_custody
+                if before_custody.4.as_ref().is_some_and(Result::is_err)
+                    || before_custody != after_custody
                     || matches!(res, Ok(ReconcileOutcome::Updated))
                 {
                     live.clear_active_sessions();
@@ -3323,6 +3364,7 @@ impl WorkerNetwork {
                     v.data.offline.is_some(),
                     v.data.kem_dk.is_empty(),
                     v.data.vetkd_mp12_payload.is_some(),
+                    v.imported_mode().then(|| v.installed_master_ids()),
                 );
                 let res = self.reconcile_rotation(v, pass).await;
                 let after_custody = (
@@ -3330,8 +3372,10 @@ impl WorkerNetwork {
                     v.data.offline.is_some(),
                     v.data.kem_dk.is_empty(),
                     v.data.vetkd_mp12_payload.is_some(),
+                    v.imported_mode().then(|| v.installed_master_ids()),
                 );
-                if before_custody != after_custody
+                if before_custody.4.as_ref().is_some_and(Result::is_err)
+                    || before_custody != after_custody
                     || matches!(res, Ok(ReconcileOutcome::Updated))
                 {
                     live.clear_active_sessions();
@@ -3343,11 +3387,17 @@ impl WorkerNetwork {
                     ReconcileOutcome::Updated | ReconcileOutcome::Unchanged => {}
                 }
                 self.reconcile_pool(v, pass).await?;
-                if v.imported_mode() && !v.data.kem_dk.is_empty() {
-                    self.confirm_scoped_ready(v)?;
-                }
                 if v.pending_rotation()?.is_none() {
                     *staged = Session::default();
+                }
+                if v.imported_mode() && !v.data.kem_dk.is_empty() {
+                    if let Some(missing_masters) = self.confirm_scoped_ready(v)? {
+                        return Ok(Reply::ScopedMaintenance {
+                            node: v.data.node_id,
+                            epoch: v.data.epoch,
+                            missing_masters,
+                        });
+                    }
                 }
                 self.run(v, live, Job::Status).await
             }
