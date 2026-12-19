@@ -69,6 +69,8 @@ const MAX_ENCRYPTED_VAULT_BYTES: usize = 32 * 1024 * 1024;
 const VAULT_BLOB_META_KEY_PREFIX: u8 = 0;
 /// Metadata key prefix for persisted [`VetKdDerivedBinding`] records (`V02`, disjoint from `0..=80`).
 const VETKD_DERIVED_BINDING_PREFIX: u8 = 120;
+/// Owner of a legacy session-keyed binding, committed and expired with the binding.
+const VETKD_BINDING_OWNER_PREFIX: u8 = 123;
 
 /// Persistent binding written atomically to `vault_meta` when an optimistic `PQ-vetKD` share is
 /// derived (`V02`), preventing post-restart dispute replay under a forged `delta_z_packed`.
@@ -994,10 +996,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             {
                 let slot = u64::from(f.bitmap);
                 rt.reserved_slots.insert(slot, f.primary_id);
-                if let Some(b) = self.load_vetkd_derived_binding(f.primary_id, &f.binding_digest)? {
-                    if b.slot_id != slot || b.epoch != epoch {
-                        return Err("vetKD WAL and persisted binding disagree".into());
-                    }
+                if let Some(b) = self.legacy_binding_for_frame(f)? {
                     rt.consumed_slots
                         .insert(slot, (b.session_id, *b.delta_z_digest));
                 }
@@ -1022,19 +1021,55 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         &mut self,
         binding: &VetKdDerivedBinding,
     ) -> Result<(), String> {
+        let owner = self
+            .data
+            .vetkd_mp12_payload
+            .as_ref()
+            .filter(|_| self.data.epoch == binding.epoch)
+            .map(|raw| qtn_core::pq_vetkd::vetkd_vault_master_id(raw))
+            .transpose()?
+            .flatten();
+        self.write_legacy_binding(binding, owner).await
+    }
+
+    async fn write_legacy_binding(
+        &mut self,
+        binding: &VetKdDerivedBinding,
+        owner: Option<[u8; 32]>,
+    ) -> Result<(), String> {
         let key = Self::vetkd_binding_meta_key(binding.session_id);
-        if let Some(existing) =
-            self.load_vetkd_derived_binding(binding.session_id, &binding.decision)?
+        let owner_key = U64::new(VETKD_BINDING_OWNER_PREFIX, binding.session_id);
+        if let Some(frame) =
+            owner.and_then(|id| self.journal_index.derived.get(&(id, binding.session_id)))
         {
+            masters::check_binding(frame, binding)?;
+        }
+        if let Some(existing) = self.read_legacy_binding(binding.session_id)? {
             if existing != *binding {
                 return Err("VETKD_DERIVED_BINDING_CONFLICT".into());
             }
-            return Ok(());
+            let prior = self
+                .vault_meta
+                .as_ref()
+                .ok_or("missing vault")?
+                .get(&owner_key);
+            match (owner, prior) {
+                (Some(id), Some(raw)) if raw.as_slice() != id => {
+                    return Err("VETKD_DERIVED_BINDING_CONFLICT".into());
+                }
+                (Some(_), None) => {}
+                _ => return Ok(()),
+            }
         }
         let raw = cbor2::to_canonical_vec(binding)
             .map_err(|e| format!("encode VetKdDerivedBinding failed: {e}"))?;
         let mut meta = self.take_vault_meta()?;
         meta.put(key, raw);
+        if let Some(owner) = owner {
+            meta.put(owner_key, owner.to_vec());
+        } else {
+            meta.remove(&owner_key);
+        }
         let synced = meta.sync().await.map_err(|e| {
             self.poisoned = true;
             format!("sync VetKdDerivedBinding failed: {e}")
@@ -1049,6 +1084,17 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         session: u64,
         decision: &[u8; 32],
     ) -> Result<Option<VetKdDerivedBinding>, String> {
+        let binding = self.read_legacy_binding(session)?;
+        if let Some(b) = &binding {
+            if *b.decision != *decision {
+                return Err("VETKD_DERIVED_BINDING_CONFLICT".into());
+            }
+            let _ = self.find_legacy_reservation(b)?;
+        }
+        Ok(binding)
+    }
+
+    fn read_legacy_binding(&self, session: u64) -> Result<Option<VetKdDerivedBinding>, String> {
         self.check_not_poisoned()?;
         let meta = self
             .vault_meta
@@ -1060,7 +1106,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         };
         let b: VetKdDerivedBinding = cbor2::from_slice(raw)
             .map_err(|e| format!("decode VetKdDerivedBinding failed: {e}"))?;
-        if b.session_id != session || *b.decision != *decision {
+        if b.session_id != session {
             return Err("VETKD_DERIVED_BINDING_CONFLICT".into());
         }
         Ok(Some(b))
@@ -1184,6 +1230,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             vault.swap_staged()?;
         }
         vault.journal_index.retire();
+        vault.recover_legacy_binding_owners().await?;
         vault.recover_scoped_retirements().await?;
         vault.hydrate_scoped_cache()?;
         vault.reconcile_scoped_storage_on_open().await?;
@@ -1289,6 +1336,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             vault.swap_staged()?;
         }
         vault.journal_index.retire();
+        vault.recover_legacy_binding_owners().await?;
         vault.recover_scoped_retirements().await?;
         vault.hydrate_scoped_cache()?;
         vault.reconcile_scoped_storage_on_open().await?;

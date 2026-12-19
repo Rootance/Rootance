@@ -5909,6 +5909,23 @@ impl Drop for PersistedReplicaVetKdVaultV3 {
 
 pub const MAX_VETKD_VAULT_BYTES: usize = 32 * 1024 * 1024;
 
+/// Reads the public owner field of an already authenticated replica vault header.
+/// Earlier single-master headers may omit this field.
+pub fn vetkd_vault_master_id(raw: &[u8]) -> Result<Option<[u8; 32]>, String> {
+    #[derive(Cbor)]
+    struct Owner {
+        #[cbor(key = 10)]
+        #[serde(default)]
+        master_key_id: Option<ByteArray<32>>,
+    }
+    if raw.len() > MAX_VETKD_VAULT_BYTES {
+        return Err("vetKD vault header too large".into());
+    }
+    let owner: Owner =
+        cbor2::from_slice(raw).map_err(|e| format!("invalid vetKD vault header: {e}"))?;
+    Ok(owner.master_key_id.map(|id| *id))
+}
+
 #[derive(Cbor)]
 struct PersistedPerturbSlotV3 {
     #[cbor(key = 1)]

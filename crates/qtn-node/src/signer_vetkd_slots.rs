@@ -240,6 +240,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
         let meta = self.vault_meta.as_ref().ok_or("missing vault")?;
         let mut expired = BTreeSet::new();
+        let mut expired_frames = Vec::new();
+        let mut unreserved = BTreeSet::new();
         let mut retained = BTreeSet::new();
         let epoch = self.data.epoch;
         let watermark = U64::new(121, epoch);
@@ -257,9 +259,15 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .keys()
             .filter(|k| k.prefix() == VETKD_DERIVED_BINDING_PREFIX)
         {
-            let b: VetKdDerivedBinding = cbor2::from_slice(meta.get(k).ok_or("missing binding")?)
-                .map_err(|e| format!("invalid vetKD binding: {e}"))?;
+            let b = self
+                .read_legacy_binding(k.value())?
+                .ok_or("missing binding")?;
             if h > b.retain_through {
+                if let Some(frame) = self.find_legacy_reservation(&b)? {
+                    expired_frames.push(frame);
+                } else {
+                    unreserved.insert(b.session_id);
+                }
                 expired.insert((b.epoch, b.slot_id, b.session_id));
             } else {
                 retained.insert((b.epoch, b.slot_id));
@@ -268,6 +276,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         if expired.is_empty() && before == 0 {
             return Ok(());
         }
+        self.check_unreserved_legacy_expiry(&unreserved).await?;
         let store = self.vetkd_slots.as_mut().ok_or("missing slot partition")?;
         let retired: BTreeSet<_> = expired.iter().map(|&(e, i, _)| (e, i)).collect();
         let keys: Vec<_> = store
@@ -316,25 +325,13 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 .ok_or("missing vault")?
                 .remove(&watermark);
         }
-        let expired_frames: Vec<ConsumedNonceFrame> = self
-            .journal_index
-            .derived
-            .values()
-            .filter(|f| {
-                expired
-                    .iter()
-                    .any(|&(e, _, sid)| f.epoch == e && f.primary_id == sid)
-            })
-            .copied()
-            .collect();
-        for ( _, _, sid) in expired {
-            self.vault_meta
-                .as_mut()
-                .ok_or("missing vault")?
-                .remove(&Self::vetkd_binding_meta_key(sid));
-        }
         for f in &expired_frames {
             self.remove_dispute_blobs_for_frame(f).await?;
+        }
+        let meta = self.vault_meta.as_mut().ok_or("missing vault")?;
+        for (_, _, sid) in expired {
+            meta.remove(&Self::vetkd_binding_meta_key(sid));
+            meta.remove(&U64::new(VETKD_BINDING_OWNER_PREFIX, sid));
         }
         Ok(())
     }
