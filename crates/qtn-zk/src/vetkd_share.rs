@@ -715,20 +715,46 @@ fn sample_fq5_nonzero(fs: &mut FsChallengeStream) -> Fq5Mp12 {
     }
 }
 
-/// Derives Fiat-Shamir challenge 1 (`gamma ∈ F_{Q^5}^*`) from all Round-1 public data + commitments
-/// `(C_pad, P_vetkd, C_aux0)` BEFORE `Q_comb(X)` is computed.
+/// Derives Fiat-Shamir challenge 1 (`gamma ∈ F_{Q^5}^*`) from ALL Round-1 public data, matrices,
+/// anchor images `(Y_R, Z_R)`, optional anchor-check target, and commitments `(C_pad, P_vetkd, C_aux0)`
+/// BEFORE `Q_comb(X)` is computed.
 pub fn derive_extract_gamma(stmt: &VetKdExtractStatementV3<'_>) -> Fq5Mp12 {
+    derive_extract_gamma_with_target(stmt, None)
+}
+
+fn derive_extract_gamma_with_target(
+    stmt: &VetKdExtractStatementV3<'_>,
+    pad_target: Option<&PadTarget>,
+) -> Fq5Mp12 {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-VETKD-EXTRACT-FS1-V4|");
+    h.update(b"QTN-VETKD-EXTRACT-FS1-V5|");
     for p in stmt
-        .b_mpk_polys
+        .a0_polys
         .iter()
         .flatten()
+        .chain(stmt.b_mpk_polys.iter().flatten())
+        .chain(stmt.a_bind_polys.iter().flatten())
+        .chain(stmt.a_pad_polys.iter().flatten())
+        .chain(stmt.yr_polys.iter().flatten())
+        .chain(stmt.zr_polys.iter().flatten())
         .chain(stmt.perturb_image.iter())
+        .chain(stmt.a_tpk_polys.iter().flatten())
+        .chain(stmt.b_tpk_polys.iter().flatten())
     {
         for &c in p {
             h.update(c.to_le_bytes());
         }
+    }
+    match pad_target {
+        Some(target) => {
+            h.update([1u8]);
+            for p in target.iter() {
+                for &c in p {
+                    h.update(c.to_le_bytes());
+                }
+            }
+        }
+        None => h.update([0u8]),
     }
     h.update(stmt.context_digest);
     h.update(stmt.epoch.to_le_bytes());
@@ -1088,7 +1114,7 @@ fn prepare_inputs(
         }
     }
 
-    let gamma = derive_extract_gamma(stmt);
+    let gamma = derive_extract_gamma_with_target(stmt, pad_target);
     let alpha = derive_extract_alpha(stmt, gamma);
     let a_step = alpha.inv()?;
     let a255_inv = a_step.pow_u64(255).inv()?;
@@ -2995,7 +3021,7 @@ fn prove_relation(
 
     let mut stmt = stmt_template.clone();
     stmt.session_aux_commitment = aux0_com;
-    let gamma = derive_extract_gamma(&stmt);
+    let gamma = derive_extract_gamma_with_target(&stmt, pad_target);
 
     let mut quot_polys = combined_quotient(&stmt, wit, gamma, pad_target.is_some());
     let mut flat_quot = SecretVec(vec![0u32; VETKD_MP12_QUOT_POLYS * 256]);
@@ -3401,5 +3427,45 @@ mod tests {
             ..wit
         };
         assert!(prove_vetkd_extract_share(&stmt, &big_wit).is_err());
+
+        // Negative 4 (P0 #1): Fiat-Shamir challenge `gamma` MUST bind `zr_polys`, `yr_polys`,
+        // public matrices, and `pad_target` directly (independent of `context_digest`).
+        let base_gamma = derive_extract_gamma_with_target(&stmt, None);
+        let mut bad_zr = zr_polys.clone();
+        bad_zr[0][0][0] = add_mp12(bad_zr[0][0][0], 1);
+        let bad_zr_stmt = VetKdExtractStatementV3 {
+            zr_polys: &bad_zr,
+            ..stmt.clone()
+        };
+        assert_ne!(derive_extract_gamma_with_target(&bad_zr_stmt, None), base_gamma);
+        assert!(verify_vetkd_extract_share(&bad_zr_stmt, &proof).is_err());
+
+        let mut bad_yr = yr_polys.clone();
+        bad_yr[0][0][0] = add_mp12(bad_yr[0][0][0], 1);
+        let bad_yr_stmt = VetKdExtractStatementV3 {
+            yr_polys: &bad_yr,
+            ..stmt.clone()
+        };
+        assert_ne!(derive_extract_gamma_with_target(&bad_yr_stmt, None), base_gamma);
+
+        let mut bad_abind = a_bind_polys.clone();
+        bad_abind[0][0][0] = add_mp12(bad_abind[0][0][0], 1);
+        let bad_abind_stmt = VetKdExtractStatementV3 {
+            a_bind_polys: &bad_abind,
+            ..stmt.clone()
+        };
+        assert_ne!(derive_extract_gamma_with_target(&bad_abind_stmt, None), base_gamma);
+
+        let target_a = [[0u32; 256]; VETKD_BIND_ROWS_MP12];
+        let mut target_b = target_a;
+        target_b[0][0] = 1;
+        assert_ne!(
+            derive_extract_gamma_with_target(&stmt, Some(&target_a)),
+            base_gamma
+        );
+        assert_ne!(
+            derive_extract_gamma_with_target(&stmt, Some(&target_a)),
+            derive_extract_gamma_with_target(&stmt, Some(&target_b))
+        );
     }
 }

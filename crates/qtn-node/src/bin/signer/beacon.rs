@@ -41,15 +41,16 @@ fn estimated_max_beacon_dealt_frame_bytes(
     let vec_bytes = BEACON_PKE_VEC_PACKED_BYTES as u64;
     let pair_bytes = 2 * vec_bytes;
     let masks = BEACON_DEALER_MASK_COUNT as u64;
-    let per_member_sealed = (count + masks) * pair_bytes
-        + 1_280
-        + count * qtn_core::beacon_pke::BEACON_BIND_BYTES as u64;
+    let bind_bytes = qtn_core::beacon_pke::BEACON_BIND_BYTES as u64;
+    let per_member_sealed =
+        (count + masks) * pair_bytes + 1_280 + (count + 1) * bind_bytes;
     let all_sealed = n * per_member_sealed;
     let pk_contribs = count * (vec_bytes + 16);
     let num_chunks = count.div_ceil(BEACON_DEALER_CHUNK_ROUNDS as u64);
     let proof_bytes = n * 48
         + masks * (vec_bytes + 16)
         + masks * (t - 1) * (pair_bytes + 16)
+        + t * (bind_bytes + 8)
         + num_chunks * MAX_CHUNK_PROOF_WIRE_BYTES;
     all_sealed + pk_contribs + proof_bytes + 8_192
 }
@@ -801,10 +802,11 @@ impl Scheduler {
                         record.committee_signatures.keys().all(|id| set.contains(id)))
             });
         if pending {
-            if self
-                .record
-                .as_ref()
-                .is_some_and(|r| r.manifest.start_round <= next_round)
+            if next_round_seeds == 0
+                && self
+                    .record
+                    .as_ref()
+                    .is_some_and(|r| r.manifest.start_round <= next_round)
                 && self.register_after.is_none_or(|t| t <= Instant::now())
             {
                 self.register_after = Some(Instant::now() + Duration::from_secs(30));

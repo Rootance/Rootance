@@ -3966,11 +3966,17 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         .unwrap()
         .members
         .insert(1, member);
+    // P2 #7 regression: an outgoing signer whose unbonding cooldown + 24h handover grace have
+    // expired (`unbond_unlock == 0`, so `handover_reserve == 0` and stake is immediately
+    // withdrawable) MUST NOT count as a slashable outgoing handover endorser; once within the
+    // cooldown/grace window, `handover_reserve` protects their stake and endorsement succeeds.
     {
         let mut a = chain.accounts.get_mut(&outgoing).unwrap();
         a.minted_gas = before_gas;
         a.locked_bond_uqtn = 0;
         a.unbonding_uqtn += bond;
+        a.unbond_unlock_height = 0;
+        a.unbond_unlock_unix_ms = 0;
     }
     let mut pending_exit = handover.clone();
     if let SystemOp::CompleteVetKdBatchHandover {
@@ -3989,6 +3995,19 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
             ),
         );
     }
+    assert!(
+        chain
+            .capture_beacon_op_preflight(&pending_exit)
+            .unwrap()
+            .verify(&pending_exit)
+            .is_err(),
+        "expired-grace unbonding signer must not endorse handover with zero handover_reserve"
+    );
+    {
+        let mut a = chain.accounts.get_mut(&outgoing).unwrap();
+        a.unbond_unlock_height = u64::MAX;
+        a.unbond_unlock_unix_ms = u64::MAX;
+    }
     chain
         .capture_beacon_op_preflight(&pending_exit)
         .unwrap()
@@ -3998,6 +4017,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         let mut a = chain.accounts.get_mut(&outgoing).unwrap();
         a.locked_bond_uqtn = bond;
         a.unbonding_uqtn -= bond;
+        (a.unbond_unlock_height, a.unbond_unlock_unix_ms, _) = old_deadlines;
     }
     let mut invalid = handover.clone();
     if let SystemOp::CompleteVetKdBatchHandover {

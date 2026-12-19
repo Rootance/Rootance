@@ -283,6 +283,17 @@ pub fn check_roster(ids: &[u32], f: usize) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Validates a `Slot::VetKd` (`Module-MP12`) offline MPC roster using the exact
+/// `mp12_offline_privacy` rule enforced by L1 committee validation (`4 <= n <= 31`,
+/// `2 <= threshold < n`, `threshold <= MAX_VETKD_THRESHOLD`, `f = (n - 1) / 3`).
+pub fn check_vetkd_roster(ids: &[u32], threshold: usize) -> Result<usize, String> {
+    let f = qtn_core::committee::mp12_offline_privacy(ids.len(), threshold)?;
+    if ids[0] == 0 || ids.windows(2).any(|w| w[0] >= w[1]) {
+        return Err("invalid active MPC roster".into());
+    }
+    Ok(f)
+}
 pub fn consistent_open<F: Scalar>(ids: &[u32], values: &[F], f: usize) -> Result<F, String> {
     check_roster(ids, f)?;
     if values.len() != ids.len() {
@@ -406,6 +417,34 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
     ) -> Result<Self, String> {
         let ids: Vec<_> = keys.keys().copied().collect();
         check_roster(&ids, f)?;
+        Self::new_checked(id, ids, f, session, keys, sk, transport)
+    }
+
+    /// Constructs a participant for a `Slot::VetKd` (`Module-MP12`) DKG or pool-refill
+    /// ceremony, validating `(n, threshold)` with the exact L1 `mp12_offline_privacy` rule
+    /// (including `n ≡ 2 (mod 3)` and `n ≡ 0 (mod 3)` committees where `n > 3f + 1`).
+    pub fn new_vetkd(
+        id: u32,
+        threshold: usize,
+        session: Hash,
+        keys: BTreeMap<u32, [u8; PK_BYTES]>,
+        sk: Zeroizing<[u8; 4032]>,
+        transport: T,
+    ) -> Result<Self, String> {
+        let ids: Vec<_> = keys.keys().copied().collect();
+        let f = check_vetkd_roster(&ids, threshold)?;
+        Self::new_checked(id, ids, f, session, keys, sk, transport)
+    }
+
+    fn new_checked(
+        id: u32,
+        ids: Vec<u32>,
+        f: usize,
+        session: Hash,
+        keys: BTreeMap<u32, [u8; PK_BYTES]>,
+        sk: Zeroizing<[u8; 4032]>,
+        transport: T,
+    ) -> Result<Self, String> {
         if !ids.contains(&id) || session == [0; 32] {
             return Err("missing participant or session".into());
         }

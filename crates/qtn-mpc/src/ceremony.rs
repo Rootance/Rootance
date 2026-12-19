@@ -50,7 +50,12 @@ pub struct Plan {
 impl Plan {
     pub fn session(&self) -> Result<Hash, String> {
         let m = self.participants.len();
-        if m < 3 || m > qtn_core::committee::MAX_COMMITTEE_MEMBERS {
+        let min_m = if self.slot == Slot::VetKd && self.width != 0 {
+            2
+        } else {
+            3
+        };
+        if m < min_m || m > qtn_core::committee::MAX_COMMITTEE_MEMBERS {
             return Err("invalid ceremony plan".into());
         }
         let max_f = if self.slot == Slot::VetKd {
@@ -58,31 +63,44 @@ impl Plan {
         } else {
             qtn_core::bitsliced_mpc::MAX_SIGNING_MPC_DEGREE
         };
-        let min_f = if self.width == 0 {
+        if self.width == 0 && self.slot == Slot::VetKd {
             if m < 4 {
                 return Err("DKG plan requires at least 4 BFT committee members".into());
             }
             let t = qtn_core::committee::bft_quorum(m);
-            if self.slot == Slot::VetKd {
-                qtn_core::committee::mp12_offline_privacy(m, t)?;
+            crate::active::check_vetkd_roster(&self.participants, t)?;
+        } else if self.width != 0 && self.slot == Slot::VetKd {
+            if self.width != 1
+                || !(2..=qtn_core::pq_vetkd::MAX_VETKD_THRESHOLD).contains(&m)
+                || self.participants[0] == 0
+                || self.participants.windows(2).any(|w| w[0] >= w[1])
+            {
+                return Err("invalid SampleG quorum plan".into());
             }
-            let f = (t - 1) / 2;
-            if f > max_f {
-                return Err(format!(
-                    "committee threshold {t} exceeds slot {:?} active MPC capability",
-                    self.slot
-                ));
-            }
-            f
         } else {
-            // `S01`: Non-zero `width` is a pre-signature or online-check session spanning
-            // `2f + 1 <= m <= 3f + 1` members of the epoch committee (e.g. `9..=13` for ICA,
-            // `11..=16` for Root, `3..=4` for 4-node devnet). Derive a compatible session fault
-            // budget `f <= max_f` so `Plan::session()` accepts every valid quorum; `Network::validate`
-            // and `start_plan` additionally verify exact consistency with the stored epoch committee.
-            ((m - 1) / 2).min(max_f)
-        };
-        check_roster(&self.participants, min_f)?;
+            let min_f = if self.width == 0 {
+                if m < 4 {
+                    return Err("DKG plan requires at least 4 BFT committee members".into());
+                }
+                let t = qtn_core::committee::bft_quorum(m);
+                let f = (t - 1) / 2;
+                if f > max_f {
+                    return Err(format!(
+                        "committee threshold {t} exceeds slot {:?} active MPC capability",
+                        self.slot
+                    ));
+                }
+                f
+            } else {
+                // `S01`: Non-zero `width` is a pre-signature or online-check session spanning
+                // `2f + 1 <= m <= 3f + 1` members of the epoch committee (e.g. `9..=13` for ICA,
+                // `11..=16` for Root, `3..=4` for 4-node devnet). Derive a compatible session fault
+                // budget `f <= max_f` so `Plan::session()` accepts every valid quorum; `Network::validate`
+                // and `start_plan` additionally verify exact consistency with the stored epoch committee.
+                ((m - 1) / 2).min(max_f)
+            };
+            check_roster(&self.participants, min_f)?;
+        }
         if self.proving_parallelism == 0
             || self.proving_parallelism as usize > self.participants.len()
             || self.chain.is_empty()
@@ -532,12 +550,17 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
     }
 
     fn start_plan(&mut self, plan: &Plan) -> Result<(), String> {
-        check_roster(&plan.participants, self.f)?;
+        let expected_dkg_f = if plan.slot == Slot::VetKd && plan.width == 0 {
+            let t = qtn_core::committee::bft_quorum(self.ids.len());
+            crate::active::check_vetkd_roster(&plan.participants, t)?
+        } else {
+            check_roster(&plan.participants, self.f)?;
+            (qtn_core::committee::bft_quorum(self.ids.len()) - 1) / 2
+        };
         if self.round != 0
             || plan.participants != self.ids
             || plan.session()? != self.session
-            || (plan.width == 0
-                && self.f != (qtn_core::committee::bft_quorum(self.ids.len()) - 1) / 2)
+            || (plan.width == 0 && self.f != expected_dkg_f)
         {
             return Err("incorrect offline roster or session".into());
         }
@@ -877,7 +900,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         let mut pair_roots = BTreeMap::new();
 
         if plan.slot == Slot::VetKd {
-            let threshold = 2 * self.f + 1;
+            let threshold = qtn_core::committee::bft_quorum(self.ids.len());
             let dkg_out = crate::vetkd_trapdoor_dkg::run_participant_mp12_trapdoor_dkg(
                 &mut self,
                 plan.epoch,
@@ -1355,5 +1378,57 @@ mod tests {
             }
             assert_eq!(local, evaluate_zero(&g, width * MASKS, 13, p));
         }
+    }
+
+    #[test]
+    fn vetkd_rosters_align_between_l1_ceremony_and_active_mpc() {
+        let mut accepted = 0usize;
+        for n in 4..=31usize {
+            let participants: Vec<u32> = (1..=n as u32).collect();
+            let dkg_plan = Plan {
+                chain: "local".into(),
+                slot: Slot::VetKd,
+                key: Id::new([7; 32]),
+                epoch: 1,
+                number: 1,
+                roster_root: Id::new([9; 32]),
+                participants: participants.clone(),
+                width: 0,
+                proving_parallelism: 1,
+            };
+            assert!(
+                dkg_plan.session().is_ok(),
+                "VetKd DKG Plan::session() must accept n={n}"
+            );
+            for t in 2..n {
+                let l1 = qtn_core::committee::mp12_offline_privacy(n, t);
+                let mpc = crate::active::check_vetkd_roster(&participants, t);
+                assert_eq!(
+                    l1.is_ok(),
+                    mpc.is_ok(),
+                    "L1 vs MPC roster mismatch for (n={n}, t={t}): l1={l1:?}, mpc={mpc:?}"
+                );
+                if let Ok(f) = l1 {
+                    assert_eq!(mpc.unwrap(), f);
+                    accepted += 1;
+                    let sample_g = Plan {
+                        chain: "local".into(),
+                        slot: Slot::VetKd,
+                        key: Id::new([7; 32]),
+                        epoch: 1,
+                        number: 1,
+                        roster_root: Id::new([9; 32]),
+                        participants: (1..=t as u32).collect(),
+                        width: 1,
+                        proving_parallelism: 1,
+                    };
+                    assert!(
+                        sample_g.session().is_ok(),
+                        "VetKd SampleG Plan::session() must accept (n={n}, t={t})"
+                    );
+                }
+            }
+        }
+        assert!(accepted > 150, "expected full L1 VetKd roster matrix, got {accepted}");
     }
 }

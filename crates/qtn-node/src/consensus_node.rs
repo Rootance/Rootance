@@ -2416,6 +2416,7 @@ impl QtnConsensusState {
             "chain_id": self.canonical_chain.chain_id,
             "height": self.canonical_chain.height,
             "vetkd_epoch": vetkd_epoch,
+            "vetkd_master_retired": self.canonical_chain.threshold_accounting.master.retired,
             "vetkd_budget": budget,
             "vetkd_capacity": self.canonical_chain.threshold_accounting.vetkd_epoch_pool_capacity(vetkd_epoch),
             "vetkd_threshold": vetkd_threshold,

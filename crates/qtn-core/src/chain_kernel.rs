@@ -4913,6 +4913,9 @@ impl QuantumTrustChain {
             .authority
             .as_ref()
             .ok_or("MISSING_OUTGOING_AUTHORITY")?;
+        let clocked = self.genesis_unix_ms > 0;
+        let ts = self.last_block_timestamp_ms;
+        let h = self.height;
         let mut outgoing = BTreeMap::new();
         for (&id, (acct, hash)) in &authority.members {
             if let Some(reg) = self.l2_signers.get(acct).filter(|r| {
@@ -4920,7 +4923,8 @@ impl QuantumTrustChain {
                     && <Sha3_256 as sha3::Digest>::digest(r.auth_pk.as_slice()).as_slice()
                         == hash.as_slice()
                     && self.accounts.get(acct).is_some_and(|a| {
-                        a.locked_bond_uqtn.saturating_add(a.unbonding_uqtn)
+                        a.locked_bond_uqtn
+                            .saturating_add(Self::handover_reserve(a, true, clocked, ts, h))
                             >= MIN_L2_SIGNER_BOND_UQTN
                     })
             }) {
@@ -12153,8 +12157,19 @@ impl QuantumTrustChain {
                         };
                         let cooldown_locked = new_height < existing.key_lock_until_height
                             || (acct.unbonding_uqtn > 0 && unbond_still_locked);
-                        if keys_changed && (serving_or_disputed || cooldown_locked
-                            || staged_masters.values().any(|m| Self::master_requires_authority(m, tx.sender))) {
+                        let handover_locked = staged_masters
+                            .values()
+                            .any(|m| Self::master_requires_authority(m, tx.sender))
+                            && (acct.locked_bond_uqtn >= MIN_L2_SIGNER_BOND_UQTN
+                                || Self::handover_reserve(
+                                    acct,
+                                    true,
+                                    self.genesis_unix_ms > 0,
+                                    timestamp_unix_ms,
+                                    new_height,
+                                ) > 0);
+                        if keys_changed && (serving_or_disputed || cooldown_locked || handover_locked)
+                        {
                             return Err(
                                 "L2_SIGNER_KEYS_LOCKED: auth_pk / kem_ek cannot change while serving, pending handover, in an active dispute, or during the post-exit cooldown"
                                     .into(),
@@ -12318,6 +12333,7 @@ impl QuantumTrustChain {
                         &session.target_members,
                         subshare_commitments,
                         ciphertext_digests,
+                        &state.public_key_bytes,
                         deal_proof,
                     )?;
                     verified_deal_proof_digest = Some(digest);
@@ -12542,10 +12558,17 @@ impl QuantumTrustChain {
                             .ok_or("MISSING_QUALIFIED_SUBSHARE")?;
                         qualified_d.insert(d_id, **d_val);
                     }
+                    let target_regs = member_registrations_raw(
+                        session.target_members.values(),
+                        &staged_l2_signers,
+                    );
                     verifier.verify_accumulate_proof(
                         rid,
                         *key_slot,
                         session.target_epoch,
+                        session.target_threshold,
+                        &session.target_members,
+                        &target_regs,
                         *receiver_id,
                         &qualified_d,
                         new_share_commitment,

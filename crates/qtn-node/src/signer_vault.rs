@@ -1493,6 +1493,13 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .await
     }
 
+    /// Sentinel scope recorded when an uncheckpointed spare vault advances its monotonic
+    /// rollback floor during retirement/sweep before ever binding to an active on-chain
+    /// `AccountId`. `checkpoint_inner` allows a strict one-way promotion from
+    /// `UNBOUND_VAULT_SCOPE` to a canonical 6-tuple `VaultScope` when the spare later
+    /// activates or rejoins via `Job::StageRotation`.
+    pub(crate) const UNBOUND_VAULT_SCOPE: [u8; 32] = [0u8; 32];
+
     pub(crate) async fn checkpoint_inner(
         &mut self,
         h: u64,
@@ -1503,7 +1510,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         observed: Option<([u8; 32], u64)>,
     ) -> Result<(), String> {
         if let Some((old, prior, used, identity)) = self.verified_checkpoint()? {
-            if h < old || (h == old && digest != prior) || usage < used || identity != scope {
+            let scope_mismatch =
+                identity != Self::UNBOUND_VAULT_SCOPE && identity != scope;
+            if h < old || (h == old && digest != prior) || usage < used || scope_mismatch {
                 return Err("rollback or foreign vault".into());
             }
         }
@@ -3433,6 +3442,45 @@ mod tests {
             let mut conflict = extended.clone();
             conflict.insert(60000, Id::new([0x01; 32]));
             assert!(recovered.confirm_headers(base_frame, &conflict).await.is_err());
+        });
+    }
+
+    #[test]
+    fn unbound_spare_checkpoint_promotes_once_and_blocks_rollback() {
+        let cfg = deterministic::Config::default().with_seed(0x5A0E_u64);
+        let executor = deterministic::Runner::new(cfg);
+        executor.start(|context| async move {
+            let data = SignerVaultData::generate_fresh(
+                1,
+                ThresholdKeySlot::Ica,
+                1,
+                vec![],
+                vec![],
+                BTreeMap::new(),
+            );
+            let mut vault = IsolatedSignerVault::create_with_rounds(
+                context.child("unbound_scope"),
+                "signer-unbound",
+                data,
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            let unbound = IsolatedSignerVault::<deterministic::Context>::UNBOUND_VAULT_SCOPE;
+            vault.checkpoint(10, [1u8; 32], 0, unbound).await.unwrap();
+            // Repeated sweep advances floor while remaining unbound:
+            vault.checkpoint(12, [2u8; 32], 0, unbound).await.unwrap();
+            // Height rollback is still blocked even while unbound:
+            assert!(vault.checkpoint(11, [3u8; 32], 0, unbound).await.is_err());
+            // Rejoining promotes one-way to a canonical 6-tuple scope:
+            let bound_a = [0xAA; 32];
+            vault.checkpoint(15, [4u8; 32], 0, bound_a).await.unwrap();
+            // Once bound, reverting to unbound or switching to a foreign scope MUST fail:
+            assert!(vault.checkpoint(16, [5u8; 32], 0, unbound).await.is_err());
+            assert!(vault.checkpoint(16, [5u8; 32], 0, [0xBB; 32]).await.is_err());
+            // Same canonical scope continues advancing cleanly:
+            vault.checkpoint(16, [5u8; 32], 0, bound_a).await.unwrap();
         });
     }
 }

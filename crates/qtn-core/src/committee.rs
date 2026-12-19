@@ -951,6 +951,7 @@ pub trait ReshareProofVerifier {
         target_members: &BTreeMap<NodeId, AccountId>,
         subshare_commitments: &BTreeMap<NodeId, ByteArray<32>>,
         ciphertext_digests: &BTreeMap<NodeId, ByteArray<32>>,
+        committee_public_key: &[u8],
         deal_proof: &[u8],
     ) -> Result<[u8; 32], String>;
 
@@ -960,6 +961,9 @@ pub trait ReshareProofVerifier {
         rotation_id: &[u8; 32],
         key_slot: ThresholdKeySlot,
         target_epoch: u64,
+        target_threshold: usize,
+        target_members: &BTreeMap<NodeId, AccountId>,
+        l2_signers: &BTreeMap<AccountId, L2SignerRegistration>,
         receiver_id: NodeId,
         qualified_subshare_commitments: &BTreeMap<NodeId, [u8; 32]>,
         new_share_commitment: &[u8; 32],
@@ -1021,6 +1025,7 @@ impl ReshareProofVerifier for Plonky3ReshareProofVerifier {
         target_members: &BTreeMap<NodeId, AccountId>,
         subshare_commitments: &BTreeMap<NodeId, ByteArray<32>>,
         ciphertext_digests: &BTreeMap<NodeId, ByteArray<32>>,
+        committee_public_key: &[u8],
         deal_proof: &[u8],
     ) -> Result<[u8; 32], String> {
         let max_deal_bytes = if key_slot == ThresholdKeySlot::VetKd {
@@ -1064,7 +1069,10 @@ impl ReshareProofVerifier for Plonky3ReshareProofVerifier {
         }
 
         if key_slot == ThresholdKeySlot::VetKd {
+            let mpk: VetKdIbeMasterPublicKeyV3 = cbor2::from_slice(committee_public_key)
+                .map_err(|e| format!("INVALID_DEAL_PROOF: invalid committee MPK: {e}"))?;
             verify_mp12_reshare_deal(
+                &mpk.rho_a,
                 old_epoch,
                 target_epoch,
                 dealer_id,
@@ -1099,6 +1107,9 @@ impl ReshareProofVerifier for Plonky3ReshareProofVerifier {
         rotation_id: &[u8; 32],
         key_slot: ThresholdKeySlot,
         target_epoch: u64,
+        target_threshold: usize,
+        target_members: &BTreeMap<NodeId, AccountId>,
+        l2_signers: &BTreeMap<AccountId, L2SignerRegistration>,
         receiver_id: NodeId,
         qualified_subshare_commitments: &BTreeMap<NodeId, [u8; 32]>,
         new_share_commitment: &[u8; 32],
@@ -1123,10 +1134,20 @@ impl ReshareProofVerifier for Plonky3ReshareProofVerifier {
         if key_slot == ThresholdKeySlot::VetKd {
             let mpk: VetKdIbeMasterPublicKeyV3 = cbor2::from_slice(committee_public_key)
                 .map_err(|e| format!("INVALID_ACC_PROOF: invalid committee MPK: {e}"))?;
+            let mut target_auth_pks = BTreeMap::new();
+            for (&nid, acct) in target_members {
+                let reg = l2_signers
+                    .get(acct)
+                    .filter(|r| r.active)
+                    .ok_or_else(|| format!("INVALID_ACC_PROOF: missing active target signer {nid}"))?;
+                target_auth_pks.insert(nid, *reg.auth_pk);
+            }
             return verify_mp12_reshare_accumulate(
                 &mpk,
                 rotation_id,
                 target_epoch,
+                target_threshold,
+                &target_auth_pks,
                 receiver_id,
                 qualified_subshare_commitments,
                 new_share_commitment,

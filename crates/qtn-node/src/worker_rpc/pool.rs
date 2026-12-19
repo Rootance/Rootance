@@ -210,9 +210,12 @@ impl WorkerNetwork {
         let mut local = read()?;
         let reports = actor.broadcast_public(56, &local.to_be_bytes())?;
         let target = agreed_refill_cursor(&reports, pending.state.members.len(), pending.start)?;
-        for _ in 0..3 {
+        for attempt in 0..4 {
             if local >= target {
                 return Ok(target);
+            }
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(500));
             }
             local = read()?;
         }
@@ -536,15 +539,15 @@ impl WorkerNetwork {
         )?;
         let io = SealedDelivery::for_network(&net, &v.data)?;
         let mesh = if automatic {
-            Mesh::connect_online(&net, &v.data, &io, session)?
+            Mesh::connect_refill(&net, &v.data, &io, session)?
         } else {
             Mesh::connect_for(&net, &v.data, &io, session)?
         };
         let abort = mesh.abort_handle()?;
         let keys = net.peers.iter().map(|(&id, p)| (id, *p.auth)).collect();
-        let mut actor = LocalMpcParticipant::new(
+        let mut actor = LocalMpcParticipant::new_vetkd(
             node,
-            (state.threshold - 1) / 2,
+            state.threshold,
             session,
             keys,
             Zeroizing::new(*sk.raw_sk_bytes()),
@@ -903,15 +906,15 @@ impl WorkerNetwork {
         )?;
         let io = SealedDelivery::for_network(&net, &v.data)?;
         let mesh = if automatic {
-            Mesh::connect_online(&net, &v.data, &io, session)?
+            Mesh::connect_refill(&net, &v.data, &io, session)?
         } else {
             Mesh::connect_for(&net, &v.data, &io, session)?
         };
         let abort = mesh.abort_handle()?;
         let keys = net.peers.iter().map(|(&id, p)| (id, *p.auth)).collect();
-        let mut actor = LocalMpcParticipant::new(
+        let mut actor = LocalMpcParticipant::new_vetkd(
             node,
-            (state.threshold - 1) / 2,
+            state.threshold,
             session,
             keys,
             Zeroizing::new(*sk.raw_sk_bytes()),

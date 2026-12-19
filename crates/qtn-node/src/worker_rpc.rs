@@ -1771,14 +1771,14 @@ impl WorkerNetwork {
         Self::beacon_batch_locks_outgoing_epoch(slot, vault_epoch, node_id, g, Some(&batch))
     }
 
-    async fn retire_superseded<E: Context>(
+    async fn retire_superseded_with_summary<E: Context>(
         &self,
         v: &mut IsolatedSignerVault<E>,
         pass: &[u8],
-    ) -> Result<ReconcileOutcome, String> {
+    ) -> Result<lifecycle::ScopedLifecycleSummary, String> {
         v.flush_pending_dispute_unlinks().await?;
         let scoped = self.reconcile_scoped_lifecycle(v, pass).await?;
-        if !matches!(scoped, ReconcileOutcome::Unchanged) {
+        if !matches!(scoped.outcome, ReconcileOutcome::Unchanged) || scoped.current_epoch_verified {
             return Ok(scoped);
         }
         if v.data.offline.is_none()
@@ -1788,16 +1788,31 @@ impl WorkerNetwork {
             && v.data.blind_coeffs.is_empty()
             && v.data.pairwise_seeds.is_empty()
         {
-            return Ok(ReconcileOutcome::Unchanged);
+            return Ok(scoped);
         }
-        let scope = match v.verified_checkpoint()? {
-            Some((_, _, _, scope)) => scope,
-            None => {
-                // A never-used spare has no order checkpoint. Bind the retirement
-                // challenge to this pinned genesis, node and local authentication key.
+        let (challenge_scope, persist_scope) = match v.verified_checkpoint()? {
+            Some((_, _, _, scope))
+                if scope != IsolatedSignerVault::<E>::UNBOUND_VAULT_SCOPE =>
+            {
+                (scope, scope)
+            }
+            _ => {
+                // A never-used spare has no on-chain `AccountId`-bound checkpoint yet. Bind the
+                // retirement challenge locally, and persist `UNBOUND_VAULT_SCOPE` in `U64(0, 2)`
+                // so the rollback floor advances without blocking a future `Job::StageRotation`
+                // rejoin (which promotes `UNBOUND_VAULT_SCOPE` one-way to a canonical 6-tuple).
                 let auth = MlDsa65PrivateKey::from_seed_bytes(*v.data.auth_sk_seed);
-                hash("VaultScope", &(21u8, &self.genesis.chain_id, v.data.key_slot.tag_byte(),
-                    v.data.node_id, ByteArray::new(*auth.raw_pk_bytes())))?
+                let local_tag = hash(
+                    "VaultScope",
+                    &(
+                        21u8,
+                        &self.genesis.chain_id,
+                        v.data.key_slot.tag_byte(),
+                        v.data.node_id,
+                        ByteArray::new(*auth.raw_pk_bytes()),
+                    ),
+                )?;
+                (local_tag, IsolatedSignerVault::<E>::UNBOUND_VAULT_SCOPE)
             }
         };
         if v.data
@@ -1807,8 +1822,10 @@ impl WorkerNetwork {
         {
             return Err("foreign chain".into());
         }
-        let (head, proofs, mut past) =
-            self.fresh_for_custody(v, action_digest("RetireEpoch", v.data.node_id, &scope)?)?;
+        let (head, proofs, mut past) = self.fresh_for_custody(
+            v,
+            action_digest("RetireEpoch", v.data.node_id, &challenge_scope)?,
+        )?;
         let slot = v.data.key_slot;
         let DecodedStateEntry::CommitteeEpoch(state) =
             head.lookup(&proofs, comm_state_key(slot))?
@@ -1816,7 +1833,11 @@ impl WorkerNetwork {
             return Err("missing committee".into());
         };
         if state.epoch <= v.data.epoch {
-            return Ok(ReconcileOutcome::Unchanged);
+            return Ok(lifecycle::ScopedLifecycleSummary {
+                outcome: ReconcileOutcome::Unchanged,
+                current_epoch_verified: state.epoch == v.data.epoch,
+                ready_check: None,
+            });
         }
         if v.imported_mode() {
             if let Some(acct) = state.members.get(&v.data.node_id) {
@@ -1829,7 +1850,11 @@ impl WorkerNetwork {
                     == *MlDsa65PrivateKey::from_seed_bytes(*v.data.auth_sk_seed).raw_pk_bytes()
                 {
                     // Same member awaits the all-master cutover, not an exit.
-                    return Ok(ReconcileOutcome::Unchanged);
+                    return Ok(lifecycle::ScopedLifecycleSummary {
+                        outcome: ReconcileOutcome::Unchanged,
+                        current_epoch_verified: false,
+                        ready_check: None,
+                    });
                 }
             }
         }
@@ -1851,7 +1876,11 @@ impl WorkerNetwork {
             v.data.node_id,
             &g,
         )? {
-            return Ok(ReconcileOutcome::DeferredForBeacon);
+            return Ok(lifecycle::ScopedLifecycleSummary {
+                outcome: ReconcileOutcome::DeferredForBeacon,
+                current_epoch_verified: false,
+                ready_check: None,
+            });
         }
         head.still_fresh()?;
         let used = if v.imported_mode() {
@@ -1891,11 +1920,23 @@ impl WorkerNetwork {
         } else {
             Vec::new()
         };
-        v.checkpoint(h, d, used, scope).await?;
+        v.checkpoint(h, d, used, persist_scope).await?;
         v.erase_superseded_with_dispute_unlinks(pass, &preserved)
             .await?;
         v.flush_committed_dispute_unlinks().await?;
-        Ok(ReconcileOutcome::Updated)
+        Ok(lifecycle::ScopedLifecycleSummary {
+            outcome: ReconcileOutcome::Updated,
+            current_epoch_verified: false,
+            ready_check: None,
+        })
+    }
+
+    async fn retire_superseded<E: Context>(
+        &self,
+        v: &mut IsolatedSignerVault<E>,
+        pass: &[u8],
+    ) -> Result<ReconcileOutcome, String> {
+        Ok(self.retire_superseded_with_summary(v, pass).await?.outcome)
     }
 
     /// Resolve a staged rotation at worker startup or on demand (`P1-5`, `P2-1`, `P2-6`).
@@ -1904,8 +1945,16 @@ impl WorkerNetwork {
         v: &mut IsolatedSignerVault<E>,
         pass: &[u8],
     ) -> Result<ReconcileOutcome, String> {
+        Ok(self.reconcile_rotation_with_summary(v, pass).await?.outcome)
+    }
+
+    async fn reconcile_rotation_with_summary<E: Context>(
+        &self,
+        v: &mut IsolatedSignerVault<E>,
+        pass: &[u8],
+    ) -> Result<lifecycle::ScopedLifecycleSummary, String> {
         let Some(rotation) = v.pending_rotation()? else {
-            return self.retire_superseded(v, pass).await;
+            return self.retire_superseded_with_summary(v, pass).await;
         };
         v.flush_pending_dispute_unlinks().await?;
         let next = v.staged.as_ref().ok_or("no staged key")?;
@@ -1978,13 +2027,21 @@ impl WorkerNetwork {
                 &g,
             )?
         {
-            return Ok(ReconcileOutcome::DeferredForBeacon);
+            return Ok(lifecycle::ScopedLifecycleSummary {
+                outcome: ReconcileOutcome::DeferredForBeacon,
+                current_epoch_verified: false,
+                ready_check: None,
+            });
         }
         head.still_fresh()?;
         v.checkpoint(height, digest, usage.master.used, scope)
             .await?;
         if testing {
-            return Ok(ReconcileOutcome::Unchanged);
+            return Ok(lifecycle::ScopedLifecycleSummary {
+                outcome: ReconcileOutcome::Unchanged,
+                current_epoch_verified: false,
+                ready_check: None,
+            });
         }
         let preserved =
             if activate && v.data.key_slot == Slot::VetKd && v.data.vetkd_mp12_payload.is_some() {
@@ -1997,10 +2054,14 @@ impl WorkerNetwork {
         v.resolve_rotation_with_dispute_unlinks(activate, pass, &preserved)
             .await?;
         v.flush_committed_dispute_unlinks().await?;
-        Ok(if activate {
-            ReconcileOutcome::Updated
-        } else {
-            ReconcileOutcome::Unchanged
+        Ok(lifecycle::ScopedLifecycleSummary {
+            outcome: if activate {
+                ReconcileOutcome::Updated
+            } else {
+                ReconcileOutcome::Unchanged
+            },
+            current_epoch_verified: false,
+            ready_check: None,
         })
     }
 
@@ -2465,12 +2526,34 @@ impl WorkerNetwork {
                 if matches!(job, Job::Sweep) {
                     v.flush_pending_dispute_unlinks().await?;
                     let previous = v.verified_checkpoint()?.map(|c| c.3);
+                    let erased_vault = v.data.offline.is_none()
+                        && v.data.vetkd_mp12_payload.is_none()
+                        && v.data.kem_dk.is_empty();
+                    let bound_previous = previous
+                        .filter(|s| *s != IsolatedSignerVault::<E>::UNBOUND_VAULT_SCOPE);
                     // A spare holder may never have signed an order. Its
                     // pinned issuer (or first imported master) identifies the initial sweep challenge.
-                    if let Some(binding) = previous
+                    let challenge_binding = if let Some(b) = bound_previous
                         .or_else(|| v.data.offline.as_ref().map(|k| *k.key_id))
                         .or_else(|| v.imported_mode().then(|| v.first_imported_master_id()).flatten())
                     {
+                        Some(b)
+                    } else if previous.is_some() {
+                        let auth = MlDsa65PrivateKey::from_seed_bytes(*v.data.auth_sk_seed);
+                        Some(hash(
+                            "VaultScope",
+                            &(
+                                21u8,
+                                &self.genesis.chain_id,
+                                v.data.key_slot.tag_byte(),
+                                node,
+                                ByteArray::new(*auth.raw_pk_bytes()),
+                            ),
+                        )?)
+                    } else {
+                        None
+                    };
+                    if let Some(binding) = challenge_binding {
                         // Fixture holders may have no offline transcript. Bind
                         // them to this chain via the verified local identity below.
                         if v.data
@@ -2494,7 +2577,12 @@ impl WorkerNetwork {
                             return Err("invalid sweep checkpoint".into());
                         }
                         let scoped_sweep = v.imported_mode();
-                        let scope = if scoped_sweep && previous.is_some() {
+                        let scope = if erased_vault {
+                            // Departed/erased vaults are no longer in `state.members`; advance
+                            // their rollback floor & expire retained disputes under their stored
+                            // scope (either canonical 6-tuple or `UNBOUND_VAULT_SCOPE`).
+                            previous.unwrap_or(IsolatedSignerVault::<E>::UNBOUND_VAULT_SCOPE)
+                        } else if scoped_sweep && bound_previous.is_some() {
                             binding
                         } else if scoped_sweep {
                             let DecodedStateEntry::CommitteeEpoch(state) =
@@ -2529,7 +2617,7 @@ impl WorkerNetwork {
                                 &m,
                             )?
                             .0
-                        } else if previous.is_none() || v.data.offline.is_none() {
+                        } else if bound_previous.is_none() || v.data.offline.is_none() {
                             let slot = v.data.key_slot;
                             let DecodedStateEntry::CommitteeEpoch(state) =
                                 head.lookup(&proofs, comm_state_key(slot))?
@@ -2552,7 +2640,7 @@ impl WorkerNetwork {
                             };
                             let checked =
                                 v.local_identity(&self.genesis.chain_id, key, &state, &m)?.0;
-                            if previous.is_some_and(|s| s != checked) {
+                            if bound_previous.is_some_and(|s| s != checked) {
                                 return Err("wrong sweep scope".into());
                             }
                             checked
@@ -3366,7 +3454,7 @@ impl WorkerNetwork {
                     v.data.vetkd_mp12_payload.is_some(),
                     v.imported_mode().then(|| v.installed_master_ids()),
                 );
-                let res = self.reconcile_rotation(v, pass).await;
+                let res = self.reconcile_rotation_with_summary(v, pass).await;
                 let after_custody = (
                     v.data.epoch,
                     v.data.offline.is_some(),
@@ -3376,11 +3464,18 @@ impl WorkerNetwork {
                 );
                 if before_custody.4.as_ref().is_some_and(Result::is_err)
                     || before_custody != after_custody
-                    || matches!(res, Ok(ReconcileOutcome::Updated))
+                    || matches!(
+                        res,
+                        Ok(lifecycle::ScopedLifecycleSummary {
+                            outcome: ReconcileOutcome::Updated,
+                            ..
+                        })
+                    )
                 {
                     live.clear_active_sessions();
                 }
-                match res? {
+                let summary = res?;
+                match summary.outcome {
                     ReconcileOutcome::DeferredForBeacon => {
                         return Err("OUTGOING_BEACON_ROUND_IN_FLIGHT".into());
                     }
@@ -3391,7 +3486,11 @@ impl WorkerNetwork {
                     *staged = Session::default();
                 }
                 if v.imported_mode() && !v.data.kem_dk.is_empty() {
-                    if let Some(missing_masters) = self.confirm_scoped_ready(v)? {
+                    let missing = match summary.ready_check {
+                        Some(precomputed) => precomputed?,
+                        None => self.confirm_scoped_ready(v)?,
+                    };
+                    if let Some(missing_masters) = missing {
                         return Ok(Reply::ScopedMaintenance {
                             node: v.data.node_id,
                             epoch: v.data.epoch,

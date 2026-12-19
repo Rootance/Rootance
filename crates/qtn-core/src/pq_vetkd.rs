@@ -25,7 +25,7 @@
 //!      `Z_Q[Y]/(Y^2048 + 1) ≅ R_Q^8` Ring-LWE (`k_tpk = 8`, `179.1`-bit quantum Core-SVP, `82.5 KiB`).
 
 use crate::account_id::AccountId;
-use crate::ring::ct_eq_bytes;
+use crate::ring::{ct_eq_bytes, PK_BYTES, SIG_BYTES};
 use crate::shamir::{NodeId, PairwisePrfBook};
 use cbor2::Cbor;
 use chacha20poly1305::aead::{AeadInOut, KeyInit};
@@ -5175,15 +5175,67 @@ pub struct VetKdMp12ReshareDealProofV3 {
     pub subshare_trap_commitments: BTreeMap<NodeId, ByteArray<32>>,
 }
 
+/// Domain separation context for incoming target committee attestations over a receiver's
+/// roster-verified Module-MP12 anchor commitment (`anchor_check::verify_mp12_private_openings`).
+pub const MP12_RESHARE_ANCHOR_ATTEST_CTX: &[u8] = b"QTN-VETKD-MP12-ANCHOR-CHECK-V1";
+
+/// Canonical digest signed by incoming target committee members after verifying the roster-wide
+/// masked-opening STARK check (`anchor_check`) over `new_share_commitment` (`(Y_R, Z_R, C_pad, P_s)`).
+pub fn mp12_reshare_anchor_attestation_digest(
+    rotation_id: &[u8; 32],
+    target_epoch: u64,
+    mpk_digest: &[u8; 32],
+    receiver_id: NodeId,
+    new_share_commitment: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha3Hasher::new();
+    h.update(b"QTN-VETKD-MP12-ANCHOR-ATTEST-V1|");
+    h.update(rotation_id);
+    h.update(target_epoch.to_be_bytes());
+    h.update(mpk_digest);
+    h.update(receiver_id.to_be_bytes());
+    h.update(new_share_commitment);
+    h.finalize()
+}
+
+/// Signs an incoming target committee member's attestation over a receiver's verified MP12 anchor.
+pub fn sign_mp12_reshare_anchor_attestation(
+    rotation_id: &[u8; 32],
+    target_epoch: u64,
+    mpk_digest: &[u8; 32],
+    receiver_id: NodeId,
+    new_share_commitment: &[u8; 32],
+    auth_sk_bytes: &[u8; 4032],
+) -> Result<ByteArray<SIG_BYTES>, String> {
+    use fips204::ml_dsa_65;
+    use fips204::traits::{SerDes, Signer};
+    let sk = ml_dsa_65::PrivateKey::try_from_bytes(*auth_sk_bytes)
+        .map_err(|_| "INVALID_AUTH_SK: malformed ML-DSA-65 private key")?;
+    let digest = mp12_reshare_anchor_attestation_digest(
+        rotation_id,
+        target_epoch,
+        mpk_digest,
+        receiver_id,
+        new_share_commitment,
+    );
+    let sig = sk
+        .try_sign(&digest, MP12_RESHARE_ANCHOR_ATTEST_CTX)
+        .map_err(|e| format!("MP12_ANCHOR_ATTEST_SIGN_FAILED: {e}"))?;
+    Ok(ByteArray::new(sig))
+}
+
 /// V3 Module-MP12 Phase 3 accumulation proof (`SubmitReshareAccumulation` for `ThresholdKeySlot::VetKd`).
 ///
 /// Proves:
 /// 1. `new_public_anchor.anchor_commitment(target_epoch, receiver_id) == new_share_commitment`,
 /// 2. `new_public_anchor.yr_packed == \sum_{i \in Q} \lambda_i^{(Q)} Y_{R, i, j} mod Q_MP12` where
-///    every `(Y_{R, i, j}, trap_com_{i,j})` opens the on-chain qualified `D_{i,j}` commitment, AND
+///    every `(Y_{R, i, j}, trap_com_{i,j})` opens the on-chain qualified `D_{i,j}` commitment,
 /// 3. `new_public_anchor`'s `epoch_pad_commitment`, `(Y_R^{(j)}, Z_R^{(j)})` ternary-padded short
 ///    binding, and self-test perturbation slot satisfy the `112 x 4,096` Plonky3 `VetKdExtractShareAir`
-///    STARK relation!
+///    STARK relation, AND
+/// 4. At least `target_threshold` incoming committee members attest (under registered `ML-DSA-65`
+///    `auth_pk`s) that `new_share_commitment` passed the roster-wide masked-opening `A_bind`
+///    consistency and trapdoor-norm verification (`anchor_check`), closing `ker(A_0)` injection!
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct VetKdMp12ReshareAccProofV3 {
     #[cbor(key = 1)]
@@ -5198,6 +5250,11 @@ pub struct VetKdMp12ReshareAccProofV3 {
     pub selftest_share: ReplicaEncryptedVetKdShare,
     #[cbor(key = 6)]
     pub mpk_digest: ByteArray<32>,
+    /// Quorum (`>= target_threshold`) incoming-committee `ML-DSA-65` attestations binding
+    /// `(rotation_id, target_epoch, mpk_digest, receiver_id, new_share_commitment)` after
+    /// roster-wide `anchor_check` verification of `A_bind * R` and trapdoor shortness.
+    #[cbor(key = 7)]
+    pub roster_anchor_attestations: BTreeMap<NodeId, ByteArray<SIG_BYTES>>,
 }
 
 /// Output produced by an outgoing Module-MP12 dealer for Phase 1 `SubmitReshareDealing`.
@@ -5476,8 +5533,12 @@ pub fn deal_mp12_reshare_subshares<R: Rng>(
 }
 
 /// On-chain Phase 1 verifier for Module-MP12 `ThresholdKeySlot::VetKd` dealings (`V04`).
+/// Binds `rho_a` to the active committee MPK and verifies Shamir `Y_R = A_0 * R` consistency;
+/// `ker(A_0)` integrity of accumulated shares and `Z_R` anchors is enforced at Phase 3 via
+/// roster-attested `anchor_check` (`verify_mp12_reshare_accumulate`).
 #[allow(clippy::too_many_arguments)]
 pub fn verify_mp12_reshare_deal(
+    expected_rho_a: &[u8; 32],
     old_epoch: u64,
     target_epoch: u64,
     dealer_id: NodeId,
@@ -5501,6 +5562,9 @@ pub fn verify_mp12_reshare_deal(
 
     let proof: VetKdMp12ReshareDealProofV3 = cbor2::from_slice(deal_proof_bytes)
         .map_err(|e| format!("MP12_DEAL_CBOR_DECODE_FAILED: {e}"))?;
+    if !ct_eq_bytes(&*proof.rho_a, expected_rho_a) {
+        return Err("MP12_DEAL_COMMITTEE_RHO_MISMATCH".into());
+    }
     let actual_old_com = proof
         .old_public_anchor
         .anchor_commitment(old_epoch, dealer_id)?;
@@ -5739,25 +5803,18 @@ fn gadget_mul_modq(z_polys: &[[u32; MP12_N]; VETKD_M1_MP12]) -> [PolyMp12; VETKD
     })
 }
 
-/// Generates a receiver's Phase 3 Module-MP12 accumulation proof (`SubmitReshareAccumulation`),
-/// including a real `112 x 4,096` Plonky3 `VetKdExtractShareAir` STARK proof over its new vault
-/// share (adding the reserved `VETKD_RESHARE_SELFTEST_SLOT_ID` slot if not already present so all
-/// user slots `0..pool_slots` remain unconsumed!) (`V04`).
-pub fn prove_mp12_reshare_accumulate<R: Rng>(
+/// Installs the reserved `VETKD_RESHARE_SELFTEST_SLOT_ID` slot on `new_rep` (idempotently) and
+/// returns its finalized `new_share_commitment` so incoming committee peers can complete
+/// roster-wide `anchor_check` verification and co-sign `roster_anchor_attestations` prior to
+/// [`prove_mp12_reshare_accumulate`].
+pub fn prepare_mp12_reshare_selftest_slot<R: Rng>(
     rotation_id: &[u8; 32],
     new_rep: &mut ReplicaVetKdShare,
-    qualified_yr_packed: BTreeMap<NodeId, Vec<u8>>,
-    qualified_trap_commitments: BTreeMap<NodeId, [u8; 32]>,
     rng: &mut R,
-) -> Result<([u8; 32], Vec<u8>), String> {
-    if qualified_yr_packed.is_empty()
-        || qualified_yr_packed.len() != qualified_trap_commitments.len()
-    {
-        return Err("INVALID_MP12_QUALIFIED_SUBSHARE_MAPS".into());
-    }
+) -> Result<[u8; 32], String> {
     let selftest_scope = "qtn:vetkd:reshare-selftest:v3";
     let selftest_identity = format!("epoch:{}:node:{}", new_rep.epoch, new_rep.node_id);
-    let (selftest_delta_arr, selftest_delta_packed) =
+    let (selftest_delta_arr, _) =
         derive_reshare_selftest_delta_z(rotation_id, new_rep.epoch, new_rep.node_id);
 
     if !new_rep
@@ -5808,10 +5865,33 @@ pub fn prove_mp12_reshare_accumulate<R: Rng>(
             },
         );
     }
-
-    let new_share_commitment = new_rep
+    new_rep
         .public_anchor
-        .anchor_commitment(new_rep.epoch, new_rep.node_id)?;
+        .anchor_commitment(new_rep.epoch, new_rep.node_id)
+}
+
+/// Generates a receiver's Phase 3 Module-MP12 accumulation proof (`SubmitReshareAccumulation`),
+/// including a real `112 x 4,096` Plonky3 `VetKdExtractShareAir` STARK proof over its new vault
+/// share and the incoming committee's `roster_anchor_attestations` (`V04`).
+pub fn prove_mp12_reshare_accumulate<R: Rng>(
+    rotation_id: &[u8; 32],
+    new_rep: &mut ReplicaVetKdShare,
+    qualified_yr_packed: BTreeMap<NodeId, Vec<u8>>,
+    qualified_trap_commitments: BTreeMap<NodeId, [u8; 32]>,
+    roster_anchor_attestations: BTreeMap<NodeId, ByteArray<SIG_BYTES>>,
+    rng: &mut R,
+) -> Result<([u8; 32], Vec<u8>), String> {
+    if qualified_yr_packed.is_empty()
+        || qualified_yr_packed.len() != qualified_trap_commitments.len()
+    {
+        return Err("INVALID_MP12_QUALIFIED_SUBSHARE_MAPS".into());
+    }
+    let selftest_scope = "qtn:vetkd:reshare-selftest:v3";
+    let selftest_identity = format!("epoch:{}:node:{}", new_rep.epoch, new_rep.node_id);
+    let (_, selftest_delta_packed) =
+        derive_reshare_selftest_delta_z(rotation_id, new_rep.epoch, new_rep.node_id);
+
+    let new_share_commitment = prepare_mp12_reshare_selftest_slot(rotation_id, new_rep, rng)?;
     let selftest_tpk = derive_reshare_selftest_tpk(rotation_id, new_rep.epoch, new_rep.node_id);
     let selftest_signers = [new_rep.node_id];
     let selftest_share = replica_prove_standalone_vetkd_share_with_delta(
@@ -5840,6 +5920,7 @@ pub fn prove_mp12_reshare_accumulate<R: Rng>(
             .collect(),
         selftest_share,
         mpk_digest: new_rep.mpk.mpk_digest,
+        roster_anchor_attestations,
     };
     let proof_bytes =
         cbor2::to_canonical_vec(&proof).map_err(|e| format!("MP12_ACC_ENCODE_FAILED: {e}"))?;
@@ -5848,11 +5929,16 @@ pub fn prove_mp12_reshare_accumulate<R: Rng>(
 
 /// On-chain Phase 3 verifier for Module-MP12 `ThresholdKeySlot::VetKd` accumulation (`V04`).
 /// The target epoch preserves the registered public matrix. The proof carries
-/// only its identifiers and cannot supply its own verification key.
+/// only its identifiers and cannot supply its own verification key, and must carry
+/// `>= target_threshold` incoming-committee `roster_anchor_attestations` over
+/// `new_share_commitment` to close `ker(A_0)` injection on `Z_R` / `R_new`.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_mp12_reshare_accumulate(
     committee_mpk: &VetKdIbeMasterPublicKeyV3,
     rotation_id: &[u8; 32],
     target_epoch: u64,
+    target_threshold: usize,
+    target_auth_pks: &BTreeMap<NodeId, [u8; PK_BYTES]>,
     receiver_id: NodeId,
     qualified_subshare_commitments: &BTreeMap<NodeId, [u8; 32]>,
     new_share_commitment: &[u8; 32],
@@ -5860,6 +5946,9 @@ pub fn verify_mp12_reshare_accumulate(
 ) -> Result<(), String> {
     if qualified_subshare_commitments.len() < 2
         || qualified_subshare_commitments.len() > 31
+        || target_threshold < 2
+        || target_threshold > target_auth_pks.len()
+        || !target_auth_pks.contains_key(&receiver_id)
         || acc_proof_bytes.is_empty()
         || acc_proof_bytes.len() > MAX_VETKD_MP12_RESHARE_PROOF_BYTES
     {
@@ -5877,6 +5966,30 @@ pub fn verify_mp12_reshare_accumulate(
         .anchor_commitment(target_epoch, receiver_id)?;
     if !ct_eq_bytes(&actual_new_com, new_share_commitment) {
         return Err("MP12_ACC_NEW_ANCHOR_COMMITMENT_MISMATCH".into());
+    }
+    if proof.roster_anchor_attestations.len() < target_threshold {
+        return Err("MP12_ACC_INSUFFICIENT_ANCHOR_ATTESTATIONS".into());
+    }
+    {
+        use fips204::ml_dsa_65;
+        use fips204::traits::{SerDes, Verifier};
+        let attest_digest = mp12_reshare_anchor_attestation_digest(
+            rotation_id,
+            target_epoch,
+            &committee_mpk.mpk_digest,
+            receiver_id,
+            new_share_commitment,
+        );
+        for (&attester_id, sig_bytes) in &proof.roster_anchor_attestations {
+            let Some(pk_bytes) = target_auth_pks.get(&attester_id) else {
+                return Err("MP12_ACC_UNKNOWN_ANCHOR_ATTESTER".into());
+            };
+            let pk = ml_dsa_65::PublicKey::try_from_bytes(*pk_bytes)
+                .map_err(|_| "MP12_ACC_INVALID_ATTESTER_PK")?;
+            if !pk.verify(&attest_digest, sig_bytes, MP12_RESHARE_ANCHOR_ATTEST_CTX) {
+                return Err(format!("MP12_ACC_INVALID_ANCHOR_ATTESTATION: {attester_id}"));
+            }
+        }
     }
     if proof.qualified_yr_packed.len() != qualified_subshare_commitments.len()
         || proof.qualified_trap_commitments.len() != qualified_subshare_commitments.len()
@@ -7353,6 +7466,7 @@ pub fn derive_quorum_encrypted_vetkd_shares<R: Rng>(
 pub fn derive_standalone_vetkd_context_digest(
     mpk_digest: &[u8; 32],
     epoch: u64,
+    anchor_commitment: &[u8; 32],
     session_id: u64,
     slot_id: u64,
     signer_set: &[NodeId],
@@ -7361,10 +7475,11 @@ pub fn derive_standalone_vetkd_context_digest(
     tpk: &PqTransportPublicKey,
     delta_z_digest: &[u8; 32],
 ) -> [u8; 32] {
-    let mut h = Sha3_256::new();
-    h.update(b"QTN-VETKD-STANDALONE-SHARE-PROOF-V4|");
+    let mut h = Sha3Hasher::new();
+    h.update(b"QTN-VETKD-STANDALONE-SHARE-PROOF-V5|");
     h.update(mpk_digest);
     h.update(epoch.to_be_bytes());
+    h.update(anchor_commitment);
     h.update(session_id.to_be_bytes());
     h.update(slot_id.to_be_bytes());
     h.update((signer_set.len() as u32).to_be_bytes());
@@ -7396,10 +7511,12 @@ pub fn replica_prove_standalone_vetkd_share_with_delta<R: Rng>(
     delta_z_packed: &[u8],
     rng: &mut R,
 ) -> Result<ReplicaEncryptedVetKdShare, String> {
+    let anchor_commitment = rep.public_anchor.anchor_commitment(rep.epoch, rep.node_id)?;
     let delta_digest = compute_vetkd_delta_z_digest(delta_z_packed);
     let context_digest = derive_standalone_vetkd_context_digest(
         &rep.mpk.mpk_digest,
         rep.epoch,
+        &anchor_commitment,
         session_id,
         slot_id,
         signer_set,
@@ -7501,6 +7618,7 @@ pub fn verify_replica_vetkd_share_proof_with_delta(
     let context_digest = derive_standalone_vetkd_context_digest(
         &mpk.mpk_digest,
         epoch,
+        expected_anchor_commitment,
         session_id,
         slot_id,
         signer_set,

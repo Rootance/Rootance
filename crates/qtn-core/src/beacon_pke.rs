@@ -488,8 +488,8 @@ impl BeaconMemberBatchVault {
                     e[k].zeroize();
                 }
             }
-            let mut s_packed = pack_vec_23(&s_sum);
-            let mut e_packed = pack_vec_23(&e_sum);
+            let s_packed = zeroize::Zeroizing::new(pack_vec_23(&s_sum));
+            let e_raw = zeroize::Zeroizing::new(pack_vec_23(&e_sum));
             let mut pad = zeroize::Zeroizing::new(vec![0u8; pad_len]);
             for d in dealt {
                 let pos = count * share_len + off * pad_len;
@@ -501,12 +501,12 @@ impl BeaconMemberBatchVault {
                     dst.copy_from_slice(&x.to_be_bytes());
                 }
             }
+            let mut e_packed = zeroize::Zeroizing::new(Vec::with_capacity(e_raw.len() + pad_len));
+            e_packed.extend_from_slice(&e_raw);
             e_packed.extend_from_slice(&pad);
             binding_pads.insert(round, pad);
             let commitment =
                 share_commitment(params.batch_id, round, node_id, &s_packed, &e_packed);
-            s_packed.zeroize();
-            e_packed.zeroize();
             leaves.push(merkle_leaf_hash(SHARE_TREE_DOMAIN, round, &commitment));
             s_shares.insert(round, s_sum);
             e_shares.insert(round, e_sum);
@@ -548,11 +548,13 @@ impl BeaconMemberBatchVault {
                 .share_pk_proofs
                 .get(&round)
                 .ok_or("BEACON_VAULT_INCONSISTENT")?;
-            let mut buf = pack_vec_23(s);
-            let mut e_packed = pack_vec_23(e);
+            let s_packed = zeroize::Zeroizing::new(pack_vec_23(s));
+            let e_packed = zeroize::Zeroizing::new(pack_vec_23(e));
+            let pad = &self.binding_pads[&round];
+            let mut buf = Vec::with_capacity(s_packed.len() + e_packed.len() + pad.len());
+            buf.extend_from_slice(&s_packed);
             buf.extend_from_slice(&e_packed);
-            buf.extend_from_slice(&self.binding_pads[&round]);
-            e_packed.zeroize();
+            buf.extend_from_slice(pad);
             repr.rounds.push(round);
             repr.shares.push(ByteBuf::from(buf));
             repr.proofs.push(proof.clone());
@@ -694,15 +696,15 @@ impl BeaconMemberBatchVault {
                 .get(&round)
                 .ok_or("BEACON_VAULT_INCONSISTENT")?
                 .clone();
-            let mut buf = Vec::with_capacity(2 * BEACON_PKE_VEC_PACKED_BYTES);
-            let mut sp = pack_vec_23(s);
-            let mut ep = pack_vec_23(e);
+            let sp = zeroize::Zeroizing::new(pack_vec_23(s));
+            let ep = zeroize::Zeroizing::new(pack_vec_23(e));
+            let pad = &self.binding_pads[&round];
+            let mut buf =
+                zeroize::Zeroizing::new(Vec::with_capacity(sp.len() + ep.len() + pad.len()));
             buf.extend_from_slice(&sp);
             buf.extend_from_slice(&ep);
-            buf.extend_from_slice(&self.binding_pads[&round]);
-            sp.zeroize();
-            ep.zeroize();
-            out.push((round, zeroize::Zeroizing::new(buf), proof));
+            buf.extend_from_slice(pad);
+            out.push((round, buf, proof));
         }
         Ok(out)
     }

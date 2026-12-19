@@ -124,15 +124,22 @@ impl Network {
             if let Some(stored) = &local.offline {
                 let full_n = stored.roster.len();
                 let required = stored.threshold();
-                let f = required.checked_sub(1).ok_or("missing threshold")? / 2;
                 if p.participants.len() < required || p.participants.len() > full_n {
                     return Err("ceremony participants below committee threshold".into());
                 }
-                qtn_mpc::active::check_roster(&p.participants, f)?;
-                if p.slot != qtn_core::committee::ThresholdKeySlot::VetKd
-                    && required > qtn_core::bitsliced_mpc::MAX_SIGNING_THRESHOLD
-                {
-                    return Err("signing threshold exceeds GF(2^4) MPC core limit (15)".into());
+                if p.slot == qtn_core::committee::ThresholdKeySlot::VetKd {
+                    if p.participants.len() > qtn_core::pq_vetkd::MAX_VETKD_THRESHOLD
+                        || p.participants[0] == 0
+                        || p.participants.windows(2).any(|w| w[0] >= w[1])
+                    {
+                        return Err("invalid SampleG quorum roster".into());
+                    }
+                } else {
+                    let f = required.checked_sub(1).ok_or("missing threshold")? / 2;
+                    qtn_mpc::active::check_roster(&p.participants, f)?;
+                    if required > qtn_core::bitsliced_mpc::MAX_SIGNING_THRESHOLD {
+                        return Err("signing threshold exceeds GF(2^4) MPC core limit (15)".into());
+                    }
                 }
             }
         }
@@ -261,6 +268,14 @@ impl MeshTimeouts {
         connect: Duration::from_secs(10),
         handshake: Duration::from_secs(2),
         io: Duration::from_secs(15),
+    };
+    // Background automatic pool refills run 32 rounds of 58-query STARK anchor checks
+    // (still immediately cancellable via `MeshAbort::shutdown`), so allow 60s per IO frame
+    // instead of the tight 15s online `SampleG` limit while keeping fast 10s connect fail-over.
+    const REFILL: Self = Self {
+        connect: Duration::from_secs(10),
+        handshake: Duration::from_secs(2),
+        io: Duration::from_secs(60),
     };
 }
 
@@ -481,6 +496,15 @@ impl Mesh {
         session: Hash,
     ) -> Result<Self, String> {
         Self::connect_with(net, v, io, session, MeshTimeouts::ONLINE)
+    }
+
+    pub(crate) fn connect_refill(
+        net: &Network,
+        v: &SignerVaultData,
+        io: &SealedDelivery,
+        session: Hash,
+    ) -> Result<Self, String> {
+        Self::connect_with(net, v, io, session, MeshTimeouts::REFILL)
     }
 
     fn connect_with(
@@ -1128,14 +1152,25 @@ impl Network {
         // No round, private input or plan vote precedes the durable start.
         v.record_authorized(start).await?;
         let keys = self.peers.iter().map(|(&i, p)| (i, *p.auth)).collect();
-        let actor = LocalMpcParticipant::new(
-            node,
-            f,
-            session,
-            keys,
-            Zeroizing::new(*key.raw_sk_bytes()),
-            mesh,
-        )?;
+        let actor = if plan.slot == Slot::VetKd {
+            LocalMpcParticipant::new_vetkd(
+                node,
+                required,
+                session,
+                keys,
+                Zeroizing::new(*key.raw_sk_bytes()),
+                mesh,
+            )?
+        } else {
+            LocalMpcParticipant::new(
+                node,
+                f,
+                session,
+                keys,
+                Zeroizing::new(*key.raw_sk_bytes()),
+                mesh,
+            )?
+        };
         let journal_vault = &mut *v;
         let journal = move |root| async move {
             journal_vault

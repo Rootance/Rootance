@@ -8493,17 +8493,51 @@ mod tests {
         assert_eq!(mpk2.threshold, 3);
         assert_eq!(mpk2.num_parties, 4);
 
+        let target_auth_pks: BTreeMap<NodeId, [u8; crate::ring::PK_BYTES]> = target_idx
+            .iter()
+            .map(|&(id, si)| (id, signers[si].3))
+            .collect();
+        let mut prepared_coms = BTreeMap::new();
+        for &(rid, _) in &target_idx {
+            let new_rep = vk_reps2.get_mut(&rid).unwrap();
+            let com = crate::pq_vetkd::prepare_mp12_reshare_selftest_slot(
+                &rotation_id,
+                new_rep,
+                &mut rng,
+            )
+            .unwrap();
+            prepared_coms.insert(rid, com);
+        }
+
         let mut acc_txs = Vec::new();
         for &(rid, r_si) in &target_idx {
             let new_rep = vk_reps2.get_mut(&rid).unwrap();
+            let expected_com = prepared_coms[&rid];
+            let mut attestations = BTreeMap::new();
+            for &(att_id, att_si) in &target_idx[..3] {
+                attestations.insert(
+                    att_id,
+                    crate::pq_vetkd::sign_mp12_reshare_anchor_attestation(
+                        &rotation_id,
+                        2,
+                        &mpk1.mpk_digest,
+                        rid,
+                        &expected_com,
+                        &signers[att_si].4,
+                    )
+                    .unwrap(),
+                );
+            }
             let (ncom, acc_prf) = crate::pq_vetkd::prove_mp12_reshare_accumulate(
                 &rotation_id,
                 new_rep,
                 per_recv_yr.remove(&rid).unwrap(),
                 per_recv_trap_com.remove(&rid).unwrap(),
+                attestations.clone(),
                 &mut rng,
             )
             .unwrap();
+            assert_eq!(ncom, expected_com);
             if rid == target_idx[0].0 {
                 let qualified = q_dealers.iter()
                     .map(|&id| (id, *d_snap[&id].subshare_commitments[&rid]))
@@ -8512,9 +8546,72 @@ mod tests {
                 other.mpk_digest[0] ^= 1;
                 assert_eq!(
                     crate::pq_vetkd::verify_mp12_reshare_accumulate(
-                        &other, &rotation_id, 2, rid, &qualified, &ncom, &acc_prf,
+                        &other,
+                        &rotation_id,
+                        2,
+                        3,
+                        &target_auth_pks,
+                        rid,
+                        &qualified,
+                        &ncom,
+                        &acc_prf,
                     ).unwrap_err(),
                     "MP12_ACC_COMMITTEE_MPK_MISMATCH"
+                );
+                // P0 #2 regression: under-threshold roster anchor attestations must be rejected
+                // so a unilateral receiver cannot commit a `ker(A_0)`-shifted `Z_R`.
+                let mut under_att: crate::pq_vetkd::VetKdMp12ReshareAccProofV3 =
+                    cbor2::from_slice(&acc_prf).unwrap();
+                under_att.roster_anchor_attestations.pop_last();
+                let under_bytes = cbor2::to_canonical_vec(&under_att).unwrap();
+                assert_eq!(
+                    crate::pq_vetkd::verify_mp12_reshare_accumulate(
+                        &mpk1,
+                        &rotation_id,
+                        2,
+                        3,
+                        &target_auth_pks,
+                        rid,
+                        &qualified,
+                        &ncom,
+                        &under_bytes,
+                    ).unwrap_err(),
+                    "MP12_ACC_INSUFFICIENT_ANCHOR_ATTESTATIONS"
+                );
+                // P0 #1 regression: mutating `zr_packed` without re-proving MUST fail Fiat-Shamir
+                // even after recomputing `new_share_commitment` and re-signing attestations.
+                let mut forged: crate::pq_vetkd::VetKdMp12ReshareAccProofV3 =
+                    cbor2::from_slice(&acc_prf).unwrap();
+                forged.new_public_anchor.zr_packed[0] ^= 1;
+                let forged_com = forged.new_public_anchor.anchor_commitment(2, rid).unwrap();
+                forged.roster_anchor_attestations.clear();
+                for &(att_id, att_si) in &target_idx[..3] {
+                    forged.roster_anchor_attestations.insert(
+                        att_id,
+                        crate::pq_vetkd::sign_mp12_reshare_anchor_attestation(
+                            &rotation_id,
+                            2,
+                            &mpk1.mpk_digest,
+                            rid,
+                            &forged_com,
+                            &signers[att_si].4,
+                        )
+                        .unwrap(),
+                    );
+                }
+                let forged_bytes = cbor2::to_canonical_vec(&forged).unwrap();
+                assert!(
+                    crate::pq_vetkd::verify_mp12_reshare_accumulate(
+                        &mpk1,
+                        &rotation_id,
+                        2,
+                        3,
+                        &target_auth_pks,
+                        rid,
+                        &qualified,
+                        &forged_com,
+                        &forged_bytes,
+                    ).is_err()
                 );
             }
             // Round-trip through v23 vault binary format and verify every secret opening (`V14`/`Z07`):

@@ -1688,7 +1688,7 @@ fn pending_command(
             if signers.len() != threshold || signers.windows(2).any(|x| x[0] >= x[1]) {
                 return Err("missing assigned workers".into());
             }
-            if rotation.order_waits(order, threshold) {
+            if rotation.order_waits(order, threshold, None) {
                 return Err("assigned worker is reconciling".into());
             }
             save_driver_command(path, &[])?;
@@ -1737,6 +1737,10 @@ mod beacon;
 #[derive(Default)]
 struct PoolScheduler {
     in_flight: Option<(Option<Id>, u64)>,
+    /// True when the active in-flight refill targets a master whose slot pool is completely
+    /// exhausted (`remaining == 0`), so unrelated healthy-master deliveries with deadline slack
+    /// defer instead of repeatedly aborting the 32-round STARK refill from slot 0.
+    urgent: bool,
     backoff: BTreeMap<Option<Id>, (u32, Instant)>,
 }
 
@@ -1823,7 +1827,12 @@ impl PoolScheduler {
         self.in_flight.is_some()
     }
 
+    fn is_urgent(&self) -> bool {
+        self.in_flight.is_some() && self.urgent
+    }
+
     fn cancel(&mut self, workers: &mut Workers) {
+        self.urgent = false;
         if self.in_flight.take().is_some() {
             let all: Vec<_> = workers.keys().copied().collect();
             let _ = exchange(
@@ -1989,6 +1998,7 @@ impl PoolScheduler {
         }
         health.cancel_preparation(workers);
         self.in_flight = Some((master_key_id, target));
+        self.urgent = remaining == 0;
         let mut run = || -> Result<bool, String> {
             let replies = exchange(
                 workers,
@@ -2101,6 +2111,7 @@ impl PoolScheduler {
             Ok(finished) => {
                 if finished {
                     self.in_flight = None;
+                    self.urgent = false;
                     self.backoff
                         .insert(master_key_id, (0, Instant::now() + Duration::from_secs(1)));
                 } else {
@@ -2138,6 +2149,10 @@ struct RotationTracker {
     confirmed: BTreeMap<u32, u32>, // Node ID -> child process ID
     epoch: Option<u64>,
     maintenance: BTreeMap<u32, (Instant, BTreeSet<Id>)>,
+    /// Cluster-wide cooldown set after a maintenance worker returns to `confirmed`,
+    /// guaranteeing at least one `all_reconciled == true` scheduling window for
+    /// `StrongBeacon` keygen and `PoolScheduler` before dispatching the next worker.
+    next_maintenance: Option<Instant>,
     backoff: BTreeMap<u32, (u8, Instant)>,
 }
 
@@ -2145,6 +2160,7 @@ impl RotationTracker {
     fn invalidate(&mut self) {
         self.confirmed.clear();
         self.maintenance.clear();
+        self.next_maintenance = None;
         self.backoff.clear();
         for request in self.pending.values_mut() {
             request.superseded = true;
@@ -2152,8 +2168,12 @@ impl RotationTracker {
     }
 
     fn schedule_maintenance(&mut self) {
-        // Revisit withheld files and retired headers one pipe at a time.
+        // Revisit withheld files and retired headers one pipe at a time,
+        // respecting the cluster-level cooldown so maintenance never starves `all_reconciled`.
         let now = Instant::now();
+        if self.next_maintenance.is_some_and(|t| now < t) {
+            return;
+        }
         if !self.pending.keys().any(|id| self.maintenance.contains_key(id)) {
             if let Some((&id, _)) = self
                 .maintenance
@@ -2178,7 +2198,12 @@ impl RotationTracker {
         Some(Id::new(raw))
     }
 
-    fn order_waits(&self, order: &serde_json::Value, threshold: usize) -> bool {
+    fn order_waits(
+        &self,
+        order: &serde_json::Value,
+        threshold: usize,
+        roster: Option<&BTreeSet<u32>>,
+    ) -> bool {
         let key = Self::order_key(order);
         let waiting = |id| self.pending.contains_key(&id)
             || key.as_ref().is_some_and(|k| self.missing(id, k));
@@ -2188,7 +2213,11 @@ impl RotationTracker {
                 .filter_map(|s| u32::try_from(s.as_u64()?).ok())
                 .any(waiting);
         }
-        self.confirmed.keys().filter(|&&id| !waiting(id)).count() < threshold
+        self.confirmed
+            .keys()
+            .filter(|&&id| roster.is_none_or(|r| r.contains(&id)) && !waiting(id))
+            .count()
+            < threshold
     }
 
     fn poll(&mut self, workers: &mut Workers, dispatch: bool) -> Result<(), String> {
@@ -2233,6 +2262,10 @@ impl RotationTracker {
                 continue;
             }
             if !request.superseded {
+                let was_maintenance = self.maintenance.contains_key(&id);
+                let interval = Duration::from_secs(
+                    30u64.max((self.confirmed.len() as u64).saturating_add(1).saturating_mul(3)),
+                );
                 let ready = match &result {
                     Ok(Some(Reply::Status { node, .. })) if *node == id => {
                         self.maintenance.remove(&id);
@@ -2244,7 +2277,7 @@ impl RotationTracker {
                         missing_masters,
                     })) if *node == id && self.epoch == Some(*epoch) => {
                         self.maintenance
-                            .insert(id, (now + Duration::from_secs(30), missing_masters.clone()));
+                            .insert(id, (now + interval, missing_masters.clone()));
                         true
                     }
                     _ => false,
@@ -2252,6 +2285,9 @@ impl RotationTracker {
                 if ready {
                     self.confirmed.insert(id, request.worker.child.id());
                     self.backoff.remove(&id);
+                    if was_maintenance {
+                        self.next_maintenance = Some(now + Duration::from_secs(2));
+                    }
                 } else {
                     let n = self.backoff.get(&id).map_or(1, |(n, _)| (n + 1).min(5));
                     self.backoff
@@ -2420,6 +2456,7 @@ fn run_autonomous_order_driver(
                     let current = (
                         v["vetkd_epoch"].as_u64(),
                         v["vetkd_capacity"].as_u64(),
+                        v["vetkd_master_retired"].as_bool(),
                         master_caps,
                     );
                     // `P2-6`: Fetch `/rpc/beacon/status` at most once per driver tick and reuse it
@@ -2433,6 +2470,15 @@ fn run_autonomous_order_driver(
                         last_capacity = Some(current.clone());
                         refill = PoolScheduler::default();
                     }
+                    let roster: BTreeSet<u32> = v["vetkd_members"]
+                        .as_array()
+                        .map(|members| {
+                            members
+                                .iter()
+                                .filter_map(|m| u32::try_from(m.as_u64()?).ok())
+                                .collect()
+                        })
+                        .unwrap_or_else(|| ids.clone());
                     rotation.epoch = current.0;
                     rotation.poll(&mut workers, false)?;
                     let defer_rotation = beacon_status.as_ref().is_some_and(|st| {
@@ -2445,21 +2491,23 @@ fn run_autonomous_order_driver(
                             st,
                         )
                     });
+                    // Cancel any in-flight `n`-of-`n` refill immediately when rotation is deferred
+                    // or any roster member is no longer confirmed/present so stale `in_flight`
+                    // never blocks `schedule_maintenance` on the remaining healthy workers.
+                    if refill.is_in_flight()
+                        && (defer_rotation
+                            || roster
+                                .iter()
+                                .any(|id| !rotation.confirmed.contains_key(id)))
+                    {
+                        refill.cancel(&mut workers);
+                    }
                     if !defer_rotation {
                         if !refill.is_in_flight() {
                             rotation.schedule_maintenance();
                         }
                         rotation.poll(&mut workers, true)?;
                     }
-                    let roster: BTreeSet<u32> = v["vetkd_members"]
-                        .as_array()
-                        .map(|members| {
-                            members
-                                .iter()
-                                .filter_map(|m| u32::try_from(m.as_u64()?).ok())
-                                .collect()
-                        })
-                        .unwrap_or_else(|| ids.clone());
                     let confirmed = roster
                         .iter()
                         .filter(|id| rotation.confirmed.contains_key(id))
@@ -2525,15 +2573,22 @@ fn run_autonomous_order_driver(
                         }
                         // A temporarily owned pipe is not an absent signer. Do not
                         // consume an attempt, write a tombstone or change health.
-                        if !path.exists() && rotation.order_waits(ord, threshold) {
+                        if !path.exists() && rotation.order_waits(ord, threshold, Some(&roster)) {
                             continue;
                         }
-                        retry.insert(path.clone(), Instant::now() + Duration::from_secs(5));
-                        // A refill is an all-holder exchange. Cancel it on the
-                        // whole roster before a subset rebinds for an order.
+                        // When an exhausted master (`remaining == 0`) is urgently refilling,
+                        // let unrelated deliveries with comfortable `attempt_deadline` slack wait
+                        // instead of repeatedly aborting the 32-round STARK refill from slot 0.
                         if decision.is_some() && !path.exists() {
+                            let deadline = ord["attempt_deadline"].as_u64().unwrap_or(0);
+                            if refill.is_urgent() && height.saturating_add(30) < deadline {
+                                continue;
+                            }
+                            // A refill is an all-holder exchange. Cancel it on the
+                            // whole roster before a subset rebinds for an order.
                             refill.cancel(&mut workers);
                         }
+                        retry.insert(path.clone(), Instant::now() + Duration::from_secs(5));
                         match pending_command(
                             &mut workers,
                             &mut health,
@@ -2623,7 +2678,7 @@ fn run_autonomous_order_driver(
                             .filter(|sp| roster.contains(&sp.node_id))
                             .all(|sp| sp.mpc_peers.is_some())
                     {
-                        if let (Some(epoch), Some(capacity), _) = &current {
+                        if let (Some(epoch), Some(capacity), _, _) = &current {
                             let (epoch, capacity) = (*epoch, *capacity);
                             let available: Option<Vec<_>> = v["vetkd_masters"].as_array().map(|ms| {
                                 ms.iter().filter(|m| {
@@ -2746,8 +2801,9 @@ mod tests {
             }),
         );
         rotation.poll(&mut workers, true).unwrap();
+        let roster = BTreeSet::from([1u32]);
         let mut order = serde_json::json!({"active_signers": [1], "key_id": hex::encode([8; 32])});
-        assert!(rotation.order_waits(&order, 1));
+        assert!(rotation.order_waits(&order, 1, Some(&roster)));
         let path = std::env::temp_dir().join(format!("qtn-wait-{}.cbor", std::process::id()));
         let mut health = VetKdHealth::default();
         assert!(pending_command(
@@ -2775,12 +2831,24 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(rotation.confirmed.contains_key(&1));
-        assert!(!rotation.order_waits(&order, 1));
+        assert!(!rotation.order_waits(&order, 1, Some(&roster)));
+        // Erased ex-roster workers in `confirmed` must not count toward `threshold`.
+        rotation.confirmed.insert(99, 999);
+        let unassigned = serde_json::json!({"key_id": hex::encode([8; 32])});
+        assert!(rotation.order_waits(&unassigned, 2, Some(&roster)));
+        rotation.confirmed.remove(&99);
         order["key_id"] = hex::encode(*key).into();
-        assert!(rotation.order_waits(&order, 1));
+        assert!(rotation.order_waits(&order, 1, Some(&roster)));
         rotation.maintenance.get_mut(&1).unwrap().0 = Instant::now();
         rotation.schedule_maintenance();
         assert!(!rotation.confirmed.contains_key(&1));
+        // After a maintenance worker completes, `next_maintenance` enforces a cluster cooldown
+        // so `all_reconciled` is guaranteed at least one scheduling window before the next pass.
+        rotation.confirmed.insert(2, 2);
+        rotation.maintenance.insert(2, (Instant::now(), BTreeSet::new()));
+        rotation.next_maintenance = Some(Instant::now() + Duration::from_secs(2));
+        rotation.schedule_maintenance();
+        assert!(rotation.confirmed.contains_key(&2));
     }
 
     #[test]

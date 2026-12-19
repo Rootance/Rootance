@@ -124,6 +124,16 @@ fn missing_retired_ids(
     installed.difference(&present).copied().collect()
 }
 
+pub(super) struct ScopedLifecycleSummary {
+    pub outcome: ReconcileOutcome,
+    /// True once `reconcile_scoped_lifecycle` has already verified on a fresh BFT head that
+    /// `state.epoch == v.data.epoch` (so `retire_superseded` needs no second `fresh_for_custody`).
+    pub current_epoch_verified: bool,
+    /// Pre-evaluated `confirm_scoped_ready` result from the same fresh head, avoiding a third
+    /// `fresh()` round-trip in `Job::ReconcileRotation`.
+    pub ready_check: Option<Result<Option<BTreeSet<Id>>, String>>,
+}
+
 impl WorkerNetwork {
     /// Normal requests never include local history. For erasure, only immutable
     /// retired MPKs can cross page boundaries. All mutable policy comes from the
@@ -163,6 +173,46 @@ impl WorkerNetwork {
         Ok((head, proofs, retired))
     }
 
+    fn evaluate_scoped_ready<E: Context>(
+        &self,
+        v: &IsolatedSignerVault<E>,
+        head: &VerifiedHead,
+        proofs: &Proofs,
+        state: &CommitteeEpochState,
+        global: &GlobalEconomicsState,
+        reg: &L2SignerRegistration,
+    ) -> Result<Option<BTreeSet<Id>>, String> {
+        let node = v.data.node_id;
+        if state.epoch != v.data.epoch {
+            return Err("waiting for finalized epoch credentials".into());
+        }
+        if *reg.auth_pk != *MlDsa65PrivateKey::from_seed_bytes(*v.data.auth_sk_seed).raw_pk_bytes()
+            || state.transport_keys.get(&node).unwrap_or(&reg.kem_ek) != &v.data.kem_ek
+        {
+            return Err("waiting for current transport credentials".into());
+        }
+        let mut retained = v.installed_master_ids()?;
+        let k0 = self.genesis.vetkd_mpk.master_key_id()?;
+        if !global.threshold_accounting.master.retired {
+            retained.remove(&k0);
+        }
+        let mut missing = BTreeSet::new();
+        for item in active_directory(head, proofs)?.entries {
+            let id = *item.master_key_id;
+            retained.remove(&id);
+            let rec = record(head, proofs, &id)?;
+            if rec.activated_epoch != state.epoch
+                || !v.has_imported_master(&id)?
+                || rec.anchor_commitments.get(&node).map(|anchor| **anchor)
+                    != Some(v.imported_commitment(&id)?)
+            {
+                missing.insert(item.master_key_id);
+            }
+        }
+        head.still_fresh()?;
+        Ok((!retained.is_empty() || !missing.is_empty()).then_some(missing))
+    }
+
     /// A deferred epoch is unusable. A deferred import affects only its own key.
     /// Some(empty) requests a later pass for dispute retention cleanup.
     pub(super) fn confirm_scoped_ready<E: Context>(
@@ -180,6 +230,9 @@ impl WorkerNetwork {
         else {
             return Err("missing finalized committee".into());
         };
+        let DecodedStateEntry::Global(global) = head.lookup(&proofs, global_state_key())? else {
+            return Err("missing authenticated global state".into());
+        };
         if state.epoch != v.data.epoch {
             return Err("waiting for finalized epoch credentials".into());
         }
@@ -189,33 +242,7 @@ impl WorkerNetwork {
             .ok_or("not a current master holder")?;
         let DecodedStateEntry::L2Signer(reg) = head.lookup(&proofs, signer_state_key(account))?
         else { return Err("missing current signer".into()) };
-        if *reg.auth_pk != *MlDsa65PrivateKey::from_seed_bytes(*v.data.auth_sk_seed).raw_pk_bytes()
-            || state.transport_keys.get(&node).unwrap_or(&reg.kem_ek) != &v.data.kem_ek
-        {
-            return Err("waiting for current transport credentials".into());
-        }
-        let mut retained = v.installed_master_ids()?;
-        let k0 = self.genesis.vetkd_mpk.master_key_id()?;
-        if let DecodedStateEntry::Global(g) = head.lookup(&proofs, global_state_key())? {
-            if !g.threshold_accounting.master.retired {
-                retained.remove(&k0);
-            }
-        }
-        let mut missing = BTreeSet::new();
-        for item in active_directory(&head, &proofs)?.entries {
-            let id = *item.master_key_id;
-            retained.remove(&id);
-            let rec = record(&head, &proofs, &id)?;
-            if rec.activated_epoch != state.epoch
-                || !v.has_imported_master(&id)?
-                || rec.anchor_commitments.get(&node).map(|anchor| **anchor)
-                    != Some(v.imported_commitment(&id)?)
-            {
-                missing.insert(item.master_key_id);
-            }
-        }
-        head.still_fresh()?;
-        Ok((!retained.is_empty() || !missing.is_empty()).then_some(missing))
+        self.evaluate_scoped_ready(v, &head, &proofs, &state, &global, &reg)
     }
 
     fn prepare_master<E: Context>(
@@ -305,9 +332,14 @@ impl WorkerNetwork {
         &self,
         v: &mut IsolatedSignerVault<E>,
         pass: &[u8],
-    ) -> Result<ReconcileOutcome, String> {
+    ) -> Result<ScopedLifecycleSummary, String> {
+        let unchanged = |current_epoch_verified, ready_check| ScopedLifecycleSummary {
+            outcome: ReconcileOutcome::Unchanged,
+            current_epoch_verified,
+            ready_check,
+        };
         if !v.imported_mode() || v.pending_rotation()?.is_some() || v.data.kem_dk.is_empty() {
-            return Ok(ReconcileOutcome::Unchanged);
+            return Ok(unchanged(false, None));
         }
         let dir = self
             .beacon_dir
@@ -357,7 +389,7 @@ impl WorkerNetwork {
             .threshold_accounting
             .require_active(Some(&state), Slot::VetKd)?;
         let Some(acct) = state.members.get(&node) else {
-            return Ok(ReconcileOutcome::Unchanged);
+            return Ok(unchanged(state.epoch == v.data.epoch, None));
         };
         let DecodedStateEntry::L2Signer(reg) = head.lookup(&proofs, signer_state_key(acct))? else {
             return Err("missing finalized master owner".into());
@@ -366,7 +398,7 @@ impl WorkerNetwork {
             || *reg.auth_pk
                 != *MlDsa65PrivateKey::from_seed_bytes(*v.data.auth_sk_seed).raw_pk_bytes()
         {
-            return Ok(ReconcileOutcome::Unchanged);
+            return Ok(unchanged(state.epoch == v.data.epoch, None));
         }
         let scope = hash(
             "VaultScope",
@@ -392,16 +424,22 @@ impl WorkerNetwork {
                 &global,
             )?
         {
-            return Ok(ReconcileOutcome::DeferredForBeacon);
+            return Ok(ScopedLifecycleSummary {
+                outcome: ReconcileOutcome::DeferredForBeacon,
+                current_epoch_verified: false,
+                ready_check: None,
+            });
         }
         let mut changed = false;
+        let mut hold_rotation_for_k0 = false;
         let mut retired = BTreeMap::new();
         for &id in v.installed_master_ids()?.difference(&live) {
             let mpk = if id == k0 {
                 if !global.threshold_accounting.master.retired {
-                    // K0 has its own rotation path. Never treat directory absence as retirement.
+                    // K0 has its own rotation path. Never treat directory absence as retirement,
+                    // while still retiring all other retired masters (`id > k0`) in this pass.
                     if rotating {
-                        return Ok(ReconcileOutcome::Unchanged);
+                        hold_rotation_for_k0 = true;
                     }
                     continue;
                 }
@@ -424,13 +462,28 @@ impl WorkerNetwork {
         } else {
             ReconcileOutcome::Unchanged
         };
-        let Some(dir) = dir else { return Ok(outcome) };
+        let finish_at_head = |v: &IsolatedSignerVault<E>, outcome| {
+            let current_epoch_verified = !rotating && state.epoch == v.data.epoch;
+            let ready_check = (current_epoch_verified && head.still_fresh().is_ok())
+                .then(|| self.evaluate_scoped_ready(v, &head, &proofs, &state, &global, &reg));
+            ScopedLifecycleSummary {
+                outcome,
+                current_epoch_verified,
+                ready_check,
+            }
+        };
+        if hold_rotation_for_k0 {
+            return Ok(finish_at_head(v, outcome));
+        }
+        let Some(dir) = dir else {
+            return Ok(finish_at_head(v, outcome));
+        };
         if directory
             .entries
             .iter()
             .any(|e| e.activated_epoch != state.epoch)
         {
-            return Ok(outcome);
+            return Ok(finish_at_head(v, outcome));
         }
         let mut prepared = Vec::new();
         for id in &live {
@@ -449,7 +502,7 @@ impl WorkerNetwork {
             }
         }
         if rotating && prepared.len() != live.len() {
-            return Ok(outcome);
+            return Ok(finish_at_head(v, outcome));
         }
         let transport_only = if rotating && live.is_empty() {
             match transport_candidate(
@@ -463,14 +516,14 @@ impl WorkerNetwork {
                 Ok(input) => input,
                 Err(e) => {
                     eprintln!("[worker] transport candidate deferred: {e}");
-                    return Ok(outcome);
+                    return Ok(finish_at_head(v, outcome));
                 }
             }
         } else {
             None
         };
         if prepared.is_empty() && transport_only.is_none() {
-            return Ok(outcome);
+            return Ok(finish_at_head(v, outcome));
         }
 
         // Argon2 and slot validation may take longer than a freshness challenge.
@@ -502,7 +555,11 @@ impl WorkerNetwork {
                 &now,
             )?
         {
-            return Ok(ReconcileOutcome::DeferredForBeacon);
+            return Ok(ScopedLifecycleSummary {
+                outcome: ReconcileOutcome::DeferredForBeacon,
+                current_epoch_verified: false,
+                ready_check: None,
+            });
         }
         let mut usage = BTreeMap::new();
         for p in &prepared {
@@ -579,7 +636,13 @@ impl WorkerNetwork {
         if let Some(input) = transport_only {
             input.cleanup()?;
         }
-        Ok(ReconcileOutcome::Updated)
+        let ready_check = (v.data.epoch == state.epoch && fresh.still_fresh().is_ok())
+            .then(|| self.evaluate_scoped_ready(v, &fresh, &current, &state, &now, &reg));
+        Ok(ScopedLifecycleSummary {
+            outcome: ReconcileOutcome::Updated,
+            current_epoch_verified: v.data.epoch == state.epoch,
+            ready_check,
+        })
     }
 }
 
