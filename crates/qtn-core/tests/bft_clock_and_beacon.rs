@@ -3906,6 +3906,66 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         a.locked_bond_uqtn = 0;
         a.unbonding_uqtn += bond;
     }
+    let (_, outgoing_sk) = ml_dsa_65::KG::keygen_from_seed(&l2_seeds[&1]);
+    let claim = sign_passkey_tx(
+        outgoing,
+        "l2-p4-1",
+        1,
+        SystemPrimitivePayload::ClaimUnbonded,
+        Some(&outgoing_sk),
+        None,
+    );
+    let before_gas = chain.accounts[&outgoing].minted_gas;
+    chain.accounts.get_mut(&outgoing).unwrap().minted_gas = 100;
+    let err = chain
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![claim])
+        .unwrap_err();
+    assert!(err.contains("VETKD_HANDOVER_BOND_LOCKED"), "{err}");
+    // Pending authority also pins the registration after the signer exits
+    // the active roster and its ordinary key-change cooldown has elapsed.
+    let member = chain
+        .committee_epochs
+        .get_mut(&ThresholdKeySlot::VetKd)
+        .unwrap()
+        .members
+        .remove(&1)
+        .unwrap();
+    assert_eq!(outgoing, member);
+    let replacement =
+        &chain.l2_signers[&chain.committee_epochs[&ThresholdKeySlot::VetKd].members[&2]];
+    let rotate = sign_passkey_tx(
+        outgoing,
+        "l2-p4-1",
+        1,
+        SystemPrimitivePayload::RegisterL2Signer {
+            auth_pk: replacement.auth_pk,
+            kem_ek: replacement.kem_ek.clone(),
+            endpoint_hint: replacement.endpoint_hint.clone(),
+        },
+        Some(&outgoing_sk),
+        None,
+    );
+    {
+        let mut a = chain.accounts.get_mut(&outgoing).unwrap();
+        a.locked_bond_uqtn = bond;
+        a.unbonding_uqtn -= bond;
+    }
+    let err = chain
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![rotate])
+        .unwrap_err();
+    assert!(err.contains("L2_SIGNER_KEYS_LOCKED"), "{err}");
+    chain
+        .committee_epochs
+        .get_mut(&ThresholdKeySlot::VetKd)
+        .unwrap()
+        .members
+        .insert(1, member);
+    {
+        let mut a = chain.accounts.get_mut(&outgoing).unwrap();
+        a.minted_gas = before_gas;
+        a.locked_bond_uqtn = 0;
+        a.unbonding_uqtn += bond;
+    }
     let mut pending_exit = handover.clone();
     if let SystemOp::CompleteVetKdBatchHandover {
         readiness_signatures,
@@ -3950,6 +4010,20 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         .apply_system_op(invalid)
         .unwrap_err()
         .contains("QUORUM_INSUFFICIENT"));
+    let mut stale_readiness = handover.clone();
+    if let SystemOp::CompleteVetKdBatchHandover {
+        readiness_signatures,
+        ..
+    } = &mut stale_readiness
+    {
+        *readiness_signatures = sign_quorum(&dh, b"QTN-VETKD-BATCH-HANDOVER-SIG-V2");
+    }
+    assert!(chain
+        .capture_beacon_op_preflight(&stale_readiness)
+        .unwrap()
+        .verify(&stale_readiness)
+        .unwrap_err()
+        .contains("INVALID_VETKD_QUORUM_SIG"));
     let mut wrong_test = handover.clone();
     if let SystemOp::CompleteVetKdBatchHandover { test_keys, .. } = &mut wrong_test {
         test_keys.values_mut().next().unwrap().identity.push('0');

@@ -4868,6 +4868,16 @@ impl QuantumTrustChain {
         })
     }
 
+    fn master_requires_authority(master: &VetKdMasterRecord, account: AccountId) -> bool {
+        !matches!(
+            master.status,
+            crate::pq_vetkd::lifecycle::MasterLifecycleStatus::Retired { .. }
+        ) && master
+            .authority
+            .as_ref()
+            .is_some_and(|a| a.members.values().any(|(owner, _)| *owner == account))
+    }
+
     fn handover_checks(&self) -> Result<HandoverChecks, String> {
         use crate::pq_vetkd::lifecycle::MasterLifecycleStatus;
         let mut live = self
@@ -11810,12 +11820,14 @@ impl QuantumTrustChain {
                     }
                     // A live authority must stay slashable until its successor is installed.
                     // This includes the last block before committee activation.
-                    if acct.locked_bond_uqtn < MIN_L2_SIGNER_BOND_UQTN
-                        && staged_masters.values().any(|m| {
-                            !matches!(m.status, crate::pq_vetkd::lifecycle::MasterLifecycleStatus::Retired { .. })
-                                && m.authority.as_ref().is_some_and(|a|
-                                    a.members.values().any(|(account, _)| *account == tx.sender))
-                        })
+                    let active_epoch = staged_committee_epochs
+                        .get(&ThresholdKeySlot::VetKd)
+                        .map(|st| st.epoch);
+                    if staged_masters.values().any(|m| {
+                        Self::master_requires_authority(m, tx.sender)
+                            && (Some(m.activated_epoch) != active_epoch
+                                || acct.locked_bond_uqtn < MIN_L2_SIGNER_BOND_UQTN)
+                    })
                     {
                         return Err("VETKD_HANDOVER_BOND_LOCKED".into());
                     }
@@ -12120,9 +12132,10 @@ impl QuantumTrustChain {
                         };
                         let cooldown_locked = new_height < existing.key_lock_until_height
                             || (acct.unbonding_uqtn > 0 && unbond_still_locked);
-                        if keys_changed && (serving_or_disputed || cooldown_locked) {
+                        if keys_changed && (serving_or_disputed || cooldown_locked
+                            || staged_masters.values().any(|m| Self::master_requires_authority(m, tx.sender))) {
                             return Err(
-                                "L2_SIGNER_KEYS_LOCKED: auth_pk / kem_ek cannot change while serving, in an active dispute, or during the post-exit cooldown"
+                                "L2_SIGNER_KEYS_LOCKED: auth_pk / kem_ek cannot change while serving, pending handover, in an active dispute, or during the post-exit cooldown"
                                     .into(),
                             );
                         }
