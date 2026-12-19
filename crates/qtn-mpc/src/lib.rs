@@ -816,7 +816,7 @@ mod tests {
         use qtn_core::fast_plane::FastConsensusPlane;
         use qtn_core::mtc_plants::CertRegistryLedger;
         use qtn_core::p2p_node::NetworkedP2pCluster;
-        use qtn_core::pq_vetkd::run_pq_vetkd_dkg;
+        use qtn_core::pq_vetkd::run_pq_vetkd_dkg_with_ids;
         use qtn_core::shamir::compute_pairwise_seed_commitment;
         use qtn_core::x509::DistinguishedName;
         use rand::RngExt;
@@ -833,7 +833,8 @@ mod tests {
         dkg.transcript.s1_poseidon_commitments = dkg.share_commitments.clone();
 
         let prf_vet = qtn_core::shamir::setup_pairwise_prf_network_for_ids(&ids_5, &mut rng);
-        let (vet_mpk, _) = run_pq_vetkd_dkg(3, 5, &prf_vet, &mut rng);
+        let (vet_mpk, _) =
+            run_pq_vetkd_dkg_with_ids(1, 3, &ids_5, 1, &prf_vet, &mut rng).unwrap();
         let dummy_cluster = Arc::new(NetworkedP2pCluster::new(
             BTreeMap::new(),
             BTreeMap::new(),

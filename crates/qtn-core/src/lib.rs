@@ -65,7 +65,7 @@ mod tests {
     use crate::pq_vetkd::{
         aggregate_encrypted_vetkd_shares, client_decrypt_with_vetkd_share,
         derive_quorum_encrypted_vetkd_shares, generate_transport_keypair, pq_vetkd_encrypt,
-        run_pq_vetkd_dkg, run_pq_vetkd_dkg_with_ids, VETKD_SHARE_U_PACKED_BYTES,
+        run_pq_vetkd_dkg_with_ids, VETKD_SHARE_U_PACKED_BYTES,
         VETKD_SHARE_V_PACKED_BYTES,
     };
     use crate::ring::{PK_BYTES, SIG_BYTES};
@@ -1682,7 +1682,9 @@ mod tests {
     fn test_pq_vetkd_zk_rejects_cross_scope_replay_transplanted_proofs_and_tampering() {
         let mut rng = ChaCha20Rng::seed_from_u64(888_999_2026);
         let prf_books = setup_pairwise_prf_network(13, &mut rng);
-        let (mpk, rep_shares) = run_pq_vetkd_dkg(9, 13, &prf_books, &mut rng);
+        let ids_13: Vec<NodeId> = (1..=13).collect();
+        let (mpk, rep_shares) =
+            run_pq_vetkd_dkg_with_ids(1, 9, &ids_13, 4, &prf_books, &mut rng).unwrap();
         assert_eq!(mpk.dealer_count, 5);
 
         let secret_vault_key = b"dMsg-PQ-Recovery-Seed-2026-SGT!!";
@@ -4931,7 +4933,8 @@ mod tests {
 
         // 4. AggregatedEncryptedVetKdShare 52-bit packing (1,664 B * 11 = 18,304 B) + non-canonical fallback
         let prf = setup_pairwise_prf_network(4, &mut rng);
-        let (mpk, shares_map) = run_pq_vetkd_dkg(3, 4, &prf, &mut rng);
+        let (mpk, shares_map) =
+            run_pq_vetkd_dkg_with_ids(1, 3, &[1, 2, 3, 4], 2, &prf, &mut rng).unwrap();
         let ct = pq_vetkd_encrypt(&mpk, "sys:vetkd::test", "id-1", b"secret-msg", &mut rng);
         let (tpk, tsk) = generate_transport_keypair(&mut rng);
         let q_set = vec![1u32, 2, 3];
@@ -8242,7 +8245,7 @@ mod tests {
         };
         use crate::pq_vetkd::{
             aggregate_encrypted_vetkd_shares, client_decrypt_with_vetkd_share,
-            generate_transport_keypair, pq_vetkd_encrypt, run_pq_vetkd_dkg,
+            generate_transport_keypair, pq_vetkd_encrypt, run_pq_vetkd_dkg_with_ids,
         };
         use crate::ring::{compute_c_tilde, compute_mu, mod_q, sample_in_ball, Poly, L};
         use crate::shamir::{inv_mod_q, lagrange_coefficients, setup_pairwise_prf_network};
@@ -8298,7 +8301,8 @@ mod tests {
 
         // Boot epoch 1 (2-of-4) PQ-vetKD DKG and encrypt a secret BEFORE resharing!
         let prf1 = setup_pairwise_prf_network(4, &mut rng);
-        let (mpk1, reps1) = run_pq_vetkd_dkg(2, 4, &prf1, &mut rng);
+        let (mpk1, reps1) =
+            run_pq_vetkd_dkg_with_ids(1, 2, &[1, 2, 3, 4], 4, &prf1, &mut rng).unwrap();
         let secret_msg = b"QNT-M2-VetKD-Post-Reshare-Continuity-Secret!";
         let scope = "qtn-m2-test-scope";
         let identity = "alice:vault";

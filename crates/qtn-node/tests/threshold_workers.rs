@@ -17,7 +17,7 @@ use qtn_core::{
     p2p_node::sign_threshold_vote,
     pq_vetkd::{
         client_decrypt_with_vetkd_share, generate_transport_keypair, pq_vetkd_encrypt,
-        run_pq_vetkd_dkg,
+        run_pq_vetkd_dkg_with_ids,
     },
     ring::os_seeded_rng,
     shamir::setup_pairwise_prf_network,
@@ -125,7 +125,9 @@ fn fixture(
         val.insert(k.public_key(), k);
     }
     let books = setup_pairwise_prf_network(13, &mut rng);
-    let (master, replicas) = run_pq_vetkd_dkg(9, 13, &books, &mut rng);
+    let ids_13: Vec<u32> = (1..=13).collect();
+    let (master, replicas) =
+        run_pq_vetkd_dkg_with_ids(1, 9, &ids_13, 4, &books, &mut rng).unwrap();
     let master_id = Id::new(master.master_key_id().unwrap());
     chain.vetkd_mpk = master.clone();
     chain.ica_ski = qtn_core::x509::compute_ski_20(&chain.ica_transcript.pk_bytes);

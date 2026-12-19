@@ -8365,7 +8365,8 @@ mod tests {
     fn offline_ibe_10k_reuse_latency_and_cca2_tamper_rejection() {
         let mut rng = ChaCha20Rng::seed_from_u64(0x2026_03A1);
         let prf = setup_pairwise_prf_network(5, &mut rng);
-        let (mpk, reps) = run_pq_vetkd_dkg(3, 5, &prf, &mut rng);
+        let (mpk, reps) =
+            run_pq_vetkd_dkg_with_ids(1, 3, &[1, 2, 3, 4, 5], 2, &prf, &mut rng).unwrap();
 
         let scope = "self:alice_account";
         let identity = "inbox/2026";

@@ -398,7 +398,7 @@ mod tests {
         chain_kernel::{derive_account_id, CosePasskeyAlg, PasskeyCredential, QuantumTrustChain},
         committee::{CommitteeEpochState, L2SignerRegistration},
         p2p_node::sign_threshold_vote,
-        pq_vetkd::run_pq_vetkd_dkg,
+        pq_vetkd::run_pq_vetkd_dkg_with_ids,
         shamir::setup_pairwise_prf_network,
         system_ops::SystemOp,
         threshold::Accounting,
@@ -440,7 +440,9 @@ mod tests {
         let t = QtnGenesisTemplate::deterministic(id, 31, 1_770_000_000_000, BTreeMap::new());
         let mut chain = t.instantiate_chain(&t.genesis_snapshot).unwrap();
         let prf = setup_pairwise_prf_network(13, &mut rng);
-        let (vetkd_mpk, vetkd_replicas) = run_pq_vetkd_dkg(9, 13, &prf, &mut rng);
+        let ids_13: Vec<u32> = (1..=13).collect();
+        let (vetkd_mpk, vetkd_replicas) =
+            run_pq_vetkd_dkg_with_ids(1, 9, &ids_13, 4, &prf, &mut rng).unwrap();
         chain.vetkd_mpk = vetkd_mpk;
         let (root_tr, root_reps) =
             qtn_core::dkg::run_distributed_keygen("qtn-root-genesis", 11, 16, &mut rng);

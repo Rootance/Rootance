@@ -30,7 +30,7 @@ use qtn_core::p2p_node::NetworkedP2pCluster;
 use qtn_core::pq_vetkd::{
     aggregate_encrypted_vetkd_shares, client_recover_and_verify_identity_key,
     derive_public_transport_keypair, derive_quorum_encrypted_vetkd_shares, pq_vetkd_encrypt,
-    run_pq_vetkd_dkg, vetkd_ibe_decrypt, VetKdDerivedIdentityKeyV3, VetKdIdentityScope,
+    run_pq_vetkd_dkg_with_ids, vetkd_ibe_decrypt, VetKdDerivedIdentityKeyV3, VetKdIdentityScope,
     DEFAULT_PUBLIC_TIMELOCK_IDENTITY, DEFAULT_STRONG_BEACON_IDENTITY,
     VETKD_PACKED_SK_22BIT_BYTES,
 };
@@ -49,7 +49,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 fn build_headless_test_chain(seed: u64) -> (Box<QuantumTrustChain>, ChaCha20Rng) {
-    let (chain, rng, _) = headless_chain_with_shares(seed);
+    let (chain, rng, _) = headless_chain_with_slots(seed, 1);
     (chain, rng)
 }
 
@@ -60,11 +60,23 @@ fn headless_chain_with_shares(
     ChaCha20Rng,
     BTreeMap<u32, qtn_core::pq_vetkd::ReplicaVetKdShare>,
 ) {
+    headless_chain_with_slots(seed, 8)
+}
+
+fn headless_chain_with_slots(
+    seed: u64,
+    pool_slots: usize,
+) -> (
+    Box<QuantumTrustChain>,
+    ChaCha20Rng,
+    BTreeMap<u32, qtn_core::pq_vetkd::ReplicaVetKdShare>,
+) {
     let mut rng = ChaCha20Rng::seed_from_u64(seed);
     let fast = FastConsensusPlane::bootstrap(2, 3, &mut rng);
     let (ica_tr, _) = run_distributed_keygen("qtn-test-ica", 2, 3, &mut rng);
     let prf = setup_pairwise_prf_network(4, &mut rng);
-    let (vetkd_mpk, shares) = run_pq_vetkd_dkg(2, 4, &prf, &mut rng);
+    let (vetkd_mpk, shares) =
+        run_pq_vetkd_dkg_with_ids(1, 2, &[1, 2, 3, 4], pool_slots, &prf, &mut rng).unwrap();
     let empty_cluster = Arc::new(NetworkedP2pCluster::new(
         BTreeMap::new(),
         BTreeMap::new(),
@@ -468,7 +480,8 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
     );
     {
         let prf3 = setup_pairwise_prf_network(3, &mut rng);
-        let (mpk3, reps3) = run_pq_vetkd_dkg(2, 3, &prf3, &mut rng);
+        let (mpk3, reps3) =
+            run_pq_vetkd_dkg_with_ids(1, 2, &[1, 2, 3], 4, &prf3, &mut rng).unwrap();
         let sub_ct = pq_vetkd_encrypt(
             &mpk3,
             &r1_scope,

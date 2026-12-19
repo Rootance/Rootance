@@ -2629,7 +2629,7 @@ mod tests {
         aggregate_encrypted_vetkd_shares, client_recover_and_verify_identity_key,
         generate_transport_keypair, pq_vetkd_encrypt,
         replica_derive_encrypted_vetkd_share_with_delta,
-        replica_prove_standalone_vetkd_share_with_delta, run_pq_vetkd_dkg,
+        replica_prove_standalone_vetkd_share_with_delta, run_pq_vetkd_dkg_with_ids,
         verify_replica_vetkd_share_proof_with_delta, vetkd_ibe_decrypt, VetKdIdentityScope,
         VetKdRatchetSession,
     };
@@ -2846,7 +2846,8 @@ mod tests {
         // 1. Test `t = 3, n = 5` (`f = 1` honest majority, full oblivious active-secure MPC):
         let mut rng = ChaCha20Rng::seed_from_u64(0x2026_1215_0001);
         let prf = setup_pairwise_prf_network(5, &mut rng);
-        let (mpk, reps) = run_pq_vetkd_dkg(3, 5, &prf, &mut rng);
+        let (mpk, reps) =
+            run_pq_vetkd_dkg_with_ids(1, 3, &[1, 2, 3, 4, 5], 4, &prf, &mut rng).unwrap();
         let scope = "chain:qtn-devnet-v1|self:alice";
         let identity = "oblivious-v5";
 
@@ -2985,7 +2986,8 @@ mod tests {
 
         // 2. Test `t = 2, n = 3` (`f = 0` compatibility for legacy small test fixtures):
         let prf2 = setup_pairwise_prf_network(3, &mut rng);
-        let (mpk2, reps2) = run_pq_vetkd_dkg(2, 3, &prf2, &mut rng);
+        let (mpk2, reps2) =
+            run_pq_vetkd_dkg_with_ids(1, 2, &[1, 2, 3], 2, &prf2, &mut rng).unwrap();
         let (dz2, _) =
             run_quorum_oblivious_sample_g(&reps2, &[1, 2], 7, 0, scope, identity, &mut rng)
                 .expect("t=2 oblivious SampleG must succeed");

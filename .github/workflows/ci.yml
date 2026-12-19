@@ -45,7 +45,7 @@ jobs:
             macos_pr_filter: "test(/(simd_cbd4|mtc_plants::|account_id::|offline_ibe|beacon_pke::|p2p_cose_rpc_auth)/) | binary(qtn-cli)"
           - name: mpc-zk
             packages: -p qtn-mpc -p qtn-zk
-            macos_pr_filter: "not test(/(dealerless_aead_mp12_dkg|cached_epoch_factor_refills|profile_p2_traits_hit_rate|aead_9_node_offline_presig|on_chain_slashing_executes|sign_and_share_hides_the_constant|bind_proofs_require_the_frozen_coin)/)"
+            macos_pr_filter: "not test(/(dealerless_aead_mp12_dkg|cached_epoch_factor_refills|pinned_plan_three_of_five|profile_p2_traits_hit_rate|aead_9_node_offline_presig|on_chain_slashing_executes|sign_and_share_hides_the_constant|bind_proofs_require_the_frozen_coin)/)"
           - name: node
             packages: -p qtn-node --features simulation
             macos_pr_filter: "test(/(signer_vault::|storage_engine::|mtc_tiled_store::|mpc_self_test|mldsa_scheme::|pq_transport::|local_tbs::)/)"

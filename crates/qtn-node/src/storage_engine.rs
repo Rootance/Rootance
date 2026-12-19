@@ -4239,7 +4239,7 @@ mod tests {
             CertRegistryLedger, CtCertRecord, TbsCertLogEntryParams, DER_ALG_ID_ML_DSA_65,
         },
         p2p_node::{spawn_replica_tcp_daemon, NetworkedP2pCluster},
-        pq_vetkd::run_pq_vetkd_dkg,
+        pq_vetkd::run_pq_vetkd_dkg_with_ids,
         shamir::setup_pairwise_prf_network,
         system_ops::SystemOp,
     };
@@ -4250,7 +4250,8 @@ mod tests {
         let mut rng = ChaCha20Rng::seed_from_u64(seed);
         let (tr, reps) = run_distributed_keygen("qmdb-test-ica", 2, 3, &mut rng);
         let prf = setup_pairwise_prf_network(3, &mut rng);
-        let (vetkd_mpk, vetkd_reps) = run_pq_vetkd_dkg(2, 3, &prf, &mut rng);
+        let (vetkd_mpk, vetkd_reps) =
+            run_pq_vetkd_dkg_with_ids(1, 2, &[1, 2, 3], 2, &prf, &mut rng).unwrap();
         let (coord_pk, coord_sk) = ml_dsa_65::KG::keygen_from_seed(&[0x5A; 32]);
         let coord_pk_bytes = coord_pk.into_bytes();
         let mut addrs = BTreeMap::new();

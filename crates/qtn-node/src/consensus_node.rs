@@ -79,7 +79,7 @@ use qtn_core::{
     dkg::{run_distributed_keygen, PqKeyTranscript},
     fast_plane::FastConsensusPlane,
     p2p_node::NetworkedP2pCluster,
-    pq_vetkd::{run_pq_vetkd_dkg, PqVetKdMasterPublicKey},
+    pq_vetkd::{run_pq_vetkd_dkg_with_ids, PqVetKdMasterPublicKey},
     ring::{os_seeded_rng, PK_BYTES},
     shamir::setup_pairwise_prf_network,
     system_ops::SystemOp,
@@ -343,7 +343,8 @@ impl QtnGenesisTemplate {
         let (ica_transcript, _) = run_distributed_keygen("qtn-simplex-ica", 2, 3, &mut rng);
         let ica_transcript = Arc::new(ica_transcript);
         let prf = setup_pairwise_prf_network(3, &mut rng);
-        let (vetkd_mpk, _) = run_pq_vetkd_dkg(2, 3, &prf, &mut rng);
+        let (vetkd_mpk, _) = run_pq_vetkd_dkg_with_ids(1, 2, &[1, 2, 3], 1, &prf, &mut rng)
+            .expect("valid deterministic genesis PQ-vetKD DKG parameters");
         let vetkd_mpk = Arc::new(vetkd_mpk);
         let chain_id = chain_id.into();
         let chain = Self::build_empty_chain(
