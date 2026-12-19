@@ -134,6 +134,8 @@ qtn-signer --driver --validator-rpc "$RPC" --worker-specs root.json --slot root 
 
 One supervisor needs local access to all member processes and their passphrase files for beacon dealing. Separate single-member supervisors cannot assemble a batch across hosts. Every member signs an acceptance receipt. Signing and reveal then require a quorum. Unix driver directories use mode 0700 and new command files use 0600.
 
+The driver tracks reconciliation by worker process and retries lagging members with backoff. Dealing and refill require the full active roster. Only bonded members count toward the batch signing threshold. Even after the freeze, a replacement batch must cover the next unsettled round. The outgoing committee retains its slashable bond, including stake in cooldown, until handover or retirement.
+
 **Operating registered keys**
 
 1. Prepare shares and obtain committee signatures in a separate ceremony. Atomically place each signed public canonical CBOR operation in `vetkd.driver/lifecycle/*.cbor`. Every ten seconds the driver relays outstanding registrations, status changes and complete handovers. Remove the instructions after confirming finality.

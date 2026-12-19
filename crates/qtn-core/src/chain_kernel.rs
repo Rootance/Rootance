@@ -4447,16 +4447,6 @@ impl QuantumTrustChain {
         Ok(())
     }
 
-    pub fn current_beacon_committee_covers(&self, round: u64) -> bool {
-        self.active_beacon_batch_id.is_some_and(|id| {
-            matches!(self.beacon_entries.get(&beacon_batch_state_key(id)),
-                Some(BeaconNamespaceEntry::EphemeralBatch { batch })
-                if batch.manifest.contains_round(round)
-                    && self.committee_epochs.get(&ThresholdKeySlot::VetKd)
-                        .is_none_or(|st| st.epoch == batch.manifest.epoch))
-        })
-    }
-
     /// Registers a committee-signed ephemeral RLWE-PKE `StrongBeacon` batch (`Phase 4A`).
     pub(crate) fn register_beacon_pk_batch(
         &mut self,
@@ -4481,9 +4471,7 @@ impl QuantumTrustChain {
             return Err("STALE_BEACON_PK_BATCH".into());
         }
         self.ensure_no_legacy_beacon_pending()?;
-        if batch.manifest.start_round > next_round
-            && self.current_beacon_committee_covers(next_round)
-        {
+        if batch.manifest.start_round > next_round {
             return Err("BEACON_BATCH_SWITCH_TOO_EARLY".into());
         }
         // Prevent mid-round transition (legacy MP12 -> ephemeral or old batch -> new batch) while
@@ -4899,10 +4887,10 @@ impl QuantumTrustChain {
                 r.active
                     && <Sha3_256 as sha3::Digest>::digest(r.auth_pk.as_slice()).as_slice()
                         == hash.as_slice()
-                    && self
-                        .accounts
-                        .get(acct)
-                        .is_some_and(|a| a.locked_bond_uqtn >= MIN_L2_SIGNER_BOND_UQTN)
+                    && self.accounts.get(acct).is_some_and(|a| {
+                        a.locked_bond_uqtn.saturating_add(a.unbonding_uqtn)
+                            >= MIN_L2_SIGNER_BOND_UQTN
+                    })
             }) {
                 outgoing.insert(id, *reg.auth_pk);
             }
@@ -5090,18 +5078,21 @@ impl QuantumTrustChain {
                                 || matches!(rec.status, MasterLifecycleStatus::Retired { .. })
                         })
             }
-            SystemOp::CompleteVetKdBatchHandover { target_epoch, .. } => {
-                let mut has_live = false;
-                for rec in self.vetkd_masters.values() {
-                    if matches!(rec.status, MasterLifecycleStatus::Retired { .. }) {
-                        continue;
-                    }
-                    has_live = true;
-                    if *target_epoch <= rec.activated_epoch {
-                        return true;
-                    }
-                }
-                !has_live
+            SystemOp::CompleteVetKdBatchHandover {
+                target_epoch,
+                master_anchors,
+                ..
+            } => {
+                let live = self
+                    .vetkd_masters
+                    .values()
+                    .filter(|m| !matches!(m.status, MasterLifecycleStatus::Retired { .. }));
+                master_anchors.is_empty()
+                    || !live
+                        .clone()
+                        .map(|m| &m.master_key_id)
+                        .eq(master_anchors.keys())
+                    || live.into_iter().any(|m| *target_epoch <= m.activated_epoch)
             }
             SystemOp::ReplenishVetKdMasterPool {
                 target_master_key_id,
@@ -5153,9 +5144,6 @@ impl QuantumTrustChain {
                     latest_strong_beacon_round: self.latest_strong_beacon_round,
                     duplicate,
                     vetkd_committee,
-                    covers_next: self.current_beacon_committee_covers(
-                        self.latest_strong_beacon_round.saturating_add(1),
-                    ),
                     roster: self
                         .committee_epochs
                         .get(&ThresholdKeySlot::VetKd)
@@ -11806,6 +11794,17 @@ impl QuantumTrustChain {
                     if acct.unbonding_uqtn == 0 {
                         return Err("no unbonding balance to claim".into());
                     }
+                    // A live authority must stay slashable until its successor is installed.
+                    // This includes the last block before committee activation.
+                    if acct.locked_bond_uqtn < MIN_L2_SIGNER_BOND_UQTN
+                        && staged_masters.values().any(|m| {
+                            !matches!(m.status, crate::pq_vetkd::lifecycle::MasterLifecycleStatus::Retired { .. })
+                                && m.authority.as_ref().is_some_and(|a|
+                                    a.members.values().any(|(account, _)| *account == tx.sender))
+                        })
+                    {
+                        return Err("VETKD_HANDOVER_BOND_LOCKED".into());
+                    }
                     // `B05`: Keep unbonding stake locked while the account has an unsettled
                     // `StrongBeacon` seed commitment in `NS_BEACON_BUF` so garbage commitments
                     // cannot evade 1% slashing by withdrawing stake before settlement.
@@ -14402,11 +14401,11 @@ impl QuantumTrustChain {
                             .filter(|e| e.registered_hold.is_some() && *e.context.key_id == key
                                 && new_height <= e.context.expires_at_height)
                         {
-                            e.registered_hold.unwrap().release(&mut released, master.status, e.remaining()?, e.next_attempt == 0)?;
+                            e.registered_hold.unwrap().probe_release(&mut released, master.status, e.remaining()?, hold)?;
                         }
                         for &(k, prior) in keyed_orders.values() {
                             if k == key {
-                                prior.release(&mut released, master.status, crate::pq_vetkd::lifecycle::ATTEMPTS, true)?;
+                                prior.probe_release(&mut released, master.status, crate::pq_vetkd::lifecycle::ATTEMPTS, hold)?;
                             }
                         }
                         if hold.hold(&mut released).is_ok() {
@@ -14418,7 +14417,14 @@ impl QuantumTrustChain {
                 keyed_orders.insert(call.call_id(), (key, hold));
                 tx_dirty.vetkd_masters.insert(key);
             } else if simplex && syscall_kind == Some(true) {
-                accounting.hold_vetkd(new_height, false)?;
+                if let Err(err) = accounting.hold_vetkd(new_height, false) {
+                    if is_filtering && err == "NO_UNRESERVED_CAPACITY"
+                        && accounting.legacy_capacity_busy(new_height, &self.pending_syscalls, stage1_new_vetkd_count)?
+                    {
+                        return Err("VETKD_MASTER_CAPACITY_BUSY".into());
+                    }
+                    return Err(err);
+                }
             }
             Ok((tx_dirty, payer, gas_cost))
             })();
@@ -17454,7 +17460,6 @@ enum BeaconOpPreflightKind {
         latest_strong_beacon_round: u64,
         duplicate: bool,
         roster: Vec<NodeId>,
-        covers_next: bool,
         vetkd_committee: Option<(u64, usize)>,
         auth_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
     },
@@ -17518,7 +17523,6 @@ impl BeaconOpPreflight {
                     latest_strong_beacon_round,
                     duplicate,
                     vetkd_committee,
-                    covers_next,
                     roster,
                     auth_pks,
                 },
@@ -17562,7 +17566,7 @@ impl BeaconOpPreflight {
                 }
                 crate::beacon_pke::verify_beacon_batch_record(&self.chain_id, batch, auth_pks)?;
                 // Only fully verified future batches can be deferred in the op pool.
-                if *covers_next && batch.manifest.start_round > next_round {
+                if batch.manifest.start_round > next_round {
                     return Err("BEACON_BATCH_SWITCH_TOO_EARLY".into());
                 }
                 Ok(())

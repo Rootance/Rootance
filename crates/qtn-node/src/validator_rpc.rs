@@ -45,7 +45,7 @@ pub const MAX_TX_HTTP_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_TX_CBOR_BYTES: usize = 1024 * 1024;
 /// `POST /rpc/beacon/op` body cap: a 128-round `RegisterBeaconPkBatch` with its round keys and
 /// up to 31 committee signatures is `< 700 KB`.
-pub const MAX_BEACON_OP_HTTP_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_BEACON_OP_HTTP_BYTES: usize = crate::consensus_node::MAX_PROPOSAL_BEACON_OP_BYTES;
 
 fn body_limit(method: &str, path: &str, default: usize) -> usize {
     match (method, path, default) {
@@ -4258,7 +4258,13 @@ mod tests {
 
 #[test]
 fn status_body_limit_cannot_be_raised_by_route() {
-    for route in ["/rpc/tx", "/chain/threshold", "/rpc/threshold/order"] {
+    for route in [
+        "/rpc/tx",
+        "/chain/threshold",
+        "/rpc/threshold/order",
+        "/rpc/beacon/op",
+        "/chain/beacon/op",
+    ] {
         assert_eq!(body_limit("POST", route, 0), 0);
         assert_eq!(
             body_limit("POST", route, MAX_RPC_BODY_BYTES),

@@ -2569,6 +2569,9 @@ pub fn verify_beacon_batch_record(
     member_auth_pks: &BTreeMap<NodeId, [u8; crate::ring::PK_BYTES]>,
 ) -> Result<(), String> {
     record.manifest.round_count()?;
+    if !record.manifest.has_complete_images() {
+        return Err("BEACON_BATCH_INCOMPLETE_MEMBER_IMAGES".into());
+    }
     if record.committee_signatures.len() < record.manifest.threshold as usize {
         return Err("BEACON_BATCH_INSUFFICIENT_SIGNATURES".into());
     }
@@ -3624,7 +3627,12 @@ mod tests {
                 .collect(),
             round_pks: pks.iter().map(|pk| pk.pk_packed.clone()).collect(),
         };
-        verify_beacon_batch_record(chain_id, &record, &auth_pks).unwrap();
+        // An incomplete dealer transcript cannot be registered. Exercise the
+        // lower-level round and attribution APIs independently below.
+        assert_eq!(
+            verify_beacon_batch_record(chain_id, &record, &auth_pks).unwrap_err(),
+            "BEACON_BATCH_INCOMPLETE_MEMBER_IMAGES"
+        );
         let (pk12, proof12) = record.round_pk_with_proof(12).unwrap();
         assert_eq!(pk12, pks[2]);
         assert_eq!(proof12, proofs[2]);
@@ -3636,7 +3644,7 @@ mod tests {
             "BEACON_BATCH_ROUND_PKS_ROOT_MISMATCH"
         );
         record.round_pks.pop();
-        assert!(verify_beacon_batch_record(chain_id, &record, &auth_pks)
+        assert!(verify_beacon_batch_round_pks(&record)
             .unwrap_err()
             .starts_with("BEACON_BATCH_ROUND_PKS_INCOMPLETE"));
 

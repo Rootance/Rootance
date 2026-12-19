@@ -3884,6 +3884,53 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         .into(),
         readiness_signatures: sign_quorum(&dh, b"QTN-VETKD-BATCH-HANDOVER-SIG-V1"),
     };
+    assert!(!chain.is_beacon_pool_op_stale(&handover));
+    let mut stale = handover.clone();
+    if let SystemOp::CompleteVetKdBatchHandover { master_anchors, .. } = &mut stale {
+        master_anchors.remove(&ByteArray::new(k3_id));
+    }
+    assert!(chain.is_beacon_pool_op_stale(&stale));
+    // A still slashable outgoing signer can authorize the handover. Only the
+    // bonded signers count for readiness on the incoming side.
+    let outgoing = chain.vetkd_masters[&k1_id]
+        .authority
+        .as_ref()
+        .unwrap()
+        .members[&1]
+        .0;
+    let bond = chain.accounts[&outgoing].locked_bond_uqtn;
+    {
+        let mut a = chain.accounts.get_mut(&outgoing).unwrap();
+        a.locked_bond_uqtn = 0;
+        a.unbonding_uqtn += bond;
+    }
+    let mut pending_exit = handover.clone();
+    if let SystemOp::CompleteVetKdBatchHandover {
+        readiness_signatures,
+        ..
+    } = &mut pending_exit
+    {
+        readiness_signatures.remove(&1);
+        let (_, sk) = ml_dsa_65::KG::keygen_from_seed(&l2_seeds[&3]);
+        readiness_signatures.insert(
+            3,
+            ByteBuf::from(
+                sk.try_sign(&dh, b"QTN-VETKD-BATCH-HANDOVER-SIG-V1")
+                    .unwrap()
+                    .to_vec(),
+            ),
+        );
+    }
+    chain
+        .capture_beacon_op_preflight(&pending_exit)
+        .unwrap()
+        .verify(&pending_exit)
+        .unwrap();
+    {
+        let mut a = chain.accounts.get_mut(&outgoing).unwrap();
+        a.locked_bond_uqtn = bond;
+        a.unbonding_uqtn -= bond;
+    }
     let mut invalid = handover.clone();
     if let SystemOp::CompleteVetKdBatchHandover {
         outgoing_signatures,
@@ -5238,6 +5285,21 @@ fn ephemeral_batch_switch_prunes_superseded_batch_and_supports_rollback() {
         *sig = sign_beacon_batch_manifest(&chain_id, &premature.manifest, &l2_seeds[nid]).unwrap();
     }
     let op = SystemOp::RegisterBeaconPkBatch { batch: premature };
+    // The first batch and a batch replacing an old epoch have identical coverage requirements.
+    chain.active_beacon_batch_id = None;
+    assert_eq!(
+        chain
+            .capture_beacon_op_preflight(&op)
+            .unwrap()
+            .verify(&op)
+            .unwrap_err(),
+        "BEACON_BATCH_SWITCH_TOO_EARLY"
+    );
+    assert_eq!(
+        chain.apply_system_op(op.clone()).unwrap_err(),
+        "BEACON_BATCH_SWITCH_TOO_EARLY"
+    );
+    chain.active_beacon_batch_id = Some(1);
     assert_eq!(
         chain
             .capture_beacon_op_preflight(&op)

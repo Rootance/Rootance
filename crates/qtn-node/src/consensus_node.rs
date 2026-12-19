@@ -131,7 +131,7 @@ pub const MAX_PROPOSAL_BEACON_OP_BYTES: usize = 1024 * 1024;
 pub const BEACON_OP_POOL_TTL_BLOCKS: u64 = 1_800;
 
 /// Inclusion order of pool ops (`None` = not a pool op).
-fn beacon_op_rank(op: &SystemOp) -> Option<u8> {
+pub(crate) fn beacon_op_rank(op: &SystemOp) -> Option<u8> {
     match op {
         SystemOp::SettleEphemeralBeaconRound { .. } => Some(0),
         SystemOp::RegisterBeaconPkBatch { .. } => Some(1),
@@ -2057,9 +2057,7 @@ impl QtnConsensusState {
                     *round == next_round && frozen
                 }
                 SystemOp::RegisterBeaconPkBatch { batch } => {
-                    !has_buffered
-                        && (batch.manifest.start_round <= next_round
-                            || !c.current_beacon_committee_covers(next_round))
+                    !has_buffered && batch.manifest.start_round <= next_round
                 }
                 SystemOp::RegisterVetKdMaster { .. }
                 | SystemOp::TransitionVetKdMasterStatus { .. }
@@ -2420,6 +2418,9 @@ impl QtnConsensusState {
             "vetkd_budget": budget,
             "vetkd_capacity": self.canonical_chain.threshold_accounting.vetkd_epoch_pool_capacity(vetkd_epoch),
             "vetkd_threshold": vetkd_threshold,
+            "vetkd_members": self.canonical_chain.committee_epochs
+                .get(&qtn_core::committee::ThresholdKeySlot::VetKd)
+                .map(|st| st.members.keys().copied().collect::<Vec<_>>()),
             "vetkd_epoch_remaining_slots": remaining_slots,
             "vetkd_masters": vetkd_masters,
             "pending_orders": orders,
@@ -3052,9 +3053,7 @@ impl QtnConsensusState {
             let eligible = match op.as_ref() {
                 SystemOp::SettleEphemeralBeaconRound { round, .. } => *round == next_round,
                 SystemOp::RegisterBeaconPkBatch { batch } => {
-                    !selected_register
-                        && (batch.manifest.start_round <= boundary
-                            || !chain.current_beacon_committee_covers(boundary))
+                    !selected_register && batch.manifest.start_round <= boundary
                 }
                 _ => true,
             };
@@ -3114,7 +3113,7 @@ impl QtnConsensusState {
             if st
                 .beacon_op_pool
                 .iter()
-                .any(|(_, o)| beacon_op_key(o).is_ok_and(|k| k == key))
+                .any(|(_, o)| !beacon_op_stale(c, o) && beacon_op_key(o).is_ok_and(|k| k == key))
             {
                 return Ok(false);
             }
@@ -3179,7 +3178,7 @@ impl QtnConsensusState {
             if st
                 .beacon_op_pool
                 .iter()
-                .any(|(_, o)| beacon_op_key(o).is_ok_and(|k| k == key))
+                .any(|(_, o)| !beacon_op_stale(c, o) && beacon_op_key(o).is_ok_and(|k| k == key))
             {
                 return Ok(false);
             }
@@ -3236,7 +3235,8 @@ impl QtnConsensusState {
             "next_round_seeds": seeds,
             "vetkd_epoch": vetkd.map(|st| st.epoch),
             "vetkd_threshold": vetkd.map(|st| st.threshold),
-            "committee": c.l2_committee_auth_pks().keys().collect::<Vec<_>>(),
+            "committee": vetkd.map(|st| st.members.keys().copied().collect::<Vec<_>>()).unwrap_or_default(),
+            "eligible_signers": c.l2_committee_auth_pks().keys().copied().collect::<Vec<_>>(),
             "active_batch": batch,
             "pending_ops": self.beacon_op_pool.len(),
         })

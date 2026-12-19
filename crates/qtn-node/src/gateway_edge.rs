@@ -16,7 +16,7 @@ use qtn_core::chain_kernel::SignedPasskeyTx;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex,
@@ -119,7 +119,7 @@ impl ImmutableTiles {
 
 struct UpstreamKeepAlivePoolInner {
     tiles: Mutex<ImmutableTiles>,
-    beacon_window: Mutex<(Instant, u32)>,
+    beacon_windows: Mutex<BTreeMap<IpAddr, (Instant, u32)>>,
     idle: Mutex<BTreeMap<String, Vec<TcpStream>>>,
     reused_connections: AtomicU64,
     total_requests: AtomicU64,
@@ -136,7 +136,7 @@ impl UpstreamKeepAlivePool {
         Self {
             inner: Arc::new(UpstreamKeepAlivePoolInner {
                 tiles: Mutex::default(),
-                beacon_window: Mutex::new((Instant::now(), 0)),
+                beacon_windows: Mutex::default(),
                 idle: Mutex::new(BTreeMap::new()),
                 reused_connections: AtomicU64::new(0),
                 total_requests: AtomicU64::new(0),
@@ -144,12 +144,23 @@ impl UpstreamKeepAlivePool {
         }
     }
 
-    fn admit_beacon_op(&self) -> bool {
-        let Ok(mut window) = self.inner.beacon_window.lock() else {
+    fn admit_beacon_op(&self, peer: IpAddr) -> bool {
+        const MAX_PEERS: usize = 4096;
+        let Ok(mut windows) = self.inner.beacon_windows.lock() else {
             return false;
         };
-        if window.0.elapsed() >= Duration::from_secs(1) {
-            *window = (Instant::now(), 0);
+        let peer = peer.to_canonical();
+        let now = Instant::now();
+        let period = Duration::from_secs(1);
+        if windows.len() >= MAX_PEERS && !windows.contains_key(&peer) {
+            windows.retain(|_, (start, _)| now.duration_since(*start) < period);
+            if windows.len() >= MAX_PEERS {
+                return false;
+            }
+        }
+        let window = windows.entry(peer).or_insert((now, 0));
+        if now.duration_since(window.0) >= period {
+            *window = (now, 0);
         }
         if window.1 >= 8 {
             return false;
@@ -2213,7 +2224,23 @@ fn proxy_threshold_fanout(
                 json!({"error":"beacon op too large"}),
             );
         }
-        if !pool.admit_beacon_op() {
+        // Reject non-pool variants and trailing or non-canonical data before
+        // touching per-peer admission state or opening any upstream connection.
+        if !cbor2::from_slice::<qtn_core::system_ops::SystemOp>(body).is_ok_and(|op| {
+            crate::consensus_node::beacon_op_rank(&op).is_some()
+                && cbor2::to_canonical_vec(&op).is_ok_and(|raw| raw == body)
+        }) {
+            return write_json(
+                stream,
+                400,
+                "Bad Request",
+                json!({"error":"invalid beacon op"}),
+            );
+        }
+        if !stream
+            .peer_addr()
+            .is_ok_and(|addr| pool.admit_beacon_op(addr.ip()))
+        {
             return write_json(
                 stream,
                 429,
@@ -2519,6 +2546,16 @@ mod tests {
     };
     use std::collections::BTreeMap;
     use std::sync::Mutex;
+
+    #[test]
+    fn beacon_admission_is_per_peer_and_normalizes_mapped_ipv4() {
+        let pool = UpstreamKeepAlivePool::new();
+        for _ in 0..8 {
+            assert!(pool.admit_beacon_op("192.0.2.1".parse().unwrap()));
+        }
+        assert!(!pool.admit_beacon_op("::ffff:192.0.2.1".parse().unwrap()));
+        assert!(pool.admit_beacon_op("192.0.2.2".parse().unwrap()));
+    }
 
     #[test]
     fn immutable_tile_cache_respects_policy_and_memory_limit() {

@@ -51,6 +51,24 @@ impl RegisteredHold {
         budget.release(source, destination, unused)
     }
 
+    /// Probe a possible settlement without mutating consensus accounting. A first
+    /// scheduled success spends one attempt and returns the other four to Free.
+    pub(crate) fn probe_release(
+        self,
+        budget: &mut MasterBudget,
+        status: MasterLifecycleStatus,
+        remaining: u64,
+        waiting: Self,
+    ) -> Result<(), String> {
+        let zero = remaining == ATTEMPTS;
+        if zero && self == Self::Scheduled && waiting == Self::Free {
+            budget.authorize(Source::Scheduled)?;
+            self.release(budget, status, remaining - 1, false)
+        } else {
+            self.release(budget, status, remaining, zero)
+        }
+    }
+
     pub(crate) fn hold(self, budget: &mut MasterBudget) -> Result<(), String> {
         if self == Self::Pooled {
             budget.hold_pooled_scheduled(ATTEMPTS)
@@ -512,6 +530,38 @@ impl Accounting {
         Ok(())
     }
 
+    /// Only unexpired user holds can return capacity to K0's Free bucket.
+    pub(crate) fn legacy_capacity_busy(
+        &self,
+        height: u64,
+        calls: &[Call],
+        new_holds: u64,
+    ) -> Result<bool, String> {
+        let Some(budget) = self.vetkd_budget()? else {
+            return Ok(false);
+        };
+        let mut transient = new_holds
+            .checked_mul(ATTEMPTS)
+            .ok_or("VETKD_PENDING_OVERFLOW")?;
+        for e in calls.iter().filter_map(Call::execution) {
+            if e.context.key_slot == Slot::VetKd
+                && e.registered_hold.is_none()
+                && e.context.key_id == budget.key_id
+                && height <= e.context.expires_at_height
+                && (e.self_test.is_none() || !self.vetkd_due(e.context.enqueued_height))
+            {
+                transient = transient
+                    .checked_add(e.remaining()?)
+                    .ok_or("VETKD_PENDING_OVERFLOW")?;
+            }
+        }
+        Ok(budget
+            .free()?
+            .checked_add(transient)
+            .ok_or("VETKD_PENDING_OVERFLOW")?
+            >= ATTEMPTS)
+    }
+
     pub(super) fn authorize_hold(&mut self, e: &PendingSyscallEntry) -> Result<(), String> {
         if e.registered_hold.is_some() {
             return Ok(());
@@ -634,6 +684,23 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_probe_only_releases_unused_attempts_after_first_success() {
+        let mut b =
+            MasterBudget::prepare([3; 32].into(), Purpose::Utc { first_year: 2029 }).unwrap();
+        let before = b.free().unwrap();
+        RegisteredHold::Scheduled.hold(&mut b).unwrap();
+        RegisteredHold::Scheduled
+            .probe_release(
+                &mut b,
+                MasterLifecycleStatus::Active,
+                ATTEMPTS,
+                RegisteredHold::Free,
+            )
+            .unwrap();
+        assert_eq!(b.free().unwrap(), before + ATTEMPTS - 1);
+    }
+
+    #[test]
     fn base_fee_retries_expiry_and_last_five_compete() {
         let mut a = Accounting::genesis([3; 32]);
         a.master.used = MASTER_LIMIT - MAINTENANCE - 5;
@@ -642,6 +709,9 @@ mod tests {
         let before = a.clone();
         a.hold_vetkd(1, false).unwrap();
         let held = a.clone();
+        assert!(a.legacy_capacity_busy(1, &[], 1).unwrap());
+        assert!(!a.legacy_capacity_busy(1, &[], 0).unwrap());
+        assert!(a.legacy_capacity_busy(1, &[order(&a, 1)], 0).unwrap());
         assert!(a.hold_vetkd(1, false).is_err());
         assert_eq!(a, held);
         let mut call = order(&a, 1);

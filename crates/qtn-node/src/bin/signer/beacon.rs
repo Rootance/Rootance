@@ -104,6 +104,9 @@ pub(super) struct Scheduler {
     /// Latest batch this driver dealt (registered or still waiting for a round boundary).
     record: Option<BeaconPkBatchRecord>,
     auth_epoch: Option<u64>,
+    eligible_signers: Option<BTreeSet<u32>>,
+    awaiting_reconciliation: bool,
+    signing_failures: Option<(u64, u8)>,
     auth_pks: BTreeMap<u32, [u8; qtn_core::ring::PK_BYTES]>,
     keygen_after: Option<Instant>,
     register_after: Option<Instant>,
@@ -336,8 +339,15 @@ pub(super) fn relay_master_ops(
         let file = entry.path();
         if file.extension().is_none_or(|s| s != "cbor")
             || !entry.file_type().is_ok_and(|t| t.is_file())
-            || !entry.metadata().is_ok_and(|m| m.len() <= 1024 * 1024)
         {
+            continue;
+        }
+        let size = entry.metadata().map_err(|e| e.to_string())?.len();
+        if size > qtn_node::validator_rpc::MAX_BEACON_OP_HTTP_BYTES as u64 {
+            eprintln!(
+                "[driver] lifecycle op {} exceeds 1 MiB ({size} bytes)",
+                file.display()
+            );
             continue;
         }
         let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
@@ -469,21 +479,9 @@ fn pending_record_eligible(
     })
 }
 
-fn next_batch_start_round(
-    active_id: Option<u64>,
-    active_epoch_mismatch: bool,
-    next_round: u64,
-    next_round_seeds: u64,
-    next_round_frozen: bool,
-) -> u64 {
-    if (active_id.is_none() || active_epoch_mismatch)
-        && next_round_seeds == 0
-        && !next_round_frozen
-    {
-        next_round
-    } else {
-        next_round.saturating_add(1)
-    }
+fn next_batch_start_round(next_round: u64, next_round_seeds: u64) -> u64 {
+    // Even a frozen, seedless round may still need its first covering batch.
+    next_round.saturating_add(u64::from(next_round_seeds != 0))
 }
 
 /// `P2-7`: Collects `Job::BeaconAcceptFinish` confirmations across `members` via `exchange_each`,
@@ -641,10 +639,6 @@ impl Scheduler {
         let seeds = v["next_round_seeds"].as_u64().unwrap_or(0);
         let frozen = v["next_round_frozen"] == true;
         let vetkd_epoch = v["vetkd_epoch"].as_u64();
-        if self.auth_epoch != vetkd_epoch {
-            self.auth_pks.clear();
-            self.auth_epoch = vetkd_epoch;
-        }
         let Some(batch_id) = outgoing_seeded_batch(active, next_round, seeds, vetkd_epoch) else {
             // `P1-2`: Prune ONLY rounds strictly `<= latest_round` finalized on L1, so a lagging
             // validator or zero-seed snapshot can never wipe an unfinalized pending settlement!
@@ -692,6 +686,7 @@ impl Scheduler {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn poll_with_status(
         &mut self,
+        all_reconciled: bool,
         workers: &mut Workers,
         submit_target: &str,
         submit_path: &str,
@@ -700,7 +695,16 @@ impl Scheduler {
         v: &Value,
         reconnect: &mut dyn FnMut(&mut Workers, u32) -> bool,
     ) {
-        if let Err(e) = self.step(workers, submit_target, submit_path, dir, chain, v, reconnect) {
+        self.awaiting_reconciliation = !all_reconciled;
+        if let Err(e) = self.step(
+            workers,
+            submit_target,
+            submit_path,
+            dir,
+            chain,
+            v,
+            reconnect,
+        ) {
             eprintln!("[driver] beacon: {e}");
         }
     }
@@ -718,10 +722,12 @@ impl Scheduler {
     ) -> Result<(), String> {
         let next_round = v["next_round"].as_u64().ok_or("malformed beacon status")?;
         let vetkd_epoch = v["vetkd_epoch"].as_u64();
-        if self.auth_epoch != vetkd_epoch {
-            self.auth_pks.clear();
-            self.auth_epoch = vetkd_epoch;
-        }
+        self.pin_auth_epoch(vetkd_epoch);
+        self.eligible_signers = v["eligible_signers"].as_array().map(|ids| {
+            ids.iter()
+                .filter_map(|x| u32::try_from(x.as_u64()?).ok())
+                .collect()
+        });
         let active = &v["active_batch"];
         let active_id = active["batch_id"].as_u64();
         if self.record.is_none() {
@@ -757,6 +763,7 @@ impl Scheduler {
         } else {
             prune_obsolete_pending_settles(dir, v);
         }
+        self.pin_auth_epoch(vetkd_epoch);
         let mut active_pending_sign = load_latest_pending_sign(dir);
         if let Some(ref staged) = active_pending_sign {
             // `P1-1` / `P2-4`: Persist observed batch-ID floor BEFORE removing any expired or
@@ -804,22 +811,47 @@ impl Scheduler {
                 .params
                 .members
                 .iter()
-                .filter(|id| workers.contains_key(id))
+                .filter(|id| {
+                    workers.contains_key(id)
+                        && self
+                            .eligible_signers
+                            .as_ref()
+                            .is_none_or(|set| set.contains(id))
+                })
                 .count();
             if online_count >= staged.manifest.threshold as usize
                 && self.keygen_after.is_none_or(|t| t <= Instant::now())
             {
                 self.keygen_after = Some(Instant::now() + Duration::from_secs(15));
-                self.finish_signing_pending(workers, dir, chain, staged)?;
+                let id = staged.manifest.batch_id;
+                if let Err(e) = self.finish_signing_pending(workers, dir, chain, staged) {
+                    let count = self
+                        .signing_failures
+                        .filter(|(batch, _)| *batch == id)
+                        .map_or(1, |(_, n)| n.saturating_add(1));
+                    self.signing_failures = Some((id, count));
+                    // A missing quorum pauses retries. Repeated failures with a
+                    // quorum online abandon this transcript, never its ID floor.
+                    if count >= 4 {
+                        record_allocated_batch_id(dir, id)?;
+                        std::fs::remove_file(pending_sign_path(dir, id))
+                            .map_err(|e| e.to_string())?;
+                        self.signing_failures = None;
+                        eprintln!("[driver] abandoned unsigned beacon batch {id} after {count} failed signing attempts");
+                    }
+                    return Err(e);
+                }
+                self.signing_failures = None;
                 self.register_after = None;
             }
-        } else if (active["end_round"].as_u64().unwrap_or(0)
-            <= next_round.saturating_add(LOW_WATER_ROUNDS)
-            || vetkd_epoch.is_some_and(|ep| {
-                active["epoch"]
-                    .as_u64()
-                    .is_some_and(|active_ep| active_ep != ep)
-            }))
+        } else if !self.awaiting_reconciliation
+            && (active["end_round"].as_u64().unwrap_or(0)
+                <= next_round.saturating_add(LOW_WATER_ROUNDS)
+                || vetkd_epoch.is_some_and(|ep| {
+                    active["epoch"]
+                        .as_u64()
+                        .is_some_and(|active_ep| active_ep != ep)
+                }))
             && self.keygen_after.is_none_or(|t| t <= Instant::now())
         {
             self.keygen_after = Some(Instant::now() + Duration::from_secs(60));
@@ -829,12 +861,17 @@ impl Scheduler {
                 .unwrap_or(0)
                 .max(self.record.as_ref().map_or(0, |r| r.manifest.batch_id))
                 .max(load_allocated_batch_floor(dir)?);
-            self.keygen(
-                workers, dir, chain, v, next_round, active_id, floor, reconnect,
-            )?;
+            self.keygen(workers, dir, chain, v, next_round, floor, reconnect)?;
             self.register_after = None;
         }
         Ok(())
+    }
+
+    fn pin_auth_epoch(&mut self, epoch: Option<u64>) {
+        if self.auth_epoch != epoch {
+            self.auth_epoch = epoch;
+            self.auth_pks.clear();
+        }
     }
 
     fn identities(
@@ -861,10 +898,10 @@ impl Scheduler {
         chain: &str,
         v: &Value,
         next_round: u64,
-        active_id: Option<u64>,
         floor_batch_id: u64,
         reconnect: &mut dyn FnMut(&mut Workers, u32) -> bool,
     ) -> Result<(), String> {
+        let active_id = v["active_batch"]["batch_id"].as_u64();
         let epoch = v["vetkd_epoch"]
             .as_u64()
             .ok_or("no active vetKD committee")?;
@@ -888,19 +925,15 @@ impl Scheduler {
                 committee.len()
             ));
         }
-        // On cold start (`active_batch == None`) OR immediately after an epoch rotation once the
-        // previous round settled (`active_epoch != epoch && next_round_seeds == 0`), start directly
-        // at `next_round` so the new round is covered immediately without stalling.
-        let active_epoch_mismatch = v["active_batch"]["epoch"]
-            .as_u64()
-            .is_some_and(|active_ep| active_ep != epoch);
-        let start_round = next_batch_start_round(
-            active_id,
-            active_epoch_mismatch,
-            next_round,
-            v["next_round_seeds"].as_u64().unwrap_or(0),
-            v["next_round_frozen"] == true,
-        );
+        if self
+            .eligible_signers
+            .as_ref()
+            .is_some_and(|ids| ids.len() < threshold as usize)
+        {
+            return Err("insufficient bonded signers for beacon batch".into());
+        }
+        let start_round =
+            next_batch_start_round(next_round, v["next_round_seeds"].as_u64().unwrap_or(0));
         let batch_id = floor_batch_id
             .max(load_allocated_batch_floor(dir)?)
             .checked_add(1)
@@ -1104,7 +1137,13 @@ impl Scheduler {
             .members
             .iter()
             .copied()
-            .filter(|id| workers.contains_key(id))
+            .filter(|id| {
+                workers.contains_key(id)
+                    && self
+                        .eligible_signers
+                        .as_ref()
+                        .is_none_or(|set| set.contains(id))
+            })
             .collect();
         if online.len() < threshold {
             return Err(format!(
@@ -1231,6 +1270,7 @@ impl Scheduler {
             _ => load_record(dir, batch_id)
                 .ok_or_else(|| format!("no local record of beacon batch {batch_id}"))?,
         };
+        self.pin_auth_epoch(Some(record.manifest.epoch));
         let members: Vec<u32> = record
             .manifest
             .member_share_roots
@@ -1549,13 +1589,10 @@ mod tests {
 
     #[test]
     fn cold_start_covers_round_one_and_epoch_rotation_invalidates_pending_batch() {
-        assert_eq!(next_batch_start_round(None, false, 1, 0, false), 1);
-        assert_eq!(next_batch_start_round(None, false, 1, 1, false), 2);
-        assert_eq!(next_batch_start_round(None, false, 1, 0, true), 2);
-        assert_eq!(next_batch_start_round(Some(1), false, 49, 0, false), 50);
-        // Post-rotation cutover (`active_epoch_mismatch = true`) with 0 seeds covers `next_round` directly.
-        assert_eq!(next_batch_start_round(Some(1), true, 11, 0, false), 11);
-        assert_eq!(next_batch_start_round(Some(1), true, 11, 1, false), 12);
+        assert_eq!(next_batch_start_round(1, 0), 1);
+        assert_eq!(next_batch_start_round(1, 1), 2);
+        assert_eq!(next_batch_start_round(11, 0), 11);
+        assert_eq!(next_batch_start_round(11, 1), 12);
 
         let rec = BeaconPkBatchRecord {
             manifest: BeaconPkBatchManifest {
@@ -1835,7 +1872,7 @@ mod tests {
                 .collect();
             let (round_pks_struct, pk_root, _) =
                 assemble_beacon_round_pks(&params, &pk_contribs).unwrap();
-            let manifest: BeaconPkBatchManifest = beacon_batch_manifest_with_transcript(
+            let mut manifest: BeaconPkBatchManifest = beacon_batch_manifest_with_transcript(
                 &params,
                 pk_root,
                 BTreeMap::from([
@@ -1846,6 +1883,9 @@ mod tests {
                 Some([0xAA; 32]),
             )
             .unwrap();
+            manifest.member_image_digests =
+                qtn_core::beacon_pke::verify_beacon_member_images(&params, &pk_contribs, &pk_root)
+                    .unwrap();
             PendingSignBatch {
                 member_images: pk_contribs,
                 acceptance_receipts: params

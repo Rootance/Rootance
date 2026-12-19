@@ -1805,7 +1805,7 @@ impl PoolScheduler {
         &mut self,
         workers: &mut Workers,
         health: &mut VetKdHealth,
-        count: usize,
+        roster: &BTreeSet<u32>,
         dir: &std::path::Path,
         epoch: u64,
         k0_capacity: u64,
@@ -1934,8 +1934,8 @@ impl PoolScheduler {
                 .insert(master_key_id, (0, now + Duration::from_secs(2)));
             return;
         }
-        let ids: Vec<_> = workers.keys().copied().collect();
-        if ids.len() != count {
+        let ids: Vec<_> = roster.iter().copied().collect();
+        if ids.iter().any(|id| !workers.contains_key(id)) {
             self.cancel(workers);
             let fails = self
                 .backoff
@@ -2085,6 +2085,88 @@ impl PoolScheduler {
     }
 }
 
+/// Reconciliation owns each pipe until that worker replies. Other pipes remain
+/// available for threshold work, including while a retiring worker erases its keys.
+struct RotationRequest {
+    worker: DriverWorker,
+    frame: Option<Arc<Vec<u8>>>,
+    deadline: Instant,
+    superseded: bool,
+}
+
+#[derive(Default)]
+struct RotationTracker {
+    pending: BTreeMap<u32, RotationRequest>,
+    confirmed: BTreeMap<u32, u32>, // Node ID -> child process ID
+    backoff: BTreeMap<u32, (u8, Instant)>,
+}
+
+impl RotationTracker {
+    fn invalidate(&mut self) {
+        self.confirmed.clear();
+        self.backoff.clear();
+        for request in self.pending.values_mut() {
+            request.superseded = true;
+        }
+    }
+
+    fn poll(&mut self, workers: &mut Workers, dispatch: bool) -> Result<(), String> {
+        let now = Instant::now();
+        self.confirmed
+            .retain(|id, pid| workers.get(id).is_some_and(|w| w.child.id() == *pid));
+        if dispatch {
+            let due: Vec<_> = workers
+                .keys()
+                .copied()
+                .filter(|id| {
+                    !self.confirmed.contains_key(id)
+                        && self.backoff.get(id).is_none_or(|&(_, t)| now >= t)
+                })
+                .collect();
+            if !due.is_empty() {
+                let frame = job_frame(&Job::ReconcileRotation)?;
+                for id in due {
+                    self.pending.insert(
+                        id,
+                        RotationRequest {
+                            worker: workers.remove(&id).unwrap(),
+                            frame: Some(Arc::clone(&frame)),
+                            deadline: now + Duration::from_secs(60),
+                            superseded: false,
+                        },
+                    );
+                }
+            }
+        }
+        let pending = std::mem::take(&mut self.pending);
+        for (id, mut request) in pending {
+            let result = request.worker.poll_frame(&mut request.frame);
+            if matches!(result, Ok(None)) && now < request.deadline {
+                self.pending.insert(id, request);
+                continue;
+            }
+            if !request.superseded {
+                if matches!(result, Ok(Some(Reply::Status { node, .. })) if node == id) {
+                    self.confirmed.insert(id, request.worker.child.id());
+                    self.backoff.remove(&id);
+                } else {
+                    let n = self.backoff.get(&id).map_or(1, |(n, _)| (n + 1).min(5));
+                    self.backoff
+                        .insert(id, (n, now + Duration::from_secs(1 << n)));
+                    if let Ok(Some(Reply::Refused { reason })) = &result {
+                        eprintln!("[driver] worker {id} reconciliation deferred: {reason}");
+                    }
+                }
+            }
+            // Recycle a wedged pipe. A late reply must never answer a later request.
+            if matches!(result, Ok(Some(_))) {
+                workers.insert(id, request.worker);
+            }
+        }
+        Ok(())
+    }
+}
+
 fn run_autonomous_order_driver(
     validator_rpc: &str,
     submit_target: &str,
@@ -2130,6 +2212,7 @@ fn run_autonomous_order_driver(
     let mut workers = Workers::new();
     let mut retry = BTreeMap::<PathBuf, Instant>::new();
     let mut last_capacity = None;
+    let mut rotation = RotationTracker::default();
     let mut governance_after = Instant::now();
     if let Some((slot, input)) = &issuer_jobs {
         if !input.is_dir() {
@@ -2149,6 +2232,9 @@ fn run_autonomous_order_driver(
     loop {
         workers.retain(|_, w| matches!(w.child.try_wait(), Ok(None)));
         for sp in &specs {
+            if rotation.pending.contains_key(&sp.node_id) {
+                continue;
+            }
             if let std::collections::btree_map::Entry::Vacant(entry) = workers.entry(sp.node_id) {
                 match DriverWorker::start(sp) {
                     Ok(w) => {
@@ -2236,51 +2322,46 @@ fn run_autonomous_order_driver(
                     // `P2-6`: Fetch `/rpc/beacon/status` at most once per driver tick and reuse it
                     // across pre-rotation outgoing round protection (`P1-3`/`P1-4`) and normal polling.
                     let beacon_status = beacon.fetch_status(&upstream, chain);
-                    let need_reconcile = last_capacity.as_ref() != Some(&current);
-                    let defer_rotation = need_reconcile
-                        && beacon_status.as_ref().is_some_and(|st| {
-                            beacon.poll_outgoing_before_rotation(
-                                &mut workers,
-                                &submit,
-                                beacon_submit_path,
-                                &dir,
-                                chain,
-                                st,
-                            )
-                        });
-                    if need_reconcile && !defer_rotation {
+                    let changed = last_capacity.as_ref() != Some(&current);
+                    if changed {
                         refill.cancel(&mut workers);
                         health.cancel_preparation(&mut workers);
-                        let frame = job_frame(&Job::ReconcileRotation)?;
-                        let frames = workers.keys().map(|&id| (id, Arc::clone(&frame))).collect();
-                        let mut confirmed = 0;
-                        exchange_frames(
-                            &mut workers,
-                            frames,
-                            Instant::now() + Duration::from_secs(60),
-                            |id, reply| {
-                                if matches!(reply, Reply::Status { node, .. } if *node == id) {
-                                    confirmed += 1;
-                                }
-                                if confirmed >= threshold {
-                                    AfterReply::Quorum
-                                } else {
-                                    AfterReply::Done
-                                }
-                            },
-                        );
-                        if confirmed >= threshold {
-                            last_capacity = Some(current.clone());
-                            refill = PoolScheduler::default();
-                        }
+                        rotation.invalidate();
+                        last_capacity = Some(current.clone());
+                        refill = PoolScheduler::default();
                     }
-                    // `P1-6`: Poll StrongBeacon new-batch dealing & registration ONLY AFTER
-                    // A quorum has reconciled. Each job rechecks the finalized roster and epoch
-                    // (`last_capacity == Some(current)`), so a newly rotated batch is never dealt
-                    // or sealed under outgoing-epoch keys!
-                    if last_capacity.as_ref() == Some(&current) {
-                        if let Some(st) = beacon_status.as_ref() {
+                    let defer_rotation = beacon_status.as_ref().is_some_and(|st| {
+                        beacon.poll_outgoing_before_rotation(
+                            &mut workers,
+                            &submit,
+                            beacon_submit_path,
+                            &dir,
+                            chain,
+                            st,
+                        )
+                    });
+                    rotation.poll(&mut workers, !defer_rotation)?;
+                    let roster: BTreeSet<u32> = v["vetkd_members"]
+                        .as_array()
+                        .map(|members| {
+                            members
+                                .iter()
+                                .filter_map(|m| u32::try_from(m.as_u64()?).ok())
+                                .collect()
+                        })
+                        .unwrap_or_else(|| ids.clone());
+                    let confirmed = roster
+                        .iter()
+                        .filter(|id| rotation.confirmed.contains_key(id))
+                        .count();
+                    let all_reconciled = confirmed >= threshold && confirmed == roster.len();
+                    if !defer_rotation && confirmed >= threshold {
+                        if let Some(st) = beacon_status
+                            .as_ref()
+                            .filter(|st| st["vetkd_epoch"] == v["vetkd_epoch"])
+                        {
                             beacon.poll_with_status(
+                                all_reconciled,
                                 &mut workers,
                                 &submit,
                                 beacon_submit_path,
@@ -2419,8 +2500,12 @@ fn run_autonomous_order_driver(
                             }
                         }
                     }
-                    if last_capacity.as_ref() == Some(&current)
-                        && specs.iter().all(|sp| sp.mpc_peers.is_some())
+                    if !defer_rotation
+                        && all_reconciled
+                        && specs
+                            .iter()
+                            .filter(|sp| roster.contains(&sp.node_id))
+                            .all(|sp| sp.mpc_peers.is_some())
                     {
                         if let (Some(epoch), Some(capacity), _) = &current {
                             let (epoch, capacity) = (*epoch, *capacity);
@@ -2442,7 +2527,7 @@ fn run_autonomous_order_driver(
                                 refill.poll(
                                     &mut workers,
                                     &mut health,
-                                    specs.len(),
+                                    &roster,
                                     &dir,
                                     epoch,
                                     capacity,
@@ -2515,6 +2600,49 @@ mod tests {
         health.observe(&ids, &errors);
         assert_eq!(health.excluded.keys().copied().collect::<Vec<_>>(), vec![5]);
         assert!(!health.candidates(1..=13, 9, 1)[..9].contains(&5));
+    }
+
+    #[test]
+    fn rotation_tracks_late_members_and_retries_only_refusals() {
+        let mut rotation = RotationTracker::default();
+        let mut workers = Workers::new();
+        for node in 1..=4 {
+            let mut calls = 0;
+            workers.insert(
+                node,
+                DriverWorker::mock(move |job| {
+                    assert!(matches!(job, Job::ReconcileRotation));
+                    calls += 1;
+                    if node == 4 && calls == 1 {
+                        return Ok(Reply::Refused {
+                            reason: "busy".into(),
+                        });
+                    }
+                    if node == 3 {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    assert!(calls <= if node == 4 { 2 } else { 1 });
+                    Ok(Reply::Status {
+                        node,
+                        height: 1,
+                        consumed: 0,
+                    })
+                }),
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for expected in [3, 4] {
+            loop {
+                rotation.poll(&mut workers, true).unwrap();
+                if rotation.pending.is_empty() && rotation.confirmed.len() == expected {
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(workers.len(), 4);
+            rotation.backoff.clear();
+        }
     }
 
     #[test]
@@ -2683,7 +2811,7 @@ mod tests {
         pool.poll(
             &mut workers,
             &mut health,
-            5,
+            &(1..=5).collect(),
             &dir,
             1,
             64,
@@ -2697,7 +2825,7 @@ mod tests {
         pool.poll(
             &mut workers,
             &mut health,
-            4,
+            &(1..=4).collect(),
             &dir,
             1,
             64,
@@ -2710,7 +2838,7 @@ mod tests {
         pool.poll(
             &mut workers,
             &mut health,
-            4,
+            &(1..=4).collect(),
             &dir,
             1,
             64,
