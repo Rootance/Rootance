@@ -519,12 +519,36 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                         .get(&(master, sid))
                         .filter(|frame| frame.epoch == blob_epoch)
                     {
-                        match self.load_vetkd_derived_binding(sid, &frame.binding_digest)? {
-                            Some(binding) => {
-                                check_binding(frame, &binding)?;
-                                true
-                            }
+                        let meta = self
+                            .vault_meta
+                            .as_ref()
+                            .ok_or("SIGNER_VAULT_POISONED: signer vault Metadata handle missing")?;
+                        match meta.get(&Self::vetkd_binding_meta_key(sid)) {
                             None => false,
+                            Some(raw) => {
+                                let binding: VetKdDerivedBinding = cbor2::from_slice(raw)
+                                    .map_err(|e| format!("decode VetKdDerivedBinding failed: {e}"))?;
+                                if binding.session_id != sid {
+                                    return Err("VETKD_DERIVED_BINDING_CONFLICT".into());
+                                }
+                                if *binding.decision == frame.binding_digest {
+                                    check_binding(frame, &binding)?;
+                                    true
+                                } else if self.journal_index.derived.iter().any(
+                                    |(&(other_master, other_sid), other_frame)| {
+                                        other_sid == sid
+                                            && other_master != master
+                                            && check_binding(other_frame, &binding).is_ok()
+                                    },
+                                ) {
+                                    // `vault_meta[sid]` validly belongs to another master (e.g.
+                                    // legacy `K_0`) reusing this session number, so `frame` has no
+                                    // matching legacy binding.
+                                    false
+                                } else {
+                                    return Err("VETKD_DERIVED_BINDING_CONFLICT".into());
+                                }
+                            }
                         }
                     } else {
                         false
@@ -5280,6 +5304,137 @@ mod tests {
                 v2.read_dispute_blob(DISPUTE_PROOF, &f_scan).await.is_ok(),
                 "P2-6: archived DISPUTE_PROOF must be preserved on cold restart"
             );
+        });
+    }
+
+    #[test]
+    fn multi_master_cold_restart_tolerates_shared_sid_between_legacy_k0_and_orphan_scoped_blob() {
+        use qtn_core::pq_vetkd::{
+            run_pq_vetkd_dkg_with_rho, try_replica_vetkd_share_to_vault_bytes,
+        };
+
+        let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(631);
+        let books = setup_pairwise_prf_network(3, &mut rng);
+        let (mpk, shares) =
+            run_pq_vetkd_dkg_with_rho(1, 2, &[1, 2, 3], 2, &books, [0x71; 32], &mut rng).unwrap();
+        let k0 = mpk.master_key_id().unwrap();
+        let k1 = [0x99u8; 32];
+        assert_ne!(k0, k1);
+        let payload = try_replica_vetkd_share_to_vault_bytes(&shares[&1]).unwrap();
+        let data = SignerVaultData::generate_fresh_vetkd(
+            1,
+            1,
+            payload,
+            books[&1].peer_seeds.clone(),
+        );
+
+        deterministic::Runner::seeded(632).start(|ctx| async move {
+            let mut v = IsolatedSignerVault::create_with_rounds(
+                ctx.child("shared_sid_writer"),
+                "shared_sid_open",
+                data,
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+
+            // 1. Legacy `K_0` derives `sid = 1` with decision `D_0`, persisting its legacy
+            //    `vault_meta[sid = 1]` binding and archived `DISPUTE_PROOF(1, 1, K_0)`.
+            let f_k0 = ConsumedNonceFrame {
+                kind: NonceTombstoneKind::VetKdSession,
+                key_slot: ThresholdKeySlot::VetKd,
+                epoch: 1,
+                primary_id: 1,
+                sub_slot: 1,
+                bitmap: 0,
+                key_id: k0,
+                request_digest: [0x11; 32],
+                binding_digest: [0x22; 32],
+            };
+            v.record_authorized(f_k0).await.unwrap();
+            let b_k0 = VetKdDerivedBinding {
+                decision: f_k0.binding_digest.into(),
+                epoch: 1,
+                session_id: 1,
+                slot_id: 0,
+                delta_z_digest: [0x33; 32].into(),
+                transcript_digest: [0x44; 32].into(),
+                output_digest: [0x55; 32].into(),
+                retain_through: 500,
+                path: None,
+                public_tpk_verified: false,
+            };
+            v.record_frame_binding(&f_k0, &b_k0).await.unwrap();
+            v.write_dispute_blob(DISPUTE_PROOF, &f_k0, b"k0-retained-proof")
+                .await
+                .unwrap();
+
+            // 2. Scoped master `K_1` reuses `sid = 1` with decision `D_1 != D_0`, recording its
+            //    WAL entry and `DISPUTE_INPUT(1, 1, K_1)`, while its scoped `BINDING` is absent
+            //    (e.g. expired or crashed before binding write).
+            let f_k1 = ConsumedNonceFrame {
+                kind: NonceTombstoneKind::VetKdSession,
+                key_slot: ThresholdKeySlot::VetKd,
+                epoch: 1,
+                primary_id: 1,
+                sub_slot: 1,
+                bitmap: 0,
+                key_id: k1,
+                request_digest: [0x61; 32],
+                binding_digest: [0x72; 32],
+            };
+            v.record_authorized(f_k1).await.unwrap();
+            v.write_dispute_blob(DISPUTE_INPUT, &f_k1, b"k1-orphan-input")
+                .await
+                .unwrap();
+            drop(v);
+
+            // Cold restart MUST succeed (never brick on `VETKD_DERIVED_BINDING_CONFLICT`),
+            // cleanly remove orphan `K_1` blob, and preserve `K_0`'s retained proof!
+            let mut v2 = IsolatedSignerVault::open_with_rounds(
+                ctx.child("shared_sid_reopen"),
+                "shared_sid_open",
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            assert!(
+                v2.read_dispute_blob(DISPUTE_INPUT, &f_k1).await.is_err(),
+                "orphan scoped K_1 dispute blob must be removed on open"
+            );
+            assert!(
+                v2.read_dispute_blob(DISPUTE_PROOF, &f_k0).await.is_ok(),
+                "retained legacy K_0 dispute proof must remain intact"
+            );
+
+            // 3. Tampering `vault_meta[sid = 1]`'s decision so it matches NO WAL frame MUST still
+            //    fail closed with `VETKD_DERIVED_BINDING_CONFLICT` and preserve `K_0`'s proof!
+            let mut tampered = b_k0;
+            tampered.decision = [0xFF; 32].into();
+            let mut meta = v2.take_vault_meta().unwrap();
+            meta.put(
+                IsolatedSignerVault::<deterministic::Context>::vetkd_binding_meta_key(1),
+                cbor2::to_canonical_vec(&tampered).unwrap(),
+            );
+            v2.vault_meta = Some(meta.sync().await.unwrap());
+            let partition = v2.slot_blob_partition.clone();
+            let before: BTreeSet<_> = ctx.scan(&partition).await.unwrap().into_iter().collect();
+            drop(v2);
+
+            let err = IsolatedSignerVault::open_with_rounds(
+                ctx.child("tampered_decision_reopen"),
+                "shared_sid_open",
+                b"pass",
+                50,
+            )
+            .await
+            .err()
+            .expect("tampered decision matching no WAL frame must fail closed");
+            assert!(err.contains("VETKD_DERIVED_BINDING_CONFLICT"), "{err}");
+            let after: BTreeSet<_> = ctx.scan(&partition).await.unwrap().into_iter().collect();
+            assert_eq!(after, before);
         });
     }
 }

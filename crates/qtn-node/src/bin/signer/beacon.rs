@@ -943,6 +943,10 @@ impl Scheduler {
                         entry.insert(**auth_pk);
                         return AfterReply::Next(Arc::clone(&operation));
                     }
+                    eprintln!(
+                        "[driver] beacon identity skipped for worker {id}: {}",
+                        refusal_ref(id, reply)
+                    );
                     return AfterReply::Done;
                 }
                 if quorum(id, reply, &self.auth_pks) {
@@ -990,18 +994,26 @@ impl Scheduler {
             &job,
             Duration::from_secs(60),
             |id, reply, keys| {
-                if let Reply::BeaconSigned { batch_signature } = reply {
-                    match verify_beacon_batch_signature_with_digest(
-                        &signing_digest,
-                        &pending.manifest,
-                        id,
-                        batch_signature,
-                        keys,
-                    ) {
-                        Ok(()) => {
-                            committee_signatures.insert(id, batch_signature.clone());
+                match reply {
+                    Reply::BeaconSigned { batch_signature } => {
+                        match verify_beacon_batch_signature_with_digest(
+                            &signing_digest,
+                            &pending.manifest,
+                            id,
+                            batch_signature,
+                            keys,
+                        ) {
+                            Ok(()) => {
+                                committee_signatures.insert(id, batch_signature.clone());
+                            }
+                            Err(e) => eprintln!("[driver] beacon batch {batch_id}, worker {id}: {e}"),
                         }
-                        Err(e) => eprintln!("[driver] beacon batch {batch_id}, worker {id}: {e}"),
+                    }
+                    other => {
+                        eprintln!(
+                            "[driver] beacon batch {batch_id} sign skipped for worker {id}: {}",
+                            refusal_ref(id, other)
+                        );
                     }
                 }
                 committee_signatures.len() >= threshold

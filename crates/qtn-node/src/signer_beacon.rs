@@ -528,9 +528,23 @@ fn write_erasure_intent(
     sync_dir(dir)
 }
 
+struct EraseReport {
+    current_batch_error: Option<String>,
+    other_batch_error: Option<String>,
+}
+
+impl EraseReport {
+    fn any_error(&self) -> Option<&str> {
+        self.current_batch_error
+            .as_deref()
+            .or(self.other_batch_error.as_deref())
+    }
+}
+
 /// All callers hold the directory lock across header publication, WAL replay and deletion.
-/// A returned unlink failure remains in the durable WAL. A reference or durability error stops
-/// the transaction before it can acknowledge cleanup.
+/// Returned unlink/inspect errors remain in the durable WAL and are split between `current_batch`
+/// and independent other batches so an unrelated batch's cleanup glitch never blocks revealing
+/// an active batch (`P1-2`). Reference or durability (`sync_dir` / journal) errors fail closed.
 fn erase_share_files(
     chain: &str,
     dir: &Path,
@@ -538,7 +552,7 @@ fn erase_share_files(
     targets: impl IntoIterator<Item = PendingEraseTarget>,
     current_batch: u64,
     retire_before: Option<u64>,
-) -> Result<Option<String>, String> {
+) -> Result<EraseReport, String> {
     let journal = load_pending_erasures(dir)?;
     let retire_before = retire_before.max(journal.as_ref().and_then(|j| j.retire_before));
     let mut candidates: BTreeSet<_> = targets.into_iter().collect();
@@ -548,18 +562,26 @@ fn erase_share_files(
     let mut headers = BTreeMap::new();
     let mut deletions = BTreeSet::new();
     let mut deferred = BTreeSet::new();
-    let mut unlink_error = None;
+    let mut current_batch_error = None;
+    let mut other_batch_error = None;
+    let mut record_err = |batch_id: u64, msg: String| {
+        if batch_id == current_batch {
+            current_batch_error.get_or_insert(msg);
+        } else {
+            other_batch_error.get_or_insert(msg);
+        }
+    };
     for target in candidates {
+        let id = target.batch_id();
         match std::fs::symlink_metadata(target.resolve_path(dir)) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
-                unlink_error.get_or_insert_with(|| format!("stat {}: {e}", target.label()));
+                record_err(id, format!("stat {}: {e}", target.label()));
                 deferred.insert(target);
                 continue;
             }
         }
-        let id = target.batch_id();
         if id == current_batch || retire_before.is_none_or(|floor| id >= floor) {
             // Inspect only the owner of each queued path. An unreadable header defers
             // this batch while independent batches can still make progress.
@@ -580,7 +602,7 @@ fn erase_share_files(
                     continue;
                 }
                 Err(e) => {
-                    unlink_error.get_or_insert_with(|| format!("inspect beacon batch {id}: {e}"));
+                    record_err(id, format!("inspect beacon batch {id}: {e}"));
                     deferred.insert(target);
                     continue;
                 }
@@ -593,7 +615,10 @@ fn erase_share_files(
     let mut intent_targets = deferred;
     intent_targets.extend(&deletions);
     if intent_targets.is_empty() && journal.is_none() {
-        return Ok(None);
+        return Ok(EraseReport {
+            current_batch_error,
+            other_batch_error,
+        });
     }
 
     if !intent_targets.is_empty() {
@@ -618,19 +643,23 @@ fn erase_share_files(
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
-                unlink_error.get_or_insert_with(|| {
-                    format!("BEACON_SHARE_ERASURE_FAILED ({}): {e}", target.label())
-                });
+                record_err(
+                    target.batch_id(),
+                    format!("BEACON_SHARE_ERASURE_FAILED ({}): {e}", target.label()),
+                );
             }
         }
     }
     sync_dir(dir)?;
-    if unlink_error.is_none() && !keep_journal {
+    if current_batch_error.is_none() && other_batch_error.is_none() && !keep_journal {
         std::fs::remove_file(pending_erase_path(dir))
             .map_err(|e| format!("BEACON_PENDING_ERASURE_CLEAR_FAILED: {e}"))?;
         sync_dir(dir)?;
     }
-    Ok(unlink_error)
+    Ok(EraseReport {
+        current_batch_error,
+        other_batch_error,
+    })
 }
 
 #[derive(cbor2::Cbor)]
@@ -813,7 +842,7 @@ fn reconcile_batch_files(
     data: &SignerVaultData,
     header: &ShardedBatchHeaderRepr,
     retire_before: Option<u64>,
-) -> Result<Option<String>, String> {
+) -> Result<EraseReport, String> {
     let mut stale = Vec::new();
     for entry in std::fs::read_dir(dir).map_err(|e| format!("read beacon directory: {e}"))? {
         let name = entry
@@ -851,7 +880,8 @@ fn store_vault(
     retire_before: Option<u64>,
 ) -> Result<(), String> {
     let header = persist_batch(chain_id, dir, data, vault, verified_meta)?;
-    if let Some(error) = reconcile_batch_files(chain_id, dir, data, &header, retire_before)? {
+    let report = reconcile_batch_files(chain_id, dir, data, &header, retire_before)?;
+    if let Some(error) = report.any_error() {
         eprintln!(
             "[signer] beacon batch {} has pending file cleanup: {error}",
             header.batch_id
@@ -897,10 +927,18 @@ fn persist_batch(
                             vault.batch_id
                         ));
                     }
+                    if existing.live_start() > existing.start_round && !same_transcript {
+                        return Err(format!(
+                            "refusing to overwrite already-revealed beacon batch {} with conflicting transcript",
+                            vault.batch_id
+                        ));
+                    }
                     preserve_signed = existing.signed && same_transcript;
-                    first_live = first_live
-                        .max(existing.live_start())
-                        .clamp(vault.start_round, vault.end_round);
+                    if same_transcript {
+                        first_live = first_live
+                            .max(existing.live_start())
+                            .clamp(vault.start_round, vault.end_round);
+                    }
                     if same_transcript
                         && existing.round_tag.as_deref() == Some(&new_round_tag)
                         && existing.live_start() == first_live
@@ -1310,8 +1348,12 @@ pub(crate) fn recover_persisted_accept_at_head(
     }
     validate_round_files(chain_id, dir, data, &hdr)?;
     sync_dir(dir)?;
-    if let Some(err) = reconcile_batch_files(chain_id, dir, data, &hdr, verified_active)? {
-        return Err(err);
+    let report = reconcile_batch_files(chain_id, dir, data, &hdr, verified_active)?;
+    if let Some(err) = report.any_error() {
+        eprintln!(
+            "[signer] beacon batch {} recovery has pending file cleanup: {err}",
+            hdr.batch_id
+        );
     }
     Ok((*hdr.share_root, *verified_tr_root))
 }
@@ -1516,10 +1558,15 @@ pub fn reveal(
                 },
                 None => PendingEraseTarget::RoundShare { batch_id, round },
             });
-            if let Some(err) =
-                erase_share_files(chain_id, dir, data, past, batch_id, Some(batch_id))?
-            {
+            let report =
+                erase_share_files(chain_id, dir, data, past, batch_id, Some(batch_id))?;
+            if let Some(err) = report.current_batch_error {
                 return Err(err);
+            }
+            if let Some(err) = report.other_batch_error {
+                eprintln!(
+                    "[signer] beacon batch {batch_id} reveal deferred cleanup for another batch: {err}"
+                );
             }
             let key = vault_key(chain_id, data, batch_id)?;
             let repr = read_round_file(chain_id, dir, &key, &hdr, round)?;
@@ -2526,5 +2573,126 @@ mod tests {
         assert!(recover_persisted_accept(chain_id, &m1, &dir, &wrong_params).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn beacon_batch_isolation_reveal_reconnect_and_start_round_switch() {
+        let chain = "file-test";
+        let dir = std::env::temp_dir().join(format!(
+            "qtn-beacon-iso-{}-{}",
+            std::process::id(),
+            qtn_core::clock::unix_now_ms()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let member = SignerVaultData::generate_fresh_vetkd(
+            1,
+            1,
+            Zeroizing::new(Vec::new()),
+            BTreeMap::new(),
+        );
+        let mk_batch_at = |id: u64, start_round: u64, transcript: u8| {
+            let params = BeaconBatchParams {
+                batch_id: id,
+                epoch: 1,
+                start_round,
+                count: 3,
+                threshold: 2,
+                members: vec![1, 2, 3],
+            };
+            let (manifest, _, mut shares) = qtn_core::beacon_pke::run_beacon_batch_keygen(
+                chain,
+                id,
+                1,
+                start_round,
+                3,
+                2,
+                &params.members,
+                &mut qtn_core::ring::os_seeded_rng(),
+            )
+            .unwrap();
+            let digest = params_digest(chain, &params).unwrap();
+            (
+                params,
+                shares.remove(&1).unwrap(),
+                (*manifest.batch_pk_root, [transcript; 32], digest),
+            )
+        };
+
+        // 1. `P1-3A`: Replacing unsigned candidate A (`start_round = 12`) with candidate B
+        //    (`start_round = 10`) on the same `batch_id = 10` MUST NOT inherit `first_live = 12`!
+        let (_, b10_a, m10_a) = mk_batch_at(10, 12, 1);
+        let (p10_b, b10_b, m10_b) = mk_batch_at(10, 10, 2);
+        store_vault(chain, &dir, &member, &b10_a, Some(m10_a), None).unwrap();
+        store_vault(chain, &dir, &member, &b10_b, Some(m10_b), None).unwrap();
+        assert_eq!(
+            recover_persisted_accept(chain, &member, &dir, &p10_b)
+                .unwrap()
+                .0,
+            b10_b.share_root(),
+            "P1-3A: B must persist rounds 10..13 with live_start == 10 so reconnect succeeds"
+        );
+        reveal(chain, &member, &dir, 10, 10, &b10_b.share_root()).unwrap();
+
+        // 2. `P1-3B`: Once an unsigned (t-of-n non-signer) batch 10 advances `first_live_round`
+        //    via `reveal(round 11)`, overwriting it with a conflicting transcript MUST be refused!
+        reveal(chain, &member, &dir, 10, 11, &b10_b.share_root()).unwrap();
+        let overwrite_err = store_vault(chain, &dir, &member, &b10_a, Some(m10_a), None)
+            .unwrap_err();
+        assert!(
+            overwrite_err.contains("refusing to overwrite already-revealed beacon batch 10"),
+            "P1-3B: expected already-revealed overwrite refusal, got: {overwrite_err}"
+        );
+
+        // 3. `P1-2` & `P2-4`: A stuck unlink or unreadable header on future candidate batch 11
+        //    MUST NOT block `reveal` on active batch 10 OR `recover_persisted_accept_at_head` on
+        //    independent candidate batch 12!
+        let (_, b11_a, m11_a) = mk_batch_at(11, 20, 3);
+        let (_, b11_b, m11_b) = mk_batch_at(11, 20, 4);
+        let (p12, b12, m12) = mk_batch_at(12, 30, 5);
+        store_vault(chain, &dir, &member, &b11_a, Some(m11_a), None).unwrap();
+        let stuck_11 = tagged_round_share_path(&dir, 11, &round_share_tag(&b11_a.share_root()), 20);
+        std::fs::remove_file(&stuck_11).unwrap();
+        std::fs::create_dir(&stuck_11).unwrap();
+        std::fs::write(stuck_11.join("hold"), b"busy").unwrap();
+        // Switch batch 11 `A -> B`: queues `stuck_11` in `pending-erase.cbor`.
+        store_vault(chain, &dir, &member, &b11_b, Some(m11_b), None).unwrap();
+        assert!(pending_erase_path(&dir).is_file());
+        // Corrupt `batch-11.vault` as well so batch 11's header is unreadable!
+        let hdr11 = vault_path(&dir, 11);
+        let saved_hdr11 = std::fs::read(&hdr11).unwrap();
+        std::fs::write(&hdr11, b"corrupt-future-candidate-11").unwrap();
+
+        // Active batch 10 MUST still reveal round 12 cleanly (erasing batch 10's round 11 while
+        // keeping batch 11's deferred cleanup in `pending-erase.cbor`)!
+        reveal(chain, &member, &dir, 10, 12, &b10_b.share_root()).unwrap();
+        assert!(
+            !tagged_round_share_path(&dir, 10, &round_share_tag(&b10_b.share_root()), 11).exists(),
+            "P1-2: batch 10 round 11 must be erased even while batch 11 cleanup is deferred"
+        );
+        assert!(pending_erase_path(&dir).is_file());
+
+        // Independent candidate batch 12 MUST recover on reconnect even while batch 11 cleanup is
+        // deferred (matching `store_vault`'s non-fatal cleanup policy)!
+        store_vault(chain, &dir, &member, &b12, Some(m12), Some(10)).unwrap();
+        assert_eq!(
+            recover_persisted_accept_at_head(chain, &member, &dir, &p12, Some(10))
+                .unwrap()
+                .0,
+            b12.share_root(),
+            "P2-4: reconnect recovery of batch 12 must not fail over unrelated batch 11 cleanup"
+        );
+
+        // Restoring batch 11 header & removing blocking dir lets subsequent reconciliation clear WAL.
+        std::fs::write(&hdr11, saved_hdr11).unwrap();
+        std::fs::remove_dir_all(&stuck_11).unwrap();
+        assert_eq!(
+            recover_persisted_accept_at_head(chain, &member, &dir, &p12, Some(10))
+                .unwrap()
+                .0,
+            b12.share_root()
+        );
+        assert!(!pending_erase_path(&dir).exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
