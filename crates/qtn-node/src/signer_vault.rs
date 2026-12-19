@@ -352,7 +352,7 @@ struct JournalIndex {
     materials: BTreeSet<(ThresholdKeySlot, [u8; 32], u64, [u8; 32])>,
     derived: BTreeMap<([u8; 32], u64), ConsumedNonceFrame>,
     uses: BTreeSet<([u8; 32], u32)>,
-    epoch_slots: BTreeSet<([u8; 32], u64, u32)>,
+    epoch_slots: BTreeMap<(u64, u32, [u8; 32]), u64>,
 }
 impl JournalIndex {
     fn accept(&mut self, f: ConsumedNonceFrame) -> Result<(), String> {
@@ -408,13 +408,14 @@ impl JournalIndex {
                 let slot_id = f.bitmap;
                 if self.derived.contains_key(&(f.key_id, f.primary_id))
                     || self.uses.contains(&(f.key_id, f.sub_slot))
-                    || self.epoch_slots.contains(&(f.key_id, f.epoch, slot_id))
+                    || self.epoch_slots.contains_key(&(f.epoch, slot_id, f.key_id))
                 {
                     false
                 } else {
                     self.derived.insert((f.key_id, f.primary_id), f);
                     self.uses.insert((f.key_id, f.sub_slot));
-                    self.epoch_slots.insert((f.key_id, f.epoch, slot_id));
+                    self.epoch_slots
+                        .insert((f.epoch, slot_id, f.key_id), f.primary_id);
                     true
                 }
             }
@@ -509,6 +510,11 @@ pub struct SignerVaultData {
     /// Compact Module-MP12 `PQ-vetKD` V3 vault payload (`ByteBuf`, encrypted slot records live separately).
     #[cbor(key = 12)]
     pub vetkd_mp12_payload: Option<ByteBuf>,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static LEGACY_HEADER_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 impl std::fmt::Debug for SignerVaultData {
@@ -606,6 +612,20 @@ impl SignerVaultData {
             data.vetkd_mp12_payload = Some(ByteBuf::from(std::mem::take(&mut *vetkd_payload)));
         }
         data
+    }
+
+    fn legacy_header_owner(&self) -> Result<Option<(u64, [u8; 32])>, String> {
+        let Some(raw) = &self.vetkd_mp12_payload else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        LEGACY_HEADER_READS.set(LEGACY_HEADER_READS.get() + 1);
+        let header = qtn_core::pq_vetkd::vetkd_vault_master_id(raw)?;
+        let roster = self.offline.as_ref().map(|key| *key.key_id);
+        if matches!((header, roster), (Some(h), Some(r)) if h != r) {
+            return Err("VETKD_DERIVED_BINDING_CONFLICT".into());
+        }
+        Ok(header.or(roster).map(|owner| (self.epoch, owner)))
     }
 
     /// Returns `true` iff this vault holds active provisioned secret share material.
@@ -875,7 +895,10 @@ pub struct IsolatedSignerVault<E: StorageContext> {
     consumed_bundle_slots: BTreeSet<(ThresholdKeySlot, u64, u64, u32)>,
     consumed_whole_bundles: BTreeSet<u64>,
     consumed_any_slot_bundles: BTreeSet<u64>,
-    legacy_vetkd_sessions: BTreeSet<u64>,
+    legacy_vetkd_sessions: BTreeMap<u64, u64>,
+    // Extract these public identities once from each authenticated vault generation.
+    legacy_owner: Option<(u64, [u8; 32])>,
+    staged_legacy_owner: Option<(u64, [u8; 32])>,
     cached_vetkd_share: Option<VerifiedPool>,
     scoped_cache: masters::ScopedMasterRuntime,
 }
@@ -976,6 +999,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             self.data.pairwise_prf_book(),
         )?;
         let key_id = mpk.master_key_id()?;
+        if self.legacy_owner.is_some_and(|pin| pin != (epoch, key_id)) {
+            return Err("VETKD_DERIVED_BINDING_CONFLICT".into());
+        }
         {
             let mut rt = rep
                 .runtime_slots
@@ -1021,14 +1047,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         &mut self,
         binding: &VetKdDerivedBinding,
     ) -> Result<(), String> {
-        let owner = self
-            .data
-            .vetkd_mp12_payload
-            .as_ref()
-            .filter(|_| self.data.epoch == binding.epoch)
-            .map(|raw| qtn_core::pq_vetkd::vetkd_vault_master_id(raw))
-            .transpose()?
-            .flatten();
+        let owner = self.resolve_legacy_owner(binding)?;
         self.write_legacy_binding(binding, owner).await
     }
 
@@ -1153,6 +1172,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
         let mut vetkd_slots =
             Some(material::partition(&context, partition_prefix, "vetkd_slots").await?);
+        let legacy_owner = data.legacy_header_owner()?;
         let mut data = data;
         slots::provision(&mut vetkd_slots, &mut data, None).await?;
         let enc = encrypt_vault_bytes(&data, passphrase, kdf_rounds)?;
@@ -1188,6 +1208,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             slot_blob_partition: format!("{partition_prefix}-vetkd-slot-blobs"),
             staged: None,
             using_staged: false,
+            legacy_owner,
+            staged_legacy_owner: None,
             data,
             vault_meta: Some(vault_meta),
             vetkd_slots,
@@ -1204,7 +1226,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             consumed_bundle_slots: BTreeSet::new(),
             consumed_whole_bundles: BTreeSet::new(),
             consumed_any_slot_bundles: BTreeSet::new(),
-            legacy_vetkd_sessions: BTreeSet::new(),
+            legacy_vetkd_sessions: BTreeMap::new(),
             cached_vetkd_share: None,
             scoped_cache: masters::ScopedMasterRuntime::default(),
         };
@@ -1224,6 +1246,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             {
                 return Err("invalid staged epoch".into());
             }
+            vault.staged_legacy_owner = next.legacy_header_owner()?;
             vault.staged = Some(next);
             vault.swap_staged()?;
             vault.discard_interrupted().await?;
@@ -1294,6 +1317,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             slot_blob_partition: format!("{partition_prefix}-vetkd-slot-blobs"),
             staged: None,
             using_staged: false,
+            legacy_owner: data.legacy_header_owner()?,
+            staged_legacy_owner: None,
             data,
             vault_meta: Some(vault_meta),
             vetkd_slots,
@@ -1310,7 +1335,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             consumed_bundle_slots: BTreeSet::new(),
             consumed_whole_bundles: BTreeSet::new(),
             consumed_any_slot_bundles: BTreeSet::new(),
-            legacy_vetkd_sessions: BTreeSet::new(),
+            legacy_vetkd_sessions: BTreeMap::new(),
             cached_vetkd_share: None,
             scoped_cache: masters::ScopedMasterRuntime::default(),
         };
@@ -1330,6 +1355,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             {
                 return Err("invalid staged epoch".into());
             }
+            vault.staged_legacy_owner = next.legacy_header_owner()?;
             vault.staged = Some(next);
             vault.swap_staged()?;
             vault.discard_interrupted().await?;
@@ -1414,7 +1440,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             NonceTombstoneKind::VetKdSession => {
                 // Scoped sessions already have an exact (K, session) index.
                 if frame.key_id == [0; 32] {
-                    self.legacy_vetkd_sessions.insert(frame.primary_id);
+                    self.legacy_vetkd_sessions.insert(frame.primary_id, frame.epoch);
                 } else {
                     if let Some(cached) = self.matching_pool().filter(|p| {
                         p.share.epoch == frame.epoch
@@ -1787,7 +1813,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     /// Atomically tombstones a `PQ-vetKD` `session_id` in `fixed::Journal` (`append` + `sync`).
     pub async fn consume_vetkd_session(&mut self, session_id: u64) -> Result<u64, String> {
         self.check_not_poisoned()?;
-        if self.legacy_vetkd_sessions.contains(&session_id) {
+        if self.legacy_vetkd_sessions.contains_key(&session_id) {
             return Err(format!(
                 "VETKD_REPLAY_ABORT: session_id {session_id} already tombstoned in WAL"
             ));
@@ -1860,7 +1886,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
 
     pub fn is_vetkd_session_consumed_for(&self, key_id: &[u8; 32], session_id: u64) -> bool {
         if *key_id == [0; 32] {
-            self.legacy_vetkd_sessions.contains(&session_id)
+            self.legacy_vetkd_sessions.contains_key(&session_id)
         } else {
             self.journal_index
                 .derived
@@ -1897,6 +1923,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
         let mut next = next;
         slots::provision(&mut self.vetkd_slots, &mut next, Some(&mut self.poisoned)).await?;
+        let next_owner = next.legacy_header_owner()?;
         let enc = encrypt_vault_bytes(&next, passphrase, self.kdf_rounds)?;
         let mut meta = self.take_vault_meta()?;
         self.poisoned = true;
@@ -1906,6 +1933,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 .await
                 .map_err(|e| format!("DKG persistence: {e}"))?,
         );
+        self.legacy_owner = next_owner;
         self.data = next;
         self.poisoned = false;
         Ok(())
@@ -1954,6 +1982,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         {
             return Err("pool candidate commitment mismatch".into());
         }
+        let next_owner = next.legacy_header_owner()?;
         let mut meta = self.take_vault_meta()?;
         self.poisoned = true;
         let key = U64::new(0, 6);
@@ -1965,6 +1994,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 .await
                 .map_err(|e| format!("activate pool: {e}"))?,
         );
+        self.legacy_owner = next_owner;
         self.data = next;
         self.cached_vetkd_share = None;
         self.poisoned = false;
@@ -2020,6 +2050,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.vault_meta = Some(meta.sync().await.map_err(|e| format!("retire sync: {e}"))?);
         self.cached_vetkd_share = None;
         self.scoped_cache.clear_epoch_caches();
+        self.legacy_owner = None;
         self.data = blank;
         self.poisoned = false;
         self.erase_vetkd_epoch(self.data.epoch).await?;
@@ -2030,6 +2061,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         let next = self.staged.as_mut().ok_or("no staged epoch")?;
         self.cached_vetkd_share = None;
         std::mem::swap(&mut self.data, next);
+        std::mem::swap(&mut self.legacy_owner, &mut self.staged_legacy_owner);
         self.using_staged = !self.using_staged;
         Ok(())
     }
@@ -2098,8 +2130,10 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         if active {
             self.cached_vetkd_share = None;
             self.data = self.staged.take().ok_or("missing activated epoch")?;
+            self.legacy_owner = self.staged_legacy_owner;
         }
         self.staged = None;
+        self.staged_legacy_owner = None;
         self.poisoned = false;
         self.erase_vetkd_epoch(epoch).await?;
         Ok(())
@@ -2235,6 +2269,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         let pending = rotation.as_ref().and_then(|r| r.pending);
         let mut next = next;
         slots::provision(&mut self.vetkd_slots, &mut next, Some(&mut self.poisoned)).await?;
+        let next_owner = next.legacy_header_owner()?;
         let enc = encrypt_vault_bytes(&next, passphrase, self.kdf_rounds)?;
         if pending.is_none() {
             self.retire_allocations(None).await?;
@@ -2262,9 +2297,11 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
 
         if pending.is_some() {
+            self.staged_legacy_owner = next_owner;
             self.staged = Some(next);
         } else {
             self.cached_vetkd_share = None;
+            self.legacy_owner = next_owner;
             self.data = next;
             self.erase_vetkd_epoch(new_epoch - 1).await?;
         }

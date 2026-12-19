@@ -14,7 +14,8 @@ use crate::{
     gateway_edge::UpstreamKeepAlivePool,
     genesis::PublicGenesis,
     mldsa_scheme::{default_simplex_namespace, MlDsa65PublicKey, MlDsa65SimplexScheme},
-    signer_vault::{ConsumedNonceFrame, IsolatedSignerVault, NonceTombstoneKind as Kind},
+    signer_beacon::{BeaconReceiptRoots, StagedBeaconAccept},
+    signer_vault::{ConsumedNonceFrame, IsolatedSignerVault, NonceTombstoneKind as Kind, SignerVaultData},
     signer_worker::action_digest,
     storage_engine::QtnVerifiableStateProof,
 };
@@ -22,6 +23,7 @@ use cbor2::Cbor;
 use commonware_storage::Context;
 use commonware_utils::{ordered::Set, TryCollect};
 use qtn_core::{
+    beacon_pke::BeaconBatchParams,
     chain_kernel::{derive_account_id, CosePasskeyAlg, MIN_L2_SIGNER_BOND_UQTN},
     committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot as Slot},
     mp12_mpc::{InteractiveObliviousSampleG, ObliviousSampleGStepOut, VetKdSampleGRoundMsg},
@@ -401,20 +403,140 @@ pub enum SigningStep {
 /// Maximum concurrent Oblivious `SampleG` sessions per worker (`V10`, enforced BEFORE WAL writes).
 const MAX_CONCURRENT_SAMPLE_G_SESSIONS: usize = 4;
 
+type BeaconAuthKeys = BTreeMap<u32, [u8; qtn_core::ring::PK_BYTES]>;
+
+#[derive(PartialEq, Eq)]
+enum BeaconReceiptStage {
+    CheckPublication,
+    AwaitingHead,
+    Confirmed,
+}
+
 enum StagedBeaconAcceptState {
-    Collecting(crate::signer_beacon::StagedBeaconAccept),
-    /// Disk persistence succeeded; retained across both transient post-write head confirmation
-    /// errors (`confirmed == false`) AND successful confirmation (`confirmed == true`) so driver
-    /// retries of `Job::BeaconAcceptFinish` for any subset or full committee are 100% idempotent
-    /// with zero disk rewrites (`P2-5`, `P2-7`).
-    Finished {
-        params: qtn_core::beacon_pke::BeaconBatchParams,
-        active_batch_id: Option<u64>,
-        verified_auth_pks: BTreeMap<u32, [u8; qtn_core::ring::PK_BYTES]>,
-        share_root: [u8; 32],
-        dealer_transcript_root: [u8; 32],
-        confirmed: bool,
+    Collecting(StagedBeaconAccept),
+    Published {
+        params: BeaconBatchParams,
+        active: Option<u64>,
+        auth_keys: BeaconAuthKeys,
+        roots: BeaconReceiptRoots,
+        stage: BeaconReceiptStage,
     },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_beacon_accept(
+    state: &mut Option<StagedBeaconAcceptState>,
+    chain: &str,
+    data: &SignerVaultData,
+    dir: &std::path::Path,
+    batch_id: u64,
+    finish_params: Option<BeaconBatchParams>,
+    active_batch_id: Option<u64>,
+    mut confirm: impl FnMut(&BeaconBatchParams, Option<u64>) -> Result<BeaconAuthKeys, String>,
+) -> Result<Reply, String> {
+    use StagedBeaconAcceptState::{Collecting, Published};
+    if let Some(current) = state.as_ref() {
+        let (params, active) = match current {
+            Collecting(s) => (s.params(), s.active_batch_id()),
+            Published { params, active, .. } => (params, *active),
+        };
+        if params.batch_id != batch_id
+            || finish_params.as_ref().is_some_and(|p| p != params)
+            || (finish_params.is_some() || active_batch_id.is_some()) && active_batch_id != active
+        {
+            return Err("mismatched BeaconAcceptFinish batch or params".into());
+        }
+    }
+
+    if matches!(state, Some(Collecting(_))) {
+        let Some(Collecting(stream)) = state.take() else {
+            unreachable!()
+        };
+        let params = stream.params().clone();
+        let active = stream.active_batch_id();
+        let auth_keys = stream.verified_auth_pks().clone();
+        let published = stream.publish(chain, data, dir)?;
+        if published.revealed {
+            published.cleanup?;
+            return Err(
+                "cannot issue a pending acceptance for an already-revealed beacon batch".into(),
+            );
+        }
+        let stage = if published.cleanup.is_ok() {
+            BeaconReceiptStage::AwaitingHead
+        } else {
+            BeaconReceiptStage::CheckPublication
+        };
+        *state = Some(Published {
+            params,
+            active,
+            auth_keys,
+            roots: published.roots,
+            stage,
+        });
+        published.cleanup?;
+    }
+    if state.is_none() {
+        let params = finish_params.ok_or("no active BeaconAcceptBegin stream")?;
+        if params.batch_id != batch_id {
+            return Err("mismatched BeaconAcceptFinish batch_id".into());
+        }
+        if active_batch_id.is_some() {
+            confirm(&params, active_batch_id)?;
+        }
+        let roots = crate::signer_beacon::recover_persisted_receipt(
+            chain,
+            data,
+            dir,
+            &params,
+            active_batch_id,
+            None,
+        )?;
+        let auth_keys = confirm(&params, active_batch_id)?;
+        *state = Some(Published {
+            params,
+            active: active_batch_id,
+            auth_keys,
+            roots,
+            stage: BeaconReceiptStage::Confirmed,
+        });
+    }
+    let Some(Published {
+        params,
+        active,
+        auth_keys,
+        roots,
+        stage,
+    }) = state
+    else {
+        unreachable!()
+    };
+    if *stage == BeaconReceiptStage::CheckPublication {
+        if active.is_some() && confirm(params, *active)? != *auth_keys {
+            return Err("beacon committee changed during acceptance".into());
+        }
+        crate::signer_beacon::recover_persisted_receipt(
+            chain,
+            data,
+            dir,
+            params,
+            *active,
+            Some(*roots),
+        )?;
+        *stage = BeaconReceiptStage::AwaitingHead;
+    }
+    if *stage == BeaconReceiptStage::AwaitingHead {
+        // If confirmation fails, another publisher may replace this batch before retry.
+        *stage = BeaconReceiptStage::CheckPublication;
+        if confirm(params, *active)? != *auth_keys {
+            return Err("beacon committee changed during acceptance".into());
+        }
+        *stage = BeaconReceiptStage::Confirmed;
+    }
+    Ok(Reply::BeaconAccepted {
+        share_root: roots.share.into(),
+        dealer_transcript_root: roots.transcript.into(),
+    })
 }
 
 /// Outcome of [`WorkerNetwork::reconcile_rotation`] (`P1-5`, `P2-1`).
@@ -2801,7 +2923,13 @@ impl WorkerNetwork {
                     )?;
                 }
                 // Finish disk persistence before starting the final 8-second head challenge.
-                let (root, tr_root) = staged_accept.finish(&chain_id, &v.data, dir)?;
+                let published = staged_accept.publish(&chain_id, &v.data, dir)?;
+                published.cleanup?;
+                if published.revealed {
+                    return Err(
+                        "cannot issue a pending acceptance for an already-revealed beacon batch".into(),
+                    );
+                }
                 let (fresh_head, _, fresh_auth_pks) = self.confirm_beacon_committee_and_batch(
                     v,
                     &params,
@@ -2813,8 +2941,8 @@ impl WorkerNetwork {
                 }
                 fresh_head.still_fresh()?;
                 return Ok(Reply::BeaconAccepted {
-                    share_root: ByteArray::new(root),
-                    dealer_transcript_root: ByteArray::new(tr_root),
+                    share_root: published.roots.share.into(),
+                    dealer_transcript_root: published.roots.transcript.into(),
                 });
             }
             Job::BeaconAcceptBegin {
@@ -2880,142 +3008,21 @@ impl WorkerNetwork {
                 active_batch_id,
             } => {
                 let dir = self.beacon_member(v)?;
-                let finished = match live.staged_beacon_accept.take() {
-                    Some(StagedBeaconAcceptState::Collecting(staged_accept)) => {
-                        if staged_accept.batch_id() != batch_id {
-                            return Err("mismatched BeaconAcceptFinish batch_id".into());
-                        }
-                        let params = staged_accept.params().clone();
-                        let staged_active_batch_id = staged_accept.active_batch_id();
-                        let verified_auth_pks = staged_accept.verified_auth_pks().clone();
-                        // Persist the files before the final head challenge. Retaining the receipt
-                        // in `live` lets a failed confirmation retry without writing them again.
-                        let (share_root, dealer_transcript_root) =
-                            staged_accept.finish(&chain_id, &v.data, dir)?;
-                        StagedBeaconAcceptState::Finished {
-                            params,
-                            active_batch_id: staged_active_batch_id,
-                            verified_auth_pks,
-                            share_root,
-                            dealer_transcript_root,
-                            confirmed: false,
-                        }
-                    }
-                    Some(StagedBeaconAcceptState::Finished {
-                        params,
-                        active_batch_id: staged_active_batch_id,
-                        verified_auth_pks,
-                        share_root,
-                        dealer_transcript_root,
-                        confirmed,
-                    }) => {
-                        if params.batch_id != batch_id {
-                            return Err("mismatched BeaconAcceptFinish batch_id".into());
-                        }
-                        StagedBeaconAcceptState::Finished {
-                            params,
-                            active_batch_id: staged_active_batch_id,
-                            verified_auth_pks,
-                            share_root,
-                            dealer_transcript_root,
-                            confirmed,
-                        }
-                    }
-                    None => {
-                        // `P2-7`: Reconnected worker recovering a batch already persisted to disk
-                        // before its pipe dropped — validate persisted header + round shares and
-                        // re-confirm committee & batch eligibility against a fresh finalized head.
-                        let params = finish_params
-                            .ok_or_else(|| "no active BeaconAcceptBegin stream".to_string())?;
-                        if params.batch_id != batch_id {
-                            return Err("mismatched BeaconAcceptFinish batch_id".into());
-                        }
-                        if active_batch_id.is_some() {
-                            // Older batch files can be erased only under a confirmed cutoff.
-                            self.confirm_beacon_committee_and_batch(
-                                v, &params, active_batch_id, true,
-                            )?;
-                        }
-                        let (share_root, dealer_transcript_root) =
-                            crate::signer_beacon::recover_persisted_accept_at_head(
-                                &chain_id, &v.data, dir, &params, active_batch_id,
-                            )?;
-                        let (head, _, fresh_auth_pks) = self
-                            .confirm_beacon_committee_and_batch(v, &params, active_batch_id, true)?;
-                        head.still_fresh()?;
-                        live.staged_beacon_accept = Some(StagedBeaconAcceptState::Finished {
-                            params,
-                            active_batch_id,
-                            verified_auth_pks: fresh_auth_pks,
-                            share_root,
-                            dealer_transcript_root,
-                            confirmed: true,
-                        });
-                        return Ok(Reply::BeaconAccepted {
-                            share_root: ByteArray::new(share_root),
-                            dealer_transcript_root: ByteArray::new(dealer_transcript_root),
-                        });
-                    }
-                };
-                let StagedBeaconAcceptState::Finished {
-                    params,
+                return finish_beacon_accept(
+                    &mut live.staged_beacon_accept,
+                    &chain_id,
+                    &v.data,
+                    dir,
+                    batch_id,
+                    finish_params,
                     active_batch_id,
-                    verified_auth_pks,
-                    share_root,
-                    dealer_transcript_root,
-                    confirmed,
-                } = finished
-                else {
-                    unreachable!();
-                };
-                if confirmed {
-                    // `P2-7`: Already confirmed this batch — retain cached receipt so any full or
-                    // subset driver retry remains 100% idempotent without redundant head fetches.
-                    live.staged_beacon_accept = Some(StagedBeaconAcceptState::Finished {
-                        params,
-                        active_batch_id,
-                        verified_auth_pks,
-                        share_root,
-                        dealer_transcript_root,
-                        confirmed: true,
-                    });
-                    return Ok(Reply::BeaconAccepted {
-                        share_root: ByteArray::new(share_root),
-                        dealer_transcript_root: ByteArray::new(dealer_transcript_root),
-                    });
-                }
-                let confirm_res = self
-                    .confirm_beacon_committee_and_batch(v, &params, active_batch_id, true)
-                    .and_then(|(head, _, fresh_auth_pks)| {
-                        if fresh_auth_pks != verified_auth_pks {
-                            return Err("beacon committee changed during acceptance".into());
-                        }
+                    |params, active| {
+                        let (head, _, keys) =
+                            self.confirm_beacon_committee_and_batch(v, params, active, true)?;
                         head.still_fresh()?;
-                        Ok(())
-                    });
-                if let Err(err) = confirm_res {
-                    live.staged_beacon_accept = Some(StagedBeaconAcceptState::Finished {
-                        params,
-                        active_batch_id,
-                        verified_auth_pks,
-                        share_root,
-                        dealer_transcript_root,
-                        confirmed: false,
-                    });
-                    return Err(err);
-                }
-                live.staged_beacon_accept = Some(StagedBeaconAcceptState::Finished {
-                    params,
-                    active_batch_id,
-                    verified_auth_pks,
-                    share_root,
-                    dealer_transcript_root,
-                    confirmed: true,
-                });
-                return Ok(Reply::BeaconAccepted {
-                    share_root: ByteArray::new(share_root),
-                    dealer_transcript_root: ByteArray::new(dealer_transcript_root),
-                });
+                        Ok(keys)
+                    },
+                );
             }
             Job::BeaconSign {
                 params,
@@ -3989,6 +3996,98 @@ mod tests {
         let mut trailing = explicit_null.clone();
         trailing.push(0);
         assert!(decode_worker_job(&trailing).is_err());
+    }
+
+    #[test]
+    fn legacy_beacon_finish_retries_published_cleanup_without_redealing() {
+        use crate::signer_beacon::tests::verified_test_dealing;
+        let chain = "compact-finish-retry";
+        let dir =
+            std::env::temp_dir().join(format!("qtn-beacon-compact-retry-{}", std::process::id()));
+        let member =
+            SignerVaultData::generate_fresh_vetkd(1, 1, Zeroizing::new(vec![]), BTreeMap::new());
+        let (old_root, _) = verified_test_dealing(chain, &member)()
+            .finish(chain, &member, &dir)
+            .unwrap();
+        let header = dir.join("batch-9.vault");
+        let old_header = std::fs::read(&header).unwrap();
+        let busy = dir.join(format!(
+            "batch-9.g{}.r10.share",
+            hex::encode(&old_root[..8])
+        ));
+        std::fs::remove_file(&busy).unwrap();
+        std::fs::create_dir(&busy).unwrap();
+        std::fs::write(busy.join("busy"), b"hold").unwrap();
+
+        let stream = verified_test_dealing(chain, &member)();
+        let params = stream.params().clone();
+        let auth_keys = stream.verified_auth_pks().clone();
+        let mut state = Some(StagedBeaconAcceptState::Collecting(stream));
+        let old_wire = hex::decode("a172426561636f6e41636365707446696e697368a1182d09").unwrap();
+        let head_ready = std::cell::Cell::new(false);
+        let confirmations = std::cell::Cell::new(0);
+        let mut finish = || {
+            let Job::BeaconAcceptFinish {
+                batch_id,
+                finish_params,
+                active_batch_id,
+            } = decode_worker_job(&old_wire).unwrap()
+            else {
+                panic!("old client finish did not decode")
+            };
+            finish_beacon_accept(
+                &mut state,
+                chain,
+                &member,
+                &dir,
+                batch_id,
+                finish_params,
+                active_batch_id,
+                |p, active| {
+                    assert_eq!(p, &params);
+                    assert_eq!(active, None);
+                    confirmations.set(confirmations.get() + 1);
+                    if !head_ready.get() {
+                        return Err("finalized head unavailable".into());
+                    }
+                    Ok(auth_keys.clone())
+                },
+            )
+        };
+        for _ in 0..2 {
+            assert!(finish()
+                .err()
+                .unwrap()
+                .contains("BEACON_SHARE_ERASURE_FAILED"));
+        }
+        assert_eq!(confirmations.get(), 0);
+        // Another publisher with identical params must never supply this stream's receipt.
+        let new_header = std::fs::read(&header).unwrap();
+        std::fs::write(&header, old_header).unwrap();
+        assert!(finish()
+            .err()
+            .unwrap()
+            .contains("differs from the published acceptance"));
+        std::fs::write(&header, new_header).unwrap();
+        std::fs::remove_dir_all(&busy).unwrap();
+
+        assert_eq!(finish().err().unwrap(), "finalized head unavailable");
+        head_ready.set(true);
+        let expected =
+            crate::signer_beacon::recover_persisted_accept(chain, &member, &dir, &params).unwrap();
+        assert_ne!(expected.0, old_root);
+        for _ in 0..2 {
+            let Reply::BeaconAccepted {
+                share_root,
+                dealer_transcript_root,
+            } = finish().unwrap()
+            else {
+                panic!("expected a receipt")
+            };
+            assert_eq!((*share_root, *dealer_transcript_root), expected);
+        }
+        assert_eq!(confirmations.get(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn realistic_full_size_contribution(node: u32) -> Contribution {

@@ -296,15 +296,15 @@ fn address(tag: u8, epoch: u64, id: u64, master: &[u8; 32]) -> SlotKey {
 
 /// For old headerless bindings only. A decision stored in the binding cannot select its owner.
 fn unique_wal_owners<'a>(
-    sessions: &BTreeSet<u64>,
-    unkeyed_sessions: &BTreeSet<u64>,
+    sessions: &BTreeMap<u64, (u64, u64)>,
+    unkeyed_sessions: &BTreeMap<u64, u64>,
     frames: impl Iterator<Item = &'a ConsumedNonceFrame>,
 ) -> Result<BTreeMap<u64, [u8; 32]>, String> {
     let mut owners = BTreeMap::new();
-    for frame in frames {
-        if sessions.contains(&frame.primary_id)
-            && (unkeyed_sessions.contains(&frame.primary_id)
-                || owners.insert(frame.primary_id, frame.key_id).is_some())
+    for f in frames {
+        if sessions.get(&f.primary_id) == Some(&(f.epoch, u64::from(f.bitmap)))
+            && (unkeyed_sessions.get(&f.primary_id) == Some(&f.epoch)
+                || owners.insert(f.primary_id, f.key_id).is_some())
         {
             return Err("VETKD_LEGACY_BINDING_OWNER_AMBIGUOUS".into());
         }
@@ -313,6 +313,65 @@ fn unique_wal_owners<'a>(
 }
 
 impl<E: StorageContext> IsolatedSignerVault<E> {
+    fn epoch_legacy_owner(&self, epoch: u64) -> Option<[u8; 32]> {
+        [self.legacy_owner, self.staged_legacy_owner]
+            .into_iter()
+            .flatten()
+            .find_map(|(header_epoch, owner)| (header_epoch == epoch).then_some(owner))
+    }
+
+    fn stored_legacy_owner(&self, sid: u64) -> Result<Option<[u8; 32]>, String> {
+        self.vault_meta
+            .as_ref()
+            .ok_or("missing vault")?
+            .get(&U64::new(VETKD_BINDING_OWNER_PREFIX, sid))
+            .map(|v| {
+                v.as_slice()
+                    .try_into()
+                    .map_err(|_| "invalid legacy binding owner".into())
+            })
+            .transpose()
+    }
+
+    fn pinned_legacy_owner(
+        &self,
+        epoch: u64,
+        stored: Option<[u8; 32]>,
+    ) -> Result<Option<[u8; 32]>, String> {
+        let header = self.epoch_legacy_owner(epoch);
+        if matches!((stored, header), (Some(a), Some(b)) if a != b) {
+            return Err("VETKD_DERIVED_BINDING_CONFLICT".into());
+        }
+        Ok(stored.or(header))
+    }
+
+    pub(super) fn resolve_legacy_owner(
+        &self,
+        b: &VetKdDerivedBinding,
+    ) -> Result<Option<[u8; 32]>, String> {
+        if let Some(owner) =
+            self.pinned_legacy_owner(b.epoch, self.stored_legacy_owner(b.session_id)?)?
+        {
+            return Ok(Some(owner));
+        }
+        let Ok(slot) = u32::try_from(b.slot_id) else {
+            return Ok(None);
+        };
+        let mut candidates = self
+            .journal_index
+            .epoch_slots
+            .range((b.epoch, slot, [0; 32])..=(b.epoch, slot, [255; 32]))
+            .filter_map(|((_, _, key), &sid)| (sid == b.session_id).then_some(*key));
+        let first = candidates.next();
+        if first.is_some()
+            && (candidates.next().is_some()
+                || self.legacy_vetkd_sessions.get(&b.session_id) == Some(&b.epoch))
+        {
+            return Err("VETKD_LEGACY_BINDING_OWNER_AMBIGUOUS".into());
+        }
+        Ok(first)
+    }
+
     /// Upgrade retained pre-owner records before any recovery deletion. Only sessions without
     /// an authenticated epoch header need the single pass over the historical reservations.
     pub(super) async fn recover_legacy_binding_owners(&mut self) -> Result<(), String> {
@@ -320,52 +379,40 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             return Ok(());
         }
         let meta = self.vault_meta.as_ref().ok_or("missing vault")?;
-        let bindings: Vec<_> = meta
+        let mut unresolved = BTreeMap::new();
+        let mut upgrades = Vec::new();
+        for key in meta
             .keys()
-            .filter(|k| {
-                k.prefix() == VETKD_DERIVED_BINDING_PREFIX
-                    && meta
-                        .get(&U64::new(VETKD_BINDING_OWNER_PREFIX, k.value()))
-                        .is_none()
-            })
-            .map(|k| {
-                self.read_legacy_binding(k.value())?
-                    .ok_or_else(|| "missing binding".to_owned())
-            })
-            .collect::<Result<_, String>>()?;
-        if bindings.is_empty() {
-            return Ok(());
-        }
-        let mut headers = BTreeMap::new();
-        for data in std::iter::once(&self.data).chain(self.staged.as_ref()) {
-            if let Some(raw) = &data.vetkd_mp12_payload {
-                if let Some(id) = qtn_core::pq_vetkd::vetkd_vault_master_id(raw)? {
-                    headers.insert(data.epoch, id);
+            .filter(|k| k.prefix() == VETKD_DERIVED_BINDING_PREFIX)
+        {
+            let sid = key.value();
+            let b = self.read_legacy_binding(sid)?.ok_or("missing binding")?;
+            let stored = self.stored_legacy_owner(sid)?;
+            if let Some(owner) = self.pinned_legacy_owner(b.epoch, stored)? {
+                if let Some(frame) = self.journal_index.derived.get(&(owner, sid)) {
+                    check_binding(frame, &b)?;
                 }
+                if stored.is_none() {
+                    upgrades.push((U64::new(VETKD_BINDING_OWNER_PREFIX, sid), owner));
+                }
+            } else {
+                unresolved.insert(sid, (b.epoch, b.slot_id));
             }
         }
-        let unresolved: BTreeSet<_> = bindings
-            .iter()
-            .filter(|binding| !headers.contains_key(&binding.epoch))
-            .map(|binding| binding.session_id)
-            .collect();
-        let inferred = if unresolved.is_empty() {
-            BTreeMap::new()
-        } else {
-            unique_wal_owners(
+        if !unresolved.is_empty() {
+            for (sid, owner) in unique_wal_owners(
                 &unresolved,
                 &self.legacy_vetkd_sessions,
                 self.journal_index.derived.values(),
-            )?
-        };
-        let mut upgrades = Vec::new();
-        for binding in bindings {
-            let sid = binding.session_id;
-            if let Some(&owner) = headers.get(&binding.epoch).or_else(|| inferred.get(&sid)) {
-                if let Some(frame) = self.journal_index.derived.get(&(owner, sid)) {
-                    check_binding(frame, &binding)?;
-                    upgrades.push((U64::new(VETKD_BINDING_OWNER_PREFIX, sid), owner));
-                }
+            )? {
+                let b = self.read_legacy_binding(sid)?.ok_or("missing binding")?;
+                let frame = self
+                    .journal_index
+                    .derived
+                    .get(&(owner, sid))
+                    .ok_or("missing WAL reservation")?;
+                check_binding(frame, &b)?;
+                upgrades.push((U64::new(VETKD_BINDING_OWNER_PREFIX, sid), owner));
             }
         }
         if !upgrades.is_empty() {
@@ -389,27 +436,16 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         binding: &VetKdDerivedBinding,
     ) -> Result<Option<ConsumedNonceFrame>, String> {
         let sid = binding.session_id;
-        let meta = self.vault_meta.as_ref().ok_or("missing vault")?;
-        let Some(raw) = meta.get(&U64::new(VETKD_BINDING_OWNER_PREFIX, sid)) else {
+        let Some(owner) = self.resolve_legacy_owner(binding)? else {
             return Ok(None);
         };
-        let owner: [u8; 32] = raw
-            .as_slice()
-            .try_into()
-            .map_err(|_| "invalid legacy binding owner")?;
+        // A keyed WAL reserves (master, session) for the master's lifetime. Once the
+        // owner is known, a disagreement with that reservation must remain an error.
         let Some(frame) = self.journal_index.derived.get(&(owner, sid)) else {
             return Ok(None);
         };
         check_binding(frame, binding)?;
         Ok(Some(*frame))
-    }
-
-    fn legacy_binding_frame(
-        &self,
-        binding: &VetKdDerivedBinding,
-    ) -> Result<ConsumedNonceFrame, String> {
-        self.find_legacy_reservation(binding)?
-            .ok_or_else(|| "VETKD_LEGACY_BINDING_OWNER_AMBIGUOUS".into())
     }
 
     pub(super) fn legacy_binding_for_frame(
@@ -419,7 +455,10 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         let Some(binding) = self.read_legacy_binding(frame.primary_id)? else {
             return Ok(None);
         };
-        Ok((self.legacy_binding_frame(&binding)? == *frame).then_some(binding))
+        if binding.epoch != frame.epoch || binding.slot_id != u64::from(frame.bitmap) {
+            return Ok(None);
+        }
+        Ok((self.find_legacy_reservation(&binding)? == Some(*frame)).then_some(binding))
     }
 
     async fn slot_blob_names(&self) -> Result<Vec<Vec<u8>>, String> {
@@ -430,20 +469,52 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
     }
 
-    /// Standalone legacy metadata records may predate keyed WAL reservations. Expire
-    /// those records only if no dispute file needs their binding as evidence.
-    pub(super) async fn check_unreserved_legacy_expiry(
+    // A filename pins the epoch and master but has no slot number. An exact scoped
+    // binding takes precedence. Preserve genuinely unattributed files for recovery.
+    fn dispute_has_binding(&self, epoch: u64, sid: u64, master: &[u8; 32]) -> Result<bool, String> {
+        if self
+            .scoped_cache
+            .bindings
+            .contains_key(&address(BINDING, epoch, sid, master))
+        {
+            return Ok(true);
+        }
+        let Some(b) = self.read_legacy_binding(sid)? else {
+            return Ok(false);
+        };
+        if b.epoch != epoch {
+            return Ok(false);
+        }
+        if let Some(owner) = self.resolve_legacy_owner(&b)? {
+            if &owner != master {
+                return Ok(false);
+            }
+            if let Some(frame) = self.journal_index.derived.get(&(owner, sid)) {
+                check_binding(frame, &b)?;
+                return Ok(true);
+            }
+        }
+        Err("VETKD_LEGACY_BINDING_OWNER_AMBIGUOUS".into())
+    }
+
+    pub(super) async fn check_unreserved_legacy_evidence(
         &self,
         sessions: &BTreeSet<u64>,
     ) -> Result<(), String> {
-        if !sessions.is_empty()
-            && self.slot_blob_names().await?.iter().any(|name| {
-                name.len() == 49
-                    && matches!(name[0], DISPUTE_INPUT | DISPUTE_PROOF)
-                    && sessions.contains(&u64::from_be_bytes(name[9..17].try_into().unwrap()))
-            })
-        {
-            return Err("VETKD_LEGACY_BINDING_OWNER_AMBIGUOUS".into());
+        if sessions.is_empty() {
+            return Ok(());
+        }
+        for name in self.slot_blob_names().await? {
+            if name.len() == 49 && matches!(name[0], DISPUTE_INPUT | DISPUTE_PROOF) {
+                let sid = u64::from_be_bytes(name[9..17].try_into().unwrap());
+                if sessions.contains(&sid) {
+                    self.dispute_has_binding(
+                        u64::from_be_bytes(name[1..9].try_into().unwrap()),
+                        sid,
+                        name[17..].try_into().unwrap(),
+                    )?;
+                }
+            }
         }
         Ok(())
     }
@@ -652,23 +723,11 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             let mut obsolete = Vec::new();
             for name in blobs {
                 if name.len() == 49 && matches!(name[0], DISPUTE_INPUT | DISPUTE_PROOF) {
-                    let mut key: [u8; 49] = name.as_slice().try_into().unwrap();
-                    key[0] = BINDING;
                     let blob_epoch = u64::from_be_bytes(name[1..9].try_into().unwrap());
                     let sid = u64::from_be_bytes(name[9..17].try_into().unwrap());
                     let master: [u8; 32] = name[17..49].try_into().unwrap();
-                    // Scoped masters may reuse the same session number. Consult the legacy
-                    // record only when this exact scoped binding is absent.
-                    let has_binding = if self.scoped_cache.bindings.contains_key(&SlotKey::new(key))
-                    {
-                        true
-                    } else if let Some(binding) = self.read_legacy_binding(sid)? {
-                        let owner = self.legacy_binding_frame(&binding)?;
-                        owner.key_id == master && owner.epoch == blob_epoch
-                    } else {
-                        false
-                    };
-                    let mut proof_name = key;
+                    let has_binding = self.dispute_has_binding(blob_epoch, sid, &master)?;
+                    let mut proof_name: [u8; 49] = name.as_slice().try_into().unwrap();
                     proof_name[0] = DISPUTE_PROOF;
                     let superseded_input = name[0] == DISPUTE_INPUT
                         && (blob_epoch < cur_epoch || local_epoch_erased)
@@ -2004,8 +2063,11 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 Err("VETKD_DERIVED_BINDING_CONFLICT".into())
             };
         }
-        if let Some(raw) = &self.data.vetkd_mp12_payload {
-            if qtn_core::pq_vetkd::vetkd_vault_master_id(raw)?.is_some_and(|id| id != frame.key_id)
+        if self.data.vetkd_mp12_payload.is_some() {
+            if self.data.epoch != frame.epoch
+                || self
+                    .legacy_owner
+                    .is_some_and(|pin| pin != (frame.epoch, frame.key_id))
             {
                 return Err("VETKD_DERIVED_BINDING_CONFLICT".into());
             }
@@ -2376,6 +2438,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             }
         }
         self.cached_vetkd_share = None;
+        self.legacy_owner = None; // Scoped generation has no monolithic header.
         self.data = next;
         self.poisoned = false;
 
@@ -2660,15 +2723,23 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         {
             let meta = self.vault_meta.as_ref().ok_or("missing vault")?;
             let mut out = Vec::new();
+            let mut standalone = BTreeSet::new();
             for k in meta
                 .keys()
                 .filter(|k| k.prefix() == VETKD_DERIVED_BINDING_PREFIX)
             {
-                let b = self.read_legacy_binding(k.value())?.ok_or("missing binding")?;
+                let b = self
+                    .read_legacy_binding(k.value())?
+                    .ok_or("missing binding")?;
                 if b.epoch == self.data.epoch && !b.public_tpk_verified {
-                    out.push(self.legacy_binding_frame(&b)?);
+                    if let Some(frame) = self.find_legacy_reservation(&b)? {
+                        out.push(frame);
+                    } else {
+                        standalone.insert(b.session_id);
+                    }
                 }
             }
+            self.check_unreserved_legacy_evidence(&standalone).await?;
             out
         } else {
             return Ok(Vec::new());
@@ -2702,8 +2773,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                     r.ciphertext.as_ref(),
                 )
                 .await?;
-            let bytes =
-                cbor2::to_canonical_vec(&(&r.input, &proof)).map_err(|e| e.to_string())?;
+            let bytes = cbor2::to_canonical_vec(&(&r.input, &proof)).map_err(|e| e.to_string())?;
             self.write_dispute_blob(DISPUTE_PROOF, &f, &bytes).await?;
             preserved.push(f);
         }
@@ -5421,13 +5491,32 @@ mod tests {
 
     #[test]
     fn shared_sid_first_load_of_imported_master_after_legacy_rotation() {
+        check_old_vault_upgrade(true, false);
+    }
+
+    #[test]
+    fn standalone_legacy_binding_without_owner_survives_scoped_sid_reuse() {
+        check_old_vault_upgrade(false, false);
+    }
+
+    #[test]
+    fn standalone_legacy_binding_with_owner_survives_scoped_sid_reuse() {
+        check_old_vault_upgrade(false, true);
+    }
+
+    fn check_old_vault_upgrade(reserved: bool, header_has_owner: bool) {
         let (mut data, rho, mut fixtures) = fixture(1);
         let (old, k0, b0) = fixtures.pop().unwrap();
-        data.vetkd_mp12_payload = Some(ByteBuf::from(
-            try_replica_vetkd_share_to_vault_bytes(&old)
-                .unwrap()
-                .to_vec(),
-        ));
+        let mut payload = try_replica_vetkd_share_to_vault_bytes(&old).unwrap();
+        if !header_has_owner {
+            let mut header: cbor2::Value = cbor2::from_slice(&payload).unwrap();
+            let cbor2::Value::Map(fields) = &mut header else {
+                panic!("expected a vault map")
+            };
+            fields.retain(|(key, _)| key != &cbor2::Value::from(10u8));
+            payload = Zeroizing::new(cbor2::to_canonical_vec(&header).unwrap());
+        }
+        data.vetkd_mp12_payload = Some(ByteBuf::from(std::mem::take(&mut *payload)));
         let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(633);
         let books = setup_pairwise_prf_network(3, &mut rng);
         let (mpk, shares) =
@@ -5450,11 +5539,47 @@ mod tests {
             )
             .await
             .unwrap();
-            v.record_authorized(k0).await.unwrap();
-            v.record_frame_binding(&k0, &b0).await.unwrap();
-            v.write_dispute_blob(DISPUTE_PROOF, &k0, b"retained K0 proof")
-                .await
-                .unwrap();
+            if reserved {
+                v.record_authorized(k0).await.unwrap();
+            } else {
+                // Metadata alone has no authority to retire the physical slot.
+                let expired = VetKdDerivedBinding {
+                    session_id: 99,
+                    retain_through: 1,
+                    ..b0.clone()
+                };
+                v.record_vetkd_derived_binding(&expired).await.unwrap();
+                v.checkpoint(2, [0x50; 32], 0, [0x44; 32]).await.unwrap();
+                assert!(v.read_legacy_binding(99).unwrap().is_none());
+                assert!(v.has_slot_record(&old, b0.slot_id));
+            }
+            v.record_vetkd_derived_binding(&b0).await.unwrap();
+            assert_eq!(
+                v.stored_legacy_owner(b0.session_id).unwrap(),
+                (reserved || header_has_owner).then_some(k0.key_id)
+            );
+            // The old public writer and the immediately following first load must agree.
+            let share = v.load_cached_vetkd_share(1, &old.mpk).unwrap();
+            assert_eq!(
+                share
+                    .runtime_slots
+                    .lock()
+                    .unwrap()
+                    .consumed_slots
+                    .contains_key(&b0.slot_id),
+                reserved
+            );
+            if reserved {
+                v.write_dispute_blob(DISPUTE_PROOF, &k0, b"retained K0 proof")
+                    .await
+                    .unwrap();
+            } else {
+                assert!(v
+                    .preserve_dispute_proofs(&BTreeMap::new())
+                    .await
+                    .unwrap()
+                    .is_empty());
+            }
             v.rotate_epoch(
                 2,
                 vec![],
@@ -5475,6 +5600,12 @@ mod tests {
             v.write_dispute_blob(DISPUTE_INPUT, &k1, b"unfinished K1 input")
                 .await
                 .unwrap();
+            if !header_has_owner {
+                // Pre-owner versions persisted no sidecar. The old header is gone at cutover.
+                let mut meta = v.take_vault_meta().unwrap();
+                meta.remove(&U64::new(VETKD_BINDING_OWNER_PREFIX, b0.session_id));
+                v.vault_meta = Some(meta.sync().await.unwrap());
+            }
             drop(v);
 
             let mut v = IsolatedSignerVault::open_with_rounds(
@@ -5490,12 +5621,22 @@ mod tests {
                 .unwrap();
             assert!(!loaded.has_available_slot(0));
             assert!(v.frame_binding(&k1).unwrap().is_none());
-            assert_eq!(v.frame_binding(&k0).unwrap().as_ref(), Some(&b0));
-            assert!(v.read_dispute_blob(DISPUTE_INPUT, &k1).await.is_err());
             assert_eq!(
-                &*v.read_dispute_blob(DISPUTE_PROOF, &k0).await.unwrap(),
-                b"retained K0 proof"
+                v.load_vetkd_derived_binding(b0.session_id, &b0.decision)
+                    .unwrap()
+                    .as_ref(),
+                Some(&b0)
             );
+            if reserved {
+                assert_eq!(v.frame_binding(&k0).unwrap().as_ref(), Some(&b0));
+            }
+            assert!(v.read_dispute_blob(DISPUTE_INPUT, &k1).await.is_err());
+            if reserved {
+                assert_eq!(
+                    &*v.read_dispute_blob(DISPUTE_PROOF, &k0).await.unwrap(),
+                    b"retained K0 proof"
+                );
+            }
             let b1 = VetKdDerivedBinding {
                 decision: k1.binding_digest.into(),
                 epoch: 2,
@@ -5507,11 +5648,148 @@ mod tests {
                 .await
                 .unwrap();
             v.checkpoint(102, [0x55; 32], 0, [0x44; 32]).await.unwrap();
-            assert!(v.frame_binding(&k0).unwrap().is_none());
+            assert!(v.read_legacy_binding(b0.session_id).unwrap().is_none());
             assert_eq!(v.frame_binding(&k1).unwrap().as_ref(), Some(&b1));
             assert_eq!(
                 &*v.read_dispute_blob(DISPUTE_PROOF, &k1).await.unwrap(),
                 b"retained K1 proof"
+            );
+        });
+    }
+
+    #[test]
+    fn legacy_header_owner_tracks_a_replaced_generation() {
+        let (mut data, rho, mut fixtures) = fixture(1);
+        let (old, f0, b0) = fixtures.pop().unwrap();
+        let mut raw = try_replica_vetkd_share_to_vault_bytes(&old).unwrap();
+        data.vetkd_mp12_payload = Some(ByteBuf::from(std::mem::take(&mut *raw)));
+        let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(639);
+        let books = setup_pairwise_prf_network(3, &mut rng);
+        let (mpk, replicas) =
+            run_pq_vetkd_dkg_with_rho(2, 2, &[1, 2, 3], 1, &books, rho, &mut rng).unwrap();
+        let id = mpk.master_key_id().unwrap();
+        assert_ne!(f0.key_id, id);
+        let mut next = try_replica_vetkd_share_to_vault_bytes(&replicas[&1]).unwrap();
+        let (ek, dk) = ml_kem_768::KG::keygen_from_seed([0x75; 32], [0x76; 32]);
+        deterministic::Runner::seeded(639).start(|ctx| async move {
+            let mut v = IsolatedSignerVault::create_with_rounds(
+                ctx.child("first"),
+                "new-owner",
+                data,
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            v.record_vetkd_derived_binding(&b0).await.unwrap();
+            let reads = LEGACY_HEADER_READS.get();
+            v.install_rotation(
+                2,
+                vec![],
+                vec![],
+                Some(ByteBuf::from(std::mem::take(&mut *next))),
+                [0x66; 32],
+                books[&1].peer_seeds.clone(),
+                ek.into_bytes(),
+                Zeroizing::new(dk.into_bytes()),
+                None,
+                b"pass",
+            )
+            .await
+            .unwrap();
+            let b1 = VetKdDerivedBinding {
+                epoch: 2,
+                session_id: 2,
+                ..b0.clone()
+            };
+            v.record_vetkd_derived_binding(&b1).await.unwrap();
+            assert_eq!(LEGACY_HEADER_READS.get(), reads + 1);
+            assert_eq!(
+                v.stored_legacy_owner(b0.session_id).unwrap(),
+                Some(f0.key_id)
+            );
+            assert_eq!(v.stored_legacy_owner(b1.session_id).unwrap(), Some(id));
+            drop(v);
+            let v = IsolatedSignerVault::open_with_rounds(
+                ctx.child("reopened"),
+                "new-owner",
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            assert_eq!(v.epoch_legacy_owner(2), Some(id));
+            assert_eq!(
+                v.stored_legacy_owner(b0.session_id).unwrap(),
+                Some(f0.key_id)
+            );
+        });
+    }
+
+    #[test]
+    fn standalone_legacy_binding_expires_independently_of_scoped_evidence_in_same_epoch() {
+        let (data, rho, fixtures) = fixture(2);
+        deterministic::Runner::seeded(636).start(|ctx| async move {
+            let mut v = IsolatedSignerVault::create_with_rounds(
+                ctx.child("writer"),
+                "standalone-scope",
+                data,
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            let (_, legacy, b0) = &fixtures[0];
+            let (rep, scoped, template) = &fixtures[1];
+            let b1 = VetKdDerivedBinding {
+                retain_through: 200,
+                ..template.clone()
+            };
+            v.write_legacy_binding(b0, Some(legacy.key_id))
+                .await
+                .unwrap();
+            let anchor = rep.public_anchor.anchor_commitment(1, 1).unwrap();
+            v.import_vetkd_master(&scoped.key_id, &rho, &anchor, rep)
+                .await
+                .unwrap();
+            v.record_authorized(*scoped).await.unwrap();
+            v.record_frame_binding(scoped, &b1).await.unwrap();
+            v.write_dispute_blob(DISPUTE_PROOF, scoped, b"scoped evidence")
+                .await
+                .unwrap();
+            drop(v);
+            let mut v = IsolatedSignerVault::open_with_rounds(
+                ctx.child("reader"),
+                "standalone-scope",
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            v.checkpoint(102, [0x55; 32], 0, [0x44; 32]).await.unwrap();
+            assert!(v.read_legacy_binding(b0.session_id).unwrap().is_none());
+            assert_eq!(v.frame_binding(scoped).unwrap().as_ref(), Some(&b1));
+            assert_eq!(
+                &*v.read_dispute_blob(DISPUTE_PROOF, scoped).await.unwrap(),
+                b"scoped evidence"
+            );
+
+            // A legacy file in the standalone record's own namespace still needs attribution.
+            v.write_legacy_binding(b0, Some(legacy.key_id))
+                .await
+                .unwrap();
+            v.write_dispute_blob(DISPUTE_PROOF, legacy, b"unattributed evidence")
+                .await
+                .unwrap();
+            assert!(v
+                .checkpoint(103, [0x56; 32], 0, [0x44; 32])
+                .await
+                .unwrap_err()
+                .contains("OWNER_AMBIGUOUS"));
+            assert!(v.read_legacy_binding(b0.session_id).unwrap().is_some());
+            assert_eq!(
+                &*v.read_dispute_blob(DISPUTE_PROOF, legacy).await.unwrap(),
+                b"unattributed evidence"
             );
         });
     }
@@ -5537,14 +5815,36 @@ mod tests {
                 ..frame
             })
             .collect();
-        let wanted: BTreeSet<_> = (1..=4096).step_by(4).collect();
+        let wanted: BTreeMap<_, _> = (1..=4096)
+            .step_by(4)
+            .map(|sid| (sid, (1, sid - 1)))
+            .collect();
         let mut visits = 0;
-        let unkeyed = BTreeSet::new();
+        let unkeyed = BTreeMap::new();
         let owners =
             unique_wal_owners(&wanted, &unkeyed, frames.iter().inspect(|_| visits += 1)).unwrap();
         assert_eq!(visits, frames.len());
         assert_eq!(owners.len(), wanted.len());
-        assert!(wanted.iter().all(|sid| owners[sid] == frame.key_id));
+        assert!(wanted.keys().all(|sid| owners[sid] == frame.key_id));
+        let different_epoch = ConsumedNonceFrame {
+            epoch: 2,
+            key_id: [8; 32],
+            ..frame
+        };
+        let different_slot = ConsumedNonceFrame {
+            bitmap: 2,
+            key_id: [9; 32],
+            ..frame
+        };
+        assert_eq!(
+            unique_wal_owners(
+                &wanted,
+                &BTreeMap::from([(frame.primary_id, 3)]),
+                frames.iter().chain([&different_epoch, &different_slot])
+            )
+            .unwrap(),
+            owners
+        );
         let second = ConsumedNonceFrame {
             key_id: [9; 32],
             ..frame
@@ -5552,8 +5852,12 @@ mod tests {
         let error =
             unique_wal_owners(&wanted, &unkeyed, frames.iter().chain([&second])).unwrap_err();
         assert!(error.contains("OWNER_AMBIGUOUS"), "{error}");
-        let error = unique_wal_owners(&wanted, &BTreeSet::from([frame.primary_id]), frames.iter())
-            .unwrap_err();
+        let error = unique_wal_owners(
+            &wanted,
+            &BTreeMap::from([(frame.primary_id, frame.epoch)]),
+            frames.iter(),
+        )
+        .unwrap_err();
         assert!(error.contains("OWNER_AMBIGUOUS"), "{error}");
     }
 
@@ -5574,6 +5878,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
+                let reads = LEGACY_HEADER_READS.get();
                 let mut frames = Vec::new();
                 for id in 1u32..=16 {
                     let frame = ConsumedNonceFrame {
@@ -5591,12 +5896,21 @@ mod tests {
                         ..binding_template.clone()
                     };
                     v.record_authorized(frame).await.unwrap();
-                    v.record_frame_binding(&frame, &binding).await.unwrap();
+                    if id % 2 == 0 {
+                        v.record_vetkd_derived_binding(&binding).await.unwrap();
+                    } else {
+                        v.record_frame_binding(&frame, &binding).await.unwrap();
+                    }
                     v.write_dispute_blob(DISPUTE_PROOF, &frame, b"evidence")
                         .await
                         .unwrap();
                     frames.push(frame);
                 }
+                assert_eq!(
+                    LEGACY_HEADER_READS.get(),
+                    reads,
+                    "binding writes traversed the epoch header again"
+                );
                 if shared {
                     let other = ConsumedNonceFrame {
                         key_id: [9; 32],

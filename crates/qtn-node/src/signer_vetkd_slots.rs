@@ -276,9 +276,12 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         if expired.is_empty() && before == 0 {
             return Ok(());
         }
-        self.check_unreserved_legacy_expiry(&unreserved).await?;
+        self.check_unreserved_legacy_evidence(&unreserved).await?;
         let store = self.vetkd_slots.as_mut().ok_or("missing slot partition")?;
-        let retired: BTreeSet<_> = expired.iter().map(|&(e, i, _)| (e, i)).collect();
+        let retired: BTreeSet<_> = expired_frames
+            .iter()
+            .map(|f| (f.epoch, u64::from(f.bitmap)))
+            .collect();
         let keys: Vec<_> = store
             .keys()
             .filter(|key| {
