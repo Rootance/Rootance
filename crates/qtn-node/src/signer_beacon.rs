@@ -39,6 +39,7 @@ pub const MAX_SEALED_DEALING_BYTES: usize = (BEACON_PKE_MAX_BATCH_ROUNDS as usiz
     + BEACON_DEALER_MASK_COUNT)
     * 2
     * BEACON_PKE_VEC_PACKED_BYTES
+    + BEACON_PKE_MAX_BATCH_ROUNDS as usize * qtn_core::beacon_pke::BEACON_BIND_BYTES
     + kem::CT_LEN
     + 12
     + 16;
@@ -140,6 +141,93 @@ pub(crate) fn sign_acceptance(
     Ok((signature.to_vec().into(), images))
 }
 
+const CHECK_CONTEXT: &[u8] = b"QTN-BEACON-CHECK-RECEIPT-V1";
+
+fn check_digest(challenge: &[u8; 32], id: NodeId, checks: &[u8]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(CHECK_CONTEXT);
+    h.update(challenge);
+    h.update(id.to_be_bytes());
+    h.update(checks);
+    h.finalize().into()
+}
+
+/// Each round mask can answer exactly one challenge. Pin the complete
+/// acceptance transcript durably before publishing any masked response.
+pub(crate) fn bind_member(
+    chain: &str,
+    data: &SignerVaultData,
+    dir: &Path,
+    params: &BeaconBatchParams,
+    manifest: &BeaconPkBatchManifest,
+    receipts: &BTreeMap<NodeId, ByteBuf>,
+    auth_pks: &BTreeMap<NodeId, [u8; qtn_core::ring::PK_BYTES]>,
+) -> Result<(ByteBuf, ByteBuf), String> {
+    use fips204::traits::Signer as _;
+    use qtn_core::beacon_pke::{beacon_binding_challenge, beacon_member_check};
+    params.validate()?;
+    if !manifest.member_checks.is_empty()
+        || !manifest.has_complete_images()
+        || manifest.batch_id != params.batch_id
+        || manifest.epoch != params.epoch
+        || manifest.threshold != params.threshold
+        || manifest.start_round != params.start_round
+        || manifest.round_count()? != params.count
+        || data.epoch != params.epoch
+    {
+        return Err("unexpected beacon check challenge".into());
+    }
+    let _lock = lock_vault_dir(dir)?;
+    let LoadedBatchHeader::Sharded(mut hdr) = load_batch_header(chain, dir, data, params.batch_id)?
+    else {
+        return Err("missing verified beacon header".into());
+    };
+    if hdr.first_live_round.is_some()
+        || load_pending_erasures(dir)?.is_some()
+        || manifest.member_share_roots.get(&data.node_id) != Some(&hdr.share_root)
+        || hdr.verified_batch_pk_root != Some(manifest.batch_pk_root)
+        || hdr.verified_transcript_root != manifest.dealer_transcript_root
+        || hdr.verified_params_digest.as_deref() != Some(&params_digest(chain, params)?)
+    {
+        return Err("beacon binding differs from accepted dealing".into());
+    }
+    verify_acceptance_receipts(chain, params, manifest, receipts, auth_pks)?;
+    let challenge = beacon_binding_challenge(chain, manifest)?;
+    match hdr.check_challenge {
+        Some(prior) if *prior == challenge => sync_dir(dir)?,
+        Some(_) => return Err("conflicting beacon check challenge".into()),
+        None if hdr.signed => return Err("already signed unbound beacon batch".into()),
+        None => {
+            hdr.check_challenge = Some(challenge.into());
+            write_batch_header(chain, dir, data, &hdr)?;
+        }
+    }
+    let mut checks = Vec::new();
+    let key = vault_key(chain, data, hdr.batch_id)?;
+    for round in hdr.start_round..hdr.end_round {
+        let share = read_round_file(chain, dir, &key, &hdr, round)?;
+        verify_packed_round_share(
+            hdr.node_id,
+            hdr.batch_id,
+            hdr.start_round,
+            hdr.end_round,
+            &hdr.share_root,
+            round,
+            &share.packed_se,
+            &share.proof,
+        )?;
+        checks.extend_from_slice(&beacon_member_check(&challenge, round, &share.packed_se)?);
+    }
+    let (_, sk) = ml_dsa_65::KG::keygen_from_seed(&data.auth_sk_seed);
+    let sig = sk
+        .try_sign(
+            &check_digest(&challenge, data.node_id, &checks),
+            CHECK_CONTEXT,
+        )
+        .map_err(|e| e.to_string())?;
+    Ok((checks.into(), sig.to_vec().into()))
+}
+
 pub fn verify_acceptance_receipts(
     chain_id: &str,
     params: &BeaconBatchParams,
@@ -156,7 +244,15 @@ pub fn verify_acceptance_receipts(
     let transcript = *manifest
         .dealer_transcript_root
         .ok_or("missing beacon transcript")?;
+    let bound = !manifest.member_checks.is_empty();
+    // Authenticate every input to the common challenge first. A changed
+    // root invalidates all check signatures, including honest members' rows.
+    let mut responses = Vec::with_capacity(receipts.len());
     for (&id, signature) in receipts {
+        const SIZE: usize = qtn_core::ring::SIG_BYTES;
+        if signature.len() != (if bound { 2 * SIZE } else { SIZE }) {
+            return Err("invalid receipt length".into());
+        }
         let roots = BeaconReceiptRoots {
             share: *manifest.member_share_roots[&id],
             transcript,
@@ -171,14 +267,27 @@ pub fn verify_acceptance_receipts(
             *auth_pks.get(&id).ok_or("missing beacon member key")?,
         )
         .map_err(|_| "invalid beacon member key")?;
-        let sig = signature
-            .as_slice()
+        let sig = signature[..SIZE]
             .try_into()
             .map_err(|_| "invalid receipt length")?;
         if !pk.verify(&digest, &sig, RECEIPT_CONTEXT) {
             return Err(format!(
                 "invalid beacon acceptance receipt from member {id}"
             ));
+        }
+        if bound {
+            responses.push((id, pk, &signature[SIZE..]));
+        }
+    }
+    if bound {
+        qtn_core::beacon_pke::verify_beacon_member_checks(manifest)?;
+        let challenge = qtn_core::beacon_pke::beacon_binding_challenge(chain_id, manifest)?;
+        for (id, pk, signature) in responses {
+            let sig = signature.try_into().map_err(|_| "invalid check signature length")?;
+            let check = check_digest(&challenge, id, &manifest.member_checks[&id]);
+            if !pk.verify(&check, &sig, CHECK_CONTEXT) {
+                return Err(format!("invalid beacon check receipt from member {id}"));
+            }
         }
     }
     Ok(())
@@ -375,6 +484,7 @@ pub fn deal(
     let digest = params_digest(chain_id, params)?;
     let mut rng = qtn_core::ring::os_seeded_rng();
     let dealing = beacon_deal_batch(chain_id, params, &mut rng)?;
+    let pads = qtn_core::beacon_pke::deal_beacon_binding_pads(params, &mut rng)?;
     let dealer_sig = sign_dealer_contribution(
         chain_id,
         &digest,
@@ -392,6 +502,7 @@ pub fn deal(
         let mut combined = Zeroizing::new(Vec::with_capacity(share.len() + mask_share.len()));
         combined.extend_from_slice(share.as_slice());
         combined.extend_from_slice(mask_share.as_slice());
+        combined.extend_from_slice(&pads[id]);
         let aad = share_aad(&digest, data.node_id, *id);
         sealed.insert(
             *id,
@@ -822,6 +933,9 @@ struct ShardedBatchHeaderRepr {
     #[cbor(key = 13)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     signed_manifest_digest: Option<ByteArray<32>>,
+    #[cbor(key = 14)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check_challenge: Option<ByteArray<32>>,
 }
 
 impl ShardedBatchHeaderRepr {
@@ -1021,6 +1135,7 @@ fn persist_batch(
     let new_round_tag = round_share_tag(&new_share_root);
     let mut preserve_signed = false;
     let mut signed_manifest_digest = None;
+    let mut check_challenge = None;
     let mut repair_root_only = false;
     let first_available = vault.remaining_rounds().next().unwrap_or(vault.end_round);
     let mut first_live_round =
@@ -1065,6 +1180,10 @@ fn persist_batch(
                             vault.batch_id
                         ));
                     }
+                    if existing.check_challenge.is_some() && !same_transcript {
+                        return Err("refusing to overwrite check-bound beacon batch".into());
+                    }
+                    check_challenge = existing.check_challenge;
                     if existing.first_live_round.is_some() && !same_transcript {
                         return Err(format!(
                             "refusing to overwrite already-revealed beacon batch {} with conflicting transcript",
@@ -1154,6 +1273,7 @@ fn persist_batch(
         verified_params_digest: verified_meta.map(|(_, _, p_dig)| ByteArray::new(p_dig)),
         signed: preserve_signed,
         signed_manifest_digest,
+        check_challenge,
         round_tag: Some(ByteArray::new(new_round_tag)),
         first_live_round,
     };
@@ -1380,10 +1500,12 @@ impl StagedBeaconAccept {
         let pair_len = 2 * BEACON_PKE_VEC_PACKED_BYTES;
         let real_len = (self.params.count as usize) * pair_len;
         let mask_len = BEACON_DEALER_MASK_COUNT * pair_len;
-        if combined.len() != real_len + mask_len {
+        let pad_len = self.params.count as usize * qtn_core::beacon_pke::BEACON_BIND_BYTES;
+        if combined.len() != real_len + mask_len + pad_len {
             return Err("invalid opened beacon share length".into());
         }
-        let (real_share, mask_share) = combined.split_at(real_len);
+        let (real_share, extra) = combined.split_at(real_len);
+        let (mask_share, pads) = extra.split_at(mask_len);
         verify_beacon_dealer_share(
             chain_id,
             &self.params,
@@ -1409,7 +1531,10 @@ impl StagedBeaconAccept {
         self.transcript_hasher.update(&proof_raw);
 
         self.contributions.insert(dealer, pk_contributions);
-        self.opened_shares.push(Zeroizing::new(real_share.to_vec()));
+        let mut input = Zeroizing::new(Vec::with_capacity(real_len + pad_len));
+        input.extend_from_slice(real_share);
+        input.extend_from_slice(pads);
+        self.opened_shares.push(input);
         Ok(self.opened_shares.len() as u32)
     }
 
@@ -1659,6 +1784,7 @@ pub(crate) fn sign(
     )?;
     expected.member_image_digests =
         qtn_core::beacon_pke::verify_beacon_member_images(params, images, &verified_pk_root)?;
+    expected.member_checks.clone_from(&manifest.member_checks);
     if &expected != manifest {
         return Err("manifest does not match the verified dealt batch".into());
     }
@@ -1673,6 +1799,10 @@ pub(crate) fn sign(
         return Err("beacon cleanup still pending".into());
     }
     verify_acceptance_receipts(chain_id, params, manifest, receipts, auth_pks)?;
+    let challenge = qtn_core::beacon_pke::beacon_binding_challenge(chain_id, manifest)?;
+    if manifest.member_checks.is_empty() || hdr.check_challenge.as_deref() != Some(&challenge) {
+        return Err("missing pinned beacon checks".into());
+    }
     validate_round_files(chain_id, dir, data, &hdr)?;
     if !hdr.signed {
         hdr.signed = true;
@@ -2296,11 +2426,38 @@ pub(crate) mod tests {
         };
         let (sig1, imgs1) = receipt(&m1, root1, &dir);
         let (sig2, imgs2) = receipt(&m2, root1_m2, &dir2);
-        let receipts = BTreeMap::from([(1, sig1), (2, sig2)]);
+        let mut receipts = BTreeMap::from([(1, sig1), (2, sig2)]);
         let images = BTreeMap::from([(1, imgs1), (2, imgs2)]);
         good_manifest.member_image_digests =
             qtn_core::beacon_pke::verify_beacon_member_images(&p1, &images, &pk_root1).unwrap();
 
+        let mut rows = BTreeMap::new();
+        let mut sigs = BTreeMap::new();
+        for (id, data, path) in [(1, &m1, &dir), (2, &m2, &dir2)] {
+            let (row, sig) = bind_member(
+                chain_id,
+                data,
+                path,
+                &p1,
+                &good_manifest,
+                &receipts,
+                &verified_auth_pks,
+            )
+            .unwrap();
+            rows.insert(id, row);
+            sigs.insert(id, sig);
+        }
+        for (&id, sig) in &sigs {
+            receipts.get_mut(&id).unwrap().extend_from_slice(sig);
+        }
+        good_manifest.member_checks = rows;
+        let mut changed_receipt = receipts.clone();
+        changed_receipt.get_mut(&2).unwrap()[qtn_core::ring::SIG_BYTES] ^= 1;
+        assert_eq!(
+            verify_acceptance_receipts(chain_id, &p1, &good_manifest, &changed_receipt, &verified_auth_pks)
+                .unwrap_err(),
+            "invalid beacon check receipt from member 2"
+        );
         let sign_manifest = |contributions: &_, manifest: &_| {
             sign(
                 chain_id,

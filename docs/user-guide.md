@@ -523,3 +523,5 @@ Run `qtn-cli threshold status --call-id 1 --url URL --chain-id CHAIN --validator
 Use the authenticated master public key originally used for encryption. For a private scope, retain the secret half of the transport keypair created by `vetkd keygen-tpk` and send only the public half. The Simplex gateway accepts a signed `vetkd request-key` transaction. For a public UTC lock, supply `--scope-timelock-utc` and `--public-tpk`. After delivery, `timelock-decrypt` uses the envelope's master and second to retrieve the public key. [Commands and proof verification](pq-vetkd.md)
 
 Submit the signed CBOR transaction to `POST /pki/vetkd/derive` on Simplex. The standalone server accepts ACME JWS for the genesis key. It returns a directory exclusion proof if there are no registered keys.
+
+The driver reports accepted submissions before finality. A pending handover can temporarily delay extraction. Keep the original key ID and check the finalized order before retrying. Operators should follow the [recovery and custody instructions](threshold-protocol-21.md).

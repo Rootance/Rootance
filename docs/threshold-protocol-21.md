@@ -132,11 +132,13 @@ qtn-signer --driver --validator-rpc "$RPC" --worker-specs ica.json --slot ica --
 qtn-signer --driver --validator-rpc "$RPC" --worker-specs root.json --slot root --issuer-jobs root/
 ```
 
-One supervisor needs local access to all member processes and their passphrase files for beacon dealing. Separate single-member supervisors cannot assemble a batch across hosts. Every member signs an acceptance receipt. Signing and reveal then require a quorum. Unix driver directories use mode 0700 and new command files use 0600.
+One supervisor needs local access to all member processes and their passphrase files for beacon dealing. Separate single-member supervisors cannot assemble a batch across hosts. Every member signs both an acceptance receipt and a masked check. Manifest signing and reveal then require a quorum. Unix driver directories use mode 0700 and new command files use 0600.
 
 The driver tracks reconciliation by worker process and retries lagging members with backoff. Dealing and refill require the full active roster. Only bonded members count toward the batch signing threshold. Even after the freeze, a replacement batch must cover the next unsettled round. The outgoing committee retains its slashable bond, including stake in cooldown, until handover or retirement.
 
 **Operating registered keys**
+
+The incoming quorum signs the exact test-key map with the handover challenge. This attestation requires a trusted ceremony. It cannot independently establish which epoch generated the tests. See [offline confidentiality limits](pq-vetkd.md) and [masked beacon checks](trusted-time-and-randomness-beacon.md).
 
 1. Prepare shares and obtain committee signatures in a separate ceremony. Atomically place each signed public canonical CBOR operation in `vetkd.driver/lifecycle/*.cbor`. Every ten seconds the driver relays outstanding registrations, status changes and complete handovers. Remove the instructions after confirming finality.
 2. Provision `<vault-dir>/masters/epoch-<epoch>-<64-lowercase-hex-master-id>.vault` locally on each worker. Use `encrypt_vault_bytes` with the worker passphrase and `VAULT_KDF_ROUNDS`. Each `SignerVaultData` must contain that member’s full slot payload in `vetkd_mp12_payload` with matching identity, transport keys and pairwise seeds. All keys on one worker in an epoch share the same local transport credentials and pairwise seed book. Their on-chain pair commitments are master-specific. Keep encrypted candidates on the member’s host.

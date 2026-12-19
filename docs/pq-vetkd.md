@@ -148,9 +148,13 @@ In QuantumTrust:
 
 Each registered master records a slot bound for every epoch with usage and for its current epoch (CBOR key 12). Registration pauses until handover completes. The signed handover includes the new bounds for all live keys (key 54). A refill only changes the active epoch.
 
-Distributed key generation and refill require `2 ≤ t < n`. Both multiplication differences receive fresh zero sharings at the input degree before opening. Participants check the signed bit decompositions of Gaussian coefficients and the sharing degree of the SampleG masks. The range checks cannot certify independent sampling from the intended distribution.
+Distributed key generation and refill require `2 ≤ t < n ≤ 31`. The preprocessing triple source limits confidentiality to at most `min(t−1, n−t, floor((n−1)/2))` colluding participants. The implementation rejects rosters below the BFT fault budget `floor((n−1)/3)`. For 9-of-13 the offline bound is four, and 9-of-10 is rejected. The higher release threshold does not extend preprocessing confidentiality. Both multiplication differences receive fresh zero sharings when the input degree exceeds the triple degree.
+
+Each dealer supplies signed Gaussian coefficients and a proof of an integer squared-norm cap for each vector. The cap is 120% of the nominal second moment. Radix-64 digit equations with bounded signed carries prevent field wraparound. The parties verify the input degree and batch the bit and norm checks using local products at twice the offline degree. They jointly choose independent signs after dealing. These checks do not prove independent Gaussian sampling.
 
 Each slot commits to the common offset and the member’s linear image. Peers check the validated `Y_R` at setup, open the prior anchor’s fixed fields on refill and verify that the new images interpolate to the public offset at the required degree. The dispute proof binds the same perturbation vector to the member’s image under `QTN-VETKD-EXTRACT-FS1-V4|`. Resharing uses `QTN-VETKD-RESHARE-DEALER-V1|` and `QTN-VETKD-RESHARE-AAD-V4|` to authenticate the dealer polynomial commitment. Recipients check each outgoing contribution before aggregation.
+
+During refill, each retained slot must open under both tree sizes and positions. The joint-custody DKG and reshare helpers also verify private openings and check the degree of each raw matrix and perturbation coefficient across the full roster. Resharing requires pinned old anchors. These local checks depend on the joint operator. The standalone distributed anchor exchange and dispute AIR still lack a proof that every private opening belongs to the same full sharing. Deployments requiring independent Byzantine operators must treat this as an unresolved security limitation.
 
 ---
 

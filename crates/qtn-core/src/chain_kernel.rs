@@ -4963,6 +4963,20 @@ impl QuantumTrustChain {
         Ok(h.finalize().into())
     }
 
+    /// The incoming quorum attests to the exact self-test outputs, including
+    /// their packed bytes. The challenge alone authorizes no substitution.
+    pub fn vetkd_handover_readiness_digest(
+        challenge: &Hash256,
+        tests: &BTreeMap<ByteArray<32>, crate::pq_vetkd::PackedVetKdIdentityKeyV3>,
+    ) -> Result<Hash256, String> {
+        use sha3::Digest;
+        let mut h = Sha3_256::new();
+        h.update(b"QTN-VETKD-HANDOVER-READINESS-V1|");
+        h.update(challenge);
+        h.update(cbor2::to_canonical_vec(tests).map_err(|e| e.to_string())?);
+        Ok(h.finalize().into())
+    }
+
     /// Canonical committee signing digest for `SystemOp::ReplenishVetKdMasterPool`.
     pub fn vetkd_master_pool_replenish_digest(
         chain_id: &str,
@@ -5726,17 +5740,17 @@ impl QuantumTrustChain {
             master_capacities,
             &self.vetkd_handover_roster_root()?,
         )?;
-        self.verify_vetkd_committee_quorum_sigs(
-            &digest,
-            b"QTN-VETKD-BATCH-HANDOVER-SIG-V1",
-            readiness_signatures,
-        )?;
         self.handover_checks()?.verify(
             &self.chain_id,
             target_epoch,
             &digest,
             outgoing_signatures,
             test_keys,
+        )?;
+        self.verify_vetkd_committee_quorum_sigs(
+            &Self::vetkd_handover_readiness_digest(&digest, test_keys)?,
+            b"QTN-VETKD-BATCH-HANDOVER-SIG-V2",
+            readiness_signatures,
         )?;
         let next_authority = self.current_master_authority()?;
         for id in live_ids {
@@ -17838,8 +17852,8 @@ impl BeaconOpPreflight {
                 QuantumTrustChain::verify_committee_quorum_sigs_with(
                     *threshold,
                     auth_pks,
-                    &digest,
-                    b"QTN-VETKD-BATCH-HANDOVER-SIG-V1",
+                    &QuantumTrustChain::vetkd_handover_readiness_digest(&digest, test_keys)?,
+                    b"QTN-VETKD-BATCH-HANDOVER-SIG-V2",
                     readiness_signatures,
                 )?;
                 checks.verify(

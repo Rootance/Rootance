@@ -69,6 +69,19 @@ const RESHARE_HANDOVER_SIG_CTX: &[u8] = b"qtn-vetkd-mp12-reshare-v3";
 /// Maximum `u32` elements per MPC packet (`32,768 * 4 = 128 KiB < 256 KiB` `LocalMpcParticipant` cap).
 const MAX_U32_PER_PACKET: usize = 32_768;
 
+/// Privacy during preprocessing is limited by the triple source, independently
+/// of the release quorum. Refuse a profile below the roster's BFT fault budget.
+pub fn mp12_offline_privacy(n: usize, threshold: usize) -> Result<usize, String> {
+    if !(2..n).contains(&threshold) || n > 31 {
+        return Err("INVALID_VETKD_OFFLINE_ROSTER".into());
+    }
+    let f = (threshold - 1).min(n - threshold).min((n - 1) / 2);
+    if f < (n - 1) / 3 {
+        return Err("INSUFFICIENT_MP12_OFFLINE_PRIVACY".into());
+    }
+    Ok(f)
+}
+
 /// Abstract synchronous round-based MPC channel for Module-MP12 trapdoor ceremonies,
 /// implemented for both mutually authenticated [`ScopedAeadChannelEndpoint`] links and Protocol 21
 /// [`crate::active::LocalMpcParticipant`].
@@ -690,7 +703,10 @@ fn channel_mul_scalars_deg<C: TrapdoorMpcChannel>(
         return Ok(Zeroizing::new(Vec::new()));
     }
     let ids = ch.member_ids().to_vec();
-    let f_low = f_priv.min(deg).min(ids.len().saturating_sub(1) / 2);
+    let f_low = mp12_offline_privacy(ids.len(), deg.saturating_add(1))?;
+    if f_priv != f_low {
+        return Err("INVALID_MP12_PRIVACY_DEGREE".into());
+    }
     if f_low == 0 || deg >= ids.len() || 2 * f_low >= ids.len() {
         return Err("ROSTER_TOO_SMALL_FOR_BEAVER_TRIPLE_GENERATION".into());
     }
@@ -1096,6 +1112,9 @@ pub fn run_schur_factor_lr_mpc<C: TrapdoorMpcChannel>(
     f_priv: usize,
     r_share: &[[[u32; MP12_N]; VETKD_M1_MP12]; VETKD_M0_MP12],
 ) -> Result<Box<[[[u32; MP12_N]; VETKD_M0_MP12]; VETKD_M0_MP12]>, String> {
+    if mp12_offline_privacy(ch.member_ids().len(), deg.saturating_add(1))? != f_priv {
+        return Err("INVALID_MP12_PRIVACY_DEGREE".into());
+    }
     let mut r_ntt: Vec<[[u32; MP12_N]; VETKD_M1_MP12]> =
         vec![[[0u32; MP12_N]; VETKD_M1_MP12]; VETKD_M0_MP12];
     let mut r_conj_ntt: Vec<[[u32; MP12_N]; VETKD_M1_MP12]> =
@@ -1260,7 +1279,7 @@ pub fn run_offline_perturbation_pool_replenish_mpc<C: TrapdoorMpcChannel>(
         return Err("invalid replenishment range or committee".into());
     }
     let deg = threshold - 1;
-    let f_priv = (n - threshold).min((n - 1) / 2);
+    let f_priv = mp12_offline_privacy(n, threshold)?;
     let pub_mats = expand_mp12_public_matrices(&mpk.rho_a);
     let b_polys = unpack_poly_vec_mp12_30(&mpk.b_packed, VETKD_K_MP12 * VETKD_M1_MP12)?;
     let mut b_ntt = vec![[NttPolyMp12::ZERO; VETKD_M1_MP12]; VETKD_K_MP12];
@@ -1283,6 +1302,221 @@ pub fn run_offline_perturbation_pool_replenish_mpc<C: TrapdoorMpcChannel>(
         r_share,
         lr_q2_share,
     )
+}
+
+// These checks use radix 64. A limb contains at most 4 * 7,680
+// products of absolute value <= 64^2. Signed carries have 23 bits, so
+// even an invalid digit equation is strictly smaller than Q in magnitude.
+// Equality in the field therefore implies equality over the integers.
+const NORM_RADIX: usize = 6;
+const NORM_DIGITS: usize = 8;
+const NORM_CARRY_BITS: usize = 23;
+const NORM_AUX: usize = NORM_RADIX * NORM_DIGITS + (NORM_DIGITS - 1) * NORM_CARRY_BITS;
+
+fn gaussian_limit(count: usize, sigma_q20: i128) -> Result<u64, String> {
+    if !(1..=7680).contains(&count) || !(1..=(150_000i128 << 20)).contains(&sigma_q20) {
+        return Err("invalid MP12 norm dimensions".into());
+    }
+    // The squared norm of each independent dealer vector is capped at
+    // 120% of its nominal second moment, with integer Q20 arithmetic.
+    let limit = (count as i128 * sigma_q20 * sigma_q20 * 6 / 5) >> 40;
+    if limit >= 1i128 << (NORM_RADIX * NORM_DIGITS) {
+        return Err("MP12 norm limit does not fit".into());
+    }
+    Ok(limit as u64)
+}
+
+fn push_bits(out: &mut Vec<u32>, value: u64, width: usize) {
+    out.extend((0..width).map(|i| ((value >> i) & 1) as u32));
+}
+
+fn gaussian_witness(
+    values: &[i64],
+    width: usize,
+    limit: u64,
+) -> Result<Zeroizing<Vec<u32>>, String> {
+    let mut out = Zeroizing::new(Vec::with_capacity(values.len() * width + NORM_AUX));
+    let mut products = Zeroizing::new([0i64; NORM_DIGITS]);
+    let mut slack = limit;
+    let limbs = width.div_ceil(NORM_RADIX);
+    let bias = 1i64 << (width - 1);
+    for &value in values {
+        if !(-bias..bias).contains(&value) {
+            return Err("invalid Gaussian width".into());
+        }
+        slack = slack
+            .checked_sub((value * value) as u64)
+            .ok_or("MP12_GAUSSIAN_NORM")?;
+        push_bits(&mut out, (value + bias) as u64, width);
+        // Signed top digit, unsigned lower digits.
+        let mut digits = Zeroizing::new([0i64; 4]);
+        for i in 0..limbs {
+            let d = value >> (i * NORM_RADIX);
+            digits[i] = if i + 1 == limbs { d } else { d & 63 };
+        }
+        for i in 0..limbs {
+            for j in 0..limbs {
+                products[i + j] += digits[i] * digits[j];
+            }
+        }
+    }
+    push_bits(&mut out, slack, NORM_DIGITS * NORM_RADIX);
+    let mut carry = 0i64;
+    let mid = 1i64 << (NORM_CARRY_BITS - 1);
+    for (i, &prod) in products.iter().enumerate() {
+        let at = i * NORM_RADIX;
+        let sum = prod + carry + ((slack >> at) & 63) as i64 - ((limit >> at) & 63) as i64;
+        if sum % 64 != 0 {
+            return Err("MP12 Gaussian carry mismatch".into());
+        }
+        carry = sum / 64;
+        if i + 1 < NORM_DIGITS {
+            if !(-mid..mid).contains(&carry) {
+                return Err("MP12 Gaussian carry overflow".into());
+            }
+            push_bits(&mut out, (carry + mid) as u64, NORM_CARRY_BITS);
+        }
+    }
+    if carry != 0 {
+        return Err("MP12 Gaussian carry overflow".into());
+    }
+    Ok(out)
+}
+
+fn bits_value(bits: &[u32]) -> u32 {
+    bits.iter()
+        .rev()
+        .fold(0, |acc, &b| add_mp12_fast(add_mp12_fast(acc, acc), b))
+}
+
+fn gaussian_norm_residuals(row: &[u32], width: usize, limit: u64) -> [u32; NORM_DIGITS] {
+    let (coeffs, aux) = row.split_at(row.len() - NORM_AUX);
+    let (slack, carries) = aux.split_at(NORM_DIGITS * NORM_RADIX);
+    let mut products = [0u32; NORM_DIGITS];
+    for coeff in coeffs.chunks_exact(width) {
+        let mut digits = [0u32; 4];
+        let n = width.div_ceil(NORM_RADIX);
+        for (i, bits) in coeff.chunks(NORM_RADIX).enumerate() {
+            digits[i] = bits_value(bits);
+            if i + 1 == n {
+                digits[i] = sub_mp12_fast(digits[i], 1 << (bits.len() - 1));
+            }
+        }
+        for i in 0..n {
+            for j in 0..n {
+                products[i + j] =
+                    add_mp12_fast(products[i + j], mul_fast_mp12(digits[i], digits[j]));
+            }
+        }
+        digits.zeroize();
+    }
+    let mut carry = 0;
+    for (i, v) in products.iter_mut().enumerate() {
+        let off = i * NORM_RADIX;
+        let d = bits_value(&slack[off..off + NORM_RADIX]);
+        *v = add_mp12_fast(*v, add_mp12_fast(d, carry));
+        *v = sub_mp12_fast(*v, ((limit >> off) & 63) as u32);
+        if i + 1 < NORM_DIGITS {
+            let at = i * NORM_CARRY_BITS;
+            carry = sub_mp12_fast(
+                bits_value(&carries[at..at + NORM_CARRY_BITS]),
+                1 << (NORM_CARRY_BITS - 1),
+            );
+            *v = sub_mp12_fast(*v, mul_fast_mp12(64, carry));
+        }
+    }
+    products
+}
+
+/// Deal at the offline privacy degree. Local products then have degree 2f < n.
+/// Verify the input degree separately before checking the batched identities.
+/// No coefficient, norm, slack, carry or unmasked linear combination is opened.
+fn checked_gaussian_dealing<C: TrapdoorMpcChannel>(
+    ch: &mut C,
+    xs: &[u32],
+    dealers: usize,
+    f: usize,
+    sigma: i128,
+    dst: &mut [u32],
+) -> Result<(), String> {
+    let bound = ((sigma * 8 + (1 << 19)) >> 20) as u32;
+    let width = (32 - bound.leading_zeros() + 1) as usize;
+    let limit = gaussian_limit(dst.len(), sigma)?;
+    let m = dst.len() * width + NORM_AUX;
+    let is_dealer = ch
+        .member_ids()
+        .iter()
+        .take(dealers)
+        .any(|&id| id == ch.local_id());
+    let witness = if is_dealer {
+        let values = Zeroizing::new(
+            (0..dst.len())
+                .map(|_| {
+                    let sample = sample_unit_gauss_cdt_q20_rng(ch.rng_mut()) as i128;
+                    ((sample * sigma + (1i128 << 39)) >> 40) as i64
+                })
+                .collect::<Vec<_>>(),
+        );
+        Some(gaussian_witness(&values, width, limit)?)
+    } else {
+        None
+    };
+    let mut rows: Vec<_> = (0..dealers)
+        .map(|_| Zeroizing::new(Vec::with_capacity(m)))
+        .collect();
+    let mut higher = Zeroizing::new(vec![0u32; f]);
+    for off in (0..m).step_by(MAX_U32_PER_PACKET) {
+        let len = (m - off).min(MAX_U32_PER_PACKET);
+        let mut outgoing = vec![Zeroizing::new(Vec::<u32>::new()); xs.len()];
+        if let Some(bits) = &witness {
+            for &b in &bits[off..off + len] {
+                for c in higher.iter_mut() {
+                    *c = ch.rng_mut().random_range(0..Q_MP12);
+                }
+                for (out, &x) in outgoing.iter_mut().zip(xs) {
+                    out.push(eval_poly_mp12(b, &higher, x));
+                }
+            }
+        }
+        let incoming =
+            ch.exchange_private(20, outgoing.iter().map(|v| encode_u32_slice(v)).collect())?;
+        if incoming.len() != xs.len() {
+            return Err("INCOMPLETE_MP12_GAUSSIAN_DEALING".into());
+        }
+        for (row, raw) in rows.iter_mut().zip(incoming) {
+            row.extend_from_slice(&decode_u32_slice(&raw, len)?);
+        }
+    }
+    let mut degrees = channel_random_shares(ch, 53, f, f, 6)?;
+    let mut rng = ChaCha20Rng::from_seed(channel_coin_toss(ch, b"MP12-GAUSSIAN-DEGREE-V2")?);
+    for check in degrees.iter_mut() {
+        for row in &rows {
+            for &b in row.iter() {
+                *check = add_mp12_fast(*check, mul_fast_mp12(rng.random_range(1..Q_MP12), b));
+            }
+        }
+    }
+    channel_open_degree_checked(ch, 54, f, &degrees)?;
+    let mut residuals = Zeroizing::new(Vec::with_capacity((m + NORM_DIGITS) * dealers));
+    for row in &rows {
+        residuals.extend(row.iter().map(|&b| sub_mp12_fast(mul_fast_mp12(b, b), b)));
+        residuals.extend(gaussian_norm_residuals(row, width, limit));
+    }
+    check_zero_batch(ch, 2 * f, f, &residuals, b"MP12-GAUSSIAN-NORM-V2")?;
+    // Independent signs fixed after dealing prevent dealers from aligning
+    // their vectors. They preserve the symmetric honest distribution.
+    let mut signs = ChaCha20Rng::from_seed(channel_coin_toss(ch, b"MP12-GAUSSIAN-SIGNS-V2")?);
+    for row in rows {
+        for (out, bits) in dst.iter_mut().zip(row.chunks_exact(width)) {
+            let x = sub_mp12_fast(bits_value(bits), 1 << (width - 1));
+            *out = if signs.random::<bool>() {
+                add_mp12_fast(*out, x)
+            } else {
+                sub_mp12_fast(*out, x)
+            };
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1309,7 +1543,7 @@ fn run_offline_perturbation_pool_mpc_from_slot<C: TrapdoorMpcChannel>(
         .position(|&id| id == my_id)
         .ok_or("LOCAL_ID_NOT_IN_ROSTER")?;
     let num_dealers = (f_priv + 1).min(ids.len());
-    if deg == 0 || deg + 1 >= ids.len() || f_priv == 0 {
+    if mp12_offline_privacy(ids.len(), deg.saturating_add(1))? != f_priv {
         return Err("INVALID_VETKD_POOL_THRESHOLD".into());
     }
     let num_slots = pool_slots.max(1);
@@ -1327,14 +1561,12 @@ fn run_offline_perturbation_pool_mpc_from_slot<C: TrapdoorMpcChannel>(
     // `xi_0` in Q4 (`sigma = 16`, `var = 256`) so `lr_q2 * xi_0` is Q6 (`sigma = 9.6M << 2^28`)!
     let sigma_xi0_q20_dealer = isqrt_u128((256u128 << 40) / (num_dealers as u128)) as i128;
 
-    // Deal `(p_1, xi_0)` at degree `deg` and `b_slot` at degree `f_sample_g` across `num_dealers >= f + 1`:
+    // Deal Gaussian coefficients at the offline degree and refresh to deg below.
     let gauss_polys_per_slot = VETKD_M1_MP12 + VETKD_M0_MP12;
     let per_slot_len = (gauss_polys_per_slot + VETKD_M1_MP12) * MP12_N;
     let total_scalars = num_slots * per_slot_len;
     let mut dealt_acc = Zeroizing::new(vec![0u32; total_scalars]);
-    // The CDT has support below eight standard deviations. Send signed
-    // bit decompositions at degree deg, never an unchecked field element.
-    // Coefficients are reconstructed locally only from verified bit shares.
+    // Bounded memory: verify one dealer vector per slot and component at a time.
     for s_idx in 0..num_slots {
         let base = s_idx * per_slot_len;
         let p1_len = VETKD_M1_MP12 * MP12_N;
@@ -1343,58 +1575,24 @@ fn run_offline_perturbation_pool_mpc_from_slot<C: TrapdoorMpcChannel>(
             (0, p1_len, sigma_p1_q20_dealer),
             (p1_len, gaussian_len - p1_len, sigma_xi0_q20_dealer),
         ] {
-            let bound = ((sigma * 8 + (1 << 19)) >> 20) as u32;
-            let width = (32 - bound.leading_zeros() + 1) as usize;
-            let bias = 1u32 << (width - 1);
-            let mut bits = Zeroizing::new(Vec::with_capacity(count * width * num_dealers));
-            for chunk in (0..count).step_by(MAX_U32_PER_PACKET / width) {
-                let len = (count - chunk).min(MAX_U32_PER_PACKET / width);
-                let mut outgoing = vec![Zeroizing::new(Vec::<u32>::new()); ids.len()];
-                let mut higher = Zeroizing::new(vec![0u32; deg]);
-                if my_pos < num_dealers {
-                    for _ in 0..len {
-                        let sample = sample_unit_gauss_cdt_q20_rng(ch.rng_mut()) as i128;
-                        let centered = (sample * sigma + (1i128 << 39)) >> 40;
-                        let unsigned = (centered + i128::from(bias)) as u32;
-                        for bit in 0..width {
-                            for c in higher.iter_mut() {
-                                *c = ch.rng_mut().random_range(0..Q_MP12);
-                            }
-                            for (out, &x) in outgoing.iter_mut().zip(&eval_xs) {
-                                out.push(eval_poly_mp12((unsigned >> bit) & 1, &higher, x));
-                            }
-                        }
-                    }
-                }
-                let incoming = ch
-                    .exchange_private(20, outgoing.iter().map(|v| encode_u32_slice(v)).collect())?;
-                if incoming.len() != ids.len() {
-                    return Err("INCOMPLETE_MP12_GAUSSIAN_DEALING".into());
-                }
-                for raw in &incoming[..num_dealers] {
-                    let row = decode_u32_slice(raw, len * width)?;
-                    bits.extend_from_slice(&row);
-                    for (j, coeff) in row.chunks_exact(width).enumerate() {
-                        let value = coeff
-                            .iter()
-                            .rev()
-                            .fold(0u32, |a, &b| add_mp12_fast(add_mp12_fast(a, a), b));
-                        let dst = &mut dealt_acc[base + offset + chunk + j];
-                        *dst = add_mp12_fast(*dst, sub_mp12_fast(value, bias));
-                    }
-                }
-            }
-            for group in bits.chunks(262_144) {
-                let squares = channel_mul_scalars_deg(ch, deg, f_priv, group, group)?;
-                let residuals = Zeroizing::new(
-                    squares
-                        .iter()
-                        .zip(group)
-                        .map(|(&sq, &bit)| sub_mp12_fast(sq, bit))
-                        .collect::<Vec<_>>(),
-                );
-                check_zero_batch(ch, deg, f_priv, &residuals, b"MP12-GAUSSIAN-BITS-V1")
-                    .map_err(|e| format!("INVALID_MP12_GAUSSIAN_RANGE: {e}"))?;
+            checked_gaussian_dealing(
+                ch,
+                &eval_xs,
+                num_dealers,
+                f_priv,
+                sigma,
+                &mut dealt_acc[base + offset..base + offset + count],
+            )?;
+        }
+        // Raise only the checked coefficients to the input degree.
+        if deg > f_priv {
+            let refresh = channel_zero_shares(ch, 55, deg, f_priv, gaussian_len)?;
+            check_zero_batch(ch, deg, f_priv, &refresh, b"MP12-GAUSSIAN-REFRESH-V2")?;
+            for (out, &mask) in dealt_acc[base..base + gaussian_len]
+                .iter_mut()
+                .zip(refresh.iter())
+            {
+                *out = add_mp12_fast(*out, mask);
             }
         }
         let masks = channel_random_shares(ch, 20, f_sample_g, f_priv, p1_len)?;
@@ -1967,7 +2165,7 @@ pub fn finalize_mp12_epoch_from_r_share<C: TrapdoorMpcChannel>(
         return Err("INVALID_VETKD_EPOCH_THRESHOLD".into());
     }
     let deg = threshold - 1;
-    let f_priv = (ids.len() - threshold).min((ids.len() - 1) / 2);
+    let f_priv = mp12_offline_privacy(ids.len(), threshold)?;
     let pub_mats = expand_mp12_public_matrices(&mpk.rho_a);
 
     // 1. Distributed `12 x 12` Schur-complement factor `[L_{R, q2}]` MPC + 1-round perturbation pool:
@@ -2228,7 +2426,7 @@ fn participant_dkg<C: TrapdoorMpcChannel>(
         return Err(format!("INVALID_VETKD_DKG_THRESHOLD: {threshold} of {n}"));
     }
     let deg = threshold - 1;
-    let f_priv = (n - threshold).min((n - 1) / 2);
+    let f_priv = mp12_offline_privacy(n, threshold)?;
 
     let rho_a = if let Some((plan_id, rho)) = plan {
         if n > 31
@@ -2425,6 +2623,7 @@ pub fn run_distributed_mp12_trapdoor_dkg_aead<R: Rng>(
     if !(2..priv_ids.len()).contains(&threshold) {
         return Err("INVALID_VETKD_DKG_THRESHOLD".into());
     }
+    mp12_offline_privacy(priv_ids.len(), threshold)?;
     let endpoints = build_scoped_aead_endpoints(chain_id, epoch, session_id, priv_ids, rng)?;
     let results: BTreeMap<NodeId, Result<DistributedMp12EpochMemberOut, String>> =
         std::thread::scope(|s| {
@@ -2478,7 +2677,77 @@ pub fn run_distributed_mp12_trapdoor_dkg_aead<R: Rng>(
         }
         replicas.insert(id, out.replica_share);
     }
+    verify_joint_mp12_material(&replicas, &coms_common.ok_or("missing DKG commitments")?)?;
     Ok((mpk_common.unwrap(), replicas))
+}
+
+/// Check the raw coefficient sharings in the joint-custody ceremony. The
+/// caller already owns all participants. Never request private shares over RPC
+/// or reconstruct an epoch secret to run this check.
+pub fn verify_joint_mp12_material(
+    replicas: &BTreeMap<NodeId, ReplicaVetKdShare>,
+    anchors: &BTreeMap<NodeId, [u8; 32]>,
+) -> Result<(), String> {
+    use qtn_core::pq_vetkd::{
+        try_replica_vetkd_share_to_vault_bytes, verify_vetkd_vault_bytes_and_anchor_commitment,
+    };
+    let first = replicas.values().next().ok_or("missing MP12 replicas")?;
+    let t = first.mpk.threshold;
+    let ids: Vec<_> = replicas.keys().copied().collect();
+    mp12_offline_privacy(ids.len(), t)?;
+    if first.mpk.num_parties != ids.len() || !replicas.keys().eq(anchors.keys()) {
+        return Err("incomplete joint committee".into());
+    }
+    for (&id, rep) in replicas {
+        if rep.node_id != id
+            || rep.epoch != first.epoch
+            || rep.mpk != first.mpk
+            || !rep
+                .perturbation_pool
+                .keys()
+                .eq(first.perturbation_pool.keys())
+            || !rep
+                .perturbation_pool
+                .keys()
+                .eq(rep.public_anchor.perturb_commitments.keys())
+        {
+            return Err("inconsistent joint ceremony material".into());
+        }
+        let raw = try_replica_vetkd_share_to_vault_bytes(rep)?;
+        if verify_vetkd_vault_bytes_and_anchor_commitment(rep.epoch, id, &raw)? != anchors[&id] {
+            return Err("unverified joint ceremony anchor".into());
+        }
+    }
+    for &id in &ids[t..] {
+        let weights = lagrange_weights_at_mp12(&ids[..t], eval_point_mp12(id)?)?;
+        let other = &replicas[&id];
+        let basis: Vec<_> = ids[..t].iter().map(|i| &replicas[i]).collect();
+        let check = |expected: u32, value: &dyn Fn(&ReplicaVetKdShare) -> u32| {
+            let got = weights.iter().zip(&basis).fold(0, |acc, (&w, rep)| {
+                add_mp12_fast(acc, mul_fast_mp12(w, value(rep)))
+            });
+            if got == expected {
+                Ok(())
+            } else {
+                Err("inconsistent joint MP12 share")
+            }
+        };
+        for (l, row) in other.r_trap_share.iter().enumerate() {
+            for (c, poly) in row.iter().enumerate() {
+                for (j, &value) in poly.iter().enumerate() {
+                    check(value, &|r| r.r_trap_share[l][c][j])?;
+                }
+            }
+        }
+        for (&slot, material) in &other.perturbation_pool {
+            for (c, poly) in material.perturb_polys.iter().enumerate() {
+                for (j, &value) in poly.iter().enumerate() {
+                    check(value, &|r| r.perturbation_pool[&slot].perturb_polys[c][j])?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Runs a zero-norm-growth cross-epoch Module-MP12 trapdoor resharing ceremony (`t-of-n -> t'-of-n'`,
@@ -2488,6 +2757,7 @@ pub fn run_distributed_mp12_trapdoor_dkg_aead<R: Rng>(
 pub fn run_distributed_mp12_trapdoor_reshare_aead<R: Rng>(
     chain_id: &str,
     old_quorum_shares: &BTreeMap<NodeId, ReplicaVetKdShare>,
+    finalized_anchors: &BTreeMap<NodeId, ByteArray<32>>,
     old_priv_ids: &BTreeMap<NodeId, MpcPeerPrivateIdentity>,
     new_epoch: u64,
     new_threshold: usize,
@@ -2520,6 +2790,7 @@ pub fn run_distributed_mp12_trapdoor_reshare_aead<R: Rng>(
         ));
     }
 
+    mp12_offline_privacy(new_priv_ids.len(), new_threshold)?;
     let old_quorum_ids: Vec<NodeId> = old_quorum_shares
         .keys()
         .copied()
@@ -2561,8 +2832,22 @@ pub fn run_distributed_mp12_trapdoor_reshare_aead<R: Rng>(
     let mut dealer_commitments = BTreeMap::new();
     for &old_id in &old_quorum_ids {
         let old_rep = &old_quorum_shares[&old_id];
-        if old_rep.mpk != preserved_mpk {
+        if old_rep.mpk != preserved_mpk
+            || old_rep.node_id != old_id
+            || old_rep.epoch.checked_add(1) != Some(new_epoch)
+        {
             return Err("OLD_QUORUM_MPK_MISMATCH".into());
+        }
+        // Bind the dealer's constant term to the old finalized Y, Z and pad
+        // commitment, checking the actual private matrix against both images.
+        let header = qtn_core::pq_vetkd::vetkd_epoch_header(old_rep)?;
+        let verified = qtn_core::pq_vetkd::verify_vetkd_vault_bytes_and_anchor_commitment(
+            old_rep.epoch,
+            old_id,
+            &header,
+        )?;
+        if finalized_anchors.get(&old_id).map(|a| **a) != Some(verified) {
+            return Err("UNPINNED_RESHARE_DEALER_ANCHOR".into());
         }
         let mut coefficients = Zeroizing::new(vec![vec![PolyMp12::ZERO; total_polys]; deg_new]);
         let mut sub_polys_per_new: Vec<Vec<PolyMp12>> = (0..new_member_ids.len())
@@ -2805,6 +3090,10 @@ pub fn run_distributed_mp12_trapdoor_reshare_aead<R: Rng>(
         }
         replicas.insert(id, out.replica_share);
     }
+    verify_joint_mp12_material(
+        &replicas,
+        &coms_common.ok_or("missing reshare commitments")?,
+    )?;
     Ok((target_mpk, replicas))
 }
 
@@ -2834,6 +3123,41 @@ mod tests {
             );
         }
         out
+    }
+
+    #[test]
+    fn gaussian_limb_checks_bound_integer_norm_without_wrap() {
+        for (width, values) in [
+            (21, vec![-311_112, -1, 0, 2, 166_007]),
+            (7, vec![-63, -1, 0, 1, 63]),
+        ] {
+            let limit = 150_000_000_003;
+            let mut witness = gaussian_witness(&values, width, limit).unwrap();
+            assert_eq!(
+                gaussian_norm_residuals(&witness, width, limit),
+                [0; NORM_DIGITS]
+            );
+            let last = witness.len() - 1;
+            witness[last] ^= 1;
+            assert_ne!(
+                gaussian_norm_residuals(&witness, width, limit),
+                [0; NORM_DIGITS]
+            );
+            witness[last] ^= 1;
+            witness[values.len() * width] ^= 1;
+            assert_ne!(
+                gaussian_norm_residuals(&witness, width, limit),
+                [0; NORM_DIGITS]
+            );
+        }
+        let limit = gaussian_limit(7680, 67_082 << 20).unwrap();
+        assert!(gaussian_witness(&vec![1_048_575; 7680], 21, limit).is_err());
+        assert!(
+            gaussian_witness(&vec![63; 3072], 7, gaussian_limit(3072, 7 << 20).unwrap()).is_err()
+        );
+        assert_eq!(mp12_offline_privacy(13, 9), Ok(4));
+        assert_eq!(mp12_offline_privacy(31, 21), Ok(10));
+        assert!(mp12_offline_privacy(10, 9).is_err());
     }
 
     #[test]
@@ -3027,9 +3351,17 @@ mod tests {
             .collect();
         let epoch2_ids = [5u32, 14, 21, 27, 34, 42];
         let priv2 = make_peer_identities(&epoch2_ids, &mut rng);
+        let pins = |reps: &BTreeMap<NodeId, ReplicaVetKdShare>| reps.iter()
+            .map(|(&id,rep)| (id, ByteArray::new(rep.public_anchor.anchor_commitment(rep.epoch,id).unwrap())))
+            .collect::<BTreeMap<_,_>>();
+        assert!(matches!(run_distributed_mp12_trapdoor_reshare_aead(
+            "qtn-v3-vetkd-aead", &old_quorum, &BTreeMap::new(), &priv1, 2, 4, 2,
+            [0xB1;32], &priv2, &BTreeMap::new(), &mut rng),
+            Err(e) if e == "UNPINNED_RESHARE_DEALER_ANCHOR"));
         let (mpk2, reps2) = run_distributed_mp12_trapdoor_reshare_aead(
             "qtn-v3-vetkd-aead",
             &old_quorum,
+            &pins(&reps1),
             &priv1,
             2,
             4,
@@ -3125,6 +3457,7 @@ mod tests {
         assert!(run_distributed_mp12_trapdoor_reshare_aead(
             "qtn-v3-vetkd-aead",
             &under_quorum2,
+            &pins(&reps2),
             &priv2,
             3,
             3,
@@ -3143,6 +3476,7 @@ mod tests {
         let (mpk3, reps3) = run_distributed_mp12_trapdoor_reshare_aead(
             "qtn-v3-vetkd-aead",
             &full_quorum2,
+            &pins(&reps2),
             &priv2,
             3,
             3,

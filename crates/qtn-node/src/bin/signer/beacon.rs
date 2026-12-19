@@ -41,7 +41,9 @@ fn estimated_max_beacon_dealt_frame_bytes(
     let vec_bytes = BEACON_PKE_VEC_PACKED_BYTES as u64;
     let pair_bytes = 2 * vec_bytes;
     let masks = BEACON_DEALER_MASK_COUNT as u64;
-    let per_member_sealed = (count + masks) * pair_bytes + 1_280;
+    let per_member_sealed = (count + masks) * pair_bytes
+        + 1_280
+        + count * qtn_core::beacon_pke::BEACON_BIND_BYTES as u64;
     let all_sealed = n * per_member_sealed;
     let pk_contribs = count * (vec_bytes + 16);
     let num_chunks = count.div_ceil(BEACON_DEALER_CHUNK_ROUNDS as u64);
@@ -768,10 +770,12 @@ impl Scheduler {
         if let Some(ref staged) = active_pending_sign {
             // `P1-1` / `P2-4`: Persist observed batch-ID floor BEFORE removing any expired or
             // wrong-epoch `beacon-pending-sign-*` (protecting upgrades without an existing floor file).
-            let obsolete = !staged
-                .acceptance_receipts
-                .keys()
-                .eq(staged.params.members.iter())
+            let obsolete = qtn_core::beacon_pke::verify_beacon_member_checks(&staged.manifest)
+                .is_err()
+                || !staged
+                    .acceptance_receipts
+                    .keys()
+                    .eq(staged.params.members.iter())
                 || v["committee"].as_array().is_some_and(|ids| {
                     let current: BTreeSet<_> = ids.iter().filter_map(Value::as_u64).collect();
                     !staged
@@ -789,7 +793,13 @@ impl Scheduler {
             }
         }
         let pending =
-            pending_record_eligible(self.record.as_ref(), active_id, next_round, vetkd_epoch);
+            pending_record_eligible(self.record.as_ref(), active_id, next_round, vetkd_epoch)
+            && self.record.as_ref().is_some_and(|record| {
+                qtn_core::beacon_pke::verify_beacon_member_checks(&record.manifest).is_ok()
+                    && (record.manifest.start_round <= next_round || next_round_seeds > 0)
+                    && self.eligible_signers.as_ref().is_none_or(|set|
+                        record.committee_signatures.keys().all(|id| set.contains(id)))
+            });
         if pending {
             if self.register_after.is_none_or(|t| t <= Instant::now()) {
                 self.register_after = Some(Instant::now() + Duration::from_secs(30));
@@ -847,6 +857,7 @@ impl Scheduler {
         } else if !self.awaiting_reconciliation
             && (active["end_round"].as_u64().unwrap_or(0)
                 <= next_round.saturating_add(LOW_WATER_ROUNDS)
+                || active["start_round"].as_u64().is_some_and(|start| start > next_round)
                 || vetkd_epoch.is_some_and(|ep| {
                     active["epoch"]
                         .as_u64()
@@ -1052,6 +1063,33 @@ impl Scheduler {
             &member_images,
             &batch_pk_root,
         )?;
+        qtn_node::signer_beacon::verify_acceptance_receipts(
+            chain,
+            &params,
+            &manifest,
+            &acceptance_receipts,
+            &self.auth_pks,
+        )?;
+        let binding = Job::BeaconBind {
+            params: params.clone(),
+            beacon_manifest: manifest.clone(),
+            acceptance_receipts: acceptance_receipts.clone(),
+        };
+        let mut acceptance_receipts = acceptance_receipts;
+        for (id, reply) in exchange(workers, &members, &binding)? {
+            let Reply::BeaconBound {
+                checks,
+                check_signature,
+            } = reply
+            else {
+                return Err(refusal(id, reply));
+            };
+            manifest.member_checks.insert(id, checks);
+            acceptance_receipts
+                .get_mut(&id)
+                .ok_or("missing initial acceptance")?
+                .extend_from_slice(&check_signature);
+        }
         qtn_node::signer_beacon::verify_acceptance_receipts(
             chain,
             &params,
@@ -1373,7 +1411,7 @@ mod tests {
             threshold: 2,
             members: vec![1, 2, 3],
         };
-        let (mut manifest, keys, shares) = qtn_core::beacon_pke::run_beacon_batch_keygen(
+        let (manifest, keys, shares) = qtn_core::beacon_pke::run_beacon_batch_keygen(
             QUORUM_TEST_CHAIN,
             6,
             1,
@@ -1384,7 +1422,6 @@ mod tests {
             &mut qtn_core::ring::os_seeded_rng(),
         )
         .unwrap();
-        manifest.dealer_transcript_root = Some([0x21; 32].into());
         (
             PendingSignBatch {
                 member_images: BTreeMap::new(),
@@ -1399,6 +1436,28 @@ mod tests {
             },
             shares,
         )
+    }
+
+    #[test]
+    fn beacon_quorum_abandons_only_repeated_online_refusals() {
+        let (pending, _) = quorum_batch();
+        let mut sched = Scheduler::default();
+        let mut workers: Workers = (1..=3).map(|id| (id, DriverWorker::mock(|_| {
+            Ok(Reply::Refused { reason: "not ready".into() })
+        }))).collect();
+        let dir = std::env::temp_dir().join(format!("qtn-beacon-refusals-{}",std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = pending_sign_path(&dir, 6);
+        save_driver_command(&path, &cbor2::to_canonical_vec(&pending).unwrap()).unwrap();
+        let status = serde_json::json!({"vetkd_epoch":1,"committee":[1,2,3],"next_round":20});
+        for attempt in 1..=4 {
+            sched.keygen_after = None;
+            assert!(sched.step(&mut workers, "127.0.0.1:9", "/rpc/beacon/op", &dir,
+                QUORUM_TEST_CHAIN, &status, &mut |_,_| false).is_err());
+            assert_eq!(path.exists(),attempt < 4);
+        }
+        assert_eq!(load_allocated_batch_floor(&dir).unwrap(),6);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1604,6 +1663,7 @@ mod tests {
                 batch_pk_root: ByteArray::new([0u8; 32]),
                 member_share_roots: BTreeMap::new(),
                 member_image_digests: BTreeMap::new(),
+                member_checks: BTreeMap::new(),
                 dealer_transcript_root: None,
             },
             committee_signatures: BTreeMap::new(),
@@ -1654,8 +1714,11 @@ mod tests {
                 threshold: t,
                 members: members.clone(),
             };
-            let per_member_sealed_len =
-                (count as usize + BEACON_DEALER_MASK_COUNT) * pair_bytes + 1088 + 12 + 16;
+            let per_member_sealed_len = (count as usize + BEACON_DEALER_MASK_COUNT) * pair_bytes
+                + 1088
+                + 12
+                + 16
+                + count as usize * qtn_core::beacon_pke::BEACON_BIND_BYTES;
             let sealed: BTreeMap<u32, ByteBuf> = members
                 .iter()
                 .map(|&id| (id, ByteBuf::from(vec![0x42; per_member_sealed_len])))
@@ -1729,6 +1792,8 @@ mod tests {
                 .iter()
                 .map(|&id| (id, vec![ByteArray::new([0x57; 32]); count as usize]))
                 .collect();
+            manifest.member_checks = members.iter().map(|&id| (id, ByteBuf::from(
+                vec![0;count as usize * qtn_core::beacon_pke::BEACON_BIND_BYTES]))).collect();
             let sign = Job::BeaconSign {
                 params,
                 member_images: members
@@ -1738,7 +1803,7 @@ mod tests {
                 beacon_manifest: manifest,
                 acceptance_receipts: members
                     .iter()
-                    .map(|&id| (id, vec![9; 3309].into()))
+                    .map(|&id| (id, vec![9; 2 * 3309].into()))
                     .collect(),
             };
             buf.clear();
@@ -1886,6 +1951,8 @@ mod tests {
             manifest.member_image_digests =
                 qtn_core::beacon_pke::verify_beacon_member_images(&params, &pk_contribs, &pk_root)
                     .unwrap();
+            manifest.member_checks = params.members.iter().map(|&id| (id, ByteBuf::from(
+                vec![0;count as usize * qtn_core::beacon_pke::BEACON_BIND_BYTES]))).collect();
             PendingSignBatch {
                 member_images: pk_contribs,
                 acceptance_receipts: params

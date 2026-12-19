@@ -119,6 +119,10 @@ pub struct BeaconPkBatchManifest {
     #[cbor(key = 9)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub member_image_digests: BTreeMap<NodeId, Vec<ByteArray<32>>>,
+    /// Post-commitment masked polynomial evaluations in round order.
+    #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub member_checks: BTreeMap<NodeId, ByteBuf>,
 }
 
 impl BeaconPkBatchManifest {
@@ -292,6 +296,9 @@ pub struct BeaconRevealShare {
     pub share_pk_proof: BeaconMerkleProof,
     #[cbor(key = 7)]
     pub auth_sig: ByteBuf,
+    #[cbor(key = 8)]
+    #[serde(default)]
+    pub binding_pad: ByteBuf,
 }
 
 impl BeaconRevealShare {
@@ -307,6 +314,7 @@ impl BeaconRevealShare {
         h.update(self.s_share_packed.as_slice());
         h.update((self.e_share_packed.len() as u32).to_be_bytes());
         h.update(self.e_share_packed.as_slice());
+        h.update(self.binding_pad.as_slice());
         // The Merkle path is signed too, so a failed opening is evidence against the member.
         h.update(self.share_pk_proof.leaf_index.to_be_bytes());
         h.update((self.share_pk_proof.siblings.len() as u32).to_be_bytes());
@@ -374,6 +382,7 @@ pub struct BeaconMemberBatchVault {
     share_root: [u8; 32],
     s_shares: BTreeMap<u64, [Poly; BEACON_PKE_K]>,
     e_shares: BTreeMap<u64, [Poly; BEACON_PKE_K]>,
+    binding_pads: BTreeMap<u64, zeroize::Zeroizing<Vec<u8>>>,
     share_pk_proofs: BTreeMap<u64, BeaconMerkleProof>,
 }
 
@@ -449,11 +458,19 @@ impl BeaconMemberBatchVault {
         }
         let count = params.count as usize;
         let share_len = 2 * BEACON_PKE_VEC_PACKED_BYTES;
-        if dealt.iter().any(|d| d.len() != count * share_len) {
+        let bound = dealt
+            .first()
+            .is_some_and(|d| d.len() == count * (share_len + BEACON_BIND_BYTES));
+        let pad_len = if bound { BEACON_BIND_BYTES } else { 0 };
+        if dealt
+            .iter()
+            .any(|d| d.len() != count * (share_len + pad_len))
+        {
             return Err("INVALID_BEACON_DEALING_LEN".into());
         }
         let mut s_shares = BTreeMap::new();
         let mut e_shares = BTreeMap::new();
+        let mut binding_pads = BTreeMap::new();
         let mut leaves = Vec::with_capacity(count);
         for off in 0..count {
             let round = params.start_round + off as u64;
@@ -472,7 +489,21 @@ impl BeaconMemberBatchVault {
             }
             let mut s_packed = pack_vec_23(&s_sum);
             let mut e_packed = pack_vec_23(&e_sum);
-            let commitment = share_commitment(params.batch_id, round, node_id, &s_packed, &e_packed);
+            let mut pad = zeroize::Zeroizing::new(vec![0u8; pad_len]);
+            for d in dealt {
+                let pos = count * share_len + off * pad_len;
+                for (dst, src) in pad
+                    .chunks_exact_mut(4)
+                    .zip(d[pos..pos + pad_len].chunks_exact(4))
+                {
+                    let x = mod_q(i64::from(binding_word(dst)?) + i64::from(binding_word(src)?));
+                    dst.copy_from_slice(&x.to_be_bytes());
+                }
+            }
+            e_packed.extend_from_slice(&pad);
+            binding_pads.insert(round, pad);
+            let commitment =
+                share_commitment(params.batch_id, round, node_id, &s_packed, &e_packed);
             s_packed.zeroize();
             e_packed.zeroize();
             leaves.push(merkle_leaf_hash(SHARE_TREE_DOMAIN, round, &commitment));
@@ -493,6 +524,7 @@ impl BeaconMemberBatchVault {
             share_root,
             s_shares,
             e_shares,
+            binding_pads,
             share_pk_proofs,
         })
     }
@@ -518,6 +550,7 @@ impl BeaconMemberBatchVault {
             let mut buf = pack_vec_23(s);
             let mut e_packed = pack_vec_23(e);
             buf.extend_from_slice(&e_packed);
+            buf.extend_from_slice(&self.binding_pads[&round]);
             e_packed.zeroize();
             repr.rounds.push(round);
             repr.shares.push(ByteBuf::from(buf));
@@ -545,11 +578,12 @@ impl BeaconMemberBatchVault {
         }
         let mut s_shares = BTreeMap::new();
         let mut e_shares = BTreeMap::new();
+        let mut binding_pads = BTreeMap::new();
         let mut share_pk_proofs = BTreeMap::new();
         for ((&round, buf), proof) in repr.rounds.iter().zip(&repr.shares).zip(&repr.proofs) {
             if round < repr.start_round
                 || round >= repr.end_round
-                || buf.len() != 2 * BEACON_PKE_VEC_PACKED_BYTES
+                || (buf.len() != PAIR_BYTES && buf.len() != PAIR_BYTES + BEACON_BIND_BYTES)
             {
                 return Err("BEACON_VAULT_CORRUPT".into());
             }
@@ -570,7 +604,11 @@ impl BeaconMemberBatchVault {
                 return Err(format!("BEACON_VAULT_SHARE_COMMITMENT_MISMATCH: round {round}"));
             }
             s_shares.insert(round, unpack_vec_23(s_packed)?);
-            e_shares.insert(round, unpack_vec_23(e_packed)?);
+            e_shares.insert(
+                round,
+                unpack_vec_23(&e_packed[..BEACON_PKE_VEC_PACKED_BYTES])?,
+            );
+            binding_pads.insert(round, zeroize::Zeroizing::new(buf[PAIR_BYTES..].to_vec()));
             share_pk_proofs.insert(round, proof.clone());
         }
         Ok(Self {
@@ -581,6 +619,7 @@ impl BeaconMemberBatchVault {
             share_root: *repr.share_root,
             s_shares,
             e_shares,
+            binding_pads,
             share_pk_proofs,
         })
     }
@@ -610,6 +649,7 @@ impl BeaconMemberBatchVault {
             node_id: self.node_id,
             s_share_packed: ByteBuf::from(pack_vec_23(s)),
             e_share_packed: ByteBuf::from(pack_vec_23(e)),
+            binding_pad: ByteBuf::from(self.binding_pads[&round].to_vec()),
             share_pk_proof: proof,
             auth_sig: ByteBuf::new(),
         };
@@ -623,6 +663,7 @@ impl BeaconMemberBatchVault {
     }
 
     pub fn discard_round(&mut self, round: u64) {
+        self.binding_pads.remove(&round);
         if let Some(mut v) = self.s_shares.remove(&round) {
             for p in v.iter_mut() {
                 p.zeroize();
@@ -657,6 +698,7 @@ impl BeaconMemberBatchVault {
             let mut ep = pack_vec_23(e);
             buf.extend_from_slice(&sp);
             buf.extend_from_slice(&ep);
+            buf.extend_from_slice(&self.binding_pads[&round]);
             sp.zeroize();
             ep.zeroize();
             out.push((round, zeroize::Zeroizing::new(buf), proof));
@@ -684,7 +726,7 @@ pub fn verify_packed_round_share(
         || count > BEACON_PKE_MAX_BATCH_ROUNDS
         || round < start_round
         || round >= end_round
-        || packed_se.len() != 2 * BEACON_PKE_VEC_PACKED_BYTES
+        || (packed_se.len() != PAIR_BYTES && packed_se.len() != PAIR_BYTES + BEACON_BIND_BYTES)
     {
         return Err("BEACON_VAULT_CORRUPT".into());
     }
@@ -739,7 +781,8 @@ pub fn verify_and_sign_packed_round_reveal(
         round,
         node_id,
         s_share_packed: ByteBuf::from(s_packed.to_vec()),
-        e_share_packed: ByteBuf::from(e_packed.to_vec()),
+        e_share_packed: ByteBuf::from(e_packed[..BEACON_PKE_VEC_PACKED_BYTES].to_vec()),
+        binding_pad: ByteBuf::from(packed_se[PAIR_BYTES..].to_vec()),
         share_pk_proof: proof,
         auth_sig: ByteBuf::new(),
     };
@@ -2288,6 +2331,136 @@ pub fn assemble_beacon_round_pks(
     Ok((pks, root, proofs))
 }
 
+/// Seven independent field elements per round. The dealer samples an
+/// independent polynomial (including its constant) for each lane. Only each
+/// recipient's evaluations travel inside that recipient's encrypted envelope.
+pub const BEACON_BIND_BYTES: usize = 7 * 4;
+const PAIR_BYTES: usize = BEACON_PKE_VEC_PACKED_BYTES * 2;
+
+pub fn deal_beacon_binding_pads<R: rand::Rng>(
+    params: &BeaconBatchParams,
+    rng: &mut R,
+) -> Result<BTreeMap<NodeId, zeroize::Zeroizing<Vec<u8>>>, String> {
+    params.validate()?;
+    let mut pads: BTreeMap<_, _> = params
+        .members
+        .iter()
+        .map(|&id| (id, zeroize::Zeroizing::new(Vec::new())))
+        .collect();
+    let mut coeffs = zeroize::Zeroizing::new(vec![0i32; params.threshold as usize]);
+    for _ in 0..params.count * 7 {
+        for c in coeffs.iter_mut() {
+            *c = rng.random_range(0..BEACON_PKE_Q);
+        }
+        for (&id, dst) in &mut pads {
+            let x = coeffs.iter().rev().fold(0i32, |v, &c| mod_q(i64::from(v)*i64::from(id)+i64::from(c)));
+            dst.extend_from_slice(&x.to_be_bytes());
+        }
+    }
+    Ok(pads)
+}
+
+fn binding_word(raw: &[u8]) -> Result<i32, String> {
+    let x = i32::from_be_bytes(raw.try_into().map_err(|_| "wrong binding length")?);
+    if !(0..BEACON_PKE_Q).contains(&x) {
+        return Err("invalid beacon binding scalar".into());
+    }
+    Ok(x)
+}
+
+/// The challenge is fixed by all signed acceptance roots before any response.
+pub fn beacon_binding_challenge(
+    chain: &str,
+    manifest: &BeaconPkBatchManifest,
+) -> Result<[u8; 32], String> {
+    let mut base = manifest.clone();
+    base.member_checks.clear();
+    let mut h = Sha3_256::new();
+    h.update(b"QTN-BEACON-MASKED-CHECK-V1|");
+    h.update(base.signing_digest(chain)?);
+    Ok(h.finalize().into())
+}
+
+fn project_member(
+    challenge: &[u8; 32],
+    round: u64,
+    s: &[Poly; BEACON_PKE_K],
+    e: &[Poly; BEACON_PKE_K],
+    pad: &[u8],
+) -> Result<[u8; BEACON_BIND_BYTES], String> {
+    if pad.len() != BEACON_BIND_BYTES {
+        return Err("missing private beacon check pad".into());
+    }
+    let mut h = Shake256::default();
+    shake::Update::update(&mut h, challenge);
+    shake::Update::update(&mut h, &round.to_be_bytes());
+    let mut xof = h.finalize_xof();
+    let mut out = [0; BEACON_BIND_BYTES];
+    for (lane, word) in out.chunks_exact_mut(4).zip(pad.chunks_exact(4)) {
+        let mut acc = i64::from(binding_word(word)?);
+        for p in s.iter().chain(e) {
+            let weights = sample_uniform_poly_q(&mut xof);
+            for (&x, w) in p.0.iter().zip(weights.0) {
+                acc += i64::from(x) * i64::from(w);
+            }
+        }
+        lane.copy_from_slice(&mod_q(acc).to_be_bytes());
+    }
+    Ok(out)
+}
+
+pub fn beacon_member_check(
+    challenge: &[u8; 32],
+    round: u64,
+    raw: &[u8],
+) -> Result<[u8; BEACON_BIND_BYTES], String> {
+    if raw.len() != PAIR_BYTES + BEACON_BIND_BYTES {
+        return Err("missing beacon binding pad".into());
+    }
+    let (mut s, mut e) = unpack_pair_23(&raw[..PAIR_BYTES])?;
+    let check = project_member(challenge, round, &s, &e, &raw[PAIR_BYTES..]);
+    s.zeroize();
+    e.zeroize();
+    check
+}
+
+/// Check the complete response polynomial without opening its masked constant.
+pub fn verify_beacon_member_checks(m: &BeaconPkBatchManifest) -> Result<(), String> {
+    let len = m.round_count()? as usize * BEACON_BIND_BYTES;
+    if !m.member_checks.keys().eq(m.member_share_roots.keys())
+        || m.member_checks.values().any(|row| row.len() != len)
+    {
+        return Err("BEACON_BATCH_INCOMPLETE_MEMBER_CHECKS".into());
+    }
+    let ids: Vec<_> = m.member_checks.keys().copied().collect();
+    lagrange_mldsa_q_at_zero(&ids)?;
+    let t = m.threshold as usize;
+    let rows: Vec<Vec<i32>> = m.member_checks.values().map(|r|
+        r.chunks_exact(4).map(binding_word).collect::<Result<_,_>>()).collect::<Result<_,_>>()?;
+    for (off, &x) in ids[t..].iter().enumerate() {
+        let mut predicted = vec![0i64; len / 4];
+        for (i, &a) in ids[..t].iter().enumerate() {
+            let mut w = 1i64;
+            for &b in ids[..t].iter().filter(|&&b| b != a) {
+                let inv = inv_mod_q(mod_q(i64::from(a) - i64::from(b)))?;
+                w = i64::from(mod_q(w * (i64::from(x) - i64::from(b))));
+                w = i64::from(mod_q(w * i64::from(inv)));
+            }
+            for (acc, &value) in predicted.iter_mut().zip(&rows[i]) {
+                *acc += w * i64::from(value);
+            }
+        }
+        if predicted
+            .into_iter()
+            .map(mod_q)
+            .ne(rows[t + off].iter().copied())
+        {
+            return Err("INCONSISTENT_BEACON_MEMBER_CHECKS".into());
+        }
+    }
+    Ok(())
+}
+
 pub fn image_digest(raw: &[u8]) -> ByteArray<32> {
     let mut h = Sha3_256::new();
     h.update(b"QTN-BEACON-SHARE-IMAGE-V1|");
@@ -2297,6 +2470,11 @@ pub fn image_digest(raw: &[u8]) -> ByteArray<32> {
 
 /// Public A*S(x_i)+E(x_i) of a packed, already authenticated round share.
 pub fn beacon_member_image(chain: &str, batch: u64, packed: &[u8]) -> Result<ByteBuf, String> {
+    let packed = if packed.len() == PAIR_BYTES + BEACON_BIND_BYTES {
+        &packed[..PAIR_BYTES]
+    } else {
+        packed
+    };
     let (mut s, mut e) = unpack_pair_23(packed)?;
     let image = mat_mul_a_plus_e(&expand_beacon_a_ntt(chain, batch), &s, &e);
     s.zeroize();
@@ -2409,6 +2587,7 @@ pub fn beacon_batch_manifest_with_transcript(
         member_share_roots,
         dealer_transcript_root: dealer_transcript_root.map(ByteArray::new),
         member_image_digests: BTreeMap::new(),
+        member_checks: BTreeMap::new(),
     })
 }
 
@@ -2452,7 +2631,9 @@ pub fn run_beacon_batch_keygen<R: rand::Rng>(
     for &dealer in &params.members {
         let dealing = beacon_deal_batch_inner(chain_id, &params, rng, false)?;
         contributions.insert(dealer, (dealing.pk_contributions, dealing.dealer_proof));
-        for (id, share) in dealing.shares {
+        let pads = deal_beacon_binding_pads(&params, rng)?;
+        for (id, mut share) in dealing.shares {
+            share.extend_from_slice(&pads[&id]);
             dealt.entry(id).or_default().push(share);
         }
     }
@@ -2491,12 +2672,35 @@ pub fn run_beacon_batch_keygen<R: rand::Rng>(
         })
         .collect();
     manifest.member_image_digests = verify_beacon_member_images(&params, &images, &batch_pk_root)?;
+    bind_joint_vaults(chain_id, &mut manifest, &vaults)?;
     let pk_map = pks
         .into_iter()
         .zip(proofs)
         .map(|(pk, proof)| (pk.round, (pk, proof)))
         .collect();
     Ok((manifest, pk_map, vaults))
+}
+
+fn bind_joint_vaults(
+    chain: &str,
+    manifest: &mut BeaconPkBatchManifest,
+    vaults: &BTreeMap<NodeId, BeaconMemberBatchVault>,
+) -> Result<(), String> {
+    let challenge = beacon_binding_challenge(chain, manifest)?;
+    for (&id, vault) in vaults {
+        let mut row = Vec::new();
+        for round in vault.remaining_rounds() {
+            row.extend_from_slice(&project_member(
+                &challenge,
+                round,
+                &vault.s_shares[&round],
+                &vault.e_shares[&round],
+                &vault.binding_pads[&round],
+            )?);
+        }
+        manifest.member_checks.insert(id, row.into());
+    }
+    verify_beacon_member_checks(manifest)
 }
 
 /// Checks that `record.round_pks` holds exactly one well-formed packed key per round and that
@@ -2572,6 +2776,7 @@ pub fn verify_beacon_batch_record(
     if !record.manifest.has_complete_images() {
         return Err("BEACON_BATCH_INCOMPLETE_MEMBER_IMAGES".into());
     }
+    verify_beacon_member_checks(&record.manifest)?;
     if record.committee_signatures.len() < record.manifest.threshold as usize {
         return Err("BEACON_BATCH_INSUFFICIENT_SIGNATURES".into());
     }
@@ -2631,12 +2836,14 @@ pub fn verify_beacon_reveal_share(
             share.node_id
         ));
     }
+    let mut committed_e = share.e_share_packed.to_vec();
+    committed_e.extend_from_slice(&share.binding_pad);
     let commitment = share_commitment(
         manifest.batch_id,
         share.round,
         share.node_id,
         &share.s_share_packed,
-        &share.e_share_packed,
+        &committed_e,
     );
     let idx = (share.round - manifest.start_round) as u32;
     let leaf = merkle_leaf_hash(SHARE_TREE_DOMAIN, share.round, &commitment);
@@ -2678,6 +2885,23 @@ pub fn verify_beacon_reveal_share(
         if row.get(idx as usize) != Some(&image_digest(&image)) {
             return Err(format!(
                 "BEACON_REVEAL_INVALID_SHARE_ATTRIBUTED: node_id={} (image mismatch)",
+                share.node_id
+            ));
+        }
+    }
+    if !manifest.member_checks.is_empty() || !manifest.member_image_digests.is_empty() {
+        let challenge = beacon_binding_challenge(chain_id, manifest)?;
+        let offset = idx as usize * BEACON_BIND_BYTES;
+        let row = manifest
+            .member_checks
+            .get(&share.node_id)
+            .and_then(|r| r.get(offset..offset + BEACON_BIND_BYTES))
+            .ok_or("missing member binding")?;
+        if !project_member(&challenge, share.round, &s_i, &e_i, &share.binding_pad)
+            .is_ok_and(|actual| actual == row)
+        {
+            return Err(format!(
+                "BEACON_REVEAL_INVALID_SHARE_ATTRIBUTED: node_id={} (masked check mismatch)",
                 share.node_id
             ));
         }
@@ -3390,6 +3614,13 @@ mod tests {
             round_pks: pks.values().map(|(pk, _)| pk.pk_packed.clone()).collect(),
         };
         verify_beacon_batch_record(chain_id, &batch_record, &auth_pks).unwrap();
+        let mut incomplete = batch_record.clone();
+        incomplete.manifest.member_checks.remove(&1);
+        assert_eq!(verify_beacon_batch_record(chain_id,&incomplete,&auth_pks).unwrap_err(),
+            "BEACON_BATCH_INCOMPLETE_MEMBER_CHECKS");
+        let mut inconsistent = batch_record.manifest.clone();
+        inconsistent.member_checks.get_mut(&29).unwrap()[3] ^= 1;
+        assert!(verify_beacon_member_checks(&inconsistent).is_err());
 
         // Encrypt 5 validator seeds under round 4's ephemeral pk_r.
         let (pk4, proof4) = &pks[&4];
@@ -3771,9 +4002,25 @@ mod tests {
                 if id <= n - t as u32 {
                     expected.push(id);
                     // Simulate a signed opening matching a dishonest raw commitment.
-                    vault.e_share_packed = vec![0; BEACON_PKE_VEC_PACKED_BYTES].into();
-                    let leaf =
-                        share_commitment(1, 1, id, &vault.s_share_packed, &vault.e_share_packed);
+                    // Exercise the independent check with the same public image.
+                    let mut s = unpack_vec_23(&vault.s_share_packed).unwrap();
+                    let mut e = unpack_vec_23(&vault.e_share_packed).unwrap();
+                    let mut delta = [Poly::ZERO; BEACON_PKE_K];
+                    delta[0].0[0] = 1;
+                    let change = mat_mul_a_plus_e(
+                        &expand_beacon_a_ntt("images", 1),
+                        &delta,
+                        &[Poly::ZERO; BEACON_PKE_K],
+                    );
+                    for i in 0..BEACON_PKE_K {
+                        s[i] = s[i].add(&delta[i]);
+                        e[i] = e[i].sub(&change[i]);
+                    }
+                    vault.s_share_packed = pack_vec_23(&s).into();
+                    vault.e_share_packed = pack_vec_23(&e).into();
+                    let mut raw = vault.e_share_packed.to_vec();
+                    raw.extend_from_slice(&vault.binding_pad);
+                    let leaf = share_commitment(1, 1, id, &vault.s_share_packed, &raw);
                     manifest
                         .member_share_roots
                         .insert(id, merkle_leaf_hash(SHARE_TREE_DOMAIN, 1, &leaf).into());
@@ -3789,11 +4036,13 @@ mod tests {
                     assert!(
                         verify_beacon_reveal_share("images", &manifest, &vault, &pks[&id])
                             .unwrap_err()
-                            .contains("image mismatch")
+                            .contains("masked check mismatch")
                     );
                 }
                 reveals.push(vault);
             }
+            // Recompute the response polynomial against the actual signed roots.
+            bind_joint_vaults("images", &mut manifest, &vaults).unwrap();
             let (pk, proof) = &keys[&1];
             let (_, bad) =
                 reconstruct_beacon_round_secret("images", &manifest, pk, proof, &reveals, &pks)
@@ -3837,12 +4086,14 @@ mod tests {
             .member_share_roots
             .insert(3, ByteArray::new(bad_root));
 
+        bind_joint_vaults(chain_id, &mut manifest, &vaults).unwrap();
         let mut bad_reveal = BeaconRevealShare {
             batch_id: 3,
             round: 1,
             node_id: 3,
             s_share_packed: ByteBuf::from(non_canon_s),
             e_share_packed: ByteBuf::from(zero_e),
+            binding_pad: ByteBuf::new(),
             share_pk_proof: bad_proofs[0].clone(),
             auth_sig: ByteBuf::new(),
         };

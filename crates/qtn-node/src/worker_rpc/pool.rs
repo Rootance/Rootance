@@ -72,7 +72,7 @@ fn generate_slots<C: TrapdoorMpcChannel>(
         rep.lr_q2_share = Some(SecretMatrix(run_schur_factor_lr_mpc(
             actor,
             threshold - 1,
-            (n - threshold).min((n - 1) / 2),
+            qtn_mpc::vetkd_trapdoor_dkg::mp12_offline_privacy(n, threshold)?,
             &rep.r_trap_share,
         )?));
     }

@@ -3861,28 +3861,30 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         &chain.vetkd_handover_roster_root().unwrap(),
     )
     .unwrap();
+    let test_keys = [
+        (
+            k1_id.into(),
+            handover_key(&chain.chain_id, &dh, &k1_shares, &mut rng),
+        ),
+        (
+            k2_id.into(),
+            handover_key(&chain.chain_id, &dh, &k2_shares, &mut rng),
+        ),
+        (
+            k3_id.into(),
+            handover_key(&chain.chain_id, &dh, &k3_shares, &mut rng),
+        ),
+    ]
+    .into();
+    let ready = QuantumTrustChain::vetkd_handover_readiness_digest(&dh, &test_keys).unwrap();
     let handover = SystemOp::CompleteVetKdBatchHandover {
         target_epoch: 2,
         master_anchors: full_anchors.clone(),
         master_pairs: pairs.clone(),
         master_capacities: capacities.clone(),
         outgoing_signatures: sign_quorum(&dh, b"QTN-VETKD-HANDOVER-OUTGOING-V1"),
-        test_keys: [
-            (
-                k1_id.into(),
-                handover_key(&chain.chain_id, &dh, &k1_shares, &mut rng),
-            ),
-            (
-                k2_id.into(),
-                handover_key(&chain.chain_id, &dh, &k2_shares, &mut rng),
-            ),
-            (
-                k3_id.into(),
-                handover_key(&chain.chain_id, &dh, &k3_shares, &mut rng),
-            ),
-        ]
-        .into(),
-        readiness_signatures: sign_quorum(&dh, b"QTN-VETKD-BATCH-HANDOVER-SIG-V1"),
+        test_keys,
+        readiness_signatures: sign_quorum(&ready, b"QTN-VETKD-BATCH-HANDOVER-SIG-V2"),
     };
     assert!(!chain.is_beacon_pool_op_stale(&handover));
     let mut stale = handover.clone();
@@ -3915,7 +3917,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         readiness_signatures.insert(
             3,
             ByteBuf::from(
-                sk.try_sign(&dh, b"QTN-VETKD-BATCH-HANDOVER-SIG-V1")
+                sk.try_sign(&ready, b"QTN-VETKD-BATCH-HANDOVER-SIG-V2")
                     .unwrap()
                     .to_vec(),
             ),
@@ -4770,6 +4772,8 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
     )
     .unwrap();
     let test_key = handover_key(&c.chain_id, &dh, &shares2, &mut rng);
+    let test_keys = [(key.into(), test_key)].into();
+    let ready = QuantumTrustChain::vetkd_handover_readiness_digest(&dh, &test_keys).unwrap();
     post_act_blocks.push(next(
         &mut c,
         vec![SystemOp::CompleteVetKdBatchHandover {
@@ -4778,8 +4782,8 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
             master_pairs,
             master_capacities: [(ByteArray::new(key), 3)].into(),
             outgoing_signatures: sign_quorum(&dh, b"QTN-VETKD-HANDOVER-OUTGOING-V1"),
-            test_keys: [(key.into(), test_key)].into(),
-            readiness_signatures: sign_quorum(&dh, b"QTN-VETKD-BATCH-HANDOVER-SIG-V1"),
+            test_keys,
+            readiness_signatures: sign_quorum(&ready, b"QTN-VETKD-BATCH-HANDOVER-SIG-V2"),
         }],
         vec![],
     ));

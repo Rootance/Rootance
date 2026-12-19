@@ -299,6 +299,15 @@ pub enum Job {
         #[cbor(key = 60)]
         acceptance_receipts: BTreeMap<u32, ByteBuf>,
     },
+    /// Return one signed, masked response after the full acceptance transcript is fixed.
+    BeaconBind {
+        #[cbor(key = 40)]
+        params: qtn_core::beacon_pke::BeaconBatchParams,
+        #[cbor(key = 44)]
+        beacon_manifest: qtn_core::beacon_pke::BeaconPkBatchManifest,
+        #[cbor(key = 60)]
+        acceptance_receipts: BTreeMap<u32, ByteBuf>,
+    },
     /// Reveals this member's share of a frozen round.
     BeaconReveal {
         #[cbor(key = 45)]
@@ -662,6 +671,12 @@ pub enum Reply {
     BeaconAcceptAck {
         #[cbor(key = 79)]
         accepted_dealers: u32,
+    },
+    BeaconBound {
+        #[cbor(key = 85)]
+        checks: ByteBuf,
+        #[cbor(key = 86)]
+        check_signature: ByteBuf,
     },
     BeaconSigned {
         #[cbor(key = 75)]
@@ -3014,6 +3029,29 @@ impl WorkerNetwork {
                     },
                 );
             }
+            Job::BeaconBind {
+                params,
+                beacon_manifest,
+                acceptance_receipts,
+            } => {
+                let dir = self.beacon_member(v)?;
+                let (head, _, keys) =
+                    self.confirm_beacon_committee_and_batch(v, &params, None, false)?;
+                let (checks, check_signature) = crate::signer_beacon::bind_member(
+                    &chain_id,
+                    &v.data,
+                    dir,
+                    &params,
+                    &beacon_manifest,
+                    &acceptance_receipts,
+                    &keys,
+                )?;
+                head.still_fresh()?;
+                return Ok(Reply::BeaconBound {
+                    checks,
+                    check_signature,
+                });
+            }
             Job::BeaconSign {
                 params,
                 member_images,
@@ -4333,6 +4371,7 @@ mod tests {
                     (3, ByteArray::new([0x03; 32])),
                 ]),
                 member_image_digests: BTreeMap::new(),
+                member_checks: BTreeMap::new(),
                 dealer_transcript_root: Some(ByteArray::new([0xAA; 32])),
             },
             committee_signatures: BTreeMap::new(),
