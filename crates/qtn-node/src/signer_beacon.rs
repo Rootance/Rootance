@@ -323,12 +323,57 @@ fn round_vault_aad(chain_id: &str, node_id: NodeId, batch_id: u64, round: u64) -
     aad
 }
 
+fn round_vault_aad_for(
+    chain_id: &str,
+    node_id: NodeId,
+    batch_id: u64,
+    round: u64,
+    share_root: Option<&[u8; 32]>,
+) -> Vec<u8> {
+    match share_root {
+        Some(root) => {
+            let mut aad = b"QTN-BEACON-ROUND-SHARE-V3|".to_vec();
+            aad.extend_from_slice(&(chain_id.len() as u32).to_be_bytes());
+            aad.extend_from_slice(chain_id.as_bytes());
+            aad.extend_from_slice(&node_id.to_be_bytes());
+            aad.extend_from_slice(&batch_id.to_be_bytes());
+            aad.extend_from_slice(&round.to_be_bytes());
+            aad.extend_from_slice(root);
+            aad
+        }
+        None => round_vault_aad(chain_id, node_id, batch_id, round),
+    }
+}
+
+fn round_share_tag(share_root: &[u8; 32]) -> [u8; 8] {
+    share_root[..8].try_into().unwrap()
+}
+
 fn vault_path(dir: &Path, batch_id: u64) -> PathBuf {
     dir.join(format!("batch-{batch_id}.vault"))
 }
 
 fn round_share_path(dir: &Path, batch_id: u64, round: u64) -> PathBuf {
     dir.join(format!("batch-{batch_id}.r{round}.share"))
+}
+
+fn tagged_round_share_path(dir: &Path, batch_id: u64, tag: &[u8; 8], round: u64) -> PathBuf {
+    dir.join(format!(
+        "batch-{batch_id}.g{}.r{round}.share",
+        hex::encode(tag)
+    ))
+}
+
+fn header_round_share_path(
+    dir: &Path,
+    batch_id: u64,
+    round_tag: Option<&[u8; 8]>,
+    round: u64,
+) -> PathBuf {
+    match round_tag {
+        Some(tag) => tagged_round_share_path(dir, batch_id, tag, round),
+        None => round_share_path(dir, batch_id, round),
+    }
 }
 
 fn pending_erase_path(dir: &Path) -> PathBuf {
@@ -347,6 +392,14 @@ enum PendingEraseTarget {
         #[cbor(key = 2)]
         round: u64,
     },
+    TaggedRoundShare {
+        #[cbor(key = 1)]
+        batch_id: u64,
+        #[cbor(key = 2)]
+        round: u64,
+        #[cbor(key = 3)]
+        round_tag: ByteArray<8>,
+    },
 }
 
 impl PendingEraseTarget {
@@ -354,6 +407,11 @@ impl PendingEraseTarget {
         match self {
             Self::BatchHeader { batch_id } => vault_path(dir, batch_id),
             Self::RoundShare { batch_id, round } => round_share_path(dir, batch_id, round),
+            Self::TaggedRoundShare {
+                batch_id,
+                round,
+                round_tag,
+            } => tagged_round_share_path(dir, batch_id, &round_tag, round),
         }
     }
 
@@ -361,6 +419,14 @@ impl PendingEraseTarget {
         match self {
             Self::BatchHeader { batch_id } => format!("batch-{batch_id}.vault"),
             Self::RoundShare { batch_id, round } => format!("batch-{batch_id}.r{round}.share"),
+            Self::TaggedRoundShare {
+                batch_id,
+                round,
+                round_tag,
+            } => format!(
+                "batch-{batch_id}.g{}.r{round}.share",
+                hex::encode(*round_tag)
+            ),
         }
     }
 }
@@ -369,26 +435,43 @@ impl PendingEraseTarget {
 struct PendingErasuresRepr {
     #[cbor(key = 2)]
     targets: BTreeSet<PendingEraseTarget>,
+    #[cbor(key = 3)]
+    #[serde(default)]
+    needs_dir_sync: bool,
 }
 
-fn load_pending_erasures(dir: &Path) -> Result<BTreeSet<PendingEraseTarget>, String> {
+fn pending_dir_syncs() -> &'static std::sync::Mutex<BTreeSet<PathBuf>> {
+    static SET: std::sync::OnceLock<std::sync::Mutex<BTreeSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| std::sync::Mutex::new(BTreeSet::new()))
+}
+
+fn load_pending_erasures(dir: &Path) -> Result<(BTreeSet<PendingEraseTarget>, bool), String> {
     let raw = match std::fs::read(pending_erase_path(dir)) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((BTreeSet::new(), false)),
         Err(e) => return Err(format!("BEACON_PENDING_ERASURE_READ_FAILED: {e}")),
     };
     let repr: PendingErasuresRepr = cbor2::from_slice(&raw)
         .map_err(|e| format!("BEACON_PENDING_ERASURE_CORRUPT: {e}"))?;
-    Ok(repr.targets)
+    Ok((repr.targets, repr.needs_dir_sync))
 }
 
 #[cfg(test)]
 static SYNC_DIR_TEST_CALLS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static FAIL_NEXT_SYNC_DIR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn sync_dir(dir: &Path) -> Result<(), String> {
     #[cfg(test)]
-    SYNC_DIR_TEST_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    {
+        SYNC_DIR_TEST_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if FAIL_NEXT_SYNC_DIR.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err("beacon vault dir fsync: injected test failure".into());
+        }
+    }
     #[cfg(unix)]
     {
         let d = std::fs::File::open(dir)
@@ -401,14 +484,23 @@ fn sync_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Returns `Ok(true)` if `sync_dir(dir)` was executed while updating or clearing `pending-erase.cbor`.
-fn save_pending_erasures(dir: &Path, targets: &BTreeSet<PendingEraseTarget>) -> Result<bool, String> {
+/// Returns `Ok(true)` if `sync_dir(dir)` succeeded while updating or clearing `pending-erase.cbor`.
+fn save_pending_erasures(
+    dir: &Path,
+    targets: &BTreeSet<PendingEraseTarget>,
+    needs_dir_sync: bool,
+    sync_parent_dir: bool,
+) -> Result<bool, String> {
     let path = pending_erase_path(dir);
-    if targets.is_empty() {
+    if targets.is_empty() && !needs_dir_sync {
         return match std::fs::remove_file(&path) {
             Ok(()) => {
-                sync_dir(dir)?;
-                Ok(true)
+                if sync_parent_dir {
+                    sync_dir(dir)?;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(format!("BEACON_PENDING_ERASURE_CLEAR_FAILED: {e}")),
@@ -416,6 +508,7 @@ fn save_pending_erasures(dir: &Path, targets: &BTreeSet<PendingEraseTarget>) -> 
     }
     let raw = cbor2::to_canonical_vec(&PendingErasuresRepr {
         targets: targets.clone(),
+        needs_dir_sync,
     })
     .map_err(|e| format!("BEACON_PENDING_ERASURE_ENCODE_FAILED: {e}"))?;
     let tmp = dir.join(format!("pending-erase.cbor.tmp-{}", std::process::id()));
@@ -440,20 +533,28 @@ fn save_pending_erasures(dir: &Path, targets: &BTreeSet<PendingEraseTarget>) -> 
         .map_err(|e| format!("BEACON_PENDING_ERASURE_WRITE_FAILED: {e}"))?;
     std::fs::rename(&tmp, &path)
         .map_err(|e| format!("BEACON_PENDING_ERASURE_RENAME_FAILED: {e}"))?;
-    sync_dir(dir)?;
-    Ok(true)
+    if sync_parent_dir {
+        sync_dir(dir)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
-/// Strictly unlinks structured `targets` (plus any previously failed pending erasures in `dir`),
-/// atomically persisting any remaining unlinked targets in `pending-erase.cbor` for retry and
-/// failing if any share or manifest update failed (`P2-2`, `P2-11`).
+/// Strictly unlinks structured `targets` (plus any previously failed pending erasures or pending
+/// directory syncs in `dir`), atomically persisting any remaining unlinked targets or unsynced
+/// directory state so retries never skip `sync_dir` after an earlier failure (`P2-2`, `P2-5`).
 fn erase_share_files_strict(
     dir: &Path,
     targets: impl IntoIterator<Item = PendingEraseTarget>,
 ) -> Result<(), String> {
-    let mut pending = load_pending_erasures(dir)?;
+    let (mut pending, disk_needs_sync) = load_pending_erasures(dir)?;
+    let mem_needs_sync = pending_dir_syncs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(dir);
     pending.extend(targets);
-    if pending.is_empty() {
+    if pending.is_empty() && !disk_needs_sync && !mem_needs_sync {
         return Ok(());
     }
     let mut still_pending = BTreeSet::new();
@@ -477,16 +578,48 @@ fn erase_share_files_strict(
             }
         }
     }
-    let save_res = save_pending_erasures(dir, &still_pending);
+    let must_sync = unlinked_any || disk_needs_sync || mem_needs_sync;
     if let Some(err) = first_err {
+        let saved_synced = save_pending_erasures(dir, &still_pending, must_sync, true).unwrap_or(false);
+        if must_sync && !saved_synced {
+            pending_dir_syncs()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(dir.to_path_buf());
+        } else if saved_synced {
+            pending_dir_syncs()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(dir);
+        }
         return Err(err);
     }
-    let dir_synced = save_res?;
-    // `P2-2`: Even when `pending-erase.cbor` did not exist (`NotFound`), persist the directory
-    // unlink operations on Unix filesystems once per batch before returning.
-    if unlinked_any && !dir_synced {
-        sync_dir(dir)?;
+    let record_failed_dir_sync = |dir: &Path| {
+        pending_dir_syncs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(dir.to_path_buf());
+        let _ = save_pending_erasures(dir, &BTreeSet::new(), true, false);
+    };
+    let dir_synced = match save_pending_erasures(dir, &still_pending, false, true) {
+        Ok(synced) => synced,
+        Err(e) => {
+            if must_sync {
+                record_failed_dir_sync(dir);
+            }
+            return Err(e);
+        }
+    };
+    if must_sync && !dir_synced {
+        if let Err(e) = sync_dir(dir) {
+            record_failed_dir_sync(dir);
+            return Err(e);
+        }
     }
+    pending_dir_syncs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(dir);
     Ok(())
 }
 
@@ -516,6 +649,12 @@ struct ShardedBatchHeaderRepr {
     #[cbor(key = 10)]
     #[serde(default)]
     signed: bool,
+    /// Transcript-scoped copy-on-write tag (`share_root[..8]`, `P2-3`) isolating per-round share
+    /// files (`batch-{id}.g{hex}.r{round}.share`) so a partial conflicting write can never clobber
+    /// or mix with an earlier committed batch header.
+    #[cbor(key = 11)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    round_tag: Option<ByteArray<8>>,
 }
 
 #[derive(cbor2::Cbor)]
@@ -640,8 +779,10 @@ fn store_vault(
     std::fs::create_dir_all(dir).map_err(|e| format!("beacon vault dir: {e}"))?;
 
     let new_share_root = vault.share_root();
+    let new_round_tag = round_share_tag(&new_share_root);
     let mut preserve_signed = false;
     let mut idempotent_complete = false;
+    let mut replaced_round_targets: Vec<PendingEraseTarget> = Vec::new();
     match std::fs::metadata(vault_path(dir, vault.batch_id)) {
         Ok(_) => {
             // `P2-4`: Never swallow read/decryption errors on an existing batch header — a corrupt
@@ -669,9 +810,37 @@ fn store_vault(
                         ));
                     }
                     preserve_signed = existing.signed && same_transcript;
+                    // `P2-3`: Fast-path reuse ONLY when the existing header uses copy-on-write
+                    // tagged round files matching this exact transcript (`existing.round_tag == Some(new_round_tag)`)
+                    // and every tagged round file is present on disk — a partial conflicting
+                    // candidate writes under a distinct `g{tag}` and can never pollute this set.
                     idempotent_complete = same_transcript
-                        && (vault.start_round..vault.end_round)
-                            .all(|r| round_share_path(dir, vault.batch_id, r).is_file());
+                        && existing.round_tag.map(|t| *t) == Some(new_round_tag)
+                        && (vault.start_round..vault.end_round).all(|r| {
+                            tagged_round_share_path(dir, vault.batch_id, &new_round_tag, r)
+                                .is_file()
+                        });
+                    if !same_transcript || existing.round_tag.map(|t| *t) != Some(new_round_tag) {
+                        for r in existing.start_round..existing.end_round {
+                            match existing.round_tag {
+                                Some(old_tag) => {
+                                    replaced_round_targets.push(
+                                        PendingEraseTarget::TaggedRoundShare {
+                                            batch_id: vault.batch_id,
+                                            round: r,
+                                            round_tag: old_tag,
+                                        },
+                                    );
+                                }
+                                None => {
+                                    replaced_round_targets.push(PendingEraseTarget::RoundShare {
+                                        batch_id: vault.batch_id,
+                                        round: r,
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
                 LoadedBatchHeader::Legacy(existing) => {
                     if existing.share_root() != new_share_root {
@@ -693,8 +862,8 @@ fn store_vault(
     }
 
     if idempotent_complete {
-        // `P2-5`: Identical transcript & all round files already persisted — ensure directory
-        // barrier is synced and return immediately without rewriting 64 files.
+        // `P2-5`: Identical CoW-tagged transcript & all round files already persisted — ensure
+        // directory barrier is synced and return immediately without rewriting 64 files.
         sync_dir(dir)?;
         return Ok(());
     }
@@ -709,15 +878,21 @@ fn store_vault(
         let plain = Zeroizing::new(
             cbor2::to_canonical_vec(&repr).map_err(|e| format!("BEACON_ROUND_CBOR: {e}"))?,
         );
-        let r_aad = round_vault_aad(chain_id, data.node_id, vault.batch_id, round);
-        let r_path = round_share_path(dir, vault.batch_id, round);
-        // `P2-5`: Sync each round file's data blocks (`f.sync_all`) and defer the directory barrier
-        // to the final `batch-{id}.vault` commit header so one batch does 1 `sync_dir` instead of 66.
+        let r_aad = round_vault_aad_for(
+            chain_id,
+            data.node_id,
+            vault.batch_id,
+            round,
+            Some(&new_share_root),
+        );
+        let r_path = tagged_round_share_path(dir, vault.batch_id, &new_round_tag, round);
+        // `P2-3` / `P2-5`: Write transcript-isolated CoW round files (`f.sync_all` per file) and
+        // atomically switch the active set via the `batch-{id}.vault` rename + single `sync_dir`.
         write_encrypted_0600_opts(dir, &r_path, &key, &r_aad, &plain, false)?;
     }
 
     let hdr = ShardedBatchHeaderRepr {
-        version: if verified_meta.is_some() { 3 } else { 2 },
+        version: 4,
         node_id: vault.node_id,
         batch_id: vault.batch_id,
         start_round: vault.start_round,
@@ -727,12 +902,16 @@ fn store_vault(
         verified_transcript_root: verified_meta.map(|(_, tr_root, _)| ByteArray::new(tr_root)),
         verified_params_digest: verified_meta.map(|(_, _, p_dig)| ByteArray::new(p_dig)),
         signed: preserve_signed,
+        round_tag: Some(ByteArray::new(new_round_tag)),
     };
     let hdr_plain =
         cbor2::to_canonical_vec(&hdr).map_err(|e| format!("BEACON_HEADER_CBOR: {e}"))?;
     let aad = vault_aad(chain_id, data.node_id, vault.batch_id);
     let path = vault_path(dir, vault.batch_id);
     write_encrypted_0600(dir, &path, &key, &aad, &hdr_plain)?;
+    if !replaced_round_targets.is_empty() {
+        let _ = erase_share_files_strict(dir, replaced_round_targets);
+    }
     Ok(())
 }
 
@@ -756,10 +935,11 @@ fn load_batch_header(
         &format!("no beacon share for batch {batch_id}"),
     )?;
     if let Ok(hdr) = cbor2::from_slice::<ShardedBatchHeaderRepr>(&plain) {
-        if hdr.version == 2 || hdr.version == 3 {
+        if matches!(hdr.version, 2..=4) {
             if hdr.node_id != data.node_id
                 || hdr.batch_id != batch_id
                 || hdr.start_round >= hdr.end_round
+                || (hdr.version >= 4 && hdr.round_tag.is_none())
             {
                 return Err("beacon vault belongs to another member or batch".into());
             }
@@ -778,6 +958,24 @@ fn parse_batch_artifact(file_name: &str) -> Option<(u64, PendingEraseTarget)> {
     if let Some(id_str) = rest.strip_suffix(".vault") {
         let batch_id = id_str.parse::<u64>().ok()?;
         return Some((batch_id, PendingEraseTarget::BatchHeader { batch_id }));
+    }
+    if let Some((id_str, after_g)) = rest.split_once(".g") {
+        let batch_id = id_str.parse::<u64>().ok()?;
+        let (tag_hex, tail) = after_g.split_once(".r")?;
+        let round_str = tail.strip_suffix(".share")?;
+        let mut tag = [0u8; 8];
+        if tag_hex.len() != 16 || hex::decode_to_slice(tag_hex, &mut tag).is_err() {
+            return None;
+        }
+        let round = round_str.parse::<u64>().ok()?;
+        return Some((
+            batch_id,
+            PendingEraseTarget::TaggedRoundShare {
+                batch_id,
+                round,
+                round_tag: ByteArray::new(tag),
+            },
+        ));
     }
     let (id_str, tail) = rest.split_once(".r")?;
     let round_str = tail.strip_suffix(".share")?;
@@ -1132,13 +1330,28 @@ pub fn reveal(
             }
             erase_share_files_strict(
                 dir,
-                (hdr.start_round..round)
-                    .map(|past| PendingEraseTarget::RoundShare { batch_id, round: past }),
+                (hdr.start_round..round).map(|past| match hdr.round_tag {
+                    Some(round_tag) => PendingEraseTarget::TaggedRoundShare {
+                        batch_id,
+                        round: past,
+                        round_tag,
+                    },
+                    None => PendingEraseTarget::RoundShare {
+                        batch_id,
+                        round: past,
+                    },
+                }),
             )?;
             let key = vault_key(chain_id, data, batch_id)?;
-            let r_aad = round_vault_aad(chain_id, data.node_id, batch_id, round);
+            let r_aad = round_vault_aad_for(
+                chain_id,
+                data.node_id,
+                batch_id,
+                round,
+                hdr.round_tag.is_some().then_some(&*hdr.share_root),
+            );
             let r_plain = read_decrypted_file(
-                &round_share_path(dir, batch_id, round),
+                &header_round_share_path(dir, batch_id, hdr.round_tag.as_deref(), round),
                 &key,
                 &r_aad,
                 &format!("BEACON_SHARE_MISSING_ROUND: {round}"),
@@ -1386,15 +1599,17 @@ mod tests {
         );
 
         let v1_path = vault_path(&dir, 1);
+        let r1_1_path = tagged_round_share_path(&dir, 1, &round_share_tag(&root1), 1);
+        let r1_2_path = tagged_round_share_path(&dir, 1, &round_share_tag(&root1), 2);
         assert!(v1_path.is_file());
-        assert!(round_share_path(&dir, 1, 1).is_file());
-        assert!(round_share_path(&dir, 1, 2).is_file());
+        assert!(r1_1_path.is_file());
+        assert!(r1_2_path.is_file());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
             let mode = std::fs::metadata(&v1_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "beacon share vault must be chmod 0600");
-            let rmode = std::fs::metadata(round_share_path(&dir, 1, 1))
+            let rmode = std::fs::metadata(&r1_1_path)
                 .unwrap()
                 .permissions()
                 .mode()
@@ -1451,7 +1666,7 @@ mod tests {
             .contains("BEACON_PENDING_ERASURE_CORRUPT"));
         std::fs::remove_file(pending_erase_path(&dir)).unwrap();
 
-        // `P2-11`: If `dir` is read-only so unlinking `batch-1.r1.share` fails, `reveal` MUST fail
+        // `P2-11`: If `dir` is read-only so unlinking round 1 fails, `reveal` MUST fail
         // instead of silently returning round 2's share, and succeed once permissions are restored!
         #[cfg(unix)]
         {
@@ -1464,33 +1679,43 @@ mod tests {
                 "expected strict erasure error on read-only dir, got: {err}"
             );
             assert!(
-                round_share_path(&dir, 1, 1).exists(),
+                r1_1_path.exists(),
                 "round 1 share still present before retry"
             );
         }
 
         reveal(chain_id, &m1, &dir, 1, 2, &root1).unwrap();
         assert!(
-            !round_share_path(&dir, 1, 1).exists(),
+            !r1_1_path.exists(),
             "revealing round 2 must physically erase finalized past round 1"
         );
-        assert!(round_share_path(&dir, 1, 2).is_file());
+        assert!(r1_2_path.is_file());
 
-        // `P2-2`: Normal deletion of past round share files when NO `pending-erase.cbor` exists
-        // MUST still call `sync_dir(dir)` once per batch!
+        // `P2-2` & `P2-5`: Inject a `sync_dir` failure right after unlinking past round 3 share —
+        // attempt 1 MUST fail, and retry (when round 3 is already `NotFound`!) MUST still invoke
+        // `sync_dir(dir)` once before succeeding!
+        let r3_3_path = tagged_round_share_path(&dir, 3, &round_share_tag(&root3), 3);
         {
             assert!(!pending_erase_path(&dir).exists());
-            let syncs_before = SYNC_DIR_TEST_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(r3_3_path.is_file());
+            FAIL_NEXT_SYNC_DIR.store(true, std::sync::atomic::Ordering::SeqCst);
+            let sync_fail_err = reveal(chain_id, &m1, &dir, 3, 4, &root3).unwrap_err();
+            assert!(
+                sync_fail_err.contains("injected test failure"),
+                "expected injected sync_dir failure, got: {sync_fail_err}"
+            );
+            assert!(
+                !r3_3_path.exists(),
+                "round 3 file already unlinked before sync_dir failed"
+            );
+            let syncs_before_retry = SYNC_DIR_TEST_CALLS.load(std::sync::atomic::Ordering::SeqCst);
             reveal(chain_id, &m1, &dir, 3, 4, &root3).unwrap();
-            let syncs_after = SYNC_DIR_TEST_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+            let syncs_after_retry = SYNC_DIR_TEST_CALLS.load(std::sync::atomic::Ordering::SeqCst);
             assert!(
-                !round_share_path(&dir, 3, 3).exists(),
-                "revealing round 4 must erase past round 3"
+                syncs_after_retry > syncs_before_retry,
+                "P2-5: retry after sync_dir failure must still fsync parent dir even when files are NotFound (before={syncs_before_retry}, after={syncs_after_retry})"
             );
-            assert!(
-                syncs_after > syncs_before,
-                "P2-2: normal past-round share deletion must fsync parent directory (before={syncs_before}, after={syncs_after})"
-            );
+            assert!(!pending_erase_path(&dir).exists());
         }
 
         // `P2-3`: Retrying `sign(...)` when `hdr.signed` is ALREADY `true` MUST still call
@@ -1532,8 +1757,9 @@ mod tests {
             "P2-5: store_vault must do 1 header sync_dir (+ at most 1 prune sync_dir), got {}",
             syncs_after_b4 - syncs_before_b4
         );
+        let r4_5_path = tagged_round_share_path(&dir, 4, &round_share_tag(&root4), 5);
         // Idempotent retry of batch 4 with identical transcript skips rewriting round files.
-        let r5_mtime_before = std::fs::metadata(round_share_path(&dir, 4, 5))
+        let r5_mtime_before = std::fs::metadata(&r4_5_path)
             .unwrap()
             .modified()
             .unwrap();
@@ -1553,7 +1779,7 @@ mod tests {
         let syncs_after_idem = SYNC_DIR_TEST_CALLS.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(root4_idem, root4);
         assert_eq!(
-            std::fs::metadata(round_share_path(&dir, 4, 5))
+            std::fs::metadata(&r4_5_path)
                 .unwrap()
                 .modified()
                 .unwrap(),
@@ -1567,11 +1793,67 @@ mod tests {
         );
         assert!(!v1_path.exists(), "superseded batch-1.vault should now be pruned");
         assert!(
-            !round_share_path(&dir, 1, 2).exists(),
+            !r1_2_path.exists(),
             "superseded batch-1 round share files should now be pruned"
         );
         assert!(vault_path(&dir, 3).is_file());
         assert!(vault_path(&dir, 4).is_file());
+
+        // 4a. `P2-3`: Copy-on-write isolation — simulate a conflicting unsigned candidate B
+        //     partially writing round 5 under a different tag before aborting; retrying A AND
+        //     revealing A's rounds MUST succeed cleanly without mixing transcripts!
+        {
+            let (p4_b, s4_b_m1, _, o4_b, sigs4_b) = deal_for_m1(4, 5);
+            let rogue_tag = [0xEEu8; 8];
+            let rogue_r5 = tagged_round_share_path(&dir, 4, &rogue_tag, 5);
+            std::fs::write(&rogue_r5, b"partial-candidate-b-round-5").unwrap();
+            let (root4_retry, _) = accept_verified(
+                chain_id,
+                &m1,
+                &dir,
+                &p4,
+                &s4_m1,
+                &o4,
+                &sigs4,
+                &verified_auth_pks,
+                Some(3),
+            )
+            .unwrap();
+            assert_eq!(root4_retry, root4);
+            reveal(chain_id, &m1, &dir, 4, 5, &root4).unwrap();
+            let (root4_b, _) = accept_verified(
+                chain_id,
+                &m1,
+                &dir,
+                &p4_b,
+                &s4_b_m1,
+                &o4_b,
+                &sigs4_b,
+                &verified_auth_pks,
+                Some(3),
+            )
+            .unwrap();
+            assert_ne!(root4_b, root4);
+            assert!(
+                !r4_5_path.exists(),
+                "P2-3: replacing unsigned batch 4 with candidate B must unlink candidate A's tagged round files"
+            );
+            reveal(chain_id, &m1, &dir, 4, 5, &root4_b).unwrap();
+            let _ = std::fs::remove_file(&rogue_r5);
+            let (root4_restored, _) = accept_verified(
+                chain_id,
+                &m1,
+                &dir,
+                &p4,
+                &s4_m1,
+                &o4,
+                &sigs4,
+                &verified_auth_pks,
+                Some(3),
+            )
+            .unwrap();
+            assert_eq!(root4_restored, root4);
+        }
 
         // 4b. `P2-4`: A corrupt/unreadable existing vault header MUST fail closed instead of being
         //     silently skipped and overwritten!

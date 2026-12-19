@@ -232,7 +232,7 @@ sleep 4
 | [`crates/qtn-node/src/bin/signer/beacon.rs`](../crates/qtn-node/src/bin/signer/beacon.rs)、[`crates/qtn-node/src/signer_beacon.rs`](../crates/qtn-node/src/signer_beacon.rs) | `qtn-signer --driver` 一次性批次调度器（各 worker 独立出份、密封份额转发、manifest 签名、reveal / 重构 / 结算）与 worker 端加密份额存储 |
 | [`crates/qtn-core/src/beacon_pke.rs`](../crates/qtn-core/src/beacon_pke.rs) | 批次一次性 RLWE-PKE，4,720 字节密文，一轮揭示；核验已承诺份额及诚实解码的条件误差界 |
 | [`crates/qtn-core/src/pq_vetkd.rs`](../crates/qtn-core/src/pq_vetkd.rs) | 确定性公开传输密钥对 `derive_public_transport_keypair`（`tpk_pub`）、`VetKdIdentityScope::{TimeLockUnixSec, BeaconRound}`、`Purpose::UtcLong` 30 年分层时间锁与 `29,568 B` 22-bit `PackedVetKdIdentityKeyV3` |
-| [`crates/qtn-core/src/state_delta.rs`](../crates/qtn-core/src/state_delta.rs) | `NS_BEACON_BUF`（`0x10`，结算同块清理）、`NS_BEACON`（`0x11`：`StrongBeaconRecord`、`"EBATCH|"` `BeaconPkBatchRecord`、旧版及按主密钥隔离的 `"TL2|"` `PublicTimelockKeyRecord`、`TimestampAnchorRecord`）与 `NS_VETKD_KEY`（`0x12`/`0x13`/`0x14`） |
+| [`crates/qtn-core/src/state_delta.rs`](../crates/qtn-core/src/state_delta.rs) | `NS_GLOBAL`（`GlobalEconomicsState` 可选键 38 `frozen_beacon` 与键 39 `seeded_beacon_round` `(batch_id, round)`）、`NS_BEACON_BUF`（`0x10`，结算同块清理）、`NS_BEACON`（`0x11`：`StrongBeaconRecord`、`"EBATCH|"` `BeaconPkBatchRecord`、旧版及按主密钥隔离的 `"TL2|"` `PublicTimelockKeyRecord`、`TimestampAnchorRecord`）与 `NS_VETKD_KEY`（`0x12`/`0x13`/`0x14`） |
 | [`crates/qtn-core/src/light_client.rs`](../crates/qtn-core/src/light_client.rs) | 零依赖离线验证函数 `verify_randomness_beacon_proof_json`、`verify_timestamp_token_json`、`verify_vetkd_directory_json` 与 `verify_vetkd_master_json` |
 
 ---
@@ -241,6 +241,6 @@ sleep 4
 
 遵循 QuantumTrust 如实披露安全边界的原则（公开测试网正式启动时，线上协议、存储 Schema 与签名密钥库等内部版本号将统一重置为 `1`）：
 
-1. **部署与批次运行。** 单机模拟器从创世种子派生测试钥。多机托管依赖独立的持有人和已配置的接收方传输公钥。驱动器汇总公开贡献及签名清单，默认每批覆盖 64 轮，上限 128 轮。被覆盖轮次消耗零次 MP12 授权，未覆盖轮次可回退使用旧池。每个节点在揭示前独立验证新鲜终局冻结证明。提案者先结算再替换批次。缺失见证会中止结算。新主钥的配置及认证交接仍需运维操作。[续池流程](threshold-protocol-21.zh-CN.md#pool-replenish)
+1. **部署与批次运行。** 单机模拟器从创世种子派生测试钥。多机托管依赖独立的持有人和已配置的接收方传输公钥。驱动器汇总公开贡献及签名清单，默认每批覆盖 64 轮，上限 128 轮。被覆盖轮次消耗零次 MP12 授权，未覆盖轮次可回退使用旧池。从首颗轮次种子入账起，`GLOBAL` 可选键 39（`seeded_beacon_round`）即携带 `(batch_id, round)`，旧届成员在启动、`Sweep` 与换届协调期间均推迟退役/切届，直至 L1 结算或弱信标超时清空（同时 L1 禁止用过期届次批次开启全新无种子轮次）。每个节点在揭示前仍独立核验新鲜终局链头上的键 38（`frozen_beacon`）冻结证明。提案者先结算再替换批次。缺失见证会中止结算。新主钥的配置及认证交接仍需运维操作。[续池流程](threshold-protocol-21.zh-CN.md#pool-replenish)
 2. **委员会离线与长宕机恢复**：若 L2 `PQ-vetKD` 委员会暂时不可达或扰动池槽位耗尽，`FastBeacon` 仍逐块推进、绝不卡停 L1 出块；贡献者不足下限的轮次会清晰记为 `weak = true` 且不覆盖 `latest_strong_beacon`，基于 30 墙钟槽的窗口起点推进机制在恢复后直接衔接当前窗口，不会积压空轮次重放。
 3. **外部独立密码学审计门禁**：无状态种子 `RANDAO` 与 `Module-MP12` `StrongBeacon` 组合安全性证明（含全合法原像集合的 FO-IBE 解密等价性与主动敌手多查询界）、跨洲广域网时钟漂移混沌压测及认证 FIPS 140-3 Level 3 HSM / CCADB 合规仍是主网上线前必须完成的准入门槛。

@@ -121,32 +121,37 @@ fn allocated_batch_floor_path(dir: &Path) -> PathBuf {
     dir.join("beacon-allocated-batch-id.cbor")
 }
 
-fn load_allocated_batch_floor(dir: &Path) -> u64 {
-    let mut floor = std::fs::read(allocated_batch_floor_path(dir))
-        .ok()
-        .and_then(|raw| cbor2::from_slice::<AllocatedBatchFloor>(&raw).ok())
-        .map_or(0, |f| f.max_batch_id);
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(s) = name.to_str() else {
-                continue;
-            };
-            if let Some(id) = s
-                .strip_prefix("beacon-batch-")
-                .or_else(|| s.strip_prefix("beacon-pending-sign-"))
-                .and_then(|n| n.strip_suffix(".cbor"))
-                .and_then(|n| n.parse::<u64>().ok())
-            {
-                floor = floor.max(id);
-            }
+fn load_allocated_batch_floor(dir: &Path) -> Result<u64, String> {
+    let mut floor = match std::fs::read(allocated_batch_floor_path(dir)) {
+        Ok(raw) => {
+            let decoded: AllocatedBatchFloor = cbor2::from_slice(&raw)
+                .map_err(|e| format!("corrupt beacon-allocated-batch-id.cbor: {e}"))?;
+            decoded.max_batch_id
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(format!("read beacon-allocated-batch-id.cbor: {e}")),
+    };
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("read beacon driver dir: {e}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read beacon driver dir entry: {e}"))?;
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        if let Some(id) = s
+            .strip_prefix("beacon-batch-")
+            .or_else(|| s.strip_prefix("beacon-pending-sign-"))
+            .and_then(|n| n.strip_suffix(".cbor"))
+            .and_then(|n| n.parse::<u64>().ok())
+        {
+            floor = floor.max(id);
         }
     }
-    floor
+    Ok(floor)
 }
 
 fn record_allocated_batch_id(dir: &Path, batch_id: u64) -> Result<(), String> {
-    let next = load_allocated_batch_floor(dir).max(batch_id);
+    let next = load_allocated_batch_floor(dir)?.max(batch_id);
     let raw = cbor2::to_canonical_vec(&AllocatedBatchFloor { max_batch_id: next })
         .map_err(|e| e.to_string())?;
     save_driver_command(&allocated_batch_floor_path(dir), &raw)
@@ -222,6 +227,22 @@ fn prune_pending_settles(dir: &Path, keep: Option<(u64, u64)>) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+}
+
+/// `P1-2`: Prune `beacon-pending-settle-*` ONLY for rounds L1 has already settled or abandoned.
+/// Keeps `(active_batch_id, next_round)` whenever L1 still holds buffered seeds (`next_round_seeds > 0`),
+/// regardless of whether the active batch belongs to the current epoch or an outgoing epoch!
+fn prune_obsolete_pending_settles(
+    dir: &Path,
+    active: &Value,
+    next_round: u64,
+    next_round_seeds: u64,
+) {
+    let keep = active["batch_id"]
+        .as_u64()
+        .filter(|_| next_round_seeds > 0)
+        .map(|id| (id, next_round));
+    prune_pending_settles(dir, keep);
 }
 
 /// Durable pre-signature checkpoint persisted BEFORE issuing the first `Job::BeaconSign` (`P1-3`),
@@ -380,10 +401,85 @@ fn next_batch_start_round(
     }
 }
 
+/// `P2-7`: Collects `Job::BeaconAcceptFinish` confirmations across `members` via `exchange_each`,
+/// caching each confirmed worker's `(share_root, dealer_transcript_root)` and retrying ONLY still-
+/// unconfirmed workers up to 3 attempts so a transient post-write head check error never wastes
+/// an entire 64-round batch dealing.
+fn collect_beacon_accept_finish(
+    workers: &mut Workers,
+    members: &[u32],
+    batch_id: u64,
+    expected_transcript_root: [u8; 32],
+) -> Result<BTreeMap<u32, ByteArray<32>>, String> {
+    let mut roots = BTreeMap::new();
+    let mut pending_finish: Vec<u32> = members.to_vec();
+    for attempt in 0..3 {
+        if attempt > 0 {
+            #[cfg(test)]
+            std::thread::sleep(Duration::from_millis(20));
+            #[cfg(not(test))]
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let reqs: Vec<(u32, Job)> = pending_finish
+            .iter()
+            .map(|&id| (id, Job::BeaconAcceptFinish { batch_id }))
+            .collect();
+        let finished = exchange_each(workers, &reqs, Instant::now() + Duration::from_secs(60))?;
+        let mut next_pending = Vec::new();
+        for (id, reply) in finished.replies {
+            match reply {
+                Reply::BeaconAccepted {
+                    share_root,
+                    dealer_transcript_root,
+                } => {
+                    if *dealer_transcript_root != expected_transcript_root {
+                        return Err(format!(
+                            "worker {id} dealer transcript root mismatch against coordinator"
+                        ));
+                    }
+                    roots.insert(id, share_root);
+                }
+                Reply::Refused { reason } => {
+                    eprintln!(
+                        "[driver] beacon batch {batch_id} finish attempt {} refused by worker {id}: {reason}",
+                        attempt + 1
+                    );
+                    next_pending.push(id);
+                }
+                other => return Err(refusal(id, other)),
+            }
+        }
+        for id in finished.failed {
+            if workers.contains_key(&id) {
+                next_pending.push(id);
+            } else {
+                return Err(format!(
+                    "worker {id} disconnected during BeaconAcceptFinish for batch {batch_id}"
+                ));
+            }
+        }
+        pending_finish = next_pending;
+        if pending_finish.is_empty() {
+            break;
+        }
+    }
+    if !pending_finish.is_empty() {
+        return Err(format!(
+            "beacon batch {batch_id} finish unconfirmed by workers {pending_finish:?}"
+        ));
+    }
+    Ok(roots)
+}
+
 impl Scheduler {
     /// Both accept and reveal workers authenticate the active batch at a finalized head.
     fn prune_verified_batch(&mut self, dir: &Path, active: Option<u64>) {
         if let Some(id) = active.filter(|id| self.pruned_before.is_none_or(|prior| *id > prior)) {
+            // `P2-4`: Persist observed batch-ID floor BEFORE pruning any older records on disk.
+            if let Err(e) = record_allocated_batch_id(dir, id) {
+                eprintln!("[driver] persisting beacon batch floor before prune: {e}");
+                return;
+            }
             match prune_records(dir, id) {
                 Ok(()) => self.pruned_before = Some(id),
                 Err(e) => eprintln!("[driver] pruning historical beacon records: {e}"),
@@ -435,7 +531,9 @@ impl Scheduler {
         let frozen = v["next_round_frozen"] == true;
         let vetkd_epoch = v["vetkd_epoch"].as_u64();
         let Some(batch_id) = outgoing_seeded_batch(active, next_round, seeds, vetkd_epoch) else {
-            prune_pending_settles(dir, None);
+            // `P1-2`: Never wipe a still-live same-epoch `beacon-pending-settle-*` file on driver
+            // restart (`last_capacity == None`); prune ONLY rounds L1 has already finalized/cleared!
+            prune_obsolete_pending_settles(dir, active, next_round, seeds);
             return false;
         };
         if !frozen {
@@ -506,11 +604,12 @@ impl Scheduler {
         if self.record.is_none() {
             self.record = latest_record(dir);
         }
+        let next_round_seeds = v["next_round_seeds"].as_u64().unwrap_or(0);
         if let Some(id) = should_attempt_frozen_round_settle(
             active,
             next_round,
             v["next_round_frozen"] == true,
-            v["next_round_seeds"].as_u64().unwrap_or(0),
+            next_round_seeds,
         ) {
             let mut root = [0; 32];
             hex::decode_to_slice(
@@ -533,14 +632,14 @@ impl Scheduler {
                 eprintln!("[driver] beacon round {next_round} settle attempt deferred: {err}");
             }
         } else {
-            prune_pending_settles(dir, None);
+            prune_obsolete_pending_settles(dir, active, next_round, next_round_seeds);
         }
         let mut active_pending_sign = load_latest_pending_sign(dir);
         if let Some(ref staged) = active_pending_sign {
-            // `P1-1`: Remove `beacon-pending-sign-*` ONLY when L1 has genuinely moved past it
-            // (superseded active batch, expired round window, or epoch rotation). Never delete
-            // an eligible pending-sign manifest merely because a committee worker is offline!
+            // `P1-1` / `P2-4`: Persist observed batch-ID floor BEFORE removing any expired or
+            // wrong-epoch `beacon-pending-sign-*` (protecting upgrades without an existing floor file).
             if !pending_sign_eligible(staged, active_id, next_round, vetkd_epoch) {
+                record_allocated_batch_id(dir, staged.manifest.batch_id)?;
                 remove_pending_sign(dir, staged.manifest.batch_id);
                 active_pending_sign = None;
             }
@@ -561,17 +660,19 @@ impl Scheduler {
                 }
             }
         } else if let Some(staged) = active_pending_sign {
-            // `P1-1` / `P1-3`: Resume signature collection once all members are online; while any
-            // member is transiently absent, retain the pending manifest and do NOT re-deal.
-            if staged
+            // `P1-1`: All `n` members already accepted and committed `member_share_roots`; L1 only
+            // requires `>= threshold` (`t`) signatures. Resume signing whenever at least `threshold`
+            // original members are online, while preserving `beacon-pending-sign-*` if `< t` are up.
+            let online_count = staged
                 .params
                 .members
                 .iter()
-                .all(|id| workers.contains_key(id))
+                .filter(|id| workers.contains_key(id))
+                .count();
+            if online_count >= staged.manifest.threshold as usize
                 && self.keygen_after.is_none_or(|t| t <= Instant::now())
             {
                 self.keygen_after = Some(Instant::now() + Duration::from_secs(15));
-                let _ = self.identities(workers, &staged.params.members)?;
                 self.finish_signing_pending(workers, dir, chain, staged)?;
                 self.register_after = None;
             }
@@ -585,12 +686,12 @@ impl Scheduler {
             && self.keygen_after.is_none_or(|t| t <= Instant::now())
         {
             self.keygen_after = Some(Instant::now() + Duration::from_secs(60));
-            // `P1-2`: Include persisted `beacon-allocated-batch-id.cbor` floor so abandoned or
-            // expired batch IDs are NEVER reused across restarts or epoch rotations.
+            // `P1-2` / `P2-4`: Include persisted `beacon-allocated-batch-id.cbor` floor (failing
+            // closed on read/corrupt errors) so abandoned or expired batch IDs are NEVER reused.
             let floor = active_id
                 .unwrap_or(0)
                 .max(self.record.as_ref().map_or(0, |r| r.manifest.batch_id))
-                .max(load_allocated_batch_floor(dir));
+                .max(load_allocated_batch_floor(dir)?);
             self.keygen(workers, dir, chain, v, next_round, active_id, floor)?;
             self.register_after = None;
         }
@@ -660,7 +761,7 @@ impl Scheduler {
             v["next_round_frozen"] == true,
         );
         let batch_id = floor_batch_id
-            .max(load_allocated_batch_floor(dir))
+            .max(load_allocated_batch_floor(dir)?)
             .checked_add(1)
             .ok_or("batch id overflow")?;
         let params = BeaconBatchParams {
@@ -757,25 +858,12 @@ impl Scheduler {
                 }
             }
         }
-        let finish_job = Job::BeaconAcceptFinish {
-            batch_id: params.batch_id,
-        };
-        let mut roots = BTreeMap::new();
-        for (id, reply) in exchange(workers, &members, &finish_job)? {
-            let Reply::BeaconAccepted {
-                share_root,
-                dealer_transcript_root,
-            } = reply
-            else {
-                return Err(refusal(id, reply));
-            };
-            if *dealer_transcript_root != expected_transcript_root {
-                return Err(format!(
-                    "worker {id} dealer transcript root mismatch against coordinator"
-                ));
-            }
-            roots.insert(id, share_root);
-        }
+        let roots = collect_beacon_accept_finish(
+            workers,
+            &members,
+            params.batch_id,
+            expected_transcript_root,
+        )?;
         let (pks, batch_pk_root, _) = assemble_beacon_round_pks(&params, &contributions)?;
         self.prune_verified_batch(dir, active_id);
         let manifest = beacon_batch_manifest_with_transcript(
@@ -804,19 +892,72 @@ impl Scheduler {
         chain: &str,
         pending: PendingSignBatch,
     ) -> Result<(), String> {
-        let members = pending.params.members.clone();
         let batch_id = pending.manifest.batch_id;
-        let sign = Job::BeaconSign {
-            params: pending.params,
-            contributions: BTreeMap::new(),
-            beacon_manifest: pending.manifest.clone(),
-        };
+        let threshold = pending.manifest.threshold as usize;
+        let online: Vec<u32> = pending
+            .params
+            .members
+            .iter()
+            .copied()
+            .filter(|id| workers.contains_key(id))
+            .collect();
+        if online.len() < threshold {
+            return Err(format!(
+                "only {}/{threshold} beacon batch {batch_id} members online for signing",
+                online.len()
+            ));
+        }
+        // `P1-1`: Fetch missing `auth_pk`s via fault-tolerant `exchange_each` so one flakey online
+        // member cannot block the remaining `>= threshold` healthy members from signing!
+        let missing_ids: Vec<(u32, Job)> = online
+            .iter()
+            .copied()
+            .filter(|id| !self.auth_pks.contains_key(id))
+            .map(|id| (id, Job::BeaconIdentity))
+            .collect();
+        if !missing_ids.is_empty() {
+            let id_res = exchange_each(workers, &missing_ids, Instant::now() + Duration::from_secs(15))?;
+            for (id, reply) in id_res.replies {
+                if let Reply::BeaconIdentity { auth_pk, .. } = reply {
+                    self.auth_pks.insert(id, *auth_pk);
+                }
+            }
+        }
+        let sign_reqs: Vec<(u32, Job)> = online
+            .iter()
+            .copied()
+            .filter(|id| workers.contains_key(id))
+            .map(|id| {
+                (
+                    id,
+                    Job::BeaconSign {
+                        params: pending.params.clone(),
+                        contributions: BTreeMap::new(),
+                        beacon_manifest: pending.manifest.clone(),
+                    },
+                )
+            })
+            .collect();
+        let signed = exchange_each(workers, &sign_reqs, Instant::now() + Duration::from_secs(60))?;
         let mut committee_signatures = BTreeMap::new();
-        for (id, reply) in exchange(workers, &members, &sign)? {
-            let Reply::BeaconSigned { batch_signature } = reply else {
-                return Err(refusal(id, reply));
-            };
-            committee_signatures.insert(id, batch_signature);
+        for (id, reply) in signed.replies {
+            match reply {
+                Reply::BeaconSigned { batch_signature } => {
+                    committee_signatures.insert(id, batch_signature);
+                }
+                Reply::Refused { reason } => {
+                    eprintln!("[driver] beacon batch {batch_id} sign refused by worker {id}: {reason}");
+                }
+                other => {
+                    eprintln!("[driver] beacon batch {batch_id}: {}", refusal(id, other));
+                }
+            }
+        }
+        if committee_signatures.len() < threshold {
+            return Err(format!(
+                "beacon batch {batch_id} collected only {}/{threshold} signatures",
+                committee_signatures.len()
+            ));
         }
         let record = BeaconPkBatchRecord {
             manifest: pending.manifest,
@@ -828,9 +969,10 @@ impl Scheduler {
         save_driver_command(&record_path(dir, batch_id), &raw)?;
         remove_pending_sign(dir, batch_id);
         eprintln!(
-            "[driver] beacon batch {} dealt by {} workers for rounds {}..{}",
+            "[driver] beacon batch {} signed by {}/{} workers for rounds {}..{}",
             batch_id,
-            members.len(),
+            record.committee_signatures.len(),
+            record.manifest.member_share_roots.len(),
             record.manifest.start_round,
             record.manifest.end_round
         );
@@ -1232,7 +1374,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        let mk_pending = |batch_id: u64, epoch: u64, start_round: u64, count: u64| {
+        // 1. `P1-1` (sub-threshold `< t` offline): With ONLY 1 of 3 online (`< threshold = 2`),
+        //    driver MUST preserve `beacon-pending-sign-6.cbor` and NOT re-deal.
+        use fips204::ml_dsa_65;
+        use fips204::traits::{KeyGen as _, SerDes as _};
+        use qtn_core::beacon_pke::{
+            assemble_beacon_round_pks, sign_beacon_batch_manifest, BeaconPkBatchManifest,
+        };
+
+        let seeds: BTreeMap<u32, [u8; 32]> =
+            BTreeMap::from([(1, [0xA1; 32]), (2, [0xA2; 32]), (3, [0xA3; 32])]);
+        let auth_pks_real: BTreeMap<u32, [u8; qtn_core::ring::PK_BYTES]> = seeds
+            .iter()
+            .map(|(&id, seed)| {
+                let (pk, _) = ml_dsa_65::KG::keygen_from_seed(seed);
+                (id, pk.into_bytes())
+            })
+            .collect();
+        let mk_real_pending = |batch_id: u64, epoch: u64, start_round: u64, count: u64| {
             let params = BeaconBatchParams {
                 batch_id,
                 epoch,
@@ -1241,9 +1400,20 @@ mod tests {
                 threshold: 2,
                 members: vec![1, 2, 3],
             };
-            let manifest = beacon_batch_manifest_with_transcript(
+            let pk_contribs: BTreeMap<u32, Vec<ByteBuf>> = [1u32, 2, 3]
+                .into_iter()
+                .map(|id| {
+                    (
+                        id,
+                        vec![ByteBuf::from(vec![0u8; BEACON_PKE_VEC_PACKED_BYTES]); count as usize],
+                    )
+                })
+                .collect();
+            let (round_pks_struct, pk_root, _) =
+                assemble_beacon_round_pks(&params, &pk_contribs).unwrap();
+            let manifest: BeaconPkBatchManifest = beacon_batch_manifest_with_transcript(
                 &params,
-                [batch_id as u8; 32],
+                pk_root,
                 BTreeMap::from([
                     (1, ByteArray::new([0x11; 32])),
                     (2, ByteArray::new([0x22; 32])),
@@ -1255,28 +1425,47 @@ mod tests {
             PendingSignBatch {
                 params,
                 manifest,
-                round_pks: vec![ByteBuf::from(vec![0x55; 32]); count as usize],
+                round_pks: round_pks_struct
+                    .into_iter()
+                    .map(|pk| pk.pk_packed)
+                    .collect(),
             }
         };
 
-        // 1. `P1-1`: Member 3 transiently offline MUST preserve `beacon-pending-sign-6.cbor` and
-        //    MUST NOT trigger new `BeaconDeal`.
-        let p6 = mk_pending(6, 1, 20, 64);
+        let p6 = mk_real_pending(6, 1, 20, 4);
         save_driver_command(
             &pending_sign_path(&dir, 6),
             &cbor2::to_canonical_vec(&p6).unwrap(),
         )
         .unwrap();
-        record_allocated_batch_id(&dir, 6).unwrap();
+        // Deliberately do NOT write `beacon-allocated-batch-id.cbor` yet so step 2 tests the
+        // `P2-4` upgrade path (only `beacon-pending-sign-6.cbor` exists on disk)!
 
         let seen_jobs: Arc<Mutex<Vec<(u32, String, Option<u64>)>>> = Arc::new(Mutex::new(Vec::new()));
-        let make_mock_worker = |id: u32, log: Arc<Mutex<Vec<(u32, String, Option<u64>)>>>| {
+        let make_mock_worker = |id: u32,
+                                seed: [u8; 32],
+                                pk_bytes: [u8; qtn_core::ring::PK_BYTES],
+                                log: Arc<Mutex<Vec<(u32, String, Option<u64>)>>>| {
             DriverWorker::mock(move |job| match job {
                 Job::BeaconIdentity => {
                     log.lock().unwrap().push((id, "Identity".into(), None));
                     Ok(Reply::BeaconIdentity {
-                        auth_pk: ByteArray::new([id as u8; qtn_core::ring::PK_BYTES]),
+                        auth_pk: ByteArray::new(pk_bytes),
                         kem_ek: ByteBuf::from(vec![id as u8; 1184]),
+                    })
+                }
+                Job::BeaconSign {
+                    beacon_manifest, ..
+                } => {
+                    log.lock().unwrap().push((
+                        id,
+                        "Sign".into(),
+                        Some(beacon_manifest.batch_id),
+                    ));
+                    let sig =
+                        sign_beacon_batch_manifest("test-chain", &beacon_manifest, &seed).unwrap();
+                    Ok(Reply::BeaconSigned {
+                        batch_signature: sig,
                     })
                 }
                 Job::BeaconDeal { params, .. } => {
@@ -1293,19 +1482,23 @@ mod tests {
                         reason: "insufficient shares".into(),
                     })
                 }
-                other => Err(format!("unexpected mock job: {:?}", std::mem::discriminant(&other))),
+                other => Err(format!(
+                    "unexpected mock job: {:?}",
+                    std::mem::discriminant(&other)
+                )),
             })
         };
 
-        let mut workers: Workers = BTreeMap::from([
-            (1, make_mock_worker(1, Arc::clone(&seen_jobs))),
-            (2, make_mock_worker(2, Arc::clone(&seen_jobs))),
-        ]);
+        // 1a. Sub-threshold (only 1 of 3 online): preserve `beacon-pending-sign-6.cbor`, 0 deals.
+        let mut workers: Workers = BTreeMap::from([(
+            1,
+            make_mock_worker(1, seeds[&1], auth_pks_real[&1], Arc::clone(&seen_jobs)),
+        )]);
         let mut sched = Scheduler::default();
         let status_p1 = serde_json::json!({
             "chain_id": "test-chain",
             "strong_beacon_enabled": true,
-            "next_round": 25,
+            "next_round": 21,
             "next_round_frozen": false,
             "next_round_seeds": 0,
             "vetkd_epoch": 1,
@@ -1319,21 +1512,68 @@ mod tests {
             }
         });
         sched
-            .step(&mut workers, "127.0.0.1:1", "/rpc/beacon/op", &dir, "test-chain", &status_p1)
+            .step(
+                &mut workers,
+                "127.0.0.1:1",
+                "/rpc/beacon/op",
+                &dir,
+                "test-chain",
+                &status_p1,
+            )
             .unwrap();
         assert!(
             pending_sign_path(&dir, 6).exists(),
-            "P1-1: transiently offline member MUST NOT delete eligible beacon-pending-sign-6.cbor"
+            "P1-1: sub-threshold online members MUST NOT delete beacon-pending-sign-6.cbor"
         );
         assert!(
             seen_jobs.lock().unwrap().is_empty(),
-            "P1-1: must not re-deal while pending-sign manifest awaits offline member"
+            "P1-1: must not deal or sign while < threshold members are online"
         );
 
-        // 2. `P1-2`: Once `beacon-pending-sign-6.cbor` genuinely expires (e.g. epoch rotates
-        //    1 -> 2), it is removed AND the very next `BeaconDeal` MUST allocate `batch_id == 7`
-        //    (NEVER reusing abandoned `batch_id == 6`!).
-        workers.insert(3, make_mock_worker(3, Arc::clone(&seen_jobs)));
+        // 1b. `P1-1`: Threshold (`2-of-3`) online with member 3 STILL OFFLINE MUST sign, verify
+        //     under `verify_beacon_batch_record`, persist `beacon-batch-6.cbor`, and clean pending!
+        workers.insert(
+            2,
+            make_mock_worker(2, seeds[&2], auth_pks_real[&2], Arc::clone(&seen_jobs)),
+        );
+        sched
+            .step(
+                &mut workers,
+                "127.0.0.1:1",
+                "/rpc/beacon/op",
+                &dir,
+                "test-chain",
+                &status_p1,
+            )
+            .unwrap();
+        assert!(
+            !pending_sign_path(&dir, 6).exists(),
+            "P1-1: 2-of-3 threshold online must complete signing and remove pending-sign-6"
+        );
+        let completed6 = load_record(&dir, 6).expect("P1-1: beacon-batch-6.cbor must be persisted");
+        assert_eq!(completed6.committee_signatures.len(), 2);
+        verify_beacon_batch_record("test-chain", &completed6, &auth_pks_real).unwrap();
+        // Clean up batch 6 record and re-seed ONLY `beacon-pending-sign-6.cbor` (with NO floor file!)
+        // to test the `P2-4` upgrade scenario directly!
+        let _ = std::fs::remove_file(record_path(&dir, 6));
+        let _ = std::fs::remove_file(allocated_batch_floor_path(&dir));
+        sched.record = None;
+        sched.keygen_after = None;
+        seen_jobs.lock().unwrap().clear();
+        save_driver_command(
+            &pending_sign_path(&dir, 6),
+            &cbor2::to_canonical_vec(&p6).unwrap(),
+        )
+        .unwrap();
+
+        // 2. `P1-2` & `P2-4`: Upgrading with ONLY `beacon-pending-sign-6.cbor` (no floor file yet)
+        //    and `active_id = 5`: when epoch rotates `1 -> 2` expiring pending-sign-6, driver MUST
+        //    persist floor `6` BEFORE deleting `beacon-pending-sign-6.cbor`, so the very next
+        //    `BeaconDeal` allocates `batch_id == 7` (NEVER reusing `6`!).
+        workers.insert(
+            3,
+            make_mock_worker(3, seeds[&3], auth_pks_real[&3], Arc::clone(&seen_jobs)),
+        );
         let status_p2 = serde_json::json!({
             "chain_id": "test-chain",
             "strong_beacon_enabled": true,
@@ -1371,9 +1611,14 @@ mod tests {
             .collect();
         assert!(
             !dealt_ids.is_empty() && dealt_ids.iter().all(|&id| id == 7),
-            "P1-2: abandoned batch 6 MUST NOT be reused; expected batch_id=7, got {dealt_ids:?}"
+            "P1-2/P2-4: abandoned batch 6 MUST NOT be reused on upgrade; expected batch_id=7, got {dealt_ids:?}"
         );
-        assert_eq!(load_allocated_batch_floor(&dir), 7);
+        assert_eq!(load_allocated_batch_floor(&dir).unwrap(), 7);
+        // `P2-4`: Corrupting `beacon-allocated-batch-id.cbor` MUST fail closed (never reset to 0).
+        let saved_floor = std::fs::read(allocated_batch_floor_path(&dir)).unwrap();
+        std::fs::write(allocated_batch_floor_path(&dir), b"corrupt-floor").unwrap();
+        assert!(load_allocated_batch_floor(&dir).is_err());
+        std::fs::write(allocated_batch_floor_path(&dir), saved_floor).unwrap();
 
         // 3. `P1-3`: Outgoing-epoch round with `next_round_seeds == 1` and `next_round_frozen == false`
         //    MUST defer rotation (`true`) on consecutive checks WITHOUT issuing any `BeaconReveal`!
@@ -1435,11 +1680,19 @@ mod tests {
                 "end_round": 30
             }
         });
-        // Need a fresh mock worker set because mock Deal returned Err earlier closing pipes.
         let mut workers2: Workers = BTreeMap::from([
-            (1, make_mock_worker(1, Arc::clone(&seen_jobs))),
-            (2, make_mock_worker(2, Arc::clone(&seen_jobs))),
-            (3, make_mock_worker(3, Arc::clone(&seen_jobs))),
+            (
+                1,
+                make_mock_worker(1, seeds[&1], auth_pks_real[&1], Arc::clone(&seen_jobs)),
+            ),
+            (
+                2,
+                make_mock_worker(2, seeds[&2], auth_pks_real[&2], Arc::clone(&seen_jobs)),
+            ),
+            (
+                3,
+                make_mock_worker(3, seeds[&3], auth_pks_real[&3], Arc::clone(&seen_jobs)),
+            ),
         ]);
         let r_try1 = sched.poll_outgoing_before_rotation(
             &mut workers2,
@@ -1457,10 +1710,19 @@ mod tests {
             "test-chain",
             &status_frozen_fail,
         );
-        assert!(r_try1, "P1-4: failed reveal attempt must defer rotation consistently");
-        assert!(r_try2, "P1-4: cooldown after failed reveal must match attempt 1 (defer rotation)");
+        assert!(
+            r_try1,
+            "P1-4: failed reveal attempt must defer rotation consistently"
+        );
+        assert!(
+            r_try2,
+            "P1-4: cooldown after failed reveal must match attempt 1 (defer rotation)"
+        );
 
-        // Verify `PendingSettleOp` durability, reload matching `frozen_root`, and pruning.
+        // 5. `P1-2` (same-epoch restart retention!): Driver restart calls
+        //    `poll_outgoing_before_rotation` when `active_batch.epoch == vetkd_epoch == 1` while
+        //    round 25 is STILL frozen with `next_round_seeds == 2` -> MUST return `false` AND
+        //    MUST PRESERVE `beacon-pending-settle-5-25.cbor`!
         let pending_op = PendingSettleOp {
             batch_id: 5,
             round: 25,
@@ -1477,8 +1739,37 @@ mod tests {
             Some(pending_op)
         );
         assert!(load_pending_settle(&dir, 5, 25, [0x99; 32]).is_none());
-        // Once L1 clears the outgoing seeded round (`next_round_seeds == 0`), rotation unblocks
-        // and stale `beacon-pending-settle-*` is pruned cleanly.
+        let status_same_epoch_frozen = serde_json::json!({
+            "chain_id": "test-chain",
+            "strong_beacon_enabled": true,
+            "next_round": 25,
+            "next_round_frozen": true,
+            "next_round_seeds": 2,
+            "frozen_seed_root": hex::encode([0x44u8; 32]),
+            "vetkd_epoch": 1,
+            "vetkd_threshold": 2,
+            "committee": [1, 2, 3],
+            "active_batch": {
+                "batch_id": 5,
+                "epoch": 1,
+                "start_round": 1,
+                "end_round": 30
+            }
+        });
+        assert!(!sched.poll_outgoing_before_rotation(
+            &mut workers2,
+            "127.0.0.1:1",
+            "/rpc/beacon/op",
+            &dir,
+            "test-chain",
+            &status_same_epoch_frozen,
+        ));
+        assert!(
+            pending_settle_path(&dir, 5, 25).exists(),
+            "P1-2: driver restart on same-epoch frozen round MUST preserve beacon-pending-settle-5-25.cbor"
+        );
+
+        // Once L1 clears round 25 (`next_round == 26, next_round_seeds == 0`), stale file is pruned.
         let status_settled = serde_json::json!({
             "chain_id": "test-chain",
             "strong_beacon_enabled": true,
@@ -1504,6 +1795,43 @@ mod tests {
             &status_settled,
         ));
         assert!(!pending_settle_path(&dir, 5, 25).exists());
+
+        // 6. `P2-7`: `collect_beacon_accept_finish` retries ONLY unconfirmed worker 2 after a
+        //    transient refusal without re-querying already-confirmed workers 1 and 3!
+        let finish_counts: Arc<Mutex<BTreeMap<u32, usize>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        let expected_tr = [0xCCu8; 32];
+        let mut finish_workers: Workers = [1u32, 2, 3]
+            .into_iter()
+            .map(|id| {
+                let counts = Arc::clone(&finish_counts);
+                let w = DriverWorker::mock(move |job| match job {
+                    Job::BeaconAcceptFinish { batch_id: 9 } => {
+                        let mut map = counts.lock().unwrap();
+                        let n = map.entry(id).or_insert(0);
+                        *n += 1;
+                        if id == 2 && *n == 1 {
+                            Ok(Reply::Refused {
+                                reason: "transient fresh head timeout".into(),
+                            })
+                        } else {
+                            Ok(Reply::BeaconAccepted {
+                                share_root: ByteArray::new([id as u8; 32]),
+                                dealer_transcript_root: ByteArray::new(expected_tr),
+                            })
+                        }
+                    }
+                    other => Err(format!("unexpected finish job: {:?}", std::mem::discriminant(&other))),
+                });
+                (id, w)
+            })
+            .collect();
+        let collected_roots =
+            collect_beacon_accept_finish(&mut finish_workers, &[1, 2, 3], 9, expected_tr).unwrap();
+        assert_eq!(collected_roots.len(), 3);
+        let counts = finish_counts.lock().unwrap();
+        assert_eq!(counts[&1], 1);
+        assert_eq!(counts[&2], 2);
+        assert_eq!(counts[&3], 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -3691,6 +3691,17 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         }
     }
 
+    /// `P2-8`: Only attach the ~283 KiB `BeaconPkBatchRecord` proof when a round is actually
+    /// seeded or frozen (`frozen_beacon` or `seeded_beacon_round` is `Some`); ordinary unseeded
+    /// `Sweep`/`Refill`/rotation queries never read the batch proof.
+    fn threshold_proof_beacon_batch_id(
+        g: &qtn_core::state_delta::GlobalEconomicsState,
+    ) -> Option<u64> {
+        g.frozen_beacon
+            .map(|(b, _, _)| b)
+            .or_else(|| g.seeded_beacon_round.map(|(b, _)| b))
+    }
+
     /// Serve all authorization proofs while this actor owns one committed
     /// Current view. A later commit cannot splice different roots together.
     pub async fn threshold_proofs(
@@ -3707,11 +3718,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         let mut keys = vec![global_state_key(), comm_state_key(slot)];
         if slot == ThresholdKeySlot::VetKd && id == 0 && history.is_none() {
             if let Some(g) = self.get_global_economics().await? {
-                if let Some(batch) = g
-                    .active_beacon_batch_id
-                    .or_else(|| g.frozen_beacon.map(|(b, _, _)| b))
-                    .or_else(|| g.seeded_beacon_round.map(|(b, _)| b))
-                {
+                if let Some(batch) = Self::threshold_proof_beacon_batch_id(&g) {
                     keys.push(qtn_core::state_delta::beacon_batch_state_key(batch));
                 }
             }
@@ -5434,5 +5441,72 @@ mod tests {
                 expected_retired
             );
         });
+    }
+
+    #[test]
+    fn threshold_proofs_omits_beacon_batch_when_unseeded_and_attaches_when_seeded_or_frozen() {
+        use qtn_core::chain_kernel::{EmissionEmaState, GasRateState};
+        use qtn_core::state_delta::GlobalEconomicsState;
+        use qtn_core::threshold::{Accounting, MasterUsage, MASTER_LIMIT};
+
+        let mut g = GlobalEconomicsState {
+            height: 10,
+            last_block_timestamp_ms: 20_000,
+            total_liquid_and_locked_supply_uqtn: 0,
+            cumulative_burned_uqtn: 0,
+            cumulative_slashed_uqtn: 0,
+            total_gas_supply: 0,
+            cumulative_gas_minted: 0,
+            cumulative_gas_consumed: 0,
+            cumulative_gas_refunded: 0,
+            gas_rate: GasRateState::genesis(0),
+            emission_ema: EmissionEmaState::genesis(0),
+            validator_reward_carry_uqtn: 0,
+            signer_reward_carry_uqtn: 0,
+            next_call_id: 1,
+            threshold_accounting: Accounting {
+                master: MasterUsage {
+                    master_key_id: [0u8; 32].into(),
+                    used: 0,
+                    limit: MASTER_LIMIT,
+                    retired: false,
+                },
+                spent_bundles: BTreeMap::new(),
+                retired_masters: BTreeMap::new(),
+                rotation_seq: BTreeMap::new(),
+                signed_genesis: true,
+                crls: BTreeMap::new(),
+                ceremonies: BTreeMap::new(),
+                vetkd_epoch_used: BTreeMap::new(),
+                vetkd_epoch_capacity: BTreeMap::new(),
+                vetkd_policy: None,
+            },
+            next_bundle_id: 1,
+            clock_genesis_unix_ms: 0,
+            genesis_unix_ms: 0,
+            fast_beacon: [0u8; 32].into(),
+            latest_strong_beacon: [0u8; 32].into(),
+            latest_strong_beacon_round: 11,
+            beacon_window_blocks: 30,
+            beacon_l1_validators: Vec::new(),
+            beacon_window_slots: 30,
+            active_beacon_round_start_height: 1,
+            active_beacon_round_start_slot: 0,
+            active_beacon_batch_id: Some(7),
+            frozen_beacon: None,
+            seeded_beacon_round: None,
+        };
+        type SimStore =
+            QtnStorageEngine<commonware_runtime::deterministic::Context, commonware_parallel::Sequential>;
+        assert_eq!(
+            SimStore::threshold_proof_beacon_batch_id(&g),
+            None,
+            "P2-8: active batch with 0 seeds must NOT attach ~283 KiB batch proof"
+        );
+        g.seeded_beacon_round = Some((7, 12));
+        assert_eq!(SimStore::threshold_proof_beacon_batch_id(&g), Some(7));
+        g.seeded_beacon_round = None;
+        g.frozen_beacon = Some((7, 12, [0xAB; 32].into()));
+        assert_eq!(SimStore::threshold_proof_beacon_batch_id(&g), Some(7));
     }
 }

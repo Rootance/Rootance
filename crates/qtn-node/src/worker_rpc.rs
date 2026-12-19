@@ -394,14 +394,17 @@ const MAX_CONCURRENT_SAMPLE_G_SESSIONS: usize = 4;
 
 enum StagedBeaconAcceptState {
     Collecting(crate::signer_beacon::StagedBeaconAccept),
-    /// Disk persistence succeeded; retained on transient post-write head confirmation errors so
-    /// retrying `Job::BeaconAcceptFinish` is 100% idempotent with zero disk rewrites (`P2-5`).
+    /// Disk persistence succeeded; retained across both transient post-write head confirmation
+    /// errors (`confirmed == false`) AND successful confirmation (`confirmed == true`) so driver
+    /// retries of `Job::BeaconAcceptFinish` for any subset or full committee are 100% idempotent
+    /// with zero disk rewrites (`P2-5`, `P2-7`).
     Finished {
         params: qtn_core::beacon_pke::BeaconBatchParams,
         active_batch_id: Option<u64>,
         verified_auth_pks: BTreeMap<u32, [u8; qtn_core::ring::PK_BYTES]>,
         share_root: [u8; 32],
         dealer_transcript_root: [u8; 32],
+        confirmed: bool,
     },
 }
 
@@ -435,8 +438,18 @@ struct Session {
     vetkd_witness: Option<(u64, Id, VerifiedOrder)>,
     /// Completed `SampleG` `(delta_z_digest, final_transcript_digest)` bindings ready for `Job::Derive`.
     vetkd_ready_slots: BTreeMap<(u64, Id), ([u8; 32], [u8; 32])>,
+    /// Post-retirement/post-rotation dispute inputs whose `unlink_dispute_inputs` failed transiently
+    /// after the vault commit succeeded; retried on subsequent `Sweep`/`ReconcileRotation` (`P2-6`).
+    pending_dispute_unlinks: Vec<ConsumedNonceFrame>,
 }
 impl Session {
+    /// Clears all live cryptographic/protocol sessions while retaining queued post-retirement
+    /// file-cleanup retries (`P2-6`).
+    fn clear_active_sessions(&mut self) {
+        let queued = std::mem::take(&mut self.pending_dispute_unlinks);
+        *self = Self::default();
+        self.pending_dispute_unlinks = queued;
+    }
     fn cancel_vetkd(&mut self, key: (u64, Id)) {
         self.vetkd_sample_g.remove(&key);
         self.vetkd_ready_slots.remove(&key);
@@ -1559,11 +1572,16 @@ impl WorkerNetwork {
         Self::beacon_batch_locks_outgoing_epoch(slot, vault_epoch, node_id, g, Some(&batch))
     }
 
-    async fn retire_superseded<E: Context>(
+    async fn retire_superseded_with_queue<E: Context>(
         &self,
         v: &mut IsolatedSignerVault<E>,
         pass: &[u8],
+        pending_unlinks: &mut Vec<ConsumedNonceFrame>,
     ) -> Result<ReconcileOutcome, String> {
+        if !pending_unlinks.is_empty() {
+            v.unlink_dispute_inputs(pending_unlinks).await?;
+            pending_unlinks.clear();
+        }
         let Some(local) = v.data.offline.as_ref() else {
             return Ok(ReconcileOutcome::Unchanged);
         };
@@ -1619,18 +1637,39 @@ impl WorkerNetwork {
         };
         v.checkpoint(h, d, used, scope).await?;
         v.erase_superseded(pass).await?;
-        v.unlink_dispute_inputs(&preserved).await?;
+        if let Err(err) = v.unlink_dispute_inputs(&preserved).await {
+            pending_unlinks.extend(preserved);
+            return Err(err);
+        }
         Ok(ReconcileOutcome::Updated)
     }
-    /// Resolve a staged rotation at worker startup or on demand (`P1-5`, `P2-1`).
+
+    /// Resolve a staged rotation at worker startup or on demand (`P1-5`, `P2-1`, `P2-6`).
     pub async fn reconcile_rotation<E: Context>(
         &self,
         v: &mut IsolatedSignerVault<E>,
         pass: &[u8],
     ) -> Result<ReconcileOutcome, String> {
+        let mut scratch = Vec::new();
+        self.reconcile_rotation_with_queue(v, pass, &mut scratch)
+            .await
+    }
+
+    async fn reconcile_rotation_with_queue<E: Context>(
+        &self,
+        v: &mut IsolatedSignerVault<E>,
+        pass: &[u8],
+        pending_unlinks: &mut Vec<ConsumedNonceFrame>,
+    ) -> Result<ReconcileOutcome, String> {
         let Some(rotation) = v.pending_rotation()? else {
-            return self.retire_superseded(v, pass).await;
+            return self
+                .retire_superseded_with_queue(v, pass, pending_unlinks)
+                .await;
         };
+        if !pending_unlinks.is_empty() {
+            v.unlink_dispute_inputs(pending_unlinks).await?;
+            pending_unlinks.clear();
+        }
         let next = v.staged.as_ref().ok_or("no staged key")?;
         let node = next.node_id;
         let action = action_digest("ResolveEpoch", node, &rotation)?;
@@ -1718,7 +1757,10 @@ impl WorkerNetwork {
                 Vec::new()
             };
         v.resolve_rotation(activate, pass).await?;
-        v.unlink_dispute_inputs(&preserved).await?;
+        if let Err(err) = v.unlink_dispute_inputs(&preserved).await {
+            pending_unlinks.extend(preserved);
+            return Err(err);
+        }
         Ok(if activate {
             ReconcileOutcome::Updated
         } else {
@@ -2850,6 +2892,7 @@ impl WorkerNetwork {
                             verified_auth_pks,
                             share_root,
                             dealer_transcript_root,
+                            confirmed: false,
                         }
                     }
                     StagedBeaconAcceptState::Finished {
@@ -2858,6 +2901,7 @@ impl WorkerNetwork {
                         verified_auth_pks,
                         share_root,
                         dealer_transcript_root,
+                        confirmed,
                     } => {
                         if params.batch_id != batch_id {
                             return Err("mismatched BeaconAcceptFinish batch_id".into());
@@ -2868,6 +2912,7 @@ impl WorkerNetwork {
                             verified_auth_pks,
                             share_root,
                             dealer_transcript_root,
+                            confirmed,
                         }
                     }
                 };
@@ -2877,10 +2922,27 @@ impl WorkerNetwork {
                     verified_auth_pks,
                     share_root,
                     dealer_transcript_root,
+                    confirmed,
                 } = finished
                 else {
                     unreachable!();
                 };
+                if confirmed {
+                    // `P2-7`: Already confirmed this batch — retain cached receipt so any full or
+                    // subset driver retry remains 100% idempotent without redundant head fetches.
+                    live.staged_beacon_accept = Some(StagedBeaconAcceptState::Finished {
+                        params,
+                        active_batch_id,
+                        verified_auth_pks,
+                        share_root,
+                        dealer_transcript_root,
+                        confirmed: true,
+                    });
+                    return Ok(Reply::BeaconAccepted {
+                        share_root: ByteArray::new(share_root),
+                        dealer_transcript_root: ByteArray::new(dealer_transcript_root),
+                    });
+                }
                 let confirm_res = self
                     .confirm_beacon_committee_and_batch(v, &params, active_batch_id, true)
                     .and_then(|(head, _, fresh_auth_pks)| {
@@ -2897,9 +2959,18 @@ impl WorkerNetwork {
                         verified_auth_pks,
                         share_root,
                         dealer_transcript_root,
+                        confirmed: false,
                     });
                     return Err(err);
                 }
+                live.staged_beacon_accept = Some(StagedBeaconAcceptState::Finished {
+                    params,
+                    active_batch_id,
+                    verified_auth_pks,
+                    share_root,
+                    dealer_transcript_root,
+                    confirmed: true,
+                });
                 return Ok(Reply::BeaconAccepted {
                     share_root: ByteArray::new(share_root),
                     dealer_transcript_root: ByteArray::new(dealer_transcript_root),
@@ -3136,31 +3207,58 @@ impl WorkerNetwork {
             Job::Sweep if v.staged.is_none() && (v.data.offline.is_some() || v.imported_mode()) => {
                 self.reconcile_pool(v, pass).await?;
                 let reply = self.run(v, live, Job::Sweep).await?;
-                // `P1-6`: Only clear active `SampleG`/pool sessions when `retire_superseded`
-                // ACTUALLY retired and erased the vault — never on an active `imported_mode()`
-                // multi-master vault (whose `v.data.offline` is always `None`) or when deferred
-                // for an in-flight outgoing beacon round (`P1-5`).
-                if matches!(
-                    self.retire_superseded(v, pass).await?,
-                    ReconcileOutcome::Updated
-                ) {
-                    *live = Session::default();
+                // `P1-6` & `P2-6`: Clear active sessions whenever `erase_superseded` ACTUALLY
+                // committed (even if post-commit `unlink_dispute_inputs` returned an error — those
+                // failed unlinks stay queued in `live.pending_dispute_unlinks` for automatic retry).
+                let before_custody = (
+                    v.data.epoch,
+                    v.data.offline.is_some(),
+                    v.data.vetkd_mp12_payload.is_some(),
+                );
+                let res = self
+                    .retire_superseded_with_queue(v, pass, &mut live.pending_dispute_unlinks)
+                    .await;
+                let after_custody = (
+                    v.data.epoch,
+                    v.data.offline.is_some(),
+                    v.data.vetkd_mp12_payload.is_some(),
+                );
+                if before_custody != after_custody
+                    || matches!(res, Ok(ReconcileOutcome::Updated))
+                {
+                    live.clear_active_sessions();
                 }
+                let _ = res?;
                 Ok(reply)
             }
             Job::ReconcileRotation => {
-                // `P1-5` & `P2-1`: Defer explicit driver reconciliation with `Refused` when an
-                // outgoing seeded/frozen beacon round still needs this worker's epoch shares so
-                // the driver never advances `last_capacity` early; otherwise clear `live` whenever
-                // rotation activated OR a superseded vault (including `K_0` exit) was retired.
-                match self.reconcile_rotation(v, pass).await? {
+                // `P1-5`, `P2-1`, & `P2-6`: Snapshot live custody BEFORE reconciliation so even if
+                // post-commit `unlink_dispute_inputs` fails, `live.clear_active_sessions()` still
+                // invalidates stale `SampleG`/pool sessions immediately while preserving the cleanup
+                // retry queue; refuse explicit reconciliation when deferred for an outgoing beacon round.
+                let before_custody = (
+                    v.data.epoch,
+                    v.data.offline.is_some(),
+                    v.data.vetkd_mp12_payload.is_some(),
+                );
+                let res = self
+                    .reconcile_rotation_with_queue(v, pass, &mut live.pending_dispute_unlinks)
+                    .await;
+                let after_custody = (
+                    v.data.epoch,
+                    v.data.offline.is_some(),
+                    v.data.vetkd_mp12_payload.is_some(),
+                );
+                if before_custody != after_custody
+                    || matches!(res, Ok(ReconcileOutcome::Updated))
+                {
+                    live.clear_active_sessions();
+                }
+                match res? {
                     ReconcileOutcome::DeferredForBeacon => {
                         return Err("OUTGOING_BEACON_ROUND_IN_FLIGHT".into());
                     }
-                    ReconcileOutcome::Updated => {
-                        *live = Session::default();
-                    }
-                    ReconcileOutcome::Unchanged => {}
+                    ReconcileOutcome::Updated | ReconcileOutcome::Unchanged => {}
                 }
                 self.reconcile_pool(v, pass).await?;
                 if v.pending_rotation()?.is_none() {
@@ -4068,5 +4166,26 @@ mod tests {
             !WorkerNetwork::beacon_batch_locks_outgoing_epoch(Slot::VetKd, 1, 1, &g, Some(&batch))
                 .unwrap()
         );
+
+        // `P2-6`: `Session::clear_active_sessions` clears active protocol sessions (e.g. ready
+        // slots, staged beacon acceptance) while preserving queued post-retirement cleanup frames.
+        let mut sess = Session::default();
+        sess.vetkd_ready_slots
+            .insert((7, Id::new([0x11; 32])), ([0x22; 32], [0x33; 32]));
+        let frame = ConsumedNonceFrame {
+            kind: crate::signer_vault::NonceTombstoneKind::VetKdSession,
+            key_slot: Slot::VetKd,
+            epoch: 1,
+            primary_id: 9,
+            sub_slot: 1,
+            bitmap: 0,
+            key_id: [0x44; 32],
+            request_digest: [0x55; 32],
+            binding_digest: [0x66; 32],
+        };
+        sess.pending_dispute_unlinks.push(frame);
+        sess.clear_active_sessions();
+        assert!(sess.vetkd_ready_slots.is_empty());
+        assert_eq!(sess.pending_dispute_unlinks, vec![frame]);
     }
 }
