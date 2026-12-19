@@ -15,7 +15,7 @@ use qtn_core::beacon_pke::{
     BEACON_DEALER_CHUNK_ROUNDS, BEACON_DEALER_MASK_COUNT, BEACON_PKE_VEC_PACKED_BYTES,
 };
 use qtn_core::system_ops::SystemOp;
-use serde_bytes::ByteBuf;
+use serde_bytes::{ByteArray, ByteBuf};
 use serde_json::Value;
 use std::path::Path;
 
@@ -78,6 +78,26 @@ fn should_attempt_frozen_round_settle(
     (next_round_frozen && next_round_seeds > 0 && (start..end).contains(&next_round)).then_some(id)
 }
 
+/// `P1-3`: Returns `Some(batch_id)` whenever the active ephemeral beacon batch belongs to an
+/// outgoing epoch (`active["epoch"] != vetkd_epoch`), covers `next_round`, AND L1 already has
+/// `>= 1` buffered seed (`next_round_seeds > 0`) — whether `next_round` is open OR frozen.
+/// From the first buffered seed onward, L1 forbids switching batches mid-round, so outgoing epoch
+/// shares MUST be retained until `next_round` settles or expires on L1.
+fn outgoing_seeded_batch(
+    active: &Value,
+    next_round: u64,
+    next_round_seeds: u64,
+    vetkd_epoch: Option<u64>,
+) -> Option<u64> {
+    let id = active["batch_id"].as_u64()?;
+    let active_ep = active["epoch"].as_u64()?;
+    let cur_ep = vetkd_epoch?;
+    let start = active["start_round"].as_u64()?;
+    let end = active["end_round"].as_u64()?;
+    (active_ep != cur_ep && next_round_seeds > 0 && (start..end).contains(&next_round))
+        .then_some(id)
+}
+
 #[derive(Default)]
 pub(super) struct Scheduler {
     /// Latest batch this driver dealt (registered or still waiting for a round boundary).
@@ -87,9 +107,121 @@ pub(super) struct Scheduler {
     register_after: Option<Instant>,
     pruned_before: Option<u64>,
     settle_after: BTreeMap<u64, Instant>,
-    /// Bounded grace deadline per outgoing `(batch_id, round)` while waiting for a just-submitted
-    /// `SettleEphemeralBeaconRound` to finalize before rotating/erasing outgoing epoch keys (`P1-4`).
-    outgoing_settle_until: Option<((u64, u64), Instant)>,
+}
+
+/// Monotonic highest allocated beacon batch ID persisted BEFORE issuing any `Job::BeaconDeal`
+/// (`P1-2`), ensuring abandoned or expired pending-sign batches never have their batch IDs reused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, cbor2::Cbor)]
+struct AllocatedBatchFloor {
+    #[cbor(key = 1)]
+    max_batch_id: u64,
+}
+
+fn allocated_batch_floor_path(dir: &Path) -> PathBuf {
+    dir.join("beacon-allocated-batch-id.cbor")
+}
+
+fn load_allocated_batch_floor(dir: &Path) -> u64 {
+    let mut floor = std::fs::read(allocated_batch_floor_path(dir))
+        .ok()
+        .and_then(|raw| cbor2::from_slice::<AllocatedBatchFloor>(&raw).ok())
+        .map_or(0, |f| f.max_batch_id);
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(s) = name.to_str() else {
+                continue;
+            };
+            if let Some(id) = s
+                .strip_prefix("beacon-batch-")
+                .or_else(|| s.strip_prefix("beacon-pending-sign-"))
+                .and_then(|n| n.strip_suffix(".cbor"))
+                .and_then(|n| n.parse::<u64>().ok())
+            {
+                floor = floor.max(id);
+            }
+        }
+    }
+    floor
+}
+
+fn record_allocated_batch_id(dir: &Path, batch_id: u64) -> Result<(), String> {
+    let next = load_allocated_batch_floor(dir).max(batch_id);
+    let raw = cbor2::to_canonical_vec(&AllocatedBatchFloor { max_batch_id: next })
+        .map_err(|e| e.to_string())?;
+    save_driver_command(&allocated_batch_floor_path(dir), &raw)
+}
+
+/// Durable reconstructed settlement payload persisted BEFORE posting `SettleEphemeralBeaconRound`
+/// (`P1-4`). Once `(s, e)` is reconstructed from `t` worker reveals and persisted here, retries
+/// and restarts resubmit directly to L1 without needing outgoing epoch worker shares again.
+#[derive(Clone, Debug, PartialEq, Eq, cbor2::Cbor)]
+struct PendingSettleOp {
+    #[cbor(key = 1)]
+    batch_id: u64,
+    #[cbor(key = 2)]
+    round: u64,
+    #[cbor(key = 3)]
+    frozen_root: ByteArray<32>,
+    #[cbor(key = 4)]
+    op_cbor: ByteBuf,
+}
+
+/// Typed outcome of [`Scheduler::settle`] (`P1-4`), separating waiting for shares / reveal
+/// cooldown from a durably persisted & submitted settlement payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettleOutcome {
+    /// Reconstructed (or reloaded from `beacon-pending-settle-*`) and posted to L1.
+    Submitted,
+    /// Reconstructed and durably persisted on disk; awaiting retry cooldown or L1 finality.
+    PendingResubmit,
+    /// Not yet reconstructed (`< t` reveals or in reveal-retry cooldown); no durable payload yet.
+    WaitingShares,
+}
+
+fn pending_settle_path(dir: &Path, batch_id: u64, round: u64) -> PathBuf {
+    dir.join(format!("beacon-pending-settle-{batch_id}-{round}.cbor"))
+}
+
+fn load_pending_settle(
+    dir: &Path,
+    batch_id: u64,
+    round: u64,
+    frozen_root: [u8; 32],
+) -> Option<PendingSettleOp> {
+    let raw = std::fs::read(pending_settle_path(dir, batch_id, round)).ok()?;
+    let pending: PendingSettleOp = cbor2::from_slice(&raw).ok()?;
+    (pending.batch_id == batch_id
+        && pending.round == round
+        && *pending.frozen_root == frozen_root)
+        .then_some(pending)
+}
+
+fn prune_pending_settles(dir: &Path, keep: Option<(u64, u64)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = s
+            .strip_prefix("beacon-pending-settle-")
+            .and_then(|n| n.strip_suffix(".cbor"))
+        else {
+            continue;
+        };
+        let Some((b_str, r_str)) = rest.split_once('-') else {
+            continue;
+        };
+        let (Ok(b), Ok(r)) = (b_str.parse::<u64>(), r_str.parse::<u64>()) else {
+            continue;
+        };
+        if keep != Some((b, r)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Durable pre-signature checkpoint persisted BEFORE issuing the first `Job::BeaconSign` (`P1-3`),
@@ -233,11 +365,15 @@ fn pending_record_eligible(
 
 fn next_batch_start_round(
     active_id: Option<u64>,
+    active_epoch_mismatch: bool,
     next_round: u64,
     next_round_seeds: u64,
     next_round_frozen: bool,
 ) -> u64 {
-    if active_id.is_none() && next_round_seeds == 0 && !next_round_frozen {
+    if (active_id.is_none() || active_epoch_mismatch)
+        && next_round_seeds == 0
+        && !next_round_frozen
+    {
         next_round
     } else {
         next_round.saturating_add(1)
@@ -255,21 +391,9 @@ impl Scheduler {
         }
     }
 
-    /// `P1-4`: Attempts to settle any currently frozen StrongBeacon round BEFORE `ReconcileRotation`
-    /// rotates/erases outgoing epoch keys (never initiates new batch keygen/dealing).
-    ///
-    /// Returns `true` only when an outgoing-epoch frozen round (`active_batch.epoch != vetkd_epoch`)
-    /// has a live settlement submission within a bounded 15-second grace window so `qtn-signer`
-    /// avoids erasing outgoing epoch shares right before the frozen round finalizes.
-    pub(super) fn poll_settle_frozen_before_rotation(
-        &mut self,
-        workers: &mut Workers,
-        upstream: &str,
-        submit_target: &str,
-        submit_path: &str,
-        dir: &Path,
-        chain: &str,
-    ) -> bool {
+    /// `P2-6`: Fetch `/rpc/beacon/status` at most once per driver tick and share it between
+    /// pre-rotation outgoing settlement coordination and steady-state beacon scheduling.
+    pub(super) fn fetch_status(&self, upstream: &str, chain: &str) -> Option<Value> {
         let Ok((200, _, _, body)) = forward_http_once(
             upstream,
             "GET",
@@ -278,46 +402,58 @@ impl Scheduler {
             &[],
             Duration::from_secs(5),
         ) else {
-            return false;
+            return None;
         };
-        let Ok(v) = serde_json::from_slice::<Value>(&body) else {
-            return false;
-        };
-        if v["chain_id"].as_str() != Some(chain) || v["strong_beacon_enabled"] != true {
-            return false;
-        }
+        let v = serde_json::from_slice::<Value>(&body).ok()?;
+        (v["chain_id"].as_str() == Some(chain) && v["strong_beacon_enabled"] == true).then_some(v)
+    }
+
+    /// `P1-3` / `P1-4`: Evaluates whether an outgoing-epoch StrongBeacon round must retain
+    /// outgoing epoch worker shares BEFORE `Job::ReconcileRotation` runs (never starts new keygen).
+    ///
+    /// - If `active_batch.epoch != vetkd_epoch` and `next_round_seeds > 0`:
+    ///   - Open (not yet frozen): defer rotation (`true`) without calling `BeaconReveal` yet.
+    ///   - Frozen: attempt/resume durable settlement (`SettleOutcome`) and consistently defer
+    ///     rotation (`true`) across both `WaitingShares` (failure OR cooldown) and
+    ///     `Submitted`/`PendingResubmit` until L1 finalizes settlement or clears the round via
+    ///     weak-beacon timeout.
+    /// - Otherwise: prune stale `beacon-pending-settle-*` files and allow rotation (`false`).
+    pub(super) fn poll_outgoing_before_rotation(
+        &mut self,
+        workers: &mut Workers,
+        submit_target: &str,
+        submit_path: &str,
+        dir: &Path,
+        chain: &str,
+        v: &Value,
+    ) -> bool {
         let Some(next_round) = v["next_round"].as_u64() else {
             return false;
         };
         let active = &v["active_batch"];
-        let Some(batch_id) = should_attempt_frozen_round_settle(
-            active,
-            next_round,
-            v["next_round_frozen"] == true,
-            v["next_round_seeds"].as_u64().unwrap_or(0),
-        ) else {
-            self.outgoing_settle_until = None;
+        let seeds = v["next_round_seeds"].as_u64().unwrap_or(0);
+        let frozen = v["next_round_frozen"] == true;
+        let vetkd_epoch = v["vetkd_epoch"].as_u64();
+        let Some(batch_id) = outgoing_seeded_batch(active, next_round, seeds, vetkd_epoch) else {
+            prune_pending_settles(dir, None);
             return false;
         };
-        let outgoing_epoch = active["epoch"].as_u64().is_some_and(|active_ep| {
-            v["vetkd_epoch"]
-                .as_u64()
-                .is_some_and(|cur_ep| active_ep != cur_ep)
-        });
+        if !frozen {
+            // `P1-3`: Round already has buffered seeds under the outgoing batch; L1 forbids
+            // switching batches mid-round. Retain outgoing epoch shares until freeze & settlement,
+            // without revealing prematurely.
+            return true;
+        }
         let Some(root_hex) = v["frozen_seed_root"].as_str() else {
-            return false;
+            return true;
         };
         let mut root = [0u8; 32];
         if hex::decode_to_slice(root_hex, &mut root).is_err() {
-            return false;
+            return true;
         }
         if self.record.is_none() {
             self.record = latest_record(dir);
         }
-        let now = Instant::now();
-        let already_in_grace = self
-            .outgoing_settle_until
-            .is_some_and(|(key, until)| key == (batch_id, next_round) && until > now);
         match self.settle(
             workers,
             submit_target,
@@ -328,58 +464,28 @@ impl Scheduler {
             next_round,
             root.into(),
         ) {
-            Ok(()) => {
-                if !outgoing_epoch {
-                    return false;
-                }
-                if !already_in_grace {
-                    let started_new = self
-                        .outgoing_settle_until
-                        .is_none_or(|(key, _)| key != (batch_id, next_round));
-                    if started_new {
-                        self.outgoing_settle_until =
-                            Some(((batch_id, next_round), now + Duration::from_secs(15)));
-                        return true;
-                    }
-                    return false;
-                }
-                true
-            }
+            Ok(SettleOutcome::Submitted)
+            | Ok(SettleOutcome::PendingResubmit)
+            | Ok(SettleOutcome::WaitingShares) => true,
             Err(err) => {
                 eprintln!(
-                    "[driver] pre-rotation beacon round {next_round} settle attempt deferred: {err}"
+                    "[driver] pre-rotation beacon round {next_round} settle waiting for shares: {err}"
                 );
-                false
+                true
             }
         }
     }
 
-    pub(super) fn poll(
+    pub(super) fn poll_with_status(
         &mut self,
         workers: &mut Workers,
-        upstream: &str,
         submit_target: &str,
         submit_path: &str,
         dir: &Path,
         chain: &str,
+        v: &Value,
     ) {
-        let Ok((200, _, _, body)) = forward_http_once(
-            upstream,
-            "GET",
-            "/rpc/beacon/status",
-            "",
-            &[],
-            Duration::from_secs(5),
-        ) else {
-            return;
-        };
-        let Ok(v) = serde_json::from_slice::<Value>(&body) else {
-            return;
-        };
-        if v["chain_id"].as_str() != Some(chain) || v["strong_beacon_enabled"] != true {
-            return;
-        }
-        if let Err(e) = self.step(workers, submit_target, submit_path, dir, chain, &v) {
+        if let Err(e) = self.step(workers, submit_target, submit_path, dir, chain, v) {
             eprintln!("[driver] beacon: {e}");
         }
     }
@@ -426,8 +532,21 @@ impl Scheduler {
             ) {
                 eprintln!("[driver] beacon round {next_round} settle attempt deferred: {err}");
             }
+        } else {
+            prune_pending_settles(dir, None);
         }
-        let pending = pending_record_eligible(self.record.as_ref(), active_id, next_round, vetkd_epoch);
+        let mut active_pending_sign = load_latest_pending_sign(dir);
+        if let Some(ref staged) = active_pending_sign {
+            // `P1-1`: Remove `beacon-pending-sign-*` ONLY when L1 has genuinely moved past it
+            // (superseded active batch, expired round window, or epoch rotation). Never delete
+            // an eligible pending-sign manifest merely because a committee worker is offline!
+            if !pending_sign_eligible(staged, active_id, next_round, vetkd_epoch) {
+                remove_pending_sign(dir, staged.manifest.batch_id);
+                active_pending_sign = None;
+            }
+        }
+        let pending =
+            pending_record_eligible(self.record.as_ref(), active_id, next_round, vetkd_epoch);
         if pending {
             if self.register_after.is_none_or(|t| t <= Instant::now()) {
                 self.register_after = Some(Instant::now() + Duration::from_secs(30));
@@ -441,20 +560,20 @@ impl Scheduler {
                     )?;
                 }
             }
-        } else if let Some(staged) = load_latest_pending_sign(dir) {
-            // `P1-3`: Resume signature collection for a batch that crashed after workers accepted
-            // shares and before all `Job::BeaconSign` replies were saved into `beacon-batch-*.cbor`.
-            if pending_sign_eligible(&staged, active_id, next_round, vetkd_epoch)
-                && staged.params.members.iter().all(|id| workers.contains_key(id))
+        } else if let Some(staged) = active_pending_sign {
+            // `P1-1` / `P1-3`: Resume signature collection once all members are online; while any
+            // member is transiently absent, retain the pending manifest and do NOT re-deal.
+            if staged
+                .params
+                .members
+                .iter()
+                .all(|id| workers.contains_key(id))
+                && self.keygen_after.is_none_or(|t| t <= Instant::now())
             {
-                if self.keygen_after.is_none_or(|t| t <= Instant::now()) {
-                    self.keygen_after = Some(Instant::now() + Duration::from_secs(15));
-                    let _ = self.identities(workers, &staged.params.members)?;
-                    self.finish_signing_pending(workers, dir, chain, staged)?;
-                    self.register_after = None;
-                }
-            } else {
-                remove_pending_sign(dir, staged.manifest.batch_id);
+                self.keygen_after = Some(Instant::now() + Duration::from_secs(15));
+                let _ = self.identities(workers, &staged.params.members)?;
+                self.finish_signing_pending(workers, dir, chain, staged)?;
+                self.register_after = None;
             }
         } else if (active["end_round"].as_u64().unwrap_or(0)
             <= next_round.saturating_add(LOW_WATER_ROUNDS)
@@ -466,9 +585,12 @@ impl Scheduler {
             && self.keygen_after.is_none_or(|t| t <= Instant::now())
         {
             self.keygen_after = Some(Instant::now() + Duration::from_secs(60));
+            // `P1-2`: Include persisted `beacon-allocated-batch-id.cbor` floor so abandoned or
+            // expired batch IDs are NEVER reused across restarts or epoch rotations.
             let floor = active_id
                 .unwrap_or(0)
-                .max(self.record.as_ref().map_or(0, |r| r.manifest.batch_id));
+                .max(self.record.as_ref().map_or(0, |r| r.manifest.batch_id))
+                .max(load_allocated_batch_floor(dir));
             self.keygen(workers, dir, chain, v, next_round, active_id, floor)?;
             self.register_after = None;
         }
@@ -524,16 +646,25 @@ impl Scheduler {
                 members.len()
             ));
         }
-        // On cold start (`active_batch == None`, no seeds yet, round still open), start at
-        // `next_round` directly so round 1 is covered immediately with 0 MP12 derivations.
+        // On cold start (`active_batch == None`) OR immediately after an epoch rotation once the
+        // previous round settled (`active_epoch != epoch && next_round_seeds == 0`), start directly
+        // at `next_round` so the new round is covered immediately without stalling.
+        let active_epoch_mismatch = v["active_batch"]["epoch"]
+            .as_u64()
+            .is_some_and(|active_ep| active_ep != epoch);
         let start_round = next_batch_start_round(
             active_id,
+            active_epoch_mismatch,
             next_round,
             v["next_round_seeds"].as_u64().unwrap_or(0),
             v["next_round_frozen"] == true,
         );
+        let batch_id = floor_batch_id
+            .max(load_allocated_batch_floor(dir))
+            .checked_add(1)
+            .ok_or("batch id overflow")?;
         let params = BeaconBatchParams {
-            batch_id: floor_batch_id.checked_add(1).ok_or("batch id overflow")?,
+            batch_id,
             epoch,
             start_round,
             count: select_beacon_batch_rounds(members.len(), threshold),
@@ -542,6 +673,9 @@ impl Scheduler {
         };
         params.validate()?;
         let recipients = self.identities(workers, &members)?;
+        // `P1-2`: Persist the newly allocated monotonic batch ID BEFORE issuing the first
+        // `Job::BeaconDeal` so abandoned or expired dealings never reuse `batch_id`.
+        record_allocated_batch_id(dir, batch_id)?;
         let mut contributions = BTreeMap::new();
         let mut dealer_outputs = BTreeMap::new();
         let mut dealer_signatures = BTreeMap::new();
@@ -715,13 +849,39 @@ impl Scheduler {
         batch_id: u64,
         round: u64,
         frozen_root: Id,
-    ) -> Result<(), String> {
+    ) -> Result<SettleOutcome, String> {
+        // `P1-4`: If we already reconstructed `(s, e)` and durably persisted the complete
+        // `SettleEphemeralBeaconRound` op for `(batch_id, round, frozen_root)`, resubmit directly
+        // without asking workers to reveal again!
+        if let Some(saved) = load_pending_settle(dir, batch_id, round, *frozen_root) {
+            if self
+                .settle_after
+                .get(&round)
+                .is_some_and(|t| *t > Instant::now())
+            {
+                return Ok(SettleOutcome::PendingResubmit);
+            }
+            self.settle_after.retain(|r, _| r.saturating_add(8) > round);
+            self.settle_after
+                .insert(round, Instant::now() + Duration::from_secs(5));
+            let op: SystemOp = cbor2::from_slice(&saved.op_cbor)
+                .map_err(|e| format!("corrupt pending beacon settle op: {e}"))?;
+            return match post_op(submit_target, submit_path, &op) {
+                Ok(()) => Ok(SettleOutcome::Submitted),
+                Err(err) => {
+                    eprintln!("[driver] beacon round {round} resubmit deferred: {err}");
+                    Ok(SettleOutcome::PendingResubmit)
+                }
+            };
+        }
         if self
             .settle_after
             .get(&round)
             .is_some_and(|t| *t > Instant::now())
         {
-            return Ok(());
+            // `P1-4`: Reveal-retry cooldown with NO durable settlement payload yet is STILL
+            // `WaitingShares`, never mistaken for a submitted settlement.
+            return Ok(SettleOutcome::WaitingShares);
         }
         self.settle_after.retain(|r, _| r.saturating_add(8) > round);
         self.settle_after
@@ -782,19 +942,34 @@ impl Scheduler {
             );
         }
         // The proposer stamps the settling block's height and timestamp.
-        post_op(
-            submit_target,
-            submit_path,
-            &SystemOp::SettleEphemeralBeaconRound {
-                round,
-                height: 0,
-                timestamp_unix_ms: 0,
-                pk,
-                pk_proof,
-                sk_s_packed: ByteBuf::from(sk.pack_s()),
-                sk_e_packed: ByteBuf::from(sk.pack_e()),
-            },
-        )
+        let op = SystemOp::SettleEphemeralBeaconRound {
+            round,
+            height: 0,
+            timestamp_unix_ms: 0,
+            pk,
+            pk_proof,
+            sk_s_packed: ByteBuf::from(sk.pack_s()),
+            sk_e_packed: ByteBuf::from(sk.pack_e()),
+        };
+        // `P1-4`: Persist the reconstructed settlement op atomically (file + parent dir fsync)
+        // BEFORE posting to L1 so retries and restarts never lose a reconstructed round secret.
+        let op_cbor = cbor2::to_canonical_vec(&op).map_err(|e| e.to_string())?;
+        let pending = PendingSettleOp {
+            batch_id,
+            round,
+            frozen_root,
+            op_cbor: ByteBuf::from(op_cbor),
+        };
+        let pending_raw = cbor2::to_canonical_vec(&pending).map_err(|e| e.to_string())?;
+        save_driver_command(&pending_settle_path(dir, batch_id, round), &pending_raw)?;
+        prune_pending_settles(dir, Some((batch_id, round)));
+        match post_op(submit_target, submit_path, &op) {
+            Ok(()) => Ok(SettleOutcome::Submitted),
+            Err(err) => {
+                eprintln!("[driver] beacon round {round} initial post deferred (persisted for retry): {err}");
+                Ok(SettleOutcome::PendingResubmit)
+            }
+        }
     }
 }
 
@@ -822,10 +997,13 @@ mod tests {
 
     #[test]
     fn cold_start_covers_round_one_and_epoch_rotation_invalidates_pending_batch() {
-        assert_eq!(next_batch_start_round(None, 1, 0, false), 1);
-        assert_eq!(next_batch_start_round(None, 1, 1, false), 2);
-        assert_eq!(next_batch_start_round(None, 1, 0, true), 2);
-        assert_eq!(next_batch_start_round(Some(1), 49, 0, false), 50);
+        assert_eq!(next_batch_start_round(None, false, 1, 0, false), 1);
+        assert_eq!(next_batch_start_round(None, false, 1, 1, false), 2);
+        assert_eq!(next_batch_start_round(None, false, 1, 0, true), 2);
+        assert_eq!(next_batch_start_round(Some(1), false, 49, 0, false), 50);
+        // Post-rotation cutover (`active_epoch_mismatch = true`) with 0 seeds covers `next_round` directly.
+        assert_eq!(next_batch_start_round(Some(1), true, 11, 0, false), 11);
+        assert_eq!(next_batch_start_round(Some(1), true, 11, 1, false), 12);
 
         let rec = BeaconPkBatchRecord {
             manifest: BeaconPkBatchManifest {
@@ -1039,6 +1217,293 @@ mod tests {
 
         remove_pending_sign(&dir, 3);
         assert!(load_latest_pending_sign(&dir).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scheduler_preserves_offline_pending_sign_monotone_batch_ids_and_outgoing_round_protection() {
+        use std::sync::{Arc, Mutex};
+
+        let dir = std::env::temp_dir().join(format!(
+            "qtn-beacon-sched-regressions-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mk_pending = |batch_id: u64, epoch: u64, start_round: u64, count: u64| {
+            let params = BeaconBatchParams {
+                batch_id,
+                epoch,
+                start_round,
+                count,
+                threshold: 2,
+                members: vec![1, 2, 3],
+            };
+            let manifest = beacon_batch_manifest_with_transcript(
+                &params,
+                [batch_id as u8; 32],
+                BTreeMap::from([
+                    (1, ByteArray::new([0x11; 32])),
+                    (2, ByteArray::new([0x22; 32])),
+                    (3, ByteArray::new([0x33; 32])),
+                ]),
+                Some([0xAA; 32]),
+            )
+            .unwrap();
+            PendingSignBatch {
+                params,
+                manifest,
+                round_pks: vec![ByteBuf::from(vec![0x55; 32]); count as usize],
+            }
+        };
+
+        // 1. `P1-1`: Member 3 transiently offline MUST preserve `beacon-pending-sign-6.cbor` and
+        //    MUST NOT trigger new `BeaconDeal`.
+        let p6 = mk_pending(6, 1, 20, 64);
+        save_driver_command(
+            &pending_sign_path(&dir, 6),
+            &cbor2::to_canonical_vec(&p6).unwrap(),
+        )
+        .unwrap();
+        record_allocated_batch_id(&dir, 6).unwrap();
+
+        let seen_jobs: Arc<Mutex<Vec<(u32, String, Option<u64>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let make_mock_worker = |id: u32, log: Arc<Mutex<Vec<(u32, String, Option<u64>)>>>| {
+            DriverWorker::mock(move |job| match job {
+                Job::BeaconIdentity => {
+                    log.lock().unwrap().push((id, "Identity".into(), None));
+                    Ok(Reply::BeaconIdentity {
+                        auth_pk: ByteArray::new([id as u8; qtn_core::ring::PK_BYTES]),
+                        kem_ek: ByteBuf::from(vec![id as u8; 1184]),
+                    })
+                }
+                Job::BeaconDeal { params, .. } => {
+                    log.lock()
+                        .unwrap()
+                        .push((id, "Deal".into(), Some(params.batch_id)));
+                    Err("mock deal stop".into())
+                }
+                Job::BeaconReveal { batch_id, .. } => {
+                    log.lock()
+                        .unwrap()
+                        .push((id, "Reveal".into(), Some(batch_id)));
+                    Ok(Reply::Refused {
+                        reason: "insufficient shares".into(),
+                    })
+                }
+                other => Err(format!("unexpected mock job: {:?}", std::mem::discriminant(&other))),
+            })
+        };
+
+        let mut workers: Workers = BTreeMap::from([
+            (1, make_mock_worker(1, Arc::clone(&seen_jobs))),
+            (2, make_mock_worker(2, Arc::clone(&seen_jobs))),
+        ]);
+        let mut sched = Scheduler::default();
+        let status_p1 = serde_json::json!({
+            "chain_id": "test-chain",
+            "strong_beacon_enabled": true,
+            "next_round": 25,
+            "next_round_frozen": false,
+            "next_round_seeds": 0,
+            "vetkd_epoch": 1,
+            "vetkd_threshold": 2,
+            "committee": [1, 2, 3],
+            "active_batch": {
+                "batch_id": 5,
+                "epoch": 1,
+                "start_round": 1,
+                "end_round": 30
+            }
+        });
+        sched
+            .step(&mut workers, "127.0.0.1:1", "/rpc/beacon/op", &dir, "test-chain", &status_p1)
+            .unwrap();
+        assert!(
+            pending_sign_path(&dir, 6).exists(),
+            "P1-1: transiently offline member MUST NOT delete eligible beacon-pending-sign-6.cbor"
+        );
+        assert!(
+            seen_jobs.lock().unwrap().is_empty(),
+            "P1-1: must not re-deal while pending-sign manifest awaits offline member"
+        );
+
+        // 2. `P1-2`: Once `beacon-pending-sign-6.cbor` genuinely expires (e.g. epoch rotates
+        //    1 -> 2), it is removed AND the very next `BeaconDeal` MUST allocate `batch_id == 7`
+        //    (NEVER reusing abandoned `batch_id == 6`!).
+        workers.insert(3, make_mock_worker(3, Arc::clone(&seen_jobs)));
+        let status_p2 = serde_json::json!({
+            "chain_id": "test-chain",
+            "strong_beacon_enabled": true,
+            "next_round": 25,
+            "next_round_frozen": false,
+            "next_round_seeds": 0,
+            "vetkd_epoch": 2,
+            "vetkd_threshold": 2,
+            "committee": [1, 2, 3],
+            "active_batch": {
+                "batch_id": 5,
+                "epoch": 1,
+                "start_round": 1,
+                "end_round": 30
+            }
+        });
+        let _ = sched.step(
+            &mut workers,
+            "127.0.0.1:1",
+            "/rpc/beacon/op",
+            &dir,
+            "test-chain",
+            &status_p2,
+        );
+        assert!(
+            !pending_sign_path(&dir, 6).exists(),
+            "expired/wrong-epoch pending-sign-6 should be removed"
+        );
+        let dealt_ids: Vec<u64> = seen_jobs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, kind, _)| kind == "Deal")
+            .filter_map(|(_, _, id)| *id)
+            .collect();
+        assert!(
+            !dealt_ids.is_empty() && dealt_ids.iter().all(|&id| id == 7),
+            "P1-2: abandoned batch 6 MUST NOT be reused; expected batch_id=7, got {dealt_ids:?}"
+        );
+        assert_eq!(load_allocated_batch_floor(&dir), 7);
+
+        // 3. `P1-3`: Outgoing-epoch round with `next_round_seeds == 1` and `next_round_frozen == false`
+        //    MUST defer rotation (`true`) on consecutive checks WITHOUT issuing any `BeaconReveal`!
+        seen_jobs.lock().unwrap().clear();
+        let status_seeded_open = serde_json::json!({
+            "chain_id": "test-chain",
+            "strong_beacon_enabled": true,
+            "next_round": 25,
+            "next_round_frozen": false,
+            "next_round_seeds": 1,
+            "vetkd_epoch": 2,
+            "vetkd_threshold": 2,
+            "committee": [1, 2, 3],
+            "active_batch": {
+                "batch_id": 5,
+                "epoch": 1,
+                "start_round": 1,
+                "end_round": 30
+            }
+        });
+        assert!(sched.poll_outgoing_before_rotation(
+            &mut workers,
+            "127.0.0.1:1",
+            "/rpc/beacon/op",
+            &dir,
+            "test-chain",
+            &status_seeded_open,
+        ));
+        assert!(sched.poll_outgoing_before_rotation(
+            &mut workers,
+            "127.0.0.1:1",
+            "/rpc/beacon/op",
+            &dir,
+            "test-chain",
+            &status_seeded_open,
+        ));
+        assert!(
+            seen_jobs.lock().unwrap().is_empty(),
+            "P1-3: must NOT call BeaconReveal before round freezes"
+        );
+
+        // 4. `P1-4`: Frozen outgoing round where `< t` reveals arrive: BOTH the failed attempt AND
+        //    the immediate retry during 10 s cooldown MUST return `true` (consistent decision,
+        //    never flipping between `false` on error and `true` on cooldown)!
+        let status_frozen_fail = serde_json::json!({
+            "chain_id": "test-chain",
+            "strong_beacon_enabled": true,
+            "next_round": 25,
+            "next_round_frozen": true,
+            "next_round_seeds": 2,
+            "frozen_seed_root": hex::encode([0x44u8; 32]),
+            "vetkd_epoch": 2,
+            "vetkd_threshold": 2,
+            "committee": [1, 2, 3],
+            "active_batch": {
+                "batch_id": 5,
+                "epoch": 1,
+                "start_round": 1,
+                "end_round": 30
+            }
+        });
+        // Need a fresh mock worker set because mock Deal returned Err earlier closing pipes.
+        let mut workers2: Workers = BTreeMap::from([
+            (1, make_mock_worker(1, Arc::clone(&seen_jobs))),
+            (2, make_mock_worker(2, Arc::clone(&seen_jobs))),
+            (3, make_mock_worker(3, Arc::clone(&seen_jobs))),
+        ]);
+        let r_try1 = sched.poll_outgoing_before_rotation(
+            &mut workers2,
+            "127.0.0.1:1",
+            "/rpc/beacon/op",
+            &dir,
+            "test-chain",
+            &status_frozen_fail,
+        );
+        let r_try2 = sched.poll_outgoing_before_rotation(
+            &mut workers2,
+            "127.0.0.1:1",
+            "/rpc/beacon/op",
+            &dir,
+            "test-chain",
+            &status_frozen_fail,
+        );
+        assert!(r_try1, "P1-4: failed reveal attempt must defer rotation consistently");
+        assert!(r_try2, "P1-4: cooldown after failed reveal must match attempt 1 (defer rotation)");
+
+        // Verify `PendingSettleOp` durability, reload matching `frozen_root`, and pruning.
+        let pending_op = PendingSettleOp {
+            batch_id: 5,
+            round: 25,
+            frozen_root: ByteArray::new([0x44; 32]),
+            op_cbor: ByteBuf::from(vec![0xA1, 0x01, 0x02]),
+        };
+        save_driver_command(
+            &pending_settle_path(&dir, 5, 25),
+            &cbor2::to_canonical_vec(&pending_op).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            load_pending_settle(&dir, 5, 25, [0x44; 32]),
+            Some(pending_op)
+        );
+        assert!(load_pending_settle(&dir, 5, 25, [0x99; 32]).is_none());
+        // Once L1 clears the outgoing seeded round (`next_round_seeds == 0`), rotation unblocks
+        // and stale `beacon-pending-settle-*` is pruned cleanly.
+        let status_settled = serde_json::json!({
+            "chain_id": "test-chain",
+            "strong_beacon_enabled": true,
+            "next_round": 26,
+            "next_round_frozen": false,
+            "next_round_seeds": 0,
+            "vetkd_epoch": 2,
+            "vetkd_threshold": 2,
+            "committee": [1, 2, 3],
+            "active_batch": {
+                "batch_id": 5,
+                "epoch": 1,
+                "start_round": 1,
+                "end_round": 30
+            }
+        });
+        assert!(!sched.poll_outgoing_before_rotation(
+            &mut workers2,
+            "127.0.0.1:1",
+            "/rpc/beacon/op",
+            &dir,
+            "test-chain",
+            &status_settled,
+        ));
+        assert!(!pending_settle_path(&dir, 5, 25).exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

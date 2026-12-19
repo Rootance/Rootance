@@ -2378,6 +2378,23 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
         })
         .unwrap_err()
         .contains("BEACON_BATCH_SWITCH_MID_ROUND_FORBIDDEN"));
+    // `P1-3` / `P1-5`: From the very first buffered seed (BEFORE freeze!), `GlobalEconomicsState`
+    // MUST expose `seeded_beacon_round == Some((1, 1))` while `frozen_beacon` is still `None`!
+    {
+        let g_seeded = chain.export_global_economics_state();
+        assert_eq!(g_seeded.seeded_beacon_round, Some((1, 1)));
+        assert!(g_seeded.frozen_beacon.is_none());
+    }
+    // `P1-3` / `P1-5`: Even if the VetKd committee rotates (`epoch 1 -> 2`) while round 1 already
+    // has `>= 1` buffered seed under epoch-1 batch 1, additional seeds for round 1 MUST STILL be
+    // accepted so round 1 finishes collecting seeds and settles cleanly at full security!
+    let saved_vetkd_epoch = chain
+        .committee_epochs
+        .get(&ThresholdKeySlot::VetKd)
+        .map(|s| s.epoch);
+    if let Some(st) = chain.committee_epochs.get_mut(&ThresholdKeySlot::VetKd) {
+        st.epoch += 1;
+    }
     chain
         .apply_system_op(SystemOp::SubmitEphemeralBeaconSeed {
             round: 1,
@@ -2385,6 +2402,12 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
             ephemeral_ciphertext: ct2,
         })
         .unwrap();
+    if let (Some(st), Some(ep)) = (
+        chain.committee_epochs.get_mut(&ThresholdKeySlot::VetKd),
+        saved_vetkd_epoch,
+    ) {
+        st.epoch = ep;
+    }
     chain
         .apply_system_op(SystemOp::SubmitEphemeralBeaconSeed {
             round: 1,
@@ -2522,6 +2545,39 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
         val3_bond_before - val3_bond_before / 100
     );
     assert!(chain.beacon_buffer.is_empty());
+    assert_eq!(
+        chain.export_global_economics_state().seeded_beacon_round,
+        None,
+        "settling round 1 must clear seeded_beacon_round"
+    );
+    // `P1-3` / `P1-5`: Once round 1 settles and round 2 has `0` seeds, if the VetKd committee has
+    // rotated to `epoch 2` while `active_beacon_batch_id` is still epoch-1 batch 1, opening a
+    // brand-new round 2 under the stale epoch-1 batch MUST be rejected so rotation is not starved!
+    {
+        let st = chain
+            .committee_epochs
+            .get_mut(&ThresholdKeySlot::VetKd)
+            .expect("VetKd committee epoch present");
+        st.epoch += 1;
+        let (pk2, _) = round_pks.get(&2).unwrap();
+        let ct_r2 = beacon_pke_encrypt(&chain.chain_id, pk2, &[0x22; 32], &mut rng).unwrap();
+        let err = chain
+            .apply_system_op(SystemOp::SubmitEphemeralBeaconSeed {
+                round: 2,
+                account: val1,
+                ephemeral_ciphertext: ct_r2,
+            })
+            .unwrap_err();
+        chain
+            .committee_epochs
+            .get_mut(&ThresholdKeySlot::VetKd)
+            .unwrap()
+            .epoch -= 1;
+        assert!(
+            err.contains("STALE_EPOCH_BEACON_BATCH_NEW_ROUND_FORBIDDEN"),
+            "expected stale-epoch new-round rejection, got: {err}"
+        );
+    }
     let Some(BeaconNamespaceEntry::StrongBeacon { strong_beacon }) =
         chain.beacon_entries.get(&beacon_round_state_key(1))
     else {

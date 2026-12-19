@@ -4533,6 +4533,24 @@ impl QuantumTrustChain {
         if !batch.manifest.contains_round(round) {
             return Err("EPHEMERAL_BEACON_BATCH_ROUND_OUT_OF_RANGE".into());
         }
+        let round_count = self
+            .beacon_buffer
+            .range((round, AccountId::MIN)..=(round, AccountId::MAX))
+            .count();
+        // `P1-3` / `P1-5`: Allow continuing an already-seeded round (`round_count > 0`) under an
+        // outgoing-epoch batch so it reaches full seed security and settles cleanly, but forbid
+        // opening a brand-new round (`round_count == 0`) under a stale-epoch batch so epoch
+        // rotation and new-batch registration are never starved for remaining old-batch rounds.
+        if round_count == 0 {
+            if let Some(st) = self.committee_epochs.get(&ThresholdKeySlot::VetKd) {
+                if batch.manifest.epoch != st.epoch {
+                    return Err(format!(
+                        "STALE_EPOCH_BEACON_BATCH_NEW_ROUND_FORBIDDEN: batch_epoch={} active_epoch={}",
+                        batch.manifest.epoch, st.epoch
+                    ));
+                }
+            }
+        }
         ciphertext.validate_structure(batch_id, round)?;
 
         let approx_slot = if self.genesis_unix_ms > 0 {
@@ -4573,10 +4591,6 @@ impl QuantumTrustChain {
         if self.beacon_buffer.contains_key(&(round, contributor)) {
             return Err("DUPLICATE_BEACON_SEED_COMMITMENT: validator already committed for round".into());
         }
-        let round_count = self
-            .beacon_buffer
-            .range((round, AccountId::MIN)..=(round, AccountId::MAX))
-            .count();
         let cap = self.max_beacon_seed_contributors();
         if round_count >= cap {
             return Err(format!(
@@ -6498,6 +6512,7 @@ impl QuantumTrustChain {
             active_beacon_round_start_slot: self.active_beacon_round_start_slot,
             active_beacon_batch_id: self.active_beacon_batch_id,
             frozen_beacon: self.frozen_ephemeral_beacon(),
+            seeded_beacon_round: self.seeded_ephemeral_beacon_round(),
         }
     }
 
@@ -6532,6 +6547,21 @@ impl QuantumTrustChain {
                 compute_beacon_seed_set_root(round, &commits).into(),
             )
         })
+    }
+
+    /// Returns `Some((batch_id, round))` whenever the active ephemeral batch already has `>= 1`
+    /// committed seed in `beacon_buffer` for `latest_strong_beacon_round + 1` (open or frozen).
+    pub fn seeded_ephemeral_beacon_round(&self) -> Option<(u64, u64)> {
+        let batch = self.active_beacon_batch_id?;
+        let round = self.latest_strong_beacon_round.checked_add(1)?;
+        if !self.strong_beacon_enabled() || !self.active_beacon_batch_covers_base(round) {
+            return None;
+        }
+        self.beacon_buffer
+            .range((round, AccountId::MIN)..=(round, AccountId::MAX))
+            .next()
+            .is_some()
+            .then_some((batch, round))
     }
 
     /// Exports active `(QtnStateDb key -> encoded value)` state without sorting historical CT events

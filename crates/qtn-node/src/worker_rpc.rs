@@ -392,6 +392,32 @@ pub enum SigningStep {
 /// Maximum concurrent Oblivious `SampleG` sessions per worker (`V10`, enforced BEFORE WAL writes).
 const MAX_CONCURRENT_SAMPLE_G_SESSIONS: usize = 4;
 
+enum StagedBeaconAcceptState {
+    Collecting(crate::signer_beacon::StagedBeaconAccept),
+    /// Disk persistence succeeded; retained on transient post-write head confirmation errors so
+    /// retrying `Job::BeaconAcceptFinish` is 100% idempotent with zero disk rewrites (`P2-5`).
+    Finished {
+        params: qtn_core::beacon_pke::BeaconBatchParams,
+        active_batch_id: Option<u64>,
+        verified_auth_pks: BTreeMap<u32, [u8; qtn_core::ring::PK_BYTES]>,
+        share_root: [u8; 32],
+        dealer_transcript_root: [u8; 32],
+    },
+}
+
+/// Outcome of [`WorkerNetwork::reconcile_rotation`] (`P1-5`, `P2-1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReconcileOutcome {
+    /// Vault stayed on the same live epoch and active key material.
+    Unchanged,
+    /// Live epoch rotated OR a superseded vault (including `K_0` exit, which keeps `v.data.epoch`
+    /// unchanged) was actually retired; callers must drop in-memory `Session` state.
+    Updated,
+    /// L1 has an in-flight seeded or frozen ephemeral beacon round locked to this worker's current
+    /// epoch; rotation/erasure is deferred until L1 settles or times out that round.
+    DeferredForBeacon,
+}
+
 #[derive(Default)]
 struct Session {
     pool: Option<pool::PendingPool>,
@@ -402,7 +428,7 @@ struct Session {
     deferred: Option<(u64, DeferredProof)>,
     winner: Option<(u64, CheckedWinner<Mesh>)>,
     staged_witness: Option<(u64, Id, u32, Id, Vec<Contribution>)>,
-    staged_beacon_accept: Option<crate::signer_beacon::StagedBeaconAccept>,
+    staged_beacon_accept: Option<StagedBeaconAcceptState>,
     /// Concurrent Oblivious `SampleG` sessions keyed by `(call_id, decision)` (`V10`, cap `4`).
     vetkd_sample_g: BTreeMap<(u64, Id), (std::time::Instant, u64, Id, InteractiveObliviousSampleG)>,
     // One-shot reuse only for the very same call and pinned certified head.
@@ -1477,16 +1503,72 @@ impl WorkerNetwork {
         Err(last)
     }
 
+    /// `P1-3` / `P1-5`: Returns `Ok(true)` when L1's authenticated `GlobalEconomicsState` shows an
+    /// active ephemeral `StrongBeacon` round that already has `>= 1` buffered seed (open OR frozen)
+    /// encrypted under a batch belonging to `vault_epoch` that includes `node_id` as a share holder.
+    /// While true, L1 forbids switching batches mid-round (`BEACON_BATCH_SWITCH_MID_ROUND_FORBIDDEN`),
+    /// so outgoing workers defer rotation/erasure across startup, `Sweep`, and `ReconcileRotation`
+    /// until L1 settles the round (or clears it via weak-beacon timeout).
+    fn beacon_batch_locks_outgoing_epoch(
+        slot: Slot,
+        vault_epoch: u64,
+        node_id: u32,
+        g: &qtn_core::state_delta::GlobalEconomicsState,
+        batch: Option<&qtn_core::beacon_pke::BeaconPkBatchRecord>,
+    ) -> Result<bool, String> {
+        if slot != Slot::VetKd {
+            return Ok(false);
+        }
+        let Some((batch_id, round)) = g
+            .seeded_beacon_round
+            .or_else(|| g.frozen_beacon.map(|(b, r, _)| (b, r)))
+        else {
+            return Ok(false);
+        };
+        let batch = batch.ok_or("missing active beacon batch proof")?;
+        Ok(batch.manifest.epoch == vault_epoch
+            && batch.manifest.batch_id == batch_id
+            && batch.manifest.contains_round(round)
+            && batch.manifest.member_share_roots.contains_key(&node_id))
+    }
+
+    fn outgoing_beacon_round_in_flight(
+        head: &VerifiedHead,
+        proofs: &Proofs,
+        slot: Slot,
+        vault_epoch: u64,
+        node_id: u32,
+        g: &qtn_core::state_delta::GlobalEconomicsState,
+    ) -> Result<bool, String> {
+        if slot != Slot::VetKd {
+            return Ok(false);
+        }
+        let Some((batch_id, _)) = g
+            .seeded_beacon_round
+            .or_else(|| g.frozen_beacon.map(|(b, r, _)| (b, r)))
+        else {
+            return Ok(false);
+        };
+        let key = qtn_core::state_delta::beacon_batch_state_key(batch_id);
+        let DecodedStateEntry::BeaconEntry(
+            qtn_core::state_delta::BeaconNamespaceEntry::EphemeralBatch { batch },
+        ) = head.lookup(proofs, key)?
+        else {
+            return Err("missing active beacon batch proof".into());
+        };
+        Self::beacon_batch_locks_outgoing_epoch(slot, vault_epoch, node_id, g, Some(&batch))
+    }
+
     async fn retire_superseded<E: Context>(
         &self,
         v: &mut IsolatedSignerVault<E>,
         pass: &[u8],
-    ) -> Result<bool, String> {
+    ) -> Result<ReconcileOutcome, String> {
         let Some(local) = v.data.offline.as_ref() else {
-            return Ok(false);
+            return Ok(ReconcileOutcome::Unchanged);
         };
         let Some((_, _, _, scope)) = v.verified_checkpoint()? else {
-            return Ok(false);
+            return Ok(ReconcileOutcome::Unchanged);
         };
         if local.chain != self.genesis.chain_id {
             return Err("foreign chain".into());
@@ -1500,7 +1582,7 @@ impl WorkerNetwork {
             return Err("missing committee".into());
         };
         if state.epoch <= v.data.epoch {
-            return Ok(false);
+            return Ok(ReconcileOutcome::Unchanged);
         }
         let DecodedStateEntry::Global(g) = head.lookup(&proofs, global_state_key())? else {
             return Err("missing global".into());
@@ -1512,6 +1594,16 @@ impl WorkerNetwork {
         g.threshold_accounting
             .validate(self.genesis.vetkd_mpk.master_key_id()?)?;
         g.threshold_accounting.require_active(Some(&state), slot)?;
+        if Self::outgoing_beacon_round_in_flight(
+            &head,
+            &proofs,
+            slot,
+            v.data.epoch,
+            v.data.node_id,
+            &g,
+        )? {
+            return Ok(ReconcileOutcome::DeferredForBeacon);
+        }
         head.still_fresh()?;
         let used = if v.imported_mode() {
             0
@@ -1528,17 +1620,16 @@ impl WorkerNetwork {
         v.checkpoint(h, d, used, scope).await?;
         v.erase_superseded(pass).await?;
         v.unlink_dispute_inputs(&preserved).await?;
-        Ok(true)
+        Ok(ReconcileOutcome::Updated)
     }
-    /// Resolve a staged rotation at worker startup. A failed test keeps
-    /// the prior epoch usable; activation retires the encrypted backup.
+    /// Resolve a staged rotation at worker startup or on demand (`P1-5`, `P2-1`).
     pub async fn reconcile_rotation<E: Context>(
         &self,
         v: &mut IsolatedSignerVault<E>,
         pass: &[u8],
-    ) -> Result<(), String> {
+    ) -> Result<ReconcileOutcome, String> {
         let Some(rotation) = v.pending_rotation()? else {
-            return self.retire_superseded(v, pass).await.map(|_| ());
+            return self.retire_superseded(v, pass).await;
         };
         let next = v.staged.as_ref().ok_or("no staged key")?;
         let node = next.node_id;
@@ -1553,7 +1644,7 @@ impl WorkerNetwork {
         let DecodedStateEntry::Global(g) = head.lookup(&proofs, global_state_key())? else {
             return Err("missing accounting".into());
         };
-        let usage = g.threshold_accounting;
+        let usage = &g.threshold_accounting;
         let local = next.offline.as_ref().ok_or("missing DKG context")?;
         usage.validate(self.genesis.vetkd_mpk.master_key_id()?)?;
         usage.require_active(Some(&state), slot)?;
@@ -1600,11 +1691,23 @@ impl WorkerNetwork {
                 .get(&node)
                 .is_some_and(|c| next.active_share_commitment().ok() == Some(**c))
             && state.transport_keys.get(&node) == Some(&next.kem_ek);
+        if activate
+            && Self::outgoing_beacon_round_in_flight(
+                &head,
+                &proofs,
+                slot,
+                v.data.epoch,
+                v.data.node_id,
+                &g,
+            )?
+        {
+            return Ok(ReconcileOutcome::DeferredForBeacon);
+        }
         head.still_fresh()?;
         v.checkpoint(height, digest, usage.master.used, scope)
             .await?;
         if testing {
-            return Ok(());
+            return Ok(ReconcileOutcome::Unchanged);
         }
         let preserved =
             if activate && v.data.key_slot == Slot::VetKd && v.data.vetkd_mp12_payload.is_some() {
@@ -1615,7 +1718,12 @@ impl WorkerNetwork {
                 Vec::new()
             };
         v.resolve_rotation(activate, pass).await?;
-        v.unlink_dispute_inputs(&preserved).await
+        v.unlink_dispute_inputs(&preserved).await?;
+        Ok(if activate {
+            ReconcileOutcome::Updated
+        } else {
+            ReconcileOutcome::Unchanged
+        })
     }
 
     /// Local resharing caller supplies only its new private material. Obtain
@@ -1638,13 +1746,27 @@ impl WorkerNetwork {
         let mut salt = Zeroizing::new(salt);
         let secrets = Zeroizing::new(seeds.into_iter().collect::<Vec<_>>());
         if v.pending_rotation()?.is_some() {
-            self.reconcile_rotation(v, passphrase).await?;
+            let _ = self.reconcile_rotation(v, passphrase).await?;
         }
         let action = action_digest("RotateEpoch", v.data.node_id, &rotation)?;
         let (head, proofs) = self.fresh(v, 0, action)?;
         let verified = head.rotation(&proofs, rotation, &v.data)?;
         let epoch = v.data.epoch.checked_add(1).ok_or("epoch overflow")?;
         let immediate_cutover = verified.pending.is_none();
+        if immediate_cutover {
+            if let DecodedStateEntry::Global(g) = head.lookup(&proofs, global_state_key())? {
+                if Self::outgoing_beacon_round_in_flight(
+                    &head,
+                    &proofs,
+                    v.data.key_slot,
+                    v.data.epoch,
+                    v.data.node_id,
+                    &g,
+                )? {
+                    return Err("OUTGOING_BEACON_ROUND_IN_FLIGHT".into());
+                }
+            }
+        }
         let preserved = if immediate_cutover
             && v.data.key_slot == Slot::VetKd
             && v.data.vetkd_mp12_payload.is_some()
@@ -2627,6 +2749,10 @@ impl WorkerNetwork {
                         sig,
                     )?;
                 }
+                // `P2-5`: Complete disk persistence (single end-of-batch `sync_dir`) OUTSIDE the
+                // 8-second head challenge window, then confirm a fresh finalized head & committee
+                // right before returning `Reply::BeaconAccepted`.
+                let (root, tr_root) = staged_accept.finish(&chain_id, &v.data, dir)?;
                 let (fresh_head, _, fresh_auth_pks) = self.confirm_beacon_committee_and_batch(
                     v,
                     &params,
@@ -2636,7 +2762,6 @@ impl WorkerNetwork {
                 if fresh_auth_pks != verified_auth_pks {
                     return Err("beacon committee changed during acceptance".into());
                 }
-                let (root, tr_root) = staged_accept.finish(&chain_id, &v.data, dir)?;
                 fresh_head.still_fresh()?;
                 return Ok(Reply::BeaconAccepted {
                     share_root: ByteArray::new(root),
@@ -2654,13 +2779,15 @@ impl WorkerNetwork {
                     active_batch_id,
                     true,
                 )?;
-                live.staged_beacon_accept = Some(crate::signer_beacon::StagedBeaconAccept::begin(
-                    &chain_id,
-                    v.data.epoch,
-                    params,
-                    active_batch_id,
-                    verified_auth_pks,
-                )?);
+                live.staged_beacon_accept = Some(StagedBeaconAcceptState::Collecting(
+                    crate::signer_beacon::StagedBeaconAccept::begin(
+                        &chain_id,
+                        v.data.epoch,
+                        params,
+                        active_batch_id,
+                        verified_auth_pks,
+                    )?,
+                ));
                 return Ok(Reply::BeaconAcceptAck {
                     accepted_dealers: 0,
                 });
@@ -2674,7 +2801,9 @@ impl WorkerNetwork {
                 dealer_signature,
             } => {
                 let _dir = self.beacon_member(v)?;
-                let Some(ref mut staged_accept) = live.staged_beacon_accept else {
+                let Some(StagedBeaconAcceptState::Collecting(ref mut staged_accept)) =
+                    live.staged_beacon_accept
+                else {
                     return Err("no active BeaconAcceptBegin stream".into());
                 };
                 match staged_accept.accept_dealer(
@@ -2698,23 +2827,82 @@ impl WorkerNetwork {
             }
             Job::BeaconAcceptFinish { batch_id } => {
                 let dir = self.beacon_member(v)?;
-                let Some(staged_accept) = live.staged_beacon_accept.take() else {
-                    return Err("no active BeaconAcceptBegin stream".into());
+                let current = live
+                    .staged_beacon_accept
+                    .take()
+                    .ok_or_else(|| "no active BeaconAcceptBegin stream".to_string())?;
+                let finished = match current {
+                    StagedBeaconAcceptState::Collecting(staged_accept) => {
+                        if staged_accept.batch_id() != batch_id {
+                            return Err("mismatched BeaconAcceptFinish batch_id".into());
+                        }
+                        let params = staged_accept.params().clone();
+                        let active_batch_id = staged_accept.active_batch_id();
+                        let verified_auth_pks = staged_accept.verified_auth_pks().clone();
+                        // `P2-5`: Persist round shares + header + single `sync_dir` OUTSIDE the
+                        // 8-second head window; keep `Finished` in `live` so any transient failure
+                        // during post-write head confirmation retries idempotently without disk I/O.
+                        let (share_root, dealer_transcript_root) =
+                            staged_accept.finish(&chain_id, &v.data, dir)?;
+                        StagedBeaconAcceptState::Finished {
+                            params,
+                            active_batch_id,
+                            verified_auth_pks,
+                            share_root,
+                            dealer_transcript_root,
+                        }
+                    }
+                    StagedBeaconAcceptState::Finished {
+                        params,
+                        active_batch_id,
+                        verified_auth_pks,
+                        share_root,
+                        dealer_transcript_root,
+                    } => {
+                        if params.batch_id != batch_id {
+                            return Err("mismatched BeaconAcceptFinish batch_id".into());
+                        }
+                        StagedBeaconAcceptState::Finished {
+                            params,
+                            active_batch_id,
+                            verified_auth_pks,
+                            share_root,
+                            dealer_transcript_root,
+                        }
+                    }
                 };
-                if staged_accept.batch_id() != batch_id {
-                    return Err("mismatched BeaconAcceptFinish batch_id".into());
+                let StagedBeaconAcceptState::Finished {
+                    params,
+                    active_batch_id,
+                    verified_auth_pks,
+                    share_root,
+                    dealer_transcript_root,
+                } = finished
+                else {
+                    unreachable!();
+                };
+                let confirm_res = self
+                    .confirm_beacon_committee_and_batch(v, &params, active_batch_id, true)
+                    .and_then(|(head, _, fresh_auth_pks)| {
+                        if fresh_auth_pks != verified_auth_pks {
+                            return Err("beacon committee changed during acceptance".into());
+                        }
+                        head.still_fresh()?;
+                        Ok(())
+                    });
+                if let Err(err) = confirm_res {
+                    live.staged_beacon_accept = Some(StagedBeaconAcceptState::Finished {
+                        params,
+                        active_batch_id,
+                        verified_auth_pks,
+                        share_root,
+                        dealer_transcript_root,
+                    });
+                    return Err(err);
                 }
-                let (head, _, _) = self.confirm_beacon_committee_and_batch(
-                    v,
-                    staged_accept.params(),
-                    staged_accept.active_batch_id(),
-                    true,
-                )?;
-                let (root, tr_root) = staged_accept.finish(&chain_id, &v.data, dir)?;
-                head.still_fresh()?;
                 return Ok(Reply::BeaconAccepted {
-                    share_root: ByteArray::new(root),
-                    dealer_transcript_root: ByteArray::new(tr_root),
+                    share_root: ByteArray::new(share_root),
+                    dealer_transcript_root: ByteArray::new(dealer_transcript_root),
                 });
             }
             Job::BeaconSign {
@@ -2950,19 +3138,31 @@ impl WorkerNetwork {
                 let reply = self.run(v, live, Job::Sweep).await?;
                 // `P1-6`: Only clear active `SampleG`/pool sessions when `retire_superseded`
                 // ACTUALLY retired and erased the vault — never on an active `imported_mode()`
-                // multi-master vault (whose `v.data.offline` is always `None`).
-                if self.retire_superseded(v, pass).await? {
+                // multi-master vault (whose `v.data.offline` is always `None`) or when deferred
+                // for an in-flight outgoing beacon round (`P1-5`).
+                if matches!(
+                    self.retire_superseded(v, pass).await?,
+                    ReconcileOutcome::Updated
+                ) {
                     *live = Session::default();
                 }
                 Ok(reply)
             }
             Job::ReconcileRotation => {
-                let before = v.data.epoch;
-                self.reconcile_rotation(v, pass).await?;
-                self.reconcile_pool(v, pass).await?;
-                if before != v.data.epoch {
-                    *live = Session::default();
+                // `P1-5` & `P2-1`: Defer explicit driver reconciliation with `Refused` when an
+                // outgoing seeded/frozen beacon round still needs this worker's epoch shares so
+                // the driver never advances `last_capacity` early; otherwise clear `live` whenever
+                // rotation activated OR a superseded vault (including `K_0` exit) was retired.
+                match self.reconcile_rotation(v, pass).await? {
+                    ReconcileOutcome::DeferredForBeacon => {
+                        return Err("OUTGOING_BEACON_ROUND_IN_FLIGHT".into());
+                    }
+                    ReconcileOutcome::Updated => {
+                        *live = Session::default();
+                    }
+                    ReconcileOutcome::Unchanged => {}
                 }
+                self.reconcile_pool(v, pass).await?;
                 if v.pending_rotation()?.is_none() {
                     *staged = Session::default();
                 }
@@ -3758,5 +3958,115 @@ mod tests {
             }
         ));
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn outgoing_beacon_round_guard_protects_seeded_unfrozen_and_frozen_outgoing_holders() {
+        use qtn_core::beacon_pke::{BeaconPkBatchManifest, BeaconPkBatchRecord};
+        use qtn_core::chain_kernel::{EmissionEmaState, GasRateState};
+        use qtn_core::state_delta::GlobalEconomicsState;
+        use qtn_core::threshold::{Accounting, MasterUsage, MASTER_LIMIT};
+
+        let mut g = GlobalEconomicsState {
+            height: 10,
+            last_block_timestamp_ms: 20_000,
+            total_liquid_and_locked_supply_uqtn: 0,
+            cumulative_burned_uqtn: 0,
+            cumulative_slashed_uqtn: 0,
+            total_gas_supply: 0,
+            cumulative_gas_minted: 0,
+            cumulative_gas_consumed: 0,
+            cumulative_gas_refunded: 0,
+            gas_rate: GasRateState::genesis(0),
+            emission_ema: EmissionEmaState::genesis(0),
+            validator_reward_carry_uqtn: 0,
+            signer_reward_carry_uqtn: 0,
+            next_call_id: 1,
+            threshold_accounting: Accounting {
+                master: MasterUsage {
+                    master_key_id: [0u8; 32].into(),
+                    used: 0,
+                    limit: MASTER_LIMIT,
+                    retired: false,
+                },
+                spent_bundles: BTreeMap::new(),
+                retired_masters: BTreeMap::new(),
+                rotation_seq: BTreeMap::new(),
+                signed_genesis: true,
+                crls: BTreeMap::new(),
+                ceremonies: BTreeMap::new(),
+                vetkd_epoch_used: BTreeMap::new(),
+                vetkd_epoch_capacity: BTreeMap::new(),
+                vetkd_policy: None,
+            },
+            next_bundle_id: 1,
+            clock_genesis_unix_ms: 0,
+            genesis_unix_ms: 0,
+            fast_beacon: [0u8; 32].into(),
+            latest_strong_beacon: [0u8; 32].into(),
+            latest_strong_beacon_round: 11,
+            beacon_window_blocks: 30,
+            beacon_l1_validators: Vec::new(),
+            beacon_window_slots: 30,
+            active_beacon_round_start_height: 1,
+            active_beacon_round_start_slot: 0,
+            active_beacon_batch_id: None,
+            frozen_beacon: None,
+            seeded_beacon_round: None,
+        };
+        assert!(!WorkerNetwork::beacon_batch_locks_outgoing_epoch(Slot::VetKd, 1, 1, &g, None).unwrap());
+
+        let batch = BeaconPkBatchRecord {
+            manifest: BeaconPkBatchManifest {
+                batch_id: 4,
+                epoch: 1,
+                start_round: 10,
+                end_round: 20,
+                threshold: 2,
+                batch_pk_root: ByteArray::new([0x11; 32]),
+                member_share_roots: BTreeMap::from([
+                    (1, ByteArray::new([0x01; 32])),
+                    (2, ByteArray::new([0x02; 32])),
+                    (3, ByteArray::new([0x03; 32])),
+                ]),
+                dealer_transcript_root: Some(ByteArray::new([0xAA; 32])),
+            },
+            committee_signatures: BTreeMap::new(),
+            round_pks: Vec::new(),
+        };
+
+        // `P1-3` / `P1-5`: Seeded but NOT YET frozen round locks outgoing epoch-1 member holders
+        // across startup, `Sweep`, and `ReconcileRotation`.
+        g.active_beacon_batch_id = Some(4);
+        g.seeded_beacon_round = Some((4, 12));
+        assert!(
+            WorkerNetwork::beacon_batch_locks_outgoing_epoch(Slot::VetKd, 1, 1, &g, Some(&batch))
+                .unwrap()
+        );
+        // Non-member, already-rotated epoch-2 worker, or non-VetKd slot is NOT locked.
+        assert!(
+            !WorkerNetwork::beacon_batch_locks_outgoing_epoch(Slot::VetKd, 1, 4, &g, Some(&batch))
+                .unwrap()
+        );
+        assert!(
+            !WorkerNetwork::beacon_batch_locks_outgoing_epoch(Slot::VetKd, 2, 1, &g, Some(&batch))
+                .unwrap()
+        );
+        assert!(
+            !WorkerNetwork::beacon_batch_locks_outgoing_epoch(Slot::Ica, 1, 1, &g, Some(&batch))
+                .unwrap()
+        );
+        // Missing batch proof when a seeded round is active MUST fail closed.
+        assert!(
+            WorkerNetwork::beacon_batch_locks_outgoing_epoch(Slot::VetKd, 1, 1, &g, None).is_err()
+        );
+
+        // Once settled (`seeded_beacon_round == None && frozen_beacon == None`), rotation unblocks.
+        g.seeded_beacon_round = None;
+        g.frozen_beacon = None;
+        assert!(
+            !WorkerNetwork::beacon_batch_locks_outgoing_epoch(Slot::VetKd, 1, 1, &g, Some(&batch))
+                .unwrap()
+        );
     }
 }

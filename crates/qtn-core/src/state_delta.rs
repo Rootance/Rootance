@@ -385,6 +385,10 @@ pub struct GlobalEconomicsState {
     pub active_beacon_batch_id: Option<u64>,
     /// Nonempty frozen ephemeral round (batch, round, committed seed set).
     pub frozen_beacon: Option<(u64, u64, ByteArray<32>)>,
+    /// Active ephemeral beacon `(batch_id, round)` that already has `>= 1` buffered seed in
+    /// `beacon_buffer` (open or frozen). From the first buffered seed onward, L1 forbids switching
+    /// batches mid-round so outgoing-epoch workers must retain this batch's epoch shares (`P1-3`/`P1-5`).
+    pub seeded_beacon_round: Option<(u64, u64)>,
 }
 
 /// Certified per-pair PRF commitments in one master and epoch.
@@ -776,6 +780,9 @@ struct GlobalEconomicsStateWire {
     #[cbor(key = 38)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     frozen_beacon: Option<(u64, u64, ByteArray<32>)>,
+    #[cbor(key = 39)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seeded_beacon_round: Option<(u64, u64)>,
 }
 
 impl GlobalEconomicsState {
@@ -832,6 +839,7 @@ impl GlobalEconomicsState {
             active_beacon_round_start_slot: self.active_beacon_round_start_slot,
             active_beacon_batch_id: self.active_beacon_batch_id,
             frozen_beacon: self.frozen_beacon,
+            seeded_beacon_round: self.seeded_beacon_round,
         };
         cbor2::to_canonical_vec_into(&wire, out)
             .map_err(|e| format!("encode GlobalEconomicsState: {e}"))
@@ -869,6 +877,7 @@ impl GlobalEconomicsState {
             active_beacon_round_start_slot: wire.active_beacon_round_start_slot,
             active_beacon_batch_id: wire.active_beacon_batch_id,
             frozen_beacon: wire.frozen_beacon,
+            seeded_beacon_round: wire.seeded_beacon_round,
         })
     }
 }

@@ -3706,12 +3706,14 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             .ok_or("missing slot")?;
         let mut keys = vec![global_state_key(), comm_state_key(slot)];
         if slot == ThresholdKeySlot::VetKd && id == 0 && history.is_none() {
-            if let Some((batch, _, _)) = self
-                .get_global_economics()
-                .await?
-                .and_then(|g| g.frozen_beacon)
-            {
-                keys.push(qtn_core::state_delta::beacon_batch_state_key(batch));
+            if let Some(g) = self.get_global_economics().await? {
+                if let Some(batch) = g
+                    .active_beacon_batch_id
+                    .or_else(|| g.frozen_beacon.map(|(b, _, _)| b))
+                    .or_else(|| g.seeded_beacon_round.map(|(b, _)| b))
+                {
+                    keys.push(qtn_core::state_delta::beacon_batch_state_key(batch));
+                }
             }
             let dir_key = qtn_core::state_delta::vetkd_directory_state_key();
             keys.push(dir_key);

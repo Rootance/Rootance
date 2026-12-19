@@ -4132,6 +4132,7 @@ mod tests {
                 active_beacon_round_start_slot: 0,
                 active_beacon_batch_id: None,
                 frozen_beacon: None,
+                seeded_beacon_round: None,
             };
             let g_key = global_state_key();
             let g_val = encode_global_value(&g).unwrap();

@@ -1370,29 +1370,39 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         if !self.imported_mode() || epoch != self.data.epoch {
             return Ok(false);
         }
+        let header_key = address(HEADER, epoch, 0, master);
+        let staged_header_key = address(STAGED_MASTER_HEADER, epoch, 0, master);
+        // `P2-4`: Fast-path 32-byte prefix check (~40 ns, zero AEAD decrypt / zero CBOR decode)
+        // before authenticating the full multi-MB staged header. When L1 still holds `old_anchor`
+        // (`staged_new_anchor != expected_new_anchor`), return immediately and preserve the pending
+        // candidate without adding ~8 ms decryption latency to normal in-flight orders.
+        let already_promoted_residual = {
+            let store = self.scoped_store()?;
+            let Some(staged_new_anchor) = store
+                .get(&staged_header_key)
+                .and_then(|rec| (rec.len() > 112).then(|| &rec[0..32]))
+            else {
+                return Ok(false);
+            };
+            if staged_new_anchor != expected_new_anchor.as_slice() {
+                return Ok(false);
+            }
+            store.get(&header_key).and_then(|r| r.get(..32))
+                == Some(expected_new_anchor.as_slice())
+        };
+        if already_promoted_residual {
+            // `P1-1`: Live `HEADER` ALREADY matches `expected_new_anchor` AND `STAGED_MASTER_HEADER`
+            // carries the same anchor: clean up the already-promoted residual candidate.
+            self.clear_staged_master_pool(epoch, master).await?;
+            return Ok(false);
+        }
         let Some(info) = self.staged_master_pool_info(epoch, master)? else {
             return Ok(false);
         };
-        let header_key = address(HEADER, epoch, 0, master);
-        if self
-            .scoped_store()?
-            .get(&header_key)
-            .and_then(|r| r.get(..32))
-            == Some(expected_new_anchor.as_slice())
-        {
-            // `P1-1`: Only remove a residual staged record when L1 ALREADY finalized `info.new_anchor`
-            // and live `HEADER` already matches it. When L1 still holds `info.old_anchor`, keep the
-            // pending staged candidate intact so in-flight replenishment proposals survive restarts!
-            if info.new_anchor == *expected_new_anchor {
-                self.clear_staged_master_pool(epoch, master).await?;
-            }
-            return Ok(false);
-        }
         if info.new_anchor != *expected_new_anchor {
             return Ok(false);
         }
 
-        let staged_header_key = address(STAGED_MASTER_HEADER, epoch, 0, master);
         let staged_index_key = address(STAGED_MASTER_INDEX, epoch, 0, master);
         let (old_anchor, old_raw, sealed_new_header, staged_index) = {
             let store = self.scoped_store()?;
@@ -4458,6 +4468,29 @@ mod tests {
                 new_anchor
             );
             assert_eq!(v.imported_commitment(&k1).unwrap(), old_anchor);
+
+            // `P2-4`: Verify `accept_staged_master_pool(1, &k1, &old_anchor)` takes the zero-decrypt
+            // 32-byte prefix fast path without opening the staged ciphertext body: corrupt the
+            // ciphertext byte after the 112-byte metadata header in memory and confirm calling with
+            // `old_anchor` still returns `Ok(false)` (leaving the staged entry untouched), whereas
+            // calling with `new_anchor` actually decrypts and rejects the corrupted ciphertext!
+            {
+                let sk = address(STAGED_MASTER_HEADER, 1, 0, &k1);
+                let orig = v.scoped_store().unwrap().get(&sk).unwrap().clone();
+                let mut mutated = orig.clone();
+                mutated[120] ^= 0xFF;
+                v.vetkd_slots.as_mut().unwrap().put(sk.clone(), mutated);
+                assert!(!v
+                    .accept_staged_master_pool(1, &k1, &old_anchor)
+                    .await
+                    .unwrap());
+                assert!(v.scoped_store().unwrap().get(&sk).is_some());
+                assert!(!v
+                    .accept_staged_master_pool(1, &k1, &new_anchor)
+                    .await
+                    .unwrap());
+                v.vetkd_slots.as_mut().unwrap().put(sk, orig);
+            }
 
             // 4. Promote staged pool after L1 finalization (`P1-3`), then verify that a
             //    pre-replenishment order on `slot 1` that has NOT yet started `SampleG` (`P1-2`)

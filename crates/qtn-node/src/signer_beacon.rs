@@ -382,7 +382,13 @@ fn load_pending_erasures(dir: &Path) -> Result<BTreeSet<PendingEraseTarget>, Str
     Ok(repr.targets)
 }
 
+#[cfg(test)]
+static SYNC_DIR_TEST_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 fn sync_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(test)]
+    SYNC_DIR_TEST_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     #[cfg(unix)]
     {
         let d = std::fs::File::open(dir)
@@ -395,12 +401,16 @@ fn sync_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn save_pending_erasures(dir: &Path, targets: &BTreeSet<PendingEraseTarget>) -> Result<(), String> {
+/// Returns `Ok(true)` if `sync_dir(dir)` was executed while updating or clearing `pending-erase.cbor`.
+fn save_pending_erasures(dir: &Path, targets: &BTreeSet<PendingEraseTarget>) -> Result<bool, String> {
     let path = pending_erase_path(dir);
     if targets.is_empty() {
         return match std::fs::remove_file(&path) {
-            Ok(()) => sync_dir(dir),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Ok(()) => {
+                sync_dir(dir)?;
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(format!("BEACON_PENDING_ERASURE_CLEAR_FAILED: {e}")),
         };
     }
@@ -431,7 +441,7 @@ fn save_pending_erasures(dir: &Path, targets: &BTreeSet<PendingEraseTarget>) -> 
     std::fs::rename(&tmp, &path)
         .map_err(|e| format!("BEACON_PENDING_ERASURE_RENAME_FAILED: {e}"))?;
     sync_dir(dir)?;
-    Ok(())
+    Ok(true)
 }
 
 /// Strictly unlinks structured `targets` (plus any previously failed pending erasures in `dir`),
@@ -448,10 +458,13 @@ fn erase_share_files_strict(
     }
     let mut still_pending = BTreeSet::new();
     let mut first_err: Option<String> = None;
+    let mut unlinked_any = false;
     for target in pending {
         let target_path = target.resolve_path(dir);
         match std::fs::remove_file(&target_path) {
-            Ok(()) => {}
+            Ok(()) => {
+                unlinked_any = true;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 if first_err.is_none() {
@@ -468,7 +481,13 @@ fn erase_share_files_strict(
     if let Some(err) = first_err {
         return Err(err);
     }
-    save_res
+    let dir_synced = save_res?;
+    // `P2-2`: Even when `pending-erase.cbor` did not exist (`NotFound`), persist the directory
+    // unlink operations on Unix filesystems once per batch before returning.
+    if unlinked_any && !dir_synced {
+        sync_dir(dir)?;
+    }
+    Ok(())
 }
 
 #[derive(cbor2::Cbor)]
@@ -516,12 +535,13 @@ impl Drop for ShardedRoundShareRepr {
     }
 }
 
-fn write_encrypted_0600(
+fn write_encrypted_0600_opts(
     dir: &Path,
     final_path: &Path,
     key: &[u8; 32],
     aad: &[u8],
     plain: &[u8],
+    sync_parent_dir: bool,
 ) -> Result<(), String> {
     let nonce: [u8; 12] = qtn_core::ring::os_seeded_rng().random();
     let cipher = ChaCha20Poly1305::new_from_slice(key).map_err(|_| "beacon vault key")?;
@@ -559,10 +579,22 @@ fn write_encrypted_0600(
         .and_then(|_| f.sync_all())
         .map_err(|e| format!("beacon vault write: {e}"))?;
     std::fs::rename(&tmp, final_path).map_err(|e| format!("beacon vault rename: {e}"))?;
-    // `P2-4`: Persist the directory entry on Unix filesystems before returning so power loss
-    // cannot revert a signed batch header (`signed = true`) back to the unsigned version.
-    sync_dir(dir)?;
+    if sync_parent_dir {
+        // Persist the directory entry on Unix filesystems before returning so power loss
+        // cannot revert committed batch/signature files.
+        sync_dir(dir)?;
+    }
     Ok(())
+}
+
+fn write_encrypted_0600(
+    dir: &Path,
+    final_path: &Path,
+    key: &[u8; 32],
+    aad: &[u8],
+    plain: &[u8],
+) -> Result<(), String> {
+    write_encrypted_0600_opts(dir, final_path, key, aad, plain, true)
 }
 
 fn read_decrypted_file(
@@ -609,6 +641,7 @@ fn store_vault(
 
     let new_share_root = vault.share_root();
     let mut preserve_signed = false;
+    let mut idempotent_complete = false;
     match std::fs::metadata(vault_path(dir, vault.batch_id)) {
         Ok(_) => {
             // `P2-4`: Never swallow read/decryption errors on an existing batch header — a corrupt
@@ -621,6 +654,8 @@ fn store_vault(
             })? {
                 LoadedBatchHeader::Sharded(existing) => {
                     let same_transcript = *existing.share_root == new_share_root
+                        && existing.start_round == vault.start_round
+                        && existing.end_round == vault.end_round
                         && existing.verified_batch_pk_root.map(|x| *x)
                             == verified_meta.map(|(pk_root, _, _)| pk_root)
                         && existing.verified_transcript_root.map(|x| *x)
@@ -634,6 +669,9 @@ fn store_vault(
                         ));
                     }
                     preserve_signed = existing.signed && same_transcript;
+                    idempotent_complete = same_transcript
+                        && (vault.start_round..vault.end_round)
+                            .all(|r| round_share_path(dir, vault.batch_id, r).is_file());
                 }
                 LoadedBatchHeader::Legacy(existing) => {
                     if existing.share_root() != new_share_root {
@@ -654,6 +692,13 @@ fn store_vault(
         }
     }
 
+    if idempotent_complete {
+        // `P2-5`: Identical transcript & all round files already persisted — ensure directory
+        // barrier is synced and return immediately without rewriting 64 files.
+        sync_dir(dir)?;
+        return Ok(());
+    }
+
     let key = vault_key(chain_id, data, vault.batch_id)?;
     for (round, packed_se, proof) in vault.export_packed_rounds()? {
         let repr = ShardedRoundShareRepr {
@@ -666,7 +711,9 @@ fn store_vault(
         );
         let r_aad = round_vault_aad(chain_id, data.node_id, vault.batch_id, round);
         let r_path = round_share_path(dir, vault.batch_id, round);
-        write_encrypted_0600(dir, &r_path, &key, &r_aad, &plain)?;
+        // `P2-5`: Sync each round file's data blocks (`f.sync_all`) and defer the directory barrier
+        // to the final `batch-{id}.vault` commit header so one batch does 1 `sync_dir` instead of 66.
+        write_encrypted_0600_opts(dir, &r_path, &key, &r_aad, &plain, false)?;
     }
 
     let hdr = ShardedBatchHeaderRepr {
@@ -686,9 +733,6 @@ fn store_vault(
     let aad = vault_aad(chain_id, data.node_id, vault.batch_id);
     let path = vault_path(dir, vault.batch_id);
     write_encrypted_0600(dir, &path, &key, &aad, &hdr_plain)?;
-    if let Ok(d) = std::fs::File::open(dir) {
-        let _ = d.sync_all();
-    }
     Ok(())
 }
 
@@ -766,6 +810,10 @@ impl StagedBeaconAccept {
 
     pub fn active_batch_id(&self) -> Option<u64> {
         self.active_batch_id
+    }
+
+    pub fn verified_auth_pks(&self) -> &BTreeMap<NodeId, [u8; qtn_core::ring::PK_BYTES]> {
+        &self.verified_auth_pks
     }
 
     pub fn begin(
@@ -1050,6 +1098,11 @@ pub fn sign(
         let aad = vault_aad(chain_id, data.node_id, params.batch_id);
         let path = vault_path(dir, params.batch_id);
         write_encrypted_0600(dir, &path, &key, &aad, &hdr_plain)?;
+    } else {
+        // `P2-3`: If an earlier signing attempt succeeded at `rename` but failed at `sync_dir`,
+        // ensure the directory entry for `signed = true` is durably persisted before releasing
+        // the signature on retry.
+        sync_dir(dir)?;
     }
     let mut seed = Zeroizing::new([0u8; 32]);
     seed.copy_from_slice(data.auth_sk_seed.as_slice());
@@ -1373,7 +1426,7 @@ mod tests {
         // 3. Accept batch 3 while batch 1 is STILL active on-chain (e.g. batch 2 skipped):
         //    batch-1.vault MUST NOT be deleted, and revealing round 2 physically erases round 1!
         let (p3, s3_m1, _, o3, sigs3) = deal_for_m1(3, 3);
-        accept_verified(
+        let (root3, _) = accept_verified(
             chain_id,
             &m1,
             &dir,
@@ -1423,9 +1476,44 @@ mod tests {
         );
         assert!(round_share_path(&dir, 1, 2).is_file());
 
+        // `P2-2`: Normal deletion of past round share files when NO `pending-erase.cbor` exists
+        // MUST still call `sync_dir(dir)` once per batch!
+        {
+            assert!(!pending_erase_path(&dir).exists());
+            let syncs_before = SYNC_DIR_TEST_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+            reveal(chain_id, &m1, &dir, 3, 4, &root3).unwrap();
+            let syncs_after = SYNC_DIR_TEST_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(
+                !round_share_path(&dir, 3, 3).exists(),
+                "revealing round 4 must erase past round 3"
+            );
+            assert!(
+                syncs_after > syncs_before,
+                "P2-2: normal past-round share deletion must fsync parent directory (before={syncs_before}, after={syncs_after})"
+            );
+        }
+
+        // `P2-3`: Retrying `sign(...)` when `hdr.signed` is ALREADY `true` MUST still call
+        // `sync_dir(dir)` before releasing the signature (recovering from any earlier post-rename
+        // directory sync failure).
+        {
+            let syncs_before = SYNC_DIR_TEST_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+            let _sig_retry =
+                sign(chain_id, &m1, &dir, &p1, &BTreeMap::new(), &good_manifest).unwrap();
+            let syncs_after = SYNC_DIR_TEST_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(
+                syncs_after > syncs_before,
+                "P2-3: retrying sign on already-signed batch must fsync parent dir (before={syncs_before}, after={syncs_after})"
+            );
+        }
+
         // 4. Once on-chain active batch advances to 3, accepting batch 4 prunes superseded batch 1
         //    (both header and remaining per-round share files).
+        // `P2-5`: Batch persistence writes all round files without per-round `sync_dir` and commits
+        // with ONE `sync_dir` on the header (plus 1 for pruning batch 1), and an idempotent retry
+        // skips rewriting round files while still syncing `dir`.
         let (p4, s4_m1, _, o4, sigs4) = deal_for_m1(4, 5);
+        let syncs_before_b4 = SYNC_DIR_TEST_CALLS.load(std::sync::atomic::Ordering::SeqCst);
         let (root4, _) = accept_verified(
             chain_id,
             &m1,
@@ -1438,6 +1526,45 @@ mod tests {
             Some(3),
         )
         .unwrap();
+        let syncs_after_b4 = SYNC_DIR_TEST_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            syncs_after_b4 - syncs_before_b4 <= 2,
+            "P2-5: store_vault must do 1 header sync_dir (+ at most 1 prune sync_dir), got {}",
+            syncs_after_b4 - syncs_before_b4
+        );
+        // Idempotent retry of batch 4 with identical transcript skips rewriting round files.
+        let r5_mtime_before = std::fs::metadata(round_share_path(&dir, 4, 5))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let syncs_before_idem = SYNC_DIR_TEST_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+        let (root4_idem, _) = accept_verified(
+            chain_id,
+            &m1,
+            &dir,
+            &p4,
+            &s4_m1,
+            &o4,
+            &sigs4,
+            &verified_auth_pks,
+            Some(3),
+        )
+        .unwrap();
+        let syncs_after_idem = SYNC_DIR_TEST_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(root4_idem, root4);
+        assert_eq!(
+            std::fs::metadata(round_share_path(&dir, 4, 5))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            r5_mtime_before,
+            "P2-5: idempotent accept_verified must not rewrite identical round files"
+        );
+        assert_eq!(
+            syncs_after_idem - syncs_before_idem,
+            1,
+            "P2-5: idempotent accept_verified must still call sync_dir once"
+        );
         assert!(!v1_path.exists(), "superseded batch-1.vault should now be pruned");
         assert!(
             !round_share_path(&dir, 1, 2).exists(),

@@ -754,7 +754,7 @@ fn main() {
                 &passphrase,
             )
             .await?;
-            config.reconcile_rotation(&mut vault, &passphrase).await?;
+            let _ = config.reconcile_rotation(&mut vault, &passphrase).await?;
             config.reconcile_pool(&mut vault, &passphrase).await?;
             if let Some(capacity) = replenish {
                 let op = config
@@ -913,6 +913,39 @@ impl Drop for DriverWorker {
     }
 }
 impl DriverWorker {
+    #[cfg(test)]
+    fn mock<F>(mut handler: F) -> Self
+    where
+        F: FnMut(Job) -> Result<Reply, String> + Send + 'static,
+    {
+        let (requests, rx) = mpsc::sync_channel::<Arc<Vec<u8>>>(1);
+        let (tx, replies) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            while let Ok(frame) = rx.recv() {
+                let res = (|| {
+                    let mut cur = std::io::Cursor::new(frame.as_slice());
+                    let bytes = worker_rpc::read_frame(&mut cur)?.ok_or("empty mock frame")?;
+                    let job: Job = qtn_zk::threshold::decode(&bytes, worker_rpc::MAX_JOB)?;
+                    handler(job)
+                })();
+                if tx.send(res).is_err() {
+                    break;
+                }
+            }
+        });
+        let child = Command::new("true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn dummy mock child");
+        Self {
+            child,
+            auth: None,
+            requests,
+            replies,
+        }
+    }
     fn start(sp: &DriverWorkerSpec) -> Result<Self, String> {
         let auth = if let Some(path) = &sp.mpc_peers {
             let peers: BTreeMap<u32, qtn_node::ceremony_net::Peer> = qtn_zk::threshold::decode(
@@ -2097,17 +2130,22 @@ fn run_autonomous_order_driver(
                         v["vetkd_capacity"].as_u64(),
                         master_caps,
                     );
-                    // `P1-4`: Settle any already-frozen outgoing-epoch StrongBeacon round BEFORE
-                    // `Job::ReconcileRotation` rotates/erases outgoing epoch shares!
-                    let settling_outgoing_beacon = beacon.poll_settle_frozen_before_rotation(
-                        &mut workers,
-                        &upstream,
-                        &submit,
-                        beacon_submit_path,
-                        &dir,
-                        chain,
-                    );
-                    if !settling_outgoing_beacon && last_capacity.as_ref() != Some(&current) {
+                    // `P2-6`: Fetch `/rpc/beacon/status` at most once per driver tick and reuse it
+                    // across pre-rotation outgoing round protection (`P1-3`/`P1-4`) and normal polling.
+                    let beacon_status = beacon.fetch_status(&upstream, chain);
+                    let need_reconcile = last_capacity.as_ref() != Some(&current);
+                    let defer_rotation = need_reconcile
+                        && beacon_status.as_ref().is_some_and(|st| {
+                            beacon.poll_outgoing_before_rotation(
+                                &mut workers,
+                                &submit,
+                                beacon_submit_path,
+                                &dir,
+                                chain,
+                                st,
+                            )
+                        });
+                    if need_reconcile && !defer_rotation {
                         refill.cancel(&mut workers);
                         health.cancel_preparation(&mut workers);
                         let all: Vec<_> = workers.keys().copied().collect();
@@ -2127,14 +2165,16 @@ fn run_autonomous_order_driver(
                     // (`last_capacity == Some(current)`), so a newly rotated batch is never dealt
                     // or sealed under outgoing-epoch keys!
                     if last_capacity.as_ref() == Some(&current) {
-                        beacon.poll(
-                            &mut workers,
-                            &upstream,
-                            &submit,
-                            beacon_submit_path,
-                            &dir,
-                            chain,
-                        );
+                        if let Some(st) = beacon_status.as_ref() {
+                            beacon.poll_with_status(
+                                &mut workers,
+                                &submit,
+                                beacon_submit_path,
+                                &dir,
+                                chain,
+                                st,
+                            );
+                        }
                     }
                     let mut active = std::collections::BTreeSet::new();
                     for ord in orders {

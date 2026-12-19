@@ -2933,6 +2933,18 @@ impl QtnConsensusState {
             }
         };
         let batch_id = batch.manifest.batch_id;
+        // `P1-3` / `P1-5`: Never auto-open a brand-new round (`committed == 0`) under an
+        // outdated-epoch batch after the VetKd committee has rotated.
+        if committed == 0 {
+            if let Some(st) = chain
+                .committee_epochs
+                .get(&qtn_core::committee::ThresholdKeySlot::VetKd)
+            {
+                if batch.manifest.epoch != st.epoch {
+                    return None;
+                }
+            }
+        }
         if matches!(
             cached.as_deref(),
             Some(SystemOp::SubmitEphemeralBeaconSeed {
