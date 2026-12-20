@@ -1,6 +1,6 @@
 # PQ-II browser and back-channel SDK
 
-[Protocol](../../docs/qvsp.md#pq-ii-device-login-and-recovery) · [中文](../../docs/qvsp.zh-CN.md#pq-ii-设备登录与恢复) · [Shared public fixture](../pqii-vectors.json)
+[Protocol](../../docs/qvsp-reference.md#pq-ii-device-login-and-recovery) · [中文](../../docs/qvsp-reference.zh-CN.md#pq-ii-设备登录与恢复) · [Shared public fixture](../pqii-vectors.json)
 
 The SDK uses ES modules. Run these commands from `sdks/ts` with Node 22.12 or newer. Browser tests require OpenSSL on PATH. They use a short-lived test certificate and two loopback HTTPS origins. Certificate exceptions apply only to the test contexts.
 

@@ -594,7 +594,7 @@ vetkd-ibe-ciphertext = {
 
 ### G0 stake accounting
 
-[Activation and accounting](qvsp.md#g0-stake-accounting) are independent of the application schedule. Before H the mempool and block executor reject these three signed `POST /chain/tx` actions. Each costs 1 Gas after activation. Amounts on the wire are positive µQTN. The signing preimage continues the normal passkey prefix with `0x2f || amount_be64`, `0x30 || amount_be64` or `0x31 || from16 || to16 || amount_be64` respectively.
+[Activation and accounting](qvsp-reference.md#stake-accounting) are independent of the application schedule. Before H the mempool and block executor reject these three signed `POST /chain/tx` actions. Each costs 1 Gas after activation. Amounts on the wire are positive µQTN. The signing preimage continues the normal passkey prefix with `0x2f || amount_be64`, `0x30 || amount_be64` or `0x31 || from16 || to16 || amount_be64` respectively.
 
 ```cddl
 g0-action = { "BondL2SignerStake": { 13 => uint } }
@@ -646,7 +646,7 @@ Standalone account JSON exposes `stakeSheet`, `unbondUnlockUnixMs` and the combi
 
 ### G1 transparent governance
 
-[GovernanceV1](qvsp.md#g1-transparent-team-governance) uses the existing `Qvsp` transaction, signed request, projection and detached witness. Its action uses key 17. The command field keys 150–162 live inside that action. For a `Signaling` action whose memo digest is 32 bytes of `04`, the canonical byte prefix is `a1695369676e616c696e67a1015820` and the full action digest is `bd1a9ad83c239606172c8c98d8d3760a7945072b4a7bd47ff47aa4d99296d36d`. The target is `self:<team>/<slug>-config` with the exact config instance and policy. Both are zero for installation. `CreateMemberCollection` instead targets a new permanent roster. The same namespace, derived slugs and consecutive IDs pin the internal roles. A business action also signs its own exact target and input sequence.
+[GovernanceV1](qvsp-reference.md#transparent-team-governance) uses the existing `Qvsp` transaction, signed request, projection and detached witness. Its action uses key 17. The command field keys 150–162 live inside that action. For a `Signaling` action whose memo digest is 32 bytes of `04`, the canonical byte prefix is `a1695369676e616c696e67a1015820` and the full action digest is `bd1a9ad83c239606172c8c98d8d3760a7945072b4a7bd47ff47aa4d99296d36d`. The target is `self:<team>/<slug>-config` with the exact config instance and policy. Both are zero for installation. `CreateMemberCollection` instead targets a new permanent roster. The same namespace, derived slugs and consecutive IDs pin the internal roles. A business action also signs its own exact target and input sequence.
 
 | Command | Gas | Additional input and accounting |
 | --- | ---: | --- |
@@ -673,7 +673,7 @@ Account key 32 stores outstanding proposal escrow and is omitted at zero. Nonzer
 
 ### G2 protocol governance
 
-Use the same signed transaction, detached witness and proof endpoints as G1. Set the system namespace to `{"SystemAuthority":{2:"gov"}}` in diagnostic notation and use `sys:gov` in URLs. The [G2 guide](qvsp.md#g2-protocol-governance) defines voting terms, eligibility and activation. Sealed ballots additionally require G3. Team deposits remain positive. A council hotfix has zero deposit.
+Use the same signed transaction, detached witness and proof endpoints as G1. Set the system namespace to `{"SystemAuthority":{2:"gov"}}` in diagnostic notation and use `sys:gov` in URLs. The [protocol governance reference](qvsp-reference.md#protocol-governance) defines voting terms, eligibility and activation. Sealed ballots additionally require G3. Team deposits remain positive. A council hotfix has zero deposit.
 
 | Command | Gas | Signed fields and checks |
 | --- | ---: | --- |
@@ -691,7 +691,7 @@ The schedule commits height, first instance, sponsor, reviewer and council. Runt
 
 ### G3 sealed voting
 
-[Sealed voting](qvsp.md#g3-sealed-voting) uses the existing `GovernanceV1` action. The optional schedule and capacity ledger occupy QVSP keys 12 and 13, embedded in GLOBAL key 40 and snapshot key 50. The schedule fixes activation height and three sorted mirror accounts. Capacity fields are outstanding slots, reserved bytes, UTC half-day number, saturated block count and two 64-bit service history words. Key 5 holds the newest intervals. Omit key 6 if the older word is zero. Reveal duration plus delay plus the seven-day execution window must fit within the 64-day history. A missing historical bit after expiry cannot prove capacity failure. The least significant bit represents the most recently completed interval. Inactive chains omit both fields.
+[Sealed voting](qvsp-reference.md#sealed-voting) uses the existing `GovernanceV1` action. The optional schedule and capacity ledger occupy QVSP keys 12 and 13, embedded in GLOBAL key 40 and snapshot key 50. The schedule fixes activation height and three sorted mirror accounts. Capacity fields are outstanding slots, reserved bytes, UTC half-day number, saturated block count and two 64-bit service history words. Key 5 holds the newest intervals. Omit key 6 if the older word is zero. Reveal duration plus delay plus the seven-day execution window must fit within the 64-day history. A missing historical bit after expiry cannot prove capacity failure. The least significant bit represents the most recently completed interval. Inactive chains omit both fields.
 
 | Command | Gas | Signed payload and effect |
 | --- | ---: | --- |
@@ -718,6 +718,8 @@ Use the existing proof endpoints. The config, proposal and ballot require the ma
 
 ### QVSP
 
+[Application guide](qvsp.md) · [Protocol reference](qvsp-reference.md) · [Rust example](../sdks/rust/examples/release_digest.rs)
+
 For example, `GET /chain/app/batch/record/sys:gov/config/616374697665/proof,record/sys:gov/proposals/0000000000000001/proof` returns one ordinary `AppProof`. The validator prefix is `/rpc/app/`. Concatenate query keys in request order, retaining only the first occurrence of each key. Duplicate queries fail with HTTP 400. Use `AppProof::verify_batch` to verify the anchor once and authenticate every query against local trust. `AppProof::split_batch` reconstructs ordinary bundles without verifying them. Retry HTTP 503 as a group. The Rust SDK limits this to three attempts.
 
 Static `access_set` declarations are supplemented by resolved keys before settlement. The combined read and write limits are respectively 192 and 32 distinct keys and 4 MiB and 1 MiB of encoded data including 32 bytes per key. Full APPC admission includes the widest reachable vault balance split and counters even though pricing excludes bond fields.
@@ -728,15 +730,15 @@ The reference fields are owner, slug, instance and policy sequence. Use zero for
 
 The `Standard` canonical transaction retains the complete `qvsp-request`. After the existing passkey prefix (chain, sender, credential and nonce), hash byte `0x2b`, the big-endian u64 byte length of the canonical request and its bytes with the existing SHA3-256 digest. The primary signature covers this transaction ID. Additional ML-DSA-65 signatures sign the same 32 bytes with contexts `QTN-QVSP-ACCOUNT-V1` and `QTN-QVSP-RAW-V1` respectively. The signature arrays must match their declared subjects in order. `TxWitnessEntry` field 4 stores this bundle as a canonical CBOR byte string, limited to 80 KiB. Missing, extra or malformed material fails validation. Only finalized, authenticated replay may omit signatures.
 
-The blueprint manifest binds 1–8 drafts and 0–16 initial records, each addressed by a zero-based collection index. A draft specifies slug, mutation mode, payer mode, initial free vault, maximum tagged row size and policy. Policy fields are write, optional revoke/delete, optional veto and optional vetKD read guard. For `DepRecordActive`, keys 26 and 27 carry instance and policy. See [reference resolution](qvsp.md#collections-and-references). `ReplaceSponsor` signs the old sponsor, incoming sponsor and total Gas. Field 13 is the expected formal sequence and field 14 the revocation reason.
+The blueprint manifest binds 1–8 drafts and 0–16 initial records, each addressed by a zero-based collection index. A draft specifies slug, mutation mode, payer mode, initial free vault, maximum tagged row size and policy. Policy fields are write, optional revoke/delete, optional veto and optional vetKD read guard. For `DepRecordActive`, keys 26 and 27 carry instance and policy. See [reference resolution](qvsp-reference.md#collections-and-blueprints). `ReplaceSponsor` signs the old sponsor, incoming sponsor and total Gas. Field 13 is the expected formal sequence and field 14 the revocation reason.
 
-**Guarded extraction.** With Q2 enabled, policy key 4 maps to `AppCollectionSpec` key 12. `AppStateGuarded` keys 6–9 pin the account namespace, canonical slug, positive instance ID and positive policy sequence. The scope is `chain:<chain_id>|app:self:<AccountId>:<slug>:<instance>:<policy>`. A read guard must pin exact versions. Prefix nodes compare whole first components using delimiter 19 and, for record keys, delimiter 20. Each delimiter is an ASCII byte from `._:/@+-`. See [guard semantics](qvsp.md#evaluate-the-read-guard).
+**Guarded extraction.** With guarded extraction enabled, policy key 4 maps to `AppCollectionSpec` key 12. `AppStateGuarded` keys 6–9 pin the account namespace, canonical slug, positive instance ID and positive policy sequence. The scope is `chain:<chain_id>|app:self:<AccountId>:<slug>:<instance>:<policy>`. A read guard must pin exact versions. Prefix nodes compare whole first components using delimiter 19 and, for record keys, delimiter 20. Each delimiter is an ASCII byte from `._:/@+-`. See [guard semantics](qvsp-reference.md#evaluate-the-read-guard).
 
 Use a signed Simplex `qvsp-app-order` with the original identity master and an inline `PqTransportPublicKey`. Both `DeriveVetKdByKey` and the explicitly enabled K0 `DeriveVetKdIdentityKey` use optional key 147 for distinct formal state keys in slot order. Omit empty lists. Non-application scopes reject nonempty lists. The K0 application input carries no dACME witnesses. The standalone JWS handler returns HTTP 409 for application orders.
 
 The named input remains `Standard`, with discriminator `0x2a` and the existing ordered tuple. The specialized K0 input retains `0x23` and hashes the actual chain in the application tag. Both append the length-prefixed CBOR array only for nonempty dependencies. The original master ID enters `OrderContext.key_id`. The queue carries `app_guard_deps` at domain key 13. The stable queue representation keeps execution at 13 and uses 14 for the keys. Neither witness pruning nor conversion to the local execution form removes these commitments. Old scopes with no dependencies retain their signing bytes.
 
-**Organization orders.** The [Q3 test registry](qvsp.md#organization-claims-and-issuance) reserves `sys:ra/accreditations` (instance 1) and `sys:ra/audit-access` (instance 2), both policy 1. Only the audit table is a system vetKD target. The grant body carries sorted ISO2 codes, audit framework, CPS SHA-256 and audit seal SHA-256. The three indexed attributes are operator, mask and global flag. The claim body carries organization, country, state, locality, registration, category, registration country/state/locality and LEI. All use canonical CBOR.
+**Organization orders.** The [organization test registry](qvsp-reference.md#organization-claims-and-issuance) reserves `sys:ra/accreditations` (instance 1) and `sys:ra/audit-access` (instance 2), both policy 1. Only the audit table is a system vetKD target. The grant body carries sorted ISO2 codes, audit framework, CPS SHA-256 and audit seal SHA-256. The three indexed attributes are operator, mask and global flag. The claim body carries organization, country, state, locality, registration, category, registration country/state/locality and LEI. All use canonical CBOR.
 
 `CreateAppCollection` key 16 accepts the RA slug and exact accreditation reference. APPC key 21 stores SHA3-256 over `QTN-ORG-CLAIMS-TEMPLATE-V1|` followed by canonical CBOR of the version, operator, template, slug `org-claims`, mutation mode, bond mode, policy and claim schema in one array. The genesis digest hashes `QTN-ORG-TEST-GENESIS-V1|` and the tagged rows in state-key order, each with its eight-byte big-endian length. The schema IDs are SHA3-256 of `QTN-OVEV-SCHEMA-RA-ACCRED-V1`, `QTN-OVEV-SCHEMA-AUDIT-ACCESS-V1` and `QTN-OVEV-SCHEMA-ORG-CLAIM-V1` respectively.
 
@@ -744,19 +746,20 @@ The named input remains `Standard`, with discriminator `0x2a` and the existing o
 
 `AuthorizedOrderSpec` key 23 holds `org-order` in this order — RA slug, operator, claim key, tier, expiry milliseconds, verified DN, instance, policy, template ID, accreditation reference, sequence and claim digest. Holders require the accreditation and claim formal records plus the claim descriptor under the order’s certified root. There is no CSR-supplied organization fallback. The direct ACME simulator returns 409 `simplexOrderRequired` for an organization profile or `orgClaim`. Use signed Simplex `POST /chain/tx`.
 
-Proofs accept `self:<AccountId>` and a canonical slug. The fixed test collections support `sys:ra` and `sys:ii-portal/releases`. Record keys use lowercase hexadecimal (1–128 decoded bytes). Validators also accept `/rpc/app/…`. Request `?format=cbor` or `Accept: application/cbor` for the compact envelope.
+Proofs accept `self:<AccountId>` and a canonical slug. System queries support the designated `sys:ra` and `sys:gov` tables and `sys:ii-portal/releases`. Record keys use lowercase hexadecimal (1–128 decoded bytes). Validators also accept `/rpc/app/…`. Request `?format=cbor` or `Accept: application/cbor` for the compact envelope.
 
 ```cddl
-qvsp-proof = { 1 => qvsp-anchor, 2 => [bstr] / [bstr, bstr, bstr] }
+; Single collection, single record or batch. Match paths to the exact ordered query keys.
+qvsp-proof = { 1 => qvsp-anchor, 2 => [1*51 bstr] }
 qvsp-anchor = { "Simplex": { 1 => any, 2 => any } } ; SimplexHeader, SimplexProofAuthCbor
             / { "Standalone": { 3 => bstr, 4 => bstr, 5 => bstr } } ; block JSON, consensus key CBOR, signature CBOR
 ```
 
-JSON carries `anchorCborHex` and the ordered array `proofsCborHex`. Field 2 contains canonical proof bytes, using `V8StateProof` on standalone and `QtnVerifiableStateProof` on Simplex. The collection endpoint returns a single path. Record responses always contain three paths under one root. A proven absence returns HTTP 200. Invalid queries return 400. Retry a standalone 409 or validator 503 when a stable authenticated view is unavailable. Verify the pinned header, query, version and application body before use. A proof establishes no freshness beyond the verified height.
+JSON carries `anchorCborHex` and the ordered array `proofsCborHex`. Field 2 contains canonical proof bytes, using `V8StateProof` on standalone and `QtnVerifiableStateProof` on Simplex. The collection endpoint returns a single path. A single record response always contains three paths under one root. For batches, require exactly the distinct paths in first-use order. A batch of 17 records from one collection needs 35 paths. The maximum of 51 occurs when all 17 records belong to different collections. A proven absence returns HTTP 200. Invalid queries return 400. Retry a standalone 409 or validator 503 when a stable authenticated view is unavailable. Verify the pinned header, query, version and application body before use. A proof establishes no freshness beyond the verified height.
 
 #### PQ-II authentication and recovery
 
-The [Q4 profile](qvsp.md#pq-ii-device-login-and-recovery) adds no gateway login endpoint. Use signed `POST /chain/tx` for account operations. In standalone account JSON, `rpIdSha256Hex` accompanies each credential. `guardianPolicyRef`, `pendingRecovery` and `recoveryFrozenUntilUnixMs` describe recovery. Verify the account proof before acting on these fields.
+The [PQ-II profile](qvsp-reference.md#pq-ii-device-login-and-recovery) adds no gateway login endpoint. Use signed `POST /chain/tx` for account operations. In standalone account JSON, `rpIdSha256Hex` accompanies each credential. `guardianPolicyRef`, `pendingRecovery` and `recoveryFrozenUntilUnixMs` describe recovery. Verify the account proof before acting on these fields.
 
 `PasskeyCredentialRepr` key 2 is a signed i32 (`-7`, `-49` or private `-65570`). The transaction domain uses enum names as shown below. Key 4 is the RP ID SHA-256, required for hybrid and optional for ES256. The 2,017-byte hybrid public key is compressed P-256, ML-DSA-65 and the same RP digest. Legacy unbound credentials omit key 4. The optional digest follows the existing fields in the add and registration signing preimages. Account commitments conditionally add `QTN-RP-V1|` per RP binding and `QTN-ACCOUNT-RECOVERY-V1|` for the recovery extension. See [preimages](../crates/qtn-core/src/chain_kernel.rs).
 

@@ -6,7 +6,9 @@ Protocol 21 clients should follow the [current wire contract](../docs/api-refere
 
 ## Rust
 
-[QVSP Rust client](rust/README.md) builds application requests, submits signed transactions to a local gateway, verifies pinned proofs and validates the dMsg two-table example, and implements PQ-II vaults, delegations and the optional mobile bridge.
+Start with [Build an application on QTN](../docs/qvsp.md) or [中文开发指南](../docs/qvsp.zh-CN.md). The [release digest example](rust/examples/release_digest.rs) runs a local publisher and verifies a download.
+
+The [QVSP Rust client](rust/README.md) builds requests, submits signed transactions to a local gateway and verifies proofs against local trust settings. It also includes dMsg registration, PQ-II vaults, delegations and an optional mobile bridge.
 
 ## PQ-II clients
 

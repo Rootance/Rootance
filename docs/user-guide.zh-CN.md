@@ -105,7 +105,7 @@ ALICE_ID=$(python3 -c 'import json; print(json.load(open("alice.json"))["account
 
 ### G0 测试链上的分源质押
 
-先向运营方确认 [G0 已激活](qvsp.zh-CN.md#g0-分源质押)。每项新交易收 1 Gas，金额单位为 QTN，支持小数。`bond` 与 `unbond` 操作 L1，签名者另用 L2 专用命令。转委托保留原入账日期，同一份额 14 天内不能再转。
+先向运营方确认[分源质押已激活](qvsp-reference.zh-CN.md#分源质押)。每项新交易收 1 Gas，金额单位为 QTN，支持小数。`bond` 与 `unbond` 操作 L1，签名者另用 L2 专用命令。转委托保留原入账日期，同一份额 14 天内不能再转。
 
 ```bash
 qtn-cli tx bond-l2 --key key.json --amount 100
@@ -131,7 +131,7 @@ qtn-validator "${validator_flags[@]}" --g0-cutover approved.cbor
 
 ### G1 团队投票
 
-在已开启 [G1 的隔离链](qvsp.zh-CN.md#g1-团队透明投票)上使用有余额的账户。以下 Bash 示例使用团队密钥 `team.json`，将账户 ID、链 ID 和网关地址分别设为 `TEAM`、`CHAIN` 和 `URL`。样例配置给号主一票，只允许记录表决结论。规则、动作和证明文件采用规范 CBOR。CLI 使用主签名密钥。分离签名的操作见 G2 小节。提案或否决需要读取成员记录时，传入 `--projection projection.cbor --read-collections references.cbor`。第二个文件是规范 CBOR 数组，按投影依赖槽顺序为每个正式记录键提供一项精确集合引用。同表多槽也须逐项填写。`gov inspect` 的 `grantVeto` 显示存续授权原有的否决守卫。取消时使用最新配置证明。
+在已开启[团队投票的隔离链](qvsp-reference.zh-CN.md#团队透明投票)上使用有余额的账户。以下 Bash 示例使用团队密钥 `team.json`，将账户 ID、链 ID 和网关地址分别设为 `TEAM`、`CHAIN` 和 `URL`。样例配置给号主一票，只允许记录表决结论。规则、动作和证明文件采用规范 CBOR。CLI 使用主签名密钥。分离签名的操作见 G2 小节。提案或否决需要读取成员记录时，传入 `--projection projection.cbor --read-collections references.cbor`。第二个文件是规范 CBOR 数组，按投影依赖槽顺序为每个正式记录键提供一项精确集合引用。同表多槽也须逐项填写。`gov inspect` 的 `grantVeto` 显示存续授权原有的否决守卫。取消时使用最新配置证明。
 
 ```bash
 qtn-cli gov sample-config --ns "self:$TEAM" --out rules.cbor
@@ -169,7 +169,7 @@ qtn-cli gov vote "${gov_flags[@]}" --key team.json --expect-action "$ACTION" --c
 
 ### G2 协议操作
 
-在已启用的 [G2 链](qvsp.zh-CN.md#g2-协议治理)上使用 `--ns sys:gov --instance core`。从 `/chain/app/record/sys:gov/config/616374697665/proof` 和 `/chain/app/record/sys:gov/proposals/<id_be64_hex>/proof` 获取正式配置及提案证明，按上文 G1 流程核验并检查内容，每次决策都指定审阅过的动作摘要。用 `gov propose --action` 提交规范编码的 `GovernanceAction::System` 并设置对应的 `--deposit`。L1 采用 `gov vote --role validator`，L2 单独使用 `gov vote --role l2 --choice yes` 或 `no`。审查人使用 `gov review --decision endorse` 或 `veto`。执行后用 `gov complete-roster --roster map.cbor` 交割名录，团队实例用 `gov complete-rotation --credentials keys.cbor` 交割新凭证。
+在[协议治理网络](qvsp-reference.zh-CN.md#协议治理)上使用 `--ns sys:gov --instance core`。从 `/chain/app/record/sys:gov/config/616374697665/proof` 和 `/chain/app/record/sys:gov/proposals/<id_be64_hex>/proof` 获取正式配置及提案证明，按上文 G1 流程核验并检查内容，每次决策都指定审阅过的动作摘要。用 `gov propose --action` 提交规范编码的 `GovernanceAction::System` 并设置对应的 `--deposit`。L1 采用 `gov vote --role validator`，L2 单独使用 `gov vote --role l2 --choice yes` 或 `no`。审查人使用 `gov review --decision endorse` 或 `veto`。执行后用 `gov complete-roster --roster map.cbor` 交割名录，团队实例用 `gov complete-rotation --credentials keys.cbor` 交割新凭证。
 
 专用命令 `gov propose-upgrade --spec upgrade.cbor --deposit 2000` 接受规范编码的升级计划。安全委热修复使用 `--hotfix --deposit 0`。换届可用 `gov propose-committee --slot ica --members roster.json --threshold 9 --source-epoch 4 --deposit 1000`。名单文件采用由 `[节点号, "账户ID"]` 组成的 JSON 数组，或规范 CBOR 映射。授权默认十四天，可用 `--ttl-ms` 缩短。两条命令仍需与 `gov propose` 相同的链、配置证明、信任锚、高度、密钥和费用参数。交割命令也可使用 `complete-dacme-roster --roster` 和 `complete-cred-rotation --creds`。依赖地标的证明可通过 `--landmark record.cbor` 指定单条记录，并独立固定验证者集或 WOTS 根。
 
@@ -185,7 +185,7 @@ qtn-cli gov verify-binary --chain-id "$CHAIN" --trusted-pk validators.json \
 
 ### G3 密封投票
 
-在隔离的 [G3 网络](qvsp.zh-CN.md#g3-密封投票)中使用前述固定信任锚的证明参数，每一步都要一起刷新证明。`CONFIG` 和 `PROPOSAL` 分别指向配置和提案的 CBOR 证明文件。`ID` 和 `ACTION` 是审阅过的提案号与动作摘要。`PIN` 是本地验证者集，`MIN` 是独立选定的最低高度，`MPK` 是该提案所用主钥经核验的公钥文件。
+在隔离的[密封投票网络](qvsp-reference.zh-CN.md#密封投票)中使用前述固定信任锚的证明参数，每一步都要一起刷新证明。`CONFIG` 和 `PROPOSAL` 分别指向配置和提案的 CBOR 证明文件。`ID` 和 `ACTION` 是审阅过的提案号与动作摘要。`PIN` 是本地验证者集，`MIN` 是独立选定的最低高度，`MPK` 是该提案所用主钥经核验的公钥文件。
 
 1. 团队先用 `gov sample-config --sealed` 生成规则再安装，二类和三类提案使用已有协议实例。提案命令增加 `--sealed --master-key-id "$K" --unlock-utc "$END" --slots 64 --reveal-ms 86400000`。扣费上限须覆盖存储、交易费、提案押金及另行预留的 50 Gas。通过 `gov inspect` 核对主钥、精确截止秒、镜像和归档状态键。
 2. 按 [QVSP 投影格式](api-reference.md#g3-sealed-voting)构造 `mirrors.cbor`，只包含按账户严格递增排列的两项联签声明。在本机准备选票，保护好终端和命令历史。CLI 生成随机盐，保存加密信封和已签交易，此时不广播。
@@ -634,15 +634,15 @@ sleep 3
 
 ## 使用注册主钥提取 PQ-vetKD 密钥
 
-申请 [QVSP 条件派生](qvsp.zh-CN.md#条件密钥派生) 时，先用 `vetkd verify-key --app-use encrypt` 核验目录和活跃主钥，将 `--out` 与 `--record-out` 保存到不同文件。加密时指定 `--chain-id --mpk --master-record --envelope --scope-app` 及各自参数。提取时以 `--app-use extract` 和原主钥标识重新核验，再用 `vetkd request-key --app-envelope <file> --app-read-deps <hex,...>` 提交，按守卫的槽位顺序填写正式状态键。无依赖时省略列表。
+申请[QVSP 条件派生](qvsp-reference.zh-CN.md#条件密钥派生)时，先用 `vetkd verify-key --app-use encrypt` 核验目录和活跃主钥，将 `--out` 与 `--record-out` 保存到不同文件。加密时指定 `--chain-id --mpk --master-record --envelope --scope-app` 及各自参数。提取时以 `--app-use extract` 和原主钥标识重新核验，再用 `vetkd request-key --app-envelope <file> --app-read-deps <hex,...>` 提交，按守卫的槽位顺序填写正式状态键。无依赖时省略列表。
 
 ### 测试链上的 PQ-II
 
-运行 `qtn-cli pq-ii vectors`，和[浏览器](../sdks/ts/README.md)、[Swift](../sdks/swift/README.md)、[Rust](../sdks/rust/README.md) SDK 比对公开向量。不要向命令传入私密种子。接入前先固定门户配置并验证正式发布。预留押金以及每份根载荷或独立站点的提取费用。另行备份链下密文。提前配置 [PQ-II](qvsp.zh-CN.md#pq-ii-设备登录与恢复) 守护方式和站点换绑策略。发现意外的换钥申请时，核对终局申请 ID 并在 48 小时内否决。
+运行 `qtn-cli pq-ii vectors`，和[浏览器](../sdks/ts/README.md)、[Swift](../sdks/swift/README.md)、[Rust](../sdks/rust/README.md) SDK 比对公开向量。不要向命令传入私密种子。接入前先固定门户配置并验证正式发布。预留押金以及每份根载荷或独立站点的提取费用。另行备份链下密文。提前配置[PQ-II](qvsp-reference.zh-CN.md#pq-ii-设备登录与恢复)守护方式和站点换绑策略。发现意外的换钥申请时，核对终局申请 ID 并在 48 小时内否决。
 
 ### 测试组织证书
 
-在已显式启用的隔离链上，RA 用 `qtn-cli ov-ev create-claims` 建表，再以 `claim-prepare` 准备待联署文件。企业用 `claim-inspect` 核对声明和交易 ID，通过 `claim-cosign` 联署。提交并终局后，以同一头的组织和准入证明运行 `claim-verify`。最后用 `request-cert` 提交 CSR 对应的签名订单。详见[命令示例](../crates/qtn-cli/README.md#organization-test-orders)和[授权要求](qvsp.zh-CN.md#组织认证与证书签发)。
+在已显式启用的隔离链上，RA 用 `qtn-cli ov-ev create-claims` 建表，再以 `claim-prepare` 准备待联署文件。企业用 `claim-inspect` 核对声明和交易 ID，通过 `claim-cosign` 联署。提交并终局后，以同一头的组织和准入证明运行 `claim-verify`。最后用 `request-cert` 提交 CSR 对应的签名订单。详见[命令示例](../crates/qtn-cli/README.md#organization-test-orders)和[授权要求](qvsp-reference.zh-CN.md#组织认证与证书签发)。
 
 用 `threshold status --delivery-out delivery.json` 保存已核验的交付证明。换届后，`vetkd recover-key --delivery delivery.json` 按回执里的执行届次恢复。两步都要提供 `--validator-keys`、`--chain-id` 和 `--call-id`，并安装同版本的本地 `qtn-validator`。精确秒 UTC 加密也应传入 `--master-record`，以便在写盘前检查有效范围。
 

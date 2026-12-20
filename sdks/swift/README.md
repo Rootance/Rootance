@@ -4,4 +4,4 @@ This Apple-platform package uses CryptoKit to derive the Level 1 and Level 2 inp
 
 Run `swift test --package-path sdks/swift -j 1` from the repository root. The test compares all four outputs against [the shared fixture](../pqii-vectors.json). The [Rust mobile feature](../rust/README.md#mobile-bridge) provides UniFFI exports for checking both ML-DSA-65 public keys. No app entitlements, hardware attestation or biometric prompts are needed for this vector test.
 
-See [PQ-II](../../docs/qvsp.md#pq-ii-device-login-and-recovery) and [中文技术文档](../../docs/qvsp.zh-CN.md#pq-ii-设备登录与恢复) for recovery and deployment assumptions.
+See [PQ-II](../../docs/qvsp-reference.md#pq-ii-device-login-and-recovery) and [中文技术文档](../../docs/qvsp-reference.zh-CN.md#pq-ii-设备登录与恢复) for recovery and deployment assumptions.

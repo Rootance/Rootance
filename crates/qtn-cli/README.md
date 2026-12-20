@@ -11,7 +11,7 @@ Built strictly on top of `qtn-core`'s public Rust APIs with **zero `commonware-*
 - **Signed `COSE_Sign1` Transactions (`tx <subcmd> [--cbor]`)**:
   - `Gas` & E-RoT pricing: `burn-gas` (100% permanent `QTN` burn, works even at `0 Gas`), `transfer-gas` (1-hop `minted_gas → received_gas`), `set-reserve-rate` (validator Passkey vote on next 24h epoch `r_reserve` floor).
   - Transfers & staking: `transfer`, `bond`, `unbond` (`14d` L1 / `28d` L2 signer cooldown), `claim` (unbonded stake), `claim-rewards` (validator / L2 signer staking rewards), `delegate`, `undelegate`.
-  - After [G0 activation](../../docs/qvsp.md#g0-stake-accounting), `bond` and `unbond` select L1. Use `bond-l2` and `unbond-l2` for signer principal, or `redelegate --validator <from> --to-validator <to> --amount <QTN>` to move a delegation.
+  - After [stake accounting activation](../../docs/qvsp-reference.md#stake-accounting), `bond` and `unbond` select L1. Use `bond-l2` and `unbond-l2` for signer principal, or `redelegate --validator <from> --to-validator <to> --amount <QTN>` to move a delegation.
   - Passkey lifecycle & onboarding: `add-key` (with optional `--enable-pq-lock`), `revoke-key`, `set-guardian`, `register-account` (automatically attaches mandatory `COSE_Sign1` PoP).
 - **IETF PLANTS MTC, PQ Randomness Beacon, PQ TSA & Offline Module-MP12 `PQ-vetKD`**:
   - `mtc` (`tree-head`, `ca`, `cosigners`, `checkpoint`, `landmarks` across `--track track-a|track-b`).
@@ -29,7 +29,7 @@ For a verified parent at height 1000, run `qtn-cli stake-audit --snapshot ledger
 
 ## Organization test orders
 
-These commands use an isolated Simplex chain with an explicit [Q3 genesis registry](../../docs/qvsp.md#organization-claims-and-issuance). The example uses the registered slug `test-ra`, an empty new collection and one OV claim. Set `CHAIN` and `URL` to the intended chain and gateway. Read `INSTANCE` from the finalized descriptor after creation. Use the expected subscriber credential ID in place of `pq`. `DN` is canonical `VerifiedOrgSubjectDn` CBOR, `DOSSIER` is the SHA3-256 digest of the encrypted dossier envelope in hex, and `EXPIRES_MS` is an absolute expiry within 397 days.
+These commands use an isolated Simplex chain with an explicit [organization registry at genesis](../../docs/qvsp-reference.md#organization-claims-and-issuance). The example uses the registered slug `test-ra`, an empty new collection and one OV claim. Set `CHAIN` and `URL` to the intended chain and gateway. Read `INSTANCE` from the finalized descriptor after creation. Use the expected subscriber credential ID in place of `pq`. `DN` is canonical `VerifiedOrgSubjectDn` CBOR, `DOSSIER` is the SHA3-256 digest of the encrypted dossier envelope in hex, and `EXPIRES_MS` is an absolute expiry within 397 days.
 
 ```bash
 qtn-cli ov-ev create-claims --url "$URL" --chain-id "$CHAIN" --key ra.json --ra-slug test-ra --vault-gas 100 --max-gas 150
@@ -55,7 +55,7 @@ Use `threshold status` to check the resulting call. The RA or subscriber can rev
 
 ## Guarded application orders
 
-For [QVSP](../../docs/qvsp.md#guarded-key-extraction), select the original master from a pinned directory proof. Supply a trusted validator set and a minimum height. The two local files must come from the same verification. Keep the private transport key off the gateway.
+For [QVSP](../../docs/qvsp-reference.md#guarded-key-extraction), select the original master from a pinned directory proof. Supply a trusted validator set and a minimum height. The two local files must come from the same verification. Keep the private transport key off the gateway.
 
 ```bash
 qtn-cli vetkd verify-key --app-use encrypt --key-id "$K" --chain-id "$CHAIN" --min-height "$HEIGHT" --trusted-pk validators.json --out mpk.cbor --record-out master.cbor

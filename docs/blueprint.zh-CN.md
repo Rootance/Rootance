@@ -106,7 +106,7 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
   - `burned_uqtn = gas_mint_burned_uqtn + insurance_overflow_burned_uqtn`；
   - `QTN` 守恒：`Supply(h) = Supply(h - 1) + R_base(h) + burn_recycled_uqtn(h) - burned_uqtn(h)`（另加 50% 罚没销毁）；
   - `Gas` 守恒：`TotalGas(h) = Σ (a.minted_gas + a.received_gas + a.locked_storage_gas + a.locked_governance_gas)`。[QVSP](qvsp.zh-CN.md) 默认关闭。`LiquidGas` 等于全网 Gas 总量减去存储和治理锁定量。逐块对账时，加上铸造量与失败订单退费 `gas_refunded`，减去执行消耗，并计入同块系统操作。锁定和解锁只在可用余额与押金间划转。 应用条件派生沿用 50 Gas 预付订单。未完成时按尝试次数及入队底费结算，退款归实际付款人。组织证书订单在 7 天或 45 天档预付 80 Gas，90 天档预付 120 Gas。按声明截止秒缩短有效期不改变收费档位。
-  - [PQ-II](qvsp.zh-CN.md#pq-ii-设备登录与恢复) 配置守护、暂存、否决和执行依次计收 1、2、0 和 1 Gas。门户出资人锁定已有 Gas，用户承担各自的记录押金。开户无自动赠送。
+  - [PQ-II](qvsp-reference.zh-CN.md#pq-ii-设备登录与恢复)配置守护、暂存、否决和执行依次计收 1、2、0 和 1 Gas。门户出资人锁定已有 Gas，用户承担各自的记录押金。开户无自动赠送。
 
 - **五池 Proof-of-Service 分配（`35 / 40 / 15 / 7 / 3`）**（分配基数 = `R_base(h) + burn_recycled_uqtn(h)`）：
   - **35% — L1 PoS 验证与多视角 dACME 节点池**（出块终局 + 全球多 ASN HTTP-01/DNS-01/CAA 校验）；
@@ -119,10 +119,10 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
   - Simplex 区块高度连续递增。发行按经过的 2 秒 BFT 墙钟槽位计算，同槽后续区块不再发行。
   - G0 前，35% 份额计入 `VALIDATOR_POOL`，按每个质押者的 `locked_bond + delegated` 比例分配；40% 份额计入 `SIGNER_POOL`，按 `is_l2_signer` 账户的自质押比例分配。取整余数结转到下一块，始终满足 `池余额 == Σ 待领取 + 结转`；质押者通过 **`ClaimStakingRewards`**（`qtn-cli tx claim-rewards`）提取。
   - 旧账本逐块分配。L2 签名者已可通过链上 `RegisterL2Signer`（最低保证金 `MIN_L2_SIGNER_BOND_UQTN = 100 QTN`、28 天解押冷却）完成注册，硬件 HSM 远程证明与三池自动化支出逻辑属于主网待办；dACME 证明者不单独获得奖励。
-  - [G0](qvsp.zh-CN.md#g0-分源质押) 保持两池比例，分别按 L1 自绑加转出委托、签名者 L2 自绑计权。独立 Q64.64 指数保留小数。池余额等于未领旧奖励、指数应计储备与结转之和。按来源分别冷却，L1 和委托 14 天，L2 为 28 天，以 BFT 毫秒为准。 系统开户、自绑和罚没与签名交易共用父块分红权重，新本金预热从实际执行块的 UTC 日开始。
-  - [G1](qvsp.zh-CN.md#g1-团队透明投票) 将提案押金与存储押金分开记录。达到否决门槛的押金只计入一次区块和窗口消耗。执行人支付签名交易费及其授权的新存储锁定额。
-  - [G2](qvsp.zh-CN.md#g2-协议治理) 为新集合固定每 Gas 对应的 32 至 1,024 字节。调价保留已有押金和旧集合单价。国库及保险池拨款须绑定报告摘要并通过常规参数表决。
-  - [G3](qvsp.zh-CN.md#g3-密封投票) 的常规提案押金和 50 Gas 提取预留款独立于存储押金。具名提取成功入队才消费预留款。第三方揭晓费用为零，计入后台额度。
+  - [分源质押](qvsp-reference.zh-CN.md#分源质押)保持两池比例，分别按 L1 自绑加转出委托、签名者 L2 自绑计权。独立 Q64.64 指数保留小数。池余额等于未领旧奖励、指数应计储备与结转之和。按来源分别冷却，L1 和委托 14 天，L2 为 28 天，以 BFT 毫秒为准。 系统开户、自绑和罚没与签名交易共用父块分红权重，新本金预热从实际执行块的 UTC 日开始。
+  - [团队投票](qvsp-reference.zh-CN.md#团队透明投票)将提案押金与存储押金分开记录。达到否决门槛的押金只计入一次区块和窗口消耗。执行人支付签名交易费及其授权的新存储锁定额。
+  - [协议治理](qvsp-reference.zh-CN.md#协议治理)为新集合固定每 Gas 对应的 32 至 1,024 字节。调价保留已有押金和旧集合单价。国库及保险池拨款须绑定报告摘要并通过常规参数表决。
+  - [密封投票](qvsp-reference.zh-CN.md#密封投票)的常规提案押金和 50 Gas 提取预留款独立于存储押金。具名提取成功入队才消费预留款。第三方揭晓费用为零，计入后台额度。
 
 - **风险对称分层质押（拒绝 veToken 贿选）**：
   - 自质押（`locked_bond_uqtn`）与委托质押（`delegated_uqtn`）仅用于共识安全、五池奖励分配与罚没担保，**不赠送免费 `Gas`**。

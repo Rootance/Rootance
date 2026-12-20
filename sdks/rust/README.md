@@ -1,8 +1,18 @@
 # QVSP Rust client
 
-[QVSP](../../docs/qvsp.md) · [中文技术文档](../../docs/qvsp.zh-CN.md) · [Wire format](../../docs/api-reference.md#qvsp)
+[Build an application](../../docs/qvsp.md) · [中文开发指南](../../docs/qvsp.zh-CN.md) · [Wire format](../../docs/api-reference.md#qvsp)
 
-This workspace crate builds signed-request inputs and checks application bodies for the isolated dMsg two-table exercise. `LocalClient` uses loopback HTTP. For remote deployments use an authenticated transport and the same `AppQuery`, `AppProof` and pinned `SimplexVerifierTrust` types from `qtn-core`. Keep keys and user authorization outside the transport.
+Use this crate to build requests and verify application records. `LocalClient` uses loopback HTTP. For remote deployments use an authenticated transport and the same `AppQuery`, `AppProof` and pinned `SimplexVerifierTrust` types from `qtn-core`. Keep keys and user authorization outside the transport.
+
+## Publish a release digest
+
+Run the [example](examples/release_digest.rs) from the QTN workspace root. It creates a disposable local publisher, writes two versions of a digest and verifies the download. It also checks that a stale write fails and an old file no longer matches the latest verified record.
+
+```sh
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p qtn-qvsp-client --example release_digest
+```
+
+## Register handles and devices with dMsg
 
 1. Install `dmsg::blueprint(app, handle_gas, device_gas, max_debit_gas)` from a PQ-locked application account. Obtain and pin the two collection references from finalized collection proofs.
 2. Build a `Handle` or `Device` input. For registration, run `dmsg::check_for_cosign` against the expected reference and perform application-specific eligibility checks before signing. A device registration must declare its `raw_claim()`.
@@ -23,11 +33,11 @@ It provisions test accounts on a local development gateway and checks signed wri
 
 ## Guarded encryption and extraction
 
-On a Q2-enabled Simplex network, configure pinned trust and a minimum finalized height. `LocalClient::seal_app` verifies a candidate identity key against the same-root directory and seals a typed envelope. Keep its canonical CBOR. `LocalClient::app_order` verifies the envelope’s original master for extraction and builds a payload with an inline transport public key and up to four formal APPR keys in guard order. Sign it for the same chain, then use `submit`. Keep the transport secret for local recovery after finality. See [guarded extraction](../../docs/qvsp.md#guarded-key-extraction).
+On a Simplex network with guarded extraction enabled, configure pinned trust and a minimum finalized height. `LocalClient::seal_app` verifies a candidate identity key against the same-root directory and seals a typed envelope. Keep its canonical CBOR. `LocalClient::app_order` verifies the envelope’s original master for extraction and builds a payload with an inline transport public key and up to four formal APPR keys in guard order. Sign it for the same chain, then use `submit`. Keep the transport secret for local recovery after finality. See [guarded extraction](../../docs/qvsp-reference.md#guarded-key-extraction).
 
 ## Organization test orders
 
-Supply a pinned `SimplexVerifierTrust`, a minimum acceptable height, the expected subscriber and an exact `OrgClaimInputRef`. `LocalClient::organization_order` fetches the RA and claim record proofs and checks one certified head. The pair uses a single archive request. `read_many` accepts up to 17 queries and `read_many_with_attempts` also reports complete HTTP attempts, capped at three for HTTP 503. Mode 1 re-reads the manifest in the batch with all 16 chunks. It verifies CSR proof of possession and the requested [profile](../../docs/qvsp.md#organization-claims-and-issuance), then returns a payload for passkey signing. Supply fresh bound attestor evidence for every required domain. Use `submit` and wait for a finalized threshold receipt.
+Supply a pinned `SimplexVerifierTrust`, a minimum acceptable height, the expected subscriber and an exact `OrgClaimInputRef`. `LocalClient::organization_order` fetches the RA and claim record proofs and checks one certified head. The pair uses a single archive request. `read_many` accepts up to 17 queries and `read_many_with_attempts` also reports complete HTTP attempts, capped at three for HTTP 503. Mode 1 re-reads the manifest in the batch with all 16 chunks. It verifies CSR proof of possession and the requested [profile](../../docs/qvsp-reference.md#organization-claims-and-issuance), then returns a payload for passkey signing. Supply fresh bound attestor evidence for every required domain. Use `submit` and wait for a finalized threshold receipt.
 
 ## PQ-II
 

@@ -105,7 +105,7 @@ Stop the node with `Ctrl+C` and **restart it with the same `--data-dir ./my-qtn-
 
 ### Separate stake on a G0 test chain
 
-Confirm [G0 activation](qvsp.md#g0-stake-accounting) with the operator. Each new transaction costs 1 Gas. Amounts use decimal QTN. `bond` and `unbond` address L1, and a signer uses the explicit L2 commands. Redelegation preserves deposit dates and prevents moving the same lot for another 14 days.
+Confirm [stake accounting activation](qvsp-reference.md#stake-accounting) with the operator. Each new transaction costs 1 Gas. Amounts use decimal QTN. `bond` and `unbond` address L1, and a signer uses the explicit L2 commands. Redelegation preserves deposit dates and prevents moving the same lot for another 14 days.
 
 ```bash
 qtn-cli tx bond-l2 --key key.json --amount 100
@@ -131,7 +131,7 @@ The signing step runs once per voter and exits. It signs the supplied reviewed d
 
 ### G1 team voting
 
-Use an isolated [G1 chain](qvsp.md#g1-transparent-team-governance) with funded accounts. This example uses Bash, a team key in `team.json`, its account ID in `TEAM`, and the chain ID and gateway in `CHAIN` and `URL`. The sample gives the owner one fixed vote and permits only signaling. Files containing rules, actions and proofs are canonical CBOR. The CLI uses the primary signing key. See the G2 section for detached signatures. For a proposal or veto that reads membership, supply `--projection projection.cbor --read-collections references.cbor`. The second canonical CBOR file contains an array of exact collection references, one per formal record key in projection slot order. Preserve that order even when several slots use one collection. `gov inspect` shows the original `grantVeto` for standing grants. Use fresh config proofs for cancellation.
+Use an isolated [chain with team voting enabled](qvsp-reference.md#transparent-team-governance) with funded accounts. This example uses Bash, a team key in `team.json`, its account ID in `TEAM`, and the chain ID and gateway in `CHAIN` and `URL`. The sample gives the owner one fixed vote and permits only signaling. Files containing rules, actions and proofs are canonical CBOR. The CLI uses the primary signing key. See the G2 section for detached signatures. For a proposal or veto that reads membership, supply `--projection projection.cbor --read-collections references.cbor`. The second canonical CBOR file contains an array of exact collection references, one per formal record key in projection slot order. Preserve that order even when several slots use one collection. `gov inspect` shows the original `grantVeto` for standing grants. Use fresh config proofs for cancellation.
 
 ```bash
 qtn-cli gov sample-config --ns "self:$TEAM" --out rules.cbor
@@ -169,7 +169,7 @@ For rosters use `gov create-roster --instance members --slot 0 --vault-bond 100`
 
 ### G2 protocol operations
 
-On an enabled [G2 chain](qvsp.md#g2-protocol-governance), use `--ns sys:gov --instance core`. Fetch the official config and proposal proofs under `/chain/app/record/sys:gov/config/616374697665/proof` and `/chain/app/record/sys:gov/proposals/<id_be64_hex>/proof`. Use the G1 inspection flow above with these two files. Supply the reviewed action digest for each decision. For `gov propose` provide a canonical `GovernanceAction::System` with `--action` and the appropriate `--deposit`. Use `gov vote --role validator` for L1 and `gov vote --role l2 --choice yes` or `no` for the separate chamber. The reviewer uses `gov review --decision endorse` or `veto`. After execution, use `gov complete-roster --roster map.cbor` or, for a team instance, `gov complete-rotation --credentials keys.cbor`.
+On a [protocol governance network](qvsp-reference.md#protocol-governance), use `--ns sys:gov --instance core`. Fetch the official config and proposal proofs under `/chain/app/record/sys:gov/config/616374697665/proof` and `/chain/app/record/sys:gov/proposals/<id_be64_hex>/proof`. Use the G1 inspection flow above with these two files. Supply the reviewed action digest for each decision. For `gov propose` provide a canonical `GovernanceAction::System` with `--action` and the appropriate `--deposit`. Use `gov vote --role validator` for L1 and `gov vote --role l2 --choice yes` or `no` for the separate chamber. The reviewer uses `gov review --decision endorse` or `veto`. After execution, use `gov complete-roster --roster map.cbor` or, for a team instance, `gov complete-rotation --credentials keys.cbor`.
 
 For typed proposals, `gov propose-upgrade --spec upgrade.cbor --deposit 2000` takes the canonical upgrade spec. A council hotfix uses `--hotfix --deposit 0`. Use `gov propose-committee --slot ica --members roster.json --threshold 9 --source-epoch 4 --deposit 1000` with a JSON array of `[node_id, "account_id"]` pairs or a canonical CBOR map. Set `--ttl-ms` for a mandate shorter than the fourteen-day default. Both commands require the same chain, config proof, trust, height, key and fee flags as `gov propose`. The delivery aliases are `complete-dacme-roster --roster` and `complete-cred-rotation --creds`. For landmark-relative proofs add `--landmark record.cbor` with an independently pinned validator set or WOTS root.
 
@@ -185,7 +185,7 @@ qtn-cli gov verify-binary --chain-id "$CHAIN" --trusted-pk validators.json \
 
 ### G3 sealed voting
 
-Use an isolated [G3 network](qvsp.md#g3-sealed-voting). The procedure below uses the pinned G1/G2 proof arguments. Refresh proofs together before each step. `CONFIG` and `PROPOSAL` are the CBOR config and proposal proofs. `ID` and `ACTION` are the inspected proposal ID and action digest. `PIN` is the local validator set, `MIN` an independently chosen minimum height, and `MPK` the verified public key file for the proposed master.
+Use an isolated [network with sealed voting enabled](qvsp-reference.md#sealed-voting). The procedure below uses the pinned G1/G2 proof arguments. Refresh proofs together before each step. `CONFIG` and `PROPOSAL` are the CBOR config and proposal proofs. `ID` and `ACTION` are the inspected proposal ID and action digest. `PIN` is the local validator set, `MIN` an independently chosen minimum height, and `MPK` the verified public key file for the proposed master.
 
 1. For a team, create rules with `gov sample-config --sealed` and install them. For Class 2 or 3, use the existing protocol instance. Add `--sealed --master-key-id "$K" --unlock-utc "$END" --slots 64 --reveal-ms 86400000` to the proposal command. Set the debit limit high enough for storage, fee, deposit and a further 50 Gas. Use `gov inspect` to check the approved master, exact cutoff, mirrors and archive state key.
 2. Build `mirrors.cbor` as a [QVSP projection](api-reference.md#g3-sealed-voting) with just two co-signer claims in strictly increasing account order. Prepare the vote locally. Keep the terminal and shell history private. The CLI generates the salt and saves an encrypted envelope and the signed transaction. Do not broadcast yet.
@@ -634,15 +634,15 @@ Run `qtn-cli threshold status --call-id 1 --url URL --chain-id CHAIN --validator
 
 ## Extracting with a registered PQ-vetKD key
 
-For [guarded QVSP extraction](qvsp.md#guarded-key-extraction), use `vetkd verify-key --app-use encrypt` to authenticate the active identity master and directory. Save `--out` and `--record-out` to distinct files. Encrypt with `--chain-id`, `--mpk`, `--master-record`, `--envelope` and `--scope-app`. Recheck the original master ID with `--app-use extract` before submitting `vetkd request-key --app-envelope <file> --app-read-deps <hex,...>`. Supply formal state keys in guard slot order and omit the list when empty.
+For [guarded QVSP extraction](qvsp-reference.md#guarded-key-extraction), use `vetkd verify-key --app-use encrypt` to authenticate the active identity master and directory. Save `--out` and `--record-out` to distinct files. Encrypt with `--chain-id`, `--mpk`, `--master-record`, `--envelope` and `--scope-app`. Recheck the original master ID with `--app-use extract` before submitting `vetkd request-key --app-envelope <file> --app-read-deps <hex,...>`. Supply formal state keys in guard slot order and omit the list when empty.
 
 ### PQ-II on a test chain
 
-Run `qtn-cli pq-ii vectors` to compare public test outputs with the [browser](../sdks/ts/README.md), [Swift](../sdks/swift/README.md) and [Rust](../sdks/rust/README.md) SDKs. Never supply a private seed to this command. Before enrolling, pin the portal schedule and verify the current release. Budget for storage bonds and one extraction per new root or independent site. Keep a backup of off-chain ciphertext. Set up [PQ-II](qvsp.md#pq-ii-device-login-and-recovery) guardians and site recovery before losing a device. Check the finalized request ID and veto an unexpected replacement within 48 hours.
+Run `qtn-cli pq-ii vectors` to compare public test outputs with the [browser](../sdks/ts/README.md), [Swift](../sdks/swift/README.md) and [Rust](../sdks/rust/README.md) SDKs. Never supply a private seed to this command. Before enrolling, pin the portal schedule and verify the current release. Budget for storage bonds and one extraction per new root or independent site. Keep a backup of off-chain ciphertext. Set up [PQ-II](qvsp-reference.md#pq-ii-device-login-and-recovery) guardians and site recovery before losing a device. Check the finalized request ID and veto an unexpected replacement within 48 hours.
 
 ### Organization test certificates
 
-On an explicitly configured chain, the RA uses `qtn-cli ov-ev create-claims` and `claim-prepare`. The subscriber reviews the exact transaction ID and fields with `claim-inspect` before using `claim-cosign`. After submission and finality, use `claim-verify` with the two record proofs at one head. Submit a signed CSR-derived order with `request-cert`. See the [commands](../crates/qtn-cli/README.md#organization-test-orders) and [authorization requirements](qvsp.md#organization-claims-and-issuance).
+On an explicitly configured chain, the RA uses `qtn-cli ov-ev create-claims` and `claim-prepare`. The subscriber reviews the exact transaction ID and fields with `claim-inspect` before using `claim-cosign`. After submission and finality, use `claim-verify` with the two record proofs at one head. Submit a signed CSR-derived order with `request-cert`. See the [commands](../crates/qtn-cli/README.md#organization-test-orders) and [authorization requirements](qvsp-reference.md#organization-claims-and-issuance).
 
 Use `threshold status --delivery-out delivery.json` to save the verified delivery proof. After rotation, `vetkd recover-key --delivery delivery.json` uses the original execution epoch. Supply `--validator-keys`, `--chain-id` and `--call-id` for both steps and install the matching local `qtn-validator`. Supply `--master-record` even for exact-second UTC encryption to check coverage before writing the ciphertext.
 
