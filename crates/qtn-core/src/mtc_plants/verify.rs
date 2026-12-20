@@ -1446,6 +1446,30 @@ mod tests {
         assert!(log.allocate_landmark(now, 42, &trust).is_err());
     }
 
+    // Use the median of three complete batches so a single preemption cannot fail the
+    // 5 µs gate. Every verification, including the warm-up, still has to succeed.
+    fn landmark_verify_us(
+        der: &[u8],
+        ctx: &MtcVerifierContext,
+        now_unix: u64,
+        iterations: u32,
+    ) -> f64 {
+        let verify = || {
+            let cert = verify_mtc_certificate(std::hint::black_box(der), ctx, now_unix).unwrap();
+            std::hint::black_box(cert.serial_number);
+        };
+        verify();
+        let mut batches = [(); 3].map(|_| {
+            let start = Instant::now();
+            for _ in 0..iterations {
+                verify();
+            }
+            start.elapsed()
+        });
+        batches.sort_unstable();
+        batches[1].as_secs_f64() * 1e6 / f64::from(iterations)
+    }
+
     #[test]
     fn standalone_and_landmark_relative_mtc_roundtrip_grease_and_sub_5us_fast_path() {
         let fx = build_track_a_fixture();
@@ -1569,14 +1593,7 @@ mod tests {
             MtcAuthMode::LandmarkRelative { landmark_number: 1 }
         );
 
-        let iters = 10_000u32;
-        let t0 = Instant::now();
-        for _ in 0..iters {
-            let res = verify_mtc_certificate(std::hint::black_box(&landmark_der), &ctx, now_unix)
-                .unwrap();
-            std::hint::black_box(res.serial_number);
-        }
-        let avg_us = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+        let avg_us = landmark_verify_us(&landmark_der, &ctx, now_unix, 10_000);
         println!(
             "[Wave 1B Gate] Landmark-Relative MTC verify avg = {avg_us:.3} us (cert_size = {} B)",
             landmark_der.len()
@@ -1958,14 +1975,7 @@ mod tests {
         // `from_ca_certificate_der` adds 2 guard ranges (`< min_serial` and `> max_serial`):
         assert_eq!(ctx.revoked_ranges.len(), 100_002);
 
-        let iters = 2_000u32;
-        let t0 = Instant::now();
-        for _ in 0..iters {
-            let v = verify_mtc_certificate(std::hint::black_box(&landmark_der), &ctx, now_unix)
-                .unwrap();
-            std::hint::black_box(v.serial_number);
-        }
-        let avg_us = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+        let avg_us = landmark_verify_us(&landmark_der, &ctx, now_unix, 2_000);
         println!("[MT-07] Landmark-Relative verify with 100k revoked ranges = {avg_us:.3} us");
         #[cfg(not(debug_assertions))]
         assert!(

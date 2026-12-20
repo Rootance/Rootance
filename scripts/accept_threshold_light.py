@@ -24,7 +24,8 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 OUTPUT = ROOT / "target" / "threshold-light"
 BUILD_MIB = 2000
-GITHUB_HOSTED_BUILD_MIB = 2048
+# Even with -j 1, the build crossed 2 GiB on hosted Linux.
+GITHUB_HOSTED_BUILD_MIB = 3072
 RUN_MIB = 768
 CASE_TIMEOUT = 240
 # The vetKD case runs a full 2/3 -> 3/4 reshare, distributed SampleG, a dispute STARK and a

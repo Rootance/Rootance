@@ -47,7 +47,7 @@ class LightAcceptanceTests(unittest.TestCase):
         with patch.dict(os.environ, GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted"), \
                 patch.object(light, "run_phase", return_value=artifact) as run:
             binary = light.build_example({"name": "build"})
-            self.assertEqual(run.call_args.args[2:], (1200, 2048))
+            self.assertEqual(run.call_args.args[2:], (1200, 3072))
             for name in light.CASES:
                 run.return_value = ("QTN PARAMETER CHECKS: ALL CHECKS PASSED" if name == "parameters"
                                     else f"done\nQTN-LIGHT-PASS {name}")
@@ -86,7 +86,7 @@ class LightAcceptanceTests(unittest.TestCase):
                 light.run_phase({"name": "build"}, cmd, 5, light.build_limit_mib())
 
     def test_replay_hosted_build_rss_sample(self):
-        # Replay the first over-budget sample from job 150644188990 without a real build.
+        # Replay hosted build samples, including the 2059 MiB peak from job 155985611193.
         cmd = [sys.executable, "-B", "-c", "import time; time.sleep(0.2)"]
         with patch.dict(os.environ, GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted"), \
                 patch.object(light, "group_kib", return_value=1052 * 1024) as rss:
@@ -100,8 +100,11 @@ class LightAcceptanceTests(unittest.TestCase):
                     light.run_phase({"name": "build"}, cmd, 5, light.build_limit_mib())
             with self.assertRaisesRegex(RuntimeError, "RSS exceeded 768 MiB"):
                 light.run_phase({"name": "vetkd"}, cmd, 5, light.RUN_MIB)
-            rss.return_value = 2048 * 1024 + 1
-            with self.assertRaisesRegex(RuntimeError, "RSS exceeded 2048 MiB"):
+            for mib in (2059, 3072):
+                rss.return_value = mib * 1024
+                light.run_phase({"name": "build"}, cmd, 5, light.build_limit_mib())
+            rss.return_value += 1
+            with self.assertRaisesRegex(RuntimeError, "RSS exceeded 3072 MiB .*3073 MiB"):
                 light.run_phase({"name": "build"}, cmd, 5, light.build_limit_mib())
 
     def test_watchdog_stops_idle_child_on_budget_or_missing_accounting(self):

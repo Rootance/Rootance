@@ -206,7 +206,7 @@ python3 -B scripts/accept_threshold_light.py
 
 macOS 默认使用 `--profile test` 复用 Rust 增量回归测试产物，并让子进程使用节省内存的分配策略。Linux 默认使用 `--profile dev`，仅对部分依赖启用优化。vetKD 用例按需准备两个扰动槽，分别用独立会话验证争议与后续派生。两种配置均由 Cargo 确认实际可执行文件，执行相同的六项检查，使用相同的资源限制。报告记录构建配置。有缓存时的峰值不能代表冷构建。
 
-脚本约每 150 毫秒采样本次进程组的 RSS 总和。开发机和自托管运行器的编译阶段超过 2,000 MiB 即停止。只有 [GitHub 托管运行器](https://docs.github.com/en/actions/reference/workflows-and-actions/variables#default-environment-variables)（同时满足 `GITHUB_ACTIONS=true` 和 `RUNNER_ENVIRONMENT=github-hosted`）的编译阈值为 2,048 MiB。所有环境的每项验收运行阈值均为 768 MiB。采样可能错过瞬时峰值，不能限制整机内存。
+脚本约每 150 毫秒采样本次进程组的 RSS 总和。开发机和自托管运行器的编译阶段超过 2,000 MiB 即停止。只有 [GitHub 托管运行器](https://docs.github.com/en/actions/reference/workflows-and-actions/variables#default-environment-variables)（同时满足 `GITHUB_ACTIONS=true` 和 `RUNNER_ENVIRONMENT=github-hosted`）的编译阈值为 3,072 MiB。所有环境的每项验收运行阈值均为 768 MiB。采样可能错过瞬时峰值，不能限制整机内存。
 
 | 项目 | 成功条件 |
 | --- | --- |
@@ -214,7 +214,7 @@ macOS 默认使用 `--profile test` 复用 Rust 增量回归测试产物，并�
 | 签名 | 第二批两槽门限签名的定向投递和争议重演通过，替换头后失败。进程内 Profile P2 3/4 无发牌方 DKG 的四份承诺一致。每次拒绝后使用新单槽包，胜出签名通过独立 FIPS 204 验签，错误上下文和消息被拒 |
 | 配对 | 生成并验证 `PairSeedDeriveAir` 证明，改动会话后验证失败 |
 | 网络 | 3 个环回子进程模拟 9 名持份者，建立 36 条双向认证连接。两个域均执行 VSS、三元组牺牲检查和带 MAC 校验的打开。核对九份签名、共同转录本与独立插值结果，拒绝篡改 |
-| 重启 | 重开临时加密密钥库后，WAL 拒绝重放相同记录，也拒绝在同一主钥下复用会话 ID、授权序号或同一届次内的物理槽位。三者均未使用过时才接受新记录 |
+| 重启 | 空密钥库拒绝预留请求。导入带两个槽位的临时主钥分片、完成首次预留并重启后，WAL 拒绝重放相同记录，也拒绝在同一主钥下复用会话 ID、授权序号或同一届次内的物理槽位。三者均未使用过时才接受新记录 |
 | vetKD 与账本 | 门限成对争议证明绑定主密钥用量。参考实现从 2/3 重分享到 3/4，验证主密钥标识、密文 STARK、门槛与轮换前密文的客户端解密。独立的[订单用例](../crates/qtn-node/examples/threshold_light/ledger.rs)复用公开密文，检查 3/4 终局证书、独立重放连续 153 个区块、单机状态证明、重复拒绝及到期只退一次 50 Gas |
 
 脚本按阶段原子更新 `target/threshold-light/report.json`，记录源码摘要、耗时、内存采样峰值和未覆盖项目。仅当命令退出码为 0 且报告为 `status = passed` 时认可本轮轻量结果。未完成、无法监控、输入中途变化或验证失败都不能记为通过。可单独运行 `python3 -B scripts/test_accept_threshold_light.py` 测试启动脚本的保护措施。

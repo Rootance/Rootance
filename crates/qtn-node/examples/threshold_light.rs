@@ -284,6 +284,12 @@ fn recovery() -> Check {
     builder.create(&path).map_err(|e| e.to_string())?;
     let dir = Scratch(path);
     let pass = Zeroizing::new(os_seeded_rng().random::<[u8; 32]>());
+    // Install exactly the two slots needed on either side of the restart.
+    let mut rng = os_seeded_rng();
+    let books = setup_pairwise_prf_network(3, &mut rng);
+    let (master, mut shares) = run_pq_vetkd_dkg_with_ids(1, 2, &[1, 2, 3], 2, &books, &mut rng)?;
+    let share = shares.remove(&1).ok_or("missing recovery share")?;
+    let anchor = share.public_anchor.anchor_commitment(1, 1)?;
     let frame = ConsumedNonceFrame {
         kind: Kind::VetKdSession,
         key_slot: Slot::VetKd,
@@ -291,7 +297,7 @@ fn recovery() -> Check {
         primary_id: 25,
         sub_slot: 1,
         bitmap: 0,
-        key_id: [1; 32],
+        key_id: master.master_key_id()?,
         request_digest: [2; 32],
         binding_digest: [3; 32],
     };
@@ -299,10 +305,23 @@ fn recovery() -> Check {
         || runtime::Runner::new(runtime::Config::default().with_storage_directory(dir.0.clone()));
     let first = pass.clone();
     runner().start(|ctx| async move {
-        let local =
-            SignerVaultData::generate_fresh(1, Slot::VetKd, 1, vec![], vec![], BTreeMap::new());
+        let local = SignerVaultData::generate_fresh(
+            1,
+            Slot::VetKd,
+            1,
+            vec![],
+            vec![],
+            books[&1].peer_seeds.clone(),
+        );
         let mut vault =
             IsolatedSignerVault::create(ctx.child("holder"), "light", local, &*first).await?;
+        assert_eq!(
+            vault.record_authorized(frame).await.unwrap_err(),
+            "UNKNOWN_MASTER_OR_SLOT"
+        );
+        vault
+            .import_vetkd_master(&frame.key_id, &master.rho_a, &anchor, &share)
+            .await?;
         vault.record_authorized(frame).await?;
         Ok::<_, String>(())
     })?;
@@ -331,7 +350,10 @@ fn recovery() -> Check {
                 ..fresh
             },
         ] {
-            assert!(vault.record_authorized(replay).await.is_err());
+            assert_eq!(
+                vault.record_authorized(replay).await.unwrap_err(),
+                "replayed or out-of-order WAL transition"
+            );
         }
         vault.record_authorized(fresh).await?;
         assert_eq!(vault.consumed_vetkd_count(), 2);

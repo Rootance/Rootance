@@ -550,19 +550,19 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
                 .env("TOKIO_WORKER_THREADS", "2")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
+                // Keep startup errors visible if the worker exits before its first reply.
+                .stderr(Stdio::inherit())
                 .spawn()
                 .unwrap(),
         )
     };
-    let mut workers: BTreeMap<u32, GuardedChild> =
-        (1..=10u32).map(|i| (i, spawn_worker(i as usize))).collect();
-
     let worker_req = |proc: &mut GuardedChild, job: &Job| -> Reply {
-        write_frame(proc.0.stdin.as_mut().unwrap(), job).unwrap();
+        let pid = proc.0.id();
+        write_frame(proc.0.stdin.as_mut().unwrap(), job)
+            .unwrap_or_else(|e| panic!("writing to worker PID {pid}: {e}"));
         let b = read_frame(proc.0.stdout.as_mut().unwrap())
-            .unwrap()
-            .expect("worker EOF");
+            .unwrap_or_else(|e| panic!("reading from worker PID {pid}: {e}"))
+            .unwrap_or_else(|| panic!("worker PID {pid} closed stdout before replying"));
         decode(&b, MAX_JOB).unwrap()
     };
     // `Err` = transport failure (connect, I/O, timeout, malformed response); `Ok` = any status.
@@ -707,10 +707,19 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         let edge_ok = http_call(edge, "/chain/status", &[]).is_some();
         (vals_ok && edge_ok).then_some(())
     }));
-    assert!(matches!(
-        worker_req(workers.get_mut(&1).unwrap(), &Job::Status),
-        Reply::Status { consumed: 0, .. }
-    ));
+    // Startup reconciliation needs a finalized committee proof, even for a fresh dev vault.
+    // Start workers only after the validators have finalized blocks and the gateway is ready.
+    let mut workers: BTreeMap<u32, GuardedChild> =
+        (1..=10u32).map(|i| (i, spawn_worker(i as usize))).collect();
+    for (&id, worker) in &mut workers {
+        assert!(
+            matches!(
+                worker_req(worker, &Job::Status),
+                Reply::Status { node, consumed: 0, .. } if node == id
+            ),
+            "worker #{id} must start with an unused vault"
+        );
+    }
 
     let collect_votes = |workers: &mut BTreeMap<u32, GuardedChild>,
                          ids: &[u32],

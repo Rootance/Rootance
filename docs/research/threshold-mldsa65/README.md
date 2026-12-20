@@ -272,4 +272,4 @@ python3 -B docs/research/threshold-mldsa65/performance.py \
 - `public_intervals` 遍历 8,380,417 个余数与 16 个高位，核对桶、包络、低位和响应区间。`scalar_calibration` 使用 `ChaCha20Rng::seed_from_u64(0x514e6500 + i)`，其中 `i=0..15`。每组 64 个不同的四字节大端消息，每条检查全部 16 槽。`first_or_miss` 的最后一列表示全拒。
 - [多槽差分](../../../crates/qtn-mpc/tests/signing_study/traffic.rs) 在三方秘密共享上构造六组独立输入，覆盖所有合法批宽、整批拒绝、同波多个通过、跨波首胜和首波通过后的早停。每个槽使用新的公开模拟随机数。通过时验证授权屏障回调、已检查槽数和输出签名字节。
 - [驱动器测试](../../../crates/qtn-node/src/bin/signer/issuer.rs) 使用有固定公钥的模拟管道，验证重复受理、摘要分歧、持份者更换、冷启动与提前准备后的锁定。真实链上签发和物理断电不在范围内。
-- `validation.txt` 中的第一条命令运行 53 项仓库定向测试。轻量验收使用 `python3 -B scripts/accept_threshold_light.py`，开发机及自托管编译上限 2,000 MiB，GitHub 托管编译上限 2,048 MiB，运行用例上限 768 MiB。结果写入 `target/threshold-light/report.json`。不要并发运行 Cargo，不覆盖 `RUSTFLAGS`。
+- `validation.txt` 中的第一条命令运行 53 项仓库定向测试。轻量验收使用 `python3 -B scripts/accept_threshold_light.py`，开发机及自托管编译上限 2,000 MiB，GitHub 托管编译上限 3,072 MiB，运行用例上限 768 MiB。结果写入 `target/threshold-light/report.json`。不要并发运行 Cargo，不覆盖 `RUSTFLAGS`。

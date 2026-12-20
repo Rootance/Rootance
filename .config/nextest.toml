@@ -45,9 +45,9 @@ threads-required = "num-test-threads"
 filter = 'test(/(stark|reshare|multi_master_cross_epoch_batch_handover|dispute_proof|strong_beacon_slashing|strong_beacon_sybil|networked_qtn_acme|block_replay_reproduces|full_committee|mldsa_air|vetkd_share|finality_aggregate|active_signing|pool_replenish|cached_epoch_factor_refills|dev_epoch_refills|pinned_plan_three_of_five)/)'
 test-group = "heavy-mem"
 
-# Keep other tests off the runner during the 2 ms wall-clock append measurement.
+# Reserve the runner for the 2 ms append and 5 µs MTC verification measurements.
 [[profile.ci.overrides]]
-filter = 'test(/tiled_store_1000_append/)'
+filter = 'test(/tiled_store_1000_append|mtc_plants::verify::tests::.*sub_5us/)'
 threads-required = "num-test-threads"
 
 # Keep a safety margin for VK-03 on slower runners.

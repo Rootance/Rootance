@@ -162,6 +162,20 @@ mod tests {
         (chain, sks)
     }
 
+    const HEADLESS_GENESIS_SEED: [u8; 32] = [0x51; 32];
+
+    // Standalone setup blocks commit to the next reveal. Simplex proposals supply it explicitly.
+    fn headless_gateway_randao(chain: &QuantumTrustChain) -> ([u8; 32], [u8; 32]) {
+        let proposer = AccountId::GATEWAY_PROPOSER;
+        let seed = crate::chain_kernel::derive_validator_randao_master_seed(&HEADLESS_GENESIS_SEED);
+        crate::chain_kernel::derive_randao_step(
+            &seed,
+            &chain.chain_id,
+            proposer,
+            chain.accounts[&proposer].randao_nonce,
+        )
+    }
+
     /// Fast headless in-memory `QuantumTrustChain` constructor (zero TCP sockets or background threads).
     #[inline(never)]
     fn boot_headless_test_chain_seeded(
@@ -195,7 +209,7 @@ mod tests {
             std::collections::VecDeque::new(),
         ));
         chain.clock = crate::clock::ChainClock::Manual;
-        chain.set_local_randao_seed_from_genesis(&[0x51; 32]);
+        chain.set_local_randao_seed_from_genesis(&HEADLESS_GENESIS_SEED);
         let mut sks = BTreeMap::new();
         let mut pks = BTreeMap::new();
         for id in 1..=13u32 {
@@ -11258,6 +11272,7 @@ mod tests {
             fee: None,
         };
 
+        let randao = headless_gateway_randao(&chain);
         let outcome = chain
             .prepare_simplex_block_filtered_with_randao(
                 AccountId::GATEWAY_PROPOSER,
@@ -11265,7 +11280,7 @@ mod tests {
                 next_ts,
                 1,
                 [0xAB; 32],
-                None,
+                Some(randao),
                 vec![],
                 vec![],
                 vec![trailing_order],
@@ -11303,7 +11318,7 @@ mod tests {
                 next_ts,
                 1,
                 [0xAB; 32],
-                None,
+                Some(randao),
                 accepted_ops,
                 accepted_txs,
                 true,
@@ -11427,6 +11442,7 @@ mod tests {
 
         let next_h = chain.height + 1;
         let next_ts = chain.last_block_timestamp_ms + 2_000;
+        let randao = headless_gateway_randao(&chain);
         let t0 = std::time::Instant::now();
         let outcome = chain
             .prepare_simplex_block_filtered_with_randao(
@@ -11435,7 +11451,7 @@ mod tests {
                 next_ts,
                 1,
                 [0x55; 32],
-                None,
+                Some(randao),
                 vec![],
                 vec![],
                 vec![],
@@ -11459,7 +11475,7 @@ mod tests {
                 next_ts,
                 1,
                 [0x55; 32],
-                None,
+                Some(randao),
                 outcome.prepared.system_ops().to_vec(),
                 outcome.accepted_txs.clone(),
                 false,
@@ -11733,7 +11749,7 @@ mod tests {
                 next_ts,
                 next_h,
                 [0x55; 32],
-                None,
+                Some(headless_gateway_randao(&live_chain)),
                 vec![gw_order_op],
                 vec![tx_reg_acct.clone(), tx_mtc.clone(), tx_tsa.clone()],
             )
@@ -11833,12 +11849,13 @@ mod tests {
             "replay must append the original header including its witness commitment"
         );
         let child = live_chain
-            .execute_simplex_block(
+            .execute_simplex_block_with_randao(
                 AccountId::GATEWAY_PROPOSER,
                 next_h + 1,
                 next_ts + 2_000,
                 next_h + 1,
                 [0x56; 32],
+                Some(headless_gateway_randao(&live_chain)),
                 vec![],
                 vec![],
             )

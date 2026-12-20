@@ -487,7 +487,8 @@ pub fn verify_vetkd_directory_json(
 /// Verifies a finalized V8 or Simplex state proof for a specific registered `PQ-vetKD` master key
 /// record (`GET /pki/vetkd/keys/{keyId}` -> `NS_VETKD_KEY` `id = [2, K]`, Phase 5) against `trust`
 /// (`P1-8`, `P2-7`, `P2-8`), returning the authenticated record (including `Retired` read-only
-/// historical masters for archived timelock verification) together with a [`ValidatedVetKdMpk`].
+/// historical masters for archived timelock verification) together with a
+/// [`ValidatedVetKdMpk`](crate::pq_vetkd::ValidatedVetKdMpk).
 pub fn verify_vetkd_master_json_with_trust(
     bundle: &Value,
     chain: &str,
