@@ -2250,14 +2250,30 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         &self,
         frame: &ConsumedNonceFrame,
     ) -> Result<Option<VetKdDerivedBinding>, String> {
-        if self.latest_vetkd_session(frame) != Some(*frame) {
-            return Err("missing exact WAL reservation".into());
-        }
         if self.imported_mode() {
             self.check_master_live(&frame.key_id)?;
         }
         let key = address(BINDING, frame.epoch, frame.primary_id, &frame.key_id);
-        let Some(record) = self.get_runtime_record(&key)? else {
+        let record = self.get_runtime_record(&key)?;
+        let reservation = self
+            .journal_index
+            .derived
+            .get(&(frame.key_id, frame.primary_id));
+        if reservation != Some(frame) {
+            // After expiry the permanent bitmap still rejects reuse. A lookup
+            // may report absence, but can never open or recreate a binding.
+            if reservation.is_none()
+                && frame.kind == NonceTombstoneKind::VetKdSession
+                && frame.key_slot == ThresholdKeySlot::VetKd
+                && self.journal_index.spent(frame.key_id, frame.primary_id)
+                && record.is_none()
+                && self.read_legacy_binding(frame.primary_id)?.is_none()
+            {
+                return Ok(None);
+            }
+            return Err("missing exact WAL reservation".into());
+        }
+        let Some(record) = record else {
             return self.legacy_binding_for_frame(frame);
         };
         let raw = self
@@ -2281,6 +2297,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         frame: &ConsumedNonceFrame,
         b: &VetKdDerivedBinding,
     ) -> Result<(), String> {
+        if self.latest_vetkd_session(frame) != Some(*frame) {
+            return Err("missing exact WAL reservation".into());
+        }
         check_binding(frame, b)?;
         if let Some(prior) = self.frame_binding(frame)? {
             return if &prior == b {
@@ -3835,6 +3854,8 @@ mod tests {
             assert_eq!(changed.len(), 8 + 63 * 20);
             assert_eq!(store.get(&page_key(1, &k, 1)), Some(&tail));
             assert!(v.latest_vetkd_session(f).is_none());
+            assert!(v.frame_binding(f).unwrap().is_none());
+            assert!(v.record_frame_binding(f, b).await.is_err());
             assert!(v.is_vetkd_session_consumed_for(&k, 1));
             assert!(v
                 .record_authorized(ConsumedNonceFrame {
@@ -3844,8 +3865,12 @@ mod tests {
                 })
                 .await
                 .is_err());
-            let next_anchor = rep.public_anchor.anchor_commitment(1, 1).unwrap();
-            v.stage_imported_master_slots(&k, &rho, 65, 66, &next_anchor, [91; 32], rep)
+            let mut candidate = rep.clone();
+            candidate.public_anchor.perturb_commitments.remove(&0);
+            candidate.public_anchor.pool_v_off_packed.remove(&0);
+            candidate.perturbation_pool.remove(&0);
+            let next_anchor = candidate.public_anchor.anchor_commitment(1, 1).unwrap();
+            v.stage_imported_master_slots(&k, &rho, 65, 66, &next_anchor, [91; 32], &candidate)
                 .await
                 .unwrap();
             // One holder has a staged refill throughout these independently synced expiries.
