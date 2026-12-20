@@ -1,0 +1,576 @@
+use super::*;
+
+impl QtnConsensusState {
+    pub(crate) fn prepare_proposal(
+        &mut self,
+        context: &SimplexContext<Sha256Digest, MlDsa65PublicKey>,
+    ) -> Option<PendingProposal> {
+        self.prepare_proposal_with_timestamp(context, None, true)
+    }
+
+    pub(crate) fn prepare_proposal_with_timestamp(
+        &mut self,
+        context: &SimplexContext<Sha256Digest, MlDsa65PublicKey>,
+        explicit_ts_ms: Option<u64>,
+        mutate_pools: bool,
+    ) -> Option<PendingProposal> {
+        let parent_digest = context.parent.1;
+        let parent_meta = *self.snapshots.get(&parent_digest)?;
+        let proposer_account = self.proposer_account_for(&context.leader);
+        let next_height = parent_meta.height.saturating_add(1);
+        let min_ts = parent_meta
+            .last_block_timestamp_ms
+            .saturating_add(MIN_BLOCK_TIMESTAMP_STEP_MS);
+        let next_ts = match explicit_ts_ms {
+            Some(ts) => ts.max(min_ts),
+            None => self.next_proposal_timestamp_ms(parent_meta.last_block_timestamp_ms),
+        };
+        let view_round = context.round.view().get();
+        let need_standalone_v8 = !self.require_external_commitments;
+        let fallback_entropy = self.fallback_proposal_entropy(
+            context.round.epoch().get(),
+            view_round,
+            &parent_digest,
+        );
+        let local_randao_seed = Zeroizing::new(*self.randao_master_seed);
+
+        let beacon_mpk = self.beacon_mpk.clone();
+        let mut seed_cache = self.cached_local_beacon_seed.clone();
+        let pool_ops: Vec<Arc<SystemOp>> =
+            self.beacon_op_pool.iter().map(|(_, op)| op.clone()).collect();
+        // Only deduct up to `MAX_PROPOSAL_BEACON_OP_BYTES` (the hard ceiling enforced by
+        // `beacon_pool_ops_for`), so queued/waiting ops can never starve user transaction budget.
+        let pool_bytes: usize = pool_ops
+            .iter()
+            .map(|op| cbor2::serialized_size(op.as_ref()).unwrap_or(0) as usize)
+            .sum::<usize>()
+            .min(MAX_PROPOSAL_BEACON_OP_BYTES);
+        let mut budget = (MAX_BACKFILL_MSG_BYTES
+            - PROPOSAL_WIRE_RESERVE_BYTES
+            - BEACON_SEED_WIRE_RESERVE_BYTES)
+            .saturating_sub(pool_bytes);
+        // Reserve complete nonce prefixes before truncating the ordinary queue.
+        let mut next = BTreeMap::new();
+        for tx in &self.mempool {
+            if tx.payload.is_emergency() || tx.payload.is_governance_reveal() {
+                next.insert(tx.sender, 0);
+            }
+        }
+        if !next.is_empty() {
+            self.with_parent_chain(parent_digest, |chain| {
+                for (id, nonce) in &mut next {
+                    *nonce = chain.accounts.get(id).map_or(0, |a| a.tx_nonce.saturating_add(1));
+                }
+                Ok(())
+            }).ok()?;
+        }
+        let q1 = self.canonical_chain.qvsp_economics().is_some_and(|q| q.q1_active(next_height));
+        let candidate_batch = scheduling::select(&self.mempool, &mut budget, next, q1);
+
+        let mut commands: Vec<_> = self.threshold_pool.values().cloned().collect();
+        commands.sort_by_key(|cmd| std::cmp::Reverse(cmd.priority()));
+        let mut selected_cmds = Vec::new();
+        for cmd in commands.into_iter().take(MAX_PROPOSAL_THRESHOLD_CMDS) {
+            let Some(size) = cbor2::serialized_size(&cmd)
+                .ok()
+                .and_then(|n| usize::try_from(n).ok())
+            else {
+                continue;
+            };
+            if size + 8 <= budget {
+                budget -= size + 8;
+                selected_cmds.push(cmd);
+            }
+        }
+        let mut selected_orders = Vec::new();
+        for order in self
+            .order_pool
+            .values()
+            .take(MAX_PROPOSAL_GATEWAY_ORDERS)
+        {
+            let Some(size) = cbor2::serialized_size(order)
+                .ok()
+                .and_then(|n| usize::try_from(n).ok())
+            else {
+                continue;
+            };
+            if size + 8 <= budget {
+                budget -= size + 8;
+                selected_orders.push(order.clone());
+            }
+        }
+        let on_finalized_tip = parent_digest == self.tip_digest;
+
+        let (
+            prepared,
+            accepted_txs,
+            permanently_rejected,
+            deferred_digests,
+            stale_threshold_keys,
+            stale_order_digests,
+            stale_beacon_op_keys,
+        ) = self
+            .with_parent_chain(parent_digest, |chain| {
+                let randao_pair = chain.accounts.get(&proposer_account).map(|acct| {
+                    qtn_core::chain_kernel::derive_randao_step(
+                        &local_randao_seed,
+                        &chain.chain_id,
+                        proposer_account,
+                        acct.randao_nonce,
+                    )
+                });
+                let mut beacon_seed_ops =
+                    Self::beacon_pool_ops_for(chain, &pool_ops, next_height, next_ts);
+                let active_round = chain.latest_strong_beacon_round.saturating_add(1);
+                let has_settlement = beacon_seed_ops.iter().any(|op| {
+                    matches!(op, SystemOp::SettleEphemeralBeaconRound { round, .. } if *round == active_round)
+                });
+                let round_has_buffered = chain
+                    .beacon_buffer
+                    .range((active_round, AccountId::MIN)..=(active_round, AccountId::MAX))
+                    .next()
+                    .is_some();
+                let pending_batch_switch = if !has_settlement && !round_has_buffered {
+                    beacon_seed_ops.iter().find_map(|op| match op {
+                        SystemOp::RegisterBeaconPkBatch { batch } => Some(batch.clone()),
+                        _ => None,
+                    })
+                } else {
+                    None
+                };
+                // Wait for the new route to finalize before encrypting for it.
+                let changing_route = beacon_seed_ops.iter().any(|op| match op {
+                    SystemOp::RegisterVetKdMaster { master_record, .. } => master_record.purpose
+                        .check_scope(&qtn_core::pq_vetkd::VetKdIdentityScope::BeaconRound { round: active_round })
+                        .is_ok(),
+                    SystemOp::TransitionVetKdMasterStatus { target_master_key_id, .. } => chain
+                        .beacon_master_for_round(active_round).is_some_and(|r| r.master_key_id == *target_master_key_id),
+                    _ => false,
+                });
+                if !changing_route {
+                    beacon_seed_ops.extend(
+                        Self::maybe_build_beacon_seed_sysop_with_batch(
+                        &local_randao_seed,
+                        beacon_mpk.as_deref(),
+                        &mut seed_cache,
+                        chain,
+                        pending_batch_switch.as_ref(),
+                        proposer_account,
+                        next_height,
+                        next_ts,
+                    )
+                        .map(|op| (*op).clone()),
+                    );
+                }
+
+                let outcome = chain.prepare_simplex_block_filtered_with_randao(
+                    proposer_account,
+                    next_height,
+                    next_ts,
+                    view_round,
+                    fallback_entropy,
+                    randao_pair,
+                    beacon_seed_ops,
+                    selected_cmds,
+                    selected_orders,
+                    candidate_batch,
+                    need_standalone_v8,
+                )?;
+
+                let mut permanently_rejected = BTreeSet::new();
+                let mut deferred_digests = BTreeSet::new();
+                for (d, _sender, tx_nonce, expected_nonce, err) in outcome.rejected_txs {
+                    let is_future_nonce = tx_nonce > expected_nonce;
+                    let is_transient_limit = transient_proposal_error(&err);
+                    if on_finalized_tip && !is_future_nonce && !is_transient_limit {
+                        permanently_rejected.insert(d);
+                    } else {
+                        deferred_digests.insert(d);
+                    }
+                }
+                let stale_cmds = if on_finalized_tip {
+                    outcome.stale_threshold_keys
+                } else {
+                    Vec::new()
+                };
+                let stale_orders = if on_finalized_tip {
+                    outcome
+                        .rejected_order_digests
+                        .into_iter()
+                        .filter(|(_, err)| !transient_proposal_error(err))
+                        .map(|(d, _)| d)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let stale_beacon_ops = if on_finalized_tip {
+                    outcome
+                        .rejected_pre_sys_op_errors
+                        .into_iter()
+                        .filter(|(op, err)| {
+                            beacon_op_rank(op).is_some() && !transient_beacon_op_error(err)
+                        })
+                        .filter_map(|(op, _)| beacon_op_key(&op).ok())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+
+                Ok((
+                    outcome.prepared,
+                    outcome.accepted_txs,
+                    permanently_rejected,
+                    deferred_digests,
+                    stale_cmds,
+                    stale_orders,
+                    stale_beacon_ops,
+                ))
+            })
+            .ok()?;
+        self.cached_local_beacon_seed = seed_cache;
+
+        if mutate_pools {
+            if !permanently_rejected.is_empty() {
+                self.mempool
+                    .retain(|t| !permanently_rejected.contains(&t.signing_digest()));
+                for d in &permanently_rejected {
+                    self.mempool_seen.remove(d);
+                }
+            }
+            if !deferred_digests.is_empty() {
+                let mut deferred_txs = Vec::new();
+                let mut kept = VecDeque::with_capacity(self.mempool.len());
+                while let Some(t) = self.mempool.pop_front() {
+                    if deferred_digests.contains(&t.signing_digest()) {
+                        deferred_txs.push(t);
+                    } else {
+                        kept.push_back(t);
+                    }
+                }
+                kept.extend(deferred_txs);
+                self.mempool = kept;
+            }
+            for key in stale_threshold_keys {
+                self.threshold_pool.remove(&key);
+            }
+            for order_digest in stale_order_digests {
+                self.order_pool.remove(&order_digest);
+            }
+            if !stale_beacon_op_keys.is_empty() {
+                self.beacon_op_pool.retain(|(_, op)| {
+                    beacon_op_key(op).is_ok_and(|k| !stale_beacon_op_keys.contains(&k))
+                });
+            }
+        }
+        Some(PendingProposal {
+            parent_digest,
+            proposer_account,
+            accepted_txs,
+            prepared,
+        })
+    }
+
+    pub(crate) fn finish_proposal(
+        &mut self,
+        context: &SimplexContext<Sha256Digest, MlDsa65PublicKey>,
+        pending: PendingProposal,
+        external_commitments: Option<ExternalBlockCommitments>,
+    ) -> Option<(Sha256Digest, QtnSimplexBlock, [u8; 32])> {
+        let (ledger_block, state_delta) = pending
+            .prepared
+            .seal_standalone(&self.template.chain_id, external_commitments)
+            .ok()?;
+        verify_block_body_and_invariants(&ledger_block, None).ok()?;
+
+        let header_hash = ledger_block.header_hash();
+        let parent_arr: [u8; 32] = pending.parent_digest.as_ref().try_into().ok()?;
+        let settled_strong_beacon = state_delta
+            .beacon_entries
+            .values()
+            .filter_map(|opt| match opt {
+                Some(qtn_core::state_delta::BeaconNamespaceEntry::StrongBeacon {
+                    strong_beacon,
+                }) => Some(strong_beacon),
+                _ => None,
+            })
+            .max_by_key(|record| record.round)
+            .cloned();
+        let proposer_validator_idx = self
+            .scheme
+            .participants()
+            .iter()
+            .position(|v| v == &context.leader)
+            .and_then(|i| u16::try_from(i).ok())?;
+        let (canonical_sys_ops, canonical_txs, witnesses) = ledger_block.split_canonical_body();
+        let header = SimplexHeader {
+            version: SIMPLEX_HEADER_VERSION,
+            chain_id: self.template.chain_id.clone(),
+            epoch: context.round.epoch().get(),
+            view: context.round.view().get(),
+            parent_view: context.parent.0.get(),
+            parent_digest: ByteArray::new(parent_arr),
+            proposer_validator_idx,
+            proposer_account: pending.proposer_account,
+            height: ledger_block.height,
+            timestamp_unix_ms: ledger_block.timestamp_unix_ms,
+            block_state_root: ByteArray::new(ledger_block.block_state_root),
+            header_hash: ByteArray::new(header_hash),
+            state_root: ByteArray::new(ledger_block.state_root),
+            parent_header_log_root: ByteArray::new(ledger_block.block_mmb_root),
+            ct_mmb_root: ByteArray::new(ledger_block.ct_mmb_root),
+            tx_subtree_root: ByteArray::new(ledger_block.tx_merkle_root),
+            system_ops_subtree_root: ByteArray::new(ledger_block.system_ops_root),
+            receipts_subtree_root: ByteArray::new(ledger_block.receipts_root),
+            witness_subtree_root: ByteArray::new(witnesses.subtree_root()),
+            tx_count: ledger_block.tx_count as u32,
+            system_op_count: ledger_block.system_ops.len() as u32,
+            block_entropy: ByteArray::new(ledger_block.block_entropy),
+            randao_reveal: ledger_block.pos_seal.randao_reveal,
+            next_randao_commit: ledger_block.pos_seal.next_randao_commit,
+            latest_strong_beacon: state_delta.global_economics.latest_strong_beacon,
+            latest_strong_beacon_round: state_delta.global_economics.latest_strong_beacon_round,
+            settled_strong_beacon: settled_strong_beacon.clone(),
+        };
+        let _ = pending.accepted_txs;
+        let simplex_block = QtnSimplexBlock {
+            epoch: context.round.epoch().get(),
+            view: context.round.view().get(),
+            parent_view: context.parent.0.get(),
+            parent_digest: ByteArray::new(parent_arr),
+            proposer_pk: ByteArray::new(*context.leader.as_array()),
+            proposer_account: pending.proposer_account,
+            height: ledger_block.height,
+            timestamp_unix_ms: ledger_block.timestamp_unix_ms,
+            block_entropy: ByteArray::new(ledger_block.block_entropy),
+            system_ops: Vec::new(),
+            txs: Vec::new(),
+            expected_block_state_root: ByteArray::new(ledger_block.block_state_root),
+            expected_header_hash: ByteArray::new(header_hash),
+            randao_reveal: ledger_block.pos_seal.randao_reveal,
+            next_randao_commit: ledger_block.pos_seal.next_randao_commit,
+            latest_strong_beacon: state_delta.global_economics.latest_strong_beacon,
+            latest_strong_beacon_round: state_delta.global_economics.latest_strong_beacon_round,
+            settled_strong_beacon,
+            chain_id: self.template.chain_id.clone(),
+            header: Some(header),
+            canonical_sys_ops,
+            canonical_txs,
+            detached_witnesses: Some(witnesses),
+        };
+        let digest = simplex_block.digest();
+        self.snapshots.insert(
+            digest,
+            BlockAnchorMeta {
+                height: ledger_block.height,
+                last_block_timestamp_ms: ledger_block.timestamp_unix_ms,
+            },
+        );
+        self.parent_received_instant
+            .entry(digest)
+            .or_insert_with(std::time::Instant::now);
+        self.verified_blocks.insert(
+            digest,
+            CachedBlock {
+                simplex_block: simplex_block.clone(),
+                ledger_block,
+                state_delta,
+            },
+        );
+        Some((digest, simplex_block, header_hash))
+    }
+
+    #[cfg(test)]
+    pub(super) fn build_proposal(
+        &mut self,
+        context: &SimplexContext<Sha256Digest, MlDsa65PublicKey>,
+    ) -> Option<(Sha256Digest, QtnSimplexBlock)> {
+        let pending = self.prepare_proposal(context)?;
+        let (digest, block, _) = self.finish_proposal(context, pending, None)?;
+        Some((digest, block))
+    }
+
+    pub(super) fn prepare_standalone_verification_with_mode(
+        &mut self,
+        block: &QtnSimplexBlock,
+        need_standalone_v8: bool,
+        witness_free_replay: bool,
+    ) -> Result<Option<PreparedSimplexBlock>, String> {
+        block.verify_envelope(&self.scheme, &self.template.chain_id, witness_free_replay)?;
+        let (reconstructed_sys_ops, reconstructed_txs) = if witness_free_replay {
+            (
+                block.reconstruct_witness_free_system_ops()?,
+                block.reconstruct_witness_free_txs()?,
+            )
+        } else {
+            (block.reconstruct_system_ops()?, block.reconstruct_txs()?)
+        };
+        if reconstructed_sys_ops.iter().any(|op| {
+            !matches!(
+                op,
+                SystemOp::Threshold { .. }
+                    | SystemOp::EnqueueGatewayOrder { .. }
+                    | SystemOp::SubmitBeaconSeed { .. }
+                    | SystemOp::SubmitEphemeralBeaconSeed { .. }
+                    | SystemOp::RegisterBeaconPkBatch { .. }
+                    | SystemOp::SettleEphemeralBeaconRound { .. }
+                    | SystemOp::RegisterVetKdMaster { .. }
+                    | SystemOp::TransitionVetKdMasterStatus { .. }
+                    | SystemOp::CompleteVetKdBatchHandover { .. }
+                    | SystemOp::ReplenishVetKdMasterPool { .. }
+            )
+        }) {
+            return Err("unauthorized standalone operation in Simplex proposal".into());
+        }
+        if cbor2::serialized_size(block).map_err(|e| e.to_string())?
+            > (MAX_BACKFILL_MSG_BYTES - 256 * 1024) as u64
+        {
+            return Err("oversized Simplex proposal".into());
+        }
+        let digest = block.digest();
+        if self.verified_blocks.contains_key(&digest) {
+            return Ok(None);
+        }
+        let parent_digest = Sha256Digest::from(*block.parent_digest);
+        let parent_meta = *self
+            .snapshots
+            .get(&parent_digest)
+            .ok_or("MISSING_PARENT_SNAPSHOT")?;
+        if block.height != parent_meta.height.saturating_add(1) {
+            return Err("SIMPLEX_VERIFY: non-contiguous block height".into());
+        }
+        if block.timestamp_unix_ms <= parent_meta.last_block_timestamp_ms {
+            return Err(
+                "SIMPLEX_VERIFY: block timestamp must strictly exceed parent timestamp".into(),
+            );
+        }
+        let randao_pair =
+            if *block.randao_reveal != [0u8; 32] || *block.next_randao_commit != [0u8; 32] {
+                Some((*block.randao_reveal, *block.next_randao_commit))
+            } else {
+                None
+            };
+        let prepared = self.with_parent_chain(parent_digest, |chain| {
+            chain.prepare_simplex_block_speculative_with_randao_mode(
+                block.proposer_account,
+                block.height,
+                block.timestamp_unix_ms,
+                block.view,
+                *block.block_entropy,
+                randao_pair,
+                reconstructed_sys_ops,
+                reconstructed_txs,
+                need_standalone_v8,
+                witness_free_replay,
+                block
+                    .header
+                    .as_ref()
+                    .and_then(|h| h.settled_strong_beacon.as_ref()),
+            )
+        })?;
+        Ok(Some(prepared))
+    }
+
+    pub(super) fn finish_standalone_verification(
+        &mut self,
+        block: &QtnSimplexBlock,
+        prepared: PreparedSimplexBlock,
+        external_commitments: Option<ExternalBlockCommitments>,
+    ) -> Result<Sha256Digest, String> {
+        let digest = block.digest();
+        if self.verified_blocks.contains_key(&digest) {
+            return Ok(digest);
+        }
+        let (recomputed, state_delta) =
+            prepared.seal_standalone(&self.template.chain_id, external_commitments)?;
+        verify_block_body_and_invariants(&recomputed, None)?;
+        let expected_settled_sb = state_delta
+            .beacon_entries
+            .values()
+            .filter_map(|opt| match opt {
+                Some(qtn_core::state_delta::BeaconNamespaceEntry::StrongBeacon {
+                    strong_beacon,
+                }) => Some(strong_beacon),
+                _ => None,
+            })
+            .max_by_key(|record| record.round)
+            .cloned();
+        if (!block.chain_id.is_empty() && block.chain_id != self.template.chain_id)
+            || recomputed.block_entropy != *block.block_entropy
+            || recomputed.pos_seal.randao_reveal != block.randao_reveal
+            || recomputed.pos_seal.next_randao_commit != block.next_randao_commit
+            || block.latest_strong_beacon != state_delta.global_economics.latest_strong_beacon
+            || block.latest_strong_beacon_round
+                != state_delta.global_economics.latest_strong_beacon_round
+            || block.settled_strong_beacon != expected_settled_sb
+        {
+            return Err(
+                "SIMPLEX_VERIFY: recomputed RANDAO / StrongBeacon header fields mismatch".into(),
+            );
+        }
+        if recomputed.block_state_root != *block.expected_block_state_root {
+            return Err("SIMPLEX_VERIFY: recomputed V8 block_state_root mismatch".into());
+        }
+        if recomputed.header_hash() != *block.expected_header_hash {
+            return Err("SIMPLEX_VERIFY: recomputed header_hash mismatch".into());
+        }
+        if !block.matches_ledger_roots(&recomputed) {
+            return Err(
+                "SIMPLEX_VERIFY: recomputed SimplexHeader subtree/state roots mismatch".into(),
+            );
+        }
+        self.snapshots.insert(
+            digest,
+            BlockAnchorMeta {
+                height: recomputed.height,
+                last_block_timestamp_ms: recomputed.timestamp_unix_ms,
+            },
+        );
+        self.parent_received_instant
+            .entry(digest)
+            .or_insert_with(std::time::Instant::now);
+        self.verified_blocks.insert(
+            digest,
+            CachedBlock {
+                simplex_block: block.clone(),
+                ledger_block: recomputed,
+                state_delta,
+            },
+        );
+        Ok(digest)
+    }
+
+    pub(super) fn verify_standalone_block(&mut self, block: &QtnSimplexBlock) -> Result<Sha256Digest, String> {
+        self.verify_standalone_block_with_mode(block, false)
+    }
+
+    pub(super) fn verify_standalone_block_with_mode(
+        &mut self,
+        block: &QtnSimplexBlock,
+        witness_free_replay: bool,
+    ) -> Result<Sha256Digest, String> {
+        let digest = block.digest();
+        if let Some(cached) = self.verified_blocks.get(&digest) {
+            // Only the header is hashed. A different envelope needs its own checks.
+            if cached.simplex_block != *block {
+                block.verify_envelope(
+                    &self.scheme,
+                    &self.template.chain_id,
+                    witness_free_replay,
+                )?;
+            }
+            return Ok(digest);
+        }
+        if self.require_external_commitments {
+            return Err(
+                "SIMPLEX_VERIFY: external storage commitments required (block not preverified)"
+                    .into(),
+            );
+        }
+        let Some(prepared) =
+            self.prepare_standalone_verification_with_mode(block, true, witness_free_replay)?
+        else {
+            return Ok(digest);
+        };
+        self.finish_standalone_verification(block, prepared, None)
+    }
+}

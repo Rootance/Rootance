@@ -180,17 +180,19 @@ fn wave_l1_4_primary_backup_silent_dedup_failover_ghost_batch_and_prebuilt_propo
         {
             let bs_primary = states[primary].lock().unwrap().batch_store.clone();
             let bs_backup = states[backup].lock().unwrap().batch_store.clone();
-            assert_eq!(bs_primary.lock().unwrap().broadcast_count, 1);
+            let (primary_sent, _, _) = bs_primary.lock().unwrap().stats();
+            let (backup_sent, failovers, deduplicated) = bs_backup.lock().unwrap().stats();
+            assert_eq!(primary_sent, 1);
             assert!(
-                bs_backup.lock().unwrap().backup_silent_dedup_count >= 1,
+                deduplicated >= 1,
                 "backup validator must silently deduplicate primary's micro-batch"
             );
             assert_eq!(
-                bs_backup.lock().unwrap().backup_failover_broadcast_count,
+                failovers,
                 0,
                 "backup validator must emit 0 duplicate broadcasts when primary is healthy"
             );
-            assert_eq!(bs_backup.lock().unwrap().broadcast_count, 0);
+            assert_eq!(backup_sent, 0);
         }
 
         // 2. Crash/partition primary's micro-batch actor: backup automatically takes over
@@ -214,8 +216,9 @@ fn wave_l1_4_primary_backup_silent_dedup_failover_ghost_batch_and_prebuilt_propo
 
         {
             let bs_backup = states[backup].lock().unwrap().batch_store.clone();
+            let (_, failovers, _) = bs_backup.lock().unwrap().stats();
             assert_eq!(
-                bs_backup.lock().unwrap().backup_failover_broadcast_count,
+                failovers,
                 1,
                 "backup validator must broadcast failover MicroBatch after 250 ms primary silence"
             );
@@ -306,7 +309,7 @@ fn wave_l1_4_primary_backup_silent_dedup_failover_ghost_batch_and_prebuilt_propo
             let backup_batches: Vec<MicroBatch> = {
                 let bs_arc = states[backup].lock().unwrap().batch_store.clone();
                 let bs = bs_arc.lock().unwrap();
-                bs.batches.values().map(|e| e.batch.clone()).collect()
+                bs.snapshot_batches()
             };
             let bs_arc = states[leader2_idx].lock().unwrap().batch_store.clone();
             let mut bs = bs_arc.lock().unwrap();

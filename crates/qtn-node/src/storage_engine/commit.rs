@@ -1,0 +1,631 @@
+use super::*;
+
+impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, S> {
+    /// Phase 1 of the speculative consensus pipeline (`RFC-002 §4.1`):
+    /// builds a speculative `MerkleizedBatch` on top of either the committed `QtnStateDb` head or
+    /// an uncommitted `parent_simplex_digest` fork batch, returning `(prep_token, ExternalBlockCommitments)`
+    /// containing the exact `QtnStateDb::root()`, `BlockMmb::root()`, and `CtMmb::root()`.
+    pub async fn prepare_speculative_block(
+        &mut self,
+        parent_simplex_digest: [u8; 32],
+        height: u64,
+        delta: &StateDelta,
+    ) -> Result<(u64, ExternalBlockCommitments), String> {
+        self.check_not_poisoned()?;
+        let committed_height = self.committed_height();
+        let committed_digest = self
+            .commit_anchor
+            .as_ref()
+            .map_or([0u8; 32], |a| *a.simplex_digest);
+
+        let (
+            mut qmdb_unmerkleized,
+            mut mtc_frontier,
+            parent_ct_journal_ordinals,
+            parent_header_log_frontier,
+            parent_block_mmb_leaves,
+            block_mmb_root_arr,
+        ) = if height == committed_height + 1 && parent_simplex_digest == committed_digest {
+            let f = self.header_log.frontier();
+            (
+                self.try_db_ref()?.new_batch(),
+                self.mtc_store.inner().frontier(),
+                self.mtc_journal_ordinals,
+                f,
+                f.tree_size,
+                f.root_hash(),
+            )
+        } else if let Some(parent) = self.speculative_batches.get(&parent_simplex_digest) {
+            if parent.height + 1 != height {
+                return Err(format!(
+                    "speculative parent height mismatch: parent {} vs child {}",
+                    parent.height, height
+                ));
+            }
+            let f = parent.post_header_log_frontier;
+            (
+                parent.qmdb_batch.new_batch::<Sha256>(),
+                parent.post_mtc_frontier,
+                parent.post_ct_journal_ordinals,
+                f,
+                f.tree_size,
+                f.root_hash(),
+            )
+        } else if committed_height == 0 && height == 1 {
+            // Genesis-only fallback when height == 1 on an unseeded or freshly opened store.
+            let f = self.header_log.frontier();
+            (
+                self.try_db_ref()?.new_batch(),
+                self.mtc_store.inner().frontier(),
+                self.mtc_journal_ordinals,
+                f,
+                f.tree_size,
+                f.root_hash(),
+            )
+        } else {
+            return Err(format!(
+                "missing speculative or committed parent {} for height #{} (committed #{})",
+                hex::encode(parent_simplex_digest),
+                height,
+                committed_height
+            ));
+        };
+
+        for (track, entry) in &delta.appended_mtc_entries {
+            mtc_frontier.append_entry(*track, entry)?;
+        }
+        let ct_mmb_leaves = mtc_frontier.total_leaves();
+        let ct_mmb_root_arr: [u8; 32] = mtc_frontier.ct_commitment_root();
+        let post_ct_journal_ordinals = parent_ct_journal_ordinals
+            .checked_add(delta.appended_mtc_entries.len() as u64)
+            .ok_or_else(|| "MtcTiledLogStore journal ordinal overflow".to_string())?;
+
+        let next_block_mmb_leaves = parent_block_mmb_leaves
+            .checked_add(1)
+            .ok_or_else(|| "BlockMmb leaf count overflow".to_string())?;
+        let wal_meta = WalCommitMeta {
+            height,
+            block_mmb_leaves: next_block_mmb_leaves,
+            ct_mmb_leaves,
+            ct_mmb_root: ByteArray::new(ct_mmb_root_arr),
+            ct_journal_ordinals: post_ct_journal_ordinals,
+        };
+        let wal_meta_bytes = cbor2::to_canonical_vec(&wal_meta)
+            .map_err(|e| format!("encode speculative WalCommitMeta: {e}"))?;
+
+        for (k, opt_v) in delta.to_kv_writes()? {
+            qmdb_unmerkleized = qmdb_unmerkleized.write(FixedBytes::new(k), opt_v);
+        }
+        let qmdb_batch = qmdb_unmerkleized
+            .with_metadata(Some(wal_meta_bytes))
+            .merkleize(self.try_db_ref()?)
+            .await
+            .map_err(|e| format!("speculative QtnStateDb merkleize failed: {e}"))?;
+        let state_root_arr: [u8; 32] = qmdb_batch.root().into();
+
+        let token = self.next_prep_token;
+        self.next_prep_token = self.next_prep_token.saturating_add(1);
+        if self.prepared_batches.len() >= 128 {
+            if let Some(&oldest) = self.prepared_batches.keys().next() {
+                self.prepared_batches.remove(&oldest);
+            }
+        }
+        self.prepared_batches.insert(
+            token,
+            PreparedSpeculativeBatch {
+                height,
+                parent_simplex_digest,
+                qmdb_batch,
+                post_mtc_frontier: mtc_frontier,
+                post_ct_journal_ordinals,
+                parent_header_log_frontier,
+            },
+        );
+
+        Ok((
+            token,
+            ExternalBlockCommitments {
+                state_root: state_root_arr,
+                block_mmb_root: block_mmb_root_arr,
+                ct_mmb_root: ct_mmb_root_arr,
+            },
+        ))
+    }
+
+    /// Discards an unsealed speculative batch created by [`Self::prepare_speculative_block`] when
+    /// block verification or proposal sealing fails, avoiding bounded-cache churn.
+    pub fn discard_prepared_batch(&mut self, prep_token: u64) -> bool {
+        self.prepared_batches.remove(&prep_token).is_some()
+    }
+
+    /// Phase 2 of the speculative consensus pipeline (`RFC-002 §4.1`):
+    /// binds the sealed `(simplex_digest, header_hash)` to `prep_token` so descendant proposals
+    /// can chain onto it and `commit_block` can commit it directly without re-hashing.
+    pub fn register_speculative_block(
+        &mut self,
+        prep_token: u64,
+        simplex_digest: [u8; 32],
+        header_hash: [u8; 32],
+    ) -> Result<(), String> {
+        self.check_not_poisoned()?;
+        let Some(prep) = self.prepared_batches.remove(&prep_token) else {
+            return Err(format!("unknown speculative prep_token {prep_token}"));
+        };
+        let _ = prep.parent_simplex_digest;
+        let mut post_header_log_frontier = prep.parent_header_log_frontier;
+        post_header_log_frontier.append_leaf_hash(l1_header_leaf_hash(&simplex_digest))?;
+
+        self.speculative_batches.insert(
+            simplex_digest,
+            RegisteredSpeculativeBatch {
+                height: prep.height,
+                header_hash,
+                qmdb_batch: prep.qmdb_batch,
+                post_mtc_frontier: prep.post_mtc_frontier,
+                post_ct_journal_ordinals: prep.post_ct_journal_ordinals,
+                post_header_log_frontier,
+            },
+        );
+        Ok(())
+    }
+
+    /// Executes the 5-step atomic commit across `BlockMmb`, `CtMmb`, `BlockArchive`, `QtnStateDb`
+    /// (the authoritative WAL Commit Point), and `HeadMeta`, plus periodic `sync_boundary` pruning
+    /// and recovery-watermark `sync()` (`RFC-002 §5.2`).
+    ///
+    /// Reuses the cached speculative `MerkleizedBatch` when available (zero re-merkleization!).
+    pub async fn commit_block(
+        &mut self,
+        finalized: FinalizedBlockArchive<'_>,
+        delta: &StateDelta,
+    ) -> Result<StorageCommitSummary, String> {
+        // Split transient `(MlDsa65Certificate, DetachedWitnessBundle)` into `PrunableAuthArchive`
+        // while keeping `BlockArchive` witness-free and cert-free (`RFC-004` §4.3).
+        let (cold_block_bytes, hot_auth_rec) = match cbor2::from_slice::<
+            crate::consensus_node::QtnSimplexBlock,
+        >(finalized.simplex_block)
+        {
+            Ok(mut parsed_blk) => {
+                let detached_witnesses = parsed_blk.detached_witnesses.take();
+                let cold_bytes = cbor2::to_canonical_vec(&parsed_blk)
+                    .map_err(|e| format!("encode witness-stripped QtnSimplexBlock: {e}"))?;
+                (
+                    cold_bytes,
+                    StoredHotAuthRecord {
+                        simplex_finality_cert: ByteBuf::from(finalized.certificate.to_vec()),
+                        detached_witnesses,
+                    },
+                )
+            }
+            Err(_) => (
+                finalized.simplex_block.to_vec(),
+                StoredHotAuthRecord {
+                    simplex_finality_cert: ByteBuf::from(finalized.certificate.to_vec()),
+                    detached_witnesses: None,
+                },
+            ),
+        };
+        self.commit_pre_split(
+            finalized.ledger_block,
+            finalized.simplex_digest,
+            finalized.certified_digest,
+            delta,
+            cold_block_bytes,
+            hot_auth_rec,
+        )
+        .await
+    }
+
+    /// The live committer owns the block and can detach its witnesses before
+    /// the only serialization. The original block header remains available.
+    pub(crate) async fn commit_entry(
+        &mut self,
+        entry: &mut crate::consensus_node::FinalizedSimplexEntry,
+        delta: &StateDelta,
+    ) -> Result<StorageCommitSummary, String> {
+        let witnesses = entry.simplex_block.detached_witnesses.take();
+        let cold = cbor2::to_canonical_vec(&entry.simplex_block)
+            .map_err(|e| format!("encode cold Simplex block: {e}"))?;
+        let hot = StoredHotAuthRecord {
+            simplex_finality_cert: std::mem::take(&mut entry.encoded_certificate).into(),
+            detached_witnesses: witnesses,
+        };
+        self.commit_pre_split(
+            &entry.ledger_block,
+            crate::consensus_node::digest_bytes(&entry.digest),
+            crate::consensus_node::digest_bytes(&entry.certified_digest),
+            delta,
+            cold,
+            hot,
+        )
+        .await
+    }
+
+    pub(super) async fn commit_pre_split(
+        &mut self,
+        blk: &FinalizedPublicBlock,
+        simplex_digest: [u8; 32],
+        certified_digest: [u8; 32],
+        delta: &StateDelta,
+        cold_block_bytes: Vec<u8>,
+        hot_auth_rec: StoredHotAuthRecord,
+    ) -> Result<StorageCommitSummary, String> {
+        self.check_not_poisoned()?;
+        let height = blk.height;
+        let hdr = blk.header_hash();
+
+        // Idempotent guard if an already-committed block is re-delivered.
+        if let Some(anchor) = &self.commit_anchor {
+            if height <= anchor.height {
+                return Ok(StorageCommitSummary {
+                    height: anchor.height,
+                    state_root: self.try_state_root()?,
+                    block_mmb_root: self.block_mmb_root()?,
+                    block_mmb_leaves: self.try_block_mmb_leaves()?,
+                    ct_mmb_root: self.ct_mmb_root()?,
+                    ct_mmb_leaves: self.try_ct_mmb_leaves()?,
+                });
+            }
+            if height != anchor.height + 1 {
+                return Err(format!(
+                    "non-contiguous commit_block: store at #{}, got #{}",
+                    anchor.height, height
+                ));
+            }
+        } else if height != 1 {
+            return Err(format!(
+                "commit_block on unseeded store expected height #1, got #{height}"
+            ));
+        }
+
+        // Pre-validate `StoredBlockRecord` size AND verify any leftover uncommitted Window-A
+        // archive entry BEFORE mutating any pillar! Because Commonware's `Archive::put` is a
+        // silent no-op when `height` already exists, a conflicting Window-A entry MUST fail
+        // loudly here instead of silently persisting the wrong block.
+        let expected_block_leaf_idx = self.try_block_mmb_leaves()?;
+        let rec = StoredBlockRecord {
+            summary: blk.to_summary(format!("simplex-h{height}")),
+            simplex_finality_cert: ByteBuf::new(),
+            block_mmb_leaf_index: expected_block_leaf_idx,
+            simplex_digest: ByteArray::new(simplex_digest),
+            simplex_block: ByteBuf::from(cold_block_bytes),
+            certified_digest: ByteArray::new(certified_digest),
+        };
+        rec.validate_encoded_size()?;
+
+        let archive_already_present = match self
+            .try_archive_ref()?
+            .get_by_index(height)
+            .await
+            .map_err(|e| format!("BlockArchive Window-A pre-check #{height} failed: {e}"))?
+        {
+            Some(existing) => {
+                let hdr_hex = hex::encode(hdr);
+                if *existing.simplex_digest != simplex_digest
+                    || existing.summary.header_hash_hex != hdr_hex
+                    || existing.simplex_block != rec.simplex_block
+                    || existing.certified_digest != rec.certified_digest
+                    || existing.block_mmb_leaf_index != expected_block_leaf_idx
+                {
+                    return Err(format!(
+                        "WINDOW_A_ARCHIVE_MISMATCH: BlockArchive already holds a different uncommitted record at height #{height} (existing digest={}, incoming digest={})",
+                        hex::encode(*existing.simplex_digest),
+                        hex::encode(simplex_digest),
+                    ));
+                }
+                true
+            }
+            None => false,
+        };
+
+        // Window A can leave either archive ahead independently. Check before
+        // touching any journal, including an incoming block with no hot data.
+        let hot_already_present = if let Some(old) = self
+            .try_auth_archive_ref()?
+            .get(ArchiveIdentifier::Index(height))
+            .await
+            .map_err(|e| format!("PrunableAuthArchive Window-A pre-check #{height} failed: {e}"))?
+        {
+            if old.detached_witnesses != hot_auth_rec.detached_witnesses
+                || old.simplex_finality_cert != hot_auth_rec.simplex_finality_cert
+            {
+                return Err(format!("WINDOW_A_HOT_AUTH_MISMATCH at height #{height}"));
+            }
+            true
+        } else {
+            false
+        };
+
+        let cached = self
+            .speculative_batches
+            .remove(&simplex_digest)
+            .filter(|c| {
+                c.height == height
+                    && c.header_hash == hdr
+                    && self
+                        .db
+                        .as_ref()
+                        .is_some_and(|db| db.validate_batch(&c.qmdb_batch).is_ok())
+            });
+
+        // Pre-verify `blk.ct_mmb_root` unconditionally in release builds BEFORE mutating
+        // `BlockMmb` or `MtcTiledLogStore` (`S07`):
+        let expected_post_ct_root = if let Some(ref c) = cached {
+            c.post_mtc_frontier.ct_commitment_root()
+        } else {
+            let mut frontier = self.mtc_store.inner().frontier();
+            for (track, entry) in &delta.appended_mtc_entries {
+                frontier.append_entry(*track, entry)?;
+            }
+            frontier.ct_commitment_root()
+        };
+        if expected_post_ct_root != blk.ct_mmb_root {
+            return Err(format!(
+                "CT_MMB_ROOT_MISMATCH: finalized block #{} carries ct_mmb_root={}, computed frontier={}",
+                height,
+                hex::encode(blk.ct_mmb_root),
+                hex::encode(expected_post_ct_root),
+            ));
+        }
+
+        // =====================================================================
+        // Step 1: Stage the finalized Simplex digest at leaf H - 1.
+        // =====================================================================
+        self.append_header_digest(&simplex_digest, false).await?;
+        if let Some(ref c) = cached {
+            if self.header_log.root_hash() != c.post_header_log_frontier.root_hash() {
+                self.poisoned = true;
+                return Err("HEADER_LOG_SPECULATIVE_FRONTIER_MISMATCH".into());
+            }
+        }
+
+        // =====================================================================
+        // Step 2: Stage the ordered MTC journal frames and update both tiled logs.
+        // =====================================================================
+        let sealed_counts = |store: &MtcTiledLogStore| {
+            [
+                MtcCaTrack::TrackAPublicWebPki,
+                MtcCaTrack::TrackBSovereignAgent,
+            ]
+            .map(|track| store.current_log(track).tree_size() / 256)
+        };
+        let old_seals = sealed_counts(&self.mtc_store);
+        self.append_mtc_entries(&delta.appended_mtc_entries, false)
+            .await?;
+        let actual_post_ct_root = self.mtc_store.ct_mmb_root();
+        if actual_post_ct_root != blk.ct_mmb_root {
+            self.poisoned = true;
+            return Err(format!(
+                "CT_MMB_ROOT_POST_APPEND_MISMATCH: store ct_mmb_root={} != block #{} ct_mmb_root={}",
+                hex::encode(actual_post_ct_root),
+                height,
+                hex::encode(blk.ct_mmb_root),
+            ));
+        }
+        if let Some(ref c) = cached {
+            if actual_post_ct_root != c.post_mtc_frontier.ct_commitment_root() {
+                self.poisoned = true;
+                return Err("CT_MMB_ROOT_SPECULATIVE_FRONTIER_MISMATCH".into());
+            }
+        }
+
+        let block_mmb_leaves = self.try_block_mmb_leaves()?;
+        let block_mmb_root = self.block_mmb_root()?;
+        let ct_mmb_leaves = self.try_ct_mmb_leaves()?;
+        let ct_mmb_root = self.ct_mmb_root()?;
+        let ct_mmb_root_arr: [u8; 32] = ct_mmb_root.into();
+
+        // =====================================================================
+        // Step 3: Write cold witness-free `StoredBlockRecord` to `BlockArchive` and hot
+        //         `(MlDsa65Certificate, DetachedWitnessBundle)` to `PrunableAuthArchive` & sync.
+        // =====================================================================
+        if !archive_already_present {
+            let arch = self.take_archive()?;
+            let arch = match arch
+                .put(height, FixedBytes::new(simplex_digest), &rec)
+                .await
+            {
+                Ok(a) => a,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("BlockArchive put #{height} failed: {e}"));
+                }
+            };
+            self.archive = Some(arch);
+        }
+        let write_hot = !hot_already_present
+            && (!hot_auth_rec.simplex_finality_cert.is_empty()
+                || hot_auth_rec.detached_witnesses.is_some());
+        if write_hot {
+            let arch = self.take_auth_archive()?;
+            self.auth_archive = Some(
+                arch.put(height, FixedBytes::new(simplex_digest), &hot_auth_rec)
+                    .await
+                    .map_err(|e| {
+                        self.poisoned = true;
+                        format!("PrunableAuthArchive put #{height} failed: {e}")
+                    })?,
+            );
+        }
+        // All four pre-WAL writes must be durable before QMDB can advance.
+        // A failed or cancelled barrier leaves the engine unusable until reopen.
+        let header = self.take_header_journal()?;
+        let mtc = self.take_mtc_journal()?;
+        let cold = self.take_archive()?;
+        let hot = self.take_auth_archive()?;
+        self.poisoned = true;
+        let (header, mtc, cold, hot) = futures::try_join!(
+            async { header.sync().await.map_err(|e| format!("header sync: {e}")) },
+            async {
+                if delta.appended_mtc_entries.is_empty() {
+                    Ok(mtc)
+                } else {
+                    mtc.sync().await.map_err(|e| format!("MTC sync: {e}"))
+                }
+            },
+            async {
+                if archive_already_present {
+                    Ok(cold)
+                } else {
+                    cold.sync()
+                        .await
+                        .map_err(|e| format!("BlockArchive sync: {e}"))
+                }
+            },
+            async {
+                if write_hot {
+                    hot.sync().await.map_err(|e| format!("hot auth sync: {e}"))
+                } else {
+                    Ok(hot)
+                }
+            },
+        )?;
+        self.header_journal = Some(header);
+        self.mtc_journal = Some(mtc);
+        self.archive = Some(cold);
+        self.auth_archive = Some(hot);
+        self.poisoned = false;
+
+        // =====================================================================
+        // Step 4 (Authoritative WAL Commit Point): Apply `QtnStateDb` batch + `commit().await`.
+        // =====================================================================
+        let qmdb_batch = match cached {
+            Some(c) => c.qmdb_batch,
+            None => {
+                let wal_meta = WalCommitMeta {
+                    height,
+                    block_mmb_leaves,
+                    ct_mmb_leaves,
+                    ct_mmb_root: ByteArray::new(ct_mmb_root_arr),
+                    ct_journal_ordinals: self.mtc_journal_ordinals,
+                };
+                let wal_meta_bytes = cbor2::to_canonical_vec(&wal_meta)
+                    .map_err(|e| format!("encode WalCommitMeta: {e}"))?;
+                let mut batch = self.try_db_ref()?.new_batch();
+                for (k, opt_v) in delta.to_kv_writes()? {
+                    batch = batch.write(FixedBytes::new(k), opt_v);
+                }
+                batch
+                    .with_metadata(Some(wal_meta_bytes))
+                    .merkleize(self.try_db_ref()?)
+                    .await
+                    .map_err(|e| format!("QtnStateDb merkleize failed: {e}"))?
+            }
+        };
+
+        let db = self.take_db()?;
+        let db = match db.apply_batch(qmdb_batch).await {
+            Ok(d) => d,
+            Err(e) => {
+                self.poisoned = true;
+                return Err(format!("QtnStateDb apply_batch #{height} failed: {e}"));
+            }
+        };
+        let mut db = match db.commit().await {
+            Ok(d) => d,
+            Err(e) => {
+                self.poisoned = true;
+                return Err(format!("QtnStateDb commit #{height} failed: {e}"));
+            }
+        };
+        let state_root = db.root();
+        let state_root_arr: [u8; 32] = state_root.into();
+
+        // =====================================================================
+        // Step 5: Periodic `sync_boundary` pruning + `db.sync()` recovery-watermark advancement,
+        //         then mirror `CommitAnchor` into `HeadMeta`.
+        // =====================================================================
+        let prune_interval = self.profile.prune_interval_blocks();
+        let do_periodic_maintenance = height.is_multiple_of(prune_interval);
+        if do_periodic_maintenance {
+            let boundary = db.sync_boundary();
+            if *boundary > 0 {
+                db = match db.prune(boundary).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        self.poisoned = true;
+                        return Err(format!("QtnStateDb prune({boundary:?}) failed: {e}"));
+                    }
+                };
+            }
+            // Advance `variable::Journal` recovery watermark and persist grafted bitmap metadata
+            // so cold restarts never replay an unbounded commit tail.
+            db = match db.sync().await {
+                Ok(d) => d,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("QtnStateDb periodic sync #{height} failed: {e}"));
+                }
+            };
+        }
+        self.db = Some(db);
+
+        if do_periodic_maintenance {
+            if let ArchiveMode::ValidatorPrunable { retention_blocks } = self.profile.archive_mode()
+            {
+                if height > retention_blocks {
+                    let arch = self.take_archive()?;
+                    match arch.prune_if_supported(height - retention_blocks).await {
+                        Ok(a) => self.archive = Some(a),
+                        Err(e) => {
+                            self.poisoned = true;
+                            return Err(format!("BlockArchive prune failed: {e}"));
+                        }
+                    }
+                }
+            }
+            if height > AUTH_HOT_RETENTION_BLOCKS && self.max_landmark_covered_height() > 0 {
+                let target_cutoff = height - AUTH_HOT_RETENTION_BLOCKS;
+                let _ = self.prune_hot_auth_up_to_nosync(target_cutoff).await?;
+            }
+        }
+
+        // Evict stale speculative sibling batches at or below `height`.
+        self.speculative_batches.retain(|_, b| b.height > height);
+        self.prepared_batches.retain(|_, b| b.height > height);
+
+        let block_mmb_root_arr: [u8; 32] = block_mmb_root.into();
+        let anchor = CommitAnchor {
+            height,
+            header_hash: ByteArray::new(hdr),
+            simplex_digest: ByteArray::new(simplex_digest),
+            state_root: ByteArray::new(state_root_arr),
+            block_mmb_leaves,
+            block_mmb_root: ByteArray::new(block_mmb_root_arr),
+            ct_mmb_leaves,
+            ct_mmb_root: ByteArray::new(ct_mmb_root_arr),
+        };
+        let anchor_bytes =
+            cbor2::to_canonical_vec(&anchor).map_err(|e| format!("encode CommitAnchor: {e}"))?;
+        {
+            let mut meta = self.take_head_meta()?;
+            meta.put(meta_commit_anchor_key(), anchor_bytes);
+            self.head_meta = Some(meta);
+            self.head_dirty = true;
+            if height.is_multiple_of(16) {
+                self.flush_head().await?;
+            }
+        }
+        self.commit_anchor = Some(anchor);
+        self.checkpoint_bodies = Default::default();
+        if self.mtc_store.inner().is_disk_backed() && old_seals != sealed_counts(&self.mtc_store) {
+            self.persist_mtc_aux_metadata().await?;
+        }
+        if height.is_multiple_of(256) {
+            let _ = self.header_log.save_sealed_frontier();
+        }
+
+        Ok(StorageCommitSummary {
+            height,
+            state_root,
+            block_mmb_root,
+            block_mmb_leaves,
+            ct_mmb_root,
+            ct_mmb_leaves,
+        })
+    }
+
+    // =========================================================================
+    // Single-Hop BlockArchive & Direct Typed QtnStateDb Queries + Proofs
+    // =========================================================================
+}

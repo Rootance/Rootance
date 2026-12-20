@@ -1,0 +1,273 @@
+use super::*;
+
+impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, S> {
+    pub(super) fn take_header_journal(&mut self) -> Result<FixedJournal<E, FixedBytes<32>>, String> {
+        self.check_not_poisoned()?;
+        self.header_journal
+            .take()
+            .ok_or_else(|| "STORAGE_ENGINE_POISONED: L1HeaderTiledLog journal handle missing".into())
+    }
+
+    pub(super) async fn append_header_digest(
+        &mut self,
+        simplex_digest: &[u8; 32],
+        sync: bool,
+    ) -> Result<u64, String> {
+        let expected_pos = self.header_log.tree_size();
+        let journal = self.take_header_journal()?;
+        let (journal, pos) = match journal.append(&FixedBytes::new(*simplex_digest)).await {
+            Ok(res) => res,
+            Err(e) => {
+                self.poisoned = true;
+                return Err(format!("L1HeaderTiledLog journal append failed: {e}"));
+            }
+        };
+        if pos != expected_pos {
+            self.poisoned = true;
+            return Err(format!(
+                "L1HeaderTiledLog physical journal position {pos} != expected {expected_pos}"
+            ));
+        }
+        let journal = if sync {
+            match journal.sync().await {
+                Ok(j) => j,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("L1HeaderTiledLog journal sync failed: {e}"));
+                }
+            }
+        } else {
+            journal
+        };
+        self.header_journal = Some(journal);
+        if let Err(e) = self.header_log.append_header_digest(simplex_digest) {
+            self.poisoned = true;
+            return Err(e);
+        }
+        Ok(expected_pos)
+    }
+
+    pub(super) fn take_mtc_journal(&mut self) -> Result<VariableJournal<E, Vec<u8>>, String> {
+        self.check_not_poisoned()?;
+        self.mtc_journal
+            .take()
+            .ok_or_else(|| "STORAGE_ENGINE_POISONED: MtcTiledLogStore journal handle missing".into())
+    }
+
+    pub(super) async fn append_mtc_entries_durable(
+        &mut self,
+        entries: &[(MtcCaTrack, MtcLogEntry)],
+    ) -> Result<(), String> {
+        self.append_mtc_entries(entries, true).await
+    }
+
+    pub(super) async fn append_mtc_entries(
+        &mut self,
+        entries: &[(MtcCaTrack, MtcLogEntry)],
+        sync: bool,
+    ) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let base_ord = self.mtc_journal_ordinals;
+        let log_a_no = self.mtc_store.current_log_number(MtcCaTrack::TrackAPublicWebPki);
+        let log_b_no = self.mtc_store.current_log_number(MtcCaTrack::TrackBSovereignAgent);
+        let mut frames = Vec::with_capacity(entries.len());
+        let mut batch = MtcPendingLogBatch::new();
+        for (i, (track, entry)) in entries.iter().enumerate() {
+            let log_no = match track {
+                MtcCaTrack::TrackAPublicWebPki => log_a_no,
+                MtcCaTrack::TrackBSovereignAgent => log_b_no,
+            };
+            frames.push(encode_mtc_journal_frame(
+                base_ord + (i as u64),
+                *track,
+                log_no,
+                entry,
+            )?);
+            batch.push(*track, entry.clone());
+        }
+        // Pre-validate the entire dual-track batch BEFORE writing or syncing `mtc_journal` (`S08`):
+        self.mtc_store
+            .inner()
+            .current_log(MtcCaTrack::TrackAPublicWebPki)
+            .validate_append_batch(&batch.track_a_entries)?;
+        self.mtc_store
+            .inner()
+            .current_log(MtcCaTrack::TrackBSovereignAgent)
+            .validate_append_batch(&batch.track_b_entries)?;
+
+        let mut journal = self.take_mtc_journal()?;
+        for (i, frame) in frames.iter().enumerate() {
+            match journal.append(frame).await {
+                Ok((j, pos)) if pos == base_ord + i as u64 => journal = j,
+                Ok(_) => {
+                    self.poisoned = true;
+                    return Err("MTC physical journal position differs from ordinal".into());
+                }
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("MtcTiledLogStore journal append failed: {e}"));
+                }
+            }
+        }
+        let journal = if sync {
+            match journal.sync().await {
+                Ok(j) => j,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(format!("MtcTiledLogStore journal sync failed: {e}"));
+                }
+            }
+        } else {
+            journal
+        };
+        self.mtc_journal = Some(journal);
+        if let Err(e) = self
+            .mtc_store
+            .inner_mut()
+            .append_journaled(&batch.track_a_entries, &batch.track_b_entries)
+        {
+            self.poisoned = true;
+            return Err(e);
+        }
+        self.mtc_journal_ordinals = base_ord + (entries.len() as u64);
+        Ok(())
+    }
+
+    /// Persist the frontiers and publication history in the same Metadata sync as the anchor.
+    pub(super) async fn persist_mtc_aux_metadata(&mut self) -> Result<(), String> {
+        self.check_not_poisoned()?;
+        self.mtc_store.inner().checkpoint_journaled_tails()?;
+        let compact_anchor = self.mtc_store.inner().to_disk_anchor_bytes()?;
+        let ct_root = self.mtc_store.ct_mmb_root();
+        let ct_leaves = self.mtc_store.inner().total_active_entries();
+        let cur_h = self.committed_height();
+        let aux = PersistedEngineMtcAux {
+            committed_height: cur_h,
+            journal_ordinals: self.mtc_journal_ordinals,
+            post_ct_mmb_leaves: ct_leaves,
+            post_ct_mmb_root: ByteArray::new(ct_root),
+            portable_store_bytes: ByteBuf::from(compact_anchor),
+        };
+        let aux_bytes = cbor2::to_canonical_vec(&aux)
+            .map_err(|e| format!("encode PersistedEngineMtcAux: {e}"))?;
+        write_mtc_aux(
+            self.head_meta.as_mut().ok_or("missing HeadMeta")?,
+            aux_bytes,
+        )?;
+        let mut meta = self.take_head_meta()?;
+        if let Some(ref mut anchor) = self.commit_anchor {
+            anchor.ct_mmb_leaves = ct_leaves;
+            anchor.ct_mmb_root = ByteArray::new(ct_root);
+            let anchor_bytes = cbor2::to_canonical_vec(anchor)
+                .map_err(|e| format!("encode updated CommitAnchor: {e}"))?;
+            meta.put(meta_commit_anchor_key(), anchor_bytes);
+        }
+        match meta.sync().await {
+            Ok(m) => {
+                self.head_meta = Some(m);
+                self.head_dirty = false;
+                Ok(())
+            }
+            Err(e) => {
+                self.poisoned = true;
+                Err(format!("HeadMeta sync for PersistedEngineMtcAux failed: {e}"))
+            }
+        }
+    }
+
+    /// Mints and durably persists a cosigned `MtcCheckpoint` on `track`'s current active generation (`M08`, `S05`).
+    pub async fn mint_mtc_checkpoint_durable<F>(
+        &mut self,
+        track: MtcCaTrack,
+        timestamp_unix: u64,
+        sign_fn: F,
+    ) -> Result<qtn_core::mtc_plants::tiled_log::MtcCheckpoint, String>
+    where
+        F: FnMut(
+            &qtn_core::mtc_plants::CosignedSubtree,
+        ) -> Result<Vec<qtn_core::mtc_plants::MtcCosignature>, String>,
+    {
+        self.check_not_poisoned()?;
+        let cp = self
+            .mtc_store
+            .current_log_mut(track)
+            .mint_checkpoint(timestamp_unix, sign_fn)?;
+        self.persist_mtc_aux_metadata().await?;
+        Ok(cp)
+    }
+
+    /// Local operator trust only. Never accept public keys from a checkpoint RPC.
+    pub fn pin_mtc_cosigners(&mut self, ctx: qtn_core::mtc_plants::MtcVerifierContext) {
+        self.mtc_trust.insert(ctx.track, ctx);
+    }
+
+    /// Installs an externally assembled & verified `MtcCheckpoint` on `(track, cp.log_number)` and
+    /// durably persists it in `HeadMeta` (`M08`).
+    pub async fn publish_mtc_checkpoint_durable(
+        &mut self,
+        track: MtcCaTrack,
+        cp: qtn_core::mtc_plants::tiled_log::MtcCheckpoint,
+    ) -> Result<(), String> {
+        self.check_not_poisoned()?;
+        let log = self
+            .mtc_store
+            .log_mut(track, cp.log_number)
+            .ok_or_else(|| format!("UNKNOWN_MTC_LOG: {}/{}", track.slug(), cp.log_number))?;
+        if cp.ca_id != log.ca_id || cp.tree_size > log.tree_size() {
+            return Err("PUBLISHED_CHECKPOINT_EXCEEDS_LOG_TREE_SIZE".into());
+        }
+        let now = cp.timestamp_unix;
+        let trust = self
+            .mtc_trust
+            .get(&track)
+            .ok_or("MTC_COSIGNERS_NOT_PINNED")?;
+        log.install_checkpoint(cp, now, trust)?;
+        self.persist_mtc_aux_metadata().await
+    }
+
+    /// Allocates a new Landmark strictly up to `track`'s latest cosigned checkpoint and durably
+    /// persists it (`M06`, `M08`, `S05`).
+    pub async fn allocate_mtc_landmark_durable(
+        &mut self,
+        track: MtcCaTrack,
+        now_unix: u64,
+        max_cert_lifetime_secs: u64,
+    ) -> Result<Option<qtn_core::mtc_plants::tiled_log::MtcLandmarkRecord>, String> {
+        self.check_not_poisoned()?;
+        let rec = self.mtc_store.current_log_mut(track).allocate_landmark(
+            now_unix,
+            max_cert_lifetime_secs,
+            self.mtc_trust
+                .get(&track)
+                .ok_or("MTC_COSIGNERS_NOT_PINNED")?,
+        )?;
+        // An identical retry may be repairing an interrupted HeadMeta sync.
+        self.persist_mtc_aux_metadata().await?;
+        Ok(rec)
+    }
+
+    /// Rotates `track` to `current_log_number + 1` and durably persists the generation boundary (`S05`).
+    pub async fn rotate_mtc_log_durable(&mut self, track: MtcCaTrack) -> Result<u16, String> {
+        self.check_not_poisoned()?;
+        let next = self.mtc_store.rotate_to_next_log(track)?;
+        self.persist_mtc_aux_metadata().await?;
+        Ok(next)
+    }
+
+    /// Prunes expired non-current generations (`now_unix > max_not_after_unix`) and durably persists
+    /// their retired serial ranges (`S05`, `S06`).
+    pub async fn prune_expired_mtc_logs_durable(
+        &mut self,
+        track: MtcCaTrack,
+        now_unix: u64,
+    ) -> Result<Vec<u16>, String> {
+        self.check_not_poisoned()?;
+        let pruned = self.mtc_store.prune_expired_logs(track, now_unix)?;
+        if !pruned.is_empty() {
+            self.persist_mtc_aux_metadata().await?;
+        }
+        Ok(pruned)
+    }
+}
