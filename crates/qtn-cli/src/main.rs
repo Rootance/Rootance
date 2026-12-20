@@ -781,7 +781,7 @@ NOTE ON ACCOUNT IDS:
 COMMANDS:
   threshold status --call-id <id> --url <gateway> [--aggregate-out <agg.cbor>] [--delivery-out <proof.json>] [--validator-keys <keys.json> --chain-id <chain> [--dev]]
       Fetch the pending order or receipt and its unverified QMDB proof.
-  threshold order --cbor-file <order.cbor> --url <gateway>
+  threshold order --cbor-file <order.cbor> [--url <gateway>]
       Submit a signed protocol 21 GatewayOrder. HTTP 202 only confirms queue admission.
   keygen --alg mldsa65|es256 --out <key.json> [--cred-id <id>] [--prefix <pat>] [--suffix <pat>] [--ignore-case] [--threads <n>]
       Generate a FIPS 204 ML-DSA-65 (COSE -49, RFC 9964) or NIST P-256 ES256 (COSE -7) Passkey.
@@ -2052,6 +2052,53 @@ fn load_cert_der(path: &str) -> Result<Vec<u8>, String> {
     }
 }
 
+fn submit_threshold_order(args: &[String]) -> Result<(), String> {
+    let mut file = None;
+    let mut url = None;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(k, v)| (k, Some(v)));
+        let slot = match flag {
+            "--cbor-file" => &mut file,
+            "--url" => &mut url,
+            _ => return Err(format!("unexpected threshold order argument: {arg}")),
+        };
+        if slot.is_some() {
+            return Err(format!("duplicate threshold order option: {flag}"));
+        }
+        let value = inline
+            .or_else(|| args.next().filter(|v| !v.starts_with("--")))
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| format!("{flag} requires a value"))?;
+        *slot = Some(value);
+    }
+    let bytes = fs::read(file.ok_or("expected --cbor-file")?).map_err(|e| e.to_string())?;
+    if bytes.len() > 1024 * 1024 {
+        return Err("order exceeds 1 MiB".into());
+    }
+    let order: qtn_core::threshold::GatewayOrder =
+        cbor2::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if bytes != cbor2::to_canonical_vec(&order).map_err(|e| e.to_string())? {
+        return Err("noncanonical GatewayOrder".into());
+    }
+    let base_url = url.unwrap_or(DEFAULT_URL).trim_end_matches('/');
+    let response = http_request(
+        "POST",
+        &format!("{base_url}/chain/threshold/order"),
+        Some("application/cbor"),
+        Some("application/json"),
+        &bytes,
+    )?;
+    if !matches!(response.status, 200 | 202) {
+        return Err(format!("threshold HTTP {}", response.status));
+    }
+    let data: Value = serde_json::from_slice(&response.body).map_err(|e| e.to_string())?;
+    println!("{}", json!({"verified": false, "response": data}));
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
@@ -2069,49 +2116,27 @@ fn run() -> Result<(), String> {
 
     match args[0].as_str() {
         "threshold" => {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            let mut status_id = None;
-            let response = match args.get(1).map(String::as_str) {
-                Some("status") => {
-                    let id = get_opt_checked(&args, "--call-id")?
-                        .ok_or("expected --call-id")?
-                        .parse::<u64>()
-                        .map_err(|_| "invalid call id")?;
-                    if !(1..1 << 56).contains(&id) {
-                        return Err("invalid call id".into());
-                    }
-                    status_id = Some(id);
-                    http_until(
-                        "GET",
-                        &format!("{base_url}/chain/threshold/{id}"),
-                        None,
-                        Some("application/json"),
-                        &[],
-                        deadline,
-                    )?
-                }
-                Some("order") => {
-                    let file =
-                        get_opt_checked(&args, "--cbor-file")?.ok_or("expected --cbor-file")?;
-                    let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
-                    if bytes.len() > 1024 * 1024 {
-                        return Err("order exceeds 1 MiB".into());
-                    }
-                    let order: qtn_core::threshold::GatewayOrder =
-                        cbor2::from_slice(&bytes).map_err(|e| e.to_string())?;
-                    if bytes != cbor2::to_canonical_vec(&order).map_err(|e| e.to_string())? {
-                        return Err("noncanonical GatewayOrder".into());
-                    }
-                    http_request(
-                        "POST",
-                        &format!("{base_url}/chain/threshold/order"),
-                        Some("application/cbor"),
-                        Some("application/json"),
-                        &bytes,
-                    )?
-                }
+            match args.get(1).map(String::as_str) {
+                Some("order") => return submit_threshold_order(&args[2..]),
+                Some("status") => {}
                 _ => return Err("expected threshold status or threshold order".into()),
-            };
+            }
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let id = get_opt_checked(&args, "--call-id")?
+                .ok_or("expected --call-id")?
+                .parse::<u64>()
+                .map_err(|_| "invalid call id")?;
+            if !(1..1 << 56).contains(&id) {
+                return Err("invalid call id".into());
+            }
+            let response = http_until(
+                "GET",
+                &format!("{base_url}/chain/threshold/{id}"),
+                None,
+                Some("application/json"),
+                &[],
+                deadline,
+            )?;
             if !matches!(response.status, 200 | 202) {
                 return Err(format!("threshold HTTP {}", response.status));
             }
@@ -2123,7 +2148,6 @@ fn run() -> Result<(), String> {
                 return Err("--delivery-out and --aggregate-out must be distinct".into());
             }
             let verified_output = if let Some(file) = get_opt_checked(&args, "--validator-keys")? {
-                let id = status_id.ok_or("verification requires threshold status")?;
                 let chain = get_opt_checked(&args, "--chain-id")?.ok_or("expected --chain-id")?;
                 if delivery.is_some() && data["type"] != "receipt" {
                     return Err("wrong chain, call or receipt type".into());
@@ -2149,7 +2173,6 @@ fn run() -> Result<(), String> {
                 None
             };
             if let Some(out) = aggregate_out {
-                let id = status_id.ok_or("--aggregate-out requires threshold status")?;
                 let aggregated_share = vetkd_receipt_aggregate(&data, id)?;
                 let bytes = cbor2::to_canonical_vec(&aggregated_share).map_err(|e| e.to_string())?;
                 fs::write(out, bytes).map_err(|e| e.to_string())?;

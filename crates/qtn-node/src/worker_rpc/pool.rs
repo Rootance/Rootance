@@ -112,7 +112,7 @@ fn generate_slots<C: TrapdoorMpcChannel>(
     verify_mp12_private_openings(actor, rep, start..new_capacity)
 }
 
-fn pool_output(state: &CommitteeEpochState, headers: &Headers) -> Result<Id, String> {
+pub(super) fn pool_output(state: &CommitteeEpochState, headers: &Headers) -> Result<Id, String> {
     hash(
         "CommitteeKeys",
         &(

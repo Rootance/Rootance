@@ -53,7 +53,7 @@ mod material;
 mod slots;
 #[path = "signer_vetkd_masters.rs"]
 mod masters;
-pub(crate) use masters::{DisputeInput, StagedMasterPoolInfo};
+pub(crate) use masters::{DisputeInput, RotationCleanup, StagedMasterPoolInfo};
 
 const VAULT_MAGIC: &[u8; 8] = b"QTNVLT21";
 const VAULT_FORMAT_VERSION: u16 = 27;
@@ -1568,7 +1568,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 return Err("rollback or foreign vault".into());
             }
         }
-        self.retry_slot_chunk_cleanup_best_effort().await?;
+        self.retry_slot_chunk_cleanup().await?;
         if watermarks.is_none()
             && observed.is_none()
             && self.verified_checkpoint()? == Some((h, digest, usage, scope))
@@ -1577,15 +1577,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
         self.retire_allocations(Some(h)).await?;
         self.expire_disputes(h).await?;
-        if let Err(err) = self.expire_vetkd_slots(h, observed).await {
-            if err.contains("VETKD_CHUNK_CLEANUP_PENDING") {
-                eprintln!(
-                    "[signer-vault] deferred expired slot chunk cleanup during checkpoint: {err}"
-                );
-            } else {
-                return Err(err);
-            }
-        }
+        self.expire_vetkd_slots(h, observed).await?;
         let mut meta = self.take_vault_meta()?;
         self.poisoned = true;
 

@@ -50,6 +50,8 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 mod lifecycle;
+#[cfg(test)]
+pub(crate) mod maintenance_tests;
 mod pool;
 pub use pool::LOW_WATER as VETKD_LOW_WATER;
 pub(crate) mod sample_g;
@@ -1925,7 +1927,7 @@ impl WorkerNetwork {
         let erase_res = v
             .erase_superseded_with_dispute_unlinks(pass, &preserved)
             .await;
-        v.flush_committed_dispute_unlinks().await?;
+        v.flush_pending_dispute_unlinks().await?;
         erase_res?;
         Ok(lifecycle::ScopedLifecycleSummary {
             outcome: ReconcileOutcome::Updated,
@@ -2057,7 +2059,7 @@ impl WorkerNetwork {
             };
         v.resolve_rotation_with_dispute_unlinks(activate, pass, &preserved)
             .await?;
-        v.flush_committed_dispute_unlinks().await?;
+        v.flush_pending_dispute_unlinks().await?;
         Ok(lifecycle::ScopedLifecycleSummary {
             outcome: if activate {
                 ReconcileOutcome::Updated
@@ -2140,7 +2142,7 @@ impl WorkerNetwork {
         }
         res?;
         if immediate_cutover {
-            v.flush_committed_dispute_unlinks().await?;
+            v.flush_pending_dispute_unlinks().await?;
         }
         Ok(())
     }
