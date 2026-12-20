@@ -113,7 +113,10 @@ impl ExecutionOverlay<'_> {
         );
         let new_seed_round = match payload {
             SystemPrimitivePayload::SubmitBeaconSeed { beacon_round, .. }
-                if !self.submitted_rounds.contains(beacon_round) => Some(*beacon_round),
+                if !self.submitted_rounds.contains(beacon_round) =>
+            {
+                Some(*beacon_round)
+            }
             _ => None,
         };
         self.maps.begin();

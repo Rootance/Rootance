@@ -51,6 +51,18 @@ fn test_wave_l1_1_single_pass_propose_filter_savepoint_and_gateway_order_exhaust
     let next_h = chain.height + 1;
     let next_ts = chain.last_block_timestamp_ms + 2_000;
 
+    // This action passes validation, then fails after the debit. The next
+    // candidate needs both the same nonce and every unit of the original Gas.
+    let overdraw = crate::chain_kernel::sign_passkey_tx_for_chain(
+        &chain_id,
+        alice,
+        "alice-pq",
+        1,
+        SystemPrimitivePayload::TransferGas { to: bob, amount: 51 },
+        Some(&alice_sk),
+        None,
+    );
+    let overdraw_digest = overdraw.signing_digest();
     // Tx 1 (valid): Alice transfers 50 Gas to Bob (consumes 1 Gas fee + 50 minted_gas => 0 Gas left!).
     let tx1 = crate::chain_kernel::sign_passkey_tx_for_chain(
         &chain_id,
@@ -132,7 +144,7 @@ fn test_wave_l1_1_single_pass_propose_filter_savepoint_and_gateway_order_exhaust
             vec![],
             vec![],
             vec![trailing_order],
-            vec![tx1.clone(), tx2_bad.clone(), tx3.clone()],
+            vec![overdraw, tx1.clone(), tx2_bad.clone(), tx3.clone()],
             true,
         )
         .expect("single-pass ProposeFilter must succeed");
@@ -142,8 +154,10 @@ fn test_wave_l1_1_single_pass_propose_filter_savepoint_and_gateway_order_exhaust
     assert_eq!(outcome.accepted_txs.len(), 2);
     assert_eq!(outcome.accepted_txs[0].signing_digest(), tx1.signing_digest());
     assert_eq!(outcome.accepted_txs[1].signing_digest(), tx3.signing_digest());
-    assert_eq!(outcome.rejected_txs.len(), 1);
-    assert_eq!(outcome.rejected_txs[0].0, tx2_bad.signing_digest());
+    assert_eq!(outcome.rejected_txs.len(), 2);
+    assert_eq!(outcome.rejected_txs[0].0, overdraw_digest);
+    assert!(outcome.rejected_txs[0].4.starts_with("INSUFFICIENT_MINTED_GAS"));
+    assert_eq!(outcome.rejected_txs[1].0, tx2_bad.signing_digest());
     assert_eq!(outcome.rejected_order_digests.len(), 1);
     assert_eq!(
         outcome.rejected_order_digests[0].0,

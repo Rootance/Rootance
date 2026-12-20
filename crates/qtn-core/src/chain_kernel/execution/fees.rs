@@ -1,0 +1,254 @@
+//! Apply the single fee debit after validation, including the zero-balance burn case.
+use super::*;
+
+pub(super) struct FeePlan {
+    pub(super) payer: AccountId,
+    pub(super) gas_cost: u64,
+    pub(super) next_block_gas: u64,
+    pub(super) active_rate: u64,
+}
+
+impl FeePlan {
+    pub(super) fn quote(
+        payload: &SystemPrimitivePayload,
+        qvsp_gas: Option<u64>,
+        staged: &ExecutionOverlay<'_>,
+        block: &BlockContext<'_>,
+    ) -> Result<u64, String> {
+        let BlockContext {
+            simplex,
+            new_height,
+            ..
+        } = *block;
+        let gas_cost = match payload {
+            SystemPrimitivePayload::Qvsp { .. } => qvsp_gas.ok_or("missing QVSP plan")?,
+            SystemPrimitivePayload::DeriveVetKdByKey { .. } => {
+                return Err("unresolved vetKD input".into())
+            }
+            SystemPrimitivePayload::ReportThresholdFraud { .. } => GAS_COST_LIGHT_STATE,
+            SystemPrimitivePayload::AuthorizeThresholdFee { .. } => {
+                return Err("detached payer authorization".into())
+            }
+            SystemPrimitivePayload::StageAccountRecovery { .. } => 2,
+            SystemPrimitivePayload::VetoAccountRecovery { .. } => 0,
+            SystemPrimitivePayload::RotateOrAddPasskey { .. }
+            | SystemPrimitivePayload::RevokePasskey { .. }
+            | SystemPrimitivePayload::SetGuardianRecovery { .. }
+            | SystemPrimitivePayload::ExecuteAccountRecovery { .. }
+            | SystemPrimitivePayload::RegisterAccount { .. }
+            | SystemPrimitivePayload::TransferQtn { .. }
+            | SystemPrimitivePayload::BondL2SignerStake { .. }
+            | SystemPrimitivePayload::InitiateL2Unbond { .. }
+            | SystemPrimitivePayload::RedelegateStake { .. }
+            | SystemPrimitivePayload::BondStake { .. }
+            | SystemPrimitivePayload::BurnQtnForGas { .. }
+            | SystemPrimitivePayload::TransferGas { .. }
+            | SystemPrimitivePayload::SetReserveGasRateVote { .. }
+            | SystemPrimitivePayload::DelegateStake { .. }
+            | SystemPrimitivePayload::UndelegateStake { .. }
+            | SystemPrimitivePayload::InitiateUnbond { .. }
+            | SystemPrimitivePayload::ClaimUnbonded
+            | SystemPrimitivePayload::ClaimStakingRewards
+            | SystemPrimitivePayload::RegisterL2Signer { .. }
+            | SystemPrimitivePayload::ProposeCommitteeRotation { .. }
+            | SystemPrimitivePayload::SubmitReshareDealing { .. }
+            | SystemPrimitivePayload::FileReshareComplaint { .. }
+            | SystemPrimitivePayload::RespondReshareComplaint { .. }
+            | SystemPrimitivePayload::AdvanceResharePhase { .. }
+            | SystemPrimitivePayload::CommitResharedEpoch { .. }
+            | SystemPrimitivePayload::ActivateResharedEpoch { .. }
+            | SystemPrimitivePayload::SubmitSigningFraudProof { .. }
+            | SystemPrimitivePayload::OpenSigningDispute { .. }
+            | SystemPrimitivePayload::RespondSigningDispute { .. }
+            | SystemPrimitivePayload::FinalizeSigningDispute { .. }
+            | SystemPrimitivePayload::ReplenishVetKdPerturbationPool { .. }
+            | SystemPrimitivePayload::ChallengeDeliveredVetKd { .. }
+            | SystemPrimitivePayload::SubmitVetKdDisputeProof { .. }
+            | SystemPrimitivePayload::FinalizeVetKdChallenge { .. }
+            | SystemPrimitivePayload::AnchorTimestampDigest { .. } => GAS_COST_LIGHT_STATE,
+            SystemPrimitivePayload::SubmitBeaconSeed { .. } => GAS_COST_BEACON_SEED,
+            SystemPrimitivePayload::RegisterMtcCert { shortlived, .. } => {
+                if *shortlived {
+                    GAS_COST_MTC_SHORTLIVED
+                } else {
+                    GAS_COST_MTC_ENTRY
+                }
+            }
+            SystemPrimitivePayload::RevokeCert { .. } => GAS_COST_REVOCATION,
+            SystemPrimitivePayload::CallAppVaultDerive { .. }
+            | SystemPrimitivePayload::CallTimelockDerive { .. }
+            | SystemPrimitivePayload::DeriveVetKdIdentityKey { .. } => GAS_COST_PQ_VETKD,
+            SystemPrimitivePayload::RequestThresholdX509Cert {
+                shortlived,
+                validity_days_override,
+                org_claim_ref,
+                profile,
+                ..
+            } => {
+                let days = crate::qvsp::certificate_days(
+                    *shortlived,
+                    *validity_days_override,
+                    org_claim_ref.as_ref(),
+                    *profile,
+                )?;
+                if org_claim_ref.is_some()
+                    && (!simplex
+                        || !staged.accounting.signed_genesis
+                        || !staged.qvsp.is_some_and(|q| q.q3_active(new_height)))
+                {
+                    return Err("organization issuance requires Q3 signed Simplex genesis".into());
+                }
+                crate::qvsp::certificate_gas(days)?
+            }
+        };
+        Ok(gas_cost)
+    }
+
+    pub(super) fn settle(
+        self,
+        staged: &mut ExecutionOverlay<'_>,
+        tx: &SignedPasskeyTx,
+        tx_dirty: &mut DirtyStateTracker,
+    ) -> Result<(), String> {
+        let Self {
+            payer,
+            gas_cost,
+            next_block_gas,
+            active_rate,
+        } = self;
+        // Pure BME one-hop `Gas` debit (`received_gas` is always spent before `minted_gas`;
+        // `BurnQtnForGas` auto-mints its 1 Gas tx fee inline if `sender.total_gas() == 0`
+        // so funded `QTN` accounts can never soft-lock).
+        if let SystemPrimitivePayload::BurnQtnForGas {
+            recipient,
+            gas_amount,
+            max_burn_uqtn,
+        } = &tx.payload
+        {
+            let sender_total_gas = staged.maps.accounts[&tx.sender].total_gas();
+            let sender_liquid = staged.maps.accounts[&tx.sender].liquid_uqtn;
+            let fee_auto_mint = if sender_total_gas >= gas_cost {
+                0
+            } else {
+                gas_cost
+            };
+            let total_minted = gas_amount
+                .checked_add(fee_auto_mint)
+                .ok_or("gas mint amount overflow")?;
+            let new_win_minted = staged
+                .gas_rate
+                .window_gas_minted
+                .checked_add(total_minted)
+                .ok_or("window gas mint overflow")?;
+            if new_win_minted > staged.gas_rate.max_mint_per_window() {
+                return Err(format!(
+                    "GAS_WINDOW_MINT_CAP_EXCEEDED: requested {} Gas (incl. {} auto-fee), remaining window capacity {} Gas",
+                    total_minted,
+                    fee_auto_mint,
+                    staged.gas_rate.remaining_mint_capacity()
+                ));
+            }
+            let burn_uqtn = staged.gas_rate.quote_burn_uqtn(total_minted)?;
+            if burn_uqtn > *max_burn_uqtn {
+                return Err(format!(
+                    "GAS_SLIPPAGE_EXCEEDED: required {} uQTN > max_burn_uqtn {} uQTN (rate {} uQTN/Gas)",
+                    burn_uqtn, max_burn_uqtn, active_rate
+                ));
+            }
+            if sender_liquid < burn_uqtn {
+                return Err(format!(
+                    "INSUFFICIENT_LIQUID_QTN: need {} uQTN to mint {} Gas (rate {} uQTN/Gas), have {}",
+                    burn_uqtn, total_minted, active_rate, sender_liquid
+                ));
+            }
+            let new_win_consumed = staged
+                .gas_rate
+                .window_gas_consumed
+                .checked_add(gas_cost)
+                .ok_or("window gas consumed overflow")?;
+            let new_total_gas = staged
+                .total_gas_supply
+                .checked_add(total_minted)
+                .and_then(|s| s.checked_sub(gas_cost))
+                .ok_or("total gas supply arithmetic error")?;
+            let new_block_minted = staged
+                .amounts
+                .gas_minted
+                .checked_add(total_minted)
+                .ok_or("block gas minted overflow")?;
+            let new_block_burn = staged
+                .amounts
+                .gas_mint_burned_uqtn
+                .checked_add(burn_uqtn)
+                .ok_or("block gas burn overflow")?;
+
+            let sender_acct = staged.maps.accounts.get_mut(&tx.sender).unwrap();
+            sender_acct.liquid_uqtn -= burn_uqtn;
+            if fee_auto_mint == 0 {
+                sender_acct.consume_gas(gas_cost)?;
+            }
+            sender_acct.tx_nonce += 1;
+            let recip_acct = staged.maps.accounts.get_mut(recipient).unwrap();
+            let new_recip_minted = recip_acct
+                .minted_gas
+                .checked_add(*gas_amount)
+                .ok_or("recipient minted_gas overflow")?;
+            new_recip_minted
+                .checked_add(recip_acct.received_gas)
+                .ok_or("recipient total gas overflow")?;
+            recip_acct.minted_gas = new_recip_minted;
+
+            staged.gas_rate.window_gas_minted = new_win_minted;
+            staged.gas_rate.window_gas_consumed = new_win_consumed;
+            staged.total_gas_supply = new_total_gas;
+            staged.amounts.gas_minted = new_block_minted;
+            staged.amounts.gas_consumed = next_block_gas;
+            staged.amounts.gas_mint_burned_uqtn = new_block_burn;
+        } else {
+            let acct = staged.maps.accounts.get_mut(&payer).unwrap();
+            let extra_qtn_debit = match &tx.payload {
+                SystemPrimitivePayload::TransferQtn { amount_uqtn, .. }
+                | SystemPrimitivePayload::BondL2SignerStake { amount_uqtn }
+                | SystemPrimitivePayload::BondStake { amount_uqtn }
+                | SystemPrimitivePayload::DelegateStake { amount_uqtn, .. } => *amount_uqtn,
+                SystemPrimitivePayload::RegisterAccount {
+                    initial_bond_uqtn,
+                    initial_liquid_uqtn,
+                    ..
+                } => initial_bond_uqtn
+                    .checked_add(*initial_liquid_uqtn)
+                    .ok_or("funding overflow")?,
+                _ => 0,
+            };
+            if acct.total_gas() < gas_cost {
+                return Err(format!(
+                    "INSUFFICIENT_GAS: need {} Gas, have {} Gas (burn QTN via BurnQtnForGas first; current rate {} uQTN/Gas)",
+                    gas_cost, acct.total_gas(), active_rate
+                ));
+            }
+            if acct.liquid_uqtn < extra_qtn_debit {
+                return Err(format!(
+                    "INSUFFICIENT_LIQUID_QTN: need {} uQTN, have {}",
+                    extra_qtn_debit, acct.liquid_uqtn
+                ));
+            }
+            staged.gas_rate.window_gas_consumed = staged
+                .gas_rate
+                .window_gas_consumed
+                .checked_add(gas_cost)
+                .ok_or("window gas consumed overflow")?;
+            staged.total_gas_supply = staged
+                .total_gas_supply
+                .checked_sub(gas_cost)
+                .ok_or("total gas supply underflow")?;
+            acct.consume_gas(gas_cost)?;
+            staged.amounts.gas_consumed = next_block_gas;
+            acct.tx_nonce += 1;
+            if payer != tx.sender {
+                tx_dirty.accounts.insert(payer);
+                staged.maps.accounts.get_mut(&tx.sender).unwrap().tx_nonce += 1;
+            }
+        }
+        Ok(())
+    }
+}

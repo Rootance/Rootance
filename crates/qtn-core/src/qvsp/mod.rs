@@ -39,7 +39,7 @@ pub(crate) use protocol::advance as advance_protocol;
 pub use protocol::*;
 pub use sealed::*;
 mod governance;
-pub(crate) use execution::{Budget, GovernanceContext};
+pub(crate) use execution::{Budget, GovernanceContext, Plan as ExecutionPlan};
 pub(crate) use governance::reconcile_governance as governance_restore;
 pub use governance::*;
 mod guard;
