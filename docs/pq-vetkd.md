@@ -286,6 +286,10 @@ cargo run --release -p qtn-cli -- vetkd timelock-decrypt \
 | [`crates/qtn-core/src/vetkd_protocol.rs`](../crates/qtn-core/src/vetkd_protocol.rs) | Threshold extraction session state machine, `VetKdSelfTestAttestation`, and share aggregation |
 | [`crates/qtn-zk/src/vetkd_share.rs`](../crates/qtn-zk/src/vetkd_share.rs) | `112 × 4,096` Plonky3 `KoalaBear` `VetKdExtractShareAir` (`58`-query Proven Johnson-Bound dispute proof) |
 
+After a pool or epoch is finalized, a signer can activate it while deletion of an unreferenced slot chunk is pending. A checkpoint also expires legacy K0 records at the same height. A private dispute input has a separate durable deletion queue. If removal fails after the new epoch commits, the worker reports the pending cleanup and retries before confirming readiness. [Signer storage and recovery](storage-architecture-rfc.md#recovery-of-imported-vetkd-masters)
+
+On an Apple M1 Pro at commit 9e2e1b1, a 4,096-frame WAL reopened in 16.37 ms. A three-master handover with one archived proof took 4.066 s. Both figures are single observations from the test profile. Seven additional WAL reopens in fresh processes had a median of 1.81 ms and a range of 1.59–11.43 ms. [Measurements and raw logs](research/pq-vetkd/runs/2026-12-20/worker-cleanup/)
+
 ---
 
 ## 7. Prototype Boundaries & Pre-Mainnet Security Gates

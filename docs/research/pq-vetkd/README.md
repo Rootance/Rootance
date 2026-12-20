@@ -87,6 +87,34 @@ CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo test --locked -p qtn-cli --bin qtn-
   tests::synchronous_vetkd_waits_for_a_delayed_response_without_reposting -- --ignored --exact --test-threads=1
 ```
 
+## Worker maintenance repeat
+
+The [worker-cleanup measurement](runs/2026-12-20/worker-cleanup/manifest.json) pins implementation and collector to `9e2e1b1cc4d05484328c345789a9ad0721ff67e1`. From a clean checkout of that revision, run the following commands with fresh output paths. This mode repeats the production timing workloads, including the offline IBE timings, four RTT trials, vault import, expiry, WAL replay, handover and single-slot refill.
+
+```sh
+python3 -B docs/research/pq-vetkd/benchmark.py --timings-only --output /tmp/qtn-worker-raw
+python3 -B docs/research/pq-vetkd/analyze.py --capture /tmp/qtn-worker-raw --output /tmp/qtn-worker-tables
+```
+
+On the M1 Pro, the 4,096-frame WAL reopen took 16.37 ms and the three-master handover with one archived proof took 4.066 s. Each is one observation. Seven additional WAL reopens in fresh processes had a median of 1.81 ms and a range of 1.59–11.43 ms. Across 47 single-slot expiries during a staged refill, the median was 212.7 µs and the nearest-rank p95 was 423.2 µs.
+
+To verify the published bytes, use Python with pypdf installed. The verifier checks all four historical inventories (63 files), the new inventory (26 files) and every entry in the PDF attachment. The second command verifies the committed paper revision in a fresh local Git clone with `core.autocrlf=true`. Git pins the archived data and embedded text sources to LF.
+
+```sh
+python3 -B docs/research/pq-vetkd/verify_artifacts.py
+python3 -B docs/research/pq-vetkd/verify_artifacts.py --crlf-checkout
+```
+
+The worker regression uses one pinned test validator on loopback, a certified Simplex block and real QMDB proofs. A persistent orphan unlink error is injected before the worker receives a framed rotation job. A separate holder promotes a staged pool while the error persists. A second rotation injects a private dispute-input deletion failure after the epoch commits and checks the refusal and the subsequent retry. The CLI regression uses a recording HTTP server and sends one valid signed order as its positive control.
+
+Run the storage and CLI failure regressions in isolation from the repository root.
+
+```sh
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-node -p qtn-cli \
+  --lib --bin qtn-cli --test threshold_order --test-threads=1 \
+  -E 'test(/worker_rotation_|mixed_legacy_and_scoped_expiry|invalid_order_arguments/)'
+```
+
 ## December 20 repair regressions
 
 | Priority and finding | Regression evidence |

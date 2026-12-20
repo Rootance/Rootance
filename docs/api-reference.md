@@ -603,6 +603,8 @@ Current head reports are authenticated against the pinned validator, chain, chal
 
 `RotateEpoch` binds a frozen rotation ID to a proof of the replacement roster. A zero digest requests catch-up to the already active immediate successor only. `ResolveEpoch` verifies the current committee before retiring the encrypted backup or restoring it after an abort. The local resharing API accepts new private material from the holder, outside the public HTTP and supervisor message interfaces. `Allocation` is the vault AEAD associated data for per-bundle expiry records.
 
+The CLI validates the complete `threshold order` argument list before `POST /chain/threshold/order`. It accepts one `--cbor-file` and an optional `--url`. Invalid arguments produce a local error and zero submissions. HTTP 202 acknowledges admission to the order pool.
+
 For an anchored status check, run `qtn-cli threshold status --url URL --call-id ID --chain-id CHAIN --validator-keys keys.json` with a trusted JSON array of 64 hexadecimal ML-DSA public keys and the matching `qtn-validator` binary beside the CLI. The verifier reads a bounded proof from stdin with the environment cleared. It checks a certificate, up to 32 descendant blocks, the QMDB proof and the decoded call ID. A historical proof cannot attest that this is the newest status. Test committees with 4–63 keys require explicit `--dev`. Without pins, the result is marked unverified. The validator accepts `--key-seed` only with `--dev`.
 
 ## PQ-vetKD explicit master compatibility

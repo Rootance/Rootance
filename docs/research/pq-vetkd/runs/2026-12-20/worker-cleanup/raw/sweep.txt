@@ -1,0 +1,53 @@
+
+running 1 test
+test signer_vault::masters::tests::scoped_retention_sweep_timings ... sweep,1,0,32,1416
+sweep,2,0,32,1500
+sweep,3,0,32,1417
+sweep,4,0,32,1375
+sweep,5,0,32,1417
+sweep,6,0,32,1417
+sweep,7,0,32,1417
+sweep,8,0,32,1375
+sweep,9,0,32,1375
+sweep,10,0,32,1333
+sweep,11,0,32,1417
+sweep,12,0,32,1458
+sweep,13,0,32,1375
+sweep,14,0,32,1459
+sweep,15,0,32,1542
+sweep,1,1000,32,1375
+sweep,2,1000,32,1375
+sweep,3,1000,32,1416
+sweep,4,1000,32,1375
+sweep,5,1000,32,1375
+sweep,6,1000,32,1375
+sweep,7,1000,32,1458
+sweep,8,1000,32,1458
+sweep,9,1000,32,1500
+sweep,10,1000,32,1416
+sweep,11,1000,32,1417
+sweep,12,1000,32,1458
+sweep,13,1000,32,1416
+sweep,14,1000,32,1458
+sweep,15,1000,32,1375
+sweep,1,20000,32,1458
+sweep,2,20000,32,1667
+sweep,3,20000,32,1584
+sweep,4,20000,32,1583
+sweep,5,20000,32,1459
+sweep,6,20000,32,1500
+sweep,7,20000,32,1541
+sweep,8,20000,32,1625
+sweep,9,20000,32,1500
+sweep,10,20000,32,1500
+sweep,11,20000,32,1583
+sweep,12,20000,32,1500
+sweep,13,20000,32,1458
+sweep,14,20000,32,1417
+sweep,15,20000,32,1458
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 131 filtered out; finished in 0.60s
+
+
+35749888 maximum resident set size (bytes)

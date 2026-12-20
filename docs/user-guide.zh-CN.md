@@ -517,6 +517,8 @@ sleep 3
 
 ### 核验门限订单状态
 
+使用 `qtn-cli threshold order --cbor-file order.cbor --url URL` 提交签名订单。CLI 在联系网关前检查所有参数。提交命令接受一个订单文件和一个可选 URL。请在 `threshold status` 中使用 `--aggregate-out`、`--delivery-out` 和核验参数。
+
 用 `qtn-cli threshold status --call-id 1 --url URL --chain-id CHAIN --validator-keys keys.json` 核验指定高度的包含证明。固定本地信任的验证者公钥十六进制 JSON 数组，并在 CLI 同目录安装相同版本的 `qtn-validator`。省略密钥列表时输出标明未核验。历史证明不能证明状态仍是最新。部署验证者通过 `QTN_VALIDATOR_SEED` 传入种子。`--key-seed` 只供 `--dev` 使用。
 
 ## 使用注册主钥提取 PQ-vetKD 密钥

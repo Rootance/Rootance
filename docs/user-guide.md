@@ -517,6 +517,8 @@ The current codebase cleanly distinguishes **three deployment & security tiers**
 
 ### Verifying a threshold order
 
+Submit a signed order with `qtn-cli threshold order --cbor-file order.cbor --url URL`. The CLI checks all arguments before contacting the gateway. It accepts one order file and one optional URL. Use `--aggregate-out`, `--delivery-out` and verification options with `threshold status`.
+
 Run `qtn-cli threshold status --call-id 1 --url URL --chain-id CHAIN --validator-keys keys.json` with a trusted JSON array of hexadecimal validator public keys. Install a matching `qtn-validator` beside the CLI. Without pinned keys the CLI marks results unverified. The proof establishes inclusion at the returned height, with no guarantee of freshness. Use `QTN_VALIDATOR_SEED` for a deployed validator. The `--key-seed` option requires `--dev`.
 
 ## Extracting with a registered PQ-vetKD key
