@@ -206,6 +206,28 @@ fn exercise_registered_master(beacon: bool, app: bool) {
                     true,
                 )
                 .unwrap();
+            if let [SystemOp::Threshold { command }] = ops.as_slice() {
+                let filtered = c
+                    .prepare_simplex_block_filtered_with_randao(
+                        alice,
+                        h,
+                        c.genesis_unix_ms + h * 2000,
+                        h,
+                        [h as u8; 32],
+                        Some(randao),
+                        vec![],
+                        vec![command.clone()],
+                        vec![],
+                        txs.clone(),
+                        false,
+                    )
+                    .unwrap();
+                assert_eq!(filtered.prepared.system_ops(), ops.as_slice());
+                assert_eq!(
+                    filtered.prepared.state_delta().pending_syscalls,
+                    candidate.state_delta().pending_syscalls
+                );
+            }
             assert_eq!(
                 c.v8_state_root(),
                 before,

@@ -14,7 +14,7 @@ impl QuantumTrustChain {
         tx_dirty: &mut DirtyStateTracker,
         stage1_new_vetkd_count: u64,
         mut filter_ctx: Option<&mut Stage12FilterContext>,
-        accepted_ops: &mut Vec<SystemOp>,
+        system_ops: &mut Vec<SystemOp>,
     ) -> Result<ReadyCalls, String> {
         let BlockContext {
             new_height,
@@ -31,7 +31,6 @@ impl QuantumTrustChain {
         if simplex {
             use crate::threshold::*;
             let mut commands: BTreeMap<(u64, u8), crate::threshold::Command> = BTreeMap::new();
-            let mut accepted_threshold_cmds: Vec<crate::threshold::Command> = Vec::new();
             if let Some(ref mut fc) = filter_ctx {
                 for cmd in std::mem::take(&mut fc.candidate_threshold_cmds) {
                     let key = cmd.pool_key();
@@ -49,7 +48,7 @@ impl QuantumTrustChain {
                     }
                 }
             } else {
-                for op in &self.pending_system_ops {
+                for op in system_ops.iter() {
                     if let SystemOp::Threshold { command } = op {
                         if commands
                             .insert(command.pool_key(), command.clone())
@@ -549,7 +548,9 @@ impl QuantumTrustChain {
                                 if is_filtering_cmd {
                                     staged.maps.smt.commit_savepoint();
                                     staged.maps.identities.commit_savepoint();
-                                    accepted_threshold_cmds.push(cmd_obj.take().unwrap());
+                                    system_ops.push(SystemOp::Threshold {
+                                        command: cmd_obj.take().unwrap(),
+                                    });
                                 }
                                 tx_dirty.extend(cmd_dirty);
                                 result = r_opt;
@@ -713,7 +714,7 @@ impl QuantumTrustChain {
                     Ok(id) => {
                         tx_dirty.syscalls.insert(id);
                         if is_filtering_cmd {
-                            accepted_threshold_cmds.push(full_cmd);
+                            system_ops.push(SystemOp::Threshold { command: full_cmd });
                         }
                     }
                     Err(err) => {
@@ -751,11 +752,6 @@ impl QuantumTrustChain {
                     }
                 } else {
                     return Err("unknown, terminal or unfinalized order".into());
-                }
-            }
-            if filter_ctx.is_some() {
-                for command in accepted_threshold_cmds {
-                    accepted_ops.push(SystemOp::Threshold { command });
                 }
             }
             if staged

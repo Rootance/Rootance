@@ -23,7 +23,7 @@ impl QuantumTrustChain {
         block_dirty: &mut DirtyStateTracker,
         candidate_txs: Vec<SignedPasskeyTx>,
         mut filter_ctx: Option<&mut Stage12FilterContext>,
-        accepted_ops: &mut Vec<SystemOp>,
+        system_ops: &mut Vec<SystemOp>,
     ) -> Result<(Vec<SignedPasskeyTx>, u64), String> {
         let BlockContext {
             proposer_account,
@@ -40,7 +40,7 @@ impl QuantumTrustChain {
 
         let user_count = candidate_txs.len();
         let mut inputs: Vec<_> = candidate_txs.into_iter().map(|tx| (tx, None)).collect();
-        for op in &self.pending_system_ops {
+        for op in system_ops.iter() {
             match op {
                 SystemOp::EnqueueGatewayOrder { order } => {
                     if !simplex
@@ -78,16 +78,15 @@ impl QuantumTrustChain {
                 _ => {}
             }
         }
-        let candidate_orders_for_filter: Vec<crate::threshold::GatewayOrder> =
-            if let Some(ref mut fc) = filter_ctx {
-                let orders = std::mem::take(&mut fc.candidate_gateway_orders);
-                for order in &orders {
-                    inputs.push((order.request.clone(), order.fee.clone()));
-                }
-                orders
-            } else {
-                Vec::new()
-            };
+        // Orders already in the journal are inputs too, but must never be appended again.
+        let candidate_order_start = inputs.len();
+        if let Some(fc) = &mut filter_ctx {
+            inputs.extend(
+                std::mem::take(&mut fc.candidate_gateway_orders)
+                    .into_iter()
+                    .map(|order| (order.request, order.fee)),
+            );
+        }
 
         let q4 = staged.qvsp.and_then(|q| q.q4_at(new_height));
         let preverified_inputs = (!witness_free_replay && inputs.len() >= 4)
@@ -152,7 +151,8 @@ impl QuantumTrustChain {
                 .map(|p| p.tx_digest)
                 .unwrap_or_else(|| tx.signing_digest());
 
-            let tx_for_record = is_user_tx.then(|| tx.clone());
+            let tx_for_record =
+                (is_user_tx || input_idx >= candidate_order_start).then(|| tx.clone());
             let cred_mutated_accounts: Option<[Option<AccountId>; 2]> = match &tx.payload {
                 SystemPrimitivePayload::RotateOrAddPasskey { .. }
                 | SystemPrimitivePayload::SetGuardianRecovery { .. }
@@ -798,13 +798,14 @@ impl QuantumTrustChain {
                     background_count += usize::from(background);
                     reveal_count += usize::from(reveal);
                     accepted_ordinal += 1;
-                    if let Some(accepted_user_tx) = tx_for_record {
-                        applied_txs.push(accepted_user_tx);
-                    } else if is_filtering {
-                        let order_idx = input_idx - user_count;
-                        accepted_ops.push(SystemOp::EnqueueGatewayOrder {
-                            order: candidate_orders_for_filter[order_idx].clone(),
-                        });
+                    if let Some(request) = tx_for_record {
+                        if is_user_tx {
+                            applied_txs.push(request);
+                        } else {
+                            system_ops.push(SystemOp::EnqueueGatewayOrder {
+                                order: crate::threshold::GatewayOrder { request, fee },
+                            });
+                        }
                     }
                 }
                 Err(err) => {

@@ -399,33 +399,36 @@ impl QuantumTrustChain {
             start_height: staged_active_round_start_height,
             start_slot: staged_active_round_start_slot,
         };
-        // Transfer the accepted operations at each stage even on an error. The caller
-        // owns the outer speculative undo, including the pending operation journal.
-        let mut accepted_ops = Vec::new();
-        let inputs = self.execute_candidates(
-            &block,
-            &beacon,
-            &mut staged,
-            &mut tx_dirty,
-            candidate_txs,
-            filter_ctx.as_deref_mut(),
-            &mut accepted_ops,
-        );
-        self.pending_system_ops.append(&mut accepted_ops);
-        let (applied_txs, stage1_new_vetkd_count) = inputs?;
-        let ready = self.advance_commands(
-            &block,
-            &mut staged,
-            &mut tx_dirty,
-            stage1_new_vetkd_count,
-            filter_ctx,
-            &mut accepted_ops,
-        );
-        self.pending_system_ops.append(&mut accepted_ops);
+        // Append accepted orders and commands directly to the same journal. Restore
+        // it before propagating either error so the caller can undo the whole block.
+        let mut system_ops = std::mem::take(&mut self.pending_system_ops);
+        let stages = self
+            .execute_candidates(
+                &block,
+                &beacon,
+                &mut staged,
+                &mut tx_dirty,
+                candidate_txs,
+                filter_ctx.as_deref_mut(),
+                &mut system_ops,
+            )
+            .and_then(|(txs, stage1_new_vetkd_count)| {
+                let ready = self.advance_commands(
+                    &block,
+                    &mut staged,
+                    &mut tx_dirty,
+                    stage1_new_vetkd_count,
+                    filter_ctx,
+                    &mut system_ops,
+                )?;
+                Ok((txs, ready))
+            });
+        self.pending_system_ops = system_ops;
+        let (applied_txs, ready) = stages?;
         let commands::ReadyCalls {
             calls: ready_syscalls,
             mut outcomes,
-        } = ready?;
+        } = ready;
 
         // Replay: the threshold network is not re-queried; the recorded receipts (committed in
         // `receipts_root`) must match any deterministic Stage-1 challenge refund receipts plus

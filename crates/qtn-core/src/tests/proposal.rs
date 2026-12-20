@@ -24,7 +24,7 @@ fn test_wave_l1_1_single_pass_propose_filter_savepoint_and_gateway_order_exhaust
     let bob_open =
         test_faucet_opening(&chain_id, bob, "bob-pq", &bob_pk_bytes, &bob_sk, true);
 
-    // Fund Alice with exactly 51 Gas and Bob with 0 Gas (100 QTN liquid each).
+    // Bob's initial Gas plus the transfer covers his transaction and one order.
     chain
         .apply_system_op(crate::system_ops::SystemOp::FaucetCredit {
             account: alice,
@@ -40,7 +40,7 @@ fn test_wave_l1_1_single_pass_propose_filter_savepoint_and_gateway_order_exhaust
             opening: Some(bob_open),
             add_bond_uqtn: 0,
             add_liquid_uqtn: 100 * MICRO_QTN,
-            add_gas: 0,
+            add_gas: 1,
         })
         .unwrap();
     chain
@@ -103,9 +103,8 @@ fn test_wave_l1_1_single_pass_propose_filter_savepoint_and_gateway_order_exhaust
         None,
     );
 
-    // Trailing GatewayOrder from Alice (`nonce = 2`, requires 50 Gas for CallAppVaultDerive):
-    // Would have been valid before Tx 1, MUST fail after Tx 1 spent Alice's Gas, roll back
-    // its 3-state savepoint, and be excluded from sealed `system_ops`!
+    // Alice has spent all her Gas. Only the order carrying Bob's fee consent
+    // can succeed, even though both orders have the same request digest.
     let (tpk, _tsk) = generate_transport_keypair(&mut rng);
     let ct = pq_vetkd_encrypt(
         &chain.vetkd_mpk,
@@ -127,9 +126,25 @@ fn test_wave_l1_1_single_pass_propose_filter_savepoint_and_gateway_order_exhaust
         Some(&alice_sk),
         None,
     );
-    let trailing_order = crate::threshold::GatewayOrder {
+    let unpaid_order = crate::threshold::GatewayOrder {
         request: order_req.clone(),
         fee: None,
+    };
+    let paid_order = crate::threshold::GatewayOrder {
+        request: order_req.clone(),
+        fee: Some(crate::chain_kernel::sign_passkey_tx_for_chain(
+            &chain_id,
+            bob,
+            "bob-pq",
+            2,
+            SystemPrimitivePayload::AuthorizeThresholdFee {
+                order_digest: order_req.signing_digest().into(),
+                max_gas: 50,
+                valid_until: next_h,
+            },
+            Some(&bob_sk),
+            None,
+        )),
     };
 
     let randao = headless_gateway_randao(&chain);
@@ -143,7 +158,7 @@ fn test_wave_l1_1_single_pass_propose_filter_savepoint_and_gateway_order_exhaust
             Some(randao),
             vec![],
             vec![],
-            vec![trailing_order],
+            vec![unpaid_order, paid_order.clone()],
             vec![overdraw, tx1.clone(), tx2_bad.clone(), tx3.clone()],
             true,
         )
@@ -163,10 +178,14 @@ fn test_wave_l1_1_single_pass_propose_filter_savepoint_and_gateway_order_exhaust
         outcome.rejected_order_digests[0].0,
         order_req.signing_digest()
     );
-    assert!(
-        outcome.prepared.system_ops().is_empty(),
-        "failed GatewayOrder must be cleanly stripped from sealed system_ops"
+    assert!(outcome.rejected_order_digests[0]
+        .1
+        .starts_with("INSUFFICIENT_GAS"));
+    assert_eq!(
+        outcome.prepared.system_ops(),
+        &[crate::system_ops::SystemOp::EnqueueGatewayOrder { order: paid_order }]
     );
+    assert!(chain.pending_system_ops.is_empty());
 
     let accepted_ops = outcome.prepared.system_ops().to_vec();
     let accepted_txs = outcome.accepted_txs.clone();
