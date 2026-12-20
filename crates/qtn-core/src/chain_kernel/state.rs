@@ -1,0 +1,763 @@
+//! Projection between live state, persisted entries, deltas and proofs.
+
+use super::*;
+
+impl QuantumTrustChain {
+    /// Exports the immutable genesis static anchor persisted once in `HeadMeta` (`RFC-002 §3.1`).
+    pub fn export_genesis_static_anchor(&self) -> GenesisStaticAnchor {
+        let ica_pk_digest: Hash256 =
+            <Sha256 as sha2::Digest>::digest(&self.ica_transcript.pk_bytes).into();
+        GenesisStaticAnchor {
+            g0_cutover: self.g0_cutover.clone(),
+            chain_id: self.chain_id.clone(),
+            validator_pool_account: self.validator_pool_account,
+            signer_pool_account: self.signer_pool_account,
+            archive_pool_account: self.archive_pool_account,
+            treasury_pool_account: self.treasury_pool_account,
+            insurance_pool_account: self.insurance_pool_account,
+            ica_country: self.ica_dn.country.clone(),
+            ica_organization: self.ica_dn.organization.clone(),
+            ica_common_name: self.ica_dn.common_name.clone(),
+            ica_ski: ByteArray::new(self.ica_ski),
+            root_cert_der: ByteBuf::from(self.root_cert_der.clone()),
+            ica_cert_der: ByteBuf::from(self.ica_cert_der.clone()),
+            vetkd_mpk: self.vetkd_mpk.clone(),
+            ica_transcript_pk_sha256: Some(ByteArray::new(ica_pk_digest)),
+        }
+    }
+
+    /// Spendable Gas, excluding storage escrow, used by the window rate controller.
+    pub fn liquid_gas_supply(&self) -> u64 {
+        crate::qvsp::liquid_gas_supply(self.total_gas_supply, self.qvsp)
+    }
+
+    pub fn qvsp_economics(&self) -> Option<crate::qvsp::QvspEconomics> {
+        self.qvsp
+    }
+
+    pub fn app_row(&self, key: &Hash256) -> Option<&crate::qvsp::AppValue> {
+        self.app_rows.get(key)
+    }
+
+    /// Export the economics header committed under GLOBAL.
+    pub fn export_global_economics_state(&self) -> GlobalEconomicsState {
+        GlobalEconomicsState {
+            g0: self.staking_rewards.g0.clone(),
+            governed_dacme: self
+                .qvsp
+                .and_then(|q| q.protocol?.dacme_digest)
+                .map(|_| crate::qvsp::dacme_wire(&self.dacme_attestor_pks)),
+            qvsp: self.qvsp,
+            height: self.height,
+            last_block_timestamp_ms: self.last_block_timestamp_ms,
+            total_liquid_and_locked_supply_uqtn: self.total_liquid_and_locked_supply_uqtn,
+            cumulative_burned_uqtn: self.cumulative_burned_uqtn,
+            cumulative_slashed_uqtn: self.cumulative_slashed_uqtn,
+            total_gas_supply: self.total_gas_supply,
+            cumulative_gas_minted: self.cumulative_gas_minted,
+            cumulative_gas_consumed: self.cumulative_gas_consumed,
+            cumulative_gas_refunded: self.cumulative_gas_refunded,
+            gas_rate: self.gas_rate.clone(),
+            emission_ema: self.emission_ema.clone(),
+            validator_reward_carry_uqtn: self.staking_rewards.validator_carry_uqtn,
+            signer_reward_carry_uqtn: self.staking_rewards.signer_carry_uqtn,
+            next_call_id: self.next_call_id,
+            threshold_accounting: self.threshold_accounting.clone(),
+            // Local single-host `PresigCoordinator` prefetch water-marks (`self.next_bundle_id`,
+            // persisted in `state.cbor`, `gateway.wal`, and `wal/replica-*.wal`) must never
+            // perturb consensus `NS_GLOBAL` / `v8_state_root`, so `replay_block` reproduces every
+            // block from `FinalizedPublicBlock` + recorded receipts alone.
+            next_bundle_id: 0,
+            clock_genesis_unix_ms: self.clock.genesis_unix_ms(),
+            genesis_unix_ms: self.genesis_unix_ms,
+            fast_beacon: ByteArray::new(self.fast_beacon),
+            latest_strong_beacon: ByteArray::new(self.latest_strong_beacon),
+            latest_strong_beacon_round: self.latest_strong_beacon_round,
+            beacon_window_blocks: self.beacon_window_blocks,
+            beacon_l1_validators: self.beacon_l1_validators.iter().copied().collect(),
+            beacon_window_slots: self.beacon_window_slots,
+            active_beacon_round_start_height: self.active_beacon_round_start_height,
+            active_beacon_round_start_slot: self.active_beacon_round_start_slot,
+            active_beacon_batch_id: self.active_beacon_batch_id,
+            frozen_beacon: self.frozen_ephemeral_beacon(),
+            seeded_beacon_round: self.seeded_ephemeral_beacon_round(),
+        }
+    }
+
+    /// Exports active `(QtnStateDb key -> encoded value)` state without sorting historical CT events
+    /// or decoding historical `MtcLogEntry` leaves (`S01`).
+    fn export_active_state_delta_without_history(&self) -> StateDelta {
+        let mut cert_states = BTreeMap::new();
+        for (smt_key, rec) in &self.cert_registry.records {
+            cert_states.insert(
+                *smt_key,
+                PersistedCertState {
+                    owner: self.cert_owners.get(rec.serial_bytes.as_slice()).copied(),
+                    record: rec.clone(),
+                    revocation_date: self.cert_registry.revocation_dates.get(smt_key).cloned(),
+                },
+            );
+        }
+        StateDelta {
+            global_economics: self.export_global_economics_state(),
+            stake_rows: self
+                .stake_rows
+                .iter()
+                .map(|(k, r)| (*k, Some(r.clone())))
+                .collect(),
+            app_rows: self
+                .app_rows
+                .iter()
+                .map(|(k, v)| (*k, Some(v.clone())))
+                .collect(),
+            accounts: self
+                .accounts
+                .iter()
+                .map(|(k, v)| (*k, Some(v.clone())))
+                .collect(),
+            delegations: self
+                .delegations
+                .iter()
+                .filter(|(_, &amt)| amt > 0)
+                .map(|(k, &v)| (*k, Some(v)))
+                .collect(),
+            reserve_rate_votes: self
+                .reserve_rate_votes
+                .iter()
+                .map(|(k, &v)| (*k, Some(v)))
+                .collect(),
+            cert_states,
+            identities: self
+                .identity_registry
+                .iter()
+                .map(|(k, v)| (k.clone(), Some(v.clone())))
+                .collect(),
+            dacme_attestations: self
+                .used_dacme_attestations
+                .iter()
+                .map(|(k, &v)| (*k, Some(v)))
+                .collect(),
+            l2_signers: self
+                .l2_signers
+                .iter()
+                .map(|(k, v)| (*k, Some(v.clone())))
+                .collect(),
+            committee_epochs: self.committee_epochs.clone(),
+            threshold_history: self
+                .threshold_history
+                .iter()
+                .map(|(k, v)| (*k, Some(v.clone())))
+                .collect(),
+            new_fraud_slashes: self.processed_fraud_proofs.clone(),
+            staking_rewards: self
+                .staking_rewards
+                .pending
+                .iter()
+                .filter(|(_, b)| b.validator_uqtn > 0 || b.signer_uqtn > 0)
+                .map(|(k, &b)| (*k, Some(b)))
+                .collect(),
+            pending_syscalls: self
+                .pending_syscalls
+                .iter()
+                .map(|c| (c.call_id(), Some(c.clone())))
+                .collect(),
+            completed_receipts: self
+                .completed_receipts
+                .iter()
+                .map(|(&id, r)| (id, Some(r.clone())))
+                .collect(),
+            pending_system_ops: self
+                .pending_system_ops
+                .iter()
+                .enumerate()
+                .map(|(idx, op)| (idx as u64, Some(op.clone())))
+                .collect(),
+            beacon_buffer: self
+                .beacon_buffer
+                .iter()
+                .map(|(k, rec)| (*k, Some(rec.clone())))
+                .collect(),
+            beacon_entries: self
+                .beacon_entries
+                .iter()
+                .map(|(k, entry)| (*k, Some(entry.clone())))
+                .collect(),
+            vetkd_masters: self
+                .vetkd_masters
+                .iter()
+                .map(|(k, rec)| (*k, Some(rec.clone())))
+                .collect(),
+            vetkd_directory: self.vetkd_directory.clone(),
+            appended_ct_records: Vec::new(),
+            appended_mtc_entries: Vec::new(),
+        }
+    }
+
+    /// Exports the complete current chain state as a full `StateDelta` (used only to seed `QtnStateDb`
+    /// and `MtcTiledLogStore` at genesis height `0`).
+    pub fn export_full_state_delta(&self) -> StateDelta {
+        let mut delta = self.export_active_state_delta_without_history();
+        let mut ordered_ct: Vec<(u64, Hash256, CtCertRecord)> = self
+            .cert_registry
+            .records
+            .iter()
+            .map(|(smt_key, rec)| (rec.updated_at_height, *smt_key, rec.clone()))
+            .collect();
+        ordered_ct.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        delta.appended_ct_records = ordered_ct.into_iter().map(|(_, _, r)| r).collect();
+        for track in [
+            MtcCaTrack::TrackAPublicWebPki,
+            MtcCaTrack::TrackBSovereignAgent,
+        ] {
+            let log = self.cert_registry.mtc_logs.current_log(track);
+            for idx in 0..log.tree_size() {
+                if let Ok(entry) = log.get_entry(idx) {
+                    delta.appended_mtc_entries.push((track, entry));
+                }
+            }
+        }
+        delta
+    }
+
+    /// Builds the sorted active `(QtnStateDb key -> encoded value)` map for standalone `V8` roots & proofs
+    /// without reconstructing historical CT or MTC append streams (`S01`).
+    pub fn build_standalone_v8_kv_map(&self) -> Result<BTreeMap<Hash256, Vec<u8>>, String> {
+        let writes = self.export_active_state_delta_without_history().to_kv_writes()?;
+        let mut map = BTreeMap::new();
+        for (k, opt) in writes {
+            if let Some(v) = opt {
+                map.insert(k, v);
+            }
+        }
+        Ok(map)
+    }
+
+    pub fn standalone_v8_commitments(
+        &self,
+        _prev_block_hash: Hash256,
+        _new_height: u64,
+    ) -> Result<ExternalBlockCommitments, String> {
+        let kv_map = self.build_standalone_v8_kv_map()?;
+        let state_root = compute_standalone_v8_state_root(&kv_map);
+        let block_mmb_root = self.header_log_frontier.root_hash();
+        let ct_mmb_root = self.cert_registry.root();
+        Ok(ExternalBlockCommitments {
+            state_root,
+            block_mmb_root,
+            ct_mmb_root,
+        })
+    }
+
+    /// Advances `header_log_frontier` with an external multi-host `SimplexHeader::simplex_digest()`.
+    pub fn advance_header_log_with_simplex_digest(
+        &mut self,
+        simplex_digest: &Hash256,
+    ) -> Result<(), String> {
+        let _ = self
+            .header_log_frontier
+            .append_leaf_hash(l1_header_leaf_hash(simplex_digest))?;
+        Ok(())
+    }
+
+    /// Unified Clean-Slate `V8` active state root committing all 10 `QTN-STATE-V8|<NS>|` namespaces.
+    pub fn v8_state_root(&self) -> Hash256 {
+        let kv_map = self
+            .build_standalone_v8_kv_map()
+            .expect("valid in-memory ledger state encodes to V8 KV map");
+        compute_standalone_v8_state_root(&kv_map)
+    }
+
+    /// Compatibility helper returning `v8_state_root()` for cross-replica state equality assertions.
+    pub fn aux_root(&self) -> Hash256 {
+        self.v8_state_root()
+    }
+
+    /// Light-client inclusion proof of `account_id` in the unified `V8` `state_root`:
+    /// `(canonical account hash, V8StateProof::Inclusion)`.
+    pub fn account_proof(&self, account_id: &AccountId) -> Option<(Hash256, V8StateProof)> {
+        let acct = self.accounts.get(account_id)?;
+        let kv_map = self.build_standalone_v8_kv_map().ok()?;
+        let key = acct_state_key(account_id);
+        let proof = prove_standalone_v8_state_key(&kv_map, &key);
+        Some((acct.canonical_hash(), proof))
+    }
+
+    /// Builds the unified `V8` active KV map once and returns `(v8_state_root, kv_map)` so HTTP
+    /// proof endpoints can cache a single read-only index per finalized block (`B17`).
+    pub fn export_v8_state_index(&self) -> Result<(Hash256, BTreeMap<Hash256, Vec<u8>>), String> {
+        let kv_map = self.build_standalone_v8_kv_map()?;
+        let root = compute_standalone_v8_state_root(&kv_map);
+        Ok((root, kv_map))
+    }
+
+    /// Generates a unified `V8StateProof` (`Inclusion` or adjacent-key `Exclusion`) for any
+    /// `QTN-STATE-V8|<NS>|` hashed key in single-host mode.
+    pub fn v8_state_proof(&self, state_key: &Hash256) -> Result<V8StateProof, String> {
+        let kv_map = self.build_standalone_v8_kv_map()?;
+        Ok(prove_standalone_v8_state_key(&kv_map, state_key))
+    }
+
+    #[cfg(any(test, feature = "standalone-gateway"))]
+    pub(crate) fn arm_wal_baseline_state_root(&self, root: Hash256) {
+        *self.wal_baseline_state_root.lock().unwrap() = Some(root);
+        self.wal_unjournaled_mutation
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn check_unjournaled_mutation_before_step(&self) {
+        if self.pending_system_ops.is_empty()
+            && !self
+                .wal_unjournaled_mutation
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let expected = *self.wal_baseline_state_root.lock().unwrap();
+            if let Some(exp) = expected {
+                if self.v8_state_root() != exp {
+                    self.wal_unjournaled_mutation
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+    }
+
+    /// Executes a deterministic Commonware `simplex` block proposal at an explicit
+    /// `(height, timestamp_unix_ms, block_entropy, view_round)` without invoking the legacy
+    /// single-host `fast_plane` lattice signer (finality is certified externally by Commonware
+    /// `simplex`'s `43-of-64` attributable `ML-DSA-65` quorum certificate).
+    ///
+    /// Every honest validator executing this method on the same parent snapshot with identical
+    /// inputs produces a byte-identical `block_state_root` and `header_hash`.
+    /// Reconstructs and validates full `QuantumTrustChain` state from `GenesisStaticAnchor` plus
+    /// streamed `QtnStateDb` entries (`RFC-002 §5.3`, zero `ChainLedgerSnapshot` full-blob dependency).
+    #[inline(never)]
+    pub fn restore_from_state_entries(
+        &mut self,
+        anchor: &GenesisStaticAnchor,
+        head_header_hash: Hash256,
+        entries: impl IntoIterator<Item = (Hash256, Vec<u8>)>,
+    ) -> Result<(), String> {
+        if let Some(expected_pk_sha) = anchor.ica_transcript_pk_sha256 {
+            let actual_pk_sha: Hash256 =
+                <Sha256 as sha2::Digest>::digest(&self.ica_transcript.pk_bytes).into();
+            if actual_pk_sha != *expected_pk_sha {
+                return Err(
+                    "corrupt QtnStateDb: GenesisStaticAnchor ICA transcript public key mismatch"
+                        .into(),
+                );
+            }
+        }
+        if anchor.vetkd_mpk != self.vetkd_mpk {
+            return Err(
+                "corrupt QtnStateDb: threshold accounting master key differs from genesis".into(),
+            );
+        }
+        let mut global_opt: Option<GlobalEconomicsState> = None;
+        let mut accounts: Vec<PasskeyAccountState> = Vec::new();
+        let mut delegations: Vec<(AccountId, AccountId, u64)> = Vec::new();
+        let mut reserve_rate_votes: Vec<(AccountId, u64)> = Vec::new();
+        let mut cert_owners: Vec<(ByteBuf, AccountId)> = Vec::new();
+        let mut smt_records: Vec<(ByteArray<32>, CtCertRecord)> = Vec::new();
+        let mut revocation_dates: Vec<(ByteArray<32>, String)> = Vec::new();
+        let mut identity_registry: Vec<(String, IdentityRegistration)> = Vec::new();
+        let mut used_dacme: Vec<(ByteArray<32>, u64)> = Vec::new();
+        let mut l2_signers: Vec<(AccountId, L2SignerRegistration)> = Vec::new();
+        let mut threshold_history = crate::threshold_history::History::default();
+        let mut committee_epochs: Vec<(ThresholdKeySlot, CommitteeEpochState)> = Vec::new();
+        let mut processed_fraud_proofs: Vec<(ThresholdKeySlot, u64, u32, AccountId)> = Vec::new();
+        let mut reward_pending: BTreeMap<AccountId, StakingRewardBalance> = BTreeMap::new();
+        let mut pending_syscalls: Vec<QueuedThresholdSyscall> = Vec::new();
+        let mut completed_receipts: Vec<(u64, ThresholdSyscallReceipt)> = Vec::new();
+        let mut pending_sysops: Vec<(u64, SystemOp)> = Vec::new();
+        let mut beacon_buffer: Vec<BeaconSeedCommitmentRecord> = Vec::new();
+        let mut beacon_entries: Vec<BeaconNamespaceEntry> = Vec::new();
+        let mut vetkd_masters: Vec<VetKdMasterRecord> = Vec::new();
+        let mut vetkd_directory: Option<VetKdDirectorySummary> = None;
+        let mut stake_rows = Vec::new();
+        let mut app_rows = Vec::new();
+
+        let mut extra_budgets: BTreeMap<Hash256, crate::pq_vetkd::lifecycle::MasterBudget> =
+            BTreeMap::new();
+        for (key, raw) in entries {
+            match decode_state_db_entry(&key, &raw)? {
+                DecodedStateEntry::VetKdBudget(b) => {
+                    if extra_budgets.insert(*b.key_id, b).is_some() {
+                        return Err("corrupt QtnStateDb: duplicate VK budget".into());
+                    }
+                }
+                DecodedStateEntry::VetKdMaster(rec) => {
+                    vetkd_masters.push(rec);
+                }
+                DecodedStateEntry::VetKdDirectory(dir) => {
+                    if vetkd_directory.replace(dir).is_some() {
+                        return Err("corrupt QtnStateDb: duplicate VK directory".into());
+                    }
+                }
+                DecodedStateEntry::Global(g) => {
+                    if global_opt.replace(g).is_some() {
+                        return Err("corrupt QtnStateDb: duplicate GLOBAL record".into());
+                    }
+                }
+                DecodedStateEntry::Stake(_) => stake_rows.push(ByteBuf::from(raw)),
+                DecodedStateEntry::App(_) => app_rows.push(ByteBuf::from(raw)),
+                DecodedStateEntry::Account(acct) => accounts.push(acct),
+                DecodedStateEntry::Delegation {
+                    delegator,
+                    validator,
+                    amount_uqtn,
+                } => delegations.push((delegator, validator, amount_uqtn)),
+                DecodedStateEntry::ReserveVote {
+                    validator,
+                    rate_uqtn,
+                } => reserve_rate_votes.push((validator, rate_uqtn)),
+                DecodedStateEntry::Certificate { smt_key, state } => {
+                    if let Some(owner) = state.owner {
+                        cert_owners.push((state.record.serial_bytes.clone(), owner));
+                    }
+                    if let Some(dt) = state.revocation_date {
+                        revocation_dates.push((ByteArray::new(smt_key), dt));
+                    }
+                    smt_records.push((ByteArray::new(smt_key), state.record));
+                }
+                DecodedStateEntry::Identity { uri, registration } => {
+                    identity_registry.push((uri, registration));
+                }
+                DecodedStateEntry::DacmeAttestation {
+                    digest,
+                    expires_at_height,
+                } => used_dacme.push((ByteArray::new(digest), expires_at_height)),
+                DecodedStateEntry::L2Signer(reg) => l2_signers.push((reg.account, reg)),
+                DecodedStateEntry::ThresholdHistory(r) => {
+                    threshold_history.restore(r.id, r)?;
+                }
+                DecodedStateEntry::CommitteeEpoch(st) => committee_epochs.push((st.key_slot, st)),
+                DecodedStateEntry::FraudSlash {
+                    slot,
+                    bundle_id,
+                    slot_idx,
+                    culprit,
+                } => processed_fraud_proofs.push((slot, bundle_id, slot_idx, culprit)),
+                DecodedStateEntry::StakingReward { account, balance } => {
+                    reward_pending.insert(account, balance);
+                }
+                DecodedStateEntry::PendingSyscall(call) => pending_syscalls.push(call),
+                DecodedStateEntry::CompletedReceipt(receipt) => {
+                    completed_receipts.push((receipt.call_id(), receipt));
+                }
+                DecodedStateEntry::PendingSystemOp { seq_idx, op } => {
+                    pending_sysops.push((seq_idx, op));
+                }
+                DecodedStateEntry::BeaconSeedCommitment(rec) => {
+                    beacon_buffer.push(rec);
+                }
+                DecodedStateEntry::BeaconEntry(entry) => {
+                    beacon_entries.push(entry);
+                }
+            }
+        }
+
+        let g = global_opt.ok_or("corrupt QtnStateDb: missing GLOBAL record")?;
+        if let Some(expected) = g.threshold_accounting.vetkd_budget()? {
+            if extra_budgets.remove(&*expected.key_id).as_ref() != Some(&expected) {
+                return Err("corrupt QtnStateDb: VK budget mismatch".into());
+            }
+        } else if extra_budgets.contains_key(&*g.threshold_accounting.master.master_key_id)
+            && !vetkd_masters
+                .iter()
+                .any(|m| m.master_key_id == g.threshold_accounting.master.master_key_id)
+        {
+            return Err("corrupt QtnStateDb: unexpected VK budget for legacy K0".into());
+        }
+        for m in &vetkd_masters {
+            if extra_budgets.remove(&*m.master_key_id).as_ref() != Some(&m.budget) {
+                return Err("corrupt QtnStateDb: multi-master VK budget mismatch".into());
+            }
+        }
+        if !extra_budgets.is_empty() {
+            return Err("corrupt QtnStateDb: orphan VK budget record".into());
+        }
+        pending_syscalls.sort_by_key(QueuedThresholdSyscall::call_id);
+        completed_receipts.sort_by_key(|(id, _)| *id);
+        pending_sysops.sort_by_key(|(idx, _)| *idx);
+        let pending_system_ops: Vec<SystemOp> = pending_sysops.into_iter().map(|(_, op)| op).collect();
+
+        // Build `CertRegistryLedger` ONCE (moved directly into `restore_ledger_snapshot_inner`).
+        let mut rebuilt_smt = CertRegistryLedger::new();
+        for (k, rec) in smt_records {
+            rebuilt_smt.upsert_record(k.into_array(), rec, g.height);
+        }
+        rebuilt_smt.block_height = g.height;
+        for (k, dt) in revocation_dates {
+            rebuilt_smt.revocation_dates.insert(k.into_array(), dt);
+        }
+        let expected_smt_root = rebuilt_smt.root();
+
+        let prev_pools = (
+            self.validator_pool_account,
+            self.signer_pool_account,
+            self.archive_pool_account,
+            self.treasury_pool_account,
+            self.insurance_pool_account,
+        );
+        self.validator_pool_account = anchor.validator_pool_account;
+        self.signer_pool_account = anchor.signer_pool_account;
+        self.archive_pool_account = anchor.archive_pool_account;
+        self.treasury_pool_account = anchor.treasury_pool_account;
+        self.insurance_pool_account = anchor.insurance_pool_account;
+
+        let staking_rewards = StakingRewardLedger {
+            g0: g.g0,
+            pending: reward_pending,
+            validator_carry_uqtn: g.validator_reward_carry_uqtn,
+            signer_carry_uqtn: g.signer_reward_carry_uqtn,
+        };
+        let synthetic = ChainLedgerSnapshot {
+            g0_cutover: anchor.g0_cutover.clone(),
+            stake_rows,
+            governed_dacme: g.governed_dacme,
+            qvsp: g.qvsp,
+            app_rows,
+            chain_id: anchor.chain_id.clone(),
+            height: g.height,
+            total_liquid_and_locked_supply_uqtn: g.total_liquid_and_locked_supply_uqtn,
+            cumulative_burned_uqtn: g.cumulative_burned_uqtn,
+            cumulative_slashed_uqtn: g.cumulative_slashed_uqtn,
+            accounts,
+            delegations,
+            cert_owners,
+            smt_snapshot: CertRegistrySnapshot {
+                block_height: g.height,
+                expected_root: ByteArray::new(expected_smt_root),
+                records: Vec::new(),
+                revocation_dates: Vec::new(),
+                mtc_entries: Vec::new(),
+                mtc_store_state: None,
+            },
+            next_call_id: g.next_call_id,
+            threshold_accounting: g.threshold_accounting,
+            threshold_history,
+            next_bundle_id: g.next_bundle_id,
+            last_block_header_hash: ByteArray::new(head_header_hash),
+            block_summaries: Vec::new(),
+            completed_receipts,
+            pending_syscalls,
+            total_gas_supply: g.total_gas_supply,
+            cumulative_gas_minted: g.cumulative_gas_minted,
+            cumulative_gas_consumed: g.cumulative_gas_consumed,
+            gas_rate: g.gas_rate,
+            emission_ema: g.emission_ema,
+            reserve_rate_votes,
+            cumulative_gas_refunded: g.cumulative_gas_refunded,
+            identity_registry,
+            clock_genesis_unix_ms: g.clock_genesis_unix_ms,
+            last_block_timestamp_ms: g.last_block_timestamp_ms,
+            staking_rewards,
+            pending_system_ops,
+            used_dacme_attestations: used_dacme,
+            l2_signers,
+            committee_epochs,
+            processed_fraud_proofs,
+            genesis_unix_ms: g.genesis_unix_ms,
+            fast_beacon: g.fast_beacon,
+            latest_strong_beacon: g.latest_strong_beacon,
+            latest_strong_beacon_round: g.latest_strong_beacon_round,
+            beacon_window_blocks: g.beacon_window_blocks,
+            beacon_buffer,
+            beacon_entries,
+            beacon_l1_validators: g.beacon_l1_validators,
+            beacon_window_slots: g.beacon_window_slots,
+            active_beacon_round_start_height: g.active_beacon_round_start_height,
+            active_beacon_round_start_slot: g.active_beacon_round_start_slot,
+            header_log_peaks: Vec::new(),
+            header_log_tree_size: 0,
+            active_beacon_batch_id: g.active_beacon_batch_id,
+            vetkd_masters,
+            vetkd_directory,
+        };
+        if let Err(e) = self.restore_ledger_snapshot_inner(synthetic, Some(rebuilt_smt)) {
+            (
+                self.validator_pool_account,
+                self.signer_pool_account,
+                self.archive_pool_account,
+                self.treasury_pool_account,
+                self.insurance_pool_account,
+            ) = prev_pools;
+            return Err(e);
+        }
+        self.ica_dn = anchor.ica_dn();
+        self.ica_ski = anchor.ica_ski.into_array();
+        self.root_cert_der = anchor.root_cert_der.to_vec();
+        self.ica_cert_der = anchor.ica_cert_der.to_vec();
+        Ok(())
+    }
+
+    /// Replays persisted dual-track `MtcLogEntry` records into `cert_registry.mtc_logs` on cold
+    /// restart of `QtnStorageEngine` so `cert_registry.root()` matches `QtnStorageEngine::ct_mmb_root()`.
+    pub fn restore_mtc_log_entries(
+        &mut self,
+        entries: &[(MtcCaTrack, MtcLogEntry)],
+    ) -> Result<(), String> {
+        let h = self.height;
+        self.cert_registry.mtc_logs =
+            crate::mtc_plants::tiled_log::MtcDualTrackTiledStore::new_in_memory(QTN_DEFAULT_PEN);
+        for (track, entry) in entries {
+            self.cert_registry.append_mtc_entry(*track, entry, h)?;
+        }
+        self.cert_registry.block_height = h;
+        Ok(())
+    }
+
+    /// Materializes a minimal [`StateDelta`] strictly from write-through [`DirtyStateTracker`]
+    /// keys in `O(|BlockMutations|)` without scanning or cloning untouched state (`RFC-002 §4`).
+    #[inline(never)]
+    pub(super) fn build_state_delta_from_dirty(&self, dirty: DirtyStateTracker) -> StateDelta {
+        let accounts = dirty
+            .accounts
+            .into_iter()
+            .map(|id| (id, self.accounts.get(&id).cloned()))
+            .collect();
+        let delegations = dirty
+            .delegations
+            .into_iter()
+            .map(|pair| {
+                let opt = self
+                    .delegations
+                    .get(&pair)
+                    .copied()
+                    .filter(|&amt| amt > 0);
+                (pair, opt)
+            })
+            .collect();
+        let reserve_rate_votes = dirty
+            .reserve_rate_votes
+            .into_iter()
+            .map(|v| (v, self.reserve_rate_votes.get(&v).copied()))
+            .collect();
+        let mut cert_states = BTreeMap::new();
+        for smt_key in dirty.certs {
+            if let Some(rec) = self.cert_registry.records.get(&smt_key) {
+                cert_states.insert(
+                    smt_key,
+                    PersistedCertState {
+                        owner: self.cert_owners.get(rec.serial_bytes.as_slice()).copied(),
+                        record: rec.clone(),
+                        revocation_date: self.cert_registry.revocation_dates.get(&smt_key).cloned(),
+                    },
+                );
+            }
+        }
+        let identities = dirty
+            .identities
+            .into_iter()
+            .map(|uri| {
+                let opt = self.identity_registry.get(&uri).cloned();
+                (uri, opt)
+            })
+            .collect();
+        let dacme_attestations = dirty
+            .dacme_attestations
+            .into_iter()
+            .map(|d| (d, self.used_dacme_attestations.get(&d).copied()))
+            .collect();
+        let l2_signers = dirty
+            .l2_signers
+            .into_iter()
+            .map(|id| (id, self.l2_signers.get(&id).cloned()))
+            .collect();
+        let mut committee_epochs = BTreeMap::new();
+        for slot in dirty.committee_epochs {
+            if let Some(st) = self.committee_epochs.get(&slot) {
+                committee_epochs.insert(slot, st.clone());
+            }
+        }
+        let staking_rewards = dirty
+            .staking_rewards
+            .into_iter()
+            .map(|acct| {
+                let opt = self
+                    .staking_rewards
+                    .pending
+                    .get(&acct)
+                    .copied()
+                    .filter(|b| b.validator_uqtn > 0 || b.signer_uqtn > 0);
+                (acct, opt)
+            })
+            .collect();
+        let pending_by_id: BTreeMap<u64, &QueuedThresholdSyscall> = self
+            .pending_syscalls
+            .iter()
+            .map(|c| (c.call_id(), c))
+            .collect();
+        let pending_syscalls = dirty
+            .syscalls
+            .into_iter()
+            .map(|cid| (cid, pending_by_id.get(&cid).map(|c| (*c).clone())))
+            .collect();
+        let completed_receipts = dirty
+            .receipts
+            .into_iter()
+            .map(|cid| (cid, self.completed_receipts.get(&cid).cloned()))
+            .collect();
+        let pending_system_ops = dirty
+            .pending_sysop_indices
+            .into_iter()
+            .map(|idx| (idx, self.pending_system_ops.get(idx as usize).cloned()))
+            .collect();
+        let beacon_buffer = dirty
+            .beacon_buffer
+            .into_iter()
+            .map(|k| (k, self.beacon_buffer.get(&k).cloned()))
+            .collect();
+        let beacon_entries = dirty
+            .beacon_entries
+            .into_iter()
+            .map(|k| (k, self.beacon_entries.get(&k).cloned()))
+            .collect();
+        let vetkd_masters = dirty
+            .vetkd_masters
+            .into_iter()
+            .map(|k| (k, self.vetkd_masters.get(&k).cloned()))
+            .collect();
+        let vetkd_directory = dirty
+            .vetkd_directory_dirty
+            .then(|| self.vetkd_directory.clone())
+            .flatten();
+
+        StateDelta {
+            global_economics: self.export_global_economics_state(),
+            stake_rows: dirty
+                .stake_rows
+                .into_iter()
+                .map(|k| (k, self.stake_rows.get(&k).cloned()))
+                .collect(),
+            app_rows: dirty
+                .app_rows
+                .into_iter()
+                .map(|k| (k, self.app_rows.get(&k).cloned()))
+                .collect(),
+            accounts,
+            delegations,
+            reserve_rate_votes,
+            cert_states,
+            identities,
+            dacme_attestations,
+            l2_signers,
+            committee_epochs,
+            threshold_history: dirty
+                .threshold_history
+                .into_iter()
+                .map(|k| (k, self.threshold_history.get(&k).cloned()))
+                .collect(),
+            new_fraud_slashes: dirty.new_fraud_slashes,
+            staking_rewards,
+            pending_syscalls,
+            completed_receipts,
+            pending_system_ops,
+            beacon_buffer,
+            beacon_entries,
+            vetkd_masters,
+            vetkd_directory,
+            appended_ct_records: dirty.ct_events,
+            appended_mtc_entries: dirty.mtc_entries,
+        }
+    }
+}

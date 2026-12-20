@@ -1,0 +1,811 @@
+//! Ledger snapshots and invariant checks on restore.
+
+use super::*;
+
+/// Canonical CBOR-serializable snapshot of `QuantumTrustChain` ledger state (`schema_version = 14`).
+#[derive(Clone, Debug, Cbor)]
+pub struct ChainLedgerSnapshot {
+    #[cbor(key = 1)]
+    pub chain_id: String,
+    #[cbor(key = 2)]
+    pub height: u64,
+    #[cbor(key = 3)]
+    pub total_liquid_and_locked_supply_uqtn: u64,
+    #[cbor(key = 4)]
+    pub cumulative_burned_uqtn: u64,
+    #[cbor(key = 5)]
+    pub cumulative_slashed_uqtn: u64,
+    #[cbor(key = 6)]
+    pub accounts: Vec<PasskeyAccountState>,
+    #[cbor(key = 7)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegations: Vec<(AccountId, AccountId, u64)>,
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cert_owners: Vec<(ByteBuf, AccountId)>,
+    #[cbor(key = 9)]
+    pub smt_snapshot: CertRegistrySnapshot,
+    #[cbor(key = 32)]
+    pub threshold_accounting: crate::threshold::Accounting,
+    #[cbor(key = 33)]
+    pub threshold_history: crate::threshold_history::History,
+    #[cbor(key = 10)]
+    pub next_call_id: u64,
+    #[cbor(key = 11)]
+    pub next_bundle_id: u64,
+    #[cbor(key = 12)]
+    pub last_block_header_hash: ByteArray<32>,
+    #[cbor(key = 13)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block_summaries: Vec<FinalizedBlockSummary>,
+    #[cbor(key = 14)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completed_receipts: Vec<(u64, ThresholdSyscallReceipt)>,
+    #[cbor(key = 15)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_syscalls: Vec<QueuedThresholdSyscall>,
+    #[cbor(key = 16)]
+    pub total_gas_supply: u64,
+    #[cbor(key = 17)]
+    pub cumulative_gas_minted: u64,
+    #[cbor(key = 18)]
+    pub cumulative_gas_consumed: u64,
+    #[cbor(key = 19)]
+    pub gas_rate: GasRateState,
+    #[cbor(key = 20)]
+    pub emission_ema: EmissionEmaState,
+    #[cbor(key = 21)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reserve_rate_votes: Vec<(AccountId, u64)>,
+    #[cbor(key = 22)]
+    #[serde(default)]
+    pub cumulative_gas_refunded: u64,
+    #[cbor(key = 23)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identity_registry: Vec<(String, IdentityRegistration)>,
+    /// Wall-clock genesis (UNIX ms; `0` = manual clock).
+    #[cbor(key = 24)]
+    #[serde(default)]
+    pub clock_genesis_unix_ms: u64,
+    #[cbor(key = 25)]
+    #[serde(default)]
+    pub last_block_timestamp_ms: u64,
+    #[cbor(key = 26)]
+    #[serde(default)]
+    pub staking_rewards: StakingRewardLedger,
+    /// Gateway system operations applied after the last block (sealed into the next one).
+    #[cbor(key = 27)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_system_ops: Vec<SystemOp>,
+    /// Consumed on-chain `dACME` attestation digests (`digest -> expires_at_height`).
+    #[cbor(key = 28)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub used_dacme_attestations: Vec<(ByteArray<32>, u64)>,
+    /// On-chain L2 threshold signer registrations (`AccountId -> L2SignerRegistration`).
+    #[cbor(key = 29)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub l2_signers: Vec<(AccountId, L2SignerRegistration)>,
+    /// On-chain threshold committee epoch & resharing states per key slot.
+    #[cbor(key = 30)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub committee_epochs: Vec<(ThresholdKeySlot, CommitteeEpochState)>,
+    /// Replay-protection set of already-processed signing fraud proofs.
+    #[cbor(key = 31)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub processed_fraud_proofs: Vec<(ThresholdKeySlot, u64, u32, AccountId)>,
+    #[cbor(key = 34)]
+    #[serde(default)]
+    pub genesis_unix_ms: u64,
+    #[cbor(key = 35)]
+    #[serde(default)]
+    pub fast_beacon: ByteArray<32>,
+    #[cbor(key = 36)]
+    #[serde(default)]
+    pub latest_strong_beacon: ByteArray<32>,
+    #[cbor(key = 37)]
+    #[serde(default)]
+    pub latest_strong_beacon_round: u64,
+    #[cbor(key = 38)]
+    #[serde(default)]
+    pub beacon_window_blocks: u64,
+    #[cbor(key = 39)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beacon_buffer: Vec<BeaconSeedCommitmentRecord>,
+    #[cbor(key = 40)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beacon_entries: Vec<BeaconNamespaceEntry>,
+    #[cbor(key = 41)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beacon_l1_validators: Vec<AccountId>,
+    #[cbor(key = 42)]
+    #[serde(default)]
+    pub beacon_window_slots: u64,
+    #[cbor(key = 43)]
+    #[serde(default)]
+    pub active_beacon_round_start_height: u64,
+    #[cbor(key = 44)]
+    #[serde(default)]
+    pub active_beacon_round_start_slot: u64,
+    #[cbor(key = 45)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub header_log_peaks: Vec<ByteArray<32>>,
+    #[cbor(key = 46)]
+    #[serde(default)]
+    pub header_log_tree_size: u64,
+    #[cbor(key = 47)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_beacon_batch_id: Option<u64>,
+    #[cbor(key = 48)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vetkd_masters: Vec<VetKdMasterRecord>,
+    #[cbor(key = 49)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vetkd_directory: Option<VetKdDirectorySummary>,
+    #[cbor(key = 50)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qvsp: Option<crate::qvsp::QvspEconomics>,
+    #[cbor(key = 51)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_rows: Vec<ByteBuf>,
+    #[cbor(key = 52)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub g0_cutover: Option<Box<crate::stake::StakeCutover>>,
+    #[cbor(key = 53)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stake_rows: Vec<ByteBuf>,
+    #[cbor(key = 54)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub governed_dacme: Option<crate::qvsp::DacmeRoster>,
+}
+
+impl QuantumTrustChain {
+    /// Fallible canonical ledger snapshot export propagating `MtcDualTrackTiledStore` errors (`MT-01`).
+    pub fn try_export_ledger_snapshot(&self) -> Result<ChainLedgerSnapshot, String> {
+        let smt_snapshot = self.cert_registry.try_to_snapshot()?;
+        Ok(ChainLedgerSnapshot {
+            g0_cutover: self.g0_cutover.clone(),
+            stake_rows: self
+                .stake_rows
+                .values()
+                .map(|r| r.encode().map(ByteBuf::from))
+                .collect::<Result<_, _>>()?,
+            governed_dacme: self
+                .qvsp
+                .and_then(|q| q.protocol?.dacme_digest)
+                .map(|_| crate::qvsp::dacme_wire(&self.dacme_attestor_pks)),
+            qvsp: self.qvsp,
+            app_rows: self
+                .app_rows
+                .values()
+                .map(|v| v.encode().map(ByteBuf::from))
+                .collect::<Result<_, _>>()?,
+            chain_id: self.chain_id.clone(),
+            height: self.height,
+            total_liquid_and_locked_supply_uqtn: self.total_liquid_and_locked_supply_uqtn,
+            cumulative_burned_uqtn: self.cumulative_burned_uqtn,
+            cumulative_slashed_uqtn: self.cumulative_slashed_uqtn,
+            accounts: self.accounts.values().cloned().collect(),
+            delegations: self
+                .delegations
+                .iter()
+                .map(|((d, v), amt)| (*d, *v, *amt))
+                .collect(),
+            cert_owners: self
+                .cert_owners
+                .iter()
+                .map(|(s, o)| (ByteBuf::from(s.clone()), *o))
+                .collect(),
+            smt_snapshot,
+            next_call_id: self.next_call_id,
+            threshold_accounting: self.threshold_accounting.clone(),
+            next_bundle_id: self.next_bundle_id,
+            last_block_header_hash: ByteArray::new(self.last_block_header_hash),
+            block_summaries: self.block_summaries.clone(),
+            completed_receipts: self
+                .completed_receipts
+                .iter()
+                .map(|(id, r)| (*id, r.clone()))
+                .collect(),
+            pending_syscalls: self.pending_syscalls.clone(),
+            total_gas_supply: self.total_gas_supply,
+            cumulative_gas_minted: self.cumulative_gas_minted,
+            cumulative_gas_consumed: self.cumulative_gas_consumed,
+            gas_rate: self.gas_rate.clone(),
+            emission_ema: self.emission_ema.clone(),
+            reserve_rate_votes: self
+                .reserve_rate_votes
+                .iter()
+                .map(|(a, r)| (*a, *r))
+                .collect(),
+            cumulative_gas_refunded: self.cumulative_gas_refunded,
+            identity_registry: self
+                .identity_registry
+                .iter()
+                .map(|(u, r)| (u.clone(), r.clone()))
+                .collect(),
+            clock_genesis_unix_ms: self.clock.genesis_unix_ms(),
+            last_block_timestamp_ms: self.last_block_timestamp_ms,
+            staking_rewards: self.staking_rewards.clone(),
+            pending_system_ops: self.pending_system_ops.clone(),
+            used_dacme_attestations: self
+                .used_dacme_attestations
+                .iter()
+                .map(|(d, exp)| (ByteArray::new(*d), *exp))
+                .collect(),
+            l2_signers: self
+                .l2_signers
+                .iter()
+                .map(|(a, r)| (*a, r.clone()))
+                .collect(),
+            threshold_history: self.threshold_history.clone(),
+            committee_epochs: self
+                .committee_epochs
+                .iter()
+                .map(|(s, c)| (*s, c.clone()))
+                .collect(),
+            processed_fraud_proofs: self.processed_fraud_proofs.iter().copied().collect(),
+            genesis_unix_ms: self.genesis_unix_ms,
+            fast_beacon: ByteArray::new(self.fast_beacon),
+            latest_strong_beacon: ByteArray::new(self.latest_strong_beacon),
+            latest_strong_beacon_round: self.latest_strong_beacon_round,
+            beacon_window_blocks: self.beacon_window_blocks,
+            beacon_buffer: self.beacon_buffer.values().cloned().collect(),
+            beacon_entries: self.beacon_entries.values().cloned().collect(),
+            beacon_l1_validators: self.beacon_l1_validators.iter().copied().collect(),
+            beacon_window_slots: self.beacon_window_slots,
+            active_beacon_round_start_height: self.active_beacon_round_start_height,
+            active_beacon_round_start_slot: self.active_beacon_round_start_slot,
+            header_log_peaks: if self.header_log_frontier.tree_size == 0 {
+                Vec::new()
+            } else {
+                self.header_log_frontier.peaks.to_vec()
+            },
+            header_log_tree_size: self.header_log_frontier.tree_size,
+            active_beacon_batch_id: self.active_beacon_batch_id,
+            vetkd_masters: self.vetkd_masters.values().cloned().collect(),
+            vetkd_directory: self.vetkd_directory.clone(),
+        })
+    }
+
+    /// Exports a canonical CBOR-serializable snapshot of all persistent ledger state.
+    pub fn export_ledger_snapshot(&self) -> ChainLedgerSnapshot {
+        self.try_export_ledger_snapshot()
+            .expect("QuantumTrustChain::try_export_ledger_snapshot failed")
+    }
+
+    /// Restores ledger state from a persisted `ChainLedgerSnapshot` and verifies SMT-CT & Gas invariants.
+    pub fn restore_ledger_snapshot(&mut self, snap: ChainLedgerSnapshot) -> Result<(), String> {
+        self.restore_ledger_snapshot_inner(snap, None)
+    }
+
+    /// Restores ledger state from a persisted `ChainLedgerSnapshot`, attaching the on-disk
+    /// `MtcDualTrackTiledStore` directory in `O(log N + Δ_wal)` when `mtc_dir` is provided (`MT-02`).
+    pub fn restore_ledger_snapshot_with_mtc_dir(
+        &mut self,
+        mut snap: ChainLedgerSnapshot,
+        mtc_dir: Option<std::path::PathBuf>,
+    ) -> Result<(), String> {
+        let smt_snap =
+            core::mem::replace(&mut snap.smt_snapshot, CertRegistryLedger::new().to_snapshot());
+        let smt = CertRegistryLedger::from_snapshot_with_mtc_dir(smt_snap, mtc_dir)?;
+        self.restore_ledger_snapshot_inner(snap, Some(smt))
+    }
+
+    pub(super) fn restore_ledger_snapshot_inner(
+        &mut self,
+        snap: ChainLedgerSnapshot,
+        prebuilt_smt: Option<CertRegistryLedger>,
+    ) -> Result<(), String> {
+        snap.threshold_accounting
+            .validate(self.vetkd_mpk.master_key_id()?)?;
+        snap.threshold_accounting
+            .verify_vetkd_queue(snap.height, &snap.pending_syscalls)?;
+        for rec in &snap.vetkd_masters {
+            let is_retired = matches!(
+                rec.status,
+                crate::pq_vetkd::lifecycle::MasterLifecycleStatus::Retired { .. }
+            );
+            let mpk_id_ok = if is_retired && rec.mpk.b_packed.is_empty() {
+                rec.anchor_commitments.is_empty()
+                    && rec.pair_commitments.is_empty()
+                    && rec.budget.pending == 0
+                    && rec.budget.pending_new == 0
+            } else {
+                rec.mpk.master_key_id()? == *rec.master_key_id
+            };
+            if rec.master_key_id == snap.threshold_accounting.master.master_key_id
+                || !mpk_id_ok
+                || rec.mpk.rho_a != self.vetkd_mpk.rho_a
+                || rec.generation == 0
+                || rec.activated_epoch == 0
+            {
+                return Err("INVALID_VETKD_REGISTRY_SNAPSHOT".into());
+            }
+            if !is_retired {
+                VetKdMasterRecord::validate_pair_roots(
+                    &rec.pair_commitments,
+                    &rec.anchor_commitments,
+                )?;
+            }
+        }
+        crate::threshold::verify_registered_queue(&snap.vetkd_masters, &snap.pending_syscalls)?;
+        let records: BTreeMap<_, _> = snap
+            .vetkd_masters
+            .iter()
+            .map(|m| (m.master_key_id, m))
+            .collect();
+        if records.len() != snap.vetkd_masters.len() {
+            return Err("duplicate vetKD master".into());
+        }
+        let mut testing = BTreeSet::new();
+        let committees: BTreeMap<_, _> =
+            snap.committee_epochs.iter().map(|(k, v)| (*k, v)).collect();
+        let regs: BTreeMap<_, _> = snap.l2_signers.iter().cloned().collect();
+        if snap.threshold_accounting.signed_genesis {
+            for (&slot, status) in &snap.threshold_accounting.ceremonies {
+                let state = committees.get(&slot).ok_or("missing tested committee")?;
+                if state.key_slot != slot || state.epoch != status.active_epoch.max(1) {
+                    return Err("invalid active committee epoch".into());
+                }
+            }
+        }
+        if committees.len() != snap.committee_epochs.len()
+            || regs.len() != snap.l2_signers.len()
+            || snap.threshold_history.has_expired(snap.height)
+        {
+            return Err("duplicate committee, registration or expired history".into());
+        }
+        let balances: BTreeMap<_, _> = snap.accounts.iter().map(|a| (a.account_id, a)).collect();
+        check_refund_headroom(
+            &snap.pending_syscalls,
+            snap.total_gas_supply,
+            |id| balances.get(&id).map(|a| a.total_gas()),
+            None,
+        )?;
+        for (&slot, state) in &committees {
+            if !state.transport_keys.is_empty()
+                && !state.transport_keys.keys().eq(state.members.keys())
+            {
+                return Err("incomplete epoch transport map".into());
+            }
+            for ek in state.transport_keys.values() {
+                validate_ml_kem_768_ek(ek)?;
+            }
+            if slot == ThresholdKeySlot::VetKd
+                && (snap.threshold_accounting.signed_genesis
+                    || !state.pairwise_seed_commitments.is_empty()
+                    || !state.pair_versions.is_empty())
+            {
+                crate::threshold::pair_version_root(state)?;
+            }
+            if let Some(session) = &state.pending_reshare {
+                if session.rotation_id.is_none()
+                    || session.target_epoch
+                        != state
+                            .epoch
+                            .checked_add(1)
+                            .ok_or("rotation epoch overflow")?
+                    || u64::from(session.attempt)
+                        != snap
+                            .threshold_accounting
+                            .rotation_seq
+                            .get(&slot)
+                            .copied()
+                            .unwrap_or_default()
+                    || (!session.transport_keys.is_empty()
+                        && !session
+                            .transport_keys
+                            .keys()
+                            .eq(session.target_members.keys()))
+                {
+                    return Err("bad rotation snapshot".into());
+                }
+                for ek in session.transport_keys.values() {
+                    validate_ml_kem_768_ek(ek)?;
+                }
+                if snap.threshold_accounting.signed_genesis && slot == ThresholdKeySlot::VetKd {
+                    let mut projected = (*state).clone();
+                    projected.pairwise_seed_commitments = session.target_pairs.clone();
+                    projected.pair_versions = session.target_pair_versions.clone();
+                    crate::threshold::pair_version_root(&projected)?;
+                }
+            }
+        }
+        let mut pending_ids = BTreeSet::new();
+        let mut deriving = BTreeSet::new();
+        let mut beacon_pending = false;
+        for call in &snap.pending_syscalls {
+            if !pending_ids.insert(call.call_id())
+                || snap
+                    .completed_receipts
+                    .iter()
+                    .any(|(id, _)| *id == call.call_id())
+            {
+                return Err("duplicate or completed pending order".into());
+            }
+            let app = call.app_derivation(&snap.chain_id)?;
+            if let Some(e) = call.execution() {
+                if let Some(spec) = e.spec.as_ref().filter(|s| s.org_claim_ref.is_some()) {
+                    if !snap
+                        .qvsp
+                        .is_some_and(|q| q.q3_active(e.context.enqueued_height))
+                    {
+                        return Err("premature organization order".into());
+                    }
+                    if let Some(org) = &spec.org_claim_ref {
+                        org.check_sans(
+                            call.caller_account(),
+                            spec.profile,
+                            &spec.dns_sans,
+                            &spec.uri_sans,
+                        )?;
+                    }
+                }
+                if let Some(app) = app {
+                    let master = e
+                        .registered_hold
+                        .and_then(|_| records.get(&e.context.key_id));
+                    app.check_route(
+                        snap.qvsp,
+                        e.context.enqueued_height,
+                        master.copied(),
+                        snap.threshold_accounting.vetkd_active(),
+                    )?;
+                    if e.context.enqueued_height > snap.height {
+                        return Err("future application order".into());
+                    }
+                }
+                let projection = e
+                    .registered_hold
+                    .map(|_| {
+                        records
+                            .get(&e.context.key_id)
+                            .map(|rec| rec.order_accounting(&snap.threshold_accounting))
+                            .ok_or("UNKNOWN_VETKD_MASTER")
+                    })
+                    .transpose()?;
+                call.validate_pending(
+                    &snap.chain_id,
+                    projection.as_ref().unwrap_or(&snap.threshold_accounting),
+                    &self.ica_transcript.pk_bytes,
+                )?;
+                if e.beacon_round.is_some()
+                    && core::mem::replace(&mut beacon_pending, true)
+                {
+                    return Err("duplicate pending StrongBeacon order".into());
+                }
+                if let Some(test) = &e.self_test {
+                    if !testing.insert(test.slot) {
+                        return Err("duplicate self-test".into());
+                    }
+                    let current = committees
+                        .get(&test.slot)
+                        .ok_or("missing self-test committee")?;
+                    test.resolve(
+                        &snap.chain_id,
+                        &snap.threshold_accounting,
+                        current,
+                        &regs,
+                        snap.height,
+                    )?;
+                } else {
+                    snap.threshold_accounting.require_active(
+                        committees.get(&e.context.key_slot).copied(),
+                        e.context.key_slot,
+                    )?;
+                }
+                if e.context.key_slot == ThresholdKeySlot::VetKd
+                    && e.self_test.is_none()
+                    && e.beacon_round.is_none()
+                    && !deriving.insert(call.caller_account())
+                {
+                    return Err("duplicate pending derivation".into());
+                }
+                call.refundable_gas()?;
+                if let Some(d) = &e.derivation {
+                    let (_, state) = snap
+                        .committee_epochs
+                        .iter()
+                        .find(|(s, _)| *s == ThresholdKeySlot::VetKd)
+                        .ok_or("missing derivation committee")?;
+                    let target = e
+                        .self_test
+                        .as_ref()
+                        .map(|test| crate::threshold::candidate(state, test.rotation, snap.height))
+                        .transpose()?;
+                    let registered = e
+                        .registered_hold
+                        .map(|_| {
+                            records
+                                .get(&e.context.key_id)
+                                .ok_or("UNKNOWN_VETKD_MASTER")?
+                                .order_committee_for_call(state, call)
+                        })
+                        .transpose()?;
+                    let state = registered.as_ref().or(target.as_ref()).unwrap_or(state);
+                    if state.epoch != d.attempt.exec_epoch
+                        || d.pair_version_root != crate::threshold::pair_version_root(state)?
+                    {
+                        return Err("stale derivation pair versions".into());
+                    }
+                }
+                if call.call_id() >= snap.next_call_id || e.context.expires_at_height <= snap.height
+                {
+                    return Err("invalid pending order height or id".into());
+                }
+            }
+        }
+        if snap.threshold_accounting.signed_genesis
+            && snap
+                .pending_syscalls
+                .iter()
+                .any(|c| c.execution().is_none())
+        {
+            return Err("missing authorization in signed-genesis snapshot".into());
+        }
+        if snap.gas_rate.target_gas_per_window == 0 {
+            return Err("corrupt snapshot: gas_rate.target_gas_per_window must be > 0".into());
+        }
+        if snap.gas_rate.reserve_rate_uqtn < MIN_GAS_MINT_RATE_UQTN
+            || snap.gas_rate.reserve_rate_uqtn > MAX_GAS_MINT_RATE_UQTN
+        {
+            return Err("corrupt snapshot: gas_rate.reserve_rate_uqtn out of bounds".into());
+        }
+        if snap.gas_rate.mint_rate_uqtn < snap.gas_rate.reserve_rate_uqtn
+            || snap.gas_rate.mint_rate_uqtn > MAX_GAS_MINT_RATE_UQTN
+        {
+            return Err("corrupt snapshot: gas_rate.mint_rate_uqtn out of bounds".into());
+        }
+        for (_, r) in &snap.reserve_rate_votes {
+            if *r < MIN_GAS_MINT_RATE_UQTN || *r > MAX_GAS_MINT_RATE_UQTN {
+                return Err("corrupt snapshot: reserve_rate_vote out of bounds".into());
+            }
+        }
+        let mut seen_accounts = BTreeSet::new();
+        for a in &snap.accounts {
+            if !seen_accounts.insert(a.account_id) {
+                return Err(format!(
+                    "corrupt snapshot: duplicate AccountId {}",
+                    a.account_id
+                ));
+            }
+            if a.credentials.iter().any(|(cid, cred)| cid != &cred.cred_id) {
+                return Err(format!(
+                    "corrupt snapshot: account {} has mismatched credential map key / cred_id",
+                    a.account_id
+                ));
+            }
+        }
+        for pool_id in [
+            self.validator_pool_account,
+            self.signer_pool_account,
+            self.archive_pool_account,
+            self.treasury_pool_account,
+            self.insurance_pool_account,
+        ] {
+            if !seen_accounts.contains(&pool_id) {
+                return Err(format!(
+                    "corrupt snapshot: missing required system pool account {}",
+                    pool_id
+                ));
+            }
+        }
+        let summed_gas = snap
+            .accounts
+            .iter()
+            .try_fold(0u64, |acc, a| {
+                a.minted_gas
+                    .checked_add(a.received_gas)
+                    .and_then(|t| acc.checked_add(t))
+            })
+            .ok_or("corrupt snapshot: gas balance sum overflow")?;
+        crate::qvsp::check_roster(snap.qvsp, snap.governed_dacme.as_ref())?;
+        let stake_rows = snap.validate_g0()?;
+        let app_rows = crate::qvsp::restore_rows(
+            &snap.app_rows,
+            &snap.accounts,
+            snap.qvsp,
+            snap.height,
+            snap.last_block_timestamp_ms,
+            snap.total_gas_supply,
+        )?;
+        crate::qvsp::governance_restore(&snap, &app_rows, &stake_rows)?;
+        let storage_bonds = snap
+            .qvsp
+            .map(|q| q.locked_gas_supply())
+            .transpose()?
+            .unwrap_or(0);
+        if summed_gas.checked_add(storage_bonds) != Some(snap.total_gas_supply) {
+            return Err(format!(
+                "corrupt snapshot: liquid gas {} plus storage and governance bonds != total_gas_supply={}",
+                summed_gas, snap.total_gas_supply
+            ));
+        }
+        // System-reserved pool accounts hold no credentials by design.
+        for a in snap.accounts.iter().filter(|a| !a.account_id.is_system_reserved()) {
+            a.validate_recovery(
+                snap.last_block_timestamp_ms,
+                snap.qvsp.and_then(|q| q.q4_at(snap.height)),
+            )?;
+            for c in a.credentials.values() {
+                validate_passkey_credential(c)?;
+            }
+            check_credential_invariants(a)
+                .map_err(|e| format!("corrupt snapshot: account {}: {}", a.account_id, e))?;
+        }
+        // Reward pools must hold exactly the pending rewards plus the undistributed carry
+        // (validated BEFORE any field is overwritten, so a corrupt snapshot leaves `self` intact).
+        let (pending_v, pending_s) = snap
+            .staking_rewards
+            .checked_pending_totals()
+            .ok_or("corrupt snapshot: pending staking reward sum overflow")?;
+        let pool_balance = |id: AccountId| {
+            snap.accounts
+                .iter()
+                .find(|a| a.account_id == id)
+                .map(|a| a.liquid_uqtn)
+                .unwrap_or(0)
+        };
+        if pending_v.checked_add(snap.staking_rewards.validator_carry_uqtn)
+            != Some(pool_balance(self.validator_pool_account))
+            || pending_s.checked_add(snap.staking_rewards.signer_carry_uqtn)
+                != Some(pool_balance(self.signer_pool_account))
+        {
+            return Err("corrupt snapshot: reward pools do not equal pending rewards + carry".into());
+        }
+        let smt = match prebuilt_smt {
+            Some(tree) => tree,
+            None => CertRegistryLedger::from_snapshot(snap.smt_snapshot)?,
+        };
+        for (uri, reg) in &snap.identity_registry {
+            if !smt.records.contains_key(&*reg.record_key) {
+                return Err(format!(
+                    "corrupt snapshot: identity '{}' points at a missing SMT-CT record",
+                    uri
+                ));
+            }
+        }
+        for (acct, reg) in &snap.l2_signers {
+            if *acct != reg.account || acct.is_system_reserved() {
+                return Err("corrupt snapshot: invalid L2SignerRegistration account".into());
+            }
+            ml_dsa_65::PublicKey::try_from_bytes(*reg.auth_pk)
+                .map_err(|_| "corrupt snapshot: invalid L2 signer ML-DSA-65 auth_pk")?;
+            validate_ml_kem_768_ek(&reg.kem_ek)
+                .map_err(|e| format!("corrupt snapshot: {}", e))?;
+            validate_endpoint_hint(&reg.endpoint_hint)
+                .map_err(|e| format!("corrupt snapshot: {}", e))?;
+        }
+        for (slot, state) in &snap.committee_epochs {
+            if *slot != state.key_slot || state.epoch == 0 {
+                return Err("corrupt snapshot: invalid CommitteeEpochState slot/epoch".into());
+            }
+            validate_committee_membership_for_slot(state.key_slot, &state.members, state.threshold)
+                .map_err(|e| format!("corrupt snapshot: {}", e))?;
+        }
+        self.chain_id = snap.chain_id;
+        self.height = snap.height;
+        self.total_liquid_and_locked_supply_uqtn = snap.total_liquid_and_locked_supply_uqtn;
+        self.cumulative_burned_uqtn = snap.cumulative_burned_uqtn;
+        self.cumulative_slashed_uqtn = snap.cumulative_slashed_uqtn;
+        self.total_gas_supply = snap.total_gas_supply;
+        if let Some(d) = snap.governed_dacme {
+            self.install_dacme_roster(crate::qvsp::dacme_map(&d));
+        } else if let Some(initial) = self.genesis_dacme.take() {
+            self.dacme_attestor_pks = initial;
+        }
+        self.qvsp = snap.qvsp;
+        self.g0_cutover = snap.g0_cutover;
+        self.stake_rows = stake_rows;
+        self.app_rows = app_rows;
+        self.cumulative_gas_minted = snap.cumulative_gas_minted;
+        self.cumulative_gas_consumed = snap.cumulative_gas_consumed;
+        self.cumulative_gas_refunded = snap.cumulative_gas_refunded;
+        self.gas_rate = snap.gas_rate;
+        self.emission_ema = snap.emission_ema;
+        self.reserve_rate_votes = snap.reserve_rate_votes.into_iter().collect();
+        self.accounts = snap
+            .accounts
+            .into_iter()
+            .map(|a| (a.account_id, a))
+            .collect();
+        self.delegations = snap
+            .delegations
+            .into_iter()
+            .map(|(d, v, amt)| ((d, v), amt))
+            .collect();
+        self.cert_owners = snap
+            .cert_owners
+            .into_iter()
+            .map(|(s, o)| (s.into_vec(), o))
+            .collect();
+        self.identity_registry = snap.identity_registry.into_iter().collect();
+        self.used_dacme_attestations = snap
+            .used_dacme_attestations
+            .into_iter()
+            .map(|(d, exp)| (d.into_array(), exp))
+            .collect();
+        self.l2_signers = snap.l2_signers.into_iter().collect();
+        self.committee_epochs = snap.committee_epochs.into_iter().collect();
+        self.processed_fraud_proofs = snap.processed_fraud_proofs.into_iter().collect();
+        self.clock = ChainClock::from_genesis_ms(snap.clock_genesis_unix_ms);
+        self.last_block_timestamp_ms = snap.last_block_timestamp_ms;
+        self.staking_rewards = snap.staking_rewards;
+        self.pending_system_ops = snap.pending_system_ops;
+        self.cert_registry = smt;
+        self.threshold_history = snap.threshold_history;
+        self.threshold_accounting = snap.threshold_accounting;
+        self.next_call_id = snap.next_call_id;
+        self.next_bundle_id = self.next_bundle_id.max(snap.next_bundle_id);
+        self.last_block_header_hash = snap.last_block_header_hash.into_array();
+        // Drop any stale in-memory full blocks so subsequent `prev_block_hash` links cleanly to
+        // `self.last_block_header_hash` rather than an unrelated pre-restore chain head.
+        self.finalized_chain.clear();
+        self.block_summaries = snap.block_summaries;
+        self.completed_receipts = snap.completed_receipts.into_iter().collect();
+        self.pending_syscalls = snap.pending_syscalls;
+        if snap.genesis_unix_ms != 0 {
+            self.genesis_unix_ms = snap.genesis_unix_ms;
+        }
+        self.fast_beacon = snap.fast_beacon.into_array();
+        self.latest_strong_beacon = snap.latest_strong_beacon.into_array();
+        self.latest_strong_beacon_round = snap.latest_strong_beacon_round;
+        if snap.beacon_window_blocks != 0 {
+            self.beacon_window_blocks = snap.beacon_window_blocks;
+        }
+        for seed in &snap.beacon_buffer {
+            if seed.ephemeral_ciphertext.as_ref().is_some_and(|ct| {
+                seed.ciphertext.is_some()
+                    || ct.beacon_digest() != seed.ciphertext_digest
+                    || ct.round != seed.round
+                    || Some(ct.batch_id) != snap.active_beacon_batch_id
+            }) || seed.ciphertext.as_ref().is_some_and(|ct| {
+                ct.is_pruned_seed() || ct.beacon_digest() != seed.ciphertext_digest
+            }) {
+                return Err("BEACON_SEED_WITNESS_MISMATCH".into());
+            }
+        }
+        self.beacon_buffer = snap
+            .beacon_buffer
+            .into_iter()
+            .map(|r| ((r.round, r.contributor), r))
+            .collect();
+        self.beacon_entries = snap
+            .beacon_entries
+            .into_iter()
+            .map(|e| (e.state_key(), e))
+            .collect();
+        self.beacon_l1_validators = snap.beacon_l1_validators.into_iter().collect();
+        if snap.beacon_window_slots != 0 || snap.qvsp.is_some_and(|q| q.g2.is_some()) {
+            self.beacon_window_slots = snap.beacon_window_slots;
+        }
+        self.active_beacon_round_start_height = snap.active_beacon_round_start_height;
+        self.active_beacon_round_start_slot = snap.active_beacon_round_start_slot;
+        self.active_beacon_batch_id = snap.active_beacon_batch_id;
+        self.vetkd_masters = snap
+            .vetkd_masters
+            .into_iter()
+            .map(|r| (*r.master_key_id, r))
+            .collect();
+        self.vetkd_directory = snap.vetkd_directory;
+        self.header_log_frontier = if snap.header_log_peaks.len() == 48 {
+            let mut peaks = [ByteArray::new([0u8; 32]); 48];
+            for (i, p) in snap.header_log_peaks.into_iter().enumerate() {
+                peaks[i] = p;
+            }
+            let tree_size = if snap.header_log_tree_size > 0 {
+                snap.header_log_tree_size
+            } else {
+                self.height
+            };
+            MtcSingleLogFrontier {
+                log_number: 1,
+                tree_size,
+                peaks,
+            }
+        } else {
+            MtcSingleLogFrontier::new(1)
+        };
+        Ok(())
+    }
+}
