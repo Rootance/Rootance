@@ -1,0 +1,110 @@
+use super::*;
+
+pub(in crate::acme_server) fn root(
+    stream: &mut TcpStream,
+    shared_state: &Arc<Mutex<AcmeGatewayState>>,
+) {
+    let pem = to_pem(
+        "CERTIFICATE",
+        &shared_state.lock().unwrap().chain.root_cert_der,
+    );
+    write_http_response(
+        stream,
+        200,
+        "OK",
+        "application/x-pem-file",
+        &[],
+        pem.as_bytes(),
+    );
+}
+
+pub(in crate::acme_server) fn ica(
+    stream: &mut TcpStream,
+    shared_state: &Arc<Mutex<AcmeGatewayState>>,
+) {
+    let pem = to_pem(
+        "CERTIFICATE",
+        &shared_state.lock().unwrap().chain.ica_cert_der,
+    );
+    write_http_response(
+        stream,
+        200,
+        "OK",
+        "application/x-pem-file",
+        &[],
+        pem.as_bytes(),
+    );
+}
+
+pub(in crate::acme_server) fn crl(
+    stream: &mut TcpStream,
+    req: &HttpRequest,
+    shared_state: &Arc<Mutex<AcmeGatewayState>>,
+) {
+    let mut st = shared_state.lock().unwrap();
+    st.refresh_crls_if_stale();
+    let der = if req.path == "/pki/crl.pem" {
+        &st.latest_crl_der
+    } else {
+        &st.latest_root_crl_der
+    };
+    let pem = to_pem("X509 CRL", der);
+    drop(st);
+    write_http_response(
+        stream,
+        200,
+        "OK",
+        "application/pkix-crl",
+        &[],
+        pem.as_bytes(),
+    );
+}
+
+pub(in crate::acme_server) fn consensus_key(
+    stream: &mut TcpStream,
+    shared_state: &Arc<Mutex<AcmeGatewayState>>,
+) {
+    let body = serde_json::to_vec(&shared_state.lock().unwrap().chain.fast_consensus.pk).unwrap();
+    write_http_response(stream, 200, "OK", "application/json", &[], &body);
+}
+
+pub(in crate::acme_server) fn status(
+    stream: &mut TcpStream,
+    shared_state: &Arc<Mutex<AcmeGatewayState>>,
+) {
+    let (health, height, smt_root, active, revoked, q_len, mtc_win, persisted, burned) = {
+        let st = shared_state.lock().unwrap();
+        let h = st.chain.p2p_cluster.query_cluster_health();
+        let act = st.chain.cert_registry.active_count() as usize;
+        let rev = st.chain.cert_registry.revoked_count() as usize;
+        (
+            h,
+            st.chain.height,
+            hex::encode(st.chain.cert_registry.root()),
+            act,
+            rev,
+            st.chain.public_bundle_queue.len(),
+            st.mtc_window_id,
+            st.config.data_dir.is_some(),
+            st.chain.cumulative_burned_uqtn,
+        )
+    };
+    let body = serde_json::to_vec_pretty(&json!({
+        "version": "0.5.0-devnet-prototype",
+        "blockHeight": height,
+        "smtCtStateRoot": smt_root,
+        "mtcWindowId": mtc_win,
+        "activeCertificates": active,
+        "revokedCertificates": revoked,
+        "availablePreSigBundles": q_len,
+        "autoReplenishEnabled": true,
+        "persistentStorageEnabled": persisted,
+        "cumulativeBurnedUqtn": burned,
+        "gatewayHoldsZeroSecretShares": true,
+        "p2pRpcAuthEnforced": true,
+        "onlineP2pNodes": health.len(),
+        "nodes": health,
+    }))
+    .unwrap();
+    write_http_response(stream, 200, "OK", "application/json", &[], &body);
+}
