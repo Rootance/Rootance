@@ -9,9 +9,10 @@ import math
 from collections import defaultdict
 from pathlib import Path
 
+from verify_artifacts import DATASETS
+
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT
-RELEASE = ROOT / "runs" / "2026-12-20"
 HISTORICAL = {
     "original": ("c78840a0292ac6c1d71428925ba4911655d1a623", "e776297f806f63905b123969513ce12501ec889b"),
     "review-base": ("133642064b5f2eee2d3bc6d98615d30233892fd1", "d79d1a73f714291703bf7721414ac69c24138c06"),
@@ -276,7 +277,7 @@ if __name__ == "__main__":
     parser.add_argument("--capture", type=Path, help="Read benchmark.py raw logs")
     parser.add_argument("--output", type=Path, help="New directory for the dataset")
     parser.add_argument("--label", choices=["original", "review-base", "current"], default="current")
-    parser.add_argument("--datasets", type=Path, default=RELEASE, help="Parent of the three published datasets")
+    parser.add_argument("--datasets", type=Path, default=DATASETS, help="Parent of the measurement datasets")
     args = parser.parse_args()
     if not __debug__:
         parser.error("validation requires Python assertions")
@@ -298,6 +299,8 @@ if __name__ == "__main__":
         (DATA / "SHA256SUMS").write_bytes(checksums(DATA).encode("utf-8"))
         report(args.label)
     else:
+        if not args.datasets.is_dir():
+            parser.error(f"Missing {args.datasets}. See Published measurements in README.md or use --datasets.")
         rounding()
         cache_storage()
         datasets = [(name, name) for name in ("original", "review-base", "current")]

@@ -8,18 +8,28 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 HERE = Path(__file__).resolve().parent
+OUTPUT = HERE.parents[2] / "output"
+DEFAULT_PDF = OUTPUT / "pdf/pq-vetkd.zh-CN.pdf"
 RELEASE = Path("runs/2026-12-20")
-HISTORICAL = {"original": 3, "review-base": 8, "current": 26, "final-cli": 26}
+DATASETS = OUTPUT / "pq-vetkd" / RELEASE
+INVENTORIES = {"original": 3, "review-base": 8, "current": 26, "final-cli": 26, "worker-cleanup": 26}
 
 
 def attachment_paths(root):
-    sources = [root / name for name in (
+    # Only the sources come from the checkout being tested. Keep the original
+    # ZIP paths for the local measurements, including during the CRLF check.
+    sources = {name: root / name for name in (
         ".gitattributes", "README.md", "paper.zh-CN.md", "rounding.csv", "coefficients.csv",
         "correctness_vectors.py", "analyze.py", "benchmark.py", "render.py",
         "validation.txt", "verify_artifacts.py",
-    )]
-    sources.extend(p for p in (root / RELEASE).rglob("*") if p.is_file())
-    return sorted(sources, key=lambda p: p.relative_to(root).as_posix())
+    )}
+    if not DATASETS.is_dir():
+        raise FileNotFoundError(f"Restore {DATASETS} as described in README.md under Published measurements")
+    sources[(RELEASE / "README.md").as_posix()] = DATASETS / "README.md"
+    for name, count in INVENTORIES.items():
+        for path in verify_dataset(DATASETS / name, count):
+            sources[(RELEASE / path.relative_to(DATASETS)).as_posix()] = path
+    return dict(sorted(sources.items()))
 
 
 def verify_dataset(directory, expected_count):
@@ -28,27 +38,20 @@ def verify_dataset(directory, expected_count):
              for p in sorted(files, key=lambda p: p.relative_to(directory).as_posix())]
     if len(lines) != expected_count or lines != (directory / "SHA256SUMS").read_text().splitlines():
         raise ValueError(f"{directory.name}: incomplete dataset or SHA256SUMS mismatch")
-    return len(lines)
-
-
-def verify_pdf(root, pdf_path):
-    from pypdf import PdfReader
-    data, = PdfReader(pdf_path).attachments["pq-vetkd-reproduction.zip"]
-    sources = attachment_paths(root)
-    with ZipFile(BytesIO(data)) as archive:
-        if archive.namelist() != [p.relative_to(root).as_posix() for p in sources]:
-            raise ValueError("PDF attachment inventory differs from the release")
-        for p in sources:
-            if archive.read(p.relative_to(root).as_posix()) != p.read_bytes():
-                raise ValueError(f"stale PDF attachment: {p.relative_to(root)}")
-    return len(sources)
+    return [*files, directory / "SHA256SUMS"]
 
 
 def verify_release(root, pdf=None):
-    historical = sum(verify_dataset(root / RELEASE / name, count) for name, count in HISTORICAL.items())
-    current = verify_dataset(root / RELEASE / "worker-cleanup", 26)
-    attached = verify_pdf(root, pdf or root / "paper.zh-CN.pdf")
-    print(f"Historical files {historical}/63, worker-cleanup files {current}/26, PDF entries {attached}/{attached}")
+    from pypdf import PdfReader
+    sources = attachment_paths(root)
+    data, = PdfReader(pdf or DEFAULT_PDF).attachments["pq-vetkd-reproduction.zip"]
+    with ZipFile(BytesIO(data)) as archive:
+        if archive.namelist() != list(sources):
+            raise ValueError("PDF attachment inventory differs from the release")
+        for name, path in sources.items():
+            if archive.read(name) != path.read_bytes():
+                raise ValueError(f"stale PDF attachment: {name}")
+    print(f"Verified {sum(INVENTORIES.values())} measurement files and {len(sources)} PDF entries")
 
 
 if __name__ == "__main__":
@@ -56,7 +59,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--pdf", type=Path, help="Check a separately rendered PDF against this directory")
     mode.add_argument("--crlf-checkout", action="store_true",
-                      help="Verify the committed paper revision in a fresh core.autocrlf=true Git checkout")
+                      help="Check the local PDF against HEAD sources checked out with core.autocrlf=true")
     args = parser.parse_args()
     if args.crlf_checkout:
         repo = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], cwd=HERE, text=True).strip())

@@ -1,6 +1,6 @@
 # PQ-vetKD correctness and resource isolation
 
-[中文论文 PDF](paper.zh-CN.pdf) · [中文研究稿](paper.zh-CN.md) · [使用指南](../../pq-vetkd.zh-CN.md) · [Wire contract](../../api-reference.md#pq-vetkd-explicit-master-compatibility)
+[中文研究稿](paper.zh-CN.md) · [测量数据与 PDF 生成](#published-measurements) · [使用指南](../../pq-vetkd.zh-CN.md) · [Wire contract](../../api-reference.md#pq-vetkd-explicit-master-compatibility)
 
 This is a reproducible engineering study of the pre-testnet QTN implementation. It includes a conditional honest-decryption bound and a counterexample to enabling the proposed 17-bit suite. It makes no claim of a complete adaptive security proof or external audit.
 
@@ -31,44 +31,68 @@ Starting at the configured height, each block settles overdue orders before test
 
 The caller of `PinnedDirectory::publish` authenticates the publication, chain, generation and initial snapshot externally. The caller of `import_vetkd_master` authenticates the roster, shared seed, public key ID and new anchor. Use a dedicated empty vetKD identity vault for the scoped layout. It does not mix a legacy header with scoped custody. Vault retirement assumes external verification of finality, the retention deadline and the absence of outstanding obligations. The store can enforce local evidence retention only. Do not run a legacy single-key rotation on this layout.
 
-## Reproduction
+## Published measurements
 
-Start in the repository root at the paper revision, which contains the published datasets. The detached worktrees below select the archived collectors. The [current manifest](runs/2026-12-20/current/manifest.json) pins the implementation separately from the paper. The historical controls require their Git objects and the fixed fixture commits listed below. Each build uses the workspace ISA baseline, two build jobs, two Rayon threads and one test at a time. Run the following commands sequentially.
+The [December 20 archive](https://github.com/quantumtrust-network/QTN/tree/aee69ed12cc599a9881b4aef907df429dccb4c3a/docs/research/pq-vetkd/runs/2026-12-20) contains the raw logs, CSVs, source revisions and checksums for the paper. Git tracks the [manuscript](paper.zh-CN.md) and scripts. Measurements and rendered PDFs live under the repository's ignored `output/` directory.
+
+From the repository root, restore the published measurements once if `output/pq-vetkd/runs/` is absent. This requires the archive commit in your local Git history. The command preserves existing files.
 
 ```sh
-python3 -B docs/research/pq-vetkd/correctness_vectors.py
+mkdir -p output/pq-vetkd
+git archive aee69ed12cc599a9881b4aef907df429dccb4c3a:docs/research/pq-vetkd runs | tar -xk -C output/pq-vetkd
 python3 -B docs/research/pq-vetkd/analyze.py
+```
+
+The default dataset directory is `output/pq-vetkd/runs/2026-12-20/`. See `current/current.csv` for offline timings, `current/order.csv` for stage timings, `final-cli/` for the CLI repeat and `worker-cleanup/` for recovery measurements.
+
+On macOS with ReportLab 5.1.0, pypdf 7.4.1 and the system CJK fonts, render and check `output/pdf/pq-vetkd.zh-CN.pdf` with the following commands.
+
+```sh
+python3 -B docs/research/pq-vetkd/render.py
+python3 -B docs/research/pq-vetkd/verify_artifacts.py
+python3 -B docs/research/pq-vetkd/verify_artifacts.py --crlf-checkout
+```
+
+The renderer checks the five inventories before embedding the data and sources in `pq-vetkd-reproduction.zip`. The verifier compares every attachment entry byte for byte. The CRLF check reads the same local outputs and compares the text sources against a fresh checkout of `HEAD` with `core.autocrlf=true`. Run it after committing any changes to the embedded sources.
+
+## Reproduction
+
+To collect fresh measurements, start in the repository root. The detached worktrees below select the archived collectors. The historical controls require their Git objects and the fixed fixture commits listed below. Each build uses the workspace ISA baseline, two build jobs, two Rayon threads and one test at a time. Run the following commands sequentially.
+
+```sh
+out="$PWD/output/pq-vetkd/repeat"
+python3 -B docs/research/pq-vetkd/correctness_vectors.py
 git worktree add --detach /tmp/qtn-vetkd-controls 693704944633fc0b087ee940c8918d62a51e8027
 (
   cd /tmp/qtn-vetkd-controls || exit 1
-  python3 -B docs/research/pq-vetkd/benchmark.py --original --output /tmp/qtn-vetkd-original
-  python3 -B docs/research/pq-vetkd/benchmark.py --control --output /tmp/qtn-vetkd-control
+  python3 -B docs/research/pq-vetkd/benchmark.py --original --output "$out/original"
+  python3 -B docs/research/pq-vetkd/benchmark.py --control --output "$out/control"
 )
 git worktree add --detach /tmp/qtn-vetkd-source 0dccd1a5e732c071e93022b0385ccb78deeeeade
 (
   cd /tmp/qtn-vetkd-source || exit 1
-  python3 -B docs/research/pq-vetkd/benchmark.py --output /tmp/qtn-vetkd-current
+  python3 -B docs/research/pq-vetkd/benchmark.py --output "$out/current"
 )
-python3 -B docs/research/pq-vetkd/analyze.py --capture /tmp/qtn-vetkd-original --label original --output /tmp/qtn-vetkd-results/original
-python3 -B docs/research/pq-vetkd/analyze.py --capture /tmp/qtn-vetkd-control --label review-base --output /tmp/qtn-vetkd-results/review-base
-python3 -B docs/research/pq-vetkd/analyze.py --capture /tmp/qtn-vetkd-current --label current --output /tmp/qtn-vetkd-results/current
+python3 -B docs/research/pq-vetkd/analyze.py --capture "$out/original" --label original --output "$out/results/original"
+python3 -B docs/research/pq-vetkd/analyze.py --capture "$out/control" --label review-base --output "$out/results/review-base"
+python3 -B docs/research/pq-vetkd/analyze.py --capture "$out/current" --label current --output "$out/results/current"
 git worktree add --detach /tmp/qtn-vetkd-final 34b18993a7bd738ade64ebd4da6add1015ac377a
 (
   cd /tmp/qtn-vetkd-final || exit 1
-  python3 -B docs/research/pq-vetkd/benchmark.py --output /tmp/qtn-vetkd-repeat
+  python3 -B docs/research/pq-vetkd/benchmark.py --output "$out/repeat"
 )
-python3 -B docs/research/pq-vetkd/analyze.py --capture /tmp/qtn-vetkd-repeat --label current --output /tmp/qtn-vetkd-results/final-cli
-python3 -B docs/research/pq-vetkd/analyze.py --datasets /tmp/qtn-vetkd-results
+python3 -B docs/research/pq-vetkd/analyze.py --capture "$out/repeat" --label current --output "$out/results/final-cli"
+python3 -B docs/research/pq-vetkd/analyze.py --datasets "$out/results"
 ```
 
 Choose fresh paths for each collection. By default the archived checkouts have isolated builds. For repeated runs, set `QTN_BENCH_CACHE` to a separate cache for each historical revision. The current run uses the ordinary Cargo target. The historical collector is archived at `693704944633fc0b087ee940c8918d62a51e8027`. The current collector also times a 3/5 single-slot refill with recomputed and restored factors. Each result directory contains its source and fixture revisions, CPU architecture, Rust version, compilation profile, runner digest, raw transcripts, CSVs and SHA-256 inventory. Analysis checks the inventory and rebuilds each table from its transcripts. It leaves prior datasets intact.
 
-| Dataset | Measurement code | Published observations |
+| Dataset | Measurement code | Archived directory or fixture |
 | --- | --- | --- |
-| Historical implementation `c78840a` | `e776297` test module, compatible with its packed-byte type | [Original manifest and data](runs/2026-12-20/original/) |
-| Earlier review control `1336420` | `d79d1a7` offline, sweep and 65-slot test functions | [Control manifest and data](runs/2026-12-20/review-base/) |
-| Repaired implementation | Tests compiled from the same commit as production | [Current manifest and data](runs/2026-12-20/current/) |
-| Repeat after the synchronous CLI deadline change | Same library code and workload, clean final CLI source | [Confirmation manifest and data](runs/2026-12-20/final-cli/) |
+| Historical implementation `c78840a` | `e776297` test module, compatible with its packed-byte type | `original/` |
+| Earlier review control `1336420` | `d79d1a7` offline, sweep and 65-slot test functions | `review-base/` |
+| Repaired implementation | Tests compiled from the same commit as production | `current/` |
+| Repeat after the synchronous CLI deadline change | Same library code and workload, clean final CLI source | `final-cli/` |
 | Independent arithmetic fixture | Python schoolbook negacyclic multiplication and integer scalar codec, checked by Rust | [256 coefficient vectors](coefficients.csv) |
 | Fixed honest-decryption experiment | Four public test seeds, six encodings, 256 messages per key | [All 24 rows](rounding.csv) |
 
@@ -78,7 +102,7 @@ The 9/13 local harness runs four independent processes with balanced 2 and 10 ms
 
 The conditional honest-decryption calculation in `analyze.py` assumes an already valid identity key and independent honest encryption noise. The paired decoder shares the Rust NTT and unpacking functions with production. The independent coefficient fixture covers arithmetic and wire rounding only. A 357,120-byte per-key estimate counts the packed B and its expanded transform, with 73,728 bytes separately shared per public seed. Validation canonicalizes independently decoded equal MPKs onto the cached packed allocation.
 
-A copy of the versioned raw data, CSVs and analysis code is also embedded in the PDF as `pq-vetkd-reproduction.zip`. The root CSVs and original entries in [validation.txt](validation.txt) preserve earlier runs. The December 20 tables in the [paper](paper.zh-CN.md) use the versioned datasets above. The engineering review was written against `d0bd045`. The `1336420` control predates that review and includes a different slot format. To regenerate the PDF on macOS with ReportLab 5.1.0, pypdf 7.4.1 and the system CJK fonts, run `python3 -B docs/research/pq-vetkd/render.py docs/research/pq-vetkd/paper.zh-CN.pdf`.
+The CSVs beside the manuscript and original entries in [validation.txt](validation.txt) preserve earlier runs. The December 20 tables in the [paper](paper.zh-CN.md) use the [published measurements](#published-measurements). The engineering review was written against `d0bd045`. The `1336420` control predates that review and includes a different slot format.
 
 The deliberate slow-response CLI regression runs from the paper revision. A loopback server reads one POST and waits 92 seconds before returning HTTP 503. The test requires the CLI to deliver that response with no second request.
 
@@ -89,21 +113,14 @@ CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo test --locked -p qtn-cli --bin qtn-
 
 ## Worker maintenance repeat
 
-The [worker-cleanup measurement](runs/2026-12-20/worker-cleanup/manifest.json) pins implementation and collector to `9e2e1b1cc4d05484328c345789a9ad0721ff67e1`. From a clean checkout of that revision, run the following commands with fresh output paths. This mode repeats the production timing workloads, including the offline IBE timings, four RTT trials, vault import, expiry, WAL replay, handover and single-slot refill.
+The [archived worker-cleanup measurement](#published-measurements) pins implementation and collector to `9e2e1b1cc4d05484328c345789a9ad0721ff67e1`. From a clean checkout of that revision, run the following commands with fresh output paths. This mode repeats the production timing workloads, including the offline IBE timings, four RTT trials, vault import, expiry, WAL replay, handover and single-slot refill.
 
 ```sh
-python3 -B docs/research/pq-vetkd/benchmark.py --timings-only --output /tmp/qtn-worker-raw
-python3 -B docs/research/pq-vetkd/analyze.py --capture /tmp/qtn-worker-raw --output /tmp/qtn-worker-tables
+python3 -B docs/research/pq-vetkd/benchmark.py --timings-only --output output/pq-vetkd/worker-raw
+python3 -B docs/research/pq-vetkd/analyze.py --capture output/pq-vetkd/worker-raw --output output/pq-vetkd/worker-tables
 ```
 
 On the M1 Pro, the 4,096-frame WAL reopen took 16.37 ms and the three-master handover with one archived proof took 4.066 s. Each is one observation. Seven additional WAL reopens in fresh processes had a median of 1.81 ms and a range of 1.59–11.43 ms. Across 47 single-slot expiries during a staged refill, the median was 212.7 µs and the nearest-rank p95 was 423.2 µs.
-
-To verify the published bytes, use Python with pypdf installed. The verifier checks all four historical inventories (63 files), the new inventory (26 files) and every entry in the PDF attachment. The second command verifies the committed paper revision in a fresh local Git clone with `core.autocrlf=true`. Git pins the archived data and embedded text sources to LF.
-
-```sh
-python3 -B docs/research/pq-vetkd/verify_artifacts.py
-python3 -B docs/research/pq-vetkd/verify_artifacts.py --crlf-checkout
-```
 
 The worker regression uses one pinned test validator on loopback, a certified Simplex block and real QMDB proofs. A persistent orphan unlink error is injected before the worker receives a framed rotation job. A separate holder promotes a staged pool while the error persists. A second rotation injects a private dispute-input deletion failure after the epoch commits and checks the refusal and the subsequent retry. The CLI regression uses a recording HTTP server and sends one valid signed order as its positive control.
 

@@ -8745,6 +8745,89 @@ mod tests {
     use fips204::traits::KeyGen;
     use std::sync::mpsc;
 
+    // A fast sender can enter the next phase before a slower sender finishes this one.
+    // Keep a FIFO per directed link and give the sender sole ownership of its endpoint
+    // so that exiting a worker also wakes peers waiting for it.
+    #[derive(Default)]
+    struct TestPeer {
+        tx: BTreeMap<NodeId, mpsc::Sender<(u8, Vec<u8>)>>,
+        rx: BTreeMap<NodeId, mpsc::Receiver<(u8, Vec<u8>)>>,
+    }
+
+    fn in_memory_peers(roster: &[NodeId]) -> BTreeMap<NodeId, TestPeer> {
+        let mut peers = BTreeMap::<NodeId, TestPeer>::new();
+        for &from in roster {
+            for &to in roster {
+                let (tx, rx) = mpsc::channel();
+                peers.entry(from).or_default().tx.insert(to, tx);
+                peers.entry(to).or_default().rx.insert(from, rx);
+            }
+        }
+        peers
+    }
+
+    impl TestPeer {
+        fn exchange(
+            &self,
+            phase: u8,
+            out: BTreeMap<NodeId, Vec<u8>>,
+        ) -> Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String> {
+            for (to, bytes) in out {
+                self.tx[&to]
+                    .send((phase, bytes))
+                    .map_err(|e| format!("phase {phase:#x} send to {to}: {e}"))?;
+            }
+            let mut rows = BTreeMap::new();
+            for (&from, rx) in &self.rx {
+                let (got, bytes) = rx
+                    .recv_timeout(Duration::from_secs(30))
+                    .map_err(|e| format!("phase {phase:#x} receive from {from}: {e}"))?;
+                if got != phase {
+                    return Err(format!(
+                        "PHASE_DESYNC from {from}: expected {phase:#x}, got {got:#x}"
+                    ));
+                }
+                rows.insert(from, Zeroizing::new(bytes));
+            }
+            Ok(rows)
+        }
+    }
+
+    #[test]
+    fn in_memory_exchange_keeps_early_echo_for_next_phase() {
+        let roster = [1, 2, 3];
+        let peers = in_memory_peers(&roster);
+        // Force 2's echo to arrive before 3's broadcast, independent of thread scheduling.
+        for from in [2, 3] {
+            for phase in [0x41, 0x42] {
+                peers[&from].tx[&1]
+                    .send((phase, vec![from as u8, phase]))
+                    .unwrap();
+            }
+        }
+        for phase in [0x41, 0x42] {
+            let out = roster.map(|to| (to, vec![1, phase])).into();
+            let rows = peers[&1].exchange(phase, out).unwrap();
+            for from in roster {
+                assert_eq!(rows[&from].as_slice(), &[from as u8, phase]);
+            }
+        }
+    }
+
+    #[test]
+    fn in_memory_exchange_rejects_skipped_phase_and_disconnects_on_exit() {
+        let mut peers = in_memory_peers(&[1, 2, 3]);
+        peers[&2].tx[&1].send((0x42, vec![])).unwrap();
+        let out = [1, 2, 3].map(|to| (to, vec![])).into();
+        let err = peers[&1].exchange(0x41, out).unwrap_err();
+        assert!(err.contains("PHASE_DESYNC from 2"), "{err}");
+        peers.remove(&2);
+        assert_eq!(
+            peers[&3].rx[&2].try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        );
+    }
+
     fn run_in_memory_3_party_circuit<F>(
         corrupt_party0_gate: bool,
         circuit_fn: F,
@@ -8755,24 +8838,9 @@ mod tests {
             + Clone,
     {
         let roster = [1u32, 2, 3];
-        let mut txs = BTreeMap::new();
-        let mut rxs = BTreeMap::new();
-        for &a in &roster {
-            for &b in &roster {
-                let (tx, rx) = mpsc::channel::<(u8, Vec<u8>)>();
-                txs.insert((a, b), tx);
-                rxs.insert((a, b), rx);
-            }
-        }
         std::thread::scope(|s| {
             let mut handles = Vec::new();
-            for &my_id in &roster {
-                let my_txs: BTreeMap<NodeId, _> =
-                    roster.iter().map(|&b| (b, txs[&(my_id, b)].clone())).collect();
-                let mut my_rxs = BTreeMap::new();
-                for &a in &roster {
-                    my_rxs.insert(a, rxs.remove(&(a, my_id)).unwrap());
-                }
+            for (my_id, peer) in in_memory_peers(&roster) {
                 let mut f_cl = circuit_fn.clone();
                 handles.push(s.spawn(move || -> Result<Vec<u8>, String> {
                     let ex: Box<
@@ -8782,22 +8850,7 @@ mod tests {
                             )
                                 -> Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String>
                             + '_,
-                    > = Box::new(|phase, out| {
-                        for (&tid, bytes) in &out {
-                            my_txs[&tid]
-                                .send((phase, bytes.clone()))
-                                .map_err(|e| e.to_string())?;
-                        }
-                        let mut res = BTreeMap::new();
-                        for &pid in &roster {
-                            let (p_got, b) = my_rxs[&pid].recv().map_err(|e| e.to_string())?;
-                            if p_got != phase {
-                                return Err("PHASE_DESYNC".into());
-                            }
-                            res.insert(pid, Zeroizing::new(b));
-                        }
-                        Ok(res)
-                    });
+                    > = Box::new(|phase, out| peer.exchange(phase, out));
                     let mut eng =
                         MaliciousBitslicedMpcEngine::bootstrap(my_id, &roster, 1, 0, ex)?;
                     if corrupt_party0_gate && my_id == 1 {
@@ -9169,42 +9222,16 @@ mod tests {
         let c_poly = sample_in_ball(&c_tilde);
 
         // Simulate slot 0 where signer #2 poisoned `blind_z_2` by `+12345`:
-        let mut txs = BTreeMap::new();
-        let mut rxs = BTreeMap::new();
-        for &a in &roster {
-            for &b in &roster {
-                let (tx, rx) = mpsc::channel::<(u8, Vec<u8>)>();
-                txs.insert((a, b), tx);
-                rxs.insert((a, b), rx);
-            }
-        }
         let pkts_vec = std::thread::scope(|s| {
             let mut handles = Vec::new();
-            for &my_id in &roster {
-                let my_txs: BTreeMap<NodeId, _> =
-                    roster.iter().map(|&b| (b, txs[&(my_id, b)].clone())).collect();
-                let mut my_rxs = BTreeMap::new();
-                for &a in &roster {
-                    my_rxs.insert(a, rxs.remove(&(a, my_id)).unwrap());
-                }
+            for (my_id, peer) in in_memory_peers(&roster) {
                 let tr_ref = &tr;
                 let rep = reps[&my_id].clone();
                 let pb_ref = &pub_b;
                 let nonce = nonces[&my_id].clone();
                 let sk = auth_sks[&my_id];
                 handles.push(s.spawn(move || -> WireReplicaSlotDisputePacket {
-                    let ex = |phase: u8, out: BTreeMap<NodeId, Vec<u8>>| {
-                        for (&tid, bytes) in &out {
-                            my_txs[&tid].send((phase, bytes.clone())).unwrap();
-                        }
-                        let mut res = BTreeMap::new();
-                        for &pid in &roster {
-                            let (pg, b) = my_rxs[&pid].recv().unwrap();
-                            assert_eq!(pg, phase);
-                            res.insert(pid, Zeroizing::new(b));
-                        }
-                        Ok::<_, String>(res)
-                    };
+                    let ex = |phase, out| peer.exchange(phase, out);
                     let mut eng =
                         MaliciousBitslicedMpcEngine::bootstrap(my_id, &roster, 1, 0, ex).unwrap();
                     let (my_m, _) = eng.deal_online_23bit_masks(L * 256).unwrap();
@@ -9481,58 +9508,38 @@ mod tests {
 
         // 2. `R2-TS-04`: Equivocating sender sends different bytes to party 1 vs party 2 -> echo aborts!
         let roster = [1u32, 2, 3];
-        let mut txs = BTreeMap::new();
-        let mut rxs = BTreeMap::new();
-        for &id in &roster {
-            let (tx, rx) = mpsc::channel::<(NodeId, u8, Vec<u8>)>();
-            txs.insert(id, tx);
-            rxs.insert(id, rx);
-        }
-        let results: Vec<Result<Vec<Vec<u8>>, String>> = std::thread::scope(|s| {
+        let results: Vec<Result<(), String>> = std::thread::scope(|s| {
             let mut hs = Vec::new();
-            for &my_id in &roster {
-                let rx = rxs.remove(&my_id).unwrap();
-                let txs_c = txs.clone();
+            for (my_id, peer) in in_memory_peers(&roster) {
                 hs.push(s.spawn(move || {
+                    let equivocate = std::cell::Cell::new(false);
                     let mut eng = MaliciousBitslicedMpcEngine::bootstrap(
                         my_id,
                         &roster,
                         1,
                         0,
-                        |phase, out| {
-                            for (tid, mut data) in out {
-                                // Malicious party 3 equivocates during the first broadcast after bootstrap!
-                                if my_id == 3 && phase == 0x41 && tid == 2 && !data.is_empty() {
-                                    data[0] ^= 0xFF;
-                                }
-                                txs_c[&tid].send((my_id, phase, data)).unwrap();
+                        |phase, mut out| {
+                            if equivocate.replace(false) {
+                                out.get_mut(&2).unwrap()[0] ^= 0xFF;
                             }
-                            let mut inc = BTreeMap::new();
-                            for _ in 0..roster.len() {
-                                let (from, p, d) = rx.recv().unwrap();
-                                assert_eq!(p, phase);
-                                inc.insert(from, Zeroizing::new(d));
-                            }
-                            Ok(inc)
+                            peer.exchange(phase, out)
                         },
                     )?;
+                    // Only party 3's first post-bootstrap broadcast to party 2 differs.
+                    equivocate.set(my_id == 3);
                     let rows = eng.broadcast_vec(&[my_id as u8; 8])?;
-                    eng.verify_broadcast_echo(b"EQUIV-TEST", &rows)?;
-                    Ok(rows)
+                    eng.verify_broadcast_echo(b"EQUIV-TEST", &rows)
                 }));
             }
             hs.into_iter().map(|h| h.join().unwrap()).collect()
         });
-        assert!(
-            results[0].is_err() && results[1].is_err(),
-            "R2-TS-04: honest parties MUST detect equivocation and abort: {results:?}"
-        );
-        assert!(
-            results[0]
-                .as_ref()
-                .unwrap_err()
-                .contains("MPC_ECHO_EQUIVOCATION_DETECTED")
-        );
+        for (id, result) in roster.iter().zip(&results).take(2) {
+            assert_eq!(
+                result.as_ref().unwrap_err(),
+                "MPC_ECHO_EQUIVOCATION_DETECTED",
+                "R2-TS-04: honest party {id} must detect equivocation"
+            );
+        }
     }
 
     #[test]

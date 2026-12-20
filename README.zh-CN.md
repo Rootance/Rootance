@@ -22,7 +22,7 @@
 | [验证默克尔树证书（MTC）](docs/merkle-tree-certificates.zh-CN.md) | 根据多方共签的检查点或已信任的地标（Landmark），验证证书是否收录在日志中。验证材料可导出，供离线核验。 |
 | [按身份加密](docs/pq-vetkd.zh-CN.md) | 发送方使用主公钥离线加密。PQ-vetKD 根据账户或已验证身份，确定谁有权提取解密密钥。 |
 | [节点运行人能偷走主密钥吗？（通俗科普）](docs/master-key-custody-explained.zh-CN.md) | 零密码学门槛讲透无庄家门限托管、签名节点 4 层隔离存储、主动跨届重分享、6 种内鬼/黑客攻防场景与诚实安全边界。 |
-| [PQ-vetKD 密码工程研究](docs/research/pq-vetkd/paper.zh-CN.md) · [论文 PDF](docs/research/pq-vetkd/paper.zh-CN.pdf) | 复算诚实解密向量，核查跨届交付、专用信标结算，以及离线加解密、WAL 重开和槽位回收的实测成本。附有存储故障下的 worker 换届、补池回归，以及 CRLF 检出下的 PDF 附件校验。 |
+| [PQ-vetKD 密码工程研究](docs/research/pq-vetkd/README.md) · [中文论文](docs/research/pq-vetkd/paper.zh-CN.md) | 复算诚实解密向量，核查跨届交付、专用信标结算，以及离线加解密、WAL 重开和槽位回收的实测成本。研究指南还介绍了存储故障下的 worker 恢复流程，并提供历史测量数据的归档入口。 |
 | [使用可信时间与随机数](docs/trusted-time-and-randomness-beacon.zh-CN.md) | 为文件摘要加盖时间戳，指定允许公开解密的 UTC 时间，或核验随机信标。 |
 | [核验账本状态](docs/merkle-tree-blocks.zh-CN.md) | 轻客户端可以对照已终局的区块核验记录。借助默克尔树区块（MTB），客户端还能根据缓存的地标验证历史区块头。 |
 

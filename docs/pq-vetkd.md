@@ -187,15 +187,15 @@ The public `rho_a`, `b_packed` and `mpk_digest` stay fixed. Extraction uses the 
 | **Lattice Construction** | Module-MP12 Gadget Trapdoor + Dual-Regev FO-IBE | Ring $R_Q = \mathbb{Z}_Q[X]/(X^{256}+1)$, $Q = 2^{30}-2^{18}+1 < p_{\text{KB}}$ |
 | **Dimensions & Bounds** | $(k, m_0, m_1) = (6, 12, 30)$, $b=64, \ell=5$ | $\mathbf{sk}_{\mathsf{id}} = 42$ polys (`29,568 B` 22-bit packed `PackedVetKdIdentityKeyV3` payload) · $\sigma_G = 150, \sigma_{\text{pre}} = 150{,}000, \beta_{\text{sk}} = 1{,}125{,}000$ (`sample_g_draws = 1` oblivious `SampleG`) |
 | **Lattice Security (Core-SVP)** | `148.0b` / `134.4b` MPK & FO-IBE · `188.3b` / `170.9b` dense `tpk` | Master public key, FO-IBE ciphertext & dense ternary `RLWE-2048` transport blinding |
-| **Offline encryption / decryption** | **51.64 / 59.36 µs** | 64-byte message, warm validated MPK, M1 Pro, repository test profile. Median of 15 batch means with 256 operations each. [Raw timings](research/pq-vetkd/runs/2026-12-20/current/current.csv) |
+| **Offline encryption / decryption** | **51.64 / 59.36 µs** | 64-byte message, warm validated MPK, M1 Pro, repository test profile. Median of 15 batch means with 256 operations each. [Archived timings](research/pq-vetkd/README.md#published-measurements) |
 | **Dispute Proof (`VetKdExtractShareAir`)** | `112 cols × 4,096 rows` (`KoalaBear` deg-5, `58` FRI queries) | `0` STARKs on optimistic happy path; **`131.70-bit` Proven Johnson-Bound** (`134.12-bit` conjectured) on dispute |
 | **Extraction and usage** | 50 Gas prepaid. Failed orders under the new policy cost at least 5 Gas. | Each master permits up to 2²⁰ authorizations. Local decryption consumes none. |
 
 ### 9-of-13 extraction benchmark
 
-Four fresh processes each measured two local 9/13 orders, balancing the order of simulated RTTs. From preparation completion to client recovery, medians were **213.1 ms** at 2 ms RTT and **469.9 ms** at 10 ms RTT, both over 25 rounds. Including each order’s preparation, medians were 5.205 s and 5.692 s. The timer excludes actual network transport, storage and finality. [Raw stage timings](research/pq-vetkd/runs/2026-12-20/current/order.csv)
+Four fresh processes each measured two local 9/13 orders, balancing the order of simulated RTTs. From preparation completion to client recovery, medians were **213.1 ms** at 2 ms RTT and **469.9 ms** at 10 ms RTT, both over 25 rounds. Including each order’s preparation, medians were 5.205 s and 5.692 s. The timer excludes actual network transport, storage and finality. [Archived stage timings](research/pq-vetkd/README.md#published-measurements)
 
-A full repeat at the final CLI revision `34b18993a7bd` measured 51.94 / 59.69 µs for warm 64 B encryption/decryption and 372.6 / 648.7 ms through client recovery at 2 / 10 ms simulated RTT. [Repeat dataset](research/pq-vetkd/runs/2026-12-20/final-cli/)
+A full repeat at the final CLI revision `34b18993a7bd` measured 51.94 / 59.69 µs for warm 64 B encryption/decryption and 372.6 / 648.7 ms through client recovery at 2 / 10 ms simulated RTT. [Archived repeat](research/pq-vetkd/README.md#published-measurements)
 
 The historical figures below are medians of three interleaved release runs on one Apple Silicon host. One delay was injected per synchronized exchange. Timing covers sampling, nine signed contributions, one witness aggregation and client decryption. The baseline relayed signed full rounds. The new path routed only the intended ciphertext. In-process channels exclude finality, validator requests, disk, TCP setup, bandwidth limits and the final Mesh confirmation.
 
@@ -288,7 +288,7 @@ cargo run --release -p qtn-cli -- vetkd timelock-decrypt \
 
 After a pool or epoch is finalized, a signer can activate it while deletion of an unreferenced slot chunk is pending. A checkpoint also expires legacy K0 records at the same height. A private dispute input has a separate durable deletion queue. If removal fails after the new epoch commits, the worker reports the pending cleanup and retries before confirming readiness. [Signer storage and recovery](storage-architecture-rfc.md#recovery-of-imported-vetkd-masters)
 
-On an Apple M1 Pro at commit 9e2e1b1, a 4,096-frame WAL reopened in 16.37 ms. A three-master handover with one archived proof took 4.066 s. Both figures are single observations from the test profile. Seven additional WAL reopens in fresh processes had a median of 1.81 ms and a range of 1.59–11.43 ms. [Measurements and raw logs](research/pq-vetkd/runs/2026-12-20/worker-cleanup/)
+On an Apple M1 Pro at commit 9e2e1b1, a 4,096-frame WAL reopened in 16.37 ms. A three-master handover with one archived proof took 4.066 s. Both figures are single observations from the test profile. Seven additional WAL reopens in fresh processes had a median of 1.81 ms and a range of 1.59–11.43 ms. [Worker measurements](research/pq-vetkd/README.md#worker-maintenance-repeat)
 
 ---
 

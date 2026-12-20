@@ -187,15 +187,15 @@ L1、分布式建钥、重分享和补池统一要求 `4 ≤ n ≤ 31`、`2 ≤ 
 | **底层格密码构造** | Module-MP12 Gadget 陷门 + Dual-Regev FO-IBE | 多项式环 $R_Q = \mathbb{Z}_Q[X]/(X^{256}+1)$，$Q = 2^{30}-2^{18}+1 < p_{\text{KB}}$ |
 | **矩阵维度与范数界** | $(k, m_0, m_1) = (6, 12, 30)$, $b=64, \ell=5$ | $\mathbf{sk}_{\mathsf{id}} = 42$ 个多项式（22-bit 紧凑打包纯格载荷 `29,568 B`）· $\sigma_G = 150, \sigma_{\text{pre}} = 150{,}000, \beta_{\text{sk}} = 1{,}125{,}000$（不经意 `SampleG`, `sample_g_draws = 1`） |
 | **格密码安全强度（Core-SVP）** | MPK 与 FO-IBE `148.0b / 134.4b` · 稠密 `tpk` `188.3b / 170.9b` | 主公钥 `MPK`、离线 FO-IBE 密文与稠密三元 `RLWE-2048` 传输盲化强度 |
-| **离线加密 / 解密** | **51.64 / 59.36 µs** | 64 字节明文，复用已验证公钥，M1 Pro、仓库 test 配置。每批 256 次，共 15 批，报告批均耗时的中位数。[原始记录](research/pq-vetkd/runs/2026-12-20/current/current.csv) |
+| **离线加密 / 解密** | **51.64 / 59.36 µs** | 64 字节明文，复用已验证公钥，M1 Pro、仓库 test 配置。每批 256 次，共 15 批，报告批均耗时的中位数。[历史测量数据](research/pq-vetkd/README.md#published-measurements) |
 | **争议提取证明（`VetKdExtractShareAir`）** | `112 列 × 4,096 行`（`KoalaBear` 5 次扩域，`58` 次 FRI 查询） | 乐观正常路径 `0` STARK；争议裁决按需触发（**Proven Johnson 界 `131.70 bits`** / 猜想口径 `134.12 bits`） |
 | **提取费用与上限** | 预付 50 Gas，启用新策略后失败至少消耗 5 Gas | 每把主钥终身最多 1,048,576 次授权，本地解密不计入 |
 
 ### 9-of-13 单笔提取基准
 
-在四个独立进程中各运行两笔本地 9/13 订单，平衡模拟 RTT 的先后顺序。2 ms 和 10 ms 下，已准备订单至客户端恢复的中位数为 **213.1 ms** 和 **469.9 ms**，均为 25 轮。逐单计入准备时间后的中位数为 5.205 s 和 5.692 s。计时排除真实网络、持久化和终局。[分段原始记录](research/pq-vetkd/runs/2026-12-20/current/order.csv)
+在四个独立进程中各运行两笔本地 9/13 订单，平衡模拟 RTT 的先后顺序。2 ms 和 10 ms 下，已准备订单至客户端恢复的中位数为 **213.1 ms** 和 **469.9 ms**，均为 25 轮。逐单计入准备时间后的中位数为 5.205 s 和 5.692 s。计时排除真实网络、持久化和终局。[分段计时归档](research/pq-vetkd/README.md#published-measurements)
 
-最终 CLI 提交 `34b18993a7bd` 的独立复跑中，64 B 热加密和热解密为 51.94 / 59.69 µs，模拟 RTT 为 2 / 10 ms 时已准备订单至客户端的中位数为 372.6 / 648.7 ms。[复跑数据](research/pq-vetkd/runs/2026-12-20/final-cli/)
+最终 CLI 提交 `34b18993a7bd` 的独立复跑中，64 B 热加密和热解密为 51.94 / 59.69 µs，模拟 RTT 为 2 / 10 ms 时已准备订单至客户端的中位数为 372.6 / 648.7 ms。[复跑数据归档](research/pq-vetkd/README.md#published-measurements)
 
 下表保留此前在同一台 Apple Silicon 主机上以 release 构建交替运行三次的中位数。每轮同步交换注入一次延迟。计时包含不经意采样、九份签名贡献、一次见证聚合和客户端解密。基线使用原先的签名全包中转。新路径只转发目标密文。测试使用进程内通道，未模拟链上终局、验证者请求、磁盘、TCP 握手、带宽或 Mesh 末次确认。
 
@@ -288,7 +288,7 @@ cargo run --release -p qtn-cli -- vetkd timelock-decrypt \
 
 补池或换届终局后，即使无引用槽位分块暂时删不掉，签名者也能启用新状态。检查点同时清理在该高度到期的旧 K0 记录。私有争议输入另有持久化删除队列。新届次提交后若删除失败，worker 会报告清理待完成，重试成功后再确认就绪。[签名者存储与恢复](storage-architecture-rfc.zh-CN.md)
 
-在 Apple M1 Pro 上以 test 配置复测提交 9e2e1b1，回放 4,096 帧 WAL 的重开耗时为 16.37 ms，含一份争议证明归档的三主钥换届耗时为 4.066 s。两项各测一次。另起七个独立进程复测 WAL 重开，中位数为 1.81 ms，范围为 1.59 至 11.43 ms。 [测量数据与原始日志](research/pq-vetkd/runs/2026-12-20/worker-cleanup/)
+在 Apple M1 Pro 上以 test 配置复测提交 9e2e1b1，回放 4,096 帧 WAL 的重开耗时为 16.37 ms，含一份争议证明归档的三主钥换届耗时为 4.066 s。两项各测一次。另起七个独立进程复测 WAL 重开，中位数为 1.81 ms，范围为 1.59 至 11.43 ms。 [工作进程复测记录](research/pq-vetkd/README.md#worker-maintenance-repeat)
 
 ---
 

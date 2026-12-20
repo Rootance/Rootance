@@ -1,9 +1,0 @@
-
-running 1 test
-test vetkd_trapdoor_dkg::tests::cached_epoch_factor_refills_after_vault_reload ... 3-of-5 one slot cold=72.800993s cached=3.706549292s speedup=19.64x
-ok
-
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 77.30s
-
-
-332201984 maximum resident set size (bytes)

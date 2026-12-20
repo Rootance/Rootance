@@ -14,10 +14,11 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas
 from reportlab.platypus import Paragraph
-from verify_artifacts import attachment_paths
+from verify_artifacts import DEFAULT_PDF, attachment_paths
 
 HERE = Path(__file__).resolve().parent
-DEST = Path(sys.argv[1]) if len(sys.argv) > 1 else HERE.parents[2] / "output/pdf/pq-vetkd.zh-CN.pdf"
+DEST = Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_PDF
+sources = attachment_paths(HERE)
 DEST.parent.mkdir(parents=True, exist_ok=True)
 FONT = Path("/System/Library/Fonts")
 for name, file, face in [
@@ -165,8 +166,8 @@ c.save()
 # and analysis code in a deterministic, standard PDF file attachment.
 archive = BytesIO()
 with ZipFile(archive, "w") as bundle:
-    for path in attachment_paths(HERE):
-        item = ZipInfo(path.relative_to(HERE).as_posix(), date_time=(1980, 1, 1, 0, 0, 0))
+    for name, path in sources.items():
+        item = ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
         item.create_system = 3
         item.external_attr = 0o644 << 16
         bundle.writestr(item, path.read_bytes(), compress_type=ZIP_DEFLATED)

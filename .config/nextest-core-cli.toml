@@ -1,0 +1,16 @@
+# Only the core-cli CI job loads these priorities. Older local nextest releases
+# can still use the resource limits in nextest.toml without configuration warnings.
+[[profile.ci.overrides]]
+# Run exclusive latency checks before they have to wait for other tests to finish.
+filter = 'test(/mtc_plants::verify::tests::.*sub_5us/)'
+priority = 100
+
+[[profile.ci.overrides]]
+# Start the beacon binary early so its serialized heavy-mem tests overlap other core tests.
+filter = 'binary(=bft_clock_and_beacon)'
+priority = 50
+
+[[profile.ci.overrides]]
+# Leave shorter tests available to fill slots as these long-running cases finish.
+filter = 'package(=qtn-core) & test(/test_audit_fixes_gateway_genesis|test_vetkd_derivation_routes|test_wave4_vetkd_identity_scopes/)'
+priority = 25
