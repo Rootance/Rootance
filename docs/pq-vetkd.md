@@ -31,10 +31,18 @@ For a private identity, use the finalized call ID to export the encrypted aggreg
 
 ```sh
 qtn-cli threshold status --url "$GATEWAY" --call-id "$CALL" --chain-id "$CHAIN" \
-  --validator-keys validators.json --aggregate-out agg.cbor
-qtn-cli vetkd recover-key --mpk mpk.cbor --tsk tsk.cbor --agg-share agg.cbor \
+  --validator-keys validators.json --delivery-out delivery.json \
+  --aggregate-out agg.cbor
+qtn-cli vetkd recover-key --mpk mpk.cbor --tsk tsk.cbor --delivery delivery.json \
+  --validator-keys validators.json --chain-id "$CHAIN" --call-id "$CALL" \
   --scope "$CANONICAL_SCOPE" --identity "$IDENTITY" --out identity.cbor
 ```
+
+Install the matching `qtn-validator` beside the CLI for export and offline verification. The portable JSON carries the finality packet, ancestry and receipt proof. Supply the expected chain, call ID and trusted validator keys independently. Recovery uses K, threshold and member count from the proven execution epoch. The raw `--aggregate-out` is optional. For older receipts use `--agg-share agg.cbor` with the authenticated MPK parameters from the original epoch. The share count alone cannot establish the threshold.
+
+For registered UTC masters, save the authenticated record with `verify-key --record-out master.cbor` and use `timelock-encrypt --master-record master.cbor`. Both exact and pulse modes check status, purpose and the effective second. The right endpoint belongs to the next window. A bare MPK cannot establish coverage. Standalone `extract-key` checks supplied transport files as a pair before derivation and includes K for typed private scopes. A failed public UTC key recovery, archive construction or atomic settlement incurs no derivation fee.
+
+The synchronous `extract-key` and legacy `derive` commands allow up to 240 seconds for the paid JWS POST and send it once. A lost response leaves settlement uncertain.
 
 ## 1. The Developer's Key-Management Dilemma
 
@@ -136,9 +144,9 @@ After verification the key is reusable offline for the same MPK, chain and ident
 
 ---
 
-## 4. `MPK`-Invariant Committee Rotation (5-Year Time-Locks Actually Work)
+## 4. Committee rotation and long-lived time locks
 
-Imagine encrypting a time-locked will or escrow archive today for a block height 3 years in the future. Over those 3 years, the L2 signer committee will rotate dozens of times as operators join and leave. If rotating the committee changed `MPK`, your old ciphertext would become permanently undecryptable!
+Resharing preserves the encryption material. Until archival, an opening also depends on the original master's extraction status, available holders, remaining budget and physical slots. A planned window alone cannot guarantee future delivery. On signed Simplex with a new genesis budget policy (`VetKdPolicy` key 3 set to true), an ephemeral batch takes precedence. An uncovered round uses the active registered `Purpose::Beacon` master covering the round, or K₀ in a directory gap. Seed publication, the five-attempt scheduled hold, authorization and settlement all use the same K. The single-host simulator uses K₀.
 
 In QuantumTrust:
 
@@ -179,13 +187,15 @@ The public `rho_a`, `b_packed` and `mpk_digest` stay fixed. Extraction uses the 
 | **Lattice Construction** | Module-MP12 Gadget Trapdoor + Dual-Regev FO-IBE | Ring $R_Q = \mathbb{Z}_Q[X]/(X^{256}+1)$, $Q = 2^{30}-2^{18}+1 < p_{\text{KB}}$ |
 | **Dimensions & Bounds** | $(k, m_0, m_1) = (6, 12, 30)$, $b=64, \ell=5$ | $\mathbf{sk}_{\mathsf{id}} = 42$ polys (`29,568 B` 22-bit packed `PackedVetKdIdentityKeyV3` payload) · $\sigma_G = 150, \sigma_{\text{pre}} = 150{,}000, \beta_{\text{sk}} = 1{,}125{,}000$ (`sample_g_draws = 1` oblivious `SampleG`) |
 | **Lattice Security (Core-SVP)** | `148.0b` / `134.4b` MPK & FO-IBE · `188.3b` / `170.9b` dense `tpk` | Master public key, FO-IBE ciphertext & dense ternary `RLWE-2048` transport blinding |
-| **Offline encryption / decryption** | **52.75 / 60.25 µs** | 64-byte message, warm validated MPK, M1 Pro, repository test profile. Median of 15 batch means with 256 operations each. [Raw timings](research/pq-vetkd/current.csv) |
+| **Offline encryption / decryption** | **51.64 / 59.36 µs** | 64-byte message, warm validated MPK, M1 Pro, repository test profile. Median of 15 batch means with 256 operations each. [Raw timings](research/pq-vetkd/runs/2026-12-20/current/current.csv) |
 | **Dispute Proof (`VetKdExtractShareAir`)** | `112 cols × 4,096 rows` (`KoalaBear` deg-5, `58` FRI queries) | `0` STARKs on optimistic happy path; **`131.70-bit` Proven Johnson-Bound** (`134.12-bit` conjectured) on dispute |
 | **Extraction and usage** | 50 Gas prepaid. Failed orders under the new policy cost at least 5 Gas. | Each master permits up to 2²⁰ authorizations. Local decryption consumes none. |
 
 ### 9-of-13 extraction benchmark
 
-Median time through client decryption on the M1 Pro with the test profile was **194.0 ms** and **458.4 ms** at simulated RTTs of 2 ms and 10 ms. Each prepared order used 25 online exchanges. Median preparation was 4.40 s for both. The four end-to-end online samples ranged from 183.4 to 882.6 ms and from 455.8 to 497.4 ms, respectively. Each of four fresh processes ran both delays, with each delay first twice. The timer excludes real network transport, persistence and consensus finality. [Raw observations](research/pq-vetkd/order.csv)
+Four fresh processes each measured two local 9/13 orders, balancing the order of simulated RTTs. From preparation completion to client recovery, medians were **213.1 ms** at 2 ms RTT and **469.9 ms** at 10 ms RTT, both over 25 rounds. Including each order’s preparation, medians were 5.205 s and 5.692 s. The timer excludes actual network transport, storage and finality. [Raw stage timings](research/pq-vetkd/runs/2026-12-20/current/order.csv)
+
+A full repeat at the final CLI revision `34b18993a7bd` measured 51.94 / 59.69 µs for warm 64 B encryption/decryption and 372.6 / 648.7 ms through client recovery at 2 / 10 ms simulated RTT. [Repeat dataset](research/pq-vetkd/runs/2026-12-20/final-cli/)
 
 The historical figures below are medians of three interleaved release runs on one Apple Silicon host. One delay was injected per synchronized exchange. Timing covers sampling, nine signed contributions, one witness aggregation and client decryption. The baseline relayed signed full rounds. The new path routed only the intended ciphertext. In-process channels exclude finality, validator requests, disk, TCP setup, bandwidth limits and the final Mesh confirmation.
 
@@ -194,7 +204,7 @@ The historical figures below are medians of three interleaved release runs on on
 | 2 ms | 6.761 s | 207 ms | 32.7× | 4.768 s |
 | 10 ms | 8.538 s | 468 ms | 18.2× | 4.926 s |
 
-Each preparation is consumed once. Sustained throughput depends on how quickly holders can replace it. In a separate 3-of-5 single-slot test using the optimized test profile, replenishment took 53.93 s with factor recomputation and 1.75 s with reuse (one observation per path after reopening the vault). Run the current extraction and refill measurements separately.
+Each preparation is consumed once. Sustained throughput depends on how quickly holders can replace it. In a separate 3-of-5 single-slot test using the optimized test profile, replenishment took 72.80 s with factor recomputation and 3.71 s with reuse (one observation per path after reopening the vault). Run the current extraction and refill measurements separately.
 
 ```sh
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo test -p qtn-core --lib sample_g_order_latency -- --ignored --test-threads=1 --nocapture

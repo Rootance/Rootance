@@ -1,0 +1,9 @@
+
+running 1 test
+test signer_vault::masters::tests::multi_master_streaming_replay_keeps_all_three_tombstones ... wal_replay,4096,4536541,194
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 127 filtered out; finished in 0.70s
+
+
+26509312 maximum resident set size (bytes)

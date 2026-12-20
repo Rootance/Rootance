@@ -1,0 +1,14 @@
+
+running 1 test
+test mp12_mpc::prepared_three_of_five_and_four_of_six_recover_identity_keys ... offline preparation=3.448082833s
+3-of-5 RTT=0ms rounds=25 SampleG=47.299084ms through client=72.108917ms
+stages_ns,16027666,7624334,1157833
+offline preparation=3.516905292s
+4-of-6 RTT=0ms rounds=25 SampleG=43.856417ms through client=74.265917ms
+stages_ns,19967375,9375666,1066459
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 204 filtered out; finished in 8.29s
+
+
+716406784 maximum resident set size (bytes)

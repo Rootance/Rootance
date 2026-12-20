@@ -1,0 +1,12 @@
+{
+  "source": "0dccd1a5e732c071e93022b0385ccb78deeeeade",
+  "fixture": "0dccd1a5e732c071e93022b0385ccb78deeeeade",
+  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "profile": "test",
+  "build_jobs": 2,
+  "rayon_threads": 2,
+  "test_threads": 1,
+  "machine": "arm64",
+  "runner_sha256": "246f3e62f123382732bf80ba6b17cdaaad62b74c5e90173cf412ebf4be4047c1",
+  "dirty": false
+}

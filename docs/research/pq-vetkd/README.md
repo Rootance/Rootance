@@ -10,9 +10,9 @@ This is a reproducible engineering study of the pre-testnet QTN implementation. 
 | --- | --- | --- |
 | Offline IBE | Exact 30-bit CBOR envelope, keyed FO and AEAD, five-key isolation, validated MPK and common matrix caches | Suite 2 is rejected. Any future lossy scheme needs its own correctness and security analysis. |
 | Directory | Authenticated registry and budget entries, monotone generations and nonoverlapping sparse ranges, purpose-aware public pulse alignment | External trust anchors and current authenticated publications are required for offline selection. |
-| Simplex | Signed explicit-master orders, source-specific reservations, lifetime and per-epoch cursors, scoped automatic UTC archives and replay | Preregistered transport handles and user reservation transactions remain open. |
+| Simplex | Signed explicit-master orders, proven execution rosters, scoped UTC archives and dedicated Beacon scheduling with K₀ exhausted | Preregistered transport handles and user reservation transactions remain open. |
 | DKG and handover | Same-seed independent key generation, quorum certificate over the active target roster, adjacent epoch, complete live master set and online intra-epoch `ReplenishVetKdMasterPool` with `PRIOR_HEADER` compatibility for in-flight attempts | Cross-epoch trapdoor reshare provisioning remains operator-orchestrated. |
-| Signer | Bounded chunk writes, durable retirement recovery (with read-only retired MPKs retained on L1), slot-indexed expiry, pre-erasure archival of public prior-epoch delivery proofs (`0 B` cross-epoch secret retention) | Operator backups, device sanitization and host rollback are outside the storage model. |
+| Signer | Bounded chunk writes, durable retirement recovery (with read-only retired MPKs retained on L1), paged expiry, streamed WAL recovery, retried chunk deletions and public dispute proofs prepared before epoch cutover | Operator backups, device sanitization and host rollback are outside the storage model. |
 | Transport | Keyed signed requests support an inline private TPK or the public deterministic timelock reference | Registered transport handles remain reserved. |
 | SampleG | Exact public interpolation tables and shared right-input evaluations, active checks retained | 25 online rounds observed. The proposed single-round replacement lacks a complete proof for the current tape and mask protocol. |
 
@@ -25,7 +25,7 @@ chain.threshold_accounting.vetkd_policy =
     Some(qtn_core::threshold::VetKdPolicy::at_height(activation_height)?);
 ```
 
-Activation follows the height committed in genesis. The optional configuration is part of a newly signed genesis. Retrofitting it into an existing historical snapshot would change that snapshot's commitment. The new freeze leaf and handover certificate affect consensus. Nodes that retain an older deployment need a coordinated state and protocol upgrade. The pre-testnet snapshot loader enforces the storage schema version.
+New signed `VetKdPolicy::at_height` policies commit `registered_beacon = true` at key 3. Old policies omit the key and preserve their original MP12 K₀ route across replay. Activation follows the height committed in genesis. The optional configuration is part of a newly signed genesis. Retrofitting it into an existing historical snapshot would change that snapshot's commitment. The new freeze leaf and handover certificate affect consensus. Nodes that retain an older deployment need a coordinated state and protocol upgrade. The pre-testnet snapshot loader enforces the storage schema version.
 
 Starting at the configured height, each block settles overdue orders before testing activation. Calls at the inclusive deadline still count. Beacon records carry K only once the policy is live. Remaining attempts take priority over the maintenance reserve. If the old queue is already overcommitted, new admissions wait while existing calls settle or expire. A terminal authorized attempt may still deliver with U = L. The K₀ fee floor applies to newly admitted paid Protocol 21 orders only. Direct single-host simulation retains its prior settlement model. The signed-genesis committee self-test still runs the complete legacy protocol. The optional fields are additive and absent from legacy encodings. The opt-in fee floor applies to ordinary expiry and closure. Evidence-based compensation for an invalid delivered key remains separate.
 
@@ -33,68 +33,73 @@ The caller of `PinnedDirectory::publish` authenticates the publication, chain, g
 
 ## Reproduction
 
-Use the repository root and the workspace CPU baseline. Execute Cargo commands separately, with two build jobs, two Rayon threads and one test at a time. No large distributed DKG, 64-validator mesh or batch STARK benchmark is required.
+Start in the repository root at the paper revision, which contains the published datasets. The detached worktrees below select the archived collectors. The [current manifest](runs/2026-12-20/current/manifest.json) pins the implementation separately from the paper. The historical controls require their Git objects and the fixed fixture commits listed below. Each build uses the workspace ISA baseline, two build jobs, two Rayon threads and one test at a time. Run the following commands sequentially.
 
 ```sh
+python3 -B docs/research/pq-vetkd/correctness_vectors.py
 python3 -B docs/research/pq-vetkd/analyze.py
-python3 -B scripts/verify_lattice_security.py
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo test -p qtn-core --lib pq_vetkd::measurements -- --ignored --nocapture --test-threads=1
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run -p qtn-core --lib --test bft_clock_and_beacon --test-threads=1 -E 'test(/registered_master_signed|ephemeral_beacon|multi_master|threshold::budget|pq_vetkd::envelope|pq_vetkd::lifecycle|scoped_extraction|fold_basis_matches|active_checks_reject|prepared_three|vetkd_directory|master_budget_is_global|simplex_threshold_authorization_is_persistent|test_wave4_vetkd|pruned_beacon_seeds_replay|permanent_timelock_replays|offline_ibe_10k|test_block_replay_reproduces_every_state_root/)'
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo test -p qtn-mpc --lib pinned_plan_three_of_five_agrees_and_recovers -- --nocapture --test-threads=1
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo test -p qtn-node --lib -- signer_vault:: tip_cache_single_flight_retries --test-threads=1
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo check --workspace --all-targets
+git worktree add --detach /tmp/qtn-vetkd-controls 693704944633fc0b087ee940c8918d62a51e8027
+(
+  cd /tmp/qtn-vetkd-controls || exit 1
+  python3 -B docs/research/pq-vetkd/benchmark.py --original --output /tmp/qtn-vetkd-original
+  python3 -B docs/research/pq-vetkd/benchmark.py --control --output /tmp/qtn-vetkd-control
+)
+git worktree add --detach /tmp/qtn-vetkd-source 0dccd1a5e732c071e93022b0385ccb78deeeeade
+(
+  cd /tmp/qtn-vetkd-source || exit 1
+  python3 -B docs/research/pq-vetkd/benchmark.py --output /tmp/qtn-vetkd-current
+)
+python3 -B docs/research/pq-vetkd/analyze.py --capture /tmp/qtn-vetkd-original --label original --output /tmp/qtn-vetkd-results/original
+python3 -B docs/research/pq-vetkd/analyze.py --capture /tmp/qtn-vetkd-control --label review-base --output /tmp/qtn-vetkd-results/review-base
+python3 -B docs/research/pq-vetkd/analyze.py --capture /tmp/qtn-vetkd-current --label current --output /tmp/qtn-vetkd-results/current
+git worktree add --detach /tmp/qtn-vetkd-final 34b18993a7bd738ade64ebd4da6add1015ac377a
+(
+  cd /tmp/qtn-vetkd-final || exit 1
+  python3 -B docs/research/pq-vetkd/benchmark.py --output /tmp/qtn-vetkd-repeat
+)
+python3 -B docs/research/pq-vetkd/analyze.py --capture /tmp/qtn-vetkd-repeat --label current --output /tmp/qtn-vetkd-results/final-cli
+python3 -B docs/research/pq-vetkd/analyze.py --datasets /tmp/qtn-vetkd-results
 ```
 
-The loopback gateway test needs Python with PyCA cryptography 50 or later for ML-DSA CSRs. Build `qtn-core` and `qtn-cli` with the ci profile. This suite exercises an ephemeral local simulator, including CLI verification of the proof, keyed requests, offline envelope recovery, exact archive query paths, refusal of mismatched pins and explicit pulse rounding.
+Choose fresh paths for each collection. By default the archived checkouts have isolated builds. For repeated runs, set `QTN_BENCH_CACHE` to a separate cache for each historical revision. The current run uses the ordinary Cargo target. The historical collector is archived at `693704944633fc0b087ee940c8918d62a51e8027`. The current collector also times a 3/5 single-slot refill with recomputed and restored factors. Each result directory contains its source and fixture revisions, CPU architecture, Rust version, compilation profile, runner digest, raw transcripts, CSVs and SHA-256 inventory. Analysis checks the inventory and rebuilds each table from its transcripts. It leaves prior datasets intact.
+
+| Dataset | Measurement code | Published observations |
+| --- | --- | --- |
+| Historical implementation `c78840a` | `e776297` test module, compatible with its packed-byte type | [Original manifest and data](runs/2026-12-20/original/) |
+| Earlier review control `1336420` | `d79d1a7` offline, sweep and 65-slot test functions | [Control manifest and data](runs/2026-12-20/review-base/) |
+| Repaired implementation | Tests compiled from the same commit as production | [Current manifest and data](runs/2026-12-20/current/) |
+| Repeat after the synchronous CLI deadline change | Same library code and workload, clean final CLI source | [Confirmation manifest and data](runs/2026-12-20/final-cli/) |
+| Independent arithmetic fixture | Python schoolbook negacyclic multiplication and integer scalar codec, checked by Rust | [256 coefficient vectors](coefficients.csv) |
+| Fixed honest-decryption experiment | Four public test seeds, six encodings, 256 messages per key | [All 24 rows](rounding.csv) |
+
+Offline timings use the legacy in-memory wire format, a 64-byte plaintext and a warm validated MPK. The tables report the median and fourth and twelfth order statistics of 15 batch means. The no-expiry sweep observes an unchanged prefix amid 0, 1,000 or 20,000 unrelated bindings. Actual expiry measures a 65-slot index with a staged refill, including a failed unlink and cold retry. Encoded page bytes exclude metadata backend amplification. WAL reopening uses 4,096 historical authorizations and zero remaining deliveries. Whole-process peak RSS includes fixtures, allocator and deterministic storage with a test KDF. It excludes the compiler.
+
+The 9/13 local harness runs four independent processes with balanced 2 and 10 ms simulated RTT order. Each row records preparation, the 25-round online exchange, contribution, aggregation and client recovery. The serial total adds preparation and client time **within each order** before taking a median. RTT simulation only affects online exchanges. These measurements exclude validator finality, RPC and a real network. A separate CI-profile gateway E2E at `34b1899` ran both CLI commands over HTTP with 13 loopback replica daemons. The observed private extraction took 44.19 s and legacy derivation took 41.12 s. Each incremented the successful-request counter once. This is one observation per command.
+
+The conditional honest-decryption calculation in `analyze.py` assumes an already valid identity key and independent honest encryption noise. The paired decoder shares the Rust NTT and unpacking functions with production. The independent coefficient fixture covers arithmetic and wire rounding only. A 357,120-byte per-key estimate counts the packed B and its expanded transform, with 73,728 bytes separately shared per public seed. Validation canonicalizes independently decoded equal MPKs onto the cached packed allocation.
+
+A copy of the versioned raw data, CSVs and analysis code is also embedded in the PDF as `pq-vetkd-reproduction.zip`. The root CSVs and original entries in [validation.txt](validation.txt) preserve earlier runs. The December 20 tables in the [paper](paper.zh-CN.md) use the versioned datasets above. The engineering review was written against `d0bd045`. The `1336420` control predates that review and includes a different slot format. To regenerate the PDF on macOS with ReportLab 5.1.0, pypdf 7.4.1 and the system CJK fonts, run `python3 -B docs/research/pq-vetkd/render.py docs/research/pq-vetkd/paper.zh-CN.pdf`.
+
+The deliberate slow-response CLI regression runs from the paper revision. A loopback server reads one POST and waits 92 seconds before returning HTTP 503. The test requires the CLI to deliver that response with no second request.
 
 ```sh
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo build --profile ci -p qtn-core -p qtn-cli --bins
-QTN_PROFILE=ci RAYON_NUM_THREADS=1 TOKIO_WORKER_THREADS=2 python3 -B scripts/e2e_acme_client.py
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo test --locked -p qtn-cli --bin qtn-cli \
+  tests::synchronous_vetkd_waits_for_a_delayed_response_without_reposting -- --ignored --exact --test-threads=1
 ```
 
-To reproduce the paired review comparison, run the following commands sequentially from the repository root. Use a fresh output directory for each execution. The control runner exports `1336420` and installs the same test-only workloads. It leaves the control’s production code unchanged. The two Cargo builds are bounded to two jobs. Each timed executable runs by itself with two Rayon threads. Capture the eight measurement logs for the current tree and three for the control before importing their numeric records.
+## December 20 repair regressions
 
-```sh
-python3 -B docs/research/pq-vetkd/benchmark.py --control --output /tmp/vetkd-control
-python3 -B docs/research/pq-vetkd/benchmark.py --output /tmp/vetkd-current
-python3 -B docs/research/pq-vetkd/analyze.py --capture /tmp/vetkd-control --label review-base
-python3 -B docs/research/pq-vetkd/analyze.py --capture /tmp/vetkd-current --label current
-```
-
-The sweep test keeps one real slot bound, adds 0, 1,000 or 20,000 unrelated live in-memory obligations and times 32 observations per batch. It measures lookup cost on an unchanged observed prefix. The vault test imports five masters with 65 slots each and reads the actual chunk lengths back from storage. Its interval excludes DKG. Peak resident set size is taken for the **whole test process**, including fixture generation, allocator, mock storage and cold reopen. The separate three-master handover test times rotation with one outstanding delivery, then verifies the retained proof after a restart. These storage experiments use a deterministic backend and a reduced test KDF.
-
-The test-only [measurement harness](../../../crates/qtn-core/src/pq_vetkd/measurements.rs) uses ChaCha20Rng seeds 0x514D0000 through 0x514D0003. Its synthetic fixtures must never be used for real encryption. To repeat the original baseline, use a separate copy of revision `c78840a0292ac6c1d71428925ba4911655d1a623`, add only the harness at the same path and append `#[cfg(test)] mod measurements;` to `pq_vetkd.rs`. Run the same measurement command. Lines starting with or containing `rounding,` and `timing,` are CSV records after the marker. Compare deterministic counts exactly. Timing depends on host load and compilation.
-
-| File | Contents |
+| Priority and finding | Regression evidence |
 | --- | --- |
-| [rounding.csv](rounding.csv) | Four key-specific squared norms and six paired quantization settings. Seed and bit error counts agreed before and after the cache change. |
-| [before.csv](before.csv), [after.csv](after.csv), [current.csv](current.csv) | The original baseline, the earlier cache revision and the current implementation. Each file has 75 raw elapsed times with repetition counts. The 24 deterministic rounding rows reproduced byte for byte. |
-| [Review control](review-base.csv), [final timings](current.csv) | Identical offline operations at the reviewed tip and with the repairs. |
-| [Control ID lookup](review-base-id.csv), [current ID lookup](current-id.csv) | Shared immutable bytes, separately allocated equal bytes and cold uncached validation. |
-| [Control sweep](review-base-sweep.csv), [current sweep](current-sweep.csv) | Fifteen batch means for each live-binding population. |
-| [Control vault](review-base-vault.csv), [current vault](current-vault.csv), [current handover](handover.csv) | Serialized chunk bytes, observed wall time and whole-process peak RSS. |
-| [Single prepared order](order.csv) | Online time through client recovery and separately timed preparation for 9 of 13 holders with 2 ms and 10 ms simulated RTT. Four independent processes, each measuring both delays, with balanced first and second positions. |
-| [validation.txt](validation.txt) | Selected test results, local end-to-end stages and SHA-256 checksums for the data and measurement harness |
-| [analyze.py](analyze.py) | Standard-library checks for row counts, error totals, conditional bound, quantile ranks, speed ratios and storage sizes |
-| [render.py](render.py) | Optional macOS PDF rendering using ReportLab, Songti, STHeiti, Arial and Times New Roman |
-
-The current layout shares 73,728 bytes per distinct public seed. Per MPK, 172,800 packed bytes and a 184,320-byte transformed table give 357,120 bytes of principal arrays. At 32 entries this is 10.90 MiB. A shared reference can keep an evicted allocation alive. The benchmark reports the median of fifteen post-warmup batch means and their fourth and twelfth order statistics. Key generation, cold expansion, network, consensus and durable writes are outside the timer. The raw ID measurement reuses the identical immutable buffer. An independently decoded buffer incurs a byte comparison. The benchmark uses the exact legacy ciphertext encoding.
-
-The paired comparison used the direct review parent `1336420` and the same single-host workload.
-
-| Measurement | Review parent | Repairs |
-| --- | ---: | ---: |
-| Warm encryption, 64 B, median µs | 49.86 | 52.75 |
-| Warm decryption, 64 B, median µs | 57.77 | 60.25 |
-| Prefix observation with 20,000 unrelated live bindings, median µs | 2,289.7 | 0.042 |
-| Five-master import, 65 slots each, single observation in seconds | 0.556 | 0.499 |
-| Peak RSS of the whole import test process, MiB | 204.8 | 161.4 |
-
-For each simulated RTT, two orders ran first in a fresh process and two ran second. At 2 ms simulated RTT, the median time through client recovery was 194.0 ms and the four observations ranged from 183.4 to 882.6 ms. At 10 ms, the median was 458.4 ms with a range of 455.8 to 497.4 ms. All eight runs used 25 online rounds. [Order measurements](order.csv)
-
-The maximum serialized chunk was 5,168,488 bytes. Rotating three masters with one challengeable private-TPK delivery (plus one public-TPK delivery requiring zero archival) took 2.83 s including public proof generation. The cold-reopened proof was 454,487 bytes and verified under the original epoch roster. The host ran the control and repair series in sequence with uncontrolled clock frequency and background load. Small timing differences should be interpreted at that scale.
-
-The historical validation log preserves the earlier run. The current run also exercises mismatched freeze roots, missing ciphertext witnesses, interrupted retirement, a real prior-epoch dispute proof and a signed K₁ extraction. The K₀ migration regression still checks the original refund and the activation boundary.
+| P1 · execution epoch | `historical_delivery_uses_execution_epoch_across_two_handovers` verifies three recoveries of the first epoch's ciphertext across 3/5 → 4/6 → 3/5. The signed-order integration test checks the actual ledger receipt, aggregate, archive and replay. |
+| P1 · private extraction admission | The CLI checks TPK/TSK pairing and K before the paid request. The ACME E2E checks Gas, pending orders, completed receipts, available slots and the success counter before and after rejection. |
+| P1 · exact UTC selection | `exact_utc_requires_matching_active_record_and_inline_requests_pin_k` covers the first and last valid seconds, both sides of the half-open range, pulse rollover, retired-from-writing status and mismatched purpose or K. |
+| P2 · atomic public UTC archive | `vetkd_archive_failure_never_produces_an_empty_paid_operation` covers recovery, encoding and height errors. `permanent_timelock_replays_from_canonical_gateway_block` checks fee rollback, successful archival and witness-free replay. |
+| P2 · registered Beacon scheduling | `registered_beacon_with_exhausted_k0_settles_and_replays` checks the publisher key tag, key-pinned seed, scheduled hold, independent use and slot cursors, strong settlement and both replay formats. |
+| P2 · cold WAL and lifetime indexes | `multi_master_streaming_replay_keeps_all_three_tombstones` reopens 4,096 expired authorizations and checks all three uniqueness rules. Cross-epoch and legacy retention tests retrieve proofs until their deadline and report absence after cleanup. |
+| P2 · actual slot expiry | `multi_master_page_migration_expiry_and_retry` upgrades a flat index and measures single-slot expiries while an independent refill is staged. Its untouched page survives and the staged slot can be promoted after restart. |
+| P2 · failed chunk removal | The same test injects repeated deletion errors, checks pending cleanup, reopens and verifies that only the unreferenced chunk was removed. |
+| P3 · independently decoded MPKs | The envelope test retains separate validation handles for equal encoded keys, checks pointer sharing of the packed B and preserves per-handle quorum metadata. |
 
 ## Regression coverage for the review ending at `1336420`
 
@@ -133,4 +138,4 @@ The consensus cases run in [the clock and beacon integration suite](../../../cra
 
 ## Interpretation of the beacon bound
 
-For correctly generated keys, honest bounded noise and a complete ciphertext, the worst-case coefficient error is 1,540,085 against a decoding threshold of 2,095,104. The script also reports a conditional upper bound of 13,745.6 on the norm of the difference between two admissible openings. Existence or computational uniqueness of such openings and bias under adaptive withholding require separate analysis. ML-KEM secures a separate transport component of this prototype. [NIST FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)
+For correctly generated keys, honest bounded noise and a complete ciphertext, the worst-case coefficient error is 1,540,085 against a decoding threshold of 2,095,104. This integer bound concerns correct decoding of a complete honest ciphertext in the separate ephemeral Beacon implementation. It does not measure key extraction, network failures or the distribution of outputs when participants withhold shares. The ephemeral batch configuration and acceptance checks can be read in [beacon_pke.rs](../../../crates/qtn-core/src/beacon_pke.rs) and [beacon_air.rs](../../../crates/qtn-zk/src/beacon_air.rs) at the source in the current manifest. ML-KEM is used for separate transport in this prototype. [NIST FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)

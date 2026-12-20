@@ -1,0 +1,14 @@
+
+running 1 test
+test mp12_mpc::sample_g_order_latency ... offline preparation=4.92979175s
+9-of-13 RTT=2ms rounds=25 SampleG=138.936625ms through client=208.835334ms
+stages_ns,48684625,20165000,1049084
+offline preparation=5.572685833s
+9-of-13 RTT=10ms rounds=25 SampleG=394.523541ms through client=454.083916ms
+stages_ns,38505959,20055416,999000
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 204 filtered out; finished in 11.96s
+
+
+1517895680 maximum resident set size (bytes)

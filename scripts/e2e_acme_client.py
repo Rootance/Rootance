@@ -1032,8 +1032,11 @@ def main():
             )
             assert rejected.returncode != 0 and message in rejected.stderr, rejected.stderr
             assert not os.path.exists(sk_id_path) and extraction_state() == before
+        started = time.monotonic()
         ext = json.loads(run_cli("vetkd", "extract-key", "--url", BASE_URL, "--key", alice_k, "--suffix", "box-1", "--out", sk_id_path))
+        extract_seconds = time.monotonic() - started
         assert ext["status"] == "extracted_and_verified"
+        assert int(extraction_state()[-1]) == int(before[-1]) + 1
         dec1 = json.loads(run_cli("vetkd", "decrypt", "--url", BASE_URL, "--sk-id", sk_id_path, "--ct", ct_path))
         # `A03`: Local `--mpk` offline decryption MUST succeed with zero network reachability (`--url http://127.0.0.1:1`)!
         _, _, mpk_json_b = http_req("GET", f"{BASE_URL}/pki/vetkd/mpk")
@@ -1049,8 +1052,13 @@ def main():
             )
         )
         assert dec1["plaintextUtf8"] == "hello-pq-world" and dec2["plaintextUtf8"] == "second-offline-msg"
+        started = time.monotonic()
         dec = json.loads(run_cli("vetkd", "derive", "--url", BASE_URL, "--key", alice_k, "--ct", ct_path))
+        derive_seconds = time.monotonic() - started
         assert dec["plaintextUtf8"] == "hello-pq-world"
+        assert int(extraction_state()[-1]) == int(before[-1]) + 2
+        print(f"[14a. vetKD admission and delivery OK] rejected inputs preserved Gas, orders and slots; "
+              f"one success per paid call; extract={extract_seconds:.2f}s derive={derive_seconds:.2f}s")
         for local_cert in [mtc_standalone_path, *landmark_paths]:
             evidence = local_cert + ".evidence.json"
             verify_args = ("verify", "mtc", "--ca", mtc_ca_pin_path,

@@ -1,0 +1,56 @@
+
+running 1 test
+test signer_vault::masters::tests::multi_master_page_migration_expiry_and_retry ... staged_expiry,1,473334,1248
+staged_expiry,2,248084,1228
+staged_expiry,3,195458,1208
+staged_expiry,4,192167,1188
+staged_expiry,5,193542,1168
+staged_expiry,6,190166,1148
+staged_expiry,7,197166,1128
+staged_expiry,8,189458,1108
+staged_expiry,9,203708,1088
+staged_expiry,10,280041,1068
+staged_expiry,11,212167,1048
+staged_expiry,12,206708,1028
+staged_expiry,13,205959,1008
+staged_expiry,14,214250,988
+staged_expiry,15,199583,968
+staged_expiry,16,205334,948
+staged_expiry,17,239916,928
+staged_expiry,18,229666,908
+staged_expiry,19,253084,888
+staged_expiry,20,242417,868
+staged_expiry,21,387459,848
+staged_expiry,22,1920708,828
+staged_expiry,23,440042,808
+staged_expiry,24,360208,788
+staged_expiry,25,218750,768
+staged_expiry,26,214084,748
+staged_expiry,27,212167,728
+staged_expiry,28,1870250,708
+staged_expiry,29,198458,688
+staged_expiry,30,203500,668
+staged_expiry,31,203041,648
+staged_expiry,32,209458,628
+staged_expiry,33,213959,608
+staged_expiry,34,199584,588
+staged_expiry,35,206917,568
+staged_expiry,36,206166,548
+staged_expiry,37,194042,528
+staged_expiry,38,194292,508
+staged_expiry,39,192750,488
+staged_expiry,40,187417,468
+staged_expiry,41,185542,448
+staged_expiry,42,195291,428
+staged_expiry,43,185959,408
+staged_expiry,44,184959,388
+staged_expiry,45,178666,368
+staged_expiry,46,174833,348
+staged_expiry,47,179250,328
+page_expiry,65,1,315541,1268
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 127 filtered out; finished in 2.78s
+
+
+113721344 maximum resident set size (bytes)

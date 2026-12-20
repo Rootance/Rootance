@@ -327,6 +327,19 @@ fn http_request(
         Instant::now() + Duration::from_secs(90),
     )
 }
+// Synchronous extraction includes the replica exchange and durable settlement.
+// Bound the entire paid POST and return its first response without resubmitting.
+fn post_vetkd_derive(url: &str, jws: &[u8]) -> Result<HttpResp, String> {
+    http_until(
+        "POST",
+        url,
+        Some("application/jose+json"),
+        None,
+        jws,
+        Instant::now() + Duration::from_secs(240),
+    )
+}
+
 fn http_until(
     method: &str,
     url: &str,
@@ -2921,7 +2934,7 @@ fn run() -> Result<(), String> {
                     let url = format!("{}/pki/vetkd/derive", base_url);
                     let nonce = fetch_acme_nonce(&base_url)?;
                     let jws = make_jws_with_base(&kf, &base_url, &url, &nonce, false, &pay)?;
-                    let r = http_request("POST", &url, Some("application/jose+json"), None, &jws)?;
+                    let r = post_vetkd_derive(&url, &jws)?;
                     if r.status != 200 {
                         return Err(format!(
                             "vetkd extract-key failed HTTP {}: {}",
@@ -3061,7 +3074,7 @@ fn run() -> Result<(), String> {
                     let url = format!("{}/pki/vetkd/derive", base_url);
                     let nonce = fetch_acme_nonce(&base_url)?;
                     let jws = make_jws_with_base(&kf, &base_url, &url, &nonce, false, &pay)?;
-                    let r = http_request("POST", &url, Some("application/jose+json"), None, &jws)?;
+                    let r = post_vetkd_derive(&url, &jws)?;
                     if r.status != 200 {
                         return Err(format!(
                             "vetkd derive failed HTTP {}: {}",
@@ -3756,6 +3769,54 @@ mod tests {
         let mut malformed = vec![raw[0]];
         cbor2::to_canonical_vec_into(&repr, &mut malformed).unwrap();
         assert!(vetkd_receipt_aggregate(&status(&malformed), 7).is_err());
+    }
+
+    #[test]
+    #[ignore = "waits past the ordinary 90-second HTTP deadline on loopback"]
+    fn synchronous_vetkd_waits_for_a_delayed_response_without_reposting() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/pki/vetkd/derive", listener.local_addr().unwrap());
+        let (tx, rx) = mpsc::channel();
+        let client = std::thread::spawn(move || {
+            let _ = tx.send(post_vetkd_derive(&url, b"{}"));
+        });
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        {
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, "POST /pki/vetkd/derive HTTP/1.1\r\n");
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body = [0; 2];
+            reader.read_exact(&mut body).unwrap();
+            assert_eq!(&body, b"{}");
+        }
+        std::thread::sleep(Duration::from_secs(92));
+        stream
+            .write_all(
+                b"HTTP/1.1 503 Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nonce",
+            )
+            .unwrap();
+        drop(stream);
+        let response = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(response.status, 503);
+        assert_eq!(response.body, b"once");
+        client.join().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
     }
 
     #[test]

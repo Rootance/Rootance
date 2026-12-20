@@ -33,7 +33,7 @@ qtn/
 │   │       ├── p2p_node.rs    # Pinned-identity CBOR + COSE_Sign1 TCP daemons, WAL tombstones, bounded quarantine, DNS-01
 │   │       ├── dkg.rs / stash.rs / signer.rs / ring.rs / shamir.rs
 │   │       ├── fast_plane.rs  # 43-of-64 52-bit NTT lattice BFT finality & PQ-ICCSA
-│   │       ├── pq_vetkd.rs / vetkd_protocol.rs / mp12_mpc.rs # Module-MP12 true offline FO-IBE (`ValidatedMpk` `~30 µs` enc / `~34 µs` dec), active-secure oblivious `SampleG` (`sample_g_draws = 1`), dense RLWE-2048 tpk, optimistic 0-STARK derive & dispute-only 58-query Johnson-bound 112x4096 VetKdExtractShareAir
+│   │       ├── pq_vetkd.rs / vetkd_protocol.rs / mp12_mpc.rs # Module-MP12 true offline FO-IBE (see the warm 64 B measurements in `docs/research/pq-vetkd`), active-secure oblivious `SampleG` (`sample_g_draws = 1`), dense RLWE-2048 tpk, optimistic 0-STARK derive & dispute-only 58-query Johnson-bound 112x4096 VetKdExtractShareAir
 │   │       ├── mtc_plants/    # IETF PLANTS (`draft-ietf-plants-merkle-tree-certs-09`) TrustAnchorId (PEN 56555), C2SP `0x06` ML-DSA-44 signed-note cosigners, `SEQUENCE OF IA5String` prefix, 12-step clock-anchored O(log R) verifier, height-8 tiled log & O(Δ) zero-clone ledger overlays
 │   │       ├── x509.rs / csr.rs / pki_chain.rs / time_util.rs
 │   │       ├── lib.rs         # Public module exports & integration test suite

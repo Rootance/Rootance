@@ -115,6 +115,8 @@ QuantumTrust 改用**无状态种子前向单步承诺（Stateless-Seed Forward 
 
 ### 3.2 冻结种子集合与公开揭示
 
+启用专用信标创世策略的签名 Simplex 网络通过 `/rpc/beacon/status` 的 `mp12_master_key_id` 告知发布者本轮用钥。一次性批次优先；覆盖本轮的注册 MP12 主钥可用 `ValidatedVetKdMpk::encrypt_registered_beacon_seed` 加密 32 字节种子。种子承诺、计划额度、届内槽及结算均标识同一主钥。目录缺口使用 K₀，已有种子或未结提取时锁定本轮路由。
+
 每份已接受的种子承诺绑定贡献者、轮号和密文。采用一次性 PKE 批次时，签名节点先从新鲜终局头验证 GLOBAL 中的批次、轮号和 `seed_set_root`，再用同一根下的批次记录核对本地份额承诺。仅凭本机时钟或驱动器返回的状态不足以授权揭示。其他轮次的迟到份额在计数和归责前丢弃。
 
 验证者结算前先逐份核对承诺。缺失见证或摘要不符时停止结算，节点恢复原始密文后继续。完整且摘要匹配的密文才进入认证解密和贡献判定。有效种子按账户顺序汇总，弱轮次保留上次强输出。驱动器确认已终局的在役批次后可删除更早的本地文件，保留当前与待激活批次。
@@ -149,9 +151,9 @@ dACME 的见证池共有 `n` 个节点，抽样数量为 `min(n, max(13, bft_quo
 
 如果你想在今天发布一份加密的安全漏洞详情、密封招标报价、治理选票或定时新闻稿，规定在 **`2027-01-01 00:00:00 UTC`** 准时向全社会自动解密公开（哪怕发布者届时早已断网失联）：
 
-1. **发送方 100% 离线零成本加密（`52.75 µs`，`0 Gas`）**：只需本地持有 `MPK`，指定未来 Unix UTC 秒级时间戳（规范作用域 `"chain:<chain_id>|timelock-utc:<secs>"`，默认子身份 `"public"`）即可离线生成抗量子密文，无需注册链上账户或联网。
+1. **发送方 100% 离线零成本加密（`51.64 µs`，`0 Gas`）**：只需本地持有 `MPK`，指定未来 Unix UTC 秒级时间戳（规范作用域 `"chain:<chain_id>|timelock-utc:<secs>"`，默认子身份 `"public"`）即可离线生成抗量子密文，无需注册链上账户或联网。
 2. **BFT 时钟严格看门（`HTTP 425 Too Early`）**：单机与多机路径统一以链上已终局 BFT 时钟（`last_block_timestamp_ms`）为准；在达到 `unlock_unix_secs * 1000` 之前，`GET /chain/timelock/utc/{secs}` 与 `POST /pki/vetkd/derive` 均严格拦截并返回 `425 Too Early` 及 `Retry-After` 倒计时响应头。
-3. **一次写死归档，全网 CDN 免费离线解密（纯格载荷 `29,568 B`）**：到点解锁后，首个使用 `--public-tpk` 触发提取的调用者（`50 Gas`，并发/重复提取自动去重）触发一次写死（write-once）链上归档 `PublicTimelockKeyRecord`（22-bit 偏移二进制 `PackedVetKdIdentityKeyV3` 纯格载荷 `29,568 B` 加紧凑 CBOR 元数据）至 `NS_BEACON`。此后全球读者访问 `GET /chain/timelock/utc/{secs}`（单机 JSON 响应带 `Cache-Control: public, max-age=60` + `Vary: Accept`，原始 CBOR `?format=cbor` 带 `Cache-Control: public, max-age=31536000, immutable`）即可 **`0 Gas` 免费**拿回解锁密钥并在本地以 **`60.25 µs`/条**的速度离线解密！
+3. **一次写死归档，全网 CDN 免费离线解密（纯格载荷 `29,568 B`）**：到点解锁后，首个使用 `--public-tpk` 触发提取的调用者（`50 Gas`，并发/重复提取自动去重）触发一次写死（write-once）链上归档 `PublicTimelockKeyRecord`（22-bit 偏移二进制 `PackedVetKdIdentityKeyV3` 纯格载荷 `29,568 B` 加紧凑 CBOR 元数据）至 `NS_BEACON`。此后全球读者访问 `GET /chain/timelock/utc/{secs}`（单机 JSON 响应带 `Cache-Control: public, max-age=60` + `Vary: Accept`，原始 CBOR `?format=cbor` 带 `Cache-Control: public, max-age=31536000, immutable`）即可 **`0 Gas` 免费**拿回解锁密钥并在本地以 **`59.36 µs`/条**的速度离线解密！
 
 离线加密与解密的耗时来自同一台 M1 Pro 上 64 字节消息的成对复测，使用已验证公钥及仓库 test 配置，报告 15 批均值的中位数。[实验方法和数据](research/pq-vetkd/README.md)
 

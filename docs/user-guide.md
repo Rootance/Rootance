@@ -356,14 +356,14 @@ Multi-host validators can pin [checkpoint trust files](merkle-tree-certificates.
 Senders encrypt offline with the authenticated master public key and target scope. Receivers request extraction, recover the identity key with their local transport secret, and check its algebraic relation and norm bounds before offline decryption. The study measures local computation separately from online extraction. [Performance study](research/pq-vetkd/README.md)
 
 ```bash
-# 1. Pure offline encryption (52.75 µs, 0 STARK, 0 Gas; supports --scope-account / --scope-domain / --scope-timelock)
+# 1. Pure offline encryption (51.64 µs, 0 STARK, 0 Gas; supports --scope-account / --scope-domain / --scope-timelock)
 ./target/release/qtn-cli vetkd encrypt \
   --key ./alice.json \
   --suffix "vault-2026" \
   --message "top-secret-api-token" \
   --out ./vault.ct.json
 
-# 2a. Extract reusable identity secret key ONCE (saved with 0600 permissions), then decrypt unlimited ciphertexts offline (60.25 µs, 0 RPC):
+# 2a. Extract reusable identity secret key ONCE (saved with 0600 permissions), then decrypt unlimited ciphertexts offline (59.36 µs, 0 RPC):
 ./target/release/qtn-cli vetkd extract-key \
   --key ./alice.json \
   --suffix "vault-2026" \
@@ -520,6 +520,8 @@ The current codebase cleanly distinguishes **three deployment & security tiers**
 Run `qtn-cli threshold status --call-id 1 --url URL --chain-id CHAIN --validator-keys keys.json` with a trusted JSON array of hexadecimal validator public keys. Install a matching `qtn-validator` beside the CLI. Without pinned keys the CLI marks results unverified. The proof establishes inclusion at the returned height, with no guarantee of freshness. Use `QTN_VALIDATOR_SEED` for a deployed validator. The `--key-seed` option requires `--dev`.
 
 ## Extracting with a registered PQ-vetKD key
+
+Use `threshold status --delivery-out delivery.json` to save the verified delivery proof. After rotation, `vetkd recover-key --delivery delivery.json` uses the original execution epoch. Supply `--validator-keys`, `--chain-id` and `--call-id` for both steps and install the matching local `qtn-validator`. Supply `--master-record` even for exact-second UTC encryption to check coverage before writing the ciphertext.
 
 Use the authenticated master public key originally used for encryption. For a private scope, retain the secret half of the transport keypair created by `vetkd keygen-tpk` and send only the public half. The Simplex gateway accepts a signed `vetkd request-key` transaction. For a public UTC lock, supply `--scope-timelock-utc` and `--public-tpk`. After delivery, `timelock-decrypt` uses the envelope's master and second to retrieve the public key. [Commands and proof verification](pq-vetkd.md)
 
