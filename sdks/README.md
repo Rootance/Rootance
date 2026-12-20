@@ -4,9 +4,11 @@ This directory holds official multi-language client and light-verifier SDKs for 
 
 Protocol 21 clients should follow the [current wire contract](../docs/api-reference.md#6-simplex-threshold-protocol-21). Include the profile and typed SAN lists when signing leaf requests. Treat pending and canceled registrations as unusable. A failed vetKD order may refund less than 50 Gas after a finalized attempt.
 
-## Planned Layout
+## Rust
 
-- `sdks/rust/` — Lightweight Rust client & offline verifier crate (re-exporting/wrapping core wire types)
+[QVSP Rust client](rust/README.md) builds application requests, submits signed transactions to a local gateway, verifies pinned proofs and validates the dMsg two-table example.
+
+## Planned Layout
 - `sdks/ts/` — TypeScript / JavaScript SDK (Node.js / Deno / Bun; browser WebAuthn Passkeys once the chain accepts WebAuthn assertions — not implemented yet)
 - `sdks/python/` — Python SDK & ACME/MTC helpers
 - `sdks/go/` — Go SDK for backend services, ACME integrations & infrastructure tooling

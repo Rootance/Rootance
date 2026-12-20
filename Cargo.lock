@@ -3680,6 +3680,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "qtn-qvsp-client"
+version = "0.5.0"
+dependencies = [
+ "cbor2",
+ "fips204",
+ "hex",
+ "qtn-core",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "qtn-zk"
 version = "0.5.0"
 dependencies = [

@@ -7880,6 +7880,36 @@ fn handle_http_connection(
         return;
     }
 
+    if req.method == "GET" && req.path.starts_with("/chain/app/") {
+        use crate::qvsp::{AppAnchor, AppProof, AppQuery};
+        let cbor = wants_cbor(&req);
+        let result = (|| -> Result<Vec<u8>, (u16, String)> {
+            let keys = AppQuery::parse(&req.path["/chain/app/".len()..])
+                .and_then(|q| q.state_keys()).map_err(|e| (400, e))?;
+            // Capture the same immutable finalized index for all three paths.
+            let idx = shared_state.lock().unwrap().get_or_build_v8_proof_index()?;
+            let anchor = AppAnchor::Standalone {
+                block_json: serde_json::to_vec(&idx.block_json).map_err(|e| (500, e.to_string()))?.into(),
+                public_key: hex::decode(&idx.pk_cbor_hex).map_err(|e| (500, e.to_string()))?.into(),
+                signature: hex::decode(&idx.sig_cbor_hex).map_err(|e| (500, e.to_string()))?.into(),
+            };
+            let mut paths = Vec::with_capacity(keys.len());
+            for key in keys {
+                let proof = crate::state_delta::prove_standalone_v8_state_key(&idx.kv_map, &key);
+                paths.push(cbor2::to_canonical_vec(&proof).map_err(|e| (500, e.to_string()))?.into());
+            }
+            AppProof { anchor, paths }.response(cbor).map_err(|e| (500, e))
+        })();
+        match result {
+            Ok(bytes) => write_http_response(&mut stream, 200, "OK",
+                if cbor { "application/cbor" } else { "application/json" }, &[], &bytes),
+            Err((code, e)) => write_http_response(&mut stream, code, match code {
+                400 => "Bad Request", 409 => "Conflict", _ => "Internal Server Error",
+            }, "application/json", &[], json!({"error":e}).to_string().as_bytes()),
+        }
+        return;
+    }
+
     // Light-client proof: unified V8 inclusion/exclusion proof for any 32-byte hashed state key.
     if req.method == "GET" && req.path.starts_with("/chain/state/proof/") {
         let key_hex = req.path.strip_prefix("/chain/state/proof/").unwrap_or("");

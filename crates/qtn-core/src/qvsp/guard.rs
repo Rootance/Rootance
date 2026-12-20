@@ -1,0 +1,642 @@
+//! Bounded, topologically ordered guards shared by execution and offline policy checks.
+//! Q2 sub-identity operators, WebAuthn and governance bindings are not enabled.
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
+pub enum RecordSource {
+    TargetCurrent,
+    TargetNew,
+    ReadDep {
+        #[cbor(key = 1)]
+        dep_idx: u8,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
+pub enum SubjectRef {
+    TxSender,
+    PinnedAccount {
+        #[cbor(key = 1)]
+        account: AccountId,
+    },
+    RecordAttrAccount {
+        #[cbor(key = 2)]
+        source: RecordSource,
+        #[cbor(key = 3)]
+        attr_slot: u8,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
+pub enum RawKeySource {
+    PinnedDigest {
+        #[cbor(key = 1)]
+        pubkey_sha256: ByteArray<32>,
+    },
+    RecordAttrDigest {
+        #[cbor(key = 2)]
+        source: RecordSource,
+        #[cbor(key = 3)]
+        attr_slot: u8,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub enum AttrOperand {
+    RecordAttr {
+        #[cbor(key = 1)]
+        source: RecordSource,
+        #[cbor(key = 2)]
+        attr_slot: u8,
+    },
+    Literal {
+        #[cbor(key = 3)]
+        value: ScalarAttr,
+    },
+    CurrentTimestampMs,
+    CallerAccount,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
+pub enum CompareOp {
+    Eq,
+    Ne,
+    Ge,
+    Le,
+    BitMaskAll,
+    BitMaskAny,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub enum GuardNode {
+    AllOf {
+        #[cbor(key = 1)]
+        children: Vec<u8>,
+    },
+    AnyOf {
+        #[cbor(key = 1)]
+        children: Vec<u8>,
+    },
+    ThresholdKOfN {
+        #[cbor(key = 1)]
+        children: Vec<u8>,
+        #[cbor(key = 2)]
+        k: u8,
+    },
+
+    Not {
+        #[cbor(key = 3)]
+        child: u8,
+    },
+
+    AccountSigned {
+        #[cbor(key = 4)]
+        subject: SubjectRef,
+        #[cbor(key = 5)]
+        require_pq: bool,
+    },
+    RawKeySigned {
+        #[cbor(key = 6)]
+        alg: CosePasskeyAlg,
+        #[cbor(key = 7)]
+        key_source: RawKeySource,
+        #[cbor(key = 8)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        require_webauthn_rp_id: Option<String>,
+    },
+
+    TargetExists,
+    CallerMatches {
+        #[cbor(key = 4)]
+        subject: SubjectRef,
+    },
+    OwnsVerifiedIdentity {
+        #[cbor(key = 4)]
+        subject: SubjectRef,
+        #[cbor(key = 9)]
+        identity_uri: String,
+    },
+    DepRecordActive {
+        #[cbor(key = 10)]
+        dep_idx: u8,
+        #[cbor(key = 11)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_ns_owner: Option<NamespaceOwner>,
+        #[cbor(key = 12)]
+        expected_collection_slug: String,
+        #[cbor(key = 13)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pinned_record_key: Option<ByteBuf>,
+        #[cbor(key = 14)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_schema_id: Option<ByteArray<32>>,
+        #[cbor(key = 26)]
+        expected_instance_id: u64,
+        #[cbor(key = 27)]
+        expected_policy_seq: u64,
+    },
+    AttrCompare {
+        #[cbor(key = 15)]
+        lhs: AttrOperand,
+        #[cbor(key = 16)]
+        op: CompareOp,
+        #[cbor(key = 17)]
+        rhs: AttrOperand,
+    },
+
+    WallClockWindow {
+        #[cbor(key = 21)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        not_before_ms: Option<u64>,
+        #[cbor(key = 22)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        not_after_ms: Option<u64>,
+    },
+    MaxRecordTtlMs {
+        #[cbor(key = 23)]
+        max_ttl_ms: u64,
+    },
+    EnforceSchema {
+        #[cbor(key = 24)]
+        schema_id: ByteArray<32>,
+        #[cbor(key = 25)]
+        required_attr_kinds: Vec<u8>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GuardRole {
+    Write,
+    RevokeOrDelete,
+    Veto,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Flow {
+    // A successful branch must establish every record read by that branch.
+    proves: u8,
+    needs: u8,
+}
+
+fn check_source(
+    role: GuardRole,
+    source: RecordSource,
+    slot: u8,
+    flow: &mut Flow,
+) -> Result<(), String> {
+    if slot >= 8 || (role == GuardRole::RevokeOrDelete && source == RecordSource::TargetNew) {
+        return Err("invalid QVSP attribute source".into());
+    }
+    if let RecordSource::ReadDep { dep_idx } = source {
+        if dep_idx >= 4 {
+            return Err("QVSP dependency slot out of bounds".into());
+        }
+        flow.needs |= 1 << dep_idx;
+    }
+    Ok(())
+}
+
+impl VerifyGuard {
+    /// Check every node, even if some other branch would already authorize the call.
+    pub fn validate(&self, role: GuardRole) -> Result<(), String> {
+        use GuardNode::*;
+        if !(1..=32).contains(&self.nodes.len()) {
+            return Err("invalid QVSP guard size".into());
+        }
+        let mut flow = [Flow::default(); 32];
+        let mut used = 0u32;
+        let mut identity_count = 0;
+        let mut bound = 0u8;
+        for (i, node) in self.nodes.iter().enumerate() {
+            let mut f = Flow::default();
+            match node {
+                AllOf { children } | AnyOf { children } | ThresholdKOfN { children, .. } => {
+                    if children.is_empty() || children.len() > i {
+                        return Err("invalid QVSP guard children".into());
+                    }
+                    let mut mask = 0u32;
+                    let mut kind = None;
+                    if matches!(node, AnyOf { .. }) {
+                        f.proves = 0xf;
+                    }
+                    for &child in children {
+                        let j = child as usize;
+                        if j >= i || mask & (1 << j) != 0 {
+                            return Err("unordered or duplicate QVSP edge".into());
+                        }
+                        mask |= 1 << j;
+                        f.needs |= flow[j].needs;
+                        match node {
+                            AllOf { .. } => f.proves |= flow[j].proves,
+                            AnyOf { .. } => f.proves &= flow[j].proves,
+                            ThresholdKOfN { k, .. } => {
+                                let account = match self.nodes[j] {
+                                    AccountSigned { .. } => true,
+                                    RawKeySigned { .. } => false,
+                                    _ => {
+                                        return Err(
+                                            "QVSP threshold expects direct signatures".into()
+                                        )
+                                    }
+                                };
+                                if *k == 0
+                                    || usize::from(*k) > children.len()
+                                    || kind.replace(account).is_some_and(|x| x != account)
+                                {
+                                    return Err("invalid QVSP signature threshold".into());
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    used |= mask;
+                }
+                Not { child } => {
+                    let j = *child as usize;
+                    if j >= i
+                        || !matches!(
+                            self.nodes[j],
+                            TargetExists
+                                | DepRecordActive {
+                                    pinned_record_key: Some(_),
+                                    expected_policy_seq: 1..,
+                                    ..
+                                }
+                        )
+                    {
+                        return Err("unsafe QVSP negation".into());
+                    }
+                    used |= 1 << j;
+                }
+                AccountSigned { subject, .. }
+                | CallerMatches { subject }
+                | OwnsVerifiedIdentity { subject, .. } => {
+                    match subject {
+                        SubjectRef::PinnedAccount { account } if account.is_system_reserved() => {
+                            return Err("reserved QVSP subject".into())
+                        }
+                        SubjectRef::RecordAttrAccount { source, attr_slot } => {
+                            check_source(role, *source, *attr_slot, &mut f)?
+                        }
+                        _ => {}
+                    }
+                    if let OwnsVerifiedIdentity { identity_uri, .. } = node {
+                        identity_count += 1;
+                        if identity_count > 2 || identity_uri.len() > 512 {
+                            return Err("QVSP identity limit".into());
+                        }
+                        crate::identity::classify_identity_uri(identity_uri)?;
+                    }
+                }
+                RawKeySigned {
+                    alg,
+                    key_source,
+                    require_webauthn_rp_id,
+                } => {
+                    if *alg != CosePasskeyAlg::MlDsa65PostQuantum
+                        || require_webauthn_rp_id.is_some()
+                    {
+                        return Err("unsupported QVSP raw signature".into());
+                    }
+                    if let RawKeySource::RecordAttrDigest { source, attr_slot } = key_source {
+                        check_source(role, *source, *attr_slot, &mut f)?;
+                    }
+                }
+                DepRecordActive {
+                    dep_idx,
+                    expected_ns_owner,
+                    expected_collection_slug,
+                    pinned_record_key,
+                    expected_instance_id,
+                    ..
+                } => {
+                    if *dep_idx >= 4
+                        || bound & (1 << dep_idx) != 0
+                        || *expected_instance_id == 0
+                        || pinned_record_key
+                            .as_ref()
+                            .is_some_and(|k| !(1..=128).contains(&k.len()))
+                    {
+                        return Err("invalid QVSP guard dependency".into());
+                    }
+                    if let Some(owner) = expected_ns_owner {
+                        owner.account()?;
+                        app_collection_state_key(owner, expected_collection_slug)?;
+                    } else {
+                        push_slug(&mut Vec::new(), expected_collection_slug)?;
+                    }
+                    f.proves = 1 << dep_idx;
+                    bound |= f.proves;
+                }
+                AttrCompare { lhs, rhs, .. } => {
+                    for operand in [lhs, rhs] {
+                        match operand {
+                            AttrOperand::RecordAttr { source, attr_slot } => {
+                                check_source(role, *source, *attr_slot, &mut f)?
+                            }
+                            AttrOperand::Literal { value } => {
+                                super::state::validate_attrs(std::slice::from_ref(value))?
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                WallClockWindow {
+                    not_before_ms,
+                    not_after_ms,
+                } => {
+                    if not_before_ms.zip(*not_after_ms).is_some_and(|(a, b)| a > b)
+                        || (not_before_ms.is_none() && not_after_ms.is_none())
+                    {
+                        return Err("invalid QVSP time window".into());
+                    }
+                }
+                MaxRecordTtlMs { .. } | EnforceSchema { .. } => {
+                    if role != GuardRole::Write {
+                        return Err("write-only QVSP predicate".into());
+                    }
+                    if let EnforceSchema {
+                        required_attr_kinds: kinds,
+                        ..
+                    } = node
+                    {
+                        if kinds.len() > 8 || kinds.iter().any(|k| !(1..=4).contains(k)) {
+                            return Err("bad QVSP schema".into());
+                        }
+                    }
+                }
+                TargetExists => {}
+            }
+            f.needs &= !f.proves;
+            flow[i] = f;
+        }
+        let last = self.nodes.len() - 1;
+        if flow[last].needs != 0 || used != (1u32 << last) - 1 {
+            return Err("unbound QVSP attribute or unreachable node".into());
+        }
+        Ok(())
+    }
+}
+
+/// A declared formal slot from the current overlay or from an authenticated proof.
+/// The collection reference must have been checked against the same APPC.
+pub struct ReadSlot<'a> {
+    pub key: Hash256,
+    pub collection: &'a CollectionRef,
+    pub record: Option<&'a AppRecordValueWire>,
+}
+
+/// All signatures in the projection have already been verified (or finalized).
+pub struct GuardContext<'a> {
+    pub sender: AccountId,
+    pub sender_alg: CosePasskeyAlg,
+    pub projection: &'a QvspTxProjection,
+    pub owner: &'a NamespaceOwner,
+    pub timestamp_ms: u64,
+    pub current: Option<&'a AppStateRecord>,
+    pub proposed: Option<&'a RecordInput>,
+    pub deps: &'a [ReadSlot<'a>],
+    pub owns_identity: &'a dyn Fn(&str, AccountId) -> bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SignerId {
+    Account(AccountId),
+    Raw(Hash256),
+}
+
+impl GuardContext<'_> {
+    fn attr(&self, source: RecordSource, slot: u8) -> Result<Option<&ScalarAttr>, String> {
+        let attrs = match source {
+            RecordSource::TargetCurrent => self.current.map(|r| &r.attrs),
+            RecordSource::TargetNew => self.proposed.map(|r| &r.attrs),
+            RecordSource::ReadDep { dep_idx } => self
+                .deps
+                .get(dep_idx as usize)
+                .and_then(|d| d.record)
+                .filter(|r| r.record.active_at(self.timestamp_ms))
+                .map(|r| &r.record.attrs),
+        };
+        attrs
+            .map(|a| {
+                a.get(slot as usize)
+                    .ok_or_else(|| "missing QVSP attribute".into())
+            })
+            .transpose()
+    }
+    fn subject(&self, subject: SubjectRef) -> Result<Option<AccountId>, String> {
+        match subject {
+            SubjectRef::TxSender => Ok(Some(self.sender)),
+            SubjectRef::PinnedAccount { account } => Ok(Some(account)),
+            SubjectRef::RecordAttrAccount { source, attr_slot } => {
+                match self.attr(source, attr_slot)? {
+                    Some(ScalarAttr::Account { id }) => Ok(Some(*id)),
+                    None => Ok(None),
+                    _ => Err("expected account attribute".into()),
+                }
+            }
+        }
+    }
+    fn operand(&self, op: &AttrOperand) -> Result<Option<ScalarAttr>, String> {
+        Ok(match op {
+            AttrOperand::Literal { value } => Some(value.clone()),
+            AttrOperand::CurrentTimestampMs => Some(ScalarAttr::Uint64 {
+                val: self.timestamp_ms,
+            }),
+            AttrOperand::CallerAccount => Some(ScalarAttr::Account { id: self.sender }),
+            AttrOperand::RecordAttr { source, attr_slot } => {
+                self.attr(*source, *attr_slot)?.cloned()
+            }
+        })
+    }
+    fn compare(&self, lhs: &AttrOperand, op: CompareOp, rhs: &AttrOperand) -> Result<bool, String> {
+        let (Some(a), Some(b)) = (self.operand(lhs)?, self.operand(rhs)?) else {
+            return Ok(false);
+        };
+        if std::mem::discriminant(&a) != std::mem::discriminant(&b) {
+            return Err("QVSP attribute type mismatch".into());
+        }
+        use CompareOp::*;
+        match op {
+            Eq => Ok(a == b),
+            Ne => Ok(a != b),
+            _ => match (a, b) {
+                (ScalarAttr::Uint64 { val: x }, ScalarAttr::Uint64 { val: y }) => Ok(match op {
+                    Ge => x >= y,
+                    Le => x <= y,
+                    BitMaskAll => x & y == y,
+                    BitMaskAny => x & y != 0,
+                    _ => unreachable!(),
+                }),
+                _ => Err("expected integer operands".into()),
+            },
+        }
+    }
+}
+
+impl VerifyGuard {
+    pub fn evaluate(&self, role: GuardRole, ctx: &GuardContext<'_>) -> Result<bool, String> {
+        self.validate(role)?;
+        if ctx.deps.len() != ctx.projection.read_deps.len()
+            || ctx.deps.len() > 4
+            || ctx
+                .deps
+                .iter()
+                .zip(&ctx.projection.read_deps)
+                .any(|(d, k)| d.key != **k)
+        {
+            return Err("QVSP declaration mismatch".into());
+        }
+        use GuardNode::*;
+        let mut yes = [false; 32];
+        let mut subjects = [None; 32];
+        for (i, node) in self.nodes.iter().enumerate() {
+            yes[i] = match node {
+                AllOf { children } => children.iter().all(|&j| yes[j as usize]),
+                AnyOf { children } => children.iter().any(|&j| yes[j as usize]),
+                ThresholdKOfN { children, k } => {
+                    children
+                        .iter()
+                        .filter_map(|&j| subjects[j as usize])
+                        .collect::<BTreeSet<_>>()
+                        .len()
+                        >= *k as usize
+                }
+                Not { child } => {
+                    if let DepRecordActive { dep_idx, .. } = &self.nodes[*child as usize] {
+                        if ctx.deps.get(*dep_idx as usize).is_none() {
+                            return Err("missing negative QVSP dependency".into());
+                        }
+                    }
+                    !yes[*child as usize]
+                }
+                TargetExists => ctx.current.is_some(),
+                AccountSigned {
+                    subject,
+                    require_pq,
+                } => {
+                    let id = ctx.subject(*subject)?;
+                    if let Some(id) = id {
+                        if (id == ctx.sender
+                            && (!require_pq
+                                || ctx.sender_alg == CosePasskeyAlg::MlDsa65PostQuantum))
+                            || ctx.projection.co_signers.iter().any(|s| s.account == id)
+                        {
+                            subjects[i] = Some(SignerId::Account(id));
+                        }
+                    }
+                    subjects[i].is_some()
+                }
+                RawKeySigned {
+                    alg, key_source, ..
+                } => {
+                    let digest = match key_source {
+                        RawKeySource::PinnedDigest { pubkey_sha256 } => Some(**pubkey_sha256),
+                        RawKeySource::RecordAttrDigest { source, attr_slot } => {
+                            match ctx.attr(*source, *attr_slot)? {
+                                Some(ScalarAttr::Bytes32 { digest }) => Some(**digest),
+                                None => None,
+                                _ => return Err("expected digest attribute".into()),
+                            }
+                        }
+                    };
+                    if let Some(hash) = digest {
+                        if ctx
+                            .projection
+                            .raw_signers
+                            .iter()
+                            .any(|s| s.alg == *alg && *s.pubkey_sha256 == hash)
+                        {
+                            subjects[i] = Some(SignerId::Raw(hash));
+                        }
+                    }
+                    subjects[i].is_some()
+                }
+                CallerMatches { subject } => ctx.subject(*subject)? == Some(ctx.sender),
+                OwnsVerifiedIdentity {
+                    subject,
+                    identity_uri,
+                } => ctx
+                    .subject(*subject)?
+                    .is_some_and(|id| (ctx.owns_identity)(identity_uri, id)),
+                DepRecordActive {
+                    dep_idx,
+                    expected_ns_owner,
+                    expected_collection_slug,
+                    pinned_record_key,
+                    expected_schema_id,
+                    expected_instance_id,
+                    expected_policy_seq,
+                } => {
+                    let Some(d) = ctx.deps.get(*dep_idx as usize) else {
+                        continue;
+                    };
+                    let col = d.collection;
+                    if col.ns_owner != *expected_ns_owner.as_ref().unwrap_or(ctx.owner)
+                        || col.collection_slug != *expected_collection_slug
+                        || col.expected_instance_id != *expected_instance_id
+                        || col.expected_policy_seq == 0
+                        || (*expected_policy_seq != 0
+                            && col.expected_policy_seq != *expected_policy_seq)
+                    {
+                        return Err("QVSP dependency reference mismatch".into());
+                    }
+                    if let Some(key) = pinned_record_key {
+                        if col.record_key(FORMAL_SLOT, key)? != d.key {
+                            return Err("wrong pinned QVSP key".into());
+                        }
+                    }
+                    if let Some(row) = d.record {
+                        if row.instance_id != col.expected_instance_id
+                            || row.ns_owner != col.ns_owner
+                            || row.collection_slug != col.collection_slug
+                            || col.record_key(FORMAL_SLOT, &row.record_key)? != d.key
+                            || row.slot_kind != FORMAL_SLOT
+                            || expected_schema_id.is_some_and(|id| id != row.record.schema_id)
+                        {
+                            return Err("QVSP dependency preimage or schema mismatch".into());
+                        }
+                        row.record.active_at(ctx.timestamp_ms)
+                    } else {
+                        if pinned_record_key.is_none() {
+                            return Err("unproven QVSP key preimage".into());
+                        }
+                        false
+                    }
+                }
+                AttrCompare { lhs, op, rhs } => ctx.compare(lhs, *op, rhs)?,
+                WallClockWindow {
+                    not_before_ms,
+                    not_after_ms,
+                } => {
+                    not_before_ms.is_none_or(|n| n <= ctx.timestamp_ms)
+                        && not_after_ms.is_none_or(|n| n >= ctx.timestamp_ms)
+                }
+                MaxRecordTtlMs { max_ttl_ms } => ctx.proposed.is_some_and(|r| {
+                    if *max_ttl_ms == 0 {
+                        r.expires_at_unix_ms == 0
+                    } else {
+                        r.expires_at_unix_ms > ctx.timestamp_ms
+                            && r.expires_at_unix_ms - ctx.timestamp_ms <= *max_ttl_ms
+                    }
+                }),
+                EnforceSchema {
+                    schema_id,
+                    required_attr_kinds,
+                } => ctx.proposed.is_some_and(|r| {
+                    r.schema_id == *schema_id
+                        && r.attrs
+                            .iter()
+                            .map(|v| match v {
+                                ScalarAttr::Uint64 { .. } => 1,
+                                ScalarAttr::Account { .. } => 2,
+                                ScalarAttr::Bytes32 { .. } => 3,
+                                ScalarAttr::ShortAscii { .. } => 4,
+                            })
+                            .eq(required_attr_kinds.iter().copied())
+                }),
+            };
+        }
+        Ok(yes[self.nodes.len() - 1])
+    }
+}

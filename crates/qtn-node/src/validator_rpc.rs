@@ -1540,6 +1540,44 @@ fn handle_validator_rpc_connection(
         {
             proofs.serve(stream, &req, state, archive);
         }
+        ("GET", p) if p.starts_with("/rpc/app/") || p.starts_with("/chain/app/") => {
+            use qtn_core::qvsp::{AppAnchor, AppProof, AppQuery};
+            let path = p.split_once("/app/").unwrap().1;
+            let keys = match AppQuery::parse(path).and_then(|q| q.state_keys()) {
+                Ok(keys) => keys,
+                Err(e) => return write_json(stream, 400, "Bad Request", json!({"error":e})),
+            };
+            let known = match parse_query_u64(&req.query, "known_landmark") {
+                Ok(v) => v,
+                Err(e) => return write_json(stream, 400, "Bad Request", json!({"error":e})),
+            };
+            let cbor = wants_cbor(&req);
+            let result = (|| -> Result<Vec<u8>, String> {
+                let mut common = None;
+                let mut paths = Vec::new();
+                for key in keys {
+                    let r = query_archive_blocking(archive, |tx| ArchiveRequest::ProveState(key, tx))
+                        .ok_or("state proof unavailable")?;
+                    if r.state_key != key || common.as_ref().is_some_and(|a| a != &r.anchor) {
+                        return Err("QVSP commit changed during proof assembly".into());
+                    }
+                    common = Some(r.anchor);
+                    paths.push(cbor2::to_canonical_vec(&r.proof).map_err(|e| e.to_string())?.into());
+                }
+                let a = common.ok_or("missing QVSP anchor")?;
+                let (header, auth) = build_simplex_header_and_auth(
+                    state, archive, a.height, known, wants_omit_pks(&req), true,
+                ).filter(|(h, _)| h.height == a.height && h.state_root == a.state_root
+                    && h.simplex_digest() == *a.simplex_digest).ok_or("QVSP finality unavailable")?;
+                let anchor = AppAnchor::Simplex { header: Box::new(header), auth: Box::new(auth) };
+                AppProof { anchor, paths }.response(cbor)
+            })();
+            match result {
+                Ok(bytes) => write_http_response(stream, 200, "OK",
+                    if cbor { "application/cbor" } else { "application/json" }, &bytes),
+                Err(e) => write_json(stream, 503, "Service Unavailable", json!({"error": e})),
+            }
+        }
         ("GET", p) if p.starts_with("/rpc/state/proof/") => {
             let key_hex = &p["/rpc/state/proof/".len()..];
             let state_key = match parse_hex_32(key_hex, "state_key") {
@@ -2745,6 +2783,8 @@ mod tests {
             1_750_000_000_000,
             BTreeMap::from([(pk.clone(), val_acct)]),
         );
+        template.genesis_snapshot.schedule_qvsp(1).unwrap();
+        template.genesis_snapshot.schedule_qvsp_q1(1).unwrap();
         let mut genesis_chain = template
             .instantiate_chain(&template.genesis_snapshot)
             .unwrap();
@@ -3118,6 +3158,39 @@ mod tests {
                 .unwrap();
 
             // Block #2 commits Block #1's header_hash into Block #2's `block_mmb_root`!
+            let app_txs = {
+                use fips204::traits::KeyGen;
+                use qtn_core::qvsp::*;
+                let (_, key) = fips204::ml_dsa_65::KG::keygen_from_seed(&[0x55; 32]);
+                let sign = |nonce, action| {
+                    let id = u64::from(nonce != 1);
+                    let request = QvspRequest {
+                        target: CollectionRef {
+                            ns_owner: NamespaceOwner::Account { owner_account: val_acct },
+                            collection_slug: "rpc".into(),
+                            expected_instance_id: id,
+                            expected_policy_seq: id,
+                        },
+                        projection: Default::default(), action,
+                        read_collections: vec![], max_debit_gas: 200,
+                    };
+                    qtn_core::chain_kernel::sign_passkey_tx_for_chain(
+                        &chain.chain_id, val_acct, "val-0", nonce,
+                        qtn_core::chain_kernel::SystemPrimitivePayload::Qvsp { request: Box::new(request) },
+                        Some(&key), None,
+                    )
+                };
+                vec![
+                    sign(1, QvspAction::CreateAppCollection {
+                        mutation_mode: MutationMode::RevocableClaim,
+                        bond_mode: BondAccountingMode::CollectionVault, vault_bond_gas: 100,
+                    }),
+                    sign(2, QvspAction::PutAppRecord { value: RecordInput {
+                        record_key: vec![42].into(), expected_seq_no: 0, schema_id: [9; 32].into(),
+                        expires_at_unix_ms: 0, attrs: vec![], body: vec![7; 200].into(),
+                    }}),
+                ]
+            };
             let prep2 = chain
                 .prepare_simplex_block(
                     val_acct,
@@ -3126,7 +3199,7 @@ mod tests {
                     2,
                     [0x34; 32],
                     vec![],
-                    vec![],
+                    app_txs,
                 )
                 .unwrap();
             let (tx_p2, rx_p2) = commonware_utils::channel::oneshot::channel();
@@ -3288,6 +3361,26 @@ mod tests {
                     .unwrap();
                 assert!(proof.verify(&key_bytes, &root_digest).unwrap().is_some());
 
+                {
+                    use qtn_core::qvsp::{AppProof, AppQuery, AppRecordState};
+                    let query = AppQuery::parse(&format!("record/self:{val_acct}/rpc/2a/proof")).unwrap();
+                    for (host, suffix) in [(&gw_clone, "?format=cbor"), (&addr_clone, "")] {
+                        let path = format!("{}{suffix}", query.path().unwrap());
+                        let (code, _, _, bytes) = forward_http_once(
+                            host, "GET", &path, "", &[], Duration::from_secs(3),
+                        ).unwrap();
+                        assert_eq!(code, 200);
+                        let mut proof: AppProof = if suffix.is_empty() {
+                            AppProof::from_json(&serde_json::from_slice(&bytes).unwrap()).unwrap()
+                        } else { cbor2::from_slice(&bytes).unwrap() };
+                        let view = proof.verify(&query, &chain_id_for_rpc, &trust).unwrap();
+                        assert_eq!(view.state, Some(AppRecordState::Active));
+                        assert_eq!(view.height, 2);
+                        assert_eq!(view.formal.unwrap().body.len(), 200);
+                        proof.paths.swap(1, 2);
+                        assert!(proof.verify(&query, &chain_id_for_rpc, &trust).is_err());
+                    }
+                }
                 // 2. Certificate active inclusion proof (via stateless gateway!) + never-issued exclusion proof:
                 let (code, _, _, body) = forward_http_once(
                     &gw_clone,

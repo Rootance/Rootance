@@ -1,23 +1,22 @@
-//! Pure planning over the current overlay, followed by settlement in the
-//! transaction's existing fee/nonce savepoint.
+//! Plan the entire signed operation before changing the transaction savepoint.
 use super::*;
 
 type Rows<'a> = OverlayMap<'a, Hash256, AppValue>;
+type Writes = BTreeMap<Hash256, Option<AppValue>>;
 
-/// Position after proposer filtering and same-sender ordering.
 #[derive(Clone, Copy)]
 pub(crate) struct Position {
     pub height: u64,
     pub ordinal: u32,
     pub timestamp_ms: u64,
 }
-
 pub(crate) struct Plan {
     pub gas: u64,
     next: QvspEconomics,
-    previous: u64,
-    replacement: u64,
-    writes: BTreeMap<Hash256, Option<AppValue>>,
+    sender: AccountId,
+    transfer: bool,
+    changes: BTreeMap<AccountId, (u64, u64)>,
+    writes: Writes,
 }
 
 fn adjust(current: u64, old: u64, new: u64) -> Result<u64, String> {
@@ -26,30 +25,108 @@ fn adjust(current: u64, old: u64, new: u64) -> Result<u64, String> {
         .and_then(|x| x.checked_add(new))
         .ok_or_else(|| "invalid QVSP balance".into())
 }
+fn add(a: u64, b: u64) -> Result<u64, String> {
+    a.checked_add(b).ok_or_else(|| "QVSP overflow".into())
+}
+
+fn liability(value: &AppValue) -> Result<Option<(AccountId, u64)>, String> {
+    Ok(match value {
+        AppValue::Collection(v) => Some((v.spec.vault_sponsor, v.spec.total_bond()?)),
+        AppValue::Record(v) => v.record.bond_payer.map(|payer| (payer, value.bond())),
+        AppValue::Staged(v) => v
+            .candidate
+            .staged_bond_payer
+            .map(|payer| (payer, value.bond())),
+    })
+}
 
 impl Plan {
+    fn new(
+        request: &QvspRequest,
+        sender: AccountId,
+        gas: u64,
+        mut next: QvspEconomics,
+        rows: &Rows<'_>,
+        writes: Writes,
+    ) -> Result<Self, String> {
+        // Reconcile only the objects touched by this operation. Sponsor replacement
+        // changes the descriptor's liability without walking the record set.
+        let mut changes = BTreeMap::<AccountId, (u64, u64)>::new();
+        for (k, new) in &writes {
+            if let Some(before) = rows.get(k) {
+                if let Some((id, n)) = liability(before)? {
+                    let account = changes.entry(id).or_default();
+                    account.0 = add(account.0, n)?;
+                }
+            }
+            if let Some(after) = new {
+                if let Some((id, n)) = liability(after)? {
+                    let account = changes.entry(id).or_default();
+                    account.1 = add(account.1, n)?;
+                }
+            }
+        }
+        let mut debit = gas;
+        let mut old = 0;
+        let mut new = 0;
+        for (&id, &(a, b)) in &changes {
+            old = add(old, a)?;
+            new = add(new, b)?;
+            if b > a {
+                if sender == id {
+                    debit = add(debit, b - a)?;
+                } else if !matches!(request.action,QvspAction::ReplaceSponsor{new_sponsor,expected_total,..} if new_sponsor==id && expected_total==b-a)
+                {
+                    return Err("unauthorized QVSP storage debit".into());
+                }
+            }
+        }
+        if debit > request.max_debit_gas {
+            return Err("QVSP signed debit limit exceeded".into());
+        }
+        next.locked_storage_gas_supply = adjust(next.locked_storage_gas_supply, old, new)?;
+        Ok(Self {
+            gas,
+            next,
+            sender,
+            transfer: matches!(request.action, QvspAction::ReplaceSponsor { .. }),
+            changes,
+            writes,
+        })
+    }
     pub(crate) fn settle(
         self,
-        account: &mut AccountState,
+        accounts: &mut OverlayMap<'_, AccountId, AccountState>,
+        dirty: &mut BTreeSet<AccountId>,
         rows: &mut Rows<'_>,
         economics: &mut Option<QvspEconomics>,
     ) -> Result<(), String> {
-        if self.replacement > self.previous {
-            account.consume_gas(self.replacement - self.previous)?;
-        } else {
-            account.received_gas = account
-                .received_gas
-                .checked_add(self.previous - self.replacement)
-                .ok_or("QVSP refund overflow")?;
-        }
-        account.locked_storage_gas =
-            adjust(account.locked_storage_gas, self.previous, self.replacement)?;
-        *economics = Some(self.next);
-        for (key, value) in self.writes {
-            if let Some(v) = value {
-                rows.insert(key, v);
+        for (id, (old, new)) in self.changes {
+            if new == old {
+                continue;
+            }
+            let a = accounts.get_mut(&id).ok_or("missing QVSP payer")?;
+            if new > old {
+                if !self.transfer && self.sender == id {
+                    a.consume_gas(new - old)?;
+                } else {
+                    a.minted_gas = a
+                        .minted_gas
+                        .checked_sub(new - old)
+                        .ok_or("insufficient transferable sponsor Gas")?;
+                }
             } else {
-                rows.remove(&key);
+                a.received_gas = add(a.received_gas, old - new)?;
+            }
+            a.locked_storage_gas = adjust(a.locked_storage_gas, old, new)?;
+            dirty.insert(id);
+        }
+        *economics = Some(self.next);
+        for (k, v) in self.writes {
+            if let Some(v) = v {
+                rows.insert(k, v);
+            } else {
+                rows.remove(&k);
             }
         }
         Ok(())
@@ -71,194 +148,377 @@ fn collection<'a>(
     Ok(&v.spec)
 }
 
+struct Execution<'a, 'b> {
+    sender: AccountId,
+    alg: CosePasskeyAlg,
+    q1: bool,
+    request: &'a QvspRequest,
+    rows: &'a Rows<'b>,
+    deps: Vec<ReadSlot<'a>>,
+    pos: Position,
+    identity: &'a dyn Fn(&str, AccountId) -> bool,
+}
+
 impl QvspRequest {
     pub(crate) fn plan(
         &self,
         sender: AccountId,
+        alg: CosePasskeyAlg,
         rows: &Rows<'_>,
         economics: Option<QvspEconomics>,
         pos: Position,
+        identity: &dyn Fn(&str, AccountId) -> bool,
     ) -> Result<Plan, String> {
         use QvspAction::*;
         let mut next = economics
             .filter(|e| pos.height >= e.activation_height)
             .ok_or("QVSP inactive")?;
-        // access_set has already checked ownership, shape and the signed projection.
-        let target = &self.target;
-        let ck = target.key()?;
+        let q1 = next.q1_active(pos.height);
+        let owner = self.target.ns_owner.account()?;
+        if !q1 && (self.action.requires_q1() || sender != owner) {
+            return Err("QVSP Q1 inactive".into());
+        }
+        let mut deps = Vec::new();
         for (key, col) in self.projection.read_deps.iter().zip(&self.read_collections) {
             let s = collection(rows, col)?;
-            let Some(AppValue::Record(r)) = rows.get(&**key) else {
-                return Err("missing QVSP dependency".into());
+            let record = match rows.get(&**key) {
+                Some(AppValue::Record(r))
+                    if r.instance_id == s.instance_id
+                        && r.ns_owner == s.ns_owner
+                        && r.collection_slug == s.collection_slug =>
+                {
+                    Some(r)
+                }
+                None => None,
+                _ => return Err("invalid QVSP dependency".into()),
             };
-            if r.instance_id != s.instance_id
-                || r.ns_owner != s.ns_owner
-                || r.collection_slug != s.collection_slug
-                || (r.record.expires_at_unix_ms != 0
-                    && pos.timestamp_ms > r.record.expires_at_unix_ms)
-            {
-                return Err("inactive QVSP dependency".into());
-            }
+            deps.push(ReadSlot {
+                key: **key,
+                collection: col,
+                record,
+            });
         }
-        let mut writes = BTreeMap::new();
-        let (gas, previous, replacement) = match &self.action {
+        let exec = Execution {
+            sender,
+            alg,
+            q1,
+            request: self,
+            rows,
+            deps,
+            pos,
+            identity,
+        };
+        let mut writes = Writes::new();
+        let key = self.target.key()?;
+        let gas = match &self.action {
+            ApplyAppBlueprint { blueprint } => exec.install(blueprint, &mut next, &mut writes)?,
             CreateAppCollection {
                 mutation_mode,
                 bond_mode,
                 vault_bond_gas,
             } => {
-                if rows.get(&ck).is_some() {
-                    return Err("QVSP collection exists".into());
-                }
-                let spec = AppCollectionSpec {
-                    version: 1,
-                    ns_owner: target.ns_owner.clone(),
-                    collection_slug: target.collection_slug.clone(),
+                let policy = CollectionPolicy {
+                    write: VerifyGuard::owner(sender),
+                    revoke_or_delete: (*mutation_mode == MutationMode::RevocableClaim)
+                        .then(|| VerifyGuard::owner(sender)),
+                    veto: None,
+                };
+                let draft = CollectionDraft {
+                    slug: self.target.collection_slug.clone(),
                     mutation_mode: mutation_mode.clone(),
                     bond_mode: *bond_mode,
-                    vault_bond_gas: *vault_bond_gas,
-                    vault_sponsor: sender,
+                    initial_vault_gas: *vault_bond_gas,
                     max_record_bytes: MAX_APP_RECORD_WIRE_BYTES as u16,
-                    write_guard: VerifyGuard::owner(sender),
-                    spec_locked_bond_gas: 0,
-                    active_record_count: 0,
-                    instance_id: next.next_collection_instance_id,
-                    policy_seq: 1,
-                    allocated_record_bond_gas: 0,
+                    policy,
                 };
-                next.next_collection_instance_id = next
-                    .next_collection_instance_id
-                    .checked_add(1)
-                    .ok_or("QVSP instance overflow")?;
-                let value = AppValue::Collection(AppCollectionValueWire { spec }).priced()?;
-                let amount = value
-                    .bond()
-                    .checked_add(*vault_bond_gas)
-                    .ok_or("QVSP vault overflow")?;
-                writes.insert(ck, Some(value));
-                (5, 0, amount)
-            }
-            DeleteAppCollection => {
-                let s = collection(rows, target)?;
-                if s.active_record_count != 0
-                    || s.vault_bond_gas != 0
-                    || s.allocated_record_bond_gas != 0
-                {
-                    return Err("QVSP collection not empty".into());
-                }
-                writes.insert(ck, None);
-                (0, s.spec_locked_bond_gas, 0)
+                exec.install(
+                    &AppBlueprint {
+                        collections: vec![draft],
+                        initial_records: vec![],
+                    },
+                    &mut next,
+                    &mut writes,
+                )?
             }
             action => {
-                let mut s = collection(rows, target)?.clone();
-                let (gas, old, new) = match action {
+                let mut s = collection(rows, &self.target)?.clone();
+                if !matches!(
+                    action,
+                    PutAppRecord { .. }
+                        | StageAppRecord { .. }
+                        | RevokeAppRecord { .. }
+                        | VetoStagedAppRecord { .. }
+                        | SweepStagedAppRecord { .. }
+                        | DeleteOrSweepAppRecord { .. }
+                ) {
+                    exec.require_active_deps()?;
+                }
+                let gas = match action {
+                    DeleteAppCollection => {
+                        if sender != owner
+                            || s.active_record_count != 0
+                            || s.vault_bond_gas != 0
+                            || s.allocated_record_bond_gas != 0
+                        {
+                            return Err("unauthorized or nonempty QVSP collection".into());
+                        }
+                        writes.insert(key, None);
+                        return Plan::new(self, sender, 0, next, rows, writes);
+                    }
                     ManageCollectionBond { amount, withdraw } => {
-                        if s.bond_mode != BondAccountingMode::CollectionVault || *amount == 0 {
+                        if s.bond_mode != BondAccountingMode::CollectionVault
+                            || sender != s.vault_sponsor
+                            || *amount == 0
+                        {
                             return Err("invalid QVSP vault operation".into());
                         }
-                        let before = s.vault_bond_gas;
                         s.vault_bond_gas = if *withdraw {
-                            adjust(before, *amount, 0)?
+                            adjust(s.vault_bond_gas, *amount, 0)?
                         } else {
-                            adjust(before, 0, *amount)?
+                            add(s.vault_bond_gas, *amount)?
                         };
-                        (1, before, s.vault_bond_gas)
+                        1
                     }
-                    _ => {
-                        let gas = self.plan_record(rows, &s, pos, &mut writes)?;
-                        let mut old = 0u64;
-                        let mut new = 0u64;
-                        for (k, v) in &writes {
-                            if let Some(r) = rows.get(k) {
-                                old = old.checked_add(r.bond()).ok_or("QVSP old bond overflow")?;
-                                s.active_record_count = adjust(s.active_record_count, 1, 0)?;
-                            }
-                            if let Some(r) = v {
-                                new = new.checked_add(r.bond()).ok_or("QVSP new bond overflow")?;
-                                s.active_record_count = adjust(s.active_record_count, 0, 1)?;
-                            }
+                    ReplaceSponsor {
+                        current_sponsor,
+                        new_sponsor,
+                        expected_total,
+                    } => {
+                        if sender != owner
+                            || s.bond_mode != BondAccountingMode::CollectionVault
+                            || s.vault_sponsor != *current_sponsor
+                            || s.total_bond()? != *expected_total
+                            || (*new_sponsor != sender
+                                && !self
+                                    .projection
+                                    .co_signers
+                                    .iter()
+                                    .any(|c| c.account == *new_sponsor))
+                        {
+                            return Err("invalid QVSP sponsor authorization".into());
                         }
-                        if s.bond_mode == BondAccountingMode::CollectionVault {
-                            s.vault_bond_gas = adjust(s.vault_bond_gas, 0, old)?
-                                .checked_sub(new)
-                                .ok_or("insufficient QVSP vault")?;
-                            s.allocated_record_bond_gas =
-                                adjust(s.allocated_record_bond_gas, old, new)?;
-                            (gas, 0, 0)
-                        } else {
-                            (gas, old, new)
-                        }
+                        s.vault_sponsor = *new_sponsor;
+                        1
                     }
+                    UpdateAppPolicy { policy } => {
+                        if sender != owner
+                            || sender != s.vault_sponsor
+                            || s.active_record_count != 0
+                        {
+                            return Err(
+                                "QVSP policy change requires an empty owner-funded collection"
+                                    .into(),
+                            );
+                        }
+                        s.policy_seq = add(s.policy_seq, 1)?;
+                        s.write_guard = policy.write.clone();
+                        s.revoke_or_delete_guard = policy.revoke_or_delete.clone();
+                        s.veto_guard = policy.veto.clone();
+                        1
+                    }
+                    _ => exec.record(action, &mut s, &mut writes)?,
                 };
-                let v = AppValue::Collection(AppCollectionValueWire { spec: s });
-                v.encode()?;
-                writes.insert(ck, Some(v));
-                (gas, old, new)
+                let v = AppValue::Collection(AppCollectionValueWire { spec: s }).priced()?;
+                writes.insert(key, Some(v));
+                gas
             }
         };
-        // A release is credited after fee collection. It cannot finance the fee.
-        let debit = gas
-            .checked_add(replacement.saturating_sub(previous))
-            .ok_or("QVSP debit overflow")?;
-        if debit > self.max_debit_gas {
-            return Err("QVSP signed debit limit exceeded".into());
+        Plan::new(self, sender, gas, next, rows, writes)
+    }
+}
+
+const DAY_MS: u64 = 86_400_000;
+impl Execution<'_, '_> {
+    fn require_active_deps(&self) -> Result<(), String> {
+        if self.deps.iter().any(|d| {
+            !d.record
+                .is_some_and(|r| r.record.active_at(self.pos.timestamp_ms))
+        }) {
+            return Err("inactive QVSP dependency".into());
         }
-        next.locked_storage_gas_supply =
-            adjust(next.locked_storage_gas_supply, previous, replacement)?;
-        Ok(Plan {
-            gas,
-            next,
-            previous,
-            replacement,
-            writes,
-        })
+        Ok(())
+    }
+    fn install(
+        &self,
+        bp: &AppBlueprint,
+        next: &mut QvspEconomics,
+        writes: &mut Writes,
+    ) -> Result<u64, String> {
+        let owner = &self.request.target.ns_owner;
+        if owner.account()? != self.sender {
+            return Err("not QVSP namespace owner".into());
+        }
+        if bp.initial_records.is_empty() {
+            self.require_active_deps()?;
+        }
+        let first = next.next_collection_instance_id;
+        next.next_collection_instance_id = add(first, bp.collections.len() as u64)?;
+        let mut fee = 0;
+        let mut specs = Vec::with_capacity(bp.collections.len());
+        for (i, d) in bp.collections.iter().enumerate() {
+            let k = app_collection_state_key(owner, &d.slug)?;
+            if self.rows.get(&k).is_some() {
+                return Err("QVSP collection exists".into());
+            }
+            let policy = bp.resolve(d.policy.clone(), first, owner)?;
+            let spec = AppCollectionSpec {
+                version: 1,
+                ns_owner: owner.clone(),
+                collection_slug: d.slug.clone(),
+                mutation_mode: d.mutation_mode.clone(),
+                bond_mode: d.bond_mode,
+                vault_bond_gas: d.initial_vault_gas,
+                vault_sponsor: self.sender,
+                max_record_bytes: d.max_record_bytes,
+                write_guard: policy.write,
+                revoke_or_delete_guard: policy.revoke_or_delete,
+                veto_guard: policy.veto,
+                spec_locked_bond_gas: 0,
+                active_record_count: 0,
+                instance_id: add(first, i as u64)?,
+                policy_seq: 1,
+                allocated_record_bond_gas: 0,
+            };
+            AppValue::Collection(AppCollectionValueWire { spec: spec.clone() }).priced()?;
+            specs.push((k, spec));
+            fee = add(fee, 5)?;
+        }
+        for r in &bp.initial_records {
+            let (_, s) = specs
+                .get_mut(r.collection_index as usize)
+                .ok_or("invalid initial index")?;
+            let action = if matches!(s.mutation_mode, MutationMode::TimelockStaged { .. }) {
+                QvspAction::StageAppRecord {
+                    value: r.value.clone(),
+                }
+            } else {
+                QvspAction::PutAppRecord {
+                    value: r.value.clone(),
+                }
+            };
+            fee = add(fee, self.record(&action, s, writes)?)?;
+        }
+        for (k, spec) in specs {
+            writes.insert(
+                k,
+                Some(AppValue::Collection(AppCollectionValueWire { spec }).priced()?),
+            );
+        }
+        Ok(fee)
     }
 
-    fn plan_record(
+    fn authorized(
         &self,
-        rows: &Rows<'_>,
         s: &AppCollectionSpec,
-        pos: Position,
-        writes: &mut BTreeMap<Hash256, Option<AppValue>>,
+        role: GuardRole,
+        current: Option<&AppStateRecord>,
+        proposed: Option<&RecordInput>,
+    ) -> Result<bool, String> {
+        let guard = match role {
+            GuardRole::Write => Some(&s.write_guard),
+            GuardRole::RevokeOrDelete => s.revoke_or_delete_guard.as_ref(),
+            GuardRole::Veto => s.veto_guard.as_ref(),
+        };
+        let Some(g) = guard else {
+            return Ok(role == GuardRole::Veto && self.sender == s.ns_owner.account()?);
+        };
+        // Declarations without a matching predicate retain Q0's mandatory-active meaning.
+        for (idx, d) in self.deps.iter().enumerate() {
+            if !g.nodes.iter().any(
+                |n| matches!(n,GuardNode::DepRecordActive{dep_idx,..} if *dep_idx as usize==idx),
+            ) && !d
+                .record
+                .is_some_and(|r| r.record.active_at(self.pos.timestamp_ms))
+            {
+                return Err("inactive QVSP dependency".into());
+            }
+        }
+        g.evaluate(
+            role,
+            &GuardContext {
+                sender: self.sender,
+                sender_alg: self.alg,
+                projection: &self.request.projection,
+                owner: &s.ns_owner,
+                timestamp_ms: self.pos.timestamp_ms,
+                current,
+                proposed,
+                deps: &self.deps,
+                owns_identity: self.identity,
+            },
+        )
+    }
+
+    fn record(
+        &self,
+        action: &QvspAction,
+        s: &mut AppCollectionSpec,
+        writes: &mut Writes,
     ) -> Result<u64, String> {
         use QvspAction::*;
-        let target = &self.target;
-        match &self.action {
+        let key = match action {
+            PutAppRecord { value } | StageAppRecord { value } => &value.record_key,
+            ActivateStagedAppRecord { record_key, .. }
+            | VetoStagedAppRecord { record_key, .. }
+            | SweepStagedAppRecord { record_key, .. }
+            | RevokeAppRecord { record_key, .. }
+            | DeleteOrSweepAppRecord { record_key, .. } => record_key,
+            _ => return Err("expected record action".into()),
+        };
+        let f = app_record_state_key(&s.ns_owner, &s.collection_slug, FORMAL_SLOT, key)?;
+        let c = app_record_state_key(&s.ns_owner, &s.collection_slug, STAGED_SLOT, key)?;
+        let formal = match self.rows.get(&f) {
+            Some(AppValue::Record(r)) if r.instance_id == s.instance_id => Some(r),
+            None => None,
+            _ => return Err("invalid QVSP formal slot".into()),
+        };
+        let staged = match self.rows.get(&c) {
+            Some(AppValue::Staged(r)) if r.instance_id == s.instance_id => Some(r),
+            None => None,
+            _ => return Err("invalid QVSP staged slot".into()),
+        };
+        let current = formal.map(|r| &r.record);
+        let seq = current.map_or(0, |r| r.seq_no);
+        let pos = self.pos;
+        let now = pos.timestamp_ms;
+        let mut updates = Writes::new();
+        let fee = match action {
             PutAppRecord { value: v } | StageAppRecord { value: v } => {
-                let f = target.record_key(FORMAL_SLOT, &v.record_key)?;
-                let c = target.record_key(STAGED_SLOT, &v.record_key)?;
-                let seq = match rows.get(&f) {
-                    Some(AppValue::Record(r)) => r.record.seq_no,
-                    None => 0,
-                    _ => return Err("wrong QVSP formal row".into()),
-                };
                 if seq != v.expected_seq_no
-                    || rows.get(&c).is_some()
-                    || (matches!(s.mutation_mode, MutationMode::ImmutableOnce) && seq != 0)
+                    || staged.is_some()
+                    || (s.mutation_mode == MutationMode::ImmutableOnce && seq != 0)
+                    || current
+                        .is_some_and(|r| matches!(r.status, RecordLifecycleStatus::Revoked { .. }))
                 {
                     return Err("QVSP write conflict".into());
                 }
-                let staged = matches!(self.action, StageAppRecord { .. });
+                let stage = matches!(action, StageAppRecord { .. });
                 let delay = match s.mutation_mode {
-                    MutationMode::TimelockStaged { delay_ms } if staged => delay_ms,
-                    MutationMode::MonotonicSeq | MutationMode::ImmutableOnce if !staged => 0,
+                    MutationMode::TimelockStaged { delay_ms } if stage => delay_ms,
+                    MutationMode::MonotonicSeq
+                    | MutationMode::ImmutableOnce
+                    | MutationMode::RevocableClaim
+                        if !stage =>
+                    {
+                        0
+                    }
                     _ => return Err("QVSP mutation mode mismatch".into()),
                 };
-                let after = pos
-                    .timestamp_ms
-                    .checked_add(delay)
-                    .ok_or("QVSP delay overflow")?;
+                let after = add(now, delay)?;
                 if v.expires_at_unix_ms != 0 && v.expires_at_unix_ms <= after {
                     return Err("invalid QVSP expiration".into());
                 }
-                if staged && (pos.height > u64::MAX >> 16 || pos.ordinal > u16::MAX as u32) {
-                    return Err("QVSP candidate id overflow".into());
+                if stage && (pos.height > u64::MAX >> 16 || pos.ordinal > u16::MAX as u32) {
+                    return Err("candidate ID overflow".into());
+                }
+                if !self.authorized(s, GuardRole::Write, current, Some(v))? {
+                    return Err("QVSP write denied".into());
                 }
                 let row = AppStagedValueWire {
                     ns_owner: s.ns_owner.clone(),
                     collection_slug: s.collection_slug.clone(),
                     slot_kind: STAGED_SLOT,
-                    record_key: v.record_key.clone(),
+                    record_key: key.clone(),
                     instance_id: s.instance_id,
                     candidate: StagedRecordCandidate {
                         candidate_id: (pos.height << 16) | u64::from(pos.ordinal),
@@ -268,70 +528,155 @@ impl QvspRequest {
                         next_attrs: v.attrs.clone(),
                         next_body: v.body.clone(),
                         executable_after_unix_ms: after,
-                        proposer: s.vault_sponsor,
+                        proposer: self.sender,
                         staged_bond_gas: 0,
-                        staged_bond_payer: s.payer(),
+                        staged_bond_payer: (s.bond_mode == BondAccountingMode::RecordCreatorPayer)
+                            .then_some(self.sender),
                         base_policy_seq: s.policy_seq,
                     },
                 };
-                let (k, value) = if staged {
-                    (c, AppValue::Staged(row).priced()?)
+                let value = if stage {
+                    AppValue::Staged(row).priced()?
                 } else {
-                    (f, row.activate(pos.height, pos.ordinal, pos.timestamp_ms)?)
+                    row.activate(
+                        pos.height,
+                        pos.ordinal,
+                        now,
+                        s.mutation_mode == MutationMode::RevocableClaim,
+                    )?
                 };
-                let fee = value
-                    .payload_bytes()?
-                    .div_ceil(1024)
-                    .checked_add(2)
-                    .and_then(|x| x.checked_add(self.projection.read_deps.len() as u64))
-                    .ok_or("QVSP fee overflow")?;
-                writes.insert(k, Some(value));
-                Ok(fee)
+                let fee = add(
+                    add(2, value.payload_bytes()?.div_ceil(1024))?,
+                    self.deps.len() as u64,
+                )?;
+                updates.insert(if stage { c } else { f }, Some(value));
+                fee
             }
-            ActivateStagedAppRecord {
-                record_key,
-                candidate_id,
-            }
-            | VetoStagedAppRecord {
-                record_key,
-                candidate_id,
+            RevokeAppRecord {
+                expected_seq_no,
+                reason_code,
+                ..
             } => {
-                let c = target.record_key(STAGED_SLOT, record_key)?;
-                let Some(AppValue::Staged(row)) = rows.get(&c) else {
-                    return Err("QVSP candidate absent".into());
-                };
-                let v = &row.candidate;
-                if v.candidate_id != *candidate_id
-                    || v.base_policy_seq != s.policy_seq
-                    || row.instance_id != s.instance_id
+                let r = formal.ok_or("absent QVSP record")?;
+                if s.mutation_mode != MutationMode::RevocableClaim
+                    || seq != *expected_seq_no
+                    || !r.record.active_at(now)
+                    || !self.authorized(s, GuardRole::RevokeOrDelete, current, None)?
                 {
+                    return Err("QVSP revocation denied".into());
+                }
+                let tomb = r.tombstone(pos.height, pos.ordinal, now, *reason_code)?;
+                if tomb.bond() > r.record.locked_bond_gas {
+                    return Err("insufficient tombstone reserve".into());
+                }
+                updates.insert(f, Some(tomb));
+                0
+            }
+            DeleteOrSweepAppRecord {
+                expected_seq_no, ..
+            } => {
+                let r = current.ok_or("missing QVSP record")?;
+                if staged.is_some() || seq != *expected_seq_no {
+                    return Err("QVSP deletion conflict".into());
+                }
+                let earliest = match r.status {
+                    RecordLifecycleStatus::Revoked {
+                        revoked_at_unix_ms, ..
+                    } => Some(add(revoked_at_unix_ms, 30 * DAY_MS)?.max(r.expires_at_unix_ms)),
+                    RecordLifecycleStatus::Active if !r.active_at(now) => {
+                        Some(add(r.expires_at_unix_ms, 1)?)
+                    }
+                    _ => None,
+                };
+                let payer = r.bond_payer.unwrap_or(s.vault_sponsor);
+                let allowed = if let Some(t) = earliest {
+                    now >= t
+                        && (self.sender == payer
+                            || now - t >= 7 * DAY_MS
+                            || self.authorized(s, GuardRole::RevokeOrDelete, current, None)?)
+                } else {
+                    s.mutation_mode != MutationMode::RevocableClaim
+                        && self.authorized(s, GuardRole::RevokeOrDelete, current, None)?
+                };
+                if !allowed {
+                    return Err("QVSP deletion denied".into());
+                }
+                updates.insert(f, None);
+                0
+            }
+
+            ActivateStagedAppRecord { candidate_id, .. }
+            | SweepStagedAppRecord { candidate_id, .. }
+            | VetoStagedAppRecord { candidate_id, .. } => {
+                let row = staged.ok_or("QVSP candidate absent")?;
+                let v = &row.candidate;
+                if *candidate_id != v.candidate_id || v.base_policy_seq != s.policy_seq {
                     return Err("stale QVSP candidate".into());
                 }
-                let expired =
-                    v.next_expires_at_unix_ms != 0 && pos.timestamp_ms > v.next_expires_at_unix_ms;
-                writes.insert(c, None);
-                if matches!(self.action, VetoStagedAppRecord { .. }) {
-                    if pos.timestamp_ms >= v.executable_after_unix_ms && !expired {
-                        return Err("QVSP veto window closed".into());
+                let expired = v.next_expires_at_unix_ms != 0 && now > v.next_expires_at_unix_ms;
+                updates.insert(c, None);
+                if matches!(
+                    action,
+                    VetoStagedAppRecord { .. } | SweepStagedAppRecord { .. }
+                ) {
+                    let cleanup = expired || seq != v.base_seq_no;
+                    if self.q1 && cleanup != matches!(action, SweepStagedAppRecord { .. }) {
+                        return Err("QVSP sweep and veto have distinct windows".into());
                     }
-                    return Ok(0);
+                    let proposed = RecordInput {
+                        record_key: key.clone(),
+                        expected_seq_no: seq,
+                        schema_id: v.next_schema_id,
+                        expires_at_unix_ms: v.next_expires_at_unix_ms,
+                        attrs: v.next_attrs.clone(),
+                        body: v.next_body.clone(),
+                    };
+                    let authorized =
+                        || self.authorized(s, GuardRole::Veto, current, Some(&proposed));
+                    if cleanup {
+                        let public = expired && now - v.next_expires_at_unix_ms > 7 * DAY_MS;
+                        if !public
+                            && self.sender != v.staged_bond_payer.unwrap_or(s.vault_sponsor)
+                            && !authorized()?
+                        {
+                            return Err("QVSP candidate cleanup grace period".into());
+                        }
+                    } else if now >= v.executable_after_unix_ms || !authorized()? {
+                        return Err("QVSP veto denied".into());
+                    }
+                    0
+                } else {
+                    if expired || now < v.executable_after_unix_ms || seq != v.base_seq_no {
+                        return Err("QVSP activation denied".into());
+                    }
+                    updates.insert(f, Some(row.activate(pos.height, pos.ordinal, now, false)?));
+                    1
                 }
-                if pos.timestamp_ms < v.executable_after_unix_ms || expired {
-                    return Err("QVSP candidate outside activation window".into());
-                }
-                let f = target.record_key(FORMAL_SLOT, record_key)?;
-                match rows.get(&f) {
-                    Some(AppValue::Record(r)) if r.record.seq_no == v.base_seq_no => {}
-                    None if v.base_seq_no == 0 => {}
-                    _ => return Err("stale QVSP candidate base".into()),
-                }
-                writes.insert(
-                    f,
-                    Some(row.activate(pos.height, pos.ordinal, pos.timestamp_ms)?),
-                );
-                Ok(1)
             }
-            _ => Err("expected QVSP record action".into()),
+            _ => unreachable!(),
+        };
+        let mut old = 0;
+        let mut new = 0;
+        for (k, replacement) in updates {
+            if let Some(r) = self.rows.get(&k) {
+                old = add(old, r.bond())?;
+                s.active_record_count = adjust(s.active_record_count, 1, 0)?;
+            }
+            if let Some(r) = &replacement {
+                s.check_size(r)?;
+                new = add(new, r.bond())?;
+                s.active_record_count = add(s.active_record_count, 1)?;
+            }
+            if writes.insert(k, replacement).is_some() {
+                return Err("duplicate QVSP manifest write".into());
+            }
         }
+        if s.bond_mode == BondAccountingMode::CollectionVault {
+            s.vault_bond_gas = add(s.vault_bond_gas, old)?
+                .checked_sub(new)
+                .ok_or("insufficient QVSP vault")?;
+            s.allocated_record_bond_gas = adjust(s.allocated_record_bond_gas, old, new)?;
+        }
+        Ok(fee)
     }
 }

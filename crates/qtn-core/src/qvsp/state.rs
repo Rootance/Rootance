@@ -1,7 +1,10 @@
-//! Canonical APPC and APPR rows. Q0 admits a single owner signature policy.
+//! Canonical APPC and APPR rows. Q0 and Q1 share the same key space.
 //! Fields reserved for later profiles must be absent (checked by re-encoding).
 use super::*;
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
 fn zero32(x: &u32) -> bool {
     *x == 0
 }
@@ -11,23 +14,6 @@ pub struct VerifyGuard {
     #[cbor(key = 1)]
     pub nodes: Vec<GuardNode>,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub enum GuardNode {
-    AccountSigned {
-        #[cbor(key = 4)]
-        subject: SubjectRef,
-        #[cbor(key = 5)]
-        require_pq: bool,
-    },
-}
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub enum SubjectRef {
-    PinnedAccount {
-        #[cbor(key = 1)]
-        account: AccountId,
-    },
-}
-
 impl VerifyGuard {
     pub fn owner(account: AccountId) -> Self {
         Self {
@@ -49,6 +35,7 @@ pub enum BondAccountingMode {
 pub enum MutationMode {
     ImmutableOnce,
     MonotonicSeq,
+    RevocableClaim,
     TimelockStaged {
         #[cbor(key = 1)]
         delay_ms: u64,
@@ -76,6 +63,12 @@ pub struct AppCollectionSpec {
     pub max_record_bytes: u16,
     #[cbor(key = 9)]
     pub write_guard: VerifyGuard,
+    #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoke_or_delete_guard: Option<VerifyGuard>,
+    #[cbor(key = 11)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub veto_guard: Option<VerifyGuard>,
     #[cbor(key = 13)]
     #[serde(default, skip_serializing_if = "zero")]
     pub spec_locked_bond_gas: u64,
@@ -114,6 +107,12 @@ pub enum ScalarAttr {
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum RecordLifecycleStatus {
     Active,
+    Revoked {
+        #[cbor(key = 1)]
+        revoked_at_unix_ms: u64,
+        #[cbor(key = 2)]
+        reason_code: u8,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -172,6 +171,10 @@ pub struct AppStateRecord {
     #[cbor(key = 11)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bond_payer: Option<AccountId>,
+    // Makes the worst-case tombstone reserve independently checkable on APPR decode.
+    #[cbor(key = 12)]
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub revocable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -297,12 +300,21 @@ impl AppValue {
     pub fn required_bond(&self) -> Result<u64, String> {
         let permanent = match self {
             Self::Collection(_) => false,
-            Self::Record(v) => v.record.expires_at_unix_ms == 0,
+            Self::Record(v) => {
+                v.record.expires_at_unix_ms == 0
+                    && matches!(v.record.status, RecordLifecycleStatus::Active)
+            }
             Self::Staged(v) => v.candidate.next_expires_at_unix_ms == 0,
         };
         let bond = storage_gas_bond(self.payload_bytes()?, permanent)?;
+        if let Self::Record(r) = self {
+            if r.record.revocable && matches!(r.record.status, RecordLifecycleStatus::Active) {
+                let worst = r.tombstone(u64::MAX, u32::MAX, u64::MAX, u8::MAX)?;
+                return Ok(bond.max(worst.bond()));
+            }
+        }
         if let Self::Staged(s) = self {
-            let future = s.activate(u64::MAX, u32::MAX, u64::MAX)?;
+            let future = s.activate(u64::MAX, u32::MAX, u64::MAX, false)?;
             return Ok(bond.max(future.bond()));
         }
         Ok(bond)
@@ -327,13 +339,13 @@ impl AppValue {
                 let s = &v.spec;
                 if s.version != 1
                     || s.instance_id == 0
-                    || s.policy_seq != 1
-                    || s.ns_owner
-                        != (NamespaceOwner::Account {
-                            owner_account: s.vault_sponsor,
-                        })
-                    || s.write_guard != VerifyGuard::owner(s.vault_sponsor)
-                    || usize::from(s.max_record_bytes) != MAX_APP_RECORD_WIRE_BYTES
+                    || s.policy_seq == 0
+                    || s.vault_sponsor.is_system_reserved()
+                    || !(1..=MAX_APP_RECORD_WIRE_BYTES).contains(&usize::from(s.max_record_bytes))
+                    || (s.veto_guard.is_some()
+                        && !matches!(s.mutation_mode, MutationMode::TimelockStaged { .. }))
+                    || (s.mutation_mode == MutationMode::RevocableClaim
+                        && s.revoke_or_delete_guard.is_none())
                     || matches!(
                         s.mutation_mode,
                         MutationMode::TimelockStaged { delay_ms: 0 }
@@ -341,7 +353,19 @@ impl AppValue {
                     || (s.bond_mode == BondAccountingMode::RecordCreatorPayer
                         && (s.vault_bond_gas != 0 || s.allocated_record_bond_gas != 0))
                 {
-                    return Err("invalid Q0 collection".into());
+                    return Err("invalid QVSP collection".into());
+                }
+                let owner = s.ns_owner.account()?;
+                if s.bond_mode == BondAccountingMode::RecordCreatorPayer && s.vault_sponsor != owner
+                {
+                    return Err("invalid independent sponsor".into());
+                }
+                s.write_guard.validate(GuardRole::Write)?;
+                if let Some(g) = &s.revoke_or_delete_guard {
+                    g.validate(GuardRole::RevokeOrDelete)?;
+                }
+                if let Some(g) = &s.veto_guard {
+                    g.validate(GuardRole::Veto)?;
                 }
                 s.total_bond()?;
             }
@@ -353,13 +377,25 @@ impl AppValue {
                 {
                     return Err("invalid QVSP formal record".into());
                 }
+                if let RecordLifecycleStatus::Revoked {
+                    revoked_at_unix_ms, ..
+                } = v.record.status
+                {
+                    if !v.record.revocable
+                        || !v.record.body.is_empty()
+                        || revoked_at_unix_ms != v.record.updated_at_unix_ms
+                        || v.record.seq_no < 2
+                    {
+                        return Err("invalid QVSP tombstone".into());
+                    }
+                }
                 validate_attrs(&v.record.attrs)?;
             }
             Self::Staged(v) => {
                 if v.slot_kind != STAGED_SLOT
                     || v.instance_id == 0
                     || v.candidate.candidate_id >> 16 == 0
-                    || v.candidate.base_policy_seq != 1
+                    || v.candidate.base_policy_seq == 0
                     || v.candidate.proposer.is_system_reserved()
                 {
                     return Err("invalid QVSP candidate".into());
@@ -408,13 +444,48 @@ impl AppCollectionSpec {
             .ok_or_else(|| "QVSP pool overflow".into())
     }
 
-    pub(super) fn payer(&self) -> Option<AccountId> {
-        (self.bond_mode == BondAccountingMode::RecordCreatorPayer).then_some(self.vault_sponsor)
+    pub fn is_legacy(&self) -> bool {
+        self.policy_seq == 1
+            && self.mutation_mode != MutationMode::RevocableClaim
+            && self.ns_owner.account() == Ok(self.vault_sponsor)
+            && self.write_guard == VerifyGuard::owner(self.vault_sponsor)
+            && self.revoke_or_delete_guard.is_none()
+            && self.veto_guard.is_none()
+            && self.max_record_bytes as usize == MAX_APP_RECORD_WIRE_BYTES
+    }
+
+    pub(crate) fn check_size(&self, value: &AppValue) -> Result<(), String> {
+        let max = usize::from(self.max_record_bytes);
+        if value.encode()?.len() > max {
+            return Err("QVSP collection record limit".into());
+        }
+        let future = match value {
+            AppValue::Record(v)
+                if v.record.revocable
+                    && matches!(v.record.status, RecordLifecycleStatus::Active) =>
+            {
+                Some(v.tombstone(u64::MAX, u32::MAX, u64::MAX, u8::MAX)?)
+            }
+            AppValue::Staged(v) => Some(v.activate(u64::MAX, u32::MAX, u64::MAX, false)?),
+            _ => None,
+        };
+        if let Some(v) = future {
+            if v.wire()?.len() > max {
+                return Err("QVSP future row exceeds limit".into());
+            }
+        }
+        Ok(())
     }
 }
 
 impl AppStagedValueWire {
-    pub(super) fn activate(&self, height: u64, idx: u32, now: u64) -> Result<AppValue, String> {
+    pub(super) fn activate(
+        &self,
+        height: u64,
+        idx: u32,
+        now: u64,
+        revocable: bool,
+    ) -> Result<AppValue, String> {
         let c = &self.candidate;
         AppValue::Record(AppRecordValueWire {
             ns_owner: self.ns_owner.clone(),
@@ -437,6 +508,7 @@ impl AppStagedValueWire {
                 body: c.next_body.clone(),
                 locked_bond_gas: 0,
                 bond_payer: c.staged_bond_payer,
+                revocable,
             },
         })
         .priced()
@@ -468,6 +540,9 @@ pub(crate) fn restore_rows(
         let value = AppValue::decode(raw)?;
         if let AppValue::Collection(v) = &value {
             let s = &v.spec;
+            if !e.q1_active(height) && !s.is_legacy() {
+                return Err("Q1 collection before activation".into());
+            }
             if s.instance_id >= e.next_collection_instance_id || !instances.insert(s.instance_id) {
                 return Err("QVSP duplicate or unallocated instance".into());
             }
@@ -487,7 +562,9 @@ pub(crate) fn restore_rows(
                 let r = &v.record;
                 if !(e.activation_height..=height).contains(&r.updated_at_height)
                     || r.updated_at_unix_ms > timestamp_ms
-                    || (r.expires_at_unix_ms != 0 && r.expires_at_unix_ms < r.updated_at_unix_ms)
+                    || (matches!(r.status, RecordLifecycleStatus::Active)
+                        && r.expires_at_unix_ms != 0
+                        && r.expires_at_unix_ms < r.updated_at_unix_ms)
                 {
                     return Err("invalid QVSP record time".into());
                 }
@@ -515,10 +592,7 @@ pub(crate) fn restore_rows(
                     || (c.next_expires_at_unix_ms != 0
                         && c.next_expires_at_unix_ms <= c.executable_after_unix_ms)
                     || c.base_seq_no != base
-                    || v.ns_owner
-                        != (NamespaceOwner::Account {
-                            owner_account: c.proposer,
-                        })
+                    || (!e.q1_active(height) && v.ns_owner.account()? != c.proposer)
                 {
                     return Err("invalid QVSP candidate base".into());
                 }
@@ -545,12 +619,18 @@ pub(crate) fn restore_rows(
             }
         }
         if id != s.instance_id
-            || payer != s.payer()
+            || payer.is_some() != (s.bond_mode == BondAccountingMode::RecordCreatorPayer)
+            || payer.is_some_and(|a| {
+                a.is_system_reserved() || (!e.q1_active(height) && a != s.vault_sponsor)
+            })
+            || matches!(value, AppValue::Staged(r) if r.candidate.base_policy_seq!=s.policy_seq || payer.is_some_and(|id|id!=r.candidate.proposer))
+            || matches!(value, AppValue::Record(r) if r.record.revocable!=(s.mutation_mode==MutationMode::RevocableClaim))
             || (matches!(s.mutation_mode, MutationMode::ImmutableOnce)
                 && matches!(value, AppValue::Record(row) if row.record.seq_no != 1))
         {
             return Err("QVSP record collection mismatch".into());
         }
+        s.check_size(value)?;
         let (count, allocated) = counts.entry(key).or_default();
         *count = count.checked_add(1).ok_or("QVSP record count overflow")?;
         let sum = match payer {
@@ -583,4 +663,44 @@ pub(crate) fn restore_rows(
         return Err("QVSP missing payer or locked supply mismatch".into());
     }
     Ok(values)
+}
+
+impl NamespaceOwner {
+    pub fn account(&self) -> Result<AccountId, String> {
+        match self {
+            Self::Account { owner_account } if !owner_account.is_system_reserved() => {
+                Ok(*owner_account)
+            }
+            _ => Err("QVSP requires a user namespace".into()),
+        }
+    }
+}
+
+impl AppStateRecord {
+    pub fn active_at(&self, now: u64) -> bool {
+        matches!(self.status, RecordLifecycleStatus::Active)
+            && (self.expires_at_unix_ms == 0 || now <= self.expires_at_unix_ms)
+    }
+}
+impl AppRecordValueWire {
+    pub(super) fn tombstone(
+        &self,
+        height: u64,
+        idx: u32,
+        now: u64,
+        reason_code: u8,
+    ) -> Result<AppValue, String> {
+        let mut row = self.clone();
+        let r = &mut row.record;
+        r.seq_no = r.seq_no.checked_add(1).ok_or("QVSP sequence exhausted")?;
+        r.status = RecordLifecycleStatus::Revoked {
+            revoked_at_unix_ms: now,
+            reason_code,
+        };
+        r.body.clear();
+        r.updated_at_height = height;
+        r.updated_at_tx_idx = idx;
+        r.updated_at_unix_ms = now;
+        AppValue::Record(row).priced()
+    }
 }

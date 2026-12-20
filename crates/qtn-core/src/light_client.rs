@@ -100,7 +100,7 @@ fn cbor_field<T: serde::de::DeserializeOwned>(v: &Value, name: &str) -> Result<T
         .map_err(|e| format!("ACCOUNT_PROOF_MALFORMED: '{}' CBOR decode failed: {}", name, e))
 }
 
-fn verify_v8_block_and_finality(
+pub(crate) fn verify_v8_block_and_finality(
     bundle: &Value,
     pinned_consensus_pk_digest: Option<&Hash256>,
 ) -> Result<(String, u64, u64, Hash256, Hash256, Hash256, bool), String> {

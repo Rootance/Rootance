@@ -5,6 +5,7 @@ members = [
     "crates/qtn-core",
     "crates/qtn-mpc",
     "crates/qtn-cli",
+    "sdks/rust",
     "crates/qtn-node",
 ]
 

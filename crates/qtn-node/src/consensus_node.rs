@@ -110,6 +110,8 @@ pub const MAX_RECEIVED_RAW_BLOCKS: usize = 1_024;
 /// Upper bound on pending transactions buffered in the local validator mempool (`RFC-004` §8).
 pub const MAX_MEMPOOL_TXS: usize = 16_384;
 
+mod scheduling;
+
 /// Maximum user transactions considered in a single Simplex block proposal (`RFC-004` §5.2).
 pub const MAX_PROPOSAL_USER_TXS: usize = 1_024;
 /// One serialized 40,576-byte KEM, encrypted seed, scope and CBOR framing.
@@ -1882,6 +1884,7 @@ pub(crate) struct PrebuiltNextProposal {
 
 fn transient_proposal_error(err: &str) -> bool {
     [
+        "QVSP_BACKGROUND_LIMIT",
         "BLOCK_GAS_LIMIT_EXCEEDED",
         "GAS_WINDOW_MINT_CAP_EXCEEDED",
         "BLOCK_RATE_LIMITED",
@@ -3796,32 +3799,23 @@ impl QtnConsensusState {
             - PROPOSAL_WIRE_RESERVE_BYTES
             - BEACON_SEED_WIRE_RESERVE_BYTES)
             .saturating_sub(pool_bytes);
-        let mut candidate_batch: Vec<SignedPasskeyTx> = self
-            .mempool
-            .iter()
-            .take(MAX_PROPOSAL_USER_TXS)
-            .filter(|t| {
-                let Some(size) = cbor2::serialized_size(*t)
-                    .ok()
-                    .and_then(|n| usize::try_from(n).ok())
-                else {
-                    return false;
-                };
-                if size > budget {
-                    return false;
-                }
-                budget -= size;
-                true
-            })
-            .cloned()
-            .collect();
-        // Sort same-sender pipelined transactions by ascending `nonce` while preserving relative
-        // arrival order across distinct senders so multi-tx sender bursts execute contiguously!
-        let mut first_pos: BTreeMap<AccountId, usize> = BTreeMap::new();
-        for (idx, tx) in candidate_batch.iter().enumerate() {
-            first_pos.entry(tx.sender).or_insert(idx);
+        // Reserve complete nonce prefixes before truncating the ordinary queue.
+        let mut next = BTreeMap::new();
+        for tx in &self.mempool {
+            if tx.payload.is_emergency() {
+                next.insert(tx.sender, 0);
+            }
         }
-        candidate_batch.sort_by_key(|tx| (first_pos[&tx.sender], tx.nonce));
+        if !next.is_empty() {
+            self.with_parent_chain(parent_digest, |chain| {
+                for (id, nonce) in &mut next {
+                    *nonce = chain.accounts.get(id).map_or(0, |a| a.tx_nonce.saturating_add(1));
+                }
+                Ok(())
+            }).ok()?;
+        }
+        let q1 = self.canonical_chain.qvsp_economics().is_some_and(|q| q.q1_active(next_height));
+        let candidate_batch = scheduling::select(&self.mempool, &mut budget, next, q1);
 
         let mut commands: Vec<_> = self.threshold_pool.values().cloned().collect();
         commands.sort_by_key(|cmd| std::cmp::Reverse(cmd.priority()));

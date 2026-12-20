@@ -10050,7 +10050,8 @@ impl QuantumTrustChain {
         if let Some(q) = g.qvsp {
             q.validate(g.height, g.total_gas_supply)?;
         }
-        if g.qvsp.map(|q| q.activation_height) != self.qvsp.map(|q| q.activation_height) {
+        if g.qvsp.map(|q| (q.activation_height, q.q1_activation_height))
+            != self.qvsp.map(|q| (q.activation_height, q.q1_activation_height)) {
             return Err("QVSP schedule mismatch".into());
         }
         delta.validate_app_keys()?;
@@ -11183,6 +11184,8 @@ impl QuantumTrustChain {
             .then(|| self.preverify_stage1_inputs_parallel(&inputs));
         let mut mutated_cred_accounts: BTreeSet<AccountId> = BTreeSet::new();
         let mut accepted_ordinal: usize = 0;
+        let mut background_count = 0usize;
+        let q1_active = self.qvsp.is_some_and(|q| q.q1_active(new_height));
         let mut stage1_new_vetkd_count: u64 = 0;
         let (mut filter_active_user_syscalls, mut filter_active_vetkd_callers) =
             if filter_ctx.is_some() {
@@ -11314,6 +11317,7 @@ impl QuantumTrustChain {
             let tx_sender = tx.sender;
             let tx_nonce = tx.nonce;
             let tx_index = accepted_ordinal;
+            let background = q1_active && tx.payload.is_background_maintenance();
 
             let step_res: Result<(DirtyStateTracker, AccountId, u64), String> = (|| {
                 let mut tx_dirty = DirtyStateTracker::default();
@@ -11355,7 +11359,10 @@ impl QuantumTrustChain {
                         }
                     }
                 }
-                Self::verify_passkey_auth_stage1(
+                if background && background_count >= crate::qvsp::MAX_BACKGROUND_TXS {
+                    return Err("QVSP_BACKGROUND_LIMIT".into());
+                }
+                let sender_alg = Self::verify_passkey_auth_stage1(
                     &self.chain_id,
                     &staged_accounts,
                     &mutated_cred_accounts,
@@ -11429,7 +11436,20 @@ impl QuantumTrustChain {
                         ordinal: u32::try_from(tx_index).map_err(|_| "QVSP ordinal overflow")?,
                         timestamp_ms: timestamp_unix_ms,
                     };
-                    let plan = request.plan(tx.sender, &staged_apps, staged_qvsp, position)?;
+                    let owns_identity = |uri: &str, id: AccountId| {
+                        staged_identities.get(uri).is_some_and(|reg| {
+                            reg.owner == id && staged_smt.records.get(&*reg.record_key).is_some_and(|r| {
+                                r.status == CertLifecycleStatus::Active && if r.expires_at_unix_secs != 0 {
+                                    timestamp_unix_ms / 1000 <= r.expires_at_unix_secs
+                                } else {
+                                    new_height <= r.expires_at_height
+                                }
+                            })
+                        })
+                    };
+                    let plan = request.plan(
+                        tx.sender, sender_alg, &staged_apps, staged_qvsp, position, &owns_identity,
+                    )?;
                     let gas = plan.gas;
                     qvsp_plan = Some(plan);
                     gas
@@ -13537,7 +13557,8 @@ impl QuantumTrustChain {
             match tx.payload {
                 SystemPrimitivePayload::Qvsp { .. } => {
                     qvsp_plan.ok_or("missing QVSP plan")?.settle(
-                        staged_accounts.get_mut(&tx.sender).ok_or("missing QVSP payer")?,
+                        &mut staged_accounts,
+                        &mut tx_dirty.accounts,
                         &mut staged_apps,
                         &mut staged_qvsp,
                     )?;
@@ -14752,6 +14773,7 @@ impl QuantumTrustChain {
                             }
                         }
                     }
+                    background_count += usize::from(background);
                     accepted_ordinal += 1;
                     if let Some(accepted_user_tx) = tx_for_record {
                         applied_txs.push(accepted_user_tx);
@@ -17581,7 +17603,7 @@ pub const MAX_MEMPOOL_NONCE_AHEAD: u64 = 64;
 pub struct ChainAuthSnapshot {
     pub chain_id: String,
     pub height: u64,
-    qvsp_activation: Option<u64>,
+    qvsp: Option<crate::qvsp::QvspEconomics>,
     accounts: rpds::RedBlackTreeMapSync<AccountId, Arc<PasskeyAccountState>>,
     dacme_attestor_pks: Arc<BTreeMap<NodeId, [u8; PK_BYTES]>>,
 }
@@ -17595,7 +17617,7 @@ impl ChainAuthSnapshot {
         Self {
             chain_id: chain.chain_id.clone(),
             height: chain.height,
-            qvsp_activation: chain.qvsp.map(|q| q.activation_height),
+            qvsp: chain.qvsp,
             accounts,
             dacme_attestor_pks: Arc::new(chain.dacme_attestor_pks.clone()),
         }
@@ -17616,7 +17638,7 @@ impl ChainAuthSnapshot {
         Self {
             chain_id: self.chain_id.clone(),
             height: delta.global_economics.height,
-            qvsp_activation: delta.global_economics.qvsp.map(|q| q.activation_height),
+            qvsp: delta.global_economics.qvsp,
             accounts: next,
             dacme_attestor_pks: Arc::clone(&self.dacme_attestor_pks),
         }
@@ -17652,9 +17674,14 @@ impl ChainAuthSnapshot {
             tx,
             &digest,
         )?;
-        if matches!(tx.payload, SystemPrimitivePayload::Qvsp { .. })
-            && !self.qvsp_activation.is_some_and(|h| self.height.saturating_add(1) >= h) {
-            return Err("QVSP inactive".into());
+        if let SystemPrimitivePayload::Qvsp { request } = &tx.payload {
+            let height = self.height.saturating_add(1);
+            let q = self.qvsp.filter(|q| height >= q.activation_height).ok_or("QVSP inactive")?;
+            if !q.q1_active(height)
+                && (request.action.requires_q1() || request.target.ns_owner.account()? != tx.sender)
+            {
+                return Err("QVSP Q1 inactive".into());
+            }
         }
         crate::qvsp::verify_authorization(tx, &digest, false, |id| self.get_account(id))?;
         match &tx.payload {

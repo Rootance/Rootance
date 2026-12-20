@@ -1,5 +1,4 @@
-//! Wave Q0 of RFC-003. Only an explicitly scheduled ledger accepts the
-//! owner-only profile. Broader policies, modules and public APIs belong to Q1+.
+//! RFC-003 application state. Each profile requires an explicit genesis schedule.
 use crate::{
     chain_kernel::{
         AccountId, AccountState, CosePasskeyAlg, SignedPasskeyTx, SystemPrimitivePayload,
@@ -14,7 +13,14 @@ use cbor2::Cbor;
 use serde_bytes::{ByteArray, ByteBuf};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod blueprint;
+pub use blueprint::*;
 mod execution;
+mod guard;
+mod proof;
+pub use guard::*;
+pub use proof::*;
+
 mod state;
 mod transaction;
 pub(crate) use execution::Position;
@@ -42,6 +48,9 @@ pub struct QvspEconomics {
     pub next_collection_instance_id: u64,
     #[cbor(key = 3)]
     pub locked_storage_gas_supply: u64,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub q1_activation_height: Option<u64>,
 }
 
 impl QvspEconomics {
@@ -50,14 +59,23 @@ impl QvspEconomics {
             activation_height,
             next_collection_instance_id: 1,
             locked_storage_gas_supply: 0,
+            q1_activation_height: None,
         }
+    }
+
+    pub fn q1_active(self, height: u64) -> bool {
+        self.q1_activation_height.is_some_and(|h| height >= h)
     }
 
     pub fn validate(self, height: u64, total: u64) -> Result<(), String> {
         if self.activation_height == 0
             || self.next_collection_instance_id == 0
             || self.locked_storage_gas_supply > total
-            || (height < self.activation_height && self != Self::at_height(self.activation_height))
+            || self
+                .q1_activation_height
+                .is_some_and(|h| h < self.activation_height)
+            || (height < self.activation_height
+                && (self.next_collection_instance_id != 1 || self.locked_storage_gas_supply != 0))
         {
             return Err("invalid QVSP economics".into());
         }
@@ -66,15 +84,37 @@ impl QvspEconomics {
 }
 
 impl crate::chain_kernel::ChainLedgerSnapshot {
+    // Standalone genesis can already contain the Root and ICA registry rows.
+    // Their registry height does not indicate a finalized ledger block.
+    fn is_unsealed_genesis(&self) -> bool {
+        self.height == self.smt_snapshot.block_height
+            // Simplex initializes its height-zero clock to genesis_unix_ms.
+            && (self.last_block_timestamp_ms == 0
+                || (self.height == 0 && self.last_block_timestamp_ms == self.genesis_unix_ms))
+            && *self.last_block_header_hash == [0; 32]
+            && self.block_summaries.is_empty()
+            && self.header_log_tree_size == 0
+            && self.app_rows.is_empty()
+            && self.accounts.iter().all(|a| a.locked_storage_gas == 0)
+    }
+
+    /// Enable the Q1 policy and lifecycle rules at or after Q0, once at genesis.
+    pub fn schedule_qvsp_q1(&mut self, height: u64) -> Result<(), String> {
+        if !self.is_unsealed_genesis() || height <= self.height {
+            return Err("Q1 requires an unsealed genesis and future height".into());
+        }
+        let q = self.qvsp.as_mut().ok_or("schedule QVSP before Q1")?;
+        if q.q1_activation_height.is_some() || height < q.activation_height {
+            return Err("invalid QVSP Q1 genesis schedule".into());
+        }
+        q.q1_activation_height = Some(height);
+        Ok(())
+    }
+
     /// Configure an isolated test chain before its genesis commitment is computed.
     /// A running network cannot opt in by changing a transaction or a local flag.
     pub fn schedule_qvsp(&mut self, activation_height: u64) -> Result<(), String> {
-        if self.height != 0
-            || activation_height == 0
-            || self.qvsp.is_some()
-            || !self.app_rows.is_empty()
-            || self.accounts.iter().any(|a| a.locked_storage_gas != 0)
-        {
+        if !self.is_unsealed_genesis() || activation_height <= self.height || self.qvsp.is_some() {
             return Err("QVSP requires a clean, unscheduled genesis".into());
         }
         self.qvsp = Some(QvspEconomics::at_height(activation_height));

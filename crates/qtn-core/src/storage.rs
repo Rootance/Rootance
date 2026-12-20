@@ -28,8 +28,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
-/// Q0 adds app rows and storage bonds. Reject incompatible outer snapshots and WAL headers.
-pub const STORAGE_SCHEMA_VERSION: u32 = 30;
+/// Q1 persists policy graphs, activation and revocation tombstones.
+pub const STORAGE_SCHEMA_VERSION: u32 = 31;
 
 /// `<data_dir>/devnet_keys.cbor` (encoded via `stable_codec::DevnetKeystoreRepr`).
 #[derive(Clone, Debug, PartialEq, Eq)]

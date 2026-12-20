@@ -1,4 +1,4 @@
-//! Signed Q0 actions, read/write boundary and detachable co-signatures.
+//! Signed QVSP actions, read/write boundary and detachable co-signatures.
 use super::*;
 use crate::ring::{PK_BYTES, SIG_BYTES};
 use fips204::{
@@ -91,6 +91,36 @@ pub enum QvspAction {
         withdraw: bool,
     },
     DeleteAppCollection,
+    ApplyAppBlueprint {
+        #[cbor(key = 9)]
+        blueprint: AppBlueprint,
+    },
+    ReplaceSponsor {
+        #[cbor(key = 10)]
+        current_sponsor: AccountId,
+        #[cbor(key = 11)]
+        new_sponsor: AccountId,
+        #[cbor(key = 12)]
+        expected_total: u64,
+    },
+    RevokeAppRecord {
+        #[cbor(key = 7)]
+        record_key: ByteBuf,
+        #[cbor(key = 13)]
+        expected_seq_no: u64,
+        #[cbor(key = 14)]
+        reason_code: u8,
+    },
+    DeleteOrSweepAppRecord {
+        #[cbor(key = 7)]
+        record_key: ByteBuf,
+        #[cbor(key = 13)]
+        expected_seq_no: u64,
+    },
+    UpdateAppPolicy {
+        #[cbor(key = 15)]
+        policy: CollectionPolicy,
+    },
     PutAppRecord {
         #[cbor(key = 6)]
         value: RecordInput,
@@ -98,6 +128,12 @@ pub enum QvspAction {
     StageAppRecord {
         #[cbor(key = 6)]
         value: RecordInput,
+    },
+    SweepStagedAppRecord {
+        #[cbor(key = 7)]
+        record_key: ByteBuf,
+        #[cbor(key = 8)]
+        candidate_id: u64,
     },
     VetoStagedAppRecord {
         #[cbor(key = 7)]
@@ -140,17 +176,19 @@ impl QvspRequest {
     pub fn access_set(&self, sender: AccountId) -> Result<AccessSet, String> {
         use QvspAction::*;
         let p = &self.projection;
-        let create = matches!(self.action, CreateAppCollection { .. });
-        if self.target.ns_owner
-            != (NamespaceOwner::Account {
-                owner_account: sender,
-            })
+        let create = matches!(
+            self.action,
+            CreateAppCollection { .. } | ApplyAppBlueprint { .. }
+        );
+        let owner = self.target.ns_owner.account()?;
+        if sender.is_system_reserved()
+            || (create && owner != sender)
             || (create
                 && (self.target.expected_instance_id != 0 || self.target.expected_policy_seq != 0))
             || (!create
                 && (self.target.expected_instance_id == 0 || self.target.expected_policy_seq == 0))
         {
-            return Err("invalid Q0 owner or version".into());
+            return Err("invalid QVSP owner or version".into());
         }
         if p.read_deps.len() > 4
             || p.read_deps.len() != self.read_collections.len()
@@ -190,6 +228,26 @@ impl QvspRequest {
             reads.insert(acct_state_key(&c.account));
         }
         match &self.action {
+            ApplyAppBlueprint { blueprint } => {
+                blueprint.check_access(&self.target, &mut reads, &mut writes)?;
+            }
+            ReplaceSponsor {
+                current_sponsor,
+                new_sponsor,
+                ..
+            } => {
+                if current_sponsor == new_sponsor
+                    || current_sponsor.is_system_reserved()
+                    || new_sponsor.is_system_reserved()
+                {
+                    return Err("invalid QVSP sponsors".into());
+                }
+                writes.extend([acct_state_key(current_sponsor), acct_state_key(new_sponsor)]);
+            }
+            RevokeAppRecord { record_key, .. } | DeleteOrSweepAppRecord { record_key, .. } => {
+                writes.insert(self.target.record_key(FORMAL_SLOT, record_key)?);
+                reads.insert(self.target.record_key(STAGED_SLOT, record_key)?);
+            }
             PutAppRecord { value } | StageAppRecord { value } => {
                 if value.body.len() > MAX_APP_RECORD_WIRE_BYTES {
                     return Err("QVSP body too large".into());
@@ -204,8 +262,11 @@ impl QvspRequest {
                     s
                 });
             }
-            ActivateStagedAppRecord { record_key, .. } | VetoStagedAppRecord { record_key, .. } => {
+            ActivateStagedAppRecord { record_key, .. }
+            | VetoStagedAppRecord { record_key, .. }
+            | SweepStagedAppRecord { record_key, .. } => {
                 writes.insert(self.target.record_key(STAGED_SLOT, record_key)?);
+                reads.insert(self.target.record_key(FORMAL_SLOT, record_key)?);
                 if matches!(self.action, ActivateStagedAppRecord { .. }) {
                     writes.insert(self.target.record_key(FORMAL_SLOT, record_key)?);
                 }
@@ -332,4 +393,49 @@ pub(crate) fn verify_authorization<'a>(
         }
     }
     Ok(())
+}
+
+impl QvspAction {
+    pub fn requires_q1(&self) -> bool {
+        matches!(
+            self,
+            Self::ApplyAppBlueprint { .. }
+                | Self::UpdateAppPolicy { .. }
+                | Self::ReplaceSponsor { .. }
+                | Self::RevokeAppRecord { .. }
+                | Self::DeleteOrSweepAppRecord { .. }
+                | Self::SweepStagedAppRecord { .. }
+                | Self::CreateAppCollection {
+                    mutation_mode: MutationMode::RevocableClaim,
+                    ..
+                }
+        )
+    }
+}
+
+pub const MAX_BACKGROUND_TXS: usize = 32;
+pub const EMERGENCY_RESERVE: usize = 32;
+
+impl SystemPrimitivePayload {
+    pub fn is_background_maintenance(&self) -> bool {
+        let Self::Qvsp { request } = self else {
+            return false;
+        };
+        matches!(
+            request.action,
+            QvspAction::DeleteAppCollection
+                | QvspAction::DeleteOrSweepAppRecord { .. }
+                | QvspAction::SweepStagedAppRecord { .. }
+        )
+    }
+    pub fn is_emergency(&self) -> bool {
+        match self {
+            Self::RevokeCert { .. } => true,
+            Self::Qvsp { request } => matches!(
+                request.action,
+                QvspAction::RevokeAppRecord { .. } | QvspAction::VetoStagedAppRecord { .. }
+            ),
+            _ => false,
+        }
+    }
 }

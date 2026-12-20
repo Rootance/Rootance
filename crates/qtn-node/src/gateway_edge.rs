@@ -291,6 +291,7 @@ fn upstream_response_body_limit(method: &str, path: &str) -> usize {
             || path.starts_with("/rpc/validators")
             || path.starts_with("/rpc/tlog/")
             || path.starts_with("/rpc/tx/")
+            || path.starts_with("/rpc/app/")
             || path.starts_with("/rpc/state/proof/")
             || path.starts_with("/rpc/mtc/")
             || path.starts_with("/mtc/")
@@ -647,6 +648,7 @@ fn forward_http_once_with_headers_and_accept(
             || path.starts_with("/rpc/validators")
             || path.starts_with("/rpc/tlog/")
             || path.starts_with("/rpc/tx/")
+            || path.starts_with("/rpc/app/")
             || path.starts_with("/rpc/state/proof/")
             || path.starts_with("/rpc/mtc/")
             || path.starts_with("/mtc/")
@@ -1974,9 +1976,9 @@ fn handle_gateway_connection(
                 timeout,
             );
         }
-        ("GET", p) if p.starts_with("/chain/state/proof/") => {
+        ("GET", p) if p.starts_with("/chain/state/proof/") || p.starts_with("/chain/app/") => {
             let upstream_path = append_query(
-                format!("/rpc/state/proof/{}", &p["/chain/state/proof/".len()..]),
+                format!("/rpc/{}", &p["/chain/".len()..]),
                 &req.query,
             );
             proxy_to_validators_accept(

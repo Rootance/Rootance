@@ -105,7 +105,7 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
   - `gas_mint_burned_uqtn = gas_minted × gas_mint_rate_uqtn` **100% 永久销毁**，无 `Gas → QTN` 反向赎回；
   - `burned_uqtn = gas_mint_burned_uqtn + insurance_overflow_burned_uqtn`；
   - `QTN` 守恒：`Supply(h) = Supply(h - 1) + R_base(h) + burn_recycled_uqtn(h) - burned_uqtn(h)`（另加 50% 罚没销毁）；
-  - `Gas` 守恒：`TotalGas(h) = Σ (a.minted_gas + a.received_gas + a.locked_storage_gas)`。[QVSP Q0](qvsp-q0.zh-CN.md) 默认关闭。`LiquidGas` 等于全网 Gas 总量减去存储锁定量。逐块对账时，加上铸造量与失败订单退费 `gas_refunded`，减去执行消耗，并计入同块系统操作。锁定和解锁只在可用余额与押金间划转。
+  - `Gas` 守恒：`TotalGas(h) = Σ (a.minted_gas + a.received_gas + a.locked_storage_gas)`。[QVSP](qvsp.zh-CN.md) 默认关闭。`LiquidGas` 等于全网 Gas 总量减去存储锁定量。逐块对账时，加上铸造量与失败订单退费 `gas_refunded`，减去执行消耗，并计入同块系统操作。锁定和解锁只在可用余额与押金间划转。
 
 - **五池 Proof-of-Service 分配（`35 / 40 / 15 / 7 / 3`）**（分配基数 = `R_base(h) + burn_recycled_uqtn(h)`）：
   - **35% — L1 PoS 验证与多视角 dACME 节点池**（出块终局 + 全球多 ASN HTTP-01/DNS-01/CAA 校验）；

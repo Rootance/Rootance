@@ -63,6 +63,8 @@ HTTP limits: max body **`4 MiB`** (`413 Payload Too Large` on `qtn-core` ACME ga
 | `GET` | `/chain/reserve-votes` | Public | `application/json` | Mobile operator app endpoint: active `reserveRateUqtn`, `reserveEpoch`, `nextReserveEpochHeight`, `currentVoteMedianUqtn`, `projectedNextReserveRateUqtn`, `minMintRateUqtn`, `maxMintRateUqtn`, `voteCount`, and `votes: [{ validator, voteUqtn, effectiveStakeUqtn }]` |
 | `GET` | `/chain/account/{22-b64url}` | Public | `application/json` | Account balances (`accountId`, `isSystemReserved`, `systemId`), `liquidUqtn`, `lockedBondUqtn`, `delegatedUqtn`, `unbondingUqtn`, `mintedGas`, `receivedGas`, spendable `totalGas`, `lockedStorageGas`, `txNonce`, `pqLock`, `isL2Signer`, `guardianAccount`, `reserveRateVoteUqtn`, `pendingStakingRewards` (`validatorUqtn`, `signerUqtn`), credentials (with `coseKeyCborHex`), delegations (`validator`, `amountUqtn`) |
 | `GET` | `/chain/account/{22-b64url}/proof` | Public | `application/json` | Light-client bundle (`proofFormat: "standalone-v8"`): account CBOR, its `V8StateProof` (`QTN-STATE-V8|ACCT|`) inclusion proof, the latest block's header fields (`stateRootHex`, `blockMmbRootHex`, `ctMmbRootHex`), the `BlockFinality` signature and consensus key (`409` while the account changed after the latest block). Verify with `qtn-cli verify account-proof` |
+| `GET` | `/chain/app/collection/{ns_owner}/{collection}/proof` | Public | JSON or CBOR | One finalized APPC inclusion or exclusion. See [QVSP](#qvsp). |
+| `GET` | `/chain/app/record/{ns_owner}/{collection}/{key_hex}/proof` | Public | JSON or CBOR | One anchor and ordered APPC, formal APPR and staged APPR proofs, including exclusions. |
 | `GET` | `/chain/state/proof/{64-hex}` | Public | `application/json` | Generic 32-byte `QTN-STATE-V8|<NS>|` light-client `V8StateProof` (`Inclusion` or `Exclusion`, `proofFormat: "standalone-v8"`) paired with the latest finalized block header fields and `BlockFinality` signature |
 | `GET` | `/chain/randomness/latest` | Public | `application/json` | Latest PQ-`drand` randomness beacon bundle (`beaconKind: "latest"`): `fastBeaconHex`, `latestStrongBeaconHex`, `strongBeaconRound`, `height`, `timestampUnixMs`, and offline-verifiable proof (`proofFormat: "standalone-v8"` on `qtn-core`, or portable `"simplex-mldsa65-v1"` with `>= 2f+1` `ML-DSA-65` finality signatures on `qtn-validator`/`qtn-gateway`; returns `503` on archive outage) |
 | `GET` | `/chain/randomness/{height}` | Public | `application/json` | Historical per-block `FastBeacon` (`beaconKind: "height"`, `fastBeaconHex`, `timestampUnixMs`, `randaoRevealHex`, `nextRandaoCommitHex`, plus `strongBeaconIncluded: false` on standalone heights `< tip` where no archived GLOBAL state proof exists — never returns an unauthenticated tip strong beacon) |
@@ -286,7 +288,39 @@ qvsp-action = { "CreateAppCollection": { 1 => qvsp-mode, 2 => "RecordCreatorPaye
             / { "StageAppRecord": { 6 => qvsp-input } }
             / { "VetoStagedAppRecord": { 7 => bstr, 8 => uint } }
             / { "ActivateStagedAppRecord": { 7 => bstr, 8 => uint } }
-qvsp-mode = "ImmutableOnce" / "MonotonicSeq" / { "TimelockStaged": { 1 => uint } }
+            / { "SweepStagedAppRecord": { 7 => bstr, 8 => uint } }
+            / { "ApplyAppBlueprint": { 9 => { 1 => [1*8 qvsp-draft], 2 => [*16 { 1 => uint, 2 => qvsp-input }] } } }
+            / { "ReplaceSponsor": { 10 => account, 11 => account, 12 => uint } }
+            / { "RevokeAppRecord": { 7 => bstr, 13 => uint, 14 => 0..255 } }
+            / { "DeleteOrSweepAppRecord": { 7 => bstr, 13 => uint } }
+            / { "UpdateAppPolicy": { 15 => qvsp-policy } }
+qvsp-mode = "ImmutableOnce" / "MonotonicSeq" / "RevocableClaim" / { "TimelockStaged": { 1 => uint } }
+qvsp-draft = {
+  1 => tstr, 2 => qvsp-mode, 3 => "RecordCreatorPayer" / "CollectionVault",
+  4 => uint, 5 => 1..4096, 6 => qvsp-policy
+}
+qvsp-policy = { 1 => qvsp-guard, ? 2 => qvsp-guard, ? 3 => qvsp-guard }
+qvsp-guard = { 1 => [1*32 qvsp-node] }
+qvsp-source = "TargetCurrent" / "TargetNew" / { "ReadDep": { 1 => 0..3 } }
+qvsp-subject = "TxSender" / { "PinnedAccount": { 1 => account } }
+             / { "RecordAttrAccount": { 2 => qvsp-source, 3 => 0..7 } }
+qvsp-key = { "PinnedDigest": { 1 => bstr .size 32 } }
+         / { "RecordAttrDigest": { 2 => qvsp-source, 3 => 0..7 } }
+qvsp-operand = "CallerAccount" / "CurrentTimestampMs" / { "Literal": { 3 => qvsp-attr } }
+             / { "RecordAttr": { 1 => qvsp-source, 2 => 0..7 } }
+qvsp-node = { "AllOf": { 1 => [1*31 0..30] } } / { "AnyOf": { 1 => [1*31 0..30] } }
+          / { "ThresholdKOfN": { 1 => [1*31 0..30], 2 => 1..31 } }
+          / { "Not": { 3 => 0..30 } } / "TargetExists"
+          / { "AccountSigned": { 4 => qvsp-subject, 5 => bool } }
+          / { "RawKeySigned": { 6 => "MlDsa65PostQuantum", 7 => qvsp-key } }
+          / { "CallerMatches": { 4 => qvsp-subject } }
+          / { "OwnsVerifiedIdentity": { 4 => qvsp-subject, 9 => tstr } }
+          / { "DepRecordActive": { 10 => 0..3, ? 11 => { "Account": { 1 => account } },
+                12 => tstr, ? 13 => bstr, ? 14 => bstr .size 32, 26 => uint, 27 => uint } }
+          / { "AttrCompare": { 15 => qvsp-operand, 16 => "Eq" / "Ne" / "Ge" / "Le" / "BitMaskAll" / "BitMaskAny", 17 => qvsp-operand } }
+          / { "WallClockWindow": { ? 21 => uint, ? 22 => uint } }
+          / { "MaxRecordTtlMs": { 23 => uint } }
+          / { "EnforceSchema": { 24 => bstr .size 32, 25 => [*8 1..4] } }
 qvsp-input = {
   1 => bstr, 2 => uint, 3 => bstr .size 32, 4 => uint, 5 => [*8 qvsp-attr], 6 => bstr
 }                       ; key, expected sequence, schema, expiry (ms), attributes, body
@@ -452,13 +486,25 @@ vetkd-ibe-ciphertext = {
 ; dACME attestations in a user transaction must be ordered strictly by (domain, validator_id) and all belong to the active roster.
 ```
 
-### QVSP Wave Q0
+### QVSP
 
-[Q0](qvsp-q0.md) is disabled until the genesis schedule permits it. No app-specific routes are registered. In standalone responses, `gas.liquidGasSupply + gas.lockedStorageGasSupply = gas.totalGasSupply`. Account `totalGas` excludes `lockedStorageGas`. The optional `GLOBAL` field 40 and ledger snapshot field 50 encode `{1: activation_height, 2: next_collection_instance_id, 3: locked_storage_gas_supply}`. Snapshot field 51 holds tagged canonical rows as byte strings.
+[QVSP](qvsp.md) writes use the existing signed `POST /chain/tx` and require an activated genesis schedule. In standalone responses, `gas.liquidGasSupply + gas.lockedStorageGasSupply = gas.totalGasSupply`. Account `totalGas` excludes `lockedStorageGas`. The optional `GLOBAL` field 40 and ledger snapshot field 50 encode `{1: activation_height, 2: next_collection_instance_id, 3: locked_storage_gas_supply, ? 4: q1_activation_height}`. Snapshot field 51 holds tagged canonical rows as byte strings.
 
 The reference fields are owner, slug, instance and policy sequence. Use zero for both numbers when creating a collection. Creation fixes mutation mode, payer mode and initial vault Gas. A positive management amount with `withdraw = true` debits the available vault. Veto and activation specify a key and candidate ID `(height << 16) | accepted_ordinal`, with a zero-based ordinal. Formal dependencies retain their declared order. Omit empty arrays inside the projection. Sort co-signers by account bytes and raw signers by SHA-256 public key digest, each strictly increasing.
 
 The `Standard` canonical transaction retains the complete `qvsp-request`. After the existing passkey prefix (chain, sender, credential and nonce), hash byte `0x2b`, the big-endian u64 byte length of the canonical request and its bytes with the existing SHA3-256 digest. The primary COSE signature covers this transaction ID. Additional ML-DSA-65 signatures sign the same 32 bytes with contexts `QTN-QVSP-ACCOUNT-V1` and `QTN-QVSP-RAW-V1` respectively. Both witness arrays must match their declared subjects in order. `TxWitnessEntry` field 4 stores this bundle as a canonical CBOR byte string, limited to 80 KiB. Missing, extra or malformed material fails validation. Only finalized, authenticated replay may omit signatures.
+
+The blueprint manifest binds 1–8 drafts and 0–16 initial records, each addressed by a zero-based collection index. A draft specifies slug, mutation mode, payer mode, initial free vault, maximum tagged row size and policy. Policy fields are write, optional revoke/delete and optional veto. For `DepRecordActive`, keys 26 and 27 carry instance and policy. See [reference resolution](qvsp.md#collections-and-references). `ReplaceSponsor` signs the old sponsor, incoming sponsor and total Gas. Field 13 is the expected formal sequence and field 14 the revocation reason.
+
+Proofs accept `self:<AccountId>` and a canonical slug. Record keys use lowercase hexadecimal (1–128 decoded bytes). Validators also accept `/rpc/app/…`. Request `?format=cbor` or `Accept: application/cbor` for the compact envelope.
+
+```cddl
+qvsp-proof = { 1 => qvsp-anchor, 2 => [bstr] / [bstr, bstr, bstr] }
+qvsp-anchor = { "Simplex": { 1 => any, 2 => any } } ; SimplexHeader, SimplexProofAuthCbor
+            / { "Standalone": { 3 => bstr, 4 => bstr, 5 => bstr } } ; block JSON, consensus key CBOR, signature CBOR
+```
+
+JSON carries `anchorCborHex` and the ordered array `proofsCborHex`. Field 2 contains canonical proof bytes, using `V8StateProof` on standalone and `QtnVerifiableStateProof` on Simplex. The collection endpoint returns a single path. Record responses always contain three paths under one root. A proven absence returns HTTP 200. Invalid queries return 400. Retry a standalone 409 or validator 503 when a stable authenticated view is unavailable. Verify the pinned header, query, version and application body before use. A proof establishes no freshness beyond the verified height.
 
 ---
 

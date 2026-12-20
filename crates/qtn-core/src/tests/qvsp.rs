@@ -191,6 +191,13 @@ fn qvsp_mixed_slots_projection_cold_restore_and_pruned_replay() {
         .is_err());
     assert!(step(&mut live, vec![tx]).unwrap_err().contains("inactive"));
     assert!(snapshot.schedule_qvsp(0).is_err());
+    let mut simplex = snapshot.clone();
+    simplex.genesis_unix_ms = 1_750_000_000_000;
+    simplex.last_block_timestamp_ms = simplex.genesis_unix_ms + 1;
+    assert!(simplex.schedule_qvsp(1).is_err());
+    simplex.last_block_timestamp_ms = simplex.genesis_unix_ms;
+    simplex.schedule_qvsp(1).unwrap();
+    simplex.schedule_qvsp_q1(1).unwrap();
     snapshot.schedule_qvsp(2).unwrap();
     assert!(snapshot.schedule_qvsp(3).is_err());
     live.restore_ledger_snapshot(snapshot).unwrap();
@@ -199,6 +206,8 @@ fn qvsp_mixed_slots_projection_cold_restore_and_pruned_replay() {
         .unwrap_err()
         .contains("inactive"));
     live.produce_and_finalize_block(PROPOSER, vec![]).unwrap();
+    let mut sealed = live.export_ledger_snapshot();
+    assert!(sealed.schedule_qvsp_q1(2).is_err());
     let mut pruned = boot_headless_replica_from(&live);
     pruned
         .restore_ledger_snapshot(live.export_ledger_snapshot())
@@ -753,4 +762,455 @@ fn qvsp_standalone_veto_and_expiry_restore_escrow() {
     assert!(c.app_row(&collection_key).is_none());
     assert_eq!(c.qvsp_economics().unwrap().locked_storage_gas_supply, 0);
     assert_eq!(c.total_gas_supply, c.liquid_gas_supply());
+}
+
+fn draft(slug: &str, owner: AccountId, mode: MutationMode, gas: u64) -> CollectionDraft {
+    CollectionDraft {
+        slug: slug.into(),
+        mutation_mode: mode,
+        bond_mode: BondAccountingMode::CollectionVault,
+        initial_vault_gas: gas,
+        max_record_bytes: 4096,
+        policy: CollectionPolicy {
+            write: VerifyGuard::owner(owner),
+            revoke_or_delete: Some(VerifyGuard::owner(owner)),
+            veto: None,
+        },
+    }
+}
+
+fn dependency(instance: u64, policy: u64) -> GuardNode {
+    GuardNode::DepRecordActive {
+        dep_idx: 0,
+        expected_ns_owner: None,
+        expected_collection_slug: "a".into(),
+        expected_instance_id: instance,
+        expected_policy_seq: policy,
+        pinned_record_key: Some(b"r".to_vec().into()),
+        expected_schema_id: Some([3; 32].into()),
+    }
+}
+
+#[test]
+fn qvsp_guards_reject_ambiguous_dependencies_and_count_distinct_signers() {
+    use GuardNode::*;
+    let sender = AccountId::from_u128(1 << 64);
+    let owner = NamespaceOwner::Account {
+        owner_account: sender,
+    };
+    let col = CollectionRef {
+        ns_owner: owner.clone(),
+        collection_slug: "a".into(),
+        expected_instance_id: 3,
+        expected_policy_seq: 1,
+    };
+    let sig = AccountSigned {
+        subject: SubjectRef::TxSender,
+        require_pq: true,
+    };
+    let attr = AttrCompare {
+        lhs: AttrOperand::RecordAttr {
+            source: RecordSource::ReadDep { dep_idx: 0 },
+            attr_slot: 0,
+        },
+        op: CompareOp::BitMaskAll,
+        rhs: AttrOperand::Literal {
+            value: ScalarAttr::Uint64 { val: 2 },
+        },
+    };
+    for nodes in [
+        vec![],
+        vec![TargetExists; 33],
+        vec![Not { child: 0 }],
+        vec![
+            TargetExists,
+            AnyOf {
+                children: vec![0, 0],
+            },
+        ],
+        vec![dependency(3, 0), Not { child: 0 }],
+        vec![sig.clone(), Not { child: 0 }],
+        vec![
+            sig.clone(),
+            TargetExists,
+            ThresholdKOfN {
+                children: vec![0, 1],
+                k: 1,
+            },
+        ],
+        vec![
+            dependency(3, 1),
+            attr.clone(),
+            AnyOf {
+                children: vec![0, 1],
+            },
+        ],
+        vec![attr.clone()],
+        vec![
+            sig.clone(),
+            RawKeySigned {
+                alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                key_source: RawKeySource::PinnedDigest {
+                    pubkey_sha256: [7; 32].into(),
+                },
+                require_webauthn_rp_id: None,
+            },
+            ThresholdKOfN {
+                children: vec![0, 1],
+                k: 1,
+            },
+        ],
+    ] {
+        assert!(VerifyGuard { nodes }.validate(GuardRole::Write).is_err());
+    }
+    let projection = QvspTxProjection::default();
+    let mut ctx = GuardContext {
+        sender,
+        sender_alg: CosePasskeyAlg::MlDsa65PostQuantum,
+        owner: &owner,
+        projection: &projection,
+        current: None,
+        proposed: None,
+        deps: &[],
+        timestamp_ms: 5,
+        owns_identity: &|_, _| false,
+    };
+    let two = VerifyGuard {
+        nodes: vec![
+            sig,
+            AccountSigned {
+                subject: SubjectRef::PinnedAccount { account: sender },
+                require_pq: false,
+            },
+            ThresholdKOfN {
+                children: vec![0, 1],
+                k: 2,
+            },
+        ],
+    };
+    assert!(!two.evaluate(GuardRole::Write, &ctx).unwrap());
+    let neg = VerifyGuard {
+        nodes: vec![dependency(3, 1), Not { child: 0 }],
+    };
+    assert!(neg.evaluate(GuardRole::Write, &ctx).is_err());
+    let pos = VerifyGuard {
+        nodes: vec![
+            dependency(3, 0),
+            attr,
+            AllOf {
+                children: vec![0, 1],
+            },
+        ],
+    };
+    assert!(!pos.evaluate(GuardRole::Write, &ctx).unwrap());
+    let mut next = projection.clone();
+    let key = col.record_key(FORMAL_SLOT, b"r").unwrap();
+    next.read_deps.push(key.into());
+    let deps = [ReadSlot {
+        key,
+        collection: &col,
+        record: None,
+    }];
+    ctx.deps = &deps;
+    ctx.projection = &next;
+    assert!(neg.evaluate(GuardRole::Write, &ctx).unwrap());
+    let mut wrong = next.clone();
+    wrong.read_deps[0] = [0; 32].into();
+    ctx.projection = &wrong;
+    assert!(neg.evaluate(GuardRole::Write, &ctx).is_err());
+}
+
+#[test]
+fn qvsp_blueprint_local_refs_sponsor_transfer_sweep_and_pruning() {
+    let (mut c, _) = boot_headless_test_chain();
+    let mut snap = c.export_ledger_snapshot();
+    snap.schedule_qvsp(1).unwrap();
+    snap.schedule_qvsp_q1(2).unwrap();
+    assert!(snap.schedule_qvsp_q1(3).is_err());
+    c.restore_ledger_snapshot(snap).unwrap();
+    let a = User::fund(&mut c, 83);
+    let b = User::fund(&mut c, 84);
+    let mut second = draft("b", a.0, MutationMode::MonotonicSeq, 40);
+    second.policy.write = VerifyGuard {
+        nodes: vec![dependency(0, 0)],
+    };
+    let bp = AppBlueprint {
+        collections: vec![draft("a", a.0, MutationMode::RevocableClaim, 70), second],
+        initial_records: vec![InitialRecord {
+            collection_index: 0,
+            value: input(0, 150),
+        }],
+    };
+    let manifest = |bp| a.request("a", 0, QvspAction::ApplyAppBlueprint { blueprint: bp });
+    let install = a.sign(&c, 1, manifest(bp.clone()));
+    assert!(step(&mut c, vec![install.clone()])
+        .unwrap_err()
+        .contains("Q1 inactive"));
+    c.produce_and_finalize_block(PROPOSER, vec![]).unwrap();
+    let base = c.v8_state_root();
+    let mut broken = bp.clone();
+    broken.collections[1].policy.write.nodes[0] = dependency(0, 1);
+    let mut failed_initial = bp.clone();
+    failed_initial.initial_records.push(InitialRecord {
+        collection_index: 1,
+        value: input(0, 40),
+    });
+    let mut duplicate = bp.clone();
+    duplicate.collections[1].slug = "a".into();
+    let mut big = bp.clone();
+    big.collections = vec![bp.collections[0].clone(); 9];
+    let mut many = bp.clone();
+    many.initial_records = vec![bp.initial_records[0].clone(); 17];
+    for invalid in [broken, failed_initial, duplicate, big, many] {
+        let tx = a.sign(&c, 1, manifest(invalid));
+        assert!(step(&mut c, vec![tx]).is_err());
+        assert_eq!(c.v8_state_root(), base);
+        assert_eq!(c.qvsp_economics().unwrap().next_collection_instance_id, 1);
+    }
+    let mut replica = boot_headless_replica_from(&c);
+    replica
+        .restore_ledger_snapshot(c.export_ledger_snapshot())
+        .unwrap();
+    replay(&mut c, &mut replica, vec![install]);
+    let mut put = a.request(
+        "b",
+        2,
+        QvspAction::PutAppRecord {
+            value: input(0, 20),
+        },
+    );
+    let first = a.request("a", 1, QvspAction::DeleteAppCollection).target;
+    let f = first.record_key(FORMAL_SLOT, b"r").unwrap();
+    put.projection.read_deps.push(f.into());
+    put.read_collections.push(first.clone());
+    let tx = b.sign(&c, 1, put);
+    replay(&mut c, &mut replica, vec![tx]);
+    let AppValue::Collection(row) = c.app_row(&first.key().unwrap()).unwrap() else {
+        panic!()
+    };
+    let total = row.spec.total_bond().unwrap();
+    let rec = c.app_row(&f).cloned();
+    let change = |expected_total| {
+        a.request(
+            "a",
+            1,
+            QvspAction::ReplaceSponsor {
+                current_sponsor: a.0,
+                new_sponsor: b.0,
+                expected_total,
+            },
+        )
+    };
+    let unsigned = a.sign(&c, 2, change(total));
+    assert!(step(&mut c, vec![unsigned]).is_err());
+    let signed = |n| {
+        let mut r = change(n);
+        r.projection.co_signers.push(AccountCoSignerClaim {
+            account: b.0,
+            cred_id: "k".into(),
+        });
+        let mut tx = a.sign(&c, 2, r);
+        let sig =
+            b.1.try_sign_with_seed(&[9; 32], &tx.signing_digest(), ACCOUNT_SIGNATURE_CONTEXT)
+                .unwrap();
+        tx.qvsp_witness = Some(QvspAuthWitnessBundle {
+            co_signatures: vec![sig.to_vec().into()],
+            raw_witnesses: vec![],
+        });
+        tx
+    };
+    let (bad, good) = (signed(total - 1), signed(total));
+    assert!(step(&mut c, vec![bad]).is_err());
+    let old_minted = c.accounts[&b.0].minted_gas;
+    let old_received = c.accounts[&a.0].received_gas;
+    replay(&mut c, &mut replica, vec![good]);
+    assert_eq!(c.app_row(&f), rec.as_ref());
+    assert_eq!(c.accounts[&b.0].minted_gas, old_minted - total);
+    assert_eq!(c.accounts[&a.0].received_gas, old_received + total);
+    let revoke = a.sign(
+        &c,
+        3,
+        a.request(
+            "a",
+            1,
+            QvspAction::RevokeAppRecord {
+                record_key: b"r".to_vec().into(),
+                expected_seq_no: 1,
+                reason_code: 3,
+            },
+        ),
+    );
+    replay(&mut c, &mut replica, vec![revoke]);
+    let cleanup = a.request(
+        "a",
+        1,
+        QvspAction::DeleteOrSweepAppRecord {
+            record_key: b"r".to_vec().into(),
+            expected_seq_no: 2,
+        },
+    );
+    let tx = b.sign(&c, 2, cleanup);
+    let root = c.v8_state_root();
+    assert!(step(&mut c, vec![tx.clone()]).is_err());
+    assert_eq!(root, c.v8_state_root());
+    let (root, kv) = c.export_v8_state_index().unwrap();
+    let mut restored = boot_headless_replica_from(&c);
+    restored
+        .restore_from_state_entries(
+            &c.export_genesis_static_anchor(),
+            c.last_block_header_hash,
+            kv,
+        )
+        .unwrap();
+    assert_eq!(restored.v8_state_root(), root);
+    let t = c.last_block_timestamp_ms + 30 * 86_400_000;
+    let h = c.height + 1;
+    c.execute_simplex_block_with_randao(
+        PROPOSER,
+        h,
+        t,
+        h,
+        [0; 32],
+        Some(headless_gateway_randao(&c)),
+        vec![],
+        vec![tx],
+    )
+    .unwrap();
+    assert!(c.app_row(&f).is_none());
+    assert_eq!(c.accounts[&b.0].locked_storage_gas, total);
+}
+
+#[test]
+fn qvsp_background_cap_is_consensus_and_filter_defers_excess() {
+    let (mut c, _) = boot_headless_test_chain();
+    let mut genesis = c.export_ledger_snapshot();
+    genesis.schedule_qvsp(1).unwrap();
+    genesis.schedule_qvsp_q1(1).unwrap();
+    c.restore_ledger_snapshot(genesis).unwrap();
+    let a = User::fund(&mut c, 88);
+    c.produce_and_finalize_block(PROPOSER, vec![]).unwrap();
+    let mut create_txs = vec![];
+    let mut delete = vec![];
+    for id in 1..=33 {
+        let slug = format!("t{id}");
+        create_txs.push(a.sign(&c, id, a.request(&slug, 0, create(0))));
+        delete.push(a.sign(
+            &c,
+            33 + id,
+            a.request(&slug, id, QvspAction::DeleteAppCollection),
+        ));
+    }
+    step(&mut c, create_txs).unwrap();
+    let base = c.v8_state_root();
+    assert!(step(&mut c, delete.clone())
+        .unwrap_err()
+        .contains("QVSP_BACKGROUND_LIMIT"));
+    assert_eq!(c.v8_state_root(), base);
+    let h = c.height + 1;
+    let outcome = c
+        .prepare_simplex_block_filtered_with_randao(
+            PROPOSER,
+            h,
+            c.last_block_timestamp_ms + 2000,
+            h,
+            [0x55; 32],
+            Some(headless_gateway_randao(&c)),
+            vec![],
+            vec![],
+            vec![],
+            delete.clone(),
+            true,
+        )
+        .unwrap();
+    assert_eq!(outcome.accepted_txs.len(), 32);
+    assert_eq!(outcome.rejected_txs.len(), 1);
+    assert!(outcome.rejected_txs[0].4.contains("QVSP_BACKGROUND_LIMIT"));
+    assert_eq!(base, c.v8_state_root());
+    step(&mut c, outcome.accepted_txs).unwrap();
+    step(&mut c, vec![delete.pop().unwrap()]).unwrap();
+    assert_eq!(c.qvsp_economics().unwrap().locked_storage_gas_supply, 0);
+}
+
+#[test]
+fn qvsp_q1_expired_candidate_uses_sweep_and_policy_updates_invalidate_old_refs() {
+    let (mut c, _) = boot_headless_test_chain();
+    let mut snap = c.export_ledger_snapshot();
+    snap.schedule_qvsp(1).unwrap();
+    snap.schedule_qvsp_q1(1).unwrap();
+    c.restore_ledger_snapshot(snap).unwrap();
+    let a = User::fund(&mut c, 89);
+    let b = User::fund(&mut c, 90);
+    c.produce_and_finalize_block(PROPOSER, vec![]).unwrap();
+    let init = a.sign(&c, 1, a.request("a", 0, create(40)));
+    let mut v = input(0, 90);
+    v.expires_at_unix_ms = c.last_block_timestamp_ms + 3000;
+    let stage = a.sign(
+        &c,
+        2,
+        a.request("a", 1, QvspAction::StageAppRecord { value: v }),
+    );
+    let block = step(&mut c, vec![init, stage]).unwrap();
+    let candidate_id = (block.height << 16) | 1;
+    let key = b"r".to_vec();
+    let sweep = a.request(
+        "a",
+        1,
+        QvspAction::SweepStagedAppRecord {
+            record_key: key.clone().into(),
+            candidate_id,
+        },
+    );
+    let proposed = a.request(
+        "a",
+        1,
+        QvspAction::UpdateAppPolicy {
+            policy: CollectionPolicy {
+                write: VerifyGuard::owner(b.0),
+                revoke_or_delete: None,
+                veto: Some(VerifyGuard::owner(a.0)),
+            },
+        },
+    );
+    let root = c.v8_state_root();
+    let veto = a.sign(
+        &c,
+        3,
+        a.request(
+            "a",
+            1,
+            QvspAction::VetoStagedAppRecord {
+                record_key: key.into(),
+                candidate_id,
+            },
+        ),
+    );
+    let premature = a.sign(&c, 3, proposed.clone());
+    let outsider = b.sign(&c, 1, sweep.clone());
+    for tx in [veto, premature, outsider] {
+        assert!(step(&mut c, vec![tx]).is_err());
+        assert_eq!(root, c.v8_state_root());
+    }
+    let clean = a.sign(&c, 3, sweep);
+    assert!(clean.payload.is_background_maintenance());
+    assert!(!clean.payload.is_emergency());
+    let policy = a.sign(&c, 4, proposed);
+    step(&mut c, vec![clean, policy]).unwrap();
+    let mut r = a.request(
+        "a",
+        1,
+        QvspAction::StageAppRecord {
+            value: input(0, 90),
+        },
+    );
+    let stale = b.sign(&c, 1, r.clone());
+    assert!(step(&mut c, vec![stale]).is_err());
+    r.target.expected_policy_seq = 2;
+    let old_authority = a.sign(&c, 5, r.clone());
+    assert!(step(&mut c, vec![old_authority]).is_err());
+    let good = b.sign(&c, 1, r);
+    step(&mut c, vec![good]).unwrap();
+    let mut cold = boot_headless_replica_from(&c);
+    cold.restore_ledger_snapshot(c.export_ledger_snapshot())
+        .unwrap();
+    assert_eq!(cold.v8_state_root(), c.v8_state_root());
 }

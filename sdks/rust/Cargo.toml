@@ -1,0 +1,19 @@
+[package]
+name = "qtn-qvsp-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+qtn-core.workspace = true
+serde.workspace = true
+cbor2.workspace = true
+serde_bytes.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+qtn-core = { workspace = true, features = ["standalone-gateway"] }
+fips204.workspace = true
