@@ -3,6 +3,78 @@ use super::*;
 use qtn_core::pq_vetkd::lifecycle::{public_pulse, MasterLifecycleStatus};
 use qtn_core::state_delta::VetKdMasterRecord;
 
+pub(super) fn validate_app_options(args: &[String], sub: &str) -> Result<(), String> {
+    let app = get_opt_checked(args, "--scope-app")?.is_some();
+    let envelope = get_opt_checked(args, "--app-envelope")?.is_some();
+    if get_opt_checked(args, "--app-use")?.is_some() && sub != "verify-key" {
+        return Err("--app-use is only for verify-key".into());
+    }
+    if (app && sub != "encrypt")
+        || (envelope && sub != "request-key")
+        || (get_opt_checked(args, "--app-read-deps")?.is_some() && !envelope)
+    {
+        return Err("use --scope-app for encrypt and --app-envelope for request-key".into());
+    }
+    if !app && !envelope {
+        return Ok(());
+    }
+    let count = |flag: &str| {
+        args.iter()
+            .filter(|a| a.split('=').next() == Some(flag))
+            .count()
+    };
+    if [
+        "--scope-account",
+        "--scope-domain",
+        "--scope-timelock",
+        "--scope-timelock-utc",
+        "--raw-scope",
+        "--legacy-k0",
+        "--public-tpk",
+        "--scope",
+    ]
+    .iter()
+    .any(|f| count(f) > 0)
+        || [
+            "--app-envelope",
+            "--app-read-deps",
+            "--scope-app",
+            "--chain-id",
+            "--mpk",
+        ]
+        .iter()
+        .any(|f| count(f) > 1)
+        || get_opt_checked(args, "--chain-id")?.is_none()
+        || get_opt_checked(args, "--mpk")?.is_none()
+        || (app
+            && (!has_flag(args, "--envelope")
+                || get_opt_checked(args, "--master-record")?.is_none()))
+        || (envelope
+            && (count("--suffix") + count("--identity") > 0
+                || get_opt_checked(args, "--tpk")?.is_none()))
+    {
+        return Err("application orders need a single scope, pinned chain and MPK, an active record for encryption or a private transport key for extraction".into());
+    }
+    Ok(())
+}
+
+pub(super) fn app_read_deps(args: &[String]) -> Result<Vec<[u8; 32]>, String> {
+    let Some(text) = get_opt_checked(args, "--app-read-deps")? else {
+        return Ok(vec![]);
+    };
+    let mut keys = Vec::new();
+    for field in text.split(',') {
+        let mut key = [0; 32];
+        hex::decode_to_slice(field, &mut key)
+            .map_err(|_| "expected a 32-byte formal key in hex")?;
+        if keys.len() == 4 || keys.contains(&key) {
+            return Err("expected up to four distinct formal keys".into());
+        }
+        keys.push(key);
+    }
+    Ok(keys)
+}
+
 pub(super) fn load_record(
     args: &[String],
     mpk: &PqVetKdMasterPublicKey,
@@ -110,6 +182,40 @@ mod tests {
         run_pq_vetkd_dkg_with_ids,
     };
     use rand::{rngs::StdRng, SeedableRng};
+
+    #[test]
+    fn qvsp_cli_binds_the_app_namespace_and_preserves_dependency_order() {
+        let id = qtn_core::chain_kernel::AccountId::from_u128(1 << 64);
+        let mut args: Vec<String> =
+            "--envelope --chain-id dev --mpk key --master-record record --scope-app"
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+        args.push(format!("self:{id}:docs:2:3"));
+        validate_app_options(&args, "encrypt").unwrap();
+        assert!(validate_app_options(&args, "extract-key").is_err());
+        let scope = resolve_cli_vetkd_scope(&args).unwrap().unwrap();
+        assert_eq!(
+            scope.canonical_scope_for_chain("dev"),
+            format!("chain:dev|app:self:{id}:docs:2:3")
+        );
+        args.push("--legacy-k0".into());
+        assert!(validate_app_options(&args, "encrypt").is_err());
+        let mut req: Vec<String> =
+            "--chain-id dev --mpk key --app-envelope ct --tpk tpk --app-read-deps"
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+        let a = "02".repeat(32);
+        let b = "01".repeat(32);
+        req.push(format!("{a},{b}"));
+        validate_app_options(&req, "request-key").unwrap();
+        assert_eq!(app_read_deps(&req).unwrap(), [[2; 32], [1; 32]]);
+        *req.last_mut().unwrap() = format!("{a},{a}");
+        assert!(app_read_deps(&req).is_err());
+        req.extend(["--suffix".to_string(), "overwrite".into()]);
+        assert!(validate_app_options(&req, "request-key").is_err());
+    }
 
     #[test]
     fn exact_utc_requires_matching_active_record_and_inline_requests_pin_k() {

@@ -4,13 +4,20 @@ This directory holds official multi-language client and light-verifier SDKs for 
 
 Protocol 21 clients should follow the [current wire contract](../docs/api-reference.md#6-simplex-threshold-protocol-21). Include the profile and typed SAN lists when signing leaf requests. Treat pending and canceled registrations as unusable. A failed vetKD order may refund less than 50 Gas after a finalized attempt.
 
-## Planned Layout
+## Rust
 
-- `sdks/rust/` — Lightweight Rust client & offline verifier crate (re-exporting/wrapping core wire types)
-- `sdks/ts/` — TypeScript / JavaScript SDK (Node.js / Deno / Bun; browser WebAuthn Passkeys once the chain accepts WebAuthn assertions — not implemented yet)
+Start with [Build an application on QTN](../docs/qvsp.md) or [中文开发指南](../docs/qvsp.zh-CN.md). The [release digest example](rust/examples/release_digest.rs) runs a local publisher and verifies a download.
+
+The [QVSP Rust client](rust/README.md) builds requests, submits signed transactions to a local gateway and verifies proofs against local trust settings. It also includes dMsg registration, PQ-II vaults, delegations and an optional mobile bridge.
+
+## PQ-II clients
+
+- [Browser and back-channel SDK](ts/README.md) covers WebAuthn, the dedicated worker, session delegation and authorization code exchange.
+- [Swift package](swift/README.md) checks independent CryptoKit outputs against [the shared vectors](pqii-vectors.json).
+
+## Planned Layout
 - `sdks/python/` — Python SDK & ACME/MTC helpers
 - `sdks/go/` — Go SDK for backend services, ACME integrations & infrastructure tooling
-- `sdks/swift/` — Swift / iOS / macOS SDK (Apple Passkey / Secure Enclave)
 - `sdks/kotlin/` — Kotlin / Android / JVM SDK (Android Credential Manager)
 
 Protocol and wire format specifications live in [`../docs/api-reference.md`](../docs/api-reference.md) and [`../docs/account-id-design.md`](../docs/account-id-design.md).

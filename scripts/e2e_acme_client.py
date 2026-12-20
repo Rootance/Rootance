@@ -498,6 +498,22 @@ def main():
         nonce = get_header_ci(rep_hdrs, "Replay-Nonce")
         print("[4. Anti-Replay Nonce Defense]   Replayed nonce blocked -> 400 badNonce")
 
+        # The standalone directory must never advertise or silently downgrade
+        # Q3 orders while only the signed Simplex flow can fulfill them.
+        q3_profiles = ["ov-tls-7d", "ov-tls-45d", "ov-tls-90d", "ev-tls-7d",
+                       "ev-tls-45d", "ov-code-signing", "vlei-agent-mtls"]
+        assert set(q3_profiles).isdisjoint(directory["meta"]["profiles"])
+        for extra in [*({"profile": name} for name in q3_profiles), {"orgClaim": {}}]:
+            payload = {"identifiers": [{"type": "dns", "value": "mail.dmsg.net"}], **extra}
+            code, headers, body = http_req(
+                "POST", directory["newOrder"],
+                sign_jws_pq(acct_sk, directory["newOrder"], nonce, payload, kid=acct_kid),
+                "application/jose+json",
+            )
+            assert code == 409 and json.loads(body)["type"] == "urn:qtn:error:simplexOrderRequired", body
+            assert not get_header_ci(headers, "Location")
+            nonce = get_header_ci(headers, "Replay-Nonce")
+
         # 5. Multi-SAN HTTP-01 order + cross-account guard + SSRF guard
         domains = ["mail.dmsg.net", "smtp.dmsg.net"]
         code, hdrs, body = http_req(

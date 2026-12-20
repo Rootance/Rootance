@@ -2212,6 +2212,7 @@ impl WorkerNetwork {
         };
         if let Some(c) = &call {
             c.validate_pending(chain, usage, &self.genesis.ica_transcript.pk_bytes)?;
+            head.check_app_release(c, &g, registered.as_ref(), &proofs)?;
         }
         let test = match job {
             Job::ApproveTest { grant } => Some(&grant.target),
@@ -2234,7 +2235,7 @@ impl WorkerNetwork {
             let DecodedStateEntry::Account(a) = read(acct_state_key(account))? else {
                 return Err("missing bond".into());
             };
-            reg.active &= a.is_l2_signer && a.locked_bond_uqtn >= MIN_L2_SIGNER_BOND_UQTN;
+            reg.active &= a.is_l2_signer && a.signer_bond() >= MIN_L2_SIGNER_BOND_UQTN;
             regs.insert(*account, reg);
         }
         let (key_id, binding, check_next_slot) = match job {
@@ -2401,7 +2402,7 @@ impl WorkerNetwork {
         let DecodedStateEntry::Account(a) = read(acct_state_key(who))? else {
             return Err("no bond".into());
         };
-        if !a.is_l2_signer || a.locked_bond_uqtn < MIN_L2_SIGNER_BOND_UQTN {
+        if !a.is_l2_signer || a.signer_bond() < MIN_L2_SIGNER_BOND_UQTN {
             return Err("insufficient bond".into());
         }
         if let Some(ek) = target.transport_keys.get(&node) {
@@ -2752,7 +2753,7 @@ impl WorkerNetwork {
                 .take()
                 .filter(|(id, digest, auth)| {
                     (*id, *digest) == (call_id, decision)
-                        && auth.call().is_ok()
+                        && auth.call().is_ok_and(|c| c.app_derivation(&self.genesis.chain_id).is_ok_and(|a| a.is_none()))
                         && checkpoint
                             .is_some_and(|(h, d, _, _)| h == auth.height && d == auth.head())
                 })
@@ -2763,6 +2764,20 @@ impl WorkerNetwork {
         let action = action_digest(stage, node, &decision)?;
         let auth = match cached {
             Some(auth) => auth,
+            None if matches!(job, Job::Witness { .. }) => {
+                let (head, proofs) = self.fresh(v, call_id, action)?;
+                head.verify_order(
+                    action,
+                    call_id,
+                    &self.genesis.ica_transcript.pk_bytes,
+                    &[],
+                    &proofs,
+                    *decision,
+                    false,
+                    None,
+                    crate::authorization::VetKdAuthStage::PostWalSettlementWitness,
+                )?
+            }
             None => self.authorize_vetkd(v, call_id, decision, action)?,
         };
         let base_mpk = auth
@@ -3862,6 +3877,7 @@ impl WorkerNetwork {
                 *decision,
                 locked,
                 proposal,
+                crate::authorization::VetKdAuthStage::PreReleaseLiveGuard,
             )
         };
         let auth = authorize(v, proposal)?;
@@ -4464,12 +4480,15 @@ mod tests {
         use qtn_core::threshold::{Accounting, MasterUsage, MASTER_LIMIT};
 
         let mut g = GlobalEconomicsState {
+            governed_dacme: None,
             height: 10,
             last_block_timestamp_ms: 20_000,
             total_liquid_and_locked_supply_uqtn: 0,
             cumulative_burned_uqtn: 0,
             cumulative_slashed_uqtn: 0,
             total_gas_supply: 0,
+            g0: None,
+            qvsp: None,
             cumulative_gas_minted: 0,
             cumulative_gas_consumed: 0,
             cumulative_gas_refunded: 0,

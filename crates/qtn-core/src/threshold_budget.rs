@@ -680,6 +680,7 @@ mod tests {
     fn order(a: &Accounting, h: u64) -> Call {
         let caller = AccountId::from_bytes([7; 16]);
         let mut call = Call::VetKdDerive {
+            app_guard_deps: vec![],
             call_id: h,
             enqueued_height: h,
             caller_account: caller,

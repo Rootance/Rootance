@@ -69,6 +69,9 @@ OPTIONS:
   --data-dir <DIR>                 QtnStorageEngine + Simplex journal directory (default: ./qtn-validator-data)
   --mtc-trust <FILE>               Pin a local JSON CA and mirror roster (repeat for each track)
   --genesis <FILE>                  Quorum-signed public protocol 21 genesis (canonical CBOR)
+  --g0-cutover <FILE>              Install an approved G0 envelope on the exact durable H-1
+  --withdraw-g0 <DIGEST>           Withdraw that approval only while still on H-1
+  --sign-g0 <DIGEST> <VOTE-FILE>   Sign a reviewed approval digest offline and exit
   --dev                             Loopback only. With --genesis allow 4..63 signed test validators
   --chain-id <ID>                  Ledger chain_id (default: qtn-sovereign-devnet-5)
   --epoch <U64>                    Initial Simplex consensus epoch (default: 0)
@@ -143,6 +146,11 @@ fn parse_peers(spec: &str) -> Result<Vec<(MlDsa65PublicKey, SocketAddr)>, String
     Ok(out)
 }
 
+fn stop_for_upgrade(id: u64) {
+    eprintln!("Finalized protocol upgrade {id} requires a new validator binary. Verify its digest before restarting.");
+    std::process::exit(75)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args == ["--verify-threshold-status"] {
@@ -184,6 +192,18 @@ fn main() {
         .unwrap_or(4);
     let mut print_pubkey = false;
     let mut genesis_file = None;
+    let mut g0_import = None;
+    let mut g0_withdraw = None;
+    let mut g0_vote = None;
+    let parse_digest = |s: &str| -> [u8; 32] {
+        hex::decode(s)
+            .ok()
+            .and_then(|v| v.try_into().ok())
+            .unwrap_or_else(|| {
+                eprintln!("expected 32-byte G0 approval digest");
+                std::process::exit(2);
+            })
+    };
     let mut mtc_trust = BTreeMap::new();
     let mut dev = false;
 
@@ -212,6 +232,29 @@ fn main() {
                     std::process::exit(2)
                 }
                 idx += 2;
+            }
+            "--g0-cutover" | "--withdraw-g0" | "--sign-g0" => {
+                let sign = args[idx] == "--sign-g0";
+                if g0_import.is_some()
+                    || g0_withdraw.is_some()
+                    || g0_vote.is_some()
+                    || args.len() <= idx + 1 + usize::from(sign)
+                {
+                    eprintln!("choose exactly one G0 operation with its arguments");
+                    std::process::exit(2);
+                }
+                let value = &args[idx + 1];
+                if sign {
+                    g0_vote = Some((parse_digest(value), PathBuf::from(&args[idx + 2])));
+                } else if args[idx] == "--withdraw-g0" {
+                    g0_withdraw = Some(parse_digest(value));
+                } else {
+                    g0_import = Some(std::fs::read(value).unwrap_or_else(|e| {
+                        eprintln!("cannot read G0 approval: {e}");
+                        std::process::exit(2);
+                    }));
+                }
+                idx += 2 + usize::from(sign);
             }
             "--genesis" => {
                 genesis_file = Some(PathBuf::from(args.get(idx + 1).unwrap_or_else(|| {
@@ -459,6 +502,7 @@ fn main() {
                     add_bond_uqtn: 1_000 * MICRO_QTN,
                     add_liquid_uqtn: 50 * MICRO_QTN,
                     credential: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: format!("val-{i}"),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
                         public_key_bytes: p.as_array().to_vec().into(),
@@ -512,6 +556,32 @@ fn main() {
         .as_ref()
         .try_into()
         .expect("32-byte genesis digest");
+
+    if let Some((digest, file)) = g0_vote {
+        use std::io::Write;
+        let vote = qtn_core::p2p_node::sign_threshold_vote(
+            local_idx + 1,
+            qtn_core::stake::G0Approval::PURPOSE,
+            &digest,
+            sk.raw_sk_bytes(),
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("G0 approval failed: {e}");
+            std::process::exit(1)
+        });
+        std::fs::File::create_new(file)
+            .and_then(|mut f| f.write_all(&vote))
+            .unwrap_or_else(|e| {
+                eprintln!("cannot save G0 vote: {e}");
+                std::process::exit(1)
+            });
+        println!(
+            "G0 voter={} approval={}",
+            local_idx + 1,
+            hex::encode(digest)
+        );
+        return;
+    }
 
     // Refuse foreign directories before Commonware initializes any partitions.
     if let Err(error) =
@@ -614,8 +684,22 @@ fn main() {
         let mut restored_chain = template
             .instantiate_chain(&template.genesis_snapshot)
             .expect("instantiate base chain for cold-boot recovery");
-        match store.restore_chain_state(&mut restored_chain).await {
+        state.lock().unwrap().on_durable_upgrade(stop_for_upgrade);
+        let voters: Vec<_> = template.validator_accounts.keys().map(|pk| *pk.as_array()).collect();
+        match store.restore_validator_state(
+            &mut restored_chain, genesis_digest_bytes, &voters, g0_import.as_deref(), g0_withdraw,
+        ).await {
             Ok(Some(anchor)) if anchor.height > 0 => {
+                if let Some(id) = restored_chain
+                    .qvsp_economics()
+                    .and_then(|q| q.required_halt(anchor.height, restored_chain.last_block_timestamp_ms))
+                {
+                    if let Err(e) = store.flush_head().await {
+                        eprintln!("Failed to sync restored upgrade boundary: {e}");
+                        std::process::exit(1);
+                    }
+                    stop_for_upgrade(id);
+                }
                 println!(
                     "qtn-validator recovered QtnStorageEngine state at height #{} | state_root={}",
                     anchor.height,

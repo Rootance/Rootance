@@ -378,7 +378,11 @@ pub enum DecodedAcmeKey {
 
 impl DecodedAcmeKey {
     pub fn from_credential(cred: &PasskeyCredential) -> Result<Self, String> {
+        cred.check_rp(None)?;
         match cred.alg {
+            CosePasskeyAlg::HybridBiometricPq => {
+                Err("QTN private credential is unavailable to ACME".into())
+            }
             CosePasskeyAlg::MlDsa65PostQuantum => {
                 let arr: [u8; PK_BYTES] = cred
                     .public_key_bytes
@@ -5034,6 +5038,7 @@ pub fn start_gateway_with_config(
                     add_bond_uqtn: 100 * MICRO_QTN,
                     add_liquid_uqtn: 10_000 * MICRO_QTN,
                     credential: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: format!("sponsor-{}", kid),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
                         public_key_bytes: ByteBuf::from(pk_bytes.to_vec()),
@@ -6116,6 +6121,13 @@ fn verify_acme_jws(
                         ),
                     )
                 })?;
+            if active_cred.webauthn_rp_id_sha256.is_some() {
+                return Err((
+                    403,
+                    "urn:ietf:params:acme:error:unauthorized".into(),
+                    "WebAuthn credentials cannot authorize ACME JWS".into(),
+                ));
+            }
             let dk = DecodedAcmeKey::from_credential(active_cred)
                 .map_err(|e| (500, "urn:ietf:params:acme:error:serverInternal".into(), e))?;
             if dk.jws_alg_name() != hdr.alg {
@@ -6235,6 +6247,7 @@ fn format_account_json(base_url: &str, acct: &AcmeAccountMeta, chain: &QuantumTr
         .and_then(|a| a.credentials.get(&acct.active_cred_id))
         .map(|c| match c.alg {
             CosePasskeyAlg::MlDsa65PostQuantum => "ML-DSA-65",
+            CosePasskeyAlg::HybridBiometricPq => "QTN-HYBRID",
             CosePasskeyAlg::Es256Classical => "ES256",
         })
         .unwrap_or("revoked");
@@ -6453,12 +6466,7 @@ fn state_proof_json_from_index(
 
 fn format_chain_account_json(chain: &QuantumTrustChain, acct_id: &AccountId) -> Option<Value> {
     let a = chain.accounts.get(acct_id)?;
-    let rewards = chain
-        .staking_rewards
-        .pending
-        .get(acct_id)
-        .copied()
-        .unwrap_or_default();
+    let rewards = chain.staking_reward_balance(acct_id).ok()?;
     let creds: Vec<Value> = a
         .credentials
         .values()
@@ -6467,19 +6475,21 @@ fn format_chain_account_json(chain: &QuantumTrustChain, acct_id: &AccountId) -> 
                 "credId": c.cred_id,
                 "coseAlg": c.alg as i32,
                 "algName": match c.alg {
+                    CosePasskeyAlg::HybridBiometricPq => "QTN-HYBRID",
                     CosePasskeyAlg::Es256Classical => "ES256",
                     CosePasskeyAlg::MlDsa65PostQuantum => "ML-DSA-65",
                 },
+                "rpIdSha256Hex": c.webauthn_rp_id_sha256.map(|rp| hex::encode(*rp)),
                 "publicKeyBytesLen": c.public_key_bytes.len(),
                 "coseKeyCborHex": c.to_cose_key_cbor().map(hex::encode).unwrap_or_default(),
             })
         })
         .collect();
     let dels: Vec<Value> = chain
-        .delegations
-        .iter()
-        .filter(|((d, _), _)| d == acct_id)
-        .map(|((_, v), &amt)| json!({ "validator": v, "amountUqtn": amt }))
+        .delegations_for(*acct_id)
+        .ok()?
+        .into_iter()
+        .map(|(v, amt)| json!({ "validator": v, "amountUqtn": amt }))
         .collect();
     Some(json!({
         "accountId": a.account_id,
@@ -6491,14 +6501,21 @@ fn format_chain_account_json(chain: &QuantumTrustChain, acct_id: &AccountId) -> 
         "txNonce": a.tx_nonce,
         "liquidUqtn": a.liquid_uqtn,
         "lockedBondUqtn": a.locked_bond_uqtn,
+        "stakeSheet": a.stake_sheet,
+        "unbondUnlockUnixMs": a.unbond_unlock_unix_ms,
         "delegatedUqtn": a.delegated_uqtn,
         "delegatedInAsValidatorUqtn": chain.validator_delegated_stake_uqtn(acct_id),
         "unbondingUqtn": a.unbonding_uqtn,
         "unbondUnlockHeight": a.unbond_unlock_height,
         "mintedGas": a.minted_gas,
         "receivedGas": a.received_gas,
+        "lockedGovernanceGas": a.locked_governance_gas,
+        "lockedStorageGas": a.locked_storage_gas,
         "totalGas": a.total_gas(),
         "guardianAccount": a.guardian_account,
+        "guardianPolicyRef": a.guardian_policy_ref,
+        "pendingRecovery": a.pending_recovery,
+        "recoveryFrozenUntilUnixMs": a.recovery_frozen_until_unix_ms,
         "reserveRateVoteUqtn": chain.reserve_rate_votes.get(acct_id),
         "pendingStakingRewards": {
             "validatorUqtn": rewards.validator_uqtn,
@@ -7712,7 +7729,7 @@ fn handle_http_connection(
             "mintRateUqtn": c.gas_rate.mint_rate_uqtn,
             "nextBlockMintRateUqtn": c.next_block_gas_mint_rate_uqtn(),
             "quotedAtSlot": active_slot,
-            "projectedNextWindowRateUqtn": c.gas_rate.next_window_rate(c.total_gas_supply),
+            "projectedNextWindowRateUqtn": c.gas_rate.next_window_rate(c.liquid_gas_supply()),
             "reserveRateUqtn": c.gas_rate.reserve_rate_uqtn,
             "currentVoteMedianUqtn": vote_median,
             "projectedNextReserveRateUqtn": next_reserve,
@@ -7732,9 +7749,12 @@ fn handle_http_connection(
             "windowGasMinted": c.gas_rate.window_gas_minted,
             "windowGasConsumed": c.gas_rate.window_gas_consumed,
             "overhangBufferGas": c.gas_rate.overhang_buffer_gas(),
-            "overhangPressureGas": c.gas_rate.overhang_pressure_gas(c.total_gas_supply),
-            "overhangBrakeActive": c.total_gas_supply > c.gas_rate.overhang_buffer_gas(),
+            "overhangPressureGas": c.gas_rate.overhang_pressure_gas(c.liquid_gas_supply()),
+            "overhangBrakeActive": c.liquid_gas_supply() > c.gas_rate.overhang_buffer_gas(),
             "totalGasSupply": c.total_gas_supply,
+            "liquidGasSupply": c.liquid_gas_supply(),
+            "lockedGovernanceGasSupply": c.qvsp_economics().map_or(0, |q| q.locked_governance_gas_supply),
+            "lockedStorageGasSupply": c.qvsp_economics().map_or(0, |q| q.locked_storage_gas_supply),
             "cumulativeGasMinted": c.cumulative_gas_minted,
             "cumulativeGasConsumed": c.cumulative_gas_consumed,
             "maxBlockGas": MAX_BLOCK_GAS,
@@ -7874,6 +7894,36 @@ fn handle_http_connection(
         }))
         .unwrap();
         write_http_response(&mut stream, 200, "OK", "application/json", &[], &body);
+        return;
+    }
+
+    if req.method == "GET" && req.path.starts_with("/chain/app/") {
+        use crate::qvsp::{AppAnchor, AppProof, AppQuery};
+        let cbor = wants_cbor(&req);
+        let result = (|| -> Result<Vec<u8>, (u16, String)> {
+            let keys =
+                AppQuery::proof_keys(&req.path["/chain/app/".len()..]).map_err(|e| (400, e))?;
+            // Capture the same immutable finalized index for all three paths.
+            let idx = shared_state.lock().unwrap().get_or_build_v8_proof_index()?;
+            let anchor = AppAnchor::Standalone {
+                block_json: serde_json::to_vec(&idx.block_json).map_err(|e| (500, e.to_string()))?.into(),
+                public_key: hex::decode(&idx.pk_cbor_hex).map_err(|e| (500, e.to_string()))?.into(),
+                signature: hex::decode(&idx.sig_cbor_hex).map_err(|e| (500, e.to_string()))?.into(),
+            };
+            let mut paths = Vec::with_capacity(keys.len());
+            for key in keys {
+                let proof = crate::state_delta::prove_standalone_v8_state_key(&idx.kv_map, &key);
+                paths.push(cbor2::to_canonical_vec(&proof).map_err(|e| (500, e.to_string()))?.into());
+            }
+            AppProof { anchor, paths }.response(cbor).map_err(|e| (500, e))
+        })();
+        match result {
+            Ok(bytes) => write_http_response(&mut stream, 200, "OK",
+                if cbor { "application/cbor" } else { "application/json" }, &[], &bytes),
+            Err((code, e)) => write_http_response(&mut stream, code, match code {
+                400 => "Bad Request", 409 => "Conflict", _ => "Internal Server Error",
+            }, "application/json", &[], json!({"error":e}).to_string().as_bytes()),
+        }
         return;
     }
 
@@ -8515,6 +8565,7 @@ fn handle_http_connection(
                 };
                 Some(FaucetAccountOpening {
                     credential: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: cid.clone(),
                         alg,
                         public_key_bytes: ByteBuf::from(pk_bytes),
@@ -9150,6 +9201,16 @@ fn handle_http_connection(
                                 );
                                 return;
                             }
+                        }
+                        VetKdIdentityScope::AppStateGuarded { .. } => {
+                            send_acme_problem(
+                                &mut stream,
+                                &mut st,
+                                409,
+                                "urn:qtn:error:simplexOrderRequired",
+                                "Application extraction requires a signed Simplex order",
+                            );
+                            return;
                         }
                         VetKdIdentityScope::BeaconRound { .. } => {
                             send_acme_problem(
@@ -9851,7 +9912,9 @@ fn handle_http_connection(
 
         let active_cred_id = if let Some(chain_acct) = st.chain.accounts.get(&acct_id) {
             if let Some(matched) = chain_acct.credentials.values().find(|c| {
-                c.alg == decoded.cose_alg() && c.public_key_bytes.as_ref() == decoded.as_bytes()
+                c.webauthn_rp_id_sha256.is_none()
+                    && c.alg == decoded.cose_alg()
+                    && c.public_key_bytes.as_ref() == decoded.as_bytes()
             }) {
                 if chain_acct.pq_lock && matched.alg == CosePasskeyAlg::Es256Classical {
                     send_acme_problem(
@@ -9898,6 +9961,7 @@ fn handle_http_connection(
                 add_bond_uqtn: 0,
                 add_liquid_uqtn: init_liquid,
                 credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: cid.clone(),
                     alg: decoded.cose_alg(),
                     public_key_bytes: ByteBuf::from(decoded.as_bytes().to_vec()),
@@ -10137,7 +10201,11 @@ fn handle_http_connection(
         let Some(new_cid) = st.chain.accounts.get(&acct.account_id).and_then(|a| {
             a.credentials
                 .values()
-                .find(|c| c.alg == new_alg && c.public_key_bytes.as_slice() == new_key.as_slice())
+                .find(|c| {
+                    c.webauthn_rp_id_sha256.is_none()
+                        && c.alg == new_alg
+                        && c.public_key_bytes.as_slice() == new_key.as_slice()
+                })
                 .map(|c| c.cred_id.clone())
         }) else {
             send_acme_problem(&mut stream, &mut st, 500, "urn:ietf:params:acme:error:serverInternal", "rotated credential missing");
@@ -10240,6 +10308,18 @@ fn handle_http_connection(
             .as_str()
             .unwrap_or("tls-server")
             .to_string();
+        if body_val.get("orgClaim").is_some()
+            || crate::qvsp::organization_profile(&profile_name).is_ok()
+        {
+            send_acme_problem(
+                &mut stream,
+                &mut st,
+                409,
+                "urn:qtn:error:simplexOrderRequired",
+                "Organization profiles require a signed Q3 Simplex order",
+            );
+            return;
+        }
         let (_, _, _, allow_uri_sans, _) = match profile_spec(&profile_name) {
             Ok(s) => s,
             Err(e) => {

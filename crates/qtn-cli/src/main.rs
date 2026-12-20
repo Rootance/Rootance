@@ -70,6 +70,9 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+mod gov;
+mod ov_ev;
+mod stake;
 mod vetkd_delivery;
 mod vetkd_inputs;
 
@@ -209,6 +212,7 @@ impl KeyFile {
 
     fn to_credential(&self) -> Result<PasskeyCredential, String> {
         Ok(PasskeyCredential {
+            webauthn_rp_id_sha256: None,
             cred_id: self.cred_id.clone(),
             alg: self.cose_alg()?,
             public_key_bytes: hex::decode(&self.public_key_hex)
@@ -217,25 +221,25 @@ impl KeyFile {
         })
     }
 
+    fn sign_ml_dsa_bytes(&self, input: &[u8], context: &[u8]) -> Result<Vec<u8>, String> {
+        if self.alg != "ML-DSA-65" {
+            return Err("expected ML-DSA-65 credential".into());
+        }
+        let mut secret = Zeroizing::new([0u8; ml_dsa_65::SK_LEN]);
+        hex::decode_to_slice(&self.secret_key_hex, &mut secret[..]).map_err(|e| e.to_string())?;
+        let key = ml_dsa_65::PrivateKey::try_from_bytes(*secret).map_err(|e| e.to_string())?;
+        Ok(key
+            .try_sign(input, context)
+            .map_err(|_| "ML-DSA-65 sign failed")?
+            .to_vec())
+    }
+
     fn sign_jws_bytes(&self, signing_input: &[u8]) -> Result<Vec<u8>, String> {
-        let mut sk_raw =
-            Zeroizing::new(hex::decode(&self.secret_key_hex).map_err(|e| e.to_string())?);
         match self.alg.as_str() {
-            "ML-DSA-65" => {
-                let mut sk_arr: [u8; ml_dsa_65::SK_LEN] = sk_raw
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| "invalid ML-DSA-65 secret key length")?;
-                sk_raw.zeroize();
-                let sk_res = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr);
-                sk_arr.zeroize();
-                let sk = sk_res.map_err(|_| "malformed ML-DSA-65 secret key")?;
-                Ok(sk
-                    .try_sign(signing_input, b"")
-                    .map_err(|_| "ML-DSA-65 JWS sign failed")?
-                    .to_vec())
-            }
+            "ML-DSA-65" => self.sign_ml_dsa_bytes(signing_input, b""),
             "ES256" => {
+                let sk_raw =
+                    Zeroizing::new(hex::decode(&self.secret_key_hex).map_err(|e| e.to_string())?);
                 let sk = P256SigningKey::from_slice(&sk_raw)
                     .map_err(|_| "malformed NIST P-256 secret key")?;
                 let sig: P256Signature = sk.sign(signing_input);
@@ -735,6 +739,14 @@ fn submit_signed_tx(
     use_cbor: bool,
 ) -> Result<(), String> {
     let tx = key.sign_passkey_tx_payload(chain_id, nonce, payload)?;
+    submit_prepared_tx(base_url, &tx, use_cbor)
+}
+
+fn submit_prepared_tx(
+    base_url: &str,
+    tx: &qtn_core::chain_kernel::SignedPasskeyTx,
+    use_cbor: bool,
+) -> Result<(), String> {
     let path = match &tx.payload {
         SystemPrimitivePayload::DeriveVetKdByKey { .. } => "/pki/vetkd/derive",
         _ => "/chain/tx",
@@ -779,6 +791,15 @@ NOTE ON ACCOUNT IDS:
   --id=-xxx or --to=-xxx.
 
 COMMANDS:
+  pq-ii vectors    Print public cross-platform PQ-II test vectors
+  ov-ev create-claims --key <ra.json> --chain-id <id> --ra-slug <slug> --vault-gas <n> --max-gas <n>
+  ov-ev claim-prepare --key <ra.json> --chain-id <id> --instance <n> --ra-slug <slug> --subscriber <id> --subscriber-cred <name> --tier <1|2|4|8> --claim-key <hex> --dn-cbor <file> --dossier-sha3 <hex> --expires-ms <n> --max-gas <n> --out <request.cbor>
+  ov-ev claim-inspect --tx <request.cbor>
+  ov-ev claim-cosign --tx <request.cbor> --chain-id <id> --key <subscriber.json> --expect-id <hex> --out <signed.cbor>
+  ov-ev claim-submit --chain-id <id> --tx <signed.cbor>
+  ov-ev claim-verify --chain-id <id> --ra-account <id> --claim-key <hex> --subscriber <id> --proof-cbor <file> --ra-proof-cbor <file> --min-height <n> --trusted-pk <file> --out <ref.cbor>
+  ov-ev revoke-claim --chain-id <id> --key <key.json> --ra-account <id> --instance <n> --claim-key <hex> --seq <n> --reason <n>
+  ov-ev request-cert --chain-id <id> --key <subscriber.json> --claim-ref <ref.cbor> --profile <name> --csr-der <file> [--evidence-cbor <file>]
   threshold status --call-id <id> --url <gateway> [--aggregate-out <agg.cbor>] [--delivery-out <proof.json>] [--validator-keys <keys.json> --chain-id <chain> [--dev]]
       Fetch the pending order or receipt and its unverified QMDB proof.
   threshold order --cbor-file <order.cbor> [--url <gateway>]
@@ -808,6 +829,34 @@ COMMANDS:
   audit-smt
       Dump the Sparse Merkle CT transparency tree & revocation history.
 
+  gov sample-config --ns self:<team> [--sealed] --out <config.cbor>
+  gov propose|propose-upgrade|propose-committee ... --sealed --master-key-id <hex> --unlock-utc <secs> --slots <n> [--reveal-ms <ms>]
+  gov vote ... --sealed --choice <choice> --mpk <file> --projection <cbor> --ciphertext <path> --out <tx.cbor>
+  gov sign-approval ... --proposal-proof <cbor> --ciphertext <path> --mirror-dir <directory>
+  gov audit-mirror|submit-sealed --tx <cbor> --chain-id <id> --expect-digest <hex> --proposal-proof <cbor> [--mirror-dir <directory> | --approvals <sig1,sig2>]
+  gov request-pulse ... --archive-proof <cbor>
+  gov reveal ... --voter <id> --role <role> --ballot-proof <cbor> --archive-proof <cbor>
+      (--opening <cbor> | --auto-decrypt-from-beacon --mpk <file> --ciphertext <path>)
+  gov report-outage ... --evidence <digest> --projection <cbor>
+  gov install|create-roster|member|propose|inspect|vote|execute|veto|prune|vault|uninstall
+  gov propose-upgrade --spec <cbor> --deposit <gas> [--hotfix]
+  gov propose-committee --slot <root|ica|vetkd> --source-epoch <n> --members <cbor|json> --threshold <n> --deposit 1000 [--ttl-ms <ms>]
+  gov complete-dacme-roster --roster <cbor>
+  gov complete-cred-rotation --creds <cbor>
+  gov review|complete-roster|complete-rotation|restrict
+      --chain-id <id> --ns self:<team>|sys:gov --instance <slug>|core [--key <file> --max-gas <n>]
+      Existing modules require --config-proof <cbor> --min-height <h> and pinned trust.
+      For proposal operations use --proposal <id> --proposal-proof <cbor>.
+      Inspect first and pass --expect-action <digest> when acting on a proposal.
+      Use --projection <cbor> --nonce <n> --out <tx.cbor> for detached signing.
+      Pair read dependencies with --read-collections <cbor> in the same slot order.
+  gov sign-approval|sign-pop --tx <cbor> --expect-digest <hex> --chain-id <id> --key <file> [--index <i>] --out <sig>
+  gov verify-binary --proof <cbor> --chain-id <id> --platform <target> --binary <path> --min-height <h> [--landmark <cbor>] [pinned trust]
+
+  stake-audit --snapshot <ledger.cbor> --mapping <sources.cbor> --height <H>
+      [--genesis-digest <hex> --out <plan.cbor> [--votes <1=file,2=file,...>]]
+      Review a trusted H-1 parent and print the G0 reconciliation without applying it.
+
   tx <SUBCOMMAND> --key <key.json> [--cbor]
       Sign & submit a COSE_Sign1 transaction (use --cbor for compact RFC 8949 binary CBOR):
         replenish-vetkd  --cbor-file <pool.cbor> (committee-approved capacity change)
@@ -820,6 +869,9 @@ COMMANDS:
                          (validator Passkey vote on next 24h epoch r_reserve floor, in QTN per 1 Gas)
         transfer         --to <22-b64url> --amount <QTN>
         bond             --amount <QTN>
+        bond-l2          --amount <QTN> (G0 signer collateral)
+        unbond-l2        --amount <QTN> (G0 signer cooldown)
+        redelegate       --validator <from> --to-validator <to> --amount <QTN> (G0)
         unbond           --amount <QTN>
         claim            (withdraw matured unbonding stake)
         claim-rewards    (withdraw pending validator / L2 signer staking rewards)
@@ -862,6 +914,9 @@ COMMANDS:
       decrypt          --mpk <mpk.cbor|json> --sk-id <sk_id.cbor> --ct <ct.json|cbor>
                        [--envelope --chain-id <id>] (requires a matching MPK and identity key)
       derive           --key <key.json> --ct <ct.json>
+      verify-key       --app-use encrypt|extract --key-id <hex> --chain-id <chain> --min-height <h> --trusted-pk <file> --out <mpk.cbor> --record-out <record.cbor>
+      encrypt          --scope-app self:<account>:<slug>:<instance>:<policy> --chain-id <chain> --envelope --mpk <mpk.cbor> --master-record <record.cbor> --suffix <id> --message <text> --out <envelope.cbor>
+      request-key      --app-envelope <envelope.cbor> [--app-read-deps <hex32,...>] --chain-id <chain> --mpk <mpk.cbor> --tpk <public.cbor> --key <passkey.json>
       request-key --key <passkey.json> --mpk <pinned.cbor> [--master-key-id <hex>] [--scope-account <id> | --scope-timelock-utc <secs>] [--suffix <id>] (--tpk <public.cbor> | --public-tpk)
       timelock-encrypt --mpk <mpk.cbor|json> --unlock-utc <unix_secs> [--public-pulse] [--master-record <record.cbor> | --legacy-k0] [--envelope | --master-key-id <hex>] [--chain-id <id>] [--identity <id>] (--in <plain> | --message <text>) --out <ct.cbor|json>
                        [--envelope] [--master-key-id <64hex>] (either selects canonical CBOR)
@@ -1089,6 +1144,9 @@ impl TimelockCiphertext {
 }
 
 fn resolve_cli_vetkd_scope(args: &[String]) -> Result<Option<VetKdIdentityScope>, String> {
+    if let Some(app) = get_opt_checked(args, "--scope-app")? {
+        return VetKdIdentityScope::parse_app_scope("cli", &format!("chain:cli|app:{app}"));
+    }
     if let Some(acct_s) = get_opt(args, "--scope-account") {
         let owner = parse_account_id(&acct_s)?;
         Ok(Some(VetKdIdentityScope::AccountPrivate { owner }))
@@ -1400,6 +1458,8 @@ fn load_cli_simplex_trust_bundle(args: &[String]) -> Result<CliSimplexTrustOwned
 fn account_summary(a: &qtn_core::chain_kernel::AccountState) -> Value {
     json!({
         "liquidUqtn": a.liquid_uqtn,
+        "stakeSheet": a.stake_sheet,
+        "lockedGovernanceGas": a.locked_governance_gas,
         "lockedBondUqtn": a.locked_bond_uqtn,
         "delegatedUqtn": a.delegated_uqtn,
         "unbondingUqtn": a.unbonding_uqtn,
@@ -1537,10 +1597,21 @@ fn verify_cli_vetkd_key(args: &[String], base_url: &str) -> Result<Value, String
     let body: serde_json::Value =
         serde_json::from_slice(&response.body).map_err(|e| e.to_string())?;
     let trust = trust_bundle.verifier();
-    let (height, mpk, status_str) = if body.get("masterKeyId").is_some() {
-        let (h, rec, validated) = qtn_core::light_client::verify_vetkd_master_json_with_trust(
-            &body, &chain, minimum, &trust, &key,
-        )?;
+    use qtn_core::light_client::{verify_app_master_json_with_trust, AppMasterUse};
+    let app_use = match get_opt_checked(args, "--app-use")?.as_deref() {
+        None => None,
+        Some("encrypt") => Some(AppMasterUse::Encrypt),
+        Some("extract") => Some(AppMasterUse::Extract),
+        _ => return Err("--app-use expects encrypt or extract".into()),
+    };
+    let (height, mpk, status_str) = if body.get("masterKeyId").is_some() || app_use.is_some() {
+        let (h, rec, validated) = if let Some(usage) = app_use {
+            verify_app_master_json_with_trust(&body, &chain, minimum, &trust, &key, usage)?
+        } else {
+            qtn_core::light_client::verify_vetkd_master_json_with_trust(
+                &body, &chain, minimum, &trust, &key,
+            )?
+        };
         let st = format!("{:?}", rec.status);
         if let Some(file) = get_opt_checked(args, "--record-out")? {
             if file == out {
@@ -2115,6 +2186,12 @@ fn run() -> Result<(), String> {
         .to_string();
 
     match args[0].as_str() {
+        "stake-audit" => println!("{}", stake::audit(&args)?),
+        "pq-ii" if args.len() == 2 && args[1] == "vectors" => {
+            println!("{}", qtn_core::qvsp::pqii_vectors()?);
+        }
+        "gov" => gov::run(&args, &base_url)?,
+        "ov-ev" => ov_ev::run(&args, &base_url)?,
         "threshold" => {
             match args.get(1).map(String::as_str) {
                 Some("order") => return submit_threshold_order(&args[2..]),
@@ -2244,6 +2321,7 @@ fn run() -> Result<(), String> {
                     }
                 };
             let cred = PasskeyCredential {
+                webauthn_rp_id_sha256: None,
                 cred_id: cred_id.clone(),
                 alg: cose_alg,
                 public_key_bytes: pk_bytes.clone().into(),
@@ -2579,6 +2657,7 @@ fn run() -> Result<(), String> {
                         &get_opt(&args, "--amount").ok_or("transfer requires --amount")?,
                     )?,
                 },
+                "bond-l2" | "unbond-l2" | "redelegate" => stake::action(sub, &args)?,
                 "bond" => SystemPrimitivePayload::BondStake {
                     amount_uqtn: parse_qtn_to_uqtn(
                         &get_opt(&args, "--amount").ok_or("bond requires --amount")?,
@@ -2626,7 +2705,10 @@ fn run() -> Result<(), String> {
                     } else {
                         Some(parse_account_id(&g)?)
                     };
-                    SystemPrimitivePayload::SetGuardianRecovery { guardian_account }
+                    SystemPrimitivePayload::SetGuardianRecovery {
+                        guardian_account,
+                        guardian_policy_ref: None,
+                    }
                 }
                 "register-account" => {
                     let nk = KeyFile::load(
@@ -2750,6 +2832,7 @@ fn run() -> Result<(), String> {
                     .map(String::as_str)
                     .ok_or("vetkd requires keygen-tpk|verify-key|encrypt|request-key|extract-key|recover-key|decrypt|derive")?,
             };
+            vetkd_inputs::validate_app_options(&args, sub)?;
             match sub {
                 "verify-key" => {
                     println!("{}", verify_cli_vetkd_key(&args, &base_url)?);
@@ -2869,15 +2952,37 @@ fn run() -> Result<(), String> {
                     )?;
                     let (mpk, _) = timelock_mpk(&args, &base_url, true)?;
                     let owner = kf.account_id()?;
-                    let scope = resolve_cli_vetkd_scope(&args)?
-                        .unwrap_or(VetKdIdentityScope::AccountPrivate { owner });
                     let (chain, nonce) = fetch_next_nonce(&base_url, &owner.to_string())?;
                     if get_opt_checked(&args, "--chain-id")?
                         .is_some_and(|expected| expected != chain)
                     {
                         return Err("chain id mismatch".into());
                     }
-                    let suffix = get_opt_checked(&args, "--suffix")?.unwrap_or_default();
+                    let (scope, suffix) =
+                        if let Some(path) = get_opt_checked(&args, "--app-envelope")? {
+                            let raw = fs::read(path).map_err(|e| e.to_string())?;
+                            let e = VetKdEnvelope::from_canonical_bytes(&raw)?;
+                            if e.chain_id != chain
+                                || *e.master_key_id != mpk.master_key_id()?
+                                || e.scope.app_reference()?.is_none()
+                            {
+                                return Err(
+                                    "wrong application envelope, chain or original master".into()
+                                );
+                            }
+                            (e.scope, e.identity)
+                        } else {
+                            (
+                                resolve_cli_vetkd_scope(&args)?
+                                    .unwrap_or(VetKdIdentityScope::AccountPrivate { owner }),
+                                get_opt_checked(&args, "--suffix")?.unwrap_or_default(),
+                            )
+                        };
+                    let app_read_deps = vetkd_inputs::app_read_deps(&args)?
+                        .into_iter()
+                        .map(Into::into)
+                        .collect::<Vec<_>>();
+                    scope.validate_app_deps(&app_read_deps)?;
                     let (_, identity) = scope.extraction_input(&chain, &suffix)?;
                     let transport = if has_flag(&args, "--public-tpk") {
                         if get_opt_checked(&args, "--tpk")?.is_some() {
@@ -2898,6 +3003,7 @@ fn run() -> Result<(), String> {
                         nonce,
                         &kf,
                         SystemPrimitivePayload::DeriveVetKdByKey {
+                            app_read_deps,
                             master_key_id: mpk.master_key_id()?.into(),
                             sub_identity: identity.to_owned(),
                             scope,
@@ -4254,12 +4360,15 @@ mod tests {
             let mut accounting = qtn_core::threshold::Accounting::genesis(key_id);
             accounting.master.retired = retired;
             let g = GlobalEconomicsState {
+                governed_dacme: None,
                 height: header.height,
                 last_block_timestamp_ms: header.timestamp_unix_ms,
                 total_liquid_and_locked_supply_uqtn: 0,
                 cumulative_burned_uqtn: 0,
                 cumulative_slashed_uqtn: 0,
                 total_gas_supply: 0,
+                g0: None,
+                qvsp: None,
                 cumulative_gas_minted: 0,
                 cumulative_gas_consumed: 0,
                 cumulative_gas_refunded: 0,
@@ -4399,4 +4508,11 @@ fn main() {
         eprintln!("Error: {}", e);
         std::process::exit(1);
     }
+}
+
+#[test]
+fn qvsp_q4_cli_interop_vectors() {
+    let expected: serde_json::Value =
+        serde_json::from_str(include_str!("../../../sdks/pqii-vectors.json")).unwrap();
+    assert_eq!(qtn_core::qvsp::pqii_vectors().unwrap(), expected);
 }

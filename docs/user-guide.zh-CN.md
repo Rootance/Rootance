@@ -103,6 +103,117 @@ ALICE_ID=$(python3 -c 'import json; print(json.load(open("alice.json"))["account
 
 此时用 `Ctrl+C` 停止节点并**使用相同的 `--data-dir ./my-qtn-devnet` 重启**，Root CA、账户余额、质押奖励账本、墙钟槽位时钟、已签发证书、CRL、MTC 窗口号、待入块的系统操作日志与副本 WAL 防重放墓碑日志（tombstone）均会完整恢复。
 
+### G0 测试链上的分源质押
+
+先向运营方确认[分源质押已激活](qvsp-reference.zh-CN.md#分源质押)。每项新交易收 1 Gas，金额单位为 QTN，支持小数。`bond` 与 `unbond` 操作 L1，签名者另用 L2 专用命令。转委托保留原入账日期，同一份额 14 天内不能再转。
+
+```bash
+qtn-cli tx bond-l2 --key key.json --amount 100
+qtn-cli tx unbond-l2 --key key.json --amount 1
+qtn-cli tx redelegate --key key.json --validator "$FROM" --to-validator "$TO" --amount 1
+```
+
+在 `stakeSheet` 查看各份额的截止时间。`tx claim` 领取可解锁份额，`tx claim-rewards` 提取已累积的整单位奖励。离线核对高度 1000 的父快照可用 `qtn-cli stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001`。该命令只输出清单，不执行迁移。
+
+### 既有账本的 G0 迁移
+
+在约定的终局父块停止参与共识，成套备份数据库与日志。沿用数据格式和签名创世均匹配的验证节点目录。本流程用于兼容账本的记账规则变更，不转换早期原型磁盘格式。每名验证者须保留非零 L1 自绑，每名在任签名者须达到 L2 最低自绑。`GENESIS` 为已固定的创世摘要。各节点独立核对同一份无待处理操作的 H−1 快照和分源文件，逐一比对输出的 `approvalDigest`，再将它赋给 `APPROVAL`。Bash 数组 `validator_flags` 包含该节点日常使用的启动参数和完整节点名单。沿用各节点的本地签名配置。
+
+```bash
+audit=(stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001 --genesis-digest "$GENESIS")
+qtn-cli "${audit[@]}" --out unsigned.cbor
+qtn-validator "${validator_flags[@]}" --sign-g0 "$APPROVAL" vote.cose
+qtn-cli "${audit[@]}" --votes "$VOTES" --out approved.cbor
+qtn-validator "${validator_flags[@]}" --g0-cutover approved.cbor
+```
+
+每名投票人分别执行签名步骤，签署人工审阅过的指定摘要后退出。按命令输出的从 1 开始的编号收集文件。例如四节点测试中收集三票可设置 `VOTES=1=one.cose,2=two.cose,3=three.cose`。每次使用新的输出文件。各节点分发同一份批准文件。导入前核对 BFT 法定人数、创世、父块头、高度和账务，全部通过才同步批准元数据。原签名创世和 H−1 状态根保持不变。再次启动时可以省略导入选项，节点会重验已存批准。仅在 H 前可协调各节点使用 `--withdraw-g0 "$APPROVAL"` 重启撤回批准。H 已终局后须保留提交状态并按正常共识恢复流程处理，不得让单个验证节点跨终局块回退。
+
+### G1 团队投票
+
+在已开启[团队投票的隔离链](qvsp-reference.zh-CN.md#团队透明投票)上使用有余额的账户。以下 Bash 示例使用团队密钥 `team.json`，将账户 ID、链 ID 和网关地址分别设为 `TEAM`、`CHAIN` 和 `URL`。样例配置给号主一票，只允许记录表决结论。规则、动作和证明文件采用规范 CBOR。CLI 使用主签名密钥。分离签名的操作见 G2 小节。提案或否决需要读取成员记录时，传入 `--projection projection.cbor --read-collections references.cbor`。第二个文件是规范 CBOR 数组，按投影依赖槽顺序为每个正式记录键提供一项精确集合引用。同表多槽也须逐项填写。`gov inspect` 的 `grantVeto` 显示存续授权原有的否决守卫。取消时使用最新配置证明。
+
+```bash
+qtn-cli gov sample-config --ns "self:$TEAM" --out rules.cbor
+qtn-cli gov install --chain-id "$CHAIN" --url "$URL" --key team.json \
+  --ns "self:$TEAM" --instance dao --config rules.cbor --vault-bond 100 --max-gas 200
+```
+
+等待终局后，将 `MIN` 设为独立确认的近期可信高度，使用 `validators.json` 固定验证者集合。单机链可用 `--consensus-pk-digest`。将备忘内容的 SHA3-256 摘要以 64 个十六进制字符写入 `MEMO`。其他获准动作使用 `--action action.cbor`。
+
+```bash
+curl -fsS "$URL/chain/app/record/self:$TEAM/dao-config/616374697665/proof?format=cbor" -o config.cbor
+qtn-cli gov propose --ns "self:$TEAM" --instance dao --chain-id "$CHAIN" --url "$URL" \
+  --config-proof config.cbor --trusted-pk validators.json --min-height "$MIN" \
+  --key team.json --memo-sha3 "$MEMO" --deposit 10 --max-gas 100
+```
+
+以 1 号提案为例，提交后重新获取两份证明。若高度或状态根不一致，请重取。检查完整动作和截止时间后，将返回的 `actionDigest` 设为 `ACTION`。备忘摘要与动作摘要不同。
+
+```bash
+curl -fsS "$URL/chain/app/record/self:$TEAM/dao-config/616374697665/proof?format=cbor" -o config.cbor
+curl -fsS "$URL/chain/app/record/self:$TEAM/dao-proposals/0000000000000001/proof?format=cbor" -o proposal.cbor
+gov_flags=(--ns "self:$TEAM" --instance dao --chain-id "$CHAIN" --url "$URL"
+  --config-proof config.cbor --proposal-proof proposal.cbor --proposal 1
+  --trusted-pk validators.json --min-height "$MIN")
+qtn-cli gov inspect "${gov_flags[@]}"
+```
+
+```bash
+qtn-cli gov vote "${gov_flags[@]}" --key team.json --expect-action "$ACTION" --choice yes --max-gas 1
+```
+
+后续每步都要刷新证明和最低高度。解锁后，使用 `gov execute`，传入相同的证明参数、`--expect-action`、签名密钥和 `--max-gas 5`。解锁前，指定否决人可用 `gov veto` 和 `--max-gas 0`。投票截止且提案已结案后，用 `gov prune --ballot-keys <hex[,hex...]>` 携带上述证明参数，按零手续费清理。原生投票选择 `--role validator` 或 `--role delegator --validator <快照验证者>`。
+
+使用名册时，绑定前先运行 `gov create-roster --instance members --slot 0 --vault-bond 100`。绑定后携带模块配置证明，使用 `gov member --member <id> --member-proof <cbor> --weight <n>` 或 `--remove`。卸载前通过 `gov vault --table ballots --table-proof <collection-proof.cbor> --operation withdraw --amount <空闲额>` 提取空闲 Gas，收取 1 Gas。表证明为 APPC 证明，配置证明对应 `active` 记录。补充余额用 `fund`。最后由团队号主携带新配置证明，运行 `gov uninstall` 并指定 `--max-gas 0`。
+
+### G2 协议操作
+
+在[协议治理网络](qvsp-reference.zh-CN.md#协议治理)上使用 `--ns sys:gov --instance core`。从 `/chain/app/record/sys:gov/config/616374697665/proof` 和 `/chain/app/record/sys:gov/proposals/<id_be64_hex>/proof` 获取正式配置及提案证明，按上文 G1 流程核验并检查内容，每次决策都指定审阅过的动作摘要。用 `gov propose --action` 提交规范编码的 `GovernanceAction::System` 并设置对应的 `--deposit`。L1 采用 `gov vote --role validator`，L2 单独使用 `gov vote --role l2 --choice yes` 或 `no`。审查人使用 `gov review --decision endorse` 或 `veto`。执行后用 `gov complete-roster --roster map.cbor` 交割名录，团队实例用 `gov complete-rotation --credentials keys.cbor` 交割新凭证。
+
+专用命令 `gov propose-upgrade --spec upgrade.cbor --deposit 2000` 接受规范编码的升级计划。安全委热修复使用 `--hotfix --deposit 0`。换届可用 `gov propose-committee --slot ica --members roster.json --threshold 9 --source-epoch 4 --deposit 1000`。名单文件采用由 `[节点号, "账户ID"]` 组成的 JSON 数组，或规范 CBOR 映射。授权默认十四天，可用 `--ttl-ms` 缩短。两条命令仍需与 `gov propose` 相同的链、配置证明、信任锚、高度、密钥和费用参数。交割命令也可使用 `complete-dacme-roster --roster` 和 `complete-cred-rotation --creds`。依赖地标的证明可通过 `--landmark record.cbor` 指定单条记录，并独立固定验证者集或 WOTS 根。
+
+应急限制使用 `gov restrict --restriction restriction.cbor` 并指定配置证明、信任锚、主签名密钥及扣费上限。附加 `--projection claims.cbor --nonce N --out tx.cbor` 可在本地保存已签交易，暂不广播。各参与者独立核对链、动作、签名人、费用和序号，固定审阅过的交易摘要。运行 `gov sign-approval --tx tx.cbor --chain-id "$CHAIN" --expect-digest "$DIGEST" --key member.json --out member.sig`。新 ML-DSA 凭证的持有证明使用同样参数运行 `gov sign-pop`，另加从零开始的 `--index`。重复原命令时去掉 `--out`，按投影顺序提供 `--approvals a.sig,b.sig`，或按凭证顺序提供 `--pops first.sig,second.sig`。其他凭证类型可提供完整的 `--witness bundle.cbor`。各设备自行保管密钥。
+
+将 `TARGET` 设为发布计划中的精确平台标识，`BINARY` 指向本地文件。独立更新 `MIN` 以拒绝过旧的证明。下列命令只做核验。
+
+```bash
+curl -fsS "$URL/chain/app/record/sys:gov/upgrade-plan/616374697665/proof?format=cbor" -o plan.cbor
+qtn-cli gov verify-binary --chain-id "$CHAIN" --trusted-pk validators.json \
+  --min-height "$MIN" --proof plan.cbor --platform "$TARGET" --binary "$BINARY"
+```
+
+### G3 密封投票
+
+在隔离的[密封投票网络](qvsp-reference.zh-CN.md#密封投票)中使用前述固定信任锚的证明参数，每一步都要一起刷新证明。`CONFIG` 和 `PROPOSAL` 分别指向配置和提案的 CBOR 证明文件。`ID` 和 `ACTION` 是审阅过的提案号与动作摘要。`PIN` 是本地验证者集，`MIN` 是独立选定的最低高度，`MPK` 是该提案所用主钥经核验的公钥文件。
+
+1. 团队先用 `gov sample-config --sealed` 生成规则再安装，二类和三类提案使用已有协议实例。提案命令增加 `--sealed --master-key-id "$K" --unlock-utc "$END" --slots 64 --reveal-ms 86400000`。扣费上限须覆盖存储、交易费、提案押金及另行预留的 50 Gas。通过 `gov inspect` 核对主钥、精确截止秒、镜像和归档状态键。
+2. 按 [QVSP 投影格式](api-reference.md#g3-sealed-voting)构造 `mirrors.cbor`，只包含按账户严格递增排列的两项联签声明。在本机准备选票，保护好终端和命令历史。CLI 生成随机盐，保存加密信封和已签交易，此时不广播。
+3. 将相同文件分别交给两家镜像运营者。每家独立核对交易摘要、提案、位置及保管期限，使用自己的密钥签收并返回原始签名。CLI 签名前同步落盘并回读校验。各镜像至少保存完整信封至 `retain_until_ms`。巡检时用相同的证明、目录和摘要参数运行 `gov audit-mirror`，只读检查副本。单次本地巡检失败时应修复副本并收集证据。
+4. 按投影顺序附上两份签名，原样提交已准备的交易。截止后，以 CBOR 获取同一终局根的 `/chain/state/proof/$ARCHIVE_KEY`。若归档不存在，提案人运行 `gov request-pulse`。等待确认归档后，任何账户都可用正式选票证明和原密文提交揭晓。刷新证明，在揭晓结束时执行 `gov execute`，存在时间锁时须在解锁后再次执行。
+
+以下 Bash 示例以 L1 验证者为例。`NONCE` 为其下一笔交易序号，`DIGEST` 是独立核验过的选票交易摘要。各镜像分别使用自己的目录和密钥。
+
+```bash
+trust=(--chain-id "$CHAIN" --trusted-pk "$PIN" --min-height "$MIN" --proposal-proof "$PROPOSAL")
+proposal=(--ns sys:gov --instance core --config-proof "$CONFIG" --proposal "$ID" --expect-action "$ACTION")
+qtn-cli gov vote "${trust[@]}" "${proposal[@]}" --sealed --role validator --choice yes \
+  --projection mirrors.cbor --mpk "$MPK" --ciphertext vote-envelope.cbor --out vote.cbor \
+  --key voter.json --nonce "$NONCE" --max-gas 1
+
+prepared=(--tx vote.cbor --expect-digest "$DIGEST")
+qtn-cli gov sign-approval "${trust[@]}" "${prepared[@]}" --key mirror.json \
+  --mirror-dir "$STORE" --ciphertext vote-envelope.cbor --out mirror.sig
+qtn-cli gov audit-mirror "${trust[@]}" "${prepared[@]}" --mirror-dir "$STORE"
+qtn-cli gov submit-sealed "${trust[@]}" "${prepared[@]}" --url "$URL" --approvals first.sig,second.sig
+
+qtn-cli gov request-pulse "${trust[@]}" "${proposal[@]}" --url "$URL" --key proposer.json \
+  --archive-proof absence.cbor --max-gas 50
+qtn-cli gov reveal "${trust[@]}" "${proposal[@]}" --url "$URL" --key relay.json --max-gas 0 \
+  --voter "$VOTER" --role validator --ballot-proof ballot.cbor --archive-proof inclusion.cbor \
+  --auto-decrypt-from-beacon --mpk "$MPK" --ciphertext vote-envelope.cbor
+```
+
 ---
 
 ## 2. 核心概念与经济模型
@@ -125,7 +236,7 @@ QuantumTrust 已移除 PoW 挖矿能耗损耗，采用 **E-RoT（均衡信任根
   - `15%` → MTC-CT 归档与独立镜像共签池
   - `7%` → 合规与审计国库池（`TREASURY_POOL`，硬顶 `10%`，用于 Track A WebTrust/ETSI 审计与 HSM）
   - `3%` → PKI 误签保险池（`INSURANCE_POOL`，上限为总供应量 **`5%`**，**超额自动永久销毁**且不计入 EMA）
-  - 奖励通过 `tx claim-rewards`（`ClaimStakingRewards`）提取；奖励池余额恒等于“待领取总额 + 取整结转”。L2 签名者已支持通过链上 `RegisterL2Signer` 注册，归档/国库/保险池的自动化拨付逻辑属于主网待办。
+  - 奖励通过 `tx claim-rewards`（`ClaimStakingRewards`）提取；G0 前池余额等于待领总额加取整结转。G0 下两池分别按 L1 与 L2 来源计权，对账还须计入指数储备中的小数和除法余数。L2 签名者已支持通过链上 `RegisterL2Signer` 注册，归档/国库/保险池的自动化拨付逻辑属于主网待办。
 - **风险对称分层质押与罚没（拒绝 veToken 贿选）**：自质押（`bond`）与委托（`delegate`）仅用于 PoS 共识安全与收益分配，**不赠送免费 `Gas`**。L1 验证 / 委托解押冷却期为 **14 天**（`UNBOND_COOLDOWN_MS`，按 BFT 物理时钟 `unbond_unlock_unix_ms` 强制执行，无墙钟测试快照回退为 `604,800` 槽），L2 门限-HSM 签名者（`is_l2_signer = true`）解押冷却期为 **28 天**。违规节点罚没 `50%` 永久销毁 + `50%` 注入 `INSURANCE_POOL`。
 - 仍需为在役 vetKD 主钥背书的成员，冷却期满后执行 `tx claim` 可先领超出最低质押的部分。若仍有解押余额，请在交接完成或冷却期满一天后再次领取，以先到者为准。已禁用的成员无需额外等待交接。
 
@@ -522,6 +633,16 @@ sleep 3
 用 `qtn-cli threshold status --call-id 1 --url URL --chain-id CHAIN --validator-keys keys.json` 核验指定高度的包含证明。固定本地信任的验证者公钥十六进制 JSON 数组，并在 CLI 同目录安装相同版本的 `qtn-validator`。省略密钥列表时输出标明未核验。历史证明不能证明状态仍是最新。部署验证者通过 `QTN_VALIDATOR_SEED` 传入种子。`--key-seed` 只供 `--dev` 使用。
 
 ## 使用注册主钥提取 PQ-vetKD 密钥
+
+申请[QVSP 条件派生](qvsp-reference.zh-CN.md#条件密钥派生)时，先用 `vetkd verify-key --app-use encrypt` 核验目录和活跃主钥，将 `--out` 与 `--record-out` 保存到不同文件。加密时指定 `--chain-id --mpk --master-record --envelope --scope-app` 及各自参数。提取时以 `--app-use extract` 和原主钥标识重新核验，再用 `vetkd request-key --app-envelope <file> --app-read-deps <hex,...>` 提交，按守卫的槽位顺序填写正式状态键。无依赖时省略列表。
+
+### 测试链上的 PQ-II
+
+运行 `qtn-cli pq-ii vectors`，和[浏览器](../sdks/ts/README.md)、[Swift](../sdks/swift/README.md)、[Rust](../sdks/rust/README.md) SDK 比对公开向量。不要向命令传入私密种子。接入前先固定门户配置并验证正式发布。预留押金以及每份根载荷或独立站点的提取费用。另行备份链下密文。提前配置[PQ-II](qvsp-reference.zh-CN.md#pq-ii-设备登录与恢复)守护方式和站点换绑策略。发现意外的换钥申请时，核对终局申请 ID 并在 48 小时内否决。
+
+### 测试组织证书
+
+在已显式启用的隔离链上，RA 用 `qtn-cli ov-ev create-claims` 建表，再以 `claim-prepare` 准备待联署文件。企业用 `claim-inspect` 核对声明和交易 ID，通过 `claim-cosign` 联署。提交并终局后，以同一头的组织和准入证明运行 `claim-verify`。最后用 `request-cert` 提交 CSR 对应的签名订单。详见[命令示例](../crates/qtn-cli/README.md#organization-test-orders)和[授权要求](qvsp-reference.zh-CN.md#组织认证与证书签发)。
 
 用 `threshold status --delivery-out delivery.json` 保存已核验的交付证明。换届后，`vetkd recover-key --delivery delivery.json` 按回执里的执行届次恢复。两步都要提供 `--validator-keys`、`--chain-id` 和 `--call-id`，并安装同版本的本地 `qtn-validator`。精确秒 UTC 加密也应传入 `--master-record`，以便在写盘前检查有效范围。
 

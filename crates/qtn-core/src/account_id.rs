@@ -460,6 +460,7 @@ pub mod serde_u128_nonce {
 // -----------------------------------------------------------------------------
 
 /// Validates and canonicalizes public key bytes:
+/// - `HybridBiometricPq (-65570)`: compressed P-256, ML-DSA-65 and a 32-byte RP hash.
 /// - `MlDsa65PostQuantum (-49)`: exact 1,952-byte FIPS 204 public key.
 /// - `Es256Classical (-7)`: accepts 33 B compressed or 65 B uncompressed SEC1 and returns
 ///   canonical **33-byte compressed SEC1** (`0x02` or `0x03` prefix).
@@ -468,6 +469,22 @@ pub fn canonicalize_public_key_bytes(
     public_key_bytes: &[u8],
 ) -> Result<Vec<u8>, AccountIdError> {
     match alg {
+        CosePasskeyAlg::HybridBiometricPq => {
+            if public_key_bytes.len() != 2017 || public_key_bytes[1985..] == [0; 32] {
+                return Err(AccountIdError::InvalidPublicKey(
+                    "invalid QTN hybrid key or RP hash".into(),
+                ));
+            }
+            validate_canonical_public_key_bytes(
+                CosePasskeyAlg::Es256Classical,
+                &public_key_bytes[..33],
+            )?;
+            validate_canonical_public_key_bytes(
+                CosePasskeyAlg::MlDsa65PostQuantum,
+                &public_key_bytes[33..1985],
+            )?;
+            Ok(public_key_bytes.to_vec())
+        }
         CosePasskeyAlg::MlDsa65PostQuantum => {
             let pk_arr: [u8; PK_BYTES] = public_key_bytes.try_into().map_err(|_| {
                 AccountIdError::InvalidPublicKey(format!(
@@ -490,6 +507,7 @@ pub fn canonicalize_public_key_bytes(
 }
 
 /// Strictly verifies that `public_key_bytes` is already in canonical wire form:
+/// - `HybridBiometricPq (-65570)`: compressed P-256, ML-DSA-65 and a 32-byte RP hash.
 /// - `MlDsa65PostQuantum (-49)`: exact 1,952-byte valid FIPS 204 key.
 /// - `Es256Classical (-7)`: exact **33-byte compressed SEC1** (`0x02` or `0x03` prefix) valid P-256 point.
 pub fn validate_canonical_public_key_bytes(
@@ -497,7 +515,7 @@ pub fn validate_canonical_public_key_bytes(
     public_key_bytes: &[u8],
 ) -> Result<(), AccountIdError> {
     match alg {
-        CosePasskeyAlg::MlDsa65PostQuantum => {
+        CosePasskeyAlg::MlDsa65PostQuantum | CosePasskeyAlg::HybridBiometricPq => {
             let _ = canonicalize_public_key_bytes(alg, public_key_bytes)?;
             Ok(())
         }

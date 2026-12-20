@@ -980,7 +980,7 @@ pub enum CanonicalTxPayload {
         #[cbor(key = 84)]
         ciphertext_digest: ByteArray<32>,
     },
-    /// Any of the 28 `SystemPrimitivePayload` variants without internal transient witness bytes.
+    /// Payloads without internal transient witness bytes, including the QVSP projection.
     Standard {
         #[cbor(key = 1)]
         payload: SystemPrimitivePayload,
@@ -1001,6 +1001,9 @@ pub enum CanonicalTxPayload {
         initial_liquid_uqtn: u64,
     },
     DeriveVetKdIdentityKey {
+        #[cbor(key = 147)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        app_read_deps: Vec<ByteArray<32>>,
         #[cbor(key = 80)]
         scope: VetKdIdentityScope,
         #[cbor(key = 81)]
@@ -1029,6 +1032,12 @@ pub enum CanonicalTxPayload {
         spki_der: Option<ByteBuf>,
     },
     RequestThresholdX509Cert {
+        #[cbor(key = 148)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        org_claim_ref: Option<crate::qvsp::OrgClaimInputRef>,
+        #[cbor(key = 149)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        validity_days_override: Option<u16>,
         #[cbor(key = 70)]
         profile: crate::x509::CertProfile,
         #[cbor(key = 71)]
@@ -1052,7 +1061,42 @@ pub enum CanonicalTxPayload {
 
 impl CanonicalTxPayload {
     pub fn validate_canonical(&self) -> Result<(), String> {
+        if let Self::RequestThresholdX509Cert {
+            org_claim_ref,
+            validity_days_override,
+            shortlived,
+            profile,
+            ..
+        } = self
+        {
+            crate::qvsp::certificate_days(
+                *shortlived,
+                *validity_days_override,
+                org_claim_ref.as_ref(),
+                *profile,
+            )?;
+        }
+        if let Self::DeriveVetKdIdentityKey {
+            scope,
+            app_read_deps,
+            dacme_attestations,
+            ..
+        } = self
+        {
+            scope.validate_app_deps(app_read_deps)?;
+            if scope.app_reference()?.is_some() && !dacme_attestations.is_empty() {
+                return Err("unexpected dACME evidence on application order".into());
+            }
+        }
         if let Self::Standard { payload } = self {
+            if let SystemPrimitivePayload::DeriveVetKdByKey {
+                scope,
+                app_read_deps,
+                ..
+            } = payload
+            {
+                scope.validate_app_deps(app_read_deps)?;
+            }
             if matches!(
                 payload,
                 SystemPrimitivePayload::RegisterAccount { .. }
@@ -1098,7 +1142,7 @@ pub struct TxWitnessEntry {
     #[cbor(key = 3)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dacme_signatures: Vec<ByteBuf>,
-    /// Reserved for `RFC-003` (`QVSP`) multi-party Passkey `AuthWitnessBundle` signatures.
+    /// Canonical auxiliary signatures for QVSP only. The projection remains in the payload.
     #[cbor(key = 4)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qvsp_auth_bundle: Option<ByteBuf>,
@@ -1153,12 +1197,14 @@ impl SignedPasskeyTx {
                 Vec::new(),
             ),
             SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                app_read_deps,
                 scope,
                 sub_identity,
                 tpk,
                 dacme_attestations,
             } => (
                 CanonicalTxPayload::DeriveVetKdIdentityKey {
+                    app_read_deps: app_read_deps.clone(),
                     scope: scope.clone(),
                     sub_identity: sub_identity.clone(),
                     tpk: tpk.clone(),
@@ -1199,6 +1245,8 @@ impl SignedPasskeyTx {
                     .collect(),
             ),
             SystemPrimitivePayload::RequestThresholdX509Cert {
+                org_claim_ref,
+                validity_days_override,
                 profile,
                 uri_sans,
                 email_sans,
@@ -1209,6 +1257,8 @@ impl SignedPasskeyTx {
                 shortlived,
             } => (
                 CanonicalTxPayload::RequestThresholdX509Cert {
+                    org_claim_ref: org_claim_ref.clone(),
+                    validity_days_override: *validity_days_override,
                     profile: *profile,
                     uri_sans: uri_sans.clone(),
                     email_sans: email_sans.clone(),
@@ -1247,7 +1297,9 @@ impl SignedPasskeyTx {
                 signature: self.signature.clone(),
                 initial_pop,
                 dacme_signatures,
-                qvsp_auth_bundle: None,
+                qvsp_auth_bundle: self.qvsp_witness.as_ref().map(|bundle| {
+                    cbor2::to_canonical_vec(bundle).expect("QVSP witness CBOR").into()
+                }),
                 beacon_seed: match &self.payload {
                     SystemPrimitivePayload::SubmitBeaconSeed { ciphertext, .. } => {
                         Some(ciphertext.clone())
@@ -1275,17 +1327,30 @@ fn reattach_dacme(
 }
 
 impl CanonicalTxEntry {
+    fn validate_inputs(&self) -> Result<(), String> {
+        self.payload.validate_canonical()?;
+        if let CanonicalTxPayload::Standard {
+            payload: SystemPrimitivePayload::Qvsp { request },
+        } = &self.payload
+        {
+            request.access_set(self.sender)?;
+        }
+        Ok(())
+    }
+
     /// Reconstructs a full [`SignedPasskeyTx`] by reattaching `w` (used during live block verification).
     pub fn reattach_witness(&self, w: &TxWitnessEntry) -> Result<SignedPasskeyTx, String> {
-        self.payload.validate_canonical()?;
+        self.validate_inputs()?;
         if w.beacon_seed.is_some()
             != matches!(self.payload, CanonicalTxPayload::SubmitBeaconSeed { .. })
         {
             return Err("TX_WITNESS_MISMATCH: beacon seed presence".into());
         }
-        if w.qvsp_auth_bundle.is_some() {
-            return Err("TX_WITNESS_UNSUPPORTED: qvsp_auth_bundle not active in this epoch".into());
-        }
+        let qvsp_witness = w
+            .qvsp_auth_bundle
+            .as_ref()
+            .map(|bytes| crate::qvsp::QvspAuthWitnessBundle::decode(bytes))
+            .transpose()?;
         let payload = match &self.payload {
             CanonicalTxPayload::SubmitBeaconSeed {
                 beacon_round,
@@ -1336,6 +1401,7 @@ impl CanonicalTxEntry {
                 }
             }
             CanonicalTxPayload::DeriveVetKdIdentityKey {
+                app_read_deps,
                 scope,
                 sub_identity,
                 tpk,
@@ -1345,6 +1411,7 @@ impl CanonicalTxEntry {
                     return Err("TX_WITNESS_MISMATCH: unexpected initial_pop".into());
                 }
                 SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                    app_read_deps: app_read_deps.clone(),
                     scope: scope.clone(),
                     sub_identity: sub_identity.clone(),
                     tpk: tpk.clone(),
@@ -1372,6 +1439,8 @@ impl CanonicalTxEntry {
                 }
             }
             CanonicalTxPayload::RequestThresholdX509Cert {
+                org_claim_ref,
+                validity_days_override,
                 profile,
                 uri_sans,
                 email_sans,
@@ -1385,6 +1454,8 @@ impl CanonicalTxEntry {
                     return Err("TX_WITNESS_MISMATCH: unexpected initial_pop".into());
                 }
                 SystemPrimitivePayload::RequestThresholdX509Cert {
+                    org_claim_ref: org_claim_ref.clone(),
+                    validity_days_override: *validity_days_override,
                     profile: *profile,
                     uri_sans: uri_sans.clone(),
                     email_sans: email_sans.clone(),
@@ -1396,6 +1467,7 @@ impl CanonicalTxEntry {
                 }
             }
         };
+        crate::qvsp::check_bundle(&payload, qvsp_witness.as_ref())?;
         Ok(SignedPasskeyTx {
             chain_id: self.chain_id.clone(),
             sender: self.sender,
@@ -1403,12 +1475,13 @@ impl CanonicalTxEntry {
             nonce: self.nonce,
             payload,
             signature: w.signature.clone(),
+            qvsp_witness,
         })
     }
 
     /// Converts into a witness-free [`SignedPasskeyTx`] for deterministic `replay_canonical_block`.
     pub fn into_witness_free_tx(&self) -> Result<SignedPasskeyTx, String> {
-        self.payload.validate_canonical()?;
+        self.validate_inputs()?;
         let payload = match &self.payload {
             CanonicalTxPayload::SubmitBeaconSeed {
                 beacon_round,
@@ -1435,11 +1508,13 @@ impl CanonicalTxEntry {
                 initial_liquid_uqtn: *initial_liquid_uqtn,
             },
             CanonicalTxPayload::DeriveVetKdIdentityKey {
+                app_read_deps,
                 scope,
                 sub_identity,
                 tpk,
                 dacme_attestations,
             } => SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                app_read_deps: app_read_deps.clone(),
                 scope: scope.clone(),
                 sub_identity: sub_identity.clone(),
                 tpk: tpk.clone(),
@@ -1469,6 +1544,8 @@ impl CanonicalTxEntry {
                 spki_der: spki_der.clone(),
             },
             CanonicalTxPayload::RequestThresholdX509Cert {
+                org_claim_ref,
+                validity_days_override,
                 profile,
                 uri_sans,
                 email_sans,
@@ -1478,6 +1555,8 @@ impl CanonicalTxEntry {
                 dacme_attestations,
                 shortlived,
             } => SystemPrimitivePayload::RequestThresholdX509Cert {
+                org_claim_ref: org_claim_ref.clone(),
+                validity_days_override: *validity_days_override,
                 profile: *profile,
                 uri_sans: uri_sans.clone(),
                 email_sans: email_sans.clone(),
@@ -1499,6 +1578,7 @@ impl CanonicalTxEntry {
             nonce: self.nonce,
             payload,
             signature: ByteBuf::new(),
+            qvsp_witness: None,
         })
     }
 

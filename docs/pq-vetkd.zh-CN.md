@@ -63,9 +63,9 @@ qtn-cli vetkd recover-key --mpk mpk.cbor --tsk tsk.cbor --delivery delivery.json
 
 ---
 
-## 2. 五大原生授权作用域（`VetKdIdentityScope`）
+## 2. 授权作用域（`VetKdIdentityScope`）
 
-在 `qtn-core` 中，所有 `PQ-vetKD` 身份都归属于五类强类型链上策略作用域之一（`crates/qtn-core/src/pq_vetkd.rs`）：
+`VetKdIdentityScope` 定义了以下作用域，其中应用作用域须在创世时单独启用。
 
 | 作用域类型 | 规范身份前缀 | 谁可以加密？ | 谁有权提取解密密钥？ | 典型应用场景 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -73,9 +73,20 @@ qtn-cli vetkd recover-key --mpk mpk.cbor --tsk tsk.cbor --delivery delivery.json
 | **`VerifiedDomain`（已核验域名 / 智能体域）** | `"chain:<chain_id>\|dacme:<identity_uri>"` | 任何持有 `MPK`、知道目标域名或智能体 URI 的发送方 | **仅限通过 `dACME` 多视角 DNS / `IdentityRegistry` 证明拥有该域名或 URI 控制权的账户** | 在服务器或 AI 智能体（`agent://...`、`https://...`）首次启动前向其安全投递启动机密 |
 | **`TimeLock`（区块高度时间锁域）** | `"chain:<chain_id>\|timelock:<unlock_height>"` + `sub_identity` | 任何持有 `MPK` 的离线发送方 | 在 `height < unlock_height` 前**全宇宙无人可提取**；到达高度后**任何人均可免许可提取** | 按区块高度解锁的密封竞价、定时披露、失联开关 |
 | **`TimeLockUnixSec`（UTC 物理时间锁域）** | `"chain:<chain_id>\|timelock-utc:<secs>"`（默认子身份 `"public"`） | 任何持有 `MPK` 的离线发送方（指向任意未来 Unix UTC 秒级时间戳，`0 Gas`） | 在 BFT 终局时钟达到 `unlock_unix_secs * 1000` 前返回 `HTTP 425 Too Early`；到点后**任何人可免许可提取**（首次 `--public-tpk` 提取一次写死归档入 `NS_BEACON`，纯格载荷 `29,568 B`；`GET /chain/timelock/utc/{secs}` 返回 JSON 带 `Cache-Control: public, max-age=60` + `Vary: Accept`，原始 CBOR `?format=cbor` 带 `Cache-Control: public, max-age=31536000, immutable`） | 后量子 `tlock`、定时安全漏洞/新闻解禁、密封治理投票、UTC 定时揭盲 |
+| **`AppStateGuarded`** | `chain:<chain_id>\|app:self:<AccountId>:<slug>:<instance>:<policy>` | 持有已验证活跃身份主钥公钥的发送方 | 经[QVSP](qvsp-reference.zh-CN.md#条件密钥派生)读取守卫授权的申请人，限 Simplex 私有传输 | 团队文档 |
 | **`BeaconRound`（共识强信标保留域）** | `"chain:<chain_id>\|beacon-round:<round>"`（默认子身份 `"seed"`） | 已认证 L1 验证者（`beacon_l1_validators`，质押 `>= 10 QTN`）向 `NS_BEACON_BUF` 提交加密 32 B 随机熵种子 | **仅限共识内核自动触发（`0 Gas`）**，采用确定性公开传输密钥对 `tpk_pub`（`derive_public_transport_keypair`）；外部用户交易直接拒绝（`VETKD_RESERVED_BEACON_SCOPE`） | 跨签名子集结果恒定一致的后量子强随机信标（`StrongBeacon`） |
 
+[团队投票表](qvsp-reference.zh-CN.md#团队透明投票)和永久名册不能作为条件派生的目标或依赖。公开表决结论不包含解密授权。
+
+启用[协议治理](qvsp-reference.zh-CN.md#协议治理)后，同团队正式提案行可作为具名活跃主钥的读取依赖。只有已执行的限定授权可授予指定受益人和以斜线分隔的前缀。释放前再次检查取消状态和紧急暂停。普通表态、选票和成员表不能授予访问权。
+
+[密封投票](qvsp-reference.zh-CN.md#密封投票)使用活跃的具名 UTC 主钥、固定长度明文和既有公共身份。验证方绑定精确主钥及截止秒，解密后核对选票承诺。同秒另一把主钥的公共归档不能替代。
+
 ---
+
+[组织测试配置](qvsp-reference.zh-CN.md#创世名录和固定模板)为审计记录保留 `chain:<chain_id>|app:sys:ra:audit-access:2:1`。仅允许具名身份主钥。子身份首段必须与获批的 RA slug 完全相同。
+
+[PQ-II](qvsp-reference.zh-CN.md#pq-ii-设备登录与恢复)库使用号主的 `AccountPrivate` 作用域。新加密先验证身份目录，保留主钥 ID、类型化头部和完整密文。换机后验证信封，再向原主钥提交新生成的内联传输公钥。多次合法提取的密钥字节即使不同，解封所得载荷也相同。
 
 ## 3. 核心原理图解：为什么离线能加密、节点也偷看不到密钥？
 

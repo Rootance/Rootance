@@ -125,6 +125,7 @@ const META_PREFIX_ANCHOR: u8 = 1;
 const META_PREFIX_GENESIS_DIGEST: u8 = 2;
 const META_PREFIX_MTC_AUX: u8 = 3;
 const META_PREFIX_LANDMARK: u8 = 4;
+const META_PREFIX_G0: u8 = 5;
 
 fn meta_landmark_index_key() -> U64 {
     U64::new(META_PREFIX_LANDMARK, 0)
@@ -2406,6 +2407,118 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         &self,
         chain: &mut QuantumTrustChain,
     ) -> Result<Option<CommitAnchor>, String> {
+        if self
+            .try_head_meta_ref()?
+            .get(&U64::new(META_PREFIX_G0, 0))
+            .is_some()
+        {
+            return Err("validator keys required to restore a G0 approval".into());
+        }
+        self.restore_with_plan(chain, None).await
+    }
+
+    /// Keep the signed genesis immutable. A separate, atomically synced
+    /// authorization is rechecked against the pinned voters on every boot.
+    pub async fn restore_validator_state(
+        &mut self,
+        chain: &mut QuantumTrustChain,
+        genesis: [u8; 32],
+        validators: &[[u8; qtn_core::ring::PK_BYTES]],
+        import: Option<&[u8]>,
+        withdraw: Option<[u8; 32]>,
+    ) -> Result<Option<CommitAnchor>, String> {
+        use qtn_core::stake::G0Approval;
+        let key = U64::new(META_PREFIX_G0, 0);
+        let saved = self.try_head_meta_ref()?.get(&key).cloned();
+        if import.is_some() && withdraw.is_some() {
+            return Err("choose one G0 operation".into());
+        }
+        let Some(bytes) = saved.as_deref().or(import) else {
+            if withdraw.is_some() {
+                return Err("no G0 approval to withdraw".into());
+            }
+            return self.restore_chain_state(chain).await;
+        };
+        if self
+            .try_head_meta_ref()?
+            .get(&meta_genesis_digest_key())
+            .map(Vec::as_slice)
+            != Some(genesis.as_slice())
+        {
+            return Err("G0 genesis differs from durable genesis".into());
+        }
+        let approval = G0Approval::verify(bytes, genesis, validators)?;
+        let digest = approval.digest()?;
+        if let Some(other) = import.filter(|_| saved.is_some()) {
+            if G0Approval::verify(other, genesis, validators)?.digest()? != digest {
+                return Err("conflicting G0 approval".into());
+            }
+        }
+        let head = self
+            .commit_anchor
+            .as_ref()
+            .ok_or("G0 import requires durable H-1")?;
+        let at_parent = head.height.checked_add(1) == Some(approval.plan.height)
+            && head.header_hash == approval.plan.parent;
+        if (saved.is_none() && !at_parent)
+            || (withdraw.is_some() && (!at_parent || withdraw != Some(digest)))
+        {
+            return Err("G0 import or withdrawal requires the exact approved H-1 parent".into());
+        }
+        if at_parent && withdraw.is_none() {
+            use qtn_core::chain_kernel::{derive_account_id, CosePasskeyAlg};
+            for key in validators {
+                let id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, key, 0);
+                if approval
+                    .plan
+                    .mapping
+                    .accounts
+                    .get(&id)
+                    .is_none_or(|s| s.l1_self == 0)
+                {
+                    return Err("G0 plan missing validator L1 bond".into());
+                }
+            }
+        }
+        let plan = if withdraw.is_some() {
+            None
+        } else {
+            Some(&approval.plan)
+        };
+        // Restore validates the mapping on H-1 and the committed plan digest
+        // from H onward. Never publish metadata on a failed reconciliation.
+        let restored = self.restore_with_plan(chain, plan).await?;
+        if at_parent && withdraw.is_none() {
+            let mapping = &approval.plan.mapping;
+            for (&id, reg) in &chain.l2_signers {
+                if reg.active
+                    && mapping
+                        .accounts
+                        .get(&id)
+                        .is_none_or(|s| s.l2_self < qtn_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN)
+                {
+                    return Err("G0 plan missing active signer L2 bond".into());
+                }
+            }
+        }
+        if saved.is_none() || withdraw.is_some() {
+            let meta = self.head_meta.as_mut().ok_or("missing G0 metadata")?;
+            if withdraw.is_some() {
+                meta.remove(&key);
+            } else {
+                meta.put(key, bytes.to_vec());
+            }
+            self.head_dirty = true;
+            self.flush_head().await?;
+        }
+        Ok(restored)
+    }
+
+    async fn restore_with_plan(
+        &self,
+        chain: &mut QuantumTrustChain,
+        plan: Option<&qtn_core::stake::StakeCutover>,
+    ) -> Result<Option<CommitAnchor>, String> {
         let db = self.try_db_ref()?;
         let Some(anchor) = self.commit_anchor.clone() else {
             return Ok(None);
@@ -2413,9 +2526,15 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         if anchor.height == 0 && db.is_empty() {
             return Ok(None);
         }
-        let static_anchor = self
+        let mut static_anchor = self
             .genesis_static_anchor()?
             .ok_or("corrupt store: CommitAnchor exists without GenesisStaticAnchor in HeadMeta")?;
+        if let Some(plan) = plan {
+            if static_anchor.g0_cutover.is_some() {
+                return Err("G0 already pinned in genesis".into());
+            }
+            static_anchor.g0_cutover = Some(Box::new(plan.clone()));
+        }
 
         let mut entries: Vec<([u8; 32], Vec<u8>)> = Vec::new();
         {
@@ -3730,6 +3849,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             .await?
             .ok_or("missing slot")?;
         let mut keys = vec![global_state_key(), comm_state_key(slot)];
+        // Only rotation and self-test authorization depend on the mandate.
+        let mut rotation_proof = id == 0 && history.is_none() && state.pending_reshare.is_some();
         if slot == ThresholdKeySlot::VetKd && id == 0 {
             keys.push(qtn_core::state_delta::vetkd_directory_state_key());
             keys.extend(masters.iter().map(qtn_core::state_delta::vetkd_master_state_key));
@@ -3817,13 +3938,29 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                     &e.context.key_id,
                 ));
             }
+            rotation_proof = e.self_test.as_ref().is_some_and(|t| t.rotation.is_some());
+            if let Some(app) = call.app_derivation(&e.context.chain_id)? {
+                self.extend_app_proof_keys(&app, &mut keys).await?;
+            }
             if let Some(spec) = &e.spec {
+                if let Some(org) = &spec.org_claim_ref {
+                    keys.extend(org.input().state_keys()?);
+                }
                 let k = qtn_core::mtc_plants::cert_smt_key(
                     &spec.issuer_ski,
                     &spec.registration.serial_bytes,
                 );
                 keys.push(cert_state_key(&k));
                 keys.extend(spec.uri_sans.iter().map(|s| ident_state_key(s)));
+            }
+        }
+        if rotation_proof {
+            if let Some(g) = self
+                .get_global_economics()
+                .await?
+                .and_then(|v| v.qvsp.and_then(|q| q.g2_at(v.height)))
+            {
+                keys.extend(qtn_core::qvsp::ActiveCommitteeMandate::keys(g, slot)?);
             }
         }
         keys.sort_unstable();
@@ -3837,6 +3974,57 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             proofs.insert(k, p);
         }
         Ok((anchor.height, proofs))
+    }
+
+    async fn extend_app_proof_keys(
+        &self,
+        app: &qtn_core::qvsp::AppDerivation<'_>,
+        keys: &mut Vec<[u8; 32]>,
+    ) -> Result<(), String> {
+        use qtn_core::qvsp::{app_collection_state_key, AppValue, GuardNode};
+        let collection = app.target.key()?;
+        keys.push(collection);
+        keys.extend(app.deps.iter().map(|k| **k));
+        // Always return a proven exclusion for a missing collection. A
+        // receipt witness can outlive the original grant.
+        if let Some(raw) = self.get_raw_state(&collection).await? {
+            let DecodedStateEntry::App(AppValue::Collection(row)) =
+                decode_state_db_entry(&collection, &raw)?
+            else {
+                return Err("wrong app descriptor".into());
+            };
+            if let Some(policy) = row.spec.vetkd_read_guard {
+                for node in policy.nodes {
+                    match node {
+                        GuardNode::DepRecordActive {
+                            dep_idx,
+                            expected_ns_owner,
+                            expected_collection_slug,
+                            ..
+                        } if usize::from(dep_idx) < app.deps.len() => {
+                            keys.push(app_collection_state_key(
+                                expected_ns_owner.as_ref().unwrap_or(&app.target.ns_owner),
+                                &expected_collection_slug,
+                            )?);
+                        }
+                        GuardNode::OwnsVerifiedIdentity { identity_uri, .. } => {
+                            let k = ident_state_key(&identity_uri);
+                            keys.push(k);
+                            if let Some(raw) = self.get_raw_state(&k).await? {
+                                let DecodedStateEntry::Identity { registration, .. } =
+                                    decode_state_db_entry(&k, &raw)?
+                                else {
+                                    return Err("wrong identity proof".into());
+                                };
+                                keys.push(cert_state_key(&registration.record_key));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub async fn get_committee_epoch(
@@ -4246,6 +4434,9 @@ mod tests {
     use rand::SeedableRng;
     use rand_chacha::ChaCha20Rng;
 
+    mod g0;
+    mod qvsp_org;
+
     fn make_small_chain(seed: u64) -> QuantumTrustChain {
         let mut rng = ChaCha20Rng::seed_from_u64(seed);
         let (tr, reps) = run_distributed_keygen("qmdb-test-ica", 2, 3, &mut rng);
@@ -4345,10 +4536,16 @@ mod tests {
                 minted_gas: 5,
                 received_gas: 0,
                 guardian_account: None,
+                guardian_policy_ref: None,
+                pending_recovery: None,
+                recovery_frozen_until_unix_ms: 0,
                 is_l2_signer: false,
                 randao_nonce: 0,
                 randao_commit: [0; 32].into(),
                 unbond_unlock_unix_ms: 0,
+                stake_sheet: None,
+                locked_governance_gas: 0,
+                locked_storage_gas: 0,
             };
             let key = acct_state_key(&account.account_id);
             let value = qtn_core::state_delta::encode_acct_value(&account).unwrap();
@@ -4402,6 +4599,281 @@ mod tests {
     }
 
     #[test]
+    fn qvsp_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
+        use qtn_core::qvsp::{
+            BondAccountingMode, CollectionRef, MutationMode, NamespaceOwner, QvspAction,
+            CollectionPolicy, GuardNode, QvspRequest, RecordInput, SubjectRef, VerifyGuard,
+            FORMAL_SLOT, STAGED_SLOT,
+        };
+        use qtn_core::state_delta::{vetkd_budget_state_key, TAG_APP_COLLECTION, TAG_APP_RECORD};
+        use qtn_core::threshold::VetKdPolicy;
+
+        deterministic::Runner::seeded(0x90DB_C001).start(|context| async move {
+            let mut chain = make_small_chain(46);
+            let mut snap = chain.export_ledger_snapshot();
+            snap.schedule_qvsp(1).unwrap();
+            snap.schedule_qvsp_q1(1).unwrap();
+            snap.schedule_qvsp_q2(1, true).unwrap();
+            snap.threshold_accounting.vetkd_policy = Some(VetKdPolicy::at_height(1).unwrap());
+            let budget = vetkd_budget_state_key(&snap.threshold_accounting.master.master_key_id);
+            chain.restore_ledger_snapshot(snap).unwrap();
+
+            let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[0x5D; 32]);
+            let pk = pk.into_bytes();
+            let alg = CosePasskeyAlg::MlDsa65PostQuantum;
+            let owner = derive_account_id(alg, &pk, 0);
+            chain
+                .apply_system_op(SystemOp::RegisterAccount {
+                    account: owner,
+                    add_bond_uqtn: 100 * MICRO_QTN,
+                    add_liquid_uqtn: 500 * MICRO_QTN,
+                    credential: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
+                        cred_id: "owner".into(),
+                        alg,
+                        public_key_bytes: pk.to_vec().into(),
+                    },
+                    derivation_nonce: 0,
+                    pq_lock: true,
+                })
+                .unwrap();
+            let mut store = QtnStorageEngine::open_simulation(context.child("q0"), "qvsp")
+                .await
+                .unwrap();
+            let genesis = [0x35; 32];
+            store.seed_genesis_if_empty(&chain, genesis).await.unwrap();
+            let sign =
+                |nonce, payload| sign_passkey_tx(owner, "owner", nonce, payload, Some(&sk), None);
+            let mint = sign(
+                1,
+                SystemPrimitivePayload::BurnQtnForGas {
+                    recipient: owner,
+                    gas_amount: 200,
+                    max_burn_uqtn: 100 * MICRO_QTN,
+                },
+            );
+            let reference = |slug: &str, id: u64| CollectionRef {
+                ns_owner: NamespaceOwner::Account {
+                    owner_account: owner,
+                },
+                collection_slug: slug.to_owned(),
+                expected_instance_id: id,
+                expected_policy_seq: u64::from(id != 0),
+            };
+            let request = |nonce, slug, id, action| {
+                sign(
+                    nonce,
+                    SystemPrimitivePayload::Qvsp {
+                        request: Box::new(QvspRequest {
+                            target: reference(slug, id),
+                            action,
+                            projection: Default::default(),
+                            read_collections: vec![],
+                            max_debit_gas: 200,
+                        }),
+                    },
+                )
+            };
+            let create = |mutation_mode| QvspAction::CreateAppCollection {
+                org_template: None,
+                mutation_mode,
+                bond_mode: BondAccountingMode::RecordCreatorPayer,
+                vault_bond_gas: 0,
+            };
+            let value = RecordInput {
+                record_key: b"team:key".to_vec().into(),
+                expected_seq_no: 0,
+                schema_id: [1; 32].into(),
+                expires_at_unix_ms: 0,
+                attrs: vec![],
+                body: vec![2; 250].into(),
+            };
+            let dep = reference("a", 1)
+                .record_key(FORMAL_SLOT, b"team:key")
+                .unwrap();
+            // A proof that predates this block cannot satisfy a current guard.
+            let (_, old_proof) = store.prove_state_key(&dep).await.unwrap();
+            let uri = "urn:qvsp:reader";
+            let read = VerifyGuard {
+                nodes: vec![
+                    GuardNode::DepRecordActive {
+                        dep_idx: 0,
+                        expected_ns_owner: None,
+                        expected_collection_slug: "a".into(),
+                        expected_instance_id: 1,
+                        expected_policy_seq: 1,
+                        pinned_record_key: Some(b"team:key".to_vec().into()),
+                        expected_schema_id: Some([1; 32].into()),
+                    },
+                    GuardNode::VetKdSubIdPrefixKey {
+                        dep_idx: 0,
+                        delimiter: b'/',
+                        key_delimiter: b':',
+                    },
+                    GuardNode::AllOf {
+                        children: vec![0, 1],
+                    },
+                    GuardNode::OwnsVerifiedIdentity {
+                        subject: SubjectRef::TxSender,
+                        identity_uri: uri.into(),
+                    },
+                    GuardNode::AnyOf {
+                        children: vec![2, 3],
+                    },
+                ],
+            };
+            let mut docs = reference("docs", 3);
+            docs.expected_policy_seq = 2;
+            let (tpk, _) = qtn_core::pq_vetkd::generate_transport_keypair(
+                &mut ChaCha20Rng::seed_from_u64(547),
+            );
+            let txs = vec![
+                mint,
+                request(2, "a", 0, create(MutationMode::MonotonicSeq)),
+                request(
+                    3,
+                    "a",
+                    1,
+                    QvspAction::PutAppRecord {
+                        value: value.clone(),
+                    },
+                ),
+                request(
+                    4,
+                    "b",
+                    0,
+                    create(MutationMode::TimelockStaged { delay_ms: 10_000 }),
+                ),
+                request(5, "b", 2, QvspAction::StageAppRecord { value }),
+                request(6, "docs", 0, create(MutationMode::MonotonicSeq)),
+                request(7, "docs", 3, QvspAction::UpdateAppPolicy {
+                    policy: CollectionPolicy {
+                        write: VerifyGuard::owner(owner),
+                        revoke_or_delete: None,
+                        veto: None,
+                        vetkd_read_guard: Some(read),
+                    },
+                }),
+                sign(8, SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                    app_read_deps: vec![dep.into()],
+                    scope: docs.into(),
+                    sub_identity: "team/doc".into(),
+                    tpk,
+                    dacme_attestations: vec![],
+                }),
+            ];
+            let prepared = chain
+                .prepare_simplex_block(
+                    AccountId::GATEWAY_PROPOSER,
+                    1,
+                    2000,
+                    1,
+                    [9; 32],
+                    vec![],
+                    txs,
+                )
+                .unwrap();
+            let (token, roots) = store
+                .prepare_speculative_block(genesis, 1, prepared.state_delta())
+                .await
+                .unwrap();
+            let (block, delta) = chain
+                .finalize_prepared_simplex_block(prepared, Some(roots))
+                .unwrap();
+            let mut header = block.to_standalone_simplex_header([0; 32], 0, None);
+            header.parent_header_log_root = ByteArray::new(store.header_log().root_hash());
+            let digest = header.simplex_digest();
+            store
+                .register_speculative_block(token, digest, block.header_hash())
+                .unwrap();
+            store
+                .commit_block(
+                    FinalizedBlockArchive {
+                        ledger_block: &block,
+                        simplex_digest: digest,
+                        simplex_block: b"q0",
+                        certificate: b"cert",
+                        certified_digest: digest,
+                    },
+                    &delta,
+                )
+                .await
+                .unwrap();
+            drop(store);
+            let reopened = QtnStorageEngine::open_simulation(context.child("q0_reopen"), "qvsp")
+                .await
+                .unwrap();
+            for (key, tag) in [
+                (budget, 0x12),
+                (reference("a", 1).key().unwrap(), TAG_APP_COLLECTION),
+                (
+                    reference("a", 1)
+                        .record_key(FORMAL_SLOT, b"team:key")
+                        .unwrap(),
+                    TAG_APP_RECORD,
+                ),
+                (
+                    reference("b", 2)
+                        .record_key(STAGED_SLOT, b"team:key")
+                        .unwrap(),
+                    TAG_APP_RECORD,
+                ),
+            ] {
+                let (root, proof) = reopened.prove_state_key(&key).await.unwrap();
+                assert_eq!(<[u8; 32]>::from(root), block.state_root);
+                let value = proof.verify(&key, &root).unwrap().unwrap();
+                assert_eq!(value[0], tag);
+                qtn_core::state_delta::decode_state_db_entry(&key, value).unwrap();
+            }
+            let mut restored = make_small_chain(46);
+            reopened
+                .restore_chain_state(&mut restored)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(restored.v8_state_root(), chain.v8_state_root());
+            assert_eq!(restored.qvsp_economics(), chain.qvsp_economics());
+            assert!(restored.accounts[&owner].locked_storage_gas > 0);
+            assert_eq!(restored.accounts[&owner], chain.accounts[&owner]);
+            let call = &restored.pending_syscalls[0];
+            let global = reopened.get_global_economics().await.unwrap().unwrap();
+            let app = call.app_derivation(&restored.chain_id).unwrap().unwrap();
+            let mut app_keys = Vec::new();
+            reopened
+                .extend_app_proof_keys(&app, &mut app_keys)
+                .await
+                .unwrap();
+            let mut proofs = BTreeMap::new();
+            for key in app_keys {
+                proofs.insert(key, reopened.prove_state_key(&key).await.unwrap().1);
+            }
+            let head = crate::authorization::VerifiedHead::for_app_proof_test(
+                restored.export_genesis_static_anchor(),
+                None,
+                block.height,
+                block.state_root,
+            );
+            let check = |p: &BTreeMap<_, _>| head.check_app_release(call, &global, None, p);
+            check(&proofs).unwrap();
+            let uri_key = qtn_core::state_delta::ident_state_key(uri);
+            let excluded = proofs.remove(&uri_key).unwrap();
+            assert!(
+                check(&proofs).is_err(),
+                "an absent proof is not an exclusion"
+            );
+            proofs.insert(uri_key, excluded);
+            let current = proofs.insert(dep, old_proof).unwrap();
+            assert!(check(&proofs).is_err(), "cannot mix state roots");
+            proofs.insert(dep, current);
+            proofs.remove(&reference("a", 1).key().unwrap());
+            assert!(
+                check(&proofs).is_err(),
+                "missing dependency collection proof"
+            );
+        });
+    }
+
+    #[test]
     fn four_pillar_storage_engine_speculative_pipeline_proofs_and_cold_restart() {
         let runner = deterministic::Runner::seeded(0x90DB_0002);
         runner.start(|context| async move {
@@ -4417,6 +4889,7 @@ mod tests {
                     add_bond_uqtn: 100 * MICRO_QTN,
                     add_liquid_uqtn: 500 * MICRO_QTN,
                     credential: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: "alice-0".into(),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
                         public_key_bytes: alice_pk_bytes.into(),
@@ -4734,6 +5207,7 @@ mod tests {
                     add_bond_uqtn: 1_000 * MICRO_QTN,
                     add_liquid_uqtn: 500 * MICRO_QTN,
                     credential: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: "alice-0".into(),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
                         public_key_bytes: alice_pk_bytes.into(),
@@ -5192,6 +5666,7 @@ mod tests {
                     add_bond_uqtn: 100 * MICRO_QTN,
                     add_liquid_uqtn: 500 * MICRO_QTN,
                     credential: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: "alice-0".into(),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
                         public_key_bytes: alice_pk_bytes.into(),
@@ -5470,12 +5945,15 @@ mod tests {
         use qtn_core::threshold::{Accounting, MasterUsage, MASTER_LIMIT};
 
         let mut g = GlobalEconomicsState {
+            governed_dacme: None,
             height: 10,
             last_block_timestamp_ms: 20_000,
             total_liquid_and_locked_supply_uqtn: 0,
             cumulative_burned_uqtn: 0,
             cumulative_slashed_uqtn: 0,
             total_gas_supply: 0,
+            g0: None,
+            qvsp: None,
             cumulative_gas_minted: 0,
             cumulative_gas_consumed: 0,
             cumulative_gas_refunded: 0,

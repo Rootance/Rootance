@@ -120,6 +120,7 @@ fn register_pq_account(
             add_bond_uqtn: bond_uqtn,
             add_liquid_uqtn: liquid_uqtn,
             credential: PasskeyCredential {
+                webauthn_rp_id_sha256: None,
                 cred_id: cred_id.into(),
                 alg: CosePasskeyAlg::MlDsa65PostQuantum,
                 public_key_bytes: ByteBuf::from(pk_bytes.to_vec()),
@@ -2197,6 +2198,7 @@ fn setup_2_of_4_l2_committee(
                 add_bond_uqtn: 5_000 * MICRO_QTN,
                 add_liquid_uqtn: 0,
                 credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: format!("l2-p4-{i}"),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: ByteBuf::from(pk_bytes.to_vec()),
@@ -2909,15 +2911,24 @@ fn key_scoped_timelock_utc_archive_isolation_and_replay() {
 
 #[test]
 fn registered_master_signed_order_authorization_delivery_archive_and_replay() {
-    exercise_registered_master(false);
+    exercise_registered_master(false, false);
 }
 
 #[test]
 fn registered_beacon_with_exhausted_k0_settles_and_replays() {
-    exercise_registered_master(true);
+    exercise_registered_master(true, false);
 }
 
-fn exercise_registered_master(beacon: bool) {
+#[test]
+fn qvsp_guarded_identity_delivery_after_deletion_and_historical_challenge() {
+    exercise_registered_master(false, true);
+}
+
+fn exercise_registered_master(beacon: bool, app: bool) {
+    use qtn_core::qvsp::{
+        AppBlueprint, BondAccountingMode, CollectionDraft, CollectionPolicy, CollectionRef,
+        GuardNode, MutationMode, NamespaceOwner, QvspAction, QvspRequest, SubjectRef, VerifyGuard,
+    };
     use fips204::traits::Signer;
     use qtn_core::{
         p2p_node::sign_threshold_vote,
@@ -2936,7 +2947,16 @@ fn exercise_registered_master(beacon: bool) {
         span_years: 2,
         tiered: true,
     };
-    let purpose = if beacon {
+    if app {
+        let mut start = c.export_ledger_snapshot();
+        start.schedule_qvsp(1).unwrap();
+        start.schedule_qvsp_q1(1).unwrap();
+        start.schedule_qvsp_q2(1, false).unwrap();
+        c.restore_ledger_snapshot(start).unwrap();
+    }
+    let purpose = if app {
+        Purpose::Identity
+    } else if beacon {
         Purpose::Beacon { first: 1 }
     } else {
         utc
@@ -3126,7 +3146,36 @@ fn exercise_registered_master(beacon: bool) {
         }
         block
     };
-    let scope = if beacon {
+    let target = CollectionRef {
+        ns_owner: NamespaceOwner::Account {
+            owner_account: alice,
+        },
+        collection_slug: "docs".into(),
+        expected_instance_id: 1,
+        expected_policy_seq: 1,
+    };
+    let app_tx = |nonce, target, action| {
+        let request = QvspRequest {
+            target,
+            action,
+            projection: Default::default(),
+            read_collections: vec![],
+            max_debit_gas: 100,
+        };
+        sign_passkey_tx(
+            alice,
+            "alice",
+            nonce,
+            SystemPrimitivePayload::Qvsp {
+                request: Box::new(request),
+            },
+            Some(&sk),
+            None,
+        )
+    };
+    let scope = if app {
+        VetKdIdentityScope::from(target.clone())
+    } else if beacon {
         VetKdIdentityScope::BeaconRound { round: 1 }
     } else {
         VetKdIdentityScope::TimeLockUnixSec {
@@ -3134,7 +3183,18 @@ fn exercise_registered_master(beacon: bool) {
         }
     };
     let tag = scope.canonical_scope_for_chain(&c.chain_id);
-    let sub = if beacon { "seed" } else { "public" };
+    let sub = if app {
+        "team/doc"
+    } else if beacon {
+        "seed"
+    } else {
+        "public"
+    };
+    let (tpk, tsk) = if app {
+        qtn_core::pq_vetkd::generate_transport_keypair(&mut rng)
+    } else {
+        derive_public_transport_keypair(&c.chain_id, &tag, sub)
+    };
     let plaintext: &[u8] = if beacon {
         &[17; 32]
     } else {
@@ -3175,27 +3235,111 @@ fn exercise_registered_master(beacon: bool) {
             .contains("BEACON_MASTER_ROUND_IN_PROGRESS"));
         blocks.push(next(&mut c, vec![], vec![]));
     } else {
+        let mut txs = vec![];
+        if app {
+            let doc = CollectionDraft {
+                slug: "docs".into(),
+                mutation_mode: MutationMode::MonotonicSeq,
+                bond_mode: BondAccountingMode::RecordCreatorPayer,
+                initial_vault_gas: 0,
+                max_record_bytes: 4096,
+                policy: CollectionPolicy {
+                    write: VerifyGuard::owner(alice),
+                    revoke_or_delete: Some(VerifyGuard::owner(alice)),
+                    veto: None,
+                    vetkd_read_guard: Some(VerifyGuard {
+                        nodes: vec![
+                            GuardNode::CallerMatches {
+                                subject: SubjectRef::PinnedAccount { account: alice },
+                            },
+                            GuardNode::DepRecordActive {
+                                dep_idx: 0,
+                                expected_ns_owner: None,
+                                expected_collection_slug: "docs".into(),
+                                expected_instance_id: 0,
+                                expected_policy_seq: 0,
+                                pinned_record_key: Some(b"disabled".to_vec().into()),
+                                expected_schema_id: None,
+                            },
+                            GuardNode::Not { child: 1 },
+                            GuardNode::AllOf {
+                                children: vec![0, 2],
+                            },
+                        ],
+                    }),
+                },
+            };
+            txs.push(app_tx(
+                1,
+                CollectionRef {
+                    expected_instance_id: 0,
+                    expected_policy_seq: 0,
+                    ..target.clone()
+                },
+                QvspAction::ApplyAppBlueprint {
+                    blueprint: AppBlueprint {
+                        collections: vec![doc],
+                        initial_records: vec![],
+                    },
+                },
+            ));
+        }
         let tx = sign_passkey_tx(
             alice,
             "alice",
-            1,
+            if app { 2 } else { 1 },
             SystemPrimitivePayload::DeriveVetKdByKey {
+                app_read_deps: if app {
+                    vec![target
+                        .record_key(qtn_core::qvsp::FORMAL_SLOT, b"disabled")
+                        .unwrap()
+                        .into()]
+                } else {
+                    vec![]
+                },
                 master_key_id: key.into(),
                 scope: scope.clone(),
-                sub_identity: String::new(),
-                transport: TransportKeyRef::PublicDeterministic,
+                sub_identity: if app { sub.into() } else { String::new() },
+                transport: if app {
+                    TransportKeyRef::Inline { tpk: tpk.clone() }
+                } else {
+                    TransportKeyRef::PublicDeterministic
+                },
             },
             Some(&sk),
             None,
         );
-        blocks.push(next(&mut c, vec![register], vec![tx]));
+        assert_eq!(tx.split_witness().0.tx_id(), tx.signing_digest());
+        if app {
+            let mut other = tx.clone();
+            let SystemPrimitivePayload::DeriveVetKdByKey { app_read_deps, .. } = &mut other.payload
+            else {
+                unreachable!()
+            };
+            app_read_deps.clear();
+            assert_ne!(other.signing_digest(), tx.signing_digest());
+        }
+        txs.push(tx);
+        blocks.push(next(&mut c, vec![register], txs));
     }
     let call = c.pending_syscalls[0].clone();
     let e = call.execution().unwrap();
     assert_eq!(e.context.key_id.as_slice(), key);
+    if app {
+        assert_eq!(
+            call.app_derivation(&c.chain_id)
+                .unwrap()
+                .unwrap()
+                .deps
+                .len(),
+            1
+        );
+    }
     assert_eq!(
         e.registered_hold,
-        Some(if beacon {
+        Some(if app {
+            RegisteredHold::NewIdentity
+        } else if beacon {
             RegisteredHold::Scheduled
         } else {
             RegisteredHold::Pooled
@@ -3204,7 +3348,7 @@ fn exercise_registered_master(beacon: bool) {
     assert_eq!(c.vetkd_masters[&key].budget.pending, 5);
     assert_eq!(
         c.vetkd_masters[&key].budget.retry_pool,
-        budget.retry_pool - if beacon { 0 } else { 4 }
+        budget.retry_pool - if beacon || app { 0 } else { 4 }
     );
     let k0 = c.threshold_accounting.clone();
     assert_eq!(k0.vetkd_budget().unwrap().unwrap().pending, 0);
@@ -3242,14 +3386,36 @@ fn exercise_registered_master(beacon: bool) {
             action,
         },
     };
-    blocks.push(next(
-        &mut c,
-        vec![cmd(Action::AuthorizeVetKdAttempt {
-            signers: ids.clone(),
-            votes: votes("AuthorizeVetKdAttempt", &auth.authorization_id),
-        })],
-        vec![],
-    ));
+    let authorize = cmd(Action::AuthorizeVetKdAttempt {
+        signers: ids.clone(),
+        votes: votes("AuthorizeVetKdAttempt", &auth.authorization_id),
+    });
+    let delete = || app_tx(3, target.clone(), QvspAction::DeleteAppCollection);
+    if app {
+        let before = c.export_ledger_snapshot();
+        next(&mut c, vec![], vec![delete()]);
+        let h = c.height + 1;
+        let err = c
+            .execute_simplex_block_with_randao(
+                alice,
+                h,
+                c.genesis_unix_ms + h * 2000,
+                h,
+                [h as u8; 32],
+                Some(derive_randao_step(
+                    &randao_seed,
+                    &c.chain_id,
+                    alice,
+                    c.accounts[&alice].randao_nonce,
+                )),
+                vec![authorize.clone()],
+                vec![],
+            )
+            .unwrap_err();
+        assert!(err.contains("missing application collection"), "{err}");
+        c.restore_ledger_snapshot(before).unwrap();
+    }
+    blocks.push(next(&mut c, vec![authorize], vec![]));
     let pending = c.export_ledger_snapshot();
     c.restore_ledger_snapshot(pending.clone()).unwrap();
     let mut bad_source = pending.clone();
@@ -3271,7 +3437,6 @@ fn exercise_registered_master(beacon: bool) {
         .clone()
         .unwrap();
     assert_eq!((d.slot_id, d.use_index), (0, 1));
-    let (tpk, tsk) = derive_public_transport_keypair(&c.chain_id, &tag, sub);
     let session = Session {
         chain: &c.chain_id,
         epoch: 1,
@@ -3310,6 +3475,21 @@ fn exercise_registered_master(beacon: bool) {
     let identity =
         client_recover_and_verify_identity_key(&mpk, &tsk, &tag, sub, &aggregate).unwrap();
     assert_eq!(vetkd_ibe_decrypt(&mpk, &identity, &ct).unwrap(), plaintext);
+    if app {
+        let verified = qtn_core::pq_vetkd::ValidatedVetKdMpk::try_new(mpk.clone()).unwrap();
+        let envelope = verified
+            .seal(&c.chain_id, scope.clone(), sub, plaintext, &mut rng)
+            .unwrap();
+        assert_eq!(
+            verified.open(&c.chain_id, &identity, envelope).unwrap(),
+            plaintext
+        );
+        // Release happened under a live grant. The aggregate can settle after deletion.
+        blocks.push(next(&mut c, vec![], vec![delete()]));
+        assert!(c.app_row(&target.key().unwrap()).is_none());
+        c.restore_ledger_snapshot(c.export_ledger_snapshot())
+            .unwrap();
+    }
     let output_digests: BTreeMap<_, _> = contributions
         .iter()
         .map(|c| (c.node, c.claim().unwrap().output_digest))
@@ -3489,20 +3669,45 @@ fn exercise_registered_master(beacon: bool) {
     );
     assert_eq!(c.threshold_accounting, k0);
     let b = &c.vetkd_masters[&key].budget;
-    assert_eq!(
-        (b.used, b.pending, b.scheduled, b.retry_pool),
-        (1, 0, budget.scheduled - 1, budget.retry_pool)
-    );
-    let archive = &c.beacon_entries[&timelock_utc_key_scoped_state_key(&key, tau)];
-    let BeaconNamespaceEntry::PublicTimelockKey { timelock_key } = archive else {
-        panic!("missing archive")
-    };
-    assert_eq!(timelock_key.master_key_id, Some(key.into()));
-    assert_eq!(
-        timelock_key.packed_sk_cbor.as_slice(),
-        identity.to_compact_cbor_bytes().unwrap()
-    );
-    assert!(!c.beacon_entries.contains_key(&timelock_utc_state_key(tau)));
+    if app {
+        assert_eq!((b.used, b.pending, b.pending_new), (1, 0, 0));
+        assert!(!c
+            .beacon_entries
+            .contains_key(&timelock_utc_key_scoped_state_key(&key, tau)));
+        let delivery_anchor = qtn_core::threshold_history::vetkd_delivery_anchor_id(
+            derivation_anchor,
+            contributions_root,
+        )
+        .unwrap();
+        let challenge = sign_passkey_tx(
+            alice,
+            "alice",
+            4,
+            SystemPrimitivePayload::ChallengeDeliveredVetKd { delivery_anchor },
+            Some(&sk),
+            None,
+        );
+        blocks.push(next(&mut c, vec![], vec![challenge]));
+        assert!(c
+            .threshold_history
+            .open_vetkd_challenge_ids()
+            .any(|id| id == &delivery_anchor));
+    } else {
+        assert_eq!(
+            (b.used, b.pending, b.scheduled, b.retry_pool),
+            (1, 0, budget.scheduled - 1, budget.retry_pool)
+        );
+        let archive = &c.beacon_entries[&timelock_utc_key_scoped_state_key(&key, tau)];
+        let BeaconNamespaceEntry::PublicTimelockKey { timelock_key } = archive else {
+            panic!("missing archive")
+        };
+        assert_eq!(timelock_key.master_key_id, Some(key.into()));
+        assert_eq!(
+            timelock_key.packed_sk_cbor.as_slice(),
+            identity.to_compact_cbor_bytes().unwrap()
+        );
+        assert!(!c.beacon_entries.contains_key(&timelock_utc_state_key(tau)));
+    }
     let anchor = c.export_genesis_static_anchor();
     let final_root = c.v8_state_root();
     c.restore_from_state_entries(
@@ -3539,6 +3744,11 @@ fn exercise_registered_master(beacon: bool) {
         next(&mut c, vec![], vec![]);
     }
     assert!(c.pending_syscalls.is_empty());
+    if app {
+        assert_eq!(c.accounts[&alice].received_gas, 40);
+        assert_eq!(c.vetkd_masters[&key].budget.pending, 0);
+        return;
+    }
     assert!(c
         .beacon_entries
         .contains_key(&qtn_core::state_delta::spent_pulse_state_key(&key, tau)));
@@ -3547,6 +3757,7 @@ fn exercise_registered_master(beacon: bool) {
         "alice",
         2,
         SystemPrimitivePayload::DeriveVetKdByKey {
+            app_read_deps: vec![],
             master_key_id: key.into(),
             scope,
             sub_identity: "public".into(),
@@ -3902,6 +4113,34 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         Some(ByteArray::new(k3_id))
     );
     assert_eq!(chain.vetkd_directory.as_ref().unwrap().entries.len(), 3);
+
+    // This is the last head at which the next block can extract under the old master.
+    let app_scope = VetKdIdentityScope::AppStateGuarded {
+        ns_owner: qtn_core::qvsp::NamespaceOwner::Account {
+            owner_account: AccountId::from_bytes([7; 16]),
+        },
+        collection_slug: "docs".into(),
+        expected_instance_id: 2,
+        expected_policy_seq: 1,
+    };
+    let old = chain
+        .resolve_vetkd_master_for_extraction(&k2_id, &app_scope)
+        .unwrap();
+    assert_eq!(old.master_key_id.as_slice(), k2_id);
+    let mut original = build_standalone_proof_bundle(&chain, &vetkd_master_state_key(&k2_id));
+    original["directoryProof"] =
+        build_standalone_proof_bundle(&chain, &vetkd_directory_state_key());
+    let original_pin = chain.fast_consensus.pk.digest();
+    let trust = SimplexVerifierTrust {
+        pinned_validator_set_digest: Some(&original_pin),
+        ..Default::default()
+    };
+    let verify = |usage| verify_app_master_json_with_trust(
+        &original, &chain.chain_id, chain.height, &trust, &k2_id, usage,
+    );
+    assert!(verify(AppMasterUse::Encrypt).is_err());
+    assert!(verify(AppMasterUse::Extract).is_ok());
+    assert_eq!(chain.height + 2, sunset_h);
 
     // 4. Cross-epoch batch handover (epoch 1 -> epoch 2) across ALL 3 live masters (K1, K2, K3).
     // Canonical 8-limb KoalaBear Poseidon2 digests (`< 2,130,706,433` per limb, `P1-6`).
@@ -4497,6 +4736,30 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     assert_eq!(m_h, chain.height);
     assert_eq!(verified_rec.activated_epoch, 2);
     assert_eq!(validated_mpk.master_key_id(), k3_id);
+    use qtn_core::light_client::{
+        verify_app_master_json_with_trust, AppMasterUse, SimplexVerifierTrust,
+    };
+    let app_trust = SimplexVerifierTrust {
+        pinned_validator_set_digest: Some(&pin),
+        ..Default::default()
+    };
+    let app_master = |proof: &serde_json::Value, key: &[u8; 32], usage| {
+        verify_app_master_json_with_trust(
+            proof,
+            &chain.chain_id,
+            chain.height,
+            &app_trust,
+            key,
+            usage,
+        )
+    };
+    assert!(app_master(&k3_bundle, &k3_id, AppMasterUse::Encrypt).is_err());
+    k3_bundle["directoryProof"] = dir_outer["directoryProof"].clone();
+    assert!(app_master(&k3_bundle, &k3_id, AppMasterUse::Encrypt).is_ok());
+    assert!(app_master(&k3_bundle, &k2_id, AppMasterUse::Extract).is_err());
+    let mut mixed = k3_bundle.clone();
+    mixed["directoryProof"] = original["directoryProof"].clone();
+    assert!(app_master(&mixed, &k3_id, AppMasterUse::Encrypt).is_err());
     assert!(
         verify_vetkd_master_json(&k3_bundle, &chain.chain_id, chain.height, &pin, &k1_id).is_err()
     );
@@ -4505,6 +4768,8 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     // read-only `ValidatedVetKdMpk` for historical timelock decryption!
     let mut k2_bundle = build_standalone_proof_bundle(&chain, &vetkd_master_state_key(&k2_id));
     k2_bundle["masterKeyId"] = json!(hex::encode(k2_id));
+    k2_bundle["directoryProof"] = dir_outer["directoryProof"].clone();
+    assert!(app_master(&k2_bundle, &k2_id, AppMasterUse::Extract).is_err());
     let (k2_h, k2_verified_rec, k2_validated_mpk) =
         verify_vetkd_master_json(&k2_bundle, &chain.chain_id, chain.height, &pin, &k2_id).unwrap();
     assert_eq!(k2_h, chain.height);
@@ -4827,6 +5092,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         "alice",
         1,
         SystemPrimitivePayload::DeriveVetKdByKey {
+            app_read_deps: vec![],
             master_key_id: key.into(),
             scope: scope_a.clone(),
             sub_identity: String::new(),
@@ -4840,6 +5106,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         "bob",
         1,
         SystemPrimitivePayload::DeriveVetKdByKey {
+            app_read_deps: vec![],
             master_key_id: key.into(),
             scope: scope_b.clone(),
             sub_identity: String::new(),
@@ -5349,6 +5616,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         "alice",
         c.accounts[&alice].tx_nonce + 1,
         SystemPrimitivePayload::DeriveVetKdByKey {
+            app_read_deps: vec![],
             master_key_id: key.into(),
             scope: scope_c,
             sub_identity: String::new(),

@@ -110,6 +110,8 @@ pub const MAX_RECEIVED_RAW_BLOCKS: usize = 1_024;
 /// Upper bound on pending transactions buffered in the local validator mempool (`RFC-004` §8).
 pub const MAX_MEMPOOL_TXS: usize = 16_384;
 
+mod scheduling;
+
 /// Maximum user transactions considered in a single Simplex block proposal (`RFC-004` §5.2).
 pub const MAX_PROPOSAL_USER_TXS: usize = 1_024;
 /// One serialized 40,576-byte KEM, encrypted seed, scope and CBOR framing.
@@ -1835,6 +1837,7 @@ pub struct QtnConsensusState {
     finality_waiters: Vec<(usize, oneshot::Sender<FinalizedSimplexEntry>)>,
     /// Latest four-pillar storage commit summary (when durable storage is attached).
     last_storage_commit: Option<StorageCommitSummary>,
+    upgrade_halt: Option<fn(u64)>,
     /// When `true` (storage-backed consensus node), synchronous `verify_standalone_block`
     /// MUST reject any un-preverified block instead of silently hashing standalone V8 roots.
     require_external_commitments: bool,
@@ -1882,6 +1885,7 @@ pub(crate) struct PrebuiltNextProposal {
 
 fn transient_proposal_error(err: &str) -> bool {
     [
+        "QVSP_BACKGROUND_LIMIT",
         "BLOCK_GAS_LIMIT_EXCEEDED",
         "GAS_WINDOW_MINT_CAP_EXCEEDED",
         "BLOCK_RATE_LIMITED",
@@ -1978,6 +1982,7 @@ impl QtnConsensusState {
             equivocations: Vec::new(),
             finality_waiters: Vec::new(),
             last_storage_commit: None,
+            upgrade_halt: None,
             require_external_commitments: false,
             randao_master_seed,
             wall_clock_ms: None,
@@ -2547,6 +2552,12 @@ impl QtnConsensusState {
     pub fn set_last_storage_commit(&mut self, summary: StorageCommitSummary) {
         self.last_storage_commit = Some(summary);
     }
+    /// Installed only by the live validator. A speculative batch, failed
+    /// commit or failed HeadMeta flush must never invoke the process hook.
+    pub fn on_durable_upgrade(&mut self, handler: fn(u64)) {
+        self.upgrade_halt = Some(handler);
+    }
+
 
     /// Registers a oneshot fired once this validator has finalized at least `target_count` blocks.
     pub fn wait_for_finalized_count(
@@ -2810,7 +2821,7 @@ impl QtnConsensusState {
             return None;
         }
         let acct = chain.accounts.get(&proposer_account)?;
-        if acct.locked_bond_uqtn < qtn_core::chain_kernel::MIN_BEACON_CONTRIBUTOR_BOND_UQTN {
+        if acct.validator_bond() < qtn_core::chain_kernel::MIN_BEACON_CONTRIBUTOR_BOND_UQTN {
             return None;
         }
         let active_round = chain.latest_strong_beacon_round.saturating_add(1);
@@ -3447,7 +3458,7 @@ impl QtnConsensusState {
                 let bonded = c
                     .accounts
                     .get(&id)
-                    .is_some_and(|a| a.locked_bond_uqtn >= qtn_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN);
+                    .is_some_and(|a| a.signer_bond() >= qtn_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN);
                 reg.active &= bonded;
                 (id, reg)
             };
@@ -3648,7 +3659,7 @@ impl QtnConsensusState {
         order: qtn_core::threshold::GatewayOrder,
     ) -> Result<bool, String> {
         let id = order.request.signing_digest();
-        let (expected_tip, chain_id, sender_accts, proposer, view, fallback_entropy) = {
+        let (expected_tip, chain_id, sender_accts, q4, proposer, view, fallback_entropy) = {
             let st = state.lock().map_err(|_| "consensus unavailable")?;
             if st.order_pool.contains_key(&id) {
                 return Ok(false);
@@ -3674,13 +3685,16 @@ impl QtnConsensusState {
                 st.tip_digest,
                 st.canonical_chain.chain_id.clone(),
                 sender_accts,
+                st.canonical_chain
+                    .qvsp_economics()
+                    .and_then(|q| q.q4_at(st.canonical_chain.height.saturating_add(1))),
                 st.proposer_account_for(&pk),
                 view,
                 st.fallback_proposal_entropy(st.tip_epoch, view, &st.tip_digest),
             )
         };
         for tx in std::iter::once(&order.request).chain(order.fee.as_ref()) {
-            QuantumTrustChain::verify_passkey_auth_on(&chain_id, &sender_accts, tx)?;
+            QuantumTrustChain::verify_auth_at(&chain_id, &sender_accts, tx, q4)?;
         }
         let mut st = state.lock().map_err(|_| "consensus unavailable")?;
         if st.tip_digest != expected_tip {
@@ -3796,32 +3810,23 @@ impl QtnConsensusState {
             - PROPOSAL_WIRE_RESERVE_BYTES
             - BEACON_SEED_WIRE_RESERVE_BYTES)
             .saturating_sub(pool_bytes);
-        let mut candidate_batch: Vec<SignedPasskeyTx> = self
-            .mempool
-            .iter()
-            .take(MAX_PROPOSAL_USER_TXS)
-            .filter(|t| {
-                let Some(size) = cbor2::serialized_size(*t)
-                    .ok()
-                    .and_then(|n| usize::try_from(n).ok())
-                else {
-                    return false;
-                };
-                if size > budget {
-                    return false;
-                }
-                budget -= size;
-                true
-            })
-            .cloned()
-            .collect();
-        // Sort same-sender pipelined transactions by ascending `nonce` while preserving relative
-        // arrival order across distinct senders so multi-tx sender bursts execute contiguously!
-        let mut first_pos: BTreeMap<AccountId, usize> = BTreeMap::new();
-        for (idx, tx) in candidate_batch.iter().enumerate() {
-            first_pos.entry(tx.sender).or_insert(idx);
+        // Reserve complete nonce prefixes before truncating the ordinary queue.
+        let mut next = BTreeMap::new();
+        for tx in &self.mempool {
+            if tx.payload.is_emergency() || tx.payload.is_governance_reveal() {
+                next.insert(tx.sender, 0);
+            }
         }
-        candidate_batch.sort_by_key(|tx| (first_pos[&tx.sender], tx.nonce));
+        if !next.is_empty() {
+            self.with_parent_chain(parent_digest, |chain| {
+                for (id, nonce) in &mut next {
+                    *nonce = chain.accounts.get(id).map_or(0, |a| a.tx_nonce.saturating_add(1));
+                }
+                Ok(())
+            }).ok()?;
+        }
+        let q1 = self.canonical_chain.qvsp_economics().is_some_and(|q| q.q1_active(next_height));
+        let candidate_batch = scheduling::select(&self.mempool, &mut budget, next, q1);
 
         let mut commands: Vec<_> = self.threshold_pool.values().cloned().collect();
         commands.sort_by_key(|cmd| std::cmp::Reverse(cmd.priority()));
@@ -6851,6 +6856,21 @@ where
                                         }
                                     }
                                 }
+                                let global = &delta.global_economics;
+                                if let Some(id) = global
+                                    .qvsp
+                                    .and_then(|q| q.required_halt(entry.height, global.last_block_timestamp_ms))
+                                {
+                                    let hook = state.lock().unwrap().upgrade_halt;
+                                    if let Some(halt) = hook {
+                                        if let Err(e) = store.flush_head().await {
+                                            eprintln!("Failed to sync upgrade boundary at #{}: {e}", entry.height);
+                                            return;
+                                        }
+                                        halt(id);
+                                        return;
+                                    }
+                                }
                             }
                             Err(e) => {
                                 eprintln!(
@@ -7941,6 +7961,7 @@ mod tests {
                 add_bond_uqtn: qtn_core::chain_kernel::MIN_BEACON_CONTRIBUTOR_BOND_UQTN,
                 add_liquid_uqtn: MICRO_QTN,
                 credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "validator-0".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: user_pk.as_array().to_vec().into(),
@@ -8093,6 +8114,7 @@ mod tests {
                     add_bond_uqtn: qtn_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN,
                     add_liquid_uqtn: 0,
                     credential: qtn_core::chain_kernel::PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: format!("l2-{id}"),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
                         public_key_bytes: ByteBuf::from(pk_bytes.to_vec()),
@@ -8375,6 +8397,7 @@ mod tests {
                 add_bond_uqtn: qtn_core::chain_kernel::MIN_BEACON_CONTRIBUTOR_BOND_UQTN,
                 add_liquid_uqtn: MICRO_QTN,
                 credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "val-cache".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: user_pk.as_array().to_vec().into(),
@@ -8494,6 +8517,7 @@ mod tests {
                 add_bond_uqtn: MICRO_QTN,
                 add_liquid_uqtn: 10 * MICRO_QTN,
                 credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "user-0".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: user_pk.as_array().to_vec().into(),
@@ -8592,6 +8616,7 @@ mod tests {
                         add_bond_uqtn: 1_000 * MICRO_QTN,
                         add_liquid_uqtn: 50 * MICRO_QTN,
                         credential: PasskeyCredential {
+                            webauthn_rp_id_sha256: None,
                             cred_id: format!("val-{i}"),
                             alg: CosePasskeyAlg::MlDsa65PostQuantum,
                             public_key_bytes: pk.as_array().to_vec().into(),
@@ -8611,6 +8636,7 @@ mod tests {
                     add_bond_uqtn: 100 * MICRO_QTN,
                     add_liquid_uqtn: 50 * MICRO_QTN,
                     credential: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: "alice-pq".into(),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
                         public_key_bytes: alice_pk.as_array().to_vec().into(),
@@ -8759,6 +8785,7 @@ mod tests {
                 add_bond_uqtn: 100 * MICRO_QTN,
                 add_liquid_uqtn: 50 * MICRO_QTN,
                 credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "alice-pq".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: alice_pk.as_array().to_vec().into(),
@@ -8850,6 +8877,7 @@ mod tests {
                     add_bond_uqtn: 10 * MICRO_QTN,
                     add_liquid_uqtn: MICRO_QTN,
                     credential: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: "idle".into(),
                         alg,
                         public_key_bytes: key.public_key().as_array().to_vec().into(),
@@ -9034,6 +9062,7 @@ mod tests {
                     add_bond_uqtn: 100 * MICRO_QTN,
                     add_liquid_uqtn: MICRO_QTN,
                     credential: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: "proposer".into(),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
                         public_key_bytes: pk.as_array().to_vec().into(),
@@ -9643,6 +9672,7 @@ mod tests {
                 add_bond_uqtn: 100 * MICRO_QTN,
                 add_liquid_uqtn: 50 * MICRO_QTN,
                 credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "alice-pq".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: alice_pk.as_array().to_vec().into(),
@@ -10514,6 +10544,7 @@ mod tests {
                         add_bond_uqtn: 50 * qtn_core::chain_kernel::MICRO_QTN,
                         add_liquid_uqtn: 50 * qtn_core::chain_kernel::MICRO_QTN,
                         credential: qtn_core::chain_kernel::PasskeyCredential {
+                            webauthn_rp_id_sha256: None,
                             cred_id: "alice-w4".into(),
                             alg: qtn_core::chain_kernel::CosePasskeyAlg::MlDsa65PostQuantum,
                             public_key_bytes: alice_pk.as_array().to_vec().into(),

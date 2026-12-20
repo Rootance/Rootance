@@ -155,6 +155,7 @@ impl PinnedDirectory {
             }
             VetKdIdentityScope::BeaconRound { round } => find(&self.beacon, *round),
             VetKdIdentityScope::AccountPrivate { .. }
+            | VetKdIdentityScope::AppStateGuarded { .. }
             | VetKdIdentityScope::VerifiedDomain { .. } => self.identity,
         }
         .ok_or("MASTER_NOT_READY")?;

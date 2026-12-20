@@ -59,10 +59,13 @@ HTTP limits: max body **`4 MiB`** (`413 Payload Too Large` on `qtn-core` ACME ga
 
 | Method | Path | Auth | Content-Type | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `GET` | `/chain/status` | Public | `application/json` | `chainId`, `height`, `smtCtRootHex`, `totalSupplyUqtn`, `cumulativeBurnedUqtn`, `cumulativeSlashedUqtn`, `totalActiveStakeUqtn`, `gas` (`mintRateUqtn`, `nextBlockMintRateUqtn`, `projectedNextWindowRateUqtn`, `reserveRateUqtn`, `currentVoteMedianUqtn`, `projectedNextReserveRateUqtn`, `reserveEpoch`, `nextReserveEpochHeight`, `reserveVoteCount`, `overhangPressureGas`, window capacity metrics, `totalGasSupply`, fixed `costs`), `emission` (smooth exponential base reward, `burnRecycledPerBlockUqtn`, 30d EMA burns, `poolSharesBps`, `treasuryMaxBps`, `insuranceCapBps`), 5 reward `pools` (incl. `insurancePoolCapUqtn`, `validatorPoolUqtn`, `validatorRewardsPendingUqtn` / `validatorRewardsCarryUqtn`, `signerRewardsPendingUqtn` / `signerRewardsCarryUqtn`), `clock` (`mode`, `genesisUnixMs`, `slotMs = 2000`, `currentSlot`, `lastBlockTimestampMs`), `beacon` (`fastBeaconHex`, `latestStrongBeaconHex`, `latestStrongBeaconRound`, `beaconWindowBlocks`, `bufferedSeedsCount`), `consensusPkDigestHex` (pin it for light clients), config |
+| `GET` | `/chain/status` | Public | `application/json` | `chainId`, `height`, `smtCtRootHex`, `totalSupplyUqtn`, `cumulativeBurnedUqtn`, `cumulativeSlashedUqtn`, `totalActiveStakeUqtn`, `gas` (`mintRateUqtn`, `nextBlockMintRateUqtn`, `projectedNextWindowRateUqtn`, `reserveRateUqtn`, `currentVoteMedianUqtn`, `projectedNextReserveRateUqtn`, `reserveEpoch`, `nextReserveEpochHeight`, `reserveVoteCount`, `overhangPressureGas`, window capacity metrics, `totalGasSupply`, `liquidGasSupply`, `lockedStorageGasSupply`, `lockedGovernanceGasSupply`, fixed `costs`), `emission` (smooth exponential base reward, `burnRecycledPerBlockUqtn`, 30d EMA burns, `poolSharesBps`, `treasuryMaxBps`, `insuranceCapBps`), 5 reward `pools` (incl. `insurancePoolCapUqtn`, `validatorPoolUqtn`, `validatorRewardsPendingUqtn` / `validatorRewardsCarryUqtn`, `signerRewardsPendingUqtn` / `signerRewardsCarryUqtn`), `clock` (`mode`, `genesisUnixMs`, `slotMs = 2000`, `currentSlot`, `lastBlockTimestampMs`), `beacon` (`fastBeaconHex`, `latestStrongBeaconHex`, `latestStrongBeaconRound`, `beaconWindowBlocks`, `bufferedSeedsCount`), `consensusPkDigestHex` (pin it for light clients), config |
 | `GET` | `/chain/reserve-votes` | Public | `application/json` | Mobile operator app endpoint: active `reserveRateUqtn`, `reserveEpoch`, `nextReserveEpochHeight`, `currentVoteMedianUqtn`, `projectedNextReserveRateUqtn`, `minMintRateUqtn`, `maxMintRateUqtn`, `voteCount`, and `votes: [{ validator, voteUqtn, effectiveStakeUqtn }]` |
-| `GET` | `/chain/account/{22-b64url}` | Public | `application/json` | Account balances (`accountId`, `isSystemReserved`, `systemId`), `liquidUqtn`, `lockedBondUqtn`, `delegatedUqtn`, `unbondingUqtn`, `mintedGas`, `receivedGas`, `totalGas`, `txNonce`, `pqLock`, `isL2Signer`, `guardianAccount`, `reserveRateVoteUqtn`, `pendingStakingRewards` (`validatorUqtn`, `signerUqtn`), credentials (with `coseKeyCborHex`), delegations (`validator`, `amountUqtn`) |
+| `GET` | `/chain/account/{22-b64url}` | Public | `application/json` | Account balances (`accountId`, `isSystemReserved`, `systemId`), `liquidUqtn`, `lockedBondUqtn`, `delegatedUqtn`, `unbondingUqtn`, `mintedGas`, `receivedGas`, spendable `totalGas`, `lockedStorageGas`, `lockedGovernanceGas`, `txNonce`, `pqLock`, `isL2Signer`, `guardianAccount`, `reserveRateVoteUqtn`, `pendingStakingRewards` (`validatorUqtn`, `signerUqtn`), credentials (with `coseKeyCborHex`), delegations (`validator`, `amountUqtn`) |
 | `GET` | `/chain/account/{22-b64url}/proof` | Public | `application/json` | Light-client bundle (`proofFormat: "standalone-v8"`): account CBOR, its `V8StateProof` (`QTN-STATE-V8|ACCT|`) inclusion proof, the latest block's header fields (`stateRootHex`, `blockMmbRootHex`, `ctMmbRootHex`), the `BlockFinality` signature and consensus key (`409` while the account changed after the latest block). Verify with `qtn-cli verify account-proof` |
+| `GET` | `/chain/app/collection/{ns_owner}/{collection}/proof` | Public | JSON or CBOR | One finalized APPC inclusion or exclusion. See [QVSP](#qvsp). |
+| `GET` | `/chain/app/record/{ns_owner}/{collection}/{key_hex}/proof` | Public | JSON or CBOR | One anchor and ordered APPC, formal APPR and staged APPR proofs, including exclusions. |
+| `GET` | `/chain/app/batch/{paths}` | Public | JSON or CBOR | 1–17 comma-separated relative collection or record proof paths under one anchor. |
 | `GET` | `/chain/state/proof/{64-hex}` | Public | `application/json` | Generic 32-byte `QTN-STATE-V8|<NS>|` light-client `V8StateProof` (`Inclusion` or `Exclusion`, `proofFormat: "standalone-v8"`) paired with the latest finalized block header fields and `BlockFinality` signature |
 | `GET` | `/chain/randomness/latest` | Public | `application/json` | Latest PQ-`drand` randomness beacon bundle (`beaconKind: "latest"`): `fastBeaconHex`, `latestStrongBeaconHex`, `strongBeaconRound`, `height`, `timestampUnixMs`, and offline-verifiable proof (`proofFormat: "standalone-v8"` on `qtn-core`, or portable `"simplex-mldsa65-v1"` with `>= 2f+1` `ML-DSA-65` finality signatures on `qtn-validator`/`qtn-gateway`; returns `503` on archive outage) |
 | `GET` | `/chain/randomness/{height}` | Public | `application/json` | Historical per-block `FastBeacon` (`beaconKind: "height"`, `fastBeaconHex`, `timestampUnixMs`, `randaoRevealHex`, `nextRandaoCommitHex`, plus `strongBeaconIncluded: false` on standalone heights `< tip` where no archived GLOBAL state proof exists — never returns an unauthenticated tip strong beacon) |
@@ -110,7 +113,7 @@ Inside `POST /acme/new-account` payload:
 
 ### 2.3 On-Chain Passkey `COSE_Sign1` (`cose2`, RFC 9052 / RFC 9964)
 
-`SignedPasskeyTx.signature` is a tagged/untagged RFC 9052 `COSE_Sign1` byte string:
+For unbound credentials, `SignedPasskeyTx.signature` is a tagged or untagged RFC 9052 `COSE_Sign1` byte string. RP-bound credentials use the [Q4 assertion](#pq-ii-authentication-and-recovery).
 - **Protected header**: `alg = -49` (`ML-DSA-65`, `ctx = b"webauthn-cose-49-mldsa65-rfc9964"`) or `alg = -7` (`ES256`, 64-byte raw `r || s`, RFC 9053).
 - **Unprotected/header `kid`**: UTF-8 bytes of `tx.cred_id`.
 - **Payload**: 32-byte `SHA3-256` length-prefixed `SignedPasskeyTx::signing_digest()`.
@@ -195,7 +198,7 @@ Multi-host `/rpc/status` and its `/chain/status` proxy expose `clock_jump_events
 
 A signed `SubmitBeaconSeed` costs 50 Gas. The signing digest feeds discriminator `0x24`, big-endian round and SHA3-256 of canonical ciphertext CBOR after the normal transaction prefix. The compact payload uses keys 83 and 84 for round and digest. The detached transaction witness carries the ciphertext at key 5. Proposer submissions are free. Their canonical system entry uses keys 5–7 for round, account and digest, and the `BeaconSeed` witness uses key 4. `ArchivePublicTimelockKey` stays in `CanonicalSysOpEntry::Standard`, including its packed key bytes. Its witness is `None`. `StoredCanonicalBlock` uses optional key 9 for `GatewayFeeRecord`. Its digest supplies the single transaction leaf for a standalone fee block with no user transactions.
 
-`BBUF` records use keys 1–3 for round, contributor and committed height, key 5 for the ciphertext digest and optional key 4 for the live ciphertext in standalone snapshots. QMDB stores the commitment. `NS_BEACON` stores one `DacmeCheckpoint` per 32-height interval under `DACME|` followed by the big-endian 64-bit interval index `height / 32`. Variant field 4 holds the checkpoint with keys 1 (first finalized height), 2 (fast beacon), 3 (strong beacon) and 4 (sorted candidate IDs). Nodes retain the entire interval containing the oldest still-valid height, up to 451 intervals for a 14,400-block lifetime. A sampled name must use one signed `issued_at_height`. Sample at most `max(13, bft_quorum(n) + 4)` IDs from its checkpoint roster of size `n`. Current keys and the full current roster determine valid signatures and the required quorum.
+`BBUF` records use keys 1–3 for round, contributor and committed height, key 5 for the ciphertext digest and optional key 4 for the live ciphertext in standalone snapshots. QMDB stores the commitment. `NS_BEACON` stores one `DacmeCheckpoint` per 32-height interval under `DACME|` followed by the big-endian 64-bit interval index `height / 32`. Variant field 4 holds the checkpoint with keys 1 (first finalized height), 2 (fast beacon), 3 (strong beacon) and 4 (sorted candidate IDs) and optional 5 (ordered pairs of effective height and replacement ID list inside this bucket). Use the latest change at or before issuance, retaining the bucket beacons. A later transaction at handover uses the replacement draw for a challenge at the parent tip. Nodes retain the entire interval containing the oldest still-valid height, up to 451 intervals for a 14,400-block lifetime. A sampled name must use one signed `issued_at_height`. Sample at most `max(13, bft_quorum(n) + 4)` IDs from its checkpoint roster of size `n`. Current keys and the full current roster determine valid signatures and the required quorum.
 
 ### MTC checkpoint publication and discovery
 
@@ -267,8 +270,176 @@ signed-passkey-tx = {
   2 => bstr .size 16,   ; sender (AccountId)
   3 => tstr,            ; cred_id
   4 => uint,            ; nonce
-  5 => any,             ; payload (SystemPrimitivePayload, struct-variant fields use integer keys 1..=94: BurnQtnForGas 30..=32, TransferGas 12 & 33, SetReserveGasRateVote 34, shortlived 35, dacme_attestations 29, committee/reshare/dispute/protocol-21 keys 36..=73; DeriveVetKdIdentityKey uses key 80 = VetKdIdentityScope, key 81 = sub_identity, key 18 = PqTransportPublicKey, and key 29 = optional dacme_attestations with signing-preimage discriminator 0x23; CallAppVaultDerive uses keys 16..=18; CallTimelockDerive uses keys 17..=19; RegisterMtcCert uses key 82 = optional DER SubjectPublicKeyInfo spki_der; SubmitBeaconSeed uses keys 83 and 17 (50 Gas); AnchorTimestampDigest uses key 91 = 32-byte digest (1 Gas, discriminator 0x29); ClaimUnbonded & ClaimStakingRewards are unit variants)
-  6 => bstr             ; signature (COSE_Sign1 bytes)
+  5 => any,             ; payload (SystemPrimitivePayload, struct-variant fields use integer keys 1..=94, 100 (qvsp-payload), 101..=104 (recovery-action), 105 (G0 new validator), 147 (app_read_deps), 148 (org_claim_ref) and 149 (validity_days_override): BurnQtnForGas 30..=32, TransferGas 12 & 33, SetReserveGasRateVote 34, shortlived 35, dacme_attestations 29, committee/reshare/dispute/protocol-21 keys 36..=73; DeriveVetKdIdentityKey uses key 80 = VetKdIdentityScope, key 81 = sub_identity, key 18 = PqTransportPublicKey, and key 29 = optional dacme_attestations with signing-preimage discriminator 0x23; CallAppVaultDerive uses keys 16..=18; CallTimelockDerive uses keys 17..=19; RegisterMtcCert uses key 82 = optional DER SubjectPublicKeyInfo spki_der; SubmitBeaconSeed uses keys 83 and 17 (50 Gas); AnchorTimestampDigest uses key 91 = 32-byte digest (1 Gas, discriminator 0x29); ClaimUnbonded & ClaimStakingRewards are unit variants)
+  6 => bstr,            ; signature (COSE_Sign1 or Q4 assertion bytes)
+  ? 7 => qvsp-witness   ; only for extra signers or device PoPs
+}
+
+qvsp-payload = { "Qvsp": { 100 => qvsp-request } }
+qvsp-request = {
+  1 => qvsp-ref, 2 => qvsp-action, 3 => qvsp-projection,
+  4 => [*4 qvsp-ref],   ; one collection per formal read key in slot order
+  5 => uint             ; max_debit_gas, fee plus net new lock from the sender
+}
+qvsp-owner = { "Account": { 1 => account } } / { "SystemAuthority": { 2 => "ra" / "ii-portal" / "gov" } }
+qvsp-ref = { 1 => qvsp-owner, 2 => tstr, 3 => uint, 4 => uint }
+qvsp-action = { "CreateAppCollection": { 1 => qvsp-mode, 2 => "RecordCreatorPayer" / "CollectionVault", 3 => uint, ? 16 => org-template } }
+            / { "ManageCollectionBond": { 4 => uint, 5 => bool } }
+            / "DeleteAppCollection"
+            / { "PutAppRecord": { 6 => qvsp-input } }
+            / { "StageAppRecord": { 6 => qvsp-input } }
+            / { "VetoStagedAppRecord": { 7 => bstr, 8 => uint } }
+            / { "ActivateStagedAppRecord": { 7 => bstr, 8 => uint } }
+            / { "SweepStagedAppRecord": { 7 => bstr, 8 => uint } }
+            / { "ApplyAppBlueprint": { 9 => { 1 => [1*8 qvsp-draft], 2 => [*16 { 1 => uint, 2 => qvsp-input }] } } }
+            / { "ReplaceSponsor": { 10 => account, 11 => account, 12 => uint } }
+            / { "RevokeAppRecord": { 7 => bstr, 13 => uint, 14 => 0..255 } }
+            / { "DeleteOrSweepAppRecord": { 7 => bstr, 13 => uint } }
+            / { "UpdateAppPolicy": { 15 => qvsp-policy } }
+            / { "GovernanceV1": { 17 => gov-command } }
+gov-command = { "CreateMemberCollection": { 150 => 0..7, 151 => uint } }
+            / { "InstallAppModule": { 151 => uint, 152 => gov-config } }
+            / { "SetGovernanceMember": { 153 => account, 154 => uint / null, 155 => uint } }
+            / { "SubmitGovernanceProposal": { 156 => uint, 157 => gov-action, 158 => 0..9995 } }
+            / { "CastGovernanceVote": { 159 => gov-ref, 160 => gov-role, 161 => gov-choice } }
+            / { "ExecuteGovernanceProposal": { 159 => gov-ref } }
+            / { "VetoOrCancelGovernanceProposal": { 159 => gov-ref } }
+            / { "PruneGovernanceProposal": { 156 => uint, 162 => [*16 bstr .size 42] } }
+            / { "SubmitTrackAComplianceReview": { 159 => gov-ref, 163 => bool } }
+            / { "CompleteGovCredentialRotation": { 159 => gov-ref, 164 => [1*4 credential] } }
+            / { "CompleteDacmeRosterUpdate": { 159 => gov-ref, 165 => {1*64 uint => bstr .size 1952} } }
+            / { "EmergencyRestriction": { 166 => gov-restrict } }
+            / { "SubmitSealedGovernanceProposal": { 156 => uint, 157 => gov-action, 158 => 1..9995, 167 => gov-reservation } }
+            / { "CastSealedGovernanceVote": { 159 => gov-ref, 160 => gov-role, 168 => gov-ticket } }
+            / { "RequestGovernancePulse": { 159 => gov-ref, 167 => gov-reservation } }
+            / { "RevealGovernanceVote": { 159 => gov-ref, 169 => gov-opening } }
+            / { "ReportGovernanceMirrorOutage": { 159 => gov-ref, 170 => bstr .size 32 } }
+            / "UninstallAppModule"
+gov-config = {
+    2 => gov-source, 3 => 0..31, 4 => [*16 qvsp-ref], 5 => uint,
+    6 => qvsp-guard, ? 7 => qvsp-guard,
+    8 => 1..10000, 9 => 1..10000, 10 => 1..10000,
+    11 => 1..2592000000, 13 => uint, 14 => 1..9995, 15 => bool
+}
+gov-source = "NativeL1MatureStake"
+           / { "AppMemberCollection": { 1 => qvsp-ref, 2 => 0..7 } }
+           / { "FixedAccountWeights": { 3 => { 1*64 account => uint } } }
+gov-ref = { 1 => uint, 2 => bstr .size 32 }
+gov-role = "L2Seat" / "Member" / "Validator" / { "Delegator": { 1 => account } }
+gov-choice = "Yes" / "No" / "Abstain" / "NoWithVeto"
+gov-action = { "Signaling": { 1 => bstr .size 32 } }
+           / { "AppPutRecord": { 4 => qvsp-ref, 5 => qvsp-input } }
+           / { "AppStageRecord": { 4 => qvsp-ref, 5 => qvsp-input } }
+           / { "AppRevokeOrDeleteRecord": { 4 => qvsp-ref, 6 => bstr, 7 => uint, 10 => bool, 11 => 0..255 } }
+           / { "AppUpdateGuard": { 4 => qvsp-ref, 12 => qvsp-policy } }
+           / { "AccountTreasurySpend": { 1 => bstr .size 32, 16 => account, 17 => uint } }
+           / { "UpdateGovernanceModuleConfig": { 21 => gov-config } }
+           / { "System": { 22 => gov-system } }
+           / { "SignalingOrDecryptGrant": { 1 => bstr .size 32, 2 => account, 3 => tstr } }
+           / { "AccountRotateCredentials": { 18 => bstr .size 32, 19 => bool, 20 => 86400000..604800000 } }
+gov-system = { "UpdateProtocolParams": { 1 => uint / null, 2 => 32..1024 / null, 3 => 1..43200 / null } }
+           / { "DisburseSystemPool": { 4 => 1 / 2, 5 => account, 6 => uint, 7 => bstr .size 32 } }
+           / { "AuthorizeCommitteeMandate": { 8 => "Root" / "Ica" / "VetKd", 9 => {+ uint => account},
+                 10 => uint, 11 => 86400000..1209600000, 26 => uint } }
+           / { "UpdateDacmeOrBeaconRoster": { 12 => bstr .size 32 / null, 13 => [1*64 account] / null, 24 => uint } }
+           / { "UpdateAuthorityRecord": { 14 => qvsp-ref, 15 => qvsp-input } }
+           / { "RotateSecurityCouncil": { 16 => [5 account] } }
+           / { "ManageSystemCollection": { 14 => qvsp-ref, 17 => qvsp-policy / null } }
+           / { "ScheduleProtocolUpgrade": { 20 => gov-upgrade, 21 => bool } }
+           / { "ResumeDerivations": { 23 => bstr .size 32 } }
+gov-restrict = { "PauseDerivations": { 1 => bstr .size 32 } }
+             / { "RevokeAuthority": { 2 => tstr, 3 => uint } }
+gov-upgrade = { 1 => uint, 2 => uint, 3 => uint, 4 => 0 / 1, 5 => tstr, 6 => tstr,
+                7 => {1*12 tstr => bstr .size 32}, 8 => tstr, 9 => bstr .size 32,
+                10 => [*16 tstr], 11 => uint }
+gov-control = { 1 => "Pending" / "Endorsed" / "Vetoed", 2 => [*64 account],
+                3 => uint, 4 => uint, 5 => uint, 6 => bool, 7 => uint, 8 => uint }
+gov-schedule = { 1 => uint, 2 => uint, 3 => account, 4 => account, 5 => [5 account] }
+gov-runtime = { 1 => bool, 2 => uint, 3 => bstr .size 32 / null, 4 => gov-boundary / null,
+                5 => gov-boundary / null, 6 => uint, 7 => uint }
+gov-boundary = { 1 => uint, 2 => uint, 3 => uint, 4 => uint, 5 => bool, 6 => bstr .size 32, 7 => bool }
+gov-g3 = { 1 => uint, 2 => [3 account] }
+gov-capacity = { 1 => 0..4096, 2 => 0..33554432, 3 => uint, 4 => 0..171, 5 => uint, ? 6 => uint }
+gov-reservation = { 1 => bstr .size 32, 2 => uint, 3 => 1..4096, 4 => 86400000..172800000 }
+gov-seal = { 1 => gov-reservation, 2 => tstr, 3 => bstr .size 32, 4 => [3 account],
+             5 => uint, 6 => uint, 7 => bool, 8 => uint, 9 => uint, 10 => gov-failure / null }
+gov-failure = "ArchiveTimeout" / "Capacity" / { "MirrorOutage": { 1 => bstr .size 32 } }
+gov-opening = { 1 => account, 2 => gov-role, 3 => gov-choice, 4 => bstr .size 32 }
+gov-ticket = { 1 => bstr .size 32, 2 => bstr .size 32, 3 => uint, 4 => [2 account], 5 => uint }
+gov-binding = { 1 => tstr, 2 => uint, 3 => "Config" / "Proposals" / "Ballots" / "Members" }
+gov-state = { 1 => gov-config, 2 => uint, 3 => [*16 qvsp-ref], 4 => uint,
+              5 => uint, 6 => uint, 7 => uint, 8 => uint, 9 => bool }
+gov-tally = { 1 => uint, 2 => uint, 3 => uint, 4 => uint, 9 => uint, 10 => uint }
+gov-proposal = {
+    1 => uint, 2 => uint, 3 => uint, 4 => account, 5 => gov-action,
+    6 => uint, 7 => uint, 8 => uint, 9 => uint, 10 => uint, 11 => uint,
+    12 => uint, 13 => 1 / 2 / 3 / 4 / 5 / 6, 14 => gov-tally, 15 => uint, 16 => bool, 17 => bool, ? 18 => gov-control, ? 19 => gov-seal, ? 20 => qvsp-guard
+}
+gov-ballot = { "Vote": { 1 => account, 2 => gov-role, 3 => gov-choice, 4 => uint } }
+           / { "Sealed": { 1 => account, 2 => gov-role, 4 => uint, 7 => gov-ticket, 8 => gov-opening / null } }
+           / { "Proxy": { 5 => account, 6 => { 1 => gov-choice / null, 2 => uint, 3 => uint, 4 => uint } } }
+qvsp-mode = "ImmutableOnce" / "MonotonicSeq" / "RevocableClaim" / { "TimelockStaged": { 1 => uint } }
+qvsp-draft = {
+  1 => tstr, 2 => qvsp-mode, 3 => "RecordCreatorPayer" / "CollectionVault",
+  4 => uint, 5 => 1..4096, 6 => qvsp-policy
+}
+qvsp-policy = { 1 => qvsp-guard, ? 2 => qvsp-guard, ? 3 => qvsp-guard, ? 4 => qvsp-guard }
+qvsp-guard = { 1 => [1*32 qvsp-node] }
+qvsp-app-scope = { "AppStateGuarded": {
+    6 => qvsp-owner, 7 => tstr, 8 => uint, 9 => uint
+} }
+qvsp-app-deps = [1*4 bstr .size 32]
+qvsp-app-order = { "DeriveVetKdByKey": {
+    80 => qvsp-app-scope, 81 => tstr, 93 => bstr .size 32,
+    94 => { "Inline": { 1 => any } }, ? 147 => qvsp-app-deps
+} }
+org-template = { 1 => tstr, 2 => qvsp-ref }
+org-tier = 1 / 2 / 4 / 8
+org-grant-body = { 1 => [* bstr .size 2], 2 => tstr, 3 => bstr .size 32, 4 => bstr .size 32 }
+org-dn = { 1 => tstr, 2 => bstr .size 2, ? 3 => tstr, ? 4 => tstr,
+           ? 5 => tstr, ? 6 => tstr, ? 7 => bstr .size 2, ? 8 => tstr,
+           ? 9 => tstr, ? 10 => bstr .size 20 }
+org-input = { 1 => tstr, 2 => qvsp-ref, 3 => qvsp-ref, 4 => bstr, 5 => uint,
+              6 => org-tier, 7 => bstr .size 32 }
+org-order = { 1 => tstr, 2 => account, 3 => bstr, 4 => org-tier, 5 => uint,
+              6 => org-dn, 7 => uint, 8 => uint, 9 => bstr .size 32,
+              10 => qvsp-ref, 11 => uint, 12 => bstr .size 32 }
+qvsp-source = "TargetCurrent" / "TargetNew" / { "ReadDep": { 1 => 0..3 } }
+qvsp-subject = "TxSender" / { "PinnedAccount": { 1 => account } }
+             / { "RecordAttrAccount": { 2 => qvsp-source, 3 => 0..7 } }
+qvsp-key = { "PinnedDigest": { 1 => bstr .size 32 } }
+         / { "RecordAttrDigest": { 2 => qvsp-source, 3 => 0..7 } }
+qvsp-operand = "CallerAccount" / "CurrentTimestampMs" / { "Literal": { 3 => qvsp-attr } }
+             / { "RecordAttr": { 1 => qvsp-source, 2 => 0..7 } }
+qvsp-node = { "AllOf": { 1 => [1*31 0..30] } } / { "AnyOf": { 1 => [1*31 0..30] } }
+          / { "ThresholdKOfN": { 1 => [1*31 0..30], 2 => 1..31 } }
+          / { "Not": { 3 => 0..30 } } / "TargetExists"
+          / { "AccountSigned": { 4 => qvsp-subject, 5 => bool } }
+          / { "RawKeySigned": { 6 => credential-alg, 7 => qvsp-key, ? 8 => tstr } }
+          / { "CallerMatches": { 4 => qvsp-subject } }
+          / { "OwnsVerifiedIdentity": { 4 => qvsp-subject, 9 => tstr } }
+          / { "DepRecordActive": { 10 => 0..3, ? 11 => qvsp-owner,
+                12 => tstr, ? 13 => bstr, ? 14 => bstr .size 32, 26 => uint, 27 => uint } }
+          / { "AttrCompare": { 15 => qvsp-operand, 16 => "Eq" / "Ne" / "Ge" / "Le" / "BitMaskAll" / "BitMaskAny", 17 => qvsp-operand } }
+          / { "VetKdSubIdPrefixAttr": { 10 => 0..3, 18 => 0..7, 19 => uint } }
+          / { "VetKdSubIdPrefixKey": { 10 => 0..3, 19 => uint, 20 => uint } }
+          / { "WallClockWindow": { ? 21 => uint, ? 22 => uint } }
+          / { "MaxRecordTtlMs": { 23 => uint } }
+          / { "EnforceSchema": { 24 => bstr .size 32, 25 => [*8 1..4] } }
+qvsp-input = {
+  1 => bstr, 2 => uint, 3 => bstr .size 32, 4 => uint, 5 => [*8 qvsp-attr], 6 => bstr
+}                       ; key, expected sequence, schema, expiry (ms), attributes, body
+qvsp-attr = { "Uint64": { 1 => uint } } / { "Account": { 2 => account } }
+          / { "Bytes32": { 3 => bstr .size 32 } } / { "ShortAscii": { 4 => tstr } }
+qvsp-projection = {
+  ? 1 => [1*4 bstr .size 32],
+  ? 2 => [1*8 { 1 => account, 2 => tstr }],
+  ? 3 => [1*8 { 1 => credential-alg, 2 => bstr .size 32, ? 3 => bstr .size 32 }]
+}
+qvsp-witness = {
+  1 => [*8 bstr],
+  2 => [*8 { 1 => bstr, 2 => bstr }],
+  ? 3 => [1*4 bstr]
 }
 
 ; TrustAnchorId, MtcCheckpoint & Dual-Track Tree Head (GET /pki/mtc/tree-head?format=cbor & /mtc/{track}/{log_no}/checkpoint?format=cbor)
@@ -361,14 +532,14 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; key 23 = mtc_last_landmark_unix, key 24 = pending_settled_mtc_orders), raw bstr (ByteBuf / ByteArray<N>)
 ; for all binary/hash/sig fields, leaf-only X.509 DER for issued certificates (key 16; single-cert PEM preserved for MTCs),
 ; Module-MP12 / KoalaBear schemas (schema_version resets to 1 at public testnet genesis), omitted zero/empty defaults,
-; AccountStateRepr keys 1..=17 (is_l2_signer = 14, unbond_unlock_unix_ms = 15, randao_nonce = 16, randao_commit = 17), AcmeAuthzRepr key 12 = caa_checked_unix,
+; AccountStateRepr keys 1..=14 and 24..=32 (is_l2_signer = 14, randao_nonce = 24, randao_commit = 25, unbond_unlock_unix_ms = 26, locked_storage_gas = 27, guardian_policy_ref = 28, pending_recovery = 29, recovery_frozen_until_unix_ms = 30, stake_sheet = 31, locked_governance_gas = 32), AcmeAuthzRepr key 12 = caa_checked_unix,
 ; GasRateStateRepr keys 1..=8 (reserve_epoch = 6, reserve_rate_uqtn = 7, window_open_height = 8),
 ; ServiceStakedPosSeal keys 1..=7 (randao_reveal = 6, next_randao_commit = 7),
 ; QtnSimplexBlock keys 1..=23 (randao_reveal = 14, next_randao_commit = 15, latest_strong_beacon = 16, latest_strong_beacon_round = 17, settled_strong_beacon = 18, chain_id = 19, header = 20, canonical_sys_ops = 21, canonical_txs = 22, detached_witnesses = 23),
-; VetKdIdentityScope variants: AccountPrivate { 1 => account }, VerifiedDomain { 2 => tstr }, TimeLock { 3 => uint }, TimeLockUnixSec { 4 => uint }, BeaconRound { 5 => uint } (reserved for consensus StrongBeacon),
+; VetKdIdentityScope variants: AccountPrivate { 1 => account }, VerifiedDomain { 2 => tstr }, TimeLock { 3 => uint }, TimeLockUnixSec { 4 => uint }, BeaconRound { 5 => uint } (reserved for consensus StrongBeacon), AppStateGuarded (qvsp-app-scope),
 ; FinalizedBlockSummaryRepr keys 1..=35 (key 5 = state_root, key 6 = block_mmb_root,
 ; key 7 = block_state_root, 28 = timestamp_unix_ms, 29 = gas_refunded, 30 = emission_slots,
-; 31 = ct_mmb_root, 32 = system_ops_root, 33 = system_op_kinds, 34 = randao_reveal, 35 = next_randao_commit), and ChainLedgerSnapshotRepr keys 1..=46
+; 31 = ct_mmb_root, 32 = system_ops_root, 33 = system_op_kinds, 34 = randao_reveal, 35 = next_randao_commit), and ChainLedgerSnapshotRepr keys 1..=53
 ; (pending_syscalls = 15, total_gas_supply = 16, cumulative_gas_minted = 17,
 ; cumulative_gas_consumed = 18, gas_rate = 19, emission_ema = 20, reserve_rate_votes = 21,
 ; cumulative_gas_refunded = 22, identity_registry = 23, clock_genesis_unix_ms = 24,
@@ -380,7 +551,8 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; processed_fraud_proofs = 31, threshold_accounting = 32, threshold_history = 33,
 ; genesis_unix_ms = 34, fast_beacon = 35, latest_strong_beacon = 36, latest_strong_beacon_round = 37,
 ; beacon_window_blocks = 38, beacon_buffer = 39, beacon_entries = 40,
-; beacon_l1_validators = 41, beacon_window_slots = 42, active_beacon_round_start_height = 43, active_beacon_round_start_slot = 44, header_log_peaks = 45, header_log_tree_size = 46).
+; beacon_l1_validators = 41, beacon_window_slots = 42, active_beacon_round_start_height = 43, active_beacon_round_start_slot = 44, header_log_peaks = 45, header_log_tree_size = 46,
+; active_beacon_batch_id = 47, vetkd_masters = 48, vetkd_directory = 49, qvsp = 50, app_rows = 51, g0_cutover = 52, stake_rows = 53).
 ; SystemPrimitivePayload keys 57..=64 cover online signing dispute transactions:
 ; OpenSigningDispute (57..=61), RespondSigningDispute (62..=64), FinalizeSigningDispute;
 vetkd-ibe-ciphertext = {
@@ -419,6 +591,221 @@ vetkd-ibe-ciphertext = {
 ; A validator checks its local WOTS root before starting the actor. Quorum certificates cover other epochs.
 ; dACME attestations in a user transaction must be ordered strictly by (domain, validator_id) and all belong to the active roster.
 ```
+
+### G0 stake accounting
+
+[Activation and accounting](qvsp-reference.md#stake-accounting) are independent of the application schedule. Before H the mempool and block executor reject these three signed `POST /chain/tx` actions. Each costs 1 Gas after activation. Amounts on the wire are positive µQTN. The signing preimage continues the normal passkey prefix with `0x2f || amount_be64`, `0x30 || amount_be64` or `0x31 || from16 || to16 || amount_be64` respectively.
+
+```cddl
+g0-action = { "BondL2SignerStake": { 13 => uint } }
+          / { "InitiateL2Unbond": { 13 => uint } }
+          / { "RedelegateStake": { 13 => uint, 14 => account, 105 => account } }
+g0-days = { ? 1 => [1*16 [uint, uint]] }
+g0-source = "L1ValidatorSelf" / "L2SignerSelf" / { "Delegated": { 1 => account } }
+g0-previous = { 1 => account, 2 => uint, 3 => uint, 4 => uint }
+g0-tranche = { 1 => g0-source, 2 => uint, 3 => uint, 4 => uint, ? 5 => g0-previous }
+g0-cursor = { 1 => [uint, uint], 2 => uint, 3 => uint }
+g0-sheet = { ? 1 => uint, ? 2 => g0-days, ? 3 => uint, ? 4 => uint, ? 5 => uint,
+             ? 6 => g0-days, ? 7 => [*8 g0-tranche], ? 10 => g0-cursor, ? 11 => g0-cursor,
+             ? 12 => { 1 => uint, 2 => uint } }
+g0-lot = { 1 => uint, 2 => g0-days, ? 3 => g0-previous }
+g0-window-id = { 1 => uint, 2 => uint }
+g0-observation = { 1 => g0-window-id, 2 => uint, 3 => uint, 4 => 1..604800000 }
+g0-sources = { 1 => uint, 2 => uint, 3 => g0-days, 4 => [*8 g0-tranche] }
+g0-mapping = { 1 => { * account => g0-sources },
+               2 => { * [account, account] => g0-days }, 3 => [*8 g0-observation] }
+g0-cutover = { 1 => uint, 2 => bstr .size 32, 3 => g0-mapping, 4 => bstr .size 32 }
+g0-approval = { 1 => bstr .size 32, 2 => g0-cutover, 3 => { * uint => bstr } }
+g0-object = "Global" / { "SelfBond": { 1 => account } } / { "Inbound": { 1 => account } }
+          / { "Edge": { 2 => account, 3 => account } }
+g0-row = { "Delegation": { 1 => account, 2 => account, 3 => { 1 => [1*8 g0-lot] } } }
+       / { "Checkpoint": { 4 => g0-window-id, 5 => g0-object, 6 => { 1 => uint, 2 => uint } } }
+g0-pool = { 1 => [uint, uint], 2 => uint, 3 => uint, 4 => uint, 5 => uint }
+g0-window = { 1 => g0-observation, 2 => uint, 3 => uint, 4 => uint, 5 => uint, 6 => uint }
+g0-header = { 1 => uint, 2 => bstr .size 32, 3 => { 1 => uint, 2 => g0-days },
+              4 => g0-pool, 5 => g0-pool, 6 => [*8 g0-window] }
+```
+
+| Record | Integer keys in order |
+| --- | --- |
+| `ACCT` key 31 | L1 self, its daily slots, L2 self, outbound, inbound, inbound slots, cooling tranches. Keys 8–9 are reserved. Keys 10–11 are the validator and signer cursors, each storing paid index [high, low], fraction and accrued whole units. |
+| Tranche and predecessor | Source, amount, unlock milliseconds, unlock height, optional former liability. Liability carries former validator, move height, expiry height and expiry milliseconds. Day pairs are strictly ascending UTC day and amount. |
+| `GLOBAL` key 41 and reward ledger key 4 | Activation height, plan commitment, global L1 weight and history, validator and signer pools, windows. Each pool stores index [high, low], division remainder, outstanding reserve, weight and holder count. |
+| Window | Observation, start and exclusive end in milliseconds, snapshot day, mature denominator, checkpoint count. Observation fields are [instance, proposal] as a keyed map, height, zero-based accepted ordinal and duration. |
+| Snapshot keys 52–53 | Trusted cutover (also static anchor key 15) and an array of tagged row byte strings. Cutover fields are H, parent header hash, mapping and accepted audit digest. Mapping holds per-owner L1, L2, history and cooling, per-edge history and optional test observations (empty array by default). |
+
+Sheet field 12 exists only for journaled system stake changes awaiting sealing. Its fields are the validator weight before the first change and surviving new principal. At sealing, the executing UTC day determines warmup. Index elapsed rewards against the original positions before changing either denominator.
+
+For a non-genesis H−1 import, `g0-approval` holds the pinned genesis digest, reviewed cutover and a map of detached COSE votes. The plan commitment is SHA3-256 of `QTN-G0-PLAN-V1|` followed by canonical CBOR of `g0-cutover`. Sign SHA3-256 of `QTN-G0-APPROVAL-V1|` followed by the 32-byte genesis digest and 32-byte plan commitment. Use `sign_threshold_vote` with purpose `G0Cutover` and the one-based index in ascending public-key order. Every restart verifies the quorum. See the [restart procedure](user-guide.md#existing-ledger-g0-cutover).
+
+Empty sets of slots, zero amounts and untouched cursors are omitted inside a sheet. An empty sheet encodes as `a0`. When a sheet is present, the account digest appends `QTN-G0-SHEET-V1|` and the length-prefixed ordered CBOR sheet before any recovery extension. See [wire vectors](../crates/qtn-core/src/tests/qvsp/g0.rs) for exact action bytes and signing digests.
+
+The [audit](../crates/qtn-core/src/stake/migration.rs) takes SHA3-256 over `QTN-G0-CUTOVER-V1|`, the canonical sorted legacy edge list, then the canonical tuple of chain ID, H, parent, last timestamp, genesis time, mapping, sorted active signer IDs and checklist with a zeroed digest. The header commits SHA3-256 over `QTN-G0-PLAN-V1|` and the canonical accepted cutover. `DELEG` keeps the same two-account key and gains tag `0x17`. `STKCP` hashes the canonical pair `[window-id, object]` under its namespace and uses `0x18`. Its frozen value contains principal and mature balance. Tagged rows are limited to 4,096 bytes.
+
+Standalone account JSON exposes `stakeSheet`, `unbondUnlockUnixMs` and the combined whole-unit `pendingStakingRewards`. Validator account JSON uses `stake_sheet`. Before H the sheet is absent or null. Verify indexed entitlement with matching `ACCT`, `GLOBAL` and legacy `REWARD` inclusion or exclusion at one finalized height. The legacy reward row alone covers only unpaid pre-cutover rewards. `UNBOND_SLOTS_FULL` leaves all sources unchanged.
+
+### G1 transparent governance
+
+[GovernanceV1](qvsp-reference.md#transparent-team-governance) uses the existing `Qvsp` transaction, signed request, projection and detached witness. Its action uses key 17. The command field keys 150–162 live inside that action. For a `Signaling` action whose memo digest is 32 bytes of `04`, the canonical byte prefix is `a1695369676e616c696e67a1015820` and the full action digest is `bd1a9ad83c239606172c8c98d8d3760a7945072b4a7bd47ff47aa4d99296d36d`. The target is `self:<team>/<slug>-config` with the exact config instance and policy. Both are zero for installation. `CreateMemberCollection` instead targets a new permanent roster. The same namespace, derived slugs and consecutive IDs pin the internal roles. A business action also signs its own exact target and input sequence.
+
+| Command | Gas | Additional input and accounting |
+| --- | ---: | --- |
+| `CreateMemberCollection` | 5 | Slot and free vault Gas. No initial records. |
+| `InstallAppModule` | 10 | Initial ballot vault Gas and rules. Lock all three descriptors and the active config. |
+| `SetGovernanceMember` | 1 | Member, positive weight or null for exit, and previous sequence (0 for a new member). |
+| `SubmitGovernanceProposal` | 10 | Next proposal ID, full action and separate deposit. Charge the reserved proposal record. |
+| `CastGovernanceVote` | 1 | Proposal reference, role and choice. Ballots and proxy slots use the ballot vault. |
+| `ExecuteGovernanceProposal` | 5 | Finalize, enter the timelock, dispatch or close after expiry. A veto threshold forfeiture is additional consumption from escrow. |
+| `VetoOrCancelGovernanceProposal` | 0 | Team veto guard before unlock. Urgent scheduling applies. |
+| `PruneGovernanceProposal` | 0 | Terminal proposal and up to 16 distinct keys from its own ballot table after the voting deadline. |
+| `UninstallAppModule` | 0 | Owner only. Both pruning and uninstall count as background maintenance. |
+
+`gov-config` keys 2–7 are electorate, active permission bits, allowed exact references, spending limit in µQTN, proposer guard and optional veto guard. Keys 8–11 are quorum, approval and veto thresholds in basis points and voting duration in milliseconds. Keys 13–15 are delay in milliseconds, minimum proposal deposit and the team opt-in flag for G3 sealed ballots. Native voting is limited to 604,800,000 ms. Other sources require at least 3,600,000 ms. Key 12 is reserved. An installation copies the initial mask, targets, spending limit and minimum delay into immutable `gov-state` keys 2–5. Key 1 holds the current configuration. Keys 6–9 hold next ID, open count, roster freeze deadline and exclusive configuration-change flag.
+
+APPC keys 15–17 hold `gov-binding`, member slot and total active weight. APPR key 13 marks a module-managed config, proposal or ballot. Its body is a byte string containing canonical `gov-state`, `gov-proposal` or `gov-ballot`. Schema IDs are the ASCII labels `QTN-GOV-CONFIG-V1`, `QTN-GOV-PROPOSAL-V1`, `QTN-GOV-BALLOT-V1` and `QTN-GOV-MEMBER-V1`, each right-padded with `.` to 32 bytes. A roster row uses a 16-byte member key, empty body, zero expiry and a positive unsigned weight in its selected attribute slot. Earlier slots are unsigned zeroes.
+
+- Proposal keys 1–5 identify the proposal, config generation, config policy, proposer and action. Keys 6–11 commit creation height, accepted ordinal, start, deadline, unlock and exclusive expiry. Keys 12–17 commit deposit, status, tally, remaining ballot rows, forfeiture flag and native-source flag. Tally keys 1–4 hold yes, no, abstain and veto. Keys 9–10 hold denominator and snapshot UTC day.
+- Proposal attributes are `Uint64(status)`, `Bytes32(SHA3-256(canonical_cbor(action)))`, `Account(recipient or proposer)`, `ShortAscii("")` and `Uint64(unlock_ms)`. Status codes 1, 3, 4, 5 and 6 mean voting, passed timelock, executed, rejected and cancelled. `gov-ref` binds the u64 ID and the same digest.
+- Ballot keys concatenate `proposal_be64 ‖ 01 ‖ role_u8 ‖ voter16 ‖ validator16`. Roles 1–4 identify member, validator, delegator and proxy. Repeat the voter ID in the validator field except on a delegation, where the historical target is required. A validator vote records the full original self plus inbound weight. The proxy row records the optional choice, overridden edges’ sum, raw remainder and counted amount after capping.
+- Get `/chain/app/record/self:<team>/dao-config/616374697665/proof` and `/chain/app/record/self:<team>/dao-proposals/0000000000000001/proof` for proposal 1. Use the equivalent `/rpc/app/` prefix on validator RPC. Verify both with independent pins at the same height, timestamp and state root. Check generation, role and digest before signing.
+
+Account key 32 stores outstanding proposal escrow and is omitted at zero. Nonzero escrow enters the account digest as `QTN-GOV-LOCK-V1|` followed by a big-endian u64 before the stake-sheet extension. Ordinary closes return escrow to the proposer’s `received_gas`. A forfeiture reduces supply, increases the current Gas window and block consumption, and never debits the caller a second time. New locks and releases alone leave total Gas unchanged.
+
+### G2 protocol governance
+
+Use the same signed transaction, detached witness and proof endpoints as G1. Set the system namespace to `{"SystemAuthority":{2:"gov"}}` in diagnostic notation and use `sys:gov` in URLs. The [protocol governance reference](qvsp-reference.md#protocol-governance) defines voting terms, eligibility and activation. Sealed ballots additionally require G3. Team deposits remain positive. A council hotfix has zero deposit.
+
+| Command | Gas | Signed fields and checks |
+| --- | ---: | --- |
+| `SubmitTrackAComplianceReview` | 1 | Key 159 references a proposal by ID and action digest. Key 163 records endorsement or veto. Only the scheduled reviewer can decide before unlock. |
+| `CompleteGovCredentialRotation` | 2 | Keys 159 and 164 carry the reference and full credential list. Witness kind 4, field 3 carries one indexed Q4 PoP per credential. |
+| `CompleteDacmeRosterUpdate` | 2 | Keys 159 and 165 carry the reference and full map of different public keys indexed by nonzero node IDs. |
+| `EmergencyRestriction` | 0 | Key 166 carries a reason digest for a pause or an exact RA slug and sequence for revocation. Three distinct current PQ council signers including the sender are required. |
+| `VetoOrCancelGovernanceProposal` | 0 | The same council threshold can cancel an unactivated plan. A team veto guard can cancel its own executed scoped grant. |
+
+Commitments are SHA3-256 over canonical CBOR of the complete list or map. These payloads survive witness pruning. The optional governed dACME map appears in `GLOBAL` field 42 and snapshot field 54. APPC key 22, APPR record key 14 and staged candidate key 12 pin bytes per Gas. Omission retains the original price. The proposal's optional key 18 holds review, frozen seats, yes/no counts, exclusive delivery deadline, delivery flag, source key epoch and roster revision. L2 ballot keys use chamber 2 and role 5 with the account repeated. For a scoped grant the third and fourth proposal attributes carry the approved subject and prefix. Proposal key 20 retains the submission-time veto guard. The grant lasts until explicit cancellation, across ballot pruning and policy changes. Use the current config reference and original action digest. The last storage refund requires cancellation and pruning.
+
+For `GET /chain/app/record/sys:gov/upgrade-plan/616374697665/proof` verify the descriptor, formal record and staged absence at one finalized root. Its body keys 1–6 are the spec, proposal ID, execution height, execution timestamp, hotfix flag and cancellation flag. Spec keys 1–11 commit upgrade ID, protocol version, minimum height, mode, validator and signer versions, platform hashes, source commit, audit digest, flags and minimum BFT milliseconds. Fetch `committee-mandates/01`, `02` or `03` for Root, ICA or vetKD. Mandate keys 1–9 commit generation, proposal ID, slot, epoch, target digest, expiry, rotation ID, consumption and endorsement. The target digest covers the canonical pair of member map and threshold. The all-zero rotation ID means unbound.
+
+The schedule commits height, first instance, sponsor, reviewer and council. Runtime commits pause state, new-collection storage rate, roster digest, pending and active upgrade boundaries, last upgrade ID and roster revision. A boundary commits ID, version, height, BFT milliseconds, halt mode, spec digest and the exact-deposit flag. Council and auxiliary rows use `GOV_SYSTEM_SCHEMA`.
+
+### G3 sealed voting
+
+[Sealed voting](qvsp-reference.md#sealed-voting) uses the existing `GovernanceV1` action. The optional schedule and capacity ledger occupy QVSP keys 12 and 13, embedded in GLOBAL key 40 and snapshot key 50. The schedule fixes activation height and three sorted mirror accounts. Capacity fields are outstanding slots, reserved bytes, UTC half-day number, saturated block count and two 64-bit service history words. Key 5 holds the newest intervals. Omit key 6 if the older word is zero. Reveal duration plus delay plus the seven-day execution window must fit within the 64-day history. A missing historical bit after expiry cannot prove capacity failure. The least significant bit represents the most recently completed interval. Inactive chains omit both fields.
+
+| Command | Gas | Signed payload and effect |
+| --- | ---: | --- |
+| `SubmitSealedGovernanceProposal` | 10 | Keys 156–158 as for transparent submission. Key 167 selects the named UTC master, end second, reserved count and reveal duration. Lock a further 50 Gas from the proposer for the first public request. |
+| `CastSealedGovernanceVote` | 1 | Reference 159, role 160 and ticket 168. Require exactly two independent PQ account co-signatures from the fixed mirror roster in projection order. No cleartext vote, raw keys or read dependencies. |
+| `RequestGovernancePulse` | 50 from reserve | The proposer repeats 159 and 167. Enqueue a normal public named derivation only in the wait window, subject to the existing queue, pause, budget and duplicate checks. |
+| `RevealGovernanceVote` | 0 | Reference 159 and opening 169. Any account can relay. The primary signature still covers the transaction. No auxiliary projection. At most 24 reveals per block within the shared 32 maintenance slots. |
+| `ReportGovernanceMirrorOutage` | 0 | Reference 159 and nonzero evidence digest 170. Require a current council sender, two other council approvals and every mirror's signature. Emergency scheduling applies. |
+
+The reservation fixes the mode. The proposal's optional key 19 contains reservation, chain, MPK digest, frozen mirrors, delay, retention deadline, spent flag, number committed, observed opening time or zero, and optional failure. Status 2 denotes reveal. A sealed ballot keeps the original key, recorded voting weight, immutable mirror ticket and a nullable opening. Its sequence is 1 before opening and 2 afterwards. A sealed validator's proxy slot uses `Abstain` as an internal presence marker only. The tally stays unchanged until the actual opening.
+
+Compute the ticket commitment as SHA3-256 of the canonical CBOR array below. The owner is the typed namespace. The complete ballot key is a byte string of length 42. The opening contains voter, role, choice and 32 random salt bytes. Use an independent salt for every vote.
+
+```cddl
+commit-input = [ "QTN-GOV-BALLOT-V1", tstr, qvsp-owner, uint, uint,
+                 gov-ref, bstr .size 32, uint, bstr .size 42, gov-opening ]
+```
+
+The two integers after owner are the config instance and policy sequence. The next fields are proposal reference, master ID, cutoff second, full vote key and opening. Encrypt `u16be(len) || canonical_cbor(opening) || zero padding` as exactly 256 bytes under K, `TimeLockUnixSec` and `public`. Reject a different size or nonzero padding. The ticket contains the commitment, SHA3-256 of the canonical full envelope, exact wire length, two sorted mirror IDs and retention deadline. Each location is deterministically the account's store and the lowercase envelope digest plus `.cbor`. Both mirrors sign the same transaction digest under the existing QVSP account signature context. The detached witness is kind 4, field 1.
+
+Use the existing proof endpoints. The config, proposal and ballot require the matching APPC and both APPR slots. For public extraction use `GET /chain/state/proof/{hex(timelock_utc_key_scoped_state_key(K,end_secs))}` with `Accept: application/cbor`. Check the Simplex anchor, key, height, timestamp, state root and MPK digest against the proposal. Prove absence before requesting a pulse. Prove inclusion before opening. Never substitute an unscoped archive. A missing or corrupt local file has no automatic consensus effect.
+
+`G3_REVEAL_CAPACITY` rejects overbooking at submission. `G3_REVEAL_LIMIT` rejects an excess or oversized reveal. Expiry, insufficient service or certified outage require explicit on-chain settlement. Other execution and pruning fees follow G1/G2.
+
+### QVSP
+
+[Application guide](qvsp.md) · [Protocol reference](qvsp-reference.md) · [Rust example](../sdks/rust/examples/release_digest.rs)
+
+For example, `GET /chain/app/batch/record/sys:gov/config/616374697665/proof,record/sys:gov/proposals/0000000000000001/proof` returns one ordinary `AppProof`. The validator prefix is `/rpc/app/`. Concatenate query keys in request order, retaining only the first occurrence of each key. Duplicate queries fail with HTTP 400. Use `AppProof::verify_batch` to verify the anchor once and authenticate every query against local trust. `AppProof::split_batch` reconstructs ordinary bundles without verifying them. Retry HTTP 503 as a group. The Rust SDK limits this to three attempts.
+
+Static `access_set` declarations are supplemented by resolved keys before settlement. The combined read and write limits are respectively 192 and 32 distinct keys and 4 MiB and 1 MiB of encoded data including 32 bytes per key. Full APPC admission includes the widest reachable vault balance split and counters even though pricing excludes bond fields.
+
+[QVSP](qvsp.md) writes use the existing signed `POST /chain/tx` and require an activated genesis schedule. In standalone responses, `gas.liquidGasSupply + gas.lockedStorageGasSupply + gas.lockedGovernanceGasSupply = gas.totalGasSupply`. Account `totalGas` excludes `lockedStorageGas` and `lockedGovernanceGas`. The optional `GLOBAL` field 40 and ledger snapshot field 50 encode `{1: activation_height, 2: next_collection_instance_id, 3: locked_storage_gas_supply, ? 4: q1_activation_height, ? 5: {1: q2_activation_height, 2: allow_k0}, ? 6: {1: q3_activation_height, 2: sponsor, 3: five_sorted_revokers, 4: registry_digest}, ? 7: q4-schedule, ? 8: g1_activation_height, ? 9: locked_governance_gas_supply, ? 10: gov-schedule, ? 11: gov-runtime, ? 12: gov-g3, ? 13: gov-capacity}`. Snapshot field 51 holds tagged canonical rows as byte strings.
+
+The reference fields are owner, slug, instance and policy sequence. Use zero for both numbers when creating a collection. Creation fixes mutation mode, payer mode and initial vault Gas. A positive management amount with `withdraw = true` debits the available vault. Veto and activation specify a key and candidate ID `(height << 16) | accepted_ordinal`, with a zero-based ordinal. Formal dependencies retain their declared order. Omit empty arrays inside the projection. Sort co-signers by account bytes and raw signers by SHA-256 public key digest, each strictly increasing.
+
+The `Standard` canonical transaction retains the complete `qvsp-request`. After the existing passkey prefix (chain, sender, credential and nonce), hash byte `0x2b`, the big-endian u64 byte length of the canonical request and its bytes with the existing SHA3-256 digest. The primary signature covers this transaction ID. Additional ML-DSA-65 signatures sign the same 32 bytes with contexts `QTN-QVSP-ACCOUNT-V1` and `QTN-QVSP-RAW-V1` respectively. The signature arrays must match their declared subjects in order. `TxWitnessEntry` field 4 stores this bundle as a canonical CBOR byte string, limited to 80 KiB. Missing, extra or malformed material fails validation. Only finalized, authenticated replay may omit signatures.
+
+The blueprint manifest binds 1–8 drafts and 0–16 initial records, each addressed by a zero-based collection index. A draft specifies slug, mutation mode, payer mode, initial free vault, maximum tagged row size and policy. Policy fields are write, optional revoke/delete, optional veto and optional vetKD read guard. For `DepRecordActive`, keys 26 and 27 carry instance and policy. See [reference resolution](qvsp-reference.md#collections-and-blueprints). `ReplaceSponsor` signs the old sponsor, incoming sponsor and total Gas. Field 13 is the expected formal sequence and field 14 the revocation reason.
+
+**Guarded extraction.** With guarded extraction enabled, policy key 4 maps to `AppCollectionSpec` key 12. `AppStateGuarded` keys 6–9 pin the account namespace, canonical slug, positive instance ID and positive policy sequence. The scope is `chain:<chain_id>|app:self:<AccountId>:<slug>:<instance>:<policy>`. A read guard must pin exact versions. Prefix nodes compare whole first components using delimiter 19 and, for record keys, delimiter 20. Each delimiter is an ASCII byte from `._:/@+-`. See [guard semantics](qvsp-reference.md#evaluate-the-read-guard).
+
+Use a signed Simplex `qvsp-app-order` with the original identity master and an inline `PqTransportPublicKey`. Both `DeriveVetKdByKey` and the explicitly enabled K0 `DeriveVetKdIdentityKey` use optional key 147 for distinct formal state keys in slot order. Omit empty lists. Non-application scopes reject nonempty lists. The K0 application input carries no dACME witnesses. The standalone JWS handler returns HTTP 409 for application orders.
+
+The named input remains `Standard`, with discriminator `0x2a` and the existing ordered tuple. The specialized K0 input retains `0x23` and hashes the actual chain in the application tag. Both append the length-prefixed CBOR array only for nonempty dependencies. The original master ID enters `OrderContext.key_id`. The queue carries `app_guard_deps` at domain key 13. The stable queue representation keeps execution at 13 and uses 14 for the keys. Neither witness pruning nor conversion to the local execution form removes these commitments. Old scopes with no dependencies retain their signing bytes.
+
+**Organization orders.** The [organization test registry](qvsp-reference.md#organization-claims-and-issuance) reserves `sys:ra/accreditations` (instance 1) and `sys:ra/audit-access` (instance 2), both policy 1. Only the audit table is a system vetKD target. The grant body carries sorted ISO2 codes, audit framework, CPS SHA-256 and audit seal SHA-256. The three indexed attributes are operator, mask and global flag. The claim body carries organization, country, state, locality, registration, category, registration country/state/locality and LEI. All use canonical CBOR.
+
+`CreateAppCollection` key 16 accepts the RA slug and exact accreditation reference. APPC key 21 stores SHA3-256 over `QTN-ORG-CLAIMS-TEMPLATE-V1|` followed by canonical CBOR of the version, operator, template, slug `org-claims`, mutation mode, bond mode, policy and claim schema in one array. The genesis digest hashes `QTN-ORG-TEST-GENESIS-V1|` and the tagged rows in state-key order, each with its eight-byte big-endian length. The schema IDs are SHA3-256 of `QTN-OVEV-SCHEMA-RA-ACCRED-V1`, `QTN-OVEV-SCHEMA-AUDIT-ACCESS-V1` and `QTN-OVEV-SCHEMA-ORG-CLAIM-V1` respectively.
+
+`RequestThresholdX509Cert` and its witness-stripped form use optional 148 `org-input` and 149 unsigned days. Input values in key order are RA slug, exact claim collection, accreditation reference, claim key, sequence, tier and the SHA3-256 digest of `QTN-ORG-CLAIM-V1|` followed by canonical `AppStateRecord` bytes. The extended signing preimage appends the length-prefixed ordered CBOR pair `[org_input, days_or_null]`. With both fields absent the historical digest is unchanged. Overrides require a claim. Days must be 7, 45 or 90 and `shortlived` must equal `days <= 45`. With no override the flag selects 7 or 90. Price is 80, 80 or 120 Gas respectively.
+
+`AuthorizedOrderSpec` key 23 holds `org-order` in this order — RA slug, operator, claim key, tier, expiry milliseconds, verified DN, instance, policy, template ID, accreditation reference, sequence and claim digest. Holders require the accreditation and claim formal records plus the claim descriptor under the order’s certified root. There is no CSR-supplied organization fallback. The direct ACME simulator returns 409 `simplexOrderRequired` for an organization profile or `orgClaim`. Use signed Simplex `POST /chain/tx`.
+
+Proofs accept `self:<AccountId>` and a canonical slug. System queries support the designated `sys:ra` and `sys:gov` tables and `sys:ii-portal/releases`. Record keys use lowercase hexadecimal (1–128 decoded bytes). Validators also accept `/rpc/app/…`. Request `?format=cbor` or `Accept: application/cbor` for the compact envelope.
+
+```cddl
+; Single collection, single record or batch. Match paths to the exact ordered query keys.
+qvsp-proof = { 1 => qvsp-anchor, 2 => [1*51 bstr] }
+qvsp-anchor = { "Simplex": { 1 => any, 2 => any } } ; SimplexHeader, SimplexProofAuthCbor
+            / { "Standalone": { 3 => bstr, 4 => bstr, 5 => bstr } } ; block JSON, consensus key CBOR, signature CBOR
+```
+
+JSON carries `anchorCborHex` and the ordered array `proofsCborHex`. Field 2 contains canonical proof bytes, using `V8StateProof` on standalone and `QtnVerifiableStateProof` on Simplex. The collection endpoint returns a single path. A single record response always contains three paths under one root. For batches, require exactly the distinct paths in first-use order. A batch of 17 records from one collection needs 35 paths. The maximum of 51 occurs when all 17 records belong to different collections. A proven absence returns HTTP 200. Invalid queries return 400. Retry a standalone 409 or validator 503 when a stable authenticated view is unavailable. Verify the pinned header, query, version and application body before use. A proof establishes no freshness beyond the verified height.
+
+#### PQ-II authentication and recovery
+
+The [PQ-II profile](qvsp-reference.md#pq-ii-device-login-and-recovery) adds no gateway login endpoint. Use signed `POST /chain/tx` for account operations. In standalone account JSON, `rpIdSha256Hex` accompanies each credential. `guardianPolicyRef`, `pendingRecovery` and `recoveryFrozenUntilUnixMs` describe recovery. Verify the account proof before acting on these fields.
+
+`PasskeyCredentialRepr` key 2 is a signed i32 (`-7`, `-49` or private `-65570`). The transaction domain uses enum names as shown below. Key 4 is the RP ID SHA-256, required for hybrid and optional for ES256. The 2,017-byte hybrid public key is compressed P-256, ML-DSA-65 and the same RP digest. Legacy unbound credentials omit key 4. The optional digest follows the existing fields in the add and registration signing preimages. Account commitments conditionally add `QTN-RP-V1|` per RP binding and `QTN-ACCOUNT-RECOVERY-V1|` for the recovery extension. See [preimages](../crates/qtn-core/src/chain_kernel.rs).
+
+```cddl
+q4-schedule = { 1 => uint, 2 => bstr .size 32, 3 => bstr .size 32,
+                4 => [5*5 account], 5 => account, 6 => uint }
+credential-alg = "Es256Classical" / "MlDsa65PostQuantum" / "HybridBiometricPq"
+credential = { 1 => tstr, 2 => credential-alg, 3 => bstr, ? 4 => bstr .size 32 }
+assertion = { 1 => bstr .size 37, 2 => bstr .size (1..1024), 3 => bstr,
+              ? 4 => bstr .size 3309 }
+guardian-ref = { 1 => bstr .size 32, 2 => uint, 3 => uint }
+recovery-request = { 1 => account, 2 => uint, 3 => account / null, 4 => guardian-ref / null,
+                     5 => [1*4 credential], 6 => bool, 7 => qvsp-projection }
+recovery-action = { "SetGuardianRecovery": { 4 => account / null, ? 101 => guardian-ref } }
+                / { "StageAccountRecovery": { 102 => recovery-request } }
+                / { "VetoAccountRecovery": { 103 => bstr .size 32 } }
+                / { "ExecuteAccountRecovery": { 103 => bstr .size 32, 104 => account } }
+pending-recovery = { 1 => [1*4 credential], 2 => uint, 3 => account, 4 => uint,
+                     5 => uint, 6 => guardian-ref / null, 7 => account / null,
+                     8 => bool, 9 => bstr .size 32 }
+```
+
+1. Schedule fields are activation height, RP digest, origin digest, sorted publishers, sponsor and portal instance. `assertion` is canonical CBOR inside a signature or PoP byte string. Its fields are authenticator data, unmodified client JSON, DER ES256 signature and, for hybrid only, ML-DSA-65 signature. Maximum total length is 5,120 bytes. Require `webauthn.get`, UP, UV, exact origin, RP hash and base64url challenge without padding. Unknown JSON extensions are accepted. Duplicate core keys fail.
+2. The challenge is SHA-256 of `role || u8(index) || digest32 || canonical_cbor(credential)`. Primary and registration use `QTN-WEBAUTHN-TX-V1` and `QTN-WEBAUTHN-REGISTER-V1` with index zero. Registration uses the account PoP digest from §2.3. All other roles use the transaction ID. Auxiliary roles use `QTN-QVSP-ACCOUNT-V1` and `QTN-QVSP-RAW-V1`, indexed separately from zero. Raw-key credentials use ID `raw`. Q4 device addition and replacement use `QTN-CREDENTIAL-POP-V1` in credential order. The hybrid PQ component signs the challenge with the same role as FIPS 204 context. Recovery with unbound keys uses a raw ML-DSA-65 signature with the PoP context or a 64-byte ES256 signature over the challenge.
+3. The account map uses optional keys 28 (policy), 29 (pending) and 30 (freeze end in ms). The request fixes target, key epoch, guardian or policy, credentials, enable-lock flag and projection. The pending entry stores credentials, deadline, proposer, staged time, target epoch, policy, guardian, lock flag and stage transaction ID. `0x0b` appends the optional length-prefixed reference. `0x2c` signs the length-prefixed request. `0x2d` signs the stage ID and `0x2e` signs the target's 16 bytes followed by that ID. Lengths are big-endian u64. Stage, veto and execution cost 2, 0 and 1 Gas. Detached witness key 3 holds replacement PoPs or the RP-bound add PoP. Registration uses its existing `initial_pop` slot.
+
+#### PQ-II records and site sessions
+
+Use `GET /chain/app/record/sys:ii-portal/releases/63757272656e74/proof` to read `current`. A release body contains the sequence and sorted array of `{1: path, 2: sha256}`. The pinned descriptor, formal key and staged key must share finality. See the [release verifier](../crates/qtn-core/src/qvsp/portal.rs) and [vault codec](../sdks/rust/src/pqii/vault.rs).
+
+```cddl
+vault-ref = { 1 => 81, 2 => 1, 3 => bstr .size 32, 4 => tstr,
+              5 => { "AccountPrivate": { 1 => account } }, 6 => tstr }
+mirror-hints = [1*2 tstr .size (1..128)]
+vault-manifest = { 1 => uint, 2 => bstr .size 32, 3 => 0 / 1, 4 => 0 / 16,
+                   ? 5 => mirror-hints, 6 => vault-ref }
+site-anchor = { 1 => uint, 2 => bstr .size 32, ? 3 => mirror-hints, 4 => vault-ref }
+delegation = { 1 => 1, 2 => tstr, 3 => tstr, 4 => bstr .size 1952,
+               5 => -49 / -7, 6 => bstr, 7 => uint, 8 => uint,
+               9 => bstr .size 32, 10 => tstr, 11 => uint, ? 12 => bstr .size 3309 }
+signed-delegation = { 1 => delegation, 2 => bstr .size 3309 }
+```
+
+The vault reference pins format, suite, original master ID, chain, owner scope and suffix. The first two attributes on either anchor repeat generation and full-envelope SHA3-256. Mode and count must be `(0,0)` or `(1,16)`. Chunk keys are `chunk:g<generation>:<digest-hex>:<00..15>` with generation and index attributes. Schema IDs are SHA3-256 of `QTN-PQII-PORTAL-V1`, `QTN-PQII-MANIFEST-V1`, `QTN-PQII-SITE-V1` and `QTN-PQII-CHUNK-V1` respectively.
+
+The site key signs the canonical delegation under `QTN-PQII-SESSION-V1`. Fields are version, chain, origin, site public key, session algorithm and public key, issuance and expiry in seconds, one-shot nonce, subject, generation and optional link. The old key signs the canonical array `[chain, origin, subject, old_generation, new_generation, new_site_key, nonce]` under `QTN-PQII-GENERATION-LINK-V1`. Local Worker wrapping derives a non-extractable AES-GCM key from PRF output with HKDF-SHA-256, the authenticated metadata as salt and `QTN-PQII-LOCAL-V1` as context. The metadata starts with `QTN-PQII-CACHE-V1|` for root material and `QTN-PQII-DEVICE-V1|` for the device key. A separate WebAuthn challenge obtains the PRF output. It never enters a transaction. See the [verifier](../sdks/rust/src/pqii/delegation.rs) and [derivation domains](../crates/qtn-core/src/qvsp/pqii.rs).
 
 ---
 
@@ -479,7 +866,7 @@ A caller may have one pending Simplex vetKD request. On expiry or failure the pa
 
 Relay identity confers no authority. Each action carries its own signatures. All selected participants sign `LockSelection` over the batch, selected headers, ordered participant IDs and ready root. An eligible receipt may replace a queued close. State changes during admission require revalidation. Newer revocations remain effective immediately while the next signed list is prepared.
 
-`RequestThresholdX509Cert` signs a length-prefixed canonical CBOR tuple of profile, URI list and email list after the `0x09` payload discriminator and before the original fields. Server-only TLS requires DNS and forbids URI SANs. For URI-only client TLS the first URI is the case-sensitive CN. The request CN can be empty or equal to that URI. DNS SANs accept a single leftmost wildcard label. Signed-genesis MTC registration checks the same eight-hour CAA window. Dual mTLS requires DNS. Each distinct DNS name, including a URI authority, requires its own proof. Mailbox authorization is unavailable, so the email list must be empty. Signers require inclusion or exclusion proofs at each `IDENT` key.
+`RequestThresholdX509Cert` signs a length-prefixed canonical CBOR tuple of profile, URI list and email list after the `0x09` payload discriminator and before the original fields. Server-only TLS requires DNS and forbids URI SANs. For URI-only client TLS the first URI is the case-sensitive CN. The request CN can be empty or equal to that URI. DNS SANs accept a single leftmost wildcard label. Signed-genesis MTC registration checks the same eight-hour CAA window. Dual mTLS requires DNS except for a pinned Q3 agent claim with an authorized URI. Each distinct DNS name, including a URI authority, requires its own proof. Mailbox authorization is unavailable, so the email list must be empty. Signers require inclusion or exclusion proofs at each `IDENT` key.
 
 Only `AuthorizeCommitteeSelfTest` may use command ID zero. The ledger assigns the test an ordinary positive call ID. Signed genesis blocks general use of each key slot until it has a successful receipt. The error is `COMMITTEE_SELF_TEST_REQUIRED`. A rotation test references the frozen target, and `ActivateResharedEpoch.test_msg_sig` carries the 32-byte receipt digest. A test consumes no user Gas. Each authorized vetKD attempt, including tests, consumes one master use.
 
@@ -532,7 +919,7 @@ The integer keys below are local to the named type. Wire enums follow the Rust `
 | `DAcmeReplicaAttestation` | 11 CAA observation time in Unix seconds, included in the signed message. Signed-genesis issuance requires a positive, fresh time. The message and replay domains are `QTN-DACME-CHAIN-V21\|` and `QTN-DACME-DIGEST-V21\|` |
 | `SystemPrimitivePayload` | `AuthorizeThresholdFee` uses 65 request signing digest, 66 maximum Gas and 67 valid-through height. `ReportThresholdFraud` uses 68 encoded `FraudEvidence`. `ProposeCommitteeRotation` uses 69 consent, required with signed genesis. `RequestThresholdX509Cert` also signs 70 leaf profile, 71 URI SANs and 72 email SANs. All six resharing actions after proposal require the exact 32-byte rotation ID at key 73 |
 | `PendingSyscallEntry` | 1 context, 2 debited account, 3 paid Gas, 4 next attempt, 5 attempt deadline, 6 previous digest, 7 signing, 8 derivation, 9 valid-through height, 10 specification, 11 fee digest, 12 CRL metadata, 13 optional test target, 14 optional `StrongBeacon` round |
-| `AuthorizedOrderSpec` | 1–4 issuer country, organization, CN and SKI, 5 entropy, 6 issue time, 7 days, 8 subject key, 9 CN, 10 DNS names, 11 registration, 12 SMT path, 13 transaction index, 14 CDP, 15 AIA, 16 evidence digest, 17 TBS SHA-256, 18 CAA deadline in seconds, 19 profile, 20 URI SANs, 21 email SANs, 22 previous identity records (nullable, in URI order) |
+| `AuthorizedOrderSpec` | 1–4 issuer country, organization, CN and SKI, 5 entropy, 6 issue time, 7 days, 8 subject key, 9 CN, 10 DNS names, 11 registration, 12 reserved, 13 transaction index, 14 CDP, 15 AIA, 16 evidence digest, 17 TBS SHA-256, 18 CAA deadline in seconds, 19 profile, 20 URI SANs, 21 email SANs, 22 previous identity records (nullable, in URI order), optional 23 `org-order` |
 | `Accounting` | 1 master usage, 2 spent interval maps by [slot, key ID, epoch], 3 retired master usage by key ID, 4 rotation sequences, 5 signed genesis, 6 latest CRLs by issuer, 7 ceremony states by slot. Slot keys are integers 1, 2 and 3 for root, ICA and vetKD |
 | `CeremonyState` | 1 active epoch (0 while inactive), 2 last test sequence, 3 optional rotation pass with target and receipt digest |
 | `TestTarget` | 1 slot tag, 2 epoch, 3 optional rotation ID, 4 sequence, 5 roster root, 6 challenge, 7 key ID |

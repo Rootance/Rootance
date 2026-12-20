@@ -1568,15 +1568,17 @@ impl CertRegistryWrite for CertRegistryOverlay<'_> {
 
 /// Zero-clone block-staging overlay for [`StakingRewardLedger`].
 pub struct RewardLedgerOverlay<'a> {
+    pub g0: Option<Box<crate::stake::G0Header>>,
     pub pending: OverlayMap<'a, AccountId, StakingRewardBalance>,
     pub validator_carry_uqtn: u64,
     pub signer_carry_uqtn: u64,
-    carry_savepoint: Option<(u64, u64)>,
+    carry_savepoint: Option<(u64, u64, Option<Box<crate::stake::G0Header>>)>,
 }
 
 impl<'a> RewardLedgerOverlay<'a> {
     pub fn new(base: &'a StakingRewardLedger) -> Self {
         Self {
+            g0: base.g0.clone(),
             pending: OverlayMap::new(&base.pending),
             validator_carry_uqtn: base.validator_carry_uqtn,
             signer_carry_uqtn: base.signer_carry_uqtn,
@@ -1587,7 +1589,11 @@ impl<'a> RewardLedgerOverlay<'a> {
     #[inline]
     pub fn begin_savepoint(&mut self) {
         self.pending.begin_savepoint();
-        self.carry_savepoint = Some((self.validator_carry_uqtn, self.signer_carry_uqtn));
+        self.carry_savepoint = Some((
+            self.validator_carry_uqtn,
+            self.signer_carry_uqtn,
+            self.g0.clone(),
+        ));
     }
 
     #[inline]
@@ -1598,7 +1604,8 @@ impl<'a> RewardLedgerOverlay<'a> {
 
     pub fn rollback_savepoint(&mut self) {
         self.pending.rollback_savepoint();
-        if let Some((v, s)) = self.carry_savepoint.take() {
+        if let Some((v, s, g0)) = self.carry_savepoint.take() {
+            self.g0 = g0;
             self.validator_carry_uqtn = v;
             self.signer_carry_uqtn = s;
         }
@@ -1610,6 +1617,13 @@ impl<'a> RewardLedgerOverlay<'a> {
         validator_amount: u64,
         signer_amount: u64,
     ) -> Result<Vec<AccountId>, String> {
+        if let Some(g0) = self.g0.as_mut() {
+            g0.validator
+                .advance(validator_amount, &mut self.validator_carry_uqtn)?;
+            g0.signer
+                .advance(signer_amount, &mut self.signer_carry_uqtn)?;
+            return Ok(vec![]);
+        }
         let mut v_weights = Vec::with_capacity(weight_accounts.active_len());
         let mut s_weights = Vec::new();
         for a in weight_accounts.stakers() {
@@ -1693,6 +1707,7 @@ impl<'a> RewardLedgerOverlay<'a> {
     #[inline]
     pub fn detach(self) -> RewardLedgerDelta {
         RewardLedgerDelta {
+            g0: self.g0,
             pending: self.pending.detach(),
             validator_carry_uqtn: self.validator_carry_uqtn,
             signer_carry_uqtn: self.signer_carry_uqtn,
@@ -1706,6 +1721,7 @@ impl<'a> RewardLedgerOverlay<'a> {
 
 /// Owned `'static` delta detached from [`RewardLedgerOverlay`].
 pub struct RewardLedgerDelta {
+    g0: Option<Box<crate::stake::G0Header>>,
     pending: OverlayMapDelta<AccountId, StakingRewardBalance>,
     validator_carry_uqtn: u64,
     signer_carry_uqtn: u64,
@@ -1714,6 +1730,7 @@ pub struct RewardLedgerDelta {
 /// Inverse `O(Δ)` rollback handle produced by [`RewardLedgerDelta::apply_reversible`].
 #[derive(Clone, Debug)]
 pub struct RewardLedgerUndo {
+    g0: Option<Box<crate::stake::G0Header>>,
     pending: OverlayMapDelta<AccountId, StakingRewardBalance>,
     prev_validator_carry_uqtn: u64,
     prev_signer_carry_uqtn: u64,
@@ -1721,6 +1738,7 @@ pub struct RewardLedgerUndo {
 
 impl RewardLedgerUndo {
     pub fn rollback(self, target: &mut StakingRewardLedger) {
+        target.g0 = self.g0;
         self.pending.apply(&mut target.pending);
         target.validator_carry_uqtn = self.prev_validator_carry_uqtn;
         target.signer_carry_uqtn = self.prev_signer_carry_uqtn;
@@ -1739,6 +1757,7 @@ impl RewardLedgerDelta {
         target.validator_carry_uqtn = self.validator_carry_uqtn;
         target.signer_carry_uqtn = self.signer_carry_uqtn;
         RewardLedgerUndo {
+            g0: std::mem::replace(&mut target.g0, self.g0),
             pending: inv,
             prev_validator_carry_uqtn: prev_v,
             prev_signer_carry_uqtn: prev_s,

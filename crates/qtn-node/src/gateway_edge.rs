@@ -291,6 +291,7 @@ fn upstream_response_body_limit(method: &str, path: &str) -> usize {
             || path.starts_with("/rpc/validators")
             || path.starts_with("/rpc/tlog/")
             || path.starts_with("/rpc/tx/")
+            || path.starts_with("/rpc/app/")
             || path.starts_with("/rpc/state/proof/")
             || path.starts_with("/rpc/mtc/")
             || path.starts_with("/mtc/")
@@ -647,6 +648,7 @@ fn forward_http_once_with_headers_and_accept(
             || path.starts_with("/rpc/validators")
             || path.starts_with("/rpc/tlog/")
             || path.starts_with("/rpc/tx/")
+            || path.starts_with("/rpc/app/")
             || path.starts_with("/rpc/state/proof/")
             || path.starts_with("/rpc/mtc/")
             || path.starts_with("/mtc/")
@@ -1974,9 +1976,9 @@ fn handle_gateway_connection(
                 timeout,
             );
         }
-        ("GET", p) if p.starts_with("/chain/state/proof/") => {
+        ("GET", p) if p.starts_with("/chain/state/proof/") || p.starts_with("/chain/app/") => {
             let upstream_path = append_query(
-                format!("/rpc/state/proof/{}", &p["/chain/state/proof/".len()..]),
+                format!("/rpc/{}", &p["/chain/".len()..]),
                 &req.query,
             );
             proxy_to_validators_accept(
@@ -2841,6 +2843,7 @@ mod tests {
                 add_bond_uqtn: 50 * MICRO_QTN,
                 add_liquid_uqtn: 20 * MICRO_QTN,
                 credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "alice-pq".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: alice_pk.as_array().to_vec().into(),
@@ -2936,6 +2939,7 @@ mod tests {
         assert_eq!(post_keyed(&tx_cbor),400);
         let keyed = sign_passkey_tx(alice_acct, "alice-pq", 2,
             SystemPrimitivePayload::DeriveVetKdByKey {
+                app_read_deps: vec![],
                 master_key_id: [7;32].into(),
                 scope: qtn_core::pq_vetkd::VetKdIdentityScope::TimeLockUnixSec {unlock_unix_secs:600},
                 sub_identity:"public".into(),transport:qtn_core::pq_vetkd::TransportKeyRef::PublicDeterministic,
@@ -3034,6 +3038,7 @@ mod tests {
                     add_bond_uqtn: 50 * MICRO_QTN,
                     add_liquid_uqtn: 50 * MICRO_QTN,
                     credential: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: format!("user-{i}"),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
                         public_key_bytes: sk.public_key().as_array().to_vec().into(),

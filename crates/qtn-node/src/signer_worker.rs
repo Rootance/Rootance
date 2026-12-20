@@ -1,7 +1,7 @@
 //! Single-holder operations. Each method consumes a fresh state authorization.
 //! The caller must acquire a new challenge after any catch-up or delay.
 use crate::{
-    authorization::VerifiedOrder,
+    authorization::{VerifiedOrder, VetKdAuthStage},
     mldsa_scheme::MlDsa65PrivateKey,
     signer_vault::{
         ConsumedNonceFrame, IsolatedSignerVault, NonceTombstoneKind as Kind, VetKdDerivedBinding,
@@ -142,6 +142,9 @@ impl<E: Context> IsolatedSignerVault<E> {
         direct: bool,
         prepared: Option<qtn_core::mp12_mpc::PreparedSampleG>,
     ) -> Result<(InteractiveObliviousSampleG, u64, u64, VetKdSampleGRoundMsg), String> {
+        if auth.stage != VetKdAuthStage::PreReleaseLiveGuard {
+            return Err("receipt witness cannot authorize release".into());
+        }
         let key = self.pin(auth, "VetKdSampleGBegin").await?;
         let call = auth.call()?;
         let Call::VetKdDerive {
@@ -219,6 +222,9 @@ impl<E: Context> IsolatedSignerVault<E> {
         delta_z_packed: &[u8],
         ready_binding: Option<([u8; 32], [u8; 32])>,
     ) -> Result<Contribution, String> {
+        if auth.stage != VetKdAuthStage::PreReleaseLiveGuard {
+            return Err("receipt witness cannot authorize release".into());
+        }
         let key = self.pin(auth, "DeriveAndWitness").await?;
         let call = auth.call()?;
         let Call::VetKdDerive {
@@ -353,6 +359,17 @@ impl<E: Context> IsolatedSignerVault<E> {
         mpk: &PqVetKdMasterPublicKey,
         delta_z_packed: &[u8],
     ) -> Result<Contribution, String> {
+        // A pending-order compatibility proof cannot stand in for evidence
+        // of a finalized application delivery. Use ProveRetainedDelivery*.
+        let pending = auth.call()?;
+        let chain = &pending
+            .execution()
+            .ok_or("missing execution")?
+            .context
+            .chain_id;
+        if pending.app_derivation(chain)?.is_some() {
+            return Err("application dispute requires a delivery anchor".into());
+        }
         let key = self.pin(&auth, "ProveDisputedDerivation").await?;
         let call = auth.call()?;
         let Call::VetKdDerive {
@@ -1310,6 +1327,20 @@ impl<E: Context> IsolatedSignerVault<E> {
         if hash("VetKdDecision", d)? != auth.expected || mpk.master_key_id()? != *e.context.key_id {
             return Err("wrong derivation".into());
         }
+        if call.app_derivation(&e.context.chain_id)?.is_some() {
+            if auth.stage != VetKdAuthStage::PostWalSettlementWitness {
+                return Err("application witness requires fresh settlement authorization".into());
+            }
+            let frame = derivation_frame(d)?;
+            let binding = self
+                .frame_binding(&frame)?
+                .ok_or("missing durable application binding")?;
+            let own = shares
+                .iter()
+                .find(|c| c.node == self.data.node_id)
+                .ok_or("missing local application contribution")?;
+            check_app_witness(d, self.data.node_id, &binding, own)?;
+        }
         let keys = auth
             .members
             .iter()
@@ -1352,4 +1383,29 @@ impl<E: Context> IsolatedSignerVault<E> {
             output_digests,
         })
     }
+}
+
+/// Only a contributing holder may witness this application result. The vault
+/// reloaded the binding for this exact master and consumed session frame.
+pub(crate) fn check_app_witness(
+    d: &VetKdDecision,
+    node: u32,
+    b: &VetKdDerivedBinding,
+    own: &Contribution,
+) -> Result<(), String> {
+    let claim = own.claim()?;
+    if own.node != node
+        || !d.signers.contains(&node)
+        || *b.decision != hash("VetKdDecision", d)?
+        || b.epoch != d.attempt.exec_epoch
+        || b.slot_id != d.slot_id
+        || b.session_id != d.session_id
+        || b.public_tpk_verified
+        || b.output_digest != claim.output_digest
+        || b.delta_z_digest != claim.delta_z_digest
+        || b.path.as_ref() != Some(&own.delivery_path()?)
+    {
+        return Err("application witness does not match persisted delivery".into());
+    }
+    Ok(())
 }

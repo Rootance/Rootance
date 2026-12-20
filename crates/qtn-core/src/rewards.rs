@@ -9,7 +9,8 @@
 //! Integer rounding remainders (and whole amounts while nobody stakes) are carried into the next
 //! block, so `pool balance == sum(pending) + carry` holds exactly. Stakers withdraw with the
 //! `ClaimStakingRewards` transaction. Distribution is eager (`O(accounts)` per block), which is
-//! fine for the single-host devnet; a large network would use lazy reward-index accumulators.
+//! the legacy behavior. Opt-in G0 uses lazy F1 indices and exact aggregate liabilities.
+//! Individual queries must call `QuantumTrustChain::staking_reward_balance`.
 
 use crate::account_id::AccountId;
 use crate::chain_kernel::AccountState;
@@ -45,6 +46,9 @@ pub struct StakingRewardLedger {
     #[cbor(key = 3)]
     #[serde(default)]
     pub signer_carry_uqtn: u64,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub g0: Option<Box<crate::stake::G0Header>>,
 }
 
 /// Validator-pool weight of an account (system accounts never earn).
@@ -52,7 +56,7 @@ pub fn validator_weight(a: &AccountState) -> u64 {
     if a.account_id.is_system_reserved() {
         return 0;
     }
-    a.locked_bond_uqtn.saturating_add(a.delegated_uqtn)
+    a.validator_bond().saturating_add(a.delegated_uqtn)
 }
 
 /// Signer-pool weight of an account.
@@ -60,7 +64,7 @@ pub fn signer_weight(a: &AccountState) -> u64 {
     if a.account_id.is_system_reserved() || !a.is_l2_signer {
         return 0;
     }
-    a.locked_bond_uqtn
+    a.signer_bond()
 }
 
 /// Splits `amount` pro rata over `weights`; returns `(shares, remainder)`.
@@ -108,6 +112,13 @@ impl StakingRewardLedger {
         validator_amount: u64,
         signer_amount: u64,
     ) -> Result<Vec<AccountId>, String> {
+        if let Some(g0) = self.g0.as_mut() {
+            g0.validator
+                .advance(validator_amount, &mut self.validator_carry_uqtn)?;
+            g0.signer
+                .advance(signer_amount, &mut self.signer_carry_uqtn)?;
+            return Ok(vec![]);
+        }
         let v_weights: Vec<(AccountId, u64)> = weight_accounts
             .values()
             .map(|a| (a.account_id, validator_weight(a)))
@@ -171,7 +182,10 @@ impl StakingRewardLedger {
     /// Checked `(sum of pending validator rewards, sum of pending signer rewards)`.
     /// Returns `None` on `u64` overflow so snapshot validation can never be bypassed by saturation.
     pub fn checked_pending_totals(&self) -> Option<(u64, u64)> {
-        self.pending.values().try_fold((0u64, 0u64), |(v, s), b| {
+        let indexed = self.g0.as_ref().map_or((0, 0), |h| {
+            (h.validator.outstanding_uqtn, h.signer.outstanding_uqtn)
+        });
+        self.pending.values().try_fold(indexed, |(v, s), b| {
             Some((
                 v.checked_add(b.validator_uqtn)?,
                 s.checked_add(b.signer_uqtn)?,

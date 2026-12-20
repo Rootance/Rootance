@@ -1,4 +1,4 @@
-//! Atomic RFC 8949 Canonical CBOR Disk Persistence (`cbor2`, `schema_version = 20`).
+//! Atomic RFC 8949 Canonical CBOR Disk Persistence (`cbor2`, [`STORAGE_SCHEMA_VERSION`]).
 //!
 //! Persists single-host Devnet state across restarts so Root/ICA certificates, Passkey accounts,
 //! `QTN` balances, pure-BME `Gas` balances & rate controller state, delegations, SMT-CT transparency tree,
@@ -28,8 +28,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
-/// Adds finalized beacon freezes, registered master funding and pair roots, and scoped pulse retry state.
-pub const STORAGE_SCHEMA_VERSION: u32 = 29;
+/// G3 commits the optional global reveal budget and sealed ballot records.
+pub const STORAGE_SCHEMA_VERSION: u32 = 39;
 
 /// `<data_dir>/devnet_keys.cbor` (encoded via `stable_codec::DevnetKeystoreRepr`).
 #[derive(Clone, Debug, PartialEq, Eq)]

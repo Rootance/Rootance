@@ -121,6 +121,9 @@ pub struct AuthorizedOrderSpec {
     /// One version (including absence) for every canonical URI.
     #[cbor(key = 22)]
     pub previous_identities: Vec<Option<crate::identity::IdentityRegistration>>,
+    #[cbor(key = 23)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_claim_ref: Option<crate::qvsp::OrgClaimOrderRef>,
 }
 
 /// Resolve only against canonical SANs. URI identifiers (including
@@ -151,13 +154,25 @@ pub fn required_domains(
     email: &[String],
     uri: &[String],
 ) -> Result<Vec<String>, String> {
+    required_order_domains(profile, dns, email, uri, false)
+}
+
+pub fn required_order_domains(
+    profile: CertProfile,
+    dns: &[String],
+    email: &[String],
+    uri: &[String],
+    organization: bool,
+) -> Result<Vec<String>, String> {
     if !email.is_empty() || uri.len() > 16 || dns.len() > 100 {
         return Err("unsupported email SAN or too many identifiers".into());
     }
     match profile {
         CertProfile::EndEntityTlsServer if !dns.is_empty() && uri.is_empty() => {}
         CertProfile::EndEntityTlsClient if !dns.is_empty() || !uri.is_empty() => {}
-        CertProfile::EndEntityMtlsDual if !dns.is_empty() => {}
+        CertProfile::EndEntityMtlsDual if !dns.is_empty() || organization && !uri.is_empty() => {}
+        CertProfile::EndEntityCodeSigning
+            if organization && (!dns.is_empty() || !uri.is_empty()) => {}
         _ => return Err("unapproved leaf profile or SAN combination".into()),
     }
     let mut names = dns.to_vec();
@@ -173,7 +188,39 @@ pub fn required_domains(
     Ok(names)
 }
 
+pub fn leaf_subject(
+    common_name: String,
+    org: Option<&crate::qvsp::OrgClaimOrderRef>,
+) -> DistinguishedName {
+    DistinguishedName {
+        country: org
+            .map(|o| String::from_utf8_lossy(o.verified_dn.country_iso2.as_slice()).into_owned())
+            .unwrap_or_default(),
+        organization: org
+            .map(|o| o.verified_dn.organization_name.clone())
+            .unwrap_or_default(),
+        common_name,
+    }
+}
+
 impl AuthorizedOrderSpec {
+    pub fn recheck_org(
+        &self,
+        caller: crate::account_id::AccountId,
+        height: u64,
+        now: u64,
+        lookup: impl FnMut(&Hash) -> Result<crate::qvsp::AppValue, String>,
+    ) -> Result<(), String> {
+        if let Some(org) = &self.org_claim_ref {
+            org.recheck(caller, height, now, lookup)?;
+            org.check_sans(caller, self.profile, &self.dns_sans, &self.uri_sans)?;
+            if now / 1000 > self.registration.expires_at_unix_secs {
+                return Err("expired organization certificate".into());
+            }
+        }
+        Ok(())
+    }
+
     pub fn identities_valid<R: MapRead<String, crate::identity::IdentityRegistration>>(
         &self,
         caller: crate::account_id::AccountId,
@@ -208,13 +255,20 @@ impl AuthorizedOrderSpec {
             self.uri_sans.clone(),
         );
         canonical_sans(&mut dns, &mut email, &mut uri)?;
-        required_domains(self.profile, &dns, &email, &uri)?;
+        required_order_domains(
+            self.profile,
+            &dns,
+            &email,
+            &uri,
+            self.org_claim_ref.is_some(),
+        )?;
         if dns != self.dns_sans
             || email != self.email_sans
             || uri != self.uri_sans
             || self.previous_identities.len() != uri.len()
             || subject_common_name(&self.common_name, &dns, &uri)? != self.common_name
-            || !matches!(self.validity_days, 7 | 90)
+            || !(matches!(self.validity_days, 7 | 90)
+                || self.org_claim_ref.is_some() && self.validity_days == 45)
             || r.status != (CertLifecycleStatus::PendingIssuance { call_id: call })
             || r.serial_bytes.as_slice() != serial
             || r.logged_at_height != height
@@ -224,35 +278,49 @@ impl AuthorizedOrderSpec {
         {
             return Err("invalid issuance registration".into());
         }
-        let subject = DistinguishedName {
-            country: String::new(),
-            organization: String::new(),
-            common_name: self.common_name.clone(),
-        };
+        let subject = leaf_subject(self.common_name.clone(), self.org_claim_ref.as_ref());
         if r.subject_dn != subject.display_dn() {
             return Err("registration subject mismatch".into());
         }
-        let (_, _, not_before_utc, not_after_utc) =
-            crate::time_util::leaf_validity_window_at(self.issued_secs, self.validity_days as i64);
-        Ok(build_tbs_certificate_der(&TbsCertParams {
-            serial_be: serial,
-            issuer: DistinguishedName {
-                country: self.issuer_country.clone(),
-                organization: self.issuer_org.clone(),
-                common_name: self.issuer_cn.clone(),
+        let (_, _, not_before_utc, not_after_utc) = if let Some(org) = &self.org_claim_ref {
+            org.validate_profile(self.profile)?;
+            let window = crate::time_util::leaf_validity_window_clamped(
+                self.issued_secs,
+                self.validity_days as i64,
+                Some(org.claim_expires_at_unix_ms / 1000),
+            )?;
+            if r.expires_at_unix_secs != window.1
+                || height.checked_add((window.1 - self.issued_secs + 1).div_ceil(2))
+                    != Some(r.expires_at_height)
+            {
+                return Err("organization registration validity mismatch".into());
+            }
+            window
+        } else {
+            crate::time_util::leaf_validity_window_at(self.issued_secs, self.validity_days as i64)
+        };
+        Ok(build_leaf_or_ca(
+            &TbsCertParams {
+                serial_be: serial,
+                issuer: DistinguishedName {
+                    country: self.issuer_country.clone(),
+                    organization: self.issuer_org.clone(),
+                    common_name: self.issuer_cn.clone(),
+                },
+                subject,
+                not_before_utc,
+                not_after_utc,
+                subject_pk: *self.subject_pk,
+                issuer_ski: *self.issuer_ski,
+                profile: self.profile,
+                dns_sans: dns,
+                email_sans: email,
+                uri_sans: uri,
+                crl_dp_url: Some(self.cdp.clone()),
+                ca_issuers_url: Some(self.aia.clone()),
             },
-            subject,
-            not_before_utc,
-            not_after_utc,
-            subject_pk: *self.subject_pk,
-            issuer_ski: *self.issuer_ski,
-            profile: self.profile,
-            dns_sans: dns,
-            email_sans: email,
-            uri_sans: uri,
-            crl_dp_url: Some(self.cdp.clone()),
-            ca_issuers_url: Some(self.aia.clone()),
-        }))
+            self.org_claim_ref.as_ref(),
+        ))
     }
 }
 pub fn build_canonical_order_tbs_v2(

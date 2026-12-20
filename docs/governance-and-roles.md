@@ -67,6 +67,14 @@ flowchart TB
 
 ## 3. Detailed Rights and Binding Obligations by Stakeholder
 
+On a chain with [stake accounting](qvsp-reference.md#stake-accounting), a dual-role operator funds separate L1 and L2 positions. Only L1 self and inbound stake count for the reserve-rate vote. Signer registration and handover check L2 collateral. A transfer retains the previous validator’s liability for 14 days. The observation windows are test fixtures and cannot create a governance vote.
+
+[Team governance](qvsp-reference.md#transparent-team-governance) is optional. The namespace owner signs the initial capability mask, exact target instances, spending limit and minimum delay. A vote can signal, change an authorized business record or guard, authorize a bounded treasury payment or update the rules within that grant. The team veto guard can cancel before unlock. A successful vote grants no authority over protocol upgrades, signer keys or public PKI. Standing decrypt grants retain their original veto guard. Ballot cleanup preserves the grant until explicit cancellation.
+
+[Protocol governance](qvsp-reference.md#protocol-governance) separates team permissions from the scheduled protocol instance. Root, ICA and RA admission require endorsement from a dedicated reviewer before unlock. Three of five current council members can suspend derivations, revoke an RA or cancel a pending upgrade. Hotfixes still need an L1 vote. Restoring service requires ordinary governance.
+
+With [sealed voting](qvsp-reference.md#sealed-voting), two out of three independent mirror accounts must attest each stored envelope. All three and a current council quorum must jointly attest a proposal-wide outage to cancel on that ground. One missing copy cannot cancel a proposal. Class 1 and hotfix votes remain transparent.
+
 ### 3.1 Non-Profit Root Foundation (`QuantumTrust Authority`)
 
 The Foundation serves as the legal bridge between the decentralized PoS-BFT ledger and public browser root programs. Its charter must enforce non-profit neutrality, financial transparency, and cryptographic non-interference.
@@ -104,7 +112,7 @@ L1 Validators drive the `43-of-64` post-quantum BFT finality plane (`2.0 s` wall
 > **Prototype status**: Multi-host `qtn-validator` daemons run Commonware `simplex` consensus and verify signed dACME evidence against keys pinned in `PublicGenesis` independently of the L1 validator and L2 signer rosters; in the single-host `qtn-core` simulator, the 13 loopback devnet replicas stand in as dACME attestors behind one configured DNS resolver and earn nothing from `VALIDATOR_POOL` for attestation. Every DNS name requires its own BFT quorum of distinct attestors (`dacme_quorum()` = `n − ⌊(n − 1)/3⌋`, i.e. `9` of `13`), and the ICA signing quorum is never drawn from the attestors. Distributing live attestation across geographically independent ASNs (multi-ASN MPIC) remains a mandatory mainnet gate.
 
 - **Core Rights**:
-  1. **Consensus & Validation Rewards**: Receives pro-rata `35%` `VALIDATOR_POOL` rewards across `locked_bond + delegated` stake, with transparent validator commission rates.
+  1. **Validator pool rewards** come from the 35% `VALIDATOR_POOL` share. After G0 a holder earns on L1 self-bond and outgoing delegations. The G0 ledger pays no operator commission.
   2. **On-Chain Reserve `Gas` Rate Voting**: Votes continuously via Passkey-signed `SetReserveGasRateVote { reserve_rate_uqtn }` transactions to set the network's stake-weighted **50% median** `Gas` reserve floor (`r_reserve`, updated every 24h epoch within `±12.5%` bounds), protecting infrastructure solvency without external fiat oracles.
 - **Binding Obligations**:
   1. **Multi-ASN Domain Corroboration & SSRF Blocking**: Must verify `HTTP-01`, `DNS-01` (including wildcards and CNAME chains), and `RFC 8659 CAA` records (fresh within **`CAA_MAX_AGE_SECS = 8 h`** of finalize) from independent ASN vantage points while enforcing private-IP SSRF blocks—never colluding to attest unverified domains.
@@ -134,7 +142,7 @@ Because the chain kernel intentionally decouples fiat/USDC from consensus and gr
 
 - **Core Rights**: Holds, transfers, or burns `QTN` to self-mint `minted_gas` (with inline `1 Gas` fee auto-mint protection when `total_gas() == 0` so funded accounts never soft-lock); delegates `QTN` to L1 Validators via `DelegateStake` for pro-rata staking rewards; acts as a designated recovery helper when appointed via `SetGuardianRecovery`.
 - **Binding Obligations**:
-  1. **Shared Slashing Exposure & 14-Day Cooldown**: Delegated stake is subject to a **14-day** unbonding cooldown and shares pro-rata slashing losses on mainnet if the selected validator equivocates or misbehaves *(in the current prototype, `slash_validator` debits only the validator's own `locked_bond_uqtn` and `unbonding_uqtn`)*.
+  1. **Validator selection and cooldown.** Delegations have a 14-day unbonding period. G0 retains the former validator’s liability after a move. The prototype’s `slash_validator` debits the validator’s own collateral. Debiting a delegator would require verified evidence linking the fault to the historical delegation.
   2. **No Free `Gas` Entitlement**: Staking `QTN` secures consensus and earns Proof-of-Service rewards—it grants **zero free recurring `Gas` quota**.
   3. **Fiduciary Restraint as Guardian**: Designated Guardians may act strictly upon genuine owner-initiated recovery workflows within protocol constraints.
 

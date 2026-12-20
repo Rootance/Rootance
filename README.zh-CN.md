@@ -74,7 +74,8 @@ curl -fsS http://127.0.0.1:18880/chain/status -o "$demo/devnet.json"
 
 | Rust 包 | 职责 | 相关文档 |
 | --- | --- | --- |
-| [`qtn-core`](crates/qtn-core/README.md) | 账本、账户规则、证书服务与本地模拟器 | [协议与 Gas 经济模型](docs/blueprint.zh-CN.md) · [治理与权责](docs/governance-and-roles.zh-CN.md) |
+| [`qtn-core`](crates/qtn-core/README.md) | 账本、账户规则、证书服务与本地模拟器 | [协议与 Gas 经济模型](docs/blueprint.zh-CN.md) · [治理与权责](docs/governance-and-roles.zh-CN.md) · [分源质押](docs/qvsp-reference.zh-CN.md#分源质押) · [既有账本迁移](docs/user-guide.zh-CN.md#既有账本的-g0-迁移) · [团队投票](docs/qvsp-reference.zh-CN.md#团队透明投票) · [协议治理](docs/qvsp-reference.zh-CN.md#协议治理) · [密封投票](docs/qvsp-reference.zh-CN.md#密封投票) |
+| [`qtn-qvsp-client`](sdks/rust/README.md) | 发布并验证应用记录 | [在 QTN 上开发应用](docs/qvsp.zh-CN.md) · [可运行的示例](sdks/rust/examples/release_digest.rs) · [协议参考](docs/qvsp-reference.zh-CN.md) |
 | [`qtn-cli`](crates/qtn-cli/README.md) | 密钥管理、交易提交与离线验证 | [账户标识](docs/account-id-design.zh-CN.md) · [命令行手册](docs/user-guide.zh-CN.md#6-qtn-cli-命令行与-passkey-账户手册) |
 | [`qtn-node`](crates/qtn-node/README.md) | 验证者 `qtn-validator`、签名者 `qtn-signer` 和网关 `qtn-gateway` | [存储与恢复](docs/storage-architecture-rfc.zh-CN.md) |
 | [`qtn-mpc`](crates/qtn-mpc/README.md) | 分布式密钥生成、签名和份额重分配 | [门限协议](docs/threshold-protocol-21.zh-CN.md) |

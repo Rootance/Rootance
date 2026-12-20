@@ -66,6 +66,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
                 add_bond_uqtn: MIN_L2_SIGNER_BOND_UQTN,
                 add_liquid_uqtn: 5_000_000,
                 credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "pass".into(),
                     alg,
                     public_key_bytes: pk.to_vec().into(),

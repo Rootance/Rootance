@@ -103,6 +103,117 @@ ALICE_ID=$(python3 -c 'import json; print(json.load(open("alice.json"))["account
 
 Stop the node with `Ctrl+C` and **restart it with the same `--data-dir ./my-qtn-devnet`**: the Root CA, balances, staking reward ledger, wall-clock slot clock, issued certificates, CRLs, MTC window id, the pending system-op journal and the per-replica WAL anti-replay tombstones are all restored.
 
+### Separate stake on a G0 test chain
+
+Confirm [stake accounting activation](qvsp-reference.md#stake-accounting) with the operator. Each new transaction costs 1 Gas. Amounts use decimal QTN. `bond` and `unbond` address L1, and a signer uses the explicit L2 commands. Redelegation preserves deposit dates and prevents moving the same lot for another 14 days.
+
+```bash
+qtn-cli tx bond-l2 --key key.json --amount 100
+qtn-cli tx unbond-l2 --key key.json --amount 1
+qtn-cli tx redelegate --key key.json --validator "$FROM" --to-validator "$TO" --amount 1
+```
+
+Inspect `stakeSheet` for individual deadlines. `tx claim` releases eligible tranches and `tx claim-rewards` pays accrued whole units. For an offline review of a height-1000 parent, `qtn-cli stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001` prints a reconciliation without applying the plan.
+
+### Existing ledger G0 cutover
+
+Stop participating at the agreed finalized parent. Keep a consistent backup of the database and journals. Use the existing validator directory with the exact matching schema and signed genesis. This path handles a change of accounting on a compatible ledger. It does not convert older prototype disk formats. Keep a nonzero L1 self-bond for every validator and the required L2 minimum for each active signer. Set `GENESIS` to the pinned genesis digest. Each validator independently checks the same clean H−1 snapshot and source map and compares the resulting `approvalDigest` with its peers. Set `APPROVAL` to that value. The Bash array `validator_flags` holds that validator’s normal startup options, including its complete peer set. Use each validator’s existing local signing setup.
+
+```bash
+audit=(stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001 --genesis-digest "$GENESIS")
+qtn-cli "${audit[@]}" --out unsigned.cbor
+qtn-validator "${validator_flags[@]}" --sign-g0 "$APPROVAL" vote.cose
+qtn-cli "${audit[@]}" --votes "$VOTES" --out approved.cbor
+qtn-validator "${validator_flags[@]}" --g0-cutover approved.cbor
+```
+
+The signing step runs once per voter and exits. It signs the supplied reviewed digest. Collect detached files by the printed one-based voter number, for example `VOTES=1=one.cose,2=two.cose,3=three.cose` for three votes in a four-node test. Use a new output file on each run. Distribute the same approved file to every validator. Import verifies a BFT quorum, exact genesis, parent header, height and accounting before syncing approval metadata. The signed genesis and H−1 root remain intact. Restart without the import flag to recheck the stored approval. Before H only, a coordinated restart with `--withdraw-g0 "$APPROVAL"` removes the approval. After H, preserve the committed state and use the normal consensus recovery process. Never roll back an individual validator across a finalized block.
+
+### G1 team voting
+
+Use an isolated [chain with team voting enabled](qvsp-reference.md#transparent-team-governance) with funded accounts. This example uses Bash, a team key in `team.json`, its account ID in `TEAM`, and the chain ID and gateway in `CHAIN` and `URL`. The sample gives the owner one fixed vote and permits only signaling. Files containing rules, actions and proofs are canonical CBOR. The CLI uses the primary signing key. See the G2 section for detached signatures. For a proposal or veto that reads membership, supply `--projection projection.cbor --read-collections references.cbor`. The second canonical CBOR file contains an array of exact collection references, one per formal record key in projection slot order. Preserve that order even when several slots use one collection. `gov inspect` shows the original `grantVeto` for standing grants. Use fresh config proofs for cancellation.
+
+```bash
+qtn-cli gov sample-config --ns "self:$TEAM" --out rules.cbor
+qtn-cli gov install --chain-id "$CHAIN" --url "$URL" --key team.json \
+  --ns "self:$TEAM" --instance dao --config rules.cbor --vault-bond 100 --max-gas 200
+```
+
+After finality set `MIN` to a recent independently trusted height. Pin the chain with `validators.json`, or use `--consensus-pk-digest` for a standalone chain. Set `MEMO` to the 64 hex digits of the memo’s SHA3-256 digest. Use `--action action.cbor` for other authorized actions.
+
+```bash
+curl -fsS "$URL/chain/app/record/self:$TEAM/dao-config/616374697665/proof?format=cbor" -o config.cbor
+qtn-cli gov propose --ns "self:$TEAM" --instance dao --chain-id "$CHAIN" --url "$URL" \
+  --config-proof config.cbor --trusted-pk validators.json --min-height "$MIN" \
+  --key team.json --memo-sha3 "$MEMO" --deposit 10 --max-gas 100
+```
+
+For proposal 1, refresh both proofs after submission. Retry if their heights or roots differ. Inspect the entire action and deadlines before setting `ACTION` to the returned `actionDigest`. The memo and action have different digests.
+
+```bash
+curl -fsS "$URL/chain/app/record/self:$TEAM/dao-config/616374697665/proof?format=cbor" -o config.cbor
+curl -fsS "$URL/chain/app/record/self:$TEAM/dao-proposals/0000000000000001/proof?format=cbor" -o proposal.cbor
+gov_flags=(--ns "self:$TEAM" --instance dao --chain-id "$CHAIN" --url "$URL"
+  --config-proof config.cbor --proposal-proof proposal.cbor --proposal 1
+  --trusted-pk validators.json --min-height "$MIN")
+qtn-cli gov inspect "${gov_flags[@]}"
+```
+
+```bash
+qtn-cli gov vote "${gov_flags[@]}" --key team.json --expect-action "$ACTION" --choice yes --max-gas 1
+```
+
+Refresh the proofs and minimum height before each later operation. Use `gov execute` with the same proof flags, `--expect-action`, signing key and `--max-gas 5` after unlock. Before unlock a designated vetoer may use `gov veto` with `--max-gas 0`. After voting ends and the proposal is terminal, use `gov prune --ballot-keys <hex[,hex...]>` with those proof flags and zero fee. For a native vote choose `--role validator` or `--role delegator --validator <snapshot-id>`.
+
+For rosters use `gov create-roster --instance members --slot 0 --vault-bond 100` before binding, then `gov member --member <id> --member-proof <cbor> --weight <n>` or `--remove` with the module config proof. Use `gov vault --table ballots --table-proof <collection-proof.cbor> --operation withdraw --amount <free-gas>` to drain the free vault for 1 Gas. The table proof is an APPC proof, the config proof is for its `active` record. Use `fund` to replenish it. Finish with `gov uninstall` as the team owner using the current config proof and `--max-gas 0`.
+
+### G2 protocol operations
+
+On a [protocol governance network](qvsp-reference.md#protocol-governance), use `--ns sys:gov --instance core`. Fetch the official config and proposal proofs under `/chain/app/record/sys:gov/config/616374697665/proof` and `/chain/app/record/sys:gov/proposals/<id_be64_hex>/proof`. Use the G1 inspection flow above with these two files. Supply the reviewed action digest for each decision. For `gov propose` provide a canonical `GovernanceAction::System` with `--action` and the appropriate `--deposit`. Use `gov vote --role validator` for L1 and `gov vote --role l2 --choice yes` or `no` for the separate chamber. The reviewer uses `gov review --decision endorse` or `veto`. After execution, use `gov complete-roster --roster map.cbor` or, for a team instance, `gov complete-rotation --credentials keys.cbor`.
+
+For typed proposals, `gov propose-upgrade --spec upgrade.cbor --deposit 2000` takes the canonical upgrade spec. A council hotfix uses `--hotfix --deposit 0`. Use `gov propose-committee --slot ica --members roster.json --threshold 9 --source-epoch 4 --deposit 1000` with a JSON array of `[node_id, "account_id"]` pairs or a canonical CBOR map. Set `--ttl-ms` for a mandate shorter than the fourteen-day default. Both commands require the same chain, config proof, trust, height, key and fee flags as `gov propose`. The delivery aliases are `complete-dacme-roster --roster` and `complete-cred-rotation --creds`. For landmark-relative proofs add `--landmark record.cbor` with an independently pinned validator set or WOTS root.
+
+To prepare an emergency restriction, use `gov restrict --restriction restriction.cbor` with config proof, pinned trust, key and debit cap. Add `--projection claims.cbor --nonce N --out tx.cbor` to save the signed transaction without broadcasting. Each participant independently checks the chain, action, participants, fee and nonce and pins the reviewed digest. Run `gov sign-approval --tx tx.cbor --chain-id "$CHAIN" --expect-digest "$DIGEST" --key member.json --out member.sig`. For an ML-DSA replacement use `gov sign-pop` with the same flags and zero-based `--index`. Repeat the original command without `--out`, adding `--approvals a.sig,b.sig` in projection order or `--pops first.sig,second.sig` in credential order. For other credential types supply the whole detached `--witness bundle.cbor`. Keep each signing key on its own device.
+
+Set `TARGET` to an exact platform identifier in the release plan and `BINARY` to the local file. Refresh `MIN` independently to reject stale proofs. This command only verifies the artifact.
+
+```bash
+curl -fsS "$URL/chain/app/record/sys:gov/upgrade-plan/616374697665/proof?format=cbor" -o plan.cbor
+qtn-cli gov verify-binary --chain-id "$CHAIN" --trusted-pk validators.json \
+  --min-height "$MIN" --proof plan.cbor --platform "$TARGET" --binary "$BINARY"
+```
+
+### G3 sealed voting
+
+Use an isolated [network with sealed voting enabled](qvsp-reference.md#sealed-voting). The procedure below uses the pinned G1/G2 proof arguments. Refresh proofs together before each step. `CONFIG` and `PROPOSAL` are the CBOR config and proposal proofs. `ID` and `ACTION` are the inspected proposal ID and action digest. `PIN` is the local validator set, `MIN` an independently chosen minimum height, and `MPK` the verified public key file for the proposed master.
+
+1. For a team, create rules with `gov sample-config --sealed` and install them. For Class 2 or 3, use the existing protocol instance. Add `--sealed --master-key-id "$K" --unlock-utc "$END" --slots 64 --reveal-ms 86400000` to the proposal command. Set the debit limit high enough for storage, fee, deposit and a further 50 Gas. Use `gov inspect` to check the approved master, exact cutoff, mirrors and archive state key.
+2. Build `mirrors.cbor` as a [QVSP projection](api-reference.md#g3-sealed-voting) with just two co-signer claims in strictly increasing account order. Prepare the vote locally. Keep the terminal and shell history private. The CLI generates the salt and saves an encrypted envelope and the signed transaction. Do not broadcast yet.
+3. Send identical copies to both mirror operators over your chosen channels. Each operator independently reviews the transaction digest, proposal, location and retention deadline, runs the signing command with their own key and returns the raw signature. The CLI syncs and verifies the stored file before signing. Keep the actual envelope at each mirror through `retain_until_ms`. Run `gov audit-mirror` with the same proof, directory and digest arguments to verify the copy without writing. A failed local check calls for repair and evidence collection.
+4. Submit exactly the prepared transaction with the two signatures in projection order. At cutoff, fetch `/chain/state/proof/$ARCHIVE_KEY` as CBOR at the common finalized root. If absent, the proposer uses `gov request-pulse`. Wait for confirmed inclusion before revealing. Any funded account may relay an opening with the formal ballot proof and the original envelope. Refresh the proofs, call `gov execute` at reveal end, and again after any delay.
+
+The following Bash example uses an L1 validator. Set `NONCE` to its next transaction nonce. Supply `DIGEST` from the independently checked vote transaction. Use each mirror's own directory and key when running its commands.
+
+```bash
+trust=(--chain-id "$CHAIN" --trusted-pk "$PIN" --min-height "$MIN" --proposal-proof "$PROPOSAL")
+proposal=(--ns sys:gov --instance core --config-proof "$CONFIG" --proposal "$ID" --expect-action "$ACTION")
+qtn-cli gov vote "${trust[@]}" "${proposal[@]}" --sealed --role validator --choice yes \
+  --projection mirrors.cbor --mpk "$MPK" --ciphertext vote-envelope.cbor --out vote.cbor \
+  --key voter.json --nonce "$NONCE" --max-gas 1
+
+prepared=(--tx vote.cbor --expect-digest "$DIGEST")
+qtn-cli gov sign-approval "${trust[@]}" "${prepared[@]}" --key mirror.json \
+  --mirror-dir "$STORE" --ciphertext vote-envelope.cbor --out mirror.sig
+qtn-cli gov audit-mirror "${trust[@]}" "${prepared[@]}" --mirror-dir "$STORE"
+qtn-cli gov submit-sealed "${trust[@]}" "${prepared[@]}" --url "$URL" --approvals first.sig,second.sig
+
+qtn-cli gov request-pulse "${trust[@]}" "${proposal[@]}" --url "$URL" --key proposer.json \
+  --archive-proof absence.cbor --max-gas 50
+qtn-cli gov reveal "${trust[@]}" "${proposal[@]}" --url "$URL" --key relay.json --max-gas 0 \
+  --voter "$VOTER" --role validator --ballot-proof ballot.cbor --archive-proof inclusion.cbor \
+  --auto-decrypt-from-beacon --mpk "$MPK" --ciphertext vote-envelope.cbor
+```
+
 ---
 
 ## 2. Core Concepts & Economics
@@ -125,7 +236,7 @@ QuantumTrust has no PoW mining. It uses **E-RoT (Equilibrium Root-of-Trust) serv
   - `15%` → MTC-CT archive & independent mirror co-signing pool
   - `7%` → compliance & audit treasury (`TREASURY_POOL`, hard cap `10%`, for Track A WebTrust/ETSI audits and HSMs)
   - `3%` → PKI mis-issuance insurance pool (`INSURANCE_POOL`, capped at **`5%`** of total supply; **overflow is burned automatically** and excluded from the EMA)
-  - Rewards are withdrawn with `tx claim-rewards` (`ClaimStakingRewards`); each reward pool balance always equals its total pending rewards plus a rounding carry. L2 signers register on-chain via `RegisterL2Signer`, while automated disbursements from the archive / treasury / insurance pools remain mainnet tasks.
+  - Rewards are withdrawn with `tx claim-rewards` (`ClaimStakingRewards`). Before G0 the pool balance equals total pending rewards plus carry. G0 uses separate L1 and L2 weights. Pool reconciliation also includes the fractional credits and division remainder held in indexed reserves. L2 signers register on-chain via `RegisterL2Signer`, while automated disbursements from the archive / treasury / insurance pools remain mainnet tasks.
 - **Risk-symmetric tiered staking and slashing (no veToken vote buying)**: self-bond (`bond`) and delegation (`delegate`) only secure PoS consensus and earn rewards; **they never grant free `Gas`**. L1 validator / delegation unbonding takes **14 days** (`UNBOND_COOLDOWN_MS`, enforced against physical BFT wall-clock `unbond_unlock_unix_ms`, or `604,800` slots on clockless test snapshots); L2 threshold-HSM signers (`is_l2_signer = true`) take **28 days**. Slashed stake is split `50%` permanently burned + `50%` into the `INSURANCE_POOL`.
 - If a live vetKD master still names you as an outgoing signer, `tx claim` can pay the excess over the minimum bond at maturity. Claim the remainder after handover or one day after maturity, whichever comes first. Inactive signers have no additional handover wait.
 
@@ -522,6 +633,16 @@ Submit a signed order with `qtn-cli threshold order --cbor-file order.cbor --url
 Run `qtn-cli threshold status --call-id 1 --url URL --chain-id CHAIN --validator-keys keys.json` with a trusted JSON array of hexadecimal validator public keys. Install a matching `qtn-validator` beside the CLI. Without pinned keys the CLI marks results unverified. The proof establishes inclusion at the returned height, with no guarantee of freshness. Use `QTN_VALIDATOR_SEED` for a deployed validator. The `--key-seed` option requires `--dev`.
 
 ## Extracting with a registered PQ-vetKD key
+
+For [guarded QVSP extraction](qvsp-reference.md#guarded-key-extraction), use `vetkd verify-key --app-use encrypt` to authenticate the active identity master and directory. Save `--out` and `--record-out` to distinct files. Encrypt with `--chain-id`, `--mpk`, `--master-record`, `--envelope` and `--scope-app`. Recheck the original master ID with `--app-use extract` before submitting `vetkd request-key --app-envelope <file> --app-read-deps <hex,...>`. Supply formal state keys in guard slot order and omit the list when empty.
+
+### PQ-II on a test chain
+
+Run `qtn-cli pq-ii vectors` to compare public test outputs with the [browser](../sdks/ts/README.md), [Swift](../sdks/swift/README.md) and [Rust](../sdks/rust/README.md) SDKs. Never supply a private seed to this command. Before enrolling, pin the portal schedule and verify the current release. Budget for storage bonds and one extraction per new root or independent site. Keep a backup of off-chain ciphertext. Set up [PQ-II](qvsp-reference.md#pq-ii-device-login-and-recovery) guardians and site recovery before losing a device. Check the finalized request ID and veto an unexpected replacement within 48 hours.
+
+### Organization test certificates
+
+On an explicitly configured chain, the RA uses `qtn-cli ov-ev create-claims` and `claim-prepare`. The subscriber reviews the exact transaction ID and fields with `claim-inspect` before using `claim-cosign`. After submission and finality, use `claim-verify` with the two record proofs at one head. Submit a signed CSR-derived order with `request-cert`. See the [commands](../crates/qtn-cli/README.md#organization-test-orders) and [authorization requirements](qvsp-reference.md#organization-claims-and-issuance).
 
 Use `threshold status --delivery-out delivery.json` to save the verified delivery proof. After rotation, `vetkd recover-key --delivery delivery.json` uses the original execution epoch. Supply `--validator-keys`, `--chain-id` and `--call-id` for both steps and install the matching local `qtn-validator`. Supply `--master-record` even for exact-second UTC encryption to check coverage before writing the ciphertext.
 

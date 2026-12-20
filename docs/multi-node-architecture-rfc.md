@@ -177,6 +177,14 @@ Profile P2 requires **no TEE attestation, no third-party vendor hardware, and no
 
 ## 4. Multi-Host Byzantine-Tolerant Architecture on Commonware
 
+For [stake accounting](qvsp-reference.md#stake-accounting), pin the same reviewed mapping, H−1 header and cutover digest on every replica. Signed genesis also checks the mapped collateral of each role. At H, budget a one-time rewrite of user accounts and delegation values. Subsequent blocks track changed sheets, edges, checkpoints and the global reward indices through the same reversible state delta. A cold replica needs the matching static anchor. For an existing ledger, [import a signed approval](user-guide.md#existing-ledger-g0-cutover) on H−1. Each validator stores that input independently and rechecks the quorum on restart.
+
+With [team governance](qvsp-reference.md#transparent-team-governance), all replicas use the final accepted transaction order for roster membership and native snapshots. Filtering an invalid proposal rolls back its observation, Gas and Q1 rows together. Vetoes share emergency capacity. Pruning and uninstall use the background budget. Replay recomputes the tally, action and one-time escrow settlement from the canonical transaction.
+
+At the [protocol governance](qvsp-reference.md#protocol-governance) coordinated halt boundary, incompatible blocks fail validation. Only a durable parent that forces the next child to halt triggers validator exit 75 after HeadMeta sync. Startup checks restored state before participating. Single speculative timestamps cannot stop the process.
+
+[Sealed voting](qvsp-reference.md#sealed-voting) checks proposals, pending tickets and named archive coordinates in a persistent admission index. Sequential execution rechecks the opening. Emergency prefixes precede reveals. At most 24 reveals and 32 total maintenance transactions fit in one block, subject to the usual byte limits.
+
 Integrating **Commonware** replaces the single-process consensus loop, localhost hub-and-spoke TCP RPC, and single-file snapshot store with modular, deterministically testable Rust primitives.
 
 ```mermaid

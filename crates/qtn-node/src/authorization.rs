@@ -207,6 +207,7 @@ impl FreshnessChallenge {
 }
 
 pub struct VerifiedOrder {
+    pub(crate) stage: VetKdAuthStage,
     head: Hash,
     call: QueuedThresholdSyscall,
     started: Instant,
@@ -220,6 +221,14 @@ pub struct VerifiedOrder {
     pub(crate) action: Hash,
     pub(crate) expected: Hash,
 }
+/// Pending orders have separate release and witness capabilities. Historical
+/// challenges use only VerifiedHead::historical_delivery and a delivery anchor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum VetKdAuthStage {
+    PreReleaseLiveGuard,
+    PostWalSettlementWitness,
+}
+
 impl VerifiedOrder {
     pub fn head(&self) -> Hash {
         self.head
@@ -274,13 +283,10 @@ impl VerifiedHead {
         key: Hash,
     ) -> Result<Option<DecodedStateEntry>, String> {
         let proof = proofs.get(&key).ok_or("missing state proof")?;
-        if proof
+        proof
             .verify(&key, &Sha256Digest::from(self.state_root))?
-            .is_none()
-        {
-            return Ok(None);
-        }
-        self.lookup(proofs, key).map(Some)
+            .map(|bytes| Self::decode_proven_entry(&key, bytes))
+            .transpose()
     }
 
     pub(crate) fn lookup(
@@ -288,15 +294,18 @@ impl VerifiedHead {
         proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
         key: Hash,
     ) -> Result<DecodedStateEntry, String> {
-        let proof = proofs.get(&key).ok_or("missing state proof")?;
-        let bytes = proof
-            .verify(&key, &Sha256Digest::from(self.state_root))?
-            .ok_or("required key excluded")?;
-        let entry = decode_state_db_entry(&key, bytes)?;
+        self.lookup_optional(proofs, key)?
+            .ok_or_else(|| "required key excluded".into())
+    }
+
+    fn decode_proven_entry(key: &Hash, bytes: &[u8]) -> Result<DecodedStateEntry, String> {
+        let entry = decode_state_db_entry(key, bytes)?;
         let canonical = match &entry {
             // History decoding already verifies canonical CBOR, key and digest.
             DecodedStateEntry::ThresholdHistory(_) => return Ok(entry),
             DecodedStateEntry::Account(a) => encode_acct_value(a)?,
+            DecodedStateEntry::App(row) => row.encode()?,
+            DecodedStateEntry::Identity { uri, registration } => encode_ident_value(uri, registration)?,
             DecodedStateEntry::PendingSyscall(c) => encode_syscall_value(c)?,
             DecodedStateEntry::Global(g) => encode_global_value(g)?,
             DecodedStateEntry::BeaconEntry(b) => {
@@ -392,6 +401,9 @@ impl VerifiedHead {
                 ));
             }
             if let Some(spec) = call.execution().and_then(|e| e.spec.as_ref()) {
+                if let Some(org) = &spec.org_claim_ref {
+                    keys.extend(org.input().state_keys()?);
+                }
                 keys.push(cert_state_key(&qtn_core::mtc_plants::cert_smt_key(
                     &spec.issuer_ski,
                     &spec.registration.serial_bytes,
@@ -416,6 +428,133 @@ impl VerifiedHead {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_app_proof_test(
+        anchor: GenesisStaticAnchor,
+        q3: Option<qtn_core::qvsp::OrgTestSchedule>,
+        height: u64,
+        state_root: Hash,
+    ) -> Self {
+        Self {
+            chain: anchor.chain_id.clone(),
+            trust: std::sync::Arc::new(crate::genesis::Trust {
+                anchor,
+                q3,
+                validator_count: 0,
+                attestors: BTreeMap::new(),
+                digest: [0; 32],
+                landmark_wots: None,
+            }),
+            height,
+            state_root,
+            digest: [0; 32],
+            action: [0; 32],
+            started: Instant::now(),
+            limit: Duration::from_secs(10),
+        }
+    }
+
+    /// The registry descriptor is fixed by signed genesis. All three live
+    /// leaves, including the user's collection descriptor, must be present.
+    pub(crate) fn check_org_order(
+        &self,
+        call: &QueuedThresholdSyscall,
+        global: &GlobalEconomicsState,
+        proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
+    ) -> Result<(), String> {
+        let e = call.execution().ok_or("missing execution")?;
+        let spec = e.spec.as_ref().ok_or("missing signing order")?;
+        if spec.org_claim_ref.is_none() {
+            return Ok(());
+        }
+        if self.height != global.height
+            || !global
+                .qvsp
+                .is_some_and(|q| q.q3_active(e.context.enqueued_height) && q.q3 == self.trust.q3)
+            || spec.issuer_country != self.trust.anchor.ica_country
+            || spec.issuer_org != self.trust.anchor.ica_organization
+            || spec.issuer_cn != self.trust.anchor.ica_common_name
+        {
+            return Err("untrusted organization registry or issuer".into());
+        }
+        spec.recheck_org(
+            call.caller_account(),
+            self.height,
+            global.last_block_timestamp_ms,
+            |k| {
+                let DecodedStateEntry::App(value) = self.lookup(proofs, *k)? else {
+                    return Err("wrong organization proof".into());
+                };
+                Ok(value)
+            },
+        )?;
+        self.still_fresh()
+    }
+
+    pub(crate) fn check_app_release(
+        &self,
+        call: &QueuedThresholdSyscall,
+        global: &GlobalEconomicsState,
+        registered: Option<&VetKdMasterRecord>,
+        proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
+    ) -> Result<(), String> {
+        if matches!(call, QueuedThresholdSyscall::VetKdDerive { .. })
+            && global
+                .qvsp
+                .is_some_and(|q| q.derivations_paused(self.height))
+        {
+            return Err("G2_DERIVATIONS_PAUSED".into());
+        }
+        let Some(app) = call.app_derivation(&self.chain)? else { return Ok(()) };
+        if global.height != self.height {
+            return Err("wrong application proof height".into());
+        }
+        app.check_route(
+            global.qvsp,
+            self.height,
+            registered,
+            global.threshold_accounting.vetkd_active(),
+        )?;
+        app.authorize_at(
+            global.qvsp,
+            self.height,
+            registered.is_some(),
+            global.last_block_timestamp_ms,
+            |key| match self.lookup_optional(proofs, *key)? {
+                Some(DecodedStateEntry::App(row)) => Ok(Some(row)),
+                None => Ok(None),
+                _ => Err("wrong application proof".into()),
+            },
+            |uri| {
+                let Some(entry) = self.lookup_optional(proofs, ident_state_key(uri))? else {
+                    return Ok(None);
+                };
+                let DecodedStateEntry::Identity {
+                    uri: bound,
+                    registration,
+                } = entry
+                else {
+                    return Err("wrong identity entry".into());
+                };
+                if bound != uri {
+                    return Err("wrong URI preimage".into());
+                }
+                let DecodedStateEntry::Certificate { state, .. } =
+                    self.lookup(proofs, cert_state_key(&registration.record_key))?
+                else {
+                    return Err("missing identity certificate".into());
+                };
+                Ok(qtn_core::qvsp::active_identity_owner(
+                    &registration,
+                    &state.record,
+                    global.height,
+                    global.last_block_timestamp_ms,
+                ))
+            },
+        )?;
+        self.still_fresh()
+    }
+
     /// Exact Current membership against the verified head. The action digest
     /// must bind the stage, intended order and expected lock for this call.
     pub fn authorize(
@@ -437,6 +576,7 @@ impl VerifiedHead {
             expected,
             require_lock,
             None,
+            VetKdAuthStage::PreReleaseLiveGuard,
         )
     }
 
@@ -450,6 +590,7 @@ impl VerifiedHead {
         expected: Hash,
         require_lock: bool,
         proposal: Option<&qtn_core::threshold::Manifest>,
+        stage: VetKdAuthStage,
     ) -> Result<VerifiedOrder, String> {
         let lookup = |key| self.lookup(proofs, key);
         let DecodedStateEntry::PendingSyscall(call) = lookup(syscall_state_key(call_id))? else {
@@ -472,6 +613,15 @@ impl VerifiedHead {
         let usage = scoped.as_ref().unwrap_or(usage);
         call.validate_pending(&self.chain, usage, issuer)?;
         let e = call.execution().ok_or("missing execution")?;
+        match stage {
+            VetKdAuthStage::PreReleaseLiveGuard => {
+                self.check_app_release(&call, &global, registered.as_ref(), proofs)?;
+            }
+            VetKdAuthStage::PostWalSettlementWitness if e.derivation.is_none() => {
+                return Err("witness requires a finalized derivation attempt".into());
+            }
+            VetKdAuthStage::PostWalSettlementWitness => {}
+        }
         if proposal.is_some() {
             if e.current().is_some()
                 || require_lock
@@ -500,6 +650,9 @@ impl VerifiedHead {
             None => state,
         };
         let target = if let Some(t) = &e.self_test {
+            if let Some(rotation) = t.rotation {
+                self.verify_mandate(proofs, &global, &state, rotation)?;
+            }
             qtn_core::threshold::candidate(&state, t.rotation, self.height)?
         } else {
             usage.require_active(Some(&state), e.context.key_slot)?;
@@ -514,7 +667,7 @@ impl VerifiedHead {
                 return Err("missing signer bond".into());
             };
             reg.active &= a.is_l2_signer
-                && a.locked_bond_uqtn >= qtn_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN;
+                && a.signer_bond() >= qtn_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN;
             registrations.insert(*account, reg);
         }
         if let Some(t) = &e.self_test {
@@ -598,12 +751,18 @@ impl VerifiedHead {
                 if !spec.identities_valid(call.caller_account(), &registry) {
                     return Err("identity changed".into());
                 }
+                self.check_org_order(&call, &global, proofs)?;
                 crate::local_tbs::verify_order_policy(
                     &call,
                     spec,
                     self.height,
                     global.last_block_timestamp_ms / 1000,
-                    &self.trust.attestors,
+                    global
+                        .governed_dacme
+                        .as_ref()
+                        .map(qtn_core::qvsp::dacme_map)
+                        .as_ref()
+                        .unwrap_or(&self.trust.attestors),
                     attestations,
                 )?;
                 let key = qtn_core::mtc_plants::cert_smt_key(
@@ -678,6 +837,7 @@ impl VerifiedHead {
             })
             .collect();
         Ok(VerifiedOrder {
+            stage,
             registered_mpk: registered.map(|r| r.mpk),
             head: self.digest,
             call,
@@ -791,6 +951,44 @@ impl VerifiedHead {
     pub(crate) fn chain_id(&self) -> &str {
         &self.chain
     }
+    fn verify_mandate(
+        &self,
+        proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
+        g: &GlobalEconomicsState,
+        current: &qtn_core::committee::CommitteeEpochState,
+        rotation: Id,
+    ) -> Result<(), String> {
+        let Some(schedule) = g.qvsp.and_then(|q| q.g2_at(g.height)) else {
+            return Ok(());
+        };
+        let session = current
+            .pending_reshare
+            .as_ref()
+            .ok_or("no pending rotation")?;
+        if session.rotation_id != Some(rotation) || self.height != g.height {
+            return Err("wrong mandate rotation".into());
+        }
+        let [descriptor, record] =
+            qtn_core::qvsp::ActiveCommitteeMandate::keys(schedule, current.key_slot)?;
+        let DecodedStateEntry::App(spec) = self.lookup(proofs, descriptor)? else {
+            return Err("missing mandate descriptor".into());
+        };
+        let DecodedStateEntry::App(row) = self.lookup(proofs, record)? else {
+            return Err("missing mandate".into());
+        };
+        qtn_core::qvsp::ActiveCommitteeMandate::verify(
+            schedule,
+            current.key_slot,
+            current.epoch,
+            &session.target_members,
+            session.target_threshold,
+            Some(rotation),
+            g.last_block_timestamp_ms,
+            &spec,
+            &row,
+        )?;
+        Ok(())
+    }
     pub(crate) fn rotation(
         &self,
         proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
@@ -820,6 +1018,7 @@ impl VerifiedHead {
             return Err("untrusted rotation".into());
         }
         let (target, pending) = if current.epoch == local.epoch {
+            self.verify_mandate(proofs, &g, &current, rotation)?;
             (
                 candidate(&current, Some(rotation), self.height)?,
                 Some(rotation),
@@ -842,7 +1041,7 @@ impl VerifiedHead {
             };
             if !reg.active
                 || !a.is_l2_signer
-                || a.locked_bond_uqtn < qtn_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN
+                || a.signer_bond() < qtn_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN
             {
                 return Err("ineligible rotation member".into());
             }

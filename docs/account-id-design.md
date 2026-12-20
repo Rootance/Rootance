@@ -154,6 +154,7 @@ To prevent the same cryptographic key from deriving multiple IDs under alternate
 | Algorithm | COSE Alg (`i32`) | Canonical Encoding | Exact Length | Validation |
 | :--- | :---: | :--- | :---: | :--- |
 | `ML-DSA-65` | `-49` | NIST FIPS 204 raw public key | **1,952 B** | FIPS 204 public key decoding |
+| QTN hybrid | `-65570` | Compressed P-256 ‖ ML-DSA-65 ‖ RP ID SHA-256 | **2,017 B** | Both subkeys must be canonical. The RP digest must match key 4. |
 | `ES256` (NIST P-256) | `-7` | SEC1 **compressed** point (`0x02` or `0x03` prefix) | **33 B** | Valid P-256 curve point (reject point at infinity) |
 
 External SDKs/gateways accepting JWK `(x, y)` or 65-byte uncompressed SEC1 points MUST convert them to 33-byte compressed SEC1. On-chain validation strictly rejects non-canonical 65-byte inputs.
@@ -232,9 +233,15 @@ flowchart LR
 Stored in `QuantumTrustChain.accounts: BTreeMap<AccountId, AccountState>` and committed under the `QTN-STATE-V8|ACCT|` namespace of the unified state root (`state_root`), so a light client can verify inclusion or exclusion of one account against a finalized block (`GET /chain/account/{id}/proof`, `qtn-cli verify account-proof`):
 
 - **Identity & Auth**: `account_id` (`AccountId`), `credentials` (`BTreeMap<cred_id, PasskeyCredential>`), `pq_lock` (`bool`, irreversible quantum ratchet blocking `ES256` across **both** L1 transactions and ACME requests), `key_epoch` (`u64`), `tx_nonce` (`u64`), `guardian_account` (`Option<AccountId>`, non-self, non-reserved).
-- **Four-State Balances, Tiered Staking & `RANDAO` State (`1 QTN = 1_000_000 uQTN`)**: `liquid_uqtn`, `locked_bond_uqtn`, `delegated_uqtn`, `unbonding_uqtn` + `unbond_unlock_unix_ms` (CBOR key `15`, physical BFT wall-clock unlock timestamp; `unbond_unlock_height` retained as clockless fallback), `is_l2_signer: bool` (CBOR key `14`: **14-day** cooldown for L1 validators/delegators, **28-day** cooldown for L2 threshold-HSM signers), and proposer stateless-seed `RANDAO` fields `randao_nonce: u64` (key `16`) + `randao_commit: [u8; 32]` (key `17`).
+- **Four-State Balances, Tiered Staking & `RANDAO` State (`1 QTN = 1_000_000 uQTN`)**: `liquid_uqtn`, `locked_bond_uqtn`, `delegated_uqtn`, `unbonding_uqtn` + `unbond_unlock_unix_ms` (CBOR key `26`, physical BFT wall-clock unlock timestamp; `unbond_unlock_height` retained as clockless fallback), `is_l2_signer: bool` (CBOR key `14`: **14-day** cooldown for L1 validators/delegators, **28-day** cooldown for L2 threshold-HSM signers), and proposer stateless-seed `RANDAO` fields `randao_nonce: u64` (key `24`) + `randao_commit: [u8; 32]` (key `25`).
 - **Pure-BME One-Hop `Gas`**: `minted_gas: u64` (1-hop transferable, minted via 100% permanent `QTN` burns in `BurnQtnForGas`) and `received_gas: u64` (0-hop consume-only, credited by `TransferGas`; spent **before** `minted_gas`). All accounts have identical rights; bonded stake does **not** mint free `Gas`.
-- **Staking rewards** are not an `AccountState` field: they accrue in the separate `StakingRewardLedger` (committed under `QTN-STATE-V8|REWARD|` inside `state_root`) and are withdrawn with `ClaimStakingRewards`; `GET /chain/account/{id}` reports them as `pendingStakingRewards` (`validatorUqtn`, `signerUqtn`).
+- [QVSP](qvsp.md) stores `locked_storage_gas` at key 27 and omits zero. Locked Gas cannot be spent or transferred. Refunds return to `received_gas`. Account `totalGas` reports spendable balances only.
+- [PQ-II](qvsp-reference.md#pq-ii-device-login-and-recovery) reserves keys 28–30 for a mutually exclusive guardian policy, a pending replacement and the veto freeze deadline. Registration with an RP binding uses the Q4 assertion over the registration PoP challenge. Adding or recovering a hybrid requires both components. The 16-byte ID stays fixed after recovery. ACME JWS accepts only unbound credentials.
+- [Stake accounting](qvsp-reference.md#stake-accounting) adds optional account key 31. Its sheet separates L1 and L2 collateral, outgoing and incoming delegation, dated principal, cooling tranches and two reward cursors. The old balance fields are checked projections. The 16-byte ID and its derivation stay unchanged. For unsealed system operations, sheet key 12 records opening validator weight and remaining new principal. The executing block settles parent weights and clears the field.
+- [Team governance](qvsp-reference.md#transparent-team-governance) adds account key 32 for `locked_governance_gas`, omitted at zero. A nonzero balance adds `QTN-GOV-LOCK-V1|` and the big-endian u64 amount to the account digest. Proposal escrow is separate from key 27. A refund goes to the proposer’s spendable, non-transferable `received_gas`.
+- A team can enable [credential handover](qvsp-reference.md#protocol-governance) at installation with permission bit 16 and a minimum 72-hour delay. The ticket is bound to the account key epoch. Each fresh credential must prove possession. Delivery preserves PQ lock, replaces the set and invalidates cached verification for the rest of that block.
+- In [sealed voting](qvsp-reference.md#sealed-voting), the proposer’s governance lock also covers 50 Gas for one named public request. A successful request consumes it once. Unused funding returns to the original proposer as received Gas when the reservation closes.
+- **Staking rewards** accrue in `REWARD` under the legacy rules. After G0 the unclaimed legacy balance stays there. The sheet cursors and `GLOBAL` indices determine additional earnings. `GET /chain/account/{id}` reports the combined whole amounts in `pendingStakingRewards` (`validatorUqtn`, `signerUqtn`). Withdraw with `ClaimStakingRewards`.
 - `derivation_nonce` is verified once at account creation and is not stored in hot `AccountState`.
 
 ### 5.2 Gateway `AcmeAccountMeta` (Off-Chain Protocol View)
@@ -324,7 +331,7 @@ sequenceDiagram
 | `QTN-ACCOUNT-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP payload digest |
 | `QTN-COSE-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP `external_aad` |
 | `QTN-ACCT-V6\|` | `AccountState::canonical_hash()` |
-| `QTN-STATE-V8\|<NS>\|` | Unified 17-namespace `QtnStateDb` hashed state keys ([RFC-002](storage-architecture-rfc.md)) |
+| `QTN-STATE-V8\|<NS>\|` | Unified 21-namespace `QtnStateDb` hashed state keys ([RFC-002](storage-architecture-rfc.md)) |
 | `QTN-RANDAO-SEED-V1\|` / `QTN-RANDAO-SECRET-V1\|` / `QTN-RANDAO-COMMIT-V1\|` | Validator stateless-seed `RANDAO` derivation & commitment verification |
 | `QTN-FAST-BEACON-V1\|` / `QTN-STRONG-BEACON-V1\|` / `QTN-RANDOM-TAPE-V1\|` | Per-block `FastBeacon`, round-finalized `StrongBeacon`, and `derive_onchain_randomness` |
 | `QTN-VETKD-PUBLIC-TPK-SEED-V1\|` | Deterministic public `RLWE-2048` transport keypair `derive_public_transport_keypair` |

@@ -100,7 +100,7 @@ fn cbor_field<T: serde::de::DeserializeOwned>(v: &Value, name: &str) -> Result<T
         .map_err(|e| format!("ACCOUNT_PROOF_MALFORMED: '{}' CBOR decode failed: {}", name, e))
 }
 
-fn verify_v8_block_and_finality(
+pub(crate) fn verify_v8_block_and_finality(
     bundle: &Value,
     pinned_consensus_pk_digest: Option<&Hash256>,
 ) -> Result<(String, u64, u64, Hash256, Hash256, Hash256, bool), String> {
@@ -484,6 +484,42 @@ pub fn verify_vetkd_directory_json(
     verify_vetkd_directory_json_with_trust(bundle, chain, minimum_height, &trust)
 }
 
+/// A proven identity key may remain usable for existing envelopes after rotation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppMasterUse {
+    Encrypt,
+    Extract,
+}
+
+pub type VerifiedVetKdMaster = (
+    u64,
+    crate::state_delta::VetKdMasterRecord,
+    crate::pq_vetkd::ValidatedVetKdMpk,
+);
+
+/// Require pinned finality and the identity directory at the very same state root.
+/// For extraction, pass the original envelope key as the expected key.
+pub fn verify_app_master_json_with_trust(
+    bundle: &Value,
+    chain: &str,
+    minimum_height: u64,
+    trust: &SimplexVerifierTrust<'_>,
+    expected_key: &Hash256,
+    usage: AppMasterUse,
+) -> Result<VerifiedVetKdMaster, String> {
+    if trust.allow_unpinned {
+        return Err("application master requires pinned finality".into());
+    }
+    verify_master_record(
+        bundle,
+        chain,
+        minimum_height,
+        trust,
+        expected_key,
+        Some(usage),
+    )
+}
+
 /// Verifies a finalized V8 or Simplex state proof for a specific registered `PQ-vetKD` master key
 /// record (`GET /pki/vetkd/keys/{keyId}` -> `NS_VETKD_KEY` `id = [2, K]`, Phase 5) against `trust`
 /// (`P1-8`, `P2-7`, `P2-8`), returning the authenticated record (including `Retired` read-only
@@ -495,14 +531,18 @@ pub fn verify_vetkd_master_json_with_trust(
     minimum_height: u64,
     trust: &SimplexVerifierTrust<'_>,
     expected_key: &Hash256,
-) -> Result<
-    (
-        u64,
-        crate::state_delta::VetKdMasterRecord,
-        crate::pq_vetkd::ValidatedVetKdMpk,
-    ),
-    String,
-> {
+) -> Result<VerifiedVetKdMaster, String> {
+    verify_master_record(bundle, chain, minimum_height, trust, expected_key, None)
+}
+
+fn verify_master_record(
+    bundle: &Value,
+    chain: &str,
+    minimum_height: u64,
+    trust: &SimplexVerifierTrust<'_>,
+    expected_key: &Hash256,
+    usage: Option<AppMasterUse>,
+) -> Result<VerifiedVetKdMaster, String> {
     let (chain_id, height, _, state_root, entry) = verify_vetkd_state_entry_json_with_trust(
         bundle,
         None,
@@ -544,6 +584,45 @@ pub fn verify_vetkd_master_json_with_trust(
             || b != rec.budget
         {
             return Err("VETKD_MASTER_BUDGET_PROOF_MISMATCH".into());
+        }
+    }
+    if let Some(usage) = usage {
+        use crate::pq_vetkd::lifecycle::{MasterLifecycleStatus, Purpose};
+        let dir = bundle
+            .get("directoryProof")
+            .ok_or("missing application directory proof")?;
+        let (c, h, _, root, entry) = verify_vetkd_state_entry_json_with_trust(
+            dir,
+            Some(bundle),
+            &crate::state_delta::vetkd_directory_state_key(),
+            trust,
+        )?;
+        let Some(DecodedStateEntry::VetKdDirectory(directory)) = entry else {
+            return Err("missing application directory".into());
+        };
+        if c != chain
+            || h != height
+            || root != state_root
+            || rec.activated_height > h
+            || rec.purpose != Purpose::Identity
+            || directory.rho_a != rec.mpk.rho_a
+            || !directory.entries.iter().any(|e| {
+                e.master_key_id == rec.master_key_id
+                    && e.purpose == rec.purpose
+                    && e.generation == rec.generation
+                    && e.status == rec.status
+                    && e.activated_epoch == rec.activated_epoch
+                    && e.mpk_digest == rec.mpk.mpk_digest
+            })
+        {
+            return Err("application master directory mismatch".into());
+        }
+        match rec.status {
+            MasterLifecycleStatus::Active
+                if directory.active_identity_key == Some(rec.master_key_id) => {}
+            MasterLifecycleStatus::ExtractOnly { sunset_height }
+                if usage == AppMasterUse::Extract && h.saturating_add(1) < sunset_height => {}
+            _ => return Err("application master unavailable for selected operation".into()),
         }
     }
     // Keep the proven record byte-exact. Only the client handle follows the

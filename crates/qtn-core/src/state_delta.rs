@@ -20,6 +20,8 @@ use crate::identity::IdentityRegistration;
 use crate::mtc_plants::{CtCertRecord, Hash256, MtcCaTrack, MtcLogEntry};
 use crate::pq_vetkd::{PqVetKdCiphertext, PqVetKdMasterPublicKey};
 use crate::rewards::StakingRewardBalance;
+use crate::stake::{G0Header, StakeKey, StakeRow, TAG_STAKE_CHECKPOINT, TAG_STAKE_EDGE};
+pub use crate::stake::NS_STAKE_CHECKPOINT;
 use crate::stable_codec::{
     from_compact_slice, to_canonical_compact_vec, to_canonical_compact_vec_into,
 };
@@ -50,6 +52,8 @@ pub const NS_THRESHOLD_HISTORY: &str = "THIST";
 pub const NS_SYSOP: &str = "SYSOP";
 pub const NS_BEACON_BUF: &str = "BBUF";
 pub const NS_BEACON: &str = "BEACON";
+pub const NS_APP_COLLECTION: &str = "APPC";
+pub const NS_APP_RECORD: &str = "APPR";
 pub const NS_VETKD_KEY: &str = "VK";
 
 /// Authenticated directory summary key under `NS_VETKD_KEY` (`id = [0]`).
@@ -99,6 +103,8 @@ const TAG_BEACON: u8 = 0x11;
 const TAG_VETKD_BUDGET: u8 = 0x12;
 const TAG_VETKD_MASTER: u8 = 0x13;
 const TAG_VETKD_DIRECTORY: u8 = 0x14;
+pub const TAG_APP_COLLECTION: u8 = 0x15;
+pub const TAG_APP_RECORD: u8 = 0x16;
 
 /// Computes the canonical 32-byte `QtnStateDb` key `Sha256("QTN-STATE-V8|<ns>|" || canonical_id)`.
 pub fn state_db_key(ns: &str, canonical_id: &[u8]) -> Hash256 {
@@ -311,6 +317,9 @@ pub struct GenesisStaticAnchor {
     #[cbor(key = 14)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ica_transcript_pk_sha256: Option<ByteArray<32>>,
+    #[cbor(key = 15)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub g0_cutover: Option<Box<crate::stake::StakeCutover>>,
 }
 
 impl GenesisStaticAnchor {
@@ -348,12 +357,15 @@ pub struct PersistedCertState {
 /// (`REWARD`, `SYSCALL`, `RECEIPT`, `SYSOP`) so `GLOBAL` can never approach `QTN_STATE_MAX_VALUE_BYTES`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GlobalEconomicsState {
+    pub governed_dacme: Option<crate::qvsp::DacmeRoster>,
+    pub g0: Option<Box<G0Header>>,
     pub height: u64,
     pub last_block_timestamp_ms: u64,
     pub total_liquid_and_locked_supply_uqtn: u64,
     pub cumulative_burned_uqtn: u64,
     pub cumulative_slashed_uqtn: u64,
     pub total_gas_supply: u64,
+    pub qvsp: Option<crate::qvsp::QvspEconomics>,
     pub cumulative_gas_minted: u64,
     pub cumulative_gas_consumed: u64,
     pub cumulative_gas_refunded: u64,
@@ -495,6 +507,10 @@ pub struct DacmeAnchor {
     pub strong_beacon: ByteArray<32>,
     #[cbor(key = 4)]
     pub attestors: Vec<crate::shamir::NodeId>,
+    /// Ordered in-bucket handovers. At most one final roster per height.
+    #[cbor(key = 5)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handovers: Vec<(u64, Vec<crate::shamir::NodeId>)>,
 }
 
 /// Temporary encrypted seed pre-commitment stored in `NS_BEACON_BUF` during round `r` collection
@@ -724,6 +740,9 @@ impl BeaconNamespaceEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 struct GlobalEconomicsStateWire {
+    #[cbor(key = 42)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    governed_dacme: Option<crate::qvsp::DacmeRoster>,
     #[cbor(key = 1)]
     height: u64,
     #[cbor(key = 2)]
@@ -794,9 +813,19 @@ struct GlobalEconomicsStateWire {
     #[cbor(key = 39)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     seeded_beacon_round: Option<(u64, u64)>,
+    #[cbor(key = 40)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    qvsp: Option<crate::qvsp::QvspEconomics>,
+    #[cbor(key = 41)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    g0: Option<Box<G0Header>>,
 }
 
 impl GlobalEconomicsState {
+    pub fn liquid_gas_supply(&self) -> u64 {
+        crate::qvsp::liquid_gas_supply(self.total_gas_supply, self.qvsp)
+    }
+
     pub fn require_frozen_beacon(
         &self,
         height: u64,
@@ -821,7 +850,30 @@ impl GlobalEconomicsState {
     }
 
     pub fn to_canonical_bytes_into(&self, out: &mut Vec<u8>) -> Result<(), String> {
-        let wire = GlobalEconomicsStateWire {
+        if let Some(q) = self.qvsp {
+            q.validate(self.height, self.total_gas_supply)?;
+        }
+        if let Some(h) = &self.g0 {
+            h.validate(self.height, self.last_block_timestamp_ms)?;
+        }
+        crate::qvsp::check_roster(self.qvsp, self.governed_dacme.as_ref())?;
+        cbor2::to_canonical_vec_into(&self.wire()?, out)
+            .map_err(|e| format!("encode GlobalEconomicsState: {e}"))
+    }
+
+    /// Intermediate overlays can hold a newly opened window or a changed
+    /// principal before end-of-block reward indexing. Measure their wire
+    /// size without imposing finalized-state invariants on the overlay.
+    pub(crate) fn projected_wire_len(&self) -> Result<usize, String> {
+        let n = cbor2::serialized_size(&self.wire()?).map_err(|e| e.to_string())?;
+        Ok(1 + n as usize)
+    }
+
+    fn wire(&self) -> Result<GlobalEconomicsStateWire, String> {
+        Ok(GlobalEconomicsStateWire {
+            g0: self.g0.clone(),
+            governed_dacme: self.governed_dacme.clone(),
+            qvsp: self.qvsp,
             height: self.height,
             last_block_timestamp_ms: self.last_block_timestamp_ms,
             total_liquid_and_locked_supply_uqtn: self.total_liquid_and_locked_supply_uqtn,
@@ -851,15 +903,23 @@ impl GlobalEconomicsState {
             active_beacon_batch_id: self.active_beacon_batch_id,
             frozen_beacon: self.frozen_beacon,
             seeded_beacon_round: self.seeded_beacon_round,
-        };
-        cbor2::to_canonical_vec_into(&wire, out)
-            .map_err(|e| format!("encode GlobalEconomicsState: {e}"))
+        })
     }
 
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, String> {
         let wire: GlobalEconomicsStateWire =
             cbor2::from_slice(bytes).map_err(|e| format!("decode GlobalEconomicsState: {e}"))?;
+        crate::qvsp::check_roster(wire.qvsp, wire.governed_dacme.as_ref())?;
+        if let Some(h) = &wire.g0 {
+            h.validate(wire.height, wire.last_block_timestamp_ms)?;
+        }
+        if let Some(q) = wire.qvsp {
+            q.validate(wire.height, wire.total_gas_supply)?;
+        }
         Ok(Self {
+            g0: wire.g0,
+            governed_dacme: wire.governed_dacme,
+            qvsp: wire.qvsp,
             height: wire.height,
             last_block_timestamp_ms: wire.last_block_timestamp_ms,
             total_liquid_and_locked_supply_uqtn: wire.total_liquid_and_locked_supply_uqtn,
@@ -1110,7 +1170,9 @@ pub fn encode_vetkd_directory_value(dir: &VetKdDirectorySummary) -> Result<Vec<u
 /// Decoded live entry from `QtnStateDb::stream_range(..)`.
 #[derive(Clone, Debug)]
 pub enum DecodedStateEntry {
+    Stake(StakeRow),
     Global(GlobalEconomicsState),
+    App(crate::qvsp::AppValue),
     VetKdBudget(crate::pq_vetkd::lifecycle::MasterBudget),
     VetKdMaster(VetKdMasterRecord),
     VetKdDirectory(VetKdDirectorySummary),
@@ -1168,6 +1230,20 @@ pub fn decode_state_db_entry(
         return Err("corrupt QtnStateDb entry: empty value".into());
     };
     match tag {
+        TAG_STAKE_EDGE | TAG_STAKE_CHECKPOINT => {
+            let row = StakeRow::decode(raw)?;
+            if &row.key().state_key() != expected_key {
+                return Err("corrupt G0 stake key".into());
+            }
+            Ok(DecodedStateEntry::Stake(row))
+        }
+        TAG_APP_COLLECTION | TAG_APP_RECORD => {
+            let value = crate::qvsp::AppValue::decode(raw)?;
+            if &value.key()? != expected_key {
+                return Err("QVSP preimage mismatch".into());
+            }
+            Ok(DecodedStateEntry::App(value))
+        }
         TAG_VETKD_BUDGET => {
             let b: crate::pq_vetkd::lifecycle::MasterBudget =
                 cbor2::from_slice(body).map_err(|e| format!("decode VK budget: {e}"))?;
@@ -1453,6 +1529,8 @@ pub struct ExternalBlockCommitments {
 /// lifecycle transition events for explorer/audit consumers).
 #[derive(Clone, Debug)]
 pub struct StateDelta {
+    pub stake_rows: BTreeMap<StakeKey, Option<StakeRow>>,
+    pub app_rows: BTreeMap<Hash256, Option<crate::qvsp::AppValue>>,
     pub global_economics: GlobalEconomicsState,
     pub accounts: BTreeMap<AccountId, Option<PasskeyAccountState>>,
     pub delegations: BTreeMap<(AccountId, AccountId), Option<u64>>,
@@ -1482,6 +1560,85 @@ pub struct StateDelta {
 }
 
 impl StateDelta {
+    pub(crate) fn validate_app_keys(&self) -> Result<(), String> {
+        let g = &self.global_economics;
+        use crate::qvsp::AppValue;
+        crate::qvsp::check_roster(g.qvsp, g.governed_dacme.as_ref())?;
+        let g1 = g.qvsp.is_some_and(|q| q.g1_active(g.height));
+        if (g.g0.is_none() && !self.stake_rows.is_empty())
+            || (g.g0.is_some() && self.delegations.values().any(Option::is_some))
+        {
+            return Err("stake delta layout mismatch".into());
+        }
+        for (key, row) in &self.stake_rows {
+            if let Some(r) = row {
+                if r.key() != *key {
+                    return Err("invalid stake delta key".into());
+                }
+                r.encode()?;
+            }
+        }
+        for (id, a) in &self.accounts {
+            if let Some(a) = a {
+                a.check_projection()?;
+                if a.locked_governance_gas != 0 && (!g1 || id.is_system_reserved()) {
+                    return Err("invalid governance escrow delta".into());
+                }
+                if *id != a.account_id
+                    || (!id.is_system_reserved() && a.stake_sheet.is_some() != g.g0.is_some())
+                {
+                    return Err("stake delta projection mismatch".into());
+                }
+            }
+        }
+        if !self.app_rows.is_empty()
+            && !g
+                .qvsp
+                .is_some_and(|q| g.height >= q.activation_height || q.q3.is_some() || q.q4.is_some() || q.g2.is_some())
+        {
+            return Err("QVSP delta before activation".into());
+        }
+        for (key, row) in &self.app_rows {
+            if let Some(value) = row {
+                let module_row = match value {
+                    AppValue::Collection(c) => {
+                        c.spec.module.is_some() || c.spec.bound_weight_slot.is_some()
+                    }
+                    AppValue::Record(r) => r.record.module_role.is_some(),
+                    AppValue::Staged(_) => false,
+                };
+                let scheduled_system = match value {
+                    AppValue::Collection(c) => c.spec.ns_owner.is_gov(),
+                    AppValue::Record(r) => r.ns_owner.is_gov(),
+                    AppValue::Staged(_) => false,
+                };
+                if scheduled_system {
+                    let schedule = g.qvsp.and_then(|q| q.g2).ok_or("system delta outside G2")?;
+                    match value {
+                        AppValue::Collection(c) => schedule.check_table(&c.spec, g.height)?,
+                        AppValue::Record(r)
+                            if g.height < schedule.activation_height
+                                && (r.record.updated_at_height != 0
+                                    || !matches!(
+                                        r.collection_slug.as_str(),
+                                        "config" | "security-council"
+                                    )) =>
+                        {
+                            return Err("protocol record before G2".into());
+                        }
+                        _ => {}
+                    }
+                } else if module_row && !g1 {
+                    return Err("governance row before G1".into());
+                }
+                if value.key()? != *key {
+                    return Err("QVSP delta key mismatch".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Encodes all mutations in this delta into a deterministically key-sorted batch of
     /// `(QtnStateDb key, Option<encoded value>)` operations (`None` = delete).
     pub fn to_kv_writes(&self) -> Result<Vec<(Hash256, Option<Vec<u8>>)>, String> {
@@ -1508,6 +1665,13 @@ impl StateDelta {
                 _ => None,
             };
             writes.insert(deleg_state_key(d, v), val);
+        }
+        // At H the new typed edge replaces its legacy value at the same key.
+        for (key, opt) in &self.stake_rows {
+            writes.insert(
+                key.state_key(),
+                opt.as_ref().map(StakeRow::encode).transpose()?,
+            );
         }
         for (v, opt) in &self.reserve_rate_votes {
             let val = opt.map(|rate| encode_rvote_value(v, rate));
@@ -1623,6 +1787,13 @@ impl StateDelta {
                 vetkd_directory_state_key(),
                 Some(encode_vetkd_directory_value(dir)?),
             );
+        }
+        self.validate_app_keys()?;
+        for (key, row) in &self.app_rows {
+            let value = row.as_ref().map(|v| v.encode()).transpose()?;
+            if writes.insert(*key, value).is_some() {
+                return Err("QVSP delta collision".into());
+            }
         }
         Ok(writes.into_iter().collect())
     }
@@ -1909,4 +2080,62 @@ pub fn fold_standalone_append_root(domain: &[u8], prev_root: &Hash256, count: u6
     h.update((payload.len() as u64).to_be_bytes());
     h.update(payload);
     h.finalize().into()
+}
+
+#[test]
+fn qvsp_state_registry_has_unique_namespaces_and_tags() {
+    let namespaces = [
+        NS_GLOBAL,
+        NS_ACCT,
+        NS_DELEG,
+        NS_RVOTE,
+        NS_CERT,
+        NS_IDENT,
+        NS_DACME,
+        NS_SIGNER,
+        NS_COMM,
+        NS_SLASH,
+        NS_REWARD,
+        NS_SYSCALL,
+        NS_RECEIPT,
+        NS_THRESHOLD_HISTORY,
+        NS_SYSOP,
+        NS_BEACON_BUF,
+        NS_BEACON,
+        NS_APP_COLLECTION,
+        NS_APP_RECORD,
+        NS_STAKE_CHECKPOINT,
+        NS_VETKD_KEY,
+    ];
+    let tags = [
+        TAG_GLOBAL,
+        TAG_ACCT,
+        TAG_DELEG,
+        TAG_RVOTE,
+        TAG_CERT,
+        TAG_IDENT,
+        TAG_DACME,
+        TAG_SIGNER,
+        TAG_COMM,
+        TAG_SLASH,
+        TAG_REWARD,
+        TAG_SYSCALL,
+        TAG_RECEIPT,
+        TAG_THRESHOLD_HISTORY,
+        TAG_SYSOP,
+        TAG_BEACON_BUF,
+        TAG_BEACON,
+        TAG_VETKD_BUDGET,
+        TAG_VETKD_MASTER,
+        TAG_VETKD_DIRECTORY,
+        TAG_APP_COLLECTION,
+        TAG_APP_RECORD,
+        TAG_STAKE_EDGE,
+        TAG_STAKE_CHECKPOINT,
+    ];
+    assert_eq!(std::collections::BTreeSet::from(namespaces).len(), 21);
+    assert_eq!(
+        std::collections::BTreeSet::from(tags),
+        (1..=0x18).collect()
+    );
 }

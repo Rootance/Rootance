@@ -256,6 +256,8 @@ pub enum CertProfile {
     EndEntityMtlsDual,
     /// Dedicated S/MIME email protection profile (pure `id-kp-emailProtection` EKU).
     EndEntitySmime,
+    /// Track B organization test profile. No TLS EKUs.
+    EndEntityCodeSigning,
 }
 
 #[derive(Clone, Debug)]
@@ -303,6 +305,13 @@ fn encode_key_usage_leaf() -> Vec<u8> {
 
 /// Builds deterministic ASN.1 DER `TBSCertificate` ready for `ML-DSA-65` signing (`ctx = b""`).
 pub fn build_tbs_certificate_der(params: &TbsCertParams) -> Vec<u8> {
+    build_leaf_or_ca(params, None)
+}
+
+pub(crate) fn build_leaf_or_ca(
+    params: &TbsCertParams,
+    org: Option<&crate::qvsp::OrgClaimOrderRef>,
+) -> Vec<u8> {
     let version = der_tlv(0xA0, &der_uint_u64(2));
     let serial = der_uint_bytes(&params.serial_be);
     let sig_alg = alg_id_ml_dsa_65();
@@ -311,7 +320,10 @@ pub fn build_tbs_certificate_der(params: &TbsCertParams) -> Vec<u8> {
         encode_x509_time(&params.not_before_utc),
         encode_x509_time(&params.not_after_utc),
     ]);
-    let subject = params.subject.to_der();
+    let subject = org.map_or_else(
+        || params.subject.to_der(),
+        |r| org_subject_der(&r.verified_dn, &params.subject.common_name),
+    );
     let san_critical = subject == [0x30, 0x00];
     let spki = encode_spki_ml_dsa_65(&params.subject_pk);
 
@@ -326,6 +338,7 @@ pub fn build_tbs_certificate_der(params: &TbsCertParams) -> Vec<u8> {
         CertProfile::EndEntityTlsServer
         | CertProfile::EndEntityTlsClient
         | CertProfile::EndEntityMtlsDual
+        | CertProfile::EndEntityCodeSigning
         | CertProfile::EndEntitySmime => der_seq(&[]),
     };
     exts.push(encode_x509_ext(OID_EXT_BASIC_CONSTRAINTS, true, &bc_val));
@@ -336,6 +349,7 @@ pub fn build_tbs_certificate_der(params: &TbsCertParams) -> Vec<u8> {
         CertProfile::EndEntityTlsServer
         | CertProfile::EndEntityTlsClient
         | CertProfile::EndEntityMtlsDual
+        | CertProfile::EndEntityCodeSigning
         | CertProfile::EndEntitySmime => encode_key_usage_leaf(),
     };
     exts.push(encode_x509_ext(OID_EXT_KEY_USAGE, true, &ku_val));
@@ -374,8 +388,13 @@ pub fn build_tbs_certificate_der(params: &TbsCertParams) -> Vec<u8> {
                 ));
             }
         }
-        CertProfile::EndEntityTlsClient => {
-            let eku_val = der_seq(&[der_oid(OID_KP_CLIENT_AUTH)]);
+        CertProfile::EndEntityTlsClient | CertProfile::EndEntityCodeSigning => {
+            let oid = if params.profile == CertProfile::EndEntityCodeSigning {
+                OID_KP_CODE_SIGNING
+            } else {
+                OID_KP_CLIENT_AUTH
+            };
+            let eku_val = der_seq(&[der_oid(oid)]);
             exts.push(encode_x509_ext(OID_EXT_EKU, false, &eku_val));
 
             let mut general_names: Vec<Vec<u8>> = params
@@ -453,6 +472,32 @@ pub fn build_tbs_certificate_der(params: &TbsCertParams) -> Vec<u8> {
         exts.push(encode_x509_ext(OID_EXT_AIA, false, &aia_val));
     }
 
+    if let Some(r) = org {
+        use crate::qvsp::*;
+        let oid = match r.tier_code {
+            TIER_OV_TLS => OID_POLICY_CAB_OV,
+            TIER_EV_TLS => OID_POLICY_CAB_EV,
+            TIER_OV_CODE_SIGNING => OID_POLICY_CAB_CS,
+            TIER_VLEI_AGENT => OID_POLICY_AGENT,
+            _ => unreachable!("validated organization tier"),
+        };
+        let mut policies = vec![der_seq(&[der_oid(oid)])];
+        if r.tier_code == TIER_VLEI_AGENT {
+            policies.push(der_seq(&[der_oid(OID_POLICY_QVI)]));
+        }
+        exts.push(encode_x509_ext(
+            OID_EXT_CERT_POLICIES,
+            false,
+            &der_seq(&policies),
+        ));
+        if let Some(lei) = r.verified_dn.lei {
+            exts.push(encode_x509_ext(
+                OID_EXT_GLEIF_LEI,
+                false,
+                &der_tlv(0x13, lei.as_slice()),
+            ));
+        }
+    }
     let exts_wrapper = der_tlv(0xA3, &der_seq(&exts));
 
     der_seq(&[
@@ -618,4 +663,72 @@ pub fn from_pem(pem: &str) -> Result<(String, Vec<u8>), String> {
         }
     }
     Err("no complete PEM block found".into())
+}
+
+pub const OID_SERIAL_NUMBER: &[u8] = &[0x55, 4, 5];
+pub const OID_LOCALITY_NAME: &[u8] = &[0x55, 4, 7];
+pub const OID_STATE_OR_PROVINCE: &[u8] = &[0x55, 4, 8];
+pub const OID_BUSINESS_CATEGORY: &[u8] = &[0x55, 4, 15];
+pub const OID_JURISDICTION_L: &[u8] = &[0x2b, 6, 1, 4, 1, 0x82, 0x37, 60, 2, 1, 1];
+pub const OID_JURISDICTION_ST: &[u8] = &[0x2b, 6, 1, 4, 1, 0x82, 0x37, 60, 2, 1, 2];
+pub const OID_JURISDICTION_C: &[u8] = &[0x2b, 6, 1, 4, 1, 0x82, 0x37, 60, 2, 1, 3];
+pub const OID_EXT_CERT_POLICIES: &[u8] = &[0x55, 29, 32];
+pub const OID_KP_CODE_SIGNING: &[u8] = &[0x2b, 6, 1, 5, 5, 7, 3, 3];
+pub const OID_POLICY_CAB_OV: &[u8] = &[0x67, 0x81, 0x0c, 1, 2, 2];
+pub const OID_POLICY_CAB_EV: &[u8] = &[0x67, 0x81, 0x0c, 1, 1];
+pub const OID_POLICY_CAB_CS: &[u8] = &[0x67, 0x81, 0x0c, 1, 4, 1];
+pub const OID_POLICY_AGENT: &[u8] = &[0x2b, 6, 1, 4, 1, 0x83, 0xb9, 0x6b, 2, 1];
+pub const OID_POLICY_QVI: &[u8] = &[0x2b, 6, 1, 4, 1, 0x83, 0xb9, 0x6b, 2, 2];
+pub const OID_EXT_GLEIF_LEI: &[u8] = &[0x2b, 6, 1, 4, 1, 0x83, 0x98, 0x2a, 1];
+
+pub fn is_valid_rfc5280_printable_string(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b" '()+,-./:=?".contains(&b))
+}
+
+/// Syntax and Mod 97-10 check only. The test authority verifies ownership separately.
+pub fn validate_iso17442_lei(lei: &[u8; 20]) -> Result<(), String> {
+    let mut rem = 0u32;
+    for &b in lei {
+        rem = match b {
+            b'0'..=b'9' => rem * 10 + u32::from(b - b'0'),
+            b'A'..=b'Z' => rem * 100 + u32::from(b - b'A') + 10,
+            _ => return Err("invalid LEI alphabet".into()),
+        } % 97;
+    }
+    if rem != 1 || !lei[18..].iter().all(u8::is_ascii_digit) {
+        return Err("invalid LEI checksum".into());
+    }
+    Ok(())
+}
+
+fn org_subject_der(d: &crate::qvsp::VerifiedOrgSubjectDn, cn: &str) -> Vec<u8> {
+    let mut rdns = Vec::new();
+    let mut add =
+        |oid: &[u8], value: Vec<u8>| rdns.push(der_set(&[der_seq(&[der_oid(oid), value])]));
+    add(OID_COUNTRY_NAME, der_tlv(0x13, d.country_iso2.as_slice()));
+    if let Some(s) = &d.state_or_province {
+        add(OID_STATE_OR_PROVINCE, der_utf8_string(s));
+    }
+    if let Some(s) = &d.locality_name {
+        add(OID_LOCALITY_NAME, der_utf8_string(s));
+    }
+    add(OID_ORG_NAME, der_utf8_string(&d.organization_name));
+    if let Some(s) = &d.registration_number {
+        add(OID_SERIAL_NUMBER, der_printable_string(s));
+    }
+    if let Some(s) = &d.business_category {
+        add(OID_BUSINESS_CATEGORY, der_utf8_string(s));
+    }
+    if let Some(c) = &d.jurisdiction_country_iso2 {
+        add(OID_JURISDICTION_C, der_tlv(0x13, c.as_slice()));
+    }
+    if let Some(s) = &d.jurisdiction_state_or_province {
+        add(OID_JURISDICTION_ST, der_utf8_string(s));
+    }
+    if let Some(s) = &d.jurisdiction_locality_name {
+        add(OID_JURISDICTION_L, der_utf8_string(s));
+    }
+    add(OID_COMMON_NAME, der_utf8_string(cn));
+    der_seq(&rdns)
 }
