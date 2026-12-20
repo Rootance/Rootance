@@ -70,6 +70,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+mod gov;
 mod ov_ev;
 mod stake;
 mod vetkd_delivery;
@@ -819,6 +820,13 @@ COMMANDS:
   audit-smt
       Dump the Sparse Merkle CT transparency tree & revocation history.
 
+  gov sample-config --ns self:<team> --out <config.cbor>
+  gov install|create-roster|member|propose|inspect|vote|execute|veto|prune|vault|uninstall
+      --chain-id <id> --ns self:<team> --instance <slug> [--key <file> --max-gas <n>]
+      Existing modules require --config-proof <cbor> --min-height <h> and pinned trust.
+      For proposal operations use --proposal <id> --proposal-proof <cbor>.
+      Inspect first and pass --expect-action <digest> when acting on a proposal.
+
   stake-audit --snapshot <ledger.cbor> --mapping <sources.cbor> --height <H>
       Review a trusted H-1 parent and print the G0 reconciliation without applying it.
 
@@ -1410,6 +1418,7 @@ fn account_summary(a: &qtn_core::chain_kernel::AccountState) -> Value {
     json!({
         "liquidUqtn": a.liquid_uqtn,
         "stakeSheet": a.stake_sheet,
+        "lockedGovernanceGas": a.locked_governance_gas,
         "lockedBondUqtn": a.locked_bond_uqtn,
         "delegatedUqtn": a.delegated_uqtn,
         "unbondingUqtn": a.unbonding_uqtn,
@@ -2093,6 +2102,7 @@ fn run() -> Result<(), String> {
         "pq-ii" if args.len() == 2 && args[1] == "vectors" => {
             println!("{}", qtn_core::qvsp::pqii_vectors()?);
         }
+        "gov" => gov::run(&args, &base_url)?,
         "ov-ev" => ov_ev::run(&args, &base_url)?,
         "threshold" => {
             let deadline = Instant::now() + Duration::from_secs(30);

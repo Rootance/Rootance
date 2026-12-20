@@ -333,6 +333,9 @@ fn load_spec(
         return Err("missing application collection".into());
     };
     let s = v.spec;
+    if s.module.is_some() || s.bound_weight_slot.is_some() {
+        return Err("G1 cannot authorize conditional derivation".into());
+    }
     if s.ns_owner != target.ns_owner
         || s.collection_slug != target.collection_slug
         || s.instance_id != target.expected_instance_id

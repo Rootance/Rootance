@@ -202,6 +202,9 @@ fn view(rows: &[RecordInput], k: ByteBuf) -> Result<VerifiedAppView, String> {
             instance_id: 2,
             policy_seq: 1,
             allocated_record_bond_gas: 0,
+            module: None,
+            bound_weight_slot: None,
+            total_active_weight: 0,
             fixed_template_id: None,
         }),
         formal: Some(AppStateRecord {
@@ -216,6 +219,7 @@ fn view(rows: &[RecordInput], k: ByteBuf) -> Result<VerifiedAppView, String> {
             body: r.body.clone(),
             locked_bond_gas: 1,
             bond_payer: Some(owner()),
+            module_role: None,
             revocable: false,
         }),
     })

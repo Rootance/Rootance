@@ -115,6 +115,44 @@ qtn-cli tx redelegate --key key.json --validator "$FROM" --to-validator "$TO" --
 
 Inspect `stakeSheet` for individual deadlines. `tx claim` releases eligible tranches and `tx claim-rewards` pays accrued whole units. For an offline review of a height-1000 parent, `qtn-cli stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001` prints a reconciliation without applying the plan.
 
+### G1 team voting
+
+Use an isolated [G1 chain](qvsp.md#g1-transparent-team-governance) with funded accounts. This example uses Bash, a team key in `team.json`, its account ID in `TEAM`, and the chain ID and gateway in `CHAIN` and `URL`. The sample gives the owner one fixed vote and permits only signaling. Files containing rules, actions and proofs are canonical CBOR. The CLI uses the primary signing key. For guards requiring additional signers or declared reads, construct a complete signed QVSP request using the [wire contract](api-reference.md#g1-transparent-governance).
+
+```bash
+qtn-cli gov sample-config --ns "self:$TEAM" --out rules.cbor
+qtn-cli gov install --chain-id "$CHAIN" --url "$URL" --key team.json \
+  --ns "self:$TEAM" --instance dao --config rules.cbor --vault-bond 100 --max-gas 200
+```
+
+After finality set `MIN` to a recent independently trusted height. Pin the chain with `validators.json`, or use `--consensus-pk-digest` for a standalone chain. Set `MEMO` to the 64 hex digits of the memo’s SHA3-256 digest. Use `--action action.cbor` for other authorized actions.
+
+```bash
+curl -fsS "$URL/chain/app/record/self:$TEAM/dao-config/616374697665/proof?format=cbor" -o config.cbor
+qtn-cli gov propose --ns "self:$TEAM" --instance dao --chain-id "$CHAIN" --url "$URL" \
+  --config-proof config.cbor --trusted-pk validators.json --min-height "$MIN" \
+  --key team.json --memo-sha3 "$MEMO" --deposit 10 --max-gas 100
+```
+
+For proposal 1, refresh both proofs after submission. Retry if their heights or roots differ. Inspect the entire action and deadlines before setting `ACTION` to the returned `actionDigest`. The memo and action have different digests.
+
+```bash
+curl -fsS "$URL/chain/app/record/self:$TEAM/dao-config/616374697665/proof?format=cbor" -o config.cbor
+curl -fsS "$URL/chain/app/record/self:$TEAM/dao-proposals/0000000000000001/proof?format=cbor" -o proposal.cbor
+gov_flags=(--ns "self:$TEAM" --instance dao --chain-id "$CHAIN" --url "$URL"
+  --config-proof config.cbor --proposal-proof proposal.cbor --proposal 1
+  --trusted-pk validators.json --min-height "$MIN")
+qtn-cli gov inspect "${gov_flags[@]}"
+```
+
+```bash
+qtn-cli gov vote "${gov_flags[@]}" --key team.json --expect-action "$ACTION" --choice yes --max-gas 1
+```
+
+Refresh the proofs and minimum height before each later operation. Use `gov execute` with the same proof flags, `--expect-action`, signing key and `--max-gas 5` after unlock. Before unlock a designated vetoer may use `gov veto` with `--max-gas 0`. After voting ends and the proposal is terminal, use `gov prune --ballot-keys <hex[,hex...]>` with those proof flags and zero fee. For a native vote choose `--role validator` or `--role delegator --validator <snapshot-id>`.
+
+For rosters use `gov create-roster --instance members --slot 0 --vault-bond 100` before binding, then `gov member --member <id> --member-proof <cbor> --weight <n>` or `--remove` with the module config proof. Use `gov vault --table ballots --table-proof <collection-proof.cbor> --operation withdraw --amount <free-gas>` to drain the free vault for 1 Gas. The table proof is an APPC proof, the config proof is for its `active` record. Use `fund` to replenish it. Finish with `gov uninstall` as the team owner using the current config proof and `--max-gas 0`.
+
 ---
 
 ## 2. Core Concepts & Economics

@@ -349,11 +349,13 @@ To prevent cold-start price collapse and defeat silent `Gas` stockpiling without
 1. **Lower Floor `r_reserve` (`reserve_rate_uqtn`)**: Active validators (`effective_stake > 0`) submit `COSE_Sign1`-signed `SetReserveGasRateVote` transactions (zero SSH or daemon restart required; genesis `0.01 QTN/Gas = 10,000 uQTN`, bounds `[100, 10,000,000] uQTN`). Every 24-hour epoch (`43,200` slots) adopts the **stake-weighted 50% median** (BFT-resilient against `< 1/3` outlier manipulation), clamped to **`±12.5%`**.
 2. **Upper Stock-Flow Dual-Pressure Layer**: Every `1,800`-slot (1-hour) window (target $C _ {\mathrm{target}} = 10,000\text{ Gas/h}$, per-window mint cap $2 \times C _ {\mathrm{target}} = 20,000\text{ Gas}$) combines peak window flow with unspent `Gas` stock pressure above a 24-hour buffer ($24 C _ {\mathrm{target}} = 240,000\text{ Gas}$):
 
-[QVSP](qvsp.md) is off by default. `LiquidGas` equals total Gas less storage locks. Locking and unlocking count as neither minting nor consumption. Applications can also gate future key releases on public records. Previously delivered keys remain usable offline after revocation.
+[QVSP](qvsp.md) is off by default. `LiquidGas` equals total Gas less storage and governance locks. Locking and unlocking count as neither minting nor consumption. Applications can also gate future key releases on public records. Previously delivered keys remain usable offline after revocation.
 
 The opt-in [PQ-II](qvsp.md#pq-ii-device-login-and-recovery) profile separates recovery of account control from access to encrypted site material. A guardian can propose replacement keys after device loss. The owner has 48 hours to veto. Successful execution preserves the account ID. Historical data still requires an intact envelope and an available original identity master.
 
 The optional [G0 upgrade](qvsp.md#g0-stake-accounting) reconciles a finalized parent before separating validator and signer collateral. The split does not create principal. It preserves pending rewards and keeps the five pool shares unchanged. Two independent indices accrue future rewards. Historical balances convey no voting authority in this profile.
+
+The optional [G1 profile](qvsp.md#g1-transparent-team-governance) lets a team select a fixed committee, a dedicated permanent roster or mature G0 stake. Its transparent votes act only within the authority the team signed at installation. Proposal deposits are refundable unless the veto threshold is reached.
 
 An isolated network can enable [organization claims](qvsp.md#organization-claims-and-issuance). The co-signed claim covers organization data. Issuance still checks current accreditation and domain control. Public MTCs do not depend on application state.
 

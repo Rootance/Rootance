@@ -59,9 +59,9 @@ HTTP limits: max body **`4 MiB`** (`413 Payload Too Large` on `qtn-core` ACME ga
 
 | Method | Path | Auth | Content-Type | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `GET` | `/chain/status` | Public | `application/json` | `chainId`, `height`, `smtCtRootHex`, `totalSupplyUqtn`, `cumulativeBurnedUqtn`, `cumulativeSlashedUqtn`, `totalActiveStakeUqtn`, `gas` (`mintRateUqtn`, `nextBlockMintRateUqtn`, `projectedNextWindowRateUqtn`, `reserveRateUqtn`, `currentVoteMedianUqtn`, `projectedNextReserveRateUqtn`, `reserveEpoch`, `nextReserveEpochHeight`, `reserveVoteCount`, `overhangPressureGas`, window capacity metrics, `totalGasSupply`, `liquidGasSupply`, `lockedStorageGasSupply`, fixed `costs`), `emission` (smooth exponential base reward, `burnRecycledPerBlockUqtn`, 30d EMA burns, `poolSharesBps`, `treasuryMaxBps`, `insuranceCapBps`), 5 reward `pools` (incl. `insurancePoolCapUqtn`, `validatorPoolUqtn`, `validatorRewardsPendingUqtn` / `validatorRewardsCarryUqtn`, `signerRewardsPendingUqtn` / `signerRewardsCarryUqtn`), `clock` (`mode`, `genesisUnixMs`, `slotMs = 2000`, `currentSlot`, `lastBlockTimestampMs`), `beacon` (`fastBeaconHex`, `latestStrongBeaconHex`, `latestStrongBeaconRound`, `beaconWindowBlocks`, `bufferedSeedsCount`), `consensusPkDigestHex` (pin it for light clients), config |
+| `GET` | `/chain/status` | Public | `application/json` | `chainId`, `height`, `smtCtRootHex`, `totalSupplyUqtn`, `cumulativeBurnedUqtn`, `cumulativeSlashedUqtn`, `totalActiveStakeUqtn`, `gas` (`mintRateUqtn`, `nextBlockMintRateUqtn`, `projectedNextWindowRateUqtn`, `reserveRateUqtn`, `currentVoteMedianUqtn`, `projectedNextReserveRateUqtn`, `reserveEpoch`, `nextReserveEpochHeight`, `reserveVoteCount`, `overhangPressureGas`, window capacity metrics, `totalGasSupply`, `liquidGasSupply`, `lockedStorageGasSupply`, `lockedGovernanceGasSupply`, fixed `costs`), `emission` (smooth exponential base reward, `burnRecycledPerBlockUqtn`, 30d EMA burns, `poolSharesBps`, `treasuryMaxBps`, `insuranceCapBps`), 5 reward `pools` (incl. `insurancePoolCapUqtn`, `validatorPoolUqtn`, `validatorRewardsPendingUqtn` / `validatorRewardsCarryUqtn`, `signerRewardsPendingUqtn` / `signerRewardsCarryUqtn`), `clock` (`mode`, `genesisUnixMs`, `slotMs = 2000`, `currentSlot`, `lastBlockTimestampMs`), `beacon` (`fastBeaconHex`, `latestStrongBeaconHex`, `latestStrongBeaconRound`, `beaconWindowBlocks`, `bufferedSeedsCount`), `consensusPkDigestHex` (pin it for light clients), config |
 | `GET` | `/chain/reserve-votes` | Public | `application/json` | Mobile operator app endpoint: active `reserveRateUqtn`, `reserveEpoch`, `nextReserveEpochHeight`, `currentVoteMedianUqtn`, `projectedNextReserveRateUqtn`, `minMintRateUqtn`, `maxMintRateUqtn`, `voteCount`, and `votes: [{ validator, voteUqtn, effectiveStakeUqtn }]` |
-| `GET` | `/chain/account/{22-b64url}` | Public | `application/json` | Account balances (`accountId`, `isSystemReserved`, `systemId`), `liquidUqtn`, `lockedBondUqtn`, `delegatedUqtn`, `unbondingUqtn`, `mintedGas`, `receivedGas`, spendable `totalGas`, `lockedStorageGas`, `txNonce`, `pqLock`, `isL2Signer`, `guardianAccount`, `reserveRateVoteUqtn`, `pendingStakingRewards` (`validatorUqtn`, `signerUqtn`), credentials (with `coseKeyCborHex`), delegations (`validator`, `amountUqtn`) |
+| `GET` | `/chain/account/{22-b64url}` | Public | `application/json` | Account balances (`accountId`, `isSystemReserved`, `systemId`), `liquidUqtn`, `lockedBondUqtn`, `delegatedUqtn`, `unbondingUqtn`, `mintedGas`, `receivedGas`, spendable `totalGas`, `lockedStorageGas`, `lockedGovernanceGas`, `txNonce`, `pqLock`, `isL2Signer`, `guardianAccount`, `reserveRateVoteUqtn`, `pendingStakingRewards` (`validatorUqtn`, `signerUqtn`), credentials (with `coseKeyCborHex`), delegations (`validator`, `amountUqtn`) |
 | `GET` | `/chain/account/{22-b64url}/proof` | Public | `application/json` | Light-client bundle (`proofFormat: "standalone-v8"`): account CBOR, its `V8StateProof` (`QTN-STATE-V8|ACCT|`) inclusion proof, the latest block's header fields (`stateRootHex`, `blockMmbRootHex`, `ctMmbRootHex`), the `BlockFinality` signature and consensus key (`409` while the account changed after the latest block). Verify with `qtn-cli verify account-proof` |
 | `GET` | `/chain/app/collection/{ns_owner}/{collection}/proof` | Public | JSON or CBOR | One finalized APPC inclusion or exclusion. See [QVSP](#qvsp). |
 | `GET` | `/chain/app/record/{ns_owner}/{collection}/{key_hex}/proof` | Public | JSON or CBOR | One anchor and ordered APPC, formal APPR and staged APPR proofs, including exclusions. |
@@ -295,6 +295,46 @@ qvsp-action = { "CreateAppCollection": { 1 => qvsp-mode, 2 => "RecordCreatorPaye
             / { "RevokeAppRecord": { 7 => bstr, 13 => uint, 14 => 0..255 } }
             / { "DeleteOrSweepAppRecord": { 7 => bstr, 13 => uint } }
             / { "UpdateAppPolicy": { 15 => qvsp-policy } }
+            / { "GovernanceV1": { 17 => gov-command } }
+gov-command = { "CreateMemberCollection": { 150 => 0..7, 151 => uint } }
+            / { "InstallAppModule": { 151 => uint, 152 => gov-config } }
+            / { "SetGovernanceMember": { 153 => account, 154 => uint / null, 155 => uint } }
+            / { "SubmitGovernanceProposal": { 156 => uint, 157 => gov-action, 158 => 1..9995 } }
+            / { "CastGovernanceVote": { 159 => gov-ref, 160 => gov-role, 161 => gov-choice } }
+            / { "ExecuteGovernanceProposal": { 159 => gov-ref } }
+            / { "VetoOrCancelGovernanceProposal": { 159 => gov-ref } }
+            / { "PruneGovernanceProposal": { 156 => uint, 162 => [*16 bstr .size 42] } }
+            / "UninstallAppModule"
+gov-config = {
+    2 => gov-source, 3 => 0..15, 4 => [*16 qvsp-ref], 5 => uint,
+    6 => qvsp-guard, ? 7 => qvsp-guard,
+    8 => 1..10000, 9 => 1..10000, 10 => 1..10000,
+    11 => 1..2592000000, 13 => uint, 14 => 1..9995, 15 => false
+}
+gov-source = "NativeL1MatureStake"
+           / { "AppMemberCollection": { 1 => qvsp-ref, 2 => 0..7 } }
+           / { "FixedAccountWeights": { 3 => { 1*64 account => uint } } }
+gov-ref = { 1 => uint, 2 => bstr .size 32 }
+gov-role = "Member" / "Validator" / { "Delegator": { 1 => account } }
+gov-choice = "Yes" / "No" / "Abstain" / "NoWithVeto"
+gov-action = { "Signaling": { 1 => bstr .size 32 } }
+           / { "AppPutRecord": { 4 => qvsp-ref, 5 => qvsp-input } }
+           / { "AppStageRecord": { 4 => qvsp-ref, 5 => qvsp-input } }
+           / { "AppRevokeOrDeleteRecord": { 4 => qvsp-ref, 6 => bstr, 7 => uint, 10 => bool, 11 => 0..255 } }
+           / { "AppUpdateGuard": { 4 => qvsp-ref, 12 => qvsp-policy } }
+           / { "AccountTreasurySpend": { 1 => bstr .size 32, 16 => account, 17 => uint } }
+           / { "UpdateGovernanceModuleConfig": { 21 => gov-config } }
+gov-binding = { 1 => tstr, 2 => uint, 3 => "Config" / "Proposals" / "Ballots" / "Members" }
+gov-state = { 1 => gov-config, 2 => uint, 3 => [*16 qvsp-ref], 4 => uint,
+              5 => uint, 6 => uint, 7 => uint, 8 => uint, 9 => bool }
+gov-tally = { 1 => uint, 2 => uint, 3 => uint, 4 => uint, 9 => uint, 10 => uint }
+gov-proposal = {
+    1 => uint, 2 => uint, 3 => uint, 4 => account, 5 => gov-action,
+    6 => uint, 7 => uint, 8 => uint, 9 => uint, 10 => uint, 11 => uint,
+    12 => uint, 13 => 1 / 3 / 4 / 5 / 6, 14 => gov-tally, 15 => uint, 16 => bool, 17 => bool
+}
+gov-ballot = { "Vote": { 1 => account, 2 => gov-role, 3 => gov-choice, 4 => uint } }
+           / { "Proxy": { 5 => account, 6 => { 1 => gov-choice / null, 2 => uint, 3 => uint, 4 => uint } } }
 qvsp-mode = "ImmutableOnce" / "MonotonicSeq" / "RevocableClaim" / { "TimelockStaged": { 1 => uint } }
 qvsp-draft = {
   1 => tstr, 2 => qvsp-mode, 3 => "RecordCreatorPayer" / "CollectionVault",
@@ -449,7 +489,7 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; key 23 = mtc_last_landmark_unix, key 24 = pending_settled_mtc_orders), raw bstr (ByteBuf / ByteArray<N>)
 ; for all binary/hash/sig fields, leaf-only X.509 DER for issued certificates (key 16; single-cert PEM preserved for MTCs),
 ; Module-MP12 / KoalaBear schemas (schema_version resets to 1 at public testnet genesis), omitted zero/empty defaults,
-; AccountStateRepr keys 1..=14 and 24..=31 (is_l2_signer = 14, randao_nonce = 24, randao_commit = 25, unbond_unlock_unix_ms = 26, locked_storage_gas = 27, guardian_policy_ref = 28, pending_recovery = 29, recovery_frozen_until_unix_ms = 30, stake_sheet = 31), AcmeAuthzRepr key 12 = caa_checked_unix,
+; AccountStateRepr keys 1..=14 and 24..=32 (is_l2_signer = 14, randao_nonce = 24, randao_commit = 25, unbond_unlock_unix_ms = 26, locked_storage_gas = 27, guardian_policy_ref = 28, pending_recovery = 29, recovery_frozen_until_unix_ms = 30, stake_sheet = 31, locked_governance_gas = 32), AcmeAuthzRepr key 12 = caa_checked_unix,
 ; GasRateStateRepr keys 1..=8 (reserve_epoch = 6, reserve_rate_uqtn = 7, window_open_height = 8),
 ; ServiceStakedPosSeal keys 1..=7 (randao_reveal = 6, next_randao_commit = 7),
 ; QtnSimplexBlock keys 1..=23 (randao_reveal = 14, next_randao_commit = 15, latest_strong_beacon = 16, latest_strong_beacon_round = 17, settled_strong_beacon = 18, chain_id = 19, header = 20, canonical_sys_ops = 21, canonical_txs = 22, detached_witnesses = 23),
@@ -555,9 +595,36 @@ The [audit](../crates/qtn-core/src/stake/migration.rs) takes SHA3-256 over `QTN-
 
 Standalone account JSON exposes `stakeSheet`, `unbondUnlockUnixMs` and the combined whole-unit `pendingStakingRewards`. Validator account JSON uses `stake_sheet`. Before H the sheet is absent or null. Verify indexed entitlement with matching `ACCT`, `GLOBAL` and legacy `REWARD` inclusion or exclusion at one finalized height. The legacy reward row alone covers only unpaid pre-cutover rewards. `UNBOND_SLOTS_FULL` leaves all sources unchanged.
 
+### G1 transparent governance
+
+[GovernanceV1](qvsp.md#g1-transparent-team-governance) uses the existing `Qvsp` transaction, signed request, projection and detached witness. Its action uses key 17. The command field keys 150–162 live inside that action. For a `Signaling` action whose memo digest is 32 bytes of `04`, the canonical byte prefix is `a1695369676e616c696e67a1015820` and the full action digest is `bd1a9ad83c239606172c8c98d8d3760a7945072b4a7bd47ff47aa4d99296d36d`. The target is `self:<team>/<slug>-config` with the exact config instance and policy. Both are zero for installation. `CreateMemberCollection` instead targets a new permanent roster. The same namespace, derived slugs and consecutive IDs pin the internal roles. A business action also signs its own exact target and input sequence.
+
+| Command | Gas | Additional input and accounting |
+| --- | ---: | --- |
+| `CreateMemberCollection` | 5 | Slot and free vault Gas. No initial records. |
+| `InstallAppModule` | 10 | Initial ballot vault Gas and rules. Lock all three descriptors and the active config. |
+| `SetGovernanceMember` | 1 | Member, positive weight or null for exit, and previous sequence (0 for a new member). |
+| `SubmitGovernanceProposal` | 10 | Next proposal ID, full action and separate deposit. Charge the reserved proposal record. |
+| `CastGovernanceVote` | 1 | Proposal reference, role and choice. Ballots and proxy slots use the ballot vault. |
+| `ExecuteGovernanceProposal` | 5 | Finalize, enter the timelock, dispatch or close after expiry. A veto threshold forfeiture is additional consumption from escrow. |
+| `VetoOrCancelGovernanceProposal` | 0 | Team veto guard before unlock. Urgent scheduling applies. |
+| `PruneGovernanceProposal` | 0 | Terminal proposal and up to 16 distinct keys from its own ballot table after the voting deadline. |
+| `UninstallAppModule` | 0 | Owner only. Both pruning and uninstall count as background maintenance. |
+
+`gov-config` keys 2–7 are electorate, active permission bits, allowed exact references, spending limit in µQTN, proposer guard and optional veto guard. Keys 8–11 are quorum, approval and veto thresholds in basis points and voting duration in milliseconds. Keys 13–15 are delay in milliseconds, minimum proposal deposit and the disabled sealed-ballot flag. Native voting is limited to 604,800,000 ms. Other sources require at least 3,600,000 ms. Key 12 is reserved. An installation copies the initial mask, targets, spending limit and minimum delay into immutable `gov-state` keys 2–5. Key 1 holds the current configuration. Keys 6–9 hold next ID, open count, roster freeze deadline and exclusive configuration-change flag.
+
+APPC keys 15–17 hold `gov-binding`, member slot and total active weight. APPR key 13 marks a module-managed config, proposal or ballot. Its body is a byte string containing canonical `gov-state`, `gov-proposal` or `gov-ballot`. Schema IDs are the ASCII labels `QTN-GOV-CONFIG-V1`, `QTN-GOV-PROPOSAL-V1`, `QTN-GOV-BALLOT-V1` and `QTN-GOV-MEMBER-V1`, each right-padded with `.` to 32 bytes. A roster row uses a 16-byte member key, empty body, zero expiry and a positive unsigned weight in its selected attribute slot. Earlier slots are unsigned zeroes.
+
+- Proposal keys 1–5 identify the proposal, config generation, config policy, proposer and action. Keys 6–11 commit creation height, accepted ordinal, start, deadline, unlock and exclusive expiry. Keys 12–17 commit deposit, status, tally, remaining ballot rows, forfeiture flag and native-source flag. Tally keys 1–4 hold yes, no, abstain and veto. Keys 9–10 hold denominator and snapshot UTC day.
+- Proposal attributes are `Uint64(status)`, `Bytes32(SHA3-256(canonical_cbor(action)))`, `Account(recipient or proposer)`, `ShortAscii("")` and `Uint64(unlock_ms)`. Status codes 1, 3, 4, 5 and 6 mean voting, passed timelock, executed, rejected and cancelled. `gov-ref` binds the u64 ID and the same digest.
+- Ballot keys concatenate `proposal_be64 ‖ 01 ‖ role_u8 ‖ voter16 ‖ validator16`. Roles 1–4 identify member, validator, delegator and proxy. Repeat the voter ID in the validator field except on a delegation, where the historical target is required. A validator vote records the full original self plus inbound weight. The proxy row records the optional choice, overridden edges’ sum, raw remainder and counted amount after capping.
+- Get `/chain/app/record/self:<team>/dao-config/616374697665/proof` and `/chain/app/record/self:<team>/dao-proposals/0000000000000001/proof` for proposal 1. Use the equivalent `/rpc/app/` prefix on validator RPC. Verify both with independent pins at the same height, timestamp and state root. Check generation, role and digest before signing.
+
+Account key 32 stores outstanding proposal escrow and is omitted at zero. Nonzero escrow enters the account digest as `QTN-GOV-LOCK-V1|` followed by a big-endian u64 before the stake-sheet extension. Ordinary closes return escrow to the proposer’s `received_gas`. A forfeiture reduces supply, increases the current Gas window and block consumption, and never debits the caller a second time. New locks and releases alone leave total Gas unchanged.
+
 ### QVSP
 
-[QVSP](qvsp.md) writes use the existing signed `POST /chain/tx` and require an activated genesis schedule. In standalone responses, `gas.liquidGasSupply + gas.lockedStorageGasSupply = gas.totalGasSupply`. Account `totalGas` excludes `lockedStorageGas`. The optional `GLOBAL` field 40 and ledger snapshot field 50 encode `{1: activation_height, 2: next_collection_instance_id, 3: locked_storage_gas_supply, ? 4: q1_activation_height, ? 5: {1: q2_activation_height, 2: allow_k0}, ? 6: {1: q3_activation_height, 2: sponsor, 3: five_sorted_revokers, 4: registry_digest}, ? 7: q4-schedule}`. Snapshot field 51 holds tagged canonical rows as byte strings.
+[QVSP](qvsp.md) writes use the existing signed `POST /chain/tx` and require an activated genesis schedule. In standalone responses, `gas.liquidGasSupply + gas.lockedStorageGasSupply + gas.lockedGovernanceGasSupply = gas.totalGasSupply`. Account `totalGas` excludes `lockedStorageGas` and `lockedGovernanceGas`. The optional `GLOBAL` field 40 and ledger snapshot field 50 encode `{1: activation_height, 2: next_collection_instance_id, 3: locked_storage_gas_supply, ? 4: q1_activation_height, ? 5: {1: q2_activation_height, 2: allow_k0}, ? 6: {1: q3_activation_height, 2: sponsor, 3: five_sorted_revokers, 4: registry_digest}, ? 7: q4-schedule, ? 8: g1_activation_height, ? 9: locked_governance_gas_supply}`. Snapshot field 51 holds tagged canonical rows as byte strings.
 
 The reference fields are owner, slug, instance and policy sequence. Use zero for both numbers when creating a collection. Creation fixes mutation mode, payer mode and initial vault Gas. A positive management amount with `withdraw = true` debits the available vault. Veto and activation specify a key and candidate ID `(height << 16) | accepted_ordinal`, with a zero-based ordinal. Formal dependencies retain their declared order. Omit empty arrays inside the projection. Sort co-signers by account bytes and raw signers by SHA-256 public key digest, each strictly increasing.
 

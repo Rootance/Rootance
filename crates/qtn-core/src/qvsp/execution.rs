@@ -1,5 +1,8 @@
 //! Plan the entire signed operation before changing the transaction savepoint.
 use super::*;
+mod governance;
+use governance::Effects;
+pub(crate) use governance::GovernanceContext;
 
 type Rows<'a> = OverlayMap<'a, Hash256, AppValue>;
 type Writes = BTreeMap<Hash256, Option<AppValue>>;
@@ -12,6 +15,7 @@ pub(crate) struct Position {
 }
 pub(crate) struct Plan {
     pub gas: u64,
+    effects: Effects,
     next: QvspEconomics,
     sender: AccountId,
     transfer: bool,
@@ -48,6 +52,7 @@ impl Plan {
         mut next: QvspEconomics,
         rows: &Rows<'_>,
         writes: Writes,
+        effects: Effects,
     ) -> Result<Self, String> {
         // Reconcile only the objects touched by this operation. Sponsor replacement
         // changes the descriptor's liability without walking the record set.
@@ -66,7 +71,12 @@ impl Plan {
                 }
             }
         }
-        let mut debit = gas;
+        let mut debit = add(gas, effects.lock)?;
+        next.locked_governance_gas_supply = adjust(
+            next.locked_governance_gas_supply,
+            effects.release_amount(),
+            effects.lock,
+        )?;
         let mut old = 0;
         let mut new = 0;
         for (&id, &(a, b)) in &changes {
@@ -86,6 +96,7 @@ impl Plan {
         }
         next.locked_storage_gas_supply = adjust(next.locked_storage_gas_supply, old, new)?;
         Ok(Self {
+            effects,
             gas,
             next,
             sender,
@@ -94,6 +105,9 @@ impl Plan {
             writes,
         })
     }
+    pub(crate) fn burned(&self) -> u64 {
+        self.effects.burned()
+    }
     pub(crate) fn settle(
         self,
         accounts: &mut OverlayMap<'_, AccountId, AccountState>,
@@ -101,6 +115,7 @@ impl Plan {
         rows: &mut Rows<'_>,
         economics: &mut Option<QvspEconomics>,
     ) -> Result<(), String> {
+        self.effects.settle(self.sender, accounts, dirty)?;
         for (id, (old, new)) in self.changes {
             if new == old {
                 continue;
@@ -170,6 +185,7 @@ impl QvspRequest {
         pos: Position,
         co_is_pq: &dyn Fn(&AccountCoSignerClaim) -> bool,
         identity: &dyn Fn(&str, AccountId) -> bool,
+        context: Option<GovernanceContext<'_, '_>>,
     ) -> Result<Plan, String> {
         use QvspAction::*;
         let mut next = economics
@@ -237,7 +253,21 @@ impl QvspRequest {
         };
         let mut writes = Writes::new();
         let key = self.target.key()?;
+        let mut effects = Effects::default();
         let gas = match &self.action {
+            GovernanceV1 { command } => {
+                if !next.g1_active(pos.height) {
+                    return Err("QVSP G1 inactive".into());
+                }
+                exec.govern(
+                    command,
+                    context.ok_or("missing governance context")?,
+                    &mut next,
+                    &mut writes,
+                    &mut effects,
+                )?;
+                command.gas()
+            }
             ApplyAppBlueprint { blueprint } => exec.install(blueprint, &mut next, &mut writes)?,
             CreateAppCollection {
                 mutation_mode,
@@ -282,6 +312,12 @@ impl QvspRequest {
             }
             action => {
                 let mut s = collection(rows, &self.target)?.clone();
+                if (s.module.is_some() || s.bound_weight_slot.is_some())
+                    && !matches!(action, ManageCollectionBond { .. })
+                    && !(s.module.is_none() && matches!(action, DeleteAppCollection))
+                {
+                    return Err("GovernanceV1 controls this collection".into());
+                }
                 if s.fixed_template_id.is_some() {
                     if !next.q3_active(pos.height) || matches!(action, UpdateAppPolicy { .. }) {
                         return Err("immutable organization template".into());
@@ -315,7 +351,7 @@ impl QvspRequest {
                             return Err("unauthorized or nonempty QVSP collection".into());
                         }
                         writes.insert(key, None);
-                        return Plan::new(self, sender, 0, next, rows, writes);
+                        return Plan::new(self, sender, 0, next, rows, writes, effects);
                     }
                     ManageCollectionBond { amount, withdraw } => {
                         if s.bond_mode != BondAccountingMode::CollectionVault
@@ -325,6 +361,7 @@ impl QvspRequest {
                             return Err("invalid QVSP vault operation".into());
                         }
                         s.vault_bond_gas = if *withdraw {
+                            exec.check_vault_release(&s)?;
                             adjust(s.vault_bond_gas, *amount, 0)?
                         } else {
                             add(s.vault_bond_gas, *amount)?
@@ -369,7 +406,7 @@ impl QvspRequest {
                         s.vetkd_read_guard = policy.vetkd_read_guard.clone();
                         1
                     }
-                    _ => exec.record(action, &mut s, &mut writes)?,
+                    _ => exec.record(action, &mut s, &mut writes, false)?,
                 };
                 let v = AppValue::Collection(AppCollectionValueWire { spec: s }).priced()?;
                 writes.insert(key, Some(v));
@@ -381,7 +418,7 @@ impl QvspRequest {
                 c.spec.check_rp_guards(next.q4_at(pos.height))?;
             }
         }
-        Plan::new(self, sender, gas, next, rows, writes)
+        Plan::new(self, sender, gas, next, rows, writes, effects)
     }
 }
 
@@ -427,6 +464,9 @@ impl Execution<'_, '_> {
                 _ => None,
             };
             let spec = AppCollectionSpec {
+                module: None,
+                bound_weight_slot: None,
+                total_active_weight: 0,
                 fixed_template_id,
                 version: 1,
                 ns_owner: owner.clone(),
@@ -463,7 +503,7 @@ impl Execution<'_, '_> {
                     value: r.value.clone(),
                 }
             };
-            fee = add(fee, self.record(&action, s, writes)?)?;
+            fee = add(fee, self.record(&action, s, writes, false)?)?;
         }
         for (k, spec) in specs {
             writes.insert(
@@ -490,6 +530,17 @@ impl Execution<'_, '_> {
         let Some(g) = guard else {
             return Ok(role == GuardRole::Veto && self.sender == s.ns_owner.account()?);
         };
+        self.evaluate_guard(g, &s.ns_owner, role, current, proposed)
+    }
+
+    fn evaluate_guard(
+        &self,
+        g: &VerifyGuard,
+        owner: &NamespaceOwner,
+        role: GuardRole,
+        current: Option<&AppStateRecord>,
+        proposed: Option<&RecordInput>,
+    ) -> Result<bool, String> {
         // Declarations without a matching predicate retain Q0's mandatory-active meaning.
         for (idx, d) in self.deps.iter().enumerate() {
             if !g.nodes.iter().any(
@@ -508,7 +559,7 @@ impl Execution<'_, '_> {
                 sender_alg: self.alg,
                 co_is_pq: self.co_is_pq,
                 projection: &self.request.projection,
-                owner: &s.ns_owner,
+                owner,
                 timestamp_ms: self.pos.timestamp_ms,
                 current,
                 proposed,
@@ -523,6 +574,7 @@ impl Execution<'_, '_> {
         action: &QvspAction,
         s: &mut AppCollectionSpec,
         writes: &mut Writes,
+        governed: bool,
     ) -> Result<u64, String> {
         use QvspAction::*;
         let key = match action {
@@ -580,7 +632,7 @@ impl Execution<'_, '_> {
                 if stage && (pos.height > u64::MAX >> 16 || pos.ordinal > u16::MAX as u32) {
                     return Err("candidate ID overflow".into());
                 }
-                if !self.authorized(s, GuardRole::Write, current, Some(v))? {
+                if !governed && !self.authorized(s, GuardRole::Write, current, Some(v))? {
                     return Err("QVSP write denied".into());
                 }
                 let row = AppStagedValueWire {
@@ -630,7 +682,8 @@ impl Execution<'_, '_> {
                 if s.mutation_mode != MutationMode::RevocableClaim
                     || seq != *expected_seq_no
                     || !r.record.active_at(now)
-                    || !self.authorized(s, GuardRole::RevokeOrDelete, current, None)?
+                    || (!governed
+                        && !self.authorized(s, GuardRole::RevokeOrDelete, current, None)?)
                 {
                     return Err("QVSP revocation denied".into());
                 }
@@ -660,12 +713,14 @@ impl Execution<'_, '_> {
                 let payer = r.bond_payer.unwrap_or(s.vault_sponsor);
                 let allowed = if let Some(t) = earliest {
                     now >= t
-                        && (self.sender == payer
+                        && (governed
+                            || self.sender == payer
                             || now - t >= 7 * DAY_MS
                             || self.authorized(s, GuardRole::RevokeOrDelete, current, None)?)
                 } else {
                     s.mutation_mode != MutationMode::RevocableClaim
-                        && self.authorized(s, GuardRole::RevokeOrDelete, current, None)?
+                        && (governed
+                            || self.authorized(s, GuardRole::RevokeOrDelete, current, None)?)
                 };
                 if !allowed {
                     return Err("QVSP deletion denied".into());
@@ -803,6 +858,7 @@ pub fn quote_owner_inserts(
             },
             &|_| false,
             &|_, _| false,
+            None,
         )?;
         execution_gas = add(execution_gas, p.gas)?;
         economics = p.next;

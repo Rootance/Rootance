@@ -5262,6 +5262,7 @@ mod tests {
 
         let bad_acct = AccountStateRepr {
             stake_sheet: None,
+            locked_governance_gas: 0,
             locked_storage_gas: 0,
             account_id: None,
             credentials: BTreeMap::new(),

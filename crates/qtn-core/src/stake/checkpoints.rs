@@ -370,29 +370,44 @@ impl QuantumTrustChain {
             .iter()
             .find(|w| w.observation.id == id && self.last_block_timestamp_ms < w.end_ms)
             .ok_or("inactive stake observation")?;
+        h.snapshot_balance(
+            w,
+            obj,
+            |id| self.accounts.get(id),
+            |key| self.stake_rows.get(key),
+        )
+    }
+}
+impl G0Header {
+    /// Share the exact first-write fallback between staged votes, finalized
+    /// reads and reconciliation. Callers select an unexpired window.
+    pub(crate) fn snapshot_balance<'a>(
+        &self,
+        w: &StakeWindow,
+        obj: StakeObject,
+        account: impl Fn(&AccountId) -> Option<&'a AccountState>,
+        row: impl Fn(&StakeKey) -> Option<&'a StakeRow>,
+    ) -> Result<FrozenStake, String> {
         if let Some(StakeRow::Checkpoint { balance, .. }) =
-            self.stake_rows.get(&StakeKey::Checkpoint(id, obj))
+            row(&StakeKey::Checkpoint(w.observation.id, obj))
         {
             return Ok(*balance);
         }
-        let s = |account: &AccountId| {
-            self.accounts
-                .get(account)
-                .and_then(|a| a.stake_sheet.as_deref())
-        };
+        let sheet = |id: &AccountId| account(id).and_then(|a| a.stake_sheet.as_deref());
         let weight = match obj {
-            StakeObject::Global => h.global.clone(),
+            StakeObject::Global => self.global.clone(),
             StakeObject::SelfBond { account } => {
-                s(&account).map(QtnStakeSheet::own).unwrap_or_default()
+                sheet(&account).map(QtnStakeSheet::own).unwrap_or_default()
             }
-            StakeObject::Inbound { account } => {
-                s(&account).map(QtnStakeSheet::incoming).unwrap_or_default()
-            }
-            StakeObject::Edge { owner, validator } => self
-                .delegated_position(owner, validator)
-                .map(|e| e.weight(w.snapshot_gov_day))
-                .transpose()?
+            StakeObject::Inbound { account } => sheet(&account)
+                .map(QtnStakeSheet::incoming)
                 .unwrap_or_default(),
+            StakeObject::Edge { owner, validator } => {
+                match row(&StakeKey::Delegation(owner, validator)) {
+                    Some(StakeRow::Delegation { stake, .. }) => stake.weight(w.snapshot_gov_day)?,
+                    _ => StakeWeight::default(),
+                }
+            }
         };
         Ok(FrozenStake {
             principal: weight.principal,

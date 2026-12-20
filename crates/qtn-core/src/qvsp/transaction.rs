@@ -79,6 +79,10 @@ pub struct RecordInput {
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum QvspAction {
+    GovernanceV1 {
+        #[cbor(key = 17)]
+        command: Box<GovernanceCommand>,
+    },
     CreateAppCollection {
         #[cbor(key = 1)]
         mutation_mode: MutationMode,
@@ -186,6 +190,7 @@ impl QvspRequest {
             self.action,
             CreateAppCollection { .. } | ApplyAppBlueprint { .. }
         );
+        let create = create || matches!(&self.action,GovernanceV1{command} if command.creates());
         let owner = if self.target.ns_owner.is_portal() {
             self.check_portal_action()?;
             sender
@@ -224,6 +229,7 @@ impl QvspRequest {
             reads.insert(acct_state_key(&c.account));
         }
         match &self.action {
+            GovernanceV1 { command } => command.access(&self.target, sender, &mut writes)?,
             ApplyAppBlueprint { blueprint } => {
                 blueprint.check_access(&self.target, &mut reads, &mut writes)?;
             }
@@ -553,7 +559,8 @@ impl QvspAction {
     pub fn requires_q1(&self) -> bool {
         matches!(
             self,
-            Self::ApplyAppBlueprint { .. }
+            Self::GovernanceV1 { .. }
+                | Self::ApplyAppBlueprint { .. }
                 | Self::UpdateAppPolicy { .. }
                 | Self::ReplaceSponsor { .. }
                 | Self::RevokeAppRecord { .. }
@@ -575,6 +582,13 @@ impl SystemPrimitivePayload {
         let Self::Qvsp { request } = self else {
             return false;
         };
+        if let QvspAction::GovernanceV1 { command } = &request.action {
+            return matches!(
+                **command,
+                GovernanceCommand::PruneGovernanceProposal { .. }
+                    | GovernanceCommand::UninstallAppModule
+            );
+        }
         matches!(
             request.action,
             QvspAction::DeleteAppCollection
@@ -585,6 +599,9 @@ impl SystemPrimitivePayload {
     pub fn is_emergency(&self) -> bool {
         match self {
             Self::RevokeCert { .. } | Self::VetoAccountRecovery { .. } => true,
+            Self::Qvsp { request } if matches!(&request.action,QvspAction::GovernanceV1{command} if matches!(**command,GovernanceCommand::VetoOrCancelGovernanceProposal{..})) => {
+                true
+            }
             Self::Qvsp { request } => matches!(
                 request.action,
                 QvspAction::RevokeAppRecord { .. } | QvspAction::VetoStagedAppRecord { .. }

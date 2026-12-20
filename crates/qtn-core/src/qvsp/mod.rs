@@ -33,6 +33,10 @@ pub use derivation::*;
 mod blueprint;
 pub use blueprint::*;
 mod execution;
+mod governance;
+pub(crate) use execution::GovernanceContext;
+pub(crate) use governance::reconcile_governance as governance_restore;
+pub use governance::*;
 mod guard;
 mod proof;
 pub use guard::*;
@@ -77,6 +81,12 @@ pub struct QvspEconomics {
     #[cbor(key = 7)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub q4: Option<Q4Schedule>,
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub g1_activation_height: Option<u64>,
+    #[cbor(key = 9)]
+    #[serde(default, skip_serializing_if = "zero")]
+    pub locked_governance_gas_supply: u64,
 }
 
 impl QvspEconomics {
@@ -89,13 +99,30 @@ impl QvspEconomics {
             q2: None,
             q3: None,
             q4: None,
+            g1_activation_height: None,
+            locked_governance_gas_supply: 0,
         }
     }
 
+    /// Only counters and escrow totals may change across an incremental delta.
+    pub(crate) fn schedule(mut self) -> Self {
+        self.next_collection_instance_id = 1;
+        self.locked_storage_gas_supply = 0;
+        self.locked_governance_gas_supply = 0;
+        self
+    }
     pub fn q1_active(self, height: u64) -> bool {
         self.q1_activation_height.is_some_and(|h| height >= h)
     }
 
+    pub fn g1_active(self, height: u64) -> bool {
+        self.q1_active(height) && self.g1_activation_height.is_some_and(|h| height >= h)
+    }
+    pub fn locked_gas_supply(self) -> Result<u64, String> {
+        self.locked_storage_gas_supply
+            .checked_add(self.locked_governance_gas_supply)
+            .ok_or_else(|| "QVSP locked supply overflow".into())
+    }
     pub fn q2_active(self, height: u64) -> bool {
         self.q2.is_some_and(|a| height >= a.activation_height) && self.q1_active(height)
     }
@@ -120,7 +147,11 @@ impl QvspEconomics {
             .is_some_and(|a| !self.q1_active(a.activation_height))
             || self.activation_height == 0
             || self.next_collection_instance_id == 0
-            || self.locked_storage_gas_supply > total
+            || self.locked_gas_supply()? > total
+            || self
+                .g1_activation_height
+                .is_some_and(|h| !self.q1_active(h))
+            || (!self.g1_active(height) && self.locked_governance_gas_supply != 0)
             || self
                 .q1_activation_height
                 .is_some_and(|h| h < self.activation_height)
@@ -169,6 +200,19 @@ impl crate::chain_kernel::ChainLedgerSnapshot {
         Ok(())
     }
 
+    /// Explicit activation at genesis. Native voting separately requires a G0 cutover.
+    pub fn schedule_qvsp_g1(&mut self, height: u64) -> Result<(), String> {
+        if !self.unsealed_head() || height <= self.height {
+            return Err("G1 requires unsealed genesis".into());
+        }
+        let q = self.qvsp.as_mut().ok_or("schedule Q1 before G1")?;
+        if !q.q1_active(height) || q.g1_activation_height.is_some() {
+            return Err("invalid G1 schedule".into());
+        }
+        q.g1_activation_height = Some(height);
+        Ok(())
+    }
+
     /// Enable the Q1 policy and lifecycle rules at or after Q0, once at genesis.
     pub fn schedule_qvsp_q1(&mut self, height: u64) -> Result<(), String> {
         if !self.is_unsealed_genesis() || height <= self.height {
@@ -198,6 +242,7 @@ impl crate::chain_kernel::ChainLedgerSnapshot {
 pub(crate) fn liquid_gas_supply(total: u64, qvsp: Option<QvspEconomics>) -> u64 {
     total
         .checked_sub(qvsp.map_or(0, |q| q.locked_storage_gas_supply))
+        .and_then(|n| n.checked_sub(qvsp.map_or(0, |q| q.locked_governance_gas_supply)))
         .expect("validated QVSP supply")
 }
 

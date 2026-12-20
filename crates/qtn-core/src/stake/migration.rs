@@ -653,7 +653,10 @@ impl ChainLedgerSnapshot {
             }
         }
         for w in &h.windows {
-            if !plan.mapping.observations.contains(&w.observation)
+            if (!plan.mapping.observations.contains(&w.observation)
+                && !self
+                    .qvsp
+                    .is_some_and(|q| q.g1_active(w.observation.created_height)))
                 || counts.remove(&w.observation.id).unwrap_or(0) != w.rows
             {
                 return Err("invalid checkpoint index".into());

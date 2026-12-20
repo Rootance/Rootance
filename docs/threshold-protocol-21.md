@@ -18,6 +18,8 @@ For [PQ-II](qvsp.md#pq-ii-device-login-and-recovery) first sync, the sender and 
 
 Under [G0](qvsp.md#g0-stake-accounting), signer eligibility and the temporary vetKD handover reserve use only L2 self-bond and its own cooling tranche. L1 balances and delegations cannot fill a shortfall. The committee threshold and signing flow are unchanged.
 
+[G1](qvsp.md#g1-transparent-team-governance) team votes cannot authorize threshold-key delivery. The shared guarded-derivation verifier rejects module and roster references. Committee registration, threshold signing and signer key rotation retain their existing authorization paths.
+
 [Organization orders](qvsp.md#organization-claims-and-issuance) pin the claim at `AuthorizedOrderSpec` key 23. Holders pin the signed genesis registry and require same-root proofs of the current grant, template descriptor and claim. They independently check usage, CAA, fees, registration and the TBS clamped to the claim expiry. After delivery use certificate revocation and CRLs.
 
 ## Share handling

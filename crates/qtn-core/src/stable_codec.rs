@@ -292,6 +292,9 @@ pub struct AccountStateRepr {
     #[cbor(key = 31)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stake_sheet: Option<Box<crate::stake::QtnStakeSheet>>,
+    #[cbor(key = 32)]
+    #[serde(default, skip_serializing_if = "crate::qvsp::zero")]
+    pub locked_governance_gas: u64,
 }
 
 impl AccountStateRepr {
@@ -322,6 +325,7 @@ impl AccountStateRepr {
             randao_commit: acct.randao_commit,
             unbond_unlock_unix_ms: acct.unbond_unlock_unix_ms,
             stake_sheet: acct.stake_sheet.clone(),
+            locked_governance_gas: acct.locked_governance_gas,
             locked_storage_gas: acct.locked_storage_gas,
         }
     }
@@ -354,6 +358,7 @@ impl AccountStateRepr {
             randao_commit: self.randao_commit,
             unbond_unlock_unix_ms: self.unbond_unlock_unix_ms,
             stake_sheet: self.stake_sheet,
+            locked_governance_gas: self.locked_governance_gas,
             locked_storage_gas: self.locked_storage_gas,
         };
         account.check_projection()?;

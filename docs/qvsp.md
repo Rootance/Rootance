@@ -74,8 +74,8 @@ The state registry now has 21 namespaces and 24 tags. `VK` still uses `0x12`, `0
 
 | Payload | Canonical map keys |
 |---|---|
-| `AppCollectionSpec` | 1 version, 2 owner, 3 slug, 4 mutation mode, 5 bond mode, 6 available vault, 7 sponsor, 8 max bytes, 9 write guard, 10 revoke/delete guard, 11 veto guard, 12 optional derivation read guard, 13 descriptor bond, 14 occupied slots, 18 instance, 19 policy sequence, 20 allocated vault, 21 fixed organization template digest |
-| `AppStateRecord` | 1 schema, 2 sequence, 3 status (`Active` or `Revoked`), 4 timestamp, 5 height, 6 accepted ordinal, 7 expiry, 8 attributes, 9 body, 10 bond, 11 payer, 12 revocable flag (omit false) |
+| `AppCollectionSpec` | 1 version, 2 owner, 3 slug, 4 mutation mode, 5 bond mode, 6 available vault, 7 sponsor, 8 max bytes, 9 write guard, 10 revoke/delete guard, 11 veto guard, 12 optional derivation read guard, 13 descriptor bond, 14 occupied slots, 15 module binding, 16 member slot, 17 active weight, 18 instance, 19 policy sequence, 20 allocated vault, 21 fixed organization template digest |
+| `AppStateRecord` | 1 schema, 2 sequence, 3 status (`Active` or `Revoked`), 4 timestamp, 5 height, 6 accepted ordinal, 7 expiry, 8 attributes, 9 body, 10 bond, 11 payer, 12 revocable flag (omit false), 13 optional module role |
 | `StagedRecordCandidate` | 1 candidate ID, 2 base sequence, 3 schema, 4 expiry, 5 attributes, 6 body, 7 earliest execution time, 8 proposer, 9 bond, 10 payer, 11 base policy sequence |
 
 Omit zero vault balances, zero bonds and a zero formal ordinal. Omit the payer for vault-backed rows. Count each occupied slot, even after expiry. Timestamps use BFT milliseconds. An expiry of zero is permanent. A positive expiry includes its last millisecond. An expired row cannot satisfy a dependency.
@@ -259,13 +259,65 @@ Settle old weights before changing positions. Elapsed emissions use the opening 
 
 ### Historical balances
 
-The optional observation schedule is a test fixture. A window starts immediately before the specified accepted transaction (zero-based index). A filtered transaction consumes no ordinal. At UTC day `d = floor(timestamp_ms / 86,400,000)`, principal deposited on day `s` matures at `s + 8`. Each source retains 16 daily slots. Removing principal consumes the source dates newest first and applies those exact dates to its aggregates.
+The optional cutover observations are test fixtures. G1 opens native windows from accepted submissions. A window starts immediately before the specified accepted transaction (zero-based index). A filtered transaction consumes no ordinal. At UTC day `d = floor(timestamp_ms / 86,400,000)`, principal deposited on day `s` matures at `s + 8`. Each source retains 16 daily slots. Removing principal consumes the source dates newest first and applies those exact dates to its aggregates.
 
 Before the first change or day rotation, save principal and mature weight for the affected self, edge, inbound and global objects. A new edge has a frozen zero. Deletion leaves its checkpoint until expiry. `stake_at` falls back to the live object only when it has not changed. For example, a mature edge of 100 reduced by 30 still contributes 100 to the earlier window and 70 to the next one. The global mature denominator is fixed on opening.
 
 At most eight windows including cleanup backlog are retained, each lasting at most seven days. At 65,536 indexed rows, admission pauses. Existing windows keep recording withdrawals and slashes. Expired rows are inaccessible immediately and drained by window ID, up to 64 per block. The [QMDB test](../crates/qtn-node/src/storage_engine/tests/g0.rs) verifies both the updated edge and its checkpoint after restart. These bounded fixtures do not establish network-wide voting capacity.
 
 The [encoding and cleanup fixture](../crates/qtn-core/src/stake/tests.rs) uses 16 wide day and amount pairs. Its ring takes 243 bytes and an eight-lot edge with former liabilities takes 2,430 bytes. Eight windows over 11 objects yield 88 checkpoints totaling 4,688 tagged value bytes, excluding keys and database overhead. Two blocks remove 64 and 24 rows after expiry.
+
+## G1 transparent team governance
+
+A team can authorize votes over its own namespace. G1 is off by default. Call `snapshot.schedule_qvsp_g1(first)?` after scheduling Q1 and before sealing genesis. Fixed committees and permanent member tables work without G0. Native voting additionally requires the reviewed [G0 cutover](#g0-stake-accounting). There is no system instance, sealed ballot, liquid-token voting lock, credential handover or grant of decryption rights in this profile.
+
+### Installation and authority
+
+The namespace owner signs `InstallAppModule`. An installation named `dao` creates three [Q1 collections](#storage-and-reconciliation) in the same transaction. All derived names must fit 32 bytes, so the instance slug can use up to 22 bytes. The config APPC instance identifies the installation. Proposal and ballot descriptors use the next two consecutive IDs. Reinstallation allocates new IDs.
+
+| Table | Keys and funding |
+| --- | --- |
+| `dao-config` | `active` stores rules, original grant and counters. The owner funds the descriptor and the configuration row. Its policy sequence identifies the rules in force. |
+| `dao-proposals` | A big-endian u64 starting at 1. Each proposer pays for the reserved record and separately escrows a proposal deposit. |
+| `dao-ballots` | Immutable public votes plus one module-maintained proxy aggregate per participating validator and proposal. The installation’s `vault_bond_gas` funds this table. |
+
+Ordinary record writes and policy changes cannot alter these tables. Use `ManageCollectionBond` to replenish free vault Gas. The sponsor can withdraw free config and ballot funds once all open proposals have closed. Budget enough for concurrent ballots. A depleted vault must be replenished before it can accept further votes. The owner’s installation fixes the maximum permission mask, allowed target instances (up to 16), per-proposal spending ceiling and minimum delay. An update requires a vote, exclusive access while outstanding and a new policy sequence when executed. Fixed weights can change between votes. Switching source types or replacing a bound roster requires a new installation.
+
+| Permission | Authorized effect |
+| ---: | --- |
+| 1 | Record a signal with a memo digest. The scope string stays empty. |
+| 2 | Put, stage, revoke or delete on an explicitly listed business collection. Preserve sequence, mode, delay, size and tombstone retention checks. |
+| 4 | Replace guards on an empty allowed collection, advancing its policy sequence. A derivation guard requires Q2. |
+| 8 | Pay a non-reserved recipient from the team’s liquid QTN up to the authorized limit, after at least 48 hours. |
+
+Both proposal submission and dispatch check the action and the target’s current instance and policy. Only owner-funded descriptors in the same namespace qualify. Fixed templates, voting rosters and module tables are excluded. A policy change invalidates a pending business operation. An explicit config vote can refresh the policy reference within the original grant. Fund the config vault before proposing a larger configuration. An executor who creates a creator-funded business record pays its storage lock under the signed debit limit.
+
+### Electorates and votes
+
+A window starts immediately before the accepted submission at `(height, zero-based ordinal)` and ends at the exclusive BFT millisecond deadline. The proposer guard and optional team veto guard use the signed Q1 projection. At submission `TargetNew` contains the proposed record. At veto `TargetCurrent` is the live proposal and `TargetNew` is its cancelled form. Each ballot binds the config generation, proposal ID and canonical action digest. Public votes use `Yes`, `No`, `Abstain` or `NoWithVeto`. Each voter can exercise each eligible role and snapshot edge once.
+
+- **Fixed committee.** Assign positive integer weights to 1–64 registered non-reserved accounts. Sum once at submission.
+- **Permanent roster.** Create a dedicated `MonotonicSeq` table with a weight slot 0–7. Bind it while empty to a single module. Only the team owner may add, change or remove a member through a versioned module command. Keys are raw 16-byte account IDs. Weights are positive u64 values. No TTL, staged rows or revocations are permitted. Changes update the descriptor total atomically and are forbidden until the last concurrent ballot window closes. The member’s update must strictly precede proposal creation, including within one block. Keep service access on a separate table.
+- **Mature L1 stake.** Open a real G0 checkpoint window in the submission overlay. Pin global mature weight and the original self, inbound and delegation objects. The validator’s counted weight is `min(self + inbound − overrides, floor(global × 15 / 100))`. An independent delegator uses the old validator’s edge, including after a withdrawal or move. If the validator already voted, debit its bucket by the **difference of the capped amounts**. Credit the delegator’s choice with the full old edge. With global weight 260, self 20 and inbound 100, a validator initially counts 39. An override of 100 reduces that vote to 20 and adds 100 to the independent choice. The reverse order yields the same tally. A later proposal after withdrawal of 30 sees 70 on that edge.
+
+Fixed and roster voting lasts one hour to 30 days. Native voting requires a positive duration of at most seven days. Turnout includes abstentions. Approval and veto use non-abstaining weight. All three thresholds are inclusive integer basis-point tests evaluated by cross multiplication. Zero decisive weight fails. Reaching the veto threshold rejects the proposal and forfeits its deposit.
+
+### Closing and reconciliation
+
+```text
+ActiveVoting (1) ── failed quorum, approval or veto threshold ──> Rejected (5)
+       │
+       ├── passed, delay remains ──> PassedTimelock (3) ──> Executed (4)
+       └── team veto or expired execution window ──────────> Cancelled (6)
+```
+
+Each transition requires a signed transaction. Anyone may close after voting ends. A passing proposal can execute directly at unlock. Before unlock the veto guard can cancel it for zero Gas. Execution expires seven days after unlock. A stale action can then be closed without dispatch. A vote that updates the configuration blocks other submissions until closed.
+
+`SubmitGovernanceProposal` reserves the widest legal encodings for subsequent voting and closure. The 4,096-byte limit includes the outer APPR, five indexed attributes, action, counters, timestamps and bond. A body that fits the target by itself can exceed the proposal limit. Ballots reserve growth of the proxy slot. In the `dao-proposals` signaling fixture, widening the sequence, counters, tally buckets and update coordinates produces a 480-byte tagged row. The reserved storage bond stays at 10 Gas for this example. Fees, storage locks and proposal escrow are distinct. The signed debit limit covers the sender’s fee and new locks. A normal close refunds the original deposit in `received_gas`. Forfeiture counts as Gas consumed exactly once. Total Gas equals spendable balances plus storage locks plus governance locks.
+
+After the voting deadline, prune terminal ballots in batches of up to 16 exact keys. Removing the last row also removes the proposal and refunds its storage payer. An empty batch removes a terminal proposal with no ballots. If execution staged a business candidate, activate, veto or sweep that candidate before pruning the proposal. Release free module vault funds, remove roster members and prune all outstanding rows before uninstall. Uninstall detaches the empty roster and refunds module descriptors and the final configuration atomically. The roster remains independently funded.
+
+Use the [wire contract](api-reference.md#g1-transparent-governance) and [CLI guide](user-guide.md#g1-team-voting) for commands and proof inputs. The [execution tests](../crates/qtn-core/src/tests/qvsp/g1.rs) cover replay, rejection and escrow. The [QMDB test](../crates/qtn-node/src/storage_engine/tests/g0.rs) verifies the proposal, ballot and historical edge against the same finalized state after restart.
 
 ## Activation and compatibility
 
@@ -336,7 +388,7 @@ Run each command separately. The storage fixture uses an in-process deterministi
 
 ```bash
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo check --locked --workspace --all-targets
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-core -p qtn-cli -p qtn-node --lib --bin qtn-cli --test-threads=1 -E 'test(g0_)'
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-core -p qtn-cli -p qtn-node --lib --bin qtn-cli --test-threads=1 -E 'test(g0_) | test(g1_)'
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-core --lib --test bft_clock_and_beacon -E 'test(qvsp) | test(multi_master_directory_lifecycle)'
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-cli qvsp
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-node --lib -E 'test(qvsp) | test(validator_rpc_serves_verifiable_state_and_mmb_proofs)'

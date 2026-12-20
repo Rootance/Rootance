@@ -224,6 +224,9 @@ impl OrgTestSchedule {
             instance_id: reference.expected_instance_id,
             policy_seq: 1,
             allocated_record_bond_gas: 0,
+            module: None,
+            bound_weight_slot: None,
+            total_active_weight: 0,
             fixed_template_id: None,
         }
     }
@@ -423,6 +426,7 @@ impl crate::chain_kernel::ChainLedgerSnapshot {
                         body: body.into(),
                         locked_bond_gas: 0,
                         bond_payer: None,
+                        module_role: None,
                         revocable: true,
                     },
                 })

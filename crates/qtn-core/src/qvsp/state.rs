@@ -78,6 +78,15 @@ pub struct AppCollectionSpec {
     #[cbor(key = 14)]
     #[serde(default)]
     pub active_record_count: u64,
+    #[cbor(key = 15)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<ModuleBinding>,
+    #[cbor(key = 16)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_weight_slot: Option<u8>,
+    #[cbor(key = 17)]
+    #[serde(default, skip_serializing_if = "zero")]
+    pub total_active_weight: u64,
     #[cbor(key = 18)]
     pub instance_id: u64,
     #[cbor(key = 19)]
@@ -181,6 +190,9 @@ pub struct AppStateRecord {
     #[cbor(key = 12)]
     #[serde(default, skip_serializing_if = "is_false")]
     pub revocable: bool,
+    #[cbor(key = 13)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_role: Option<ModuleRole>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -288,8 +300,22 @@ impl AppValue {
                 s.spec_locked_bond_gas = 0;
                 s.allocated_record_bond_gas = 0;
                 s.active_record_count = u64::MAX;
+                if s.bound_weight_slot.is_some() {
+                    s.total_active_weight = u64::MAX;
+                }
+                if s.module.is_some() {
+                    s.policy_seq = u64::MAX;
+                }
             }
-            Self::Record(v) => v.record.locked_bond_gas = 0,
+            Self::Record(v) => {
+                v.record.locked_bond_gas = 0;
+                if v.record.module_role.is_some() {
+                    governance::reserve(&mut v.record)?;
+                    let mut widest = v.clone();
+                    widest.record.locked_bond_gas = u64::MAX;
+                    Self::Record(widest).wire()?;
+                }
+            }
             Self::Staged(v) => v.candidate.staged_bond_gas = 0,
         }
         Ok(v.wire()?.len() as u64)
@@ -361,6 +387,7 @@ impl AppValue {
                 {
                     return Err("invalid QVSP collection".into());
                 }
+                governance::validate_binding(s)?;
                 s.validate_fixed_template()?;
                 let owner = if s.ns_owner.is_ra() || s.ns_owner.is_portal() {
                     s.vault_sponsor
@@ -458,6 +485,27 @@ impl AppCollectionSpec {
             .ok_or_else(|| "QVSP pool overflow".into())
     }
 
+    /// Individual ballots are immutable. A proxy slot is a derived accumulator
+    /// updated by the kernel for each independently exercised edge.
+    pub(super) fn permits_record_version(&self, r: &AppStateRecord) -> bool {
+        let role = self
+            .module
+            .as_ref()
+            .map(|b| b.role)
+            .filter(|r| *r != ModuleRole::Members);
+        if r.module_role != role {
+            return false;
+        }
+        if self.mutation_mode != MutationMode::ImmutableOnce || r.seq_no == 1 {
+            return true;
+        }
+        role == Some(ModuleRole::Ballots)
+            && matches!(
+                GovernanceBallot::decode(r),
+                Ok(GovernanceBallot::Proxy { .. })
+            )
+    }
+
     pub fn is_legacy(&self) -> bool {
         self.policy_seq == 1
             && self.mutation_mode != MutationMode::RevocableClaim
@@ -523,6 +571,7 @@ impl AppStagedValueWire {
                 body: c.next_body.clone(),
                 locked_bond_gas: 0,
                 bond_payer: c.staged_bond_payer,
+                module_role: None,
                 revocable,
             },
         })
@@ -542,7 +591,11 @@ pub(crate) fn restore_rows(
 ) -> Result<BTreeMap<Hash256, AppValue>, String> {
     let mut values = BTreeMap::new();
     let Some(e) = economics else {
-        if !rows.is_empty() || accounts.iter().any(|a| a.locked_storage_gas != 0) {
+        if !rows.is_empty()
+            || accounts
+                .iter()
+                .any(|a| a.locked_storage_gas != 0 || a.locked_governance_gas != 0)
+        {
             return Err("QVSP rows without activation".into());
         }
         return Ok(values);
@@ -686,8 +739,7 @@ pub(crate) fn restore_rows(
             })
             || matches!(value, AppValue::Staged(r) if r.candidate.base_policy_seq!=s.policy_seq || payer.is_some_and(|id|id!=r.candidate.proposer))
             || matches!(value, AppValue::Record(r) if r.record.revocable!=(s.mutation_mode==MutationMode::RevocableClaim))
-            || (matches!(s.mutation_mode, MutationMode::ImmutableOnce)
-                && matches!(value, AppValue::Record(row) if row.record.seq_no != 1))
+            || matches!(value, AppValue::Record(row) if !s.permits_record_version(&row.record))
         {
             return Err("QVSP record collection mismatch".into());
         }

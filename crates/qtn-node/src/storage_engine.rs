@@ -4413,6 +4413,7 @@ mod tests {
                 randao_commit: [0; 32].into(),
                 unbond_unlock_unix_ms: 0,
                 stake_sheet: None,
+                locked_governance_gas: 0,
                 locked_storage_gas: 0,
             };
             let key = acct_state_key(&account.account_id);

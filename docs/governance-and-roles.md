@@ -69,6 +69,8 @@ flowchart TB
 
 On a chain with [G0](qvsp.md#g0-stake-accounting), a dual-role operator funds separate L1 and L2 positions. Only L1 self and inbound stake count for the reserve-rate vote. Signer registration and handover check L2 collateral. A transfer retains the previous validator’s liability for 14 days. The observation windows are test fixtures and cannot create a governance vote.
 
+[G1 team governance](qvsp.md#g1-transparent-team-governance) is optional. The namespace owner signs the initial capability mask, exact target instances, spending limit and minimum delay. A vote can signal, change an authorized business record or guard, authorize a bounded treasury payment or update the rules within that grant. The team veto guard can cancel before unlock. A successful vote grants no authority over protocol upgrades, signer keys or public PKI.
+
 ### 3.1 Non-Profit Root Foundation (`QuantumTrust Authority`)
 
 The Foundation serves as the legal bridge between the decentralized PoS-BFT ledger and public browser root programs. Its charter must enforce non-profit neutrality, financial transparency, and cryptographic non-interference.

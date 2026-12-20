@@ -1146,6 +1146,9 @@ pub struct AccountState {
     #[cbor(key = 31)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stake_sheet: Option<Box<crate::stake::QtnStakeSheet>>,
+    #[cbor(key = 32)]
+    #[serde(default, skip_serializing_if = "crate::qvsp::zero")]
+    pub locked_governance_gas: u64,
 }
 
 /// Compatibility alias for [`AccountState`].
@@ -1218,6 +1221,10 @@ impl AccountState {
         sha3::Digest::update(&mut h, self.unbond_unlock_unix_ms.to_be_bytes());
         if self.locked_storage_gas != 0 {
             sha3::Digest::update(&mut h, self.locked_storage_gas.to_be_bytes());
+        }
+        if self.locked_governance_gas != 0 {
+            sha3::Digest::update(&mut h, b"QTN-GOV-LOCK-V1|");
+            sha3::Digest::update(&mut h, self.locked_governance_gas.to_be_bytes());
         }
         if let Some(sheet) = &self.stake_sheet {
             sha3::Digest::update(&mut h, b"QTN-G0-SHEET-V1|");
@@ -4107,6 +4114,7 @@ impl QuantumTrustChain {
                     randao_commit: ByteArray::new([0u8; 32]),
                     unbond_unlock_unix_ms: 0,
                     stake_sheet: None,
+                    locked_governance_gas: 0,
                     locked_storage_gas: 0,
                 },
             );
@@ -4260,6 +4268,7 @@ impl QuantumTrustChain {
                 randao_commit: ByteArray::new([0u8; 32]),
                 unbond_unlock_unix_ms: 0,
                 stake_sheet: self.staking_rewards.g0.as_ref().map(|_| Box::default()),
+                locked_governance_gas: 0,
                 locked_storage_gas: 0,
             },
         );
@@ -4318,6 +4327,7 @@ impl QuantumTrustChain {
                             randao_commit: ByteArray::new([0u8; 32]),
                             unbond_unlock_unix_ms: 0,
                             stake_sheet: None,
+                            locked_governance_gas: 0,
                             locked_storage_gas: 0,
                         },
                     );
@@ -8804,10 +8814,15 @@ impl QuantumTrustChain {
             snap.last_block_timestamp_ms,
             snap.total_gas_supply,
         )?;
-        let storage_bonds = snap.qvsp.map_or(0, |q| q.locked_storage_gas_supply);
+        crate::qvsp::governance_restore(&snap, &app_rows, &stake_rows)?;
+        let storage_bonds = snap
+            .qvsp
+            .map(|q| q.locked_gas_supply())
+            .transpose()?
+            .unwrap_or(0);
         if summed_gas.checked_add(storage_bonds) != Some(snap.total_gas_supply) {
             return Err(format!(
-                "corrupt snapshot: liquid gas {} plus storage bonds != total_gas_supply={}",
+                "corrupt snapshot: liquid gas {} plus storage and governance bonds != total_gas_supply={}",
                 summed_gas, snap.total_gas_supply
             ));
         }
@@ -10470,10 +10485,10 @@ impl QuantumTrustChain {
             q.validate(g.height, g.total_gas_supply)?;
         }
         if g.qvsp
-            .map(|q| (q.activation_height, q.q1_activation_height, q.q2, q.q3, q.q4))
+            .map(crate::qvsp::QvspEconomics::schedule)
             != self
                 .qvsp
-                .map(|q| (q.activation_height, q.q1_activation_height, q.q2, q.q3, q.q4))
+                .map(crate::qvsp::QvspEconomics::schedule)
         {
             return Err("QVSP schedule mismatch".into());
         }
@@ -11940,6 +11955,12 @@ impl QuantumTrustChain {
                     };
                     let plan = request.plan(
                         tx.sender, sender_alg, &staged_apps, staged_qvsp, position, &co_is_pq, &owns_identity,
+                        Some(crate::qvsp::GovernanceContext {
+                            accounts: &staged_accounts,
+                            stake: &staged_stake,
+                            header: staged_rewards.g0.as_deref_mut(),
+                            cutover: self.g0_cutover.as_deref(),
+                        }),
                     )?;
                     let gas = plan.gas;
                     qvsp_plan = Some(plan);
@@ -14161,7 +14182,24 @@ impl QuantumTrustChain {
             // Apply state transition onto staged snapshot
             match tx.payload {
                 SystemPrimitivePayload::Qvsp { .. } => {
-                    qvsp_plan.ok_or("missing QVSP plan")?.settle(
+                    let plan = qvsp_plan.ok_or("missing QVSP plan")?;
+                    // A NoWithVeto forfeiture spends previously escrowed Gas,
+                    // never a second charge to the person closing the proposal.
+                    let burned = plan.burned();
+                    if burned != 0 {
+                        block_gas_consumed = block_gas_consumed
+                            .checked_add(burned)
+                            .filter(|n| *n <= MAX_BLOCK_GAS)
+                            .ok_or("BLOCK_GAS_LIMIT_EXCEEDED: forfeiture")?;
+                        staged_total_gas_supply = staged_total_gas_supply
+                            .checked_sub(burned)
+                            .ok_or("governance burn underflow")?;
+                        staged_gas_rate.window_gas_consumed = staged_gas_rate
+                            .window_gas_consumed
+                            .checked_add(burned)
+                            .ok_or("window gas overflow")?;
+                    }
+                    plan.settle(
                         &mut staged_accounts,
                         &mut tx_dirty.accounts,
                         &mut staged_apps,
@@ -14292,6 +14330,7 @@ impl QuantumTrustChain {
                             randao_commit: ByteArray::new([0u8; 32]),
                             unbond_unlock_unix_ms: 0,
                             stake_sheet: None,
+                            locked_governance_gas: 0,
                             locked_storage_gas: 0,
                         },
                     );
@@ -18505,6 +18544,11 @@ impl ChainAuthSnapshot {
                 return Err("QVSP Q2 inactive".into());
             }
             let q = self.qvsp.filter(|q| height >= q.activation_height).ok_or("QVSP inactive")?;
+            if matches!(request.action, crate::qvsp::QvspAction::GovernanceV1 { .. })
+                && !q.g1_active(height)
+            {
+                return Err("QVSP G1 inactive".into());
+            }
             if !q.q1_active(height)
                 && (request.action.requires_q1() || request.target.ns_owner.account()? != tx.sender)
             {
@@ -19942,6 +19986,7 @@ pub(crate) fn test_account_template() -> AccountState {
         randao_commit: ByteArray::new([0u8; 32]),
         unbond_unlock_unix_ms: 0,
         stake_sheet: None,
+        locked_governance_gas: 0,
         locked_storage_gas: 0,
     }
 }

@@ -238,6 +238,7 @@ flowchart LR
 - [QVSP](qvsp.zh-CN.md) 的 `locked_storage_gas` 使用键 27，零值省略。此余额不可消费或转赠，解锁时只退回 `received_gas`。账户查询的 `totalGas` 仅含可用余额。
 - [PQ-II](qvsp.zh-CN.md#pq-ii-设备登录与恢复) 为守护策略、未决换钥和否决冻结截止时间保留键 28–30。单一守护人与策略互斥。绑定 RP 的注册使用覆盖注册持有证明挑战的 Q4 断言。增添和恢复混合凭证都须出示两份签名。恢复后 16 字节账户 ID 不变。ACME JWS 仅接受未绑定 RP 的凭证。
 - [G0](qvsp.zh-CN.md#g0-分源质押) 增加可选账户键 31，分别记录 L1 和 L2 本金、转出与转入委托、日期、解绑槽和两池分红游标。旧余额字段是可核对的投影。16 字节账户 ID 及其派生规则不变。
+- [G1](qvsp.zh-CN.md#g1-团队透明投票) 使用账户键 32 记录 `locked_governance_gas`，零值省略。非零时在账户摘要中追加 `QTN-GOV-LOCK-V1|` 和 8 字节大端金额。提案押金与键 27 的存储锁定额分账。退还时计入提案人可消费、不可转出的 `received_gas`。
 - **质押奖励**在旧规则下按户记入 `REWARD`。G0 后该行保留旧账未领额，新增收益由质押表游标与 `GLOBAL` 指数共同确定。`GET /chain/account/{id}` 的 `pendingStakingRewards` 返回合并后的可领整单位（`validatorUqtn`、`signerUqtn`）。使用 `ClaimStakingRewards` 提取。
 - `derivation_nonce` 仅在开户时一次性校验，不常驻热状态 `AccountState`。
 

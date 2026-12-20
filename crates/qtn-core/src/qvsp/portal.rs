@@ -91,6 +91,9 @@ impl Q4Schedule {
             instance_id: self.instance_id,
             policy_seq: 1,
             allocated_record_bond_gas: 0,
+            module: None,
+            bound_weight_slot: None,
+            total_active_weight: 0,
             fixed_template_id: None,
         }
     }

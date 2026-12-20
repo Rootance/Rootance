@@ -19,6 +19,10 @@ Built strictly on top of `qtn-core`'s public Rust APIs with **zero `commonware-*
   - `beacon` (`landmarks` Fetch & pin verified `L1LandmarkRecord`s; `get` latest / `--round` / `--height` with `--cbor` & `--known-landmark` `< 1 KB` 0-sig Landmark proofs; offline `verify`; PQ TSA `tsa`, `tsa-get` `--cbor` `--known-landmark`, and `verify-tsa`).
 - **Offline Verification**: `verify cert` (RFC 9881 `ML-DSA-65`), `mtc-verify` / `verify mtc` (clock-anchored 12-step `draft-ietf-plants-merkle-tree-certs-09` verifier supporting both Standalone `CA + >= 2 Mirror Cosigners` and 0-signature Landmark-Relative certificates), `verify timestamp-token` (offline PQ TSA anchor verification), and `verify account-proof` (light client: account leaf → Merkle path → `V8` block state root → `43-of-64` `BlockFinality` signature; pin the consensus key with `--consensus-pk-digest`).
 
+## Transparent team voting
+
+Use [`qtn-cli gov`](../../docs/user-guide.md#g1-team-voting) on an explicitly enabled G1 chain. The CLI can create a sample configuration, install a module, manage its roster and vault, submit an action and inspect, vote, veto, close or prune a proposal. Supply independently pinned, same-root proofs for the config and proposal. The action digest shown by `gov inspect` is required for voting and closure. Sealed modes and system commands are unavailable.
+
 ## Offline stake review
 
 For a verified parent at height 1000, run `qtn-cli stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001`. Use a compact ledger snapshot and a canonical [source mapping](../../docs/api-reference.md#g0-stake-accounting). Compare the principal, weights, deadlines and both pool reconciliations before approving the digest. This command reads no signing key and cannot activate a network.

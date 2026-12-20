@@ -241,6 +241,7 @@ fn view(
             let s = collection.as_ref().ok_or("orphan formal slot")?;
             let r = &v.record;
             if v.instance_id != s.instance_id
+                || !s.permits_record_version(r)
                 || r.updated_at_height > height
                 || r.updated_at_unix_ms > now
                 || r.revocable != (s.mutation_mode == MutationMode::RevocableClaim)

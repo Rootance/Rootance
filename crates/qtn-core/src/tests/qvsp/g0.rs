@@ -8,7 +8,7 @@ use crate::{
 use SystemPrimitivePayload as P;
 
 const DAY: u64 = 20_000;
-fn setup(count: u64, clocked: bool) -> (Box<QuantumTrustChain>, Vec<User>) {
+pub(super) fn setup(count: u64, clocked: bool) -> (Box<QuantumTrustChain>, Vec<User>) {
     let (mut c, _) = boot_headless_test_chain();
     let users = (800..800 + count).map(|i| User::fund(&mut c, i)).collect();
     c.pending_system_ops.clear();
@@ -20,10 +20,10 @@ fn setup(count: u64, clocked: bool) -> (Box<QuantumTrustChain>, Vec<User>) {
     c.last_block_timestamp_ms = DAY * DAY_MS;
     (c, users)
 }
-fn tx(c: &QuantumTrustChain, u: &User, n: u64, p: P) -> SignedPasskeyTx {
+pub(super) fn tx(c: &QuantumTrustChain, u: &User, n: u64, p: P) -> SignedPasskeyTx {
     sign_passkey_tx_for_chain(&c.chain_id, u.0, "k", n, p, Some(&u.1), None)
 }
-fn at(
+pub(super) fn at(
     c: &mut QuantumTrustChain,
     ms: u64,
     txs: Vec<SignedPasskeyTx>,
@@ -35,7 +35,7 @@ fn at(
         .map(|_| headless_gateway_randao(c));
     c.execute_simplex_block_with_randao(PROPOSER, h, ms, h, [0x55; 32], randao, vec![], txs)
 }
-fn mapped(c: &QuantumTrustChain) -> StakeMapping {
+pub(super) fn mapped(c: &QuantumTrustChain) -> StakeMapping {
     let mut m = StakeMapping::default();
     for a in c
         .accounts
@@ -73,7 +73,7 @@ fn mapped(c: &QuantumTrustChain) -> StakeMapping {
     }
     m
 }
-fn enable(c: &mut QuantumTrustChain, mapping: StakeMapping) -> StakeAudit {
+pub(super) fn enable(c: &mut QuantumTrustChain, mapping: StakeMapping) -> StakeAudit {
     let mut snap = c.export_ledger_snapshot();
     let h = snap.height + 1;
     let root = c.v8_state_root();
@@ -90,7 +90,7 @@ fn enable(c: &mut QuantumTrustChain, mapping: StakeMapping) -> StakeAudit {
     );
     audit
 }
-fn cold(c: &QuantumTrustChain) -> Box<QuantumTrustChain> {
+pub(super) fn cold(c: &QuantumTrustChain) -> Box<QuantumTrustChain> {
     let (root, kv) = c.export_v8_state_index().unwrap();
     let mut peer = boot_headless_replica_from(c);
     peer.restore_from_state_entries(
@@ -132,19 +132,19 @@ fn window(n: u64, height: u64, idx: u32) -> Observation {
         period_ms: MAX_WINDOW_MS,
     }
 }
-fn delegate(v: AccountId, amount: u64) -> P {
+pub(super) fn delegate(v: AccountId, amount: u64) -> P {
     P::DelegateStake {
         validator_account: v,
         amount_uqtn: amount,
     }
 }
-fn withdraw(v: AccountId, amount: u64) -> P {
+pub(super) fn withdraw(v: AccountId, amount: u64) -> P {
     P::UndelegateStake {
         validator_account: v,
         amount_uqtn: amount,
     }
 }
-fn switch(from: AccountId, to: AccountId, amount: u64) -> P {
+pub(super) fn switch(from: AccountId, to: AccountId, amount: u64) -> P {
     P::RedelegateStake {
         validator_account: from,
         new_validator_account: to,

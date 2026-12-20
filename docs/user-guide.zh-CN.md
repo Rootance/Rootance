@@ -115,6 +115,44 @@ qtn-cli tx redelegate --key key.json --validator "$FROM" --to-validator "$TO" --
 
 在 `stakeSheet` 查看各份额的截止时间。`tx claim` 领取可解锁份额，`tx claim-rewards` 提取已累积的整单位奖励。离线核对高度 1000 的父快照可用 `qtn-cli stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001`。该命令只输出清单，不执行迁移。
 
+### G1 团队投票
+
+在已开启 [G1 的隔离链](qvsp.zh-CN.md#g1-团队透明投票)上使用有余额的账户。以下 Bash 示例使用团队密钥 `team.json`，将账户 ID、链 ID 和网关地址分别设为 `TEAM`、`CHAIN` 和 `URL`。样例配置给号主一票，只允许记录表决结论。规则、动作和证明文件采用规范 CBOR。CLI 使用主签名密钥。若守卫要求额外签名或读取依赖，请按[接口契约](api-reference.md#g1-transparent-governance)构造完整 QVSP 签名请求。
+
+```bash
+qtn-cli gov sample-config --ns "self:$TEAM" --out rules.cbor
+qtn-cli gov install --chain-id "$CHAIN" --url "$URL" --key team.json \
+  --ns "self:$TEAM" --instance dao --config rules.cbor --vault-bond 100 --max-gas 200
+```
+
+等待终局后，将 `MIN` 设为独立确认的近期可信高度，使用 `validators.json` 固定验证者集合。单机链可用 `--consensus-pk-digest`。将备忘内容的 SHA3-256 摘要以 64 个十六进制字符写入 `MEMO`。其他获准动作使用 `--action action.cbor`。
+
+```bash
+curl -fsS "$URL/chain/app/record/self:$TEAM/dao-config/616374697665/proof?format=cbor" -o config.cbor
+qtn-cli gov propose --ns "self:$TEAM" --instance dao --chain-id "$CHAIN" --url "$URL" \
+  --config-proof config.cbor --trusted-pk validators.json --min-height "$MIN" \
+  --key team.json --memo-sha3 "$MEMO" --deposit 10 --max-gas 100
+```
+
+以 1 号提案为例，提交后重新获取两份证明。若高度或状态根不一致，请重取。检查完整动作和截止时间后，将返回的 `actionDigest` 设为 `ACTION`。备忘摘要与动作摘要不同。
+
+```bash
+curl -fsS "$URL/chain/app/record/self:$TEAM/dao-config/616374697665/proof?format=cbor" -o config.cbor
+curl -fsS "$URL/chain/app/record/self:$TEAM/dao-proposals/0000000000000001/proof?format=cbor" -o proposal.cbor
+gov_flags=(--ns "self:$TEAM" --instance dao --chain-id "$CHAIN" --url "$URL"
+  --config-proof config.cbor --proposal-proof proposal.cbor --proposal 1
+  --trusted-pk validators.json --min-height "$MIN")
+qtn-cli gov inspect "${gov_flags[@]}"
+```
+
+```bash
+qtn-cli gov vote "${gov_flags[@]}" --key team.json --expect-action "$ACTION" --choice yes --max-gas 1
+```
+
+后续每步都要刷新证明和最低高度。解锁后，使用 `gov execute`，传入相同的证明参数、`--expect-action`、签名密钥和 `--max-gas 5`。解锁前，指定否决人可用 `gov veto` 和 `--max-gas 0`。投票截止且提案已结案后，用 `gov prune --ballot-keys <hex[,hex...]>` 携带上述证明参数，按零手续费清理。原生投票选择 `--role validator` 或 `--role delegator --validator <快照验证者>`。
+
+使用名册时，绑定前先运行 `gov create-roster --instance members --slot 0 --vault-bond 100`。绑定后携带模块配置证明，使用 `gov member --member <id> --member-proof <cbor> --weight <n>` 或 `--remove`。卸载前通过 `gov vault --table ballots --table-proof <collection-proof.cbor> --operation withdraw --amount <空闲额>` 提取空闲 Gas，收取 1 Gas。表证明为 APPC 证明，配置证明对应 `active` 记录。补充余额用 `fund`。最后由团队号主携带新配置证明，运行 `gov uninstall` 并指定 `--max-gas 0`。
+
 ---
 
 ## 2. 核心概念与经济模型

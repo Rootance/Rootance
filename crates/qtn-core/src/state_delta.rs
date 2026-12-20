@@ -1539,6 +1539,8 @@ pub struct StateDelta {
 impl StateDelta {
     pub(crate) fn validate_app_keys(&self) -> Result<(), String> {
         let g = &self.global_economics;
+        use crate::qvsp::AppValue;
+        let g1 = g.qvsp.is_some_and(|q| q.g1_active(g.height));
         if (g.g0.is_none() && !self.stake_rows.is_empty())
             || (g.g0.is_some() && self.delegations.values().any(Option::is_some))
         {
@@ -1555,6 +1557,9 @@ impl StateDelta {
         for (id, a) in &self.accounts {
             if let Some(a) = a {
                 a.check_projection()?;
+                if a.locked_governance_gas != 0 && (!g1 || id.is_system_reserved()) {
+                    return Err("invalid governance escrow delta".into());
+                }
                 if *id != a.account_id
                     || (!id.is_system_reserved() && a.stake_sheet.is_some() != g.g0.is_some())
                 {
@@ -1571,6 +1576,16 @@ impl StateDelta {
         }
         for (key, row) in &self.app_rows {
             if let Some(value) = row {
+                let module_row = match value {
+                    AppValue::Collection(c) => {
+                        c.spec.module.is_some() || c.spec.bound_weight_slot.is_some()
+                    }
+                    AppValue::Record(r) => r.record.module_role.is_some(),
+                    AppValue::Staged(_) => false,
+                };
+                if module_row && !g1 {
+                    return Err("governance row before G1".into());
+                }
                 if value.key()? != *key {
                     return Err("QVSP delta key mismatch".into());
                 }
