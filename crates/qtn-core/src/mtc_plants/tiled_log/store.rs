@@ -1,0 +1,1078 @@
+use super::*;
+
+impl MtcDualTrackTiledStore {
+    pub fn new_in_memory(pen: u64) -> Self {
+        let ca_a = MtcCaTrack::TrackAPublicWebPki.ca_id(pen);
+        let ca_b = MtcCaTrack::TrackBSovereignAgent.ca_id(pen);
+        let mut track_a_logs = Generations::default();
+        track_a_logs.insert(
+            TRACK_A_INITIAL_LOG_NUMBER,
+            MtcTiledIssuanceLog::new(
+                ca_a,
+                MtcCaTrack::TrackAPublicWebPki,
+                TRACK_A_INITIAL_LOG_NUMBER,
+                None,
+            )
+            .unwrap(),
+        );
+        let mut track_b_logs = Generations::default();
+        track_b_logs.insert(
+            TRACK_B_INITIAL_LOG_NUMBER,
+            MtcTiledIssuanceLog::new(
+                ca_b,
+                MtcCaTrack::TrackBSovereignAgent,
+                TRACK_B_INITIAL_LOG_NUMBER,
+                None,
+            )
+            .unwrap(),
+        );
+        Self {
+            pen,
+            base_dir: None,
+            track_a_logs,
+            track_a_current_log: TRACK_A_INITIAL_LOG_NUMBER,
+            track_a_retired_ranges: Vec::new(),
+            track_b_logs,
+            track_b_current_log: TRACK_B_INITIAL_LOG_NUMBER,
+            track_b_retired_ranges: Vec::new(),
+        }
+    }
+
+    pub fn open_or_init(base_dir: impl AsRef<Path>, pen: u64) -> Result<Self, String> {
+        let base_dir = base_dir.as_ref().to_path_buf();
+        fs::create_dir_all(&base_dir).map_err(|e| format!("CREATE_STORE_BASE_DIR_FAILED: {e}"))?;
+        let index_path = base_dir.join("store_index.cbor");
+        if index_path.exists() {
+            let raw = fs::read(&index_path).map_err(|e| format!("READ_STORE_INDEX_FAILED: {e}"))?;
+            let idx: PersistedDualTrackIndex =
+                cbor2::from_slice(&raw).map_err(|e| format!("DECODE_STORE_INDEX_FAILED: {e}"))?;
+            if idx.pen != pen {
+                return Err(format!(
+                    "STORE_INDEX_PEN_MISMATCH: disk {} != caller {}",
+                    idx.pen, pen
+                ));
+            }
+            if !MtcCaTrack::TrackAPublicWebPki.allows_log_number(idx.track_a_current_log)
+                || !MtcCaTrack::TrackBSovereignAgent.allows_log_number(idx.track_b_current_log)
+            {
+                return Err("STORE_INDEX_CURRENT_LOG_TRACK_PARTITION_INVALID".into());
+            }
+            if !idx.track_a_active_logs.contains(&idx.track_a_current_log)
+                || !idx.track_b_active_logs.contains(&idx.track_b_current_log)
+            {
+                return Err("CORRUPT_STORE_INDEX_MISSING_CURRENT_GENERATION".into());
+            }
+            let ca_a = MtcCaTrack::TrackAPublicWebPki.ca_id(pen);
+            let ca_b = MtcCaTrack::TrackBSovereignAgent.ca_id(pen);
+            let mut track_a_logs = Generations::default();
+            for log_no in idx.track_a_active_logs {
+                let dir = Self::generation_dir(&base_dir, MtcCaTrack::TrackAPublicWebPki, log_no);
+                track_a_logs.insert(
+                    log_no,
+                    MtcTiledIssuanceLog::open_from_dir_verified(
+                        dir,
+                        &ca_a,
+                        MtcCaTrack::TrackAPublicWebPki,
+                        log_no,
+                    )?,
+                );
+            }
+            let mut track_b_logs = Generations::default();
+            for log_no in idx.track_b_active_logs {
+                let dir = Self::generation_dir(&base_dir, MtcCaTrack::TrackBSovereignAgent, log_no);
+                track_b_logs.insert(
+                    log_no,
+                    MtcTiledIssuanceLog::open_from_dir_verified(
+                        dir,
+                        &ca_b,
+                        MtcCaTrack::TrackBSovereignAgent,
+                        log_no,
+                    )?,
+                );
+            }
+            let mut reopened = Self {
+                pen: idx.pen,
+                base_dir: Some(base_dir.clone()),
+                track_a_logs,
+                track_a_current_log: idx.track_a_current_log,
+                track_a_retired_ranges: idx.track_a_retired_ranges,
+                track_b_logs,
+                track_b_current_log: idx.track_b_current_log,
+                track_b_retired_ranges: idx.track_b_retired_ranges,
+            };
+            // Reconcile against shared dual-track commit watermark (`M07`): if crash occurred after
+            // flushing Track A's WAL but before Track B & `dual_commit.cbor` committed, roll back
+            // the uncommitted unilateral tail cleanly.
+            let commit_marker_path = base_dir.join("dual_commit.cbor");
+            if commit_marker_path.exists() {
+                let raw_m = fs::read(&commit_marker_path)
+                    .map_err(|e| format!("READ_DUAL_COMMIT_MARKER_FAILED: {e}"))?;
+                let marker: PersistedDualTrackCommitMarker = cbor2::from_slice(&raw_m)
+                    .map_err(|e| format!("DECODE_DUAL_COMMIT_MARKER_FAILED: {e}"))?;
+                if let Some(la) = reopened.track_a_logs.get_mut(&marker.track_a_log) {
+                    if la.tree_size() > marker.track_a_size {
+                        la.truncate_to_size(marker.track_a_size)?;
+                    }
+                }
+                if let Some(lb) = reopened.track_b_logs.get_mut(&marker.track_b_log) {
+                    if lb.tree_size() > marker.track_b_size {
+                        lb.truncate_to_size(marker.track_b_size)?;
+                    }
+                }
+            }
+            reopened.sweep_retired_directories();
+            return Ok(reopened);
+        }
+
+        let ca_a = MtcCaTrack::TrackAPublicWebPki.ca_id(pen);
+        let ca_b = MtcCaTrack::TrackBSovereignAgent.ca_id(pen);
+        let dir_a1 = Self::generation_dir(
+            &base_dir,
+            MtcCaTrack::TrackAPublicWebPki,
+            TRACK_A_INITIAL_LOG_NUMBER,
+        );
+        let dir_b1 = Self::generation_dir(
+            &base_dir,
+            MtcCaTrack::TrackBSovereignAgent,
+            TRACK_B_INITIAL_LOG_NUMBER,
+        );
+        let mut track_a_logs = Generations::default();
+        track_a_logs.insert(
+            TRACK_A_INITIAL_LOG_NUMBER,
+            MtcTiledIssuanceLog::new(
+                ca_a,
+                MtcCaTrack::TrackAPublicWebPki,
+                TRACK_A_INITIAL_LOG_NUMBER,
+                Some(dir_a1),
+            )?,
+        );
+        let mut track_b_logs = Generations::default();
+        track_b_logs.insert(
+            TRACK_B_INITIAL_LOG_NUMBER,
+            MtcTiledIssuanceLog::new(
+                ca_b,
+                MtcCaTrack::TrackBSovereignAgent,
+                TRACK_B_INITIAL_LOG_NUMBER,
+                Some(dir_b1),
+            )?,
+        );
+        let store = Self {
+            pen,
+            base_dir: Some(base_dir),
+            track_a_logs,
+            track_a_current_log: TRACK_A_INITIAL_LOG_NUMBER,
+            track_a_retired_ranges: Vec::new(),
+            track_b_logs,
+            track_b_current_log: TRACK_B_INITIAL_LOG_NUMBER,
+            track_b_retired_ranges: Vec::new(),
+        };
+        store.persist_index()?;
+        store.persist_dual_commit_marker()?;
+        Ok(store)
+    }
+
+    #[inline]
+    pub fn default_in_memory() -> Self {
+        Self::new_in_memory(QTN_DEFAULT_PEN)
+    }
+
+    #[inline]
+    pub fn base_dir(&self) -> Option<&Path> {
+        self.base_dir.as_deref()
+    }
+
+    pub fn persist_dual_commit_marker(&self) -> Result<(), String> {
+        let Some(ref base) = self.base_dir else {
+            return Ok(());
+        };
+        let marker = PersistedDualTrackCommitMarker {
+            track_a_log: self.track_a_current_log,
+            track_a_size: self.current_log(MtcCaTrack::TrackAPublicWebPki).tree_size(),
+            track_b_log: self.track_b_current_log,
+            track_b_size: self.current_log(MtcCaTrack::TrackBSovereignAgent).tree_size(),
+        };
+        let bytes = cbor2::to_canonical_vec(&marker)
+            .map_err(|e| format!("ENCODE_DUAL_COMMIT_MARKER_FAILED: {e}"))?;
+        atomic_write_file(&base.join("dual_commit.cbor"), &bytes)
+    }
+
+    fn generation_dir(base: &Path, track: MtcCaTrack, log_number: u16) -> PathBuf {
+        base.join(track.slug()).join(format!("log-{log_number}"))
+    }
+
+    fn persist_index(&self) -> Result<(), String> {
+        let Some(ref base) = self.base_dir else {
+            return Ok(());
+        };
+        let idx = PersistedDualTrackIndex {
+            pen: self.pen,
+            track_a_current_log: self.track_a_current_log,
+            track_a_active_logs: self.track_a_logs.keys().copied().collect(),
+            track_a_retired_ranges: self.track_a_retired_ranges.clone(),
+            track_b_current_log: self.track_b_current_log,
+            track_b_active_logs: self.track_b_logs.keys().copied().collect(),
+            track_b_retired_ranges: self.track_b_retired_ranges.clone(),
+        };
+        let bytes = cbor2::to_canonical_vec(&idx)
+            .map_err(|e| format!("ENCODE_STORE_INDEX_FAILED: {e}"))?;
+        atomic_write_file(&base.join("store_index.cbor"), &bytes)
+    }
+
+    pub fn current_log_number(&self, track: MtcCaTrack) -> u16 {
+        match track {
+            MtcCaTrack::TrackAPublicWebPki => self.track_a_current_log,
+            MtcCaTrack::TrackBSovereignAgent => self.track_b_current_log,
+        }
+    }
+
+    pub fn log(&self, track: MtcCaTrack, log_number: u16) -> Option<&MtcTiledIssuanceLog> {
+        match track {
+            MtcCaTrack::TrackAPublicWebPki => self.track_a_logs.get(&log_number).map(Arc::as_ref),
+            MtcCaTrack::TrackBSovereignAgent => self.track_b_logs.get(&log_number).map(Arc::as_ref),
+        }
+    }
+
+    pub fn log_mut(
+        &mut self,
+        track: MtcCaTrack,
+        log_number: u16,
+    ) -> Option<&mut MtcTiledIssuanceLog> {
+        match track {
+            MtcCaTrack::TrackAPublicWebPki => self.track_a_logs.get_mut(&log_number),
+            MtcCaTrack::TrackBSovereignAgent => self.track_b_logs.get_mut(&log_number),
+        }
+    }
+
+    pub fn current_log(&self, track: MtcCaTrack) -> &MtcTiledIssuanceLog {
+        let no = self.current_log_number(track);
+        self.log(track, no).expect("current MTC log always present")
+    }
+
+    pub fn current_log_mut(&mut self, track: MtcCaTrack) -> &mut MtcTiledIssuanceLog {
+        let no = self.current_log_number(track);
+        self.log_mut(track, no)
+            .expect("current MTC log always present")
+    }
+
+    pub fn append_to_current_log(
+        &mut self,
+        track: MtcCaTrack,
+        entries: &[MtcLogEntry],
+    ) -> Result<(u16, u64, Vec<u64>), String> {
+        let log_no = self.current_log_number(track);
+        let (first_idx, serials, undo) = self
+            .current_log_mut(track)
+            .append_entries_reversible(entries)?;
+        if let Err(e) = self.persist_dual_commit_marker() {
+            if let Some(u) = undo {
+                let _ = self.current_log_mut(track).rollback_undo(u);
+            }
+            return Err(e);
+        }
+        Ok((log_no, first_idx, serials))
+    }
+
+    pub fn append_dual_track_atomic(
+        &mut self,
+        track_a_entries: &[MtcLogEntry],
+        track_b_entries: &[MtcLogEntry],
+    ) -> Result<((u16, u64, Vec<u64>), (u16, u64, Vec<u64>)), String> {
+        let (res_a, res_b, _undo) =
+            self.append_dual_track_atomic_reversible(track_a_entries, track_b_entries)?;
+        Ok((res_a, res_b))
+    }
+
+    /// Atomically appends Track A and Track B batches across both memory and disk (`M07`) and
+    /// returns an **`O(Δ)`** [`MtcDualTrackUndo`] handle (`R2-MT-01`).
+    #[allow(clippy::type_complexity)]
+    pub fn append_dual_track_atomic_reversible(
+        &mut self,
+        track_a_entries: &[MtcLogEntry],
+        track_b_entries: &[MtcLogEntry],
+    ) -> Result<((u16, u64, Vec<u64>), (u16, u64, Vec<u64>), MtcDualTrackUndo), String> {
+        self.append_dual_inner(track_a_entries, track_b_entries, false)
+    }
+
+    /// For QtnStorageEngine only. The caller must journal each entry before
+    /// committing QMDB, and checkpoint both tails at each seal or rotation.
+    pub fn append_journaled(&mut self, a: &[MtcLogEntry], b: &[MtcLogEntry]) -> Result<(), String> {
+        self.append_dual_inner(a, b, true).map(|_| ())
+    }
+
+    pub fn checkpoint_journaled_tails(&self) -> Result<(), String> {
+        for track in [
+            MtcCaTrack::TrackAPublicWebPki,
+            MtcCaTrack::TrackBSovereignAgent,
+        ] {
+            self.current_log(track)
+                .persist_checkpoint_and_compact_wal(0, false)?;
+        }
+        self.persist_dual_commit_marker()
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn append_dual_inner(
+        &mut self,
+        track_a_entries: &[MtcLogEntry],
+        track_b_entries: &[MtcLogEntry],
+        journaled: bool,
+    ) -> Result<((u16, u64, Vec<u64>), (u16, u64, Vec<u64>), MtcDualTrackUndo), String> {
+        let log_a_no = self.track_a_current_log;
+        let log_b_no = self.track_b_current_log;
+        let prep_a = self
+            .track_a_logs
+            .get(&log_a_no)
+            .ok_or("MISSING_ACTIVE_TRACK_A_GENERATION")?
+            .prepare_append_batch(track_a_entries)?;
+        let prep_b = self
+            .track_b_logs
+            .get(&log_b_no)
+            .ok_or("MISSING_ACTIVE_TRACK_B_GENERATION")?
+            .prepare_append_batch(track_b_entries)?;
+
+        let undo_a = self
+            .track_a_logs
+            .get_mut(&log_a_no)
+            .unwrap()
+            .apply_prepared_append(prep_a.0, prep_a.1, prep_a.2, prep_a.3, journaled)?;
+
+        let undo_b = match self
+            .track_b_logs
+            .get_mut(&log_b_no)
+            .unwrap()
+            .apply_prepared_append(prep_b.0, prep_b.1, prep_b.2, prep_b.3, journaled)
+        {
+            Ok(u) => u,
+            Err(e) => {
+                if let Some(ua) = undo_a {
+                    let _ = self.track_a_logs.get_mut(&log_a_no).unwrap().rollback_undo(ua);
+                }
+                return Err(e);
+            }
+        };
+
+        if !journaled && (undo_a.is_some() || undo_b.is_some()) {
+            if let Err(e) = self.persist_dual_commit_marker() {
+                if let Some(ub) = undo_b {
+                    let _ = self.track_b_logs.get_mut(&log_b_no).unwrap().rollback_undo(ub);
+                }
+                if let Some(ua) = undo_a {
+                    let _ = self.track_a_logs.get_mut(&log_a_no).unwrap().rollback_undo(ua);
+                }
+                return Err(e);
+            }
+        }
+        Ok((
+            (log_a_no, prep_a.0, prep_a.4),
+            (log_b_no, prep_b.0, prep_b.4),
+            MtcDualTrackUndo {
+                track_a: undo_a,
+                track_b: undo_b,
+            },
+        ))
+    }
+
+    /// Captures an `O(1)` dual-track undo checkpoint before applying `SystemOp::AppendMtcLogEntry`
+    /// (`R2-MT-01`, `R2-MT-02`), working identically on `frontier_only` and full tiled stores.
+    pub fn capture_dual_track_undo(&self, touch_a: bool, touch_b: bool) -> MtcDualTrackUndo {
+        MtcDualTrackUndo {
+            track_a: touch_a
+                .then(|| self.current_log(MtcCaTrack::TrackAPublicWebPki).capture_undo()),
+            track_b: touch_b
+                .then(|| self.current_log(MtcCaTrack::TrackBSovereignAgent).capture_undo()),
+        }
+    }
+
+    /// Reverts a dual-track append in **`O(Δ)`** time without re-reading existing tiles (`R2-MT-01`).
+    pub fn rollback_dual_track_undo(&mut self, undo: MtcDualTrackUndo) -> Result<(), String> {
+        let mut first_err: Option<String> = None;
+        if let Some(ua) = undo.track_a {
+            let log_no = ua.log_number;
+            if let Some(log) = self.track_a_logs.get_mut(&log_no) {
+                if let Err(e) = log.rollback_undo(ua) {
+                    first_err = Some(e);
+                }
+            } else {
+                first_err = Some(format!("MISSING_TRACK_A_UNDO_LOG: {log_no}"));
+            }
+        }
+        if let Some(ub) = undo.track_b {
+            let log_no = ub.log_number;
+            if let Some(log) = self.track_b_logs.get_mut(&log_no) {
+                if let Err(e) = log.rollback_undo(ub) {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            } else if first_err.is_none() {
+                first_err = Some(format!("MISSING_TRACK_B_UNDO_LOG: {log_no}"));
+            }
+        }
+        if self.base_dir.is_some() {
+            if let Err(e) = self.persist_dual_commit_marker() {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    pub fn historical_generations_digest(&self) -> [u8; 32] {
+        let has_hist_a = self.track_a_logs.len() > 1 || !self.track_a_retired_ranges.is_empty();
+        let has_hist_b = self.track_b_logs.len() > 1 || !self.track_b_retired_ranges.is_empty();
+        if !has_hist_a && !has_hist_b {
+            return [0u8; 32];
+        }
+        let mut h = Sha256::new();
+        h.update(b"QTN-MTC-HIST-GENS-V3|");
+        h.update((self.track_a_logs.len().saturating_sub(1) as u32).to_be_bytes());
+        for (&no, log) in self.track_a_logs.iter() {
+            if no != self.track_a_current_log {
+                h.update(no.to_be_bytes());
+                h.update(log.tree_size().to_be_bytes());
+                h.update(log.root_hash());
+            }
+        }
+        h.update((self.track_a_retired_ranges.len() as u32).to_be_bytes());
+        for r in &self.track_a_retired_ranges {
+            h.update(r.start_inclusive.to_be_bytes());
+            h.update(r.end_inclusive.to_be_bytes());
+        }
+        h.update((self.track_b_logs.len().saturating_sub(1) as u32).to_be_bytes());
+        for (&no, log) in self.track_b_logs.iter() {
+            if no != self.track_b_current_log {
+                h.update(no.to_be_bytes());
+                h.update(log.tree_size().to_be_bytes());
+                h.update(log.root_hash());
+            }
+        }
+        h.update((self.track_b_retired_ranges.len() as u32).to_be_bytes());
+        for r in &self.track_b_retired_ranges {
+            h.update(r.start_inclusive.to_be_bytes());
+            h.update(r.end_inclusive.to_be_bytes());
+        }
+        h.finalize().into()
+    }
+
+    pub fn ct_commitment_root(&self) -> [u8; 32] {
+        let la = self.current_log(MtcCaTrack::TrackAPublicWebPki);
+        let lb = self.current_log(MtcCaTrack::TrackBSovereignAgent);
+        let hist = self.historical_generations_digest();
+        if self.track_a_current_log == TRACK_A_INITIAL_LOG_NUMBER
+            && self.track_b_current_log == TRACK_B_INITIAL_LOG_NUMBER
+            && la.tree_size() == 0
+            && lb.tree_size() == 0
+            && hist == [0u8; 32]
+        {
+            return [0u8; 32];
+        }
+        let mut h = Sha256::new();
+        h.update(b"QTN-MTC-DUAL-TRACK-ROOT-V3|");
+        h.update(self.pen.to_be_bytes());
+        h.update(self.track_a_current_log.to_be_bytes());
+        h.update(la.tree_size().to_be_bytes());
+        h.update(la.root_hash());
+        h.update(self.track_b_current_log.to_be_bytes());
+        h.update(lb.tree_size().to_be_bytes());
+        h.update(lb.root_hash());
+        if hist != [0u8; 32] {
+            h.update(hist);
+        }
+        h.finalize().into()
+    }
+
+    pub fn rotate_to_next_log(&mut self, track: MtcCaTrack) -> Result<u16, String> {
+        let cur = self.current_log_number(track);
+        let max_no = match track {
+            MtcCaTrack::TrackAPublicWebPki => TRACK_A_MAX_LOG_NUMBER,
+            MtcCaTrack::TrackBSovereignAgent => TRACK_B_MAX_LOG_NUMBER,
+        };
+        if cur >= max_no {
+            return Err("MTC_LOG_NUMBER_EXHAUSTED_IN_TRACK_PARTITION".into());
+        }
+        let next = cur + 1;
+        let ca_id = track.ca_id(self.pen);
+        let was_frontier_only = self.current_log(track).is_frontier_only();
+        if self.base_dir.is_some() && !was_frontier_only {
+            self.current_log(track)
+                .persist_checkpoint_and_compact_wal(0, false)?;
+        }
+        let dir = if was_frontier_only {
+            None
+        } else {
+            self.base_dir
+                .as_ref()
+                .map(|b| Self::generation_dir(b, track, next))
+        };
+        let mut new_log = MtcTiledIssuanceLog::new(ca_id, track, next, dir)?;
+        if was_frontier_only {
+            new_log = new_log.to_frontier_only_clone();
+        }
+        match track {
+            MtcCaTrack::TrackAPublicWebPki => {
+                self.track_a_logs.insert(next, new_log);
+                self.track_a_current_log = next;
+            }
+            MtcCaTrack::TrackBSovereignAgent => {
+                self.track_b_logs.insert(next, new_log);
+                self.track_b_current_log = next;
+            }
+        }
+        self.persist_index()?;
+        self.persist_dual_commit_marker()?;
+        Ok(next)
+    }
+
+    // The retired index is already durable. Rename first so serving stops
+    // immediately. A later sweep retries interrupted physical deletion.
+    fn retire_directory(dir: &Path) {
+        let retired = dir.with_extension("retired");
+        if dir.exists() && fs::rename(dir, &retired).is_err() {
+            return;
+        }
+        if !retired.exists() {
+            return;
+        }
+        // One worker and a bounded set of outstanding paths across all stores.
+        // If full, a later sweep retries the already-renamed generation.
+        use std::sync::{mpsc, OnceLock};
+        static PENDING: Mutex<std::collections::BTreeSet<PathBuf>> =
+            Mutex::new(std::collections::BTreeSet::new());
+        static WORKER: OnceLock<Option<mpsc::SyncSender<PathBuf>>> = OnceLock::new();
+        let worker = WORKER.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<PathBuf>(64);
+            std::thread::Builder::new()
+                .name("mtc-prune".into())
+                .spawn(move || {
+                    while let Ok(path) = rx.recv() {
+                        let _ = fs::remove_dir_all(&path);
+                        PENDING.lock().unwrap().remove(&path);
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        });
+        if let Some(tx) = worker {
+            let mut pending = PENDING.lock().unwrap();
+            if pending.insert(retired.clone()) && tx.try_send(retired.clone()).is_err() {
+                pending.remove(&retired);
+            }
+        }
+    }
+
+    fn sweep_retired_directories(&self) {
+        let Some(ref base) = self.base_dir else {
+            return;
+        };
+        for (track, ranges) in [
+            (MtcCaTrack::TrackAPublicWebPki, &self.track_a_retired_ranges),
+            (MtcCaTrack::TrackBSovereignAgent, &self.track_b_retired_ranges),
+        ] {
+            for r in ranges {
+                let no = (r.start_inclusive >> 48) as u16;
+                if r.start_inclusive == ((no as u64) << 48)
+                    && r.end_inclusive == (((no as u64) << 48) | 0x0000_FFFF_FFFF_FFFF)
+                {
+                    let dir = Self::generation_dir(base, track, no);
+                    Self::retire_directory(&dir);
+                }
+            }
+        }
+    }
+
+    pub fn prune_expired_logs(
+        &mut self,
+        track: MtcCaTrack,
+        now_unix: u64,
+    ) -> Result<Vec<u16>, String> {
+        let cur_no = self.current_log_number(track);
+        let candidates: Vec<u16> = {
+            let logs = match track {
+                MtcCaTrack::TrackAPublicWebPki => &self.track_a_logs,
+                MtcCaTrack::TrackBSovereignAgent => &self.track_b_logs,
+            };
+            logs.iter()
+                .filter_map(|(&no, log)| {
+                    (no < cur_no && now_unix > log.max_not_after_unix).then_some(no)
+                })
+                .collect()
+        };
+        if candidates.is_empty() {
+            self.sweep_retired_directories();
+            return Ok(Vec::new());
+        }
+
+        let mut dirs_to_unlink = Vec::with_capacity(candidates.len());
+        {
+            let (logs, retired) = match track {
+                MtcCaTrack::TrackAPublicWebPki => {
+                    (&mut self.track_a_logs, &mut self.track_a_retired_ranges)
+                }
+                MtcCaTrack::TrackBSovereignAgent => {
+                    (&mut self.track_b_logs, &mut self.track_b_retired_ranges)
+                }
+            };
+            for &no in &candidates {
+                let start_s = (no as u64) << 48;
+                let end_s = start_s | 0x0000_FFFF_FFFF_FFFF;
+                let range = RevokedSerialRange::inclusive(start_s, end_s);
+                if !retired.contains(&range) {
+                    retired.push(range);
+                }
+                if let Some(removed) = logs.remove(&no) {
+                    if let Some(dir) = removed.log_dir.clone() {
+                        dirs_to_unlink.push(dir);
+                    }
+                }
+            }
+        }
+        self.persist_index()?;
+
+        for dir in dirs_to_unlink {
+            Self::retire_directory(&dir);
+        }
+        Ok(candidates)
+    }
+
+    #[inline]
+    pub fn is_disk_backed(&self) -> bool {
+        self.base_dir.is_some()
+    }
+
+    #[inline]
+    pub fn is_frontier_only(&self) -> bool {
+        self.track_a_logs.values().any(|l| l.is_frontier_only())
+            || self.track_b_logs.values().any(|l| l.is_frontier_only())
+    }
+
+    /// Returns an `O(1)` (`~4 KiB`) frontier-only mirror of this store with identical
+    /// `ct_commitment_root()`, `tree_size()`, and `frontier()`, holding zero entry wires (`R2-MT-02`).
+    pub fn to_frontier_only_clone(&self) -> Self {
+        Self {
+            pen: self.pen,
+            base_dir: None,
+            track_a_logs: self
+                .track_a_logs
+                .iter()
+                .map(|(&no, l)| (no, l.to_frontier_only_clone()))
+                .collect(),
+            track_a_current_log: self.track_a_current_log,
+            track_a_retired_ranges: self.track_a_retired_ranges.clone(),
+            track_b_logs: self
+                .track_b_logs
+                .iter()
+                .map(|(&no, l)| (no, l.to_frontier_only_clone()))
+                .collect(),
+            track_b_current_log: self.track_b_current_log,
+            track_b_retired_ranges: self.track_b_retired_ranges.clone(),
+        }
+    }
+
+    /// Encodes a compact `b"MTFO"` frontier-only snapshot (`O(generations)`, zero entry wires; `R2-MT-02`).
+    pub fn to_frontier_only_bytes(&self) -> Result<Vec<u8>, String> {
+        let export_gens = |map: &Generations| -> Vec<FrontierOnlyGenCbor> {
+            map.iter()
+                .map(|(&no, log)| FrontierOnlyGenCbor {
+                    log_number: no,
+                    tree_size: log.frontier.tree_size,
+                    frontier_peaks: log.frontier.peaks.to_vec(),
+                    max_not_after_unix: log.max_not_after_unix,
+                })
+                .collect()
+        };
+        let snap = FrontierOnlyDualTrackStoreCbor {
+            pen: self.pen,
+            track_a_current_log: self.track_a_current_log,
+            track_a_retired_ranges: self.track_a_retired_ranges.clone(),
+            track_a_generations: export_gens(&self.track_a_logs),
+            track_b_current_log: self.track_b_current_log,
+            track_b_retired_ranges: self.track_b_retired_ranges.clone(),
+            track_b_generations: export_gens(&self.track_b_logs),
+        };
+        let body = cbor2::to_canonical_vec(&snap)
+            .map_err(|e| format!("ENCODE_MTC_FRONTIER_ONLY: {e}"))?;
+        let mut out = Vec::with_capacity(4 + body.len());
+        out.extend_from_slice(b"MTFO");
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+
+    /// Decodes a `b"MTFO"` frontier-only snapshot if `bytes` starts with `b"MTFO"` (`R2-MT-02`).
+    pub fn from_frontier_only_bytes(bytes: &[u8]) -> Result<Option<Self>, String> {
+        if !bytes.starts_with(b"MTFO") {
+            return Ok(None);
+        }
+        let snap: FrontierOnlyDualTrackStoreCbor = cbor2::from_slice(&bytes[4..])
+            .map_err(|e| format!("DECODE_MTC_FRONTIER_ONLY: {e}"))?;
+        let restore_gens = |track: MtcCaTrack,
+                            gens: Vec<FrontierOnlyGenCbor>,
+                            cur_no: u16|
+         -> Result<Generations, String> {
+            let ca_id = track.ca_id(snap.pen);
+            let mut out = Generations::default();
+            for g in gens {
+                if !track.allows_log_number(g.log_number) || g.frontier_peaks.len() != 48 {
+                    return Err("INVALID_FRONTIER_ONLY_GEN".into());
+                }
+                let mut peaks = [ByteArray::new([0u8; 32]); 48];
+                for (i, p) in g.frontier_peaks.into_iter().enumerate() {
+                    peaks[i] = p;
+                }
+                out.insert(
+                    g.log_number,
+                    MtcTiledIssuanceLog {
+                        ca_id: ca_id.clone(),
+                        track,
+                        log_number: g.log_number,
+                        frontier: MtcSingleLogFrontier {
+                            log_number: g.log_number,
+                            tree_size: g.tree_size,
+                            peaks,
+                        },
+                        tail_hash_tiles: core::array::from_fn(|_| Vec::new()),
+                        tail_entries: Vec::new(),
+                        mem_hash_tiles: Default::default(),
+                        mem_entry_tiles: Default::default(),
+                        disk_cache: Arc::new(Mutex::new(BoundedTileLruCache::default())),
+                        fsync_ops: Arc::new(AtomicU64::new(0)),
+                        max_not_after_unix: g.max_not_after_unix,
+                        latest_checkpoint: None,
+                        checkpoint_bodies: Default::default(),
+                        landmarks_body: Default::default(),
+                        append_file: Default::default(),
+                        recent_checkpoints: Vec::new(),
+                        landmarks: Arc::new(MtcLandmarkBundle::new(g.log_number)),
+                        log_dir: None,
+                        frontier_only: true,
+                    },
+                );
+            }
+            if !out.contains_key(&cur_no) {
+                return Err("FRONTIER_ONLY_MISSING_CURRENT_GEN".into());
+            }
+            Ok(out)
+        };
+        Ok(Some(Self {
+            pen: snap.pen,
+            base_dir: None,
+            track_a_logs: restore_gens(
+                MtcCaTrack::TrackAPublicWebPki,
+                snap.track_a_generations,
+                snap.track_a_current_log,
+            )?,
+            track_a_current_log: snap.track_a_current_log,
+            track_a_retired_ranges: snap.track_a_retired_ranges,
+            track_b_logs: restore_gens(
+                MtcCaTrack::TrackBSovereignAgent,
+                snap.track_b_generations,
+                snap.track_b_current_log,
+            )?,
+            track_b_current_log: snap.track_b_current_log,
+            track_b_retired_ranges: snap.track_b_retired_ranges,
+        }))
+    }
+
+    /// Inspects a `b"MTDA"` disk-anchor payload without requiring a tile directory, returning
+    /// `(track_a_current_log, track_b_current_log, track_a_retired, track_b_retired)` so in-memory
+    /// journal replay can skip pruned generations and align rotations before applying metadata (`M08`).
+    #[allow(clippy::type_complexity)]
+    pub fn inspect_disk_anchor_layout(
+        anchor_bytes: &[u8],
+    ) -> Result<Option<(u16, u16, Vec<RevokedSerialRange>, Vec<RevokedSerialRange>)>, String> {
+        if !anchor_bytes.starts_with(b"MTDA") {
+            return Ok(None);
+        }
+        let anchor: DiskDualTrackStoreAnchorCbor = cbor2::from_slice(&anchor_bytes[4..])
+            .map_err(|e| format!("DECODE_MTC_DISK_ANCHOR: {e}"))?;
+        Ok(Some((
+            anchor.track_a_current_log,
+            anchor.track_b_current_log,
+            anchor.track_a_retired_ranges,
+            anchor.track_b_retired_ranges,
+        )))
+    }
+
+    /// Removes a retired/pruned log generation in memory (used during journal replay when an
+    /// in-memory store skips previously pruned generations; `M08`).
+    pub fn drop_retired_generation_in_memory(
+        &mut self,
+        track: MtcCaTrack,
+        log_number: u16,
+        range: RevokedSerialRange,
+    ) {
+        let (logs, retired) = match track {
+            MtcCaTrack::TrackAPublicWebPki => {
+                (&mut self.track_a_logs, &mut self.track_a_retired_ranges)
+            }
+            MtcCaTrack::TrackBSovereignAgent => {
+                (&mut self.track_b_logs, &mut self.track_b_retired_ranges)
+            }
+        };
+        logs.remove(&log_number);
+        if !retired.contains(&range) {
+            retired.push(range);
+        }
+    }
+
+    /// Exports an `O(1)` lightweight disk-anchor reference (`< 1 KiB`, zero entry wires) when this
+    /// dual-track store is backed by an on-disk `mtc_tiles` directory (`MT-02`).
+    pub fn to_disk_anchor_bytes(&self) -> Result<Vec<u8>, String> {
+        let export_gens = |map: &Generations| -> Vec<DiskGenerationAnchorCbor> {
+            map.iter()
+                .map(|(&no, log)| DiskGenerationAnchorCbor {
+                    log_number: no,
+                    tree_size: log.tree_size(),
+                    root_hash: ByteArray::new(log.root_hash()),
+                    max_not_after_unix: log.max_not_after_unix,
+                    latest_checkpoint: log.latest_checkpoint.clone(),
+                    landmarks: (*log.landmarks).clone(),
+                    recent_checkpoints: log
+                        .recent_checkpoints
+                        .iter()
+                        .map(|cp| (**cp).clone())
+                        .collect(),
+                })
+                .collect()
+        };
+        let anchor = DiskDualTrackStoreAnchorCbor {
+            pen: self.pen,
+            track_a_current_log: self.track_a_current_log,
+            track_a_retired_ranges: self.track_a_retired_ranges.clone(),
+            track_a_generations: export_gens(&self.track_a_logs),
+            track_b_current_log: self.track_b_current_log,
+            track_b_retired_ranges: self.track_b_retired_ranges.clone(),
+            track_b_generations: export_gens(&self.track_b_logs),
+        };
+        let body = cbor2::to_canonical_vec(&anchor)
+            .map_err(|e| format!("ENCODE_MTC_DISK_ANCHOR: {e}"))?;
+        let mut out = Vec::with_capacity(4 + body.len());
+        out.extend_from_slice(b"MTDA");
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+
+    /// Opens `base_dir` in `O(log N + Δ_wal)` and reconciles any crash-tail entries / checkpoints
+    /// against `anchor_bytes` if `anchor_bytes` is a `b"MTDA"` disk-anchor reference (`MT-02`).
+    /// Returns `Ok(None)` if `anchor_bytes` is a portable in-memory snapshot instead.
+    pub fn open_and_reconcile_disk_anchor(
+        base_dir: PathBuf,
+        anchor_bytes: &[u8],
+    ) -> Result<Option<Self>, String> {
+        if !anchor_bytes.starts_with(b"MTDA") {
+            return Ok(None);
+        }
+        let anchor: DiskDualTrackStoreAnchorCbor = cbor2::from_slice(&anchor_bytes[4..])
+            .map_err(|e| format!("DECODE_MTC_DISK_ANCHOR: {e}"))?;
+        let mut store = Self::open_or_init(base_dir, anchor.pen)?;
+        store.apply_disk_anchor_reconcile(anchor, true)?;
+        Ok(Some(store))
+    }
+
+    /// Re-applies checkpoint / landmark / retired-range metadata from a `b"MTDA"` disk anchor
+    /// onto an already-replayed disk store (`MT-02`).
+    pub fn apply_disk_anchor_meta(&mut self, anchor_bytes: &[u8]) -> Result<(), String> {
+        if !anchor_bytes.starts_with(b"MTDA") {
+            return Ok(());
+        }
+        let anchor: DiskDualTrackStoreAnchorCbor = cbor2::from_slice(&anchor_bytes[4..])
+            .map_err(|e| format!("DECODE_MTC_DISK_ANCHOR: {e}"))?;
+        self.apply_disk_anchor_reconcile(anchor, false)
+    }
+
+    fn apply_disk_anchor_reconcile(
+        &mut self,
+        anchor: DiskDualTrackStoreAnchorCbor,
+        allow_truncate: bool,
+    ) -> Result<(), String> {
+        if anchor.pen != self.pen {
+            return Err("MTC_DISK_ANCHOR_PEN_MISMATCH".into());
+        }
+        self.track_a_current_log = anchor.track_a_current_log;
+        self.track_a_retired_ranges = anchor.track_a_retired_ranges;
+        self.track_b_current_log = anchor.track_b_current_log;
+        self.track_b_retired_ranges = anchor.track_b_retired_ranges;
+
+        for (track, gens) in [
+            (MtcCaTrack::TrackAPublicWebPki, anchor.track_a_generations),
+            (MtcCaTrack::TrackBSovereignAgent, anchor.track_b_generations),
+        ] {
+            let map = match track {
+                MtcCaTrack::TrackAPublicWebPki => &mut self.track_a_logs,
+                MtcCaTrack::TrackBSovereignAgent => &mut self.track_b_logs,
+            };
+            for g in gens {
+                let Some(log) = map.get_mut(&g.log_number) else {
+                    return Err(format!(
+                        "MTC_DISK_ANCHOR_MISSING_ON_DISK_GENERATION: track={} log={}",
+                        track.slug(),
+                        g.log_number
+                    ));
+                };
+                if log.tree_size() > g.tree_size {
+                    if !allow_truncate {
+                        return Err("MTC_DISK_ANCHOR_UNEXPECTED_EXTRA_ENTRIES".into());
+                    }
+                    // Crash occurred after `mtc_tiles/append.wal` flush before `state.cbor`/`gateway.wal`:
+                    // roll back uncommitted tail entries before replaying `gateway.wal`.
+                    if log.landmarks.latest_tree_size() > g.tree_size {
+                        log.landmarks = Arc::new(g.landmarks.clone());
+                    }
+                    log.truncate_to_size(g.tree_size)?;
+                } else if log.tree_size() < g.tree_size {
+                    return Err(format!(
+                        "MTC_DISK_ANCHOR_TRUNCATED_ON_DISK_GENERATION: expected {}, found {}",
+                        g.tree_size,
+                        log.tree_size()
+                    ));
+                }
+                if log.root_hash() != *g.root_hash {
+                    return Err("MTC_DISK_ANCHOR_ROOT_HASH_MISMATCH".into());
+                }
+                log.max_not_after_unix = g.max_not_after_unix.max(log.max_not_after_unix);
+                log.latest_checkpoint = g.latest_checkpoint;
+                log.checkpoint_bodies = Default::default();
+                log.landmarks_body = Default::default();
+                log.recent_checkpoints = g.recent_checkpoints.into_iter().map(Arc::new).collect();
+                log.landmarks = Arc::new(g.landmarks);
+                log.validate_landmarks_and_checkpoint_integrity()?;
+                if log.log_dir.is_some() {
+                    log.persist_checkpoint_and_compact_wal(0, false)?;
+                }
+            }
+        }
+        self.persist_index()?;
+        self.persist_dual_commit_marker()?;
+        Ok(())
+    }
+
+    pub fn to_portable_snapshot_bytes(&self) -> Result<Vec<u8>, String> {
+        let export_gens = |map: &Generations| -> Result<Vec<PortableGenerationSnapshot>, String> {
+            let mut out = Vec::with_capacity(map.len());
+            for (&no, log) in map.iter() {
+                let all_wires = log.collect_all_entry_wires_up_to(log.tree_size())?;
+                out.push(PortableGenerationSnapshot {
+                    log_number: no,
+                    encoded_entries: all_wires.into_iter().map(ByteBuf::from).collect(),
+                    max_not_after_unix: log.max_not_after_unix,
+                    latest_checkpoint: log.latest_checkpoint.clone(),
+                    landmarks: (*log.landmarks).clone(),
+                    recent_checkpoints: log
+                        .recent_checkpoints
+                        .iter()
+                        .map(|cp| (**cp).clone())
+                        .collect(),
+                });
+            }
+            Ok(out)
+        };
+        let snap = PortableDualTrackStoreSnapshot {
+            pen: self.pen,
+            track_a_current_log: self.track_a_current_log,
+            track_a_retired_ranges: self.track_a_retired_ranges.clone(),
+            track_a_generations: export_gens(&self.track_a_logs)?,
+            track_b_current_log: self.track_b_current_log,
+            track_b_retired_ranges: self.track_b_retired_ranges.clone(),
+            track_b_generations: export_gens(&self.track_b_logs)?,
+        };
+        cbor2::to_canonical_vec(&snap).map_err(|e| format!("ENCODE_MTC_STORE_SNAPSHOT: {e}"))
+    }
+
+    pub fn from_portable_snapshot_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let snap: PortableDualTrackStoreSnapshot =
+            cbor2::from_slice(bytes).map_err(|e| format!("DECODE_MTC_STORE_SNAPSHOT: {e}"))?;
+        if !MtcCaTrack::TrackAPublicWebPki.allows_log_number(snap.track_a_current_log)
+            || !MtcCaTrack::TrackBSovereignAgent.allows_log_number(snap.track_b_current_log)
+        {
+            return Err("MTC_STORE_SNAPSHOT_INVALID_CURRENT_LOG_PARTITION".into());
+        }
+        let restore_gens = |track: MtcCaTrack,
+                            gens: Vec<PortableGenerationSnapshot>,
+                            current_no: u16|
+         -> Result<Generations, String> {
+            let ca_id = track.ca_id(snap.pen);
+            let mut out = Generations::default();
+            for g in gens {
+                if !track.allows_log_number(g.log_number) || out.contains_key(&g.log_number) {
+                    return Err("MTC_STORE_SNAPSHOT_INVALID_OR_DUPLICATE_GENERATION".into());
+                }
+                let mut log = MtcTiledIssuanceLog::new(ca_id.clone(), track, g.log_number, None)?;
+                let mut wires = Vec::with_capacity(g.encoded_entries.len());
+                let mut leaves = Vec::with_capacity(g.encoded_entries.len());
+                let mut recomputed_max_na = 0u64;
+                for raw in g.encoded_entries {
+                    let v = raw.into_vec();
+                    let entry = MtcLogEntry::decode(&v)?;
+                    if let MtcLogEntryPayload::TbsCertEntry(ref tbs) = entry.payload {
+                        if tbs.issuer_ca_id()? != ca_id {
+                            return Err("MTC_STORE_SNAPSHOT_ENTRY_CA_ID_MISMATCH".into());
+                        }
+                        let (_, na) = tbs.validity_unix()?;
+                        recomputed_max_na = recomputed_max_na.max(na);
+                    }
+                    leaves.push(mtc_leaf_hash(&v));
+                    wires.push(v);
+                }
+                if !wires.is_empty() {
+                    let _ = log.ingest_validated_batch_in_memory(
+                        &wires,
+                        &leaves,
+                        g.max_not_after_unix.max(recomputed_max_na),
+                        false,
+                    )?;
+                } else {
+                    log.max_not_after_unix = g.max_not_after_unix;
+                }
+                log.latest_checkpoint = g.latest_checkpoint;
+                log.checkpoint_bodies = Default::default();
+                log.landmarks_body = Default::default();
+                log.recent_checkpoints = g.recent_checkpoints.into_iter().map(Arc::new).collect();
+                log.landmarks = Arc::new(g.landmarks);
+                log.validate_landmarks_and_checkpoint_integrity()?;
+                out.insert(g.log_number, log);
+            }
+            if !out.contains_key(&current_no) {
+                return Err("MTC_STORE_SNAPSHOT_MISSING_CURRENT_GENERATION".into());
+            }
+            Ok(out)
+        };
+        let track_a_logs = restore_gens(
+            MtcCaTrack::TrackAPublicWebPki,
+            snap.track_a_generations,
+            snap.track_a_current_log,
+        )?;
+        let track_b_logs = restore_gens(
+            MtcCaTrack::TrackBSovereignAgent,
+            snap.track_b_generations,
+            snap.track_b_current_log,
+        )?;
+        Ok(Self {
+            pen: snap.pen,
+            base_dir: None,
+            track_a_logs,
+            track_a_current_log: snap.track_a_current_log,
+            track_a_retired_ranges: snap.track_a_retired_ranges,
+            track_b_logs,
+            track_b_current_log: snap.track_b_current_log,
+            track_b_retired_ranges: snap.track_b_retired_ranges,
+        })
+    }
+
+    pub fn frontier(&self) -> MtcDualTrackFrontier {
+        MtcDualTrackFrontier {
+            pen: self.pen,
+            track_a: self.current_log(MtcCaTrack::TrackAPublicWebPki).frontier(),
+            track_b: self.current_log(MtcCaTrack::TrackBSovereignAgent).frontier(),
+            historical_generations_digest: self.historical_generations_digest(),
+        }
+    }
+
+    #[inline]
+    pub fn total_active_entries(&self) -> u64 {
+        self.current_log(MtcCaTrack::TrackAPublicWebPki).tree_size()
+            + self.current_log(MtcCaTrack::TrackBSovereignAgent).tree_size()
+    }
+}
