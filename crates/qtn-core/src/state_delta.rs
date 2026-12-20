@@ -50,6 +50,8 @@ pub const NS_THRESHOLD_HISTORY: &str = "THIST";
 pub const NS_SYSOP: &str = "SYSOP";
 pub const NS_BEACON_BUF: &str = "BBUF";
 pub const NS_BEACON: &str = "BEACON";
+pub const NS_APP_COLLECTION: &str = "APPC";
+pub const NS_APP_RECORD: &str = "APPR";
 pub const NS_VETKD_KEY: &str = "VK";
 
 /// Authenticated directory summary key under `NS_VETKD_KEY` (`id = [0]`).
@@ -99,6 +101,8 @@ const TAG_BEACON: u8 = 0x11;
 const TAG_VETKD_BUDGET: u8 = 0x12;
 const TAG_VETKD_MASTER: u8 = 0x13;
 const TAG_VETKD_DIRECTORY: u8 = 0x14;
+pub const TAG_APP_COLLECTION: u8 = 0x15;
+pub const TAG_APP_RECORD: u8 = 0x16;
 
 /// Computes the canonical 32-byte `QtnStateDb` key `Sha256("QTN-STATE-V8|<ns>|" || canonical_id)`.
 pub fn state_db_key(ns: &str, canonical_id: &[u8]) -> Hash256 {
@@ -354,6 +358,7 @@ pub struct GlobalEconomicsState {
     pub cumulative_burned_uqtn: u64,
     pub cumulative_slashed_uqtn: u64,
     pub total_gas_supply: u64,
+    pub qvsp: Option<crate::qvsp::QvspEconomics>,
     pub cumulative_gas_minted: u64,
     pub cumulative_gas_consumed: u64,
     pub cumulative_gas_refunded: u64,
@@ -794,9 +799,16 @@ struct GlobalEconomicsStateWire {
     #[cbor(key = 39)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     seeded_beacon_round: Option<(u64, u64)>,
+    #[cbor(key = 40)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    qvsp: Option<crate::qvsp::QvspEconomics>,
 }
 
 impl GlobalEconomicsState {
+    pub fn liquid_gas_supply(&self) -> u64 {
+        crate::qvsp::liquid_gas_supply(self.total_gas_supply, self.qvsp)
+    }
+
     pub fn require_frozen_beacon(
         &self,
         height: u64,
@@ -821,7 +833,11 @@ impl GlobalEconomicsState {
     }
 
     pub fn to_canonical_bytes_into(&self, out: &mut Vec<u8>) -> Result<(), String> {
+        if let Some(q) = self.qvsp {
+            q.validate(self.height, self.total_gas_supply)?;
+        }
         let wire = GlobalEconomicsStateWire {
+            qvsp: self.qvsp,
             height: self.height,
             last_block_timestamp_ms: self.last_block_timestamp_ms,
             total_liquid_and_locked_supply_uqtn: self.total_liquid_and_locked_supply_uqtn,
@@ -859,7 +875,11 @@ impl GlobalEconomicsState {
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, String> {
         let wire: GlobalEconomicsStateWire =
             cbor2::from_slice(bytes).map_err(|e| format!("decode GlobalEconomicsState: {e}"))?;
+        if let Some(q) = wire.qvsp {
+            q.validate(wire.height, wire.total_gas_supply)?;
+        }
         Ok(Self {
+            qvsp: wire.qvsp,
             height: wire.height,
             last_block_timestamp_ms: wire.last_block_timestamp_ms,
             total_liquid_and_locked_supply_uqtn: wire.total_liquid_and_locked_supply_uqtn,
@@ -1111,6 +1131,7 @@ pub fn encode_vetkd_directory_value(dir: &VetKdDirectorySummary) -> Result<Vec<u
 #[derive(Clone, Debug)]
 pub enum DecodedStateEntry {
     Global(GlobalEconomicsState),
+    App(crate::qvsp::AppValue),
     VetKdBudget(crate::pq_vetkd::lifecycle::MasterBudget),
     VetKdMaster(VetKdMasterRecord),
     VetKdDirectory(VetKdDirectorySummary),
@@ -1168,6 +1189,13 @@ pub fn decode_state_db_entry(
         return Err("corrupt QtnStateDb entry: empty value".into());
     };
     match tag {
+        TAG_APP_COLLECTION | TAG_APP_RECORD => {
+            let value = crate::qvsp::AppValue::decode(raw)?;
+            if &value.key()? != expected_key {
+                return Err("QVSP preimage mismatch".into());
+            }
+            Ok(DecodedStateEntry::App(value))
+        }
         TAG_VETKD_BUDGET => {
             let b: crate::pq_vetkd::lifecycle::MasterBudget =
                 cbor2::from_slice(body).map_err(|e| format!("decode VK budget: {e}"))?;
@@ -1453,6 +1481,7 @@ pub struct ExternalBlockCommitments {
 /// lifecycle transition events for explorer/audit consumers).
 #[derive(Clone, Debug)]
 pub struct StateDelta {
+    pub app_rows: BTreeMap<Hash256, Option<crate::qvsp::AppValue>>,
     pub global_economics: GlobalEconomicsState,
     pub accounts: BTreeMap<AccountId, Option<PasskeyAccountState>>,
     pub delegations: BTreeMap<(AccountId, AccountId), Option<u64>>,
@@ -1482,6 +1511,21 @@ pub struct StateDelta {
 }
 
 impl StateDelta {
+    pub(crate) fn validate_app_keys(&self) -> Result<(), String> {
+        let g = &self.global_economics;
+        if !self.app_rows.is_empty() && !g.qvsp.is_some_and(|q| g.height >= q.activation_height) {
+            return Err("QVSP delta before activation".into());
+        }
+        for (key, row) in &self.app_rows {
+            if let Some(value) = row {
+                if value.key()? != *key {
+                    return Err("QVSP delta key mismatch".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Encodes all mutations in this delta into a deterministically key-sorted batch of
     /// `(QtnStateDb key, Option<encoded value>)` operations (`None` = delete).
     pub fn to_kv_writes(&self) -> Result<Vec<(Hash256, Option<Vec<u8>>)>, String> {
@@ -1623,6 +1667,13 @@ impl StateDelta {
                 vetkd_directory_state_key(),
                 Some(encode_vetkd_directory_value(dir)?),
             );
+        }
+        self.validate_app_keys()?;
+        for (key, row) in &self.app_rows {
+            let value = row.as_ref().map(|v| v.encode()).transpose()?;
+            if writes.insert(*key, value).is_some() {
+                return Err("QVSP delta collision".into());
+            }
         }
         Ok(writes.into_iter().collect())
     }
@@ -1909,4 +1960,59 @@ pub fn fold_standalone_append_root(domain: &[u8], prev_root: &Hash256, count: u6
     h.update((payload.len() as u64).to_be_bytes());
     h.update(payload);
     h.finalize().into()
+}
+
+#[test]
+fn qvsp_state_registry_has_unique_namespaces_and_tags() {
+    let namespaces = [
+        NS_GLOBAL,
+        NS_ACCT,
+        NS_DELEG,
+        NS_RVOTE,
+        NS_CERT,
+        NS_IDENT,
+        NS_DACME,
+        NS_SIGNER,
+        NS_COMM,
+        NS_SLASH,
+        NS_REWARD,
+        NS_SYSCALL,
+        NS_RECEIPT,
+        NS_THRESHOLD_HISTORY,
+        NS_SYSOP,
+        NS_BEACON_BUF,
+        NS_BEACON,
+        NS_APP_COLLECTION,
+        NS_APP_RECORD,
+        NS_VETKD_KEY,
+    ];
+    let tags = [
+        TAG_GLOBAL,
+        TAG_ACCT,
+        TAG_DELEG,
+        TAG_RVOTE,
+        TAG_CERT,
+        TAG_IDENT,
+        TAG_DACME,
+        TAG_SIGNER,
+        TAG_COMM,
+        TAG_SLASH,
+        TAG_REWARD,
+        TAG_SYSCALL,
+        TAG_RECEIPT,
+        TAG_THRESHOLD_HISTORY,
+        TAG_SYSOP,
+        TAG_BEACON_BUF,
+        TAG_BEACON,
+        TAG_VETKD_BUDGET,
+        TAG_VETKD_MASTER,
+        TAG_VETKD_DIRECTORY,
+        TAG_APP_COLLECTION,
+        TAG_APP_RECORD,
+    ];
+    assert_eq!(std::collections::BTreeSet::from(namespaces).len(), 20);
+    assert_eq!(
+        std::collections::BTreeSet::from(tags),
+        (1..=0x16).collect()
+    );
 }

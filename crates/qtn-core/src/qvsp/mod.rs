@@ -1,0 +1,187 @@
+//! Wave Q0 of RFC-003. Only an explicitly scheduled ledger accepts the
+//! owner-only profile. Broader policies, modules and public APIs belong to Q1+.
+use crate::{
+    chain_kernel::{
+        AccountId, AccountState, CosePasskeyAlg, SignedPasskeyTx, SystemPrimitivePayload,
+    },
+    mtc_plants::{Hash256, OverlayMap},
+    state_delta::{
+        acct_state_key, global_state_key, state_db_key, NS_APP_COLLECTION, NS_APP_RECORD,
+        TAG_APP_COLLECTION, TAG_APP_RECORD,
+    },
+};
+use cbor2::Cbor;
+use serde_bytes::{ByteArray, ByteBuf};
+use std::collections::{BTreeMap, BTreeSet};
+
+mod execution;
+mod state;
+mod transaction;
+pub(crate) use execution::Position;
+pub use state::*;
+pub use transaction::*;
+
+pub const MAX_APP_RECORD_WIRE_BYTES: usize = 4096;
+pub const STORAGE_BOND_BYTES_PER_GAS: u64 = 128;
+
+fn encode(value: &impl serde::Serialize) -> Result<Vec<u8>, String> {
+    cbor2::to_canonical_vec(value).map_err(|e| format!("QVSP CBOR: {e}"))
+}
+
+pub(crate) fn zero(x: &u64) -> bool {
+    *x == 0
+}
+
+/// The absence of this extension preserves pre-Q0 state bytes and disables
+/// application transactions. The schedule is part of the authenticated state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
+pub struct QvspEconomics {
+    #[cbor(key = 1)]
+    pub activation_height: u64,
+    #[cbor(key = 2)]
+    pub next_collection_instance_id: u64,
+    #[cbor(key = 3)]
+    pub locked_storage_gas_supply: u64,
+}
+
+impl QvspEconomics {
+    fn at_height(activation_height: u64) -> Self {
+        Self {
+            activation_height,
+            next_collection_instance_id: 1,
+            locked_storage_gas_supply: 0,
+        }
+    }
+
+    pub fn validate(self, height: u64, total: u64) -> Result<(), String> {
+        if self.activation_height == 0
+            || self.next_collection_instance_id == 0
+            || self.locked_storage_gas_supply > total
+            || (height < self.activation_height && self != Self::at_height(self.activation_height))
+        {
+            return Err("invalid QVSP economics".into());
+        }
+        Ok(())
+    }
+}
+
+impl crate::chain_kernel::ChainLedgerSnapshot {
+    /// Configure an isolated test chain before its genesis commitment is computed.
+    /// A running network cannot opt in by changing a transaction or a local flag.
+    pub fn schedule_qvsp(&mut self, activation_height: u64) -> Result<(), String> {
+        if self.height != 0
+            || activation_height == 0
+            || self.qvsp.is_some()
+            || !self.app_rows.is_empty()
+            || self.accounts.iter().any(|a| a.locked_storage_gas != 0)
+        {
+            return Err("QVSP requires a clean, unscheduled genesis".into());
+        }
+        self.qvsp = Some(QvspEconomics::at_height(activation_height));
+        Ok(())
+    }
+}
+
+/// Liquid supply is uniquely committed by the total and the locked balance.
+/// A single source of truth also covers ordinary burns, fees and refunds.
+pub(crate) fn liquid_gas_supply(total: u64, qvsp: Option<QvspEconomics>) -> u64 {
+    total
+        .checked_sub(qvsp.map_or(0, |q| q.locked_storage_gas_supply))
+        .expect("validated QVSP supply")
+}
+
+pub fn storage_gas_bond(payload_bytes: u64, permanent: bool) -> Result<u64, String> {
+    payload_bytes
+        .checked_add(128)
+        .and_then(|n| {
+            n.div_ceil(STORAGE_BOND_BYTES_PER_GAS)
+                .checked_mul(if permanent { 2 } else { 1 })
+        })
+        .ok_or_else(|| "QVSP bond overflow".into())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub enum NamespaceOwner {
+    Account {
+        #[cbor(key = 1)]
+        owner_account: AccountId,
+    },
+    SystemAuthority {
+        #[cbor(key = 2)]
+        authority_slug: String,
+    },
+}
+
+fn push_slug(p: &mut Vec<u8>, slug: &str) -> Result<(), String> {
+    let valid = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    if !(1..=32).contains(&slug.len())
+        || !valid(slug.as_bytes()[0])
+        || !slug.bytes().all(|b| valid(b) || matches!(b, b'_' | b'-'))
+    {
+        return Err("invalid QVSP slug".into());
+    }
+    p.extend_from_slice(&(slug.len() as u16).to_be_bytes());
+    p.extend_from_slice(slug.as_bytes());
+    Ok(())
+}
+
+fn prefix(owner: &NamespaceOwner, slug: &str) -> Result<Vec<u8>, String> {
+    let mut p = Vec::with_capacity(69);
+    match owner {
+        NamespaceOwner::Account { owner_account } if !owner_account.is_system_reserved() => {
+            p.push(1);
+            p.extend_from_slice(owner_account.as_bytes());
+        }
+        NamespaceOwner::SystemAuthority { authority_slug } => {
+            p.push(2);
+            push_slug(&mut p, authority_slug)?;
+        }
+        _ => return Err("reserved QVSP owner".into()),
+    }
+    push_slug(&mut p, slug)?;
+    Ok(p)
+}
+
+pub fn app_collection_state_key(owner: &NamespaceOwner, slug: &str) -> Result<Hash256, String> {
+    Ok(state_db_key(NS_APP_COLLECTION, &prefix(owner, slug)?))
+}
+
+pub const FORMAL_SLOT: u8 = 0;
+pub const STAGED_SLOT: u8 = 1;
+
+pub fn app_record_state_key(
+    owner: &NamespaceOwner,
+    slug: &str,
+    slot: u8,
+    key: &[u8],
+) -> Result<Hash256, String> {
+    if !matches!(slot, FORMAL_SLOT | STAGED_SLOT) || !(1..=128).contains(&key.len()) {
+        return Err("invalid QVSP slot or record key".into());
+    }
+    let mut p = prefix(owner, slug)?;
+    p.push(slot);
+    p.extend_from_slice(&(key.len() as u16).to_be_bytes());
+    p.extend_from_slice(key);
+    Ok(state_db_key(NS_APP_RECORD, &p))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct CollectionRef {
+    #[cbor(key = 1)]
+    pub ns_owner: NamespaceOwner,
+    #[cbor(key = 2)]
+    pub collection_slug: String,
+    #[cbor(key = 3)]
+    pub expected_instance_id: u64,
+    #[cbor(key = 4)]
+    pub expected_policy_seq: u64,
+}
+
+impl CollectionRef {
+    pub fn key(&self) -> Result<Hash256, String> {
+        app_collection_state_key(&self.ns_owner, &self.collection_slug)
+    }
+    pub fn record_key(&self, slot: u8, key: &[u8]) -> Result<Hash256, String> {
+        app_record_state_key(&self.ns_owner, &self.collection_slug, slot, key)
+    }
+}

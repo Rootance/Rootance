@@ -4464,6 +4464,7 @@ mod tests {
             cumulative_burned_uqtn: 0,
             cumulative_slashed_uqtn: 0,
             total_gas_supply: 0,
+            qvsp: None,
             cumulative_gas_minted: 0,
             cumulative_gas_consumed: 0,
             cumulative_gas_refunded: 0,

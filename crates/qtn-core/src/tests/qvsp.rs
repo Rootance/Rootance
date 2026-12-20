@@ -1,0 +1,756 @@
+//! End-to-end Q0 fixtures use only explicitly opted-in, in-memory chains.
+use super::{
+    boot_headless_replica_from, boot_headless_test_chain, headless_gateway_randao,
+    keygen_ml_dsa_65, test_faucet_opening,
+};
+use crate::{
+    block::StoredCanonicalBlock,
+    chain_kernel::{
+        derive_account_id, sign_passkey_tx_for_chain, AccountId, ChainAuthSnapshot,
+        ChainLedgerSnapshot, CosePasskeyAlg, QuantumTrustChain, SignedPasskeyTx,
+        SystemPrimitivePayload, MICRO_QTN,
+    },
+    qvsp::*,
+    stable_codec::{from_compact_slice, to_canonical_compact_vec},
+    state_delta::*,
+    system_ops::SystemOp,
+};
+use fips204::{
+    ml_dsa_65,
+    traits::{SerDes, Signer},
+};
+use rand::SeedableRng;
+use rand_chacha::ChaCha20Rng;
+use sha2::{Digest, Sha256};
+
+const PROPOSER: AccountId = AccountId::GATEWAY_PROPOSER;
+
+struct User(AccountId, ml_dsa_65::PrivateKey);
+impl User {
+    fn fund(chain: &mut QuantumTrustChain, seed: u64) -> Self {
+        let (pk, sk) = keygen_ml_dsa_65(&mut ChaCha20Rng::seed_from_u64(seed));
+        let bytes = pk.into_bytes();
+        let id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &bytes, 0);
+        let opening = test_faucet_opening(&chain.chain_id, id, "k", &bytes, &sk, true);
+        chain
+            .apply_system_op(SystemOp::FaucetCredit {
+                account: id,
+                opening: Some(opening),
+                add_bond_uqtn: 20 * MICRO_QTN,
+                add_liquid_uqtn: 100 * MICRO_QTN,
+                add_gas: 500,
+            })
+            .unwrap();
+        Self(id, sk)
+    }
+    fn sign(&self, c: &QuantumTrustChain, nonce: u64, request: QvspRequest) -> SignedPasskeyTx {
+        sign_passkey_tx_for_chain(
+            &c.chain_id,
+            self.0,
+            "k",
+            nonce,
+            SystemPrimitivePayload::Qvsp {
+                request: Box::new(request),
+            },
+            Some(&self.1),
+            None,
+        )
+    }
+    fn request(&self, slug: &str, id: u64, action: QvspAction) -> QvspRequest {
+        QvspRequest {
+            target: CollectionRef {
+                ns_owner: NamespaceOwner::Account {
+                    owner_account: self.0,
+                },
+                collection_slug: slug.into(),
+                expected_instance_id: id,
+                expected_policy_seq: u64::from(id != 0),
+            },
+            projection: QvspTxProjection::default(),
+            read_collections: vec![],
+            max_debit_gas: 2000,
+            action,
+        }
+    }
+}
+
+fn create(vault: u64) -> QvspAction {
+    QvspAction::CreateAppCollection {
+        mutation_mode: if vault == 0 {
+            MutationMode::MonotonicSeq
+        } else {
+            MutationMode::TimelockStaged { delay_ms: 500 }
+        },
+        bond_mode: if vault == 0 {
+            BondAccountingMode::RecordCreatorPayer
+        } else {
+            BondAccountingMode::CollectionVault
+        },
+        vault_bond_gas: vault,
+    }
+}
+
+fn input(seq: u64, n: usize) -> RecordInput {
+    RecordInput {
+        record_key: b"r".to_vec().into(),
+        expected_seq_no: seq,
+        schema_id: [3; 32].into(),
+        expires_at_unix_ms: 0,
+        attrs: vec![ScalarAttr::Uint64 { val: 42 }],
+        body: vec![7; n].into(),
+    }
+}
+
+fn step(
+    chain: &mut QuantumTrustChain,
+    txs: Vec<SignedPasskeyTx>,
+) -> Result<crate::block::FinalizedPublicBlock, String> {
+    let h = chain.height + 1;
+    chain.execute_simplex_block_with_randao(
+        PROPOSER,
+        h,
+        chain.last_block_timestamp_ms + 2000,
+        h,
+        [0x55; 32],
+        chain
+            .accounts
+            .get(&PROPOSER)
+            .map(|_| headless_gateway_randao(chain)),
+        vec![],
+        txs,
+    )
+}
+
+fn replay(
+    live: &mut QuantumTrustChain,
+    replica: &mut QuantumTrustChain,
+    txs: Vec<SignedPasskeyTx>,
+) {
+    let block = step(live, txs).unwrap();
+    let header = block.to_standalone_simplex_header(
+        live.latest_strong_beacon,
+        live.latest_strong_beacon_round,
+        None,
+    );
+    let canonical = StoredCanonicalBlock::from_finalized(header, &block, "qvsp");
+    replica.replay_canonical_block(&canonical, None).unwrap();
+    assert_eq!(live.v8_state_root(), replica.v8_state_root());
+    assert_eq!(live.last_block_header_hash, replica.last_block_header_hash);
+    assert_eq!(
+        live.header_log_frontier.root_hash(),
+        replica.header_log_frontier.root_hash()
+    );
+    assert_eq!(live.qvsp_economics(), replica.qvsp_economics());
+}
+
+#[test]
+fn qvsp_keys_tag_registry_and_fee_boundaries() {
+    let owner = NamespaceOwner::Account {
+        owner_account: AccountId::from_u128(1 << 64),
+    };
+    let formal = app_record_state_key(&owner, "a", FORMAL_SLOT, b"x").unwrap();
+    let staged = app_record_state_key(&owner, "a", STAGED_SLOT, b"x").unwrap();
+    assert_ne!(formal, staged);
+    let mut bytes = b"QTN-STATE-V8|APPR|".to_vec();
+    bytes.push(1);
+    bytes.extend_from_slice(&(1u128 << 64).to_be_bytes());
+    bytes.extend_from_slice(b"\0\x01a\0\0\x01x");
+    assert_eq!(formal, <[u8; 32]>::from(Sha256::digest(bytes)));
+    assert_eq!((TAG_APP_COLLECTION, TAG_APP_RECORD), (0x15, 0x16));
+    for slug in ["", "A", "-test", "a/b", &"a".repeat(33)] {
+        assert!(app_collection_state_key(&owner, slug).is_err());
+    }
+    assert!(app_collection_state_key(
+        &NamespaceOwner::Account {
+            owner_account: AccountId::from_u128(u32::MAX as u128)
+        },
+        "a"
+    )
+    .is_err());
+    assert!(app_record_state_key(&owner, "a", 2, b"x").is_err());
+    assert!(app_record_state_key(&owner, "a", 0, b"").is_err());
+    assert!(app_record_state_key(&owner, "a", 0, &[1; 129]).is_err());
+    assert!(app_record_state_key(&owner, "a", 0, &[1; 128]).is_ok());
+    assert_eq!(storage_gas_bond(128, false).unwrap(), 2);
+    assert_eq!(storage_gas_bond(129, false).unwrap(), 3);
+    assert_eq!(storage_gas_bond(320, true).unwrap(), 8);
+    assert!(storage_gas_bond(u64::MAX, true).is_err());
+}
+
+#[test]
+fn qvsp_mixed_slots_projection_cold_restore_and_pruned_replay() {
+    let (mut live, _) = boot_headless_test_chain();
+    let owner = User::fund(&mut live, 43);
+    let co = User::fund(&mut live, 45);
+    let mut snapshot = live.export_ledger_snapshot();
+    assert_eq!(snapshot.qvsp, None);
+    let req = owner.request("vault", 0, create(100));
+    let tx = owner.sign(&live, 1, req.clone());
+    assert!(ChainAuthSnapshot::from_chain(&live)
+        .verify_mempool_tx_admission(&tx)
+        .is_err());
+    assert!(step(&mut live, vec![tx]).unwrap_err().contains("inactive"));
+    assert!(snapshot.schedule_qvsp(0).is_err());
+    snapshot.schedule_qvsp(2).unwrap();
+    assert!(snapshot.schedule_qvsp(3).is_err());
+    live.restore_ledger_snapshot(snapshot).unwrap();
+    let early = owner.sign(&live, 1, req.clone());
+    assert!(step(&mut live, vec![early])
+        .unwrap_err()
+        .contains("inactive"));
+    live.produce_and_finalize_block(PROPOSER, vec![]).unwrap();
+    let mut pruned = boot_headless_replica_from(&live);
+    pruned
+        .restore_ledger_snapshot(live.export_ledger_snapshot())
+        .unwrap();
+    let (pk, sk) = keygen_ml_dsa_65(&mut ChaCha20Rng::seed_from_u64(47));
+    let raw_pk = pk.into_bytes();
+    let mut req = req;
+    req.projection.co_signers.push(AccountCoSignerClaim {
+        account: co.0,
+        cred_id: "k".into(),
+    });
+    req.projection.raw_signers.push(RawKeySignerClaim {
+        alg: CosePasskeyAlg::MlDsa65PostQuantum,
+        pubkey_sha256: <[u8; 32]>::from(Sha256::digest(raw_pk)).into(),
+        rp_id_sha256: None,
+    });
+    let mut tx = owner.sign(&live, 1, req.clone());
+    let digest = tx.signing_digest();
+    let missing = tx.clone();
+    tx.qvsp_witness = Some(QvspAuthWitnessBundle {
+        co_signatures: vec![co
+            .1
+            .try_sign_with_seed(&[2; 32], &digest, ACCOUNT_SIGNATURE_CONTEXT)
+            .unwrap()
+            .to_vec()
+            .into()],
+        raw_witnesses: vec![RawKeyWitness {
+            public_key: raw_pk.to_vec().into(),
+            signature: sk
+                .try_sign_with_seed(&[3; 32], &digest, RAW_SIGNATURE_CONTEXT)
+                .unwrap()
+                .to_vec()
+                .into(),
+        }],
+    });
+    let snapshot = ChainAuthSnapshot::from_chain(&live);
+    snapshot.verify_mempool_tx_admission(&tx).unwrap();
+    assert!(snapshot.verify_mempool_tx_admission(&missing).is_err());
+    let (canonical, w) = tx.split_witness();
+    assert_eq!(canonical.tx_id(), digest);
+    assert!(w.qvsp_auth_bundle.is_some());
+    assert_eq!(canonical.reattach_witness(&w).unwrap(), tx);
+    let stripped = canonical.into_witness_free_tx().unwrap();
+    assert!(stripped.signature.is_empty() && stripped.qvsp_witness.is_none());
+    assert_eq!(stripped.payload, tx.payload);
+    assert_eq!(stripped.signing_digest(), digest);
+    let mut bad = tx.clone();
+    bad.qvsp_witness.as_mut().unwrap().co_signatures[0][0] ^= 1;
+    assert_eq!(digest, bad.signing_digest());
+    assert!(snapshot.verify_mempool_tx_admission(&bad).is_err());
+    let mut bad = tx.clone();
+    bad.qvsp_witness.as_mut().unwrap().raw_witnesses[0].public_key[0] ^= 1;
+    assert!(snapshot.verify_mempool_tx_admission(&bad).is_err());
+    let mut bad_witness = w.clone();
+    bad_witness.qvsp_auth_bundle.as_mut().unwrap().push(0);
+    assert!(canonical.reattach_witness(&bad_witness).is_err());
+    let mut duplicate = req.clone();
+    duplicate
+        .projection
+        .co_signers
+        .push(req.projection.co_signers[0].clone());
+    assert!(duplicate.access_set(owner.0).is_err());
+    // Admission before the block sees the old key. Execution must look it up again.
+    let add = sign_passkey_tx_for_chain(
+        &live.chain_id,
+        co.0,
+        "k",
+        1,
+        SystemPrimitivePayload::RotateOrAddPasskey {
+            new_cred: crate::chain_kernel::PasskeyCredential {
+                cred_id: "new".into(),
+                alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                public_key_bytes: raw_pk.to_vec().into(),
+            },
+            enable_pq_lock: true,
+        },
+        Some(&co.1),
+        None,
+    );
+    let revoke = sign_passkey_tx_for_chain(
+        &live.chain_id,
+        co.0,
+        "k",
+        2,
+        SystemPrimitivePayload::RevokePasskey {
+            cred_id: "k".into(),
+        },
+        Some(&co.1),
+        None,
+    );
+    let root = live.v8_state_root();
+    let err = step(&mut live, vec![add, revoke, tx.clone()]).unwrap_err();
+    assert!(err.contains("unbound QVSP co-signer"), "{err}");
+    assert_eq!(root, live.v8_state_root());
+    req.projection.co_signers.clear();
+    assert_ne!(digest, owner.sign(&live, 1, req).signing_digest());
+    let stage = owner.request(
+        "vault",
+        1,
+        QvspAction::StageAppRecord {
+            value: input(0, 150),
+        },
+    );
+    let stage_tx = owner.sign(&live, 2, stage.clone());
+    let key = stage.target.record_key(STAGED_SLOT, b"r").unwrap();
+    let formal = stage.target.record_key(FORMAL_SLOT, b"r").unwrap();
+    let access = stage.access_set(owner.0).unwrap();
+    assert!(
+        access.reads.contains(&formal)
+            && access.writes.contains(&key)
+            && !access.writes.contains(&formal)
+    );
+    replay(&mut live, &mut pruned, vec![tx, stage_tx]);
+    let AppValue::Staged(row) = live.app_row(&key).unwrap() else {
+        panic!()
+    };
+    let activate = owner.request(
+        "vault",
+        1,
+        QvspAction::ActivateStagedAppRecord {
+            record_key: b"r".to_vec().into(),
+            candidate_id: row.candidate.candidate_id,
+        },
+    );
+    let stage2 = owner.request(
+        "vault",
+        1,
+        QvspAction::StageAppRecord {
+            value: input(1, 90),
+        },
+    );
+    let txs = vec![owner.sign(&live, 3, activate), owner.sign(&live, 4, stage2)];
+    replay(&mut live, &mut pruned, txs);
+    assert!(matches!(live.app_row(&formal), Some(AppValue::Record(_))));
+    let (root, kv) = live.export_v8_state_index().unwrap();
+    let mut restored = boot_headless_replica_from(&live);
+    let anchor = live.export_genesis_static_anchor();
+    let head = live.last_block_header_hash;
+    let mut entries: Vec<_> = kv.into_iter().collect();
+    entries.sort_by_key(|(_, v)| std::cmp::Reverse(v[0]));
+    assert_eq!(entries[0].1[0], TAG_APP_RECORD);
+    restored
+        .restore_from_state_entries(&anchor, head, entries.clone())
+        .unwrap();
+    assert_eq!(root, restored.v8_state_root());
+    let compact = to_canonical_compact_vec(&live.export_ledger_snapshot()).unwrap();
+    let parsed: ChainLedgerSnapshot = from_compact_slice(&compact).unwrap();
+    restored.restore_ledger_snapshot(parsed.clone()).unwrap();
+    assert_eq!(root, restored.v8_state_root());
+    let mut invalid = parsed.clone();
+    invalid.qvsp.as_mut().unwrap().locked_storage_gas_supply += 1;
+    assert!(restored.restore_ledger_snapshot(invalid).is_err());
+    let mut invalid = parsed;
+    invalid.app_rows.push(invalid.app_rows[0].clone());
+    assert!(restored.restore_ledger_snapshot(invalid).is_err());
+    assert_eq!(restored.v8_state_root(), root);
+    let bytes = &entries[0].1;
+    assert!(decode_state_db_entry(&[0; 32], bytes).is_err());
+    let mut bad = bytes.clone();
+    bad.push(0);
+    assert!(decode_state_db_entry(&entries[0].0, &bad).is_err());
+    entries.remove(0);
+    assert!(restored
+        .restore_from_state_entries(&anchor, head, entries)
+        .is_err());
+    assert_eq!(restored.v8_state_root(), root);
+}
+
+#[test]
+fn qvsp_filter_bonds_undo_and_dependencies() {
+    let (mut c, _) = boot_headless_test_chain();
+    let owner = User::fund(&mut c, 57);
+    let other = User::fund(&mut c, 58);
+    let mut genesis = c.export_ledger_snapshot();
+    genesis.schedule_qvsp(2).unwrap();
+    c.restore_ledger_snapshot(genesis).unwrap();
+    c.produce_and_finalize_block(PROPOSER, vec![]).unwrap();
+    let fund = sign_passkey_tx_for_chain(
+        &c.chain_id,
+        other.0,
+        "k",
+        1,
+        SystemPrimitivePayload::TransferGas {
+            to: owner.0,
+            amount: 100,
+        },
+        Some(&other.1),
+        None,
+    );
+    step(&mut c, vec![fund]).unwrap();
+    let base = c.v8_state_root();
+    let before = c.total_gas_supply;
+    let create_tx = owner.sign(&c, 1, owner.request("a", 0, create(0)));
+    let mut limited = owner.request("a", 0, create(0));
+    limited.max_debit_gas = 5; // Covers only the execution fee, not the descriptor.
+    let underpriced = owner.sign(&c, 1, limited);
+    assert_ne!(underpriced.signing_digest(), create_tx.signing_digest());
+    assert!(step(&mut c, vec![underpriced])
+        .unwrap_err()
+        .contains("signed debit limit"));
+    assert_eq!(c.v8_state_root(), base);
+    let invalid = owner.sign(&c, 2, owner.request("big", 0, create(1000)));
+    let write = owner.request(
+        "a",
+        1,
+        QvspAction::PutAppRecord {
+            value: input(0, 280),
+        },
+    );
+    let formal = write.target.record_key(FORMAL_SLOT, b"r").unwrap();
+    let put = owner.sign(&c, 2, write.clone());
+    let mut dependent = owner.request("b", 0, create(20));
+    dependent.projection.read_deps.push(formal.into());
+    dependent.read_collections.push(write.target.clone());
+    let mut bad_dep = dependent.clone();
+    bad_dep.read_collections[0].expected_policy_seq += 1;
+    let fail_dep = owner.sign(&c, 3, bad_dep);
+    let last = owner.sign(&c, 3, dependent.clone());
+    assert_ne!(fail_dep.signing_digest(), last.signing_digest());
+    assert!(step(&mut c, vec![create_tx.clone(), invalid.clone()]).is_err());
+    assert_eq!(c.v8_state_root(), base);
+    let h = c.height + 1;
+    let outcome = c
+        .prepare_simplex_block_filtered_with_randao(
+            PROPOSER,
+            h,
+            c.last_block_timestamp_ms + 2000,
+            h,
+            [0x55; 32],
+            Some(headless_gateway_randao(&c)),
+            vec![],
+            vec![],
+            vec![],
+            vec![create_tx, invalid, put, fail_dep, last],
+            true,
+        )
+        .unwrap();
+    assert_eq!(c.v8_state_root(), base);
+    assert_eq!(outcome.rejected_txs.len(), 2, "{:?}", outcome.rejected_txs);
+    assert_eq!(outcome.accepted_txs.len(), 3);
+    let delta = outcome.prepared.state_delta();
+    assert_eq!(delta.app_rows.len(), 3);
+    let mut wrong_key = delta.clone();
+    let record = wrong_key.app_rows.remove(&formal).unwrap();
+    wrong_key.app_rows.insert([0; 32], record);
+    assert!(wrong_key.to_kv_writes().is_err());
+    assert!(c
+        .apply_state_delta_reversible(&wrong_key, [0; 32], None)
+        .is_err());
+    assert_eq!(c.v8_state_root(), base);
+    let undo = c
+        .apply_state_delta_reversible(delta, [0x33; 32], None)
+        .unwrap();
+    let post = c.v8_state_root();
+    assert_eq!(c.qvsp_economics().unwrap().next_collection_instance_id, 3);
+    undo.rollback(&mut c).unwrap();
+    assert_eq!(c.v8_state_root(), base);
+    let block = step(&mut c, outcome.accepted_txs).unwrap();
+    assert_eq!(c.v8_state_root(), post);
+    let locked = c.accounts[&owner.0].locked_storage_gas;
+    assert!(locked > 20);
+    assert_eq!(
+        locked,
+        c.qvsp_economics().unwrap().locked_storage_gas_supply
+    );
+    assert_eq!(c.total_gas_supply, before - block.gas_consumed);
+    assert_eq!(c.liquid_gas_supply(), c.total_gas_supply - locked);
+    assert_eq!(
+        delta.global_economics.liquid_gas_supply(),
+        c.liquid_gas_supply()
+    );
+    // Arrange a window whose liquid stock fits the buffer but whose total does not.
+    let mut preview = boot_headless_replica_from(&c);
+    preview
+        .restore_ledger_snapshot(c.export_ledger_snapshot())
+        .unwrap();
+    preview.gas_rate.target_gas_per_window = 40;
+    preview.gas_rate.window_gas_minted = 40;
+    preview.gas_rate.window_gas_consumed = 0;
+    preview.genesis_unix_ms = preview.last_block_timestamp_ms;
+    let next_window = preview.genesis_unix_ms + 3_600_000;
+    let rate = &preview.gas_rate;
+    assert_eq!(rate.overhang_pressure_gas(preview.liquid_gas_supply()), 0);
+    assert!(rate.overhang_pressure_gas(preview.total_gas_supply) > 0);
+    let liquid_rate = rate.next_window_rate(preview.liquid_gas_supply());
+    assert_ne!(liquid_rate, rate.next_window_rate(preview.total_gas_supply));
+    assert_eq!(
+        preview.gas_mint_rate_at_timestamp_ms(next_window),
+        liquid_rate
+    );
+    assert_eq!(c.accounts[&owner.0].minted_gas, 500);
+    assert_eq!(
+        c.accounts[&owner.0].received_gas,
+        100 - locked - block.gas_consumed
+    );
+
+    // A smaller replacement releases the exact difference to received_gas.
+    let prev = c.accounts[&owner.0].received_gas;
+    let tx = owner.sign(
+        &c,
+        4,
+        owner.request("a", 1, QvspAction::PutAppRecord { value: input(1, 1) }),
+    );
+    let b = step(&mut c, vec![tx]).unwrap();
+    let release = locked - c.accounts[&owner.0].locked_storage_gas;
+    assert!(release > 0);
+    assert_eq!(
+        c.accounts[&owner.0].received_gas,
+        prev + release - b.gas_consumed
+    );
+    assert_eq!(c.accounts[&owner.0].minted_gas, 500);
+    let withdraw = owner.sign(
+        &c,
+        5,
+        owner.request(
+            "b",
+            2,
+            QvspAction::ManageCollectionBond {
+                amount: 20,
+                withdraw: true,
+            },
+        ),
+    );
+    let remove = owner.sign(
+        &c,
+        6,
+        owner.request("b", 2, QvspAction::DeleteAppCollection),
+    );
+    let recreate = owner.sign(&c, 7, owner.request("b", 0, create(0)));
+    step(&mut c, vec![withdraw, remove, recreate]).unwrap();
+    let r = c.v8_state_root();
+    for req in [
+        owner.request("b", 2, QvspAction::DeleteAppCollection),
+        owner.request(
+            "b",
+            3,
+            QvspAction::PutAppRecord {
+                value: input(0, 4096),
+            },
+        ),
+        owner.request(
+            "b",
+            3,
+            QvspAction::PutAppRecord {
+                value: input(9, 100),
+            },
+        ),
+    ] {
+        let tx = owner.sign(&c, 8, req);
+        assert!(step(&mut c, vec![tx]).is_err());
+        assert_eq!(c.v8_state_root(), r);
+    }
+    let mut s = c.export_ledger_snapshot();
+    assert!(s.schedule_qvsp(c.height + 1).is_err());
+    let acct = s
+        .accounts
+        .iter_mut()
+        .find(|a| a.account_id == owner.0)
+        .unwrap();
+    acct.locked_storage_gas -= 1;
+    s.accounts
+        .iter_mut()
+        .find(|a| a.account_id == other.0)
+        .unwrap()
+        .locked_storage_gas += 1;
+    assert!(c.restore_ledger_snapshot(s).is_err());
+    assert_eq!(c.v8_state_root(), r);
+}
+
+/// Fixtures encoded independently from the documented positive-integer CBOR maps.
+/// The legacy vector also ensures absent extensions do not add null or empty keys.
+#[test]
+fn qvsp_wire_digest_and_storage_price_vectors() {
+    let sender = AccountId::from_u128(1 << 64);
+    let mut tx = SignedPasskeyTx {
+        chain_id: "q0".into(),
+        sender,
+        cred_id: "k".into(),
+        nonce: 1,
+        payload: SystemPrimitivePayload::TransferGas {
+            to: sender,
+            amount: 42,
+        },
+        signature: Default::default(),
+        qvsp_witness: None,
+    };
+    assert_eq!(
+        hex::encode(cbor2::to_canonical_vec(&tx).unwrap()),
+        "a60162713002500000000000000001000000000000000003616b040105a16b5472616e73666572476173a20c50000000000000000100000000000000001821182a0640"
+    );
+    assert_eq!(
+        hex::encode(tx.signing_digest()),
+        "7bdeacec50326e9270cb896a54558db938b96f2fb4b5aeb98801f764a64046fc"
+    );
+    let (legacy, mut unexpected) = tx.split_witness();
+    unexpected.qvsp_auth_bundle = Some(vec![0xa0].into());
+    assert!(legacy.reattach_witness(&unexpected).is_err());
+
+    let request = QvspRequest {
+        target: CollectionRef {
+            ns_owner: NamespaceOwner::Account {
+                owner_account: sender,
+            },
+            collection_slug: "a".into(),
+            expected_instance_id: 0,
+            expected_policy_seq: 0,
+        },
+        action: create(0),
+        projection: Default::default(),
+        read_collections: vec![],
+        max_debit_gas: 8,
+    };
+    assert_eq!(
+        hex::encode(cbor2::to_canonical_vec(&request).unwrap()),
+        "a501a401a1674163636f756e74a10150000000000000000100000000000000000261610300040002a173437265617465417070436f6c6c656374696f6ea3016c4d6f6e6f746f6e696353657102725265636f726443726561746f725061796572030003a004800508"
+    );
+    tx.payload = SystemPrimitivePayload::Qvsp {
+        request: Box::new(request.clone()),
+    };
+    let bytes = cbor2::to_canonical_vec(&tx).unwrap();
+    assert_eq!(cbor2::from_slice::<SignedPasskeyTx>(&bytes).unwrap(), tx);
+    assert_eq!(
+        hex::encode(tx.signing_digest()),
+        "8e55a116789b68bd65885f08ddfe606545178f4bd3e56e057270b925827f38e7"
+    );
+    let (canonical, witness) = tx.split_witness();
+    assert_eq!(canonical.tx_id(), tx.signing_digest());
+    assert_eq!(canonical.reattach_witness(&witness).unwrap(), tx);
+    assert!(canonical.reattach_witness(&unexpected).is_err());
+
+    let descriptor = hex::decode("15a101ac010102a1674163636f756e74a1015000000000000000010000000000000000036161046c4d6f6e6f746f6e696353657105725265636f726443726561746f7250617965720750000000000000000100000000000000000819100009a10181a16d4163636f756e745369676e6564a204a16d50696e6e65644163636f756e74a101500000000000000001000000000000000005f40d030e0012011301").unwrap();
+    let value = AppValue::decode(&descriptor).unwrap();
+    assert_eq!(value.key().unwrap(), request.target.key().unwrap());
+    assert_eq!((value.payload_bytes().unwrap(), value.bond()), (165, 3));
+    assert_eq!(value.encode().unwrap(), descriptor);
+    let record = hex::decode("16a601a1674163636f756e74a1015000000000000000010000000000000000026161030004417205aa015820030303030303030303030303030303030303030303030303030303030303030302010366416374697665040105010700088009400a040b50000000000000000100000000000000000601").unwrap();
+    let value = AppValue::decode(&record).unwrap();
+    assert_eq!((value.payload_bytes().unwrap(), value.bond()), (116, 4));
+    assert_eq!(value.encode().unwrap(), record);
+    let AppValue::Record(mut row) = value else {
+        panic!()
+    };
+    row.record.body = vec![0; 3975].into();
+    row.record.locked_bond_gas = 66;
+    let exact = AppValue::Record(row.clone());
+    assert_eq!(exact.payload_bytes().unwrap(), 4093);
+    assert_eq!(exact.encode().unwrap().len(), MAX_APP_RECORD_WIRE_BYTES);
+    row.record.body.push(0);
+    assert!(AppValue::Record(row).encode().is_err());
+
+    let mut invalid = request.clone();
+    invalid.projection.read_deps = vec![[1; 32].into(); 5];
+    invalid.read_collections = vec![request.target.clone(); 5];
+    assert!(invalid.access_set(sender).is_err());
+    let mut invalid = request.clone();
+    invalid.projection.raw_signers.push(RawKeySignerClaim {
+        alg: CosePasskeyAlg::Es256Classical,
+        pubkey_sha256: [0; 32].into(),
+        rp_id_sha256: None,
+    });
+    assert!(invalid.access_set(sender).is_err());
+    let mut malformed = input(0, 1);
+    malformed.attrs = vec![
+        ScalarAttr::ShortAscii {
+            text: "x".repeat(64)
+        };
+        8
+    ];
+    let mut invalid = request;
+    invalid.target.expected_instance_id = 1;
+    invalid.target.expected_policy_seq = 1;
+    invalid.action = QvspAction::PutAppRecord { value: malformed };
+    assert!(invalid.access_set(sender).is_err());
+}
+
+#[test]
+fn qvsp_standalone_veto_and_expiry_restore_escrow() {
+    let (mut c, _) = boot_headless_test_chain();
+    let mut genesis = c.export_ledger_snapshot();
+    genesis.schedule_qvsp(1).unwrap();
+    c.restore_ledger_snapshot(genesis).unwrap();
+    let owner = User::fund(&mut c, 71);
+    c.produce_and_finalize_block(PROPOSER, vec![]).unwrap();
+    let mut replica = boot_headless_replica_from(&c);
+    replica
+        .restore_ledger_snapshot(c.export_ledger_snapshot())
+        .unwrap();
+    let create = owner.request(
+        "delayed",
+        0,
+        QvspAction::CreateAppCollection {
+            mutation_mode: MutationMode::TimelockStaged { delay_ms: 5000 },
+            bond_mode: BondAccountingMode::RecordCreatorPayer,
+            vault_bond_gas: 0,
+        },
+    );
+    let collection_key = create.target.key().unwrap();
+    let staged_key = create.target.record_key(STAGED_SLOT, b"r").unwrap();
+    let stage = |value| owner.request("delayed", 1, QvspAction::StageAppRecord { value });
+    let veto = |candidate_id| {
+        owner.request(
+            "delayed",
+            1,
+            QvspAction::VetoStagedAppRecord {
+                record_key: b"r".to_vec().into(),
+                candidate_id,
+            },
+        )
+    };
+    let txs = vec![
+        owner.sign(&c, 1, create),
+        owner.sign(&c, 2, stage(input(0, 24))),
+    ];
+    let block = c.produce_and_finalize_block(PROPOSER, txs).unwrap();
+    replica.replay_block(&block, &c.fast_consensus.pk).unwrap();
+    assert_eq!(replica.v8_state_root(), c.v8_state_root());
+    let id = (block.height << 16) | 1;
+    let activate = owner.request(
+        "delayed",
+        1,
+        QvspAction::ActivateStagedAppRecord {
+            record_key: b"r".to_vec().into(),
+            candidate_id: id,
+        },
+    );
+    let before = c.v8_state_root();
+    for action in [activate, veto(id + 1)] {
+        let tx = owner.sign(&c, 3, action);
+        assert!(step(&mut c, vec![tx]).is_err());
+        assert_eq!(before, c.v8_state_root());
+    }
+    let deposit = c.app_row(&staged_key).unwrap().bond();
+    let prev = c.accounts[&owner.0].received_gas;
+    let tx = owner.sign(&c, 3, veto(id));
+    let block = step(&mut c, vec![tx]).unwrap();
+    assert_eq!((block.gas_consumed, block.gas_refunded), (0, 0));
+    assert!(c.app_row(&staged_key).is_none());
+    assert_eq!(c.accounts[&owner.0].received_gas, prev + deposit);
+    let mut expiring = input(0, 24);
+    expiring.expires_at_unix_ms = c.last_block_timestamp_ms + 7500;
+    let tx = owner.sign(&c, 4, stage(expiring));
+    let id = step(&mut c, vec![tx]).unwrap().height << 16;
+    step(&mut c, vec![]).unwrap();
+    step(&mut c, vec![]).unwrap();
+    let clean = owner.sign(&c, 5, veto(id));
+    let delete = owner.sign(
+        &c,
+        6,
+        owner.request("delayed", 1, QvspAction::DeleteAppCollection),
+    );
+    step(&mut c, vec![clean, delete]).unwrap();
+    assert!(c.app_row(&collection_key).is_none());
+    assert_eq!(c.qvsp_economics().unwrap().locked_storage_gas_supply, 0);
+    assert_eq!(c.total_gas_supply, c.liquid_gas_supply());
+}

@@ -45,7 +45,7 @@ flowchart TB
 
 | 支柱组件 | Commonware 具体类型 | 承载数据 | 核心读写与证明特征 |
 | :--- | :--- | :--- | :--- |
-| **`QtnStateDb`** | `qmdb::current::ordered::variable::partitioned::p64k::Db<mmb::Family, E, FixedBytes<32>, Vec<u8>, Sha256, EightCap, 32, S>` | 全部活跃可变账本状态（17 个 `QTN-STATE-V8` 命名空间） | 纯追加日志 + `32 B`（256-bit，嫁接高度 `h = 8`）活跃位图嫁接；`65,536` 分区（`P = 2`，约 3,300 万键内联无溢写）；单根 `QtnStateDb::root()` 同时产出 `KeyValueProof` 与 `ExclusionProof`。 |
+| **`QtnStateDb`** | `qmdb::current::ordered::variable::partitioned::p64k::Db<mmb::Family, E, FixedBytes<32>, Vec<u8>, Sha256, EightCap, 32, S>` | 全部活跃可变账本状态（20 个 `QTN-STATE-V8` 命名空间） | 纯追加日志 + `32 B`（256-bit，嫁接高度 `h = 8`）活跃位图嫁接；`65,536` 分区（`P = 2`，约 3,300 万键内联无溢写）；单根 `QtnStateDb::root()` 同时产出 `KeyValueProof` 与 `ExclusionProof`。 |
 | **`ColdCanonicalArchive` + `PrunableAuthArchive`** | `archive::prunable::Archive` / `archive::immutable::Archive`（`zstd` 级别 `3`）+ 永久追加式 `LandmarkAnchorStore`（`journal::contiguous::variable::Journal`；`HeadMeta` `META_PREFIX_LANDMARK = 4` 仅保存热窗口裁剪水位） | `ColdCanonicalArchive` 存放外科手术式后量子分离见证后的紧凑 `StoredCanonicalBlock`（体积缩减 `92–96%`）；`PrunableAuthArchive` 仅保留最近 24 小时热窗口（`AUTH_HOT_RETENTION_BLOCKS = 43,200`）内的 `MlDsa65Certificate` 与 `DetachedWitnessBundle`；永久 `L1LandmarkRecord`（58-query `Stark` 或 `QuorumCert`）锚定冷追块与 `< 1 KB` 0 签名地标证明 | 零 Compaction 写放大，按 `height` 与 `simplex_digest` 双索引并受 Window-A 可见性屏障保护；落后超 24 小时的节点通过 `BatchFinalityAuth::LandmarkAnchored` + 无见证 `replay_canonical_block` 无死锁追平。 |
 | **`L1HeaderTiledLog`（`parent_header_log_root`）** | 高度-8（`8,192 B` 不可变瓦片）RFC 9162 `L1HeaderTiledLog` + `journal::contiguous::fixed::Journal<E, FixedBytes<32>>`（彻底取代原 `BlockMmb`） | 按高度递增的 32 字节终局区块头叶哈希 `mtc_leaf_hash(b"QTN-L1-HDR|" \|\| SimplexHeader.simplex_digest())`（`leaf_idx = H - 1`） | 单树大一统：跨代祖先终局证明（`< 1.1 KB` `SimplexAncestryProof`）、`< 1 KB` 0 签名地标证明、`/chain/tlog/tile/*` 静态瓦片与 `qtn-cli` 离线校验（`< 2 µs`，严格零 `commonware-*` 依赖）共享同一套纯 SHA-256 RFC 9162 代码。 |
 | **`MtcTiledLogStore`（`ct_mmb_root`）** | 高度-8（`8,192 B` 不可变瓦片）`C2SP mtc-tlog` 双轨日志存储 + `journal::contiguous::variable::Journal<E, Vec<u8>>`（按 `leaf_ordinal` 定序） | 按块内执行顺序追加的 `AppendedMtcEntry`（`Track A log 1..=32768` 与 `Track B log 32769..=65535` 规范 `MTCLogEntry` 流） | 投机期 `3,104 B` `Copy` `MtcDualTrackFrontier` 实现单机网关与 Simplex 共识 `ct_mmb_root` 逐比特统一；原生提供 `AnchoredMtcInclusionProof`、`C2SP tlog-tiles` 静态瓦片服务与按代退休、后台删除目录。 |
@@ -61,7 +61,7 @@ flowchart TB
 - 物理删除 `crates/qtn-core/src/smt_ct.rs` 与 `crates/qtn-core/src/mtc_cqrp.rs`，将原 256 层稀疏默克尔树全面切换为 `crates/qtn-core/src/mtc_plants/`（`draft-ietf-plants-merkle-tree-certs`）、零全表拷贝 `OverlayMap` / `CertRegistryOverlay` 与高度-8（`8,192 B` 不可变瓦片）`C2SP mtc-tlog` 双轨 `MtcTiledLogStore`。
 - 区块头升级为 `QTN-BLOCK-STATE-ROOT-V8|`，直接承诺 `(state_root, block_mmb_root, ct_mmb_root)` 三大根；`qtn-cli` 保持零 `commonware-*` 依赖。
 
-## 3. `QtnStateDb` 17 命名空间规范与 `p64k` 分区均衡
+## 3. `QtnStateDb` 20 命名空间规范与 `p64k` 分区均衡
 
 所有键统一采用 **域分离 SHA-256 摘要 `FixedBytes<32>`**：`Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`，前两字节在 `0x0000..=0xFFFF`（`65,536` 分区）均匀分布，可在 Commonware 每分区 `512` 键溢写阈值内内联容纳约 `3,300` 万键；同时值编码携带标签与规范键原像，支持 `QtnStateDb::stream_range(..)` 无损流式反序列化与防原像串改校验。
 
@@ -76,7 +76,9 @@ flowchart TB
 | `DACME` | `attestation_digest`（`32 B`） | `u64`（`expires_at_height`，到期即物理 `delete`） | 防单次 `dACME` 凭据重放并自动回收活跃集 |
 | `SIGNER` | `AccountId`（`16 B`） | `L2SignerRegistration` | 证明 L2 门限签名者认证公钥与 `ML-KEM-768` 公钥 |
 | `COMM` | `[slot_tag]`（`1 B`：`Root` / `Ica` / `VetKd`） | `CommitteeEpochState` | 证明三大门限委员会当前 Epoch 成员与 Poseidon2 份额承诺 |
-| `VK` | `0x01 ‖ K` | `MasterBudget` | 可选的 K₀ 额度投影，与 GLOBAL 计数及在途订单核对。 |
+| `VK` | `0x01 ‖ K`、`0x02 ‖ K`、`0x00` | `0x12` 预算、`0x13` 主密钥记录、`0x14` 目录 | 同一命名空间使用三个值标签，K 是 32 字节密钥 ID。 |
+| `APPC` | 所有者 ‖ 带长度的集合名 | `0x15` 集合 | [QVSP Q0](qvsp-q0.zh-CN.md) 的实例、策略序号、行数与金库。 |
+| `APPR` | APPC 前像 ‖ 槽号 ‖ 带长度的记录键 | `0x16` 记录 | 正式槽 `0x00` 与暂存槽 `0x01` 分别证明，恢复时核对键前像和所属实例。 |
 | `SLASH` | `tag (1B) \|\| bundle_id (8B) \|\| slot_idx (4B) \|\| culprit (16B)` | `[1u8]` | 防同一欺诈证据重复裁决罚没 |
 | `REWARD` | `AccountId`（`16 B`） | `PendingAccountRewards { validator_uqtn, signer_uqtn }`（均归零时 `delete`） | 证明账户待领取验证者/L2 签名者质押奖励 |
 | `SYSCALL` | `call_id`（`8 B` 大端） | `PendingThresholdSyscall`（完成后 `delete`） | 证明进行中的终局后门限签名 / `PQ-vetKD` 系统调用 |

@@ -4349,6 +4349,7 @@ mod tests {
                 randao_nonce: 0,
                 randao_commit: [0; 32].into(),
                 unbond_unlock_unix_ms: 0,
+                locked_storage_gas: 0,
             };
             let key = acct_state_key(&account.account_id);
             let value = qtn_core::state_delta::encode_acct_value(&account).unwrap();
@@ -4398,6 +4399,182 @@ mod tests {
                     assert!(verify(&k, &root, &cbor2::to_canonical_vec(&bad).unwrap()).is_err());
                 }
             }
+        });
+    }
+
+    #[test]
+    fn qvsp_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
+        use qtn_core::qvsp::{
+            BondAccountingMode, CollectionRef, MutationMode, NamespaceOwner, QvspAction,
+            QvspRequest, RecordInput, FORMAL_SLOT, STAGED_SLOT,
+        };
+        use qtn_core::state_delta::{vetkd_budget_state_key, TAG_APP_COLLECTION, TAG_APP_RECORD};
+        use qtn_core::threshold::VetKdPolicy;
+
+        deterministic::Runner::seeded(0x90DB_C001).start(|context| async move {
+            let mut chain = make_small_chain(46);
+            let mut snap = chain.export_ledger_snapshot();
+            snap.schedule_qvsp(1).unwrap();
+            snap.threshold_accounting.vetkd_policy = Some(VetKdPolicy::at_height(1).unwrap());
+            let budget = vetkd_budget_state_key(&snap.threshold_accounting.master.master_key_id);
+            chain.restore_ledger_snapshot(snap).unwrap();
+
+            let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[0x5D; 32]);
+            let pk = pk.into_bytes();
+            let alg = CosePasskeyAlg::MlDsa65PostQuantum;
+            let owner = derive_account_id(alg, &pk, 0);
+            chain
+                .apply_system_op(SystemOp::RegisterAccount {
+                    account: owner,
+                    add_bond_uqtn: 100 * MICRO_QTN,
+                    add_liquid_uqtn: 500 * MICRO_QTN,
+                    credential: PasskeyCredential {
+                        cred_id: "owner".into(),
+                        alg,
+                        public_key_bytes: pk.to_vec().into(),
+                    },
+                    derivation_nonce: 0,
+                    pq_lock: true,
+                })
+                .unwrap();
+            let mut store = QtnStorageEngine::open_simulation(context.child("q0"), "qvsp")
+                .await
+                .unwrap();
+            let genesis = [0x35; 32];
+            store.seed_genesis_if_empty(&chain, genesis).await.unwrap();
+            let sign =
+                |nonce, payload| sign_passkey_tx(owner, "owner", nonce, payload, Some(&sk), None);
+            let mint = sign(
+                1,
+                SystemPrimitivePayload::BurnQtnForGas {
+                    recipient: owner,
+                    gas_amount: 200,
+                    max_burn_uqtn: 100 * MICRO_QTN,
+                },
+            );
+            let reference = |slug: &str, id: u64| CollectionRef {
+                ns_owner: NamespaceOwner::Account {
+                    owner_account: owner,
+                },
+                collection_slug: slug.to_owned(),
+                expected_instance_id: id,
+                expected_policy_seq: u64::from(id != 0),
+            };
+            let request = |nonce, slug, id, action| {
+                sign(
+                    nonce,
+                    SystemPrimitivePayload::Qvsp {
+                        request: Box::new(QvspRequest {
+                            target: reference(slug, id),
+                            action,
+                            projection: Default::default(),
+                            read_collections: vec![],
+                            max_debit_gas: 200,
+                        }),
+                    },
+                )
+            };
+            let create = |mutation_mode| QvspAction::CreateAppCollection {
+                mutation_mode,
+                bond_mode: BondAccountingMode::RecordCreatorPayer,
+                vault_bond_gas: 0,
+            };
+            let value = RecordInput {
+                record_key: b"key".to_vec().into(),
+                expected_seq_no: 0,
+                schema_id: [1; 32].into(),
+                expires_at_unix_ms: 0,
+                attrs: vec![],
+                body: vec![2; 250].into(),
+            };
+            let txs = vec![
+                mint,
+                request(2, "a", 0, create(MutationMode::MonotonicSeq)),
+                request(
+                    3,
+                    "a",
+                    1,
+                    QvspAction::PutAppRecord {
+                        value: value.clone(),
+                    },
+                ),
+                request(
+                    4,
+                    "b",
+                    0,
+                    create(MutationMode::TimelockStaged { delay_ms: 10_000 }),
+                ),
+                request(5, "b", 2, QvspAction::StageAppRecord { value }),
+            ];
+            let prepared = chain
+                .prepare_simplex_block(
+                    AccountId::GATEWAY_PROPOSER,
+                    1,
+                    2000,
+                    1,
+                    [9; 32],
+                    vec![],
+                    txs,
+                )
+                .unwrap();
+            let (token, roots) = store
+                .prepare_speculative_block(genesis, 1, prepared.state_delta())
+                .await
+                .unwrap();
+            let (block, delta) = chain
+                .finalize_prepared_simplex_block(prepared, Some(roots))
+                .unwrap();
+            let mut header = block.to_standalone_simplex_header([0; 32], 0, None);
+            header.parent_header_log_root = ByteArray::new(store.header_log().root_hash());
+            let digest = header.simplex_digest();
+            store
+                .register_speculative_block(token, digest, block.header_hash())
+                .unwrap();
+            store
+                .commit_block(
+                    FinalizedBlockArchive {
+                        ledger_block: &block,
+                        simplex_digest: digest,
+                        simplex_block: b"q0",
+                        certificate: b"cert",
+                        certified_digest: digest,
+                    },
+                    &delta,
+                )
+                .await
+                .unwrap();
+            drop(store);
+            let reopened = QtnStorageEngine::open_simulation(context.child("q0_reopen"), "qvsp")
+                .await
+                .unwrap();
+            for (key, tag) in [
+                (budget, 0x12),
+                (reference("a", 1).key().unwrap(), TAG_APP_COLLECTION),
+                (
+                    reference("a", 1).record_key(FORMAL_SLOT, b"key").unwrap(),
+                    TAG_APP_RECORD,
+                ),
+                (
+                    reference("b", 2).record_key(STAGED_SLOT, b"key").unwrap(),
+                    TAG_APP_RECORD,
+                ),
+            ] {
+                let (root, proof) = reopened.prove_state_key(&key).await.unwrap();
+                assert_eq!(<[u8; 32]>::from(root), block.state_root);
+                let value = proof.verify(&key, &root).unwrap().unwrap();
+                assert_eq!(value[0], tag);
+                qtn_core::state_delta::decode_state_db_entry(&key, value).unwrap();
+            }
+            let mut restored = make_small_chain(46);
+            reopened
+                .restore_chain_state(&mut restored)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(restored.v8_state_root(), chain.v8_state_root());
+            assert_eq!(restored.qvsp_economics(), chain.qvsp_economics());
+            assert!(restored.accounts[&owner].locked_storage_gas > 0);
+            assert_eq!(restored.accounts[&owner], chain.accounts[&owner]);
         });
     }
 
@@ -5476,6 +5653,7 @@ mod tests {
             cumulative_burned_uqtn: 0,
             cumulative_slashed_uqtn: 0,
             total_gas_supply: 0,
+            qvsp: None,
             cumulative_gas_minted: 0,
             cumulative_gas_consumed: 0,
             cumulative_gas_refunded: 0,

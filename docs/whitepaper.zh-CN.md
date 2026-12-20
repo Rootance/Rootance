@@ -201,7 +201,7 @@ QTN 基于 **Module-MP12 格陷门**（参数 $k = 6, m_0 = 12, b = 64, \ell = 5
 
 QTN 将 IETF PLANTS 的瓦片化默克尔树与地标思想进一步下沉至 L1 账本底座（详见 [L1 默克尔树区块指南](merkle-tree-blocks.zh-CN.md) 与 [RFC-002](storage-architecture-rfc.zh-CN.md)），严守**“账本是唯一事实来源、严禁块外静默改账”**的工程铁律。每个终局区块头 `SimplexHeader` 提交完整密码学承诺：
 
-- **`state_root`**：统一 17 命名空间活跃状态根（`QtnStateDb::root()`，单根同时支持 `KeyValueProof` 与 `ExclusionProof`，覆盖 `GLOBAL`、`ACCT`、`DELEG`、`RVOTE`、`CERT`、`IDENT`、`DACME`、`SIGNER`、`COMM`、`SLASH`、`REWARD`、`SYSCALL`、`RECEIPT`、`SYSOP`、`THIST`、`BBUF` 与 `BEACON`）；
+- **`state_root`**：统一 20 命名空间活跃状态根（`QtnStateDb::root()`，单根同时支持 `KeyValueProof` 与 `ExclusionProof`，覆盖 `GLOBAL`、`ACCT`、`DELEG`、`RVOTE`、`CERT`、`IDENT`、`DACME`、`SIGNER`、`COMM`、`SLASH`、`REWARD`、`SYSCALL`、`RECEIPT`、`SYSOP`、`THIST`、`BBUF`、`BEACON`、`VK`、`APPC`、`APPR`）；
 - **`parent_header_log_root` 与 `ct_mmb_root`**：全链路统一的高度-8 RFC 9162 区块头历史瓦片树根（`L1HeaderTiledLog`，使子孙块终局证书与每 30 槽 `L1LandmarkRecord` 地标天然背书全部祖先历史，导出 `< 1 KB` 0 签名 `"simplex-landmark"` 离线证明与 `/chain/tlog/tile/*` 静态 CDN 瓦片）及双轨 IETF PLANTS 证书透明日志根；
 - **外科手术式后量子分离见证与四棵块内 RFC 9162 子树（`tx_subtree_root`、`system_ops_subtree_root`、`receipts_subtree_root`、`witness_subtree_root`）**：将 `3,309 B` 一次性鉴权大签名剥离至 `DetachedWitnessBundle`（实时验块全量核验，地标覆盖满 24 小时后可从 `PrunableAuthArchive` 安全裁剪，归档体积缩减 `92%–96%`），配合锁外 `ChainAuthSnapshot` 多核并行预验签、单遍三态回滚点 `MapSavepoint`、`CH_MEMPOOL_BATCH` 主备静默去重微批与 `~1.35 KB` `CompactProposal`，支撑单块最高 **`1,024` 笔后量子交易**；
 - **[Simplex 门限协议](threshold-protocol-21.zh-CN.md) 与 17 类强类型系统操作（`SystemOp`）**：对付款人、截止高度、执行锁、主密钥用量和历史证据作承诺（每次 vetKD 终局授权消耗预付 50 Gas 中的 10 Gas，失败或过期自动向付款人退回余额；签名创世网络中各密钥槽经链上委员会自测验证通过后激活），并完整记录 `FaucetCredit`、`RegisterAccount`、`SeedSponsorAccount`、`MintGasByBurn`、`UpsertCertRecord`、`AppendMtcLogEntry`、`RevokeCertRecord`、`SetCertOwner`、`BindIdentity`、`SupersedeIdentity`、`RotateCredential`、`SlashValidator`、`SubmitBeaconSeed`、`AnchorTimestampDigest`、`ArchivePublicTimelockKey`、`Threshold` 与 `EnqueueGatewayOrder`；
@@ -349,11 +349,13 @@ QTN 在链上彻底解耦法币/稳定币逻辑且**不设任何特权链上 Spo
 1. **下层保底汇率 `r_reserve`（`reserve_rate_uqtn`）**：有效质押 `> 0` 的活跃验证者通过 `COSE_Sign1` 签署 `SetReserveGasRateVote` 交易提交报价（无需 SSH 登录或重启守护进程，创世 `0.01 QTN/Gas = 10,000 uQTN`，全局边界 `[100, 10,000,000] uQTN`）。每 24 小时纪元取**质押加权 50% 中位数**（可抵御 `< 1/3` 拜占庭极端报价操纵），单纪元限幅 **`±12.5%`**。
 2. **上层存量—流量双压控制器（Stock-Flow Dual-Pressure）**：每 `1,800` 个墙钟槽位（1 小时，目标产能 $C _ {\mathrm{target}} = 10,000\text{ Gas/h}$ ，单窗铸造硬顶 $2 \times C _ {\mathrm{target}} = 20,000\text{ Gas}$ ），有效需求 $D _ {\mathrm{eff}}$ 同时计入当窗最大流量与超出 24 小时缓冲池（ $24 C _ {\mathrm{target}} = 240,000\text{ Gas}$ ）的未消费悬顶存量压力：
 
+[QVSP Q0](qvsp-q0.zh-CN.md) 默认关闭。`LiquidGas` 等于全网 Gas 总量减去存储锁定量。锁定和解锁不计入铸造或消耗。
+
 $$
-P_{\mathrm{stock}} = \begin{cases} 0 & \text{若 } \mathsf{TotalGas} \le 24 C_{\mathrm{target}} \\ \max\left(1, \left\lfloor \dfrac{\mathsf{TotalGas} - 24 C_{\mathrm{target}}}{8} \right\rfloor\right) & \text{若 } \mathsf{TotalGas} > 24 C_{\mathrm{target}} \end{cases}, \qquad D_{\mathrm{eff}} = \max(G_{\mathrm{mint}}, G_{\mathrm{used}}) + P_{\mathrm{stock}}
+P_{\mathrm{stock}} = \begin{cases} 0 & \text{若 } \mathsf{LiquidGas} \le 24 C_{\mathrm{target}} \\ \max\left(1, \left\lfloor \dfrac{\mathsf{LiquidGas} - 24 C_{\mathrm{target}}}{8} \right\rfloor\right) & \text{若 } \mathsf{LiquidGas} > 24 C_{\mathrm{target}} \end{cases}, \qquad D_{\mathrm{eff}} = \max(G_{\mathrm{mint}}, G_{\mathrm{used}}) + P_{\mathrm{stock}}
 $$
 
-当 $D _ {\mathrm{eff}} > C _ {\mathrm{target}}$ 时，`mint_rate_uqtn` 按比例上调（每小时最高 **`+12.5%`**）；当 $D _ {\mathrm{eff}} < C _ {\mathrm{target}}$ 时，**仅在** $\mathsf{TotalGas} \le 24 C _ {\mathrm{target}}$ **（悬顶刹车未触发）的前提下**按比例下调（最高 **`-12.5%`**），且在任何时刻严格满足 `mint_rate_uqtn >= reserve_rate_uqtn`。哪怕攻击者以恰好等于 $C _ {\mathrm{target}}$ 的速率静默囤积而不消费，存量压力项也会持续推高铸造汇率直至 `10.0 QTN/Gas` 封顶。
+当 $D _ {\mathrm{eff}} > C _ {\mathrm{target}}$ 时，`mint_rate_uqtn` 按比例上调（每小时最高 **`+12.5%`**）；当 $D _ {\mathrm{eff}} < C _ {\mathrm{target}}$ 时，**仅在** $\mathsf{LiquidGas} \le 24 C _ {\mathrm{target}}$ **（悬顶刹车未触发）的前提下**按比例下调（最高 **`-12.5%`**），且在任何时刻严格满足 `mint_rate_uqtn >= reserve_rate_uqtn`。哪怕攻击者以恰好等于 $C _ {\mathrm{target}}$ 的速率静默囤积而不消费，存量压力项也会持续推高铸造汇率直至 `10.0 QTN/Gas` 封顶。
 
 ---
 

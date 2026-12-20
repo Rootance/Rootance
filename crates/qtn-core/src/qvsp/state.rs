@@ -1,0 +1,586 @@
+//! Canonical APPC and APPR rows. Q0 admits a single owner signature policy.
+//! Fields reserved for later profiles must be absent (checked by re-encoding).
+use super::*;
+
+fn zero32(x: &u32) -> bool {
+    *x == 0
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct VerifyGuard {
+    #[cbor(key = 1)]
+    pub nodes: Vec<GuardNode>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub enum GuardNode {
+    AccountSigned {
+        #[cbor(key = 4)]
+        subject: SubjectRef,
+        #[cbor(key = 5)]
+        require_pq: bool,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub enum SubjectRef {
+    PinnedAccount {
+        #[cbor(key = 1)]
+        account: AccountId,
+    },
+}
+
+impl VerifyGuard {
+    pub fn owner(account: AccountId) -> Self {
+        Self {
+            nodes: vec![GuardNode::AccountSigned {
+                subject: SubjectRef::PinnedAccount { account },
+                require_pq: false,
+            }],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
+pub enum BondAccountingMode {
+    CollectionVault,
+    RecordCreatorPayer,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub enum MutationMode {
+    ImmutableOnce,
+    MonotonicSeq,
+    TimelockStaged {
+        #[cbor(key = 1)]
+        delay_ms: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct AppCollectionSpec {
+    #[cbor(key = 1)]
+    pub version: u8,
+    #[cbor(key = 2)]
+    pub ns_owner: NamespaceOwner,
+    #[cbor(key = 3)]
+    pub collection_slug: String,
+    #[cbor(key = 4)]
+    pub mutation_mode: MutationMode,
+    #[cbor(key = 5)]
+    pub bond_mode: BondAccountingMode,
+    #[cbor(key = 6)]
+    #[serde(default, skip_serializing_if = "zero")]
+    pub vault_bond_gas: u64,
+    #[cbor(key = 7)]
+    pub vault_sponsor: AccountId,
+    #[cbor(key = 8)]
+    pub max_record_bytes: u16,
+    #[cbor(key = 9)]
+    pub write_guard: VerifyGuard,
+    #[cbor(key = 13)]
+    #[serde(default, skip_serializing_if = "zero")]
+    pub spec_locked_bond_gas: u64,
+    #[cbor(key = 14)]
+    #[serde(default)]
+    pub active_record_count: u64,
+    #[cbor(key = 18)]
+    pub instance_id: u64,
+    #[cbor(key = 19)]
+    pub policy_seq: u64,
+    #[cbor(key = 20)]
+    #[serde(default, skip_serializing_if = "zero")]
+    pub allocated_record_bond_gas: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub enum ScalarAttr {
+    Uint64 {
+        #[cbor(key = 1)]
+        val: u64,
+    },
+    Account {
+        #[cbor(key = 2)]
+        id: AccountId,
+    },
+    Bytes32 {
+        #[cbor(key = 3)]
+        digest: ByteArray<32>,
+    },
+    ShortAscii {
+        #[cbor(key = 4)]
+        text: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub enum RecordLifecycleStatus {
+    Active,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct StagedRecordCandidate {
+    #[cbor(key = 1)]
+    pub candidate_id: u64,
+    #[cbor(key = 2)]
+    pub base_seq_no: u64,
+    #[cbor(key = 3)]
+    pub next_schema_id: ByteArray<32>,
+    #[cbor(key = 4)]
+    pub next_expires_at_unix_ms: u64,
+    #[cbor(key = 5)]
+    pub next_attrs: Vec<ScalarAttr>,
+    #[cbor(key = 6)]
+    pub next_body: ByteBuf,
+    #[cbor(key = 7)]
+    pub executable_after_unix_ms: u64,
+    #[cbor(key = 8)]
+    pub proposer: AccountId,
+    #[cbor(key = 9)]
+    #[serde(default, skip_serializing_if = "zero")]
+    pub staged_bond_gas: u64,
+    #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_bond_payer: Option<AccountId>,
+    #[cbor(key = 11)]
+    pub base_policy_seq: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct AppStateRecord {
+    #[cbor(key = 1)]
+    pub schema_id: ByteArray<32>,
+    #[cbor(key = 2)]
+    pub seq_no: u64,
+    #[cbor(key = 3)]
+    pub status: RecordLifecycleStatus,
+    #[cbor(key = 4)]
+    pub updated_at_unix_ms: u64,
+    #[cbor(key = 5)]
+    #[serde(default, skip_serializing_if = "zero")]
+    pub updated_at_height: u64,
+    #[cbor(key = 6)]
+    #[serde(default, skip_serializing_if = "zero32")]
+    pub updated_at_tx_idx: u32,
+    #[cbor(key = 7)]
+    pub expires_at_unix_ms: u64,
+    #[cbor(key = 8)]
+    pub attrs: Vec<ScalarAttr>,
+    #[cbor(key = 9)]
+    pub body: ByteBuf,
+    #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "zero")]
+    pub locked_bond_gas: u64,
+    #[cbor(key = 11)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bond_payer: Option<AccountId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct AppCollectionValueWire {
+    #[cbor(key = 1)]
+    pub spec: AppCollectionSpec,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct AppRecordValueWire {
+    #[cbor(key = 1)]
+    pub ns_owner: NamespaceOwner,
+    #[cbor(key = 2)]
+    pub collection_slug: String,
+    #[cbor(key = 3)]
+    pub slot_kind: u8,
+    #[cbor(key = 4)]
+    pub record_key: ByteBuf,
+    #[cbor(key = 5)]
+    pub record: AppStateRecord,
+    #[cbor(key = 6)]
+    pub instance_id: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct AppStagedValueWire {
+    #[cbor(key = 1)]
+    pub ns_owner: NamespaceOwner,
+    #[cbor(key = 2)]
+    pub collection_slug: String,
+    #[cbor(key = 3)]
+    pub slot_kind: u8,
+    #[cbor(key = 4)]
+    pub record_key: ByteBuf,
+    #[cbor(key = 5)]
+    pub candidate: StagedRecordCandidate,
+    #[cbor(key = 6)]
+    pub instance_id: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AppValue {
+    Collection(AppCollectionValueWire),
+    Record(AppRecordValueWire),
+    Staged(AppStagedValueWire),
+}
+
+pub(super) fn validate_attrs(attrs: &[ScalarAttr]) -> Result<(), String> {
+    if attrs.len() > 8
+        || encode(&attrs)?.len() > 512
+        || attrs.iter().any(|a| match a {
+            ScalarAttr::ShortAscii { text } => {
+                text.len() > 64 || !text.bytes().all(|b| (32..=126).contains(&b))
+            }
+            ScalarAttr::Account { id } => id.is_system_reserved(),
+            _ => false,
+        })
+    {
+        return Err("invalid QVSP attributes".into());
+    }
+    Ok(())
+}
+
+impl AppValue {
+    pub fn key(&self) -> Result<Hash256, String> {
+        match self {
+            Self::Collection(v) => {
+                app_collection_state_key(&v.spec.ns_owner, &v.spec.collection_slug)
+            }
+            Self::Record(v) => {
+                app_record_state_key(&v.ns_owner, &v.collection_slug, FORMAL_SLOT, &v.record_key)
+            }
+            Self::Staged(v) => {
+                app_record_state_key(&v.ns_owner, &v.collection_slug, STAGED_SLOT, &v.record_key)
+            }
+        }
+    }
+
+    fn wire(&self) -> Result<Vec<u8>, String> {
+        let mut out = vec![if matches!(self, Self::Collection(_)) {
+            TAG_APP_COLLECTION
+        } else {
+            TAG_APP_RECORD
+        }];
+        match self {
+            Self::Collection(v) => cbor2::to_canonical_vec_into(v, &mut out),
+            Self::Record(v) => cbor2::to_canonical_vec_into(v, &mut out),
+            Self::Staged(v) => cbor2::to_canonical_vec_into(v, &mut out),
+        }
+        .map_err(|e| e.to_string())?;
+        if out.len() > MAX_APP_RECORD_WIRE_BYTES {
+            return Err("QVSP wire exceeds 4096 bytes".into());
+        }
+        Ok(out)
+    }
+
+    /// Project away whole bond fields (including their map keys). Reserve the
+    /// widest count so crossing a CBOR width boundary needs no extra Gas.
+    pub fn payload_bytes(&self) -> Result<u64, String> {
+        let mut v = self.clone();
+        match &mut v {
+            Self::Collection(v) => {
+                let s = &mut v.spec;
+                s.vault_bond_gas = 0;
+                s.spec_locked_bond_gas = 0;
+                s.allocated_record_bond_gas = 0;
+                s.active_record_count = u64::MAX;
+            }
+            Self::Record(v) => v.record.locked_bond_gas = 0,
+            Self::Staged(v) => v.candidate.staged_bond_gas = 0,
+        }
+        Ok(v.wire()?.len() as u64)
+    }
+
+    pub fn bond(&self) -> u64 {
+        match self {
+            Self::Collection(v) => v.spec.spec_locked_bond_gas,
+            Self::Record(v) => v.record.locked_bond_gas,
+            Self::Staged(v) => v.candidate.staged_bond_gas,
+        }
+    }
+
+    pub fn required_bond(&self) -> Result<u64, String> {
+        let permanent = match self {
+            Self::Collection(_) => false,
+            Self::Record(v) => v.record.expires_at_unix_ms == 0,
+            Self::Staged(v) => v.candidate.next_expires_at_unix_ms == 0,
+        };
+        let bond = storage_gas_bond(self.payload_bytes()?, permanent)?;
+        if let Self::Staged(s) = self {
+            let future = s.activate(u64::MAX, u32::MAX, u64::MAX)?;
+            return Ok(bond.max(future.bond()));
+        }
+        Ok(bond)
+    }
+
+    pub(super) fn priced(mut self) -> Result<Self, String> {
+        let cost = self.required_bond()?;
+        match &mut self {
+            Self::Collection(v) => v.spec.spec_locked_bond_gas = cost,
+            Self::Record(v) => v.record.locked_bond_gas = cost,
+            Self::Staged(v) => v.candidate.staged_bond_gas = cost,
+        }
+        self.validate()?;
+        self.wire()?;
+        Ok(self)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        self.key()?;
+        match self {
+            Self::Collection(v) => {
+                let s = &v.spec;
+                if s.version != 1
+                    || s.instance_id == 0
+                    || s.policy_seq != 1
+                    || s.ns_owner
+                        != (NamespaceOwner::Account {
+                            owner_account: s.vault_sponsor,
+                        })
+                    || s.write_guard != VerifyGuard::owner(s.vault_sponsor)
+                    || usize::from(s.max_record_bytes) != MAX_APP_RECORD_WIRE_BYTES
+                    || matches!(
+                        s.mutation_mode,
+                        MutationMode::TimelockStaged { delay_ms: 0 }
+                    )
+                    || (s.bond_mode == BondAccountingMode::RecordCreatorPayer
+                        && (s.vault_bond_gas != 0 || s.allocated_record_bond_gas != 0))
+                {
+                    return Err("invalid Q0 collection".into());
+                }
+                s.total_bond()?;
+            }
+            Self::Record(v) => {
+                if v.slot_kind != FORMAL_SLOT
+                    || v.instance_id == 0
+                    || v.record.seq_no == 0
+                    || v.record.updated_at_height == 0
+                {
+                    return Err("invalid QVSP formal record".into());
+                }
+                validate_attrs(&v.record.attrs)?;
+            }
+            Self::Staged(v) => {
+                if v.slot_kind != STAGED_SLOT
+                    || v.instance_id == 0
+                    || v.candidate.candidate_id >> 16 == 0
+                    || v.candidate.base_policy_seq != 1
+                    || v.candidate.proposer.is_system_reserved()
+                {
+                    return Err("invalid QVSP candidate".into());
+                }
+                validate_attrs(&v.candidate.next_attrs)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        self.validate()?;
+        if self.bond() != self.required_bond()? {
+            return Err("QVSP bond mismatch".into());
+        }
+        self.wire()
+    }
+
+    pub fn decode(raw: &[u8]) -> Result<Self, String> {
+        if raw.len() > MAX_APP_RECORD_WIRE_BYTES {
+            return Err("QVSP wire exceeds 4096 bytes".into());
+        }
+        let (&tag, b) = raw.split_first().ok_or("empty QVSP row")?;
+        let value = match tag {
+            TAG_APP_COLLECTION => {
+                Self::Collection(cbor2::from_slice(b).map_err(|e| e.to_string())?)
+            }
+            TAG_APP_RECORD => match cbor2::from_slice::<AppRecordValueWire>(b) {
+                Ok(v) => Self::Record(v),
+                Err(_) => Self::Staged(cbor2::from_slice(b).map_err(|e| e.to_string())?),
+            },
+            _ => return Err("invalid QVSP tag".into()),
+        };
+        if value.encode()? != raw {
+            return Err("noncanonical QVSP value".into());
+        }
+        Ok(value)
+    }
+}
+
+impl AppCollectionSpec {
+    pub fn total_bond(&self) -> Result<u64, String> {
+        self.spec_locked_bond_gas
+            .checked_add(self.vault_bond_gas)
+            .and_then(|n| n.checked_add(self.allocated_record_bond_gas))
+            .ok_or_else(|| "QVSP pool overflow".into())
+    }
+
+    pub(super) fn payer(&self) -> Option<AccountId> {
+        (self.bond_mode == BondAccountingMode::RecordCreatorPayer).then_some(self.vault_sponsor)
+    }
+}
+
+impl AppStagedValueWire {
+    pub(super) fn activate(&self, height: u64, idx: u32, now: u64) -> Result<AppValue, String> {
+        let c = &self.candidate;
+        AppValue::Record(AppRecordValueWire {
+            ns_owner: self.ns_owner.clone(),
+            collection_slug: self.collection_slug.clone(),
+            slot_kind: FORMAL_SLOT,
+            record_key: self.record_key.clone(),
+            instance_id: self.instance_id,
+            record: AppStateRecord {
+                schema_id: c.next_schema_id,
+                seq_no: c
+                    .base_seq_no
+                    .checked_add(1)
+                    .ok_or("QVSP sequence overflow")?,
+                status: RecordLifecycleStatus::Active,
+                updated_at_unix_ms: now,
+                updated_at_height: height,
+                updated_at_tx_idx: idx,
+                expires_at_unix_ms: c.next_expires_at_unix_ms,
+                attrs: c.next_attrs.clone(),
+                body: c.next_body.clone(),
+                locked_bond_gas: 0,
+                bond_payer: c.staged_bond_payer,
+            },
+        })
+        .priced()
+    }
+}
+
+/// Reconcile after the entire stream has been read. APPR may precede APPC.
+/// Do not publish partially restored state if any per-account or pool check fails.
+pub(crate) fn restore_rows(
+    rows: &[ByteBuf],
+    accounts: &[AccountState],
+    economics: Option<QvspEconomics>,
+    height: u64,
+    timestamp_ms: u64,
+    total: u64,
+) -> Result<BTreeMap<Hash256, AppValue>, String> {
+    let mut values = BTreeMap::new();
+    let Some(e) = economics else {
+        if !rows.is_empty() || accounts.iter().any(|a| a.locked_storage_gas != 0) {
+            return Err("QVSP rows without activation".into());
+        }
+        return Ok(values);
+    };
+    e.validate(height, total)?;
+    let mut instances = BTreeSet::new();
+    let mut locked = BTreeMap::<AccountId, u64>::new();
+    let mut counts = BTreeMap::<Hash256, (u64, u64)>::new();
+    for raw in rows {
+        let value = AppValue::decode(raw)?;
+        if let AppValue::Collection(v) = &value {
+            let s = &v.spec;
+            if s.instance_id >= e.next_collection_instance_id || !instances.insert(s.instance_id) {
+                return Err("QVSP duplicate or unallocated instance".into());
+            }
+            let entry = locked.entry(s.vault_sponsor).or_default();
+            *entry = entry
+                .checked_add(s.total_bond()?)
+                .ok_or("QVSP account sum overflow")?;
+        }
+        if values.insert(value.key()?, value).is_some() {
+            return Err("duplicate QVSP state key".into());
+        }
+    }
+    for value in values.values() {
+        let (owner, slug, id, payer) = match value {
+            AppValue::Collection(_) => continue,
+            AppValue::Record(v) => {
+                let r = &v.record;
+                if !(e.activation_height..=height).contains(&r.updated_at_height)
+                    || r.updated_at_unix_ms > timestamp_ms
+                    || (r.expires_at_unix_ms != 0 && r.expires_at_unix_ms < r.updated_at_unix_ms)
+                {
+                    return Err("invalid QVSP record time".into());
+                }
+                (
+                    &v.ns_owner,
+                    &v.collection_slug,
+                    v.instance_id,
+                    v.record.bond_payer,
+                )
+            }
+            AppValue::Staged(v) => {
+                let c = &v.candidate;
+                let k = app_record_state_key(
+                    &v.ns_owner,
+                    &v.collection_slug,
+                    FORMAL_SLOT,
+                    &v.record_key,
+                )?;
+                let base = match values.get(&k) {
+                    Some(AppValue::Record(r)) => r.record.seq_no,
+                    None => 0,
+                    _ => return Err("wrong QVSP base row".into()),
+                };
+                if !(e.activation_height..=height).contains(&(c.candidate_id >> 16))
+                    || (c.next_expires_at_unix_ms != 0
+                        && c.next_expires_at_unix_ms <= c.executable_after_unix_ms)
+                    || c.base_seq_no != base
+                    || v.ns_owner
+                        != (NamespaceOwner::Account {
+                            owner_account: c.proposer,
+                        })
+                {
+                    return Err("invalid QVSP candidate base".into());
+                }
+                (
+                    &v.ns_owner,
+                    &v.collection_slug,
+                    v.instance_id,
+                    c.staged_bond_payer,
+                )
+            }
+        };
+        let key = app_collection_state_key(owner, slug)?;
+        let Some(AppValue::Collection(v)) = values.get(&key) else {
+            return Err("orphan QVSP record".into());
+        };
+        let s = &v.spec;
+        if let AppValue::Staged(row) = value {
+            let MutationMode::TimelockStaged { delay_ms } = s.mutation_mode else {
+                return Err("QVSP candidate in a non-staged collection".into());
+            };
+            let created = row.candidate.executable_after_unix_ms.checked_sub(delay_ms);
+            if !created.is_some_and(|ms| ms <= timestamp_ms) {
+                return Err("invalid QVSP candidate time".into());
+            }
+        }
+        if id != s.instance_id
+            || payer != s.payer()
+            || (matches!(s.mutation_mode, MutationMode::ImmutableOnce)
+                && matches!(value, AppValue::Record(row) if row.record.seq_no != 1))
+        {
+            return Err("QVSP record collection mismatch".into());
+        }
+        let (count, allocated) = counts.entry(key).or_default();
+        *count = count.checked_add(1).ok_or("QVSP record count overflow")?;
+        let sum = match payer {
+            Some(id) => locked.entry(id).or_default(),
+            None => allocated,
+        };
+        *sum = sum
+            .checked_add(value.bond())
+            .ok_or("QVSP bond sum overflow")?;
+    }
+    for (key, v) in &values {
+        if let AppValue::Collection(v) = v {
+            if counts.get(key).copied().unwrap_or_default()
+                != (v.spec.active_record_count, v.spec.allocated_record_bond_gas)
+            {
+                return Err("QVSP count or pool allocation mismatch".into());
+            }
+        }
+    }
+    let mut sum = 0u64;
+    for a in accounts {
+        if locked.remove(&a.account_id).unwrap_or_default() != a.locked_storage_gas {
+            return Err("QVSP account bond mismatch".into());
+        }
+        sum = sum
+            .checked_add(a.locked_storage_gas)
+            .ok_or("QVSP supply overflow")?;
+    }
+    if !locked.is_empty() || sum != e.locked_storage_gas_supply {
+        return Err("QVSP missing payer or locked supply mismatch".into());
+    }
+    Ok(values)
+}

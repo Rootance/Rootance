@@ -18,6 +18,7 @@ pub mod orders;
 pub mod p2p_node;
 pub mod pki_chain;
 pub mod pq_vetkd;
+pub mod qvsp;
 pub mod rewards;
 pub mod ring;
 pub mod shamir;
@@ -35,6 +36,8 @@ pub mod x509;
 
 #[cfg(test)]
 mod tests {
+    mod qvsp;
+
     use crate::acme_server::start_cached_test_qtn_acme_cluster;
     use crate::chain_kernel::{
         block_base_emission_uqtn, compute_kernel_vetkd_scope, compute_stake_weighted_median_rate,
@@ -5210,6 +5213,7 @@ mod tests {
         assert!(AggregatedEncryptedVetKdShare::from_repr(bad_vetkd).is_err());
 
         let bad_acct = AccountStateRepr {
+            locked_storage_gas: 0,
             account_id: None,
             credentials: BTreeMap::new(),
             pq_lock: false,

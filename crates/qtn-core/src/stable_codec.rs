@@ -271,6 +271,9 @@ pub struct AccountStateRepr {
     #[cbor(key = 26)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub unbond_unlock_unix_ms: u64,
+    #[cbor(key = 27)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub locked_storage_gas: u64,
 }
 
 impl AccountStateRepr {
@@ -297,6 +300,7 @@ impl AccountStateRepr {
             randao_nonce: acct.randao_nonce,
             randao_commit: acct.randao_commit,
             unbond_unlock_unix_ms: acct.unbond_unlock_unix_ms,
+            locked_storage_gas: acct.locked_storage_gas,
         }
     }
 
@@ -324,6 +328,7 @@ impl AccountStateRepr {
             randao_nonce: self.randao_nonce,
             randao_commit: self.randao_commit,
             unbond_unlock_unix_ms: self.unbond_unlock_unix_ms,
+            locked_storage_gas: self.locked_storage_gas,
         })
     }
 }
@@ -1356,6 +1361,12 @@ pub struct ChainLedgerSnapshotRepr {
     #[cbor(key = 49)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vetkd_directory: Option<crate::state_delta::VetKdDirectorySummary>,
+    #[cbor(key = 50)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qvsp: Option<crate::qvsp::QvspEconomics>,
+    #[cbor(key = 51)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_rows: Vec<ByteBuf>,
 }
 
 impl StableCodec for ChainLedgerSnapshot {
@@ -1428,6 +1439,8 @@ impl StableCodec for ChainLedgerSnapshot {
             active_beacon_batch_id: self.active_beacon_batch_id,
             vetkd_masters: self.vetkd_masters.clone(),
             vetkd_directory: self.vetkd_directory.clone(),
+            qvsp: self.qvsp,
+            app_rows: self.app_rows.clone(),
         })
     }
 
@@ -1498,6 +1511,8 @@ impl StableCodec for ChainLedgerSnapshot {
             active_beacon_batch_id: repr.active_beacon_batch_id,
             vetkd_masters: repr.vetkd_masters,
             vetkd_directory: repr.vetkd_directory,
+            qvsp: repr.qvsp,
+            app_rows: repr.app_rows,
         })
     }
 }

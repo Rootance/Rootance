@@ -980,7 +980,7 @@ pub enum CanonicalTxPayload {
         #[cbor(key = 84)]
         ciphertext_digest: ByteArray<32>,
     },
-    /// Any of the 28 `SystemPrimitivePayload` variants without internal transient witness bytes.
+    /// Payloads without internal transient witness bytes, including the QVSP projection.
     Standard {
         #[cbor(key = 1)]
         payload: SystemPrimitivePayload,
@@ -1098,7 +1098,7 @@ pub struct TxWitnessEntry {
     #[cbor(key = 3)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dacme_signatures: Vec<ByteBuf>,
-    /// Reserved for `RFC-003` (`QVSP`) multi-party Passkey `AuthWitnessBundle` signatures.
+    /// Canonical auxiliary signatures for QVSP only. The projection remains in the payload.
     #[cbor(key = 4)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qvsp_auth_bundle: Option<ByteBuf>,
@@ -1247,7 +1247,9 @@ impl SignedPasskeyTx {
                 signature: self.signature.clone(),
                 initial_pop,
                 dacme_signatures,
-                qvsp_auth_bundle: None,
+                qvsp_auth_bundle: self.qvsp_witness.as_ref().map(|bundle| {
+                    cbor2::to_canonical_vec(bundle).expect("QVSP witness CBOR").into()
+                }),
                 beacon_seed: match &self.payload {
                     SystemPrimitivePayload::SubmitBeaconSeed { ciphertext, .. } => {
                         Some(ciphertext.clone())
@@ -1275,17 +1277,30 @@ fn reattach_dacme(
 }
 
 impl CanonicalTxEntry {
+    fn validate_inputs(&self) -> Result<(), String> {
+        self.payload.validate_canonical()?;
+        if let CanonicalTxPayload::Standard {
+            payload: SystemPrimitivePayload::Qvsp { request },
+        } = &self.payload
+        {
+            request.access_set(self.sender)?;
+        }
+        Ok(())
+    }
+
     /// Reconstructs a full [`SignedPasskeyTx`] by reattaching `w` (used during live block verification).
     pub fn reattach_witness(&self, w: &TxWitnessEntry) -> Result<SignedPasskeyTx, String> {
-        self.payload.validate_canonical()?;
+        self.validate_inputs()?;
         if w.beacon_seed.is_some()
             != matches!(self.payload, CanonicalTxPayload::SubmitBeaconSeed { .. })
         {
             return Err("TX_WITNESS_MISMATCH: beacon seed presence".into());
         }
-        if w.qvsp_auth_bundle.is_some() {
-            return Err("TX_WITNESS_UNSUPPORTED: qvsp_auth_bundle not active in this epoch".into());
-        }
+        let qvsp_witness = w
+            .qvsp_auth_bundle
+            .as_ref()
+            .map(|bytes| crate::qvsp::QvspAuthWitnessBundle::decode(bytes))
+            .transpose()?;
         let payload = match &self.payload {
             CanonicalTxPayload::SubmitBeaconSeed {
                 beacon_round,
@@ -1396,6 +1411,7 @@ impl CanonicalTxEntry {
                 }
             }
         };
+        crate::qvsp::check_bundle(&payload, qvsp_witness.as_ref())?;
         Ok(SignedPasskeyTx {
             chain_id: self.chain_id.clone(),
             sender: self.sender,
@@ -1403,12 +1419,13 @@ impl CanonicalTxEntry {
             nonce: self.nonce,
             payload,
             signature: w.signature.clone(),
+            qvsp_witness,
         })
     }
 
     /// Converts into a witness-free [`SignedPasskeyTx`] for deterministic `replay_canonical_block`.
     pub fn into_witness_free_tx(&self) -> Result<SignedPasskeyTx, String> {
-        self.payload.validate_canonical()?;
+        self.validate_inputs()?;
         let payload = match &self.payload {
             CanonicalTxPayload::SubmitBeaconSeed {
                 beacon_round,
@@ -1499,6 +1516,7 @@ impl CanonicalTxEntry {
             nonce: self.nonce,
             payload,
             signature: ByteBuf::new(),
+            qvsp_witness: None,
         })
     }
 
