@@ -1,3 +1,27 @@
+December 20, 2026 - repair validation
+Core implementation and primary measurement fixture 0dccd1a5e732c071e93022b0385ccb78deeeeade
+Final synchronous CLI and repeat fixture 34b18993a7bd738ade64ebd4da6add1015ac377a
+Host Apple M1 Pro with 16 GB memory, macOS 27.3, rustc 1.99.1. Workspace test profile,
+two Cargo build jobs, two Rayon threads, one test process at a time.
+
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo check --locked --workspace --all-targets
+Passed with zero warnings.
+
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-core -p qtn-cli -p qtn-node --lib --bin qtn-cli --test bft_clock_and_beacon --test-threads=1 --no-fail-fast -E 'binary(qtn-cli) | test(/vetkd_archive_failure|registered_beacon_with|registered_master_signed|pq_vetkd::envelope|pq_vetkd::lifecycle|threshold::budget|multi_master|signer_vault::|vetkd_directory|scoped_extraction|permanent_timelock_replays|pruned_beacon_seeds_replay|independent_coefficient_vector|staged_master_index_does_not_pin|prepared_three_of_five|proposer_auto_submits|beacon_seed_sysop|ephemeral_beacon_proposer|tip_cache_single_flight|timelock_utc|finalized_proposer_beacon|staged_master_replenishment/)'
+75 selected tests passed, 287 outside this filter. The 256-row independent
+coefficient vector also matched Python integer arithmetic. Tests cover published
+delivery roots and quorum changes, pre-charge admission, exact UTC, archive
+rollback, dedicated Beacon settlement with K0 exhausted, pruned replay, legacy
+vault ownership, inclusive retention, actual page expiry and failed deletion.
+
+Benchmark and end-to-end results follow below after the historical record.
+
+December 18 historical validation follows. Its checksums describe that archived
+material. The mp12_mpc.rs entry was captured after the original CSVs; it does
+not pin their collection source. The December 20 datasets each record the
+actual compiled source and fixture commits in their own manifest.json, and
+their SHA256SUMS cover the published raw transcripts and tables.
+
 PQ-vetKD  |  2026-12-18  |  Apple M1 Pro, 16 GiB, aarch64-apple-darwin
 Reference revision c78840a0292ac6c1d71428925ba4911655d1a623
 Rust 1.99.1, test profile, two build jobs, two Rayon threads, serial tests
@@ -155,7 +179,7 @@ Prepared online extraction, median through recovery: 194.0 ms at 2 ms RTT, 458.4
 One 3-of-5 single-slot refill after reloading the vault: 53.92967575 s recomputed, 1.748168 s cached.
 Parameter checker: honest beacon coefficient bound 1,540,085 < 2,095,104. No MSIS uniqueness test.
 
-SHA-256, current measurement material
+Historical SHA-256 inventory from the December 18 record (prior to this repair).
 5b6bd33b5825c559149ab9828d08c1234e8fa9b45e475e994f6ed7441c618410  docs/research/pq-vetkd/after.csv
 69c015c7b61192262eeecbf596ba3390de5a78ca7d9fceb17489ea3b773016f5  docs/research/pq-vetkd/before.csv
 26b6cd49af1be47b27ffeb4531d73b2c8ea21fba39238fcc0d4c2518ae7976bf  docs/research/pq-vetkd/current-id.csv
@@ -214,3 +238,64 @@ Cold migration visited the 4,096 indexed reservations once for 1,024 requested s
 A replay of the same verified two-dealer stream repaired a missing shard and a damaged shard after the first monolithic-vault reveal. A later repair preserved the advanced reveal floor and the absence of historical dealer commitments.
 The compact client fixture used the original key-45 wire bytes and the worker's Finish state machine. A blocked unlink withheld receipts across two attempts. Recovery rejected a different publication with the same batch parameters and withheld the first receipt until an injected finalized-head confirmation succeeded.
 The final workspace passed cargo check --locked --workspace --all-targets without warnings. All 21 measurement-material SHA-256 entries matched.
+
+December 20, 2026 - published measurements
+Each benchmark executable ran as one child with one test thread. RSS is that process's peak.
+Historical sources c78840a0292a and 133642064b5f both built, ran and passed.
+Current implementation 0dccd1a5e732; 13 child processes: crypto, sweep, vault, four orders,
+handover, WAL, expiry page, public transport, small rosters, and 3/5 single-slot refill.
+All three datasets passed raw-log parsing, row counts, checksum and table reconstruction.
+
+4 test keys x 256 honest encryptions: 0/1024 seed errors at 30 bits; 92/1024 at 26;
+1024/1024 at 17. All 24 recorded rows matched across the three fixtures.
+64-byte warm encrypt/decrypt median: 51.64 / 59.36 us (15 means of 256 operations).
+Prepared 9/13, 25 exchanges: median through recovery 213.13 ms at 2 ms simulated RTT,
+469.87 ms at 10 ms. Per-order preparation plus online median: 5.205 / 5.692 seconds.
+Five masters x 65 slots: 0.559 s import; 5,537,128 B maximum chunk; 28,118,230 B total;
+166.78 MiB process peak. Three-master handover: 3.108 s, 470,818 B for the observed proof.
+4,096 expired WAL authorizations, 0 retained deliveries: 3.382 ms reopen, 194 bitmap
+words, 23.33 MiB process peak. One expiry with 65 slots: 233.375 us, 1,268 encoded
+index bytes. With a pending refill, 47 individual expiries: 181.708 us median,
+311.750 us nearest-rank P95, 435.250 us maximum (logical page bytes only).
+Public UTC entry / signed transaction: 165 / 3,514 B. Reopened 3/5 single-slot refill:
+72.801 s with recomputation, 3.707 s using the stored factor.
+
+Raw transcripts, CSVs and per-collection SHA256SUMS: runs/2026-12-20/.
+
+Live HTTP checks use the CI-profile qtn-core and qtn-cli, Python 3.15.2,
+cryptography 50.0.2 and OpenSSL 4.1.0. An isolated temporary checkout kept
+generated certificates outside the working tree. At 0dccd1a fresh one- and two-Rayon-thread runs
+passed the pre-charge checks and private-key extraction. Each following legacy
+derive hit the 90 s client deadline (macOS error 35). Final revision 34b1899
+gives only synchronous paid JWS derivation a 240 s deadline and sends it once.
+
+Final validation at 34b18993a7bd738ade64ebd4da6add1015ac377a
+Workspace check passed without warnings. The same 75 selected nextest cases passed.
+The unmodified CI-profile 16-stage ACME/CLI workflow passed through cold restart
+at height 84. The mixed transport files and incorrect master pin did not change
+Gas, pending orders, receipts, available slots or successful derivation count.
+The private extract-key took 44.19 s, legacy derive 41.12 s (one observation each).
+Each paid command incremented the counter once. Public UTC archive lookup,
+verified offline release and the persisted gateway state passed.
+
+All 13 benchmark subprocesses were repeated from a clean source tree. Raw data:
+runs/2026-12-20/final-cli/. Warm encryption/decryption 51.94 / 59.69 us.
+Prepared 2 / 10 ms RTT through client: 372.6 / 648.7 ms.
+WAL 4.537 ms; actual single-slot expiry 315.541 us,
+1268 B; 47 staged-refill expiries median 205.334 us, P95 473.334 us.
+The paired error counts and per-chunk and total slot bytes matched the primary sample.
+Handover proof length is a single observation per run (467974 B in the repeat).
+
+The paper revision also includes the opt-in wire regression
+tests::synchronous_vetkd_waits_for_a_delayed_response_without_reposting.
+A local server received one POST, waited 92 seconds, then returned HTTP 503.
+The client returned the original response and the listener observed no second
+request. The test passed in 92.028 s. The final workspace check including this
+test passed with zero warnings. This test adds no production code.
+
+The PDF includes the four versioned datasets, raw transcripts, integrity
+inventories and analysis code in pq-vetkd-reproduction.zip. Its extracted
+tables and 256 independent arithmetic-vector results were verified offline.
+
+Engineering corrections, regression testing and experimental verification:
+OpenAI Codex <codex@openai.com>

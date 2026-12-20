@@ -1,9 +1,12 @@
-"""Render the Chinese paper on macOS. Requires ReportLab and the system CJK fonts."""
+"""Render the Chinese paper on macOS. Requires ReportLab, pypdf and the system CJK fonts."""
 from html import escape
+from io import BytesIO
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 from pathlib import Path
 import re
 import sys
 
+from pypdf import PdfWriter
 from reportlab.lib.colors import HexColor
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
@@ -30,7 +33,8 @@ X = 55
 LINE = W - X * 2
 INK, TEAL, NOTE = "#162739", "#00645F", "#4E6070"
 RULE, FILL = "#CAD8DC", "#F0F6F5"
-c = canvas.Canvas(str(DEST), pagesize=A4, pageCompression=1, invariant=1)
+paper = BytesIO()
+c = canvas.Canvas(paper, pagesize=A4, pageCompression=1, invariant=1)
 c.setTitle("多主密钥门限身份加密的正确性与资源隔离")
 c.setAuthor("QuantumTrust Network, OpenAI Codex (工程实现与实验复核)")
 c.setSubject("PQ-vetKD 条件正确性、配对量化实验与崩溃恢复")
@@ -51,7 +55,6 @@ def text(x, y, s, face="UI", size=9, color=INK, right=False):
 def html(raw):
     raw = escape(raw)
     raw = re.sub(r"\[([^\]]+)\]\((https?://[^)]+)\)", rf'<link color="{TEAL}" href="\2">\1</link>', raw)
-    raw = raw.replace("[实验方法、实现状态与数据说明](README.md)", "实验方法、实现状态与数据说明（README.md）")
     raw = re.sub(r"\*\*(.*?)\*\*", rf'<font name="Hei" color="{TEAL}">\1</font>', raw)
     raw = raw.replace("⟨", "〈").replace("⟩", "〉")
     for a, b in [("ᵥ", "v"), ("ₘ", "m"), ("ⱼ", "j")]:
@@ -73,7 +76,7 @@ def para(raw, width=LINE, size=11, leading=18.5, face="Song", color=INK, shift=0
 def table(rows, idx):
     global y
     sizes = {2: [.28,.49,.23], 3: [.36,.32,.32], 5:[.18,.22,.30,.30],
-             7:[.43,.19,.19,.19],9:[.26,.13,.31,.30],10:[.40,.30,.30],11:[.26,.37,.37]}[idx]
+             7:[.43,.19,.19,.19],9:[.26,.13,.31,.30],10:[.40,.30,.30],11:[.46,.27,.27],12:[.26,.37,.37]}[idx]
     numeric = [cell.endswith(":") for cell in rows[1]]
     top = y - 2
     dy = 24 if idx in (5, 7) else 23
@@ -118,7 +121,7 @@ for idx, page in enumerate(pages, 1):
     text(X,H-37,"QUANTUMTRUST NETWORK","Bold",8.5,TEAL)
     text(W-X,H-37,"PQ-vetKD     /     CRYPTOGRAPHIC ENGINEERING","UI",8.4,NOTE,True)
     line(X,W-X,H-47)
-    text(X,30,"研究稿    /    2026 年 12 月 18 日","Song",9,NOTE)
+    text(X,30,"研究稿    /    2026 年 12 月 20 日","Song",9,NOTE)
     text(W-X,30,f"{idx:02}    /    {len(pages):02}","Bold",8.5,NOTE,True)
     line(X,W-X,49)
     y = H-65
@@ -156,3 +159,27 @@ for idx, page in enumerate(pages, 1):
         raise ValueError(f"page {idx} overflows by {51-y} pt")
     c.showPage()
 c.save()
+
+# The PDF can travel separately from the checkout. Preserve the exact datasets
+# and analysis code in a deterministic, standard PDF file attachment.
+archive = BytesIO()
+sources = [HERE / name for name in (
+    "README.md", "rounding.csv", "coefficients.csv", "correctness_vectors.py",
+    "analyze.py", "benchmark.py", "validation.txt",
+)]
+sources.extend(path for path in (HERE / "runs" / "2026-12-20").rglob("*") if path.is_file())
+with ZipFile(archive, "w") as bundle:
+    for path in sorted(sources):
+        item = ZipInfo(str(path.relative_to(HERE)), date_time=(1980, 1, 1, 0, 0, 0))
+        item.external_attr = 0o644 << 16
+        bundle.writestr(item, path.read_bytes(), compress_type=ZIP_DEFLATED)
+paper.seek(0)
+pdf = PdfWriter(clone_from=paper)
+pdf.add_metadata({
+    "/Creator": "QuantumTrust Network / OpenAI Codex",
+    "/CreationDate": "D:20261220000000Z",
+    "/ModDate": "D:20261220000000Z",
+})
+pdf.add_attachment("pq-vetkd-reproduction.zip", archive.getvalue())
+with DEST.open("wb") as output:
+    pdf.write(output)

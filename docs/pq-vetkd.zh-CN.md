@@ -31,10 +31,18 @@ qtn-cli vetkd request-key --url "$GATEWAY" --key alice.json --mpk mpk.cbor \
 
 ```sh
 qtn-cli threshold status --url "$GATEWAY" --call-id "$CALL" --chain-id "$CHAIN" \
-  --validator-keys validators.json --aggregate-out agg.cbor
-qtn-cli vetkd recover-key --mpk mpk.cbor --tsk tsk.cbor --agg-share agg.cbor \
+  --validator-keys validators.json --delivery-out delivery.json \
+  --aggregate-out agg.cbor
+qtn-cli vetkd recover-key --mpk mpk.cbor --tsk tsk.cbor --delivery delivery.json \
+  --validator-keys validators.json --chain-id "$CHAIN" --call-id "$CALL" \
   --scope "$CANONICAL_SCOPE" --identity "$IDENTITY" --out identity.cbor
 ```
+
+导出和离线恢复时，CLI 同目录都需要匹配的 `qtn-validator`。`delivery.json` 内含终局包、祖先路径和状态证明。接收方独立提供链 ID、调用号和可信验证者公钥，核验后按原交付届次的 K、门限和成员数恢复。`--aggregate-out` 可省略。旧回执用 `--agg-share agg.cbor` 配合原届次的可信 MPK，不能从聚合份额数推断门限。
+
+对已注册 UTC 主钥，保存 `verify-key --record-out master.cbor` 的认证记录并传给 `timelock-encrypt --master-record master.cbor`。精确秒与脉冲模式都检查主钥状态、用途和最终秒数，窗口右端点属于下一窗口。仅凭裸 MPK 无法确认覆盖期。单机 `extract-key` 在派生前检查本地传输密钥配对，显式私有作用域也发送 K。公共 UTC 的密钥恢复、归档构造或原子结算失败时，不收取派生费。
+
+同步 `extract-key` 和旧版 `derive` 的收费 JWS POST 最多等待 240 秒，每次调用只发送一次。连接中断时，链上仍可能已结算。
 
 ## 1. 现实痛点：开发者在“中心化托管”与“助记词裸奔”之间的两难
 
@@ -136,9 +144,9 @@ QuantumTrust 用**“稠密三元传输公钥盲化 + 乐观代数自检 + 争�
 
 ---
 
-## 4. `MPK` 永久不变的委员会换届（让跨年时间锁真正落地）
+## 4. 换届后的主钥与长期时间锁
 
-设想你今天加密了一份“三年后解锁”的时间锁档案。在这三年里，后台签名节点不知换届了多少轮。如果每次换届都会改变全网主公钥 `MPK`，那三年前加密的密文就永远打不开了！
+委员会换届可保留加密材料。尚未归档的密文仍需要原主钥处于可提取状态、足够的在线持有人、剩余额度和可用槽位。期限规划不等于到期交付保证。在启用新版创世预算策略（`VetKdPolicy` 键 3 为真）的签名 Simplex 链上，一次性批次优先。没有批次覆盖时，信标选择覆盖本轮的在役 `Purpose::Beacon` 主钥，目录有缺口时使用 K₀。种子发布、五次尝试预留、授权和结算均使用同一 K。单机模拟器使用 K₀。
 
 QuantumTrust 从底层解决了这一寿命难题：
 
@@ -179,13 +187,15 @@ L1、分布式建钥、重分享和补池统一要求 `4 ≤ n ≤ 31`、`2 ≤ 
 | **底层格密码构造** | Module-MP12 Gadget 陷门 + Dual-Regev FO-IBE | 多项式环 $R_Q = \mathbb{Z}_Q[X]/(X^{256}+1)$，$Q = 2^{30}-2^{18}+1 < p_{\text{KB}}$ |
 | **矩阵维度与范数界** | $(k, m_0, m_1) = (6, 12, 30)$, $b=64, \ell=5$ | $\mathbf{sk}_{\mathsf{id}} = 42$ 个多项式（22-bit 紧凑打包纯格载荷 `29,568 B`）· $\sigma_G = 150, \sigma_{\text{pre}} = 150{,}000, \beta_{\text{sk}} = 1{,}125{,}000$（不经意 `SampleG`, `sample_g_draws = 1`） |
 | **格密码安全强度（Core-SVP）** | MPK 与 FO-IBE `148.0b / 134.4b` · 稠密 `tpk` `188.3b / 170.9b` | 主公钥 `MPK`、离线 FO-IBE 密文与稠密三元 `RLWE-2048` 传输盲化强度 |
-| **离线加密 / 解密** | **52.75 / 60.25 µs** | 64 字节明文，复用已验证公钥，M1 Pro、仓库 test 配置。每批 256 次，共 15 批，报告批均耗时的中位数。[原始记录](research/pq-vetkd/current.csv) |
+| **离线加密 / 解密** | **51.64 / 59.36 µs** | 64 字节明文，复用已验证公钥，M1 Pro、仓库 test 配置。每批 256 次，共 15 批，报告批均耗时的中位数。[原始记录](research/pq-vetkd/runs/2026-12-20/current/current.csv) |
 | **争议提取证明（`VetKdExtractShareAir`）** | `112 列 × 4,096 行`（`KoalaBear` 5 次扩域，`58` 次 FRI 查询） | 乐观正常路径 `0` STARK；争议裁决按需触发（**Proven Johnson 界 `131.70 bits`** / 猜想口径 `134.12 bits`） |
 | **提取费用与上限** | 预付 50 Gas，启用新策略后失败至少消耗 5 Gas | 每把主钥终身最多 1,048,576 次授权，本地解密不计入 |
 
 ### 9-of-13 单笔提取基准
 
-本轮复测使用同一台 M1 Pro 和仓库 test 配置。四个独立进程各运行两个订单，交换延迟条件的先后顺序。注入 2 ms 和 10 ms 往返时，已准备订单经过 25 次在线交换，直至客户端解密的中位数分别为 **194.0 ms** 和 **458.4 ms**。两组预计算的中位数均为 4.40 s。每组四单，从在线采样到客户端解密的耗时范围分别为 183.4–882.6 ms 和 455.8–497.4 ms。计时未包含广域网、持久化与链上终局。[原始记录](research/pq-vetkd/order.csv)
+在四个独立进程中各运行两笔本地 9/13 订单，平衡模拟 RTT 的先后顺序。2 ms 和 10 ms 下，已准备订单至客户端恢复的中位数为 **213.1 ms** 和 **469.9 ms**，均为 25 轮。逐单计入准备时间后的中位数为 5.205 s 和 5.692 s。计时排除真实网络、持久化和终局。[分段原始记录](research/pq-vetkd/runs/2026-12-20/current/order.csv)
+
+最终 CLI 提交 `34b18993a7bd` 的独立复跑中，64 B 热加密和热解密为 51.94 / 59.69 µs，模拟 RTT 为 2 / 10 ms 时已准备订单至客户端的中位数为 372.6 / 648.7 ms。[复跑数据](research/pq-vetkd/runs/2026-12-20/final-cli/)
 
 下表保留此前在同一台 Apple Silicon 主机上以 release 构建交替运行三次的中位数。每轮同步交换注入一次延迟。计时包含不经意采样、九份签名贡献、一次见证聚合和客户端解密。基线使用原先的签名全包中转。新路径只转发目标密文。测试使用进程内通道，未模拟链上终局、验证者请求、磁盘、TCP 握手、带宽或 Mesh 末次确认。
 
@@ -194,7 +204,7 @@ L1、分布式建钥、重分享和补池统一要求 `4 ≤ n ≤ 31`、`2 ≤ 
 | 2 ms | 6.761 s | 207 ms | 32.7× | 4.768 s |
 | 10 ms | 8.538 s | 468 ms | 18.2× | 4.926 s |
 
-每份预计算只能用一次，表中的在线加速不能用于估算持续吞吐。独立的 3-of-5 单槽补池测试使用优化测试构建，重新打开密钥库后，重算因子耗时 53.93 秒，复用因子耗时 1.75 秒，每条路径各一次。可分别复测当前提取和补池。
+每份预计算只能用一次，表中的在线加速不能用于估算持续吞吐。独立的 3-of-5 单槽补池测试使用优化测试构建，重新打开密钥库后，重算因子耗时 72.80 秒，复用因子耗时 3.71 秒，每条路径各一次。可分别复测当前提取和补池。
 
 ```sh
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo test -p qtn-core --lib sample_g_order_latency -- --ignored --test-threads=1 --nocapture

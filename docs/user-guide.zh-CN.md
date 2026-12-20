@@ -356,14 +356,14 @@ curl -s http://127.0.0.1:18880/pki/root-crl.pem -o root-crl.pem
 发送方使用已认证的主公钥及目标作用域离线加密。接收方申请提取，使用本地传输私钥恢复身份密钥，核对代数等式和范数后即可离线解密。提取前后的本地运算和在线等待分别计时。[性能实验](research/pq-vetkd/README.md)
 
 ```bash
-# 1. 纯离线加密（52.75 µs，0 STARK，0 Gas；支持 --scope-account / --scope-domain / --scope-timelock）
+# 1. 纯离线加密（51.64 µs，0 STARK，0 Gas；支持 --scope-account / --scope-domain / --scope-timelock）
 ./target/release/qtn-cli vetkd encrypt \
   --key ./alice.json \
   --suffix "vault-2026" \
   --message "top-secret-api-token" \
   --out ./vault.ct.json
 
-# 2a. 一次提取可复用身份私钥（0600 权限原子落盘），随后本地 0-RPC 无限次离线解密（60.25 µs）：
+# 2a. 一次提取可复用身份私钥（0600 权限原子落盘），随后本地 0-RPC 无限次离线解密（59.36 µs）：
 ./target/release/qtn-cli vetkd extract-key \
   --key ./alice.json \
   --suffix "vault-2026" \
@@ -520,6 +520,8 @@ sleep 3
 用 `qtn-cli threshold status --call-id 1 --url URL --chain-id CHAIN --validator-keys keys.json` 核验指定高度的包含证明。固定本地信任的验证者公钥十六进制 JSON 数组，并在 CLI 同目录安装相同版本的 `qtn-validator`。省略密钥列表时输出标明未核验。历史证明不能证明状态仍是最新。部署验证者通过 `QTN_VALIDATOR_SEED` 传入种子。`--key-seed` 只供 `--dev` 使用。
 
 ## 使用注册主钥提取 PQ-vetKD 密钥
+
+用 `threshold status --delivery-out delivery.json` 保存已核验的交付证明。换届后，`vetkd recover-key --delivery delivery.json` 按回执里的执行届次恢复。两步都要提供 `--validator-keys`、`--chain-id` 和 `--call-id`，并安装同版本的本地 `qtn-validator`。精确秒 UTC 加密也应传入 `--master-record`，以便在写盘前检查有效范围。
 
 使用加密时的原始认证主公钥。对私密作用域，妥善保存 `vetkd keygen-tpk` 生成的传输私钥，只提交对应公钥。Simplex 网关接受 `vetkd request-key` 签署的交易。公共 UTC 时间锁使用 `--scope-timelock-utc` 和 `--public-tpk`。交付后，`timelock-decrypt` 按信封中的主钥和 UTC 秒获取公开密钥。[完整命令与证明校验](pq-vetkd.zh-CN.md)
 

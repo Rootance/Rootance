@@ -3772,6 +3772,54 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "waits past the ordinary 90-second HTTP deadline on loopback"]
+    fn synchronous_vetkd_waits_for_a_delayed_response_without_reposting() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/pki/vetkd/derive", listener.local_addr().unwrap());
+        let (tx, rx) = mpsc::channel();
+        let client = std::thread::spawn(move || {
+            let _ = tx.send(post_vetkd_derive(&url, b"{}"));
+        });
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        {
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, "POST /pki/vetkd/derive HTTP/1.1\r\n");
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body = [0; 2];
+            reader.read_exact(&mut body).unwrap();
+            assert_eq!(&body, b"{}");
+        }
+        std::thread::sleep(Duration::from_secs(92));
+        stream
+            .write_all(
+                b"HTTP/1.1 503 Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nonce",
+            )
+            .unwrap();
+        drop(stream);
+        let response = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(response.status, 503);
+        assert_eq!(response.body, b"once");
+        client.join().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    }
+
+    #[test]
     fn account_tsa_and_beacon_fetch_use_the_same_proof_options() {
         let args = ["--cbor", "--known-landmark", "7", "--omit-pks"].map(String::from);
         for path in [

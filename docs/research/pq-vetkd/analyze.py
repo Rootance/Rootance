@@ -297,11 +297,14 @@ if __name__ == "__main__":
     else:
         rounding()
         cache_storage()
-        for label in ["original", "review-base", "current"]:
-            DATA = args.datasets / label
+        datasets = [(name, name) for name in ("original", "review-base", "current")]
+        if (args.datasets / "final-cli").is_dir():
+            datasets.append(("final-cli", "current"))
+        for directory, label in datasets:
+            DATA = args.datasets / directory
             assert (DATA / "SHA256SUMS").read_text() == checksums(DATA)
             manifest = json.loads((DATA / "manifest.json").read_text())
             for name, content in dataset_files(DATA / "raw", label, manifest).items():
                 assert (DATA / name).read_text() == content, (label, name)
-            print(label, manifest["source"])
+            print(directory, manifest["source"])
             report(label)
