@@ -627,6 +627,13 @@ impl ProtocolRuntime {
     }
 }
 pub(crate) fn advance(q: &mut Option<QvspEconomics>, h: u64, ms: u64) -> Result<(), String> {
+    if let Some(c) = q
+        .as_mut()
+        .filter(|q| q.g3_at(h).is_some())
+        .and_then(|q| q.reveal_capacity.as_mut())
+    {
+        c.advance(ms)?;
+    }
     if let Some(p) = q.as_mut().and_then(|q| q.protocol.as_mut()) {
         p.advance(h, ms)?;
     }

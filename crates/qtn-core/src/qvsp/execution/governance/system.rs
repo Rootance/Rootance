@@ -28,7 +28,11 @@ impl GovernanceContext<'_, '_> {
     }
 }
 impl Execution<'_, '_> {
-    fn security(&self, g: G2Schedule, ctx: &GovernanceContext<'_, '_>) -> Result<(), String> {
+    pub(super) fn security(
+        &self,
+        g: G2Schedule,
+        ctx: &GovernanceContext<'_, '_>,
+    ) -> Result<(), String> {
         let spec = collection(self.rows, &g.table(COUNCIL)?)?;
         let council: [AccountId; 5] = decode(&stored(self.rows, spec, CONFIG_KEY)?.body)?;
         let signers: BTreeSet<_> = std::iter::once(self.sender)
@@ -294,7 +298,9 @@ impl Execution<'_, '_> {
                 self.authority_write(*q, ctx, target, value, writes)?;
             }
             RotateSecurityCouncil { members } => {
-                if members.contains(&g.reviewer)
+                if q.g3
+                    .is_some_and(|cfg| cfg.mirrors.iter().any(|m| members.contains(m)))
+                    || members.contains(&g.reviewer)
                     || members.windows(2).any(|p| p[0] >= p[1])
                     || members.iter().any(|id| {
                         id.is_system_reserved() || ctx.accounts.get(id).is_none_or(|a| !a.pq_lock)
@@ -418,6 +424,7 @@ impl Execution<'_, '_> {
         let deadline = add(now, period)?;
         let unlock = add(deadline, delay)?;
         let mut p = GovernanceProposal {
+            sealed: None,
             id,
             config_instance: g.first_instance,
             config_version: 1,
@@ -448,6 +455,7 @@ impl Execution<'_, '_> {
                 ..Default::default()
             }),
         };
+        self.prepare_seal(q, ctx, &mut p, false)?;
         let mut preview = q;
         let mut writes = Writes::new();
         self.dispatch_system(
@@ -550,6 +558,7 @@ impl Execution<'_, '_> {
         let mut state = GovernanceState::decode(&stored(self.rows, &config, CONFIG_KEY)?)?;
         let mut proposals = self.related(&b, Role::Proposals)?;
         let now = self.pos.timestamp_ms;
+        let mut was_reserved = false;
         let p = match cmd {
             Cmd::EmergencyRestriction { restriction } => {
                 let mut rt = q.protocol.ok_or("inactive protocol")?;
@@ -557,7 +566,13 @@ impl Execution<'_, '_> {
                 q.protocol = Some(rt);
                 return Ok(());
             }
-            Cmd::SubmitGovernanceProposal {
+            Cmd::SubmitSealedGovernanceProposal {
+                proposal_id,
+                action,
+                deposit_gas,
+                ..
+            }
+            | Cmd::SubmitGovernanceProposal {
                 proposal_id,
                 action,
                 deposit_gas,
@@ -588,6 +603,10 @@ impl Execution<'_, '_> {
                 return descriptor(writes, proposals);
             }
             Cmd::SubmitTrackAComplianceReview { proposal, .. }
+            | Cmd::CastSealedGovernanceVote { proposal, .. }
+            | Cmd::RevealGovernanceVote { proposal, .. }
+            | Cmd::RequestGovernancePulse { proposal, .. }
+            | Cmd::ReportGovernanceMirrorOutage { proposal, .. }
             | Cmd::CastGovernanceVote { proposal, .. }
             | Cmd::ExecuteGovernanceProposal { proposal }
             | Cmd::VetoOrCancelGovernanceProposal { proposal }
@@ -603,118 +622,121 @@ impl Execution<'_, '_> {
                 {
                     return Err("wrong protocol reference".into());
                 }
-                match cmd {
-                    Cmd::CastGovernanceVote {
-                        role: VoteRole::L2Seat,
-                        choice,
-                        ..
-                    } => {
-                        if p.status != GOV_VOTING
-                            || now >= p.deadline_ms
-                            || p.system_action()?.class() != ProtocolClass::Upgrade
-                        {
-                            return Err("L2 chamber closed".into());
-                        }
-                        let c = p.control.as_mut().ok_or("no frozen seats")?;
-                        if c.seats.binary_search(&self.sender).is_err() {
-                            return Err("no frozen L2 seat".into());
-                        }
-                        let mut s = self.related(&b, Role::Ballots)?;
-                        let ballot = GovernanceBallot::Vote {
-                            voter: self.sender,
+                was_reserved = p.reserves_capacity();
+                if !self.sealed_command(cmd, &ctx, q, &mut state, &b, &mut p, writes, effects)? {
+                    match cmd {
+                        Cmd::CastGovernanceVote {
                             role: VoteRole::L2Seat,
-                            choice: *choice,
-                            weight: 1,
-                        };
-                        let key = ballot.key(p.id);
-                        if get(self.rows, &s, &key)?.is_some() {
-                            return Err("duplicate L2 vote".into());
-                        }
-                        let bucket = match choice {
-                            VoteChoice::Yes => &mut c.yes,
-                            VoteChoice::No => &mut c.no,
-                            _ => return Err("expected L2 yes or no".into()),
-                        };
-                        *bucket = bucket.checked_add(1).ok_or("seat overflow")?;
-                        p.ballot_rows = add(p.ballot_rows, 1)?;
-                        self.put(writes, &mut s, &key, vec![], encode(&ballot)?, None)?;
-                        descriptor(writes, s)?;
-                    }
-                    Cmd::CastGovernanceVote { role, choice, .. } => {
-                        self.vote(&ctx, &state, &b, &mut p, *role, *choice, writes)?
-                    }
-                    Cmd::SubmitTrackAComplianceReview { endorsed, .. } => {
-                        if self.sender != g.reviewer
-                            || !self.alg.is_pq()
-                            || !p.system_action()?.needs_endorsement()
-                            || p.terminal()
-                            || now >= p.executable_after_unix_ms
-                        {
-                            return Err("review not authorized or too late".into());
-                        }
-                        let c = p.control.as_mut().ok_or("missing review control")?;
-                        if c.review != ComplianceReview::Pending {
-                            return Err("review already recorded".into());
-                        }
-                        c.review = if *endorsed {
-                            ComplianceReview::Endorsed
-                        } else {
-                            ComplianceReview::Vetoed
-                        };
-                    }
-                    Cmd::ExecuteGovernanceProposal { .. } => {
-                        self.execute_protocol(g, q, &ctx, &mut state, &mut p, writes, effects)?
-                    }
-                    Cmd::CompleteDacmeRosterUpdate { roster_pks, .. } => {
-                        let SystemGovAction::UpdateDacmeOrBeaconRoster {
-                            next_dacme_attestor_pks_digest: Some(d),
+                            choice,
                             ..
-                        } = p.system_action()?
-                        else {
-                            return Err("not a dACME proposal".into());
-                        };
-                        let rt = q.protocol.as_mut().ok_or("inactive protocol")?;
-                        if !p.pending_handover()
-                            || p.control.as_ref().is_none_or(|c| {
-                                now >= c.handover_until || c.revision != rt.revision
-                            })
-                            || dacme_commitment(roster_pks)? != *d
-                        {
-                            return Err("invalid, superseded or expired dACME ticket".into());
+                        } => {
+                            if p.status != GOV_VOTING
+                                || now >= p.deadline_ms
+                                || p.system_action()?.class() != ProtocolClass::Upgrade
+                            {
+                                return Err("L2 chamber closed".into());
+                            }
+                            let c = p.control.as_mut().ok_or("no frozen seats")?;
+                            if c.seats.binary_search(&self.sender).is_err() {
+                                return Err("no frozen L2 seat".into());
+                            }
+                            let mut s = self.related(&b, Role::Ballots)?;
+                            let ballot = GovernanceBallot::Vote {
+                                voter: self.sender,
+                                role: VoteRole::L2Seat,
+                                choice: *choice,
+                                weight: 1,
+                            };
+                            let key = ballot.key(p.id);
+                            if get(self.rows, &s, &key)?.is_some() {
+                                return Err("duplicate L2 vote".into());
+                            }
+                            let bucket = match choice {
+                                VoteChoice::Yes => &mut c.yes,
+                                VoteChoice::No => &mut c.no,
+                                _ => return Err("expected L2 yes or no".into()),
+                            };
+                            *bucket = bucket.checked_add(1).ok_or("seat overflow")?;
+                            p.ballot_rows = add(p.ballot_rows, 1)?;
+                            self.put(writes, &mut s, &key, vec![], encode(&ballot)?, None)?;
+                            descriptor(writes, s)?;
                         }
-                        rt.dacme_digest = Some(*d);
-                        rt.revision = add(rt.revision, 1)?;
-                        effects.protocol.dacme = Some(dacme_map(roster_pks));
-                        p.control.as_mut().unwrap().delivered = true;
-                        state.open_proposals = adjust(state.open_proposals, 1, 0)?;
+                        Cmd::CastGovernanceVote { role, choice, .. } => {
+                            self.vote(&ctx, &state, &b, &mut p, *role, *choice, None, writes)?
+                        }
+                        Cmd::SubmitTrackAComplianceReview { endorsed, .. } => {
+                            if self.sender != g.reviewer
+                                || !self.alg.is_pq()
+                                || !p.system_action()?.needs_endorsement()
+                                || p.terminal()
+                                || now >= p.executable_after_unix_ms
+                            {
+                                return Err("review not authorized or too late".into());
+                            }
+                            let c = p.control.as_mut().ok_or("missing review control")?;
+                            if c.review != ComplianceReview::Pending {
+                                return Err("review already recorded".into());
+                            }
+                            c.review = if *endorsed {
+                                ComplianceReview::Endorsed
+                            } else {
+                                ComplianceReview::Vetoed
+                            };
+                        }
+                        Cmd::ExecuteGovernanceProposal { .. } => {
+                            self.execute_protocol(g, q, &ctx, &mut state, &mut p, writes, effects)?
+                        }
+                        Cmd::CompleteDacmeRosterUpdate { roster_pks, .. } => {
+                            let SystemGovAction::UpdateDacmeOrBeaconRoster {
+                                next_dacme_attestor_pks_digest: Some(d),
+                                ..
+                            } = p.system_action()?
+                            else {
+                                return Err("not a dACME proposal".into());
+                            };
+                            let rt = q.protocol.as_mut().ok_or("inactive protocol")?;
+                            if !p.pending_handover()
+                                || p.control.as_ref().is_none_or(|c| {
+                                    now >= c.handover_until || c.revision != rt.revision
+                                })
+                                || dacme_commitment(roster_pks)? != *d
+                            {
+                                return Err("invalid, superseded or expired dACME ticket".into());
+                            }
+                            rt.dacme_digest = Some(*d);
+                            rt.revision = add(rt.revision, 1)?;
+                            effects.protocol.dacme = Some(dacme_map(roster_pks));
+                            p.control.as_mut().unwrap().delivered = true;
+                            state.open_proposals = adjust(state.open_proposals, 1, 0)?;
+                        }
+                        Cmd::VetoOrCancelGovernanceProposal { .. } => {
+                            self.security(g, &ctx)?;
+                            let SystemGovAction::ScheduleProtocolUpgrade { spec, .. } =
+                                p.system_action()?
+                            else {
+                                return Err("not an upgrade".into());
+                            };
+                            let rt = q.protocol.as_mut().ok_or("inactive protocol")?;
+                            if p.status != GOV_EXECUTED
+                                || rt.pending.is_none_or(|v| {
+                                    v.id != spec.upgrade_id || v.due(self.pos.height, now)
+                                })
+                            {
+                                return Err("upgrade cancellation too late".into());
+                            }
+                            let s = collection(self.rows, &g.table(UPGRADE)?)?;
+                            let mut plan: UpgradePlan =
+                                decode(&stored(self.rows, s, CONFIG_KEY)?.body)?;
+                            if plan.proposal_id != p.id || plan.spec != *spec || plan.cancelled {
+                                return Err("stale upgrade".into());
+                            }
+                            plan.cancelled = true;
+                            self.system_write(g, UPGRADE, CONFIG_KEY, &plan, writes)?;
+                            rt.pending = None;
+                            p.status = GOV_CANCELLED;
+                        }
+                        _ => return Err("unsupported protocol command".into()),
                     }
-                    Cmd::VetoOrCancelGovernanceProposal { .. } => {
-                        self.security(g, &ctx)?;
-                        let SystemGovAction::ScheduleProtocolUpgrade { spec, .. } =
-                            p.system_action()?
-                        else {
-                            return Err("not an upgrade".into());
-                        };
-                        let rt = q.protocol.as_mut().ok_or("inactive protocol")?;
-                        if p.status != GOV_EXECUTED
-                            || rt.pending.is_none_or(|v| {
-                                v.id != spec.upgrade_id || v.due(self.pos.height, now)
-                            })
-                        {
-                            return Err("upgrade cancellation too late".into());
-                        }
-                        let s = collection(self.rows, &g.table(UPGRADE)?)?;
-                        let mut plan: UpgradePlan =
-                            decode(&stored(self.rows, s, CONFIG_KEY)?.body)?;
-                        if plan.proposal_id != p.id || plan.spec != *spec || plan.cancelled {
-                            return Err("stale upgrade".into());
-                        }
-                        plan.cancelled = true;
-                        self.system_write(g, UPGRADE, CONFIG_KEY, &plan, writes)?;
-                        rt.pending = None;
-                        p.status = GOV_CANCELLED;
-                    }
-                    _ => return Err("unsupported protocol command".into()),
                 }
                 p
             }
@@ -729,9 +751,12 @@ impl Execution<'_, '_> {
             Some(p.proposer),
         )?;
         descriptor(writes, proposals)?;
+        self.settle_seal(q, &p, was_reserved, effects)?;
         if matches!(
             cmd,
             Cmd::SubmitGovernanceProposal { .. }
+                | Cmd::SubmitSealedGovernanceProposal { .. }
+                | Cmd::ReportGovernanceMirrorOutage { .. }
                 | Cmd::ExecuteGovernanceProposal { .. }
                 | Cmd::CompleteDacmeRosterUpdate { .. }
         ) {

@@ -74,7 +74,7 @@ impl Plan {
         let mut debit = add(gas, effects.lock)?;
         next.locked_governance_gas_supply = adjust(
             next.locked_governance_gas_supply,
-            effects.release_amount(),
+            effects.release_amount()?,
             effects.lock,
         )?;
         let mut old = 0;
@@ -275,6 +275,9 @@ impl QvspRequest {
         let mut effects = Effects::default();
         let gas = match &self.action {
             GovernanceV1 { command } => {
+                if self.requires_g3() && next.g3_at(pos.height).is_none() {
+                    return Err("G3 inactive".into());
+                }
                 if !next.g1_active(pos.height) {
                     return Err("QVSP G1 inactive".into());
                 }

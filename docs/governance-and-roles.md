@@ -73,6 +73,8 @@ On a chain with [G0](qvsp.md#g0-stake-accounting), a dual-role operator funds se
 
 [G2](qvsp.md#g2-protocol-governance) separates team permissions from the scheduled protocol instance. Root, ICA and RA admission require endorsement from a dedicated reviewer before unlock. Three of five current council members can suspend derivations, revoke an RA or cancel a pending upgrade. Hotfixes still need an L1 vote. Restoring service requires ordinary governance.
 
+With [G3](qvsp.md#g3-sealed-voting), two out of three independent mirror accounts must attest each stored envelope. All three and a current council quorum must jointly attest a proposal-wide outage to cancel on that ground. One missing copy cannot cancel a proposal. Class 1 and hotfix votes remain transparent.
+
 ### 3.1 Non-Profit Root Foundation (`QuantumTrust Authority`)
 
 The Foundation serves as the legal bridge between the decentralized PoS-BFT ledger and public browser root programs. Its charter must enforce non-profit neutrality, financial transparency, and cryptographic non-interference.

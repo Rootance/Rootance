@@ -820,7 +820,15 @@ COMMANDS:
   audit-smt
       Dump the Sparse Merkle CT transparency tree & revocation history.
 
-  gov sample-config --ns self:<team> --out <config.cbor>
+  gov sample-config --ns self:<team> [--sealed] --out <config.cbor>
+  gov propose|propose-upgrade|propose-committee ... --sealed --master-key-id <hex> --unlock-utc <secs> --slots <n> [--reveal-ms <ms>]
+  gov vote ... --sealed --choice <choice> --mpk <file> --projection <cbor> --ciphertext <path> --out <tx.cbor>
+  gov sign-approval ... --proposal-proof <cbor> --ciphertext <path> --mirror-dir <directory>
+  gov audit-mirror|submit-sealed --tx <cbor> --chain-id <id> --expect-digest <hex> --proposal-proof <cbor> [--mirror-dir <directory> | --approvals <sig1,sig2>]
+  gov request-pulse ... --archive-proof <cbor>
+  gov reveal ... --voter <id> --role <role> --ballot-proof <cbor> --archive-proof <cbor>
+      (--opening <cbor> | --auto-decrypt-from-beacon --mpk <file> --ciphertext <path>)
+  gov report-outage ... --evidence <digest> --projection <cbor>
   gov install|create-roster|member|propose|inspect|vote|execute|veto|prune|vault|uninstall
   gov propose-upgrade --spec <cbor> --deposit <gas> [--hotfix]
   gov propose-committee --slot <root|ica|vetkd> --source-epoch <n> --members <cbor|json> --threshold <n> --deposit 1000 [--ttl-ms <ms>]

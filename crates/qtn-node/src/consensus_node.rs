@@ -3813,7 +3813,7 @@ impl QtnConsensusState {
         // Reserve complete nonce prefixes before truncating the ordinary queue.
         let mut next = BTreeMap::new();
         for tx in &self.mempool {
-            if tx.payload.is_emergency() {
+            if tx.payload.is_emergency() || tx.payload.is_governance_reveal() {
                 next.insert(tx.sender, 0);
             }
         }

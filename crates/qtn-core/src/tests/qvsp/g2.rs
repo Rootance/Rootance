@@ -14,17 +14,21 @@ fn boot() -> (Box<QuantumTrustChain>, Vec<User>) {
     boot_with_ra(false)
 }
 fn boot_with_ra(ra: bool) -> (Box<QuantumTrustChain>, Vec<User>) {
-    let (mut c, u) = g0::setup(8, true);
+    boot_profile(ra, false)
+}
+pub(super) fn boot_profile(ra: bool, sealed: bool) -> (Box<QuantumTrustChain>, Vec<User>) {
+    let (mut c, u) = g0::setup(if sealed { 11 } else { 8 }, true);
+    let signer_count = if sealed { 4 } else { 3 };
     for (i, a) in u.iter().enumerate() {
         c.apply_system_op(SystemOp::FaucetCredit {
             account: a.0,
             opening: None,
-            add_bond_uqtn: if i < 3 { 100 * MICRO_QTN } else { 0 },
+            add_bond_uqtn: if i < signer_count { 100 * MICRO_QTN } else { 0 },
             add_liquid_uqtn: 0,
             add_gas: 20_000,
         })
         .unwrap();
-        if i < 3 {
+        if i < signer_count {
             c.set_l2_signer_status(a.0, true).unwrap();
             let (ek, _) = qtn_zk::ml_kem_768_keygen_from_seed([i as u8; 32], [40 + i as u8; 32]);
             c.l2_signers.insert(
@@ -69,6 +73,14 @@ fn boot_with_ra(ra: bool) -> (Box<QuantumTrustChain>, Vec<User>) {
         c.accounts.get_mut(&u[0].0).unwrap().randao_commit =
             crate::chain_kernel::compute_randao_commit(&c.chain_id, u[0].0, 0, &reveal).into();
     }
+    if sealed {
+        let mut committee = c.committee_epochs[&Slot::Ica].clone();
+        committee.key_slot = Slot::VetKd;
+        committee.members.insert(4, u[3].0);
+        committee.share_commitments.insert(4, [4; 32].into());
+        committee.public_key_bytes = cbor2::to_canonical_vec(&c.vetkd_mpk).unwrap().into();
+        c.committee_epochs.insert(Slot::VetKd, committee);
+    }
     let mut s = c.export_ledger_snapshot();
     s.schedule_qvsp(1).unwrap();
     s.schedule_qvsp_q1(1).unwrap();
@@ -86,9 +98,14 @@ fn boot_with_ra(ra: bool) -> (Box<QuantumTrustChain>, Vec<User>) {
         .is_err());
     s.schedule_qvsp_g2(1, u[0].0, u[5].0, council, 2000)
         .unwrap();
+    if sealed {
+        assert!(s.schedule_qvsp_g3(1, [u[8].0; 3]).is_err());
+        s.schedule_qvsp_g3(1, [u[8].0, u[9].0, u[10].0]).unwrap();
+        super::g3::register(&mut s, *c.vetkd_mpk.rho_a);
+    }
     c.restore_ledger_snapshot(s).unwrap();
     let mut map = mapped(&c);
-    for a in &u[..3] {
+    for a in &u[..signer_count] {
         let w = map.accounts.get_mut(&a.0).unwrap();
         w.l1_self = 20 * MICRO_QTN;
         w.l2_self = 100 * MICRO_QTN;
@@ -114,21 +131,21 @@ fn req(c: &QuantumTrustChain, cmd: Cmd) -> QvspRequest {
         read_collections: vec![],
     }
 }
-fn nonce(c: &QuantumTrustChain, a: &User) -> u64 {
+pub(super) fn nonce(c: &QuantumTrustChain, a: &User) -> u64 {
     c.accounts[&a.0].tx_nonce + 1
 }
-fn tx(c: &QuantumTrustChain, a: &User, cmd: Cmd) -> SignedPasskeyTx {
+pub(super) fn tx(c: &QuantumTrustChain, a: &User, cmd: Cmd) -> SignedPasskeyTx {
     a.sign(c, nonce(c, a), req(c, cmd))
 }
 fn council(c: &QuantumTrustChain, u: &[User], cmd: Cmd) -> SignedPasskeyTx {
     org::approve(&u[0], c, nonce(c, &u[0]), req(c, cmd), &[&u[1], &u[2]])
 }
-fn rejected(c: &mut QuantumTrustChain, t: SignedPasskeyTx) {
+pub(super) fn rejected(c: &mut QuantumTrustChain, t: SignedPasskeyTx) {
     let root = c.v8_state_root();
     assert!(step(c, vec![t]).is_err());
     assert_eq!(c.v8_state_root(), root);
 }
-fn proposal(c: &QuantumTrustChain, id: u64) -> GovernanceProposal {
+pub(super) fn proposal(c: &QuantumTrustChain, id: u64) -> GovernanceProposal {
     let t = schedule(c).table("proposals").unwrap();
     let Some(AppValue::Record(r)) = c.app_row(&t.record_key(0, &id.to_be_bytes()).unwrap()) else {
         panic!()
@@ -486,7 +503,7 @@ fn qvsp_g2_rotation_checks_pop_epoch_and_invalidates_preverified_old_key() {
     rejected(&mut c, stale);
 }
 
-fn upgrade(c: &QuantumTrustChain, id: u64, hotfix: bool, mode: u8) -> Sys {
+pub(super) fn upgrade(c: &QuantumTrustChain, id: u64, hotfix: bool, mode: u8) -> Sys {
     let spec = ProtocolUpgradeSpec {
         upgrade_id: id,
         target_protocol_version: 5,

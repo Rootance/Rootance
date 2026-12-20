@@ -265,6 +265,42 @@ pub struct ProposalRef {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum GovernanceCommand {
+    SubmitSealedGovernanceProposal {
+        #[cbor(key = 156)]
+        proposal_id: u64,
+        #[cbor(key = 157)]
+        action: Box<GovernanceAction>,
+        #[cbor(key = 158)]
+        deposit_gas: u64,
+        #[cbor(key = 167)]
+        reservation: SealRequest,
+    },
+    CastSealedGovernanceVote {
+        #[cbor(key = 159)]
+        proposal: ProposalRef,
+        #[cbor(key = 160)]
+        role: VoteRole,
+        #[cbor(key = 168)]
+        ticket: MirrorTicket,
+    },
+    RequestGovernancePulse {
+        #[cbor(key = 159)]
+        proposal: ProposalRef,
+        #[cbor(key = 167)]
+        reservation: SealRequest,
+    },
+    RevealGovernanceVote {
+        #[cbor(key = 159)]
+        proposal: ProposalRef,
+        #[cbor(key = 169)]
+        opening: BallotOpening,
+    },
+    ReportGovernanceMirrorOutage {
+        #[cbor(key = 159)]
+        proposal: ProposalRef,
+        #[cbor(key = 170)]
+        evidence: ByteArray<32>,
+    },
     SubmitTrackAComplianceReview {
         #[cbor(key = 159)]
         proposal: ProposalRef,
@@ -342,6 +378,10 @@ pub enum GovernanceCommand {
 impl GovernanceCommand {
     pub fn gas(&self) -> u64 {
         match self {
+            Self::SubmitSealedGovernanceProposal { .. } => 10,
+            Self::CastSealedGovernanceVote { .. } => 1,
+            Self::RequestGovernancePulse { .. } => PULSE_FEE,
+            Self::RevealGovernanceVote { .. } | Self::ReportGovernanceMirrorOutage { .. } => 0,
             Self::SubmitTrackAComplianceReview { .. } => 1,
             Self::CompleteGovCredentialRotation { .. } | Self::CompleteDacmeRosterUpdate { .. } => {
                 2
@@ -416,6 +456,9 @@ pub struct GovernanceProposal {
     #[cbor(key = 18)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control: Option<ProposalControl>,
+    #[cbor(key = 19)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<Box<SealedProposal>>,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Cbor)]
 pub struct ValidatorProposalSlot {
@@ -430,6 +473,18 @@ pub struct ValidatorProposalSlot {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum GovernanceBallot {
+    Sealed {
+        #[cbor(key = 1)]
+        voter: AccountId,
+        #[cbor(key = 2)]
+        role: VoteRole,
+        #[cbor(key = 4)]
+        weight: u64,
+        #[cbor(key = 7)]
+        ticket: MirrorTicket,
+        #[cbor(key = 8)]
+        opening: Option<BallotOpening>,
+    },
     Vote {
         #[cbor(key = 1)]
         voter: AccountId,
@@ -502,7 +557,7 @@ impl GovernanceState {
                 && (c.timelock_delay_ms < 2 * DAY_MS || c.max_spend_per_proposal_uqtn == 0))
             || !periods.contains(&c.voting_period_ms)
             || (c.permissions_mask & GOV_ROTATE != 0 && c.timelock_delay_ms < 3 * DAY_MS)
-            || c.allow_sealed_ballots
+            || (c.allow_sealed_ballots && c.voting_period_ms < 600_000)
             || !(1..=crate::chain_kernel::MAX_BLOCK_GAS - 5).contains(&c.min_proposal_deposit_gas)
             || [c.quorum_bps, c.pass_threshold_bps, c.veto_threshold_bps]
                 .iter()
@@ -826,7 +881,9 @@ impl GovernanceBallot {
     }
     pub fn key(&self, id: u64) -> Vec<u8> {
         match self {
-            Self::Vote { voter, role, .. } => governance_ballot_key(id, *voter, *role),
+            Self::Sealed { voter, role, .. } | Self::Vote { voter, role, .. } => {
+                governance_ballot_key(id, *voter, *role)
+            }
             Self::Proxy { validator, .. } => governance_proxy_key(id, *validator),
         }
     }
@@ -859,6 +916,16 @@ pub(super) fn reserve(r: &mut AppStateRecord) -> Result<(), String> {
                 c.yes = u32::MAX;
                 c.no = u32::MAX;
             }
+            if let Some(seal) = p.sealed.as_mut() {
+                seal.opened_ms = u64::MAX;
+                seal.committed = u32::MAX;
+                seal.failure = Some(SealFailure::MirrorOutage {
+                    evidence: [1; 32].into(),
+                });
+                p.executable_after_unix_ms = u64::MAX;
+                p.expires_ms = u64::MAX;
+                r.attrs = p.attrs()?;
+            }
             p.ballot_rows = u64::MAX;
             p.tally.yes = u64::MAX;
             p.tally.no = u64::MAX;
@@ -868,6 +935,20 @@ pub(super) fn reserve(r: &mut AppStateRecord) -> Result<(), String> {
         }
         ModuleRole::Ballots => {
             let mut b = GovernanceBallot::decode(r)?;
+            if let GovernanceBallot::Sealed {
+                voter,
+                role,
+                opening,
+                ..
+            } = &mut b
+            {
+                *opening = Some(BallotOpening {
+                    voter: *voter,
+                    role: *role,
+                    choice: VoteChoice::NoWithVeto,
+                    salt: [1; 32].into(),
+                });
+            }
             if let GovernanceBallot::Proxy { slot, .. } = &mut b {
                 slot.choice = Some(VoteChoice::NoWithVeto);
                 slot.overridden_delegated_uqtn = u64::MAX;
@@ -1002,7 +1083,12 @@ impl GovernanceCommand {
                 }
                 return Ok(());
             }
-            Self::SubmitGovernanceProposal {
+            Self::SubmitSealedGovernanceProposal {
+                proposal_id,
+                action,
+                ..
+            }
+            | Self::SubmitGovernanceProposal {
                 proposal_id,
                 action,
                 ..
@@ -1012,7 +1098,8 @@ impl GovernanceCommand {
                 }
                 *proposal_id
             }
-            Self::CastGovernanceVote { proposal, role, .. } => {
+            Self::CastSealedGovernanceVote { proposal, role, .. }
+            | Self::CastGovernanceVote { proposal, role, .. } => {
                 let id = proposal.proposal_id;
                 writes.insert(
                     ballots.record_key(FORMAL_SLOT, &governance_ballot_key(id, sender, *role))?,
@@ -1027,7 +1114,16 @@ impl GovernanceCommand {
                 }
                 id
             }
-            Self::SubmitTrackAComplianceReview { proposal, .. }
+            Self::RevealGovernanceVote { proposal, opening } => {
+                writes.insert(ballots.record_key(
+                    0,
+                    &governance_ballot_key(proposal.proposal_id, opening.voter, opening.role),
+                )?);
+                proposal.proposal_id
+            }
+            Self::RequestGovernancePulse { proposal, .. }
+            | Self::ReportGovernanceMirrorOutage { proposal, .. }
+            | Self::SubmitTrackAComplianceReview { proposal, .. }
             | Self::CompleteDacmeRosterUpdate { proposal, .. }
             | Self::CompleteGovCredentialRotation { proposal, .. }
             | Self::ExecuteGovernanceProposal { proposal }

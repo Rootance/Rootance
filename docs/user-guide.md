@@ -169,6 +169,37 @@ qtn-cli gov verify-binary --chain-id "$CHAIN" --trusted-pk validators.json \
   --min-height "$MIN" --proof plan.cbor --platform "$TARGET" --binary "$BINARY"
 ```
 
+### G3 sealed voting
+
+Use an isolated [G3 network](qvsp.md#g3-sealed-voting). The procedure below uses the pinned G1/G2 proof arguments. Refresh proofs together before each step. `CONFIG` and `PROPOSAL` are the CBOR config and proposal proofs. `ID` and `ACTION` are the inspected proposal ID and action digest. `PIN` is the local validator set, `MIN` an independently chosen minimum height, and `MPK` the verified public key file for the proposed master.
+
+1. For a team, create rules with `gov sample-config --sealed` and install them. For Class 2 or 3, use the existing protocol instance. Add `--sealed --master-key-id "$K" --unlock-utc "$END" --slots 64 --reveal-ms 86400000` to the proposal command. Set the debit limit high enough for storage, fee, deposit and a further 50 Gas. Use `gov inspect` to check the approved master, exact cutoff, mirrors and archive state key.
+2. Build `mirrors.cbor` as a [QVSP projection](api-reference.md#g3-sealed-voting) with just two co-signer claims in strictly increasing account order. Prepare the vote locally. Keep the terminal and shell history private. The CLI generates the salt and saves an encrypted envelope and the signed transaction. Do not broadcast yet.
+3. Send identical copies to both mirror operators over your chosen channels. Each operator independently reviews the transaction digest, proposal, location and retention deadline, runs the signing command with their own key and returns the raw signature. The CLI syncs and verifies the stored file before signing. Keep the actual envelope at each mirror through `retain_until_ms`. Run `gov audit-mirror` with the same proof, directory and digest arguments to verify the copy without writing. A failed local check calls for repair and evidence collection.
+4. Submit exactly the prepared transaction with the two signatures in projection order. At cutoff, fetch `/chain/state/proof/$ARCHIVE_KEY` as CBOR at the common finalized root. If absent, the proposer uses `gov request-pulse`. Wait for confirmed inclusion before revealing. Any funded account may relay an opening with the formal ballot proof and the original envelope. Refresh the proofs, call `gov execute` at reveal end, and again after any delay.
+
+The following Bash example uses an L1 validator. Set `NONCE` to its next transaction nonce. Supply `DIGEST` from the independently checked vote transaction. Use each mirror's own directory and key when running its commands.
+
+```bash
+trust=(--chain-id "$CHAIN" --trusted-pk "$PIN" --min-height "$MIN" --proposal-proof "$PROPOSAL")
+proposal=(--ns sys:gov --instance core --config-proof "$CONFIG" --proposal "$ID" --expect-action "$ACTION")
+qtn-cli gov vote "${trust[@]}" "${proposal[@]}" --sealed --role validator --choice yes \
+  --projection mirrors.cbor --mpk "$MPK" --ciphertext vote-envelope.cbor --out vote.cbor \
+  --key voter.json --nonce "$NONCE" --max-gas 1
+
+prepared=(--tx vote.cbor --expect-digest "$DIGEST")
+qtn-cli gov sign-approval "${trust[@]}" "${prepared[@]}" --key mirror.json \
+  --mirror-dir "$STORE" --ciphertext vote-envelope.cbor --out mirror.sig
+qtn-cli gov audit-mirror "${trust[@]}" "${prepared[@]}" --mirror-dir "$STORE"
+qtn-cli gov submit-sealed "${trust[@]}" "${prepared[@]}" --url "$URL" --approvals first.sig,second.sig
+
+qtn-cli gov request-pulse "${trust[@]}" "${proposal[@]}" --url "$URL" --key proposer.json \
+  --archive-proof absence.cbor --max-gas 50
+qtn-cli gov reveal "${trust[@]}" "${proposal[@]}" --url "$URL" --key relay.json --max-gas 0 \
+  --voter "$VOTER" --role validator --ballot-proof ballot.cbor --archive-proof inclusion.cbor \
+  --auto-decrypt-from-beacon --mpk "$MPK" --ciphertext vote-envelope.cbor
+```
+
 ---
 
 ## 2. Core Concepts & Economics

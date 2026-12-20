@@ -169,6 +169,37 @@ qtn-cli gov verify-binary --chain-id "$CHAIN" --trusted-pk validators.json \
   --min-height "$MIN" --proof plan.cbor --platform "$TARGET" --binary "$BINARY"
 ```
 
+### G3 密封投票
+
+在隔离的 [G3 网络](qvsp.zh-CN.md#g3-密封投票)中使用前述固定信任锚的证明参数，每一步都要一起刷新证明。`CONFIG` 和 `PROPOSAL` 分别指向配置和提案的 CBOR 证明文件。`ID` 和 `ACTION` 是审阅过的提案号与动作摘要。`PIN` 是本地验证者集，`MIN` 是独立选定的最低高度，`MPK` 是该提案所用主钥经核验的公钥文件。
+
+1. 团队先用 `gov sample-config --sealed` 生成规则再安装，二类和三类提案使用已有协议实例。提案命令增加 `--sealed --master-key-id "$K" --unlock-utc "$END" --slots 64 --reveal-ms 86400000`。扣费上限须覆盖存储、交易费、提案押金及另行预留的 50 Gas。通过 `gov inspect` 核对主钥、精确截止秒、镜像和归档状态键。
+2. 按 [QVSP 投影格式](api-reference.md#g3-sealed-voting)构造 `mirrors.cbor`，只包含按账户严格递增排列的两项联签声明。在本机准备选票，保护好终端和命令历史。CLI 生成随机盐，保存加密信封和已签交易，此时不广播。
+3. 将相同文件分别交给两家镜像运营者。每家独立核对交易摘要、提案、位置及保管期限，使用自己的密钥签收并返回原始签名。CLI 签名前同步落盘并回读校验。各镜像至少保存完整信封至 `retain_until_ms`。巡检时用相同的证明、目录和摘要参数运行 `gov audit-mirror`，只读检查副本。单次本地巡检失败时应修复副本并收集证据。
+4. 按投影顺序附上两份签名，原样提交已准备的交易。截止后，以 CBOR 获取同一终局根的 `/chain/state/proof/$ARCHIVE_KEY`。若归档不存在，提案人运行 `gov request-pulse`。等待确认归档后，任何账户都可用正式选票证明和原密文提交揭晓。刷新证明，在揭晓结束时执行 `gov execute`，存在时间锁时须在解锁后再次执行。
+
+以下 Bash 示例以 L1 验证者为例。`NONCE` 为其下一笔交易序号，`DIGEST` 是独立核验过的选票交易摘要。各镜像分别使用自己的目录和密钥。
+
+```bash
+trust=(--chain-id "$CHAIN" --trusted-pk "$PIN" --min-height "$MIN" --proposal-proof "$PROPOSAL")
+proposal=(--ns sys:gov --instance core --config-proof "$CONFIG" --proposal "$ID" --expect-action "$ACTION")
+qtn-cli gov vote "${trust[@]}" "${proposal[@]}" --sealed --role validator --choice yes \
+  --projection mirrors.cbor --mpk "$MPK" --ciphertext vote-envelope.cbor --out vote.cbor \
+  --key voter.json --nonce "$NONCE" --max-gas 1
+
+prepared=(--tx vote.cbor --expect-digest "$DIGEST")
+qtn-cli gov sign-approval "${trust[@]}" "${prepared[@]}" --key mirror.json \
+  --mirror-dir "$STORE" --ciphertext vote-envelope.cbor --out mirror.sig
+qtn-cli gov audit-mirror "${trust[@]}" "${prepared[@]}" --mirror-dir "$STORE"
+qtn-cli gov submit-sealed "${trust[@]}" "${prepared[@]}" --url "$URL" --approvals first.sig,second.sig
+
+qtn-cli gov request-pulse "${trust[@]}" "${proposal[@]}" --url "$URL" --key proposer.json \
+  --archive-proof absence.cbor --max-gas 50
+qtn-cli gov reveal "${trust[@]}" "${proposal[@]}" --url "$URL" --key relay.json --max-gas 0 \
+  --voter "$VOTER" --role validator --ballot-proof ballot.cbor --archive-proof inclusion.cbor \
+  --auto-decrypt-from-beacon --mpk "$MPK" --ciphertext vote-envelope.cbor
+```
+
 ---
 
 ## 2. 核心概念与经济模型

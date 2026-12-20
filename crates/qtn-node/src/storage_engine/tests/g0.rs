@@ -8,25 +8,37 @@ use qtn_core::stake::*;
 
 #[test]
 fn qvsp_g0_qmdb_cutover_proofs_and_restart() {
-    check_restart(false, false);
+    check_restart(0);
 }
 
 #[test]
 fn qvsp_g1_qmdb_native_escrow_ballot_and_checkpoint_restart() {
-    check_restart(true, false);
+    check_restart(1);
 }
 
 #[test]
 fn qvsp_g2_qmdb_system_proposal_and_council_restart() {
-    check_restart(false, true);
+    check_restart(2);
 }
 
-fn check_restart(g1: bool, g2: bool) {
+#[test]
+fn qvsp_g3_qmdb_recovers_pulse_escrow_and_reservation() {
+    check_restart(3);
+}
+
+fn check_restart(wave: u8) {
+    let (g1, g2, g3) = (wave == 1, wave >= 2, wave == 3);
     deterministic::Runner::seeded(0x90DB_C004).start(|context| async move {
         let mut chain = make_small_chain(50);
         let mut users = vec![];
         let mut mapping = StakeMapping::default();
-        for i in 1..=if g2 { 6 } else { 2 } {
+        for i in 1..=if g3 {
+            9
+        } else if g2 {
+            6
+        } else {
+            2
+        } {
             let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[i; 32]);
             let alg = CosePasskeyAlg::MlDsa65PostQuantum;
             let bytes = pk.into_bytes();
@@ -67,6 +79,12 @@ fn check_restart(g1: bool, g2: bool) {
                 })
                 .unwrap();
         }
+        if g3 {
+            chain.genesis_unix_ms = 1;
+            chain.last_block_timestamp_ms = 1;
+            chain.beacon_window_slots = 0;
+            chain.beacon_window_blocks = 0;
+        }
         let mut s = chain.export_ledger_snapshot();
         s.pending_system_ops.clear();
         s.schedule_qvsp(1).unwrap();
@@ -77,6 +95,90 @@ fn check_restart(g1: bool, g2: bool) {
         if g2 {
             s.schedule_qvsp_g2(1, d, users[5].0, std::array::from_fn(|i| users[i].0), 500)
                 .unwrap();
+        }
+        if g3 {
+            use qtn_core::{
+                pq_vetkd::{
+                    lifecycle::{MasterBudget, MasterLifecycleStatus, Purpose},
+                    run_pq_vetkd_dkg_with_rho,
+                },
+                state_delta::{VetKdDirectoryEntry, VetKdDirectorySummary, VetKdMasterRecord},
+            };
+            s.schedule_qvsp_g3(1, [users[6].0, users[7].0, users[8].0])
+                .unwrap();
+            let mut rng = ChaCha20Rng::seed_from_u64(710);
+            let (mpk, replicas) = run_pq_vetkd_dkg_with_rho(
+                1,
+                2,
+                &[1, 2, 3, 4],
+                1,
+                &BTreeMap::new(),
+                *chain.vetkd_mpk.rho_a,
+                &mut rng,
+            )
+            .unwrap();
+            let master_key_id = ByteArray::new(mpk.master_key_id().unwrap());
+            let purpose = Purpose::Utc { first_year: 1970 };
+            let status = MasterLifecycleStatus::Active;
+            s.vetkd_directory = Some(VetKdDirectorySummary {
+                version: 1,
+                rho_a: mpk.rho_a,
+                active_identity_key: None,
+                entries: vec![VetKdDirectoryEntry {
+                    master_key_id,
+                    generation: 1,
+                    purpose,
+                    status,
+                    mpk_digest: mpk.mpk_digest,
+                    activated_epoch: 1,
+                }],
+            });
+            let slot = qtn_core::committee::ThresholdKeySlot::VetKd;
+            s.committee_epochs.push((
+                slot,
+                qtn_core::committee::CommitteeEpochState {
+                    key_slot: slot,
+                    epoch: 1,
+                    threshold: 2,
+                    public_key_bytes: cbor2::to_canonical_vec(&chain.vetkd_mpk).unwrap().into(),
+                    members: (1..=4).map(|i| (i, users[i as usize - 1].0)).collect(),
+                    share_commitments: (1..=4).map(|i| (i, [i as u8; 32].into())).collect(),
+                    transport_keys: Default::default(),
+                    pending_reshare: None,
+                    pairwise_seed_commitments: Default::default(),
+                    pair_versions: Default::default(),
+                    active_signing_disputes: Default::default(),
+                },
+            ));
+            s.vetkd_masters.push(VetKdMasterRecord {
+                master_key_id,
+                generation: 1,
+                purpose,
+                status,
+                mpk,
+                plan_id: [3; 32].into(),
+                activated_epoch: 1,
+                activated_height: 1,
+                budget: MasterBudget::prepare(master_key_id, purpose).unwrap(),
+                anchor_commitments: replicas
+                    .iter()
+                    .map(|(&i, r)| (i, r.public_anchor.anchor_commitment(1, i).unwrap().into()))
+                    .collect(),
+                epoch_slots_used: Default::default(),
+                epoch_pool_capacity: [(1, 32)].into(),
+                pair_commitments: [
+                    ((1, 2), [1; 32].into()),
+                    ((1, 3), [2; 32].into()),
+                    ((2, 3), [3; 32].into()),
+                    ((1, 4), [4; 32].into()),
+                    ((2, 4), [5; 32].into()),
+                    ((3, 4), [6; 32].into()),
+                ]
+                .into(),
+                prior_anchor_generations: Default::default(),
+                retired_effective_height: None,
+                authority: None,
+            });
         }
         let owner = s.accounts.iter_mut().find(|a| a.account_id == d).unwrap();
         owner.delegated_uqtn = 100;
@@ -121,12 +223,36 @@ fn check_restart(g1: bool, g2: bool) {
         ];
         if g2 {
             let g = chain.qvsp_economics().unwrap().g2.unwrap();
-            let action = Act::System {
-                system_action: Box::new(qvsp::SystemGovAction::UpdateProtocolParams {
-                    target_gas_per_window: None,
-                    storage_bond_bytes_per_gas: Some(64),
-                    beacon_window_slots: None,
-                }),
+            let cmd = if g3 {
+                Cmd::SubmitSealedGovernanceProposal {
+                    proposal_id: 1,
+                    deposit_gas: 1000,
+                    action: Box::new(Act::System {
+                        system_action: Box::new(qvsp::SystemGovAction::UpdateDacmeOrBeaconRoster {
+                            next_dacme_attestor_pks_digest: Some([3; 32].into()),
+                            next_beacon_l1_validators: None,
+                            roster_grant_ttl_ms: DAY_MS,
+                        }),
+                    }),
+                    reservation: qvsp::SealRequest {
+                        master: chain.vetkd_directory.as_ref().unwrap().entries[0].master_key_id,
+                        end_secs: 604800,
+                        reveal_period_ms: DAY_MS,
+                        slots: 12,
+                    },
+                }
+            } else {
+                Cmd::SubmitGovernanceProposal {
+                    proposal_id: 1,
+                    deposit_gas: 200,
+                    action: Box::new(Act::System {
+                        system_action: Box::new(qvsp::SystemGovAction::UpdateProtocolParams {
+                            target_gas_per_window: None,
+                            storage_bond_bytes_per_gas: Some(64),
+                            beacon_window_slots: None,
+                        }),
+                    }),
+                }
             };
             txs.push(sign(
                 3,
@@ -135,13 +261,9 @@ fn check_restart(g1: bool, g2: bool) {
                         target: g.config(),
                         projection: Default::default(),
                         read_collections: vec![],
-                        max_debit_gas: 500,
+                        max_debit_gas: if g3 { 1500 } else { 500 },
                         action: QvspAction::GovernanceV1 {
-                            command: Box::new(Cmd::SubmitGovernanceProposal {
-                                proposal_id: 1,
-                                action: Box::new(action),
-                                deposit_gas: 200,
-                            }),
+                            command: Box::new(cmd),
                         },
                     }),
                 },
@@ -303,7 +425,12 @@ fn check_restart(g1: bool, g2: bool) {
         if g2 {
             let q = restored.qvsp_economics().unwrap();
             let g = q.g2.unwrap();
-            assert_eq!(q.locked_governance_gas_supply, 200);
+            assert_eq!(q.locked_governance_gas_supply, if g3 { 1050 } else { 200 });
+            if g3 {
+                let cap = q.reveal_capacity.unwrap();
+                assert_eq!(cap.slots, 12);
+                assert_eq!(cap.bytes, 12 * qvsp::MAX_REVEAL_BYTES);
+            }
             for (slug, key) in [
                 ("proposals", &1u64.to_be_bytes()[..]),
                 (qvsp::COUNCIL, qvsp::CONFIG_KEY),

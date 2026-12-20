@@ -122,6 +122,7 @@ In earlier PoW-hybrid designs, a PoW seal siphoned **40%** of block rewards to m
   - [G0](qvsp.md#g0-stake-accounting) keeps both shares, paying on L1 self plus outgoing delegations and signer L2 self respectively. Separate Q64.64 indices retain fractions. Balance equals unpaid legacy rewards, indexed reserve and carry combined. Cooldowns are per source, 14 days for L1 and delegations and 28 days for L2, timed in BFT milliseconds.
   - [G1](qvsp.md#g1-transparent-team-governance) tracks proposal deposits independently from storage bonds. A veto threshold forfeiture enters block and window consumption exactly once. The executor pays only the signed transaction fee and any new storage lock they authorize.
   - [G2](qvsp.md#g2-protocol-governance) pins the selected 32–1,024 bytes per Gas to each new collection. Changing the parameter leaves outstanding bonds and the price of existing collections intact. Treasury and insurance disbursements require a report digest and an ordinary parameter vote.
+  - [G3](qvsp.md#g3-sealed-voting) locks the ordinary deposit and a 50 Gas extraction reserve separately from storage. Only a successful named order consumes the reserve. A third party opening a vote pays zero Gas within the background quota.
 
 - **Risk-Symmetric Tiered Staking (No veToken Bribery)**:
   - Self-bonded (`locked_bond_uqtn`) and delegated (`delegated_uqtn`) stake secure consensus, Proof-of-Service payouts, and slashing collateral — **they do NOT mint free `Gas`**.

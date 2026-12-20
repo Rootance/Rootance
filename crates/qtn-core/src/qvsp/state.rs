@@ -518,8 +518,8 @@ impl AppCollectionSpec {
             .ok_or_else(|| "QVSP pool overflow".into())
     }
 
-    /// Individual ballots are immutable. A proxy slot is a derived accumulator
-    /// updated by the kernel for each independently exercised edge.
+    /// A sealed ticket admits one kernel-only opening. Proxy slots remain
+    /// derived accumulators. All other immutable rows stay at sequence one.
     pub(super) fn permits_record_version(&self, r: &AppStateRecord) -> bool {
         let role = self
             .module
@@ -529,14 +529,20 @@ impl AppCollectionSpec {
         if r.module_role != role {
             return false;
         }
-        if self.mutation_mode != MutationMode::ImmutableOnce || r.seq_no == 1 {
+        if self.mutation_mode != MutationMode::ImmutableOnce {
             return true;
         }
-        role == Some(ModuleRole::Ballots)
-            && matches!(
-                GovernanceBallot::decode(r),
-                Ok(GovernanceBallot::Proxy { .. })
-            )
+        if role != Some(ModuleRole::Ballots) {
+            return r.seq_no == 1;
+        }
+        match GovernanceBallot::decode(r) {
+            Ok(GovernanceBallot::Proxy { .. }) => true,
+            Ok(GovernanceBallot::Sealed { opening, .. }) => {
+                r.seq_no == 1 + u64::from(opening.is_some())
+            }
+            Ok(GovernanceBallot::Vote { .. }) => r.seq_no == 1,
+            Err(_) => false,
+        }
     }
 
     pub fn is_legacy(&self) -> bool {

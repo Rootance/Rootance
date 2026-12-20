@@ -11753,6 +11753,7 @@ impl QuantumTrustChain {
         let mut mutated_cred_accounts: BTreeSet<AccountId> = BTreeSet::new();
         let mut accepted_ordinal: usize = 0;
         let mut background_count = 0usize;
+        let mut reveal_count = 0usize;
         let q1_active = self.qvsp.is_some_and(|q| q.q1_active(new_height));
         let mut stage1_new_vetkd_count: u64 = 0;
         let (mut filter_active_user_syscalls, mut filter_active_vetkd_callers) =
@@ -11873,7 +11874,10 @@ impl QuantumTrustChain {
                 }
                 _ => None,
             };
+            let pulse = tx.payload.governance_pulse();
+            let reveal = tx.payload.is_governance_reveal();
             let syscall_kind = match &tx.payload {
+                _ if pulse.is_some() => Some(true),
                 SystemPrimitivePayload::CallAppVaultDerive { .. }
                 | SystemPrimitivePayload::CallTimelockDerive { .. }
                 | SystemPrimitivePayload::DeriveVetKdIdentityKey { .. }
@@ -11882,6 +11886,7 @@ impl QuantumTrustChain {
                 _ => None,
             };
             let registered_key = match &tx.payload {
+                _ if pulse.is_some() => pulse.map(|r| *r.master),
                 SystemPrimitivePayload::DeriveVetKdByKey { master_key_id, .. }
                     if *master_key_id != accounting.master.master_key_id =>
                 {
@@ -11959,6 +11964,13 @@ impl QuantumTrustChain {
                         }
                     }
                 }
+                if reveal
+                    && (reveal_count >= crate::qvsp::MAX_REVEALS_PER_BLOCK
+                        || cbor2::serialized_size(&tx).map_err(|e| e.to_string())? as u64
+                            > crate::qvsp::MAX_REVEAL_BYTES)
+                {
+                    return Err("G3_REVEAL_LIMIT".into());
+                }
                 if background && background_count >= crate::qvsp::MAX_BACKGROUND_TXS {
                     return Err("QVSP_BACKGROUND_LIMIT".into());
                 }
@@ -11972,6 +11984,76 @@ impl QuantumTrustChain {
                     witness_free_replay,
                 )?;
 
+            let co_is_pq = |accounts: &OverlayMap<'_, AccountId, PasskeyAccountState>,
+                            claim: &crate::qvsp::AccountCoSignerClaim| {
+                accounts
+                    .get(&claim.account)
+                    .and_then(|a| a.credentials.get(&claim.cred_id))
+                    .is_some_and(|c| c.alg.is_pq())
+            };
+
+            let mut qvsp_plan = if let SystemPrimitivePayload::Qvsp { request } = &tx.payload {
+                let position = crate::qvsp::Position {
+                    height: new_height,
+                    ordinal: u32::try_from(tx_index).map_err(|_| "QVSP ordinal overflow")?,
+                    timestamp_ms: timestamp_unix_ms,
+                };
+                let owns_identity = |uri: &str, id: AccountId| {
+                    staged_identities.get(uri).and_then(|reg| {
+                        let cert = staged_smt.records.get(&*reg.record_key)?;
+                        crate::qvsp::active_identity_owner(reg, cert, new_height, timestamp_unix_ms)
+                    }) == Some(id)
+                };
+                let plan = request.plan(
+                    tx.sender,
+                    sender_alg,
+                    &staged_apps,
+                    staged_qvsp,
+                    position,
+                    &|c| co_is_pq(&staged_accounts, c),
+                    &owns_identity,
+                    Some(crate::qvsp::GovernanceContext {
+                        chain: &self.chain_id,
+                        directory: self.vetkd_directory.as_ref(),
+                        masters: &staged_masters,
+                        beacon: &staged_beacon_entries,
+                        accounts: &staged_accounts,
+                        stake: &staged_stake,
+                        header: staged_rewards.g0.as_deref_mut(),
+                        cutover: self.g0_cutover.as_deref(),
+                        committees: &staged_committee_epochs,
+                        registrations: &staged_l2_signers,
+                        gas_target: staged_gas_rate.target_gas_per_window,
+                        beacon_busy: staged_beacon_buffer.iter().next().is_some()
+                            || self.frozen_ephemeral_beacon().is_some()
+                            || self
+                                .pending_syscalls
+                                .iter()
+                                .any(|x| x.execution().is_some_and(|e| e.beacon_round.is_some())),
+                    }),
+                )?;
+                Some(plan)
+            } else {
+                None
+            };
+            if let Some(r) = pulse {
+                if !simplex || fee.is_some() || r.master == accounting.master.master_key_id {
+                    return Err("G3 requires an ordinary named public order".into());
+                }
+                qvsp_plan.take().ok_or("missing G3 funding plan")?.settle(
+                    &mut staged_accounts,
+                    &mut tx_dirty.accounts,
+                    &mut staged_apps,
+                    &mut staged_qvsp,
+                )?;
+                tx.payload = SystemPrimitivePayload::DeriveVetKdByKey {
+                    master_key_id: r.master,
+                    scope: r.scope(),
+                    app_read_deps: vec![],
+                    transport: crate::pq_vetkd::TransportKeyRef::PublicDeterministic,
+                    sub_identity: crate::pq_vetkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY.into(),
+                };
+            }
                 // Preserve the compact signed payload in tx_for_record and the
                 // fee receipt. Expand only the local, authenticated execution copy.
                 if let SystemPrimitivePayload::DeriveVetKdByKey {
@@ -12031,49 +12113,9 @@ impl QuantumTrustChain {
                         dacme_attestations: Vec::new(),
                     };
                 }
-            let co_is_pq = |claim: &crate::qvsp::AccountCoSignerClaim| {
-                staged_accounts
-                    .get(&claim.account)
-                    .and_then(|a| a.credentials.get(&claim.cred_id))
-                    .is_some_and(|c| c.alg.is_pq())
-            };
             let mut pending_recovery = None;
-            let mut qvsp_plan = None;
             let gas_cost = match &tx.payload {
-                SystemPrimitivePayload::Qvsp { request } => {
-                    let position = crate::qvsp::Position {
-                        height: new_height,
-                        ordinal: u32::try_from(tx_index).map_err(|_| "QVSP ordinal overflow")?,
-                        timestamp_ms: timestamp_unix_ms,
-                    };
-                    let owns_identity = |uri: &str, id: AccountId| {
-                        staged_identities.get(uri).and_then(|reg| {
-                            let cert = staged_smt.records.get(&*reg.record_key)?;
-                            crate::qvsp::active_identity_owner(reg, cert, new_height, timestamp_unix_ms)
-                        }) == Some(id)
-                    };
-                    let plan = request.plan(
-                        tx.sender, sender_alg, &staged_apps, staged_qvsp, position, &co_is_pq, &owns_identity,
-                        Some(crate::qvsp::GovernanceContext {
-                            accounts: &staged_accounts,
-                            stake: &staged_stake,
-                            header: staged_rewards.g0.as_deref_mut(),
-                            cutover: self.g0_cutover.as_deref(),
-                            committees: &staged_committee_epochs,
-                            registrations: &staged_l2_signers,
-                            gas_target: staged_gas_rate.target_gas_per_window,
-                            beacon_busy: staged_beacon_buffer.iter().next().is_some()
-                                || self.frozen_ephemeral_beacon().is_some()
-                                || self
-                                    .pending_syscalls
-                                    .iter()
-                                    .any(|x| x.execution().is_some_and(|e| e.beacon_round.is_some())),
-                        }),
-                    )?;
-                    let gas = plan.gas;
-                    qvsp_plan = Some(plan);
-                    gas
-                }
+                SystemPrimitivePayload::Qvsp { .. } => qvsp_plan.as_ref().ok_or("missing QVSP plan")?.gas,
                 SystemPrimitivePayload::DeriveVetKdByKey { .. } => return Err("unresolved vetKD input".into()),
                 SystemPrimitivePayload::ReportThresholdFraud { .. } => GAS_COST_LIGHT_STATE,
                 SystemPrimitivePayload::AuthorizeThresholdFee { .. } => {
@@ -12550,7 +12592,7 @@ impl QuantumTrustChain {
                     pending_recovery = Some(recovery.stage(
                         &tx,
                         sender_alg,
-                        &co_is_pq,
+                        &|c| co_is_pq(&staged_accounts, c),
                         target,
                         &staged_apps,
                         timestamp_unix_ms,
@@ -15684,6 +15726,7 @@ impl QuantumTrustChain {
                         }
                     }
                     background_count += usize::from(background);
+                    reveal_count += usize::from(reveal);
                     accepted_ordinal += 1;
                     if let Some(accepted_user_tx) = tx_for_record {
                         applied_txs.push(accepted_user_tx);
@@ -18596,6 +18639,7 @@ pub const MAX_MEMPOOL_NONCE_AHEAD: u64 = 64;
 /// replica attestations completely outside `Mutex<QtnConsensusState>`.
 #[derive(Clone, Debug)]
 pub struct ChainAuthSnapshot {
+    reveals: crate::qvsp::RevealIndex,
     g0_height: Option<u64>,
     pub chain_id: String,
     pub height: u64,
@@ -18610,7 +18654,16 @@ impl ChainAuthSnapshot {
         for (id, acct) in chain.accounts.iter() {
             accounts.insert_mut(*id, Arc::new(acct.clone()));
         }
+        let mut reveals = crate::qvsp::RevealIndex::default();
+        if chain.qvsp.is_some_and(|q| q.g3.is_some()) {
+            reveals.apply(
+                chain.last_block_timestamp_ms,
+                chain.app_rows.iter().map(|(k, v)| (k, Some(v))),
+                chain.beacon_entries.iter().map(|(k, v)| (k, Some(v))),
+            );
+        }
         Self {
+            reveals,
             chain_id: chain.chain_id.clone(),
             height: chain.height,
             g0_height: chain.g0_cutover.as_ref().map(|p| p.height),
@@ -18632,7 +18685,16 @@ impl ChainAuthSnapshot {
                 }
             }
         }
+        let mut reveals = self.reveals.clone();
+        if self.qvsp.is_some_and(|q| q.g3.is_some()) {
+            reveals.apply(
+                delta.global_economics.last_block_timestamp_ms,
+                delta.app_rows.iter().map(|(k, v)| (k, v.as_ref())),
+                delta.beacon_entries.iter().map(|(k, v)| (k, v.as_ref())),
+            );
+        }
         Self {
+            reveals,
             chain_id: self.chain_id.clone(),
             height: delta.global_economics.height,
             g0_height: self.g0_height,
@@ -18738,6 +18800,10 @@ impl ChainAuthSnapshot {
                 return Err("QVSP Q2 inactive".into());
             }
             let q = self.qvsp.filter(|q| height >= q.activation_height).ok_or("QVSP inactive")?;
+            if request.requires_g3() && q.g3_at(height).is_none() {
+                return Err("G3 inactive".into());
+            }
+            self.reveals.check(request, &self.chain_id)?;
             if request.requires_g2() && q.g2_at(height).is_none() {
                 return Err("QVSP G2 inactive".into());
             }

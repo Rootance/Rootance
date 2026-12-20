@@ -22,6 +22,8 @@ Under [G0](qvsp.md#g0-stake-accounting), signer eligibility and the temporary ve
 
 Under [G2](qvsp.md#g2-protocol-governance), rotation and self-test authorization require a live mandate descriptor and record at the certified root. Activation consumes the rotation-bound mandate atomically with the epoch change. Existing consent, self-test and historical obligations continue to apply. Ordinary issuance does not require a governance proof.
 
+A [G3](qvsp.md#g3-sealed-voting) public pulse uses the existing named UTC derivation and in-flight deduplication. Mirror receipts never authorize a key release. Operators need the same validated master and the canonical public transport key.
+
 [Organization orders](qvsp.md#organization-claims-and-issuance) pin the claim at `AuthorizedOrderSpec` key 23. Holders pin the signed genesis registry and require same-root proofs of the current grant, template descriptor and claim. They independently check usage, CAA, fees, registration and the TBS clamped to the claim expiry. After delivery use certificate revocation and CRLs.
 
 ## Share handling

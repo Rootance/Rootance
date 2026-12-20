@@ -283,8 +283,9 @@ impl GovernanceProposal {
             || self.config_version != 1
             || !self.native
             || deposit != self.deposit_gas
-            || self.start_ms.checked_add(duration) != Some(self.deadline_ms)
-            || self.deadline_ms.checked_add(delay) != Some(self.executable_after_unix_ms)
+            || self.sealed.is_none()
+                && (self.start_ms.checked_add(duration) != Some(self.deadline_ms)
+                    || self.deadline_ms.checked_add(delay) != Some(self.executable_after_unix_ms))
             || seats == c.seats.is_empty()
             || c.seats.len() > 64
             || c.seats.windows(2).any(|w| w[0] >= w[1])
@@ -346,7 +347,10 @@ impl G2Schedule {
             return Err("missing council".into());
         };
         let members: [AccountId; 5] = governance::decode(&r.record.body)?;
-        if members.contains(&self.reviewer)
+        if s.qvsp
+            .and_then(|q| q.g3)
+            .is_some_and(|g| g.mirrors.iter().any(|m| members.contains(m)))
+            || members.contains(&self.reviewer)
             || members.iter().any(|id| !pq.contains(id))
             || members.windows(2).any(|w| w[0] >= w[1])
             || (s.height < self.activation_height && members != self.council)

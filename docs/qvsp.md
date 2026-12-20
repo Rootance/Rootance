@@ -332,7 +332,7 @@ The protocol instance `sys:gov/core` has six consecutive collection IDs. Read `c
 | Upgrade | 2,000 | 50% | ≥66.7% | 25% | 7 days, then both activation conditions |
 | Council hotfix | 0 | 40% | ≥66.7% | 33.4% | 24 hours, then ≥24 hours of preparation |
 
-L1 uses G0 mature stake and the G1 proxy cap. Abstentions count for participation only. L2 votes on ordinary upgrades in a separate chamber. Each distinct eligible active signer in the serving committees gets one frozen seat. At least 66.7% of **all** frozen seats must vote yes. Two of three fall short. A protocol proposal has a seven-day execution window after unlock. Anyone can request settlement. A veto threshold burns the deposit once. Other outcomes return it once to the proposer's received Gas. Sealed ballots remain deferred to G3.
+L1 uses G0 mature stake and the G1 proxy cap. Abstentions count for participation only. L2 votes on ordinary upgrades in a separate chamber. Each distinct eligible active signer in the serving committees gets one frozen seat. At least 66.7% of **all** frozen seats must vote yes. Two of three fall short. A protocol proposal has a seven-day execution window after unlock. Anyone can request settlement. A veto threshold burns the deposit once. Other outcomes return it once to the proposer's received Gas. Sealed voting requires a separate G3 schedule.
 
 **Controls and handovers**
 
@@ -350,6 +350,41 @@ Three of five current council members can revoke an RA, pause new derivations, c
 An ordinary plan needs at least 302,400 further heights **and** seven days of BFT time after execution. A hotfix needs a later height and at least a day. Verify the platform binary with pinned finality and a recent minimum height before deployment. The hash check provides no independent audit or assurance of build reproducibility.
 
 Mode 0 switches on the first block satisfying both bounds. The supported optional flag `exact-team-deposit` requires future team proposals to deposit exactly the configured minimum. Mode 1 rejects incompatible candidates with `G2_UPGRADE_REQUIRED`. A speculative timestamp alone never stops a process. When even the earliest possible child of the durable parent must halt, the validator syncs HeadMeta and exits with code 75. Restart checks that same boundary. If a candidate jumps across the time bound while an earlier timestamp is still admissible, the old validator refuses that candidate and may require operator intervention. Install the verified compatible software separately.
+
+## G3 sealed voting
+
+G3 delays publication of vote choices. The voter, role, weight, delegations, proposal and mirror locations remain public. Anyone who obtains the envelope and the public timelock key can read its contents, even if nobody submits an opening. A voter can disclose their own choice earlier. The scheme provides neither anonymity nor receipt-freeness.
+
+On an isolated clocked chain, call `snapshot.schedule_qvsp_g3(first, mirrors)?` after G2 and before sealing genesis. Keep it off unless the operators have tested independent storage, readback, outage reporting, public extraction and the shared reveal budget. The three distinct PQ-locked mirror accounts must be separate from the reviewer and the council. Account IDs alone cannot establish operational independence. These are prototype defaults. No existing chain or module opts in automatically.
+
+Choose a mode **per proposal**. Class 2 and ordinary Class 3 proposals can use sealed voting. Teams must enable `allow_sealed_ballots` at installation. Transparent proposals still work. Class 1 and emergency hotfixes remain transparent. The mode cannot change in flight.
+
+### Submission and custody
+
+1. Submit a reservation with an active, directory-listed UTC master K, its exact cutoff second, a maximum number of ballots and a 24–48 hour reveal period. Select the last authorized pulse at or before the nominal deadline. It must be on the 600-second grid and satisfy the master's own pulse rules. The resulting interval must still meet the voting duration limits. In particular, never round a native proposal past seven days. For an upgrade include archive wait and reveal time when choosing its activation bounds.
+2. The proposer locks the ordinary deposit plus **50 Gas** for one public extraction. The proposal pins chain, namespace and generation, policy, action, master ID and MPK digest, cutoff, payer, mirror roster, capacity and maximum retention. The retained-until time includes the full archive wait, reveal period, timelock and seven-day execution window.
+3. During `[start, end)` encrypt the canonical ballot opening using the named `VetKdEnvelope` for `TimeLockUnixSec(end/1000)` and `public`. Use a fresh 32-byte random salt. The commitment binds the full vote key including voter, chamber, role and snapshot validator. The [wire reference](api-reference.md#g3-sealed-voting) defines the exact encoding.
+4. Two different registered mirrors other than the voter must co-sign the same transaction. Each stores and checks the complete envelope at `<mirror account>/<lowercase SHA3-256>.cbor` before signing. The ticket commits its digest, byte length, operators and retention deadline. The detached receipt signatures use the Q1 account context. The ticket and subsequent opening survive witness pruning. The envelope stays off chain. Periodically run [mirror readback](user-guide.md#g3-sealed-voting) on each host. A receipt cannot guarantee future availability or a valid plaintext.
+
+### Extraction, reveal and settlement
+
+At the cutoff, look up exactly `timelock_utc_key_scoped_state_key(K, end_secs)`. The proposer can redeem the reservation with `RequestGovernancePulse` after proving absence. The ordinary named public derivation consumes the reserved Gas in the same savepoint. Failed admission leaves the reserve intact. The chain reuses the usual in-flight checks and retry budget. Anyone may also submit a self-funded named public request. The proposer receives unused extraction Gas back at closure. No automatic pulse is generated. Neither a K0 archive nor a different K at the same second qualifies.
+
+| Event | Deterministic outcome |
+| --- | --- |
+| No valid archive before `end + 24h` | An explicit execute transaction cancels and refunds the proposal. A later archive cannot reopen it. |
+| Timely archive at A | Open at `max(end, A)`. The first reveal or explicit opening transition records status 2. The reveal interval excludes its end. |
+| Valid opening by any account | Check the pending ballot, choice and salt against the commitment in the finalized admission view and again in execution order. Credit once at zero Gas. An invalid or missing envelope leaves just that ballot unopened. |
+| Reveal end | Reuse the frozen quorum denominator, original chamber rules and G1 proxy cap. Only opened votes count. A committed delegation stays subtracted even when unopened. Start the delay at reveal end. Explicit execution settles the deposit once. |
+| Proposal-wide mirror loss | Before the applicable deadline all three mirrors and three of the five current council members attest the same nonzero evidence digest and proposal reference. This urgent transaction cancels and refunds. Local fetch errors have no automatic ledger effect. |
+
+For example, a cutoff at 10:00 UTC with an archive at 11:15 and a 24-hour reveal period closes at 11:15 the following day. A 72-hour timelock starts then. A validator with 30 units and an independently committed delegation of 10 can reveal at most `min(20, cap)`, even when that delegator never opens.
+
+### Shared capacity
+
+All namespaces together can reserve 4,096 votes and 32 MiB of reveal transactions, charged at 8,192 bytes per slot until explicit closure or cancellation. The proposer selects emergency nonce prefixes first. Reveals take at most 24 of the 32 maintenance slots per block, leaving eight available to other maintenance. A reservation cannot force inclusion or prevent censorship.
+
+The ledger measures the first full UTC half-day starting strictly after opening. It must contain at least `ceil(4096/24) = 171` finalized blocks. A 64-bit history records the last 32 days of completed half-days. When the interval failed the floor or its evidence aged out, explicit settlement cancels and refunds. Close promptly after the reveal deadline, even if the timelock lasts longer. This conservative test checks block availability, not actual inclusion, wall-clock throughput or mirror health.
 
 ## Activation and compatibility
 

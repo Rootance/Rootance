@@ -95,6 +95,8 @@ Because `partitioned::p64k` routes keys by their leading 2 bytes `key[0..2]` (`6
 
 [G2](qvsp.md#g2-protocol-governance) reserves six consecutive system tables. GLOBAL field 42 and ledger snapshot field 54 retain the full governed dACME map only after delivery. Restore checks its digest against the protocol runtime in QVSP field 11. APPC key 22 and formal/staged body keys 14/12 pin storage pricing. Legacy zero rates are omitted. Rebuild incompatible prototype snapshots before activation.
 
+[G3](qvsp.md#g3-sealed-voting) adds the schedule and reveal budget to QVSP keys 12–13. APPR holds the reservation and mirror tickets. A sealed ballot permits exactly one opening at sequence 2. Restore reconciles escrow, slots, archive coordinates, commitments and tallies. The large ciphertext remains with the mirrors.
+
 A live validator checks detached seed witnesses and keeps the ciphertexts until settlement. On restart it restores outstanding payloads from the hot archive against their QMDB commitments. Pruning keeps a round together. During authenticated cold replay, the finalized settlement header supplies the output and ordered slash list. Replicas verify the frozen seed root, key digest, counts and resulting ledger roots. The permanent UTC key remains available in `BEACON`. Each 32-height interval has a separate dACME checkpoint in `BEACON` with the first finalized height, both beacons and candidate IDs. All pool sizes retain at most 451 checkpoints covering the 14,400-block lifetime. A `StateDelta` deletes a checkpoint after its last possible issuance height expires.
 
 ## 4. Incremental `StateDelta` & Speculative `MerkleizedBatch` Pipeline

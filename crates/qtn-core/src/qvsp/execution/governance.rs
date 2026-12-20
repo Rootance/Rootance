@@ -6,6 +6,7 @@ use crate::committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySl
 use crate::qvsp::governance::member_weight;
 use crate::stake::{gov_day, G0Header, StakeCutover, StakeKey, StakeObject, StakeRow, StakeTime};
 use GovernanceCommand as Cmd;
+mod sealed;
 mod system;
 use ModuleRole as Role;
 
@@ -18,19 +19,31 @@ pub(crate) struct GovernanceContext<'a, 'b> {
     pub registrations: &'a OverlayMap<'b, AccountId, L2SignerRegistration>,
     pub gas_target: u64,
     pub beacon_busy: bool,
+    pub chain: &'a str,
+    pub directory: Option<&'a crate::state_delta::VetKdDirectorySummary>,
+    pub masters: &'a OverlayMap<'b, Hash256, crate::state_delta::VetKdMasterRecord>,
+    pub beacon: &'a OverlayMap<'b, Hash256, crate::state_delta::BeaconNamespaceEntry>,
 }
 
 #[derive(Default)]
 pub(super) struct Effects {
     pub(super) lock: u64,
     release: Option<(AccountId, u64, bool)>,
+    refund_pulse: Option<AccountId>,
     payment: Option<(AccountId, AccountId, u64)>,
     credentials: Option<(AccountId, Vec<PasskeyCredential>, bool)>,
     pub(super) protocol: ProtocolChanges,
 }
 impl Effects {
-    pub(super) fn release_amount(&self) -> u64 {
-        self.release.map_or(0, |(_, n, _)| n)
+    pub(super) fn release_amount(&self) -> Result<u64, String> {
+        add(
+            self.release.map_or(0, |(_, n, _)| n),
+            if self.refund_pulse.is_some() {
+                PULSE_FEE
+            } else {
+                0
+            },
+        )
     }
     pub(super) fn burned(&self) -> u64 {
         self.release.filter(|r| r.2).map_or(0, |r| r.1)
@@ -64,6 +77,12 @@ impl Effects {
             if !burn {
                 a.received_gas = add(a.received_gas, n)?;
             }
+            dirty.insert(id);
+        }
+        if let Some(id) = self.refund_pulse {
+            let a = accounts.get_mut(&id).ok_or("missing G3 payer")?;
+            a.locked_governance_gas = adjust(a.locked_governance_gas, PULSE_FEE, 0)?;
+            a.received_gas = add(a.received_gas, PULSE_FEE)?;
             dirty.insert(id);
         }
         if let Some((owner, recipient, amount)) = self.payment {
@@ -337,6 +356,11 @@ impl Execution<'_, '_> {
         next: QvspEconomics,
     ) -> Result<(), String> {
         state.validate(&spec.ns_owner, c)?;
+        if c.allow_sealed_ballots
+            && (next.g3_at(self.pos.height).is_none() || !state.config.allow_sealed_ballots)
+        {
+            return Err("G3 requires explicit installation consent".into());
+        }
         if c.permissions_mask & GOV_ROTATE != 0
             && (next.g2_at(self.pos.height).is_none() || next.q4_at(self.pos.height).is_none())
         {
@@ -530,6 +554,7 @@ impl Execution<'_, '_> {
         p: &mut GovernanceProposal,
         role: VoteRole,
         choice: VoteChoice,
+        ticket: Option<&MirrorTicket>,
         writes: &mut Writes,
     ) -> Result<(), String> {
         if p.status != GOV_VOTING || self.pos.timestamp_ms >= p.deadline_ms {
@@ -541,10 +566,23 @@ impl Execution<'_, '_> {
         if get(self.rows, &s, &key)?.is_some() {
             return Err("duplicate governance vote".into());
         }
+        // The proxy algorithm runs on a scratch tally before opening.
+        // Abstain here marks a committed proxy, never a counted option.
+        let mut scratch = GovernanceTallyState {
+            quorum_denominator: p.tally.quorum_denominator,
+            ..Default::default()
+        };
+        let credit = |p: &mut GovernanceProposal, w| {
+            if ticket.is_some() {
+                Ok(())
+            } else {
+                p.tally.credit(choice, w)
+            }
+        };
         let weight = match (&state.config.weight_source, role) {
             (VoteWeightSource::FixedAccountWeights { weights }, VoteRole::Member) => {
                 let w = *weights.get(&voter).ok_or("unlisted fixed voter")?;
-                p.tally.credit(choice, w)?;
+                credit(p, w)?;
                 w
             }
             (VoteWeightSource::AppMemberCollection { .. }, VoteRole::Member) => {
@@ -557,7 +595,7 @@ impl Execution<'_, '_> {
                     return Err("member outside voting snapshot".into());
                 }
                 let w = member_weight(&roster, r)?;
-                p.tally.credit(choice, w)?;
+                credit(p, w)?;
                 w
             }
             (
@@ -586,7 +624,16 @@ impl Execution<'_, '_> {
                 let w = if role == VoteRole::Validator {
                     let own = ctx.mature(p, StakeObject::SelfBond { account: voter })?;
                     let inbound = ctx.mature(p, StakeObject::Inbound { account: voter })?;
-                    slot.vote(&mut p.tally, choice, own, inbound)?
+                    slot.vote(
+                        if ticket.is_some() {
+                            &mut scratch
+                        } else {
+                            &mut p.tally
+                        },
+                        choice,
+                        own,
+                        inbound,
+                    )?
                 } else {
                     let w = ctx.mature(
                         p,
@@ -595,7 +642,16 @@ impl Execution<'_, '_> {
                             validator,
                         },
                     )?;
-                    slot.take_edge(&mut p.tally, choice, w)?;
+                    scratch.abstain = slot.effective_counted_uqtn;
+                    slot.take_edge(
+                        if ticket.is_some() {
+                            &mut scratch
+                        } else {
+                            &mut p.tally
+                        },
+                        choice,
+                        w,
+                    )?;
                     w
                 };
                 self.put(
@@ -608,13 +664,31 @@ impl Execution<'_, '_> {
                 )?;
                 w
             }
+            (_, VoteRole::L2Seat)
+                if ticket.is_some()
+                    && p.control
+                        .as_ref()
+                        .is_some_and(|c| c.seats.binary_search(&voter).is_ok()) =>
+            {
+                1
+            }
             _ => return Err("role does not match voting source".into()),
         };
-        let vote = GovernanceBallot::Vote {
-            voter,
-            role,
-            choice,
-            weight,
+        let vote = if let Some(ticket) = ticket {
+            GovernanceBallot::Sealed {
+                voter,
+                role,
+                weight,
+                ticket: ticket.clone(),
+                opening: None,
+            }
+        } else {
+            GovernanceBallot::Vote {
+                voter,
+                role,
+                choice,
+                weight,
+            }
         };
         self.put(writes, &mut s, &key, vec![], encode(&vote)?, None)?;
         p.ballot_rows = add(p.ballot_rows, 1)?;
@@ -873,6 +947,7 @@ impl Execution<'_, '_> {
         let deadline = add(start, c.voting_period_ms)?;
         let after = add(deadline, c.timelock_delay_ms)?;
         let mut p = GovernanceProposal {
+            sealed: None,
             id,
             config_instance: spec.instance_id,
             config_version: spec.policy_seq,
@@ -906,13 +981,14 @@ impl Execution<'_, '_> {
                 None
             },
         };
+        self.prepare_seal(next, ctx, &mut p, c.allow_sealed_ballots)?;
         match &c.weight_source {
             VoteWeightSource::FixedAccountWeights { weights } => {
                 p.tally.quorum_denominator = weights.values().try_fold(0, |n, w| add(n, *w))?
             }
             VoteWeightSource::AppMemberCollection { .. } => {
                 p.tally.quorum_denominator = self.roster(state, b)?.total_active_weight;
-                state.roster_locked_until_ms = state.roster_locked_until_ms.max(deadline);
+                state.roster_locked_until_ms = state.roster_locked_until_ms.max(p.deadline_ms);
             }
             VoteWeightSource::NativeL1MatureStake => ctx.open(&mut p)?,
         }
@@ -1127,7 +1203,9 @@ impl Execution<'_, '_> {
         let owner = target.ns_owner.account()?;
         if !matches!(
             cmd,
-            Cmd::SubmitGovernanceProposal { .. } | Cmd::VetoOrCancelGovernanceProposal { .. }
+            Cmd::SubmitGovernanceProposal { .. }
+                | Cmd::SubmitSealedGovernanceProposal { .. }
+                | Cmd::VetoOrCancelGovernanceProposal { .. }
         ) {
             self.require_active_deps()?;
         }
@@ -1190,8 +1268,15 @@ impl Execution<'_, '_> {
             _ => {}
         }
         let mut proposals = self.related(&b, Role::Proposals)?;
+        let mut was_reserved = false;
         let p = match cmd {
-            Cmd::SubmitGovernanceProposal {
+            Cmd::SubmitSealedGovernanceProposal {
+                proposal_id,
+                action,
+                deposit_gas,
+                ..
+            }
+            | Cmd::SubmitGovernanceProposal {
                 proposal_id,
                 action,
                 deposit_gas,
@@ -1224,6 +1309,10 @@ impl Execution<'_, '_> {
                 return descriptor(writes, proposals);
             }
             Cmd::CompleteGovCredentialRotation { proposal, .. }
+            | Cmd::CastSealedGovernanceVote { proposal, .. }
+            | Cmd::RevealGovernanceVote { proposal, .. }
+            | Cmd::RequestGovernancePulse { proposal, .. }
+            | Cmd::ReportGovernanceMirrorOutage { proposal, .. }
             | Cmd::CastGovernanceVote { proposal, .. }
             | Cmd::ExecuteGovernanceProposal { proposal }
             | Cmd::VetoOrCancelGovernanceProposal { proposal } => {
@@ -1238,7 +1327,10 @@ impl Execution<'_, '_> {
                 {
                     return Err("terminal or stale proposal".into());
                 }
-                if p.pending_handover() {
+                was_reserved = p.reserves_capacity();
+                if self.sealed_command(cmd, &ctx, next, &mut state, &b, &mut p, writes, effects)? {
+                    // Fully handled by G3.
+                } else if p.pending_handover() {
                     let GovernanceAction::AccountRotateCredentials {
                         next_credentials_digest,
                         enable_pq_lock,
@@ -1295,7 +1387,7 @@ impl Execution<'_, '_> {
                 } else if p.terminal() || matches!(cmd, Cmd::CompleteGovCredentialRotation { .. }) {
                     return Err("terminal or missing credential grant".into());
                 } else if let Cmd::CastGovernanceVote { role, choice, .. } = cmd {
-                    self.vote(&ctx, &state, &b, &mut p, *role, *choice, writes)?;
+                    self.vote(&ctx, &state, &b, &mut p, *role, *choice, None, writes)?;
                 } else {
                     self.close(
                         &ctx,
@@ -1320,7 +1412,14 @@ impl Execution<'_, '_> {
             encode(&p)?,
             Some(p.proposer),
         )?;
-        if !matches!(cmd, Cmd::CastGovernanceVote { .. }) {
+        self.settle_seal(next, &p, was_reserved, effects)?;
+        if !matches!(
+            cmd,
+            Cmd::CastGovernanceVote { .. }
+                | Cmd::CastSealedGovernanceVote { .. }
+                | Cmd::RevealGovernanceVote { .. }
+                | Cmd::RequestGovernancePulse { .. }
+        ) {
             self.put(
                 writes,
                 &mut config,

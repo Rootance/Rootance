@@ -601,6 +601,21 @@ pub const MAX_BACKGROUND_TXS: usize = 32;
 pub const EMERGENCY_RESERVE: usize = 32;
 
 impl SystemPrimitivePayload {
+    pub fn is_governance_reveal(&self) -> bool {
+        matches!(self,Self::Qvsp{request} if matches!(&request.action,QvspAction::GovernanceV1{command} if matches!(command.as_ref(), GovernanceCommand::RevealGovernanceVote{..})))
+    }
+    pub(crate) fn governance_pulse(&self) -> Option<SealRequest> {
+        if let Self::Qvsp { request } = self {
+            if let QvspAction::GovernanceV1 { command } = &request.action {
+                if let GovernanceCommand::RequestGovernancePulse { reservation, .. } =
+                    command.as_ref()
+                {
+                    return Some(*reservation);
+                }
+            }
+        }
+        None
+    }
     pub fn is_background_maintenance(&self) -> bool {
         let Self::Qvsp { request } = self else {
             return false;
@@ -608,7 +623,8 @@ impl SystemPrimitivePayload {
         if let QvspAction::GovernanceV1 { command } = &request.action {
             return matches!(
                 **command,
-                GovernanceCommand::PruneGovernanceProposal { .. }
+                GovernanceCommand::RevealGovernanceVote { .. }
+                    | GovernanceCommand::PruneGovernanceProposal { .. }
                     | GovernanceCommand::UninstallAppModule
             );
         }
@@ -622,7 +638,7 @@ impl SystemPrimitivePayload {
     pub fn is_emergency(&self) -> bool {
         match self {
             Self::RevokeCert { .. } | Self::VetoAccountRecovery { .. } => true,
-            Self::Qvsp { request } if matches!(&request.action,QvspAction::GovernanceV1{command} if matches!(**command,GovernanceCommand::VetoOrCancelGovernanceProposal{..}|GovernanceCommand::EmergencyRestriction{..})) => {
+            Self::Qvsp { request } if matches!(&request.action,QvspAction::GovernanceV1{command} if matches!(**command,GovernanceCommand::VetoOrCancelGovernanceProposal{..}|GovernanceCommand::EmergencyRestriction{..}|GovernanceCommand::ReportGovernanceMirrorOutage{..})) => {
                 true
             }
             Self::Qvsp { request } => matches!(

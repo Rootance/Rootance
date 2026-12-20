@@ -10,6 +10,34 @@ pub(crate) fn reconcile_governance(
 ) -> Result<(), String> {
     let Some(e) = s.qvsp else { return Ok(()) };
     let enabled = e.g1_active(s.height);
+    let mut capacity = RevealCapacity::default();
+    let mut archives = BTreeMap::new();
+    if let Some(g) = e.g3 {
+        if s.genesis_unix_ms == 0
+            || g.mirrors
+                .iter()
+                .any(|id| !s.accounts.iter().any(|a| a.account_id == *id && a.pq_lock))
+        {
+            return Err("missing G3 clock or mirror".into());
+        }
+        if e.g3_at(s.height).is_some()
+            && e.reveal_capacity.is_none_or(|c| {
+                c.interval != s.last_block_timestamp_ms / (crate::stake::DAY_MS / 2)
+                    || c.blocks == 0
+            })
+        {
+            return Err("G3 service interval mismatch".into());
+        }
+        for v in &s.beacon_entries {
+            if let crate::state_delta::BeaconNamespaceEntry::PublicTimelockKey { timelock_key: r } =
+                v
+            {
+                if r.master_key_id.is_some() {
+                    archives.insert(v.state_key(), r);
+                }
+            }
+        }
+    }
     let mut configs = BTreeMap::new();
     let mut roles = BTreeSet::new();
     let mut totals = BTreeMap::<u64, u64>::new();
@@ -56,6 +84,9 @@ pub(crate) fn reconcile_governance(
                 }
             } else {
                 state.validate(&spec.ns_owner, &state.config)?;
+                if state.config.allow_sealed_ballots && e.g3_at(s.height).is_none() {
+                    return Err("sealed team before G3".into());
+                }
                 if state.immutable_max_permissions_mask & GOV_ROTATE != 0
                     && (e.g2_at(s.height).is_none() || e.q4_at(s.height).is_none())
                 {
@@ -200,9 +231,10 @@ pub(crate) fn reconcile_governance(
                     if !p.terminal() || p.pending_handover() {
                         let c = &state.config;
                         if p.deposit_gas < c.min_proposal_deposit_gas
-                            || p.deadline_ms != sum(p.start_ms, c.voting_period_ms)?
-                            || p.executable_after_unix_ms
-                                != sum(p.deadline_ms, c.timelock_delay_ms)?
+                            || p.sealed.is_none()
+                                && (p.deadline_ms != sum(p.start_ms, c.voting_period_ms)?
+                                    || p.executable_after_unix_ms
+                                        != sum(p.deadline_ms, c.timelock_delay_ms)?)
                             || p.native
                                 != matches!(c.weight_source, VoteWeightSource::NativeL1MatureStake)
                             || p.status == GOV_TIMELOCK
@@ -213,9 +245,85 @@ pub(crate) fn reconcile_governance(
                         state.permits(&spec.ns_owner, &p.action)?;
                     }
                 }
+                if let Some(seal) = p.sealed.as_ref() {
+                    let g = e
+                        .g3_at(p.created_height)
+                        .ok_or("sealed proposal before G3")?;
+                    let master = s
+                        .vetkd_masters
+                        .iter()
+                        .find(|m| m.master_key_id == seal.request.master)
+                        .ok_or("unknown G3 master")?;
+                    let (period, delay) = if spec.ns_owner.is_gov() {
+                        let class = p.system_action()?.class();
+                        if !matches!(class, ProtocolClass::Authority | ProtocolClass::Upgrade) {
+                            return Err("invalid sealed class".into());
+                        }
+                        let (_, period, delay) = class.terms();
+                        (period, delay)
+                    } else if p.config_version == spec.policy_seq {
+                        if !state.config.allow_sealed_ballots {
+                            return Err("missing G3 consent".into());
+                        }
+                        (
+                            state.config.voting_period_ms,
+                            state.config.timelock_delay_ms,
+                        )
+                    } else {
+                        (p.deadline_ms - p.start_ms, seal.delay_ms)
+                    };
+                    let end = seal.request.check_deadline(
+                        p.start_ms,
+                        period,
+                        p.native,
+                        master.purpose,
+                    )?;
+                    let latest = sum(end, crate::stake::DAY_MS)?;
+                    let open = if seal.opened_ms == 0 {
+                        latest
+                    } else {
+                        let r = archives
+                            .get(&seal.request.archive_key())
+                            .ok_or("missing G3 archive")?;
+                        if seal.archive_open(r, s.height, now)? != Some(seal.opened_ms) {
+                            return Err("wrong G3 archive".into());
+                        }
+                        seal.opened_ms
+                    };
+                    if seal.mirrors != g.mirrors
+                        || seal.chain != s.chain_id
+                        || seal.mpk_digest != master.mpk.mpk_digest
+                        || end != p.deadline_ms
+                        || delay != seal.delay_ms
+                        || seal.committed > seal.request.slots
+                        || p.executable_after_unix_ms != seal.window(open)?.1
+                        || seal.retain_until_ms
+                            != sum(seal.window(latest)?.1, GOV_EXECUTION_WINDOW_MS)?
+                        || seal.failure.is_some() && (p.status != GOV_CANCELLED || p.burned)
+                        || seal.pulse_paid && now < end
+                        || matches!(
+                            p.status,
+                            GOV_REVEAL | GOV_TIMELOCK | GOV_EXECUTED | GOV_REJECTED
+                        ) && seal.opened_ms == 0
+                        || matches!(p.status, GOV_TIMELOCK | GOV_EXECUTED | GOV_REJECTED)
+                            && now < seal.window(open)?.0
+                    {
+                        return Err("inconsistent G3 proposal".into());
+                    }
+                    if p.reserves_capacity() {
+                        capacity.book(seal.request.slots, false)?;
+                        if !seal.pulse_paid {
+                            let a = deposits.entry(p.proposer).or_default();
+                            *a = sum(*a, PULSE_FEE)?;
+                        }
+                    }
+                } else if p.status == GOV_REVEAL {
+                    return Err("unexpected G3 phase".into());
+                }
                 if !p.terminal() || p.pending_handover() {
                     if p.config_version != spec.policy_seq
-                        || (!p.pending_handover() && !matches!(p.status, GOV_VOTING | GOV_TIMELOCK))
+                        || (!p.pending_handover()
+                            && !matches!(p.status, GOV_VOTING | GOV_TIMELOCK | GOV_REVEAL))
                     {
                         return Err("invalid open proposal".into());
                     }
@@ -242,6 +350,7 @@ pub(crate) fn reconcile_governance(
                 let ballot = GovernanceBallot::decode(&r.record)?;
                 if ballot.key(id) != r.record_key.as_ref()
                     || matches!(ballot, GovernanceBallot::Vote { .. } if r.record.seq_no != 1)
+                    || matches!(&ballot,GovernanceBallot::Sealed{opening,..} if r.record.seq_no!=1+u64::from(opening.is_some()))
                 {
                     return Err("invalid ballot key or version".into());
                 }
@@ -309,10 +418,51 @@ pub(crate) fn reconcile_governance(
             }
         }
     }
+    if e.reveal_capacity
+        .is_some_and(|c| c.slots != capacity.slots || c.bytes != capacity.bytes)
+    {
+        return Err("G3 reservation mismatch".into());
+    }
     for (id, p) in proposals {
         let entries = ballots.remove(&id).unwrap_or_default();
         if p.ballot_rows != entries.len() as u64 {
             return Err("ballot count mismatch".into());
+        }
+        let mut committed = 0u32;
+        for ballot in &entries {
+            match ballot {
+                GovernanceBallot::Sealed {
+                    voter,
+                    role,
+                    ticket,
+                    opening,
+                    ..
+                } => {
+                    let seal = p.seal()?;
+                    ticket.check(seal, *voter)?;
+                    if let Some(o) = opening {
+                        if seal.opened_ms == 0
+                            || o.role != *role
+                            || o.voter != *voter
+                            || p.opening_digest(&configs[&id.instance].0.ns_owner, o)?
+                                != ticket.commitment
+                        {
+                            return Err("bad persisted G3 opening".into());
+                        }
+                    }
+                    committed = committed.checked_add(1).ok_or("G3 count overflow")?;
+                }
+                GovernanceBallot::Vote { .. } if p.sealed.is_some() => {
+                    return Err("transparent vote on sealed proposal".into())
+                }
+                _ => {}
+            }
+        }
+        if p.sealed
+            .as_ref()
+            .is_some_and(|v| committed > v.committed || !p.terminal() && committed != v.committed)
+        {
+            return Err("G3 count mismatch".into());
         }
         if p.native && now < p.deadline_ms {
             let h = s
@@ -338,7 +488,13 @@ pub(crate) fn reconcile_governance(
                     .map(|x| x.mature)
             };
             for entry in &entries {
-                if let GovernanceBallot::Vote {
+                if let GovernanceBallot::Sealed {
+                    voter,
+                    role,
+                    weight,
+                    ..
+                }
+                | GovernanceBallot::Vote {
                     voter,
                     role,
                     weight,
@@ -417,73 +573,105 @@ fn check_votes(
     }
     let mut seats = [0u32; 2];
     for entry in entries {
-        match *entry {
+        let (voter, role, weight, choice) = match *entry {
             GovernanceBallot::Vote {
                 voter,
                 role,
-                choice,
                 weight,
-            } if weight > 0 && !voter.is_system_reserved() => match role {
-                VoteRole::L2Seat if p.native && weight == 1 => {
-                    let c = p.control.as_ref().ok_or("missing L2 chamber")?;
-                    if c.seats.binary_search(&voter).is_err() {
-                        return Err("ineligible L2 vote".into());
-                    }
-                    let i = match choice {
-                        VoteChoice::Yes => 0,
-                        VoteChoice::No => 1,
-                        _ => return Err("invalid L2 choice".into()),
-                    };
-                    seats[i] = seats[i].checked_add(1).ok_or("L2 overflow")?;
-                }
-                VoteRole::Validator if p.native => {
-                    validators.insert(voter, (choice, weight));
-                }
-                VoteRole::Delegator { validator } if p.native => proxies
-                    .entry(validator)
-                    .or_default()
-                    .take_edge(&mut tally, choice, weight)?,
-                VoteRole::Member if !p.native => {
-                    match source {
-                        VoteWeightSource::FixedAccountWeights { weights }
-                            if weights.get(&voter) != Some(&weight) =>
-                        {
-                            return Err("bad fixed vote".into())
-                        }
-                        VoteWeightSource::AppMemberCollection {
-                            collection,
-                            weight_attr_slot,
-                        } if now < p.deadline_ms => {
-                            let Some(AppValue::Record(r)) =
-                                rows.get(&collection.record_key(FORMAL_SLOT, voter.as_bytes())?)
-                            else {
-                                return Err("missing voter".into());
-                            };
-                            if r.record.attrs.get(*weight_attr_slot as usize)
-                                != Some(&ScalarAttr::Uint64 { val: weight })
-                                || (r.record.updated_at_height, r.record.updated_at_tx_idx)
-                                    >= (p.created_height, p.created_tx_idx)
-                            {
-                                return Err("wrong roster vote".into());
-                            }
-                        }
-                        _ => {}
-                    }
-                    tally.credit(choice, weight)?;
-                }
-                _ => return Err("invalid vote role".into()),
-            },
+                choice,
+            } => (voter, role, weight, Some(choice)),
+            GovernanceBallot::Sealed {
+                voter,
+                role,
+                weight,
+                opening,
+                ..
+            } => (voter, role, weight, opening.map(|o| o.choice)),
             GovernanceBallot::Proxy { validator, slot } if p.native => {
                 recorded.insert(validator, slot);
+                continue;
             }
-            _ => return Err("invalid ballot weight".into()),
+            _ => return Err("invalid ballot".into()),
+        };
+        if voter.is_system_reserved() || weight == 0 {
+            return Err("invalid voter or weight".into());
+        }
+        match role {
+            VoteRole::L2Seat if p.native && weight == 1 => {
+                let c = p.control.as_ref().ok_or("missing L2 chamber")?;
+                if c.seats.binary_search(&voter).is_err() {
+                    return Err("ineligible L2 vote".into());
+                }
+                let Some(choice) = choice else { continue };
+                let i = match choice {
+                    VoteChoice::Yes => 0,
+                    VoteChoice::No => 1,
+                    _ => return Err("invalid L2 choice".into()),
+                };
+                seats[i] = seats[i].checked_add(1).ok_or("L2 overflow")?;
+            }
+            VoteRole::Validator if p.native => {
+                validators.insert(voter, (choice, weight));
+            }
+            VoteRole::Delegator { validator } if p.native => {
+                let slot = proxies.entry(validator).or_default();
+                slot.overridden_delegated_uqtn = sum(slot.overridden_delegated_uqtn, weight)?;
+                if let Some(c) = choice {
+                    tally.credit(c, weight)?;
+                }
+            }
+            VoteRole::Member if !p.native => {
+                match source {
+                    VoteWeightSource::FixedAccountWeights { weights }
+                        if weights.get(&voter) != Some(&weight) =>
+                    {
+                        return Err("bad fixed vote".into())
+                    }
+                    VoteWeightSource::AppMemberCollection {
+                        collection,
+                        weight_attr_slot,
+                    } if now < p.deadline_ms => {
+                        let Some(AppValue::Record(r)) =
+                            rows.get(&collection.record_key(FORMAL_SLOT, voter.as_bytes())?)
+                        else {
+                            return Err("missing voter".into());
+                        };
+                        if r.record.attrs.get(*weight_attr_slot as usize)
+                            != Some(&ScalarAttr::Uint64 { val: weight })
+                            || (r.record.updated_at_height, r.record.updated_at_tx_idx)
+                                >= (p.created_height, p.created_tx_idx)
+                        {
+                            return Err("wrong roster vote".into());
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(c) = choice {
+                    tally.credit(c, weight)?;
+                }
+            }
+            _ => return Err("invalid vote role".into()),
         }
     }
     for (v, (choice, w)) in validators {
-        proxies
-            .entry(v)
-            .or_default()
-            .vote(&mut tally, choice, 0, w)?;
+        let slot = proxies.entry(v).or_default();
+        if p.sealed.is_some() {
+            let mut scratch = GovernanceTallyState {
+                quorum_denominator: tally.quorum_denominator,
+                ..Default::default()
+            };
+            slot.vote(&mut scratch, VoteChoice::Abstain, 0, w)?;
+            if let Some(c) = choice {
+                tally.credit(c, slot.effective_counted_uqtn)?;
+            }
+        } else {
+            slot.vote(
+                &mut tally,
+                choice.ok_or("missing transparent choice")?,
+                0,
+                w,
+            )?;
+        }
     }
     if p.control.as_ref().is_some_and(|c| [c.yes, c.no] != seats)
         || proxies != recorded

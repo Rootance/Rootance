@@ -34,8 +34,10 @@ mod blueprint;
 pub use blueprint::*;
 mod execution;
 mod protocol;
+mod sealed;
 pub(crate) use protocol::advance as advance_protocol;
 pub use protocol::*;
+pub use sealed::*;
 mod governance;
 pub(crate) use execution::GovernanceContext;
 pub(crate) use governance::reconcile_governance as governance_restore;
@@ -96,6 +98,12 @@ pub struct QvspEconomics {
     #[cbor(key = 11)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<ProtocolRuntime>,
+    #[cbor(key = 12)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub g3: Option<G3Schedule>,
+    #[cbor(key = 13)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reveal_capacity: Option<RevealCapacity>,
 }
 
 impl QvspEconomics {
@@ -112,6 +120,8 @@ impl QvspEconomics {
             locked_governance_gas_supply: 0,
             g2: None,
             protocol: None,
+            g3: None,
+            reveal_capacity: None,
         }
     }
 
@@ -121,6 +131,7 @@ impl QvspEconomics {
         self.locked_storage_gas_supply = 0;
         self.locked_governance_gas_supply = 0;
         self.protocol = None;
+        self.reveal_capacity = None;
         self
     }
     pub fn q1_active(self, height: u64) -> bool {
@@ -149,6 +160,7 @@ impl QvspEconomics {
     }
     pub fn validate(self, height: u64, total: u64) -> Result<(), String> {
         self.validate_g2(height)?;
+        self.validate_g3(height)?;
         if let Some(config) = self.q4 {
             config.validate(self)?;
         }

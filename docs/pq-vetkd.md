@@ -80,6 +80,8 @@ The [G1 voting tables](qvsp.md#g1-transparent-team-governance) and permanent ros
 
 With [G2](qvsp.md#g2-protocol-governance), a formal proposal row can serve as a read dependency for a named active master in the same team. Only an executed scoped grant authorizes its explicit subject and slash-delimited prefix. Cancellation and emergency pause are checked again before release. Ordinary signals, ballots and member tables never grant access.
 
+[G3](qvsp.md#g3-sealed-voting) uses an active named UTC master, a fixed-size plaintext and the ordinary public identity. The verifier binds the exact master ID and cutoff and checks the recovered opening against the ballot commitment. A public key for another master at that second cannot substitute.
+
 ---
 
 The [organization test registry](qvsp.md#genesis-registry-and-fixed-template) reserves `chain:<chain_id>|app:sys:ra:audit-access:2:1` for audit grants. It requires a named identity master and an exact RA slug in the first component.

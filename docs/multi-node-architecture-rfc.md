@@ -183,6 +183,8 @@ With [G1](qvsp.md#g1-transparent-team-governance), all replicas use the final ac
 
 At the [G2](qvsp.md#g2-protocol-governance) coordinated halt boundary, incompatible blocks fail validation. Only a durable parent that forces the next child to halt triggers validator exit 75 after HeadMeta sync. Startup checks restored state before participating. Single speculative timestamps cannot stop the process.
 
+[G3](qvsp.md#g3-sealed-voting) checks proposals, pending tickets and named archive coordinates in a persistent admission index. Sequential execution rechecks the opening. Emergency prefixes precede reveals. At most 24 reveals and 32 total maintenance transactions fit in one block, subject to the usual byte limits.
+
 Integrating **Commonware** replaces the single-process consensus loop, localhost hub-and-spoke TCP RPC, and single-file snapshot store with modular, deterministically testable Rust primitives.
 
 ```mermaid

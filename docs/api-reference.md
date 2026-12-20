@@ -308,12 +308,17 @@ gov-command = { "CreateMemberCollection": { 150 => 0..7, 151 => uint } }
             / { "CompleteGovCredentialRotation": { 159 => gov-ref, 164 => [1*4 credential] } }
             / { "CompleteDacmeRosterUpdate": { 159 => gov-ref, 165 => {1*64 uint => bstr .size 1952} } }
             / { "EmergencyRestriction": { 166 => gov-restrict } }
+            / { "SubmitSealedGovernanceProposal": { 156 => uint, 157 => gov-action, 158 => 1..9995, 167 => gov-reservation } }
+            / { "CastSealedGovernanceVote": { 159 => gov-ref, 160 => gov-role, 168 => gov-ticket } }
+            / { "RequestGovernancePulse": { 159 => gov-ref, 167 => gov-reservation } }
+            / { "RevealGovernanceVote": { 159 => gov-ref, 169 => gov-opening } }
+            / { "ReportGovernanceMirrorOutage": { 159 => gov-ref, 170 => bstr .size 32 } }
             / "UninstallAppModule"
 gov-config = {
     2 => gov-source, 3 => 0..31, 4 => [*16 qvsp-ref], 5 => uint,
     6 => qvsp-guard, ? 7 => qvsp-guard,
     8 => 1..10000, 9 => 1..10000, 10 => 1..10000,
-    11 => 1..2592000000, 13 => uint, 14 => 1..9995, 15 => false
+    11 => 1..2592000000, 13 => uint, 14 => 1..9995, 15 => bool
 }
 gov-source = "NativeL1MatureStake"
            / { "AppMemberCollection": { 1 => qvsp-ref, 2 => 0..7 } }
@@ -352,6 +357,14 @@ gov-schedule = { 1 => uint, 2 => uint, 3 => account, 4 => account, 5 => [5 accou
 gov-runtime = { 1 => bool, 2 => uint, 3 => bstr .size 32 / null, 4 => gov-boundary / null,
                 5 => gov-boundary / null, 6 => uint, 7 => uint }
 gov-boundary = { 1 => uint, 2 => uint, 3 => uint, 4 => uint, 5 => bool, 6 => bstr .size 32, 7 => bool }
+gov-g3 = { 1 => uint, 2 => [3 account] }
+gov-capacity = { 1 => 0..4096, 2 => 0..33554432, 3 => uint, 4 => 0..171, 5 => uint }
+gov-reservation = { 1 => bstr .size 32, 2 => uint, 3 => 1..4096, 4 => 86400000..172800000 }
+gov-seal = { 1 => gov-reservation, 2 => tstr, 3 => bstr .size 32, 4 => [3 account],
+             5 => uint, 6 => uint, 7 => bool, 8 => uint, 9 => uint, 10 => gov-failure / null }
+gov-failure = "ArchiveTimeout" / "Capacity" / { "MirrorOutage": { 1 => bstr .size 32 } }
+gov-opening = { 1 => account, 2 => gov-role, 3 => gov-choice, 4 => bstr .size 32 }
+gov-ticket = { 1 => bstr .size 32, 2 => bstr .size 32, 3 => uint, 4 => [2 account], 5 => uint }
 gov-binding = { 1 => tstr, 2 => uint, 3 => "Config" / "Proposals" / "Ballots" / "Members" }
 gov-state = { 1 => gov-config, 2 => uint, 3 => [*16 qvsp-ref], 4 => uint,
               5 => uint, 6 => uint, 7 => uint, 8 => uint, 9 => bool }
@@ -359,9 +372,10 @@ gov-tally = { 1 => uint, 2 => uint, 3 => uint, 4 => uint, 9 => uint, 10 => uint 
 gov-proposal = {
     1 => uint, 2 => uint, 3 => uint, 4 => account, 5 => gov-action,
     6 => uint, 7 => uint, 8 => uint, 9 => uint, 10 => uint, 11 => uint,
-    12 => uint, 13 => 1 / 3 / 4 / 5 / 6, 14 => gov-tally, 15 => uint, 16 => bool, 17 => bool, ? 18 => gov-control
+    12 => uint, 13 => 1 / 2 / 3 / 4 / 5 / 6, 14 => gov-tally, 15 => uint, 16 => bool, 17 => bool, ? 18 => gov-control, ? 19 => gov-seal
 }
 gov-ballot = { "Vote": { 1 => account, 2 => gov-role, 3 => gov-choice, 4 => uint } }
+           / { "Sealed": { 1 => account, 2 => gov-role, 4 => uint, 7 => gov-ticket, 8 => gov-opening / null } }
            / { "Proxy": { 5 => account, 6 => { 1 => gov-choice / null, 2 => uint, 3 => uint, 4 => uint } } }
 qvsp-mode = "ImmutableOnce" / "MonotonicSeq" / "RevocableClaim" / { "TimelockStaged": { 1 => uint } }
 qvsp-draft = {
@@ -639,7 +653,7 @@ Standalone account JSON exposes `stakeSheet`, `unbondUnlockUnixMs` and the combi
 | `PruneGovernanceProposal` | 0 | Terminal proposal and up to 16 distinct keys from its own ballot table after the voting deadline. |
 | `UninstallAppModule` | 0 | Owner only. Both pruning and uninstall count as background maintenance. |
 
-`gov-config` keys 2–7 are electorate, active permission bits, allowed exact references, spending limit in µQTN, proposer guard and optional veto guard. Keys 8–11 are quorum, approval and veto thresholds in basis points and voting duration in milliseconds. Keys 13–15 are delay in milliseconds, minimum proposal deposit and the disabled sealed-ballot flag. Native voting is limited to 604,800,000 ms. Other sources require at least 3,600,000 ms. Key 12 is reserved. An installation copies the initial mask, targets, spending limit and minimum delay into immutable `gov-state` keys 2–5. Key 1 holds the current configuration. Keys 6–9 hold next ID, open count, roster freeze deadline and exclusive configuration-change flag.
+`gov-config` keys 2–7 are electorate, active permission bits, allowed exact references, spending limit in µQTN, proposer guard and optional veto guard. Keys 8–11 are quorum, approval and veto thresholds in basis points and voting duration in milliseconds. Keys 13–15 are delay in milliseconds, minimum proposal deposit and the team opt-in flag for G3 sealed ballots. Native voting is limited to 604,800,000 ms. Other sources require at least 3,600,000 ms. Key 12 is reserved. An installation copies the initial mask, targets, spending limit and minimum delay into immutable `gov-state` keys 2–5. Key 1 holds the current configuration. Keys 6–9 hold next ID, open count, roster freeze deadline and exclusive configuration-change flag.
 
 APPC keys 15–17 hold `gov-binding`, member slot and total active weight. APPR key 13 marks a module-managed config, proposal or ballot. Its body is a byte string containing canonical `gov-state`, `gov-proposal` or `gov-ballot`. Schema IDs are the ASCII labels `QTN-GOV-CONFIG-V1`, `QTN-GOV-PROPOSAL-V1`, `QTN-GOV-BALLOT-V1` and `QTN-GOV-MEMBER-V1`, each right-padded with `.` to 32 bytes. A roster row uses a 16-byte member key, empty body, zero expiry and a positive unsigned weight in its selected attribute slot. Earlier slots are unsigned zeroes.
 
@@ -652,7 +666,7 @@ Account key 32 stores outstanding proposal escrow and is omitted at zero. Nonzer
 
 ### G2 protocol governance
 
-Use the same signed transaction, detached witness and proof endpoints as G1. Set the system namespace to `{"SystemAuthority":{2:"gov"}}` in diagnostic notation and use `sys:gov` in URLs. The [G2 guide](qvsp.md#g2-protocol-governance) defines voting terms, eligibility and activation. Sealed ballots are unavailable. Team deposits remain positive. A council hotfix has zero deposit.
+Use the same signed transaction, detached witness and proof endpoints as G1. Set the system namespace to `{"SystemAuthority":{2:"gov"}}` in diagnostic notation and use `sys:gov` in URLs. The [G2 guide](qvsp.md#g2-protocol-governance) defines voting terms, eligibility and activation. Sealed ballots additionally require G3. Team deposits remain positive. A council hotfix has zero deposit.
 
 | Command | Gas | Signed fields and checks |
 | --- | ---: | --- |
@@ -668,9 +682,36 @@ For `GET /chain/app/record/sys:gov/upgrade-plan/616374697665/proof` verify the d
 
 The schedule commits height, first instance, sponsor, reviewer and council. Runtime commits pause state, new-collection storage rate, roster digest, pending and active upgrade boundaries, last upgrade ID and roster revision. A boundary commits ID, version, height, BFT milliseconds, halt mode, spec digest and the exact-deposit flag. Council and auxiliary rows use `GOV_SYSTEM_SCHEMA`.
 
+### G3 sealed voting
+
+[Sealed voting](qvsp.md#g3-sealed-voting) uses the existing `GovernanceV1` action. The optional schedule and capacity ledger occupy QVSP keys 12 and 13, embedded in GLOBAL key 40 and snapshot key 50. The schedule fixes activation height and three sorted mirror accounts. Capacity fields are outstanding slots, reserved bytes, UTC half-day number, saturated block count and a 64-bit service history. The least significant bit represents the most recently completed interval. Inactive chains omit both fields.
+
+| Command | Gas | Signed payload and effect |
+| --- | ---: | --- |
+| `SubmitSealedGovernanceProposal` | 10 | Keys 156–158 as for transparent submission. Key 167 selects the named UTC master, end second, reserved count and reveal duration. Lock a further 50 Gas from the proposer for the first public request. |
+| `CastSealedGovernanceVote` | 1 | Reference 159, role 160 and ticket 168. Require exactly two independent PQ account co-signatures from the fixed mirror roster in projection order. No cleartext vote, raw keys or read dependencies. |
+| `RequestGovernancePulse` | 50 from reserve | The proposer repeats 159 and 167. Enqueue a normal public named derivation only in the wait window, subject to the existing queue, pause, budget and duplicate checks. |
+| `RevealGovernanceVote` | 0 | Reference 159 and opening 169. Any account can relay. The primary signature still covers the transaction. No auxiliary projection. At most 24 reveals per block within the shared 32 maintenance slots. |
+| `ReportGovernanceMirrorOutage` | 0 | Reference 159 and nonzero evidence digest 170. Require a current council sender, two other council approvals and every mirror's signature. Emergency scheduling applies. |
+
+The reservation fixes the mode. The proposal's optional key 19 contains reservation, chain, MPK digest, frozen mirrors, delay, retention deadline, spent flag, number committed, observed opening time or zero, and optional failure. Status 2 denotes reveal. A sealed ballot keeps the original key, recorded voting weight, immutable mirror ticket and a nullable opening. Its sequence is 1 before opening and 2 afterwards. A sealed validator's proxy slot uses `Abstain` as an internal presence marker only. The tally stays unchanged until the actual opening.
+
+Compute the ticket commitment as SHA3-256 of the canonical CBOR array below. The owner is the typed namespace. The complete ballot key is a byte string of length 42. The opening contains voter, role, choice and 32 random salt bytes. Use an independent salt for every vote.
+
+```cddl
+commit-input = [ "QTN-GOV-BALLOT-V1", tstr, qvsp-owner, uint, uint,
+                 gov-ref, bstr .size 32, uint, bstr .size 42, gov-opening ]
+```
+
+The two integers after owner are the config instance and policy sequence. The next fields are proposal reference, master ID, cutoff second, full vote key and opening. Encrypt `u16be(len) || canonical_cbor(opening) || zero padding` as exactly 256 bytes under K, `TimeLockUnixSec` and `public`. Reject a different size or nonzero padding. The ticket contains the commitment, SHA3-256 of the canonical full envelope, exact wire length, two sorted mirror IDs and retention deadline. Each location is deterministically the account's store and the lowercase envelope digest plus `.cbor`. Both mirrors sign the same transaction digest under the existing QVSP account signature context. The detached witness is kind 4, field 1.
+
+Use the existing proof endpoints. The config, proposal and ballot require the matching APPC and both APPR slots. For public extraction use `GET /chain/state/proof/{hex(timelock_utc_key_scoped_state_key(K,end_secs))}` with `Accept: application/cbor`. Check the Simplex anchor, key, height, timestamp, state root and MPK digest against the proposal. Prove absence before requesting a pulse. Prove inclusion before opening. Never substitute an unscoped archive. A missing or corrupt local file has no automatic consensus effect.
+
+`G3_REVEAL_CAPACITY` rejects overbooking at submission. `G3_REVEAL_LIMIT` rejects an excess or oversized reveal. Expiry, insufficient service or certified outage require explicit on-chain settlement. Other execution and pruning fees follow G1/G2.
+
 ### QVSP
 
-[QVSP](qvsp.md) writes use the existing signed `POST /chain/tx` and require an activated genesis schedule. In standalone responses, `gas.liquidGasSupply + gas.lockedStorageGasSupply + gas.lockedGovernanceGasSupply = gas.totalGasSupply`. Account `totalGas` excludes `lockedStorageGas` and `lockedGovernanceGas`. The optional `GLOBAL` field 40 and ledger snapshot field 50 encode `{1: activation_height, 2: next_collection_instance_id, 3: locked_storage_gas_supply, ? 4: q1_activation_height, ? 5: {1: q2_activation_height, 2: allow_k0}, ? 6: {1: q3_activation_height, 2: sponsor, 3: five_sorted_revokers, 4: registry_digest}, ? 7: q4-schedule, ? 8: g1_activation_height, ? 9: locked_governance_gas_supply, ? 10: gov-schedule, ? 11: gov-runtime}`. Snapshot field 51 holds tagged canonical rows as byte strings.
+[QVSP](qvsp.md) writes use the existing signed `POST /chain/tx` and require an activated genesis schedule. In standalone responses, `gas.liquidGasSupply + gas.lockedStorageGasSupply + gas.lockedGovernanceGasSupply = gas.totalGasSupply`. Account `totalGas` excludes `lockedStorageGas` and `lockedGovernanceGas`. The optional `GLOBAL` field 40 and ledger snapshot field 50 encode `{1: activation_height, 2: next_collection_instance_id, 3: locked_storage_gas_supply, ? 4: q1_activation_height, ? 5: {1: q2_activation_height, 2: allow_k0}, ? 6: {1: q3_activation_height, 2: sponsor, 3: five_sorted_revokers, 4: registry_digest}, ? 7: q4-schedule, ? 8: g1_activation_height, ? 9: locked_governance_gas_supply, ? 10: gov-schedule, ? 11: gov-runtime, ? 12: gov-g3, ? 13: gov-capacity}`. Snapshot field 51 holds tagged canonical rows as byte strings.
 
 The reference fields are owner, slug, instance and policy sequence. Use zero for both numbers when creating a collection. Creation fixes mutation mode, payer mode and initial vault Gas. A positive management amount with `withdraw = true` debits the available vault. Veto and activation specify a key and candidate ID `(height << 16) | accepted_ordinal`, with a zero-based ordinal. Formal dependencies retain their declared order. Omit empty arrays inside the projection. Sort co-signers by account bytes and raw signers by SHA-256 public key digest, each strictly increasing.
 

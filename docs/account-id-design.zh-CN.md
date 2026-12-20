@@ -240,6 +240,7 @@ flowchart LR
 - [G0](qvsp.zh-CN.md#g0-分源质押) 增加可选账户键 31，分别记录 L1 和 L2 本金、转出与转入委托、日期、解绑槽和两池分红游标。旧余额字段是可核对的投影。16 字节账户 ID 及其派生规则不变。
 - [G1](qvsp.zh-CN.md#g1-团队透明投票) 使用账户键 32 记录 `locked_governance_gas`，零值省略。非零时在账户摘要中追加 `QTN-GOV-LOCK-V1|` 和 8 字节大端金额。提案押金与键 27 的存储锁定额分账。退还时计入提案人可消费、不可转出的 `received_gas`。
 - 团队安装时可用权限位 16 和至少 72 小时延迟开启 [G2 凭证交割](qvsp.zh-CN.md#g2-协议治理)。票据绑定账户密钥纪元。每把新钥均需证明持有，交割保留 PQ 锁，替换整套凭证并立即使同块预验证缓存失效。
+- [G3](qvsp.zh-CN.md#g3-密封投票) 提案人的治理锁定额还包含一笔具名公共提取的 50 Gas。成功入队只收取一次，未动用的部分在预约结束时退入原提案人的接收 Gas。
 - **质押奖励**在旧规则下按户记入 `REWARD`。G0 后该行保留旧账未领额，新增收益由质押表游标与 `GLOBAL` 指数共同确定。`GET /chain/account/{id}` 的 `pendingStakingRewards` 返回合并后的可领整单位（`validatorUqtn`、`signerUqtn`）。使用 `ClaimStakingRewards` 提取。
 - `derivation_nonce` 仅在开户时一次性校验，不常驻热状态 `AccountState`。
 

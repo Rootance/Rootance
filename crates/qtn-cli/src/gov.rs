@@ -1,6 +1,7 @@
-//! G1/G2 sign the exact generation and, for votes and closure, the reviewed
+//! G1–G3 sign the exact generation and, for votes and closure, the reviewed
 //! action digest. All supplied state proofs must describe the same anchor.
 use super::*;
+mod sealed;
 use qtn_core::qvsp::*;
 use GovernanceCommand as Cmd;
 
@@ -151,19 +152,31 @@ fn system_proposal(args: &[String], sub: &str, proposal_id: u64) -> Result<Cmd, 
 }
 
 pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
+    let seal = has_flag(args, "--sealed");
     if args.iter().any(|x| {
-        matches!(
-            x.split('=').next(),
-            Some("--sealed" | "--allow-unpinned" | "--auto-decrypt-from-beacon")
-        )
+        x.split('=').next() == Some("--allow-unpinned")
+            || x.starts_with("--sealed=")
+            || x.starts_with("--auto-decrypt-from-beacon=")
     }) {
-        return Err("Governance requires transparent ballots and pinned proofs".into());
+        return Err("Governance requires explicit voting mode and pinned proofs".into());
     }
     let sub = match args.get(1).ok_or("missing gov command")?.as_str() {
         "complete-cred-rotation" => "complete-rotation",
         "complete-dacme-roster" => "complete-roster",
         s => s,
     };
+    if seal
+        && !matches!(
+            sub,
+            "vote" | "propose" | "propose-upgrade" | "propose-committee" | "sample-config"
+        )
+        || has_flag(args, "--auto-decrypt-from-beacon") && sub != "reveal"
+    {
+        return Err("incompatible G3 option".into());
+    }
+    if matches!(sub, "audit-mirror" | "submit-sealed") {
+        return sealed::finish(args, url, sub);
+    }
     if sub == "verify-binary" {
         let mut pins = load_cli_simplex_trust_bundle(args)?;
         if get_opt_checked(args, "--landmark")?.is_some() {
@@ -222,7 +235,12 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
         }
     };
     if sub == "sample-config" {
-        let data = cbor2::to_canonical_vec(&sample(ns.account()?)).map_err(|e| e.to_string())?;
+        let mut config = sample(ns.account()?);
+        if seal {
+            config.allow_sealed_ballots = true;
+            config.voting_period_ms = 2 * 86_400_000;
+        }
+        let data = cbor2::to_canonical_vec(&config).map_err(|e| e.to_string())?;
         return save(args, &data);
     }
     let chain = required(args, "--chain-id")?;
@@ -265,7 +283,8 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
         },
         "inspect" | "propose" | "vote" | "execute" | "veto" | "uninstall" | "prune" | "member"
         | "vault" | "review" | "complete-roster" | "complete-rotation" | "restrict"
-        | "propose-upgrade" | "propose-committee" => {
+        | "propose-upgrade" | "propose-committee" | "reveal" | "request-pulse"
+        | "report-outage" => {
             let pins = load_cli_simplex_trust_bundle(args)?;
             let verify =
                 |flag: &str, slug: String, key: Vec<u8>| -> Result<VerifiedAppView, String> {
@@ -454,7 +473,7 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
                             "{}",
                             json!({"height":view.height,"root":hex::encode(view.state_root),"configInstance":p.config_instance,
                             "configVersion":p.config_version,"proposal":id,"actionDigest":hex::encode(*proposal.action_digest),
-                            "action":p.action,"control":p.control,"status":p.status,"denominator":p.tally.quorum_denominator,"yes":p.tally.yes,
+                            "action":p.action,"control":p.control,"sealed":p.sealed,"archiveStateKey":p.sealed.as_ref().map(|s|hex::encode(s.request.archive_key())),"status":p.status,"denominator":p.tally.quorum_denominator,"yes":p.tally.yes,
                             "no":p.tally.no,"abstain":p.tally.abstain,"noWithVeto":p.tally.veto,"deadlineMs":p.deadline_ms,
                             "executableAfterMs":p.executable_after_unix_ms,"expiresMs":p.expires_ms,"depositGas":p.deposit_gas,"burned":p.burned})
                         );
@@ -506,6 +525,16 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
                                 credentials,
                             }
                         }
+                        "vote" if seal => sealed::vote(args, &ns, &p, &view)?,
+                        "vote" if p.sealed.is_some() => {
+                            return Err("this proposal requires --sealed".into())
+                        }
+                        "request-pulse" => sealed::request(args, &p, &view)?,
+                        "reveal" => sealed::reveal(args, &ns, &name, &p, &view)?,
+                        "report-outage" => Cmd::ReportGovernanceMirrorOutage {
+                            proposal,
+                            evidence: digest(&required(args, "--evidence")?)?.into(),
+                        },
                         "vote" => Cmd::CastGovernanceVote {
                             proposal,
                             role: vote_role(args)?,
@@ -532,6 +561,11 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
             }
         }
         _ => return Err("unsupported governance command".into()),
+    };
+    let command = if seal {
+        sealed::proposal(args, command)?
+    } else {
+        command
     };
     submit(
         args,
@@ -645,6 +679,9 @@ fn sign_detached(args: &[String], sub: &str) -> Result<(), String> {
         {
             return Err("not a requested co-signer".into());
         }
+        if matches!(command.as_ref(), Cmd::CastSealedGovernanceVote { .. }) {
+            sealed::before_approval(args, &tx)?;
+        }
         key.sign_ml_dsa_bytes(&d, ACCOUNT_SIGNATURE_CONTEXT)?
     } else {
         let Cmd::CompleteGovCredentialRotation { credentials, .. } = command.as_ref() else {
@@ -709,10 +746,12 @@ fn qvsp_g1_cli_pins_roles_and_rejects_unavailable_modes() {
     );
     assert!(vote_role(&args[..2]).is_err());
     assert!(choice("abstain").is_ok() && choice("sealed").is_err());
-    for flag in ["--sealed", "--allow-unpinned", "--sealed=true"] {
-        assert!(run(&["gov".into(), "vote".into(), flag.into()], "")
-            .unwrap_err()
-            .contains("transparent"))
+    for flag in [
+        "--auto-decrypt-from-beacon",
+        "--allow-unpinned",
+        "--sealed=true",
+    ] {
+        assert!(run(&["gov".into(), "vote".into(), flag.into()], "").is_err())
     }
     let b = cbor2::to_canonical_vec(&sample(a)).unwrap();
     assert_eq!(

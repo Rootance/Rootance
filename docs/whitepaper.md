@@ -359,6 +359,8 @@ The optional [G1 profile](qvsp.md#g1-transparent-team-governance) lets a team se
 
 The optional [G2 protocol vote](qvsp.md#g2-protocol-governance) uses mature L1 stake. Upgrades also require approval by at least 66.7% of all eligible L2 seats at proposal creation. The activation height and minimum BFT time must both be reached. These test settings confer no external compliance status.
 
+Optional [G3 sealed voting](qvsp.md#g3-sealed-voting) delays disclosure until a named UTC pulse. Public commitments and mirror receipts leave turnout observable. Only valid openings count, and an unrevealed delegation never returns to a validator’s tally.
+
 An isolated network can enable [organization claims](qvsp.md#organization-claims-and-issuance). The co-signed claim covers organization data. Issuance still checks current accreditation and domain control. Public MTCs do not depend on application state.
 
 $$

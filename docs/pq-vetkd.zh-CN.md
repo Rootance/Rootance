@@ -80,6 +80,8 @@ qtn-cli vetkd recover-key --mpk mpk.cbor --tsk tsk.cbor --delivery delivery.json
 
 启用 [G2](qvsp.zh-CN.md#g2-协议治理) 后，同团队正式提案行可作为具名活跃主钥的读取依赖。只有已执行的限定授权可授予指定受益人和以斜线分隔的前缀。释放前再次检查取消状态和紧急暂停。普通表态、选票和成员表不能授予访问权。
 
+[G3](qvsp.zh-CN.md#g3-密封投票) 使用活跃的具名 UTC 主钥、固定长度明文和既有公共身份。验证方绑定精确主钥及截止秒，解密后核对选票承诺。同秒另一把主钥的公共归档不能替代。
+
 ---
 
 [组织测试配置](qvsp.zh-CN.md#创世名录和固定模板)为审计记录保留 `chain:<chain_id>|app:sys:ra:audit-access:2:1`。仅允许具名身份主钥。子身份首段必须与获批的 RA slug 完全相同。
