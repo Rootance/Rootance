@@ -1,0 +1,1083 @@
+use super::*;
+
+#[test]
+fn validator_rpc_falls_back_to_verified_stark_across_epochs_without_cut() {
+    use crate::consensus_node::FinalizedBlockInfo;
+    use commonware_consensus::simplex::types::Context;
+    use commonware_utils::channel::fallible::OneshotExt as _;
+    use futures::StreamExt;
+    use qtn_core::block::L1LandmarkAuthProof;
+    use qtn_core::light_client::{
+        test_stark_landmark, SimplexProofAuthCbor, SimplexVerifierTrust,
+    };
+
+    let sk = MlDsa65PrivateKey::from_seed_bytes([0x67; 32]);
+    let pk = sk.public_key();
+    let participants = [pk.clone()].into_iter().try_collect().unwrap();
+    let scheme =
+        MlDsa65SimplexScheme::signer(default_simplex_namespace(), participants, sk).unwrap();
+    let account = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, pk.as_array(), 0);
+    let template = QtnGenesisTemplate::deterministic(
+        "epoch-rpc",
+        0x3134,
+        1_750_000_000_000,
+        BTreeMap::from([(pk.clone(), account)]),
+    );
+    let context = Context {
+        round: Round::new(Epoch::new(1), View::new(1)),
+        parent: (View::new(0), template.genesis_digest()),
+        leader: pk,
+    };
+    let mut st = QtnConsensusState::new(template, scheme.clone());
+    let pending = st
+        .prepare_proposal_with_timestamp(&context, Some(1_750_000_002_000), false)
+        .unwrap();
+    let (digest, block, _) = st.finish_proposal(&context, pending, None).unwrap();
+    let cert = sign_single_cert(&scheme, &block, digest);
+    let target = block.effective_simplex_header();
+    let (stark, pin) = test_stark_landmark(&target);
+    let mut old_qc = stark.clone();
+    old_qc.auth = L1LandmarkAuthProof::QuorumCert {
+        certified_epoch: 1,
+        certified_view: 1,
+        certified_parent_view: 0,
+        certified_digest: target.simplex_digest().into(),
+        ancestry_proof: None,
+        signatures: crate::consensus_node::extract_cert_signatures(&cert).unwrap(),
+    };
+    let info = FinalizedBlockInfo {
+        digest,
+        certified_digest: digest,
+        simplex_block: block,
+        tx_count: 0,
+        certificate_signers: 1,
+        encoded_certificate: cert.encode().to_vec(),
+    };
+    st.set_validator_epoch(2);
+    let state = Arc::new(Mutex::new(st));
+    let (tx, mut rx) = futures::channel::mpsc::unbounded();
+    let worker = std::thread::spawn(move || {
+        for lm in [stark.clone(), stark, old_qc] {
+            let mut next = || futures::executor::block_on(rx.next()).unwrap();
+            let ArchiveRequest::Info(1, reply) = next() else {
+                panic!("expected target lookup")
+            };
+            reply.send_lossy(Some(info.clone()));
+            let ArchiveRequest::ResolveLandmarkAuth {
+                target_height: 1,
+                reply,
+                ..
+            } = next()
+            else {
+                panic!("expected landmark lookup")
+            };
+            reply.send_lossy(Some((lm, vec![], None)));
+            let ArchiveRequest::LatestSelfCertifiedCut {
+                min_after_height: 1,
+                epoch: 2,
+                reply,
+            } = next()
+            else {
+                panic!("expected active epoch cut")
+            };
+            reply.send_lossy(None);
+        }
+    });
+    let build = || build_simplex_header_and_auth(&state, Some(&tx), 1, None, false, false);
+    let (header, auth) = build().unwrap();
+    assert_eq!(header, target);
+    assert!(matches!(auth, SimplexProofAuthCbor::Stark { .. }));
+    let trust = SimplexVerifierTrust {
+        pinned_wots_validator_root: Some(&pin),
+        ..Default::default()
+    };
+    assert_eq!(auth.verify_header(&header, &trust).unwrap(), (1, pin, true));
+    let (header, auth) = build().unwrap();
+    let mut legacy_json = json!({});
+    assert!(
+        !attach_portable_simplex_proof_fields(&mut legacy_json, header, auth),
+        "legacy JSON beacon/TSA endpoints must fail closed rather than emit simplex-stark"
+    );
+    assert!(legacy_json.get("proofFormat").is_none());
+    assert!(
+        build().is_none(),
+        "old QC must not be paired with the new roster"
+    );
+    worker.join().unwrap();
+}
+
+#[test]
+fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
+    let sk = MlDsa65PrivateKey::from_seed_bytes([0x55; 32]);
+    let pk = sk.public_key();
+    let participants: Set<MlDsa65PublicKey> = [pk.clone()].into_iter().try_collect().unwrap();
+    let val_acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, pk.as_array(), 0);
+
+    let mut template = QtnGenesisTemplate::deterministic(
+        "qtn-rpc-proof-test",
+        0x9191,
+        1_750_000_000_000,
+        BTreeMap::from([(pk.clone(), val_acct)]),
+    );
+    template.genesis_snapshot.schedule_qvsp(1).unwrap();
+    template.genesis_snapshot.schedule_qvsp_q1(1).unwrap();
+    let mut genesis_chain = template
+        .instantiate_chain(&template.genesis_snapshot)
+        .unwrap();
+    genesis_chain
+        .apply_system_op(SystemOp::RegisterAccount {
+            account: val_acct,
+            add_bond_uqtn: 1_000 * MICRO_QTN,
+            add_liquid_uqtn: 100 * MICRO_QTN,
+            credential: PasskeyCredential {
+                webauthn_rp_id_sha256: None,
+                cred_id: "val-0".into(),
+                alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                public_key_bytes: pk.as_array().to_vec().into(),
+            },
+            derivation_nonce: 0,
+            pq_lock: true,
+        })
+        .unwrap();
+    genesis_chain
+        .apply_system_op(SystemOp::FaucetCredit {
+            account: val_acct,
+            opening: None,
+            add_bond_uqtn: 0,
+            add_liquid_uqtn: 0,
+            add_gas: 5_000,
+        })
+        .unwrap();
+    let mut vetkd_rng = <rand_chacha::ChaCha20Rng as rand::SeedableRng>::seed_from_u64(0x61);
+    let mut l2_seeds = BTreeMap::new();
+    let mut l2_members = BTreeMap::new();
+    let mut l2_coms = BTreeMap::new();
+    let pairs = [(1u32, 2u32), (1, 3), (1, 4), (2, 3), (2, 4), (3, 4)];
+    for nid in [1u32, 2, 3, 4] {
+        let seed = [0x90 + nid as u8; 32];
+        let l2_sk = MlDsa65PrivateKey::from_seed_bytes(seed);
+        let l2_pk = *l2_sk.raw_pk_bytes();
+        let acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &l2_pk, 0);
+        genesis_chain
+            .apply_system_op(SystemOp::RegisterAccount {
+                account: acct,
+                add_bond_uqtn: 5_000 * MICRO_QTN,
+                add_liquid_uqtn: 0,
+                credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
+                    cred_id: format!("rpc-l2-{nid}"),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: l2_pk.to_vec().into(),
+                },
+                derivation_nonce: 0,
+                pq_lock: true,
+            })
+            .unwrap();
+        genesis_chain.accounts.get_mut(&acct).unwrap().is_l2_signer = true;
+        let ek = qtn_zk::kem_delivery::ml_kem_768_keygen_from_seed([nid as u8; 32], [nid as u8; 32]).0;
+        genesis_chain.l2_signers.insert(
+            acct,
+            qtn_core::committee::L2SignerRegistration {
+                account: acct,
+                auth_pk: ByteArray::new(l2_pk),
+                kem_ek: ByteBuf::from(ek.to_vec()),
+                endpoint_hint: format!("127.0.0.1:{}", 39_000 + nid),
+                registered_height: 0,
+                active: true,
+                key_lock_until_height: 0,
+            },
+        );
+        l2_members.insert(nid, acct);
+        l2_coms.insert(nid, ByteArray::new([nid as u8; 32]));
+        l2_seeds.insert(nid, l2_sk);
+    }
+    let mpk_cbor = cbor2::to_canonical_vec(&genesis_chain.vetkd_mpk).unwrap();
+    genesis_chain
+        .bootstrap_committee_epoch(qtn_core::committee::CommitteeEpochState {
+            key_slot: qtn_core::committee::ThresholdKeySlot::VetKd,
+            epoch: 1,
+            threshold: 2,
+            public_key_bytes: ByteBuf::from(mpk_cbor),
+            members: l2_members,
+            share_commitments: l2_coms,
+            pending_reshare: None,
+            transport_keys: BTreeMap::new(),
+            pair_versions: pairs.into_iter().map(|pair| (pair, 1)).collect(),
+            pairwise_seed_commitments: pairs
+                .into_iter()
+                .map(|pair| (pair, ByteArray::new([0x01; 32])))
+                .collect(),
+            active_signing_disputes: BTreeMap::new(),
+        })
+        .unwrap();
+    genesis_chain.pending_system_ops.clear();
+    // Keep legacy `K_0` `vetkd_policy == None` to verify `[P0-2]` Simplex multi-master RPCs!
+    genesis_chain.threshold_accounting.vetkd_policy = None;
+    let legacy_k0_id = *genesis_chain.threshold_accounting.master.master_key_id;
+    let books_k1 = qtn_core::shamir::setup_pairwise_prf_network(4, &mut vetkd_rng);
+    let (k1_mpk, k1_shares) = qtn_core::pq_vetkd::run_pq_vetkd_dkg_with_rho(
+        1,
+        2,
+        &[1, 2, 3, 4],
+        2,
+        &books_k1,
+        *genesis_chain.vetkd_mpk.rho_a,
+        &mut vetkd_rng,
+    )
+    .unwrap();
+    let k1_id = k1_mpk.master_key_id().unwrap();
+    let k1_purpose = qtn_core::pq_vetkd::lifecycle::Purpose::UtcLong {
+        first_year: 2025,
+        span_years: 2,
+        tiered: true,
+    };
+    let k1_rec = qtn_core::state_delta::VetKdMasterRecord {
+        master_key_id: ByteArray::new(k1_id),
+        generation: 1,
+        purpose: k1_purpose,
+        status: qtn_core::pq_vetkd::lifecycle::MasterLifecycleStatus::Active,
+        plan_id: ByteArray::new([0x51; 32]),
+        activated_height: 1,
+        activated_epoch: 1,
+        mpk: k1_mpk,
+        anchor_commitments: k1_shares
+            .iter()
+            .map(|(&id, sh)| {
+                (
+                    id,
+                    ByteArray::new(sh.public_anchor.anchor_commitment(1, id).unwrap()),
+                )
+            })
+            .collect(),
+        budget: qtn_core::pq_vetkd::lifecycle::MasterBudget::prepare(
+            ByteArray::new(k1_id),
+            k1_purpose,
+        )
+        .unwrap(),
+        epoch_slots_used: BTreeMap::new(),
+        epoch_pool_capacity: [(1, 2)].into(),
+        pair_commitments: pairs
+            .into_iter()
+            .map(|(i, j)| {
+                let root = qtn_core::pq_vetkd::protocol::epoch_pair_commitment(
+                    &genesis_chain.chain_id,
+                    &k1_id,
+                    1,
+                    (i, j),
+                    1,
+                    books_k1[&i].peer_seed(j).unwrap(),
+                )
+                .unwrap();
+                ((i, j), ByteArray::new(root))
+            })
+            .collect(),
+        prior_anchor_generations: BTreeMap::new(),
+        retired_effective_height: None,
+        authority: None,
+    };
+    let k1_ready_digest =
+        qtn_core::chain_kernel::QuantumTrustChain::vetkd_master_readiness_digest(
+            &genesis_chain.chain_id,
+            &k1_rec,
+        )
+        .unwrap();
+    let k1_ready_sigs: BTreeMap<u32, ByteBuf> = l2_seeds
+        .iter()
+        .map(|(&nid, s)| {
+            let (_, fips_l2_sk) =
+                <fips204::ml_dsa_65::KG as fips204::traits::KeyGen>::keygen_from_seed(
+                    s.seed_bytes(),
+                );
+            (
+                nid,
+                ByteBuf::from(
+                    fips204::traits::Signer::try_sign(
+                        &fips_l2_sk,
+                        &k1_ready_digest,
+                        b"QTN-VETKD-MASTER-READY-SIG-V1",
+                    )
+                    .unwrap()
+                    .to_vec(),
+                ),
+            )
+        })
+        .collect();
+    let reg_k1_op = SystemOp::RegisterVetKdMaster {
+        master_record: k1_rec,
+        readiness_signatures: k1_ready_sigs,
+    };
+    let chain_id_for_rpc = genesis_chain.chain_id.clone();
+    template.set_genesis_state_from_chain(&mut genesis_chain);
+    let genesis_digest = template.genesis_digest();
+    let ica_ski = genesis_chain.ica_ski;
+
+    let scheme =
+        MlDsa65SimplexScheme::signer(default_simplex_namespace(), participants, sk).unwrap();
+    let verifier_scheme = scheme.clone();
+    let state = Arc::new(Mutex::new(QtnConsensusState::new(
+        template.clone(),
+        scheme.clone(),
+    )));
+    let (archive_tx, archive_rx) = futures::channel::mpsc::unbounded();
+
+    let rpc = spawn_validator_rpc_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&state),
+        pk.clone(),
+        Some(archive_tx.clone()),
+    )
+    .unwrap();
+    let rpc_addr = rpc.local_addr.to_string();
+
+    // Also attach a stateless gateway edge in front of the validator to test proof proxy routes!
+    let gw = spawn_gateway_edge_server(GatewayEdgeConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        public_base_url: "https://edge.rpc-test.qtn".into(),
+        upstream_validators: vec![rpc_addr.clone()],
+        acme_upstream: None,
+        upstream_timeout: Duration::from_secs(2),
+    })
+    .unwrap();
+    let gw_addr = gw.local_addr.to_string();
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "qtn_validator_rpc_proof_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let rt_cfg = cw_tokio::Config::default().with_storage_directory(tmp_dir.clone());
+    cw_tokio::Runner::new(rt_cfg).start(|context| async move {
+        let store =
+            QtnStorageEngine::open_simulation(context.child("store"), "rpc-proof-val")
+                .await
+                .unwrap();
+        let _committer = spawn_qmdb_committer(
+            context.child("committer"),
+            store,
+            Arc::clone(&state),
+            archive_rx,
+        );
+
+        // Commit Block #1 (with CT cert record) and Block #2 (empty) using real speculative
+        // QtnStorageEngine commitments AND real ML-DSA-65 finality certificates!
+        let mut chain = template
+            .instantiate_chain(&template.genesis_snapshot)
+            .unwrap();
+        let track_a = MtcCaTrack::TrackAPublicWebPki;
+        let mtc_entry = MtcLogEntry::new_tbs_cert(
+            (TbsCertLogEntryParams {
+                issuer_ca_id: track_a.ca_id(QTN_DEFAULT_PEN),
+                track: track_a,
+                not_before_unix: 1_750_000_000,
+                not_after_unix: 1_750_600_000,
+                common_name: "rpc-proof.qtn.network".into(),
+                dns_sans: vec!["rpc-proof.qtn.network".into()],
+                ip_sans: vec![],
+                uri_sans: vec![],
+                email_sans: vec![],
+                spki_alg_tlv: DER_ALG_ID_ML_DSA_65.to_vec(),
+                spki_sha256: [0x77; 32],
+                subject_key_id: None,
+                authority_key_id: None,
+                aia_ca_issuers_url: None,
+            })
+            .encode_entry()
+            .unwrap(),
+        );
+        let mtc_entry_bytes = mtc_entry.encode().unwrap();
+        let serial = encode_mtc_serial(1, 0).unwrap().to_be_bytes().to_vec();
+        let smt_key = qtn_core::mtc_plants::leaf_or_mtc_cert_smt_key(
+            &ica_ski,
+            QTN_DEFAULT_PEN,
+            &serial,
+        );
+        let ct_rec = CtCertRecord {
+            serial_bytes: serial.clone().into(),
+            subject_dn: "CN=rpc-proof.qtn.network".into(),
+            spki_sha256: ByteArray::new([0x77; 32]),
+            logged_at_height: 1,
+            updated_at_height: 1,
+            expires_at_height: 1 + (1_750_600_000 - 1_750_000_000 + 1) / 2,
+            status: CertLifecycleStatus::Active,
+            expires_at_unix_secs: 0,
+        };
+        let sys_ops = vec![
+            SystemOp::AppendMtcLogEntry {
+                track: track_a,
+                expected_log_number: 1,
+                expected_index: 0,
+                entry_tls: ByteBuf::from(mtc_entry_bytes.clone()),
+                record_key: ByteArray::new(smt_key),
+                height: 1,
+                record: ct_rec.clone(),
+                owner: val_acct,
+            },
+            reg_k1_op,
+        ];
+        let prep1 = chain
+            .prepare_simplex_block(
+                val_acct,
+                1,
+                1_750_000_002_000,
+                1,
+                [0x12; 32],
+                sys_ops.clone(),
+                vec![],
+            )
+            .unwrap();
+        let (tx_p1, rx_p1) = commonware_utils::channel::oneshot::channel();
+        archive_tx
+            .unbounded_send(ArchiveRequest::SpeculativePrepare {
+                parent_digest: genesis_digest.as_ref().try_into().unwrap(),
+                height: 1,
+                delta: Box::new(prep1.state_delta().clone()),
+                reply: tx_p1,
+            })
+            .unwrap();
+        let (tok1, c1) = rx_p1.await.unwrap().unwrap();
+        let (blk1, delta1) = chain
+            .finalize_prepared_simplex_block(prep1, Some(c1))
+            .unwrap();
+        let (canonical_sys_ops, canonical_txs, witnesses) = blk1.split_canonical_body();
+        let mut header = blk1.to_standalone_simplex_header(
+            chain.latest_strong_beacon,
+            chain.latest_strong_beacon_round,
+            None,
+        );
+        header.epoch = 0;
+        header.parent_digest = ByteArray::new(genesis_digest.as_ref().try_into().unwrap());
+        let sblock1 = QtnSimplexBlock {
+            epoch: 0,
+            view: 1,
+            parent_view: 0,
+            parent_digest: ByteArray::new(genesis_digest.as_ref().try_into().unwrap()),
+            proposer_pk: ByteArray::new(*pk.as_array()),
+            proposer_account: val_acct,
+            height: 1,
+            timestamp_unix_ms: 1_750_000_002_000,
+            block_entropy: ByteArray::new(blk1.block_entropy),
+            system_ops: vec![],
+            txs: vec![],
+            expected_block_state_root: ByteArray::new(blk1.block_state_root),
+            expected_header_hash: ByteArray::new(blk1.header_hash()),
+            randao_reveal: blk1.pos_seal.randao_reveal,
+            next_randao_commit: blk1.pos_seal.next_randao_commit,
+            latest_strong_beacon: ByteArray::new(chain.latest_strong_beacon),
+            latest_strong_beacon_round: chain.latest_strong_beacon_round,
+            settled_strong_beacon: None,
+            chain_id: chain.chain_id.clone(),
+            header: Some(header),
+            canonical_sys_ops,
+            canonical_txs,
+            detached_witnesses: Some(witnesses),
+        };
+        let sdigest1 = sblock1.digest();
+        archive_tx
+            .unbounded_send(ArchiveRequest::SpeculativeRegister {
+                prep_token: tok1,
+                simplex_digest: sdigest1.as_ref().try_into().unwrap(),
+                header_hash: blk1.header_hash(),
+            })
+            .unwrap();
+        let cert1 = sign_single_cert(&scheme, &sblock1, sdigest1);
+        let entry1 = FinalizedSimplexEntry {
+            epoch: 0,
+            view: 1,
+            height: 1,
+            digest: sdigest1,
+            certified_digest: sdigest1,
+            simplex_block: sblock1,
+            ledger_block: blk1.clone(),
+            encoded_certificate: cert1.encode().to_vec(),
+            certificate: cert1,
+        };
+        archive_tx
+            .unbounded_send(ArchiveRequest::Commit(Box::new(entry1), Box::new(delta1)))
+            .unwrap();
+
+        // Block #2 commits Block #1's header_hash into Block #2's `block_mmb_root`!
+        let app_txs = {
+            use fips204::traits::KeyGen;
+            use qtn_core::qvsp::*;
+            let (_, key) = fips204::ml_dsa_65::KG::keygen_from_seed(&[0x55; 32]);
+            let sign = |nonce, action| {
+                let id = u64::from(nonce != 1);
+                let request = QvspRequest {
+                    target: CollectionRef {
+                        ns_owner: NamespaceOwner::Account { owner_account: val_acct },
+                        collection_slug: "rpc".into(),
+                        expected_instance_id: id,
+                        expected_policy_seq: id,
+                    },
+                    projection: Default::default(), action,
+                    read_collections: vec![], max_debit_gas: 200,
+                };
+                qtn_core::chain_kernel::sign_passkey_tx_for_chain(
+                    &chain.chain_id, val_acct, "val-0", nonce,
+                    qtn_core::chain_kernel::SystemPrimitivePayload::Qvsp { request: Box::new(request) },
+                    Some(&key), None,
+                )
+            };
+            vec![
+                sign(1, QvspAction::CreateAppCollection {
+                    org_template: None,
+                    mutation_mode: MutationMode::RevocableClaim,
+                    bond_mode: BondAccountingMode::CollectionVault, vault_bond_gas: 100,
+                }),
+                sign(2, QvspAction::PutAppRecord { value: RecordInput {
+                    record_key: vec![42].into(), expected_seq_no: 0, schema_id: [9; 32].into(),
+                    expires_at_unix_ms: 0, attrs: vec![], body: vec![7; 200].into(),
+                }}),
+            ]
+        };
+        let prep2 = chain
+            .prepare_simplex_block(
+                val_acct,
+                2,
+                1_750_000_004_000,
+                2,
+                [0x34; 32],
+                vec![],
+                app_txs,
+            )
+            .unwrap();
+        let (tx_p2, rx_p2) = commonware_utils::channel::oneshot::channel();
+        archive_tx
+            .unbounded_send(ArchiveRequest::SpeculativePrepare {
+                parent_digest: sdigest1.as_ref().try_into().unwrap(),
+                height: 2,
+                delta: Box::new(prep2.state_delta().clone()),
+                reply: tx_p2,
+            })
+            .unwrap();
+        let (tok2, c2) = rx_p2.await.unwrap().unwrap();
+        let (blk2, delta2) = chain
+            .finalize_prepared_simplex_block(prep2, Some(c2))
+            .unwrap();
+        let (canonical_sys_ops, canonical_txs, witnesses) = blk2.split_canonical_body();
+        let mut header = blk2.to_standalone_simplex_header(
+            chain.latest_strong_beacon,
+            chain.latest_strong_beacon_round,
+            None,
+        );
+        header.epoch = 0;
+        header.parent_digest = ByteArray::new(sdigest1.as_ref().try_into().unwrap());
+        let sblock2 = QtnSimplexBlock {
+            epoch: 0,
+            view: 2,
+            parent_view: 1,
+            parent_digest: ByteArray::new(sdigest1.as_ref().try_into().unwrap()),
+            proposer_pk: ByteArray::new(*pk.as_array()),
+            proposer_account: val_acct,
+            height: 2,
+            timestamp_unix_ms: 1_750_000_004_000,
+            block_entropy: ByteArray::new(blk2.block_entropy),
+            system_ops: vec![],
+            txs: vec![],
+            expected_block_state_root: ByteArray::new(blk2.block_state_root),
+            expected_header_hash: ByteArray::new(blk2.header_hash()),
+            randao_reveal: blk2.pos_seal.randao_reveal,
+            next_randao_commit: blk2.pos_seal.next_randao_commit,
+            latest_strong_beacon: ByteArray::new(chain.latest_strong_beacon),
+            latest_strong_beacon_round: chain.latest_strong_beacon_round,
+            settled_strong_beacon: None,
+            chain_id: chain.chain_id.clone(),
+            header: Some(header),
+            canonical_sys_ops,
+            canonical_txs,
+            detached_witnesses: Some(witnesses),
+        };
+        let sdigest2 = sblock2.digest();
+        archive_tx
+            .unbounded_send(ArchiveRequest::SpeculativeRegister {
+                prep_token: tok2,
+                simplex_digest: sdigest2.as_ref().try_into().unwrap(),
+                header_hash: blk2.header_hash(),
+            })
+            .unwrap();
+        let cert2 = sign_single_cert(&scheme, &sblock2, sdigest2);
+        let entry2 = FinalizedSimplexEntry {
+            epoch: 0,
+            view: 2,
+            height: 2,
+            digest: sdigest2,
+            certified_digest: sdigest2,
+            simplex_block: sblock2,
+            ledger_block: blk2.clone(),
+            encoded_certificate: cert2.encode().to_vec(),
+            certificate: cert2,
+        };
+        archive_tx
+            .unbounded_send(ArchiveRequest::Commit(Box::new(entry2), Box::new(delta2)))
+            .unwrap();
+
+        // Query RPC proofs from a blocking thread (`query_archive_blocking` requires non-async thread).
+        let addr_clone = rpc_addr.clone();
+        let gw_clone = gw_addr.clone();
+        let sdigest1_bytes: [u8; 32] = sdigest1.as_ref().try_into().unwrap();
+        let expected_entry_bytes = mtc_entry_bytes.clone();
+        let (_, tx_fips_sk) =
+            <fips204::ml_dsa_65::KG as fips204::traits::KeyGen>::keygen_from_seed(&[0x55; 32]);
+        let res = std::thread::spawn(move || {
+            for _ in 0..80 {
+                let (code, _, _, body) = forward_http_once(
+                    &addr_clone,
+                    "GET",
+                    "/rpc/status",
+                    "",
+                    &[],
+                    Duration::from_secs(2),
+                )
+                .unwrap();
+                assert_eq!(code, 200);
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                if v["last_storage_commit"]["height"].as_u64() == Some(2) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            let assert_certified_bundle = |v: &serde_json::Value| {
+                assert_eq!(v["proof_format"], "qmdb-current-v8");
+                assert_eq!(v["anchor_height"], 2);
+                let sb_bytes =
+                    hex::decode(v["simplex_block_cbor_hex"].as_str().unwrap()).unwrap();
+                let sb: QtnSimplexBlock = cbor2::from_slice(&sb_bytes).unwrap();
+                let cert_bytes = hex::decode(v["certificate_hex"].as_str().unwrap()).unwrap();
+                let cert = MlDsa65Certificate::decode_cfg(cert_bytes, &1usize).unwrap();
+                assert!(
+                    verify_finalization(&verifier_scheme, &sb, sb.digest(), &cert),
+                    "attached ML-DSA-65 finality certificate must verify Simplex block"
+                );
+                assert_eq!(
+                    v["block_summary"]["header_hash_hex"].as_str().unwrap(),
+                    hex::encode(*sb.expected_header_hash),
+                    "block_summary header_hash must match certified Simplex block"
+                );
+            };
+
+            // 1. Self-verifying Account inclusion proof:
+            let (code, _, _, body) = forward_http_once(
+                &addr_clone,
+                "GET",
+                &format!("/rpc/account/{val_acct}/proof"),
+                "",
+                &[],
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            assert_eq!(code, 200);
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_certified_bundle(&v);
+            let env = qtn_core::light_client::SimplexStateProofCbor::from_json(&v).unwrap();
+            let pin = qtn_core::light_client::compute_simplex_validator_set_digest(&[*pk.as_array()]);
+            let trust = qtn_core::light_client::SimplexVerifierTrust {
+                pinned_validator_set_digest: Some(&pin),
+                ..Default::default()
+            };
+            let account_bytes = QtnVerifiableStateProof::verify_portable(
+                &env, &acct_state_key(&val_acct), &trust,
+            ).unwrap().unwrap();
+            assert_eq!(decode_acct_value(&val_acct, &account_bytes).unwrap().account_id, val_acct);
+            assert_eq!(v["kind"], "inclusion");
+            assert_eq!(v["exists"], true);
+            assert_eq!(
+                v["state_root_hex"], v["block_summary"]["state_root_hex"],
+                "proved state_root must match certified block header state_root"
+            );
+            let root_bytes: [u8; 32] = hex::decode(v["state_root_hex"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let root_digest = Sha256Digest::from(root_bytes);
+            let proof: QtnVerifiableStateProof = cbor2::from_slice(
+                &hex::decode(v["verifiable_proof_cbor_hex"].as_str().unwrap()).unwrap(),
+            )
+            .unwrap();
+            let key_bytes: [u8; 32] = hex::decode(v["state_key_hex"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            assert!(proof.verify(&key_bytes, &root_digest).unwrap().is_some());
+
+            {
+                use qtn_core::qvsp::{AppProof, AppQuery, AppRecordState};
+                let query = AppQuery::parse(&format!("record/self:{val_acct}/rpc/2a/proof")).unwrap();
+                let mut batch = vec![query.clone()];
+                for i in 0u8..16 {
+                    batch.push(AppQuery { key: Some(vec![i].into()), ..query.clone() });
+                }
+                let path = format!("{}?format=cbor", AppQuery::batch_path(&batch).unwrap());
+                let (code, _, _, bytes) = forward_http_once(
+                    &gw_clone, "GET", &path, "", &[], Duration::from_secs(5),
+                ).unwrap();
+                assert_eq!(code, 200);
+                let bundle: AppProof = cbor2::from_slice(&bytes).unwrap();
+                assert_eq!(bundle.paths.len(), 35);
+                let mut truncated = bundle.clone();
+                truncated.paths.pop();
+                assert!(truncated.split_batch(&batch).is_err());
+                let pieces = bundle.split_batch(&batch).unwrap();
+                for (i, (q, proof)) in batch.iter().zip(pieces).enumerate() {
+                    let view = proof.verify(q, &chain_id_for_rpc, &trust).unwrap();
+                    assert_eq!(view.height, 2);
+                    assert_eq!(view.formal.is_some(), i == 0);
+                }
+                for (host, suffix) in [(&gw_clone, "?format=cbor"), (&addr_clone, "")] {
+                    let path = format!("{}{suffix}", query.path().unwrap());
+                    let (code, _, _, bytes) = forward_http_once(
+                        host, "GET", &path, "", &[], Duration::from_secs(3),
+                    ).unwrap();
+                    assert_eq!(code, 200);
+                    let mut proof: AppProof = if suffix.is_empty() {
+                        AppProof::from_json(&serde_json::from_slice(&bytes).unwrap()).unwrap()
+                    } else { cbor2::from_slice(&bytes).unwrap() };
+                    let view = proof.verify(&query, &chain_id_for_rpc, &trust).unwrap();
+                    assert_eq!(view.state, Some(AppRecordState::Active));
+                    assert_eq!(view.height, 2);
+                    assert_eq!(view.formal.unwrap().body.len(), 200);
+                    proof.paths.swap(1, 2);
+                    assert!(proof.verify(&query, &chain_id_for_rpc, &trust).is_err());
+                }
+            }
+            // 2. Certificate active inclusion proof (via stateless gateway!) + never-issued exclusion proof:
+            let (code, _, _, body) = forward_http_once(
+                &gw_clone,
+                "GET",
+                &format!("/chain/cert/{}/proof", hex::encode(smt_key)),
+                "",
+                &[],
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            assert_eq!(code, 200);
+            let cv: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_certified_bundle(&cv);
+            assert_eq!(cv["status"], "active");
+            assert_eq!(cv["subject_dn"], "CN=rpc-proof.qtn.network");
+
+            let (code, _, _, body) = forward_http_once(
+                &gw_clone,
+                "GET",
+                &format!("/chain/state/proof/{}", hex::encode(cert_state_key(&[0xEE; 32]))),
+                "",
+                &[],
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            assert_eq!(code, 200);
+            let ev: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_certified_bundle(&ev);
+            assert_eq!(ev["kind"], "exclusion");
+            let eproof: QtnVerifiableStateProof = cbor2::from_slice(
+                &hex::decode(ev["verifiable_proof_cbor_hex"].as_str().unwrap()).unwrap(),
+            )
+            .unwrap();
+            let ekey: [u8; 32] = hex::decode(ev["state_key_hex"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            assert!(eproof.verify(&ekey, &root_digest).unwrap().is_none());
+
+            // 3. BlockMmb proof for historical Block #1 (`leaf_idx = 0`) anchored directly to
+            //    certified Block #2's `block_summary.block_mmb_root_hex` (proxied via gateway!):
+            let (code, _, _, body) = forward_http_once(
+                &gw_clone,
+                "GET",
+                "/chain/mmb/block/0/proof",
+                "",
+                &[],
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            assert_eq!(code, 200);
+            let bv: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_certified_bundle(&bv);
+            assert_eq!(bv["anchored_to_header_root"], true);
+            assert_eq!(
+                bv["block_mmb_root_hex"], bv["block_summary"]["block_mmb_root_hex"],
+                "historical BlockMmb proof must anchor directly to certified head block header"
+            );
+            let b_root = Sha256Digest::from(
+                <[u8; 32]>::try_from(
+                    hex::decode(bv["block_mmb_root_hex"].as_str().unwrap()).unwrap(),
+                )
+                .unwrap(),
+            );
+            let b_proof = crate::storage_engine::L1HeaderInclusionProof {
+                tree_size: bv["tree_size"].as_u64().unwrap(),
+                leaf_idx: 0,
+                proof_bytes: serde_bytes::ByteBuf::from(
+                    hex::decode(bv["proof_hex"].as_str().unwrap()).unwrap(),
+                ),
+            };
+            assert!(QtnStorageEngine::<cw_tokio::Context>::verify_mmb_inclusion(
+                &b_proof,
+                0,
+                &sdigest1_bytes,
+                &b_root
+            ));
+
+            // 4. Dual-Track MtcTiledLogStore RFC 9162 subtree inclusion proof anchored to
+            //    certified Block #2 `ct_mmb_root_hex` + C2SP tlog-tiles entry bundle via gateway!
+            let (code, _, _, body) = forward_http_once(
+                &gw_clone,
+                "GET",
+                "/chain/mmb/ct/0/proof?track=track-a",
+                "",
+                &[],
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            assert_eq!(code, 200);
+            let ctv: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_certified_bundle(&ctv);
+            assert_eq!(ctv["anchored_to_header_root"], true);
+            assert_eq!(ctv["ct_mmb_root_hex"], ctv["block_summary"]["ct_mmb_root_hex"]);
+            let ct_root: [u8; 32] = hex::decode(ctv["ct_mmb_root_hex"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let inc_bytes = hex::decode(ctv["inclusion_proof_hex"].as_str().unwrap()).unwrap();
+            let reconstructed = AnchoredMtcInclusionProof {
+                anchor: CommitAnchor {
+                    height: 2,
+                    header_hash: ByteArray::new([0u8; 32]),
+                    simplex_digest: ByteArray::new([0u8; 32]),
+                    state_root: ByteArray::new([0u8; 32]),
+                    block_mmb_leaves: 2,
+                    block_mmb_root: ByteArray::new([0u8; 32]),
+                    ct_mmb_leaves: 1,
+                    ct_mmb_root: ByteArray::new(ct_root),
+                },
+                block_record: None,
+                pen: ctv["pen"].as_u64().unwrap(),
+                track: MtcCaTrack::TrackAPublicWebPki,
+                log_number: ctv["log_number"].as_u64().unwrap() as u16,
+                leaf_idx: ctv["leaf_idx"].as_u64().unwrap(),
+                tree_size: ctv["tree_size"].as_u64().unwrap(),
+                track_root_hash: hex::decode(ctv["track_root_hash_hex"].as_str().unwrap())
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+                sibling_track_log_number: ctv["sibling_track_log_number"].as_u64().unwrap() as u16,
+                sibling_track_tree_size: ctv["sibling_track_tree_size"].as_u64().unwrap(),
+                sibling_track_root_hash: hex::decode(
+                    ctv["sibling_track_root_hash_hex"].as_str().unwrap(),
+                )
+                .unwrap()
+                .try_into()
+                .unwrap(),
+                historical_generations_digest: hex::decode(
+                    ctv["historical_generations_digest_hex"].as_str().unwrap(),
+                )
+                .unwrap()
+                .try_into()
+                .unwrap(),
+                encoded_entry: hex::decode(ctv["encoded_entry_hex"].as_str().unwrap()).unwrap(),
+                inclusion_proof: inc_bytes,
+            };
+            assert_eq!(reconstructed.encoded_entry, expected_entry_bytes);
+            reconstructed.verify_against_ct_root(&ct_root).unwrap();
+
+            // Fetch C2SP tlog-tiles partial entry bundle directly through stateless gateway!
+            let (tile_code, _, _, tile_body) = forward_http_once(
+                &gw_clone,
+                "GET",
+                "/mtc/track-a/1/tile/entries/000.p/1",
+                "",
+                &[],
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            assert_eq!(tile_code, 200);
+            let mut expected_bundle = Vec::with_capacity(2 + expected_entry_bytes.len());
+            expected_bundle.extend_from_slice(&(expected_entry_bytes.len() as u16).to_be_bytes());
+            expected_bundle.extend_from_slice(&expected_entry_bytes);
+            assert_eq!(tile_body, expected_bundle);
+
+            let (bad_code, _, _, _) = forward_http_once(
+                &gw_clone,
+                "GET",
+                "/chain/mmb/ct/0/proof?inactive_peaks=1",
+                "",
+                &[],
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            assert_eq!(
+                bad_code, 400,
+                "inactive_peaks > 0 must be rejected with 400 Bad Request until headers commit it"
+            );
+
+            // 5. `[P0-2]` Simplex `/pki/vetkd/keys*` & `POST /pki/vetkd/derive` via stateless gateway!
+            let (dir_code, _, _, dir_body) = forward_http_once(
+                &gw_clone,
+                "GET",
+                "/pki/vetkd/keys",
+                "",
+                &[],
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            assert_eq!(dir_code, 200);
+            let dir_json: serde_json::Value = serde_json::from_slice(&dir_body).unwrap();
+            let (dir_h, verified_dir) = qtn_core::light_client::verify_vetkd_directory_json(
+                &dir_json,
+                &chain_id_for_rpc,
+                2,
+                &pin,
+            )
+            .unwrap();
+            assert_eq!(dir_h, 2);
+            assert_eq!(verified_dir.entries.len(), 1);
+            assert_eq!(verified_dir.entries[0].master_key_id.as_slice(), k1_id);
+            let (leg_code, _, _, leg_body) = forward_http_once(
+                &gw_clone,
+                "GET",
+                &format!("/pki/vetkd/keys/{}", hex::encode(legacy_k0_id)),
+                "",
+                &[],
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            assert_eq!(leg_code, 200);
+            let leg_json: serde_json::Value = serde_json::from_slice(&leg_body).unwrap();
+            let (leg_h, verified_leg) = qtn_core::light_client::verify_vetkd_legacy_key_json(
+                &leg_json,
+                &chain_id_for_rpc,
+                2,
+                &pin,
+                &legacy_k0_id,
+            )
+            .unwrap();
+            assert_eq!(leg_h, 2);
+            assert_eq!(verified_leg.master_key_id(), legacy_k0_id);
+
+            let (k1_code, _, _, k1_body) = forward_http_once(
+                &gw_clone,
+                "GET",
+                &format!("/pki/vetkd/keys/{}", hex::encode(k1_id)),
+                "",
+                &[],
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            assert_eq!(k1_code, 200);
+            let k1_json: serde_json::Value = serde_json::from_slice(&k1_body).unwrap();
+            let (k1_h, verified_rec, verified_mpk) =
+                qtn_core::light_client::verify_vetkd_master_json(
+                    &k1_json,
+                    &chain_id_for_rpc,
+                    2,
+                    &pin,
+                    &k1_id,
+                )
+                .unwrap();
+            assert_eq!(k1_h, 2);
+            assert_eq!(verified_rec.activated_epoch, 1);
+            assert_eq!(verified_mpk.master_key_id(), k1_id);
+            // `[P2-8]`: `/pki/vetkd/keys*` omits legacy multi-MB `simplex_block_cbor_hex` and
+            // deduplicates header/finality proofs across nested `budgetProof` / `directoryProof`!
+            assert!(k1_json.get("simplex_block_cbor_hex").is_none());
+            assert!(k1_json["budgetProof"].get("simplexHeaderCborHex").is_none());
+            assert!(k1_json["budgetProof"].get("simplexAuthCborHex").is_none());
+            assert!(k1_json["directoryProof"].get("simplexHeaderCborHex").is_none());
+
+            let (nf_code, _, _, _) = forward_http_once(
+                &gw_clone,
+                "GET",
+                &format!("/pki/vetkd/keys/{}", hex::encode([0xDD; 32])),
+                "",
+                &[],
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            assert_eq!(nf_code, 404);
+
+            let derive_payload =
+                qtn_core::chain_kernel::SystemPrimitivePayload::DeriveVetKdByKey {
+                    app_read_deps: vec![],
+                    master_key_id: ByteArray::new(k1_id),
+                    scope: qtn_core::pq_vetkd::VetKdIdentityScope::TimeLockUnixSec {
+                        unlock_unix_secs: 1_750_000_600,
+                    },
+                    sub_identity: String::new(),
+                    transport: qtn_core::pq_vetkd::TransportKeyRef::PublicDeterministic,
+                };
+            let derive_tx = qtn_core::chain_kernel::sign_passkey_tx_for_chain(
+                &chain_id_for_rpc,
+                val_acct,
+                "val-0",
+                1,
+                derive_payload,
+                Some(&tx_fips_sk),
+                None,
+            );
+            let derive_cbor = cbor2::to_canonical_vec(&derive_tx).unwrap();
+            let (drv_code, _, _, drv_body) = forward_http_once(
+                &gw_clone,
+                "POST",
+                "/pki/vetkd/derive",
+                "application/cbor",
+                &derive_cbor,
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            assert_eq!(
+                drv_code,
+                202,
+                "POST /pki/vetkd/derive failed: {}",
+                String::from_utf8_lossy(&drv_body)
+            );
+
+            // `[P2-9]`: Direct `SignedPasskeyTx` JSON is routed properly through stateless gateway,
+            // while non-`DeriveVetKdByKey` transactions are rejected with 400 on BOTH gateway & validator!
+            let derive_json = serde_json::to_vec(&derive_tx).unwrap();
+            let (drv_json_code, _, _, _) = forward_http_once(
+                &gw_clone,
+                "POST",
+                "/pki/vetkd/derive",
+                "application/json",
+                &derive_json,
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            assert_eq!(drv_json_code, 202);
+
+            let wrong_tx = qtn_core::chain_kernel::sign_passkey_tx_for_chain(
+                &chain_id_for_rpc,
+                val_acct,
+                "val-0",
+                2,
+                qtn_core::chain_kernel::SystemPrimitivePayload::TransferGas {
+                    to: val_acct,
+                    amount: 1,
+                },
+                Some(&tx_fips_sk),
+                None,
+            );
+            let wrong_cbor = cbor2::to_canonical_vec(&wrong_tx).unwrap();
+            for target in [&gw_clone, &addr_clone] {
+                let (bad_drv_code, _, _, _) = forward_http_once(
+                    target,
+                    "POST",
+                    "/pki/vetkd/derive",
+                    "application/cbor",
+                    &wrong_cbor,
+                    Duration::from_secs(2),
+                )
+                .unwrap();
+                assert_eq!(
+                    bad_drv_code, 400,
+                    "POST /pki/vetkd/derive must reject non-DeriveVetKdByKey txs on {target}"
+                );
+            }
+        });
+        res.join().unwrap();
+    });
+
+    gw.shutdown();
+    rpc.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
