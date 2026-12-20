@@ -1004,6 +1004,34 @@ def main():
         sk_id_path = os.path.join(cli_tmp, "alice_box1.sk.cbor")
         run_cli("vetkd", "encrypt", "--url", BASE_URL, "--key", alice_k, "--suffix", "box-1", "--message", "hello-pq-world", "--out", ct_path)
         run_cli("vetkd", "encrypt", "--url", BASE_URL, "--key", alice_k, "--suffix", "box-1", "--message", "second-offline-msg", "--out", ct2_path)
+        # Two independently generated pairs, with one file selected from each.
+        # Both this mistake and a wrong local master pin must fail before billing.
+        pairs = [(os.path.join(cli_tmp, f"test-{i}.tpk"), os.path.join(cli_tmp, f"test-{i}.tsk"))
+                 for i in (1, 2)]
+        for pk, sk in pairs:
+            run_cli("vetkd", "keygen-tpk", "--out-tpk", pk, "--out-tsk", sk)
+        def extraction_state():
+            account = json.loads(run_cli("account", "--url", BASE_URL, f"--id={alice_info['accountId']}"))
+            _, _, chain_body = http_req("GET", f"{BASE_URL}/chain/status")
+            chain = json.loads(chain_body)
+            _, _, metrics_body = http_req("GET", f"{BASE_URL}/metrics")
+            gauges = dict(line.split() for line in metrics_body.decode().splitlines()
+                          if line.startswith("qtn_vetkd_"))
+            return (account["totalGas"], chain["pendingSyscalls"], chain["completedReceipts"],
+                    gauges["qtn_vetkd_perturbation_slots_available"], gauges["qtn_vetkd_derived_total"])
+
+        before = extraction_state()
+        for flags, message in [
+            (["--tpk", pairs[0][0], "--tsk", pairs[1][1]], "TPK_TSK_RLWE_NOISE_BOUND_MISMATCH"),
+            (["--master-key-id", "00" * 32], "does not match"),
+        ]:
+            rejected = subprocess.run(
+                [QTN_CLI_BIN, "vetkd", "extract-key", "--url", BASE_URL, "--key", alice_k,
+                 "--suffix", "box-1", "--out", sk_id_path, *flags],
+                capture_output=True, text=True, timeout=30,
+            )
+            assert rejected.returncode != 0 and message in rejected.stderr, rejected.stderr
+            assert not os.path.exists(sk_id_path) and extraction_state() == before
         ext = json.loads(run_cli("vetkd", "extract-key", "--url", BASE_URL, "--key", alice_k, "--suffix", "box-1", "--out", sk_id_path))
         assert ext["status"] == "extracted_and_verified"
         dec1 = json.loads(run_cli("vetkd", "decrypt", "--url", BASE_URL, "--sk-id", sk_id_path, "--ct", ct_path))

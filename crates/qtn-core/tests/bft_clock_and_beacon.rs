@@ -1905,24 +1905,34 @@ fn permanent_timelock_replays_from_canonical_gateway_block() {
         .to_compact_cbor_bytes()
         .unwrap();
     let parent = chain.export_ledger_snapshot();
+    let operation = |height, bytes: Vec<u8>| GatewayOperation {
+        payer_account: payer,
+        sponsor: Some((payer, "test".into())),
+        gas_cost: 50,
+        note: "archive".into(),
+        ops: vec![SystemOp::ArchivePublicTimelockKey {
+            unlock_unix_secs: 1,
+            height,
+            timestamp_unix_ms: 1_000,
+            packed_sk_cbor: bytes.into(),
+            master_key_id: None,
+        }],
+        at_height: Some(height),
+    };
+    let balance = chain.accounts[&payer].clone();
+    let gas = chain.cumulative_gas_consumed;
+    for rejected in [operation(1, vec![0]), operation(2, packed.clone())] {
+        assert!(chain
+            .settle_gateway_operation(AccountId::GATEWAY_PROPOSER, rejected)
+            .is_err());
+        assert_eq!(chain.accounts[&payer], balance);
+        assert_eq!((chain.height, chain.cumulative_gas_consumed), (0, gas));
+        assert!(!chain
+            .beacon_entries
+            .contains_key(&timelock_utc_state_key(1)));
+    }
     let (block, _) = chain
-        .settle_gateway_operation(
-            AccountId::GATEWAY_PROPOSER,
-            GatewayOperation {
-                payer_account: payer,
-                sponsor: Some((payer, "test".into())),
-                gas_cost: 50,
-                note: "archive".into(),
-                ops: vec![SystemOp::ArchivePublicTimelockKey {
-                    unlock_unix_secs: 1,
-                    height: 1,
-                    timestamp_unix_ms: 1_000,
-                    packed_sk_cbor: packed.clone().into(),
-                    master_key_id: None,
-                }],
-                at_height: Some(1),
-            },
-        )
+        .settle_gateway_operation(AccountId::GATEWAY_PROPOSER, operation(1, packed.clone()))
         .unwrap();
     let (entry, witness) = block.system_ops[0].split_witness();
     assert!(matches!(entry, CanonicalSysOpEntry::Standard { .. }));
@@ -2899,6 +2909,15 @@ fn key_scoped_timelock_utc_archive_isolation_and_replay() {
 
 #[test]
 fn registered_master_signed_order_authorization_delivery_archive_and_replay() {
+    exercise_registered_master(false);
+}
+
+#[test]
+fn registered_beacon_with_exhausted_k0_settles_and_replays() {
+    exercise_registered_master(true);
+}
+
+fn exercise_registered_master(beacon: bool) {
     use fips204::traits::Signer;
     use qtn_core::{
         p2p_node::sign_threshold_vote,
@@ -2912,15 +2931,20 @@ fn registered_master_signed_order_authorization_delivery_archive_and_replay() {
     };
     use qtn_zk::threshold::hash;
     let (mut c, mut rng, genesis_shares) = headless_chain_with_shares(0x40c1);
-    let purpose = Purpose::UtcLong {
+    let utc = Purpose::UtcLong {
         first_year: 2027,
         span_years: 2,
         tiered: true,
     };
-    let tau = purpose.range().unwrap().unwrap().start;
+    let purpose = if beacon {
+        Purpose::Beacon { first: 1 }
+    } else {
+        utc
+    };
+    let tau = utc.range().unwrap().unwrap().start;
     c.genesis_unix_ms = tau * 1000;
     c.last_block_timestamp_ms = c.genesis_unix_ms;
-    c.beacon_window_blocks = 0;
+    c.beacon_window_blocks = if beacon { 3 } else { 0 };
     c.beacon_window_slots = 0;
     let (seeds, keys) = setup_2_of_4_l2_committee(&mut c, &mut rng);
     let genesis_key = c.vetkd_mpk.master_key_id().unwrap();
@@ -3042,6 +3066,9 @@ fn registered_master_signed_order_authorization_delivery_archive_and_replay() {
         })
         .into_iter()
         .collect();
+    if beacon {
+        c.set_beacon_l1_validators([alice]);
+    }
     let start = c.export_ledger_snapshot();
     let next = |c: &mut QuantumTrustChain,
                 ops: Vec<SystemOp>,
@@ -3073,7 +3100,12 @@ fn registered_master_signed_order_authorization_delivery_archive_and_replay() {
                 before,
                 "speculation changed the committed tip"
             );
-            Some(candidate.state_delta().vetkd_masters[&key].clone().unwrap())
+            candidate
+                .state_delta()
+                .vetkd_masters
+                .get(&key)
+                .cloned()
+                .flatten()
         } else {
             None
         };
@@ -3094,40 +3126,85 @@ fn registered_master_signed_order_authorization_delivery_archive_and_replay() {
         }
         block
     };
-    let scope = VetKdIdentityScope::TimeLockUnixSec {
-        unlock_unix_secs: tau,
+    let scope = if beacon {
+        VetKdIdentityScope::BeaconRound { round: 1 }
+    } else {
+        VetKdIdentityScope::TimeLockUnixSec {
+            unlock_unix_secs: tau,
+        }
     };
     let tag = scope.canonical_scope_for_chain(&c.chain_id);
-    let ct = pq_vetkd_encrypt(&mpk, &tag, "public", b"online delivery", &mut rng);
-    let tx = sign_passkey_tx(
-        alice,
-        "alice",
-        1,
-        SystemPrimitivePayload::DeriveVetKdByKey {
-            master_key_id: key.into(),
-            scope: scope.clone(),
-            sub_identity: String::new(),
-            transport: TransportKeyRef::PublicDeterministic,
-        },
-        Some(&sk),
-        None,
-    );
-    let mut blocks = vec![next(
-        &mut c,
-        vec![SystemOp::RegisterVetKdMaster {
-            master_record: rec,
-            readiness_signatures: signatures,
-        }],
-        vec![tx],
-    )];
+    let sub = if beacon { "seed" } else { "public" };
+    let plaintext: &[u8] = if beacon {
+        &[17; 32]
+    } else {
+        b"online delivery"
+    };
+    let mut ct = pq_vetkd_encrypt(&mpk, &tag, sub, plaintext, &mut rng);
+    let register = SystemOp::RegisterVetKdMaster {
+        master_record: rec,
+        readiness_signatures: signatures,
+    };
+    let mut blocks = Vec::new();
+    if beacon {
+        blocks.push(next(&mut c, vec![register], vec![]));
+        assert_eq!(*c.beacon_master_for_round(1).unwrap().master_key_id, key);
+        let seed = |ct| SystemOp::SubmitBeaconSeed {
+            round: 1,
+            account: alice,
+            ciphertext: ct,
+        };
+        assert!(c
+            .apply_system_op(seed(ct.clone()))
+            .unwrap_err()
+            .contains("BEACON_SEED_MASTER_MISMATCH"));
+        ct = qtn_core::pq_vetkd::ValidatedVetKdMpk::try_new(mpk.clone())
+            .unwrap()
+            .encrypt_registered_beacon_seed(&c.chain_id, 1, &[17; 32], &mut rng)
+            .unwrap();
+        blocks.push(next(&mut c, vec![seed(ct.clone())], vec![]));
+        let change = SystemOp::TransitionVetKdMasterStatus {
+            target_master_key_id: key.into(),
+            new_status: MasterLifecycleStatus::ExtractOnly { sunset_height: 200 },
+            height: c.height + 1,
+            readiness_signatures: Default::default(),
+        };
+        assert!(c
+            .apply_system_op(change)
+            .unwrap_err()
+            .contains("BEACON_MASTER_ROUND_IN_PROGRESS"));
+        blocks.push(next(&mut c, vec![], vec![]));
+    } else {
+        let tx = sign_passkey_tx(
+            alice,
+            "alice",
+            1,
+            SystemPrimitivePayload::DeriveVetKdByKey {
+                master_key_id: key.into(),
+                scope: scope.clone(),
+                sub_identity: String::new(),
+                transport: TransportKeyRef::PublicDeterministic,
+            },
+            Some(&sk),
+            None,
+        );
+        blocks.push(next(&mut c, vec![register], vec![tx]));
+    }
     let call = c.pending_syscalls[0].clone();
     let e = call.execution().unwrap();
     assert_eq!(e.context.key_id.as_slice(), key);
-    assert_eq!(e.registered_hold, Some(RegisteredHold::Pooled));
+    assert_eq!(
+        e.registered_hold,
+        Some(if beacon {
+            RegisteredHold::Scheduled
+        } else {
+            RegisteredHold::Pooled
+        })
+    );
     assert_eq!(c.vetkd_masters[&key].budget.pending, 5);
     assert_eq!(
         c.vetkd_masters[&key].budget.retry_pool,
-        budget.retry_pool - 4
+        budget.retry_pool - if beacon { 0 } else { 4 }
     );
     let k0 = c.threshold_accounting.clone();
     assert_eq!(k0.vetkd_budget().unwrap().unwrap().pending, 0);
@@ -3194,7 +3271,7 @@ fn registered_master_signed_order_authorization_delivery_archive_and_replay() {
         .clone()
         .unwrap();
     assert_eq!((d.slot_id, d.use_index), (0, 1));
-    let (tpk, tsk) = derive_public_transport_keypair(&c.chain_id, &tag, "public");
+    let (tpk, tsk) = derive_public_transport_keypair(&c.chain_id, &tag, sub);
     let session = Session {
         chain: &c.chain_id,
         epoch: 1,
@@ -3206,13 +3283,13 @@ fn registered_master_signed_order_authorization_delivery_archive_and_replay() {
         signers: &ids,
         master: &mpk,
         scope: &tag,
-        identity: "public",
+        identity: sub,
         ct: None,
         tpk: &tpk,
         versions: &st.pair_versions,
     };
     let (delta, _) =
-        run_quorum_distributed_sample_g(&shares, &ids, d.session_id, 0, &tag, "public", &mut rng)
+        run_quorum_distributed_sample_g(&shares, &ids, d.session_id, 0, &tag, sub, &mut rng)
             .unwrap();
     let contributions: Vec<_> = ids
         .iter()
@@ -3231,11 +3308,8 @@ fn registered_master_signed_order_authorization_delivery_archive_and_replay() {
         .collect();
     let aggregate = session.aggregate(&contributions, &keys, &anchors).unwrap();
     let identity =
-        client_recover_and_verify_identity_key(&mpk, &tsk, &tag, "public", &aggregate).unwrap();
-    assert_eq!(
-        vetkd_ibe_decrypt(&mpk, &identity, &ct).unwrap(),
-        b"online delivery"
-    );
+        client_recover_and_verify_identity_key(&mpk, &tsk, &tag, sub, &aggregate).unwrap();
+    assert_eq!(vetkd_ibe_decrypt(&mpk, &identity, &ct).unwrap(), plaintext);
     let output_digests: BTreeMap<_, _> = contributions
         .iter()
         .map(|c| (c.node, c.claim().unwrap().output_digest))
@@ -3259,6 +3333,50 @@ fn registered_master_signed_order_authorization_delivery_archive_and_replay() {
         vec![],
     ));
     assert!(c.pending_syscalls.is_empty());
+    if beacon {
+        // Settlement restored the entire unused hold and opened the original seed under K1.
+        assert_eq!(c.threshold_accounting, k0);
+        let budget1 = &c.vetkd_masters[&key].budget;
+        assert_eq!(
+            (budget1.used, budget1.pending, budget1.scheduled),
+            (1, 0, budget.scheduled - 5)
+        );
+        let BeaconNamespaceEntry::StrongBeacon {
+            strong_beacon: settled,
+        } = &c.beacon_entries[&qtn_core::state_delta::beacon_round_state_key(1)]
+        else {
+            panic!("missing round")
+        };
+        let settled = settled.clone();
+        assert_eq!(settled.master_key_id, Some(key.into()));
+        assert_eq!(settled.contributor_count, 1);
+        assert!(!settled.weak && settled.slashed_contributors.is_empty());
+        assert!(c.beacon_buffer.is_empty());
+        let digest = c.latest_strong_beacon;
+        let end = c.v8_state_root();
+        c.restore_ledger_snapshot(start.clone()).unwrap();
+        let old_head = c.latest_strong_beacon;
+        for block in &blocks {
+            c.replay_simplex_block(block).unwrap();
+            assert_eq!(c.v8_state_root(), block.state_root);
+        }
+        c.restore_ledger_snapshot(start).unwrap();
+        for block in &blocks {
+            let header = if block.height == settled.resolved_height {
+                block.to_standalone_simplex_header(digest, 1, Some(settled.clone()))
+            } else {
+                block.to_standalone_simplex_header(old_head, 0, None)
+            };
+            let cold = qtn_core::block::StoredCanonicalBlock::from_finalized(
+                header,
+                block,
+                "registered beacon",
+            );
+            c.replay_canonical_block(&cold, None).unwrap();
+        }
+        assert_eq!(c.v8_state_root(), end);
+        return;
+    }
     let (derivation_anchor, aggregate_digest) = c
         .threshold_history
         .iter()
@@ -3272,11 +3390,17 @@ fn registered_master_signed_order_authorization_delivery_archive_and_replay() {
         })
         .unwrap();
     let qtn_core::chain_kernel::ThresholdSyscallReceipt::VetKdDerived {
-        aggregated_share, ..
+        aggregated_share,
+        delivery_epoch: Some(delivery_epoch),
+        ..
     } = &c.completed_receipts[&call.call_id()]
     else {
         panic!("expected a delivered key")
     };
+    assert_eq!(delivery_epoch.master_key_id, d.attempt.order.key_id);
+    assert_eq!(delivery_epoch.epoch, d.attempt.exec_epoch);
+    assert_eq!(delivery_epoch.roster_root, d.attempt.roster_root);
+    assert_eq!((delivery_epoch.threshold, delivery_epoch.members), (2, 4));
     let input = qtn_core::pq_vetkd::protocol::ShareInput::from_call(&call, &d).unwrap();
     assert_eq!(
         qtn_core::threshold_history::verify_vetkd_invalid_delivery_refund_proof(

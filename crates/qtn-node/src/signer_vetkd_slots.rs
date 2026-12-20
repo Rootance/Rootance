@@ -90,6 +90,22 @@ pub(super) async fn sync<E: StorageContext>(
 }
 
 impl<E: StorageContext> IsolatedSignerVault<E> {
+    pub(super) fn legacy_slot_locations(&self) -> BTreeSet<(u64, u64)> {
+        self.vetkd_slots
+            .iter()
+            .flat_map(|store| store.keys())
+            .filter_map(|key| {
+                let k: &[u8] = key.as_ref();
+                (k[0] == 42).then(|| {
+                    (
+                        u64::from_be_bytes(k[1..9].try_into().unwrap()),
+                        u64::from_be_bytes(k[9..17].try_into().unwrap()),
+                    )
+                })
+            })
+            .collect()
+    }
+
     pub(crate) async fn save_pool_slots(
         &mut self,
         rep: &ReplicaVetKdShare,
@@ -297,12 +313,25 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             })
             .cloned()
             .collect();
+        let mut closed: BTreeSet<_> = expired_frames
+            .iter()
+            .map(|f| (f.epoch, f.key_id, f.bitmap))
+            .collect();
         if !keys.is_empty() {
             for key in keys {
                 let raw: &[u8] = key.as_ref();
                 let e = u64::from_be_bytes(raw[1..9].try_into().unwrap());
                 let id = u64::from_be_bytes(raw[9..17].try_into().unwrap());
                 store.remove(&key);
+                if let Ok(slot) = u32::try_from(id) {
+                    for (&(_, _, master), _) in self
+                        .journal_index
+                        .epoch_slots
+                        .range((e, slot, [0; 32])..=(e, slot, [255; 32]))
+                    {
+                        closed.insert((e, master, slot));
+                    }
+                }
                 if let Some(c) = self
                     .cached_vetkd_share
                     .as_ref()
@@ -334,6 +363,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         for (_, _, sid) in expired {
             meta.remove(&Self::vetkd_binding_meta_key(sid));
             meta.remove(&U64::new(VETKD_BINDING_OWNER_PREFIX, sid));
+        }
+        for (epoch, master, slot) in closed {
+            self.prune_delivery_slot(epoch, master, slot)?;
         }
         Ok(())
     }

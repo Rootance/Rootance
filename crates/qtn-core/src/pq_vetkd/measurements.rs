@@ -5,6 +5,27 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 use std::{hint::black_box, time::Instant};
 
+#[test]
+fn independent_coefficient_vector() {
+    let csv = include_str!("../../../../docs/research/pq-vetkd/coefficients.csv");
+    let mut a = PolyMp12([0; MP12_N]);
+    let mut b = PolyMp12([0; MP12_N]);
+    let mut expected = [0; MP12_N];
+    let mut rows = 0;
+    for (i, line) in csv.lines().skip(1).enumerate() {
+        let row: Vec<u32> = line.split(',').map(|s| s.parse().unwrap()).collect();
+        assert_eq!((row.len(), row[0] as usize), (6, i));
+        a.0[i] = row[1];
+        b.0[i] = row[2];
+        expected[i] = row[3];
+        let y = compress_8(a.0[i]);
+        assert_eq!((u32::from(y), decompress_8(y)), (row[4], row[5]));
+        rows += 1;
+    }
+    assert_eq!(rows, MP12_N);
+    assert_eq!(a.ntt().pointwise_mul(&b.ntt()).inv_ntt().0, expected);
+}
+
 fn fixture(seed: u64) -> (ValidatedVetKdMpk, VetKdDerivedIdentityKeyV3, ChaCha20Rng) {
     let mut rng = ChaCha20Rng::seed_from_u64(seed);
     let (mpk, replicas) =
@@ -32,7 +53,8 @@ fn fixture(seed: u64) -> (ValidatedVetKdMpk, VetKdDerivedIdentityKeyV3, ChaCha20
     (ValidatedVetKdMpk::try_new(mpk).unwrap(), sk, rng)
 }
 
-// Independent scalar reference. Round *coefficients*, never NTT evaluations.
+// Separate rounding and decision loop, sharing the production unpacker, NTT,
+// centering and scalar decompression. Round coefficients, never NTT evaluations.
 // d=30 is an exact copy (also exercises both transforms). The reference stops
 // BEFORE FO, so the result is not a trivial rejection of changed wire bytes.
 fn seed_errors(kem: &[u8], sk: &[NttPolyMp12], seed: &[u8; 32], d: u32) -> u32 {

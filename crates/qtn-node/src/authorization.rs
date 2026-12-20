@@ -338,6 +338,7 @@ impl VerifiedHead {
         let DecodedStateEntry::VetKdMaster(master) = self.lookup(proofs, key)? else {
             return Err("missing authenticated master".into());
         };
+        master.check_beacon_order(e)?;
         Ok(Some(master))
     }
 

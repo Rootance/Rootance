@@ -1,0 +1,198 @@
+//! Validate offline selection and synchronous requests before any paid operation.
+use super::*;
+use qtn_core::pq_vetkd::lifecycle::{public_pulse, MasterLifecycleStatus};
+use qtn_core::state_delta::VetKdMasterRecord;
+
+pub(super) fn load_record(
+    args: &[String],
+    mpk: &PqVetKdMasterPublicKey,
+) -> Result<Option<VetKdMasterRecord>, String> {
+    let Some(file) = get_opt_checked(args, "--master-record")? else {
+        return Ok(None);
+    };
+    if has_flag(args, "--legacy-k0") || get_opt_checked(args, "--mpk")?.is_none() {
+        return Err("--master-record needs a pinned --mpk and excludes --legacy-k0".into());
+    }
+    let record: VetKdMasterRecord = cbor2::from_slice(&fs::read(file).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    if record.status != MasterLifecycleStatus::Active
+        || *record.master_key_id != mpk.master_key_id()?
+        || record.mpk.master_key_id()? != *record.master_key_id
+    {
+        return Err("master record does not match active pinned encryption key".into());
+    }
+    Ok(Some(record))
+}
+
+pub(super) fn utc_second(
+    requested: u64,
+    identity: &str,
+    record: Option<&VetKdMasterRecord>,
+    pulse: bool,
+    needs_record: bool,
+) -> Result<u64, String> {
+    let effective = if pulse {
+        if !identity.is_empty() && identity != DEFAULT_PUBLIC_TIMELOCK_IDENTITY {
+            return Err("--public-pulse requires the public identity".into());
+        }
+        match record {
+            Some(r) => r.purpose.align_public_pulse(requested)?,
+            None if needs_record => {
+                return Err("keyed --public-pulse requires --master-record or --legacy-k0".into())
+            }
+            None => public_pulse(requested)?,
+        }
+    } else {
+        requested
+    };
+    if let Some(r) = record {
+        r.purpose
+            .check_scope(&VetKdIdentityScope::TimeLockUnixSec {
+                unlock_unix_secs: effective,
+            })?;
+    }
+    Ok(effective)
+}
+
+pub(super) fn request(
+    args: &[String],
+    base_url: &str,
+    mpk: &PqVetKdMasterPublicKey,
+    scope: Option<VetKdIdentityScope>,
+    identity_suffix: String,
+    tpk: PqTransportPublicKey,
+    public: bool,
+) -> Result<Vec<u8>, String> {
+    let id = mpk.master_key_id()?;
+    if let Some(pin) = get_opt_checked(args, "--master-key-id")? {
+        if !pin.eq_ignore_ascii_case(&hex::encode(id)) {
+            return Err("--master-key-id does not match the input MPK".into());
+        }
+    }
+    if let Some(scope) = scope {
+        let transport = if public {
+            TransportKeyRef::PublicDeterministic
+        } else {
+            TransportKeyRef::Inline { tpk }
+        };
+        serde_json::to_vec(&KeyedVetKdDeriveHttpRequest {
+            master_key_id: hex::encode(id),
+            identity_suffix,
+            scope,
+            transport,
+        })
+    } else {
+        // Preserve the original implicit account namespace. Its legacy JWS
+        // has no master field and the direct endpoint provisions only K0.
+        if public {
+            return Err("missing public scope".into());
+        }
+        if get_opt_checked(args, "--mpk")?.is_some()
+            && load_vetkd_mpk(&[], base_url)?.master_key_id()? != id
+        {
+            return Err("implicit gateway identity requires its genesis MPK".into());
+        }
+        serde_json::to_vec(&VetKdDeriveHttpRequest {
+            identity_suffix,
+            scope: None,
+            ciphertext: None,
+            transport_public_key: tpk,
+        })
+    }
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qtn_core::pq_vetkd::{
+        lifecycle::{MasterBudget, Purpose},
+        run_pq_vetkd_dkg_with_ids,
+    };
+    use rand::{rngs::StdRng, SeedableRng};
+
+    #[test]
+    fn exact_utc_requires_matching_active_record_and_inline_requests_pin_k() {
+        let mut rng = StdRng::seed_from_u64(612);
+        let (mpk, _) =
+            run_pq_vetkd_dkg_with_ids(1, 3, &[1, 2, 3, 4, 5], 1, &BTreeMap::new(), &mut rng)
+                .unwrap();
+        let key = mpk.master_key_id().unwrap();
+        let purpose = Purpose::Utc { first_year: 2027 };
+        let mut rec = VetKdMasterRecord {
+            master_key_id: key.into(),
+            generation: 1,
+            purpose,
+            status: MasterLifecycleStatus::Active,
+            plan_id: [9; 32].into(),
+            activated_height: 1,
+            activated_epoch: 1,
+            mpk: mpk.clone(),
+            anchor_commitments: Default::default(),
+            budget: MasterBudget::prepare(key.into(), purpose).unwrap(),
+            epoch_slots_used: Default::default(),
+            epoch_pool_capacity: [(1, 1)].into(),
+            pair_commitments: Default::default(),
+            prior_anchor_generations: Default::default(),
+            retired_effective_height: None,
+            authority: None,
+        };
+        let path = env::temp_dir().join(format!("qtn-utc-record-{}.cbor", std::process::id()));
+        let args = [
+            "--mpk",
+            "mpk.cbor",
+            "--master-record",
+            path.to_str().unwrap(),
+        ]
+        .map(String::from);
+        let load = |r: &VetKdMasterRecord| {
+            fs::write(&path, cbor2::to_canonical_vec(r).unwrap()).unwrap();
+            load_record(&args, &mpk)
+        };
+        let r = load(&rec).unwrap();
+        let range = purpose.range().unwrap().unwrap();
+        for time in [range.start, range.end - 1] {
+            assert_eq!(
+                utc_second(time, "public", r.as_ref(), false, true).unwrap(),
+                time
+            );
+        }
+        for time in [range.start - 1, range.end] {
+            assert!(utc_second(time, "public", r.as_ref(), false, true).is_err());
+        }
+        assert!(utc_second(range.end - 1, "public", r.as_ref(), true, true).is_err());
+        assert_eq!(
+            utc_second(range.start + 1, "public", r.as_ref(), true, true).unwrap(),
+            range.start + 600
+        );
+        rec.purpose = Purpose::Identity;
+        assert!(utc_second(range.start, "public", Some(&rec), false, true).is_err());
+        rec.status = MasterLifecycleStatus::ExtractOnly { sunset_height: 500 };
+        assert!(load(&rec).is_err());
+        rec.status = MasterLifecycleStatus::Active;
+        rec.master_key_id = [9; 32].into();
+        assert!(load(&rec).is_err());
+        fs::remove_file(path).unwrap();
+
+        let (pk, sk) = generate_transport_keypair(&mut rng);
+        let (_, other) = generate_transport_keypair(&mut rng);
+        qtn_core::pq_vetkd::verify_transport_keypair(&pk, &sk).unwrap();
+        assert!(qtn_core::pq_vetkd::verify_transport_keypair(&pk, &other).is_err());
+        let request = request(
+            &[],
+            "",
+            &mpk,
+            Some(VetKdIdentityScope::TimeLock { unlock_height: 1 }),
+            "secret".into(),
+            pk.clone(),
+            false,
+        )
+        .unwrap();
+        let keyed: KeyedVetKdDeriveHttpRequest = serde_json::from_slice(&request).unwrap();
+        assert!(keyed.clone().resolve("test", &[99; 32]).is_err());
+        assert_eq!(
+            keyed.resolve("test", &key).unwrap().transport_public_key,
+            pk
+        );
+    }
+}

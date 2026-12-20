@@ -5022,6 +5022,7 @@ mod tests {
                 completed_height: chain.height,
                 enforced_scope: "sys:vetkd::test".into(),
                 identity: "id-1".into(),
+                delivery_epoch: None,
                 aggregated_share: agg.clone(),
             },
         );
@@ -5169,6 +5170,7 @@ mod tests {
 
         // 6. Malformed repr codes return Err (never panic)
         let bad_receipt = ThresholdSyscallReceiptRepr {
+            delivery_epoch: None,
             debited_account: None,
             kind: 99,
             call_id: 1,

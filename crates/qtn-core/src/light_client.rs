@@ -546,7 +546,21 @@ pub fn verify_vetkd_master_json_with_trust(
             return Err("VETKD_MASTER_BUDGET_PROOF_MISMATCH".into());
         }
     }
-    let validated = crate::pq_vetkd::ValidatedVetKdMpk::try_new(rec.mpk.clone())?;
+    // Keep the proven record byte-exact. Only the client handle follows the
+    // authenticated handover, never an unproven threshold in the outer JSON.
+    let mpk = if let Some(authority) = &rec.authority {
+        rec.mpk.with_authenticated_roster(
+            *rec.master_key_id,
+            authority
+                .threshold
+                .try_into()
+                .map_err(|_| "invalid threshold")?,
+            authority.members.len(),
+        )?
+    } else {
+        rec.mpk.clone()
+    };
+    let validated = crate::pq_vetkd::ValidatedVetKdMpk::try_new(mpk)?;
     Ok((height, rec, validated))
 }
 

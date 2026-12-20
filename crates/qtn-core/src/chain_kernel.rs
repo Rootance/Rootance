@@ -1675,6 +1675,9 @@ fn hash_vetkd_ct_and_tpk(h: &mut Sha3_256, ct: &PqVetKdCiphertext, tpk: &PqTrans
     hash_bytes(h, &ct.kem_packed);
     hash_bytes(h, &ct.encrypted_payload);
     sha3::Digest::update(h, *ct.aead_tag);
+    if let Some(id) = ct.beacon_master_key_id {
+        sha3::Digest::update(h, *id);
+    }
     hash_tpk(h, tpk);
 }
 
@@ -2865,6 +2868,35 @@ impl QueuedThresholdSyscall {
     }
 }
 
+/// Committee coordinates attested by the finalized receipt, independent of MPK issuance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
+pub struct VetKdDeliveryEpoch {
+    #[cbor(key = 1)]
+    pub master_key_id: ByteArray<32>,
+    #[cbor(key = 2)]
+    pub epoch: u64,
+    #[cbor(key = 3)]
+    pub threshold: u8,
+    #[cbor(key = 4)]
+    pub members: u8,
+    #[cbor(key = 5)]
+    pub roster_root: ByteArray<32>,
+}
+
+impl VetKdDeliveryEpoch {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.epoch == 0
+            || *self.master_key_id == [0; 32]
+            || !(2..=self.members.min(crate::pq_vetkd::MAX_VETKD_THRESHOLD as u8))
+                .contains(&self.threshold)
+            || self.members > 31
+        {
+            return Err("INVALID_VETKD_DELIVERY_EPOCH".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum ThresholdSyscallReceipt {
     CommitteeTestPassed {
@@ -2908,6 +2940,10 @@ pub enum ThresholdSyscallReceipt {
         identity: String,
         #[cbor(key = 5)]
         aggregated_share: AggregatedEncryptedVetKdShare,
+        /// Absent on historical receipts and the direct single-host simulator.
+        #[cbor(key = 16)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery_epoch: Option<VetKdDeliveryEpoch>,
     },
     X509CertificateIssued {
         #[cbor(key = 1)]
@@ -3008,6 +3044,7 @@ impl ThresholdSyscallReceipt {
                 enforced_scope,
                 identity,
                 aggregated_share,
+                delivery_epoch,
             } => {
                 sha3::Digest::update(&mut h, [0xB1]);
                 sha3::Digest::update(&mut h, call_id.to_be_bytes());
@@ -3017,6 +3054,12 @@ impl ThresholdSyscallReceipt {
                 sha3::Digest::update(&mut h, aggregated_share.share_count.to_be_bytes());
                 hash_bytes(&mut h, &aggregated_share.u_sum_packed);
                 hash_bytes(&mut h, &aggregated_share.v_sum_packed);
+                if let Some(ctx) = delivery_epoch {
+                    sha3::Digest::update(&mut h, *ctx.master_key_id);
+                    sha3::Digest::update(&mut h, ctx.epoch.to_be_bytes());
+                    sha3::Digest::update(&mut h, [ctx.threshold, ctx.members]);
+                    sha3::Digest::update(&mut h, *ctx.roster_root);
+                }
             }
             Self::X509CertificateIssued {
                 call_id,
@@ -4158,6 +4201,58 @@ impl QuantumTrustChain {
         }
     }
 
+    /// Select the registered MP12 publisher for a Simplex round. An active
+    /// ephemeral batch takes precedence. A gap uses the genesis MPK.
+    pub fn beacon_master_for_round(&self, round: u64) -> Option<&VetKdMasterRecord> {
+        if !self.threshold_accounting.uses_registered_beacon()
+            || self.active_beacon_batch_covers_base(round)
+        {
+            return None;
+        }
+        let scope = VetKdIdentityScope::BeaconRound { round };
+        self.vetkd_directory
+            .as_ref()?
+            .entries
+            .iter()
+            .find_map(|entry| {
+                if entry.status != crate::pq_vetkd::lifecycle::MasterLifecycleStatus::Active
+                    || entry.purpose.check_scope(&scope).is_err()
+                {
+                    return None;
+                }
+                self.vetkd_masters.get(&*entry.master_key_id)
+            })
+    }
+
+    fn check_beacon_route_change(
+        &self,
+        purpose: crate::pq_vetkd::lifecycle::Purpose,
+    ) -> Result<(), String> {
+        if !self.threshold_accounting.uses_registered_beacon()
+            || !matches!(purpose, crate::pq_vetkd::lifecycle::Purpose::Beacon { .. })
+        {
+            return Ok(());
+        }
+        let round = self.latest_strong_beacon_round.saturating_add(1);
+        if !self.active_beacon_batch_covers_base(round)
+            && purpose
+                .check_scope(&VetKdIdentityScope::BeaconRound { round })
+                .is_ok()
+            && (self
+                .beacon_buffer
+                .range((round, AccountId::MIN)..=(round, AccountId::MAX))
+                .next()
+                .is_some()
+                || self
+                    .pending_syscalls
+                    .iter()
+                    .any(|q| q.execution().is_some_and(|e| e.beacon_round == Some(round))))
+        {
+            return Err("BEACON_MASTER_ROUND_IN_PROGRESS".into());
+        }
+        Ok(())
+    }
+
     /// Returns whether periodic `StrongBeacon` collection/extraction is enabled.
     pub fn strong_beacon_enabled(&self) -> bool {
         (self.genesis_unix_ms > 0 && self.beacon_window_slots > 0) || self.beacon_window_blocks > 0
@@ -4334,6 +4429,11 @@ impl QuantumTrustChain {
         }
         if witness_free_replay && ciphertext.is_pruned_seed() {
             return Ok(());
+        }
+        if ciphertext.beacon_master_key_id
+            != self.beacon_master_for_round(round).map(|r| r.master_key_id)
+        {
+            return Err("BEACON_SEED_MASTER_MISMATCH".into());
         }
         if ciphertext.encrypted_payload.len() != 32 {
             return Err(format!(
@@ -5246,7 +5346,8 @@ impl QuantumTrustChain {
                     manifest: batch.manifest.clone(),
                 }
             }
-            SystemOp::RegisterVetKdMaster { .. } => {
+            SystemOp::RegisterVetKdMaster { master_record, .. } => {
+                self.check_beacon_route_change(master_record.purpose)?;
                 self.ensure_vetkd_handover_complete()?;
                 let legacy_k0_id = self.vetkd_mpk.master_key_id()?;
                 let threshold = vetkd_committee
@@ -5281,6 +5382,7 @@ impl QuantumTrustChain {
                     .map(|(_, t)| t)
                     .unwrap_or(self.vetkd_mpk.threshold)
                     .max(1);
+                self.check_beacon_route_change(rec.purpose)?;
                 BeaconOpPreflightKind::TransitionVetKdMasterStatus {
                     chain_height: self.height,
                     current_status: rec.status,
@@ -5408,6 +5510,7 @@ impl QuantumTrustChain {
     ) -> Result<(), String> {
         use crate::pq_vetkd::lifecycle::{MasterBudget, MasterLifecycleStatus, Purpose};
         self.ensure_vetkd_handover_complete()?;
+        self.check_beacon_route_change(rec.purpose)?;
         if rec.generation == 0 || rec.status != MasterLifecycleStatus::Active {
             return Err("INVALID_VETKD_MASTER_REGISTRATION_STATE".into());
         }
@@ -5557,11 +5660,12 @@ impl QuantumTrustChain {
         {
             return Err("INVALID_TRANSITION_HEIGHT".into());
         }
-        let current_status = self
+        let record = self
             .vetkd_masters
             .get(key_id)
-            .ok_or("UNKNOWN_VETKD_MASTER")?
-            .status;
+            .ok_or("UNKNOWN_VETKD_MASTER")?;
+        let current_status = record.status;
+        self.check_beacon_route_change(record.purpose)?;
         let has_open_orders = self.has_vetkd_open_orders(key_id);
         match (current_status, new_status) {
             (MasterLifecycleStatus::Active, MasterLifecycleStatus::ExtractOnly { sunset_height }) => {
@@ -10810,7 +10914,12 @@ impl QuantumTrustChain {
                     continue;
                 }
                 if let Some(round) = e.beacon_round {
-                    expired_beacons.push((round, call.enqueued_height(), e.beacon_seed_set_root));
+                    expired_beacons.push((
+                        round,
+                        call.enqueued_height(),
+                        e.beacon_seed_set_root,
+                        e.registered_hold.map(|_| e.context.key_id),
+                    ));
                 }
                 if e.registered_hold.is_some() {
                     let key = *e.context.key_id;
@@ -10903,9 +11012,9 @@ impl QuantumTrustChain {
             // Decide once, after all overdue holds and refunds have settled.
             // Even the records for expired rounds use this block's policy.
             accounting.begin_vetkd_block(new_height, &self.pending_syscalls)?;
-            for (round, enqueued_height, seed_set_root) in expired_beacons {
+            for (round, enqueued_height, seed_set_root, key) in expired_beacons {
                 self.retire_failed_strong_beacon_round(
-                    accounting.active_vetkd_master(),
+                    key.or_else(|| accounting.active_vetkd_master()),
                     round,
                     enqueued_height,
                     seed_set_root,
@@ -15383,6 +15492,7 @@ impl QuantumTrustChain {
                                 enforced_scope: rs,
                                 identity: ri,
                                 aggregated_share,
+                                delivery_epoch: None,
                                 ..
                             },
                             QueuedThresholdSyscall::VetKdDerive {
@@ -15507,6 +15617,7 @@ impl QuantumTrustChain {
                                     enforced_scope: enforced_scope.clone(),
                                     identity: identity.clone(),
                                     aggregated_share: agg,
+                                    delivery_epoch: None,
                                 })
                         }
                         QueuedThresholdSyscall::ThresholdX509Sign {
@@ -15701,6 +15812,9 @@ impl QuantumTrustChain {
                                     .filter(|_| witness_free_replay)
                                     .ok_or("BEACON_SEED_WITNESS_MISSING")?;
                                 if a.round != round
+                                    || a.master_key_id
+                                        != registered_key
+                                            .or_else(|| accounting.active_vetkd_master())
                                     || a.target_height != enqueued_h
                                     || a.resolved_height != new_height
                                     || a.resolved_timestamp_unix_ms != timestamp_unix_ms
@@ -15815,7 +15929,8 @@ impl QuantumTrustChain {
                                         weak,
                                         min_contributors,
                                         seed_set_root: ByteArray::new(actual_seed_set_root),
-                                        master_key_id: accounting.active_vetkd_master(),
+                                        master_key_id: registered_key
+                                            .or_else(|| accounting.active_vetkd_master()),
                                     },
                                 },
                             );
@@ -15972,7 +16087,9 @@ impl QuantumTrustChain {
                         .and_then(|ex| ex.beacon_round.map(|r| (r, ex.beacon_seed_set_root)))
                     {
                         self.retire_failed_strong_beacon_round(
-                            accounting.active_vetkd_master(),
+                            call.execution()
+                                .and_then(|ex| ex.registered_hold.map(|_| ex.context.key_id))
+                                .or_else(|| accounting.active_vetkd_master()),
                             round,
                             call.enqueued_height(),
                             frozen_root,
@@ -16084,7 +16201,20 @@ impl QuantumTrustChain {
             let next_round = staged_latest_strong_beacon_round.saturating_add(1);
             let ephemeral_batch_covers_next =
                 self.active_beacon_batch_covers(&staged_beacon_entries, next_round);
-            let budget_ready = if accounting.vetkd_due(new_height) {
+            let beacon_key = if simplex && !ephemeral_batch_covers_next {
+                self.beacon_master_for_round(next_round)
+                    .map(|rec| rec.master_key_id)
+            } else {
+                None
+            };
+            let round_master = if ephemeral_batch_covers_next {
+                None
+            } else {
+                beacon_key.or_else(|| accounting.active_vetkd_master())
+            };
+            let budget_ready = if beacon_key.is_some() {
+                true
+            } else if accounting.vetkd_due(new_height) {
                 accounting
                     .vetkd_budget()?
                     .map(|b| b.free())
@@ -16099,9 +16229,16 @@ impl QuantumTrustChain {
                     .is_some_and(|st| {
                         (!accounting.signed_genesis
                             || accounting.active(ThresholdKeySlot::VetKd, st.epoch))
-                            && !accounting.master.retired
-                            && accounting.master.used < accounting.master.limit
-                            && accounting.vetkd_epoch_remaining_slots(st.epoch) > 0
+                            && match beacon_key {
+                                Some(key) => staged_masters
+                                    .get(&*key)
+                                    .is_some_and(|rec| rec.beacon_ready(next_round, st)),
+                                None => {
+                                    !accounting.master.retired
+                                        && accounting.master.used < accounting.master.limit
+                                        && accounting.vetkd_epoch_remaining_slots(st.epoch) > 0
+                                }
+                            }
                     });
             let already_pending = newly_queued_syscalls.iter().any(|q| {
                 q.execution().is_some_and(|e| e.beacon_round.is_some())
@@ -16125,7 +16262,8 @@ impl QuantumTrustChain {
                     .filter(|((r, _), _)| *r == next_round)
                     .map(|((_, acct), rec)| (acct, rec))
                     .collect();
-            let empty_fast_path = accounting.vetkd_active() && buffered_for_next.is_empty();
+            let empty_fast_path =
+                (beacon_key.is_some() || accounting.vetkd_active()) && buffered_for_next.is_empty();
             if !empty_fast_path
                 && !vetkd_ready
                 && !ephemeral_batch_covers_next
@@ -16166,11 +16304,7 @@ impl QuantumTrustChain {
             {
                 // The legacy weak-round path also commits its canonical empty root.
                 self.retire_failed_strong_beacon_round(
-                    if ephemeral_batch_covers_next {
-                        None
-                    } else {
-                        accounting.active_vetkd_master()
-                    },
+                    round_master,
                     next_round,
                     new_height,
                     None,
@@ -16191,11 +16325,7 @@ impl QuantumTrustChain {
                 && elapsed >= window.saturating_mul(4).max(crate::threshold::TTL)
             {
                 self.retire_failed_strong_beacon_round(
-                    if ephemeral_batch_covers_next {
-                        None
-                    } else {
-                        accounting.active_vetkd_master()
-                    },
+                    round_master,
                     next_round,
                     new_height,
                     None,
@@ -16220,7 +16350,27 @@ impl QuantumTrustChain {
             {
                 let seed_set_root = compute_beacon_seed_set_root(next_round, &buffered_for_next);
                 let id = allocate_call_id(&mut staged_next_call_id)?;
-                let queued = if simplex {
+                let queued = if let Some(key) = beacon_key {
+                    let master = staged_masters
+                        .get_mut(&*key)
+                        .ok_or("UNKNOWN_VETKD_MASTER")?;
+                    let hold = crate::threshold::RegisteredHold::Scheduled;
+                    hold.hold(&mut master.budget)?;
+                    let mut call = QueuedThresholdSyscall::enqueue_strong_beacon(
+                        &self.chain_id,
+                        id,
+                        new_height,
+                        next_round,
+                        seed_set_root,
+                        &master.order_accounting(&accounting),
+                    )?;
+                    call.execution_mut()
+                        .as_mut()
+                        .ok_or("missing beacon execution")?
+                        .registered_hold = Some(hold);
+                    tx_dirty.vetkd_masters.insert(*key);
+                    call
+                } else if simplex {
                     accounting.hold_vetkd(new_height, false)?;
                     QueuedThresholdSyscall::enqueue_strong_beacon(
                         &self.chain_id,
@@ -16275,8 +16425,25 @@ impl QuantumTrustChain {
             newly_queued_syscalls.sort_by_key(QueuedThresholdSyscall::call_id);
             delivered_receipts.sort_by_key(ThresholdSyscallReceipt::call_id);
         }
-        if replay.is_some_and(|b| b.delivered_receipts != delivered_receipts) {
-            return Err("REPLAY_DIVERGED: inconsistent threshold receipts".into());
+        if let Some(block) = replay {
+            // Pre-context receipts have a distinct committed encoding. Preserve that
+            // encoding only when replaying an existing block. Live delivery always
+            // records the execution roster, and a present context must match exactly.
+            for (recorded, actual) in block.delivered_receipts.iter().zip(&mut delivered_receipts) {
+                if let (
+                    ThresholdSyscallReceipt::VetKdDerived {
+                        delivery_epoch: None,
+                        ..
+                    },
+                    ThresholdSyscallReceipt::VetKdDerived { delivery_epoch, .. },
+                ) = (recorded, actual)
+                {
+                    *delivery_epoch = None;
+                }
+            }
+            if block.delivered_receipts != delivered_receipts {
+                return Err("REPLAY_DIVERGED: inconsistent threshold receipts".into());
+            }
         }
         check_refund_headroom(
             &newly_queued_syscalls,
@@ -18878,6 +19045,7 @@ fn block_canonical_transaction_ids_cover_all_payloads() {
         kem_packed: vec![1].into(),
         encrypted_payload: vec![2].into(),
         aead_tag: ByteArray::new([3; 16]),
+        beacon_master_key_id: None,
     };
     let att = DAcmeReplicaAttestation {
         validator_id: 1,

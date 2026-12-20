@@ -238,6 +238,44 @@ impl VetKdMasterRecord {
         self.order_committee_for_generation(current, cutoff)
     }
 
+    /// A covered round waits for its own stock. It must never silently switch
+    /// to K0 after a validator has encrypted a seed for this master.
+    pub fn beacon_ready(&self, round: u64, state: &CommitteeEpochState) -> bool {
+        self.status == MasterLifecycleStatus::Active
+            && self
+                .purpose
+                .check_scope(&VetKdIdentityScope::BeaconRound { round })
+                .is_ok()
+            && state.key_slot == Slot::VetKd
+            && self.activated_epoch == state.epoch
+            && self.anchor_commitments.keys().eq(state.members.keys())
+            && !self.pair_commitments.is_empty()
+            && self.budget.scheduled >= ATTEMPTS
+            && self
+                .epoch_slots_used
+                .get(&state.epoch)
+                .copied()
+                .unwrap_or_default()
+                < self.pool_capacity()
+    }
+
+    pub fn check_beacon_order(&self, e: &PendingSyscallEntry) -> Result<(), String> {
+        match (self.purpose, e.beacon_round) {
+            (Purpose::Beacon { .. }, Some(round))
+                if e.registered_hold == Some(RegisteredHold::Scheduled)
+                    && e.beacon_seed_set_root.is_some()
+                    && e.context.key_id == self.master_key_id =>
+            {
+                self.purpose
+                    .check_scope(&VetKdIdentityScope::BeaconRound { round })
+            }
+            (Purpose::Beacon { .. }, _) | (_, Some(_)) => {
+                Err("INVALID_REGISTERED_BEACON_ORDER".into())
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) fn funding(
         &self,
         scope: &VetKdIdentityScope,
@@ -336,6 +374,7 @@ pub(crate) fn verify_registered_queue<'a>(
         let (rec, pending, pending_new) = held
             .get_mut(&e.context.key_id)
             .ok_or("UNKNOWN_VETKD_MASTER")?;
+        rec.check_beacon_order(e)?;
         let valid_source = match hold {
             RegisteredHold::Free => matches!(
                 rec.purpose,
@@ -347,13 +386,14 @@ pub(crate) fn verify_registered_queue<'a>(
                     && matches!(rec.status, MasterLifecycleStatus::ExtractOnly { .. })
             }
             RegisteredHold::Pooled => matches!(rec.purpose, Purpose::UtcLong { .. }),
-            RegisteredHold::Scheduled => matches!(rec.purpose, Purpose::Utc { .. }),
+            RegisteredHold::Scheduled => {
+                matches!(rec.purpose, Purpose::Utc { .. } | Purpose::Beacon { .. })
+            }
         };
         if !valid_source
             || matches!(rec.status, MasterLifecycleStatus::Retired { .. })
             || e.context.key_slot != Slot::VetKd
             || e.self_test.is_some()
-            || e.beacon_round.is_some()
         {
             return Err("INVALID_REGISTERED_VETKD_ORDER".into());
         }
@@ -381,6 +421,11 @@ pub struct VetKdPolicy {
     #[cbor(key = 2)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     live: Option<Holds>,
+    /// Committed by new genesis policies. Historical policies omitted this
+    /// field and their registered Beacon records never affected routing.
+    #[cbor(key = 3)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registered_beacon: Option<bool>,
 }
 
 // U and the epoch cursors remain authoritative in Accounting. Never maintain
@@ -393,6 +438,21 @@ struct Holds {
     maintenance: u64,
 }
 
+#[test]
+fn legacy_policy_preserves_k0_beacon_routing_and_encoding() {
+    let original = [0xa1, 1, 1];
+    let legacy: VetKdPolicy = cbor2::from_slice(&original).unwrap();
+    assert_eq!(legacy.registered_beacon, None);
+    assert_eq!(
+        cbor2::to_canonical_vec(&legacy).unwrap().as_slice(),
+        original
+    );
+    assert_eq!(
+        VetKdPolicy::at_height(1).unwrap().registered_beacon,
+        Some(true)
+    );
+}
+
 impl VetKdPolicy {
     pub fn at_height(height: u64) -> Result<Self, String> {
         if height == 0 {
@@ -401,6 +461,7 @@ impl VetKdPolicy {
         Ok(Self {
             activation_height: height,
             live: None,
+            registered_beacon: Some(true),
         })
     }
 }
@@ -452,6 +513,14 @@ impl Accounting {
         }
         b.maintenance = held.maintenance;
         Ok(Some(b))
+    }
+
+    pub(crate) fn uses_registered_beacon(&self) -> bool {
+        self.signed_genesis
+            && self
+                .vetkd_policy
+                .as_ref()
+                .is_some_and(|p| p.registered_beacon == Some(true))
     }
 
     pub fn vetkd_active(&self) -> bool {
