@@ -1,0 +1,178 @@
+use super::*;
+
+pub(super) fn keygen(args: &[String]) -> Result<(), String> {
+    let alg_in = get_opt(args, "--alg").unwrap_or_else(|| "mldsa65".to_string());
+    let out = get_opt(args, "--out").ok_or("keygen requires --out <key.json>")?;
+    let prefix = get_opt(args, "--prefix").unwrap_or_default();
+    let suffix = get_opt(args, "--suffix").unwrap_or_default();
+    let ignore_case = has_flag(args, "--ignore-case");
+    let threads: usize = get_opt(args, "--threads")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let vanity_filter = if !prefix.is_empty() || !suffix.is_empty() {
+        Some(VanityFilter::new(&prefix, &suffix, ignore_case)?)
+    } else {
+        None
+    };
+    let mut rng = os_seeded_rng();
+    let (cose_alg, alg_label, cred_id, pk_bytes, sk_hex, jwk) = match alg_in.to_lowercase().as_str()
+    {
+        "mldsa65" | "ml-dsa-65" | "-49" => {
+            let mut xi = [0u8; 32];
+            rng.fill(&mut xi);
+            let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&xi);
+            let pk_b = pk.into_bytes();
+            let cred_id = get_opt(args, "--cred-id").unwrap_or_else(|| "pq-key-1".into());
+            (
+                CosePasskeyAlg::MlDsa65PostQuantum,
+                "ML-DSA-65".to_string(),
+                cred_id,
+                pk_b.to_vec(),
+                hex::encode(sk.into_bytes()),
+                AcmeJwk::from_mldsa65_pk(&pk_b),
+            )
+        }
+        "es256" | "p256" | "-7" => {
+            let sk = loop {
+                let mut b = [0u8; 32];
+                rng.fill(&mut b);
+                if let Ok(k) = P256SigningKey::from_slice(&b) {
+                    break k;
+                }
+            };
+            let pk_sec1 = sk.verifying_key().to_sec1_point(true).as_bytes().to_vec();
+            let cred_id = get_opt(args, "--cred-id").unwrap_or_else(|| "es256-key-1".into());
+            let jwk = AcmeJwk::from_p256_sec1(&pk_sec1)?;
+            (
+                CosePasskeyAlg::Es256Classical,
+                "ES256".to_string(),
+                cred_id,
+                pk_sec1,
+                hex::encode(sk.to_bytes()),
+                jwk,
+            )
+        }
+        other => {
+            return Err(format!(
+                "unsupported --alg '{}' (use mldsa65 or es256)",
+                other
+            ))
+        }
+    };
+    let cred = PasskeyCredential {
+        webauthn_rp_id_sha256: None,
+        cred_id: cred_id.clone(),
+        alg: cose_alg,
+        public_key_bytes: pk_bytes.clone().into(),
+    };
+    let t0 = Instant::now();
+    let (acct_id, dnonce, attempts) = if let Some(ref filter) = vanity_filter {
+        mine_vanity_account_id(cose_alg, &pk_bytes, filter, threads)?
+    } else {
+        let id = try_derive_user_account_id(cose_alg, &pk_bytes, 0).map_err(|e| e.to_string())?;
+        (id, 0u128, 1u64)
+    };
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let kf = KeyFile {
+        version: 5,
+        cred_id,
+        alg: alg_label,
+        account_id: acct_id.to_base64url(),
+        derivation_nonce: dnonce.to_string(),
+        public_key_hex: hex::encode(&pk_bytes),
+        secret_key_hex: sk_hex,
+        cose_key_cbor_hex: hex::encode(cred.to_cose_key_cbor()?),
+        jwk,
+    };
+    kf.save(&out)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "savedTo": out,
+            "alg": kf.alg,
+            "credId": kf.cred_id,
+            "accountId": kf.account_id,
+            "accountIdU128": acct_id.to_u128().to_string(),
+            "accountIdHex": hex::encode(acct_id.to_bytes()),
+            "uxChecksum": acct_id.ux_checksum(),
+            "derivationNonce": kf.derivation_nonce,
+            "vanityAttempts": attempts,
+            "elapsedMs": elapsed_ms,
+            "jwkThumbprint": kf.jwk.rfc7638_thumbprint(),
+            "coseKeyCborBytes": kf.cose_key_cbor_hex.len() / 2,
+        }))
+        .unwrap()
+    );
+    Ok(())
+}
+
+pub(super) fn vanity(args: &[String]) -> Result<(), String> {
+    let prefix = get_opt(args, "--prefix").unwrap_or_default();
+    let suffix = get_opt(args, "--suffix").unwrap_or_default();
+    let ignore_case = has_flag(args, "--ignore-case");
+    let threads: usize = get_opt(args, "--threads")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let filter = VanityFilter::new(&prefix, &suffix, ignore_case)?;
+
+    if let Some(kp) = get_opt(args, "--key") {
+        let mut kf = KeyFile::load(&kp)?;
+        let alg = kf.cose_alg()?;
+        let pk_raw = hex::decode(&kf.public_key_hex).map_err(|e| e.to_string())?;
+        let t0 = Instant::now();
+        let (acct_id, dnonce, attempts) = mine_vanity_account_id(alg, &pk_raw, &filter, threads)?;
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        kf.account_id = acct_id.to_base64url();
+        kf.derivation_nonce = dnonce.to_string();
+        let out_path = get_opt(args, "--out").unwrap_or(kp);
+        kf.save(&out_path)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "savedTo": out_path,
+                "alg": kf.alg,
+                "accountId": kf.account_id,
+                "derivationNonce": kf.derivation_nonce,
+                "expectedAttempts": filter.expected_attempts() as u64,
+                "attempts": attempts,
+                "elapsedMs": elapsed_ms,
+            }))
+            .unwrap()
+        );
+    } else if let Some(pk_hex) = get_opt(args, "--pubkey") {
+        let alg_in = get_opt(args, "--alg").unwrap_or_else(|| "mldsa65".to_string());
+        let alg = match alg_in.to_lowercase().as_str() {
+            "mldsa65" | "ml-dsa-65" | "-49" => CosePasskeyAlg::MlDsa65PostQuantum,
+            "es256" | "p256" | "-7" => CosePasskeyAlg::Es256Classical,
+            other => {
+                return Err(format!(
+                    "unsupported --alg '{}' (use mldsa65 or es256)",
+                    other
+                ))
+            }
+        };
+        let pk_raw = hex::decode(pk_hex.trim()).map_err(|e| e.to_string())?;
+        let canonical_pk =
+            canonicalize_public_key_bytes(alg, &pk_raw).map_err(|e| e.to_string())?;
+        let t0 = Instant::now();
+        let (acct_id, dnonce, attempts) =
+            mine_vanity_account_id(alg, &canonical_pk, &filter, threads)?;
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "mode": "zero-private-key",
+                "alg": if alg == CosePasskeyAlg::MlDsa65PostQuantum { "ML-DSA-65" } else { "ES256" },
+                "accountId": acct_id.to_base64url(),
+                "derivationNonce": dnonce.to_string(),
+                "expectedAttempts": filter.expected_attempts() as u64,
+                "attempts": attempts,
+                "elapsedMs": elapsed_ms,
+            }))
+            .unwrap()
+        );
+    } else {
+        return Err("vanity requires --key <key.json> or --pubkey <hex>".into());
+    }
+    Ok(())
+}

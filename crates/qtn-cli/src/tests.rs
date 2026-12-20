@@ -1,0 +1,560 @@
+use super::*;
+
+#[test]
+fn vetkd_chain_id_online_checks_gateway_and_zero_deadline_expires_cleanly() {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}");
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("GET /chain/status HTTP/1.1"));
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let body = br#"{"chainId":"qtn-devnet-1"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+        }
+    });
+
+    let mismatch_args = vec!["--chain-id".into(), "qtn-wrong-9".into()];
+    let err = vetkd_chain_id(&mismatch_args, &url, false).unwrap_err();
+    assert!(err.contains("does not match gateway chain"), "{err}");
+
+    let ok_args = vec!["--chain-id".into(), "qtn-devnet-1".into()];
+    assert_eq!(
+        vetkd_chain_id(&ok_args, &url, false).unwrap(),
+        "qtn-devnet-1"
+    );
+    server.join().unwrap();
+
+    let err = match http_until("GET", &url, None, None, &[], Instant::now()) {
+        Ok(_) => panic!("expected expired deadline"),
+        Err(e) => e,
+    };
+    assert_eq!(err, "HTTP deadline expired");
+}
+
+#[test]
+#[ignore = "waits past the ordinary 90-second HTTP deadline on loopback"]
+fn synchronous_vetkd_waits_for_a_delayed_response_without_reposting() {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/pki/vetkd/derive", listener.local_addr().unwrap());
+    let (tx, rx) = mpsc::channel();
+    let client = std::thread::spawn(move || {
+        let _ = tx.send(post_vetkd_derive(&url, b"{}"));
+    });
+    let (mut stream, _) = listener.accept().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    {
+        let mut reader = BufReader::new(&mut stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "POST /pki/vetkd/derive HTTP/1.1\r\n");
+        loop {
+            line.clear();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let mut body = [0; 2];
+        reader.read_exact(&mut body).unwrap();
+        assert_eq!(&body, b"{}");
+    }
+    std::thread::sleep(Duration::from_secs(92));
+    stream
+        .write_all(
+            b"HTTP/1.1 503 Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nonce",
+        )
+        .unwrap();
+    drop(stream);
+    let response = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    assert_eq!(response.status, 503);
+    assert_eq!(response.body, b"once");
+    client.join().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+}
+
+#[test]
+fn account_tsa_and_beacon_fetch_use_the_same_proof_options() {
+    let args = ["--cbor", "--known-landmark", "7", "--omit-pks"].map(String::from);
+    for path in [
+        "/chain/account/id/proof",
+        "/pki/tsa/timestamp/00",
+        "/chain/randomness/12",
+    ] {
+        let (url, accept) = proof_request(path.into(), &args).unwrap();
+        assert_eq!(url, format!("{path}?known_landmark=7&omit_pks=1"));
+        assert_eq!(accept, "application/cbor");
+    }
+}
+
+#[test]
+fn mtc_prefers_tls_and_unpinned_inspection_requires_explicit_flag() {
+    let urls = ["http://dev".into(), "https://public".into()];
+    assert_eq!(mtc::preferred_mtc_log_prefix(&urls), Some("https://public"));
+    assert_eq!(
+        mtc::preferred_mtc_log_prefix(&urls[..1]),
+        Some("http://dev")
+    );
+    let guidance = parse_http_url("https://public").unwrap_err();
+    assert!(guidance.contains("--log-prefix http://") && guidance.contains("--url http://"));
+    assert!(
+        !load_cli_simplex_trust_bundle(&[])
+            .unwrap()
+            .verifier()
+            .allow_unpinned
+    );
+    assert!(
+        load_cli_simplex_trust_bundle(&["--allow-unpinned".into()])
+            .unwrap()
+            .verifier()
+            .allow_unpinned
+    );
+}
+
+#[test]
+fn trusted_validator_file_must_agree_with_its_digest() {
+    let file = std::env::temp_dir().join(format!("qtn-roster-{}.json", std::process::id()));
+    let args = ["--trusted-pk".to_owned(), file.display().to_string()];
+    let roster = [[7u8; 1952]];
+    let digest = compute_simplex_validator_set_digest(&roster);
+    for pin in [[0u8; 32], digest] {
+        let value = json!({
+            "validator_public_keys_hex": [hex::encode(roster[0])],
+            "consensus_pk_digest_hex": hex::encode(pin),
+        });
+        fs::write(&file, value.to_string()).unwrap();
+        assert_eq!(load_cli_simplex_trust_bundle(&args).is_ok(), pin == digest);
+    }
+    fs::remove_file(file).unwrap();
+}
+
+fn first_header() -> qtn_core::block::SimplexHeader {
+    use qtn_core::block::{SimplexHeader, SIMPLEX_HEADER_VERSION};
+    use qtn_core::mtc_plants::MtcSingleLogFrontier;
+
+    let empty_frontier = MtcSingleLogFrontier::new(1);
+    SimplexHeader {
+        version: SIMPLEX_HEADER_VERSION,
+        chain_id: DEFAULT_CHAIN_ID.to_string(),
+        epoch: 0,
+        view: 2,
+        parent_view: 1,
+        parent_digest: [0x11; 32].into(),
+        proposer_validator_idx: 0,
+        proposer_account: AccountId::GATEWAY_PROPOSER,
+        height: 1,
+        timestamp_unix_ms: 1_750_000_002_000,
+        block_state_root: [0x22; 32].into(),
+        header_hash: [0x33; 32].into(),
+        state_root: [0x44; 32].into(),
+        parent_header_log_root: empty_frontier.root_hash().into(),
+        ct_mmb_root: [0x55; 32].into(),
+        tx_subtree_root: [0x66; 32].into(),
+        system_ops_subtree_root: [0x77; 32].into(),
+        receipts_subtree_root: [0x88; 32].into(),
+        witness_subtree_root: [0x99; 32].into(),
+        tx_count: 0,
+        system_op_count: 0,
+        block_entropy: [0xAA; 32].into(),
+        randao_reveal: [0xBB; 32].into(),
+        next_randao_commit: [0xCC; 32].into(),
+        latest_strong_beacon: [0xDD; 32].into(),
+        latest_strong_beacon_round: 0,
+        settled_strong_beacon: None,
+    }
+}
+
+#[test]
+fn verify_account_proof_offline_authenticates_all_simplex_tiers() {
+    use qtn_core::committee::{
+        encode_commonware_varint_u64, qtn_mldsa65_namespaced_payload, QTN_COMMONWARE_MLDSA65_CTX,
+        QTN_SIMPLEX_BASE_NAMESPACE,
+    };
+    use qtn_core::light_client::{test_stark_landmark, SimplexProofAuthCbor};
+    use qtn_core::state_delta::acct_state_key;
+
+    // Real one-account vector from storage_engine::tests::portable_qmdb_matches_native_across_graft_boundaries.
+    let id = AccountId::from_u128(1 << 80);
+    let mut header = first_header();
+    let root: [u8; 32] =
+        hex::decode("9f1a27c39099cfda522cb5fd16e293922edc42ae9304c6a09d0be32fb121e0c2")
+            .unwrap()
+            .try_into()
+            .unwrap();
+    header.state_root = root.into();
+    let proof = hex::decode(concat!(
+        "a169496e636c7573696f6ea201581d02a5015000000000000100000000000000",
+        "000000040105070a182a0b050258c6020c000000000000000000000000000000",
+        "000000000000000000000000000000000400028475d2c425784e24901ff9087b",
+        "a0cba593cfab173db627c3fdc2b0fc5254aa44f85121f2cb81025823a232d446",
+        "d446b8a6dd33b386e4daf13a509564fa75a11b00012c50785a40875293a2bbac",
+        "e907621c10bbc81775e43e53c485cd4100543c28159a4a5c463546fb19bf5e86",
+        "f6a3d5895f3a8d6ec7a0708eef94ecea0fb4604e8e52f2fa635111828e77bc88",
+        "fd38933ec749323a7c356734f2dee17035af5aefd1"
+    ))
+    .unwrap();
+    let mut env = SimplexStateProofCbor {
+        state_key: acct_state_key(&id).into(),
+        verifiable_proof_cbor: proof.into(),
+        target_header: header.clone(),
+        auth: SimplexProofAuthCbor::Landmark {
+            landmark_id: 1,
+            landmark_tree_size: 1,
+            inclusion_proof: vec![].into(),
+        },
+    };
+    let dir = std::env::temp_dir().join(format!("qtn-account-proof-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("proof");
+    let landmarks = dir.join("landmarks.cbor");
+    let roster = dir.join("validators.json");
+    let verify = |extra: &[&str]| {
+        let mut args = vec!["--proof".to_owned(), file.display().to_string()];
+        args.extend(extra.iter().map(|s| s.to_string()));
+        verify_cli_account_proof(&args, "")
+    };
+    let check = |report: Value| {
+        assert_eq!(report["status"], "VALID");
+        assert_eq!(report["accountId"], id.to_string());
+        assert_eq!(report["account"]["liquidUqtn"], 42);
+        assert_eq!(report["account"]["txNonce"], 7);
+        assert_eq!(report["exists"], true);
+    };
+    let (lm, pin) = test_stark_landmark(&header);
+    let anchor = verify_l1_landmark_record(&lm, None, Some(&pin)).unwrap();
+    let pin = hex::encode(pin);
+    fs::write(&landmarks, cbor2::to_canonical_vec(&vec![anchor]).unwrap()).unwrap();
+    let compact = cbor2::to_canonical_vec(&env).unwrap();
+    assert!(compact.len() < 1024);
+    fs::write(&file, compact).unwrap();
+    assert!(verify(&[]).is_err());
+    check(verify(&["--landmarks", landmarks.to_str().unwrap()]).unwrap());
+
+    // Exercise the gateway request and binary response through the same CLI entry point.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let response = fs::read(&file).unwrap();
+    let server = std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut request = BufReader::new(&socket).lines().map(Result::unwrap);
+        assert_eq!(
+            request.next().unwrap(),
+            format!("GET /chain/account/{id}/proof?known_landmark=1&omit_pks=1 HTTP/1.1")
+        );
+        let headers: Vec<_> = request.take_while(|s| !s.is_empty()).collect();
+        assert!(headers.iter().any(|s| s == "Accept: application/cbor"));
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/cbor\r\nContent-Length: {}\r\n\r\n",
+            response.len()
+        )
+        .unwrap();
+        socket.write_all(&response).unwrap();
+    });
+    let args = [
+        "--id",
+        &id.to_string(),
+        "--known-landmark",
+        "1",
+        "--omit-pks",
+        "--cbor",
+        "--landmarks",
+        landmarks.to_str().unwrap(),
+    ]
+    .map(String::from);
+    check(verify_cli_account_proof(&args, &url).unwrap());
+    server.join().unwrap();
+
+    env.auth = SimplexProofAuthCbor::Stark {
+        landmark: Box::new(lm),
+        inclusion_proof: vec![].into(),
+    };
+    fs::write(&file, cbor2::to_canonical_vec(&env).unwrap()).unwrap();
+    check(verify(&["--id", &id.to_string(), "--wots-root", &pin]).unwrap());
+    assert!(verify(&["--allow-unpinned", "--wots-root", &"00".repeat(32)]).is_err());
+
+    let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[0x76; 32]);
+    let pk = pk.into_bytes();
+    let digest = compute_simplex_validator_set_digest(&[pk]);
+    let mut subject = vec![];
+    for n in [header.epoch, header.view, header.parent_view] {
+        encode_commonware_varint_u64(n, &mut subject);
+    }
+    subject.extend_from_slice(&header.simplex_digest());
+    let ns = [QTN_SIMPLEX_BASE_NAMESPACE, b"_FINALIZE"].concat();
+    let payload = qtn_mldsa65_namespaced_payload(&ns, &subject);
+    let signature = sk.try_sign(&payload, QTN_COMMONWARE_MLDSA65_CTX).unwrap();
+    env.auth = SimplexProofAuthCbor::Mldsa65 {
+        validator_set_digest: digest.into(),
+        validator_pks: vec![pk.to_vec().into()],
+        ancestry_proof: None,
+        signatures: vec![(0, signature.to_vec().into())],
+    };
+    let body = json!({
+        "proof_format": "qmdb-current-v8",
+        "simplexHeaderCborHex": hex::encode(cbor2::to_canonical_vec(&header).unwrap()),
+        "simplexAuthCborHex": hex::encode(cbor2::to_canonical_vec(&env.auth).unwrap()),
+        "state_root_hex": hex::encode(root),
+        "state_key_hex": hex::encode(*env.state_key),
+        "anchor_height": 1,
+        "verifiable_proof_cbor_hex": hex::encode(&env.verifiable_proof_cbor),
+        "accountId": "forged", "exists": false, "account": {"liquidUqtn": 123456},
+    });
+    fs::write(&file, body.to_string()).unwrap();
+    assert_eq!(verify(&[]).unwrap_err(), "SIMPLEX_PROOF_UNPINNED");
+    assert_eq!(verify(&["--allow-unpinned"]).unwrap()["status"], "UNPINNED");
+    check(verify(&["--validator-set-digest", &hex::encode(digest)]).unwrap());
+    assert!(verify(&[
+        "--allow-unpinned",
+        "--id",
+        &AccountId::from_u128(1 << 81).to_string()
+    ])
+    .is_err());
+    if let SimplexProofAuthCbor::Mldsa65 { validator_pks, .. } = &mut env.auth {
+        validator_pks.clear();
+    }
+    let args = ["--trusted-pk", roster.to_str().unwrap()];
+    fs::write(
+        &roster,
+        json!({"validator_public_keys_hex":[hex::encode(pk)]}).to_string(),
+    )
+    .unwrap();
+    fs::write(&file, cbor2::to_canonical_vec(&env).unwrap()).unwrap();
+    check(verify(&args).unwrap());
+    env.verifiable_proof_cbor[30] ^= 1;
+    fs::write(&file, cbor2::to_canonical_vec(&env).unwrap()).unwrap();
+    assert_eq!(verify(&args).unwrap_err(), "QMDB_ROOT_MISMATCH");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn allow_unpinned_tofu_still_rejects_forged_or_empty_stark_landmarks() {
+    use qtn_core::light_client::FinalityCheckpointStatement;
+    let header = first_header();
+    let post_root = header.header_leaf_hash();
+    let forged_record = L1LandmarkRecord {
+        landmark_id: 1,
+        epoch: 0,
+        epoch_landmark_idx: 0,
+        tree_size: 1,
+        post_header_log_root: post_root.into(),
+        header,
+        prev_frontier_peaks: Vec::new(),
+        auth: L1LandmarkAuthProof::Stark {
+            statement: FinalityCheckpointStatement {
+                validator_set_root: [0x01; 32].into(),
+                checkpoint_digest: [0x02; 32].into(),
+                checkpoint_slot: 0,
+                quorum_threshold: 3,
+                tree_depth: 2,
+                slot_tree_depth: 11,
+                epoch_landmark_idx: 0,
+                validator_count: 4,
+            },
+            stark_proof: Vec::<u8>::new().into(),
+        },
+    };
+    let mut trust = CliSimplexTrustOwned::default();
+    assert!(
+        trust.read_landmark(&forged_record, true).is_err(),
+        "--allow-unpinned must still verify the STARK proof instead of accepting empty bytes"
+    );
+}
+
+#[test]
+fn verify_vetkd_key_accepts_wots_root_landmarks_and_reports_retired_k0() {
+    use qtn_core::chain_kernel::{EmissionEmaState, GasRateState};
+    use qtn_core::light_client::{
+        test_single_leaf_qmdb_inclusion_proof, test_stark_landmark, SimplexProofAuthCbor,
+    };
+    use qtn_core::pq_vetkd::run_pq_vetkd_dkg_with_rho;
+    use qtn_core::shamir::setup_pairwise_prf_network;
+    use qtn_core::state_delta::{encode_global_value, global_state_key, GlobalEconomicsState};
+
+    let mut rng = os_seeded_rng();
+    let books = setup_pairwise_prf_network(3, &mut rng);
+    let (mpk, _) =
+        run_pq_vetkd_dkg_with_rho(1, 2, &[1, 2, 3], 1, &books, [0x59; 32], &mut rng).unwrap();
+    let key_id = mpk.master_key_id().unwrap();
+    let mpk_cbor = cbor2::to_canonical_vec(&mpk).unwrap();
+
+    let dir = std::env::temp_dir().join(format!("qtn-verify-vetkd-key-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let out_mpk = dir.join("mpk.cbor");
+    let landmarks_file = dir.join("landmarks.cbor");
+
+    for (retired, use_landmark) in [(false, false), (true, true)] {
+        let mut header = first_header();
+        let mut accounting = qtn_core::threshold::Accounting::genesis(key_id);
+        accounting.master.retired = retired;
+        let g = GlobalEconomicsState {
+            governed_dacme: None,
+            height: header.height,
+            last_block_timestamp_ms: header.timestamp_unix_ms,
+            total_liquid_and_locked_supply_uqtn: 0,
+            cumulative_burned_uqtn: 0,
+            cumulative_slashed_uqtn: 0,
+            total_gas_supply: 0,
+            g0: None,
+            qvsp: None,
+            cumulative_gas_minted: 0,
+            cumulative_gas_consumed: 0,
+            cumulative_gas_refunded: 0,
+            gas_rate: GasRateState::genesis(header.height),
+            emission_ema: EmissionEmaState::genesis(header.height),
+            validator_reward_carry_uqtn: 0,
+            signer_reward_carry_uqtn: 0,
+            next_call_id: 1,
+            threshold_accounting: accounting,
+            next_bundle_id: 1,
+            clock_genesis_unix_ms: 0,
+            genesis_unix_ms: 0,
+            fast_beacon: [0u8; 32].into(),
+            latest_strong_beacon: [0u8; 32].into(),
+            latest_strong_beacon_round: 0,
+            beacon_window_blocks: 30,
+            beacon_l1_validators: Vec::new(),
+            beacon_window_slots: 30,
+            active_beacon_round_start_height: 1,
+            active_beacon_round_start_slot: 0,
+            active_beacon_batch_id: None,
+            frozen_beacon: None,
+            seeded_beacon_round: None,
+        };
+        let g_key = global_state_key();
+        let g_val = encode_global_value(&g).unwrap();
+        let (state_root, qmdb_proof) = test_single_leaf_qmdb_inclusion_proof(&g_key, &g_val);
+        header.state_root = state_root.into();
+
+        let (lm, wots_pin) = test_stark_landmark(&header);
+        let anchor = verify_l1_landmark_record(&lm, None, Some(&wots_pin)).unwrap();
+        fs::write(
+            &landmarks_file,
+            cbor2::to_canonical_vec(&vec![anchor]).unwrap(),
+        )
+        .unwrap();
+
+        let auth = if use_landmark {
+            SimplexProofAuthCbor::Landmark {
+                landmark_id: 1,
+                landmark_tree_size: 1,
+                inclusion_proof: vec![].into(),
+            }
+        } else {
+            SimplexProofAuthCbor::Stark {
+                landmark: Box::new(lm),
+                inclusion_proof: vec![].into(),
+            }
+        };
+        let body = json!({
+            "legacyMasterKeyId": hex::encode(key_id),
+            "mpkCborHex": hex::encode(&mpk_cbor),
+            "anchor_height": header.height,
+            "state_root_hex": hex::encode(state_root),
+            "state_key_hex": hex::encode(g_key),
+            "verifiable_proof_cbor_hex": hex::encode(qmdb_proof),
+            "simplexHeaderCborHex": hex::encode(cbor2::to_canonical_vec(&header).unwrap()),
+            "simplexAuthCborHex": hex::encode(cbor2::to_canonical_vec(&auth).unwrap()),
+        })
+        .to_string();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let expected_path = if use_landmark {
+            format!(
+                "GET /pki/vetkd/keys/{}?known_landmark=1 HTTP/1.1",
+                hex::encode(key_id)
+            )
+        } else {
+            format!("GET /pki/vetkd/keys/{} HTTP/1.1", hex::encode(key_id))
+        };
+        let server = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut req = BufReader::new(&socket).lines().map(Result::unwrap);
+            assert_eq!(req.next().unwrap(), expected_path);
+            let _headers: Vec<_> = req.take_while(|s| !s.is_empty()).collect();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            socket.write_all(body.as_bytes()).unwrap();
+        });
+
+        let mut args = vec![
+            "vetkd".to_string(),
+            "verify-key".to_string(),
+            "--chain-id".to_string(),
+            header.chain_id.clone(),
+            "--key-id".to_string(),
+            hex::encode(key_id),
+            "--min-height".to_string(),
+            "1".to_string(),
+            "--out".to_string(),
+            out_mpk.display().to_string(),
+        ];
+        if use_landmark {
+            args.extend([
+                "--landmarks".to_string(),
+                landmarks_file.display().to_string(),
+                "--known-landmark".to_string(),
+                "1".to_string(),
+            ]);
+        } else {
+            args.extend(["--wots-root".to_string(), hex::encode(wots_pin)]);
+        }
+        let report = verify_cli_vetkd_key(&args, &url).unwrap();
+        server.join().unwrap();
+
+        assert_eq!(report["status"], if retired { "Retired" } else { "Active" });
+        assert_eq!(fs::read(&out_mpk).unwrap(), mpk_cbor);
+    }
+
+    // Reject missing trust or `--allow-unpinned`.
+    let unpinned_args = [
+        "vetkd",
+        "verify-key",
+        "--chain-id",
+        DEFAULT_CHAIN_ID,
+        "--key-id",
+        &hex::encode(key_id),
+        "--min-height",
+        "1",
+        "--out",
+        out_mpk.to_str().unwrap(),
+    ]
+    .map(String::from);
+    assert!(verify_cli_vetkd_key(&unpinned_args, "http://127.0.0.1:9").is_err());
+    let mut allow_flag = unpinned_args.to_vec();
+    allow_flag.push("--allow-unpinned".into());
+    assert!(verify_cli_vetkd_key(&allow_flag, "http://127.0.0.1:9").is_err());
+
+    fs::remove_dir_all(dir).unwrap();
+}
