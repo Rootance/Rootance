@@ -269,7 +269,7 @@ signed-passkey-tx = {
   2 => bstr .size 16,   ; sender (AccountId)
   3 => tstr,            ; cred_id
   4 => uint,            ; nonce
-  5 => any,             ; payload (SystemPrimitivePayload, struct-variant fields use integer keys 1..=94, 100 (qvsp-payload), 101..=104 (recovery-action), 147 (app_read_deps), 148 (org_claim_ref) and 149 (validity_days_override): BurnQtnForGas 30..=32, TransferGas 12 & 33, SetReserveGasRateVote 34, shortlived 35, dacme_attestations 29, committee/reshare/dispute/protocol-21 keys 36..=73; DeriveVetKdIdentityKey uses key 80 = VetKdIdentityScope, key 81 = sub_identity, key 18 = PqTransportPublicKey, and key 29 = optional dacme_attestations with signing-preimage discriminator 0x23; CallAppVaultDerive uses keys 16..=18; CallTimelockDerive uses keys 17..=19; RegisterMtcCert uses key 82 = optional DER SubjectPublicKeyInfo spki_der; SubmitBeaconSeed uses keys 83 and 17 (50 Gas); AnchorTimestampDigest uses key 91 = 32-byte digest (1 Gas, discriminator 0x29); ClaimUnbonded & ClaimStakingRewards are unit variants)
+  5 => any,             ; payload (SystemPrimitivePayload, struct-variant fields use integer keys 1..=94, 100 (qvsp-payload), 101..=104 (recovery-action), 105 (G0 new validator), 147 (app_read_deps), 148 (org_claim_ref) and 149 (validity_days_override): BurnQtnForGas 30..=32, TransferGas 12 & 33, SetReserveGasRateVote 34, shortlived 35, dacme_attestations 29, committee/reshare/dispute/protocol-21 keys 36..=73; DeriveVetKdIdentityKey uses key 80 = VetKdIdentityScope, key 81 = sub_identity, key 18 = PqTransportPublicKey, and key 29 = optional dacme_attestations with signing-preimage discriminator 0x23; CallAppVaultDerive uses keys 16..=18; CallTimelockDerive uses keys 17..=19; RegisterMtcCert uses key 82 = optional DER SubjectPublicKeyInfo spki_der; SubmitBeaconSeed uses keys 83 and 17 (50 Gas); AnchorTimestampDigest uses key 91 = 32-byte digest (1 Gas, discriminator 0x29); ClaimUnbonded & ClaimStakingRewards are unit variants)
   6 => bstr,            ; signature (COSE_Sign1 or Q4 assertion bytes)
   ? 7 => qvsp-witness   ; only for extra signers or device PoPs
 }
@@ -449,14 +449,14 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; key 23 = mtc_last_landmark_unix, key 24 = pending_settled_mtc_orders), raw bstr (ByteBuf / ByteArray<N>)
 ; for all binary/hash/sig fields, leaf-only X.509 DER for issued certificates (key 16; single-cert PEM preserved for MTCs),
 ; Module-MP12 / KoalaBear schemas (schema_version resets to 1 at public testnet genesis), omitted zero/empty defaults,
-; AccountStateRepr keys 1..=14 and 24..=30 (is_l2_signer = 14, randao_nonce = 24, randao_commit = 25, unbond_unlock_unix_ms = 26, locked_storage_gas = 27, guardian_policy_ref = 28, pending_recovery = 29, recovery_frozen_until_unix_ms = 30), AcmeAuthzRepr key 12 = caa_checked_unix,
+; AccountStateRepr keys 1..=14 and 24..=31 (is_l2_signer = 14, randao_nonce = 24, randao_commit = 25, unbond_unlock_unix_ms = 26, locked_storage_gas = 27, guardian_policy_ref = 28, pending_recovery = 29, recovery_frozen_until_unix_ms = 30, stake_sheet = 31), AcmeAuthzRepr key 12 = caa_checked_unix,
 ; GasRateStateRepr keys 1..=8 (reserve_epoch = 6, reserve_rate_uqtn = 7, window_open_height = 8),
 ; ServiceStakedPosSeal keys 1..=7 (randao_reveal = 6, next_randao_commit = 7),
 ; QtnSimplexBlock keys 1..=23 (randao_reveal = 14, next_randao_commit = 15, latest_strong_beacon = 16, latest_strong_beacon_round = 17, settled_strong_beacon = 18, chain_id = 19, header = 20, canonical_sys_ops = 21, canonical_txs = 22, detached_witnesses = 23),
 ; VetKdIdentityScope variants: AccountPrivate { 1 => account }, VerifiedDomain { 2 => tstr }, TimeLock { 3 => uint }, TimeLockUnixSec { 4 => uint }, BeaconRound { 5 => uint } (reserved for consensus StrongBeacon), AppStateGuarded (qvsp-app-scope),
 ; FinalizedBlockSummaryRepr keys 1..=35 (key 5 = state_root, key 6 = block_mmb_root,
 ; key 7 = block_state_root, 28 = timestamp_unix_ms, 29 = gas_refunded, 30 = emission_slots,
-; 31 = ct_mmb_root, 32 = system_ops_root, 33 = system_op_kinds, 34 = randao_reveal, 35 = next_randao_commit), and ChainLedgerSnapshotRepr keys 1..=51
+; 31 = ct_mmb_root, 32 = system_ops_root, 33 = system_op_kinds, 34 = randao_reveal, 35 = next_randao_commit), and ChainLedgerSnapshotRepr keys 1..=53
 ; (pending_syscalls = 15, total_gas_supply = 16, cumulative_gas_minted = 17,
 ; cumulative_gas_consumed = 18, gas_rate = 19, emission_ema = 20, reserve_rate_votes = 21,
 ; cumulative_gas_refunded = 22, identity_registry = 23, clock_genesis_unix_ms = 24,
@@ -469,7 +469,7 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; genesis_unix_ms = 34, fast_beacon = 35, latest_strong_beacon = 36, latest_strong_beacon_round = 37,
 ; beacon_window_blocks = 38, beacon_buffer = 39, beacon_entries = 40,
 ; beacon_l1_validators = 41, beacon_window_slots = 42, active_beacon_round_start_height = 43, active_beacon_round_start_slot = 44, header_log_peaks = 45, header_log_tree_size = 46,
-; active_beacon_batch_id = 47, vetkd_masters = 48, vetkd_directory = 49, qvsp = 50, app_rows = 51).
+; active_beacon_batch_id = 47, vetkd_masters = 48, vetkd_directory = 49, qvsp = 50, app_rows = 51, g0_cutover = 52, stake_rows = 53).
 ; SystemPrimitivePayload keys 57..=64 cover online signing dispute transactions:
 ; OpenSigningDispute (57..=61), RespondSigningDispute (62..=64), FinalizeSigningDispute;
 vetkd-ibe-ciphertext = {
@@ -508,6 +508,52 @@ vetkd-ibe-ciphertext = {
 ; A validator checks its local WOTS root before starting the actor. Quorum certificates cover other epochs.
 ; dACME attestations in a user transaction must be ordered strictly by (domain, validator_id) and all belong to the active roster.
 ```
+
+### G0 stake accounting
+
+[Activation and accounting](qvsp.md#g0-stake-accounting) are independent of the application schedule. Before H the mempool and block executor reject these three signed `POST /chain/tx` actions. Each costs 1 Gas after activation. Amounts on the wire are positive µQTN. The signing preimage continues the normal passkey prefix with `0x2f || amount_be64`, `0x30 || amount_be64` or `0x31 || from16 || to16 || amount_be64` respectively.
+
+```cddl
+g0-action = { "BondL2SignerStake": { 13 => uint } }
+          / { "InitiateL2Unbond": { 13 => uint } }
+          / { "RedelegateStake": { 13 => uint, 14 => account, 105 => account } }
+g0-days = { ? 1 => [1*16 [uint, uint]] }
+g0-source = "L1ValidatorSelf" / "L2SignerSelf" / { "Delegated": { 1 => account } }
+g0-previous = { 1 => account, 2 => uint, 3 => uint, 4 => uint }
+g0-tranche = { 1 => g0-source, 2 => uint, 3 => uint, 4 => uint, ? 5 => g0-previous }
+g0-cursor = { 1 => [uint, uint], 2 => uint, 3 => uint }
+g0-sheet = { ? 1 => uint, ? 2 => g0-days, ? 3 => uint, ? 4 => uint, ? 5 => uint,
+             ? 6 => g0-days, ? 7 => [*8 g0-tranche], ? 10 => g0-cursor, ? 11 => g0-cursor }
+g0-lot = { 1 => uint, 2 => g0-days, ? 3 => g0-previous }
+g0-window-id = { 1 => uint, 2 => uint }
+g0-observation = { 1 => g0-window-id, 2 => uint, 3 => uint, 4 => 1..604800000 }
+g0-sources = { 1 => uint, 2 => uint, 3 => g0-days, 4 => [*8 g0-tranche] }
+g0-mapping = { 1 => { * account => g0-sources },
+               2 => { * [account, account] => g0-days }, 3 => [*8 g0-observation] }
+g0-cutover = { 1 => uint, 2 => bstr .size 32, 3 => g0-mapping, 4 => bstr .size 32 }
+g0-object = "Global" / { "SelfBond": { 1 => account } } / { "Inbound": { 1 => account } }
+          / { "Edge": { 2 => account, 3 => account } }
+g0-row = { "Delegation": { 1 => account, 2 => account, 3 => { 1 => [1*8 g0-lot] } } }
+       / { "Checkpoint": { 4 => g0-window-id, 5 => g0-object, 6 => { 1 => uint, 2 => uint } } }
+g0-pool = { 1 => [uint, uint], 2 => uint, 3 => uint, 4 => uint, 5 => uint }
+g0-window = { 1 => g0-observation, 2 => uint, 3 => uint, 4 => uint, 5 => uint, 6 => uint }
+g0-header = { 1 => uint, 2 => bstr .size 32, 3 => { 1 => uint, 2 => g0-days },
+              4 => g0-pool, 5 => g0-pool, 6 => [*8 g0-window] }
+```
+
+| Record | Integer keys in order |
+| --- | --- |
+| `ACCT` key 31 | L1 self, its daily slots, L2 self, outbound, inbound, inbound slots, cooling tranches. Keys 8–9 are reserved. Keys 10–11 are the validator and signer cursors, each storing paid index [high, low], fraction and accrued whole units. |
+| Tranche and predecessor | Source, amount, unlock milliseconds, unlock height, optional former liability. Liability carries former validator, move height, expiry height and expiry milliseconds. Day pairs are strictly ascending UTC day and amount. |
+| `GLOBAL` key 41 and reward ledger key 4 | Activation height, plan commitment, global L1 weight and history, validator and signer pools, windows. Each pool stores index [high, low], division remainder, outstanding reserve, weight and holder count. |
+| Window | Observation, start and exclusive end in milliseconds, snapshot day, mature denominator, checkpoint count. Observation fields are [instance, proposal] as a keyed map, height, zero-based accepted ordinal and duration. |
+| Snapshot keys 52–53 | Trusted cutover (also static anchor key 15) and an array of tagged row byte strings. Cutover fields are H, parent header hash, mapping and accepted audit digest. Mapping holds per-owner L1, L2, history and cooling, per-edge history and optional test observations (empty array by default). |
+
+Empty sets of slots, zero amounts and untouched cursors are omitted inside a sheet. An empty sheet encodes as `a0`. When a sheet is present, the account digest appends `QTN-G0-SHEET-V1|` and the length-prefixed ordered CBOR sheet before any recovery extension. See [wire vectors](../crates/qtn-core/src/tests/qvsp/g0.rs) for exact action bytes and signing digests.
+
+The [audit](../crates/qtn-core/src/stake/migration.rs) takes SHA3-256 over `QTN-G0-CUTOVER-V1|`, the canonical sorted legacy edge list, then the canonical tuple of chain ID, H, parent, last timestamp, genesis time, mapping, sorted active signer IDs and checklist with a zeroed digest. The header commits SHA3-256 over `QTN-G0-PLAN-V1|` and the canonical accepted cutover. `DELEG` keeps the same two-account key and gains tag `0x17`. `STKCP` hashes the canonical pair `[window-id, object]` under its namespace and uses `0x18`. Its frozen value contains principal and mature balance. Tagged rows are limited to 4,096 bytes.
+
+Standalone account JSON exposes `stakeSheet`, `unbondUnlockUnixMs` and the combined whole-unit `pendingStakingRewards`. Validator account JSON uses `stake_sheet`. Before H the sheet is absent or null. Verify indexed entitlement with matching `ACCT`, `GLOBAL` and legacy `REWARD` inclusion or exclusion at one finalized height. The legacy reward row alone covers only unpaid pre-cutover rewards. `UNBOND_SLOTS_FULL` leaves all sources unchanged.
 
 ### QVSP
 

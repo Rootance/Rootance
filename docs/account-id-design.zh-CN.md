@@ -237,7 +237,8 @@ flowchart LR
 - **纯 BME 单跳 `Gas`**：`minted_gas: u64`（可转 1 次，由 `BurnQtnForGas` 100% 永久销毁 `QTN` 铸入）与 `received_gas: u64`（0 跳、仅可消费，由 `TransferGas` 转入；消费时**优先**于 `minted_gas`）。所有账户权利平等；质押**不**赠送免费 `Gas`。
 - [QVSP](qvsp.zh-CN.md) 的 `locked_storage_gas` 使用键 27，零值省略。此余额不可消费或转赠，解锁时只退回 `received_gas`。账户查询的 `totalGas` 仅含可用余额。
 - [PQ-II](qvsp.zh-CN.md#pq-ii-设备登录与恢复) 为守护策略、未决换钥和否决冻结截止时间保留键 28–30。单一守护人与策略互斥。绑定 RP 的注册使用覆盖注册持有证明挑战的 Q4 断言。增添和恢复混合凭证都须出示两份签名。恢复后 16 字节账户 ID 不变。ACME JWS 仅接受未绑定 RP 的凭证。
-- **质押奖励**不是 `AccountState` 字段：奖励记入独立的 `StakingRewardLedger`（经 `QTN-STATE-V8|REWARD|` 命名空间承诺入 `state_root`），通过 `ClaimStakingRewards` 提取；`GET /chain/account/{id}` 以 `pendingStakingRewards`（`validatorUqtn`、`signerUqtn`）返回。
+- [G0](qvsp.zh-CN.md#g0-分源质押) 增加可选账户键 31，分别记录 L1 和 L2 本金、转出与转入委托、日期、解绑槽和两池分红游标。旧余额字段是可核对的投影。16 字节账户 ID 及其派生规则不变。
+- **质押奖励**在旧规则下按户记入 `REWARD`。G0 后该行保留旧账未领额，新增收益由质押表游标与 `GLOBAL` 指数共同确定。`GET /chain/account/{id}` 的 `pendingStakingRewards` 返回合并后的可领整单位（`validatorUqtn`、`signerUqtn`）。使用 `ClaimStakingRewards` 提取。
 - `derivation_nonce` 仅在开户时一次性校验，不常驻热状态 `AccountState`。
 
 ### 5.2 网关 `AcmeAccountMeta`（链下协议视图）
@@ -327,7 +328,7 @@ sequenceDiagram
 | `QTN-ACCOUNT-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP 载荷摘要 |
 | `QTN-COSE-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP `external_aad` |
 | `QTN-ACCT-V6\|` | `AccountState::canonical_hash()` |
-| `QTN-STATE-V8\|<NS>\|` | 统一 20 命名空间 `QtnStateDb` 状态键域分离前缀（[RFC-002](storage-architecture-rfc.zh-CN.md)） |
+| `QTN-STATE-V8\|<NS>\|` | 统一 21 命名空间 `QtnStateDb` 状态键域分离前缀（[RFC-002](storage-architecture-rfc.zh-CN.md)） |
 | `QTN-RANDAO-SEED-V1\|` / `QTN-RANDAO-SECRET-V1\|` / `QTN-RANDAO-COMMIT-V1\|` | 验证者无状态种子 `RANDAO` 派生与哈希承诺校验 |
 | `QTN-FAST-BEACON-V1\|` / `QTN-STRONG-BEACON-V1\|` / `QTN-RANDOM-TAPE-V1\|` | 逐块 `FastBeacon`、按轮次终局确认的 `StrongBeacon` 与 `derive_onchain_randomness` 派生 |
 | `QTN-VETKD-PUBLIC-TPK-SEED-V1\|` | 确定性公开 `RLWE-2048` 传输密钥对 `derive_public_transport_keypair` |

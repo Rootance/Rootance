@@ -161,6 +161,7 @@ impl PublicGenesis {
         if to_canonical_compact_vec(&snapshot)? != g.snapshot.as_slice()
             || snapshot.chain_id != chain_id
             || snapshot.height != 0
+            || snapshot.g0_cutover != g.anchor.g0_cutover
             || snapshot.header_log_tree_size != 0
             || !snapshot.header_log_peaks.is_empty()
             || snapshot.genesis_unix_ms == 0
@@ -211,7 +212,10 @@ impl PublicGenesis {
             );
             if derived != *account
                 || accounts.get(account).is_none_or(|a| {
-                    a.locked_bond_uqtn == 0
+                    a.validator_bond() == 0
+                        || snapshot.g0_cutover.as_ref().is_some_and(|p| {
+                            p.mapping.accounts.get(account).is_none_or(|m| m.l1_self == 0)
+                        })
                         || a.randao_nonce != 0
                         || *a.randao_commit == [0u8; 32]
                 })
@@ -271,7 +275,10 @@ impl PublicGenesis {
                 let acct = accounts.get(&id).ok_or("missing signer account")?;
                 if !r.active
                     || id.is_system_reserved()
-                    || acct.locked_bond_uqtn < MIN_L2_SIGNER_BOND_UQTN
+                    || acct.signer_bond() < MIN_L2_SIGNER_BOND_UQTN
+                    || snapshot.g0_cutover.as_ref().is_some_and(|p| {
+                        p.mapping.accounts.get(&id).is_none_or(|m| m.l2_self < MIN_L2_SIGNER_BOND_UQTN)
+                    })
                     || !acct.is_l2_signer
                     || !roles.insert(r.auth_pk)
                 {

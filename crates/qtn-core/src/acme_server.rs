@@ -6466,12 +6466,7 @@ fn state_proof_json_from_index(
 
 fn format_chain_account_json(chain: &QuantumTrustChain, acct_id: &AccountId) -> Option<Value> {
     let a = chain.accounts.get(acct_id)?;
-    let rewards = chain
-        .staking_rewards
-        .pending
-        .get(acct_id)
-        .copied()
-        .unwrap_or_default();
+    let rewards = chain.staking_reward_balance(acct_id).ok()?;
     let creds: Vec<Value> = a
         .credentials
         .values()
@@ -6491,10 +6486,10 @@ fn format_chain_account_json(chain: &QuantumTrustChain, acct_id: &AccountId) -> 
         })
         .collect();
     let dels: Vec<Value> = chain
-        .delegations
-        .iter()
-        .filter(|((d, _), _)| d == acct_id)
-        .map(|((_, v), &amt)| json!({ "validator": v, "amountUqtn": amt }))
+        .delegations_for(*acct_id)
+        .ok()?
+        .into_iter()
+        .map(|(v, amt)| json!({ "validator": v, "amountUqtn": amt }))
         .collect();
     Some(json!({
         "accountId": a.account_id,
@@ -6506,6 +6501,8 @@ fn format_chain_account_json(chain: &QuantumTrustChain, acct_id: &AccountId) -> 
         "txNonce": a.tx_nonce,
         "liquidUqtn": a.liquid_uqtn,
         "lockedBondUqtn": a.locked_bond_uqtn,
+        "stakeSheet": a.stake_sheet,
+        "unbondUnlockUnixMs": a.unbond_unlock_unix_ms,
         "delegatedUqtn": a.delegated_uqtn,
         "delegatedInAsValidatorUqtn": chain.validator_delegated_stake_uqtn(acct_id),
         "unbondingUqtn": a.unbonding_uqtn,

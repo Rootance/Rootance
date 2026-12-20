@@ -70,7 +70,7 @@ flowchart LR
 
 `APPC` 的值标签为 `0x15`，`APPR` 双槽共用 `0x16`。键前像先写所有者编码，再写大端 u16 长度和集合名。APPR 继续写槽号、大端 u16 长度和记录键。账户所有者编码为字节 1 加 16 字节账户 ID。系统所有者预留字节 2 加带长度前缀的机构名。名称匹配 `[a-z0-9][a-z0-9_-]{0,31}`，记录键长 1–128 字节。按统一状态域散列。记录携带自身键前像与实例号。含标签的完整值至多 4,096 字节。属性最多八项，合计编码至多 512 字节。
 
-状态键表共有 20 个命名空间和 22 个值标签。`VK` 仍占用 `0x12`、`0x13`、`0x14`。集合外层只有 `1 = spec`。两种记录外层均按 1–6 编码所有者、集合名、槽号、记录键、下表中对应的载荷和实例号。槽号须与载荷和散列键一致。
+状态键表共有 21 个命名空间和 24 个值标签。`VK` 仍占用 `0x12`、`0x13`、`0x14`。集合外层只有 `1 = spec`。两种记录外层均按 1–6 编码所有者、集合名、槽号、记录键、下表中对应的载荷和实例号。槽号须与载荷和散列键一致。
 
 | 载荷 | 规范映射键 |
 |---|---|
@@ -226,9 +226,50 @@ seed2 = HKDF-SHA512(independent_site_seed, salt2, "QTN-PQII-SITE-L2-V1|" || orig
 
 运行 `qtn-cli pq-ii vectors` 对照[公开向量](../sdks/pqii-vectors.json)。Rust、UniFFI 和浏览器 Worker 核对两种 ML-DSA 公钥摘要。[Swift](../sdks/swift/README.md) 独立核对盲化标签、主体和两种 HKDF 输出。JS 只能尽力清理缓冲区。实际部署 Worker 和 OIDC 组件仍须依托可信应用代码和独立的用户认证。
 
+## G0 分源质押
+
+G0 是独立的账本升级，默认关闭。Q0–Q4 均不依赖它。G0 记录可供后续投票核对的历史余额，尚未开放提案、代理投票或治理执行。无法查明本金来源或成熟历史的网络应保留原规则。
+
+### 核对与激活
+
+1. 固定 H−1 的终局区块头，清空待封存的系统操作后导出 `ChainLedgerSnapshot`，按可信网络状态验证快照。隔离测试网也可从新创世选择 H = 1。
+2. 生成规范 CBOR 编码的 [StakeMapping](../crates/qtn-core/src/stake/migration.rs)。逐户明确旧自绑中属于 L1 和 L2 的金额，标明每笔在途解绑的来源，提供 L1 自绑和**每条**委托边的日期记录。空日期表明确断言该笔本金已全部成熟。拆分旧解绑时各份都须保留原解锁毫秒和高度。程序可核对余额和日期，单凭汇总余额无法证明历史来源。
+3. 以父高度 1000 为例，运行 `qtn-cli stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001`。核对各户和全网本金、角色、转入与转出委托、截止时间、新旧权重、待领额、余数和两池余额。例如双重身份的 20 QTN 旧自绑可能在两池各按 20 计权。经确认分为 12 和 8 后，两池分别按 12 和 8 计权，本金合计仍为 20 QTN。分别检查在任签名者最低自绑与验证者名录。
+4. 独立复核后，将认可的 32 字节摘要传给 `snapshot.schedule_g0(h, mapping, approved_digest)?`。所有副本须使用同一份可信迁移计划和静态锚点。链上交易不能安装计划。计划上限为 256 KiB，H−1 的状态根保持原值。在 H 的执行覆盖层内再次核对父状态和清单，原键替换旧委托值，并将计划摘要纳入状态根。为 H 预留全量账户和委托边的重写开销。使用新数据目录，旧快照、密钥和日志须成套保留。
+
+### 本金归属与时间
+
+[账户键 31](api-reference.md#g0-stake-accounting) 的 `QtnStakeSheet` 是唯一质押来源。旧字段只投影自绑总额、转出委托、解绑总额及最晚截止时间。受托额不重复计入供应量。L1 资格看 L1 自绑，储备费率投票看 L1 自绑加受托，签名资格看 L2 自绑。增加签名质押不会自动登记签名者。
+
+| 签名操作 | G0 下的效果 |
+| --- | --- |
+| `BondStake` / `InitiateUnbond` | 增加 L1 自绑，或开始 14 天冷却。 |
+| `BondL2SignerStake` / `InitiateL2Unbond` | 增加签名者自绑，或开始 28 天冷却。双重身份也可分别操作。 |
+| `DelegateStake` / `UndelegateStake` | 增加委托，或按目标验证者开始 14 天冷却。 |
+| `RedelegateStake` | 转移可用份额并保留日期。14 天内记录原验证者责任，期间不得再转，提前解绑也保留原责任。 |
+| `ClaimUnbonded` | 领取已到期的份额，仍受信标结算和 L2 交割保证金约束。 |
+
+三项新增操作各收 1 Gas。每户最多 8 个解绑槽，只有来源和前任责任相同的槽可合并，高度和毫秒各取较晚值。槽满后新增来源会整笔回滚。每条活跃边最多 8 份。解锁依据 BFT 毫秒，只有无时钟测试快照才依据高度。L1 罚没只动 L1 自绑和相应在途份额，门限签名罚没只动 L2 自绑和相应在途份额。G0 记录委托责任来源。仅凭 Simplex 视图号无法确定发生违约时的委托边，因此不据此扣减第三方本金。
+
+### 两池分红与对账
+
+验证者池占 35%，按 L1 自绑加**转出**委托计权。签名者池占 40%，按标记为签名者的账户所持 L2 自绑计权。两池独立维护 Q64.64 指数。迁移时待领额和整单位余数原值结转。流入为 `r` 时，从余数释放 `min(carry, max(r, holders))`。总权重为零时，全部流入累加至余数，指数不变。有权重时，将 `((r + release) × 2^64 + 上次除法余数)` 除以总权重，商累加到指数，余数保留。例如 1 微 QTN 分给总权重 3，指数增加 6,148,914,691,236,517,205，留下 1 个缩放单位。
+
+调仓前先结算旧权重，经过的发行时隙按块初权重分配，变动账户随后从新指数起算。调仓和领取后各游标保留各自小数部分。只有 `ClaimStakingRewards` 可从池中转出整单位。每池余额等于未领旧账加指数应计储备加整单位余数。恢复时还会按缩放单位逐户核对应计额、小数和池内除法余数。[独立向量](../crates/qtn-core/src/stake/tests.rs) 逐块比较旧账舍入和新指数分配。由于小数可累积，每次可提取的整单位可能不同。
+
+### 历史权重
+
+可选观察计划仅用于测试。窗口在指定的已接受交易执行前开启，序号从零开始，过滤掉的交易不占序号。按 UTC 日 `d = floor(timestamp_ms / 86,400,000)` 计算，第 `s` 日入账的本金在 `s + 8` 日成熟。各来源保留 16 个日槽。移出时先扣该来源最近的日期，按实际移出的日期和金额同步各级汇总。
+
+首次变更或滚动日槽前，固定相应自绑、委托边、受托汇总和全网汇总的旧本金与成熟权重。新边记旧值零，删边保留检查点至到期。`stake_at` 仅对未变更对象回读当前值。例如成熟委托 100 撤出 30，原窗口仍计 100，新窗口计 70。全网成熟分母在开启窗口时固定。
+
+最多同时保留 8 个窗口，含待清理窗口。每个窗口最长 7 天。检查点达到 65,536 条时暂停开启新窗口，已有窗口继续记录解绑与罚没。到期立即停止读取，按窗口索引每块最多清理 64 条。[QMDB 测试](../crates/qtn-node/src/storage_engine/tests/g0.rs) 在重启后同时验证新边和旧检查点的证明。小规模测试结果不足以确认全网投票容量。
+
+[编码和清理测试](../crates/qtn-core/src/stake/tests.rs) 使用 16 个较大的日号和金额，日期表占 243 字节，含 8 份历史责任的委托边占 2,430 字节。8 个窗口、每窗口 11 个对象的检查点共 88 条，带标签的值合计 4,688 字节，不含键和数据库开销。到期后分两块清理 64 条和 24 条。
+
 ## 启用与兼容
 
-五个阶段均默认关闭。在隔离链确认创世承诺前配置初始 `ChainLedgerSnapshot`。所有副本都须对激活高度达成一致。单机网关的初始高度可能已包含 Root 和 ICA 的证书登记高度。以下示例在初始高度之后的第一个区块开启 Q0–Q2。Q3 还需按上文配置测试名录。
+五个应用阶段均默认关闭。在隔离链确认创世承诺前配置初始 `ChainLedgerSnapshot`。所有副本都须对激活高度达成一致。单机网关的初始高度可能已包含 Root 和 ICA 的证书登记高度。以下示例在初始高度之后的第一个区块开启 Q0–Q2。Q3 还需按上文配置测试名录。
 
 ```rust
 let first = snapshot.height.checked_add(1).ok_or("height overflow")?;
@@ -295,6 +336,7 @@ Q0 开启所有者模式，Q1 增加策略、蓝图、过户和生命周期，Q2
 
 ```bash
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo check --locked --workspace --all-targets
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-core -p qtn-cli -p qtn-node --lib --bin qtn-cli --test-threads=1 -E 'test(g0_)'
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-core --lib --test bft_clock_and_beacon -E 'test(qvsp) | test(multi_master_directory_lifecycle)'
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-cli qvsp
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-node --lib -E 'test(qvsp) | test(validator_rpc_serves_verifiable_state_and_mmb_proofs)'

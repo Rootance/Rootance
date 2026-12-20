@@ -20,6 +20,8 @@ use crate::identity::IdentityRegistration;
 use crate::mtc_plants::{CtCertRecord, Hash256, MtcCaTrack, MtcLogEntry};
 use crate::pq_vetkd::{PqVetKdCiphertext, PqVetKdMasterPublicKey};
 use crate::rewards::StakingRewardBalance;
+use crate::stake::{G0Header, StakeKey, StakeRow, TAG_STAKE_CHECKPOINT, TAG_STAKE_EDGE};
+pub use crate::stake::NS_STAKE_CHECKPOINT;
 use crate::stable_codec::{
     from_compact_slice, to_canonical_compact_vec, to_canonical_compact_vec_into,
 };
@@ -315,6 +317,9 @@ pub struct GenesisStaticAnchor {
     #[cbor(key = 14)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ica_transcript_pk_sha256: Option<ByteArray<32>>,
+    #[cbor(key = 15)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub g0_cutover: Option<Box<crate::stake::StakeCutover>>,
 }
 
 impl GenesisStaticAnchor {
@@ -352,6 +357,7 @@ pub struct PersistedCertState {
 /// (`REWARD`, `SYSCALL`, `RECEIPT`, `SYSOP`) so `GLOBAL` can never approach `QTN_STATE_MAX_VALUE_BYTES`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GlobalEconomicsState {
+    pub g0: Option<Box<G0Header>>,
     pub height: u64,
     pub last_block_timestamp_ms: u64,
     pub total_liquid_and_locked_supply_uqtn: u64,
@@ -802,6 +808,9 @@ struct GlobalEconomicsStateWire {
     #[cbor(key = 40)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     qvsp: Option<crate::qvsp::QvspEconomics>,
+    #[cbor(key = 41)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    g0: Option<Box<G0Header>>,
 }
 
 impl GlobalEconomicsState {
@@ -836,7 +845,11 @@ impl GlobalEconomicsState {
         if let Some(q) = self.qvsp {
             q.validate(self.height, self.total_gas_supply)?;
         }
+        if let Some(h) = &self.g0 {
+            h.validate(self.height, self.last_block_timestamp_ms)?;
+        }
         let wire = GlobalEconomicsStateWire {
+            g0: self.g0.clone(),
             qvsp: self.qvsp,
             height: self.height,
             last_block_timestamp_ms: self.last_block_timestamp_ms,
@@ -875,10 +888,14 @@ impl GlobalEconomicsState {
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, String> {
         let wire: GlobalEconomicsStateWire =
             cbor2::from_slice(bytes).map_err(|e| format!("decode GlobalEconomicsState: {e}"))?;
+        if let Some(h) = &wire.g0 {
+            h.validate(wire.height, wire.last_block_timestamp_ms)?;
+        }
         if let Some(q) = wire.qvsp {
             q.validate(wire.height, wire.total_gas_supply)?;
         }
         Ok(Self {
+            g0: wire.g0,
             qvsp: wire.qvsp,
             height: wire.height,
             last_block_timestamp_ms: wire.last_block_timestamp_ms,
@@ -1130,6 +1147,7 @@ pub fn encode_vetkd_directory_value(dir: &VetKdDirectorySummary) -> Result<Vec<u
 /// Decoded live entry from `QtnStateDb::stream_range(..)`.
 #[derive(Clone, Debug)]
 pub enum DecodedStateEntry {
+    Stake(StakeRow),
     Global(GlobalEconomicsState),
     App(crate::qvsp::AppValue),
     VetKdBudget(crate::pq_vetkd::lifecycle::MasterBudget),
@@ -1189,6 +1207,13 @@ pub fn decode_state_db_entry(
         return Err("corrupt QtnStateDb entry: empty value".into());
     };
     match tag {
+        TAG_STAKE_EDGE | TAG_STAKE_CHECKPOINT => {
+            let row = StakeRow::decode(raw)?;
+            if &row.key().state_key() != expected_key {
+                return Err("corrupt G0 stake key".into());
+            }
+            Ok(DecodedStateEntry::Stake(row))
+        }
         TAG_APP_COLLECTION | TAG_APP_RECORD => {
             let value = crate::qvsp::AppValue::decode(raw)?;
             if &value.key()? != expected_key {
@@ -1481,6 +1506,7 @@ pub struct ExternalBlockCommitments {
 /// lifecycle transition events for explorer/audit consumers).
 #[derive(Clone, Debug)]
 pub struct StateDelta {
+    pub stake_rows: BTreeMap<StakeKey, Option<StakeRow>>,
     pub app_rows: BTreeMap<Hash256, Option<crate::qvsp::AppValue>>,
     pub global_economics: GlobalEconomicsState,
     pub accounts: BTreeMap<AccountId, Option<PasskeyAccountState>>,
@@ -1513,6 +1539,29 @@ pub struct StateDelta {
 impl StateDelta {
     pub(crate) fn validate_app_keys(&self) -> Result<(), String> {
         let g = &self.global_economics;
+        if (g.g0.is_none() && !self.stake_rows.is_empty())
+            || (g.g0.is_some() && self.delegations.values().any(Option::is_some))
+        {
+            return Err("stake delta layout mismatch".into());
+        }
+        for (key, row) in &self.stake_rows {
+            if let Some(r) = row {
+                if r.key() != *key {
+                    return Err("invalid stake delta key".into());
+                }
+                r.encode()?;
+            }
+        }
+        for (id, a) in &self.accounts {
+            if let Some(a) = a {
+                a.check_projection()?;
+                if *id != a.account_id
+                    || (!id.is_system_reserved() && a.stake_sheet.is_some() != g.g0.is_some())
+                {
+                    return Err("stake delta projection mismatch".into());
+                }
+            }
+        }
         if !self.app_rows.is_empty()
             && !g
                 .qvsp
@@ -1556,6 +1605,13 @@ impl StateDelta {
                 _ => None,
             };
             writes.insert(deleg_state_key(d, v), val);
+        }
+        // At H the new typed edge replaces its legacy value at the same key.
+        for (key, opt) in &self.stake_rows {
+            writes.insert(
+                key.state_key(),
+                opt.as_ref().map(StakeRow::encode).transpose()?,
+            );
         }
         for (v, opt) in &self.reserve_rate_votes {
             let val = opt.map(|rate| encode_rvote_value(v, rate));
@@ -1988,6 +2044,7 @@ fn qvsp_state_registry_has_unique_namespaces_and_tags() {
         NS_BEACON,
         NS_APP_COLLECTION,
         NS_APP_RECORD,
+        NS_STAKE_CHECKPOINT,
         NS_VETKD_KEY,
     ];
     let tags = [
@@ -2013,10 +2070,12 @@ fn qvsp_state_registry_has_unique_namespaces_and_tags() {
         TAG_VETKD_DIRECTORY,
         TAG_APP_COLLECTION,
         TAG_APP_RECORD,
+        TAG_STAKE_EDGE,
+        TAG_STAKE_CHECKPOINT,
     ];
-    assert_eq!(std::collections::BTreeSet::from(namespaces).len(), 20);
+    assert_eq!(std::collections::BTreeSet::from(namespaces).len(), 21);
     assert_eq!(
         std::collections::BTreeSet::from(tags),
-        (1..=0x16).collect()
+        (1..=0x18).collect()
     );
 }

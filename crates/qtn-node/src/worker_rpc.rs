@@ -2229,7 +2229,7 @@ impl WorkerNetwork {
             let DecodedStateEntry::Account(a) = read(acct_state_key(account))? else {
                 return Err("missing bond".into());
             };
-            reg.active &= a.is_l2_signer && a.locked_bond_uqtn >= MIN_L2_SIGNER_BOND_UQTN;
+            reg.active &= a.is_l2_signer && a.signer_bond() >= MIN_L2_SIGNER_BOND_UQTN;
             regs.insert(*account, reg);
         }
         let (key_id, binding, check_next_slot) = match job {
@@ -2396,7 +2396,7 @@ impl WorkerNetwork {
         let DecodedStateEntry::Account(a) = read(acct_state_key(who))? else {
             return Err("no bond".into());
         };
-        if !a.is_l2_signer || a.locked_bond_uqtn < MIN_L2_SIGNER_BOND_UQTN {
+        if !a.is_l2_signer || a.signer_bond() < MIN_L2_SIGNER_BOND_UQTN {
             return Err("insufficient bond".into());
         }
         if let Some(ek) = target.transport_keys.get(&node) {
@@ -4480,6 +4480,7 @@ mod tests {
             cumulative_burned_uqtn: 0,
             cumulative_slashed_uqtn: 0,
             total_gas_supply: 0,
+            g0: None,
             qvsp: None,
             cumulative_gas_minted: 0,
             cumulative_gas_consumed: 0,

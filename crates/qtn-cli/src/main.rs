@@ -71,6 +71,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 mod ov_ev;
+mod stake;
 mod vetkd_delivery;
 mod vetkd_inputs;
 
@@ -818,6 +819,9 @@ COMMANDS:
   audit-smt
       Dump the Sparse Merkle CT transparency tree & revocation history.
 
+  stake-audit --snapshot <ledger.cbor> --mapping <sources.cbor> --height <H>
+      Review a trusted H-1 parent and print the G0 reconciliation without applying it.
+
   tx <SUBCOMMAND> --key <key.json> [--cbor]
       Sign & submit a COSE_Sign1 transaction (use --cbor for compact RFC 8949 binary CBOR):
         replenish-vetkd  --cbor-file <pool.cbor> (committee-approved capacity change)
@@ -830,6 +834,9 @@ COMMANDS:
                          (validator Passkey vote on next 24h epoch r_reserve floor, in QTN per 1 Gas)
         transfer         --to <22-b64url> --amount <QTN>
         bond             --amount <QTN>
+        bond-l2          --amount <QTN> (G0 signer collateral)
+        unbond-l2        --amount <QTN> (G0 signer cooldown)
+        redelegate       --validator <from> --to-validator <to> --amount <QTN> (G0)
         unbond           --amount <QTN>
         claim            (withdraw matured unbonding stake)
         claim-rewards    (withdraw pending validator / L2 signer staking rewards)
@@ -1402,6 +1409,7 @@ fn load_cli_simplex_trust_bundle(args: &[String]) -> Result<CliSimplexTrustOwned
 fn account_summary(a: &qtn_core::chain_kernel::AccountState) -> Value {
     json!({
         "liquidUqtn": a.liquid_uqtn,
+        "stakeSheet": a.stake_sheet,
         "lockedBondUqtn": a.locked_bond_uqtn,
         "delegatedUqtn": a.delegated_uqtn,
         "unbondingUqtn": a.unbonding_uqtn,
@@ -2081,6 +2089,7 @@ fn run() -> Result<(), String> {
         .to_string();
 
     match args[0].as_str() {
+        "stake-audit" => println!("{}", stake::audit(&args)?),
         "pq-ii" if args.len() == 2 && args[1] == "vectors" => {
             println!("{}", qtn_core::qvsp::pqii_vectors()?);
         }
@@ -2562,6 +2571,7 @@ fn run() -> Result<(), String> {
                         &get_opt(&args, "--amount").ok_or("transfer requires --amount")?,
                     )?,
                 },
+                "bond-l2" | "unbond-l2" | "redelegate" => stake::action(sub, &args)?,
                 "bond" => SystemPrimitivePayload::BondStake {
                     amount_uqtn: parse_qtn_to_uqtn(
                         &get_opt(&args, "--amount").ok_or("bond requires --amount")?,
@@ -4206,6 +4216,7 @@ mod tests {
                 cumulative_burned_uqtn: 0,
                 cumulative_slashed_uqtn: 0,
                 total_gas_supply: 0,
+                g0: None,
                 qvsp: None,
                 cumulative_gas_minted: 0,
                 cumulative_gas_consumed: 0,

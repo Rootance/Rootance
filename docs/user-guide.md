@@ -103,6 +103,18 @@ ALICE_ID=$(python3 -c 'import json; print(json.load(open("alice.json"))["account
 
 Stop the node with `Ctrl+C` and **restart it with the same `--data-dir ./my-qtn-devnet`**: the Root CA, balances, staking reward ledger, wall-clock slot clock, issued certificates, CRLs, MTC window id, the pending system-op journal and the per-replica WAL anti-replay tombstones are all restored.
 
+### Separate stake on a G0 test chain
+
+Confirm [G0 activation](qvsp.md#g0-stake-accounting) with the operator. Each new transaction costs 1 Gas. Amounts use decimal QTN. `bond` and `unbond` address L1, and a signer uses the explicit L2 commands. Redelegation preserves deposit dates and prevents moving the same lot for another 14 days.
+
+```bash
+qtn-cli tx bond-l2 --key key.json --amount 100
+qtn-cli tx unbond-l2 --key key.json --amount 1
+qtn-cli tx redelegate --key key.json --validator "$FROM" --to-validator "$TO" --amount 1
+```
+
+Inspect `stakeSheet` for individual deadlines. `tx claim` releases eligible tranches and `tx claim-rewards` pays accrued whole units. For an offline review of a height-1000 parent, `qtn-cli stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001` prints a reconciliation without applying the plan.
+
 ---
 
 ## 2. Core Concepts & Economics
@@ -125,7 +137,7 @@ QuantumTrust has no PoW mining. It uses **E-RoT (Equilibrium Root-of-Trust) serv
   - `15%` → MTC-CT archive & independent mirror co-signing pool
   - `7%` → compliance & audit treasury (`TREASURY_POOL`, hard cap `10%`, for Track A WebTrust/ETSI audits and HSMs)
   - `3%` → PKI mis-issuance insurance pool (`INSURANCE_POOL`, capped at **`5%`** of total supply; **overflow is burned automatically** and excluded from the EMA)
-  - Rewards are withdrawn with `tx claim-rewards` (`ClaimStakingRewards`); each reward pool balance always equals its total pending rewards plus a rounding carry. L2 signers register on-chain via `RegisterL2Signer`, while automated disbursements from the archive / treasury / insurance pools remain mainnet tasks.
+  - Rewards are withdrawn with `tx claim-rewards` (`ClaimStakingRewards`). Before G0 the pool balance equals total pending rewards plus carry. G0 uses separate L1 and L2 weights. Pool reconciliation also includes the fractional credits and division remainder held in indexed reserves. L2 signers register on-chain via `RegisterL2Signer`, while automated disbursements from the archive / treasury / insurance pools remain mainnet tasks.
 - **Risk-symmetric tiered staking and slashing (no veToken vote buying)**: self-bond (`bond`) and delegation (`delegate`) only secure PoS consensus and earn rewards; **they never grant free `Gas`**. L1 validator / delegation unbonding takes **14 days** (`UNBOND_COOLDOWN_MS`, enforced against physical BFT wall-clock `unbond_unlock_unix_ms`, or `604,800` slots on clockless test snapshots); L2 threshold-HSM signers (`is_l2_signer = true`) take **28 days**. Slashed stake is split `50%` permanently burned + `50%` into the `INSURANCE_POOL`.
 - If a live vetKD master still names you as an outgoing signer, `tx claim` can pay the excess over the minimum bond at maturity. Claim the remainder after handover or one day after maturity, whichever comes first. Inactive signers have no additional handover wait.
 

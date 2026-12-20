@@ -16,6 +16,8 @@ For [guarded QVSP extraction](qvsp.md#guarded-key-extraction), approval, samplin
 
 For [PQ-II](qvsp.md#pq-ii-device-login-and-recovery) first sync, the sender and any separate payer authenticate under the active Q4 device configuration. The order uses `AccountPrivate`, the original identity master and a fresh inline transport key. It requires no application read dependencies.
 
+Under [G0](qvsp.md#g0-stake-accounting), signer eligibility and the temporary vetKD handover reserve use only L2 self-bond and its own cooling tranche. L1 balances and delegations cannot fill a shortfall. The committee threshold and signing flow are unchanged.
+
 [Organization orders](qvsp.md#organization-claims-and-issuance) pin the claim at `AuthorizedOrderSpec` key 23. Holders pin the signed genesis registry and require same-root proofs of the current grant, template descriptor and claim. They independently check usage, CAA, fees, registration and the TBS clamped to the claim expiry. After delivery use certificate revocation and CRLs.
 
 ## Share handling

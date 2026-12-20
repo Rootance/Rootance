@@ -177,6 +177,8 @@ Profile P2 requires **no TEE attestation, no third-party vendor hardware, and no
 
 ## 4. Multi-Host Byzantine-Tolerant Architecture on Commonware
 
+For [G0](qvsp.md#g0-stake-accounting), pin the same reviewed mapping, H−1 header and cutover digest on every replica. Signed genesis also checks the mapped collateral of each role. At H, budget a one-time rewrite of user accounts and delegation values. Subsequent blocks track changed sheets, edges, checkpoints and the global reward indices through the same reversible state delta. A cold replica needs the matching static anchor.
+
 Integrating **Commonware** replaces the single-process consensus loop, localhost hub-and-spoke TCP RPC, and single-file snapshot store with modular, deterministically testable Rust primitives.
 
 ```mermaid

@@ -654,7 +654,7 @@ impl VerifiedHead {
                 return Err("missing signer bond".into());
             };
             reg.active &= a.is_l2_signer
-                && a.locked_bond_uqtn >= qtn_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN;
+                && a.signer_bond() >= qtn_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN;
             registrations.insert(*account, reg);
         }
         if let Some(t) = &e.self_test {
@@ -984,7 +984,7 @@ impl VerifiedHead {
             };
             if !reg.active
                 || !a.is_l2_signer
-                || a.locked_bond_uqtn < qtn_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN
+                || a.signer_bond() < qtn_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN
             {
                 return Err("ineligible rotation member".into());
             }

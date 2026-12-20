@@ -74,7 +74,7 @@ The ephemeral beacon driver uses joint custody. Dealing requires local pipes to 
 
 | Crate | Responsibility | Further reading |
 | --- | --- | --- |
-| [`qtn-core`](crates/qtn-core/README.md) | Ledger, account rules, certificate services and local simulator | [Protocol and Gas economics](docs/blueprint.md) · [Governance](docs/governance-and-roles.md) · [QVSP state, guarded extraction, organization claims and PQ-II recovery](docs/qvsp.md) |
+| [`qtn-core`](crates/qtn-core/README.md) | Ledger, account rules, certificate services and local simulator | [Protocol and Gas economics](docs/blueprint.md) · [Governance](docs/governance-and-roles.md) · [QVSP state, guarded extraction, organization claims and PQ-II recovery](docs/qvsp.md) · [G0 stake accounting](docs/qvsp.md#g0-stake-accounting) |
 | [`qtn-cli`](crates/qtn-cli/README.md) | Keys, transactions and offline proof verification | [Account IDs](docs/account-id-design.md) · [CLI commands](docs/user-guide.md#6-qtn-cli--passkey-account-reference) |
 | [`qtn-node`](crates/qtn-node/README.md) | `qtn-validator`, `qtn-signer` and `qtn-gateway` | [Storage and recovery](docs/storage-architecture-rfc.md) |
 | [`qtn-mpc`](crates/qtn-mpc/README.md) | Distributed key generation, signing and resharing | [Threshold protocol](docs/threshold-protocol-21.md) |

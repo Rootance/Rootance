@@ -26,6 +26,7 @@ pub mod signer;
 pub mod signing_batch;
 pub mod stable_codec;
 pub mod stash;
+pub mod stake;
 pub mod state_delta;
 pub mod storage;
 pub mod system_ops;
@@ -5260,6 +5261,7 @@ mod tests {
         assert!(AggregatedEncryptedVetKdShare::from_repr(bad_vetkd).is_err());
 
         let bad_acct = AccountStateRepr {
+            stake_sheet: None,
             locked_storage_gas: 0,
             account_id: None,
             credentials: BTreeMap::new(),

@@ -116,14 +116,15 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
   - **3% — PKI 误签保险池（`INSURANCE_POOL`）**（动态上限 `INSURANCE_POOL_CAP_BPS = 500` 即总供应量的 **`5%`**；达到上限后的**超额部分自动永久销毁**为 `insurance_overflow_burned_uqtn`，不计入 EMA 回收）。
 
 - **按槽位排放与奖励分发**：
-  - 区块高度即 **2 秒墙钟槽位**（`height = max(prev + 1, slot(now))`；突发出块最多领先墙钟 300 个槽位，否则返回 `BLOCK_RATE_LIMITED`）。每个区块按**实际经过的槽位数**支付 `R_base` 与销毁回收（单块最多 1,800 槽 = 1 小时），排放与时间挂钩而非与请求数挂钩，所有以区块计的参数（epoch、Gas 窗口、解押冷却、MTC 过期高度）因此恢复墙钟含义。
-  - 35% 份额计入 `VALIDATOR_POOL`，按每个质押者的 `locked_bond + delegated` 比例分配；40% 份额计入 `SIGNER_POOL`，按 `is_l2_signer` 账户的自质押比例分配。取整余数结转到下一块，始终满足 `池余额 == Σ 待领取 + 结转`；质押者通过 **`ClaimStakingRewards`**（`qtn-cli tx claim-rewards`）提取。
-  - 原型限制：分配为逐块即时计算（每块 `O(账户数)`，大规模网络需改为惰性奖励指数累加器）；L2 签名者已可通过链上 `RegisterL2Signer`（最低保证金 `MIN_L2_SIGNER_BOND_UQTN = 100 QTN`、28 天解押冷却）完成注册，硬件 HSM 远程证明与三池自动化支出逻辑属于主网待办；dACME 证明者不单独获得奖励。
+  - Simplex 区块高度连续递增。发行按经过的 2 秒 BFT 墙钟槽位计算，同槽后续区块不再发行。
+  - G0 前，35% 份额计入 `VALIDATOR_POOL`，按每个质押者的 `locked_bond + delegated` 比例分配；40% 份额计入 `SIGNER_POOL`，按 `is_l2_signer` 账户的自质押比例分配。取整余数结转到下一块，始终满足 `池余额 == Σ 待领取 + 结转`；质押者通过 **`ClaimStakingRewards`**（`qtn-cli tx claim-rewards`）提取。
+  - 旧账本逐块分配。L2 签名者已可通过链上 `RegisterL2Signer`（最低保证金 `MIN_L2_SIGNER_BOND_UQTN = 100 QTN`、28 天解押冷却）完成注册，硬件 HSM 远程证明与三池自动化支出逻辑属于主网待办；dACME 证明者不单独获得奖励。
+  - [G0](qvsp.zh-CN.md#g0-分源质押) 保持两池比例，分别按 L1 自绑加转出委托、签名者 L2 自绑计权。独立 Q64.64 指数保留小数。池余额等于未领旧奖励、指数应计储备与结转之和。按来源分别冷却，L1 和委托 14 天，L2 为 28 天，以 BFT 毫秒为准。
 
 - **风险对称分层质押（拒绝 veToken 贿选）**：
   - 自质押（`locked_bond_uqtn`）与委托质押（`delegated_uqtn`）仅用于共识安全、五池奖励分配与罚没担保，**不赠送免费 `Gas`**。
   - **L1 验证 / 委托解押冷却期**：**14 天**（`UNBOND_COOLDOWN_BLOCKS = 604,800` 块）；
-  - **L2 门限-HSM 签名者解押冷却期**：`AccountState.is_l2_signer = true`（参考最低自质押 `MIN_L2_SIGNER_BOND_UQTN = 100 QTN`）执行 **28 天**冷却期（`L2_SIGNER_UNBOND_COOLDOWN_BLOCKS = 1,209,600` 块），覆盖 CA 误签发现与审计取证窗口；后续委托解押取 `max()`，绝不缩短已生效的 28 天锁定；
+  - **L2 门限-HSM 签名者解押冷却期**：G0 前，`AccountState.is_l2_signer = true`（参考最低自质押 `MIN_L2_SIGNER_BOND_UQTN = 100 QTN`）执行 **28 天**冷却期（`L2_SIGNER_UNBOND_COOLDOWN_BLOCKS = 1,209,600` 块），覆盖 CA 误签发现与审计取证窗口；后续委托解押取 `max()`，绝不缩短已生效的 28 天锁定；
   - **去中心化软上限**：`OPERATOR_REWARD_CAP_BPS = 1_500`（单运维商 `15%` 奖励权重参考上限）；明确**拒绝 veToken 锁仓贿选**，防止公共信任根治理被短期流动性捕获；
   - **Slashing 罚没**：对双签、违规签发或恶意门限份额，**50% 永久销毁、50% 注入 `INSURANCE_POOL`**。
 
@@ -155,7 +156,7 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
 - **双层零预言机动态汇率控制器（`GasRateState`）**（纯整数确定性运算，无浮点、无外部法币预言机）：
   1. **下层保底汇率 `r_reserve`（`reserve_rate_uqtn`，防 35 小时冷启动跌穿）**：
      - 创世默认 `10,000 uQTN/Gas`（`0.01 QTN/Gas`），硬边界 `[100, 10_000_000] uQTN`。
-     - 验证者（`effective_stake = locked_bond + delegated_in > 0`）通过 **Passkey 签名的链上交易 `SetReserveGasRateVote { reserve_rate_uqtn }`** 随时表达成本底价预期；全网按 **BFT 质押加权 50% 中位数**聚合（抗 `< 1/3` 拜占庭极端报高/报低攻击），每 24h epoch（`43,200` 个墙钟槽）更新一次且单次限幅 **`±12.5%`**。
+     - 验证者（`effective_stake = validator_bond + delegated_in > 0`）通过 **Passkey 签名的链上交易 `SetReserveGasRateVote { reserve_rate_uqtn }`** 随时表达成本底价预期；全网按 **BFT 质押加权 50% 中位数**聚合（抗 `< 1/3` 拜占庭极端报高/报低攻击），每 24h epoch（`43,200` 个墙钟槽）更新一次且单次限幅 **`±12.5%`**。
      - **运维流程**：验证者查询 `GET /chain/status` / `GET /chain/reserve-votes` 并提交 `SetReserveGasRateVote`（命令行：`qtn-cli tx set-reserve-rate --rate <QTN>`），无需 SSH 或重启进程。*尚不支持*：平台 Passkey（通过 WebAuthn 的 Face ID / Touch ID）。WebAuthn 认证器签名的是 `authenticatorData || SHA-256(clientDataJSON)`，而非本链使用的 `COSE_Sign1` 交易载荷；WebAuthn 断言校验路径属于后续工作。
   2. **上层存量-流量双压动态调节（Stock-Flow Dual-Pressure，防贴近阈值静默囤积）**：
      - 按 `GAS_RATE_WINDOW_BLOCKS = 1,800` 个 2 秒墙钟槽（1 小时）结算一次。无墙钟测试才回退到块高。创世目标产能 `DEFAULT_TARGET_GAS_PER_WINDOW = 10,000 Gas/h`（单窗口铸造硬上限 `2×` = `20,000 Gas`）。
@@ -198,8 +199,8 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
 
 ### 4.1 区块、轻客户端与确定性重放（`RFC-002`）
 
-- **状态根**（`QTN-BLOCK-STATE-ROOT-V8|`）：链 ID、高度、出块时间、父哈希、统一状态根 `state_root`（覆盖 20 个 `QTN-STATE-V8|<NS>|` 命名空间的 `QtnStateDb::root()`）、`block_mmb_root`、`ct_mmb_root`（双轨 IETF PLANTS 高度-8 瓦片透明日志）、交易 / 待执行系统调用 / 回执根、总供应量、累计销毁、Gas 总量、铸造与保留汇率、退还 Gas、排放槽位数（`wall_slot_emission_slots`，`0..=1,800`）、系统操作根、出块随机熵 `block_entropy`（`FastBeacon`）与单块账务根（`QTN-BLOCK-ACCOUNTING-V8|`，同时承诺 `pos_seal.randao_reveal` 与 `next_randao_commit`）。轻客户端还会检查高度严格递增、时间戳单调、`emission_slots <= 1,800`（1 小时上限，同槽突发快块为 `0`）、退还量等于 `SyscallFailed` / `Expired` 回执之和，以及交易 / 系统操作根与区块体一致。
-- **统一状态树与 `QtnStateDb`（[RFC-002](storage-architecture-rfc.zh-CN.md)）**：退役旧版 `merkle.rs` `accounts_root`，收敛为 20 个域分离命名空间（`GLOBAL`、`ACCT`、`DELEG`、`RVOTE`、`CERT`、`IDENT`、`DACME`、`SIGNER`、`COMM`、`SLASH`、`REWARD`、`SYSCALL`、`RECEIPT`、`SYSOP`、`THIST`、`BBUF`、`BEACON`、`VK`、`APPC`、`APPR`，键格式 `Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`，运行于 `partitioned::p64k`），单根同时支持当前值包含证明（`KeyValueProof` / `Inclusion`）与不存在性证明（`ExclusionProof`）。
+- **状态根**（`QTN-BLOCK-STATE-ROOT-V8|`）：链 ID、高度、出块时间、父哈希、统一状态根 `state_root`（覆盖 21 个 `QTN-STATE-V8|<NS>|` 命名空间的 `QtnStateDb::root()`）、`block_mmb_root`、`ct_mmb_root`（双轨 IETF PLANTS 高度-8 瓦片透明日志）、交易 / 待执行系统调用 / 回执根、总供应量、累计销毁、Gas 总量、铸造与保留汇率、退还 Gas、排放槽位数（`wall_slot_emission_slots`，`0..=1,800`）、系统操作根、出块随机熵 `block_entropy`（`FastBeacon`）与单块账务根（`QTN-BLOCK-ACCOUNTING-V8|`，同时承诺 `pos_seal.randao_reveal` 与 `next_randao_commit`）。轻客户端还会检查高度严格递增、时间戳单调、`emission_slots <= 1,800`（1 小时上限，同槽突发快块为 `0`）、退还量等于 `SyscallFailed` / `Expired` 回执之和，以及交易 / 系统操作根与区块体一致。
+- **统一状态树与 `QtnStateDb`（[RFC-002](storage-architecture-rfc.zh-CN.md)）**：退役旧版 `merkle.rs` `accounts_root`，收敛为 21 个域分离命名空间（`GLOBAL`、`ACCT`、`DELEG`、`RVOTE`、`CERT`、`IDENT`、`DACME`、`SIGNER`、`COMM`、`SLASH`、`REWARD`、`SYSCALL`、`RECEIPT`、`SYSOP`、`THIST`、`BBUF`、`BEACON`、`VK`、`APPC`、`APPR`、`STKCP`，键格式 `Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`，运行于 `partitioned::p64k`），单根同时支持当前值包含证明（`KeyValueProof` / `Inclusion`）与不存在性证明（`ExclusionProof`）。
 - **轻客户端**：`GET /chain/account/{id}/proof`（及多机验证节点 `GET /rpc/account/{id}/proof`、`GET /rpc/cert/{smt_key_hex}/proof`、`GET /rpc/randomness/*`）返回账户/证书/随机信标状态、包含或不存在证明、最新区块头字段及其终局签名；`qtn-cli verify account-proof --consensus-pk-digest <hex>`（以及 `qtn-cli beacon verify` / `verify timestamp-token`）依次校验叶子 → `state_root` → `QTN-BLOCK-STATE-ROOT-V8|` → 签名。
 - **不再有块外状态变更**：非直接用户签名的网关与 Simplex 门限动作——全部 **17 类强类型 `SystemOp`**（`FaucetCredit`、`RegisterAccount`、`SeedSponsorAccount`、`MintGasByBurn`、`UpsertCertRecord`、`AppendMtcLogEntry`、`RevokeCertRecord`、`SetCertOwner`、`BindIdentity`、`SupersedeIdentity`、`RotateCredential`、`SlashValidator`、`SubmitBeaconSeed`、`AnchorTimestampDigest`、`ArchivePublicTimelockKey`、`Threshold` 与 `EnqueueGatewayOrder`）——先记入日志再封装入区块（`system_ops_root`）；网关手续费与其操作在同一区块中原子结算。
 - 已认证 L1 验证者通过 `SubmitBeaconSeed` 签名交易补交种子需支付 `50 Gas`，提议者系统操作免费。任意账户对同一摘要重复提交经认证的 TSA 请求均可免费获取原始锚点。

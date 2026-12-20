@@ -70,7 +70,7 @@ The proposer reserves room for 32 urgent transactions, including necessary nonce
 
 `APPC` has value tag `0x15`. Both `APPR` slots use `0x16`. The key prefix is the encoded owner and a big-endian u16 length followed by the slug bytes. Append the slot byte and a big-endian u16 length followed by the record key for APPR. An account owner is byte 1 followed by its 16 bytes. The system owner key codec reserves byte 2 followed by a length-prefixed authority slug. Slugs match `[a-z0-9][a-z0-9_-]{0,31}`. Keys contain 1–128 bytes. Hash under the standard state domain. Each record carries its own preimage and instance. The complete tagged value is limited to 4,096 bytes. The attributes occupy at most eight slots and 512 encoded bytes.
 
-The state registry now has 20 namespaces and 22 tags. `VK` still uses `0x12`, `0x13` and `0x14`. A collection wrapper has a single field, `1 = spec`. The two record wrappers use keys 1–6 for owner, slug, slot, record key, the matching payload below and instance ID. The slot byte must agree with the payload and hashed key.
+The state registry now has 21 namespaces and 24 tags. `VK` still uses `0x12`, `0x13` and `0x14`. A collection wrapper has a single field, `1 = spec`. The two record wrappers use keys 1–6 for owner, slug, slot, record key, the matching payload below and instance ID. The slot byte must agree with the payload and hashed key.
 
 | Payload | Canonical map keys |
 |---|---|
@@ -226,9 +226,50 @@ The [site verifier](../sdks/rust/src/pqii/delegation.rs) checks the signed origi
 
 Run `qtn-cli pq-ii vectors` against the [public fixture](../sdks/pqii-vectors.json). Rust, UniFFI and the browser worker derive both ML-DSA public key digests. [Swift](../sdks/swift/README.md) independently verifies the blind tag, subject and both HKDF outputs. JS buffer clearing is best effort. The test worker and local OIDC components require trusted application code and independent authentication in a deployment.
 
+## G0 stake accounting
+
+G0 is an independent, opt-in ledger upgrade. Q0–Q4 do not require it. It prepares historical balances for future voting. It grants no proposal, proxy or execution rights. Leave a network on its existing rules if the origin of a bond or the maturity of a deposit is unknown.
+
+### Review and activate
+
+1. Pin the finalized header at H−1, export its clean `ChainLedgerSnapshot` and verify it against the trusted network state. Drain pending system operations first. A new isolated genesis can instead choose H = 1.
+2. Prepare a canonical [StakeMapping](../crates/qtn-core/src/stake/migration.rs). For every bonded or cooling account, specify the L1 and L2 portions and each cooling source. Supply dated L1 history and a history for **every** delegation edge. An empty history explicitly certifies that all this principal is mature. Retain both original unlock coordinates in every split tranche. The implementation checks totals and dates. It cannot establish historical provenance from an aggregate balance.
+3. Run `qtn-cli stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001` for a parent at height 1000. Compare account and global principal, role, incoming and outgoing edges, deadlines, both weights, pending credits, carries and pool balances. An old 20 QTN dual-role bond may have earned on 20 in each pool. A reviewed 12/8 split now earns on 12 and 8, with exactly 20 QTN of collateral. Check active signer minima separately from the validator roster.
+4. After independent review, pass the approved 32-byte digest to `snapshot.schedule_g0(h, mapping, approved_digest)?`. Distribute the same trusted cutover and static anchor to every replica. No transaction can install a plan. The plan is bounded to 256 KiB and leaves the parent state root intact. At H the execution overlay checks the parent and reconciliation again, replaces legacy delegation values in place and commits the plan digest. Budget a full account and edge rewrite at H. Use a fresh data directory and retain the old snapshot, keys and journal together.
+
+### Ownership and timing
+
+[Account key 31](api-reference.md#g0-stake-accounting) holds the authoritative `QtnStakeSheet`. Legacy fields project combined self-bond, outgoing delegations, total cooling and latest deadlines. Do not add inbound stake to supply. L1 eligibility uses L1 self-bond, reserve-rate voting uses L1 self plus inbound, and signer eligibility uses L2 self-bond. Bonding does not register a signer.
+
+| Signed action | Effect under G0 |
+| --- | --- |
+| `BondStake` / `InitiateUnbond` | Add L1 self-bond or start its 14-day cooldown. |
+| `BondL2SignerStake` / `InitiateL2Unbond` | Add signer collateral or start its 28-day cooldown, including for mixed roles. |
+| `DelegateStake` / `UndelegateStake` | Add an edge or start a 14-day cooldown tied to the target. |
+| `RedelegateStake` | Move eligible lots to another target with their original dates. The former validator remains recorded for 14 days, including through an early withdrawal. A moved lot cannot move again during this interval. |
+| `ClaimUnbonded` | Collect released tranches, respecting outstanding beacon obligations and the L2 handover reserve. |
+
+Each new action costs 1 Gas. A sheet has eight cooling slots. Only identical sources and predecessor liabilities merge, taking the later deadline on each axis. Full slots reject a different source atomically. A live edge supports at most eight lots. The BFT timestamp determines release. Only clockless test snapshots use height. L1 penalties debit L1 self and its cooling balance, and threshold penalties debit L2 self and its cooling balance. G0 records delegation liability without authorizing third-party debits from an unlocated fault. A Simplex view alone cannot identify a causal historical edge.
+
+### Reward reconciliation
+
+The 35% validator pool uses L1 self plus **outgoing** delegations. The 40% signer pool uses marked signers’ L2 self. Each pool has an independent Q64.64 index. Pre-cutover payable balances and whole-unit carry survive intact. For inflow `r`, release `min(carry, max(r, holders))`. With zero weight, add all inflow to carry and leave the index unchanged. Otherwise divide `((r + release) × 2^64 + previous_remainder)` by total weight. Add the quotient to the index and retain the remainder. For example, 1 µQTN over weight 3 advances the index by 6,148,914,691,236,517,205 and retains 1 scaled unit.
+
+Settle old weights before changing positions. Elapsed emissions use the opening weights, then the changed accounts start at the new index. Each cursor retains its own fractional credit across changes and claims. Only `ClaimStakingRewards` transfers whole units out. For each pool, balance equals unclaimed legacy credit plus indexed reserves plus whole carry. Restore also verifies the scaled reserve against all accrued credits, fractions and pool dust. Independent [vectors](../crates/qtn-core/src/stake/tests.rs) compare the old rounding rule and indexed distribution after each block. Claimable amounts may differ as fractions accumulate.
+
+### Historical balances
+
+The optional observation schedule is a test fixture. A window starts immediately before the specified accepted transaction (zero-based index). A filtered transaction consumes no ordinal. At UTC day `d = floor(timestamp_ms / 86,400,000)`, principal deposited on day `s` matures at `s + 8`. Each source retains 16 daily slots. Removing principal consumes the source dates newest first and applies those exact dates to its aggregates.
+
+Before the first change or day rotation, save principal and mature weight for the affected self, edge, inbound and global objects. A new edge has a frozen zero. Deletion leaves its checkpoint until expiry. `stake_at` falls back to the live object only when it has not changed. For example, a mature edge of 100 reduced by 30 still contributes 100 to the earlier window and 70 to the next one. The global mature denominator is fixed on opening.
+
+At most eight windows including cleanup backlog are retained, each lasting at most seven days. At 65,536 indexed rows, admission pauses. Existing windows keep recording withdrawals and slashes. Expired rows are inaccessible immediately and drained by window ID, up to 64 per block. The [QMDB test](../crates/qtn-node/src/storage_engine/tests/g0.rs) verifies both the updated edge and its checkpoint after restart. These bounded fixtures do not establish network-wide voting capacity.
+
+The [encoding and cleanup fixture](../crates/qtn-core/src/stake/tests.rs) uses 16 wide day and amount pairs. Its ring takes 243 bytes and an eight-lot edge with former liabilities takes 2,430 bytes. Eight windows over 11 objects yield 88 checkpoints totaling 4,688 tagged value bytes, excluding keys and database overhead. Two blocks remove 64 and 24 rows after expiry.
+
 ## Activation and compatibility
 
-All five profiles are off by default. On an isolated chain, configure the initial `ChainLedgerSnapshot` before committing genesis. All replicas must agree on every activation height. The standalone registry may already have Root and ICA certificate heights. Q3 needs the test registry described above. To enable Q0–Q2 at the first block after the initial height, use
+All five application profiles are off by default. On an isolated chain, configure the initial `ChainLedgerSnapshot` before committing genesis. All replicas must agree on every activation height. The standalone registry may already have Root and ICA certificate heights. Q3 needs the test registry described above. To enable Q0–Q2 at the first block after the initial height, use
 
 ```rust
 let first = snapshot.height.checked_add(1).ok_or("height overflow")?;
@@ -295,6 +336,7 @@ Run each command separately. The storage fixture uses an in-process deterministi
 
 ```bash
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo check --locked --workspace --all-targets
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-core -p qtn-cli -p qtn-node --lib --bin qtn-cli --test-threads=1 -E 'test(g0_)'
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-core --lib --test bft_clock_and_beacon -E 'test(qvsp) | test(multi_master_directory_lifecycle)'
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-cli qvsp
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-node --lib -E 'test(qvsp) | test(validator_rpc_serves_verifiable_state_and_mmb_proofs)'

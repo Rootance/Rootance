@@ -103,6 +103,18 @@ ALICE_ID=$(python3 -c 'import json; print(json.load(open("alice.json"))["account
 
 此时用 `Ctrl+C` 停止节点并**使用相同的 `--data-dir ./my-qtn-devnet` 重启**，Root CA、账户余额、质押奖励账本、墙钟槽位时钟、已签发证书、CRL、MTC 窗口号、待入块的系统操作日志与副本 WAL 防重放墓碑日志（tombstone）均会完整恢复。
 
+### G0 测试链上的分源质押
+
+先向运营方确认 [G0 已激活](qvsp.zh-CN.md#g0-分源质押)。每项新交易收 1 Gas，金额单位为 QTN，支持小数。`bond` 与 `unbond` 操作 L1，签名者另用 L2 专用命令。转委托保留原入账日期，同一份额 14 天内不能再转。
+
+```bash
+qtn-cli tx bond-l2 --key key.json --amount 100
+qtn-cli tx unbond-l2 --key key.json --amount 1
+qtn-cli tx redelegate --key key.json --validator "$FROM" --to-validator "$TO" --amount 1
+```
+
+在 `stakeSheet` 查看各份额的截止时间。`tx claim` 领取可解锁份额，`tx claim-rewards` 提取已累积的整单位奖励。离线核对高度 1000 的父快照可用 `qtn-cli stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001`。该命令只输出清单，不执行迁移。
+
 ---
 
 ## 2. 核心概念与经济模型
@@ -125,7 +137,7 @@ QuantumTrust 已移除 PoW 挖矿能耗损耗，采用 **E-RoT（均衡信任根
   - `15%` → MTC-CT 归档与独立镜像共签池
   - `7%` → 合规与审计国库池（`TREASURY_POOL`，硬顶 `10%`，用于 Track A WebTrust/ETSI 审计与 HSM）
   - `3%` → PKI 误签保险池（`INSURANCE_POOL`，上限为总供应量 **`5%`**，**超额自动永久销毁**且不计入 EMA）
-  - 奖励通过 `tx claim-rewards`（`ClaimStakingRewards`）提取；奖励池余额恒等于“待领取总额 + 取整结转”。L2 签名者已支持通过链上 `RegisterL2Signer` 注册，归档/国库/保险池的自动化拨付逻辑属于主网待办。
+  - 奖励通过 `tx claim-rewards`（`ClaimStakingRewards`）提取；G0 前池余额等于待领总额加取整结转。G0 下两池分别按 L1 与 L2 来源计权，对账还须计入指数储备中的小数和除法余数。L2 签名者已支持通过链上 `RegisterL2Signer` 注册，归档/国库/保险池的自动化拨付逻辑属于主网待办。
 - **风险对称分层质押与罚没（拒绝 veToken 贿选）**：自质押（`bond`）与委托（`delegate`）仅用于 PoS 共识安全与收益分配，**不赠送免费 `Gas`**。L1 验证 / 委托解押冷却期为 **14 天**（`UNBOND_COOLDOWN_MS`，按 BFT 物理时钟 `unbond_unlock_unix_ms` 强制执行，无墙钟测试快照回退为 `604,800` 槽），L2 门限-HSM 签名者（`is_l2_signer = true`）解押冷却期为 **28 天**。违规节点罚没 `50%` 永久销毁 + `50%` 注入 `INSURANCE_POOL`。
 - 仍需为在役 vetKD 主钥背书的成员，冷却期满后执行 `tx claim` 可先领超出最低质押的部分。若仍有解押余额，请在交接完成或冷却期满一天后再次领取，以先到者为准。已禁用的成员无需额外等待交接。
 

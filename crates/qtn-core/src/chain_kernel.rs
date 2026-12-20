@@ -77,6 +77,7 @@ use crate::identity::{
     IdentityRegistration, IdentityRegistry,
 };
 use crate::rewards::{StakingRewardBalance, StakingRewardLedger};
+use crate::stake::{G0Header, StakeKey, StakeRow, StakeRows, StakeTime};
 pub use crate::state_delta::{
     acct_state_key, beacon_batch_state_key, beacon_buf_state_key, beacon_round_state_key,
     cert_state_key, comm_state_key, compute_standalone_v8_state_root, dacme_state_key,
@@ -205,13 +206,11 @@ pub const SLASH_BPS_BEACON_GARBAGE: u64 = 100;
 fn stake_slash_split(
     acct: &PasskeyAccountState,
     bps: u64,
+    l2: bool,
 ) -> Result<(u64, u64, u64, u64, u64), String> {
-    let slashable = acct
-        .locked_bond_uqtn
-        .checked_add(acct.unbonding_uqtn)
-        .ok_or("slashable stake overflow")?;
+    let (active, slashable) = acct.slashable(l2)?;
     let slash = compute_slash_amount_uqtn(slashable, bps);
-    let from_bond = acct.locked_bond_uqtn.min(slash);
+    let from_bond = active.min(slash);
     let burned = slash / 2;
     Ok((from_bond, slash - from_bond, slash, burned, slash - burned))
 }
@@ -1144,6 +1143,9 @@ pub struct AccountState {
     #[cbor(key = 27)]
     #[serde(default, skip_serializing_if = "crate::qvsp::zero")]
     pub locked_storage_gas: u64,
+    #[cbor(key = 31)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stake_sheet: Option<Box<crate::stake::QtnStakeSheet>>,
 }
 
 /// Compatibility alias for [`AccountState`].
@@ -1216,6 +1218,10 @@ impl AccountState {
         sha3::Digest::update(&mut h, self.unbond_unlock_unix_ms.to_be_bytes());
         if self.locked_storage_gas != 0 {
             sha3::Digest::update(&mut h, self.locked_storage_gas.to_be_bytes());
+        }
+        if let Some(sheet) = &self.stake_sheet {
+            sha3::Digest::update(&mut h, b"QTN-G0-SHEET-V1|");
+            hash_ordered_cbor(&mut h, sheet);
         }
         if self.guardian_policy_ref.is_some()
             || self.pending_recovery.is_some()
@@ -1328,6 +1334,23 @@ pub enum SystemPrimitivePayload {
     /// Moves liquid `QTN` into self-bonded PoS stake (`locked_bond_uqtn`), securing validator
     /// consensus and slashing collateral (14-day cooldown; does NOT mint free `Gas`).
     BondStake {
+        #[cbor(key = 13)]
+        amount_uqtn: u64,
+    },
+    /// Add independent L2 collateral after a reviewed G0 cutover.
+    BondL2SignerStake {
+        #[cbor(key = 13)]
+        amount_uqtn: u64,
+    },
+    InitiateL2Unbond {
+        #[cbor(key = 13)]
+        amount_uqtn: u64,
+    },
+    RedelegateStake {
+        #[cbor(key = 14)]
+        validator_account: AccountId,
+        #[cbor(key = 105)]
+        new_validator_account: AccountId,
         #[cbor(key = 13)]
         amount_uqtn: u64,
     },
@@ -1491,7 +1514,7 @@ pub enum SystemPrimitivePayload {
     },
     /// Registers or updates an L2 threshold signer account with its persistent `ML-DSA-65`
     /// identity key and canonical FIPS 203 `ML-KEM-768` encapsulation key (`1,184 B`).
-    /// Requires `locked_bond_uqtn >= MIN_L2_SIGNER_BOND_UQTN` and enables the 28-day cooldown.
+    /// Requires the L2 minimum (G0 counts only signer principal).
     RegisterL2Signer {
         #[cbor(key = 36)]
         auth_pk: ByteArray<PK_BYTES>,
@@ -2145,6 +2168,24 @@ fn signed_payload_digest(
         SystemPrimitivePayload::TransferQtn { to, amount_uqtn } => {
             sha3::Digest::update(&mut h, [0x02]);
             sha3::Digest::update(&mut h, to);
+            sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
+        }
+        SystemPrimitivePayload::BondL2SignerStake { amount_uqtn } => {
+            sha3::Digest::update(&mut h, [0x2f]);
+            sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
+        }
+        SystemPrimitivePayload::InitiateL2Unbond { amount_uqtn } => {
+            sha3::Digest::update(&mut h, [0x30]);
+            sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
+        }
+        SystemPrimitivePayload::RedelegateStake {
+            validator_account,
+            new_validator_account,
+            amount_uqtn,
+        } => {
+            sha3::Digest::update(&mut h, [0x31]);
+            sha3::Digest::update(&mut h, validator_account.as_bytes());
+            sha3::Digest::update(&mut h, new_validator_account.as_bytes());
             sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
         }
         SystemPrimitivePayload::BondStake { amount_uqtn } => {
@@ -3474,6 +3515,12 @@ pub struct ChainLedgerSnapshot {
     #[cbor(key = 51)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub app_rows: Vec<ByteBuf>,
+    #[cbor(key = 52)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub g0_cutover: Option<Box<crate::stake::StakeCutover>>,
+    #[cbor(key = 53)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stake_rows: Vec<ByteBuf>,
 }
 
 /// Rebinding a non-DNS identity supersedes the active record in the registry,
@@ -3996,6 +4043,8 @@ pub struct QuantumTrustChain {
     /// Authenticated activation schedule, allocator and total storage bonds.
     qvsp: Option<crate::qvsp::QvspEconomics>,
     app_rows: BTreeMap<Hash256, crate::qvsp::AppValue>,
+    pub(crate) g0_cutover: Option<Box<crate::stake::StakeCutover>>,
+    pub(crate) stake_rows: BTreeMap<StakeKey, StakeRow>,
     /// Authenticated on-chain multi-master `PQ-vetKD` directory summary (`NS_VETKD_KEY`, `id = [0]`).
     pub vetkd_directory: Option<VetKdDirectorySummary>,
     /// Optional local single-host proposer RANDAO master seed (zeroized on drop; runtime-only).
@@ -4057,6 +4106,7 @@ impl QuantumTrustChain {
                     randao_nonce: 0,
                     randao_commit: ByteArray::new([0u8; 32]),
                     unbond_unlock_unix_ms: 0,
+                    stake_sheet: None,
                     locked_storage_gas: 0,
                 },
             );
@@ -4138,6 +4188,8 @@ impl QuantumTrustChain {
             active_beacon_batch_id: None,
             vetkd_masters: BTreeMap::new(),
             qvsp: None,
+            g0_cutover: None,
+            stake_rows: BTreeMap::new(),
             app_rows: BTreeMap::new(),
             vetkd_directory: None,
             local_randao_seed: zeroize::Zeroizing::new([0u8; 32]),
@@ -4187,7 +4239,12 @@ impl QuantumTrustChain {
                 pq_lock,
                 key_epoch: 1,
                 tx_nonce: 0,
-                locked_bond_uqtn,
+                // Under G0 the system operation credits the sheet and derives this projection.
+                locked_bond_uqtn: if self.staking_rewards.g0.is_some() {
+                    0
+                } else {
+                    locked_bond_uqtn
+                },
                 delegated_uqtn: 0,
                 unbonding_uqtn: 0,
                 unbond_unlock_height: 0,
@@ -4202,6 +4259,7 @@ impl QuantumTrustChain {
                 randao_nonce: 0,
                 randao_commit: ByteArray::new([0u8; 32]),
                 unbond_unlock_unix_ms: 0,
+                stake_sheet: self.staking_rewards.g0.as_ref().map(|_| Box::default()),
                 locked_storage_gas: 0,
             },
         );
@@ -4259,6 +4317,7 @@ impl QuantumTrustChain {
                             randao_nonce: 0,
                             randao_commit: ByteArray::new([0u8; 32]),
                             unbond_unlock_unix_ms: 0,
+                            stake_sheet: None,
                             locked_storage_gas: 0,
                         },
                     );
@@ -4550,7 +4609,8 @@ impl QuantumTrustChain {
             .filter(|id| {
                 !id.is_system_reserved()
                     && accounts.map_get(id).is_some_and(|a| {
-                        !a.is_l2_signer && a.locked_bond_uqtn >= MIN_BEACON_CONTRIBUTOR_BOND_UQTN
+                        (!a.is_l2_signer || a.stake_sheet.is_some())
+                            && a.validator_bond() >= MIN_BEACON_CONTRIBUTOR_BOND_UQTN
                     })
             })
             .count()
@@ -4629,16 +4689,16 @@ impl QuantumTrustChain {
         let acct = accounts
             .map_get(&contributor)
             .ok_or("UNKNOWN_BEACON_CONTRIBUTOR")?;
-        if self.beacon_l1_validators.is_empty() && acct.is_l2_signer {
+        if self.beacon_l1_validators.is_empty() && acct.is_l2_signer && acct.stake_sheet.is_none() {
             return Err(
                 "NOT_CERTIFIED_L1_BEACON_VALIDATOR: L2-only signer account cannot commit L1 StrongBeacon seeds"
                     .into(),
             );
         }
-        if acct.locked_bond_uqtn < MIN_BEACON_CONTRIBUTOR_BOND_UQTN {
+        if acct.validator_bond() < MIN_BEACON_CONTRIBUTOR_BOND_UQTN {
             return Err(format!(
                 "INSUFFICIENT_VALIDATOR_BOND: beacon seed contributor needs >= {} uQTN bond, has {}",
-                MIN_BEACON_CONTRIBUTOR_BOND_UQTN, acct.locked_bond_uqtn
+                MIN_BEACON_CONTRIBUTOR_BOND_UQTN, acct.validator_bond()
             ));
         }
         if buffer.map_contains_key(&(round, contributor)) {
@@ -4720,7 +4780,7 @@ impl QuantumTrustChain {
                         && self
                             .accounts
                             .get(acct)
-                            .is_some_and(|a| a.locked_bond_uqtn >= MIN_L2_SIGNER_BOND_UQTN)
+                            .is_some_and(|a| a.signer_bond() >= MIN_L2_SIGNER_BOND_UQTN)
                     {
                         pks.insert(node_id, *reg.auth_pk);
                     }
@@ -4923,16 +4983,16 @@ impl QuantumTrustChain {
             .accounts
             .get(&contributor)
             .ok_or("UNKNOWN_BEACON_CONTRIBUTOR")?;
-        if self.beacon_l1_validators.is_empty() && acct.is_l2_signer {
+        if self.beacon_l1_validators.is_empty() && acct.is_l2_signer && acct.stake_sheet.is_none() {
             return Err(
                 "NOT_CERTIFIED_L1_BEACON_VALIDATOR: L2-only signer cannot commit L1 beacon seeds"
                     .into(),
             );
         }
-        if acct.locked_bond_uqtn < MIN_BEACON_CONTRIBUTOR_BOND_UQTN {
+        if acct.validator_bond() < MIN_BEACON_CONTRIBUTOR_BOND_UQTN {
             return Err(format!(
                 "INSUFFICIENT_VALIDATOR_BOND: needs >= {MIN_BEACON_CONTRIBUTOR_BOND_UQTN}, has {}",
-                acct.locked_bond_uqtn
+                acct.validator_bond()
             ));
         }
         if self.beacon_buffer.contains_key(&(round, contributor)) {
@@ -5068,7 +5128,7 @@ impl QuantumTrustChain {
                 if let Some((from_bond, from_unbonding, slash_amt, burned, to_insurance)) = self
                     .accounts
                     .get(&rec.contributor)
-                    .map(|acct| stake_slash_split(acct, SLASH_BPS_BEACON_GARBAGE))
+                    .map(|acct| stake_slash_split(acct, SLASH_BPS_BEACON_GARBAGE, false))
                     .transpose()?
                 {
                     if slash_amt > 0 {
@@ -5085,7 +5145,14 @@ impl QuantumTrustChain {
                         burned_total = burned_total
                             .checked_add(burned)
                             .ok_or("block slash burn overflow")?;
-                        if let Some(mut a) = self.accounts.get_mut(&rec.contributor) {
+                        if self.staking_rewards.g0.is_some() {
+                            self.system_stake_change(
+                                rec.contributor,
+                                0,
+                                slash_amt,
+                                dirty.as_deref_mut(),
+                            )?;
+                        } else if let Some(mut a) = self.accounts.get_mut(&rec.contributor) {
                             a.locked_bond_uqtn -= from_bond;
                             a.unbonding_uqtn -= from_unbonding;
                         }
@@ -5211,13 +5278,14 @@ impl QuantumTrustChain {
         timestamp_ms: u64,
         height: u64,
     ) -> u64 {
+        let (cooling, deadline_h, deadline_ms) = acct.signer_cooldown();
         let within_grace = if clocked {
-            timestamp_ms < acct.unbond_unlock_unix_ms.saturating_add(EPOCH_BLOCKS * SLOT_MS)
+            timestamp_ms < deadline_ms.saturating_add(EPOCH_BLOCKS * SLOT_MS)
         } else {
-            height < acct.unbond_unlock_height.saturating_add(EPOCH_BLOCKS)
+            height < deadline_h.saturating_add(EPOCH_BLOCKS)
         };
-        let gap = MIN_L2_SIGNER_BOND_UQTN.saturating_sub(acct.locked_bond_uqtn);
-        if active_authority && within_grace && gap <= acct.unbonding_uqtn {
+        let gap = MIN_L2_SIGNER_BOND_UQTN.saturating_sub(acct.signer_bond());
+        if active_authority && within_grace && gap <= cooling {
             gap
         } else {
             0
@@ -5247,7 +5315,7 @@ impl QuantumTrustChain {
                     && <Sha3_256 as sha3::Digest>::digest(r.auth_pk.as_slice()).as_slice()
                         == hash.as_slice()
                     && self.accounts.get(acct).is_some_and(|a| {
-                        a.locked_bond_uqtn
+                        a.signer_bond()
                             .saturating_add(Self::handover_reserve(a, true, clocked, ts, h))
                             >= MIN_L2_SIGNER_BOND_UQTN
                     })
@@ -6258,6 +6326,15 @@ impl QuantumTrustChain {
         delegations: impl Iterator<Item = (&'d (AccountId, AccountId), &'d u64)>,
         validator: &AccountId,
     ) -> u64 {
+        if let Some(s) = accounts
+            .map_get(validator)
+            .and_then(|a| a.stake_sheet.as_ref())
+        {
+            return s
+                .l1_self_bond_uqtn
+                .checked_add(s.inbound_delegated_uqtn)
+                .expect("validated stake supply");
+        }
         let self_bond = accounts
             .map_get(validator)
             .map(|a| a.locked_bond_uqtn)
@@ -6730,7 +6807,9 @@ impl QuantumTrustChain {
                 .checked_add(added)
                 .ok_or("total supply overflow")?;
             // NOTE: `opening` (if any) is deliberately ignored for existing accounts.
-            acct.locked_bond_uqtn = new_bond;
+            if acct.stake_sheet.is_none() {
+                acct.locked_bond_uqtn = new_bond;
+            }
             acct.liquid_uqtn = new_liquid;
             acct.minted_gas = new_minted_gas;
             self.total_liquid_and_locked_supply_uqtn = new_supply;
@@ -7003,6 +7082,7 @@ impl QuantumTrustChain {
         let ica_pk_digest: Hash256 =
             <Sha256 as sha2::Digest>::digest(&self.ica_transcript.pk_bytes).into();
         GenesisStaticAnchor {
+            g0_cutover: self.g0_cutover.clone(),
             chain_id: self.chain_id.clone(),
             validator_pool_account: self.validator_pool_account,
             signer_pool_account: self.signer_pool_account,
@@ -7036,6 +7116,7 @@ impl QuantumTrustChain {
     /// Export the economics header committed under GLOBAL.
     pub fn export_global_economics_state(&self) -> GlobalEconomicsState {
         GlobalEconomicsState {
+            g0: self.staking_rewards.g0.clone(),
             qvsp: self.qvsp,
             height: self.height,
             last_block_timestamp_ms: self.last_block_timestamp_ms,
@@ -7137,6 +7218,11 @@ impl QuantumTrustChain {
         }
         StateDelta {
             global_economics: self.export_global_economics_state(),
+            stake_rows: self
+                .stake_rows
+                .iter()
+                .map(|(k, r)| (*k, Some(r.clone())))
+                .collect(),
             app_rows: self
                 .app_rows
                 .iter()
@@ -7962,7 +8048,25 @@ impl QuantumTrustChain {
         let mut staged_ema = self.emission_ema.clone();
         let mut staged_rewards = RewardLedgerOverlay::new(&self.staking_rewards);
         let mut staged_total_gas_supply = self.total_gas_supply;
-        let vote_median = self.current_reserve_vote_median_uqtn();
+        let mut staged_stake = OverlayMap::new(&self.stake_rows);
+        let mut legacy = OverlayMap::new(&self.delegations);
+        let mut activation = DirtyStateTracker::default();
+        self.activate_g0(
+            new_height,
+            &mut staged_accounts,
+            &mut legacy,
+            &mut staged_stake,
+            &mut staged_rewards,
+            &mut activation,
+        )?;
+        if let Some(h) = staged_rewards.g0.as_mut() {
+            h.cleanup(&self.stake_rows, &mut staged_stake, timestamp_unix_ms)?;
+        }
+        let vote_median = Self::reserve_vote_median_overlay(
+            &staged_accounts,
+            &legacy,
+            &OverlayMap::new(&self.reserve_rate_votes),
+        );
         staged_gas_rate.advance_to_slot_at_height_with_reserve(
             effective_slot,
             new_height,
@@ -8128,15 +8232,22 @@ impl QuantumTrustChain {
             next_fast_beacon,
             self.latest_strong_beacon,
         );
+        let stake_delta = staged_stake.detach();
+        let legacy_delta = legacy.detach();
         let accounts_delta = staged_accounts.detach();
         let rewards_delta = staged_rewards.detach();
         let beacon_entries_delta = staged_beacon_entries.detach();
         if let Some(d) = dirty.as_deref_mut() {
+            d.delegations.extend(activation.delegations);
+            d.stake_rows
+                .extend(stake_delta.changes().map(|(key, _)| *key));
             d.accounts
                 .extend(accounts_delta.changes().map(|(id, _)| *id));
             d.beacon_entries
                 .extend(beacon_entries_delta.changes().map(|(k, _)| *k));
         }
+        stake_delta.apply(&mut self.stake_rows);
+        legacy_delta.apply(&mut self.delegations);
         self.accounts.apply(accounts_delta);
         beacon_entries_delta.apply(&mut self.beacon_entries);
         self.gas_rate = staged_gas_rate;
@@ -8200,6 +8311,12 @@ impl QuantumTrustChain {
     pub fn try_export_ledger_snapshot(&self) -> Result<ChainLedgerSnapshot, String> {
         let smt_snapshot = self.cert_registry.try_to_snapshot()?;
         Ok(ChainLedgerSnapshot {
+            g0_cutover: self.g0_cutover.clone(),
+            stake_rows: self
+                .stake_rows
+                .values()
+                .map(|r| r.encode().map(ByteBuf::from))
+                .collect::<Result<_, _>>()?,
             qvsp: self.qvsp,
             app_rows: self
                 .app_rows
@@ -8678,6 +8795,7 @@ impl QuantumTrustChain {
                     .and_then(|t| acc.checked_add(t))
             })
             .ok_or("corrupt snapshot: gas balance sum overflow")?;
+        let stake_rows = snap.validate_g0()?;
         let app_rows = crate::qvsp::restore_rows(
             &snap.app_rows,
             &snap.accounts,
@@ -8762,6 +8880,8 @@ impl QuantumTrustChain {
         self.cumulative_slashed_uqtn = snap.cumulative_slashed_uqtn;
         self.total_gas_supply = snap.total_gas_supply;
         self.qvsp = snap.qvsp;
+        self.g0_cutover = snap.g0_cutover;
+        self.stake_rows = stake_rows;
         self.app_rows = app_rows;
         self.cumulative_gas_minted = snap.cumulative_gas_minted;
         self.cumulative_gas_consumed = snap.cumulative_gas_consumed;
@@ -8896,6 +9016,7 @@ impl QuantumTrustChain {
         &mut self,
         validator_account: AccountId,
         slash_uqtn: u64,
+        dirty: Option<&mut DirtyStateTracker>,
     ) -> Result<(u64, u64), String> {
         if validator_account.is_system_reserved() {
             return Err("ACCOUNT_ID_SYSTEM_RESERVED: cannot slash a system pool account".into());
@@ -8905,14 +9026,11 @@ impl QuantumTrustChain {
             .accounts
             .get(&validator_account)
             .ok_or("unknown validator account")?;
-        let slashable = acct
-            .locked_bond_uqtn
-            .checked_add(acct.unbonding_uqtn)
-            .ok_or("slashable stake overflow")?;
+        let (active, slashable) = acct.slashable(false)?;
         if slash_uqtn > slashable {
             return Err("slash amount exceeds validator bonded and unbonding stake".into());
         }
-        let from_bond = acct.locked_bond_uqtn.min(slash_uqtn);
+        let from_bond = active.min(slash_uqtn);
         let from_unbonding = slash_uqtn - from_bond;
         let new_bond = acct.locked_bond_uqtn - from_bond;
         let new_unbonding = acct.unbonding_uqtn - from_unbonding;
@@ -8937,7 +9055,9 @@ impl QuantumTrustChain {
             .cumulative_slashed_uqtn
             .checked_add(slash_uqtn)
             .ok_or("cumulative slash overflow")?;
-        if let Some(mut a) = self.accounts.get_mut(&validator_account) {
+        if self.staking_rewards.g0.is_some() {
+            self.system_stake_change(validator_account, 0, slash_uqtn, dirty)?;
+        } else if let Some(mut a) = self.accounts.get_mut(&validator_account) {
             a.locked_bond_uqtn = new_bond;
             a.unbonding_uqtn = new_unbonding;
         }
@@ -8952,6 +9072,9 @@ impl QuantumTrustChain {
 
     /// Total actively staked `QTN` (self-bonded + delegated) securing the PoS-BFT network.
     pub fn total_active_stake_uqtn(&self) -> u64 {
+        if let Some(h) = &self.staking_rewards.g0 {
+            return h.global.principal;
+        }
         self.accounts.stakers().fold(0u64, |acc, a| {
             acc.saturating_add(a.locked_bond_uqtn)
                 .saturating_add(a.delegated_uqtn)
@@ -8960,6 +9083,9 @@ impl QuantumTrustChain {
 
     /// Returns total stake delegated to `validator_account`.
     pub fn validator_delegated_stake_uqtn(&self, validator_account: &AccountId) -> u64 {
+        if let Some(s) = self.accounts.get(validator_account).and_then(|a| a.stake_sheet.as_ref()) {
+            return s.inbound_delegated_uqtn;
+        }
         self.delegations
             .iter()
             .filter(|((_, v), _)| v == validator_account)
@@ -9324,6 +9450,7 @@ impl QuantumTrustChain {
         let mut beacon_entries: Vec<BeaconNamespaceEntry> = Vec::new();
         let mut vetkd_masters: Vec<VetKdMasterRecord> = Vec::new();
         let mut vetkd_directory: Option<VetKdDirectorySummary> = None;
+        let mut stake_rows = Vec::new();
         let mut app_rows = Vec::new();
 
         let mut extra_budgets: BTreeMap<Hash256, crate::pq_vetkd::lifecycle::MasterBudget> =
@@ -9348,6 +9475,7 @@ impl QuantumTrustChain {
                         return Err("corrupt QtnStateDb: duplicate GLOBAL record".into());
                     }
                 }
+                DecodedStateEntry::Stake(_) => stake_rows.push(ByteBuf::from(raw)),
                 DecodedStateEntry::App(_) => app_rows.push(ByteBuf::from(raw)),
                 DecodedStateEntry::Account(acct) => accounts.push(acct),
                 DecodedStateEntry::Delegation {
@@ -9455,11 +9583,14 @@ impl QuantumTrustChain {
         self.insurance_pool_account = anchor.insurance_pool_account;
 
         let staking_rewards = StakingRewardLedger {
+            g0: g.g0,
             pending: reward_pending,
             validator_carry_uqtn: g.validator_reward_carry_uqtn,
             signer_carry_uqtn: g.signer_reward_carry_uqtn,
         };
         let synthetic = ChainLedgerSnapshot {
+            g0_cutover: anchor.g0_cutover.clone(),
+            stake_rows,
             qvsp: g.qvsp,
             app_rows,
             chain_id: anchor.chain_id.clone(),
@@ -9670,6 +9801,11 @@ impl QuantumTrustChain {
 
         StateDelta {
             global_economics: self.export_global_economics_state(),
+            stake_rows: dirty
+                .stake_rows
+                .into_iter()
+                .map(|k| (k, self.stake_rows.get(&k).cloned()))
+                .collect(),
             app_rows: dirty
                 .app_rows
                 .into_iter()
@@ -10341,6 +10477,20 @@ impl QuantumTrustChain {
         {
             return Err("QVSP schedule mismatch".into());
         }
+        let expected = if let Some(h) = &self.staking_rewards.g0 {
+            Some((h.activation_height, h.migration_digest))
+        } else if let Some(p) = self.g0_cutover.as_ref().filter(|p| p.height <= g.height) {
+            Some((p.height, p.commitment()?))
+        } else {
+            None
+        };
+        if g.g0
+            .as_ref()
+            .map(|h| (h.activation_height, h.migration_digest))
+            != expected
+        {
+            return Err("G0 cutover mismatch".into());
+        }
         delta.validate_app_keys()?;
         let mut track_a_batch = Vec::new();
         let mut track_b_batch = Vec::new();
@@ -10546,6 +10696,15 @@ impl QuantumTrustChain {
             };
             prev_beacon_entries.insert(*k, old);
         }
+        let prev_g0 = std::mem::replace(&mut self.staking_rewards.g0, g.g0.clone());
+        let mut prev_stake_rows = BTreeMap::new();
+        for (key, row) in &delta.stake_rows {
+            let old = match row {
+                Some(r) => self.stake_rows.insert(*key, r.clone()),
+                None => self.stake_rows.remove(key),
+            };
+            prev_stake_rows.insert(*key, old);
+        }
         let mut prev_app_rows = BTreeMap::new();
         for (k, row) in &delta.app_rows {
             let old = match row {
@@ -10630,6 +10789,8 @@ impl QuantumTrustChain {
             prev_pending_system_ops,
             prev_beacon_buffer,
             prev_beacon_entries,
+            prev_g0,
+            prev_stake_rows,
             prev_app_rows,
             prev_qvsp,
             prev_vetkd_masters,
@@ -11254,6 +11415,23 @@ impl QuantumTrustChain {
         )?;
         let mut specs = BTreeMap::new();
         let mut staged_rewards = RewardLedgerOverlay::new(&self.staking_rewards);
+        let stake_time = StakeTime {
+            height: new_height,
+            timestamp_ms: timestamp_unix_ms,
+            clocked: self.genesis_unix_ms != 0,
+        };
+        let mut staged_stake = OverlayMap::new(&self.stake_rows);
+        self.activate_g0(
+            new_height,
+            &mut staged_accounts,
+            &mut staged_delegations,
+            &mut staged_stake,
+            &mut staged_rewards,
+            &mut tx_dirty,
+        )?;
+        if let Some(h) = staged_rewards.g0.as_mut() {
+            h.cleanup(&self.stake_rows, &mut staged_stake, timestamp_unix_ms)?;
+        }
         // Block time: stamped into revocation dates (never taken from transaction payloads).
         let block_time_utc = format_x509_time_from_unix(timestamp_unix_ms / 1_000);
         let mut staged_gas_rate = self.gas_rate.clone();
@@ -11549,6 +11727,7 @@ impl QuantumTrustChain {
                 staged_processed_fraud_proofs.begin_savepoint();
                 staged_rewards.begin_savepoint();
                 staged_masters.begin_savepoint();
+                staged_stake.begin_savepoint();
                 staged_apps.begin_savepoint();
                 staged_reserve_votes.begin_savepoint();
             }
@@ -11613,6 +11792,21 @@ impl QuantumTrustChain {
 
             let step_res: Result<(DirtyStateTracker, AccountId, u64), String> = (|| {
                 let mut tx_dirty = DirtyStateTracker::default();
+                if tx.payload.requires_g0() && staged_rewards.g0.is_none() {
+                    return Err("G0 inactive".into());
+                }
+                // Only successful transactions consume an ordinal. Filtering
+                // rolls the header and every checkpoint back on rejection.
+                if let (Some(h), Some(plan)) = (&mut staged_rewards.g0, &self.g0_cutover) {
+                    for o in &plan.mapping.observations {
+                        if o.created_height == new_height
+                            && o.created_tx_idx as usize == accepted_ordinal
+                            && h.checkpoint_capacity()
+                        {
+                            h.open(*o, stake_time)?;
+                        }
+                    }
+                }
                 if !is_user_tx
                     && (!simplex
                         || !matches!(
@@ -11764,6 +11958,9 @@ impl QuantumTrustChain {
                 | SystemPrimitivePayload::ExecuteAccountRecovery { .. }
                 | SystemPrimitivePayload::RegisterAccount { .. }
                 | SystemPrimitivePayload::TransferQtn { .. }
+                | SystemPrimitivePayload::BondL2SignerStake { .. }
+                | SystemPrimitivePayload::InitiateL2Unbond { .. }
+                | SystemPrimitivePayload::RedelegateStake { .. }
                 | SystemPrimitivePayload::BondStake { .. }
                 | SystemPrimitivePayload::BurnQtnForGas { .. }
                 | SystemPrimitivePayload::TransferGas { .. }
@@ -11933,6 +12130,7 @@ impl QuantumTrustChain {
             let mut verified_deal_proof_digest: Option<[u8; 32]> = None;
             let mut verified_complaint_replay: Option<bool> = None;
             let mut verified_open_dispute: Option<SigningDisputeSession> = None;
+            let mut is_l1_equivocation = false;
             let mut verified_fraud_proof_key: Option<(ThresholdKeySlot, u64, u32, AccountId)> =
                 None;
             match &tx.payload {
@@ -12312,7 +12510,10 @@ impl QuantumTrustChain {
                         .checked_add(*initial_liquid_uqtn)
                         .ok_or("initial account funding overflow")?;
                 }
-                SystemPrimitivePayload::BondStake { amount_uqtn } => {
+                SystemPrimitivePayload::RedelegateStake { amount_uqtn, .. }
+                | SystemPrimitivePayload::InitiateL2Unbond { amount_uqtn }
+                | SystemPrimitivePayload::BondL2SignerStake { amount_uqtn }
+                | SystemPrimitivePayload::BondStake { amount_uqtn } => {
                     if *amount_uqtn == 0 {
                         return Err("bond amount must be > 0".into());
                     }
@@ -12404,7 +12605,7 @@ impl QuantumTrustChain {
                         .get(&(tx.sender, *validator_account))
                         .copied()
                         .unwrap_or(0);
-                    if *amount_uqtn == 0 || cur < *amount_uqtn {
+                    if *amount_uqtn == 0 || (staged_rewards.g0.is_none() && cur < *amount_uqtn) {
                         return Err(format!(
                             "invalid undelegate amount: requested {}, delegated {}",
                             amount_uqtn, cur
@@ -12413,16 +12614,25 @@ impl QuantumTrustChain {
                 }
                 SystemPrimitivePayload::InitiateUnbond { amount_uqtn } => {
                     let acct = &staged_accounts[&tx.sender];
-                    if *amount_uqtn == 0 || acct.locked_bond_uqtn < *amount_uqtn {
+                    if *amount_uqtn == 0 || acct.validator_bond() < *amount_uqtn {
                         return Err("invalid unbond amount".into());
                     }
                 }
                 SystemPrimitivePayload::ClaimStakingRewards => {
-                    let pending = staged_rewards
+                    let mut balance = staged_rewards
                         .pending
                         .get(&tx.sender)
-                        .and_then(StakingRewardBalance::total)
-                        .unwrap_or(0);
+                        .copied()
+                        .unwrap_or_default();
+                    if let Some(h) = &staged_rewards.g0 {
+                        let acct = &staged_accounts[&tx.sender];
+                        balance = acct
+                            .stake_sheet
+                            .as_ref()
+                            .ok_or("missing G0 sheet")?
+                            .pending(h, acct.is_l2_signer, balance)?;
+                    }
+                    let pending = balance.total().ok_or("reward total overflow")?;
                     if pending == 0 {
                         return Err("NO_STAKING_REWARDS: nothing to claim".into());
                     }
@@ -12458,7 +12668,9 @@ impl QuantumTrustChain {
                                 .into(),
                         );
                     }
-                    if self.genesis_unix_ms > 0 {
+                    if staged_rewards.g0.is_some() {
+                        // Claim only matured source tranches in the transition.
+                    } else if self.genesis_unix_ms > 0 {
                         if timestamp_unix_ms < acct.unbond_unlock_unix_ms {
                             return Err(format!(
                                 "UNBOND_COOLDOWN_ACTIVE: unlocks at BFT UTC {} ms (current {} ms)",
@@ -12719,10 +12931,10 @@ impl QuantumTrustChain {
                     endpoint_hint,
                 } => {
                     let acct = &staged_accounts[&tx.sender];
-                    if acct.locked_bond_uqtn < MIN_L2_SIGNER_BOND_UQTN {
+                    if acct.signer_bond() < MIN_L2_SIGNER_BOND_UQTN {
                         return Err(format!(
-                            "L2_SIGNER_BOND_REQUIRED: need >= {} uQTN locked_bond_uqtn, have {}",
-                            MIN_L2_SIGNER_BOND_UQTN, acct.locked_bond_uqtn
+                            "L2_SIGNER_BOND_REQUIRED: need >= {} uQTN signer bond, have {}",
+                            MIN_L2_SIGNER_BOND_UQTN, acct.signer_bond()
                         ));
                     }
                     if let Some(existing) = staged_l2_signers.get(&tx.sender) {
@@ -12747,17 +12959,18 @@ impl QuantumTrustChain {
                                     d.signer_accounts.values().any(|a| *a == tx.sender)
                                 })
                         });
+                        let (cooling, deadline_h, deadline_ms) = acct.signer_cooldown();
                         let unbond_still_locked = if self.genesis_unix_ms > 0 {
-                            timestamp_unix_ms < acct.unbond_unlock_unix_ms
+                            timestamp_unix_ms < deadline_ms
                         } else {
-                            new_height < acct.unbond_unlock_height
+                            new_height < deadline_h
                         };
                         let cooldown_locked = new_height < existing.key_lock_until_height
-                            || (acct.unbonding_uqtn > 0 && unbond_still_locked);
+                            || (cooling > 0 && unbond_still_locked);
                         let handover_locked = staged_masters
                             .values()
                             .any(|m| Self::master_requires_authority(m, tx.sender))
-                            && (acct.locked_bond_uqtn >= MIN_L2_SIGNER_BOND_UQTN
+                            && (acct.signer_bond() >= MIN_L2_SIGNER_BOND_UQTN
                                 || Self::handover_reserve(
                                     acct,
                                     true,
@@ -12795,7 +13008,7 @@ impl QuantumTrustChain {
                         || !staged_l2_signers.get(&tx.sender).is_some_and(|r| r.active)
                         || staged_accounts
                             .get(&tx.sender)
-                            .is_none_or(|a| a.locked_bond_uqtn < MIN_L2_SIGNER_BOND_UQTN)
+                            .is_none_or(|a| a.signer_bond() < MIN_L2_SIGNER_BOND_UQTN)
                     {
                         return Err(
                             "UNAUTHORIZED_ROTATION: caller is not an active member of this committee"
@@ -12864,10 +13077,10 @@ impl QuantumTrustChain {
                         let acct = staged_accounts
                             .get(&member_acct)
                             .ok_or("target L2 signer account missing")?;
-                        if acct.locked_bond_uqtn < MIN_L2_SIGNER_BOND_UQTN {
+                        if acct.signer_bond() < MIN_L2_SIGNER_BOND_UQTN {
                             return Err(format!(
                                 "TARGET_L2_BOND_TOO_LOW: {} has {} < {} uQTN",
-                                member_acct, acct.locked_bond_uqtn, MIN_L2_SIGNER_BOND_UQTN
+                                member_acct, acct.signer_bond(), MIN_L2_SIGNER_BOND_UQTN
                             ));
                         }
                     }
@@ -12908,7 +13121,7 @@ impl QuantumTrustChain {
                         || !staged_l2_signers.get(&tx.sender).is_some_and(|r| r.active)
                         || staged_accounts
                             .get(&tx.sender)
-                            .is_none_or(|a| a.locked_bond_uqtn < MIN_L2_SIGNER_BOND_UQTN)
+                            .is_none_or(|a| a.signer_bond() < MIN_L2_SIGNER_BOND_UQTN)
                     {
                         return Err("UNAUTHORIZED_DEALER: sender does not own dealer_id".into());
                     }
@@ -12968,7 +13181,7 @@ impl QuantumTrustChain {
                         .ok_or("UNKNOWN_RESHARE_RECEIVER")?;
                     if staged_l2_signers.get(&tx.sender).is_none_or(|r| !r.active)
                         || staged_accounts.get(&tx.sender).is_none_or(|a| {
-                            !a.is_l2_signer || a.locked_bond_uqtn < MIN_L2_SIGNER_BOND_UQTN
+                            !a.is_l2_signer || a.signer_bond() < MIN_L2_SIGNER_BOND_UQTN
                         })
                     {
                         return Err("ineligible reshare receiver".into());
@@ -13132,7 +13345,7 @@ impl QuantumTrustChain {
                         .ok_or("UNKNOWN_RESHARE_RECEIVER")?;
                     if staged_l2_signers.get(&tx.sender).is_none_or(|r| !r.active)
                         || staged_accounts.get(&tx.sender).is_none_or(|a| {
-                            !a.is_l2_signer || a.locked_bond_uqtn < MIN_L2_SIGNER_BOND_UQTN
+                            !a.is_l2_signer || a.signer_bond() < MIN_L2_SIGNER_BOND_UQTN
                         })
                     {
                         return Err("ineligible reshare receiver".into());
@@ -13207,7 +13420,7 @@ impl QuantumTrustChain {
                         if staged_l2_signers.get(account).is_none_or(|r| !r.active)
                             || staged_accounts
                                 .get(account)
-                                .is_none_or(|a| a.locked_bond_uqtn < MIN_L2_SIGNER_BOND_UQTN)
+                                .is_none_or(|a| a.signer_bond() < MIN_L2_SIGNER_BOND_UQTN)
                         {
                             return Err("candidate ineligible at activation".into());
                         }
@@ -13271,10 +13484,15 @@ impl QuantumTrustChain {
                     let acct = staged_accounts
                         .get(culprit_account)
                         .ok_or("culprit account missing")?;
-                    let slashable = acct
-                        .locked_bond_uqtn
-                        .checked_add(acct.unbonding_uqtn)
-                        .ok_or("slashable stake overflow")?;
+                    if staged_rewards.g0.is_some() {
+                        let proof: crate::committee::SigningFraudEvidence =
+                            cbor2::from_slice(evidence).map_err(|_| "invalid fraud evidence")?;
+                        is_l1_equivocation = matches!(
+                            proof,
+                            crate::committee::SigningFraudEvidence::L1ConsensusEquivocation { .. }
+                        );
+                    }
+                    let (_, slashable) = acct.slashable(!is_l1_equivocation)?;
                     if slashable == 0 {
                         return Err("NO_SLASHABLE_STAKE: culprit has zero bonded/unbonding stake".into());
                     }
@@ -13888,6 +14106,7 @@ impl QuantumTrustChain {
                 let acct = staged_accounts.get_mut(&payer).unwrap();
                 let extra_qtn_debit = match &tx.payload {
                     SystemPrimitivePayload::TransferQtn { amount_uqtn, .. }
+                    | SystemPrimitivePayload::BondL2SignerStake { amount_uqtn }
                     | SystemPrimitivePayload::BondStake { amount_uqtn }
                     | SystemPrimitivePayload::DelegateStake { amount_uqtn, .. } => *amount_uqtn,
                     SystemPrimitivePayload::RegisterAccount {
@@ -13954,6 +14173,10 @@ impl QuantumTrustChain {
                     let v = verified_verdict.ok_or("unverified evidence")?;
                     let event = Record::new(new_height, EvidenceRecord::Slash { event: v.id })?;
                     Self::slash_account_on_staged(
+                        staged_rewards.g0.as_deref_mut(),
+                        &mut staged_stake,
+                        stake_time,
+                        true,
                         &mut staged_accounts,
                         &mut staged_l2_signers,
                         self.insurance_pool_account,
@@ -14053,7 +14276,7 @@ impl QuantumTrustChain {
                             pq_lock,
                             key_epoch: 1,
                             tx_nonce: 0,
-                            locked_bond_uqtn: initial_bond_uqtn,
+                            locked_bond_uqtn: if staged_rewards.g0.is_some() { 0 } else { initial_bond_uqtn },
                             delegated_uqtn: 0,
                             unbonding_uqtn: 0,
                             unbond_unlock_height: 0,
@@ -14068,9 +14291,17 @@ impl QuantumTrustChain {
                             randao_nonce: 0,
                             randao_commit: ByteArray::new([0u8; 32]),
                             unbond_unlock_unix_ms: 0,
+                            stake_sheet: None,
                             locked_storage_gas: 0,
                         },
                     );
+                    if let Some(h) = staged_rewards.g0.as_mut() {
+                        let a = staged_accounts.get_mut(&new_account_id).unwrap();
+                        a.stake_sheet = Some(Box::default());
+                        if initial_bond_uqtn != 0 {
+                            h.bond(&mut staged_stake, a, initial_bond_uqtn, false, stake_time)?;
+                        }
+                    }
                 }
                 SystemPrimitivePayload::TransferQtn { to, amount_uqtn } => {
                     tx_dirty.accounts.insert(to);
@@ -14081,6 +14312,20 @@ impl QuantumTrustChain {
                         .checked_add(amount_uqtn)
                         .ok_or("recipient balance overflow")?;
                 }
+                ref action if action.stake_action() && staged_rewards.g0.is_some() => {
+                    staged_rewards.g0.as_mut().unwrap().apply(
+                        &mut staged_stake,
+                        &mut staged_accounts,
+                        &mut tx_dirty,
+                        stake_time,
+                        tx.sender,
+                        action,
+                        unbond_reserve,
+                    )?;
+                }
+                SystemPrimitivePayload::BondL2SignerStake { .. }
+                | SystemPrimitivePayload::InitiateL2Unbond { .. }
+                | SystemPrimitivePayload::RedelegateStake { .. } => return Err("G0 inactive".into()),
                 SystemPrimitivePayload::BondStake { amount_uqtn } => {
                     let acct = staged_accounts.get_mut(&tx.sender).unwrap();
                     acct.liquid_uqtn -= amount_uqtn;
@@ -14187,7 +14432,10 @@ impl QuantumTrustChain {
                     tx_dirty.staking_rewards.insert(tx.sender);
                     tx_dirty.accounts.insert(self.validator_pool_account);
                     tx_dirty.accounts.insert(self.signer_pool_account);
-                    let bal = staged_rewards.pending.remove(&tx.sender).unwrap_or_default();
+                    let mut bal = staged_rewards.pending.remove(&tx.sender).unwrap_or_default();
+                    if let Some(h) = staged_rewards.g0.as_mut() {
+                        bal = h.claim(staged_accounts.get_mut(&tx.sender).unwrap(), bal)?;
+                    }
                     let total = bal.total().ok_or("reward total overflow")?;
                     for (pool, amt) in [
                         (self.validator_pool_account, bal.validator_uqtn),
@@ -14578,6 +14826,9 @@ impl QuantumTrustChain {
                         },
                     );
                     if let Some(acct) = staged_accounts.get_mut(&tx.sender) {
+                        if let Some(h)=&staged_rewards.g0 {
+                            acct.settle_stake_before_role_change(h)?;
+                        }
                         acct.is_l2_signer = true;
                     }
                 }
@@ -14683,6 +14934,10 @@ impl QuantumTrustChain {
                     if !verified_complaint_replay.ok_or("missing complaint verdict")? {
                         let culprit_acct = tx.sender;
                         Self::slash_account_on_staged(
+                            staged_rewards.g0.as_deref_mut(),
+                            &mut staged_stake,
+                            stake_time,
+                            true,
                             &mut staged_accounts,
                             &mut staged_l2_signers,
                             self.insurance_pool_account,
@@ -14808,7 +15063,12 @@ impl QuantumTrustChain {
                     if staged_processed_fraud_proofs.insert(fkey) {
                         tx_dirty.new_fraud_slashes.insert(fkey);
                     }
+                    let l2 = !is_l1_equivocation;
                     Self::slash_account_on_staged(
+                        staged_rewards.g0.as_deref_mut(),
+                        &mut staged_stake,
+                        stake_time,
+                        l2,
                         &mut staged_accounts,
                         &mut staged_l2_signers,
                         self.insurance_pool_account,
@@ -14953,6 +15213,10 @@ impl QuantumTrustChain {
                         let event =
                             Record::new(new_height, EvidenceRecord::Slash { event: v.id })?;
                         Self::slash_account_on_staged(
+                            staged_rewards.g0.as_deref_mut(),
+                            &mut staged_stake,
+                            stake_time,
+                            true,
                             &mut staged_accounts,
                             &mut staged_l2_signers,
                             self.insurance_pool_account,
@@ -15178,6 +15442,7 @@ impl QuantumTrustChain {
                         staged_processed_fraud_proofs.commit_savepoint();
                         staged_rewards.commit_savepoint();
                         staged_masters.commit_savepoint();
+                        staged_stake.commit_savepoint();
                         staged_apps.commit_savepoint();
                         staged_reserve_votes.commit_savepoint();
                     }
@@ -15236,6 +15501,7 @@ impl QuantumTrustChain {
                     staged_processed_fraud_proofs.rollback_savepoint();
                     staged_rewards.rollback_savepoint();
                     staged_masters.rollback_savepoint();
+                    staged_stake.rollback_savepoint();
                     staged_apps.rollback_savepoint();
                     staged_reserve_votes.rollback_savepoint();
                     if let Some(h) = prev_history {
@@ -15903,7 +16169,7 @@ impl QuantumTrustChain {
                     if target.members.values().any(|a| {
                         staged_accounts
                             .get(a)
-                            .is_none_or(|x| x.locked_bond_uqtn < MIN_L2_SIGNER_BOND_UQTN)
+                            .is_none_or(|x| x.signer_bond() < MIN_L2_SIGNER_BOND_UQTN)
                     }) {
                         return Err("ineligible self-test committee".into());
                     }
@@ -16453,6 +16719,10 @@ impl QuantumTrustChain {
                                 };
                                 if invalid {
                                     Self::slash_validator_stake_on_staged(
+                                        staged_rewards.g0.as_deref_mut(),
+                                        &mut staged_stake,
+                                        stake_time,
+                                        false,
                                         &mut staged_accounts,
                                         self.insurance_pool_account,
                                         rec.contributor,
@@ -17058,6 +17328,9 @@ impl QuantumTrustChain {
                 return Err(e);
             }
         };
+        if let Some(h) = staged_rewards.g0.as_mut() {
+            h.finish_block(self, &mut staged_accounts, &tx_dirty.accounts)?;
+        }
         let new_cum_slashed = match self.cumulative_slashed_uqtn.checked_add(block_slashed_uqtn) {
             Some(v) => v,
             None => {
@@ -17090,6 +17363,10 @@ impl QuantumTrustChain {
         let used_dacme_delta = staged_used_dacme.detach();
         let l2_signers_delta = staged_l2_signers.detach();
         let masters_delta = staged_masters.detach();
+        let stake_delta = staged_stake.detach();
+        tx_dirty
+            .stake_rows
+            .extend(stake_delta.changes().map(|(k, _)| *k));
         let apps_delta = staged_apps.detach();
         tx_dirty.app_rows.extend(apps_delta.changes().map(|(k, _)| *k));
         let committee_epochs_delta = staged_committee_epochs.detach();
@@ -17179,6 +17456,7 @@ impl QuantumTrustChain {
                 tx_dirty.receipts.insert(evicted_id);
             }
             *undo_slot = Some(Stage4OverlayUndo {
+                stake_undo: stake_delta.apply_reversible(&mut self.stake_rows),
                 apps_undo: apps_delta.apply_reversible(&mut self.app_rows),
                 prev_qvsp: std::mem::replace(&mut self.qvsp, staged_qvsp),
                 masters_undo: masters_delta.apply_reversible(&mut self.vetkd_masters),
@@ -17225,6 +17503,7 @@ impl QuantumTrustChain {
             used_dacme_delta.apply(&mut self.used_dacme_attestations);
             l2_signers_delta.apply(&mut self.l2_signers);
             self.threshold_history = staged_history;
+            stake_delta.apply(&mut self.stake_rows);
             apps_delta.apply(&mut self.app_rows);
             self.qvsp = staged_qvsp;
             masters_delta.apply(&mut self.vetkd_masters);
@@ -17312,6 +17591,10 @@ impl QuantumTrustChain {
     }
 
     fn slash_validator_stake_on_staged<A: MapWrite<AccountId, PasskeyAccountState>>(
+        g0: Option<&mut G0Header>,
+        rows: &mut StakeRows<'_>,
+        now: StakeTime,
+        l2: bool,
         staged_accounts: &mut A,
         insurance_pool_account: AccountId,
         culprit: AccountId,
@@ -17323,7 +17606,7 @@ impl QuantumTrustChain {
             return Ok(0);
         };
         let (from_bond, from_unbonding, slash_uqtn, burned, to_insurance) =
-            stake_slash_split(acct, bps)?;
+            stake_slash_split(acct, bps, l2)?;
         if slash_uqtn == 0 {
             return Ok(0);
         }
@@ -17340,8 +17623,7 @@ impl QuantumTrustChain {
             .checked_add(burned)
             .ok_or("block slash burn overflow")?;
         if let Some(a) = staged_accounts.map_get_mut(&culprit) {
-            a.locked_bond_uqtn -= from_bond;
-            a.unbonding_uqtn -= from_unbonding;
+            a.apply_slash(g0, rows, now, l2, from_bond, from_unbonding)?;
         }
         staged_accounts
             .map_get_mut(&insurance_pool_account)
@@ -17360,6 +17642,10 @@ impl QuantumTrustChain {
         A: MapWrite<AccountId, PasskeyAccountState>,
         S: MapWrite<AccountId, L2SignerRegistration>,
     >(
+        g0: Option<&mut G0Header>,
+        rows: &mut StakeRows<'_>,
+        now: StakeTime,
+        l2: bool,
         staged_accounts: &mut A,
         staged_l2_signers: &mut S,
         insurance_pool_account: AccountId,
@@ -17368,42 +17654,23 @@ impl QuantumTrustChain {
         block_slashed_uqtn: &mut u64,
         block_slash_burned_uqtn: &mut u64,
     ) -> Result<u64, String> {
-        if let Some(reg) = staged_l2_signers.map_get_mut(&culprit) {
-            reg.active = false;
+        if l2 {
+            if let Some(reg) = staged_l2_signers.map_get_mut(&culprit) {
+                reg.active = false;
+            }
         }
-        let Some(acct) = staged_accounts.map_get(&culprit) else {
-            return Ok(0);
-        };
-        let (from_bond, from_unbonding, slash_uqtn, burned, to_insurance) =
-            stake_slash_split(acct, bps)?;
-        if slash_uqtn == 0 {
-            return Ok(0);
-        }
-
-        let new_ins = staged_accounts
-            .map_get(&insurance_pool_account)
-            .ok_or("insurance pool account missing")?
-            .liquid_uqtn
-            .checked_add(to_insurance)
-            .ok_or("insurance pool overflow")?;
-        let new_block_slashed = block_slashed_uqtn
-            .checked_add(slash_uqtn)
-            .ok_or("block slash sum overflow")?;
-        let new_block_burn = block_slash_burned_uqtn
-            .checked_add(burned)
-            .ok_or("block slash burn overflow")?;
-
-        if let Some(a) = staged_accounts.map_get_mut(&culprit) {
-            a.locked_bond_uqtn -= from_bond;
-            a.unbonding_uqtn -= from_unbonding;
-        }
-        staged_accounts
-            .map_get_mut(&insurance_pool_account)
-            .unwrap()
-            .liquid_uqtn = new_ins;
-        *block_slashed_uqtn = new_block_slashed;
-        *block_slash_burned_uqtn = new_block_burn;
-        Ok(slash_uqtn)
+        Self::slash_validator_stake_on_staged(
+            g0,
+            rows,
+            now,
+            l2,
+            staged_accounts,
+            insurance_pool_account,
+            culprit,
+            bps,
+            block_slashed_uqtn,
+            block_slash_burned_uqtn,
+        )
     }
 
     /// Height, timestamp and proposer entropy of the next block. Live: wall clock / manual clock
@@ -17584,7 +17851,7 @@ fn stake_checked_members<
             let mut r = regs.map_get(id)?.clone();
             r.active &= accounts
                 .map_get(id)
-                .is_some_and(|a| a.locked_bond_uqtn >= MIN_L2_SIGNER_BOND_UQTN);
+                .is_some_and(|a| a.signer_bond() >= MIN_L2_SIGNER_BOND_UQTN);
             Some((*id, r))
         })
         .collect()
@@ -17594,6 +17861,8 @@ fn stake_checked_members<
 /// [`QuantumTrustChain::apply_system_ops_atomic`]: captures ONLY the pre-images of keys referenced
 /// by `ops`, plus dual-track MTC log sizes (`O(|ops|)` instead of full-table `.clone()`).
 struct LedgerUndo {
+    g0: Option<Box<G0Header>>,
+    stake_keys: BTreeMap<StakeKey, Option<StakeRow>>,
     accounts: BTreeMap<AccountId, Option<PasskeyAccountState>>,
     cert_records: BTreeMap<Hash256, Option<CtCertRecord>>,
     revocation_dates: BTreeMap<Hash256, Option<String>>,
@@ -17853,7 +18122,23 @@ impl LedgerUndo {
                 .mtc_logs
                 .capture_dual_track_undo(touch_mtc_a, touch_mtc_b)
         });
+        let mut stake_keys = BTreeMap::new();
+        if let Some(h) = &c.staking_rewards.g0 {
+            use crate::stake::StakeObject;
+            for w in &h.windows {
+                for object in std::iter::once(StakeObject::Global).chain(
+                    accounts
+                        .keys()
+                        .map(|&account| StakeObject::SelfBond { account }),
+                ) {
+                    let key = StakeKey::Checkpoint(w.observation.id, object);
+                    stake_keys.insert(key, c.stake_rows.get(&key).cloned());
+                }
+            }
+        }
         Self {
+            g0: c.staking_rewards.g0.clone(),
+            stake_keys,
             accounts,
             cert_records,
             revocation_dates,
@@ -17890,6 +18175,14 @@ impl LedgerUndo {
     }
 
     fn restore(self, c: &mut QuantumTrustChain) {
+        c.staking_rewards.g0 = self.g0;
+        for (k, row) in self.stake_keys {
+            if let Some(v) = row {
+                c.stake_rows.insert(k, v);
+            } else {
+                c.stake_rows.remove(&k);
+            }
+        }
         for (id, opt) in self.accounts {
             match opt {
                 Some(v) => {
@@ -18011,6 +18304,7 @@ impl LedgerUndo {
 /// transition and dual-track `MtcLogEntry` append in exact execution order.
 #[derive(Default)]
 pub(crate) struct DirtyStateTracker {
+    pub stake_rows: BTreeSet<StakeKey>,
     pub app_rows: BTreeSet<Hash256>,
     pub accounts: BTreeSet<AccountId>,
     pub delegations: BTreeSet<(AccountId, AccountId)>,
@@ -18036,6 +18330,7 @@ pub(crate) struct DirtyStateTracker {
 
 impl DirtyStateTracker {
     fn extend(&mut self, other: Self) {
+        self.stake_rows.extend(other.stake_rows);
         self.app_rows.extend(other.app_rows);
         self.accounts.extend(other.accounts);
         self.delegations.extend(other.delegations);
@@ -18071,6 +18366,7 @@ pub const MAX_MEMPOOL_NONCE_AHEAD: u64 = 64;
 /// replica attestations completely outside `Mutex<QtnConsensusState>`.
 #[derive(Clone, Debug)]
 pub struct ChainAuthSnapshot {
+    g0_height: Option<u64>,
     pub chain_id: String,
     pub height: u64,
     qvsp: Option<crate::qvsp::QvspEconomics>,
@@ -18087,6 +18383,7 @@ impl ChainAuthSnapshot {
         Self {
             chain_id: chain.chain_id.clone(),
             height: chain.height,
+            g0_height: chain.g0_cutover.as_ref().map(|p| p.height),
             qvsp: chain.qvsp,
             accounts,
             dacme_attestor_pks: Arc::new(chain.dacme_attestor_pks.clone()),
@@ -18108,6 +18405,7 @@ impl ChainAuthSnapshot {
         Self {
             chain_id: self.chain_id.clone(),
             height: delta.global_economics.height,
+            g0_height: self.g0_height,
             qvsp: delta.global_economics.qvsp,
             accounts: next,
             dacme_attestor_pks: Arc::clone(&self.dacme_attestor_pks),
@@ -18123,6 +18421,9 @@ impl ChainAuthSnapshot {
     /// (`acct.tx_nonce + 1 ..= acct.tx_nonce + MAX_MEMPOOL_NONCE_AHEAD`), `RegisterAccount` PoP,
     /// and any attached `dACME` replica attestation signatures outside the consensus lock.
     pub fn verify_mempool_tx_admission(&self, tx: &SignedPasskeyTx) -> Result<CosePasskeyAlg, String> {
+        if tx.payload.requires_g0() && self.g0_height.is_none_or(|h| self.height.saturating_add(1)<h) {
+            return Err("G0 inactive".into());
+        }
         let acct = self
             .get_account(&tx.sender)
             .ok_or_else(|| "unknown sender PasskeyAccount".to_string())?;
@@ -18966,6 +19267,7 @@ impl PreparedSimplexBlock {
 }
 
 struct Stage4OverlayUndo {
+    stake_undo: crate::mtc_plants::OverlayMapDelta<StakeKey, StakeRow>,
     apps_undo: crate::mtc_plants::OverlayMapDelta<Hash256, crate::qvsp::AppValue>,
     prev_qvsp: Option<crate::qvsp::QvspEconomics>,
     masters_undo: crate::mtc_plants::OverlayMapDelta<Hash256, VetKdMasterRecord>,
@@ -19016,6 +19318,7 @@ impl Stage4OverlayUndo {
         self.used_dacme_undo.apply(&mut c.used_dacme_attestations);
         self.l2_signers_undo.apply(&mut c.l2_signers);
         c.threshold_history = self.prev_history;
+        self.stake_undo.apply(&mut c.stake_rows);
         self.apps_undo.apply(&mut c.app_rows);
         c.qvsp = self.prev_qvsp;
         self.masters_undo.apply(&mut c.vetkd_masters);
@@ -19113,6 +19416,8 @@ pub struct SimplexStateUndo {
     prev_pending_system_ops: Vec<SystemOp>,
     prev_beacon_buffer: BTreeMap<(u64, AccountId), Option<BeaconSeedCommitmentRecord>>,
     prev_beacon_entries: BTreeMap<Hash256, Option<BeaconNamespaceEntry>>,
+    prev_stake_rows: BTreeMap<StakeKey, Option<StakeRow>>,
+    prev_g0: Option<Box<G0Header>>,
     prev_app_rows: BTreeMap<Hash256, Option<crate::qvsp::AppValue>>,
     prev_qvsp: Option<crate::qvsp::QvspEconomics>,
     prev_vetkd_masters: BTreeMap<Hash256, Option<VetKdMasterRecord>>,
@@ -19273,6 +19578,14 @@ impl SimplexStateUndo {
             }
         }
         c.qvsp = self.prev_qvsp;
+        c.staking_rewards.g0 = self.prev_g0;
+        for (key, row) in self.prev_stake_rows {
+            if let Some(r) = row {
+                c.stake_rows.insert(key, r);
+            } else {
+                c.stake_rows.remove(&key);
+            }
+        }
         for (k, row) in self.prev_app_rows {
             match row {
                 Some(v) => {
@@ -19606,7 +19919,7 @@ impl PresigCoordinator<'_> {
 }
 
 #[cfg(test)]
-fn test_account_template() -> AccountState {
+pub(crate) fn test_account_template() -> AccountState {
     PasskeyAccountState {
         account_id: AccountId::from_u128(1 << 40),
         credentials: BTreeMap::new(),
@@ -19628,6 +19941,7 @@ fn test_account_template() -> AccountState {
         randao_nonce: 0,
         randao_commit: ByteArray::new([0u8; 32]),
         unbond_unlock_unix_ms: 0,
+        stake_sheet: None,
         locked_storage_gas: 0,
     }
 }
@@ -19775,6 +20089,13 @@ fn block_canonical_transaction_ids_cover_all_payloads() {
             amount_uqtn: 42,
         },
         P::BondStake { amount_uqtn: 42 },
+        P::BondL2SignerStake { amount_uqtn: 42 },
+        P::InitiateL2Unbond { amount_uqtn: 42 },
+        P::RedelegateStake {
+            validator_account: id,
+            new_validator_account: AccountId::from_u128(2 << 40),
+            amount_uqtn: 42,
+        },
         P::BurnQtnForGas {
             recipient: id,
             gas_amount: 42,

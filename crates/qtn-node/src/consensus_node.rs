@@ -2813,7 +2813,7 @@ impl QtnConsensusState {
             return None;
         }
         let acct = chain.accounts.get(&proposer_account)?;
-        if acct.locked_bond_uqtn < qtn_core::chain_kernel::MIN_BEACON_CONTRIBUTOR_BOND_UQTN {
+        if acct.validator_bond() < qtn_core::chain_kernel::MIN_BEACON_CONTRIBUTOR_BOND_UQTN {
             return None;
         }
         let active_round = chain.latest_strong_beacon_round.saturating_add(1);
@@ -3450,7 +3450,7 @@ impl QtnConsensusState {
                 let bonded = c
                     .accounts
                     .get(&id)
-                    .is_some_and(|a| a.locked_bond_uqtn >= qtn_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN);
+                    .is_some_and(|a| a.signer_bond() >= qtn_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN);
                 reg.active &= bonded;
                 (id, reg)
             };

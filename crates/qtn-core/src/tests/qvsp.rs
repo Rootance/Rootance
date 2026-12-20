@@ -1619,3 +1619,5 @@ fn qvsp_q2_application_and_legacy_signing_vectors() {
 mod org;
 
 mod pqii;
+
+mod g0;

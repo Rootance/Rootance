@@ -64,6 +64,7 @@ flowchart LR
 - **Adaptive Pacing**: Under load, Simplex proposes burst blocks every **`250 ms`** (`MIN_BURST_PACE_MS`); when idle, it maintains a steady **`2,000 ms`** (`TARGET_SIMPLEX_PACE_MS`) heartbeat so time-locks and timestamps advance smoothly even with zero user traffic.
 - **Wall-Slot Decoupling**: Base `QTN` emission, 1-hour `GasRateState` capacity windows, 24-hour `EmissionEmaState` burn-recycling epochs, and 30-day exponential decay steps all advance by **elapsed 2-second wall slots** (`wall_slot_emission_slots`), *not* raw block height. Four `250 ms` burst blocks inside the same 2-second slot pay emission **once** (`1` slot on the first block, **`0` slots** on the remaining three).
 - **Physical Unbonding Cooldowns (`unbond_unlock_unix_ms`)**: Staking unbonding enforces real physical milliseconds — **14 days** (`1,209,600,000 ms`) for L1 validators/delegators and **28 days** (`2,419,200,000 ms`) for L2 signers — impervious to block-rate bursts.
+- [G0](qvsp.md#g0-stake-accounting) tracks deadlines per source. Only clockless test snapshots use height. A mixed account can claim its released L1 tranche while L2 continues cooling. The UTC day used for maturity never rounds down an unlock time. Beacon eligibility and penalties use L1 collateral.
 
 ### 2.3 How Accurate Is On-Chain Trusted Time?
 

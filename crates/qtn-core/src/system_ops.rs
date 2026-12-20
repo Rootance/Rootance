@@ -485,6 +485,21 @@ impl QuantumTrustChain {
         witness_free_replay: bool,
     ) -> Result<(), String> {
         self.check_unjournaled_mutation_before_step();
+        // The reviewed H-1 principal and account set must survive until
+        // the activation overlay opens. Do not leave an unsealable journal.
+        if self.g0_cutover.is_some()
+            && self.staking_rewards.g0.is_none()
+            && matches!(
+                &op,
+                SystemOp::FaucetCredit { .. }
+                    | SystemOp::RegisterAccount { .. }
+                    | SystemOp::SeedSponsorAccount { .. }
+                    | SystemOp::SlashValidator { .. }
+                    | SystemOp::SettleEphemeralBeaconRound { .. }
+            )
+        {
+            return Err("G0 cutover requires the reviewed parent stake set".into());
+        }
         // Certificate revocations are NEVER blocked by the pending system-op backlog cap.
         if !matches!(op, SystemOp::RevokeCertRecord { .. })
             && self.pending_system_ops.len() >= MAX_PENDING_SYSTEM_OPS
@@ -535,6 +550,7 @@ impl QuantumTrustChain {
                     *add_liquid_uqtn,
                     *add_gas,
                 )?;
+                self.system_stake_change(*account, *add_bond_uqtn, 0, dirty.as_deref_mut())?;
                 if let Some(d) = dirty.as_deref_mut() {
                     d.accounts.insert(*account);
                 }
@@ -555,6 +571,7 @@ impl QuantumTrustChain {
                     *add_bond_uqtn,
                     *add_liquid_uqtn,
                 )?;
+                self.system_stake_change(*account, *add_bond_uqtn, 0, dirty.as_deref_mut())?;
                 if let Some(d) = dirty.as_deref_mut() {
                     d.accounts.insert(*account);
                 }
@@ -573,6 +590,7 @@ impl QuantumTrustChain {
                     *add_bond_uqtn,
                     *add_liquid_uqtn,
                 )?;
+                self.system_stake_change(*account, *add_bond_uqtn, 0, dirty.as_deref_mut())?;
                 if let Some(d) = dirty.as_deref_mut() {
                     d.accounts.insert(*account);
                 }
@@ -823,7 +841,7 @@ impl QuantumTrustChain {
                 account,
                 slash_uqtn,
             } => {
-                self.slash_validator_inner(*account, *slash_uqtn)?;
+                self.slash_validator_inner(*account, *slash_uqtn, dirty.as_deref_mut())?;
                 if let Some(d) = dirty.as_deref_mut() {
                     d.accounts.insert(*account);
                     d.accounts.insert(self.insurance_pool_account);

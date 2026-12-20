@@ -4303,6 +4303,7 @@ mod tests {
     use rand::SeedableRng;
     use rand_chacha::ChaCha20Rng;
 
+    mod g0;
     mod qvsp_org;
 
     fn make_small_chain(seed: u64) -> QuantumTrustChain {
@@ -4411,6 +4412,7 @@ mod tests {
                 randao_nonce: 0,
                 randao_commit: [0; 32].into(),
                 unbond_unlock_unix_ms: 0,
+                stake_sheet: None,
                 locked_storage_gas: 0,
             };
             let key = acct_state_key(&account.account_id);
@@ -5817,6 +5819,7 @@ mod tests {
             cumulative_burned_uqtn: 0,
             cumulative_slashed_uqtn: 0,
             total_gas_supply: 0,
+            g0: None,
             qvsp: None,
             cumulative_gas_minted: 0,
             cumulative_gas_consumed: 0,

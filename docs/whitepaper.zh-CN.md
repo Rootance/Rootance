@@ -201,7 +201,7 @@ QTN 基于 **Module-MP12 格陷门**（参数 $k = 6, m_0 = 12, b = 64, \ell = 5
 
 QTN 将 IETF PLANTS 的瓦片化默克尔树与地标思想进一步下沉至 L1 账本底座（详见 [L1 默克尔树区块指南](merkle-tree-blocks.zh-CN.md) 与 [RFC-002](storage-architecture-rfc.zh-CN.md)），严守**“账本是唯一事实来源、严禁块外静默改账”**的工程铁律。每个终局区块头 `SimplexHeader` 提交完整密码学承诺：
 
-- **`state_root`**：统一 20 命名空间活跃状态根（`QtnStateDb::root()`，单根同时支持 `KeyValueProof` 与 `ExclusionProof`，覆盖 `GLOBAL`、`ACCT`、`DELEG`、`RVOTE`、`CERT`、`IDENT`、`DACME`、`SIGNER`、`COMM`、`SLASH`、`REWARD`、`SYSCALL`、`RECEIPT`、`SYSOP`、`THIST`、`BBUF`、`BEACON`、`VK`、`APPC`、`APPR`）；
+- **`state_root`**：统一 21 命名空间活跃状态根（`QtnStateDb::root()`，单根同时支持 `KeyValueProof` 与 `ExclusionProof`，覆盖 `GLOBAL`、`ACCT`、`DELEG`、`RVOTE`、`CERT`、`IDENT`、`DACME`、`SIGNER`、`COMM`、`SLASH`、`REWARD`、`SYSCALL`、`RECEIPT`、`SYSOP`、`THIST`、`BBUF`、`BEACON`、`VK`、`APPC`、`APPR`、`STKCP`）；
 - **`parent_header_log_root` 与 `ct_mmb_root`**：全链路统一的高度-8 RFC 9162 区块头历史瓦片树根（`L1HeaderTiledLog`，使子孙块终局证书与每 30 槽 `L1LandmarkRecord` 地标天然背书全部祖先历史，导出 `< 1 KB` 0 签名 `"simplex-landmark"` 离线证明与 `/chain/tlog/tile/*` 静态 CDN 瓦片）及双轨 IETF PLANTS 证书透明日志根；
 - **外科手术式后量子分离见证与四棵块内 RFC 9162 子树（`tx_subtree_root`、`system_ops_subtree_root`、`receipts_subtree_root`、`witness_subtree_root`）**：将 `3,309 B` 一次性鉴权大签名剥离至 `DetachedWitnessBundle`（实时验块全量核验，地标覆盖满 24 小时后可从 `PrunableAuthArchive` 安全裁剪，归档体积缩减 `92%–96%`），配合锁外 `ChainAuthSnapshot` 多核并行预验签、单遍三态回滚点 `MapSavepoint`、`CH_MEMPOOL_BATCH` 主备静默去重微批与 `~1.35 KB` `CompactProposal`，支撑单块最高 **`1,024` 笔后量子交易**；
 - **[Simplex 门限协议](threshold-protocol-21.zh-CN.md) 与 17 类强类型系统操作（`SystemOp`）**：对付款人、截止高度、执行锁、主密钥用量和历史证据作承诺（每次 vetKD 终局授权消耗预付 50 Gas 中的 10 Gas，失败或过期自动向付款人退回余额；签名创世网络中各密钥槽经链上委员会自测验证通过后激活），并完整记录 `FaucetCredit`、`RegisterAccount`、`SeedSponsorAccount`、`MintGasByBurn`、`UpsertCertRecord`、`AppendMtcLogEntry`、`RevokeCertRecord`、`SetCertOwner`、`BindIdentity`、`SupersedeIdentity`、`RotateCredential`、`SlashValidator`、`SubmitBeaconSeed`、`AnchorTimestampDigest`、`ArchivePublicTimelockKey`、`Threshold` 与 `EnqueueGatewayOrder`；
@@ -340,7 +340,7 @@ QTN 在链上彻底解耦法币/稳定币逻辑且**不设任何特权链上 Spo
 | **`TREASURY_POOL` (`4`)**<br>合规国库池 | **`7%`** | 协议代码硬编码上限 **`<= 10%`**（`TREASURY_POOL_MAX_BPS = 1,000`） | 专项覆盖 Track A 年度 WebTrust / ETSI 审计、认证 FIPS 140-3 Level 3 HSM 运维与形式化密码审计 |
 | **`INSURANCE_POOL` (`3`)**<br>PKI 误签保险池 | **`3%`** | 动态上限为**当前总流通量的 `5%`**（`INSURANCE_POOL_CAP_BPS = 500`） | 承接创世 `5M QTN` 种子、`3%` 日常注入与 `50%` 罚没金；**一旦池余额超出总供应量 `5%`，溢出部分自动永久销毁（`insurance_overflow_burned_uqtn`）且不计入 EMA 回流** |
 
-**反逃逸确定性罚没（Slashing）**：验证者或签名节点一旦发生双签、伪造域名核验或注入恶意门限分片，`slash_validator` 优先扣减 `locked_bond_uqtn` 并自动穿透扣减处于解绑冷却期内的 `unbonding_uqtn`（杜绝作恶后抢先解绑逃逸）：罚没金额 **`50%` 永久销毁 + `50%` 注入 `INSURANCE_POOL`**。
+**罚没与在途质押。** 先扣违约者的自绑，再扣在途解绑。G0 下，L1 罚没只扣 L1 自绑和对应的解绑槽，门限签名罚没只扣 L2 来源。罚没额的一半向下取整后销毁，剩余部分计入 `INSURANCE_POOL`。
 
 ### 8.6 零预言机双层动态 `Gas` 汇率控制器（`GasRateState`）
 
@@ -352,6 +352,8 @@ QTN 在链上彻底解耦法币/稳定币逻辑且**不设任何特权链上 Spo
 [QVSP](qvsp.zh-CN.md) 默认关闭。`LiquidGas` 等于全网 Gas 总量减去存储锁定量。锁定和解锁不计入铸造或消耗。 应用也可指定条件派生策略。撤销授权能阻止未来释放，已交付的密钥仍可离线使用。
 
 可选的 [PQ-II](qvsp.zh-CN.md#pq-ii-设备登录与恢复) 方案分别处理账户控制权与站点密文。设备遗失后，守护方可提交新凭证，号主有 48 小时否决。换钥成功后账户 ID 不变。读取历史数据仍需完整信封和可用的原身份主钥。
+
+可选的 [G0 升级](qvsp.zh-CN.md#g0-分源质押) 核对终局父状态后拆分验证者与签名者自绑，本金不重复计算。旧待领额和五池比例不变，后续分红采用两个独立指数。本阶段的历史余额不授予投票权。
 
 隔离测试网可启用[组织声明](qvsp.zh-CN.md#组织认证与证书签发)。联署声明只覆盖组织资料。签发时仍须核验当前资质和域名控制，公网 MTC 不读取应用记录。
 

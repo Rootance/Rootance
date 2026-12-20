@@ -289,6 +289,9 @@ pub struct AccountStateRepr {
     #[cbor(key = 30)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub recovery_frozen_until_unix_ms: u64,
+    #[cbor(key = 31)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stake_sheet: Option<Box<crate::stake::QtnStakeSheet>>,
 }
 
 impl AccountStateRepr {
@@ -318,6 +321,7 @@ impl AccountStateRepr {
             randao_nonce: acct.randao_nonce,
             randao_commit: acct.randao_commit,
             unbond_unlock_unix_ms: acct.unbond_unlock_unix_ms,
+            stake_sheet: acct.stake_sheet.clone(),
             locked_storage_gas: acct.locked_storage_gas,
         }
     }
@@ -328,7 +332,7 @@ impl AccountStateRepr {
             let cred = repr.into_credential(cid.clone())?;
             credentials.insert(cid, cred);
         }
-        Ok(AccountState {
+        let account = AccountState {
             account_id: self.account_id.unwrap_or(key_account_id),
             credentials,
             pq_lock: self.pq_lock,
@@ -349,8 +353,11 @@ impl AccountStateRepr {
             randao_nonce: self.randao_nonce,
             randao_commit: self.randao_commit,
             unbond_unlock_unix_ms: self.unbond_unlock_unix_ms,
+            stake_sheet: self.stake_sheet,
             locked_storage_gas: self.locked_storage_gas,
-        })
+        };
+        account.check_projection()?;
+        Ok(account)
     }
 }
 
@@ -358,6 +365,7 @@ impl StableCodec for AccountState {
     type Repr = AccountStateRepr;
 
     fn to_repr(&self) -> Result<Self::Repr, String> {
+        self.check_projection()?;
         let mut repr = AccountStateRepr::for_store(self);
         repr.account_id = Some(self.account_id);
         Ok(repr)
@@ -1415,6 +1423,12 @@ pub struct ChainLedgerSnapshotRepr {
     #[cbor(key = 51)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub app_rows: Vec<ByteBuf>,
+    #[cbor(key = 52)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub g0_cutover: Option<Box<crate::stake::StakeCutover>>,
+    #[cbor(key = 53)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stake_rows: Vec<ByteBuf>,
 }
 
 impl StableCodec for ChainLedgerSnapshot {
@@ -1488,6 +1502,8 @@ impl StableCodec for ChainLedgerSnapshot {
             vetkd_masters: self.vetkd_masters.clone(),
             vetkd_directory: self.vetkd_directory.clone(),
             qvsp: self.qvsp,
+            g0_cutover: self.g0_cutover.clone(),
+            stake_rows: self.stake_rows.clone(),
             app_rows: self.app_rows.clone(),
         })
     }
@@ -1560,6 +1576,8 @@ impl StableCodec for ChainLedgerSnapshot {
             vetkd_masters: repr.vetkd_masters,
             vetkd_directory: repr.vetkd_directory,
             qvsp: repr.qvsp,
+            g0_cutover: repr.g0_cutover,
+            stake_rows: repr.stake_rows,
             app_rows: repr.app_rows,
         })
     }

@@ -237,7 +237,8 @@ Stored in `QuantumTrustChain.accounts: BTreeMap<AccountId, AccountState>` and co
 - **Pure-BME One-Hop `Gas`**: `minted_gas: u64` (1-hop transferable, minted via 100% permanent `QTN` burns in `BurnQtnForGas`) and `received_gas: u64` (0-hop consume-only, credited by `TransferGas`; spent **before** `minted_gas`). All accounts have identical rights; bonded stake does **not** mint free `Gas`.
 - [QVSP](qvsp.md) stores `locked_storage_gas` at key 27 and omits zero. Locked Gas cannot be spent or transferred. Refunds return to `received_gas`. Account `totalGas` reports spendable balances only.
 - [PQ-II](qvsp.md#pq-ii-device-login-and-recovery) reserves keys 28–30 for a mutually exclusive guardian policy, a pending replacement and the veto freeze deadline. Registration with an RP binding uses the Q4 assertion over the registration PoP challenge. Adding or recovering a hybrid requires both components. The 16-byte ID stays fixed after recovery. ACME JWS accepts only unbound credentials.
-- **Staking rewards** are not an `AccountState` field: they accrue in the separate `StakingRewardLedger` (committed under `QTN-STATE-V8|REWARD|` inside `state_root`) and are withdrawn with `ClaimStakingRewards`; `GET /chain/account/{id}` reports them as `pendingStakingRewards` (`validatorUqtn`, `signerUqtn`).
+- [G0](qvsp.md#g0-stake-accounting) adds optional account key 31. Its sheet separates L1 and L2 collateral, outgoing and incoming delegation, dated principal, cooling tranches and two reward cursors. The old balance fields are checked projections. The 16-byte ID and its derivation stay unchanged.
+- **Staking rewards** accrue in `REWARD` under the legacy rules. After G0 the unclaimed legacy balance stays there. The sheet cursors and `GLOBAL` indices determine additional earnings. `GET /chain/account/{id}` reports the combined whole amounts in `pendingStakingRewards` (`validatorUqtn`, `signerUqtn`). Withdraw with `ClaimStakingRewards`.
 - `derivation_nonce` is verified once at account creation and is not stored in hot `AccountState`.
 
 ### 5.2 Gateway `AcmeAccountMeta` (Off-Chain Protocol View)
@@ -327,7 +328,7 @@ sequenceDiagram
 | `QTN-ACCOUNT-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP payload digest |
 | `QTN-COSE-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP `external_aad` |
 | `QTN-ACCT-V6\|` | `AccountState::canonical_hash()` |
-| `QTN-STATE-V8\|<NS>\|` | Unified 20-namespace `QtnStateDb` hashed state keys ([RFC-002](storage-architecture-rfc.md)) |
+| `QTN-STATE-V8\|<NS>\|` | Unified 21-namespace `QtnStateDb` hashed state keys ([RFC-002](storage-architecture-rfc.md)) |
 | `QTN-RANDAO-SEED-V1\|` / `QTN-RANDAO-SECRET-V1\|` / `QTN-RANDAO-COMMIT-V1\|` | Validator stateless-seed `RANDAO` derivation & commitment verification |
 | `QTN-FAST-BEACON-V1\|` / `QTN-STRONG-BEACON-V1\|` / `QTN-RANDOM-TAPE-V1\|` | Per-block `FastBeacon`, round-finalized `StrongBeacon`, and `derive_onchain_randomness` |
 | `QTN-VETKD-PUBLIC-TPK-SEED-V1\|` | Deterministic public `RLWE-2048` transport keypair `derive_public_transport_keypair` |
