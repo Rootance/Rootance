@@ -32,11 +32,18 @@ impl AppQuery {
             }
             _ => return Err("invalid QVSP query".into()),
         };
-        let owner_account =
-            AccountId::from_base64url(who.strip_prefix("self:").ok_or("invalid QVSP namespace")?)
-                .map_err(|e| e.to_string())?;
+        let owner = if who == "sys:ra" {
+            accreditation_ref().ns_owner
+        } else {
+            NamespaceOwner::Account {
+                owner_account: AccountId::from_base64url(
+                    who.strip_prefix("self:").ok_or("invalid QVSP namespace")?,
+                )
+                .map_err(|e| e.to_string())?,
+            }
+        };
         let q = Self {
-            owner: NamespaceOwner::Account { owner_account },
+            owner,
             slug: slug.into(),
             key,
         };
@@ -45,18 +52,26 @@ impl AppQuery {
     }
     pub fn path(&self) -> Result<String, String> {
         self.state_keys()?;
-        let owner = self.owner.account()?;
+        let owner = if self.owner.is_ra() {
+            "sys:ra".into()
+        } else {
+            format!("self:{}", self.owner.account()?)
+        };
         Ok(match &self.key {
             Some(key) => format!(
-                "/chain/app/record/self:{owner}/{}/{}/proof",
+                "/chain/app/record/{owner}/{}/{}/proof",
                 self.slug,
                 hex::encode(key)
             ),
-            None => format!("/chain/app/collection/self:{owner}/{}/proof", self.slug),
+            None => format!("/chain/app/collection/{owner}/{}/proof", self.slug),
         })
     }
     pub fn state_keys(&self) -> Result<Vec<Hash256>, String> {
-        self.owner.account()?;
+        if !self.owner.is_ra() {
+            self.owner.account()?;
+        } else if !matches!(self.slug.as_str(), ACCREDITATIONS | AUDIT_ACCESS) {
+            return Err("unknown RA table".into());
+        }
         let mut keys = vec![app_collection_state_key(&self.owner, &self.slug)?];
         if let Some(k) = &self.key {
             for slot in [FORMAL_SLOT, STAGED_SLOT] {

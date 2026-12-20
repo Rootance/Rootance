@@ -85,6 +85,9 @@ pub struct AppCollectionSpec {
     #[cbor(key = 20)]
     #[serde(default, skip_serializing_if = "zero")]
     pub allocated_record_bond_gas: u64,
+    #[cbor(key = 21)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_template_id: Option<ByteArray<32>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -358,7 +361,12 @@ impl AppValue {
                 {
                     return Err("invalid QVSP collection".into());
                 }
-                let owner = s.ns_owner.account()?;
+                s.validate_fixed_template()?;
+                let owner = if s.ns_owner.is_ra() {
+                    s.vault_sponsor
+                } else {
+                    s.ns_owner.account()?
+                };
                 if s.bond_mode == BondAccountingMode::RecordCreatorPayer && s.vault_sponsor != owner
                 {
                     return Err("invalid independent sponsor".into());
@@ -379,7 +387,7 @@ impl AppValue {
                 if v.slot_kind != FORMAL_SLOT
                     || v.instance_id == 0
                     || v.record.seq_no == 0
-                    || v.record.updated_at_height == 0
+                    || (v.record.updated_at_height == 0 && !v.ns_owner.is_ra())
                 {
                     return Err("invalid QVSP formal record".into());
                 }
@@ -547,10 +555,15 @@ pub(crate) fn restore_rows(
         let value = AppValue::decode(raw)?;
         if let AppValue::Collection(v) = &value {
             let s = &v.spec;
-            if !e.q1_active(height) && !s.is_legacy() {
+            if s.ns_owner.is_ra() {
+                e.q3.ok_or("RA table outside test genesis")?
+                    .check_table(s)?;
+            } else if s.fixed_template_id.is_some() && !e.q3_active(height) {
+                return Err("organization template before activation".into());
+            } else if !e.q1_active(height) && !s.is_legacy() {
                 return Err("Q1 collection before activation".into());
             }
-            if !e.q2_active(height) && s.vetkd_read_guard.is_some() {
+            if !s.ns_owner.is_ra() && !e.q2_active(height) && s.vetkd_read_guard.is_some() {
                 return Err("Q2 read guard before activation".into());
             }
             if s.instance_id >= e.next_collection_instance_id || !instances.insert(s.instance_id) {
@@ -565,12 +578,16 @@ pub(crate) fn restore_rows(
             return Err("duplicate QVSP state key".into());
         }
     }
+    if let Some(schedule) = e.q3 {
+        schedule.validate_rows(&values, accounts, height)?;
+    }
     for value in values.values() {
         let (owner, slug, id, payer) = match value {
             AppValue::Collection(_) => continue,
             AppValue::Record(v) => {
                 let r = &v.record;
-                if !(e.activation_height..=height).contains(&r.updated_at_height)
+                if (!(e.activation_height..=height).contains(&r.updated_at_height)
+                    && !(v.ns_owner.is_ra() && r.updated_at_height == 0))
                     || r.updated_at_unix_ms > timestamp_ms
                     || (matches!(r.status, RecordLifecycleStatus::Active)
                         && r.expires_at_unix_ms != 0

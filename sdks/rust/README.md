@@ -24,3 +24,7 @@ It provisions test accounts on a local development gateway and checks signed wri
 ## Guarded encryption and extraction
 
 On a Q2-enabled Simplex network, configure pinned trust and a minimum finalized height. `LocalClient::seal_app` verifies a candidate identity key against the same-root directory and seals a typed envelope. Keep its canonical CBOR. `LocalClient::app_order` verifies the envelope’s original master for extraction and builds a payload with an inline transport public key and up to four formal APPR keys in guard order. Sign it for the same chain, then use `submit`. Keep the transport secret for local recovery after finality. See [guarded extraction](../../docs/qvsp.md#guarded-key-extraction).
+
+## Organization test orders
+
+Supply a pinned `SimplexVerifierTrust`, a minimum acceptable height, the expected subscriber and an exact `OrgClaimInputRef`. `LocalClient::organization_order` fetches the RA and claim record proofs and checks one certified head. If the head changes between reads, retry the pair. It verifies CSR proof of possession and the requested [profile](../../docs/qvsp.md#organization-claims-and-issuance), then returns a payload for passkey signing. Supply fresh bound attestor evidence for every required domain. Use `submit` and wait for a finalized threshold receipt.

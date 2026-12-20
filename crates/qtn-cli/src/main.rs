@@ -70,6 +70,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+mod ov_ev;
 mod vetkd_delivery;
 mod vetkd_inputs;
 
@@ -217,25 +218,25 @@ impl KeyFile {
         })
     }
 
+    fn sign_ml_dsa_bytes(&self, input: &[u8], context: &[u8]) -> Result<Vec<u8>, String> {
+        if self.alg != "ML-DSA-65" {
+            return Err("expected ML-DSA-65 credential".into());
+        }
+        let mut secret = Zeroizing::new([0u8; ml_dsa_65::SK_LEN]);
+        hex::decode_to_slice(&self.secret_key_hex, &mut secret[..]).map_err(|e| e.to_string())?;
+        let key = ml_dsa_65::PrivateKey::try_from_bytes(*secret).map_err(|e| e.to_string())?;
+        Ok(key
+            .try_sign(input, context)
+            .map_err(|_| "ML-DSA-65 sign failed")?
+            .to_vec())
+    }
+
     fn sign_jws_bytes(&self, signing_input: &[u8]) -> Result<Vec<u8>, String> {
-        let mut sk_raw =
-            Zeroizing::new(hex::decode(&self.secret_key_hex).map_err(|e| e.to_string())?);
         match self.alg.as_str() {
-            "ML-DSA-65" => {
-                let mut sk_arr: [u8; ml_dsa_65::SK_LEN] = sk_raw
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| "invalid ML-DSA-65 secret key length")?;
-                sk_raw.zeroize();
-                let sk_res = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr);
-                sk_arr.zeroize();
-                let sk = sk_res.map_err(|_| "malformed ML-DSA-65 secret key")?;
-                Ok(sk
-                    .try_sign(signing_input, b"")
-                    .map_err(|_| "ML-DSA-65 JWS sign failed")?
-                    .to_vec())
-            }
+            "ML-DSA-65" => self.sign_ml_dsa_bytes(signing_input, b""),
             "ES256" => {
+                let sk_raw =
+                    Zeroizing::new(hex::decode(&self.secret_key_hex).map_err(|e| e.to_string())?);
                 let sk = P256SigningKey::from_slice(&sk_raw)
                     .map_err(|_| "malformed NIST P-256 secret key")?;
                 let sig: P256Signature = sk.sign(signing_input);
@@ -726,6 +727,14 @@ fn submit_signed_tx(
     use_cbor: bool,
 ) -> Result<(), String> {
     let tx = key.sign_passkey_tx_payload(chain_id, nonce, payload)?;
+    submit_prepared_tx(base_url, &tx, use_cbor)
+}
+
+fn submit_prepared_tx(
+    base_url: &str,
+    tx: &qtn_core::chain_kernel::SignedPasskeyTx,
+    use_cbor: bool,
+) -> Result<(), String> {
     let path = match &tx.payload {
         SystemPrimitivePayload::DeriveVetKdByKey { .. } => "/pki/vetkd/derive",
         _ => "/chain/tx",
@@ -770,6 +779,14 @@ NOTE ON ACCOUNT IDS:
   --id=-xxx or --to=-xxx.
 
 COMMANDS:
+  ov-ev create-claims --key <ra.json> --chain-id <id> --ra-slug <slug> --vault-gas <n> --max-gas <n>
+  ov-ev claim-prepare --key <ra.json> --chain-id <id> --instance <n> --ra-slug <slug> --subscriber <id> --subscriber-cred <name> --tier <1|2|4|8> --claim-key <hex> --dn-cbor <file> --dossier-sha3 <hex> --expires-ms <n> --max-gas <n> --out <request.cbor>
+  ov-ev claim-inspect --tx <request.cbor>
+  ov-ev claim-cosign --tx <request.cbor> --chain-id <id> --key <subscriber.json> --expect-id <hex> --out <signed.cbor>
+  ov-ev claim-submit --chain-id <id> --tx <signed.cbor>
+  ov-ev claim-verify --chain-id <id> --ra-account <id> --claim-key <hex> --subscriber <id> --proof-cbor <file> --ra-proof-cbor <file> --min-height <n> --trusted-pk <file> --out <ref.cbor>
+  ov-ev revoke-claim --chain-id <id> --key <key.json> --ra-account <id> --instance <n> --claim-key <hex> --seq <n> --reason <n>
+  ov-ev request-cert --chain-id <id> --key <subscriber.json> --claim-ref <ref.cbor> --profile <name> --csr-der <file> [--evidence-cbor <file>]
   threshold status --call-id <id> --url <gateway> [--aggregate-out <agg.cbor>] [--delivery-out <proof.json>] [--validator-keys <keys.json> --chain-id <chain> [--dev]]
       Fetch the pending order or receipt and its unverified QMDB proof.
   threshold order --cbor-file <order.cbor> --url <gateway>
@@ -2062,6 +2079,7 @@ fn run() -> Result<(), String> {
         .to_string();
 
     match args[0].as_str() {
+        "ov-ev" => ov_ev::run(&args, &base_url)?,
         "threshold" => {
             let deadline = Instant::now() + Duration::from_secs(30);
             let mut status_id = None;

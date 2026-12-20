@@ -316,6 +316,8 @@ mod tests {
                 "a1",
                 1,
                 SystemPrimitivePayload::RequestThresholdX509Cert {
+                    org_claim_ref: None,
+                    validity_days_override: None,
                     profile: crate::x509::CertProfile::EndEntityTlsServer,
                     uri_sans: vec![],
                     email_sans: vec![],
@@ -447,6 +449,8 @@ mod tests {
             "a1",
             1,
             SystemPrimitivePayload::RequestThresholdX509Cert {
+                org_claim_ref: None,
+                validity_days_override: None,
                 profile: crate::x509::CertProfile::EndEntityTlsServer,
                 uri_sans: vec![],
                 email_sans: vec![],
@@ -2314,6 +2318,8 @@ mod tests {
             "whale-cose49",
             4,
             SystemPrimitivePayload::RequestThresholdX509Cert {
+                org_claim_ref: None,
+                validity_days_override: None,
                 profile: crate::x509::CertProfile::EndEntityTlsServer,
                 uri_sans: vec![],
                 email_sans: vec![],
@@ -2368,6 +2374,8 @@ mod tests {
                 "whale-cose49",
                 idx + 3,
                 SystemPrimitivePayload::RequestThresholdX509Cert {
+                    org_claim_ref: None,
+                    validity_days_override: None,
                     profile: crate::x509::CertProfile::EndEntityTlsServer,
                     uri_sans: vec![],
                     email_sans: vec![],
@@ -2660,6 +2668,8 @@ mod tests {
             "v-pq",
             3,
             SystemPrimitivePayload::RequestThresholdX509Cert {
+                org_claim_ref: None,
+                validity_days_override: None,
                 profile: crate::x509::CertProfile::EndEntityTlsServer,
                 uri_sans: vec![],
                 email_sans: vec![],
@@ -4898,6 +4908,8 @@ mod tests {
             "k1",
             1,
             SystemPrimitivePayload::RequestThresholdX509Cert {
+                org_claim_ref: None,
+                validity_days_override: None,
                 profile: crate::x509::CertProfile::EndEntityTlsServer,
                 uri_sans: vec![],
                 email_sans: vec![],
@@ -5553,6 +5565,8 @@ mod tests {
                     tx(
                         3,
                         SystemPrimitivePayload::RequestThresholdX509Cert {
+                            org_claim_ref: None,
+                            validity_days_override: None,
                             profile: crate::x509::CertProfile::EndEntityTlsServer,
                             uri_sans: vec![],
                             email_sans: vec![],
@@ -6270,6 +6284,8 @@ mod tests {
             "a1",
             2,
             SystemPrimitivePayload::RequestThresholdX509Cert {
+                org_claim_ref: None,
+                validity_days_override: None,
                 profile: crate::x509::CertProfile::EndEntityTlsServer,
                 uri_sans: vec![],
                 email_sans: vec![],
@@ -9804,6 +9820,8 @@ mod tests {
                 "agent",
                 1,
                 SystemPrimitivePayload::RequestThresholdX509Cert {
+                    org_claim_ref: None,
+                    validity_days_override: None,
                     profile,
                     uri_sans: vec![uri],
                     email_sans: mail,
@@ -10129,6 +10147,8 @@ mod tests {
             "pending",
             1,
             SystemPrimitivePayload::RequestThresholdX509Cert {
+                org_claim_ref: None,
+                validity_days_override: None,
                 profile: crate::x509::CertProfile::EndEntityTlsServer,
                 uri_sans: vec![],
                 email_sans: vec![],

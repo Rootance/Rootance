@@ -355,7 +355,9 @@ impl VerifyGuard {
                         return Err("invalid QVSP guard dependency".into());
                     }
                     if let Some(owner) = expected_ns_owner {
-                        owner.account()?;
+                        if !owner.is_ra() {
+                            owner.account()?;
+                        }
                         app_collection_state_key(owner, expected_collection_slug)?;
                     } else {
                         push_slug(&mut Vec::new(), expected_collection_slug)?;

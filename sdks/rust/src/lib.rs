@@ -68,6 +68,16 @@ impl LocalClient<'_> {
     pub fn submit(&self, tx: &SignedPasskeyTx) -> Result<Value, String> {
         let supported = match &tx.payload {
             SystemPrimitivePayload::Qvsp { .. } => true,
+            SystemPrimitivePayload::RequestThresholdX509Cert {
+                org_claim_ref: Some(claim),
+                validity_days_override,
+                shortlived,
+                profile,
+                ..
+            } => {
+                certificate_days(*shortlived, *validity_days_override, Some(claim), *profile)?;
+                true
+            }
             SystemPrimitivePayload::DeriveVetKdByKey {
                 scope,
                 app_read_deps,
@@ -150,6 +160,50 @@ impl LocalClient<'_> {
             key,
             usage,
         )
+    }
+
+    /// Check both record responses before signing the CSR-derived payload.
+    /// A block boundary between reads fails closed. Retry with a fresh pair.
+    pub fn organization_order(
+        &self,
+        subscriber: AccountId,
+        claim: OrgClaimInputRef,
+        min_height: u64,
+        profile: &str,
+        csr_der: &[u8],
+        attestations: Vec<qtn_core::pki_chain::DAcmeReplicaAttestation>,
+    ) -> Result<SystemPrimitivePayload, String> {
+        claim.state_keys()?;
+        let fetch = |r: &CollectionRef, key: &[u8]| -> Result<AppProof, String> {
+            let q = AppQuery {
+                owner: r.ns_owner.clone(),
+                slug: r.collection_slug.clone(),
+                key: Some(key.to_vec().into()),
+            };
+            cbor2::from_slice(&self.proof(&q, true)?).map_err(|e| e.to_string())
+        };
+        let ra = fetch(&claim.accreditation_ref, claim.ra_slug.as_bytes())?;
+        let org = fetch(&claim.org_claims, &claim.claim_key)?;
+        let verified = verify_organization_claim(
+            self.chain_id,
+            &self.trust,
+            min_height,
+            &claim,
+            subscriber,
+            &ra,
+            &org,
+        )?;
+        let payload = organization_request_from_csr(profile, claim, csr_der, attestations)?;
+        if let SystemPrimitivePayload::RequestThresholdX509Cert {
+            profile,
+            dns_sans,
+            uri_sans,
+            ..
+        } = &payload
+        {
+            verified.check_sans(subscriber, *profile, dns_sans, uri_sans)?;
+        }
+        Ok(payload)
     }
 
     pub fn proof(&self, query: &AppQuery, cbor: bool) -> Result<Vec<u8>, String> {

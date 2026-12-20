@@ -78,6 +78,8 @@ Suppose you are building an encrypted cloud vault, an autonomous AI agent secret
 
 ---
 
+The [organization test registry](qvsp.md#genesis-registry-and-fixed-template) reserves `chain:<chain_id>|app:sys:ra:audit-access:2:1` for audit grants. It requires a named identity master and an exact RA slug in the first component.
+
 ## 3. Intuition: How Lattice Trapdoor IBE & Blinded Extraction Work
 
 You do not need deep lattice theory to grasp the four moving parts behind `PQ-vetKD`.

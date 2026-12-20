@@ -351,6 +351,8 @@ QTN 在链上彻底解耦法币/稳定币逻辑且**不设任何特权链上 Spo
 
 [QVSP](qvsp.zh-CN.md) 默认关闭。`LiquidGas` 等于全网 Gas 总量减去存储锁定量。锁定和解锁不计入铸造或消耗。 应用也可指定条件派生策略。撤销授权能阻止未来释放，已交付的密钥仍可离线使用。
 
+隔离测试网可启用[组织声明](qvsp.zh-CN.md#组织认证与证书签发)。联署声明只覆盖组织资料。签发时仍须核验当前资质和域名控制，公网 MTC 不读取应用记录。
+
 $$
 P_{\mathrm{stock}} = \begin{cases} 0 & \text{若 } \mathsf{LiquidGas} \le 24 C_{\mathrm{target}} \\ \max\left(1, \left\lfloor \dfrac{\mathsf{LiquidGas} - 24 C_{\mathrm{target}}}{8} \right\rfloor\right) & \text{若 } \mathsf{LiquidGas} > 24 C_{\mathrm{target}} \end{cases}, \qquad D_{\mathrm{eff}} = \max(G_{\mathrm{mint}}, G_{\mathrm{used}}) + P_{\mathrm{stock}}
 $$

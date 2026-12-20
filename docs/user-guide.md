@@ -523,6 +523,10 @@ Run `qtn-cli threshold status --call-id 1 --url URL --chain-id CHAIN --validator
 
 For [guarded QVSP extraction](qvsp.md#guarded-key-extraction), use `vetkd verify-key --app-use encrypt` to authenticate the active identity master and directory. Save `--out` and `--record-out` to distinct files. Encrypt with `--chain-id`, `--mpk`, `--master-record`, `--envelope` and `--scope-app`. Recheck the original master ID with `--app-use extract` before submitting `vetkd request-key --app-envelope <file> --app-read-deps <hex,...>`. Supply formal state keys in guard slot order and omit the list when empty.
 
+### Organization test certificates
+
+On an explicitly configured chain, the RA uses `qtn-cli ov-ev create-claims` and `claim-prepare`. The subscriber reviews the exact transaction ID and fields with `claim-inspect` before using `claim-cosign`. After submission and finality, use `claim-verify` with the two record proofs at one head. Submit a signed CSR-derived order with `request-cert`. See the [commands](../crates/qtn-cli/README.md#organization-test-orders) and [authorization requirements](qvsp.md#organization-claims-and-issuance).
+
 Use `threshold status --delivery-out delivery.json` to save the verified delivery proof. After rotation, `vetkd recover-key --delivery delivery.json` uses the original execution epoch. Supply `--validator-keys`, `--chain-id` and `--call-id` for both steps and install the matching local `qtn-validator`. Supply `--master-record` even for exact-second UTC encryption to check coverage before writing the ciphertext.
 
 Use the authenticated master public key originally used for encryption. For a private scope, retain the secret half of the transport keypair created by `vetkd keygen-tpk` and send only the public half. The Simplex gateway accepts a signed `vetkd request-key` transaction. For a public UTC lock, supply `--scope-timelock-utc` and `--public-tpk`. After delivery, `timelock-decrypt` uses the envelope's master and second to retrieve the public key. [Commands and proof verification](pq-vetkd.md)

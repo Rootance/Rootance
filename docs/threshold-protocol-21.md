@@ -14,6 +14,8 @@ This document describes the active development implementation of the Simplex thr
 
 For [guarded QVSP extraction](qvsp.md#guarded-key-extraction), approval, sampling and share generation require current application and identity proofs under one root. Receipt witnesses verify the finalized attempt and their own durable output binding. Post-delivery challenges use historical anchors and original epoch material even after collection deletion.
 
+[Organization orders](qvsp.md#organization-claims-and-issuance) pin the claim at `AuthorizedOrderSpec` key 23. Holders pin the signed genesis registry and require same-root proofs of the current grant, template descriptor and claim. They independently check usage, CAA, fees, registration and the TBS clamped to the claim expiry. After delivery use certificate revocation and CRLs.
+
 ## Share handling
 
 | Stage | Enforcement |

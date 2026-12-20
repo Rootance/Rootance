@@ -269,7 +269,7 @@ signed-passkey-tx = {
   2 => bstr .size 16,   ; sender (AccountId)
   3 => tstr,            ; cred_id
   4 => uint,            ; nonce
-  5 => any,             ; payload (SystemPrimitivePayload, struct-variant fields use integer keys 1..=94, 100 (qvsp-payload) and 147 (app_read_deps): BurnQtnForGas 30..=32, TransferGas 12 & 33, SetReserveGasRateVote 34, shortlived 35, dacme_attestations 29, committee/reshare/dispute/protocol-21 keys 36..=73; DeriveVetKdIdentityKey uses key 80 = VetKdIdentityScope, key 81 = sub_identity, key 18 = PqTransportPublicKey, and key 29 = optional dacme_attestations with signing-preimage discriminator 0x23; CallAppVaultDerive uses keys 16..=18; CallTimelockDerive uses keys 17..=19; RegisterMtcCert uses key 82 = optional DER SubjectPublicKeyInfo spki_der; SubmitBeaconSeed uses keys 83 and 17 (50 Gas); AnchorTimestampDigest uses key 91 = 32-byte digest (1 Gas, discriminator 0x29); ClaimUnbonded & ClaimStakingRewards are unit variants)
+  5 => any,             ; payload (SystemPrimitivePayload, struct-variant fields use integer keys 1..=94, 100 (qvsp-payload) 147 (app_read_deps), 148 (org_claim_ref) and 149 (validity_days_override): BurnQtnForGas 30..=32, TransferGas 12 & 33, SetReserveGasRateVote 34, shortlived 35, dacme_attestations 29, committee/reshare/dispute/protocol-21 keys 36..=73; DeriveVetKdIdentityKey uses key 80 = VetKdIdentityScope, key 81 = sub_identity, key 18 = PqTransportPublicKey, and key 29 = optional dacme_attestations with signing-preimage discriminator 0x23; CallAppVaultDerive uses keys 16..=18; CallTimelockDerive uses keys 17..=19; RegisterMtcCert uses key 82 = optional DER SubjectPublicKeyInfo spki_der; SubmitBeaconSeed uses keys 83 and 17 (50 Gas); AnchorTimestampDigest uses key 91 = 32-byte digest (1 Gas, discriminator 0x29); ClaimUnbonded & ClaimStakingRewards are unit variants)
   6 => bstr,            ; signature (COSE_Sign1 bytes)
   ? 7 => qvsp-witness   ; only when the QVSP projection names extra signers
 }
@@ -280,8 +280,9 @@ qvsp-request = {
   4 => [*4 qvsp-ref],   ; one collection per formal read key in slot order
   5 => uint             ; max_debit_gas, fee plus net new lock from the sender
 }
-qvsp-ref = { 1 => { "Account": { 1 => account } }, 2 => tstr, 3 => uint, 4 => uint }
-qvsp-action = { "CreateAppCollection": { 1 => qvsp-mode, 2 => "RecordCreatorPayer" / "CollectionVault", 3 => uint } }
+qvsp-owner = { "Account": { 1 => account } } / { "SystemAuthority": { 2 => "ra" } }
+qvsp-ref = { 1 => qvsp-owner, 2 => tstr, 3 => uint, 4 => uint }
+qvsp-action = { "CreateAppCollection": { 1 => qvsp-mode, 2 => "RecordCreatorPayer" / "CollectionVault", 3 => uint, ? 16 => org-template } }
             / { "ManageCollectionBond": { 4 => uint, 5 => bool } }
             / "DeleteAppCollection"
             / { "PutAppRecord": { 6 => qvsp-input } }
@@ -302,13 +303,24 @@ qvsp-draft = {
 qvsp-policy = { 1 => qvsp-guard, ? 2 => qvsp-guard, ? 3 => qvsp-guard, ? 4 => qvsp-guard }
 qvsp-guard = { 1 => [1*32 qvsp-node] }
 qvsp-app-scope = { "AppStateGuarded": {
-    6 => { "Account": { 1 => account } }, 7 => tstr, 8 => uint, 9 => uint
+    6 => qvsp-owner, 7 => tstr, 8 => uint, 9 => uint
 } }
 qvsp-app-deps = [1*4 bstr .size 32]
 qvsp-app-order = { "DeriveVetKdByKey": {
     80 => qvsp-app-scope, 81 => tstr, 93 => bstr .size 32,
     94 => { "Inline": { 1 => any } }, ? 147 => qvsp-app-deps
 } }
+org-template = { 1 => tstr, 2 => qvsp-ref }
+org-tier = 1 / 2 / 4 / 8
+org-grant-body = { 1 => [* bstr .size 2], 2 => tstr, 3 => bstr .size 32, 4 => bstr .size 32 }
+org-dn = { 1 => tstr, 2 => bstr .size 2, ? 3 => tstr, ? 4 => tstr,
+           ? 5 => tstr, ? 6 => tstr, ? 7 => bstr .size 2, ? 8 => tstr,
+           ? 9 => tstr, ? 10 => bstr .size 20 }
+org-input = { 1 => tstr, 2 => qvsp-ref, 3 => qvsp-ref, 4 => bstr, 5 => uint,
+              6 => org-tier, 7 => bstr .size 32 }
+org-order = { 1 => tstr, 2 => account, 3 => bstr, 4 => org-tier, 5 => uint,
+              6 => org-dn, 7 => uint, 8 => uint, 9 => bstr .size 32,
+              10 => qvsp-ref, 11 => uint, 12 => bstr .size 32 }
 qvsp-source = "TargetCurrent" / "TargetNew" / { "ReadDep": { 1 => 0..3 } }
 qvsp-subject = "TxSender" / { "PinnedAccount": { 1 => account } }
              / { "RecordAttrAccount": { 2 => qvsp-source, 3 => 0..7 } }
@@ -323,7 +335,7 @@ qvsp-node = { "AllOf": { 1 => [1*31 0..30] } } / { "AnyOf": { 1 => [1*31 0..30] 
           / { "RawKeySigned": { 6 => "MlDsa65PostQuantum", 7 => qvsp-key } }
           / { "CallerMatches": { 4 => qvsp-subject } }
           / { "OwnsVerifiedIdentity": { 4 => qvsp-subject, 9 => tstr } }
-          / { "DepRecordActive": { 10 => 0..3, ? 11 => { "Account": { 1 => account } },
+          / { "DepRecordActive": { 10 => 0..3, ? 11 => qvsp-owner,
                 12 => tstr, ? 13 => bstr, ? 14 => bstr .size 32, 26 => uint, 27 => uint } }
           / { "AttrCompare": { 15 => qvsp-operand, 16 => "Eq" / "Ne" / "Ge" / "Le" / "BitMaskAll" / "BitMaskAny", 17 => qvsp-operand } }
           / { "VetKdSubIdPrefixAttr": { 10 => 0..3, 18 => 0..7, 19 => uint } }
@@ -498,7 +510,7 @@ vetkd-ibe-ciphertext = {
 
 ### QVSP
 
-[QVSP](qvsp.md) writes use the existing signed `POST /chain/tx` and require an activated genesis schedule. In standalone responses, `gas.liquidGasSupply + gas.lockedStorageGasSupply = gas.totalGasSupply`. Account `totalGas` excludes `lockedStorageGas`. The optional `GLOBAL` field 40 and ledger snapshot field 50 encode `{1: activation_height, 2: next_collection_instance_id, 3: locked_storage_gas_supply, ? 4: q1_activation_height, ? 5: {1: q2_activation_height, 2: allow_k0}}`. Snapshot field 51 holds tagged canonical rows as byte strings.
+[QVSP](qvsp.md) writes use the existing signed `POST /chain/tx` and require an activated genesis schedule. In standalone responses, `gas.liquidGasSupply + gas.lockedStorageGasSupply = gas.totalGasSupply`. Account `totalGas` excludes `lockedStorageGas`. The optional `GLOBAL` field 40 and ledger snapshot field 50 encode `{1: activation_height, 2: next_collection_instance_id, 3: locked_storage_gas_supply, ? 4: q1_activation_height, ? 5: {1: q2_activation_height, 2: allow_k0}, ? 6: {1: q3_activation_height, 2: sponsor, 3: five_sorted_revokers, 4: registry_digest}}`. Snapshot field 51 holds tagged canonical rows as byte strings.
 
 The reference fields are owner, slug, instance and policy sequence. Use zero for both numbers when creating a collection. Creation fixes mutation mode, payer mode and initial vault Gas. A positive management amount with `withdraw = true` debits the available vault. Veto and activation specify a key and candidate ID `(height << 16) | accepted_ordinal`, with a zero-based ordinal. Formal dependencies retain their declared order. Omit empty arrays inside the projection. Sort co-signers by account bytes and raw signers by SHA-256 public key digest, each strictly increasing.
 
@@ -512,7 +524,15 @@ Use a signed Simplex `qvsp-app-order` with the original identity master and an i
 
 The named input remains `Standard`, with discriminator `0x2a` and the existing ordered tuple. The specialized K0 input retains `0x23` and hashes the actual chain in the application tag. Both append the length-prefixed CBOR array only for nonempty dependencies. The original master ID enters `OrderContext.key_id`. The queue carries `app_guard_deps` at domain key 13. The stable queue representation keeps execution at 13 and uses 14 for the keys. Neither witness pruning nor conversion to the local execution form removes these commitments. Old scopes with no dependencies retain their signing bytes.
 
-Proofs accept `self:<AccountId>` and a canonical slug. Record keys use lowercase hexadecimal (1–128 decoded bytes). Validators also accept `/rpc/app/…`. Request `?format=cbor` or `Accept: application/cbor` for the compact envelope.
+**Organization orders.** The [Q3 test registry](qvsp.md#organization-claims-and-issuance) reserves `sys:ra/accreditations` (instance 1) and `sys:ra/audit-access` (instance 2), both policy 1. Only the audit table is a system vetKD target. The grant body carries sorted ISO2 codes, audit framework, CPS SHA-256 and audit seal SHA-256. The three indexed attributes are operator, mask and global flag. The claim body carries organization, country, state, locality, registration, category, registration country/state/locality and LEI. All use canonical CBOR.
+
+`CreateAppCollection` key 16 accepts the RA slug and exact accreditation reference. APPC key 21 stores SHA3-256 over `QTN-ORG-CLAIMS-TEMPLATE-V1|` followed by canonical CBOR of the version, operator, template, slug `org-claims`, mutation mode, bond mode, policy and claim schema in one array. The genesis digest hashes `QTN-ORG-TEST-GENESIS-V1|` and the tagged rows in state-key order, each with its eight-byte big-endian length. The schema IDs are SHA3-256 of `QTN-OVEV-SCHEMA-RA-ACCRED-V1`, `QTN-OVEV-SCHEMA-AUDIT-ACCESS-V1` and `QTN-OVEV-SCHEMA-ORG-CLAIM-V1` respectively.
+
+`RequestThresholdX509Cert` and its witness-stripped form use optional 148 `org-input` and 149 unsigned days. Input values in key order are RA slug, exact claim collection, accreditation reference, claim key, sequence, tier and the SHA3-256 digest of `QTN-ORG-CLAIM-V1|` followed by canonical `AppStateRecord` bytes. The extended signing preimage appends the length-prefixed ordered CBOR pair `[org_input, days_or_null]`. With both fields absent the historical digest is unchanged. Overrides require a claim. Days must be 7, 45 or 90 and `shortlived` must equal `days <= 45`. With no override the flag selects 7 or 90. Price is 80, 80 or 120 Gas respectively.
+
+`AuthorizedOrderSpec` key 23 holds `org-order` in this order — RA slug, operator, claim key, tier, expiry milliseconds, verified DN, instance, policy, template ID, accreditation reference, sequence and claim digest. Holders require the accreditation and claim formal records plus the claim descriptor under the order’s certified root. There is no CSR-supplied organization fallback. The direct ACME simulator returns 409 `simplexOrderRequired` for an organization profile or `orgClaim`. Use signed Simplex `POST /chain/tx`.
+
+Proofs accept `self:<AccountId>` and a canonical slug. The two fixed test collections also accept `sys:ra`. Record keys use lowercase hexadecimal (1–128 decoded bytes). Validators also accept `/rpc/app/…`. Request `?format=cbor` or `Accept: application/cbor` for the compact envelope.
 
 ```cddl
 qvsp-proof = { 1 => qvsp-anchor, 2 => [bstr] / [bstr, bstr, bstr] }
@@ -581,7 +601,7 @@ A caller may have one pending Simplex vetKD request. On expiry or failure the pa
 
 Relay identity confers no authority. Each action carries its own signatures. All selected participants sign `LockSelection` over the batch, selected headers, ordered participant IDs and ready root. An eligible receipt may replace a queued close. State changes during admission require revalidation. Newer revocations remain effective immediately while the next signed list is prepared.
 
-`RequestThresholdX509Cert` signs a length-prefixed canonical CBOR tuple of profile, URI list and email list after the `0x09` payload discriminator and before the original fields. Server-only TLS requires DNS and forbids URI SANs. For URI-only client TLS the first URI is the case-sensitive CN. The request CN can be empty or equal to that URI. DNS SANs accept a single leftmost wildcard label. Signed-genesis MTC registration checks the same eight-hour CAA window. Dual mTLS requires DNS. Each distinct DNS name, including a URI authority, requires its own proof. Mailbox authorization is unavailable, so the email list must be empty. Signers require inclusion or exclusion proofs at each `IDENT` key.
+`RequestThresholdX509Cert` signs a length-prefixed canonical CBOR tuple of profile, URI list and email list after the `0x09` payload discriminator and before the original fields. Server-only TLS requires DNS and forbids URI SANs. For URI-only client TLS the first URI is the case-sensitive CN. The request CN can be empty or equal to that URI. DNS SANs accept a single leftmost wildcard label. Signed-genesis MTC registration checks the same eight-hour CAA window. Dual mTLS requires DNS except for a pinned Q3 agent claim with an authorized URI. Each distinct DNS name, including a URI authority, requires its own proof. Mailbox authorization is unavailable, so the email list must be empty. Signers require inclusion or exclusion proofs at each `IDENT` key.
 
 Only `AuthorizeCommitteeSelfTest` may use command ID zero. The ledger assigns the test an ordinary positive call ID. Signed genesis blocks general use of each key slot until it has a successful receipt. The error is `COMMITTEE_SELF_TEST_REQUIRED`. A rotation test references the frozen target, and `ActivateResharedEpoch.test_msg_sig` carries the 32-byte receipt digest. A test consumes no user Gas. Each authorized vetKD attempt, including tests, consumes one master use.
 
@@ -634,7 +654,7 @@ The integer keys below are local to the named type. Wire enums follow the Rust `
 | `DAcmeReplicaAttestation` | 11 CAA observation time in Unix seconds, included in the signed message. Signed-genesis issuance requires a positive, fresh time. The message and replay domains are `QTN-DACME-CHAIN-V21\|` and `QTN-DACME-DIGEST-V21\|` |
 | `SystemPrimitivePayload` | `AuthorizeThresholdFee` uses 65 request signing digest, 66 maximum Gas and 67 valid-through height. `ReportThresholdFraud` uses 68 encoded `FraudEvidence`. `ProposeCommitteeRotation` uses 69 consent, required with signed genesis. `RequestThresholdX509Cert` also signs 70 leaf profile, 71 URI SANs and 72 email SANs. All six resharing actions after proposal require the exact 32-byte rotation ID at key 73 |
 | `PendingSyscallEntry` | 1 context, 2 debited account, 3 paid Gas, 4 next attempt, 5 attempt deadline, 6 previous digest, 7 signing, 8 derivation, 9 valid-through height, 10 specification, 11 fee digest, 12 CRL metadata, 13 optional test target, 14 optional `StrongBeacon` round |
-| `AuthorizedOrderSpec` | 1–4 issuer country, organization, CN and SKI, 5 entropy, 6 issue time, 7 days, 8 subject key, 9 CN, 10 DNS names, 11 registration, 12 SMT path, 13 transaction index, 14 CDP, 15 AIA, 16 evidence digest, 17 TBS SHA-256, 18 CAA deadline in seconds, 19 profile, 20 URI SANs, 21 email SANs, 22 previous identity records (nullable, in URI order) |
+| `AuthorizedOrderSpec` | 1–4 issuer country, organization, CN and SKI, 5 entropy, 6 issue time, 7 days, 8 subject key, 9 CN, 10 DNS names, 11 registration, 12 reserved, 13 transaction index, 14 CDP, 15 AIA, 16 evidence digest, 17 TBS SHA-256, 18 CAA deadline in seconds, 19 profile, 20 URI SANs, 21 email SANs, 22 previous identity records (nullable, in URI order), optional 23 `org-order` |
 | `Accounting` | 1 master usage, 2 spent interval maps by [slot, key ID, epoch], 3 retired master usage by key ID, 4 rotation sequences, 5 signed genesis, 6 latest CRLs by issuer, 7 ceremony states by slot. Slot keys are integers 1, 2 and 3 for root, ICA and vetKD |
 | `CeremonyState` | 1 active epoch (0 while inactive), 2 last test sequence, 3 optional rotation pass with target and receipt digest |
 | `TestTarget` | 1 slot tag, 2 epoch, 3 optional rotation ID, 4 sequence, 5 roster root, 6 challenge, 7 key ID |

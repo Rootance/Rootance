@@ -369,6 +369,7 @@ fn qvsp_dmsg_http_two_tables_replay_and_restart() {
         request(
             reference(app.0, "delayed", 0, 0),
             QvspAction::CreateAppCollection {
+                org_template: None,
                 mutation_mode: MutationMode::TimelockStaged { delay_ms: 1 },
                 bond_mode: BondAccountingMode::CollectionVault,
                 vault_bond_gas: 90,

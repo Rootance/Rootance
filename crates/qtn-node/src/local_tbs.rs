@@ -41,6 +41,7 @@ pub const MAX_SHORTLIVED_VALIDITY_DAYS: u64 = 7;
 /// Verified issuance authorization inputs reconstructed from a finalized L1 block.
 #[derive(Clone, Debug)]
 pub struct LocalIssuanceOrder {
+    pub org_claim_ref: Option<qtn_core::qvsp::OrgClaimOrderRef>,
     pub requester_account: AccountId,
     pub call_id: u64,
     pub issuer_dn: DistinguishedName,
@@ -73,36 +74,56 @@ fn validate_leaf_policy(
     let quorum = bft_quorum(dacme_attestor_pks.len());
 
     // 3. Enforce WebPKI profile & validity bounds (pure serverAuth on Track A, <= 100d / <= 7d).
-    match order.profile {
-        CertProfile::RootCa { .. } | CertProfile::IntermediateCa { .. } => {
-            return Err("NO_BLIND_SIGN: leaf issuance cannot use a CA certificate profile".into());
+    if let Some(org) = &order.org_claim_ref {
+        org.check_sans(
+            order.requester_account,
+            order.profile,
+            &order.dns_sans,
+            &order.uri_sans,
+        )?;
+        if !matches!(order.validity_days, 7 | 45 | 90)
+            || order.shortlived != (order.validity_days <= 45)
+            || block_unix_secs > org.claim_expires_at_unix_ms / 1000
+        {
+            return Err("NO_BLIND_SIGN: invalid organization validity".into());
         }
-        CertProfile::EndEntityTlsServer if order.shortlived => {
-            if order.validity_days == 0 || order.validity_days > MAX_SHORTLIVED_VALIDITY_DAYS {
-                return Err(format!(
-                    "NO_BLIND_SIGN: ShortLived validity {}d exceeds 1..={}d",
-                    order.validity_days, MAX_SHORTLIVED_VALIDITY_DAYS
-                ));
+    } else {
+        match order.profile {
+            CertProfile::EndEntityCodeSigning => {
+                return Err("NO_BLIND_SIGN: missing organization".into())
             }
-        }
-        CertProfile::EndEntityTlsServer
-        | CertProfile::EndEntityTlsClient
-        | CertProfile::EndEntityMtlsDual
-        | CertProfile::EndEntitySmime => {
-            if order.validity_days == 0 || order.validity_days > MAX_TRACK_A_VALIDITY_DAYS {
-                return Err(format!(
-                    "NO_BLIND_SIGN: EndEntity validity {}d exceeds 1..={}d",
-                    order.validity_days, MAX_TRACK_A_VALIDITY_DAYS
-                ));
+            CertProfile::RootCa { .. } | CertProfile::IntermediateCa { .. } => {
+                return Err(
+                    "NO_BLIND_SIGN: leaf issuance cannot use a CA certificate profile".into(),
+                );
+            }
+            CertProfile::EndEntityTlsServer if order.shortlived => {
+                if order.validity_days == 0 || order.validity_days > MAX_SHORTLIVED_VALIDITY_DAYS {
+                    return Err(format!(
+                        "NO_BLIND_SIGN: ShortLived validity {}d exceeds 1..={}d",
+                        order.validity_days, MAX_SHORTLIVED_VALIDITY_DAYS
+                    ));
+                }
+            }
+            CertProfile::EndEntityTlsServer
+            | CertProfile::EndEntityTlsClient
+            | CertProfile::EndEntityMtlsDual
+            | CertProfile::EndEntitySmime => {
+                if order.validity_days == 0 || order.validity_days > MAX_TRACK_A_VALIDITY_DAYS {
+                    return Err(format!(
+                        "NO_BLIND_SIGN: EndEntity validity {}d exceeds 1..={}d",
+                        order.validity_days, MAX_TRACK_A_VALIDITY_DAYS
+                    ));
+                }
             }
         }
     }
-
-    let required = qtn_core::orders::required_domains(
+    let required = qtn_core::orders::required_order_domains(
         order.profile,
         &order.dns_sans,
         &order.email_sans,
         &order.uri_sans,
+        order.org_claim_ref.is_some(),
     )?;
     if required.is_empty() {
         return if order.dacme_attestations.is_empty() {
@@ -182,7 +203,24 @@ pub(crate) fn verify_order_policy(
     keys: &BTreeMap<u32, [u8; PK_BYTES]>,
     attestations: &[DAcmeReplicaAttestation],
 ) -> Result<(), String> {
+    if spec.org_claim_ref.is_some() {
+        let e = call.execution().ok_or("missing signing context")?;
+        let qtn_core::chain_kernel::QueuedThresholdSyscall::ThresholdX509Sign {
+            tbs_der,
+            paid_gas,
+            ..
+        } = call
+        else {
+            return Err("wrong order kind".into());
+        };
+        if *paid_gas != qtn_core::qvsp::certificate_gas(spec.validity_days)?
+            || qtn_core::orders::build_canonical_order_tbs_v2(&e.context, spec)? != **tbs_der
+        {
+            return Err("NO_BLIND_SIGN: organization fee or TBS mismatch".into());
+        }
+    }
     let order = LocalIssuanceOrder {
+        org_claim_ref: spec.org_claim_ref.clone(),
         requester_account: call.caller_account(),
         call_id: call.call_id(),
         issuer_dn: DistinguishedName {
@@ -197,7 +235,7 @@ pub(crate) fn verify_order_policy(
         email_sans: spec.email_sans.clone(),
         subject_pk: *spec.subject_pk,
         profile: spec.profile,
-        shortlived: spec.validity_days == 7,
+        shortlived: spec.validity_days <= 45,
         validity_days: spec.validity_days,
         caa_checked_unix_secs: spec
             .caa_valid_through_secs
@@ -267,7 +305,8 @@ pub fn verify_and_reconstruct_leaf_with_ancestry(
         || spec.issuer_cn != order.issuer_dn.common_name
         || *spec.issuer_ski != order.issuer_ski
         || spec.validity_days != order.validity_days
-        || order.shortlived != (spec.validity_days == 7)
+        || order.shortlived != (spec.validity_days <= 45)
+        || spec.org_claim_ref != order.org_claim_ref
         || spec.profile != order.profile
         || spec.uri_sans != order.uri_sans
         || spec.email_sans != order.email_sans
@@ -465,6 +504,7 @@ mod tests {
             .collect();
 
         let order = LocalIssuanceOrder {
+            org_claim_ref: None,
             requester_account: requester,
             call_id: 1,
             issuer_dn: DistinguishedName {

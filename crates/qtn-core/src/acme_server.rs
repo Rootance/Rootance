@@ -10283,6 +10283,18 @@ fn handle_http_connection(
             .as_str()
             .unwrap_or("tls-server")
             .to_string();
+        if body_val.get("orgClaim").is_some()
+            || crate::qvsp::organization_profile(&profile_name).is_ok()
+        {
+            send_acme_problem(
+                &mut stream,
+                &mut st,
+                409,
+                "urn:qtn:error:simplexOrderRequired",
+                "Organization profiles require a signed Q3 Simplex order",
+            );
+            return;
+        }
         let (_, _, _, allow_uri_sans, _) = match profile_spec(&profile_name) {
             Ok(s) => s,
             Err(e) => {

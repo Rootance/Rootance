@@ -29,7 +29,14 @@ impl VetKdIdentityScope {
         else {
             return Ok(None);
         };
-        ns_owner.account()?;
+        if !ns_owner.is_ra() {
+            ns_owner.account()?;
+        } else if *collection_slug != AUDIT_ACCESS
+            || *expected_instance_id != 2
+            || *expected_policy_seq != 1
+        {
+            return Err("invalid audit scope".into());
+        }
         app_collection_state_key(ns_owner, collection_slug)?;
         if *expected_instance_id == 0 || *expected_policy_seq == 0 {
             return Err("invalid application scope version".into());
@@ -66,7 +73,7 @@ impl VetKdIdentityScope {
         let mut parts = tag.split(':');
         let (
             Some("app"),
-            Some("self"),
+            Some(kind),
             Some(account),
             Some(slug),
             Some(instance),
@@ -85,8 +92,12 @@ impl VetKdIdentityScope {
             return Err("malformed application scope".into());
         };
         let parsed = Self::AppStateGuarded {
-            ns_owner: NamespaceOwner::Account {
-                owner_account: AccountId::from_base64url(account).map_err(|e| e.to_string())?,
+            ns_owner: match (kind, account) {
+                ("self", _) => NamespaceOwner::Account {
+                    owner_account: AccountId::from_base64url(account).map_err(|e| e.to_string())?,
+                },
+                ("sys", "ra") => audit_access_ref().ns_owner,
+                _ => return Err("invalid application namespace".into()),
             },
             collection_slug: slug.to_owned(),
             expected_instance_id: instance.parse().map_err(|_| "invalid app instance")?,
@@ -188,6 +199,11 @@ impl<'a> AppDerivation<'a> {
         registered: Option<&VetKdMasterRecord>,
         k0_active: bool,
     ) -> Result<(), String> {
+        if self.target.ns_owner.is_ra()
+            && (!schedule.is_some_and(|q| q.q3_active(height)) || registered.is_none())
+        {
+            return Err("audit access requires Q3 and a named identity master".into());
+        }
         let q = schedule
             .filter(|q| q.q2_active(height))
             .and_then(|q| q.q2)

@@ -3182,6 +3182,7 @@ mod tests {
                 };
                 vec![
                     sign(1, QvspAction::CreateAppCollection {
+                        org_template: None,
                         mutation_mode: MutationMode::RevocableClaim,
                         bond_mode: BondAccountingMode::CollectionVault, vault_bond_gas: 100,
                     }),

@@ -1032,6 +1032,12 @@ pub enum CanonicalTxPayload {
         spki_der: Option<ByteBuf>,
     },
     RequestThresholdX509Cert {
+        #[cbor(key = 148)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        org_claim_ref: Option<crate::qvsp::OrgClaimInputRef>,
+        #[cbor(key = 149)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        validity_days_override: Option<u16>,
         #[cbor(key = 70)]
         profile: crate::x509::CertProfile,
         #[cbor(key = 71)]
@@ -1055,6 +1061,21 @@ pub enum CanonicalTxPayload {
 
 impl CanonicalTxPayload {
     pub fn validate_canonical(&self) -> Result<(), String> {
+        if let Self::RequestThresholdX509Cert {
+            org_claim_ref,
+            validity_days_override,
+            shortlived,
+            profile,
+            ..
+        } = self
+        {
+            crate::qvsp::certificate_days(
+                *shortlived,
+                *validity_days_override,
+                org_claim_ref.as_ref(),
+                *profile,
+            )?;
+        }
         if let Self::DeriveVetKdIdentityKey {
             scope,
             app_read_deps,
@@ -1224,6 +1245,8 @@ impl SignedPasskeyTx {
                     .collect(),
             ),
             SystemPrimitivePayload::RequestThresholdX509Cert {
+                org_claim_ref,
+                validity_days_override,
                 profile,
                 uri_sans,
                 email_sans,
@@ -1234,6 +1257,8 @@ impl SignedPasskeyTx {
                 shortlived,
             } => (
                 CanonicalTxPayload::RequestThresholdX509Cert {
+                    org_claim_ref: org_claim_ref.clone(),
+                    validity_days_override: *validity_days_override,
                     profile: *profile,
                     uri_sans: uri_sans.clone(),
                     email_sans: email_sans.clone(),
@@ -1414,6 +1439,8 @@ impl CanonicalTxEntry {
                 }
             }
             CanonicalTxPayload::RequestThresholdX509Cert {
+                org_claim_ref,
+                validity_days_override,
                 profile,
                 uri_sans,
                 email_sans,
@@ -1427,6 +1454,8 @@ impl CanonicalTxEntry {
                     return Err("TX_WITNESS_MISMATCH: unexpected initial_pop".into());
                 }
                 SystemPrimitivePayload::RequestThresholdX509Cert {
+                    org_claim_ref: org_claim_ref.clone(),
+                    validity_days_override: *validity_days_override,
                     profile: *profile,
                     uri_sans: uri_sans.clone(),
                     email_sans: email_sans.clone(),
@@ -1515,6 +1544,8 @@ impl CanonicalTxEntry {
                 spki_der: spki_der.clone(),
             },
             CanonicalTxPayload::RequestThresholdX509Cert {
+                org_claim_ref,
+                validity_days_override,
                 profile,
                 uri_sans,
                 email_sans,
@@ -1524,6 +1555,8 @@ impl CanonicalTxEntry {
                 dacme_attestations,
                 shortlived,
             } => SystemPrimitivePayload::RequestThresholdX509Cert {
+                org_claim_ref: org_claim_ref.clone(),
+                validity_days_override: *validity_days_override,
                 profile: *profile,
                 uri_sans: uri_sans.clone(),
                 email_sans: email_sans.clone(),

@@ -6,8 +6,11 @@ CA/B BR §7.1 >= 64-bit serial entropy, <= 100-day leaf validity (Chrome March 2
 full RFC 5280 TLS Server X.509v3 Chain Path Validation, X.509v2 CRL Verification,
 and Embedded QuantumTrust Network Sparse Merkle CT Extension extraction.
 """
+import argparse
 import datetime
 import os
+from pathlib import Path
+import subprocess
 
 import cryptography
 from cryptography import x509
@@ -140,5 +143,70 @@ def main():
     print("==========================================================================================")
 
 
+def verify_qvsp(directory):
+    """Check only the isolated Q3 fixture, without changing the usual CA export."""
+    from cryptography.x509.oid import NameOID
+
+    when = 1_780_000_100
+    version = subprocess.check_output(["openssl", "version"], text=True).strip()
+    print(version)
+    profiles = {
+        "ov-tls-7d": ([ExtendedKeyUsageOID.SERVER_AUTH], ["2.23.140.1.2.2"], 7),
+        "ev-tls-45d": ([ExtendedKeyUsageOID.SERVER_AUTH], ["2.23.140.1.1"], 45),
+        "ov-code-signing": ([ExtendedKeyUsageOID.CODE_SIGNING], ["2.23.140.1.4.1"], 90),
+        "vlei-agent-mtls": (
+            [ExtendedKeyUsageOID.SERVER_AUTH, ExtendedKeyUsageOID.CLIENT_AUTH],
+            ["1.3.6.1.4.1.56555.2.1", "1.3.6.1.4.1.56555.2.2"],
+            45,
+        ),
+    }
+    serials = set()
+    for name, (expected_eku, policies, days) in profiles.items():
+        path = directory / f"{name}.pem"
+        subprocess.run([
+            "openssl", "verify", "-no-CApath", "-no-CAstore", "-attime", str(when),
+            "-CAfile", str(directory / "root.pem"), "-untrusted", str(directory / "issuer.pem"),
+            str(path),
+        ], check=True)
+        cert = x509.load_pem_x509_certificate(path.read_bytes())
+        assert cert.signature_algorithm_oid.dotted_string == OID_ML_DSA_65
+        assert cert.signature_algorithm_parameters is None
+        assert cert.serial_number not in serials
+        serials.add(cert.serial_number)
+        attrs = [next(iter(rdn)) for rdn in cert.subject.rdns]
+        assert all(len(rdn) == 1 for rdn in cert.subject.rdns)
+        assert [a.value for a in attrs[:5]] == [
+            "US", "California", "Oakland", "QVSP Research", "TEST-123",
+        ]
+        oids = ["2.5.4.6", "2.5.4.8", "2.5.4.7", "2.5.4.10", "2.5.4.5"]
+        if name == "ev-tls-45d":
+            oids.extend(["2.5.4.15", "1.3.6.1.4.1.311.60.2.1.3",
+                         "1.3.6.1.4.1.311.60.2.1.2", "1.3.6.1.4.1.311.60.2.1.1"])
+            assert [a.value for a in attrs[5:9]] == ["Private Organization", "US", "California", "Oakland"]
+        assert [a.oid.dotted_string for a in attrs] == oids + [NameOID.COMMON_NAME.dotted_string]
+        for a in attrs:
+            printable = a.oid.dotted_string in ("2.5.4.6", "2.5.4.5", "1.3.6.1.4.1.311.60.2.1.3")
+            assert a._type.value == (19 if printable else 12), a
+        exts = cert.extensions
+        names = exts.get_extension_for_class(x509.SubjectAlternativeName).value
+        assert attrs[-1].value in [n.value for n in names]
+        assert list(exts.get_extension_for_class(x509.ExtendedKeyUsage).value) == expected_eku
+        actual = exts.get_extension_for_class(x509.CertificatePolicies).value
+        assert [x.policy_identifier.dotted_string for x in actual] == policies
+        lei = exts.get_extension_for_oid(x509.ObjectIdentifier("1.3.6.1.4.1.52266.1"))
+        assert not lei.critical and lei.value.value == b"\x13\x145493001KJTIIGC8Y1R12"
+        start = int(cert.not_valid_before_utc.timestamp())
+        end = int(cert.not_valid_after_utc.timestamp())
+        assert start == 1_780_000_000 + 6 + 2 * (len(serials) - 1) - 300
+        assert end == (1_780_010_000 if name == "ev-tls-45d" else start + days * 86400 - 1)
+        print(f"  {name} verified subject, SAN, EKU, policies, LEI and validity")
+
+
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--qvsp-dir", type=Path, help="verify the isolated organization test chain")
+    args = parser.parse_args()
+    if args.qvsp_dir is None:
+        main()
+    else:
+        verify_qvsp(args.qvsp_dir)

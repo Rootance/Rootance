@@ -1513,7 +1513,11 @@ pub struct StateDelta {
 impl StateDelta {
     pub(crate) fn validate_app_keys(&self) -> Result<(), String> {
         let g = &self.global_economics;
-        if !self.app_rows.is_empty() && !g.qvsp.is_some_and(|q| g.height >= q.activation_height) {
+        if !self.app_rows.is_empty()
+            && !g
+                .qvsp
+                .is_some_and(|q| g.height >= q.activation_height || q.q3.is_some())
+        {
             return Err("QVSP delta before activation".into());
         }
         for (key, row) in &self.app_rows {

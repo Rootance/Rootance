@@ -351,6 +351,8 @@ To prevent cold-start price collapse and defeat silent `Gas` stockpiling without
 
 [QVSP](qvsp.md) is off by default. `LiquidGas` equals total Gas less storage locks. Locking and unlocking count as neither minting nor consumption. Applications can also gate future key releases on public records. Previously delivered keys remain usable offline after revocation.
 
+An isolated network can enable [organization claims](qvsp.md#organization-claims-and-issuance). The co-signed claim covers organization data. Issuance still checks current accreditation and domain control. Public MTCs do not depend on application state.
+
 $$
 P_{\mathrm{stock}} = \begin{cases} 0 & \text{if } \mathsf{LiquidGas} \le 24 C_{\mathrm{target}} \\ \max\left(1, \left\lfloor \dfrac{\mathsf{LiquidGas} - 24 C_{\mathrm{target}}}{8} \right\rfloor\right) & \text{if } \mathsf{LiquidGas} > 24 C_{\mathrm{target}} \end{cases}, \qquad D_{\mathrm{eff}} = \max(G_{\mathrm{mint}}, G_{\mathrm{used}}) + P_{\mathrm{stock}}
 $$

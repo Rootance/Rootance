@@ -77,7 +77,7 @@ Because `partitioned::p64k` routes keys by their leading 2 bytes `key[0..2]` (`6
 | `SIGNER` | `AccountId` (`16 B`) | `L2SignerRegistration` | Proves L2 signer `ML-DSA-65` auth key & `ML-KEM-768` encapsulation key |
 | `COMM` | `[slot_tag]` (`1 B`: `Root` / `Ica` / `VetKd`) | `CommitteeEpochState` | Proves active epoch members & Poseidon2 share commitments |
 | `VK` | `0x01 ‖ K`, `0x02 ‖ K`, `0x00` | `0x12` budget, `0x13` master, `0x14` directory | Three distinct value tags share this namespace. K denotes a 32-byte key ID. |
-| `APPC` | owner ‖ length-prefixed slug | `0x15` collection | [QVSP](qvsp.md) instance, policy sequence, occupied slots, vault and optional derivation guard (key 12). |
+| `APPC` | owner ‖ length-prefixed slug | `0x15` collection | [QVSP](qvsp.md) instance, policy sequence, occupied slots, vault and optional derivation guard (key 12) and fixed organization template digest (key 21). |
 | `APPR` | APPC preimage ‖ slot ‖ length-prefixed record key | `0x16` record | Prove formal `0x00` and staged `0x01` slots individually. Restore checks preimage and instance. |
 | `SLASH` | `tag (1B) \|\| bundle_id (8B) \|\| slot_idx (4B) \|\| culprit (16B)` | `[1u8]` | Prevents double-slashing of adjudicated fraud evidence |
 | `REWARD` | `AccountId` (`16 B`) | `PendingAccountRewards { validator_uqtn, signer_uqtn }` (`delete` when both `0`) | Proves an account's exact pending validator / L2 signer staking rewards |

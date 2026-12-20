@@ -401,6 +401,9 @@ impl VerifiedHead {
                 ));
             }
             if let Some(spec) = call.execution().and_then(|e| e.spec.as_ref()) {
+                if let Some(org) = &spec.org_claim_ref {
+                    keys.extend(org.input().state_keys()?);
+                }
                 keys.push(cert_state_key(&qtn_core::mtc_plants::cert_smt_key(
                     &spec.issuer_ski,
                     &spec.registration.serial_bytes,
@@ -428,6 +431,7 @@ impl VerifiedHead {
     #[cfg(test)]
     pub(crate) fn for_app_proof_test(
         anchor: GenesisStaticAnchor,
+        q3: Option<qtn_core::qvsp::OrgTestSchedule>,
         height: u64,
         state_root: Hash,
     ) -> Self {
@@ -435,6 +439,7 @@ impl VerifiedHead {
             chain: anchor.chain_id.clone(),
             trust: std::sync::Arc::new(crate::genesis::Trust {
                 anchor,
+                q3,
                 validator_count: 0,
                 attestors: BTreeMap::new(),
                 digest: [0; 32],
@@ -447,6 +452,43 @@ impl VerifiedHead {
             started: Instant::now(),
             limit: Duration::from_secs(10),
         }
+    }
+
+    /// The registry descriptor is fixed by signed genesis. All three live
+    /// leaves, including the user's collection descriptor, must be present.
+    pub(crate) fn check_org_order(
+        &self,
+        call: &QueuedThresholdSyscall,
+        global: &GlobalEconomicsState,
+        proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
+    ) -> Result<(), String> {
+        let e = call.execution().ok_or("missing execution")?;
+        let spec = e.spec.as_ref().ok_or("missing signing order")?;
+        if spec.org_claim_ref.is_none() {
+            return Ok(());
+        }
+        if self.height != global.height
+            || !global
+                .qvsp
+                .is_some_and(|q| q.q3_active(e.context.enqueued_height) && q.q3 == self.trust.q3)
+            || spec.issuer_country != self.trust.anchor.ica_country
+            || spec.issuer_org != self.trust.anchor.ica_organization
+            || spec.issuer_cn != self.trust.anchor.ica_common_name
+        {
+            return Err("untrusted organization registry or issuer".into());
+        }
+        spec.recheck_org(
+            call.caller_account(),
+            self.height,
+            global.last_block_timestamp_ms,
+            |k| {
+                let DecodedStateEntry::App(value) = self.lookup(proofs, *k)? else {
+                    return Err("wrong organization proof".into());
+                };
+                Ok(value)
+            },
+        )?;
+        self.still_fresh()
     }
 
     pub(crate) fn check_app_release(
@@ -696,6 +738,7 @@ impl VerifiedHead {
                 if !spec.identities_valid(call.caller_account(), &registry) {
                     return Err("identity changed".into());
                 }
+                self.check_org_order(&call, &global, proofs)?;
                 crate::local_tbs::verify_order_policy(
                     &call,
                     spec,

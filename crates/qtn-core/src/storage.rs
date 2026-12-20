@@ -28,8 +28,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
-/// Q2 adds application extraction policies and durable pending dependencies.
-pub const STORAGE_SCHEMA_VERSION: u32 = 32;
+/// Q3 adds fixed organization templates, test authorities and pinned certificate orders.
+pub const STORAGE_SCHEMA_VERSION: u32 = 33;
 
 /// `<data_dir>/devnet_keys.cbor` (encoded via `stable_codec::DevnetKeystoreRepr`).
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -20,7 +20,7 @@ flowchart LR
 
 ### 集合与引用
 
-账户控制自己的 `self:<AccountId>` 命名空间，轮换凭证不改变该空间。系统前缀 `sys:` 保留。创建时实例号与策略序号均填零。账本分配单调递增的非零实例号，初始策略序号为 1。后续交易必须同时匹配两者。同名集合重建后，旧引用失效。
+账户控制自己的 `self:<AccountId>` 命名空间，轮换凭证不改变该空间。系统前缀 `sys:` 保留给协议，Q3 只开放下文约定的两张 `sys:ra` 表。创建时实例号与策略序号均填零。账本分配单调递增的非零实例号，初始策略序号为 1。后续交易必须同时匹配两者。同名集合重建后，旧引用失效。
 
 `ApplyAppBlueprint` 一次创建 1–8 个集合及最多 16 条初始记录。目标指定第一张表。签名覆盖有序清单。草稿中的依赖节点用实例号零和缺省的显式所有者表示局部引用，此时策略序号字段存放从零开始的集合索引，签名中的集合名必须与该索引一致。内核在持久化前解析出真实实例号和策略版本。重名、初始键重复、引用错误、守卫未通过或押金不足都会回滚整笔交易。初始记录沿用普通写入或暂存规则，显式读取的依赖来自本笔交易前的状态。
 
@@ -74,7 +74,7 @@ flowchart LR
 
 | 载荷 | 规范映射键 |
 |---|---|
-| `AppCollectionSpec` | 1 版本，2 所有者，3 集合名，4 修改模式，5 押金模式，6 金库可用额，7 出资人，8 字节上限，9 写入守卫，10 吊销或删除守卫，11 否决守卫，12 可选派生读取守卫，13 描述符押金，14 已占槽数，18 实例号，19 策略序号，20 金库已分配额 |
+| `AppCollectionSpec` | 1 版本，2 所有者，3 集合名，4 修改模式，5 押金模式，6 金库可用额，7 出资人，8 字节上限，9 写入守卫，10 吊销或删除守卫，11 否决守卫，12 可选派生读取守卫，13 描述符押金，14 已占槽数，18 实例号，19 策略序号，20 金库已分配额，21 固定组织模板摘要 |
 | `AppStateRecord` | 1 模式摘要，2 序号，3 状态（`Active` 或 `Revoked`），4 时间，5 高度，6 入块序号，7 到期时间，8 属性，9 正文，10 押金，11 出资人，12 可吊销标志（假值省略） |
 | `StagedRecordCandidate` | 1 候选 ID，2 基准序号，3 模式摘要，4 到期时间，5 属性，6 正文，7 最早可执行时间，8 提交人，9 押金，10 出资人，11 基准策略序号 |
 
@@ -135,9 +135,45 @@ flowchart LR
 
 私有订单预付 50 Gas，成功时全额结算。到期未完成时，取入队底费（通常为 5 Gas）和每次已授权尝试 10 Gas 的累计费用中较大者，余款退给实际付款人。单个节点写入 WAL 不会触发全额结算。重试使用新会话。挑战退款另按裁决规则处理。节点须保留证据至最后合法响应期结束，覆盖 1,800 块挑战期及 300 块响应期。底层交付机制见[门限协议](threshold-protocol-21.zh-CN.md)和 [PQ-vetKD](pq-vetkd.zh-CN.md)。
 
+## 组织认证与证书签发
+
+Q3 是显式启用的 Simplex 测试配置。登记机构（RA）在链下核验组织资料，与企业联署一条有期限的公开声明。每次申请证书仍要核验订阅者、域名授权和当前资质。卷宗和传输私钥保存在链下，声明只存拟公开的字段和完整加密信封的 SHA3-256 摘要。
+
+### 创世名录和固定模板
+
+在高度零的未封存快照中，先安排 Q0–Q2，再调用 `snapshot.schedule_qvsp_q3(height, sponsor, revokers, &authorities, &auditors)?`。`height` 不早于 Q2。签署创世快照前，出资账户须已有足够 Gas，五名不同的撤销人、RA 运营账户和审计员须锁定后量子凭证。初始化一次性从出资人余额锁定两个描述符及全部记录的押金。没有默认 RA 或动态准入。
+
+| 创世集合 | 固定引用 | 授权规则 |
+|---|---|---|
+| `sys:ra/accreditations` | 实例 1，策略 1 | 以 RA slug 为键，绑定运营账户、档位掩码、全球标志、获批国家列表和审计材料摘要。限定辖区时，组织所在国及注册国都要获批。 |
+| `sys:ra/audit-access` | 实例 2，策略 1 | 键为 `<ra_slug>:<auditor>`。审计员只能经具名身份主钥提取 `<ra_slug>/<dossier_id>`，作用域为 `chain:<chain_id>|app:sys:ra:audit-access:2:1`。 |
+
+普通交易只能由五名预置撤销人中的三名共同授权，免费吊销指定的系统记录。两张系统表独立撤销。吊销发证资质不会删除历史卷宗或撤掉审计员的独立权限。
+
+RA 在自己的命名空间用 `CreateAppCollection` 选择 `OrgTemplate`，建立空的 `org-claims` 集合。内核固定 `RevocableClaim`、`CollectionVault`、准入引用、写入与撤销守卫及模板摘要。普通同名集合、蓝图及策略更新均不能取得该标识。替换模板须在记录与墓碑清理、金库余额清空后新建实例并重新联署。
+
+写入要求 RA 的 ML-DSA-65 签名和不同企业账户的同意。读取槽 0 固定本 RA 的准入记录。声明属性依次为企业账户、单比特档位、两字节大写国家代码、卷宗摘要。正文是规范 CBOR 编码的 `VerifiedOrgSubjectDn`，有效期最多 397 天。RA 或企业任一方均可免费撤销。已签发证书仍须单独通过 `RevokeCert` 和 CRL 撤销。
+
+### 从声明到门限签名
+
+1. 用[命令行工具](../crates/qtn-cli/README.md)在两台机器上分别准备和联署声明。待终局后，同步获取准入记录和组织声明的公开证明。核对链 ID、信任锚、最低高度和同一区块头。签署请求时固定 RA、两个集合的完整引用、记录键、声明序号、档位和记录摘要。最后一项防止清扫后同键同序号的新记录接替旧声明。
+2. `organization_request_from_csr` 验证 PKCS#10 持钥证明，提取公钥和 SAN，并检查 CN。组织字段仅取自已核验声明。普通域名和 URI 中的 DNS 权威名称分别需要独立的 dACME 法定人数及有效的 CAA 观察。无 DNS 的代码签名和 Agent 请求须绑定受益人自己的 `qtn://` URI 或与声明完全一致的 `urn:lei:` URI。CN 留空时使用首个规范 SAN。
+3. 账本入队时读取同一块内的最新状态。签名节点在最新认证状态根下验证三条包含证明，分别对应准入 APPR、固定模板 APPC、声明 APPR。系统集合的实例与策略由签署的创世配置固定。节点重新核对档位、授权、费用和登记项，独立重建 TBS。缺少证明、混根、错版、过期或撤销均不能放行。待签期间丧失授权的订单按原付款人退款。
+
+| 档位位值 | 测试配置名 | 用途与约束 |
+|---|---|---|
+| 1 | `ov-tls-7d`、`ov-tls-45d`、`ov-tls-90d` | 服务端 TLS。链上也支持带 DNS 的 OV 双向 TLS。 |
+| 2 | `ev-tls-7d`、`ev-tls-45d` | 仅 `serverAuth`。必填注册号、企业类别和注册国。 |
+| 4 | `ov-code-signing` | 90 天，仅 `codeSigning`。 |
+| 8 | `vlei-agent-mtls` | 45 天双向 TLS。链上也支持客户端 TLS。创世名录须显式授予此位并配置 `GLEIF-QVI-2.0`。LEI 必填。 |
+
+7 天和 45 天预付 80 Gas，90 天预付 120 Gas。`notBefore` 回拨 300 秒。`notAfter` 取 `notBefore + 天数 × 86400 − 1` 和声明到期毫秒整除 1000 后的较小值。从签发秒起不足一小时则拒绝。截断不改变档位价格。
+
+测试配置通过签名交易 `POST /chain/tx` 使用。单机 ACME 直接签发入口不公布这些配置，收到组织请求返回 409。公网 Track A MTC 流程保持独立。测试策略 OID 和 LEI 校验只用于隔离环境的互操作检查，不代表公网信任、机构认证或外部审计。
+
 ## 启用与兼容
 
-三个阶段均默认关闭。在隔离链确认创世承诺前配置初始 `ChainLedgerSnapshot`。所有副本都须对激活高度达成一致。单机网关的初始高度可能已包含 Root 和 ICA 的证书登记高度。以下示例在初始高度之后的第一个区块开启完整功能。
+四个阶段均默认关闭。在隔离链确认创世承诺前配置初始 `ChainLedgerSnapshot`。所有副本都须对激活高度达成一致。单机网关的初始高度可能已包含 Root 和 ICA 的证书登记高度。以下示例在初始高度之后的第一个区块开启 Q0–Q2。Q3 还需按上文配置测试名录。
 
 ```rust
 let first = snapshot.height.checked_add(1).ok_or("height overflow")?;
@@ -200,4 +236,10 @@ CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-core --
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-cli qvsp
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-node --lib -E 'test(qvsp) | test(validator_rpc_serves_verifiable_state_and_mmb_proofs)'
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-qvsp-client --test dmsg --success-output=immediate
+QTN_Q3_CERT_DIR="$(mktemp -d)"
+export QTN_Q3_CERT_DIR
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-core --lib qvsp_q3_signed_orders
+python3 -B scripts/verify_openssl.py --qvsp-dir "$QTN_Q3_CERT_DIR"
 ```
+
+外部检查使用测试密钥为真实排队订单的 TBS 签名，检查证书链、DER 字符串类型、SAN、EKU、策略 OID、LEI 和有效期。它不启动生产签名委员会。

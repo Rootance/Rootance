@@ -134,8 +134,7 @@ use crate::ring::{
 use crate::shamir::{inv_mod_q, lagrange_coefficients, validate_signer_set, NodeId};
 use crate::stash::PreSignatureBundlePublic;
 use crate::time_util::{
-    format_x509_time_from_unix, parse_x509_time, DEFAULT_LEAF_VALIDITY_DAYS,
-    SHORTLIVED_LEAF_VALIDITY_DAYS,
+    format_x509_time_from_unix, parse_x509_time,
 };
 use crate::x509::{
     assemble_x509_certificate_der, encode_spki_ml_dsa_65, validate_subscriber_revocation_reason,
@@ -1402,8 +1401,15 @@ pub enum SystemPrimitivePayload {
     },
     /// Queues post-finality `9-of-13` `ML-DSA-65` X.509 signing (REQUIRES `>= threshold` verified
     /// `dACME` validator signatures for EVERY DNS SAN!).
-    /// Setting `shortlived = true` issues a 7-day cert (`80 Gas` vs `120 Gas` for 90-day).
+    /// With no override, shortlived selects 7 or 90 days. A Q3 organization
+    /// order can also request 45 days, charged at the 7-day price.
     RequestThresholdX509Cert {
+        #[cbor(key = 148)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        org_claim_ref: Option<crate::qvsp::OrgClaimInputRef>,
+        #[cbor(key = 149)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        validity_days_override: Option<u16>,
         #[cbor(key = 70)]
         profile: crate::x509::CertProfile,
         #[cbor(key = 71)]
@@ -1825,6 +1831,8 @@ pub(crate) fn canonical_tx_digest(tx: &CanonicalTxEntry) -> Hash256 {
             spki_der,
         ),
         CanonicalTxPayload::RequestThresholdX509Cert {
+            org_claim_ref,
+            validity_days_override,
             profile,
             uri_sans,
             email_sans,
@@ -1835,6 +1843,8 @@ pub(crate) fn canonical_tx_digest(tx: &CanonicalTxEntry) -> Hash256 {
             shortlived,
         } => hash_x509_request(
             &mut h,
+            org_claim_ref,
+            validity_days_override,
             profile,
             uri_sans,
             email_sans,
@@ -1946,6 +1956,8 @@ fn hash_mtc_registration(
 #[allow(clippy::too_many_arguments)]
 fn hash_x509_request(
     h: &mut Sha3_256,
+    org_claim_ref: &Option<crate::qvsp::OrgClaimInputRef>,
+    validity_days_override: &Option<u16>,
     profile: &crate::x509::CertProfile,
     uri_sans: &[String],
     email_sans: &[String],
@@ -1971,6 +1983,9 @@ fn hash_x509_request(
         sha3::Digest::update(h, att);
     }
     sha3::Digest::update(h, [u8::from(*shortlived)]);
+    if org_claim_ref.is_some() || validity_days_override.is_some() {
+        hash_ordered_cbor(h, &(org_claim_ref, validity_days_override));
+    }
 }
 
 fn signed_payload_digest(
@@ -2153,6 +2168,8 @@ fn signed_payload_digest(
             hash_str(&mut h, revocation_utc);
         }
         SystemPrimitivePayload::RequestThresholdX509Cert {
+            org_claim_ref,
+            validity_days_override,
             profile,
             uri_sans,
             email_sans,
@@ -2163,6 +2180,8 @@ fn signed_payload_digest(
             shortlived,
         } => hash_x509_request(
             &mut h,
+            org_claim_ref,
+            validity_days_override,
             profile,
             uri_sans,
             email_sans,
@@ -8344,6 +8363,22 @@ impl QuantumTrustChain {
             }
             let app = call.app_derivation(&snap.chain_id)?;
             if let Some(e) = call.execution() {
+                if let Some(spec) = e.spec.as_ref().filter(|s| s.org_claim_ref.is_some()) {
+                    if !snap
+                        .qvsp
+                        .is_some_and(|q| q.q3_active(e.context.enqueued_height))
+                    {
+                        return Err("premature organization order".into());
+                    }
+                    if let Some(org) = &spec.org_claim_ref {
+                        org.check_sans(
+                            call.caller_account(),
+                            spec.profile,
+                            &spec.dns_sans,
+                            &spec.uri_sans,
+                        )?;
+                    }
+                }
                 if let Some(app) = app {
                     let master = e
                         .registered_hold
@@ -10104,10 +10139,10 @@ impl QuantumTrustChain {
             q.validate(g.height, g.total_gas_supply)?;
         }
         if g.qvsp
-            .map(|q| (q.activation_height, q.q1_activation_height, q.q2))
+            .map(|q| (q.activation_height, q.q1_activation_height, q.q2, q.q3))
             != self
                 .qvsp
-                .map(|q| (q.activation_height, q.q1_activation_height, q.q2))
+                .map(|q| (q.activation_height, q.q1_activation_height, q.q2, q.q3))
         {
             return Err("QVSP schedule mismatch".into());
         }
@@ -11556,12 +11591,19 @@ impl QuantumTrustChain {
                 SystemPrimitivePayload::CallAppVaultDerive { .. }
                 | SystemPrimitivePayload::CallTimelockDerive { .. }
                 | SystemPrimitivePayload::DeriveVetKdIdentityKey { .. } => GAS_COST_PQ_VETKD,
-                SystemPrimitivePayload::RequestThresholdX509Cert { shortlived, .. } => {
-                    if *shortlived {
-                        GAS_COST_THRESHOLD_X509_SHORTLIVED
-                    } else {
-                        GAS_COST_THRESHOLD_X509
+                SystemPrimitivePayload::RequestThresholdX509Cert {
+                    shortlived, validity_days_override, org_claim_ref, profile, ..
+                } => {
+                    let days = crate::qvsp::certificate_days(
+                        *shortlived, *validity_days_override, org_claim_ref.as_ref(), *profile,
+                    )?;
+                    if org_claim_ref.is_some()
+                        && (!simplex || !accounting.signed_genesis
+                            || !staged_qvsp.is_some_and(|q| q.q3_active(new_height)))
+                    {
+                        return Err("organization issuance requires Q3 signed Simplex genesis".into());
                     }
+                    crate::qvsp::certificate_gas(days)?
                 }
             };
             let next_block_gas = block_gas_consumed
@@ -11668,6 +11710,7 @@ impl QuantumTrustChain {
             }
             // Pre-validate contract / business invariants before debiting energy/QTN
             let mut x509_valid_through = u64::MAX;
+            let mut verified_org = None;
             let mut caa_valid_through_secs = u64::MAX;
             let mut x509_signer_quorum: Vec<NodeId> = Vec::new();
             let mut verified_verdict = None;
@@ -12188,6 +12231,7 @@ impl QuantumTrustChain {
                     }
                 }
                 SystemPrimitivePayload::RequestThresholdX509Cert {
+                    org_claim_ref,
                     profile,
                     uri_sans,
                     email_sans,
@@ -12203,7 +12247,16 @@ impl QuantumTrustChain {
                     let (mut dns, mut mail, mut uris) =
                         (dns_sans.clone(), email_sans.clone(), uri_sans.clone());
                     crate::orders::canonical_sans(&mut dns, &mut mail, &mut uris)?;
-                    let required = crate::orders::required_domains(*profile, &dns, &mail, &uris)?;
+                    if let Some(reference) = org_claim_ref {
+                        let org = reference.resolve(tx.sender, new_height, timestamp_unix_ms, |key| {
+                            staged_apps.get(key).cloned().ok_or_else(|| "missing organization evidence".into())
+                        })?;
+                        org.check_sans(tx.sender, *profile, &dns, &uris)?;
+                        verified_org = Some(org);
+                    }
+                    let required = crate::orders::required_order_domains(
+                        *profile, &dns, &mail, &uris, verified_org.is_some(),
+                    )?;
                     if required.is_empty() && !dacme_attestations.is_empty() {
                         return Err("unexpected domain evidence".into());
                     }
@@ -14077,6 +14130,8 @@ impl QuantumTrustChain {
                     }
                 }
                 SystemPrimitivePayload::RequestThresholdX509Cert {
+                    org_claim_ref,
+                    validity_days_override,
                     profile,
                     uri_sans,
                     email_sans,
@@ -14086,15 +14141,22 @@ impl QuantumTrustChain {
                     shortlived,
                     dacme_attestations,
                 } => {
-                    let validity_blocks = if shortlived {
-                        CHROME_CQRP_SHORTLIVED_BLOCKS
+                    let validity_days = crate::qvsp::certificate_days(
+                        shortlived, validity_days_override, org_claim_ref.as_ref(), profile,
+                    )?;
+                    let issued = timestamp_unix_ms / 1000;
+                    let (validity_blocks, expires_at_unix_secs) = if let Some(org) = &verified_org {
+                        let (_, end, _, _) = crate::time_util::leaf_validity_window_clamped(
+                            issued, validity_days as i64, Some(org.claim_expires_at_unix_ms / 1000),
+                        )?;
+                        ((end - issued + 1).div_ceil(2), end)
                     } else {
-                        DEFAULT_LEAF_VALIDITY_BLOCKS
-                    };
-                    let validity_days = if shortlived {
-                        SHORTLIVED_LEAF_VALIDITY_DAYS
-                    } else {
-                        DEFAULT_LEAF_VALIDITY_DAYS
+                        let blocks = if shortlived {
+                            CHROME_CQRP_SHORTLIVED_BLOCKS
+                        } else {
+                            DEFAULT_LEAF_VALIDITY_BLOCKS
+                        };
+                        (blocks, issued.saturating_add(validity_days * 86_400 - 1))
                     };
                     let call_id = allocate_call_id(&mut staged_next_call_id)?;
                     tx_dirty.syscalls.insert(call_id);
@@ -14120,20 +14182,13 @@ impl QuantumTrustChain {
                     let mut uri_sans = uri_sans;
                     let mut email_sans = email_sans;
                     crate::orders::canonical_sans(&mut norm_sans, &mut email_sans, &mut uri_sans)?;
-                    let subj_dn = DistinguishedName {
-                        country: String::new(),
-                        organization: String::new(),
-                        common_name: crate::orders::subject_common_name(
-                            &common_name,
-                            &norm_sans,
-                            &uri_sans,
-                        )?,
-                    };
+                    let subj_dn = crate::orders::leaf_subject(
+                        crate::orders::subject_common_name(&common_name, &norm_sans, &uri_sans)?,
+                        verified_org.as_ref(),
+                    );
                     let expires_at_height = new_height
                         .checked_add(validity_blocks)
                         .ok_or("certificate expiry height overflow")?;
-                    let expires_at_unix_secs = (timestamp_unix_ms / 1_000)
-                        .saturating_add((validity_days as u64) * 86_400 - 1);
                     let new_rec = CtCertRecord {
                         serial_bytes: ByteBuf::from(serial_be.clone()),
                         subject_dn: subj_dn.display_dn(),
@@ -14157,7 +14212,8 @@ impl QuantumTrustChain {
                         issuer_ski: ByteArray::new(self.ica_ski),
                         entropy: ByteArray::new(block_entropy),
                         issued_secs: timestamp_unix_ms / 1000,
-                        validity_days: validity_days as u64,
+                        validity_days,
+                        org_claim_ref: verified_org,
                         subject_pk,
                         common_name: subj_dn.common_name,
                         dns_sans: norm_sans,
@@ -15027,6 +15083,18 @@ impl QuantumTrustChain {
                     || e.spec.as_ref().is_some_and(|s| {
                         timestamp_unix_ms / 1000 > s.caa_valid_through_secs
                             || !s.identities_valid(call.caller_account(), &staged_identities)
+                            || s.recheck_org(
+                                call.caller_account(),
+                                new_height,
+                                timestamp_unix_ms,
+                                |key| {
+                                    staged_apps
+                                        .get(key)
+                                        .cloned()
+                                        .ok_or_else(|| "missing organization evidence".into())
+                                },
+                            )
+                            .is_err()
                     })
                     || if e.self_test.is_some() {
                         committee.is_none()
@@ -17799,8 +17867,35 @@ impl ChainAuthSnapshot {
                 }
             }
         }
+        if let SystemPrimitivePayload::RequestThresholdX509Cert {
+            profile,
+            shortlived,
+            org_claim_ref,
+            validity_days_override,
+            ..
+        } = &tx.payload
+        {
+            crate::qvsp::certificate_days(
+                *shortlived,
+                *validity_days_override,
+                org_claim_ref.as_ref(),
+                *profile,
+            )?;
+            if org_claim_ref.is_some()
+                && !self
+                    .qvsp
+                    .is_some_and(|q| q.q3_active(self.height.saturating_add(1)))
+            {
+                return Err("QVSP Q3 inactive".into());
+            }
+        }
         if let SystemPrimitivePayload::Qvsp { request } = &tx.payload {
             let height = self.height.saturating_add(1);
+            if (request.action.requires_q3() || request.target.ns_owner.is_ra())
+                && !self.qvsp.is_some_and(|q| q.q3_active(height))
+            {
+                return Err("QVSP Q3 inactive".into());
+            }
             if request.action.requires_q2() && !self.qvsp.is_some_and(|q| q.q2_active(height)) {
                 return Err("QVSP Q2 inactive".into());
             }
@@ -19421,6 +19516,8 @@ fn block_canonical_transaction_ids_cover_all_payloads() {
             revocation_utc: "example.test".into(),
         },
         P::RequestThresholdX509Cert {
+            org_claim_ref: None,
+            validity_days_override: None,
             profile: crate::x509::CertProfile::EndEntityTlsServer,
             uri_sans: vec!["test".into()],
             email_sans: vec!["test".into()],

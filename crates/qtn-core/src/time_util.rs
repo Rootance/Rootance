@@ -162,6 +162,26 @@ pub fn leaf_validity_window_at(issued_unix_secs: u64, validity_days: i64) -> (u6
     )
 }
 
+pub const MIN_CLAMPED_LEAF_VALIDITY_SECS: u64 = 3600;
+
+/// The cap is the last authorized second. Backdating does not count
+/// toward the minimum remaining useful lifetime.
+pub fn leaf_validity_window_clamped(
+    issued: u64,
+    days: i64,
+    cap: Option<u64>,
+) -> Result<(u64, u64, String, String), String> {
+    if !matches!(days, 7 | 45 | 90) || issued > 253_402_300_799 - 90 * 86_400 {
+        return Err("invalid leaf validity".into());
+    }
+    let (nb, raw, start, _) = leaf_validity_window_at(issued, days);
+    let end = raw.min(cap.unwrap_or(u64::MAX));
+    if end < issued + MIN_CLAMPED_LEAF_VALIDITY_SECS || end <= nb {
+        return Err("ORG_CLAIM_REMAINING_VALIDITY_TOO_SHORT".into());
+    }
+    Ok((nb, end, start, format_x509_time_from_unix(end)))
+}
+
 /// [`leaf_validity_window_at`] for a certificate issued now.
 pub fn leaf_validity_window(validity_days: i64) -> (u64, u64, String, String) {
     leaf_validity_window_at(unix_now_secs(), validity_days)

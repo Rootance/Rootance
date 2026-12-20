@@ -83,6 +83,9 @@ pub enum QvspAction {
         bond_mode: BondAccountingMode,
         #[cbor(key = 3)]
         vault_bond_gas: u64,
+        #[cbor(key = 16)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        org_template: Option<OrgTemplate>,
     },
     ManageCollectionBond {
         #[cbor(key = 4)]
@@ -180,7 +183,14 @@ impl QvspRequest {
             self.action,
             CreateAppCollection { .. } | ApplyAppBlueprint { .. }
         );
-        let owner = self.target.ns_owner.account()?;
+        let owner = if self.target.ns_owner.is_ra() {
+            if !matches!(self.action, RevokeAppRecord { .. }) {
+                return Err("genesis RA tables only allow revocation".into());
+            }
+            sender
+        } else {
+            self.target.ns_owner.account()?
+        };
         if sender.is_system_reserved()
             || (create && owner != sender)
             || (create
@@ -396,6 +406,16 @@ pub(crate) fn verify_authorization<'a>(
 }
 
 impl QvspAction {
+    pub fn requires_q3(&self) -> bool {
+        matches!(
+            self,
+            Self::CreateAppCollection {
+                org_template: Some(_),
+                ..
+            }
+        )
+    }
+
     pub fn requires_q2(&self) -> bool {
         match self {
             Self::ApplyAppBlueprint { blueprint } => blueprint

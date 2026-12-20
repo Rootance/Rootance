@@ -13,6 +13,12 @@ use cbor2::Cbor;
 use serde_bytes::{ByteArray, ByteBuf};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod org;
+mod org_genesis;
+mod org_order;
+pub use org::*;
+pub use org_genesis::*;
+pub use org_order::*;
 mod derivation;
 pub use derivation::*;
 mod blueprint;
@@ -56,6 +62,9 @@ pub struct QvspEconomics {
     #[cbor(key = 5)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub q2: Option<AppDerivationSchedule>,
+    #[cbor(key = 6)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub q3: Option<OrgTestSchedule>,
 }
 
 impl QvspEconomics {
@@ -66,6 +75,7 @@ impl QvspEconomics {
             locked_storage_gas_supply: 0,
             q1_activation_height: None,
             q2: None,
+            q3: None,
         }
     }
 
@@ -77,7 +87,14 @@ impl QvspEconomics {
         self.q2.is_some_and(|a| height >= a.activation_height) && self.q1_active(height)
     }
 
+    pub fn q3_active(self, height: u64) -> bool {
+        self.q3.is_some_and(|a| height >= a.activation_height) && self.q2_active(height)
+    }
+
     pub fn validate(self, height: u64, total: u64) -> Result<(), String> {
+        if let Some(config) = self.q3 {
+            config.validate(self)?;
+        }
         if self
             .q2
             .is_some_and(|a| !self.q1_active(a.activation_height))
@@ -87,7 +104,8 @@ impl QvspEconomics {
             || self
                 .q1_activation_height
                 .is_some_and(|h| h < self.activation_height)
-            || (height < self.activation_height
+            || (self.q3.is_none()
+                && height < self.activation_height
                 && (self.next_collection_instance_id != 1 || self.locked_storage_gas_supply != 0))
         {
             return Err("invalid QVSP economics".into());

@@ -174,7 +174,19 @@ impl QvspRequest {
             .filter(|e| pos.height >= e.activation_height)
             .ok_or("QVSP inactive")?;
         let q1 = next.q1_active(pos.height);
-        let owner = self.target.ns_owner.account()?;
+        let owner = if self.target.ns_owner.is_ra() {
+            if !matches!(self.action, RevokeAppRecord { .. }) || !next.q3_active(pos.height) {
+                return Err("immutable RA registry".into());
+            }
+            sender
+        } else {
+            self.target.ns_owner.account()?
+        };
+        if (self.action.requires_q3() || self.read_collections.iter().any(|r| r.ns_owner.is_ra()))
+            && !next.q3_active(pos.height)
+        {
+            return Err("QVSP Q3 inactive".into());
+        }
         if !q1 && (self.action.requires_q1() || sender != owner) {
             return Err("QVSP Q1 inactive".into());
         }
@@ -219,13 +231,25 @@ impl QvspRequest {
                 mutation_mode,
                 bond_mode,
                 vault_bond_gas,
+                org_template,
             } => {
-                let policy = CollectionPolicy {
-                    vetkd_read_guard: None,
-                    write: VerifyGuard::owner(sender),
-                    revoke_or_delete: (*mutation_mode == MutationMode::RevocableClaim)
-                        .then(|| VerifyGuard::owner(sender)),
-                    veto: None,
+                let policy = if let Some(t) = org_template {
+                    if self.target.collection_slug != ORG_CLAIMS
+                        || *mutation_mode != MutationMode::RevocableClaim
+                        || *bond_mode != BondAccountingMode::CollectionVault
+                    {
+                        return Err("wrong organization collection or mode".into());
+                    }
+                    t.check_grant(owner, &exec.deps, pos.timestamp_ms)?;
+                    t.policy(owner)?
+                } else {
+                    CollectionPolicy {
+                        vetkd_read_guard: None,
+                        write: VerifyGuard::owner(sender),
+                        revoke_or_delete: (*mutation_mode == MutationMode::RevocableClaim)
+                            .then(|| VerifyGuard::owner(sender)),
+                        veto: None,
+                    }
                 };
                 let draft = CollectionDraft {
                     slug: self.target.collection_slug.clone(),
@@ -246,6 +270,18 @@ impl QvspRequest {
             }
             action => {
                 let mut s = collection(rows, &self.target)?.clone();
+                if s.fixed_template_id.is_some() {
+                    if !next.q3_active(pos.height) || matches!(action, UpdateAppPolicy { .. }) {
+                        return Err("immutable organization template".into());
+                    }
+                    if let PutAppRecord { value } = action {
+                        let template = s.org_template()?;
+                        let ra = template.check_grant(owner, &exec.deps, pos.timestamp_ms)?;
+                        let (_, tier, dn) =
+                            decode_claim(&value.attrs, &value.body, value.schema_id, owner)?;
+                        ra.permits(tier, &dn)?;
+                    }
+                }
                 if !matches!(
                     action,
                     PutAppRecord { .. }
@@ -366,7 +402,15 @@ impl Execution<'_, '_> {
                 return Err("QVSP collection exists".into());
             }
             let policy = bp.resolve(d.policy.clone(), first, owner)?;
+            let fixed_template_id = match &self.request.action {
+                QvspAction::CreateAppCollection {
+                    org_template: Some(t),
+                    ..
+                } => Some(t.id(self.sender)?),
+                _ => None,
+            };
             let spec = AppCollectionSpec {
+                fixed_template_id,
                 version: 1,
                 ns_owner: owner.clone(),
                 collection_slug: d.slug.clone(),

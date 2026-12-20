@@ -18,6 +18,32 @@ Built strictly on top of `qtn-core`'s public Rust APIs with **zero `commonware-*
   - `beacon` (`landmarks` Fetch & pin verified `L1LandmarkRecord`s; `get` latest / `--round` / `--height` with `--cbor` & `--known-landmark` `< 1 KB` 0-sig Landmark proofs; offline `verify`; PQ TSA `tsa`, `tsa-get` `--cbor` `--known-landmark`, and `verify-tsa`).
 - **Offline Verification**: `verify cert` (RFC 9881 `ML-DSA-65`), `mtc-verify` / `verify mtc` (clock-anchored 12-step `draft-ietf-plants-merkle-tree-certs-09` verifier supporting both Standalone `CA + >= 2 Mirror Cosigners` and 0-signature Landmark-Relative certificates), `verify timestamp-token` (offline PQ TSA anchor verification), and `verify account-proof` (light client: account leaf → Merkle path → `V8` block state root → `43-of-64` `BlockFinality` signature; pin the consensus key with `--consensus-pk-digest`).
 
+## Organization test orders
+
+These commands use an isolated Simplex chain with an explicit [Q3 genesis registry](../../docs/qvsp.md#organization-claims-and-issuance). The example uses the registered slug `test-ra`, an empty new collection and one OV claim. Set `CHAIN` and `URL` to the intended chain and gateway. Read `INSTANCE` from the finalized descriptor after creation. Use the expected subscriber credential ID in place of `pq`. `DN` is canonical `VerifiedOrgSubjectDn` CBOR, `DOSSIER` is the SHA3-256 digest of the encrypted dossier envelope in hex, and `EXPIRES_MS` is an absolute expiry within 397 days.
+
+```bash
+qtn-cli ov-ev create-claims --url "$URL" --chain-id "$CHAIN" --key ra.json --ra-slug test-ra --vault-gas 100 --max-gas 150
+qtn-cli ov-ev claim-prepare --url "$URL" --chain-id "$CHAIN" --key ra.json --ra-slug test-ra --instance "$INSTANCE" --subscriber "$CORP" --subscriber-cred pq --tier 1 --claim-key "$CLAIM_HEX" --dn-cbor "$DN" --dossier-sha3 "$DOSSIER" --expires-ms "$EXPIRES_MS" --max-gas 8 --out request.cbor
+```
+
+Transfer only `request.cbor` to the subscriber. On the subscriber machine compare the displayed chain, operator, formal accreditation key, subscriber, subject, dossier digest, tier, expiry, record key and sequence with the agreed values. Use that reviewed transaction ID as `TXID`. Keep both key files on their respective machines.
+
+```bash
+qtn-cli ov-ev claim-inspect --tx request.cbor
+qtn-cli ov-ev claim-cosign --chain-id "$CHAIN" --key subscriber.json --tx request.cbor --expect-id "$TXID" --out signed.cbor
+qtn-cli ov-ev claim-submit --url "$URL" --chain-id "$CHAIN" --tx signed.cbor
+```
+
+After finality, save matching CBOR [record responses](../../docs/api-reference.md#qvsp) for `sys:ra/accreditations/746573742d7261` and `self:<RA>/org-claims/<claim_hex>`. Use the same certified header for both and pin your own minimum height. Supply the DER ML-DSA-65 CSR and a canonical CBOR array of bound dACME attestations for the actual subscriber and SPKI.
+
+```bash
+qtn-cli ov-ev claim-verify --chain-id "$CHAIN" --trusted-pk validators.json --min-height "$HEIGHT" --ra-account "$RA" --subscriber "$CORP" --claim-key "$CLAIM_HEX" --proof-cbor claim.cbor --ra-proof-cbor ra.cbor --out reference.cbor
+qtn-cli ov-ev request-cert --url "$URL" --chain-id "$CHAIN" --key subscriber.json --claim-ref reference.cbor --profile ov-tls-45d --csr-der request.der --evidence-cbor evidence.cbor
+```
+
+Use `threshold status` to check the resulting call. The RA or subscriber can revoke a claim with `ov-ev revoke-claim --url "$URL" --chain-id "$CHAIN" --key subscriber.json --ra-account "$RA" --instance "$INSTANCE" --claim-key "$CLAIM_HEX" --seq "$SEQ" --reason 1`. Revoke any already issued certificates separately.
+
 ## Guarded application orders
 
 For [QVSP](../../docs/qvsp.md#guarded-key-extraction), select the original master from a pinned directory proof. Supply a trusted validator set and a minimum height. The two local files must come from the same verification. Keep the private transport key off the gateway.

@@ -1659,12 +1659,15 @@ impl Call {
                     || *c.key_id != hash("IssuerKey", &Bytes::new(ica))?
                     || e.next_attempt > 12
                     || e.derivation.is_some()
+                    || self.paid_gas() != crate::qvsp::certificate_gas(spec.validity_days)?
+                    || (spec.org_claim_ref.is_some() && !usage.signed_genesis)
                     || (usage.signed_genesis
-                        && !crate::orders::required_domains(
+                        && !crate::orders::required_order_domains(
                             spec.profile,
                             &spec.dns_sans,
                             &spec.email_sans,
                             &spec.uri_sans,
+                            spec.org_claim_ref.is_some(),
                         )?
                         .is_empty()
                         && (spec.caa_valid_through_secs < spec.issued_secs

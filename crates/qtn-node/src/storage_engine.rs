@@ -3821,6 +3821,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 self.extend_app_proof_keys(&app, &mut keys).await?;
             }
             if let Some(spec) = &e.spec {
+                if let Some(org) = &spec.org_claim_ref {
+                    keys.extend(org.input().state_keys()?);
+                }
                 let k = qtn_core::mtc_plants::cert_smt_key(
                     &spec.issuer_ski,
                     &spec.registration.serial_bytes,
@@ -4300,6 +4303,8 @@ mod tests {
     use rand::SeedableRng;
     use rand_chacha::ChaCha20Rng;
 
+    mod qvsp_org;
+
     fn make_small_chain(seed: u64) -> QuantumTrustChain {
         let mut rng = ChaCha20Rng::seed_from_u64(seed);
         let (tr, reps) = run_distributed_keygen("qmdb-test-ica", 2, 3, &mut rng);
@@ -4532,6 +4537,7 @@ mod tests {
                 )
             };
             let create = |mutation_mode| QvspAction::CreateAppCollection {
+                org_template: None,
                 mutation_mode,
                 bond_mode: BondAccountingMode::RecordCreatorPayer,
                 vault_bond_gas: 0,
@@ -4705,6 +4711,7 @@ mod tests {
             }
             let head = crate::authorization::VerifiedHead::for_app_proof_test(
                 restored.export_genesis_static_anchor(),
+                None,
                 block.height,
                 block.state_root,
             );

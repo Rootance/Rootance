@@ -76,6 +76,7 @@ impl User {
 
 fn create(vault: u64) -> QvspAction {
     QvspAction::CreateAppCollection {
+        org_template: None,
         mutation_mode: if vault == 0 {
             MutationMode::MonotonicSeq
         } else {
@@ -106,16 +107,33 @@ fn step(
     txs: Vec<SignedPasskeyTx>,
 ) -> Result<crate::block::FinalizedPublicBlock, String> {
     let h = chain.height + 1;
+    let (proposer, randao) = if let Some(q3) = chain.qvsp_economics().and_then(|q| q.q3) {
+        let id = q3.sponsor;
+        (
+            id,
+            Some(crate::chain_kernel::derive_randao_step(
+                &[11; 32],
+                &chain.chain_id,
+                id,
+                chain.accounts[&id].randao_nonce,
+            )),
+        )
+    } else {
+        (
+            PROPOSER,
+            chain
+                .accounts
+                .get(&PROPOSER)
+                .map(|_| headless_gateway_randao(chain)),
+        )
+    };
     chain.execute_simplex_block_with_randao(
-        PROPOSER,
+        proposer,
         h,
         chain.last_block_timestamp_ms + 2000,
         h,
         [0x55; 32],
-        chain
-            .accounts
-            .get(&PROPOSER)
-            .map(|_| headless_gateway_randao(chain)),
+        randao,
         vec![],
         txs,
     )
@@ -699,6 +717,7 @@ fn qvsp_standalone_veto_and_expiry_restore_escrow() {
         "delayed",
         0,
         QvspAction::CreateAppCollection {
+            org_template: None,
             mutation_mode: MutationMode::TimelockStaged { delay_ms: 5000 },
             bond_mode: BondAccountingMode::RecordCreatorPayer,
             vault_bond_gas: 0,
@@ -1592,3 +1611,5 @@ fn qvsp_q2_application_and_legacy_signing_vectors() {
         );
     }
 }
+
+mod org;

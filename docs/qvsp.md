@@ -20,7 +20,7 @@ flowchart LR
 
 ### Collections and references
 
-The namespace `self:<AccountId>` belongs to an account. Credential rotation keeps its namespace. The system prefix `sys:` is reserved. Creation uses instance and policy sequence zero. The chain allocates a nonzero, monotonically increasing instance and starts the policy sequence at 1. Every later target must match both. Recreating a deleted name invalidates the old references.
+The namespace `self:<AccountId>` belongs to an account. Credential rotation keeps its namespace. The protocol reserves `sys:`. Q3 exposes only the two `sys:ra` tables below. Creation uses instance and policy sequence zero. The chain allocates a nonzero, monotonically increasing instance and starts the policy sequence at 1. Every later target must match both. Recreating a deleted name invalidates the old references.
 
 `ApplyAppBlueprint` creates 1–8 collections with up to 16 initial records. The target names the first collection. Sign the ordered manifest. Inside a draft dependency, instance zero and an absent explicit owner select a local reference. The sequence field then carries the zero-based collection index. The signed slug must match that index. Execution resolves the concrete instance and policy before persisting anything. Duplicate names, repeated initial keys, invalid references, failed guards or insufficient funds abort the entire transaction. Initial records undergo normal write or staging checks. Explicit read dependencies refer to the pre-transaction state.
 
@@ -74,7 +74,7 @@ The state registry now has 20 namespaces and 22 tags. `VK` still uses `0x12`, `0
 
 | Payload | Canonical map keys |
 |---|---|
-| `AppCollectionSpec` | 1 version, 2 owner, 3 slug, 4 mutation mode, 5 bond mode, 6 available vault, 7 sponsor, 8 max bytes, 9 write guard, 10 revoke/delete guard, 11 veto guard, 12 optional derivation read guard, 13 descriptor bond, 14 occupied slots, 18 instance, 19 policy sequence, 20 allocated vault |
+| `AppCollectionSpec` | 1 version, 2 owner, 3 slug, 4 mutation mode, 5 bond mode, 6 available vault, 7 sponsor, 8 max bytes, 9 write guard, 10 revoke/delete guard, 11 veto guard, 12 optional derivation read guard, 13 descriptor bond, 14 occupied slots, 18 instance, 19 policy sequence, 20 allocated vault, 21 fixed organization template digest |
 | `AppStateRecord` | 1 schema, 2 sequence, 3 status (`Active` or `Revoked`), 4 timestamp, 5 height, 6 accepted ordinal, 7 expiry, 8 attributes, 9 body, 10 bond, 11 payer, 12 revocable flag (omit false) |
 | `StagedRecordCandidate` | 1 candidate ID, 2 base sequence, 3 schema, 4 expiry, 5 attributes, 6 body, 7 earliest execution time, 8 proposer, 9 bond, 10 payer, 11 base policy sequence |
 
@@ -135,9 +135,45 @@ The [shared evaluator](../crates/qtn-core/src/qvsp/derivation.rs) uses the origi
 
 A private order prepays 50 Gas. Success consumes the prepayment. At expiry the actual payer recovers the remainder after retaining the larger of the enqueue fee (normally 5 Gas) and 10 Gas per authorized attempt. A single holder’s WAL record cannot settle an order. Retries use fresh sessions. A challenge follows the separate adjudication rules. Holders retain evidence through the last possible response, including the 1,800-block challenge window and 300-block response window. [Threshold protocol](threshold-protocol-21.md) and [PQ-vetKD](pq-vetkd.md) describe the underlying delivery protocol.
 
+## Organization claims and issuance
+
+Q3 is an opt-in Simplex test profile. A registration authority (RA) checks documents off chain and co-signs a time-limited public claim with the subscriber. Each certificate request still requires a current grant, subscriber authorization and separate domain validation. Keep the dossier and private transport keys off chain. Publish only the intended subject fields and the SHA3-256 digest of the complete encrypted envelope.
+
+### Genesis registry and fixed template
+
+On an unsealed height-zero snapshot, schedule Q0–Q2 first and call `snapshot.schedule_qvsp_q3(height, sponsor, revokers, &authorities, &auditors)?`. The height must be at or after Q2. Before signing genesis, fund the sponsor and enable PQ lock for five distinct revokers, the RA operators and auditors. Genesis locks the sponsor’s existing Gas for both descriptors and all initial records. There are no default authorities or dynamic admissions.
+
+| Genesis collection | Fixed reference | Authorization |
+|---|---|---|
+| `sys:ra/accreditations` | Instance 1, policy 1 | The RA slug identifies its operator, tier mask, global flag, authorized countries and audit references. A restricted grant must cover both the organization and registration countries. |
+| `sys:ra/audit-access` | Instance 2, policy 1 | Keyed by `<ra_slug>:<auditor>`. A named identity master may release `<ra_slug>/<dossier_id>` to that auditor under `chain:<chain_id>|app:sys:ra:audit-access:2:1`. |
+
+The only transaction allowed on these tables is a free revocation signed by three of the five designated accounts. The two grants are independent. Revoking issuance authority leaves historical dossiers and independent auditor access intact.
+
+An RA selects `OrgTemplate` at `CreateAppCollection` for an empty `org-claims` table under its own account. The kernel fixes `RevocableClaim`, `CollectionVault`, the accreditation reference, both guards and their template digest. An ordinary collection with the same name cannot acquire that marker via a blueprint or policy update. To replace the template, clear eligible records and tombstones, withdraw the remaining vault balance, recreate the table and collect new signatures.
+
+A write requires the RA’s ML-DSA-65 signature and consent from a distinct subscriber. Read slot 0 pins the RA grant. Attributes hold the subscriber, one tier bit, two uppercase country bytes and the dossier digest. The body is canonical CBOR for `VerifiedOrgSubjectDn`. Reuse lasts at most 397 days. Either party can revoke the claim for zero Gas. Existing certificates still require separate `RevokeCert` and CRL processing.
+
+### From claim to threshold signature
+
+1. Use the [CLI](../crates/qtn-cli/README.md) to prepare and co-sign on separate machines. Once finalized, fetch the public accreditation and claim proofs. Verify chain, trust anchor, minimum height and a common block header. Sign the RA identity, both exact collection references, key, claim sequence, tier and record digest. The digest distinguishes a replacement after sweeping a key even if the sequence restarts.
+2. `organization_request_from_csr` verifies PKCS#10 proof of possession, extracts the key and SANs and checks the CN. Only the verified claim supplies organization fields. Each DNS name, including a URI’s DNS authority, needs an independent dACME quorum and current CAA evidence. DNS-free code signing and agent orders must bind a subscriber-owned `qtn://` URI or an exact claimed `urn:lei:` URI. An empty CN selects the first canonical SAN.
+3. Admission reads the sequential block overlay. Holders verify three inclusions under one current certified root, covering the accreditation APPR, fixed-template APPC and claim APPR. Signed genesis pins the system collection versions. Each holder checks scope, authority, price and registration and independently rebuilds the TBS. Missing or mixed proofs, stale versions, expiry or revocation prevent signing. Pending orders that lose authorization refund the actual payer.
+
+| Tier bit | Test profile | Usage and constraints |
+|---|---|---|
+| 1 | `ov-tls-7d`, `ov-tls-45d`, `ov-tls-90d` | TLS server. The ledger also accepts OV dual TLS with DNS. |
+| 2 | `ev-tls-7d`, `ev-tls-45d` | Only `serverAuth`. Registration number, business category and registration country are mandatory. |
+| 4 | `ov-code-signing` | 90 days, only `codeSigning`. |
+| 8 | `vlei-agent-mtls` | 45 days, dual TLS. The ledger also supports client TLS. Genesis must grant this bit and specify `GLEIF-QVI-2.0`. An LEI is mandatory. |
+
+Orders prepay 80 Gas for 7 or 45 days and 120 Gas for 90 days. Backdate `notBefore` by 300 seconds. Set `notAfter` to the earlier of `notBefore + days × 86400 − 1` and the claim expiry in whole seconds. Reject less than one remaining hour from issue time. Clamping preserves the price of the requested tier.
+
+Submit signed transactions to `POST /chain/tx`. The standalone ACME direct issuer omits these profiles and returns 409 for organization requests. Public Track A MTC issuance stays independent. Policy OIDs and LEI checks in these fixtures do not confer public trust, accreditation or external audit status.
+
 ## Activation and compatibility
 
-All three profiles are off by default. On an isolated chain, configure the initial `ChainLedgerSnapshot` before committing genesis. All replicas must agree on every activation height. The standalone registry may already have Root and ICA certificate heights. To enable the complete profile at the first block after this initial height, use
+All four profiles are off by default. On an isolated chain, configure the initial `ChainLedgerSnapshot` before committing genesis. All replicas must agree on every activation height. The standalone registry may already have Root and ICA certificate heights. Q3 needs the test registry described above. To enable Q0–Q2 at the first block after the initial height, use
 
 ```rust
 let first = snapshot.height.checked_add(1).ok_or("height overflow")?;
@@ -200,4 +236,10 @@ CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-core --
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-cli qvsp
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-node --lib -E 'test(qvsp) | test(validator_rpc_serves_verifiable_state_and_mmb_proofs)'
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-qvsp-client --test dmsg --success-output=immediate
+QTN_Q3_CERT_DIR="$(mktemp -d)"
+export QTN_Q3_CERT_DIR
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-core --lib qvsp_q3_signed_orders
+python3 -B scripts/verify_openssl.py --qvsp-dir "$QTN_Q3_CERT_DIR"
 ```
+
+The external check signs actual queued TBS bytes with fixture keys and checks the chain, DER string types, SANs, EKUs, policy OIDs, LEI and validity. It does not run a production signing committee.

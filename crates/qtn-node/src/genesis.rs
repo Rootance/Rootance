@@ -52,6 +52,7 @@ pub struct PublicGenesis {
 
 #[derive(Clone)]
 pub(crate) struct Trust {
+    pub q3: Option<qtn_core::qvsp::OrgTestSchedule>,
     pub validator_count: usize,
     pub anchor: GenesisStaticAnchor,
     pub attestors: BTreeMap<u32, [u8; PK_BYTES]>,
@@ -324,6 +325,7 @@ impl PublicGenesis {
             pairwise_seed_commitments: BTreeMap::new(),
         };
         let trust = Trust {
+            q3: snapshot.qvsp.and_then(|q| q.q3),
             landmark_wots: g.landmark_wots,
             validator_count: validators.len(),
             anchor: g.anchor.clone(),

@@ -78,6 +78,8 @@ qtn-cli vetkd recover-key --mpk mpk.cbor --tsk tsk.cbor --delivery delivery.json
 
 ---
 
+[组织测试配置](qvsp.zh-CN.md#创世名录和固定模板)为审计记录保留 `chain:<chain_id>|app:sys:ra:audit-access:2:1`。仅允许具名身份主钥。子身份首段必须与获批的 RA slug 完全相同。
+
 ## 3. 核心原理图解：为什么离线能加密、节点也偷看不到密钥？
 
 无需啃读晦涩的格密码论文，只需顺着下面这张时序图看懂四个关键环节：
