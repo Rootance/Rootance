@@ -232,6 +232,7 @@ impl WorkerNetwork {
         pass: &[u8],
     ) -> Result<(), String> {
         if v.imported_mode() {
+            v.retry_slot_chunk_cleanup().await?;
             let staged_ids = v.staged_master_ids()?;
             if staged_ids.is_empty() {
                 return Ok(());

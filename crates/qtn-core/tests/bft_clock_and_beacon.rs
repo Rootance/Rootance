@@ -3375,6 +3375,76 @@ fn exercise_registered_master(beacon: bool) {
             c.replay_canonical_block(&cold, None).unwrap();
         }
         assert_eq!(c.v8_state_root(), end);
+
+        // An ExtractOnly Beacon master no longer routes active rounds; retiring it
+        // after sunset must succeed even while K0 has buffered seeds for round 2.
+        let sign_status = |chain_id: &str, status: MasterLifecycleStatus, height: u64| {
+            let digest = QuantumTrustChain::vetkd_master_status_transition_digest(
+                chain_id, &key, status, height,
+            )
+            .unwrap();
+            let sigs = [1, 2]
+                .map(|i| {
+                    (
+                        i,
+                        ByteBuf::from(
+                            ml_dsa_65::KG::keygen_from_seed(&seeds[&i])
+                                .1
+                                .try_sign(&digest, b"QTN-VETKD-MASTER-STATUS-SIG-V1")
+                                .unwrap()
+                                .to_vec(),
+                        ),
+                    )
+                })
+                .into_iter()
+                .collect();
+            SystemOp::TransitionVetKdMasterStatus {
+                target_master_key_id: key.into(),
+                new_status: status,
+                height,
+                readiness_signatures: sigs,
+            }
+        };
+        let sunset_h = c.height + 2;
+        let to_extract_only = sign_status(
+            &c.chain_id,
+            MasterLifecycleStatus::ExtractOnly {
+                sunset_height: sunset_h,
+            },
+            c.height + 1,
+        );
+        next(&mut c, vec![to_extract_only], vec![]);
+        assert!(c.beacon_master_for_round(2).is_none());
+        let r2_scope = VetKdIdentityScope::BeaconRound { round: 2 }
+            .canonical_scope_for_chain(&c.chain_id);
+        let k0_seed = pq_vetkd_encrypt(&c.vetkd_mpk, &r2_scope, "seed", &[29; 32], &mut rng);
+        next(
+            &mut c,
+            vec![SystemOp::SubmitBeaconSeed {
+                round: 2,
+                account: alice,
+                ciphertext: k0_seed,
+            }],
+            vec![],
+        );
+        assert!(c.beacon_buffer.contains_key(&(2, alice)));
+        let retire_op = sign_status(
+            &c.chain_id,
+            MasterLifecycleStatus::Retired {
+                retired_height: sunset_h,
+            },
+            sunset_h,
+        );
+        let preflight = c.capture_beacon_op_preflight(&retire_op).unwrap();
+        preflight.verify(&retire_op).unwrap();
+        next(&mut c, vec![retire_op], vec![]);
+        assert_eq!(
+            c.vetkd_masters[&key].status,
+            MasterLifecycleStatus::Retired {
+                retired_height: sunset_h,
+            }
+        );
+        assert!(c.beacon_buffer.contains_key(&(2, alice)));
         return;
     }
     let (derivation_anchor, aggregate_digest) = c

@@ -384,7 +384,7 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; SystemPrimitivePayload keys 57..=64 cover online signing dispute transactions:
 ; OpenSigningDispute (57..=61), RespondSigningDispute (62..=64), FinalizeSigningDispute;
 vetkd-ibe-ciphertext = {
-  1 => 3, 2 => tstr, 3 => tstr, 4 => bstr .size 40576,
+  1 => 4, 2 => tstr, 3 => tstr, 4 => bstr .size 40576,
   5 => bstr, 6 => bstr .size 16, ? 7 => bstr .size 32
 }
 ; SubmitBeaconSeed uses keys 83 (beacon_round) and 17 (ciphertext); ReplenishVetKdPerturbationPool uses 84..=87;

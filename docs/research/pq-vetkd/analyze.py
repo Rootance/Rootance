@@ -264,7 +264,7 @@ def checksums(directory):
     for path in sorted(directory.rglob("*")):
         if path.is_file() and path.name != "SHA256SUMS":
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
-            entries.append(f"{digest}  {path.relative_to(directory)}\n")
+            entries.append(f"{digest}  {path.relative_to(directory).as_posix()}\n")
     return "".join(entries)
 
 

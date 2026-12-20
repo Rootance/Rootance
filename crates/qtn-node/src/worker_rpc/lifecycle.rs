@@ -584,6 +584,7 @@ impl WorkerNetwork {
         fresh.still_fresh()?;
         v.checkpoint(h, d, 0, scope).await?;
         let rho = &self.genesis.vetkd_mpk.rho_a;
+        let mut rotation_cleanup_err = None;
         if rotating {
             let data = &transport_only
                 .as_ref()
@@ -609,19 +610,27 @@ impl WorkerNetwork {
                 .as_slice()
                 .try_into()
                 .map_err(|_| "invalid new DK")?;
-            v.rotate_finalized_scoped_batch(
-                state.epoch,
-                *data.share_salt,
-                seeds,
-                ek,
-                Zeroizing::new(dk),
-                rho,
-                &refs,
-                pass,
-                &live,
-                &retired,
-            )
-            .await?;
+            if let Err(err) = v
+                .rotate_finalized_scoped_batch(
+                    state.epoch,
+                    *data.share_salt,
+                    seeds,
+                    ek,
+                    Zeroizing::new(dk),
+                    rho,
+                    &refs,
+                    pass,
+                    &live,
+                    &retired,
+                )
+                .await
+            {
+                if err.starts_with("ROTATION_COMMITTED_CLEANUP_PENDING:") {
+                    rotation_cleanup_err = Some(err);
+                } else {
+                    return Err(err);
+                }
+            }
         }
         for p in &prepared {
             if !rotating {
@@ -635,6 +644,11 @@ impl WorkerNetwork {
         }
         if let Some(input) = transport_only {
             input.cleanup()?;
+        }
+        if let Some(err) = rotation_cleanup_err {
+            if v.has_pending_slot_chunk_cleanup() {
+                return Err(err);
+            }
         }
         let ready_check = (v.data.epoch == state.epoch && fresh.still_fresh().is_ok())
             .then(|| self.evaluate_scoped_ready(v, &fresh, &current, &state, &now, &reg));

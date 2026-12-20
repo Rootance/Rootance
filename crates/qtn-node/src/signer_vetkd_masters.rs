@@ -644,7 +644,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             }
             self.sync_scoped_runtime().await?;
         }
-        Ok(())
+        self.prune_closed_deliveries(|f| retired.contains(&f.key_id))
     }
 
     // Build just the location index before streaming WAL recovery. This lets
@@ -895,7 +895,6 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         if self.data.key_slot != ThresholdKeySlot::VetKd {
             return Ok(());
         }
-        self.migrate_slot_pages().await?;
         // A staged legacy epoch is recoverable until the rotation decision is committed.
         let staged_epoch = self.staged.as_ref().map(|v| v.epoch);
         let live =
@@ -957,14 +956,33 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .slot_index
             .retain(|(epoch, _), _| live(*epoch));
         self.scoped_cache.retain_observations(|o| live(o.epoch));
+        self.migrate_slot_pages().await?;
 
         self.scoped_cache.chunk_cleanup_pending = true;
-        self.retry_slot_chunk_cleanup().await
+        self.retry_slot_chunk_cleanup_best_effort().await
+    }
+
+    pub(crate) fn has_pending_slot_chunk_cleanup(&self) -> bool {
+        self.scoped_cache.chunk_cleanup_pending
+    }
+
+    /// Reclaim orphan chunk blobs on paths where a persistent single-blob unlink
+    /// failure must never wedge vault startup, checkpoints, or dispute defense.
+    /// Metadata corruption still fails closed.
+    pub(crate) async fn retry_slot_chunk_cleanup_best_effort(&mut self) -> Result<(), String> {
+        match self.retry_slot_chunk_cleanup().await {
+            Ok(()) => Ok(()),
+            Err(err) if err.contains("VETKD_CHUNK_CLEANUP_PENDING") => {
+                eprintln!("[signer-vault] deferred orphan slot chunk cleanup: {err}");
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// The durable list of orphans is reconstructed from the blob directory.
     /// Never replay a stale unlink by name: a refill may have reused the name.
-    pub(super) async fn retry_slot_chunk_cleanup(&mut self) -> Result<(), String> {
+    pub(crate) async fn retry_slot_chunk_cleanup(&mut self) -> Result<(), String> {
         if !self.scoped_cache.chunk_cleanup_pending {
             return Ok(());
         }
@@ -1611,7 +1629,10 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .chain(obsolete_staged_chunks.iter())
             .copied()
             .max()
-            .map_or(0, |c| c.saturating_add(1));
+            .map_or(Ok(0), |c| {
+                c.checked_add(1)
+                    .ok_or_else(|| "slot chunk overflow".to_string())
+            })?;
         let mut chunk_id = next_chunk_base;
         let mut buf = Vec::new();
         let mut added_count = 0usize;
@@ -2263,9 +2284,18 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             // After expiry the permanent bitmap still rejects reuse. A lookup
             // may report absence, but can never open or recreate a binding.
             if reservation.is_none()
+                && frame.canonical()
+                && frame.key_id != [0; 32]
+                && frame.request_digest != [0; 32]
+                && frame.binding_digest != [0; 32]
+                && frame.epoch != 0
                 && frame.kind == NonceTombstoneKind::VetKdSession
                 && frame.key_slot == ThresholdKeySlot::VetKd
                 && self.journal_index.spent(frame.key_id, frame.primary_id)
+                && self.journal_index.use_spent(frame.key_id, frame.sub_slot)
+                && self
+                    .journal_index
+                    .slot_spent(frame.key_id, frame.epoch, frame.bitmap)
                 && record.is_none()
                 && self.read_legacy_binding(frame.primary_id)?.is_none()
             {
@@ -3943,6 +3973,133 @@ mod tests {
                 .await
                 .is_err());
             eprintln!("page_expiry,65,1,{single_ns},{}", 8 + 63 * 20);
+        });
+    }
+
+    #[test]
+    fn chunk_cleanup_failure_never_stalls_checkpoint_or_reopen_and_rejects_tampered_expired_frame() {
+        let (data, rho, fixtures) = fixture_with_slots(1, 2);
+        deterministic::Runner::seeded(604).start(|ctx| async move {
+            let mut v = IsolatedSignerVault::create_with_rounds(
+                ctx.child("create"),
+                "cleanup_resilience",
+                data,
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            let (rep, f, b) = &fixtures[0];
+            let k = f.key_id;
+            let root = rep.public_anchor.anchor_commitment(1, 1).unwrap();
+            v.import_vetkd_master(&k, &rho, &root, rep).await.unwrap();
+            v.record_authorized(*f).await.unwrap();
+            v.record_frame_binding(f, b).await.unwrap();
+            let f2 = ConsumedNonceFrame {
+                primary_id: 2,
+                sub_slot: 2,
+                bitmap: 1,
+                ..*f
+            };
+            let b2 = VetKdDerivedBinding {
+                slot_id: 1,
+                session_id: 2,
+                retain_through: 101,
+                ..b.clone()
+            };
+            v.record_authorized(f2).await.unwrap();
+            v.record_frame_binding(&f2, &b2).await.unwrap();
+
+            // Inject persistent unlink failure while checkpointing past expiry (empties chunk 0).
+            // The checkpoint and watermark must still persist, and cold reopen must succeed.
+            FAIL_CHUNK_REMOVAL.with(|flag| flag.set(true));
+            v.checkpoint_master(102, [0xA5; 32], 2, 2, [0x33; 32], k.into())
+                .await
+                .unwrap();
+            assert_eq!(
+                v.verified_checkpoint().unwrap(),
+                Some((102, [0xA5; 32], 0, [0x33; 32]))
+            );
+            assert!(v.has_pending_slot_chunk_cleanup());
+            assert_eq!(v.slot_blob_names().await.unwrap().len(), 1);
+
+            // Authentic expired frame reports Ok(None); tampered/non-canonical frames fail closed.
+            assert!(v.frame_binding(f).unwrap().is_none());
+            assert!(v
+                .frame_binding(&ConsumedNonceFrame { bitmap: 99, ..*f })
+                .is_err());
+            assert!(v
+                .frame_binding(&ConsumedNonceFrame { sub_slot: 99, ..*f })
+                .is_err());
+            assert!(v
+                .frame_binding(&ConsumedNonceFrame { epoch: 9, ..*f })
+                .is_err());
+            assert!(v
+                .frame_binding(&ConsumedNonceFrame {
+                    request_digest: [0; 32].into(),
+                    ..*f
+                })
+                .is_err());
+            assert!(v
+                .frame_binding(&ConsumedNonceFrame {
+                    binding_digest: [0; 32].into(),
+                    ..*f
+                })
+                .is_err());
+
+            // Cold reopen with unlink still failing must succeed (never crash-loop dispute defense).
+            drop(v);
+            let mut v = IsolatedSignerVault::open_with_rounds(
+                ctx.child("reopen_blocked"),
+                "cleanup_resilience",
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            assert!(v.has_pending_slot_chunk_cleanup());
+            assert_eq!(v.slot_blob_names().await.unwrap().len(), 1);
+            assert!(v.retry_slot_chunk_cleanup().await.is_err());
+
+            // Once the filesystem glitch clears, maintenance retry removes the orphan chunk.
+            FAIL_CHUNK_REMOVAL.with(|flag| flag.set(false));
+            v.retry_slot_chunk_cleanup().await.unwrap();
+            assert!(!v.has_pending_slot_chunk_cleanup());
+            assert!(v.slot_blob_names().await.unwrap().is_empty());
+
+            // Re-import into epoch 1 on a fresh vault and verify departed-signer erase prunes
+            // closed deliveries even when chunk unlink fails, then retry_slot_chunk_cleanup clears disk.
+            let (data2, rho2, fixtures2) = fixture_with_slots(1, 1);
+            let mut v2 = IsolatedSignerVault::create_with_rounds(
+                ctx.child("depart"),
+                "cleanup_depart",
+                data2,
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            let (rep2, frame2, _) = &fixtures2[0];
+            let k2 = frame2.key_id;
+            let root2 = rep2.public_anchor.anchor_commitment(1, 1).unwrap();
+            v2.import_vetkd_master(&k2, &rho2, &root2, rep2)
+                .await
+                .unwrap();
+            v2.record_authorized(*frame2).await.unwrap();
+            assert!(!v2.journal_index.derived.is_empty());
+            FAIL_CHUNK_REMOVAL.with(|flag| flag.set(true));
+            let err = v2
+                .erase_superseded_with_dispute_unlinks(b"pass", &[])
+                .await
+                .unwrap_err();
+            assert!(err.contains("VETKD_CHUNK_CLEANUP_PENDING"));
+            assert!(v2.journal_index.derived.is_empty());
+            assert!(v2.has_pending_slot_chunk_cleanup());
+            assert_eq!(v2.slot_blob_names().await.unwrap().len(), 1);
+            FAIL_CHUNK_REMOVAL.with(|flag| flag.set(false));
+            v2.retry_slot_chunk_cleanup().await.unwrap();
+            assert!(!v2.has_pending_slot_chunk_cleanup());
+            assert!(v2.slot_blob_names().await.unwrap().is_empty());
         });
     }
 

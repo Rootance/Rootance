@@ -4,7 +4,12 @@ use qtn_core::chain_kernel::{ThresholdSyscallReceipt, VetKdDeliveryEpoch};
 use qtn_core::state_delta::{decode_state_db_entry, receipt_state_key, DecodedStateEntry};
 use std::process::{Command, Stdio};
 
-pub(super) fn verify(proof: &Value, file: &str, dev: bool, quiet: bool) -> Result<(), String> {
+pub(super) fn verify(
+    proof: &Value,
+    file: &str,
+    dev: bool,
+    quiet: bool,
+) -> Result<Vec<u8>, String> {
     if fs::metadata(file).map_err(|e| e.to_string())?.len() > 512 * 1024 {
         return Err("oversized key list".into());
     }
@@ -18,7 +23,7 @@ pub(super) fn verify(proof: &Value, file: &str, dev: bool, quiet: bool) -> Resul
     input["dev"] = json!(dev);
     let executable = env::current_exe()
         .map_err(|e| e.to_string())?
-        .with_file_name("qtn-validator");
+        .with_file_name(format!("qtn-validator{}", env::consts::EXE_SUFFIX));
     let mut verifier = Command::new(executable)
         .arg("--verify-threshold-status")
         .env_clear()
@@ -26,20 +31,21 @@ pub(super) fn verify(proof: &Value, file: &str, dev: bool, quiet: bool) -> Resul
         .stdout(if quiet {
             Stdio::null()
         } else {
-            Stdio::inherit()
+            Stdio::piped()
         })
+        .stderr(Stdio::inherit())
         .spawn()
         .map_err(|e| format!("local qtn-validator verifier unavailable: {e}"))?;
     let write = serde_json::to_writer(
         verifier.stdin.take().ok_or("missing verifier pipe")?,
         &input,
     );
-    let result = verifier.wait().map_err(|e| e.to_string())?;
+    let output = verifier.wait_with_output().map_err(|e| e.to_string())?;
     write.map_err(|e| e.to_string())?;
-    if !result.success() {
+    if !output.status.success() {
         return Err("unverified threshold status".into());
     }
-    Ok(())
+    Ok(output.stdout)
 }
 
 // Call only after verify. All routing and quorum fields come from the proven state value.

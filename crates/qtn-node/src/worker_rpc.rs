@@ -1777,6 +1777,7 @@ impl WorkerNetwork {
         pass: &[u8],
     ) -> Result<lifecycle::ScopedLifecycleSummary, String> {
         v.flush_pending_dispute_unlinks().await?;
+        v.retry_slot_chunk_cleanup().await?;
         let scoped = self.reconcile_scoped_lifecycle(v, pass).await?;
         if !matches!(scoped.outcome, ReconcileOutcome::Unchanged) || scoped.current_epoch_verified {
             return Ok(scoped);
@@ -1921,9 +1922,11 @@ impl WorkerNetwork {
             Vec::new()
         };
         v.checkpoint(h, d, used, persist_scope).await?;
-        v.erase_superseded_with_dispute_unlinks(pass, &preserved)
-            .await?;
+        let erase_res = v
+            .erase_superseded_with_dispute_unlinks(pass, &preserved)
+            .await;
         v.flush_committed_dispute_unlinks().await?;
+        erase_res?;
         Ok(lifecycle::ScopedLifecycleSummary {
             outcome: ReconcileOutcome::Updated,
             current_epoch_verified: false,
@@ -1957,6 +1960,7 @@ impl WorkerNetwork {
             return self.retire_superseded_with_summary(v, pass).await;
         };
         v.flush_pending_dispute_unlinks().await?;
+        v.retry_slot_chunk_cleanup().await?;
         let next = v.staged.as_ref().ok_or("no staged key")?;
         let node = next.node_id;
         let action = action_digest("ResolveEpoch", node, &rotation)?;

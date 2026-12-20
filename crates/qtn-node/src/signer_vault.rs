@@ -366,6 +366,18 @@ impl JournalIndex {
             .is_some_and(|word| word & (1 << (sid % 64)) != 0)
     }
 
+    fn use_spent(&self, key: [u8; 32], sub_slot: u32) -> bool {
+        self.uses
+            .get(&(key, sub_slot / 64))
+            .is_some_and(|word| word & (1u64 << (sub_slot % 64)) != 0)
+    }
+
+    fn slot_spent(&self, key: [u8; 32], epoch: u64, slot_id: u32) -> bool {
+        self.slots
+            .get(&(key, epoch, slot_id / 64))
+            .is_some_and(|word| word & (1u64 << (slot_id % 64)) != 0)
+    }
+
     fn forget_delivery(&mut self, epoch: u64, key: [u8; 32], slot: u32) {
         if let Some(sid) = self.epoch_slots.remove(&(epoch, slot, key)) {
             self.derived.remove(&(key, sid));
@@ -1556,7 +1568,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 return Err("rollback or foreign vault".into());
             }
         }
-        self.retry_slot_chunk_cleanup().await?;
+        self.retry_slot_chunk_cleanup_best_effort().await?;
         if watermarks.is_none()
             && observed.is_none()
             && self.verified_checkpoint()? == Some((h, digest, usage, scope))
@@ -1565,7 +1577,15 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
         self.retire_allocations(Some(h)).await?;
         self.expire_disputes(h).await?;
-        self.expire_vetkd_slots(h, observed).await?;
+        if let Err(err) = self.expire_vetkd_slots(h, observed).await {
+            if err.contains("VETKD_CHUNK_CLEANUP_PENDING") {
+                eprintln!(
+                    "[signer-vault] deferred expired slot chunk cleanup during checkpoint: {err}"
+                );
+            } else {
+                return Err(err);
+            }
+        }
         let mut meta = self.take_vault_meta()?;
         self.poisoned = true;
 
@@ -2156,9 +2176,10 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.legacy_owner = None;
         self.data = blank;
         self.poisoned = false;
-        self.erase_vetkd_epoch(self.data.epoch).await?;
         let epoch = self.data.epoch;
-        self.prune_closed_deliveries(|f| f.epoch == epoch)
+        let erase_res = self.erase_vetkd_epoch(epoch).await;
+        self.prune_closed_deliveries(|f| f.epoch == epoch)?;
+        erase_res
     }
 
     pub(crate) fn swap_staged(&mut self) -> Result<(), String> {
@@ -2240,8 +2261,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.staged = None;
         self.staged_legacy_owner = None;
         self.poisoned = false;
-        self.erase_vetkd_epoch(epoch).await?;
-        self.prune_closed_deliveries(|f| f.epoch == epoch)
+        let erase_res = self.erase_vetkd_epoch(epoch).await;
+        self.prune_closed_deliveries(|f| f.epoch == epoch)?;
+        erase_res
     }
 
     /// Phase 4 Epoch Rotation & Old-Epoch Erasure (`RFC-001` §2.2 & `RFC-002` §6.3):
@@ -2402,20 +2424,21 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             }
         }
 
-        if pending.is_some() {
+        let erase_res = if pending.is_some() {
             self.staged_legacy_owner = next_owner;
             self.staged = Some(next);
+            self.poisoned = false;
+            Ok(())
         } else {
             self.cached_vetkd_share = None;
             self.legacy_owner = next_owner;
             self.data = next;
-            self.erase_vetkd_epoch(new_epoch - 1).await?;
-        }
-        self.poisoned = false;
-        if pending.is_none() {
+            self.poisoned = false;
+            let res = self.erase_vetkd_epoch(new_epoch - 1).await;
             self.prune_closed_deliveries(|f| f.epoch < new_epoch)?;
-        }
-        Ok(())
+            res
+        };
+        erase_res
     }
 }
 
