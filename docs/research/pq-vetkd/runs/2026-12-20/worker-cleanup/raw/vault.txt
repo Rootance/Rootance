@@ -1,0 +1,9 @@
+
+running 1 test
+test signer_vault::masters::tests::multi_master_chunked_blob_storage_65_slots_x_5_masters_and_cache ... vault_import,5,65,556270000,5537128,28118230
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 131 filtered out; finished in 9.29s
+
+
+184188928 maximum resident set size (bytes)

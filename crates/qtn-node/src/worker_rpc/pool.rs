@@ -112,7 +112,7 @@ fn generate_slots<C: TrapdoorMpcChannel>(
     verify_mp12_private_openings(actor, rep, start..new_capacity)
 }
 
-fn pool_output(state: &CommitteeEpochState, headers: &Headers) -> Result<Id, String> {
+pub(super) fn pool_output(state: &CommitteeEpochState, headers: &Headers) -> Result<Id, String> {
     hash(
         "CommitteeKeys",
         &(
@@ -232,6 +232,7 @@ impl WorkerNetwork {
         pass: &[u8],
     ) -> Result<(), String> {
         if v.imported_mode() {
+            v.retry_slot_chunk_cleanup().await?;
             let staged_ids = v.staged_master_ids()?;
             if staged_ids.is_empty() {
                 return Ok(());

@@ -356,6 +356,7 @@ fn http_until(
     let left = || {
         deadline
             .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
             .ok_or_else(|| "HTTP deadline expired".to_string())
     };
     if url.bytes().any(|b| b <= 32 || b == 127) {
@@ -407,7 +408,11 @@ fn http_until(
             stream
                 .set_write_timeout(Some(left()?))
                 .map_err(|e| e.to_string())?;
-            let n = stream.write(part).map_err(|e| e.to_string())?;
+            let n = match stream.write(part) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.to_string()),
+            };
             if n == 0 {
                 return Err("short HTTP write".into());
             }
@@ -420,7 +425,11 @@ fn http_until(
         stream
             .set_read_timeout(Some(left()?))
             .map_err(|e| e.to_string())?;
-        let n = stream.read(&mut chunk).map_err(|e| e.to_string())?;
+        let n = match stream.read(&mut chunk) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.to_string()),
+        };
         if n == 0 {
             break;
         }
@@ -488,7 +497,7 @@ fn verify_threshold_status(
     dev: bool,
     status: &Value,
     deadline: Instant,
-) -> Result<Value, String> {
+) -> Result<(Value, Vec<u8>), String> {
     let get = |path: &str| -> Result<Vec<u8>, String> {
         let r = http_until(
             "GET",
@@ -541,8 +550,8 @@ fn verify_threshold_status(
     let bundle = json!({"id":id, "chain":chain, "height":height,
         "packet":hex::encode(packet),"suffix":suffix,"kind":status["type"],
         "proof":status["verifiable_proof_cbor_hex"],"value":status["encoded_value_hex"]});
-    vetkd_delivery::verify(&bundle, file, dev, false)?;
-    Ok(bundle)
+    let stdout = vetkd_delivery::verify(&bundle, file, dev, false)?;
+    Ok((bundle, stdout))
 }
 
 fn fetch_acme_nonce(base_url: &str) -> Result<String, String> {
@@ -793,7 +802,7 @@ COMMANDS:
   ov-ev request-cert --chain-id <id> --key <subscriber.json> --claim-ref <ref.cbor> --profile <name> --csr-der <file> [--evidence-cbor <file>]
   threshold status --call-id <id> --url <gateway> [--aggregate-out <agg.cbor>] [--delivery-out <proof.json>] [--validator-keys <keys.json> --chain-id <chain> [--dev]]
       Fetch the pending order or receipt and its unverified QMDB proof.
-  threshold order --cbor-file <order.cbor> --url <gateway>
+  threshold order --cbor-file <order.cbor> [--url <gateway>]
       Submit a signed protocol 21 GatewayOrder. HTTP 202 only confirms queue admission.
   keygen --alg mldsa65|es256 --out <key.json> [--cred-id <id>] [--prefix <pat>] [--suffix <pat>] [--ignore-case] [--threads <n>]
       Generate a FIPS 204 ML-DSA-65 (COSE -49, RFC 9964) or NIST P-256 ES256 (COSE -7) Passkey.
@@ -993,20 +1002,34 @@ fn parse_cli_track(s: &str) -> Result<MtcCaTrack, String> {
 }
 
 fn vetkd_chain_id(args: &[String], base_url: &str, offline: bool) -> Result<String, String> {
-    if let Some(id) = get_opt_checked(args, "--chain-id")? {
-        qtn_core::pq_vetkd::vetkd_bind_chain_scope(&id, "check")?;
-        return Ok(id);
-    }
-    if offline && get_opt_checked(args, "--mpk")?.is_some() {
+    let explicit = get_opt_checked(args, "--chain-id")?;
+    if let Some(id) = explicit.as_deref() {
+        qtn_core::pq_vetkd::vetkd_bind_chain_scope(id, "check")?;
+        if offline {
+            return Ok(id.to_owned());
+        }
+    } else if offline && get_opt_checked(args, "--mpk")?.is_some() {
         return Ok(DEFAULT_CHAIN_ID.to_owned());
     }
     let response = http_request("GET", &format!("{base_url}/chain/status"), None, None, &[])?;
+    if response.status != 200 {
+        return Err(format!("GET /chain/status failed HTTP {}", response.status));
+    }
     let status: Value = serde_json::from_slice(&response.body).map_err(|e| e.to_string())?;
-    status["chainId"]
+    let live = status["chainId"]
         .as_str()
         .or_else(|| status["chain_id"].as_str())
         .map(str::to_owned)
-        .ok_or_else(|| "missing chainId, specify --chain-id".into())
+        .ok_or_else(|| "missing chainId, specify --chain-id".to_string())?;
+    if let Some(expected) = explicit {
+        if expected != live {
+            return Err(format!(
+                "--chain-id '{}' does not match gateway chain '{}'",
+                expected, live
+            ));
+        }
+    }
+    Ok(live)
 }
 
 fn load_vetkd_mpk(args: &[String], base_url: &str) -> Result<PqVetKdMasterPublicKey, String> {
@@ -2098,6 +2121,53 @@ fn load_cert_der(path: &str) -> Result<Vec<u8>, String> {
     }
 }
 
+fn submit_threshold_order(args: &[String]) -> Result<(), String> {
+    let mut file = None;
+    let mut url = None;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(k, v)| (k, Some(v)));
+        let slot = match flag {
+            "--cbor-file" => &mut file,
+            "--url" => &mut url,
+            _ => return Err(format!("unexpected threshold order argument: {arg}")),
+        };
+        if slot.is_some() {
+            return Err(format!("duplicate threshold order option: {flag}"));
+        }
+        let value = inline
+            .or_else(|| args.next().filter(|v| !v.starts_with("--")))
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| format!("{flag} requires a value"))?;
+        *slot = Some(value);
+    }
+    let bytes = fs::read(file.ok_or("expected --cbor-file")?).map_err(|e| e.to_string())?;
+    if bytes.len() > 1024 * 1024 {
+        return Err("order exceeds 1 MiB".into());
+    }
+    let order: qtn_core::threshold::GatewayOrder =
+        cbor2::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if bytes != cbor2::to_canonical_vec(&order).map_err(|e| e.to_string())? {
+        return Err("noncanonical GatewayOrder".into());
+    }
+    let base_url = url.unwrap_or(DEFAULT_URL).trim_end_matches('/');
+    let response = http_request(
+        "POST",
+        &format!("{base_url}/chain/threshold/order"),
+        Some("application/cbor"),
+        Some("application/json"),
+        &bytes,
+    )?;
+    if !matches!(response.status, 200 | 202) {
+        return Err(format!("threshold HTTP {}", response.status));
+    }
+    let data: Value = serde_json::from_slice(&response.body).map_err(|e| e.to_string())?;
+    println!("{}", json!({"verified": false, "response": data}));
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
@@ -2121,62 +2191,43 @@ fn run() -> Result<(), String> {
         "gov" => gov::run(&args, &base_url)?,
         "ov-ev" => ov_ev::run(&args, &base_url)?,
         "threshold" => {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            let mut status_id = None;
-            let response = match args.get(1).map(String::as_str) {
-                Some("status") => {
-                    let id = get_opt_checked(&args, "--call-id")?
-                        .ok_or("expected --call-id")?
-                        .parse::<u64>()
-                        .map_err(|_| "invalid call id")?;
-                    if !(1..1 << 56).contains(&id) {
-                        return Err("invalid call id".into());
-                    }
-                    status_id = Some(id);
-                    http_until(
-                        "GET",
-                        &format!("{base_url}/chain/threshold/{id}"),
-                        None,
-                        Some("application/json"),
-                        &[],
-                        deadline,
-                    )?
-                }
-                Some("order") => {
-                    let file =
-                        get_opt_checked(&args, "--cbor-file")?.ok_or("expected --cbor-file")?;
-                    let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
-                    if bytes.len() > 1024 * 1024 {
-                        return Err("order exceeds 1 MiB".into());
-                    }
-                    let order: qtn_core::threshold::GatewayOrder =
-                        cbor2::from_slice(&bytes).map_err(|e| e.to_string())?;
-                    if bytes != cbor2::to_canonical_vec(&order).map_err(|e| e.to_string())? {
-                        return Err("noncanonical GatewayOrder".into());
-                    }
-                    http_request(
-                        "POST",
-                        &format!("{base_url}/chain/threshold/order"),
-                        Some("application/cbor"),
-                        Some("application/json"),
-                        &bytes,
-                    )?
-                }
+            match args.get(1).map(String::as_str) {
+                Some("order") => return submit_threshold_order(&args[2..]),
+                Some("status") => {}
                 _ => return Err("expected threshold status or threshold order".into()),
-            };
+            }
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let id = get_opt_checked(&args, "--call-id")?
+                .ok_or("expected --call-id")?
+                .parse::<u64>()
+                .map_err(|_| "invalid call id")?;
+            if !(1..1 << 56).contains(&id) {
+                return Err("invalid call id".into());
+            }
+            let response = http_until(
+                "GET",
+                &format!("{base_url}/chain/threshold/{id}"),
+                None,
+                Some("application/json"),
+                &[],
+                deadline,
+            )?;
             if !matches!(response.status, 200 | 202) {
                 return Err(format!("threshold HTTP {}", response.status));
             }
             let data: serde_json::Value =
                 serde_json::from_slice(&response.body).map_err(|e| e.to_string())?;
             let delivery = get_opt_checked(&args, "--delivery-out")?;
-            if delivery.is_some() && delivery == get_opt_checked(&args, "--aggregate-out")? {
+            let aggregate_out = get_opt_checked(&args, "--aggregate-out")?;
+            if delivery.is_some() && delivery == aggregate_out {
                 return Err("--delivery-out and --aggregate-out must be distinct".into());
             }
-            if let Some(file) = get_opt_checked(&args, "--validator-keys")? {
-                let id = status_id.ok_or("verification requires threshold status")?;
+            let verified_output = if let Some(file) = get_opt_checked(&args, "--validator-keys")? {
                 let chain = get_opt_checked(&args, "--chain-id")?.ok_or("expected --chain-id")?;
-                let proof = verify_threshold_status(
+                if delivery.is_some() && data["type"] != "receipt" {
+                    return Err("wrong chain, call or receipt type".into());
+                }
+                let (proof, stdout_bytes) = verify_threshold_status(
                     &base_url,
                     id,
                     &chain,
@@ -2190,16 +2241,23 @@ fn run() -> Result<(), String> {
                     fs::write(path, serde_json::to_vec(&proof).map_err(|e| e.to_string())?)
                         .map_err(|e| e.to_string())?;
                 }
+                Some(stdout_bytes)
             } else if delivery.is_some() {
                 return Err("--delivery-out requires --validator-keys".into());
             } else {
-                println!("{}", serde_json::json!({"verified":false,"response":&data}));
-            }
-            if let Some(out) = get_opt_checked(&args, "--aggregate-out")? {
-                let id = status_id.ok_or("--aggregate-out requires threshold status")?;
+                None
+            };
+            if let Some(out) = aggregate_out {
                 let aggregated_share = vetkd_receipt_aggregate(&data, id)?;
                 let bytes = cbor2::to_canonical_vec(&aggregated_share).map_err(|e| e.to_string())?;
                 fs::write(out, bytes).map_err(|e| e.to_string())?;
+            }
+            if let Some(stdout_bytes) = verified_output {
+                std::io::stdout()
+                    .write_all(&stdout_bytes)
+                    .map_err(|e| e.to_string())?;
+            } else {
+                println!("{}", serde_json::json!({"verified":false,"response":&data}));
             }
         }
         "keygen" => {
@@ -3169,6 +3227,24 @@ fn run() -> Result<(), String> {
                     let ct: PqVetKdCiphertext =
                         serde_json::from_value(env_v["ciphertext"].clone())
                             .map_err(|e| e.to_string())?;
+                    let chain_id = vetkd_chain_id(&args, &base_url, false)?;
+                    let (expected_scope, expected_id) = match &scope_opt {
+                        Some(sc) => {
+                            let (s, id) = sc.extraction_input(&chain_id, &suffix)?;
+                            (s, id.to_owned())
+                        }
+                        None => {
+                            qtn_core::chain_kernel::validate_vetkd_identity_suffix(&suffix)?;
+                            (
+                                qtn_core::pq_vetkd::vetkd_bind_chain_scope(
+                                    &chain_id,
+                                    "sys:vetkd::acme-gateway",
+                                )?,
+                                format!("{}:{}", kf.account_id, suffix),
+                            )
+                        }
+                    };
+                    ct.validate_structure(&expected_scope, &expected_id)?;
                     let mut rng = os_seeded_rng();
                     let (tpk, tsk) = generate_transport_keypair(&mut rng);
                     let pay = vetkd_inputs::request(
@@ -3873,6 +3949,52 @@ mod tests {
         let mut malformed = vec![raw[0]];
         cbor2::to_canonical_vec_into(&repr, &mut malformed).unwrap();
         assert!(vetkd_receipt_aggregate(&status(&malformed), 7).is_err());
+    }
+
+    #[test]
+    fn vetkd_chain_id_online_checks_gateway_and_zero_deadline_expires_cleanly() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}");
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with("GET /chain/status HTTP/1.1"));
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let body = br#"{"chainId":"qtn-devnet-1"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.write_all(body).unwrap();
+            }
+        });
+
+        let mismatch_args = vec!["--chain-id".into(), "qtn-wrong-9".into()];
+        let err = vetkd_chain_id(&mismatch_args, &url, false).unwrap_err();
+        assert!(err.contains("does not match gateway chain"), "{err}");
+
+        let ok_args = vec!["--chain-id".into(), "qtn-devnet-1".into()];
+        assert_eq!(vetkd_chain_id(&ok_args, &url, false).unwrap(), "qtn-devnet-1");
+        server.join().unwrap();
+
+        let err = match http_until("GET", &url, None, None, &[], Instant::now()) {
+            Ok(_) => panic!("expected expired deadline"),
+            Err(e) => e,
+        };
+        assert_eq!(err, "HTTP deadline expired");
     }
 
     #[test]

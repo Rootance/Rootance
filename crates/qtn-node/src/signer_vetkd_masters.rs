@@ -31,6 +31,24 @@ const STAGED_MASTER_INDEX: u8 = 53;
 /// `Job::Discard`, worker restarts, and legacy `K_0` cold restarts (`P2-6`).
 pub(super) const PENDING_DISPUTE_UNLINKS_KEY: U64 = U64::new(0, 7);
 
+/// A committed handover may still owe deletion of private dispute inputs.
+/// Finish checkpointing the installed masters before reporting that error.
+#[derive(Debug)]
+#[must_use = "report the outcome of committed dispute cleanup"]
+pub(crate) enum RotationCleanup {
+    Complete,
+    PendingDisputeInputs(String),
+}
+
+impl RotationCleanup {
+    pub(crate) fn finish(self) -> Result<(), String> {
+        match self {
+            Self::Complete => Ok(()),
+            Self::PendingDisputeInputs(error) => Err(error),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StagedMasterPoolInfo {
     pub new_anchor: [u8; 32],
@@ -644,7 +662,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             }
             self.sync_scoped_runtime().await?;
         }
-        Ok(())
+        self.prune_closed_deliveries(|f| retired.contains(&f.key_id))
     }
 
     // Build just the location index before streaming WAL recovery. This lets
@@ -895,7 +913,6 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         if self.data.key_slot != ThresholdKeySlot::VetKd {
             return Ok(());
         }
-        self.migrate_slot_pages().await?;
         // A staged legacy epoch is recoverable until the rotation decision is committed.
         let staged_epoch = self.staged.as_ref().map(|v| v.epoch);
         let live =
@@ -957,14 +974,20 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .slot_index
             .retain(|(epoch, _), _| live(*epoch));
         self.scoped_cache.retain_observations(|o| live(o.epoch));
+        self.migrate_slot_pages().await?;
 
         self.scoped_cache.chunk_cleanup_pending = true;
         self.retry_slot_chunk_cleanup().await
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_pending_slot_chunk_cleanup(&self) -> bool {
+        self.scoped_cache.chunk_cleanup_pending
+    }
+
     /// The durable list of orphans is reconstructed from the blob directory.
     /// Never replay a stale unlink by name: a refill may have reused the name.
-    pub(super) async fn retry_slot_chunk_cleanup(&mut self) -> Result<(), String> {
+    pub(crate) async fn retry_slot_chunk_cleanup(&mut self) -> Result<(), String> {
         if !self.scoped_cache.chunk_cleanup_pending {
             return Ok(());
         }
@@ -993,8 +1016,10 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 (!live.contains(&entry)).then_some(entry)
             })
             .collect();
-        self.unlink_slot_chunks(orphans).await?;
+        // Only a complete reference scan can clear the previous retry request.
+        // A failed physical removal below sets it again.
         self.scoped_cache.chunk_cleanup_pending = false;
+        self.unlink_slot_chunks(orphans).await;
         Ok(())
     }
 
@@ -1097,7 +1122,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 .map(|(master, chunk)| (epoch, master, chunk))
                 .collect(),
         )
-        .await
+        .await;
+        Ok(())
     }
 
     fn check_master_live(&self, master: &[u8; 32]) -> Result<(), String> {
@@ -1178,10 +1204,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         Ok(buf.coalesce().as_ref().to_vec())
     }
 
-    async fn unlink_slot_chunks(
-        &mut self,
-        chunks: Vec<(u64, [u8; 32], u32)>,
-    ) -> Result<(), String> {
+    /// All callers have already durably removed the references to these chunks.
+    async fn unlink_slot_chunks(&mut self, chunks: Vec<(u64, [u8; 32], u32)>) {
         let mut failed = 0;
         let mut last = String::new();
         for (epoch, master, chunk) in chunks {
@@ -1208,11 +1232,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
         if failed > 0 {
             self.scoped_cache.chunk_cleanup_pending = true;
-            return Err(format!(
-                "VETKD_CHUNK_CLEANUP_PENDING: {failed} unlink(s) failed: {last}"
-            ));
+            eprintln!("[signer-vault] VETKD_CHUNK_CLEANUP_PENDING: {failed} unlink(s) failed: {last}");
         }
-        Ok(())
     }
 
     /// Validate the detached header once and one opening at a time. Only one
@@ -1611,7 +1632,10 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .chain(obsolete_staged_chunks.iter())
             .copied()
             .max()
-            .map_or(0, |c| c.saturating_add(1));
+            .map_or(Ok(0), |c| {
+                c.checked_add(1)
+                    .ok_or_else(|| "slot chunk overflow".to_string())
+            })?;
         let mut chunk_id = next_chunk_base;
         let mut buf = Vec::new();
         let mut added_count = 0usize;
@@ -1660,7 +1684,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 .map(|chunk| (epoch, *master, chunk))
                 .collect(),
         )
-        .await?;
+        .await;
         Ok(())
     }
 
@@ -1763,11 +1787,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         let has_any = {
             let store = self.scoped_store()?;
             if let Some(raw) = store.get(&staged_index_key) {
-                if let Ok(idx) = decode_slot_index(raw) {
-                    for loc in idx.values() {
-                        if !live_chunks.contains(&loc.chunk_id) {
-                            obsolete_chunks.insert(loc.chunk_id);
-                        }
+                for loc in decode_slot_index(raw)?.values() {
+                    if !live_chunks.contains(&loc.chunk_id) {
+                        obsolete_chunks.insert(loc.chunk_id);
                     }
                 }
             }
@@ -1784,7 +1806,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                     .map(|chunk| (epoch, *master, chunk))
                     .collect(),
             )
-            .await?;
+            .await;
         }
         Ok(())
     }
@@ -1944,7 +1966,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 .map(|chunk| (epoch, *master, chunk))
                 .collect(),
         )
-        .await?;
+        .await;
         Ok(true)
     }
 
@@ -2263,9 +2285,18 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             // After expiry the permanent bitmap still rejects reuse. A lookup
             // may report absence, but can never open or recreate a binding.
             if reservation.is_none()
+                && frame.canonical()
+                && frame.key_id != [0; 32]
+                && frame.request_digest != [0; 32]
+                && frame.binding_digest != [0; 32]
+                && frame.epoch != 0
                 && frame.kind == NonceTombstoneKind::VetKdSession
                 && frame.key_slot == ThresholdKeySlot::VetKd
                 && self.journal_index.spent(frame.key_id, frame.primary_id)
+                && self.journal_index.use_spent(frame.key_id, frame.sub_slot)
+                && self
+                    .journal_index
+                    .slot_spent(frame.key_id, frame.epoch, frame.bitmap)
                 && record.is_none()
                 && self.read_legacy_binding(frame.primary_id)?.is_none()
             {
@@ -2473,18 +2504,16 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.scoped_cache
             .loaded_masters
             .retain(|&(_, m), _| m != *master);
-        let chunks = self
-            .unlink_slot_chunks(
-                chunks_to_remove
-                    .into_iter()
-                    .map(|(epoch, chunk)| (epoch, *master, chunk))
-                    .collect(),
-            )
-            .await;
+        self.unlink_slot_chunks(
+            chunks_to_remove
+                .into_iter()
+                .map(|(epoch, chunk)| (epoch, *master, chunk))
+                .collect(),
+        )
+        .await;
         self.cleanup_expired_disputes(static_keys.iter().chain(&rt_keys))
             .await?;
-        self.prune_closed_deliveries(|f| f.key_id == *master)?;
-        chunks.map_err(|e| format!("RETIREMENT_COMMITTED_CLEANUP_PENDING: {e}"))
+        self.prune_closed_deliveries(|f| f.key_id == *master)
     }
 
     /// Atomically rotates ALL live (`Active` + `ExtractOnly`) scoped multi-master `PQ-vetKD` keys
@@ -2519,8 +2548,12 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         if self.data.epoch.checked_add(1) != Some(new_epoch) {
             return Err("INVALID_EPOCH_ROTATION".into());
         }
-        self.rotate_finalized_scoped_batch(new_epoch, new_share_salt, new_pairwise_seeds,
-            new_kem_ek, new_kem_dk, rho, next_masters, passphrase, &live, &BTreeMap::new()).await
+        self.rotate_finalized_scoped_batch(
+            new_epoch, new_share_salt, new_pairwise_seeds, new_kem_ek, new_kem_dk,
+            rho, next_masters, passphrase, &live, &BTreeMap::new(),
+        )
+        .await?
+        .finish()
     }
 
     /// The worker authenticates the *destination* directory and the public keys
@@ -2539,7 +2572,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         passphrase: &[u8],
         live_masters: &BTreeSet<[u8; 32]>,
         retired: &BTreeMap<[u8; 32], PqVetKdMasterPublicKey>,
-    ) -> Result<(), String> {
+    ) -> Result<RotationCleanup, String> {
         self.check_not_poisoned()?;
         if !self.imported_mode() || self.staged.is_some() {
             return Err("INVALID_SCOPED_BATCH_HANDOVER_MODE".into());
@@ -2613,6 +2646,50 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             vetkd_mp12_payload: None,
         };
 
+        // Validate outgoing references before publishing successor material.
+        let mut old_chunks = BTreeSet::<(u64, [u8; 32], u32)>::new();
+        for (&(epoch, master), slots) in &self.scoped_cache.slot_index {
+            if epoch < new_epoch {
+                for loc in slots.values() {
+                    old_chunks.insert((epoch, master, loc.chunk_id));
+                }
+            }
+        }
+        let store = self.scoped_store()?;
+        let mut old_meta_keys = Vec::new();
+        for key in store.keys() {
+            let raw: &[u8] = key.as_ref();
+            let epoch = u64::from_be_bytes(raw[1..9].try_into().unwrap());
+            if epoch >= new_epoch
+                || !matches!(
+                    raw[0],
+                    HEADER
+                        | PRIOR_HEADER
+                        | STAGED_MASTER_HEADER
+                        | STAGED_MASTER_INDEX
+                        | SLOT
+                        | SLOT_INDEX
+                        | OBSERVED
+                )
+            {
+                continue;
+            }
+            if raw[0] == STAGED_MASTER_INDEX {
+                let master: [u8; 32] = raw[17..].try_into().unwrap();
+                let index = decode_slot_index(store.get(key).ok_or("missing staged slot index")?)?;
+                old_chunks.extend(index.values().map(|loc| (epoch, master, loc.chunk_id)));
+            }
+            old_meta_keys.push(key.clone());
+        }
+        let old_observations: Vec<_> = self
+            .scoped_runtime_store()?
+            .keys()
+            .filter(|key| {
+                let raw: &[u8] = key.as_ref();
+                raw[0] == OBSERVED && u64::from_be_bytes(raw[1..9].try_into().unwrap()) < new_epoch
+            })
+            .cloned()
+            .collect();
         // 1–2. Seal and stream 64-slot chunk blobs directly to disk ONE CHUNK AT A TIME
         //      (one 64-slot output buffer at a time)
         //      BEFORE publishing Metadata pointers.
@@ -2681,14 +2758,6 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         //    `self.scoped_cache` still points at `< new_epoch`. Any leftover superseded
         //    `DISPUTE_INPUT` blobs or prior-epoch keys/chunks are self-healed on next open while
         //    STRICTLY preserving `retention_key`-sealed prior-epoch `BINDING` + public `DISPUTE_PROOF`!
-        let mut old_chunks = BTreeSet::<(u64, [u8; 32], u32)>::new();
-        for (&(epoch, master), slots) in &self.scoped_cache.slot_index {
-            if epoch < new_epoch {
-                for loc in slots.values() {
-                    old_chunks.insert((epoch, master, loc.chunk_id));
-                }
-            }
-        }
         self.cached_vetkd_share = None;
         self.legacy_owner = None; // Scoped generation has no monolithic header.
         self.data = next;
@@ -2719,88 +2788,28 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 .insert((new_epoch, item.master), (new_dk_hash, item.anchor));
         }
 
-        let dispute_cleanup = self.flush_committed_dispute_unlinks().await;
-        if self.is_poisoned() {
-            return dispute_cleanup;
-        }
-        let mut old_meta_keys = Vec::new();
-        if let Ok(store) = self.scoped_store() {
-            for k in store.keys() {
-                let raw: &[u8] = k.as_ref();
-                if !matches!(
-                    raw[0],
-                    HEADER
-                        | PRIOR_HEADER
-                        | STAGED_MASTER_HEADER
-                        | STAGED_MASTER_INDEX
-                        | SLOT
-                        | SLOT_INDEX
-                        | OBSERVED
-                ) {
-                    continue;
-                }
-                let epoch = u64::from_be_bytes(raw[1..9].try_into().unwrap());
-                if epoch < new_epoch {
-                    if raw[0] == STAGED_MASTER_INDEX {
-                        let master: [u8; 32] = raw[17..49].try_into().unwrap();
-                        if let Some(rec) = store.get(k) {
-                            for loc in decode_slot_index(rec)
-                                .map_err(|e| format!("ROTATION_COMMITTED_CLEANUP_PENDING: {e}"))?
-                                .values()
-                            {
-                                old_chunks.insert((epoch, master, loc.chunk_id));
-                            }
-                        }
-                    }
-                    old_meta_keys.push(k.clone());
-                }
-            }
-        }
-        let mut cleanup_sync_err: Option<String> = None;
+        let dispute_cleanup = self.drain_dispute_unlinks().await?;
         if !old_meta_keys.is_empty() {
-            if let Some(store) = self.vetkd_slots.as_mut() {
-                for k in &old_meta_keys {
-                    store.remove(k);
-                }
-                if let Err(e) = self.sync_scoped().await {
-                    cleanup_sync_err = Some(format!("vetkd_slots sync: {e}"));
-                }
+            let store = self.vetkd_slots.as_mut().ok_or("missing vetKD slots")?;
+            for key in old_meta_keys {
+                store.remove(&key);
             }
+            self.sync_scoped().await.map_err(|e| {
+                format!("ROTATION_COMMITTED_VAULT_REOPEN_REQUIRED: vetkd_slots sync: {e}")
+            })?;
         }
-        if cleanup_sync_err.is_none() {
-            if let Ok(rt_store) = self.scoped_runtime_store() {
-                let old_rt_obs: Vec<SlotKey> = rt_store
-                    .keys()
-                    .filter(|k| {
-                        let raw: &[u8] = k.as_ref();
-                        raw[0] == OBSERVED
-                            && u64::from_be_bytes(raw[1..9].try_into().unwrap()) < new_epoch
-                    })
-                    .cloned()
-                    .collect();
-                if !old_rt_obs.is_empty() {
-                    if let Some(rt) = self.scoped_runtime_meta.as_mut() {
-                        for k in &old_rt_obs {
-                            rt.remove(k);
-                        }
-                        if let Err(e) = self.sync_scoped_runtime().await {
-                            cleanup_sync_err = Some(format!("scoped_runtime_meta sync: {e}"));
-                        }
-                    }
-                }
+        if !old_observations.is_empty() {
+            let runtime = self.scoped_runtime_meta.as_mut().ok_or("missing scoped runtime partition")?;
+            for key in old_observations {
+                runtime.remove(&key);
             }
-        }
-        if let Some(err) = cleanup_sync_err {
-            // `P2-3`: Never return `Ok(())` while `self.poisoned == true` after a failed
-            // post-commit Metadata sync — surface an explicit reopen-required error so the
-            // caller reopens the committed vault cleanly!
-            return Err(format!("ROTATION_COMMITTED_VAULT_REOPEN_REQUIRED: {err}"));
+            self.sync_scoped_runtime().await.map_err(|e| {
+                format!("ROTATION_COMMITTED_VAULT_REOPEN_REQUIRED: scoped_runtime_meta sync: {e}")
+            })?;
         }
         self.prune_closed_deliveries(|f| f.epoch < new_epoch)?;
-        self.unlink_slot_chunks(old_chunks.into_iter().collect())
-            .await
-            .map_err(|e| format!("ROTATION_COMMITTED_CLEANUP_PENDING: {e}"))?;
-        dispute_cleanup
+        self.unlink_slot_chunks(old_chunks.into_iter().collect()).await;
+        Ok(dispute_cleanup)
     }
 
     /// Scan live records, not the entire lifetime WAL. A missing or mismatched
@@ -3087,21 +3096,13 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .is_some()
     }
 
-    /// Call only after the new custody state has been committed to vault metadata.
-    pub(crate) async fn flush_committed_dispute_unlinks(&mut self) -> Result<(), String> {
-        self.flush_pending_dispute_unlinks().await.map_err(|error| {
-            let status = if self.is_poisoned() {
-                "ROTATION_COMMITTED_VAULT_REOPEN_REQUIRED"
-            } else {
-                "ROTATION_COMMITTED_CLEANUP_PENDING"
-            };
-            format!("{status}: dispute cleanup: {error}")
-        })
+    pub(crate) async fn flush_pending_dispute_unlinks(&mut self) -> Result<(), String> {
+        self.drain_dispute_unlinks().await?.finish()
     }
 
     /// Durably drains `PENDING_DISPUTE_UNLINKS_KEY` (`P2-6`), unlinking each archived prior-epoch
     /// `DISPUTE_INPUT` blob and clearing the `vault_meta` marker ONLY once every unlink succeeds.
-    pub(crate) async fn flush_pending_dispute_unlinks(&mut self) -> Result<(), String> {
+    async fn drain_dispute_unlinks(&mut self) -> Result<RotationCleanup, String> {
         self.check_not_poisoned()?;
         let Some(raw) = self
             .vault_meta
@@ -3110,12 +3111,17 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .get(&PENDING_DISPUTE_UNLINKS_KEY)
             .cloned()
         else {
-            return Ok(());
+            return Ok(RotationCleanup::Complete);
         };
         let keys: Vec<ByteArray<49>> = cbor2::from_slice(&raw)
             .map_err(|e| format!("invalid pending dispute unlinks metadata: {e}"))?;
         let mut first_err: Option<String> = None;
         for key in keys {
+            #[cfg(test)]
+            if FAIL_DISPUTE_INPUT_REMOVAL.with(|flag| flag.get()) {
+                first_err = Some("injected dispute input unlink failure".into());
+                continue;
+            }
             match self
                 .storage_ctx
                 .remove(&self.slot_blob_partition, Some(key.as_ref()))
@@ -3132,7 +3138,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             }
         }
         if let Some(err) = first_err {
-            return Err(err);
+            return Ok(RotationCleanup::PendingDisputeInputs(format!(
+                "ROTATION_COMMITTED_CLEANUP_PENDING: dispute cleanup: {err}"
+            )));
         }
         let mut meta = self.take_vault_meta()?;
         self.poisoned = true;
@@ -3147,11 +3155,11 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             Ok(meta) => {
                 self.vault_meta = Some(meta);
                 self.poisoned = false;
-                Ok(())
+                Ok(RotationCleanup::Complete)
             }
             Err(e) => {
                 self.poisoned = true;
-                Err(format!("sync cleared pending dispute unlinks failed: {e}"))
+                Err(format!("ROTATION_COMMITTED_VAULT_REOPEN_REQUIRED: sync cleared pending dispute unlinks failed: {e}"))
             }
         }
     }
@@ -3480,10 +3488,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 }
             }
         }
-        let chunks = self.unlink_slot_chunks(empty).await;
+        self.unlink_slot_chunks(empty).await;
         self.cleanup_expired_disputes(retired_runtime_keys.iter())
-            .await?;
-        chunks
+            .await
     }
 
     pub(super) fn check_scoped_reservation(
@@ -3736,6 +3743,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
 #[cfg(test)]
 std::thread_local! {
     static FAIL_CHUNK_REMOVAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_DISPUTE_INPUT_REMOVAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BEFORE_UNLINK_MARKER_SYNC: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -3905,12 +3913,10 @@ mod tests {
             }
             v.expire_imported_slots(160, Some((k, 64))).await.unwrap();
             FAIL_CHUNK_REMOVAL.with(|flag| flag.set(true));
-            let err = v
-                .expire_imported_slots(161 + qtn_core::threshold::ATTEMPT_TTL, None)
-                .await
-                .unwrap_err();
-            assert!(err.contains("VETKD_CHUNK_CLEANUP_PENDING"));
-            assert!(v.retry_slot_chunk_cleanup().await.is_err());
+            v.expire_imported_slots(161 + qtn_core::threshold::ATTEMPT_TTL, None)
+                .await.unwrap();
+            v.retry_slot_chunk_cleanup().await.unwrap();
+            assert!(v.has_pending_slot_chunk_cleanup());
             FAIL_CHUNK_REMOVAL.with(|flag| flag.set(false));
             assert_eq!(v.slot_blob_names().await.unwrap().len(), 3);
             drop(v);
@@ -3943,6 +3949,131 @@ mod tests {
                 .await
                 .is_err());
             eprintln!("page_expiry,65,1,{single_ns},{}", 8 + 63 * 20);
+        });
+    }
+
+    #[test]
+    fn chunk_cleanup_failure_never_stalls_checkpoint_or_reopen_and_rejects_tampered_expired_frame() {
+        let (data, rho, fixtures) = fixture_with_slots(1, 2);
+        deterministic::Runner::seeded(604).start(|ctx| async move {
+            let mut v = IsolatedSignerVault::create_with_rounds(
+                ctx.child("create"),
+                "cleanup_resilience",
+                data,
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            let (rep, f, b) = &fixtures[0];
+            let k = f.key_id;
+            let root = rep.public_anchor.anchor_commitment(1, 1).unwrap();
+            v.import_vetkd_master(&k, &rho, &root, rep).await.unwrap();
+            v.record_authorized(*f).await.unwrap();
+            v.record_frame_binding(f, b).await.unwrap();
+            let f2 = ConsumedNonceFrame {
+                primary_id: 2,
+                sub_slot: 2,
+                bitmap: 1,
+                ..*f
+            };
+            let b2 = VetKdDerivedBinding {
+                slot_id: 1,
+                session_id: 2,
+                retain_through: 101,
+                ..b.clone()
+            };
+            v.record_authorized(f2).await.unwrap();
+            v.record_frame_binding(&f2, &b2).await.unwrap();
+
+            // Inject persistent unlink failure while checkpointing past expiry (empties chunk 0).
+            // The checkpoint and watermark must still persist, and cold reopen must succeed.
+            FAIL_CHUNK_REMOVAL.with(|flag| flag.set(true));
+            v.checkpoint_master(102, [0xA5; 32], 2, 2, [0x33; 32], k.into())
+                .await
+                .unwrap();
+            assert_eq!(
+                v.verified_checkpoint().unwrap(),
+                Some((102, [0xA5; 32], 0, [0x33; 32]))
+            );
+            assert!(v.has_pending_slot_chunk_cleanup());
+            assert_eq!(v.slot_blob_names().await.unwrap().len(), 1);
+
+            // Authentic expired frame reports Ok(None); tampered/non-canonical frames fail closed.
+            assert!(v.frame_binding(f).unwrap().is_none());
+            assert!(v
+                .frame_binding(&ConsumedNonceFrame { bitmap: 99, ..*f })
+                .is_err());
+            assert!(v
+                .frame_binding(&ConsumedNonceFrame { sub_slot: 99, ..*f })
+                .is_err());
+            assert!(v
+                .frame_binding(&ConsumedNonceFrame { epoch: 9, ..*f })
+                .is_err());
+            assert!(v
+                .frame_binding(&ConsumedNonceFrame {
+                    request_digest: [0; 32].into(),
+                    ..*f
+                })
+                .is_err());
+            assert!(v
+                .frame_binding(&ConsumedNonceFrame {
+                    binding_digest: [0; 32].into(),
+                    ..*f
+                })
+                .is_err());
+
+            // Cold reopen with unlink still failing must succeed (never crash-loop dispute defense).
+            drop(v);
+            let mut v = IsolatedSignerVault::open_with_rounds(
+                ctx.child("reopen_blocked"),
+                "cleanup_resilience",
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            assert!(v.has_pending_slot_chunk_cleanup());
+            assert_eq!(v.slot_blob_names().await.unwrap().len(), 1);
+            v.retry_slot_chunk_cleanup().await.unwrap();
+            assert!(v.has_pending_slot_chunk_cleanup());
+
+            // Once the filesystem glitch clears, maintenance retry removes the orphan chunk.
+            FAIL_CHUNK_REMOVAL.with(|flag| flag.set(false));
+            v.retry_slot_chunk_cleanup().await.unwrap();
+            assert!(!v.has_pending_slot_chunk_cleanup());
+            assert!(v.slot_blob_names().await.unwrap().is_empty());
+
+            // Re-import into epoch 1 on a fresh vault and verify departed-signer erase prunes
+            // closed deliveries even when chunk unlink fails, then retry_slot_chunk_cleanup clears disk.
+            let (data2, rho2, fixtures2) = fixture_with_slots(1, 1);
+            let mut v2 = IsolatedSignerVault::create_with_rounds(
+                ctx.child("depart"),
+                "cleanup_depart",
+                data2,
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            let (rep2, frame2, _) = &fixtures2[0];
+            let k2 = frame2.key_id;
+            let root2 = rep2.public_anchor.anchor_commitment(1, 1).unwrap();
+            v2.import_vetkd_master(&k2, &rho2, &root2, rep2)
+                .await
+                .unwrap();
+            v2.record_authorized(*frame2).await.unwrap();
+            assert!(!v2.journal_index.derived.is_empty());
+            FAIL_CHUNK_REMOVAL.with(|flag| flag.set(true));
+            v2.erase_superseded_with_dispute_unlinks(b"pass", &[])
+                .await.unwrap();
+            assert!(v2.journal_index.derived.is_empty());
+            assert!(v2.has_pending_slot_chunk_cleanup());
+            assert_eq!(v2.slot_blob_names().await.unwrap().len(), 1);
+            FAIL_CHUNK_REMOVAL.with(|flag| flag.set(false));
+            v2.retry_slot_chunk_cleanup().await.unwrap();
+            assert!(!v2.has_pending_slot_chunk_cleanup());
+            assert!(v2.slot_blob_names().await.unwrap().is_empty());
         });
     }
 
@@ -4568,7 +4699,7 @@ mod tests {
                 ek, dk.clone(), &[0;32], &[], b"pass", &BTreeSet::from([[9;32]]), &BTreeMap::new()).await.is_err());
             assert_eq!(v.data.epoch, 1);
             v.rotate_finalized_scoped_batch(3, [7;32], BTreeMap::new(),
-                ek, dk, &[0;32], &[], b"pass", &BTreeSet::new(), &BTreeMap::new()).await.unwrap();
+                ek, dk, &[0;32], &[], b"pass", &BTreeSet::new(), &BTreeMap::new()).await.unwrap().finish().unwrap();
             assert_eq!(v.data.epoch, 3);
             drop(v);
             let reopened = IsolatedSignerVault::open_with_rounds(ctx.child("reader"),
@@ -4580,17 +4711,36 @@ mod tests {
 
     #[test]
     fn multi_master_cross_epoch_batch_handover_preserves_dispute_retention() {
-        run_batch_handover(false);
+        run_batch_handover(HandoverCase::Normal);
     }
 
     #[test]
     fn multi_master_cross_epoch_batch_handover_reports_post_commit_sync_failure() {
-        run_batch_handover(true);
+        run_batch_handover(HandoverCase::SyncFailure);
     }
 
-    fn run_batch_handover(fail_clear_sync: bool) {
+    #[test]
+    fn worker_rotation_and_pool_replenish_with_persistent_orphan() {
+        run_batch_handover(HandoverCase::WorkerOrphan);
+    }
+
+    #[test]
+    fn worker_rotation_preserves_dispute_proof_and_reports_pending_input_after_commit() {
+        run_batch_handover(HandoverCase::WorkerDispute);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum HandoverCase {
+        Normal,
+        SyncFailure,
+        WorkerOrphan,
+        WorkerDispute,
+    }
+
+    fn run_batch_handover(case: HandoverCase) {
         use fips203::traits::KeyGen as _;
         use qtn_core::pq_vetkd::reshare_pq_vetkd_committee_with_ids;
+        use crate::worker_rpc::maintenance_tests;
 
         let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(505);
         let books_e1 = setup_pairwise_prf_network(5, &mut rng);
@@ -4601,7 +4751,10 @@ mod tests {
             Zeroizing::new(vec![]),
             books_e1[&1].peer_seeds.clone(),
         );
-        let rho = [88u8; 32];
+        let worker_genesis = matches!(case, HandoverCase::WorkerOrphan | HandoverCase::WorkerDispute)
+            .then(maintenance_tests::template);
+        let rho = worker_genesis.as_ref().map_or([88; 32], |g| *g.vetkd_mpk.rho_a);
+        let mut records = Vec::new();
         let mut e1_reps = Vec::new();
         let mut e2_reps = Vec::new();
         let mut e2_k1_all = None;
@@ -4628,6 +4781,9 @@ mod tests {
             )
             .unwrap();
             assert_eq!(mpk.master_key_id().unwrap(), mpk2.master_key_id().unwrap());
+            if worker_genesis.is_some() {
+                records.push(maintenance_tests::record(&shares_e2, i + 1));
+            }
             if i == 1 {
                 e2_k1_all = Some(shares_e2.clone());
             }
@@ -4835,7 +4991,164 @@ mod tests {
                 .iter()
                 .map(|(kid, rep)| (*kid, rep.public_anchor.anchor_commitment(2, 1).unwrap(), rep))
                 .collect();
-            if fail_clear_sync {
+            if let Some(genesis) = worker_genesis {
+                use crate::worker_rpc::{read_frame, write_frame, Job, Reply};
+                let dir = std::env::temp_dir().join(format!(
+                    "qtn-worker-maintenance-{}-{}",
+                    std::process::id(),
+                    case as u8
+                ));
+                let masters = dir.join("masters");
+                std::fs::create_dir_all(&masters).unwrap();
+                let mut next = v.data.clone();
+                next.epoch = 2;
+                next.share_salt = [0x77; 32].into();
+                next.kem_ek = new_kem_ek.to_vec().into();
+                next.kem_dk = new_kem_dk.to_vec().into();
+                next.pairwise_seeds = new_seeds
+                    .iter()
+                    .map(|(&id, seed)| (id, (*seed).into()))
+                    .collect();
+                for (id, share) in &e2_reps {
+                    let mut candidate = next.clone();
+                    candidate.vetkd_mp12_payload = Some(
+                        try_replica_vetkd_share_to_vault_bytes(share)
+                            .unwrap()
+                            .to_vec()
+                            .into(),
+                    );
+                    let path = masters.join(format!("epoch-2-{}.vault", hex::encode(id)));
+                    std::fs::write(path, encrypt_vault_bytes(&candidate, b"pass", 50).unwrap()).unwrap();
+                }
+                let network = maintenance_tests::certified_worker(
+                    ctx.child("validator"),
+                    genesis,
+                    &next,
+                    records,
+                    &dir,
+                )
+                .await;
+                let orphan = (1, [0xAA; 32], 31);
+                if case == HandoverCase::WorkerOrphan {
+                    v.write_slot_chunk_blob(orphan.0, orphan.2, &orphan.1, vec![1])
+                        .await
+                        .unwrap();
+                    FAIL_CHUNK_REMOVAL.with(|flag| flag.set(true));
+                    v.unlink_slot_chunks(vec![orphan]).await;
+                    assert!(v.has_pending_slot_chunk_cleanup());
+                } else {
+                    FAIL_DISPUTE_INPUT_REMOVAL.with(|flag| flag.set(true));
+                }
+                let mut request = Vec::new();
+                write_frame(&mut request, &Job::ReconcileRotation).unwrap();
+                let mut output = Vec::new();
+                network
+                    .worker
+                    .serve(&mut v, b"pass", request.as_slice(), &mut output)
+                    .await
+                    .unwrap();
+                let reply: Reply =
+                    cbor2::from_slice(&read_frame(&mut output.as_slice()).unwrap().unwrap()).unwrap();
+                assert_eq!(
+                    v.data.epoch,
+                    2,
+                    "worker refusal: {:?}",
+                    match &reply {
+                        Reply::Refused { reason } => Some(reason),
+                        _ => None,
+                    }
+                );
+                assert_eq!(v.installed_master_ids().unwrap().len(), 3);
+                assert!(masters.read_dir().unwrap().next().is_none());
+                assert!(v.read_dispute_blob(DISPUTE_PROOF, &e1_frame).await.is_ok());
+                if case == HandoverCase::WorkerDispute {
+                    assert!(
+                        matches!(reply, Reply::Refused { reason } if reason.contains("dispute cleanup"))
+                    );
+                    assert!(v.has_pending_dispute_unlinks());
+                    assert!(!v.has_pending_slot_chunk_cleanup());
+                    assert!(v.read_dispute_blob(DISPUTE_INPUT, &e1_frame).await.is_ok());
+                    FAIL_DISPUTE_INPUT_REMOVAL.with(|flag| flag.set(false));
+                } else {
+                    assert!(matches!(reply, Reply::Status { node: 1, .. }));
+                    assert!(v.has_pending_slot_chunk_cleanup());
+                    // A second holder state has staged the extension 3 -> 4 that L1 already finalized.
+                    let mut pool = IsolatedSignerVault::create_with_rounds(
+                        ctx.child("pool"),
+                        "refill-worker",
+                        next,
+                        b"pass",
+                        50,
+                    )
+                    .await
+                    .unwrap();
+                    let (id, full) = &e2_reps[0];
+                    let mut initial = full.clone();
+                    initial.perturbation_pool.remove(&3);
+                    initial.public_anchor.perturb_commitments.remove(&3);
+                    initial.public_anchor.pool_v_off_packed.remove(&3);
+                    let base = initial.public_anchor.anchor_commitment(2, 1).unwrap();
+                    let target = full.public_anchor.anchor_commitment(2, 1).unwrap();
+                    pool.import_vetkd_master(id, &rho, &base, &initial)
+                        .await
+                        .unwrap();
+                    pool.stage_imported_master_slots(
+                        id,
+                        &rho,
+                        3,
+                        4,
+                        &target,
+                        network.pool_outputs[id],
+                        full,
+                    )
+                    .await
+                    .unwrap();
+                    pool.write_slot_chunk_blob(orphan.0, orphan.2, &orphan.1, vec![2])
+                        .await
+                        .unwrap();
+                    pool.unlink_slot_chunks(vec![orphan]).await;
+                    network
+                        .worker
+                        .reconcile_pool(&mut pool, b"pass")
+                        .await
+                        .unwrap();
+                    assert_eq!(pool.imported_commitment(id).unwrap(), target);
+                    assert!(pool.has_scoped_slot(2, 3, id) && pool.staged_master_ids().unwrap().is_empty());
+                    assert!(pool.has_pending_slot_chunk_cleanup());
+                    // An unreadable staged index prevents proving that a blob is orphaned.
+                    let damaged = address(STAGED_MASTER_INDEX, 2, 0, id);
+                    pool.vetkd_slots.as_mut().unwrap().put(damaged.clone(), vec![0]);
+                    pool.sync_scoped().await.unwrap();
+                    let error = network.worker.reconcile_pool(&mut pool, b"pass").await.unwrap_err();
+                    assert!(error.contains("invalid vetKD slot index header"), "{error}");
+                    assert!(pool.has_pending_slot_chunk_cleanup());
+                    pool.vetkd_slots.as_mut().unwrap().remove(&damaged);
+                    pool.sync_scoped().await.unwrap();
+                    FAIL_CHUNK_REMOVAL.with(|flag| flag.set(false));
+                    network
+                        .worker
+                        .reconcile_pool(&mut pool, b"pass")
+                        .await
+                        .unwrap();
+                    assert!(!pool.has_pending_slot_chunk_cleanup());
+                    assert!(pool.has_scoped_slot(2, 3, id));
+                }
+                output.clear();
+                network
+                    .worker
+                    .serve(&mut v, b"pass", request.as_slice(), &mut output)
+                    .await
+                    .unwrap();
+                let retry: Reply =
+                    cbor2::from_slice(&read_frame(&mut output.as_slice()).unwrap().unwrap()).unwrap();
+                assert!(matches!(retry, Reply::Status { node: 1, .. }));
+                assert!(!v.has_pending_slot_chunk_cleanup() && !v.has_pending_dispute_unlinks());
+                assert!(v.read_dispute_blob(DISPUTE_INPUT, &e1_frame).await.is_err());
+                assert!(v.read_dispute_blob(DISPUTE_PROOF, &e1_frame).await.is_ok());
+                std::fs::remove_dir_all(dir).unwrap();
+                return;
+            }
+            if case == HandoverCase::SyncFailure {
                 let faults = ctx.storage_fault_config();
                 BEFORE_UNLINK_MARKER_SYNC.with(|hook| {
                     hook.replace(Some(Box::new(move || {
@@ -4850,7 +5163,7 @@ mod tests {
                     2, [0x77; 32], new_seeds, new_kem_ek, new_kem_dk, &rho, &full, b"pass",
                 )
                 .await;
-            if fail_clear_sync {
+            if case == HandoverCase::SyncFailure {
                 assert!(result
                     .unwrap_err()
                     .contains("ROTATION_COMMITTED_VAULT_REOPEN_REQUIRED"));
@@ -6367,6 +6680,71 @@ mod tests {
                 v.stored_legacy_owner(b0.session_id).unwrap(),
                 Some(f0.key_id)
             );
+        });
+    }
+
+    #[test]
+    fn mixed_legacy_and_scoped_expiry_finishes_before_checkpoint_despite_failed_unlink() {
+        let (data, rho, keys) = fixture(2);
+        deterministic::Runner::seeded(656).start(|ctx| async move {
+            let mut v = IsolatedSignerVault::create_with_rounds(
+                ctx.child("writer"),
+                "mixed-expiry",
+                data,
+                b"pass",
+                50,
+            )
+            .await
+            .unwrap();
+            let (_, first, binding) = &keys[0];
+            let legacy = ConsumedNonceFrame {
+                primary_id: 7,
+                ..*first
+            };
+            let old_binding = VetKdDerivedBinding {
+                session_id: 7,
+                ..binding.clone()
+            };
+            // Persist the layout written by a legacy holder before it switched to scoped custody.
+            v.append_and_sync_frame(legacy).await.unwrap();
+            v.write_legacy_binding(&old_binding, Some(legacy.key_id))
+                .await
+                .unwrap();
+            v.write_dispute_blob(DISPUTE_PROOF, &legacy, b"retained evidence")
+                .await
+                .unwrap();
+            drop(v);
+            let mut v = IsolatedSignerVault::open_with_rounds(
+                ctx.child("migrated"), "mixed-expiry", b"pass", 50,
+            ).await.unwrap();
+            assert_eq!(v.find_legacy_reservation(&old_binding).unwrap(), Some(legacy));
+            let (rep, scoped, binding) = &keys[1];
+            let anchor = rep.public_anchor.anchor_commitment(1, 1).unwrap();
+            v.import_vetkd_master(&scoped.key_id, &rho, &anchor, rep)
+                .await
+                .unwrap();
+            v.record_authorized(*scoped).await.unwrap();
+            v.record_frame_binding(scoped, binding).await.unwrap();
+
+            v.checkpoint(101, [1; 32], 0, [7; 32]).await.unwrap();
+            assert!(v.read_legacy_binding(7).unwrap().is_some());
+            FAIL_CHUNK_REMOVAL.with(|flag| flag.set(true));
+            v.checkpoint(102, [2; 32], 0, [7; 32]).await.unwrap();
+            assert_eq!(v.verified_checkpoint().unwrap().unwrap().0, 102);
+            assert!(v.has_pending_slot_chunk_cleanup());
+            assert!(v.read_legacy_binding(7).unwrap().is_none());
+            assert!(v.stored_legacy_owner(7).unwrap().is_none());
+            assert!(v.read_dispute_blob(DISPUTE_PROOF, &legacy).await.is_err());
+            assert!(v.frame_binding(scoped).unwrap().is_none());
+            drop(v);
+            let mut v =
+                IsolatedSignerVault::open_with_rounds(ctx.child("reader"), "mixed-expiry", b"pass", 50)
+                    .await
+                    .unwrap();
+            assert!(v.read_legacy_binding(7).unwrap().is_none());
+            FAIL_CHUNK_REMOVAL.with(|flag| flag.set(false));
+            v.checkpoint(102, [2; 32], 0, [7; 32]).await.unwrap();
+            assert!(v.slot_blob_names().await.unwrap().is_empty());
         });
     }
 

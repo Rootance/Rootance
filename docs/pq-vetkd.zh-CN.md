@@ -297,6 +297,10 @@ cargo run --release -p qtn-cli -- vetkd timelock-decrypt \
 | [`crates/qtn-core/src/vetkd_protocol.rs`](../crates/qtn-core/src/vetkd_protocol.rs) | 门限提取会话状态机、`VetKdSelfTestAttestation` 激活自检与密态份额聚合 |
 | [`crates/qtn-zk/src/vetkd_share.rs`](../crates/qtn-zk/src/vetkd_share.rs) | `112 × 4,096` Plonky3 `KoalaBear` `VetKdExtractShareAir`（`58` 查询 Proven Johnson-Bound 争议证明电路） |
 
+补池或换届终局后，即使无引用槽位分块暂时删不掉，签名者也能启用新状态。检查点同时清理在该高度到期的旧 K0 记录。私有争议输入另有持久化删除队列。新届次提交后若删除失败，worker 会报告清理待完成，重试成功后再确认就绪。[签名者存储与恢复](storage-architecture-rfc.zh-CN.md)
+
+在 Apple M1 Pro 上以 test 配置复测提交 9e2e1b1，回放 4,096 帧 WAL 的重开耗时为 16.37 ms，含一份争议证明归档的三主钥换届耗时为 4.066 s。两项各测一次。另起七个独立进程复测 WAL 重开，中位数为 1.81 ms，范围为 1.59 至 11.43 ms。 [测量数据与原始日志](research/pq-vetkd/runs/2026-12-20/worker-cleanup/)
+
 ---
 
 ## 7. 当前原型边界与主网上线安全门禁

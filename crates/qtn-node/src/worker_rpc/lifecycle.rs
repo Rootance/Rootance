@@ -584,7 +584,7 @@ impl WorkerNetwork {
         fresh.still_fresh()?;
         v.checkpoint(h, d, 0, scope).await?;
         let rho = &self.genesis.vetkd_mpk.rho_a;
-        if rotating {
+        let rotation_cleanup = if rotating {
             let data = &transport_only
                 .as_ref()
                 .or_else(|| prepared.first().map(|p| &p.input))
@@ -621,8 +621,10 @@ impl WorkerNetwork {
                 &live,
                 &retired,
             )
-            .await?;
-        }
+            .await?
+        } else {
+            crate::signer_vault::RotationCleanup::Complete
+        };
         for p in &prepared {
             if !rotating {
                 v.import_vetkd_master(&p.id, rho, &p.anchor, &p.share)
@@ -636,6 +638,7 @@ impl WorkerNetwork {
         if let Some(input) = transport_only {
             input.cleanup()?;
         }
+        rotation_cleanup.finish()?;
         let ready_check = (v.data.epoch == state.epoch && fresh.still_fresh().is_ok())
             .then(|| self.evaluate_scoped_ready(v, &fresh, &current, &state, &now, &reg));
         Ok(ScopedLifecycleSummary {

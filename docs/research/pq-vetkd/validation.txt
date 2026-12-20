@@ -293,9 +293,40 @@ The client returned the original response and the listener observed no second
 request. The test passed in 92.028 s. The final workspace check including this
 test passed with zero warnings. This test adds no production code.
 
-The PDF includes the four versioned datasets, raw transcripts, integrity
+The paper at 8c2b810 included the four versioned datasets, raw transcripts, integrity
 inventories and analysis code in pq-vetkd-reproduction.zip. Its extracted
 tables and 256 independent arithmetic-vector results were verified offline.
 
 Engineering corrections, regression testing and experimental verification:
 OpenAI Codex <codex@openai.com>
+
+Worker maintenance performance repeat (9e2e1b1)
+Source and fixture: 9e2e1b1cc4d05484328c345789a9ad0721ff67e1 (clean code, --timings-only).
+Apple M1 Pro, 16 GiB, macOS 27.3 (26C62), arm64. Rust 1.99.1 test profile.
+Two build jobs, two Rayon threads, one test process at a time.
+Offline encryption/decryption median 51.69/59.88 us. The 2/10 ms RTT medians from preparation complete through recovery were 212.55/463.39 ms over four runs each.
+Five 65-slot imports 556.27 ms. A 4,096-frame WAL reopened in 16.37 ms. The first single-slot expiry took 178.5 us and re-encoded 1268 bytes. The 47 staged expiries had median 212.7 us and nearest-rank p95 423.2 us.
+Three-master handover including one retained proof: 4.066 s, 473086 proof bytes, 807.0 MiB process peak. Single-slot 3/5 refill cold/cached: 106.755/4.821 s, one observation each.
+Validation used a certified loopback worker, injected storage faults, a cold replay of mixed-format evidence and a real CLI process. The recorder observed zero POSTs for 11 invalid argument sets and one POST for the valid control.
+The four earlier inventories cover 63 files. The performance-only repeat covers another 26. Run verify_artifacts.py --crlf-checkout at the paper revision to verify both sets and compare the PDF attachment byte for byte.
+Engineering corrections, performance collection and revision of Appendix A: OpenAI Codex <codex@openai.com>
+
+Supplementary WAL repeat at 9e2e1b1, same qtn_node test executable as the main collection.
+Select qtn_node from cargo test --locked --no-run --message-format=json-render-diagnostics -p qtn-core --lib -p qtn-node -p qtn-mpc.
+Launch it seven times sequentially with RAYON_NUM_THREADS=2 and arguments --exact signer_vault::masters::tests::multi_master_streaming_replay_keeps_all_three_tombstones --nocapture --test-threads=1.
+Raw rows (frames, reopen time in ns, bitmap words), in run order:
+wal_replay,4096,11427208,194
+wal_replay,4096,1812833,194
+wal_replay,4096,1592667,194
+wal_replay,4096,1633167,194
+wal_replay,4096,2297208,194
+wal_replay,4096,1666083,194
+wal_replay,4096,1918917,194
+Seven additional WAL reopens in fresh processes had a median of 1.81 ms and a range of 1.59–11.43 ms.
+
+Artifact verification at the paper revision
+Rebuilt CSVs from the archived raw logs: original 1, review-base 4, current 12, final-cli 12, worker-cleanup 12. All matched. The recorded SHA-256 of the collector matches the benchmark.py blob at its source commit.
+A separate checkout at 9e2e1b1 with core.autocrlf=true retained the four historical inventories byte for byte (3 + 8 + 26 + 26). Its root README used CRLF. A negative PDF check detected a one-byte change confined to analyze.py.
+13 targeted regressions passed. The expanded run passed all 60 selected tests in 347.700 s, including the missing-factor refill, worker rotation and pool promotion, post-commit cleanup refusal, same-height legacy expiry and signed-order argument validation.
+Expanded filter: test(/^signer_vault::/) | test(/^worker_rpc::pool::/) | test(/^worker_rpc::lifecycle::/) | package(qtn-cli), with -p qtn-node -p qtn-cli --lib --bin qtn-cli --test threshold_order --test-threads=1.
+cargo check --locked --workspace --all-targets completed with zero warnings. The paper publishes the analysis sources, LF attributes, raw records and checksums in one PDF attachment.

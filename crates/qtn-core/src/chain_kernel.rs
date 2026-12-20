@@ -5717,7 +5717,9 @@ impl QuantumTrustChain {
                     .map(|(_, t)| t)
                     .unwrap_or(self.vetkd_mpk.threshold)
                     .max(1);
-                self.check_beacon_route_change(rec.purpose)?;
+                if rec.status == MasterLifecycleStatus::Active {
+                    self.check_beacon_route_change(rec.purpose)?;
+                }
                 BeaconOpPreflightKind::TransitionVetKdMasterStatus {
                     chain_height: self.height,
                     current_status: rec.status,
@@ -6000,7 +6002,9 @@ impl QuantumTrustChain {
             .get(key_id)
             .ok_or("UNKNOWN_VETKD_MASTER")?;
         let current_status = record.status;
-        self.check_beacon_route_change(record.purpose)?;
+        if current_status == MasterLifecycleStatus::Active {
+            self.check_beacon_route_change(record.purpose)?;
+        }
         let has_open_orders = self.has_vetkd_open_orders(key_id);
         match (current_status, new_status) {
             (MasterLifecycleStatus::Active, MasterLifecycleStatus::ExtractOnly { sunset_height }) => {

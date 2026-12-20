@@ -52,7 +52,7 @@ def prepare_control(tree, revision=CONTROL):
     (tree / VAULT).write_text(before[:a] + "".join(cases) + before[b:])
 
 
-def measure(tree, dest, revision=None):
+def measure(tree, dest, revision=None, timings_only=False):
     env = dict(os.environ, CARGO_BUILD_JOBS="2", RAYON_NUM_THREADS="2")
     if revision:
         cache = Path(env.get("QTN_BENCH_CACHE", tree)).resolve()
@@ -85,6 +85,8 @@ def measure(tree, dest, revision=None):
         ("sweep", "qtn_node", [SWEEP_TEST, "--ignored"]),
         ("vault", "qtn_node", [CHUNK_TEST]),
     ]
+    if timings_only:
+        cases[0][2].extend(["--skip", "rounding_study"])
     if revision == ORIGINAL:
         cases = cases[:1]
     if not revision:
@@ -121,7 +123,11 @@ if __name__ == "__main__":
     source.add_argument("--control", action="store_true", help="Test the archived 1336420 control")
     source.add_argument("--original", action="store_true", help="Test the archived c78840a baseline")
     parser.add_argument("--output", type=Path, required=True, help="Empty directory for raw logs")
+    parser.add_argument("--timings-only", action="store_true",
+                        help="Repeat the current production timing suite without the experimental rounding study")
     args = parser.parse_args()
+    if args.timings_only and (args.control or args.original):
+        parser.error("--timings-only applies to the current implementation")
     dest = args.output.resolve()
     dest.mkdir(parents=True, exist_ok=True)
     if any(dest.iterdir()):
@@ -140,6 +146,8 @@ if __name__ == "__main__":
     ))
     if not revision:
         manifest["fixture"] = manifest["source"]
+    if args.timings_only:
+        manifest["timings_only"] = True
     (dest / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     if revision:
         with tempfile.TemporaryDirectory(prefix="qtn-vetkd-control-") as scratch:
@@ -147,4 +155,4 @@ if __name__ == "__main__":
             prepare_control(tree, revision)
             measure(tree, dest, revision)
     else:
-        measure(ROOT, dest)
+        measure(ROOT, dest, timings_only=args.timings_only)

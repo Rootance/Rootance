@@ -53,7 +53,7 @@ mod material;
 mod slots;
 #[path = "signer_vetkd_masters.rs"]
 mod masters;
-pub(crate) use masters::{DisputeInput, StagedMasterPoolInfo};
+pub(crate) use masters::{DisputeInput, RotationCleanup, StagedMasterPoolInfo};
 
 const VAULT_MAGIC: &[u8; 8] = b"QTNVLT21";
 const VAULT_FORMAT_VERSION: u16 = 27;
@@ -364,6 +364,18 @@ impl JournalIndex {
         self.sessions
             .get(&(key, sid / 64))
             .is_some_and(|word| word & (1 << (sid % 64)) != 0)
+    }
+
+    fn use_spent(&self, key: [u8; 32], sub_slot: u32) -> bool {
+        self.uses
+            .get(&(key, sub_slot / 64))
+            .is_some_and(|word| word & (1u64 << (sub_slot % 64)) != 0)
+    }
+
+    fn slot_spent(&self, key: [u8; 32], epoch: u64, slot_id: u32) -> bool {
+        self.slots
+            .get(&(key, epoch, slot_id / 64))
+            .is_some_and(|word| word & (1u64 << (slot_id % 64)) != 0)
     }
 
     fn forget_delivery(&mut self, epoch: u64, key: [u8; 32], slot: u32) {
@@ -2156,9 +2168,10 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.legacy_owner = None;
         self.data = blank;
         self.poisoned = false;
-        self.erase_vetkd_epoch(self.data.epoch).await?;
         let epoch = self.data.epoch;
-        self.prune_closed_deliveries(|f| f.epoch == epoch)
+        let erase_res = self.erase_vetkd_epoch(epoch).await;
+        self.prune_closed_deliveries(|f| f.epoch == epoch)?;
+        erase_res
     }
 
     pub(crate) fn swap_staged(&mut self) -> Result<(), String> {
@@ -2240,8 +2253,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.staged = None;
         self.staged_legacy_owner = None;
         self.poisoned = false;
-        self.erase_vetkd_epoch(epoch).await?;
-        self.prune_closed_deliveries(|f| f.epoch == epoch)
+        let erase_res = self.erase_vetkd_epoch(epoch).await;
+        self.prune_closed_deliveries(|f| f.epoch == epoch)?;
+        erase_res
     }
 
     /// Phase 4 Epoch Rotation & Old-Epoch Erasure (`RFC-001` §2.2 & `RFC-002` §6.3):
@@ -2402,20 +2416,21 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             }
         }
 
-        if pending.is_some() {
+        let erase_res = if pending.is_some() {
             self.staged_legacy_owner = next_owner;
             self.staged = Some(next);
+            self.poisoned = false;
+            Ok(())
         } else {
             self.cached_vetkd_share = None;
             self.legacy_owner = next_owner;
             self.data = next;
-            self.erase_vetkd_epoch(new_epoch - 1).await?;
-        }
-        self.poisoned = false;
-        if pending.is_none() {
+            self.poisoned = false;
+            let res = self.erase_vetkd_epoch(new_epoch - 1).await;
             self.prune_closed_deliveries(|f| f.epoch < new_epoch)?;
-        }
-        Ok(())
+            res
+        };
+        erase_res
     }
 }
 

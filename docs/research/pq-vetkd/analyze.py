@@ -30,12 +30,15 @@ OPS = {"raw_id": 32, "clone": 1024, "raw_enc": 32, "enc": 256, "dec": 256}
 ID_PATHS = {"shared": 32, "equal_bytes": 32, "uncached": 32}
 
 
-def capture(log, label):
+def capture(log, label, timings_only=False):
     source = log.read_text(encoding="utf-8")
-    n = 2 if label == "original" else 3
+    n = 2 if label == "original" or timings_only else 3
     assert f"test result: ok. {n} passed; 0 failed" in source
     counts = re.findall(r"rounding,(\d+,\d+,\d+,\d+,\d+,\d+)", source)
-    assert counts == (ROOT / "rounding.csv").read_text().splitlines()[1:]
+    if timings_only:
+        assert label == "current" and not counts
+    else:
+        assert counts == (ROOT / "rounding.csv").read_text().splitlines()[1:]
     files = {}
     for tag, suffix, ops in [("timing", "", OPS), ("id_path", "-id", ID_PATHS)]:
         if label == "original" and tag == "id_path":
@@ -253,7 +256,7 @@ def dataset_files(directory, label, manifest):
     assert (manifest["source"], manifest["fixture"]) == expected
     assert manifest["profile"] == "test"
     assert [manifest[k] for k in ("build_jobs", "rayon_threads", "test_threads")] == [2, 2, 1]
-    files = capture(log_path(directory, "crypto"), label)
+    files = capture(log_path(directory, "crypto"), label, manifest.get("timings_only", False))
     if label != "original":
         files.update(capture_storage(directory, label))
     return files
@@ -261,10 +264,10 @@ def dataset_files(directory, label, manifest):
 
 def checksums(directory):
     entries = []
-    for path in sorted(directory.rglob("*")):
+    for path in sorted(directory.rglob("*"), key=lambda p: p.relative_to(directory).as_posix()):
         if path.is_file() and path.name != "SHA256SUMS":
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
-            entries.append(f"{digest}  {path.relative_to(directory)}\n")
+            entries.append(f"{digest}  {path.relative_to(directory).as_posix()}\n")
     return "".join(entries)
 
 
@@ -285,21 +288,22 @@ if __name__ == "__main__":
         DATA = args.output
         DATA.mkdir(parents=True, exist_ok=False)
         for name, content in files.items():
-            (DATA / name).write_text(content, encoding="utf-8")
+            (DATA / name).write_bytes(content.encode("utf-8"))
         (DATA / "manifest.json").write_bytes(manifest_path.read_bytes())
         raw_dir = DATA / "raw"
         raw_dir.mkdir()
         for path in sorted(args.capture.glob("*.log")):
             if path.name != "build.log":
                 (raw_dir / (path.stem + ".txt")).write_bytes(path.read_bytes())
-        (DATA / "SHA256SUMS").write_text(checksums(DATA))
+        (DATA / "SHA256SUMS").write_bytes(checksums(DATA).encode("utf-8"))
         report(args.label)
     else:
         rounding()
         cache_storage()
         datasets = [(name, name) for name in ("original", "review-base", "current")]
-        if (args.datasets / "final-cli").is_dir():
-            datasets.append(("final-cli", "current"))
+        for repeat in ("final-cli", "worker-cleanup"):
+            if (args.datasets / repeat).is_dir():
+                datasets.append((repeat, "current"))
         for directory, label in datasets:
             DATA = args.datasets / directory
             assert (DATA / "SHA256SUMS").read_text() == checksums(DATA)
