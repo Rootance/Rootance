@@ -199,6 +199,9 @@ impl<'a> AppDerivation<'a> {
         registered: Option<&VetKdMasterRecord>,
         k0_active: bool,
     ) -> Result<(), String> {
+        if schedule.is_some_and(|q| q.derivations_paused(height)) {
+            return Err("G2_DERIVATIONS_PAUSED".into());
+        }
         if self.target.ns_owner.is_ra()
             && (!schedule.is_some_and(|q| q.q3_active(height)) || registered.is_none())
         {
@@ -232,10 +235,26 @@ impl<'a> AppDerivation<'a> {
     pub fn authorize(
         &self,
         now: u64,
+        row: impl FnMut(&Hash256) -> Result<Option<AppValue>, String>,
+        identity: impl FnMut(&str) -> Result<Option<AccountId>, String>,
+    ) -> Result<(), String> {
+        self.authorize_at(None, 0, false, now, row, identity)
+    }
+    /// The caller must first authenticate the master and the GLOBAL schedule
+    /// at this same height. Legacy and K0 orders never gain a G2 grant.
+    pub fn authorize_at(
+        &self,
+        schedule: Option<QvspEconomics>,
+        height: u64,
+        named: bool,
+        now: u64,
         mut row: impl FnMut(&Hash256) -> Result<Option<AppValue>, String>,
         mut identity: impl FnMut(&str) -> Result<Option<AccountId>, String>,
     ) -> Result<(), String> {
-        let target = load_spec(&self.target, &mut row)?;
+        if schedule.is_some_and(|q| q.derivations_paused(height)) {
+            return Err("G2_DERIVATIONS_PAUSED".into());
+        }
+        let target = load_spec(&self.target, &mut row, false)?;
         let guard = target
             .vetkd_read_guard
             .as_ref()
@@ -268,11 +287,14 @@ impl<'a> AppDerivation<'a> {
                         expected_instance_id: *expected_instance_id,
                         expected_policy_seq: *expected_policy_seq,
                     };
-                    let mode = if col == self.target {
-                        &target.mutation_mode
+                    let dependent;
+                    let descriptor = if col == self.target {
+                        &target
                     } else {
-                        &load_spec(&col, &mut row)?.mutation_mode
+                        dependent = load_spec(&col, &mut row, true)?;
+                        &dependent
                     };
+                    let mode = &descriptor.mutation_mode;
                     let rec = match row(key)? {
                         Some(AppValue::Record(v)) => {
                             if v.record.revocable != (*mode == MutationMode::RevocableClaim)
@@ -285,6 +307,43 @@ impl<'a> AppDerivation<'a> {
                         None => None,
                         _ => return Err("expected formal application record".into()),
                     };
+                    if let Some(b) = &descriptor.module {
+                        let r = rec.as_ref().ok_or("missing grant")?;
+                        let p = GovernanceProposal::decode(&r.record)?;
+                        let GovernanceAction::SignalingOrDecryptGrant {
+                            authorized_subject,
+                            scope_or_sub_id_prefix: prefix,
+                            ..
+                        } = &p.action
+                        else {
+                            return Err("not a decrypt grant".into());
+                        };
+                        if !named
+                            || !schedule.is_some_and(|q| {
+                                q.q2_active(height)
+                                    && q.g2_at(p.created_height).is_some()
+                                    && p.created_height <= height
+                            })
+                            || self.target.ns_owner != col.ns_owner
+                            || col.ns_owner.is_gov()
+                            || b.role != ModuleRole::Proposals
+                            || r.instance_id != descriptor.instance_id
+                            || r.record_key.as_slice() != p.id.to_be_bytes()
+                            || p.config_instance != b.config_instance
+                            || p.status != GOV_EXECUTED
+                            || now < p.executable_after_unix_ms
+                            || !r.record.active_at(now)
+                            || *authorized_subject != self.caller
+                            || prefix.is_empty()
+                            || !self
+                                .suffix
+                                .split_once('/')
+                                .is_some_and(|(name, suffix)| name == prefix && !suffix.is_empty())
+                            || !matches!(node,GuardNode::DepRecordActive{expected_schema_id:Some(id),..} if **id==GOV_PROPOSAL_SCHEMA)
+                        {
+                            return Err("invalid, cancelled or unbound G2 decrypt grant".into());
+                        }
+                    }
                     slots.insert(*dep_idx, (col, rec));
                 }
                 _ => {}
@@ -328,12 +387,13 @@ impl<'a> AppDerivation<'a> {
 fn load_spec(
     target: &CollectionRef,
     row: &mut impl FnMut(&Hash256) -> Result<Option<AppValue>, String>,
+    dependency: bool,
 ) -> Result<AppCollectionSpec, String> {
     let Some(AppValue::Collection(v)) = row(&target.key()?)? else {
         return Err("missing application collection".into());
     };
     let s = v.spec;
-    if s.module.is_some() || s.bound_weight_slot.is_some() {
+    if (s.module.is_some() && !dependency) || s.bound_weight_slot.is_some() || s.ns_owner.is_gov() {
         return Err("G1 cannot authorize conditional derivation".into());
     }
     if s.ns_owner != target.ns_owner
@@ -366,13 +426,18 @@ pub fn active_identity_owner(
 impl AppDerivation<'_> {
     pub(crate) fn check_overlay(
         &self,
+        schedule: Option<QvspEconomics>,
+        named: bool,
         height: u64,
         now: u64,
         apps: &OverlayMap<'_, Hash256, AppValue>,
         identities: &OverlayMap<'_, String, crate::identity::IdentityRegistration>,
         certs: &OverlayMap<'_, Hash256, crate::mtc_plants::CtCertRecord>,
     ) -> Result<(), String> {
-        self.authorize(
+        self.authorize_at(
+            schedule,
+            height,
+            named,
             now,
             |k| Ok(apps.get(k).cloned()),
             |uri| {

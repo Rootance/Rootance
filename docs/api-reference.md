@@ -280,7 +280,7 @@ qvsp-request = {
   4 => [*4 qvsp-ref],   ; one collection per formal read key in slot order
   5 => uint             ; max_debit_gas, fee plus net new lock from the sender
 }
-qvsp-owner = { "Account": { 1 => account } } / { "SystemAuthority": { 2 => "ra" / "ii-portal" } }
+qvsp-owner = { "Account": { 1 => account } } / { "SystemAuthority": { 2 => "ra" / "ii-portal" / "gov" } }
 qvsp-ref = { 1 => qvsp-owner, 2 => tstr, 3 => uint, 4 => uint }
 qvsp-action = { "CreateAppCollection": { 1 => qvsp-mode, 2 => "RecordCreatorPayer" / "CollectionVault", 3 => uint, ? 16 => org-template } }
             / { "ManageCollectionBond": { 4 => uint, 5 => bool } }
@@ -299,14 +299,18 @@ qvsp-action = { "CreateAppCollection": { 1 => qvsp-mode, 2 => "RecordCreatorPaye
 gov-command = { "CreateMemberCollection": { 150 => 0..7, 151 => uint } }
             / { "InstallAppModule": { 151 => uint, 152 => gov-config } }
             / { "SetGovernanceMember": { 153 => account, 154 => uint / null, 155 => uint } }
-            / { "SubmitGovernanceProposal": { 156 => uint, 157 => gov-action, 158 => 1..9995 } }
+            / { "SubmitGovernanceProposal": { 156 => uint, 157 => gov-action, 158 => 0..9995 } }
             / { "CastGovernanceVote": { 159 => gov-ref, 160 => gov-role, 161 => gov-choice } }
             / { "ExecuteGovernanceProposal": { 159 => gov-ref } }
             / { "VetoOrCancelGovernanceProposal": { 159 => gov-ref } }
             / { "PruneGovernanceProposal": { 156 => uint, 162 => [*16 bstr .size 42] } }
+            / { "SubmitTrackAComplianceReview": { 159 => gov-ref, 163 => bool } }
+            / { "CompleteGovCredentialRotation": { 159 => gov-ref, 164 => [1*4 credential] } }
+            / { "CompleteDacmeRosterUpdate": { 159 => gov-ref, 165 => {1*64 uint => bstr .size 1952} } }
+            / { "EmergencyRestriction": { 166 => gov-restrict } }
             / "UninstallAppModule"
 gov-config = {
-    2 => gov-source, 3 => 0..15, 4 => [*16 qvsp-ref], 5 => uint,
+    2 => gov-source, 3 => 0..31, 4 => [*16 qvsp-ref], 5 => uint,
     6 => qvsp-guard, ? 7 => qvsp-guard,
     8 => 1..10000, 9 => 1..10000, 10 => 1..10000,
     11 => 1..2592000000, 13 => uint, 14 => 1..9995, 15 => false
@@ -315,7 +319,7 @@ gov-source = "NativeL1MatureStake"
            / { "AppMemberCollection": { 1 => qvsp-ref, 2 => 0..7 } }
            / { "FixedAccountWeights": { 3 => { 1*64 account => uint } } }
 gov-ref = { 1 => uint, 2 => bstr .size 32 }
-gov-role = "Member" / "Validator" / { "Delegator": { 1 => account } }
+gov-role = "L2Seat" / "Member" / "Validator" / { "Delegator": { 1 => account } }
 gov-choice = "Yes" / "No" / "Abstain" / "NoWithVeto"
 gov-action = { "Signaling": { 1 => bstr .size 32 } }
            / { "AppPutRecord": { 4 => qvsp-ref, 5 => qvsp-input } }
@@ -324,6 +328,30 @@ gov-action = { "Signaling": { 1 => bstr .size 32 } }
            / { "AppUpdateGuard": { 4 => qvsp-ref, 12 => qvsp-policy } }
            / { "AccountTreasurySpend": { 1 => bstr .size 32, 16 => account, 17 => uint } }
            / { "UpdateGovernanceModuleConfig": { 21 => gov-config } }
+           / { "System": { 22 => gov-system } }
+           / { "SignalingOrDecryptGrant": { 1 => bstr .size 32, 2 => account, 3 => tstr } }
+           / { "AccountRotateCredentials": { 18 => bstr .size 32, 19 => bool, 20 => 86400000..604800000 } }
+gov-system = { "UpdateProtocolParams": { 1 => uint / null, 2 => 32..1024 / null, 3 => 1..43200 / null } }
+           / { "DisburseSystemPool": { 4 => 1 / 2, 5 => account, 6 => uint, 7 => bstr .size 32 } }
+           / { "AuthorizeCommitteeMandate": { 8 => "Root" / "Ica" / "VetKd", 9 => {+ uint => account},
+                 10 => uint, 11 => 86400000..1209600000, 26 => uint } }
+           / { "UpdateDacmeOrBeaconRoster": { 12 => bstr .size 32 / null, 13 => [1*64 account] / null, 24 => uint } }
+           / { "UpdateAuthorityRecord": { 14 => qvsp-ref, 15 => qvsp-input } }
+           / { "RotateSecurityCouncil": { 16 => [5 account] } }
+           / { "ManageSystemCollection": { 14 => qvsp-ref, 17 => qvsp-policy / null } }
+           / { "ScheduleProtocolUpgrade": { 20 => gov-upgrade, 21 => bool } }
+           / { "ResumeDerivations": { 23 => bstr .size 32 } }
+gov-restrict = { "PauseDerivations": { 1 => bstr .size 32 } }
+             / { "RevokeAuthority": { 2 => tstr, 3 => uint } }
+gov-upgrade = { 1 => uint, 2 => uint, 3 => uint, 4 => 0 / 1, 5 => tstr, 6 => tstr,
+                7 => {1*12 tstr => bstr .size 32}, 8 => tstr, 9 => bstr .size 32,
+                10 => [*16 tstr], 11 => uint }
+gov-control = { 1 => "Pending" / "Endorsed" / "Vetoed", 2 => [*64 account],
+                3 => uint, 4 => uint, 5 => uint, 6 => bool, 7 => uint, 8 => uint }
+gov-schedule = { 1 => uint, 2 => uint, 3 => account, 4 => account, 5 => [5 account] }
+gov-runtime = { 1 => bool, 2 => uint, 3 => bstr .size 32 / null, 4 => gov-boundary / null,
+                5 => gov-boundary / null, 6 => uint, 7 => uint }
+gov-boundary = { 1 => uint, 2 => uint, 3 => uint, 4 => uint, 5 => bool, 6 => bstr .size 32, 7 => bool }
 gov-binding = { 1 => tstr, 2 => uint, 3 => "Config" / "Proposals" / "Ballots" / "Members" }
 gov-state = { 1 => gov-config, 2 => uint, 3 => [*16 qvsp-ref], 4 => uint,
               5 => uint, 6 => uint, 7 => uint, 8 => uint, 9 => bool }
@@ -331,7 +359,7 @@ gov-tally = { 1 => uint, 2 => uint, 3 => uint, 4 => uint, 9 => uint, 10 => uint 
 gov-proposal = {
     1 => uint, 2 => uint, 3 => uint, 4 => account, 5 => gov-action,
     6 => uint, 7 => uint, 8 => uint, 9 => uint, 10 => uint, 11 => uint,
-    12 => uint, 13 => 1 / 3 / 4 / 5 / 6, 14 => gov-tally, 15 => uint, 16 => bool, 17 => bool
+    12 => uint, 13 => 1 / 3 / 4 / 5 / 6, 14 => gov-tally, 15 => uint, 16 => bool, 17 => bool, ? 18 => gov-control
 }
 gov-ballot = { "Vote": { 1 => account, 2 => gov-role, 3 => gov-choice, 4 => uint } }
            / { "Proxy": { 5 => account, 6 => { 1 => gov-choice / null, 2 => uint, 3 => uint, 4 => uint } } }
@@ -622,9 +650,27 @@ APPC keys 15–17 hold `gov-binding`, member slot and total active weight. APPR 
 
 Account key 32 stores outstanding proposal escrow and is omitted at zero. Nonzero escrow enters the account digest as `QTN-GOV-LOCK-V1|` followed by a big-endian u64 before the stake-sheet extension. Ordinary closes return escrow to the proposer’s `received_gas`. A forfeiture reduces supply, increases the current Gas window and block consumption, and never debits the caller a second time. New locks and releases alone leave total Gas unchanged.
 
+### G2 protocol governance
+
+Use the same signed transaction, detached witness and proof endpoints as G1. Set the system namespace to `{"SystemAuthority":{2:"gov"}}` in diagnostic notation and use `sys:gov` in URLs. The [G2 guide](qvsp.md#g2-protocol-governance) defines voting terms, eligibility and activation. Sealed ballots are unavailable. Team deposits remain positive. A council hotfix has zero deposit.
+
+| Command | Gas | Signed fields and checks |
+| --- | ---: | --- |
+| `SubmitTrackAComplianceReview` | 1 | Key 159 references a proposal by ID and action digest. Key 163 records endorsement or veto. Only the scheduled reviewer can decide before unlock. |
+| `CompleteGovCredentialRotation` | 2 | Keys 159 and 164 carry the reference and full credential list. Witness kind 4, field 3 carries one indexed Q4 PoP per credential. |
+| `CompleteDacmeRosterUpdate` | 2 | Keys 159 and 165 carry the reference and full map of different public keys indexed by nonzero node IDs. |
+| `EmergencyRestriction` | 0 | Key 166 carries a reason digest for a pause or an exact RA slug and sequence for revocation. Three distinct current PQ council signers including the sender are required. |
+| `VetoOrCancelGovernanceProposal` | 0 | The same council threshold can cancel an unactivated plan. A team veto guard can cancel its own executed scoped grant. |
+
+Commitments are SHA3-256 over canonical CBOR of the complete list or map. These payloads survive witness pruning. The optional governed dACME map appears in `GLOBAL` field 42 and snapshot field 54. APPC key 22, APPR record key 14 and staged candidate key 12 pin bytes per Gas. Omission retains the original price. The proposal's optional key 18 holds review, frozen seats, yes/no counts, exclusive delivery deadline, delivery flag, source key epoch and roster revision. L2 ballot keys use chamber 2 and role 5 with the account repeated. For a scoped grant the third and fourth proposal attributes carry the approved subject and prefix.
+
+For `GET /chain/app/record/sys:gov/upgrade-plan/616374697665/proof` verify the descriptor, formal record and staged absence at one finalized root. Its body keys 1–6 are the spec, proposal ID, execution height, execution timestamp, hotfix flag and cancellation flag. Spec keys 1–11 commit upgrade ID, protocol version, minimum height, mode, validator and signer versions, platform hashes, source commit, audit digest, flags and minimum BFT milliseconds. Fetch `committee-mandates/01`, `02` or `03` for Root, ICA or vetKD. Mandate keys 1–9 commit generation, proposal ID, slot, epoch, target digest, expiry, rotation ID, consumption and endorsement. The target digest covers the canonical pair of member map and threshold. The all-zero rotation ID means unbound.
+
+The schedule commits height, first instance, sponsor, reviewer and council. Runtime commits pause state, new-collection storage rate, roster digest, pending and active upgrade boundaries, last upgrade ID and roster revision. A boundary commits ID, version, height, BFT milliseconds, halt mode, spec digest and the exact-deposit flag. Council and auxiliary rows use `GOV_SYSTEM_SCHEMA`.
+
 ### QVSP
 
-[QVSP](qvsp.md) writes use the existing signed `POST /chain/tx` and require an activated genesis schedule. In standalone responses, `gas.liquidGasSupply + gas.lockedStorageGasSupply + gas.lockedGovernanceGasSupply = gas.totalGasSupply`. Account `totalGas` excludes `lockedStorageGas` and `lockedGovernanceGas`. The optional `GLOBAL` field 40 and ledger snapshot field 50 encode `{1: activation_height, 2: next_collection_instance_id, 3: locked_storage_gas_supply, ? 4: q1_activation_height, ? 5: {1: q2_activation_height, 2: allow_k0}, ? 6: {1: q3_activation_height, 2: sponsor, 3: five_sorted_revokers, 4: registry_digest}, ? 7: q4-schedule, ? 8: g1_activation_height, ? 9: locked_governance_gas_supply}`. Snapshot field 51 holds tagged canonical rows as byte strings.
+[QVSP](qvsp.md) writes use the existing signed `POST /chain/tx` and require an activated genesis schedule. In standalone responses, `gas.liquidGasSupply + gas.lockedStorageGasSupply + gas.lockedGovernanceGasSupply = gas.totalGasSupply`. Account `totalGas` excludes `lockedStorageGas` and `lockedGovernanceGas`. The optional `GLOBAL` field 40 and ledger snapshot field 50 encode `{1: activation_height, 2: next_collection_instance_id, 3: locked_storage_gas_supply, ? 4: q1_activation_height, ? 5: {1: q2_activation_height, 2: allow_k0}, ? 6: {1: q3_activation_height, 2: sponsor, 3: five_sorted_revokers, 4: registry_digest}, ? 7: q4-schedule, ? 8: g1_activation_height, ? 9: locked_governance_gas_supply, ? 10: gov-schedule, ? 11: gov-runtime}`. Snapshot field 51 holds tagged canonical rows as byte strings.
 
 The reference fields are owner, slug, instance and policy sequence. Use zero for both numbers when creating a collection. Creation fixes mutation mode, payer mode and initial vault Gas. A positive management amount with `withdraw = true` debits the available vault. Veto and activation specify a key and candidate ID `(height << 16) | accepted_ordinal`, with a zero-based ordinal. Formal dependencies retain their declared order. Omit empty arrays inside the projection. Sort co-signers by account bytes and raw signers by SHA-256 public key digest, each strictly increasing.
 

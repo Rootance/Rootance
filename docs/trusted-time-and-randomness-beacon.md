@@ -66,6 +66,7 @@ flowchart LR
 - **Physical Unbonding Cooldowns (`unbond_unlock_unix_ms`)**: Staking unbonding enforces real physical milliseconds — **14 days** (`1,209,600,000 ms`) for L1 validators/delegators and **28 days** (`2,419,200,000 ms`) for L2 signers — impervious to block-rate bursts.
 - [G0](qvsp.md#g0-stake-accounting) tracks deadlines per source. Only clockless test snapshots use height. A mixed account can claim its released L1 tranche while L2 continues cooling. The UTC day used for maturity never rounds down an unlock time. Beacon eligibility and penalties use L1 collateral.
 - [G1](qvsp.md#g1-transparent-team-governance) uses the accepted block timestamp for voting, veto and dispatch. Voting ends at the deadline, execution starts at unlock, and the execution window excludes its end. Native snapshots use the UTC day at submission and the accepted ordinal within that block.
+- [G2](qvsp.md#g2-protocol-governance) limits beacon roster and window changes to idle rounds. Upgrade plans require both the committed height and BFT timestamp. Fast blocks alone cannot shorten the preparation interval.
 
 ### 2.3 How Accurate Is On-Chain Trusted Time?
 

@@ -357,6 +357,7 @@ pub struct PersistedCertState {
 /// (`REWARD`, `SYSCALL`, `RECEIPT`, `SYSOP`) so `GLOBAL` can never approach `QTN_STATE_MAX_VALUE_BYTES`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GlobalEconomicsState {
+    pub governed_dacme: Option<crate::qvsp::DacmeRoster>,
     pub g0: Option<Box<G0Header>>,
     pub height: u64,
     pub last_block_timestamp_ms: u64,
@@ -735,6 +736,9 @@ impl BeaconNamespaceEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 struct GlobalEconomicsStateWire {
+    #[cbor(key = 42)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    governed_dacme: Option<crate::qvsp::DacmeRoster>,
     #[cbor(key = 1)]
     height: u64,
     #[cbor(key = 2)]
@@ -848,8 +852,10 @@ impl GlobalEconomicsState {
         if let Some(h) = &self.g0 {
             h.validate(self.height, self.last_block_timestamp_ms)?;
         }
+        crate::qvsp::check_roster(self.qvsp, self.governed_dacme.as_ref())?;
         let wire = GlobalEconomicsStateWire {
             g0: self.g0.clone(),
+            governed_dacme: self.governed_dacme.clone(),
             qvsp: self.qvsp,
             height: self.height,
             last_block_timestamp_ms: self.last_block_timestamp_ms,
@@ -888,6 +894,7 @@ impl GlobalEconomicsState {
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, String> {
         let wire: GlobalEconomicsStateWire =
             cbor2::from_slice(bytes).map_err(|e| format!("decode GlobalEconomicsState: {e}"))?;
+        crate::qvsp::check_roster(wire.qvsp, wire.governed_dacme.as_ref())?;
         if let Some(h) = &wire.g0 {
             h.validate(wire.height, wire.last_block_timestamp_ms)?;
         }
@@ -896,6 +903,7 @@ impl GlobalEconomicsState {
         }
         Ok(Self {
             g0: wire.g0,
+            governed_dacme: wire.governed_dacme,
             qvsp: wire.qvsp,
             height: wire.height,
             last_block_timestamp_ms: wire.last_block_timestamp_ms,
@@ -1540,6 +1548,7 @@ impl StateDelta {
     pub(crate) fn validate_app_keys(&self) -> Result<(), String> {
         let g = &self.global_economics;
         use crate::qvsp::AppValue;
+        crate::qvsp::check_roster(g.qvsp, g.governed_dacme.as_ref())?;
         let g1 = g.qvsp.is_some_and(|q| q.g1_active(g.height));
         if (g.g0.is_none() && !self.stake_rows.is_empty())
             || (g.g0.is_some() && self.delegations.values().any(Option::is_some))
@@ -1570,7 +1579,7 @@ impl StateDelta {
         if !self.app_rows.is_empty()
             && !g
                 .qvsp
-                .is_some_and(|q| g.height >= q.activation_height || q.q3.is_some() || q.q4.is_some())
+                .is_some_and(|q| g.height >= q.activation_height || q.q3.is_some() || q.q4.is_some() || q.g2.is_some())
         {
             return Err("QVSP delta before activation".into());
         }
@@ -1583,7 +1592,28 @@ impl StateDelta {
                     AppValue::Record(r) => r.record.module_role.is_some(),
                     AppValue::Staged(_) => false,
                 };
-                if module_row && !g1 {
+                let scheduled_system = match value {
+                    AppValue::Collection(c) => c.spec.ns_owner.is_gov(),
+                    AppValue::Record(r) => r.ns_owner.is_gov(),
+                    AppValue::Staged(_) => false,
+                };
+                if scheduled_system {
+                    let schedule = g.qvsp.and_then(|q| q.g2).ok_or("system delta outside G2")?;
+                    match value {
+                        AppValue::Collection(c) => schedule.check_table(&c.spec, g.height)?,
+                        AppValue::Record(r)
+                            if g.height < schedule.activation_height
+                                && (r.record.updated_at_height != 0
+                                    || !matches!(
+                                        r.collection_slug.as_str(),
+                                        "config" | "security-council"
+                                    )) =>
+                        {
+                            return Err("protocol record before G2".into());
+                        }
+                        _ => {}
+                    }
+                } else if module_row && !g1 {
                     return Err("governance row before G1".into());
                 }
                 if value.key()? != *key {

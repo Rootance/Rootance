@@ -28,7 +28,7 @@ fn dn(tier: u64) -> VerifiedOrgSubjectDn {
         lei: Some((*LEI).into()),
     }
 }
-fn authority(ra: AccountId) -> RaGrant {
+pub(super) fn authority(ra: AccountId) -> RaGrant {
     RaGrant {
         slug: SLUG.into(),
         operator: ra,
@@ -51,7 +51,7 @@ fn with_grant(mut request: QvspRequest) -> QvspRequest {
         .push(OrgTemplate::new(SLUG.into()).ra_key().unwrap().into());
     request
 }
-fn approve(
+pub(super) fn approve(
     primary: &User,
     c: &QuantumTrustChain,
     nonce: u64,

@@ -181,6 +181,8 @@ For [G0](qvsp.md#g0-stake-accounting), pin the same reviewed mapping, H−1 head
 
 With [G1](qvsp.md#g1-transparent-team-governance), all replicas use the final accepted transaction order for roster membership and native snapshots. Filtering an invalid proposal rolls back its observation, Gas and Q1 rows together. Vetoes share emergency capacity. Pruning and uninstall use the background budget. Replay recomputes the tally, action and one-time escrow settlement from the canonical transaction.
 
+At the [G2](qvsp.md#g2-protocol-governance) coordinated halt boundary, incompatible blocks fail validation. Only a durable parent that forces the next child to halt triggers validator exit 75 after HeadMeta sync. Startup checks restored state before participating. Single speculative timestamps cannot stop the process.
+
 Integrating **Commonware** replaces the single-process consensus loop, localhost hub-and-spoke TCP RPC, and single-file snapshot store with modular, deterministically testable Rust primitives.
 
 ```mermaid

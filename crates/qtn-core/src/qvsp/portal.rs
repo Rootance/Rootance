@@ -72,6 +72,7 @@ impl Q4Schedule {
             VerifyGuard { nodes }
         };
         AppCollectionSpec {
+            storage_bytes_per_gas: 0,
             version: 1,
             ns_owner: NamespaceOwner::portal(),
             collection_slug: PORTAL_SLUG.into(),

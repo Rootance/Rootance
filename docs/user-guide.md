@@ -117,7 +117,7 @@ Inspect `stakeSheet` for individual deadlines. `tx claim` releases eligible tran
 
 ### G1 team voting
 
-Use an isolated [G1 chain](qvsp.md#g1-transparent-team-governance) with funded accounts. This example uses Bash, a team key in `team.json`, its account ID in `TEAM`, and the chain ID and gateway in `CHAIN` and `URL`. The sample gives the owner one fixed vote and permits only signaling. Files containing rules, actions and proofs are canonical CBOR. The CLI uses the primary signing key. For guards requiring additional signers or declared reads, construct a complete signed QVSP request using the [wire contract](api-reference.md#g1-transparent-governance).
+Use an isolated [G1 chain](qvsp.md#g1-transparent-team-governance) with funded accounts. This example uses Bash, a team key in `team.json`, its account ID in `TEAM`, and the chain ID and gateway in `CHAIN` and `URL`. The sample gives the owner one fixed vote and permits only signaling. Files containing rules, actions and proofs are canonical CBOR. The CLI uses the primary signing key. See the G2 section for detached signatures. For guards requiring declared reads, construct a complete signed QVSP request using the [wire contract](api-reference.md#g1-transparent-governance).
 
 ```bash
 qtn-cli gov sample-config --ns "self:$TEAM" --out rules.cbor
@@ -152,6 +152,22 @@ qtn-cli gov vote "${gov_flags[@]}" --key team.json --expect-action "$ACTION" --c
 Refresh the proofs and minimum height before each later operation. Use `gov execute` with the same proof flags, `--expect-action`, signing key and `--max-gas 5` after unlock. Before unlock a designated vetoer may use `gov veto` with `--max-gas 0`. After voting ends and the proposal is terminal, use `gov prune --ballot-keys <hex[,hex...]>` with those proof flags and zero fee. For a native vote choose `--role validator` or `--role delegator --validator <snapshot-id>`.
 
 For rosters use `gov create-roster --instance members --slot 0 --vault-bond 100` before binding, then `gov member --member <id> --member-proof <cbor> --weight <n>` or `--remove` with the module config proof. Use `gov vault --table ballots --table-proof <collection-proof.cbor> --operation withdraw --amount <free-gas>` to drain the free vault for 1 Gas. The table proof is an APPC proof, the config proof is for its `active` record. Use `fund` to replenish it. Finish with `gov uninstall` as the team owner using the current config proof and `--max-gas 0`.
+
+### G2 protocol operations
+
+On an enabled [G2 chain](qvsp.md#g2-protocol-governance), use `--ns sys:gov --instance core`. Fetch the official config and proposal proofs under `/chain/app/record/sys:gov/config/616374697665/proof` and `/chain/app/record/sys:gov/proposals/<id_be64_hex>/proof`. Use the G1 inspection flow above with these two files. Supply the reviewed action digest for each decision. For `gov propose` provide a canonical `GovernanceAction::System` with `--action` and the appropriate `--deposit`. Use `gov vote --role validator` for L1 and `gov vote --role l2 --choice yes` or `no` for the separate chamber. The reviewer uses `gov review --decision endorse` or `veto`. After execution, use `gov complete-roster --roster map.cbor` or, for a team instance, `gov complete-rotation --credentials keys.cbor`.
+
+For typed proposals, `gov propose-upgrade --spec upgrade.cbor --deposit 2000` takes the canonical upgrade spec. A council hotfix uses `--hotfix --deposit 0`. Use `gov propose-committee --slot ica --members roster.json --threshold 9 --source-epoch 4 --deposit 1000` with a JSON array of `[node_id, "account_id"]` pairs or a canonical CBOR map. Set `--ttl-ms` for a mandate shorter than the fourteen-day default. Both commands require the same chain, config proof, trust, height, key and fee flags as `gov propose`. The delivery aliases are `complete-dacme-roster --roster` and `complete-cred-rotation --creds`. For landmark-relative proofs add `--landmark record.cbor` with an independently pinned validator set or WOTS root.
+
+To prepare an emergency restriction, use `gov restrict --restriction restriction.cbor` with config proof, pinned trust, key and debit cap. Add `--projection claims.cbor --nonce N --out tx.cbor` to save the signed transaction without broadcasting. Each participant independently checks the chain, action, participants, fee and nonce and pins the reviewed digest. Run `gov sign-approval --tx tx.cbor --chain-id "$CHAIN" --expect-digest "$DIGEST" --key member.json --out member.sig`. For an ML-DSA replacement use `gov sign-pop` with the same flags and zero-based `--index`. Repeat the original command without `--out`, adding `--approvals a.sig,b.sig` in projection order or `--pops first.sig,second.sig` in credential order. For other credential types supply the whole detached `--witness bundle.cbor`. Keep each signing key on its own device.
+
+Set `TARGET` to an exact platform identifier in the release plan and `BINARY` to the local file. Refresh `MIN` independently to reject stale proofs. This command only verifies the artifact.
+
+```bash
+curl -fsS "$URL/chain/app/record/sys:gov/upgrade-plan/616374697665/proof?format=cbor" -o plan.cbor
+qtn-cli gov verify-binary --chain-id "$CHAIN" --trusted-pk validators.json \
+  --min-height "$MIN" --proof plan.cbor --platform "$TARGET" --binary "$BINARY"
+```
 
 ---
 

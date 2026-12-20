@@ -191,11 +191,21 @@ impl QvspRequest {
             CreateAppCollection { .. } | ApplyAppBlueprint { .. }
         );
         let create = create || matches!(&self.action,GovernanceV1{command} if command.creates());
-        let owner = if self.target.ns_owner.is_portal() {
+        let owner = if self.target.ns_owner.is_gov() {
+            self.check_protocol_action()?;
+            sender
+        } else if self.target.ns_owner.is_portal() {
             self.check_portal_action()?;
             sender
         } else if self.target.ns_owner.is_ra() {
-            if !matches!(self.action, RevokeAppRecord { .. }) {
+            if !matches!(
+                self.action,
+                RevokeAppRecord { .. }
+                    | ManageCollectionBond {
+                        withdraw: false,
+                        ..
+                    }
+            ) {
                 return Err("genesis RA tables only allow revocation".into());
             }
             sender
@@ -347,7 +357,10 @@ pub(crate) fn check_bundle(
     witness: Option<&QvspAuthWitnessBundle>,
 ) -> Result<(), String> {
     let (p, n) = match payload {
-        SystemPrimitivePayload::Qvsp { request } => (Some(&request.projection), 0),
+        SystemPrimitivePayload::Qvsp { request } => (
+            Some(&request.projection),
+            request.rotation_keys().map_or(0, |v| v.len()),
+        ),
         SystemPrimitivePayload::StageAccountRecovery { recovery } => (
             Some(&recovery.projection),
             recovery.proposed_credentials.len(),
@@ -415,6 +428,16 @@ pub(crate) fn verify_authorization<'a>(
     let p = match &tx.payload {
         Qvsp { request } => {
             request.access_set(tx.sender)?;
+            if let Some(keys) = request.rotation_keys() {
+                let target = account(&request.target.ns_owner.account()?)
+                    .ok_or("missing credential owner")?;
+                replacement(keys, target.pq_lock, q4)?;
+                if let Some(w) = witness {
+                    for (i, c) in keys.iter().enumerate() {
+                        c.verify_pop(q4, digest, i as u8, &w.recovery_pops[i])?;
+                    }
+                }
+            }
             if request.target.ns_owner.is_portal()
                 && q4.is_none_or(|c| c.releases() != request.target)
             {
@@ -599,7 +622,7 @@ impl SystemPrimitivePayload {
     pub fn is_emergency(&self) -> bool {
         match self {
             Self::RevokeCert { .. } | Self::VetoAccountRecovery { .. } => true,
-            Self::Qvsp { request } if matches!(&request.action,QvspAction::GovernanceV1{command} if matches!(**command,GovernanceCommand::VetoOrCancelGovernanceProposal{..})) => {
+            Self::Qvsp { request } if matches!(&request.action,QvspAction::GovernanceV1{command} if matches!(**command,GovernanceCommand::VetoOrCancelGovernanceProposal{..}|GovernanceCommand::EmergencyRestriction{..})) => {
                 true
             }
             Self::Qvsp { request } => matches!(

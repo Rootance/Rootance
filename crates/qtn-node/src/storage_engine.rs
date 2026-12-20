@@ -3730,6 +3730,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             .await?
             .ok_or("missing slot")?;
         let mut keys = vec![global_state_key(), comm_state_key(slot)];
+        // Only rotation and self-test authorization depend on the mandate.
+        let mut rotation_proof = id == 0 && history.is_none() && state.pending_reshare.is_some();
         if slot == ThresholdKeySlot::VetKd && id == 0 {
             keys.push(qtn_core::state_delta::vetkd_directory_state_key());
             keys.extend(masters.iter().map(qtn_core::state_delta::vetkd_master_state_key));
@@ -3817,6 +3819,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                     &e.context.key_id,
                 ));
             }
+            rotation_proof = e.self_test.as_ref().is_some_and(|t| t.rotation.is_some());
             if let Some(app) = call.app_derivation(&e.context.chain_id)? {
                 self.extend_app_proof_keys(&app, &mut keys).await?;
             }
@@ -3830,6 +3833,15 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 );
                 keys.push(cert_state_key(&k));
                 keys.extend(spec.uri_sans.iter().map(|s| ident_state_key(s)));
+            }
+        }
+        if rotation_proof {
+            if let Some(g) = self
+                .get_global_economics()
+                .await?
+                .and_then(|v| v.qvsp.and_then(|q| q.g2_at(v.height)))
+            {
+                keys.extend(qtn_core::qvsp::ActiveCommitteeMandate::keys(g, slot)?);
             }
         }
         keys.sort_unstable();
@@ -5814,6 +5826,7 @@ mod tests {
         use qtn_core::threshold::{Accounting, MasterUsage, MASTER_LIMIT};
 
         let mut g = GlobalEconomicsState {
+            governed_dacme: None,
             height: 10,
             last_block_timestamp_ms: 20_000,
             total_liquid_and_locked_supply_uqtn: 0,

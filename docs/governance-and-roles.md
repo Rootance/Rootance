@@ -71,6 +71,8 @@ On a chain with [G0](qvsp.md#g0-stake-accounting), a dual-role operator funds se
 
 [G1 team governance](qvsp.md#g1-transparent-team-governance) is optional. The namespace owner signs the initial capability mask, exact target instances, spending limit and minimum delay. A vote can signal, change an authorized business record or guard, authorize a bounded treasury payment or update the rules within that grant. The team veto guard can cancel before unlock. A successful vote grants no authority over protocol upgrades, signer keys or public PKI.
 
+[G2](qvsp.md#g2-protocol-governance) separates team permissions from the scheduled protocol instance. Root, ICA and RA admission require endorsement from a dedicated reviewer before unlock. Three of five current council members can suspend derivations, revoke an RA or cancel a pending upgrade. Hotfixes still need an L1 vote. Restoring service requires ordinary governance.
+
 ### 3.1 Non-Profit Root Foundation (`QuantumTrust Authority`)
 
 The Foundation serves as the legal bridge between the decentralized PoS-BFT ledger and public browser root programs. Its charter must enforce non-profit neutrality, financial transparency, and cryptographic non-interference.

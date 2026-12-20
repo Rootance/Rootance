@@ -28,8 +28,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
-/// G1 adds module bindings, reserved APPR projections and governance escrow.
-pub const STORAGE_SCHEMA_VERSION: u32 = 36;
+/// G2 commits governed authority rosters and the protocol control plane.
+pub const STORAGE_SCHEMA_VERSION: u32 = 37;
 
 /// `<data_dir>/devnet_keys.cbor` (encoded via `stable_codec::DevnetKeystoreRepr`).
 #[derive(Clone, Debug, PartialEq, Eq)]

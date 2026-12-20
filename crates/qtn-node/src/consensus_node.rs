@@ -1837,6 +1837,7 @@ pub struct QtnConsensusState {
     finality_waiters: Vec<(usize, oneshot::Sender<FinalizedSimplexEntry>)>,
     /// Latest four-pillar storage commit summary (when durable storage is attached).
     last_storage_commit: Option<StorageCommitSummary>,
+    upgrade_halt: Option<fn(u64)>,
     /// When `true` (storage-backed consensus node), synchronous `verify_standalone_block`
     /// MUST reject any un-preverified block instead of silently hashing standalone V8 roots.
     require_external_commitments: bool,
@@ -1981,6 +1982,7 @@ impl QtnConsensusState {
             equivocations: Vec::new(),
             finality_waiters: Vec::new(),
             last_storage_commit: None,
+            upgrade_halt: None,
             require_external_commitments: false,
             randao_master_seed,
             wall_clock_ms: None,
@@ -2550,6 +2552,12 @@ impl QtnConsensusState {
     pub fn set_last_storage_commit(&mut self, summary: StorageCommitSummary) {
         self.last_storage_commit = Some(summary);
     }
+    /// Installed only by the live validator. A speculative batch, failed
+    /// commit or failed HeadMeta flush must never invoke the process hook.
+    pub fn on_durable_upgrade(&mut self, handler: fn(u64)) {
+        self.upgrade_halt = Some(handler);
+    }
+
 
     /// Registers a oneshot fired once this validator has finalized at least `target_count` blocks.
     pub fn wait_for_finalized_count(
@@ -6846,6 +6854,21 @@ where
                                                 }
                                             }
                                         }
+                                    }
+                                }
+                                let global = &delta.global_economics;
+                                if let Some(id) = global
+                                    .qvsp
+                                    .and_then(|q| q.required_halt(entry.height, global.last_block_timestamp_ms))
+                                {
+                                    let hook = state.lock().unwrap().upgrade_halt;
+                                    if let Some(halt) = hook {
+                                        if let Err(e) = store.flush_head().await {
+                                            eprintln!("Failed to sync upgrade boundary at #{}: {e}", entry.height);
+                                            return;
+                                        }
+                                        halt(id);
+                                        return;
                                     }
                                 }
                             }

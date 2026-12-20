@@ -1,9 +1,12 @@
 //! Governance writes use the same overlay, price checks and sponsor accounting
 //! as ordinary Q1 records. There is no generic "act as owner" payload.
 use super::*;
+use crate::chain_kernel::PasskeyCredential;
+use crate::committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot};
 use crate::qvsp::governance::member_weight;
 use crate::stake::{gov_day, G0Header, StakeCutover, StakeKey, StakeObject, StakeRow, StakeTime};
 use GovernanceCommand as Cmd;
+mod system;
 use ModuleRole as Role;
 
 pub(crate) struct GovernanceContext<'a, 'b> {
@@ -11,6 +14,10 @@ pub(crate) struct GovernanceContext<'a, 'b> {
     pub stake: &'a OverlayMap<'b, StakeKey, StakeRow>,
     pub header: Option<&'a mut G0Header>,
     pub cutover: Option<&'a StakeCutover>,
+    pub committees: &'a OverlayMap<'b, ThresholdKeySlot, CommitteeEpochState>,
+    pub registrations: &'a OverlayMap<'b, AccountId, L2SignerRegistration>,
+    pub gas_target: u64,
+    pub beacon_busy: bool,
 }
 
 #[derive(Default)]
@@ -18,6 +25,8 @@ pub(super) struct Effects {
     pub(super) lock: u64,
     release: Option<(AccountId, u64, bool)>,
     payment: Option<(AccountId, AccountId, u64)>,
+    credentials: Option<(AccountId, Vec<PasskeyCredential>, bool)>,
+    pub(super) protocol: ProtocolChanges,
 }
 impl Effects {
     pub(super) fn release_amount(&self) -> u64 {
@@ -32,6 +41,15 @@ impl Effects {
         accounts: &mut OverlayMap<'_, AccountId, AccountState>,
         dirty: &mut BTreeSet<AccountId>,
     ) -> Result<(), String> {
+        if let Some((id, keys, pq)) = self.credentials {
+            let a = accounts.get_mut(&id).ok_or("missing team account")?;
+            a.credentials = keys.into_iter().map(|c| (c.cred_id.clone(), c)).collect();
+            a.pq_lock |= pq;
+            a.key_epoch = add(a.key_epoch, 1)?;
+            a.pending_recovery = None;
+            crate::chain_kernel::check_credential_invariants(a)?;
+            dirty.insert(id);
+        }
         if self.lock != 0 {
             let a = accounts
                 .get_mut(&sender)
@@ -117,9 +135,11 @@ fn table(
     module: Option<ModuleBinding>,
     slot: Option<u8>,
     vault: u64,
+    rate: u16,
 ) -> AppCollectionSpec {
     let role = module.as_ref().map(|m| m.role);
     AppCollectionSpec {
+        storage_bytes_per_gas: rate,
         version: 1,
         ns_owner: NamespaceOwner::Account {
             owner_account: owner,
@@ -202,6 +222,7 @@ fn record(
         record_key: key.to_vec().into(),
         instance_id: s.instance_id,
         record: AppStateRecord {
+            storage_bytes_per_gas: s.storage_bytes_per_gas,
             schema_id: schema.into(),
             seq_no,
             status: RecordLifecycleStatus::Active,
@@ -272,7 +293,8 @@ impl Execution<'_, '_> {
     fn related(&self, b: &ModuleBinding, role: ModuleRole) -> Result<AppCollectionSpec, String> {
         let target = CollectionRef {
             ns_owner: self.request.target.ns_owner.clone(),
-            collection_slug: role.slug(&b.instance_slug)?,
+            collection_slug: ModuleBinding { role, ..b.clone() }
+                .slug(&self.request.target.ns_owner)?,
             expected_instance_id: add(b.config_instance, role.offset())?,
             expected_policy_seq: 1,
         };
@@ -315,6 +337,11 @@ impl Execution<'_, '_> {
         next: QvspEconomics,
     ) -> Result<(), String> {
         state.validate(&spec.ns_owner, c)?;
+        if c.permissions_mask & GOV_ROTATE != 0
+            && (next.g2_at(self.pos.height).is_none() || next.q4_at(self.pos.height).is_none())
+        {
+            return Err("credential delegation requires G2 and Q4".into());
+        }
         // Check the whole lifetime even for an installation or a config vote.
         let end = add(self.pos.timestamp_ms, c.voting_period_ms)?;
         add(add(end, c.timelock_delay_ms)?, GOV_EXECUTION_WINDOW_MS)?;
@@ -411,6 +438,7 @@ impl Execution<'_, '_> {
                 Some(ModuleBinding { role, ..b.clone() }),
                 None,
                 funding,
+                next.storage_rate(),
             ))
         };
         let mut config = create(Role::Config, 0)?;
@@ -639,6 +667,29 @@ impl Execution<'_, '_> {
         use GovernanceAction::*;
         state.permits(&spec.ns_owner, action)?;
         match action {
+            System { .. } => Err("system action outside sys:gov".into()),
+            SignalingOrDecryptGrant {
+                authorized_subject, ..
+            } => {
+                if next.g2_at(self.pos.height).is_none()
+                    || !next.q2_active(self.pos.height)
+                    || !ctx.accounts.contains_key(authorized_subject)
+                    || state.config.security_veto_guard.is_none()
+                {
+                    return Err(
+                        "scoped grant requires G2, Q2, a registered subject and a veto guard"
+                            .into(),
+                    );
+                }
+                Ok(())
+            }
+            AccountRotateCredentials { grant_ttl_ms, .. } => {
+                if next.g2_at(self.pos.height).is_none() || next.q4_at(self.pos.height).is_none() {
+                    return Err("credential grant requires G2 and Q4".into());
+                }
+                add(self.pos.timestamp_ms, *grant_ttl_ms)?;
+                Ok(())
+            }
             Signaling { .. } => Ok(()),
             AccountTreasurySpend {
                 recipient,
@@ -799,6 +850,11 @@ impl Execution<'_, '_> {
             || (action.config_change() && state.open_proposals != 0)
             || id != state.next_proposal_id
             || deposit < c.min_proposal_deposit_gas
+            || (deposit != c.min_proposal_deposit_gas
+                && next
+                    .protocol
+                    .and_then(|p| p.active)
+                    .is_some_and(|a| a.exact_team_deposit))
             || deposit > crate::chain_kernel::MAX_BLOCK_GAS - 5
         {
             return Err("bad proposal id, deposit or pending configuration".into());
@@ -837,6 +893,18 @@ impl Execution<'_, '_> {
             },
             burned: false,
             native: matches!(c.weight_source, VoteWeightSource::NativeL1MatureStake),
+            control: if matches!(action, GovernanceAction::AccountRotateCredentials { .. }) {
+                Some(ProposalControl {
+                    source_key_epoch: ctx
+                        .accounts
+                        .get(&spec.ns_owner.account()?)
+                        .ok_or("missing team")?
+                        .key_epoch,
+                    ..Default::default()
+                })
+            } else {
+                None
+            },
         };
         match &c.weight_source {
             VoteWeightSource::FixedAccountWeights { weights } => {
@@ -870,6 +938,7 @@ impl Execution<'_, '_> {
         writes: &mut Writes,
     ) -> Result<(), String> {
         if !p.terminal()
+            || p.pending_handover()
             || self.pos.timestamp_ms < p.deadline_ms
             || keys.len() > 16
             || keys.is_empty() && p.ballot_rows != 0
@@ -1022,7 +1091,22 @@ impl Execution<'_, '_> {
         }
         p.burned = burn;
         effects.release = Some((p.proposer, p.deposit_gas, burn));
-        state.open_proposals = adjust(state.open_proposals, 1, 0)?;
+        if p.status == GOV_EXECUTED {
+            if let GovernanceAction::AccountRotateCredentials { grant_ttl_ms, .. } = &p.action {
+                let c = p.control.as_mut().ok_or("missing key grant")?;
+                if ctx
+                    .accounts
+                    .get(&spec.ns_owner.account()?)
+                    .is_none_or(|a| a.key_epoch != c.source_key_epoch)
+                {
+                    return Err("stale team credentials".into());
+                }
+                c.handover_until = add(now, *grant_ttl_ms)?;
+            }
+        }
+        if !p.pending_handover() {
+            state.open_proposals = adjust(state.open_proposals, 1, 0)?;
+        }
         if p.action.config_change() {
             state.config_pending = false;
         }
@@ -1037,6 +1121,9 @@ impl Execution<'_, '_> {
         effects: &mut Effects,
     ) -> Result<(), String> {
         let target = &self.request.target;
+        if target.ns_owner.is_gov() {
+            return self.protocol_command(cmd, ctx, next, writes, effects);
+        }
         let owner = target.ns_owner.account()?;
         if !matches!(
             cmd,
@@ -1066,6 +1153,7 @@ impl Execution<'_, '_> {
                         None,
                         Some(*weight_attr_slot),
                         *vault_bond_gas,
+                        next.storage_rate(),
                     ),
                 );
             }
@@ -1135,7 +1223,8 @@ impl Execution<'_, '_> {
                 self.prune(&mut proposals, &b, &mut p, ballot_keys, writes)?;
                 return descriptor(writes, proposals);
             }
-            Cmd::CastGovernanceVote { proposal, .. }
+            Cmd::CompleteGovCredentialRotation { proposal, .. }
+            | Cmd::CastGovernanceVote { proposal, .. }
             | Cmd::ExecuteGovernanceProposal { proposal }
             | Cmd::VetoOrCancelGovernanceProposal { proposal } => {
                 let mut p = GovernanceProposal::decode(&stored(
@@ -1143,14 +1232,69 @@ impl Execution<'_, '_> {
                     &proposals,
                     &proposal.proposal_id.to_be_bytes(),
                 )?)?;
-                if p.terminal()
-                    || p.reference()? != *proposal
+                if p.reference()? != *proposal
                     || p.config_instance != config.instance_id
                     || p.config_version != config.policy_seq
                 {
                     return Err("terminal or stale proposal".into());
                 }
-                if let Cmd::CastGovernanceVote { role, choice, .. } = cmd {
+                if p.pending_handover() {
+                    let GovernanceAction::AccountRotateCredentials {
+                        next_credentials_digest,
+                        enable_pq_lock,
+                        ..
+                    } = &p.action
+                    else {
+                        return Err("wrong handover kind".into());
+                    };
+                    let ctrl = p.control.as_mut().ok_or("missing handover control")?;
+                    if self.pos.timestamp_ms >= ctrl.handover_until {
+                        if !matches!(cmd, Cmd::ExecuteGovernanceProposal { .. }) {
+                            return Err("expired key grant".into());
+                        }
+                        p.status = GOV_CANCELLED;
+                    } else {
+                        let Cmd::CompleteGovCredentialRotation { credentials, .. } = cmd else {
+                            return Err("credential ticket outstanding".into());
+                        };
+                        let team = ctx.accounts.get(&owner).ok_or("missing team")?;
+                        if team.key_epoch != ctrl.source_key_epoch
+                            || credential_commitment(credentials)? != *next_credentials_digest
+                        {
+                            return Err("stale or mismatched credential grant".into());
+                        }
+                        let pq = team.pq_lock || *enable_pq_lock;
+                        crate::qvsp::replacement(credentials, pq, next.q4_at(self.pos.height))?;
+                        if credentials.iter().flat_map(|c| c.subkeys()).any(|part| {
+                            team.credentials
+                                .values()
+                                .flat_map(|c| c.subkeys())
+                                .any(|old| old == part)
+                        }) {
+                            return Err("rotation must replace every old key component".into());
+                        }
+                        effects.credentials = Some((owner, credentials.clone(), pq));
+                        ctrl.delivered = true;
+                    }
+                    state.open_proposals = adjust(state.open_proposals, 1, 0)?;
+                } else if p.status == GOV_EXECUTED
+                    && matches!(p.action, GovernanceAction::SignalingOrDecryptGrant { .. })
+                    && matches!(cmd, Cmd::VetoOrCancelGovernanceProposal { .. })
+                {
+                    p.status = GOV_CANCELLED;
+                    self.proposal_guard(
+                        &config,
+                        state
+                            .config
+                            .security_veto_guard
+                            .as_ref()
+                            .ok_or("missing veto guard")?,
+                        GuardRole::Veto,
+                        &p,
+                    )?;
+                } else if p.terminal() || matches!(cmd, Cmd::CompleteGovCredentialRotation { .. }) {
+                    return Err("terminal or missing credential grant".into());
+                } else if let Cmd::CastGovernanceVote { role, choice, .. } = cmd {
                     self.vote(&ctx, &state, &b, &mut p, *role, *choice, writes)?;
                 } else {
                     self.close(

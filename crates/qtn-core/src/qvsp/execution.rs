@@ -105,6 +105,9 @@ impl Plan {
             writes,
         })
     }
+    pub(crate) fn take_protocol(&mut self) -> ProtocolChanges {
+        std::mem::take(&mut self.effects.protocol)
+    }
     pub(crate) fn burned(&self) -> u64 {
         self.effects.burned()
     }
@@ -192,7 +195,13 @@ impl QvspRequest {
             .filter(|e| pos.height >= e.activation_height)
             .ok_or("QVSP inactive")?;
         let q1 = next.q1_active(pos.height);
-        let owner = if self.target.ns_owner.is_portal() {
+        if self.requires_g2() && next.g2_at(pos.height).is_none() {
+            return Err("QVSP G2 inactive".into());
+        }
+        let owner = if self.target.ns_owner.is_gov() {
+            self.check_protocol_action()?;
+            sender
+        } else if self.target.ns_owner.is_portal() {
             self.check_portal_action()?;
             if next
                 .q4_at(pos.height)
@@ -202,7 +211,17 @@ impl QvspRequest {
             }
             sender
         } else if self.target.ns_owner.is_ra() {
-            if !matches!(self.action, RevokeAppRecord { .. }) || !next.q3_active(pos.height) {
+            if !(matches!(self.action, RevokeAppRecord { .. })
+                || next.g2_at(pos.height).is_some()
+                    && matches!(
+                        self.action,
+                        ManageCollectionBond {
+                            withdraw: false,
+                            ..
+                        }
+                    ))
+                || !next.q3_active(pos.height)
+            {
                 return Err("immutable RA registry".into());
             }
             sender
@@ -361,6 +380,9 @@ impl QvspRequest {
                             return Err("invalid QVSP vault operation".into());
                         }
                         s.vault_bond_gas = if *withdraw {
+                            if s.ns_owner.is_gov() && s.collection_slug != BULLETINS {
+                                return Err("system vault is deposit-only".into());
+                            }
                             exec.check_vault_release(&s)?;
                             adjust(s.vault_bond_gas, *amount, 0)?
                         } else {
@@ -464,6 +486,7 @@ impl Execution<'_, '_> {
                 _ => None,
             };
             let spec = AppCollectionSpec {
+                storage_bytes_per_gas: next.storage_rate(),
                 module: None,
                 bound_weight_slot: None,
                 total_active_weight: 0,
@@ -642,6 +665,7 @@ impl Execution<'_, '_> {
                     record_key: key.clone(),
                     instance_id: s.instance_id,
                     candidate: StagedRecordCandidate {
+                        storage_bytes_per_gas: s.storage_bytes_per_gas,
                         candidate_id: (pos.height << 16) | u64::from(pos.ordinal),
                         base_seq_no: seq,
                         next_schema_id: v.schema_id,
@@ -827,9 +851,28 @@ pub fn quote_owner_inserts(
     timestamp_ms: u64,
     requests: &[QvspRequest],
 ) -> Result<CreationQuote, String> {
+    quote_owner_inserts_at_rate(owner, instance, height, timestamp_ms, requests, 0)
+}
+
+/// Quote initial records at the storage parameter in the authenticated parent.
+/// The signed max debit remains authoritative if another transaction changes it.
+pub fn quote_owner_inserts_at_rate(
+    owner: AccountId,
+    instance: u64,
+    height: u64,
+    timestamp_ms: u64,
+    requests: &[QvspRequest],
+    bytes_per_gas: u16,
+) -> Result<CreationQuote, String> {
     let mut rows = BTreeMap::new();
     let mut economics = QvspEconomics::at_height(1);
     economics.q1_activation_height = Some(1);
+    if bytes_per_gas != 0 {
+        economics.protocol = Some(ProtocolRuntime {
+            storage_bytes_per_gas: bytes_per_gas,
+            ..Default::default()
+        });
+    }
     economics.next_collection_instance_id = instance;
     let mut execution_gas = 0;
     if requests.is_empty() || instance == 0 {

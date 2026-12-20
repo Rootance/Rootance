@@ -5,6 +5,9 @@ use super::*;
 fn is_false(b: &bool) -> bool {
     !*b
 }
+fn no_rate(v: &u16) -> bool {
+    *v == 0
+}
 fn zero32(x: &u32) -> bool {
     *x == 0
 }
@@ -97,6 +100,10 @@ pub struct AppCollectionSpec {
     #[cbor(key = 21)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixed_template_id: Option<ByteArray<32>>,
+    /// Pinned at collection creation. Zero preserves the original price and wire.
+    #[cbor(key = 22)]
+    #[serde(default, skip_serializing_if = "no_rate")]
+    pub storage_bytes_per_gas: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -156,6 +163,10 @@ pub struct StagedRecordCandidate {
     pub staged_bond_payer: Option<AccountId>,
     #[cbor(key = 11)]
     pub base_policy_seq: u64,
+    /// Pinned at collection creation. Zero preserves the original price and wire.
+    #[cbor(key = 12)]
+    #[serde(default, skip_serializing_if = "no_rate")]
+    pub storage_bytes_per_gas: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -193,6 +204,10 @@ pub struct AppStateRecord {
     #[cbor(key = 13)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub module_role: Option<ModuleRole>,
+    /// Pinned at collection creation. Zero preserves the original price and wire.
+    #[cbor(key = 14)]
+    #[serde(default, skip_serializing_if = "no_rate")]
+    pub storage_bytes_per_gas: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -309,6 +324,15 @@ impl AppValue {
             }
             Self::Record(v) => {
                 v.record.locked_bond_gas = 0;
+                if v.ns_owner.is_gov()
+                    && v.collection_slug != BULLETINS
+                    && v.record.module_role.is_none()
+                {
+                    v.record.updated_at_unix_ms = u64::MAX;
+                    v.record.updated_at_height = u64::MAX;
+                    v.record.updated_at_tx_idx = u32::MAX;
+                    v.record.seq_no = u64::MAX;
+                }
                 if v.record.module_role.is_some() {
                     governance::reserve(&mut v.record)?;
                     let mut widest = v.clone();
@@ -329,6 +353,13 @@ impl AppValue {
         }
     }
 
+    fn storage_rate(&self) -> u16 {
+        match self {
+            Self::Collection(v) => v.spec.storage_bytes_per_gas,
+            Self::Record(v) => v.record.storage_bytes_per_gas,
+            Self::Staged(v) => v.candidate.storage_bytes_per_gas,
+        }
+    }
     pub fn required_bond(&self) -> Result<u64, String> {
         let permanent = match self {
             Self::Collection(_) => false,
@@ -338,7 +369,7 @@ impl AppValue {
             }
             Self::Staged(v) => v.candidate.next_expires_at_unix_ms == 0,
         };
-        let bond = storage_gas_bond(self.payload_bytes()?, permanent)?;
+        let bond = storage_gas_bond_at(self.payload_bytes()?, permanent, self.storage_rate())?;
         if let Self::Record(r) = self {
             if r.record.revocable && matches!(r.record.status, RecordLifecycleStatus::Active) {
                 let worst = r.tombstone(u64::MAX, u32::MAX, u64::MAX, u8::MAX)?;
@@ -389,7 +420,7 @@ impl AppValue {
                 }
                 governance::validate_binding(s)?;
                 s.validate_fixed_template()?;
-                let owner = if s.ns_owner.is_ra() || s.ns_owner.is_portal() {
+                let owner = if s.ns_owner.is_gov() || s.ns_owner.is_ra() || s.ns_owner.is_portal() {
                     s.vault_sponsor
                 } else {
                     s.ns_owner.account()?
@@ -414,7 +445,9 @@ impl AppValue {
                 if v.slot_kind != FORMAL_SLOT
                     || v.instance_id == 0
                     || v.record.seq_no == 0
-                    || (v.record.updated_at_height == 0 && !v.ns_owner.is_ra())
+                    || (v.record.updated_at_height == 0
+                        && !v.ns_owner.is_ra()
+                        && !v.ns_owner.is_gov())
                 {
                     return Err("invalid QVSP formal record".into());
                 }
@@ -518,6 +551,9 @@ impl AppCollectionSpec {
     }
 
     pub(crate) fn check_size(&self, value: &AppValue) -> Result<(), String> {
+        if value.storage_rate() != self.storage_bytes_per_gas {
+            return Err("QVSP record price does not match collection".into());
+        }
         let max = usize::from(self.max_record_bytes);
         if value.encode()?.len() > max {
             return Err("QVSP collection record limit".into());
@@ -557,6 +593,7 @@ impl AppStagedValueWire {
             record_key: self.record_key.clone(),
             instance_id: self.instance_id,
             record: AppStateRecord {
+                storage_bytes_per_gas: c.storage_bytes_per_gas,
                 schema_id: c.next_schema_id,
                 seq_no: c
                     .base_seq_no
@@ -608,8 +645,14 @@ pub(crate) fn restore_rows(
         let value = AppValue::decode(raw)?;
         if let AppValue::Collection(v) = &value {
             let s = &v.spec;
+            if s.storage_bytes_per_gas != 0 && e.g2_at(height).is_none() {
+                return Err("storage rate before G2".into());
+            }
             s.check_rp_guards(e.q4_at(height))?;
-            if s.ns_owner.is_portal() {
+            if s.ns_owner.is_gov() {
+                e.g2.ok_or("system tables outside G2")?
+                    .check_table(s, height)?;
+            } else if s.ns_owner.is_portal() {
                 e.q4.ok_or("portal outside test genesis")?.check_table(s)?;
             } else if s.ns_owner.is_ra() {
                 e.q3.ok_or("RA table outside test genesis")?
@@ -644,7 +687,7 @@ pub(crate) fn restore_rows(
         }
     }
     if let Some(schedule) = e.q3 {
-        schedule.validate_rows(&values, accounts, height)?;
+        schedule.validate_rows(&values, accounts, height, e.g2)?;
     }
     for value in values.values() {
         let (owner, slug, id, payer) = match value {
@@ -659,7 +702,7 @@ pub(crate) fn restore_rows(
                     PortalRelease::decode(r.seq_no, r.schema_id, &r.attrs, &r.body)?;
                 }
                 if (!(e.activation_height..=height).contains(&r.updated_at_height)
-                    && !(v.ns_owner.is_ra() && r.updated_at_height == 0))
+                    && !((v.ns_owner.is_ra() || v.ns_owner.is_gov()) && r.updated_at_height == 0))
                     || r.updated_at_unix_ms > timestamp_ms
                     || (matches!(r.status, RecordLifecycleStatus::Active)
                         && r.expires_at_unix_ms != 0

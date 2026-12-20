@@ -357,6 +357,8 @@ The optional [G0 upgrade](qvsp.md#g0-stake-accounting) reconciles a finalized pa
 
 The optional [G1 profile](qvsp.md#g1-transparent-team-governance) lets a team select a fixed committee, a dedicated permanent roster or mature G0 stake. Its transparent votes act only within the authority the team signed at installation. Proposal deposits are refundable unless the veto threshold is reached.
 
+The optional [G2 protocol vote](qvsp.md#g2-protocol-governance) uses mature L1 stake. Upgrades also require approval by at least 66.7% of all eligible L2 seats at proposal creation. The activation height and minimum BFT time must both be reached. These test settings confer no external compliance status.
+
 An isolated network can enable [organization claims](qvsp.md#organization-claims-and-issuance). The co-signed claim covers organization data. Issuance still checks current accreditation and domain control. Public MTCs do not depend on application state.
 
 $$

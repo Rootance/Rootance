@@ -173,9 +173,30 @@ impl Vault<'_> {
         register: bool,
         extractions: u64,
     ) -> Result<VaultQuote, String> {
+        self.quote_at_rate(records, height, now, liquid, register, extractions, 0)
+    }
+
+    /// Use the verified G2 storage parameter when quoting a new vault.
+    pub fn quote_at_rate(
+        self,
+        records: &[RecordInput],
+        height: u64,
+        now: u64,
+        liquid: u64,
+        register: bool,
+        extractions: u64,
+        bytes_per_gas: u16,
+    ) -> Result<VaultQuote, String> {
         let mut txs = vec![self.create(u64::MAX)];
         txs.extend(records.iter().cloned().map(|v| self.put(v, u64::MAX)));
-        let inserts = quote_owner_inserts(self.owner, self.instance, height, now, &txs)?;
+        let inserts = quote_owner_inserts_at_rate(
+            self.owner,
+            self.instance,
+            height,
+            now,
+            &txs,
+            bytes_per_gas,
+        )?;
         let registration_gas = if register { GAS_COST_LIGHT_STATE } else { 0 };
         let extraction_gas = extractions
             .checked_mul(GAS_COST_PQ_VETKD)

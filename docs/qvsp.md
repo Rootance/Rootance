@@ -20,7 +20,7 @@ flowchart LR
 
 ### Collections and references
 
-The namespace `self:<AccountId>` belongs to an account. Credential rotation keeps its namespace. The protocol reserves `sys:`. Q3 exposes two `sys:ra` tables and Q4 adds `sys:ii-portal/releases`. Creation uses instance and policy sequence zero. The chain allocates a nonzero, monotonically increasing instance and starts the policy sequence at 1. Every later target must match both. Recreating a deleted name invalidates the old references.
+The namespace `self:<AccountId>` belongs to an account. Credential rotation keeps its namespace. The protocol reserves `sys:`. Q3 exposes two `sys:ra` tables and Q4 adds `sys:ii-portal/releases`. G2 enables the fixed `sys:gov` instance. Creation uses instance and policy sequence zero. The chain allocates a nonzero, monotonically increasing instance and starts the policy sequence at 1. Every later target must match both. Recreating a deleted name invalidates the old references.
 
 `ApplyAppBlueprint` creates 1–8 collections with up to 16 initial records. The target names the first collection. Sign the ordered manifest. Inside a draft dependency, instance zero and an absent explicit owner select a local reference. The sequence field then carries the zero-based collection index. The signed slug must match that index. Execution resolves the concrete instance and policy before persisting anything. Duplicate names, repeated initial keys, invalid references, failed guards or insufficient funds abort the entire transaction. Initial records undergo normal write or staging checks. Explicit read dependencies refer to the pre-transaction state.
 
@@ -80,7 +80,7 @@ The state registry now has 21 namespaces and 24 tags. `VK` still uses `0x12`, `0
 
 Omit zero vault balances, zero bonds and a zero formal ordinal. Omit the payer for vault-backed rows. Count each occupied slot, even after expiry. Timestamps use BFT milliseconds. An expiry of zero is permanent. A positive expiry includes its last millisecond. An expired row cannot satisfy a dependency.
 
-For each object, charge `ceil((B + 128) / 128)`, doubled for permanent live records and permanent candidates. B counts the tag and canonical wrapper after omitting the bond fields. The descriptor reserves the widest record count. A candidate also covers the maximum activated size. A vault moves Gas between available and allocated balances. Independent records charge their writer directly. Self-funded fees and locks consume received Gas first, refunds enter received Gas. Locks never count as consumption. Only liquid supply contributes to overhang pressure.
+For each object, charge `ceil((B + 128) / R)`, doubled for permanent live records and permanent candidates. R defaults to 128 bytes per Gas and is fixed at creation under G2. B counts the tag and canonical wrapper after omitting the bond fields. The descriptor reserves the widest record count. A candidate also covers the maximum activated size. A vault moves Gas between available and allocated balances. Independent records charge their writer directly. Self-funded fees and locks consume received Gas first, refunds enter received Gas. Locks never count as consumption. Only liquid supply contributes to overhang pressure.
 
 On recovery, check key preimages, canonical bytes, instances, both slot counts, the candidate base and per-vault allocations before publishing state. Reconcile each payer and verify that the sum of spendable and locked balances equals total Gas. A verified canonical block retains all state inputs when the detached signatures are pruned. Replaying it recomputes the original state and header commitments.
 
@@ -148,7 +148,7 @@ On an unsealed height-zero snapshot, schedule Q0–Q2 first and call `snapshot.s
 | `sys:ra/accreditations` | Instance 1, policy 1 | The RA slug identifies its operator, tier mask, global flag, authorized countries and audit references. A restricted grant must cover both the organization and registration countries. |
 | `sys:ra/audit-access` | Instance 2, policy 1 | Keyed by `<ra_slug>:<auditor>`. A named identity master may release `<ra_slug>/<dossier_id>` to that auditor under `chain:<chain_id>|app:sys:ra:audit-access:2:1`. |
 
-The only transaction allowed on these tables is a free revocation signed by three of the five designated accounts. The two grants are independent. Revoking issuance authority leaves historical dossiers and independent auditor access intact.
+Without G2 these tables allow only free revocation signed by three of the five designated accounts. G2 adds sponsor deposits, reviewed RA admission and council revocation. The two grants are independent. Revoking issuance authority leaves historical dossiers and independent auditor access intact.
 
 An RA selects `OrgTemplate` at `CreateAppCollection` for an empty `org-claims` table under its own account. The kernel fixes `RevocableClaim`, `CollectionVault`, the accreditation reference, both guards and their template digest. An ordinary collection with the same name cannot acquire that marker via a blueprint or policy update. To replace the template, clear eligible records and tombstones, withdraw the remaining vault balance, recreate the table and collect new signatures.
 
@@ -319,6 +319,38 @@ After the voting deadline, prune terminal ballots in batches of up to 16 exact k
 
 Use the [wire contract](api-reference.md#g1-transparent-governance) and [CLI guide](user-guide.md#g1-team-voting) for commands and proof inputs. The [execution tests](../crates/qtn-core/src/tests/qvsp/g1.rs) cover replay, rejection and escrow. The [QMDB test](../crates/qtn-node/src/storage_engine/tests/g0.rs) verifies the proposal, ballot and historical edge against the same finalized state after restart.
 
+## G2 protocol governance
+
+G2 is an opt-in test profile. Configure Q1 and G1 on an unsealed genesis, schedule Q2–Q4 first if needed, then call `snapshot.schedule_qvsp_g2(height, sponsor, reviewer, council, ballot_vault)?`. Complete the [G0 migration](#g0-stake-accounting) before opening a protocol proposal. Use PQ-locked accounts for the sponsor, five distinct council members and an independent reviewer outside that council. The sponsor may be a council member. The sponsor funds descriptors, the active config, the initial council and operator index, the ballot budget and 96 Gas of free capacity in each auxiliary vault. Insufficient funds fail the operation.
+
+The protocol instance `sys:gov/core` has six consecutive collection IDs. Read `config/active`, `proposals/<id_be64>`, `ballots/<key>`, `committee-mandates/<slot>`, `upgrade-plan/active` and `security-council/active` through the [application proof API](api-reference.md#g2-protocol-governance). The first three reuse G1 accounting and transparent ballots. Submit a `GovernanceAction::System` against the precise config generation. A team permission mask cannot select a protocol action. A proposer funds the proposal row separately from its deposit. The sponsor can top up the ballot vault. Governance cannot overwrite counters, sponsors or arbitrary descriptors.
+
+| Decision | Deposit in Gas | L1 quorum | Yes | Veto must be below | Voting and delay |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Parameters, disbursement, resume | 200 | 33.4% | >50% | 33.4% | 5 days + 48 hours |
+| Authorities, rosters, mandates | 1,000 | 40% | ≥66.7% | 33.4% | 7 days + 72 hours |
+| Upgrade | 2,000 | 50% | ≥66.7% | 25% | 7 days, then both activation conditions |
+| Council hotfix | 0 | 40% | ≥66.7% | 33.4% | 24 hours, then ≥24 hours of preparation |
+
+L1 uses G0 mature stake and the G1 proxy cap. Abstentions count for participation only. L2 votes on ordinary upgrades in a separate chamber. Each distinct eligible active signer in the serving committees gets one frozen seat. At least 66.7% of **all** frozen seats must vote yes. Two of three fall short. A protocol proposal has a seven-day execution window after unlock. Anyone can request settlement. A veto threshold burns the deposit once. Other outcomes return it once to the proposer's received Gas. Sealed ballots remain deferred to G3.
+
+**Controls and handovers**
+
+- Gas target adjustments are bounded to ±25% per execution. A rate of 32–1,024 bytes per Gas is pinned to each newly created collection and its rows. Pre-existing tables keep their price, including staged writes and tombstones. The original price is 128. Use `quote_owner_inserts_at_rate` or the Rust vault's `quote_at_rate` and set a signed debit cap. Beacon window or L1 roster changes require an idle round. Treasury and insurance disbursements require a funded source, a registered non-system recipient and a report digest.
+- Root, ICA and RA admission require an explicit positive review **before** unlock. The reviewer records one decision. For a new Q3 accreditation, fund the existing RA vault and use the exact descriptor, a new operator and slug, valid attributes, canonical body and future expiry. Each operator has a permanent index. The allowlisted collection-management action is limited to an empty `sys:gov/bulletins` table. Its write and deletion guards govern publication via Q1. The six protocol tables remain protected. Q4 portal publishing stays under its own guards.
+- Mandates last from one to fourteen days. A mandate binds the proposal, config generation, slot, source epoch, target members and threshold. Starting resharing requires the existing old and joining votes and binds one rotation ID. Signers verify the descriptor and formal row against the same certified root during rotation and self-test. Activation rechecks the mandate and existing self-test evidence and consumes the mandate in the epoch transition. Ordinary certificate issuance needs no mandate proof.
+- Propose the digest of a canonical dACME public-key map. After execution, deliver the entire map within the approved one-to-seven-day interval. Each DNS name requires a quorum under the new distinct keys, for example nine of thirteen. Old cached attestations become unusable immediately. The complete map enters the permanent transaction and the global state commitment.
+- A team may opt into bit 16 at installation with Q4 and at least 72 hours of delay. Approve a digest of one to four fresh credentials, then deliver the exact list within one to seven days. Each key proves possession over the signed transaction and its index. The list survives witness pruning. The credential epoch, PQ lock and subkeys are checked again. In both handovers the next transaction in the same block sees the replacement. Failed delivery preserves the original state. Close expired tickets explicitly with `ExecuteGovernanceProposal`.
+- A scoped `SignalingOrDecryptGrant` requires a team veto guard and Q2. A guarded read on another collection of that team must name the formal proposals table and proposal schema, an active named master, the approved caller and a suffix of the form `prefix/item`. The signer checks the executed proposal again before release. A zero-Gas cancellation can prevent a future release. Previously delivered keys cannot be recalled.
+
+**Upgrades and emergencies**
+
+Three of five current council members can revoke an RA, pause new derivations, cancel a pending upgrade before its activation block or propose a hotfix. Resuming requires a Class 1 decision. The council cannot transfer funds or change prices by emergency signature.
+
+An ordinary plan needs at least 302,400 further heights **and** seven days of BFT time after execution. A hotfix needs a later height and at least a day. Verify the platform binary with pinned finality and a recent minimum height before deployment. The hash check provides no independent audit or assurance of build reproducibility.
+
+Mode 0 switches on the first block satisfying both bounds. The supported optional flag `exact-team-deposit` requires future team proposals to deposit exactly the configured minimum. Mode 1 rejects incompatible candidates with `G2_UPGRADE_REQUIRED`. A speculative timestamp alone never stops a process. When even the earliest possible child of the durable parent must halt, the validator syncs HeadMeta and exits with code 75. Restart checks that same boundary. If a candidate jumps across the time bound while an earlier timestamp is still admissible, the old validator refuses that candidate and may require operator intervention. Install the verified compatible software separately.
+
 ## Activation and compatibility
 
 All five application profiles are off by default. On an isolated chain, configure the initial `ChainLedgerSnapshot` before committing genesis. All replicas must agree on every activation height. The standalone registry may already have Root and ICA certificate heights. Q3 needs the test registry described above. To enable Q0–Q2 at the first block after the initial height, use
@@ -330,7 +362,7 @@ snapshot.schedule_qvsp_q1(first)?;
 snapshot.schedule_qvsp_q2(first, false)?;
 ```
 
-Q0 enables owner-only execution, Q1 adds policies, blueprints, transfers and lifecycle rules, and Q2 enables guarded extraction. Each stage may start at the same height as the preceding stage or later. Omit trailing stages to keep them disabled. Passing `false` restricts application orders to registered masters. K0 compatibility requires both an explicit `true` and an active genesis `VetKdPolicy`. The schedule is immutable after genesis. Track A issuance, staking, rewards and committee selection remain independent of application rows.
+Q0 enables owner-only execution, Q1 adds policies, blueprints, transfers and lifecycle rules, and Q2 enables guarded extraction. Each stage may start at the same height as the preceding stage or later. Omit trailing stages to keep them disabled. Passing `false` restricts application orders to registered masters. K0 compatibility requires both an explicit `true` and an active genesis `VetKdPolicy`. The schedule is immutable after genesis. With G2 disabled, Track A issuance, staking, rewards and committee selection remain independent of application rows.
 
 An unextended snapshot decodes with zero locked Gas, the entire existing supply liquid and no rows. Zero account locks, missing schedule, empty row list and absent auxiliary signatures are omitted on encoding. The original payload discriminators and the ordinary account digest at zero lock remain unchanged. The development gateway enforces the current storage schema on its outer files. To exercise the new schema, use a fresh isolated data directory. An old directory must retain its original keys, WAL and snapshot as a set. There is no automatic in-place migration of an existing network.
 

@@ -20,10 +20,16 @@ pub(crate) fn reconcile_governance(
     let mut ballots = BTreeMap::<WindowId, Vec<GovernanceBallot>>::new();
     let accounts: BTreeMap<_, _> = s.accounts.iter().map(|a| (a.account_id, a)).collect();
     let now = s.last_block_timestamp_ms;
+    if let Some(g) = e.g2 {
+        g.validate_registry(s, rows)?;
+    }
     for v in rows.values() {
         let AppValue::Collection(v) = v else { continue };
         let spec = &v.spec;
-        if !enabled && (spec.module.is_some() || spec.bound_weight_slot.is_some()) {
+        if !enabled
+            && !spec.ns_owner.is_gov()
+            && (spec.module.is_some() || spec.bound_weight_slot.is_some())
+        {
             return Err("module before G1".into());
         }
         let Some(b) = &spec.module else { continue };
@@ -41,7 +47,21 @@ pub(crate) fn reconcile_governance(
                 return Err("missing governance config".into());
             };
             let state = GovernanceState::decode(&r.record)?;
-            state.validate(&spec.ns_owner, &state.config)?;
+            if spec.ns_owner.is_gov() {
+                let mut expected = GovernanceState::initial(e.g2.ok_or("missing G2")?.rules());
+                expected.next_proposal_id = state.next_proposal_id;
+                expected.open_proposals = state.open_proposals;
+                if state != expected || state.next_proposal_id == 0 {
+                    return Err("altered system governance rules".into());
+                }
+            } else {
+                state.validate(&spec.ns_owner, &state.config)?;
+                if state.immutable_max_permissions_mask & GOV_ROTATE != 0
+                    && (e.g2_at(s.height).is_none() || e.q4_at(s.height).is_none())
+                {
+                    return Err("unsupported credential grant".into());
+                }
+            }
             if spec.active_record_count != 1 || state.config_pending && state.open_proposals != 1 {
                 return Err("bad governance config".into());
             }
@@ -51,7 +71,9 @@ pub(crate) fn reconcile_governance(
                 {
                     return Err("missing voter".into())
                 }
-                VoteWeightSource::NativeL1MatureStake if s.staking_rewards.g0.is_none() => {
+                VoteWeightSource::NativeL1MatureStake
+                    if !spec.ns_owner.is_gov() && s.staking_rewards.g0.is_none() =>
+                {
                     return Err("native electorate without G0".into())
                 }
                 _ => {}
@@ -110,7 +132,10 @@ pub(crate) fn reconcile_governance(
         };
         let inst = b.config_instance;
         let (spec, state) = configs.get(&inst).ok_or("orphan governance row")?;
-        if !e.g1_active(r.record.updated_at_height)
+        if (!e.g1_active(r.record.updated_at_height)
+            && !(spec.ns_owner.is_gov()
+                && b.role == ModuleRole::Config
+                && r.record.updated_at_height == 0))
             || r.record.expires_at_unix_ms != 0
             || r.record.status != RecordLifecycleStatus::Active
             || r.record.module_role != (b.role != ModuleRole::Members).then_some(b.role)
@@ -151,34 +176,58 @@ pub(crate) fn reconcile_governance(
                     || p.deadline_ms <= p.start_ms
                     || p.executable_after_unix_ms < p.deadline_ms
                     || p.expires_ms != sum(p.executable_after_unix_ms, GOV_EXECUTION_WINDOW_MS)?
-                    || p.deposit_gas == 0
+                    || (p.deposit_gas == 0 && !spec.ns_owner.is_gov())
                     || p.deposit_gas > crate::chain_kernel::MAX_BLOCK_GAS - 5
                     || p.burned && !matches!(p.status, GOV_REJECTED | GOV_CANCELLED)
                 {
                     return Err("invalid governance proposal".into());
                 }
-                if !p.terminal() {
-                    let c = &state.config;
-                    if p.config_version != spec.policy_seq
-                        || !matches!(p.status, GOV_VOTING | GOV_TIMELOCK)
-                        || p.deposit_gas < c.min_proposal_deposit_gas
-                        || p.deadline_ms != sum(p.start_ms, c.voting_period_ms)?
-                        || p.executable_after_unix_ms != sum(p.deadline_ms, c.timelock_delay_ms)?
-                        || p.native
-                            != matches!(c.weight_source, VoteWeightSource::NativeL1MatureStake)
-                        || (p.status == GOV_TIMELOCK
-                            && (now < p.deadline_ms || !p.tally.outcome(c)?.0))
-                    {
-                        return Err("invalid open governance proposal".into());
+                if spec.ns_owner.is_gov() {
+                    p.validate_protocol(e)?;
+                } else {
+                    if matches!(p.action, GovernanceAction::System { .. }) {
+                        return Err("system action outside sys:gov".into());
                     }
-                    state.permits(&spec.ns_owner, &p.action)?;
+                    let key_grant =
+                        matches!(p.action, GovernanceAction::AccountRotateCredentials { .. });
+                    if key_grant != p.control.is_some()
+                        || (key_grant
+                            || matches!(p.action, GovernanceAction::SignalingOrDecryptGrant { .. }))
+                            && e.g2_at(p.created_height).is_none()
+                    {
+                        return Err("invalid G2 team proposal".into());
+                    }
+                    if !p.terminal() || p.pending_handover() {
+                        let c = &state.config;
+                        if p.deposit_gas < c.min_proposal_deposit_gas
+                            || p.deadline_ms != sum(p.start_ms, c.voting_period_ms)?
+                            || p.executable_after_unix_ms
+                                != sum(p.deadline_ms, c.timelock_delay_ms)?
+                            || p.native
+                                != matches!(c.weight_source, VoteWeightSource::NativeL1MatureStake)
+                            || p.status == GOV_TIMELOCK
+                                && (now < p.deadline_ms || !p.tally.outcome(c)?.0)
+                        {
+                            return Err("invalid team voting terms".into());
+                        }
+                        state.permits(&spec.ns_owner, &p.action)?;
+                    }
+                }
+                if !p.terminal() || p.pending_handover() {
+                    if p.config_version != spec.policy_seq
+                        || (!p.pending_handover() && !matches!(p.status, GOV_VOTING | GOV_TIMELOCK))
+                    {
+                        return Err("invalid open proposal".into());
+                    }
                     if p.action.config_change() {
                         changing.insert(inst);
                     }
                     let n = open.entry(inst).or_default();
                     *n = sum(*n, 1)?;
-                    let amount = deposits.entry(p.proposer).or_default();
-                    *amount = sum(*amount, p.deposit_gas)?;
+                    if !p.terminal() {
+                        let amount = deposits.entry(p.proposer).or_default();
+                        *amount = sum(*amount, p.deposit_gas)?;
+                    }
                 }
                 proposals.insert(id, p);
             }
@@ -297,6 +346,7 @@ pub(crate) fn reconcile_governance(
                 } = *entry
                 {
                     let n = match role {
+                        VoteRole::L2Seat => continue,
                         VoteRole::Member => return Err("non-native vote".into()),
                         VoteRole::Delegator { validator } => mature(StakeObject::Edge {
                             owner: voter,
@@ -365,6 +415,7 @@ fn check_votes(
             return Err("invalid roster freeze".into());
         }
     }
+    let mut seats = [0u32; 2];
     for entry in entries {
         match *entry {
             GovernanceBallot::Vote {
@@ -373,6 +424,18 @@ fn check_votes(
                 choice,
                 weight,
             } if weight > 0 && !voter.is_system_reserved() => match role {
+                VoteRole::L2Seat if p.native && weight == 1 => {
+                    let c = p.control.as_ref().ok_or("missing L2 chamber")?;
+                    if c.seats.binary_search(&voter).is_err() {
+                        return Err("ineligible L2 vote".into());
+                    }
+                    let i = match choice {
+                        VoteChoice::Yes => 0,
+                        VoteChoice::No => 1,
+                        _ => return Err("invalid L2 choice".into()),
+                    };
+                    seats[i] = seats[i].checked_add(1).ok_or("L2 overflow")?;
+                }
                 VoteRole::Validator if p.native => {
                     validators.insert(voter, (choice, weight));
                 }
@@ -422,7 +485,10 @@ fn check_votes(
             .or_default()
             .vote(&mut tally, choice, 0, w)?;
     }
-    if proxies != recorded || tally != p.tally {
+    if p.control.as_ref().is_some_and(|c| [c.yes, c.no] != seats)
+        || proxies != recorded
+        || tally != p.tally
+    {
         return Err("governance tally mismatch".into());
     }
     Ok(())

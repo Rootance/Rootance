@@ -95,7 +95,6 @@ impl RaGrant {
             || *r.schema_id != SCHEMA_RA_ACCRED_V1
             || !r.revocable
             || r.seq_no != 1
-            || r.updated_at_height != 0
             || r.updated_at_unix_ms > now
             || !r.active_at(now)
         {
@@ -202,6 +201,7 @@ impl OrgTestSchedule {
             ],
         });
         AppCollectionSpec {
+            storage_bytes_per_gas: 0,
             version: 1,
             ns_owner: reference.ns_owner,
             collection_slug: reference.collection_slug,
@@ -252,6 +252,7 @@ impl OrgTestSchedule {
         rows: &BTreeMap<Hash256, AppValue>,
         accounts: &[AccountState],
         height: u64,
+        g2: Option<G2Schedule>,
     ) -> Result<(), String> {
         let pq = accounts
             .iter()
@@ -277,7 +278,10 @@ impl OrgTestSchedule {
                         }
                         continue;
                     }
-                    if r.updated_at_height != 0 || r.seq_no != 1 {
+                    if (r.updated_at_height != 0
+                        && g2.is_none_or(|cfg| r.updated_at_height < cfg.activation_height))
+                        || r.seq_no != 1
+                    {
                         return Err("RA writes require genesis".into());
                     }
                     if row.collection_slug == ACCREDITATIONS {
@@ -357,7 +361,9 @@ fn registry_digest(rows: &BTreeMap<Hash256, AppValue>) -> Result<ByteArray<32>, 
     let mut h = Sha3_256::new();
     h.update(b"QTN-ORG-TEST-GENESIS-V1|");
     for v in rows.values() {
-        if matches!(v,AppValue::Collection(r) if r.spec.ns_owner.is_portal()) {
+        if matches!(v,AppValue::Collection(r) if r.spec.ns_owner.is_portal()||r.spec.ns_owner.is_gov())
+            || matches!(v,AppValue::Record(r) if r.ns_owner.is_gov())
+        {
             continue;
         }
         let bytes = v.encode()?;
@@ -415,6 +421,7 @@ impl crate::chain_kernel::ChainLedgerSnapshot {
                     slot_kind: FORMAL_SLOT,
                     record_key: key.into(),
                     record: AppStateRecord {
+                        storage_bytes_per_gas: 0,
                         schema_id: schema.into(),
                         seq_no: 1,
                         status: RecordLifecycleStatus::Active,
@@ -492,7 +499,7 @@ impl crate::chain_kernel::ChainLedgerSnapshot {
         q.next_collection_instance_id = 3;
         q.locked_storage_gas_supply = locked;
         q.validate(0, self.total_gas_supply)?;
-        schedule.validate_rows(&rows, &self.accounts, 0)?;
+        schedule.validate_rows(&rows, &self.accounts, 0, None)?;
         let bytes = rows
             .values()
             .map(|v| v.encode().map(ByteBuf::from))

@@ -1434,6 +1434,9 @@ pub struct ChainLedgerSnapshotRepr {
     #[cbor(key = 53)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stake_rows: Vec<ByteBuf>,
+    #[cbor(key = 54)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub governed_dacme: Option<crate::qvsp::DacmeRoster>,
 }
 
 impl StableCodec for ChainLedgerSnapshot {
@@ -1509,6 +1512,7 @@ impl StableCodec for ChainLedgerSnapshot {
             qvsp: self.qvsp,
             g0_cutover: self.g0_cutover.clone(),
             stake_rows: self.stake_rows.clone(),
+            governed_dacme: self.governed_dacme.clone(),
             app_rows: self.app_rows.clone(),
         })
     }
@@ -1583,6 +1587,7 @@ impl StableCodec for ChainLedgerSnapshot {
             qvsp: repr.qvsp,
             g0_cutover: repr.g0_cutover,
             stake_rows: repr.stake_rows,
+            governed_dacme: repr.governed_dacme,
             app_rows: repr.app_rows,
         })
     }

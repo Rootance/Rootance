@@ -92,6 +92,9 @@ impl OrgClaimInputRef {
         let AppValue::Record(ra) = lookup(&ra)? else {
             return Err("missing accreditation record".into());
         };
+        if ra.record.updated_at_height > height {
+            return Err("future accreditation".into());
+        }
         let grant = RaGrant::from_record(&ra, &self.ra_slug, operator, now)?;
         let AppValue::Collection(collection) = lookup(&descriptor)? else {
             return Err("missing organization descriptor".into());

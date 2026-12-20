@@ -1,5 +1,5 @@
 //! G1. Namespace-scoped transparent governance on authenticated Q1 rows.
-//! The action type deliberately has no system, credential or decryption capability.
+//! G2 extensions require an independent schedule and explicit authority.
 use super::*;
 use crate::stake::{Observation, WindowId, DAY_MS, MAX_WINDOW_MS};
 use sha3::{Digest, Sha3_256};
@@ -129,6 +129,26 @@ pub struct GovernanceState {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum GovernanceAction {
+    System {
+        #[cbor(key = 22)]
+        system_action: Box<SystemGovAction>,
+    },
+    SignalingOrDecryptGrant {
+        #[cbor(key = 1)]
+        memo_digest: ByteArray<32>,
+        #[cbor(key = 2)]
+        authorized_subject: AccountId,
+        #[cbor(key = 3)]
+        scope_or_sub_id_prefix: String,
+    },
+    AccountRotateCredentials {
+        #[cbor(key = 18)]
+        next_credentials_digest: ByteArray<32>,
+        #[cbor(key = 19)]
+        enable_pq_lock: bool,
+        #[cbor(key = 20)]
+        grant_ttl_ms: u64,
+    },
     Signaling {
         #[cbor(key = 1)]
         memo_digest: ByteArray<32>,
@@ -201,7 +221,18 @@ impl GovernanceAction {
         matches!(self, Self::UpdateGovernanceModuleConfig { .. })
     }
     fn subject(&self, proposer: AccountId) -> AccountId {
-        if let Self::AccountTreasurySpend { recipient, .. } = self {
+        if let Self::SignalingOrDecryptGrant {
+            authorized_subject, ..
+        } = self
+        {
+            *authorized_subject
+        } else if let Self::System { system_action } = self {
+            if let SystemGovAction::DisburseSystemPool { recipient, .. } = system_action.as_ref() {
+                *recipient
+            } else {
+                proposer
+            }
+        } else if let Self::AccountTreasurySpend { recipient, .. } = self {
             *recipient
         } else {
             proposer
@@ -217,6 +248,7 @@ pub enum VoteChoice {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
 pub enum VoteRole {
+    L2Seat,
     Member,
     Validator,
     Delegator {
@@ -233,6 +265,28 @@ pub struct ProposalRef {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum GovernanceCommand {
+    SubmitTrackAComplianceReview {
+        #[cbor(key = 159)]
+        proposal: ProposalRef,
+        #[cbor(key = 163)]
+        endorsed: bool,
+    },
+    CompleteGovCredentialRotation {
+        #[cbor(key = 159)]
+        proposal: ProposalRef,
+        #[cbor(key = 164)]
+        credentials: Vec<crate::chain_kernel::PasskeyCredential>,
+    },
+    CompleteDacmeRosterUpdate {
+        #[cbor(key = 159)]
+        proposal: ProposalRef,
+        #[cbor(key = 165)]
+        roster_pks: DacmeRoster,
+    },
+    EmergencyRestriction {
+        #[cbor(key = 166)]
+        restriction: SecurityAction,
+    },
     CreateMemberCollection {
         #[cbor(key = 150)]
         weight_attr_slot: u8,
@@ -288,6 +342,11 @@ pub enum GovernanceCommand {
 impl GovernanceCommand {
     pub fn gas(&self) -> u64 {
         match self {
+            Self::SubmitTrackAComplianceReview { .. } => 1,
+            Self::CompleteGovCredentialRotation { .. } | Self::CompleteDacmeRosterUpdate { .. } => {
+                2
+            }
+            Self::EmergencyRestriction { .. } => 0,
             Self::CreateMemberCollection { .. } | Self::ExecuteGovernanceProposal { .. } => 5,
             Self::InstallAppModule { .. } | Self::SubmitGovernanceProposal { .. } => 10,
             Self::CastGovernanceVote { .. } | Self::SetGovernanceMember { .. } => 1,
@@ -354,6 +413,9 @@ pub struct GovernanceProposal {
     pub burned: bool,
     #[cbor(key = 17)]
     pub native: bool,
+    #[cbor(key = 18)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<ProposalControl>,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Cbor)]
 pub struct ValidatorProposalSlot {
@@ -431,7 +493,7 @@ impl GovernanceState {
             3_600_000..=30 * DAY_MS
         };
         if self.immutable_max_permissions_mask
-            & !(GOV_SIGNAL | GOV_RECORDS | GOV_POLICY | GOV_SPEND)
+            & !(GOV_SIGNAL | GOV_RECORDS | GOV_POLICY | GOV_SPEND | GOV_ROTATE)
             != 0
             || c.permissions_mask & !self.immutable_max_permissions_mask != 0
             || c.max_spend_per_proposal_uqtn > self.immutable_max_spend_uqtn
@@ -439,6 +501,7 @@ impl GovernanceState {
             || (c.permissions_mask & GOV_SPEND != 0
                 && (c.timelock_delay_ms < 2 * DAY_MS || c.max_spend_per_proposal_uqtn == 0))
             || !periods.contains(&c.voting_period_ms)
+            || (c.permissions_mask & GOV_ROTATE != 0 && c.timelock_delay_ms < 3 * DAY_MS)
             || c.allow_sealed_ballots
             || !(1..=crate::chain_kernel::MAX_BLOCK_GAS - 5).contains(&c.min_proposal_deposit_gas)
             || [c.quorum_bps, c.pass_threshold_bps, c.veto_threshold_bps]
@@ -515,6 +578,36 @@ impl GovernanceState {
         use GovernanceAction::*;
         let c = &self.config;
         let required = match action {
+            System { .. } => return Err("team cannot submit protocol actions".into()),
+            AccountRotateCredentials {
+                next_credentials_digest,
+                grant_ttl_ms,
+                ..
+            } => {
+                if c.timelock_delay_ms < 3 * DAY_MS
+                    || !(DAY_MS..=7 * DAY_MS).contains(grant_ttl_ms)
+                    || **next_credentials_digest == [0; 32]
+                {
+                    return Err("invalid credential grant".into());
+                }
+                GOV_ROTATE
+            }
+            SignalingOrDecryptGrant {
+                authorized_subject,
+                scope_or_sub_id_prefix: prefix,
+                ..
+            } => {
+                if authorized_subject.is_system_reserved()
+                    || prefix.is_empty()
+                    || prefix.len() > 64
+                    || !prefix
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                {
+                    return Err("invalid scoped subject".into());
+                }
+                GOV_SIGNAL
+            }
             Signaling { .. } => GOV_SIGNAL,
             AppPutRecord { .. } | AppStageRecord { .. } | AppRevokeOrDeleteRecord { .. } => {
                 GOV_RECORDS
@@ -689,7 +782,13 @@ impl GovernanceProposal {
                 id: self.action.subject(self.proposer),
             },
             ShortAscii {
-                text: String::new(),
+                text: match &self.action {
+                    GovernanceAction::SignalingOrDecryptGrant {
+                        scope_or_sub_id_prefix,
+                        ..
+                    } => scope_or_sub_id_prefix.clone(),
+                    _ => String::new(),
+                },
             },
             Uint64 {
                 val: self.executable_after_unix_ms,
@@ -701,6 +800,7 @@ impl GovernanceProposal {
 /// already binds the namespace, and the ballot row binds the module generation.
 pub fn governance_ballot_key(id: u64, voter: AccountId, role: VoteRole) -> Vec<u8> {
     let (tag, v) = match role {
+        VoteRole::L2Seat => (5, voter),
         VoteRole::Member => (1, voter),
         VoteRole::Validator => (2, voter),
         VoteRole::Delegator { validator } => (3, validator),
@@ -712,7 +812,7 @@ pub fn governance_proxy_key(id: u64, v: AccountId) -> Vec<u8> {
 }
 fn ballot_key(id: u64, tag: u8, voter: AccountId, validator: AccountId) -> Vec<u8> {
     let mut k = id.to_be_bytes().to_vec();
-    k.extend([1, tag]);
+    k.extend([if tag == 5 { 2 } else { 1 }, tag]);
     k.extend(voter.as_bytes());
     k.extend(validator.as_bytes());
     k
@@ -752,6 +852,13 @@ pub(super) fn reserve(r: &mut AppStateRecord) -> Result<(), String> {
         }
         ModuleRole::Proposals => {
             let mut p = GovernanceProposal::decode(r)?;
+            if let Some(c) = p.control.as_mut() {
+                c.handover_until = u64::MAX;
+                c.revision = u64::MAX;
+                c.review = ComplianceReview::Endorsed;
+                c.yes = u32::MAX;
+                c.no = u32::MAX;
+            }
             p.ballot_rows = u64::MAX;
             p.tally.yes = u64::MAX;
             p.tally.no = u64::MAX;
@@ -791,7 +898,11 @@ pub(super) fn validate_binding(s: &AppCollectionSpec) -> Result<(), String> {
         return Err("unexpected member weight".into());
     }
     let Some(m) = &s.module else { return Ok(()) };
-    let owner = s.ns_owner.account()?;
+    let owner = if s.ns_owner.is_gov() {
+        s.vault_sponsor
+    } else {
+        s.ns_owner.account()?
+    };
     let expected = match m.role {
         ModuleRole::Config | ModuleRole::Members => MutationMode::MonotonicSeq,
         ModuleRole::Proposals => MutationMode::MonotonicSeq,
@@ -809,7 +920,7 @@ pub(super) fn validate_binding(s: &AppCollectionSpec) -> Result<(), String> {
             != (m.role == ModuleRole::Proposals)
         || (s.bound_weight_slot.is_some()) != (m.role == ModuleRole::Members)
         || (m.role != ModuleRole::Members
-            && (s.collection_slug != m.role.slug(&m.instance_slug)?
+            && (s.collection_slug != m.slug(&s.ns_owner)?
                 || s.instance_id != sum(m.config_instance, m.role.offset())?))
         || (m.role != ModuleRole::Config && s.policy_seq != 1)
         || usize::from(s.max_record_bytes) != MAX_APP_RECORD_WIRE_BYTES
@@ -854,14 +965,25 @@ impl GovernanceCommand {
         if matches!(self, Self::CreateMemberCollection { .. }) {
             return Ok(());
         }
-        let name = target
-            .collection_slug
-            .strip_suffix("-config")
-            .ok_or("expected module config reference")?;
+        let name = if target.ns_owner.is_gov() {
+            if target.collection_slug != "config" || self.creates() {
+                return Err("invalid system target".into());
+            }
+            "core"
+        } else {
+            target
+                .collection_slug
+                .strip_suffix("-config")
+                .ok_or("expected module config reference")?
+        };
         let mut role = |r: ModuleRole| -> Result<CollectionRef, String> {
             let col = CollectionRef {
                 ns_owner: target.ns_owner.clone(),
-                collection_slug: r.slug(name)?,
+                collection_slug: if target.ns_owner.is_gov() {
+                    G2_TABLES[r.offset() as usize].to_owned()
+                } else {
+                    r.slug(name)?
+                },
                 expected_instance_id: sum(target.expected_instance_id, r.offset())?,
                 expected_policy_seq: 1,
             };
@@ -905,7 +1027,10 @@ impl GovernanceCommand {
                 }
                 id
             }
-            Self::ExecuteGovernanceProposal { proposal }
+            Self::SubmitTrackAComplianceReview { proposal, .. }
+            | Self::CompleteDacmeRosterUpdate { proposal, .. }
+            | Self::CompleteGovCredentialRotation { proposal, .. }
+            | Self::ExecuteGovernanceProposal { proposal }
             | Self::VetoOrCancelGovernanceProposal { proposal } => proposal.proposal_id,
             Self::PruneGovernanceProposal {
                 proposal_id,

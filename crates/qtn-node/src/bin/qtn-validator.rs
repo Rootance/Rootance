@@ -143,6 +143,11 @@ fn parse_peers(spec: &str) -> Result<Vec<(MlDsa65PublicKey, SocketAddr)>, String
     Ok(out)
 }
 
+fn stop_for_upgrade(id: u64) {
+    eprintln!("Finalized protocol upgrade {id} requires a new validator binary. Verify its digest before restarting.");
+    std::process::exit(75)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args == ["--verify-threshold-status"] {
@@ -615,8 +620,19 @@ fn main() {
         let mut restored_chain = template
             .instantiate_chain(&template.genesis_snapshot)
             .expect("instantiate base chain for cold-boot recovery");
+        state.lock().unwrap().on_durable_upgrade(stop_for_upgrade);
         match store.restore_chain_state(&mut restored_chain).await {
             Ok(Some(anchor)) if anchor.height > 0 => {
+                if let Some(id) = restored_chain
+                    .qvsp_economics()
+                    .and_then(|q| q.required_halt(anchor.height, restored_chain.last_block_timestamp_ms))
+                {
+                    if let Err(e) = store.flush_head().await {
+                        eprintln!("Failed to sync restored upgrade boundary: {e}");
+                        std::process::exit(1);
+                    }
+                    stop_for_upgrade(id);
+                }
                 println!(
                     "qtn-validator recovered QtnStorageEngine state at height #{} | state_root={}",
                     anchor.height,

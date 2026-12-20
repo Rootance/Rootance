@@ -78,6 +78,8 @@ qtn-cli vetkd recover-key --mpk mpk.cbor --tsk tsk.cbor --delivery delivery.json
 
 [G1 投票表](qvsp.zh-CN.md#g1-团队透明投票)和永久名册不能作为条件派生的目标或依赖。公开表决结论不包含解密授权。
 
+启用 [G2](qvsp.zh-CN.md#g2-协议治理) 后，同团队正式提案行可作为具名活跃主钥的读取依赖。只有已执行的限定授权可授予指定受益人和以斜线分隔的前缀。释放前再次检查取消状态和紧急暂停。普通表态、选票和成员表不能授予访问权。
+
 ---
 
 [组织测试配置](qvsp.zh-CN.md#创世名录和固定模板)为审计记录保留 `chain:<chain_id>|app:sys:ra:audit-access:2:1`。仅允许具名身份主钥。子身份首段必须与获批的 RA slug 完全相同。

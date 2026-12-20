@@ -8,20 +8,25 @@ use qtn_core::stake::*;
 
 #[test]
 fn qvsp_g0_qmdb_cutover_proofs_and_restart() {
-    check_restart(false);
+    check_restart(false, false);
 }
 
 #[test]
 fn qvsp_g1_qmdb_native_escrow_ballot_and_checkpoint_restart() {
-    check_restart(true);
+    check_restart(true, false);
 }
 
-fn check_restart(g1: bool) {
+#[test]
+fn qvsp_g2_qmdb_system_proposal_and_council_restart() {
+    check_restart(false, true);
+}
+
+fn check_restart(g1: bool, g2: bool) {
     deterministic::Runner::seeded(0x90DB_C004).start(|context| async move {
         let mut chain = make_small_chain(50);
         let mut users = vec![];
         let mut mapping = StakeMapping::default();
-        for i in 1..=2 {
+        for i in 1..=if g2 { 6 } else { 2 } {
             let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[i; 32]);
             let alg = CosePasskeyAlg::MlDsa65PostQuantum;
             let bytes = pk.into_bytes();
@@ -51,12 +56,27 @@ fn check_restart(g1: bool) {
             );
         }
         let (d, v) = (users[0].0, users[1].0);
+        if g2 {
+            chain
+                .apply_system_op(SystemOp::FaucetCredit {
+                    account: d,
+                    opening: None,
+                    add_bond_uqtn: 0,
+                    add_liquid_uqtn: 0,
+                    add_gas: 4000,
+                })
+                .unwrap();
+        }
         let mut s = chain.export_ledger_snapshot();
         s.pending_system_ops.clear();
         s.schedule_qvsp(1).unwrap();
         s.schedule_qvsp_q1(1).unwrap();
-        if g1 {
+        if g1 || g2 {
             s.schedule_qvsp_g1(1).unwrap();
+        }
+        if g2 {
+            s.schedule_qvsp_g2(1, d, users[5].0, std::array::from_fn(|i| users[i].0), 500)
+                .unwrap();
         }
         let owner = s.accounts.iter_mut().find(|a| a.account_id == d).unwrap();
         owner.delegated_uqtn = 100;
@@ -99,6 +119,34 @@ fn check_restart(g1: bool) {
                 },
             ),
         ];
+        if g2 {
+            let g = chain.qvsp_economics().unwrap().g2.unwrap();
+            let action = Act::System {
+                system_action: Box::new(qvsp::SystemGovAction::UpdateProtocolParams {
+                    target_gas_per_window: None,
+                    storage_bond_bytes_per_gas: Some(64),
+                    beacon_window_slots: None,
+                }),
+            };
+            txs.push(sign(
+                3,
+                SystemPrimitivePayload::Qvsp {
+                    request: Box::new(QvspRequest {
+                        target: g.config(),
+                        projection: Default::default(),
+                        read_collections: vec![],
+                        max_debit_gas: 500,
+                        action: QvspAction::GovernanceV1 {
+                            command: Box::new(Cmd::SubmitGovernanceProposal {
+                                proposal_id: 1,
+                                action: Box::new(action),
+                                deposit_gas: 200,
+                            }),
+                        },
+                    }),
+                },
+            ));
+        }
         let owner = NamespaceOwner::Account { owner_account: d };
         let proposal_key =
             qvsp::app_record_state_key(&owner, "dao-proposals", 0, &1u64.to_be_bytes()).unwrap();
@@ -252,6 +300,23 @@ fn check_restart(g1: bool) {
             .unwrap()
             .unwrap();
         assert_eq!(restored.v8_state_root(), chain.v8_state_root());
+        if g2 {
+            let q = restored.qvsp_economics().unwrap();
+            let g = q.g2.unwrap();
+            assert_eq!(q.locked_governance_gas_supply, 200);
+            for (slug, key) in [
+                ("proposals", &1u64.to_be_bytes()[..]),
+                (qvsp::COUNCIL, qvsp::CONFIG_KEY),
+            ] {
+                let t = g.table(slug).unwrap();
+                for k in [t.key().unwrap(), t.record_key(0, key).unwrap()] {
+                    let (root, proof) = reopened.prove_state_key(&k).await.unwrap();
+                    assert_eq!(<[u8; 32]>::from(root), block.state_root);
+                    let v = AppValue::decode(proof.verify(&k, &root).unwrap().unwrap()).unwrap();
+                    assert_eq!(restored.app_row(&k), Some(&v));
+                }
+            }
+        }
         assert_eq!(restored.stake_at(id, edge).unwrap().mature, 100);
         assert_eq!(restored.validator_delegated_stake_uqtn(&v), 70);
         if g1 {

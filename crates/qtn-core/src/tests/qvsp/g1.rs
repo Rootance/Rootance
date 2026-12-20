@@ -18,7 +18,7 @@ fn boot(n: u64) -> (Box<QuantumTrustChain>, Vec<User>) {
     c.restore_ledger_snapshot(snap).unwrap();
     (c, users)
 }
-fn config(owner: &User) -> GovernanceModuleConfig {
+pub(super) fn config(owner: &User) -> GovernanceModuleConfig {
     GovernanceModuleConfig {
         weight_source: VoteWeightSource::FixedAccountWeights {
             weights: BTreeMap::from([(owner.0, 100)]),

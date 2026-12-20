@@ -117,7 +117,7 @@ qtn-cli tx redelegate --key key.json --validator "$FROM" --to-validator "$TO" --
 
 ### G1 团队投票
 
-在已开启 [G1 的隔离链](qvsp.zh-CN.md#g1-团队透明投票)上使用有余额的账户。以下 Bash 示例使用团队密钥 `team.json`，将账户 ID、链 ID 和网关地址分别设为 `TEAM`、`CHAIN` 和 `URL`。样例配置给号主一票，只允许记录表决结论。规则、动作和证明文件采用规范 CBOR。CLI 使用主签名密钥。若守卫要求额外签名或读取依赖，请按[接口契约](api-reference.md#g1-transparent-governance)构造完整 QVSP 签名请求。
+在已开启 [G1 的隔离链](qvsp.zh-CN.md#g1-团队透明投票)上使用有余额的账户。以下 Bash 示例使用团队密钥 `team.json`，将账户 ID、链 ID 和网关地址分别设为 `TEAM`、`CHAIN` 和 `URL`。样例配置给号主一票，只允许记录表决结论。规则、动作和证明文件采用规范 CBOR。CLI 使用主签名密钥。分离签名的操作见 G2 小节。若守卫要求读取依赖，请按[接口契约](api-reference.md#g1-transparent-governance)构造完整 QVSP 签名请求。
 
 ```bash
 qtn-cli gov sample-config --ns "self:$TEAM" --out rules.cbor
@@ -152,6 +152,22 @@ qtn-cli gov vote "${gov_flags[@]}" --key team.json --expect-action "$ACTION" --c
 后续每步都要刷新证明和最低高度。解锁后，使用 `gov execute`，传入相同的证明参数、`--expect-action`、签名密钥和 `--max-gas 5`。解锁前，指定否决人可用 `gov veto` 和 `--max-gas 0`。投票截止且提案已结案后，用 `gov prune --ballot-keys <hex[,hex...]>` 携带上述证明参数，按零手续费清理。原生投票选择 `--role validator` 或 `--role delegator --validator <快照验证者>`。
 
 使用名册时，绑定前先运行 `gov create-roster --instance members --slot 0 --vault-bond 100`。绑定后携带模块配置证明，使用 `gov member --member <id> --member-proof <cbor> --weight <n>` 或 `--remove`。卸载前通过 `gov vault --table ballots --table-proof <collection-proof.cbor> --operation withdraw --amount <空闲额>` 提取空闲 Gas，收取 1 Gas。表证明为 APPC 证明，配置证明对应 `active` 记录。补充余额用 `fund`。最后由团队号主携带新配置证明，运行 `gov uninstall` 并指定 `--max-gas 0`。
+
+### G2 协议操作
+
+在已启用的 [G2 链](qvsp.zh-CN.md#g2-协议治理)上使用 `--ns sys:gov --instance core`。从 `/chain/app/record/sys:gov/config/616374697665/proof` 和 `/chain/app/record/sys:gov/proposals/<id_be64_hex>/proof` 获取正式配置及提案证明，按上文 G1 流程核验并检查内容，每次决策都指定审阅过的动作摘要。用 `gov propose --action` 提交规范编码的 `GovernanceAction::System` 并设置对应的 `--deposit`。L1 采用 `gov vote --role validator`，L2 单独使用 `gov vote --role l2 --choice yes` 或 `no`。审查人使用 `gov review --decision endorse` 或 `veto`。执行后用 `gov complete-roster --roster map.cbor` 交割名录，团队实例用 `gov complete-rotation --credentials keys.cbor` 交割新凭证。
+
+专用命令 `gov propose-upgrade --spec upgrade.cbor --deposit 2000` 接受规范编码的升级计划。安全委热修复使用 `--hotfix --deposit 0`。换届可用 `gov propose-committee --slot ica --members roster.json --threshold 9 --source-epoch 4 --deposit 1000`。名单文件采用由 `[节点号, "账户ID"]` 组成的 JSON 数组，或规范 CBOR 映射。授权默认十四天，可用 `--ttl-ms` 缩短。两条命令仍需与 `gov propose` 相同的链、配置证明、信任锚、高度、密钥和费用参数。交割命令也可使用 `complete-dacme-roster --roster` 和 `complete-cred-rotation --creds`。依赖地标的证明可通过 `--landmark record.cbor` 指定单条记录，并独立固定验证者集或 WOTS 根。
+
+应急限制使用 `gov restrict --restriction restriction.cbor` 并指定配置证明、信任锚、主签名密钥及扣费上限。附加 `--projection claims.cbor --nonce N --out tx.cbor` 可在本地保存已签交易，暂不广播。各参与者独立核对链、动作、签名人、费用和序号，固定审阅过的交易摘要。运行 `gov sign-approval --tx tx.cbor --chain-id "$CHAIN" --expect-digest "$DIGEST" --key member.json --out member.sig`。新 ML-DSA 凭证的持有证明使用同样参数运行 `gov sign-pop`，另加从零开始的 `--index`。重复原命令时去掉 `--out`，按投影顺序提供 `--approvals a.sig,b.sig`，或按凭证顺序提供 `--pops first.sig,second.sig`。其他凭证类型可提供完整的 `--witness bundle.cbor`。各设备自行保管密钥。
+
+将 `TARGET` 设为发布计划中的精确平台标识，`BINARY` 指向本地文件。独立更新 `MIN` 以拒绝过旧的证明。下列命令只做核验。
+
+```bash
+curl -fsS "$URL/chain/app/record/sys:gov/upgrade-plan/616374697665/proof?format=cbor" -o plan.cbor
+qtn-cli gov verify-binary --chain-id "$CHAIN" --trusted-pk validators.json \
+  --min-height "$MIN" --proof plan.cbor --platform "$TARGET" --binary "$BINARY"
+```
 
 ---
 

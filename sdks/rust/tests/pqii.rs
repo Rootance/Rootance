@@ -183,6 +183,7 @@ fn view(rows: &[RecordInput], k: ByteBuf) -> Result<VerifiedAppView, String> {
         staged: None,
         state: Some(AppRecordState::Active),
         collection: Some(AppCollectionSpec {
+            storage_bytes_per_gas: 0,
             version: 1,
             ns_owner: NamespaceOwner::Account {
                 owner_account: owner(),
@@ -208,6 +209,7 @@ fn view(rows: &[RecordInput], k: ByteBuf) -> Result<VerifiedAppView, String> {
             fixed_template_id: None,
         }),
         formal: Some(AppStateRecord {
+            storage_bytes_per_gas: 0,
             schema_id: r.schema_id,
             seq_no: r.expected_seq_no + 1,
             status: RecordLifecycleStatus::Active,

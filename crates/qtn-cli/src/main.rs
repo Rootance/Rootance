@@ -822,10 +822,18 @@ COMMANDS:
 
   gov sample-config --ns self:<team> --out <config.cbor>
   gov install|create-roster|member|propose|inspect|vote|execute|veto|prune|vault|uninstall
-      --chain-id <id> --ns self:<team> --instance <slug> [--key <file> --max-gas <n>]
+  gov propose-upgrade --spec <cbor> --deposit <gas> [--hotfix]
+  gov propose-committee --slot <root|ica|vetkd> --source-epoch <n> --members <cbor|json> --threshold <n> --deposit 1000 [--ttl-ms <ms>]
+  gov complete-dacme-roster --roster <cbor>
+  gov complete-cred-rotation --creds <cbor>
+  gov review|complete-roster|complete-rotation|restrict
+      --chain-id <id> --ns self:<team>|sys:gov --instance <slug>|core [--key <file> --max-gas <n>]
       Existing modules require --config-proof <cbor> --min-height <h> and pinned trust.
       For proposal operations use --proposal <id> --proposal-proof <cbor>.
       Inspect first and pass --expect-action <digest> when acting on a proposal.
+      Use --projection <cbor> --nonce <n> --out <tx.cbor> for detached signing.
+  gov sign-approval|sign-pop --tx <cbor> --expect-digest <hex> --chain-id <id> --key <file> [--index <i>] --out <sig>
+  gov verify-binary --proof <cbor> --chain-id <id> --platform <target> --binary <path> --min-height <h> [--landmark <cbor>] [pinned trust]
 
   stake-audit --snapshot <ledger.cbor> --mapping <sources.cbor> --height <H>
       Review a trusted H-1 parent and print the G0 reconciliation without applying it.
@@ -4220,6 +4228,7 @@ mod tests {
             let mut accounting = qtn_core::threshold::Accounting::genesis(key_id);
             accounting.master.retired = retired;
             let g = GlobalEconomicsState {
+                governed_dacme: None,
                 height: header.height,
                 last_block_timestamp_ms: header.timestamp_unix_ms,
                 total_liquid_and_locked_supply_uqtn: 0,

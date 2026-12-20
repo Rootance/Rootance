@@ -498,6 +498,13 @@ impl VerifiedHead {
         registered: Option<&VetKdMasterRecord>,
         proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
     ) -> Result<(), String> {
+        if matches!(call, QueuedThresholdSyscall::VetKdDerive { .. })
+            && global
+                .qvsp
+                .is_some_and(|q| q.derivations_paused(self.height))
+        {
+            return Err("G2_DERIVATIONS_PAUSED".into());
+        }
         let Some(app) = call.app_derivation(&self.chain)? else { return Ok(()) };
         if global.height != self.height {
             return Err("wrong application proof height".into());
@@ -508,7 +515,10 @@ impl VerifiedHead {
             registered,
             global.threshold_accounting.vetkd_active(),
         )?;
-        app.authorize(
+        app.authorize_at(
+            global.qvsp,
+            self.height,
+            registered.is_some(),
             global.last_block_timestamp_ms,
             |key| match self.lookup_optional(proofs, *key)? {
                 Some(DecodedStateEntry::App(row)) => Ok(Some(row)),
@@ -640,6 +650,9 @@ impl VerifiedHead {
             None => state,
         };
         let target = if let Some(t) = &e.self_test {
+            if let Some(rotation) = t.rotation {
+                self.verify_mandate(proofs, &global, &state, rotation)?;
+            }
             qtn_core::threshold::candidate(&state, t.rotation, self.height)?
         } else {
             usage.require_active(Some(&state), e.context.key_slot)?;
@@ -744,7 +757,12 @@ impl VerifiedHead {
                     spec,
                     self.height,
                     global.last_block_timestamp_ms / 1000,
-                    &self.trust.attestors,
+                    global
+                        .governed_dacme
+                        .as_ref()
+                        .map(qtn_core::qvsp::dacme_map)
+                        .as_ref()
+                        .unwrap_or(&self.trust.attestors),
                     attestations,
                 )?;
                 let key = qtn_core::mtc_plants::cert_smt_key(
@@ -933,6 +951,44 @@ impl VerifiedHead {
     pub(crate) fn chain_id(&self) -> &str {
         &self.chain
     }
+    fn verify_mandate(
+        &self,
+        proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
+        g: &GlobalEconomicsState,
+        current: &qtn_core::committee::CommitteeEpochState,
+        rotation: Id,
+    ) -> Result<(), String> {
+        let Some(schedule) = g.qvsp.and_then(|q| q.g2_at(g.height)) else {
+            return Ok(());
+        };
+        let session = current
+            .pending_reshare
+            .as_ref()
+            .ok_or("no pending rotation")?;
+        if session.rotation_id != Some(rotation) || self.height != g.height {
+            return Err("wrong mandate rotation".into());
+        }
+        let [descriptor, record] =
+            qtn_core::qvsp::ActiveCommitteeMandate::keys(schedule, current.key_slot)?;
+        let DecodedStateEntry::App(spec) = self.lookup(proofs, descriptor)? else {
+            return Err("missing mandate descriptor".into());
+        };
+        let DecodedStateEntry::App(row) = self.lookup(proofs, record)? else {
+            return Err("missing mandate".into());
+        };
+        qtn_core::qvsp::ActiveCommitteeMandate::verify(
+            schedule,
+            current.key_slot,
+            current.epoch,
+            &session.target_members,
+            session.target_threshold,
+            Some(rotation),
+            g.last_block_timestamp_ms,
+            &spec,
+            &row,
+        )?;
+        Ok(())
+    }
     pub(crate) fn rotation(
         &self,
         proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
@@ -962,6 +1018,7 @@ impl VerifiedHead {
             return Err("untrusted rotation".into());
         }
         let (target, pending) = if current.epoch == local.epoch {
+            self.verify_mandate(proofs, &g, &current, rotation)?;
             (
                 candidate(&current, Some(rotation), self.height)?,
                 Some(rotation),

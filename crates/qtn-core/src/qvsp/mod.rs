@@ -14,7 +14,7 @@ use serde_bytes::{ByteArray, ByteBuf};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod pqii;
-pub use execution::{quote_owner_inserts, CreationQuote, RowPrice};
+pub use execution::{quote_owner_inserts, quote_owner_inserts_at_rate, CreationQuote, RowPrice};
 pub use pqii::*;
 mod portal;
 mod recovery;
@@ -33,6 +33,9 @@ pub use derivation::*;
 mod blueprint;
 pub use blueprint::*;
 mod execution;
+mod protocol;
+pub(crate) use protocol::advance as advance_protocol;
+pub use protocol::*;
 mod governance;
 pub(crate) use execution::GovernanceContext;
 pub(crate) use governance::reconcile_governance as governance_restore;
@@ -87,6 +90,12 @@ pub struct QvspEconomics {
     #[cbor(key = 9)]
     #[serde(default, skip_serializing_if = "zero")]
     pub locked_governance_gas_supply: u64,
+    #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub g2: Option<G2Schedule>,
+    #[cbor(key = 11)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<ProtocolRuntime>,
 }
 
 impl QvspEconomics {
@@ -101,14 +110,17 @@ impl QvspEconomics {
             q4: None,
             g1_activation_height: None,
             locked_governance_gas_supply: 0,
+            g2: None,
+            protocol: None,
         }
     }
 
-    /// Only counters and escrow totals may change across an incremental delta.
+    /// Counters, escrow totals and the G2 runtime can change across an incremental delta.
     pub(crate) fn schedule(mut self) -> Self {
         self.next_collection_instance_id = 1;
         self.locked_storage_gas_supply = 0;
         self.locked_governance_gas_supply = 0;
+        self.protocol = None;
         self
     }
     pub fn q1_active(self, height: u64) -> bool {
@@ -136,6 +148,7 @@ impl QvspEconomics {
             .filter(|s| self.q2_active(height) && height >= s.activation_height)
     }
     pub fn validate(self, height: u64, total: u64) -> Result<(), String> {
+        self.validate_g2(height)?;
         if let Some(config) = self.q4 {
             config.validate(self)?;
         }
@@ -157,6 +170,7 @@ impl QvspEconomics {
                 .is_some_and(|h| h < self.activation_height)
             || (self.q3.is_none()
                 && self.q4.is_none()
+                && self.g2.is_none()
                 && height < self.activation_height
                 && (self.next_collection_instance_id != 1 || self.locked_storage_gas_supply != 0))
         {
@@ -247,12 +261,18 @@ pub(crate) fn liquid_gas_supply(total: u64, qvsp: Option<QvspEconomics>) -> u64 
 }
 
 pub fn storage_gas_bond(payload_bytes: u64, permanent: bool) -> Result<u64, String> {
+    storage_gas_bond_at(payload_bytes, permanent, 0)
+}
+
+fn storage_gas_bond_at(payload_bytes: u64, permanent: bool, rate: u16) -> Result<u64, String> {
+    let bytes = match rate {
+        0 => STORAGE_BOND_BYTES_PER_GAS,
+        32..=1024 => u64::from(rate),
+        _ => return Err("invalid QVSP storage rate".into()),
+    };
     payload_bytes
         .checked_add(128)
-        .and_then(|n| {
-            n.div_ceil(STORAGE_BOND_BYTES_PER_GAS)
-                .checked_mul(if permanent { 2 } else { 1 })
-        })
+        .and_then(|n| n.div_ceil(bytes).checked_mul(if permanent { 2 } else { 1 }))
         .ok_or_else(|| "QVSP bond overflow".into())
 }
 

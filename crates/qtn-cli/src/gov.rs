@@ -1,4 +1,4 @@
-//! G1 signs the exact generation and, for votes and closure, the reviewed
+//! G1/G2 sign the exact generation and, for votes and closure, the reviewed
 //! action digest. All supplied state proofs must describe the same anchor.
 use super::*;
 use qtn_core::qvsp::*;
@@ -77,15 +77,77 @@ fn vote_role(args: &[String]) -> Result<VoteRole, String> {
         role.as_deref().unwrap_or("member"),
         get_opt_checked(args, "--validator")?,
     ) {
+        ("l2", None) => Ok(VoteRole::L2Seat),
         ("member", None) => Ok(VoteRole::Member),
         ("validator", None) => Ok(VoteRole::Validator),
         ("delegator", Some(v)) => Ok(VoteRole::Delegator {
             validator: parse_account_id(&v)?,
         }),
         _ => Err(
-            "use --role member, validator, or delegator --validator <snapshot-validator>".into(),
+            "use --role member, validator, l2, or delegator --validator <snapshot-validator>"
+                .into(),
         ),
     }
+}
+
+fn committee_action(args: &[String]) -> Result<SystemGovAction, String> {
+    use qtn_core::committee::{validate_committee_membership_for_slot, ThresholdKeySlot as Slot};
+    let key_slot = match required(args, "--slot")?.as_str() {
+        "root" => Slot::Root,
+        "ica" => Slot::Ica,
+        "vetkd" => Slot::VetKd,
+        _ => return Err("expected --slot root, ica or vetkd".into()),
+    };
+    let target_members = if required(args, "--members")?.ends_with(".json") {
+        let raw = fs::read(required(args, "--members")?).map_err(|e| e.to_string())?;
+        let pairs: Vec<(u32, String)> = serde_json::from_slice(&raw)
+            .map_err(|_| "expected JSON [[node_id, account_id], ...]")?;
+        let mut members = BTreeMap::new();
+        for (id, account) in pairs {
+            if members.insert(id, parse_account_id(&account)?).is_some() {
+                return Err("duplicate member id".into());
+            }
+        }
+        members
+    } else {
+        read(args, "--members")?
+    };
+    let new_threshold = number(args, "--threshold")?
+        .try_into()
+        .map_err(|_| "invalid threshold")?;
+    validate_committee_membership_for_slot(key_slot, &target_members, new_threshold)?;
+    Ok(SystemGovAction::AuthorizeCommitteeMandate {
+        key_slot,
+        target_members,
+        new_threshold,
+        source_epoch: number(args, "--source-epoch")?,
+        mandate_ttl_ms: get_opt_checked(args, "--ttl-ms")?
+            .map(|v| v.parse().map_err(|_| "invalid TTL"))
+            .transpose()?
+            .unwrap_or(14 * 86_400_000),
+    })
+}
+
+fn system_proposal(args: &[String], sub: &str, proposal_id: u64) -> Result<Cmd, String> {
+    let a = match sub {
+        "propose-committee" => committee_action(args)?,
+        "propose-upgrade" => SystemGovAction::ScheduleProtocolUpgrade {
+            spec: read(args, "--spec")?,
+            hotfix: has_flag(args, "--hotfix"),
+        },
+        _ => return Err("unexpected system proposal".into()),
+    };
+    let deposit_gas = number(args, "--deposit")?;
+    if a.class().terms().0 != deposit_gas {
+        return Err("wrong protocol deposit".into());
+    }
+    Ok(Cmd::SubmitGovernanceProposal {
+        proposal_id,
+        action: Box::new(GovernanceAction::System {
+            system_action: Box::new(a),
+        }),
+        deposit_gas,
+    })
 }
 
 pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
@@ -95,29 +157,91 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
             Some("--sealed" | "--allow-unpinned" | "--auto-decrypt-from-beacon")
         )
     }) {
-        return Err("G1 requires transparent ballots and pinned proofs".into());
+        return Err("Governance requires transparent ballots and pinned proofs".into());
     }
-    let sub = args.get(1).ok_or("missing gov command")?.as_str();
-    let owner = parse_account_id(
-        required(args, "--ns")?
-            .strip_prefix("self:")
-            .ok_or("G1 requires self:<team>")?,
-    )?;
-    if owner.is_system_reserved() {
-        return Err("reserved team".into());
+    let sub = match args.get(1).ok_or("missing gov command")?.as_str() {
+        "complete-cred-rotation" => "complete-rotation",
+        "complete-dacme-roster" => "complete-roster",
+        s => s,
+    };
+    if sub == "verify-binary" {
+        let mut pins = load_cli_simplex_trust_bundle(args)?;
+        if get_opt_checked(args, "--landmark")?.is_some() {
+            let record: L1LandmarkRecord = read(args, "--landmark")?;
+            let anchor = pins.read_landmark(&record, false)?;
+            pins.trusted_landmarks.insert(anchor.landmark_id, anchor);
+        }
+        let proof: AppProof = read(args, "--proof")?;
+        let view = proof.verify(
+            &AppQuery {
+                owner: NamespaceOwner::gov(),
+                slug: UPGRADE.into(),
+                key: Some(CONFIG_KEY.to_vec().into()),
+            },
+            &required(args, "--chain-id")?,
+            &pins.verifier(),
+        )?;
+        let platform = required(args, "--platform")?;
+        let bytes = fs::read(required(args, "--binary")?).map_err(|e| e.to_string())?;
+        let plan =
+            UpgradePlan::verify_binary(&view, &platform, &bytes, number(args, "--min-height")?)?;
+        println!(
+            "{}",
+            json!({"verified":true,"height":view.height,"platform":platform,"upgradeId":plan.spec.upgrade_id,"version":plan.spec.target_protocol_version,"mode":plan.spec.mode,"activationHeight":plan.spec.activation_height,"minActivationMs":plan.spec.min_activation_unix_ms})
+        );
+        return Ok(());
     }
+    if matches!(sub, "sign-approval" | "sign-pop") {
+        return sign_detached(args, sub);
+    }
+    let protocol_only = matches!(
+        sub,
+        "review" | "propose-upgrade" | "propose-committee" | "complete-roster" | "restrict"
+    );
+    let raw = match get_opt_checked(args, "--ns")? {
+        Some(v) => v,
+        None if protocol_only => "sys:gov".into(),
+        _ => return Err("missing --ns".into()),
+    };
+    if protocol_only && raw != "sys:gov" {
+        return Err("expected sys:gov".into());
+    }
+    let system = raw == "sys:gov";
+    let ns = if system {
+        NamespaceOwner::gov()
+    } else {
+        let owner = parse_account_id(
+            raw.strip_prefix("self:")
+                .ok_or("expected sys:gov or self:<team>")?,
+        )?;
+        if owner.is_system_reserved() {
+            return Err("reserved team".into());
+        }
+        NamespaceOwner::Account {
+            owner_account: owner,
+        }
+    };
     if sub == "sample-config" {
-        let data = cbor2::to_canonical_vec(&sample(owner)).map_err(|e| e.to_string())?;
-        return fs::File::create_new(required(args, "--out")?)
-            .and_then(|mut f| f.write_all(&data))
-            .map_err(|e| e.to_string());
+        let data = cbor2::to_canonical_vec(&sample(ns.account()?)).map_err(|e| e.to_string())?;
+        return save(args, &data);
     }
     let chain = required(args, "--chain-id")?;
-    let name = required(args, "--instance")?;
-    let ns = NamespaceOwner::Account {
-        owner_account: owner,
+    let name = if system {
+        get_opt_checked(args, "--instance")?.unwrap_or_else(|| "core".into())
+    } else {
+        required(args, "--instance")?
     };
-    let slug = if sub == "create-roster" {
+    let slug = if system {
+        if name != "core"
+            || matches!(
+                sub,
+                "create-roster" | "install" | "member" | "uninstall" | "complete-rotation"
+            )
+        {
+            return Err("expected a protocol command on sys:gov/core".into());
+        }
+        "config".to_owned()
+    } else if sub == "create-roster" {
         name.clone()
     } else {
         ModuleRole::Config.slug(&name)?
@@ -140,7 +264,8 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
             vault_bond_gas: number(args, "--vault-bond")?,
         },
         "inspect" | "propose" | "vote" | "execute" | "veto" | "uninstall" | "prune" | "member"
-        | "vault" => {
+        | "vault" | "review" | "complete-roster" | "complete-rotation" | "restrict"
+        | "propose-upgrade" | "propose-committee" => {
             let pins = load_cli_simplex_trust_bundle(args)?;
             let verify =
                 |flag: &str, slug: String, key: Vec<u8>| -> Result<VerifiedAppView, String> {
@@ -175,13 +300,23 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
             let state =
                 GovernanceState::decode(config.formal.as_ref().ok_or("missing active config")?)?;
             match sub {
+                "restrict" if system => Cmd::EmergencyRestriction {
+                    restriction: read(args, "--restriction")?,
+                },
                 "vault" => {
                     let table = required(args, "--table")?;
                     let descriptor = match table.as_str() {
                         "config" => spec.clone(),
                         "ballots" | "members" => {
                             let (role, slug) = if table == "ballots" {
-                                (ModuleRole::Ballots, ModuleRole::Ballots.slug(&name)?)
+                                (
+                                    ModuleRole::Ballots,
+                                    if system {
+                                        "ballots".into()
+                                    } else {
+                                        ModuleRole::Ballots.slug(&name)?
+                                    },
+                                )
                             } else if let VoteWeightSource::AppMemberCollection {
                                 collection, ..
                             } = &state.config.weight_source
@@ -261,6 +396,9 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
                         expected_seq_no: proof.formal.map_or(0, |r| r.seq_no),
                     }
                 }
+                "propose-upgrade" | "propose-committee" => {
+                    system_proposal(args, sub, state.next_proposal_id)?
+                }
                 "propose" => {
                     let action = match (
                         get_opt_checked(args, "--memo-sha3")?,
@@ -272,6 +410,9 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
                         (None, Some(_)) => read(args, "--action")?,
                         _ => return Err("select --action <cbor> or --memo-sha3 <digest>".into()),
                     };
+                    if system != matches!(action, GovernanceAction::System { .. }) {
+                        return Err("action namespace mismatch".into());
+                    }
                     Cmd::SubmitGovernanceProposal {
                         proposal_id: state.next_proposal_id,
                         action: Box::new(action),
@@ -282,7 +423,11 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
                     let id = number(args, "--proposal")?;
                     let view = verify(
                         "--proposal-proof",
-                        ModuleRole::Proposals.slug(&name)?,
+                        if system {
+                            "proposals".into()
+                        } else {
+                            ModuleRole::Proposals.slug(&name)?
+                        },
                         id.to_be_bytes().to_vec(),
                     )?;
                     same_root(&config, &view)?;
@@ -309,7 +454,7 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
                             "{}",
                             json!({"height":view.height,"root":hex::encode(view.state_root),"configInstance":p.config_instance,
                             "configVersion":p.config_version,"proposal":id,"actionDigest":hex::encode(*proposal.action_digest),
-                            "action":p.action,"status":p.status,"denominator":p.tally.quorum_denominator,"yes":p.tally.yes,
+                            "action":p.action,"control":p.control,"status":p.status,"denominator":p.tally.quorum_denominator,"yes":p.tally.yes,
                             "no":p.tally.no,"abstain":p.tally.abstain,"noWithVeto":p.tally.veto,"deadlineMs":p.deadline_ms,
                             "executableAfterMs":p.executable_after_unix_ms,"expiresMs":p.expires_ms,"depositGas":p.deposit_gas,"burned":p.burned})
                         );
@@ -319,6 +464,48 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
                         return Err("unreviewed governance action".into());
                     }
                     match sub {
+                        "review" if system => Cmd::SubmitTrackAComplianceReview {
+                            proposal,
+                            endorsed: match required(args, "--decision")?.as_str() {
+                                "endorse" => true,
+                                "veto" => false,
+                                _ => return Err("expected endorse or veto".into()),
+                            },
+                        },
+                        "complete-roster" if system => {
+                            let roster_pks: DacmeRoster = read(args, "--roster")?;
+                            let GovernanceAction::System { system_action } = &p.action else {
+                                return Err("missing system action".into());
+                            };
+                            let d = dacme_commitment(&roster_pks)?;
+                            if !matches!(system_action.as_ref(),SystemGovAction::UpdateDacmeOrBeaconRoster{next_dacme_attestor_pks_digest:Some(v),..} if *v==d)
+                            {
+                                return Err("dACME roster digest mismatch".into());
+                            }
+                            Cmd::CompleteDacmeRosterUpdate {
+                                proposal,
+                                roster_pks,
+                            }
+                        }
+                        "complete-rotation" if !system => {
+                            let credentials: Vec<qtn_core::chain_kernel::PasskeyCredential> = read(
+                                args,
+                                if get_opt_checked(args, "--creds")?.is_some() {
+                                    "--creds"
+                                } else {
+                                    "--credentials"
+                                },
+                            )?;
+                            let d = credential_commitment(&credentials)?;
+                            if !matches!(p.action,GovernanceAction::AccountRotateCredentials{next_credentials_digest,..} if next_credentials_digest==d)
+                            {
+                                return Err("credential digest mismatch".into());
+                            }
+                            Cmd::CompleteGovCredentialRotation {
+                                proposal,
+                                credentials,
+                            }
+                        }
                         "vote" => Cmd::CastGovernanceVote {
                             proposal,
                             role: vote_role(args)?,
@@ -344,7 +531,7 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
                 }
             }
         }
-        _ => return Err("unsupported G1 command".into()),
+        _ => return Err("unsupported governance command".into()),
     };
     submit(
         args,
@@ -378,21 +565,133 @@ fn submit(
     let request = QvspRequest {
         target,
         action,
-        projection: Default::default(),
+        projection: if get_opt_checked(args, "--projection")?.is_some() {
+            read(args, "--projection")?
+        } else {
+            Default::default()
+        },
         read_collections: vec![],
         max_debit_gas: number(args, "--max-gas")?,
     };
     request.access_set(sender)?;
-    submit_signed_tx(
-        url,
+    let mut tx = key.sign_passkey_tx_payload(
         chain,
         nonce,
-        &key,
         SystemPrimitivePayload::Qvsp {
             request: Box::new(request),
         },
-        true,
-    )
+    )?;
+    if get_opt_checked(args, "--out")?.is_some() {
+        save(
+            args,
+            &cbor2::to_canonical_vec(&tx).map_err(|e| e.to_string())?,
+        )?;
+        println!("{}", hex::encode(tx.signing_digest()));
+        return Ok(());
+    }
+    if get_opt_checked(args, "--witness")?.is_some() {
+        tx.qvsp_witness = Some(read(args, "--witness")?);
+    } else {
+        let files = |flag| -> Result<Vec<_>, String> {
+            let Some(list) = get_opt_checked(args, flag)? else {
+                return Ok(vec![]);
+            };
+            list.split(',')
+                .map(|p| fs::read(p).map(Into::into).map_err(|e| e.to_string()))
+                .collect()
+        };
+        let co_signatures = files("--approvals")?;
+        let recovery_pops = files("--pops")?;
+        if !co_signatures.is_empty() || !recovery_pops.is_empty() {
+            tx.qvsp_witness = Some(QvspAuthWitnessBundle {
+                co_signatures,
+                raw_witnesses: vec![],
+                recovery_pops,
+            });
+        }
+    }
+    submit_prepared_tx(url, &tx, true)
+}
+
+fn save(args: &[String], bytes: &[u8]) -> Result<(), String> {
+    fs::File::create_new(required(args, "--out")?)
+        .and_then(|mut f| f.write_all(bytes))
+        .map_err(|e| e.to_string())
+}
+fn sign_detached(args: &[String], sub: &str) -> Result<(), String> {
+    let tx: qtn_core::chain_kernel::SignedPasskeyTx = read(args, "--tx")?;
+    let d = tx.signing_digest();
+    if tx.chain_id != required(args, "--chain-id")?
+        || digest(&required(args, "--expect-digest")?)? != d
+        || tx.qvsp_witness.is_some()
+    {
+        return Err("wrong chain or unreviewed transaction".into());
+    }
+    let SystemPrimitivePayload::Qvsp { request } = &tx.payload else {
+        return Err("not QVSP".into());
+    };
+    let QvspAction::GovernanceV1 { command } = &request.action else {
+        return Err("not governance".into());
+    };
+    request.access_set(tx.sender)?;
+    let key = KeyFile::load(&required(args, "--key")?)?;
+    let sig = if sub == "sign-approval" {
+        let id = key.account_id()?;
+        if !request
+            .projection
+            .co_signers
+            .iter()
+            .any(|c| c.account == id && c.cred_id == key.cred_id)
+        {
+            return Err("not a requested co-signer".into());
+        }
+        key.sign_ml_dsa_bytes(&d, ACCOUNT_SIGNATURE_CONTEXT)?
+    } else {
+        let Cmd::CompleteGovCredentialRotation { credentials, .. } = command.as_ref() else {
+            return Err("not key rotation".into());
+        };
+        let i = u8::try_from(number(args, "--index")?).map_err(|_| "invalid key index")?;
+        let c = credentials.get(usize::from(i)).ok_or("invalid key index")?;
+        if c.alg != qtn_core::chain_kernel::CosePasskeyAlg::MlDsa65PostQuantum
+            || hex::encode(&c.public_key_bytes) != key.public_key_hex
+        {
+            return Err("expected the replacement ML-DSA-65 key".into());
+        }
+        key.sign_ml_dsa_bytes(&c.challenge(POP_CONTEXT, &d, i)?, POP_CONTEXT)?
+    };
+    save(args, &sig)
+}
+
+#[test]
+fn qvsp_g2_cli_separates_system_commands_and_pins_approvals() {
+    assert_eq!(
+        vote_role(&["--role".into(), "l2".into()]).unwrap(),
+        VoteRole::L2Seat
+    );
+    for sub in [
+        "propose-upgrade",
+        "propose-committee",
+        "complete-dacme-roster",
+    ] {
+        let args = ["gov", sub, "--ns", "self:other"].map(String::from);
+        assert!(run(&args, "").unwrap_err().contains("sys:gov"));
+    }
+    for sub in ["install", "member", "uninstall", "complete-rotation"] {
+        let args = [
+            "gov",
+            sub,
+            "--chain-id",
+            "test",
+            "--ns",
+            "sys:gov",
+            "--instance",
+            "core",
+        ]
+        .map(String::from);
+        assert!(run(&args, "").unwrap_err().contains("protocol command"));
+    }
+    let args = ["gov", "verify-binary", "--allow-unpinned"].map(String::from);
+    assert!(run(&args, "").unwrap_err().contains("pinned proofs"));
 }
 
 #[test]

@@ -32,7 +32,9 @@ impl AppQuery {
             }
             _ => return Err("invalid QVSP query".into()),
         };
-        let owner = if who == "sys:ii-portal" {
+        let owner = if who == "sys:gov" {
+            NamespaceOwner::gov()
+        } else if who == "sys:ii-portal" {
             NamespaceOwner::portal()
         } else if who == "sys:ra" {
             accreditation_ref().ns_owner
@@ -54,7 +56,9 @@ impl AppQuery {
     }
     pub fn path(&self) -> Result<String, String> {
         self.state_keys()?;
-        let owner = if self.owner.is_portal() {
+        let owner = if self.owner.is_gov() {
+            "sys:gov".into()
+        } else if self.owner.is_portal() {
             "sys:ii-portal".into()
         } else if self.owner.is_ra() {
             "sys:ra".into()
@@ -71,7 +75,11 @@ impl AppQuery {
         })
     }
     pub fn state_keys(&self) -> Result<Vec<Hash256>, String> {
-        if self.owner.is_portal() {
+        if self.owner.is_gov() {
+            if !G2_TABLES.contains(&self.slug.as_str()) && self.slug != BULLETINS {
+                return Err("unknown G2 table".into());
+            }
+        } else if self.owner.is_portal() {
             if self.slug != PORTAL_SLUG
                 || self.key.as_ref().is_some_and(|k| k.as_ref() != b"current")
             {

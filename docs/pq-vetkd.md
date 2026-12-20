@@ -78,6 +78,8 @@ Suppose you are building an encrypted cloud vault, an autonomous AI agent secret
 
 The [G1 voting tables](qvsp.md#g1-transparent-team-governance) and permanent rosters cannot be used as guarded derivation targets or dependencies. A public signaling result contains no decryption grant.
 
+With [G2](qvsp.md#g2-protocol-governance), a formal proposal row can serve as a read dependency for a named active master in the same team. Only an executed scoped grant authorizes its explicit subject and slash-delimited prefix. Cancellation and emergency pause are checked again before release. Ordinary signals, ballots and member tables never grant access.
+
 ---
 
 The [organization test registry](qvsp.md#genesis-registry-and-fixed-template) reserves `chain:<chain_id>|app:sys:ra:audit-access:2:1` for audit grants. It requires a named identity master and an exact RA slug in the first component.
