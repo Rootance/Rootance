@@ -65,6 +65,8 @@ def measure(tree, dest, revision=None):
            "-p", "qtn-core", "--lib"]
     if revision != ORIGINAL:
         cmd.extend(["-p", "qtn-node"])
+    if revision is None:
+        cmd.extend(["-p", "qtn-mpc"])
     with (dest / "build.log").open("w") as log:
         build = subprocess.run(cmd, cwd=tree, env=env, text=True, stdout=subprocess.PIPE, stderr=log)
     if build.returncode:
@@ -94,6 +96,7 @@ def measure(tree, dest, revision=None):
             ("page", "qtn_node", ["multi_master_page_migration_expiry_and_retry"]),
             ("public", "qtn_core", ["multi_master_simplex_activation_filter_restart_expiry_and_pruned_replay"]),
             ("small", "qtn_core", ["prepared_three_of_five_and_four_of_six_recover_identity_keys"]),
+            ("refill", "qtn_mpc", ["cached_epoch_factor_refills_after_vault_reload"]),
         ])
     for name, binary, args in cases:
         case_env = dict(env)

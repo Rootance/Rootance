@@ -124,6 +124,13 @@ def capture_storage(directory, label):
         assert [int(s) for s, _, _ in samples] == list(range(1, 48))
         assert all(int(ns) > 0 and int(size) == 8 + (63 - int(s)) * 20 for s, ns, size in samples)
         files["staged-expiry.csv"] = "slot,expiry_ns,encoded_page_bytes\n" + "".join(",".join(row) + "\n" for row in samples)
+        refill = log_path(directory, "refill").read_text()
+        assert "test result: ok. 1 passed; 0 failed" in refill
+        cold, cached = re.search(r"3-of-5 one slot cold=(\S+) cached=(\S+)", refill).groups()
+        files["refill.csv"] = (
+            "cold_ns,cached_ns,process_peak_rss_bytes\n"
+            + f"{duration_ns(cold)},{duration_ns(cached)},{peak_rss(refill)}\n"
+        )
         report = log_path(directory, "small").read_text()
         assert "test result: ok. 1 passed; 0 failed" in report
         small = re.findall(r"(\d+)-of-(\d+) RTT=0ms rounds=(\d+)", report)
@@ -215,6 +222,9 @@ def summary():
         if name == "wal":
             assert int(row["bitmap_words"]) == 194
         print(name, row, "peak MiB", round(int(row["process_peak_rss_bytes"])/2**20,2))
+    refill, = records("refill")
+    assert all(int(v) > 0 for v in refill.values())
+    print("3/5 single-slot refill", refill)
     samples = sorted(int(row["expiry_ns"]) for row in records("staged-expiry"))
     assert len(samples) == 47
     print("Single expiry during staged refill, us: median %.3f, nearest-rank p95 %.3f, max %.3f"
