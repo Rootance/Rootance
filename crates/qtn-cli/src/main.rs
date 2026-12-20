@@ -327,6 +327,19 @@ fn http_request(
         Instant::now() + Duration::from_secs(90),
     )
 }
+// Synchronous extraction includes the replica exchange and durable settlement.
+// Bound the entire paid POST and return its first response without resubmitting.
+fn post_vetkd_derive(url: &str, jws: &[u8]) -> Result<HttpResp, String> {
+    http_until(
+        "POST",
+        url,
+        Some("application/jose+json"),
+        None,
+        jws,
+        Instant::now() + Duration::from_secs(240),
+    )
+}
+
 fn http_until(
     method: &str,
     url: &str,
@@ -2921,7 +2934,7 @@ fn run() -> Result<(), String> {
                     let url = format!("{}/pki/vetkd/derive", base_url);
                     let nonce = fetch_acme_nonce(&base_url)?;
                     let jws = make_jws_with_base(&kf, &base_url, &url, &nonce, false, &pay)?;
-                    let r = http_request("POST", &url, Some("application/jose+json"), None, &jws)?;
+                    let r = post_vetkd_derive(&url, &jws)?;
                     if r.status != 200 {
                         return Err(format!(
                             "vetkd extract-key failed HTTP {}: {}",
@@ -3061,7 +3074,7 @@ fn run() -> Result<(), String> {
                     let url = format!("{}/pki/vetkd/derive", base_url);
                     let nonce = fetch_acme_nonce(&base_url)?;
                     let jws = make_jws_with_base(&kf, &base_url, &url, &nonce, false, &pay)?;
-                    let r = http_request("POST", &url, Some("application/jose+json"), None, &jws)?;
+                    let r = post_vetkd_derive(&url, &jws)?;
                     if r.status != 200 {
                         return Err(format!(
                             "vetkd derive failed HTTP {}: {}",
