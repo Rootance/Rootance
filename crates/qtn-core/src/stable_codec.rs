@@ -787,6 +787,9 @@ pub struct QueuedThresholdSyscallRepr {
     pub paid_gas: u64,
     #[cbor(key = 13)]
     pub execution: Option<crate::threshold::PendingSyscallEntry>,
+    #[cbor(key = 14)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_guard_deps: Vec<ByteArray<32>>,
 }
 
 impl StableCodec for QueuedThresholdSyscall {
@@ -795,6 +798,7 @@ impl StableCodec for QueuedThresholdSyscall {
     fn to_repr(&self) -> Result<Self::Repr, String> {
         match self {
             Self::VetKdDerive {
+                app_guard_deps,
                 call_id,
                 enqueued_height,
                 caller_account,
@@ -806,6 +810,7 @@ impl StableCodec for QueuedThresholdSyscall {
                 execution,
             } => Ok(QueuedThresholdSyscallRepr {
                 kind: 1,
+                app_guard_deps: app_guard_deps.clone(),
                 call_id: *call_id,
                 enqueued_height: *enqueued_height,
                 caller_account: *caller_account,
@@ -830,6 +835,7 @@ impl StableCodec for QueuedThresholdSyscall {
                 execution,
             } => Ok(QueuedThresholdSyscallRepr {
                 kind: 2,
+                app_guard_deps: vec![],
                 call_id: *call_id,
                 enqueued_height: *enqueued_height,
                 caller_account: *caller_account,
@@ -849,6 +855,7 @@ impl StableCodec for QueuedThresholdSyscall {
     fn from_repr(repr: Self::Repr) -> Result<Self, String> {
         match repr.kind {
             1 => Ok(Self::VetKdDerive {
+                app_guard_deps: repr.app_guard_deps,
                 call_id: repr.call_id,
                 enqueued_height: repr.enqueued_height,
                 caller_account: repr.caller_account,
@@ -861,7 +868,7 @@ impl StableCodec for QueuedThresholdSyscall {
                 paid_gas: repr.paid_gas,
                 execution: repr.execution,
             }),
-            2 => Ok(Self::ThresholdX509Sign {
+            2 if repr.app_guard_deps.is_empty() => Ok(Self::ThresholdX509Sign {
                 call_id: repr.call_id,
                 enqueued_height: repr.enqueued_height,
                 caller_account: repr.caller_account,

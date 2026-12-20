@@ -349,7 +349,7 @@ To prevent cold-start price collapse and defeat silent `Gas` stockpiling without
 1. **Lower Floor `r_reserve` (`reserve_rate_uqtn`)**: Active validators (`effective_stake > 0`) submit `COSE_Sign1`-signed `SetReserveGasRateVote` transactions (zero SSH or daemon restart required; genesis `0.01 QTN/Gas = 10,000 uQTN`, bounds `[100, 10,000,000] uQTN`). Every 24-hour epoch (`43,200` slots) adopts the **stake-weighted 50% median** (BFT-resilient against `< 1/3` outlier manipulation), clamped to **`±12.5%`**.
 2. **Upper Stock-Flow Dual-Pressure Layer**: Every `1,800`-slot (1-hour) window (target $C _ {\mathrm{target}} = 10,000\text{ Gas/h}$, per-window mint cap $2 \times C _ {\mathrm{target}} = 20,000\text{ Gas}$) combines peak window flow with unspent `Gas` stock pressure above a 24-hour buffer ($24 C _ {\mathrm{target}} = 240,000\text{ Gas}$):
 
-[QVSP](qvsp.md) is off by default. `LiquidGas` equals total Gas less storage locks. Locking and unlocking count as neither minting nor consumption.
+[QVSP](qvsp.md) is off by default. `LiquidGas` equals total Gas less storage locks. Locking and unlocking count as neither minting nor consumption. Applications can also gate future key releases on public records. Previously delivered keys remain usable offline after revocation.
 
 $$
 P_{\mathrm{stock}} = \begin{cases} 0 & \text{if } \mathsf{LiquidGas} \le 24 C_{\mathrm{target}} \\ \max\left(1, \left\lfloor \dfrac{\mathsf{LiquidGas} - 24 C_{\mathrm{target}}}{8} \right\rfloor\right) & \text{if } \mathsf{LiquidGas} > 24 C_{\mathrm{target}} \end{cases}, \qquad D_{\mathrm{eff}} = \max(G_{\mathrm{mint}}, G_{\mathrm{used}}) + P_{\mathrm{stock}}

@@ -269,7 +269,7 @@ signed-passkey-tx = {
   2 => bstr .size 16,   ; sender (AccountId)
   3 => tstr,            ; cred_id
   4 => uint,            ; nonce
-  5 => any,             ; payload (SystemPrimitivePayload, struct-variant fields use integer keys 1..=94 and 100 (qvsp-payload): BurnQtnForGas 30..=32, TransferGas 12 & 33, SetReserveGasRateVote 34, shortlived 35, dacme_attestations 29, committee/reshare/dispute/protocol-21 keys 36..=73; DeriveVetKdIdentityKey uses key 80 = VetKdIdentityScope, key 81 = sub_identity, key 18 = PqTransportPublicKey, and key 29 = optional dacme_attestations with signing-preimage discriminator 0x23; CallAppVaultDerive uses keys 16..=18; CallTimelockDerive uses keys 17..=19; RegisterMtcCert uses key 82 = optional DER SubjectPublicKeyInfo spki_der; SubmitBeaconSeed uses keys 83 and 17 (50 Gas); AnchorTimestampDigest uses key 91 = 32-byte digest (1 Gas, discriminator 0x29); ClaimUnbonded & ClaimStakingRewards are unit variants)
+  5 => any,             ; payload (SystemPrimitivePayload, struct-variant fields use integer keys 1..=94, 100 (qvsp-payload) and 147 (app_read_deps): BurnQtnForGas 30..=32, TransferGas 12 & 33, SetReserveGasRateVote 34, shortlived 35, dacme_attestations 29, committee/reshare/dispute/protocol-21 keys 36..=73; DeriveVetKdIdentityKey uses key 80 = VetKdIdentityScope, key 81 = sub_identity, key 18 = PqTransportPublicKey, and key 29 = optional dacme_attestations with signing-preimage discriminator 0x23; CallAppVaultDerive uses keys 16..=18; CallTimelockDerive uses keys 17..=19; RegisterMtcCert uses key 82 = optional DER SubjectPublicKeyInfo spki_der; SubmitBeaconSeed uses keys 83 and 17 (50 Gas); AnchorTimestampDigest uses key 91 = 32-byte digest (1 Gas, discriminator 0x29); ClaimUnbonded & ClaimStakingRewards are unit variants)
   6 => bstr,            ; signature (COSE_Sign1 bytes)
   ? 7 => qvsp-witness   ; only when the QVSP projection names extra signers
 }
@@ -299,8 +299,16 @@ qvsp-draft = {
   1 => tstr, 2 => qvsp-mode, 3 => "RecordCreatorPayer" / "CollectionVault",
   4 => uint, 5 => 1..4096, 6 => qvsp-policy
 }
-qvsp-policy = { 1 => qvsp-guard, ? 2 => qvsp-guard, ? 3 => qvsp-guard }
+qvsp-policy = { 1 => qvsp-guard, ? 2 => qvsp-guard, ? 3 => qvsp-guard, ? 4 => qvsp-guard }
 qvsp-guard = { 1 => [1*32 qvsp-node] }
+qvsp-app-scope = { "AppStateGuarded": {
+    6 => { "Account": { 1 => account } }, 7 => tstr, 8 => uint, 9 => uint
+} }
+qvsp-app-deps = [1*4 bstr .size 32]
+qvsp-app-order = { "DeriveVetKdByKey": {
+    80 => qvsp-app-scope, 81 => tstr, 93 => bstr .size 32,
+    94 => { "Inline": { 1 => any } }, ? 147 => qvsp-app-deps
+} }
 qvsp-source = "TargetCurrent" / "TargetNew" / { "ReadDep": { 1 => 0..3 } }
 qvsp-subject = "TxSender" / { "PinnedAccount": { 1 => account } }
              / { "RecordAttrAccount": { 2 => qvsp-source, 3 => 0..7 } }
@@ -318,6 +326,8 @@ qvsp-node = { "AllOf": { 1 => [1*31 0..30] } } / { "AnyOf": { 1 => [1*31 0..30] 
           / { "DepRecordActive": { 10 => 0..3, ? 11 => { "Account": { 1 => account } },
                 12 => tstr, ? 13 => bstr, ? 14 => bstr .size 32, 26 => uint, 27 => uint } }
           / { "AttrCompare": { 15 => qvsp-operand, 16 => "Eq" / "Ne" / "Ge" / "Le" / "BitMaskAll" / "BitMaskAny", 17 => qvsp-operand } }
+          / { "VetKdSubIdPrefixAttr": { 10 => 0..3, 18 => 0..7, 19 => uint } }
+          / { "VetKdSubIdPrefixKey": { 10 => 0..3, 19 => uint, 20 => uint } }
           / { "WallClockWindow": { ? 21 => uint, ? 22 => uint } }
           / { "MaxRecordTtlMs": { 23 => uint } }
           / { "EnforceSchema": { 24 => bstr .size 32, 25 => [*8 1..4] } }
@@ -430,7 +440,7 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; GasRateStateRepr keys 1..=8 (reserve_epoch = 6, reserve_rate_uqtn = 7, window_open_height = 8),
 ; ServiceStakedPosSeal keys 1..=7 (randao_reveal = 6, next_randao_commit = 7),
 ; QtnSimplexBlock keys 1..=23 (randao_reveal = 14, next_randao_commit = 15, latest_strong_beacon = 16, latest_strong_beacon_round = 17, settled_strong_beacon = 18, chain_id = 19, header = 20, canonical_sys_ops = 21, canonical_txs = 22, detached_witnesses = 23),
-; VetKdIdentityScope variants: AccountPrivate { 1 => account }, VerifiedDomain { 2 => tstr }, TimeLock { 3 => uint }, TimeLockUnixSec { 4 => uint }, BeaconRound { 5 => uint } (reserved for consensus StrongBeacon),
+; VetKdIdentityScope variants: AccountPrivate { 1 => account }, VerifiedDomain { 2 => tstr }, TimeLock { 3 => uint }, TimeLockUnixSec { 4 => uint }, BeaconRound { 5 => uint } (reserved for consensus StrongBeacon), AppStateGuarded (qvsp-app-scope),
 ; FinalizedBlockSummaryRepr keys 1..=35 (key 5 = state_root, key 6 = block_mmb_root,
 ; key 7 = block_state_root, 28 = timestamp_unix_ms, 29 = gas_refunded, 30 = emission_slots,
 ; 31 = ct_mmb_root, 32 = system_ops_root, 33 = system_op_kinds, 34 = randao_reveal, 35 = next_randao_commit), and ChainLedgerSnapshotRepr keys 1..=51
@@ -488,13 +498,19 @@ vetkd-ibe-ciphertext = {
 
 ### QVSP
 
-[QVSP](qvsp.md) writes use the existing signed `POST /chain/tx` and require an activated genesis schedule. In standalone responses, `gas.liquidGasSupply + gas.lockedStorageGasSupply = gas.totalGasSupply`. Account `totalGas` excludes `lockedStorageGas`. The optional `GLOBAL` field 40 and ledger snapshot field 50 encode `{1: activation_height, 2: next_collection_instance_id, 3: locked_storage_gas_supply, ? 4: q1_activation_height}`. Snapshot field 51 holds tagged canonical rows as byte strings.
+[QVSP](qvsp.md) writes use the existing signed `POST /chain/tx` and require an activated genesis schedule. In standalone responses, `gas.liquidGasSupply + gas.lockedStorageGasSupply = gas.totalGasSupply`. Account `totalGas` excludes `lockedStorageGas`. The optional `GLOBAL` field 40 and ledger snapshot field 50 encode `{1: activation_height, 2: next_collection_instance_id, 3: locked_storage_gas_supply, ? 4: q1_activation_height, ? 5: {1: q2_activation_height, 2: allow_k0}}`. Snapshot field 51 holds tagged canonical rows as byte strings.
 
 The reference fields are owner, slug, instance and policy sequence. Use zero for both numbers when creating a collection. Creation fixes mutation mode, payer mode and initial vault Gas. A positive management amount with `withdraw = true` debits the available vault. Veto and activation specify a key and candidate ID `(height << 16) | accepted_ordinal`, with a zero-based ordinal. Formal dependencies retain their declared order. Omit empty arrays inside the projection. Sort co-signers by account bytes and raw signers by SHA-256 public key digest, each strictly increasing.
 
 The `Standard` canonical transaction retains the complete `qvsp-request`. After the existing passkey prefix (chain, sender, credential and nonce), hash byte `0x2b`, the big-endian u64 byte length of the canonical request and its bytes with the existing SHA3-256 digest. The primary COSE signature covers this transaction ID. Additional ML-DSA-65 signatures sign the same 32 bytes with contexts `QTN-QVSP-ACCOUNT-V1` and `QTN-QVSP-RAW-V1` respectively. Both witness arrays must match their declared subjects in order. `TxWitnessEntry` field 4 stores this bundle as a canonical CBOR byte string, limited to 80 KiB. Missing, extra or malformed material fails validation. Only finalized, authenticated replay may omit signatures.
 
-The blueprint manifest binds 1–8 drafts and 0–16 initial records, each addressed by a zero-based collection index. A draft specifies slug, mutation mode, payer mode, initial free vault, maximum tagged row size and policy. Policy fields are write, optional revoke/delete and optional veto. For `DepRecordActive`, keys 26 and 27 carry instance and policy. See [reference resolution](qvsp.md#collections-and-references). `ReplaceSponsor` signs the old sponsor, incoming sponsor and total Gas. Field 13 is the expected formal sequence and field 14 the revocation reason.
+The blueprint manifest binds 1–8 drafts and 0–16 initial records, each addressed by a zero-based collection index. A draft specifies slug, mutation mode, payer mode, initial free vault, maximum tagged row size and policy. Policy fields are write, optional revoke/delete, optional veto and optional vetKD read guard. For `DepRecordActive`, keys 26 and 27 carry instance and policy. See [reference resolution](qvsp.md#collections-and-references). `ReplaceSponsor` signs the old sponsor, incoming sponsor and total Gas. Field 13 is the expected formal sequence and field 14 the revocation reason.
+
+**Guarded extraction.** With Q2 enabled, policy key 4 maps to `AppCollectionSpec` key 12. `AppStateGuarded` keys 6–9 pin the account namespace, canonical slug, positive instance ID and positive policy sequence. The scope is `chain:<chain_id>|app:self:<AccountId>:<slug>:<instance>:<policy>`. A read guard must pin exact versions. Prefix nodes compare whole first components using delimiter 19 and, for record keys, delimiter 20. Each delimiter is an ASCII byte from `._:/@+-`. See [guard semantics](qvsp.md#evaluate-the-read-guard).
+
+Use a signed Simplex `qvsp-app-order` with the original identity master and an inline `PqTransportPublicKey`. Both `DeriveVetKdByKey` and the explicitly enabled K0 `DeriveVetKdIdentityKey` use optional key 147 for distinct formal state keys in slot order. Omit empty lists. Non-application scopes reject nonempty lists. The K0 application input carries no dACME witnesses. The standalone JWS handler returns HTTP 409 for application orders.
+
+The named input remains `Standard`, with discriminator `0x2a` and the existing ordered tuple. The specialized K0 input retains `0x23` and hashes the actual chain in the application tag. Both append the length-prefixed CBOR array only for nonempty dependencies. The original master ID enters `OrderContext.key_id`. The queue carries `app_guard_deps` at domain key 13. The stable queue representation keeps execution at 13 and uses 14 for the keys. Neither witness pruning nor conversion to the local execution form removes these commitments. Old scopes with no dependencies retain their signing bytes.
 
 Proofs accept `self:<AccountId>` and a canonical slug. Record keys use lowercase hexadecimal (1–128 decoded bytes). Validators also accept `/rpc/app/…`. Request `?format=cbor` or `Accept: application/cbor` for the compact envelope.
 

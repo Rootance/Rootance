@@ -9184,6 +9184,16 @@ fn handle_http_connection(
                                 return;
                             }
                         }
+                        VetKdIdentityScope::AppStateGuarded { .. } => {
+                            send_acme_problem(
+                                &mut stream,
+                                &mut st,
+                                409,
+                                "urn:qtn:error:simplexOrderRequired",
+                                "Application extraction requires a signed Simplex order",
+                            );
+                            return;
+                        }
                         VetKdIdentityScope::BeaconRound { .. } => {
                             send_acme_problem(
                                 &mut stream,

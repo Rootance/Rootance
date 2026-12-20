@@ -18,6 +18,19 @@ Built strictly on top of `qtn-core`'s public Rust APIs with **zero `commonware-*
   - `beacon` (`landmarks` Fetch & pin verified `L1LandmarkRecord`s; `get` latest / `--round` / `--height` with `--cbor` & `--known-landmark` `< 1 KB` 0-sig Landmark proofs; offline `verify`; PQ TSA `tsa`, `tsa-get` `--cbor` `--known-landmark`, and `verify-tsa`).
 - **Offline Verification**: `verify cert` (RFC 9881 `ML-DSA-65`), `mtc-verify` / `verify mtc` (clock-anchored 12-step `draft-ietf-plants-merkle-tree-certs-09` verifier supporting both Standalone `CA + >= 2 Mirror Cosigners` and 0-signature Landmark-Relative certificates), `verify timestamp-token` (offline PQ TSA anchor verification), and `verify account-proof` (light client: account leaf → Merkle path → `V8` block state root → `43-of-64` `BlockFinality` signature; pin the consensus key with `--consensus-pk-digest`).
 
+## Guarded application orders
+
+For [QVSP](../../docs/qvsp.md#guarded-key-extraction), select the original master from a pinned directory proof. Supply a trusted validator set and a minimum height. The two local files must come from the same verification. Keep the private transport key off the gateway.
+
+```bash
+qtn-cli vetkd verify-key --app-use encrypt --key-id "$K" --chain-id "$CHAIN" --min-height "$HEIGHT" --trusted-pk validators.json --out mpk.cbor --record-out master.cbor
+qtn-cli vetkd encrypt --chain-id "$CHAIN" --mpk mpk.cbor --master-record master.cbor --envelope --scope-app "self:$OWNER:docs:2:1" --suffix team/report --message "example" --out report.cbor
+qtn-cli vetkd verify-key --app-use extract --key-id "$K" --chain-id "$CHAIN" --min-height "$LATEST" --trusted-pk validators.json --out original.cbor
+qtn-cli vetkd request-key --key reader.json --chain-id "$CHAIN" --mpk original.cbor --tpk reader.cbor --app-envelope report.cbor --app-read-deps "$GRANT_KEY_HEX"
+```
+
+This example assumes a grant in slot zero and a previously generated `reader.cbor` transport public key. Omit `--app-read-deps` for a guard with no dependencies. Request submission is asynchronous.
+
 ## Build & Quick Start
 
 Run from the workspace root:

@@ -1001,6 +1001,9 @@ pub enum CanonicalTxPayload {
         initial_liquid_uqtn: u64,
     },
     DeriveVetKdIdentityKey {
+        #[cbor(key = 147)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        app_read_deps: Vec<ByteArray<32>>,
         #[cbor(key = 80)]
         scope: VetKdIdentityScope,
         #[cbor(key = 81)]
@@ -1052,7 +1055,27 @@ pub enum CanonicalTxPayload {
 
 impl CanonicalTxPayload {
     pub fn validate_canonical(&self) -> Result<(), String> {
+        if let Self::DeriveVetKdIdentityKey {
+            scope,
+            app_read_deps,
+            dacme_attestations,
+            ..
+        } = self
+        {
+            scope.validate_app_deps(app_read_deps)?;
+            if scope.app_reference()?.is_some() && !dacme_attestations.is_empty() {
+                return Err("unexpected dACME evidence on application order".into());
+            }
+        }
         if let Self::Standard { payload } = self {
+            if let SystemPrimitivePayload::DeriveVetKdByKey {
+                scope,
+                app_read_deps,
+                ..
+            } = payload
+            {
+                scope.validate_app_deps(app_read_deps)?;
+            }
             if matches!(
                 payload,
                 SystemPrimitivePayload::RegisterAccount { .. }
@@ -1153,12 +1176,14 @@ impl SignedPasskeyTx {
                 Vec::new(),
             ),
             SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                app_read_deps,
                 scope,
                 sub_identity,
                 tpk,
                 dacme_attestations,
             } => (
                 CanonicalTxPayload::DeriveVetKdIdentityKey {
+                    app_read_deps: app_read_deps.clone(),
                     scope: scope.clone(),
                     sub_identity: sub_identity.clone(),
                     tpk: tpk.clone(),
@@ -1351,6 +1376,7 @@ impl CanonicalTxEntry {
                 }
             }
             CanonicalTxPayload::DeriveVetKdIdentityKey {
+                app_read_deps,
                 scope,
                 sub_identity,
                 tpk,
@@ -1360,6 +1386,7 @@ impl CanonicalTxEntry {
                     return Err("TX_WITNESS_MISMATCH: unexpected initial_pop".into());
                 }
                 SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                    app_read_deps: app_read_deps.clone(),
                     scope: scope.clone(),
                     sub_identity: sub_identity.clone(),
                     tpk: tpk.clone(),
@@ -1452,11 +1479,13 @@ impl CanonicalTxEntry {
                 initial_liquid_uqtn: *initial_liquid_uqtn,
             },
             CanonicalTxPayload::DeriveVetKdIdentityKey {
+                app_read_deps,
                 scope,
                 sub_identity,
                 tpk,
                 dacme_attestations,
             } => SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                app_read_deps: app_read_deps.clone(),
                 scope: scope.clone(),
                 sub_identity: sub_identity.clone(),
                 tpk: tpk.clone(),

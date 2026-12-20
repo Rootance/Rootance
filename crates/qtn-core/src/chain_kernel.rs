@@ -1345,6 +1345,9 @@ pub enum SystemPrimitivePayload {
     /// Ciphertext-free Module-MP12 offline `PQ-vetKD` V3 identity-key extraction across all three
     /// [`VetKdIdentityScope`] authorization models (`AccountPrivate`, `VerifiedDomain`, `TimeLock`).
     DeriveVetKdIdentityKey {
+        #[cbor(key = 147)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        app_read_deps: Vec<ByteArray<32>>,
         #[cbor(key = 80)]
         scope: VetKdIdentityScope,
         #[cbor(key = 81)]
@@ -1654,6 +1657,9 @@ pub enum SystemPrimitivePayload {
     /// Compact, key-bound Protocol 21 input. No detached dACME witnesses:
     /// domains must already have a qualifying on-chain ownership record.
     DeriveVetKdByKey {
+        #[cbor(key = 147)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        app_read_deps: Vec<ByteArray<32>>,
         #[cbor(key = 93)]
         master_key_id: ByteArray<32>,
         #[cbor(key = 80)]
@@ -1718,7 +1724,7 @@ impl SignedPasskeyTx {
     /// so `CanonicalTxEntry::tx_id() == SignedPasskeyTx::signing_digest()` (`RFC-004` §3.3).
     pub fn signing_digest(&self) -> [u8; 32] {
         let h = tx_digest_prefix(&self.chain_id, self.sender, &self.cred_id, self.nonce);
-        signed_payload_digest(h, &self.payload)
+        signed_payload_digest(h, &self.chain_id, &self.payload)
     }
 }
 
@@ -1762,7 +1768,7 @@ fn tx_digest_prefix(chain_id: &str, sender: AccountId, cred_id: &str, nonce: u64
 pub(crate) fn canonical_tx_digest(tx: &CanonicalTxEntry) -> Hash256 {
     let mut h = tx_digest_prefix(&tx.chain_id, tx.sender, &tx.cred_id, tx.nonce);
     match &tx.payload {
-        CanonicalTxPayload::Standard { payload } => return signed_payload_digest(h, payload),
+        CanonicalTxPayload::Standard { payload } => return signed_payload_digest(h, &tx.chain_id, payload),
         CanonicalTxPayload::SubmitBeaconSeed {
             beacon_round,
             ciphertext_digest,
@@ -1791,9 +1797,12 @@ pub(crate) fn canonical_tx_digest(tx: &CanonicalTxEntry) -> Hash256 {
             scope,
             sub_identity,
             tpk,
+            app_read_deps,
             dacme_attestations,
         } => hash_derivation(
             &mut h,
+            &tx.chain_id,
+            app_read_deps,
             scope,
             sub_identity,
             tpk,
@@ -1863,6 +1872,8 @@ fn hash_registration(
 #[allow(clippy::too_many_arguments)]
 fn hash_derivation(
     h: &mut Sha3_256,
+    chain: &str,
+    deps: &[ByteArray<32>],
     scope: &VetKdIdentityScope,
     sub_identity: &str,
     tpk: &PqTransportPublicKey,
@@ -1882,7 +1893,13 @@ fn hash_derivation(
     }
     let mut writer = ScopeWriter(0, None);
     let tag = crate::pq_vetkd::ScopeTag(scope);
-    let args = format_args!("chain:{DEFAULT_CHAIN_ID}|{tag}");
+    // Preserve the original five scope vectors exactly.
+    let scope_chain = if matches!(scope, VetKdIdentityScope::AppStateGuarded { .. }) {
+        chain
+    } else {
+        DEFAULT_CHAIN_ID
+    };
+    let args = format_args!("chain:{scope_chain}|{tag}");
     std::fmt::write(&mut writer, args).unwrap();
     sha3::Digest::update(h, writer.0.to_be_bytes());
     writer.1 = Some(h);
@@ -1895,6 +1912,9 @@ fn hash_derivation(
     sha3::Digest::update(h, (dacme_attestations.len() as u32).to_be_bytes());
     for att in dacme_attestations {
         sha3::Digest::update(h, att);
+    }
+    if !deps.is_empty() {
+        hash_ordered_cbor(h, &deps);
     }
 }
 
@@ -1953,7 +1973,11 @@ fn hash_x509_request(
     sha3::Digest::update(h, [u8::from(*shortlived)]);
 }
 
-fn signed_payload_digest(mut h: Sha3_256, payload: &SystemPrimitivePayload) -> Hash256 {
+fn signed_payload_digest(
+    mut h: Sha3_256,
+    chain: &str,
+    payload: &SystemPrimitivePayload,
+) -> Hash256 {
     match payload {
         SystemPrimitivePayload::Qvsp { request } => {
             sha3::Digest::update(&mut h, [0x2b]);
@@ -2091,9 +2115,12 @@ fn signed_payload_digest(mut h: Sha3_256, payload: &SystemPrimitivePayload) -> H
             scope,
             sub_identity,
             tpk,
+            app_read_deps,
             dacme_attestations,
         } => hash_derivation(
             &mut h,
+            chain,
+            app_read_deps,
             scope,
             sub_identity,
             tpk,
@@ -2400,9 +2427,13 @@ fn signed_payload_digest(mut h: Sha3_256, payload: &SystemPrimitivePayload) -> H
             scope,
             sub_identity,
             transport,
+            app_read_deps,
         } => {
             sha3::Digest::update(&mut h, [0x2a]);
             hash_ordered_cbor(&mut h, &(master_key_id, scope, sub_identity, transport));
+            if !app_read_deps.is_empty() {
+                hash_ordered_cbor(&mut h, app_read_deps);
+            }
         }
         SystemPrimitivePayload::AnchorTimestampDigest { digest } => {
             sha3::Digest::update(&mut h, [0x29]);
@@ -2748,6 +2779,9 @@ pub fn compute_kernel_vetkd_scope(caller_module_id: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum QueuedThresholdSyscall {
     VetKdDerive {
+        #[cbor(key = 13)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        app_guard_deps: Vec<ByteArray<32>>,
         #[cbor(key = 1)]
         call_id: u64,
         #[cbor(key = 2)]
@@ -2797,6 +2831,7 @@ impl QueuedThresholdSyscall {
         let mut h = <Sha3_256 as sha3::Digest>::new();
         match self {
             Self::VetKdDerive {
+                app_guard_deps,
                 call_id,
                 enqueued_height,
                 caller_account,
@@ -2808,6 +2843,9 @@ impl QueuedThresholdSyscall {
                 ..
             } => {
                 sha3::Digest::update(&mut h, [0xA1]);
+                if !app_guard_deps.is_empty() {
+                    hash_ordered_cbor(&mut h, app_guard_deps);
+                }
                 sha3::Digest::update(&mut h, call_id.to_be_bytes());
                 sha3::Digest::update(&mut h, enqueued_height.to_be_bytes());
                 sha3::Digest::update(&mut h, caller_account);
@@ -8304,7 +8342,22 @@ impl QuantumTrustChain {
             {
                 return Err("duplicate or completed pending order".into());
             }
+            let app = call.app_derivation(&snap.chain_id)?;
             if let Some(e) = call.execution() {
+                if let Some(app) = app {
+                    let master = e
+                        .registered_hold
+                        .and_then(|_| records.get(&e.context.key_id));
+                    app.check_route(
+                        snap.qvsp,
+                        e.context.enqueued_height,
+                        master.copied(),
+                        snap.threshold_accounting.vetkd_active(),
+                    )?;
+                    if e.context.enqueued_height > snap.height {
+                        return Err("future application order".into());
+                    }
+                }
                 let projection = e
                     .registered_hold
                     .map(|_| {
@@ -10050,8 +10103,12 @@ impl QuantumTrustChain {
         if let Some(q) = g.qvsp {
             q.validate(g.height, g.total_gas_supply)?;
         }
-        if g.qvsp.map(|q| (q.activation_height, q.q1_activation_height))
-            != self.qvsp.map(|q| (q.activation_height, q.q1_activation_height)) {
+        if g.qvsp
+            .map(|q| (q.activation_height, q.q1_activation_height, q.q2))
+            != self
+                .qvsp
+                .map(|q| (q.activation_height, q.q1_activation_height, q.q2))
+        {
             return Err("QVSP schedule mismatch".into());
         }
         delta.validate_app_keys()?;
@@ -11374,6 +11431,7 @@ impl QuantumTrustChain {
                 // Preserve the compact signed payload in tx_for_record and the
                 // fee receipt. Expand only the local, authenticated execution copy.
                 if let SystemPrimitivePayload::DeriveVetKdByKey {
+                    app_read_deps,
                     scope,
                     sub_identity,
                     transport,
@@ -11422,6 +11480,7 @@ impl QuantumTrustChain {
                         registered_hold = Some(rec.funding(scope, public && first_pulse)?);
                     }
                     tx.payload = SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                        app_read_deps: app_read_deps.clone(),
                         scope: scope.clone(),
                         sub_identity: sub_identity.clone(),
                         tpk,
@@ -11437,15 +11496,10 @@ impl QuantumTrustChain {
                         timestamp_ms: timestamp_unix_ms,
                     };
                     let owns_identity = |uri: &str, id: AccountId| {
-                        staged_identities.get(uri).is_some_and(|reg| {
-                            reg.owner == id && staged_smt.records.get(&*reg.record_key).is_some_and(|r| {
-                                r.status == CertLifecycleStatus::Active && if r.expires_at_unix_secs != 0 {
-                                    timestamp_unix_ms / 1000 <= r.expires_at_unix_secs
-                                } else {
-                                    new_height <= r.expires_at_height
-                                }
-                            })
-                        })
+                        staged_identities.get(uri).and_then(|reg| {
+                            let cert = staged_smt.records.get(&*reg.record_key)?;
+                            crate::qvsp::active_identity_owner(reg, cert, new_height, timestamp_unix_ms)
+                        }) == Some(id)
                     };
                     let plan = request.plan(
                         tx.sender, sender_alg, &staged_apps, staged_qvsp, position, &owns_identity,
@@ -11666,11 +11720,13 @@ impl QuantumTrustChain {
                     validate_vetkd_request(&self.vetkd_mpk, &enforced_scope, &bound_id, ciphertext, tpk)?;
                 }
                 SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                    app_read_deps,
                     scope,
                     sub_identity,
                     tpk,
                     dacme_attestations,
                 } => {
+                    scope.validate_app_deps(app_read_deps)?;
                     let norm_sub =
                         crate::pq_vetkd::normalize_vetkd_sub_identity(scope, sub_identity);
                     validate_vetkd_identity_suffix(norm_sub)?;
@@ -11678,6 +11734,19 @@ impl QuantumTrustChain {
                     tpk.validate()
                         .map_err(|e| format!("INVALID_TRANSPORT_PUBLIC_KEY: {e}"))?;
                     match scope {
+                        VetKdIdentityScope::AppStateGuarded { .. } => {
+                            if !simplex || !dacme_attestations.is_empty() {
+                                return Err("application extraction requires a Simplex order without dACME".into());
+                            }
+                            scope.extraction_input(&self.chain_id, sub_identity)?;
+                            let app = crate::qvsp::AppDerivation::new(
+                                scope, tx.sender, sub_identity, app_read_deps,
+                            )?;
+                            let master = registered_key.as_ref().and_then(|k| staged_masters.get(k));
+                            app.check_route(staged_qvsp, new_height, master, accounting.vetkd_active())?;
+                            app.check_overlay(new_height, timestamp_unix_ms, &staged_apps,
+                                &staged_identities, &staged_smt.records)?;
+                        }
                         VetKdIdentityScope::AccountPrivate { owner } => {
                             if owner.is_system_reserved() || *owner != tx.sender {
                                 return Err(format!(
@@ -13801,6 +13870,7 @@ impl QuantumTrustChain {
                     let enforced_scope = compute_kernel_vetkd_scope("dmsg-vault");
                     let bound_id = format!("{}:{}", tx.sender, identity_suffix);
                     newly_queued_syscalls.push(QueuedThresholdSyscall::VetKdDerive {
+                        app_guard_deps: Vec::new(),
                         call_id,
                         enqueued_height: new_height,
                         caller_account: tx.sender,
@@ -13822,6 +13892,7 @@ impl QuantumTrustChain {
                     let enforced_scope = compute_kernel_vetkd_scope("timelock-seal");
                     let bound_id = format!("unlock_height:{}", unlock_height);
                     newly_queued_syscalls.push(QueuedThresholdSyscall::VetKdDerive {
+                        app_guard_deps: Vec::new(),
                         call_id,
                         enqueued_height: new_height,
                         caller_account: tx.sender,
@@ -13834,6 +13905,7 @@ impl QuantumTrustChain {
                     });
                 }
                 SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                    app_read_deps,
                     scope,
                     sub_identity,
                     tpk,
@@ -13846,6 +13918,7 @@ impl QuantumTrustChain {
                         crate::pq_vetkd::normalize_vetkd_sub_identity(&scope, &sub_identity)
                             .to_string();
                     newly_queued_syscalls.push(QueuedThresholdSyscall::VetKdDerive {
+                        app_guard_deps: app_read_deps,
                         call_id,
                         enqueued_height: new_height,
                         caller_account: tx.sender,
@@ -15045,6 +15118,28 @@ impl QuantumTrustChain {
                             };
                             if eligible.values().filter(|r| r.active).count() < state.threshold {
                                 return Err("insufficient eligible signers".into());
+                            }
+                            // A new release requires the live overlay. Receipt settlement
+                            // attests to a previously authorized, durably bound output.
+                            if matches!(
+                                action,
+                                crate::threshold::Action::AuthorizeVetKdAttempt { .. }
+                            ) {
+                                if let Some(app) = call.app_derivation(&self.chain_id)? {
+                                    app.check_route(
+                                        staged_qvsp,
+                                        new_height,
+                                        record,
+                                        accounting.vetkd_active(),
+                                    )?;
+                                    app.check_overlay(
+                                        new_height,
+                                        timestamp_unix_ms,
+                                        &staged_apps,
+                                        &staged_identities,
+                                        &staged_smt.records,
+                                    )?;
+                                }
                             }
                             let mut cmd_result = None;
                             if let Some(rec) = e.advance_with_mode(
@@ -16508,6 +16603,7 @@ impl QuantumTrustChain {
                         &identity,
                     );
                     QueuedThresholdSyscall::VetKdDerive {
+                        app_guard_deps: vec![],
                         call_id: id,
                         enqueued_height: new_height,
                         caller_account: AccountId::GATEWAY_PROPOSER,
@@ -17674,8 +17770,40 @@ impl ChainAuthSnapshot {
             tx,
             &digest,
         )?;
+        if let SystemPrimitivePayload::DeriveVetKdByKey {
+            scope,
+            app_read_deps,
+            ..
+        }
+        | SystemPrimitivePayload::DeriveVetKdIdentityKey {
+            scope,
+            app_read_deps,
+            ..
+        } = &tx.payload
+        {
+            scope.validate_app_deps(app_read_deps)?;
+            if matches!(scope, VetKdIdentityScope::AppStateGuarded { .. }) {
+                let q = self
+                    .qvsp
+                    .filter(|q| q.q2_active(self.height.saturating_add(1)))
+                    .ok_or("QVSP Q2 inactive")?;
+                match &tx.payload {
+                    SystemPrimitivePayload::DeriveVetKdByKey {
+                        transport: crate::pq_vetkd::TransportKeyRef::Inline { .. },
+                        ..
+                    } => {}
+                    SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                        dacme_attestations, ..
+                    } if q.q2.is_some_and(|a| a.allow_k0) && dacme_attestations.is_empty() => {}
+                    _ => return Err("unsupported application derivation route".into()),
+                }
+            }
+        }
         if let SystemPrimitivePayload::Qvsp { request } = &tx.payload {
             let height = self.height.saturating_add(1);
+            if request.action.requires_q2() && !self.qvsp.is_some_and(|q| q.q2_active(height)) {
+                return Err("QVSP Q2 inactive".into());
+            }
             let q = self.qvsp.filter(|q| height >= q.activation_height).ok_or("QVSP inactive")?;
             if !q.q1_active(height)
                 && (request.action.requires_q1() || request.target.ns_owner.account()? != tx.sender)
@@ -19273,6 +19401,7 @@ fn block_canonical_transaction_ids_cover_all_payloads() {
             tpk: tpk.clone(),
         },
         P::DeriveVetKdIdentityKey {
+            app_read_deps: vec![],
             scope: VetKdIdentityScope::AccountPrivate { owner: id },
             sub_identity: "example.test".into(),
             tpk: tpk.clone(),

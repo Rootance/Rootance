@@ -2206,6 +2206,7 @@ impl WorkerNetwork {
         };
         if let Some(c) = &call {
             c.validate_pending(chain, usage, &self.genesis.ica_transcript.pk_bytes)?;
+            head.check_app_release(c, &g, registered.as_ref(), &proofs)?;
         }
         let test = match job {
             Job::ApproveTest { grant } => Some(&grant.target),
@@ -2746,7 +2747,7 @@ impl WorkerNetwork {
                 .take()
                 .filter(|(id, digest, auth)| {
                     (*id, *digest) == (call_id, decision)
-                        && auth.call().is_ok()
+                        && auth.call().is_ok_and(|c| c.app_derivation(&self.genesis.chain_id).is_ok_and(|a| a.is_none()))
                         && checkpoint
                             .is_some_and(|(h, d, _, _)| h == auth.height && d == auth.head())
                 })
@@ -2757,6 +2758,20 @@ impl WorkerNetwork {
         let action = action_digest(stage, node, &decision)?;
         let auth = match cached {
             Some(auth) => auth,
+            None if matches!(job, Job::Witness { .. }) => {
+                let (head, proofs) = self.fresh(v, call_id, action)?;
+                head.verify_order(
+                    action,
+                    call_id,
+                    &self.genesis.ica_transcript.pk_bytes,
+                    &[],
+                    &proofs,
+                    *decision,
+                    false,
+                    None,
+                    crate::authorization::VetKdAuthStage::PostWalSettlementWitness,
+                )?
+            }
             None => self.authorize_vetkd(v, call_id, decision, action)?,
         };
         let base_mpk = auth
@@ -3856,6 +3871,7 @@ impl WorkerNetwork {
                 *decision,
                 locked,
                 proposal,
+                crate::authorization::VetKdAuthStage::PreReleaseLiveGuard,
             )
         };
         let auth = authorize(v, proposal)?;

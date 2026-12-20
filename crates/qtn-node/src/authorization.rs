@@ -207,6 +207,7 @@ impl FreshnessChallenge {
 }
 
 pub struct VerifiedOrder {
+    pub(crate) stage: VetKdAuthStage,
     head: Hash,
     call: QueuedThresholdSyscall,
     started: Instant,
@@ -220,6 +221,14 @@ pub struct VerifiedOrder {
     pub(crate) action: Hash,
     pub(crate) expected: Hash,
 }
+/// Pending orders have separate release and witness capabilities. Historical
+/// challenges use only VerifiedHead::historical_delivery and a delivery anchor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum VetKdAuthStage {
+    PreReleaseLiveGuard,
+    PostWalSettlementWitness,
+}
+
 impl VerifiedOrder {
     pub fn head(&self) -> Hash {
         self.head
@@ -274,13 +283,10 @@ impl VerifiedHead {
         key: Hash,
     ) -> Result<Option<DecodedStateEntry>, String> {
         let proof = proofs.get(&key).ok_or("missing state proof")?;
-        if proof
+        proof
             .verify(&key, &Sha256Digest::from(self.state_root))?
-            .is_none()
-        {
-            return Ok(None);
-        }
-        self.lookup(proofs, key).map(Some)
+            .map(|bytes| Self::decode_proven_entry(&key, bytes))
+            .transpose()
     }
 
     pub(crate) fn lookup(
@@ -288,15 +294,18 @@ impl VerifiedHead {
         proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
         key: Hash,
     ) -> Result<DecodedStateEntry, String> {
-        let proof = proofs.get(&key).ok_or("missing state proof")?;
-        let bytes = proof
-            .verify(&key, &Sha256Digest::from(self.state_root))?
-            .ok_or("required key excluded")?;
-        let entry = decode_state_db_entry(&key, bytes)?;
+        self.lookup_optional(proofs, key)?
+            .ok_or_else(|| "required key excluded".into())
+    }
+
+    fn decode_proven_entry(key: &Hash, bytes: &[u8]) -> Result<DecodedStateEntry, String> {
+        let entry = decode_state_db_entry(key, bytes)?;
         let canonical = match &entry {
             // History decoding already verifies canonical CBOR, key and digest.
             DecodedStateEntry::ThresholdHistory(_) => return Ok(entry),
             DecodedStateEntry::Account(a) => encode_acct_value(a)?,
+            DecodedStateEntry::App(row) => row.encode()?,
+            DecodedStateEntry::Identity { uri, registration } => encode_ident_value(uri, registration)?,
             DecodedStateEntry::PendingSyscall(c) => encode_syscall_value(c)?,
             DecodedStateEntry::Global(g) => encode_global_value(g)?,
             DecodedStateEntry::BeaconEntry(b) => {
@@ -416,6 +425,84 @@ impl VerifiedHead {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_app_proof_test(
+        anchor: GenesisStaticAnchor,
+        height: u64,
+        state_root: Hash,
+    ) -> Self {
+        Self {
+            chain: anchor.chain_id.clone(),
+            trust: std::sync::Arc::new(crate::genesis::Trust {
+                anchor,
+                validator_count: 0,
+                attestors: BTreeMap::new(),
+                digest: [0; 32],
+                landmark_wots: None,
+            }),
+            height,
+            state_root,
+            digest: [0; 32],
+            action: [0; 32],
+            started: Instant::now(),
+            limit: Duration::from_secs(10),
+        }
+    }
+
+    pub(crate) fn check_app_release(
+        &self,
+        call: &QueuedThresholdSyscall,
+        global: &GlobalEconomicsState,
+        registered: Option<&VetKdMasterRecord>,
+        proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
+    ) -> Result<(), String> {
+        let Some(app) = call.app_derivation(&self.chain)? else { return Ok(()) };
+        if global.height != self.height {
+            return Err("wrong application proof height".into());
+        }
+        app.check_route(
+            global.qvsp,
+            self.height,
+            registered,
+            global.threshold_accounting.vetkd_active(),
+        )?;
+        app.authorize(
+            global.last_block_timestamp_ms,
+            |key| match self.lookup_optional(proofs, *key)? {
+                Some(DecodedStateEntry::App(row)) => Ok(Some(row)),
+                None => Ok(None),
+                _ => Err("wrong application proof".into()),
+            },
+            |uri| {
+                let Some(entry) = self.lookup_optional(proofs, ident_state_key(uri))? else {
+                    return Ok(None);
+                };
+                let DecodedStateEntry::Identity {
+                    uri: bound,
+                    registration,
+                } = entry
+                else {
+                    return Err("wrong identity entry".into());
+                };
+                if bound != uri {
+                    return Err("wrong URI preimage".into());
+                }
+                let DecodedStateEntry::Certificate { state, .. } =
+                    self.lookup(proofs, cert_state_key(&registration.record_key))?
+                else {
+                    return Err("missing identity certificate".into());
+                };
+                Ok(qtn_core::qvsp::active_identity_owner(
+                    &registration,
+                    &state.record,
+                    global.height,
+                    global.last_block_timestamp_ms,
+                ))
+            },
+        )?;
+        self.still_fresh()
+    }
+
     /// Exact Current membership against the verified head. The action digest
     /// must bind the stage, intended order and expected lock for this call.
     pub fn authorize(
@@ -437,6 +524,7 @@ impl VerifiedHead {
             expected,
             require_lock,
             None,
+            VetKdAuthStage::PreReleaseLiveGuard,
         )
     }
 
@@ -450,6 +538,7 @@ impl VerifiedHead {
         expected: Hash,
         require_lock: bool,
         proposal: Option<&qtn_core::threshold::Manifest>,
+        stage: VetKdAuthStage,
     ) -> Result<VerifiedOrder, String> {
         let lookup = |key| self.lookup(proofs, key);
         let DecodedStateEntry::PendingSyscall(call) = lookup(syscall_state_key(call_id))? else {
@@ -472,6 +561,15 @@ impl VerifiedHead {
         let usage = scoped.as_ref().unwrap_or(usage);
         call.validate_pending(&self.chain, usage, issuer)?;
         let e = call.execution().ok_or("missing execution")?;
+        match stage {
+            VetKdAuthStage::PreReleaseLiveGuard => {
+                self.check_app_release(&call, &global, registered.as_ref(), proofs)?;
+            }
+            VetKdAuthStage::PostWalSettlementWitness if e.derivation.is_none() => {
+                return Err("witness requires a finalized derivation attempt".into());
+            }
+            VetKdAuthStage::PostWalSettlementWitness => {}
+        }
         if proposal.is_some() {
             if e.current().is_some()
                 || require_lock
@@ -678,6 +776,7 @@ impl VerifiedHead {
             })
             .collect();
         Ok(VerifiedOrder {
+            stage,
             registered_mpk: registered.map(|r| r.mpk),
             head: self.digest,
             call,

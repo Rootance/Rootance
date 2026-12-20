@@ -1,4 +1,4 @@
-//! End-to-end Q0 fixtures use only explicitly opted-in, in-memory chains.
+//! End-to-end QVSP fixtures use only explicitly opted-in, in-memory chains.
 use super::{
     boot_headless_replica_from, boot_headless_test_chain, headless_gateway_randao,
     keygen_ml_dsa_65, test_faucet_opening,
@@ -772,6 +772,7 @@ fn draft(slug: &str, owner: AccountId, mode: MutationMode, gas: u64) -> Collecti
         initial_vault_gas: gas,
         max_record_bytes: 4096,
         policy: CollectionPolicy {
+            vetkd_read_guard: None,
             write: VerifyGuard::owner(owner),
             revoke_or_delete: Some(VerifyGuard::owner(owner)),
             veto: None,
@@ -1165,6 +1166,7 @@ fn qvsp_q1_expired_candidate_uses_sweep_and_policy_updates_invalidate_old_refs()
         1,
         QvspAction::UpdateAppPolicy {
             policy: CollectionPolicy {
+                vetkd_read_guard: None,
                 write: VerifyGuard::owner(b.0),
                 revoke_or_delete: None,
                 veto: Some(VerifyGuard::owner(a.0)),
@@ -1213,4 +1215,380 @@ fn qvsp_q1_expired_candidate_uses_sweep_and_policy_updates_invalidate_old_refs()
     cold.restore_ledger_snapshot(c.export_ledger_snapshot())
         .unwrap();
     assert_eq!(cold.v8_state_root(), c.v8_state_root());
+}
+
+#[test]
+fn qvsp_q2_guarded_k0_revocation_cold_restore_and_refund() {
+    use crate::{
+        chain_kernel::QueuedThresholdSyscall,
+        pq_vetkd::{generate_transport_keypair, VetKdIdentityScope as Scope},
+        threshold::VetKdPolicy,
+    };
+    use GuardNode::*;
+
+    let (mut c, _) = boot_headless_test_chain();
+    c.chain_id = "qvsp-private".into();
+    c.beacon_window_blocks = 0;
+    c.beacon_window_slots = 0;
+    let mut snap = c.export_ledger_snapshot();
+    snap.schedule_qvsp(1).unwrap();
+    assert!(snap.schedule_qvsp_q2(1, true).is_err());
+    snap.schedule_qvsp_q1(1).unwrap();
+    snap.schedule_qvsp_q2(2, true).unwrap();
+    assert!(snap.schedule_qvsp_q2(2, false).is_err());
+    snap.threshold_accounting.vetkd_policy = Some(VetKdPolicy::at_height(1).unwrap());
+    c.restore_ledger_snapshot(snap).unwrap();
+    let owner = User::fund(&mut c, 221);
+    let reader = User::fund(&mut c, 222);
+    c.pending_system_ops.clear();
+    let mut target = draft("docs", owner.0, MutationMode::MonotonicSeq, 30);
+    let prefix = VetKdSubIdPrefixAttr {
+        dep_idx: 0,
+        attr_slot: 1,
+        delimiter: b'/',
+    };
+    for bad in [
+        vec![prefix.clone()],
+        vec![
+            dependency(1, 1),
+            prefix.clone(),
+            AnyOf {
+                children: vec![0, 1],
+            },
+        ],
+        vec![TargetExists],
+        vec![AccountSigned {
+            subject: SubjectRef::TxSender,
+            require_pq: true,
+        }],
+    ] {
+        assert!(VerifyGuard { nodes: bad }
+            .validate(GuardRole::VetKdRead)
+            .is_err());
+    }
+    target.policy.vetkd_read_guard = Some(VerifyGuard {
+        nodes: vec![
+            dependency(0, 0),
+            CallerMatches {
+                subject: SubjectRef::RecordAttrAccount {
+                    source: RecordSource::ReadDep { dep_idx: 0 },
+                    attr_slot: 0,
+                },
+            },
+            prefix,
+            AllOf {
+                children: vec![0, 1, 2],
+            },
+        ],
+    });
+    let mut grant = input(0, 10);
+    grant.attrs = vec![
+        ScalarAttr::Account { id: reader.0 },
+        ScalarAttr::ShortAscii {
+            text: "team".into(),
+        },
+    ];
+    let bp = AppBlueprint {
+        collections: vec![
+            draft("a", owner.0, MutationMode::RevocableClaim, 70),
+            target,
+        ],
+        initial_records: vec![InitialRecord {
+            collection_index: 0,
+            value: grant,
+        }],
+    };
+    let install = owner.sign(
+        &c,
+        1,
+        owner.request("a", 0, QvspAction::ApplyAppBlueprint { blueprint: bp }),
+    );
+    assert!(step(&mut c, vec![install.clone()])
+        .unwrap_err()
+        .contains("Q2 inactive"));
+    step(&mut c, vec![]).unwrap();
+    let mut replica = boot_headless_replica_from(&c);
+    replica
+        .restore_ledger_snapshot(c.export_ledger_snapshot())
+        .unwrap();
+    replay(&mut c, &mut replica, vec![install]);
+    let dep = owner
+        .request("a", 1, QvspAction::DeleteAppCollection)
+        .target
+        .record_key(FORMAL_SLOT, b"r")
+        .unwrap();
+    let target = owner
+        .request("docs", 2, QvspAction::DeleteAppCollection)
+        .target;
+    let scope = Scope::from(target.clone());
+    let tag = scope.canonical_scope_for_chain(&c.chain_id);
+    assert_eq!(
+        Scope::parse_app_scope(&c.chain_id, &tag).unwrap(),
+        Some(scope.clone())
+    );
+    assert!(Scope::parse_app_scope("other", &tag).is_err());
+    assert!(Scope::parse_app_scope(&c.chain_id, &tag.replace(":2:1", ":02:1")).is_err());
+    assert!(Scope::AccountPrivate { owner: reader.0 }
+        .validate_app_deps(&[dep.into()])
+        .is_err());
+    assert!(scope.validate_app_deps(&[dep.into(), dep.into()]).is_err());
+    let (tpk, _) = generate_transport_keypair(&mut ChaCha20Rng::seed_from_u64(223));
+    let chain_id = c.chain_id.clone();
+    let request = |u: &User, n, scope, sub: &str, app_read_deps| {
+        sign_passkey_tx_for_chain(
+            &chain_id,
+            u.0,
+            "k",
+            n,
+            SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                scope,
+                app_read_deps,
+                sub_identity: sub.into(),
+                tpk: tpk.clone(),
+                dacme_attestations: vec![],
+            },
+            Some(&u.1),
+            None,
+        )
+    };
+    let good = request(&reader, 1, scope.clone(), "team/doc", vec![dep.into()]);
+    let (canon, wit) = good.split_witness();
+    assert_eq!(canon.tx_id(), good.signing_digest());
+    assert_eq!(
+        canon.reattach_witness(&wit).unwrap().signing_digest(),
+        good.signing_digest()
+    );
+    let wrong = request(&reader, 1, scope.clone(), "team/doc", vec![[9; 32].into()]);
+    assert_ne!(good.signing_digest(), wrong.signing_digest());
+
+    // A sponsor signs the exact request including ordered read keys. Fork
+    // before the direct order so both paths start with the same nonces.
+    let saved = c.export_ledger_snapshot();
+    let sponsor_balance = c.accounts[&owner.0].total_gas();
+    let pay = |digest: [u8; 32]| {
+        let fee = sign_passkey_tx_for_chain(
+            &chain_id,
+            owner.0,
+            "k",
+            2,
+            SystemPrimitivePayload::AuthorizeThresholdFee {
+                order_digest: digest.into(),
+                max_gas: 50,
+                valid_until: 10,
+            },
+            Some(&owner.1),
+            None,
+        );
+        SystemOp::EnqueueGatewayOrder {
+            order: crate::threshold::GatewayOrder {
+                request: good.clone(),
+                fee: Some(fee),
+            },
+        }
+    };
+    let sponsored = |chain: &mut QuantumTrustChain, op| {
+        let h = chain.height + 1;
+        chain.execute_simplex_block_with_randao(
+            PROPOSER,
+            h,
+            chain.last_block_timestamp_ms + 2000,
+            h,
+            [0x55; 32],
+            None,
+            vec![op],
+            vec![],
+        )
+    };
+    assert!(sponsored(&mut c, pay(wrong.signing_digest()))
+        .unwrap_err()
+        .contains("fee consent"));
+    let paid = sponsored(&mut c, pay(good.signing_digest())).unwrap();
+    let header = paid.to_standalone_simplex_header(
+        c.latest_strong_beacon,
+        c.latest_strong_beacon_round,
+        None,
+    );
+    let cold = StoredCanonicalBlock::from_finalized(header, &paid, "qvsp-fee");
+    replica.replay_canonical_block(&cold, None).unwrap();
+    assert_eq!(c.v8_state_root(), replica.v8_state_root());
+    assert_eq!(c.accounts[&owner.0].total_gas(), sponsor_balance - 50);
+    let deadline = c.pending_syscalls[0]
+        .execution()
+        .unwrap()
+        .context
+        .expires_at_height;
+    while c.height < deadline {
+        step(&mut c, vec![]).unwrap();
+    }
+    assert!(c.pending_syscalls.is_empty());
+    assert_eq!(c.accounts[&owner.0].total_gas(), sponsor_balance - 5);
+    assert_eq!(c.accounts[&reader.0].total_gas(), 500);
+    c.restore_ledger_snapshot(saved.clone()).unwrap();
+    replica.restore_ledger_snapshot(saved).unwrap();
+
+    let stale = Scope::from(CollectionRef {
+        expected_policy_seq: 2,
+        ..target
+    });
+    let before = c.v8_state_root();
+    for bad in [
+        wrong,
+        request(&owner, 2, scope.clone(), "team/doc", vec![dep.into()]),
+        request(&reader, 1, stale, "team/doc", vec![dep.into()]),
+        request(&reader, 1, scope.clone(), "teams/doc", vec![dep.into()]),
+        request(&reader, 1, scope.clone(), "team", vec![dep.into()]),
+        request(&reader, 1, scope, "team/doc", vec![]),
+    ] {
+        assert!(step(&mut c, vec![bad]).is_err());
+        assert_eq!(c.v8_state_root(), before);
+    }
+    let revoke = owner.sign(
+        &c,
+        2,
+        owner.request(
+            "a",
+            1,
+            QvspAction::RevokeAppRecord {
+                record_key: b"r".to_vec().into(),
+                expected_seq_no: 1,
+                reason_code: 3,
+            },
+        ),
+    );
+    assert!(step(&mut c, vec![revoke.clone(), good.clone()]).is_err());
+    assert_eq!(c.v8_state_root(), before);
+    replay(&mut c, &mut replica, vec![good, revoke]);
+    let snap = c.export_ledger_snapshot();
+    let bytes = to_canonical_compact_vec(&snap).unwrap();
+    c.restore_ledger_snapshot(from_compact_slice(&bytes).unwrap())
+        .unwrap();
+    let call = &c.pending_syscalls[0];
+    let app = call.app_derivation(&chain_id).unwrap().unwrap();
+    assert_eq!(app.deps[0].as_slice(), dep);
+    assert!(app
+        .authorize(
+            c.last_block_timestamp_ms,
+            |k| Ok(c.app_row(k).cloned()),
+            |_| Ok(None)
+        )
+        .is_err());
+    let mut disabled = c.qvsp_economics().unwrap();
+    disabled.q2.as_mut().unwrap().allow_k0 = false;
+    assert!(app
+        .check_route(Some(disabled), c.height, None, true)
+        .is_err());
+    assert!(app
+        .check_route(c.qvsp_economics(), c.height, None, false)
+        .is_err());
+    let expiry = call.execution().unwrap().context.expires_at_height;
+    let mut bad = snap.clone();
+    let QueuedThresholdSyscall::VetKdDerive { app_guard_deps, .. } = &mut bad.pending_syscalls[0]
+    else {
+        panic!()
+    };
+    app_guard_deps.clear();
+    assert!(replica.restore_ledger_snapshot(bad).is_err());
+    let gas = c.accounts[&reader.0].total_gas();
+    assert_eq!(gas, 450);
+    while c.height < expiry {
+        step(&mut c, vec![]).unwrap();
+    }
+    assert!(c.pending_syscalls.is_empty());
+    assert_eq!(c.accounts[&reader.0].total_gas(), gas + 45);
+}
+
+#[test]
+fn qvsp_q2_application_and_legacy_signing_vectors() {
+    use crate::pq_vetkd::{PqTransportPublicKey, TransportKeyRef, VetKdIdentityScope as Scope};
+    let sender = AccountId::from_u128(1 << 64);
+    let app = Scope::AppStateGuarded {
+        ns_owner: NamespaceOwner::Account {
+            owner_account: sender,
+        },
+        collection_slug: "docs".into(),
+        expected_instance_id: 2,
+        expected_policy_seq: 1,
+    };
+    assert_eq!(
+        app.canonical_scope_for_chain("q2"),
+        "chain:q2|app:self:AAAAAAAAAAEAAAAAAAAAAA:docs:2:1"
+    );
+    assert_eq!(
+        hex::encode(cbor2::to_canonical_vec(&app).unwrap()),
+        "a16f417070537461746547756172646564a406a1674163636f756e74a10150000000000000000100000000000000000764646f637308020901"
+    );
+    // Same codec-only transport vector as the envelope tests. These hashes
+    // were computed from byte-level preimages independently of the Rust codec.
+    let tpk = PqTransportPublicKey {
+        rho_tpk: [0xcd; 32].into(),
+        b_tpk_packed: std::sync::Arc::new(vec![0; 84_480].into()),
+    };
+    let old = Scope::AccountPrivate { owner: sender };
+    for (named, scope, expect) in [
+        (
+            false,
+            old.clone(),
+            "7a8e0db70d9e6be9d10a9ea554f748e254fe75f9d6b3e1a73abfd06b6a7c84a4",
+        ),
+        (
+            true,
+            old,
+            "1629819ff9ee4dfc7618aa1ba5096279e10f60b53bfb7264bc416166f3c8a350",
+        ),
+        (
+            false,
+            app.clone(),
+            "78d437bb1f26aa58e9466e658a4a20eb30821ed505d34a601f3c0d0292d6547b",
+        ),
+        (
+            true,
+            app,
+            "332edd77845e8c5c33ea6e4a89e0863a888e11402a0dd13e8d54e46ae9e6894d",
+        ),
+    ] {
+        let guarded = scope.app_reference().unwrap().is_some();
+        let app_read_deps = if guarded {
+            vec![[0x44; 32].into()]
+        } else {
+            vec![]
+        };
+        let sub_identity = "team/doc".to_string();
+        let payload = if named {
+            SystemPrimitivePayload::DeriveVetKdByKey {
+                app_read_deps,
+                scope,
+                sub_identity,
+                master_key_id: [0x55; 32].into(),
+                transport: TransportKeyRef::Inline { tpk: tpk.clone() },
+            }
+        } else {
+            SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                app_read_deps,
+                scope,
+                sub_identity,
+                tpk: tpk.clone(),
+                dacme_attestations: vec![],
+            }
+        };
+        let tx = SignedPasskeyTx {
+            chain_id: "q2".into(),
+            sender,
+            cred_id: "k".into(),
+            nonce: 1,
+            payload,
+            signature: Default::default(),
+            qvsp_witness: None,
+        };
+        let bytes = cbor2::to_canonical_vec(&tx).unwrap();
+        assert_eq!(cbor2::from_slice::<SignedPasskeyTx>(&bytes).unwrap(), tx);
+        assert_eq!(hex::encode(tx.signing_digest()), expect);
+        let (canonical, witness) = tx.split_witness();
+        assert_eq!(canonical.tx_id(), tx.signing_digest());
+        assert_eq!(canonical.reattach_witness(&witness).unwrap(), tx);
+        eprintln!(
+            "app={guarded} named={named} tx_without_signature={} canonical={}",
+            bytes.len(),
+            cbor2::to_canonical_vec(&canonical).unwrap().len()
+        );
+    }
 }

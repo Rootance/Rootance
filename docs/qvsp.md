@@ -74,7 +74,7 @@ The state registry now has 20 namespaces and 22 tags. `VK` still uses `0x12`, `0
 
 | Payload | Canonical map keys |
 |---|---|
-| `AppCollectionSpec` | 1 version, 2 owner, 3 slug, 4 mutation mode, 5 bond mode, 6 available vault, 7 sponsor, 8 max bytes, 9 write guard, 10 revoke/delete guard, 11 veto guard, 13 descriptor bond, 14 occupied slots, 18 instance, 19 policy sequence, 20 allocated vault |
+| `AppCollectionSpec` | 1 version, 2 owner, 3 slug, 4 mutation mode, 5 bond mode, 6 available vault, 7 sponsor, 8 max bytes, 9 write guard, 10 revoke/delete guard, 11 veto guard, 12 optional derivation read guard, 13 descriptor bond, 14 occupied slots, 18 instance, 19 policy sequence, 20 allocated vault |
 | `AppStateRecord` | 1 schema, 2 sequence, 3 status (`Active` or `Revoked`), 4 timestamp, 5 height, 6 accepted ordinal, 7 expiry, 8 attributes, 9 body, 10 bond, 11 payer, 12 revocable flag (omit false) |
 | `StagedRecordCandidate` | 1 candidate ID, 2 base sequence, 3 schema, 4 expiry, 5 attributes, 6 body, 7 earliest execution time, 8 proposer, 9 bond, 10 payer, 11 base policy sequence |
 
@@ -107,17 +107,46 @@ The [Rust example](../sdks/rust/src/dmsg.rs) installs two generic vault-backed c
 
 A `devices` key concatenates the 12-byte Xid and 32-byte device ID. A new device requires the application, the account owner and a raw ML-DSA-65 proof of possession. The full public key stays in the canonical body. The device witness can be pruned. Only the current owner can revoke a device. The client regenerates the record from the body and checks the key, owner, role, capabilities, Xid prefix and SHA-256 signing-key digest. Revocation cannot erase already delivered secrets.
 
+## Guarded key extraction
+
+An application can keep encrypted documents off chain and grant access through public records. For example, a membership row has an account in attribute 0 and the team name `team` in attribute 1. An `AllOf` guard checks `DepRecordActive`, `CallerMatches` against attribute 0 and `VetKdSubIdPrefixAttr` against attribute 1. With `/` as delimiter, that member may request `team/report`. Neither `teams/report` nor `team` matches. Revocation stops future releases that require the grant. **Anyone who already recovered the identity key can still open ciphertexts under that identity.** Use a new identity and re-encrypt when changing access to future data.
+
+### Pin the application and master
+
+1. Install `vetkd_read_guard` in a blueprint or update the policy of an empty owner-funded collection. A missing guard denies extraction. Pin the complete reference in `AppStateGuarded`. The scope is `chain:<chain_id>|app:self:<AccountId>:<slug>:<instance>:<policy>`. Both numbers are positive decimal integers without leading zeros. Recreating a collection or changing its policy changes the scope. Plan data migration before replacing either reference.
+2. For new writes, authenticate the registered `Purpose::Identity` master and the directory selecting it as active under the same finalized root. Set a minimum acceptable height. Keep the complete `VetKdEnvelope`, including format, suite, chain, master ID, scope and sub-identity. During rotation, use the original key for extraction. An `ExtractOnly` master accepts extraction strictly before its sunset height. A retired master rejects new orders. Rewrap and verify recovery before sunset.
+3. Sign `DeriveVetKdByKey` with the original master, a private `Inline` transport public key and up to four distinct formal APPR state keys in slot order. Retain the transport secret locally. Use the signed Simplex endpoint. Synchronous gateway JWS extraction, registered transport references and public transport mode are unavailable for this scope. A missing directory never selects the genesis key automatically.
+
+The [Rust client](../sdks/rust/README.md) provides `seal_app` and `app_order`. The [wire contract](api-reference.md#qvsp) specifies the signing inputs. With the CLI, authenticate a master via `vetkd verify-key --app-use encrypt`, saving both `--out` and `--record-out`. Supply these pinned files to `vetkd encrypt --envelope --scope-app self:<AccountId>:<slug>:<instance>:<policy>`. For extraction, verify the original key with `--app-use extract` and pass `--app-envelope` and any `--app-read-deps` to `vetkd request-key`.
+
+### Evaluate the read guard
+
+The [shared evaluator](../crates/qtn-core/src/qvsp/derivation.rs) uses the original caller, sub-identity, BFT timestamp and authenticated state. A read guard has at most 32 nodes and two identity lookups. Each declared slot needs an exact instance, policy and collection. Every branch that reads an attribute or key component must establish that the corresponding formal record is active. Signed-account predicates, raw signatures, signature thresholds, target records, TTL constraints and write schemas are excluded. `CallerMatches` compares the caller with a subject. `OwnsVerifiedIdentity` additionally checks the bound registration and certificate.
+
+`VetKdSubIdPrefixKey` compares the first component of the sub-identity with the first component of a delimited, printable ASCII record key. The attribute variant compares with the entire `ShortAscii` value. Separators are single bytes from `._:/@+-`. Both sides of a split must be nonempty. A verified exclusion can establish absence of a pinned record. An omitted proof cannot.
+
+### Follow a paid order
+
+| Stage | Required evidence |
+|---|---|
+| Release | Admission and each attempt check the sequential block state. Workers check a fresh certified head for approval, sampling and share generation. The order, master, collection descriptors, records, identities and certificates must verify at one root. Revocation, expiry or a stale version can stop release after admission. |
+| Receipt | Before returning its share, a holder persists its session binding and private dispute inputs. `Witness` uses the current order and the holder’s durable binding for the same decision, epoch, session, slot, output and opening. After restart it reloads that binding. Deleting the collection cannot invalidate a bound output. Settlement still requires a finalized quorum receipt. |
+| Dispute | `ProveRetainedDelivery` and `ProveRetainedDeliveryAuto` use `NS_THRESHOLD_HISTORY` delivery and derivation anchors, original inputs, roster and retained evidence. A deleted application table need not be restored. The pending-order `ProveDisputedDerivation` path cannot substitute for a historical anchor. |
+
+A private order prepays 50 Gas. Success consumes the prepayment. At expiry the actual payer recovers the remainder after retaining the larger of the enqueue fee (normally 5 Gas) and 10 Gas per authorized attempt. A single holder’s WAL record cannot settle an order. Retries use fresh sessions. A challenge follows the separate adjudication rules. Holders retain evidence through the last possible response, including the 1,800-block challenge window and 300-block response window. [Threshold protocol](threshold-protocol-21.md) and [PQ-vetKD](pq-vetkd.md) describe the underlying delivery protocol.
+
 ## Activation and compatibility
 
-Both profiles are off by default. On an isolated chain, configure the initial `ChainLedgerSnapshot` before committing genesis. All replicas must agree on both heights. The standalone registry may already have Root and ICA certificate heights. To enable the complete profile at the first block after this initial height, use
+All three profiles are off by default. On an isolated chain, configure the initial `ChainLedgerSnapshot` before committing genesis. All replicas must agree on every activation height. The standalone registry may already have Root and ICA certificate heights. To enable the complete profile at the first block after this initial height, use
 
 ```rust
 let first = snapshot.height.checked_add(1).ok_or("height overflow")?;
 snapshot.schedule_qvsp(first)?;
 snapshot.schedule_qvsp_q1(first)?;
+snapshot.schedule_qvsp_q2(first, false)?;
 ```
 
-The first call schedules Q0 owner-only execution. The second enables Q1 guards, blueprints, transfers and lifecycle rules, at the same or a later height. Omitting the second preserves the owner-only profile. The schedule is immutable after genesis. Track A issuance, staking, rewards and committee selection are independent of application rows. No production dMsg migration, guarded key extraction, hybrid credential or governance module is activated here.
+Q0 enables owner-only execution, Q1 adds policies, blueprints, transfers and lifecycle rules, and Q2 enables guarded extraction. Each stage may start at the same height as the preceding stage or later. Omit trailing stages to keep them disabled. Passing `false` restricts application orders to registered masters. K0 compatibility requires both an explicit `true` and an active genesis `VetKdPolicy`. The schedule is immutable after genesis. Track A issuance, staking, rewards and committee selection remain independent of application rows.
 
 An unextended snapshot decodes with zero locked Gas, the entire existing supply liquid and no rows. Zero account locks, missing schedule, empty row list and absent auxiliary signatures are omitted on encoding. The original payload discriminators and the ordinary account digest at zero lock remain unchanged. The development gateway enforces the current storage schema on its outer files. To exercise the new schema, use a fresh isolated data directory. An old directory must retain its original keys, WAL and snapshot as a set. There is no automatic in-place migration of an existing network.
 
@@ -125,7 +154,27 @@ An unextended snapshot decodes with zero locked Gas, the entire existing supply 
 
 Use chain ID `q0`, sender `2^64` encoded in 16 big-endian bytes, credential `k` and nonce 1. Create collection `a` with `MonotonicSeq`, `RecordCreatorPayer`, no initial vault, no dependencies or extra signers and an 8 Gas limit. The 104-byte canonical request yields transaction ID `8e55a116789b68bd65885f08ddfe606545178f4bd3e56e057270b925827f38e7`. The descriptor uses 159 bytes. Its 165-byte pricing projection costs 3 Gas in addition to the 5 Gas fee. The [test vectors](../crates/qtn-core/src/tests/qvsp.rs) include the exact bytes and a legacy transaction.
 
+For a second vector use the same sender, credential and nonce on chain `q2`. Compare `AccountPrivate` for that sender with `chain:q2|app:self:AAAAAAAAAAEAAAAAAAAAAA:docs:2:1`. Use sub-identity `team/doc` and the codec-only transport fixture with 32 bytes of `cd` followed by 84,480 zero bytes. The named master ID is 32 bytes of `55`. The sole application dependency is 32 bytes of `44`. The private scope has no dependencies. The transaction IDs below exercise both signing formats.
+
+| Scope | Input | Transaction ID |
+|---|---|---|
+| `AccountPrivate` | K0 | `7a8e0db70d9e6be9d10a9ea554f748e254fe75f9d6b3e1a73abfd06b6a7c84a4` |
+| `AccountPrivate` | `ByKey` | `1629819ff9ee4dfc7618aa1ba5096279e10f60b53bfb7264bc416166f3c8a350` |
+| `AppStateGuarded` | K0 | `78d437bb1f26aa58e9466e658a4a20eb30821ed505d34a601f3c0d0292d6547b` |
+| `AppStateGuarded` | `ByKey` | `332edd77845e8c5c33ea6e4a89e0863a888e11402a0dd13e8d54e46ae9e6894d` |
+
+For these vectors the canonical transaction entry, excluding detached witnesses, grows from 84,628 to 84,687 bytes on K0 and from 84,678 to 84,737 bytes on a named key. The application reference and one dependency add 59 bytes in this example. The inline transport key dominates the payload. Capacity planning should account for both transaction bytes and the remaining attempts per master.
+
 ## Local measurements
+
+The [genesis-key fixture](../crates/qtn-core/src/tests/qvsp.rs) and [registered-key fixture](../crates/qtn-core/tests/bft_clock_and_beacon.rs) use private transport and hold at most one pending order per scenario. Requests include pre-admission rejections. The two named-key rows branch from the same authorized snapshot. They test different outcomes and cannot be summed to estimate throughput.
+
+| Master and scenario | Requests | Queued | Delivered | Refunds | Gas returned |
+|---|---:|---:|---:|---:|---:|
+| K0 direct, expiry after revocation | 8 | 1 | 0 | 1 | 45 |
+| K0 sponsored, expiry before authorization | 2 | 1 | 0 | 1 | 45 |
+| Named identity, delivery after deletion | 1 | 1 | 1 | 0 | 0 |
+| Named identity, interrupted after one authorization | 1 | 1 | 0 | 1 | 40 |
 
 One [isolated gateway exercise](../sdks/rust/tests/dmsg.rs) on an Apple M1 Pro with 16 GiB of RAM used the test profile and two Rayon threads. The process included the client, gateway and simulated replicas. Manual block production advanced 11 blocks over 4,410 ms of anchored time after account funding, with no fixed block interval. Peak process RSS was 76.8 MiB (macOS `/usr/bin/time -l`). This single functional sample does not establish production throughput.
 
@@ -147,7 +196,8 @@ Run each command separately. The storage fixture uses an in-process deterministi
 
 ```bash
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo check --locked --workspace --all-targets
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-core --lib qvsp
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-core --lib --test bft_clock_and_beacon -E 'test(qvsp) | test(multi_master_directory_lifecycle)'
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-cli qvsp
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-node --lib -E 'test(qvsp) | test(validator_rpc_serves_verifiable_state_and_mmb_proofs)'
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-qvsp-client --test dmsg --success-output=immediate
 ```

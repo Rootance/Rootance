@@ -853,6 +853,9 @@ COMMANDS:
       decrypt          --mpk <mpk.cbor|json> --sk-id <sk_id.cbor> --ct <ct.json|cbor>
                        [--envelope --chain-id <id>] (requires a matching MPK and identity key)
       derive           --key <key.json> --ct <ct.json>
+      verify-key       --app-use encrypt|extract --key-id <hex> --chain-id <chain> --min-height <h> --trusted-pk <file> --out <mpk.cbor> --record-out <record.cbor>
+      encrypt          --scope-app self:<account>:<slug>:<instance>:<policy> --chain-id <chain> --envelope --mpk <mpk.cbor> --master-record <record.cbor> --suffix <id> --message <text> --out <envelope.cbor>
+      request-key      --app-envelope <envelope.cbor> [--app-read-deps <hex32,...>] --chain-id <chain> --mpk <mpk.cbor> --tpk <public.cbor> --key <passkey.json>
       request-key --key <passkey.json> --mpk <pinned.cbor> [--master-key-id <hex>] [--scope-account <id> | --scope-timelock-utc <secs>] [--suffix <id>] (--tpk <public.cbor> | --public-tpk)
       timelock-encrypt --mpk <mpk.cbor|json> --unlock-utc <unix_secs> [--public-pulse] [--master-record <record.cbor> | --legacy-k0] [--envelope | --master-key-id <hex>] [--chain-id <id>] [--identity <id>] (--in <plain> | --message <text>) --out <ct.cbor|json>
                        [--envelope] [--master-key-id <64hex>] (either selects canonical CBOR)
@@ -1066,6 +1069,9 @@ impl TimelockCiphertext {
 }
 
 fn resolve_cli_vetkd_scope(args: &[String]) -> Result<Option<VetKdIdentityScope>, String> {
+    if let Some(app) = get_opt_checked(args, "--scope-app")? {
+        return VetKdIdentityScope::parse_app_scope("cli", &format!("chain:cli|app:{app}"));
+    }
     if let Some(acct_s) = get_opt(args, "--scope-account") {
         let owner = parse_account_id(&acct_s)?;
         Ok(Some(VetKdIdentityScope::AccountPrivate { owner }))
@@ -1514,10 +1520,21 @@ fn verify_cli_vetkd_key(args: &[String], base_url: &str) -> Result<Value, String
     let body: serde_json::Value =
         serde_json::from_slice(&response.body).map_err(|e| e.to_string())?;
     let trust = trust_bundle.verifier();
-    let (height, mpk, status_str) = if body.get("masterKeyId").is_some() {
-        let (h, rec, validated) = qtn_core::light_client::verify_vetkd_master_json_with_trust(
-            &body, &chain, minimum, &trust, &key,
-        )?;
+    use qtn_core::light_client::{verify_app_master_json_with_trust, AppMasterUse};
+    let app_use = match get_opt_checked(args, "--app-use")?.as_deref() {
+        None => None,
+        Some("encrypt") => Some(AppMasterUse::Encrypt),
+        Some("extract") => Some(AppMasterUse::Extract),
+        _ => return Err("--app-use expects encrypt or extract".into()),
+    };
+    let (height, mpk, status_str) = if body.get("masterKeyId").is_some() || app_use.is_some() {
+        let (h, rec, validated) = if let Some(usage) = app_use {
+            verify_app_master_json_with_trust(&body, &chain, minimum, &trust, &key, usage)?
+        } else {
+            qtn_core::light_client::verify_vetkd_master_json_with_trust(
+                &body, &chain, minimum, &trust, &key,
+            )?
+        };
         let st = format!("{:?}", rec.status);
         if let Some(file) = get_opt_checked(args, "--record-out")? {
             if file == out {
@@ -2692,6 +2709,7 @@ fn run() -> Result<(), String> {
                     .map(String::as_str)
                     .ok_or("vetkd requires keygen-tpk|verify-key|encrypt|request-key|extract-key|recover-key|decrypt|derive")?,
             };
+            vetkd_inputs::validate_app_options(&args, sub)?;
             match sub {
                 "verify-key" => {
                     println!("{}", verify_cli_vetkd_key(&args, &base_url)?);
@@ -2811,15 +2829,37 @@ fn run() -> Result<(), String> {
                     )?;
                     let (mpk, _) = timelock_mpk(&args, &base_url, true)?;
                     let owner = kf.account_id()?;
-                    let scope = resolve_cli_vetkd_scope(&args)?
-                        .unwrap_or(VetKdIdentityScope::AccountPrivate { owner });
                     let (chain, nonce) = fetch_next_nonce(&base_url, &owner.to_string())?;
                     if get_opt_checked(&args, "--chain-id")?
                         .is_some_and(|expected| expected != chain)
                     {
                         return Err("chain id mismatch".into());
                     }
-                    let suffix = get_opt_checked(&args, "--suffix")?.unwrap_or_default();
+                    let (scope, suffix) =
+                        if let Some(path) = get_opt_checked(&args, "--app-envelope")? {
+                            let raw = fs::read(path).map_err(|e| e.to_string())?;
+                            let e = VetKdEnvelope::from_canonical_bytes(&raw)?;
+                            if e.chain_id != chain
+                                || *e.master_key_id != mpk.master_key_id()?
+                                || e.scope.app_reference()?.is_none()
+                            {
+                                return Err(
+                                    "wrong application envelope, chain or original master".into()
+                                );
+                            }
+                            (e.scope, e.identity)
+                        } else {
+                            (
+                                resolve_cli_vetkd_scope(&args)?
+                                    .unwrap_or(VetKdIdentityScope::AccountPrivate { owner }),
+                                get_opt_checked(&args, "--suffix")?.unwrap_or_default(),
+                            )
+                        };
+                    let app_read_deps = vetkd_inputs::app_read_deps(&args)?
+                        .into_iter()
+                        .map(Into::into)
+                        .collect::<Vec<_>>();
+                    scope.validate_app_deps(&app_read_deps)?;
                     let (_, identity) = scope.extraction_input(&chain, &suffix)?;
                     let transport = if has_flag(&args, "--public-tpk") {
                         if get_opt_checked(&args, "--tpk")?.is_some() {
@@ -2840,6 +2880,7 @@ fn run() -> Result<(), String> {
                         nonce,
                         &kf,
                         SystemPrimitivePayload::DeriveVetKdByKey {
+                            app_read_deps,
                             master_key_id: mpk.master_key_id()?.into(),
                             sub_identity: identity.to_owned(),
                             scope,

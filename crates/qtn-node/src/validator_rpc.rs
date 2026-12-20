@@ -3638,6 +3638,7 @@ mod tests {
 
                 let derive_payload =
                     qtn_core::chain_kernel::SystemPrimitivePayload::DeriveVetKdByKey {
+                        app_read_deps: vec![],
                         master_key_id: ByteArray::new(k1_id),
                         scope: qtn_core::pq_vetkd::VetKdIdentityScope::TimeLockUnixSec {
                             unlock_unix_secs: 1_750_000_600,

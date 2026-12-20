@@ -63,9 +63,9 @@ Suppose you are building an encrypted cloud vault, an autonomous AI agent secret
 
 ---
 
-## 2. Five Built-In Policy Scopes (`VetKdIdentityScope`)
+## 2. Authorization scopes (`VetKdIdentityScope`)
 
-Every `PQ-vetKD` identity belongs to one of five strongly-typed on-chain authorization scopes (`crates/qtn-core/src/pq_vetkd.rs`):
+`VetKdIdentityScope` defines the following scopes. Application extraction requires a separate genesis opt-in.
 
 | Scope Variant | Canonical Identity Prefix | Who Can Encrypt? | Who Can Extract the Decryption Key? | Everyday Use Cases |
 | :--- | :--- | :--- | :--- | :--- |
@@ -73,6 +73,7 @@ Every `PQ-vetKD` identity belongs to one of five strongly-typed on-chain authori
 | **`VerifiedDomain`** | `"chain:<chain_id>\|dacme:<identity_uri>"` | Anyone offline with `MPK` knowing the target domain or agent URI | **Only the account proving live `dACME` DNS / `IdentityRegistry` ownership** of that domain or URI | Bootstrapping secrets to a server or AI agent (`agent://...`, `https://...`) before its first boot |
 | **`TimeLock`** | `"chain:<chain_id>\|timelock:<unlock_height>"` + `sub_identity` | Anyone offline with `MPK` | **Nobody** before `height < unlock_height`; **anyone permissionlessly** once `height >= unlock_height` | Height-locked sealed-bid auctions, scheduled disclosures, dead-man switches |
 | **`TimeLockUnixSec`** | `"chain:<chain_id>\|timelock-utc:<secs>"` (default sub-identity `"public"`) | Anyone offline with `MPK` for any future Unix UTC timestamp (`0 Gas`) | **Nobody** before BFT finalized clock reaches `unlock_unix_secs * 1000` (`HTTP 425 Too Early`); **anyone permissionlessly** thereafter (first `--public-tpk` extraction writes once into `NS_BEACON` as a `29,568 B` 22-bit packed lattice payload; `GET /chain/timelock/utc/{secs}` serves JSON with `Cache-Control: public, max-age=60` + `Vary: Accept`, and raw CBOR `?format=cbor` with `Cache-Control: public, max-age=31536000, immutable`) | Post-quantum `tlock`, embargoed CVE/press releases, sealed governance ballots, UTC-scheduled decryption |
+| **`AppStateGuarded`** | `chain:<chain_id>\|app:self:<AccountId>:<slug>:<instance>:<policy>` | Senders with the verified active identity MPK | Callers authorized by the [QVSP read guard](qvsp.md#guarded-key-extraction) using Simplex and private transport | Team documents |
 | **`BeaconRound`** | `"chain:<chain_id>\|beacon-round:<round>"` (default sub-identity `"seed"`) | Certified L1 validators (`beacon_l1_validators`, `>= 10 QTN` bond) submitting encrypted 32 B entropy seeds to `NS_BEACON_BUF` | **Consensus-only (`0 Gas` automatic syscall)** using deterministic public transport keypair `tpk_pub` (`derive_public_transport_keypair`); direct user transactions are rejected (`VETKD_RESERVED_BEACON_SCOPE`) | Subset-invariant post-quantum randomness beacon (`StrongBeacon`) |
 
 ---

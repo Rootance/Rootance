@@ -195,6 +195,7 @@ impl Purpose {
             }
             (Self::Height { .. }, TimeLock { unlock_height }) => *unlock_height,
             (Self::Identity, AccountPrivate { .. } | VerifiedDomain { .. }) => return Ok(()),
+            (Self::Identity, AppStateGuarded { .. }) => return scope.app_reference().map(|_| ()),
             _ => return Err("KEY_SCOPE_MISMATCH".into()),
         };
         if !self.range()?.is_some_and(|r| r.contains(&coordinate)) {

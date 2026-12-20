@@ -3817,6 +3817,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                     &e.context.key_id,
                 ));
             }
+            if let Some(app) = call.app_derivation(&e.context.chain_id)? {
+                self.extend_app_proof_keys(&app, &mut keys).await?;
+            }
             if let Some(spec) = &e.spec {
                 let k = qtn_core::mtc_plants::cert_smt_key(
                     &spec.issuer_ski,
@@ -3837,6 +3840,57 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             proofs.insert(k, p);
         }
         Ok((anchor.height, proofs))
+    }
+
+    async fn extend_app_proof_keys(
+        &self,
+        app: &qtn_core::qvsp::AppDerivation<'_>,
+        keys: &mut Vec<[u8; 32]>,
+    ) -> Result<(), String> {
+        use qtn_core::qvsp::{app_collection_state_key, AppValue, GuardNode};
+        let collection = app.target.key()?;
+        keys.push(collection);
+        keys.extend(app.deps.iter().map(|k| **k));
+        // Always return a proven exclusion for a missing collection. A
+        // receipt witness can outlive the original grant.
+        if let Some(raw) = self.get_raw_state(&collection).await? {
+            let DecodedStateEntry::App(AppValue::Collection(row)) =
+                decode_state_db_entry(&collection, &raw)?
+            else {
+                return Err("wrong app descriptor".into());
+            };
+            if let Some(policy) = row.spec.vetkd_read_guard {
+                for node in policy.nodes {
+                    match node {
+                        GuardNode::DepRecordActive {
+                            dep_idx,
+                            expected_ns_owner,
+                            expected_collection_slug,
+                            ..
+                        } if usize::from(dep_idx) < app.deps.len() => {
+                            keys.push(app_collection_state_key(
+                                expected_ns_owner.as_ref().unwrap_or(&app.target.ns_owner),
+                                &expected_collection_slug,
+                            )?);
+                        }
+                        GuardNode::OwnsVerifiedIdentity { identity_uri, .. } => {
+                            let k = ident_state_key(&identity_uri);
+                            keys.push(k);
+                            if let Some(raw) = self.get_raw_state(&k).await? {
+                                let DecodedStateEntry::Identity { registration, .. } =
+                                    decode_state_db_entry(&k, &raw)?
+                                else {
+                                    return Err("wrong identity proof".into());
+                                };
+                                keys.push(cert_state_key(&registration.record_key));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub async fn get_committee_epoch(
@@ -4406,7 +4460,8 @@ mod tests {
     fn qvsp_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
         use qtn_core::qvsp::{
             BondAccountingMode, CollectionRef, MutationMode, NamespaceOwner, QvspAction,
-            QvspRequest, RecordInput, FORMAL_SLOT, STAGED_SLOT,
+            CollectionPolicy, GuardNode, QvspRequest, RecordInput, SubjectRef, VerifyGuard,
+            FORMAL_SLOT, STAGED_SLOT,
         };
         use qtn_core::state_delta::{vetkd_budget_state_key, TAG_APP_COLLECTION, TAG_APP_RECORD};
         use qtn_core::threshold::VetKdPolicy;
@@ -4415,6 +4470,8 @@ mod tests {
             let mut chain = make_small_chain(46);
             let mut snap = chain.export_ledger_snapshot();
             snap.schedule_qvsp(1).unwrap();
+            snap.schedule_qvsp_q1(1).unwrap();
+            snap.schedule_qvsp_q2(1, true).unwrap();
             snap.threshold_accounting.vetkd_policy = Some(VetKdPolicy::at_height(1).unwrap());
             let budget = vetkd_budget_state_key(&snap.threshold_accounting.master.master_key_id);
             chain.restore_ledger_snapshot(snap).unwrap();
@@ -4480,13 +4537,52 @@ mod tests {
                 vault_bond_gas: 0,
             };
             let value = RecordInput {
-                record_key: b"key".to_vec().into(),
+                record_key: b"team:key".to_vec().into(),
                 expected_seq_no: 0,
                 schema_id: [1; 32].into(),
                 expires_at_unix_ms: 0,
                 attrs: vec![],
                 body: vec![2; 250].into(),
             };
+            let dep = reference("a", 1)
+                .record_key(FORMAL_SLOT, b"team:key")
+                .unwrap();
+            // A proof that predates this block cannot satisfy a current guard.
+            let (_, old_proof) = store.prove_state_key(&dep).await.unwrap();
+            let uri = "urn:qvsp:reader";
+            let read = VerifyGuard {
+                nodes: vec![
+                    GuardNode::DepRecordActive {
+                        dep_idx: 0,
+                        expected_ns_owner: None,
+                        expected_collection_slug: "a".into(),
+                        expected_instance_id: 1,
+                        expected_policy_seq: 1,
+                        pinned_record_key: Some(b"team:key".to_vec().into()),
+                        expected_schema_id: Some([1; 32].into()),
+                    },
+                    GuardNode::VetKdSubIdPrefixKey {
+                        dep_idx: 0,
+                        delimiter: b'/',
+                        key_delimiter: b':',
+                    },
+                    GuardNode::AllOf {
+                        children: vec![0, 1],
+                    },
+                    GuardNode::OwnsVerifiedIdentity {
+                        subject: SubjectRef::TxSender,
+                        identity_uri: uri.into(),
+                    },
+                    GuardNode::AnyOf {
+                        children: vec![2, 3],
+                    },
+                ],
+            };
+            let mut docs = reference("docs", 3);
+            docs.expected_policy_seq = 2;
+            let (tpk, _) = qtn_core::pq_vetkd::generate_transport_keypair(
+                &mut ChaCha20Rng::seed_from_u64(547),
+            );
             let txs = vec![
                 mint,
                 request(2, "a", 0, create(MutationMode::MonotonicSeq)),
@@ -4505,6 +4601,22 @@ mod tests {
                     create(MutationMode::TimelockStaged { delay_ms: 10_000 }),
                 ),
                 request(5, "b", 2, QvspAction::StageAppRecord { value }),
+                request(6, "docs", 0, create(MutationMode::MonotonicSeq)),
+                request(7, "docs", 3, QvspAction::UpdateAppPolicy {
+                    policy: CollectionPolicy {
+                        write: VerifyGuard::owner(owner),
+                        revoke_or_delete: None,
+                        veto: None,
+                        vetkd_read_guard: Some(read),
+                    },
+                }),
+                sign(8, SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                    app_read_deps: vec![dep.into()],
+                    scope: docs.into(),
+                    sub_identity: "team/doc".into(),
+                    tpk,
+                    dacme_attestations: vec![],
+                }),
             ];
             let prepared = chain
                 .prepare_simplex_block(
@@ -4551,11 +4663,15 @@ mod tests {
                 (budget, 0x12),
                 (reference("a", 1).key().unwrap(), TAG_APP_COLLECTION),
                 (
-                    reference("a", 1).record_key(FORMAL_SLOT, b"key").unwrap(),
+                    reference("a", 1)
+                        .record_key(FORMAL_SLOT, b"team:key")
+                        .unwrap(),
                     TAG_APP_RECORD,
                 ),
                 (
-                    reference("b", 2).record_key(STAGED_SLOT, b"key").unwrap(),
+                    reference("b", 2)
+                        .record_key(STAGED_SLOT, b"team:key")
+                        .unwrap(),
                     TAG_APP_RECORD,
                 ),
             ] {
@@ -4575,6 +4691,40 @@ mod tests {
             assert_eq!(restored.qvsp_economics(), chain.qvsp_economics());
             assert!(restored.accounts[&owner].locked_storage_gas > 0);
             assert_eq!(restored.accounts[&owner], chain.accounts[&owner]);
+            let call = &restored.pending_syscalls[0];
+            let global = reopened.get_global_economics().await.unwrap().unwrap();
+            let app = call.app_derivation(&restored.chain_id).unwrap().unwrap();
+            let mut app_keys = Vec::new();
+            reopened
+                .extend_app_proof_keys(&app, &mut app_keys)
+                .await
+                .unwrap();
+            let mut proofs = BTreeMap::new();
+            for key in app_keys {
+                proofs.insert(key, reopened.prove_state_key(&key).await.unwrap().1);
+            }
+            let head = crate::authorization::VerifiedHead::for_app_proof_test(
+                restored.export_genesis_static_anchor(),
+                block.height,
+                block.state_root,
+            );
+            let check = |p: &BTreeMap<_, _>| head.check_app_release(call, &global, None, p);
+            check(&proofs).unwrap();
+            let uri_key = qtn_core::state_delta::ident_state_key(uri);
+            let excluded = proofs.remove(&uri_key).unwrap();
+            assert!(
+                check(&proofs).is_err(),
+                "an absent proof is not an exclusion"
+            );
+            proofs.insert(uri_key, excluded);
+            let current = proofs.insert(dep, old_proof).unwrap();
+            assert!(check(&proofs).is_err(), "cannot mix state roots");
+            proofs.insert(dep, current);
+            proofs.remove(&reference("a", 1).key().unwrap());
+            assert!(
+                check(&proofs).is_err(),
+                "missing dependency collection proof"
+            );
         });
     }
 

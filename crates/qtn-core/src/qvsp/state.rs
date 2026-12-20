@@ -1,4 +1,4 @@
-//! Canonical APPC and APPR rows. Q0 and Q1 share the same key space.
+//! Canonical APPC and APPR rows. All profiles share the same key space.
 //! Fields reserved for later profiles must be absent (checked by re-encoding).
 use super::*;
 
@@ -69,6 +69,9 @@ pub struct AppCollectionSpec {
     #[cbor(key = 11)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub veto_guard: Option<VerifyGuard>,
+    #[cbor(key = 12)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vetkd_read_guard: Option<VerifyGuard>,
     #[cbor(key = 13)]
     #[serde(default, skip_serializing_if = "zero")]
     pub spec_locked_bond_gas: u64,
@@ -367,6 +370,9 @@ impl AppValue {
                 if let Some(g) = &s.veto_guard {
                     g.validate(GuardRole::Veto)?;
                 }
+                if let Some(g) = &s.vetkd_read_guard {
+                    g.validate(GuardRole::VetKdRead)?;
+                }
                 s.total_bond()?;
             }
             Self::Record(v) => {
@@ -451,6 +457,7 @@ impl AppCollectionSpec {
             && self.write_guard == VerifyGuard::owner(self.vault_sponsor)
             && self.revoke_or_delete_guard.is_none()
             && self.veto_guard.is_none()
+            && self.vetkd_read_guard.is_none()
             && self.max_record_bytes as usize == MAX_APP_RECORD_WIRE_BYTES
     }
 
@@ -542,6 +549,9 @@ pub(crate) fn restore_rows(
             let s = &v.spec;
             if !e.q1_active(height) && !s.is_legacy() {
                 return Err("Q1 collection before activation".into());
+            }
+            if !e.q2_active(height) && s.vetkd_read_guard.is_some() {
+                return Err("Q2 read guard before activation".into());
             }
             if s.instance_id >= e.next_collection_instance_id || !instances.insert(s.instance_id) {
                 return Err("QVSP duplicate or unallocated instance".into());

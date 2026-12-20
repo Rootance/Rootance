@@ -77,7 +77,7 @@ flowchart TB
 | `SIGNER` | `AccountId`（`16 B`） | `L2SignerRegistration` | 证明 L2 门限签名者认证公钥与 `ML-KEM-768` 公钥 |
 | `COMM` | `[slot_tag]`（`1 B`：`Root` / `Ica` / `VetKd`） | `CommitteeEpochState` | 证明三大门限委员会当前 Epoch 成员与 Poseidon2 份额承诺 |
 | `VK` | `0x01 ‖ K`、`0x02 ‖ K`、`0x00` | `0x12` 预算、`0x13` 主密钥记录、`0x14` 目录 | 同一命名空间使用三个值标签，K 是 32 字节密钥 ID。 |
-| `APPC` | 所有者 ‖ 带长度的集合名 | `0x15` 集合 | [QVSP](qvsp.zh-CN.md) 的实例、策略序号、行数与金库。 |
+| `APPC` | 所有者 ‖ 带长度的集合名 | `0x15` 集合 | [QVSP](qvsp.zh-CN.md) 的实例、策略序号、行数、金库和可选派生守卫（键 12）。 |
 | `APPR` | APPC 前像 ‖ 槽号 ‖ 带长度的记录键 | `0x16` 记录 | 正式槽 `0x00` 与暂存槽 `0x01` 分别证明，恢复时核对键前像和所属实例。 |
 | `SLASH` | `tag (1B) \|\| bundle_id (8B) \|\| slot_idx (4B) \|\| culprit (16B)` | `[1u8]` | 防同一欺诈证据重复裁决罚没 |
 | `REWARD` | `AccountId`（`16 B`） | `PendingAccountRewards { validator_uqtn, signer_uqtn }`（均归零时 `delete`） | 证明账户待领取验证者/L2 签名者质押奖励 |

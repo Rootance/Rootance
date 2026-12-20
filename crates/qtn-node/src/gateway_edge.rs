@@ -2938,6 +2938,7 @@ mod tests {
         assert_eq!(post_keyed(&tx_cbor),400);
         let keyed = sign_passkey_tx(alice_acct, "alice-pq", 2,
             SystemPrimitivePayload::DeriveVetKdByKey {
+                app_read_deps: vec![],
                 master_key_id: [7;32].into(),
                 scope: qtn_core::pq_vetkd::VetKdIdentityScope::TimeLockUnixSec {unlock_unix_secs:600},
                 sub_identity:"public".into(),transport:qtn_core::pq_vetkd::TransportKeyRef::PublicDeterministic,

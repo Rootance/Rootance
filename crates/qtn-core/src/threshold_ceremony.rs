@@ -335,6 +335,7 @@ impl TestGrant {
         let payer = AccountId::GATEWAY_PROPOSER;
         let mut call = if let Some(ct) = &self.ciphertext {
             Call::VetKdDerive {
+                app_guard_deps: vec![],
                 call_id,
                 enqueued_height: h,
                 caller_account: payer,

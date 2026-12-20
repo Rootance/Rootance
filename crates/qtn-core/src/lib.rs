@@ -4996,6 +4996,7 @@ mod tests {
         chain
             .pending_syscalls
             .push(QueuedThresholdSyscall::VetKdDerive {
+                app_guard_deps: vec![],
                 call_id: 77,
                 execution: None,
                 enqueued_height: chain.height,
@@ -5191,6 +5192,7 @@ mod tests {
         assert!(ThresholdSyscallReceipt::from_repr(bad_receipt).is_err());
 
         let bad_syscall = QueuedThresholdSyscallRepr {
+            app_guard_deps: vec![],
             execution: None,
             kind: 42,
             call_id: 1,
@@ -9890,6 +9892,7 @@ mod tests {
             "a",
             1,
             SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                app_read_deps: vec![],
                 scope: VetKdIdentityScope::AccountPrivate { owner: alice },
                 sub_identity: "inbox".into(),
                 tpk,
@@ -9976,6 +9979,7 @@ mod tests {
                 cred,
                 1,
                 SystemPrimitivePayload::DeriveVetKdByKey {
+                    app_read_deps: vec![],
                     master_key_id,
                     scope: VetKdIdentityScope::TimeLockUnixSec {
                         unlock_unix_secs: t,
@@ -10323,6 +10327,7 @@ mod tests {
             "bob-w4",
             1,
             SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                app_read_deps: vec![],
                 scope: scope_priv.clone(),
                 sub_identity: "inbox/2026-Q4".into(),
                 tpk: tpk_a.clone(),
@@ -10342,6 +10347,7 @@ mod tests {
             "alice-w4",
             1,
             SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                app_read_deps: vec![],
                 scope: scope_priv.clone(),
                 sub_identity: "inbox/2026-Q4".into(),
                 tpk: tpk_a.clone(),
@@ -10389,6 +10395,7 @@ mod tests {
             "alice-w4",
             2,
             SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                app_read_deps: vec![],
                 scope: scope_dom.clone(),
                 sub_identity: "v1".into(),
                 tpk: tpk_a.clone(),
@@ -10425,6 +10432,7 @@ mod tests {
             "alice-w4",
             2,
             SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                app_read_deps: vec![],
                 scope: scope_dom.clone(),
                 sub_identity: "v1".into(),
                 tpk: tpk_a.clone(),
@@ -10468,6 +10476,7 @@ mod tests {
             "bob-w4",
             1,
             SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                app_read_deps: vec![],
                 scope: scope_tl.clone(),
                 sub_identity: "auction-lot-7".into(),
                 tpk: tpk_a.clone(),
@@ -11719,6 +11728,7 @@ mod tests {
             "alice-k0",
             4,
             SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                app_read_deps: vec![],
                 scope: crate::pq_vetkd::VetKdIdentityScope::AccountPrivate { owner: alice },
                 sub_identity: "segwit".into(),
                 tpk,

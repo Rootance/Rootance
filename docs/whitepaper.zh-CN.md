@@ -349,7 +349,7 @@ QTN 在链上彻底解耦法币/稳定币逻辑且**不设任何特权链上 Spo
 1. **下层保底汇率 `r_reserve`（`reserve_rate_uqtn`）**：有效质押 `> 0` 的活跃验证者通过 `COSE_Sign1` 签署 `SetReserveGasRateVote` 交易提交报价（无需 SSH 登录或重启守护进程，创世 `0.01 QTN/Gas = 10,000 uQTN`，全局边界 `[100, 10,000,000] uQTN`）。每 24 小时纪元取**质押加权 50% 中位数**（可抵御 `< 1/3` 拜占庭极端报价操纵），单纪元限幅 **`±12.5%`**。
 2. **上层存量—流量双压控制器（Stock-Flow Dual-Pressure）**：每 `1,800` 个墙钟槽位（1 小时，目标产能 $C _ {\mathrm{target}} = 10,000\text{ Gas/h}$ ，单窗铸造硬顶 $2 \times C _ {\mathrm{target}} = 20,000\text{ Gas}$ ），有效需求 $D _ {\mathrm{eff}}$ 同时计入当窗最大流量与超出 24 小时缓冲池（ $24 C _ {\mathrm{target}} = 240,000\text{ Gas}$ ）的未消费悬顶存量压力：
 
-[QVSP](qvsp.zh-CN.md) 默认关闭。`LiquidGas` 等于全网 Gas 总量减去存储锁定量。锁定和解锁不计入铸造或消耗。
+[QVSP](qvsp.zh-CN.md) 默认关闭。`LiquidGas` 等于全网 Gas 总量减去存储锁定量。锁定和解锁不计入铸造或消耗。 应用也可指定条件派生策略。撤销授权能阻止未来释放，已交付的密钥仍可离线使用。
 
 $$
 P_{\mathrm{stock}} = \begin{cases} 0 & \text{若 } \mathsf{LiquidGas} \le 24 C_{\mathrm{target}} \\ \max\left(1, \left\lfloor \dfrac{\mathsf{LiquidGas} - 24 C_{\mathrm{target}}}{8} \right\rfloor\right) & \text{若 } \mathsf{LiquidGas} > 24 C_{\mathrm{target}} \end{cases}, \qquad D_{\mathrm{eff}} = \max(G_{\mathrm{mint}}, G_{\mathrm{used}}) + P_{\mathrm{stock}}

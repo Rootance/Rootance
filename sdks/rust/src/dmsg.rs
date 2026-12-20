@@ -35,6 +35,7 @@ fn draft(
         initial_vault_gas: gas,
         max_record_bytes: MAX_APP_RECORD_WIRE_BYTES as u16,
         policy: CollectionPolicy {
+            vetkd_read_guard: None,
             write: VerifyGuard { nodes: write },
             revoke_or_delete: revoke,
             veto: None,

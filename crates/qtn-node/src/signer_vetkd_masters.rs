@@ -5503,6 +5503,15 @@ mod tests {
 
     #[test]
     fn retired_legacy_k0_signer_serves_archived_dispute_proof_after_cold_restart() {
+        exercise_retained_k0(false);
+    }
+
+    #[test]
+    fn qvsp_app_witness_requires_reloaded_binding_and_preserves_response_window() {
+        exercise_retained_k0(true);
+    }
+
+    fn exercise_retained_k0(app: bool) {
         use qtn_core::{
             pq_vetkd::{
                 compute_vetkd_delta_z_digest, generate_transport_keypair, protocol::Session,
@@ -5562,7 +5571,20 @@ mod tests {
                 use_index: 1,
             };
             let frame = crate::signer_worker::derivation_frame(&d).unwrap();
-            let scope = "chain:k0-chain|acct";
+            let app_scope = qtn_core::pq_vetkd::VetKdIdentityScope::AppStateGuarded {
+                ns_owner: qtn_core::qvsp::NamespaceOwner::Account {
+                    owner_account: qtn_core::account_id::AccountId::from_u128(1 << 64),
+                },
+                collection_slug: "docs".into(),
+                expected_instance_id: 1,
+                expected_policy_seq: 1,
+            }
+            .canonical_scope_for_chain("k0-chain");
+            let scope = if app {
+                app_scope.as_str()
+            } else {
+                "chain:k0-chain|acct"
+            };
             let (tpk, _) = generate_transport_keypair(&mut rng);
             let versions = BTreeMap::from([((1, 2), 1), ((1, 3), 1), ((2, 3), 1)]);
             let session = Session {
@@ -5615,7 +5637,12 @@ mod tests {
                 delta_z_digest: compute_vetkd_delta_z_digest(&delta).into(),
                 transcript_digest: [0x45; 32].into(),
                 output_digest: contributions[0].claim().unwrap().output_digest,
-                retain_through: 120,
+                retain_through: if app {
+                    120 + qtn_core::threshold_history::VETKD_DISPUTE_CHALLENGE_WINDOW_BLOCKS
+                        + qtn_core::threshold_history::VETKD_DISPUTE_RESPONSE_WINDOW_BLOCKS
+                } else {
+                    120
+                },
                 path: Some(contributions[0].delivery_path().unwrap()),
                 public_tpk_verified: false,
             };
@@ -5632,7 +5659,52 @@ mod tests {
             )
             .await
             .unwrap();
+            if app {
+                assert!(v.frame_binding(&frame).unwrap().is_none());
+            }
             v.record_frame_binding(&frame, &binding).await.unwrap();
+            if app {
+                use crate::signer_worker::check_app_witness;
+                drop(v);
+                let mut reopened = IsolatedSignerVault::open_with_rounds(
+                    ctx.child("app_witness"),
+                    "retired_k0",
+                    b"pass",
+                    50,
+                )
+                .await
+                .unwrap();
+                let saved = reopened.frame_binding(&frame).unwrap().unwrap();
+                check_app_witness(&d, 1, &saved, &contributions[0]).unwrap();
+                assert!(check_app_witness(&d, 1, &saved, &contributions[1]).is_err());
+                let mut wrong = saved.clone();
+                wrong.output_digest = [0; 32].into();
+                assert!(check_app_witness(&d, 1, &wrong, &contributions[0]).is_err());
+                let mut another = d.clone();
+                another.session_id += 1;
+                assert!(check_app_witness(&another, 1, &saved, &contributions[0]).is_err());
+                let limit = binding.retain_through;
+                reopened
+                    .checkpoint(limit, [12; 32], 1, [0x77; 32])
+                    .await
+                    .unwrap();
+                assert!(reopened
+                    .read_dispute_blob(DISPUTE_INPUT, &frame)
+                    .await
+                    .is_ok());
+                assert_eq!(reopened.frame_binding(&frame).unwrap(), Some(binding));
+                reopened
+                    .checkpoint(limit + 1, [13; 32], 1, [0x77; 32])
+                    .await
+                    .unwrap();
+                assert!(reopened.frame_binding(&frame).unwrap().is_none());
+                assert!(reopened
+                    .read_dispute_blob(DISPUTE_INPUT, &frame)
+                    .await
+                    .is_err());
+                assert!(reopened.record_authorized(frame).await.is_err());
+                return;
+            }
             // Record pre-exit `K_0` accounting watermark (`used = 1`) so post-exit advancement to
             // height `121` exercises the `P2-1` retired-`K_0` monotonic counter & cleanup path.
             v.checkpoint(10, [10; 32], 1, [0x77; 32]).await.unwrap();

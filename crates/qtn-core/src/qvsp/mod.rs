@@ -13,6 +13,8 @@ use cbor2::Cbor;
 use serde_bytes::{ByteArray, ByteBuf};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod derivation;
+pub use derivation::*;
 mod blueprint;
 pub use blueprint::*;
 mod execution;
@@ -51,6 +53,9 @@ pub struct QvspEconomics {
     #[cbor(key = 4)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub q1_activation_height: Option<u64>,
+    #[cbor(key = 5)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub q2: Option<AppDerivationSchedule>,
 }
 
 impl QvspEconomics {
@@ -60,6 +65,7 @@ impl QvspEconomics {
             next_collection_instance_id: 1,
             locked_storage_gas_supply: 0,
             q1_activation_height: None,
+            q2: None,
         }
     }
 
@@ -67,8 +73,15 @@ impl QvspEconomics {
         self.q1_activation_height.is_some_and(|h| height >= h)
     }
 
+    pub fn q2_active(self, height: u64) -> bool {
+        self.q2.is_some_and(|a| height >= a.activation_height) && self.q1_active(height)
+    }
+
     pub fn validate(self, height: u64, total: u64) -> Result<(), String> {
-        if self.activation_height == 0
+        if self
+            .q2
+            .is_some_and(|a| !self.q1_active(a.activation_height))
+            || self.activation_height == 0
             || self.next_collection_instance_id == 0
             || self.locked_storage_gas_supply > total
             || self
@@ -96,6 +109,22 @@ impl crate::chain_kernel::ChainLedgerSnapshot {
             && self.header_log_tree_size == 0
             && self.app_rows.is_empty()
             && self.accounts.iter().all(|a| a.locked_storage_gas == 0)
+    }
+
+    /// Select the application extraction window and explicit genesis master compatibility.
+    pub fn schedule_qvsp_q2(&mut self, height: u64, allow_k0: bool) -> Result<(), String> {
+        if !self.is_unsealed_genesis() || height <= self.height {
+            return Err("Q2 requires unsealed genesis".into());
+        }
+        let q = self.qvsp.as_mut().ok_or("schedule Q1 before Q2")?;
+        if !q.q1_active(height) || q.q2.is_some() {
+            return Err("invalid QVSP Q2 schedule".into());
+        }
+        q.q2 = Some(AppDerivationSchedule {
+            activation_height: height,
+            allow_k0,
+        });
+        Ok(())
     }
 
     /// Enable the Q1 policy and lifecycle rules at or after Q0, once at genesis.

@@ -74,7 +74,7 @@ flowchart LR
 
 | 载荷 | 规范映射键 |
 |---|---|
-| `AppCollectionSpec` | 1 版本，2 所有者，3 集合名，4 修改模式，5 押金模式，6 金库可用额，7 出资人，8 字节上限，9 写入守卫，10 吊销或删除守卫，11 否决守卫，13 描述符押金，14 已占槽数，18 实例号，19 策略序号，20 金库已分配额 |
+| `AppCollectionSpec` | 1 版本，2 所有者，3 集合名，4 修改模式，5 押金模式，6 金库可用额，7 出资人，8 字节上限，9 写入守卫，10 吊销或删除守卫，11 否决守卫，12 可选派生读取守卫，13 描述符押金，14 已占槽数，18 实例号，19 策略序号，20 金库已分配额 |
 | `AppStateRecord` | 1 模式摘要，2 序号，3 状态（`Active` 或 `Revoked`），4 时间，5 高度，6 入块序号，7 到期时间，8 属性，9 正文，10 押金，11 出资人，12 可吊销标志（假值省略） |
 | `StagedRecordCandidate` | 1 候选 ID，2 基准序号，3 模式摘要，4 到期时间，5 属性，6 正文，7 最早可执行时间，8 提交人，9 押金，10 出资人，11 基准策略序号 |
 
@@ -107,17 +107,46 @@ flowchart LR
 
 `devices` 的键由 12 字节 Xid 和 32 字节设备 ID 拼接。登记新设备须有应用、账户所有者签名和设备的 ML-DSA-65 裸钥持有证明。完整公钥保存在规范正文，设备见证可以裁剪。仅当前号主有权吊销设备。客户端按正文重新生成记录，核对键、号主、角色、权限、Xid 前缀和签名公钥 SHA-256 摘要。链上吊销不能收回已经交付的秘密。
 
+## 条件密钥派生
+
+应用可以把加密文档保存在链下，用公开记录授予访问权。例如，成员记录的属性 0 是账户，属性 1 是团队名 `team`。读取守卫用 `AllOf` 组合三项检查。`DepRecordActive` 要求记录仍然有效，`CallerMatches` 将申请人与属性 0 比对，`VetKdSubIdPrefixAttr` 将子身份首段与属性 1 比对。以 `/` 分隔时，该成员可申请 `team/report`，`teams/report` 和 `team` 都不匹配。撤销成员资格可以阻止后续依赖这项授权的释放。**已取得身份密钥的人仍能解开该身份下的密文。** 如需改变后续数据的访问范围，应更换身份并重新加密。
+
+### 固定应用引用和主钥
+
+1. 在蓝图中设置 `vetkd_read_guard`，或修改由所有者出资的空集合策略。未设置读取守卫时拒绝派生。`AppStateGuarded` 固定完整引用，规范串为 `chain:<chain_id>|app:self:<AccountId>:<slug>:<instance>:<policy>`。实例号和策略序号均为无前导零的十进制正整数。重建集合或修改策略会改变作用域，操作前须安排数据迁移。
+2. 新加密须在同一终局状态根下核验 `Purpose::Identity` 注册主钥及指定它为活跃主钥的目录，并设置最低可接受高度。保存完整 `VetKdEnvelope`，包括格式、套件、链、主钥标识、作用域和子身份。轮换后仍按原主钥提取。`ExtractOnly` 只在截止高度之前接受提取，`Retired` 不接受新订单。应在截止前完成重封装并验证可恢复性。
+3. 签署 `DeriveVetKdByKey`，携带原主钥、个人传输密钥对的 `Inline` 公钥和按槽位顺序排列的至多四个不同的正式 APPR 状态键。传输私钥留在本地。使用 Simplex 签名交易入口。该作用域不支持单机网关同步 JWS 提取、已注册传输键引用和公开传输模式。目录缺失时不会自动选择创世主钥。
+
+[Rust 客户端](../sdks/rust/README.md) 提供 `seal_app` 和 `app_order`。[线格式](api-reference.md#qvsp) 列出签名输入。使用 CLI 时，先用 `vetkd verify-key --app-use encrypt` 核验主钥，同时保存 `--out` 和 `--record-out` 两份文件，再交给 `vetkd encrypt --envelope --scope-app self:<AccountId>:<slug>:<instance>:<policy>`。提取时用 `--app-use extract` 核验原主钥，向 `vetkd request-key` 提供 `--app-envelope`，按需附加 `--app-read-deps`。
+
+### 读取守卫如何求值
+
+[共用求值器](../crates/qtn-core/src/qvsp/derivation.rs) 读取原申请人、子身份、BFT 时间和经过验证的状态。每个读取守卫最多 32 个节点、两次身份查询。每个已声明槽位须固定集合、实例和策略。每条读取属性或键片段的成功分支都须确认对应正式记录活跃。读取守卫禁用账户签名、裸密钥签名、签名门限、写入目标、TTL 和写入模式约束。`CallerMatches` 比对申请人和指定主体。`OwnsVerifiedIdentity` 还会检查对应的身份登记和证书。
+
+`VetKdSubIdPrefixKey` 比较子身份首段与可打印 ASCII 记录键的首段。属性版本与完整的 `ShortAscii` 值比较。分隔符从 `._:/@+-` 中选取一个字节，分隔后的两部分均须非空。固定键的排除证明可以证实记录不存在，缺少证明则拒绝。
+
+### 付费订单如何完成
+
+| 阶段 | 所需证据 |
+|---|---|
+| 释放 | 入队和每次尝试都按块内顺序检查状态。签名节点在批准、采样和生成份额时检查最新已认证区块头。订单、主钥、集合描述符、记录、身份和证书须在同一状态根下通过验证。入队后发生的撤权、过期或版本变更仍可阻止释放。 |
+| 收据 | 签名节点返回份额前先持久化会话绑定和私有争议输入。`Witness` 核对当前订单以及本机持久化的决定、纪元、会话、槽位、输出和开启路径，重启后重新加载绑定。删表不能推翻已绑定的输出。结算仍需达到门限并取得终局收据。 |
+| 争议 | `ProveRetainedDelivery` 和 `ProveRetainedDeliveryAuto` 使用 `NS_THRESHOLD_HISTORY` 的交付与派生锚点、原始输入、成员表和保留证据，无需恢复已删除的应用表。待处理订单的 `ProveDisputedDerivation` 不能替代历史锚点。 |
+
+私有订单预付 50 Gas，成功时全额结算。到期未完成时，取入队底费（通常为 5 Gas）和每次已授权尝试 10 Gas 的累计费用中较大者，余款退给实际付款人。单个节点写入 WAL 不会触发全额结算。重试使用新会话。挑战退款另按裁决规则处理。节点须保留证据至最后合法响应期结束，覆盖 1,800 块挑战期及 300 块响应期。底层交付机制见[门限协议](threshold-protocol-21.zh-CN.md)和 [PQ-vetKD](pq-vetkd.zh-CN.md)。
+
 ## 启用与兼容
 
-两个配置默认关闭。在隔离链确认创世承诺前配置初始 `ChainLedgerSnapshot`。所有副本都须对激活高度达成一致。单机网关的初始高度可能已包含 Root 和 ICA 的证书登记高度。以下示例在初始高度之后的第一个区块开启完整功能。
+三个阶段均默认关闭。在隔离链确认创世承诺前配置初始 `ChainLedgerSnapshot`。所有副本都须对激活高度达成一致。单机网关的初始高度可能已包含 Root 和 ICA 的证书登记高度。以下示例在初始高度之后的第一个区块开启完整功能。
 
 ```rust
 let first = snapshot.height.checked_add(1).ok_or("height overflow")?;
 snapshot.schedule_qvsp(first)?;
 snapshot.schedule_qvsp_q1(first)?;
+snapshot.schedule_qvsp_q2(first, false)?;
 ```
 
-第一行安排 Q0 所有者模式，第二行在同一高度或更晚开启 Q1 的守卫、蓝图、过户和生命周期规则。省略第二行会保留所有者模式。创世后不能修改激活计划。Track A 签发、质押、分红和委员会选择均独立于应用表。本阶段未切换 dMsg 生产数据源，也未启用条件密钥派生、混合凭证或治理模块。
+Q0 开启所有者模式，Q1 增加策略、蓝图、过户和生命周期，Q2 开启条件派生。每个阶段都可在前一阶段的激活高度或更晚开启，也可省略尚不需要的后续阶段。第二个参数为 `false` 时，应用订单只接受注册主钥。显式设置 `true` 且创世主钥的 `VetKdPolicy` 已激活时才允许 K0 兼容订单。创世后不能修改激活计划。Track A 签发、质押、分红和委员会选择仍独立于应用表。
 
 旧账本快照缺少扩展时，存储锁定量为零，原有 Gas 全部流通，应用表为空。零账户锁定量、缺省计划、空行列表和缺省辅助签名均省略编码。既有交易判别字与零锁定账户摘要不变。开发网关对外层文件严格检查存储版本，验证新格式时应使用全新的独立数据目录。保留原目录配套的密钥、WAL 与快照。已有网络没有自动原地迁移路径。
 
@@ -125,7 +154,27 @@ snapshot.schedule_qvsp_q1(first)?;
 
 链 ID 为 `q0`，发送者为大端整数 `2^64` 对应的 16 字节，凭证 `k`，nonce 为 1。创建集合 `a`，使用 `MonotonicSeq` 和 `RecordCreatorPayer`，初始池、依赖和协签均为空，授权上限为 8 Gas。规范请求为 104 字节，交易 ID 为 `8e55a116789b68bd65885f08ddfe606545178f4bd3e56e057270b925827f38e7`。集合行占 159 字节，押金投影为 165 字节，执行费 5 Gas，押金 3 Gas。完整字节和旧交易对照见[测试向量](../crates/qtn-core/src/tests/qvsp.rs)。
 
+再用同一发送者、凭证和 nonce，在链 `q2` 上分别请求 `AccountPrivate` 和 `chain:q2|app:self:AAAAAAAAAAEAAAAAAAAAAA:docs:2:1`。子身份为 `team/doc`。仅用于编码测试的传输公钥以 32 个 `cd` 字节为种子，后接 84,480 个零字节。具名主钥 ID 为 32 个 `55` 字节。应用订单唯一的依赖键为 32 个 `44` 字节，旧作用域不带依赖。可用下列交易 ID 检查两种签名编码。
+
+| 作用域 | 入口 | 交易 ID |
+|---|---|---|
+| `AccountPrivate` | K0 | `7a8e0db70d9e6be9d10a9ea554f748e254fe75f9d6b3e1a73abfd06b6a7c84a4` |
+| `AccountPrivate` | `ByKey` | `1629819ff9ee4dfc7618aa1ba5096279e10f60b53bfb7264bc416166f3c8a350` |
+| `AppStateGuarded` | K0 | `78d437bb1f26aa58e9466e658a4a20eb30821ed505d34a601f3c0d0292d6547b` |
+| `AppStateGuarded` | `ByKey` | `332edd77845e8c5c33ea6e4a89e0863a888e11402a0dd13e8d54e46ae9e6894d` |
+
+上述向量的规范交易条目（不含分离见证）在 K0 下由 84,628 B 增至 84,687 B，在具名主钥下由 84,678 B 增至 84,737 B。这个例子中应用引用和一个依赖合计增加 59 B。内联传输公钥仍占主要空间，容量评估要同时考虑交易字节和各主钥可用的尝试次数。
+
 ## 本地测量
+
+下表列出[创世主钥测试](../crates/qtn-core/src/tests/qvsp.rs)和[具名主钥测试](../crates/qtn-core/tests/bft_clock_and_beacon.rs)中的私有订单。申请数包括入队前被拒绝的交易。各场景最多积压一笔订单。具名主钥的两行从同一授权快照分支，分别验证成功与中断，不能相加估算吞吐量。
+
+| 主钥与场景 | 申请 | 入队 | 完成交付 | 退款笔数 | 退回 Gas |
+|---|---:|---:|---:|---:|---:|
+| K0 自付，撤权后到期 | 8 | 1 | 0 | 1 | 45 |
+| K0 代付，未授权到期 | 2 | 1 | 0 | 1 | 45 |
+| 具名身份主钥，删表后交付 | 1 | 1 | 1 | 0 | 0 |
+| 具名身份主钥，一次授权后中断 | 1 | 1 | 0 | 1 | 40 |
 
 在 Apple M1 Pro、16 GiB 内存的主机上，用测试配置和两个 Rayon 工作线程执行一次[隔离网关演练](../sdks/rust/tests/dmsg.rs)。单个进程包含客户端、网关和模拟副本。手动连续出块，从开户后的锚点开始共 11 块，锚定时间跨度 4,410 毫秒，没有固定出块间隔。进程最大驻留内存为 76.8 MiB（macOS `/usr/bin/time -l`）。这是一次小样本功能测量，不能据此推算生产吞吐量。
 
@@ -147,7 +196,8 @@ snapshot.schedule_qvsp_q1(first)?;
 
 ```bash
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo check --locked --workspace --all-targets
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-core --lib qvsp
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-core --lib --test bft_clock_and_beacon -E 'test(qvsp) | test(multi_master_directory_lifecycle)'
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-cli qvsp
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-node --lib -E 'test(qvsp) | test(validator_rpc_serves_verifiable_state_and_mmb_proofs)'
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-qvsp-client --test dmsg --success-output=immediate
 ```

@@ -1,5 +1,5 @@
 //! Bounded, topologically ordered guards shared by execution and offline policy checks.
-//! Q2 sub-identity operators, WebAuthn and governance bindings are not enabled.
+//! Sub-identity constraints can only be evaluated for a state-only vetKD read.
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
@@ -144,6 +144,22 @@ pub enum GuardNode {
         rhs: AttrOperand,
     },
 
+    VetKdSubIdPrefixAttr {
+        #[cbor(key = 10)]
+        dep_idx: u8,
+        #[cbor(key = 18)]
+        attr_slot: u8,
+        #[cbor(key = 19)]
+        delimiter: u8,
+    },
+    VetKdSubIdPrefixKey {
+        #[cbor(key = 10)]
+        dep_idx: u8,
+        #[cbor(key = 19)]
+        delimiter: u8,
+        #[cbor(key = 20)]
+        key_delimiter: u8,
+    },
     WallClockWindow {
         #[cbor(key = 21)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,6 +185,7 @@ pub enum GuardRole {
     Write,
     RevokeOrDelete,
     Veto,
+    VetKdRead,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -184,6 +201,9 @@ fn check_source(
     slot: u8,
     flow: &mut Flow,
 ) -> Result<(), String> {
+    if role == GuardRole::VetKdRead && !matches!(source, RecordSource::ReadDep { .. }) {
+        return Err("vetKD read requires a dependency source".into());
+    }
     if slot >= 8 || (role == GuardRole::RevokeOrDelete && source == RecordSource::TargetNew) {
         return Err("invalid QVSP attribute source".into());
     }
@@ -208,6 +228,21 @@ impl VerifyGuard {
         let mut identity_count = 0;
         let mut bound = 0u8;
         for (i, node) in self.nodes.iter().enumerate() {
+            if role == GuardRole::VetKdRead
+                && matches!(
+                    node,
+                    AccountSigned { .. }
+                        | RawKeySigned { .. }
+                        | ThresholdKOfN { .. }
+                        | TargetExists
+                        | DepRecordActive {
+                            expected_policy_seq: 0,
+                            ..
+                        }
+                )
+            {
+                return Err("transaction predicate or unpinned version in vetKD read".into());
+            }
             let mut f = Flow::default();
             match node {
                 AllOf { children } | AnyOf { children } | ThresholdKOfN { children, .. } => {
@@ -365,6 +400,34 @@ impl VerifyGuard {
                         }
                     }
                 }
+                VetKdSubIdPrefixAttr {
+                    dep_idx,
+                    attr_slot,
+                    delimiter,
+                } => {
+                    if role != GuardRole::VetKdRead || !valid_separator(*delimiter) {
+                        return Err("invalid vetKD prefix predicate".into());
+                    }
+                    check_source(
+                        role,
+                        RecordSource::ReadDep { dep_idx: *dep_idx },
+                        *attr_slot,
+                        &mut f,
+                    )?;
+                }
+                VetKdSubIdPrefixKey {
+                    dep_idx,
+                    delimiter,
+                    key_delimiter,
+                } => {
+                    if role != GuardRole::VetKdRead
+                        || !valid_separator(*delimiter)
+                        || !valid_separator(*key_delimiter)
+                    {
+                        return Err("invalid vetKD key predicate".into());
+                    }
+                    check_source(role, RecordSource::ReadDep { dep_idx: *dep_idx }, 0, &mut f)?;
+                }
                 TargetExists => {}
             }
             f.needs &= !f.proves;
@@ -476,6 +539,17 @@ impl GuardContext<'_> {
 
 impl VerifyGuard {
     pub fn evaluate(&self, role: GuardRole, ctx: &GuardContext<'_>) -> Result<bool, String> {
+        self.evaluate_inner(role, ctx, None)
+    }
+    pub(super) fn evaluate_inner(
+        &self,
+        role: GuardRole,
+        ctx: &GuardContext<'_>,
+        sub: Option<&str>,
+    ) -> Result<bool, String> {
+        if sub.is_some() != (role == GuardRole::VetKdRead) {
+            return Err("missing vetKD read context".into());
+        }
         self.validate(role)?;
         if ctx.deps.len() != ctx.projection.read_deps.len()
             || ctx.deps.len() > 4
@@ -604,6 +678,30 @@ impl VerifyGuard {
                         false
                     }
                 }
+                VetKdSubIdPrefixAttr {
+                    dep_idx,
+                    attr_slot,
+                    delimiter,
+                } => match ctx.attr(RecordSource::ReadDep { dep_idx: *dep_idx }, *attr_slot)? {
+                    Some(ScalarAttr::ShortAscii { text }) => {
+                        matches_prefix(sub, text.as_bytes(), *delimiter)
+                    }
+                    None => false,
+                    _ => return Err("vetKD prefix expects ShortAscii".into()),
+                },
+                VetKdSubIdPrefixKey {
+                    dep_idx,
+                    delimiter,
+                    key_delimiter,
+                } => {
+                    let Some(r) = ctx.deps.get(*dep_idx as usize).and_then(|d| d.record) else {
+                        continue;
+                    };
+                    let Some((prefix, _)) = split_component(&r.record_key, *key_delimiter) else {
+                        return Err("invalid delimited vetKD record key".into());
+                    };
+                    r.record.active_at(ctx.timestamp_ms) && matches_prefix(sub, prefix, *delimiter)
+                }
                 AttrCompare { lhs, op, rhs } => ctx.compare(lhs, *op, rhs)?,
                 WallClockWindow {
                     not_before_ms,
@@ -639,4 +737,20 @@ impl VerifyGuard {
         }
         Ok(yes[self.nodes.len() - 1])
     }
+}
+
+fn valid_separator(b: u8) -> bool {
+    b"._:/@+-".contains(&b)
+}
+
+fn split_component(bytes: &[u8], delimiter: u8) -> Option<(&[u8], &[u8])> {
+    if !bytes.is_ascii() || bytes.iter().any(|b| !b.is_ascii_graphic()) {
+        return None;
+    }
+    let at = bytes.iter().position(|b| *b == delimiter)?;
+    (at > 0 && at + 1 < bytes.len()).then(|| (&bytes[..at], &bytes[at + 1..]))
+}
+fn matches_prefix(sub: Option<&str>, prefix: &[u8], delimiter: u8) -> bool {
+    sub.and_then(|s| split_component(s.as_bytes(), delimiter))
+        .is_some_and(|(p, _)| p == prefix)
 }

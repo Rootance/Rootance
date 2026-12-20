@@ -2311,6 +2311,17 @@ pub enum VetKdIdentityScope {
         #[cbor(key = 4)]
         unlock_unix_secs: u64,
     },
+    /// Policy-bound application data on this chain and collection generation.
+    AppStateGuarded {
+        #[cbor(key = 6)]
+        ns_owner: crate::qvsp::NamespaceOwner,
+        #[cbor(key = 7)]
+        collection_slug: String,
+        #[cbor(key = 8)]
+        expected_instance_id: u64,
+        #[cbor(key = 9)]
+        expected_policy_seq: u64,
+    },
     /// Protocol-reserved periodic `StrongBeacon` round namespace (`BeaconRound { round }`).
     /// Never directly extractable by user `DeriveVetKdIdentityKey` / `/pki/vetkd/derive` requests;
     /// triggered exclusively by L1 consensus once `height >= round * beacon_window_blocks`.
@@ -2331,6 +2342,22 @@ impl core::fmt::Display for ScopeTag<'_> {
             VetKdIdentityScope::TimeLock { unlock_height } => write!(f, "timelock:{unlock_height}"),
             VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs } => {
                 write!(f, "timelock-utc:{unlock_unix_secs}")
+            }
+            VetKdIdentityScope::AppStateGuarded {
+                ns_owner,
+                collection_slug,
+                expected_instance_id,
+                expected_policy_seq,
+            } => {
+                use crate::qvsp::NamespaceOwner;
+                match ns_owner {
+                    NamespaceOwner::Account { owner_account } => write!(f, "app:self:{owner_account}")?,
+                    NamespaceOwner::SystemAuthority { authority_slug } => write!(f, "app:sys:{authority_slug}")?,
+                }
+                write!(
+                    f,
+                    ":{collection_slug}:{expected_instance_id}:{expected_policy_seq}"
+                )
             }
             VetKdIdentityScope::BeaconRound { round } => write!(f, "beacon-round:{round}"),
         }
@@ -2364,6 +2391,7 @@ impl VetKdIdentityScope {
             // In particular, hostnames are lowercase while paths keep their case.
             crate::identity::classify_identity_uri(identity_uri)?;
         }
+        self.app_reference()?;
         let identity = normalize_vetkd_sub_identity(self, suffix);
         crate::chain_kernel::validate_vetkd_identity_suffix(identity)?;
         Ok((

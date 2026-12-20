@@ -12,6 +12,8 @@ This document describes the active development implementation of the Simplex thr
 4. A holder checks 43 distinct fresh reports from the 64 pinned validators, verifies the finalized payload and its ancestry, and checks current state proofs under one root. A separate authorization is needed before opening a winner. Local deadlines stop new actions at the cutoff. The ledger validates delivery again.
 5. Signed-genesis CRL orders bind issuer, sorted revocations, update time and number. The list covers revocations through the enqueue height. Later revocations apply immediately and trigger the next list in the block that publishes this one. Canceled registrations retain serial and reason outside the CRL. The ICA and root use separate keys. Publishing a CRL requires a current lock and signature.
 
+For [guarded QVSP extraction](qvsp.md#guarded-key-extraction), approval, sampling and share generation require current application and identity proofs under one root. Receipt witnesses verify the finalized attempt and their own durable output binding. Post-delivery challenges use historical anchors and original epoch material even after collection deletion.
+
 ## Share handling
 
 | Stage | Enforcement |

@@ -521,6 +521,8 @@ Run `qtn-cli threshold status --call-id 1 --url URL --chain-id CHAIN --validator
 
 ## Extracting with a registered PQ-vetKD key
 
+For [guarded QVSP extraction](qvsp.md#guarded-key-extraction), use `vetkd verify-key --app-use encrypt` to authenticate the active identity master and directory. Save `--out` and `--record-out` to distinct files. Encrypt with `--chain-id`, `--mpk`, `--master-record`, `--envelope` and `--scope-app`. Recheck the original master ID with `--app-use extract` before submitting `vetkd request-key --app-envelope <file> --app-read-deps <hex,...>`. Supply formal state keys in guard slot order and omit the list when empty.
+
 Use `threshold status --delivery-out delivery.json` to save the verified delivery proof. After rotation, `vetkd recover-key --delivery delivery.json` uses the original execution epoch. Supply `--validator-keys`, `--chain-id` and `--call-id` for both steps and install the matching local `qtn-validator`. Supply `--master-record` even for exact-second UTC encryption to check coverage before writing the ciphertext.
 
 Use the authenticated master public key originally used for encryption. For a private scope, retain the secret half of the transport keypair created by `vetkd keygen-tpk` and send only the public half. The Simplex gateway accepts a signed `vetkd request-key` transaction. For a public UTC lock, supply `--scope-timelock-utc` and `--public-tpk`. After delivery, `timelock-decrypt` uses the envelope's master and second to retrieve the public key. [Commands and proof verification](pq-vetkd.md)

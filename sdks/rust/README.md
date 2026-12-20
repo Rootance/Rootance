@@ -20,3 +20,7 @@ CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-qvsp-cl
 ```
 
 It provisions test accounts on a local development gateway and checks signed writes, both proof encodings, rejected updates, revocation, expiry, witness-free replay and state reconstruction. The fixture prints actual response-body lengths and timings. It does not contact ICP or migrate users.
+
+## Guarded encryption and extraction
+
+On a Q2-enabled Simplex network, configure pinned trust and a minimum finalized height. `LocalClient::seal_app` verifies a candidate identity key against the same-root directory and seals a typed envelope. Keep its canonical CBOR. `LocalClient::app_order` verifies the envelope’s original master for extraction and builds a payload with an inline transport public key and up to four formal APPR keys in guard order. Sign it for the same chain, then use `submit`. Keep the transport secret for local recovery after finality. See [guarded extraction](../../docs/qvsp.md#guarded-key-extraction).

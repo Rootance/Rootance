@@ -1355,6 +1355,7 @@ impl Call {
             vetkd_base_fee: None,
         };
         Ok(Self::VetKdDerive {
+            app_guard_deps: vec![],
             call_id,
             enqueued_height: h,
             caller_account: payer,
@@ -1426,6 +1427,7 @@ impl Call {
         ica: &[u8; PK_BYTES],
     ) -> Result<(), String> {
         let e = self.execution().ok_or("missing protocol state")?;
+        self.app_derivation(chain)?;
         let c = &e.context;
         let base_fee = if matches!(self, Self::VetKdDerive { .. })
             && e.self_test.is_none()

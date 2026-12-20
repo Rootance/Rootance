@@ -396,6 +396,16 @@ pub(crate) fn verify_authorization<'a>(
 }
 
 impl QvspAction {
+    pub fn requires_q2(&self) -> bool {
+        match self {
+            Self::ApplyAppBlueprint { blueprint } => blueprint
+                .collections
+                .iter()
+                .any(|d| d.policy.vetkd_read_guard.is_some()),
+            Self::UpdateAppPolicy { policy } => policy.vetkd_read_guard.is_some(),
+            _ => false,
+        }
+    }
     pub fn requires_q1(&self) -> bool {
         matches!(
             self,

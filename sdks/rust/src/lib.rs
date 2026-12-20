@@ -2,7 +2,8 @@
 //! separate from consensus and authenticate every read against local pins.
 use qtn_core::{
     chain_kernel::{AccountId, SignedPasskeyTx, SystemPrimitivePayload},
-    light_client::SimplexVerifierTrust,
+    light_client::{verify_app_master_json_with_trust, AppMasterUse, SimplexVerifierTrust},
+    pq_vetkd::{PqTransportPublicKey, TransportKeyRef, VetKdEnvelope, VetKdIdentityScope},
     qvsp::*,
 };
 use serde_json::Value;
@@ -65,15 +66,92 @@ impl LocalClient<'_> {
         Ok(bytes.to_vec())
     }
     pub fn submit(&self, tx: &SignedPasskeyTx) -> Result<Value, String> {
-        if tx.chain_id != self.chain_id
-            || !matches!(tx.payload, SystemPrimitivePayload::Qvsp { .. })
-        {
+        let supported = match &tx.payload {
+            SystemPrimitivePayload::Qvsp { .. } => true,
+            SystemPrimitivePayload::DeriveVetKdByKey {
+                scope,
+                app_read_deps,
+                transport: TransportKeyRef::Inline { .. },
+                ..
+            } => {
+                scope.validate_app_deps(app_read_deps)?;
+                scope.app_reference()?.is_some()
+            }
+            _ => false,
+        };
+        if tx.chain_id != self.chain_id || !supported {
             return Err("unexpected chain or action".into());
         }
         let bytes = cbor2::to_canonical_vec(tx).map_err(|e| e.to_string())?;
         serde_json::from_slice(&self.exchange("/chain/tx", Some(&bytes), false)?)
             .map_err(|e| e.to_string())
     }
+    /// Authenticate the current identity master before writing a new envelope.
+    /// The key id can come from discovery. The directory proof must select it.
+    pub fn seal_app(
+        &self,
+        master: [u8; 32],
+        min_height: u64,
+        target: CollectionRef,
+        suffix: &str,
+        plaintext: &[u8],
+    ) -> Result<VetKdEnvelope, String> {
+        let scope = VetKdIdentityScope::from(target);
+        scope.extraction_input(self.chain_id, suffix)?;
+        let (_, _, mpk) = self.app_master(&master, min_height, AppMasterUse::Encrypt)?;
+        mpk.seal(
+            self.chain_id,
+            scope,
+            suffix,
+            plaintext,
+            &mut qtn_core::ring::os_seeded_rng(),
+        )
+    }
+
+    /// Return a payload to sign. Retain the transport secret for local recovery.
+    pub fn app_order(
+        &self,
+        envelope: &[u8],
+        min_height: u64,
+        tpk: PqTransportPublicKey,
+        deps: Vec<[u8; 32]>,
+    ) -> Result<SystemPrimitivePayload, String> {
+        let e = VetKdEnvelope::from_canonical_bytes(envelope)?;
+        if e.chain_id != self.chain_id || e.scope.app_reference()?.is_none() {
+            return Err("wrong application envelope".into());
+        }
+        let app_read_deps = deps.into_iter().map(Into::into).collect::<Vec<_>>();
+        e.scope.validate_app_deps(&app_read_deps)?;
+        tpk.validate()?;
+        self.app_master(&e.master_key_id, min_height, AppMasterUse::Extract)?;
+        Ok(SystemPrimitivePayload::DeriveVetKdByKey {
+            master_key_id: e.master_key_id,
+            scope: e.scope,
+            sub_identity: e.identity,
+            transport: TransportKeyRef::Inline { tpk },
+            app_read_deps,
+        })
+    }
+
+    fn app_master(
+        &self,
+        key: &[u8; 32],
+        min_height: u64,
+        usage: AppMasterUse,
+    ) -> Result<qtn_core::light_client::VerifiedVetKdMaster, String> {
+        let path = format!("/pki/vetkd/keys/{}", hex::encode(key));
+        let bundle = serde_json::from_slice(&self.exchange(&path, None, false)?)
+            .map_err(|e| e.to_string())?;
+        verify_app_master_json_with_trust(
+            &bundle,
+            self.chain_id,
+            min_height,
+            &self.trust,
+            key,
+            usage,
+        )
+    }
+
     pub fn proof(&self, query: &AppQuery, cbor: bool) -> Result<Vec<u8>, String> {
         self.exchange(&query.path()?, None, cbor)
     }
