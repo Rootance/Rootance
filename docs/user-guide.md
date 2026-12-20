@@ -115,9 +115,23 @@ qtn-cli tx redelegate --key key.json --validator "$FROM" --to-validator "$TO" --
 
 Inspect `stakeSheet` for individual deadlines. `tx claim` releases eligible tranches and `tx claim-rewards` pays accrued whole units. For an offline review of a height-1000 parent, `qtn-cli stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001` prints a reconciliation without applying the plan.
 
+### Existing ledger G0 cutover
+
+Stop participating at the agreed finalized parent. Keep a consistent backup of the database and journals. Use the existing validator directory with the exact matching schema and signed genesis. This path handles a change of accounting on a compatible ledger. It does not convert older prototype disk formats. Keep a nonzero L1 self-bond for every validator and the required L2 minimum for each active signer. Set `GENESIS` to the pinned genesis digest. Each validator independently checks the same clean H−1 snapshot and source map and compares the resulting `approvalDigest` with its peers. Set `APPROVAL` to that value. The Bash array `validator_flags` holds that validator’s normal startup options, including its complete peer set. Use each validator’s existing local signing setup.
+
+```bash
+audit=(stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001 --genesis-digest "$GENESIS")
+qtn-cli "${audit[@]}" --out unsigned.cbor
+qtn-validator "${validator_flags[@]}" --sign-g0 "$APPROVAL" vote.cose
+qtn-cli "${audit[@]}" --votes "$VOTES" --out approved.cbor
+qtn-validator "${validator_flags[@]}" --g0-cutover approved.cbor
+```
+
+The signing step runs once per voter and exits. It signs the supplied reviewed digest. Collect detached files by the printed one-based voter number, for example `VOTES=1=one.cose,2=two.cose,3=three.cose` for three votes in a four-node test. Use a new output file on each run. Distribute the same approved file to every validator. Import verifies a BFT quorum, exact genesis, parent header, height and accounting before syncing approval metadata. The signed genesis and H−1 root remain intact. Restart without the import flag to recheck the stored approval. Before H only, a coordinated restart with `--withdraw-g0 "$APPROVAL"` removes the approval. After H, preserve the committed state and use the normal consensus recovery process. Never roll back an individual validator across a finalized block.
+
 ### G1 team voting
 
-Use an isolated [G1 chain](qvsp.md#g1-transparent-team-governance) with funded accounts. This example uses Bash, a team key in `team.json`, its account ID in `TEAM`, and the chain ID and gateway in `CHAIN` and `URL`. The sample gives the owner one fixed vote and permits only signaling. Files containing rules, actions and proofs are canonical CBOR. The CLI uses the primary signing key. See the G2 section for detached signatures. For guards requiring declared reads, construct a complete signed QVSP request using the [wire contract](api-reference.md#g1-transparent-governance).
+Use an isolated [G1 chain](qvsp.md#g1-transparent-team-governance) with funded accounts. This example uses Bash, a team key in `team.json`, its account ID in `TEAM`, and the chain ID and gateway in `CHAIN` and `URL`. The sample gives the owner one fixed vote and permits only signaling. Files containing rules, actions and proofs are canonical CBOR. The CLI uses the primary signing key. See the G2 section for detached signatures. For a proposal or veto that reads membership, supply `--projection projection.cbor --read-collections references.cbor`. The second canonical CBOR file contains an array of exact collection references, one per formal record key in projection slot order. Preserve that order even when several slots use one collection. `gov inspect` shows the original `grantVeto` for standing grants. Use fresh config proofs for cancellation.
 
 ```bash
 qtn-cli gov sample-config --ns "self:$TEAM" --out rules.cbor

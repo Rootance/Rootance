@@ -7686,21 +7686,35 @@ impl QuantumTrustChain {
         // Persist the same parent inputs used by dacme_subset_at on that tip.
         let save_parent = self.height / STEP >= oldest
             && !entries.contains_key(&dacme_anchor_state_key(self.height));
-        let mut write = |height, fast, strong| {
+        let mut write = |height, fast, strong, roster: &crate::qvsp::DacmeMap| {
             let key = dacme_anchor_state_key(height);
             let anchor = DacmeAnchor {
                 height,
                 fast_beacon: ByteArray::new(fast),
                 strong_beacon: ByteArray::new(strong),
-                attestors: pks.keys().copied().collect(),
+                attestors: roster.keys().copied().collect(),
+                handovers: Vec::new(),
             };
             entries.insert(key, BeaconNamespaceEntry::DacmeCheckpoint { anchor });
         };
         if save_parent {
-            write(self.height, self.fast_beacon, self.latest_strong_beacon);
+            write(
+                self.height,
+                self.fast_beacon,
+                self.latest_strong_beacon,
+                &self.dacme_attestor_pks,
+            );
         }
         if new_height / STEP != self.height / STEP {
-            write(new_height, fast, strong);
+            write(new_height, fast, strong, pks);
+        } else if pks.keys().ne(self.dacme_attestor_pks.keys()) {
+            if let Some(BeaconNamespaceEntry::DacmeCheckpoint { anchor }) =
+                entries.get_mut(&dacme_anchor_state_key(new_height))
+            {
+                anchor
+                    .handovers
+                    .push((new_height, pks.keys().copied().collect()));
+            }
         }
     }
 
@@ -7727,12 +7741,28 @@ impl QuantumTrustChain {
         let current;
         let (at, fast, strong, ids) = match self.beacon_entries.get(&dacme_anchor_state_key(height))
         {
-            Some(BeaconNamespaceEntry::DacmeCheckpoint { anchor }) if anchor.height <= height => (
-                anchor.height,
-                &*anchor.fast_beacon,
-                &*anchor.strong_beacon,
-                anchor.attestors.as_slice(),
-            ),
+            Some(BeaconNamespaceEntry::DacmeCheckpoint { anchor }) if anchor.height <= height => {
+                let (at, ids) =
+                    if height == self.height && pks.keys().ne(self.dacme_attestor_pks.keys()) {
+                        // Later transactions in the handover block authenticate
+                        // against the new roster, with the last finalized tip.
+                        current = pks.keys().copied().collect::<Vec<_>>();
+                        (
+                            self.height.checked_add(1).ok_or("dACME height overflow")?,
+                            current.as_slice(),
+                        )
+                    } else {
+                        anchor
+                            .handovers
+                            .iter()
+                            .rev()
+                            .find(|(h, _)| *h <= height)
+                            .map_or((anchor.height, anchor.attestors.as_slice()), |(h, ids)| {
+                                (*h, ids.as_slice())
+                            })
+                    };
+                (at, &*anchor.fast_beacon, &*anchor.strong_beacon, ids)
+            }
             None if height == self.height => {
                 current = pks.keys().copied().collect::<Vec<_>>();
                 (
@@ -8137,6 +8167,12 @@ impl QuantumTrustChain {
             &mut activation,
         )?;
         if let Some(h) = staged_rewards.g0.as_mut() {
+            self.stage_system_stake(
+                h,
+                &mut staged_accounts,
+                &mut activation.accounts,
+                timestamp_unix_ms,
+            )?;
             h.cleanup(&self.stake_rows, &mut staged_stake, timestamp_unix_ms)?;
         }
         let vote_median = Self::reserve_vote_median_overlay(
@@ -8258,6 +8294,9 @@ impl QuantumTrustChain {
             gas_mint_burned_uqtn,
             0,
         )?;
+        if let Some(h) = staged_rewards.g0.as_mut() {
+            h.finish_block(self, &mut staged_accounts, &activation.accounts)?;
+        }
         let new_cum_gas_minted = self
             .cumulative_gas_minted
             .checked_add(gas_minted)
@@ -11536,6 +11575,12 @@ impl QuantumTrustChain {
             &mut tx_dirty,
         )?;
         if let Some(h) = staged_rewards.g0.as_mut() {
+            self.stage_system_stake(
+                h,
+                &mut staged_accounts,
+                &mut tx_dirty.accounts,
+                timestamp_unix_ms,
+            )?;
             h.cleanup(&self.stake_rows, &mut staged_stake, timestamp_unix_ms)?;
         }
         // Block time: stamped into revocation dates (never taken from transaction payloads).
@@ -12002,9 +12047,34 @@ impl QuantumTrustChain {
                     ordinal: u32::try_from(tx_index).map_err(|_| "QVSP ordinal overflow")?,
                     timestamp_ms: timestamp_unix_ms,
                 };
+                use crate::state_delta as db;
+                let mut budget = crate::qvsp::Budget::default();
+                if let Some(pulse) = pulse {
+                    budget.reserve_pulse(
+                        pulse, staged_next_call_id, &staged_masters, &staged_beacon_entries,
+                        &staged_committee_epochs,
+                    )?;
+                }
+                if request.requires_g3() {
+                    budget.read(db::vetkd_directory_state_key(), || self.vetkd_directory.as_ref()
+                        .map_or(Ok(vec![]), db::encode_vetkd_directory_value));
+                }
                 let owns_identity = |uri: &str, id: AccountId| {
-                    staged_identities.get(uri).and_then(|reg| {
-                        let cert = staged_smt.records.get(&*reg.record_key)?;
+                    let reg = staged_identities.get(uri);
+                    budget.read(db::ident_state_key(uri), || {
+                        reg.map_or(Ok(vec![]), |r| db::encode_ident_value(uri, r))
+                    });
+                    reg.and_then(|reg| {
+                        let key = &*reg.record_key;
+                        let cert = staged_smt.records.get(key);
+                        budget.read(db::cert_state_key(key), || {
+                            cert.map_or(Ok(vec![]), |r| db::encode_cert_value(key, &PersistedCertState {
+                                owner: staged_cert_owners.get(r.serial_bytes.as_slice()).copied(),
+                                record: r.clone(),
+                                revocation_date: staged_smt.revocation_dates.get(key).cloned(),
+                            }))
+                        });
+                        let cert = cert?;
                         crate::qvsp::active_identity_owner(reg, cert, new_height, timestamp_unix_ms)
                     }) == Some(id)
                 };
@@ -12012,6 +12082,7 @@ impl QuantumTrustChain {
                     tx.sender,
                     sender_alg,
                     &staged_apps,
+                    &budget,
                     staged_qvsp,
                     position,
                     &|c| co_is_pq(&staged_accounts, c),
@@ -12019,14 +12090,14 @@ impl QuantumTrustChain {
                     Some(crate::qvsp::GovernanceContext {
                         chain: &self.chain_id,
                         directory: self.vetkd_directory.as_ref(),
-                        masters: &staged_masters,
-                        beacon: &staged_beacon_entries,
-                        accounts: &staged_accounts,
-                        stake: &staged_stake,
+                        masters: budget.map(&staged_masters, db::vetkd_master_state_key, db::encode_vetkd_master_value),
+                        beacon: budget.map(&staged_beacon_entries, |k| *k, db::encode_beacon_entry_value),
+                        accounts: budget.map(&staged_accounts, db::acct_state_key, db::encode_acct_value),
+                        stake: budget.map(&staged_stake, |k| k.state_key(), StakeRow::encode),
                         header: staged_rewards.g0.as_deref_mut(),
                         cutover: self.g0_cutover.as_deref(),
-                        committees: &staged_committee_epochs,
-                        registrations: &staged_l2_signers,
+                        committees: budget.map(&staged_committee_epochs, |k| db::comm_state_key(*k), db::encode_comm_value),
+                        registrations: budget.map(&staged_l2_signers, db::signer_state_key, db::encode_signer_value),
                         gas_target: staged_gas_rate.target_gas_per_window,
                         beacon_busy: staged_beacon_buffer.iter().next().is_some()
                             || self.frozen_ephemeral_beacon().is_some()
@@ -12036,6 +12107,19 @@ impl QuantumTrustChain {
                                 .any(|x| x.execution().is_some_and(|e| e.beacon_round.is_some())),
                     }),
                 )?;
+                let mut global = self.export_global_economics_state();
+                global.height = new_height;
+                global.last_block_timestamp_ms = timestamp_unix_ms;
+                global.total_gas_supply = staged_total_gas_supply;
+                global.qvsp = staged_qvsp;
+                if let Some(roster) = &next_dacme {
+                    global.governed_dacme = Some(crate::qvsp::dacme_wire(roster));
+                }
+                if let Some(roster) = &next_beacon {
+                    global.beacon_l1_validators = roster.iter().copied().collect();
+                }
+                global.g0 = staged_rewards.g0.clone();
+                plan.check_budget(request, &budget, &staged_accounts, global)?;
                 Some(plan)
             } else {
                 None

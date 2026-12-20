@@ -213,6 +213,17 @@ pub(crate) fn reconcile_governance(
                 {
                     return Err("invalid governance proposal".into());
                 }
+                let grant = matches!(p.action, GovernanceAction::SignalingOrDecryptGrant { .. });
+                if grant != p.grant_veto.is_some()
+                    || (grant
+                        && p.config_version == spec.policy_seq
+                        && p.grant_veto != state.config.security_veto_guard)
+                {
+                    return Err("invalid grant veto snapshot".into());
+                }
+                if let Some(guard) = &p.grant_veto {
+                    guard.validate(GuardRole::Veto)?;
+                }
                 if spec.ns_owner.is_gov() {
                     p.validate_protocol(e)?;
                 } else {

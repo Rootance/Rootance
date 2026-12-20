@@ -502,3 +502,124 @@ fn qvsp_dmsg_http_two_tables_replay_and_restart() {
         expected_rows
     );
 }
+
+#[test]
+fn qvsp_q4_atomic_first_sync_under_continuous_blocks() {
+    use qtn_core::pq_vetkd::ValidatedVetKdMpk;
+    use qtn_qvsp_client::pqii::{Object, Vault, VAULT};
+    let (addr, shared) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19999, 0, false);
+    let (app, chain, pin, mpk) = {
+        let mut st = shared.lock().unwrap();
+        let c = &mut st.chain;
+        let mut snap = c.export_ledger_snapshot();
+        snap.schedule_qvsp(snap.height + 1).unwrap();
+        c.restore_ledger_snapshot(snap).unwrap();
+        c.clock = qtn_core::clock::ChainClock::Manual;
+        let app = fund(c, 44);
+        c.apply_system_op(SystemOp::FaucetCredit {
+            account: app.0,
+            opening: None,
+            add_bond_uqtn: 0,
+            add_liquid_uqtn: 0,
+            add_gas: 2000,
+        })
+        .unwrap();
+        c.produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
+            .unwrap();
+        (
+            app,
+            c.chain_id.clone(),
+            c.fast_consensus.pk.digest(),
+            ValidatedVetKdMpk::try_new(c.vetkd_mpk.clone()).unwrap(),
+        )
+    };
+    let client = LocalClient {
+        addr,
+        chain_id: &chain,
+        trust: SimplexVerifierTrust {
+            pinned_validator_set_digest: Some(&pin),
+            ..Default::default()
+        },
+    };
+    let v = Vault {
+        chain: &chain,
+        owner: app.0,
+        instance: 1,
+        generation: 1,
+    };
+    let cipher = v.seal(Object::Root, &mpk, &[32; 96]).unwrap();
+    let publication = v.publish(Object::Root, &cipher, vec![], true, 0).unwrap();
+    let mut queries = Vec::new();
+    let mut txs = vec![sign(&chain, &app, 1, v.create(100), None, None)];
+    for row in publication.chunks.into_iter().chain([publication.anchor]) {
+        queries.push(AppQuery {
+            owner: NamespaceOwner::Account {
+                owner_account: app.0,
+            },
+            slug: VAULT.into(),
+            key: Some(row.record_key.clone()),
+        });
+        txs.push(sign(
+            &chain,
+            &app,
+            txs.len() as u64 + 1,
+            v.put(row, 100),
+            None,
+            None,
+        ));
+    }
+    let height = shared
+        .lock()
+        .unwrap()
+        .chain
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, txs)
+        .unwrap()
+        .height;
+    assert_eq!(queries.len(), 17);
+    assert!(AppQuery::batch_path(&[queries[0].clone(), queries[0].clone()]).is_err());
+    let mut too_many = queries.clone();
+    too_many.push(queries[0].clone());
+    assert!(AppQuery::batch_path(&too_many).is_err());
+
+    let writer = shared.clone();
+    let (published, next_height) = std::sync::mpsc::channel();
+    let (start, ready) = std::sync::mpsc::channel();
+    let producer = std::thread::spawn(move || {
+        ready.recv().unwrap();
+        for _ in 0..24 {
+            let height = writer
+                .lock()
+                .unwrap()
+                .chain
+                .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
+                .unwrap()
+                .height;
+            published.send(height).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+    let mut retries = 0;
+    let mut heights = std::collections::BTreeSet::new();
+    for i in 0..4 {
+        if i == 1 {
+            start.send(()).unwrap();
+            assert!(next_height.recv().unwrap() > height);
+        }
+        let (rows, attempts) = client.read_many_with_attempts(&queries, height).unwrap();
+        retries += attempts - 1;
+        let first = &rows[0];
+        heights.insert(first.height);
+        assert_eq!(rows.len(), 17);
+        assert!(rows.iter().all(|v| v.state == Some(AppRecordState::Active)
+            && (v.height, v.timestamp_ms, v.state_root)
+                == (first.height, first.timestamp_ms, first.state_root)));
+    }
+    client
+        .read_vault(v, Object::Root, height, 1, |_| {
+            panic!("unexpected mirror fetch")
+        })
+        .unwrap();
+    producer.join().unwrap();
+    assert!(heights.len() > 1);
+    eprintln!("QVSP 17-row HTTP batches: completed=4/4 retries={retries} heights={heights:?}");
+}

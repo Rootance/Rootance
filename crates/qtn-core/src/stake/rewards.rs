@@ -148,7 +148,13 @@ impl G0Header {
             let old = match chain.accounts.get(id) {
                 None => [0, 0],
                 Some(parent) => match &parent.stake_sheet {
-                    Some(sheet) => sheet.weights(parent.is_l2_signer)?,
+                    Some(sheet) => {
+                        let mut weights = sheet.weights(parent.is_l2_signer)?;
+                        if let Some(change) = sheet.pending_system {
+                            weights[0] = change.parent_l1;
+                        }
+                        weights
+                    }
                     None => chain
                         .g0_cutover
                         .as_ref()

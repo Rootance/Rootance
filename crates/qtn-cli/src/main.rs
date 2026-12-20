@@ -849,10 +849,12 @@ COMMANDS:
       For proposal operations use --proposal <id> --proposal-proof <cbor>.
       Inspect first and pass --expect-action <digest> when acting on a proposal.
       Use --projection <cbor> --nonce <n> --out <tx.cbor> for detached signing.
+      Pair read dependencies with --read-collections <cbor> in the same slot order.
   gov sign-approval|sign-pop --tx <cbor> --expect-digest <hex> --chain-id <id> --key <file> [--index <i>] --out <sig>
   gov verify-binary --proof <cbor> --chain-id <id> --platform <target> --binary <path> --min-height <h> [--landmark <cbor>] [pinned trust]
 
   stake-audit --snapshot <ledger.cbor> --mapping <sources.cbor> --height <H>
+      [--genesis-digest <hex> --out <plan.cbor> [--votes <1=file,2=file,...>]]
       Review a trusted H-1 parent and print the G0 reconciliation without applying it.
 
   tx <SUBCOMMAND> --key <key.json> [--cbor]

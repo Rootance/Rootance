@@ -182,7 +182,7 @@ impl LocalClient<'_> {
     }
 
     /// Check both record responses before signing the CSR-derived payload.
-    /// A block boundary between reads fails closed. Retry with a fresh pair.
+    /// Both claims share one archive read and one finality anchor.
     pub fn organization_order(
         &self,
         subscriber: AccountId,
@@ -193,24 +193,24 @@ impl LocalClient<'_> {
         attestations: Vec<qtn_core::pki_chain::DAcmeReplicaAttestation>,
     ) -> Result<SystemPrimitivePayload, String> {
         claim.state_keys()?;
-        let fetch = |r: &CollectionRef, key: &[u8]| -> Result<AppProof, String> {
-            let q = AppQuery {
-                owner: r.ns_owner.clone(),
-                slug: r.collection_slug.clone(),
-                key: Some(key.to_vec().into()),
-            };
-            cbor2::from_slice(&self.proof(&q, true)?).map_err(|e| e.to_string())
+        let query = |r: &CollectionRef, key: &[u8]| AppQuery {
+            owner: r.ns_owner.clone(),
+            slug: r.collection_slug.clone(),
+            key: Some(key.to_vec().into()),
         };
-        let ra = fetch(&claim.accreditation_ref, claim.ra_slug.as_bytes())?;
-        let org = fetch(&claim.org_claims, &claim.claim_key)?;
+        let queries = [
+            query(&claim.accreditation_ref, claim.ra_slug.as_bytes()),
+            query(&claim.org_claims, &claim.claim_key),
+        ];
+        let pair = self.proofs(&queries)?.0.split_batch(&queries)?;
         let verified = verify_organization_claim(
             self.chain_id,
             &self.trust,
             min_height,
             &claim,
             subscriber,
-            &ra,
-            &org,
+            &pair[0],
+            &pair[1],
         )?;
         let payload = organization_request_from_csr(profile, claim, csr_der, attestations)?;
         if let SystemPrimitivePayload::RequestThresholdX509Cert {
@@ -225,6 +225,40 @@ impl LocalClient<'_> {
         Ok(payload)
     }
 
+    fn proofs(&self, queries: &[AppQuery]) -> Result<(AppProof, usize), String> {
+        let path = AppQuery::batch_path(queries)?;
+        for attempt in 0..3 {
+            match self.exchange(&path, None, true) {
+                Err(e) if attempt < 2 && e.starts_with("HTTP 503 ") => continue,
+                result => {
+                    let batch: AppProof = cbor2::from_slice(&result?).map_err(|e| e.to_string())?;
+                    return Ok((batch, attempt + 1));
+                }
+            }
+        }
+        unreachable!()
+    }
+    pub fn read_many(
+        &self,
+        queries: &[AppQuery],
+        min_height: u64,
+    ) -> Result<Vec<VerifiedAppView>, String> {
+        self.read_many_with_attempts(queries, min_height)
+            .map(|(views, _)| views)
+    }
+    /// Return verified views and the number of complete HTTP attempts, including retries.
+    pub fn read_many_with_attempts(
+        &self,
+        queries: &[AppQuery],
+        min_height: u64,
+    ) -> Result<(Vec<VerifiedAppView>, usize), String> {
+        let (proofs, attempts) = self.proofs(queries)?;
+        let views = proofs.verify_batch(queries, self.chain_id, &self.trust)?;
+        if views.iter().any(|view| view.height < min_height) {
+            return Err("stale QVSP batch".into());
+        }
+        Ok((views, attempts))
+    }
     pub fn proof(&self, query: &AppQuery, cbor: bool) -> Result<Vec<u8>, String> {
         self.exchange(&query.path()?, None, cbor)
     }

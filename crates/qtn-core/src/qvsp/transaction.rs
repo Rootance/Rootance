@@ -175,7 +175,8 @@ pub struct QvspRequest {
     pub max_debit_gas: u64,
 }
 
-/// Explicit state dependencies. Reads include any key subject to a write.
+/// Conservative static declaration for admission. Execution unions these
+/// keys with overlay reads and the planned effects before settlement.
 #[derive(Debug, PartialEq, Eq)]
 pub struct AccessSet {
     pub reads: BTreeSet<Hash256>,

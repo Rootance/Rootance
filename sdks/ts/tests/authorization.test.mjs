@@ -134,3 +134,22 @@ test("canonical delegation matches Rust", async () => {
   assert.throws(() => delegation(ctx, site, { ...req, expires: 28811 }));
   assert.throws(() => delegation(ctx, site, { ...req, sessionPublicKey: site.publicKey }));
 });
+
+test("callback and verified token use separate clock samples", async () => {
+  for (const [delay, valid] of [[0, true], [299949, true], [299950, false]]) {
+    let now = 2950;
+    const { client, server, callback } = fixture();
+    const finish = () => client.finish(
+      callback,
+      async (body) => ({ id_token: server.redeem(body, (now = 3050)) }),
+      async (token) => {
+        now += delay;
+        return token;
+      },
+      () => now,
+    );
+    if (valid) assert.equal(await finish(), "subject");
+    else await assert.rejects(finish());
+    await assert.rejects(finish());
+  }
+});

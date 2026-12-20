@@ -4,7 +4,10 @@ mod governance;
 use governance::Effects;
 pub(crate) use governance::GovernanceContext;
 
-type Rows<'a> = OverlayMap<'a, Hash256, AppValue>;
+mod budget;
+pub(crate) use budget::Budget;
+use budget::Metered;
+type Rows<'a, 'b> = Metered<'a, 'b, Hash256, AppValue>;
 type Writes = BTreeMap<Hash256, Option<AppValue>>;
 
 #[derive(Clone, Copy)]
@@ -50,7 +53,7 @@ impl Plan {
         sender: AccountId,
         gas: u64,
         mut next: QvspEconomics,
-        rows: &Rows<'_>,
+        rows: &Rows<'_, '_>,
         writes: Writes,
         effects: Effects,
     ) -> Result<Self, String> {
@@ -115,7 +118,7 @@ impl Plan {
         self,
         accounts: &mut OverlayMap<'_, AccountId, AccountState>,
         dirty: &mut BTreeSet<AccountId>,
-        rows: &mut Rows<'_>,
+        rows: &mut OverlayMap<'_, Hash256, AppValue>,
         economics: &mut Option<QvspEconomics>,
     ) -> Result<(), String> {
         self.effects.settle(self.sender, accounts, dirty)?;
@@ -152,7 +155,7 @@ impl Plan {
 }
 
 fn collection<'a>(
-    rows: &'a Rows<'_>,
+    rows: &'a Rows<'_, '_>,
     target: &CollectionRef,
 ) -> Result<&'a AppCollectionSpec, String> {
     let Some(AppValue::Collection(v)) = rows.get(&target.key()?) else {
@@ -171,7 +174,7 @@ struct Execution<'a, 'b> {
     alg: CosePasskeyAlg,
     q1: bool,
     request: &'a QvspRequest,
-    rows: &'a Rows<'b>,
+    rows: &'a Rows<'a, 'b>,
     deps: Vec<ReadSlot<'a>>,
     pos: Position,
     co_is_pq: &'a dyn Fn(&AccountCoSignerClaim) -> bool,
@@ -183,7 +186,8 @@ impl QvspRequest {
         &self,
         sender: AccountId,
         alg: CosePasskeyAlg,
-        rows: &Rows<'_>,
+        rows: &OverlayMap<'_, Hash256, AppValue>,
+        budget: &Budget,
         economics: Option<QvspEconomics>,
         pos: Position,
         co_is_pq: &dyn Fn(&AccountCoSignerClaim) -> bool,
@@ -191,6 +195,7 @@ impl QvspRequest {
         context: Option<GovernanceContext<'_, '_>>,
     ) -> Result<Plan, String> {
         use QvspAction::*;
+        let rows = &budget.map(rows, |k| *k, AppValue::encode);
         let mut next = economics
             .filter(|e| pos.height >= e.activation_height)
             .ok_or("QVSP inactive")?;
@@ -896,6 +901,7 @@ pub fn quote_owner_inserts_at_rate(
             owner,
             CosePasskeyAlg::MlDsa65PostQuantum,
             &OverlayMap::new(&rows),
+            &Budget::default(),
             Some(economics),
             Position {
                 height,

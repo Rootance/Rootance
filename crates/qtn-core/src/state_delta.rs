@@ -507,6 +507,10 @@ pub struct DacmeAnchor {
     pub strong_beacon: ByteArray<32>,
     #[cbor(key = 4)]
     pub attestors: Vec<crate::shamir::NodeId>,
+    /// Ordered in-bucket handovers. At most one final roster per height.
+    #[cbor(key = 5)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handovers: Vec<(u64, Vec<crate::shamir::NodeId>)>,
 }
 
 /// Temporary encrypted seed pre-commitment stored in `NS_BEACON_BUF` during round `r` collection
@@ -853,7 +857,20 @@ impl GlobalEconomicsState {
             h.validate(self.height, self.last_block_timestamp_ms)?;
         }
         crate::qvsp::check_roster(self.qvsp, self.governed_dacme.as_ref())?;
-        let wire = GlobalEconomicsStateWire {
+        cbor2::to_canonical_vec_into(&self.wire()?, out)
+            .map_err(|e| format!("encode GlobalEconomicsState: {e}"))
+    }
+
+    /// Intermediate overlays can hold a newly opened window or a changed
+    /// principal before end-of-block reward indexing. Measure their wire
+    /// size without imposing finalized-state invariants on the overlay.
+    pub(crate) fn projected_wire_len(&self) -> Result<usize, String> {
+        let n = cbor2::serialized_size(&self.wire()?).map_err(|e| e.to_string())?;
+        Ok(1 + n as usize)
+    }
+
+    fn wire(&self) -> Result<GlobalEconomicsStateWire, String> {
+        Ok(GlobalEconomicsStateWire {
             g0: self.g0.clone(),
             governed_dacme: self.governed_dacme.clone(),
             qvsp: self.qvsp,
@@ -886,9 +903,7 @@ impl GlobalEconomicsState {
             active_beacon_batch_id: self.active_beacon_batch_id,
             frozen_beacon: self.frozen_beacon,
             seeded_beacon_round: self.seeded_beacon_round,
-        };
-        cbor2::to_canonical_vec_into(&wire, out)
-            .map_err(|e| format!("encode GlobalEconomicsState: {e}"))
+        })
     }
 
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, String> {

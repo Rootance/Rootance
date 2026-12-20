@@ -336,6 +336,14 @@ fn mtc(
     a: &User,
     sks: &BTreeMap<u32, ml_dsa_65::PrivateKey>,
 ) -> SignedPasskeyTx {
+    mtc_with_quorum(c, a, sks, 9)
+}
+fn mtc_with_quorum(
+    c: &QuantumTrustChain,
+    a: &User,
+    sks: &BTreeMap<u32, ml_dsa_65::PrivateKey>,
+    quorum: usize,
+) -> SignedPasskeyTx {
     use crate::{
         pki_chain::{DAcmeReplicaAttestation, RootTrack},
         x509::encode_spki_ml_dsa_65,
@@ -344,7 +352,7 @@ fn mtc(
     let sha: [u8; 32] = Sha256::digest(&der).into();
     let attestations = sks
         .iter()
-        .take(9)
+        .take(quorum)
         .map(|(&i, sk)| {
             DAcmeReplicaAttestation::sign_bound(
                 i,
@@ -825,15 +833,78 @@ fn qvsp_g2_decrypt_grant_binds_named_master_subject_path_and_live_status() {
     assert!(check(&c, u[7].0, "escrow/item", false).is_err());
     assert!(check(&c, u[7].0, "escrows/item", true).is_err());
     assert!(check(&c, a.0, "escrow/item", true).is_err());
-    let cancel = team(
+    let prune = |ballot_keys| Cmd::PruneGovernanceProposal {
+        proposal_id: 1,
+        ballot_keys,
+    };
+    let clean = team(
+        &c,
+        a,
+        &u[5],
+        id,
+        prune(vec![governance_ballot_key(1, a.0, VoteRole::Member).into()]),
+    );
+    let mut peer = cold(&c);
+    replay(&mut c, &mut peer, vec![clean]);
+    check(&cold(&c), u[7].0, "escrow/item", true).unwrap();
+    let premature = team(&c, a, &u[5], id, prune(vec![]));
+    rejected(&mut c, premature);
+
+    let mut cfg = g1::config(a);
+    cfg.timelock_delay_ms = 3 * DAY_MS;
+    cfg.permissions_mask |= GOV_ROTATE;
+    cfg.quorum_bps = 5100;
+    cfg.security_veto_guard = Some(VerifyGuard::owner(u[5].0));
+    let action = GovernanceAction::UpdateGovernanceModuleConfig {
+        next_config: Box::new(cfg),
+    };
+    let reference = ProposalRef {
+        proposal_id: 2,
+        action_digest: action.digest().unwrap().into(),
+    };
+    let proposal = team(
         &c,
         a,
         a,
         id,
-        Cmd::VetoOrCancelGovernanceProposal { proposal: p },
+        Cmd::SubmitGovernanceProposal {
+            proposal_id: 2,
+            action: Box::new(action),
+            deposit_gas: 17,
+        },
     );
-    step(&mut c, vec![cancel]).unwrap();
+    step(&mut c, vec![proposal]).unwrap();
+    let ms = c.last_block_timestamp_ms + 3 * DAY_MS + 3_600_000;
+    let vote = team(&c, a, a, id, yes(reference.clone(), VoteRole::Member));
+    step(&mut c, vec![vote]).unwrap();
+    let exec = team(&c, a, a, id, close(reference));
+    at(&mut c, ms, vec![exec]).unwrap();
+    check(&cold(&c), u[7].0, "escrow/item", true).unwrap();
+
+    let updated = |c: &QuantumTrustChain, signer: &User, command| {
+        let mut req = a.request(
+            "dao-config",
+            id,
+            QvspAction::GovernanceV1 {
+                command: Box::new(command),
+            },
+        );
+        req.target.expected_policy_seq = 2;
+        signer.sign(c, nonce(c, signer), req)
+    };
+    let cancel = Cmd::VetoOrCancelGovernanceProposal { proposal: p };
+    let wrong = updated(&c, &u[5], cancel.clone());
+    rejected(&mut c, wrong);
+    let cancel = updated(&c, a, cancel);
+    let mut peer = cold(&c);
+    replay(&mut c, &mut peer, vec![cancel]);
     assert!(check(&cold(&c), u[7].0, "escrow/item", true).is_err());
+    let locked = c.accounts[&a.0].locked_storage_gas;
+    let clean = updated(&c, &u[5], prune(vec![]));
+    step(&mut c, vec![clean]).unwrap();
+    assert!(c.accounts[&a.0].locked_storage_gas < locked);
+    let again = updated(&c, &u[5], prune(vec![]));
+    rejected(&mut c, again);
 }
 
 #[test]
@@ -1022,4 +1093,101 @@ fn qvsp_g2_allowlisted_table_and_pool_spending_use_separate_authority() {
     assert_eq!(cold(&c).accounts[&publisher.0].liquid_uqtn, before + 1);
     let stale = tx(&c, &u[0], close(p));
     rejected(&mut c, stale);
+}
+
+#[test]
+fn qvsp_g2_upgrade_preparation_cannot_count_the_submission_block() {
+    for hotfix in [true, false] {
+        let (mut c, u) = boot();
+        let mut action = upgrade(&c, 1, hotfix, 0);
+        let class = action.class();
+        let Sys::ScheduleProtocolUpgrade { spec, .. } = &mut action else {
+            unreachable!()
+        };
+        spec.activation_height = c.height + 1 + if hotfix { 1 } else { UPGRADE_BLOCKS };
+        let cmd = Cmd::SubmitGovernanceProposal {
+            proposal_id: 1,
+            deposit_gas: class.terms().0,
+            action: Box::new(GovernanceAction::System {
+                system_action: Box::new(action),
+            }),
+        };
+        let bad = if hotfix {
+            council(&c, &u, cmd)
+        } else {
+            tx(&c, &u[0], cmd)
+        };
+        rejected(&mut c, bad);
+    }
+}
+
+#[test]
+fn qvsp_g2_dacme_handover_resamples_at_effective_height() {
+    let (mut c, u) = boot();
+    for (id, range) in [(1, 1..=20), (2, 21..=40), (3, 31..=40)] {
+        let roster: DacmeRoster = range
+            .map(|i| {
+                (
+                    i,
+                    ml_dsa_65::KG::keygen_from_seed(&[i as u8; 32])
+                        .0
+                        .into_bytes()
+                        .into(),
+                )
+            })
+            .collect();
+        let p = open(
+            &mut c,
+            &u,
+            id,
+            Sys::UpdateDacmeOrBeaconRoster {
+                next_dacme_attestor_pks_digest: Some(dacme_commitment(&roster).unwrap()),
+                next_beacon_l1_validators: None,
+                roster_grant_ttl_ms: DAY_MS,
+            },
+        );
+        execute(&mut c, &u, &p);
+        let previous = c.height;
+        let old = c.dacme_subset_at(previous, "one.example").unwrap();
+        let t = tx(
+            &c,
+            &u[6],
+            Cmd::CompleteDacmeRosterUpdate {
+                proposal: p,
+                roster_pks: roster.clone(),
+            },
+        );
+        let mut peer = cold(&c);
+        let mut batch = vec![t.clone()];
+        if id == 1 {
+            // The next transaction must see the same draw as the handover
+            // height, even though its signed challenges name the parent tip.
+            let mut preview = cold(&c);
+            step(&mut preview, vec![t]).unwrap();
+            let keys: BTreeMap<_, _> = preview
+                .dacme_subset_at(preview.height, "mtb.dmsg.net")
+                .unwrap()
+                .into_iter()
+                .take(preview.dacme_quorum())
+                .map(|i| (i, ml_dsa_65::KG::keygen_from_seed(&[i as u8; 32]).1))
+                .collect();
+            assert_eq!(keys.len(), 14);
+            batch.push(mtc_with_quorum(&c, &u[7], &keys, preview.dacme_quorum()));
+        }
+        replay(&mut c, &mut peer, batch);
+        let restored = cold(&c);
+        assert_ne!(c.height % DACME_CHECKPOINT_BLOCKS, 0);
+        for domain in ["one.example", "two.example"] {
+            let ids = restored.dacme_subset_at(c.height, domain).unwrap();
+            assert!(ids.len() >= restored.dacme_quorum());
+            assert!(ids.iter().all(|i| roster.contains_key(i)));
+            assert_eq!(ids, peer.dacme_subset_at(c.height, domain).unwrap());
+        }
+        if id == 1 {
+            assert_eq!(
+                old,
+                restored.dacme_subset_at(previous, "one.example").unwrap()
+            );
+        }
+    }
 }

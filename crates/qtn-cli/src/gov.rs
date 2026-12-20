@@ -270,6 +270,7 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
         expected_instance_id: 0,
         expected_policy_seq: 0,
     };
+    let mut guard = None;
     let command = match sub {
         "install" => Cmd::InstallAppModule {
             config: Box::new(read(args, "--config")?),
@@ -382,6 +383,7 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
                         &chain,
                         ref_for(&descriptor),
                         QvspAction::ManageCollectionBond { amount, withdraw },
+                        None,
                     );
                 }
                 "uninstall" => Cmd::UninstallAppModule,
@@ -419,6 +421,9 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
                     system_proposal(args, sub, state.next_proposal_id)?
                 }
                 "propose" => {
+                    if !system {
+                        guard = Some(state.config.proposer_guard);
+                    }
                     let action = match (
                         get_opt_checked(args, "--memo-sha3")?,
                         get_opt_checked(args, "--action")?,
@@ -473,7 +478,7 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
                             "{}",
                             json!({"height":view.height,"root":hex::encode(view.state_root),"configInstance":p.config_instance,
                             "configVersion":p.config_version,"proposal":id,"actionDigest":hex::encode(*proposal.action_digest),
-                            "action":p.action,"control":p.control,"sealed":p.sealed,"archiveStateKey":p.sealed.as_ref().map(|s|hex::encode(s.request.archive_key())),"status":p.status,"denominator":p.tally.quorum_denominator,"yes":p.tally.yes,
+                            "action":p.action,"grantVeto":p.grant_veto,"control":p.control,"sealed":p.sealed,"archiveStateKey":p.sealed.as_ref().map(|s|hex::encode(s.request.archive_key())),"status":p.status,"denominator":p.tally.quorum_denominator,"yes":p.tally.yes,
                             "no":p.tally.no,"abstain":p.tally.abstain,"noWithVeto":p.tally.veto,"deadlineMs":p.deadline_ms,
                             "executableAfterMs":p.executable_after_unix_ms,"expiresMs":p.expires_ms,"depositGas":p.deposit_gas,"burned":p.burned})
                         );
@@ -541,7 +546,14 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
                             choice: choice(&required(args, "--choice")?)?,
                         },
                         "execute" => Cmd::ExecuteGovernanceProposal { proposal },
-                        "veto" => Cmd::VetoOrCancelGovernanceProposal { proposal },
+                        "veto" => {
+                            guard = if p.live_grant() {
+                                p.grant_veto
+                            } else {
+                                state.config.security_veto_guard
+                            };
+                            Cmd::VetoOrCancelGovernanceProposal { proposal }
+                        }
                         "prune" => {
                             let mut ballot_keys = vec![];
                             if let Some(keys) = get_opt_checked(args, "--ballot-keys")? {
@@ -567,6 +579,13 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
     } else {
         command
     };
+    if matches!(&command, Cmd::SubmitGovernanceProposal { action, .. }
+        | Cmd::SubmitSealedGovernanceProposal { action, .. }
+        if matches!(action.as_ref(), GovernanceAction::System { system_action }
+            if matches!(system_action.as_ref(), SystemGovAction::ScheduleProtocolUpgrade { .. })))
+    {
+        eprintln!("Upgrade preparation starts at execution. Allow extra blocks for voting and faster block production or execution may fail.");
+    }
     submit(
         args,
         url,
@@ -575,7 +594,51 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
         QvspAction::GovernanceV1 {
             command: Box::new(command),
         },
+        guard.as_ref(),
     )
+}
+
+fn check_read_slots(request: &QvspRequest, guard: &VerifyGuard) -> Result<(), String> {
+    for node in &guard.nodes {
+        let GuardNode::DepRecordActive {
+            dep_idx,
+            expected_ns_owner,
+            expected_collection_slug,
+            expected_instance_id,
+            expected_policy_seq,
+            pinned_record_key,
+            ..
+        } = node
+        else {
+            continue;
+        };
+        let index = usize::from(*dep_idx);
+        // Guards may have alternatives with absent slots. Once supplied,
+        // each reference must pin the exact requested table and key.
+        let Some(col) = request.read_collections.get(index) else {
+            continue;
+        };
+        if col.ns_owner
+            != *expected_ns_owner
+                .as_ref()
+                .unwrap_or(&request.target.ns_owner)
+            || col.collection_slug != *expected_collection_slug
+            || col.expected_instance_id != *expected_instance_id
+            || (*expected_policy_seq != 0 && col.expected_policy_seq != *expected_policy_seq)
+        {
+            return Err(format!(
+                "wrong collection or stale policy in dependency {index}"
+            ));
+        }
+        if let Some(key) = pinned_record_key {
+            if request.projection.read_deps.get(index).map(|v| **v)
+                != Some(col.record_key(FORMAL_SLOT, key)?)
+            {
+                return Err(format!("wrong record in dependency {index}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn submit(
@@ -584,6 +647,7 @@ fn submit(
     chain: &str,
     target: CollectionRef,
     action: QvspAction,
+    guard: Option<&VerifyGuard>,
 ) -> Result<(), String> {
     let key = KeyFile::load(&required(args, "--key")?)?;
     let sender = key.account_id()?;
@@ -604,10 +668,17 @@ fn submit(
         } else {
             Default::default()
         },
-        read_collections: vec![],
+        read_collections: if get_opt_checked(args, "--read-collections")?.is_some() {
+            read(args, "--read-collections")?
+        } else {
+            vec![]
+        },
         max_debit_gas: number(args, "--max-gas")?,
     };
     request.access_set(sender)?;
+    if let Some(guard) = guard {
+        check_read_slots(&request, guard)?;
+    }
     let mut tx = key.sign_passkey_tx_payload(
         chain,
         nonce,
@@ -779,4 +850,70 @@ fn qvsp_g1_cli_pins_roles_and_rejects_unavailable_modes() {
     assert!(same_root(&view, &next).is_err());
     view.state_root = next.state_root;
     same_root(&view, &next).unwrap();
+}
+
+#[test]
+fn qvsp_g1_cli_propose_and_veto_pin_read_slots() {
+    let sender = AccountId::from_u128(1 << 72);
+    let target = CollectionRef {
+        ns_owner: NamespaceOwner::Account {
+            owner_account: sender,
+        },
+        collection_slug: "dao-config".into(),
+        expected_instance_id: 8,
+        expected_policy_seq: 2,
+    };
+    let members = CollectionRef {
+        collection_slug: "members".into(),
+        expected_instance_id: 2,
+        ..target.clone()
+    };
+    let guard = VerifyGuard {
+        nodes: vec![GuardNode::DepRecordActive {
+            dep_idx: 0,
+            expected_ns_owner: None,
+            expected_collection_slug: "members".into(),
+            expected_instance_id: 2,
+            expected_policy_seq: 2,
+            pinned_record_key: Some(sender.as_bytes().to_vec().into()),
+            expected_schema_id: None,
+        }],
+    };
+    let action = GovernanceAction::Signaling {
+        memo_digest: [1; 32].into(),
+    };
+    let proposal = ProposalRef {
+        proposal_id: 1,
+        action_digest: action.digest().unwrap().into(),
+    };
+    for command in [
+        Cmd::SubmitGovernanceProposal {
+            proposal_id: 1,
+            action: Box::new(action),
+            deposit_gas: 10,
+        },
+        Cmd::VetoOrCancelGovernanceProposal { proposal },
+    ] {
+        let mut req = QvspRequest {
+            target: target.clone(),
+            action: QvspAction::GovernanceV1 {
+                command: Box::new(command),
+            },
+            projection: QvspTxProjection {
+                read_deps: vec![members.record_key(0, sender.as_bytes()).unwrap().into()],
+                ..Default::default()
+            },
+            read_collections: vec![],
+            max_debit_gas: 100,
+        };
+        assert!(req.access_set(sender).is_err());
+        req.read_collections.push(members.clone());
+        req.access_set(sender).unwrap();
+        check_read_slots(&req, &guard).unwrap();
+        req.read_collections[0].expected_policy_seq -= 1;
+        assert!(check_read_slots(&req, &guard).is_err());
+        req.read_collections.insert(0, target.clone());
+        req.projection.read_deps.insert(0, [7; 32].into());
+        assert!(check_read_slots(&req, &guard).is_err());
+    }
 }

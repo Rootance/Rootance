@@ -1,5 +1,6 @@
 //! Offline verification of a reviewed G0 cutover. This command never
-//! changes node state, writes an upgrade plan or reads a signing key.
+//! changes node state or reads a signing key. An optional output packages
+//! the audited mapping and detached validator votes for a cold restart.
 use super::{get_opt_checked, parse_account_id, parse_qtn_to_uqtn};
 use qtn_core::{
     chain_kernel::{ChainLedgerSnapshot, SystemPrimitivePayload as P},
@@ -69,7 +70,55 @@ pub(super) fn audit(args: &[String]) -> Result<Value, String> {
         .parse()
         .map_err(|_| "invalid activation height")?;
     let snapshot: ChainLedgerSnapshot = from_compact_slice(&bytes)?;
-    review(&snapshot, &mapping, height)
+    let mut result = review(&snapshot, &mapping, height)?;
+    match (
+        get_opt_checked(args, "--genesis-digest")?,
+        get_opt_checked(args, "--out")?,
+    ) {
+        (None, None) if get_opt_checked(args, "--votes")?.is_none() => {}
+        (Some(digest), Some(path)) if height > 1 => {
+            use qtn_core::stake::G0Approval;
+            use std::io::Write;
+            let genesis: [u8; 32] = hex::decode(digest)
+                .map_err(|e| e.to_string())?
+                .try_into()
+                .map_err(|_| "expected 32-byte genesis digest")?;
+            let sources = cbor2::from_slice(&mapping).map_err(|e| e.to_string())?;
+            let mut snapshot = snapshot;
+            let audit = snapshot.review_g0(height, &sources)?;
+            snapshot.schedule_g0(height, sources, *audit.digest)?;
+            let mut envelope = G0Approval {
+                genesis: genesis.into(),
+                plan: *snapshot.g0_cutover.ok_or("missing G0 plan")?,
+                votes: Default::default(),
+            };
+            if let Some(files) = get_opt_checked(args, "--votes")? {
+                for item in files.split(',') {
+                    let (id, file) = item.split_once('=').ok_or("expected voter=file")?;
+                    let id: u32 = id.parse().map_err(|_| "invalid validator number")?;
+                    let bytes = fs::read(file).map_err(|e| e.to_string())?;
+                    if !(1..=64).contains(&id)
+                        || !(1..=4096).contains(&bytes.len())
+                        || envelope.votes.insert(id, bytes.into()).is_some()
+                    {
+                        return Err("invalid or duplicate G0 voter".into());
+                    }
+                }
+            }
+            result["approvalDigest"] = json!(hex::encode(envelope.digest()?));
+            result["attachedVotes"] = json!(envelope.votes.len());
+            let bytes = cbor2::to_canonical_vec(&envelope).map_err(|e| e.to_string())?;
+            fs::File::create_new(path)
+                .and_then(|mut f| f.write_all(&bytes))
+                .map_err(|e| e.to_string())?;
+        }
+        _ => {
+            return Err(
+                "for H > 1 supply both --genesis-digest and --out with optional --votes".into(),
+            )
+        }
+    }
+    Ok(result)
 }
 
 #[test]

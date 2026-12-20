@@ -1547,7 +1547,7 @@ fn handle_validator_rpc_connection(
         ("GET", p) if p.starts_with("/rpc/app/") || p.starts_with("/chain/app/") => {
             use qtn_core::qvsp::{AppAnchor, AppProof, AppQuery};
             let path = p.split_once("/app/").unwrap().1;
-            let keys = match AppQuery::parse(path).and_then(|q| q.state_keys()) {
+            let keys = match AppQuery::proof_keys(path) {
                 Ok(keys) => keys,
                 Err(e) => return write_json(stream, 400, "Bad Request", json!({"error":e})),
             };
@@ -1557,11 +1557,16 @@ fn handle_validator_rpc_connection(
             };
             let cbor = wants_cbor(&req);
             let result = (|| -> Result<Vec<u8>, String> {
+                let rows = query_archive_blocking(archive, |tx| {
+                    ArchiveRequest::ProveStateMany(keys.clone(), tx)
+                })
+                .ok_or("state proof unavailable")?;
+                if rows.len() != keys.len() {
+                    return Err("incomplete QVSP batch".into());
+                }
                 let mut common = None;
-                let mut paths = Vec::new();
-                for key in keys {
-                    let r = query_archive_blocking(archive, |tx| ArchiveRequest::ProveState(key, tx))
-                        .ok_or("state proof unavailable")?;
+                let mut paths = Vec::with_capacity(keys.len());
+                for (key, r) in keys.into_iter().zip(rows) {
                     if r.state_key != key || common.as_ref().is_some_and(|a| a != &r.anchor) {
                         return Err("QVSP commit changed during proof assembly".into());
                     }
@@ -3371,6 +3376,26 @@ mod tests {
                 {
                     use qtn_core::qvsp::{AppProof, AppQuery, AppRecordState};
                     let query = AppQuery::parse(&format!("record/self:{val_acct}/rpc/2a/proof")).unwrap();
+                    let mut batch = vec![query.clone()];
+                    for i in 0u8..16 {
+                        batch.push(AppQuery { key: Some(vec![i].into()), ..query.clone() });
+                    }
+                    let path = format!("{}?format=cbor", AppQuery::batch_path(&batch).unwrap());
+                    let (code, _, _, bytes) = forward_http_once(
+                        &gw_clone, "GET", &path, "", &[], Duration::from_secs(5),
+                    ).unwrap();
+                    assert_eq!(code, 200);
+                    let bundle: AppProof = cbor2::from_slice(&bytes).unwrap();
+                    assert_eq!(bundle.paths.len(), 35);
+                    let mut truncated = bundle.clone();
+                    truncated.paths.pop();
+                    assert!(truncated.split_batch(&batch).is_err());
+                    let pieces = bundle.split_batch(&batch).unwrap();
+                    for (i, (q, proof)) in batch.iter().zip(pieces).enumerate() {
+                        let view = proof.verify(q, &chain_id_for_rpc, &trust).unwrap();
+                        assert_eq!(view.height, 2);
+                        assert_eq!(view.formal.is_some(), i == 0);
+                    }
                     for (host, suffix) in [(&gw_clone, "?format=cbor"), (&addr_clone, "")] {
                         let path = format!("{}{suffix}", query.path().unwrap());
                         let (code, _, _, bytes) = forward_http_once(

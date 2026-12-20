@@ -378,11 +378,13 @@ impl Execution<'_, '_> {
                 } else {
                     now
                 };
-                let boundary = spec.boundary(self.pos.height, time, *hotfix)?;
+                // Voting cannot close in the submission block.
+                let height = add(self.pos.height, u64::from(preview))?;
+                let boundary = spec.boundary(height, time, *hotfix)?;
                 let plan = UpgradePlan {
                     spec: spec.clone(),
                     proposal_id: p.id,
-                    executed_height: self.pos.height,
+                    executed_height: height,
                     executed_ms: time,
                     hotfix: *hotfix,
                     cancelled: false,
@@ -425,6 +427,7 @@ impl Execution<'_, '_> {
         let unlock = add(deadline, delay)?;
         let mut p = GovernanceProposal {
             sealed: None,
+            grant_veto: None,
             id,
             config_instance: g.first_instance,
             config_version: 1,

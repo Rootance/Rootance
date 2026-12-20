@@ -11,18 +11,18 @@ mod system;
 use ModuleRole as Role;
 
 pub(crate) struct GovernanceContext<'a, 'b> {
-    pub accounts: &'a OverlayMap<'b, AccountId, AccountState>,
-    pub stake: &'a OverlayMap<'b, StakeKey, StakeRow>,
+    pub accounts: Metered<'a, 'b, AccountId, AccountState>,
+    pub stake: Metered<'a, 'b, StakeKey, StakeRow>,
     pub header: Option<&'a mut G0Header>,
     pub cutover: Option<&'a StakeCutover>,
-    pub committees: &'a OverlayMap<'b, ThresholdKeySlot, CommitteeEpochState>,
-    pub registrations: &'a OverlayMap<'b, AccountId, L2SignerRegistration>,
+    pub committees: Metered<'a, 'b, ThresholdKeySlot, CommitteeEpochState>,
+    pub registrations: Metered<'a, 'b, AccountId, L2SignerRegistration>,
     pub gas_target: u64,
     pub beacon_busy: bool,
     pub chain: &'a str,
     pub directory: Option<&'a crate::state_delta::VetKdDirectorySummary>,
-    pub masters: &'a OverlayMap<'b, Hash256, crate::state_delta::VetKdMasterRecord>,
-    pub beacon: &'a OverlayMap<'b, Hash256, crate::state_delta::BeaconNamespaceEntry>,
+    pub masters: Metered<'a, 'b, Hash256, crate::state_delta::VetKdMasterRecord>,
+    pub beacon: Metered<'a, 'b, Hash256, crate::state_delta::BeaconNamespaceEntry>,
 }
 
 #[derive(Default)]
@@ -35,6 +35,31 @@ pub(super) struct Effects {
     pub(super) protocol: ProtocolChanges,
 }
 impl Effects {
+    pub(super) fn affected_accounts(&self) -> BTreeSet<AccountId> {
+        let mut ids = BTreeSet::new();
+        if let Some((id, _, _)) = self.release {
+            ids.insert(id);
+        }
+        if let Some(id) = self.refund_pulse {
+            ids.insert(id);
+        }
+        if let Some((from, to, _)) = self.payment {
+            ids.extend([from, to]);
+        }
+        if let Some((id, _, _)) = self.credentials {
+            ids.insert(id);
+        }
+        ids
+    }
+    pub(super) fn credential_growth(&self, id: AccountId) -> Result<usize, String> {
+        if let Some((owner, keys, _)) = &self.credentials {
+            if *owner == id {
+                let map: BTreeMap<_, _> = keys.iter().map(|k| (&k.cred_id, k)).collect();
+                return Ok(encode(&map)?.len());
+            }
+        }
+        Ok(0)
+    }
     pub(super) fn release_amount(&self) -> Result<u64, String> {
         add(
             self.release.map_or(0, |(_, n, _)| n),
@@ -203,7 +228,7 @@ fn row_key(s: &AppCollectionSpec, key: &[u8]) -> Result<Hash256, String> {
     app_record_state_key(&s.ns_owner, &s.collection_slug, FORMAL_SLOT, key)
 }
 fn get<'a>(
-    rows: &'a Rows<'_>,
+    rows: &'a Rows<'_, '_>,
     s: &AppCollectionSpec,
     key: &[u8],
 ) -> Result<Option<&'a AppRecordValueWire>, String> {
@@ -213,7 +238,11 @@ fn get<'a>(
         _ => Err("invalid governance row".into()),
     }
 }
-fn stored(rows: &Rows<'_>, s: &AppCollectionSpec, key: &[u8]) -> Result<AppStateRecord, String> {
+fn stored(
+    rows: &Rows<'_, '_>,
+    s: &AppCollectionSpec,
+    key: &[u8],
+) -> Result<AppStateRecord, String> {
     get(rows, s, key)?
         .map(|r| r.record.clone())
         .ok_or_else(|| "missing governance row".into())
@@ -736,7 +765,7 @@ impl Execution<'_, '_> {
         action: &GovernanceAction,
         writes: &mut Writes,
         effects: &mut Effects,
-        preview: bool,
+        preview_at: Option<u64>,
     ) -> Result<(), String> {
         use GovernanceAction::*;
         state.permits(&spec.ns_owner, action)?;
@@ -859,7 +888,7 @@ impl Execution<'_, '_> {
                     }
                     _ => return Err("unsupported G1 action".into()),
                 };
-                if preview {
+                if let Some(dispatch_ms) = preview_at {
                     // Reject a TTL that cannot survive even the earliest dispatch.
                     if let QvspAction::PutAppRecord { value }
                     | QvspAction::StageAppRecord { value } = &op
@@ -868,17 +897,14 @@ impl Execution<'_, '_> {
                             MutationMode::TimelockStaged { delay_ms } => delay_ms,
                             _ => 0,
                         };
-                        let earliest = add(
-                            add(self.pos.timestamp_ms, state.config.voting_period_ms)?,
-                            add(state.config.timelock_delay_ms, delay)?,
-                        )?;
+                        let earliest = add(dispatch_ms, delay)?;
                         if value.expires_at_unix_ms != 0 && value.expires_at_unix_ms <= earliest {
                             return Err("target expires before governance dispatch".into());
                         }
                     }
                 }
                 self.record(&op, &mut t, writes, true)?;
-                if preview {
+                if preview_at.is_some() {
                     for v in writes.values().flatten() {
                         let mut wide = v.clone();
                         match &mut wide {
@@ -933,21 +959,16 @@ impl Execution<'_, '_> {
         {
             return Err("bad proposal id, deposit or pending configuration".into());
         }
-        self.dispatch(
-            ctx,
-            next,
-            state,
-            spec,
-            action,
-            &mut Writes::new(),
-            &mut Effects::default(),
-            true,
-        )?;
         let start = self.pos.timestamp_ms;
         let deadline = add(start, c.voting_period_ms)?;
         let after = add(deadline, c.timelock_delay_ms)?;
         let mut p = GovernanceProposal {
             sealed: None,
+            grant_veto: if matches!(action, GovernanceAction::SignalingOrDecryptGrant { .. }) {
+                c.security_veto_guard.clone()
+            } else {
+                None
+            },
             id,
             config_instance: spec.instance_id,
             config_version: spec.policy_seq,
@@ -982,6 +1003,20 @@ impl Execution<'_, '_> {
             },
         };
         self.prepare_seal(next, ctx, &mut p, c.allow_sealed_ballots)?;
+        let earliest = match p.sealed.as_deref() {
+            Some(seal) => seal.window(p.deadline_ms)?.1,
+            None => p.executable_after_unix_ms,
+        };
+        self.dispatch(
+            ctx,
+            next,
+            state,
+            spec,
+            action,
+            &mut Writes::new(),
+            &mut Effects::default(),
+            Some(earliest),
+        )?;
         match &c.weight_source {
             VoteWeightSource::FixedAccountWeights { weights } => {
                 p.tally.quorum_denominator = weights.values().try_fold(0, |n, w| add(n, *w))?
@@ -1056,7 +1091,10 @@ impl Execution<'_, '_> {
             descriptor(writes, s)?;
         }
         let k = p.id.to_be_bytes();
-        if p.ballot_rows == 0 {
+        if p.live_grant() && keys.is_empty() {
+            return Err("cancel grant before removing proposal".into());
+        }
+        if p.ballot_rows == 0 && !p.live_grant() {
             self.change(writes, proposals, &k, None)
         } else {
             self.put(
@@ -1155,7 +1193,7 @@ impl Execution<'_, '_> {
             p.status = GOV_TIMELOCK;
             return Ok(());
         } else {
-            self.dispatch(ctx, next, state, spec, &p.action, writes, effects, false)?;
+            self.dispatch(ctx, next, state, spec, &p.action, writes, effects, None)?;
             if let GovernanceAction::UpdateGovernanceModuleConfig { next_config } = &p.action {
                 if state.open_proposals != 1 || !state.config_pending {
                     return Err("busy governance instance".into());
@@ -1321,9 +1359,11 @@ impl Execution<'_, '_> {
                     &proposals,
                     &proposal.proposal_id.to_be_bytes(),
                 )?)?;
+                let cancel_grant =
+                    p.live_grant() && matches!(cmd, Cmd::VetoOrCancelGovernanceProposal { .. });
                 if p.reference()? != *proposal
                     || p.config_instance != config.instance_id
-                    || p.config_version != config.policy_seq
+                    || (!cancel_grant && p.config_version != config.policy_seq)
                 {
                     return Err("terminal or stale proposal".into());
                 }
@@ -1369,18 +1409,11 @@ impl Execution<'_, '_> {
                         ctrl.delivered = true;
                     }
                     state.open_proposals = adjust(state.open_proposals, 1, 0)?;
-                } else if p.status == GOV_EXECUTED
-                    && matches!(p.action, GovernanceAction::SignalingOrDecryptGrant { .. })
-                    && matches!(cmd, Cmd::VetoOrCancelGovernanceProposal { .. })
-                {
+                } else if cancel_grant {
                     p.status = GOV_CANCELLED;
                     self.proposal_guard(
                         &config,
-                        state
-                            .config
-                            .security_veto_guard
-                            .as_ref()
-                            .ok_or("missing veto guard")?,
+                        p.grant_veto.as_ref().ok_or("missing veto guard")?,
                         GuardRole::Veto,
                         &p,
                     )?;

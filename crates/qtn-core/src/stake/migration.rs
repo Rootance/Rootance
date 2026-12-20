@@ -142,6 +142,60 @@ fn validate_tranches(
     }
     Ok(())
 }
+/// Out-of-band, quorum-approved cutover for an existing validator ledger.
+/// Signatures use the one-based ordering of the pinned genesis validators.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct G0Approval {
+    #[cbor(key = 1)]
+    pub genesis: ByteArray<32>,
+    #[cbor(key = 2)]
+    pub plan: StakeCutover,
+    #[cbor(key = 3)]
+    pub votes: BTreeMap<u32, serde_bytes::ByteBuf>,
+}
+
+impl G0Approval {
+    pub const PURPOSE: &'static str = "G0Cutover";
+    pub fn digest(&self) -> Result<[u8; 32], String> {
+        let mut h = Sha3_256::new();
+        h.update(b"QTN-G0-APPROVAL-V1|");
+        h.update(*self.genesis);
+        h.update(*self.plan.commitment()?);
+        Ok(h.finalize().into())
+    }
+    pub fn verify(
+        bytes: &[u8],
+        genesis: [u8; 32],
+        validators: &[[u8; crate::ring::PK_BYTES]],
+    ) -> Result<Self, String> {
+        if bytes.len() > 1024 * 1024
+            || validators.is_empty()
+            || validators.len() > 64
+            || validators.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err("invalid G0 envelope or validator set".into());
+        }
+        let v: Self = cbor2::from_slice(bytes).map_err(|e| e.to_string())?;
+        if *v.genesis != genesis
+            || v.plan.height < 2
+            || *v.plan.parent == [0; 32]
+            || v.votes.len() < crate::chain_kernel::bft_quorum(validators.len())
+            || encode(&v.plan)?.len() > 256 * 1024
+            || encode(&v)? != bytes
+        {
+            return Err("untrusted or noncanonical G0 cutover".into());
+        }
+        let digest = v.digest()?;
+        for (&id, signature) in &v.votes {
+            let pk = validators
+                .get(id.checked_sub(1).ok_or("invalid voter")? as usize)
+                .ok_or("unknown G0 voter")?;
+            crate::p2p_node::verify_threshold_vote(id, Self::PURPOSE, &digest, signature, pk)?;
+        }
+        Ok(v)
+    }
+}
+
 impl StakeCutover {
     pub(crate) fn commitment(&self) -> Result<ByteArray<32>, String> {
         let mut h = Sha3_256::new();
@@ -614,6 +668,20 @@ impl ChainLedgerSnapshot {
                 return Err("G0 edge sums mismatch".into());
             }
             s.l1_self_warmup.validate(s.l1_self_bond_uqtn, day)?;
+            if let Some(pending) = s.pending_system {
+                let today = s
+                    .l1_self_warmup
+                    .slots
+                    .last()
+                    .filter(|(d, _)| *d == day)
+                    .map_or(0, |(_, n)| *n);
+                if pending.new_bond > today
+                    || pending.parent_l1 < s.outbound_delegated_uqtn
+                    || self.pending_system_ops.is_empty()
+                {
+                    return Err("invalid pending G0 weight change".into());
+                }
+            }
             totals
                 .global
                 .adjust(s.l1_self_bond_uqtn, &s.l1_self_warmup, day, true)?;

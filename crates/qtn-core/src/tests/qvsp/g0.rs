@@ -594,3 +594,61 @@ fn qvsp_g0_action_wire_and_signing_vectors() {
         assert_eq!(hex::encode(tx.signing_digest()),digest);
     }
 }
+
+#[test]
+fn qvsp_g0_system_weights_wait_for_the_executing_block() {
+    let (mut c, u) = setup(2, true);
+    let mapping = mapped(&c);
+    enable(&mut c, mapping);
+    let midnight = (DAY + 1) * DAY_MS;
+    at(&mut c, midnight - 2000, vec![]).unwrap();
+    let mut peer = cold(&c);
+    let newcomer = User::fund(&mut c, 981);
+    let mut c = cold(&c); // persist the unsealed journal too
+    let amount = 20 * MICRO_QTN;
+    let ms = midnight + 3_600_000;
+    let bond = tx(
+        &c,
+        &u[0],
+        1,
+        P::BondStake {
+            amount_uqtn: amount,
+        },
+    );
+    let before = c.v8_state_root();
+    assert!(at(&mut c, ms, vec![bond.clone(), bond.clone()]).is_err());
+    assert_eq!(c.v8_state_root(), before);
+    let block = at(&mut c, ms, vec![bond]).unwrap();
+    let header = block.to_standalone_simplex_header(
+        c.latest_strong_beacon,
+        c.latest_strong_beacon_round,
+        None,
+    );
+    peer.replay_canonical_block(
+        &StoredCanonicalBlock::from_finalized(header, &block, "g0"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(c.v8_state_root(), peer.v8_state_root());
+    for id in [u[0].0, newcomer.0] {
+        let sheet = c.accounts[&id].stake_sheet.as_ref().unwrap();
+        assert_eq!(sheet.l1_self_warmup.slots, vec![((DAY + 1) as u32, amount)]);
+        assert!(sheet.pending_system.is_none());
+    }
+    assert_eq!(
+        c.staking_reward_balance(&newcomer.0)
+            .unwrap()
+            .validator_uqtn,
+        0
+    );
+    assert_eq!(
+        c.staking_reward_balance(&u[0].0).unwrap(),
+        c.staking_reward_balance(&u[1].0).unwrap()
+    );
+    solvency(&cold(&c));
+    let next = User::fund(&mut c, 982);
+    let same = at(&mut c, ms + 1, vec![]).unwrap();
+    assert_eq!(same.emission_slots, 0);
+    assert_eq!(c.staking_reward_balance(&next.0).unwrap().validator_uqtn, 0);
+    solvency(&cold(&c));
+}

@@ -112,6 +112,7 @@ fn register(
             pq_lock: true,
             credential: PasskeyCredential {
                 cred_id: "member".into(),
+                webauthn_rp_id_sha256: None,
                 alg,
                 public_key_bytes: key.raw_pk_bytes().to_vec().into(),
             },
@@ -242,6 +243,7 @@ pub(crate) async fn certified_worker(
         attestors: BTreeMap::new(),
         digest: parent,
         landmark_wots: None,
+        q3: None,
     }));
     let mut store = QtnStorageEngine::open_simulation(ctx.child("ledger"), "maintenance-ledger")
         .await

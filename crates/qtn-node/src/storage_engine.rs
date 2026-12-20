@@ -125,6 +125,7 @@ const META_PREFIX_ANCHOR: u8 = 1;
 const META_PREFIX_GENESIS_DIGEST: u8 = 2;
 const META_PREFIX_MTC_AUX: u8 = 3;
 const META_PREFIX_LANDMARK: u8 = 4;
+const META_PREFIX_G0: u8 = 5;
 
 fn meta_landmark_index_key() -> U64 {
     U64::new(META_PREFIX_LANDMARK, 0)
@@ -2406,6 +2407,118 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         &self,
         chain: &mut QuantumTrustChain,
     ) -> Result<Option<CommitAnchor>, String> {
+        if self
+            .try_head_meta_ref()?
+            .get(&U64::new(META_PREFIX_G0, 0))
+            .is_some()
+        {
+            return Err("validator keys required to restore a G0 approval".into());
+        }
+        self.restore_with_plan(chain, None).await
+    }
+
+    /// Keep the signed genesis immutable. A separate, atomically synced
+    /// authorization is rechecked against the pinned voters on every boot.
+    pub async fn restore_validator_state(
+        &mut self,
+        chain: &mut QuantumTrustChain,
+        genesis: [u8; 32],
+        validators: &[[u8; qtn_core::ring::PK_BYTES]],
+        import: Option<&[u8]>,
+        withdraw: Option<[u8; 32]>,
+    ) -> Result<Option<CommitAnchor>, String> {
+        use qtn_core::stake::G0Approval;
+        let key = U64::new(META_PREFIX_G0, 0);
+        let saved = self.try_head_meta_ref()?.get(&key).cloned();
+        if import.is_some() && withdraw.is_some() {
+            return Err("choose one G0 operation".into());
+        }
+        let Some(bytes) = saved.as_deref().or(import) else {
+            if withdraw.is_some() {
+                return Err("no G0 approval to withdraw".into());
+            }
+            return self.restore_chain_state(chain).await;
+        };
+        if self
+            .try_head_meta_ref()?
+            .get(&meta_genesis_digest_key())
+            .map(Vec::as_slice)
+            != Some(genesis.as_slice())
+        {
+            return Err("G0 genesis differs from durable genesis".into());
+        }
+        let approval = G0Approval::verify(bytes, genesis, validators)?;
+        let digest = approval.digest()?;
+        if let Some(other) = import.filter(|_| saved.is_some()) {
+            if G0Approval::verify(other, genesis, validators)?.digest()? != digest {
+                return Err("conflicting G0 approval".into());
+            }
+        }
+        let head = self
+            .commit_anchor
+            .as_ref()
+            .ok_or("G0 import requires durable H-1")?;
+        let at_parent = head.height.checked_add(1) == Some(approval.plan.height)
+            && head.header_hash == approval.plan.parent;
+        if (saved.is_none() && !at_parent)
+            || (withdraw.is_some() && (!at_parent || withdraw != Some(digest)))
+        {
+            return Err("G0 import or withdrawal requires the exact approved H-1 parent".into());
+        }
+        if at_parent && withdraw.is_none() {
+            use qtn_core::chain_kernel::{derive_account_id, CosePasskeyAlg};
+            for key in validators {
+                let id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, key, 0);
+                if approval
+                    .plan
+                    .mapping
+                    .accounts
+                    .get(&id)
+                    .is_none_or(|s| s.l1_self == 0)
+                {
+                    return Err("G0 plan missing validator L1 bond".into());
+                }
+            }
+        }
+        let plan = if withdraw.is_some() {
+            None
+        } else {
+            Some(&approval.plan)
+        };
+        // Restore validates the mapping on H-1 and the committed plan digest
+        // from H onward. Never publish metadata on a failed reconciliation.
+        let restored = self.restore_with_plan(chain, plan).await?;
+        if at_parent && withdraw.is_none() {
+            let mapping = &approval.plan.mapping;
+            for (&id, reg) in &chain.l2_signers {
+                if reg.active
+                    && mapping
+                        .accounts
+                        .get(&id)
+                        .is_none_or(|s| s.l2_self < qtn_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN)
+                {
+                    return Err("G0 plan missing active signer L2 bond".into());
+                }
+            }
+        }
+        if saved.is_none() || withdraw.is_some() {
+            let meta = self.head_meta.as_mut().ok_or("missing G0 metadata")?;
+            if withdraw.is_some() {
+                meta.remove(&key);
+            } else {
+                meta.put(key, bytes.to_vec());
+            }
+            self.head_dirty = true;
+            self.flush_head().await?;
+        }
+        Ok(restored)
+    }
+
+    async fn restore_with_plan(
+        &self,
+        chain: &mut QuantumTrustChain,
+        plan: Option<&qtn_core::stake::StakeCutover>,
+    ) -> Result<Option<CommitAnchor>, String> {
         let db = self.try_db_ref()?;
         let Some(anchor) = self.commit_anchor.clone() else {
             return Ok(None);
@@ -2413,9 +2526,15 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         if anchor.height == 0 && db.is_empty() {
             return Ok(None);
         }
-        let static_anchor = self
+        let mut static_anchor = self
             .genesis_static_anchor()?
             .ok_or("corrupt store: CommitAnchor exists without GenesisStaticAnchor in HeadMeta")?;
+        if let Some(plan) = plan {
+            if static_anchor.g0_cutover.is_some() {
+                return Err("G0 already pinned in genesis".into());
+            }
+            static_anchor.g0_cutover = Some(Box::new(plan.clone()));
+        }
 
         let mut entries: Vec<([u8; 32], Vec<u8>)> = Vec::new();
         {

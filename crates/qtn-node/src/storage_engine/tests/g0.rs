@@ -483,3 +483,179 @@ fn check_restart(wave: u8) {
         );
     });
 }
+
+#[test]
+fn qvsp_g0_approved_existing_ledger_cutover_restarts_and_withdraws_only_before_h() {
+    use crate::mldsa_scheme::MlDsa65PrivateKey;
+    use qtn_core::p2p_node::sign_threshold_vote;
+    deterministic::Runner::seeded(701).start(|context| async move {
+        let mut chain = make_small_chain(40);
+        let mut signers: Vec<_> = (1..=4)
+            .map(|i| MlDsa65PrivateKey::from_seed_bytes([i; 32]))
+            .collect();
+        signers.sort_by_key(|k| *k.raw_pk_bytes());
+        let validators: Vec<_> = signers.iter().map(|k| *k.raw_pk_bytes()).collect();
+        let mut mapping = StakeMapping::default();
+        for key in &validators {
+            let alg = CosePasskeyAlg::MlDsa65PostQuantum;
+            let account = derive_account_id(alg, key, 0);
+            chain
+                .apply_system_op(SystemOp::RegisterAccount {
+                    account,
+                    add_bond_uqtn: 20 * MICRO_QTN,
+                    add_liquid_uqtn: 0,
+                    credential: PasskeyCredential {
+                        cred_id: "validator".into(),
+                        alg,
+                        public_key_bytes: key.to_vec().into(),
+                        webauthn_rp_id_sha256: None,
+                    },
+                    derivation_nonce: 0,
+                    pq_lock: true,
+                })
+                .unwrap();
+            mapping.accounts.insert(
+                account,
+                StakeSources {
+                    l1_self: 20 * MICRO_QTN,
+                    ..Default::default()
+                },
+            );
+        }
+        chain.pending_system_ops.clear();
+        let genesis = [37; 32];
+        let mut store = QtnStorageEngine::open_simulation(context.child("initial"), "upgrade")
+            .await
+            .unwrap();
+        store.seed_genesis_if_empty(&chain, genesis).await.unwrap();
+        let original = chain.export_genesis_static_anchor();
+        let mut parent = genesis;
+        let mut approved = None;
+        for h in [1, 2] {
+            let prepared = chain
+                .prepare_simplex_block(
+                    AccountId::GATEWAY_PROPOSER,
+                    h,
+                    h * 2000,
+                    h,
+                    [9; 32],
+                    vec![],
+                    vec![],
+                )
+                .unwrap();
+            let (token, roots) = store
+                .prepare_speculative_block(parent, h, prepared.state_delta())
+                .await
+                .unwrap();
+            let (block, delta) = chain
+                .finalize_prepared_simplex_block(prepared, Some(roots))
+                .unwrap();
+            let mut header = block.to_standalone_simplex_header([0; 32], 0, None);
+            header.parent_header_log_root = ByteArray::new(store.header_log().root_hash());
+            let digest = header.simplex_digest();
+            store
+                .register_speculative_block(token, digest, block.header_hash())
+                .unwrap();
+            store
+                .commit_block(
+                    FinalizedBlockArchive {
+                        ledger_block: &block,
+                        simplex_digest: digest,
+                        simplex_block: b"g0",
+                        certificate: b"cert",
+                        certified_digest: digest,
+                    },
+                    &delta,
+                )
+                .await
+                .unwrap();
+            parent = digest;
+            if h == 1 {
+                let mut snap = chain.export_ledger_snapshot();
+                let audit = snap.review_g0(2, &mapping).unwrap();
+                snap.schedule_g0(2, mapping.clone(), *audit.digest).unwrap();
+                let mut envelope = G0Approval {
+                    genesis: genesis.into(),
+                    plan: *snap.g0_cutover.unwrap(),
+                    votes: Default::default(),
+                };
+                let id = envelope.digest().unwrap();
+                for (i, sk) in signers.iter().take(3).enumerate() {
+                    let voter = i as u32 + 1;
+                    envelope.votes.insert(
+                        voter,
+                        sign_threshold_vote(voter, G0Approval::PURPOSE, &id, sk.raw_sk_bytes())
+                            .unwrap(),
+                    );
+                }
+                let bytes = cbor2::to_canonical_vec(&envelope).unwrap();
+                let mut invalid = envelope.clone();
+                invalid.votes.remove(&2);
+                let bad = cbor2::to_canonical_vec(&invalid).unwrap();
+                assert!(store
+                    .restore_validator_state(&mut chain, genesis, &validators, Some(&bad), None)
+                    .await
+                    .is_err());
+                assert!(store
+                    .restore_validator_state(&mut chain, [8; 32], &validators, Some(&bytes), None)
+                    .await
+                    .is_err());
+                assert!(store.restore_chain_state(&mut chain).await.is_ok());
+                let root = chain.v8_state_root();
+                store
+                    .restore_validator_state(&mut chain, genesis, &validators, Some(&bytes), None)
+                    .await
+                    .unwrap();
+                assert_eq!(chain.v8_state_root(), root);
+                assert!(store
+                    .restore_validator_state(&mut chain, genesis, &validators, None, Some([0; 32]))
+                    .await
+                    .is_err());
+                store
+                    .restore_validator_state(&mut chain, genesis, &validators, None, Some(id))
+                    .await
+                    .unwrap();
+                assert!(chain.export_ledger_snapshot().g0_cutover.is_none());
+                store
+                    .restore_validator_state(&mut chain, genesis, &validators, Some(&bytes), None)
+                    .await
+                    .unwrap();
+                drop(store);
+                store = QtnStorageEngine::open_simulation(context.child("parent"), "upgrade")
+                    .await
+                    .unwrap();
+                store.check_genesis(&genesis, &original).unwrap();
+                store
+                    .restore_validator_state(&mut chain, genesis, &validators, None, None)
+                    .await
+                    .unwrap();
+                assert_eq!(chain.v8_state_root(), root);
+                approved = Some(id);
+            }
+        }
+        drop(store);
+        let mut store = QtnStorageEngine::open_simulation(context.child("active"), "upgrade")
+            .await
+            .unwrap();
+        let mut restored = make_small_chain(40);
+        assert!(store
+            .restore_validator_state(&mut restored, genesis, &validators, None, approved)
+            .await
+            .is_err());
+        store
+            .restore_validator_state(&mut restored, genesis, &validators, None, None)
+            .await
+            .unwrap();
+        assert_eq!(restored.v8_state_root(), chain.v8_state_root());
+        assert_eq!(
+            restored
+                .staking_rewards
+                .g0
+                .as_ref()
+                .unwrap()
+                .activation_height,
+            2
+        );
+        store.check_genesis(&genesis, &original).unwrap();
+    });
+}

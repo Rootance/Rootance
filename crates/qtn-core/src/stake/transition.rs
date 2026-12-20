@@ -364,8 +364,19 @@ impl QuantumTrustChain {
             )?;
         }
         account.project_stake()?;
-        let new = account.stake_sheet.as_ref().unwrap().weights(role)?;
-        h.reweight(old, new)?;
+        let sheet = account.stake_sheet.as_mut().unwrap();
+        let new = sheet.weights(role)?;
+        if old != new {
+            let pending = sheet.pending_system.get_or_insert(PendingSystemStake {
+                parent_l1: old[0],
+                new_bond: 0,
+            });
+            // Slashing takes the newest active principal first.
+            pending.new_bond = add(pending.new_bond, bond)?.saturating_sub(slash);
+            // Keep the unsealed gateway snapshot internally consistent. The
+            // execution overlay restores the parent denominator before indexing.
+            h.reweight(old, new)?;
+        }
         let delta = rows.detach();
         if let Some(d) = dirty.as_mut() {
             d.accounts.insert(id);
@@ -376,6 +387,76 @@ impl QuantumTrustChain {
         self.staking_rewards.g0 = Some(h);
         Ok(())
     }
+    pub(crate) fn stage_system_stake(
+        &self,
+        h: &mut G0Header,
+        accounts: &mut Accounts<'_>,
+        dirty: &mut BTreeSet<AccountId>,
+        timestamp_ms: u64,
+    ) -> Result<(), String> {
+        use crate::state_delta::{beacon_round_state_key, BeaconNamespaceEntry};
+        use crate::system_ops::SystemOp;
+        let mut ids = BTreeSet::new();
+        for op in &self.pending_system_ops {
+            match op {
+                SystemOp::FaucetCredit { account, .. }
+                | SystemOp::RegisterAccount { account, .. }
+                | SystemOp::SeedSponsorAccount { account, .. }
+                | SystemOp::SlashValidator { account, .. } => {
+                    ids.insert(*account);
+                }
+                SystemOp::SettleEphemeralBeaconRound { round, .. } => {
+                    if let Some(BeaconNamespaceEntry::StrongBeacon { strong_beacon }) =
+                        self.beacon_entries.get(&beacon_round_state_key(*round))
+                    {
+                        ids.extend(&strong_beacon.slashed_contributors);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let day = gov_day(timestamp_ms)?;
+        let parent_day = gov_day(self.last_block_timestamp_ms)?;
+        let mut rebucket = 0;
+        for id in ids {
+            let Some(pending) = accounts
+                .get(&id)
+                .and_then(|a| a.stake_sheet.as_ref()?.pending_system)
+            else {
+                continue;
+            };
+            let sheet = accounts.get_mut(&id).unwrap().stake_sheet.as_mut().unwrap();
+            sheet.pending_system = None;
+            h.validator
+                .change(sheet.weights(false)?[0], pending.parent_l1)?;
+            if pending.new_bond != 0 && day != parent_day {
+                let provisional = WarmupRing16 {
+                    slots: vec![(parent_day, pending.new_bond)],
+                };
+                sheet
+                    .l1_self_warmup
+                    .apply(&provisional, parent_day, false)?;
+                sheet.l1_self_warmup.roll(day);
+                sheet.l1_self_warmup.deposit(day, pending.new_bond)?;
+                rebucket = add(rebucket, pending.new_bond)?;
+            }
+            dirty.insert(id);
+        }
+        if rebucket != 0 {
+            let ring = &mut h.global.warmup;
+            ring.apply(
+                &WarmupRing16 {
+                    slots: vec![(parent_day, rebucket)],
+                },
+                parent_day,
+                false,
+            )?;
+            ring.roll(day);
+            ring.deposit(day, rebucket)?;
+        }
+        Ok(())
+    }
+
     pub fn delegations_for(&self, id: AccountId) -> Result<Vec<(AccountId, u64)>, String> {
         if self.staking_rewards.g0.is_none() {
             return Ok(self

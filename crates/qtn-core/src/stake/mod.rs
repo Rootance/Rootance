@@ -231,6 +231,18 @@ pub struct QtnStakeSheet {
     #[cbor(key = 11)]
     #[serde(default, skip_serializing_if = "RewardCursor::is_empty")]
     pub signer: RewardCursor,
+    /// Present only between journaling a system change and sealing its block.
+    /// Preserve the F1 opening weight and unspent new principal separately.
+    #[cbor(key = 12)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_system: Option<PendingSystemStake>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
+pub struct PendingSystemStake {
+    #[cbor(key = 1)]
+    pub parent_l1: u64,
+    #[cbor(key = 2)]
+    pub new_bond: u64,
 }
 impl QtnStakeSheet {
     fn weights(&self, signer: bool) -> Result<[u64; 2], String> {

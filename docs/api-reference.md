@@ -65,6 +65,7 @@ HTTP limits: max body **`4 MiB`** (`413 Payload Too Large` on `qtn-core` ACME ga
 | `GET` | `/chain/account/{22-b64url}/proof` | Public | `application/json` | Light-client bundle (`proofFormat: "standalone-v8"`): account CBOR, its `V8StateProof` (`QTN-STATE-V8|ACCT|`) inclusion proof, the latest block's header fields (`stateRootHex`, `blockMmbRootHex`, `ctMmbRootHex`), the `BlockFinality` signature and consensus key (`409` while the account changed after the latest block). Verify with `qtn-cli verify account-proof` |
 | `GET` | `/chain/app/collection/{ns_owner}/{collection}/proof` | Public | JSON or CBOR | One finalized APPC inclusion or exclusion. See [QVSP](#qvsp). |
 | `GET` | `/chain/app/record/{ns_owner}/{collection}/{key_hex}/proof` | Public | JSON or CBOR | One anchor and ordered APPC, formal APPR and staged APPR proofs, including exclusions. |
+| `GET` | `/chain/app/batch/{paths}` | Public | JSON or CBOR | 1–17 comma-separated relative collection or record proof paths under one anchor. |
 | `GET` | `/chain/state/proof/{64-hex}` | Public | `application/json` | Generic 32-byte `QTN-STATE-V8|<NS>|` light-client `V8StateProof` (`Inclusion` or `Exclusion`, `proofFormat: "standalone-v8"`) paired with the latest finalized block header fields and `BlockFinality` signature |
 | `GET` | `/chain/randomness/latest` | Public | `application/json` | Latest PQ-`drand` randomness beacon bundle (`beaconKind: "latest"`): `fastBeaconHex`, `latestStrongBeaconHex`, `strongBeaconRound`, `height`, `timestampUnixMs`, and offline-verifiable proof (`proofFormat: "standalone-v8"` on `qtn-core`, or portable `"simplex-mldsa65-v1"` with `>= 2f+1` `ML-DSA-65` finality signatures on `qtn-validator`/`qtn-gateway`; returns `503` on archive outage) |
 | `GET` | `/chain/randomness/{height}` | Public | `application/json` | Historical per-block `FastBeacon` (`beaconKind: "height"`, `fastBeaconHex`, `timestampUnixMs`, `randaoRevealHex`, `nextRandaoCommitHex`, plus `strongBeaconIncluded: false` on standalone heights `< tip` where no archived GLOBAL state proof exists — never returns an unauthenticated tip strong beacon) |
@@ -197,7 +198,7 @@ Multi-host `/rpc/status` and its `/chain/status` proxy expose `clock_jump_events
 
 A signed `SubmitBeaconSeed` costs 50 Gas. The signing digest feeds discriminator `0x24`, big-endian round and SHA3-256 of canonical ciphertext CBOR after the normal transaction prefix. The compact payload uses keys 83 and 84 for round and digest. The detached transaction witness carries the ciphertext at key 5. Proposer submissions are free. Their canonical system entry uses keys 5–7 for round, account and digest, and the `BeaconSeed` witness uses key 4. `ArchivePublicTimelockKey` stays in `CanonicalSysOpEntry::Standard`, including its packed key bytes. Its witness is `None`. `StoredCanonicalBlock` uses optional key 9 for `GatewayFeeRecord`. Its digest supplies the single transaction leaf for a standalone fee block with no user transactions.
 
-`BBUF` records use keys 1–3 for round, contributor and committed height, key 5 for the ciphertext digest and optional key 4 for the live ciphertext in standalone snapshots. QMDB stores the commitment. `NS_BEACON` stores one `DacmeCheckpoint` per 32-height interval under `DACME|` followed by the big-endian 64-bit interval index `height / 32`. Variant field 4 holds the checkpoint with keys 1 (first finalized height), 2 (fast beacon), 3 (strong beacon) and 4 (sorted candidate IDs). Nodes retain the entire interval containing the oldest still-valid height, up to 451 intervals for a 14,400-block lifetime. A sampled name must use one signed `issued_at_height`. Sample at most `max(13, bft_quorum(n) + 4)` IDs from its checkpoint roster of size `n`. Current keys and the full current roster determine valid signatures and the required quorum.
+`BBUF` records use keys 1–3 for round, contributor and committed height, key 5 for the ciphertext digest and optional key 4 for the live ciphertext in standalone snapshots. QMDB stores the commitment. `NS_BEACON` stores one `DacmeCheckpoint` per 32-height interval under `DACME|` followed by the big-endian 64-bit interval index `height / 32`. Variant field 4 holds the checkpoint with keys 1 (first finalized height), 2 (fast beacon), 3 (strong beacon) and 4 (sorted candidate IDs) and optional 5 (ordered pairs of effective height and replacement ID list inside this bucket). Use the latest change at or before issuance, retaining the bucket beacons. A later transaction at handover uses the replacement draw for a challenge at the parent tip. Nodes retain the entire interval containing the oldest still-valid height, up to 451 intervals for a 14,400-block lifetime. A sampled name must use one signed `issued_at_height`. Sample at most `max(13, bft_quorum(n) + 4)` IDs from its checkpoint roster of size `n`. Current keys and the full current roster determine valid signatures and the required quorum.
 
 ### MTC checkpoint publication and discovery
 
@@ -358,7 +359,7 @@ gov-runtime = { 1 => bool, 2 => uint, 3 => bstr .size 32 / null, 4 => gov-bounda
                 5 => gov-boundary / null, 6 => uint, 7 => uint }
 gov-boundary = { 1 => uint, 2 => uint, 3 => uint, 4 => uint, 5 => bool, 6 => bstr .size 32, 7 => bool }
 gov-g3 = { 1 => uint, 2 => [3 account] }
-gov-capacity = { 1 => 0..4096, 2 => 0..33554432, 3 => uint, 4 => 0..171, 5 => uint }
+gov-capacity = { 1 => 0..4096, 2 => 0..33554432, 3 => uint, 4 => 0..171, 5 => uint, ? 6 => uint }
 gov-reservation = { 1 => bstr .size 32, 2 => uint, 3 => 1..4096, 4 => 86400000..172800000 }
 gov-seal = { 1 => gov-reservation, 2 => tstr, 3 => bstr .size 32, 4 => [3 account],
              5 => uint, 6 => uint, 7 => bool, 8 => uint, 9 => uint, 10 => gov-failure / null }
@@ -372,7 +373,7 @@ gov-tally = { 1 => uint, 2 => uint, 3 => uint, 4 => uint, 9 => uint, 10 => uint 
 gov-proposal = {
     1 => uint, 2 => uint, 3 => uint, 4 => account, 5 => gov-action,
     6 => uint, 7 => uint, 8 => uint, 9 => uint, 10 => uint, 11 => uint,
-    12 => uint, 13 => 1 / 2 / 3 / 4 / 5 / 6, 14 => gov-tally, 15 => uint, 16 => bool, 17 => bool, ? 18 => gov-control, ? 19 => gov-seal
+    12 => uint, 13 => 1 / 2 / 3 / 4 / 5 / 6, 14 => gov-tally, 15 => uint, 16 => bool, 17 => bool, ? 18 => gov-control, ? 19 => gov-seal, ? 20 => qvsp-guard
 }
 gov-ballot = { "Vote": { 1 => account, 2 => gov-role, 3 => gov-choice, 4 => uint } }
            / { "Sealed": { 1 => account, 2 => gov-role, 4 => uint, 7 => gov-ticket, 8 => gov-opening / null } }
@@ -605,7 +606,8 @@ g0-previous = { 1 => account, 2 => uint, 3 => uint, 4 => uint }
 g0-tranche = { 1 => g0-source, 2 => uint, 3 => uint, 4 => uint, ? 5 => g0-previous }
 g0-cursor = { 1 => [uint, uint], 2 => uint, 3 => uint }
 g0-sheet = { ? 1 => uint, ? 2 => g0-days, ? 3 => uint, ? 4 => uint, ? 5 => uint,
-             ? 6 => g0-days, ? 7 => [*8 g0-tranche], ? 10 => g0-cursor, ? 11 => g0-cursor }
+             ? 6 => g0-days, ? 7 => [*8 g0-tranche], ? 10 => g0-cursor, ? 11 => g0-cursor,
+             ? 12 => { 1 => uint, 2 => uint } }
 g0-lot = { 1 => uint, 2 => g0-days, ? 3 => g0-previous }
 g0-window-id = { 1 => uint, 2 => uint }
 g0-observation = { 1 => g0-window-id, 2 => uint, 3 => uint, 4 => 1..604800000 }
@@ -613,6 +615,7 @@ g0-sources = { 1 => uint, 2 => uint, 3 => g0-days, 4 => [*8 g0-tranche] }
 g0-mapping = { 1 => { * account => g0-sources },
                2 => { * [account, account] => g0-days }, 3 => [*8 g0-observation] }
 g0-cutover = { 1 => uint, 2 => bstr .size 32, 3 => g0-mapping, 4 => bstr .size 32 }
+g0-approval = { 1 => bstr .size 32, 2 => g0-cutover, 3 => { * uint => bstr } }
 g0-object = "Global" / { "SelfBond": { 1 => account } } / { "Inbound": { 1 => account } }
           / { "Edge": { 2 => account, 3 => account } }
 g0-row = { "Delegation": { 1 => account, 2 => account, 3 => { 1 => [1*8 g0-lot] } } }
@@ -630,6 +633,10 @@ g0-header = { 1 => uint, 2 => bstr .size 32, 3 => { 1 => uint, 2 => g0-days },
 | `GLOBAL` key 41 and reward ledger key 4 | Activation height, plan commitment, global L1 weight and history, validator and signer pools, windows. Each pool stores index [high, low], division remainder, outstanding reserve, weight and holder count. |
 | Window | Observation, start and exclusive end in milliseconds, snapshot day, mature denominator, checkpoint count. Observation fields are [instance, proposal] as a keyed map, height, zero-based accepted ordinal and duration. |
 | Snapshot keys 52–53 | Trusted cutover (also static anchor key 15) and an array of tagged row byte strings. Cutover fields are H, parent header hash, mapping and accepted audit digest. Mapping holds per-owner L1, L2, history and cooling, per-edge history and optional test observations (empty array by default). |
+
+Sheet field 12 exists only for journaled system stake changes awaiting sealing. Its fields are the validator weight before the first change and surviving new principal. At sealing, the executing UTC day determines warmup. Index elapsed rewards against the original positions before changing either denominator.
+
+For a non-genesis H−1 import, `g0-approval` holds the pinned genesis digest, reviewed cutover and a map of detached COSE votes. The plan commitment is SHA3-256 of `QTN-G0-PLAN-V1|` followed by canonical CBOR of `g0-cutover`. Sign SHA3-256 of `QTN-G0-APPROVAL-V1|` followed by the 32-byte genesis digest and 32-byte plan commitment. Use `sign_threshold_vote` with purpose `G0Cutover` and the one-based index in ascending public-key order. Every restart verifies the quorum. See the [restart procedure](user-guide.md#existing-ledger-g0-cutover).
 
 Empty sets of slots, zero amounts and untouched cursors are omitted inside a sheet. An empty sheet encodes as `a0`. When a sheet is present, the account digest appends `QTN-G0-SHEET-V1|` and the length-prefixed ordered CBOR sheet before any recovery extension. See [wire vectors](../crates/qtn-core/src/tests/qvsp/g0.rs) for exact action bytes and signing digests.
 
@@ -676,7 +683,7 @@ Use the same signed transaction, detached witness and proof endpoints as G1. Set
 | `EmergencyRestriction` | 0 | Key 166 carries a reason digest for a pause or an exact RA slug and sequence for revocation. Three distinct current PQ council signers including the sender are required. |
 | `VetoOrCancelGovernanceProposal` | 0 | The same council threshold can cancel an unactivated plan. A team veto guard can cancel its own executed scoped grant. |
 
-Commitments are SHA3-256 over canonical CBOR of the complete list or map. These payloads survive witness pruning. The optional governed dACME map appears in `GLOBAL` field 42 and snapshot field 54. APPC key 22, APPR record key 14 and staged candidate key 12 pin bytes per Gas. Omission retains the original price. The proposal's optional key 18 holds review, frozen seats, yes/no counts, exclusive delivery deadline, delivery flag, source key epoch and roster revision. L2 ballot keys use chamber 2 and role 5 with the account repeated. For a scoped grant the third and fourth proposal attributes carry the approved subject and prefix.
+Commitments are SHA3-256 over canonical CBOR of the complete list or map. These payloads survive witness pruning. The optional governed dACME map appears in `GLOBAL` field 42 and snapshot field 54. APPC key 22, APPR record key 14 and staged candidate key 12 pin bytes per Gas. Omission retains the original price. The proposal's optional key 18 holds review, frozen seats, yes/no counts, exclusive delivery deadline, delivery flag, source key epoch and roster revision. L2 ballot keys use chamber 2 and role 5 with the account repeated. For a scoped grant the third and fourth proposal attributes carry the approved subject and prefix. Proposal key 20 retains the submission-time veto guard. The grant lasts until explicit cancellation, across ballot pruning and policy changes. Use the current config reference and original action digest. The last storage refund requires cancellation and pruning.
 
 For `GET /chain/app/record/sys:gov/upgrade-plan/616374697665/proof` verify the descriptor, formal record and staged absence at one finalized root. Its body keys 1–6 are the spec, proposal ID, execution height, execution timestamp, hotfix flag and cancellation flag. Spec keys 1–11 commit upgrade ID, protocol version, minimum height, mode, validator and signer versions, platform hashes, source commit, audit digest, flags and minimum BFT milliseconds. Fetch `committee-mandates/01`, `02` or `03` for Root, ICA or vetKD. Mandate keys 1–9 commit generation, proposal ID, slot, epoch, target digest, expiry, rotation ID, consumption and endorsement. The target digest covers the canonical pair of member map and threshold. The all-zero rotation ID means unbound.
 
@@ -684,7 +691,7 @@ The schedule commits height, first instance, sponsor, reviewer and council. Runt
 
 ### G3 sealed voting
 
-[Sealed voting](qvsp.md#g3-sealed-voting) uses the existing `GovernanceV1` action. The optional schedule and capacity ledger occupy QVSP keys 12 and 13, embedded in GLOBAL key 40 and snapshot key 50. The schedule fixes activation height and three sorted mirror accounts. Capacity fields are outstanding slots, reserved bytes, UTC half-day number, saturated block count and a 64-bit service history. The least significant bit represents the most recently completed interval. Inactive chains omit both fields.
+[Sealed voting](qvsp.md#g3-sealed-voting) uses the existing `GovernanceV1` action. The optional schedule and capacity ledger occupy QVSP keys 12 and 13, embedded in GLOBAL key 40 and snapshot key 50. The schedule fixes activation height and three sorted mirror accounts. Capacity fields are outstanding slots, reserved bytes, UTC half-day number, saturated block count and two 64-bit service history words. Key 5 holds the newest intervals. Omit key 6 if the older word is zero. Reveal duration plus delay plus the seven-day execution window must fit within the 64-day history. A missing historical bit after expiry cannot prove capacity failure. The least significant bit represents the most recently completed interval. Inactive chains omit both fields.
 
 | Command | Gas | Signed payload and effect |
 | --- | ---: | --- |
@@ -710,6 +717,10 @@ Use the existing proof endpoints. The config, proposal and ballot require the ma
 `G3_REVEAL_CAPACITY` rejects overbooking at submission. `G3_REVEAL_LIMIT` rejects an excess or oversized reveal. Expiry, insufficient service or certified outage require explicit on-chain settlement. Other execution and pruning fees follow G1/G2.
 
 ### QVSP
+
+For example, `GET /chain/app/batch/record/sys:gov/config/616374697665/proof,record/sys:gov/proposals/0000000000000001/proof` returns one ordinary `AppProof`. The validator prefix is `/rpc/app/`. Concatenate query keys in request order, retaining only the first occurrence of each key. Duplicate queries fail with HTTP 400. Use `AppProof::verify_batch` to verify the anchor once and authenticate every query against local trust. `AppProof::split_batch` reconstructs ordinary bundles without verifying them. Retry HTTP 503 as a group. The Rust SDK limits this to three attempts.
+
+Static `access_set` declarations are supplemented by resolved keys before settlement. The combined read and write limits are respectively 192 and 32 distinct keys and 4 MiB and 1 MiB of encoded data including 32 bytes per key. Full APPC admission includes the widest reachable vault balance split and counters even though pricing excludes bond fields.
 
 [QVSP](qvsp.md) writes use the existing signed `POST /chain/tx` and require an activated genesis schedule. In standalone responses, `gas.liquidGasSupply + gas.lockedStorageGasSupply + gas.lockedGovernanceGasSupply = gas.totalGasSupply`. Account `totalGas` excludes `lockedStorageGas` and `lockedGovernanceGas`. The optional `GLOBAL` field 40 and ledger snapshot field 50 encode `{1: activation_height, 2: next_collection_instance_id, 3: locked_storage_gas_supply, ? 4: q1_activation_height, ? 5: {1: q2_activation_height, 2: allow_k0}, ? 6: {1: q3_activation_height, 2: sponsor, 3: five_sorted_revokers, 4: registry_digest}, ? 7: q4-schedule, ? 8: g1_activation_height, ? 9: locked_governance_gas_supply, ? 10: gov-schedule, ? 11: gov-runtime, ? 12: gov-g3, ? 13: gov-capacity}`. Snapshot field 51 holds tagged canonical rows as byte strings.
 

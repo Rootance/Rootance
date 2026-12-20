@@ -26,6 +26,7 @@ fn invalid_order_arguments_never_submit_a_signed_order() {
             "test-key",
             1,
             SystemPrimitivePayload::DeriveVetKdByKey {
+                app_read_deps: vec![],
                 master_key_id: [1; 32].into(),
                 sub_identity: "public".into(),
                 scope: VetKdIdentityScope::TimeLockUnixSec {

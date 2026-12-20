@@ -177,7 +177,7 @@ Profile P2 requires **no TEE attestation, no third-party vendor hardware, and no
 
 ## 4. Multi-Host Byzantine-Tolerant Architecture on Commonware
 
-For [G0](qvsp.md#g0-stake-accounting), pin the same reviewed mapping, H−1 header and cutover digest on every replica. Signed genesis also checks the mapped collateral of each role. At H, budget a one-time rewrite of user accounts and delegation values. Subsequent blocks track changed sheets, edges, checkpoints and the global reward indices through the same reversible state delta. A cold replica needs the matching static anchor.
+For [G0](qvsp.md#g0-stake-accounting), pin the same reviewed mapping, H−1 header and cutover digest on every replica. Signed genesis also checks the mapped collateral of each role. At H, budget a one-time rewrite of user accounts and delegation values. Subsequent blocks track changed sheets, edges, checkpoints and the global reward indices through the same reversible state delta. A cold replica needs the matching static anchor. For an existing ledger, [import a signed approval](user-guide.md#existing-ledger-g0-cutover) on H−1. Each validator stores that input independently and rechecks the quorum on restart.
 
 With [G1](qvsp.md#g1-transparent-team-governance), all replicas use the final accepted transaction order for roster membership and native snapshots. Filtering an invalid proposal rolls back its observation, Gas and Q1 rows together. Vetoes share emergency capacity. Pruning and uninstall use the background budget. Replay recomputes the tally, action and one-time escrow settlement from the canonical transaction.
 

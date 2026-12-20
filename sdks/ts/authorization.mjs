@@ -119,7 +119,10 @@ export class AuthorizationClient {
     });
     return u.href;
   }
-  async finish(callback, exchange, verifyIdToken, now = Date.now()) {
+  async finish(callback, exchange, verifyIdToken, clock = Date.now) {
+    // A numeric argument retains the deterministic fixed-time test API.
+    const readTime = typeof clock === "function" ? clock : () => clock;
+    const arrival = readTime();
     const { issuer, redirectUri, clientId } = this.#config;
     const u = new URL(callback);
     const p = this.#pending;
@@ -133,12 +136,13 @@ export class AuthorizationClient {
         opaque(code) &&
         one(u, "iss") === issuer &&
         p &&
-        p.expires > now &&
+        p.expires > arrival &&
         one(u, "state") === p.state,
     );
     this.#pending = undefined;
     const response = await exchange({ code, verifier: p.verifier, clientId, redirectUri });
     const claims = await verifyIdToken(response.id_token);
+    const now = readTime();
     const aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
     requireValue(
       claims.iss === issuer &&

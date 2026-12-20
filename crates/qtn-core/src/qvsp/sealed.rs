@@ -47,6 +47,9 @@ pub struct RevealCapacity {
     pub blocks: u32,
     #[cbor(key = 5)]
     pub served: u64,
+    #[cbor(key = 6)]
+    #[serde(default, skip_serializing_if = "zero")]
+    pub older_served: u64,
 }
 impl RevealCapacity {
     const MIN_BLOCKS: u32 = MAX_RESERVED_REVEALS.div_ceil(MAX_REVEALS_PER_BLOCK as u32);
@@ -54,23 +57,27 @@ impl RevealCapacity {
         let i = ms / BUCKET;
         let jump = i.checked_sub(self.interval).ok_or("G3 time regression")?;
         if jump != 0 {
-            let enough = u64::from(self.blocks >= Self::MIN_BLOCKS);
-            self.served = if jump > 64 {
+            let enough = u128::from(self.blocks >= Self::MIN_BLOCKS);
+            let history = if jump > 128 {
                 0
             } else {
-                ((self.served << 1) | enough) << (jump - 1)
+                ((self.history() << 1) | enough) << (jump - 1)
             };
+            self.served = history as u64;
+            self.older_served = (history >> 64) as u64;
             self.interval = i;
             self.blocks = 0;
         }
         self.blocks = self.blocks.saturating_add(1).min(Self::MIN_BLOCKS);
         Ok(())
     }
-    pub(super) fn covered(&self, open: u64) -> bool {
-        let idx = open / BUCKET + 1;
-        self.interval
-            .checked_sub(idx + 1)
-            .is_some_and(|age| age < 64 && (self.served >> age) & 1 != 0)
+    fn history(&self) -> u128 {
+        (u128::from(self.older_served) << 64) | u128::from(self.served)
+    }
+    // None is expired evidence, never proof of a missed service interval.
+    pub(super) fn covered(&self, open: u64) -> Option<bool> {
+        let age = self.interval.checked_sub(open / BUCKET + 2)?;
+        (age < 128).then(|| (self.history() >> age) & 1 != 0)
     }
     pub(super) fn book(&mut self, n: u32, release: bool) -> Result<(), String> {
         let slots = if release {
@@ -277,6 +284,15 @@ impl SealedProposal {
         )
     }
     pub fn window(&self, open: u64) -> Result<(u64, u64), String> {
+        // Every permitted *first* close through the execution deadline
+        // must be able to check the completed interval after opening.
+        if self
+            .delay_ms
+            .checked_add(self.request.reveal_period_ms)
+            .is_none_or(|duration| duration > 128 * BUCKET - GOV_EXECUTION_WINDOW_MS)
+        {
+            return Err("sealed execution window exceeds G3 capacity history".into());
+        }
         let end = open
             .checked_add(self.request.reveal_period_ms)
             .ok_or("G3 reveal overflow")?;
@@ -594,5 +610,26 @@ impl RevealIndex {
             return Err("G3 invalid or stale reveal".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    #[test]
+    fn qvsp_g3_history_keeps_both_limbs_and_distinguishes_expiry() {
+        for distance in [1, 63, 64, 65, 127, 128, 129] {
+            let mut cap = RevealCapacity {
+                interval: 1,
+                blocks: RevealCapacity::MIN_BLOCKS,
+                ..Default::default()
+            };
+            cap.advance((1 + distance) * BUCKET).unwrap();
+            assert_eq!(cap.covered(0), (distance <= 128).then_some(true));
+            if distance > 1 && distance <= 128 {
+                assert_eq!(cap.covered(BUCKET), Some(false));
+            }
+        }
     }
 }

@@ -330,7 +330,8 @@ impl<'a> AppDerivation<'a> {
                             || r.instance_id != descriptor.instance_id
                             || r.record_key.as_slice() != p.id.to_be_bytes()
                             || p.config_instance != b.config_instance
-                            || p.status != GOV_EXECUTED
+                            || !p.live_grant()
+                            || p.grant_veto.is_none()
                             || now < p.executable_after_unix_ms
                             || !r.record.active_at(now)
                             || *authorized_subject != self.caller

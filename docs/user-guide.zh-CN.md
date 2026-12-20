@@ -115,9 +115,23 @@ qtn-cli tx redelegate --key key.json --validator "$FROM" --to-validator "$TO" --
 
 在 `stakeSheet` 查看各份额的截止时间。`tx claim` 领取可解锁份额，`tx claim-rewards` 提取已累积的整单位奖励。离线核对高度 1000 的父快照可用 `qtn-cli stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001`。该命令只输出清单，不执行迁移。
 
+### 既有账本的 G0 迁移
+
+在约定的终局父块停止参与共识，成套备份数据库与日志。沿用数据格式和签名创世均匹配的验证节点目录。本流程用于兼容账本的记账规则变更，不转换早期原型磁盘格式。每名验证者须保留非零 L1 自绑，每名在任签名者须达到 L2 最低自绑。`GENESIS` 为已固定的创世摘要。各节点独立核对同一份无待处理操作的 H−1 快照和分源文件，逐一比对输出的 `approvalDigest`，再将它赋给 `APPROVAL`。Bash 数组 `validator_flags` 包含该节点日常使用的启动参数和完整节点名单。沿用各节点的本地签名配置。
+
+```bash
+audit=(stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001 --genesis-digest "$GENESIS")
+qtn-cli "${audit[@]}" --out unsigned.cbor
+qtn-validator "${validator_flags[@]}" --sign-g0 "$APPROVAL" vote.cose
+qtn-cli "${audit[@]}" --votes "$VOTES" --out approved.cbor
+qtn-validator "${validator_flags[@]}" --g0-cutover approved.cbor
+```
+
+每名投票人分别执行签名步骤，签署人工审阅过的指定摘要后退出。按命令输出的从 1 开始的编号收集文件。例如四节点测试中收集三票可设置 `VOTES=1=one.cose,2=two.cose,3=three.cose`。每次使用新的输出文件。各节点分发同一份批准文件。导入前核对 BFT 法定人数、创世、父块头、高度和账务，全部通过才同步批准元数据。原签名创世和 H−1 状态根保持不变。再次启动时可以省略导入选项，节点会重验已存批准。仅在 H 前可协调各节点使用 `--withdraw-g0 "$APPROVAL"` 重启撤回批准。H 已终局后须保留提交状态并按正常共识恢复流程处理，不得让单个验证节点跨终局块回退。
+
 ### G1 团队投票
 
-在已开启 [G1 的隔离链](qvsp.zh-CN.md#g1-团队透明投票)上使用有余额的账户。以下 Bash 示例使用团队密钥 `team.json`，将账户 ID、链 ID 和网关地址分别设为 `TEAM`、`CHAIN` 和 `URL`。样例配置给号主一票，只允许记录表决结论。规则、动作和证明文件采用规范 CBOR。CLI 使用主签名密钥。分离签名的操作见 G2 小节。若守卫要求读取依赖，请按[接口契约](api-reference.md#g1-transparent-governance)构造完整 QVSP 签名请求。
+在已开启 [G1 的隔离链](qvsp.zh-CN.md#g1-团队透明投票)上使用有余额的账户。以下 Bash 示例使用团队密钥 `team.json`，将账户 ID、链 ID 和网关地址分别设为 `TEAM`、`CHAIN` 和 `URL`。样例配置给号主一票，只允许记录表决结论。规则、动作和证明文件采用规范 CBOR。CLI 使用主签名密钥。分离签名的操作见 G2 小节。提案或否决需要读取成员记录时，传入 `--projection projection.cbor --read-collections references.cbor`。第二个文件是规范 CBOR 数组，按投影依赖槽顺序为每个正式记录键提供一项精确集合引用。同表多槽也须逐项填写。`gov inspect` 的 `grantVeto` 显示存续授权原有的否决守卫。取消时使用最新配置证明。
 
 ```bash
 qtn-cli gov sample-config --ns "self:$TEAM" --out rules.cbor

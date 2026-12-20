@@ -21,11 +21,11 @@ Built strictly on top of `qtn-core`'s public Rust APIs with **zero `commonware-*
 
 ## Transparent team voting
 
-Use [`qtn-cli gov`](../../docs/user-guide.md#g1-team-voting) on an explicitly enabled G1 chain. The CLI can create a sample configuration, install a module, manage its roster and vault, submit an action and inspect, vote, veto, close or prune a proposal. Supply independently pinned, same-root proofs for the config and proposal. The action digest shown by `gov inspect` is required for voting and closure. Sealed modes and system commands are unavailable.
+Use [`qtn-cli gov`](../../docs/user-guide.md#g1-team-voting) on an explicitly enabled G1 chain. The CLI can create a sample configuration, install a module, manage its roster and vault, submit an action and inspect, vote, veto, close or prune a proposal. Supply independently pinned, same-root proofs for the config and proposal. The action digest shown by `gov inspect` is required for voting and closure. Use `--projection` and `--read-collections` with matching canonical CBOR files for membership-dependent proposals and vetoes. The [G2 and G3 guide](../../docs/user-guide.md#g2-protocol-operations) covers system commands and sealed votes.
 
 ## Offline stake review
 
-For a verified parent at height 1000, run `qtn-cli stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001`. Use a compact ledger snapshot and a canonical [source mapping](../../docs/api-reference.md#g0-stake-accounting). Compare the principal, weights, deadlines and both pool reconciliations before approving the digest. This command reads no signing key and cannot activate a network.
+For a verified parent at height 1000, run `qtn-cli stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001`. Use a compact ledger snapshot and a canonical [source mapping](../../docs/api-reference.md#g0-stake-accounting). Compare the principal, weights, deadlines and both pool reconciliations before approving the digest. With `--genesis-digest`, `--out` and optional detached `--votes`, it also packages an approval for a validator restart. The command reads no signing key and cannot activate a network.
 
 ## Organization test orders
 

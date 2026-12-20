@@ -7901,8 +7901,8 @@ fn handle_http_connection(
         use crate::qvsp::{AppAnchor, AppProof, AppQuery};
         let cbor = wants_cbor(&req);
         let result = (|| -> Result<Vec<u8>, (u16, String)> {
-            let keys = AppQuery::parse(&req.path["/chain/app/".len()..])
-                .and_then(|q| q.state_keys()).map_err(|e| (400, e))?;
+            let keys =
+                AppQuery::proof_keys(&req.path["/chain/app/".len()..]).map_err(|e| (400, e))?;
             // Capture the same immutable finalized index for all three paths.
             let idx = shared_state.lock().unwrap().get_or_build_v8_proof_index()?;
             let anchor = AppAnchor::Standalone {

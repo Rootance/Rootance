@@ -459,6 +459,10 @@ pub struct GovernanceProposal {
     #[cbor(key = 19)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealed: Option<Box<SealedProposal>>,
+    /// A standing grant outlives config versions and ballot retention.
+    #[cbor(key = 20)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_veto: Option<VerifyGuard>,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Cbor)]
 pub struct ValidatorProposalSlot {
@@ -806,6 +810,13 @@ impl GovernanceProposal {
             proposal_id: self.id,
             action_digest: self.action.digest()?.into(),
         })
+    }
+    pub fn live_grant(&self) -> bool {
+        self.status == GOV_EXECUTED
+            && matches!(
+                self.action,
+                GovernanceAction::SignalingOrDecryptGrant { .. }
+            )
     }
     pub fn terminal(&self) -> bool {
         matches!(self.status, GOV_EXECUTED | GOV_REJECTED | GOV_CANCELLED)

@@ -12,7 +12,49 @@ pub struct AppQuery {
     pub slug: String,
     pub key: Option<ByteBuf>,
 }
+pub const MAX_APP_BATCH: usize = 17;
+
 impl AppQuery {
+    /// Canonical list of ordinary relative proof paths. APPCs shared by
+    /// several records are transmitted once, in first-use order.
+    pub fn batch_path(queries: &[Self]) -> Result<String, String> {
+        Self::batch_keys(queries)?;
+        let parts = queries
+            .iter()
+            .map(|q| q.path().map(|s| s["/chain/app/".len()..].to_owned()))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(format!("/chain/app/batch/{}", parts.join(",")))
+    }
+
+    pub fn proof_keys(path: &str) -> Result<Vec<Hash256>, String> {
+        let Some(batch) = path.strip_prefix("batch/") else {
+            return Self::parse(path)?.state_keys();
+        };
+        let queries = batch
+            .split(',')
+            .take(MAX_APP_BATCH + 1)
+            .map(Self::parse)
+            .collect::<Result<Vec<_>, _>>()?;
+        Self::batch_keys(&queries)
+    }
+
+    fn batch_keys(queries: &[Self]) -> Result<Vec<Hash256>, String> {
+        if !(1..=MAX_APP_BATCH).contains(&queries.len()) {
+            return Err("invalid QVSP batch size".into());
+        }
+        let mut seen = BTreeSet::new();
+        let mut requested = BTreeSet::new();
+        let mut keys = vec![];
+        for q in queries {
+            let row = q.state_keys()?;
+            if !requested.insert(*row.last().unwrap()) {
+                return Err("duplicate QVSP batch query".into());
+            }
+            keys.extend(row.into_iter().filter(|k| seen.insert(*k)));
+        }
+        Ok(keys)
+    }
+
     /// Parse the path after /chain/app/ or /rpc/app/. No ambiguous case folding.
     pub fn parse(path: &str) -> Result<Self, String> {
         let segments: Vec<_> = path.split('/').collect();
@@ -148,6 +190,28 @@ pub struct VerifiedAppView {
 }
 
 impl AppProof {
+    /// Reconstruct ordinary proof bundles. Each still requires verification
+    /// against the original query, chain and locally pinned trust.
+    pub fn split_batch(self, queries: &[AppQuery]) -> Result<Vec<Self>, String> {
+        let keys = AppQuery::batch_keys(queries)?;
+        if keys.len() != self.paths.len() {
+            return Err("incomplete QVSP batch".into());
+        }
+        let paths: BTreeMap<_, _> = keys.into_iter().zip(self.paths).collect();
+        queries
+            .iter()
+            .map(|q| {
+                Ok(Self {
+                    anchor: self.anchor.clone(),
+                    paths: q
+                        .state_keys()?
+                        .into_iter()
+                        .map(|k| paths[&k].clone())
+                        .collect(),
+                })
+            })
+            .collect()
+    }
     pub fn response(&self, cbor: bool) -> Result<Vec<u8>, String> {
         if cbor {
             return encode(self);
@@ -179,7 +243,19 @@ impl AppProof {
         chain: &str,
         trust: &SimplexVerifierTrust<'_>,
     ) -> Result<VerifiedAppView, String> {
-        let keys = query.state_keys()?;
+        self.verify_batch(std::slice::from_ref(query), chain, trust)?
+            .pop()
+            .ok_or_else(|| "missing QVSP view".into())
+    }
+
+    /// Verify finality once and authenticate each distinct path once.
+    pub fn verify_batch(
+        &self,
+        queries: &[AppQuery],
+        chain: &str,
+        trust: &SimplexVerifierTrust<'_>,
+    ) -> Result<Vec<VerifiedAppView>, String> {
+        let keys = AppQuery::batch_keys(queries)?;
         if self.paths.len() != keys.len() {
             return Err("incomplete QVSP proof".into());
         }
@@ -208,7 +284,7 @@ impl AppProof {
                 (h, t, root)
             }
         };
-        let mut rows = Vec::new();
+        let mut rows = BTreeMap::new();
         for (key, bytes) in keys.iter().zip(&self.paths) {
             let raw = match self.anchor {
                 AppAnchor::Simplex { .. } => {
@@ -225,9 +301,19 @@ impl AppProof {
                     return Err("wrong QVSP preimage".into());
                 }
             }
-            rows.push(row);
+            rows.insert(*key, row);
         }
-        view(rows, height, now, root)
+        queries
+            .iter()
+            .map(|q| {
+                let selected = q
+                    .state_keys()?
+                    .into_iter()
+                    .map(|k| rows[&k].clone())
+                    .collect();
+                view(selected, height, now, root)
+            })
+            .collect()
     }
 }
 

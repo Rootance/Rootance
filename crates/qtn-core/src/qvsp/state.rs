@@ -440,6 +440,37 @@ impl AppValue {
                     g.validate(GuardRole::VetKdRead)?;
                 }
                 s.total_bond()?;
+                // Pricing excludes all three bond fields. The complete APPC must
+                // still fit after any refund, even when zero fields reappear.
+                let mut widest = v.clone();
+                let spec = &mut widest.spec;
+                spec.active_record_count = u64::MAX;
+                if spec.bound_weight_slot.is_some() {
+                    spec.total_active_weight = u64::MAX;
+                }
+                if spec.module.is_some() {
+                    spec.policy_seq = u64::MAX;
+                }
+                // The sum of both balances is invariant across row changes.
+                // Check the start of each CBOR width class for one side. Within
+                // each class the other side can only get narrower.
+                let total = s.vault_bond_gas + s.allocated_record_bond_gas;
+                let width = |x| match x {
+                    0 => 0,
+                    1..=23 => 2,
+                    24..=255 => 3,
+                    256..=65535 => 4,
+                    65536..=4294967295 => 6,
+                    _ => 10,
+                };
+                let free = [0, 1, 24, 256, 65536, 4294967296]
+                    .into_iter()
+                    .filter(|&n| n <= total)
+                    .max_by_key(|&n| width(n) + width(total - n))
+                    .unwrap_or(0);
+                spec.vault_bond_gas = free;
+                spec.allocated_record_bond_gas = total - free;
+                Self::Collection(widest).wire()?;
             }
             Self::Record(v) => {
                 if v.slot_kind != FORMAL_SLOT

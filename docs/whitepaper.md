@@ -353,13 +353,13 @@ To prevent cold-start price collapse and defeat silent `Gas` stockpiling without
 
 The opt-in [PQ-II](qvsp.md#pq-ii-device-login-and-recovery) profile separates recovery of account control from access to encrypted site material. A guardian can propose replacement keys after device loss. The owner has 48 hours to veto. Successful execution preserves the account ID. Historical data still requires an intact envelope and an available original identity master.
 
-The optional [G0 upgrade](qvsp.md#g0-stake-accounting) reconciles a finalized parent before separating validator and signer collateral. The split does not create principal. It preserves pending rewards and keeps the five pool shares unchanged. Two independent indices accrue future rewards. Historical balances convey no voting authority in this profile.
+The optional [G0 upgrade](qvsp.md#g0-stake-accounting) reconciles a finalized parent before separating validator and signer collateral. The split does not create principal. It preserves pending rewards and keeps the five pool shares unchanged. Two independent indices accrue future rewards. Historical balances convey no voting authority in this profile. Elapsed rewards use parent holdings. Both system and signed deposits start warming up on the executing block’s UTC day.
 
 The optional [G1 profile](qvsp.md#g1-transparent-team-governance) lets a team select a fixed committee, a dedicated permanent roster or mature G0 stake. Its transparent votes act only within the authority the team signed at installation. Proposal deposits are refundable unless the veto threshold is reached.
 
 The optional [G2 protocol vote](qvsp.md#g2-protocol-governance) uses mature L1 stake. Upgrades also require approval by at least 66.7% of all eligible L2 seats at proposal creation. The activation height and minimum BFT time must both be reached. These test settings confer no external compliance status.
 
-Optional [G3 sealed voting](qvsp.md#g3-sealed-voting) delays disclosure until a named UTC pulse. Public commitments and mirror receipts leave turnout observable. Only valid openings count, and an unrevealed delegation never returns to a validator’s tally.
+Optional [G3 sealed voting](qvsp.md#g3-sealed-voting) delays disclosure until a named UTC pulse. Public commitments and mirror receipts leave turnout observable. Only valid openings count, and an unrevealed delegation never returns to a validator’s tally. The reveal, delay and execution window must fit within 64 days of service history.
 
 An isolated network can enable [organization claims](qvsp.md#organization-claims-and-issuance). The co-signed claim covers organization data. Issuance still checks current accreditation and domain control. Public MTCs do not depend on application state.
 

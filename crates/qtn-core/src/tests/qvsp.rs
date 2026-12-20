@@ -1624,3 +1624,203 @@ mod g0;
 mod g1;
 mod g2;
 mod g3;
+
+#[test]
+fn qvsp_vault_widths_and_refund_headroom_are_checked_before_admission() {
+    let (mut c, _) = boot_headless_test_chain();
+    let mut snap = c.export_ledger_snapshot();
+    snap.schedule_qvsp(1).unwrap();
+    snap.schedule_qvsp_q1(1).unwrap();
+    c.restore_ledger_snapshot(snap).unwrap();
+    let a = User::fund(&mut c, 912);
+    step(&mut c, vec![]).unwrap();
+    let records: Vec<_> = [b'a', b'b']
+        .into_iter()
+        .map(|ch| InitialRecord {
+            collection_index: 0,
+            value: RecordInput {
+                record_key: vec![ch].into(),
+                attrs: vec![],
+                ..input(0, 1800)
+            },
+        })
+        .collect();
+    let mut d = draft("claims", a.0, MutationMode::RevocableClaim, 64);
+    let install = |c: &QuantumTrustChain, d| {
+        a.sign(
+            c,
+            1,
+            a.request(
+                "claims",
+                0,
+                QvspAction::ApplyAppBlueprint {
+                    blueprint: AppBlueprint {
+                        collections: vec![d],
+                        initial_records: records.clone(),
+                    },
+                },
+            ),
+        )
+    };
+    let mut safe = g0::cold(&c);
+    let mut peer = g0::cold(&c);
+    let install_tx = install(&c, d.clone());
+    replay(&mut safe, &mut peer, vec![install_tx]);
+    let target = a.request("claims", 1, create(0)).target;
+    let Some(AppValue::Collection(base)) = safe.app_row(&target.key().unwrap()).cloned() else {
+        panic!()
+    };
+    assert_eq!(base.spec.vault_bond_gas, 0);
+    for amount in [0, 23, 24, 255, 256, 65535, 65536] {
+        let mut v = base.clone();
+        v.spec.vault_bond_gas = amount;
+        let v = AppValue::Collection(v);
+        assert_eq!(AppValue::decode(&v.encode().unwrap()).unwrap(), v);
+    }
+    let revoke = a.sign(
+        &safe,
+        2,
+        a.request(
+            "claims",
+            1,
+            QvspAction::RevokeAppRecord {
+                record_key: b"a".to_vec().into(),
+                expected_seq_no: 1,
+                reason_code: 0,
+            },
+        ),
+    );
+    let gas = safe.accounts[&a.0].total_gas();
+    replay(&mut safe, &mut peer, vec![revoke]);
+    assert_eq!(safe.accounts[&a.0].total_gas(), gas);
+    assert_eq!(g0::cold(&safe).v8_state_root(), safe.v8_state_root());
+
+    // Build an otherwise valid 4094-byte descriptor with the original
+    // zero-free-balance layout. The refund would restore a map entry.
+    let mut v = base.clone();
+    let mut nodes = vec![];
+    let literal = |n| AttrOperand::Literal {
+        value: ScalarAttr::ShortAscii {
+            text: "a".repeat(n),
+        },
+    };
+    for _ in 0..30 {
+        nodes.push(GuardNode::AttrCompare {
+            lhs: literal(64),
+            op: CompareOp::Eq,
+            rhs: literal(64),
+        });
+    }
+    nodes.push(GuardNode::AllOf {
+        children: (0..30).collect(),
+    });
+    v.spec.write_guard = VerifyGuard { nodes };
+    v.spec.spec_locked_bond_gas = 33;
+    let mut len = cbor2::to_canonical_vec(&v).unwrap().len() + 1;
+    for node in &mut v.spec.write_guard.nodes {
+        if let GuardNode::AttrCompare { lhs, rhs, op } = node {
+            for operand in [lhs, rhs] {
+                let n = (len - 4094).min(39);
+                *operand = literal(64 - n);
+                len -= n;
+            }
+            *op = CompareOp::Ne;
+        }
+    }
+    // Use true comparisons independently of the chosen literal lengths.
+    for node in &mut v.spec.write_guard.nodes {
+        if let GuardNode::AttrCompare { lhs, rhs, op } = node {
+            if lhs == rhs {
+                *op = CompareOp::Eq;
+            }
+        }
+    }
+    assert_eq!(cbor2::to_canonical_vec(&v).unwrap().len() + 1, 4094);
+    d.policy.write = v.spec.write_guard;
+    d.policy.write.validate(GuardRole::Write).unwrap();
+    let bad = install(&c, d);
+    let before = c.v8_state_root();
+    let err = step(&mut c, vec![bad]).unwrap_err();
+    assert!(err.contains("4096"), "{err}");
+    assert_eq!(before, c.v8_state_root());
+}
+
+#[test]
+fn qvsp_budget_includes_full_blueprint_and_sweep_refund_to_another_account() {
+    let (mut c, _) = boot_headless_test_chain();
+    let mut snap = c.export_ledger_snapshot();
+    snap.schedule_qvsp(1).unwrap();
+    snap.schedule_qvsp_q1(1).unwrap();
+    c.restore_ledger_snapshot(snap).unwrap();
+    let owner = User::fund(&mut c, 914);
+    let cleaner = User::fund(&mut c, 915);
+    step(&mut c, vec![]).unwrap();
+    let mut peer = g0::cold(&c);
+    let mut tables = Vec::new();
+    let mut initial_records = Vec::new();
+    let expires = c.last_block_timestamp_ms + 3000;
+    for i in 0..8u8 {
+        let mut table = draft(&format!("table{i}"), owner.0, MutationMode::MonotonicSeq, 0);
+        table.bond_mode = BondAccountingMode::RecordCreatorPayer;
+        tables.push(table);
+        for k in [1, 2] {
+            initial_records.push(InitialRecord {
+                collection_index: i,
+                value: RecordInput {
+                    record_key: vec![k].into(),
+                    expires_at_unix_ms: expires,
+                    ..input(0, 64)
+                },
+            });
+        }
+    }
+    let req = owner.request(
+        "table0",
+        0,
+        QvspAction::ApplyAppBlueprint {
+            blueprint: AppBlueprint {
+                collections: tables,
+                initial_records,
+            },
+        },
+    );
+    assert_eq!(req.access_set(owner.0).unwrap().writes.len(), 26);
+    let install = owner.sign(&c, 1, req);
+    replay(&mut c, &mut peer, vec![install]);
+    let sweep = owner.request(
+        "table0",
+        1,
+        QvspAction::DeleteOrSweepAppRecord {
+            record_key: vec![1].into(),
+            expected_seq_no: 1,
+        },
+    );
+    assert!(!sweep
+        .access_set(cleaner.0)
+        .unwrap()
+        .writes
+        .contains(&acct_state_key(&owner.0)));
+    let tx = cleaner.sign(&c, 1, sweep);
+    let before = c.accounts[&owner.0].received_gas;
+    let h = c.height + 1;
+    let prepared = c
+        .prepare_simplex_block_with_randao(
+            PROPOSER,
+            h,
+            expires + 8 * crate::stake::DAY_MS,
+            h,
+            [0x55; 32],
+            peer.accounts
+                .get(&PROPOSER)
+                .map(|_| headless_gateway_randao(&peer)),
+            vec![],
+            vec![tx],
+        )
+        .unwrap();
+    let delta = prepared.state_delta();
+    assert!(delta.accounts.contains_key(&owner.0));
+    assert!(delta.accounts.contains_key(&cleaner.0));
+    c.finalize_prepared_simplex_block(prepared, None).unwrap();
+    assert!(c.accounts[&owner.0].received_gas > before);
+    assert_eq!(c.v8_state_root(), g0::cold(&c).v8_state_root());
+}

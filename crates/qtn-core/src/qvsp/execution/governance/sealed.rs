@@ -93,6 +93,7 @@ impl Execution<'_, '_> {
             opened_ms: 0,
             failure: None,
         }));
+        p.seal()?.window(p.deadline_ms)?;
         Ok(())
     }
 
@@ -286,12 +287,14 @@ impl Execution<'_, '_> {
                     p.status = GOV_REVEAL;
                     return Ok(true);
                 }
-                if !q
+                match q
                     .reveal_capacity
                     .ok_or("G3 capacity unavailable")?
                     .covered(open)
                 {
-                    failure = Some(SealFailure::Capacity);
+                    Some(false) => failure = Some(SealFailure::Capacity),
+                    None if now < p.expires_ms => return Err("missing G3 capacity history".into()),
+                    _ => {}
                 }
             }
         } else if matches!(cmd, Cmd::ExecuteGovernanceProposal { .. }) {

@@ -74,7 +74,7 @@ curl -fsS http://127.0.0.1:18880/chain/status -o "$demo/devnet.json"
 
 | Rust 包 | 职责 | 相关文档 |
 | --- | --- | --- |
-| [`qtn-core`](crates/qtn-core/README.md) | 账本、账户规则、证书服务与本地模拟器 | [协议与 Gas 经济模型](docs/blueprint.zh-CN.md) · [治理与权责](docs/governance-and-roles.zh-CN.md) · [QVSP 应用状态、条件派生、组织认证与 PQ-II 恢复](docs/qvsp.zh-CN.md) · [G0 分源质押](docs/qvsp.zh-CN.md#g0-分源质押) · [团队投票](docs/qvsp.zh-CN.md#g1-团队透明投票) · [协议治理](docs/qvsp.zh-CN.md#g2-协议治理) · [密封投票](docs/qvsp.zh-CN.md#g3-密封投票) |
+| [`qtn-core`](crates/qtn-core/README.md) | 账本、账户规则、证书服务与本地模拟器 | [协议与 Gas 经济模型](docs/blueprint.zh-CN.md) · [治理与权责](docs/governance-and-roles.zh-CN.md) · [QVSP 应用状态、条件派生、组织认证与 PQ-II 恢复](docs/qvsp.zh-CN.md) · [G0 分源质押](docs/qvsp.zh-CN.md#g0-分源质押) · [既有账本迁移](docs/user-guide.zh-CN.md#既有账本的-g0-迁移) · [团队投票](docs/qvsp.zh-CN.md#g1-团队透明投票) · [协议治理](docs/qvsp.zh-CN.md#g2-协议治理) · [密封投票](docs/qvsp.zh-CN.md#g3-密封投票) |
 | [`qtn-cli`](crates/qtn-cli/README.md) | 密钥管理、交易提交与离线验证 | [账户标识](docs/account-id-design.zh-CN.md) · [命令行手册](docs/user-guide.zh-CN.md#6-qtn-cli-命令行与-passkey-账户手册) |
 | [`qtn-node`](crates/qtn-node/README.md) | 验证者 `qtn-validator`、签名者 `qtn-signer` 和网关 `qtn-gateway` | [存储与恢复](docs/storage-architecture-rfc.zh-CN.md) |
 | [`qtn-mpc`](crates/qtn-mpc/README.md) | 分布式密钥生成、签名和份额重分配 | [门限协议](docs/threshold-protocol-21.zh-CN.md) |

@@ -522,21 +522,57 @@ impl LocalClient<'_> {
         if self.trust.allow_unpinned || vault.chain != self.chain_id {
             return Err("pinned vault chain required".into());
         }
-        vault.resolve(
-            obj,
-            min_seq,
-            |key| {
-                self.read(
-                    &AppQuery {
-                        owner: vault.reference().ns_owner,
-                        slug: VAULT.into(),
-                        key: Some(key),
-                    },
-                    min_height,
-                )
-            },
-            fetch,
-        )
+        let query = |key| AppQuery {
+            owner: vault.reference().ns_owner,
+            slug: VAULT.into(),
+            key: Some(key),
+        };
+        let anchor = query(obj.key(vault.generation).into_bytes().into());
+        let mut head = self.read(&anchor, min_height)?;
+        // The first read discovers content-addressed chunk keys only. Use
+        // the re-read manifest in the same batch as all sixteen chunks.
+        for _ in 0..3 {
+            let manifest = if matches!(obj, Object::Root) {
+                head.formal
+                    .as_ref()
+                    .map(|r| cbor2::from_slice::<PqIiVaultManifest>(&r.body))
+                    .transpose()
+                    .map_err(|_| "bad PQ-II manifest")?
+            } else {
+                None
+            };
+            let Some(m) = manifest.filter(|m| m.storage_mode == 1) else {
+                let mut one = Some(head);
+                return vault.resolve(
+                    obj,
+                    min_seq,
+                    |_| one.take().ok_or_else(|| "missing PQ-II chunk".into()),
+                    fetch,
+                );
+            };
+            let mut queries = vec![anchor.clone()];
+            queries.extend(
+                (0..CHUNKS).map(|i| query(chunk_key(vault.generation, m.master_ibe_ct_sha3, i))),
+            );
+            let views = self.read_many(&queries, head.height)?;
+            if views[0].formal != head.formal {
+                head = views.into_iter().next().unwrap();
+                continue;
+            }
+            let mut rows = queries.into_iter().zip(views);
+            return vault.resolve(
+                obj,
+                min_seq,
+                |key| {
+                    rows.next()
+                        .filter(|(q, _)| q.key.as_ref() == Some(&key))
+                        .map(|(_, v)| v)
+                        .ok_or_else(|| "wrong PQ-II batch order".into())
+                },
+                fetch,
+            );
+        }
+        Err("PQ-II manifest changed during three reads".into())
     }
     pub fn vault_order(
         &self,

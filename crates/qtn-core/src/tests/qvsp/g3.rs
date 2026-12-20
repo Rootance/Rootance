@@ -112,12 +112,20 @@ fn tx(
     }
 }
 fn team(c: &mut QuantumTrustChain, u: &[User], native: bool) -> CollectionRef {
+    team_with_delay(c, u, native, DAY_MS)
+}
+fn team_with_delay(
+    c: &mut QuantumTrustChain,
+    u: &[User],
+    native: bool,
+    delay: u64,
+) -> CollectionRef {
     let a = &u[0];
     let mut t = a.request("dao-config", 0, create(0)).target;
     let mut cfg = g1::config(a);
     cfg.allow_sealed_ballots = true;
     cfg.voting_period_ms = 2 * DAY_MS;
-    cfg.timelock_delay_ms = DAY_MS;
+    cfg.timelock_delay_ms = delay;
     if native {
         cfg.weight_source = VoteWeightSource::NativeL1MatureStake;
         cfg.quorum_bps = 1;
@@ -585,4 +593,127 @@ fn qvsp_g3_system_upgrade_freezes_both_chambers_and_rejects_class_one() {
         .unwrap()
         .pending
         .is_none());
+}
+
+#[test]
+fn qvsp_g3_delayed_first_close_preserves_service_evidence() {
+    let (mut c, u) = g2::boot_profile(false, true);
+    let t = team_with_delay(&mut c, &u, false, 40 * DAY_MS);
+    let p = start(&mut c, &u, &t, 1);
+    let o = opening(&u[0], Role::Member, Choice::Yes);
+    let signed = cast(&c, &u, &t, &p, &o, 2);
+    step(&mut c, vec![signed]).unwrap();
+    let open = p.deadline_ms + 1000;
+    archive(&mut c, p.seal().unwrap().request, open);
+    let publish = tx(&c, &u[2], &t, reveal(&p, o), &[]);
+    step(&mut c, vec![publish]).unwrap();
+    let mut missed = cold(&c);
+    service(&mut c, open);
+    let mut early = cold(&c);
+    let close = tx(&early, &u[3], &t, execute(&p), &[]);
+    at(&mut early, open + DAY_MS, vec![close]).unwrap();
+    for (chain, status) in [
+        (&mut c, GOV_EXECUTED),
+        (&mut early, GOV_EXECUTED),
+        (&mut missed, GOV_CANCELLED),
+    ] {
+        at(chain, open + 32 * DAY_MS, vec![]).unwrap();
+        let mut restored = cold(chain);
+        let finish = tx(&restored, &u[3], &t, execute(&p), &[]);
+        at(&mut restored, open + 41 * DAY_MS, vec![finish]).unwrap();
+        assert_eq!(pending(&cold(&restored), &t, 1).status, status);
+        assert_eq!(restored.accounts[&u[0].0].locked_governance_gas, 0);
+        assert_eq!(
+            restored
+                .qvsp_economics()
+                .unwrap()
+                .reveal_capacity
+                .unwrap()
+                .slots,
+            0
+        );
+    }
+}
+
+#[test]
+fn qvsp_g3_sealed_record_ttl_includes_pulse_reveal_and_candidate_delay() {
+    for stage in [false, true] {
+        let (mut c, u) = g2::boot_profile(false, true);
+        let a = &u[0];
+        let target = a
+            .request(
+                "business",
+                c.qvsp_economics().unwrap().next_collection_instance_id,
+                create(0),
+            )
+            .target;
+        let make = a.sign(
+            &c,
+            nonce(&c, a),
+            a.request("business", 0, create(if stage { 50 } else { 0 })),
+        );
+        step(&mut c, vec![make]).unwrap();
+        let mut cfg = g1::config(a);
+        cfg.allow_sealed_ballots = true;
+        cfg.voting_period_ms = 2 * DAY_MS;
+        cfg.permissions_mask = GOV_RECORDS;
+        cfg.allowed_target_collections.push(target.clone());
+        let mut t = a.request("dao-config", 0, create(0)).target;
+        let install = tx(
+            &c,
+            a,
+            &t,
+            Cmd::InstallAppModule {
+                config: Box::new(cfg),
+                vault_bond_gas: 500,
+            },
+            &[],
+        );
+        t.expected_instance_id = c.qvsp_economics().unwrap().next_collection_instance_id;
+        t.expected_policy_seq = 1;
+        step(&mut c, vec![install]).unwrap();
+        let r = reserve(&c, 2 * DAY_MS, 1);
+        let earliest = r.end_ms().unwrap() + DAY_MS + if stage { 500 } else { 0 };
+        for expiry in [
+            c.last_block_timestamp_ms + 54 * 3_600_000,
+            earliest,
+            earliest + 1,
+        ] {
+            let mut value = input(0, 8);
+            value.expires_at_unix_ms = expiry;
+            let target_collection = target.clone();
+            let action = if stage {
+                GovernanceAction::AppStageRecord {
+                    target_collection,
+                    value,
+                }
+            } else {
+                GovernanceAction::AppPutRecord {
+                    target_collection,
+                    value,
+                }
+            };
+            let t = tx(
+                &c,
+                a,
+                &t,
+                Cmd::SubmitSealedGovernanceProposal {
+                    proposal_id: 1,
+                    action: Box::new(action),
+                    deposit_gas: 17,
+                    reservation: r,
+                },
+                &[],
+            );
+            if expiry <= earliest {
+                rejected(&mut c, t);
+                assert_eq!(
+                    c.qvsp_economics().unwrap().reveal_capacity.unwrap().slots,
+                    0
+                );
+            } else {
+                step(&mut c, vec![t]).unwrap();
+            }
+        }
+    }
 }
