@@ -80,6 +80,8 @@ qtn-cli vetkd recover-key --mpk mpk.cbor --tsk tsk.cbor --delivery delivery.json
 
 [组织测试配置](qvsp.zh-CN.md#创世名录和固定模板)为审计记录保留 `chain:<chain_id>|app:sys:ra:audit-access:2:1`。仅允许具名身份主钥。子身份首段必须与获批的 RA slug 完全相同。
 
+[PQ-II](qvsp.zh-CN.md#pq-ii-设备登录与恢复) 库使用号主的 `AccountPrivate` 作用域。新加密先验证身份目录，保留主钥 ID、类型化头部和完整密文。换机后验证信封，再向原主钥提交新生成的内联传输公钥。多次合法提取的密钥字节即使不同，解封所得载荷也相同。
+
 ## 3. 核心原理图解：为什么离线能加密、节点也偷看不到密钥？
 
 无需啃读晦涩的格密码论文，只需顺着下面这张时序图看懂四个关键环节：

@@ -74,6 +74,7 @@ fn account(chain: &mut QuantumTrustChain, key: &Key) -> AccountId {
             add_bond_uqtn: MIN_L2_SIGNER_BOND_UQTN,
             add_liquid_uqtn: 10_000_000,
             credential: PasskeyCredential {
+                webauthn_rp_id_sha256: None,
                 cred_id: "holder".into(),
                 alg,
                 public_key_bytes: key.raw_pk_bytes().to_vec().into(),

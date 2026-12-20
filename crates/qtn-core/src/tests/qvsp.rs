@@ -246,6 +246,7 @@ fn qvsp_mixed_slots_projection_cold_restore_and_pruned_replay() {
     let digest = tx.signing_digest();
     let missing = tx.clone();
     tx.qvsp_witness = Some(QvspAuthWitnessBundle {
+        recovery_pops: vec![],
         co_signatures: vec![co
             .1
             .try_sign_with_seed(&[2; 32], &digest, ACCOUNT_SIGNATURE_CONTEXT)
@@ -296,6 +297,7 @@ fn qvsp_mixed_slots_projection_cold_restore_and_pruned_replay() {
         1,
         SystemPrimitivePayload::RotateOrAddPasskey {
             new_cred: crate::chain_kernel::PasskeyCredential {
+                webauthn_rp_id_sha256: None,
                 cred_id: "new".into(),
                 alg: CosePasskeyAlg::MlDsa65PostQuantum,
                 public_key_bytes: raw_pk.to_vec().into(),
@@ -887,6 +889,7 @@ fn qvsp_guards_reject_ambiguous_dependencies_and_count_distinct_signers() {
     let mut ctx = GuardContext {
         sender,
         sender_alg: CosePasskeyAlg::MlDsa65PostQuantum,
+        co_is_pq: &|_| false,
         owner: &owner,
         projection: &projection,
         current: None,
@@ -1034,6 +1037,7 @@ fn qvsp_blueprint_local_refs_sponsor_transfer_sweep_and_pruning() {
             b.1.try_sign_with_seed(&[9; 32], &tx.signing_digest(), ACCOUNT_SIGNATURE_CONTEXT)
                 .unwrap();
         tx.qvsp_witness = Some(QvspAuthWitnessBundle {
+            recovery_pops: vec![],
             co_signatures: vec![sig.to_vec().into()],
             raw_witnesses: vec![],
         });
@@ -1613,3 +1617,5 @@ fn qvsp_q2_application_and_legacy_signing_vectors() {
 }
 
 mod org;
+
+mod pqii;

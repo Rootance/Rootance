@@ -20,7 +20,7 @@ flowchart LR
 
 ### Collections and references
 
-The namespace `self:<AccountId>` belongs to an account. Credential rotation keeps its namespace. The protocol reserves `sys:`. Q3 exposes only the two `sys:ra` tables below. Creation uses instance and policy sequence zero. The chain allocates a nonzero, monotonically increasing instance and starts the policy sequence at 1. Every later target must match both. Recreating a deleted name invalidates the old references.
+The namespace `self:<AccountId>` belongs to an account. Credential rotation keeps its namespace. The protocol reserves `sys:`. Q3 exposes two `sys:ra` tables and Q4 adds `sys:ii-portal/releases`. Creation uses instance and policy sequence zero. The chain allocates a nonzero, monotonically increasing instance and starts the policy sequence at 1. Every later target must match both. Recreating a deleted name invalidates the old references.
 
 `ApplyAppBlueprint` creates 1–8 collections with up to 16 initial records. The target names the first collection. Sign the ordered manifest. Inside a draft dependency, instance zero and an absent explicit owner select a local reference. The sequence field then carries the zero-based collection index. The signed slug must match that index. Execution resolves the concrete instance and policy before persisting anything. Duplicate names, repeated initial keys, invalid references, failed guards or insufficient funds abort the entire transaction. Initial records undergo normal write or staging checks. Explicit read dependencies refer to the pre-transaction state.
 
@@ -43,7 +43,7 @@ Declare at most four distinct formal state keys in slot order with matching coll
 
 ### Signatures and replay
 
-The sender signs the full request using the normal passkey transaction. The projection includes the read keys and up to eight account and eight raw-key claims, each signer list strictly increasing. The current extra-signature profile uses ML-DSA-65. Execution rechecks credential bindings after earlier same-block rotations. `QvspRequest::access_set` describes the keys known from the request. Policies can additionally resolve identity and certificate keys, and settlement resolves refund accounts from touched rows.
+The sender signs the full request using the normal passkey transaction. The projection includes the read keys and up to eight account and eight raw-key claims, each signer list strictly increasing. Q1–Q3 use ML-DSA-65 for auxiliary signatures. Q4 also supports RP-bound ES256 and hybrid assertions. Execution rechecks credential bindings after earlier same-block rotations. `QvspRequest::access_set` describes the keys known from the request. Policies can additionally resolve identity and certificate keys, and settlement resolves refund accounts from touched rows.
 
 The canonical transaction commits all state inputs, including bodies, claims, the fee limit and version checks. Only transient signature material and raw witness keys move into the [detached witness](merkle-tree-blocks.md). Finality-authenticated replay may skip those cryptographic operations. It repeats the guards, accounting and state transitions.
 
@@ -171,9 +171,64 @@ Orders prepay 80 Gas for 7 or 45 days and 120 Gas for 90 days. Backdate `notBefo
 
 Submit signed transactions to `POST /chain/tx`. The standalone ACME direct issuer omits these profiles and returns 409 for organization requests. Public Track A MTC issuance stays independent. Policy OIDs and LEI checks in these fixtures do not confer public trust, accreditation or external audit status.
 
+## PQ-II device login and recovery
+
+Q4 is an opt-in test profile. It depends on Q2 and works with or without the Q3 registry. Before sealing height zero call `snapshot.schedule_qvsp_q4(first, sponsor, publishers, "https://id.example.test")?` after the other schedules. Use five distinct PQ-locked accounts. The sponsor locks the priced descriptor plus 128 existing Gas for the release vault. Clients must obtain the schedule and a fresh consensus pin independently of the portal.
+
+### Authenticate a device
+
+The [assertion verifier](../crates/qtn-core/src/qvsp/webauthn.rs) implements a narrow [WebAuthn assertion profile](https://www.w3.org/TR/webauthn-3/#sctn-verifying-assertion). Genesis commits SHA-256 of the canonical HTTPS origin and its exact DNS hostname as RP ID. Origin matching includes any non-default port. Native app origins, related origins, cross-origin frames and authenticator extension data are unsupported. The client signs a transaction-specific challenge with user presence and verification. Account nonces and role-specific challenges prevent reuse. UV alone does not establish that a biometric was used.
+
+- Existing unbound ES256 and ML-DSA-65 credentials keep their COSE signing path. An RP-bound ES256 credential requires an assertion. A locked account cannot use classical credentials.
+- Private algorithm `-65570` binds a compressed 33-byte P-256 key, 1,952-byte ML-DSA-65 key and 32-byte RP digest in that order. Registration, addition, replacement and use require both signatures. No account may repeat a component. The hybrid credential can remain as the last PQ key. Standard ACME cannot use these device assertions.
+- A user with a working device can add a new one. A roaming authenticator must satisfy the full policy. If a required capability such as PRF is unavailable, choose another enrolled device or recover explicitly.
+
+### Lose every device
+
+| Signed action | Gas | Effect |
+| --- | ---: | --- |
+| `SetGuardianRecovery` | 1 | Select a different registered account, pin a policy, or clear both. Reconfiguration cancels pending work, clears the freeze and advances the key epoch under Q4. |
+| `StageAccountRecovery` | 2 | The guardian or policy signers authorize a single replacement set of 1–4 keys with proofs of possession. The block timestamp starts a 48-hour delay. |
+| `VetoAccountRecovery` | 0 | The owner cancels the exact request before maturity. A new request must wait seven days unless the owner reconfigures. |
+| `ExecuteAccountRecovery` | 1 | Any funded sender can settle the named request at or after maturity. The ledger rechecks the target epoch, guardian, policy and PQ lock, replaces all keys and increments the epoch. |
+
+A [policy reference](../crates/qtn-core/src/qvsp/recovery.rs) pins the owner's APPC key, instance and policy sequence. Recovery uses the write guard restricted to pinned accounts or raw digests and positive signature combinations. The target cannot count as a guardian. Neither transaction sender predicates nor record-dependent conditions are available. Policy changes and collection recreation invalidate the pin. Rebind explicitly. Rotation or revocation invalidates a pending replacement. Later transactions in the same block resolve primary and auxiliary credentials against the new state, including during pruned replay.
+
+### Synchronize and price a vault
+
+Create `self:<owner>/pq-ii-vault` with `MonotonicSeq`, `RecordCreatorPayer` and the owner guard. Pin the instance returned by a finalized proof. Use the [Rust SDK](../sdks/rust/src/pqii/vault.rs) to seal a fresh 96-byte root containing a master seed, blind salt and subject secret. A Level 2 site uses an independent random 32-byte seed. Its anchor is `site:g<generation>:<blind-tag-hex>`. The root contains no site list. Preserve the site configuration, persona and epoch separately.
+
+1. Select an authenticated Active identity master and seal with `AccountPrivate { owner }`. Use suffix `pq-ii/vault-v1/g<generation>` or `pq-ii/site/g<generation>/<blind-tag-hex>`. Preserve the original header and SHA3-256 of the whole canonical envelope.
+2. Mode 0 keeps the envelope off chain. Provide an independent backup and up to two opaque hints of 128 UTF-8 bytes each. Mode 1 stores only the root ciphertext on chain. Insert 16 records of 2,543 bytes each before publishing `manifest`. Their keys bind the generation, full digest and zero-based index. A refresh leaves the old pieces intact. Require sequence 1, one instance and a common finalized head across reads.
+3. On first sync verify the formal anchor and digest before requesting `DeriveVetKdByKey` with the original master and a fresh inline transport key. Respect ExtractOnly expiry and retirement. Open locally and wrap using the device PRF. Independent sites each require a separate extraction. Re-seal under a new Active master, verify the new copy and only then switch the anchor. Old K0 ciphertext requires the explicit legacy reader and migration. Never infer a master from a digest.
+4. Use `Vault::quote` with the expected instance, height, timestamp and actual rows. For a manifest under 1 KiB the balance is `8 + D(APPC) + D(APPR)`. The estimator runs the same planner as execution. Allow for changes in integer widths and recheck signed debit limits. Account registration adds 1 Gas and a successful ordinary extraction costs 50 Gas. The owner can burn QTN or receive an explicit transfer. No welcome credit is assumed.
+
+Derive with UTF-8 text, fixed-width big-endian integers and the raw 16-byte account ID. Encode blind tags in lowercase hex. The HKDF arguments are input material, salt, context and output length. Feed the selected 32-byte output to deterministic ML-DSA-65 key generation.
+
+```text
+P = origin || "|" || u32be(persona)
+S = P || "|" || u64be(site_epoch)
+blind = HMAC-SHA256(blind_salt, "QTN-PQII-BLIND-V1|" || S)
+sub = base64url_no_pad(HMAC-SHA256(subject_secret, "QTN-PQII-SUB-V2|" || P))
+salt1 = "QTN-PQII-L1-SALT-V1|" || chain || "|" || account[16] || u64be(generation)
+seed1 = HKDF-SHA512(master_seed, salt1, "QTN-PQII-SITE-L1-V1|" || S, 32)
+salt2 = "QTN-PQII-L2-SALT-V1|" || chain
+seed2 = HKDF-SHA512(independent_site_seed, salt2, "QTN-PQII-SITE-L2-V1|" || origin, 32)
+```
+
+### Verify the portal and the site
+
+Read `sys:ii-portal/releases/current` with the [dual-slot proof](#independent-verification). The fixed instance is 1 without Q3 and 3 with Q3, always policy 1. Three publishers stage an ordered asset manifest. One publisher may veto during the 24-hour window. Activation is a separate transaction. `Q4Schedule::verify_release` requires a fresh, pinned Active formal row, minimum release sequence, exact asset paths and SHA-256 hashes. A candidate never replaces the last formal release by itself. First installation and verifier updates still depend on trusted distribution.
+
+The [site verifier](../sdks/rust/src/pqii/delegation.rs) checks the signed origin, chain, subject, generation, independent session key and a five-minute one-shot challenge. Delegations last at most eight hours. Keeping the subject secret stabilizes `sub` across generations. A new public key needs an old-key link or a previously enabled independent review. Resetting the subject secret changes the subject. A manifest proof cannot establish site ownership. A site that implements account-linked recovery needs prior binding, explicit consent and fresh authorization. Revealing an AccountId can link sites. Already-issued tokens remain the site's responsibility.
+
+[Browser login](../sdks/ts/README.md) defaults to a full-page [authorization code flow](https://openid.net/specs/openid-connect-core-1_0.html#AuthRequest) with [S256 PKCE](https://www.rfc-editor.org/rfc/rfc7636). The RP server retains state, nonce and verifier, matches the entire registered callback, exchanges a one-time code and validates a verified token's issuer and audience. A popup is optional. [COOP](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Cross-Origin-Opener-Policy#opening_with_window.open) can sever the opener. Only a matching origin, window and state may deliver a code. The SDK falls back to full-page navigation without changing isolation headers.
+
+Run `qtn-cli pq-ii vectors` against the [public fixture](../sdks/pqii-vectors.json). Rust, UniFFI and the browser worker derive both ML-DSA public key digests. [Swift](../sdks/swift/README.md) independently verifies the blind tag, subject and both HKDF outputs. JS buffer clearing is best effort. The test worker and local OIDC components require trusted application code and independent authentication in a deployment.
+
 ## Activation and compatibility
 
-All four profiles are off by default. On an isolated chain, configure the initial `ChainLedgerSnapshot` before committing genesis. All replicas must agree on every activation height. The standalone registry may already have Root and ICA certificate heights. Q3 needs the test registry described above. To enable Q0–Q2 at the first block after the initial height, use
+All five profiles are off by default. On an isolated chain, configure the initial `ChainLedgerSnapshot` before committing genesis. All replicas must agree on every activation height. The standalone registry may already have Root and ICA certificate heights. Q3 needs the test registry described above. To enable Q0–Q2 at the first block after the initial height, use
 
 ```rust
 let first = snapshot.height.checked_add(1).ok_or("height overflow")?;
@@ -226,6 +281,14 @@ Each row samples one standalone proof. B denotes bytes. Path bytes include value
 
 The complete tagged device value used 3,757 B and its tombstone used 297 B. One successful submission each for registration, transfer, device enrollment and revocation took 165.2, 169.3, 185.4, 175.1 ms respectively. Replaying 11 pruned blocks took 3.35 ms. Rebuilding from exported entries took 3.87 ms, excluding database open and disk reads.
 
+### PQ-II fixture
+
+The [SDK test](../sdks/rust/tests/pqii.rs) starts with no subsidy. The mode 0 fixture uses two one-byte hints, instance 2, generation 7 and the chain `qtn-test`. Its APPC and manifest APPR occupy 169 and 357 bytes. The pricing projections are 175 and 355 bytes. The corresponding locks are 3 and 8 Gas. With 8 Gas in fees, an existing account needs **19 Gas**.
+
+Mode 1 with two 128-byte hints requires 88 Gas for execution and 751 for locks. Registration and one extraction bring the sample total to 890 Gas. Adding 100 independently anchored sites and pricing 101 extractions without registration gives 7,589 Gas. The largest tagged record is 2,782 bytes. These are fixture values. Use the planner for each publication.
+
+On local HTTPS, Chromium, Firefox and WebKit each completed nine full-page and nine popup-requested sessions. With the portal at `unsafe-none`, the RP at `unsafe-none` or `same-origin-allow-popups` received a message. Seven other combinations per browser fell back to full-page. The tests use local tokens and synthetic PRF input. They do not establish physical authenticator or mobile browser support.
+
 ## Bounded verification
 
 Run each command separately. The storage fixture uses an in-process deterministic test runtime with a small committee.
@@ -236,6 +299,7 @@ CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-core --
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-cli qvsp
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-node --lib -E 'test(qvsp) | test(validator_rpc_serves_verifiable_state_and_mmb_proofs)'
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-qvsp-client --test dmsg --success-output=immediate
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-qvsp-client --features mobile --lib --test pqii --test-threads=1 -E 'test(qvsp_q4)'
 QTN_Q3_CERT_DIR="$(mktemp -d)"
 export QTN_Q3_CERT_DIR
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-core --lib qvsp_q3_signed_orders

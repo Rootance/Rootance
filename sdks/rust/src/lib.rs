@@ -14,6 +14,11 @@ use std::{
 };
 
 pub mod dmsg;
+#[cfg(feature = "mobile")]
+pub mod mobile;
+pub mod pqii;
+#[cfg(feature = "mobile")]
+uniffi::setup_scaffolding!();
 
 /// Local test transport. Remote deployments can use their own authenticated
 /// transport with the same canonical CBOR requests and AppProof verifier.
@@ -67,7 +72,14 @@ impl LocalClient<'_> {
     }
     pub fn submit(&self, tx: &SignedPasskeyTx) -> Result<Value, String> {
         let supported = match &tx.payload {
-            SystemPrimitivePayload::Qvsp { .. } => true,
+            SystemPrimitivePayload::Qvsp { .. }
+            | SystemPrimitivePayload::RegisterAccount { .. }
+            | SystemPrimitivePayload::RotateOrAddPasskey { .. }
+            | SystemPrimitivePayload::RevokePasskey { .. }
+            | SystemPrimitivePayload::SetGuardianRecovery { .. }
+            | SystemPrimitivePayload::StageAccountRecovery { .. }
+            | SystemPrimitivePayload::VetoAccountRecovery { .. }
+            | SystemPrimitivePayload::ExecuteAccountRecovery { .. } => true,
             SystemPrimitivePayload::RequestThresholdX509Cert {
                 org_claim_ref: Some(claim),
                 validity_days_override,
@@ -78,6 +90,12 @@ impl LocalClient<'_> {
                 certificate_days(*shortlived, *validity_days_override, Some(claim), *profile)?;
                 true
             }
+            SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                scope: VetKdIdentityScope::AccountPrivate { owner },
+                dacme_attestations,
+                app_read_deps,
+                ..
+            } => *owner == tx.sender && dacme_attestations.is_empty() && app_read_deps.is_empty(),
             SystemPrimitivePayload::DeriveVetKdByKey {
                 scope,
                 app_read_deps,
@@ -86,6 +104,7 @@ impl LocalClient<'_> {
             } => {
                 scope.validate_app_deps(app_read_deps)?;
                 scope.app_reference()?.is_some()
+                    || matches!(scope,VetKdIdentityScope::AccountPrivate{owner} if *owner==tx.sender)
             }
             _ => false,
         };

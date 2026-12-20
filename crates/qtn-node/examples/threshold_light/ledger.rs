@@ -142,6 +142,7 @@ pub(super) fn order(
             add_bond_uqtn: 100_000_000,
             add_liquid_uqtn: 10_000_000,
             credential: PasskeyCredential {
+                webauthn_rp_id_sha256: None,
                 cred_id: "light".into(),
                 alg: ALG,
                 public_key_bytes: key.raw_pk_bytes().to_vec().into(),

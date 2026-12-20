@@ -80,6 +80,8 @@ Suppose you are building an encrypted cloud vault, an autonomous AI agent secret
 
 The [organization test registry](qvsp.md#genesis-registry-and-fixed-template) reserves `chain:<chain_id>|app:sys:ra:audit-access:2:1` for audit grants. It requires a named identity master and an exact RA slug in the first component.
 
+A [PQ-II](qvsp.md#pq-ii-device-login-and-recovery) vault uses the owner’s `AccountPrivate` scope. Authenticate the identity directory for new encryption. Keep the master ID, typed header and full ciphertext. A replacement device submits a fresh inline transport public key for the original master after verifying its envelope. Repeated valid extractions recover the same sealed plaintext even if the extracted key bytes differ.
+
 ## 3. Intuition: How Lattice Trapdoor IBE & Blinded Extraction Work
 
 You do not need deep lattice theory to grasp the four moving parts behind `PQ-vetKD`.

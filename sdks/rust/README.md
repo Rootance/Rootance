@@ -28,3 +28,24 @@ On a Q2-enabled Simplex network, configure pinned trust and a minimum finalized 
 ## Organization test orders
 
 Supply a pinned `SimplexVerifierTrust`, a minimum acceptable height, the expected subscriber and an exact `OrgClaimInputRef`. `LocalClient::organization_order` fetches the RA and claim record proofs and checks one certified head. If the head changes between reads, retry the pair. It verifies CSR proof of possession and the requested [profile](../../docs/qvsp.md#organization-claims-and-issuance), then returns a payload for passkey signing. Supply fresh bound attestor evidence for every required domain. Use `submit` and wait for a finalized threshold receipt.
+
+## PQ-II
+
+[Vault and relying party](src/pqii/mod.rs) · [End-to-end fixtures](tests/pqii.rs) · [Browser](../ts/README.md) · [Swift](../swift/README.md)
+
+1. Set up a funded account with an explicitly configured recovery guardian or policy. Use `PasskeyCredential::challenge` for a registered WebAuthn device. Sign each role separately and submit the signed transaction with `LocalClient::submit`.
+2. Use `fresh_root(None)` for first enrollment. Use `fresh_root(Some(&old))` to keep the subject secret when rotating. For high-assurance sites generate an independent `fresh_site()` and keep its own encrypted backup.
+3. `LocalClient::seal_vault` checks the identity directory before encryption. `Vault::publish` builds the records. Use `Vault::quote` on the initial inserts with an expected instance and realistic header widths. Set a finite debit limit on each `create` and `put`. After creation confirm the instance and policy from a finalized proof. Publish the manifest only after its chunks are confirmed.
+4. On another device use `LocalClient::read_vault` with a minimum height and sequence. A mirror hint is an application-defined identifier. The empty hint requests the independent backup. Supply an allowlisted resolver. The lower-level `Vault::resolve` requires an authenticated reader for the exact query. A change of head during chunk reads requires a fresh read.
+5. `vault_order` verifies the original master and produces a payload, secret transport handle and validated master. Retain the handle, sign with the current account credential and verify the threshold delivery before `VerifiedEnvelope::open`. Do not reuse the transport key. For an old K0 backup supply both trusted pins to `Vault::legacy_import`. Only `legacy_vault_order` selects the legacy payload after checking K0 retirement. Open that copy, re-seal under the authenticated Active key and verify it before switching anchors.
+6. For each site use `SiteContext` and `SiteMaterial`. At the relying party register explicitly with `enroll`, issue a new challenge per login and verify the signed delegation. `link_from` needs the old site key. `reviewed_login` requires prior enrollment of independent review and a trusted RP-side approval. Persist bindings and consumed challenges atomically. Never auto-enroll a changed subject.
+
+### Mobile bridge
+
+The optional `mobile` feature enables [UniFFI](src/mobile.rs). `pqii_site_identity` accepts fixed-width input bytes and returns only the site public key, subject and blind tag. Level 2 requires a separate 32-byte seed. `pqii_public_vectors` has no private inputs. Compare its output with `qtn-cli pq-ii vectors` and [the shared fixture](../pqii-vectors.json). The fixture uses root bytes 0 through 95, independent bytes 96 through 127, account bytes 0 through 15, chain `qtn-test`, generation 7, origin `https://app.example.test`, persona `0x01020304` and epoch `0x0102030405060708`.
+
+Run from the workspace root.
+
+```sh
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-qvsp-client --features mobile --lib --test pqii --test-threads=1 -E 'test(qvsp_q4)'
+```

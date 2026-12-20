@@ -128,6 +128,7 @@ mod tests {
         );
         FaucetAccountOpening {
             credential: PasskeyCredential {
+                webauthn_rp_id_sha256: None,
                 cred_id: cred_id.into(),
                 alg: CosePasskeyAlg::MlDsa65PostQuantum,
                 public_key_bytes: pk_bytes.to_vec().into(),
@@ -1782,6 +1783,7 @@ mod tests {
         let mut rng = ChaCha20Rng::seed_from_u64(9964);
         let (p256_pk, _) = keygen_p256(&mut rng);
         let cred_es256 = PasskeyCredential {
+            webauthn_rp_id_sha256: None,
             cred_id: "phone-es256".into(),
             alg: CosePasskeyAlg::Es256Classical,
             public_key_bytes: p256_pk.clone().into(),
@@ -1793,6 +1795,7 @@ mod tests {
 
         let (pq_pk, _) = keygen_ml_dsa_65(&mut rng);
         let cred_pq = PasskeyCredential {
+            webauthn_rp_id_sha256: None,
             cred_id: "yubikey-mldsa65".into(),
             alg: CosePasskeyAlg::MlDsa65PostQuantum,
             public_key_bytes: pq_pk.into_bytes().to_vec().into(),
@@ -1887,6 +1890,7 @@ mod tests {
             .register_derived_account(
                 alice_acct,
                 PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "iphone-es256".into(),
                     alg: CosePasskeyAlg::Es256Classical,
                     public_key_bytes: alice_p256_pk.into(),
@@ -1904,6 +1908,7 @@ mod tests {
             .register_derived_account(
                 bob_acct,
                 PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "bob-cose49".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: bob_pk_bytes.to_vec().into(),
@@ -1925,6 +1930,7 @@ mod tests {
             1,
             SystemPrimitivePayload::RotateOrAddPasskey {
                 new_cred: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "yubikey-cose49".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: pq_pk_bytes.clone().into(),
@@ -1951,6 +1957,7 @@ mod tests {
             1,
             SystemPrimitivePayload::RotateOrAddPasskey {
                 new_cred: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "yubikey-cose49".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: pq_pk_bytes.into(),
@@ -2016,6 +2023,7 @@ mod tests {
             .register_derived_account(
                 whale,
                 PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "whale-cose49".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: whale_pk_bytes.to_vec().into(),
@@ -2038,6 +2046,7 @@ mod tests {
                 .register_derived_account(
                     id,
                     PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: "s".into(),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
                         public_key_bytes: pk_bytes.to_vec().into(),
@@ -2783,6 +2792,7 @@ mod tests {
             .register_derived_account(
                 bidder,
                 PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "bidder-cose49".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: bid_pk_bytes.to_vec().into(),
@@ -3128,6 +3138,7 @@ mod tests {
             .register_derived_account(
                 alice,
                 PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "pq-1".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: a_pk1_bytes.into(),
@@ -3145,6 +3156,7 @@ mod tests {
             .register_derived_account(
                 val,
                 PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "val-1".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: v_pk_bytes.into(),
@@ -3180,6 +3192,7 @@ mod tests {
             1,
             SystemPrimitivePayload::RotateOrAddPasskey {
                 new_cred: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "legacy-es".into(),
                     alg: CosePasskeyAlg::Es256Classical,
                     public_key_bytes: a_es_pk.into(),
@@ -3199,6 +3212,7 @@ mod tests {
             "pq-1",
             1,
             SystemPrimitivePayload::SetGuardianRecovery {
+                guardian_policy_ref: None,
                 guardian_account: None,
             },
             Some(&a_sk1),
@@ -3228,6 +3242,7 @@ mod tests {
             2,
             SystemPrimitivePayload::RotateOrAddPasskey {
                 new_cred: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "pq-2".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: a_pk2.into_bytes().to_vec().into(),
@@ -3295,6 +3310,7 @@ mod tests {
             SystemPrimitivePayload::RegisterAccount {
                 new_account_id: bob,
                 initial_cred: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "bob-pq".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: b_pk_bytes.into(),
@@ -3313,6 +3329,7 @@ mod tests {
             "pq-2",
             8,
             SystemPrimitivePayload::SetGuardianRecovery {
+                guardian_policy_ref: None,
                 guardian_account: Some(bob),
             },
             Some(&a_sk2),
@@ -3663,6 +3680,7 @@ mod tests {
             .register_derived_account(
                 v,
                 PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "s1".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: pk_bytes.to_vec().into(),
@@ -3946,6 +3964,7 @@ mod tests {
             .register_derived_account(
                 caller,
                 PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "vault-pq".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: pk_bytes.to_vec().into(),
@@ -4110,6 +4129,7 @@ mod tests {
             .register_derived_account(
                 user,
                 PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "k1".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: pk_bytes.to_vec().into(),
@@ -4130,6 +4150,7 @@ mod tests {
                 1,
                 SystemPrimitivePayload::RotateOrAddPasskey {
                     new_cred: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: cred_id.into(),
                         alg,
                         public_key_bytes: key.into(),
@@ -4175,6 +4196,7 @@ mod tests {
             acct.credentials.insert(
                 id.clone(),
                 PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: id,
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: p.into_bytes().to_vec().into(),
@@ -4184,6 +4206,7 @@ mod tests {
         check_credential_invariants(&acct).unwrap();
         let (p, _) = keygen_ml_dsa_65(&mut rng);
         let one_more = PasskeyCredential {
+            webauthn_rp_id_sha256: None,
             cred_id: "one-more".into(),
             alg: CosePasskeyAlg::MlDsa65PostQuantum,
             public_key_bytes: p.into_bytes().to_vec().into(),
@@ -4196,6 +4219,7 @@ mod tests {
         bricked.credentials.insert(
             "e1".into(),
             PasskeyCredential {
+                webauthn_rp_id_sha256: None,
                 cred_id: "e1".into(),
                 alg: CosePasskeyAlg::Es256Classical,
                 public_key_bytes: es_pk.clone().into(),
@@ -4263,6 +4287,7 @@ mod tests {
             .register_derived_account(
                 user,
                 PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "r1".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: pk_bytes.to_vec().into(),
@@ -4375,6 +4400,7 @@ mod tests {
                 .register_derived_account(
                     id,
                     PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: cred.into(),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
                         public_key_bytes: pk_bytes.to_vec().into(),
@@ -4524,6 +4550,7 @@ mod tests {
             .register_derived_account(
                 alice,
                 PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "alice-pq".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: a_pk_b.to_vec().into(),
@@ -4553,6 +4580,7 @@ mod tests {
                 .register_passkey_account(
                     reserved,
                     PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: "bad".into(),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
                         public_key_bytes: pk.into_bytes().to_vec().into(),
@@ -4574,6 +4602,7 @@ mod tests {
             .register_derived_account(
                 es_id,
                 PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "es-uncomp".into(),
                     alg: CosePasskeyAlg::Es256Classical,
                     public_key_bytes: es_uncomp_pk.into(),
@@ -4592,6 +4621,7 @@ mod tests {
         let b_nonce = 12345u128;
         let bob = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &b_pk_b, b_nonce);
         let b_cred = PasskeyCredential {
+            webauthn_rp_id_sha256: None,
             cred_id: "bob-1".into(),
             alg: CosePasskeyAlg::MlDsa65PostQuantum,
             public_key_bytes: b_pk_b.to_vec().into(),
@@ -4767,6 +4797,7 @@ mod tests {
             "alice-pq",
             2,
             SystemPrimitivePayload::SetGuardianRecovery {
+                guardian_policy_ref: None,
                 guardian_account: Some(AccountId::SIGNER_POOL),
             },
             Some(&a_sk),
@@ -5243,6 +5274,9 @@ mod tests {
             minted_gas: 0,
             received_gas: 0,
             guardian_account: None,
+            guardian_policy_ref: None,
+            pending_recovery: None,
+            recovery_frozen_until_unix_ms: 0,
             is_l2_signer: false,
             randao_nonce: 0,
             randao_commit: ByteArray::new([0u8; 32]),
@@ -5441,6 +5475,7 @@ mod tests {
         let proposer = AccountId::GATEWAY_PROPOSER;
         let pk = chain.fast_consensus.pk.clone();
         let mldsa_cred = |cid: &str, pk: &[u8]| PasskeyCredential {
+            webauthn_rp_id_sha256: None,
             cred_id: cid.into(),
             alg: CosePasskeyAlg::MlDsa65PostQuantum,
             public_key_bytes: pk.to_vec().into(),
@@ -6148,6 +6183,7 @@ mod tests {
             chain.accounts.get_mut(&bob).unwrap().credentials.insert(
                 cid.clone(),
                 PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: cid,
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: ByteBuf::from(pk.into_bytes().to_vec()),
@@ -11400,6 +11436,7 @@ mod tests {
         let recipient = signers[NUM_ACCOUNTS - 1].0;
         let (rot_pk, rot_sk) = keygen_ml_dsa_65(&mut rng);
         let rot_cred = PasskeyCredential {
+            webauthn_rp_id_sha256: None,
             cred_id: "acct-0-rotated".into(),
             alg: CosePasskeyAlg::MlDsa65PostQuantum,
             public_key_bytes: rot_pk.into_bytes().to_vec().into(),
@@ -11666,6 +11703,7 @@ mod tests {
             SystemPrimitivePayload::RegisterAccount {
                 new_account_id: charlie,
                 initial_cred: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "charlie-k0".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: charlie_pk_b.to_vec().into(),

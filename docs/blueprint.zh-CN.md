@@ -106,6 +106,7 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
   - `burned_uqtn = gas_mint_burned_uqtn + insurance_overflow_burned_uqtn`；
   - `QTN` 守恒：`Supply(h) = Supply(h - 1) + R_base(h) + burn_recycled_uqtn(h) - burned_uqtn(h)`（另加 50% 罚没销毁）；
   - `Gas` 守恒：`TotalGas(h) = Σ (a.minted_gas + a.received_gas + a.locked_storage_gas)`。[QVSP](qvsp.zh-CN.md) 默认关闭。`LiquidGas` 等于全网 Gas 总量减去存储锁定量。逐块对账时，加上铸造量与失败订单退费 `gas_refunded`，减去执行消耗，并计入同块系统操作。锁定和解锁只在可用余额与押金间划转。 应用条件派生沿用 50 Gas 预付订单。未完成时按尝试次数及入队底费结算，退款归实际付款人。组织证书订单在 7 天或 45 天档预付 80 Gas，90 天档预付 120 Gas。按声明截止秒缩短有效期不改变收费档位。
+  - [PQ-II](qvsp.zh-CN.md#pq-ii-设备登录与恢复) 配置守护、暂存、否决和执行依次计收 1、2、0 和 1 Gas。门户出资人锁定已有 Gas，用户承担各自的记录押金。开户无自动赠送。
 
 - **五池 Proof-of-Service 分配（`35 / 40 / 15 / 7 / 3`）**（分配基数 = `R_base(h) + burn_recycled_uqtn(h)`）：
   - **35% — L1 PoS 验证与多视角 dACME 节点池**（出块终局 + 全球多 ASN HTTP-01/DNS-01/CAA 校验）；

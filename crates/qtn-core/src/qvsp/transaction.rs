@@ -56,6 +56,9 @@ pub struct QvspAuthWitnessBundle {
     pub co_signatures: Vec<ByteBuf>,
     #[cbor(key = 2)]
     pub raw_witnesses: Vec<RawKeyWitness>,
+    #[cbor(key = 3)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovery_pops: Vec<ByteBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -183,7 +186,10 @@ impl QvspRequest {
             self.action,
             CreateAppCollection { .. } | ApplyAppBlueprint { .. }
         );
-        let owner = if self.target.ns_owner.is_ra() {
+        let owner = if self.target.ns_owner.is_portal() {
+            self.check_portal_action()?;
+            sender
+        } else if self.target.ns_owner.is_ra() {
             if !matches!(self.action, RevokeAppRecord { .. }) {
                 return Err("genesis RA tables only allow revocation".into());
             }
@@ -200,27 +206,7 @@ impl QvspRequest {
         {
             return Err("invalid QVSP owner or version".into());
         }
-        if p.read_deps.len() > 4
-            || p.read_deps.len() != self.read_collections.len()
-            || p.co_signers.len() > 8
-            || p.raw_signers.len() > 8
-            || p.co_signers
-                .windows(2)
-                .any(|w| w[0].account >= w[1].account)
-            || p.raw_signers
-                .windows(2)
-                .any(|w| w[0].pubkey_sha256 >= w[1].pubkey_sha256)
-            || p.co_signers.iter().any(|s| {
-                s.account == sender
-                    || s.account.is_system_reserved()
-                    || !(1..=128).contains(&s.cred_id.len())
-            })
-            || p.raw_signers
-                .iter()
-                .any(|s| s.alg != CosePasskeyAlg::MlDsa65PostQuantum || s.rp_id_sha256.is_some())
-        {
-            return Err("invalid QVSP signer projection".into());
-        }
+        validate_projection(p, sender, self.read_collections.len())?;
         let mut writes = BTreeSet::from([
             global_state_key(),
             acct_state_key(&sender),
@@ -288,7 +274,40 @@ impl QvspRequest {
     }
 }
 
-fn verify_sig(pk: &[u8], signature: &[u8], digest: &Hash256, ctx: &[u8]) -> Result<(), String> {
+fn validate_projection(
+    p: &QvspTxProjection,
+    sender: AccountId,
+    count: usize,
+) -> Result<(), String> {
+    if p.read_deps.len() > 4
+        || p.read_deps.len() != count
+        || p.co_signers.len() > 8
+        || p.raw_signers.len() > 8
+        || p.co_signers
+            .windows(2)
+            .any(|w| w[0].account >= w[1].account)
+        || p.raw_signers
+            .windows(2)
+            .any(|w| w[0].pubkey_sha256 >= w[1].pubkey_sha256)
+        || p.co_signers.iter().any(|s| {
+            s.account == sender
+                || s.account.is_system_reserved()
+                || !(1..=128).contains(&s.cred_id.len())
+        })
+        || p.raw_signers
+            .iter()
+            .any(|s| !s.alg.raw_binding(s.rp_id_sha256.is_some()))
+    {
+        return Err("invalid QVSP signer projection".into());
+    }
+    Ok(())
+}
+pub(super) fn verify_sig(
+    pk: &[u8],
+    signature: &[u8],
+    digest: &Hash256,
+    ctx: &[u8],
+) -> Result<(), String> {
     let pk: [u8; PK_BYTES] = pk
         .try_into()
         .map_err(|_| "invalid QVSP public key length")?;
@@ -321,24 +340,46 @@ pub(crate) fn check_bundle(
     payload: &SystemPrimitivePayload,
     witness: Option<&QvspAuthWitnessBundle>,
 ) -> Result<(), String> {
-    let counts = match payload {
-        SystemPrimitivePayload::Qvsp { request } => (
-            request.projection.co_signers.len(),
-            request.projection.raw_signers.len(),
+    let (p, n) = match payload {
+        SystemPrimitivePayload::Qvsp { request } => (Some(&request.projection), 0),
+        SystemPrimitivePayload::StageAccountRecovery { recovery } => (
+            Some(&recovery.projection),
+            recovery.proposed_credentials.len(),
         ),
-        _ => (0, 0),
+        SystemPrimitivePayload::RotateOrAddPasskey { new_cred, .. }
+            if new_cred.webauthn_rp_id_sha256.is_some() =>
+        {
+            (None, 1)
+        }
+        _ => (None, 0),
     };
+    let counts = (
+        p.map_or(0, |p| p.co_signers.len()),
+        p.map_or(0, |p| p.raw_signers.len()),
+        n,
+    );
     match witness {
-        None if counts == (0, 0) => Ok(()),
+        None if counts == (0, 0, 0) => Ok(()),
         Some(w)
-            if counts != (0, 0)
+            if counts != (0, 0, 0)
                 && counts.0 <= 8
                 && counts.1 <= 8
-                && counts == (w.co_signatures.len(), w.raw_witnesses.len())
-                && w.co_signatures.iter().all(|s| s.len() == SIG_BYTES)
-                && w.raw_witnesses
+                && n <= 4
+                && counts
+                    == (
+                        w.co_signatures.len(),
+                        w.raw_witnesses.len(),
+                        w.recovery_pops.len(),
+                    )
+                && w.co_signatures
                     .iter()
-                    .all(|w| w.public_key.len() == PK_BYTES && w.signature.len() == SIG_BYTES) =>
+                    .chain(&w.recovery_pops)
+                    .all(|s| (1..=5120).contains(&s.len()))
+                && w.raw_witnesses.iter().all(|w| {
+                    matches!(w.public_key.len(), 33 | PK_BYTES | 2017)
+                        && (1..=5120).contains(&w.signature.len())
+                })
+                && encode(w)?.len() <= 80 * 1024 =>
         {
             Ok(())
         }
@@ -346,60 +387,143 @@ pub(crate) fn check_bundle(
     }
 }
 
-/// Repeat account lookup on the sequential state even after mempool checks.
-/// Finalized, pruned replay skips only the detached cryptographic operations.
+/// Always resolve co-signers against the sequential overlay. Finalized replay
+/// skips only the detached signatures, keeping role, schedule and key checks.
 pub(crate) fn verify_authorization<'a>(
     tx: &SignedPasskeyTx,
     digest: &Hash256,
     replay: bool,
+    q4: Option<Q4Schedule>,
     account: impl Fn(&AccountId) -> Option<&'a AccountState>,
 ) -> Result<(), String> {
+    use crate::chain_kernel::{validate_passkey_credential, PasskeyCredential};
+    use SystemPrimitivePayload::*;
     if !replay {
         check_bundle(&tx.payload, tx.qvsp_witness.as_ref())?;
     }
-    let SystemPrimitivePayload::Qvsp { request } = &tx.payload else {
-        return Ok(());
-    };
-    request.access_set(tx.sender)?;
     let witness = if replay {
         None
     } else {
         tx.qvsp_witness.as_ref()
     };
+    let p = match &tx.payload {
+        Qvsp { request } => {
+            request.access_set(tx.sender)?;
+            if request.target.ns_owner.is_portal()
+                && q4.is_none_or(|c| c.releases() != request.target)
+            {
+                return Err("inactive portal".into());
+            }
+            &request.projection
+        }
+        RotateOrAddPasskey { new_cred, .. } if new_cred.webauthn_rp_id_sha256.is_some() => {
+            validate_passkey_credential(new_cred)?;
+            new_cred.check_rp(q4)?;
+            if let Some(w) = witness {
+                new_cred.verify_pop(q4, digest, 0, &w.recovery_pops[0])?;
+            }
+            return Ok(());
+        }
+        RegisterAccount { initial_cred, .. } => return initial_cred.check_rp(q4),
+        StageAccountRecovery { recovery } => {
+            validate_projection(&recovery.projection, tx.sender, 0)?;
+            let target = account(&recovery.target).ok_or("missing recovery target")?;
+            replacement(
+                &recovery.proposed_credentials,
+                target.pq_lock || recovery.enable_pq_lock,
+                q4,
+            )?;
+            if let Some(w) = witness {
+                for (i, c) in recovery.proposed_credentials.iter().enumerate() {
+                    c.verify_pop(q4, digest, i as u8, &w.recovery_pops[i])?;
+                }
+            }
+            &recovery.projection
+        }
+        SetGuardianRecovery {
+            guardian_policy_ref: Some(_),
+            ..
+        }
+        | ExecuteAccountRecovery { .. }
+        | VetoAccountRecovery { .. }
+            if q4.is_none() =>
+        {
+            return Err("Q4 inactive".into())
+        }
+        _ => return Ok(()),
+    };
     let mut seen = BTreeSet::new();
-    for (i, claim) in request.projection.co_signers.iter().enumerate() {
-        let cred = account(&claim.account)
-            .and_then(|a| a.credentials.get(&claim.cred_id))
+    let mut components = BTreeSet::new();
+    for (i, claim) in p.co_signers.iter().enumerate() {
+        let a = account(&claim.account).ok_or("unbound QVSP co-signer account")?;
+        let cred = a
+            .credentials
+            .get(&claim.cred_id)
             .ok_or("unbound QVSP co-signer credential")?;
-        if cred.alg != CosePasskeyAlg::MlDsa65PostQuantum
-            || !seen.insert(<Hash256>::from(Sha256::digest(&cred.public_key_bytes)))
+        cred.check_rp(q4)?;
+        if (!cred.alg.is_pq() && (a.pq_lock || cred.webauthn_rp_id_sha256.is_none()))
+            || !seen.insert(Hash256::from(Sha256::digest(&cred.public_key_bytes)))
+            || cred
+                .subkeys()
+                .any(|k| !components.insert(Hash256::from(Sha256::digest(k))))
         {
             return Err("invalid QVSP co-signer".into());
         }
         if let Some(w) = witness {
-            verify_sig(
-                &cred.public_key_bytes,
-                &w.co_signatures[i],
-                digest,
-                ACCOUNT_SIGNATURE_CONTEXT,
-            )?;
+            if cred.webauthn_rp_id_sha256.is_some() {
+                cred.verify_assertion(
+                    q4,
+                    ACCOUNT_SIGNATURE_CONTEXT,
+                    digest,
+                    i as u8,
+                    &w.co_signatures[i],
+                )?;
+            } else {
+                verify_sig(
+                    &cred.public_key_bytes,
+                    &w.co_signatures[i],
+                    digest,
+                    ACCOUNT_SIGNATURE_CONTEXT,
+                )?;
+            }
         }
     }
-    for (i, claim) in request.projection.raw_signers.iter().enumerate() {
-        if !seen.insert(*claim.pubkey_sha256) {
-            return Err("duplicate QVSP signer".into());
+    for (i, claim) in p.raw_signers.iter().enumerate() {
+        if !seen.insert(*claim.pubkey_sha256)
+            || claim
+                .rp_id_sha256
+                .is_some_and(|rp| q4.is_none_or(|c| c.rp_id_sha256 != rp))
+        {
+            return Err("duplicate QVSP signer or unregistered RP".into());
         }
         if let Some(w) = witness {
             let raw = &w.raw_witnesses[i];
-            if <Hash256>::from(Sha256::digest(&raw.public_key)) != *claim.pubkey_sha256 {
+            if Hash256::from(Sha256::digest(&raw.public_key)) != *claim.pubkey_sha256 {
                 return Err("QVSP key digest mismatch".into());
             }
-            verify_sig(
-                &raw.public_key,
-                &raw.signature,
-                digest,
-                RAW_SIGNATURE_CONTEXT,
-            )?;
+            let cred = PasskeyCredential {
+                cred_id: "raw".into(),
+                alg: claim.alg,
+                public_key_bytes: raw.public_key.clone(),
+                webauthn_rp_id_sha256: claim.rp_id_sha256,
+            };
+            validate_passkey_credential(&cred)?;
+            if cred
+                .subkeys()
+                .any(|k| !components.insert(Hash256::from(Sha256::digest(k))))
+            {
+                return Err("duplicate QVSP subkey".into());
+            }
+            if claim.rp_id_sha256.is_some() {
+                cred.verify_assertion(q4, RAW_SIGNATURE_CONTEXT, digest, i as u8, &raw.signature)?;
+            } else {
+                verify_sig(
+                    &raw.public_key,
+                    &raw.signature,
+                    digest,
+                    RAW_SIGNATURE_CONTEXT,
+                )?;
+            }
         }
     }
     Ok(())
@@ -460,7 +584,7 @@ impl SystemPrimitivePayload {
     }
     pub fn is_emergency(&self) -> bool {
         match self {
-            Self::RevokeCert { .. } => true,
+            Self::RevokeCert { .. } | Self::VetoAccountRecovery { .. } => true,
             Self::Qvsp { request } => matches!(
                 request.action,
                 QvspAction::RevokeAppRecord { .. } | QvspAction::VetoStagedAppRecord { .. }

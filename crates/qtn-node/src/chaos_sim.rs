@@ -254,6 +254,7 @@ pub fn build_chaos_fixtures(seed: u64) -> Box<ChaosFixtures> {
                 add_bond_uqtn: INITIAL_BOND,
                 add_liquid_uqtn: 100 * MICRO_QTN,
                 credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: format!("val-{i}"),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: pk.as_array().to_vec().into(),
@@ -278,6 +279,7 @@ pub fn build_chaos_fixtures(seed: u64) -> Box<ChaosFixtures> {
                 add_bond_uqtn: INITIAL_BOND,
                 add_liquid_uqtn: 100 * MICRO_QTN,
                 credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: format!("l2-{node_id}"),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: l2_pks[i].as_array().to_vec().into(),
@@ -1227,6 +1229,7 @@ mod tests {
                     add_bond_uqtn: BOND,
                     add_liquid_uqtn: 100 * MICRO_QTN,
                     credential: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: cid.clone(),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
                         public_key_bytes: pk.as_array().to_vec().into(),
@@ -2134,6 +2137,7 @@ mod tests {
                 add_bond_uqtn: 0,
                 add_liquid_uqtn: 5_000 * MICRO_QTN,
                 credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "alice-0".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: alice_pk_bytes.to_vec().into(),
@@ -2148,6 +2152,7 @@ mod tests {
                 add_bond_uqtn: 1_000 * MICRO_QTN,
                 add_liquid_uqtn: 50 * MICRO_QTN,
                 credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "prop-0".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: prop_pk_bytes.to_vec().into(),
@@ -3118,6 +3123,7 @@ mod tests {
                     add_bond_uqtn: MIN_L2_SIGNER_BOND_UQTN,
                     add_liquid_uqtn: 5_000_000,
                     credential: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: "pass".into(),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
                         public_key_bytes: pk_b.to_vec().into(),

@@ -20,7 +20,7 @@ flowchart LR
 
 ### 集合与引用
 
-账户控制自己的 `self:<AccountId>` 命名空间，轮换凭证不改变该空间。系统前缀 `sys:` 保留给协议，Q3 只开放下文约定的两张 `sys:ra` 表。创建时实例号与策略序号均填零。账本分配单调递增的非零实例号，初始策略序号为 1。后续交易必须同时匹配两者。同名集合重建后，旧引用失效。
+账户控制自己的 `self:<AccountId>` 命名空间，轮换凭证不改变该空间。系统前缀 `sys:` 保留给协议，Q3 开放两张 `sys:ra` 表，Q4 增加 `sys:ii-portal/releases`。创建时实例号与策略序号均填零。账本分配单调递增的非零实例号，初始策略序号为 1。后续交易必须同时匹配两者。同名集合重建后，旧引用失效。
 
 `ApplyAppBlueprint` 一次创建 1–8 个集合及最多 16 条初始记录。目标指定第一张表。签名覆盖有序清单。草稿中的依赖节点用实例号零和缺省的显式所有者表示局部引用，此时策略序号字段存放从零开始的集合索引，签名中的集合名必须与该索引一致。内核在持久化前解析出真实实例号和策略版本。重名、初始键重复、引用错误、守卫未通过或押金不足都会回滚整笔交易。初始记录沿用普通写入或暂存规则，显式读取的依赖来自本笔交易前的状态。
 
@@ -43,7 +43,7 @@ flowchart LR
 
 ### 签名与重放
 
-发送者使用已有 Passkey 交易签署完整请求。声明中包含读取键、至多八个协签账户和至多八个裸钥主体，两组签名主体分别严格升序。当前辅助签名使用 ML-DSA-65。同块前序交易换钥后，后续交易按最新凭证检查。`QvspRequest::access_set` 描述从请求可直接确定的键。策略还可解析身份与证书键，押金结算会从被改动的记录中查出应退款的账户。
+发送者使用已有 Passkey 交易签署完整请求。声明中包含读取键、至多八个协签账户和至多八个裸钥主体，两组签名主体分别严格升序。Q1–Q3 使用 ML-DSA-65 辅助签名。Q4 另支持绑定 RP 的 ES256 和混合断言。同块前序交易换钥后，后续交易按最新凭证检查。`QvspRequest::access_set` 描述从请求可直接确定的键。策略还可解析身份与证书键，押金结算会从被改动的记录中查出应退款的账户。
 
 规范交易承诺正文、签名主体声明、扣款上限、版本条件等全部状态输入。临时签名材料和验签用裸公钥进入[分离见证](merkle-tree-blocks.zh-CN.md)。经终局认证的裁剪重放可以跳过这些验签操作，仍须重新执行守卫、账务和状态转移。
 
@@ -171,9 +171,64 @@ RA 在自己的命名空间用 `CreateAppCollection` 选择 `OrgTemplate`，建�
 
 测试配置通过签名交易 `POST /chain/tx` 使用。单机 ACME 直接签发入口不公布这些配置，收到组织请求返回 409。公网 Track A MTC 流程保持独立。测试策略 OID 和 LEI 校验只用于隔离环境的互操作检查，不代表公网信任、机构认证或外部审计。
 
+## PQ-II 设备登录与恢复
+
+Q4 只在显式启用的测试链上运行。它依赖 Q2，可与 Q3 名录共存。高度零的创世状态封存前，完成其他阶段的配置，再调用 `snapshot.schedule_qvsp_q4(first, sponsor, publishers, "https://id.example.test")?`。配置五个不同的 PQ 锁定账户。出资人从已有 Gas 中锁定集合描述符押金和 128 Gas 的发布池。客户端须从门户以外的可信渠道获取创世配置与足够新的共识信任锚。
+
+### 验证设备
+
+[断言验证器](../crates/qtn-core/src/qvsp/webauthn.rs) 采用受限的 [WebAuthn 断言流程](https://www.w3.org/TR/webauthn-3/#sctn-verifying-assertion)。创世固定规范 HTTPS 来源及其精确 DNS 主机名的 SHA-256，后者作为 RP ID。非默认端口参与来源匹配。暂不接受原生应用来源、关联来源、跨源嵌入和额外认证器扩展数据。交易挑战区分签名角色，配合账户 nonce 防止重用。断言须同时满足用户在场和用户验证。仅凭 UV 标记无法证明用户使用了生物识别。
+
+- 未绑定 RP 的旧 ES256 和 ML-DSA-65 继续使用原 COSE 签名。已绑定 RP 的 ES256 必须提交断言。已锁定的账户拒绝单独的经典算法。
+- 私有算法 `-65570` 的公钥依次拼接 33 字节压缩 P-256 公钥、1,952 字节 ML-DSA-65 公钥和 32 字节 RP 摘要。注册、增添、恢复和使用时均要求两份签名。同一账户内各凭证的子公钥不得重复。混合凭证可以作为最后一把 PQ 凭证。标准 ACME 不接受这些设备断言。
+- 仍有旧设备时，可由旧设备授权添加新凭证。漫游认证器必须能完成完整策略。缺少 PRF 等必要能力时，须选择其他已登记设备或明确发起恢复。
+
+### 所有设备遗失
+
+| 签名交易 | Gas | 生效规则 |
+| --- | ---: | --- |
+| `SetGuardianRecovery` | 1 | 选择另一已登记账户、固定一项策略，或清空两者。Q4 下重新配置会清除候选和冻结期并递增密钥纪元。 |
+| `StageAccountRecovery` | 2 | 守护人或策略签名人提交 1–4 把完整替换凭证和持有证明。同时只能有一个申请，从区块时间起公示 48 小时。 |
+| `VetoAccountRecovery` | 0 | 生效前号主可否决指定申请。新申请冻结七天，号主可重新配置解除冻结。 |
+| `ExecuteAccountRecovery` | 1 | 到期后任一有足够 Gas 的账户可结算指定申请。复核目标纪元、守护人、策略及 PQ 锁后，整体替换凭证并递增纪元。 |
+
+[策略引用](../crates/qtn-core/src/qvsp/recovery.rs) 固定号主的 APPC 键、实例号与策略序号。恢复时从写入守卫中只接受固定账户、固定裸钥摘要及其正向签名组合。目标账户不能计入守护人。禁止依赖交易发送者身份的通用谓词及依赖记录的条件。更换策略或重建集合后须重新绑定。增删凭证会使待执行申请失效。同块后续交易按新状态查找主签与协签凭证，裁剪重放也遵循相同顺序。
+
+### 建库、报价和首次同步
+
+使用 `MonotonicSeq`、`RecordCreatorPayer` 和号主守卫创建 `self:<owner>/pq-ii-vault`，按已终局证明固定实例号。[Rust SDK](../sdks/rust/src/pqii/vault.rs) 将主种子、盲化盐、主体秘密各 32 字节组成 96 字节根载荷。Level 2 为每站独立生成随机的 32 字节种子，锚点键为 `site:g<generation>:<blind-tag-hex>`。根载荷不含站点列表，须另存站点配置、persona 和站点纪元。
+
+1. 从经认证目录选择 Active 身份主钥，以 `AccountPrivate { owner }` 封装。根载荷使用 `pq-ii/vault-v1/g<generation>`，独立站点使用 `pq-ii/site/g<generation>/<blind-tag-hex>`。保留原始头部和完整规范信封的 SHA3-256。
+2. 模式 0 将信封保存在链下，可给出最多两条各 128 个 UTF-8 字节的提示。另备独立副本。模式 1 只用于根密文，先写 16 条各 2,543 字节的分片，再发布 `manifest`。每个分片键固定代号、完整摘要和从零开始的序号，刷新时保留旧分片。读取要求每片记录序号为 1、实例一致、终局区块相同。
+3. 新设备验证正式记录与完整摘要后，用原主钥和新生成的内联传输公钥签署 `DeriveVetKdByKey`。遵守 ExtractOnly 截止与退役状态。本地解封后用设备 PRF 重新封装。每个独立站点需另行提取。迁移主钥时先用新的 Active 主钥重封并验证副本，再切换锚点。旧 K0 密文须显式使用旧格式读取和迁移，禁止从摘要猜测主钥。
+4. 向 `Vault::quote` 传入预期实例、高度、时间和实际记录。清单计费投影不超过 1 KiB 时需 `8 + D(APPC) + D(APPR)`。估价复用执行逻辑。整数编码长度变化可能影响报价，签署前应核对扣款上限。注册另需 1 Gas，成功普通提取每次 50 Gas。可燃烧 QTN 或接受他人明确转账。默认无欢迎赠送。
+
+跨端派生统一使用 UTF-8 文本、大端定宽整数、原始 16 字节账户 ID 和小写十六进制盲化标签。HKDF 参数依次为输入材料、盐、上下文和输出长度。以相应的 32 字节结果作为 ML-DSA-65 确定性密钥生成的输入。
+
+```text
+P = origin || "|" || u32be(persona)
+S = P || "|" || u64be(site_epoch)
+blind = HMAC-SHA256(blind_salt, "QTN-PQII-BLIND-V1|" || S)
+sub = base64url_no_pad(HMAC-SHA256(subject_secret, "QTN-PQII-SUB-V2|" || P))
+salt1 = "QTN-PQII-L1-SALT-V1|" || chain || "|" || account[16] || u64be(generation)
+seed1 = HKDF-SHA512(master_seed, salt1, "QTN-PQII-SITE-L1-V1|" || S, 32)
+salt2 = "QTN-PQII-L2-SALT-V1|" || chain
+seed2 = HKDF-SHA512(independent_site_seed, salt2, "QTN-PQII-SITE-L2-V1|" || origin, 32)
+```
+
+### 验证门户和站点
+
+使用[双槽证明](#独立验证)读取 `sys:ii-portal/releases/current`。单独启用时固定实例 1，与 Q3 共存时为实例 3，策略序号均为 1。三人联署按路径排序的资产清单。24 小时内任一发布人可以否决。到期后须另行激活。`Q4Schedule::verify_release` 核对已固定信任锚的正式 Active 记录、最低高度与发行序号、全部路径及各资源 SHA-256。候选不会自行覆盖正式版本。首装与验证器更新仍依赖可信分发渠道。
+
+[站点验证器](../sdks/rust/src/pqii/delegation.rs) 核验签名中的来源、链、主体、代号、独立会话公钥和五分钟内一次性挑战。委托最长八小时。保留主体秘密可跨代保持 `sub`。换绑要求旧钥签发的关联声明或预先登记的独立复核。重置主体秘密会改变主体。清单证明无法单独证明站点归属。若站点另行实施账户关联恢复，须核实原有绑定、明确同意和新授权。披露 AccountId 可能让站点相互关联。既有令牌由站点负责处理。
+
+[浏览器登录](../sdks/ts/README.md) 默认采用整页[授权码流程](https://openid.net/specs/openid-connect-core-1_0.html#AuthRequest)和 [S256 PKCE](https://www.rfc-editor.org/rfc/rfc7636)。业务站点后端保管 state、nonce 和 verifier，精确匹配完整回调，交换一次性授权码并检查已验签令牌的发行方与受众。弹窗可选。[COOP](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Cross-Origin-Opener-Policy#opening_with_window.open) 可能切断 opener。只有来源、窗口和 state 均匹配时才接收消息。无法通信时回到整页流程，保留现有隔离头。
+
+运行 `qtn-cli pq-ii vectors` 对照[公开向量](../sdks/pqii-vectors.json)。Rust、UniFFI 和浏览器 Worker 核对两种 ML-DSA 公钥摘要。[Swift](../sdks/swift/README.md) 独立核对盲化标签、主体和两种 HKDF 输出。JS 只能尽力清理缓冲区。实际部署 Worker 和 OIDC 组件仍须依托可信应用代码和独立的用户认证。
+
 ## 启用与兼容
 
-四个阶段均默认关闭。在隔离链确认创世承诺前配置初始 `ChainLedgerSnapshot`。所有副本都须对激活高度达成一致。单机网关的初始高度可能已包含 Root 和 ICA 的证书登记高度。以下示例在初始高度之后的第一个区块开启 Q0–Q2。Q3 还需按上文配置测试名录。
+五个阶段均默认关闭。在隔离链确认创世承诺前配置初始 `ChainLedgerSnapshot`。所有副本都须对激活高度达成一致。单机网关的初始高度可能已包含 Root 和 ICA 的证书登记高度。以下示例在初始高度之后的第一个区块开启 Q0–Q2。Q3 还需按上文配置测试名录。
 
 ```rust
 let first = snapshot.height.checked_add(1).ok_or("height overflow")?;
@@ -226,6 +281,14 @@ Q0 开启所有者模式，Q1 增加策略、蓝图、过户和生命周期，Q2
 
 设备记录完整值为 3,757 B，吊销后墓碑为 297 B。用户名注册、过户、设备登记、吊销各提交一次成功样本，耗时依次为 165.2、169.3、185.4、175.1 毫秒。11 块裁剪重放用时 3.35 ms，从已导出的状态键值重建用时 3.87 ms。重建计时不含数据库打开与磁盘读取。
 
+### PQ-II 样例
+
+[SDK 测试](../sdks/rust/tests/pqii.rs) 不预设补贴。模式 0 使用两条各一字节的提示、实例 2、代号 7 和链 `qtn-test`。APPC 与清单 APPR 各占 169 和 357 字节。计费投影分别为 175 和 355 字节，锁定 3 和 8 Gas，加上执行费 8 Gas，已有账户合计需要 **19 Gas**。
+
+模式 1 使用两条各 128 字节的提示，执行需 88 Gas，锁定 751 Gas。开户并提取一次后合计 890 Gas。增加 100 个独立站点锚点，计入 101 次提取、不计开户时共需 7,589 Gas。最大带标签记录为 2,782 字节。以上仅为样例，每次发布前应重新报价。
+
+本地 HTTPS 测试中，Chromium、Firefox 和 WebKit 各完成九次整页登录和九次请求弹窗的登录。门户为 `unsafe-none`、业务页为 `unsafe-none` 或 `same-origin-allow-popups` 时能收到消息。每款浏览器的其余七种组合均回退到整页。测试使用本地令牌和合成 PRF 输入，未覆盖实体认证器或手机浏览器。
+
 ## 限制资源占用的验证方式
 
 逐条串行执行。存储测试使用小委员会和进程内的确定性测试运行时。
@@ -236,6 +299,7 @@ CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-core --
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-cli qvsp
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-node --lib -E 'test(qvsp) | test(validator_rpc_serves_verifiable_state_and_mmb_proofs)'
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-qvsp-client --test dmsg --success-output=immediate
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-qvsp-client --features mobile --lib --test pqii --test-threads=1 -E 'test(qvsp_q4)'
 QTN_Q3_CERT_DIR="$(mktemp -d)"
 export QTN_Q3_CERT_DIR
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-core --lib qvsp_q3_signed_orders

@@ -351,6 +351,8 @@ To prevent cold-start price collapse and defeat silent `Gas` stockpiling without
 
 [QVSP](qvsp.md) is off by default. `LiquidGas` equals total Gas less storage locks. Locking and unlocking count as neither minting nor consumption. Applications can also gate future key releases on public records. Previously delivered keys remain usable offline after revocation.
 
+The opt-in [PQ-II](qvsp.md#pq-ii-device-login-and-recovery) profile separates recovery of account control from access to encrypted site material. A guardian can propose replacement keys after device loss. The owner has 48 hours to veto. Successful execution preserves the account ID. Historical data still requires an intact envelope and an available original identity master.
+
 An isolated network can enable [organization claims](qvsp.md#organization-claims-and-issuance). The co-signed claim covers organization data. Issuance still checks current accreditation and domain control. Public MTCs do not depend on application state.
 
 $$

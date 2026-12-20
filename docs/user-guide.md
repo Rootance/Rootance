@@ -523,6 +523,10 @@ Run `qtn-cli threshold status --call-id 1 --url URL --chain-id CHAIN --validator
 
 For [guarded QVSP extraction](qvsp.md#guarded-key-extraction), use `vetkd verify-key --app-use encrypt` to authenticate the active identity master and directory. Save `--out` and `--record-out` to distinct files. Encrypt with `--chain-id`, `--mpk`, `--master-record`, `--envelope` and `--scope-app`. Recheck the original master ID with `--app-use extract` before submitting `vetkd request-key --app-envelope <file> --app-read-deps <hex,...>`. Supply formal state keys in guard slot order and omit the list when empty.
 
+### PQ-II on a test chain
+
+Run `qtn-cli pq-ii vectors` to compare public test outputs with the [browser](../sdks/ts/README.md), [Swift](../sdks/swift/README.md) and [Rust](../sdks/rust/README.md) SDKs. Never supply a private seed to this command. Before enrolling, pin the portal schedule and verify the current release. Budget for storage bonds and one extraction per new root or independent site. Keep a backup of off-chain ciphertext. Set up [PQ-II](qvsp.md#pq-ii-device-login-and-recovery) guardians and site recovery before losing a device. Check the finalized request ID and veto an unexpected replacement within 48 hours.
+
 ### Organization test certificates
 
 On an explicitly configured chain, the RA uses `qtn-cli ov-ev create-claims` and `claim-prepare`. The subscriber reviews the exact transaction ID and fields with `claim-inspect` before using `claim-cosign`. After submission and finality, use `claim-verify` with the two record proofs at one head. Submit a signed CSR-derived order with `request-cert`. See the [commands](../crates/qtn-cli/README.md#organization-test-orders) and [authorization requirements](qvsp.md#organization-claims-and-issuance).

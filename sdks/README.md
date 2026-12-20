@@ -6,13 +6,16 @@ Protocol 21 clients should follow the [current wire contract](../docs/api-refere
 
 ## Rust
 
-[QVSP Rust client](rust/README.md) builds application requests, submits signed transactions to a local gateway, verifies pinned proofs and validates the dMsg two-table example.
+[QVSP Rust client](rust/README.md) builds application requests, submits signed transactions to a local gateway, verifies pinned proofs and validates the dMsg two-table example, and implements PQ-II vaults, delegations and the optional mobile bridge.
+
+## PQ-II clients
+
+- [Browser and back-channel SDK](ts/README.md) covers WebAuthn, the dedicated worker, session delegation and authorization code exchange.
+- [Swift package](swift/README.md) checks independent CryptoKit outputs against [the shared vectors](pqii-vectors.json).
 
 ## Planned Layout
-- `sdks/ts/` — TypeScript / JavaScript SDK (Node.js / Deno / Bun; browser WebAuthn Passkeys once the chain accepts WebAuthn assertions — not implemented yet)
 - `sdks/python/` — Python SDK & ACME/MTC helpers
 - `sdks/go/` — Go SDK for backend services, ACME integrations & infrastructure tooling
-- `sdks/swift/` — Swift / iOS / macOS SDK (Apple Passkey / Secure Enclave)
 - `sdks/kotlin/` — Kotlin / Android / JVM SDK (Android Credential Manager)
 
 Protocol and wire format specifications live in [`../docs/api-reference.md`](../docs/api-reference.md) and [`../docs/account-id-design.md`](../docs/account-id-design.md).

@@ -523,6 +523,10 @@ sleep 3
 
 申请 [QVSP 条件派生](qvsp.zh-CN.md#条件密钥派生) 时，先用 `vetkd verify-key --app-use encrypt` 核验目录和活跃主钥，将 `--out` 与 `--record-out` 保存到不同文件。加密时指定 `--chain-id --mpk --master-record --envelope --scope-app` 及各自参数。提取时以 `--app-use extract` 和原主钥标识重新核验，再用 `vetkd request-key --app-envelope <file> --app-read-deps <hex,...>` 提交，按守卫的槽位顺序填写正式状态键。无依赖时省略列表。
 
+### 测试链上的 PQ-II
+
+运行 `qtn-cli pq-ii vectors`，和[浏览器](../sdks/ts/README.md)、[Swift](../sdks/swift/README.md)、[Rust](../sdks/rust/README.md) SDK 比对公开向量。不要向命令传入私密种子。接入前先固定门户配置并验证正式发布。预留押金以及每份根载荷或独立站点的提取费用。另行备份链下密文。提前配置 [PQ-II](qvsp.zh-CN.md#pq-ii-设备登录与恢复) 守护方式和站点换绑策略。发现意外的换钥申请时，核对终局申请 ID 并在 48 小时内否决。
+
 ### 测试组织证书
 
 在已显式启用的隔离链上，RA 用 `qtn-cli ov-ev create-claims` 建表，再以 `claim-prepare` 准备待联署文件。企业用 `claim-inspect` 核对声明和交易 ID，通过 `claim-cosign` 联署。提交并终局后，以同一头的组织和准入证明运行 `claim-verify`。最后用 `request-cert` 提交 CSR 对应的签名订单。详见[命令示例](../crates/qtn-cli/README.md#organization-test-orders)和[授权要求](qvsp.zh-CN.md#组织认证与证书签发)。

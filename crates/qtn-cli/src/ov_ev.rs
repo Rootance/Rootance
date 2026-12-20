@@ -165,6 +165,7 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
         }
         let signature = key.sign_ml_dsa_bytes(&digest, ACCOUNT_SIGNATURE_CONTEXT)?;
         tx.qvsp_witness = Some(QvspAuthWitnessBundle {
+            recovery_pops: vec![],
             co_signatures: vec![signature.into()],
             raw_witnesses: vec![],
         });

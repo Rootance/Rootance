@@ -925,11 +925,15 @@ pub fn block_base_emission_uqtn(height: u64) -> u64 {
 
 /// COSE Algorithm Identifiers supporting WebAuthn transition to Post-Quantum (`RFC 9964`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(i32)]
 pub enum CosePasskeyAlg {
     /// Classical WebAuthn `ES256` (NIST P-256 ECDSA, COSE alg `-7`) for legacy device onboarding.
     Es256Classical = -7,
     /// Post-Quantum WebAuthn / Hardware Passkey `ML-DSA-65` (COSE alg `-49`, IETF **RFC 9964**).
     MlDsa65PostQuantum = -49,
+    /// QTN-private policy. Both a UV WebAuthn assertion and an ML-DSA-65
+    /// signature are mandatory. This is not an ACME JWS algorithm.
+    HybridBiometricPq = -65570,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -939,9 +943,13 @@ pub struct PasskeyCredential {
     #[cbor(key = 2)]
     pub alg: CosePasskeyAlg,
     /// `MlDsa65PostQuantum`: exact 1,952 B FIPS 204 PK.
+    /// `HybridBiometricPq`: compressed P-256, ML-DSA-65 and the RP digest.
     /// `Es256Classical`: canonical 33 B compressed SEC1 encoded NIST P-256 verifying key (`0x02`/`0x03`).
     #[cbor(key = 3)]
     pub public_key_bytes: ByteBuf,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webauthn_rp_id_sha256: Option<ByteArray<32>>,
 }
 
 impl PasskeyCredential {
@@ -951,7 +959,13 @@ impl PasskeyCredential {
     pub fn to_cose_key_cbor(&self) -> Result<Vec<u8>, String> {
         let mut key = CoseKey::new();
         key.set_kid(self.cred_id.as_bytes().to_vec());
+        if self.webauthn_rp_id_sha256.is_some() {
+            return Err("RP-bound credentials require the QTN credential encoding".into());
+        }
         match self.alg {
+            CosePasskeyAlg::HybridBiometricPq => {
+                return Err("private hybrid key requires RP binding".into());
+            }
             CosePasskeyAlg::MlDsa65PostQuantum => {
                 if self.public_key_bytes.len() != PK_BYTES {
                     return Err("invalid ML-DSA-65 public key length for COSE_Key AKP".into());
@@ -1012,6 +1026,7 @@ impl PasskeyCredential {
                 .map_err(|_| "malformed ML-DSA-65 public key in COSE_Key")?;
             Ok(Self {
                 cred_id,
+                webauthn_rp_id_sha256: None,
                 alg: CosePasskeyAlg::MlDsa65PostQuantum,
                 public_key_bytes: ByteBuf::from(pk_arr.to_vec()),
             })
@@ -1043,6 +1058,7 @@ impl PasskeyCredential {
                 .map_err(|_| "invalid P-256 point in COSE_Key")?;
             Ok(Self {
                 cred_id,
+                webauthn_rp_id_sha256: None,
                 alg: CosePasskeyAlg::Es256Classical,
                 public_key_bytes: ByteBuf::from(vk.to_sec1_point(true).as_bytes().to_vec()),
             })
@@ -1098,6 +1114,15 @@ pub struct AccountState {
     #[cbor(key = 13)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guardian_account: Option<AccountId>,
+    #[cbor(key = 28)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardian_policy_ref: Option<crate::qvsp::GuardianPolicyRef>,
+    #[cbor(key = 29)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_recovery: Option<Box<crate::qvsp::PendingAccountRecovery>>,
+    #[cbor(key = 30)]
+    #[serde(default, skip_serializing_if = "crate::qvsp::zero")]
+    pub recovery_frozen_until_unix_ms: u64,
     /// When `true`, this account serves in the L2 threshold `ML-DSA-65` / HSM signer tier and is
     /// subject to the longer **28-day** unbonding cooldown (`L2_SIGNER_UNBOND_COOLDOWN_BLOCKS`).
     #[cbor(key = 14)]
@@ -1181,12 +1206,30 @@ impl AccountState {
             sha3::Digest::update(&mut h, (cred.alg as i32).to_be_bytes());
             sha3::Digest::update(&mut h, (cred.public_key_bytes.len() as u32).to_be_bytes());
             sha3::Digest::update(&mut h, &cred.public_key_bytes);
+            if let Some(rp) = cred.webauthn_rp_id_sha256 {
+                sha3::Digest::update(&mut h, b"QTN-RP-V1|");
+                sha3::Digest::update(&mut h, *rp);
+            }
         }
         sha3::Digest::update(&mut h, self.randao_nonce.to_be_bytes());
         sha3::Digest::update(&mut h, self.randao_commit.as_slice());
         sha3::Digest::update(&mut h, self.unbond_unlock_unix_ms.to_be_bytes());
         if self.locked_storage_gas != 0 {
             sha3::Digest::update(&mut h, self.locked_storage_gas.to_be_bytes());
+        }
+        if self.guardian_policy_ref.is_some()
+            || self.pending_recovery.is_some()
+            || self.recovery_frozen_until_unix_ms != 0
+        {
+            sha3::Digest::update(&mut h, b"QTN-ACCOUNT-RECOVERY-V1|");
+            hash_ordered_cbor(
+                &mut h,
+                &(
+                    self.guardian_policy_ref,
+                    &self.pending_recovery,
+                    self.recovery_frozen_until_unix_ms,
+                ),
+            );
         }
         sha3::Digest::finalize(h).into()
     }
@@ -1228,10 +1271,27 @@ pub enum SystemPrimitivePayload {
         #[cbor(key = 3)]
         cred_id: String,
     },
-    /// Configures or clears an optional recovery guardian account.
+    /// Configures or clears a single guardian account or a pinned Q4 policy.
     SetGuardianRecovery {
         #[cbor(key = 4)]
         guardian_account: Option<AccountId>,
+        #[cbor(key = 101)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guardian_policy_ref: Option<crate::qvsp::GuardianPolicyRef>,
+    },
+    StageAccountRecovery {
+        #[cbor(key = 102)]
+        recovery: Box<crate::qvsp::RecoveryRequest>,
+    },
+    VetoAccountRecovery {
+        #[cbor(key = 103)]
+        recovery_id: ByteArray<32>,
+    },
+    ExecuteAccountRecovery {
+        #[cbor(key = 103)]
+        recovery_id: ByteArray<32>,
+        #[cbor(key = 104)]
+        recovery_target: AccountId,
     },
     /// Opens and funds a brand-new unified account directly from `sender`'s liquid balance
     /// (zero unbacked inflation; strict supply conservation).
@@ -1877,6 +1937,9 @@ fn hash_registration(
     sha3::Digest::update(h, [u8::from(*pq_lock)]);
     sha3::Digest::update(h, initial_bond_uqtn.to_be_bytes());
     sha3::Digest::update(h, initial_liquid_uqtn.to_be_bytes());
+    if let Some(rp) = initial_cred.webauthn_rp_id_sha256 {
+        sha3::Digest::update(h, *rp);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2022,12 +2085,18 @@ fn signed_payload_digest(
             sha3::Digest::update(&mut h, (new_cred.alg as i32).to_be_bytes());
             hash_bytes(&mut h, &new_cred.public_key_bytes);
             sha3::Digest::update(&mut h, [u8::from(*enable_pq_lock)]);
+            if let Some(rp) = new_cred.webauthn_rp_id_sha256 {
+                sha3::Digest::update(&mut h, *rp);
+            }
         }
         SystemPrimitivePayload::RevokePasskey { cred_id } => {
             sha3::Digest::update(&mut h, [0x0A]);
             hash_str(&mut h, cred_id);
         }
-        SystemPrimitivePayload::SetGuardianRecovery { guardian_account } => {
+        SystemPrimitivePayload::SetGuardianRecovery {
+            guardian_account,
+            guardian_policy_ref,
+        } => {
             sha3::Digest::update(&mut h, [0x0B]);
             match guardian_account {
                 Some(g) => {
@@ -2036,6 +2105,25 @@ fn signed_payload_digest(
                 }
                 None => sha3::Digest::update(&mut h, [0u8]),
             }
+            if let Some(r) = guardian_policy_ref {
+                hash_ordered_cbor(&mut h, r);
+            }
+        }
+        SystemPrimitivePayload::StageAccountRecovery { recovery } => {
+            sha3::Digest::update(&mut h, [0x2c]);
+            hash_ordered_cbor(&mut h, recovery);
+        }
+        SystemPrimitivePayload::VetoAccountRecovery { recovery_id } => {
+            sha3::Digest::update(&mut h, [0x2d]);
+            sha3::Digest::update(&mut h, **recovery_id);
+        }
+        SystemPrimitivePayload::ExecuteAccountRecovery {
+            recovery_target,
+            recovery_id,
+        } => {
+            sha3::Digest::update(&mut h, [0x2e]);
+            sha3::Digest::update(&mut h, recovery_target.as_bytes());
+            sha3::Digest::update(&mut h, **recovery_id);
         }
         SystemPrimitivePayload::RegisterAccount {
             new_account_id,
@@ -2652,6 +2740,26 @@ pub fn verify_account_registration_pop(
     pq_lock: bool,
     pop_sig: &[u8],
 ) -> Result<(), String> {
+    verify_registration_at(
+        chain_id,
+        new_account_id,
+        derivation_nonce,
+        cred,
+        pq_lock,
+        pop_sig,
+        None,
+    )
+}
+
+fn verify_registration_at(
+    chain_id: &str,
+    new_account_id: AccountId,
+    derivation_nonce: u128,
+    cred: &PasskeyCredential,
+    pq_lock: bool,
+    pop_sig: &[u8],
+    q4: Option<crate::qvsp::Q4Schedule>,
+) -> Result<(), String> {
     if pop_sig.is_empty() {
         return Err("INVALID_ACCOUNT_POP: missing mandatory COSE_Sign1 Proof-of-Possession".into());
     }
@@ -2662,8 +2770,12 @@ pub fn verify_account_registration_pop(
         &cred.cred_id,
         pq_lock,
     );
+    if cred.webauthn_rp_id_sha256.is_some() {
+        return cred.verify_assertion(q4, crate::qvsp::REGISTER_CONTEXT, &digest, 0, pop_sig);
+    }
     let aad = account_pop_cose_aad(chain_id, new_account_id, derivation_nonce);
     let verified_msg = match cred.alg {
+        CosePasskeyAlg::HybridBiometricPq => return Err("missing WebAuthn RP".into()),
         CosePasskeyAlg::MlDsa65PostQuantum => {
             let pk_arr: [u8; PK_BYTES] = cred
                 .public_key_bytes
@@ -3464,6 +3576,7 @@ pub fn validate_passkey_credential(cred: &PasskeyCredential) -> Result<(), Strin
     if !cred.cred_id.bytes().all(|b| b.is_ascii_graphic()) {
         return Err("cred_id must consist of visible ASCII characters".into());
     }
+    cred.check_binding()?;
     validate_canonical_public_key_bytes(cred.alg, &cred.public_key_bytes)
         .map_err(|e| e.to_string())
 }
@@ -3487,7 +3600,7 @@ pub fn validate_credential_addition(
     if acct
         .credentials
         .values()
-        .any(|c| c.public_key_bytes == new_cred.public_key_bytes)
+        .any(|c| c.subkeys().any(|k| new_cred.subkeys().any(|p| p == k)))
     {
         return Err("CREDENTIAL_EXISTS: this public key is already bound to the account".into());
     }
@@ -3497,7 +3610,7 @@ pub fn validate_credential_addition(
             MAX_PASSKEY_CREDENTIALS
         ));
     }
-    if (acct.pq_lock || enable_pq_lock) && new_cred.alg != CosePasskeyAlg::MlDsa65PostQuantum {
+    if (acct.pq_lock || enable_pq_lock) && !new_cred.alg.is_pq() {
         return Err(
             "QUANTUM_RATCHET_REJECTED: classical COSE -7 credentials can not be added to a pq_lock account"
                 .into(),
@@ -3508,7 +3621,7 @@ pub fn validate_credential_addition(
 
 /// Credential invariants that must hold after EVERY account mutation: at least one credential,
 /// at most [`MAX_PASSKEY_CREDENTIALS`], map keys equal `cred_id`, and `pq_lock` implies at least
-/// one `COSE -49` ML-DSA-65 credential (otherwise the account would be permanently bricked).
+/// one ML-DSA-65 or hybrid credential (otherwise the account would be permanently bricked).
 pub fn check_credential_invariants(acct: &AccountState) -> Result<(), String> {
     if acct.credentials.is_empty() {
         return Err("LOCKOUT_GUARD: account must retain at least one Passkey credential".into());
@@ -3522,11 +3635,18 @@ pub fn check_credential_invariants(acct: &AccountState) -> Result<(), String> {
     if acct.credentials.iter().any(|(k, c)| *k != c.cred_id) {
         return Err("corrupt credential map: key != cred_id".into());
     }
+    let mut components = BTreeSet::new();
+    for cred in acct.credentials.values() {
+        cred.check_binding()?;
+        if cred.subkeys().any(|k| !components.insert(k)) {
+            return Err("duplicate credential subkey".into());
+        }
+    }
     if acct.pq_lock
         && !acct
             .credentials
             .values()
-            .any(|c| c.alg == CosePasskeyAlg::MlDsa65PostQuantum)
+            .any(|c| c.alg.is_pq())
     {
         return Err(
             "LOCKOUT_GUARD: pq_lock requires at least one COSE -49 ML-DSA-65 credential".into(),
@@ -3930,6 +4050,9 @@ impl QuantumTrustChain {
                     minted_gas: 0,
                     received_gas: 0,
                     guardian_account: None,
+                    guardian_policy_ref: None,
+                    pending_recovery: None,
+                    recovery_frozen_until_unix_ms: 0,
                     is_l2_signer: false,
                     randao_nonce: 0,
                     randao_commit: ByteArray::new([0u8; 32]),
@@ -4041,7 +4164,9 @@ impl QuantumTrustChain {
             return Err("ACCOUNT_ID_ALREADY_EXISTS: account_id already registered".into());
         }
         validate_passkey_credential(&initial_cred)?;
-        if pq_lock && initial_cred.alg != CosePasskeyAlg::MlDsa65PostQuantum {
+        // System operations cannot prove a WebAuthn binding. Use RegisterAccount.
+        initial_cred.check_rp(None)?;
+        if pq_lock && !initial_cred.alg.is_pq() {
             return Err("cannot create pq_lock account with classical COSE -7 credential".into());
         }
         let added = locked_bond_uqtn
@@ -4070,6 +4195,9 @@ impl QuantumTrustChain {
                 minted_gas: 0,
                 received_gas: 0,
                 guardian_account: None,
+                guardian_policy_ref: None,
+                pending_recovery: None,
+                recovery_frozen_until_unix_ms: 0,
                 is_l2_signer: false,
                 randao_nonce: 0,
                 randao_commit: ByteArray::new([0u8; 32]),
@@ -4124,6 +4252,9 @@ impl QuantumTrustChain {
                             minted_gas: 0,
                             received_gas: 0,
                             guardian_account: None,
+                            guardian_policy_ref: None,
+                            pending_recovery: None,
+                            recovery_frozen_until_unix_ms: 0,
                             is_l2_signer: false,
                             randao_nonce: 0,
                             randao_commit: ByteArray::new([0u8; 32]),
@@ -7274,6 +7405,15 @@ impl QuantumTrustChain {
             .get(&account)
             .cloned()
             .ok_or("unknown on-chain account")?;
+        if alg == CosePasskeyAlg::HybridBiometricPq
+            || next.credentials.values().any(|c| {
+                c.webauthn_rp_id_sha256.is_some()
+                    && (revoke_cred_id == Some(c.cred_id.as_str())
+                        || c.subkeys().any(|k| k == public_key_bytes))
+            })
+        {
+            return Err("ACME keyChange cannot manage WebAuthn credentials".into());
+        }
         let reused = next
             .credentials
             .values()
@@ -7299,6 +7439,7 @@ impl QuantumTrustChain {
                     cid = format!("acme-rot-{}", n);
                 }
                 let cred = PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: cid.clone(),
                     alg,
                     public_key_bytes: ByteBuf::from(public_key_bytes),
@@ -7318,7 +7459,7 @@ impl QuantumTrustChain {
         if enable_pq_lock {
             next.pq_lock = true;
         }
-        next.key_epoch = next.key_epoch.checked_add(1).ok_or("key_epoch overflow")?;
+        next.bump_credential_epoch()?;
         check_credential_invariants(&next)?;
         self.accounts.insert(account, next);
         Ok(cid)
@@ -8554,6 +8695,13 @@ impl QuantumTrustChain {
         }
         // System-reserved pool accounts hold no credentials by design.
         for a in snap.accounts.iter().filter(|a| !a.account_id.is_system_reserved()) {
+            a.validate_recovery(
+                snap.last_block_timestamp_ms,
+                snap.qvsp.and_then(|q| q.q4_at(snap.height)),
+            )?;
+            for c in a.credentials.values() {
+                validate_passkey_credential(c)?;
+            }
             check_credential_invariants(a)
                 .map_err(|e| format!("corrupt snapshot: account {}: {}", a.account_id, e))?;
         }
@@ -8827,6 +8975,16 @@ impl QuantumTrustChain {
         tx: &SignedPasskeyTx,
         precomputed_digest: &[u8; 32],
     ) -> Result<CosePasskeyAlg, String> {
+        Self::verify_signature_at(chain_id, acct, tx, precomputed_digest, None)
+    }
+
+    fn verify_signature_at(
+        chain_id: &str,
+        acct: &PasskeyAccountState,
+        tx: &SignedPasskeyTx,
+        precomputed_digest: &[u8; 32],
+        q4: Option<crate::qvsp::Q4Schedule>,
+    ) -> Result<CosePasskeyAlg, String> {
         if tx.chain_id != chain_id {
             return Err(format!(
                 "wrong chain_id: expected '{}', got '{}'",
@@ -8849,8 +9007,19 @@ impl QuantumTrustChain {
                     .into(),
             );
         }
+        if cred.webauthn_rp_id_sha256.is_some() {
+            cred.verify_assertion(
+                q4,
+                crate::qvsp::PRIMARY_CONTEXT,
+                precomputed_digest,
+                0,
+                &tx.signature,
+            )?;
+            return Ok(cred.alg);
+        }
         let aad = tx_cose_aad(&tx.chain_id, &tx.sender, tx.nonce);
         let verified_msg = match cred.alg {
+            CosePasskeyAlg::HybridBiometricPq => return Err("missing WebAuthn RP".into()),
             CosePasskeyAlg::MlDsa65PostQuantum => {
                 let pk_arr: [u8; PK_BYTES] = cred
                     .public_key_bytes
@@ -8882,6 +9051,7 @@ impl QuantumTrustChain {
         mutated_cred_accounts: &BTreeSet<AccountId>,
         tx: &SignedPasskeyTx,
         preverified_sig: Option<(u64, CosePasskeyAlg)>,
+        q4: Option<crate::qvsp::Q4Schedule>,
         witness_free_replay: bool,
     ) -> Result<CosePasskeyAlg, String> {
         if tx.chain_id != chain_id {
@@ -8909,10 +9079,24 @@ impl QuantumTrustChain {
                 expected_nonce, tx.nonce
             ));
         }
-        if matches!(tx.payload, SystemPrimitivePayload::Qvsp { .. }) || tx.qvsp_witness.is_some() {
-            crate::qvsp::verify_authorization(tx, &tx.signing_digest(), witness_free_replay, |id| {
-                accounts.map_get(id)
-            })?;
+        if matches!(
+            tx.payload,
+            SystemPrimitivePayload::Qvsp { .. }
+                | SystemPrimitivePayload::StageAccountRecovery { .. }
+                | SystemPrimitivePayload::ExecuteAccountRecovery { .. }
+                | SystemPrimitivePayload::VetoAccountRecovery { .. }
+                | SystemPrimitivePayload::SetGuardianRecovery { .. }
+                | SystemPrimitivePayload::RotateOrAddPasskey { .. }
+                | SystemPrimitivePayload::RegisterAccount { .. }
+        ) || tx.qvsp_witness.is_some()
+        {
+            crate::qvsp::verify_authorization(
+                tx,
+                &tx.signing_digest(),
+                witness_free_replay,
+                q4,
+                |id| accounts.map_get(id),
+            )?;
         }
         if witness_free_replay {
             let cred = acct
@@ -8932,12 +9116,13 @@ impl QuantumTrustChain {
                 return Ok(alg);
             }
         }
-        Self::verify_passkey_sig_against_account(chain_id, acct, tx, &tx.signing_digest())
+        Self::verify_signature_at(chain_id, acct, tx, &tx.signing_digest(), q4)
     }
 
     fn preverify_stage1_inputs_parallel(
         &self,
         inputs: &[(SignedPasskeyTx, Option<SignedPasskeyTx>)],
+        q4: Option<crate::qvsp::Q4Schedule>,
     ) -> Vec<PreverifiedStage1Input> {
         let chain_id = &self.chain_id;
         let base_accounts = &self.accounts;
@@ -8947,14 +9132,14 @@ impl QuantumTrustChain {
             .map(|(tx, fee)| {
                 let tx_digest = tx.signing_digest();
                 let tx_sig_ok = base_accounts.get(&tx.sender).and_then(|acct| {
-                    Self::verify_passkey_sig_against_account(chain_id, acct, tx, &tx_digest)
+                    Self::verify_signature_at(chain_id, acct, tx, &tx_digest, q4)
                         .ok()
                         .map(|alg| (acct.key_epoch, alg))
                 });
                 let fee_preverified = fee.as_ref().map(|proof| {
                     let fd = proof.signing_digest();
                     let fsig = base_accounts.get(&proof.sender).and_then(|acct| {
-                        Self::verify_passkey_sig_against_account(chain_id, acct, proof, &fd)
+                        Self::verify_signature_at(chain_id, acct, proof, &fd, q4)
                             .ok()
                             .map(|alg| (acct.key_epoch, alg))
                     });
@@ -8968,13 +9153,14 @@ impl QuantumTrustChain {
                         initial_pop,
                         pq_lock,
                         ..
-                    } => verify_account_registration_pop(
+                    } => verify_registration_at(
                         chain_id,
                         *new_account_id,
                         *derivation_nonce,
                         initial_cred,
                         *pq_lock,
                         initial_pop,
+                        q4,
                     )
                     .is_ok(),
                     _ => false,
@@ -9029,6 +9215,15 @@ impl QuantumTrustChain {
         accounts: &A,
         tx: &SignedPasskeyTx,
     ) -> Result<CosePasskeyAlg, String> {
+        Self::verify_auth_at(chain_id, accounts, tx, None)
+    }
+
+    pub fn verify_auth_at<A: MapRead<AccountId, PasskeyAccountState>>(
+        chain_id: &str,
+        accounts: &A,
+        tx: &SignedPasskeyTx,
+        q4: Option<crate::qvsp::Q4Schedule>,
+    ) -> Result<CosePasskeyAlg, String> {
         if tx.chain_id != chain_id {
             return Err(format!(
                 "wrong chain_id: expected '{}', got '{}'",
@@ -9055,8 +9250,8 @@ impl QuantumTrustChain {
             ));
         }
         let digest = tx.signing_digest();
-        let alg = Self::verify_passkey_sig_against_account(chain_id, acct, tx, &digest)?;
-        crate::qvsp::verify_authorization(tx, &digest, false, |id| accounts.map_get(id))?;
+        let alg = Self::verify_signature_at(chain_id, acct, tx, &digest, q4)?;
+        crate::qvsp::verify_authorization(tx, &digest, false, q4, |id| accounts.map_get(id))?;
         Ok(alg)
     }
 
@@ -10139,10 +10334,10 @@ impl QuantumTrustChain {
             q.validate(g.height, g.total_gas_supply)?;
         }
         if g.qvsp
-            .map(|q| (q.activation_height, q.q1_activation_height, q.q2, q.q3))
+            .map(|q| (q.activation_height, q.q1_activation_height, q.q2, q.q3, q.q4))
             != self
                 .qvsp
-                .map(|q| (q.activation_height, q.q1_activation_height, q.q2, q.q3))
+                .map(|q| (q.activation_height, q.q1_activation_height, q.q2, q.q3, q.q4))
         {
             return Err("QVSP schedule mismatch".into());
         }
@@ -11272,8 +11467,9 @@ impl QuantumTrustChain {
                 Vec::new()
             };
 
+        let q4 = staged_qvsp.and_then(|q| q.q4_at(new_height));
         let preverified_inputs = (!witness_free_replay && inputs.len() >= 4)
-            .then(|| self.preverify_stage1_inputs_parallel(&inputs));
+            .then(|| self.preverify_stage1_inputs_parallel(&inputs, q4));
         let mut mutated_cred_accounts: BTreeSet<AccountId> = BTreeSet::new();
         let mut accepted_ordinal: usize = 0;
         let mut background_count = 0usize;
@@ -11382,7 +11578,11 @@ impl QuantumTrustChain {
             let tx_for_record = is_user_tx.then(|| tx.clone());
             let cred_mutated_accounts: Option<[Option<AccountId>; 2]> = match &tx.payload {
                 SystemPrimitivePayload::RotateOrAddPasskey { .. }
+                | SystemPrimitivePayload::SetGuardianRecovery { .. }
                 | SystemPrimitivePayload::RevokePasskey { .. } => Some([Some(tx.sender), None]),
+                SystemPrimitivePayload::ExecuteAccountRecovery {
+                    recovery_target, ..
+                } => Some([Some(*recovery_target), None]),
                 SystemPrimitivePayload::RegisterAccount { new_account_id, .. } => {
                     Some([Some(tx.sender), Some(*new_account_id)])
                 }
@@ -11460,6 +11660,7 @@ impl QuantumTrustChain {
                     &mutated_cred_accounts,
                     &tx,
                     pv.and_then(|p| p.tx_sig_ok),
+                    q4,
                     witness_free_replay,
                 )?;
 
@@ -11522,6 +11723,13 @@ impl QuantumTrustChain {
                         dacme_attestations: Vec::new(),
                     };
                 }
+            let co_is_pq = |claim: &crate::qvsp::AccountCoSignerClaim| {
+                staged_accounts
+                    .get(&claim.account)
+                    .and_then(|a| a.credentials.get(&claim.cred_id))
+                    .is_some_and(|c| c.alg.is_pq())
+            };
+            let mut pending_recovery = None;
             let mut qvsp_plan = None;
             let gas_cost = match &tx.payload {
                 SystemPrimitivePayload::Qvsp { request } => {
@@ -11537,7 +11745,7 @@ impl QuantumTrustChain {
                         }) == Some(id)
                     };
                     let plan = request.plan(
-                        tx.sender, sender_alg, &staged_apps, staged_qvsp, position, &owns_identity,
+                        tx.sender, sender_alg, &staged_apps, staged_qvsp, position, &co_is_pq, &owns_identity,
                     )?;
                     let gas = plan.gas;
                     qvsp_plan = Some(plan);
@@ -11548,9 +11756,12 @@ impl QuantumTrustChain {
                 SystemPrimitivePayload::AuthorizeThresholdFee { .. } => {
                     return Err("detached payer authorization".into())
                 }
+                SystemPrimitivePayload::StageAccountRecovery { .. } => 2,
+                SystemPrimitivePayload::VetoAccountRecovery { .. } => 0,
                 SystemPrimitivePayload::RotateOrAddPasskey { .. }
                 | SystemPrimitivePayload::RevokePasskey { .. }
                 | SystemPrimitivePayload::SetGuardianRecovery { .. }
+                | SystemPrimitivePayload::ExecuteAccountRecovery { .. }
                 | SystemPrimitivePayload::RegisterAccount { .. }
                 | SystemPrimitivePayload::TransferQtn { .. }
                 | SystemPrimitivePayload::BondStake { .. }
@@ -11660,6 +11871,7 @@ impl QuantumTrustChain {
                     &mutated_cred_accounts,
                     proof,
                     pv.and_then(|p| p.fee_preverified.and_then(|(_, s)| s)),
+                    q4,
                     witness_free_replay,
                 )?;
                 let SystemPrimitivePayload::AuthorizeThresholdFee {
@@ -11984,7 +12196,7 @@ impl QuantumTrustChain {
                             .iter()
                             .filter(|(k, c)| {
                                 k.as_str() != cred_id.as_str()
-                                    && c.alg == CosePasskeyAlg::MlDsa65PostQuantum
+                                    && c.alg.is_pq()
                             })
                             .count();
                         if remaining_pq == 0 {
@@ -11995,16 +12207,64 @@ impl QuantumTrustChain {
                         }
                     }
                 }
-                SystemPrimitivePayload::SetGuardianRecovery { guardian_account } => {
+                SystemPrimitivePayload::StageAccountRecovery { recovery } => {
+                    let target = staged_accounts
+                        .get(&recovery.target)
+                        .ok_or("unknown recovery target")?;
+                    pending_recovery = Some(recovery.stage(
+                        &tx,
+                        sender_alg,
+                        &co_is_pq,
+                        target,
+                        &staged_apps,
+                        timestamp_unix_ms,
+                        q4,
+                    )?);
+                }
+                SystemPrimitivePayload::VetoAccountRecovery { recovery_id } => {
+                    staged_accounts[&tx.sender].check_recovery_id(
+                        *recovery_id,
+                        timestamp_unix_ms,
+                        false,
+                    )?;
+                }
+                SystemPrimitivePayload::ExecuteAccountRecovery {
+                    recovery_target,
+                    recovery_id,
+                } => {
+                    let target = staged_accounts
+                        .get(recovery_target)
+                        .ok_or("unknown recovery target")?;
+                    let p = target.check_recovery_id(*recovery_id, timestamp_unix_ms, true)?;
+                    target.validate_recovery(timestamp_unix_ms, q4)?;
+                    if let Some(r) = p.policy_ref {
+                        r.policy(*recovery_target, &staged_apps)?;
+                    }
+                    if p.guardian_account
+                        .is_some_and(|g| !staged_accounts.contains_key(&g))
+                    {
+                        return Err("missing guardian".into());
+                    }
+                }
+                SystemPrimitivePayload::SetGuardianRecovery {
+                    guardian_account,
+                    guardian_policy_ref,
+                } => {
+                    if let Some(r) = guardian_policy_ref {
+                        if guardian_account.is_some() {
+                            return Err("choose a guardian or a policy".into());
+                        }
+                        r.policy(tx.sender, &staged_apps)?;
+                    }
                     if let Some(g) = guardian_account {
                         if *g == tx.sender {
                             return Err("guardian_account cannot be self".into());
                         }
                         if g.is_system_reserved() {
                             return Err(
-                                "ACCOUNT_ID_SYSTEM_RESERVED: guardian_account cannot be a system reserved account"
-                                    .into(),
-                            );
+                                        "ACCOUNT_ID_SYSTEM_RESERVED: guardian_account cannot be a system reserved account"
+                                            .into(),
+                                    );
                         }
                         if !staged_accounts.contains_key(g) {
                             return Err("guardian_account must be an existing registered account".into());
@@ -12031,20 +12291,21 @@ impl QuantumTrustChain {
                     if staged_accounts.contains_key(new_account_id) {
                         return Err("ACCOUNT_ID_ALREADY_EXISTS: new_account_id is already registered".into());
                     }
-                    if *pq_lock && initial_cred.alg != CosePasskeyAlg::MlDsa65PostQuantum {
+                    if *pq_lock && !initial_cred.alg.is_pq() {
                         return Err(
                             "cannot enable pq_lock on new account without COSE -49 ML-DSA-65 credential"
                                 .into(),
                         );
                     }
                     if !witness_free_replay && !pv.is_some_and(|p| p.reg_pop_ok) {
-                        verify_account_registration_pop(
+                        verify_registration_at(
                             &self.chain_id,
                             *new_account_id,
                             *derivation_nonce,
                             initial_cred,
                             *pq_lock,
                             initial_pop,
+                            q4,
                         )?;
                     }
                     initial_bond_uqtn
@@ -13668,6 +13929,9 @@ impl QuantumTrustChain {
 
             // Accounts whose credentials must satisfy the invariants after this transaction.
             let touched_accounts = match &tx.payload {
+                SystemPrimitivePayload::ExecuteAccountRecovery { recovery_target, .. } => {
+                    vec![tx.sender, *recovery_target]
+                }
                 SystemPrimitivePayload::RegisterAccount { new_account_id, .. } => {
                     vec![tx.sender, *new_account_id]
                 }
@@ -13718,16 +13982,55 @@ impl QuantumTrustChain {
                     if enable_pq_lock {
                         acct.pq_lock = true;
                     }
-                    acct.key_epoch += 1;
+                    acct.bump_credential_epoch()?;
                 }
                 SystemPrimitivePayload::RevokePasskey { cred_id } => {
                     let acct = staged_accounts.get_mut(&tx.sender).unwrap();
                     acct.credentials.remove(&cred_id);
-                    acct.key_epoch += 1;
+                    acct.bump_credential_epoch()?;
                 }
-                SystemPrimitivePayload::SetGuardianRecovery { guardian_account } => {
-                    staged_accounts.get_mut(&tx.sender).unwrap().guardian_account =
-                        guardian_account;
+                SystemPrimitivePayload::SetGuardianRecovery {
+                    guardian_account,
+                    guardian_policy_ref,
+                } => {
+                    let acct = staged_accounts.get_mut(&tx.sender).unwrap();
+                    acct.guardian_account = guardian_account;
+                    acct.guardian_policy_ref = guardian_policy_ref;
+                    if q4.is_some() {
+                        acct.recovery_frozen_until_unix_ms = 0;
+                        acct.bump_credential_epoch()?;
+                    }
+                }
+                SystemPrimitivePayload::StageAccountRecovery { recovery } => {
+                    tx_dirty.accounts.insert(recovery.target);
+                    let target = staged_accounts
+                        .get_mut(&recovery.target)
+                        .ok_or("unknown recovery target")?;
+                    target.pending_recovery = Some(pending_recovery.ok_or("missing recovery plan")?);
+                    target.recovery_frozen_until_unix_ms = 0;
+                }
+                SystemPrimitivePayload::VetoAccountRecovery { .. } => {
+                    let acct = staged_accounts.get_mut(&tx.sender).unwrap();
+                    acct.pending_recovery = None;
+                    acct.recovery_frozen_until_unix_ms = timestamp_unix_ms
+                        .checked_add(crate::qvsp::RECOVERY_FREEZE_MS)
+                        .ok_or("recovery freeze overflow")?;
+                }
+                SystemPrimitivePayload::ExecuteAccountRecovery {
+                    recovery_target, ..
+                } => {
+                    tx_dirty.accounts.insert(recovery_target);
+                    let target = staged_accounts
+                        .get_mut(&recovery_target)
+                        .ok_or("unknown recovery target")?;
+                    let pending = target.pending_recovery.take().ok_or("missing recovery")?;
+                    target.credentials = pending
+                        .proposed_credentials
+                        .into_iter()
+                        .map(|c| (c.cred_id.clone(), c))
+                        .collect();
+                    target.pq_lock |= pending.enable_pq_lock;
+                    target.bump_credential_epoch()?;
                 }
                 SystemPrimitivePayload::RegisterAccount {
                     new_account_id,
@@ -13758,6 +14061,9 @@ impl QuantumTrustChain {
                             minted_gas: 0,
                             received_gas: 0,
                             guardian_account: None,
+                            guardian_policy_ref: None,
+                            pending_recovery: None,
+                            recovery_frozen_until_unix_ms: 0,
                             is_l2_signer: false,
                             randao_nonce: 0,
                             randao_commit: ByteArray::new([0u8; 32]),
@@ -17832,12 +18138,10 @@ impl ChainAuthSnapshot {
             ));
         }
         let digest = tx.signing_digest();
-        let alg = QuantumTrustChain::verify_passkey_sig_against_account(
-            &self.chain_id,
-            acct,
-            tx,
-            &digest,
-        )?;
+        let q4 = self
+            .qvsp
+            .and_then(|q| q.q4_at(self.height.saturating_add(1)));
+        let alg = QuantumTrustChain::verify_signature_at(&self.chain_id, acct, tx, &digest, q4)?;
         if let SystemPrimitivePayload::DeriveVetKdByKey {
             scope,
             app_read_deps,
@@ -17906,7 +18210,7 @@ impl ChainAuthSnapshot {
                 return Err("QVSP Q1 inactive".into());
             }
         }
-        crate::qvsp::verify_authorization(tx, &digest, false, |id| self.get_account(id))?;
+        crate::qvsp::verify_authorization(tx, &digest, false, q4, |id| self.get_account(id))?;
         match &tx.payload {
             SystemPrimitivePayload::RegisterAccount {
                 new_account_id,
@@ -17924,13 +18228,14 @@ impl ChainAuthSnapshot {
                     *derivation_nonce,
                 )
                 .map_err(|e| e.to_string())?;
-                verify_account_registration_pop(
+                verify_registration_at(
                     &self.chain_id,
                     *new_account_id,
                     *derivation_nonce,
                     initial_cred,
                     *pq_lock,
                     initial_pop,
+                    q4,
                 )?;
             }
             SystemPrimitivePayload::DeriveVetKdIdentityKey {
@@ -19316,6 +19621,9 @@ fn test_account_template() -> AccountState {
         minted_gas: 0,
         received_gas: 0,
         guardian_account: None,
+        guardian_policy_ref: None,
+        pending_recovery: None,
+        recovery_frozen_until_unix_ms: 0,
         is_l2_signer: false,
         randao_nonce: 0,
         randao_commit: ByteArray::new([0u8; 32]),
@@ -19410,6 +19718,7 @@ fn block_canonical_transaction_ids_cover_all_payloads() {
     let id = AccountId::from_u128(1 << 40);
     let hash = ByteArray::new([3; 32]);
     let cred = PasskeyCredential {
+        webauthn_rp_id_sha256: None,
         cred_id: "fixture".into(),
         alg: CosePasskeyAlg::MlDsa65PostQuantum,
         public_key_bytes: vec![5; PK_BYTES].into(),
@@ -19449,6 +19758,7 @@ fn block_canonical_transaction_ids_cover_all_payloads() {
             cred_id: "example.test".into(),
         },
         P::SetGuardianRecovery {
+            guardian_policy_ref: None,
             guardian_account: Some(id),
         },
         P::RegisterAccount {

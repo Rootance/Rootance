@@ -328,9 +328,7 @@ impl VerifyGuard {
                     key_source,
                     require_webauthn_rp_id,
                 } => {
-                    if *alg != CosePasskeyAlg::MlDsa65PostQuantum
-                        || require_webauthn_rp_id.is_some()
-                    {
+                    if !alg.raw_binding(require_webauthn_rp_id.is_some()) {
                         return Err("unsupported QVSP raw signature".into());
                     }
                     if let RawKeySource::RecordAttrDigest { source, attr_slot } = key_source {
@@ -455,6 +453,7 @@ pub struct ReadSlot<'a> {
 pub struct GuardContext<'a> {
     pub sender: AccountId,
     pub sender_alg: CosePasskeyAlg,
+    pub co_is_pq: &'a dyn Fn(&AccountCoSignerClaim) -> bool,
     pub projection: &'a QvspTxProjection,
     pub owner: &'a NamespaceOwner,
     pub timestamp_ms: u64,
@@ -593,10 +592,12 @@ impl VerifyGuard {
                 } => {
                     let id = ctx.subject(*subject)?;
                     if let Some(id) = id {
-                        if (id == ctx.sender
-                            && (!require_pq
-                                || ctx.sender_alg == CosePasskeyAlg::MlDsa65PostQuantum))
-                            || ctx.projection.co_signers.iter().any(|s| s.account == id)
+                        if (id == ctx.sender && (!require_pq || ctx.sender_alg.is_pq()))
+                            || ctx
+                                .projection
+                                .co_signers
+                                .iter()
+                                .any(|s| s.account == id && (!require_pq || (ctx.co_is_pq)(s)))
                         {
                             subjects[i] = Some(SignerId::Account(id));
                         }
@@ -604,7 +605,9 @@ impl VerifyGuard {
                     subjects[i].is_some()
                 }
                 RawKeySigned {
-                    alg, key_source, ..
+                    alg,
+                    key_source,
+                    require_webauthn_rp_id,
                 } => {
                     let digest = match key_source {
                         RawKeySource::PinnedDigest { pubkey_sha256 } => Some(**pubkey_sha256),
@@ -617,12 +620,11 @@ impl VerifyGuard {
                         }
                     };
                     if let Some(hash) = digest {
-                        if ctx
-                            .projection
-                            .raw_signers
-                            .iter()
-                            .any(|s| s.alg == *alg && *s.pubkey_sha256 == hash)
-                        {
+                        if ctx.projection.raw_signers.iter().any(|s| {
+                            s.alg == *alg
+                                && *s.pubkey_sha256 == hash
+                                && s.rp_id_sha256 == require_webauthn_rp_id.as_deref().map(rp_hash)
+                        }) {
                             subjects[i] = Some(SignerId::Raw(hash));
                         }
                     }
@@ -755,4 +757,35 @@ fn split_component(bytes: &[u8], delimiter: u8) -> Option<(&[u8], &[u8])> {
 fn matches_prefix(sub: Option<&str>, prefix: &[u8], delimiter: u8) -> bool {
     sub.and_then(|s| split_component(s.as_bytes(), delimiter))
         .is_some_and(|(p, _)| p == prefix)
+}
+
+fn rp_hash(rp: &str) -> ByteArray<32> {
+    use sha2::{Digest, Sha256};
+    Hash256::from(Sha256::digest(rp.as_bytes())).into()
+}
+impl AppCollectionSpec {
+    pub(super) fn check_rp_guards(&self, q4: Option<Q4Schedule>) -> Result<(), String> {
+        for g in [
+            Some(&self.write_guard),
+            self.revoke_or_delete_guard.as_ref(),
+            self.veto_guard.as_ref(),
+            self.vetkd_read_guard.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for node in &g.nodes {
+                if let GuardNode::RawKeySigned {
+                    require_webauthn_rp_id: Some(rp),
+                    ..
+                } = node
+                {
+                    if q4.is_none_or(|s| s.rp_id_sha256 != rp_hash(rp)) {
+                        return Err("unregistered QVSP RP".into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }

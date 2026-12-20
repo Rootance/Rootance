@@ -879,6 +879,7 @@ mod tests {
             let cred_id = format!("l2-node-{id}");
             let acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk_bytes, 0);
             let cred = PasskeyCredential {
+                webauthn_rp_id_sha256: None,
                 cred_id: cred_id.clone(),
                 alg: CosePasskeyAlg::MlDsa65PostQuantum,
                 public_key_bytes: pk_bytes.to_vec().into(),

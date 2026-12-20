@@ -187,18 +187,22 @@ pub struct PasskeyCredentialRepr {
     #[cbor(key = 1)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cred_id: Option<String>,
-    /// COSE algorithm identifier: `-7` = ES256, `-49` = ML-DSA-65.
+    /// Signed COSE algorithm ID, including the QTN-private hybrid value -65570.
     #[cbor(key = 2)]
-    pub alg: i8,
+    pub alg: i32,
     #[cbor(key = 3)]
     pub public_key_bytes: ByteBuf,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webauthn_rp_id_sha256: Option<Bytes32>,
 }
 
 impl PasskeyCredentialRepr {
     fn for_map(cred: &PasskeyCredential, map_key: &str) -> Self {
         Self {
             cred_id: (cred.cred_id != map_key).then(|| cred.cred_id.clone()),
-            alg: cred.alg as i8,
+            alg: cred.alg as i32,
+            webauthn_rp_id_sha256: cred.webauthn_rp_id_sha256,
             public_key_bytes: cred.public_key_bytes.clone(),
         }
     }
@@ -207,9 +211,11 @@ impl PasskeyCredentialRepr {
         let alg = match self.alg {
             -7 => CosePasskeyAlg::Es256Classical,
             -49 => CosePasskeyAlg::MlDsa65PostQuantum,
+            -65570 => CosePasskeyAlg::HybridBiometricPq,
             other => return Err(format!("unknown COSE Passkey alg code {}", other)),
         };
         Ok(PasskeyCredential {
+            webauthn_rp_id_sha256: self.webauthn_rp_id_sha256,
             cred_id: self.cred_id.unwrap_or(map_key),
             alg,
             public_key_bytes: self.public_key_bytes,
@@ -274,6 +280,15 @@ pub struct AccountStateRepr {
     #[cbor(key = 27)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub locked_storage_gas: u64,
+    #[cbor(key = 28)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardian_policy_ref: Option<crate::qvsp::GuardianPolicyRef>,
+    #[cbor(key = 29)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_recovery: Option<Box<crate::qvsp::PendingAccountRecovery>>,
+    #[cbor(key = 30)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub recovery_frozen_until_unix_ms: u64,
 }
 
 impl AccountStateRepr {
@@ -296,6 +311,9 @@ impl AccountStateRepr {
             minted_gas: acct.minted_gas,
             received_gas: acct.received_gas,
             guardian_account: acct.guardian_account,
+            guardian_policy_ref: acct.guardian_policy_ref,
+            pending_recovery: acct.pending_recovery.clone(),
+            recovery_frozen_until_unix_ms: acct.recovery_frozen_until_unix_ms,
             is_l2_signer: acct.is_l2_signer,
             randao_nonce: acct.randao_nonce,
             randao_commit: acct.randao_commit,
@@ -324,6 +342,9 @@ impl AccountStateRepr {
             minted_gas: self.minted_gas,
             received_gas: self.received_gas,
             guardian_account: self.guardian_account,
+            guardian_policy_ref: self.guardian_policy_ref,
+            pending_recovery: self.pending_recovery.clone(),
+            recovery_frozen_until_unix_ms: self.recovery_frozen_until_unix_ms,
             is_l2_signer: self.is_l2_signer,
             randao_nonce: self.randao_nonce,
             randao_commit: self.randao_commit,

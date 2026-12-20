@@ -357,6 +357,7 @@ fn run_quantumtrust_v4_simulation() {
     let (alice_pq_pk, alice_pq_sk) = keygen_ml_dsa_65(&mut rng);
 
     let alice_init_cred = PasskeyCredential {
+        webauthn_rp_id_sha256: None,
         cred_id: "alice-iphone-es256".into(),
         alg: CosePasskeyAlg::Es256Classical,
         public_key_bytes: alice_p256_vk_sec1.into(),
@@ -382,6 +383,7 @@ fn run_quantumtrust_v4_simulation() {
             add_bond_uqtn: 50 * MICRO_QTN, // Self-bonded PoS stake
             add_liquid_uqtn: 10 * MICRO_QTN, // Liquid QTN to burn into prepaid Gas & transfers
             credential: PasskeyCredential {
+                webauthn_rp_id_sha256: None,
                 cred_id: "cdn-hsm-cose49".into(),
                 alg: CosePasskeyAlg::MlDsa65PostQuantum,
                 public_key_bytes: ent_pk_bytes.to_vec().into(),
@@ -400,6 +402,7 @@ fn run_quantumtrust_v4_simulation() {
             add_bond_uqtn: 1_000 * MICRO_QTN, // Active PoS validator bond
             add_liquid_uqtn: 0,
             credential: PasskeyCredential {
+                webauthn_rp_id_sha256: None,
                 cred_id: "val-pos-cose49".into(),
                 alg: CosePasskeyAlg::MlDsa65PostQuantum,
                 public_key_bytes: val_pk_bytes.to_vec().into(),
@@ -439,6 +442,7 @@ fn run_quantumtrust_v4_simulation() {
             2,
             SystemPrimitivePayload::RotateOrAddPasskey {
                 new_cred: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "alice-passkey-cose49".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: alice_pq_pk.into_bytes().to_vec().into(),

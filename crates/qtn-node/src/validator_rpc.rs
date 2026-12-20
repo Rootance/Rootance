@@ -2794,6 +2794,7 @@ mod tests {
                 add_bond_uqtn: 1_000 * MICRO_QTN,
                 add_liquid_uqtn: 100 * MICRO_QTN,
                 credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "val-0".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: pk.as_array().to_vec().into(),
@@ -2827,6 +2828,7 @@ mod tests {
                     add_bond_uqtn: 5_000 * MICRO_QTN,
                     add_liquid_uqtn: 0,
                     credential: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: format!("rpc-l2-{nid}"),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
                         public_key_bytes: l2_pk.to_vec().into(),
@@ -3787,6 +3789,7 @@ mod tests {
                 add_bond_uqtn: 1_000 * MICRO_QTN,
                 add_liquid_uqtn: 500 * MICRO_QTN,
                 credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "val-0".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: pk.as_array().to_vec().into(),

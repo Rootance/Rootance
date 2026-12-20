@@ -459,6 +459,7 @@ fn main() {
                     add_bond_uqtn: 1_000 * MICRO_QTN,
                     add_liquid_uqtn: 50 * MICRO_QTN,
                     credential: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: format!("val-{i}"),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
                         public_key_bytes: p.as_array().to_vec().into(),

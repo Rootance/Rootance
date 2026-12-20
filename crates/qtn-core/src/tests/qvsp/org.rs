@@ -70,6 +70,7 @@ fn approve(
     let mut tx = primary.sign(c, nonce, request);
     let digest = tx.signing_digest();
     tx.qvsp_witness = Some(QvspAuthWitnessBundle {
+        recovery_pops: vec![],
         co_signatures: others
             .iter()
             .map(|u| {
@@ -152,6 +153,13 @@ fn setup() -> (
     )
     .unwrap();
     assert_eq!(s.app_rows.len(), 4);
+    let mut combined = s.clone();
+    combined
+        .schedule_qvsp_q4(1, ra, council, "https://id.example.test")
+        .unwrap();
+    assert_eq!(combined.qvsp.unwrap().q4.unwrap().instance_id, 3);
+    let mut other = boot_headless_replica_from(&c);
+    other.restore_ledger_snapshot(combined).unwrap();
     assert!(s
         .schedule_qvsp_q3(1, ra, council, &[authority(ra)], &[])
         .is_err());

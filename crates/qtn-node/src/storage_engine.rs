@@ -4404,6 +4404,9 @@ mod tests {
                 minted_gas: 5,
                 received_gas: 0,
                 guardian_account: None,
+                guardian_policy_ref: None,
+                pending_recovery: None,
+                recovery_frozen_until_unix_ms: 0,
                 is_l2_signer: false,
                 randao_nonce: 0,
                 randao_commit: [0; 32].into(),
@@ -4491,6 +4494,7 @@ mod tests {
                     add_bond_uqtn: 100 * MICRO_QTN,
                     add_liquid_uqtn: 500 * MICRO_QTN,
                     credential: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: "owner".into(),
                         alg,
                         public_key_bytes: pk.to_vec().into(),
@@ -4751,6 +4755,7 @@ mod tests {
                     add_bond_uqtn: 100 * MICRO_QTN,
                     add_liquid_uqtn: 500 * MICRO_QTN,
                     credential: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: "alice-0".into(),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
                         public_key_bytes: alice_pk_bytes.into(),
@@ -5068,6 +5073,7 @@ mod tests {
                     add_bond_uqtn: 1_000 * MICRO_QTN,
                     add_liquid_uqtn: 500 * MICRO_QTN,
                     credential: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: "alice-0".into(),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
                         public_key_bytes: alice_pk_bytes.into(),
@@ -5526,6 +5532,7 @@ mod tests {
                     add_bond_uqtn: 100 * MICRO_QTN,
                     add_liquid_uqtn: 500 * MICRO_QTN,
                     credential: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: "alice-0".into(),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
                         public_key_bytes: alice_pk_bytes.into(),

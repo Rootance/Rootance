@@ -362,7 +362,7 @@ impl AppValue {
                     return Err("invalid QVSP collection".into());
                 }
                 s.validate_fixed_template()?;
-                let owner = if s.ns_owner.is_ra() {
+                let owner = if s.ns_owner.is_ra() || s.ns_owner.is_portal() {
                     s.vault_sponsor
                 } else {
                     s.ns_owner.account()?
@@ -555,7 +555,10 @@ pub(crate) fn restore_rows(
         let value = AppValue::decode(raw)?;
         if let AppValue::Collection(v) = &value {
             let s = &v.spec;
-            if s.ns_owner.is_ra() {
+            s.check_rp_guards(e.q4_at(height))?;
+            if s.ns_owner.is_portal() {
+                e.q4.ok_or("portal outside test genesis")?.check_table(s)?;
+            } else if s.ns_owner.is_ra() {
                 e.q3.ok_or("RA table outside test genesis")?
                     .check_table(s)?;
             } else if s.fixed_template_id.is_some() && !e.q3_active(height) {
@@ -578,6 +581,15 @@ pub(crate) fn restore_rows(
             return Err("duplicate QVSP state key".into());
         }
     }
+    if let Some(c) = e.q4 {
+        c.check_accounts(accounts)?;
+        if !matches!(
+            values.get(&c.releases().key()?),
+            Some(AppValue::Collection(_))
+        ) {
+            return Err("missing portal table".into());
+        }
+    }
     if let Some(schedule) = e.q3 {
         schedule.validate_rows(&values, accounts, height)?;
     }
@@ -586,6 +598,13 @@ pub(crate) fn restore_rows(
             AppValue::Collection(_) => continue,
             AppValue::Record(v) => {
                 let r = &v.record;
+                if v.ns_owner.is_portal() {
+                    if e.q4_at(r.updated_at_height).is_none() || v.record_key.as_ref() != b"current"
+                    {
+                        return Err("invalid portal record".into());
+                    }
+                    PortalRelease::decode(r.seq_no, r.schema_id, &r.attrs, &r.body)?;
+                }
                 if (!(e.activation_height..=height).contains(&r.updated_at_height)
                     && !(v.ns_owner.is_ra() && r.updated_at_height == 0))
                     || r.updated_at_unix_ms > timestamp_ms
@@ -604,6 +623,21 @@ pub(crate) fn restore_rows(
             }
             AppValue::Staged(v) => {
                 let c = &v.candidate;
+                if v.ns_owner.is_portal() {
+                    if e.q4_at(c.candidate_id >> 16).is_none()
+                        || v.record_key.as_ref() != b"current"
+                    {
+                        return Err("invalid portal candidate".into());
+                    }
+                    PortalRelease::decode(
+                        c.base_seq_no
+                            .checked_add(1)
+                            .ok_or("portal sequence overflow")?,
+                        c.next_schema_id,
+                        &c.next_attrs,
+                        &c.next_body,
+                    )?;
+                }
                 let k = app_record_state_key(
                     &v.ns_owner,
                     &v.collection_slug,

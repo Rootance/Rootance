@@ -68,7 +68,7 @@ Because `partitioned::p64k` routes keys by their leading 2 bytes `key[0..2]` (`6
 | Namespace (`<NS>`) | Canonical Key Preimage (`canonical_id`) | Value Type | Light-Client Proof Semantics |
 | :--- | :--- | :--- | :--- |
 | `GLOBAL` | Empty `b""` | Bounded `GlobalEconomicsState` (height, timestamp, supply, burn/slash totals, dual-layer `GasRateState`, `EmissionEmaState`, reward rounding carries) | Proves live network economics and `QTN -> Gas` rates with $O(1)$ per-block write cost |
-| `ACCT` | `AccountId` (`16 B`) | `PasskeyAccountState` | `KeyValueProof` proves balances, bond, Gas & credentials; `ExclusionProof` proves unregistered account |
+| `ACCT` | `AccountId` (`16 B`) | `PasskeyAccountState` | `KeyValueProof` proves balances, bond, Gas and credentials. `ExclusionProof` proves absence. For [PQ-II](qvsp.md#pq-ii-device-login-and-recovery), credential key 4 pins the RP. Account keys 28–30 commit guardian policy, pending recovery and freeze deadline. Proofs of possession stay in the detached witness. |
 | `DELEG` | `delegator (16B) \|\| validator (16B)` | `u64` (`delete` when `0`) | Proves active delegation stake or absence of delegation |
 | `RVOTE` | `validator_account (16B)` | `u64` (`delete` when cleared) | Proves a validator's active `r_reserve` floor vote |
 | `CERT` | `cert_smt_key(issuer_ski, serial_be)` (`32 B`) | `PersistedCertState { owner, record, revocation_date }` | Unifies ownership & CT status: `KeyValueProof` proves currently `Active` or `Revoked`; `ExclusionProof` proves never issued |

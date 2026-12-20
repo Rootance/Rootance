@@ -1,0 +1,136 @@
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import assert from "node:assert/strict";
+import { AuthorizationServer, AuthorizationClient } from "../authorization.mjs";
+import { vectors } from "../vault-worker.mjs";
+import { prfOutput } from "../browser.mjs";
+
+const config = {
+  issuer: "https://id.example.test",
+  clientId: "app",
+  redirectUri: "https://app.example.test/full/callback",
+};
+const fixture = () => {
+  const client = new AuthorizationClient(config);
+  const server = new AuthorizationServer(config);
+  const request = client.start(0);
+  const callback = server.issue(request, "subject", 0);
+  return { client, server, request, callback };
+};
+test("PQ-II public vectors, including ML-DSA public keys", async () => {
+  assert.deepEqual(
+    await vectors(),
+    JSON.parse(readFileSync(new URL("../../pqii-vectors.json", import.meta.url))),
+  );
+  assert.throws(() => prfOutput({ getClientExtensionResults: () => ({}) }), /PRF unavailable/);
+});
+test("complete registered callback, PKCE and one-shot exchange", async () => {
+  const { client, server, request, callback } = fixture();
+  for (const [k, v] of [
+    ["redirect_uri", config.redirectUri + "2"],
+    ["code_challenge_method", "plain"],
+    ["client_id", "other"],
+  ]) {
+    const u = new URL(request);
+    u.searchParams.set(k, v);
+    assert.throws(() => server.issue(u.href, "x", 0));
+  }
+  const wrong = new URL(callback);
+  wrong.searchParams.set("state", "wrong");
+  await assert.rejects(
+    client.finish(
+      wrong.href,
+      () => assert.fail(),
+      () => assert.fail(),
+      1,
+    ),
+  );
+  let captured;
+  const exchange = (body) => {
+    captured = body;
+    assert.throws(() => server.redeem({ ...body, verifier: "A".repeat(43) }, 1));
+    return { id_token: server.redeem(body, 1) };
+  };
+  assert.equal(await client.finish(callback, exchange, (x) => x, 1), "subject");
+  assert.throws(() => server.redeem(captured, 2));
+  await assert.rejects(client.finish(callback, exchange, (x) => x, 2));
+});
+test("reject mismatched verified claims, duplicate and late callbacks", async () => {
+  for (const bad of [
+    { iss: "other" },
+    { nonce: "other" },
+    { aud: "other" },
+    { aud: ["app", "other"] },
+    { azp: "other" },
+    { exp: 0 },
+  ]) {
+    const { client, server, callback } = fixture();
+    await assert.rejects(
+      client.finish(
+        callback,
+        (b) => ({ id_token: server.redeem(b, 1) }),
+        (c) => ({ ...c, ...bad }),
+        1,
+      ),
+    );
+  }
+  for (const now of [60000, 300000]) {
+    const { client, server, callback } = fixture();
+    await assert.rejects(
+      client.finish(
+        callback,
+        (b) => ({ id_token: server.redeem(b, now) }),
+        (x) => x,
+        now,
+      ),
+    );
+  }
+  const { client, callback } = fixture();
+  await assert.rejects(
+    client.finish(
+      callback + "&state=another",
+      () => assert.fail(),
+      () => assert.fail(),
+      1,
+    ),
+  );
+});
+
+test("canonical delegation matches Rust", async () => {
+  const { ml_dsa65 } = await import("@noble/post-quantum/ml-dsa.js");
+  const { delegation, hybridCredential } = await import("../delegation.mjs");
+  const { createHash } = await import("node:crypto");
+  const fixture = await vectors();
+  const pk = (name) => ml_dsa65.keygen(Buffer.from(fixture[name], "hex")).publicKey;
+  const ctx = { generation: 7, origin: "https://app.example.test", chain: "qtn-test" };
+  const site = { publicKey: pk("l1"), sub: fixture.sub };
+  const rp = createHash("sha256").update("id.example.test").digest();
+  const sec1 = Buffer.from(
+    "036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+    "hex",
+  );
+  const cred = hybridCredential("k", Buffer.concat([sec1, site.publicKey, rp]), rp);
+  assert.equal(
+    createHash("sha256")
+      .update("QTN-WEBAUTHN-TX-V1")
+      .update(new Uint8Array(33))
+      .update(cred)
+      .digest("hex"),
+    "ae4f1aabb27ada373d653ceb8a68070c6e30961547bbdcc21e7ac450602ba176",
+  );
+  const req = {
+    sessionAlg: -49,
+    sessionPublicKey: pk("l2"),
+    issued: 10,
+    expires: 28810,
+    nonce: Uint8Array.from({ length: 32 }, (_, i) => i),
+  };
+  assert.equal(
+    createHash("sha256")
+      .update(delegation(ctx, site, req))
+      .digest("hex"),
+    "af0589bc135a84e4b78871eda7acade837355b7a7d9ea40a10e3d73be8a26793",
+  );
+  assert.throws(() => delegation(ctx, site, { ...req, expires: 28811 }));
+  assert.throws(() => delegation(ctx, site, { ...req, sessionPublicKey: site.publicKey }));
+});

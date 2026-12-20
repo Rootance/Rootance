@@ -378,7 +378,11 @@ pub enum DecodedAcmeKey {
 
 impl DecodedAcmeKey {
     pub fn from_credential(cred: &PasskeyCredential) -> Result<Self, String> {
+        cred.check_rp(None)?;
         match cred.alg {
+            CosePasskeyAlg::HybridBiometricPq => {
+                Err("QTN private credential is unavailable to ACME".into())
+            }
             CosePasskeyAlg::MlDsa65PostQuantum => {
                 let arr: [u8; PK_BYTES] = cred
                     .public_key_bytes
@@ -5034,6 +5038,7 @@ pub fn start_gateway_with_config(
                     add_bond_uqtn: 100 * MICRO_QTN,
                     add_liquid_uqtn: 10_000 * MICRO_QTN,
                     credential: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: format!("sponsor-{}", kid),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
                         public_key_bytes: ByteBuf::from(pk_bytes.to_vec()),
@@ -6116,6 +6121,13 @@ fn verify_acme_jws(
                         ),
                     )
                 })?;
+            if active_cred.webauthn_rp_id_sha256.is_some() {
+                return Err((
+                    403,
+                    "urn:ietf:params:acme:error:unauthorized".into(),
+                    "WebAuthn credentials cannot authorize ACME JWS".into(),
+                ));
+            }
             let dk = DecodedAcmeKey::from_credential(active_cred)
                 .map_err(|e| (500, "urn:ietf:params:acme:error:serverInternal".into(), e))?;
             if dk.jws_alg_name() != hdr.alg {
@@ -6235,6 +6247,7 @@ fn format_account_json(base_url: &str, acct: &AcmeAccountMeta, chain: &QuantumTr
         .and_then(|a| a.credentials.get(&acct.active_cred_id))
         .map(|c| match c.alg {
             CosePasskeyAlg::MlDsa65PostQuantum => "ML-DSA-65",
+            CosePasskeyAlg::HybridBiometricPq => "QTN-HYBRID",
             CosePasskeyAlg::Es256Classical => "ES256",
         })
         .unwrap_or("revoked");
@@ -6467,9 +6480,11 @@ fn format_chain_account_json(chain: &QuantumTrustChain, acct_id: &AccountId) -> 
                 "credId": c.cred_id,
                 "coseAlg": c.alg as i32,
                 "algName": match c.alg {
+                    CosePasskeyAlg::HybridBiometricPq => "QTN-HYBRID",
                     CosePasskeyAlg::Es256Classical => "ES256",
                     CosePasskeyAlg::MlDsa65PostQuantum => "ML-DSA-65",
                 },
+                "rpIdSha256Hex": c.webauthn_rp_id_sha256.map(|rp| hex::encode(*rp)),
                 "publicKeyBytesLen": c.public_key_bytes.len(),
                 "coseKeyCborHex": c.to_cose_key_cbor().map(hex::encode).unwrap_or_default(),
             })
@@ -6500,6 +6515,9 @@ fn format_chain_account_json(chain: &QuantumTrustChain, acct_id: &AccountId) -> 
         "lockedStorageGas": a.locked_storage_gas,
         "totalGas": a.total_gas(),
         "guardianAccount": a.guardian_account,
+        "guardianPolicyRef": a.guardian_policy_ref,
+        "pendingRecovery": a.pending_recovery,
+        "recoveryFrozenUntilUnixMs": a.recovery_frozen_until_unix_ms,
         "reserveRateVoteUqtn": chain.reserve_rate_votes.get(acct_id),
         "pendingStakingRewards": {
             "validatorUqtn": rewards.validator_uqtn,
@@ -8548,6 +8566,7 @@ fn handle_http_connection(
                 };
                 Some(FaucetAccountOpening {
                     credential: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: cid.clone(),
                         alg,
                         public_key_bytes: ByteBuf::from(pk_bytes),
@@ -9894,7 +9913,9 @@ fn handle_http_connection(
 
         let active_cred_id = if let Some(chain_acct) = st.chain.accounts.get(&acct_id) {
             if let Some(matched) = chain_acct.credentials.values().find(|c| {
-                c.alg == decoded.cose_alg() && c.public_key_bytes.as_ref() == decoded.as_bytes()
+                c.webauthn_rp_id_sha256.is_none()
+                    && c.alg == decoded.cose_alg()
+                    && c.public_key_bytes.as_ref() == decoded.as_bytes()
             }) {
                 if chain_acct.pq_lock && matched.alg == CosePasskeyAlg::Es256Classical {
                     send_acme_problem(
@@ -9941,6 +9962,7 @@ fn handle_http_connection(
                 add_bond_uqtn: 0,
                 add_liquid_uqtn: init_liquid,
                 credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: cid.clone(),
                     alg: decoded.cose_alg(),
                     public_key_bytes: ByteBuf::from(decoded.as_bytes().to_vec()),
@@ -10180,7 +10202,11 @@ fn handle_http_connection(
         let Some(new_cid) = st.chain.accounts.get(&acct.account_id).and_then(|a| {
             a.credentials
                 .values()
-                .find(|c| c.alg == new_alg && c.public_key_bytes.as_slice() == new_key.as_slice())
+                .find(|c| {
+                    c.webauthn_rp_id_sha256.is_none()
+                        && c.alg == new_alg
+                        && c.public_key_bytes.as_slice() == new_key.as_slice()
+                })
                 .map(|c| c.cred_id.clone())
         }) else {
             send_acme_problem(&mut stream, &mut st, 500, "urn:ietf:params:acme:error:serverInternal", "rotated credential missing");

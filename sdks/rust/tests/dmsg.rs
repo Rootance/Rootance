@@ -28,6 +28,7 @@ fn fund(c: &mut QuantumTrustChain, seed: u8) -> User {
     let pop = sign_account_registration_pop(&c.chain_id, account, 0, "k", true, Some(&sk), None);
     let opening = FaucetAccountOpening {
         credential: PasskeyCredential {
+            webauthn_rp_id_sha256: None,
             cred_id: "k".into(),
             alg,
             public_key_bytes: pk.to_vec().into(),

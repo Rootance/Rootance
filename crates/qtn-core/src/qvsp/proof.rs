@@ -32,7 +32,9 @@ impl AppQuery {
             }
             _ => return Err("invalid QVSP query".into()),
         };
-        let owner = if who == "sys:ra" {
+        let owner = if who == "sys:ii-portal" {
+            NamespaceOwner::portal()
+        } else if who == "sys:ra" {
             accreditation_ref().ns_owner
         } else {
             NamespaceOwner::Account {
@@ -52,7 +54,9 @@ impl AppQuery {
     }
     pub fn path(&self) -> Result<String, String> {
         self.state_keys()?;
-        let owner = if self.owner.is_ra() {
+        let owner = if self.owner.is_portal() {
+            "sys:ii-portal".into()
+        } else if self.owner.is_ra() {
             "sys:ra".into()
         } else {
             format!("self:{}", self.owner.account()?)
@@ -67,7 +71,13 @@ impl AppQuery {
         })
     }
     pub fn state_keys(&self) -> Result<Vec<Hash256>, String> {
-        if !self.owner.is_ra() {
+        if self.owner.is_portal() {
+            if self.slug != PORTAL_SLUG
+                || self.key.as_ref().is_some_and(|k| k.as_ref() != b"current")
+            {
+                return Err("invalid portal query".into());
+            }
+        } else if !self.owner.is_ra() {
             self.owner.account()?;
         } else if !matches!(self.slug.as_str(), ACCREDITATIONS | AUDIT_ACCESS) {
             return Err("unknown RA table".into());

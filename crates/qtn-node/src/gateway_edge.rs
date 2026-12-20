@@ -2843,6 +2843,7 @@ mod tests {
                 add_bond_uqtn: 50 * MICRO_QTN,
                 add_liquid_uqtn: 20 * MICRO_QTN,
                 credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "alice-pq".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: alice_pk.as_array().to_vec().into(),
@@ -3037,6 +3038,7 @@ mod tests {
                     add_bond_uqtn: 50 * MICRO_QTN,
                     add_liquid_uqtn: 50 * MICRO_QTN,
                     credential: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: format!("user-{i}"),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
                         public_key_bytes: sk.public_key().as_array().to_vec().into(),

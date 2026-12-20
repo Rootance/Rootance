@@ -1516,7 +1516,7 @@ impl StateDelta {
         if !self.app_rows.is_empty()
             && !g
                 .qvsp
-                .is_some_and(|q| g.height >= q.activation_height || q.q3.is_some())
+                .is_some_and(|q| g.height >= q.activation_height || q.q3.is_some() || q.q4.is_some())
         {
             return Err("QVSP delta before activation".into());
         }

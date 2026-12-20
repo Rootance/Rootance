@@ -210,6 +210,7 @@ impl KeyFile {
 
     fn to_credential(&self) -> Result<PasskeyCredential, String> {
         Ok(PasskeyCredential {
+            webauthn_rp_id_sha256: None,
             cred_id: self.cred_id.clone(),
             alg: self.cose_alg()?,
             public_key_bytes: hex::decode(&self.public_key_hex)
@@ -779,6 +780,7 @@ NOTE ON ACCOUNT IDS:
   --id=-xxx or --to=-xxx.
 
 COMMANDS:
+  pq-ii vectors    Print public cross-platform PQ-II test vectors
   ov-ev create-claims --key <ra.json> --chain-id <id> --ra-slug <slug> --vault-gas <n> --max-gas <n>
   ov-ev claim-prepare --key <ra.json> --chain-id <id> --instance <n> --ra-slug <slug> --subscriber <id> --subscriber-cred <name> --tier <1|2|4|8> --claim-key <hex> --dn-cbor <file> --dossier-sha3 <hex> --expires-ms <n> --max-gas <n> --out <request.cbor>
   ov-ev claim-inspect --tx <request.cbor>
@@ -2079,6 +2081,9 @@ fn run() -> Result<(), String> {
         .to_string();
 
     match args[0].as_str() {
+        "pq-ii" if args.len() == 2 && args[1] == "vectors" => {
+            println!("{}", qtn_core::qvsp::pqii_vectors()?);
+        }
         "ov-ev" => ov_ev::run(&args, &base_url)?,
         "threshold" => {
             let deadline = Instant::now() + Duration::from_secs(30);
@@ -2221,6 +2226,7 @@ fn run() -> Result<(), String> {
                     }
                 };
             let cred = PasskeyCredential {
+                webauthn_rp_id_sha256: None,
                 cred_id: cred_id.clone(),
                 alg: cose_alg,
                 public_key_bytes: pk_bytes.clone().into(),
@@ -2603,7 +2609,10 @@ fn run() -> Result<(), String> {
                     } else {
                         Some(parse_account_id(&g)?)
                     };
-                    SystemPrimitivePayload::SetGuardianRecovery { guardian_account }
+                    SystemPrimitivePayload::SetGuardianRecovery {
+                        guardian_account,
+                        guardian_policy_ref: None,
+                    }
                 }
                 "register-account" => {
                     let nk = KeyFile::load(
@@ -4337,4 +4346,11 @@ fn main() {
         eprintln!("Error: {}", e);
         std::process::exit(1);
     }
+}
+
+#[test]
+fn qvsp_q4_cli_interop_vectors() {
+    let expected: serde_json::Value =
+        serde_json::from_str(include_str!("../../../sdks/pqii-vectors.json")).unwrap();
+    assert_eq!(qtn_core::qvsp::pqii_vectors().unwrap(), expected);
 }

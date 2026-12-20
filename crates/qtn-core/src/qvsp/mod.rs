@@ -13,6 +13,15 @@ use cbor2::Cbor;
 use serde_bytes::{ByteArray, ByteBuf};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod pqii;
+pub use execution::{quote_owner_inserts, CreationQuote, RowPrice};
+pub use pqii::*;
+mod portal;
+mod recovery;
+mod webauthn;
+pub use portal::*;
+pub use recovery::*;
+pub use webauthn::*;
 mod org;
 mod org_genesis;
 mod org_order;
@@ -65,6 +74,9 @@ pub struct QvspEconomics {
     #[cbor(key = 6)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub q3: Option<OrgTestSchedule>,
+    #[cbor(key = 7)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub q4: Option<Q4Schedule>,
 }
 
 impl QvspEconomics {
@@ -76,6 +88,7 @@ impl QvspEconomics {
             q1_activation_height: None,
             q2: None,
             q3: None,
+            q4: None,
         }
     }
 
@@ -91,7 +104,14 @@ impl QvspEconomics {
         self.q3.is_some_and(|a| height >= a.activation_height) && self.q2_active(height)
     }
 
+    pub fn q4_at(self, height: u64) -> Option<Q4Schedule> {
+        self.q4
+            .filter(|s| self.q2_active(height) && height >= s.activation_height)
+    }
     pub fn validate(self, height: u64, total: u64) -> Result<(), String> {
+        if let Some(config) = self.q4 {
+            config.validate(self)?;
+        }
         if let Some(config) = self.q3 {
             config.validate(self)?;
         }
@@ -105,6 +125,7 @@ impl QvspEconomics {
                 .q1_activation_height
                 .is_some_and(|h| h < self.activation_height)
             || (self.q3.is_none()
+                && self.q4.is_none()
                 && height < self.activation_height
                 && (self.next_collection_instance_id != 1 || self.locked_storage_gas_supply != 0))
         {
@@ -117,7 +138,7 @@ impl QvspEconomics {
 impl crate::chain_kernel::ChainLedgerSnapshot {
     // Standalone genesis can already contain the Root and ICA registry rows.
     // Their registry height does not indicate a finalized ledger block.
-    fn is_unsealed_genesis(&self) -> bool {
+    fn unsealed_head(&self) -> bool {
         self.height == self.smt_snapshot.block_height
             // Simplex initializes its height-zero clock to genesis_unix_ms.
             && (self.last_block_timestamp_ms == 0
@@ -125,6 +146,9 @@ impl crate::chain_kernel::ChainLedgerSnapshot {
             && *self.last_block_header_hash == [0; 32]
             && self.block_summaries.is_empty()
             && self.header_log_tree_size == 0
+    }
+    fn is_unsealed_genesis(&self) -> bool {
+        self.unsealed_head()
             && self.app_rows.is_empty()
             && self.accounts.iter().all(|a| a.locked_storage_gas == 0)
     }

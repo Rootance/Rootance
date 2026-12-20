@@ -120,6 +120,7 @@ fn register_pq_account(
             add_bond_uqtn: bond_uqtn,
             add_liquid_uqtn: liquid_uqtn,
             credential: PasskeyCredential {
+                webauthn_rp_id_sha256: None,
                 cred_id: cred_id.into(),
                 alg: CosePasskeyAlg::MlDsa65PostQuantum,
                 public_key_bytes: ByteBuf::from(pk_bytes.to_vec()),
@@ -2197,6 +2198,7 @@ fn setup_2_of_4_l2_committee(
                 add_bond_uqtn: 5_000 * MICRO_QTN,
                 add_liquid_uqtn: 0,
                 credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: format!("l2-p4-{i}"),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: ByteBuf::from(pk_bytes.to_vec()),

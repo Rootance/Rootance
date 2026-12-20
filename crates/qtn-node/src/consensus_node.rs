@@ -3651,7 +3651,7 @@ impl QtnConsensusState {
         order: qtn_core::threshold::GatewayOrder,
     ) -> Result<bool, String> {
         let id = order.request.signing_digest();
-        let (expected_tip, chain_id, sender_accts, proposer, view, fallback_entropy) = {
+        let (expected_tip, chain_id, sender_accts, q4, proposer, view, fallback_entropy) = {
             let st = state.lock().map_err(|_| "consensus unavailable")?;
             if st.order_pool.contains_key(&id) {
                 return Ok(false);
@@ -3677,13 +3677,16 @@ impl QtnConsensusState {
                 st.tip_digest,
                 st.canonical_chain.chain_id.clone(),
                 sender_accts,
+                st.canonical_chain
+                    .qvsp_economics()
+                    .and_then(|q| q.q4_at(st.canonical_chain.height.saturating_add(1))),
                 st.proposer_account_for(&pk),
                 view,
                 st.fallback_proposal_entropy(st.tip_epoch, view, &st.tip_digest),
             )
         };
         for tx in std::iter::once(&order.request).chain(order.fee.as_ref()) {
-            QuantumTrustChain::verify_passkey_auth_on(&chain_id, &sender_accts, tx)?;
+            QuantumTrustChain::verify_auth_at(&chain_id, &sender_accts, tx, q4)?;
         }
         let mut st = state.lock().map_err(|_| "consensus unavailable")?;
         if st.tip_digest != expected_tip {
@@ -7935,6 +7938,7 @@ mod tests {
                 add_bond_uqtn: qtn_core::chain_kernel::MIN_BEACON_CONTRIBUTOR_BOND_UQTN,
                 add_liquid_uqtn: MICRO_QTN,
                 credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "validator-0".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: user_pk.as_array().to_vec().into(),
@@ -8087,6 +8091,7 @@ mod tests {
                     add_bond_uqtn: qtn_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN,
                     add_liquid_uqtn: 0,
                     credential: qtn_core::chain_kernel::PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: format!("l2-{id}"),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
                         public_key_bytes: ByteBuf::from(pk_bytes.to_vec()),
@@ -8369,6 +8374,7 @@ mod tests {
                 add_bond_uqtn: qtn_core::chain_kernel::MIN_BEACON_CONTRIBUTOR_BOND_UQTN,
                 add_liquid_uqtn: MICRO_QTN,
                 credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "val-cache".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: user_pk.as_array().to_vec().into(),
@@ -8488,6 +8494,7 @@ mod tests {
                 add_bond_uqtn: MICRO_QTN,
                 add_liquid_uqtn: 10 * MICRO_QTN,
                 credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "user-0".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: user_pk.as_array().to_vec().into(),
@@ -8586,6 +8593,7 @@ mod tests {
                         add_bond_uqtn: 1_000 * MICRO_QTN,
                         add_liquid_uqtn: 50 * MICRO_QTN,
                         credential: PasskeyCredential {
+                            webauthn_rp_id_sha256: None,
                             cred_id: format!("val-{i}"),
                             alg: CosePasskeyAlg::MlDsa65PostQuantum,
                             public_key_bytes: pk.as_array().to_vec().into(),
@@ -8605,6 +8613,7 @@ mod tests {
                     add_bond_uqtn: 100 * MICRO_QTN,
                     add_liquid_uqtn: 50 * MICRO_QTN,
                     credential: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: "alice-pq".into(),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
                         public_key_bytes: alice_pk.as_array().to_vec().into(),
@@ -8753,6 +8762,7 @@ mod tests {
                 add_bond_uqtn: 100 * MICRO_QTN,
                 add_liquid_uqtn: 50 * MICRO_QTN,
                 credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "alice-pq".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: alice_pk.as_array().to_vec().into(),
@@ -8844,6 +8854,7 @@ mod tests {
                     add_bond_uqtn: 10 * MICRO_QTN,
                     add_liquid_uqtn: MICRO_QTN,
                     credential: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: "idle".into(),
                         alg,
                         public_key_bytes: key.public_key().as_array().to_vec().into(),
@@ -9028,6 +9039,7 @@ mod tests {
                     add_bond_uqtn: 100 * MICRO_QTN,
                     add_liquid_uqtn: MICRO_QTN,
                     credential: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: "proposer".into(),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
                         public_key_bytes: pk.as_array().to_vec().into(),
@@ -9637,6 +9649,7 @@ mod tests {
                 add_bond_uqtn: 100 * MICRO_QTN,
                 add_liquid_uqtn: 50 * MICRO_QTN,
                 credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "alice-pq".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
                     public_key_bytes: alice_pk.as_array().to_vec().into(),
@@ -10508,6 +10521,7 @@ mod tests {
                         add_bond_uqtn: 50 * qtn_core::chain_kernel::MICRO_QTN,
                         add_liquid_uqtn: 50 * qtn_core::chain_kernel::MICRO_QTN,
                         credential: qtn_core::chain_kernel::PasskeyCredential {
+                            webauthn_rp_id_sha256: None,
                             cred_id: "alice-w4".into(),
                             alg: qtn_core::chain_kernel::CosePasskeyAlg::MlDsa65PostQuantum,
                             public_key_bytes: alice_pk.as_array().to_vec().into(),

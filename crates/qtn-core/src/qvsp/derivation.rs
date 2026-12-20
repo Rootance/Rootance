@@ -309,6 +309,7 @@ impl<'a> AppDerivation<'a> {
             sender: self.caller,
             // Signature predicates are statically forbidden for this role.
             sender_alg: CosePasskeyAlg::MlDsa65PostQuantum,
+            co_is_pq: &|_| false,
             projection: &projection,
             owner: &self.target.ns_owner,
             timestamp_ms: now,

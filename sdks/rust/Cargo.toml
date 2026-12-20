@@ -5,7 +5,11 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+mobile = ["dep:uniffi"]
+
 [dependencies]
+uniffi = { workspace = true, optional = true }
 qtn-core.workspace = true
 serde.workspace = true
 cbor2.workspace = true
@@ -13,7 +17,12 @@ serde_bytes.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 hex.workspace = true
+fips204.workspace = true
+zeroize.workspace = true
+sha3.workspace = true
+rand.workspace = true
+base64.workspace = true
 
 [dev-dependencies]
+p256.workspace = true
 qtn-core = { workspace = true, features = ["standalone-gateway"] }
-fips204.workspace = true

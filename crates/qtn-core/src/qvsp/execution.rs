@@ -156,6 +156,7 @@ struct Execution<'a, 'b> {
     rows: &'a Rows<'b>,
     deps: Vec<ReadSlot<'a>>,
     pos: Position,
+    co_is_pq: &'a dyn Fn(&AccountCoSignerClaim) -> bool,
     identity: &'a dyn Fn(&str, AccountId) -> bool,
 }
 
@@ -167,6 +168,7 @@ impl QvspRequest {
         rows: &Rows<'_>,
         economics: Option<QvspEconomics>,
         pos: Position,
+        co_is_pq: &dyn Fn(&AccountCoSignerClaim) -> bool,
         identity: &dyn Fn(&str, AccountId) -> bool,
     ) -> Result<Plan, String> {
         use QvspAction::*;
@@ -174,7 +176,16 @@ impl QvspRequest {
             .filter(|e| pos.height >= e.activation_height)
             .ok_or("QVSP inactive")?;
         let q1 = next.q1_active(pos.height);
-        let owner = if self.target.ns_owner.is_ra() {
+        let owner = if self.target.ns_owner.is_portal() {
+            self.check_portal_action()?;
+            if next
+                .q4_at(pos.height)
+                .is_none_or(|c| c.releases() != self.target)
+            {
+                return Err("Q4 portal inactive or stale".into());
+            }
+            sender
+        } else if self.target.ns_owner.is_ra() {
             if !matches!(self.action, RevokeAppRecord { .. }) || !next.q3_active(pos.height) {
                 return Err("immutable RA registry".into());
             }
@@ -221,6 +232,7 @@ impl QvspRequest {
             rows,
             deps,
             pos,
+            co_is_pq,
             identity,
         };
         let mut writes = Writes::new();
@@ -364,6 +376,11 @@ impl QvspRequest {
                 gas
             }
         };
+        for v in writes.values().flatten() {
+            if let AppValue::Collection(c) = v {
+                c.spec.check_rp_guards(next.q4_at(pos.height))?;
+            }
+        }
         Plan::new(self, sender, gas, next, rows, writes)
     }
 }
@@ -489,6 +506,7 @@ impl Execution<'_, '_> {
             &GuardContext {
                 sender: self.sender,
                 sender_alg: self.alg,
+                co_is_pq: self.co_is_pq,
                 projection: &self.request.projection,
                 owner: &s.ns_owner,
                 timestamp_ms: self.pos.timestamp_ms,
@@ -730,4 +748,82 @@ impl Execution<'_, '_> {
         }
         Ok(fee)
     }
+}
+
+/// Simulate a new owner-paid collection and subsequent inserts against the
+/// same pricing and wire limits used by consensus. No fees or credit are assumed.
+#[derive(Debug)]
+pub struct CreationQuote {
+    pub execution_gas: u64,
+    pub locked_gas: u64,
+    pub rows: Vec<RowPrice>,
+}
+#[derive(Debug)]
+pub struct RowPrice {
+    pub key: Hash256,
+    pub wire_bytes: usize,
+    pub priced_bytes: u64,
+    pub bond_gas: u64,
+}
+pub fn quote_owner_inserts(
+    owner: AccountId,
+    instance: u64,
+    height: u64,
+    timestamp_ms: u64,
+    requests: &[QvspRequest],
+) -> Result<CreationQuote, String> {
+    let mut rows = BTreeMap::new();
+    let mut economics = QvspEconomics::at_height(1);
+    economics.q1_activation_height = Some(1);
+    economics.next_collection_instance_id = instance;
+    let mut execution_gas = 0;
+    if requests.is_empty() || instance == 0 {
+        return Err("expected initial collection".into());
+    }
+    for (i, req) in requests.iter().enumerate() {
+        match &req.action {
+            QvspAction::CreateAppCollection {
+                bond_mode: BondAccountingMode::RecordCreatorPayer,
+                org_template: None,
+                ..
+            } if i == 0 => {}
+            QvspAction::PutAppRecord { value } if i != 0 && value.expected_seq_no == 0 => {}
+            _ => return Err("expected owner-funded inserts".into()),
+        }
+        req.access_set(owner)?;
+        let p = req.plan(
+            owner,
+            CosePasskeyAlg::MlDsa65PostQuantum,
+            &OverlayMap::new(&rows),
+            Some(economics),
+            Position {
+                height,
+                ordinal: i.try_into().map_err(|_| "too many records")?,
+                timestamp_ms,
+            },
+            &|_| false,
+            &|_, _| false,
+        )?;
+        execution_gas = add(execution_gas, p.gas)?;
+        economics = p.next;
+        for (k, v) in p.writes {
+            rows.insert(k, v.ok_or("unexpected deletion")?);
+        }
+    }
+    let rows = rows
+        .into_iter()
+        .map(|(key, v)| {
+            Ok(RowPrice {
+                key,
+                wire_bytes: v.encode()?.len(),
+                priced_bytes: v.payload_bytes()?,
+                bond_gas: v.bond(),
+            })
+        })
+        .collect::<Result<_, String>>()?;
+    Ok(CreationQuote {
+        execution_gas,
+        locked_gas: economics.locked_storage_gas_supply,
+        rows,
+    })
 }

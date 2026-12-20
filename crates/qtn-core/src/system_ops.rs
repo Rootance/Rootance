@@ -1069,6 +1069,7 @@ mod tests {
     #[test]
     fn system_ops_roundtrip_cbor_json_and_digests() {
         let cred = PasskeyCredential {
+            webauthn_rp_id_sha256: None,
             cred_id: "c".into(),
             alg: CosePasskeyAlg::MlDsa65PostQuantum,
             public_key_bytes: vec![1, 2, 3].into(),

@@ -354,6 +354,9 @@ fn registry_digest(rows: &BTreeMap<Hash256, AppValue>) -> Result<ByteArray<32>, 
     let mut h = Sha3_256::new();
     h.update(b"QTN-ORG-TEST-GENESIS-V1|");
     for v in rows.values() {
+        if matches!(v,AppValue::Collection(r) if r.spec.ns_owner.is_portal()) {
+            continue;
+        }
         let bytes = v.encode()?;
         h.update((bytes.len() as u64).to_be_bytes());
         h.update(bytes);

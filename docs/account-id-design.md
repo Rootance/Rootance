@@ -154,6 +154,7 @@ To prevent the same cryptographic key from deriving multiple IDs under alternate
 | Algorithm | COSE Alg (`i32`) | Canonical Encoding | Exact Length | Validation |
 | :--- | :---: | :--- | :---: | :--- |
 | `ML-DSA-65` | `-49` | NIST FIPS 204 raw public key | **1,952 B** | FIPS 204 public key decoding |
+| QTN hybrid | `-65570` | Compressed P-256 ‖ ML-DSA-65 ‖ RP ID SHA-256 | **2,017 B** | Both subkeys must be canonical. The RP digest must match key 4. |
 | `ES256` (NIST P-256) | `-7` | SEC1 **compressed** point (`0x02` or `0x03` prefix) | **33 B** | Valid P-256 curve point (reject point at infinity) |
 
 External SDKs/gateways accepting JWK `(x, y)` or 65-byte uncompressed SEC1 points MUST convert them to 33-byte compressed SEC1. On-chain validation strictly rejects non-canonical 65-byte inputs.
@@ -235,6 +236,7 @@ Stored in `QuantumTrustChain.accounts: BTreeMap<AccountId, AccountState>` and co
 - **Four-State Balances, Tiered Staking & `RANDAO` State (`1 QTN = 1_000_000 uQTN`)**: `liquid_uqtn`, `locked_bond_uqtn`, `delegated_uqtn`, `unbonding_uqtn` + `unbond_unlock_unix_ms` (CBOR key `26`, physical BFT wall-clock unlock timestamp; `unbond_unlock_height` retained as clockless fallback), `is_l2_signer: bool` (CBOR key `14`: **14-day** cooldown for L1 validators/delegators, **28-day** cooldown for L2 threshold-HSM signers), and proposer stateless-seed `RANDAO` fields `randao_nonce: u64` (key `24`) + `randao_commit: [u8; 32]` (key `25`).
 - **Pure-BME One-Hop `Gas`**: `minted_gas: u64` (1-hop transferable, minted via 100% permanent `QTN` burns in `BurnQtnForGas`) and `received_gas: u64` (0-hop consume-only, credited by `TransferGas`; spent **before** `minted_gas`). All accounts have identical rights; bonded stake does **not** mint free `Gas`.
 - [QVSP](qvsp.md) stores `locked_storage_gas` at key 27 and omits zero. Locked Gas cannot be spent or transferred. Refunds return to `received_gas`. Account `totalGas` reports spendable balances only.
+- [PQ-II](qvsp.md#pq-ii-device-login-and-recovery) reserves keys 28–30 for a mutually exclusive guardian policy, a pending replacement and the veto freeze deadline. Registration with an RP binding uses the Q4 assertion over the registration PoP challenge. Adding or recovering a hybrid requires both components. The 16-byte ID stays fixed after recovery. ACME JWS accepts only unbound credentials.
 - **Staking rewards** are not an `AccountState` field: they accrue in the separate `StakingRewardLedger` (committed under `QTN-STATE-V8|REWARD|` inside `state_root`) and are withdrawn with `ClaimStakingRewards`; `GET /chain/account/{id}` reports them as `pendingStakingRewards` (`validatorUqtn`, `signerUqtn`).
 - `derivation_nonce` is verified once at account creation and is not stored in hot `AccountState`.
 

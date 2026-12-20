@@ -418,6 +418,7 @@ mod tests {
                 add_bond_uqtn: MIN_L2_SIGNER_BOND_UQTN,
                 add_liquid_uqtn: 0,
                 credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
                     cred_id: "auth".to_owned(),
                     alg,
                     public_key_bytes: pk.as_array().to_vec().into(),

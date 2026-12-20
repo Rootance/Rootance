@@ -19,6 +19,7 @@ fn qvsp_org_holder_requires_three_current_proofs_and_independent_tbs() {
                     add_bond_uqtn: 100 * MICRO_QTN,
                     add_liquid_uqtn: 100 * MICRO_QTN,
                     credential: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
                         cred_id: "pq".into(),
                         alg,
                         public_key_bytes: pk.to_vec().into(),
@@ -176,6 +177,7 @@ fn qvsp_org_holder_requires_three_current_proofs_and_independent_tbs() {
             .unwrap();
         let mut put = request(QvspAction::PutAppRecord { value }, false);
         put.qvsp_witness = Some(QvspAuthWitnessBundle {
+            recovery_pops: vec![],
             co_signatures: vec![users[1]
                 .2
                 .try_sign_with_seed(&[1; 32], &put.signing_digest(), ACCOUNT_SIGNATURE_CONTEXT)

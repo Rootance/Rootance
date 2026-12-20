@@ -154,6 +154,7 @@ QuantumTrust 在全协议栈使用**单一、统一的 16 字节 `AccountId`**�
 | 算法 | COSE 算法号 (`i32`) | 规范编码格式 | 精确长度 | 校验规则 |
 | :--- | :---: | :--- | :---: | :--- |
 | `ML-DSA-65` | `-49` | NIST FIPS 204 原始公钥字节 | **1,952 B** | FIPS 204 公钥解码校验 |
+| QTN 混合凭证 | `-65570` | 压缩 P-256 ‖ ML-DSA-65 ‖ RP ID SHA-256 | **2,017 B** | 两把子钥均须为规范编码，RP 摘要须匹配键 4。 |
 | `ES256`（NIST P-256） | `-7` | SEC1 **压缩**曲线点（首字节 `0x02` 或 `0x03`） | **33 B** | 合法 P-256 曲线点（排除无穷远点） |
 
 接收 JWK `(x, y)` 或 65 字节非压缩 SEC1 的外部 SDK/网关须先转为 33 字节压缩 SEC1；链上状态机严格拒绝非规范 65 字节输入。
@@ -235,6 +236,7 @@ flowchart LR
 - **四态资金、分层质押与 `RANDAO` 状态（`1 QTN = 1_000_000 uQTN`）**：`liquid_uqtn`、`locked_bond_uqtn`、`delegated_uqtn`、`unbonding_uqtn` + `unbond_unlock_unix_ms`（CBOR key `26`，按 BFT 物理时钟强制执行的解锁毫秒时间戳；无墙钟快照回退 `unbond_unlock_height`）、`is_l2_signer: bool`（CBOR key `14`：L1 验证与委托解押冷却期 **14 天**，L2 门限-HSM 签名者自质押解押冷却期 **28 天**），以及提案者无状态种子 `RANDAO` 字段 `randao_nonce: u64`（key `24`）+ `randao_commit: [u8; 32]`（key `25`）。
 - **纯 BME 单跳 `Gas`**：`minted_gas: u64`（可转 1 次，由 `BurnQtnForGas` 100% 永久销毁 `QTN` 铸入）与 `received_gas: u64`（0 跳、仅可消费，由 `TransferGas` 转入；消费时**优先**于 `minted_gas`）。所有账户权利平等；质押**不**赠送免费 `Gas`。
 - [QVSP](qvsp.zh-CN.md) 的 `locked_storage_gas` 使用键 27，零值省略。此余额不可消费或转赠，解锁时只退回 `received_gas`。账户查询的 `totalGas` 仅含可用余额。
+- [PQ-II](qvsp.zh-CN.md#pq-ii-设备登录与恢复) 为守护策略、未决换钥和否决冻结截止时间保留键 28–30。单一守护人与策略互斥。绑定 RP 的注册使用覆盖注册持有证明挑战的 Q4 断言。增添和恢复混合凭证都须出示两份签名。恢复后 16 字节账户 ID 不变。ACME JWS 仅接受未绑定 RP 的凭证。
 - **质押奖励**不是 `AccountState` 字段：奖励记入独立的 `StakingRewardLedger`（经 `QTN-STATE-V8|REWARD|` 命名空间承诺入 `state_root`），通过 `ClaimStakingRewards` 提取；`GET /chain/account/{id}` 以 `pendingStakingRewards`（`validatorUqtn`、`signerUqtn`）返回。
 - `derivation_nonce` 仅在开户时一次性校验，不常驻热状态 `AccountState`。
 
