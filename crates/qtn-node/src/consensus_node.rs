@@ -2843,29 +2843,28 @@ impl QtnConsensusState {
                 next_ts,
             );
         }
-        let vetkd_ready = chain
+        let state = chain
             .committee_epochs
-            .get(&qtn_core::committee::ThresholdKeySlot::VetKd)
-            .is_some_and(|st| {
-                (!chain.threshold_accounting.signed_genesis
-                    || chain
-                        .threshold_accounting
-                        .active(qtn_core::committee::ThresholdKeySlot::VetKd, st.epoch))
-                    && !chain.threshold_accounting.master.retired
-                    && chain.threshold_accounting.master.used
-                        < chain.threshold_accounting.master.limit
-                    && chain.threshold_accounting.vetkd_epoch_remaining_slots(st.epoch) > 0
-            });
-        if !vetkd_ready
-            || chain
-                .threshold_accounting
+            .get(&qtn_core::committee::ThresholdKeySlot::VetKd)?;
+        let usage = &chain.threshold_accounting;
+        if usage.signed_genesis && !usage.active(state.key_slot, state.epoch) {
+            return None;
+        }
+        let scoped = chain.beacon_master_for_round(active_round);
+        if let Some(master) = scoped {
+            if !master.beacon_ready(active_round, state) {
+                return None;
+            }
+        } else if usage.master.retired
+            || usage.master.used >= usage.master.limit
+            || usage.vetkd_epoch_remaining_slots(state.epoch) == 0
+            || usage
                 .vetkd_budget()
                 .ok()?
                 .is_some_and(|b| b.free().unwrap_or(0) < qtn_core::pq_vetkd::lifecycle::ATTEMPTS)
         {
             return None;
         }
-        let active_round = chain.latest_strong_beacon_round.saturating_add(1);
         let next_slot = if chain.genesis_unix_ms > 0 {
             qtn_core::clock::wall_slot(chain.genesis_unix_ms, next_ts)
         } else {
@@ -2884,9 +2883,17 @@ impl QtnConsensusState {
             return None;
         }
 
-        let validated = validated.filter(|mpk| mpk.mpk_digest() == &*chain.vetkd_mpk.mpk_digest)?;
-        if matches!(cached.as_deref(), Some(SystemOp::SubmitBeaconSeed { round, account, .. })
-            if *round == active_round && *account == proposer_account)
+        // Competing parents can select different keys for an unseeded round.
+        let scoped_handle = scoped
+            .map(|m| qtn_core::pq_vetkd::ValidatedVetKdMpk::try_new(m.mpk.clone()))
+            .transpose()
+            .ok()?;
+        let validated = scoped_handle
+            .as_ref()
+            .or_else(|| validated.filter(|mpk| mpk.mpk_digest() == &*chain.vetkd_mpk.mpk_digest))?;
+        let key_id = scoped.map(|r| r.master_key_id);
+        if matches!(cached.as_deref(), Some(SystemOp::SubmitBeaconSeed { round, account, ciphertext })
+            if *round == active_round && *account == proposer_account && ciphertext.beacon_master_key_id == key_id)
         {
             return cached.clone();
         }
@@ -2900,20 +2907,31 @@ impl QtnConsensusState {
         rng_h.update(chain.chain_id.as_bytes());
         rng_h.update(proposer_account.as_bytes());
         rng_h.update(active_round.to_be_bytes());
+        if let Some(master) = scoped {
+            rng_h.update(*master.master_key_id);
+        }
         let mut enc_rng = ChaCha20Rng::from_seed(rng_h.finalize().into());
 
-        let enforced_scope = qtn_core::pq_vetkd::VetKdIdentityScope::BeaconRound {
-            round: active_round,
-        }
-        .canonical_scope_for_chain(&chain.chain_id);
-        let ciphertext = validated
-            .encrypt(
-                &enforced_scope,
+        let ciphertext = if scoped.is_some() {
+            validated.encrypt_registered_beacon_seed(
+                &chain.chain_id,
+                active_round,
+                &secret_seed,
+                &mut enc_rng,
+            )
+        } else {
+            let scope = qtn_core::pq_vetkd::VetKdIdentityScope::BeaconRound {
+                round: active_round,
+            }
+            .canonical_scope_for_chain(&chain.chain_id);
+            validated.encrypt(
+                &scope,
                 qtn_core::pq_vetkd::DEFAULT_STRONG_BEACON_IDENTITY,
                 secret_seed.as_slice(),
                 &mut enc_rng,
             )
-            .ok()?;
+        }
+        .ok()?;
         let op = Arc::new(SystemOp::SubmitBeaconSeed {
             round: active_round,
             account: proposer_account,
@@ -3247,6 +3265,10 @@ impl QtnConsensusState {
             "strong_beacon_enabled": c.strong_beacon_enabled(),
             "latest_round": c.latest_strong_beacon_round,
             "next_round": next_round,
+            "mp12_master_key_id": (!c.active_beacon_batch_covers_base(next_round)).then(|| {
+                hex::encode(*c.beacon_master_for_round(next_round)
+                    .map_or(c.threshold_accounting.master.master_key_id, |r| r.master_key_id))
+            }),
             "next_round_frozen": frozen.is_some() || c.beacon_round_frozen_at_tip(next_round),
             "frozen_seed_root": frozen.map(|(_, _, root)| hex::encode(*root)),
             "next_round_seeds": seeds,
@@ -3872,8 +3894,18 @@ impl QtnConsensusState {
                 } else {
                     None
                 };
-                beacon_seed_ops.extend(
-                    Self::maybe_build_beacon_seed_sysop_with_batch(
+                // Wait for the new route to finalize before encrypting for it.
+                let changing_route = beacon_seed_ops.iter().any(|op| match op {
+                    SystemOp::RegisterVetKdMaster { master_record, .. } => master_record.purpose
+                        .check_scope(&qtn_core::pq_vetkd::VetKdIdentityScope::BeaconRound { round: active_round })
+                        .is_ok(),
+                    SystemOp::TransitionVetKdMasterStatus { target_master_key_id, .. } => chain
+                        .beacon_master_for_round(active_round).is_some_and(|r| r.master_key_id == *target_master_key_id),
+                    _ => false,
+                });
+                if !changing_route {
+                    beacon_seed_ops.extend(
+                        Self::maybe_build_beacon_seed_sysop_with_batch(
                         &local_randao_seed,
                         beacon_mpk.as_deref(),
                         &mut seed_cache,
@@ -3883,8 +3915,9 @@ impl QtnConsensusState {
                         next_height,
                         next_ts,
                     )
-                    .map(|op| (*op).clone()),
-                );
+                        .map(|op| (*op).clone()),
+                    );
+                }
 
                 let outcome = chain.prepare_simplex_block_filtered_with_randao(
                     proposer_account,

@@ -2361,6 +2361,50 @@ impl MirrorSource {
 /// always exempt).
 const MAX_PENDING_FREE_SYSTEM_OPS: usize = 256;
 
+fn vetkd_archive_ops(
+    public_utc: Option<u64>,
+    archive: Result<Option<Vec<u8>>, String>,
+    next_height: impl FnOnce() -> Result<u64, String>,
+    timestamp_unix_ms: u64,
+) -> Result<(Vec<SystemOp>, Option<u64>), String> {
+    match (public_utc, archive?) {
+        (None, None) => Ok((Vec::new(), None)),
+        (Some(unlock_unix_secs), Some(bytes)) if !bytes.is_empty() => {
+            let height = next_height()?;
+            Ok((
+                vec![SystemOp::ArchivePublicTimelockKey {
+                    unlock_unix_secs,
+                    height,
+                    timestamp_unix_ms,
+                    packed_sk_cbor: ByteBuf::from(bytes),
+                    master_key_id: None,
+                }],
+                Some(height),
+            ))
+        }
+        _ => Err("incomplete public vetKD archive".into()),
+    }
+}
+
+#[test]
+fn vetkd_archive_failure_never_produces_an_empty_paid_operation() {
+    for error in ["recovery", "encoding"] {
+        assert!(vetkd_archive_ops(Some(1), Err(error.into()), || Ok(7), 1000).is_err());
+    }
+    assert!(vetkd_archive_ops(Some(1), Ok(None), || Ok(7), 1000).is_err());
+    assert!(vetkd_archive_ops(Some(1), Ok(Some(vec![1])), || Err("height".into()), 1000).is_err());
+    let (ops, h) = vetkd_archive_ops(Some(1), Ok(Some(vec![1])), || Ok(7), 1000).unwrap();
+    assert_eq!(h, Some(7));
+    assert!(matches!(
+        ops.as_slice(),
+        [SystemOp::ArchivePublicTimelockKey { height: 7, .. }]
+    ));
+    assert!(vetkd_archive_ops(None, Ok(None), || panic!(), 0)
+        .unwrap()
+        .0
+        .is_empty());
+}
+
 /// Releases an in-flight `/pki/vetkd/derive` Gas reservation if the thread unwinds while the
 /// gateway mutex is released across network RPCs.
 struct InflightVetKdGuard {
@@ -9170,12 +9214,12 @@ fn handle_http_connection(
             }
             // `R2-TB-05` & `B18`: Deduplicate public UTC timelock extractions BEFORE touching replicas
             // or reserving Gas so archived public keys cannot be re-derived or overwritten.
-            let mut public_timelock_secs: Option<u64> = None;
+            let mut public_utc = None;
             if let Some(VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs }) = &vreq.scope {
                 if bound_id.is_empty()
                     || bound_id == crate::pq_vetkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY
                 {
-                    let (pub_tpk, _) = crate::pq_vetkd::derive_public_transport_keypair(
+                    let (pub_tpk, pub_tsk) = crate::pq_vetkd::derive_public_transport_keypair(
                         &st.chain.chain_id,
                         &scope,
                         &bound_id,
@@ -9208,7 +9252,7 @@ fn handle_http_connection(
                             );
                             return;
                         }
-                        public_timelock_secs = Some(*unlock_unix_secs);
+                        public_utc = Some((*unlock_unix_secs, pub_tsk));
                     }
                 }
             }
@@ -9223,14 +9267,16 @@ fn handle_http_connection(
                 return;
             }
             *st.inflight_vetkd_gas.entry(billed_account).or_insert(0) += GAS_COST_PQ_VETKD;
-            if let Some(secs) = public_timelock_secs {
-                st.inflight_public_timelocks.insert(secs);
+            if let Some((secs, _)) = &public_utc {
+                st.inflight_public_timelocks.insert(*secs);
             }
             let sid = GATEWAY_VETKD_SESSION_NAMESPACE | st.next_vetkd_session;
             st.next_vetkd_session += 1;
-            (acct, billed_account, sid, scope, bound_id, vreq, public_timelock_secs)
+            (acct, billed_account, sid, scope, bound_id, vreq, public_utc)
         };
-        let (acct, billed_account, session_id, enforced_scope, enforced_identity, vreq, public_timelock_secs) = parsed;
+        let (acct, billed_account, session_id, enforced_scope, enforced_identity, vreq, public_utc) =
+            parsed;
+        let public_timelock_secs = public_utc.as_ref().map(|(secs, _)| *secs);
         let mut vetkd_guard = InflightVetKdGuard {
             state: Arc::clone(&shared_state),
             billed_account,
@@ -9251,57 +9297,53 @@ fn handle_http_connection(
             master.threshold = active_t;
             (Arc::clone(&st.chain.p2p_cluster), active_t, master)
         };
-        let agg_res = cluster.derive_vetkd_with_live_quorum_optional_ct(
+        // The admission guard already proved the deterministic public transport identity.
+        // Recover and encode outside the gateway mutex. A failed archive must never fall
+        // through to an empty paid operation.
+        let public_tsk = public_utc.as_ref().map(|(_, tsk)| tsk);
+        let agg_res = cluster.derive_vetkd_with_live_quorum_optional_ct_verified(
             session_id,
             &enforced_scope,
             &enforced_identity,
             threshold,
             vreq.ciphertext.as_ref(),
             &vreq.transport_public_key,
+            public_tsk,
         );
+        let archive = match (&agg_res, public_tsk) {
+            (Ok(agg), Some(tsk)) => crate::pq_vetkd::client_recover_and_verify_identity_key(
+                &master,
+                tsk,
+                &enforced_scope,
+                &enforced_identity,
+                agg,
+            )
+            .and_then(|key| key.to_compact_cbor_bytes())
+            .map(Some),
+            _ => Ok(None),
+        };
         let mut st = shared_state.lock().unwrap();
         vetkd_guard.release_locked(&mut st);
         match agg_res {
             Ok(agg) => {
-                let mut ops = Vec::new();
-                let mut pinned_height = None;
-                if let Some(VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs }) = &vreq.scope
-                {
-                    if enforced_identity.is_empty()
-                        || enforced_identity == crate::pq_vetkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY
-                    {
-                        let (pub_tpk, pub_tsk) = crate::pq_vetkd::derive_public_transport_keypair(
-                            &st.chain.chain_id,
-                            &enforced_scope,
-                            &enforced_identity,
+                let (ops, pinned_height) = match vetkd_archive_ops(
+                    public_timelock_secs,
+                    archive,
+                    || st.chain.next_block_height(),
+                    st.chain.last_block_timestamp_ms,
+                ) {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        send_acme_problem(
+                            &mut stream,
+                            &mut st,
+                            500,
+                            "urn:ietf:params:acme:error:serverInternal",
+                            &error,
                         );
-                        if vreq.transport_public_key == pub_tpk {
-                            if let Ok(next_h) = st.chain.next_block_height() {
-                                if let Ok(sk_tl) =
-                                    crate::pq_vetkd::client_recover_and_verify_identity_key(
-                                        &master,
-                                        &pub_tsk,
-                                        &enforced_scope,
-                                        &enforced_identity,
-                                        &agg,
-                                    )
-                                {
-                                    if let Ok(packed_cbor) = sk_tl.to_compact_cbor_bytes() {
-                                        let bft_ts_ms = st.chain.last_block_timestamp_ms;
-                                        pinned_height = Some(next_h);
-                                        ops.push(SystemOp::ArchivePublicTimelockKey {
-                                            unlock_unix_secs: *unlock_unix_secs,
-                                            height: next_h,
-                                            timestamp_unix_ms: bft_ts_ms,
-                                            packed_sk_cbor: ByteBuf::from(packed_cbor),
-                                            master_key_id: None,
-                                        });
-                                    }
-                                }
-                            }
-                        }
+                        return;
                     }
-                }
+                };
                 let sponsor = st.resolve_sponsor(&acct);
                 if let Err(e) = st.chain.settle_gateway_operation(
                     GATEWAY_PROPOSER_ACCOUNT,

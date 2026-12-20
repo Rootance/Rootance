@@ -2222,7 +2222,25 @@ impl PendingSyscallEntry {
                     false,
                     witness_free,
                 )?;
+                let delivery_epoch = crate::chain_kernel::VetKdDeliveryEpoch {
+                    master_key_id: c.key_id,
+                    epoch: d.attempt.exec_epoch,
+                    roster_root: d.attempt.roster_root,
+                    threshold: r
+                        .state
+                        .threshold
+                        .try_into()
+                        .map_err(|_| "invalid threshold")?,
+                    members: r
+                        .state
+                        .members
+                        .len()
+                        .try_into()
+                        .map_err(|_| "invalid roster size")?,
+                };
+                delivery_epoch.validate()?;
                 return Ok(Some(Receipt::VetKdDerived {
+                    delivery_epoch: Some(delivery_epoch),
                     call_id: c.call_id,
                     completed_height: h,
                     enforced_scope: enforced_scope.clone(),

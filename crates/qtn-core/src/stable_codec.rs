@@ -914,6 +914,9 @@ pub struct ThresholdSyscallReceiptRepr {
     pub refunded_gas: u64,
     #[cbor(key = 13)]
     pub debited_account: Option<AccountId>,
+    #[cbor(key = 16)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_epoch: Option<crate::chain_kernel::VetKdDeliveryEpoch>,
 }
 
 impl StableCodec for ThresholdSyscallReceipt {
@@ -934,6 +937,7 @@ impl StableCodec for ThresholdSyscallReceipt {
                 enforced_scope: None,
                 identity: None,
                 aggregated_share: None,
+                delivery_epoch: None,
                 serial_bytes: None,
                 cert_der: None,
                 winning_slot: None,
@@ -954,6 +958,7 @@ impl StableCodec for ThresholdSyscallReceipt {
                 enforced_scope: None,
                 identity: None,
                 aggregated_share: None,
+                delivery_epoch: None,
                 serial_bytes: None,
                 winning_slot: None,
                 caller_account: None,
@@ -974,6 +979,7 @@ impl StableCodec for ThresholdSyscallReceipt {
                 enforced_scope: None,
                 identity: None,
                 aggregated_share: None,
+                delivery_epoch: None,
                 serial_bytes: None,
                 cert_der: Some(ByteBuf::from(
                     cbor2::to_canonical_vec(&(crl, signature)).map_err(|e| e.to_string())?,
@@ -989,7 +995,9 @@ impl StableCodec for ThresholdSyscallReceipt {
                 enforced_scope,
                 identity,
                 aggregated_share,
+                delivery_epoch,
             } => Ok(ThresholdSyscallReceiptRepr {
+                delivery_epoch: *delivery_epoch,
                 debited_account: None,
                 kind: 1,
                 call_id: *call_id,
@@ -1018,6 +1026,7 @@ impl StableCodec for ThresholdSyscallReceipt {
                 enforced_scope: None,
                 identity: None,
                 aggregated_share: None,
+                delivery_epoch: None,
                 serial_bytes: Some(decode_hex_buf(serial_hex, "receipt.serial_hex")?),
                 cert_der: Some(cert_der.clone()),
                 winning_slot: Some(*winning_slot as u64),
@@ -1040,6 +1049,7 @@ impl StableCodec for ThresholdSyscallReceipt {
                 enforced_scope: None,
                 identity: None,
                 aggregated_share: None,
+                delivery_epoch: None,
                 serial_bytes: None,
                 cert_der: None,
                 winning_slot: None,
@@ -1051,6 +1061,15 @@ impl StableCodec for ThresholdSyscallReceipt {
     }
 
     fn from_repr(repr: Self::Repr) -> Result<Self, String> {
+        if let Some(epoch) = repr.delivery_epoch {
+            epoch.validate()?;
+            if repr.kind != 1
+                || repr.aggregated_share.as_ref().map(|a| a.share_count)
+                    != Some(u32::from(epoch.threshold))
+            {
+                return Err("INVALID_VETKD_RECEIPT_CONTEXT".into());
+            }
+        }
         match repr.kind {
             6 => Ok(Self::CommitteeTestPassed {
                 call_id: repr.call_id,
@@ -1084,6 +1103,7 @@ impl StableCodec for ThresholdSyscallReceipt {
                 })
             }
             1 => Ok(Self::VetKdDerived {
+                delivery_epoch: repr.delivery_epoch,
                 call_id: repr.call_id,
                 completed_height: repr.completed_height,
                 enforced_scope: repr

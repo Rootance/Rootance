@@ -1,20 +1,28 @@
 """Recompute the paper's tables and conservative single-encryption bound."""
 import argparse
+import hashlib
 import csv
 import re
-import tempfile
+import json
+import statistics
 import math
 from collections import defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+DATA = ROOT
+RELEASE = ROOT / "runs" / "2026-12-20"
+HISTORICAL = {
+    "original": ("c78840a0292ac6c1d71428925ba4911655d1a623", "e776297f806f63905b123969513ce12501ec889b"),
+    "review-base": ("133642064b5f2eee2d3bc6d98615d30233892fd1", "d79d1a73f714291703bf7721414ac69c24138c06"),
+}
 Q = (1 << 30) - (1 << 18) + 1
 B2 = 268_335_000_000_000
 N = 256
 
 
 def records(name):
-    with (ROOT / (name + ".csv")).open(encoding="utf-8") as f:
+    with (DATA / (name + ".csv")).open(encoding="utf-8") as f:
         yield from csv.DictReader(f)
 
 
@@ -24,11 +32,14 @@ ID_PATHS = {"shared": 32, "equal_bytes": 32, "uncached": 32}
 
 def capture(log, label):
     source = log.read_text(encoding="utf-8")
-    assert re.search(r"test result: ok\. 3 passed; 0 failed", source)
+    n = 2 if label == "original" else 3
+    assert f"test result: ok. {n} passed; 0 failed" in source
     counts = re.findall(r"rounding,(\d+,\d+,\d+,\d+,\d+,\d+)", source)
     assert counts == (ROOT / "rounding.csv").read_text().splitlines()[1:]
     files = {}
     for tag, suffix, ops in [("timing", "", OPS), ("id_path", "-id", ID_PATHS)]:
+        if label == "original" and tag == "id_path":
+            continue
         rows = re.findall(rf"{tag},(\d+),(\w+),(\d+),(\d+)", source)
         assert len(rows) == 15 * len(ops)
         assert {(int(b), op) for b, op, _, _ in rows} == {
@@ -38,6 +49,12 @@ def capture(log, label):
         lines = ["batch,operation,repeats,elapsed_ns", *(",".join(r) for r in rows)]
         files[label + suffix + ".csv"] = "\n".join(lines) + "\n"
     return files
+
+
+def log_path(directory, name):
+    # Collection logs use .log; distributed raw transcripts use .txt.
+    path = directory / (name + ".log")
+    return path if path.is_file() else directory / (name + ".txt")
 
 
 def peak_rss(report):
@@ -53,8 +70,8 @@ def duration_ns(duration):
 
 
 def capture_storage(directory, label):
-    vault = (directory / "vault.log").read_text()
-    sweep = (directory / "sweep.log").read_text()
+    vault = log_path(directory, "vault").read_text()
+    sweep = log_path(directory, "sweep").read_text()
     for report in [vault, sweep]:
         assert "test result: ok. 1 passed; 0 failed" in report
     masters, slots, ns, chunk, total = re.search(r"vault_import,(\d+),(\d+),(\d+),(\d+),(\d+)", vault).groups()
@@ -70,10 +87,12 @@ def capture_storage(directory, label):
     sweep_csv = "batch,operation,repeats,elapsed_ns\n" + "\n".join(",".join(r) for r in rows) + "\n"
     files = {label + "-sweep.csv": sweep_csv, label + "-vault.csv": vault_csv}
     if label == "current":
-        order_rows = ["run,position,rtt_ms,rounds,preparation_ns,sample_g_ns,through_client_ns"]
-        for run, filename in enumerate(["order.log", "order-2.log", "order-3.log", "order-4.log"], 1):
-            order = (directory / filename).read_text()
+        order_rows = ["run,position,rtt_ms,rounds,preparation_ns,sample_g_ns,through_client_ns,contribute_ns,aggregate_ns,recover_ns"]
+        for run, name in enumerate(["order", "order-2", "order-3", "order-4"], 1):
+            order = log_path(directory, name).read_text()
             assert "test result: ok. 1 passed; 0 failed" in order
+            stages = re.findall(r"stages_ns,(\d+),(\d+),(\d+)", order)
+            assert len(stages) == 2
             prep = re.findall(r"offline preparation=(\S+)", order)
             totals = re.findall(r"9-of-13 RTT=(\d+)ms rounds=(\d+) SampleG=(\S+) through client=(\S+)", order)
             expected = [10, 2] if run in (2, 3) else [2, 10]
@@ -81,14 +100,35 @@ def capture_storage(directory, label):
             for pos, (preparation, (rtt, rounds, sample, client)) in enumerate(zip(prep, totals), 1):
                 durations = [duration_ns(v) for v in [preparation, sample, client]]
                 assert int(rounds) == 25 and 0 < durations[1] <= durations[2]
-                order_rows.append(",".join(map(str, [run, pos, rtt, rounds, *durations])))
+                parts = list(map(int, stages[pos - 1]))
+                assert sum(parts) == durations[2] - durations[1]
+                order_rows.append(",".join(map(str, [run, pos, rtt, rounds, *durations, *parts])))
         files["order.csv"] = "\n".join(order_rows) + "\n"
-        report = (directory / "handover.log").read_text()
+        report = log_path(directory, "handover").read_text()
         assert "test result: ok. 1 passed; 0 failed" in report
         data = re.search(r"vault_handover,(\d+),(\d+),(\d+),(\d+),(\d+)", report).groups()
         assert tuple(map(int, data[:3])) == (3, 4, 1) and int(data[4]) > 0
         files["handover.csv"] = ("masters,slots_per_master,pending_deliveries,handover_ns,proof_bytes,process_peak_rss_bytes\n"
                                  + ",".join([*data, str(peak_rss(report))]) + "\n")
+        extras = [
+            ("wal", r"wal_replay,(\d+),(\d+),(\d+)", "frames,reopen_ns,bitmap_words"),
+            ("page", r"page_expiry,(\d+),(\d+),(\d+),(\d+)", "slots,expired,expiry_ns,encoded_page_bytes"),
+            ("public", r"public_tpk,canonical=(\d+),signed=(\d+)", "canonical_bytes,signed_bytes"),
+        ]
+        for name, pattern, columns in extras:
+            report = log_path(directory, name).read_text()
+            assert "test result: ok. 1 passed; 0 failed" in report
+            data, = re.findall(pattern, report)
+            files[name+".csv"] = columns + ",process_peak_rss_bytes\n" + ",".join((*data, str(peak_rss(report)))) + "\n"
+        samples = re.findall(r"staged_expiry,(\d+),(\d+),(\d+)", log_path(directory, "page").read_text())
+        assert [int(s) for s, _, _ in samples] == list(range(1, 48))
+        assert all(int(ns) > 0 and int(size) == 8 + (63 - int(s)) * 20 for s, ns, size in samples)
+        files["staged-expiry.csv"] = "slot,expiry_ns,encoded_page_bytes\n" + "".join(",".join(row) + "\n" for row in samples)
+        report = log_path(directory, "small").read_text()
+        assert "test result: ok. 1 passed; 0 failed" in report
+        small = re.findall(r"(\d+)-of-(\d+) RTT=0ms rounds=(\d+)", report)
+        assert small == [("3", "5", "25"), ("4", "6", "25")]
+        files["small.csv"] = "threshold,members,rounds\n" + "".join(",".join(row)+"\n" for row in small)
     return files
 
 
@@ -97,6 +137,7 @@ def timing(name, ops=OPS):
     for row in records(name):
         op, i = row["operation"], int(row["batch"])
         assert i not in results[op] and int(row["repeats"]) == ops[op]
+        assert int(row["elapsed_ns"]) > 0
         results[op][i] = int(row["elapsed_ns"]) / int(row["repeats"]) / 1000
     assert set(results) == set(ops)
     for op, values in results.items():
@@ -148,35 +189,109 @@ def cache_storage():
     print(f"32 MPKs {32*current:,} bytes ({32*current/2**20:.2f} MiB), plus {a_transpose:,} bytes per shared seed")
 
 
+def summary():
+    rows = [{k:int(v) for k,v in row.items()} for row in records("order")]
+    assert len(rows) == 8
+    assert {(r["run"],r["position"],r["rtt_ms"]) for r in rows} == {
+        (i,j,delays[j-1]) for i,delays in enumerate([[2,10],[10,2],[10,2],[2,10]],1) for j in (1,2)
+    }
+    for row in rows:
+        assert row["rounds"] == 25 and all(v > 0 for v in row.values())
+        assert row["through_client_ns"] == sum(row[k+"_ns"] for k in ("sample_g","contribute","aggregate","recover"))
+        row["serial_ns"] = row["preparation_ns"] + row["through_client_ns"]
+    for rtt in (2,10):
+        obs = [r for r in rows if r["rtt_ms"] == rtt]
+        for k in ("preparation","sample_g","contribute","aggregate","recover","through_client","serial"):
+            xs = [r[k+"_ns"]/1e6 for r in obs]
+            print(f"RTT={rtt} {k:16} median ms {statistics.median(xs):.5f} [{min(xs):.4f}, {max(xs):.4f}]")
+    for name, expected in [
+        ("handover",(3,4,1)),("page",(65,1)),("wal",(4096,)),("public",(165,3514)),
+    ]:
+        row, = records(name)
+        nums = tuple(map(int, row.values()))
+        assert nums[:len(expected)] == expected and min(nums) > 0
+        if name == "page":
+            assert int(row["encoded_page_bytes"]) == 8 + 63*20
+        if name == "wal":
+            assert int(row["bitmap_words"]) == 194
+        print(name, row, "peak MiB", round(int(row["process_peak_rss_bytes"])/2**20,2))
+    samples = sorted(int(row["expiry_ns"]) for row in records("staged-expiry"))
+    assert len(samples) == 47
+    print("Single expiry during staged refill, us: median %.3f, nearest-rank p95 %.3f, max %.3f"
+          % (samples[23] / 1000, samples[44] / 1000, samples[-1] / 1000))
+    assert [tuple(map(int,r.values())) for r in records("small")] == [(3,5,25),(4,6,25)]
+
+
+def report(label):
+    timing(label)
+    if label == "original":
+        return
+    timing(label + "-id", ID_PATHS)
+    timing(label + "-sweep", {"0": 32, "1000": 32, "20000": 32})
+    row, = records(label + "-vault")
+    assert (int(row["masters"]),int(row["slots_per_master"])) == (5,65)
+    assert int(row["all_chunk_bytes"]) > int(row["max_chunk_bytes"])*5 > 0
+    print(label, row, "peak MiB", round(int(row["process_peak_rss_bytes"])/2**20,2))
+    if label == "current":
+        summary()
+
+
+def dataset_files(directory, label, manifest):
+    assert manifest["dirty"] is False
+    assert re.fullmatch("[0-9a-f]{40}", manifest["source"])
+    expected = HISTORICAL.get(label, (manifest["source"], manifest["source"]))
+    assert (manifest["source"], manifest["fixture"]) == expected
+    assert manifest["profile"] == "test"
+    assert [manifest[k] for k in ("build_jobs", "rayon_threads", "test_threads")] == [2, 2, 1]
+    files = capture(log_path(directory, "crypto"), label)
+    if label != "original":
+        files.update(capture_storage(directory, label))
+    return files
+
+
+def checksums(directory):
+    entries = []
+    for path in sorted(directory.rglob("*")):
+        if path.is_file() and path.name != "SHA256SUMS":
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            entries.append(f"{digest}  {path.relative_to(directory)}\n")
+    return "".join(entries)
+
+
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--capture", type=Path, help="Import the directory produced by benchmark.py")
-    parser.add_argument("--label", choices=["current", "review-base"], default="current")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--capture", type=Path, help="Read benchmark.py raw logs")
+    parser.add_argument("--output", type=Path, help="New directory for the dataset")
+    parser.add_argument("--label", choices=["original", "review-base", "current"], default="current")
+    parser.add_argument("--datasets", type=Path, default=RELEASE, help="Parent of the three published datasets")
     args = parser.parse_args()
+    if not __debug__:
+        parser.error("validation requires Python assertions")
+    if bool(args.capture) != bool(args.output):
+        parser.error("--capture and --output must be supplied together")
     if args.capture:
-        files = capture(args.capture / "crypto.log", args.label)
-        files.update(capture_storage(args.capture, args.label))
-        with tempfile.TemporaryDirectory(dir=ROOT) as scratch:
-            for name, content in files.items():
-                (Path(scratch) / name).write_text(content, encoding="utf-8")
-            for name in files:
-                (Path(scratch) / name).replace(ROOT / name)
-    rounding()
-    cache_storage()
-    before, after, current = timing("before"), timing("after"), timing("current")
-    for op in before:
-        print(f"{op:8} median before/after = {before[op] / after[op]:.3f}, historical after/current = {after[op] / current[op]:.3f}")
-    if (ROOT / "review-base.csv").exists():
-        review = timing("review-base")
-        for op in OPS:
-            print(f"{op:8} median current/review-base = {current[op] / review[op]:.3f}")
-    for label in ["review-base-id", "current-id"]:
-        if (ROOT / (label + ".csv")).exists():
-            timing(label, ID_PATHS)
-    for label in ["review-base", "current"]:
-        if (ROOT / (label + "-sweep.csv")).exists():
-            timing(label + "-sweep", {"0": 32, "1000": 32, "20000": 32})
-            row, = records(label + "-vault")
-            print(f"{label} vault import {int(row['import_ns']) / 1e9:.3f} s, "
-                  f"largest chunk {int(row['max_chunk_bytes']):,} B, "
-                  f"whole process peak RSS {int(row['process_peak_rss_bytes']) / (1 << 20):.2f} MiB")
+        manifest_path = args.capture / "manifest.json"
+        files = dataset_files(args.capture, args.label, json.loads(manifest_path.read_text()))
+        DATA = args.output
+        DATA.mkdir(parents=True, exist_ok=False)
+        for name, content in files.items():
+            (DATA / name).write_text(content, encoding="utf-8")
+        (DATA / "manifest.json").write_bytes(manifest_path.read_bytes())
+        raw_dir = DATA / "raw"
+        raw_dir.mkdir()
+        for path in sorted(args.capture.glob("*.log")):
+            if path.name != "build.log":
+                (raw_dir / (path.stem + ".txt")).write_bytes(path.read_bytes())
+        (DATA / "SHA256SUMS").write_text(checksums(DATA))
+        report(args.label)
+    else:
+        rounding()
+        cache_storage()
+        for label in ["original", "review-base", "current"]:
+            DATA = args.datasets / label
+            assert (DATA / "SHA256SUMS").read_text() == checksums(DATA)
+            manifest = json.loads((DATA / "manifest.json").read_text())
+            for name, content in dataset_files(DATA / "raw", label, manifest).items():
+                assert (DATA / name).read_text() == content, (label, name)
+            print(label, manifest["source"])
+            report(label)

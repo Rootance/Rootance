@@ -70,6 +70,9 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+mod vetkd_delivery;
+mod vetkd_inputs;
+
 const DEFAULT_URL: &str = "http://127.0.0.1:18880";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -468,13 +471,7 @@ fn verify_threshold_status(
     dev: bool,
     status: &Value,
     deadline: Instant,
-) -> Result<(), String> {
-    use std::process::{Command, Stdio};
-    if fs::metadata(file).map_err(|e| e.to_string())?.len() > 512 * 1024 {
-        return Err("oversized key list".into());
-    }
-    let keys: Vec<String> = serde_json::from_slice(&fs::read(file).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+) -> Result<Value, String> {
     let get = |path: &str| -> Result<Vec<u8>, String> {
         let r = http_until(
             "GET",
@@ -524,28 +521,11 @@ fn verify_threshold_status(
         }
         suffix.push(encoded.to_owned());
     }
-    let input = json!({"id":id,"chain":chain,"keys":keys,"dev":dev,"height":height,
+    let bundle = json!({"id":id, "chain":chain, "height":height,
         "packet":hex::encode(packet),"suffix":suffix,"kind":status["type"],
         "proof":status["verifiable_proof_cbor_hex"],"value":status["encoded_value_hex"]});
-    let executable = env::current_exe()
-        .map_err(|e| e.to_string())?
-        .with_file_name("qtn-validator");
-    let mut verifier = Command::new(executable)
-        .arg("--verify-threshold-status")
-        .env_clear()
-        .stdin(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("local qtn-validator verifier unavailable: {e}"))?;
-    let write = serde_json::to_writer(
-        verifier.stdin.take().ok_or("missing verifier pipe")?,
-        &input,
-    );
-    let result = verifier.wait().map_err(|e| e.to_string())?;
-    write.map_err(|e| e.to_string())?;
-    if !result.success() {
-        return Err("unverified threshold status".into());
-    }
-    Ok(())
+    vetkd_delivery::verify(&bundle, file, dev, false)?;
+    Ok(bundle)
 }
 
 fn fetch_acme_nonce(base_url: &str) -> Result<String, String> {
@@ -777,7 +757,7 @@ NOTE ON ACCOUNT IDS:
   --id=-xxx or --to=-xxx.
 
 COMMANDS:
-  threshold status --call-id <id> --url <gateway> [--aggregate-out <agg.cbor>] [--validator-keys <keys.json> --chain-id <chain> [--dev]]
+  threshold status --call-id <id> --url <gateway> [--aggregate-out <agg.cbor>] [--delivery-out <proof.json>] [--validator-keys <keys.json> --chain-id <chain> [--dev]]
       Fetch the pending order or receipt and its unverified QMDB proof.
   threshold order --cbor-file <order.cbor> --url <gateway>
       Submit a signed protocol 21 GatewayOrder. HTTP 202 only confirms queue admission.
@@ -856,12 +836,12 @@ COMMANDS:
                        [--envelope --chain-id <id>] (explicit typed scope, canonical CBOR)
       extract-key      --key <key.json> [--suffix <id>] [--scope-account <id> | --scope-domain <uri> | --scope-timelock <h> | --scope-timelock-utc <secs>] [--public-tpk] --out <sk_id.cbor>
                        (1-round RLWE-blinded extraction with zero ciphertext uploaded + 0-STARK algebraic check)
-      recover-key      --mpk <mpk.cbor|json> --tsk <tsk.cbor> --agg-share <agg.cbor|json> --scope <str> --identity <str> --out <sk_id.cbor>
+      recover-key      --mpk <mpk.cbor|json> --tsk <tsk.cbor> (--agg-share <agg.cbor|json> | --delivery <proof.json> --validator-keys <keys.json> --chain-id <chain> --call-id <id> [--dev]) --scope <str> --identity <str> --out <sk_id.cbor>
       decrypt          --mpk <mpk.cbor|json> --sk-id <sk_id.cbor> --ct <ct.json|cbor>
                        [--envelope --chain-id <id>] (requires a matching MPK and identity key)
       derive           --key <key.json> --ct <ct.json>
       request-key --key <passkey.json> --mpk <pinned.cbor> [--master-key-id <hex>] [--scope-account <id> | --scope-timelock-utc <secs>] [--suffix <id>] (--tpk <public.cbor> | --public-tpk)
-      timelock-encrypt --mpk <mpk.cbor|json> --unlock-utc <unix_secs> [--public-pulse --master-record <record.cbor> | --public-pulse --legacy-k0] [--chain-id <id>] [--identity <id>] (--in <plain> | --message <text>) --out <ct.cbor|json>
+      timelock-encrypt --mpk <mpk.cbor|json> --unlock-utc <unix_secs> [--public-pulse] [--master-record <record.cbor> | --legacy-k0] [--envelope | --master-key-id <hex>] [--chain-id <id>] [--identity <id>] (--in <plain> | --message <text>) --out <ct.cbor|json>
                        [--envelope] [--master-key-id <64hex>] (either selects canonical CBOR)
       timelock-decrypt --mpk <mpk.cbor|json> [--key <tl_key.cbor|json>] --in <ct.cbor|json> [--out <plain>]
                        [--chain-id <id>] [--envelope] [--master-key-id <64hex>] (auto-detects envelopes, fetches public key material if --key is omitted)
@@ -993,7 +973,10 @@ fn timelock_mpk(
     detected_envelope: bool,
 ) -> Result<(PqVetKdMasterPublicKey, Option<[u8; 32]>), String> {
     let pin = get_opt_checked(args, "--master-key-id")?;
-    let typed = detected_envelope || has_flag(args, "--envelope") || pin.is_some();
+    let typed = detected_envelope
+        || has_flag(args, "--envelope")
+        || pin.is_some()
+        || get_opt_checked(args, "--master-record")?.is_some();
     if typed && get_opt_checked(args, "--mpk")?.is_none() {
         return Err("timelock envelope requires an authenticated local --mpk file".into());
     }
@@ -2098,10 +2081,14 @@ fn run() -> Result<(), String> {
             }
             let data: serde_json::Value =
                 serde_json::from_slice(&response.body).map_err(|e| e.to_string())?;
+            let delivery = get_opt_checked(&args, "--delivery-out")?;
+            if delivery.is_some() && delivery == get_opt_checked(&args, "--aggregate-out")? {
+                return Err("--delivery-out and --aggregate-out must be distinct".into());
+            }
             if let Some(file) = get_opt_checked(&args, "--validator-keys")? {
                 let id = status_id.ok_or("verification requires threshold status")?;
                 let chain = get_opt_checked(&args, "--chain-id")?.ok_or("expected --chain-id")?;
-                verify_threshold_status(
+                let proof = verify_threshold_status(
                     &base_url,
                     id,
                     &chain,
@@ -2110,6 +2097,13 @@ fn run() -> Result<(), String> {
                     &data,
                     deadline,
                 )?;
+                if let Some(path) = delivery {
+                    vetkd_delivery::receipt(&proof, id, &chain)?;
+                    fs::write(path, serde_json::to_vec(&proof).map_err(|e| e.to_string())?)
+                        .map_err(|e| e.to_string())?;
+                }
+            } else if delivery.is_some() {
+                return Err("--delivery-out requires --validator-keys".into());
             } else {
                 println!("{}", serde_json::json!({"verified":false,"response":&data}));
             }
@@ -2743,6 +2737,16 @@ fn run() -> Result<(), String> {
                             None,
                         )
                     };
+                    if let Some(record) = vetkd_inputs::load_record(&args, &mpk)? {
+                        if !has_flag(&args, "--envelope") {
+                            return Err(
+                                "--master-record requires --envelope for vetkd encrypt".into()
+                            );
+                        }
+                        record
+                            .purpose
+                            .check_scope(scope_opt.as_ref().ok_or("missing typed scope")?)?;
+                    }
                     let mut rng = os_seeded_rng();
                     if has_flag(&args, "--envelope") {
                         let scope = scope_opt.ok_or("--envelope requires a typed --scope-*")?;
@@ -2835,7 +2839,6 @@ fn run() -> Result<(), String> {
                     let kp = get_opt(&args, "--key")
                         .ok_or("extract-key requires --key <key.json>")?;
                     let kf = KeyFile::load(&kp)?;
-                    ensure_acme_account(&kf, &base_url)?;
                     let mpk = load_vetkd_mpk(&args, &base_url)?;
                     let explicit_scope = resolve_cli_vetkd_scope(&args)?;
                     let is_utc_timelock = matches!(
@@ -2895,6 +2898,7 @@ fn run() -> Result<(), String> {
                                 let tsk_raw =
                                     Zeroizing::new(fs::read(&tsk_p).map_err(|e| e.to_string())?);
                                 let tsk = PqTransportSecretKey::from_cbor_bytes(&tsk_raw)?;
+                                qtn_core::pq_vetkd::verify_transport_keypair(&tpk, &tsk)?;
                                 (tpk, tsk)
                             }
                             (None, None) => {
@@ -2904,24 +2908,18 @@ fn run() -> Result<(), String> {
                             _ => return Err("pass both --tpk and --tsk, or omit both".into()),
                         }
                     };
+                    let pay = vetkd_inputs::request(
+                        &args,
+                        &base_url,
+                        &mpk,
+                        explicit_scope,
+                        suffix.clone(),
+                        tpk,
+                        use_public_tpk,
+                    )?;
+                    ensure_acme_account(&kf, &base_url)?;
                     let url = format!("{}/pki/vetkd/derive", base_url);
                     let nonce = fetch_acme_nonce(&base_url)?;
-                    let pay = if use_public_tpk {
-                        serde_json::to_vec(&KeyedVetKdDeriveHttpRequest {
-                            master_key_id: hex::encode(mpk.master_key_id()?),
-                            identity_suffix: suffix.clone(),
-                            scope: explicit_scope.clone().ok_or("missing public scope")?,
-                            transport: TransportKeyRef::PublicDeterministic,
-                        })
-                    } else {
-                        serde_json::to_vec(&VetKdDeriveHttpRequest {
-                            identity_suffix: suffix.clone(),
-                            scope: explicit_scope.clone(),
-                            ciphertext: None,
-                            transport_public_key: tpk,
-                        })
-                    }
-                    .map_err(|e| e.to_string())?;
                     let jws = make_jws_with_base(&kf, &base_url, &url, &nonce, false, &pay)?;
                     let r = http_request("POST", &url, Some("application/jose+json"), None, &jws)?;
                     if r.status != 200 {
@@ -2956,11 +2954,15 @@ fn run() -> Result<(), String> {
                     );
                 }
                 "recover-key" => {
+                    if get_opt_checked(&args, "--delivery")?.is_some()
+                        && get_opt_checked(&args, "--mpk")?.is_none()
+                    {
+                        return Err("offline --delivery requires a pinned --mpk".into());
+                    }
                     let mpk = load_vetkd_mpk(&args, &base_url)?;
                     let tsk_p = get_opt(&args, "--tsk")
                         .ok_or("recover-key requires --tsk <tsk.cbor>")?;
-                    let agg_p = get_opt(&args, "--agg-share")
-                        .ok_or("recover-key requires --agg-share <agg.cbor|json>")?;
+
                     let scope_str = get_opt(&args, "--scope")
                         .ok_or("recover-key requires --scope <canonical_scope>")?;
                     let id_str = get_opt(&args, "--identity")
@@ -2969,12 +2971,7 @@ fn run() -> Result<(), String> {
                         .ok_or("recover-key requires --out <sk_id.cbor>")?;
                     let tsk_raw = Zeroizing::new(fs::read(&tsk_p).map_err(|e| e.to_string())?);
                     let tsk = PqTransportSecretKey::from_cbor_bytes(&tsk_raw)?;
-                    let agg_raw = fs::read(&agg_p).map_err(|e| e.to_string())?;
-                    let agg: AggregatedEncryptedVetKdShare = if agg_p.ends_with(".cbor") {
-                        cbor2::from_slice(&agg_raw).map_err(|e| e.to_string())?
-                    } else {
-                        serde_json::from_slice(&agg_raw).map_err(|e| e.to_string())?
-                    };
+                    let (mpk, agg) = vetkd_delivery::load(&args, mpk, &scope_str, &id_str)?;
                     let sk_id = client_recover_and_verify_identity_key(
                         &mpk, &tsk, &scope_str, &id_str, &agg,
                     )?;
@@ -3034,7 +3031,6 @@ fn run() -> Result<(), String> {
                     let kp = get_opt(&args, "--key")
                         .ok_or("vetkd derive requires --key <key.json>")?;
                     let kf = KeyFile::load(&kp)?;
-                    ensure_acme_account(&kf, &base_url)?;
                     let mpk = load_vetkd_mpk(&args, &base_url)?;
                     let ct_path = get_opt(&args, "--ct")
                         .ok_or("derive requires --ct <ct.json>")?;
@@ -3058,15 +3054,12 @@ fn run() -> Result<(), String> {
                             .map_err(|e| e.to_string())?;
                     let mut rng = os_seeded_rng();
                     let (tpk, tsk) = generate_transport_keypair(&mut rng);
+                    let pay = vetkd_inputs::request(
+                        &args, &base_url, &mpk, scope_opt, suffix, tpk, false,
+                    )?;
+                    ensure_acme_account(&kf, &base_url)?;
                     let url = format!("{}/pki/vetkd/derive", base_url);
                     let nonce = fetch_acme_nonce(&base_url)?;
-                    let pay = serde_json::to_vec(&VetKdDeriveHttpRequest {
-                        identity_suffix: suffix,
-                        scope: scope_opt,
-                        ciphertext: None,
-                        transport_public_key: tpk,
-                    })
-                    .unwrap();
                     let jws = make_jws_with_base(&kf, &base_url, &url, &nonce, false, &pay)?;
                     let r = http_request("POST", &url, Some("application/jose+json"), None, &jws)?;
                     if r.status != 200 {
@@ -3100,48 +3093,21 @@ fn run() -> Result<(), String> {
                     let identity_str = get_opt(&args, "--identity")
                         .unwrap_or_else(|| DEFAULT_PUBLIC_TIMELOCK_IDENTITY.to_string());
                     let requested = unlock_unix_secs;
-                    let unlock_unix_secs = if has_flag(&args, "--public-pulse") {
-                        if !identity_str.is_empty()
-                            && identity_str != DEFAULT_PUBLIC_TIMELOCK_IDENTITY
-                        {
-                            return Err("--public-pulse requires the public identity".into());
-                        }
-                        let aligned = if let Some(file) = get_opt_checked(&args, "--master-record")?
-                        {
-                            let record: qtn_core::state_delta::VetKdMasterRecord =
-                                cbor2::from_slice(&fs::read(file).map_err(|e| e.to_string())?)
-                                    .map_err(|e| e.to_string())?;
-                            if record.status
-                                != qtn_core::pq_vetkd::lifecycle::MasterLifecycleStatus::Active
-                                || Some(*record.master_key_id) != master
-                                || record.mpk.master_key_id()? != *record.master_key_id
-                            {
-                                return Err(
-                                    "master record does not match active pinned encryption key"
-                                        .into(),
-                                );
-                            }
-                            let t = record.purpose.align_public_pulse(requested)?;
-                            record
-                                .purpose
-                                .check_scope(&VetKdIdentityScope::TimeLockUnixSec {
-                                    unlock_unix_secs: t,
-                                })?;
-                            t
-                        } else {
-                            if master.is_some() && !has_flag(&args, "--legacy-k0") {
-                                return Err("keyed --public-pulse requires the pinned --master-record or --legacy-k0".into());
-                            }
-                            qtn_core::pq_vetkd::lifecycle::public_pulse(requested)?
-                        };
+                    let record = vetkd_inputs::load_record(&args, &mpk)?;
+                    let pulse = has_flag(&args, "--public-pulse");
+                    let unlock_unix_secs = vetkd_inputs::utc_second(
+                        requested,
+                        &identity_str,
+                        record.as_ref(),
+                        pulse,
+                        master.is_some() && !has_flag(&args, "--legacy-k0"),
+                    )?;
+                    if pulse {
                         eprintln!(
-                            "Requested UTC {requested}, effective UTC {aligned}, delay {} s",
-                            aligned - requested
+                            "Requested UTC {requested}, effective UTC {unlock_unix_secs}, delay {} s",
+                            unlock_unix_secs - requested
                         );
-                        aligned
-                    } else {
-                        requested
-                    };
+                    }
                     let plain = Zeroizing::new(if let Some(in_p) = get_opt(&args, "--in") {
                         fs::read(&in_p).map_err(|e| format!("read {}: {}", in_p, e))?
                     } else if let Some(m) =
@@ -3776,6 +3742,7 @@ mod tests {
             enforced_scope: "x".into(),
             identity: "public".into(),
             aggregated_share: aggregate.clone(),
+            delivery_epoch: None,
         };
         let raw = qtn_core::state_delta::encode_receipt_value(&receipt).unwrap();
         let status = |bytes: &[u8]| json!({"encoded_value_hex": hex::encode(bytes)});

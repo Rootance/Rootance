@@ -365,6 +365,19 @@ mod tests {
             .unwrap();
             let handle = ValidatedVetKdMpk::try_new(mpk.clone()).unwrap();
             assert!(ids.insert(handle.master_key_id()));
+            let mut decoded: PqVetKdMasterPublicKey =
+                cbor2::from_slice(&cbor2::to_canonical_vec(&mpk).unwrap()).unwrap();
+            assert!(!Arc::ptr_eq(&decoded.b_packed, &handle.raw_mpk().b_packed));
+            decoded.threshold = 4;
+            let another = ValidatedVetKdMpk::try_new(decoded).unwrap();
+            assert!(Arc::ptr_eq(
+                &another.raw_mpk().b_packed,
+                &handle.raw_mpk().b_packed
+            ));
+            assert_eq!(
+                (handle.raw_mpk().threshold, another.raw_mpk().threshold),
+                (3, 4)
+            );
             assert_eq!(
                 handle.master_key_id(),
                 qtn_zk::threshold::hash(
@@ -417,6 +430,7 @@ mod tests {
                 kem_packed: ct.kem_packed.clone(),
                 encrypted_payload: ct.encrypted_payload.clone(),
                 aead_tag: ct.aead_tag,
+                beacon_master_key_id: None,
             };
             assert!(handle.decrypt(&sk, &stripped).is_err());
             let mut bad = mpk;
@@ -448,6 +462,12 @@ mod tests {
             .unwrap();
         }
         dir.verify_contiguous().unwrap();
+        assert_eq!(
+            dir.select(&VetKdIdentityScope::BeaconRound { round: 1 })
+                .unwrap()
+                .master_key_id(),
+            id(2)
+        );
         let mut sparse = PinnedDirectory::new(chain, &handles[0].0).unwrap();
         for (i, year) in [2027, 2033].into_iter().enumerate() {
             sparse

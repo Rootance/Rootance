@@ -3,12 +3,12 @@
 //!
 //! ## Cryptographic Architecture
 //! 1. **True Offline Identity-Based Encryption (`vetkd_ibe_encrypt` / `vetkd_ibe_decrypt`)**:
-//!    - **Sender (`<= 60 µs`, 0 STARK, 0 Gas, 0 RPC)**: Encrypts arbitrary payloads offline under
+//!    - **Sender (0 STARK, 0 Gas, 0 RPC)**: Encrypts arbitrary payloads offline under
 //!      `MPK = (rho_A, B = G - A_0 R mod Q)` and target `(scope, identity)` using Fujisaki-Okamoto
-//!      (IND-CCA2) Module-LWE (`k = 6, m_0 = 12, b = 64, ell = 5`, `m_1 = 30, sk = 42` polynomials
+//!      re-encryption with Module-LWE (`k = 6, m_0 = 12, b = 64, ell = 5`, `m_1 = 30, sk = 42` polynomials
 //!      over `R_Q = Z_Q[X]/(X^256 + 1)`, `Q = 2^30 - 2^18 + 1 = 1,073,479,681`, `134.4`-bit quantum /
 //!      `148.0`-bit classical Core-SVP) + exact 30-bit NTT `c` / 8-bit `c_v` + `ChaCha20-Poly1305`.
-//!    - **Receiver (`<= 35 µs`, infinite offline reuse, 0 Gas, 0 RPC, 0 STARK)**: Extracts
+//!    - **Receiver (offline reuse, 0 Gas, 0 RPC, 0 STARK)**: Extracts
 //!      `sk_id ∈ R^{42}` **once** per identity lifetime, verifies `[A_0 | B] sk_id ≡ u_id (mod Q)`
 //!      and `||sk_id||_∞ <= beta_sk` algebraically (`0` client STARK verification on happy path),
 //!      caches `NTT(sk_id)`, and decrypts unlimited past/future ciphertexts locally offline.
@@ -22,7 +22,7 @@
 //!      `MPK = (rho_A, B)` bit-for-bit with zero norm growth.
 //! 4. **Compact `960 B` 30-Bit Polynomial Wire Format & `112 x 4,096` `VetKdExtractShareAir`**:
 //!    - Eliminates `WirePoly64` and `VetKdCiphertextAir`; transport public keys use compact
-//!      `Z_Q[Y]/(Y^2048 + 1) ≅ R_Q^8` Ring-LWE (`k_tpk = 8`, `179.1`-bit quantum Core-SVP, `82.5 KiB`).
+//!      `Z_Q[Y]/(Y^2048 + 1) ≅ R_Q^8` Ring-LWE (`k_tpk = 8`, `82.5 KiB`).
 
 use crate::account_id::AccountId;
 use crate::ring::{ct_eq_bytes, PK_BYTES, SIG_BYTES};
@@ -153,7 +153,7 @@ pub const VETKD_CT_CV_POLY_BYTES: usize = MP12_N;
 pub const VETKD_CT_KEM_PACKED_BYTES: usize =
     VETKD_SK_POLYS_MP12 * VETKD_CT_C_POLY_BYTES + VETKD_CT_CV_POLY_BYTES;
 /// Numerator of i.i.d. dense ternary variance `Var(trit) = 7 / 32 = 0.21875` (`P(±1) = 7/64, P(0) = 50/64`,
-/// expected Hamming weight `448 / 2,048` per polynomial = `896` nonzeros in `(s; e)`, `169.7`-bit quantum Core-SVP,
+/// expected Hamming weight `448 / 2,048` per polynomial = `896` nonzeros in `(s; e)`,
 /// `> 2^{480}` quantum ISD, `18.28 sigma` margin at `t = 9` and `11.96 sigma` at `t = 21`; `VK-02`).
 pub const VETKD_TPK_DENSE_TRIT_VAR_NUM: u32 = 7;
 pub const VETKD_TPK_DENSE_TRIT_VAR_DEN: u32 = 32;
@@ -1388,8 +1388,10 @@ impl fmt::Debug for ValidatedVetKdMpk {
 }
 
 impl ValidatedVetKdMpk {
-    pub fn try_new(mpk: VetKdIbeMasterPublicKeyV3) -> Result<Self, String> {
+    pub fn try_new(mut mpk: VetKdIbeMasterPublicKeyV3) -> Result<Self, String> {
         let cached = build_or_lookup_verified_mpk_ntt(&mpk)?;
+        // Intern only the verified bytes. Independent decodes may describe different epochs.
+        mpk.b_packed = Arc::clone(&cached.b_packed);
         Ok(Self {
             mpk: Arc::new(mpk),
             cached,
@@ -2226,6 +2228,38 @@ impl VetKdIbeMasterPublicKeyV3 {
         Ok(std::borrow::Cow::Owned(current))
     }
 
+    /// Rebind committee metadata from an independently authenticated execution context.
+    /// A share count supplied by an aggregator cannot establish this context.
+    pub fn for_delivery(
+        &self,
+        context: &crate::chain_kernel::VetKdDeliveryEpoch,
+    ) -> Result<Self, String> {
+        context.validate()?;
+        self.with_authenticated_roster(
+            *context.master_key_id,
+            context.threshold.into(),
+            context.members.into(),
+        )
+    }
+
+    pub(crate) fn with_authenticated_roster(
+        &self,
+        key_id: [u8; 32],
+        threshold: usize,
+        n: usize,
+    ) -> Result<Self, String> {
+        if self.master_key_id()? != key_id {
+            return Err("VETKD_DELIVERY_MASTER_MISMATCH".into());
+        }
+        if !(2..=n.min(MAX_VETKD_THRESHOLD)).contains(&threshold) || n > 31 {
+            return Err("INVALID_VETKD_DELIVERY_EPOCH".into());
+        }
+        let mut current = self.clone();
+        current.threshold = threshold;
+        current.num_parties = n;
+        Ok(current)
+    }
+
     /// Validates `version == 3`, `b_packed` length & canonical `Q_MP12` limbs, and `mpk_digest`
     /// identically on both cold and warm cache paths (`V11`).
     pub fn validate(&self) -> Result<(), String> {
@@ -2389,7 +2423,7 @@ pub fn vetkd_verify_scope_chain(expected_chain_id: &str, scope: &str) -> Result<
 }
 
 /// Client-side cached offline identity private key `sk_id ∈ R^{42}` (`ZeroizeOnDrop`),
-/// pre-transformed into centered Montgomery 256-point NTT form (`~48 KiB`, `<= 35 µs` decrypt).
+/// pre-transformed into centered Montgomery 256-point NTT form (`~48 KiB`).
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct VetKdDerivedIdentityKeyV3 {
     pub mpk_digest: [u8; 32],
@@ -2404,7 +2438,7 @@ pub struct VetKdDerivedIdentityKeyV3 {
     pub(crate) cached_mpk: Arc<CachedMpkNtt>,
 }
 
-/// Compact offline Fujisaki-Okamoto IND-CCA2 Module-LWE ciphertext (`0` STARK, `~37.9 KB`).
+/// Compact offline Fujisaki-Okamoto Module-LWE ciphertext (`0` STARK, `40,576 B` KEM).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct VetKdIbeCiphertextV3 {
     #[cbor(key = 1)]
@@ -2419,6 +2453,10 @@ pub struct VetKdIbeCiphertextV3 {
     pub encrypted_payload: ByteBuf,
     #[cbor(key = 6)]
     pub aead_tag: ByteArray<16>,
+    /// Signed routing metadata only for a seed published for a registered Beacon master.
+    #[cbor(key = 7)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beacon_master_key_id: Option<ByteArray<32>>,
 }
 
 pub type PqVetKdCiphertext = VetKdIbeCiphertextV3;
@@ -2434,6 +2472,7 @@ impl VetKdIbeCiphertextV3 {
             kem_packed: ByteBuf::from(digest.to_vec()),
             encrypted_payload: ByteBuf::new(),
             aead_tag: ByteArray::new([0; 16]),
+            beacon_master_key_id: None,
         }
     }
 
@@ -2444,6 +2483,7 @@ impl VetKdIbeCiphertextV3 {
             && self.identity.is_empty()
             && self.encrypted_payload.is_empty()
             && *self.aead_tag == [0; 16]
+            && self.beacon_master_key_id.is_none()
     }
 
     pub(crate) fn beacon_digest(&self) -> ByteArray<32> {
@@ -2467,6 +2507,14 @@ impl VetKdIbeCiphertextV3 {
         if self.version != VETKD_IBE_CT_VERSION {
             return Err(format!("INVALID_VETKD_CT_VERSION: {}", self.version));
         }
+        if self.beacon_master_key_id.is_some()
+            && !(enforced_identity == DEFAULT_STRONG_BEACON_IDENTITY
+                && enforced_scope
+                    .split_once('|')
+                    .is_some_and(|(_, tag)| tag.starts_with("beacon-round:")))
+        {
+            return Err("UNEXPECTED_BEACON_MASTER".into());
+        }
         if self.canister_scope != enforced_scope || self.identity != enforced_identity {
             return Err(
                 "VETKD_SCOPE_MISMATCH: ciphertext scope/identity does not match kernel mandate"
@@ -2483,7 +2531,7 @@ impl VetKdIbeCiphertextV3 {
     }
 }
 
-/// Ephemeral Ring-LWE (`Z_Q[Y]/(Y^2048 + 1) ≅ R_Q^8`, `179.1`-bit quantum Core-SVP) transport public key.
+/// Ephemeral Ring-LWE (`Z_Q[Y]/(Y^2048 + 1) ≅ R_Q^8`) transport public key.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct PqTransportPublicKey {
     #[cbor(key = 1)]
@@ -3413,7 +3461,7 @@ pub fn derive_public_transport_keypair(
 }
 
 // ============================================================================
-// Fast Offline Fujisaki-Okamoto IND-CCA2 IBE (`vetkd_ibe_encrypt` / `decrypt`)
+// Fast Offline Fujisaki-Okamoto IBE (`vetkd_ibe_encrypt` / `decrypt`)
 // ============================================================================
 
 /// Constant-time SIMD `CBD_4` (`[-4, 4]`, `\sigma = \sqrt{2}`) converter from 256 random bytes.
@@ -3969,7 +4017,7 @@ fn verify_deterministic_kem_streaming(
     diff_acc
 }
 
-/// Fallible pure offline Fujisaki-Okamoto IND-CCA2 identity-based encryption (`<= 60 µs`, 0 STARK, 0 Gas, 0 RPC).
+/// Fallible pure offline Fujisaki-Okamoto identity-based encryption (0 STARK, 0 Gas, 0 RPC).
 ///
 /// Validates `mpk` integrity (both on cold and warm cache hits) and returns `Err` instead of
 /// panicking on untrusted file/HTTP MPK inputs (`V11`).
@@ -4029,10 +4077,11 @@ fn encrypt_cached<R: Rng>(
         kem_packed: ByteBuf::from(kem_packed),
         encrypted_payload: ByteBuf::from(buf),
         aead_tag: ByteArray::new(tag.into()),
+        beacon_master_key_id: None,
     })
 }
 
-/// Pure offline Fujisaki-Okamoto IND-CCA2 identity-based encryption for pre-validated MPKs.
+/// Pure offline Fujisaki-Okamoto identity-based encryption for pre-validated MPKs.
 /// Prefer [`try_vetkd_ibe_encrypt`] whenever `mpk` originates from external files or network I/O.
 pub fn vetkd_ibe_encrypt<R: Rng>(
     mpk: &VetKdIbeMasterPublicKeyV3,
@@ -4163,8 +4212,8 @@ pub fn build_derived_identity_key(
     })
 }
 
-/// Pure offline Fujisaki-Okamoto IND-CCA2 decryption using a cached [`VetKdDerivedIdentityKeyV3`]
-/// (`<= 35 µs`, infinite offline reuse, constant-time FO re-encryption + implicit rejection).
+/// Pure offline Fujisaki-Okamoto decryption using a cached [`VetKdDerivedIdentityKeyV3`]
+/// (offline reuse, constant-time FO re-encryption + implicit rejection).
 pub fn vetkd_ibe_decrypt(
     mpk: &VetKdIbeMasterPublicKeyV3,
     sk_id: &VetKdDerivedIdentityKeyV3,
@@ -4190,6 +4239,12 @@ fn decrypt_cached(
     let id_str = core::str::from_utf8(&sk_id.sub_identity)
         .map_err(|_| "INVALID_UTF8_IDENTITY".to_string())?;
     ciphertext.validate_structure(&sk_id.canister_scope, id_str)?;
+    if ciphertext
+        .beacon_master_key_id
+        .is_some_and(|key| *key != sk_id.cached_mpk.key_id)
+    {
+        return Err("BEACON_SEED_MASTER_MISMATCH".into());
+    }
     decrypt_cached_owned(
         binding,
         sk_id,
@@ -4324,6 +4379,21 @@ impl ValidatedVetKdMpk {
             plaintext,
             rng,
         )
+    }
+
+    /// Publish a seed under a registered Beacon master. The ledger checks K
+    /// against its round directory before accepting the ciphertext.
+    pub fn encrypt_registered_beacon_seed<R: Rng>(
+        &self,
+        chain: &str,
+        round: u64,
+        seed: &[u8; 32],
+        rng: &mut R,
+    ) -> Result<VetKdIbeCiphertextV3, String> {
+        let scope = VetKdIdentityScope::BeaconRound { round }.canonical_scope_for_chain(chain);
+        let mut ciphertext = self.encrypt(&scope, DEFAULT_STRONG_BEACON_IDENTITY, seed, rng)?;
+        ciphertext.beacon_master_key_id = Some(self.master_key_id().into());
+        Ok(ciphertext)
     }
 
     pub fn decrypt(
@@ -8435,7 +8505,7 @@ mod tests {
             sample_ct.compact_wire_bytes()
         );
 
-        // 4. IND-CCA2 FO tamper rejection on KEM header, AEAD payload, and cross-identity/cross-chain replay (`A03`, `V10`):
+        // 4. FO tamper rejection on KEM header, AEAD payload, and cross-identity/cross-chain replay (`A03`, `V10`):
         let mut bad_kem = sample_ct.clone();
         bad_kem.kem_packed.as_mut()[17] ^= 0x04;
         assert!(vetkd_ibe_decrypt(&mpk, &sk_id, &bad_kem).is_err());

@@ -351,10 +351,27 @@ struct JournalIndex {
     ready: BTreeMap<(ReservationKey, u32), BTreeMap<u32, [u8; 32]>>,
     materials: BTreeSet<(ThresholdKeySlot, [u8; 32], u64, [u8; 32])>,
     derived: BTreeMap<([u8; 32], u64), ConsumedNonceFrame>,
-    uses: BTreeSet<([u8; 32], u32)>,
+    // Exact 64-bit pages, including gaps and out-of-order reservations.
+    // Never discard these when reclaiming the much larger delivery frames.
+    sessions: BTreeMap<([u8; 32], u64), u64>,
+    uses: BTreeMap<([u8; 32], u32), u64>,
+    slots: BTreeMap<([u8; 32], u64, u32), u64>,
+    session_count: usize,
     epoch_slots: BTreeMap<(u64, u32, [u8; 32]), u64>,
 }
 impl JournalIndex {
+    fn spent(&self, key: [u8; 32], sid: u64) -> bool {
+        self.sessions
+            .get(&(key, sid / 64))
+            .is_some_and(|word| word & (1 << (sid % 64)) != 0)
+    }
+
+    fn forget_delivery(&mut self, epoch: u64, key: [u8; 32], slot: u32) {
+        if let Some(sid) = self.epoch_slots.remove(&(epoch, slot, key)) {
+            self.derived.remove(&(key, sid));
+        }
+    }
+
     fn accept(&mut self, f: ConsumedNonceFrame) -> Result<(), String> {
         use NonceTombstoneKind::*;
         if !f.canonical()
@@ -406,14 +423,30 @@ impl JournalIndex {
             VetKdSession => {
                 // The per-master use index never resets. The slot number resets at rotation.
                 let slot_id = f.bitmap;
-                if self.derived.contains_key(&(f.key_id, f.primary_id))
-                    || self.uses.contains(&(f.key_id, f.sub_slot))
-                    || self.epoch_slots.contains_key(&(f.epoch, slot_id, f.key_id))
+                let use_page = (f.key_id, f.sub_slot / 64);
+                let use_mask = 1u64 << (f.sub_slot % 64);
+                let slot_page = (f.key_id, f.epoch, slot_id / 64);
+                let slot_mask = 1u64 << (slot_id % 64);
+                if self.spent(f.key_id, f.primary_id)
+                    || self
+                        .uses
+                        .get(&use_page)
+                        .is_some_and(|word| word & use_mask != 0)
+                    || self
+                        .slots
+                        .get(&slot_page)
+                        .is_some_and(|word| word & slot_mask != 0)
                 {
                     false
                 } else {
+                    *self
+                        .sessions
+                        .entry((f.key_id, f.primary_id / 64))
+                        .or_default() |= 1 << (f.primary_id % 64);
+                    *self.uses.entry(use_page).or_default() |= use_mask;
+                    *self.slots.entry(slot_page).or_default() |= slot_mask;
+                    self.session_count += 1;
                     self.derived.insert((f.key_id, f.primary_id), f);
-                    self.uses.insert((f.key_id, f.sub_slot));
                     self.epoch_slots
                         .insert((f.epoch, slot_id, f.key_id), f.primary_id);
                     true
@@ -1371,28 +1404,6 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
 
     async fn replay_existing_wal(&mut self) -> Result<(), String> {
         self.check_not_poisoned()?;
-        let frames = {
-            let wal = self
-                .wal
-                .as_ref()
-                .ok_or_else(|| "SIGNER_VAULT_POISONED: signer WAL handle missing".to_string())?;
-            let bounds = wal.bounds();
-            if bounds.start >= bounds.end {
-                return Ok(());
-            }
-            let stream = wal
-                .replay(bounds, NZUsize!(64 * 1024), ReadOptions::default())
-                .await
-                .map_err(|e| format!("replay signer fixed::Journal WAL failed: {e}"))?;
-            pin_mut!(stream);
-            let mut out = Vec::new();
-            while let Some(batch_res) = stream.next().await {
-                let batch = batch_res
-                    .map_err(|e| format!("corrupt frame in signer fixed::Journal WAL: {e}"))?;
-                out.extend(batch.items);
-            }
-            out
-        };
         // An abandoned self-test may leave tombstones for the next epoch.
         // Keep them, including their original request and master bindings.
         let maximum = match self
@@ -1410,15 +1421,44 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         if maximum < self.data.epoch || maximum > self.data.epoch.saturating_add(1) {
             return Err("wrong WAL epoch bound".into());
         }
-        for frame in &frames {
-            if frame.key_slot != self.data.key_slot || frame.epoch > maximum {
-                return Err("WAL identity mismatch".into());
+        // Replay is called only on the unpublished vault being opened. A failure
+        // drops it, so no partially indexed vault can ever accept requests.
+        self.load_scoped_indices()?;
+        let legacy_slots = self.legacy_slot_locations();
+        let wal = self.take_wal()?;
+        let bounds = wal.bounds();
+        if bounds.start < bounds.end {
+            let stream = wal
+                .replay(bounds, NZUsize!(64 * 1024), ReadOptions::default())
+                .await
+                .map_err(|e| format!("replay signer fixed::Journal WAL failed: {e}"))?;
+            pin_mut!(stream);
+            while let Some(batch_res) = stream.next().await {
+                let batch = batch_res
+                    .map_err(|e| format!("corrupt frame in signer fixed::Journal WAL: {e}"))?;
+                for frame in batch.items {
+                    if frame.key_slot != self.data.key_slot || frame.epoch > maximum {
+                        return Err("WAL identity mismatch".into());
+                    }
+                    if frame.key_id != [0; 32] {
+                        self.journal_index.accept(frame)?;
+                        if frame.kind == NonceTombstoneKind::VetKdSession
+                            && !legacy_slots.contains(&(frame.epoch, u64::from(frame.bitmap)))
+                            && !self.retain_wal_delivery(&frame)?
+                        {
+                            self.journal_index.forget_delivery(
+                                frame.epoch,
+                                frame.key_id,
+                                frame.bitmap,
+                            );
+                            continue;
+                        }
+                    }
+                    self.record_frame_in_memory(&frame);
+                }
             }
-            if frame.key_id != [0; 32] {
-                self.journal_index.accept(*frame)?;
-            }
-            self.record_frame_in_memory(frame);
         }
+        self.wal = Some(wal);
         Ok(())
     }
 
@@ -1516,6 +1556,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 return Err("rollback or foreign vault".into());
             }
         }
+        self.retry_slot_chunk_cleanup().await?;
         if watermarks.is_none()
             && observed.is_none()
             && self.verified_checkpoint()? == Some((h, digest, usage, scope))
@@ -1897,9 +1938,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         if *key_id == [0; 32] {
             self.legacy_vetkd_sessions.contains_key(&session_id)
         } else {
-            self.journal_index
-                .derived
-                .contains_key(&(*key_id, session_id))
+            self.journal_index.spent(*key_id, session_id)
         }
     }
 
@@ -1908,7 +1947,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     }
 
     pub fn consumed_vetkd_count(&self) -> usize {
-        self.legacy_vetkd_sessions.len() + self.journal_index.derived.len()
+        self.legacy_vetkd_sessions.len() + self.journal_index.session_count
     }
 
     pub fn wal_frame_count(&self) -> u64 {
@@ -2118,7 +2157,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.data = blank;
         self.poisoned = false;
         self.erase_vetkd_epoch(self.data.epoch).await?;
-        Ok(())
+        let epoch = self.data.epoch;
+        self.prune_closed_deliveries(|f| f.epoch == epoch)
     }
 
     pub(crate) fn swap_staged(&mut self) -> Result<(), String> {
@@ -2201,7 +2241,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.staged_legacy_owner = None;
         self.poisoned = false;
         self.erase_vetkd_epoch(epoch).await?;
-        Ok(())
+        self.prune_closed_deliveries(|f| f.epoch == epoch)
     }
 
     /// Phase 4 Epoch Rotation & Old-Epoch Erasure (`RFC-001` §2.2 & `RFC-002` §6.3):
@@ -2372,6 +2412,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             self.erase_vetkd_epoch(new_epoch - 1).await?;
         }
         self.poisoned = false;
+        if pending.is_none() {
+            self.prune_closed_deliveries(|f| f.epoch < new_epoch)?;
+        }
         Ok(())
     }
 }

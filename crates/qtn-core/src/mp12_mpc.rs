@@ -3188,15 +3188,23 @@ fn check_prepared_orders(members: &[NodeId], threshold: usize, delays: &[u64]) {
             .zip(deltas)
             .map(|(id, delta)| session.contribute(&reps[id], &delta, &keys[id]).unwrap())
             .collect();
+        let contributed = start.elapsed();
         let agg = session.aggregate(&shares, &auth, &roots).unwrap();
+        let aggregated = start.elapsed();
         assert_eq!(
             client_decrypt_with_vetkd_share(&master, &tsk, &ct, &agg).unwrap(),
             b"sealed"
         );
+        let total = start.elapsed();
         eprintln!(
-            "{threshold}-of-{} RTT={rtt}ms rounds={rounds} SampleG={sample:?} through client={:?}",
-            members.len(),
-            start.elapsed()
+            "{threshold}-of-{} RTT={rtt}ms rounds={rounds} SampleG={sample:?} through client={total:?}",
+            members.len()
+        );
+        eprintln!(
+            "stages_ns,{},{},{}",
+            (contributed - sample).as_nanos(),
+            (aggregated - contributed).as_nanos(),
+            (total - aggregated).as_nanos(),
         );
     }
 }
