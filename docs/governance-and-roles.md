@@ -92,7 +92,7 @@ Independent cross-jurisdictional operators holding shares of the Root CA (`11-of
 The `64` consensus validators running `rta-validator` (`43-of-64` Simplex quorum) and corroborating domain control (`HTTP-01`, `DNS-01`, RFC 8659 `CAA`):
 
 - **Consensus & Clock Integrity**: Enforce deterministic state transitions, witness-free canonical block replay, and `<= 5 s` monotonic wall-clock bounds.
-- **Domain Corroboration Separation**: `dacme_attestor_pks` quorums (`9-of-13` reference devnet quorum) strictly corroborate DNS/HTTP domain control and never hold certificate signing shares.
+- **dACME attestors** confirm control of each DNS name using `dacme_attestor_pks` (9 of 13 on the reference devnet). The local simulator also runs these attestors on the issuing CA replicas. The two roles use separate keys and quorum checks.
 
 ### 3.4 MTC Archive Nodes & Independent Mirror Cosigners
 
@@ -100,7 +100,7 @@ The `64` consensus validators running `rta-validator` (`43-of-64` Simplex quorum
 
 ### 3.5 Enterprise & RFC 8555 EAB Provisioners
 
-- **Standard Enterprise Onboarding**: Issue standard `HS256` External Account Binding credentials so enterprise ACME clients can automate certificate lifecycle management without custom extensions or privileged consensus roles.
+- **EAB provisioners** issue `HS256` credentials for ACME account registration. This role carries no consensus privileges. Clients still need an `ML-DSA-65` CSR to complete issuance.
 
 ### 3.6 Account Recovery Guardians & Independent Watchtowers
 
@@ -123,7 +123,7 @@ The `64` consensus validators running `rta-validator` (`43-of-64` Simplex quorum
 ## 4. Cross-Stakeholder Security & Accountability Loops
 
 1. **Pre-Issuance Threshold Authorization vs. Post-Issuance Transparency**: L1 validators verify CAA and domain control before finalizing an order; L2 threshold signers independently reconstruct TBS payloads before releasing shares; independent Mirror Cosigners witness every MTC checkpoint before Track A clients accept Standalone proofs.
-2. **Unthrottled Emergency Revocation Loop**: Compromised subscribers or automated monitors trigger `/acme/revoke-cert` or `/pki/iccsa/revoke` on the priority lane -> immediate CRL re-signing + $O(\log R)$ MTC revocation range update + RFC 9773 ARI urgent renewal window.
+2. **Emergency revocation** takes priority at the gateway. Subscribers use `/acme/revoke-cert` for X.509 and MTC certificates, and owners use `/pki/iccsa/revoke` for agent identities. Monitors should check the issuing CA’s CRL, the track’s MTC status or the identity record respectively.
 3. **Legal-to-Cryptographic Non-Interference**: `Rootance Authority` maintains Track A CP/CPS legal standing and audit compliance while threshold math prevents any single entity, court order, or compromised operator vault from unilaterally forging a root signature or decrypting `PQ-vetKD` ciphertexts.
 
 ---

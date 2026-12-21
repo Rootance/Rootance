@@ -68,7 +68,7 @@ Every subsystem in Rootance is governed by five non-negotiable engineering princ
 1. **Quorum Over Key Vault**: Across the `11-of-16` Root CA, `9-of-13` Issuing CA, `43-of-64` BFT validator set, and `9-of-13` `PQ-vetKD` committee, the target mainnet architecture ensures full private keys never assemble inside any single-point key vault.
 2. **Zero-Float Bit-Exact Determinism**: From polynomial Number Theoretic Transforms (NTT) and tiled Merkle Tree Certificate and block proof verification to monotonic BFT wall-clock slot progression, the consensus kernel executes **zero floating-point operations**, relying exclusively on checked integer arithmetic and RFC 8949 canonical integer-keyed CBOR serialization.
 3. **Priority Revocation Never Blocks**: Security infrastructure must never obstruct a compromised operator from revoking a leaked certificate. Gateway revocations (`/acme/revoke-cert` and `/pki/iccsa/revoke`) journal `SystemOp::RevokeCertRecord` on a dedicated priority path, **exempt from block rate limits and `MAX_PENDING_SYSTEM_OPS` backlog caps**.
-4. **One-Way Post-Quantum Security Ratchet**: Rootance supports classical `ES256` (NIST P-256) keys and unmodified ACME clients for smooth onboarding, paired with an account-level irreversible boolean `pq_lock` that permanently disables classical elliptic-curve authentication across both the chain kernel and the ACME gateway once sealed in a block.
+4. An **account upgrade to post-quantum signatures** is irreversible once the owner activates `pq_lock`. An account can start with `ES256` and add an `ML-DSA-65` credential. After activation, the ledger and ACME gateway reject classical signatures for state changes.
 5. **Cryptographic Accountability Over Implicit Trust**: Validator equivocation, active-MPC transcript faults, and invalid `PQ-vetKD` share deliveries generate deterministic, independently verifiable cryptographic fraud evidence (`ZkSignDisputeProofV4`, `VetKdExtractShareAir`) rather than relying on opaque operator promises.
 
 ---
@@ -129,7 +129,7 @@ Track A (`<56555>.1`) is legally stewarded by the non-profit **`Rootance Authori
 | **Inclusive Validity Cap** | `<= 100 days` inclusive by March 2027 (`<= 47 days` by March 2029) | Inclusive bound `notAfter = notBefore + days * 86,400 - 1` capped strictly at `<= 100 days` (default `90 days = 3,888,000` 2s slots; `shortlived` profile exact `7 days = 604,800 s`) |
 | **Serial Number Entropy** | CA/B Forum BR §7.1 requires $\ge 64$ bits of CSPRNG positive serial entropy | 16-byte positive **126-bit** CSPRNG serials for X.509 (ACME gateway draws from OS CSPRNG; on-chain tx requests derive deterministically from `block_entropy` and tx index), or `(log_number << 48) \| index` for PLANTS MTC |
 | **8-Hour Fresh DNS CAA** | BR §3.2.2.8 requires CAA verification within 8 hours prior to issuance | Checked before challenge validation and enforced within `CAA_MAX_AGE_SECS = 8 h` at ACME `finalize` (`0 issue "rootance.org"`) |
-| **Dual-Tier CRLs & Monotonic `cRLNumber`** | Both leaf CRL and Root-signed ICA CRL required with strictly monotonic numbering | Publishes `/pki/crl.pem` (leaf) and `/pki/root-crl.pem` (Root-signed ICA) with 7-day `nextUpdate`, auto-resigning immediately on revocation or at 3.5 days; subscriber reason codes restricted to `{0, 1, 3, 4, 5, 9}` |
+| **Dual-tier CRLs** | Separate the leaf and CA revocation lists and advance `cRLNumber` on each signature | The gateway serves `/pki/crl.pem` for leaves and `/pki/root-crl.pem` for CA certificates. Both have seven-day validity. On a request for either list, the gateway refreshes any list at least 3.5 days old. Subscriber reason codes are limited to `{0, 1, 3, 4, 5, 9}`. |
 | **Dynamic RFC 9773 ARI** | Automated short-notice renewal orchestration | `/acme/renewal-info/{certID}` serves a window at `2/3` lifetime (`Retry-After: 21600`) and shifts immediately to `[now, now + 1h]` upon revocation |
 | **Witness Cosigning & Certified HSM Path** | Split-view protection via external witnesses & FIPS 140-3 Level 3 custody | Implements IETF PLANTS (`draft-ietf-plants-merkle-tree-certs`) RFC 9925 unsigned MTC CA trust anchors (`id-pe-mtcCertificationAuthority-SHA256 = 1.3.6.1.5.5.7.1.38`), `id-alg-mtcProof = 1.3.6.1.5.5.7.6.67` Standalone & 0-signature Landmark-Relative MTCs, `CA + >= 2` independent Mirror Cosigner quorum, and height-8 (`8,192 B` immutable tile) `C2SP mtc-tlog` serving; mainnet targets certified **FIPS 140-3 Level 3 HSM** cosigning & WebTrust/CCADB audits |
 
@@ -248,9 +248,9 @@ Once an owner engages **`pq_lock = true`** (via on-chain `RotateOrAddPasskey` or
 
 ## 7. Decentralized Domain Validation (dACME / MPIC) & Sovereign Identity (`PQ-ICCSA`)
 
-### 7.1 Drop-In RFC 8555 Post-Quantum ACME Gateway
+### 7.1 RFC 8555 Post-Quantum ACME Gateway
 
-QTN exposes a 15-route **RFC 8555 (ACME v2)** and **RFC 9773 (ARI)** gateway compatible with unmodified standard clients (Certbot, Caddy, Traefik, Lego, Kubernetes `cert-manager`):
+Rootance implements ACME v2 and ACME Renewal Information (ARI). An ACME client can use `ES256` or `ML-DSA-65` for account requests. To finalize an order, it must submit an `ML-DSA-65` PKCS#10 certificate signing request (CSR).
 
 - **Six Purpose-Scoped Profiles**: Track A offers pure-`serverAuth` `tls-server` (90 days), `shortlived` (7 days + dynamic ARI), and IETF PLANTS `mtc` (`mtc-track-a`, 7 days); Track B offers pure-`clientAuth` `tls-client`, URI-SAN-capable `mtls`, and sovereign IETF PLANTS `mtc-track-b`.
 - **Quorum Challenge Validation & MPIC Path**: After CNAME-aware RFC 8659 `CAA` verification and private-IP SSRF blocking, dACME attestors validate `HTTP-01` or pure-Rust RFC 1035 `DNS-01` (`*.example.com` wildcards supported) in parallel. Every requested DNS SAN needs its own BFT quorum of distinct attestors (`dacme_quorum()` equals $n - \lfloor (n - 1) / 3 \rfloor$, `9` of the `13` devnet attestors; otherwise `DACME_QUORUM_REQUIRED`), independent of the `9-of-13` ICA signing committee, whose signing quorum is never drawn from the attestors. On the local devnet the replica daemons double as attestors; mainnet moves attestation to geographically distributed L1 validators performing multi-ASN Multi-Perspective Issuance Corroboration (MPIC).
@@ -286,7 +286,7 @@ Rootance decouples physical time from block height using a **bounded monotonic B
 Revoking a compromised TLS server key, mutual-TLS workload certificate, or `PQ-ICCSA` agent credential is a non-negotiable public security operation:
 
 - **Congestion-Exempt Gateway Revocation**: `POST /acme/revoke-cert` (RFC 8555) and `POST /pki/iccsa/revoke` validate subscriber or domain authorization and immediately journal `SystemOp::RevokeCertRecord` through a dedicated priority lane—**exempt from ordinary per-block admission throttling and `MAX_PENDING_SYSTEM_OPS` queue caps**.
-- **Immediate CRL & RFC 9773 ARI Propagation**: Every finalized revocation immediately advances the monotonic `cRLNumber`, re-signs the active CRL, updates the $O(\log R)$ sorted revocation range commitment for Landmark MTC verifiers, and shifts RFC 9773 ACME Renewal Information (`GET /acme/renewal-info/{cert_id}`) to an immediate renewal window so automated ACME clients replace compromised credentials without manual intervention.
+- **Revocation status depends on the credential.** The gateway re-signs the issuing CA’s CRL for a revoked X.509 leaf. MTC clients check the signed revocation status for their track. ACME clients can query `GET /acme/renewal-info/{cert_id}` for an immediate renewal window. Agent clients check the record bound to the identity URI.
 
 ### 8.3 Attributable Consensus & Threshold Accountability
 
@@ -298,7 +298,7 @@ Every consensus and threshold committee role operates under machine-verifiable a
 
 ### 8.4 Standard ACME EAB & Enterprise Integration
 
-Rootance preserves 100% wire compatibility with standard enterprise certificate automation (`certbot`, `caddy`, `acme.sh`, `cert-manager`). Organizations and platform operators authenticate automated enrollment fleets via standard **RFC 8555 §7.3.4 External Account Binding (`HS256` EAB)** or on-chain `COSE_Sign1` Passkey credentials without custom billing proxies or proprietary client plugins.
+During account registration, an ACME client can include an `HS256` External Account Binding (EAB) in its signed `POST /acme/new-account` request. The client still signs subsequent ACME requests with its account key. The separate chain API accepts `COSE_Sign1` Passkey transactions.
 
 ---
 

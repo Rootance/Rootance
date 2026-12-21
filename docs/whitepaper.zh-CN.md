@@ -68,7 +68,7 @@ Rootance 的协议架构与代码实现严格遵循以下五大第一性原理�
 1. **门限优先于密钥库（Quorum Over Key Vault）**：无论是签发标准证书与树头的 `11-of-16` Root CA 与 `9-of-13` Issuing CA，驱动区块终局的 `43-of-64` BFT 验证者集合，还是执行机密派生的 `9-of-13` `PQ-vetKD` 委员会，目标架构均要求完整私钥在全生命周期内从不拼合于任何单点密钥库。
 2. **全链路纯整数确定性（Zero-Float Bit-Exact Determinism）**：从格密码多项式环数论变换（NTT）、瓦片化默克尔树证书与区块证明核验，到单调 BFT 物理墙钟槽推进，共识内核**零浮点数运算**，全部采用带溢出检查的定长整数算术与 RFC 8949 规范化整数键 CBOR 编码，杜绝跨平台舍入分叉。
 3. **紧急吊销永不阻塞（Priority Revocation Never Blocks）**：安全基础设施绝不能在私钥泄露时阻碍受害者吊销受损证书。网关吊销端点（`/acme/revoke-cert` 与 `/pki/iccsa/revoke`）通过独立优先通道立即写入 `SystemOp::RevokeCertRecord`，**豁免出块限速与 `MAX_PENDING_SYSTEM_OPS` 队列上限**。
-4. **单向后量子安全棘轮（One-Way Post-Quantum Security Ratchet）**：系统兼容传统 `ES256`（NIST P-256）密钥与标准 ACME 客户端以降低接入摩擦，同时提供账户级不可逆开关 `pq_lock`——一旦封入区块，链内核与 ACME 网关在协议层同步永久拒绝一切经典椭圆曲线签名，彻底关闭降级攻击面。
+4. 用户可先用 `ES256` 注册账户，再添加 `ML-DSA-65` 凭证。**启用 `pq_lock` 后不可回退**，账本和 ACME 网关将永久拒绝使用经典签名变更状态。
 5. **可归因密码学问责取代隐式信任（Cryptographic Accountability Over Implicit Trust）**：验证者双签、主动安全 MPC 交互故障以及无效 `PQ-vetKD` 份额交付均会生成确定性、可独立核验的密码学争议证明（`ZkSignDisputeProofV4`、`VetKdExtractShareAir`），绝不依赖单一运营方的主观承诺。
 
 ---
@@ -129,7 +129,7 @@ Track A（`<56555>.1`）由独立非营利法人实体 **`Rootance Authority`**�
 | **证书含首尾最长有效期** | 2027-03 起上限 `100 天`（含首尾秒），2029-03 起 `47 天` | 闭区间公式 `notAfter = notBefore + days * 86,400 - 1`，硬上限 `<= 100 天`（默认 `90 天 = 3,888,000` 个 2s 槽位；`shortlived` 短期配置精确为 `7 天 = 604,800 s`） |
 | **序列号抗碰撞随机熵** | CA/B Forum BR §7.1 要求至少 $64\text{-bit}$ CSPRNG 正熵 | X.509 采用 16 字节正整数 **126-bit** CSPRNG 序列号（网关签发取自 OS CSPRNG，链上交易由 `block_entropy` 与交易序号确定性派生），PLANTS MTC 采用确定性 `(log_number << 48) \| index` |
 | **8 小时新鲜 CAA 授权复核** | 签发前 8 小时内必须验证 DNS CAA 记录 | 挑战前预检并在 ACME `finalize` 时强制复核 `CAA_MAX_AGE_SECS = 8 h` 窗口内的 `0 issue "rootance.org"` 授权 |
-| **双层 CRL 与单调递增编号** | 必须维护终端 CRL 与根签名的中间 CA CRL | 自动维护 `/pki/crl.pem`（终端 CRL）与 `/pki/root-crl.pem`（Root 门限签名的 ICA CRL），7 天 `nextUpdate`，每次吊销或满 3.5 天自动重签且 `cRLNumber` 严格递增；订户吊销原因码白名单化为 `{0, 1, 3, 4, 5, 9}` |
+| **双层 CRL** | 叶证书与 CA 证书的吊销列表分开维护，每次签署递增 `cRLNumber` | 网关通过 `/pki/crl.pem` 提供叶证书吊销列表，通过 `/pki/root-crl.pem` 提供 CA 证书吊销列表。两份列表的有效期均为 7 天，读取时会刷新已满 3.5 天的列表。订户吊销原因码限定为 `{0, 1, 3, 4, 5, 9}`。 |
 | **RFC 9773 动态续期指引（ARI）** | 支持 CA 主动推送紧急替换窗口 | `/acme/renewal-info/{certID}` 常态返回有效期 `2/3` 处的建议续期窗（`Retry-After: 21600`）；一旦吊销，立即切换至 `[now, now + 1h]` |
 | **独立第三方镜像共签与硬件过渡** | `CQRP` 要求独立第三方透明日志共签与认证 HSM 托管 | 已完整实现 IETF PLANTS（`draft-ietf-plants-merkle-tree-certs`）RFC 9925 无签名 MTC CA 信任锚（`id-pe-mtcCertificationAuthority-SHA256 = 1.3.6.1.5.5.7.1.38`）、`id-alg-mtcProof = 1.3.6.1.5.5.7.6.67` Standalone 与 0 签名 Landmark-Relative MTC、`CA + >= 2` 独立 Mirror Cosigner 法定人数，以及高度 8（`8,192 B` 不可变瓦片）`C2SP mtc-tlog` 分发；主网推进认证 **FIPS 140-3 Level 3 HSM** 硬件共签与 WebTrust/CCADB 审计 |
 
@@ -250,7 +250,7 @@ $$
 
 ### 7.1 标准 RFC 8555 ACME v2 与多视角核验（MPIC）
 
-QTN 原生暴露完整的 **RFC 8555（ACME v2）** 与 **RFC 9773（ARI）** 网关（共 15 条 ACME 路由），现有主流 ACME 客户端（如 Certbot、Caddy、Traefik、Lego 及 Kubernetes `cert-manager`）无需修改协议流即可直接申请后量子证书：
+Rootance 支持 ACME v2 和 ACME 续期信息（ARI）。客户端可以用 `ES256` 或 `ML-DSA-65` 签署账户请求。最终签发时必须提交由 `ML-DSA-65` 密钥签署的 PKCS#10 证书签名请求（CSR）。
 
 - **六种精细化证书 Profile**：Track A 提供纯 `serverAuth` 的 `tls-server`（90 天）、`shortlived`（7 天短期 + 动态 ARI）与 IETF PLANTS `mtc`（`mtc-track-a`，7 天）；Track B 提供纯 `clientAuth` 的 `tls-client`、支持 SPIFFE / URI SAN 的双向认证 `mtls` 与主权原生 `mtc-track-b`。
 - **多节点并发挑战与 MPIC 演进**：网关先执行带 CNAME 链追踪的 RFC 8659 `CAA` 授权核验与私网 IP SSRF 阻断，再由 dACME 证明者并发校验 `HTTP-01` 或纯 Rust RFC 1035 `DNS-01`（支持 `*.example.com` 通配符域名）。每个目标 DNS SAN 都须各自取得不同证明者的 BFT 法定数见证（`dacme_quorum()` 为 $n - \lfloor (n - 1) / 3 \rfloor$ ，开发网为 13 个证明者中的 9 个；不足则返回 `DACME_QUORUM_REQUIRED`），该法定数独立于 `9-of-13` ICA 签名委员会，签名组也不从证明者中选取。开发网上由副本守护进程兼任证明者；主网将改由跨自治系统（Multi-ASN）分布的 L1 验证者执行多视角交叉核验（MPIC）。
@@ -286,7 +286,7 @@ Rootance 通过**有界单调 BFT 物理墙钟（`2.0 s` 墙钟槽）**将物理
 私钥泄露后的 TLS 服务端证书、双向 TLS 工作负载证书或 `PQ-ICCSA` 智能体身份吊销属于最高优先级的公共安全操作：
 
 - **豁免拥堵限流的网关吊销**：`POST /acme/revoke-cert`（RFC 8555）与 `POST /pki/iccsa/revoke` 在核验订户或域名控制权后，立即通过独立优先通道写入 `SystemOp::RevokeCertRecord`——**豁免常规区块准入限流与 `MAX_PENDING_SYSTEM_OPS` 积压上限**。
-- **CRL 与 RFC 9773 ARI 秒级联动**：吊销一经区块终局确认，状态机立即递增单调 `cRLNumber`、重签活跃 CRL、更新供地标 MTC 验证器使用的 $O(\log R)$ 有序吊销区间承诺，并将 RFC 9773 ACME 续期信息（`GET /acme/renewal-info/{cert_id}`）切换为立即续期窗口，驱动自动化客户端零人工干预替换受损凭证。
+- **吊销状态的查询方式取决于凭证类型。** 吊销 X.509 叶证书时，网关重签签发 CA 的 CRL。MTC 客户端查询所属轨道的签名吊销状态。ACME 客户端可通过 `GET /acme/renewal-info/{cert_id}` 获取立即续期窗口。智能体客户端查询身份 URI 绑定的记录。
 
 ### 8.3 可归因共识与门限问责闭环
 
@@ -298,7 +298,7 @@ Rootance 通过**有界单调 BFT 物理墙钟（`2.0 s` 墙钟槽）**将物理
 
 ### 8.4 标准 ACME EAB 与企业自动化集成
 
-Rootance 与主流企业级证书自动化工具链（`certbot`、`caddy`、`acme.sh`、`cert-manager`）保持 100% 协议兼容。企业与平台运维团队可直接通过标准 **RFC 8555 §7.3.4 外部账户绑定（`HS256` EAB）**或链上 `COSE_Sign1` Passkey 凭证授权大规模自动化签发，无需改造现有客户端或引入专有计费代理。
+注册账户时，ACME 客户端可在签名的 `POST /acme/new-account` 请求中附带 `HS256` 外部账户绑定（EAB）。后续 ACME 请求仍由账户密钥签署。独立的链上交易接口接受 `COSE_Sign1` Passkey 交易。
 
 ---
 

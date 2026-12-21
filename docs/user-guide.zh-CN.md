@@ -225,8 +225,8 @@ rta-cli gov reveal "${trust[@]}" "${proposal[@]}" --url "$URL" --key relay.json 
 ### 2.2 单调墙钟共识、资源准入与优先吊销
 
 - **区块高度与物理墙钟槽解耦**：Simplex 区块高度按 `1, 2, 3, ...` 连续递增，而已终局 BFT 时间戳（`timestamp_unix_ms`）决定 2 秒物理墙钟槽。空闲时段可跳过墙钟槽，突发流量也可在同一墙钟槽内确认多个区块，不会缩短协议安全冷却窗口（L1 验证者 `14 天` / L2 门限签名节点 `28 天`）或 `StrongBeacon` 收集窗口。
-- **永不限流的独立优先吊销**：私钥泄露后的紧急证书与智能体凭证吊销（`POST /acme/revoke-cert`、`POST /pki/iccsa/revoke`）走独立优先通道，豁免常规区块准入限流，确认后立即刷新双层 CRL（`/pki/crl.pem`、`/pki/root-crl.pem`）、MTC 有序吊销区间与 RFC 9773 ARI 续期窗口。
-- **标准企业级 ACME EAB 接入**：自动化 ACME 客户端（`certbot`、`caddy`、`acme.sh`、`cert-manager`）可通过标准 RFC 8555 §7.3.4 外部账户绑定（`externalAccountBinding`，`HS256`）完成授权接入，业务服务器无需托管额外链上凭据。
+- **优先吊销**不受网关常规出块限流影响。通过 `POST /acme/revoke-cert` 吊销证书，通过 `POST /pki/iccsa/revoke` 吊销智能体凭证。核验 X.509 叶证书时查看签发 CA 的 CRL，核验 MTC 时查看对应轨道的签名吊销状态，核验智能体凭证时查看身份 URI 所绑定的凭证记录。
+- **外部账户绑定**（`HS256`）将新 ACME 账户绑定到企业凭据。即使账户采用 `ES256`，也请确认客户端可以提交 `ML-DSA-65` CSR。
 
 
 ### 2.3 不可逆量子棘轮（`pq_lock`）与防锁死护栏
@@ -333,7 +333,7 @@ acme.example.org {
 5. **`POST /acme/authz/{id}`** → 部署 `http-01` 文件（`/.well-known/acme-challenge/{token}` 内容 `{token}.{thumbprint}`）或 `dns-01` TXT 记录（`_acme-challenge.{base_domain}` 内容 `base64url(SHA256(keyAuth))`）→ **`POST /acme/chall/{id}`**：先做 CAA 校验（禁止时返回 `urn:ietf:params:acme:error:caa`），随后 13 节点 dACME 并行核验（网络 I/O 不持有全局锁；仅 `pending` 状态的授权可触发）。
 6. **`POST /acme/finalize/{id}`** 提交 `ML-DSA-65` DER CSR。节点依次：确认 CAA 结果在 8 小时内 → 只读预检 `Gas` 余额或 EAB Sponsor（短期 `mtc`/`mtc-track-b` 扣 `2 Gas`，X.509 `shortlived` 扣 `80 Gas`，90 天 X.509 扣 `120 Gas`）→ 生成 `AppendMtcLogEntry` 并向外部独立 Mirror Cosigner 收集 `CosignedSubtree` 协签（Track A 镜像法定人数 `< 2` 时严格失败关闭，不降级）或执行 `9-of-13` 门限 X.509 签名 → 在**同一区块**中原子写入证书记录、证书归属、身份绑定与手续费。签名失败或镜像不足不扣费、不留“幽灵”记录。返回 `certificate`、`qtnSerialHex`、`qtnAriCertId`（基于 DER `AKI` + 最短 DER 序列号计算的 RFC 9773 ID）与 `qtnFeeReceipt`。
 7. **`GET /acme/renewal-info/{qtnAriCertId}`**（RFC 9773 ARI）：正常证书返回 2/3 生命周期处的建议续期窗口（附 `Retry-After: 21600`）；**一旦证书被吊销，建议窗口立即切换为 `[now, now + 1h]`**。
-8. **`POST /acme/revoke-cert`**：原因码限定 `0, 1, 3, 4, 5, 9`；吊销先落账并记入系统操作日志，**永不因计费或出块限速被阻断**，随后重建 CRL。
+8. **`POST /acme/revoke-cert`** 接受原因码 `0, 1, 3, 4, 5, 9`，其余值返回 `badRevocationReason`。网关先记录吊销操作，再更新 ARI。吊销传统 X.509 叶证书时重签签发 CA 的 CRL，吊销 MTC 时更新对应轨道的签名吊销状态。
 9. **`POST /acme/key-change`**（RFC 8555 §7.3.5）：通过嵌套内层 JWS 将 `ES256` 账户无损升级至 `ML-DSA-65`（内层 payload 加 `"pqLock": true` 可同步开启不可逆量子棘轮）。
 
 完整可运行的 Python 示例（含 `ML-DSA-65`、`ES256`、`EAB`、`DNS-01` 泛域名、CAA、`keyChange`、`mTLS`、吊销、质押奖励与账户证明）见 [`scripts/e2e_acme_client.py`](../scripts/e2e_acme_client.py)。
@@ -356,7 +356,7 @@ curl -s http://127.0.0.1:18880/pki/crl.pem      -o crl.pem
 curl -s http://127.0.0.1:18880/pki/root-crl.pem -o root-crl.pem
 ```
 
-两份 CRL 的 `nextUpdate` 均为 7 天；每次吊销以及距上次签发超过 3.5 天后被拉取时自动重签，`cRLNumber` 单调递增。
+两份 CRL 的有效期均为 7 天。读取任一 CRL 时，网关会刷新已满 3.5 天的列表。每次重签都会递增 `cRLNumber`。
 
 ---
 

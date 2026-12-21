@@ -294,7 +294,7 @@ curl -fsS http://127.0.0.1:18880/chain/status -o "$demo/devnet.json"
             </div>
           </details>
           <details class="optional">
-            <summary data-i18n="qs.other">Workspace checks and protocol acceptance</summary>
+            <summary id="step-extra" data-i18n="qs.other">Workspace checks and protocol acceptance</summary>
             <p data-i18n="qs.checkHelp">Bounded-memory verification from the repository root for 16 GB developer machines.</p>
             <div class="console-panel">
               <div class="console-toolbar">
@@ -338,7 +338,7 @@ python3 -B scripts/accept_threshold_light.py</code></pre>
             </details>
             <details>
               <summary data-i18n="safe.revoke">Priority emergency certificate revocation</summary>
-              <p data-i18n="safe.revokeDesc">Emergency revocations bypass congestion limits and require no account balance, immediately updating CRL and ARI status.</p>
+              <p data-i18n="safe.revokeDesc">Try revoking an ACME X.509 leaf certificate. The request bypasses rate limits and requires no account balance.</p>
               <div class="revoke-box">
                 <div class="revoke-head">
                   <span class="text-slate" data-i18n="crypto.revWallet">CHANNEL: EMERGENCY PRIORITY · RATE-LIMIT EXEMPT</span>
@@ -348,7 +348,7 @@ python3 -B scripts/accept_threshold_light.py</code></pre>
                 <div class="revoke-steps" id="revoke-steps">
                   <div class="revoke-step" data-step="1" data-done="false" data-i18n="crypto.revStep1">1. Priority revoke request</div>
                   <div class="revoke-step" data-step="2" data-done="false" data-i18n="crypto.revStep2">2. Exempt from rate limit</div>
-                  <div class="revoke-step" data-step="3" data-done="false" data-i18n="crypto.revStep3">3. Sealed + CRL/ARI pushed</div>
+                  <div class="revoke-step" data-step="3" data-done="false" data-i18n="crypto.revStep3">3. Update the issuing CA’s CRL and ARI</div>
                 </div>
 
                 <div class="revoke-actions">
@@ -371,7 +371,7 @@ python3 -B scripts/accept_threshold_light.py</code></pre>
                 <tr><th scope="row" data-i18n="cap.mtc">Merkle Tree Certificates</th><td data-i18n="cap.mtcVal">IETF PLANTS · &lt; 1 KB offline proof</td></tr>
                 <tr><th scope="row" data-i18n="cap.x509">Threshold X.509 &amp; ACME v2</th><td data-i18n="cap.x509Val">11/16 Root · 9/13 ICA (ML-DSA-65)</td></tr>
                 <tr><th scope="row" data-i18n="cap.vetkd">Identity key derivation</th><td data-i18n="cap.vetkdVal">Offline Module-MP12 PQ-vetKD</td></tr>
-                <tr><th scope="row" data-i18n="cap.time">Trusted time &amp; timelocks</th><td data-i18n="cap.timeVal">&lt; 1 KB PQ TSA · Public UTC tlock</td></tr>
+                <tr><th scope="row" data-i18n="cap.time">Trusted time &amp; timelocks</th><td data-i18n="cap.timeVal">Verifiable timestamps · Public UTC timelocks</td></tr>
                 <tr><th scope="row" data-i18n="cap.custody">Master key custody</th><td data-i18n="cap.custodyVal">Dealerless MPC · Proactive reshare</td></tr>
               </tbody>
             </table>

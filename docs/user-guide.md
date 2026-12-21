@@ -225,8 +225,8 @@ rta-cli gov reveal "${trust[@]}" "${proposal[@]}" --url "$URL" --key relay.json 
 ### 2.2 Monotonic Wall-Clock Consensus, Admission Control & Priority Revocation
 
 - **Decoupled Block Height & Physical Wall-Clock Slots**: Simplex block `height` increases contiguously by one (`1, 2, 3, ...`), while finalized BFT timestamps (`timestamp_unix_ms`) determine 2-second physical wall slots. Idle intervals may skip wall slots and burst traffic may finalize multiple blocks within one slot without distorting protocol cooldown windows (`14 days` L1 validator / `28 days` L2 threshold signer) or `StrongBeacon` rounds.
-- **Unthrottled Priority Revocation**: Emergency certificate and agent credential revocations (`POST /acme/revoke-cert`, `POST /pki/iccsa/revoke`) execute through a dedicated priority lane exempt from ordinary block admission limits, immediately updating dual CRLs (`/pki/crl.pem`, `/pki/root-crl.pem`), sorted MTC revocation ranges, and RFC 9773 ARI renewal hints.
-- **Standard Enterprise ACME EAB**: Automated ACME clients (`certbot`, `caddy`, `acme.sh`, `cert-manager`) can enroll via RFC 8555 §7.3.4 External Account Binding (`externalAccountBinding`, `HS256`) without holding custom credentials on individual web servers.
+- **Priority revocation** bypasses the gateway’s ordinary block rate limit. Use `POST /acme/revoke-cert` for certificates and `POST /pki/iccsa/revoke` for agent identities. Check the issuing CA’s CRL for X.509 leaves, the signed revocation feed for MTCs and the credential bound to the identity URI for agents.
+- **External Account Binding** (`HS256`) links a new ACME account to enterprise credentials. Check that your client can submit an `ML-DSA-65` CSR even if it uses an `ES256` account key.
 
 
 ### 2.3 Irreversible Quantum Ratchet (`pq_lock`) & Lockout Guards
@@ -333,7 +333,7 @@ The host of a `uri` SAN must be a DNS name validated in the same order (e.g. `sp
 5. **`POST /acme/authz/{id}`** → deploy the `http-01` file (`/.well-known/acme-challenge/{token}` containing `{token}.{thumbprint}`) or the `dns-01` TXT record (`_acme-challenge.{base_domain}` containing `base64url(SHA256(keyAuth))`) → **`POST /acme/chall/{id}`**: CAA is checked first (`urn:ietf:params:acme:error:caa` if issuance is forbidden), then the 13 dACME replicas validate in parallel (no global lock is held during network I/O; only `pending` authorizations can be triggered).
 6. **`POST /acme/finalize/{id}`** submits an `ML-DSA-65` DER CSR. The node checks that the CAA result is at most 8 hours old → runs a read-only check of the `Gas` balance or EAB sponsor (`2 Gas` for short-lived `mtc`/`mtc-track-b`, `80 Gas` for X.509 `shortlived`, `120 Gas` for 90-day X.509) → either appends `AppendMtcLogEntry` + gathers external Mirror Cosigner `CosignedSubtree` signatures (`mtc` / `mtc-track-b`, failing closed on Track A if mirror quorum `< 2`) or signs `9-of-13` threshold X.509 → settles the certificate record, ownership, identity bindings and fee atomically in **one block**. A failed signature or mirror quorum shortage charges nothing and leaves no "ghost" record. The response includes `certificate`, `qtnSerialHex`, `qtnAriCertId` (RFC 9773 DER `AKI` + minimal-DER serial) and `qtnFeeReceipt`.
 7. **`GET /acme/renewal-info/{qtnAriCertId}`** (RFC 9773 ARI): an active certificate gets a suggested window at 2/3 of its lifetime (with `Retry-After: 21600`); **once revoked, the window immediately becomes `[now, now + 1h]`**.
-8. **`POST /acme/revoke-cert`**: reason codes are limited to `0, 1, 3, 4, 5, 9` (`badRevocationReason` otherwise). The revocation is applied and journaled first, is **never blocked by billing or the block rate**, and the CRL is rebuilt afterwards.
+8. **`POST /acme/revoke-cert`** accepts reason codes `0, 1, 3, 4, 5, 9` and returns `badRevocationReason` for other values. The gateway journals the revocation before updating ARI. It re-signs the issuing CA’s CRL for traditional X.509 leaves and updates the track’s signed revocation status for MTCs.
 9. **`POST /acme/key-change`** (RFC 8555 §7.3.5): a nested inner JWS upgrades an `ES256` account to `ML-DSA-65` without losing state (add `"pqLock": true` to the inner payload to enable the irreversible quantum ratchet at the same time).
 
 A complete runnable Python example (with `ML-DSA-65`, `ES256`, `EAB`, wildcard `DNS-01`, CAA, `keyChange`, `mTLS`, revocation, staking rewards and account proofs) is in [`scripts/e2e_acme_client.py`](../scripts/e2e_acme_client.py).
@@ -356,7 +356,7 @@ curl -s http://127.0.0.1:18880/pki/crl.pem      -o crl.pem
 curl -s http://127.0.0.1:18880/pki/root-crl.pem -o root-crl.pem
 ```
 
-Both CRLs carry a 7-day `nextUpdate`. They are re-signed on every revocation and whenever they are fetched more than 3.5 days after the last signature; `cRLNumber` increases monotonically.
+Each CRL has a seven-day validity period. When serving a CRL, the gateway refreshes each list that is at least 3.5 days old. Each signature advances `cRLNumber`.
 
 ---
 

@@ -29,7 +29,7 @@ Rootance 定位为一条**去中心化、经济自持续的后量子 PKI 主权�
 - **不可伪造的 `<= 100 天` 有效期红线**：X.509 叶证书默认 **90 天**（`3,888,000` 个 2 秒块；CQRP 短期配置为 7 天），IETF PLANTS MTC 配置（`mtc` / `mtc-track-b`）强制执行承诺于 `MTCLogEntry` 内的 7 天短期边界，并由带时钟锚定的 12 步 PLANTS 验证器（`verify_mtc_certificate`）严格核验。
 - **CA/B BR §7.1 序列号熵值**：16 字节正整数序列号，含 **126 bit** CSPRNG 输出（下限 64 bit）。网关签发的证书直接使用网关 CSPRNG；链上交易申请的证书由出块者 CSPRNG 种子派生序列号（`SHA3-256("QTN-TX-SERIAL-V7|" || block_entropy || tx_index)`），出块前不可预测，重放区块时可复现。
 - **含首尾的有效期计算**：`notAfter = notBefore + 天数 × 86,400 − 1 秒`（RFC 5280 / BR §1.6.1 同时计入首尾两端），因此 7 天 profile 恰为 604,800 秒（符合 BR 短期证书定义），90 天叶证书也严格低于 100 天上限。
-- **吊销基础设施**：叶证书 CDP 指向签发 CA 的 CRL（`/pki/crl.pem`）；ICA 证书的 CDP 指向**根 CA 签发的 CRL**（`/pki/root-crl.pem`），中间 CA 本身因此可被吊销。两份 CRL 在每次吊销时以及 7 天 `nextUpdate` 过半之前自动重签，`cRLNumber` 单调递增。订户吊销原因限定为 `{0, 1, 3, 4, 5, 9}`，`unspecified (0)` 时省略 `reasonCode` 扩展。
+- 签发 CA 签署叶证书吊销列表（`/pki/crl.pem`），根 CA 签署 CA 证书吊销列表（`/pki/root-crl.pem`）。订户吊销原因码限定为 `{0, 1, 3, 4, 5, 9}`。原因码为 `0` 时省略 `reasonCode` 扩展。
 - **CAA（RFC 8659）**：在挑战验证前通过配置的解析器检查（处理 CNAME/别名链、`issue` / `issuewild`、critical 标志），签发时要求检查结果不超过 8 小时（BR §3.2.2.8）。当前原型阶段为单一视点。
 - **独立第三方镜像共签与 C2SP Profile（`draft-ietf-plants-merkle-tree-certs`）**：`MtcCheckpoint` 与 Standalone MTC 在 `"subtree/v1\n\0"` 域上强制要求 `CA Cosigner` + `>= 2` 独立外部 `0x06` `ML-DSA-44` Mirror Cosigner 协签（Track A 镜像法定人数不足时严格失败关闭，并绑定 C2SP 公钥哈希 `key_id` 与镜像自身独立见证时间戳），同步提供 `< 2 µs` 验签、$O(\log R)$ 二分吊销查询的 0 签名 Landmark-Relative MTC，以及基于 Rootance IANA PEN `56555` + C2SP 日志前缀 OID `1.3.6.1.4.1.64829.2.2`（`SEQUENCE OF IA5String`）的高度 8（`8,192 B` 不可变瓦片）`C2SP tlog-tiles` 与 `c2sp.org/signed-note` 检查点。
 - **稠密 IETF PLANTS MTC 证明体积缩放（`id-alg-mtcProof = 1.3.6.1.5.5.7.6.67`）**：取代已退役的 256 层稀疏树 `CompressedSmtProof`，追加型高度 8 瓦片树按 `32 B × ⌈log₂(landmark_span)⌉` 对数缩放：
@@ -55,12 +55,12 @@ Rootance 将连续递增的 Simplex 区块高度 `height`（`1, 2, 3, ...`）与
 ### 2.2 独立优先吊销通道与限流豁免
 
 - **永不阻塞的紧急吊销**：私钥泄露后的证书与身份吊销（`RevokeCert`、`POST /acme/revoke-cert`、`POST /pki/iccsa/revoke`）属于协议级公共安全红线。网关吊销请求通过独立优先通道写入 `SystemOp::RevokeCertRecord`，豁免常规区块限流与 `MAX_PENDING_SYSTEM_OPS` 队列积压上限。
-- **双层 CRL 与有序区间即时刷新**：终端实体证书的 CDP 指向签发 CA CRL（`/pki/crl.pem`），签发 CA 自身的 CDP 指向根 CA 签名的根 CRL（`/pki/root-crl.pem`）。任一吊销确认后（以及 7 天 `nextUpdate` 周期过半前），双层 CRL 均自动递增 `cRLNumber` 并重新门限签发。
+- 通过 ACME 吊销传统 X.509 叶证书时，签发 CA 会重签其 CRL。吊销 MTC 时，网关更新对应轨道的签名吊销状态。读取任一 CRL 时，网关会检查两份列表并刷新已满 3.5 天的列表。每次重签都会递增 `cRLNumber`，有效期为 7 天。
 
 ### 2.3 标准 ACME EAB 与企业自动化集成
 
-- **零客户端改造**：标准 ACME v2 客户端（`certbot`、`acme.sh`、`caddy`、`cert-manager`）可直接接入 `/acme/directory`。
-- **RFC 8555 外部账户绑定（`HS256` EAB）**：企业与自动化运维流水线可通过标准 RFC 8555 §7.3.4 EAB 或链上 `COSE_Sign1` Passkey 账户（`ML-DSA-65` `COSE -49` / `ES256` `COSE -7`）完成授权准入，将组织级运维授权与底层共识状态机清晰解耦。
+- ACME 客户端通过 `/acme/directory` 发现端点，用 `ES256` 或 `ML-DSA-65` 签署账户请求。即使账户采用 `ES256`，最终签发仍要求提交由订户的 `ML-DSA-65` 密钥签署的 PKCS#10 CSR。
+- 运维方可在签名的 `/acme/new-account` 请求中附带 `HS256` 外部账户绑定（EAB）。链上 Passkey 交易使用独立的 `COSE_Sign1` 接口。
 
 ---
 

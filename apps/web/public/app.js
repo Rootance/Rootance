@@ -48,7 +48,7 @@
       "cap.service": "Capability",
       "cap.spec": "Cryptographic design",
       "cap.time": "Trusted time & timelocks",
-      "cap.timeVal": "< 1 KB PQ TSA · Public UTC tlock",
+      "cap.timeVal": "Verifiable timestamps · Public UTC timelocks",
       "cap.vetkd": "Identity key derivation",
       "cap.vetkdVal": "Offline Module-MP12 PQ-vetKD",
       "cap.x509": "Threshold X.509 & ACME v2",
@@ -72,14 +72,14 @@
       "crypto.paramsTitle": "Auditable Lattice Parameters & Verifiable State Commitments",
       "crypto.revActive": "CERT ACTIVE",
       "crypto.revBtn": "Simulate revocation",
-      "crypto.revComplete": "✓ Revoked in 1 block & CRL/ARI pushed",
+      "crypto.revComplete": "✓ Revoked in 1 block · CRL and ARI updated",
       "crypto.revDoneBadge": "REVOKED · PRIORITY",
       "crypto.revIdle": "Ready · never blocked by congestion",
       "crypto.revResetBtn": "Reset drill",
       "crypto.revRunning": "Executing priority emergency revocation…",
       "crypto.revStep1": "1. Priority revoke request",
       "crypto.revStep2": "2. Exempt from rate limit",
-      "crypto.revStep3": "3. Sealed + CRL/ARI pushed",
+      "crypto.revStep3": "3. Update the issuing CA’s CRL and ARI",
       "crypto.revWallet": "CHANNEL: EMERGENCY PRIORITY · RATE-LIMIT EXEMPT",
       "crypto.smtAxis": "ACTIVE CERTIFICATES (LOG SCALE)",
       "crypto.smtDesc": "Example sizes for inclusion proofs across active certificate scales.",
@@ -169,7 +169,7 @@
       "safe.lock": "Prevent a downgrade with pq_lock",
       "safe.lockDesc": "After adding an ML-DSA-65 credential, enable pq_lock to permanently reject classical account signatures. Try it below.",
       "safe.revoke": "Priority emergency certificate revocation",
-      "safe.revokeDesc": "Emergency revocations bypass congestion limits and require no account balance, immediately updating CRL and ARI status.",
+      "safe.revokeDesc": "Try revoking an ACME X.509 leaf certificate. The request bypasses rate limits and requires no account balance.",
       "safe.title": "Security and verification",
       "skip": "Skip to content",
       "tool.caa": "DNS CAA generator",
@@ -227,7 +227,7 @@
       "cap.service": "核心能力",
       "cap.spec": "密码学架构规格",
       "cap.time": "可信时间与时间锁",
-      "cap.timeVal": "< 1 KB 抗量子时间戳 · UTC 公开时间锁",
+      "cap.timeVal": "可验证时间戳 · UTC 公开时间锁",
       "cap.vetkd": "按身份机密密钥派生",
       "cap.vetkdVal": "离线 Module-MP12 PQ-vetKD",
       "cap.x509": "门限 X.509 与 ACME v2",
@@ -251,14 +251,14 @@
       "crypto.paramsTitle": "公开可审计格密码参数与可验证状态承诺",
       "crypto.revActive": "证书生效中",
       "crypto.revBtn": "模拟紧急吊销",
-      "crypto.revComplete": "✓ 已在单区块内完成吊销并推送 CRL/ARI",
+      "crypto.revComplete": "✓ 已在单个区块内完成吊销，CRL 和 ARI 已更新",
       "crypto.revDoneBadge": "已紧急吊销 · 优先通道",
       "crypto.revIdle": "就绪 · 绝不受队列拥堵阻碍",
       "crypto.revResetBtn": "重置演练",
       "crypto.revRunning": "正在通过优先通道执行紧急吊销…",
       "crypto.revStep1": "1. 发起紧急吊销",
       "crypto.revStep2": "2. 豁免拥堵限流",
-      "crypto.revStep3": "3. 入块并推送 CRL/ARI",
+      "crypto.revStep3": "3. 更新签发 CA 的 CRL 和续期信息（ARI）",
       "crypto.revWallet": "通道状态：紧急吊销优先队列 · 豁免拥堵限流",
       "crypto.smtAxis": "全网同时活跃证书规模（对数刻度）",
       "crypto.smtDesc": "不同活跃证书规模下的路径压缩包含证明体积示例。",
@@ -325,7 +325,7 @@
       "race.scale100m": "1 亿张规模",
       "race.scale1k": "1,000 张规模",
       "race.scale1m": "100 万张规模",
-      "race.srDone": "模拟完成：Rootance MTC 包含证明仅 <class 'bytes'> 字节（1 个数据包），传统后量子 X.509 证书链则需 14 个数据包与额外往返。",
+      "race.srDone": "模拟完成。Rootance MTC 包含证明为 {bytes} 字节，占 1 个数据包。传统后量子 X.509 证书链需要 14 个数据包和一次额外往返。",
       "race.stalled": "触发 TCP 窗口限流，等待第 2 轮往返…",
       "race.sub": "选择活跃证书规模，对比示例后量子 X.509 证书链与 Rootance MTC 包含证明的数据量（不含其他握手字段与网络波动）。",
       "race.title": "TLS 握手证明体积模拟",
@@ -348,7 +348,7 @@
       "safe.lock": "用 pq_lock 防止算法降级",
       "safe.lockDesc": "添加 ML-DSA-65 凭证后，开启 pq_lock 即可永久拒绝传统账户签名。下方可交互体验单向棘轮。",
       "safe.revoke": "无门槛优先紧急吊销",
-      "safe.revokeDesc": "紧急证书吊销无需账户余额并自动豁免拥堵限流，即时更新 CRL 与 ARI 续期状态。",
+      "safe.revokeDesc": "试着吊销一张通过 ACME 签发的 X.509 叶证书。吊销请求不受常规限流影响，也无需账户余额。",
       "safe.title": "安全与可验证性",
       "skip": "跳至正文",
       "tool.caa": "DNS CAA 记录生成器",
@@ -557,6 +557,7 @@
       } else if (raceState === 'done') {
         legState.textContent = t('race.legacyDone');
         qtnState.textContent = t('race.qtnDone');
+        announceRaceComplete();
       }
     }
   }
@@ -584,7 +585,6 @@
       buildTrackSegments(qtnTrack, RTA_PACKETS, 'rta', cfg.fillPct);
       raceState = 'done';
       renderHandshakeText();
-      announceRaceComplete();
       return;
     }
 
@@ -642,7 +642,6 @@
           if (i === LEGACY_PACKETS - 1) {
             raceState = 'done';
             renderHandshakeText();
-            announceRaceComplete();
           }
         }, delay)
       );
