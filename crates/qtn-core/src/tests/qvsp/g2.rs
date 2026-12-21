@@ -1191,3 +1191,209 @@ fn qvsp_g2_dacme_handover_resamples_at_effective_height() {
         }
     }
 }
+
+#[test]
+fn qvsp_g2_aborted_reshare_consumes_mandate_and_unblocks_replacement() {
+    use crate::{
+        committee::CommitteeEpochPhase,
+        threshold::{Roster, RotationConsent},
+    };
+    let (mut c, u) = boot();
+    let slot = Slot::Ica;
+    let target = c.committee_epochs[&slot].members.clone();
+    let action = Sys::AuthorizeCommitteeMandate {
+        key_slot: slot,
+        target_members: target.clone(),
+        new_threshold: 2,
+        mandate_ttl_ms: 7 * DAY_MS,
+        source_epoch: 1,
+    };
+    let p1 = open(&mut c, &u, 1, action.clone());
+    let endorsed = tx(
+        &c,
+        &u[5],
+        Cmd::SubmitTrackAComplianceReview {
+            proposal: p1.clone(),
+            endorsed: true,
+        },
+    );
+    step(&mut c, vec![endorsed]).unwrap();
+    execute(&mut c, &u, &p1);
+    let g = schedule(&c);
+    let [d, r] = ActiveCommitteeMandate::keys(g, slot).unwrap();
+    let original = ActiveCommitteeMandate::verify(
+        g,
+        slot,
+        1,
+        &target,
+        2,
+        None,
+        c.last_block_timestamp_ms,
+        c.app_row(&d).unwrap(),
+        c.app_row(&r).unwrap(),
+    )
+    .unwrap();
+    let mut consent = RotationConsent {
+        transport: (1..=3)
+            .map(|i| {
+                (
+                    i,
+                    qtn_zk::ml_kem_768_keygen_from_seed([i as u8 + 16; 32], [i as u8 + 25; 32])
+                        .0
+                        .to_vec()
+                        .into(),
+                )
+            })
+            .collect(),
+        pairs: Default::default(),
+        reserve_digest: [7; 32].into(),
+        old_votes: Default::default(),
+        joining_votes: Default::default(),
+        pair_versions: Default::default(),
+    };
+    let id = consent
+        .rotation_id(
+            &c.chain_id,
+            1,
+            &Roster {
+                state: &c.committee_epochs[&slot],
+                registrations: &c.l2_signers,
+            },
+            &target,
+            2,
+        )
+        .unwrap();
+    for i in 1..=3 {
+        let sk = ml_dsa_65::KG::keygen_from_seed(&[60 + i as u8; 32])
+            .1
+            .into_bytes();
+        let vote = |purpose| crate::p2p_node::sign_threshold_vote(i, purpose, &id, &sk).unwrap();
+        consent.old_votes.insert(i, vote("Rotation"));
+        consent.joining_votes.insert(i, vote("JoinRotation"));
+    }
+    let start = g0::tx(
+        &c,
+        &u[0],
+        nonce(&c, &u[0]),
+        SystemPrimitivePayload::ProposeCommitteeRotation {
+            key_slot: slot,
+            target_members: target.clone(),
+            new_threshold: 2,
+            consent: Some(consent),
+        },
+    );
+    let mut peer = cold(&c);
+    replay(&mut c, &mut peer, vec![start]);
+    // Time out the dealing phase and abort via AdvanceResharePhase.
+    c.committee_epochs
+        .get_mut(&slot)
+        .unwrap()
+        .pending_reshare
+        .as_mut()
+        .unwrap()
+        .phase = CommitteeEpochPhase::Dealing {
+        deadline_height: c.height,
+    };
+    let snap = c.export_ledger_snapshot();
+    c.restore_ledger_snapshot(snap).unwrap();
+    let mut peer = cold(&c);
+    let abort = g0::tx(
+        &c,
+        &u[0],
+        nonce(&c, &u[0]),
+        SystemPrimitivePayload::AdvanceResharePhase {
+            key_slot: slot,
+            rotation_id: id,
+        },
+    );
+    replay(&mut c, &mut peer, vec![abort]);
+    assert!(cold(&c).committee_epochs[&slot].pending_reshare.is_none());
+    assert!(ActiveCommitteeMandate::verify(
+        g,
+        slot,
+        1,
+        &target,
+        2,
+        Some(id),
+        c.last_block_timestamp_ms,
+        c.app_row(&d).unwrap(),
+        c.app_row(&r).unwrap(),
+    )
+    .is_err());
+    // Replacement mandate must succeed immediately before original.expires_ms.
+    assert!(c.last_block_timestamp_ms < original.expires_ms);
+    let p2 = open(&mut c, &u, 2, action);
+    let endorsed2 = tx(
+        &c,
+        &u[5],
+        Cmd::SubmitTrackAComplianceReview {
+            proposal: p2.clone(),
+            endorsed: true,
+        },
+    );
+    step(&mut c, vec![endorsed2]).unwrap();
+    execute(&mut c, &u, &p2);
+    let replacement = ActiveCommitteeMandate::verify(
+        g,
+        slot,
+        1,
+        &target,
+        2,
+        None,
+        c.last_block_timestamp_ms,
+        c.app_row(&d).unwrap(),
+        c.app_row(&r).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(replacement.proposal_id, 2);
+
+    // Filtered Simplex block building must reject (not abort on) a malformed
+    // CompleteGovCredentialRotation targeting SystemAuthority.
+    let bad_rot = g0::tx(
+        &c,
+        &u[6],
+        nonce(&c, &u[6]),
+        SystemPrimitivePayload::Qvsp {
+            request: Box::new(QvspRequest {
+                target: g.table("config").unwrap(),
+                action: QvspAction::GovernanceV1 {
+                    command: Box::new(Cmd::CompleteGovCredentialRotation {
+                        proposal: p2,
+                        credentials: vec![],
+                    }),
+                },
+                read_collections: vec![],
+                projection: Default::default(),
+                max_debit_gas: 10,
+            }),
+        },
+    );
+    let valid_tx = g0::tx(
+        &c,
+        &u[7],
+        nonce(&c, &u[7]),
+        SystemPrimitivePayload::TransferQtn {
+            to: u[6].0,
+            amount_uqtn: 1,
+        },
+    );
+    let outcome = c
+        .prepare_simplex_block_filtered_with_randao(
+            AccountId::GATEWAY_PROPOSER,
+            c.height + 1,
+            c.last_block_timestamp_ms + 2000,
+            1,
+            [9; 32],
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![bad_rot.clone(), valid_tx.clone()],
+            false,
+        )
+        .unwrap();
+    assert_eq!(outcome.rejected_txs.len(), 1);
+    assert_eq!(outcome.rejected_txs[0].0, bad_rot.signing_digest());
+    assert_eq!(outcome.accepted_txs.len(), 1);
+    assert_eq!(outcome.accepted_txs[0].signing_digest(), valid_tx.signing_digest());
+}

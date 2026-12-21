@@ -484,6 +484,12 @@ pub(crate) fn verify_authorization<'a>(
     };
     let mut seen = BTreeSet::new();
     let mut components = BTreeSet::new();
+    if let Some(cred) = account(&tx.sender).and_then(|a| a.credentials.get(&tx.cred_id)) {
+        seen.insert(Hash256::from(Sha256::digest(&cred.public_key_bytes)));
+        for k in cred.subkeys() {
+            components.insert(Hash256::from(Sha256::digest(k)));
+        }
+    }
     for (i, claim) in p.co_signers.iter().enumerate() {
         let a = account(&claim.account).ok_or("unbound QVSP co-signer account")?;
         let cred = a

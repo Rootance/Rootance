@@ -117,3 +117,43 @@ pub(crate) fn transition_mandate(
     rows.insert(r, v);
     Ok(())
 }
+
+pub(crate) fn abort_mandate(
+    g: G2Schedule,
+    rows: &mut OverlayMap<'_, Hash256, AppValue>,
+    pos: Position,
+    slot: Slot,
+    rotation: ByteArray<32>,
+) -> Result<(), String> {
+    if *rotation == [0; 32] {
+        return Ok(());
+    }
+    let [k, r] = ActiveCommitteeMandate::keys(g, slot)?;
+    let (Some(desc), Some(old)) = (rows.get(&k), rows.get(&r)) else {
+        return Ok(());
+    };
+    let (AppValue::Collection(c), AppValue::Record(record)) = (desc, old) else {
+        return Err("invalid mandate".into());
+    };
+    let mut m: ActiveCommitteeMandate = governance::decode(&record.record.body)?;
+    if m.rotation != rotation || m.consumed {
+        return Ok(());
+    }
+    m.consumed = true;
+    let v = system_row(
+        &c.spec,
+        &[slot.tag_byte()],
+        record
+            .record
+            .seq_no
+            .checked_add(1)
+            .ok_or("mandate version overflow")?,
+        encode(&m)?,
+        pos,
+    )?;
+    if v.bond() != old.bond() {
+        return Err("mandate reserve mismatch".into());
+    }
+    rows.insert(r, v);
+    Ok(())
+}

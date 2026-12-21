@@ -159,7 +159,7 @@ impl QuantumTrustChain {
                 | SystemPrimitivePayload::SetGuardianRecovery { .. }
                 | SystemPrimitivePayload::RevokePasskey { .. } => Some([Some(tx.sender), None]),
                 SystemPrimitivePayload::Qvsp { request } if request.rotation_keys().is_some() => {
-                    Some([Some(request.target.ns_owner.account()?), None])
+                    Some([request.target.ns_owner.account().ok(), None])
                 }
                 SystemPrimitivePayload::ExecuteAccountRecovery {
                     recovery_target, ..

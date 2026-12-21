@@ -108,6 +108,7 @@ impl ExecutionOverlay<'_> {
             payload,
             SystemPrimitivePayload::ProposeCommitteeRotation { .. }
                 | SystemPrimitivePayload::RespondReshareComplaint { .. }
+                | SystemPrimitivePayload::AdvanceResharePhase { .. }
                 | SystemPrimitivePayload::ActivateResharedEpoch { .. }
                 | SystemPrimitivePayload::ReplenishVetKdPerturbationPool { .. }
         );

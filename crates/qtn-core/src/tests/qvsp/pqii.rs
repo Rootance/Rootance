@@ -663,3 +663,246 @@ fn qvsp_q4_bound_es256_raw_guard_and_inactive_rp() {
     replay(&mut c, &mut r, vec![put]);
     replica(&c);
 }
+
+#[test]
+fn qvsp_sender_credential_deduplicates_cosigner_and_raw_subkeys() {
+    let (mut c, u) = setup();
+    let a = &u[0];
+    let b = &u[1];
+    let a_pk = c.accounts[&a.0].credentials["k"].public_key_bytes.clone();
+    let a_pk_hash = ByteArray::new(<[u8; 32]>::from(Sha256::digest(&a_pk)));
+    // Bind A's physical key onto B as a second credential, and also add a hybrid
+    // device onto A so we can test hybrid-sender vs standalone-ML-DSA raw subkey.
+    let hybrid = Device::new(23);
+    let hybrid_pq: Vec<u8> = hybrid.cred.public_key_bytes[33..1985].to_vec();
+    let hybrid_pq_hash = ByteArray::new(<[u8; 32]>::from(Sha256::digest(&hybrid_pq)));
+    let mut add_hybrid = tx(
+        &c,
+        a,
+        P::RotateOrAddPasskey {
+            new_cred: PasskeyCredential {
+                cred_id: "hyb".into(),
+                ..hybrid.cred.clone()
+            },
+            enable_pq_lock: true,
+        },
+    );
+    let mut hybrid_named = Device::new(23);
+    hybrid_named.cred.cred_id = "hyb".into();
+    add_hybrid.qvsp_witness = Some(QvspAuthWitnessBundle {
+        recovery_pops: vec![hybrid_named.sign(POP_CONTEXT, &add_hybrid.signing_digest())],
+        ..Default::default()
+    });
+    let add_dup = tx(
+        &c,
+        b,
+        P::RotateOrAddPasskey {
+            new_cred: PasskeyCredential {
+                cred_id: "dup".into(),
+                alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                public_key_bytes: a_pk.clone(),
+                webauthn_rp_id_sha256: None,
+            },
+            enable_pq_lock: true,
+        },
+    );
+    let create_kofn = a.sign(&c, c.accounts[&a.0].tx_nonce + 2, a.request("kofn", 0, create(0)));
+    let create_raw = a.sign(&c, c.accounts[&a.0].tx_nonce + 3, a.request("raw", 0, create(0)));
+    let create_hyb = a.sign(&c, c.accounts[&a.0].tx_nonce + 4, a.request("hyb", 0, create(0)));
+    step(&mut c, vec![add_hybrid, add_dup, create_kofn, create_raw, create_hyb]).unwrap();
+    let policy_kofn = a.sign(
+        &c,
+        c.accounts[&a.0].tx_nonce + 1,
+        a.request(
+            "kofn",
+            2,
+            QvspAction::UpdateAppPolicy {
+                policy: CollectionPolicy {
+                    write: VerifyGuard {
+                        nodes: vec![
+                            GuardNode::AccountSigned {
+                                subject: SubjectRef::PinnedAccount { account: a.0 },
+                                require_pq: true,
+                            },
+                            GuardNode::AccountSigned {
+                                subject: SubjectRef::PinnedAccount { account: b.0 },
+                                require_pq: true,
+                            },
+                            GuardNode::ThresholdKOfN {
+                                k: 2,
+                                children: vec![0, 1],
+                            },
+                        ],
+                    },
+                    revoke_or_delete: None,
+                    veto: None,
+                    vetkd_read_guard: None,
+                },
+            },
+        ),
+    );
+    let policy_raw = a.sign(
+        &c,
+        c.accounts[&a.0].tx_nonce + 2,
+        a.request(
+            "raw",
+            3,
+            QvspAction::UpdateAppPolicy {
+                policy: CollectionPolicy {
+                    write: VerifyGuard {
+                        nodes: vec![
+                            GuardNode::AccountSigned {
+                                subject: SubjectRef::PinnedAccount { account: a.0 },
+                                require_pq: true,
+                            },
+                            GuardNode::RawKeySigned {
+                                alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                                key_source: RawKeySource::PinnedDigest {
+                                    pubkey_sha256: a_pk_hash,
+                                },
+                                require_webauthn_rp_id: None,
+                            },
+                            GuardNode::AllOf {
+                                children: vec![0, 1],
+                            },
+                        ],
+                    },
+                    revoke_or_delete: None,
+                    veto: None,
+                    vetkd_read_guard: None,
+                },
+            },
+        ),
+    );
+    let policy_hyb = a.sign(
+        &c,
+        c.accounts[&a.0].tx_nonce + 3,
+        a.request(
+            "hyb",
+            4,
+            QvspAction::UpdateAppPolicy {
+                policy: CollectionPolicy {
+                    write: VerifyGuard {
+                        nodes: vec![
+                            GuardNode::AccountSigned {
+                                subject: SubjectRef::PinnedAccount { account: a.0 },
+                                require_pq: true,
+                            },
+                            GuardNode::RawKeySigned {
+                                alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                                key_source: RawKeySource::PinnedDigest {
+                                    pubkey_sha256: hybrid_pq_hash,
+                                },
+                                require_webauthn_rp_id: None,
+                            },
+                            GuardNode::AllOf {
+                                children: vec![0, 1],
+                            },
+                        ],
+                    },
+                    revoke_or_delete: None,
+                    veto: None,
+                    vetkd_read_guard: None,
+                },
+            },
+        ),
+    );
+    step(&mut c, vec![policy_kofn, policy_raw, policy_hyb]).unwrap();
+
+    // 1. A (sender) + B co-signing with A's key ("dup") must be rejected.
+    let mut req = a.request("kofn", 2, QvspAction::PutAppRecord { value: input(0, 1) });
+    req.target.expected_policy_seq = 2;
+    req.projection.co_signers.push(AccountCoSignerClaim {
+        account: b.0,
+        cred_id: "dup".into(),
+    });
+    let mut dup_co = a.sign(&c, c.accounts[&a.0].tx_nonce + 1, req);
+    let sig = a
+        .1
+        .try_sign_with_seed(&[1; 32], &dup_co.signing_digest(), ACCOUNT_SIGNATURE_CONTEXT)
+        .unwrap()
+        .to_vec();
+    dup_co.qvsp_witness = Some(QvspAuthWitnessBundle {
+        co_signatures: vec![sig.into()],
+        ..Default::default()
+    });
+    assert!(step(&mut c, vec![dup_co]).is_err());
+
+    // 2. A (sender) + B co-signing with B's distinct key ("k") succeeds.
+    let mut req = a.request("kofn", 2, QvspAction::PutAppRecord { value: input(0, 1) });
+    req.target.expected_policy_seq = 2;
+    req.projection.co_signers.push(AccountCoSignerClaim {
+        account: b.0,
+        cred_id: "k".into(),
+    });
+    let mut ok_co = a.sign(&c, c.accounts[&a.0].tx_nonce + 1, req);
+    let sig = b
+        .1
+        .try_sign_with_seed(&[2; 32], &ok_co.signing_digest(), ACCOUNT_SIGNATURE_CONTEXT)
+        .unwrap()
+        .to_vec();
+    ok_co.qvsp_witness = Some(QvspAuthWitnessBundle {
+        co_signatures: vec![sig.into()],
+        ..Default::default()
+    });
+    let mut r = replica(&c);
+    replay(&mut c, &mut r, vec![ok_co]);
+
+    // 3. A (sender) reusing its own key in raw_signers must be rejected.
+    let mut req = a.request("raw", 3, QvspAction::PutAppRecord { value: input(0, 2) });
+    req.target.expected_policy_seq = 2;
+    req.projection.raw_signers.push(RawKeySignerClaim {
+        alg: CosePasskeyAlg::MlDsa65PostQuantum,
+        pubkey_sha256: a_pk_hash,
+        rp_id_sha256: None,
+    });
+    let mut dup_raw = a.sign(&c, c.accounts[&a.0].tx_nonce + 1, req);
+    let sig = a
+        .1
+        .try_sign_with_seed(&[3; 32], &dup_raw.signing_digest(), RAW_SIGNATURE_CONTEXT)
+        .unwrap()
+        .to_vec();
+    dup_raw.qvsp_witness = Some(QvspAuthWitnessBundle {
+        raw_witnesses: vec![RawKeyWitness {
+            public_key: a_pk,
+            signature: sig.into(),
+        }],
+        ..Default::default()
+    });
+    assert!(step(&mut c, vec![dup_raw]).is_err());
+
+    // 4. Hybrid sender ("hyb") reusing its embedded ML-DSA-65 subkey in raw_signers must be rejected.
+    let mut req = a.request("hyb", 4, QvspAction::PutAppRecord { value: input(0, 3) });
+    req.target.expected_policy_seq = 2;
+    req.projection.raw_signers.push(RawKeySignerClaim {
+        alg: CosePasskeyAlg::MlDsa65PostQuantum,
+        pubkey_sha256: hybrid_pq_hash,
+        rp_id_sha256: None,
+    });
+    let mut dup_sub = SignedPasskeyTx {
+        chain_id: c.chain_id.clone(),
+        sender: a.0,
+        cred_id: "hyb".into(),
+        nonce: c.accounts[&a.0].tx_nonce + 1,
+        payload: P::Qvsp {
+            request: Box::new(req),
+        },
+        signature: ByteBuf::new(),
+        qvsp_witness: None,
+    };
+    let digest = dup_sub.signing_digest();
+    dup_sub.signature = hybrid_named.sign(PRIMARY_CONTEXT, &digest);
+    let raw_sig = hybrid_named
+        .pq
+        .try_sign_with_seed(&[4; 32], &digest, RAW_SIGNATURE_CONTEXT)
+        .unwrap()
+        .to_vec();
+    dup_sub.qvsp_witness = Some(QvspAuthWitnessBundle {
+        raw_witnesses: vec![RawKeyWitness {
+            public_key: hybrid_pq.into(),
+            signature: raw_sig.into(),
+        }],
+        ..Default::default()
+    });
+    assert!(step(&mut c, vec![dup_sub]).is_err());
+}

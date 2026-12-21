@@ -809,10 +809,26 @@ impl QuantumTrustChain {
                 }
                 // Abort the compromised resharing attempt so fresh polynomials are used after
                 // ejecting the slashed party (preserving zero-leakage mobile-adversary secrecy).
+                let aborted = state.pending_reshare.take();
+                if let (Some(g), Some(rotation)) = (
+                    staged.qvsp.and_then(|q| q.g2_at(new_height)),
+                    aborted.and_then(|s| s.rotation_id),
+                ) {
+                    crate::qvsp::abort_mandate(
+                        g,
+                        &mut staged.maps.apps,
+                        crate::qvsp::Position {
+                            height: new_height,
+                            ordinal: tx_index.try_into().map_err(|_| "ordinal overflow")?,
+                            timestamp_ms: timestamp_unix_ms,
+                        },
+                        key_slot,
+                        rotation,
+                    )?;
+                }
                 if let Some(c) = staged.accounting.ceremonies.get_mut(&key_slot) {
                     c.passed_rotation = None;
                 }
-                state.pending_reshare = None;
             }
             SystemPrimitivePayload::AdvanceResharePhase { key_slot, .. } => {
                 tx_dirty.committee_epochs.insert(key_slot);
@@ -829,10 +845,26 @@ impl QuantumTrustChain {
                             .ok_or("accumulate window overflow")?,
                     };
                 } else {
+                    let aborted = state.pending_reshare.take();
+                    if let (Some(g), Some(rotation)) = (
+                        staged.qvsp.and_then(|q| q.g2_at(new_height)),
+                        aborted.and_then(|s| s.rotation_id),
+                    ) {
+                        crate::qvsp::abort_mandate(
+                            g,
+                            &mut staged.maps.apps,
+                            crate::qvsp::Position {
+                                height: new_height,
+                                ordinal: tx_index.try_into().map_err(|_| "ordinal overflow")?,
+                                timestamp_ms: timestamp_unix_ms,
+                            },
+                            key_slot,
+                            rotation,
+                        )?;
+                    }
                     if let Some(c) = staged.accounting.ceremonies.get_mut(&key_slot) {
                         c.passed_rotation = None;
                     }
-                    state.pending_reshare = None;
                 }
             }
             SystemPrimitivePayload::CommitResharedEpoch {
