@@ -55,6 +55,8 @@ flowchart TB
 
 `HeadMeta` 在 `U64(3,0)` 读取旧版单值锚点。新写入超过 1 MiB 时，该键保存 `MAUX` 和大端 32 位总长度，分块从 `U64(3,1)` 开始，每块最多 1 MiB，总计最多 64 MiB，同步时一并清除多余旧块。恢复先把 MTC 日志物理尾部截至已提交序号，再从锚点重放后缀。核对两轨叶数与根后才更新共同标记。每代 `append.wal` 按帧读取。密钥库元数据 `U64(0,6)` 保存待链上确认的加密补池快照，签名转录可选键 8 保存 epoch 门限。
 
+单机网关重启时核验已保存的根 CA 和签发 CA 证书的签名、委员会公钥及签发者名称。后续签发证书与 CRL 时，沿用这些证书中已签名的主体名称。门限证书地址由 `Accounting` 的键 11 选择。旧快照重新编码时仍省略该键，保持原状态承诺。
+
 ### 2.2 已退役的旧结构与三根区块头收敛
 
 - 彻底删除 `crates/rta-core/src/merkle.rs`（旧 `accounts_root`）以及 `storage_engine.rs` 中的 `snapshot_checkpoint_key`、`ct_leaf_index_key`、`simplex_digest_key`、`block_body_key`、`archived_ct_keys`。

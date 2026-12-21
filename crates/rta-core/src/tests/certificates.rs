@@ -279,6 +279,69 @@ fn test_time_util_utc_generalized_leap_and_dynamic_ari() {
 }
 
 #[test]
+fn restored_genesis_uses_the_signed_ca_names_and_checks_the_issuer() {
+    use crate::pki_chain::GenesisCertificates;
+    use crate::x509::{
+        assemble_x509_certificate_der, build_tbs_certificate_der, compute_ski_20, CertProfile,
+        TbsCertParams,
+    };
+    use fips204::traits::Signer;
+
+    let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[11; 32]);
+    let root_pk = pk.into_bytes();
+    let ica_pk = ml_dsa_65::KG::keygen_from_seed(&[12; 32]).0.into_bytes();
+    let name = |cn: &str| DistinguishedName {
+        country: "SG".into(),
+        organization: "QuantumTrust Authority".into(),
+        common_name: cn.into(),
+    };
+    let root = name("QuantumTrust Root G1");
+    let ica = name("QuantumTrust Issuing CA G1");
+    let signed = |issuer, subject, subject_pk, profile| {
+        let tbs = build_tbs_certificate_der(&TbsCertParams {
+            serial_be: vec![7; 16],
+            issuer,
+            subject,
+            not_before_utc: "251201000000Z".into(),
+            not_after_utc: "301201000000Z".into(),
+            subject_pk,
+            issuer_ski: compute_ski_20(&root_pk),
+            profile,
+            dns_sans: vec![],
+            email_sans: vec![],
+            uri_sans: vec![],
+            crl_dp_url: None,
+            ca_issuers_url: None,
+        });
+        assemble_x509_certificate_der(&tbs, &sk.try_sign(&tbs, b"").unwrap())
+    };
+    let intermediate = CertProfile::IntermediateCa { path_len: 0 };
+    let mut certs = GenesisCertificates {
+        root_cert_der: signed(
+            root.clone(),
+            root.clone(),
+            root_pk,
+            CertProfile::RootCa { path_len: 1 },
+        ),
+        ica_cert_der: signed(root.clone(), ica.clone(), ica_pk, intermediate),
+    };
+    let restored = certs.verify(&root_pk, &ica_pk).unwrap();
+    assert_eq!(restored.root_dn.to_der(), root.to_der());
+    assert_eq!(restored.ica_dn.to_der(), ica.to_der());
+    assert!(certs.verify(&root_pk, &root_pk).is_err());
+    certs.ica_cert_der = signed(
+        QuantumTrustPkiBlockchain::genesis_dns().0,
+        ica,
+        ica_pk,
+        intermediate,
+    );
+    assert!(certs
+        .verify(&root_pk, &ica_pk)
+        .unwrap_err()
+        .contains("issuer name"));
+}
+
+#[test]
 fn test_x509_mtls_client_auth_uri_san_aia_cdp_and_pem_roundtrip() {
     use crate::x509::{
         assemble_x509_certificate_der, build_tbs_certificate_der, compute_ski_20, from_pem,

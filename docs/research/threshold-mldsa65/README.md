@@ -80,8 +80,8 @@ python3 -B docs/research/threshold-mldsa65/cumulative.py --measure "$run_dir/new
 python3 -B docs/research/threshold-mldsa65/cumulative.py "$run_dir/new.txt"
 ```
 
-1. [程序](cumulative.py)从每个提交导出 `.cargo`、`.config`、根清单、依赖锁和 `crates/`。五个快照统一覆盖为 E 的 [signing_study.rs](../../../crates/rta-mpc/tests/signing_study.rs) 与 [signing_study/](../../../crates/rta-mpc/tests/signing_study/)。A 原本没有该测试。计量器按照实际编码域校验准备调用数，并对每方出站量取最大值。生产代码、依赖锁和 ISA 配置分别取自被测提交。五版的 `traffic.rs` 文件 SHA-256 同为 `b257cf94221a7a40d81d81a02ebf0ecec68dffcbc87ba78e29681557efeef0ec`。
-2. 逐个执行 `cargo test --locked -p rta-mpc --test signing_study --no-run --message-format=json`。临时缓存仅供此次重测使用。每个版本构建后立即复制测试程序，等所有构建结束再计时。`CARGO_BUILD_JOBS=2`、`RAYON_NUM_THREADS=2`，没有并行 Cargo 进程。
+1. [程序](cumulative.py)从每个提交导出 `.cargo`、`.config`、根清单、依赖锁和 `crates/`。这五个历史提交使用原始包名 `qtn-*`。五个快照统一覆盖为 E 的 [signing_study.rs](../../../crates/rta-mpc/tests/signing_study.rs) 与 [signing_study/](../../../crates/rta-mpc/tests/signing_study/)。A 原本没有该测试。计量器按照实际编码域校验准备调用数，并对每方出站量取最大值。生产代码、依赖锁和 ISA 配置分别取自被测提交。五版的 `traffic.rs` 文件 SHA-256 同为 `b257cf94221a7a40d81d81a02ebf0ecec68dffcbc87ba78e29681557efeef0ec`。
+2. 逐个执行 `cargo test --locked -p qtn-mpc --test signing_study --no-run --message-format=json`。临时缓存仅供此次重测使用。每个版本构建后立即复制测试程序，等所有构建结束再计时。`CARGO_BUILD_JOBS=2`、`RAYON_NUM_THREADS=2`，没有并行 Cargo 进程。
 3. 四组执行顺序为 `ABCDE`、`EDCBA`、`CEADB`、`BDAEC`。每版每组仅运行一次 `traffic::timing_samples`，使用 `--test-threads=1 --nocapture --ignored --exact`。每次依次采 9、11 方单槽各 5 次，在前 3 次后各加一次四槽准备。主实验共 20 次进程调用、200 个单槽和 120 次四槽准备。所有观测均保留。
 4. [计时入口](../../../crates/rta-mpc/tests/signing_study/traffic.rs)在计时前生成标准验证通过的公开合成候选，重新分享响应。各方用内存 FIFO 通信，建立新鲜掩码库存，核对准备根。在线阶段包含真实签名许可的生成和验证、测试屏障与释放。各方最终签名字节必须逐一匹配参考值。四槽只计准备。
 5. 计时排除编译、预签名生成、候选预选、重试、驱动器转发、金库与 WAL 持久化、传输封装和账本终局。每版各阶段的发送量均排除本机回送。重测会受温度和调度影响，次数与字节数可精确核对。本文不据此推算真实签发吞吐或尾延迟。
@@ -147,7 +147,7 @@ python3 -B "$study/repair.py" --driver
 for revision in "$ref" "$fixed"; do
   (
     cd "$run_dir/$revision"
-    cargo test --locked -p rta-mpc --test signing_study --no-run --message-format=json \
+    cargo test --locked -p qtn-mpc --test signing_study --no-run --message-format=json \
       > "$run_dir/$revision.jsonl"
   )
   python3 -B "$study/repair.py" --save-binary "$run_dir/$revision.jsonl" "$run_dir/$revision.test"
@@ -169,7 +169,7 @@ python3 -B "$study/repair.py" "$run_dir/new.txt" \
 for revision in "$ref" "$fixed"; do
   (
     cd "$run_dir/$revision"
-    cargo test --locked -p rta-core -p rta-mpc -p rta-node --lib --bin rta-signer \
+    cargo test --locked -p qtn-core -p qtn-mpc -p qtn-node --lib --bin qtn-signer \
       --no-run --message-format=json > "$run_dir/$revision-driver.jsonl"
   )
   python3 -B "$study/repair.py" --driver --save-binary \
@@ -238,20 +238,20 @@ set -eu
 export CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2
 run_dir=$(mktemp -d)
 printf '%s\n' "$run_dir"
-cargo nextest run --locked -p rta-mpc --test signing_study --run-ignored ignored-only \
+cargo nextest run --locked -p qtn-mpc --test signing_study --run-ignored ignored-only \
   --no-capture -E 'test(timing_samples)' > "$run_dir/after.txt" 2>&1
 python3 -B docs/research/threshold-mldsa65/performance.py "$run_dir/after.txt"
-cargo nextest run --locked -p rta-mpc --test signing_study --run-ignored all \
+cargo nextest run --locked -p qtn-mpc --test signing_study --run-ignored all \
   --no-capture -E 'not test(timing_samples)'
 cargo check --workspace --all-targets --locked
 ```
 
 ### 复测三个阶段
 
-上面的命令用于优化版本。复测全部三个阶段时，在三个独立源码快照中分别运行 `timing_samples`，按下列顺序保存日志。基线提交尚未包含随文实验，三个快照统一使用 `28841c8c9265` 的 `crates/rta-mpc/tests/signing_study.rs` 和 `crates/rta-mpc/tests/signing_study/`。
+上面的命令用于优化版本。复测全部三个阶段时，在三个独立源码快照中分别运行 `timing_samples`，按下列顺序保存日志。基线提交尚未包含随文实验，三个快照统一使用 `28841c8c9265` 的 `crates/qtn-mpc/tests/signing_study.rs` 和 `crates/qtn-mpc/tests/signing_study/`。
 
 1. **基线版本**使用 `6e3e36c81e9b` 的生产代码，补入上述测试文件，输出 `before.txt`。
-2. **中间版**从基线快照出发，取 `28841c8c9265` 的 `crates/rta-mpc/src/active.rs` 和 `crates/rta-mpc/src/active_signing.rs`，在 `check_batch` 中保留基线的 `secret_shared_modular_interval_lt`、`and_reduce_tree_multi` 和 `popcount_le_public_multi` 三处调用，输出 `packed.txt`。
+2. **中间版**从基线快照出发，取 `28841c8c9265` 的 `crates/qtn-mpc/src/active.rs` 和 `crates/qtn-mpc/src/active_signing.rs`，在 `check_batch` 中保留基线的 `secret_shared_modular_interval_lt`、`and_reduce_tree_multi` 和 `popcount_le_public_multi` 三处调用，输出 `packed.txt`。
 3. **优化版本**直接使用 `28841c8c9265` 的生产代码及测试文件，输出 `after.txt`。
 
 在优化版本的仓库根目录，用同一临时目录内的三份日志复算对照表。

@@ -124,12 +124,35 @@ pub struct Accounting {
     #[cbor(key = 10)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vetkd_policy: Option<VetKdPolicy>,
+    /// Set at genesis. Older snapshots omit this key and retain their exact TBS bytes.
+    #[cbor(key = 11)]
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rootance_issuer_urls: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 const MAX_SPENT_RANGES: usize = 4096;
 const BUNDLE_END: u64 = 0xffff_ffff_0000_0001;
 
 impl Accounting {
+    /// CRL distribution point and CA issuers URL committed by threshold orders.
+    pub fn issuer_urls(&self) -> (&'static str, &'static str) {
+        if self.rootance_issuer_urls {
+            (
+                crate::pki_chain::DEFAULT_PUBLIC_CRL_URL,
+                crate::pki_chain::DEFAULT_PUBLIC_ICA_URL,
+            )
+        } else {
+            (
+                "https://pki.quantumtrust.network/crl.pem",
+                "https://pki.quantumtrust.network/ica.pem",
+            )
+        }
+    }
+
     pub fn bundle_spent(&self, c: &OrderContext, epoch: u64, id: u64) -> bool {
         self.spent_bundles
             .get(&(c.key_slot.tag_byte(), c.key_id, epoch))
@@ -212,6 +235,7 @@ impl Accounting {
             vetkd_epoch_used: BTreeMap::new(),
             vetkd_epoch_capacity: BTreeMap::new(),
             vetkd_policy: None,
+            rootance_issuer_urls: true,
         }
     }
     /// Returns the total authorized single-use perturbation slot capacity for `epoch` (`R2-VK-03`, `V04`).
@@ -1656,6 +1680,7 @@ impl Call {
             } => {
                 let spec = e.spec.as_ref().ok_or("missing order specification")?;
                 if c.key_slot != Slot::Ica
+                    || (spec.cdp.as_str(), spec.aia.as_str()) != usage.issuer_urls()
                     || *c.key_id != hash("IssuerKey", &Bytes::new(ica))?
                     || e.next_attempt > 12
                     || e.derivation.is_some()

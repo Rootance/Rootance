@@ -58,7 +58,10 @@ pub fn canonical_sans(
         let (scheme, rest) = u.split_once(':').ok_or("invalid URI")?;
         let scheme = scheme.to_ascii_lowercase();
         let mut value = format!("{scheme}:{rest}");
-        if let Some(r) = rest.strip_prefix("//").filter(|_| scheme != "qtn") {
+        if let Some(r) = rest
+            .strip_prefix("//")
+            .filter(|_| !crate::identity::is_account_scheme(&scheme))
+        {
             let n = r.find(['/', '?', '#']).unwrap_or(r.len());
             value = format!("{scheme}://{}{}", r[..n].to_ascii_lowercase(), &r[n..]);
         } else if scheme == "did" {
@@ -345,6 +348,7 @@ fn type_specific_identity_and_serial_domains() {
     for x in [1, 2] {
         let id = crate::account_id::AccountId::from([x; 16]);
         uri.push(format!("rta://{id}/User"));
+        uri.push(format!("qtn://{id}/User"));
     }
     let original = uri[2..].to_vec();
     canonical_sans(&mut dns, &mut email, &mut uri).unwrap();

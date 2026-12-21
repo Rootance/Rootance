@@ -23,7 +23,8 @@ REVISIONS = {
     "E": "c78840a0292ac6c1d71428925ba4911655d1a623",
 }
 ORDER = ("ABCDE", "EDCBA", "CEADB", "BDAEC")
-METER = ("crates/rta-mpc/tests/signing_study.rs", "crates/rta-mpc/tests/signing_study")
+# All five pinned trees and the meter from E predate the crate rename.
+METER = ("crates/qtn-mpc/tests/signing_study.rs", "crates/qtn-mpc/tests/signing_study")
 PATHS = (".cargo", ".config", "Cargo.toml", "Cargo.lock", "crates")
 CASE = "traffic::timing_samples"
 
@@ -42,13 +43,13 @@ def build(directory):
         export(REVISIONS["E"], METER, src)
         # A local scratch cache reuses dependencies. Force the local packages
         # to be reconsidered even when git archive preserves old mtimes.
-        for path in ("crates/rta-core/src/lib.rs", "crates/rta-mpc/src/lib.rs", METER[0]):
+        for path in ("crates/qtn-core/src/lib.rs", "crates/qtn-mpc/src/lib.rs", METER[0]):
             (src / path).touch()
         print("Building", name, revision, flush=True, file=sys.stderr)
         build_log = directory / f"{name}.jsonl"
         with build_log.open("x") as log:
             subprocess.run(
-                ["cargo", "test", "--locked", "-p", "rta-mpc", "--test", "signing_study",
+                ["cargo", "test", "--locked", "-p", "qtn-mpc", "--test", "signing_study",
                  "--no-run", "--message-format=json"],
                 cwd=src, check=True, stdout=log,
                 env=dict(os.environ, CARGO_BUILD_JOBS="2", RAYON_NUM_THREADS="2",

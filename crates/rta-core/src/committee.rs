@@ -107,6 +107,9 @@ pub const HIGH_BITS_ADJACENT_MIN_COEFFS: usize = 1_024;
 /// verification and `rta-node`'s Commonware `Signer`/`Scheme` implementation.
 pub const QTN_COMMONWARE_MLDSA65_CTX: &[u8] = b"qtn-commonware-mldsa65-v1";
 
+/// Protocol bytes shared by the MPC sender and the on-chain evidence verifier.
+pub const MPC_DISPUTE_FRAME_CTX: &[u8] = b"qtn-mpc-dispute-frame-v3";
+
 /// Base Commonware Simplex namespace used by QTN L1 validators.
 pub const QTN_SIMPLEX_BASE_NAMESPACE: &[u8] = b"QTN-SIMPLEX-V1";
 
@@ -532,7 +535,7 @@ pub enum SigningFraudEvidence {
         sig_b: ByteArray<SIG_BYTES>,
     },
     /// Non-repudiable V3 active MPC broadcast equivocation (`SignedDisputeBroadcastFrame`, `T07`):
-    /// two valid `ML-DSA-65` signatures (`ctx = "rta-mpc-dispute-frame-v3"`) from `sender` for the
+    /// two valid `ML-DSA-65` signatures under [`MPC_DISPUTE_FRAME_CTX`] from `sender` for the
     /// exact same `(session_id, round)` committing to distinct `payload_sha3` digests.
     MpcBroadcastEquivocation {
         #[cbor(key = 20)]
@@ -1594,7 +1597,6 @@ pub fn verify_signing_fraud_evidence_full<'a>(
                 out[44..76].copy_from_slice(digest);
                 out
             };
-            const MPC_DISPUTE_FRAME_CTX: &[u8] = b"rta-mpc-dispute-frame-v3";
             if !pk.verify(&build_msg(&payload_sha3_a), &sig_a, MPC_DISPUTE_FRAME_CTX) {
                 return Err(
                     "FRAUD_EVIDENCE_REJECTED: MPC broadcast signature A failed ML-DSA-65 check"

@@ -301,6 +301,21 @@ pub fn verify_and_extract_x509_cert_serial_and_pk(
     cert_der: &[u8],
     issuer_pk_bytes: &[u8; PK_BYTES],
 ) -> Result<(Vec<u8>, [u8; PK_BYTES]), String> {
+    let cert = verify_certificate_fields(cert_der, issuer_pk_bytes)?;
+    Ok((cert.serial, cert.pk))
+}
+
+struct VerifiedCertificate<'a> {
+    serial: Vec<u8>,
+    pk: [u8; PK_BYTES],
+    issuer: &'a [u8],
+    subject: &'a [u8],
+}
+
+fn verify_certificate_fields<'a>(
+    cert_der: &'a [u8],
+    issuer_pk_bytes: &[u8; PK_BYTES],
+) -> Result<VerifiedCertificate<'a>, String> {
     let mut top = DerReader::new(cert_der);
     let (cert_seq, _) = top.expect_tag(0x30)?;
     if !top.is_empty() {
@@ -341,9 +356,9 @@ pub fn verify_and_extract_x509_cert_serial_and_pk(
     };
 
     let _sig_alg = tr.expect_tag(0x30)?;
-    let _issuer = tr.expect_tag(0x30)?;
+    let (_, issuer) = tr.expect_tag(0x30)?;
     let _validity = tr.expect_tag(0x30)?;
-    let _subject = tr.expect_tag(0x30)?;
+    let (_, subject) = tr.expect_tag(0x30)?;
     let (spki_seq, _) = tr.expect_tag(0x30)?;
 
     let mut sr = DerReader::new(spki_seq);
@@ -357,7 +372,33 @@ pub fn verify_and_extract_x509_cert_serial_and_pk(
         return Err("invalid ML-DSA-65 SPKI in certificate".into());
     }
     let pk: [u8; PK_BYTES] = pk_bitstr[1..].try_into().unwrap();
-    Ok((serial_trimmed, pk))
+    Ok(VerifiedCertificate {
+        serial: serial_trimmed,
+        pk,
+        issuer,
+        subject,
+    })
+}
+
+/// A persisted CA must reproduce the exact signed Name when issuing leaves or CRLs.
+pub(crate) fn verify_genesis_ca(
+    der: &[u8],
+    root_pk: &[u8; PK_BYTES],
+    expected_pk: &[u8; PK_BYTES],
+    root_dn: Option<&DistinguishedName>,
+) -> Result<(Vec<u8>, DistinguishedName), String> {
+    let cert = verify_certificate_fields(der, root_pk)?;
+    if &cert.pk != expected_pk {
+        return Err("certificate does not match the committee key".into());
+    }
+    let subject = parse_x500_name(DerReader::new(cert.subject).expect_tag(0x30)?.0)?;
+    if subject.common_name.is_empty() || subject.to_der() != cert.subject {
+        return Err("unsupported CA subject name".into());
+    }
+    if root_dn.unwrap_or(&subject).to_der() != cert.issuer {
+        return Err("CA issuer name does not match the root subject".into());
+    }
+    Ok((cert.serial, subject))
 }
 
 /// Unverified extraction helper (use `verify_and_extract_x509_cert_serial_and_pk` on trust boundaries!).

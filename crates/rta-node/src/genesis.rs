@@ -52,6 +52,7 @@ pub struct PublicGenesis {
 
 #[derive(Clone)]
 pub(crate) struct Trust {
+    pub issuer_urls: (&'static str, &'static str),
     pub q3: Option<rta_core::qvsp::OrgTestSchedule>,
     pub validator_count: usize,
     pub anchor: GenesisStaticAnchor,
@@ -332,6 +333,7 @@ impl PublicGenesis {
             pairwise_seed_commitments: BTreeMap::new(),
         };
         let trust = Trust {
+            issuer_urls: snapshot.threshold_accounting.issuer_urls(),
             q3: snapshot.qvsp.and_then(|q| q.q3),
             landmark_wots: g.landmark_wots,
             validator_count: validators.len(),
@@ -462,6 +464,10 @@ mod tests {
         chain.ica_ski = compute_ski_20(&chain.ica_transcript.pk_bytes);
         chain.threshold_accounting = Accounting::genesis(chain.vetkd_mpk.master_key_id().unwrap());
         chain.threshold_accounting.signed_genesis = true;
+        // Exercise an old canonical snapshot without key 11 in the local test case.
+        if n == 4 {
+            chain.threshold_accounting.rootance_issuer_urls = false;
+        }
         let mut validators = BTreeMap::new();
         let mut keys = BTreeMap::new();
         let mut holders = BTreeMap::new();
@@ -627,6 +633,10 @@ mod tests {
             }
         };
         let loaded = load(&g).unwrap();
+        assert_eq!(
+            loaded.trust.as_ref().unwrap().issuer_urls,
+            chain.threshold_accounting.issuer_urls()
+        );
         assert_eq!(loaded.landmark_wots(), g.landmark_wots.as_ref());
         if g.landmark_wots.is_some() {
             let mut changed = g.clone();

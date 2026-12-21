@@ -16,8 +16,9 @@ FIXTURES = {
     CONTROL: "d79d1a73f714291703bf7721414ac69c24138c06",
     ORIGINAL: "e776297f806f63905b123969513ce12501ec889b",
 }
-CRYPTO = Path("crates/rta-core/src/pq_vetkd/measurements.rs")
-VAULT = Path("crates/rta-node/src/signer_vetkd_masters.rs")
+# Paths in the two pinned controls and their measurement fixtures.
+CRYPTO = Path("crates/qtn-core/src/pq_vetkd/measurements.rs")
+VAULT = Path("crates/qtn-node/src/signer_vetkd_masters.rs")
 CHUNK_TEST = "multi_master_chunked_blob_storage_65_slots_x_5_masters_and_cache"
 SWEEP_TEST = "scoped_retention_sweep_timings"
 
@@ -61,10 +62,11 @@ def measure(tree, dest, revision=None, timings_only=False):
         for src in (tree / "crates").rglob("*.rs"):
             src.touch()
         env.update(CARGO_TARGET_DIR=str(cache / "target"), CARGO_BUILD_BUILD_DIR=str(cache / "build"))
+    prefix = "qtn" if revision is not None else "rta"
     cmd = ["cargo", "test", "--locked", "--no-run", "--message-format=json-render-diagnostics",
-           "-p", "rta-core", "--lib"]
+           "-p", f"{prefix}-core", "--lib"]
     if revision != ORIGINAL:
-        cmd.extend(["-p", "rta-node"])
+        cmd.extend(["-p", f"{prefix}-node"])
     if revision is None:
         cmd.extend(["-p", "rta-mpc"])
     with (dest / "build.log").open("w") as log:
@@ -81,9 +83,9 @@ def measure(tree, dest, revision=None, timings_only=False):
     if not hasattr(os, "wait4"):
         raise RuntimeError("benchmark.py requires POSIX wait4")
     cases = [
-        ("crypto", "rta_core", ["pq_vetkd::measurements", "--ignored"]),
-        ("sweep", "rta_node", [SWEEP_TEST, "--ignored"]),
-        ("vault", "rta_node", [CHUNK_TEST]),
+        ("crypto", f"{prefix}_core", ["pq_vetkd::measurements", "--ignored"]),
+        ("sweep", f"{prefix}_node", [SWEEP_TEST, "--ignored"]),
+        ("vault", f"{prefix}_node", [CHUNK_TEST]),
     ]
     if timings_only:
         cases[0][2].extend(["--skip", "rounding_study"])

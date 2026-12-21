@@ -1,4 +1,5 @@
 use super::*;
+use crate::pki_chain::GenesisAuthorities;
 
 /// Backwards-compatible quick launcher for LOCAL devnet & tests ([`GatewayConfig::devnet_local`]).
 pub fn start_networked_qtn_acme_cluster(
@@ -447,47 +448,32 @@ impl PersistedLocalReplicaVaultCbor {
     }
 }
 
+struct GenesisRegistry {
+    ledger: CertRegistryLedger,
+    blocks: Vec<PkiBlockHeader>,
+    certs: GenesisCertificates,
+    authorities: GenesisAuthorities,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_or_restore_genesis_registry(
-    root_dn: &DistinguishedName,
     root_ski: &[u8; 20],
     root_transcript: &PqKeyTranscript,
-    ica_dn: &DistinguishedName,
     ica_transcript: &PqKeyTranscript,
-    persisted: Option<&GenesisCertificates>,
+    persisted: Option<GenesisCertificates>,
     root_p2p_cluster: &Arc<NetworkedP2pCluster>,
     root_bundle_queue: &mut VecDeque<PreSignatureBundlePublic>,
     root_presig_holders: &mut BTreeMap<u64, BTreeSet<NodeId>>,
     root_next_bundle_id: &mut u64,
     root_presig_generated: &mut u64,
-) -> Result<(CertRegistryLedger, Vec<PkiBlockHeader>, GenesisCertificates), String> {
-    let (root_cert_der, ica_cert_der, root_serial, ica_serial) = match persisted {
+) -> Result<GenesisRegistry, String> {
+    let (certs, authorities) = match persisted {
         Some(certs) => {
-            let root_pk = root_transcript.pk_bytes;
-            let (rs, r_sub_pk) =
-                verify_and_extract_x509_cert_serial_and_pk(&certs.root_cert_der, &root_pk)
-                    .map_err(|e| format!("persisted Root CA certificate rejected: {e}"))?;
-            if r_sub_pk != root_pk {
-                return Err(
-                    "persisted Root CA certificate does not match the Root committee key".into(),
-                );
-            }
-            let (is, i_sub_pk) =
-                verify_and_extract_x509_cert_serial_and_pk(&certs.ica_cert_der, &root_pk)
-                    .map_err(|e| format!("persisted Issuing CA certificate rejected: {e}"))?;
-            if i_sub_pk != ica_transcript.pk_bytes {
-                return Err(
-                    "persisted Issuing CA certificate does not match the ICA committee key".into(),
-                );
-            }
-            (
-                certs.root_cert_der.clone(),
-                certs.ica_cert_der.clone(),
-                rs,
-                is,
-            )
+            let authorities = certs.verify(&root_transcript.pk_bytes, &ica_transcript.pk_bytes)?;
+            (certs, authorities)
         }
         None => {
+            let (root_dn, ica_dn) = QuantumTrustPkiBlockchain::genesis_dns();
             let mut serial_rng = hedged_rng("pki/genesis-serials", &[]);
             let rs = generate_random_serial_16(&mut serial_rng);
             let is = generate_random_serial_16(&mut serial_rng);
@@ -538,14 +524,26 @@ fn build_or_restore_genesis_registry(
             let (root_sig, _) = root_coord.threshold_sign(&root_quorum, &root_tbs)?;
             let (ica_sig, _) = root_coord.threshold_sign(&root_quorum, &ica_tbs)?;
             (
-                assemble_x509_certificate_der(&root_tbs, &root_sig),
-                assemble_x509_certificate_der(&ica_tbs, &ica_sig),
-                rs,
-                is,
+                GenesisCertificates {
+                    root_cert_der: assemble_x509_certificate_der(&root_tbs, &root_sig),
+                    ica_cert_der: assemble_x509_certificate_der(&ica_tbs, &ica_sig),
+                },
+                GenesisAuthorities {
+                    root_dn,
+                    ica_dn,
+                    root_serial: rs,
+                    ica_serial: is,
+                },
             )
         }
     };
 
+    let GenesisAuthorities {
+        root_dn,
+        ica_dn,
+        root_serial,
+        ica_serial,
+    } = &authorities;
     let root_spki_hash: Hash256 =
         Sha256::digest(encode_spki_ml_dsa_65(&root_transcript.pk_bytes)).into();
     let root_rec = CtCertRecord {
@@ -572,8 +570,8 @@ fn build_or_restore_genesis_registry(
     };
 
     let mut cert_registry = CertRegistryLedger::new();
-    let r1 = cert_registry.upsert_record(cert_smt_key(root_ski, &root_serial), root_rec, 1);
-    let r2 = cert_registry.upsert_record(cert_smt_key(root_ski, &ica_serial), ica_rec, 2);
+    let r1 = cert_registry.upsert_record(cert_smt_key(root_ski, root_serial), root_rec, 1);
+    let r2 = cert_registry.upsert_record(cert_smt_key(root_ski, ica_serial), ica_rec, 2);
     let blocks = vec![
         PkiBlockHeader {
             height: 1,
@@ -588,14 +586,12 @@ fn build_or_restore_genesis_registry(
             revoked_certs: 0,
         },
     ];
-    Ok((
-        cert_registry,
+    Ok(GenesisRegistry {
+        ledger: cert_registry,
         blocks,
-        GenesisCertificates {
-            root_cert_der,
-            ica_cert_der,
-        },
-    ))
+        certs,
+        authorities,
+    })
 }
 
 /// Launches the full `v0.5.0` Unified ACME v2 + Isolated Root (`11-of-16`) & ICA (`9-of-13`)
@@ -656,7 +652,6 @@ pub fn start_gateway_with_config(
     };
     let mut genesis_seed: [u8; 32] = *keystore.genesis_seed;
     let persisted_genesis = keystore.genesis_certificates();
-    let (root_dn, ica_dn) = QuantumTrustPkiBlockchain::genesis_dns();
 
     let mut coord_seed = derive_subseed(&genesis_seed, "p2p/coordinator-identity");
     let (coord_pk, coord_sk) = ml_dsa_65::KG::keygen_from_seed(&coord_seed);
@@ -996,20 +991,26 @@ pub fn start_gateway_with_config(
     let mut root_next_bundle_id = min_next_root_bundle_id.max(1);
     let mut root_presig_generated = 0u64;
 
-    let (genesis_cert_registry, genesis_blocks, genesis_certs) = build_or_restore_genesis_registry(
-        &root_dn,
+    let needs_genesis_certs = persisted_genesis.is_none();
+    let GenesisRegistry {
+        ledger: genesis_cert_registry,
+        blocks: genesis_blocks,
+        certs: genesis_certs,
+        authorities: GenesisAuthorities {
+            root_dn, ica_dn, ..
+        },
+    } = build_or_restore_genesis_registry(
         &root_ski,
         &root_transcript,
-        &ica_dn,
         &ica_transcript,
-        persisted_genesis.as_ref(),
+        persisted_genesis,
         &root_p2p_cluster,
         &mut root_bundle_queue,
         &mut root_presig_holders,
         &mut root_next_bundle_id,
         &mut root_presig_generated,
     )?;
-    if persisted_genesis.is_none() {
+    if needs_genesis_certs {
         if let Some(ref dir) = config.data_dir {
             persist_genesis_certificates(dir, &mut keystore, &genesis_certs)?;
         }
@@ -1098,9 +1099,6 @@ pub fn start_gateway_with_config(
         if chain.beacon_window_blocks == 0 {
             chain.beacon_window_blocks = crate::chain_kernel::DEFAULT_STRONG_BEACON_WINDOW_BLOCKS;
         }
-        if chain.beacon_window_slots == 0 && chain.genesis_unix_ms > 0 {
-            chain.beacon_window_slots = crate::chain_kernel::DEFAULT_STRONG_BEACON_WINDOW_SLOTS;
-        }
         chain.set_local_randao_seed_from_genesis(&genesis_seed);
         for (kid, aid) in &snap.sponsor_accounts {
             sponsor_accounts.entry(kid.clone()).or_insert(*aid);
@@ -1109,6 +1107,9 @@ pub fn start_gateway_with_config(
             .max(min_next_root_bundle_id)
             .max(snap.mtc_window_id.saturating_add(16));
     } else {
+        // A zero slot window in an older snapshot selects block cadence and is
+        // committed in GLOBAL. Apply the wall-slot default only at fresh genesis.
+        chain.beacon_window_slots = crate::chain_kernel::DEFAULT_STRONG_BEACON_WINDOW_SLOTS;
         if let Some(ref dir) = config.data_dir {
             chain.cert_registry.mtc_logs =
                 MtcDualTrackTiledStore::open_or_init(dir.join("mtc_tiles"), QTN_DEFAULT_PEN)?;

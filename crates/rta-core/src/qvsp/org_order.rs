@@ -225,8 +225,10 @@ impl OrgClaimOrderRef {
             }
             if dns.is_empty()
                 && !is_lei
-                && !(uri == &format!("rta://{caller}")
-                    || uri.starts_with(&format!("rta://{caller}/")))
+                && !uri.split_once("://").is_some_and(|(scheme, rest)| {
+                    crate::identity::is_account_scheme(scheme)
+                        && rest.split('/').next() == Some(caller.to_base64url().as_str())
+                })
             {
                 return Err("organization URI does not belong to subscriber".into());
             }

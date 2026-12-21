@@ -153,14 +153,26 @@ fn test_rfc002_patricia_smt_and_v8_state_delta_roundtrip() {
 
 #[test]
 fn simplex_track_b_checks_uri_authority_and_preserves_account_case() {
+    check_track_b_order(true, "rta", "pki.rootance.org");
+}
+
+#[test]
+fn simplex_replays_legacy_account_uri_and_issuer_urls() {
+    check_track_b_order(false, "qtn", "pki.quantumtrust.network");
+}
+
+fn check_track_b_order(rootance: bool, scheme: &str, host: &str) {
+    use crate::stable_codec::{from_compact_slice, to_canonical_compact_vec};
     use crate::x509::CertProfile::*;
     let mut rng = ChaCha20Rng::seed_from_u64(108);
     let (mut chain, _) = boot_headless_test_chain();
+    assert!(chain.threshold_accounting.rootance_issuer_urls);
+    chain.threshold_accounting.rootance_issuer_urls = rootance;
     let (alice, sk) = open_test_staker(&mut chain, &mut rng, "agent", 0);
     chain.faucet_credit_devnet(alice, None, 0, 0, 500).unwrap();
     let (pk, _) = keygen_ml_dsa_65(&mut rng);
     let pk = pk.into_bytes();
-    let uri = format!("rta://{alice}/Agent/Case");
+    let uri = format!("{scheme}://{alice}/Agent/Case");
     let make = |profile, uri: String, mail: Vec<String>| {
         sign_passkey_tx(
             alice,
@@ -184,6 +196,7 @@ fn simplex_track_b_checks_uri_authority_and_preserves_account_case() {
     };
     let h = chain.height + 1;
     let ts = chain.last_block_timestamp_ms.max(1_780_000_000_000) + 2000;
+    let parent = to_canonical_compact_vec(&chain.export_ledger_snapshot()).unwrap();
     let mut run = |tx| {
         chain.execute_simplex_block(
             AccountId::GATEWAY_PROPOSER,
@@ -198,7 +211,7 @@ fn simplex_track_b_checks_uri_authority_and_preserves_account_case() {
     assert!(run(make(EndEntityTlsServer, uri.clone(), vec![])).is_err());
     assert!(run(make(
         EndEntityTlsClient,
-        format!("rta://{}/Agent", AccountId::from([9; 16])),
+        format!("{scheme}://{}/Agent", AccountId::from([9; 16])),
         vec![]
     ))
     .is_err());
@@ -214,14 +227,32 @@ fn simplex_track_b_checks_uri_authority_and_preserves_account_case() {
         vec!["Test@example.org".into()]
     ))
     .is_err());
-    run(make(EndEntityTlsClient, uri.clone(), vec![])).unwrap();
+    let block = run(make(EndEntityTlsClient, uri.clone(), vec![])).unwrap();
     let e = chain.pending_syscalls[0].execution().unwrap();
     let spec = e.spec.as_ref().unwrap();
     assert_eq!(spec.uri_sans, [uri.clone()]);
+    assert_eq!(spec.cdp, format!("https://{host}/crl.pem"));
+    assert_eq!(spec.aia, format!("https://{host}/ica.pem"));
     assert_eq!(spec.profile, EndEntityTlsClient);
     assert!(!chain.identity_registry.contains_key(&uri));
     let der = crate::orders::build_canonical_order_tbs_v2(&e.context, spec).unwrap();
     assert!(der.windows(uri.len()).any(|w| w == uri.as_bytes()));
+    let mut wrong_policy = chain.threshold_accounting.clone();
+    wrong_policy.rootance_issuer_urls = !rootance;
+    assert!(chain.pending_syscalls[0]
+        .validate_pending(
+            &chain.chain_id,
+            &wrong_policy,
+            &chain.ica_transcript.pk_bytes
+        )
+        .is_err());
+    let mut replica = boot_headless_replica_from(&chain);
+    replica
+        .restore_ledger_snapshot(from_compact_slice(&parent).unwrap())
+        .unwrap();
+    replica.replay_simplex_block(&block).unwrap();
+    assert_eq!(replica.v8_state_root(), chain.v8_state_root());
+    assert_eq!(replica.pending_syscalls, chain.pending_syscalls);
     let mut registry = chain.identity_registry.clone();
     crate::chain_kernel::bind_identity(&mut registry, &uri, alice, [23; 32], h);
     assert!(!spec.identities_valid(alice, &registry));

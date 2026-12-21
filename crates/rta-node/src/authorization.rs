@@ -438,6 +438,10 @@ impl VerifiedHead {
         Self {
             chain: anchor.chain_id.clone(),
             trust: std::sync::Arc::new(crate::genesis::Trust {
+                issuer_urls: (
+                    rta_core::pki_chain::DEFAULT_PUBLIC_CRL_URL,
+                    rta_core::pki_chain::DEFAULT_PUBLIC_ICA_URL,
+                ),
                 anchor,
                 q3,
                 validator_count: 0,
@@ -720,8 +724,7 @@ impl VerifiedHead {
                 let spec = e.spec.as_ref().ok_or("missing order spec")?;
                 if attestations.len() > rta_core::chain_kernel::MAX_DACME_ATTESTATIONS_PER_TX
                     || spec.issuer_ski != self.trust.anchor.ica_ski
-                    || spec.cdp != rta_core::pki_chain::DEFAULT_PUBLIC_CRL_URL
-                    || spec.aia != rta_core::pki_chain::DEFAULT_PUBLIC_ICA_URL
+                    || (spec.cdp.as_str(), spec.aia.as_str()) != self.trust.issuer_urls
                     || *spec.authorization_digest
                         != rta_core::pki_chain::compute_dacme_evidence_digest(&attestations)?
                     || global.last_block_timestamp_ms / 1000 > spec.caa_valid_through_secs

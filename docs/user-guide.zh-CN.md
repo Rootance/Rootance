@@ -13,7 +13,7 @@
 ## 目录
 
 1. [5 分钟快速开始](#1-5-分钟快速开始)
-2. [核心概念与经济模型](#2-核心概念与经济模型)
+2. [核心概念与安全模型](#2-核心概念与安全模型)
 3. [节点启动与 HTTPS 反向代理部署](#3-节点启动与-https-反向代理部署)
 4. [ACME v2 证书自动化指南](#4-acme-v2-证书自动化指南)
 5. [Track B 开发者实战（Agent 身份、mTLS、MTC、PQ-vetKD、轻客户端）](#5-track-b-开发者实战agent-身份mtlsmtcpq-vetkd轻客户端)
@@ -27,37 +27,39 @@
 ### 1.1 环境要求
 
 - **Rust 工具链**：标准 `rustc` / `cargo`（Rust 2021 edition）
+- 本地演示需安装 `curl` 和 Python 3。
 - **Python 外部验证（可选）**：Python 3.10+ 与 `cryptography>=50.0`（内含支持 `ML-DSA-65` 的 **OpenSSL 4.1+**）
 
 ### 1.2 编译构建与轻量验证（16 GB 内存安全护栏）
 
-> **开发机内存提示**：请始终串行执行 `cargo` 命令（`CARGO_BUILD_JOBS=1`），切勿在 16 GB 内存开发机上直接运行无过滤的 `cargo test --workspace`；全量多进程重负载压测仅供大内存 CI 服务器执行，本地开发请使用 `scripts/accept_threshold_light.py` 或按单测名称过滤并加 `-- --test-threads=1`。
+> **开发机内存提示**：请始终串行执行 `cargo` 命令（`CARGO_BUILD_JOBS=2`），切勿在 16 GB 内存开发机上直接运行无过滤的 `cargo test --workspace`；全量多进程重负载压测仅供大内存 CI 服务器执行，本地开发请使用 `scripts/accept_threshold_light.py` 或按单测名称过滤并加 `-- --test-threads=1`。
 
 ```bash
 git clone https://github.com/Rootance/rootance.git
-cd qtn
+cd rootance
 
 # 1. 快速工作区编译检查并构建全部 5 个可执行程序
-CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=1 cargo check --workspace --all-targets
-CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=1 cargo build --release --workspace --bins
+export CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2
+cargo check --locked --workspace --all-targets
+cargo build --locked --profile ci --workspace --bins
 
 # 2. （可选）运行可复现格密码/STARK 安全参数核算与门限轻量验收
 python3 -B scripts/verify_lattice_security.py
 python3 -B scripts/accept_threshold_light.py
 
 # 3. （可选）导出示例证书与 MTC 产物至 certs_out/，并用独立 OpenSSL 4.1+ 及 16 阶段 ACME E2E 验证
-./target/release/rta-core
+./target/ci/rta-core
 pip install "cryptography>=50.0"
 python3 -B scripts/verify_openssl.py
-python3 -B scripts/e2e_acme_client.py
+QTN_PROFILE=ci python3 -B scripts/e2e_acme_client.py
 ```
 
 编译完成后将产出 5 个独立可执行文件：
-- `./target/release/rta-core` — 单机 PoS-BFT 模拟器、ACME v2 / C2SP MTC 网关、Chain RPC 与本地隔离副本集群
-- `./target/release/rta-validator` — 多主机 Commonware `simplex` L1 BFT 验证者节点（搭载四支柱 `QtnStorageEngine`）
-- `./target/release/rta-signer` — 独立隔离 L2 门限 `ML-DSA-65` 与 `PQ-vetKD` 签名节点（`--init-vault`、`--ceremony`、`--endorse-genesis`、`--worker`）。升级时需重新配置旧开发版密钥库和状态快照，切勿将旧 WAL 搬到新密钥库。
-- `./target/release/rta-gateway` — 无状态水平扩展 HTTP / RPC / C2SP 静态瓦片边缘代理
-- `./target/release/rta-cli` — 零外部运行时依赖的用户与开发者命令行工具（严格零 `commonware-*` 依赖）
+- `./target/ci/rta-core` — 单机 PoS-BFT 模拟器、ACME v2 / C2SP MTC 网关、Chain RPC 与本地隔离副本集群
+- `./target/ci/rta-validator` — 多主机 Commonware `simplex` L1 BFT 验证者节点（搭载四支柱 `QtnStorageEngine`）
+- `./target/ci/rta-signer` — 独立隔离 L2 门限 `ML-DSA-65` 与 `PQ-vetKD` 签名节点（`--init-vault`、`--ceremony`、`--endorse-genesis`、`--worker`）。升级时需重新配置旧开发版密钥库和状态快照，切勿将旧 WAL 搬到新密钥库。
+- `./target/ci/rta-gateway` — 无状态水平扩展 HTTP / RPC / C2SP 静态瓦片边缘代理
+- `./target/ci/rta-cli` — 零外部运行时依赖的用户与开发者命令行工具（严格零 `commonware-*` 依赖）
 
 ### 1.3 体验一个持久化本地测试网
 
@@ -70,7 +72,7 @@ python3 -B scripts/e2e_acme_client.py
   --data-dir ./my-rta-devnet
 ```
 
-在终端 2 使用 `rta-cli` 生成后量子密钥、注册开启 `pq_lock` 的账户、为文件加盖可信时间戳并离线核验轻客户端证明：
+在终端 2 进入同一仓库根目录，使用 `rta-cli` 生成后量子密钥、注册开启 `pq_lock` 的账户、为文件加盖可信时间戳并离线核验轻客户端证明：
 
 ```bash
 # 保存本地共识公钥摘要，供离线固定信任锚校验
@@ -91,8 +93,8 @@ curl -fsS http://127.0.0.1:18880/chain/status -o ./devnet.json
 ./target/ci/rta-cli status
 
 # 作为轻客户端独立验证账户状态：账户叶子 -> 默克尔路径 -> 状态根 -> BFT 终局签名
-ALICE_ID=$(python3 -c 'import json; print(json.load(open("alice.json"))["account_id"])')
-./target/ci/rta-cli verify account-proof --id "$ALICE_ID"
+ALICE_ID=$(python3 -B -c 'import json; print(json.load(open("alice.json"))["account_id"])')
+./target/ci/rta-cli verify account-proof --id="$ALICE_ID" --trusted-pk ./devnet.json
 ```
 
 按 `Ctrl+C` 停止节点后，**使用同一 `--data-dir ./my-rta-devnet` 重启**：根 CA、已注册账户、`pq_lock` 状态、物理墙钟槽时钟、已签发证书、双层 CRL、MTC 窗口编号、待结算系统操作日志以及每个副本的 WAL 防重放墓碑均完整恢复。
@@ -277,7 +279,7 @@ rta-cli gov reveal "${trust[@]}" "${proposal[@]}" --url "$URL" --key relay.json 
 以下配置仅用于隔离环境中的 HTTPS 联调。请限制反向代理的访问范围，禁止将开发签名密钥用于公共服务。
 
 ```bash
-./target/release/rta-core --serve --dev-single-host-direct-sign --dev \
+./target/ci/rta-core --serve --dev-single-host-direct-sign --dev \
   --public-http01 --no-faucet --strict-billing \
   --bind 127.0.0.1:18880 \
   --public-url https://acme.example.org \
@@ -340,7 +342,7 @@ acme.example.org {
 
 ```bash
 # 方式 A：使用 rta-cli 离线校验 ML-DSA-65 签发签名
-./target/release/rta-cli verify cert \
+./target/ci/rta-cli verify cert \
   --cert certs_out/leaf_dmsg.pem \
   --issuer certs_out/ica_apac.pem
 
@@ -367,7 +369,7 @@ curl -s http://127.0.0.1:18880/pki/root-crl.pem -o root-crl.pem
 | URI 形式                                          | 规则                                                                                          |
 | :------------------------------------------------ | :-------------------------------------------------------------------------------------------- |
 | `scheme://<dns-name>/...`、`did:web:<dns-name>`   | 同一 ACME 账户必须持有该主机的有效授权（证明域名控制权）；新的证明会转移所有权               |
-| `rta://<AccountId>/...`                           | 仅该 `AccountId` 本人                                                                         |
+| `rta://<AccountId>/...`                           | 仅该 `AccountId` 本人，保留大小写                                                                         |
 | `urn:<nid>:<nss>`、`did:<method>:<id>`（非 web）  | 先到先得，之后仅所有者可重新绑定；吊销后所有权保留，防止被抢注                               |
 | `dns:...`                                         | 保留给 ACME 验证结果，不能手动注册                                                            |
 
@@ -377,22 +379,22 @@ curl -s http://127.0.0.1:18880/pki/root-crl.pem -o root-crl.pem
 # 1. 注册 Agent 身份凭证（自动创建并缓存关联 ACME kid）
 #    agent://planner.dmsg.net/core 需要该账户已通过 ACME 验证 planner.dmsg.net；
 #    不想做 DNS 验证时可改用 urn:dmsg:planner 或 rta://<你的 AccountId>/planner
-./target/release/rta-cli iccsa register \
+./target/ci/rta-cli iccsa register \
   --key ./alice.json \
   --uri "agent://planner.dmsg.net/core" \
   --spki-hash "1111111111111111111111111111111111111111111111111111111111111111"
 
 # 2. 公开查询凭证与 SMT 包含证明
-./target/release/rta-cli iccsa get --uri "agent://planner.dmsg.net/core"
+./target/ci/rta-cli iccsa get --uri "agent://planner.dmsg.net/core"
 
 # 3. 密钥轮换（仅原拥有者账户可调用，旧记录被 superseded）
-./target/release/rta-cli iccsa rotate \
+./target/ci/rta-cli iccsa rotate \
   --key ./alice.json \
   --uri "agent://planner.dmsg.net/core" \
   --spki-hash "2222222222222222222222222222222222222222222222222222222222222222"
 
 # 4. 吊销凭证（滚动更新 MTC 树头）
-./target/release/rta-cli iccsa revoke \
+./target/ci/rta-cli iccsa revoke \
   --key ./alice.json \
   --uri "agent://planner.dmsg.net/core" \
   --reason 1
@@ -406,14 +408,14 @@ curl -s http://127.0.0.1:18880/pki/root-crl.pem -o root-crl.pem
 
 ```bash
 # 拉取双轨 MTC 树头元数据、RFC 9925 无签名 MTC CA 信任锚证书、协签者名单、检查点与 C2SP 地标序列
-./target/release/rta-cli mtc tree-head --out ./tree_head.json
-./target/release/rta-cli mtc ca --track track-a --out ./track_a_ca.pem
-./target/release/rta-cli mtc cosigners --track track-a --out ./track_a_cosigners.json
-./target/release/rta-cli mtc checkpoint --track track-a --out ./checkpoint.txt
-./target/release/rta-cli mtc landmarks --track track-a --out ./landmarks.txt
+./target/ci/rta-cli mtc tree-head --out ./tree_head.json
+./target/ci/rta-cli mtc ca --track track-a --out ./track_a_ca.pem
+./target/ci/rta-cli mtc cosigners --track track-a --out ./track_a_cosigners.json
+./target/ci/rta-cli mtc checkpoint --track track-a --out ./checkpoint.txt
+./target/ci/rta-cli mtc landmarks --track track-a --out ./landmarks.txt
 
 # 强制带时钟锚定的 12 步验证器（默认要求本地钉住 --ca 与 --cosigners；兼容 Standalone CA + >=2 独立 Mirror 协签与 0 签名 Landmark-Relative MTC）
-./target/release/rta-cli mtc-verify \
+./target/ci/rta-cli mtc-verify \
   --cert ./mtc_cert.pem \
   --ca ./track_a_ca.pem \
   --cosigners ./track_a_cosigners.json
@@ -431,45 +433,45 @@ curl -s http://127.0.0.1:18880/pki/root-crl.pem -o root-crl.pem
 
 ```bash
 # 1. 纯离线加密（51.64 µs，0 STARK，0 Gas；支持 --scope-account / --scope-domain / --scope-timelock）
-./target/release/rta-cli vetkd encrypt \
+./target/ci/rta-cli vetkd encrypt \
   --key ./alice.json \
   --suffix "vault-2026" \
   --message "top-secret-api-token" \
   --out ./vault.ct.json
 
 # 2a. 一次提取可复用身份私钥（0600 权限原子落盘），随后本地 0-RPC 无限次离线解密（59.36 µs）：
-./target/release/rta-cli vetkd extract-key \
+./target/ci/rta-cli vetkd extract-key \
   --key ./alice.json \
   --suffix "vault-2026" \
   --out ./alice_vault.sk.cbor
-./target/release/rta-cli vetkd decrypt \
+./target/ci/rta-cli vetkd decrypt \
   --sk-id ./alice_vault.sk.cbor \
   --ct ./vault.ct.json
 
 # 2b. 或使用单命令便捷一步派生解密：
-./target/release/rta-cli vetkd derive \
+./target/ci/rta-cli vetkd derive \
   --key ./alice.json \
   --ct ./vault.ct.json
 
 # 3. 公共 UTC 物理时间锁（离线指向 Unix 时间戳加密；经 --public-tpk 归档一次后全网可经 /chain/timelock/utc/{secs} 离线解密）：
 UNLOCK_UTC=$(($(date +%s) + 2))
-./target/release/rta-cli vetkd timelock-encrypt \
+./target/ci/rta-cli vetkd timelock-encrypt \
   --unlock-utc "$UNLOCK_UTC" \
   --message "embargoed-release-secret" \
   --out ./timelock.ct.json
 sleep 3
-./target/release/rta-cli vetkd extract-key \
+./target/ci/rta-cli vetkd extract-key \
   --key ./alice.json \
   --scope-timelock-utc "$UNLOCK_UTC" \
   --public-tpk \
   --out ./timelock.sk.cbor
-./target/release/rta-cli vetkd timelock-decrypt --ct ./timelock.ct.json
+./target/ci/rta-cli vetkd timelock-decrypt --ct ./timelock.ct.json
 
 # 4. 后量子随机信标与可信时间戳服务（PQ TSA）：
-./target/release/rta-cli beacon get --out ./beacon_latest.json
-./target/release/rta-cli beacon verify --proof ./beacon_latest.json --domain "raffle-v1"
-./target/release/rta-cli beacon tsa --key ./alice.json --file ./vault.ct.json --out ./tsa_token.json
-./target/release/rta-cli verify timestamp-token --token ./tsa_token.json --file ./vault.ct.json
+./target/ci/rta-cli beacon get --out ./beacon_latest.json
+./target/ci/rta-cli beacon verify --proof ./beacon_latest.json --domain "raffle-v1" --trusted-pk ./devnet.json
+./target/ci/rta-cli beacon tsa --key ./alice.json --file ./vault.ct.json --out ./tsa_token.json
+./target/ci/rta-cli verify timestamp-token --token ./tsa_token.json --file ./vault.ct.json --trusted-pk ./devnet.json
 ```
 
 > 使用精确的 30 位编码时，紧凑密文比明文多 40,592 字节。委员会换届重分享保留原主公钥。签名者使用新届材料交付身份密钥。
@@ -481,18 +483,18 @@ sleep 3
 单机网关返回 `V8StateProof`。CLI 核对账户记录和状态树路径，重算区块状态根，再验证终局签名。请从创世文件等可信渠道独立取得共识公钥摘要。账户在最近区块之后发生变化时，网关返回 HTTP 409，可稍后重试。
 
 ```bash
-./target/release/rta-cli verify account-proof --id "$ALICE_ID" --consensus-pk-digest "$PK_DIGEST"
+./target/ci/rta-cli verify account-proof --id "$ALICE_ID" --consensus-pk-digest "$PK_DIGEST"
 ```
 
 多节点网关返回 QMDB 证明。CLI 先验证 Simplex 区块头，再对照其中的状态根验证账户键。余额和凭证数量来自已验证的账户记录，忽略 JSON 外层展示字段。
 
 ```bash
 # 从网关获取 CBOR，使用本地已核验的验证者列表验证 ML-DSA 终局签名
-./target/release/rta-cli verify account-proof --id "$ALICE_ID" --cbor --omit-pks --trusted-pk validators.json
+./target/ci/rta-cli verify account-proof --id "$ALICE_ID" --cbor --omit-pks --trusted-pk validators.json
 # 请求已缓存地标覆盖的证明
-./target/release/rta-cli verify account-proof --id "$ALICE_ID" --known-landmark 7 --landmarks anchors.cbor --trusted-pk validators.json --wots-root "$WOTS_ROOT"
+./target/ci/rta-cli verify account-proof --id "$ALICE_ID" --known-landmark 7 --landmarks anchors.cbor --trusted-pk validators.json --wots-root "$WOTS_ROOT"
 # 离线验证内嵌 STARK 的证明
-./target/release/rta-cli verify account-proof --proof account.cbor --id "$ALICE_ID" --wots-root "$WOTS_ROOT"
+./target/ci/rta-cli verify account-proof --proof account.cbor --id "$ALICE_ID" --wots-root "$WOTS_ROOT"
 ```
 
 网关会根据可用地标选择终局证明。`--landmarks` 可读取已独立核验的锚点或待验证的地标记录。`--wots-root` 指定绑定验证者数量的 32 字节信任锚。缺少所需信任锚时默认以非零状态退出。仅在诊断时使用 `--allow-unpinned`，未钉定的结果显示为 `UNPINNED`。显式指定的信任锚不匹配仍会失败。

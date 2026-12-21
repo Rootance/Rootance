@@ -102,7 +102,7 @@ fn test_persistent_cbor_and_wal_restart_preserves_ca_accounts_and_state() {
     let u_nonce: u128 = 98765432101234567890;
     let u_acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &u_pk_bytes, u_nonce);
 
-    let (root_der_1, ica_der_1, height_1, next_bid_1, mtc_win_1);
+    let (root_der_1, ica_der_1, height_1, next_bid_1, mtc_win_1, state_root_1);
     {
         let cfg = GatewayConfig {
             bind_addr: "127.0.0.1:0".into(),
@@ -115,6 +115,12 @@ fn test_persistent_cbor_and_wal_restart_preserves_ca_accounts_and_state() {
         let (_, st_arc, shutdown) = start_gateway_with_config(cfg).unwrap();
         {
             let mut st = st_arc.lock().unwrap();
+            assert_eq!(
+                st.chain.beacon_window_slots,
+                crate::chain_kernel::DEFAULT_STRONG_BEACON_WINDOW_SLOTS
+            );
+            // Reproduce the pre-rename gateway's block-based beacon configuration.
+            st.chain.beacon_window_slots = 0;
             let u_open = test_faucet_opening_with_nonce(
                 &st.chain.chain_id,
                 u_acct,
@@ -146,6 +152,7 @@ fn test_persistent_cbor_and_wal_restart_preserves_ca_accounts_and_state() {
             root_der_1 = st.chain.root_cert_der.clone();
             ica_der_1 = st.chain.ica_cert_der.clone();
             height_1 = st.chain.height;
+            state_root_1 = st.chain.v8_state_root();
             next_bid_1 = st.chain.next_bundle_id;
             mtc_win_1 = st.mtc_window_id;
         }
@@ -190,6 +197,8 @@ fn test_persistent_cbor_and_wal_restart_preserves_ca_accounts_and_state() {
             assert_eq!(st.chain.root_cert_der, root_der_1);
             assert_eq!(st.chain.ica_cert_der, ica_der_1);
             assert_eq!(st.chain.height, height_1);
+            assert_eq!(st.chain.beacon_window_slots, 0);
+            assert_eq!(st.chain.v8_state_root(), state_root_1);
             assert_eq!(st.mtc_window_id, mtc_win_1);
             assert!(st.chain.next_bundle_id >= next_bid_1);
             let restored = &st.chain.accounts[&u_acct];

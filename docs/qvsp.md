@@ -149,12 +149,12 @@ A descriptor-only query has `state: None`. A verified absence can arrive with HT
 
 This is a testnet prototype. Confirm that the target network has activated the capabilities you need. Application records are opt-in at [network setup](qvsp-reference.md#activation-and-compatibility). Starting a development gateway alone does not enable them. Replace the example’s simulator setup and test funding with your own registered credential, spendable Gas and account nonce tracking.
 
-For a Rust project checked out next to `qtn/`, use both crates from the same revision. The SDK is a workspace crate. These dependencies cover the client, protocol types and the example’s encoding and hashing helpers.
+For a Rust project checked out next to `rootance/`, use both crates from the same revision. The SDK is a workspace crate. These dependencies cover the client, protocol types and the example’s encoding and hashing helpers.
 
 ```toml
 [dependencies]
-rta-core = { path = "../qtn/crates/rta-core", default-features = false }
-rta-qvsp-client = { path = "../qtn/sdks/rust" }
+rta-core = { path = "../rootance/crates/rta-core", default-features = false }
+rta-qvsp-client = { path = "../rootance/sdks/rust" }
 cbor2 = "1"
 fips204 = "0.5"
 sha2 = "0.11"

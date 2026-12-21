@@ -149,12 +149,12 @@ let view = client.read(&query, min_height)?;
 
 Rootance 目前是测试网原型。先确认目标网络已启用所需能力。应用记录需要在[网络初始化](qvsp-reference.zh-CN.md#启用与兼容)时配置，单独启动开发网关不会自动启用。接入已有网络时，用已登记的凭证、可用 Gas 和账户 nonce 管理逻辑替换示例中的模拟器初始化和测试拨款。
 
-Rust 项目如果与 `qtn/` 目录并列，可以从同一份源码引用下面的依赖。SDK 随工作区提供。这些依赖覆盖客户端、协议类型和示例使用的编码与摘要函数。
+Rust 项目如果与 `rootance/` 目录并列，可以从同一份源码引用下面的依赖。SDK 随工作区提供。这些依赖覆盖客户端、协议类型和示例使用的编码与摘要函数。
 
 ```toml
 [dependencies]
-rta-core = { path = "../qtn/crates/rta-core", default-features = false }
-rta-qvsp-client = { path = "../qtn/sdks/rust" }
+rta-core = { path = "../rootance/crates/rta-core", default-features = false }
+rta-qvsp-client = { path = "../rootance/sdks/rust" }
 cbor2 = "1"
 fips204 = "0.5"
 sha2 = "0.11"

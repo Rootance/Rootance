@@ -128,7 +128,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 const PEER_KEM_HANDSHAKE_SIG_CTX: &[u8] = b"qtn-p2p-peer-kem-hs-v3";
 const PEER_SLOT_PERMIT_SIG_CTX: &[u8] = b"qtn-p2p-slot-permit-v4";
-const ZK_DISPUTE_ATTEST_SIG_CTX: &[u8] = b"rta-zk-dispute-attest-v4";
+const ZK_DISPUTE_ATTEST_SIG_CTX: &[u8] = b"qtn-zk-dispute-attest-v4";
 pub const SLOT_ACCEPT_PERMIT_VERSION_V4: u8 = 4;
 const MAX_PEER_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const SHAMIR_SUBFIELD_PLANES: usize = 4;

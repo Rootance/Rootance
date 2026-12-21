@@ -13,7 +13,7 @@
 ## Contents
 
 1. [5-Minute Quickstart](#1-5-minute-quickstart)
-2. [Core Concepts & Economics](#2-core-concepts--economics)
+2. [Core Concepts & Security Model](#2-core-concepts--security-model)
 3. [Running a Node & HTTPS Reverse Proxy](#3-running-a-node--https-reverse-proxy)
 4. [ACME v2 Certificate Automation](#4-acme-v2-certificate-automation)
 5. [Track B Developer Workflows (Agents, mTLS, MTC, PQ-vetKD, Light Clients)](#5-track-b-developer-workflows-agents-mtls-mtc-pq-vetkd-light-clients)
@@ -27,37 +27,39 @@
 ### 1.1 Prerequisites
 
 - **Rust toolchain**: standard `rustc` / `cargo` (Rust 2021 edition)
+- **Local demo** requires `curl` and Python 3.
 - **External Python verification (optional)**: Python 3.10+ with `cryptography>=50.0` (bundling **OpenSSL 4.1+** with `ML-DSA-65` support)
 
 ### 1.2 Build & Verify (16 GB RAM Safe Workflow)
 
-> **Workstation RAM Note**: Serialize `cargo` commands (`CARGO_BUILD_JOBS=1`) and avoid running unfiltered `cargo test --workspace` on 16 GB development laptops; reserve full multi-process stress suites for high-memory CI hosts and use `scripts/accept_threshold_light.py` or targeted `-- --test-threads=1` filters locally.
+> **Workstation RAM Note**: Serialize `cargo` commands (`CARGO_BUILD_JOBS=2`) and avoid running unfiltered `cargo test --workspace` on 16 GB development laptops; reserve full multi-process stress suites for high-memory CI hosts and use `scripts/accept_threshold_light.py` or targeted `-- --test-threads=1` filters locally.
 
 ```bash
 git clone https://github.com/Rootance/rootance.git
-cd qtn
+cd rootance
 
 # 1. Fast workspace compile gate & build all 5 workspace binaries
-CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=1 cargo check --workspace --all-targets
-CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=1 cargo build --release --workspace --bins
+export CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2
+cargo check --locked --workspace --all-targets
+cargo build --locked --profile ci --workspace --bins
 
 # 2. (Optional) Run reproducible lattice/STARK security checks & lightweight threshold acceptance
 python3 -B scripts/verify_lattice_security.py
 python3 -B scripts/accept_threshold_light.py
 
 # 3. (Optional) Export sample certificates & MTC artifacts to certs_out/ and verify with OpenSSL 4.1+ & 16-stage ACME E2E
-./target/release/rta-core
+./target/ci/rta-core
 pip install "cryptography>=50.0"
 python3 -B scripts/verify_openssl.py
-python3 -B scripts/e2e_acme_client.py
+QTN_PROFILE=ci python3 -B scripts/e2e_acme_client.py
 ```
 
 The build produces five standalone executables:
-- `./target/release/rta-core` — single-host PoS-BFT simulator, ACME v2 / C2SP MTC gateway, Chain RPC, and isolated local replica cluster
-- `./target/release/rta-validator` — multi-host Commonware `simplex` L1 BFT validator with four-pillar `QtnStorageEngine`
-- `./target/release/rta-signer` — isolated L2 threshold `ML-DSA-65` & `PQ-vetKD` signer (`--init-vault`, `--ceremony`, `--endorse-genesis`, `--worker`). Reprovision prior development vaults and state snapshots on upgrade. Never transplant an old WAL into a new vault.
-- `./target/release/rta-gateway` — stateless horizontal HTTP / RPC / C2SP tile edge proxy
-- `./target/release/rta-cli` — zero-runtime-dependency user & developer CLI (strictly zero `commonware-*` dependencies)
+- `./target/ci/rta-core` — single-host PoS-BFT simulator, ACME v2 / C2SP MTC gateway, Chain RPC, and isolated local replica cluster
+- `./target/ci/rta-validator` — multi-host Commonware `simplex` L1 BFT validator with four-pillar `QtnStorageEngine`
+- `./target/ci/rta-signer` — isolated L2 threshold `ML-DSA-65` & `PQ-vetKD` signer (`--init-vault`, `--ceremony`, `--endorse-genesis`, `--worker`). Reprovision prior development vaults and state snapshots on upgrade. Never transplant an old WAL into a new vault.
+- `./target/ci/rta-gateway` — stateless horizontal HTTP / RPC / C2SP tile edge proxy
+- `./target/ci/rta-cli` — zero-runtime-dependency user & developer CLI (strictly zero `commonware-*` dependencies)
 
 ### 1.3 Run a Persistent Local Devnet
 
@@ -70,7 +72,7 @@ In a first terminal, start a persistent node in **local-only** development mode 
   --data-dir ./my-rta-devnet
 ```
 
-In a second terminal, use `rta-cli` to generate post-quantum keys, register an account with `pq_lock`, anchor a file timestamp, and verify light-client proofs offline:
+In a second terminal, open the same repository root and use `rta-cli` to generate post-quantum keys, register an account with `pq_lock`, anchor a file timestamp, and verify light-client proofs offline:
 
 ```bash
 # Save the local consensus key digest for pinned offline verification
@@ -91,8 +93,8 @@ curl -fsS http://127.0.0.1:18880/chain/status -o ./devnet.json
 ./target/ci/rta-cli status
 
 # Verify Alice's account state as a light client: account leaf -> Merkle path -> state root -> BFT finality signature
-ALICE_ID=$(python3 -c 'import json; print(json.load(open("alice.json"))["account_id"])')
-./target/ci/rta-cli verify account-proof --id "$ALICE_ID"
+ALICE_ID=$(python3 -B -c 'import json; print(json.load(open("alice.json"))["account_id"])')
+./target/ci/rta-cli verify account-proof --id="$ALICE_ID" --trusted-pk ./devnet.json
 ```
 
 Stop the node with `Ctrl+C` and **restart it with the same `--data-dir ./my-rta-devnet`**: the Root CA, registered accounts, `pq_lock` state, wall-clock slot clock, issued certificates, CRLs, MTC window id, pending system-op journal, and per-replica WAL anti-replay tombstones are all restored.
@@ -277,7 +279,7 @@ The defaults are the **secure configuration**: public-DNS HTTP-01 (with SSRF blo
 Use this HTTPS configuration for isolated integration tests. Restrict access to the reverse proxy and keep development signing keys away from public services.
 
 ```bash
-./target/release/rta-core --serve --dev-single-host-direct-sign --dev \
+./target/ci/rta-core --serve --dev-single-host-direct-sign --dev \
   --public-http01 --no-faucet --strict-billing \
   --bind 127.0.0.1:18880 \
   --public-url https://acme.example.org \
@@ -340,7 +342,7 @@ A complete runnable Python example (with `ML-DSA-65`, `ES256`, `EAB`, wildcard `
 
 ```bash
 # Option A: verify the ML-DSA-65 issuer signature offline with rta-cli
-./target/release/rta-cli verify cert \
+./target/ci/rta-cli verify cert \
   --cert certs_out/leaf_dmsg.pem \
   --issuer certs_out/ica_apac.pem
 
@@ -367,7 +369,7 @@ Both CRLs carry a 7-day `nextUpdate`. They are re-signed on every revocation and
 | URI form                                          | Rule                                                                                          |
 | :------------------------------------------------ | :-------------------------------------------------------------------------------------------- |
 | `scheme://<dns-name>/...`, `did:web:<dns-name>`   | The same ACME account must hold a valid authorization for that host (proof of DNS control); a fresh proof transfers ownership |
-| `rta://<AccountId>/...`                           | Only that `AccountId`                                                                         |
+| `rta://<AccountId>/...`                           | Only that `AccountId` (case-sensitive)                                                                         |
 | `urn:<nid>:<nss>`, `did:<method>:<id>` (non-web)  | First come; afterwards only the owner can re-bind it. Ownership survives revocation so the name can not be squatted |
 | `dns:...`                                         | Reserved for ACME validation results; can not be registered manually                         |
 
@@ -377,22 +379,22 @@ Re-binding (rotation or a domain transfer) revokes the old record as `superseded
 # 1. Register an Agent credential (the linked ACME kid is created and cached automatically)
 #    agent://planner.dmsg.net/core needs an ACME validation of planner.dmsg.net by this account;
 #    without DNS validation use urn:dmsg:planner or rta://<your AccountId>/planner instead
-./target/release/rta-cli iccsa register \
+./target/ci/rta-cli iccsa register \
   --key ./alice.json \
   --uri "agent://planner.dmsg.net/core" \
   --spki-hash "1111111111111111111111111111111111111111111111111111111111111111"
 
 # 2. Query the credential and its SMT inclusion proof (public)
-./target/release/rta-cli iccsa get --uri "agent://planner.dmsg.net/core"
+./target/ci/rta-cli iccsa get --uri "agent://planner.dmsg.net/core"
 
 # 3. Rotate the key (owner account only; the old record is superseded)
-./target/release/rta-cli iccsa rotate \
+./target/ci/rta-cli iccsa rotate \
   --key ./alice.json \
   --uri "agent://planner.dmsg.net/core" \
   --spki-hash "2222222222222222222222222222222222222222222222222222222222222222"
 
 # 4. Revoke the credential (rolls the MTC tree head)
-./target/release/rta-cli iccsa revoke \
+./target/ci/rta-cli iccsa revoke \
   --key ./alice.json \
   --uri "agent://planner.dmsg.net/core" \
   --reason 1
@@ -406,14 +408,14 @@ ACME orders with `profile: "mtc"` (Track A `<PEN>.1`, `log_number 1..=32768`) or
 
 ```bash
 # Fetch dual-track MTC tree-head metadata, unsigned RFC 9925 MTC CA trust anchor, cosigner roster, checkpoint & C2SP landmarks
-./target/release/rta-cli mtc tree-head --out ./tree_head.json
-./target/release/rta-cli mtc ca --track track-a --out ./track_a_ca.pem
-./target/release/rta-cli mtc cosigners --track track-a --out ./track_a_cosigners.json
-./target/release/rta-cli mtc checkpoint --track track-a --out ./checkpoint.txt
-./target/release/rta-cli mtc landmarks --track track-a --out ./landmarks.txt
+./target/ci/rta-cli mtc tree-head --out ./tree_head.json
+./target/ci/rta-cli mtc ca --track track-a --out ./track_a_ca.pem
+./target/ci/rta-cli mtc cosigners --track track-a --out ./track_a_cosigners.json
+./target/ci/rta-cli mtc checkpoint --track track-a --out ./checkpoint.txt
+./target/ci/rta-cli mtc landmarks --track track-a --out ./landmarks.txt
 
 # Mandatory clock-anchored 12-step verifier (pinned --ca and --cosigners required; verifies Standalone CA + >=2 Mirror Cosigners OR 0-sig Landmark-Relative MTC)
-./target/release/rta-cli mtc-verify \
+./target/ci/rta-cli mtc-verify \
   --cert ./mtc_cert.pem \
   --ca ./track_a_ca.pem \
   --cosigners ./track_a_cosigners.json
@@ -431,45 +433,45 @@ Senders encrypt offline with the authenticated master public key and target scop
 
 ```bash
 # 1. Pure offline encryption (51.64 µs, 0 STARK, 0 Gas; supports --scope-account / --scope-domain / --scope-timelock)
-./target/release/rta-cli vetkd encrypt \
+./target/ci/rta-cli vetkd encrypt \
   --key ./alice.json \
   --suffix "vault-2026" \
   --message "top-secret-api-token" \
   --out ./vault.ct.json
 
 # 2a. Extract reusable identity secret key ONCE (saved with 0600 permissions), then decrypt unlimited ciphertexts offline (59.36 µs, 0 RPC):
-./target/release/rta-cli vetkd extract-key \
+./target/ci/rta-cli vetkd extract-key \
   --key ./alice.json \
   --suffix "vault-2026" \
   --out ./alice_vault.sk.cbor
-./target/release/rta-cli vetkd decrypt \
+./target/ci/rta-cli vetkd decrypt \
   --sk-id ./alice_vault.sk.cbor \
   --ct ./vault.ct.json
 
 # 2b. Or single-command convenience roundtrip:
-./target/release/rta-cli vetkd derive \
+./target/ci/rta-cli vetkd derive \
   --key ./alice.json \
   --ct ./vault.ct.json
 
 # 3. Public UTC Timelock (encrypt offline to a Unix timestamp; archive once via --public-tpk; anyone decrypts via /chain/timelock/utc/{secs}):
 UNLOCK_UTC=$(($(date +%s) + 2))
-./target/release/rta-cli vetkd timelock-encrypt \
+./target/ci/rta-cli vetkd timelock-encrypt \
   --unlock-utc "$UNLOCK_UTC" \
   --message "embargoed-release-secret" \
   --out ./timelock.ct.json
 sleep 3
-./target/release/rta-cli vetkd extract-key \
+./target/ci/rta-cli vetkd extract-key \
   --key ./alice.json \
   --scope-timelock-utc "$UNLOCK_UTC" \
   --public-tpk \
   --out ./timelock.sk.cbor
-./target/release/rta-cli vetkd timelock-decrypt --ct ./timelock.ct.json
+./target/ci/rta-cli vetkd timelock-decrypt --ct ./timelock.ct.json
 
 # 4. PQ Randomness Beacon & Trusted Timestamp Authority (TSA):
-./target/release/rta-cli beacon get --out ./beacon_latest.json
-./target/release/rta-cli beacon verify --proof ./beacon_latest.json --domain "raffle-v1"
-./target/release/rta-cli beacon tsa --key ./alice.json --file ./vault.ct.json --out ./tsa_token.json
-./target/release/rta-cli verify timestamp-token --token ./tsa_token.json --file ./vault.ct.json
+./target/ci/rta-cli beacon get --out ./beacon_latest.json
+./target/ci/rta-cli beacon verify --proof ./beacon_latest.json --domain "raffle-v1" --trusted-pk ./devnet.json
+./target/ci/rta-cli beacon tsa --key ./alice.json --file ./vault.ct.json --out ./tsa_token.json
+./target/ci/rta-cli verify timestamp-token --token ./tsa_token.json --file ./vault.ct.json --trusted-pk ./devnet.json
 ```
 
 > With exact 30-bit coefficients, the compact ciphertext adds 40,592 bytes to the plaintext. Resharing preserves the master public key. Signers use the new epoch’s material for delivery.
@@ -481,18 +483,18 @@ sleep 3
 The standalone gateway returns a `V8StateProof`. The CLI checks the account record and Merkle path, recomputes the block state root and verifies finality. Obtain the consensus key digest independently, for example from a trusted genesis file. If the account changed after the last block, the gateway returns HTTP 409. Retry after the next block.
 
 ```bash
-./target/release/rta-cli verify account-proof --id "$ALICE_ID" --consensus-pk-digest "$PK_DIGEST"
+./target/ci/rta-cli verify account-proof --id "$ALICE_ID" --consensus-pk-digest "$PK_DIGEST"
 ```
 
 Multi-host gateways return QMDB proofs. The CLI authenticates the Simplex header and checks the account key against its state root. It reads balances and credential counts from the verified record and ignores JSON display fields.
 
 ```bash
 # Fetch CBOR and verify ML-DSA finality with an independently verified local roster
-./target/release/rta-cli verify account-proof --id "$ALICE_ID" --cbor --omit-pks --trusted-pk validators.json
+./target/ci/rta-cli verify account-proof --id "$ALICE_ID" --cbor --omit-pks --trusted-pk validators.json
 # Request a proof covered by a cached landmark
-./target/release/rta-cli verify account-proof --id "$ALICE_ID" --known-landmark 7 --landmarks anchors.cbor --trusted-pk validators.json --wots-root "$WOTS_ROOT"
+./target/ci/rta-cli verify account-proof --id "$ALICE_ID" --known-landmark 7 --landmarks anchors.cbor --trusted-pk validators.json --wots-root "$WOTS_ROOT"
 # Verify a proof with an inline STARK offline
-./target/release/rta-cli verify account-proof --proof account.cbor --id "$ALICE_ID" --wots-root "$WOTS_ROOT"
+./target/ci/rta-cli verify account-proof --proof account.cbor --id "$ALICE_ID" --wots-root "$WOTS_ROOT"
 ```
 
 The gateway selects the finality proof according to landmark availability. `--landmarks` accepts independently trusted anchors or landmark records to verify. `--wots-root` supplies the 32-byte anchor bound to the validator count. Missing trust anchors cause a nonzero exit by default. Use `--allow-unpinned` only for diagnostics. Unpinned results are marked `UNPINNED` and an explicit pin mismatch still fails.

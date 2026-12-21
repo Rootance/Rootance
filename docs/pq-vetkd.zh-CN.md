@@ -76,6 +76,8 @@ rta-cli vetkd recover-key --mpk mpk.cbor --tsk tsk.cbor --delivery delivery.json
 | **`AppStateGuarded`** | `chain:<chain_id>\|app:self:<AccountId>:<slug>:<instance>:<policy>` | 持有已验证活跃身份主钥公钥的发送方 | 经[QVSP](qvsp-reference.zh-CN.md#条件密钥派生)读取守卫授权的申请人，限 Simplex 私有传输 | 团队文档 |
 | **`BeaconRound`（共识强信标保留域）** | `"chain:<chain_id>\|beacon-round:<round>"`（默认子身份 `"seed"`） | 已认证 L1 验证者（`beacon_l1_validators`，质押 `>= 10 QTN`）向 `NS_BEACON_BUF` 提交加密 32 B 随机熵种子 | **仅限共识内核自动触发（`0 Gas`）**，采用确定性公开传输密钥对 `tpk_pub`（`derive_public_transport_keypair`）；外部用户交易直接拒绝（`VETKD_RESERVED_BEACON_SCOPE`） | 跨签名子集结果恒定一致的后量子强随机信标（`StrongBeacon`） |
 
+在 `VerifiedDomain` 下，新账户身份使用 `rta://<AccountId>/...`。打开旧信封时请完整保留原 URI，包括旧的 `qtn://` 前缀。两种格式都只允许对应账户提取密钥。替换协议前缀或更改 Base64URL 账户标识、路径的大小写都会改变派生输入。
+
 [团队投票表](qvsp-reference.zh-CN.md#团队透明投票)和永久名册不能作为条件派生的目标或依赖。公开表决结论不包含解密授权。
 
 启用[协议治理](qvsp-reference.zh-CN.md#协议治理)后，同团队正式提案行可作为具名活跃主钥的读取依赖。只有已执行的限定授权可授予指定受益人和以斜线分隔的前缀。释放前再次检查取消状态和紧急暂停。普通表态、选票和成员表不能授予访问权。

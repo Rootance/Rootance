@@ -120,9 +120,7 @@ use crate::p2p_node::{
     NetworkedP2pCluster, PrivateOnlineSignClusterOutcome, ReplicaFailure, WirePairwiseMaskOpening,
     WirePoly, WireSigShareBundle, VETKD_BASE_SESSION_LIMIT,
 };
-use crate::pki_chain::{
-    DAcmeReplicaAttestation, RootTrack, DEFAULT_PUBLIC_CRL_URL, DEFAULT_PUBLIC_ICA_URL,
-};
+use crate::pki_chain::{DAcmeReplicaAttestation, RootTrack};
 use crate::pq_vetkd::{
     AggregatedEncryptedVetKdShare, PqTransportPublicKey, PqVetKdCiphertext,
     PqVetKdMasterPublicKey, VetKdIdentityScope,

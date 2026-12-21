@@ -154,6 +154,7 @@ fn threshold_proofs_omits_beacon_batch_when_unseeded_and_attaches_when_seeded_or
             vetkd_epoch_used: BTreeMap::new(),
             vetkd_epoch_capacity: BTreeMap::new(),
             vetkd_policy: None,
+            rootance_issuer_urls: true,
         },
         next_bundle_id: 1,
         clock_genesis_unix_ms: 0,

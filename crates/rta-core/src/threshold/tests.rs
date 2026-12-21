@@ -492,6 +492,20 @@ fn crl_and_self_test_restore_check_the_same_bundle_invariants() {
 }
 
 #[test]
+fn pre_rootance_accounting_keeps_its_canonical_encoding() {
+    // Seven original fields. No URL selector was present in old signed snapshots.
+    let mut wire = hex::decode("a701a4015820").unwrap();
+    wire.extend_from_slice(&[44; 32]);
+    wire.extend(hex::decode("0200031a0010000004f402a003a004a005f406a007a0").unwrap());
+    let old: Accounting = cbor2::from_slice(&wire).unwrap();
+    assert!(!old.rootance_issuer_urls);
+    assert_eq!(cbor2::to_canonical_vec(&old).unwrap(), wire);
+    let current = Accounting::genesis([44; 32]);
+    assert!(current.rootance_issuer_urls);
+    assert_ne!(current.issuer_urls(), old.issuer_urls());
+}
+
+#[test]
 fn sparse_spending_and_retirement_survive_canonical_cbor() {
     let mut a = Accounting::genesis([44; 32]);
     let mut call = base_call();

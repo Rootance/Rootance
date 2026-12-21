@@ -689,6 +689,11 @@ fn main() {
         match store.restore_validator_state(
             &mut restored_chain, genesis_digest_bytes, &voters, g0_import.as_deref(), g0_withdraw,
         ).await {
+            Ok(Some(_)) if restored_chain.threshold_accounting.issuer_urls()
+                != genesis_chain.threshold_accounting.issuer_urls() => {
+                eprintln!("refusing validator directory: issuer URLs differ from genesis");
+                std::process::exit(1);
+            }
             Ok(Some(anchor)) if anchor.height > 0 => {
                 if let Some(id) = restored_chain
                     .qvsp_economics()

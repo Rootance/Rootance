@@ -395,6 +395,11 @@ impl QtnGenesisTemplate {
         &self,
         snapshot: &ChainLedgerSnapshot,
     ) -> Result<Box<QuantumTrustChain>, String> {
+        if snapshot.threshold_accounting.issuer_urls()
+            != self.genesis_snapshot.threshold_accounting.issuer_urls()
+        {
+            return Err("snapshot issuer URLs differ from genesis".into());
+        }
         let mut chain = Self::build_empty_chain(
             &self.chain_id,
             self.genesis_unix_ms,
@@ -410,6 +415,13 @@ impl QtnGenesisTemplate {
             chain.ica_ski = *trust.anchor.ica_ski;
             chain.root_cert_der = trust.anchor.root_cert_der.to_vec();
             chain.ica_cert_der = trust.anchor.ica_cert_der.to_vec();
+        } else if !snapshot.threshold_accounting.rootance_issuer_urls {
+            // Unsigned development snapshots lack the signed genesis issuer DN.
+            chain.ica_dn = rta_core::x509::DistinguishedName {
+                country: "US".into(),
+                organization: "QuantumTrust".into(),
+                common_name: "QuantumTrust ICA".into(),
+            };
         }
         chain.restore_ledger_snapshot(snapshot.clone())?;
         if !self.validator_accounts.is_empty() && chain.beacon_l1_validators.is_empty() {
@@ -436,11 +448,7 @@ impl QtnGenesisTemplate {
             fast,
             empty_cluster,
             (*ica_transcript).clone(),
-            rta_core::x509::DistinguishedName {
-                country: "US".into(),
-                organization: "Rootance".into(),
-                common_name: "QuantumTrust ICA".into(),
-            },
+            rta_core::pki_chain::QuantumTrustPkiBlockchain::genesis_dns().1,
             [0x51; 20],
             Vec::new(),
             Vec::new(),
@@ -465,8 +473,19 @@ impl QtnGenesisTemplate {
         if let Some(t) = &self.trust {
             return Sha256Digest::from(t.digest);
         }
+        // Signed genesis already commits the entire snapshot. Distinguish the
+        // two unsigned devnet configurations even with identical seeds and IDs.
+        let domain = if self
+            .genesis_snapshot
+            .threshold_accounting
+            .rootance_issuer_urls
+        {
+            b"QTN-SIMPLEX-GENESIS-V2|"
+        } else {
+            b"QTN-SIMPLEX-GENESIS-V1|"
+        };
         Sha256::hash(&[
-            b"QTN-SIMPLEX-GENESIS-V1|",
+            domain,
             self.chain_id.as_bytes(),
             self.genesis_snapshot.last_block_header_hash.as_ref(),
         ])

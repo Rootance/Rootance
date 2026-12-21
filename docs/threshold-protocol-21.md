@@ -26,6 +26,12 @@ A public pulse for [sealed voting](qvsp-reference.md#sealed-voting) uses the exi
 
 [Organization orders](qvsp-reference.md#organization-claims-and-issuance) pin the claim at `AuthorizedOrderSpec` key 23. Holders pin the signed genesis registry and require same-root proofs of the current grant, template descriptor and claim. They independently check usage, CAA, fees, registration and the TBS clamped to the claim expiry. After delivery use certificate revocation and CRLs.
 
+### Compatibility with existing networks
+
+New genesis snapshots set `Accounting` key 11 to `true` to select the CRL and CA issuers URLs at `pki.rootance.org`. Older snapshots omit the key and keep the original URLs at `pki.quantumtrust.network`. These URLs are part of the signed certificate bytes. Validators use the original selection during replay, and holders check it against signed genesis before signing. Unsigned development snapshots use the `QTN-SIMPLEX-GENESIS-V2|` digest prefix for the new configuration and retain `QTN-SIMPLEX-GENESIS-V1|` for the old one.
+
+The MPC handshake, echo permit, dispute frame and dispute attestation keep their original `qtn-` signature contexts. The signer-set digest also keeps its original prefix. See the [wire constants](api-reference.md#62-state-evidence-and-transcripts).
+
 ## Share handling
 
 | Stage | Enforcement |

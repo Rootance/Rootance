@@ -11,7 +11,7 @@
 
 use crate::account_id::AccountId;
 use crate::chain_kernel::PresigCoordinator;
-use crate::csr::verify_and_extract_x509_cert_serial_and_pk;
+use crate::csr::verify_genesis_ca;
 use crate::dkg::{run_distributed_keygen, PqKeyTranscript};
 use crate::mtc_plants::{
     cert_smt_key, CertLifecycleStatus, CertRegistryLedger, CtCertRecord, Hash256,
@@ -546,6 +546,34 @@ pub struct GenesisCertificates {
     pub ica_cert_der: Vec<u8>,
 }
 
+#[derive(Debug)]
+pub(crate) struct GenesisAuthorities {
+    pub root_serial: Vec<u8>,
+    pub root_dn: DistinguishedName,
+    pub ica_serial: Vec<u8>,
+    pub ica_dn: DistinguishedName,
+}
+
+impl GenesisCertificates {
+    pub(crate) fn verify(
+        &self,
+        root_pk: &[u8; PK_BYTES],
+        ica_pk: &[u8; PK_BYTES],
+    ) -> Result<GenesisAuthorities, String> {
+        let (root_serial, root_dn) = verify_genesis_ca(&self.root_cert_der, root_pk, root_pk, None)
+            .map_err(|e| format!("persisted Root CA certificate rejected: {e}"))?;
+        let (ica_serial, ica_dn) =
+            verify_genesis_ca(&self.ica_cert_der, root_pk, ica_pk, Some(&root_dn))
+                .map_err(|e| format!("persisted Issuing CA certificate rejected: {e}"))?;
+        Ok(GenesisAuthorities {
+            root_serial,
+            root_dn,
+            ica_serial,
+            ica_dn,
+        })
+    }
+}
+
 /// Dual-root governance track distinguishing public WebPKI compliance from sovereign native PKI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RootTrack {
@@ -576,7 +604,8 @@ impl QuantumTrustPkiBlockchain {
         out
     }
 
-    pub(crate) fn genesis_dns() -> (DistinguishedName, DistinguishedName) {
+    /// Distinguished names for a newly provisioned root and issuing CA.
+    pub fn genesis_dns() -> (DistinguishedName, DistinguishedName) {
         (
             DistinguishedName {
                 country: "SG".to_string(),
@@ -744,23 +773,18 @@ impl QuantumTrustPkiBlockchain {
 
     /// Restores the genesis PKI state from persisted certificates without signing anything.
     fn restore_genesis(
-        root_ca: Box<ThresholdCaCommittee>,
-        ica_apac: Box<ThresholdCaCommittee>,
+        mut root_ca: Box<ThresholdCaCommittee>,
+        mut ica_apac: Box<ThresholdCaCommittee>,
         certs: &GenesisCertificates,
     ) -> Result<Self, String> {
-        let root_pk = root_ca.transcript.pk_bytes;
-        let (root_serial, root_subject_pk) =
-            verify_and_extract_x509_cert_serial_and_pk(&certs.root_cert_der, &root_pk)
-                .map_err(|e| format!("persisted Root CA certificate rejected: {}", e))?;
-        if root_subject_pk != root_pk {
-            return Err("persisted Root CA certificate does not match the re-derived Root key".into());
-        }
-        let (ica_serial, ica_subject_pk) =
-            verify_and_extract_x509_cert_serial_and_pk(&certs.ica_cert_der, &root_pk)
-                .map_err(|e| format!("persisted Issuing CA certificate rejected: {}", e))?;
-        if ica_subject_pk != ica_apac.transcript.pk_bytes {
-            return Err("persisted Issuing CA certificate does not match the re-derived ICA key".into());
-        }
+        let GenesisAuthorities {
+            root_serial,
+            root_dn,
+            ica_serial,
+            ica_dn,
+        } = certs.verify(&root_ca.transcript.pk_bytes, &ica_apac.transcript.pk_bytes)?;
+        root_ca.dn = root_dn;
+        ica_apac.dn = ica_dn;
         let (root_rec, root_smt_key, ica_rec, ica_smt_key) =
             Self::genesis_records(&root_ca, &ica_apac, &root_serial, &ica_serial);
         let mut cert_registry = CertRegistryLedger::new();

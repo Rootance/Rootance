@@ -339,6 +339,18 @@ mod tests {
             identity_uri: "https://example.com/Profile".into(),
         };
         assert!(parse(&env).is_ok());
+        let owner = crate::account_id::AccountId::from([1; 16]);
+        for scheme in ["qtn", "rta"] {
+            let uri = format!("{scheme}://{owner}/Agent/Case");
+            env.scope = VetKdIdentityScope::VerifiedDomain {
+                identity_uri: uri.clone(),
+            };
+            let parsed = parse(&env).unwrap();
+            assert_eq!(
+                parsed.canonical_scope().unwrap(),
+                format!("chain:test|dacme:{uri}")
+            );
+        }
     }
 
     #[test]

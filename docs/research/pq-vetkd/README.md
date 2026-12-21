@@ -33,7 +33,7 @@ The caller of `PinnedDirectory::publish` authenticates the publication, chain, g
 
 ## Published measurements
 
-The [December 20 archive](https://github.com/Rootance/QTN/tree/aee69ed12cc599a9881b4aef907df429dccb4c3a/docs/research/pq-vetkd/runs/2026-12-20) contains the raw logs, CSVs, source revisions and checksums for the paper. Git tracks the [manuscript](paper.zh-CN.md) and scripts. Measurements and rendered PDFs live under the repository's ignored `output/` directory.
+The [December 20 archive](https://github.com/Rootance/rootance/tree/aee69ed12cc599a9881b4aef907df429dccb4c3a/docs/research/pq-vetkd/runs/2026-12-20) contains the raw logs, CSVs, source revisions and checksums for the paper. Git tracks the [manuscript](paper.zh-CN.md) and scripts. Measurements and rendered PDFs live under the repository's ignored `output/` directory.
 
 From the repository root, restore the published measurements once if `output/pq-vetkd/runs/` is absent. This requires the archive commit in your local Git history. The command preserves existing files.
 
@@ -57,7 +57,7 @@ The renderer checks the five inventories before embedding the data and sources i
 
 ## Reproduction
 
-To collect fresh measurements, start in the repository root. The detached worktrees below select the archived collectors. The historical controls require their Git objects and the fixed fixture commits listed below. Each build uses the workspace ISA baseline, two build jobs, two Rayon threads and one test at a time. Run the following commands sequentially.
+To collect fresh measurements, start in the repository root. The detached worktrees below select the archived collectors. The historical controls require their Git objects and the fixed fixture commits listed below. The current collector also supports `--original` and `--control`. Both modes use the archived `qtn-*` paths and packages. A run without either flag uses the local `rta-*` crates. Each build uses the workspace ISA baseline, two build jobs, two Rayon threads and one test at a time. Run the following commands sequentially.
 
 ```sh
 out="$PWD/output/pq-vetkd/repeat"
@@ -104,10 +104,10 @@ The conditional honest-decryption calculation in `analyze.py` assumes an already
 
 The CSVs beside the manuscript and original entries in [validation.txt](validation.txt) preserve earlier runs. The December 20 tables in the [paper](paper.zh-CN.md) use the [published measurements](#published-measurements). The engineering review was written against `d0bd045`. The `1336420` control predates that review and includes a different slot format.
 
-The deliberate slow-response CLI regression runs from the paper revision. A loopback server reads one POST and waits 92 seconds before returning HTTP 503. The test requires the CLI to deliver that response with no second request.
+The deliberate slow-response CLI regression runs from the paper revision using its original crate name. In the current workspace, use `rta-cli` for both arguments. A loopback server reads one POST and waits 92 seconds before returning HTTP 503. The test requires the CLI to deliver that response with no second request.
 
 ```sh
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo test --locked -p rta-cli --bin rta-cli \
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo test --locked -p qtn-cli --bin qtn-cli \
   tests::synchronous_vetkd_waits_for_a_delayed_response_without_reposting -- --ignored --exact --test-threads=1
 ```
 

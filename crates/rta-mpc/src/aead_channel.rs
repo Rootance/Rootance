@@ -26,6 +26,7 @@ use fips203::ml_kem_768;
 use fips203::traits::{Decaps, Encaps, KeyGen as KemKeyGen, SerDes as KemSerDes};
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen as DsaKeyGen, SerDes as DsaSerDes, Signer, Verifier};
+use rta_core::committee::MPC_DISPUTE_FRAME_CTX;
 use rta_core::ring::{PK_BYTES, SIG_BYTES};
 use rta_core::shamir::NodeId;
 use serde_bytes::{ByteArray, ByteBuf};
@@ -38,9 +39,9 @@ pub const MLKEM768_DK_BYTES: usize = ml_kem_768::DK_LEN;
 pub const MLKEM768_CT_BYTES: usize = ml_kem_768::CT_LEN;
 pub const MLDSA65_SK_BYTES: usize = ml_dsa_65::SK_LEN;
 
-const HANDSHAKE_SIG_CTX: &[u8] = b"rta-mpc-aead-hs-v3";
-const ECHO_PERMIT_SIG_CTX: &[u8] = b"rta-mpc-echo-permit-v3";
-const DISPUTE_FRAME_SIG_CTX: &[u8] = b"rta-mpc-dispute-frame-v3";
+// These bytes are part of the deployed wire format, independent of crate names.
+const HANDSHAKE_SIG_CTX: &[u8] = b"qtn-mpc-aead-hs-v3";
+const ECHO_PERMIT_SIG_CTX: &[u8] = b"qtn-mpc-echo-permit-v3";
 
 /// Public identity bundle registered on-chain for one L2 threshold signer.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -802,7 +803,7 @@ impl SignedDisputeBroadcastFrame {
     ) -> Result<Self, String> {
         let digest: [u8; 32] = Sha3_256::digest(payload).into();
         let msg = Self::signing_bytes(&session_id, round, local.node_id, &digest);
-        let sig = local.sign_context(DISPUTE_FRAME_SIG_CTX, &msg)?;
+        let sig = local.sign_context(MPC_DISPUTE_FRAME_CTX, &msg)?;
         Ok(Self {
             session_id: ByteArray::new(session_id),
             round,
@@ -820,7 +821,7 @@ impl SignedDisputeBroadcastFrame {
             return false;
         };
         let msg = Self::signing_bytes(&self.session_id, self.round, self.sender, &self.payload_sha3);
-        pk.verify(&msg, &raw_sig, DISPUTE_FRAME_SIG_CTX)
+        pk.verify(&msg, &raw_sig, MPC_DISPUTE_FRAME_CTX)
     }
 }
 
@@ -1058,6 +1059,16 @@ mod tests {
         // 1. 1-RTT mutual handshake.
         let (hs1, pend1) = initiate_handshake_half("qtn-dev", 3, session, &id1, &pub2).unwrap();
         let (hs2, pend2) = initiate_handshake_half("qtn-dev", 3, session, &id2, &pub1).unwrap();
+        // Verify with the historical contexts independently of the receiving peer.
+        let pk1 = ml_dsa_65::PublicKey::try_from_bytes(id1.auth_pk).unwrap();
+        let digest = MpcAeadHandshakeMsg::signing_transcript(
+            "qtn-dev", 3, &session, 1, 2, &hs1.kem_ciphertext,
+        );
+        assert!(pk1.verify(
+            &digest,
+            &hs1.signature.as_slice().try_into().unwrap(),
+            b"qtn-mpc-aead-hs-v3",
+        ));
 
         let mut link1 = finalize_handshake_half(pend1, &id1, &pub2, &hs2).unwrap();
         let mut link2 = finalize_handshake_half(pend2, &id2, &pub1, &hs1).unwrap();
@@ -1088,6 +1099,11 @@ mod tests {
 
         let v1 = echo1.sign_open_winner_permit(0, &id1).unwrap();
         let v2 = echo2.sign_open_winner_permit(0, &id2).unwrap();
+        assert!(pk1.verify(
+            &EchoTranscriptHasher::permit_message(&session, 0, &echo1.current_digest()),
+            &v1.signature.as_slice().try_into().unwrap(),
+            b"qtn-mpc-echo-permit-v3",
+        ));
         echo1
             .verify_echo_quorum_before_open(0, &[v1.clone(), v2], &roster_pks)
             .unwrap();
@@ -1116,6 +1132,22 @@ mod tests {
 
         let df_a = SignedDisputeBroadcastFrame::sign(session, 1, b"m2", &id2).unwrap();
         let df_b = SignedDisputeBroadcastFrame::sign(session, 1, b"m2_EQUIVOCATED", &id2).unwrap();
+        let evidence = rta_core::committee::SigningFraudEvidence::MpcBroadcastEquivocation {
+            session_id: session.into(),
+            round: 1,
+            sender: 2,
+            payload_sha3_a: df_a.payload_sha3,
+            sig_a: ByteArray::new(df_a.signature.as_slice().try_into().unwrap()),
+            payload_sha3_b: df_b.payload_sha3,
+            sig_b: ByteArray::new(df_b.signature.as_slice().try_into().unwrap()),
+        };
+        assert_eq!(MPC_DISPUTE_FRAME_CTX, b"qtn-mpc-dispute-frame-v3");
+        rta_core::committee::verify_signing_fraud_evidence(
+            1,
+            &id2.auth_pk,
+            &cbor2::to_canonical_vec(&evidence).unwrap(),
+        )
+        .unwrap();
         assert_eq!(
             verify_broadcast_equivocation_evidence(&df_a, &df_b, &roster_pks),
             Some(2)

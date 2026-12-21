@@ -53,6 +53,12 @@ pub struct IdentityRegistration {
 
 pub type IdentityRegistry = BTreeMap<String, IdentityRegistration>;
 
+/// Both schemes use a case-sensitive Base64URL authority. Keep the spelling
+/// intact because the complete URI is a registry key and a vetKD scope.
+pub(crate) fn is_account_scheme(scheme: &str) -> bool {
+    matches!(scheme, "rta" | "qtn")
+}
+
 /// Parses and classifies an identity URI. Rejects anything ambiguous: uppercase schemes or hosts,
 /// userinfo, ports, whitespace/control characters, unsupported schemes and the reserved `dns:`.
 pub fn classify_identity_uri(uri: &str) -> Result<IdentityAuthority, String> {
@@ -88,10 +94,10 @@ pub fn classify_identity_uri(uri: &str) -> Result<IdentityAuthority, String> {
                 "INVALID_IDENTITY_URI: authority must be a bare host (no userinfo or port)".into(),
             );
         }
-        if scheme == "rta" {
-            let id: AccountId = authority
-                .parse()
-                .map_err(|_| "INVALID_IDENTITY_URI: rta://<AccountId>/... needs a valid AccountId")?;
+        if is_account_scheme(scheme) {
+            let id: AccountId = authority.parse().map_err(|_| {
+                format!("INVALID_IDENTITY_URI: {scheme}://<AccountId>/... needs a valid AccountId")
+            })?;
             return Ok(IdentityAuthority::Account(id));
         }
         return dns_authority(authority);
@@ -275,7 +281,7 @@ where
         IdentityAuthority::Account(owner) => {
             if has_extra_dns_evidence {
                 return Err(
-                    "VETKD_UNEXPECTED_DACME_EVIDENCE: account-scoped rta:// URI does not accept DNS attestations"
+                "VETKD_UNEXPECTED_DACME_EVIDENCE: account-scoped URI does not accept DNS attestations"
                         .into(),
                 );
             }
@@ -362,6 +368,7 @@ mod tests {
             "did:web:",
             "agent://a b/x",
             "rta://not-an-account/x",
+            "qtn://not-an-account/x",
         ] {
             assert!(classify_identity_uri(bad).is_err(), "{bad} must be rejected");
         }
@@ -409,11 +416,31 @@ mod tests {
             Ok(())
         })
         .is_ok());
-        let scoped = format!("rta://{}/agent", alice);
-        assert!(authorize_identity_claim(&reg, &scoped, alice, |_| Ok(())).is_ok());
-        assert!(authorize_identity_claim(&reg, &scoped, mallory, |_| Ok(()))
-            .unwrap_err()
-            .contains("IDENTITY_ACCOUNT_SCOPE_MISMATCH"));
+        let certs = BTreeMap::new();
+        for scheme in ["rta", "qtn"] {
+            let scoped = format!("{scheme}://{alice}/agent");
+            assert!(authorize_identity_claim(&reg, &scoped, alice, |_| panic!()).is_ok());
+            assert!(
+                authorize_identity_claim(&reg, &scoped, mallory, |_| panic!())
+                    .unwrap_err()
+                    .contains("IDENTITY_ACCOUNT_SCOPE_MISMATCH")
+            );
+            let extract = |who| {
+                authorize_vetkd_verified_domain_extraction(
+                    &reg,
+                    &certs,
+                    &scoped,
+                    who,
+                    1,
+                    false,
+                    |_| panic!(),
+                )
+            };
+            assert_eq!(extract(alice), Ok(IdentityAuthority::Account(alice)));
+            assert!(extract(mallory)
+                .unwrap_err()
+                .contains("IDENTITY_ACCOUNT_SCOPE_MISMATCH"));
+        }
         assert!(uri_authority_within(
             "spiffe://gw-1.dmsg.net/agent",
             &["gw-1.dmsg.net".to_string()]

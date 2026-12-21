@@ -238,6 +238,7 @@ pub(crate) async fn certified_worker(
     genesis.set_genesis_state_from_chain(&mut chain);
     let parent = digest_bytes(&genesis.genesis_digest());
     genesis.trust = Some(Arc::new(crate::genesis::Trust {
+        issuer_urls: chain.threshold_accounting.issuer_urls(),
         validator_count: 1,
         anchor: chain.export_genesis_static_anchor(),
         attestors: BTreeMap::new(),

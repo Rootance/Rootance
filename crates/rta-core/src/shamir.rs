@@ -237,7 +237,7 @@ pub fn signer_set_digest(signer_set: &[NodeId]) -> [u8; 32] {
     let mut sorted = signer_set.to_vec();
     sorted.sort_unstable();
     let mut h = Shake256::default();
-    h.update(b"rta-signer-set-v3/");
+    h.update(b"qtn-signer-set-v3/");
     h.update(&(sorted.len() as u32).to_le_bytes());
     for id in sorted {
         h.update(&id.to_le_bytes());
@@ -491,6 +491,10 @@ mod tests {
 
     #[test]
     fn signer_set_digest_is_order_independent_and_set_bound() {
+        assert_eq!(
+            hex::encode(signer_set_digest(&[1, 2, 3])),
+            "78d817b014a4fa0b2ec0f25a41da232ec5f176d0f100bbe395f0a420af272562"
+        );
         assert_eq!(signer_set_digest(&[3, 1, 2]), signer_set_digest(&[1, 2, 3]));
         assert_ne!(signer_set_digest(&[1, 2, 3]), signer_set_digest(&[1, 2, 4]));
         assert_ne!(signer_set_digest(&[1, 2]), signer_set_digest(&[1, 2, 3]));
