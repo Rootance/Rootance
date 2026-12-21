@@ -7,7 +7,7 @@ use rta_core::{
     account_id::AccountId,
     chain_kernel::{
         compute_kernel_vetkd_scope, derive_account_id, sign_passkey_tx_for_chain, CosePasskeyAlg,
-        PasskeyCredential, QuantumTrustChain, SystemPrimitivePayload as Tx,
+        PasskeyCredential, Chain, SystemPrimitivePayload as Tx,
         ThresholdSyscallReceipt as Receipt, MIN_L2_SIGNER_BOND_UQTN,
     },
     committee::{
@@ -30,7 +30,7 @@ use rta_core::{
     },
 };
 use rta_node::{
-    consensus_node::QtnGenesisTemplate,
+    consensus_node::GenesisTemplate,
     gateway_edge::forward_http_once,
     genesis::PublicGenesis,
     mldsa_scheme::MlDsa65PrivateKey as Key,
@@ -65,7 +65,7 @@ impl Drop for Directory {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
-fn account(chain: &mut QuantumTrustChain, key: &Key) -> AccountId {
+fn account(chain: &mut Chain, key: &Key) -> AccountId {
     let alg = CosePasskeyAlg::MlDsa65PostQuantum;
     let account = derive_account_id(alg, key.raw_pk_bytes(), 0);
     chain
@@ -107,7 +107,7 @@ fn fixture(
     Option<ica::Fixture>,
 ) {
     let mut rng = os_seeded_rng();
-    let template = QtnGenesisTemplate::deterministic(
+    let template = GenesisTemplate::deterministic(
         CHAIN,
         31,
         rta_core::clock::unix_now_ms(),

@@ -223,7 +223,7 @@ seed2 = HKDF-SHA512(independent_site_seed, salt2, "QTN-PQII-SITE-L2-V1|" || orig
 
 ### 本金归属与时间
 
-[账户键 31](api-reference.md#g0-stake-accounting) 的 `QtnStakeSheet` 是唯一质押来源。旧字段只投影自绑总额、转出委托、解绑总额及最晚截止时间。受托额不重复计入供应量。L1 资格看 L1 自绑，储备费率投票看 L1 自绑加受托，签名资格看 L2 自绑。增加签名质押不会自动登记签名者。
+[账户键 31](api-reference.md#g0-stake-accounting) 的 `StakeSheet` 是唯一质押来源。旧字段只投影自绑总额、转出委托、解绑总额及最晚截止时间。受托额不重复计入供应量。L1 资格看 L1 自绑，储备费率投票看 L1 自绑加受托，签名资格看 L2 自绑。增加签名质押不会自动登记签名者。
 
 | 签名操作 | 迁移后的效果 |
 | --- | --- |

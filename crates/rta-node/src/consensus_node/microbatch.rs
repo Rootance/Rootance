@@ -89,7 +89,7 @@ impl MicroBatch {
         &self,
         peer: &MlDsa65PublicKey,
         origin: &MlDsa65PublicKey,
-        template: &QtnGenesisTemplate,
+        template: &GenesisTemplate,
         requested: bool,
     ) -> bool {
         if self.sys_ops.is_empty() {
@@ -393,7 +393,7 @@ impl VerifiedBatchStore {
 }
 
 impl CompactProposal {
-    pub(super) fn for_announcement(block: &QtnSimplexBlock, store: &VerifiedBatchStore) -> Option<Self> {
+    pub(super) fn for_announcement(block: &SimplexBlock, store: &VerifiedBatchStore) -> Option<Self> {
         if !store.micro_batch_enabled {
             return None;
         }
@@ -406,11 +406,11 @@ impl CompactProposal {
         })
     }
 
-    /// Compresses a sealed [`QtnSimplexBlock`] into a `~1.35 KB` [`CompactProposal`] referencing
+    /// Compresses a sealed [`SimplexBlock`] into a `~1.35 KB` [`CompactProposal`] referencing
     /// known [`MicroBatch`]es in `store` (`RFC-004` §6.2). Returns `None` if more than `16`
     /// transactions (`> 64 KiB`) are unbatched so the caller can fall back to `AnnounceBlock`.
     pub fn from_block_and_store(
-        block: &QtnSimplexBlock,
+        block: &SimplexBlock,
         store: &VerifiedBatchStore,
     ) -> Option<Self> {
         let header = block.header.clone()?;
@@ -536,7 +536,7 @@ impl CompactProposal {
         })
     }
 
-    /// Attempts to assemble the full [`QtnSimplexBlock`] from `store`.
+    /// Attempts to assemble the full [`SimplexBlock`] from `store`.
     /// - Returns `Ok(Ok(block))` when all referenced micro-batches are present and match all header roots.
     /// - Returns `Ok(Err(missing))` (`Vec<(origin_validator_idx, batch_digest)>`) when batches are missing.
     /// - Returns `Err(reason)` if the proposal violates structural bounds or header subtree roots.
@@ -544,7 +544,7 @@ impl CompactProposal {
         &self,
         store: &VerifiedBatchStore,
         participants: &[MlDsa65PublicKey],
-    ) -> Result<Result<QtnSimplexBlock, Vec<(u16, [u8; 32])>>, String> {
+    ) -> Result<Result<SimplexBlock, Vec<(u16, [u8; 32])>>, String> {
         if self.version != 1 || self.header.version != SIMPLEX_HEADER_VERSION {
             return Err("COMPACT_PROPOSAL_UNSUPPORTED_VERSION".into());
         }
@@ -666,7 +666,7 @@ impl CompactProposal {
             return Err("COMPACT_PROPOSAL_WITNESS_SUBTREE_ROOT_MISMATCH".into());
         }
 
-        Ok(Ok(QtnSimplexBlock {
+        Ok(Ok(SimplexBlock {
             epoch: self.header.epoch,
             view: self.header.view,
             parent_view: self.header.parent_view,
@@ -713,11 +713,11 @@ pub(super) fn micro_batch_tx_admissible(auth: &ChainAuthSnapshot, tx: &SignedPas
 ///   `250 ms`; if `primary` broadcasts a [`MicroBatch`] containing `tx_id` within `250 ms`, drops
 ///   `tx` silently (**0 duplicate network broadcasts**); only broadcasts a failover [`MicroBatch`]
 ///   if `primary` stays silent past `250 ms`!
-/// - Incoming [`MicroBatch`] signatures are verified **outside `Mutex<QtnConsensusState>`** using
+/// - Incoming [`MicroBatch`] signatures are verified **outside `Mutex<ConsensusState>`** using
 ///   Rayon + `Arc<ChainAuthSnapshot>`.
 pub fn spawn_micro_batch_actor<E, S, R>(
     context: E,
-    state: Arc<Mutex<QtnConsensusState>>,
+    state: Arc<Mutex<ConsensusState>>,
     mut sender: S,
     mut receiver: R,
 ) -> Handle<()>
@@ -882,7 +882,7 @@ where
                                 st.canonical_chain.last_block_timestamp_ms,
                             );
                             let st = &mut *st;
-                            QtnConsensusState::maybe_build_beacon_seed_sysop(
+                            ConsensusState::maybe_build_beacon_seed_sysop(
                                 &st.randao_master_seed,
                                 st.beacon_mpk.as_deref(),
                                 &mut st.cached_local_beacon_seed,
@@ -1028,7 +1028,7 @@ where
                             let Ok(txs) = batch.reconstruct_txs() else {
                                 continue;
                             };
-                            // Verify ALL Passkey + PoP + dACME signatures in parallel OUTSIDE `Mutex<QtnConsensusState>`!
+                            // Verify ALL Passkey + PoP + dACME signatures in parallel OUTSIDE `Mutex<ConsensusState>`!
                             let auth_snap = auth_handle.read().unwrap().clone();
                             let all_valid = {
                                 use rayon::prelude::*;

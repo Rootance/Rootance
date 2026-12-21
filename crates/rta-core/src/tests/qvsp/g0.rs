@@ -8,7 +8,7 @@ use crate::{
 use SystemPrimitivePayload as P;
 
 const DAY: u64 = 20_000;
-pub(super) fn setup(count: u64, clocked: bool) -> (Box<QuantumTrustChain>, Vec<User>) {
+pub(super) fn setup(count: u64, clocked: bool) -> (Box<Chain>, Vec<User>) {
     let (mut c, _) = boot_headless_test_chain();
     let users = (800..800 + count).map(|i| User::fund(&mut c, i)).collect();
     c.pending_system_ops.clear();
@@ -20,11 +20,11 @@ pub(super) fn setup(count: u64, clocked: bool) -> (Box<QuantumTrustChain>, Vec<U
     c.last_block_timestamp_ms = DAY * DAY_MS;
     (c, users)
 }
-pub(super) fn tx(c: &QuantumTrustChain, u: &User, n: u64, p: P) -> SignedPasskeyTx {
+pub(super) fn tx(c: &Chain, u: &User, n: u64, p: P) -> SignedPasskeyTx {
     sign_passkey_tx_for_chain(&c.chain_id, u.0, "k", n, p, Some(&u.1), None)
 }
 pub(super) fn at(
-    c: &mut QuantumTrustChain,
+    c: &mut Chain,
     ms: u64,
     txs: Vec<SignedPasskeyTx>,
 ) -> Result<crate::block::FinalizedPublicBlock, String> {
@@ -35,7 +35,7 @@ pub(super) fn at(
         .map(|_| headless_gateway_randao(c));
     c.execute_simplex_block_with_randao(PROPOSER, h, ms, h, [0x55; 32], randao, vec![], txs)
 }
-pub(super) fn mapped(c: &QuantumTrustChain) -> StakeMapping {
+pub(super) fn mapped(c: &Chain) -> StakeMapping {
     let mut m = StakeMapping::default();
     for a in c
         .accounts
@@ -73,7 +73,7 @@ pub(super) fn mapped(c: &QuantumTrustChain) -> StakeMapping {
     }
     m
 }
-pub(super) fn enable(c: &mut QuantumTrustChain, mapping: StakeMapping) -> StakeAudit {
+pub(super) fn enable(c: &mut Chain, mapping: StakeMapping) -> StakeAudit {
     let mut snap = c.export_ledger_snapshot();
     let h = snap.height + 1;
     let root = c.v8_state_root();
@@ -90,7 +90,7 @@ pub(super) fn enable(c: &mut QuantumTrustChain, mapping: StakeMapping) -> StakeA
     );
     audit
 }
-pub(super) fn cold(c: &QuantumTrustChain) -> Box<QuantumTrustChain> {
+pub(super) fn cold(c: &Chain) -> Box<Chain> {
     let (root, kv) = c.export_v8_state_index().unwrap();
     let mut peer = boot_headless_replica_from(c);
     peer.restore_from_state_entries(
@@ -109,7 +109,7 @@ pub(super) fn cold(c: &QuantumTrustChain) -> Box<QuantumTrustChain> {
     assert_eq!(root, peer.v8_state_root());
     peer
 }
-fn solvency(c: &QuantumTrustChain) {
+fn solvency(c: &Chain) {
     super::super::assert_reward_pools_solvent(c);
     let mut total = 0u128;
     for a in c.accounts.values() {

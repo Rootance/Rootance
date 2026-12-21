@@ -2,8 +2,8 @@
 
 use super::*;
 
-/// Zero-clone key-level undo log for [`QuantumTrustChain::settle_gateway_operation`] and
-/// [`QuantumTrustChain::apply_system_ops_atomic`]: captures ONLY the pre-images of keys referenced
+/// Zero-clone key-level undo log for [`Chain::settle_gateway_operation`] and
+/// [`Chain::apply_system_ops_atomic`]: captures ONLY the pre-images of keys referenced
 /// by `ops`, plus dual-track MTC log sizes (`O(|ops|)` instead of full-table `.clone()`).
 pub(super) struct LedgerUndo {
     g0: Option<Box<G0Header>>,
@@ -31,7 +31,7 @@ pub(super) struct LedgerUndo {
 }
 
 impl LedgerUndo {
-    pub(super) fn capture(c: &QuantumTrustChain, ops: &[SystemOp]) -> Self {
+    pub(super) fn capture(c: &Chain, ops: &[SystemOp]) -> Self {
         let mut accounts = BTreeMap::new();
         let mut cert_records = BTreeMap::new();
         let mut revocation_dates = BTreeMap::new();
@@ -46,7 +46,7 @@ impl LedgerUndo {
                 .or_insert_with(|| c.accounts.get(&id).cloned());
         };
         fn save_cert_key_into(
-            c: &QuantumTrustChain,
+            c: &Chain,
             cert_records: &mut BTreeMap<Hash256, Option<CtCertRecord>>,
             revocation_dates: &mut BTreeMap<Hash256, Option<String>>,
             k: Hash256,
@@ -319,7 +319,7 @@ impl LedgerUndo {
         }
     }
 
-    pub(super) fn restore(self, c: &mut QuantumTrustChain) {
+    pub(super) fn restore(self, c: &mut Chain) {
         c.staking_rewards.g0 = self.g0;
         for (k, row) in self.stake_keys {
             if let Some(v) = row {

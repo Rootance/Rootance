@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) fn summary(
     stream: &mut TcpStream,
-    state: &Arc<Mutex<QtnConsensusState>>,
+    state: &Arc<Mutex<ConsensusState>>,
     validator_pk_hex: &str,
 ) {
     let summary = state.lock().unwrap().status_summary();
@@ -50,7 +50,7 @@ pub(super) fn summary(
     );
 }
 
-pub(super) fn finalized(stream: &mut TcpStream, state: &Arc<Mutex<QtnConsensusState>>) {
+pub(super) fn finalized(stream: &mut TcpStream, state: &Arc<Mutex<ConsensusState>>) {
     let (finalized_count, entries) = {
         let st = state.lock().unwrap();
         (st.finalized_count(), st.finalized_tail(32))
@@ -87,7 +87,7 @@ pub(super) fn finalized(stream: &mut TcpStream, state: &Arc<Mutex<QtnConsensusSt
 pub(super) fn validators(
     stream: &mut TcpStream,
     req: &SimpleHttpRequest,
-    state: &Arc<Mutex<QtnConsensusState>>,
+    state: &Arc<Mutex<ConsensusState>>,
 ) {
     let (chain_id, pks, wots_root) = {
         let st = state.lock().unwrap();

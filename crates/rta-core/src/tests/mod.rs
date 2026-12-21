@@ -5,7 +5,7 @@ use crate::chain_kernel::{
     block_base_emission_uqtn, compute_kernel_vetkd_scope, compute_stake_weighted_median_rate,
     derive_account_id, sign_account_registration_pop, sign_passkey_tx, verify_finalized_block,
     AccountId, CosePasskeyAlg, EmissionEmaState, FaucetAccountOpening, GasRateState,
-    PasskeyCredential, QuantumTrustChain, SystemPrimitivePayload, ThresholdSyscallReceipt,
+    PasskeyCredential, Chain, SystemPrimitivePayload, ThresholdSyscallReceipt,
     ACCOUNT_STAKE_BOND_UQTN, BASE_BLOCK_REWARD_UQTN, BURN_RECYCLE_BPS, DEFAULT_CHAIN_ID,
     DEFAULT_TARGET_GAS_PER_WINDOW, EMISSION_DECAY_STEP_BLOCKS, EPOCH_BLOCKS,
     GAS_COST_LIGHT_STATE, GAS_COST_MTC_ENTRY, GAS_COST_MTC_SHORTLIVED, GAS_COST_REVOCATION,
@@ -26,7 +26,7 @@ use crate::p2p_node::{
     call_p2p_rpc, call_p2p_rpc_raw, spawn_replica_tcp_daemon, AuthenticatedP2pRpcEnvelope,
     P2pRpcRequest, P2pRpcResponse, WireNonceShare, WirePublicBundle,
 };
-use crate::pki_chain::{DAcmeReplicaAttestation, QuantumTrustPkiBlockchain};
+use crate::pki_chain::{DAcmeReplicaAttestation, PkiBlockchain};
 use crate::pq_vetkd::{
     aggregate_encrypted_vetkd_shares, client_decrypt_with_vetkd_share,
     derive_quorum_encrypted_vetkd_shares, generate_transport_keypair, pq_vetkd_encrypt,
@@ -113,7 +113,7 @@ fn test_faucet_opening(
 }
 
 #[inline(never)]
-fn boot_test_sovereign_chain() -> (Box<QuantumTrustChain>, BTreeMap<NodeId, ml_dsa_65::PrivateKey>) {
+fn boot_test_sovereign_chain() -> (Box<Chain>, BTreeMap<NodeId, ml_dsa_65::PrivateKey>) {
     let mut rng = ChaCha20Rng::seed_from_u64(909);
     let (_addr, shared_st) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19999, 0, false);
     let mut chain = Box::new(shared_st.lock().unwrap().detach_chain_for_test());
@@ -131,7 +131,7 @@ fn boot_test_sovereign_chain() -> (Box<QuantumTrustChain>, BTreeMap<NodeId, ml_d
 const HEADLESS_GENESIS_SEED: [u8; 32] = [0x51; 32];
 
 // Standalone setup blocks commit to the next reveal. Simplex proposals supply it explicitly.
-fn headless_gateway_randao(chain: &QuantumTrustChain) -> ([u8; 32], [u8; 32]) {
+fn headless_gateway_randao(chain: &Chain) -> ([u8; 32], [u8; 32]) {
     let proposer = AccountId::GATEWAY_PROPOSER;
     let seed = crate::chain_kernel::derive_validator_randao_master_seed(&HEADLESS_GENESIS_SEED);
     crate::chain_kernel::derive_randao_step(
@@ -142,11 +142,11 @@ fn headless_gateway_randao(chain: &QuantumTrustChain) -> ([u8; 32], [u8; 32]) {
     )
 }
 
-/// Fast headless in-memory `QuantumTrustChain` constructor (zero TCP sockets or background threads).
+/// Fast headless in-memory `Chain` constructor (zero TCP sockets or background threads).
 #[inline(never)]
 fn boot_headless_test_chain_seeded(
     seed: u64,
-) -> (Box<QuantumTrustChain>, BTreeMap<NodeId, ml_dsa_65::PrivateKey>) {
+) -> (Box<Chain>, BTreeMap<NodeId, ml_dsa_65::PrivateKey>) {
     let mut rng = ChaCha20Rng::seed_from_u64(seed);
     let fast = FastConsensusPlane::bootstrap(2, 3, &mut rng);
     let (ica_transcript, _) = run_distributed_keygen("qtn-headless-ica", 2, 3, &mut rng);
@@ -158,7 +158,7 @@ fn boot_headless_test_chain_seeded(
         BTreeMap::new(),
         [0u8; ml_dsa_65::SK_LEN],
     ));
-    let mut chain = Box::new(QuantumTrustChain::new(
+    let mut chain = Box::new(Chain::new(
         crate::mtc_plants::CertRegistryLedger::new(),
         fast,
         empty_cluster,
@@ -188,12 +188,12 @@ fn boot_headless_test_chain_seeded(
 }
 
 #[inline(never)]
-fn boot_headless_test_chain() -> (Box<QuantumTrustChain>, BTreeMap<NodeId, ml_dsa_65::PrivateKey>) {
+fn boot_headless_test_chain() -> (Box<Chain>, BTreeMap<NodeId, ml_dsa_65::PrivateKey>) {
     boot_headless_test_chain_seeded(0x97A0_1102_u64 ^ 0x51AB)
 }
 
 #[inline(never)]
-fn boot_headless_replica_from(src: &QuantumTrustChain) -> Box<QuantumTrustChain> {
+fn boot_headless_replica_from(src: &Chain) -> Box<Chain> {
     let mut rng = ChaCha20Rng::seed_from_u64(0x97A0_1102_u64 ^ 0x51AB);
     let fast = FastConsensusPlane::bootstrap(2, 3, &mut rng);
     let empty_cluster = std::sync::Arc::new(crate::p2p_node::NetworkedP2pCluster::new(
@@ -201,7 +201,7 @@ fn boot_headless_replica_from(src: &QuantumTrustChain) -> Box<QuantumTrustChain>
         BTreeMap::new(),
         [0u8; ml_dsa_65::SK_LEN],
     ));
-    let mut r = Box::new(QuantumTrustChain::new(
+    let mut r = Box::new(Chain::new(
         crate::mtc_plants::CertRegistryLedger::new(),
         fast,
         empty_cluster,
@@ -227,7 +227,7 @@ fn boot_headless_replica_from(src: &QuantumTrustChain) -> Box<QuantumTrustChain>
 /// Re-points the `dead` replicas of `chain`'s cluster at closed local ports (connection
 /// refused), keeping keys and the RPC nonce counter so live replicas still accept requests.
 /// Suspicion never expires within the test, however slow the host is.
-fn with_unreachable_replicas(chain: &mut QuantumTrustChain, dead: &[NodeId]) {
+fn with_unreachable_replicas(chain: &mut Chain, dead: &[NodeId]) {
     let old = std::sync::Arc::clone(&chain.p2p_cluster);
     let mut addrs = old.node_addrs.clone();
     for id in dead {
@@ -354,7 +354,7 @@ fn spawn_mock_dns(
 }
 
 fn open_test_staker(
-    chain: &mut QuantumTrustChain,
+    chain: &mut Chain,
     rng: &mut ChaCha20Rng,
     cred_id: &str,
     bond_uqtn: u64,
@@ -369,7 +369,7 @@ fn open_test_staker(
     (id, sk)
 }
 
-fn assert_reward_pools_solvent(chain: &QuantumTrustChain) {
+fn assert_reward_pools_solvent(chain: &Chain) {
     let (pv, ps) = chain.staking_rewards.pending_totals();
     assert_eq!(
         chain.accounts[&AccountId::VALIDATOR_POOL].liquid_uqtn,

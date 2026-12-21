@@ -8,7 +8,7 @@ use rta_core::{
     block::StoredCanonicalBlock,
     chain_kernel::{
         derive_account_id, sign_account_registration_pop, sign_passkey_tx_for_chain, AccountId,
-        CosePasskeyAlg, FaucetAccountOpening, PasskeyCredential, QuantumTrustChain,
+        CosePasskeyAlg, FaucetAccountOpening, PasskeyCredential, Chain,
         SignedPasskeyTx, SystemPrimitivePayload, MICRO_QTN,
     },
     light_client::SimplexVerifierTrust,
@@ -20,7 +20,7 @@ use std::time::Instant;
 
 struct User(AccountId, ml_dsa_65::PrivateKey);
 
-fn fund(c: &mut QuantumTrustChain, seed: u8) -> User {
+fn fund(c: &mut Chain, seed: u8) -> User {
     let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[seed; 32]);
     let pk = pk.into_bytes();
     let alg = CosePasskeyAlg::MlDsa65PostQuantum;

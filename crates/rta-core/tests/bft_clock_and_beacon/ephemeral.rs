@@ -236,7 +236,7 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
     let val1_bond_before = chain.accounts[&val1].locked_bond_uqtn;
     let val2_bond_before = chain.accounts[&val2].locked_bond_uqtn;
     let val3_bond_before = chain.accounts[&val3].locked_bond_uqtn;
-    let settlement = |c: &QuantumTrustChain| SystemOp::SettleEphemeralBeaconRound {
+    let settlement = |c: &Chain| SystemOp::SettleEphemeralBeaconRound {
         round: 1,
         height: c.next_block_height().unwrap(),
         timestamp_unix_ms: c.last_block_timestamp_ms + 2_000,

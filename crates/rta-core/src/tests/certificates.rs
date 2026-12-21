@@ -114,7 +114,7 @@ fn test_chrome_cqrp_mtc_committed_expiry_cbor_and_cosignatures() {
     };
     use fips204::ml_dsa_44;
     let mut rng = ChaCha20Rng::seed_from_u64(2027_03_15);
-    let mut chain = QuantumTrustPkiBlockchain::genesis(&mut rng);
+    let mut chain = PkiBlockchain::genesis(&mut rng);
     let now_unix = 1_800_000_000u64;
     let track = MtcCaTrack::TrackAPublicWebPki;
     let ca_id = track.ca_id(QTN_DEFAULT_PEN);
@@ -331,7 +331,7 @@ fn restored_genesis_uses_the_signed_ca_names_and_checks_the_issuer() {
     assert_eq!(restored.ica_dn.to_der(), ica.to_der());
     assert!(certs.verify(&root_pk, &root_pk).is_err());
     certs.ica_cert_der = signed(
-        QuantumTrustPkiBlockchain::genesis_dns().0,
+        PkiBlockchain::genesis_dns().0,
         ica,
         ica_pk,
         intermediate,

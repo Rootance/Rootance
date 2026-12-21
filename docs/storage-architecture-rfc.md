@@ -8,12 +8,12 @@
 
 ## 1. Motivation & Design Goals
 
-In the initial multi-host prototype, `QtnQmdbMmrStore` validated Commonware persistence and cold restarts, but carried six transitional bottlenecks inherited from the single-node in-memory state machine:
+In the initial multi-host prototype, `QmdbMmrStore` validated Commonware persistence and cold restarts, but carried six transitional bottlenecks inherited from the single-node in-memory state machine:
 
 1. **$O(|\text{State}|)$ Per-Block Write Amplification**: Every finalized block re-serialized the entire account, certificate, identity, committee, and slashing tables into `QMDB` without periodic `prune` compaction.
 2. **Hard `4 MiB` Single-Value Halt Risk**: Monolithic keys (`snapshot_checkpoint_key` and `ct_leaf_index_key`) grew linearly with total accounts and issued certificates.
 3. **No Current-Activity or Non-Existence Proofs & Redundant In-Memory Trees**: `qmdb::any` could prove historical operation inclusion but could not prove that a certificate is **currently `Active`** or that an identity URI is **currently unregistered (`ExclusionProof`)**; meanwhile `rta-core` maintained a separate full-rebuild `merkle.rs` (`accounts_root`) and an uncompressed 256-level `SparseMerklePkiTree`.
-4. **State-Tree Pollution from Large Block Archives**: Storing full `QtnSimplexBlock` bodies and `~142 KB` (`43-of-64 ML-DSA-65`) finality certificates inside the active state tree slowed merkleization and required a secondary `simplex_digest -> height` lookup hop.
+4. **State-Tree Pollution from Large Block Archives**: Storing full `SimplexBlock` bodies and `~142 KB` (`43-of-64 ML-DSA-65`) finality certificates inside the active state tree slowed merkleization and required a secondary `simplex_digest -> height` lookup hop.
 5. **No `MMB` Right-Deep Folding or Multicore Parallelism**: All commitments used `mmr::Family` (`ForwardFold`) and single-threaded `Sequential`, leaving Commonware's `mmb::Family` (`BackwardFold`) and `Rayon` parallel strategy unused.
 6. **Cross-Pillar Crash Skew & Raw Text Signer WAL**: Sequential flushes across `MMR` and `QMDB` lacked a single authoritative commit point, and `rta-signer` used a raw `std::fs::OpenOptions` text WAL outside `deterministic::Runner`'s `storage::faulty` torn-write simulator.
 
@@ -21,17 +21,17 @@ In the initial multi-host prototype, `QtnQmdbMmrStore` validated Commonware pers
 
 ## 2. Four-Pillar Storage Topology
 
-`QtnStorageEngine<E, S>` is generic over both the Commonware storage runtime `E: commonware_storage::Context + Spawner + Supervisor` and parallelization strategy `S: commonware_parallel::Strategy` (`commonware_parallel::Rayon` in `rta-validator`, `commonware_parallel::Sequential` in deterministic `chaos_sim` runs).
+`StorageEngine<E, S>` is generic over both the Commonware storage runtime `E: commonware_storage::Context + Spawner + Supervisor` and parallelization strategy `S: commonware_parallel::Strategy` (`commonware_parallel::Rayon` in `rta-validator`, `commonware_parallel::Sequential` in deterministic `chaos_sim` runs).
 
 ```mermaid
 flowchart TB
-    Exec["QuantumTrustChain::prepare_simplex_block"] -->|"Incremental StateDelta + Speculative Batch"| Engine["QtnStorageEngine<E, S>"]
+    Exec["Chain::prepare_simplex_block"] -->|"Incremental StateDelta + Speculative Batch"| Engine["StorageEngine<E, S>"]
 
     subgraph Pillars["Commonware Four-Pillar Persistence"]
         direction TB
         P1["Pillar 1: Height-8 RFC 9162 L1HeaderTiledLog + FixedJournal & Dual-Track MtcTiledLogStore + Journal (ct_mmb_root)"]
         P2["Pillar 2: ColdCanonicalArchive (StoredCanonicalBlock) + 24h PrunableAuthArchive + Permanent LandmarkAnchorStore"]
-        P3["Pillar 3: QtnStateDb (qmdb::current::ordered::variable::partitioned::p64k over mmb::Family)"]
+        P3["Pillar 3: StateDb (qmdb::current::ordered::variable::partitioned::p64k over mmb::Family)"]
         P4["Pillar 4: HeadMeta (metadata::Metadata Dual-Blob Ping-Pong + CRC32)"]
     end
 
@@ -45,7 +45,7 @@ flowchart TB
 
 | Pillar | Concrete Commonware Type | Stored Data | Access & Proof Properties |
 | :--- | :--- | :--- | :--- |
-| **`QtnStateDb`** | `qmdb::current::ordered::variable::partitioned::p64k::Db<mmb::Family, E, FixedBytes<32>, Vec<u8>, Sha256, EightCap, 32, S>` | All active mutable ledger state across 21 `QTN-STATE-V8` namespaces | Append-only ops log + `32 B` (`256-bit`, grafting height `h = 8`) activity bitmap grafting; `65,536` partitions (`P = 2`, inline up to ~33M keys before spill); single `QtnStateDb::root()` (`state_root`) serves both `KeyValueProof` and `ExclusionProof`. |
+| **`StateDb`** | `qmdb::current::ordered::variable::partitioned::p64k::Db<mmb::Family, E, FixedBytes<32>, Vec<u8>, Sha256, EightCap, 32, S>` | All active mutable ledger state across 21 `QTN-STATE-V8` namespaces | Append-only ops log + `32 B` (`256-bit`, grafting height `h = 8`) activity bitmap grafting; `65,536` partitions (`P = 2`, inline up to ~33M keys before spill); single `StateDb::root()` (`state_root`) serves both `KeyValueProof` and `ExclusionProof`. |
 | **`ColdCanonicalArchive` + `PrunableAuthArchive`** | `archive::prunable::Archive` / `archive::immutable::Archive` (`zstd` level 3) + permanent append-only `LandmarkAnchorStore` (`journal::contiguous::variable::Journal`; `HeadMeta` `META_PREFIX_LANDMARK = 4` keeps only the hot-auth pruning watermark) | `ColdCanonicalArchive` stores surgical PQ SegWit `StoredCanonicalBlock`s (`SimplexHeader` + `CanonicalTxEntry` + `CanonicalSysOpEntry`, ~92–96% smaller than raw PQ witnesses); `PrunableAuthArchive` retains `MlDsa65Certificate` + `DetachedWitnessBundle` for the hot 24h window (`AUTH_HOT_RETENTION_BLOCKS = 43,200`) while permanent `L1LandmarkRecord`s (`Stark` or `QuorumCert`) anchor cold catch-up and `< 1 KB` 0-signature Landmark proofs | Zero-compaction storage; dual-indexed by `height` and `simplex_digest` behind the `committed_height` Window-A visibility wall; cold nodes catch up across `> 24h` pruned ranges via `BatchFinalityAuth::LandmarkAnchored` + `replay_canonical_block`. |
 | **`L1HeaderTiledLog` (`parent_header_log_root`)** | Height-8 (`8,192 B` immutable tile) RFC 9162 `L1HeaderTiledLog` + `journal::contiguous::fixed::Journal<E, FixedBytes<32>>` (retiring `BlockMmb`) | Monotonic 32-byte finalized `mtc_leaf_hash(b"QTN-L1-HDR|" \|\| SimplexHeader.simplex_digest())` stream (`leaf_idx = H - 1`) | Unifies cross-generation ancestry (`< 1.1 KB` `SimplexAncestryProof`), `< 1 KB` 0-signature Landmark proofs, `/chain/tlog/tile/*` static tiles, and `rta-cli` offline verification (`evaluate_subtree_inclusion_proof`, `< 2 µs`, zero `commonware-*` deps). |
 | **`MtcTiledLogStore` (`ct_mmb_root`)** | Height-8 (`8,192 B` immutable tile) `C2SP mtc-tlog` dual-track store + `journal::contiguous::variable::Journal<E, Vec<u8>>` (`leaf_ordinal`-indexed) | Block-ordered `AppendedMtcEntry` (`MTCLogEntry` TLS stream across `Track A log 1..=32768` & `Track B log 32769..=65535`) | Speculative `3,104 B` `Copy` `MtcDualTrackFrontier` unifies standalone and Simplex `ct_mmb_root` bit-for-bit; serves `AnchoredMtcInclusionProof`, static `C2SP tlog-tiles`, and background retired-generation cleanup. |
@@ -63,9 +63,9 @@ On restart the standalone gateway verifies the saved root and issuing CA signatu
 - Physically deleted `crates/rta-core/src/smt_ct.rs` and `crates/rta-core/src/mtc_cqrp.rs`, replacing the 256-level Sparse Merkle Tree with `crates/rta-core/src/mtc_plants/` (`draft-ietf-plants-merkle-tree-certs`), zero-clone `OverlayMap` / `CertRegistryOverlay`, and height-8 (`8,192 B` immutable tile) `C2SP mtc-tlog` dual-track `MtcTiledLogStore`.
 - Upgraded block headers to `QTN-BLOCK-STATE-ROOT-V8|` committing `(state_root, block_mmb_root, ct_mmb_root)` while keeping `rta-cli` completely free of `commonware-*` dependencies.
 
-## 3. `QtnStateDb` 21-Namespace Keyspace & `p64k` Partition Balance
+## 3. `StateDb` 21-Namespace Keyspace & `p64k` Partition Balance
 
-Because `partitioned::p64k` routes keys by their leading 2 bytes `key[0..2]` (`65,536` partitions, holding ~33M keys inline under Commonware's 512-key per-partition spill threshold) and `EightCap` packs `key[0..8]` as a big-endian `u64`, all state keys are uniformly hashed as **`Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`** (`FixedBytes<32>`). Each encoded value carries a namespace tag and canonical key preimage so `QtnStateDb::stream_range(..)` reconstructs in-memory hot state losslessly while rejecting key-preimage mismatches.
+Because `partitioned::p64k` routes keys by their leading 2 bytes `key[0..2]` (`65,536` partitions, holding ~33M keys inline under Commonware's 512-key per-partition spill threshold) and `EightCap` packs `key[0..8]` as a big-endian `u64`, all state keys are uniformly hashed as **`Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`** (`FixedBytes<32>`). Each encoded value carries a namespace tag and canonical key preimage so `StateDb::stream_range(..)` reconstructs in-memory hot state losslessly while rejecting key-preimage mismatches.
 
 | Namespace (`<NS>`) | Canonical Key Preimage (`canonical_id`) | Value Type | Light-Client Proof Semantics |
 | :--- | :--- | :--- | :--- |
@@ -104,8 +104,8 @@ A live validator checks detached seed witnesses and keeps the ciphertexts until 
 ## 4. Incremental `StateDelta` & Speculative `MerkleizedBatch` Pipeline
 
 1. **Proposal & Verification (`Automaton::propose` / `Automaton::verify` / `FinalizedBatch`)**:
-   - `QuantumTrustChain::prepare_simplex_block` executes transactions and `SystemOp`s via an $O(|\text{BlockMutations}|)$ write-through `DirtyStateTracker` (zero pre-block state snapshot cloning), emitting an exact `StateDelta` and preserving execution-ordered CT leaves (including same-block issue + revoke).
-   - `QtnStorageEngine::prepare_speculative_block` stages `StateDelta::to_kv_writes()` + deterministic `WalCommitMeta` atop either the committed `QtnStateDb` head or an uncommitted parent fork `MerkleizedBatch` (`parent_batch.new_batch()`), producing the exact `(state_root, block_mmb_root, ct_mmb_root)` committed in the block header. Rejected or abandoned proposals immediately discard their unsealed batch via `SpeculativeDiscard`.
+   - `Chain::prepare_simplex_block` executes transactions and `SystemOp`s via an $O(|\text{BlockMutations}|)$ write-through `DirtyStateTracker` (zero pre-block state snapshot cloning), emitting an exact `StateDelta` and preserving execution-ordered CT leaves (including same-block issue + revoke).
+   - `StorageEngine::prepare_speculative_block` stages `StateDelta::to_kv_writes()` + deterministic `WalCommitMeta` atop either the committed `StateDb` head or an uncommitted parent fork `MerkleizedBatch` (`parent_batch.new_batch()`), producing the exact `(state_root, block_mmb_root, ct_mmb_root)` committed in the block header. Rejected or abandoned proposals immediately discard their unsealed batch via `SpeculativeDiscard`.
    - `FinalizedBatch` catch-up pre-verifies both the incoming batch and any buffered descendant blocks via `preverify_ready_children_of` before cascading verify waiters, and storage-backed nodes forbid silent fallback to standalone `None` commitments.
 2. **Zero-Rehash Finality Commit (`Reporter::report`)**:
    - Upon Simplex finalization, `commit_block` directly applies the cached `MerkleizedBatch` (zero re-execution, zero re-merkleization) and evicts losing sibling fork batches at or below the finalized height.
@@ -117,14 +117,14 @@ A live validator checks detached seed witnesses and keeps the ciphertexts until 
 1. Check the CT root and both archive records at the incoming height before writing. The committer detaches witnesses from the verified block and encodes the cold block once.
 2. Append the Simplex digest to the global header journal and the ordered MTC entries to `mtc_journal`. Managed logs recover tails from that journal and checkpoint both tracks on seals, rotations and publication. The standalone gateway continues syncing its own `append.wal`.
 3. Write the cold block and hot authentication record. Sync the header journal, changed MTC journal and changed archives concurrently. Wait for all of them before proceeding.
-4. Commit the `QtnStateDb` batch containing `WalCommitMeta`. This is the authoritative durability point.
+4. Commit the `StateDb` batch containing `WalCommitMeta`. This is the authoritative durability point.
 5. Sync `HeadMeta` every 16 blocks and when the committer queue drains or closes. Prune and run `db.sync()` at `prune_interval_blocks`. Seals, checkpoints and maintenance can require additional syncs.
 
 Every 256 headers the node atomically replaces each of `l1_headers/frontier.cbor` and `frontier.tails`. The latter preserves unfinished upper tiles for historical inclusion proofs. Recovery recomputes the peaks from these tails, checks the root at the exact height in `HeadMeta`, then replays any remaining suffix up to the QMDB leaf count. Missing, ahead or corrupt hints trigger full replay. A committed root mismatch after full replay stops startup.
 
 ### 5.2 Cold-Start Crash Alignment Matrix
 
-| Crash Window | On-Disk State at Restart | Deterministic Recovery Action in `QtnStorageEngine::open` & `commit_block` |
+| Crash Window | On-Disk State at Restart | Deterministic Recovery Action in `StorageEngine::open` & `commit_block` |
 | :--- | :--- | :--- |
 | **Window A** | A crash before QMDB commit can leave either archive ahead | Truncate journals at the committed counts. Compare the cold block, certified digest, witnesses and certificate before retrying. Conflicts return `WINDOW_A_ARCHIVE_MISMATCH` or `WINDOW_A_HOT_AUTH_MISMATCH` without advancing height. |
 | **Window B** | QMDB has committed and `HeadMeta` lags | Replay the MTC journal suffix to the committed ordinal and rebuild the anchor from `WalCommitMeta` and the archive record at that height. Sync the repaired mirror. |
@@ -144,10 +144,10 @@ Before opening storage, validators check the directory marker. It binds the prot
 
 ## 7. Verifiable RPC Endpoints & Production Tuning
 
-`rta-validator` exposes `--page-cache-mb <MB>` (default `256` = `16 KiB × 16,384` SLRU pages), `--archive-mode` (`ImmutableArchive`), and `--threads <N>` (`commonware_parallel::Rayon` worker threads + `QtnStateDb` `init_concurrency`), and serves **self-verifying** proof bundles (`proof_format: "qmdb-current-v8"`, carrying `anchor_height`, `block_summary`, `certified_digest_hex`, `certificate_hex`, and `simplex_block_cbor_hex`) over HTTP in `validator_rpc.rs` (proxied with automatic failover by stateless `rta-gateway` under `/chain/*`):
+`rta-validator` exposes `--page-cache-mb <MB>` (default `256` = `16 KiB × 16,384` SLRU pages), `--archive-mode` (`ImmutableArchive`), and `--threads <N>` (`commonware_parallel::Rayon` worker threads + `StateDb` `init_concurrency`), and serves **self-verifying** proof bundles (`proof_format: "qmdb-current-v8"`, carrying `anchor_height`, `block_summary`, `certified_digest_hex`, `certificate_hex`, and `simplex_block_cbor_hex`) over HTTP in `validator_rpc.rs` (proxied with automatic failover by stateless `rta-gateway` under `/chain/*`):
 
-- `GET /rpc/account/{id}/proof` (gateway: `/chain/account/{id}/proof`): Self-verifying `QtnStateDb` `KeyValueProof` (with decoded account state) or `ExclusionProof`.
-- `GET /rpc/cert/{smt_key_hex}/proof` (gateway: `/chain/cert/{smt_key_hex}/proof`): Self-verifying `QtnStateDb` `KeyValueProof` (`"status": "active" | "revoked"`) or `ExclusionProof` (`"status": "never_issued"`).
+- `GET /rpc/account/{id}/proof` (gateway: `/chain/account/{id}/proof`): Self-verifying `StateDb` `KeyValueProof` (with decoded account state) or `ExclusionProof`.
+- `GET /rpc/cert/{smt_key_hex}/proof` (gateway: `/chain/cert/{smt_key_hex}/proof`): Self-verifying `StateDb` `KeyValueProof` (`"status": "active" | "revoked"`) or `ExclusionProof` (`"status": "never_issued"`).
 - `GET /rpc/state/proof/{state_key_hex}` (gateway: `/chain/state/proof/{state_key_hex}`): Generic 32-byte `QTN-STATE-V8` `KeyValueProof` / `ExclusionProof`.
 - `GET /rpc/randomness/{latest,{height},round/{round}}` (gateway: `/chain/randomness/*`): Self-verifying PQ-`drand` randomness beacon bundles (`FastBeacon` anchored via `NS_GLOBAL` and `StrongBeaconRecord` anchored via `NS_BEACON`).
 - `GET /rpc/timelock/utc/{unlock_unix_secs}[?key_id=<hex>]` (gateway: `/chain/timelock/utc/{unlock_unix_secs}[?key_id=<hex>]`): BFT wall-clock gated public UTC timelock key lookup (`425 Too Early` + `Retry-After` before `unlock_unix_secs`, `200 OK` + `Cache-Control: public, max-age=31536000, immutable` once archived in `NS_BEACON` under legacy `"TL|"` or key-scoped `"TL2|" || K || secs`). On-chain multi-master directory entries live in `NS_VETKD_KEY` (`id = [0]` `VetKdDirectorySummary`, `id = [1, K]` `MasterBudget`, `id = [2, K]` `VetKdMasterRecord`).

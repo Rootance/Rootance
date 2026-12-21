@@ -35,7 +35,7 @@ fn mtc_large_anchor_round_trips_and_removes_old_chunks() {
 fn portable_qmdb_matches_native_across_graft_boundaries() {
     use rta_core::light_client::verify_qmdb_verifiable_state_proof_cbor as verify;
     deterministic::Runner::seeded(0x90DB_0003).start(|context| async move {
-        let mut store = QtnStorageEngine::open_simulation(context.child("proofs"), "portable")
+        let mut store = StorageEngine::open_simulation(context.child("proofs"), "portable")
             .await
             .unwrap();
         let account = rta_core::chain_kernel::AccountState {
@@ -104,8 +104,8 @@ fn portable_qmdb_matches_native_across_graft_boundaries() {
                 }
                 let mut bad = proof;
                 let raw = match &mut bad {
-                    QtnVerifiableStateProof::Inclusion { proof_bytes, .. }
-                    | QtnVerifiableStateProof::Exclusion { proof_bytes } => proof_bytes,
+                    VerifiableStateProof::Inclusion { proof_bytes, .. }
+                    | VerifiableStateProof::Exclusion { proof_bytes } => proof_bytes,
                 };
                 raw.push(0);
                 assert!(verify(&k, &root, &cbor2::to_canonical_vec(&bad).unwrap()).is_err());
@@ -172,7 +172,7 @@ fn threshold_proofs_omits_beacon_batch_when_unseeded_and_attaches_when_seeded_or
         seeded_beacon_round: None,
     };
     type SimStore =
-        QtnStorageEngine<commonware_runtime::deterministic::Context, commonware_parallel::Sequential>;
+        StorageEngine<commonware_runtime::deterministic::Context, commonware_parallel::Sequential>;
     assert_eq!(
         SimStore::threshold_proof_beacon_batch_id(&g),
         None,

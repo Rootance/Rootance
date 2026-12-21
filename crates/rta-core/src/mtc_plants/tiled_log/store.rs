@@ -293,7 +293,7 @@ impl MtcDualTrackTiledStore {
         self.append_dual_inner(track_a_entries, track_b_entries, false)
     }
 
-    /// For QtnStorageEngine only. The caller must journal each entry before
+    /// For StorageEngine only. The caller must journal each entry before
     /// committing QMDB, and checkpoint both tails at each seal or rotation.
     pub fn append_journaled(&mut self, a: &[MtcLogEntry], b: &[MtcLogEntry]) -> Result<(), String> {
         self.append_dual_inner(a, b, true).map(|_| ())

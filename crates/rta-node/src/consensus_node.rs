@@ -1,19 +1,19 @@
-//! Commonware `simplex` L1 BFT Consensus Engine wired to `rta_core::QuantumTrustChain`
+//! Commonware `simplex` L1 BFT Consensus Engine wired to `rta_core::Chain`
 //! (`RFC-001` §4.1).
 //!
 //! - Uses [`MlDsa65SimplexScheme`] (attributable independent FIPS 204 `ML-DSA-65` signatures)
 //!   under the `N3f1` fault model (`43-of-64` quorum on QTN's 64-validator L1 committee).
-//! - Wires [`QtnSimplexAutomaton`] as Commonware's `Automaton`, `CertifiableAutomaton`, `Relay`,
+//! - Wires [`SimplexAutomaton`] as Commonware's `Automaton`, `CertifiableAutomaton`, `Relay`,
 //!   and `Reporter`:
 //!   - `propose(context)` executes queued mempool transactions deterministically via
-//!     `QuantumTrustChain::execute_simplex_block` on top of the exact parent state named in
+//!     `Chain::execute_simplex_block` on top of the exact parent state named in
 //!     `context.parent`.
-//!   - `verify(context, payload)` fetches the [`QtnSimplexBlock`] over `CH_BACKFILL` if missing,
-//!     re-executes it against the parent snapshot + speculative [`QtnStorageEngine`] `MerkleizedBatch`,
+//!   - `verify(context, payload)` fetches the [`SimplexBlock`] over `CH_BACKFILL` if missing,
+//!     re-executes it against the parent snapshot + speculative [`StorageEngine`] `MerkleizedBatch`,
 //!     and accepts iff the recomputed `V8` `(state_root, block_mmb_root, ct_mmb_root)` and
 //!     `header_hash` match byte-for-byte.
 //!   - `report(activity)` persists finalized blocks (with their `MlDsa65Certificate` and incremental
-//!     [`StateDelta`]) across the four [`QtnStorageEngine`] pillars (`QtnStateDb`, `BlockArchive`,
+//!     [`StateDelta`]) across the four [`StorageEngine`] pillars (`StateDb`, `BlockArchive`,
 //!     `BlockMmb`, `CtMmb`, `HeadMeta`), notifies subscribed L2 `rta-signer`s, and extracts attributable
 //!     [`SigningFraudEvidence::L1ConsensusEquivocation`] proofs whenever Simplex detects
 //!     `ConflictingNotarize`, `ConflictingFinalize`, or `NullifyFinalize`.
@@ -26,7 +26,7 @@ use crate::mldsa_scheme::{
     activity_to_l1_equivocation, MlDsa65Certificate, MlDsa65PublicKey, MlDsa65SimplexScheme,
 };
 use crate::storage_engine::{
-    AnchoredMmbProof, AnchoredMtcInclusionProof, AnchoredStateProof, QtnStorageEngine,
+    AnchoredMmbProof, AnchoredMtcInclusionProof, AnchoredStateProof, StorageEngine,
     StorageCommitSummary,
 };
 use cbor2::Cbor;
@@ -69,7 +69,7 @@ use rta_core::{
     },
     chain_kernel::{
         ChainAuthSnapshot, ChainLedgerSnapshot, ExternalBlockCommitments, PasskeyAccountState,
-        PreparedSimplexBlock, QuantumTrustChain, SignedPasskeyTx, StateDelta,
+        PreparedSimplexBlock, Chain, SignedPasskeyTx, StateDelta,
     },
     clock::{
         ChainClock, MAX_FUTURE_CLOCK_SKEW_MS, MIN_BLOCK_TIMESTAMP_STEP_MS, MIN_BURST_PACE_MS,
@@ -213,7 +213,7 @@ fn beacon_pool_keep(
 
 /// Settlements of past rounds, registrations superseded by the active batch/epoch, and
 /// already-applied multi-master ops can never validly execute.
-fn beacon_op_stale(chain: &QuantumTrustChain, op: &SystemOp) -> bool {
+fn beacon_op_stale(chain: &Chain, op: &SystemOp) -> bool {
     chain.is_beacon_pool_op_stale(op)
 }
 
@@ -233,10 +233,10 @@ fn transient_beacon_op_error(err: &str) -> bool {
         || err.starts_with("SYSTEM_OP_FUTURE_HEIGHT")
 }
 
-/// Maximum queued threshold commands in `QtnConsensusState::threshold_pool`.
+/// Maximum queued threshold commands in `ConsensusState::threshold_pool`.
 const MAX_THRESHOLD_POOL_CMDS: usize = 256;
 
-/// Maximum queued gateway orders in `QtnConsensusState::order_pool`.
+/// Maximum queued gateway orders in `ConsensusState::order_pool`.
 const MAX_GATEWAY_ORDER_POOL: usize = 256;
 
 /// Wire framing reserve inside `MAX_BACKFILL_MSG_BYTES` (`4 MiB`).
@@ -334,9 +334,9 @@ pub fn primary_backup_validators_for_sender(
 }
 
 /// Shared genesis parameters needed by every validator to boot an identical headless
-/// [`QuantumTrustChain`] state machine with zero local TCP sockets.
+/// [`Chain`] state machine with zero local TCP sockets.
 #[derive(Clone)]
-pub struct QtnGenesisTemplate {
+pub struct GenesisTemplate {
     pub(crate) trust: Option<Arc<crate::genesis::Trust>>,
     pub chain_id: String,
     pub genesis_unix_ms: u64,
@@ -346,7 +346,7 @@ pub struct QtnGenesisTemplate {
     pub validator_accounts: BTreeMap<MlDsa65PublicKey, AccountId>,
 }
 
-impl QtnGenesisTemplate {
+impl GenesisTemplate {
     /// Builds a deterministic genesis template from `seed` (used by tests, simulations, and
     /// reproducible multi-host devnet launches).
     pub fn deterministic(
@@ -381,20 +381,20 @@ impl QtnGenesisTemplate {
         }
     }
 
-    /// Replaces `self.genesis_snapshot` from a configured genesis [`QuantumTrustChain`], clearing
+    /// Replaces `self.genesis_snapshot` from a configured genesis [`Chain`], clearing
     /// `pending_system_ops` so genesis state setup is baked into height 0 rather than re-emitted
     /// inside block #1.
-    pub fn set_genesis_state_from_chain(&mut self, chain: &mut QuantumTrustChain) {
+    pub fn set_genesis_state_from_chain(&mut self, chain: &mut Chain) {
         chain.pending_system_ops.clear();
         self.genesis_snapshot = chain.export_ledger_snapshot();
     }
 
-    /// Instantiates a fresh headless [`QuantumTrustChain`] restored to `snapshot` (zero OS TCP
+    /// Instantiates a fresh headless [`Chain`] restored to `snapshot` (zero OS TCP
     /// sockets or background threads), heap-allocated to keep thread stack usage small.
     pub fn instantiate_chain(
         &self,
         snapshot: &ChainLedgerSnapshot,
-    ) -> Result<Box<QuantumTrustChain>, String> {
+    ) -> Result<Box<Chain>, String> {
         if snapshot.threshold_accounting.issuer_urls()
             != self.genesis_snapshot.threshold_accounting.issuer_urls()
         {
@@ -436,7 +436,7 @@ impl QtnGenesisTemplate {
         genesis_unix_ms: u64,
         ica_transcript: Arc<PqKeyTranscript>,
         vetkd_mpk: Arc<PqVetKdMasterPublicKey>,
-    ) -> Box<QuantumTrustChain> {
+    ) -> Box<Chain> {
         let mut rng = ChaCha20Rng::seed_from_u64(0x97A0_C0DE);
         let fast = FastConsensusPlane::bootstrap(2, 3, &mut rng);
         let empty_cluster = Arc::new(NetworkedP2pCluster::new(
@@ -444,12 +444,12 @@ impl QtnGenesisTemplate {
             BTreeMap::new(),
             [0u8; ml_dsa_65::SK_LEN],
         ));
-        let mut chain = Box::new(QuantumTrustChain::new(
+        let mut chain = Box::new(Chain::new(
             rta_core::mtc_plants::CertRegistryLedger::new(),
             fast,
             empty_cluster,
             (*ica_transcript).clone(),
-            rta_core::pki_chain::QuantumTrustPkiBlockchain::genesis_dns().1,
+            rta_core::pki_chain::PkiBlockchain::genesis_dns().1,
             [0x51; 20],
             Vec::new(),
             Vec::new(),
@@ -496,7 +496,7 @@ impl QtnGenesisTemplate {
 /// Canonical CBOR block proposal ordered by Commonware `simplex` and replicated over `CH_BACKFILL`
 /// (`RFC-004` §3.2–§3.3: `SimplexHeader` voting + surgical detached PQ witnesses).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub struct QtnSimplexBlock {
+pub struct SimplexBlock {
     #[cbor(key = 1)]
     pub epoch: u64,
     #[cbor(key = 2)]
@@ -562,7 +562,7 @@ pub struct QtnSimplexBlock {
     pub detached_witnesses: Option<DetachedWitnessBundle>,
 }
 
-impl QtnSimplexBlock {
+impl SimplexBlock {
     /// Returns the committed `~460 B` [`SimplexHeader`] (synthesizing one deterministically if
     /// constructed from a legacy struct-literal unit test without `header`).
     pub fn effective_simplex_header(&self) -> SimplexHeader {
@@ -796,7 +796,7 @@ impl QtnSimplexBlock {
     }
 }
 
-/// Finality authentication carried by [`QtnBackfillMessage::FinalizedBatch`] (`RFC-004` §4.3).
+/// Finality authentication carried by [`BackfillMessage::FinalizedBatch`] (`RFC-004` §4.3).
 ///
 /// Eliminates the >24h catch-up deadlock after `PrunableAuthArchive` prunes per-block
 /// `MlDsa65Certificate`s and `DetachedWitnessBundle`s: cold batches authenticate directly against
@@ -838,13 +838,13 @@ pub enum LandmarkWotsWireMessage {
 
 /// Wire protocol messages carried on the dedicated `CH_BACKFILL` multiplexed P2P channel.
 #[derive(Clone, Debug, Cbor)]
-pub enum QtnBackfillMessage {
-    /// Broadcasts a proposed or requested [`QtnSimplexBlock`].
+pub enum BackfillMessage {
+    /// Broadcasts a proposed or requested [`SimplexBlock`].
     AnnounceBlock {
         #[cbor(key = 1)]
-        block: QtnSimplexBlock,
+        block: SimplexBlock,
     },
-    /// Requests the full [`QtnSimplexBlock`] matching `digest` from peers.
+    /// Requests the full [`SimplexBlock`] matching `digest` from peers.
     RequestBlock {
         #[cbor(key = 2)]
         digest: ByteArray<32>,
@@ -858,7 +858,7 @@ pub enum QtnBackfillMessage {
     /// block's direct `certificate` (hot window) or by `auth = Some(LandmarkAnchored { .. })` (cold >24h window).
     FinalizedBatch {
         #[cbor(key = 4)]
-        blocks: Vec<QtnSimplexBlock>,
+        blocks: Vec<SimplexBlock>,
         #[cbor(key = 5)]
         #[serde(default)]
         certificate: ByteBuf,
@@ -883,7 +883,7 @@ pub struct FinalizedSimplexEntry {
     /// Digest of the block `certificate` finalizes: this block, or a descendant whose
     /// finalization committed this block as an ancestor.
     pub certified_digest: Sha256Digest,
-    pub simplex_block: QtnSimplexBlock,
+    pub simplex_block: SimplexBlock,
     pub ledger_block: FinalizedPublicBlock,
     pub certificate: MlDsa65Certificate,
     pub encoded_certificate: Vec<u8>,
@@ -895,7 +895,7 @@ pub struct FinalizedBlockInfo {
     pub digest: Sha256Digest,
     /// Digest of the block `encoded_certificate` finalizes (this block or a descendant).
     pub certified_digest: Sha256Digest,
-    pub simplex_block: QtnSimplexBlock,
+    pub simplex_block: SimplexBlock,
     pub tx_count: usize,
     pub certificate_signers: usize,
     pub encoded_certificate: Vec<u8>,
@@ -918,7 +918,7 @@ impl From<&FinalizedSimplexEntry> for FinalizedBlockInfo {
 /// by a permanent `L1LandmarkRecord` (`RFC-004` §4.3).
 #[derive(Clone, Debug)]
 pub struct FinalizedRange {
-    pub blocks: Vec<QtnSimplexBlock>,
+    pub blocks: Vec<SimplexBlock>,
     pub certificate: Vec<u8>,
     pub auth: Option<BatchFinalityAuth>,
 }
@@ -989,7 +989,7 @@ pub(crate) fn verify_header_finalization(
 /// Checks that `certificate` is a valid Simplex finalization of `block` (with digest `digest`).
 pub(crate) fn verify_finalization(
     scheme: &MlDsa65SimplexScheme,
-    block: &QtnSimplexBlock,
+    block: &SimplexBlock,
     digest: Sha256Digest,
     certificate: &MlDsa65Certificate,
 ) -> bool {
@@ -1013,7 +1013,7 @@ struct BlockAnchorMeta {
 }
 
 struct CachedBlock {
-    simplex_block: QtnSimplexBlock,
+    simplex_block: SimplexBlock,
     ledger_block: FinalizedPublicBlock,
     state_delta: StateDelta,
 }
@@ -1053,17 +1053,17 @@ pub struct ConsensusStatusSummary {
 }
 
 /// Shared local consensus + execution state for one `rta-validator` node.
-pub struct QtnConsensusState {
-    pub template: Arc<QtnGenesisTemplate>,
+pub struct ConsensusState {
+    pub template: Arc<GenesisTemplate>,
     pub scheme: MlDsa65SimplexScheme,
     pub genesis_digest: Sha256Digest,
     /// Lightweight 16-byte `(height, last_block_timestamp_ms)` anchor for `genesis_digest` and
     /// every verified candidate/finalized digest (`MT-01`: zero full-state snapshot copies).
     snapshots: BTreeMap<Sha256Digest, BlockAnchorMeta>,
-    /// Verified block cache keyed by [`QtnSimplexBlock::digest`].
+    /// Verified block cache keyed by [`SimplexBlock::digest`].
     verified_blocks: BTreeMap<Sha256Digest, CachedBlock>,
     /// Raw blocks received over `CH_BACKFILL` awaiting verification or parent resolution.
-    received_raw: BTreeMap<Sha256Digest, QtnSimplexBlock>,
+    received_raw: BTreeMap<Sha256Digest, SimplexBlock>,
     /// Pending `Automaton::verify` requests waiting for a block digest to arrive on `CH_BACKFILL`.
     pending_verifies: BTreeMap<Sha256Digest, Vec<PendingVerify>>,
     /// Pending `Automaton::verify` requests whose block arrived before its parent was verified.
@@ -1111,7 +1111,7 @@ pub struct QtnConsensusState {
     sync_peer_cursor: usize,
     highest_announced_height: u64,
     /// Single authoritative finalized ledger state machine (`MT-01`: mutated incrementally in `O(Δ)`).
-    canonical_chain: Box<QuantumTrustChain>,
+    canonical_chain: Box<Chain>,
     pub(crate) beacon_tip: Arc<RwLock<Arc<crate::validator_rpc::TipBeaconBundleCache>>>,
     /// Lock-free persistent `rpds` account-credential & `dACME` snapshot updated in `O(Δ log A)`
     /// on block finalization so RPC & micro-batch workers verify signatures outside the mutex (`RFC-004` §5.3).
@@ -1164,7 +1164,7 @@ pub(crate) struct PrebuiltNextProposal {
     pub beacon_op_revision: u64,
     pub prep_token: Option<u64>,
     pub digest: Sha256Digest,
-    pub block: QtnSimplexBlock,
+    pub block: SimplexBlock,
     pub header_hash: [u8; 32],
 }
 
@@ -1192,14 +1192,14 @@ fn transient_proposal_error(err: &str) -> bool {
     .any(|e| err.contains(e))
 }
 
-impl QtnConsensusState {
-    pub fn new(template: QtnGenesisTemplate, scheme: MlDsa65SimplexScheme) -> Self {
+impl ConsensusState {
+    pub fn new(template: GenesisTemplate, scheme: MlDsa65SimplexScheme) -> Self {
         let genesis_digest = template.genesis_digest();
         let mut canonical_chain = template
             .instantiate_chain(&template.genesis_snapshot)
-            .expect("valid QtnGenesisTemplate snapshot");
+            .expect("valid GenesisTemplate snapshot");
         // Keep ONLY the `~4 KiB` frontier-only MTC commitment tracker in `canonical_chain` so
-        // `QtnStorageEngine` is the single disk-backed MTC tile owner (`R2-MT-02`).
+        // `StorageEngine` is the single disk-backed MTC tile owner (`R2-MT-02`).
         canonical_chain.cert_registry.mtc_logs =
             canonical_chain.cert_registry.mtc_logs.to_frontier_only_clone();
         let mut snapshots = BTreeMap::new();
@@ -1435,9 +1435,9 @@ impl QtnConsensusState {
         self.mempool.len()
     }
 
-    /// Looks up a verified or raw received [`QtnSimplexBlock`] cached by consensus digest.
+    /// Looks up a verified or raw received [`SimplexBlock`] cached by consensus digest.
     #[cfg(test)]
-    pub(crate) fn block_by_digest(&self, d: &Sha256Digest) -> Option<QtnSimplexBlock> {
+    pub(crate) fn block_by_digest(&self, d: &Sha256Digest) -> Option<SimplexBlock> {
         self.verified_blocks
             .get(d)
             .map(|c| c.simplex_block.clone())
@@ -1531,7 +1531,7 @@ impl QtnConsensusState {
     }
 
     /// Returns a clone of the shared lock-free `ChainAuthSnapshot` handle so HTTP RPC & micro-batch
-    /// workers can verify `ML-DSA-65` / `ES256` / `dACME` signatures outside `Mutex<QtnConsensusState>`.
+    /// workers can verify `ML-DSA-65` / `ES256` / `dACME` signatures outside `Mutex<ConsensusState>`.
     pub fn auth_snapshot_handle(&self) -> Arc<RwLock<Arc<ChainAuthSnapshot>>> {
         Arc::clone(&self.auth_snapshot)
     }
@@ -1670,7 +1670,7 @@ impl QtnConsensusState {
 
     /// Looks up a known block (verified, raw, or recently finalized) by digest for serving
     /// `RequestBlock` backfill.
-    pub fn get_known_block(&self, digest: &Sha256Digest) -> Option<QtnSimplexBlock> {
+    pub fn get_known_block(&self, digest: &Sha256Digest) -> Option<SimplexBlock> {
         self.verified_blocks
             .get(digest)
             .map(|c| c.simplex_block.clone())
@@ -1701,12 +1701,12 @@ impl QtnConsensusState {
         self.restore_checkpoint_chain(anchor_digest, restored_chain);
     }
 
-    /// Directly installs an already-restored `Box<QuantumTrustChain>` on cold boot without an
+    /// Directly installs an already-restored `Box<Chain>` on cold boot without an
     /// extra `O(N)` `export_ledger_snapshot()` + `instantiate_chain()` round-trip (`R2-MT-02`).
     pub fn restore_checkpoint_chain(
         &mut self,
         anchor_digest: Sha256Digest,
-        mut restored_chain: Box<QuantumTrustChain>,
+        mut restored_chain: Box<Chain>,
     ) {
         restored_chain.cert_registry.mtc_logs =
             restored_chain.cert_registry.mtc_logs.to_frontier_only_clone();
@@ -1738,7 +1738,7 @@ impl QtnConsensusState {
     fn with_parent_chain<R>(
         &mut self,
         parent_digest: Sha256Digest,
-        f: impl FnOnce(&mut QuantumTrustChain) -> Result<R, String>,
+        f: impl FnOnce(&mut Chain) -> Result<R, String>,
     ) -> Result<R, String> {
         let mut path = Vec::new();
         let mut cursor = parent_digest;
@@ -1848,7 +1848,7 @@ impl QtnConsensusState {
         target_height: u64,
         target_digest: Sha256Digest,
         certified_digest: Sha256Digest,
-    ) -> Option<Vec<QtnSimplexBlock>> {
+    ) -> Option<Vec<SimplexBlock>> {
         if target_digest == certified_digest {
             return Some(Vec::new());
         }
@@ -1875,8 +1875,8 @@ impl QtnConsensusState {
 /// Commonware `simplex` `Automaton` + `CertifiableAutomaton` + `Relay` + `Reporter` for one QTN
 /// validator node.
 #[derive(Clone)]
-pub struct QtnSimplexAutomaton<S: P2pSender<PublicKey = MlDsa65PublicKey>> {
-    pub state: Arc<Mutex<QtnConsensusState>>,
+pub struct SimplexAutomaton<S: P2pSender<PublicKey = MlDsa65PublicKey>> {
+    pub state: Arc<Mutex<ConsensusState>>,
     backfill_sender: Arc<Mutex<S>>,
     archive: Option<ArchiveSender>,
     use_storage_commitments: bool,
@@ -1924,7 +1924,7 @@ pub fn start_simplex_engine_with_strategy<E, ST, B, SV, RV, SC, RC, SR, RR, SB>(
     strategy: ST,
     page_cache: CacheRef,
     blocker: B,
-    automaton: QtnSimplexAutomaton<SB>,
+    automaton: SimplexAutomaton<SB>,
     genesis_digest: Sha256Digest,
     timing: &SimplexTimingConfig,
     votes: (SV, RV),
@@ -1984,7 +1984,7 @@ pub fn start_simplex_engine<E, B, SV, RV, SC, RC, SR, RR, SB>(
     partition: String,
     scheme: MlDsa65SimplexScheme,
     blocker: B,
-    automaton: QtnSimplexAutomaton<SB>,
+    automaton: SimplexAutomaton<SB>,
     genesis_digest: Sha256Digest,
     timing: &SimplexTimingConfig,
     votes: (SV, RV),
@@ -2108,7 +2108,7 @@ pub fn verify_finalized_header_ancestry(
 pub fn verify_finalized_ancestry(
     verifier: &MlDsa65SimplexScheme,
     entry: &FinalizedSimplexEntry,
-    suffix: &[QtnSimplexBlock],
+    suffix: &[SimplexBlock],
 ) -> bool {
     if !matches_finalized_ledger(verifier, entry) {
         return false;

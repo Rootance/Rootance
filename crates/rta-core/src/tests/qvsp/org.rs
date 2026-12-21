@@ -53,7 +53,7 @@ fn with_grant(mut request: QvspRequest) -> QvspRequest {
 }
 pub(super) fn approve(
     primary: &User,
-    c: &QuantumTrustChain,
+    c: &Chain,
     nonce: u64,
     mut request: QvspRequest,
     others: &[&User],
@@ -85,7 +85,7 @@ pub(super) fn approve(
     tx
 }
 fn setup() -> (
-    Box<QuantumTrustChain>,
+    Box<Chain>,
     Vec<User>,
     BTreeMap<u32, ml_dsa_65::PrivateKey>,
 ) {
@@ -196,7 +196,7 @@ fn claim_request(ra: &User, corp: &User, tier: u64, expiry: u64) -> QvspRequest 
         .unwrap();
     with_grant(ra.request(ORG_CLAIMS, 3, QvspAction::PutAppRecord { value }))
 }
-fn reference(c: &QuantumTrustChain, ra: &User, tier: u64) -> OrgClaimInputRef {
+fn reference(c: &Chain, ra: &User, tier: u64) -> OrgClaimInputRef {
     let org_claims = ra
         .request(ORG_CLAIMS, 3, QvspAction::DeleteAppCollection)
         .target;
@@ -282,7 +282,7 @@ fn qvsp_q3_genesis_template_and_revocations() {
     let good = approve(ra, &c, 2, put, &[corp]);
     replay(&mut c, &mut replica, vec![good]);
     let claim = reference(&c, ra, 2);
-    let verify = |r: &OrgClaimInputRef, c: &QuantumTrustChain| {
+    let verify = |r: &OrgClaimInputRef, c: &Chain| {
         r.resolve(corp.0, c.height, c.last_block_timestamp_ms, |k| {
             c.app_row(k).cloned().ok_or("missing".into())
         })
@@ -612,7 +612,7 @@ fn qvsp_q3_signed_orders_independent_tbs_and_pruned_replay() {
     )
     .unwrap();
     // A signed genesis also schedules an independent, unpaid ICA CRL.
-    let pending = |chain: &QuantumTrustChain| {
+    let pending = |chain: &Chain| {
         chain
             .pending_syscalls
             .iter()
@@ -677,7 +677,7 @@ fn qvsp_q3_swept_key_and_recreated_table_do_not_rebind() {
     );
     step(&mut c, vec![create, put]).unwrap();
     let original = reference(&c, ra, 1);
-    let sweep = |c: &QuantumTrustChain, n| {
+    let sweep = |c: &Chain, n| {
         ra.sign(
             c,
             n,

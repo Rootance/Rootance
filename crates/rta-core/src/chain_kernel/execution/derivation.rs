@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) struct Plan;
 
-impl QuantumTrustChain {
+impl Chain {
     pub(super) fn plan_derivation(
         &self,
         ctx: &TxContext<'_>,

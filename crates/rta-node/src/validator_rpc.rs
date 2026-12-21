@@ -1,17 +1,17 @@
 //! Lightweight HTTP/1.1 RPC Server for `rta-validator` (`RFC-001` §4.2 & `RFC-002` §8.2).
 //!
-//! Exposes read-only consensus/state queries, verifiable `QtnStateDb` (`KeyValueProof` /
+//! Exposes read-only consensus/state queries, verifiable `StateDb` (`KeyValueProof` /
 //! `ExclusionProof`) and `BlockMmb` / `CtMmb` (`BackwardFold`) proof endpoints, and `POST /rpc/tx`
-//! mempool submission directly from the validator's [`QtnConsensusState`] and four-pillar
-//! [`QtnStorageEngine`](crate::storage_engine::QtnStorageEngine).
+//! mempool submission directly from the validator's [`ConsensusState`] and four-pillar
+//! [`StorageEngine`](crate::storage_engine::StorageEngine).
 
 use crate::consensus_node::{
-    query_archive_blocking, ArchiveRequest, ArchiveSender, FinalizedBlockInfo, QtnConsensusState,
+    query_archive_blocking, ArchiveRequest, ArchiveSender, FinalizedBlockInfo, ConsensusState,
 };
 use crate::mldsa_scheme::{MlDsa65Certificate, MlDsa65PublicKey};
 use crate::storage_engine::{
     AnchoredMmbProof, AnchoredMtcInclusionProof, AnchoredStateProof, CommitAnchor,
-    QtnVerifiableStateProof, StoredBlockRecord,
+    VerifiableStateProof, StoredBlockRecord,
 };
 use commonware_codec::Decode;
 use rta_core::{
@@ -461,11 +461,11 @@ pub fn serve_http(
 }
 
 /// Spawns the `rta-validator` HTTP/1.1 RPC server on `bind_addr`. With `archive`, finalized
-/// blocks older than the in-memory window and verifiable `QtnStateDb` / `MMB` proofs are served
-/// directly from the four-pillar [`QtnStorageEngine`](crate::storage_engine::QtnStorageEngine).
+/// blocks older than the in-memory window and verifiable `StateDb` / `MMB` proofs are served
+/// directly from the four-pillar [`StorageEngine`](crate::storage_engine::StorageEngine).
 pub fn spawn_validator_rpc_server(
     bind_addr: SocketAddr,
-    state: Arc<Mutex<QtnConsensusState>>,
+    state: Arc<Mutex<ConsensusState>>,
     validator_pk: MlDsa65PublicKey,
     archive: Option<ArchiveSender>,
 ) -> Result<ValidatorRpcHandle, String> {
@@ -618,7 +618,7 @@ fn attach_anchor_and_cert_fields(
 fn write_state_proof(
     stream: &mut TcpStream,
     req: &SimpleHttpRequest,
-    state: &Arc<Mutex<QtnConsensusState>>,
+    state: &Arc<Mutex<ConsensusState>>,
     archive: Option<&ArchiveSender>,
     anchored: &AnchoredStateProof,
     decorate: impl FnOnce(&mut serde_json::Value),
@@ -753,7 +753,7 @@ fn attach_simplex_auth(
 /// 2. When a `Stark`-upgraded Landmark covers `target_height`, emits `"simplex-stark"`.
 /// 3. Otherwise emits `"simplex-mldsa65"` (omitting `validator_pks` when `omit_pks == true`).
 fn build_simplex_header_and_auth(
-    state: &Arc<Mutex<QtnConsensusState>>,
+    state: &Arc<Mutex<ConsensusState>>,
     archive: Option<&ArchiveSender>,
     target_height: u64,
     known_landmark_id: Option<u64>,
@@ -776,7 +776,7 @@ fn build_simplex_header_and_auth(
 }
 
 fn simplex_proof_parts(
-    state: &Arc<Mutex<QtnConsensusState>>,
+    state: &Arc<Mutex<ConsensusState>>,
     archive: Option<&ArchiveSender>,
     target_height: u64,
     known_landmark_id: Option<u64>,
@@ -965,7 +965,7 @@ fn serialize_anchored_state_proof_json(anchored: &AnchoredStateProof) -> serde_j
         .map(hex::encode)
         .unwrap_or_default();
     let mut body = match &anchored.proof {
-        QtnVerifiableStateProof::Inclusion {
+        VerifiableStateProof::Inclusion {
             encoded_value,
             proof_bytes,
         } => json!({
@@ -976,7 +976,7 @@ fn serialize_anchored_state_proof_json(anchored: &AnchoredStateProof) -> serde_j
             "raw_proof_hex": hex::encode(proof_bytes.as_slice()),
             "verifiable_proof_cbor_hex": proof_cbor_hex,
         }),
-        QtnVerifiableStateProof::Exclusion { proof_bytes } => json!({
+        VerifiableStateProof::Exclusion { proof_bytes } => json!({
             "kind": "exclusion",
             "state_key_hex": hex::encode(anchored.state_key),
             "state_root_hex": hex::encode(*anchored.anchor.state_root),
@@ -1031,7 +1031,7 @@ fn serialize_anchored_mtc_proof_json(anchored: &AnchoredMtcInclusionProof) -> se
 fn handle_validator_rpc_connection(
     stream: &mut TcpStream,
     req: SimpleHttpRequest,
-    state: &Arc<Mutex<QtnConsensusState>>,
+    state: &Arc<Mutex<ConsensusState>>,
     auth_handle: &RwLock<Arc<ChainAuthSnapshot>>,
     archive: Option<&ArchiveSender>,
     validator_pk_hex: &str,

@@ -74,7 +74,7 @@ impl Device {
 fn wire(value: &impl serde::Serialize) -> ByteBuf {
     cbor2::to_canonical_vec(value).unwrap().into()
 }
-fn tx(c: &QuantumTrustChain, u: &User, payload: P) -> SignedPasskeyTx {
+fn tx(c: &Chain, u: &User, payload: P) -> SignedPasskeyTx {
     sign_passkey_tx_for_chain(
         &c.chain_id,
         u.0,
@@ -85,7 +85,7 @@ fn tx(c: &QuantumTrustChain, u: &User, payload: P) -> SignedPasskeyTx {
         None,
     )
 }
-fn setup() -> (Box<QuantumTrustChain>, Vec<User>) {
+fn setup() -> (Box<Chain>, Vec<User>) {
     let (mut c, _) = boot_headless_test_chain();
     let users = (600..607)
         .map(|i| User::fund(&mut c, i))
@@ -108,7 +108,7 @@ fn setup() -> (Box<QuantumTrustChain>, Vec<User>) {
     c.restore_ledger_snapshot(s).unwrap();
     (c, users)
 }
-fn replica(c: &QuantumTrustChain) -> Box<QuantumTrustChain> {
+fn replica(c: &Chain) -> Box<Chain> {
     let mut r = boot_headless_replica_from(c);
     let bytes = to_canonical_compact_vec(&c.export_ledger_snapshot()).unwrap();
     r.restore_ledger_snapshot(from_compact_slice(&bytes).unwrap())
@@ -117,7 +117,7 @@ fn replica(c: &QuantumTrustChain) -> Box<QuantumTrustChain> {
     r
 }
 fn at(
-    c: &mut QuantumTrustChain,
+    c: &mut Chain,
     now: u64,
     txs: Vec<SignedPasskeyTx>,
 ) -> Result<crate::block::FinalizedPublicBlock, String> {
@@ -134,7 +134,7 @@ fn set_guard(g: Option<AccountId>, r: Option<GuardianPolicyRef>) -> P {
         guardian_policy_ref: r,
     }
 }
-fn stage(c: &QuantumTrustChain, t: AccountId, guardian: &User, d: &Device) -> SignedPasskeyTx {
+fn stage(c: &Chain, t: AccountId, guardian: &User, d: &Device) -> SignedPasskeyTx {
     let a = &c.accounts[&t];
     let mut request = tx(
         c,
@@ -458,7 +458,7 @@ fn qvsp_q4_portal_release_quorum_veto_activation_and_quote() {
         r.target = target.clone();
         r
     };
-    let publish = |c: &QuantumTrustChain, n: usize| {
+    let publish = |c: &Chain, n: usize| {
         let value = PortalRelease {
             sequence: 1,
             assets: vec![PortalAsset {

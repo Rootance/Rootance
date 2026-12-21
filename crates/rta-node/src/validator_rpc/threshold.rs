@@ -3,11 +3,11 @@ use super::*;
 pub(super) fn beacon_op(
     stream: &mut TcpStream,
     req: &SimpleHttpRequest,
-    state: &Arc<Mutex<QtnConsensusState>>,
+    state: &Arc<Mutex<ConsensusState>>,
 ) {
     let res = cbor2::from_slice::<rta_core::system_ops::SystemOp>(&req.body)
         .map_err(|e| format!("invalid system op CBOR: {e}"))
-        .and_then(|op| QtnConsensusState::submit_beacon_op(state, op));
+        .and_then(|op| ConsensusState::submit_beacon_op(state, op));
     match res {
         Ok(added) => write_json(
             stream,
@@ -22,7 +22,7 @@ pub(super) fn beacon_op(
 pub(super) fn proofs(
     stream: &mut TcpStream,
     req: &SimpleHttpRequest,
-    state: &Arc<Mutex<QtnConsensusState>>,
+    state: &Arc<Mutex<ConsensusState>>,
     archive: Option<&ArchiveSender>,
     p: &str,
 ) {
@@ -99,7 +99,7 @@ pub(super) fn proofs(
     }
 }
 
-pub(super) fn finality(stream: &mut TcpStream, state: &Arc<Mutex<QtnConsensusState>>, p: &str) {
+pub(super) fn finality(stream: &mut TcpStream, state: &Arc<Mutex<ConsensusState>>, p: &str) {
     let Ok(height) = p["/rpc/threshold/finality/".len()..].parse::<u64>() else {
         write_json(
             stream,
@@ -163,13 +163,13 @@ pub(super) fn order_status(stream: &mut TcpStream, archive: Option<&ArchiveSende
 pub(super) fn submit_order(
     stream: &mut TcpStream,
     req: &SimpleHttpRequest,
-    state: &Arc<Mutex<QtnConsensusState>>,
+    state: &Arc<Mutex<ConsensusState>>,
 ) {
     let res = rta_zk::threshold::decode::<rta_core::threshold::GatewayOrder>(
         &req.body,
         MAX_TX_CBOR_BYTES,
     )
-    .and_then(|order| QtnConsensusState::submit_gateway_order(state, order));
+    .and_then(|order| ConsensusState::submit_gateway_order(state, order));
     match res {
         Ok(added) => write_json(
             stream,
@@ -184,11 +184,11 @@ pub(super) fn submit_order(
 pub(super) fn submit_command(
     stream: &mut TcpStream,
     req: &SimpleHttpRequest,
-    state: &Arc<Mutex<QtnConsensusState>>,
+    state: &Arc<Mutex<ConsensusState>>,
 ) {
     let res =
         rta_zk::threshold::decode::<rta_core::threshold::Command>(&req.body, MAX_TX_CBOR_BYTES)
-            .and_then(|cmd| QtnConsensusState::submit_threshold(state, cmd));
+            .and_then(|cmd| ConsensusState::submit_threshold(state, cmd));
     match res {
         Ok(added) => write_json(
             stream,
@@ -203,7 +203,7 @@ pub(super) fn submit_command(
 pub(super) fn head(
     stream: &mut TcpStream,
     req: &SimpleHttpRequest,
-    state: &Arc<Mutex<QtnConsensusState>>,
+    state: &Arc<Mutex<ConsensusState>>,
 ) {
     if req.body.len() != 64 {
         write_json(

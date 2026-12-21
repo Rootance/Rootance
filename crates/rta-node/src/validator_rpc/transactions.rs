@@ -3,7 +3,7 @@ use super::*;
 pub(super) fn inclusion_proof(
     stream: &mut TcpStream,
     req: &SimpleHttpRequest,
-    state: &Arc<Mutex<QtnConsensusState>>,
+    state: &Arc<Mutex<ConsensusState>>,
     archive: Option<&ArchiveSender>,
     p: &str,
 ) {
@@ -127,7 +127,7 @@ pub(super) fn inclusion_proof(
 
 pub(super) fn block(
     stream: &mut TcpStream,
-    state: &Arc<Mutex<QtnConsensusState>>,
+    state: &Arc<Mutex<ConsensusState>>,
     archive: Option<&ArchiveSender>,
     p: &str,
 ) {
@@ -160,7 +160,7 @@ pub(super) fn block(
 pub(super) fn batch(
     stream: &mut TcpStream,
     req: &SimpleHttpRequest,
-    state: &Arc<Mutex<QtnConsensusState>>,
+    state: &Arc<Mutex<ConsensusState>>,
     auth_handle: &RwLock<Arc<ChainAuthSnapshot>>,
 ) {
     let txs: Vec<SignedPasskeyTx> = if req
@@ -291,7 +291,7 @@ pub(super) fn batch(
         return;
     }
 
-    // Parallel Rayon signature verification completely OUTSIDE `Mutex<QtnConsensusState>`!
+    // Parallel Rayon signature verification completely OUTSIDE `Mutex<ConsensusState>`!
     let auth_snap = auth_handle.read().unwrap().clone();
     let verifications = auth_snap.preverify_tx_batch_parallel(&txs);
 
@@ -351,7 +351,7 @@ pub(super) fn batch(
 pub(super) fn submit(
     stream: &mut TcpStream,
     req: SimpleHttpRequest,
-    state: &Arc<Mutex<QtnConsensusState>>,
+    state: &Arc<Mutex<ConsensusState>>,
     auth_handle: &RwLock<Arc<ChainAuthSnapshot>>,
 ) {
     if req.body.len() > MAX_TX_HTTP_BYTES {
@@ -464,7 +464,7 @@ pub(super) fn submit(
         return;
     }
 
-    // Verify ML-DSA-65 / ES256 / PoP / dACME completely OUTSIDE `Mutex<QtnConsensusState>`!
+    // Verify ML-DSA-65 / ES256 / PoP / dACME completely OUTSIDE `Mutex<ConsensusState>`!
     let auth_snap = auth_handle.read().unwrap().clone();
     if let Err(e) = auth_snap.verify_mempool_tx_admission(&tx) {
         write_json(

@@ -518,7 +518,7 @@ impl CrlOrder {
 }
 #[test]
 fn newer_revocation_changes_next_crl_but_preserves_frozen_snapshot() {
-    let issuer = crate::pki_chain::QuantumTrustPkiBlockchain::genesis_dns().0;
+    let issuer = crate::pki_chain::PkiBlockchain::genesis_dns().0;
     let c = CrlOrder::prepare(&issuer, [42; 20], 1_750_000_000, 1, &[]).unwrap();
     c.reconstruct(&[]).unwrap();
     let mut tree = crate::mtc_plants::CertRegistryLedger::new();

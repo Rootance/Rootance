@@ -903,7 +903,7 @@ impl StoredKey {
     /// Local testnet fixtures install the epoch-one openings directly. Use
     /// the already verified genesis roster and its actual transcript pin.
     pub(crate) fn dev_vetkd(
-        genesis: &crate::consensus_node::QtnGenesisTemplate,
+        genesis: &crate::consensus_node::GenesisTemplate,
         transcript_root: Id,
     ) -> Result<Self, String> {
         let snapshot = &genesis.genesis_snapshot;

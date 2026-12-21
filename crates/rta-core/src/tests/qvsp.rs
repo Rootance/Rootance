@@ -7,7 +7,7 @@ use crate::{
     block::StoredCanonicalBlock,
     chain_kernel::{
         derive_account_id, sign_passkey_tx_for_chain, AccountId, ChainAuthSnapshot,
-        ChainLedgerSnapshot, CosePasskeyAlg, QuantumTrustChain, SignedPasskeyTx,
+        ChainLedgerSnapshot, CosePasskeyAlg, Chain, SignedPasskeyTx,
         SystemPrimitivePayload, MICRO_QTN,
     },
     qvsp::*,
@@ -27,7 +27,7 @@ const PROPOSER: AccountId = AccountId::GATEWAY_PROPOSER;
 
 struct User(AccountId, ml_dsa_65::PrivateKey);
 impl User {
-    fn fund(chain: &mut QuantumTrustChain, seed: u64) -> Self {
+    fn fund(chain: &mut Chain, seed: u64) -> Self {
         let (pk, sk) = keygen_ml_dsa_65(&mut ChaCha20Rng::seed_from_u64(seed));
         let bytes = pk.into_bytes();
         let id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &bytes, 0);
@@ -43,7 +43,7 @@ impl User {
             .unwrap();
         Self(id, sk)
     }
-    fn sign(&self, c: &QuantumTrustChain, nonce: u64, request: QvspRequest) -> SignedPasskeyTx {
+    fn sign(&self, c: &Chain, nonce: u64, request: QvspRequest) -> SignedPasskeyTx {
         sign_passkey_tx_for_chain(
             &c.chain_id,
             self.0,
@@ -103,7 +103,7 @@ fn input(seq: u64, n: usize) -> RecordInput {
 }
 
 fn step(
-    chain: &mut QuantumTrustChain,
+    chain: &mut Chain,
     txs: Vec<SignedPasskeyTx>,
 ) -> Result<crate::block::FinalizedPublicBlock, String> {
     let h = chain.height + 1;
@@ -140,8 +140,8 @@ fn step(
 }
 
 fn replay(
-    live: &mut QuantumTrustChain,
-    replica: &mut QuantumTrustChain,
+    live: &mut Chain,
+    replica: &mut Chain,
     txs: Vec<SignedPasskeyTx>,
 ) {
     let block = step(live, txs).unwrap();
@@ -1409,7 +1409,7 @@ fn qvsp_q2_guarded_k0_revocation_cold_restore_and_refund() {
             },
         }
     };
-    let sponsored = |chain: &mut QuantumTrustChain, op| {
+    let sponsored = |chain: &mut Chain, op| {
         let h = chain.height + 1;
         chain.execute_simplex_block_with_randao(
             PROPOSER,
@@ -1646,7 +1646,7 @@ fn qvsp_vault_widths_and_refund_headroom_are_checked_before_admission() {
         })
         .collect();
     let mut d = draft("claims", a.0, MutationMode::RevocableClaim, 64);
-    let install = |c: &QuantumTrustChain, d| {
+    let install = |c: &Chain, d| {
         a.sign(
             c,
             1,

@@ -82,9 +82,9 @@ pub type Challenger = DuplexChallenger<Val, Perm24, 24, 12>;
 /// Zero-knowledge hiding FRI PCS (`num_random_codewords = 5 == Challenge::DIMENSION`).
 pub type ZkFriPcs = HidingFriPcs<Val, Dft, ValHidingMmcs, ChallengeHidingMmcs, StdRng>;
 /// Full QTN V3 Zero-Knowledge STARK configuration.
-pub type QtnStarkConfig = StarkConfig<ZkFriPcs, Challenge, Challenger>;
-/// Serialized Plonky3 uni-stark proof type for [`QtnStarkConfig`].
-pub type QtnStarkProof = p3_uni_stark::Proof<QtnStarkConfig>;
+pub type ZkStarkConfig = StarkConfig<ZkFriPcs, Challenge, Challenger>;
+/// Serialized Plonky3 uni-stark proof type for [`ZkStarkConfig`].
+pub type ZkStarkProof = p3_uni_stark::Proof<ZkStarkConfig>;
 
 /// FRI blowup factor (`2^4 = 16`).
 pub const FRI_LOG_BLOWUP: usize = 4;
@@ -239,7 +239,7 @@ fn build_config_with_params(
     batch_pow_bits: usize,
     mmcs_rng: StdRng,
     pcs_rng: StdRng,
-) -> QtnStarkConfig {
+) -> ZkStarkConfig {
     let (_perm16, perm24) = shared_perms();
     let hash = FieldHash::new(perm24.clone());
     let compress = FieldCompress::new(perm24.clone());
@@ -263,10 +263,10 @@ fn build_config_with_params(
         pcs_rng,
     );
     let challenger = Challenger::new(perm24.clone());
-    QtnStarkConfig::new(pcs, challenger)
+    ZkStarkConfig::new(pcs, challenger)
 }
 
-fn build_config(mmcs_rng: StdRng, pcs_rng: StdRng) -> QtnStarkConfig {
+fn build_config(mmcs_rng: StdRng, pcs_rng: StdRng) -> ZkStarkConfig {
     build_config_with_params(
         FRI_LOG_BLOWUP,
         FRI_NUM_QUERIES,
@@ -277,7 +277,7 @@ fn build_config(mmcs_rng: StdRng, pcs_rng: StdRng) -> QtnStarkConfig {
     )
 }
 
-fn build_johnson_config(mmcs_rng: StdRng, pcs_rng: StdRng) -> QtnStarkConfig {
+fn build_johnson_config(mmcs_rng: StdRng, pcs_rng: StdRng) -> ZkStarkConfig {
     build_config_with_params(
         JOHNSON_FRI_LOG_BLOWUP,
         JOHNSON_FRI_NUM_QUERIES,
@@ -290,26 +290,26 @@ fn build_johnson_config(mmcs_rng: StdRng, pcs_rng: StdRng) -> QtnStarkConfig {
 
 /// Builds a prover STARK config seeded from fresh OS kernel CSPRNG entropy while reusing the
 /// process-wide [`Radix2DitParallel`] twiddle cache and Poseidon2 round constants.
-pub fn prover_stark_config() -> QtnStarkConfig {
+pub fn prover_stark_config() -> ZkStarkConfig {
     build_config(os_seeded_std_rng(), os_seeded_std_rng())
 }
 
 /// Returns a deterministic verifier STARK config (cached globally; verification never consumes RNGs).
-pub fn verifier_stark_config() -> &'static QtnStarkConfig {
-    static CFG: OnceLock<QtnStarkConfig> = OnceLock::new();
+pub fn verifier_stark_config() -> &'static ZkStarkConfig {
+    static CFG: OnceLock<ZkStarkConfig> = OnceLock::new();
     CFG.get_or_init(|| build_config(StdRng::seed_from_u64(0), StdRng::seed_from_u64(0)))
 }
 
 /// Builds a 128-bit **Proven Johnson-Bound** prover STARK config (`58` FRI queries, `log_blowup = 4`,
 /// `16`-bit query PoW -> `>= 131.8`-bit unconditional composite soundness, `ZK-01`) for slashing
 /// and resharing STARKs (`ZkSignDisputeProofV4`, `SignDisputeProofV3`, `ReshareDeal/AccAir`).
-pub fn prover_johnson_stark_config() -> QtnStarkConfig {
+pub fn prover_johnson_stark_config() -> ZkStarkConfig {
     build_johnson_config(os_seeded_std_rng(), os_seeded_std_rng())
 }
 
 /// Returns the deterministic 128-bit **Proven Johnson-Bound** verifier STARK config (`ZK-01`).
-pub fn verifier_johnson_stark_config() -> &'static QtnStarkConfig {
-    static CFG: OnceLock<QtnStarkConfig> = OnceLock::new();
+pub fn verifier_johnson_stark_config() -> &'static ZkStarkConfig {
+    static CFG: OnceLock<ZkStarkConfig> = OnceLock::new();
     CFG.get_or_init(|| build_johnson_config(StdRng::seed_from_u64(0), StdRng::seed_from_u64(0)))
 }
 
@@ -327,8 +327,8 @@ pub type PublicFriPcs = TwoAdicFriPcs<Val, Dft, ValPublicMmcs, ChallengePublicMm
 /// Proven Johnson-Bound compact deterministic STARK configuration for public light-client
 /// finality & Landmark checkpoints (`B = 16, Q = 58, PoW = 16 -> >= 128.6` bits unconditional
 /// Proven Johnson-Bound composite soundness, `RFC-004` §4.1).
-pub type QtnPublicStarkConfig = StarkConfig<PublicFriPcs, Challenge, Challenger>;
-pub type QtnPublicStarkProof = p3_uni_stark::Proof<QtnPublicStarkConfig>;
+pub type PublicStarkConfig = StarkConfig<PublicFriPcs, Challenge, Challenger>;
+pub type PublicStarkProof = p3_uni_stark::Proof<PublicStarkConfig>;
 
 pub const PUBLIC_FRI_LOG_BLOWUP: usize = 4;
 pub const PUBLIC_FRI_NUM_QUERIES: usize = 58;
@@ -336,8 +336,8 @@ pub const PUBLIC_FRI_QUERY_POW_BITS: usize = 16;
 pub const PUBLIC_FRI_BATCH_POW_BITS: usize = 8;
 
 /// Builds the deterministic compact STARK config used by [`crate::finality_air::FinalityAggregateAir`].
-pub fn public_stark_config() -> &'static QtnPublicStarkConfig {
-    static CFG: OnceLock<QtnPublicStarkConfig> = OnceLock::new();
+pub fn public_stark_config() -> &'static PublicStarkConfig {
+    static CFG: OnceLock<PublicStarkConfig> = OnceLock::new();
     CFG.get_or_init(|| {
         let (_perm16, perm24) = shared_perms();
         let hash = FieldHash::new(perm24.clone());
@@ -356,6 +356,6 @@ pub fn public_stark_config() -> &'static QtnPublicStarkConfig {
         };
         let pcs = PublicFriPcs::new(shared_dft().clone(), val_mmcs, fri_params);
         let challenger = Challenger::new(perm24.clone());
-        QtnPublicStarkConfig::new(pcs, challenger)
+        PublicStarkConfig::new(pcs, challenger)
     })
 }

@@ -17,7 +17,7 @@ use rta_core::mtc_plants::{
     TrustAnchorId, TrustedCosignerKey, DER_ALG_ID_ML_DSA_65, MTC_MIN_SERIAL, QTN_DEFAULT_PEN,
     TRACK_A_MAX_SERIAL,
 };
-use rta_core::pki_chain::{DAcmeReplicaAttestation, QuantumTrustPkiBlockchain};
+use rta_core::pki_chain::{DAcmeReplicaAttestation, PkiBlockchain};
 use rta_core::pq_vetkd::{
     client_decrypt_with_vetkd_share, generate_transport_keypair, pq_vetkd_encrypt,
 };
@@ -42,7 +42,7 @@ fn keygen_ml_dsa_65(rng: &mut impl RngExt) -> (ml_dsa_65::PublicKey, ml_dsa_65::
 
 fn export_webpki_and_mtc_artifacts() {
     let mut rng = os_seeded_rng();
-    let mut pki = QuantumTrustPkiBlockchain::genesis(&mut rng);
+    let mut pki = PkiBlockchain::genesis(&mut rng);
 
     let (active_pk_obj, _) = keygen_ml_dsa_65(&mut rng);
     let active_pk = active_pk_obj.into_bytes();

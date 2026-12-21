@@ -25,7 +25,7 @@ use rta_core::{
     threshold::{Accounting, GatewayOrder},
 };
 use rta_node::{
-    consensus_node::{FinalizedSimplexEntry, QtnGenesisTemplate, QtnSimplexBlock},
+    consensus_node::{FinalizedSimplexEntry, GenesisTemplate, SimplexBlock},
     finality_wire::FinalityPacket,
     mldsa_scheme::{default_simplex_namespace, MlDsa65PublicKey, MlDsa65SimplexScheme as Scheme},
 };
@@ -44,7 +44,7 @@ fn certify(
     view: u64,
     ledger: FinalizedPublicBlock,
 ) -> Check<FinalizedSimplexEntry> {
-    let payload = QtnSimplexBlock {
+    let payload = SimplexBlock {
         epoch: 0,
         view,
         parent_view: view - 1,
@@ -128,7 +128,7 @@ pub(super) fn order(
     let leader = keys[0].public_key();
     let proposer = account(&keys[0]);
     let accounts = keys.iter().map(|k| (k.public_key(), account(k))).collect();
-    let mut genesis = QtnGenesisTemplate::deterministic(CHAIN, 31, START, accounts);
+    let mut genesis = GenesisTemplate::deterministic(CHAIN, 31, START, accounts);
     let mut chain = genesis.instantiate_chain(&genesis.genesis_snapshot)?;
     genesis.vetkd_mpk = std::sync::Arc::new(master.clone());
     chain.threshold_accounting = Accounting::genesis(master.master_key_id()?);

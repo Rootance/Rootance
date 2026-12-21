@@ -1,6 +1,6 @@
 use super::*;
 
-impl QtnConsensusState {
+impl ConsensusState {
     /// Returns a read-only summary of all currently pending threshold syscalls and active vetKD
     /// perturbation-pool headroom for autonomous restartable order drivers (`B12`).
     pub fn pending_threshold_orders_summary(&self) -> serde_json::Value {
@@ -464,7 +464,7 @@ impl QtnConsensusState {
             )
         };
         for tx in std::iter::once(&order.request).chain(order.fee.as_ref()) {
-            QuantumTrustChain::verify_auth_at(&chain_id, &sender_accts, tx, q4)?;
+            Chain::verify_auth_at(&chain_id, &sender_accts, tx, q4)?;
         }
         let mut st = state.lock().map_err(|_| "consensus unavailable")?;
         if st.tip_digest != expected_tip {

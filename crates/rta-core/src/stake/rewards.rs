@@ -85,7 +85,7 @@ impl RewardCursor {
         Ok(())
     }
 }
-impl QtnStakeSheet {
+impl StakeSheet {
     pub(super) fn settle(&mut self, h: &G0Header, w: [u64; 2]) -> Result<(), String> {
         self.validator.settle(&h.validator, w[0])?;
         self.signer.settle(&h.signer, w[1])
@@ -134,7 +134,7 @@ impl G0Header {
     /// A changed position is then paid at its parent weight up to this fence.
     pub(crate) fn finish_block(
         &mut self,
-        chain: &QuantumTrustChain,
+        chain: &Chain,
         accounts: &mut OverlayMap<'_, AccountId, AccountState>,
         dirty: &BTreeSet<AccountId>,
     ) -> Result<(), String> {
@@ -179,7 +179,7 @@ impl G0Header {
         Ok(())
     }
 }
-impl QuantumTrustChain {
+impl Chain {
     pub fn staking_reward_balance(&self, id: &AccountId) -> Result<StakingRewardBalance, String> {
         let old = self
             .staking_rewards

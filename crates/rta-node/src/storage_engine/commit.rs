@@ -1,10 +1,10 @@
 use super::*;
 
-impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, S> {
+impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> {
     /// Phase 1 of the speculative consensus pipeline (`RFC-002 §4.1`):
-    /// builds a speculative `MerkleizedBatch` on top of either the committed `QtnStateDb` head or
+    /// builds a speculative `MerkleizedBatch` on top of either the committed `StateDb` head or
     /// an uncommitted `parent_simplex_digest` fork batch, returning `(prep_token, ExternalBlockCommitments)`
-    /// containing the exact `QtnStateDb::root()`, `BlockMmb::root()`, and `CtMmb::root()`.
+    /// containing the exact `StateDb::root()`, `BlockMmb::root()`, and `CtMmb::root()`.
     pub async fn prepare_speculative_block(
         &mut self,
         parent_simplex_digest: [u8; 32],
@@ -100,7 +100,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             .with_metadata(Some(wal_meta_bytes))
             .merkleize(self.try_db_ref()?)
             .await
-            .map_err(|e| format!("speculative QtnStateDb merkleize failed: {e}"))?;
+            .map_err(|e| format!("speculative StateDb merkleize failed: {e}"))?;
         let state_root_arr: [u8; 32] = qmdb_batch.root().into();
 
         let token = self.next_prep_token;
@@ -169,7 +169,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         Ok(())
     }
 
-    /// Executes the 5-step atomic commit across `BlockMmb`, `CtMmb`, `BlockArchive`, `QtnStateDb`
+    /// Executes the 5-step atomic commit across `BlockMmb`, `CtMmb`, `BlockArchive`, `StateDb`
     /// (the authoritative WAL Commit Point), and `HeadMeta`, plus periodic `sync_boundary` pruning
     /// and recovery-watermark `sync()` (`RFC-002 §5.2`).
     ///
@@ -182,13 +182,13 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         // Split transient `(MlDsa65Certificate, DetachedWitnessBundle)` into `PrunableAuthArchive`
         // while keeping `BlockArchive` witness-free and cert-free (`RFC-004` §4.3).
         let (cold_block_bytes, hot_auth_rec) = match cbor2::from_slice::<
-            crate::consensus_node::QtnSimplexBlock,
+            crate::consensus_node::SimplexBlock,
         >(finalized.simplex_block)
         {
             Ok(mut parsed_blk) => {
                 let detached_witnesses = parsed_blk.detached_witnesses.take();
                 let cold_bytes = cbor2::to_canonical_vec(&parsed_blk)
-                    .map_err(|e| format!("encode witness-stripped QtnSimplexBlock: {e}"))?;
+                    .map_err(|e| format!("encode witness-stripped SimplexBlock: {e}"))?;
                 (
                     cold_bytes,
                     StoredHotAuthRecord {
@@ -487,7 +487,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         self.poisoned = false;
 
         // =====================================================================
-        // Step 4 (Authoritative WAL Commit Point): Apply `QtnStateDb` batch + `commit().await`.
+        // Step 4 (Authoritative WAL Commit Point): Apply `StateDb` batch + `commit().await`.
         // =====================================================================
         let qmdb_batch = match cached {
             Some(c) => c.qmdb_batch,
@@ -509,7 +509,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                     .with_metadata(Some(wal_meta_bytes))
                     .merkleize(self.try_db_ref()?)
                     .await
-                    .map_err(|e| format!("QtnStateDb merkleize failed: {e}"))?
+                    .map_err(|e| format!("StateDb merkleize failed: {e}"))?
             }
         };
 
@@ -518,14 +518,14 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             Ok(d) => d,
             Err(e) => {
                 self.poisoned = true;
-                return Err(format!("QtnStateDb apply_batch #{height} failed: {e}"));
+                return Err(format!("StateDb apply_batch #{height} failed: {e}"));
             }
         };
         let mut db = match db.commit().await {
             Ok(d) => d,
             Err(e) => {
                 self.poisoned = true;
-                return Err(format!("QtnStateDb commit #{height} failed: {e}"));
+                return Err(format!("StateDb commit #{height} failed: {e}"));
             }
         };
         let state_root = db.root();
@@ -544,7 +544,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                     Ok(d) => d,
                     Err(e) => {
                         self.poisoned = true;
-                        return Err(format!("QtnStateDb prune({boundary:?}) failed: {e}"));
+                        return Err(format!("StateDb prune({boundary:?}) failed: {e}"));
                     }
                 };
             }
@@ -554,7 +554,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 Ok(d) => d,
                 Err(e) => {
                     self.poisoned = true;
-                    return Err(format!("QtnStateDb periodic sync #{height} failed: {e}"));
+                    return Err(format!("StateDb periodic sync #{height} failed: {e}"));
                 }
             };
         }
@@ -626,6 +626,6 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
     }
 
     // =========================================================================
-    // Single-Hop BlockArchive & Direct Typed QtnStateDb Queries + Proofs
+    // Single-Hop BlockArchive & Direct Typed StateDb Queries + Proofs
     // =========================================================================
 }

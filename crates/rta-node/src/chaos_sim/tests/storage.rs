@@ -53,7 +53,7 @@ fn four_pillar_storage_survives_faulty_torn_writes_across_window_a_b_c_and_pruni
         0,
     );
 
-    let mut template = QtnGenesisTemplate::deterministic(
+    let mut template = GenesisTemplate::deterministic(
         rta_core::chain_kernel::DEFAULT_CHAIN_ID,
         0x7700,
         1_750_000_000_000,
@@ -126,7 +126,7 @@ fn four_pillar_storage_survives_faulty_torn_writes_across_window_a_b_c_and_pruni
 
     // =========================================================================
     // Crash 1 (Window A): Commit Block #1 cleanly, then write Block #2 into
-    // BlockMmb + CtMmb + BlockArchive and cut power BEFORE QtnStateDb::commit!
+    // BlockMmb + CtMmb + BlockArchive and cut power BEFORE StateDb::commit!
     // Also run L2 SignerVault alongside with an unsynced tail frame on crash.
     // =========================================================================
     let ((b1_hdr, b1_state_root), ckpt1) =
@@ -139,7 +139,7 @@ fn four_pillar_storage_survives_faulty_torn_writes_across_window_a_b_c_and_pruni
                 let seeded_genesis_chain = template
                     .instantiate_chain(&template.genesis_snapshot)
                     .unwrap();
-                let mut store = QtnStorageEngine::open(
+                let mut store = StorageEngine::open(
                     context.child("store_r1"),
                     "faulty-val",
                     commonware_parallel::Sequential,
@@ -223,7 +223,7 @@ fn four_pillar_storage_survives_faulty_torn_writes_across_window_a_b_c_and_pruni
                     .unwrap();
 
                 // Now build the real finalized Block #2 (with a CT cert record) and crash in
-                // Window A (after BlockMmb + CtMmb + BlockArchive synced, BEFORE QtnStateDb::commit)!
+                // Window A (after BlockMmb + CtMmb + BlockArchive synced, BEFORE StateDb::commit)!
                 let ct_rec = CtCertRecord {
                     serial_bytes: cert_serial.clone().into(),
                     subject_dn: "CN=window-b.qtn.network".into(),
@@ -303,9 +303,9 @@ fn four_pillar_storage_survives_faulty_torn_writes_across_window_a_b_c_and_pruni
 
     // =========================================================================
     // Crash 2 (Window B + Window C Pruning): Reopen after Window A crash!
-    // `QtnStorageEngine::open` must truncate `BlockMmb` (2 -> 1) and `CtMmb` (1 -> 0)
+    // `StorageEngine::open` must truncate `BlockMmb` (2 -> 1) and `CtMmb` (1 -> 0)
     // back to Block #1, then cleanly commit real Blocks #2, #3 (triggers pruning!),
-    // and execute Block #4 into Window B (`QtnStateDb::commit` durable, `HeadMeta` unsynced).
+    // and execute Block #4 into Window B (`StateDb::commit` durable, `HeadMeta` unsynced).
     // =========================================================================
     let (b4_expected_root, ckpt2) =
         deterministic::Runner::from(ckpt1).start_and_recover(|context| {
@@ -318,7 +318,7 @@ fn four_pillar_storage_survives_faulty_torn_writes_across_window_a_b_c_and_pruni
             let cert_serial = cert_serial.clone();
             let mtc_entry_tls = mtc_entry_tls.clone();
             async move {
-                let mut store = QtnStorageEngine::open(
+                let mut store = StorageEngine::open(
                     context.child("store_r2"),
                     "faulty-val",
                     commonware_parallel::Sequential,
@@ -484,7 +484,7 @@ fn four_pillar_storage_survives_faulty_torn_writes_across_window_a_b_c_and_pruni
                     .await
                     .unwrap();
 
-                // Commit Block #4 into Window B (`QtnStateDb::commit` durable, `HeadMeta` still at #3)!
+                // Commit Block #4 into Window B (`StateDb::commit` durable, `HeadMeta` still at #3)!
                 let prep4 = chain
                     .prepare_simplex_block(
                         proposer,
@@ -527,7 +527,7 @@ fn four_pillar_storage_survives_faulty_torn_writes_across_window_a_b_c_and_pruni
         *context.storage_fault_config().write() = FaultConfig::default();
         let template = template.clone();
         async move {
-            let store = QtnStorageEngine::open(
+            let store = StorageEngine::open(
                 context.child("store_r3"),
                 "faulty-val",
                 commonware_parallel::Sequential,
@@ -547,7 +547,7 @@ fn four_pillar_storage_survives_faulty_torn_writes_across_window_a_b_c_and_pruni
             assert_eq!(*anchor.simplex_digest, [0xD4; 32]);
             assert_eq!(store.state_root(), b4_expected_root);
             assert_eq!(store.block_mmb_leaves(), 4);
-            assert_eq!(store.ct_mmb_leaves(), 1); // 1 MTC issuance log entry; revocation lives in QtnStateDb CERT!
+            assert_eq!(store.ct_mmb_leaves(), 1); // 1 MTC issuance log entry; revocation lives in StateDb CERT!
             assert_eq!(
                 chain.cert_registry.root(),
                 <[u8; 32]>::from(store.ct_mmb_root().unwrap())
@@ -585,7 +585,7 @@ fn four_pillar_storage_survives_faulty_torn_writes_across_window_a_b_c_and_pruni
             let b4_mmb_proof = store.prove_block_inclusion(3).await.unwrap();
             let b4_mmb_root = store.block_mmb_root().unwrap();
             assert!(
-                QtnStorageEngine::<deterministic::Context>::verify_mmb_inclusion(
+                StorageEngine::<deterministic::Context>::verify_mmb_inclusion(
                     &b4_mmb_proof,
                     3,
                     &*b4_rec.simplex_digest,
@@ -613,13 +613,13 @@ fn four_pillar_storage_survives_faulty_torn_writes_across_window_a_b_c_and_pruni
 #[test]
 fn four_pillar_storage_survives_nonzero_write_failure_rate_without_panicking() {
     use crate::storage_engine::{
-        ArchiveMode, FinalizedBlockArchive, QtnStorageEngine, StorageProfile,
+        ArchiveMode, FinalizedBlockArchive, StorageEngine, StorageProfile,
     };
     use commonware_runtime::deterministic::{FaultConfig, PartialWriteMode, WriteConfig};
 
     let val_pk = MlDsa65PrivateKey::from_seed_bytes([0x61; 32]).public_key();
     let proposer = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, val_pk.as_array(), 0);
-    let template = QtnGenesisTemplate::deterministic(
+    let template = GenesisTemplate::deterministic(
         "qtn-io-fault-sim",
         0xF00D_7777,
         1_750_000_000_000,
@@ -639,7 +639,7 @@ fn four_pillar_storage_survives_nonzero_write_failure_rate_without_panicking() {
     let (b1_root, ckpt) = deterministic::Runner::new(cfg).start_and_recover(|context| {
         let template = template.clone();
         async move {
-            let mut store = QtnStorageEngine::open(
+            let mut store = StorageEngine::open(
                 context.child("io_run1"),
                 "io-fault-val",
                 commonware_parallel::Sequential,
@@ -744,7 +744,7 @@ fn four_pillar_storage_survives_nonzero_write_failure_rate_without_panicking() {
         *context.storage_fault_config().write() = FaultConfig::default();
         let template = template.clone();
         async move {
-            let reopened = QtnStorageEngine::open(
+            let reopened = StorageEngine::open(
                 context.child("io_run2"),
                 "io-fault-val",
                 commonware_parallel::Sequential,

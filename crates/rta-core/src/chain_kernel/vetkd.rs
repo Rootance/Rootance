@@ -69,7 +69,7 @@ impl HandoverChecks {
         if self.threshold < 2 || !tests.keys().eq(self.masters.keys()) {
             return Err("INCOMPLETE_VETKD_HANDOVER_SELF_TEST".into());
         }
-        QuantumTrustChain::verify_committee_quorum_sigs_with(
+        Chain::verify_committee_quorum_sigs_with(
             self.threshold,
             &self.outgoing,
             digest,
@@ -278,8 +278,8 @@ impl BeaconOpPreflight {
                 if readiness_signatures.len() < *threshold {
                     return Err("VETKD_COMMITTEE_QUORUM_INSUFFICIENT".into());
                 }
-                let digest = QuantumTrustChain::vetkd_master_readiness_digest(&self.chain_id, rec)?;
-                QuantumTrustChain::verify_committee_quorum_sigs_with(
+                let digest = Chain::vetkd_master_readiness_digest(&self.chain_id, rec)?;
+                Chain::verify_committee_quorum_sigs_with(
                     *threshold,
                     auth_pks,
                     &digest,
@@ -393,13 +393,13 @@ impl BeaconOpPreflight {
                     }
                     _ => return Err("INVALID_VETKD_STATUS_TRANSITION".into()),
                 }
-                let digest = QuantumTrustChain::vetkd_master_status_transition_digest(
+                let digest = Chain::vetkd_master_status_transition_digest(
                     &self.chain_id,
                     target_master_key_id.as_ref(),
                     *new_status,
                     *height,
                 )?;
-                QuantumTrustChain::verify_committee_quorum_sigs_with(
+                Chain::verify_committee_quorum_sigs_with(
                     *threshold,
                     auth_pks,
                     &digest,
@@ -461,7 +461,7 @@ impl BeaconOpPreflight {
                         return Err("INVALID_HANDOVER_ANCHORS".into());
                     }
                 }
-                let digest = QuantumTrustChain::vetkd_batch_handover_digest(
+                let digest = Chain::vetkd_batch_handover_digest(
                     &self.chain_id,
                     *target_epoch,
                     master_anchors,
@@ -469,10 +469,10 @@ impl BeaconOpPreflight {
                     master_capacities,
                     roster_root,
                 )?;
-                QuantumTrustChain::verify_committee_quorum_sigs_with(
+                Chain::verify_committee_quorum_sigs_with(
                     *threshold,
                     auth_pks,
-                    &QuantumTrustChain::vetkd_handover_readiness_digest(&digest, test_keys)?,
+                    &Chain::vetkd_handover_readiness_digest(&digest, test_keys)?,
                     b"QTN-VETKD-BATCH-HANDOVER-SIG-V2",
                     readiness_signatures,
                 )?;
@@ -520,14 +520,14 @@ impl BeaconOpPreflight {
                     anchor_commitments,
                     roster_ids.iter().copied(),
                 )?;
-                let digest = QuantumTrustChain::vetkd_master_pool_replenish_digest(
+                let digest = Chain::vetkd_master_pool_replenish_digest(
                     &self.chain_id,
                     target_master_key_id.as_ref(),
                     *target_epoch,
                     *new_pool_slots,
                     anchor_commitments,
                 )?;
-                QuantumTrustChain::verify_committee_quorum_sigs_with(
+                Chain::verify_committee_quorum_sigs_with(
                     *threshold,
                     auth_pks,
                     &digest,
@@ -540,7 +540,7 @@ impl BeaconOpPreflight {
     }
 }
 
-impl QuantumTrustChain {
+impl Chain {
     fn current_master_authority(
         &self,
     ) -> Result<crate::state_delta::VetKdHandoverAuthority, String> {

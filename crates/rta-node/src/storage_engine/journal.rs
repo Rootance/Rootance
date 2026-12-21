@@ -1,6 +1,6 @@
 use super::*;
 
-impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, S> {
+impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> {
     pub(super) fn take_header_journal(&mut self) -> Result<FixedJournal<E, FixedBytes<32>>, String> {
         self.check_not_poisoned()?;
         self.header_journal

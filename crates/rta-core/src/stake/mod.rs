@@ -3,7 +3,7 @@
 use crate::{
     account_id::AccountId,
     chain_kernel::{
-        AccountState, ChainLedgerSnapshot, QuantumTrustChain, SystemPrimitivePayload,
+        AccountState, ChainLedgerSnapshot, Chain, SystemPrimitivePayload,
         L2_SIGNER_UNBOND_COOLDOWN_BLOCKS, L2_SIGNER_UNBOND_COOLDOWN_MS, UNBOND_COOLDOWN_BLOCKS,
         UNBOND_COOLDOWN_MS,
     },
@@ -202,7 +202,7 @@ pub struct UnbondTranche {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Cbor)]
-pub struct QtnStakeSheet {
+pub struct StakeSheet {
     #[cbor(key = 1)]
     #[serde(default, skip_serializing_if = "crate::qvsp::zero")]
     pub l1_self_bond_uqtn: u64,
@@ -244,7 +244,7 @@ pub struct PendingSystemStake {
     #[cbor(key = 2)]
     pub new_bond: u64,
 }
-impl QtnStakeSheet {
+impl StakeSheet {
     fn weights(&self, signer: bool) -> Result<[u64; 2], String> {
         Ok([
             add(self.l1_self_bond_uqtn, self.outbound_delegated_uqtn)?,

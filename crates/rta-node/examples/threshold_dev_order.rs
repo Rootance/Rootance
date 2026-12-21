@@ -13,7 +13,7 @@ use rta_core::{
     ring::os_seeded_rng,
     threshold::GatewayOrder,
 };
-use rta_node::consensus_node::QtnGenesisTemplate;
+use rta_node::consensus_node::GenesisTemplate;
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
@@ -39,7 +39,7 @@ fn main() {
     assert!(index < 4);
     let id = "qtn-e2e-21";
     let genesis =
-        QtnGenesisTemplate::deterministic(id, 0x51AB_0050, 1_750_000_000_000, BTreeMap::new());
+        GenesisTemplate::deterministic(id, 0x51AB_0050, 1_750_000_000_000, BTreeMap::new());
     let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&raw);
     let account = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk.into_bytes(), 0);
     let sign = |nonce, payload| {
@@ -101,10 +101,10 @@ fn verify_proof() {
         },
     };
     use rta_node::{
-        consensus_node::QtnSimplexBlock,
+        consensus_node::SimplexBlock,
         finality_wire::FinalityPacket,
         mldsa_scheme::{default_simplex_namespace, MlDsa65PublicKey, MlDsa65SimplexScheme},
-        storage_engine::QtnVerifiableStateProof,
+        storage_engine::VerifiableStateProof,
     };
     let j: serde_json::Value = serde_json::from_reader(std::io::stdin().lock()).unwrap();
     let raw = |v: &serde_json::Value| hex::decode(v.as_str().unwrap()).unwrap();
@@ -117,7 +117,7 @@ fn verify_proof() {
         .unwrap();
     assert_eq!(keys.len(), 4);
     let scheme = MlDsa65SimplexScheme::verifier(default_simplex_namespace(), keys);
-    let suffix: Vec<QtnSimplexBlock> = j["suffix"]
+    let suffix: Vec<SimplexBlock> = j["suffix"]
         .as_array()
         .unwrap()
         .iter()
@@ -131,7 +131,7 @@ fn verify_proof() {
         &suffix,
     )
     .unwrap();
-    let proof: QtnVerifiableStateProof =
+    let proof: VerifiableStateProof =
         rta_zk::threshold::decode(&raw(&j["proof"]), 2 * 1024 * 1024).unwrap();
     let pending = j["kind"] == "pending";
     let key = if pending {
@@ -168,7 +168,7 @@ fn verify_proof() {
 /// 2. Worker `#1` process restart + `128 B` WAL single-use session replay rejection (`consumed == 1`);
 /// 3. Worker `#9` process exit + dynamic reselection to `{1..=8, 10}` for live user `CallAppVaultDerive`
 ///    order (`call_id == 2`), serialized 1 STARK prover at a time (`< 250 MB` RAM on 16 GB hosts);
-/// 4. Streamed `V12` witness verification (`<= 384 KiB` frames), `FinalityPacket` + `QtnVerifiableStateProof`
+/// 4. Streamed `V12` witness verification (`<= 384 KiB` frames), `FinalityPacket` + `VerifiableStateProof`
 ///    receipt verification through `rta-gateway`, and Module-MP12 plaintext decryption.
 fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     use commonware_cryptography::{sha256::Digest, Signer as _};
@@ -177,7 +177,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     use rta_core::{
         account_id::AccountId,
         chain_kernel::{
-            PasskeyCredential, QuantumTrustChain, ThresholdSyscallReceipt as Receipt,
+            PasskeyCredential, Chain, ThresholdSyscallReceipt as Receipt,
             MIN_L2_SIGNER_BOND_UQTN,
         },
         committee::{
@@ -203,7 +203,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         },
     };
     use rta_node::{
-        consensus_node::QtnSimplexBlock,
+        consensus_node::SimplexBlock,
         finality_wire::FinalityPacket,
         genesis::PublicGenesis,
         mldsa_scheme::{
@@ -211,7 +211,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
             MlDsa65SimplexScheme,
         },
         signer_vault::{IsolatedSignerVault, SignerVaultData, SIGNER_PARTITION_PREFIX},
-        storage_engine::QtnVerifiableStateProof,
+        storage_engine::VerifiableStateProof,
         worker_rpc::{read_frame, stream_witness_to_worker, write_frame, Job, Reply, MAX_JOB},
     };
     use rta_zk::threshold::{decode, hash};
@@ -247,7 +247,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
 
     let mut rng = os_seeded_rng();
     let mk_key = |r: &mut rand_chacha::ChaCha20Rng| Key::from_seed_bytes(r.random());
-    let reg_acct = |chain: &mut QuantumTrustChain, key: &Key| -> AccountId {
+    let reg_acct = |chain: &mut Chain, key: &Key| -> AccountId {
         let alg = CosePasskeyAlg::MlDsa65PostQuantum;
         let acct = derive_account_id(alg, key.raw_pk_bytes(), 0);
         chain
@@ -274,7 +274,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
             .map(|_| hex::encode(rng.random::<[u8; 32]>()))
             .collect::<Vec<_>>(),
     );
-    let template = QtnGenesisTemplate::deterministic(
+    let template = GenesisTemplate::deterministic(
         LIVE_CHAIN,
         37,
         rta_core::clock::unix_now_ms(),
@@ -1217,7 +1217,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     assert_eq!(status_json["type"], "receipt");
     let anchor_h = status_json["anchor_height"].as_u64().unwrap();
     let packet_raw = fetch_edge_finalized(&format!("/chain/threshold/finality/{anchor_h}"));
-    let mut suffix_blocks: Vec<QtnSimplexBlock> = Vec::new();
+    let mut suffix_blocks: Vec<SimplexBlock> = Vec::new();
     let mut cur_dig = status_json["simplex_digest_hex"].as_str().unwrap().to_string();
     let cert_dig = status_json["certified_digest_hex"].as_str().unwrap();
     while cur_dig != cert_dig {
@@ -1239,7 +1239,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     let fin_entry =
         FinalityPacket::verify(&packet_raw, &scheme, LIVE_CHAIN, anchor_h, &suffix_blocks)
             .unwrap();
-    let qmdb_proof: QtnVerifiableStateProof = decode(
+    let qmdb_proof: VerifiableStateProof = decode(
         &hex::decode(status_json["verifiable_proof_cbor_hex"].as_str().unwrap()).unwrap(),
         2 * 1024 * 1024,
     )
@@ -1370,7 +1370,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     // Independently verify the QMDB Current inclusion proof for `beacon_round_state_key(1)`!
     let sb_anchor_h = round1_json["anchor_height"].as_u64().unwrap();
     let sb_pkt_raw = fetch_edge_finalized(&format!("/chain/threshold/finality/{sb_anchor_h}"));
-    let mut sb_suffix: Vec<QtnSimplexBlock> = Vec::new();
+    let mut sb_suffix: Vec<SimplexBlock> = Vec::new();
     let mut sb_cur_dig = round1_json["simplex_digest_hex"].as_str().unwrap().to_string();
     let sb_cert_dig = round1_json["certified_digest_hex"].as_str().unwrap();
     while sb_cur_dig != sb_cert_dig {
@@ -1385,7 +1385,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     }
     let sb_fin_entry =
         FinalityPacket::verify(&sb_pkt_raw, &scheme, LIVE_CHAIN, sb_anchor_h, &sb_suffix).unwrap();
-    let sb_qmdb_proof: QtnVerifiableStateProof = decode(
+    let sb_qmdb_proof: VerifiableStateProof = decode(
         &hex::decode(round1_json["verifiable_proof_cbor_hex"].as_str().unwrap()).unwrap(),
         2 * 1024 * 1024,
     )
@@ -1421,7 +1421,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
                 .unwrap()
                 .try_into()
                 .unwrap();
-            let excl_proof: QtnVerifiableStateProof = decode(
+            let excl_proof: VerifiableStateProof = decode(
                 &hex::decode(pj["verifiable_proof_cbor_hex"].as_str().unwrap()).unwrap(),
                 2 * 1024 * 1024,
             )

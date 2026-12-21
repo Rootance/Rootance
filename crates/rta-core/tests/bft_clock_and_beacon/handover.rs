@@ -144,8 +144,8 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         "INVALID_INITIAL_VETKD_EPOCH_SLOTS"
     );
 
-    let d1 = QuantumTrustChain::vetkd_master_readiness_digest(&chain.chain_id, &k1_rec).unwrap();
-    let d2 = QuantumTrustChain::vetkd_master_readiness_digest(&chain.chain_id, &k2_rec).unwrap();
+    let d1 = Chain::vetkd_master_readiness_digest(&chain.chain_id, &k1_rec).unwrap();
+    let d2 = Chain::vetkd_master_readiness_digest(&chain.chain_id, &k2_rec).unwrap();
     chain
         .apply_system_op(SystemOp::RegisterVetKdMaster {
             master_record: k1_rec,
@@ -178,7 +178,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         &mut rng,
     );
     let do_ov =
-        QuantumTrustChain::vetkd_master_readiness_digest(&chain.chain_id, &overlap_rec).unwrap();
+        Chain::vetkd_master_readiness_digest(&chain.chain_id, &overlap_rec).unwrap();
     assert_eq!(
         chain
             .apply_system_op(SystemOp::RegisterVetKdMaster {
@@ -191,7 +191,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
 
     let (_, mut stale, _) =
         make_master(1, Purpose::Utc { first_year: 2058 }, next_h2, rho, &mut rng);
-    let valid = QuantumTrustChain::vetkd_master_readiness_digest(&chain.chain_id, &stale).unwrap();
+    let valid = Chain::vetkd_master_readiness_digest(&chain.chain_id, &stale).unwrap();
     assert_eq!(
         chain
             .apply_system_op(SystemOp::RegisterVetKdMaster {
@@ -204,7 +204,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     stale.generation = 7;
     stale.purpose = Purpose::Utc { first_year: 2023 };
     stale.budget = MasterBudget::prepare(stale.master_key_id, stale.purpose).unwrap();
-    let valid = QuantumTrustChain::vetkd_master_readiness_digest(&chain.chain_id, &stale).unwrap();
+    let valid = Chain::vetkd_master_readiness_digest(&chain.chain_id, &stale).unwrap();
     assert_eq!(
         chain
             .apply_system_op(SystemOp::RegisterVetKdMaster {
@@ -216,7 +216,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     );
 
     let (k3_id, k3_rec, k3_shares) = make_master(3, Purpose::Identity, next_h2, rho, &mut rng);
-    let d3 = QuantumTrustChain::vetkd_master_readiness_digest(&chain.chain_id, &k3_rec).unwrap();
+    let d3 = Chain::vetkd_master_readiness_digest(&chain.chain_id, &k3_rec).unwrap();
     assert_eq!(
         chain
             .apply_system_op(SystemOp::RegisterVetKdMaster {
@@ -240,7 +240,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         &mut rng,
     );
     let d_bad =
-        QuantumTrustChain::vetkd_master_readiness_digest(&chain.chain_id, &bad_rho_rec).unwrap();
+        Chain::vetkd_master_readiness_digest(&chain.chain_id, &bad_rho_rec).unwrap();
     assert_eq!(
         chain
             .apply_system_op(SystemOp::RegisterVetKdMaster {
@@ -267,7 +267,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         .unwrap_err()
         .contains("VETKD_COMMITTEE_QUORUM_INSUFFICIENT"));
 
-    let t_digest = QuantumTrustChain::vetkd_master_status_transition_digest(
+    let t_digest = Chain::vetkd_master_status_transition_digest(
         &chain.chain_id,
         &k2_id,
         extract_only,
@@ -372,7 +372,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         .keys()
         .map(|&k| (k, if *k == k1_id { 3 } else { 64 }))
         .collect();
-    let dh = QuantumTrustChain::vetkd_batch_handover_digest(
+    let dh = Chain::vetkd_batch_handover_digest(
         &chain.chain_id,
         2,
         &full_anchors,
@@ -398,7 +398,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     let premature_retirement = MasterLifecycleStatus::Retired {
         retired_height: sunset_h,
     };
-    let digest = QuantumTrustChain::vetkd_master_status_transition_digest(
+    let digest = Chain::vetkd_master_status_transition_digest(
         &chain.chain_id,
         &k2_id,
         premature_retirement,
@@ -464,7 +464,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     // Incomplete handover (missing K3) MUST fail!
     let mut partial_anchors = full_anchors.clone();
     partial_anchors.remove(&ByteArray::new(k3_id));
-    let dp = QuantumTrustChain::vetkd_batch_handover_digest(
+    let dp = Chain::vetkd_batch_handover_digest(
         &chain.chain_id,
         2,
         &partial_anchors,
@@ -488,7 +488,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         "INCOMPLETE_VETKD_BATCH_HANDOVER"
     );
 
-    let dh = QuantumTrustChain::vetkd_batch_handover_digest(
+    let dh = Chain::vetkd_batch_handover_digest(
         &chain.chain_id,
         2,
         &full_anchors,
@@ -512,7 +512,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         ),
     ]
     .into();
-    let ready = QuantumTrustChain::vetkd_handover_readiness_digest(&dh, &test_keys).unwrap();
+    let ready = Chain::vetkd_handover_readiness_digest(&dh, &test_keys).unwrap();
     let handover = SystemOp::CompleteVetKdBatchHandover {
         target_epoch: 2,
         master_anchors: full_anchors.clone(),
@@ -739,7 +739,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     let retired_stale = MasterLifecycleStatus::Retired {
         retired_height: stale_h,
     };
-    let stale_digest = QuantumTrustChain::vetkd_master_status_transition_digest(
+    let stale_digest = Chain::vetkd_master_status_transition_digest(
         &chain.chain_id,
         &k2_id,
         retired_stale,
@@ -770,7 +770,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     let backdated_retired = MasterLifecycleStatus::Retired {
         retired_height: retire_h,
     };
-    let backdated_d = QuantumTrustChain::vetkd_master_status_transition_digest(
+    let backdated_d = Chain::vetkd_master_status_transition_digest(
         &chain.chain_id,
         &k2_id,
         backdated_retired,
@@ -792,7 +792,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     let retired_status = MasterLifecycleStatus::Retired {
         retired_height: signed_retire_h,
     };
-    let r_digest = QuantumTrustChain::vetkd_master_status_transition_digest(
+    let r_digest = Chain::vetkd_master_status_transition_digest(
         &chain.chain_id,
         &k2_id,
         retired_status,
@@ -822,7 +822,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         .into_iter()
         .map(|nid| (nid, ByteArray::new([0xFF; 32])))
         .collect();
-    let bad_repl_d = QuantumTrustChain::vetkd_master_pool_replenish_digest(
+    let bad_repl_d = Chain::vetkd_master_pool_replenish_digest(
         &chain.chain_id,
         &k3_id,
         2,
@@ -849,7 +849,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     // `[P1-6]`: Online intra-epoch perturbation pool replenishment for K3 (`32 -> 160` slots)
     // with canonical Poseidon2 anchor commitments!
     let repl_anchors = make_epoch2_anchors(0xD8);
-    let repl_digest = QuantumTrustChain::vetkd_master_pool_replenish_digest(
+    let repl_digest = Chain::vetkd_master_pool_replenish_digest(
         &chain.chain_id,
         &k3_id,
         2,
@@ -887,7 +887,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     bad_pair_rec.epoch_pool_capacity = [(2, 64)].into();
     bad_pair_rec.pair_commitments.clear();
     let bad_pair_d =
-        QuantumTrustChain::vetkd_master_readiness_digest(&chain.chain_id, &bad_pair_rec).unwrap();
+        Chain::vetkd_master_readiness_digest(&chain.chain_id, &bad_pair_rec).unwrap();
     assert_eq!(
         chain
             .apply_system_op(SystemOp::RegisterVetKdMaster {
@@ -1011,7 +1011,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     );
     k4_rec.activated_epoch = chain.committee_epochs[&ThresholdKeySlot::VetKd].epoch;
     k4_rec.epoch_pool_capacity = [(k4_rec.activated_epoch, 64)].into();
-    let d4 = QuantumTrustChain::vetkd_master_readiness_digest(&chain.chain_id, &k4_rec).unwrap();
+    let d4 = Chain::vetkd_master_readiness_digest(&chain.chain_id, &k4_rec).unwrap();
     let reg_k4_op = SystemOp::RegisterVetKdMaster {
         master_record: k4_rec,
         readiness_signatures: sign_quorum(&d4, b"QTN-VETKD-MASTER-READY-SIG-V1"),

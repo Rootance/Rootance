@@ -1,6 +1,6 @@
 //! Public-only validator genesis. The pinned validator identities come from
 //! operator configuration. No threshold private key or ceremony RNG is loaded.
-use crate::{consensus_node::QtnGenesisTemplate, mldsa_scheme::MlDsa65PublicKey};
+use crate::{consensus_node::GenesisTemplate, mldsa_scheme::MlDsa65PublicKey};
 use cbor2::Cbor;
 use rta_core::{
     account_id::AccountId,
@@ -61,7 +61,7 @@ pub(crate) struct Trust {
     pub landmark_wots: Option<(u64, Vec<Id>)>,
 }
 
-impl QtnGenesisTemplate {
+impl GenesisTemplate {
     pub fn landmark_wots(&self) -> Option<&(u64, Vec<Id>)> {
         self.trust.as_ref()?.landmark_wots.as_ref()
     }
@@ -98,7 +98,7 @@ impl PublicGenesis {
         bytes: &[u8],
         chain_id: &str,
         validators: BTreeMap<MlDsa65PublicKey, AccountId>,
-    ) -> Result<QtnGenesisTemplate, String> {
+    ) -> Result<GenesisTemplate, String> {
         if validators.len() != 64 {
             return Err("public network requires 64 validators".into());
         }
@@ -110,7 +110,7 @@ impl PublicGenesis {
         bytes: &[u8],
         chain_id: &str,
         validators: BTreeMap<MlDsa65PublicKey, AccountId>,
-    ) -> Result<QtnGenesisTemplate, String> {
+    ) -> Result<GenesisTemplate, String> {
         if !(4..64).contains(&validators.len()) {
             return Err("local test network requires 4..63 validators".into());
         }
@@ -121,7 +121,7 @@ impl PublicGenesis {
         bytes: &[u8],
         chain_id: &str,
         validators: BTreeMap<MlDsa65PublicKey, AccountId>,
-    ) -> Result<QtnGenesisTemplate, String> {
+    ) -> Result<GenesisTemplate, String> {
         let g: Self = decode(bytes, 8 * 1024 * 1024)?;
         if g.version != VERSION
             || g.schema != STORAGE_SCHEMA_VERSION
@@ -341,7 +341,7 @@ impl PublicGenesis {
             attestors: g.attestors.into_iter().map(|(i, p)| (i, *p)).collect(),
             digest,
         };
-        let template = QtnGenesisTemplate {
+        let template = GenesisTemplate {
             chain_id: chain_id.into(),
             genesis_unix_ms: snapshot.last_block_timestamp_ms,
             ica_transcript: Arc::new(transcript),
@@ -407,7 +407,7 @@ mod tests {
     use crate::mldsa_scheme::MlDsa65PrivateKey;
     use commonware_cryptography::Signer as _;
     use rta_core::{
-        chain_kernel::{derive_account_id, CosePasskeyAlg, PasskeyCredential, QuantumTrustChain},
+        chain_kernel::{derive_account_id, CosePasskeyAlg, PasskeyCredential, Chain},
         committee::{CommitteeEpochState, L2SignerRegistration},
         p2p_node::sign_threshold_vote,
         pq_vetkd::run_pq_vetkd_dkg_with_ids,
@@ -418,7 +418,7 @@ mod tests {
     use rand::SeedableRng;
     use rand_chacha::ChaCha20Rng;
 
-    fn register(chain: &mut QuantumTrustChain, key: &MlDsa65PrivateKey) -> AccountId {
+    fn register(chain: &mut Chain, key: &MlDsa65PrivateKey) -> AccountId {
         let pk = key.public_key();
         let alg = CosePasskeyAlg::MlDsa65PostQuantum;
         let account = derive_account_id(alg, pk.as_array(), 0);
@@ -461,7 +461,7 @@ mod tests {
         // Test-only ceremony outputs. The validator receives only public data.
         let id = "signed-genesis-test";
         let mut rng = ChaCha20Rng::seed_from_u64(634);
-        let t = QtnGenesisTemplate::deterministic(id, 31, 1_770_000_000_000, BTreeMap::new());
+        let t = GenesisTemplate::deterministic(id, 31, 1_770_000_000_000, BTreeMap::new());
         let mut chain = t.instantiate_chain(&t.genesis_snapshot).unwrap();
         let prf = setup_pairwise_prf_network(13, &mut rng);
         let ids_13: Vec<u32> = (1..=13).collect();
@@ -680,7 +680,7 @@ mod tests {
                 vec![],
             )
             .is_err());
-        let apply = |chain: &mut QuantumTrustChain| {
+        let apply = |chain: &mut Chain| {
             chain
                 .execute_simplex_block_with_randao(
                     first_acct,

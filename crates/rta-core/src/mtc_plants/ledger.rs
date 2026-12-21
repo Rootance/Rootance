@@ -8,7 +8,7 @@
 //!    `ct_mmb_root` (`QTN-MTC-DUAL-TRACK-ROOT-V3|`).
 //! 2. **Zero-Clone Copy-on-Write Block Staging Overlays** ([`OverlayMap`], [`OverlaySet`],
 //!    [`CertRegistryOverlay`], [`RewardLedgerOverlay`]): Eliminates every per-block full-table
-//!    `.clone()` in `QuantumTrustChain::execute_tx_block_stage123`.
+//!    `.clone()` in `Chain::execute_tx_block_stage123`.
 
 use crate::account_id::AccountId;
 use crate::mtc_plants::tiled_log::{MtcDualTrackFrontier, MtcDualTrackTiledStore};
@@ -134,7 +134,7 @@ impl CtCertRecord {
     }
 }
 
-/// Deterministic 32-byte primary key for `QtnStateDb` `CERT` namespace & `CertRegistryLedger`.
+/// Deterministic 32-byte primary key for `StateDb` `CERT` namespace & `CertRegistryLedger`.
 pub fn cert_smt_key(issuer_ski: &[u8; 20], serial_bytes: &[u8]) -> Hash256 {
     let mut h = Sha3_256::new();
     h.update(b"QTN-SMT-KEY-V1|");

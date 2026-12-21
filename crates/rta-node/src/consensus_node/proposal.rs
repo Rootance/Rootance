@@ -1,6 +1,6 @@
 use super::*;
 
-impl QtnConsensusState {
+impl ConsensusState {
     pub(crate) fn prepare_proposal(
         &mut self,
         context: &SimplexContext<Sha256Digest, MlDsa65PublicKey>,
@@ -275,7 +275,7 @@ impl QtnConsensusState {
         context: &SimplexContext<Sha256Digest, MlDsa65PublicKey>,
         pending: PendingProposal,
         external_commitments: Option<ExternalBlockCommitments>,
-    ) -> Option<(Sha256Digest, QtnSimplexBlock, [u8; 32])> {
+    ) -> Option<(Sha256Digest, SimplexBlock, [u8; 32])> {
         let (ledger_block, state_delta) = pending
             .prepared
             .seal_standalone(&self.template.chain_id, external_commitments)
@@ -332,7 +332,7 @@ impl QtnConsensusState {
             settled_strong_beacon: settled_strong_beacon.clone(),
         };
         let _ = pending.accepted_txs;
-        let simplex_block = QtnSimplexBlock {
+        let simplex_block = SimplexBlock {
             epoch: context.round.epoch().get(),
             view: context.round.view().get(),
             parent_view: context.parent.0.get(),
@@ -383,7 +383,7 @@ impl QtnConsensusState {
     pub(super) fn build_proposal(
         &mut self,
         context: &SimplexContext<Sha256Digest, MlDsa65PublicKey>,
-    ) -> Option<(Sha256Digest, QtnSimplexBlock)> {
+    ) -> Option<(Sha256Digest, SimplexBlock)> {
         let pending = self.prepare_proposal(context)?;
         let (digest, block, _) = self.finish_proposal(context, pending, None)?;
         Some((digest, block))
@@ -391,7 +391,7 @@ impl QtnConsensusState {
 
     pub(super) fn prepare_standalone_verification_with_mode(
         &mut self,
-        block: &QtnSimplexBlock,
+        block: &SimplexBlock,
         need_standalone_v8: bool,
         witness_free_replay: bool,
     ) -> Result<Option<PreparedSimplexBlock>, String> {
@@ -472,7 +472,7 @@ impl QtnConsensusState {
 
     pub(super) fn finish_standalone_verification(
         &mut self,
-        block: &QtnSimplexBlock,
+        block: &SimplexBlock,
         prepared: PreparedSimplexBlock,
         external_commitments: Option<ExternalBlockCommitments>,
     ) -> Result<Sha256Digest, String> {
@@ -539,13 +539,13 @@ impl QtnConsensusState {
         Ok(digest)
     }
 
-    pub(super) fn verify_standalone_block(&mut self, block: &QtnSimplexBlock) -> Result<Sha256Digest, String> {
+    pub(super) fn verify_standalone_block(&mut self, block: &SimplexBlock) -> Result<Sha256Digest, String> {
         self.verify_standalone_block_with_mode(block, false)
     }
 
     pub(super) fn verify_standalone_block_with_mode(
         &mut self,
-        block: &QtnSimplexBlock,
+        block: &SimplexBlock,
         witness_free_replay: bool,
     ) -> Result<Sha256Digest, String> {
         let digest = block.digest();

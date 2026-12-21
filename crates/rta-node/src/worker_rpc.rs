@@ -9,7 +9,7 @@ use crate::{
 };
 use crate::{
     authorization::{FreshnessChallenge, HeadReport, VerifiedHead},
-    consensus_node::{digest_bytes, QtnGenesisTemplate, QtnSimplexBlock},
+    consensus_node::{digest_bytes, GenesisTemplate, SimplexBlock},
     finality_wire::FinalityPacket,
     gateway_edge::UpstreamKeepAlivePool,
     genesis::PublicGenesis,
@@ -17,7 +17,7 @@ use crate::{
     signer_beacon::{BeaconReceiptRoots, StagedBeaconAccept},
     signer_vault::{ConsumedNonceFrame, IsolatedSignerVault, NonceTombstoneKind as Kind, SignerVaultData},
     signer_worker::action_digest,
-    storage_engine::QtnVerifiableStateProof,
+    storage_engine::VerifiableStateProof,
 };
 use cbor2::Cbor;
 use commonware_storage::Context;
@@ -71,7 +71,7 @@ pub const MAX_BUNDLE: usize = 16 * 1024 * 1024;
 /// Maximum single worker RPC frame. Stream larger quorums one contribution per frame with
 /// [`Job::WitnessBegin`], [`Job::WitnessPart`] and [`Job::WitnessFinish`].
 pub const MAX_JOB: usize = 18 * 1024 * 1024;
-type Proofs = BTreeMap<Hash, QtnVerifiableStateProof>;
+type Proofs = BTreeMap<Hash, VerifiableStateProof>;
 
 #[derive(Cbor)]
 pub struct ProofBundle {
@@ -80,9 +80,9 @@ pub struct ProofBundle {
     #[cbor(key = 2)]
     pub packet: ByteBuf,
     #[cbor(key = 3)]
-    pub suffix: Vec<QtnSimplexBlock>,
+    pub suffix: Vec<SimplexBlock>,
     #[cbor(key = 4)]
-    pub proofs: BTreeMap<Id, QtnVerifiableStateProof>,
+    pub proofs: BTreeMap<Id, VerifiableStateProof>,
 }
 
 #[derive(Cbor)]
@@ -857,7 +857,7 @@ pub enum Reply {
 pub struct WorkerNetwork {
     http: UpstreamKeepAlivePool,
     reports: std::sync::mpsc::SyncSender<HeadRequest>,
-    genesis: QtnGenesisTemplate,
+    genesis: GenesisTemplate,
     dev_vetkd: Option<StoredKey>,
     scheme: MlDsa65SimplexScheme,
     validators: Vec<(MlDsa65PublicKey, SocketAddr)>,

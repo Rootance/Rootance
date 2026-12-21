@@ -1,7 +1,7 @@
 //! Rootance `v0.5.0` Unified Dual-Plane ACME v2 Gateway, Chain RPC & CBOR Persistence.
 //!
 //! ## Core Unified Devnet Loop Capabilities (`v0.5.0`)
-//! 1. **Single Source of Truth (`pub chain: QuantumTrustChain`)**: ACME issuance, revocation,
+//! 1. **Single Source of Truth (`pub chain: Chain`)**: ACME issuance, revocation,
 //!    `PQ-ICCSA` lifecycle, and `PQ-vetKD` derivations directly settle pure-BME capacity-anchored
 //!    **`Gas`** (minted solely via 100% permanent `QTN` burns) or **Web2 EAB Sponsor on-demand
 //!    `QTN -> Gas` burns** on the live PoS-BFT chain ledger — producing real `43-of-64` PQ-finalized blocks!
@@ -37,7 +37,7 @@ use crate::chain_kernel::{
     acct_state_key, block_base_emission_uqtn, derive_account_id,
     validate_vetkd_identity_suffix, validate_vetkd_request, AccountId,
     ChainLedgerSnapshot, CosePasskeyAlg, FaucetAccountOpening, GatewayFeeReceipt,
-    GatewayOperation, PasskeyCredential, PresigCoordinator, QuantumTrustChain, SignedPasskeyTx,
+    GatewayOperation, PasskeyCredential, PresigCoordinator, Chain, SignedPasskeyTx,
     SystemPrimitivePayload, BURN_RECYCLE_BPS,
     EMISSION_DECAY_STEP_BLOCKS, EPOCH_BLOCKS, GAS_COST_LIGHT_STATE, GAS_COST_MTC_ENTRY,
     GAS_COST_MTC_SHORTLIVED, GAS_COST_PQ_VETKD, GAS_COST_REVOCATION, GAS_COST_THRESHOLD_X509,
@@ -88,7 +88,7 @@ use crate::p2p_node::{
     VETKD_BASE_SESSION_LIMIT,
 };
 use crate::pki_chain::{
-    GenesisCertificates, PkiBlockHeader, QuantumTrustPkiBlockchain, DEFAULT_PUBLIC_ROOT_CRL_URL,
+    GenesisCertificates, PkiBlockHeader, PkiBlockchain, DEFAULT_PUBLIC_ROOT_CRL_URL,
 };
 use crate::pq_vetkd::{
     run_pq_vetkd_dkg_with_ids, PqTransportPublicKey, PqVetKdCiphertext, VetKdIbeMasterPublicKeyV3,
@@ -702,7 +702,7 @@ impl AcmeAccountStatus {
 /// Lightweight RFC 8555 ACME protocol metadata keyed directly by the unified 16-byte `AccountId`.
 ///
 /// Authoritative public key credentials (`credentials`) and the quantum ratchet (`pq_lock`) live
-/// exclusively on-chain in `QuantumTrustChain.accounts[&account_id]` (single source of truth,
+/// exclusively on-chain in `Chain.accounts[&account_id]` (single source of truth,
 /// zero split-brain!). PII (`contacts`) stays off-chain and `deactivated` only halts ACME access
 /// without freezing on-chain `QTN` balances or stake.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -993,7 +993,7 @@ pub(crate) struct GatewayPersistentSnapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) sponsor_accounts: Vec<(String, AccountId)>,
     // Keys 9/10 (gateway-local ICCSA index/owners) retired in schema 7: identities now live in
-    // the on-chain `QuantumTrustChain::identity_registry` (`chain_snapshot`, ledger key 23).
+    // the on-chain `Chain::identity_registry` (`chain_snapshot`, ledger key 23).
     #[cbor(key = 11)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) blocks: Vec<PkiBlockHeader>,
@@ -1183,7 +1183,7 @@ pub struct AcmeGatewayState {
     pub config: GatewayConfig,
     /// **Single source of truth** for the PoS-BFT ledger, accounts, pure-BME `Gas`, SMT-CT tree,
     /// `43-of-64` consensus plane, `13`-node P2P TCP cluster, `PQ-vetKD` MPK, and pre-sig stash!
-    pub chain: QuantumTrustChain,
+    pub chain: Chain,
     /// Lock-free published view of `chain.cert_registry.mtc_logs` so `/mtc/*` tile/checkpoint/consistency
     /// reads from external HTTP Mirror Cosigners never contend or deadlock on the gateway `Mutex` (`M02`, `M03`).
     pub mtc_http_view: Arc<RwLock<MtcDualTrackTiledStore>>,
@@ -1685,15 +1685,15 @@ impl AcmeGatewayState {
         })
     }
 
-    /// Extracts an owned `QuantumTrustChain` (used by local Rust simulation/unit tests).
-    pub fn detach_chain_for_test(&mut self) -> QuantumTrustChain {
+    /// Extracts an owned `Chain` (used by local Rust simulation/unit tests).
+    pub fn detach_chain_for_test(&mut self) -> Chain {
         let cluster = Arc::clone(&self.chain.p2p_cluster);
         let fast = FastConsensusPlane::bootstrap(43, 64, &mut self.rng);
         let smt = std::mem::take(&mut self.chain.cert_registry);
         let bundles = std::mem::take(&mut self.chain.public_bundle_queue);
         let holders = std::mem::take(&mut self.chain.presig_holders);
         let next_bid = self.chain.next_bundle_id;
-        let mut c = QuantumTrustChain::new(
+        let mut c = Chain::new(
             smt,
             fast,
             cluster,
@@ -1773,7 +1773,7 @@ fn format_order_json(base_url: &str, order: &AcmeOrder) -> Value {
     obj
 }
 
-fn format_account_json(base_url: &str, acct: &AcmeAccountMeta, chain: &QuantumTrustChain) -> Value {
+fn format_account_json(base_url: &str, acct: &AcmeAccountMeta, chain: &Chain) -> Value {
     let ledger = chain.accounts.get(&acct.account_id);
     let active_alg = ledger
         .and_then(|a| a.credentials.get(&acct.active_cred_id))
@@ -1839,7 +1839,7 @@ fn finalized_block_proof_header_json(blk: &crate::block::FinalizedPublicBlock) -
 /// JSON account-proof bundle for `GET /chain/account/{id}/proof` (verified by
 /// [`crate::light_client::verify_account_proof_json`]).
 pub(crate) fn account_proof_json(
-    chain: &QuantumTrustChain,
+    chain: &Chain,
     id: &AccountId,
 ) -> Result<Value, (u16, String)> {
     let acct = chain
@@ -1996,7 +1996,7 @@ fn state_proof_json_from_index(
     }))
 }
 
-fn format_chain_account_json(chain: &QuantumTrustChain, acct_id: &AccountId) -> Option<Value> {
+fn format_chain_account_json(chain: &Chain, acct_id: &AccountId) -> Option<Value> {
     let a = chain.accounts.get(acct_id)?;
     let rewards = chain.staking_reward_balance(acct_id).ok()?;
     let creds: Vec<Value> = a

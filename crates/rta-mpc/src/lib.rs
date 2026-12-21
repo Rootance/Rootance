@@ -807,7 +807,7 @@ mod tests {
         use fips204::traits::KeyGen;
         use rta_core::chain_kernel::{
             derive_account_id, sign_account_registration_pop, sign_passkey_tx, AccountId,
-            CosePasskeyAlg, PasskeyCredential, QuantumTrustChain, SystemPrimitivePayload,
+            CosePasskeyAlg, PasskeyCredential, Chain, SystemPrimitivePayload,
             MICRO_QTN,
         };
         use rta_core::committee::{
@@ -840,7 +840,7 @@ mod tests {
             BTreeMap::new(),
             [0u8; ml_dsa_65::SK_LEN],
         ));
-        let mut chain = QuantumTrustChain::new(
+        let mut chain = Chain::new(
             CertRegistryLedger::default(),
             FastConsensusPlane::bootstrap(3, 4, &mut rng),
             dummy_cluster,

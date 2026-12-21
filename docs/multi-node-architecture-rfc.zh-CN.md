@@ -225,7 +225,7 @@ flowchart TB
 
 | Commonware 原语 | 替换单机模拟器中的组件 | 具体集成设计 |
 | :--- | :--- | :--- |
-| **`commonware-consensus::simplex`** | 进程内 [fast_plane.rs](../crates/rta-core/src/fast_plane.rs)（`43-of-64`）与 [chain_kernel.rs](../crates/rta-core/src/chain_kernel.rs) 单机出块循环 | 实现封装 FIPS 204 `ML-DSA-65` 的自定义后量子可归因 **`Scheme`**（支持逐验证者双签罚没）；以 `QuantumTrustChain` 实现 `Automaton`（复用 `replay_block` 确定性核验）；通过 `Marshal` 实现终局区块有序交付与追块同步（2 跳公证、3 跳终局，稳定落入 `2.0 s` 墙钟槽位）。 |
+| **`commonware-consensus::simplex`** | 进程内 [fast_plane.rs](../crates/rta-core/src/fast_plane.rs)（`43-of-64`）与 [chain_kernel.rs](../crates/rta-core/src/chain_kernel.rs) 单机出块循环 | 实现封装 FIPS 204 `ML-DSA-65` 的自定义后量子可归因 **`Scheme`**（支持逐验证者双签罚没）；以 `Chain` 实现 `Automaton`（复用 `replay_block` 确定性核验）；通过 `Marshal` 实现终局区块有序交付与追块同步（2 跳公证、3 跳终局，稳定落入 `2.0 s` 墙钟槽位）。 |
 | **`commonware-p2p`** | [p2p_node.rs](../crates/rta-core/src/p2p_node.rs) 星型本机明文 TCP | 拆分独立多路复用 Channel（`CH_CONSENSUS_*`、`CH_BACKFILL`、`CH_DACME`、`CH_RESHARE`、`CH_SIGNING`、`CH_MPC_OFFLINE`、`CH_VETKD`、`CH_MEMPOOL_BATCH = 9`、`CH_LANDMARK_WOTS = 10`），将主备静默去重微批分发（`primary 50 ms` / `backup 250 ms`）、`CompactProposal` 拼装、地标 WOTS 顺风车 STARK 聚合与离线 MPC 流量同共识投票物理隔离；传输层启用后量子混合加密（`X25519MLKEM768` / `Noise_PQ`），应用层回包强制携带 `COSE_Sign1` 签名。 |
 | **`commonware-storage`（`QMDB` / `MMR`）** | [storage.rs](../crates/rta-core/src/storage.rs) 单文件 `state.cbor` 与内存 128 块窗口 | 使用 **QMDB** 持久化账户、证书归属、身份注册表、委员会 Epoch 与罚没账本；使用 **MMR** 归档完整历史区块体与追加型透明日志，平滑衔接 Track A 向 IETF PLANTS 稠密追加型默克尔树证书演进。 |
 | **`commonware-runtime`** | 本机临时多线程与静态单测 | 生产运行 Tokio，CI 零改代码切换至 Commonware **确定性仿真运行时**，可在单机上确定性模拟 64 个 L1 节点 + 13 个 L2 节点的丢包、分区、时钟偏移、恶意发牌、恶意诬告、补偿篡改与崩溃重启，凭单一 `u64` seed 100% 复现任意故障。 |
@@ -237,7 +237,7 @@ flowchart TB
 将单体 `rta-core` 按信任边界拆分为三个独立二进制进程：
 
 1. **`rta-validator`（L1 共识）**
-   - 运行 Commonware `simplex`（对 `~460 B` `SimplexHeader::simplex_digest()` 投票、`1,024` 笔/块单遍三态 `MapSavepoint` 过滤、`RoundRobin` 下一任 Leader 投票空窗期预构建 `PrebuiltNextProposal`）+ `chain_kernel` + 四支柱 `QtnStorageEngine`；
+   - 运行 Commonware `simplex`（对 `~460 B` `SimplexHeader::simplex_digest()` 投票、`1,024` 笔/块单遍三态 `MapSavepoint` 过滤、`RoundRobin` 下一任 Leader 投票空窗期预构建 `PrebuiltNextProposal`）+ `chain_kernel` + 四支柱 `StorageEngine`；
    - 内存仅保留最近 `512` 个终局块（及有界 `finalized_digests`、`16,384` 笔交易池与 `<= 32 MiB` `VerifiedBatchStore`）；分离见证后的紧凑规范块归档于 `ColdCanonicalArchive`，最近 24 小时热窗口终局证书与见证包存放于 `PrunableAuthArchive`，每 30 槽生成的永久地标锚点 `L1LandmarkRecord`（在 `CH_LANDMARK_WOTS` 后台异步升级为 58-query Proven Johnson-Bound `FinalityAggregateAir` STARK）存放于 `LandmarkAnchorStore`。落后验证者可跨越热证书区间与 `> 24h` 已裁剪冷区间（`BatchFinalityAuth::LandmarkAnchored` + 无见证 `replay_canonical_block`）平滑追块，零死锁；
    - 启用可选的 WOTS 聚合时，每个验证者通过 `QTN_LANDMARK_WOTS_SEED` 读取独立的 32 字节十六进制种子。签署创世文件前，各验证者运行 `rta-validator --print-pubkey --peers <完整名单> --epoch <纪元>`，按 `validator_index` 升序将公开的 `wots_epoch_root_hex` 写入 `PublicGenesis` 的可选 CBOR 键 10，格式为 `[epoch, [root, ...]]`，每个根编码为 32 字节。验证者和委员会的创世投票均覆盖此字段，节点启动时核对本地根。种子仅在本机保存，每个网络和纪元独立使用。未配置根、纪元不匹配或槽位耗尽时，节点保留 ML-DSA 法定人数证书。备用证明者在 5 秒后可接手聚合。
    - 每条轨道通过 `--mtc-trust FILE` 独立固定 CA 证书和镜像机构公钥。未配置该轨道时拒绝发布。WOTS 聚合器按本地地标进度保留最近 512 个已证明编号和最多 32 组提前到达的份额。
@@ -252,7 +252,7 @@ flowchart TB
 
 ### 4.3 链上委员会 Epoch 与自动罚没状态机
 
-`QuantumTrustChain` 为每个受管门限密钥槽位（`Root`、`ICA`、`VetKD`）维护统一 `CommitteeEpochState`，纳入 `aux_root`、`replay_block` 与 `replay_simplex_block` 确定性重放：
+`Chain` 为每个受管门限密钥槽位（`Root`、`ICA`、`VetKD`）维护统一 `CommitteeEpochState`，纳入 `aux_root`、`replay_block` 与 `replay_simplex_block` 确定性重放：
 
 - **状态流转**：
   `Active(e)` → `Dealing(e→e+1, deadline_1)` → *（前 `t` 个合法发牌）* → `ComplaintWindow(deadline_2)` → *（无未决争议）* → `Accumulating(deadline_3)` → *（全部 `n'` 个合法新承诺）* → `SelfTest(deadline_4)` → *（`Root`/`Ica` 通过 `fips204` 验签，`VetKd` 通过 `>= t'` 名新成员 `VetKdSelfTestAttestation` `ML-DSA-65` 共签）* → `Active(e+1)`。

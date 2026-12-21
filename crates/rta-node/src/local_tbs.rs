@@ -17,7 +17,7 @@
 //!    [`rta_core::x509::build_tbs_certificate_der`] and rejects any mismatch if a gateway supplied
 //!    conflicting TBS bytes.
 
-use crate::consensus_node::{verify_finalized_ancestry, FinalizedSimplexEntry, QtnSimplexBlock};
+use crate::consensus_node::{verify_finalized_ancestry, FinalizedSimplexEntry, SimplexBlock};
 use crate::mldsa_scheme::MlDsa65SimplexScheme;
 use rta_core::{
     account_id::AccountId,
@@ -273,7 +273,7 @@ pub fn verify_and_reconstruct_leaf_tbs(
 pub fn verify_and_reconstruct_leaf_with_ancestry(
     l1_verifier: &MlDsa65SimplexScheme,
     finalized_entry: &FinalizedSimplexEntry,
-    suffix: &[QtnSimplexBlock],
+    suffix: &[SimplexBlock],
     dacme_attestor_pks: &BTreeMap<u32, [u8; PK_BYTES]>,
     order: &LocalIssuanceOrder,
     authorized: Option<crate::authorization::VerifiedOrder>,
@@ -347,7 +347,7 @@ pub fn verify_and_reconstruct_crl_tbs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::consensus_node::{QtnGenesisTemplate, QtnSimplexBlock};
+    use crate::consensus_node::{GenesisTemplate, SimplexBlock};
     use crate::mldsa_scheme::{default_simplex_namespace, MlDsa65PrivateKey};
     use commonware_codec::Encode;
     use commonware_consensus::{
@@ -389,7 +389,7 @@ mod tests {
             .collect();
         let verifier = MlDsa65SimplexScheme::verifier(default_simplex_namespace(), participants);
 
-        let template = QtnGenesisTemplate::deterministic(
+        let template = GenesisTemplate::deterministic(
             "qtn-tbs-test",
             0x7B5,
             ts_ms - 2_000,
@@ -411,7 +411,7 @@ mod tests {
             )
             .unwrap();
         let parent_arr: [u8; 32] = template.genesis_digest().as_ref().try_into().unwrap();
-        let sblk = QtnSimplexBlock {
+        let sblk = SimplexBlock {
             epoch: 0,
             view: 1,
             parent_view: 0,

@@ -8,7 +8,7 @@ pub(super) struct CompletedCall<'a> {
     pub(super) result: Result<ThresholdSyscallReceipt, String>,
 }
 
-impl QuantumTrustChain {
+impl Chain {
     pub(super) fn settle_receipt(
         &self,
         block: &BlockContext<'_>,

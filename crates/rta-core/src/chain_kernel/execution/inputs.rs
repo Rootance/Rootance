@@ -14,7 +14,7 @@ enum ActionPlan {
     Beacon(beacon::Plan),
 }
 
-impl QuantumTrustChain {
+impl Chain {
     pub(super) fn execute_candidates(
         &self,
         block: &BlockContext<'_>,
@@ -834,7 +834,7 @@ impl QuantumTrustChain {
     }
 }
 
-impl QuantumTrustChain {
+impl Chain {
     // The signed payload is authenticated before planning. Validate witnesses
     // here, after the domain checks and before charging either payer.
     fn plan_action(

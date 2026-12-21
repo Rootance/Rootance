@@ -1,6 +1,6 @@
 use super::*;
 
-impl QtnConsensusState {
+impl ConsensusState {
     /// Drops cached snapshots / blocks at or below the finalized tip (keeping the tip itself as
     /// the parent of the next proposals), verify requests Simplex has abandoned, and finalized
     /// entries beyond the in-memory window.
@@ -134,7 +134,7 @@ impl QtnConsensusState {
     pub(crate) fn verify_landmark_batch_auth(
         &self,
         landmark: &L1LandmarkRecord,
-        last_block: &QtnSimplexBlock,
+        last_block: &SimplexBlock,
         inclusion_proof: &[u8],
     ) -> Result<(), String> {
         if landmark.header.chain_id != self.template.chain_id {
@@ -164,7 +164,7 @@ impl QtnConsensusState {
         &mut self,
         context: &SimplexContext<Sha256Digest, MlDsa65PublicKey>,
         digest: Sha256Digest,
-        block: &QtnSimplexBlock,
+        block: &SimplexBlock,
     ) -> Result<(), String> {
         if block.digest() != digest {
             return Err("SIMPLEX_VERIFY: block digest mismatch".into());
@@ -217,7 +217,7 @@ impl QtnConsensusState {
 
     /// Ingests a block received on `CH_BACKFILL`, resolves any waiting `verify` / parent chains,
     /// and returns the follow-up requests plus newly committed finalizations.
-    pub(super) fn ingest_received_block(&mut self, block: QtnSimplexBlock) -> BackfillActions {
+    pub(super) fn ingest_received_block(&mut self, block: SimplexBlock) -> BackfillActions {
         let digest = block.digest();
         let tip_height = self.canonical_chain.height;
         // Blocks at or below the finalized tip are either already finalized or dead forks.
@@ -310,7 +310,7 @@ impl QtnConsensusState {
     #[allow(dead_code)]
     pub(super) fn apply_finalized_batch(
         &mut self,
-        blocks: Vec<QtnSimplexBlock>,
+        blocks: Vec<SimplexBlock>,
         certificate: &[u8],
     ) -> Result<BackfillActions, String> {
         self.apply_finalized_batch_with_auth(blocks, certificate, None)
@@ -318,7 +318,7 @@ impl QtnConsensusState {
 
     pub(super) fn apply_finalized_batch_with_auth(
         &mut self,
-        blocks: Vec<QtnSimplexBlock>,
+        blocks: Vec<SimplexBlock>,
         certificate: &[u8],
         auth: Option<&BatchFinalityAuth>,
     ) -> Result<BackfillActions, String> {
@@ -326,7 +326,7 @@ impl QtnConsensusState {
             return Err("SIMPLEX_SYNC: batch exceeds maximum accepted block count".into());
         }
         let tip_height = self.canonical_chain.height;
-        let blocks: Vec<QtnSimplexBlock> = blocks
+        let blocks: Vec<SimplexBlock> = blocks
             .into_iter()
             .filter(|b| b.height > tip_height)
             .collect();

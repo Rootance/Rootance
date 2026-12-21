@@ -4,7 +4,7 @@
 //! `key = Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`.
 //!
 //! In multi-host `rta-node` deployments, `StateDelta::to_kv_writes()` feeds Commonware's grafted
-//! `QtnStateDb` (`qmdb::current::ordered::variable::partitioned::p64k::Db<mmb::Family, ...>`) and
+//! `StateDb` (`qmdb::current::ordered::variable::partitioned::p64k::Db<mmb::Family, ...>`) and
 //! `StateDelta::appended_mtc_entries` feeds the dual-track `MtcTiledLogStore` (`ct_mmb_root`). In
 //! single-host `rta-core` mode, the identical `(Hash256, Vec<u8>)` active map powers deterministic
 //! V8 state commitments and inclusion/exclusion proofs without pulling `commonware-*` into
@@ -32,7 +32,7 @@ use serde_bytes::{ByteArray, ByteBuf};
 use sha2::{Digest as Sha2Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Domain prefix for all `QtnStateDb` V8 keys (`Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`).
+/// Domain prefix for all `StateDb` V8 keys (`Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`).
 pub const STATE_KEY_DOMAIN_PREFIX: &[u8] = b"QTN-STATE-V8|";
 
 pub const NS_GLOBAL: &str = "GLOBAL";
@@ -81,7 +81,7 @@ pub fn vetkd_master_state_key(key_id: &Hash256) -> Hash256 {
 /// so cross-epoch batch resharing stays strictly bounded (`<= 16` masters).
 pub const MAX_ACTIVE_VETKD_MASTERS: usize = 16;
 
-// Value-prefix discriminants so `QtnStateDb::stream_range(..)` can losslessly reconstruct
+// Value-prefix discriminants so `StateDb::stream_range(..)` can losslessly reconstruct
 // preimage-keyed records from hashed 32-byte keys and verify key preimage integrity on cold boot.
 const TAG_GLOBAL: u8 = 0x01;
 const TAG_ACCT: u8 = 0x02;
@@ -106,7 +106,7 @@ const TAG_VETKD_DIRECTORY: u8 = 0x14;
 pub const TAG_APP_COLLECTION: u8 = 0x15;
 pub const TAG_APP_RECORD: u8 = 0x16;
 
-/// Computes the canonical 32-byte `QtnStateDb` key `Sha256("QTN-STATE-V8|<ns>|" || canonical_id)`.
+/// Computes the canonical 32-byte `StateDb` key `Sha256("QTN-STATE-V8|<ns>|" || canonical_id)`.
 pub fn state_db_key(ns: &str, canonical_id: &[u8]) -> Hash256 {
     let mut h = Sha256::new();
     h.update(STATE_KEY_DOMAIN_PREFIX);
@@ -336,7 +336,7 @@ impl GenesisStaticAnchor {
 /// (`RFC-002 §2.2 & §3.1`).
 ///
 /// Consolidates `cert_owners`, `CtCertRecord`, and RFC 5280 `revocation_date` into one
-/// authenticated `QtnStateDb` record so a single `KeyValueProof` proves `Active` / `Revoked`
+/// authenticated `StateDb` record so a single `KeyValueProof` proves `Active` / `Revoked`
 /// status and an `ExclusionProof` proves the serial was never issued.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct PersistedCertState {
@@ -976,7 +976,7 @@ struct IdentValueWire {
 }
 
 // =============================================================================
-// Tagged `QtnStateDb` Value Encoders & Lossless Preimage-Verifying Decoder
+// Tagged `StateDb` Value Encoders & Lossless Preimage-Verifying Decoder
 // =============================================================================
 
 pub fn encode_global_value(g: &GlobalEconomicsState) -> Result<Vec<u8>, String> {
@@ -1167,7 +1167,7 @@ pub fn encode_vetkd_directory_value(dir: &VetKdDirectorySummary) -> Result<Vec<u
     Ok(out)
 }
 
-/// Decoded live entry from `QtnStateDb::stream_range(..)`.
+/// Decoded live entry from `StateDb::stream_range(..)`.
 #[derive(Clone, Debug)]
 pub enum DecodedStateEntry {
     Stake(StakeRow),
@@ -1221,13 +1221,13 @@ pub enum DecodedStateEntry {
     BeaconEntry(BeaconNamespaceEntry),
 }
 
-/// Decodes a `QtnStateDb` record and verifies that its embedded preimage hashes to `expected_key`.
+/// Decodes a `StateDb` record and verifies that its embedded preimage hashes to `expected_key`.
 pub fn decode_state_db_entry(
     expected_key: &Hash256,
     raw: &[u8],
 ) -> Result<DecodedStateEntry, String> {
     let Some((&tag, body)) = raw.split_first() else {
-        return Err("corrupt QtnStateDb entry: empty value".into());
+        return Err("corrupt StateDb entry: empty value".into());
     };
     match tag {
         TAG_STAKE_EDGE | TAG_STAKE_CHECKPOINT => {
@@ -1251,7 +1251,7 @@ pub fn decode_state_db_entry(
             if &vetkd_budget_state_key(&b.key_id) != expected_key
                 || cbor2::to_canonical_vec(&b).map_err(|e| e.to_string())? != body
             {
-                return Err("corrupt QtnStateDb VK budget".into());
+                return Err("corrupt StateDb VK budget".into());
             }
             Ok(DecodedStateEntry::VetKdBudget(b))
         }
@@ -1294,7 +1294,7 @@ pub fn decode_state_db_entry(
                 || rec.invalid_epoch_capacities()
                 || rec.budget.key_id != rec.master_key_id
             {
-                return Err("corrupt QtnStateDb VK master".into());
+                return Err("corrupt StateDb VK master".into());
             }
             Ok(DecodedStateEntry::VetKdMaster(rec))
         }
@@ -1304,13 +1304,13 @@ pub fn decode_state_db_entry(
             if &vetkd_directory_state_key() != expected_key
                 || dir.entries.len() > MAX_ACTIVE_VETKD_MASTERS
             {
-                return Err("corrupt QtnStateDb VK directory".into());
+                return Err("corrupt StateDb VK directory".into());
             }
             Ok(DecodedStateEntry::VetKdDirectory(dir))
         }
         TAG_GLOBAL => {
             if &global_state_key() != expected_key {
-                return Err("corrupt QtnStateDb GLOBAL key mismatch".into());
+                return Err("corrupt StateDb GLOBAL key mismatch".into());
             }
             Ok(DecodedStateEntry::Global(
                 GlobalEconomicsState::from_canonical_bytes(body)?,
@@ -1319,22 +1319,22 @@ pub fn decode_state_db_entry(
         TAG_ACCT => {
             let acct: PasskeyAccountState = from_compact_slice(body)?;
             if &acct_state_key(&acct.account_id) != expected_key {
-                return Err("corrupt QtnStateDb ACCT key mismatch".into());
+                return Err("corrupt StateDb ACCT key mismatch".into());
             }
             Ok(DecodedStateEntry::Account(acct))
         }
         TAG_DELEG => {
             if body.len() != 40 {
-                return Err("corrupt QtnStateDb DELEG value length".into());
+                return Err("corrupt StateDb DELEG value length".into());
             }
             let delegator = AccountId::from_bytes(body[..16].try_into().unwrap());
             let validator = AccountId::from_bytes(body[16..32].try_into().unwrap());
             let amount_uqtn = u64::from_be_bytes(body[32..40].try_into().unwrap());
             if amount_uqtn == 0 {
-                return Err("corrupt QtnStateDb DELEG zero balance should have been deleted".into());
+                return Err("corrupt StateDb DELEG zero balance should have been deleted".into());
             }
             if &deleg_state_key(&delegator, &validator) != expected_key {
-                return Err("corrupt QtnStateDb DELEG key mismatch".into());
+                return Err("corrupt StateDb DELEG key mismatch".into());
             }
             Ok(DecodedStateEntry::Delegation {
                 delegator,
@@ -1344,12 +1344,12 @@ pub fn decode_state_db_entry(
         }
         TAG_RVOTE => {
             if body.len() != 24 {
-                return Err("corrupt QtnStateDb RVOTE value length".into());
+                return Err("corrupt StateDb RVOTE value length".into());
             }
             let validator = AccountId::from_bytes(body[..16].try_into().unwrap());
             let rate_uqtn = u64::from_be_bytes(body[16..24].try_into().unwrap());
             if &rvote_state_key(&validator) != expected_key {
-                return Err("corrupt QtnStateDb RVOTE key mismatch".into());
+                return Err("corrupt StateDb RVOTE key mismatch".into());
             }
             Ok(DecodedStateEntry::ReserveVote {
                 validator,
@@ -1361,7 +1361,7 @@ pub fn decode_state_db_entry(
                 cbor2::from_slice(body).map_err(|e| format!("decode CERT record: {e}"))?;
             let smt_key = wire.smt_key.into_array();
             if &cert_state_key(&smt_key) != expected_key {
-                return Err("corrupt QtnStateDb CERT key mismatch".into());
+                return Err("corrupt StateDb CERT key mismatch".into());
             }
             let record: CtCertRecord = from_compact_slice(&wire.record_cbor)?;
             Ok(DecodedStateEntry::Certificate {
@@ -1377,7 +1377,7 @@ pub fn decode_state_db_entry(
             let wire: IdentValueWire =
                 cbor2::from_slice(body).map_err(|e| format!("decode IDENT record: {e}"))?;
             if &ident_state_key(&wire.uri) != expected_key {
-                return Err("corrupt QtnStateDb IDENT key mismatch".into());
+                return Err("corrupt StateDb IDENT key mismatch".into());
             }
             Ok(DecodedStateEntry::Identity {
                 uri: wire.uri,
@@ -1386,12 +1386,12 @@ pub fn decode_state_db_entry(
         }
         TAG_DACME => {
             if body.len() != 40 {
-                return Err("corrupt QtnStateDb DACME value length".into());
+                return Err("corrupt StateDb DACME value length".into());
             }
             let digest: Hash256 = body[..32].try_into().unwrap();
             let expires_at_height = u64::from_be_bytes(body[32..40].try_into().unwrap());
             if &dacme_state_key(&digest) != expected_key {
-                return Err("corrupt QtnStateDb DACME key mismatch".into());
+                return Err("corrupt StateDb DACME key mismatch".into());
             }
             Ok(DecodedStateEntry::DacmeAttestation {
                 digest,
@@ -1402,7 +1402,7 @@ pub fn decode_state_db_entry(
             let reg: L2SignerRegistration =
                 cbor2::from_slice(body).map_err(|e| format!("decode SIGNER record: {e}"))?;
             if &signer_state_key(&reg.account) != expected_key {
-                return Err("corrupt QtnStateDb SIGNER key mismatch".into());
+                return Err("corrupt StateDb SIGNER key mismatch".into());
             }
             Ok(DecodedStateEntry::L2Signer(reg))
         }
@@ -1419,20 +1419,20 @@ pub fn decode_state_db_entry(
             let state: CommitteeEpochState =
                 cbor2::from_slice(body).map_err(|e| format!("decode COMM record: {e}"))?;
             if &comm_state_key(state.key_slot) != expected_key {
-                return Err("corrupt QtnStateDb COMM key mismatch".into());
+                return Err("corrupt StateDb COMM key mismatch".into());
             }
             Ok(DecodedStateEntry::CommitteeEpoch(state))
         }
         TAG_SLASH => {
             if body.len() != 29 {
-                return Err("corrupt QtnStateDb SLASH value length".into());
+                return Err("corrupt StateDb SLASH value length".into());
             }
             let slot = slot_from_tag_byte(body[0])?;
             let bundle_id = u64::from_be_bytes(body[1..9].try_into().unwrap());
             let slot_idx = u32::from_be_bytes(body[9..13].try_into().unwrap());
             let culprit = AccountId::from_bytes(body[13..29].try_into().unwrap());
             if &slash_state_key(slot, bundle_id, slot_idx, &culprit) != expected_key {
-                return Err("corrupt QtnStateDb SLASH key mismatch".into());
+                return Err("corrupt StateDb SLASH key mismatch".into());
             }
             Ok(DecodedStateEntry::FraudSlash {
                 slot,
@@ -1443,16 +1443,16 @@ pub fn decode_state_db_entry(
         }
         TAG_REWARD => {
             if body.len() != 32 {
-                return Err("corrupt QtnStateDb REWARD value length".into());
+                return Err("corrupt StateDb REWARD value length".into());
             }
             let account = AccountId::from_bytes(body[..16].try_into().unwrap());
             let validator_uqtn = u64::from_be_bytes(body[16..24].try_into().unwrap());
             let signer_uqtn = u64::from_be_bytes(body[24..32].try_into().unwrap());
             if validator_uqtn == 0 && signer_uqtn == 0 {
-                return Err("corrupt QtnStateDb REWARD zero balance should have been deleted".into());
+                return Err("corrupt StateDb REWARD zero balance should have been deleted".into());
             }
             if &reward_state_key(&account) != expected_key {
-                return Err("corrupt QtnStateDb REWARD key mismatch".into());
+                return Err("corrupt StateDb REWARD key mismatch".into());
             }
             Ok(DecodedStateEntry::StakingReward {
                 account,
@@ -1465,24 +1465,24 @@ pub fn decode_state_db_entry(
         TAG_SYSCALL => {
             let call: QueuedThresholdSyscall = from_compact_slice(body)?;
             if &syscall_state_key(call.call_id()) != expected_key {
-                return Err("corrupt QtnStateDb SYSCALL key mismatch".into());
+                return Err("corrupt StateDb SYSCALL key mismatch".into());
             }
             Ok(DecodedStateEntry::PendingSyscall(call))
         }
         TAG_RECEIPT => {
             let receipt: ThresholdSyscallReceipt = from_compact_slice(body)?;
             if &receipt_state_key(receipt.call_id()) != expected_key {
-                return Err("corrupt QtnStateDb RECEIPT key mismatch".into());
+                return Err("corrupt StateDb RECEIPT key mismatch".into());
             }
             Ok(DecodedStateEntry::CompletedReceipt(receipt))
         }
         TAG_SYSOP => {
             if body.len() < 8 {
-                return Err("corrupt QtnStateDb SYSOP value length".into());
+                return Err("corrupt StateDb SYSOP value length".into());
             }
             let seq_idx = u64::from_be_bytes(body[..8].try_into().unwrap());
             if &sysop_state_key(seq_idx) != expected_key {
-                return Err("corrupt QtnStateDb SYSOP key mismatch".into());
+                return Err("corrupt StateDb SYSOP key mismatch".into());
             }
             let op: SystemOp =
                 cbor2::from_slice(&body[8..]).map_err(|e| format!("decode SYSOP record: {e}"))?;
@@ -1492,7 +1492,7 @@ pub fn decode_state_db_entry(
             let rec: BeaconSeedCommitmentRecord =
                 cbor2::from_slice(body).map_err(|e| format!("decode BBUF record: {e}"))?;
             if &beacon_buf_state_key(rec.round, &rec.contributor) != expected_key {
-                return Err("corrupt QtnStateDb BBUF key mismatch".into());
+                return Err("corrupt StateDb BBUF key mismatch".into());
             }
             Ok(DecodedStateEntry::BeaconSeedCommitment(rec))
         }
@@ -1500,18 +1500,18 @@ pub fn decode_state_db_entry(
             let entry: BeaconNamespaceEntry =
                 cbor2::from_slice(body).map_err(|e| format!("decode BEACON record: {e}"))?;
             if &entry.state_key() != expected_key {
-                return Err("corrupt QtnStateDb BEACON key mismatch".into());
+                return Err("corrupt StateDb BEACON key mismatch".into());
             }
             Ok(DecodedStateEntry::BeaconEntry(entry))
         }
-        other => Err(format!("corrupt QtnStateDb entry: unknown tag 0x{other:02x}")),
+        other => Err(format!("corrupt StateDb entry: unknown tag 0x{other:02x}")),
     }
 }
 
-/// Authoritative Clean-Slate `V8` header roots computed by `QtnStorageEngine` (`RFC-002 §2.2`).
+/// Authoritative Clean-Slate `V8` header roots computed by `StorageEngine` (`RFC-002 §2.2`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExternalBlockCommitments {
-    /// Authoritative `QtnStateDb::root()` committing all active chain state after this block.
+    /// Authoritative `StateDb::root()` committing all active chain state after this block.
     pub state_root: Hash256,
     /// `BlockMmb::root()` committing all finalized block headers `1..H` prior to sealing block `H`.
     pub block_mmb_root: Hash256,
@@ -1520,10 +1520,10 @@ pub struct ExternalBlockCommitments {
     pub ct_mmb_root: Hash256,
 }
 
-/// Exact incremental per-block mutation set produced by `QuantumTrustChain` (`RFC-002 §4.2`).
+/// Exact incremental per-block mutation set produced by `Chain` (`RFC-002 §4.2`).
 ///
 /// Replaces full-state `ChainLedgerSnapshot` cloning: `Some(v)` upserts a live record in
-/// `QtnStateDb`, `None` deletes an expired or zero-balance record (`DELEG = 0`, expired `DACME`),
+/// `StateDb`, `None` deletes an expired or zero-balance record (`DELEG = 0`, expired `DACME`),
 /// and `appended_mtc_entries` streams dual-track IETF PLANTS `MtcLogEntry` leaves to
 /// `MtcTiledLogStore` in exact execution order (`appended_ct_records` retains per-block certificate
 /// lifecycle transition events for explorer/audit consumers).
@@ -1640,7 +1640,7 @@ impl StateDelta {
     }
 
     /// Encodes all mutations in this delta into a deterministically key-sorted batch of
-    /// `(QtnStateDb key, Option<encoded value>)` operations (`None` = delete).
+    /// `(StateDb key, Option<encoded value>)` operations (`None` = delete).
     pub fn to_kv_writes(&self) -> Result<Vec<(Hash256, Option<Vec<u8>>)>, String> {
         let mut writes: BTreeMap<Hash256, Option<Vec<u8>>> = BTreeMap::new();
         writes.insert(

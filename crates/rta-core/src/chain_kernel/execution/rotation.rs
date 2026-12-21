@@ -6,7 +6,7 @@ pub(super) struct Plan {
     verified_complaint_replay: Option<bool>,
 }
 
-impl QuantumTrustChain {
+impl Chain {
     pub(super) fn plan_rotation(
         &self,
         ctx: &TxContext<'_>,

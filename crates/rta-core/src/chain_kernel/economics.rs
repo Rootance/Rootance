@@ -518,7 +518,7 @@ pub struct PoolSettlement {
     pub new_cum_burned: u64,
 }
 
-impl QuantumTrustChain {
+impl Chain {
     /// Computes live voting stake (`self_bonded + delegated_in`) for `validator`.
     pub fn effective_validator_stake_uqtn(&self, validator: &AccountId) -> u64 {
         Self::effective_validator_stake_on(&self.accounts, self.delegations.iter(), validator)

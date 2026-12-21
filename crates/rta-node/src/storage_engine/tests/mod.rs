@@ -24,7 +24,7 @@ use rand_chacha::ChaCha20Rng;
 mod g0;
 mod qvsp_org;
 
-fn make_small_chain(seed: u64) -> QuantumTrustChain {
+fn make_small_chain(seed: u64) -> Chain {
     let mut rng = ChaCha20Rng::seed_from_u64(seed);
     let (tr, reps) = run_distributed_keygen("qmdb-test-ica", 2, 3, &mut rng);
     let prf = setup_pairwise_prf_network(3, &mut rng);
@@ -51,7 +51,7 @@ fn make_small_chain(seed: u64) -> QuantumTrustChain {
         coord_sk.into_bytes(),
     ));
     let fast = FastConsensusPlane::bootstrap(2, 3, &mut rng);
-    let mut chain = QuantumTrustChain::new(
+    let mut chain = Chain::new(
         CertRegistryLedger::new(),
         fast,
         cluster,

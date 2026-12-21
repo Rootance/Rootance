@@ -1,5 +1,5 @@
 use super::*;
-use crate::consensus_node::{QtnConsensusState, QtnGenesisTemplate};
+use crate::consensus_node::{ConsensusState, GenesisTemplate};
 use crate::mldsa_scheme::{default_simplex_namespace, MlDsa65PrivateKey, MlDsa65SimplexScheme};
 use crate::validator_rpc::spawn_validator_rpc_server;
 use commonware_cryptography::Signer as _;
@@ -289,7 +289,7 @@ fn stateless_gateway_proxies_to_validator_with_failover_and_verifies_passkey_tx(
             derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, pk.as_array(), 0),
         );
     }
-    let mut template = QtnGenesisTemplate::deterministic(
+    let mut template = GenesisTemplate::deterministic(
         DEFAULT_CHAIN_ID,
         0x7777,
         1_750_000_000_000,
@@ -319,7 +319,7 @@ fn stateless_gateway_proxies_to_validator_with_failover_and_verifies_passkey_tx(
     let scheme =
         MlDsa65SimplexScheme::signer(default_simplex_namespace(), participants, sks[0].clone())
             .unwrap();
-    let state = Arc::new(Mutex::new(QtnConsensusState::new(template, scheme)));
+    let state = Arc::new(Mutex::new(ConsensusState::new(template, scheme)));
 
     // Bind a real validator RPC server on an ephemeral loopback port.
     let val_handle = spawn_validator_rpc_server(
@@ -483,7 +483,7 @@ fn wave_l1_4_gateway_keepalive_pool_and_sender_hashed_batch_dual_delivery() {
             derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, pk.as_array(), 0),
         );
     }
-    let mut template = QtnGenesisTemplate::deterministic(
+    let mut template = GenesisTemplate::deterministic(
         DEFAULT_CHAIN_ID,
         0x8888,
         1_750_000_000_000,
@@ -522,7 +522,7 @@ fn wave_l1_4_gateway_keepalive_pool_and_sender_hashed_batch_dual_delivery() {
             sks[i].clone(),
         )
         .unwrap();
-        let st = Arc::new(Mutex::new(QtnConsensusState::new(template.clone(), scheme)));
+        let st = Arc::new(Mutex::new(ConsensusState::new(template.clone(), scheme)));
         let h = spawn_validator_rpc_server(
             "127.0.0.1:0".parse().unwrap(),
             Arc::clone(&st),

@@ -161,7 +161,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
         retired_effective_height: None,
         authority: None,
     };
-    let h = QuantumTrustChain::vetkd_master_readiness_digest(&c.chain_id, &rec).unwrap();
+    let h = Chain::vetkd_master_readiness_digest(&c.chain_id, &rec).unwrap();
     let signatures = [1, 2]
         .map(|i| {
             (
@@ -181,7 +181,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
         c.set_beacon_l1_validators([alice]);
     }
     let start = c.export_ledger_snapshot();
-    let next = |c: &mut QuantumTrustChain,
+    let next = |c: &mut Chain,
                 ops: Vec<SystemOp>,
                 txs: Vec<rta_core::chain_kernel::SignedPasskeyTx>| {
         let h = c.height + 1;
@@ -672,7 +672,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
         // An ExtractOnly Beacon master no longer routes active rounds; retiring it
         // after sunset must succeed even while K0 has buffered seeds for round 2.
         let sign_status = |chain_id: &str, status: MasterLifecycleStatus, height: u64| {
-            let digest = QuantumTrustChain::vetkd_master_status_transition_digest(
+            let digest = Chain::vetkd_master_status_transition_digest(
                 chain_id, &key, status, height,
             )
             .unwrap();

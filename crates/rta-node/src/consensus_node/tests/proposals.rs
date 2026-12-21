@@ -7,7 +7,7 @@ fn micro_batch_admission_keeps_batches_with_finalized_duplicates() {
         val_pk.clone(),
         derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, val_pk.as_array(), 0),
     )]);
-    let template = QtnGenesisTemplate::deterministic(
+    let template = GenesisTemplate::deterministic(
         rta_core::chain_kernel::DEFAULT_CHAIN_ID,
         0x4242,
         1_750_000_000_000,
@@ -63,7 +63,7 @@ fn micro_batch_admission_keeps_batches_with_finalized_duplicates() {
 #[test]
 fn active_simplex_epoch_follows_finalization_after_startup() {
     let (template, schemes) = four_validator_setup(0x65);
-    let mut st = QtnConsensusState::new(template, schemes[0].clone());
+    let mut st = ConsensusState::new(template, schemes[0].clone());
     st.set_validator_epoch(0);
     assert_eq!(st.active_simplex_epoch(), 0);
     let ctx = SimplexContext {
@@ -108,7 +108,7 @@ fn simplex_4_validators_finalize_blocks_with_mldsa65_certs_and_qmdb_mmr() {
                 derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, pk.as_array(), 0);
             val_accts.insert(pk.clone(), acct);
         }
-        let mut template = QtnGenesisTemplate::deterministic(
+        let mut template = GenesisTemplate::deterministic(
             rta_core::chain_kernel::DEFAULT_CHAIN_ID,
             0xABCD,
             1_750_000_000_000,
@@ -262,7 +262,7 @@ fn simplex_4_validators_finalize_blocks_with_mldsa65_certs_and_qmdb_mmr() {
                 .find(|a| a.account_id == alice_acct)
                 .expect("alice account present");
             assert_eq!(alice_state.total_gas(), 25);
-            let commit = st.last_storage_commit().expect("QtnStorageEngine commit present");
+            let commit = st.last_storage_commit().expect("StorageEngine commit present");
             assert!(commit.block_mmb_leaves >= 3);
         }
     });
@@ -277,7 +277,7 @@ fn proposals_evict_failing_txs_and_verifiers_pin_block_time() {
     let participants: Set<MlDsa65PublicKey> =
         [pk.clone()].into_iter().try_collect().expect("unique PKs");
     let val_acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, pk.as_array(), 0);
-    let mut template = QtnGenesisTemplate::deterministic(
+    let mut template = GenesisTemplate::deterministic(
         rta_core::chain_kernel::DEFAULT_CHAIN_ID,
         0x3E3E,
         1_750_000_000_000,
@@ -326,7 +326,7 @@ fn proposals_evict_failing_txs_and_verifiers_pin_block_time() {
     let scheme =
         MlDsa65SimplexScheme::signer(default_simplex_namespace(), participants.clone(), sk)
             .unwrap();
-    let mut proposer = QtnConsensusState::new(template.clone(), scheme.clone());
+    let mut proposer = ConsensusState::new(template.clone(), scheme.clone());
     assert!(proposer.submit_tx(burn(25)));
     assert!(proposer.submit_tx(burn(26)));
 
@@ -342,7 +342,7 @@ fn proposals_evict_failing_txs_and_verifiers_pin_block_time() {
 
     // An independent verifier accepts the honest block, rejects outer/header envelope skew,
     // rejects non-monotonic timestamps, and rejects tampered timestamps.
-    let mut verifier = QtnConsensusState::new(template, scheme);
+    let mut verifier = ConsensusState::new(template, scheme);
     let mut desynced = block.clone();
     desynced.timestamp_unix_ms = 1_750_000_000_000;
     assert!(verifier.verify_standalone_block(&desynced).is_err());
@@ -395,7 +395,7 @@ fn idle_leader_wakes_and_rejects_stale_empty_prebuild() {
             })
             .unwrap();
         template.set_genesis_state_from_chain(&mut chain);
-        let mut st = QtnConsensusState::new(template, schemes[0].clone());
+        let mut st = ConsensusState::new(template, schemes[0].clone());
         let view = (1..=4)
             .find(|v| st.is_local_round_robin_leader(0, *v).is_some())
             .unwrap();
@@ -422,7 +422,7 @@ fn idle_leader_wakes_and_rejects_stale_empty_prebuild() {
             .await
             .unwrap();
         let state = Arc::new(Mutex::new(st));
-        let mut auto = QtnSimplexAutomaton::new(state.clone(), sender_bf, None);
+        let mut auto = SimplexAutomaton::new(state.clone(), sender_bf, None);
         auto.pace_proposals = true;
         auto.slot_timer = Some(Arc::new(move |until| {
             Box::pin(async move {
@@ -585,7 +585,7 @@ fn compact_beacon_seed_batch_is_small_and_reconstructs_exact_witness() {
             leader: pk.clone(),
             parent: (View::new(0), template.genesis_digest()),
         };
-        let mut st = QtnConsensusState::new(template, schemes[0].clone());
+        let mut st = ConsensusState::new(template, schemes[0].clone());
         let scope = rta_core::pq_vetkd::VetKdIdentityScope::BeaconRound { round: 1 }
             .canonical_scope_for_chain(&st.template.chain_id);
         let op = SystemOp::SubmitBeaconSeed {
@@ -604,7 +604,7 @@ fn compact_beacon_seed_batch_is_small_and_reconstructs_exact_witness() {
                 .unwrap(),
         };
         assert!(cbor2::serialized_size(&op).unwrap() <= BEACON_SEED_WIRE_RESERVE_BYTES as u64);
-        let mut db = QtnStorageEngine::open_simulation(context.child("seed"), "seed")
+        let mut db = StorageEngine::open_simulation(context.child("seed"), "seed")
             .await
             .unwrap();
         let parent = digest_bytes(&ctx.parent.1);
@@ -749,7 +749,7 @@ fn compact_beacon_seed_batch_is_small_and_reconstructs_exact_witness() {
         let k = rta_core::state_delta::beacon_buf_state_key(1, &account);
         assert!(db.get_raw_state(&k).await.unwrap().unwrap().len() < 128);
         drop(db);
-        let reopened = QtnStorageEngine::open_simulation(context.child("reopen"), "seed")
+        let reopened = StorageEngine::open_simulation(context.child("reopen"), "seed")
             .await
             .unwrap();
         reopened.restore_chain_state(&mut genesis).await.unwrap();
@@ -777,13 +777,13 @@ fn malicious_future_timestamp_rejected_by_voters_while_lagging_catchup_succeeds(
 
     // Case 1: Malicious leader sets its wall clock +60s into the future and builds a
     // state-root-consistent proposal. Honest voters at `base_ms + 2_000` MUST refuse to vote.
-    let mut malicious_leader = QtnConsensusState::new(template.clone(), schemes[0].clone());
+    let mut malicious_leader = ConsensusState::new(template.clone(), schemes[0].clone());
     malicious_leader.set_wall_clock(move || base_ms + 60_000);
     let (bad_digest, bad_block) = malicious_leader.build_proposal(&ctx).expect("bad proposal");
     assert_eq!(bad_block.timestamp_unix_ms, base_ms + 60_000);
 
     for scheme in &schemes[1..] {
-        let mut honest_voter = QtnConsensusState::new(template.clone(), scheme.clone());
+        let mut honest_voter = ConsensusState::new(template.clone(), scheme.clone());
         honest_voter.set_wall_clock(move || base_ms + 2_000);
         let err = honest_voter
             .verify_block_against_context(&ctx, bad_digest, &bad_block)
@@ -797,12 +797,12 @@ fn malicious_future_timestamp_rejected_by_voters_while_lagging_catchup_succeeds(
     // Case 2: Honest quorum finalizes a block at `base_ms + 2_000`. A lagging validator whose
     // local wall clock is 30 seconds behind (`base_ms - 28_000`) MUST still accept the
     // 3-of-4 certified FinalizedBatch during catch-up!
-    let mut honest_leader = QtnConsensusState::new(template.clone(), schemes[0].clone());
+    let mut honest_leader = ConsensusState::new(template.clone(), schemes[0].clone());
     honest_leader.set_wall_clock(move || base_ms + 2_000);
     let (good_digest, good_block) = honest_leader.build_proposal(&ctx).expect("good proposal");
     let cert = finalization_certificate(&schemes, &good_block, good_digest);
 
-    let mut ahead = QtnConsensusState::new(template.clone(), schemes[2].clone());
+    let mut ahead = ConsensusState::new(template.clone(), schemes[2].clone());
     ahead.set_wall_clock(move || base_ms + 70_000);
     for _ in 0..2 {
         ahead
@@ -810,7 +810,7 @@ fn malicious_future_timestamp_rejected_by_voters_while_lagging_catchup_succeeds(
             .unwrap();
     }
     assert_eq!(ahead.status_summary().proposal_lag_warnings_total, 2);
-    let mut lagging_validator = QtnConsensusState::new(template, schemes[3].clone());
+    let mut lagging_validator = ConsensusState::new(template, schemes[3].clone());
     lagging_validator.set_wall_clock(move || base_ms - 28_000);
     let actions = lagging_validator
         .apply_finalized_batch(vec![good_block], cert.encode().as_ref())

@@ -9,7 +9,7 @@ fn lagging_validator_catches_up_from_archived_finalized_batches() {
 
         // Validator 0 builds and finalizes 70 blocks, keeping only 8 in memory. Every 5th
         // block has no certificate of its own: the next block's finalization commits it.
-        let source = Arc::new(Mutex::new(QtnConsensusState::new(
+        let source = Arc::new(Mutex::new(ConsensusState::new(
             template.clone(),
             schemes[0].clone(),
         )));
@@ -66,8 +66,8 @@ fn lagging_validator_catches_up_from_archived_finalized_batches() {
             &[forged]
         ));
 
-        // Persist everything through the four-pillar QtnStorageEngine archive task.
-        let store = QtnStorageEngine::open_simulation(context.child("store"), "sync-source")
+        // Persist everything through the four-pillar StorageEngine archive task.
+        let store = StorageEngine::open_simulation(context.child("store"), "sync-source")
             .await
             .unwrap();
         let (archive, archive_rx) = futures::channel::mpsc::unbounded();
@@ -101,7 +101,7 @@ fn lagging_validator_catches_up_from_archived_finalized_batches() {
         // A validator 70 blocks behind asks for finalized batches instead of walking 70
         // parents back, with one outstanding request at a time; a block within the walk
         // range is buffered and its parent requested.
-        let mut lagging = QtnConsensusState::new(template.clone(), schemes[3].clone());
+        let mut lagging = ConsensusState::new(template.clone(), schemes[3].clone());
         let near = lagging.ingest_received_block(entry(3).simplex_block);
         assert_eq!(near.request_blocks, vec![entry(2).digest]);
         assert_eq!(near.request_finalized_from, None);
@@ -287,7 +287,7 @@ fn cold_restart_bounds_mempool_and_resilient_sync_guards() {
     // 1. Out-of-order gap future nonce (3 before 1 & 2) must be rotated/preserved rather than
     //    evicted, and once nonce 2 arrives out-of-order (after 3), per-sender nonce sorting
     //    executes 2 & 3 together in block 2 while `mempool_seen` drains cleanly.
-    let mut st = QtnConsensusState::new(template.clone(), schemes[0].clone());
+    let mut st = ConsensusState::new(template.clone(), schemes[0].clone());
     st.set_finalized_log_cap(4);
     assert!(st.submit_tx(burn(3, 10)));
     assert!(st.submit_tx(burn(1, 10)));
@@ -364,7 +364,7 @@ fn cold_restart_bounds_mempool_and_resilient_sync_guards() {
 
     // 3. Cold restart restores `finalized_total` to `snap.height` and drops genesis snapshot.
     let snap12 = st.canonical_snapshot();
-    let mut restarted = QtnConsensusState::new(template.clone(), schemes[3].clone());
+    let mut restarted = ConsensusState::new(template.clone(), schemes[3].clone());
     restarted.restore_checkpoint(last_d, snap12);
     assert_eq!(restarted.finalized_count(), 12);
     assert_eq!(restarted.canonical_snapshot().height, 12);
@@ -446,9 +446,9 @@ fn finalized_batch_preverifies_buffered_children_with_storage_commitments() {
             .await
             .unwrap();
 
-        // Producer (validator 0) builds blocks 1..=4 with REAL QtnStorageEngine commitments.
+        // Producer (validator 0) builds blocks 1..=4 with REAL StorageEngine commitments.
         let mut prod_store =
-            QtnStorageEngine::open_simulation(context.child("prod_store"), "prod")
+            StorageEngine::open_simulation(context.child("prod_store"), "prod")
                 .await
                 .unwrap();
         let genesis_chain = template
@@ -458,7 +458,7 @@ fn finalized_batch_preverifies_buffered_children_with_storage_commitments() {
             .seed_genesis_if_empty(&genesis_chain, digest_bytes(&template.genesis_digest()))
             .await
             .unwrap();
-        let mut prod_state = QtnConsensusState::new(template.clone(), schemes[0].clone());
+        let mut prod_state = ConsensusState::new(template.clone(), schemes[0].clone());
         let mut parent = (View::new(0), template.genesis_digest());
         let mut blocks = Vec::new();
         let mut digests = Vec::new();
@@ -510,12 +510,12 @@ fn finalized_batch_preverifies_buffered_children_with_storage_commitments() {
         }
 
         // Catching-up validator 3 runs with REAL storage commitments (`use_storage_commitments == true`).
-        let val3_state = Arc::new(Mutex::new(QtnConsensusState::new(
+        let val3_state = Arc::new(Mutex::new(ConsensusState::new(
             template.clone(),
             schemes[3].clone(),
         )));
         let val3_store =
-            QtnStorageEngine::open_simulation(context.child("val3_store"), "val3")
+            StorageEngine::open_simulation(context.child("val3_store"), "val3")
                 .await
                 .unwrap();
         let (archive_tx, archive_rx) = futures::channel::mpsc::unbounded();
@@ -526,7 +526,7 @@ fn finalized_batch_preverifies_buffered_children_with_storage_commitments() {
             archive_rx,
         );
         let mut val3_auto =
-            QtnSimplexAutomaton::new(Arc::clone(&val3_state), val3_tx, Some(archive_tx));
+            SimplexAutomaton::new(Arc::clone(&val3_state), val3_tx, Some(archive_tx));
         spawn_backfill_actor(context.child("val3_backfill"), val3_auto.clone(), val3_rx);
 
         // Buffer Block #4 + a pending verify(ctx4, d4) BEFORE blocks 1..=3 arrive!
@@ -536,7 +536,7 @@ fn finalized_batch_preverifies_buffered_children_with_storage_commitments() {
             parent: (View::new(3), digests[2]),
         };
         let verify_rx = val3_auto.verify(ctx4, digests[3]).await;
-        let announce4 = cbor2::to_canonical_vec(&QtnBackfillMessage::AnnounceBlock {
+        let announce4 = cbor2::to_canonical_vec(&BackfillMessage::AnnounceBlock {
             block: blocks[3].clone(),
         })
         .unwrap();
@@ -544,8 +544,8 @@ fn finalized_batch_preverifies_buffered_children_with_storage_commitments() {
         context.sleep(Duration::from_millis(30)).await;
 
         // Now deliver FinalizedBatch([1, 2, 3])! Block #4 MUST be preverified with real
-        // QtnStorageEngine commitments before cascade answers `verify_rx`.
-        let batch123 = cbor2::to_canonical_vec(&QtnBackfillMessage::FinalizedBatch {
+        // StorageEngine commitments before cascade answers `verify_rx`.
+        let batch123 = cbor2::to_canonical_vec(&BackfillMessage::FinalizedBatch {
             blocks: blocks[0..3].to_vec(),
             certificate: ByteBuf::from(certs[2].encode().to_vec()),
             auth: None,
@@ -556,7 +556,7 @@ fn finalized_batch_preverifies_buffered_children_with_storage_commitments() {
         let verified = verify_rx.await.expect("verify_rx must be answered");
         assert!(
             verified,
-            "buffered child block #4 must verify cleanly with QtnStorageEngine commitments after FinalizedBatch([1..=3])"
+            "buffered child block #4 must verify cleanly with StorageEngine commitments after FinalizedBatch([1..=3])"
         );
         assert_eq!(val3_state.lock().unwrap().canonical_snapshot().height, 3);
         assert!(val3_state

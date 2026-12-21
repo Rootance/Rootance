@@ -181,7 +181,7 @@ fn g0_rollover_freezes_first_write_and_bounds_checkpoint_cleanup() {
     let mut backlog = StakeRows::new(&base);
     let mut account = crate::chain_kernel::test_account_template();
     account.account_id = id(1);
-    account.stake_sheet = Some(Box::new(QtnStakeSheet {
+    account.stake_sheet = Some(Box::new(StakeSheet {
         l1_self_bond_uqtn: 160,
         l1_self_warmup: ring.clone(),
         ..Default::default()
@@ -252,7 +252,7 @@ fn g0_rollover_freezes_first_write_and_bounds_checkpoint_cleanup() {
 
 #[test]
 fn g0_maximum_wire_budgets_and_no_invented_cooldowns() {
-    let mut s = QtnStakeSheet::default();
+    let mut s = StakeSheet::default();
     assert_eq!(encode(&s).unwrap(), vec![0xa0]);
     for i in 1..=8 {
         s.queue(

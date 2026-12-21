@@ -225,7 +225,7 @@ pub struct AccountState {
     pub locked_storage_gas: u64,
     #[cbor(key = 31)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stake_sheet: Option<Box<crate::stake::QtnStakeSheet>>,
+    pub stake_sheet: Option<Box<crate::stake::StakeSheet>>,
     #[cbor(key = 32)]
     #[serde(default, skip_serializing_if = "crate::qvsp::zero")]
     pub locked_governance_gas: u64,
@@ -526,7 +526,7 @@ impl Drop for AccountEdit<'_> {
     }
 }
 
-impl QuantumTrustChain {
+impl Chain {
     /// Registers a new user account while strictly verifying `derive_account_id(alg, pk, derivation_nonce)`.
     pub(crate) fn register_derived_account(
         &mut self,

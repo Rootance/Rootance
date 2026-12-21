@@ -223,7 +223,7 @@ System bonds and signed bonds enter the warmup ring on the executing block’s U
 
 ### Ownership and timing
 
-[Account key 31](api-reference.md#g0-stake-accounting) holds the authoritative `QtnStakeSheet`. Legacy fields project combined self-bond, outgoing delegations, total cooling and latest deadlines. Do not add inbound stake to supply. L1 eligibility uses L1 self-bond, reserve-rate voting uses L1 self plus inbound, and signer eligibility uses L2 self-bond. Bonding does not register a signer.
+[Account key 31](api-reference.md#g0-stake-accounting) holds the authoritative `StakeSheet`. Legacy fields project combined self-bond, outgoing delegations, total cooling and latest deadlines. Do not add inbound stake to supply. L1 eligibility uses L1 self-bond, reserve-rate voting uses L1 self plus inbound, and signer eligibility uses L2 self-bond. Bonding does not register a signer.
 
 | Signed action | Effect after migration |
 | --- | --- |

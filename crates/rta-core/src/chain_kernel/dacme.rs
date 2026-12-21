@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl QuantumTrustChain {
+impl Chain {
     /// Valid, fresh, account-bound, unused `dACME` attestations for `(domain, spki_sha256, requester)`
     /// at `at_height`: returns `(validator_ids, consumed (digest, expires_at_height) pairs)`.
     fn collect_valid_dacme_attestations<U: MapRead<Hash256, u64>>(

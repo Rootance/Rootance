@@ -3,7 +3,7 @@
 use super::*;
 use rta_core::{
     block::{CanonicalSysOpEntry, CanonicalTxEntry, CanonicalTxPayload, SimplexHeader},
-    chain_kernel::{QuantumTrustChain, SystemPrimitivePayload},
+    chain_kernel::{Chain, SystemPrimitivePayload},
     light_client::{SimplexBeaconProofCbor, SimplexTsaProofCbor},
     mtc_plants::mtc_node_hash,
     state_delta::{
@@ -29,7 +29,7 @@ pub(crate) struct TipBeaconBundleCache {
 }
 
 impl TipBeaconBundleCache {
-    pub(crate) fn new(chain: &QuantumTrustChain) -> Self {
+    pub(crate) fn new(chain: &Chain) -> Self {
         Self {
             height: chain.height,
             header_hash: chain.last_block_header_hash,
@@ -190,7 +190,7 @@ impl ProofCache {
         &self,
         stream: &mut TcpStream,
         req: &SimpleHttpRequest,
-        state: &Arc<Mutex<QtnConsensusState>>,
+        state: &Arc<Mutex<ConsensusState>>,
         archive: Option<&ArchiveSender>,
     ) {
         let result = Key::parse(req).and_then(|key| {
@@ -261,7 +261,7 @@ impl ProofCache {
 
     fn build(
         &self,
-        state: &Arc<Mutex<QtnConsensusState>>,
+        state: &Arc<Mutex<ConsensusState>>,
         archive: Option<&ArchiveSender>,
         key: Key,
         tip: &TipBeaconBundleCache,
@@ -277,7 +277,7 @@ impl ProofCache {
                 let mut height = tip.height;
                 if !key.cbor {
                     let proof = prove(global_state_key())?;
-                    let QtnVerifiableStateProof::Inclusion { encoded_value, .. } = &proof.proof
+                    let VerifiableStateProof::Inclusion { encoded_value, .. } = &proof.proof
                     else {
                         return Err(Error::Unavailable);
                     };
@@ -338,7 +338,7 @@ impl ProofCache {
                     let proof = prove(k)?;
                     body = serialize_anchored_state_proof_json(&proof);
                     match &proof.proof {
-                        QtnVerifiableStateProof::Inclusion { encoded_value, .. } => {
+                        VerifiableStateProof::Inclusion { encoded_value, .. } => {
                             let Ok(DecodedStateEntry::BeaconEntry(e)) =
                                 decode_state_db_entry(&k, encoded_value)
                             else {
@@ -541,7 +541,7 @@ impl ProofCache {
 
     fn path(
         &self,
-        mut block: crate::consensus_node::QtnSimplexBlock,
+        mut block: crate::consensus_node::SimplexBlock,
         hdr: &SimplexHeader,
         a: &TimestampAnchorRecord,
     ) -> Option<(u32, Leaf, Vec<u8>)> {

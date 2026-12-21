@@ -3,7 +3,7 @@ use super::*;
 pub(super) fn keys(
     stream: &mut TcpStream,
     req: &SimpleHttpRequest,
-    state: &Arc<Mutex<QtnConsensusState>>,
+    state: &Arc<Mutex<ConsensusState>>,
     archive: Option<&ArchiveSender>,
     p: &str,
 ) {
@@ -87,7 +87,7 @@ pub(super) fn keys(
             .map(hex::encode)
             .unwrap_or_default();
         match &anc.proof {
-            QtnVerifiableStateProof::Inclusion {
+            VerifiableStateProof::Inclusion {
                 encoded_value,
                 proof_bytes,
             } => json!({
@@ -99,7 +99,7 @@ pub(super) fn keys(
                 "raw_proof_hex": hex::encode(proof_bytes.as_slice()),
                 "verifiable_proof_cbor_hex": proof_cbor_hex,
             }),
-            QtnVerifiableStateProof::Exclusion { proof_bytes } => json!({
+            VerifiableStateProof::Exclusion { proof_bytes } => json!({
                 "kind": "exclusion",
                 "anchor_height": anc.anchor.height,
                 "state_key_hex": hex::encode(anc.state_key),
@@ -125,7 +125,7 @@ pub(super) fn keys(
     body["legacyMasterKeyId"] = json!(legacy_key_hex);
 
     if let Some(target_id) = is_specific_registered {
-        let QtnVerifiableStateProof::Inclusion { encoded_value, .. } = &primary.proof else {
+        let VerifiableStateProof::Inclusion { encoded_value, .. } = &primary.proof else {
             return write_json(
                 stream,
                 404,
@@ -162,12 +162,12 @@ pub(super) fn keys(
             }
         }
         if let Some(budget_anc) = anchored_vec.get(1) {
-            if matches!(budget_anc.proof, QtnVerifiableStateProof::Inclusion { .. }) {
+            if matches!(budget_anc.proof, VerifiableStateProof::Inclusion { .. }) {
                 body["budgetProof"] = serialize_leaf_only_state_proof_json(budget_anc);
             }
         }
         if let Some(dir_anc) = anchored_vec.get(2) {
-            if matches!(dir_anc.proof, QtnVerifiableStateProof::Inclusion { .. }) {
+            if matches!(dir_anc.proof, VerifiableStateProof::Inclusion { .. }) {
                 body["directoryProof"] = serialize_leaf_only_state_proof_json(dir_anc);
             }
         }
@@ -179,7 +179,7 @@ pub(super) fn keys(
         }
         if let Some(dir_anc) = anchored_vec.get(1) {
             match &dir_anc.proof {
-                QtnVerifiableStateProof::Inclusion { encoded_value, .. } => {
+                VerifiableStateProof::Inclusion { encoded_value, .. } => {
                     if let Ok(DecodedStateEntry::VetKdDirectory(dir)) =
                         decode_state_db_entry(&dir_anc.state_key, encoded_value.as_slice())
                     {
@@ -204,7 +204,7 @@ pub(super) fn keys(
                         body["masters"] = json!(entries);
                     }
                 }
-                QtnVerifiableStateProof::Exclusion { .. } => {
+                VerifiableStateProof::Exclusion { .. } => {
                     body["directoryProof"] = serialize_leaf_only_state_proof_json(dir_anc);
                     body["directoryVersion"] = json!(0);
                     body["activeIdentityKeyId"] = serde_json::Value::Null;

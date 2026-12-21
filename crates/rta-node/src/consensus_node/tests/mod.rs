@@ -23,8 +23,8 @@ async fn spawn_sim_validator(
     oracle: &Oracle<MlDsa65PublicKey, deterministic::Context>,
     index: usize,
     scheme: MlDsa65SimplexScheme,
-    template: &QtnGenesisTemplate,
-) -> (Arc<Mutex<QtnConsensusState>>, ArchiveSender) {
+    template: &GenesisTemplate,
+) -> (Arc<Mutex<ConsensusState>>, ArchiveSender) {
     let quota = Quota::per_second(NZU32!(500));
     let pk = scheme
         .signing_key()
@@ -37,16 +37,16 @@ async fn spawn_sim_validator(
     let resolver = ctrl.register(CH_CONSENSUS_RESOLVER, quota).await.unwrap();
     let (bf_tx, bf_rx) = ctrl.register(CH_BACKFILL, quota).await.unwrap();
 
-    let state = Arc::new(Mutex::new(QtnConsensusState::new(
+    let state = Arc::new(Mutex::new(ConsensusState::new(
         template.clone(),
         scheme.clone(),
     )));
     let (archive, archive_rx) = futures::channel::mpsc::unbounded();
-    let store = QtnStorageEngine::open_simulation(vctx.child("store"), &format!("val-{index}"))
+    let store = StorageEngine::open_simulation(vctx.child("store"), &format!("val-{index}"))
         .await
         .unwrap();
     spawn_qmdb_committer(vctx.child("committer"), store, Arc::clone(&state), archive_rx);
-    let automaton = QtnSimplexAutomaton::new(Arc::clone(&state), bf_tx, Some(archive.clone()));
+    let automaton = SimplexAutomaton::new(Arc::clone(&state), bf_tx, Some(archive.clone()));
     spawn_backfill_actor(vctx.child("backfill"), automaton.clone(), bf_rx);
     start_simplex_engine(
         vctx.child("engine"),
@@ -64,7 +64,7 @@ async fn spawn_sim_validator(
 }
 
 /// Four validators' signing schemes and a matching empty genesis template.
-fn four_validator_setup(seed: u8) -> (QtnGenesisTemplate, Vec<MlDsa65SimplexScheme>) {
+fn four_validator_setup(seed: u8) -> (GenesisTemplate, Vec<MlDsa65SimplexScheme>) {
     let sks: Vec<MlDsa65PrivateKey> = (0..4u8)
         .map(|i| MlDsa65PrivateKey::from_seed_bytes([seed.wrapping_add(i); 32]))
         .collect();
@@ -80,7 +80,7 @@ fn four_validator_setup(seed: u8) -> (QtnGenesisTemplate, Vec<MlDsa65SimplexSche
             (pk.clone(), acct)
         })
         .collect();
-    let template = QtnGenesisTemplate::deterministic(
+    let template = GenesisTemplate::deterministic(
         rta_core::chain_kernel::DEFAULT_CHAIN_ID,
         u64::from(seed),
         1_750_000_000_000,
@@ -127,7 +127,7 @@ fn devnet_issuer_policy_separates_genesis_and_preserves_legacy_replay() {
 /// A Simplex finalization of `block` signed by validators `0..3` (a 3-of-4 quorum).
 fn finalization_certificate(
     schemes: &[MlDsa65SimplexScheme],
-    block: &QtnSimplexBlock,
+    block: &SimplexBlock,
     digest: Sha256Digest,
 ) -> MlDsa65Certificate {
     let round = Round::new(Epoch::new(block.epoch), View::new(block.view));

@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// Canonical CBOR-serializable snapshot of `QuantumTrustChain` ledger state (`schema_version = 14`).
+/// Canonical CBOR-serializable snapshot of `Chain` ledger state (`schema_version = 14`).
 #[derive(Clone, Debug, Cbor)]
 pub struct ChainLedgerSnapshot {
     #[cbor(key = 1)]
@@ -158,7 +158,7 @@ pub struct ChainLedgerSnapshot {
     pub governed_dacme: Option<crate::qvsp::DacmeRoster>,
 }
 
-impl QuantumTrustChain {
+impl Chain {
     /// Fallible canonical ledger snapshot export propagating `MtcDualTrackTiledStore` errors (`MT-01`).
     pub fn try_export_ledger_snapshot(&self) -> Result<ChainLedgerSnapshot, String> {
         let smt_snapshot = self.cert_registry.try_to_snapshot()?;
@@ -270,7 +270,7 @@ impl QuantumTrustChain {
     /// Exports a canonical CBOR-serializable snapshot of all persistent ledger state.
     pub fn export_ledger_snapshot(&self) -> ChainLedgerSnapshot {
         self.try_export_ledger_snapshot()
-            .expect("QuantumTrustChain::try_export_ledger_snapshot failed")
+            .expect("Chain::try_export_ledger_snapshot failed")
     }
 
     /// Restores ledger state from a persisted `ChainLedgerSnapshot` and verifies SMT-CT & Gas invariants.

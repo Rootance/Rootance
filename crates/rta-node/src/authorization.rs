@@ -3,10 +3,10 @@
 //! be against that exact ledger root. No historical Current database is assumed.
 use crate::{
     consensus_node::{
-        digest_bytes, verify_finalized_ancestry, FinalizedSimplexEntry, QtnSimplexBlock,
+        digest_bytes, verify_finalized_ancestry, FinalizedSimplexEntry, SimplexBlock,
     },
     mldsa_scheme::{MlDsa65PublicKey, MlDsa65Signature, MlDsa65SimplexScheme},
-    storage_engine::QtnVerifiableStateProof,
+    storage_engine::VerifiableStateProof,
 };
 use cbor2::Cbor;
 use commonware_cryptography::{
@@ -141,8 +141,8 @@ impl FreshnessChallenge {
         checkpoint: (u64, Hash),
         reports: &[HeadReport],
         entry: &FinalizedSimplexEntry,
-        suffix: &[QtnSimplexBlock],
-        genesis: &crate::consensus_node::QtnGenesisTemplate,
+        suffix: &[SimplexBlock],
+        genesis: &crate::consensus_node::GenesisTemplate,
     ) -> Result<VerifiedHead, String> {
         self.verify_candidate(scheme, chain, checkpoint, reports, entry, suffix, genesis)
     }
@@ -153,8 +153,8 @@ impl FreshnessChallenge {
         checkpoint: (u64, Hash),
         reports: &[HeadReport],
         entry: &FinalizedSimplexEntry,
-        suffix: &[QtnSimplexBlock],
-        genesis: &crate::consensus_node::QtnGenesisTemplate,
+        suffix: &[SimplexBlock],
+        genesis: &crate::consensus_node::GenesisTemplate,
     ) -> Result<VerifiedHead, String> {
         let validators = scheme.participants();
         let trust = genesis.trust.clone().ok_or("signed genesis required")?;
@@ -263,7 +263,7 @@ impl VerifiedHead {
     pub fn verify_receipt(
         &self,
         id: u64,
-        proof: &QtnVerifiableStateProof,
+        proof: &VerifiableStateProof,
     ) -> Result<ThresholdSyscallReceipt, String> {
         let key = receipt_state_key(id);
         let raw = proof
@@ -279,7 +279,7 @@ impl VerifiedHead {
     }
     pub(crate) fn lookup_optional(
         &self,
-        proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
+        proofs: &BTreeMap<Hash, VerifiableStateProof>,
         key: Hash,
     ) -> Result<Option<DecodedStateEntry>, String> {
         let proof = proofs.get(&key).ok_or("missing state proof")?;
@@ -291,7 +291,7 @@ impl VerifiedHead {
 
     pub(crate) fn lookup(
         &self,
-        proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
+        proofs: &BTreeMap<Hash, VerifiableStateProof>,
         key: Hash,
     ) -> Result<DecodedStateEntry, String> {
         self.lookup_optional(proofs, key)?
@@ -330,7 +330,7 @@ impl VerifiedHead {
 
     pub(crate) fn registered_master(
         &self,
-        proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
+        proofs: &BTreeMap<Hash, VerifiableStateProof>,
         call: &QueuedThresholdSyscall,
         usage: &rta_core::threshold::Accounting,
     ) -> Result<Option<rta_core::state_delta::VetKdMasterRecord>, String> {
@@ -357,7 +357,7 @@ impl VerifiedHead {
         &self,
         slot: rta_core::committee::ThresholdKeySlot,
         id: u64,
-        proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
+        proofs: &BTreeMap<Hash, VerifiableStateProof>,
     ) -> Result<(), String> {
         let DecodedStateEntry::CommitteeEpoch(state) = self.lookup(proofs, comm_state_key(slot))?
         else {
@@ -464,7 +464,7 @@ impl VerifiedHead {
         &self,
         call: &QueuedThresholdSyscall,
         global: &GlobalEconomicsState,
-        proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
+        proofs: &BTreeMap<Hash, VerifiableStateProof>,
     ) -> Result<(), String> {
         let e = call.execution().ok_or("missing execution")?;
         let spec = e.spec.as_ref().ok_or("missing signing order")?;
@@ -500,7 +500,7 @@ impl VerifiedHead {
         call: &QueuedThresholdSyscall,
         global: &GlobalEconomicsState,
         registered: Option<&VetKdMasterRecord>,
-        proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
+        proofs: &BTreeMap<Hash, VerifiableStateProof>,
     ) -> Result<(), String> {
         if matches!(call, QueuedThresholdSyscall::VetKdDerive { .. })
             && global
@@ -567,7 +567,7 @@ impl VerifiedHead {
         call_id: u64,
         issuer: &[u8; PK_BYTES],
         attestations: &[rta_core::pki_chain::DAcmeReplicaAttestation],
-        proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
+        proofs: &BTreeMap<Hash, VerifiableStateProof>,
         expected: Hash,
         require_lock: bool,
     ) -> Result<VerifiedOrder, String> {
@@ -590,7 +590,7 @@ impl VerifiedHead {
         call_id: u64,
         issuer: &[u8; PK_BYTES],
         attestations: &[rta_core::pki_chain::DAcmeReplicaAttestation],
-        proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
+        proofs: &BTreeMap<Hash, VerifiableStateProof>,
         expected: Hash,
         require_lock: bool,
         proposal: Option<&rta_core::threshold::Manifest>,
@@ -956,7 +956,7 @@ impl VerifiedHead {
     }
     fn verify_mandate(
         &self,
-        proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
+        proofs: &BTreeMap<Hash, VerifiableStateProof>,
         g: &GlobalEconomicsState,
         current: &rta_core::committee::CommitteeEpochState,
         rotation: Id,
@@ -994,7 +994,7 @@ impl VerifiedHead {
     }
     pub(crate) fn rotation(
         &self,
-        proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
+        proofs: &BTreeMap<Hash, VerifiableStateProof>,
         rotation: Id,
         local: &crate::signer_vault::SignerVaultData,
     ) -> Result<VerifiedRotation, String> {
@@ -1330,7 +1330,7 @@ fn rotated_roster_survives_restart_and_abort_restores_prior_epoch() {
 impl VerifiedHead {
     fn historical_record(
         &self,
-        proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
+        proofs: &BTreeMap<Hash, VerifiableStateProof>,
         id: Id,
     ) -> Result<rta_core::threshold_history::EvidenceRecord, String> {
         let DecodedStateEntry::ThresholdHistory(r) = self.lookup(proofs, history_state_key(&id))?
@@ -1346,7 +1346,7 @@ impl VerifiedHead {
 
     pub(crate) fn historical_delivery(
         &self,
-        proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
+        proofs: &BTreeMap<Hash, VerifiableStateProof>,
         anchor: Id,
         node: u32,
     ) -> Result<
@@ -1405,7 +1405,7 @@ impl VerifiedHead {
 
     pub(crate) fn historical_batch(
         &self,
-        proofs: &BTreeMap<Hash, QtnVerifiableStateProof>,
+        proofs: &BTreeMap<Hash, VerifiableStateProof>,
         anchor: Id,
     ) -> Result<
         (

@@ -6,9 +6,9 @@
 //!   zero signing nonce pools, zero `devnet_keys.cbor`).
 //! - Speaks Commonware `authenticated::lookup` P2P over [`pq_hybrid_upgrader`] (`X25519 +
 //!   FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65` mutual authentication + `ChaCha20-Poly1305`).
-//! - Persists canonical ledger state (`QtnStateDb` `current::ordered::variable::partitioned::p256`),
+//! - Persists canonical ledger state (`StateDb` `current::ordered::variable::partitioned::p256`),
 //!   dual-indexed compressed `BlockArchive`, and `BackwardFold` `BlockMmb` + `CtMmb` via the
-//!   four-pillar [`QtnStorageEngine`] parameterized over [`commonware_parallel::Rayon`].
+//!   four-pillar [`StorageEngine`] parameterized over [`commonware_parallel::Rayon`].
 //! - Serves read-only state/block/finality queries, `KeyValueProof` / `ExclusionProof` / `MMB`
 //!   verifiable proof endpoints, and Passkey-authenticated `POST /rpc/tx` over `--rpc-bind`.
 
@@ -36,7 +36,7 @@ use rta_node::{
     consensus_node::{
         spawn_backfill_actor, spawn_landmark_wots_actor, spawn_micro_batch_actor,
         spawn_qmdb_committer, start_simplex_engine_with_strategy, LandmarkWotsNodeConfig,
-        QtnConsensusState, QtnGenesisTemplate, QtnSimplexAutomaton, SimplexTimingConfig,
+        ConsensusState, GenesisTemplate, SimplexAutomaton, SimplexTimingConfig,
     },
     mldsa_scheme::{
         default_simplex_namespace, MlDsa65PrivateKey, MlDsa65PublicKey, MlDsa65SimplexScheme,
@@ -46,7 +46,7 @@ use rta_node::{
         CH_CONSENSUS_VOTES, CH_DACME, CH_LANDMARK_WOTS, CH_MEMPOOL_BATCH, CH_MPC_OFFLINE,
         CH_RESHARE, CH_SIGNING, CH_VETKD,
     },
-    storage_engine::{QtnStorageEngine, StorageProfile, DEFAULT_PRODUCTION_PAGE_CACHE_MB},
+    storage_engine::{StorageEngine, StorageProfile, DEFAULT_PRODUCTION_PAGE_CACHE_MB},
     validator_rpc::spawn_validator_rpc_server,
 };
 use std::collections::BTreeMap;
@@ -56,7 +56,7 @@ use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
 const USAGE: &str = "\
-rta-validator — Rootance L1 BFT Validator (Commonware Simplex ML-DSA-65 + Four-Pillar QtnStorageEngine)
+rta-validator — Rootance L1 BFT Validator (Commonware Simplex ML-DSA-65 + Four-Pillar StorageEngine)
 
 USAGE:
   rta-validator [OPTIONS]
@@ -66,7 +66,7 @@ OPTIONS:
   --p2p-bind <IP:PORT>             Authenticated PQ-hybrid P2P listen address (default: 127.0.0.1:26656)
   --rpc-bind <IP:PORT>             Validator HTTP RPC listen address (default: 127.0.0.1:26657)
   --peers <PK_HEX@IP:PORT,...>     Comma-separated validator committee peers (including self)
-  --data-dir <DIR>                 QtnStorageEngine + Simplex journal directory (default: ./rta-validator-data)
+  --data-dir <DIR>                 StorageEngine + Simplex journal directory (default: ./rta-validator-data)
   --mtc-trust <FILE>               Pin a local JSON CA and mirror roster (repeat for each track)
   --genesis <FILE>                  Quorum-signed public protocol 21 genesis (canonical CBOR)
   --g0-cutover <FILE>              Install an approved G0 envelope on the exact durable H-1
@@ -77,7 +77,7 @@ OPTIONS:
   --epoch <U64>                    Initial Simplex consensus epoch (default: 0)
   --page-cache-mb <MB>             Shared 16 KiB SLRU page cache budget in MiB (default: 256)
   --archive-mode                   Retain full genesis-to-tip immutable BlockArchive (disables 28-day validator pruning)
-  --threads <N>                    Rayon parallel worker threads for QtnStateDb/MMB merkleization & ML-DSA-65 batch verify
+  --threads <N>                    Rayon parallel worker threads for StateDb/MMB merkleization & ML-DSA-65 batch verify
   --verify-threshold-status        Verify a local CLI status proof on stdin and exit
   --print-pubkey                   Derive and print this validator's ML-DSA-65 public key hex & AccountId, then exit
                                    With --peers and QTN_LANDMARK_WOTS_SEED, also print the --epoch WOTS root
@@ -485,7 +485,7 @@ fn main() {
         }
     }
     let (template, genesis_chain) = if dev && genesis_file.is_none() {
-        let mut template = QtnGenesisTemplate::deterministic(
+        let mut template = GenesisTemplate::deterministic(
             &chain_id,
             0x51AB_0050,
             1_750_000_000_000,
@@ -597,7 +597,7 @@ fn main() {
     )
     .expect("local validator key must be in participant set");
 
-    let state = Arc::new(Mutex::new(QtnConsensusState::new(
+    let state = Arc::new(Mutex::new(ConsensusState::new(
         template.clone(),
         scheme.clone(),
     )));
@@ -664,7 +664,7 @@ fn main() {
 
         let mtc_tile_dir = std::path::PathBuf::from(&data_dir_display).join("mtc_tiles");
         // The partition prefix names existing on-disk state, not the binary.
-        let mut store = QtnStorageEngine::open_with_mtc_dir(
+        let mut store = StorageEngine::open_with_mtc_dir(
             context.child("store"),
             "qtn-validator",
             rayon.clone(),
@@ -673,7 +673,7 @@ fn main() {
         )
         .await
         .unwrap_or_else(|e| {
-            eprintln!("error: failed to open QtnStorageEngine in {data_dir_display}: {e}");
+            eprintln!("error: failed to open StorageEngine in {data_dir_display}: {e}");
             std::process::exit(1);
         });
 
@@ -707,7 +707,7 @@ fn main() {
                     stop_for_upgrade(id);
                 }
                 println!(
-                    "rta-validator recovered QtnStorageEngine state at height #{} | state_root={}",
+                    "rta-validator recovered StorageEngine state at height #{} | state_root={}",
                     anchor.height,
                     hex::encode(*anchor.state_root),
                 );
@@ -731,13 +731,13 @@ fn main() {
                     .seed_genesis_if_empty(&genesis_chain, genesis_digest_bytes)
                     .await
                     .unwrap_or_else(|e| {
-                        eprintln!("error: failed to seed genesis state into QtnStorageEngine: {e}");
+                        eprintln!("error: failed to seed genesis state into StorageEngine: {e}");
                         std::process::exit(1);
                     });
             }
             Err(e) => {
                 eprintln!(
-                    "error: failed to restore QtnStorageEngine from {data_dir_display} (corrupt or incompatible storage, preserve the original directory for investigation): {e}"
+                    "error: failed to restore StorageEngine from {data_dir_display} (corrupt or incompatible storage, preserve the original directory for investigation): {e}"
                 );
                 std::process::exit(1);
             }
@@ -760,7 +760,7 @@ fn main() {
                 wots_rx,
             );
         }
-        let automaton = QtnSimplexAutomaton::new(Arc::clone(&state), bf_tx, Some(archive_tx))
+        let automaton = SimplexAutomaton::new(Arc::clone(&state), bf_tx, Some(archive_tx))
             .with_slot_timer(context.child("slot_timer"));
         let _backfill = spawn_backfill_actor(context.child("backfill"), automaton.clone(), bf_rx);
         let _micro_batch = spawn_micro_batch_actor(

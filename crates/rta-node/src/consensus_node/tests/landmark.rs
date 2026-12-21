@@ -78,14 +78,14 @@ fn wave_l1_3_hot_auth_pruning_landmark_wots_stark_and_cold_catchup_from_genesis(
             .collect();
         let pinned_wots_root = wots_cfgs[0].wots_validator_set_root;
 
-        // Boot Validator 0 with real `QtnStorageEngine` + `spawn_qmdb_committer` + `spawn_backfill_actor` + `spawn_landmark_wots_actor`.
-        let val0_state = Arc::new(Mutex::new(QtnConsensusState::new(
+        // Boot Validator 0 with real `StorageEngine` + `spawn_qmdb_committer` + `spawn_backfill_actor` + `spawn_landmark_wots_actor`.
+        let val0_state = Arc::new(Mutex::new(ConsensusState::new(
             template.clone(),
             schemes[0].clone(),
         )));
         val0_state.lock().unwrap().set_finalized_log_cap(2);
         let val0_store =
-            QtnStorageEngine::open_simulation(context.child("val0_store"), "val0")
+            StorageEngine::open_simulation(context.child("val0_store"), "val0")
                 .await
                 .unwrap();
         let (val0_arch_tx, val0_arch_rx) = futures::channel::mpsc::unbounded();
@@ -95,7 +95,7 @@ fn wave_l1_3_hot_auth_pruning_landmark_wots_stark_and_cold_catchup_from_genesis(
             Arc::clone(&val0_state),
             val0_arch_rx,
         );
-        let val0_auto = QtnSimplexAutomaton::new(
+        let val0_auto = SimplexAutomaton::new(
             Arc::clone(&val0_state),
             val0_bf_tx,
             Some(val0_arch_tx.clone()),
@@ -460,7 +460,7 @@ fn wave_l1_3_hot_auth_pruning_landmark_wots_stark_and_cold_catchup_from_genesis(
         lm.verify_header_inclusion(&lm.header, &path).unwrap();
 
         // Now boot a fresh Validator 3 at height 0 (with `pinned_wots_root`) and trigger catch-up from Validator 0!
-        let val3_state = Arc::new(Mutex::new(QtnConsensusState::new(
+        let val3_state = Arc::new(Mutex::new(ConsensusState::new(
             template.clone(),
             schemes[3].clone(),
         )));
@@ -469,7 +469,7 @@ fn wave_l1_3_hot_auth_pruning_landmark_wots_stark_and_cold_catchup_from_genesis(
             .unwrap()
             .set_wots_validator_set_root(pinned_wots_root);
         let val3_store =
-            QtnStorageEngine::open_simulation(context.child("val3_store"), "val3")
+            StorageEngine::open_simulation(context.child("val3_store"), "val3")
                 .await
                 .unwrap();
         let (val3_arch_tx, val3_arch_rx) = futures::channel::mpsc::unbounded();
@@ -479,7 +479,7 @@ fn wave_l1_3_hot_auth_pruning_landmark_wots_stark_and_cold_catchup_from_genesis(
             Arc::clone(&val3_state),
             val3_arch_rx,
         );
-        let val3_auto = QtnSimplexAutomaton::new(
+        let val3_auto = SimplexAutomaton::new(
             Arc::clone(&val3_state),
             val3_bf_tx,
             Some(val3_arch_tx.clone()),
@@ -489,7 +489,7 @@ fn wave_l1_3_hot_auth_pruning_landmark_wots_stark_and_cold_catchup_from_genesis(
         // Announce block #35 (> MAX_BACKWARD_WALK_BLOCKS = 32 ahead of 0) so Validator 3 triggers `RequestFinalized`!
         val0_auto.send_backfill(
             Recipients::One(pks[3].clone()),
-            &QtnBackfillMessage::AnnounceBlock {
+            &BackfillMessage::AnnounceBlock {
                 block: blk35.unwrap(),
             },
         );

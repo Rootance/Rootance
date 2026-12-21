@@ -265,7 +265,7 @@ pub(crate) fn parse_chain_beacon_round_scope(chain_id: &str, enforced_scope: &st
     inner.strip_prefix("beacon-round:")?.parse::<u64>().ok()
 }
 
-impl QuantumTrustChain {
+impl Chain {
     /// Configures a deterministic single-host proposer RANDAO master seed from a 32-byte genesis
     /// secret seed so single-host `rta-core --serve` blocks carry verified RANDAO seals and advance
     /// `fast_beacon` across restarts.

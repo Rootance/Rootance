@@ -129,7 +129,7 @@ QMDB proofs for accounts, certificates and arbitrary state keys also support the
 
 ### 3.4 Cold/Hot Split Storage & Zero-Deadlock Cold Catch-Up
 
-`QtnStorageEngine` splits block persistence across three coordinated stores:
+`StorageEngine` splits block persistence across three coordinated stores:
 
 1. **`ColdCanonicalArchive`**: zstd-compressed witness-stripped `StoredCanonicalBlock`s (`92%–96%` smaller);
 2. **`PrunableAuthArchive`**: 24-hour sliding hot window (`43,200` blocks) of per-block `MlDsa65Certificate`s and `DetachedWitnessBundle`s, strictly clamped to `<= max_landmark_covered_height + 1` so unanchored tip blocks are never pruned prematurely;
@@ -156,7 +156,7 @@ sequenceDiagram
     G->>B: "Parallel copy arms 250 ms silent watch timer"
     P->>N: "50 ms flush -> 1 MicroBatch broadcast on CH_MEMPOOL_BATCH (lock-free Rayon sig verify)"
     Note over B: "Sees tx_id in Primary's MicroBatch within 250 ms -> drops silently (0 duplicate broadcasts!)\nBroadcasts failover MicroBatch only if Primary is offline or censoring"
-    Note over N: "During 100-250 ms Notarize vote-aggregation RTT on parent block:\nBackground prebuild worker runs single-pass MapSavepoint filter + speculative QtnStateDb merkleization!"
+    Note over N: "During 100-250 ms Notarize vote-aggregation RTT on parent block:\nBackground prebuild worker runs single-pass MapSavepoint filter + speculative StateDb merkleization!"
     N->>P: "On propose(): ~0 ms emission of ~1.35 KB CompactProposal (54 B MicroBatchSliceRef bitmasks)"
 ```
 
@@ -165,10 +165,10 @@ sequenceDiagram
    - `primary` flushes a `MicroBatch` every `50 ms` while `backup` watches silently for `250 ms` (**zero duplicate network broadcasts** in steady state; automatic censorship-resistant failover if `primary` stays silent);
    - Because peers already hold pre-verified micro-batches in `VerifiedBatchStore`, the Leader broadcasts a **`~1.35 KB` `CompactProposal`** referencing `54-byte` `MicroBatchSliceRef` bitmasks (with non-blocking background pulls if any slice is missing).
 2. **Lock-Free `ChainAuthSnapshot` Parallel Verification & Single-Pass 3-State `MapSavepoint`**:
-   - Each finalized block publishes an $O(|\Delta| \log A)$ persistent red-black-tree `ChainAuthSnapshot` (`rpds`) so RPC and micro-batch threads verify `ML-DSA-65`, `RegisterAccount` PoP, and `dACME` signatures on `Rayon` worker cores completely **outside** `Mutex<QtnConsensusState>`;
+   - Each finalized block publishes an $O(|\Delta| \log A)$ persistent red-black-tree `ChainAuthSnapshot` (`rpds`) so RPC and micro-batch threads verify `ML-DSA-65`, `RegisterAccount` PoP, and `dACME` signatures on `Rayon` worker cores completely **outside** `Mutex<ConsensusState>`;
    - Inside the consensus lock, generic 3-state `MapSavepoint`s filter up to `1,024` user transactions and gateway orders in a **single $O(K)$ in-memory pass** (rolling back individual failing transactions in microseconds without re-running the batch).
 3. **Zero-Latency Next-Leader Vote-Window Pre-Building (`PrebuiltNextProposal`)**:
-   - Under Commonware `simplex` `RoundRobin` election, the scheduled `view + 1` Leader uses the `100–250 ms` parent vote-aggregation RTT window to pre-execute its `MapSavepoint` filter and speculative `QtnStorageEngine` merkleization on an off-vote background worker — emitting `CompactProposal` in **`~0 ms`** as soon as `propose()` fires.
+   - Under Commonware `simplex` `RoundRobin` election, the scheduled `view + 1` Leader uses the `100–250 ms` parent vote-aggregation RTT window to pre-execute its `MapSavepoint` filter and speculative `StorageEngine` merkleization on an off-vote background worker — emitting `CompactProposal` in **`~0 ms`** as soon as `propose()` fires.
 
 ---
 

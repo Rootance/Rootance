@@ -24,7 +24,7 @@ use crate::poseidon::{
 };
 use crate::secret_trace::{permutation_rows_koala16, P2_KOALA16_NUM_COLS};
 use crate::stark_config::{
-    public_stark_config, QtnPublicStarkProof, Val, ZkStarkProofV3, AIR_ID_FINALITY_AGGREGATE,
+    public_stark_config, PublicStarkProof, Val, ZkStarkProofV3, AIR_ID_FINALITY_AGGREGATE,
 };
 use crate::threshold::strict_postcard;
 use cbor2::Cbor;
@@ -1708,7 +1708,7 @@ fn seal_finality_stark_proof(
     let config = public_stark_config();
     let air = FinalityAggregateAir::new();
     let pi = params.to_public_values();
-    let proof: QtnPublicStarkProof = prove(config, &air, trace, &pi)
+    let proof: PublicStarkProof = prove(config, &air, trace, &pi)
         .map_err(|e| format!("FINALITY_STARK_PROVE_FAILED: {e:?}"))?;
     let fri_proof_bytes =
         postcard::to_allocvec(&proof).map_err(|e| format!("FINALITY_PROOF_ENCODE_FAILED: {e}"))?;
@@ -1806,7 +1806,7 @@ pub fn verify_finality_aggregate(
     {
         return Err("FINALITY_PUBLIC_VALUES_DIGEST_MISMATCH".into());
     }
-    let proof: QtnPublicStarkProof = strict_postcard(&env.stark_proof.fri_proof_bytes)
+    let proof: PublicStarkProof = strict_postcard(&env.stark_proof.fri_proof_bytes)
         .map_err(|e| format!("FINALITY_PROOF_DECODE_FAILED: {e}"))?;
     let config = public_stark_config();
     let air = FinalityAggregateAir::new();

@@ -531,7 +531,7 @@ struct GatewayWalFrameCbor {
 
 pub(super) fn replay_gateway_wal_if_exists(
     dir: &Path,
-    chain: &mut QuantumTrustChain,
+    chain: &mut Chain,
     snap: &mut GatewayPersistentSnapshot,
 ) -> Result<(), String> {
     let wal_path = gateway_wal_path(dir);

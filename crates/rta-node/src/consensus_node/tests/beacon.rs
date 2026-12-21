@@ -65,7 +65,7 @@ fn proposer_builds_ephemeral_seeds_and_orders_beacon_pool_ops() {
         val_pk.clone(),
         derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, val_pk.as_array(), 0),
     )]);
-    let template = QtnGenesisTemplate::deterministic(
+    let template = GenesisTemplate::deterministic(
         rta_core::chain_kernel::DEFAULT_CHAIN_ID,
         0x4343,
         1_750_000_000_000,
@@ -116,7 +116,7 @@ fn proposer_builds_ephemeral_seeds_and_orders_beacon_pool_ops() {
     let randao = [7u8; 32];
     let next_ts = chain.last_block_timestamp_ms + 2_000;
     let mut cache = None;
-    let op = QtnConsensusState::maybe_build_beacon_seed_sysop(
+    let op = ConsensusState::maybe_build_beacon_seed_sysop(
         &randao,
         None,
         &mut cache,
@@ -157,7 +157,7 @@ fn proposer_builds_ephemeral_seeds_and_orders_beacon_pool_ops() {
     let (sk, _) =
         reconstruct_beacon_round_secret(&chain.chain_id, &manifest, &pk, &pk_proof, &reveals, &auth_pks)
             .unwrap();
-    let expected = QtnConsensusState::beacon_validator_seed(&randao, &chain, user, next_round);
+    let expected = ConsensusState::beacon_validator_seed(&randao, &chain, user, next_round);
     assert_eq!(
         beacon_pke_decrypt(&chain.chain_id, &pk, &sk, ephemeral_ciphertext).unwrap(),
         *expected
@@ -186,7 +186,7 @@ fn proposer_builds_ephemeral_seeds_and_orders_beacon_pool_ops() {
         Arc::new(settle(next_round)),
         Arc::new(register.clone()),
     ];
-    let ops = QtnConsensusState::beacon_pool_ops_for(&chain, &pool, 77, 1_234);
+    let ops = ConsensusState::beacon_pool_ops_for(&chain, &pool, 77, 1_234);
     assert_eq!(ops.len(), 2);
     assert!(matches!(
         &ops[0],
@@ -195,7 +195,7 @@ fn proposer_builds_ephemeral_seeds_and_orders_beacon_pool_ops() {
     ));
     assert_eq!(ops[1], register);
     // Without a settlement in the same block, switching now would drop coverage of the round.
-    assert!(QtnConsensusState::beacon_pool_ops_for(&chain, &[Arc::new(register)], 77, 1_234)
+    assert!(ConsensusState::beacon_pool_ops_for(&chain, &[Arc::new(register)], 77, 1_234)
         .is_empty());
     assert_eq!(beacon_op_rank(&settle(next_round)), Some(0));
 }
@@ -211,7 +211,7 @@ fn submit_beacon_op_rejects_unverified_multimaster_and_round_squatting() {
     use rta_core::state_delta::{beacon_batch_state_key, BeaconNamespaceEntry, VetKdMasterRecord};
 
     let (template, schemes) = four_validator_setup(0x51);
-    let mut st = QtnConsensusState::new(template, schemes[0].clone());
+    let mut st = ConsensusState::new(template, schemes[0].clone());
 
     // Install a 2-of-4 vetKD committee and active batch 1 covering rounds [1, 5).
     let mut l2_seeds = BTreeMap::new();
@@ -437,10 +437,10 @@ fn submit_beacon_op_rejects_unverified_multimaster_and_round_squatting() {
     );
     assert!(beacon_pool_keep(&pool, 3, 1).is_err());
     // P0-A: Unverified multi-master ops MUST be rejected before admission.
-    assert!(QtnConsensusState::submit_beacon_op(&state, bogus_master).is_err());
-    assert!(QtnConsensusState::submit_beacon_op(&state, bogus_transition).is_err());
-    assert!(QtnConsensusState::submit_beacon_op(&state, bogus_handover).is_err());
-    assert!(QtnConsensusState::submit_beacon_op(&state, bad_epoch_batch).is_err());
+    assert!(ConsensusState::submit_beacon_op(&state, bogus_master).is_err());
+    assert!(ConsensusState::submit_beacon_op(&state, bogus_transition).is_err());
+    assert!(ConsensusState::submit_beacon_op(&state, bogus_handover).is_err());
+    assert!(ConsensusState::submit_beacon_op(&state, bad_epoch_batch).is_err());
 
     // P0-B: Historical round-1 key replayed with outer `round = 2` MUST NOT squat round 2!
     let squat_round2 = SystemOp::SettleEphemeralBeaconRound {
@@ -453,7 +453,7 @@ fn submit_beacon_op_rejects_unverified_multimaster_and_round_squatting() {
         sk_e_packed: sk1.pack_e().into(),
     };
     assert_eq!(
-        QtnConsensusState::submit_beacon_op(&state, squat_round2).unwrap_err(),
+        ConsensusState::submit_beacon_op(&state, squat_round2).unwrap_err(),
         "BEACON_PK_ROUND_MISMATCH"
     );
     // Future round 3 cannot be squatted while round 2 is active.
@@ -466,7 +466,7 @@ fn submit_beacon_op_rejects_unverified_multimaster_and_round_squatting() {
         sk_s_packed: sk3.pack_s().into(),
         sk_e_packed: sk3.pack_e().into(),
     };
-    assert!(QtnConsensusState::submit_beacon_op(&state, future_round3)
+    assert!(ConsensusState::submit_beacon_op(&state, future_round3)
         .unwrap_err()
         .starts_with("BEACON_ROUND_MISMATCH"));
 
@@ -484,12 +484,12 @@ fn submit_beacon_op_rejects_unverified_multimaster_and_round_squatting() {
         sk_e_packed: sk2.pack_e().into(),
     };
     assert_eq!(
-        QtnConsensusState::submit_beacon_op(&state, real_round2.clone()).unwrap(),
+        ConsensusState::submit_beacon_op(&state, real_round2.clone()).unwrap(),
         true
     );
     assert_eq!(state.lock().unwrap().beacon_op_revision, 1);
     assert_eq!(
-        QtnConsensusState::submit_beacon_op(&state, real_round2).unwrap(),
+        ConsensusState::submit_beacon_op(&state, real_round2).unwrap(),
         false
     );
     assert_eq!(state.lock().unwrap().beacon_op_revision, 1);
@@ -502,7 +502,7 @@ fn ephemeral_seed_cache_and_same_block_switch_respect_batch_id() {
 
     let val_pk = MlDsa65PrivateKey::from_seed_bytes([0x52; 32]).public_key();
     let val_acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, val_pk.as_array(), 0);
-    let template = QtnGenesisTemplate::deterministic(
+    let template = GenesisTemplate::deterministic(
         rta_core::chain_kernel::DEFAULT_CHAIN_ID,
         0x5252,
         1_750_000_000_000,
@@ -565,7 +565,7 @@ fn ephemeral_seed_cache_and_same_block_switch_respect_batch_id() {
     let mut cache = None;
 
     // 1. Seed built & cached under batch 1.
-    let op1 = QtnConsensusState::maybe_build_beacon_seed_sysop(
+    let op1 = ConsensusState::maybe_build_beacon_seed_sysop(
         &randao,
         None,
         &mut cache,
@@ -583,7 +583,7 @@ fn ephemeral_seed_cache_and_same_block_switch_respect_batch_id() {
 
     // 2. Same-block switch to batch 2 (covering `next_round`) MUST NOT reuse stale batch-1
     //    cache; it must re-encrypt under batch 2!
-    let op2 = QtnConsensusState::maybe_build_beacon_seed_sysop_with_batch(
+    let op2 = ConsensusState::maybe_build_beacon_seed_sysop_with_batch(
         &randao,
         None,
         &mut cache,
@@ -601,7 +601,7 @@ fn ephemeral_seed_cache_and_same_block_switch_respect_batch_id() {
     ));
 
     // 3. Same-block switch to a batch starting after `next_round` emits NO conflicting seed.
-    assert!(QtnConsensusState::maybe_build_beacon_seed_sysop_with_batch(
+    assert!(ConsensusState::maybe_build_beacon_seed_sysop_with_batch(
         &randao,
         None,
         &mut cache,

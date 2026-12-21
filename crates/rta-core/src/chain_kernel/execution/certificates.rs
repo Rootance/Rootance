@@ -7,7 +7,7 @@ pub(super) struct Plan {
     x509_signer_quorum: Vec<NodeId>,
 }
 
-impl QuantumTrustChain {
+impl Chain {
     pub(super) fn plan_certificates(
         &self,
         ctx: &TxContext<'_>,

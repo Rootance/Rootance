@@ -2,7 +2,7 @@
 //! supplies the inputs needed to connect that root to a Simplex certificate.
 use crate::{
     consensus_node::{
-        digest_bytes, verify_finalized_ancestry, FinalizedSimplexEntry, QtnSimplexBlock,
+        digest_bytes, verify_finalized_ancestry, FinalizedSimplexEntry, SimplexBlock,
     },
     mldsa_scheme::{MlDsa65Certificate, MlDsa65SimplexScheme},
 };
@@ -24,7 +24,7 @@ pub struct FinalityPacket {
     #[cbor(key = 1)]
     version: u8,
     #[cbor(key = 2)]
-    block: QtnSimplexBlock,
+    block: SimplexBlock,
     #[cbor(key = 3)]
     summary: FinalizedBlockSummary,
     #[cbor(key = 4)]
@@ -82,7 +82,7 @@ impl FinalityPacket {
         scheme: &MlDsa65SimplexScheme,
         chain: &str,
         height: u64,
-        suffix: &[QtnSimplexBlock],
+        suffix: &[SimplexBlock],
     ) -> Result<FinalizedSimplexEntry, String> {
         let packet: Self = rta_zk::threshold::decode(bytes, MAX_FINALITY_PACKET)?;
         let b = packet.block;
@@ -214,7 +214,7 @@ pub fn verify_status_bundle(j: &serde_json::Value) -> Result<serde_json::Value, 
     let path = suffix
         .iter()
         .map(|s| rta_zk::threshold::decode(&raw(s)?, 4 * 1024 * 1024))
-        .collect::<Result<Vec<QtnSimplexBlock>, String>>()?;
+        .collect::<Result<Vec<SimplexBlock>, String>>()?;
     let chain = j["chain"]
         .as_str()
         .filter(|c| !c.is_empty())
@@ -225,7 +225,7 @@ pub fn verify_status_bundle(j: &serde_json::Value) -> Result<serde_json::Value, 
         .ok_or("invalid call id")?;
     let h = j["height"].as_u64().ok_or("missing height")?;
     let entry = FinalityPacket::verify(&raw(&j["packet"])?, &scheme, chain, h, &path)?;
-    let proof: crate::storage_engine::QtnVerifiableStateProof =
+    let proof: crate::storage_engine::VerifiableStateProof =
         rta_zk::threshold::decode(&raw(&j["proof"])?, 2 * 1024 * 1024)?;
     let key = match j["kind"].as_str() {
         Some("pending") => syscall_state_key(id),

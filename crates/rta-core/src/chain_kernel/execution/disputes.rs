@@ -6,7 +6,7 @@ pub(super) struct Plan {
     verified_fraud_proof_key: Option<(ThresholdKeySlot, u64, u32, AccountId)>,
 }
 
-impl QuantumTrustChain {
+impl Chain {
     pub(super) fn plan_disputes(
         &self,
         ctx: &TxContext<'_>,

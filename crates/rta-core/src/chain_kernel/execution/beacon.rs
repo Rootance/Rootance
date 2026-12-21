@@ -5,7 +5,7 @@ pub(super) struct Plan {
     verified_vetkd_refund_due: bool,
 }
 
-impl QuantumTrustChain {
+impl Chain {
     pub(super) fn plan_beacon(
         &self,
         ctx: &TxContext<'_>,

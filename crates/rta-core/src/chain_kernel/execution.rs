@@ -54,7 +54,7 @@ struct BeaconProgress {
     start_slot: u64,
 }
 
-impl QuantumTrustChain {
+impl Chain {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn execute_tx_block_stage123_inner(

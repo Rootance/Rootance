@@ -1,6 +1,6 @@
 //! On-chain identity registry: who may bind which identity URI.
 //!
-//! A single registry in `QuantumTrustChain` is used by every path that binds an identity URI to
+//! A single registry in `Chain` is used by every path that binds an identity URI to
 //! an account: `RegisterMtcCert` transactions, `/pki/iccsa/{register,rotate}`, ACME `dns:`
 //! bindings and Track B URI SANs. The rules:
 //!

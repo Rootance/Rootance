@@ -18,9 +18,9 @@
 //!        pk-only `HighBits` check) + `RespondSigningDispute` carrying a real **Plonky3
 //!        `SignDisputeAir` STARK proof** + `COSE_Sign1` `WirePairwiseMaskOpening`.
 //!     Links for `idx 60..64` then heal; partitioned validators catch up with **zero forks**.
-//!   - Wave 3 (**Cold Restart from `QtnStorageEngine`**): validator `idx 21` crashes and reopens its
-//!     persisted four-pillar `QtnStorageEngine` partition, verifying byte-identical height, `V8`
-//!     `QtnStateDb::root()` (`KeyValueProof` + `ExclusionProof`), `BlockMmb` inclusion proof, and
+//!   - Wave 3 (**Cold Restart from `StorageEngine`**): validator `idx 21` crashes and reopens its
+//!     persisted four-pillar `StorageEngine` partition, verifying byte-identical height, `V8`
+//!     `StateDb::root()` (`KeyValueProof` + `ExclusionProof`), `BlockMmb` inclusion proof, and
 //!     slashed balances while all honest bonds remain untouched.
 //! - **13 L2 Signers (`9-of-13` Committee Full Adversarial Lifecycle)**:
 //!   - Malicious `SubmitReshareDealing` (valid Plonky3 `ReshareDealAir` proof paired with a
@@ -35,7 +35,7 @@
 
 use crate::consensus_node::{
     spawn_backfill_actor, spawn_qmdb_committer, start_simplex_engine,
-    verify_finalized_simplex_entry, QtnConsensusState, QtnGenesisTemplate, QtnSimplexAutomaton,
+    verify_finalized_simplex_entry, ConsensusState, GenesisTemplate, SimplexAutomaton,
     SimplexTimingConfig,
 };
 use crate::mldsa_scheme::{
@@ -44,7 +44,7 @@ use crate::mldsa_scheme::{
 use crate::pq_transport::{
     CH_BACKFILL, CH_CONSENSUS_CERTS, CH_CONSENSUS_RESOLVER, CH_CONSENSUS_VOTES,
 };
-use crate::storage_engine::QtnStorageEngine;
+use crate::storage_engine::StorageEngine;
 use commonware_codec::{DecodeExt, Encode};
 use commonware_consensus::simplex::types::{Notarize, Proposal, Vote};
 use commonware_cryptography::{sha256::Digest as Sha256Digest, Signer as _};
@@ -175,7 +175,7 @@ pub struct ChaosFixtures {
     participants: Set<MlDsa65PublicKey>,
     l1_acct_vec: Vec<AccountId>,
     l2_accts: Vec<AccountId>,
-    template: QtnGenesisTemplate,
+    template: GenesisTemplate,
     genesis_digest: Sha256Digest,
     disp_bundle_id: u64,
     mask_forgery_tx: rta_core::chain_kernel::SignedPasskeyTx,
@@ -237,7 +237,7 @@ pub fn build_chaos_fixtures(seed: u64) -> Box<ChaosFixtures> {
         l2_kem_eks.push(ek.into_bytes().to_vec());
     }
 
-    let mut template = QtnGenesisTemplate::deterministic(
+    let mut template = GenesisTemplate::deterministic(
         DEFAULT_CHAIN_ID,
         seed ^ 0x9717_0064,
         1_750_000_000_000,
@@ -700,8 +700,8 @@ pub fn run_64_l1_13_l2_byzantine_chaos_with_fixtures(
             byz_v_rx,
         );
 
-        let mut states: BTreeMap<usize, Arc<Mutex<QtnConsensusState>>> = BTreeMap::new();
-        let mut automatons: BTreeMap<usize, QtnSimplexAutomaton<_>> = BTreeMap::new();
+        let mut states: BTreeMap<usize, Arc<Mutex<ConsensusState>>> = BTreeMap::new();
+        let mut automatons: BTreeMap<usize, SimplexAutomaton<_>> = BTreeMap::new();
         let mut val21_handles: Option<(Handle<()>, Handle<()>, Handle<()>)> = None;
 
         for i in 21..N_L1 {
@@ -718,7 +718,7 @@ pub fn run_64_l1_13_l2_byzantine_chaos_with_fixtures(
                 l1_sks[i].clone(),
             )
             .unwrap();
-            let state = Arc::new(Mutex::new(QtnConsensusState::new(
+            let state = Arc::new(Mutex::new(ConsensusState::new(
                 template.clone(),
                 scheme.clone(),
             )));
@@ -726,7 +726,7 @@ pub fn run_64_l1_13_l2_byzantine_chaos_with_fixtures(
             let (commit_opt, committer_handle) = if i == 21 || i == 60 {
                 let (c_tx, c_rx) = futures::channel::mpsc::unbounded();
                 let store =
-                    QtnStorageEngine::open_simulation(vctx.child("store"), &format!("chaos-val-{i}"))
+                    StorageEngine::open_simulation(vctx.child("store"), &format!("chaos-val-{i}"))
                         .await
                         .unwrap();
                 let h = spawn_qmdb_committer(
@@ -740,7 +740,7 @@ pub fn run_64_l1_13_l2_byzantine_chaos_with_fixtures(
                 (None, None)
             };
 
-            let mut automaton = QtnSimplexAutomaton::new(Arc::clone(&state), bf_tx, commit_opt);
+            let mut automaton = SimplexAutomaton::new(Arc::clone(&state), bf_tx, commit_opt);
             if i == 21 || i == 60 {
                 automaton = automaton.with_observer_only_archive();
             }
@@ -838,11 +838,11 @@ pub fn run_64_l1_13_l2_byzantine_chaos_with_fixtures(
                 l1_sks[r].clone(),
             )
             .unwrap();
-            let state = Arc::new(Mutex::new(QtnConsensusState::new(
+            let state = Arc::new(Mutex::new(ConsensusState::new(
                 template.clone(),
                 scheme.clone(),
             )));
-            let automaton = QtnSimplexAutomaton::new(Arc::clone(&state), bf_tx, None);
+            let automaton = SimplexAutomaton::new(Arc::clone(&state), bf_tx, None);
             spawn_backfill_actor(vctx.child("backfill"), automaton.clone(), bf_rx);
             start_simplex_engine(
                 vctx.child("engine"),
@@ -1058,9 +1058,9 @@ pub fn run_64_l1_13_l2_byzantine_chaos_with_fixtures(
         context.sleep(Duration::from_millis(50)).await;
 
         let reopened =
-            QtnStorageEngine::open_simulation(context.child("val21_cold_restart"), "chaos-val-21")
+            StorageEngine::open_simulation(context.child("val21_cold_restart"), "chaos-val-21")
                 .await
-                .expect("cold restart reopen four-pillar QtnStorageEngine for val-21");
+                .expect("cold restart reopen four-pillar StorageEngine for val-21");
         let mut restored_chain = template
             .instantiate_chain(&template.genesis_snapshot)
             .expect("instantiate base chain for cold restart");
@@ -1068,7 +1068,7 @@ pub fn run_64_l1_13_l2_byzantine_chaos_with_fixtures(
             .restore_chain_state(&mut restored_chain)
             .await
             .unwrap()
-            .expect("QtnStateDb CommitAnchor must survive cold restart");
+            .expect("StateDb CommitAnchor must survive cold restart");
         assert!(anchor.height >= heal_target as u64);
         assert_eq!(restored_chain.height, anchor.height);
         assert_eq!(
@@ -1086,7 +1086,7 @@ pub fn run_64_l1_13_l2_byzantine_chaos_with_fixtures(
             .await
             .expect("Block #1 MMB inclusion proof must exist after cold restart");
         let mmb_root = reopened.block_mmb_root().expect("block MMB root");
-        let mmb_ok = QtnStorageEngine::<deterministic::Context>::verify_mmb_inclusion(
+        let mmb_ok = StorageEngine::<deterministic::Context>::verify_mmb_inclusion(
             &mmb_proof,
             0,
             &crate::consensus_node::digest_bytes(&ref_entries[0].digest),

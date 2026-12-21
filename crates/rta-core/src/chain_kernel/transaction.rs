@@ -1709,7 +1709,7 @@ pub fn sign_passkey_tx_for_chain(
 ///
 /// Updated incrementally in `O(|StateDelta.accounts| log A)` on block finalization so RPC worker
 /// threads and `MicroBatchActor` verify `ML-DSA-65`, `ES256`, `RegisterAccount` PoP, and `dACME`
-/// replica attestations completely outside `Mutex<QtnConsensusState>`.
+/// replica attestations completely outside `Mutex<ConsensusState>`.
 #[derive(Clone, Debug)]
 pub struct ChainAuthSnapshot {
     reveals: crate::qvsp::RevealIndex,
@@ -1722,7 +1722,7 @@ pub struct ChainAuthSnapshot {
 }
 
 impl ChainAuthSnapshot {
-    pub fn from_chain(chain: &QuantumTrustChain) -> Self {
+    pub fn from_chain(chain: &Chain) -> Self {
         let mut accounts = rpds::RedBlackTreeMapSync::new_sync();
         for (id, acct) in chain.accounts.iter() {
             accounts.insert_mut(*id, Arc::new(acct.clone()));
@@ -1810,7 +1810,7 @@ impl ChainAuthSnapshot {
         let q4 = self
             .qvsp
             .and_then(|q| q.q4_at(self.height.saturating_add(1)));
-        let alg = QuantumTrustChain::verify_signature_at(&self.chain_id, acct, tx, &digest, q4)?;
+        let alg = Chain::verify_signature_at(&self.chain_id, acct, tx, &digest, q4)?;
         if let SystemPrimitivePayload::DeriveVetKdByKey {
             scope,
             app_read_deps,
@@ -1934,7 +1934,7 @@ impl ChainAuthSnapshot {
                         MAX_DACME_ATTESTATIONS_PER_TX
                     ));
                 }
-                QuantumTrustChain::validate_dacme_witnesses(
+                Chain::validate_dacme_witnesses(
                     &self.dacme_attestor_pks,
                     dacme_attestations,
                 )?;
@@ -1969,7 +1969,7 @@ impl ChainAuthSnapshot {
     }
 }
 
-impl QuantumTrustChain {
+impl Chain {
     /// Verifies tx `chain_id`, credential binding, **`pq_lock` quantum ratchet**, and
     /// `COSE_Sign1` cryptographic signature against `acct` without checking sequential `tx.nonce`
     /// (allowing parallel pre-verification of multi-tx sender pipelines).

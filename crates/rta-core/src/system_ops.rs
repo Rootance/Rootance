@@ -4,13 +4,13 @@
 //! certificate records written by ACME / ICCSA, identity-registry bindings, ACME revocations and
 //! ACME `keyChange` credential rotation.
 //!
-//! The gateway never writes ledger state directly. It calls [`QuantumTrustChain::apply_system_op`]
+//! The gateway never writes ledger state directly. It calls [`Chain::apply_system_op`]
 //! (or passes operations to `settle_gateway_operation`, which applies them atomically with the
 //! fee), which validates and applies the operation and appends it to the pending journal. The
 //! next sealed block carries the journal verbatim (`FinalizedPublicBlock::system_ops`) and commits
 //! it in the `V7` state root (`system_ops_root`). Together with the full transactions, the block
 //! entropy and the recorded syscall receipts, a block can be re-executed from the previous state
-//! (`QuantumTrustChain::replay_block`), so every committed state root is reproducible.
+//! (`Chain::replay_block`), so every committed state root is reproducible.
 //!
 //! Trust model: system operations are authorized by the GATEWAY OPERATOR, not by user signatures
 //! (the faucet and the welcome grant mint devnet QTN). Replay proves that the published
@@ -20,7 +20,7 @@
 
 use crate::chain_kernel::{
     bind_identity, supersede_identity_record_key, AccountId, CosePasskeyAlg, DirtyStateTracker,
-    FaucetAccountOpening, PasskeyCredential, QuantumTrustChain,
+    FaucetAccountOpening, PasskeyCredential, Chain,
 };
 use crate::mtc_plants::{
     cert_smt_key, encode_mtc_serial, CtCertRecord, Hash256, MtcCaTrack, MtcLogEntry,
@@ -468,7 +468,7 @@ pub fn compute_canonical_system_ops_root(
     crate::mtc_plants::mth_from_leaf_hashes(&leaves)
 }
 
-impl QuantumTrustChain {
+impl Chain {
     /// Validates and applies one system operation to the live ledger and journals it for the
     /// next block. Every variant is atomic: on error nothing changed and nothing is journaled.
     pub fn apply_system_op(&mut self, op: SystemOp) -> Result<(), String> {

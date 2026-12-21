@@ -76,7 +76,7 @@ pub struct DAcmeReplicaAttestation {
     #[cbor(key = 8)]
     #[serde(default)]
     pub expires_at_height: u64,
-    /// On-chain account authorized to redeem this attestation (mandatory on `QuantumTrustChain`).
+    /// On-chain account authorized to redeem this attestation (mandatory on `Chain`).
     #[cbor(key = 9)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requester_account: Option<AccountId>,
@@ -227,8 +227,8 @@ impl DAcmeReplicaAttestation {
         att
     }
 
-    /// Signs an account-unbound attestation for standalone `QuantumTrustPkiBlockchain` checks
-    /// (`QuantumTrustChain` requires [`Self::sign_bound`] with an explicit requester account).
+    /// Signs an account-unbound attestation for standalone `PkiBlockchain` checks
+    /// (`Chain` requires [`Self::sign_bound`] with an explicit requester account).
     pub fn sign_new(
         validator_id: NodeId,
         domain: String,
@@ -583,7 +583,7 @@ pub enum RootTrack {
     SovereignNative,
 }
 
-pub struct QuantumTrustPkiBlockchain {
+pub struct PkiBlockchain {
     pub height: u64,
     pub cert_registry: CertRegistryLedger,
     pub blocks: Vec<PkiBlockHeader>,
@@ -594,7 +594,7 @@ pub struct QuantumTrustPkiBlockchain {
     pub ica_cert_der: Vec<u8>,
 }
 
-impl QuantumTrustPkiBlockchain {
+impl PkiBlockchain {
     /// Fresh genesis ceremony with a random master seed (simulations & unit tests).
     pub fn genesis<R: Rng>(rng: &mut R) -> Self {
         let mut seed = [0u8; 32];

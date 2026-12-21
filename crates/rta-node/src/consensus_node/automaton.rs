@@ -1,8 +1,8 @@
 use super::*;
 
-impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
+impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
     pub fn new(
-        state: Arc<Mutex<QtnConsensusState>>,
+        state: Arc<Mutex<ConsensusState>>,
         backfill_sender: S,
         archive: Option<ArchiveSender>,
     ) -> Self {
@@ -59,7 +59,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
 
     /// Configures this validator as a mixed-cluster archive observer (used in large heterogeneous
     /// simulations where only a subset of simulated nodes attach disk storage): finalized blocks
-    /// and incremental [`StateDelta`]s still commit across all four [`QtnStorageEngine`] pillars,
+    /// and incremental [`StateDelta`]s still commit across all four [`StorageEngine`] pillars,
     /// while consensus headers remain compatible with diskless simulation peers.
     pub fn with_observer_only_archive(mut self) -> Self {
         self.use_storage_commitments = false;
@@ -70,7 +70,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
         self
     }
 
-    pub(super) fn send_backfill(&self, recipients: Recipients<MlDsa65PublicKey>, msg: &QtnBackfillMessage) {
+    pub(super) fn send_backfill(&self, recipients: Recipients<MlDsa65PublicKey>, msg: &BackfillMessage) {
         if let Ok(bytes) = cbor2::to_canonical_vec(msg) {
             if bytes.len() <= MAX_BACKFILL_MSG_BYTES {
                 let mut sender = self.backfill_sender.lock().unwrap();
@@ -81,7 +81,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
 
     /// Broadcasts `CompactProposal` (`~1.35 KB` for 1,000 txs) whenever `CH_MEMPOOL_BATCH` is active
     /// and referenced micro-batches cover the block; otherwise broadcasts `AnnounceBlock`.
-    fn announce_proposal_or_block(&self, block: QtnSimplexBlock) {
+    fn announce_proposal_or_block(&self, block: SimplexBlock) {
         let compact_opt = {
             let bs_arc = self.state.lock().unwrap().batch_store.clone();
             let bs = bs_arc.lock().unwrap();
@@ -90,10 +90,10 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
         if let Some(proposal) = compact_opt {
             self.send_backfill(
                 Recipients::All,
-                &QtnBackfillMessage::AnnounceCompactProposal { proposal },
+                &BackfillMessage::AnnounceCompactProposal { proposal },
             );
         } else {
-            self.send_backfill(Recipients::All, &QtnBackfillMessage::AnnounceBlock { block });
+            self.send_backfill(Recipients::All, &BackfillMessage::AnnounceBlock { block });
         }
     }
 
@@ -279,18 +279,18 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
         }
     }
 
-    /// Verifies `block` against speculative `QtnStorageEngine` commitments (when storage is
+    /// Verifies `block` against speculative `StorageEngine` commitments (when storage is
     /// attached) and registers its `MerkleizedBatch` so `Reporter::report` commits with zero re-hashing.
     pub(super) async fn preverify_block_with_storage(
         &self,
-        block: &QtnSimplexBlock,
+        block: &SimplexBlock,
     ) -> Result<Sha256Digest, String> {
         self.preverify_block_with_storage_mode(block, false).await
     }
 
     pub(super) async fn preverify_block_with_storage_mode(
         &self,
-        block: &QtnSimplexBlock,
+        block: &SimplexBlock,
         witness_free_replay: bool,
     ) -> Result<Sha256Digest, String> {
         if !self.use_storage_commitments || self.archive.is_none() {
@@ -335,13 +335,13 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
     }
 
     /// Pre-verifies any buffered `received_raw` descendants rooted at `parent_digest` using real
-    /// `QtnStorageEngine` commitments so subsequent synchronous `cascade` never falls back to
+    /// `StorageEngine` commitments so subsequent synchronous `cascade` never falls back to
     /// standalone commitments.
     pub(super) async fn preverify_ready_children_of(&self, parent_digest: Sha256Digest) {
         if !self.use_storage_commitments || self.archive.is_none() {
             return;
         }
-        let initial_children: Vec<QtnSimplexBlock> = {
+        let initial_children: Vec<SimplexBlock> = {
             let st = self.state.lock().unwrap();
             st.received_raw
                 .iter()
@@ -358,13 +358,13 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
     }
 
     /// Pre-verifies any buffered `received_raw` chain starting at `seed` whose parent snapshot is
-    /// already known, populating `verified_blocks` with real `QtnStorageEngine` commitments before
+    /// already known, populating `verified_blocks` with real `StorageEngine` commitments before
     /// synchronous `cascade` / `retry_deferred_finalizations` run.
-    pub(super) async fn preverify_ready_chain(&self, seed: &QtnSimplexBlock) {
+    pub(super) async fn preverify_ready_chain(&self, seed: &SimplexBlock) {
         if !self.use_storage_commitments || self.archive.is_none() {
             return;
         }
-        let mut queue: VecDeque<QtnSimplexBlock> = VecDeque::from([seed.clone()]);
+        let mut queue: VecDeque<SimplexBlock> = VecDeque::from([seed.clone()]);
         while let Some(blk) = queue.pop_front() {
             let parent_known = {
                 let st = self.state.lock().unwrap();
@@ -380,7 +380,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
                 continue;
             }
             if let Ok(verified_d) = self.preverify_block_with_storage(&blk).await {
-                let children: Vec<QtnSimplexBlock> = {
+                let children: Vec<SimplexBlock> = {
                     let st = self.state.lock().unwrap();
                     st.received_raw
                         .iter()
@@ -405,7 +405,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
         for d in request_blocks {
             self.send_backfill(
                 Recipients::One(peer.clone()),
-                &QtnBackfillMessage::RequestBlock {
+                &BackfillMessage::RequestBlock {
                     digest: ByteArray::new(digest_bytes(&d)),
                 },
             );
@@ -414,7 +414,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
             if !targets.is_empty() {
                 self.send_backfill(
                     Recipients::Some(targets),
-                    &QtnBackfillMessage::RequestFinalized { from_height },
+                    &BackfillMessage::RequestFinalized { from_height },
                 );
             }
         }
@@ -439,7 +439,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
         for d in missing {
             self.send_backfill(
                 Recipients::All,
-                &QtnBackfillMessage::RequestBlock {
+                &BackfillMessage::RequestBlock {
                     digest: ByteArray::new(digest_bytes(&d)),
                 },
             );
@@ -447,7 +447,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
     }
 }
 
-impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for QtnSimplexAutomaton<S> {
+impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for SimplexAutomaton<S> {
     type Context = SimplexContext<Sha256Digest, MlDsa65PublicKey>;
     type Digest = Sha256Digest;
 
@@ -679,7 +679,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for QtnSimplexAutomat
             let arr: [u8; 32] = d.as_ref().try_into().expect("32-byte digest");
             self.send_backfill(
                 Recipients::All,
-                &QtnBackfillMessage::RequestBlock {
+                &BackfillMessage::RequestBlock {
                     digest: ByteArray::new(arr),
                 },
             );
@@ -688,9 +688,9 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for QtnSimplexAutomat
     }
 }
 
-impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> CertifiableAutomaton for QtnSimplexAutomaton<S> {}
+impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> CertifiableAutomaton for SimplexAutomaton<S> {}
 
-impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Relay for QtnSimplexAutomaton<S> {
+impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Relay for SimplexAutomaton<S> {
     type Digest = Sha256Digest;
     type PublicKey = MlDsa65PublicKey;
     type Plan = Plan<MlDsa65PublicKey>;
@@ -707,7 +707,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Relay for QtnSimplexAutomaton<S
     }
 }
 
-impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Reporter for QtnSimplexAutomaton<S> {
+impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Reporter for SimplexAutomaton<S> {
     type Activity = Activity<MlDsa65SimplexScheme, Sha256Digest>;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
@@ -735,7 +735,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Reporter for QtnSimplexAutomato
                 if let Some(d) = missing {
                     self.send_backfill(
                         Recipients::All,
-                        &QtnBackfillMessage::RequestBlock {
+                        &BackfillMessage::RequestBlock {
                             digest: ByteArray::new(digest_bytes(&d)),
                         },
                     );

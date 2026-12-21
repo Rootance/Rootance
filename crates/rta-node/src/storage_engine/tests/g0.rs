@@ -198,7 +198,7 @@ fn check_restart(wave: u8) {
         let audit = s.review_g0(1, &mapping).unwrap();
         s.schedule_g0(1, mapping, *audit.digest).unwrap();
         chain.restore_ledger_snapshot(s).unwrap();
-        let mut store = QtnStorageEngine::open_simulation(context.child("g0"), "g0")
+        let mut store = StorageEngine::open_simulation(context.child("g0"), "g0")
             .await
             .unwrap();
         let genesis = [0x35; 32];
@@ -398,7 +398,7 @@ fn check_restart(wave: u8) {
             .await
             .unwrap();
         drop(store);
-        let reopened = QtnStorageEngine::open_simulation(context.child("g0_reopen"), "g0")
+        let reopened = StorageEngine::open_simulation(context.child("g0_reopen"), "g0")
             .await
             .unwrap();
         let edge = StakeObject::Edge {
@@ -524,7 +524,7 @@ fn qvsp_g0_approved_existing_ledger_cutover_restarts_and_withdraws_only_before_h
         }
         chain.pending_system_ops.clear();
         let genesis = [37; 32];
-        let mut store = QtnStorageEngine::open_simulation(context.child("initial"), "upgrade")
+        let mut store = StorageEngine::open_simulation(context.child("initial"), "upgrade")
             .await
             .unwrap();
         store.seed_genesis_if_empty(&chain, genesis).await.unwrap();
@@ -621,7 +621,7 @@ fn qvsp_g0_approved_existing_ledger_cutover_restarts_and_withdraws_only_before_h
                     .await
                     .unwrap();
                 drop(store);
-                store = QtnStorageEngine::open_simulation(context.child("parent"), "upgrade")
+                store = StorageEngine::open_simulation(context.child("parent"), "upgrade")
                     .await
                     .unwrap();
                 store.check_genesis(&genesis, &original).unwrap();
@@ -634,7 +634,7 @@ fn qvsp_g0_approved_existing_ledger_cutover_restarts_and_withdraws_only_before_h
             }
         }
         drop(store);
-        let mut store = QtnStorageEngine::open_simulation(context.child("active"), "upgrade")
+        let mut store = StorageEngine::open_simulation(context.child("active"), "upgrade")
             .await
             .unwrap();
         let mut restored = make_small_chain(40);

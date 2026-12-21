@@ -1,4 +1,4 @@
-//! Standalone verifier for the ordered, variable-value QtnStateDb wire format.
+//! Standalone verifier for the ordered, variable-value StateDb wire format.
 //! One active operation is proven in a backward-bagged MMB. Each 256 operations
 //! share a 32-byte bitmap, grafted at height 8 once that node exists.
 //! Keep the differential tests in rta-node in sync with any storage changes.
@@ -14,7 +14,7 @@ const MAX_LEAVES: u64 = 0x4000_0000_0000_001e;
 const GRAFT_HEIGHT: u32 = 8;
 const CHUNK_BITS: u64 = 1 << GRAFT_HEIGHT;
 
-// Same integer-keyed envelope as rta-node's QtnVerifiableStateProof.
+// Same integer-keyed envelope as rta-node's VerifiableStateProof.
 #[derive(Cbor)]
 enum WireProof {
     Inclusion {
@@ -29,7 +29,7 @@ enum WireProof {
     },
 }
 
-/// Verify a QtnStateDb proof against an independently authenticated root.
+/// Verify a StateDb proof against an independently authenticated root.
 /// Returns the encoded value for inclusion, or None for proven absence.
 pub fn verify_qmdb_verifiable_state_proof_cbor(
     expected_key: &Hash256,

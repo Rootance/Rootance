@@ -8,7 +8,7 @@ fn window_a_visibility_wall_and_mismatch_rejection_plus_stored_record_v2_codec()
         let proposer = AccountId::GATEWAY_PROPOSER;
         let genesis_digest = [0x30u8; 32];
         let mut store =
-            QtnStorageEngine::open_simulation(context.child("wa_run1"), "val-wa")
+            StorageEngine::open_simulation(context.child("wa_run1"), "val-wa")
                 .await
                 .unwrap();
         store
@@ -53,7 +53,7 @@ fn window_a_visibility_wall_and_mismatch_rejection_plus_stored_record_v2_codec()
         assert!(store.discard_prepared_batch(drop_tok));
         assert!(!store.discard_prepared_batch(drop_tok));
 
-        // Simulate Window-A partial commit for Block #2 (synced to archive, NOT committed in QtnStateDb).
+        // Simulate Window-A partial commit for Block #2 (synced to archive, NOT committed in StateDb).
         let prep2 = chain
             .prepare_simplex_block(proposer, 2, 4_000, 2, [0x02; 32], vec![], vec![])
             .unwrap();
@@ -104,7 +104,7 @@ fn window_a_visibility_wall_and_mismatch_rejection_plus_stored_record_v2_codec()
         // Reopen after crash: BlockMmb rolls back to 1, archive still holds uncommitted #2.
         drop(store);
         let mut reopened =
-            QtnStorageEngine::open_simulation(context.child("wa_run2"), "val-wa")
+            StorageEngine::open_simulation(context.child("wa_run2"), "val-wa")
                 .await
                 .unwrap();
         assert_eq!(reopened.committed_height(), 1);
@@ -189,7 +189,7 @@ fn window_a_visibility_wall_and_mismatch_rejection_plus_stored_record_v2_codec()
         let expected_root = reopened.block_mmb_root().unwrap();
         assert!(reopened.head_dirty);
         drop(reopened);
-        let recovered = QtnStorageEngine::open_simulation(context.child("wb_run"), "val-wa")
+        let recovered = StorageEngine::open_simulation(context.child("wb_run"), "val-wa")
             .await
             .unwrap();
         assert_eq!(recovered.committed_height(), 2);

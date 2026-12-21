@@ -58,7 +58,7 @@ pub struct FinalizedBlockSummary {
     pub header_hash_hex: String,
     #[cbor(key = 4)]
     pub prev_block_hash_hex: String,
-    /// Single authoritative `QtnStateDb::root()` committing all active chain state (`RFC-002 §2.2`).
+    /// Single authoritative `StateDb::root()` committing all active chain state (`RFC-002 §2.2`).
     #[cbor(key = 5)]
     pub state_root_hex: String,
     /// Append-only `BlockMmb::root()` committing historical finalized block headers (`RFC-002 §2.2`).
@@ -133,7 +133,7 @@ pub struct FinalizedPublicBlock {
     pub chain_id: String,
     pub height: u64,
     pub prev_block_hash: Hash256,
-    /// Authoritative `QtnStateDb::root()` committing all active ledger state (`RFC-002 §2.2`).
+    /// Authoritative `StateDb::root()` committing all active ledger state (`RFC-002 §2.2`).
     pub state_root: Hash256,
     /// Append-only `BlockMmb::root()` over finalized block headers `1..height` (`RFC-002 §2.2`).
     pub block_mmb_root: Hash256,
@@ -970,7 +970,7 @@ impl L1LandmarkRecord {
 ///
 /// Strips transient `initial_pop` (`3,309 B`) and `DAcmeReplicaAttestation.signature` (`3,309 B` each)
 /// while keeping public keys and low-frequency reshare / two-branch dispute payloads intact so
-/// witness-pruned [`crate::chain_kernel::QuantumTrustChain::replay_canonical_block`] has zero
+/// witness-pruned [`crate::chain_kernel::Chain::replay_canonical_block`] has zero
 /// state-branch ambiguity.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum CanonicalTxPayload {
@@ -1970,7 +1970,7 @@ impl FinalizedPublicBlock {
     }
 
     /// Synthesizes the deterministic standalone [`SimplexHeader`] for single-host blocks so
-    /// single-host `QuantumTrustChain` and multi-host `QtnStorageEngine` share the exact same
+    /// single-host `Chain` and multi-host `StorageEngine` share the exact same
     /// [`crate::mtc_plants::L1HeaderTiledLog`] leaf format (`RFC-004` §3.1).
     pub fn to_standalone_simplex_header(
         &self,

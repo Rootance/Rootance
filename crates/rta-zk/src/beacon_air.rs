@@ -30,7 +30,7 @@ use crate::secret_trace::{
     permutation_rows_koala16, wipe, SecretVec, ZeroizingFlatMatrix, P2_KOALA16_NUM_COLS,
 };
 use crate::stark_config::{
-    prover_johnson_stark_config, verifier_johnson_stark_config, QtnStarkProof, Val, ZkStarkProofV3,
+    prover_johnson_stark_config, verifier_johnson_stark_config, ZkStarkProof, Val, ZkStarkProofV3,
     AIR_ID_BEACON_SHORTNESS,
 };
 use crate::threshold::{strict_postcard, MAX_PROOF};
@@ -732,7 +732,7 @@ pub fn verify_beacon_shortness_chunk(
     }
     let public = stmt.public_values()?;
     let env = ZkStarkProofV3::open_and_check(AIR_ID_BEACON_SHORTNESS, &public, proof_bytes)?;
-    let proof: QtnStarkProof =
+    let proof: ZkStarkProof =
         strict_postcard(&env.fri_proof_bytes).map_err(|e| e.to_string())?;
     if proof.degree_bits != BEACON_AIR_ROWS.ilog2() as usize + 1 {
         return Err("UNEXPECTED_BEACON_SHORTNESS_DEGREE_BITS".into());
@@ -834,7 +834,7 @@ mod tests {
             &proof,
         )
         .unwrap();
-        let decoded_stark: QtnStarkProof = strict_postcard(&decoded_env.fri_proof_bytes).unwrap();
+        let decoded_stark: ZkStarkProof = strict_postcard(&decoded_env.fri_proof_bytes).unwrap();
         assert_eq!(decoded_stark.opened_values.quotient_chunks.len(), 8);
         eprintln!(
             "BeaconShortnessAir (4096x{BEACON_AIR_TRACE_WIDTH}): prove={prove_ms:.1} ms, verify={verify_ms:.2} ms, bytes={}",

@@ -11,7 +11,7 @@ use crate::secret_trace::{
     permutation_rows_koala16, wipe, SecretVec, ZeroizingFlatMatrix, P2_KOALA16_NUM_COLS,
 };
 use crate::stark_config::{
-    prover_stark_config, verifier_stark_config, QtnStarkProof, Val, ZkStarkProofV3,
+    prover_stark_config, verifier_stark_config, ZkStarkProof, Val, ZkStarkProofV3,
     AIR_ID_PAIR_SEED_DERIVE,
 };
 use crate::threshold::{strict_postcard, Hash, MAX_PROOF};
@@ -272,7 +272,7 @@ impl PairStatement {
         }
         let public = self.inputs()?;
         let env = ZkStarkProofV3::open_and_check(AIR_ID_PAIR_SEED_DERIVE, &public, bytes)?;
-        let proof: QtnStarkProof =
+        let proof: ZkStarkProof =
             strict_postcard(&env.fri_proof_bytes).map_err(|e| e.to_string())?;
         if proof.degree_bits != ROWS.ilog2() as usize + 1 {
             return Err("unexpected pair proof degree".into());
@@ -301,7 +301,7 @@ fn pair_seed_only_opens_one_session() {
     s.verify(&proof).unwrap();
     let env = ZkStarkProofV3::open_and_check(AIR_ID_PAIR_SEED_DERIVE, &s.inputs().unwrap(), &proof)
         .unwrap();
-    let decoded: QtnStarkProof = strict_postcard(&env.fri_proof_bytes).unwrap();
+    let decoded: ZkStarkProof = strict_postcard(&env.fri_proof_bytes).unwrap();
     assert_eq!(decoded.opened_values.quotient_chunks.len(), 8);
     s.session_context[29] ^= 1;
     assert!(s.verify(&proof).is_err());

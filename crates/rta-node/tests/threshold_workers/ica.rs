@@ -55,7 +55,7 @@ impl Drop for LocalKey {
 pub(super) fn install(
     dir: &Path,
     pass: &[String],
-    chain: &mut QuantumTrustChain,
+    chain: &mut Chain,
     keys: &mut BTreeMap<(Slot, u32), Key>,
 ) -> Fixture {
     let mut rng = os_seeded_rng();

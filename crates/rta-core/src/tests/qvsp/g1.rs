@@ -7,7 +7,7 @@ use GovernanceAction as Act;
 use GovernanceCommand as Cmd;
 use VoteChoice::*;
 const HOUR: u64 = 3_600_000;
-fn boot(n: u64) -> (Box<QuantumTrustChain>, Vec<User>) {
+fn boot(n: u64) -> (Box<Chain>, Vec<User>) {
     let (mut c, users) = setup(n, true);
     let mut snap = c.export_ledger_snapshot();
     snap.schedule_qvsp(1).unwrap();
@@ -80,7 +80,7 @@ fn action(cmd: Cmd) -> QvspAction {
     }
 }
 fn gov(
-    c: &QuantumTrustChain,
+    c: &Chain,
     a: &User,
     signer: &User,
     n: u64,
@@ -89,14 +89,14 @@ fn gov(
 ) -> SignedPasskeyTx {
     signer.sign(c, n, a.request("dao-config", instance, action(cmd)))
 }
-fn spec(c: &QuantumTrustChain, owner: &User, slug: &str) -> AppCollectionSpec {
+fn spec(c: &Chain, owner: &User, slug: &str) -> AppCollectionSpec {
     let r = owner.request(slug, 0, create(0)).target;
     let Some(AppValue::Collection(v)) = c.app_row(&r.key().unwrap()) else {
         panic!("missing {slug}")
     };
     v.spec.clone()
 }
-fn proposal(c: &QuantumTrustChain, a: &User, id: u64) -> GovernanceProposal {
+fn proposal(c: &Chain, a: &User, id: u64) -> GovernanceProposal {
     let r = a.request("dao-proposals", 1, create(0)).target;
     let Some(AppValue::Record(row)) = c.app_row(&r.record_key(0, &id.to_be_bytes()).unwrap())
     else {
@@ -106,7 +106,7 @@ fn proposal(c: &QuantumTrustChain, a: &User, id: u64) -> GovernanceProposal {
     GovernanceProposal::decode(&row.record).unwrap()
 }
 fn send(
-    c: &mut QuantumTrustChain,
+    c: &mut Chain,
     a: &User,
     instance: u64,
     cmd: Cmd,
@@ -114,12 +114,12 @@ fn send(
     let t = gov(c, a, a, c.accounts[&a.0].tx_nonce + 1, instance, cmd);
     step(c, vec![t])
 }
-fn invalid(c: &mut QuantumTrustChain, a: &User, instance: u64, cmd: Cmd) {
+fn invalid(c: &mut Chain, a: &User, instance: u64, cmd: Cmd) {
     let root = c.v8_state_root();
     assert!(send(c, a, instance, cmd).is_err());
     assert_eq!(root, c.v8_state_root());
 }
-fn check(c: &QuantumTrustChain) {
+fn check(c: &Chain) {
     let q = c.qvsp_economics().unwrap();
     let liquid = c.accounts.values().map(|a| a.total_gas()).sum::<u64>();
     assert_eq!(liquid, c.liquid_gas_supply());
@@ -791,7 +791,7 @@ fn qvsp_g1_filtered_ordinal_and_speculative_undo() {
     check(&c);
 }
 
-fn pass(c: &mut QuantumTrustChain, a: &User, instance: u64, id: u64, action: Act) {
+fn pass(c: &mut Chain, a: &User, instance: u64, id: u64, action: Act) {
     let p = reference(id, &action);
     send(c, a, instance, propose(id, action)).unwrap();
     send(c, a, instance, vote(p, Yes)).unwrap();

@@ -1,8 +1,8 @@
 use super::*;
 
-impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, S> {
+impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> {
     /// Opens all four storage pillars and executes `RFC-002 §5.2–§5.3` Window A / B / C crash
-    /// alignment against `QtnStateDb`'s authoritative WAL commit metadata (in-memory MTC tiles).
+    /// alignment against `StateDb`'s authoritative WAL commit metadata (in-memory MTC tiles).
     pub async fn open(
         context: E,
         partition_prefix: &str,
@@ -86,8 +86,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         .await
         .map_err(|e| format!("HeadMeta init failed: {e}"))?;
 
-        // 2. Open Pillar 3 (`QtnStateDb`: authoritative WAL Commit Point).
-        let qmdb_cfg = QtnStateDbConfig {
+        // 2. Open Pillar 3 (`StateDb`: authoritative WAL Commit Point).
+        let qmdb_cfg = StateDbConfig {
             merkle: AuthenticatedJournalConfig {
                 partition: format!("{partition_prefix}-state-merkle"),
                 resident_height,
@@ -109,18 +109,18 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             init_buffer: init_buf,
             init_concurrency,
         };
-        let db = QtnStateDb::<E, S>::init(context.child("state_db"), qmdb_cfg, None)
+        let db = StateDb::<E, S>::init(context.child("state_db"), qmdb_cfg, None)
             .await
-            .map_err(|e| format!("QtnStateDb init failed: {e}"))?;
+            .map_err(|e| format!("StateDb init failed: {e}"))?;
 
         let wal_meta: Option<WalCommitMeta> = match db
             .get_metadata()
             .await
-            .map_err(|e| format!("QtnStateDb get_metadata failed: {e}"))?
+            .map_err(|e| format!("StateDb get_metadata failed: {e}"))?
         {
             Some(bytes) => Some(
                 cbor2::from_slice(&bytes)
-                    .map_err(|e| format!("decode QtnStateDb WalCommitMeta failed: {e}"))?,
+                    .map_err(|e| format!("decode StateDb WalCommitMeta failed: {e}"))?,
             ),
             None => None,
         };
@@ -328,7 +328,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 {
                     disk_entries
                 } else {
-                    // Torn crash wrote MTC tiles ahead of QtnStateDb WAL: reset tile dir and
+                    // Torn crash wrote MTC tiles ahead of StateDb WAL: reset tile dir and
                     // stream-replay the exact committed prefix from `mtc_journal`.
                     let _ = std::fs::remove_dir_all(tile_dir);
                     disk_store = MtcTiledLogStore::open_or_init(tile_dir, QTN_DEFAULT_PEN)?;
@@ -631,7 +631,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             mtc_store.inner().is_disk_backed() && replay_from_ord < target_journal_ordinals;
 
         // 5. Reconcile `CommitAnchor` & roll `HeadMeta` forward if a Window-B crash interrupted
-        //    execution between Step 4 (`QtnStateDb::commit`) and Step 5 (`HeadMeta::sync`).
+        //    execution between Step 4 (`StateDb::commit`) and Step 5 (`HeadMeta::sync`).
         let commit_anchor = if let Some(wm) = wal_meta {
             let state_root_arr: [u8; 32] = db.root().into();
             let block_mmb_root_arr: [u8; 32] = header_log.root_hash();
@@ -833,11 +833,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         Ok(engine)
     }
 
-    /// Reconstructs full `QuantumTrustChain` ledger state on cold boot by streaming all active
-    /// records from `QtnStateDb::stream_range(..)` + `GenesisStaticAnchor` (`RFC-002 §5.3`).
+    /// Reconstructs full `Chain` ledger state on cold boot by streaming all active
+    /// records from `StateDb::stream_range(..)` + `GenesisStaticAnchor` (`RFC-002 §5.3`).
     pub async fn restore_chain_state(
         &self,
-        chain: &mut QuantumTrustChain,
+        chain: &mut Chain,
     ) -> Result<Option<CommitAnchor>, String> {
         if self
             .try_head_meta_ref()?
@@ -853,7 +853,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
     /// authorization is rechecked against the pinned voters on every boot.
     pub async fn restore_validator_state(
         &mut self,
-        chain: &mut QuantumTrustChain,
+        chain: &mut Chain,
         genesis: [u8; 32],
         validators: &[[u8; rta_core::ring::PK_BYTES]],
         import: Option<&[u8]>,
@@ -948,7 +948,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
 
     async fn restore_with_plan(
         &self,
-        chain: &mut QuantumTrustChain,
+        chain: &mut Chain,
         plan: Option<&rta_core::stake::StakeCutover>,
     ) -> Result<Option<CommitAnchor>, String> {
         let db = self.try_db_ref()?;
@@ -973,11 +973,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             let stream = db.stream_range(..);
             pin_mut!(stream);
             while let Some(item) = stream.next().await {
-                let (k, v) = item.map_err(|e| format!("QtnStateDb stream_range failed: {e}"))?;
+                let (k, v) = item.map_err(|e| format!("StateDb stream_range failed: {e}"))?;
                 let key_arr: [u8; 32] = k
                     .as_ref()
                     .try_into()
-                    .map_err(|_| "QtnStateDb key is not 32 bytes".to_string())?;
+                    .map_err(|_| "StateDb key is not 32 bytes".to_string())?;
                 entries.push((key_arr, v));
             }
         }
@@ -994,7 +994,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 .get_block_record(h)
                 .await?
                 .ok_or("missing beacon commitment block")?;
-            let block: crate::consensus_node::QtnSimplexBlock =
+            let block: crate::consensus_node::SimplexBlock =
                 cbor2::from_slice(&rec.simplex_block).map_err(|e| e.to_string())?;
             // Ephemeral RLWE-PKE seeds travel inline in their canonical system op
             // (no detached witness), so restore them even from witness-pruned blocks.
@@ -1065,7 +1065,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             }
         }
         // Share ONLY the lightweight `O(1)` (`~4 KiB`) frontier-only view with `canonical_chain`
-        // so `QtnStorageEngine` remains the single disk-backed tile owner (`R2-MT-02`, `RFC-004` §3.1).
+        // so `StorageEngine` remains the single disk-backed tile owner (`R2-MT-02`, `RFC-004` §3.1).
         chain.cert_registry.mtc_logs = self.mtc_store.inner().to_frontier_only_clone();
         chain.header_log_frontier = self.header_log.frontier();
         Ok(Some(anchor))

@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl QuantumTrustChain {
+impl Chain {
     /// Exports the immutable genesis static anchor persisted once in `HeadMeta` (`RFC-002 §3.1`).
     pub fn export_genesis_static_anchor(&self) -> GenesisStaticAnchor {
         let ica_pk_digest: Hash256 =
@@ -84,7 +84,7 @@ impl QuantumTrustChain {
         }
     }
 
-    /// Exports active `(QtnStateDb key -> encoded value)` state without sorting historical CT events
+    /// Exports active `(StateDb key -> encoded value)` state without sorting historical CT events
     /// or decoding historical `MtcLogEntry` leaves (`S01`).
     fn export_active_state_delta_without_history(&self) -> StateDelta {
         let mut cert_states = BTreeMap::new();
@@ -193,7 +193,7 @@ impl QuantumTrustChain {
         }
     }
 
-    /// Exports the complete current chain state as a full `StateDelta` (used only to seed `QtnStateDb`
+    /// Exports the complete current chain state as a full `StateDelta` (used only to seed `StateDb`
     /// and `MtcTiledLogStore` at genesis height `0`).
     pub fn export_full_state_delta(&self) -> StateDelta {
         let mut delta = self.export_active_state_delta_without_history();
@@ -219,7 +219,7 @@ impl QuantumTrustChain {
         delta
     }
 
-    /// Builds the sorted active `(QtnStateDb key -> encoded value)` map for standalone `V8` roots & proofs
+    /// Builds the sorted active `(StateDb key -> encoded value)` map for standalone `V8` roots & proofs
     /// without reconstructing historical CT or MTC append streams (`S01`).
     pub fn build_standalone_v8_kv_map(&self) -> Result<BTreeMap<Hash256, Vec<u8>>, String> {
         let writes = self.export_active_state_delta_without_history().to_kv_writes()?;
@@ -327,8 +327,8 @@ impl QuantumTrustChain {
     ///
     /// Every honest validator executing this method on the same parent snapshot with identical
     /// inputs produces a byte-identical `block_state_root` and `header_hash`.
-    /// Reconstructs and validates full `QuantumTrustChain` state from `GenesisStaticAnchor` plus
-    /// streamed `QtnStateDb` entries (`RFC-002 §5.3`, zero `ChainLedgerSnapshot` full-blob dependency).
+    /// Reconstructs and validates full `Chain` state from `GenesisStaticAnchor` plus
+    /// streamed `StateDb` entries (`RFC-002 §5.3`, zero `ChainLedgerSnapshot` full-blob dependency).
     #[inline(never)]
     pub fn restore_from_state_entries(
         &mut self,
@@ -341,14 +341,14 @@ impl QuantumTrustChain {
                 <Sha256 as sha2::Digest>::digest(&self.ica_transcript.pk_bytes).into();
             if actual_pk_sha != *expected_pk_sha {
                 return Err(
-                    "corrupt QtnStateDb: GenesisStaticAnchor ICA transcript public key mismatch"
+                    "corrupt StateDb: GenesisStaticAnchor ICA transcript public key mismatch"
                         .into(),
                 );
             }
         }
         if anchor.vetkd_mpk != self.vetkd_mpk {
             return Err(
-                "corrupt QtnStateDb: threshold accounting master key differs from genesis".into(),
+                "corrupt StateDb: threshold accounting master key differs from genesis".into(),
             );
         }
         let mut global_opt: Option<GlobalEconomicsState> = None;
@@ -381,7 +381,7 @@ impl QuantumTrustChain {
             match decode_state_db_entry(&key, &raw)? {
                 DecodedStateEntry::VetKdBudget(b) => {
                     if extra_budgets.insert(*b.key_id, b).is_some() {
-                        return Err("corrupt QtnStateDb: duplicate VK budget".into());
+                        return Err("corrupt StateDb: duplicate VK budget".into());
                     }
                 }
                 DecodedStateEntry::VetKdMaster(rec) => {
@@ -389,12 +389,12 @@ impl QuantumTrustChain {
                 }
                 DecodedStateEntry::VetKdDirectory(dir) => {
                     if vetkd_directory.replace(dir).is_some() {
-                        return Err("corrupt QtnStateDb: duplicate VK directory".into());
+                        return Err("corrupt StateDb: duplicate VK directory".into());
                     }
                 }
                 DecodedStateEntry::Global(g) => {
                     if global_opt.replace(g).is_some() {
-                        return Err("corrupt QtnStateDb: duplicate GLOBAL record".into());
+                        return Err("corrupt StateDb: duplicate GLOBAL record".into());
                     }
                 }
                 DecodedStateEntry::Stake(_) => stake_rows.push(ByteBuf::from(raw)),
@@ -455,25 +455,25 @@ impl QuantumTrustChain {
             }
         }
 
-        let g = global_opt.ok_or("corrupt QtnStateDb: missing GLOBAL record")?;
+        let g = global_opt.ok_or("corrupt StateDb: missing GLOBAL record")?;
         if let Some(expected) = g.threshold_accounting.vetkd_budget()? {
             if extra_budgets.remove(&*expected.key_id).as_ref() != Some(&expected) {
-                return Err("corrupt QtnStateDb: VK budget mismatch".into());
+                return Err("corrupt StateDb: VK budget mismatch".into());
             }
         } else if extra_budgets.contains_key(&*g.threshold_accounting.master.master_key_id)
             && !vetkd_masters
                 .iter()
                 .any(|m| m.master_key_id == g.threshold_accounting.master.master_key_id)
         {
-            return Err("corrupt QtnStateDb: unexpected VK budget for legacy K0".into());
+            return Err("corrupt StateDb: unexpected VK budget for legacy K0".into());
         }
         for m in &vetkd_masters {
             if extra_budgets.remove(&*m.master_key_id).as_ref() != Some(&m.budget) {
-                return Err("corrupt QtnStateDb: multi-master VK budget mismatch".into());
+                return Err("corrupt StateDb: multi-master VK budget mismatch".into());
             }
         }
         if !extra_budgets.is_empty() {
-            return Err("corrupt QtnStateDb: orphan VK budget record".into());
+            return Err("corrupt StateDb: orphan VK budget record".into());
         }
         pending_syscalls.sort_by_key(QueuedThresholdSyscall::call_id);
         completed_receipts.sort_by_key(|(id, _)| *id);
@@ -591,7 +591,7 @@ impl QuantumTrustChain {
     }
 
     /// Replays persisted dual-track `MtcLogEntry` records into `cert_registry.mtc_logs` on cold
-    /// restart of `QtnStorageEngine` so `cert_registry.root()` matches `QtnStorageEngine::ct_mmb_root()`.
+    /// restart of `StorageEngine` so `cert_registry.root()` matches `StorageEngine::ct_mmb_root()`.
     pub fn restore_mtc_log_entries(
         &mut self,
         entries: &[(MtcCaTrack, MtcLogEntry)],

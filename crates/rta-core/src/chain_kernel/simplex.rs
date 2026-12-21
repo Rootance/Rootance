@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl QuantumTrustChain {
+impl Chain {
     /// Proposal and replay must share the same rollback boundary. Threshold
     /// commands and orders only append to the journal before stage 1.
     fn with_simplex_ops<T>(
@@ -59,7 +59,7 @@ impl QuantumTrustChain {
     /// executes system operations, Stage 1–3 transactions/syscalls/five-pool settlement, advances
     /// `height` & `last_block_timestamp_ms`, drains `pending_system_ops`, and returns a
     /// [`PreparedSimplexBlock`] carrying the exact [`StateDelta`] ready for speculative
-    /// `QtnStateDb` & `CtMmb` merkleization.
+    /// `StateDb` & `CtMmb` merkleization.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_simplex_block(
@@ -329,7 +329,7 @@ impl QuantumTrustChain {
 
     /// Executes `prepare_simplex_block` in `O(Δ log N)` and immediately rolls back `self` to its
     /// exact pre-block state (`MT-01`), returning a self-contained [`PreparedSimplexBlock`] that can
-    /// be sealed without holding a cloned `QuantumTrustChain`.
+    /// be sealed without holding a cloned `Chain`.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_simplex_block_speculative(
@@ -1040,7 +1040,7 @@ impl QuantumTrustChain {
 
     /// Phase 2 of Commonware `simplex` block production (`RFC-002 §4.1`):
     /// seals `prepared` with the authoritative external `(state_root, block_mmb_root, ct_mmb_root)`
-    /// roots from `QtnStorageEngine` (or standalone V8 roots when `None`).
+    /// roots from `StorageEngine` (or standalone V8 roots when `None`).
     pub fn finalize_prepared_simplex_block(
         &mut self,
         prepared: PreparedSimplexBlock,
@@ -1058,8 +1058,8 @@ impl QuantumTrustChain {
 
     /// Phase 1 of Commonware `simplex` block verification / replay (`RFC-002 §4.1`):
     /// verifies body invariants and linkage, executes transactions against current parent state,
-    /// and returns [`PreparedSimplexBlock`] with [`StateDelta`] so `QtnStorageEngine` can verify
-    /// `QtnStateDb::root() == blk.state_root` and cache the speculative `MerkleizedBatch`.
+    /// and returns [`PreparedSimplexBlock`] with [`StateDelta`] so `StorageEngine` can verify
+    /// `StateDb::root() == blk.state_root` and cache the speculative `MerkleizedBatch`.
     #[inline(never)]
     pub fn prepare_replay_simplex_block(
         &mut self,

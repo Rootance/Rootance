@@ -473,7 +473,7 @@ fn build_or_restore_genesis_registry(
             (certs, authorities)
         }
         None => {
-            let (root_dn, ica_dn) = QuantumTrustPkiBlockchain::genesis_dns();
+            let (root_dn, ica_dn) = PkiBlockchain::genesis_dns();
             let mut serial_rng = hedged_rng("pki/genesis-serials", &[]);
             let rs = generate_random_serial_16(&mut serial_rng);
             let is = generate_random_serial_16(&mut serial_rng);
@@ -1036,7 +1036,7 @@ pub fn start_gateway_with_config(
         &mut subseed_rng(&genesis_seed, "consensus/fast-plane-43-of-64"),
     );
 
-    let mut chain = QuantumTrustChain::new(
+    let mut chain = Chain::new(
         genesis_cert_registry,
         fast_consensus,
         p2p_cluster,

@@ -3,7 +3,7 @@ use super::*;
 pub(super) fn account_proof(
     stream: &mut TcpStream,
     req: &SimpleHttpRequest,
-    state: &Arc<Mutex<QtnConsensusState>>,
+    state: &Arc<Mutex<ConsensusState>>,
     archive: Option<&ArchiveSender>,
     p: &str,
 ) {
@@ -35,10 +35,10 @@ pub(super) fn account_proof(
     write_state_proof(stream, req, state, archive, &anchored, |body| {
         body["account_id"] = json!(acct_id.to_string());
         let decoded_acct = match &anchored.proof {
-            QtnVerifiableStateProof::Inclusion { encoded_value, .. } => {
+            VerifiableStateProof::Inclusion { encoded_value, .. } => {
                 decode_acct_value(&acct_id, encoded_value.as_slice()).ok()
             }
-            QtnVerifiableStateProof::Exclusion { .. } => None,
+            VerifiableStateProof::Exclusion { .. } => None,
         };
         if let Some(a) = decoded_acct {
             body["exists"] = json!(true);
@@ -114,7 +114,7 @@ pub(super) fn account(
 pub(super) fn certificate(
     stream: &mut TcpStream,
     req: &SimpleHttpRequest,
-    state: &Arc<Mutex<QtnConsensusState>>,
+    state: &Arc<Mutex<ConsensusState>>,
     archive: Option<&ArchiveSender>,
     p: &str,
 ) {
@@ -141,10 +141,10 @@ pub(super) fn certificate(
     write_state_proof(stream, req, state, archive, &anchored, |body| {
         body["smt_key_hex"] = json!(hex::encode(smt_key));
         let decoded_cert = match &anchored.proof {
-            QtnVerifiableStateProof::Inclusion { encoded_value, .. } => {
+            VerifiableStateProof::Inclusion { encoded_value, .. } => {
                 decode_cert_value(&smt_key, encoded_value.as_slice()).ok()
             }
-            QtnVerifiableStateProof::Exclusion { .. } => None,
+            VerifiableStateProof::Exclusion { .. } => None,
         };
         if let Some(cs) = decoded_cert {
             let (status, reason_code) = match cs.record.status {
@@ -173,7 +173,7 @@ pub(super) fn certificate(
 pub(super) fn app(
     stream: &mut TcpStream,
     req: &SimpleHttpRequest,
-    state: &Arc<Mutex<QtnConsensusState>>,
+    state: &Arc<Mutex<ConsensusState>>,
     archive: Option<&ArchiveSender>,
     p: &str,
 ) {
@@ -249,7 +249,7 @@ pub(super) fn app(
 pub(super) fn state_proof(
     stream: &mut TcpStream,
     req: &SimpleHttpRequest,
-    state: &Arc<Mutex<QtnConsensusState>>,
+    state: &Arc<Mutex<ConsensusState>>,
     archive: Option<&ArchiveSender>,
     p: &str,
 ) {

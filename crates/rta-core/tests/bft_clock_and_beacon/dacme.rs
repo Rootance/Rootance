@@ -75,7 +75,7 @@ fn dacme_checkpoints_cover_ttl_expansion_restore_and_expiry() {
     };
     chain.genesis_unix_ms = genesis;
     chain.last_block_timestamp_ms = genesis;
-    let advance = |chain: &mut QuantumTrustChain, h| {
+    let advance = |chain: &mut Chain, h| {
         chain
             .settle_gateway_operation(
                 AccountId::GATEWAY_PROPOSER,
@@ -88,7 +88,7 @@ fn dacme_checkpoints_cover_ttl_expansion_restore_and_expiry() {
             .unwrap();
     };
     let mut keys = BTreeMap::new();
-    let mut add = |c: &mut QuantumTrustChain, id| {
+    let mut add = |c: &mut Chain, id| {
         let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[id as u8; 32]);
         c.dacme_attestor_pks.insert(id, pk.into_bytes());
         keys.insert(id, sk);

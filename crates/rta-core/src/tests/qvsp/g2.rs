@@ -10,13 +10,13 @@ use std::collections::BTreeMap;
 use GovernanceCommand as Cmd;
 use SystemGovAction as Sys;
 
-fn boot() -> (Box<QuantumTrustChain>, Vec<User>) {
+fn boot() -> (Box<Chain>, Vec<User>) {
     boot_with_ra(false)
 }
-fn boot_with_ra(ra: bool) -> (Box<QuantumTrustChain>, Vec<User>) {
+fn boot_with_ra(ra: bool) -> (Box<Chain>, Vec<User>) {
     boot_profile(ra, false)
 }
-pub(super) fn boot_profile(ra: bool, sealed: bool) -> (Box<QuantumTrustChain>, Vec<User>) {
+pub(super) fn boot_profile(ra: bool, sealed: bool) -> (Box<Chain>, Vec<User>) {
     let (mut c, u) = g0::setup(if sealed { 11 } else { 8 }, true);
     let signer_count = if sealed { 4 } else { 3 };
     for (i, a) in u.iter().enumerate() {
@@ -114,13 +114,13 @@ pub(super) fn boot_profile(ra: bool, sealed: bool) -> (Box<QuantumTrustChain>, V
     step(&mut c, vec![]).unwrap();
     (c, u)
 }
-fn schedule(c: &QuantumTrustChain) -> G2Schedule {
+fn schedule(c: &Chain) -> G2Schedule {
     c.qvsp_economics().unwrap().g2.unwrap()
 }
-fn runtime(c: &QuantumTrustChain) -> ProtocolRuntime {
+fn runtime(c: &Chain) -> ProtocolRuntime {
     c.qvsp_economics().unwrap().protocol.unwrap()
 }
-fn req(c: &QuantumTrustChain, cmd: Cmd) -> QvspRequest {
+fn req(c: &Chain, cmd: Cmd) -> QvspRequest {
     QvspRequest {
         target: schedule(c).config(),
         action: QvspAction::GovernanceV1 {
@@ -131,21 +131,21 @@ fn req(c: &QuantumTrustChain, cmd: Cmd) -> QvspRequest {
         read_collections: vec![],
     }
 }
-pub(super) fn nonce(c: &QuantumTrustChain, a: &User) -> u64 {
+pub(super) fn nonce(c: &Chain, a: &User) -> u64 {
     c.accounts[&a.0].tx_nonce + 1
 }
-pub(super) fn tx(c: &QuantumTrustChain, a: &User, cmd: Cmd) -> SignedPasskeyTx {
+pub(super) fn tx(c: &Chain, a: &User, cmd: Cmd) -> SignedPasskeyTx {
     a.sign(c, nonce(c, a), req(c, cmd))
 }
-fn council(c: &QuantumTrustChain, u: &[User], cmd: Cmd) -> SignedPasskeyTx {
+fn council(c: &Chain, u: &[User], cmd: Cmd) -> SignedPasskeyTx {
     org::approve(&u[0], c, nonce(c, &u[0]), req(c, cmd), &[&u[1], &u[2]])
 }
-pub(super) fn rejected(c: &mut QuantumTrustChain, t: SignedPasskeyTx) {
+pub(super) fn rejected(c: &mut Chain, t: SignedPasskeyTx) {
     let root = c.v8_state_root();
     assert!(step(c, vec![t]).is_err());
     assert_eq!(c.v8_state_root(), root);
 }
-pub(super) fn proposal(c: &QuantumTrustChain, id: u64) -> GovernanceProposal {
+pub(super) fn proposal(c: &Chain, id: u64) -> GovernanceProposal {
     let t = schedule(c).table("proposals").unwrap();
     let Some(AppValue::Record(r)) = c.app_row(&t.record_key(0, &id.to_be_bytes()).unwrap()) else {
         panic!()
@@ -162,7 +162,7 @@ fn yes(p: ProposalRef, role: VoteRole) -> Cmd {
         choice: VoteChoice::Yes,
     }
 }
-fn open(c: &mut QuantumTrustChain, u: &[User], id: u64, action: Sys) -> ProposalRef {
+fn open(c: &mut Chain, u: &[User], id: u64, action: Sys) -> ProposalRef {
     let class = action.class();
     let cmd = Cmd::SubmitGovernanceProposal {
         proposal_id: id,
@@ -186,7 +186,7 @@ fn open(c: &mut QuantumTrustChain, u: &[User], id: u64, action: Sys) -> Proposal
     step(c, votes).unwrap();
     p
 }
-fn execute(c: &mut QuantumTrustChain, u: &[User], p: &ProposalRef) {
+fn execute(c: &mut Chain, u: &[User], p: &ProposalRef) {
     let ms = proposal(c, p.proposal_id).executable_after_unix_ms;
     let t = tx(c, &u[0], close(p.clone()));
     at(c, ms, vec![t]).unwrap();
@@ -196,7 +196,7 @@ fn qvsp_g2_price_pins_each_collection_and_council_is_threshold_only() {
     let (mut c, u) = boot();
     let a = &u[0];
     let create_table =
-        |c: &QuantumTrustChain, name: &str, n| a.sign(c, n, a.request(name, 0, create(0)));
+        |c: &Chain, name: &str, n| a.sign(c, n, a.request(name, 0, create(0)));
     let t = create_table(&c, "before", nonce(&c, a));
     step(&mut c, vec![t]).unwrap();
     let original = c.gas_rate.target_gas_per_window;
@@ -332,14 +332,14 @@ fn qvsp_g2_roster_requires_exact_bytes_and_survives_pruned_replay() {
 }
 
 fn mtc(
-    c: &QuantumTrustChain,
+    c: &Chain,
     a: &User,
     sks: &BTreeMap<u32, ml_dsa_65::PrivateKey>,
 ) -> SignedPasskeyTx {
     mtc_with_quorum(c, a, sks, 9)
 }
 fn mtc_with_quorum(
-    c: &QuantumTrustChain,
+    c: &Chain,
     a: &User,
     sks: &BTreeMap<u32, ml_dsa_65::PrivateKey>,
     quorum: usize,
@@ -382,7 +382,7 @@ fn mtc_with_quorum(
         },
     )
 }
-fn team(c: &QuantumTrustChain, owner: &User, signer: &User, id: u64, cmd: Cmd) -> SignedPasskeyTx {
+fn team(c: &Chain, owner: &User, signer: &User, id: u64, cmd: Cmd) -> SignedPasskeyTx {
     signer.sign(
         c,
         nonce(c, signer),
@@ -395,7 +395,7 @@ fn team(c: &QuantumTrustChain, owner: &User, signer: &User, id: u64, cmd: Cmd) -
         ),
     )
 }
-fn ticket(c: &mut QuantumTrustChain, owner: &User, action: GovernanceAction) -> (u64, ProposalRef) {
+fn ticket(c: &mut Chain, owner: &User, action: GovernanceAction) -> (u64, ProposalRef) {
     let id = c.qvsp_economics().unwrap().next_collection_instance_id;
     let mut cfg = g1::config(owner);
     cfg.permissions_mask |= GOV_ROTATE;
@@ -457,7 +457,7 @@ fn qvsp_g2_rotation_checks_pop_epoch_and_invalidates_preverified_old_key() {
             grant_ttl_ms: DAY_MS,
         },
     );
-    let complete = |c: &QuantumTrustChain| {
+    let complete = |c: &Chain| {
         let mut t = team(
             c,
             a,
@@ -511,7 +511,7 @@ fn qvsp_g2_rotation_checks_pop_epoch_and_invalidates_preverified_old_key() {
     rejected(&mut c, stale);
 }
 
-pub(super) fn upgrade(c: &QuantumTrustChain, id: u64, hotfix: bool, mode: u8) -> Sys {
+pub(super) fn upgrade(c: &Chain, id: u64, hotfix: bool, mode: u8) -> Sys {
     let spec = ProtocolUpgradeSpec {
         upgrade_id: id,
         target_protocol_version: 5,
@@ -629,7 +629,7 @@ fn qvsp_g2_endorsement_rotation_consent_and_mandate_selftest_consumption() {
     execute(&mut c, &u, &p);
     let g = schedule(&c);
     let [d, r] = ActiveCommitteeMandate::keys(g, slot).unwrap();
-    let verify = |c: &QuantumTrustChain, id, ms| {
+    let verify = |c: &Chain, id, ms| {
         ActiveCommitteeMandate::verify(
             g,
             slot,
@@ -683,7 +683,7 @@ fn qvsp_g2_endorsement_rotation_consent_and_mandate_selftest_consumption() {
         consent.old_votes.insert(i, vote("Rotation"));
         consent.joining_votes.insert(i, vote("JoinRotation"));
     }
-    let begin = |c: &QuantumTrustChain, consent| {
+    let begin = |c: &Chain, consent| {
         g0::tx(
             c,
             &u[0],
@@ -727,7 +727,7 @@ fn qvsp_g2_endorsement_rotation_consent_and_mandate_selftest_consumption() {
     session.test_message_digest = digest.into();
     let snap = c.export_ledger_snapshot();
     c.restore_ledger_snapshot(snap).unwrap();
-    let activate = |c: &QuantumTrustChain, sig: Vec<u8>| {
+    let activate = |c: &Chain, sig: Vec<u8>| {
         g0::tx(
             c,
             &u[0],
@@ -813,7 +813,7 @@ fn qvsp_g2_decrypt_grant_binds_named_master_subject_path_and_live_status() {
         expected_policy_seq: 2,
         ..target
     };
-    let check = |c: &QuantumTrustChain, caller, suffix: &str, named| {
+    let check = |c: &Chain, caller, suffix: &str, named| {
         let d = AppDerivation {
             target: target.clone(),
             caller,
@@ -881,7 +881,7 @@ fn qvsp_g2_decrypt_grant_binds_named_master_subject_path_and_live_status() {
     at(&mut c, ms, vec![exec]).unwrap();
     check(&cold(&c), u[7].0, "escrow/item", true).unwrap();
 
-    let updated = |c: &QuantumTrustChain, signer: &User, command| {
+    let updated = |c: &Chain, signer: &User, command| {
         let mut req = a.request(
             "dao-config",
             id,
@@ -992,7 +992,7 @@ fn qvsp_g2_ra_admission_binds_operator_and_emergency_revocation_is_final() {
     rejected(&mut c, t);
 }
 
-fn plan_view(c: &QuantumTrustChain) -> VerifiedAppView {
+fn plan_view(c: &Chain) -> VerifiedAppView {
     let r = schedule(c).table(UPGRADE).unwrap();
     let Some(AppValue::Collection(s)) = c.app_row(&r.key().unwrap()) else {
         panic!()
@@ -1055,7 +1055,7 @@ fn qvsp_g2_allowlisted_table_and_pool_spending_use_separate_authority() {
     r.expected_instance_id = c.qvsp_economics().unwrap().next_collection_instance_id;
     r.expected_policy_seq = 1;
     execute(&mut c, &u, &p);
-    let send = |c: &QuantumTrustChain, a: &User, target: CollectionRef, action| {
+    let send = |c: &Chain, a: &User, target: CollectionRef, action| {
         let mut req = a.request("unused", 1, action);
         req.target = target;
         a.sign(c, nonce(c, a), req)

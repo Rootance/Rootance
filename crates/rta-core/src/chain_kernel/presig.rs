@@ -280,7 +280,7 @@ impl PresigCoordinator<'_> {
     }
 }
 
-impl QuantumTrustChain {
+impl Chain {
     /// Automatically replenishes the `9-of-13` threshold `ML-DSA-65` pre-signature bundle queue
     /// over authenticated CBOR / `COSE_Sign1` TCP RPC whenever available bundles drop below
     /// `min_available`. Guarantees continuous issuance without ever stalling after 15 certs!

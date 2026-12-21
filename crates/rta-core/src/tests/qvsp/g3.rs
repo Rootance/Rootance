@@ -81,7 +81,7 @@ pub(super) fn register(s: &mut ChainLedgerSnapshot, rho: [u8; 32]) {
         authority: None,
     });
 }
-fn reserve(c: &QuantumTrustChain, period: u64, slots: u32) -> SealRequest {
+fn reserve(c: &Chain, period: u64, slots: u32) -> SealRequest {
     SealRequest {
         master: (*c.vetkd_masters.keys().next().unwrap()).into(),
         end_secs: ((c.last_block_timestamp_ms + 2000 + period) / 600_000) * 600,
@@ -90,7 +90,7 @@ fn reserve(c: &QuantumTrustChain, period: u64, slots: u32) -> SealRequest {
     }
 }
 fn tx(
-    c: &QuantumTrustChain,
+    c: &Chain,
     signer: &User,
     t: &CollectionRef,
     cmd: Cmd,
@@ -111,11 +111,11 @@ fn tx(
         org::approve(signer, c, nonce(c, signer), req, cosign)
     }
 }
-fn team(c: &mut QuantumTrustChain, u: &[User], native: bool) -> CollectionRef {
+fn team(c: &mut Chain, u: &[User], native: bool) -> CollectionRef {
     team_with_delay(c, u, native, DAY_MS)
 }
 fn team_with_delay(
-    c: &mut QuantumTrustChain,
+    c: &mut Chain,
     u: &[User],
     native: bool,
     delay: u64,
@@ -145,7 +145,7 @@ fn team_with_delay(
     step(c, vec![install]).unwrap();
     t
 }
-fn pending(c: &QuantumTrustChain, t: &CollectionRef, id: u64) -> GovernanceProposal {
+fn pending(c: &Chain, t: &CollectionRef, id: u64) -> GovernanceProposal {
     if t.ns_owner.is_gov() {
         return g2::proposal(c, id);
     }
@@ -166,7 +166,7 @@ fn submit(id: u64, r: SealRequest) -> Cmd {
     }
 }
 fn start(
-    c: &mut QuantumTrustChain,
+    c: &mut Chain,
     u: &[User],
     t: &CollectionRef,
     slots: u32,
@@ -176,7 +176,7 @@ fn start(
     step(c, vec![a]).unwrap();
     pending(c, t, 1)
 }
-fn mpk(c: &QuantumTrustChain) -> pq::ValidatedVetKdMpk {
+fn mpk(c: &Chain) -> pq::ValidatedVetKdMpk {
     pq::ValidatedVetKdMpk::try_new(c.vetkd_masters.values().next().unwrap().mpk.clone()).unwrap()
 }
 fn opening(a: &User, role: Role, choice: Choice) -> BallotOpening {
@@ -188,7 +188,7 @@ fn opening(a: &User, role: Role, choice: Choice) -> BallotOpening {
     }
 }
 fn ticket(
-    c: &QuantumTrustChain,
+    c: &Chain,
     t: &CollectionRef,
     p: &GovernanceProposal,
     o: &BallotOpening,
@@ -198,7 +198,7 @@ fn ticket(
         .unwrap()
 }
 fn cast(
-    c: &QuantumTrustChain,
+    c: &Chain,
     u: &[User],
     t: &CollectionRef,
     p: &GovernanceProposal,
@@ -231,7 +231,7 @@ fn execute(p: &GovernanceProposal) -> Cmd {
         proposal: p.reference().unwrap(),
     }
 }
-fn archive(c: &mut QuantumTrustChain, r: SealRequest, ms: u64) -> PublicTimelockKeyRecord {
+fn archive(c: &mut Chain, r: SealRequest, ms: u64) -> PublicTimelockKeyRecord {
     let (mpk, reps) = material(*c.vetkd_mpk.rho_a);
     let tag = r.scope().canonical_scope_for_chain(&c.chain_id);
     let (tpk, tsk) = pq::derive_public_transport_keypair(&c.chain_id, &tag, "public");
@@ -266,7 +266,7 @@ fn archive(c: &mut QuantumTrustChain, r: SealRequest, ms: u64) -> PublicTimelock
     };
     timelock_key.clone()
 }
-fn service(c: &mut QuantumTrustChain, open: u64) {
+fn service(c: &mut Chain, open: u64) {
     let bucket = DAY_MS / 2;
     let start = (open / bucket + 1) * bucket;
     for i in 0..MAX_RESERVED_REVEALS.div_ceil(MAX_REVEALS_PER_BLOCK as u32) {

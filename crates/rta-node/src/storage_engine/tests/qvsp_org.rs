@@ -98,7 +98,7 @@ fn qvsp_org_holder_requires_three_current_proofs_and_independent_tbs() {
         .unwrap();
         let pins = s.qvsp.unwrap().q3;
         chain.restore_ledger_snapshot(s).unwrap();
-        let mut store = QtnStorageEngine::open_simulation(context.child("q3"), "qvsp-org")
+        let mut store = StorageEngine::open_simulation(context.child("q3"), "qvsp-org")
             .await
             .unwrap();
         let mut parent = [0x35; 32];

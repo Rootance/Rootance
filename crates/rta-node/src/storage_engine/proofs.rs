@@ -1,11 +1,11 @@
 use super::*;
 
-impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, S> {
+impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> {
     pub async fn get_raw_state(&self, state_key: &[u8; 32]) -> Result<Option<Vec<u8>>, String> {
         self.try_db_ref()?
             .get(&FixedBytes::new(*state_key))
             .await
-            .map_err(|e| format!("QtnStateDb get failed: {e}"))
+            .map_err(|e| format!("StateDb get failed: {e}"))
     }
 
     pub async fn get_global_economics(&self) -> Result<Option<GlobalEconomicsState>, String> {
@@ -81,7 +81,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         slot: ThresholdKeySlot,
         id: u64,
         history: Option<[u8; 32]>,
-    ) -> Result<(u64, BTreeMap<[u8; 32], QtnVerifiableStateProof>), String> {
+    ) -> Result<(u64, BTreeMap<[u8; 32], VerifiableStateProof>), String> {
         self.threshold_proofs_with_masters(slot, id, history, &[]).await
     }
 
@@ -92,7 +92,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
         id: u64,
         history: Option<[u8; 32]>,
         masters: &[[u8; 32]],
-    ) -> Result<(u64, BTreeMap<[u8; 32], QtnVerifiableStateProof>), String> {
+    ) -> Result<(u64, BTreeMap<[u8; 32], VerifiableStateProof>), String> {
         if masters.len() > 17 || (!masters.is_empty() && (slot != ThresholdKeySlot::VetKd || id != 0 || history.is_some())) {
             return Err("invalid requested master proof set".into());
         }
@@ -295,26 +295,26 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
     }
 
     /// Generates an authenticated `KeyValueProof` (if `state_key` is active) or `ExclusionProof`
-    /// (if `state_key` is absent/deleted/never-issued) against `QtnStateDb::root()` (`RFC-002 §8`).
+    /// (if `state_key` is absent/deleted/never-issued) against `StateDb::root()` (`RFC-002 §8`).
     pub async fn prove_state_key(
         &self,
         state_key: &[u8; 32],
-    ) -> Result<(Sha256Digest, QtnVerifiableStateProof), String> {
+    ) -> Result<(Sha256Digest, VerifiableStateProof), String> {
         let db = self.try_db_ref()?;
         let key_fb = FixedBytes::new(*state_key);
         let root = db.root();
         if let Some(_existing) = db
             .get(&key_fb)
             .await
-            .map_err(|e| format!("QtnStateDb get before proof failed: {e}"))?
+            .map_err(|e| format!("StateDb get before proof failed: {e}"))?
         {
             let (proof, value) = db
                 .key_value_proof(&key_fb)
                 .await
-                .map_err(|e| format!("QtnStateDb key_value_proof failed: {e}"))?;
+                .map_err(|e| format!("StateDb key_value_proof failed: {e}"))?;
             Ok((
                 root,
-                QtnVerifiableStateProof::Inclusion {
+                VerifiableStateProof::Inclusion {
                     encoded_value: ByteBuf::from(value),
                     proof_bytes: ByteBuf::from(proof.encode().to_vec()),
                 },
@@ -323,17 +323,17 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             let proof = db
                 .exclusion_proof(&key_fb)
                 .await
-                .map_err(|e| format!("QtnStateDb exclusion_proof failed: {e}"))?;
+                .map_err(|e| format!("StateDb exclusion_proof failed: {e}"))?;
             Ok((
                 root,
-                QtnVerifiableStateProof::Exclusion {
+                VerifiableStateProof::Exclusion {
                     proof_bytes: ByteBuf::from(proof.encode().to_vec()),
                 },
             ))
         }
     }
 
-    /// Generates an atomically anchored `QtnStateDb` proof paired with the exact committed
+    /// Generates an atomically anchored `StateDb` proof paired with the exact committed
     /// [`CommitAnchor`] and finalized [`StoredBlockRecord`] (carrying the 43-of-64 validator
     /// `MlDsa65Certificate`) at `anchor.height`.
     pub async fn prove_state_key_anchored(
@@ -363,7 +363,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
     }
 
     /// Generates an `O(log N)` RFC 9162 `L1HeaderTiledLog` inclusion proof for finalized block leaf `leaf_idx` (`height - 1`).
-    pub async fn prove_block_inclusion(&self, leaf_idx: u64) -> Result<QtnMmbProof, String> {
+    pub async fn prove_block_inclusion(&self, leaf_idx: u64) -> Result<L1HeaderInclusionProof, String> {
         self.check_not_poisoned()?;
         let tree_size = self.header_log.tree_size();
         let proof_bytes = self
@@ -495,7 +495,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
 
     /// Verifies an RFC 9162 `L1HeaderTiledLog` inclusion proof for `simplex_digest` (`32 B`) against `root`.
     pub fn verify_mmb_inclusion(
-        proof: &QtnMmbProof,
+        proof: &L1HeaderInclusionProof,
         leaf_idx: u64,
         leaf_bytes: &[u8],
         root: &Sha256Digest,
@@ -504,7 +504,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
     }
 
     pub fn verify_mmb_inclusion_with_inactive(
-        proof: &QtnMmbProof,
+        proof: &L1HeaderInclusionProof,
         leaf_idx: u64,
         leaf_bytes: &[u8],
         inactive_peaks: usize,

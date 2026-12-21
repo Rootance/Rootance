@@ -77,7 +77,7 @@ pub(super) fn early_share_bucket<T: Default>(buffer: &mut BTreeMap<u64, T>, id: 
 pub fn spawn_landmark_wots_actor<E, S, R>(
     context: E,
     cfg: LandmarkWotsNodeConfig,
-    state: Arc<Mutex<QtnConsensusState>>,
+    state: Arc<Mutex<ConsensusState>>,
     archive: ArchiveSender,
     mut sender: S,
     mut receiver: R,

@@ -97,7 +97,7 @@ struct Parent<'a> {
 }
 struct Opening {
     audit: StakeAudit,
-    sheets: BTreeMap<AccountId, QtnStakeSheet>,
+    sheets: BTreeMap<AccountId, StakeSheet>,
     edges: BTreeMap<StakeKey, StakeRow>,
     header: G0Header,
 }
@@ -105,7 +105,7 @@ fn principal(a: &AccountState) -> Result<u64, String> {
     add(add(a.locked_bond_uqtn, a.delegated_uqtn)?, a.unbonding_uqtn)
 }
 fn validate_tranches(
-    sheet: &QtnStakeSheet,
+    sheet: &StakeSheet,
     accounts: &BTreeMap<AccountId, &AccountState>,
     clocked: bool,
 ) -> Result<(), String> {
@@ -333,7 +333,7 @@ impl StakeCutover {
                 return Err("G0 source sum or legacy deadline mismatch".into());
             }
             m.l1_history.validate(m.l1_self, day)?;
-            let sheet = QtnStakeSheet {
+            let sheet = StakeSheet {
                 l1_self_bond_uqtn: m.l1_self,
                 l2_signer_bond_uqtn: m.l2_self,
                 l1_self_warmup: m.l1_history,
@@ -501,7 +501,7 @@ impl ChainLedgerSnapshot {
         Ok(())
     }
 }
-impl QuantumTrustChain {
+impl Chain {
     pub(crate) fn activate_g0(
         &self,
         height: u64,

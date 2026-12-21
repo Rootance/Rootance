@@ -329,7 +329,7 @@ fn allocate_call_id(next: &mut u64) -> Result<u64, String> {
 /// (leaves 8 full FIPS 204 rejection attempts even after `f = 4` sequential replica failures).
 pub const MAX_P2P_SIGN_ATTEMPTS: usize = 12;
 
-pub struct QuantumTrustChain {
+pub struct Chain {
     pub chain_id: String,
     pub height: u64,
     pub total_liquid_and_locked_supply_uqtn: u64,
@@ -464,7 +464,7 @@ pub struct QuantumTrustChain {
     pub(crate) block_next_bundle_ids: BTreeMap<u64, u64>,
 }
 
-impl QuantumTrustChain {
+impl Chain {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         cert_registry: CertRegistryLedger,
@@ -1470,7 +1470,7 @@ pub struct SimplexProposalFilterOutcome {
 }
 
 /// Output of Phase-1 Simplex block execution (`prepare_simplex_block` / `prepare_replay_simplex_block`)
-/// carrying the unsealed block inputs and exact [`StateDelta`] ready for speculative `QtnStateDb`
+/// carrying the unsealed block inputs and exact [`StateDelta`] ready for speculative `StateDb`
 /// and `CtMmb` merkleization (`RFC-002 §4.1`).
 pub struct PreparedSimplexBlock {
     seal_inputs: BlockSealInputs,
@@ -1500,7 +1500,7 @@ impl PreparedSimplexBlock {
         self.seal_inputs.prev_block_hash
     }
 
-    /// Seals a speculatively prepared Simplex block without needing a cloned `QuantumTrustChain` (`MT-01`).
+    /// Seals a speculatively prepared Simplex block without needing a cloned `Chain` (`MT-01`).
     pub fn seal_standalone(
         self,
         chain_id: &str,
@@ -1665,7 +1665,7 @@ struct Stage4OverlayUndo {
 }
 
 impl Stage4OverlayUndo {
-    fn rollback(self, c: &mut QuantumTrustChain) -> Result<(), String> {
+    fn rollback(self, c: &mut Chain) -> Result<(), String> {
         let smt_res = self.smt_undo.rollback(&mut c.cert_registry);
         c.accounts.apply(self.accounts_undo);
         self.delegations_undo.apply(&mut c.delegations);
@@ -1758,7 +1758,7 @@ struct SimplexScalarUndo {
     vetkd_directory: Option<VetKdDirectorySummary>,
 }
 
-/// Reversible `O(Δ)` undo token returned by [`QuantumTrustChain::apply_state_delta_reversible`] (`MT-01`, `R2-MT-01`).
+/// Reversible `O(Δ)` undo token returned by [`Chain::apply_state_delta_reversible`] (`MT-01`, `R2-MT-01`).
 pub struct SimplexStateUndo {
     prev_scalars: SimplexScalarUndo,
     mtc_undo: crate::mtc_plants::tiled_log::MtcDualTrackUndo,
@@ -1789,7 +1789,7 @@ pub struct SimplexStateUndo {
 }
 
 impl SimplexStateUndo {
-    pub fn rollback(self, c: &mut QuantumTrustChain) -> Result<(), String> {
+    pub fn rollback(self, c: &mut Chain) -> Result<(), String> {
         if self.pushed_summary {
             c.block_summaries.pop();
         }

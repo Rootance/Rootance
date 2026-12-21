@@ -10,7 +10,7 @@
 //! block, so `pool balance == sum(pending) + carry` holds exactly. Stakers withdraw with the
 //! `ClaimStakingRewards` transaction. Distribution is eager (`O(accounts)` per block), which is
 //! the legacy behavior. Opt-in G0 uses lazy F1 indices and exact aggregate liabilities.
-//! Individual queries must call `QuantumTrustChain::staking_reward_balance`.
+//! Individual queries must call `Chain::staking_reward_balance`.
 
 use crate::account_id::AccountId;
 use crate::chain_kernel::AccountState;

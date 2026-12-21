@@ -4,7 +4,7 @@ pub(super) struct Plan {
     unbond_reserve: u64,
 }
 
-impl QuantumTrustChain {
+impl Chain {
     pub(super) fn plan_staking(
         &self,
         ctx: &TxContext<'_>,

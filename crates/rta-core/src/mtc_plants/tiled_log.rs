@@ -268,7 +268,7 @@ pub struct MtcTiledIssuanceLog {
     log_dir: Option<PathBuf>,
     /// When `true`, retains ONLY the `1.5 KiB` binary-carry `frontier` and `max_not_after_unix`
     /// (zero tile/entry buffers, zero disk I/O) — used by `rta-validator`'s canonical chain so
-    /// `QtnStorageEngine` is the single disk-backed tile owner (`R2-MT-02`).
+    /// `StorageEngine` is the single disk-backed tile owner (`R2-MT-02`).
     frontier_only: bool,
 }
 

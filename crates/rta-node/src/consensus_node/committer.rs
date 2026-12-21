@@ -1,9 +1,9 @@
 use super::*;
 
 /// Requests served by the four-pillar storage task ([`spawn_qmdb_committer`]), which owns
-/// [`QtnStorageEngine`].
+/// [`StorageEngine`].
 pub enum ArchiveRequest {
-    /// Phase 1 of speculative block merkleization (`QtnStateDb` + `CtMmb` + parent `BlockMmb`).
+    /// Phase 1 of speculative block merkleization (`StateDb` + `CtMmb` + parent `BlockMmb`).
     SpeculativePrepare {
         parent_digest: [u8; 32],
         height: u64,
@@ -21,14 +21,14 @@ pub enum ArchiveRequest {
     /// Atomically commits a newly finalized block and its incremental [`StateDelta`] across all 4 pillars.
     Commit(Box<FinalizedSimplexEntry>, Box<StateDelta>),
     /// Single-hop archived finalized block by Simplex digest (`RequestBlock` backfill).
-    Block(Sha256Digest, oneshot::Sender<Option<QtnSimplexBlock>>),
+    Block(Sha256Digest, oneshot::Sender<Option<SimplexBlock>>),
     /// Archived finalized blocks from a height (`RequestFinalized` catch-up).
     Range(u64, oneshot::Sender<Option<FinalizedRange>>),
     /// One archived finalized block by height (`/rpc/block/{height}`).
     Info(u64, oneshot::Sender<Option<FinalizedBlockInfo>>),
-    /// Atomically anchored verifiable `QtnStateDb` proof (`KeyValueProof` or `ExclusionProof`).
+    /// Atomically anchored verifiable `StateDb` proof (`KeyValueProof` or `ExclusionProof`).
     ProveState([u8; 32], oneshot::Sender<Option<AnchoredStateProof>>),
-    /// Multi-key `QtnStateDb` proofs anchored to one atomic commit turn (no intervening commit).
+    /// Multi-key `StateDb` proofs anchored to one atomic commit turn (no intervening commit).
     ProveStateMany(Vec<[u8; 32]>, oneshot::Sender<Option<Vec<AnchoredStateProof>>>),
     /// Point lookup for archive-only proof servers. No QMDB inclusion path is needed.
     ReadBeacon(
@@ -48,7 +48,7 @@ pub enum ArchiveRequest {
         oneshot::Sender<
             Option<(
                 u64,
-                BTreeMap<[u8; 32], crate::storage_engine::QtnVerifiableStateProof>,
+                BTreeMap<[u8; 32], crate::storage_engine::VerifiableStateProof>,
             )>,
         >,
     ),
@@ -74,7 +74,7 @@ pub enum ArchiveRequest {
         now_unix: u64,
         reply: oneshot::Sender<Option<crate::mtc_tiled_store::TlogReply>>,
     },
-    /// Publishes an externally cosigned `MtcCheckpoint` onto `QtnStorageEngine` and optionally
+    /// Publishes an externally cosigned `MtcCheckpoint` onto `StorageEngine` and optionally
     /// allocates a Landmark strictly up to that cosigned checkpoint boundary (`R2-MT-03`).
     PublishMtcCheckpoint {
         track: rta_core::mtc_plants::MtcCaTrack,
@@ -152,14 +152,14 @@ pub fn query_archive_blocking<T>(
 ///   `MAX_SYNC_BATCH_BLOCKS` consecutive blocks directly against the covering permanent
 ///   [`L1LandmarkRecord`] + RFC 9162 header inclusion proof (`BatchFinalityAuth::LandmarkAnchored`).
 async fn archived_range<E: StorageContext + Spawner + Supervisor, S: Strategy>(
-    store: &QtnStorageEngine<E, S>,
+    store: &StorageEngine<E, S>,
     from_height: u64,
 ) -> Option<FinalizedRange> {
     if from_height >= store.hot_pruned_below_height() {
         let mut batch = BatchBuilder::default();
         let mut height = from_height;
         while let Ok(Some(rec)) = store.get_block_record(height).await {
-            let Ok(block) = cbor2::from_slice::<QtnSimplexBlock>(&rec.simplex_block) else {
+            let Ok(block) = cbor2::from_slice::<SimplexBlock>(&rec.simplex_block) else {
                 break;
             };
             let own_certificate = (rec.certified_digest == rec.simplex_digest)
@@ -195,7 +195,7 @@ async fn archived_range<E: StorageContext + Spawner + Supervisor, S: Strategy>(
         if next_bytes > MAX_SYNC_BATCH_FIRST_CUT_BYTES {
             break;
         }
-        let Ok(block) = cbor2::from_slice::<QtnSimplexBlock>(&rec.simplex_block) else {
+        let Ok(block) = cbor2::from_slice::<SimplexBlock>(&rec.simplex_block) else {
             break;
         };
         bytes = next_bytes;
@@ -219,12 +219,12 @@ async fn archived_range<E: StorageContext + Spawner + Supervisor, S: Strategy>(
 /// Reads one archived finalized block for `/rpc/block/{height}` (supports both hot certified and
 /// cold >24h pruned blocks).
 async fn archived_info<E: StorageContext + Spawner + Supervisor, S: Strategy>(
-    store: &QtnStorageEngine<E, S>,
+    store: &StorageEngine<E, S>,
     height: u64,
     participants: usize,
 ) -> Option<FinalizedBlockInfo> {
     let rec = store.get_block_record(height).await.ok()??;
-    let simplex_block = cbor2::from_slice::<QtnSimplexBlock>(&rec.simplex_block).ok()?;
+    let simplex_block = cbor2::from_slice::<SimplexBlock>(&rec.simplex_block).ok()?;
     let certificate_signers = if rec.simplex_finality_cert.is_empty() {
         0
     } else {
@@ -244,7 +244,7 @@ async fn archived_info<E: StorageContext + Spawner + Supervisor, S: Strategy>(
 }
 
 async fn persist_certified_landmark<E: StorageContext + Spawner + Supervisor, S: Strategy>(
-    store: &mut QtnStorageEngine<E, S>,
+    store: &mut StorageEngine<E, S>,
     header: SimplexHeader,
     certified: &FinalizedSimplexEntry,
 ) -> Result<L1LandmarkRecord, String> {
@@ -284,7 +284,7 @@ async fn persist_certified_landmark<E: StorageContext + Spawner + Supervisor, S:
     Ok(record)
 }
 
-/// Spawns the durable four-pillar [`QtnStorageEngine`] task (`RFC-002 §4.1 & §5.2`):
+/// Spawns the durable four-pillar [`StorageEngine`] task (`RFC-002 §4.1 & §5.2`):
 /// services speculative `MerkleizedBatch` preparation/registration, executes the 5-step atomic
 /// finality commit with zero re-hashing, and answers single-hop archive & verifiable proof queries.
 ///
@@ -303,8 +303,8 @@ pub type MtcCommitCheckpointFn = Box<
 
 pub fn spawn_qmdb_committer<E, S>(
     context: E,
-    store: QtnStorageEngine<E, S>,
-    state: Arc<Mutex<QtnConsensusState>>,
+    store: StorageEngine<E, S>,
+    state: Arc<Mutex<ConsensusState>>,
     rx: futures::channel::mpsc::UnboundedReceiver<ArchiveRequest>,
 ) -> Handle<()>
 where
@@ -314,12 +314,12 @@ where
     spawn_qmdb_committer_with_mtc_publisher(context, store, state, rx, None)
 }
 
-/// Spawns the durable four-pillar [`QtnStorageEngine`] task with an optional automatic MTC
+/// Spawns the durable four-pillar [`StorageEngine`] task with an optional automatic MTC
 /// checkpoint + landmark publisher (`R2-MT-03`).
 pub fn spawn_qmdb_committer_with_mtc_publisher<E, S>(
     context: E,
-    mut store: QtnStorageEngine<E, S>,
-    state: Arc<Mutex<QtnConsensusState>>,
+    mut store: StorageEngine<E, S>,
+    state: Arc<Mutex<ConsensusState>>,
     mut rx: futures::channel::mpsc::UnboundedReceiver<ArchiveRequest>,
     mut mtc_publisher: Option<MtcCommitCheckpointFn>,
 ) -> Handle<()>
@@ -338,7 +338,7 @@ where
                     .seed_genesis_if_empty(&genesis_chain, digest_bytes(&genesis_digest))
                     .await
                 {
-                    eprintln!("FATAL: QtnStorageEngine genesis seed failed: {e}");
+                    eprintln!("FATAL: StorageEngine genesis seed failed: {e}");
                     if store.is_poisoned() {
                         return;
                     }
@@ -527,12 +527,12 @@ where
                             }
                             Err(e) => {
                                 eprintln!(
-                                    "FATAL: QtnStorageEngine commit_block #{} failed: {e}",
+                                    "FATAL: StorageEngine commit_block #{} failed: {e}",
                                     entry.height
                                 );
                                 if store.is_poisoned() {
                                     eprintln!(
-                                        "FATAL: QtnStorageEngine poisoned; halting committer task"
+                                        "FATAL: StorageEngine poisoned; halting committer task"
                                     );
                                     break;
                                 }
@@ -627,7 +627,7 @@ where
                                 let proof = store.prove_state_key_anchored(&key).await.ok()?;
                                 if matches!(
                                     proof.proof,
-                                    crate::storage_engine::QtnVerifiableStateProof::Inclusion { .. }
+                                    crate::storage_engine::VerifiableStateProof::Inclusion { .. }
                                 ) {
                                     return Some(Some((kind, proof)));
                                 }
@@ -679,7 +679,7 @@ where
                                 .get_block_record_by_simplex_digest(&certified_digest)
                                 .await
                                 .ok()??;
-                            let cert_blk: QtnSimplexBlock =
+                            let cert_blk: SimplexBlock =
                                 cbor2::from_slice(&cert_rec.simplex_block).ok()?;
                             let certified_header = cert_blk.effective_simplex_header();
                             if target_height == 0 || target_height >= certified_header.height {

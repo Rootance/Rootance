@@ -56,7 +56,7 @@ QTN_PROFILE=ci python3 -B scripts/e2e_acme_client.py
 
 编译完成后将产出 5 个独立可执行文件：
 - `./target/ci/rta-core` — 单机 PoS-BFT 模拟器、ACME v2 / C2SP MTC 网关、Chain RPC 与本地隔离副本集群
-- `./target/ci/rta-validator` — 多主机 Commonware `simplex` L1 BFT 验证者节点（搭载四支柱 `QtnStorageEngine`）
+- `./target/ci/rta-validator` — 多主机 Commonware `simplex` L1 BFT 验证者节点（搭载四支柱 `StorageEngine`）
 - `./target/ci/rta-signer` — 独立隔离 L2 门限 `ML-DSA-65` 与 `PQ-vetKD` 签名节点（`--init-vault`、`--ceremony`、`--endorse-genesis`、`--worker`）。升级时需重新配置旧开发版密钥库和状态快照，切勿将旧 WAL 搬到新密钥库。
 - `./target/ci/rta-gateway` — 无状态水平扩展 HTTP / RPC / C2SP 静态瓦片边缘代理
 - `./target/ci/rta-cli` — 零外部运行时依赖的用户与开发者命令行工具（严格零 `commonware-*` 依赖）
@@ -244,7 +244,7 @@ rta-cli gov reveal "${trust[@]}" "${proposal[@]}" --url "$URL" --key relay.json 
 - 在线区块携带可还原的用户交易，以及全部 **17 类强类型系统操作（`SystemOp`）**（水龙头、ACME 开户与欢迎销毁、EAB 赞助账户初始化、`AppendMtcLogEntry` 高度-8 瓦片 MTC 日志追加、证书注册表记录、证书归属、身份绑定与取代、吊销、`keyChange`、验证者罚没、`SubmitBeaconSeed` 验证者加密随机熵种子、`AnchorTimestampDigest` 后量子 TSA 时间戳锚定、`ArchivePublicTimelockKey` 公共 UTC 时间锁密钥归档，以及 Simplex `Threshold` 命令与 `EnqueueGatewayOrder` 订单），统一由区块状态根（`QTN-BLOCK-STATE-ROOT-V8|`）承诺。网关绝不会绕过区块直接修改账本。
 - 已认证 L1 验证者通过 `SubmitBeaconSeed` 签名交易补交种子需支付 `50 Gas`，提议者系统操作免费。任意账户对同一摘要重复提交经认证的 TSA 请求均可免费获取原始锚点。
 - `GET /chain/blocks` 的 `system_op_kinds` 字段列出每块包含的系统操作类型；`GET /chain/block/{h}` 在区块仍保留于内存时（最近 128 块）返回完整区块体。
-- `QuantumTrustChain::replay_block` 可从父状态逐块重新执行并要求结果完全一致；系统操作仍由运营方授权（非用户签名），且重放方需要相同的创世配置。
+- `Chain::replay_block` 可从父状态逐块重新执行并要求结果完全一致；系统操作仍由运营方授权（非用户签名），且重放方需要相同的创世配置。
 
 ---
 
@@ -574,7 +574,7 @@ sleep 3
 
 当前代码库明确区分以下**三级部署与安全成熟度边界**：
 1. **单机 ACME 模拟器（`rta-core --serve --dev-single-host-direct-sign --dev`）**：强制要求 `--dev`，在单台开发机上通过按副本独立隔离的密钥库（`vaults/{root,ica,mirrors}/`，网关结构体零私钥驻留；全部测试密钥由 `genesis_seed` 确定性派生）及外部独立 HTTP `MtcMirrorCosignerDaemon` 运行 Root（`11-of-16`）、ICA（`9-of-13`）与 `PQ-vetKD`（`9-of-13`），用于本机快速 ACME / CLI 联调。
-2. **多进程分布式 BFT 与门限节点栈（`crates/rta-node` + `crates/rta-mpc` + `crates/rta-zk`）**：通过 `X25519 + ML-KEM-768 + ML-DSA-65` 后量子混合加密传输独立运行 `rta-validator`（Commonware `simplex` + 可归因 `ML-DSA-65` 投票 + 四支柱 `QtnStorageEngine`）、`rta-signer`（`--ceremony` 无发牌方 MPC DKG / `--worker` RFC 9106 `Argon2id` `64 MiB` 加密密钥库配合 `0600` `--passphrase-file` + `128 B` `fixed::Journal` WAL + 乐观 `PQ-vetKD` 与争议按需触发 `VetKdExtractShareAir`）与无状态边缘代理 `rta-gateway`。
+2. **多进程分布式 BFT 与门限节点栈（`crates/rta-node` + `crates/rta-mpc` + `crates/rta-zk`）**：通过 `X25519 + ML-KEM-768 + ML-DSA-65` 后量子混合加密传输独立运行 `rta-validator`（Commonware `simplex` + 可归因 `ML-DSA-65` 投票 + 四支柱 `StorageEngine`）、`rta-signer`（`--ceremony` 无发牌方 MPC DKG / `--worker` RFC 9106 `Argon2id` `64 MiB` 加密密钥库配合 `0600` `--passphrase-file` + `128 B` `fixed::Journal` WAL + 乐观 `PQ-vetKD` 与争议按需触发 `VetKdExtractShareAir`）与无状态边缘代理 `rta-gateway`。
 3. **尚未完成的主网上线前置门槛（严禁宣称已完成生产认证）**：
    - **外部独立第三方密码学审计**：对可追责 `rta-mpc` Profile P2 电路、Schur 补 Module-MP12 陷门 DKG/重分享及 `KoalaBear` 5 次扩域 Plonky3 AIR 进行正式第三方审计签字。
    - **认证 HSM、跨 ASN MPIC 与公共根库（Track A）**：集成 PKCS#11 / KMIP **FIPS 140-3 Level 3 HSM**、多视点（跨 ASN）DNS / HTTP / **CAA** 交叉核验（当前为单一解析器）、**`TLS-ALPN-01`** 与 WebTrust / ETSI / CCADB 年度审计。

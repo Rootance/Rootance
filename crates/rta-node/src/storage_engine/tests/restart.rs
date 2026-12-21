@@ -39,7 +39,7 @@ fn qvsp_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
                 pq_lock: true,
             })
             .unwrap();
-        let mut store = QtnStorageEngine::open_simulation(context.child("q0"), "qvsp")
+        let mut store = StorageEngine::open_simulation(context.child("q0"), "qvsp")
             .await
             .unwrap();
         let genesis = [0x35; 32];
@@ -202,7 +202,7 @@ fn qvsp_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
             .await
             .unwrap();
         drop(store);
-        let reopened = QtnStorageEngine::open_simulation(context.child("q0_reopen"), "qvsp")
+        let reopened = StorageEngine::open_simulation(context.child("q0_reopen"), "qvsp")
             .await
             .unwrap();
         for (key, tag) in [
@@ -303,7 +303,7 @@ fn four_pillar_storage_engine_speculative_pipeline_proofs_and_cold_restart() {
 
         let genesis_digest = [0x10u8; 32];
         let mut store =
-            QtnStorageEngine::open_simulation(context.child("store_run1"), "val-0")
+            StorageEngine::open_simulation(context.child("store_run1"), "val-0")
                 .await
                 .unwrap();
         store
@@ -438,7 +438,7 @@ fn four_pillar_storage_engine_speculative_pipeline_proofs_and_cold_restart() {
         // Verify unified RFC 9162 L1HeaderTiledLog & Dual-Track MtcTiledLogStore inclusion proofs!
         let b_proof = store.prove_block_inclusion(0).await.unwrap();
         assert!(
-            QtnStorageEngine::<deterministic::Context>::verify_mmb_inclusion(
+            StorageEngine::<deterministic::Context>::verify_mmb_inclusion(
                 &b_proof,
                 0,
                 &digest1,
@@ -484,7 +484,7 @@ fn four_pillar_storage_engine_speculative_pipeline_proofs_and_cold_restart() {
             let absent = acct_state_key(&AccountId::from_u128(1 << 99));
             let (_, missing) = store.prove_state_key(&absent).await.unwrap();
             let mut tampered = alice_proof.clone();
-            let QtnVerifiableStateProof::Inclusion { encoded_value, .. } = &mut tampered else {
+            let VerifiableStateProof::Inclusion { encoded_value, .. } = &mut tampered else {
                 panic!("expected Alice inclusion");
             };
             encoded_value[0] ^= 1;
@@ -504,7 +504,7 @@ fn four_pillar_storage_engine_speculative_pipeline_proofs_and_cold_restart() {
                         inclusion_proof: b_proof.proof_bytes.clone(),
                     },
                 };
-                let native = QtnVerifiableStateProof::verify_portable(&env, &key, &trust);
+                let native = VerifiableStateProof::verify_portable(&env, &key, &trust);
                 let portable =
                     env.verify(&key, &trust, verify_qmdb_verifiable_state_proof_cbor);
                 assert_eq!(native.is_ok(), valid);
@@ -560,7 +560,7 @@ fn four_pillar_storage_engine_speculative_pipeline_proofs_and_cold_restart() {
         // Cold restart & stream_range state reconstruction (zero ChainLedgerSnapshot on disk!).
         drop(store);
         let reopened =
-            QtnStorageEngine::open_simulation(context.child("store_run2"), "val-0")
+            StorageEngine::open_simulation(context.child("store_run2"), "val-0")
                 .await
                 .unwrap();
         assert_eq!(reopened.state_root(), summary1.state_root);
@@ -586,7 +586,7 @@ fn four_pillar_storage_engine_speculative_pipeline_proofs_and_cold_restart() {
             cbor2::from_slice(meta.get(&meta_landmark_index_key()).unwrap()).unwrap();
         assert_eq!(index.latest_landmark_id, 0);
         drop(reopened);
-        let third = QtnStorageEngine::open_simulation(context.child("store_run3"), "val-0")
+        let third = StorageEngine::open_simulation(context.child("store_run3"), "val-0")
             .await
             .unwrap();
         assert_eq!(third.landmarks_list(), vec![landmark(1), landmark(2)]);

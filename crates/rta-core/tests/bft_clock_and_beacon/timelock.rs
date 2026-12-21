@@ -200,7 +200,7 @@ fn key_scoped_timelock_utc_archive_isolation_and_replay() {
         plan_id: ByteArray::new([0xAA; 32]),
     };
     let ready_digest =
-        QuantumTrustChain::vetkd_master_readiness_digest(&chain.chain_id, &k1_rec).unwrap();
+        Chain::vetkd_master_readiness_digest(&chain.chain_id, &k1_rec).unwrap();
     let mut ready_sigs = BTreeMap::new();
     for nid in [1u32, 2] {
         let (_, sk) = ml_dsa_65::KG::keygen_from_seed(&l2_seeds[&nid]);

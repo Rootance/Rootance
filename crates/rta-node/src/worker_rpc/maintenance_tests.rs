@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     consensus_node::FinalizedSimplexEntry,
     mldsa_scheme::MlDsa65PrivateKey,
-    storage_engine::QtnStorageEngine,
+    storage_engine::StorageEngine,
     validator_rpc::{serve_http, write_http_response},
 };
 use commonware_codec::Encode;
@@ -17,7 +17,7 @@ use commonware_parallel::Sequential;
 use commonware_runtime::{deterministic, Supervisor as _};
 use commonware_utils::iter::NonEmpty;
 use rta_core::{
-    chain_kernel::{PasskeyCredential, QuantumTrustChain},
+    chain_kernel::{PasskeyCredential, Chain},
     pq_vetkd::{
         lifecycle::{MasterBudget, MasterLifecycleStatus, Purpose},
         protocol::epoch_pair_commitment,
@@ -34,10 +34,10 @@ use std::{
     },
 };
 
-pub(crate) fn template() -> QtnGenesisTemplate {
+pub(crate) fn template() -> GenesisTemplate {
     let pk = MlDsa65PrivateKey::from_seed_bytes([121; 32]).public_key();
     let acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, pk.as_array(), 0);
-    QtnGenesisTemplate::deterministic("handover", 714, 0, [(pk, acct)].into())
+    GenesisTemplate::deterministic("handover", 714, 0, [(pk, acct)].into())
 }
 
 pub(crate) fn record(
@@ -98,7 +98,7 @@ pub(crate) fn record(
 }
 
 fn register(
-    chain: &mut QuantumTrustChain,
+    chain: &mut Chain,
     key: &MlDsa65PrivateKey,
 ) -> rta_core::account_id::AccountId {
     let alg = CosePasskeyAlg::MlDsa65PostQuantum;
@@ -137,7 +137,7 @@ impl Drop for CertifiedWorker {
 
 pub(crate) async fn certified_worker(
     ctx: deterministic::Context,
-    mut genesis: QtnGenesisTemplate,
+    mut genesis: GenesisTemplate,
     next: &SignerVaultData,
     records: Vec<VetKdMasterRecord>,
     dir: &Path,
@@ -246,7 +246,7 @@ pub(crate) async fn certified_worker(
         landmark_wots: None,
         q3: None,
     }));
-    let mut store = QtnStorageEngine::open_simulation(ctx.child("ledger"), "maintenance-ledger")
+    let mut store = StorageEngine::open_simulation(ctx.child("ledger"), "maintenance-ledger")
         .await
         .unwrap();
     store.seed_genesis_if_empty(&chain, parent).await.unwrap();
@@ -269,7 +269,7 @@ pub(crate) async fn certified_worker(
     let (ledger, delta) = chain
         .finalize_prepared_simplex_block(prepared, Some(roots))
         .unwrap();
-    let block = QtnSimplexBlock {
+    let block = SimplexBlock {
         epoch: 0,
         view: 1,
         parent_view: 0,

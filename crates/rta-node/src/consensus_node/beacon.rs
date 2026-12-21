@@ -1,6 +1,6 @@
 use super::*;
 
-impl QtnConsensusState {
+impl ConsensusState {
     /// Deterministically builds an FO-IBE encrypted 32-byte `StrongBeacon` seed `SystemOp` for
     /// `proposer_account` on `chain` when an active `VetKd` committee is collecting seeds for
     /// `latest_strong_beacon_round + 1` and the collection window is still open (`R2-TB-01`, `R2-TB-02`).
@@ -8,7 +8,7 @@ impl QtnConsensusState {
         randao_master_seed: &[u8; 32],
         validated: Option<&rta_core::pq_vetkd::ValidatedVetKdMpk>,
         cached: &mut Option<Arc<SystemOp>>,
-        chain: &QuantumTrustChain,
+        chain: &Chain,
         proposer_account: AccountId,
         next_height: u64,
         next_ts: u64,
@@ -30,7 +30,7 @@ impl QtnConsensusState {
         randao_master_seed: &[u8; 32],
         validated: Option<&rta_core::pq_vetkd::ValidatedVetKdMpk>,
         cached: &mut Option<Arc<SystemOp>>,
-        chain: &QuantumTrustChain,
+        chain: &Chain,
         pending_batch_switch: Option<&rta_core::beacon_pke::BeaconPkBatchRecord>,
         proposer_account: AccountId,
         next_height: u64,
@@ -178,7 +178,7 @@ impl QtnConsensusState {
 
     pub(super) fn beacon_validator_seed(
         randao_master_seed: &[u8; 32],
-        chain: &QuantumTrustChain,
+        chain: &Chain,
         proposer_account: AccountId,
         round: u64,
     ) -> Zeroizing<[u8; 32]> {
@@ -198,7 +198,7 @@ impl QtnConsensusState {
     fn build_ephemeral_beacon_seed(
         randao_master_seed: &[u8; 32],
         cached: &mut Option<Arc<SystemOp>>,
-        chain: &QuantumTrustChain,
+        chain: &Chain,
         override_batch: Option<&rta_core::beacon_pke::BeaconPkBatchRecord>,
         proposer_account: AccountId,
         active_round: u64,
@@ -288,7 +288,7 @@ impl QtnConsensusState {
     /// collected round covered, then multi-master ops. Bounded to [`MAX_PROPOSAL_BEACON_OP_BYTES`]
     /// so beacon ops can never starve user transaction wire budget. The kernel re-validates all.
     pub(super) fn beacon_pool_ops_for(
-        chain: &QuantumTrustChain,
+        chain: &Chain,
         pool: &[Arc<SystemOp>],
         next_height: u64,
         next_ts: u64,

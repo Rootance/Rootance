@@ -91,11 +91,11 @@ fn wave_l1_4_primary_backup_silent_dedup_failover_ghost_batch_and_prebuilt_propo
         const MB_LABELS: [&str; 4] = ["w4_mb_0", "w4_mb_1", "w4_mb_2", "w4_mb_3"];
 
         for (idx, pk) in participants.iter().enumerate() {
-            let st = Arc::new(Mutex::new(QtnConsensusState::new(
+            let st = Arc::new(Mutex::new(ConsensusState::new(
                 template.clone(),
                 schemes_sorted[idx].clone(),
             )));
-            let store = QtnStorageEngine::open_simulation(
+            let store = StorageEngine::open_simulation(
                 context.child(STORE_LABELS[idx]),
                 STORE_LABELS[idx],
             )
@@ -118,7 +118,7 @@ fn wave_l1_4_primary_backup_silent_dedup_failover_ghost_batch_and_prebuilt_propo
                 .register(crate::pq_transport::CH_MEMPOOL_BATCH, quota)
                 .await
                 .unwrap();
-            let auto = QtnSimplexAutomaton::new(Arc::clone(&st), bf_tx, Some(arch_tx));
+            let auto = SimplexAutomaton::new(Arc::clone(&st), bf_tx, Some(arch_tx));
             spawn_backfill_actor(context.child(BF_LABELS[idx]), auto.clone(), bf_rx);
             let mb_h = spawn_micro_batch_actor(
                 context.child(MB_LABELS[idx]),
@@ -289,7 +289,7 @@ fn wave_l1_4_primary_backup_silent_dedup_failover_ghost_batch_and_prebuilt_propo
             assert_eq!(
                 cbor2::to_canonical_vec(&rebuilt).unwrap(),
                 full_cbor,
-                "CompactProposal::try_assemble_block must reconstruct QtnSimplexBlock byte-for-byte"
+                "CompactProposal::try_assemble_block must reconstruct SimplexBlock byte-for-byte"
             );
         }
 
@@ -326,13 +326,13 @@ fn wave_l1_4_primary_backup_silent_dedup_failover_ghost_batch_and_prebuilt_propo
         let sender_idx = (leader2_idx + 1) % 4;
         automatons[sender_idx].send_backfill(
             Recipients::One(participants[leader2_idx].clone()),
-            &QtnBackfillMessage::AnnounceCompactProposal {
+            &BackfillMessage::AnnounceCompactProposal {
                 proposal: ghost_proposal,
             },
         );
         automatons[sender_idx].send_backfill(
             Recipients::One(participants[leader2_idx].clone()),
-            &QtnBackfillMessage::AnnounceCompactProposal {
+            &BackfillMessage::AnnounceCompactProposal {
                 proposal: compact1.clone(),
             },
         );
@@ -398,11 +398,11 @@ fn wave_l1_4_primary_backup_silent_dedup_failover_ghost_batch_and_prebuilt_propo
         if leader3_idx != leader2_idx {
             automatons[leader2_idx].send_backfill(
                 Recipients::One(participants[leader3_idx].clone()),
-                &QtnBackfillMessage::AnnounceBlock { block: blk1.clone() },
+                &BackfillMessage::AnnounceBlock { block: blk1.clone() },
             );
             automatons[leader2_idx].send_backfill(
                 Recipients::One(participants[leader3_idx].clone()),
-                &QtnBackfillMessage::AnnounceBlock { block: blk2.clone() },
+                &BackfillMessage::AnnounceBlock { block: blk2.clone() },
             );
             context.sleep(Duration::from_millis(30)).await;
         }

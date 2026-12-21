@@ -62,7 +62,7 @@ fn test_compact_cbor_keys_and_bstr_encoding_across_state_and_wire() {
     assert_eq!(*ks_back.genesis_seed, [0xABu8; 32]);
 
     // 2. Sample blocks for GatewayPersistentSnapshot compact CBOR roundtrip
-    let sample_blocks = QuantumTrustPkiBlockchain::genesis(&mut rng).blocks;
+    let sample_blocks = PkiBlockchain::genesis(&mut rng).blocks;
 
     // 3. SignedPasskeyTx with RequestThresholdX509Cert (verifies ByteArray<1952> roundtrip, fixing old serde_pk_bytes bug!)
     let (sender_pk, sender_sk) = keygen_ml_dsa_65(&mut rng);

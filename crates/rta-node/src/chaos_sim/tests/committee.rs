@@ -43,7 +43,7 @@ fn chaos_13_l2_signers_malicious_reshare_dealing_and_compensated_sign_dispute_ti
         run_distributed_keygen("qtn-chaos-l2-lifecycle", T_L2, N_L2, &mut rng);
     let ica_tr = Box::new(ica_tr);
 
-    let mut template = QtnGenesisTemplate::deterministic(
+    let mut template = GenesisTemplate::deterministic(
         DEFAULT_CHAIN_ID,
         seed ^ 0x55AA,
         1_750_000_000_000,
@@ -185,10 +185,10 @@ fn chaos_13_l2_signers_malicious_reshare_dealing_and_compensated_sign_dispute_ti
 
     // Simplex heights are strictly contiguous (`SIMPLEX_LINKAGE`), so jumping over a
     // complaint / dispute window seals one empty block per skipped height first.
-    let mut exec_block = |chain: &mut rta_core::chain_kernel::QuantumTrustChain,
+    let mut exec_block = |chain: &mut rta_core::chain_kernel::Chain,
                           h: u64,
                           txs: Vec<rta_core::chain_kernel::SignedPasskeyTx>| {
-        let mut seal = |chain: &mut rta_core::chain_kernel::QuantumTrustChain,
+        let mut seal = |chain: &mut rta_core::chain_kernel::Chain,
                         bh: u64,
                         txs: Vec<rta_core::chain_kernel::SignedPasskeyTx>| {
             let ts = base_ts + bh * SLOT_MS;

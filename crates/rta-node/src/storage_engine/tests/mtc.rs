@@ -27,7 +27,7 @@ fn global_state_stays_constant_size_and_dual_track_mtc_appends_plus_revocation()
 
         let genesis_digest = [0x22u8; 32];
         let mut store =
-            QtnStorageEngine::open_simulation(context.child("store_ct1"), "val-ct")
+            StorageEngine::open_simulation(context.child("store_ct1"), "val-ct")
                 .await
                 .unwrap();
         store
@@ -221,7 +221,7 @@ fn global_state_stays_constant_size_and_dual_track_mtc_appends_plus_revocation()
             rta_core::clock::unix_now_ms()
         ));
         let open = |label| {
-            QtnStorageEngine::open_with_mtc_dir(
+            StorageEngine::open_with_mtc_dir(
                 context.child(label),
                 "val-ct",
                 Sequential,
@@ -288,7 +288,7 @@ fn mtc_multi_generation_rotation_pruning_checkpoint_persistence_and_s07_ct_root_
 
         let genesis_digest = [0x50u8; 32];
         let mut store =
-            QtnStorageEngine::open_simulation(context.child("rot_run1"), "val-rot")
+            StorageEngine::open_simulation(context.child("rot_run1"), "val-rot")
                 .await
                 .unwrap();
         store
@@ -533,7 +533,7 @@ fn mtc_multi_generation_rotation_pruning_checkpoint_persistence_and_s07_ct_root_
         // Cold restart MUST recover active generation #3, retired serial ranges, and exact `ct_mmb_root` (`S05`)!
         drop(store);
         let reopened =
-            QtnStorageEngine::open_simulation(context.child("rot_run2"), "val-rot")
+            StorageEngine::open_simulation(context.child("rot_run2"), "val-rot")
                 .await
                 .unwrap();
         assert_eq!(reopened.ct_mmb_root().unwrap(), expected_root_after_prune);

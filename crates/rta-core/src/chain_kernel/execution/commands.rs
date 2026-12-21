@@ -6,7 +6,7 @@ pub(super) struct ReadyCalls {
     pub(super) outcomes: BTreeMap<u64, Result<ThresholdSyscallReceipt, String>>,
 }
 
-impl QuantumTrustChain {
+impl Chain {
     pub(super) fn advance_commands(
         &self,
         block: &BlockContext<'_>,

@@ -56,7 +56,7 @@ QTN_PROFILE=ci python3 -B scripts/e2e_acme_client.py
 
 The build produces five standalone executables:
 - `./target/ci/rta-core` — single-host PoS-BFT simulator, ACME v2 / C2SP MTC gateway, Chain RPC, and isolated local replica cluster
-- `./target/ci/rta-validator` — multi-host Commonware `simplex` L1 BFT validator with four-pillar `QtnStorageEngine`
+- `./target/ci/rta-validator` — multi-host Commonware `simplex` L1 BFT validator with four-pillar `StorageEngine`
 - `./target/ci/rta-signer` — isolated L2 threshold `ML-DSA-65` & `PQ-vetKD` signer (`--init-vault`, `--ceremony`, `--endorse-genesis`, `--worker`). Reprovision prior development vaults and state snapshots on upgrade. Never transplant an old WAL into a new vault.
 - `./target/ci/rta-gateway` — stateless horizontal HTTP / RPC / C2SP tile edge proxy
 - `./target/ci/rta-cli` — zero-runtime-dependency user & developer CLI (strictly zero `commonware-*` dependencies)
@@ -244,7 +244,7 @@ rta-cli gov reveal "${trust[@]}" "${proposal[@]}" --url "$URL" --key relay.json 
 - Each live block carries reconstructible user transactions plus the **17 typed `SystemOp` variants** (faucet, ACME account opening and welcome burn, EAB sponsor seeding, `AppendMtcLogEntry` height-8 tiled MTC log appends, certificate registry records, certificate ownership, identity bindings and superseding, revocations, `keyChange`, validator slashing, `SubmitBeaconSeed` encrypted validator randomness seeds, `AnchorTimestampDigest` PQ TSA anchors, `ArchivePublicTimelockKey` public UTC timelock keys, plus Simplex `Threshold` commands and `EnqueueGatewayOrder` orders). All are committed under the block state root (`QTN-BLOCK-STATE-ROOT-V8|`); the gateway never mutates the ledger outside of blocks.
 - A certified validator pays `50 Gas` for a signed `SubmitBeaconSeed` fallback. Proposer system operations are free. Any authenticated account can repeat a TSA POST to retrieve the first anchor at no extra cost.
 - `GET /chain/blocks` lists each block's system-op kinds in `system_op_kinds`; `GET /chain/block/{h}` returns the full block body while the block is still retained in memory (the latest 128 blocks).
-- `QuantumTrustChain::replay_block` re-executes blocks from the parent state and requires identical results. System ops are still authorized by the operator (they are not user-signed), and the replaying party needs the same genesis configuration.
+- `Chain::replay_block` re-executes blocks from the parent state and requires identical results. System ops are still authorized by the operator (they are not user-signed), and the replaying party needs the same genesis configuration.
 
 ---
 
@@ -574,7 +574,7 @@ Global flag: `--url <URL>` (default `http://127.0.0.1:18880`). On Unix, key file
 
 The current codebase cleanly distinguishes **three deployment & security tiers**:
 1. **Single-host ACME simulator (`rta-core --serve --dev-single-host-direct-sign --dev`)**: requires `--dev` and runs Root (`11-of-16`), ICA (`9-of-13`), `PQ-vetKD` (`9-of-13`) and external HTTP `MtcMirrorCosignerDaemon` services over isolated per-replica vaults (`vaults/{root,ica,mirrors}/`, zero private shares in gateway structs; all simulator keys derive from `genesis_seed`) on one machine for rapid local ACME / CLI integration testing.
-2. **Multi-process BFT & Threshold stack (`crates/rta-node` + `crates/rta-mpc` + `crates/rta-zk`)**: runs independent `rta-validator` (Commonware `simplex` + attributable `ML-DSA-65` votes + four-pillar `QtnStorageEngine`), `rta-signer` (`--ceremony` dealerless MPC DKG / `--worker` RFC 9106 `Argon2id` `64 MiB` encrypted vault unlocked via `0600` `--passphrase-file` + `128 B` `fixed::Journal` WAL + optimistic `PQ-vetKD` with dispute-only `VetKdExtractShareAir`) and stateless `rta-gateway` daemons over `X25519 + ML-KEM-768 + ML-DSA-65` PQ-hybrid P2P transport.
+2. **Multi-process BFT & Threshold stack (`crates/rta-node` + `crates/rta-mpc` + `crates/rta-zk`)**: runs independent `rta-validator` (Commonware `simplex` + attributable `ML-DSA-65` votes + four-pillar `StorageEngine`), `rta-signer` (`--ceremony` dealerless MPC DKG / `--worker` RFC 9106 `Argon2id` `64 MiB` encrypted vault unlocked via `0600` `--passphrase-file` + `128 B` `fixed::Journal` WAL + optimistic `PQ-vetKD` with dispute-only `VetKdExtractShareAir`) and stateless `rta-gateway` daemons over `X25519 + ML-KEM-768 + ML-DSA-65` PQ-hybrid P2P transport.
 3. **Remaining Mainnet Launch Gates (Not Yet Production-Certified)**:
    - **External third-party cryptographic audit**: formal external review of the accountable `rta-mpc` Profile P2 circuit, Schur-complement Module-MP12 trapdoor DKG/reshare, and `KoalaBear` quintic-extension Plonky3 AIRs.
    - **HSMs, Multi-ASN MPIC & Public Root Stores (Track A)**: PKCS#11 / KMIP **FIPS 140-3 Level 3 HSM** ceremonies, multi-perspective (multi-ASN) DNS / HTTP / **CAA** corroboration (single resolver today), **`TLS-ALPN-01`**, and WebTrust / ETSI / CCADB audits.

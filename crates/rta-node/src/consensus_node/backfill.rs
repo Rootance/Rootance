@@ -4,7 +4,7 @@ use super::*;
 /// that carries its own finalization certificate (which then authenticates the whole batch).
 #[derive(Default)]
 pub(super) struct BatchBuilder {
-    blocks: Vec<QtnSimplexBlock>,
+    blocks: Vec<SimplexBlock>,
     bytes: usize,
     cut: Option<(usize, Vec<u8>)>,
 }
@@ -13,7 +13,7 @@ impl BatchBuilder {
     /// Adds the next finalized block; returns `false` once the batch is full.
     pub(super) fn push(
         &mut self,
-        block: QtnSimplexBlock,
+        block: SimplexBlock,
         encoded_len: usize,
         own_certificate: Option<&[u8]>,
     ) -> bool {
@@ -68,7 +68,7 @@ impl BatchBuilder {
 /// cannot stall block ingestion or flood the QMDB committer.
 pub fn spawn_backfill_actor<E, S, R>(
     context: E,
-    automaton: QtnSimplexAutomaton<S>,
+    automaton: SimplexAutomaton<S>,
     mut receiver: R,
 ) -> Handle<()>
 where
@@ -104,11 +104,11 @@ where
             if bytes.len() > MAX_BACKFILL_MSG_BYTES {
                 continue;
             }
-            let Ok(msg) = cbor2::from_slice::<QtnBackfillMessage>(bytes.as_ref()) else {
+            let Ok(msg) = cbor2::from_slice::<BackfillMessage>(bytes.as_ref()) else {
                 continue;
             };
             match msg {
-                QtnBackfillMessage::AnnounceBlock { block } => {
+                BackfillMessage::AnnounceBlock { block } => {
                     let should_preverify = {
                         let st = automaton.state.lock().unwrap();
                         let tip_h = st.canonical_chain.height;
@@ -140,13 +140,13 @@ where
                     };
                     automaton.run_network_actions(&sender_pk, req_blocks, req_fin);
                 }
-                QtnBackfillMessage::RequestBlock { digest } => {
+                BackfillMessage::RequestBlock { digest } => {
                     let target = Sha256Digest::from(*digest);
                     let in_memory = automaton.state.lock().unwrap().get_known_block(&target);
                     if let Some(block) = in_memory {
                         automaton.send_backfill(
                             Recipients::One(sender_pk),
-                            &QtnBackfillMessage::AnnounceBlock { block },
+                            &BackfillMessage::AnnounceBlock { block },
                         );
                     } else if in_flight.len() < MAX_CONCURRENT_ARCHIVE_REPLIES {
                         let auto = automaton.clone();
@@ -158,18 +158,18 @@ where
                             if let Some(block) = block {
                                 auto.send_backfill(
                                     Recipients::One(sender_pk),
-                                    &QtnBackfillMessage::AnnounceBlock { block },
+                                    &BackfillMessage::AnnounceBlock { block },
                                 );
                             }
                         }));
                     }
                 }
-                QtnBackfillMessage::RequestFinalized { from_height } => {
+                BackfillMessage::RequestFinalized { from_height } => {
                     let in_memory = automaton.state.lock().unwrap().finalized_range(from_height);
                     if let Some(range) = in_memory {
                         automaton.send_backfill(
                             Recipients::One(sender_pk),
-                            &QtnBackfillMessage::FinalizedBatch {
+                            &BackfillMessage::FinalizedBatch {
                                 blocks: range.blocks,
                                 certificate: ByteBuf::from(range.certificate),
                                 auth: range.auth,
@@ -194,7 +194,7 @@ where
                             if let Some(range) = range {
                                 auto.send_backfill(
                                     Recipients::One(sender_pk),
-                                    &QtnBackfillMessage::FinalizedBatch {
+                                    &BackfillMessage::FinalizedBatch {
                                         blocks: range.blocks,
                                         certificate: ByteBuf::from(range.certificate),
                                         auth: range.auth,
@@ -204,7 +204,7 @@ where
                         }));
                     }
                 }
-                QtnBackfillMessage::FinalizedBatch {
+                BackfillMessage::FinalizedBatch {
                     blocks,
                     certificate,
                     auth,
@@ -213,10 +213,10 @@ where
                         && automaton.archive.is_some()
                         && blocks.len() <= MAX_SYNC_BATCH_ACCEPT_BLOCKS
                     {
-                        let filtered: Option<(Vec<QtnSimplexBlock>, bool)> = {
+                        let filtered: Option<(Vec<SimplexBlock>, bool)> = {
                             let st = automaton.state.lock().unwrap();
                             let tip_h = st.canonical_chain.height;
-                            let cand: Vec<QtnSimplexBlock> =
+                            let cand: Vec<SimplexBlock> =
                                 blocks.iter().filter(|b| b.height > tip_h).cloned().collect();
                             if let Some(last) = cand.last() {
                                 let mut parent = st.tip_digest;
@@ -310,7 +310,7 @@ where
                     };
                     automaton.run_network_actions(&sender_pk, req_blocks, req_fin);
                 }
-                QtnBackfillMessage::AnnounceCompactProposal { proposal } => {
+                BackfillMessage::AnnounceCompactProposal { proposal } => {
                     // Non-blocking `CompactProposal` assembly (`RFC-004` §6.2):
                     // NEVER `.await` missing micro-batches inside the `CH_BACKFILL` receive loop!
                     let (check_res, participants, batch_store_arc) = {
@@ -373,7 +373,7 @@ where
                             let proposer_peer = sender_pk.clone();
                             in_flight.push(Box::pin(async move {
                                 let mut missing = initial_missing;
-                                let mut assembled: Option<QtnSimplexBlock> = None;
+                                let mut assembled: Option<SimplexBlock> = None;
                                 // 3 concurrent fetch waves (`0 ms`, `+150 ms`, `+300 ms`), polling every 25 ms:
                                 for wave in 0..3usize {
                                     if wave > 0 {

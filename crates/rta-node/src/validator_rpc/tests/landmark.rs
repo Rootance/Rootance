@@ -7,7 +7,7 @@ fn wave_l1_3_cbor_zero_signature_landmark_beacon_tsa_and_tx_proofs() {
     let participants: Set<MlDsa65PublicKey> = [pk.clone()].into_iter().try_collect().unwrap();
     let val_acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, pk.as_array(), 0);
 
-    let mut template = QtnGenesisTemplate::deterministic(
+    let mut template = GenesisTemplate::deterministic(
         "qtn-wave-l1-3-rpc",
         0x3133,
         1_750_000_000_000,
@@ -36,7 +36,7 @@ fn wave_l1_3_cbor_zero_signature_landmark_beacon_tsa_and_tx_proofs() {
     let scheme =
         MlDsa65SimplexScheme::signer(default_simplex_namespace(), participants, sk.clone())
             .unwrap();
-    let state = Arc::new(Mutex::new(QtnConsensusState::new(
+    let state = Arc::new(Mutex::new(ConsensusState::new(
         template.clone(),
         scheme.clone(),
     )));
@@ -71,7 +71,7 @@ fn wave_l1_3_cbor_zero_signature_landmark_beacon_tsa_and_tx_proofs() {
     let join_res = cw_tokio::Runner::new(rt_cfg).start(|context| async move {
         use commonware_runtime::Clock as _;
         let store =
-            QtnStorageEngine::open_simulation(context.child("store"), "wave3-rpc-val")
+            StorageEngine::open_simulation(context.child("store"), "wave3-rpc-val")
                 .await
                 .unwrap();
         spawn_qmdb_committer(
@@ -189,7 +189,7 @@ fn wave_l1_3_cbor_zero_signature_landmark_beacon_tsa_and_tx_proofs() {
                 latest_strong_beacon_round: chain.latest_strong_beacon_round,
                 settled_strong_beacon: None,
             };
-            let sblock = QtnSimplexBlock {
+            let sblock = SimplexBlock {
                 epoch: 0,
                 view: h,
                 parent_view: h - 1,
@@ -338,11 +338,11 @@ fn wave_l1_3_cbor_zero_signature_landmark_beacon_tsa_and_tx_proofs() {
                             )
                             .unwrap()
                         };
-                    assert!(QtnVerifiableStateProof::verify_portable(&env, &key, &trust)
+                    assert!(VerifiableStateProof::verify_portable(&env, &key, &trust)
                         .unwrap()
                         .is_none());
                     assert!(
-                        QtnVerifiableStateProof::verify_portable(&env, &[0; 32], &trust)
+                        VerifiableStateProof::verify_portable(&env, &[0; 32], &trust)
                             .is_err()
                     );
                 }

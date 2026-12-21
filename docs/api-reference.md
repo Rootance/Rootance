@@ -180,11 +180,11 @@ Request `Accept: application/cbor` or `?format=cbor` for `SimplexStateProofCbor`
 | CBOR key | Value | JSON equivalent |
 | --- | --- | --- |
 | 1 | Requested 32-byte state key | `state_key_hex` |
-| 2 | CBOR-encoded `QtnVerifiableStateProof` in a byte string | `verifiable_proof_cbor_hex` |
+| 2 | CBOR-encoded `VerifiableStateProof` in a byte string | `verifiable_proof_cbor_hex` |
 | 3 | `SimplexHeader` | `simplexHeaderCborHex` |
 | 4 | `SimplexProofAuthCbor` | `simplexAuthCborHex` |
 
-JSON retains `proof_format = qmdb-current-v8`. Its `proofFormat` selects `simplex-landmark`, `simplex-stark` or `simplex-mldsa65`. Decode it with `SimplexStateProofCbor::from_json`. For both encodings, pass the independently derived state key and locally pinned trust to `QtnVerifiableStateProof::verify_portable` in `rta-node`. For clients without Commonware, call `env.verify(&key, &trust, verify_qmdb_verifiable_state_proof_cbor)` in `rta_core::light_client`. The result contains the authenticated value (`None` for exclusion), the finality anchor digest and the pin status. The CLI command `verify account-proof` accepts either encoding and derives the account key from `--id`. Offline inclusion can also recover the ID from the authenticated account record.
+JSON retains `proof_format = qmdb-current-v8`. Its `proofFormat` selects `simplex-landmark`, `simplex-stark` or `simplex-mldsa65`. Decode it with `SimplexStateProofCbor::from_json`. For both encodings, pass the independently derived state key and locally pinned trust to `VerifiableStateProof::verify_portable` in `rta-node`. For clients without Commonware, call `env.verify(&key, &trust, verify_qmdb_verifiable_state_proof_cbor)` in `rta_core::light_client`. The result contains the authenticated value (`None` for exclusion), the finality anchor digest and the pin status. The CLI command `verify account-proof` accepts either encoding and derives the account key from `--id`. Offline inclusion can also recover the ID from the authenticated account record.
 
 For Simplex state proofs and for beacon and TSA CBOR verification, missing pins produce `SIMPLEX_PROOF_UNPINNED`. Diagnostics may explicitly set `allow_unpinned`. This never overrides a mismatched pin. Transaction verification requires pinned trust.
 
@@ -535,7 +535,7 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; AccountStateRepr keys 1..=14 and 24..=32 (is_l2_signer = 14, randao_nonce = 24, randao_commit = 25, unbond_unlock_unix_ms = 26, locked_storage_gas = 27, guardian_policy_ref = 28, pending_recovery = 29, recovery_frozen_until_unix_ms = 30, stake_sheet = 31, locked_governance_gas = 32), AcmeAuthzRepr key 12 = caa_checked_unix,
 ; GasRateStateRepr keys 1..=8 (reserve_epoch = 6, reserve_rate_uqtn = 7, window_open_height = 8),
 ; ServiceStakedPosSeal keys 1..=7 (randao_reveal = 6, next_randao_commit = 7),
-; QtnSimplexBlock keys 1..=23 (randao_reveal = 14, next_randao_commit = 15, latest_strong_beacon = 16, latest_strong_beacon_round = 17, settled_strong_beacon = 18, chain_id = 19, header = 20, canonical_sys_ops = 21, canonical_txs = 22, detached_witnesses = 23),
+; SimplexBlock keys 1..=23 (randao_reveal = 14, next_randao_commit = 15, latest_strong_beacon = 16, latest_strong_beacon_round = 17, settled_strong_beacon = 18, chain_id = 19, header = 20, canonical_sys_ops = 21, canonical_txs = 22, detached_witnesses = 23),
 ; VetKdIdentityScope variants: AccountPrivate { 1 => account }, VerifiedDomain { 2 => tstr }, TimeLock { 3 => uint }, TimeLockUnixSec { 4 => uint }, BeaconRound { 5 => uint } (reserved for consensus StrongBeacon), AppStateGuarded (qvsp-app-scope),
 ; FinalizedBlockSummaryRepr keys 1..=35 (key 5 = state_root, key 6 = block_mmb_root,
 ; key 7 = block_state_root, 28 = timestamp_unix_ms, 29 = gas_refunded, 30 = emission_slots,
@@ -755,7 +755,7 @@ qvsp-anchor = { "Simplex": { 1 => any, 2 => any } } ; SimplexHeader, SimplexProo
             / { "Standalone": { 3 => bstr, 4 => bstr, 5 => bstr } } ; block JSON, consensus key CBOR, signature CBOR
 ```
 
-JSON carries `anchorCborHex` and the ordered array `proofsCborHex`. Field 2 contains canonical proof bytes, using `V8StateProof` on standalone and `QtnVerifiableStateProof` on Simplex. The collection endpoint returns a single path. A single record response always contains three paths under one root. For batches, require exactly the distinct paths in first-use order. A batch of 17 records from one collection needs 35 paths. The maximum of 51 occurs when all 17 records belong to different collections. A proven absence returns HTTP 200. Invalid queries return 400. Retry a standalone 409 or validator 503 when a stable authenticated view is unavailable. Verify the pinned header, query, version and application body before use. A proof establishes no freshness beyond the verified height.
+JSON carries `anchorCborHex` and the ordered array `proofsCborHex`. Field 2 contains canonical proof bytes, using `V8StateProof` on standalone and `VerifiableStateProof` on Simplex. The collection endpoint returns a single path. A single record response always contains three paths under one root. For batches, require exactly the distinct paths in first-use order. A batch of 17 records from one collection needs 35 paths. The maximum of 51 occurs when all 17 records belong to different collections. A proven absence returns HTTP 200. Invalid queries return 400. Retry a standalone 409 or validator 503 when a stable authenticated view is unavailable. Verify the pinned header, query, version and application body before use. A proof establishes no freshness beyond the verified height.
 
 #### PQ-II authentication and recovery
 

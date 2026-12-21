@@ -97,7 +97,7 @@ $$\text{serial} = (\text{log\_number} \ll 48) \;\mid\; \text{leaf\_index} \quad 
   - `/mtc/{track}/{log_no}/tile/{level}/{index...}`（永久强缓存 `Cache-Control: public, max-age=31536000, immutable`）
   - `/mtc/{track}/{log_no}/tile/entries/{index...}`
 - 任何普通对象存储（S3 / R2）、Nginx 或静态 CDN 都能以接近零成本镜像全网证书透明树。
-- **多机磁盘瓦片持久化与 `O(Δ)` 零拷贝回滚**：在多机 `rta-validator` 节点中，内存链以 `frontier_only` 模式运行（内存仅保留 `O(log N)` 前沿哈希），完整叶子条目与高度-8 瓦片全部直落 `QtnStorageEngine.mtc_tiles`（`MtcTiledLogStore`），配合投机批 `O(Δ)` 回滚与多机显式检查点发布接口（`POST /rpc/mtc/{track}/publish-checkpoint`）。
+- **多机磁盘瓦片持久化与 `O(Δ)` 零拷贝回滚**：在多机 `rta-validator` 节点中，内存链以 `frontier_only` 模式运行（内存仅保留 `O(log N)` 前沿哈希），完整叶子条目与高度-8 瓦片全部直落 `StorageEngine.mtc_tiles`（`MtcTiledLogStore`），配合投机批 `O(Δ)` 回滚与多机显式检查点发布接口（`POST /rpc/mtc/{track}/publish-checkpoint`）。
 
 验证者发布检查点前，运营者需用 `rta-validator --mtc-trust FILE` 为每条轨道指定本地可信 JSON 文件。文件包含 `track`（`track-a` 或 `track-b`）、`caDerHex`（CA 证书 DER 的十六进制编码）和与 `cosigners.json` 同格式的 `mirrorCosigners` 数组。请通过独立渠道核实这些密钥和机构归属。未配置的轨道拒绝外部发布。晋升地标时，CA 和各见证者必须对同一个日志、树大小和根签名。按去除首尾空白并转为小写的机构名去重，A 轨至少两家，B 轨至少一家。
 

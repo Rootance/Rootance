@@ -14,7 +14,7 @@ use rta_core::chain_kernel::{
     compute_randao_commit, derive_account_id, derive_onchain_randomness, derive_randao_step,
     derive_strong_beacon_round_randomness, derive_validator_randao_master_seed,
     select_dacme_attestor_subset, sign_passkey_tx, CosePasskeyAlg, PasskeyCredential,
-    QuantumTrustChain, SystemPrimitivePayload, DEFAULT_STRONG_BEACON_WINDOW_SLOTS, EPOCH_BLOCKS,
+    Chain, SystemPrimitivePayload, DEFAULT_STRONG_BEACON_WINDOW_SLOTS, EPOCH_BLOCKS,
     MICRO_QTN, UNBOND_COOLDOWN_MS,
 };
 use rta_core::clock::{ChainClock, MonotonicWallClock};
@@ -48,7 +48,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
-fn build_headless_test_chain(seed: u64) -> (Box<QuantumTrustChain>, ChaCha20Rng) {
+fn build_headless_test_chain(seed: u64) -> (Box<Chain>, ChaCha20Rng) {
     let (chain, rng, _) = headless_chain_with_slots(seed, 1);
     (chain, rng)
 }
@@ -56,7 +56,7 @@ fn build_headless_test_chain(seed: u64) -> (Box<QuantumTrustChain>, ChaCha20Rng)
 fn headless_chain_with_shares(
     seed: u64,
 ) -> (
-    Box<QuantumTrustChain>,
+    Box<Chain>,
     ChaCha20Rng,
     BTreeMap<u32, rta_core::pq_vetkd::ReplicaVetKdShare>,
 ) {
@@ -67,7 +67,7 @@ fn headless_chain_with_slots(
     seed: u64,
     pool_slots: usize,
 ) -> (
-    Box<QuantumTrustChain>,
+    Box<Chain>,
     ChaCha20Rng,
     BTreeMap<u32, rta_core::pq_vetkd::ReplicaVetKdShare>,
 ) {
@@ -82,7 +82,7 @@ fn headless_chain_with_slots(
         BTreeMap::new(),
         [0u8; ml_dsa_65::SK_LEN],
     ));
-    let mut chain = Box::new(QuantumTrustChain::new(
+    let mut chain = Box::new(Chain::new(
         CertRegistryLedger::new(),
         fast,
         empty_cluster,
@@ -103,7 +103,7 @@ fn headless_chain_with_slots(
 }
 
 fn register_pq_account(
-    chain: &mut QuantumTrustChain,
+    chain: &mut Chain,
     rng: &mut ChaCha20Rng,
     cred_id: &str,
     bond_uqtn: u64,
@@ -132,7 +132,7 @@ fn register_pq_account(
     (acct, pk_bytes, sk)
 }
 
-fn build_standalone_proof_bundle(chain: &QuantumTrustChain, state_key: &[u8; 32]) -> Value {
+fn build_standalone_proof_bundle(chain: &Chain, state_key: &[u8; 32]) -> Value {
     let blk = chain.finalized_chain.last().expect("finalized block");
     let proof = chain.v8_state_proof(state_key).unwrap();
     let kind = match &proof {
@@ -177,7 +177,7 @@ fn build_standalone_proof_bundle(chain: &QuantumTrustChain, state_key: &[u8; 32]
 }
 
 fn setup_2_of_4_l2_committee(
-    chain: &mut QuantumTrustChain,
+    chain: &mut Chain,
     rng: &mut ChaCha20Rng,
 ) -> (
     BTreeMap<u32, [u8; 32]>,

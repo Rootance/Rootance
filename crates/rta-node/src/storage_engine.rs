@@ -12,9 +12,9 @@
 //!    `archive::immutable::Archive` (`--archive-mode` permanent history) with `zstd` level-3
 //!    compression and single-hop dual indexing (`Identifier::Index(height)` &
 //!    `Identifier::Key(&FixedBytes<32>(simplex_digest))`).
-//! 3. **Pillar 3 (`QtnStateDb`)**: `qmdb::current::ordered::variable::partitioned::p64k::Db` over
+//! 3. **Pillar 3 (`StateDb`)**: `qmdb::current::ordered::variable::partitioned::p64k::Db` over
 //!    `mmb::Family` (`P = 2`, 65,536 partitions, inline up to ~33M keys; `GRAFT_CHUNK_BYTES = 32`,
-//!    grafting height `h = 8`) providing the single authoritative `QtnStateDb::root()`
+//!    grafting height `h = 8`) providing the single authoritative `StateDb::root()`
 //!    (`state_root`) with both `KeyValueProof` and `ExclusionProof` support.
 //! 4. **Pillar 4 (`HeadMeta`)**: `metadata::Metadata<E, U64, Vec<u8>>` dual-blob ping-pong + CRC32
 //!    storing the one-time `GenesisStaticAnchor` and the `CommitAnchor` mirror. It is synced on
@@ -53,7 +53,7 @@ use commonware_storage::{
             batch::MerkleizedBatch as QmdbMerkleizedBatch,
             ordered::{
                 proof::constant::{ExclusionProof, KeyValueProof},
-                variable::partitioned::p64k::{Config as QtnStateDbConfig, Db as QtnPartitionedDb},
+                variable::partitioned::p64k::{Config as StateDbConfig, Db as PartitionedDb},
             },
         },
         value::VariableEncoding,
@@ -72,7 +72,7 @@ use rta_core::{
         DetachedWitnessBundle, FinalizedBlockSummary, FinalizedPublicBlock, L1LandmarkAuthProof,
         L1LandmarkRecord,
     },
-    chain_kernel::{PasskeyAccountState, QuantumTrustChain},
+    chain_kernel::{PasskeyAccountState, Chain},
     committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot},
     identity::IdentityRegistration,
     mtc_plants::{
@@ -95,7 +95,7 @@ use std::sync::Arc;
 /// Grafting bitmap chunk width (`32 B = 256 bits`, grafting height `h = 8`, `RFC-002 §2.1`).
 pub const GRAFT_CHUNK_BYTES: usize = 32;
 
-/// Maximum encoded size of a single state value inside `QtnStateDb` (`1 MiB`).
+/// Maximum encoded size of a single state value inside `StateDb` (`1 MiB`).
 pub const QTN_STATE_MAX_VALUE_BYTES: usize = 1024 * 1024;
 
 /// Maximum encoded CBOR size of a `StoredBlockRecord` in `BlockArchive` (`8 MiB`).
@@ -238,7 +238,7 @@ fn meta_mtc_aux_key() -> U64 {
 }
 
 /// Authoritative active state database (`RFC-002 §2.1 Pillar 3`).
-pub type QtnStateDb<E, S = Sequential> = QtnPartitionedDb<
+pub type StateDb<E, S = Sequential> = PartitionedDb<
     mmb::Family,
     E,
     FixedBytes<32>,
@@ -260,15 +260,12 @@ pub struct L1HeaderInclusionProof {
     pub proof_bytes: ByteBuf,
 }
 
-/// Compatibility alias for RFC 9162 `L1HeaderTiledLog` inclusion proofs.
-pub type QtnMmbProof = L1HeaderInclusionProof;
-
-/// Grafted active key-value inclusion proof against `QtnStateDb::root()`.
-pub type QtnKeyValueProof =
+/// Grafted active key-value inclusion proof against `StateDb::root()`.
+pub type StateKeyValueProof =
     KeyValueProof<mmb::Family, FixedBytes<32>, Sha256Digest, GRAFT_CHUNK_BYTES>;
 
-/// Grafted ordered key non-existence proof against `QtnStateDb::root()`.
-pub type QtnExclusionProof = ExclusionProof<
+/// Grafted ordered key non-existence proof against `StateDb::root()`.
+pub type StateExclusionProof = ExclusionProof<
     mmb::Family,
     FixedBytes<32>,
     VariableEncoding<Vec<u8>>,
@@ -276,7 +273,7 @@ pub type QtnExclusionProof = ExclusionProof<
     GRAFT_CHUNK_BYTES,
 >;
 
-type QtnQmdbBatchArc<S> = Arc<
+type QmdbBatchArc<S> = Arc<
     QmdbMerkleizedBatch<
         mmb::Family,
         Sha256Digest,
@@ -380,11 +377,11 @@ impl Default for StorageProfile {
     }
 }
 
-/// Deterministic WAL metadata committed atomically inside `QtnStateDb`'s `Operation::Commit`
+/// Deterministic WAL metadata committed atomically inside `StateDb`'s `Operation::Commit`
 /// (`RFC-002 §5.1–§5.2`).
 ///
 /// Computed strictly prior to `header_hash` / `simplex_digest` so `Automaton::propose` and
-/// `Automaton::verify` produce the exact `QtnStateDb::root()` (`state_root`) in a single pass
+/// `Automaton::verify` produce the exact `StateDb::root()` (`state_root`) in a single pass
 /// and `Reporter::report` commits the cached `MerkleizedBatch` with zero re-hashing.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 struct WalCommitMeta {
@@ -448,7 +445,7 @@ pub struct StoredBlockRecord {
     pub block_mmb_leaf_index: u64,
     #[cbor(key = 4)]
     pub simplex_digest: ByteArray<32>,
-    /// Canonical CBOR of the full `QtnSimplexBlock` (served to lagging peers and RPC clients).
+    /// Canonical CBOR of the full `SimplexBlock` (served to lagging peers and RPC clients).
     #[cbor(key = 5)]
     pub simplex_block: ByteBuf,
     /// Simplex digest the certificate finalizes (this block, or a descendant committing it).
@@ -627,14 +624,14 @@ impl Read for StoredHotAuthRecord {
     }
 }
 
-/// Atomically anchored `QtnStateDb` proof paired with the exact committed [`CommitAnchor`] and
+/// Atomically anchored `StateDb` proof paired with the exact committed [`CommitAnchor`] and
 /// finalized [`StoredBlockRecord`] (carrying the 43-of-64 `MlDsa65Certificate`) at that height.
 #[derive(Clone, Debug)]
 pub struct AnchoredStateProof {
     pub anchor: CommitAnchor,
     pub block_record: Option<StoredBlockRecord>,
     pub state_key: [u8; 32],
-    pub proof: QtnVerifiableStateProof,
+    pub proof: VerifiableStateProof,
 }
 
 /// Atomically anchored `BlockMmb` inclusion proof paired with the committed
@@ -781,7 +778,7 @@ impl AnchoredMtcInclusionProof {
     }
 }
 
-/// Finalized Simplex block payload passed to [`QtnStorageEngine::commit_block`].
+/// Finalized Simplex block payload passed to [`StorageEngine::commit_block`].
 pub struct FinalizedBlockArchive<'a> {
     pub ledger_block: &'a FinalizedPublicBlock,
     pub simplex_digest: [u8; 32],
@@ -801,9 +798,9 @@ pub struct StorageCommitSummary {
     pub ct_mmb_leaves: u64,
 }
 
-/// Wire-serializable verifiable `QtnStateDb` proof (`KeyValueProof` or `ExclusionProof`, `RFC-002 §8`).
+/// Wire-serializable verifiable `StateDb` proof (`KeyValueProof` or `ExclusionProof`, `RFC-002 §8`).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub enum QtnVerifiableStateProof {
+pub enum VerifiableStateProof {
     Inclusion {
         #[cbor(key = 1)]
         encoded_value: ByteBuf,
@@ -816,7 +813,7 @@ pub enum QtnVerifiableStateProof {
     },
 }
 
-impl QtnVerifiableStateProof {
+impl VerifiableStateProof {
     /// Verify a CBOR envelope or the equivalent JSON response decoded by
     /// SimplexStateProofCbor::from_json. Exclusion returns None.
     pub fn verify_portable(
@@ -847,7 +844,7 @@ impl QtnVerifiableStateProof {
                 encoded_value,
                 proof_bytes,
             } => {
-                let kv_proof = QtnKeyValueProof::decode_cfg(
+                let kv_proof = StateKeyValueProof::decode_cfg(
                     Bytes::copy_from_slice(proof_bytes.as_slice()),
                     &(MAX_DECODED_PROOF_DIGESTS, ()),
                 )
@@ -857,19 +854,19 @@ impl QtnVerifiableStateProof {
                     encoded_value.to_vec(),
                     state_root,
                 ) {
-                    return Err("KeyValueProof failed verification against QtnStateDb::root()".into());
+                    return Err("KeyValueProof failed verification against StateDb::root()".into());
                 }
                 Ok(Some(encoded_value.as_slice()))
             }
             Self::Exclusion { proof_bytes } => {
-                let excl_proof = QtnExclusionProof::decode_cfg(
+                let excl_proof = StateExclusionProof::decode_cfg(
                     Bytes::copy_from_slice(proof_bytes.as_slice()),
                     &(MAX_DECODED_PROOF_DIGESTS, ((), val_cfg), val_cfg),
                 )
                 .map_err(|e| format!("decode ExclusionProof: {e}"))?;
                 if !excl_proof.verify::<Sha256>(&key_fb, state_root) {
                     return Err(
-                        "ExclusionProof failed verification against QtnStateDb::root()".into(),
+                        "ExclusionProof failed verification against StateDb::root()".into(),
                     );
                 }
                 Ok(None)
@@ -947,7 +944,7 @@ impl<E: StorageContext> BlockArchiveBackend<E> {
 struct PreparedSpeculativeBatch<S: Strategy> {
     height: u64,
     parent_simplex_digest: [u8; 32],
-    qmdb_batch: QtnQmdbBatchArc<S>,
+    qmdb_batch: QmdbBatchArc<S>,
     post_mtc_frontier: MtcDualTrackFrontier,
     post_ct_journal_ordinals: u64,
     parent_header_log_frontier: MtcSingleLogFrontier,
@@ -958,7 +955,7 @@ struct PreparedSpeculativeBatch<S: Strategy> {
 struct RegisteredSpeculativeBatch<S: Strategy> {
     height: u64,
     header_hash: [u8; 32],
-    qmdb_batch: QtnQmdbBatchArc<S>,
+    qmdb_batch: QmdbBatchArc<S>,
     post_mtc_frontier: MtcDualTrackFrontier,
     post_ct_journal_ordinals: u64,
     post_header_log_frontier: MtcSingleLogFrontier,
@@ -966,8 +963,8 @@ struct RegisteredSpeculativeBatch<S: Strategy> {
 
 /// Clean-Slate Four-Pillar Storage Engine (`RFC-002` + `RFC-004` Unified `L1HeaderTiledLog`,
 /// `PrunableAuthArchive`, permanent `LandmarkAnchorStore`, & Dual-Track `MtcTiledLogStore`).
-pub struct QtnStorageEngine<E: StorageContext + Spawner + Supervisor, S: Strategy = Sequential> {
-    db: Option<QtnStateDb<E, S>>,
+pub struct StorageEngine<E: StorageContext + Spawner + Supervisor, S: Strategy = Sequential> {
+    db: Option<StateDb<E, S>>,
     header_log: L1HeaderTiledLog,
     checkpoint_bodies: [std::sync::OnceLock<Arc<[u8]>>; 2],
     landmark_bodies: [std::sync::OnceLock<Arc<[u8]>>; 2],
@@ -997,7 +994,7 @@ mod landmarks;
 mod proofs;
 mod recovery;
 
-impl<E: StorageContext + Spawner + Supervisor> QtnStorageEngine<E, Sequential> {
+impl<E: StorageContext + Spawner + Supervisor> StorageEngine<E, Sequential> {
     /// Convenience constructor using `Sequential` strategy and `StorageProfile::simulation_default()`.
     pub async fn open_simulation(context: E, partition_prefix: &str) -> Result<Self, String> {
         Self::open(
@@ -1010,9 +1007,9 @@ impl<E: StorageContext + Spawner + Supervisor> QtnStorageEngine<E, Sequential> {
     }
 }
 
-impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, S> {
+impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> {
     /// Returns `true` if a prior ownership-consuming storage I/O error left one or more pillar
-    /// handles unavailable. Callers must close and re-open [`QtnStorageEngine`] to recover.
+    /// handles unavailable. Callers must close and re-open [`StorageEngine`] to recover.
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
     }
@@ -1024,18 +1021,18 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
 
     fn check_not_poisoned(&self) -> Result<(), String> {
         if self.poisoned {
-            Err("STORAGE_ENGINE_POISONED: reopen QtnStorageEngine to recover after I/O failure"
+            Err("STORAGE_ENGINE_POISONED: reopen StorageEngine to recover after I/O failure"
                 .into())
         } else {
             Ok(())
         }
     }
 
-    fn try_db_ref(&self) -> Result<&QtnStateDb<E, S>, String> {
+    fn try_db_ref(&self) -> Result<&StateDb<E, S>, String> {
         self.check_not_poisoned()?;
         self.db
             .as_ref()
-            .ok_or_else(|| "STORAGE_ENGINE_POISONED: QtnStateDb handle missing".into())
+            .ok_or_else(|| "STORAGE_ENGINE_POISONED: StateDb handle missing".into())
     }
 
     /// Flush the recoverable mirror when the queue drains or closes.
@@ -1065,11 +1062,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             .ok_or_else(|| "STORAGE_ENGINE_POISONED: HeadMeta handle missing".into())
     }
 
-    fn take_db(&mut self) -> Result<QtnStateDb<E, S>, String> {
+    fn take_db(&mut self) -> Result<StateDb<E, S>, String> {
         self.check_not_poisoned()?;
         self.db
             .take()
-            .ok_or_else(|| "STORAGE_ENGINE_POISONED: QtnStateDb handle missing".into())
+            .ok_or_else(|| "STORAGE_ENGINE_POISONED: StateDb handle missing".into())
     }
 
     fn take_archive(&mut self) -> Result<BlockArchiveBackend<E>, String> {
@@ -1086,12 +1083,12 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             .ok_or_else(|| "STORAGE_ENGINE_POISONED: HeadMeta handle missing".into())
     }
 
-    /// Authoritative `QtnStateDb::root()` (`state_root`), returning `Err` if poisoned.
+    /// Authoritative `StateDb::root()` (`state_root`), returning `Err` if poisoned.
     pub fn try_state_root(&self) -> Result<Sha256Digest, String> {
         Ok(self.try_db_ref()?.root())
     }
 
-    /// Authoritative `QtnStateDb::root()` (`state_root`).
+    /// Authoritative `StateDb::root()` (`state_root`).
     pub fn state_root(&self) -> Sha256Digest {
         self.try_state_root()
             .unwrap_or_else(|_| Sha256Digest::from([0u8; 32]))
@@ -1124,7 +1121,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
     }
 
     /// Current unified dual-track `MtcTiledLogStore::ct_mmb_root()` (`W4.2`, bit-for-bit identical
-    /// across standalone `QuantumTrustChain` and Simplex `QtnStorageEngine`).
+    /// across standalone `Chain` and Simplex `StorageEngine`).
     pub fn ct_mmb_root(&self) -> Result<Sha256Digest, String> {
         self.check_not_poisoned()?;
         Ok(Sha256Digest::from(self.mtc_store.ct_mmb_root()))
@@ -1195,18 +1192,18 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             }
             Err(e) => {
                 self.poisoned = true;
-                Err(format!("QtnStateDb sync failed: {e}"))
+                Err(format!("StateDb sync failed: {e}"))
             }
         }
     }
 
     /// Seeds height-0 genesis state into `HeadMeta` (`GenesisStaticAnchor` + genesis Simplex
     /// digest + height-0 `CommitAnchor`), `CtMmb` (if genesis carries pre-logged certificates),
-    /// and `QtnStateDb` if the database has not yet committed any anchor. Idempotent on
+    /// and `StateDb` if the database has not yet committed any anchor. Idempotent on
     /// already-initialized stores.
     pub async fn seed_genesis_if_empty(
         &mut self,
-        genesis_chain: &QuantumTrustChain,
+        genesis_chain: &Chain,
         genesis_simplex_digest: [u8; 32],
     ) -> Result<CommitAnchor, String> {
         self.check_not_poisoned()?;
@@ -1256,14 +1253,14 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             Ok(b) => b,
             Err(e) => {
                 self.db = Some(db);
-                return Err(format!("QtnStateDb genesis merkleize failed: {e}"));
+                return Err(format!("StateDb genesis merkleize failed: {e}"));
             }
         };
         let db = match db.apply_batch(merkleized).await {
             Ok(d) => d,
             Err(e) => {
                 self.poisoned = true;
-                return Err(format!("QtnStateDb genesis apply_batch failed: {e}"));
+                return Err(format!("StateDb genesis apply_batch failed: {e}"));
             }
         };
         // Full `sync()` at genesis establishes both the recovery watermark and grafted metadata.
@@ -1271,7 +1268,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             Ok(d) => d,
             Err(e) => {
                 self.poisoned = true;
-                return Err(format!("QtnStateDb genesis sync failed: {e}"));
+                return Err(format!("StateDb genesis sync failed: {e}"));
             }
         };
         let state_root_arr: [u8; 32] = db.root().into();
@@ -1341,7 +1338,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 rec.simplex_finality_cert = hot.simplex_finality_cert;
             }
             if let Some(wit) = hot.detached_witnesses {
-                if let Ok(mut blk) = cbor2::from_slice::<crate::consensus_node::QtnSimplexBlock>(
+                if let Ok(mut blk) = cbor2::from_slice::<crate::consensus_node::SimplexBlock>(
                     &rec.simplex_block,
                 ) {
                     if blk.detached_witnesses.is_none() {
@@ -1482,7 +1479,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
     }
 
     /// Test-only fault-injection helper (`RFC-002 §5.3 Window B`): executes Steps 1–4 including
-    /// the authoritative `QtnStateDb::commit().await`, then leaves `HeadMeta` UNSYNCED at the
+    /// the authoritative `StateDb::commit().await`, then leaves `HeadMeta` UNSYNCED at the
     /// prior height so crash recovery must roll `HeadMeta` forward from `WalCommitMeta` + `BlockArchive`.
     #[cfg(test)]
     pub(crate) async fn simulate_window_b_commit_without_head_meta_sync(
@@ -1548,20 +1545,20 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
             .with_metadata(Some(wal_meta_bytes))
             .merkleize(self.try_db_ref()?)
             .await
-            .map_err(|e| format!("Window B QtnStateDb merkleize failed: {e}"))?;
+            .map_err(|e| format!("Window B StateDb merkleize failed: {e}"))?;
         let db = self.take_db()?;
         let db = match db.apply_batch(merkleized).await {
             Ok(d) => d,
             Err(e) => {
                 self.poisoned = true;
-                return Err(format!("Window B QtnStateDb apply failed: {e}"));
+                return Err(format!("Window B StateDb apply failed: {e}"));
             }
         };
         let db = match db.commit().await {
             Ok(d) => d,
             Err(e) => {
                 self.poisoned = true;
-                return Err(format!("Window B QtnStateDb commit failed: {e}"));
+                return Err(format!("Window B StateDb commit failed: {e}"));
             }
         };
         let root = db.root();

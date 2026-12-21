@@ -22,7 +22,7 @@ fn test_committee_dispute_timeout_and_equivocation_slashing_with_replay() {
     };
     use serde_bytes::{ByteArray, ByteBuf};
 
-    let assert_supply_conserved = |c: &QuantumTrustChain| {
+    let assert_supply_conserved = |c: &Chain| {
         let sum: u64 = c.accounts.values().fold(0u64, |acc, a| {
             acc + a.liquid_uqtn + a.locked_bond_uqtn + a.delegated_uqtn + a.unbonding_uqtn
         });

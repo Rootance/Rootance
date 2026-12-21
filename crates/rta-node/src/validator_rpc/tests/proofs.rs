@@ -17,7 +17,7 @@ fn validator_rpc_falls_back_to_verified_stark_across_epochs_without_cut() {
     let scheme =
         MlDsa65SimplexScheme::signer(default_simplex_namespace(), participants, sk).unwrap();
     let account = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, pk.as_array(), 0);
-    let template = QtnGenesisTemplate::deterministic(
+    let template = GenesisTemplate::deterministic(
         "epoch-rpc",
         0x3134,
         1_750_000_000_000,
@@ -28,7 +28,7 @@ fn validator_rpc_falls_back_to_verified_stark_across_epochs_without_cut() {
         parent: (View::new(0), template.genesis_digest()),
         leader: pk,
     };
-    let mut st = QtnConsensusState::new(template, scheme.clone());
+    let mut st = ConsensusState::new(template, scheme.clone());
     let pending = st
         .prepare_proposal_with_timestamp(&context, Some(1_750_000_002_000), false)
         .unwrap();
@@ -113,7 +113,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
     let participants: Set<MlDsa65PublicKey> = [pk.clone()].into_iter().try_collect().unwrap();
     let val_acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, pk.as_array(), 0);
 
-    let mut template = QtnGenesisTemplate::deterministic(
+    let mut template = GenesisTemplate::deterministic(
         "qtn-rpc-proof-test",
         0x9191,
         1_750_000_000_000,
@@ -276,7 +276,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
         authority: None,
     };
     let k1_ready_digest =
-        rta_core::chain_kernel::QuantumTrustChain::vetkd_master_readiness_digest(
+        rta_core::chain_kernel::Chain::vetkd_master_readiness_digest(
             &genesis_chain.chain_id,
             &k1_rec,
         )
@@ -314,7 +314,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
     let scheme =
         MlDsa65SimplexScheme::signer(default_simplex_namespace(), participants, sk).unwrap();
     let verifier_scheme = scheme.clone();
-    let state = Arc::new(Mutex::new(QtnConsensusState::new(
+    let state = Arc::new(Mutex::new(ConsensusState::new(
         template.clone(),
         scheme.clone(),
     )));
@@ -348,7 +348,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
     let rt_cfg = cw_tokio::Config::default().with_storage_directory(tmp_dir.clone());
     cw_tokio::Runner::new(rt_cfg).start(|context| async move {
         let store =
-            QtnStorageEngine::open_simulation(context.child("store"), "rpc-proof-val")
+            StorageEngine::open_simulation(context.child("store"), "rpc-proof-val")
                 .await
                 .unwrap();
         let _committer = spawn_qmdb_committer(
@@ -359,7 +359,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
         );
 
         // Commit Block #1 (with CT cert record) and Block #2 (empty) using real speculative
-        // QtnStorageEngine commitments AND real ML-DSA-65 finality certificates!
+        // StorageEngine commitments AND real ML-DSA-65 finality certificates!
         let mut chain = template
             .instantiate_chain(&template.genesis_snapshot)
             .unwrap();
@@ -446,7 +446,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
         );
         header.epoch = 0;
         header.parent_digest = ByteArray::new(genesis_digest.as_ref().try_into().unwrap());
-        let sblock1 = QtnSimplexBlock {
+        let sblock1 = SimplexBlock {
             epoch: 0,
             view: 1,
             parent_view: 0,
@@ -562,7 +562,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
         );
         header.epoch = 0;
         header.parent_digest = ByteArray::new(sdigest1.as_ref().try_into().unwrap());
-        let sblock2 = QtnSimplexBlock {
+        let sblock2 = SimplexBlock {
             epoch: 0,
             view: 2,
             parent_view: 1,
@@ -642,7 +642,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
                 assert_eq!(v["anchor_height"], 2);
                 let sb_bytes =
                     hex::decode(v["simplex_block_cbor_hex"].as_str().unwrap()).unwrap();
-                let sb: QtnSimplexBlock = cbor2::from_slice(&sb_bytes).unwrap();
+                let sb: SimplexBlock = cbor2::from_slice(&sb_bytes).unwrap();
                 let cert_bytes = hex::decode(v["certificate_hex"].as_str().unwrap()).unwrap();
                 let cert = MlDsa65Certificate::decode_cfg(cert_bytes, &1usize).unwrap();
                 assert!(
@@ -675,7 +675,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
                 pinned_validator_set_digest: Some(&pin),
                 ..Default::default()
             };
-            let account_bytes = QtnVerifiableStateProof::verify_portable(
+            let account_bytes = VerifiableStateProof::verify_portable(
                 &env, &acct_state_key(&val_acct), &trust,
             ).unwrap().unwrap();
             assert_eq!(decode_acct_value(&val_acct, &account_bytes).unwrap().account_id, val_acct);
@@ -690,7 +690,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
                 .try_into()
                 .unwrap();
             let root_digest = Sha256Digest::from(root_bytes);
-            let proof: QtnVerifiableStateProof = cbor2::from_slice(
+            let proof: VerifiableStateProof = cbor2::from_slice(
                 &hex::decode(v["verifiable_proof_cbor_hex"].as_str().unwrap()).unwrap(),
             )
             .unwrap();
@@ -769,7 +769,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
             let ev: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_certified_bundle(&ev);
             assert_eq!(ev["kind"], "exclusion");
-            let eproof: QtnVerifiableStateProof = cbor2::from_slice(
+            let eproof: VerifiableStateProof = cbor2::from_slice(
                 &hex::decode(ev["verifiable_proof_cbor_hex"].as_str().unwrap()).unwrap(),
             )
             .unwrap();
@@ -811,7 +811,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
                     hex::decode(bv["proof_hex"].as_str().unwrap()).unwrap(),
                 ),
             };
-            assert!(QtnStorageEngine::<cw_tokio::Context>::verify_mmb_inclusion(
+            assert!(StorageEngine::<cw_tokio::Context>::verify_mmb_inclusion(
                 &b_proof,
                 0,
                 &sdigest1_bytes,

@@ -4,7 +4,7 @@ pub(super) struct Plan {
     pending_recovery: Option<Box<crate::qvsp::PendingAccountRecovery>>,
 }
 
-impl QuantumTrustChain {
+impl Chain {
     pub(super) fn plan_credentials(
         &self,
         ctx: &TxContext<'_>,

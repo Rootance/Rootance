@@ -1,13 +1,13 @@
 use super::*;
 use crate::consensus_node::{
-    spawn_qmdb_committer, verify_finalization, FinalizedSimplexEntry, QtnGenesisTemplate,
-    QtnSimplexBlock,
+    spawn_qmdb_committer, verify_finalization, FinalizedSimplexEntry, GenesisTemplate,
+    SimplexBlock,
 };
 use crate::gateway_edge::{forward_http_once, spawn_gateway_edge_server, GatewayEdgeConfig};
 use crate::mldsa_scheme::{
     default_simplex_namespace, MlDsa65Certificate, MlDsa65PrivateKey, MlDsa65SimplexScheme,
 };
-use crate::storage_engine::{AnchoredMtcInclusionProof, CommitAnchor, QtnStorageEngine};
+use crate::storage_engine::{AnchoredMtcInclusionProof, CommitAnchor, StorageEngine};
 use commonware_codec::{Decode, Encode};
 use commonware_consensus::{
     simplex::types::{Proposal, Subject as SimplexSubject},
@@ -32,7 +32,7 @@ use std::collections::BTreeMap;
 
 fn sign_single_cert(
     scheme: &MlDsa65SimplexScheme,
-    block: &QtnSimplexBlock,
+    block: &SimplexBlock,
     digest: Sha256Digest,
 ) -> MlDsa65Certificate {
     let round = Round::new(Epoch::new(block.epoch), View::new(block.view));

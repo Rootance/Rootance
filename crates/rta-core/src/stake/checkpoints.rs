@@ -351,7 +351,7 @@ impl G0Header {
         Ok(())
     }
 }
-impl QuantumTrustChain {
+impl Chain {
     pub fn delegated_position(
         &self,
         owner: AccountId,
@@ -397,10 +397,10 @@ impl G0Header {
         let weight = match obj {
             StakeObject::Global => self.global.clone(),
             StakeObject::SelfBond { account } => {
-                sheet(&account).map(QtnStakeSheet::own).unwrap_or_default()
+                sheet(&account).map(StakeSheet::own).unwrap_or_default()
             }
             StakeObject::Inbound { account } => sheet(&account)
-                .map(QtnStakeSheet::incoming)
+                .map(StakeSheet::incoming)
                 .unwrap_or_default(),
             StakeObject::Edge { owner, validator } => {
                 match row(&StakeKey::Delegation(owner, validator)) {
@@ -415,7 +415,7 @@ impl G0Header {
         })
     }
 }
-impl QtnStakeSheet {
+impl StakeSheet {
     pub(super) fn own(&self) -> StakeWeight {
         StakeWeight {
             principal: self.l1_self_bond_uqtn,

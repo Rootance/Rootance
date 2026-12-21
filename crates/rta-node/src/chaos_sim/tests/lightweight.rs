@@ -17,7 +17,7 @@ use super::*;
 ///   (d) Track A Standalone MTC missing a 2nd independent Mirror Cosigner is deterministically
 ///       rejected by the clock-anchored 12-step `verify_mtc_certificate` verifier.
 /// - **Scenario 3 (`commonware_storage::faulty` Torn-Write & Power-Loss Restart)**:
-///   Dual-track (`Track A log=1` + `Track B log=0x8001`) `QtnStorageEngine` + 128-byte
+///   Dual-track (`Track A log=1` + `Track B log=0x8001`) `StorageEngine` + 128-byte
 ///   `IsolatedSignerVault` `fixed::Journal` WAL survive partial writes (`PartialWriteMode::Subset`)
 ///   and Window-A crash recovery with 100% state/MMB/`C2SP mtc-tlog` tile consistency and zero
 ///   `ML-DSA-65` bundle or `PQ-vetKD` session reuse.
@@ -27,7 +27,7 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
     use crate::mtc_tiled_store::{MtcMirrorCosignerNode, MtcPendingLogBatch, MtcTiledLogStore};
     use crate::signer_vault::{ConsumedNonceFrame, IsolatedSignerVault, SignerVaultData};
     use crate::storage_engine::{
-        ArchiveMode, FinalizedBlockArchive, QtnStorageEngine, StorageProfile,
+        ArchiveMode, FinalizedBlockArchive, StorageEngine, StorageProfile,
     };
     use commonware_runtime::deterministic::{FaultConfig, PartialWriteMode, WriteConfig};
     use fips204::traits::{KeyGen as DsaKeyGen, SerDes as DsaSerDes, Verifier as DsaVerifier};
@@ -260,7 +260,7 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
     let (master, vetkd_reps) =
         run_pq_vetkd_dkg_with_ids(1, 3, &committee_ids, 4, &books, &mut rng).unwrap();
     let master_id = Id::new(master.master_key_id().unwrap());
-    let mut genesis = QtnGenesisTemplate::deterministic(chain_id, 91, ts, BTreeMap::new());
+    let mut genesis = GenesisTemplate::deterministic(chain_id, 91, ts, BTreeMap::new());
     let mut leader = genesis
         .instantiate_chain(&genesis.genesis_snapshot)
         .unwrap();
@@ -774,12 +774,12 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
 
     // =====================================================================
     // Scenario 3: `commonware_storage::faulty` Torn-Write & Power-Loss
-    // Restart across Dual-Track `MtcTiledLogStore` + `QtnStorageEngine` +
+    // Restart across Dual-Track `MtcTiledLogStore` + `StorageEngine` +
     // 128 B `IsolatedSignerVault` (`ML-DSA-65` + `VetKdSession` WAL)!
     // =====================================================================
     let val_pk = MlDsa65PrivateKey::from_seed_bytes([0x73; 32]).public_key();
     let proposer = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, val_pk.as_array(), 0);
-    let sim_template = QtnGenesisTemplate::deterministic(
+    let sim_template = GenesisTemplate::deterministic(
         "qtn-v3-faulty-dual-mtc",
         0x5353_2026,
         1_785_000_000_000,
@@ -869,7 +869,7 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
             let entry_b = entry_b.clone();
             let entry_uncommitted = entry_uncommitted.clone();
             async move {
-                let mut store = QtnStorageEngine::open(
+                let mut store = StorageEngine::open(
                     context.child("v3_store_1"),
                     "v3-chaos-val",
                     commonware_parallel::Sequential,
@@ -1070,7 +1070,7 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
         *context.storage_fault_config().write() = FaultConfig::default();
         let sim_template = sim_template.clone();
         async move {
-            let reopened = QtnStorageEngine::open(
+            let reopened = StorageEngine::open(
                 context.child("v3_store_2"),
                 "v3-chaos-val",
                 commonware_parallel::Sequential,

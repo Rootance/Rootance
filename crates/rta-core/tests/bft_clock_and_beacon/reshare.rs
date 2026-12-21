@@ -147,7 +147,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         retired_effective_height: None,
         authority: None,
     };
-    let ready_d = QuantumTrustChain::vetkd_master_readiness_digest(&c.chain_id, &rec).unwrap();
+    let ready_d = Chain::vetkd_master_readiness_digest(&c.chain_id, &rec).unwrap();
     let sign_quorum = |msg: &[u8], ctx: &[u8]| -> BTreeMap<u32, ByteBuf> {
         [1u32, 2]
             .into_iter()
@@ -182,7 +182,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
             })
             .collect()
     };
-    let next = |c: &mut QuantumTrustChain,
+    let next = |c: &mut Chain,
                 ops: Vec<SystemOp>,
                 txs: Vec<rta_core::chain_kernel::SignedPasskeyTx>| {
         let h = c.height + 1;
@@ -472,7 +472,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         .collect();
     let master_anchors = BTreeMap::from([(ByteArray::new(key), anchors2.clone())]);
     let master_pairs = BTreeMap::from([(ByteArray::new(key), pairs2)]);
-    let dh = QuantumTrustChain::vetkd_batch_handover_digest(
+    let dh = Chain::vetkd_batch_handover_digest(
         &c.chain_id,
         2,
         &master_anchors,
@@ -483,7 +483,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
     .unwrap();
     let test_key = handover_key(&c.chain_id, &dh, &shares2, &mut rng);
     let test_keys = [(key.into(), test_key)].into();
-    let ready = QuantumTrustChain::vetkd_handover_readiness_digest(&dh, &test_keys).unwrap();
+    let ready = Chain::vetkd_handover_readiness_digest(&dh, &test_keys).unwrap();
     post_act_blocks.push(next(
         &mut c,
         vec![SystemOp::CompleteVetKdBatchHandover {
@@ -700,7 +700,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         .iter()
         .map(|(&id, sh)| (id, sh.public_anchor.anchor_commitment(2, id).unwrap().into()))
         .collect();
-    let repl_d1 = QuantumTrustChain::vetkd_master_pool_replenish_digest(
+    let repl_d1 = Chain::vetkd_master_pool_replenish_digest(
         &c.chain_id,
         &key,
         2,
@@ -721,7 +721,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         .iter()
         .map(|(&id, sh)| (id, sh.public_anchor.anchor_commitment(2, id).unwrap().into()))
         .collect();
-    let repl_d2 = QuantumTrustChain::vetkd_master_pool_replenish_digest(
+    let repl_d2 = Chain::vetkd_master_pool_replenish_digest(
         &c.chain_id,
         &key,
         2,

@@ -1,6 +1,6 @@
 use super::*;
 
-impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, S> {
+impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> {
     /// Borrows the unified RFC 9162 `L1HeaderTiledLog` (`RFC-004` §3.1).
     pub fn header_log(&self) -> &L1HeaderTiledLog {
         &self.header_log
@@ -158,7 +158,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> QtnStorageEngine<E, 
                 break;
             };
             let Ok(block) =
-                cbor2::from_slice::<crate::consensus_node::QtnSimplexBlock>(&rec.simplex_block)
+                cbor2::from_slice::<crate::consensus_node::SimplexBlock>(&rec.simplex_block)
             else {
                 break;
             };

@@ -321,7 +321,7 @@ impl AccountState {
 
 // System operations run before user transactions. Apply their stake effects
 // against the last committed BFT coordinate and retain the same undo keys.
-impl QuantumTrustChain {
+impl Chain {
     pub(crate) fn system_stake_change(
         &mut self,
         id: AccountId,

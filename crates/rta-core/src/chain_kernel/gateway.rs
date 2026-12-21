@@ -17,7 +17,7 @@ pub struct FaucetAccountOpening {
     pub pop_cose_sign1: ByteBuf,
 }
 
-/// Result returned when the unified HTTP ACME / PKI gateway settles a pure-BME `Gas` fee against `QuantumTrustChain`.
+/// Result returned when the unified HTTP ACME / PKI gateway settles a pure-BME `Gas` fee against `Chain`.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct GatewayFeeReceipt {
     #[cbor(key = 1)]
@@ -44,7 +44,7 @@ pub struct GatewayFeeReceipt {
 }
 
 /// A gateway service call settled in its own block (see
-/// [`QuantumTrustChain::settle_gateway_operation`]).
+/// [`Chain::settle_gateway_operation`]).
 #[derive(Clone, Debug, Default)]
 pub struct GatewayOperation {
     pub payer_account: AccountId,
@@ -57,7 +57,7 @@ pub struct GatewayOperation {
     pub at_height: Option<u64>,
 }
 
-impl QuantumTrustChain {
+impl Chain {
     /// Direct kernel helper performing a strict 100%-burn pure-BME `QTN -> Gas` conversion
     /// (`payer` permanently burns `gas_amount * mint_rate_uqtn` `uQTN` to credit `recipient.minted_gas`).
     /// Enforces non-reserved recipient, per-window mint cap, slippage limit, and supply conservation.

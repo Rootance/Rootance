@@ -1,7 +1,7 @@
 //! Enqueue system work and reconcile the remaining orders, receipts and refund headroom.
 use super::*;
 
-impl QuantumTrustChain {
+impl Chain {
     pub(super) fn finish_orders(
         &self,
         block: &BlockContext<'_>,

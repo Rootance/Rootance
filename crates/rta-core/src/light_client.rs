@@ -3,7 +3,7 @@
 //!
 //! A bundle is accepted only if all four links of the chain of custody hold:
 //! 1. the state key derives deterministically via `Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`
-//!    and (for inclusion proofs) the decoded record hashes/matches the committed `QtnStateDb` value,
+//!    and (for inclusion proofs) the decoded record hashes/matches the committed `StateDb` value,
 //! 2. the `V8StateProof` (inclusion or adjacent-key exclusion) verifies against `stateRootHex`,
 //! 3. the block header fields (`stateRootHex`, `blockMmbRootHex`, `ctMmbRootHex`, and accounting)
 //!    recompute the `V8` `blockStateRootHex`, and
@@ -666,7 +666,7 @@ pub fn verify_vetkd_master_json(
     verify_vetkd_master_json_with_trust(bundle, chain, minimum_height, &trust, expected_key)
 }
 
-/// Wire-compatible pure-Rust mirror of `rta_node::consensus_node::QtnSimplexBlock` allowing
+/// Wire-compatible pure-Rust mirror of `rta_node::consensus_node::SimplexBlock` allowing
 /// offline verification of multi-host `simplex-mldsa65-v1` finality proofs in `rta-core` and
 /// `rta-cli` with **zero** `commonware-*` dependencies (`R2-TB-04`, `B10`, `B11`).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -719,7 +719,7 @@ pub struct PortableSimplexBlock {
 }
 
 impl PortableSimplexBlock {
-    /// Exact SHA-256 commitment matching `QtnSimplexBlock::digest()` (`"QTN-SIMPLEX-BLOCK-V1|" || cbor`).
+    /// Exact SHA-256 commitment matching `SimplexBlock::digest()` (`"QTN-SIMPLEX-BLOCK-V1|" || cbor`).
     pub fn digest_of_raw_cbor(raw_cbor: &[u8]) -> Hash256 {
         use sha2::Digest;
         let mut h = Sha256::new();

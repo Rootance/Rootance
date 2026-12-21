@@ -35,7 +35,7 @@ fn handover_reserve_expires_and_never_holds_surplus() {
     acct.unbond_unlock_unix_ms = 50;
     acct.unbonding_uqtn = MIN_L2_SIGNER_BOND_UQTN + 1;
     acct.locked_bond_uqtn = MIN_L2_SIGNER_BOND_UQTN - 7;
-    let reserve = QuantumTrustChain::handover_reserve;
+    let reserve = Chain::handover_reserve;
     assert_eq!(reserve(&acct, true, false, u64::MAX, 17), 7);
     assert_eq!(reserve(&acct, true, false, 0, 17 + EPOCH_BLOCKS), 0);
     assert_eq!(reserve(&acct, true, true, 50, u64::MAX), 7);

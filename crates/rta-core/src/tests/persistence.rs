@@ -451,10 +451,10 @@ fn test_syscall_stage1_validation_and_stage2_failure_isolation_refund() {
 #[test]
 fn test_seeded_genesis_restores_certs_and_hedges_threshold_nonces() {
     let seed = [7u8; 32];
-    let first = QuantumTrustPkiBlockchain::genesis_from_seed(&seed, None).unwrap();
+    let first = PkiBlockchain::genesis_from_seed(&seed, None).unwrap();
     let certs = first.genesis_certificates();
     // Same seed => same committee keys, yet the signing ceremony itself is hedged.
-    let second = QuantumTrustPkiBlockchain::genesis_from_seed(&seed, None).unwrap();
+    let second = PkiBlockchain::genesis_from_seed(&seed, None).unwrap();
     assert_eq!(first.root_ca.transcript.pk_bytes, second.root_ca.transcript.pk_bytes);
     assert_eq!(first.ica_apac.transcript.pk_bytes, second.ica_apac.transcript.pk_bytes);
     assert_ne!(certs.root_cert_der, second.genesis_certificates().root_cert_der);
@@ -462,14 +462,14 @@ fn test_seeded_genesis_restores_certs_and_hedges_threshold_nonces() {
     drop(first);
 
     // Restart path: persisted certificates are verified and reused verbatim.
-    let mut pki = QuantumTrustPkiBlockchain::genesis_from_seed(&seed, Some(&certs)).unwrap();
+    let mut pki = PkiBlockchain::genesis_from_seed(&seed, Some(&certs)).unwrap();
     assert_eq!(pki.genesis_certificates(), certs);
     // Certificates that do not match the seed-derived keys, or were tampered with, are refused.
-    assert!(QuantumTrustPkiBlockchain::genesis_from_seed(&[8u8; 32], Some(&certs)).is_err());
+    assert!(PkiBlockchain::genesis_from_seed(&[8u8; 32], Some(&certs)).is_err());
     let mut tampered = certs.clone();
     let n = tampered.ica_cert_der.len();
     tampered.ica_cert_der[n - 5] ^= 0x01;
-    assert!(QuantumTrustPkiBlockchain::genesis_from_seed(&seed, Some(&tampered)).is_err());
+    assert!(PkiBlockchain::genesis_from_seed(&seed, Some(&tampered)).is_err());
 
     // Hedged nonces: signing the same message twice never reuses a pre-signature nonce.
     let quorum: Vec<NodeId> = (1..=11).collect();

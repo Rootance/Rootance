@@ -768,7 +768,7 @@ impl WorkerNetwork {
         {
             return Err("master pool readiness disagreement".into());
         }
-        let digest = rta_core::chain_kernel::QuantumTrustChain::vetkd_master_pool_replenish_digest(
+        let digest = rta_core::chain_kernel::Chain::vetkd_master_pool_replenish_digest(
             &self.genesis.chain_id,
             &target_id,
             epoch,
@@ -1373,7 +1373,7 @@ fn test_pool_state() -> CommitteeEpochState {
 #[cfg(test)]
 #[test]
 fn dev_pool_uses_genesis_commitments_and_epoch_transport_pins() {
-    let mut genesis = QtnGenesisTemplate::deterministic("pool", 7, 0, BTreeMap::new());
+    let mut genesis = GenesisTemplate::deterministic("pool", 7, 0, BTreeMap::new());
     let mut state = test_pool_state();
     let snapshot = &mut genesis.genesis_snapshot;
     let transcript = Id::new([11; 32]);

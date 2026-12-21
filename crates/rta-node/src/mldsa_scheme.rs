@@ -695,7 +695,7 @@ impl CertificateScheme for MlDsa65SimplexScheme {
 
 /// Converts a Simplex equivocation [`Activity`] produced under [`QTN_SIMPLEX_BASE_NAMESPACE`] into
 /// the culprit's [`MlDsa65PublicKey`] and an on-chain [`SigningFraudEvidence::L1ConsensusEquivocation`]
-/// directly accepted by `QuantumTrustChain`'s `SubmitSigningFraudProof` slashing handler.
+/// directly accepted by `Chain`'s `SubmitSigningFraudProof` slashing handler.
 pub fn activity_to_l1_equivocation<D: Digest>(
     scheme: &MlDsa65SimplexScheme,
     activity: &Activity<MlDsa65SimplexScheme, D>,

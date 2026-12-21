@@ -143,7 +143,7 @@ Rootance 的外科手术式方案精准划定了边界：
 
 ### 3.4 冷热分层存储与“永不死锁”的历史追块
 
-有了永久地标与无见证重放，节点的存储引擎 `QtnStorageEngine` 得以将区块数据干净地一分为三：
+有了永久地标与无见证重放，节点的存储引擎 `StorageEngine` 得以将区块数据干净地一分为三：
 
 1. **`ColdCanonicalArchive`（冷规范块归档）**：持久化剥离大签名后的紧凑 `StoredCanonicalBlock`（体积缩减 `92%–96%`）；
 2. **`PrunableAuthArchive`（24 小时滑动热鉴权库）**：只保留最近 24 小时（`43,200` 块）内的 `MlDsa65Certificate` 与 `DetachedWitnessBundle`。**铁律水位保护**：裁剪水位永远被钳制在 `<= max_landmark_covered_height + 1`，任何尚未被永久地标覆盖的区块绝不允许提前裁掉证书；
@@ -182,7 +182,7 @@ sequenceDiagram
    - 每块终局时以 $O(|\Delta| \log A)$ 增量发布一份基于持久化红黑树（`rpds`）的只读无锁快照 **`ChainAuthSnapshot`**；RPC 线程与微批通道**完全在共识互斥锁之外**利用 `Rayon` 多核并行跑完繁重的 `ML-DSA-65`、`RegisterAccount` PoP 与 `dACME` 验签；
    - 主共识锁内使用泛型三态回滚点 **`MapSavepoint`**（精确恢复 `OverlayMap` 的“未修改 / 已写入 / 已删除墓碑”三态与 `len`），在**单遍 $O(K)$ 内存扫描（仅数毫秒）**内统一完成高达 `1,024` 笔用户交易与网关订单的试跑过滤——某笔交易余额不足瞬间精确回滚该笔，其余合法交易零重算直通打包。
 3. **RoundRobin 下一任 Leader 投票空窗期预构建（`PrebuiltNextProposal`）**：
-   - Commonware `simplex` 的轮询选举让每个节点都能提前知道下一视图 `view + 1` 是否轮到自己主政。当下一任 Leader 验证完父块、投出选票后，在等待全网选票聚合成公证证书的 `100–250 ms` 网络 RTT 空窗期里，独立后台预构建协程已经提前把下一块的交易过滤和 `QtnStateDb` 投机 Merkle 化全部算完——真正触发 `propose()` 的那一刻，**接近 `0 ms` 零延迟直接吐出 `CompactProposal`**。
+   - Commonware `simplex` 的轮询选举让每个节点都能提前知道下一视图 `view + 1` 是否轮到自己主政。当下一任 Leader 验证完父块、投出选票后，在等待全网选票聚合成公证证书的 `100–250 ms` 网络 RTT 空窗期里，独立后台预构建协程已经提前把下一块的交易过滤和 `StateDb` 投机 Merkle 化全部算完——真正触发 `propose()` 的那一刻，**接近 `0 ms` 零延迟直接吐出 `CompactProposal`**。
 
 ---
 

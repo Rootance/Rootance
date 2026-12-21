@@ -32,7 +32,7 @@ fn test_cose_key_cbor_roundtrip_rfc9052_and_rfc9964() {
 #[test]
 fn test_rfc9881_spki_multi_san_dacme_and_crl_preserves_revocation_dates() {
     let mut rng = ChaCha20Rng::seed_from_u64(777_888);
-    let mut chain = QuantumTrustPkiBlockchain::genesis(&mut rng);
+    let mut chain = PkiBlockchain::genesis(&mut rng);
 
     let spki = encode_spki_ml_dsa_65(&chain.root_ca.transcript.pk_bytes);
     assert_eq!(spki.len(), 1974);

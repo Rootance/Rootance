@@ -25,7 +25,7 @@ use crate::poseidon::{
 };
 use crate::secret_trace::{wipe, SecretVec, ZeroizingFlatMatrix};
 use crate::stark_config::{
-    prover_johnson_stark_config, verifier_johnson_stark_config, Challenge, QtnStarkConfig, Val,
+    prover_johnson_stark_config, verifier_johnson_stark_config, Challenge, ZkStarkConfig, Val,
     ZkStarkProofV3, AIR_ID_SIGN_AND_SHARE,
 };
 use p3_field::{
@@ -1525,7 +1525,7 @@ pub fn prove_mldsa_linear_relation_v3(
 }
 
 fn prove_mldsa_linear_relation_v3_with_config(
-    config: QtnStarkConfig,
+    config: ZkStarkConfig,
     air_id: u8,
     witnesses: &[MlDsaBlockWitness],
     statement: &MlDsaPublicStatement,

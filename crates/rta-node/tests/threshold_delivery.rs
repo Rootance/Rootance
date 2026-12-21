@@ -23,7 +23,7 @@ use rta_core::{
     system_ops::SystemOp,
     threshold::{Accounting, Action, Command, Id, Roster, VetKdAggregatedReceipt, Votes},
 };
-use rta_node::consensus_node::QtnGenesisTemplate;
+use rta_node::consensus_node::GenesisTemplate;
 use rta_zk::{threshold::hash, vetkd_air::pair};
 use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
@@ -36,7 +36,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
     let mut rng = ChaCha20Rng::seed_from_u64(777);
     let chain_id = "qtn-derivation-roundtrip";
     let ts = 1_780_000_000_000;
-    let mut genesis = QtnGenesisTemplate::deterministic(chain_id, 31, ts, BTreeMap::new());
+    let mut genesis = GenesisTemplate::deterministic(chain_id, 31, ts, BTreeMap::new());
     let books = setup_pairwise_prf_network(13, &mut rng);
     let committee_ids: Vec<u32> = (1..=13).collect();
     let (master, replicas) =

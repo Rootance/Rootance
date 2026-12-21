@@ -438,7 +438,7 @@ fn crl_and_self_test_restore_check_the_same_bundle_invariants() {
     let mut usage = Accounting::genesis([44; 32]);
     usage.signed_genesis = true;
     usage.ceremonies.entry(Slot::Ica).or_default().active_epoch = state.epoch;
-    let issuer = crate::pki_chain::QuantumTrustPkiBlockchain::genesis_dns().0;
+    let issuer = crate::pki_chain::PkiBlockchain::genesis_dns().0;
     let crl =
         crate::orders::CrlOrder::prepare(&issuer, [42; 20], 1_750_000_000, 1, &[]).unwrap();
     let mut call =
