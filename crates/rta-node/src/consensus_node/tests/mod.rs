@@ -120,7 +120,7 @@ fn devnet_issuer_policy_separates_genesis_and_preserves_legacy_replay() {
     let old = template
         .instantiate_chain(&template.genesis_snapshot)
         .unwrap();
-    assert_eq!(old.ica_dn.organization, "QuantumTrust");
+    assert_eq!(old.ica_dn.organization, "QuantumTrust Network");
     assert_eq!(old.ica_dn.common_name, "QuantumTrust ICA");
 }
 

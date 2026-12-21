@@ -210,7 +210,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
             default_simplex_namespace, MlDsa65PrivateKey as Key, MlDsa65PublicKey,
             MlDsa65SimplexScheme,
         },
-        signer_vault::{IsolatedSignerVault, SignerVaultData},
+        signer_vault::{IsolatedSignerVault, SignerVaultData, SIGNER_PARTITION_PREFIX},
         storage_engine::QtnVerifiableStateProof,
         worker_rpc::{read_frame, stream_witness_to_worker, write_frame, Job, Reply, MAX_JOB},
     };
@@ -370,9 +370,14 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
                     let cfg =
                         cw::Config::default().with_storage_directory(dir.join(format!("s{i}")));
                     cw::Runner::new(cfg).start(|c| async move {
-                        IsolatedSignerVault::create(c.child("vault"), "rta-signer", data, &pwd)
-                            .await
-                            .unwrap();
+                        IsolatedSignerVault::create(
+                            c.child("vault"),
+                            SIGNER_PARTITION_PREFIX,
+                            data,
+                            &pwd,
+                        )
+                        .await
+                        .unwrap();
                     });
                 }
             } else {

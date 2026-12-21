@@ -11,9 +11,8 @@ apps/web/
 ├── README.md               # Not uploaded to Pages
 └── public/                 # Clean static deploy artifact root
     ├── _headers            # Cloudflare Pages security headers (CSP/HSTS) & cache policy
-    ├── index.html          # Overview, use cases, local Devnet, security, fees and roadmap
+    ├── index.html          # Overview, use cases, local Devnet, security and roadmap
     ├── caa/index.html      # Test-domain CAA generator and migration guidance
-    ├── economics/index.html # Integer burn, annual supply and reward scenarios
     ├── styles.css          # Shared responsive layouts and motion preferences
     ├── app.js              # Language, navigation, demos and tools
     ├── lattice.js          # Hero canvas lifecycle and worker fallback
@@ -23,7 +22,7 @@ apps/web/
     └── assets/             # Favicons, logo, social card and illustrations
 ```
 
-Only `public/` ships. Serve it at the root of the origin so the shared assets and tool links resolve. All three pages support `?lang=zh` and `?lang=en`. Language changes update document links, preserve the current fragment and carry the selection across pages.
+Only `public/` ships. Serve it at the root of the origin so the shared assets and tool links resolve. Both pages support `?lang=zh` and `?lang=en`. Language changes update document links, preserve the current fragment and carry the selection across pages.
 
 ## Homepage and tools
 
@@ -31,7 +30,7 @@ Only `public/` ships. Serve it at the root of the origin so the shared assets an
 - The Living Lattice stays in the hero and leaves the copy and controls clear. Packets travel from active signer pins to the Q. A completed round sends a square gold pulse through the lattice. Hover over the field to reveal a miniature Q or click empty space there to send a ripple. The timing is illustrative and controlled by `--motion-tempo` in `styles.css`.
 - The canvas stops below quorum, outside the viewport and in hidden tabs. The header control remembers the motion preference. Until explicitly set, it follows `prefers-reduced-motion`. Both the worker and inline fallback use the same frame-synchronized renderer. Browsers with scroll timelines also show a segmented reading indicator below the header.
 - The homepage uses native disclosures for handshake estimates, trust architecture, command blocks, security drills and protocol details. The local test workflow requires isolated development keys and the explicit `--dev-single-host-direct-sign` option. The local faucet also requires `--dev` in these examples.
-- `/caa/` previews DNS records locally. Use a test domain and preserve existing CA authorizations during migration. `/economics/` models annualized burn and distribution with BigInt arithmetic. Presets illustrate hypothetical usage.
+- `/caa/` previews DNS records locally. Use a test domain and preserve existing CA authorizations during migration.
 - The browser roadmap links to both the [Chrome Root Program Policy](https://googlechrome.github.io/chromerootprogram/crp/policy/) (automation milestone) and the [Chrome Quantum-resistant Root Program Policy](https://googlechrome.github.io/chromerootprogram/cqrp/policy/) (MTC requirements). Rootance has no scheduled root inclusion date.
 
 ## Local Preview
@@ -53,7 +52,7 @@ pnpm --filter @rootance/web check
 
 ### Option 1: Git Integration (Recommended)
 
-1. In **Cloudflare Dashboard → Workers & Pages → Create → Pages → Connect to Git**, select `quantumtrust-network/qtn`.
+1. In **Cloudflare Dashboard → Workers & Pages → Create → Pages → Connect to Git**, select `Rootance/rootance`.
 2. Set:
    - **Project name**: `rootance-web` (matches `wrangler.jsonc`)
    - **Production branch**: `main`

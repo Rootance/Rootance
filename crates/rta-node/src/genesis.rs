@@ -376,7 +376,8 @@ pub fn bind_validator_directory(
         ),
     )?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let marker = dir.join("rta-validator-v21");
+    // On-disk name from before the Rootance rename: existing directories carry it.
+    let marker = dir.join("qtn-validator-v21");
     if fs::read_dir(dir)
         .map_err(|e| e.to_string())?
         .next()
@@ -437,6 +438,17 @@ mod tests {
             })
             .unwrap();
         account
+    }
+
+    #[test]
+    fn validator_directory_keeps_its_pre_rename_marker() {
+        let dir = std::env::temp_dir().join(format!("rta-validator-bind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        bind_validator_directory(&dir, [1; 32], &[2; PK_BYTES]).unwrap();
+        assert!(dir.join("qtn-validator-v21").is_file());
+        bind_validator_directory(&dir, [1; 32], &[2; PK_BYTES]).unwrap();
+        assert!(bind_validator_directory(&dir, [3; 32], &[2; PK_BYTES]).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

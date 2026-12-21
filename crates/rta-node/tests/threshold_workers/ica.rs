@@ -202,10 +202,14 @@ pub(super) fn install(
         let m = manifest.clone();
         let rows = leaves.clone();
         cw::Runner::new(cfg).start(|ctx| async move {
-            let mut v =
-                IsolatedSignerVault::create(ctx.child("vault"), "rta-signer", data, &password)
-                    .await
-                    .unwrap();
+            let mut v = IsolatedSignerVault::create(
+                ctx.child("vault"),
+                SIGNER_PARTITION_PREFIX,
+                data,
+                &password,
+            )
+            .await
+            .unwrap();
             v.stage_nonce_bundle(*key_id, &m, &rows, openings)
                 .await
                 .unwrap();

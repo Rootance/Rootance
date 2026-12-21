@@ -663,9 +663,10 @@ fn main() {
         let (wots_tx, wots_rx) = p2p_net.register(CH_LANDMARK_WOTS, quota);
 
         let mtc_tile_dir = std::path::PathBuf::from(&data_dir_display).join("mtc_tiles");
+        // The partition prefix names existing on-disk state, not the binary.
         let mut store = QtnStorageEngine::open_with_mtc_dir(
             context.child("store"),
-            "rta-validator",
+            "qtn-validator",
             rayon.clone(),
             storage_profile,
             Some(mtc_tile_dir),

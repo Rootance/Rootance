@@ -34,7 +34,7 @@ use rta_node::{
     gateway_edge::forward_http_once,
     genesis::PublicGenesis,
     mldsa_scheme::MlDsa65PrivateKey as Key,
-    signer_vault::{IsolatedSignerVault, SignerVaultData},
+    signer_vault::{IsolatedSignerVault, SignerVaultData, SIGNER_PARTITION_PREFIX},
     worker_rpc::{read_frame, write_frame, Job, Reply, MAX_JOB},
 };
 use rta_zk::threshold::{decode, hash};
@@ -196,9 +196,14 @@ fn fixture(
                     let cfg =
                         cw::Config::default().with_storage_directory(dir.join(format!("s{i}")));
                     cw::Runner::new(cfg).start(|c| async move {
-                        IsolatedSignerVault::create(c.child("vault"), "rta-signer", data, &pwd)
-                            .await
-                            .unwrap();
+                        IsolatedSignerVault::create(
+                            c.child("vault"),
+                            SIGNER_PARTITION_PREFIX,
+                            data,
+                            &pwd,
+                        )
+                        .await
+                        .unwrap();
                     });
                 }
             } else {

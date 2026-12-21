@@ -417,9 +417,10 @@ impl QtnGenesisTemplate {
             chain.ica_cert_der = trust.anchor.ica_cert_der.to_vec();
         } else if !snapshot.threshold_accounting.rootance_issuer_urls {
             // Unsigned development snapshots lack the signed genesis issuer DN.
+            // Replay needs the exact name the pre-rename build used.
             chain.ica_dn = rta_core::x509::DistinguishedName {
                 country: "US".into(),
-                organization: "QuantumTrust".into(),
+                organization: "QuantumTrust Network".into(),
                 common_name: "QuantumTrust ICA".into(),
             };
         }

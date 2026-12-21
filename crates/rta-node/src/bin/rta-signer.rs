@@ -18,7 +18,7 @@ use rta_core::{
 use rta_node::{
     gateway_edge::forward_http_once,
     mldsa_scheme::MlDsa65PrivateKey,
-    signer_vault::{IsolatedSignerVault, SignerVaultData},
+    signer_vault::{IsolatedSignerVault, SignerVaultData, SIGNER_PARTITION_PREFIX},
 };
 
 use serde_json::json;
@@ -28,8 +28,6 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::time::Duration;
 use zeroize::Zeroizing;
-
-const SIGNER_PARTITION_PREFIX: &str = "rta-signer";
 
 const USAGE: &str = "\
 rta-signer — Rootance Isolated L2 Threshold & PQ-vetKD Signer
