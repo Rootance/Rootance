@@ -166,7 +166,7 @@ fn boot_headless_test_chain_seeded(
         DistinguishedName {
             country: "US".into(),
             organization: "Rootance".into(),
-            common_name: "QuantumTrust Headless ICA".into(),
+            common_name: "Rootance Headless ICA".into(),
         },
         [0x51; 20],
         Vec::new(),

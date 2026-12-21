@@ -509,7 +509,7 @@ mod tests {
             call_id: 1,
             issuer_dn: DistinguishedName {
                 country: "US".into(),
-                organization: "QuantumTrust".into(),
+                organization: "Rootance".into(),
                 common_name: "QTN ICA".into(),
             },
             issuer_ski: [0x22; 20],

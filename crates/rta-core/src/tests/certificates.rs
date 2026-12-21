@@ -290,6 +290,7 @@ fn restored_genesis_uses_the_signed_ca_names_and_checks_the_issuer() {
     let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[11; 32]);
     let root_pk = pk.into_bytes();
     let ica_pk = ml_dsa_65::KG::keygen_from_seed(&[12; 32]).0.into_bytes();
+    // Pre-rename CA names: a restored gateway must keep what its certificates sign.
     let name = |cn: &str| DistinguishedName {
         country: "SG".into(),
         organization: "QuantumTrust Authority".into(),

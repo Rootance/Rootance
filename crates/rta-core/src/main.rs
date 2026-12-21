@@ -40,7 +40,7 @@ fn keygen_ml_dsa_65(rng: &mut impl RngExt) -> (ml_dsa_65::PublicKey, ml_dsa_65::
     ml_dsa_65::KG::keygen_from_seed(&xi)
 }
 
-fn export_quantumtrust_webpki_and_mtc_artifacts() {
+fn export_webpki_and_mtc_artifacts() {
     let mut rng = os_seeded_rng();
     let mut pki = QuantumTrustPkiBlockchain::genesis(&mut rng);
 
@@ -321,14 +321,14 @@ fn export_quantumtrust_webpki_and_mtc_artifacts() {
     );
 }
 
-fn run_quantumtrust_v4_simulation() {
+fn run_v4_simulation() {
     println!("==========================================================================================");
     println!(" Rootance (rta-core v0.5.0 — Devnet Prototype, NOT for production)");
     println!(" Domain: rootance.org · GitHub: github.com/Rootance/rootance");
     println!(" Features: PoS-BFT · CBOR/COSE (RFC 8949/9052/9964) · >=128b PQ · ZK-vetKD · Dynamic UTC");
     println!("==========================================================================================\n");
 
-    export_quantumtrust_webpki_and_mtc_artifacts();
+    export_webpki_and_mtc_artifacts();
 
     let mut rng = os_seeded_rng();
     let (_addr, shared_st) = start_networked_qtn_acme_cluster("127.0.0.1:0", 18881);
@@ -600,7 +600,7 @@ fn run_quantumtrust_v4_simulation() {
             .unwrap();
 
     println!("\n------------------------------------------------------------------------------------------");
-    println!(" QuantumTrust v0.5.0 Sovereign PoS-BFT Ledger Audit (After Block #6 — Pure BME Gas)");
+    println!(" Rootance v0.5.0 Sovereign PoS-BFT Ledger Audit (After Block #6 — Pure BME Gas)");
     println!("------------------------------------------------------------------------------------------");
     println!("  Alice ES256 COSE_Key CBOR     : {} B (RFC 9052 EC2 P-256)", alice_cose_key_len);
     println!("  Enforced System Syscall Scope : `{}` (ZK-proof verified)", enforced_scope);
@@ -897,5 +897,5 @@ fn main() {
         }
     }
 
-    run_quantumtrust_v4_simulation();
+    run_v4_simulation();
 }

@@ -89,8 +89,8 @@ fn headless_chain_with_slots(
         ica_tr,
         DistinguishedName {
             country: "US".into(),
-            organization: "QuantumTrust Test".into(),
-            common_name: "QuantumTrust Test ICA".into(),
+            organization: "Rootance Test".into(),
+            common_name: "Rootance Test ICA".into(),
         },
         [0x42; 20],
         Vec::new(),

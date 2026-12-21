@@ -162,7 +162,7 @@ pub const DEFAULT_DEVNET_SPONSOR_SECRET: &str = "qtn-devnet-sponsor-hmac-secret-
 pub const DEFAULT_DEVNET_OPERATOR_TOKEN: &str = "qtn-devnet-operator-token-v3";
 pub const GATEWAY_PROPOSER_ACCOUNT: AccountId = AccountId::GATEWAY_PROPOSER;
 
-/// Configuration for launching a QuantumTrust `v0.5.0` Unified ACME v2 & Chain RPC Node.
+/// Configuration for launching a Rootance `v0.5.0` Unified ACME v2 & Chain RPC Node.
 ///
 /// [`GatewayConfig::default`] is **secure by default**: public-DNS HTTP-01 with the private-IP
 /// SSRF guard, no faucet, no ACME welcome grant and no EAB sponsor keys. Local development

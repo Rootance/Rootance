@@ -53,7 +53,7 @@ pub const SYSTEM_RESERVED_B64URL_PREFIX: &str = "AAAAAAAAAAAAAAAA";
 /// Canonical compressed SEC1 length for NIST P-256 (`ES256`) public keys.
 pub const ES256_COMPRESSED_SEC1_LEN: usize = 33;
 
-/// Strongly-typed 16-byte unified QuantumTrust `AccountId`.
+/// Strongly-typed 16-byte unified Rootance `AccountId`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[repr(transparent)]
 pub struct AccountId([u8; ACCOUNT_ID_BYTES]);

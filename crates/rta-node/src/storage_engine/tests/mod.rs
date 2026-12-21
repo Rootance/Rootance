@@ -58,7 +58,7 @@ fn make_small_chain(seed: u64) -> QuantumTrustChain {
         tr,
         rta_core::x509::DistinguishedName {
             country: "US".into(),
-            organization: "QuantumTrust Test".into(),
+            organization: "Rootance Test".into(),
             common_name: "QTN Test ICA".into(),
         },
         [0x11; 20],
