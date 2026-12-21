@@ -81,11 +81,10 @@ pub const fn mul_fast_mp12(a: u32, b: u32) -> u32 {
 
 #[inline(always)]
 pub const fn center_mp12(c: u32) -> i32 {
-    if c > Q_MP12 / 2 {
-        (c as i64 - Q_MP12 as i64) as i32
-    } else {
-        c as i32
-    }
+    // Branchless centering into `[-(Q_MP12 / 2), Q_MP12 / 2]`:
+    // `(Q_MP12 / 2).wrapping_sub(c) >> 31` is `1` iff `c > Q_MP12 / 2`, else `0`.
+    let gt_half = ((Q_MP12 / 2).wrapping_sub(c) >> 31) as i64;
+    (c as i64 - gt_half * (Q_MP12 as i64)) as i32
 }
 
 #[inline(always)]

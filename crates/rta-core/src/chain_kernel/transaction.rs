@@ -519,6 +519,20 @@ pub enum SystemPrimitivePayload {
         #[cbor(key = 94)]
         transport: crate::pq_vetkd::TransportKeyRef,
     },
+    /// Registers an `84.5 KiB` Ring-LWE transport public key once into `NS_TPK` (`5 Gas`) so
+    /// subsequent `DeriveVetKdByKey` transactions reference it via a 32-byte `TransportKeyRef::Registered`.
+    RegisterVetKdTransportKey {
+        #[cbor(key = 18)]
+        tpk: PqTransportPublicKey,
+    },
+    /// Pre-reserves `ATTEMPTS` (`5`) into `MasterBudget.targeted` (`5 Gas`) for the sender on a
+    /// registered multi-master key (`from_recovery = true` when the master is `ExtractOnly`).
+    ReserveVetKdUse {
+        #[cbor(key = 93)]
+        master_key_id: ByteArray<32>,
+        #[cbor(key = 150)]
+        from_recovery: bool,
+    },
 }
 
 pub(crate) fn hash_str(h: &mut Sha3_256, s: &str) {
@@ -1348,6 +1362,18 @@ fn signed_payload_digest(
             sha3::Digest::update(&mut h, [0x29]);
             sha3::Digest::update(&mut h, &**digest);
         }
+        SystemPrimitivePayload::RegisterVetKdTransportKey { tpk } => {
+            sha3::Digest::update(&mut h, [0x2b]);
+            hash_tpk(&mut h, tpk);
+        }
+        SystemPrimitivePayload::ReserveVetKdUse {
+            master_key_id,
+            from_recovery,
+        } => {
+            sha3::Digest::update(&mut h, [0x2c]);
+            sha3::Digest::update(&mut h, &**master_key_id);
+            sha3::Digest::update(&mut h, [u8::from(*from_recovery)]);
+        }
     }
     sha3::Digest::finalize(h).into()
 }
@@ -1830,7 +1856,9 @@ impl ChainAuthSnapshot {
                     .ok_or("QVSP Q2 inactive")?;
                 match &tx.payload {
                     SystemPrimitivePayload::DeriveVetKdByKey {
-                        transport: crate::pq_vetkd::TransportKeyRef::Inline { .. },
+                        transport:
+                            crate::pq_vetkd::TransportKeyRef::Inline { .. }
+                            | crate::pq_vetkd::TransportKeyRef::Registered { .. },
                         ..
                     } => {}
                     SystemPrimitivePayload::DeriveVetKdIdentityKey {

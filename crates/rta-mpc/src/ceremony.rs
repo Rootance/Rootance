@@ -69,6 +69,13 @@ impl Plan {
             }
             let t = rta_core::committee::bft_quorum(m);
             crate::active::check_vetkd_roster(&self.participants, t)?;
+        } else if self.width == 2 && self.slot == Slot::VetKd {
+            if !(3..=rta_core::committee::MAX_COMMITTEE_MEMBERS).contains(&m)
+                || self.participants[0] == 0
+                || self.participants.windows(2).any(|w| w[0] >= w[1])
+            {
+                return Err("invalid vetKD refill quorum plan".into());
+            }
         } else if self.width != 0 && self.slot == Slot::VetKd {
             if self.width != 1
                 || !(2..=rta_core::pq_vetkd::MAX_VETKD_THRESHOLD).contains(&m)
@@ -112,7 +119,10 @@ impl Plan {
             return Err("invalid ceremony plan".into());
         }
         if self.slot == Slot::VetKd && self.width != 0 {
-            if self.width != 1 || m > rta_core::pq_vetkd::MAX_VETKD_THRESHOLD {
+            let valid_vetkd_width = (self.width == 1
+                && m <= rta_core::pq_vetkd::MAX_VETKD_THRESHOLD)
+                || (self.width == 2 && (3..=rta_core::committee::MAX_COMMITTEE_MEMBERS).contains(&m));
+            if !valid_vetkd_width {
                 return Err("invalid SampleG quorum plan".into());
             }
         } else if self.width != 0 {
@@ -1410,6 +1420,10 @@ mod tests {
                 );
                 if let Ok(f) = l1 {
                     assert_eq!(mpc.unwrap(), f);
+                    assert!(
+                        (t - 1) / 2 >= f,
+                        "online SampleG fault budget must cover BFT fault budget for (n={n}, t={t})"
+                    );
                     accepted += 1;
                     let sample_g = Plan {
                         chain: "local".into(),
@@ -1429,6 +1443,6 @@ mod tests {
                 }
             }
         }
-        assert!(accepted > 150, "expected full L1 VetKd roster matrix, got {accepted}");
+        assert_eq!(accepted, 55, "expected exact L1 VetKd roster matrix (t >= 2f + 1), got {accepted}");
     }
 }

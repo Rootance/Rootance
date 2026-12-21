@@ -19,6 +19,7 @@ pub enum RegisteredHold {
     Recovery,
     Scheduled,
     Pooled,
+    Targeted,
 }
 
 impl RegisteredHold {
@@ -28,6 +29,7 @@ impl RegisteredHold {
             Self::NewIdentity => Source::NewIdentity,
             Self::Recovery => Source::Recovery,
             Self::Scheduled | Self::Pooled => Source::Scheduled,
+            Self::Targeted => Source::Targeted,
         }
     }
 
@@ -46,6 +48,13 @@ impl RegisteredHold {
             Source::NewIdentity if status != MasterLifecycleStatus::Active => Source::Recovery,
             Source::NewIdentity => Source::Free,
             Source::Scheduled if !zero => Source::Free,
+            Source::Targeted if !zero => {
+                if status != MasterLifecycleStatus::Active {
+                    Source::Recovery
+                } else {
+                    Source::Free
+                }
+            }
             other => other,
         };
         budget.release(source, destination, unused)
@@ -389,6 +398,7 @@ pub(crate) fn verify_registered_queue<'a>(
             RegisteredHold::Scheduled => {
                 matches!(rec.purpose, Purpose::Utc { .. } | Purpose::Beacon { .. })
             }
+            RegisteredHold::Targeted => !matches!(rec.purpose, Purpose::Beacon { .. }),
         };
         if !valid_source
             || matches!(rec.status, MasterLifecycleStatus::Retired { .. })

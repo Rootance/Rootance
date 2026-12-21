@@ -151,10 +151,13 @@ pub(crate) fn beacon_op_rank(op: &SystemOp) -> Option<u8> {
     match op {
         SystemOp::SettleEphemeralBeaconRound { .. } => Some(0),
         SystemOp::RegisterBeaconPkBatch { .. } => Some(1),
+        SystemOp::CompleteVetKdBatchHandover { .. }
+        | SystemOp::SubmitVetKdDisputeProof { .. } => Some(2),
         SystemOp::RegisterVetKdMaster { .. }
         | SystemOp::TransitionVetKdMasterStatus { .. }
-        | SystemOp::ReplenishVetKdMasterPool { .. } => Some(3),
-        SystemOp::CompleteVetKdBatchHandover { .. } => Some(2),
+        | SystemOp::ReplenishVetKdMasterPool { .. }
+        | SystemOp::PlanVetKdMaster { .. }
+        | SystemOp::ReplenishLegacyVetKdPool { .. } => Some(3),
         _ => None,
     }
 }
@@ -166,8 +169,14 @@ fn beacon_op_key(op: &SystemOp) -> Result<(u8, Vec<u8>), String> {
         SystemOp::SettleEphemeralBeaconRound { round, .. } => round.to_be_bytes().to_vec(),
         SystemOp::RegisterBeaconPkBatch { batch } => batch.manifest.batch_id.to_be_bytes().to_vec(),
         SystemOp::CompleteVetKdBatchHandover { target_epoch, .. } => {
-            target_epoch.to_be_bytes().to_vec()
+            cbor2::to_canonical_vec(&("handover", target_epoch)).map_err(|e| e.to_string())?
         }
+        SystemOp::SubmitVetKdDisputeProof {
+            delivery_anchor,
+            contribution,
+            ..
+        } => cbor2::to_canonical_vec(&("dispute", delivery_anchor, contribution.node))
+            .map_err(|e| e.to_string())?,
         SystemOp::RegisterVetKdMaster { master_record, .. } => master_record.master_key_id.to_vec(),
         SystemOp::TransitionVetKdMasterStatus {
             target_master_key_id,
@@ -185,6 +194,18 @@ fn beacon_op_key(op: &SystemOp) -> Result<(u8, Vec<u8>), String> {
             cbor2::to_canonical_vec(&("refill", target_master_key_id, target_epoch, new_pool_slots))
                 .map_err(|e| e.to_string())?
         }
+        SystemOp::PlanVetKdMaster {
+            purpose,
+            target_generation,
+            ..
+        } => cbor2::to_canonical_vec(&("plan", purpose, target_generation))
+            .map_err(|e| e.to_string())?,
+        SystemOp::ReplenishLegacyVetKdPool {
+            target_epoch,
+            new_pool_slots,
+            ..
+        } => cbor2::to_canonical_vec(&("refill_k0", target_epoch, new_pool_slots))
+            .map_err(|e| e.to_string())?,
         _ => return Err("unsupported beacon system op".into()),
     };
     Ok((rank, key))
@@ -227,6 +248,7 @@ fn transient_beacon_op_error(err: &str) -> bool {
             "BEACON_BATCH_SWITCH_TOO_EARLY"
                 | "LEGACY_BEACON_PENDING"
                 | "VETKD_PREVIOUS_HANDOVER_INCOMPLETE"
+                | "DEFER_VETKD_DISPUTE_CONFLICT"
         )
         || err.starts_with("BEACON_ROUND_WINDOW_NOT_MATURED")
         || err.starts_with("BEACON_SEED_IN_DELIVERY_BLOCK_FORBIDDEN")
@@ -1330,7 +1352,10 @@ impl ConsensusState {
                 SystemOp::RegisterVetKdMaster { .. }
                 | SystemOp::TransitionVetKdMasterStatus { .. }
                 | SystemOp::CompleteVetKdBatchHandover { .. }
-                | SystemOp::ReplenishVetKdMasterPool { .. } => true,
+                | SystemOp::ReplenishVetKdMasterPool { .. }
+                | SystemOp::PlanVetKdMaster { .. }
+                | SystemOp::ReplenishLegacyVetKdPool { .. }
+                | SystemOp::SubmitVetKdDisputeProof { .. } => true,
                 _ => false,
             }
         })

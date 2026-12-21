@@ -109,7 +109,7 @@ fn check_restart(wave: u8) {
             let mut rng = ChaCha20Rng::seed_from_u64(710);
             let (mpk, replicas) = run_pq_vetkd_dkg_with_rho(
                 1,
-                2,
+                3,
                 &[1, 2, 3, 4],
                 1,
                 &BTreeMap::new(),
@@ -132,6 +132,7 @@ fn check_restart(wave: u8) {
                     mpk_digest: mpk.mpk_digest,
                     activated_epoch: 1,
                 }],
+                planned_identity_generation: None,
             });
             let slot = rta_core::committee::ThresholdKeySlot::VetKd;
             s.committee_epochs.push((
@@ -139,7 +140,7 @@ fn check_restart(wave: u8) {
                 rta_core::committee::CommitteeEpochState {
                     key_slot: slot,
                     epoch: 1,
-                    threshold: 2,
+                    threshold: 3,
                     public_key_bytes: cbor2::to_canonical_vec(&chain.vetkd_mpk).unwrap().into(),
                     members: (1..=4).map(|i| (i, users[i as usize - 1].0)).collect(),
                     share_commitments: (1..=4).map(|i| (i, [i as u8; 32].into())).collect(),

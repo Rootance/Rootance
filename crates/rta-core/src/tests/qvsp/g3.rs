@@ -23,7 +23,7 @@ fn material(
     BTreeMap<u32, pq::ReplicaVetKdShare>,
 ) {
     let mut rng = ChaCha20Rng::seed_from_u64(768);
-    pq::run_pq_vetkd_dkg_with_rho(1, 2, &[1, 2, 3, 4], 1, &BTreeMap::new(), rho, &mut rng).unwrap()
+    pq::run_pq_vetkd_dkg_with_rho(1, 3, &[1, 2, 3, 4], 1, &BTreeMap::new(), rho, &mut rng).unwrap()
 }
 pub(super) fn register(s: &mut ChainLedgerSnapshot, rho: [u8; 32]) {
     let (mpk, reps) = material(rho);
@@ -42,6 +42,7 @@ pub(super) fn register(s: &mut ChainLedgerSnapshot, rho: [u8; 32]) {
             mpk_digest: mpk.mpk_digest,
             activated_epoch: 1,
         }],
+        planned_identity_generation: None,
     });
     s.vetkd_masters.push(VetKdMasterRecord {
         master_key_id: id.into(),

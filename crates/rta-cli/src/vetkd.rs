@@ -267,18 +267,16 @@ fn extract_key(args: &[String], base_url: &str) -> Result<(), String> {
     )?;
     ensure_acme_account(&kf, base_url)?;
     let url = format!("{}/pki/vetkd/derive", base_url);
-    let nonce = fetch_acme_nonce(base_url)?;
-    let jws = make_jws_with_base(&kf, base_url, &url, &nonce, false, &pay)?;
-    let r = post_vetkd_derive(&url, &jws)?;
-    if r.status != 200 {
-        return Err(format!(
-            "vetkd extract-key failed HTTP {}: {}",
-            r.status,
-            String::from_utf8_lossy(&r.body)
-        ));
-    }
+    let resp_body = submit_idempotent_vetkd_derive_jws(
+        &kf,
+        base_url,
+        &url,
+        &pay,
+        has_flag(args, "--async"),
+    )
+    .map_err(|e| format!("vetkd extract-key failed {e}"))?;
     let agg: AggregatedEncryptedVetKdShare =
-        serde_json::from_slice(&r.body).map_err(|e| e.to_string())?;
+        serde_json::from_slice(&resp_body).map_err(|e| e.to_string())?;
     let sk_id = client_recover_and_verify_identity_key(&mpk, &tsk, &scope_str, &id_str, &agg)?;
     let sk_cbor = Zeroizing::new(if use_public_tpk || has_flag(args, "--compact") {
         sk_id.to_compact_cbor_bytes()?
@@ -409,18 +407,16 @@ fn derive(args: &[String], base_url: &str) -> Result<(), String> {
     let pay = vetkd_inputs::request(args, base_url, &mpk, scope_opt, suffix, tpk, false)?;
     ensure_acme_account(&kf, base_url)?;
     let url = format!("{}/pki/vetkd/derive", base_url);
-    let nonce = fetch_acme_nonce(base_url)?;
-    let jws = make_jws_with_base(&kf, base_url, &url, &nonce, false, &pay)?;
-    let r = post_vetkd_derive(&url, &jws)?;
-    if r.status != 200 {
-        return Err(format!(
-            "vetkd derive failed HTTP {}: {}",
-            r.status,
-            String::from_utf8_lossy(&r.body)
-        ));
-    }
+    let resp_body = submit_idempotent_vetkd_derive_jws(
+        &kf,
+        base_url,
+        &url,
+        &pay,
+        has_flag(args, "--async"),
+    )
+    .map_err(|e| format!("vetkd derive failed {e}"))?;
     let agg: AggregatedEncryptedVetKdShare =
-        serde_json::from_slice(&r.body).map_err(|e| e.to_string())?;
+        serde_json::from_slice(&resp_body).map_err(|e| e.to_string())?;
     let pt = client_decrypt_with_vetkd_share(&mpk, &tsk, &ct, &agg)?;
     println!(
         "{}",

@@ -66,6 +66,10 @@ impl FeePlan {
             | SystemPrimitivePayload::SubmitVetKdDisputeProof { .. }
             | SystemPrimitivePayload::FinalizeVetKdChallenge { .. }
             | SystemPrimitivePayload::AnchorTimestampDigest { .. } => GAS_COST_LIGHT_STATE,
+            SystemPrimitivePayload::RegisterVetKdTransportKey { .. }
+            | SystemPrimitivePayload::ReserveVetKdUse { .. } => {
+                crate::pq_vetkd::lifecycle::BASE_ENQUEUE_GAS
+            }
             SystemPrimitivePayload::SubmitBeaconSeed { .. } => GAS_COST_BEACON_SEED,
             SystemPrimitivePayload::RegisterMtcCert { shortlived, .. } => {
                 if *shortlived {

@@ -125,7 +125,9 @@ pub mod lifecycle;
 mod directory;
 pub use directory::PinnedDirectory;
 mod envelope;
-pub use envelope::{TransportKeyRef, VetKdEnvelope, ENVELOPE_FORMAT, EXACT_SUITE};
+pub use envelope::{
+    compute_transport_key_id, TransportKeyRef, VetKdEnvelope, ENVELOPE_FORMAT, EXACT_SUITE,
+};
 
 /// 30-bit NTT-friendly prime modulus `Q = 2^30 - 2^18 + 1 = 1,073,479,681`.
 pub const Q_MP12: u32 = Q_MP12_U64 as u32;

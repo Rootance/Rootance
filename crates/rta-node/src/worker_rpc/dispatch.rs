@@ -298,16 +298,17 @@ impl WorkerNetwork {
                 capacity,
                 finish,
                 master_key_id,
+                participants,
             } => {
                 if capacity == 0 {
                     live.pool = None;
                     return Ok(Reply::Discarded);
                 }
-                if live
-                    .pool
-                    .as_ref()
-                    .is_some_and(|p| p.capacity != capacity || p.master_key_id != master_key_id)
-                {
+                if live.pool.as_ref().is_some_and(|p| {
+                    p.capacity != capacity
+                        || p.master_key_id != master_key_id
+                        || (!participants.is_empty() && p.participants != participants)
+                }) {
                     return Err("different refill in progress".into());
                 }
                 if finish {
@@ -323,10 +324,16 @@ impl WorkerNetwork {
                     });
                 }
                 if live.pool.is_none() {
-                    live.preparation = None;
                     live.pool = Some(
-                        self.start_pool_for_target(v, pass, master_key_id, capacity, true)
-                            .await?,
+                        self.start_pool_for_target_with_participants(
+                            v,
+                            pass,
+                            master_key_id,
+                            capacity,
+                            participants,
+                            true,
+                        )
+                        .await?,
                     );
                 }
                 return Ok(Reply::Refilling {
@@ -562,11 +569,6 @@ impl WorkerNetwork {
                     return Err("wrong staged rotation".into());
                 }
                 let job = decode_worker_job(&request)?;
-                // Candidate and active epochs share the worker's endpoint.
-                if matches!(job, Job::RunVetKdSampleG { .. }) {
-                    live.pool = None;
-                    live.preparation = None;
-                }
                 v.swap_staged()?;
                 let result = Box::pin(self.run(v, staged, job)).await;
                 staged.reap(v);

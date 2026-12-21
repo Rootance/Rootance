@@ -24,7 +24,18 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
 
     let sign_quorum = |digest: &[u8; 32], domain: &[u8]| -> BTreeMap<u32, ByteBuf> {
         let mut sigs = BTreeMap::new();
-        for nid in [1u32, 2] {
+        for nid in [1u32, 2, 3, 4] {
+            let (_, sk) = ml_dsa_65::KG::keygen_from_seed(&l2_seeds[&nid]);
+            sigs.insert(
+                nid,
+                ByteBuf::from(sk.try_sign(digest, domain).unwrap().to_vec()),
+            );
+        }
+        sigs
+    };
+    let sign_three = |digest: &[u8; 32], domain: &[u8]| -> BTreeMap<u32, ByteBuf> {
+        let mut sigs = BTreeMap::new();
+        for nid in [1u32, 2, 3] {
             let (_, sk) = ml_dsa_65::KG::keygen_from_seed(&l2_seeds[&nid]);
             sigs.insert(
                 nid,
@@ -39,7 +50,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
                        rho_val: [u8; 32],
                        r: &mut ChaCha20Rng| {
         let (mpk, shares) =
-            run_pq_vetkd_dkg_with_rho(1, 2, &[1, 2, 3, 4], 2, &prf_e1, rho_val, r).unwrap();
+            run_pq_vetkd_dkg_with_rho(1, 3, &[1, 2, 3, 4], 2, &prf_e1, rho_val, r).unwrap();
         let kid = mpk.master_key_id().unwrap();
         let anchors: BTreeMap<u32, ByteArray<32>> = shares
             .iter()
@@ -518,7 +529,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         master_anchors: full_anchors.clone(),
         master_pairs: pairs.clone(),
         master_capacities: capacities.clone(),
-        outgoing_signatures: sign_quorum(&dh, b"QTN-VETKD-HANDOVER-OUTGOING-V1"),
+        outgoing_signatures: sign_three(&dh, b"QTN-VETKD-HANDOVER-OUTGOING-V1"),
         test_keys,
         readiness_signatures: sign_quorum(&ready, b"QTN-VETKD-BATCH-HANDOVER-SIG-V2"),
     };
@@ -620,23 +631,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         a.unbond_unlock_height = 0;
         a.unbond_unlock_unix_ms = 0;
     }
-    let mut pending_exit = handover.clone();
-    if let SystemOp::CompleteVetKdBatchHandover {
-        readiness_signatures,
-        ..
-    } = &mut pending_exit
-    {
-        readiness_signatures.remove(&1);
-        let (_, sk) = ml_dsa_65::KG::keygen_from_seed(&l2_seeds[&3]);
-        readiness_signatures.insert(
-            3,
-            ByteBuf::from(
-                sk.try_sign(&ready, b"QTN-VETKD-BATCH-HANDOVER-SIG-V2")
-                    .unwrap()
-                    .to_vec(),
-            ),
-        );
-    }
+    let pending_exit = handover.clone();
     assert!(
         chain
             .capture_beacon_op_preflight(&pending_exit)
@@ -1065,4 +1060,442 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     assert_eq!(restored.vetkd_masters[&k3_id].pool_capacity(), 160);
     assert!(!restored.vetkd_masters[&k2_id].mpk.b_packed.is_empty());
     assert!(restored.vetkd_masters[&k2_id].retired_effective_height.is_some());
+}
+
+#[test]
+fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
+    use fips204::traits::Signer;
+    use rta_core::committee::CommitteeEpochState;
+    use rta_core::pq_vetkd::lifecycle::{MasterBudget, MasterLifecycleStatus, Purpose};
+    use rta_core::pq_vetkd::{
+        compute_transport_key_id, generate_transport_keypair, reshare_pq_vetkd_committee_with_ids,
+        run_pq_vetkd_dkg_with_rho, TransportKeyRef,
+    };
+    use rta_core::state_delta::{
+        registered_tpk_state_key, vetkd_plan_state_key, vetkd_reservation_state_key,
+        VetKdMasterRecord,
+    };
+    use rta_core::threshold::MASTER_LIMIT;
+
+    let (mut chain, mut rng) = build_headless_test_chain(0x5A5E_0099);
+    let genesis_ms = 1_780_000_000_000u64;
+    chain.genesis_unix_ms = genesis_ms;
+    chain.last_block_timestamp_ms = genesis_ms;
+    chain.beacon_window_blocks = 0;
+    chain.beacon_window_slots = 0;
+
+    let (l2_seeds, _) = setup_2_of_4_l2_committee(&mut chain, &mut rng);
+    let rho = *chain.vetkd_mpk.rho_a;
+    let prf_e1 = setup_pairwise_prf_network(4, &mut rng);
+
+    let sign_subset =
+        |nodes: &[u32], digest: &[u8; 32], domain: &[u8]| -> BTreeMap<u32, ByteBuf> {
+            nodes
+                .iter()
+                .map(|&nid| {
+                    let (_, sk) = ml_dsa_65::KG::keygen_from_seed(&l2_seeds[&nid]);
+                    (
+                        nid,
+                        ByteBuf::from(sk.try_sign(digest, domain).unwrap().to_vec()),
+                    )
+                })
+                .collect()
+        };
+
+    // 1. Register Identity gen 1: `< n` signatures (missing node 4) MUST fail with
+    //    `INCOMPLETE_VETKD_ANCHOR_CONSENT`; `4-of-4` consent succeeds (`二.3`).
+    let h1 = chain.next_block_height().unwrap();
+    let (mpk1, shares1) =
+        run_pq_vetkd_dkg_with_rho(1, 3, &[1, 2, 3, 4], 2, &prf_e1, rho, &mut rng).unwrap();
+    let k1_id = mpk1.master_key_id().unwrap();
+    let anchors1: BTreeMap<u32, ByteArray<32>> = shares1
+        .iter()
+        .map(|(&nid, sh)| {
+            (
+                nid,
+                ByteArray::new(sh.public_anchor.anchor_commitment(1, nid).unwrap()),
+            )
+        })
+        .collect();
+    let pairs1: BTreeMap<_, _> = [(1, 2), (1, 3), (2, 3), (1, 4), (2, 4), (3, 4)]
+        .into_iter()
+        .map(|(i, j)| {
+            (
+                (i, j),
+                rta_core::pq_vetkd::protocol::epoch_pair_commitment(
+                    &chain.chain_id,
+                    &k1_id,
+                    1,
+                    (i, j),
+                    1,
+                    prf_e1[&i].peer_seed(j).unwrap(),
+                )
+                .unwrap()
+                .into(),
+            )
+        })
+        .collect();
+    let rec1 = VetKdMasterRecord {
+        master_key_id: ByteArray::new(k1_id),
+        generation: 1,
+        purpose: Purpose::Identity,
+        status: MasterLifecycleStatus::Active,
+        mpk: mpk1,
+        budget: MasterBudget::prepare(k1_id.into(), Purpose::Identity).unwrap(),
+        activated_epoch: 1,
+        activated_height: h1,
+        anchor_commitments: anchors1.clone(),
+        epoch_slots_used: BTreeMap::new(),
+        epoch_pool_capacity: [(1, 64)].into(),
+        pair_commitments: pairs1,
+        prior_anchor_generations: BTreeMap::new(),
+        retired_effective_height: None,
+        authority: None,
+        plan_id: ByteArray::new([1u8; 32]),
+    };
+    let d1 = Chain::vetkd_master_readiness_digest(&chain.chain_id, &rec1).unwrap();
+    let err = chain
+        .apply_system_op(SystemOp::RegisterVetKdMaster {
+            master_record: rec1.clone(),
+            readiness_signatures: sign_subset(&[1, 2, 3], &d1, b"QTN-VETKD-MASTER-READY-SIG-V1"),
+        })
+        .unwrap_err();
+    assert!(err.contains("INCOMPLETE_VETKD_ANCHOR_CONSENT"), "{err}");
+
+    chain
+        .apply_system_op(SystemOp::RegisterVetKdMaster {
+            master_record: rec1,
+            readiness_signatures: sign_subset(&[1, 2, 3, 4], &d1, b"QTN-VETKD-MASTER-READY-SIG-V1"),
+        })
+        .unwrap();
+    chain
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
+        .unwrap();
+
+    // 2. `ReplenishVetKdMasterPool` mutating node 4's anchor without node 4's signature MUST fail
+    //    with `UNATTESTED_VETKD_ANCHOR_MUTATION`, while `3-of-4` (`m-of-n`) refill leaving node 4's
+    //    anchor unchanged succeeds (`二.3`, `四.2`)!
+    let mut forged_anchors = anchors1.clone();
+    forged_anchors.insert(4, ByteArray::new([4u8; 32]));
+    let forged_dig = Chain::vetkd_master_pool_replenish_digest(
+        &chain.chain_id,
+        &k1_id,
+        1,
+        96,
+        &forged_anchors,
+    )
+    .unwrap();
+    let err = chain
+        .apply_system_op(SystemOp::ReplenishVetKdMasterPool {
+            target_master_key_id: ByteArray::new(k1_id),
+            target_epoch: 1,
+            new_pool_slots: 96,
+            anchor_commitments: forged_anchors,
+            readiness_signatures: sign_subset(
+                &[1, 2, 3],
+                &forged_dig,
+                b"QTN-VETKD-MASTER-REPLENISH-SIG-V1",
+            ),
+        })
+        .unwrap_err();
+    assert!(err.contains("UNATTESTED_VETKD_ANCHOR_MUTATION"), "{err}");
+
+    let mut subset_anchors = anchors1.clone();
+    for nid in [1u32, 2, 3] {
+        subset_anchors.insert(nid, ByteArray::new([nid as u8; 32]));
+    }
+    let sub_dig = Chain::vetkd_master_pool_replenish_digest(
+        &chain.chain_id,
+        &k1_id,
+        1,
+        96,
+        &subset_anchors,
+    )
+    .unwrap();
+    chain
+        .apply_system_op(SystemOp::ReplenishVetKdMasterPool {
+            target_master_key_id: ByteArray::new(k1_id),
+            target_epoch: 1,
+            new_pool_slots: 96,
+            anchor_commitments: subset_anchors,
+            readiness_signatures: sign_subset(
+                &[1, 2, 3],
+                &sub_dig,
+                b"QTN-VETKD-MASTER-REPLENISH-SIG-V1",
+            ),
+        })
+        .unwrap();
+    assert_eq!(chain.vetkd_masters[&k1_id].pool_capacity(), 96);
+
+    // 3. `RegisterVetKdTransportKey` (`NS_TPK`), `ReserveVetKdUse`, and `DeriveVetKdByKey` via
+    //    `TransportKeyRef::Registered { tpk_id }` (`三.3.1`, `三.3.2`)!
+    let pre_order_snap = chain.export_ledger_snapshot();
+    {
+        let (alice, _, alice_sk) =
+            register_pq_account(&mut chain, &mut rng, "alice-tpk", 5_000 * MICRO_QTN, MICRO_QTN);
+        chain
+            .apply_system_op(SystemOp::FaucetCredit {
+                account: alice,
+                opening: None,
+                add_bond_uqtn: 0,
+                add_liquid_uqtn: 0,
+                add_gas: 5_000,
+            })
+            .unwrap();
+        chain.pending_system_ops.clear();
+        chain.threshold_accounting.vetkd_policy =
+            Some(rta_core::threshold::VetKdPolicy::at_height(1).unwrap());
+        chain.threshold_accounting.signed_genesis = true;
+        chain.threshold_accounting.ceremonies.insert(
+            ThresholdKeySlot::VetKd,
+            rta_core::threshold::CeremonyState {
+                active_epoch: 1,
+                sequence: 1,
+                passed_rotation: None,
+            },
+        );
+        let randao_seed = [0x42; 32];
+        let r0 = derive_randao_step(&randao_seed, &chain.chain_id, alice, 0).0;
+        let c0 = compute_randao_commit(&chain.chain_id, alice, 0, &r0);
+        chain.accounts.get_mut(&alice).unwrap().randao_commit = ByteArray::new(c0);
+
+        let seal_simplex = |c: &mut Chain, txs: Vec<rta_core::chain_kernel::SignedPasskeyTx>| {
+            let h = c.height + 1;
+            let randao = derive_randao_step(
+                &randao_seed,
+                &c.chain_id,
+                alice,
+                c.accounts[&alice].randao_nonce,
+            );
+            c.execute_simplex_block_with_randao(
+                alice,
+                h,
+                c.last_block_timestamp_ms + 2_000,
+                h,
+                [h as u8; 32],
+                Some(randao),
+                vec![],
+                txs,
+            )
+            .unwrap();
+        };
+
+        let alice_nonce = chain.accounts[&alice].tx_nonce + 1;
+        let (tpk, _) = generate_transport_keypair(&mut rng);
+        let tpk_id = compute_transport_key_id(&tpk);
+        let tx_reg_tpk = sign_passkey_tx(
+            alice,
+            "alice-tpk",
+            alice_nonce,
+            SystemPrimitivePayload::RegisterVetKdTransportKey { tpk: tpk.clone() },
+            Some(&alice_sk),
+            None,
+        );
+        let tx_reserve = sign_passkey_tx(
+            alice,
+            "alice-tpk",
+            alice_nonce + 1,
+            SystemPrimitivePayload::ReserveVetKdUse {
+                master_key_id: ByteArray::new(k1_id),
+                from_recovery: false,
+            },
+            Some(&alice_sk),
+            None,
+        );
+        seal_simplex(&mut chain, vec![tx_reg_tpk, tx_reserve]);
+        assert!(chain
+            .beacon_entries
+            .contains_key(&registered_tpk_state_key(&tpk_id)));
+        assert!(chain
+            .beacon_entries
+            .contains_key(&vetkd_reservation_state_key(&k1_id, &alice)));
+        assert_eq!(chain.vetkd_masters[&k1_id].budget.targeted, 5);
+
+        let tx_derive_reg = sign_passkey_tx(
+            alice,
+            "alice-tpk",
+            alice_nonce + 2,
+            SystemPrimitivePayload::DeriveVetKdByKey {
+                app_read_deps: vec![],
+                master_key_id: ByteArray::new(k1_id),
+                scope: VetKdIdentityScope::AccountPrivate { owner: alice },
+                sub_identity: "doc-1".into(),
+                transport: TransportKeyRef::Registered {
+                    tpk_id: ByteArray::new(tpk_id),
+                },
+            },
+            Some(&alice_sk),
+            None,
+        );
+        seal_simplex(&mut chain, vec![tx_derive_reg]);
+        assert_eq!(chain.vetkd_masters[&k1_id].budget.targeted, 0);
+        assert!(!chain
+            .beacon_entries
+            .contains_key(&vetkd_reservation_state_key(&k1_id, &alice)));
+    }
+    chain.restore_ledger_snapshot(pre_order_snap).unwrap();
+    {
+        let m = chain.vetkd_masters.get_mut(&k1_id).unwrap();
+        // Simulate >= 60% lifetime usage (`400_000 / 500_000` >= 60%) for `PlanVetKdMaster`,
+        // then exhaust both `used = MASTER_LIMIT` and `maintenance = 0` in `ExtractOnly`!
+        m.budget.used = 400_000;
+        m.epoch_slots_used.insert(1, 400_000);
+    }
+    let plan_h = chain.next_block_height().unwrap();
+    let plan_dig =
+        Chain::vetkd_master_plan_digest(&chain.chain_id, Purpose::Identity, 2, plan_h).unwrap();
+    // Below 60% (`400_000 < 60% * MASTER_LIMIT`), `PlanVetKdMaster` MUST reject prematurely!
+    assert_eq!(
+        chain
+            .apply_system_op(SystemOp::PlanVetKdMaster {
+                purpose: Purpose::Identity,
+                target_generation: 2,
+                height: plan_h,
+                readiness_signatures: sign_subset(
+                    &[1, 2, 3],
+                    &plan_dig,
+                    b"QTN-VETKD-MASTER-PLAN-SIG-V1",
+                ),
+            })
+            .unwrap_err(),
+        "PREMATURE_IDENTITY_MASTER_PLAN"
+    );
+    {
+        let sixty_pct = (MASTER_LIMIT * 3) / 5 + 1_000;
+        let m = chain.vetkd_masters.get_mut(&k1_id).unwrap();
+        m.budget.used_new = sixty_pct;
+        m.budget.used = sixty_pct;
+        m.epoch_slots_used.insert(1, sixty_pct);
+    }
+    chain
+        .apply_system_op(SystemOp::PlanVetKdMaster {
+            purpose: Purpose::Identity,
+            target_generation: 2,
+            height: plan_h,
+            readiness_signatures: sign_subset(
+                &[1, 2, 3],
+                &plan_dig,
+                b"QTN-VETKD-MASTER-PLAN-SIG-V1",
+            ),
+        })
+        .unwrap();
+    assert!(chain
+        .beacon_entries
+        .contains_key(&vetkd_plan_state_key(Purpose::Identity, 2)));
+    assert_eq!(
+        chain
+            .vetkd_directory
+            .as_ref()
+            .unwrap()
+            .planned_identity_generation,
+        Some(2)
+    );
+
+    // Exhaust `k1_id` completely (`used = MASTER_LIMIT, maintenance = 0`) in `ExtractOnly`, rotate
+    // committee to epoch 2, and execute `CompleteVetKdBatchHandover` with `test_keys = empty`!
+    {
+        let m = chain.vetkd_masters.get_mut(&k1_id).unwrap();
+        m.status = MasterLifecycleStatus::ExtractOnly {
+            sunset_height: chain.height + 500,
+        };
+        m.budget.maintenance = 0;
+        m.budget.recovery = 0;
+        m.budget.retry_pool = 0;
+        m.budget.used_new = 0;
+        m.budget.used = MASTER_LIMIT;
+        // `sum(epoch_slots_used) + (MAINTENANCE - 0) == MASTER_LIMIT`.
+        m.epoch_slots_used
+            .insert(1, MASTER_LIMIT - rta_core::pq_vetkd::lifecycle::MAINTENANCE);
+    }
+    let prf_e2 = setup_pairwise_prf_network(4, &mut rng);
+    let (_, shares2) =
+        reshare_pq_vetkd_committee_with_ids(&shares1, 2, 3, &[1, 2, 3, 4], 2, &prf_e2, &mut rng)
+            .unwrap();
+    let e1_state = chain.committee_epochs[&ThresholdKeySlot::VetKd].clone();
+    chain.committee_epochs.insert(
+        ThresholdKeySlot::VetKd,
+        CommitteeEpochState {
+            epoch: 2,
+            ..e1_state
+        },
+    );
+    let anchors2: BTreeMap<u32, ByteArray<32>> = shares2
+        .iter()
+        .map(|(&nid, sh)| {
+            (
+                nid,
+                ByteArray::new(sh.public_anchor.anchor_commitment(2, nid).unwrap()),
+            )
+        })
+        .collect();
+    let pairs2: BTreeMap<_, _> = [(1, 2), (1, 3), (2, 3), (1, 4), (2, 4), (3, 4)]
+        .into_iter()
+        .map(|(i, j)| {
+            (
+                (i, j),
+                rta_core::pq_vetkd::protocol::epoch_pair_commitment(
+                    &chain.chain_id,
+                    &k1_id,
+                    2,
+                    (i, j),
+                    1,
+                    prf_e2[&i].peer_seed(j).unwrap(),
+                )
+                .unwrap()
+                .into(),
+            )
+        })
+        .collect();
+    let full_anchors = BTreeMap::from([(ByteArray::new(k1_id), anchors2)]);
+    let full_pairs = BTreeMap::from([(ByteArray::new(k1_id), pairs2)]);
+    let full_caps = BTreeMap::from([(ByteArray::new(k1_id), 64u64)]);
+    let dh = Chain::vetkd_batch_handover_digest(
+        &chain.chain_id,
+        2,
+        &full_anchors,
+        &full_pairs,
+        &full_caps,
+        &chain.vetkd_handover_roster_root().unwrap(),
+    )
+    .unwrap();
+    let empty_tests = BTreeMap::new();
+    let ready = Chain::vetkd_handover_readiness_digest(&dh, &empty_tests).unwrap();
+
+    // Missing node 4's readiness signature MUST fail (`INCOMPLETE_VETKD_ANCHOR_CONSENT`).
+    let err = chain
+        .apply_system_op(SystemOp::CompleteVetKdBatchHandover {
+            target_epoch: 2,
+            master_anchors: full_anchors.clone(),
+            master_pairs: full_pairs.clone(),
+            master_capacities: full_caps.clone(),
+            outgoing_signatures: sign_subset(&[1, 2, 3], &dh, b"QTN-VETKD-HANDOVER-OUTGOING-V1"),
+            test_keys: empty_tests.clone(),
+            readiness_signatures: sign_subset(
+                &[1, 2, 3],
+                &ready,
+                b"QTN-VETKD-BATCH-HANDOVER-SIG-V2",
+            ),
+        })
+        .unwrap_err();
+    assert!(err.contains("INCOMPLETE_VETKD_ANCHOR_CONSENT"), "{err}");
+
+    // Full `4-of-4` target consent + `0 U, 0 M` (`test_keys = empty`) succeeds even at `used == MASTER_LIMIT, maintenance == 0`!
+    chain
+        .apply_system_op(SystemOp::CompleteVetKdBatchHandover {
+            target_epoch: 2,
+            master_anchors: full_anchors,
+            master_pairs: full_pairs,
+            master_capacities: full_caps,
+            outgoing_signatures: sign_subset(&[1, 2, 3], &dh, b"QTN-VETKD-HANDOVER-OUTGOING-V1"),
+            test_keys: empty_tests,
+            readiness_signatures: sign_subset(
+                &[1, 2, 3, 4],
+                &ready,
+                b"QTN-VETKD-BATCH-HANDOVER-SIG-V2",
+            ),
+        })
+        .unwrap();
+    assert_eq!(chain.vetkd_masters[&k1_id].activated_epoch, 2);
+    assert_eq!(chain.vetkd_masters[&k1_id].budget.used, MASTER_LIMIT);
+    assert_eq!(chain.vetkd_masters[&k1_id].budget.maintenance, 0);
 }

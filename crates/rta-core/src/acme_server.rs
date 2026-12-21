@@ -834,12 +834,24 @@ pub struct KeyedVetKdDeriveHttpRequest {
 
 impl KeyedVetKdDeriveHttpRequest {
     pub fn resolve(self, chain: &str, key: &[u8; 32]) -> Result<VetKdDeriveHttpRequest, String> {
+        self.resolve_with(chain, key, |_| None)
+    }
+
+    pub fn resolve_with<F>(
+        self,
+        chain: &str,
+        key: &[u8; 32],
+        lookup_registered: F,
+    ) -> Result<VetKdDeriveHttpRequest, String>
+    where
+        F: FnOnce(&[u8; 32]) -> Option<PqTransportPublicKey>,
+    {
         if self.master_key_id != hex::encode(key) {
             return Err("UNKNOWN_MASTER".into());
         }
         let tpk = self
             .transport
-            .resolve_legacy(chain, &self.scope, &self.identity_suffix)?;
+            .resolve_with(chain, &self.scope, &self.identity_suffix, lookup_registered)?;
         Ok(VetKdDeriveHttpRequest {
             identity_suffix: self.identity_suffix,
             scope: Some(self.scope),
@@ -1163,6 +1175,29 @@ impl Drop for InflightVetKdGuard {
     }
 }
 
+pub(crate) type VetKdHttpWaiter = Arc<(
+    Mutex<Option<Result<Vec<u8>, (u16, &'static str, String)>>>,
+    std::sync::Condvar,
+)>;
+
+pub(crate) enum VetKdHttpJobStatus {
+    InFlight { waiter: VetKdHttpWaiter },
+    Completed { response_json: Vec<u8> },
+}
+
+pub(crate) struct VetKdHttpJobEntry {
+    pub(crate) account_id: AccountId,
+    pub(crate) fingerprint: [u8; 32],
+    pub(crate) status: VetKdHttpJobStatus,
+}
+
+#[derive(Default)]
+pub(crate) struct VetKdHttpJobTable {
+    pub(crate) entries: BTreeMap<String, VetKdHttpJobEntry>,
+    pub(crate) completed_order: VecDeque<String>,
+    pub(crate) async_inflight: usize,
+}
+
 /// Cached CA-signed `/pki/mtc/{track}/cosigners.json` payload (`M12`).
 #[derive(Clone, Debug)]
 struct CachedMtcCosignersStatus {
@@ -1242,6 +1277,8 @@ pub struct AcmeGatewayState {
     pub(crate) inflight_vetkd_gas: BTreeMap<AccountId, u64>,
     /// In-flight public UTC timelock derivations deduplicated across concurrent `/pki/vetkd/derive` calls (`R2-TB-05`).
     pub(crate) inflight_public_timelocks: BTreeSet<u64>,
+    /// Idempotent & `202 -> 200` job table for `/pki/vetkd/derive` (`0` duplicate Gas on HTTP retry).
+    pub(crate) vetkd_http_jobs: VetKdHttpJobTable,
     /// Per-finalized-block cached `V8` proof index shared via `Arc` (`B17`).
     cached_v8_proof_index: Mutex<Option<Arc<CachedV8ProofIndex>>>,
     /// Maps EAB sponsor `kid` -> standard registered on-chain `AccountId`.
@@ -2374,6 +2411,10 @@ fn handle_http_connection(
 
     if req.path == "/pki/iccsa/revoke" {
         return iccsa::revoke(&mut stream, &req, &shared_state);
+    }
+
+    if req.method == "GET" && req.path.starts_with("/pki/vetkd/derive/") {
+        return vetkd::derive_status(&mut stream, &req, &shared_state);
     }
 
     if req.path == "/pki/vetkd/derive" {

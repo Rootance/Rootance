@@ -341,15 +341,121 @@ fn http_request(
 }
 // Synchronous extraction includes the replica exchange and durable settlement.
 // Bound the entire paid POST and return its first response without resubmitting.
+#[cfg_attr(not(test), allow(dead_code))]
 fn post_vetkd_derive(url: &str, jws: &[u8]) -> Result<HttpResp, String> {
-    http_until(
+    http_until_with_headers(
         "POST",
         url,
         Some("application/jose+json"),
         None,
+        &[],
         jws,
         Instant::now() + Duration::from_secs(240),
     )
+}
+
+fn submit_idempotent_vetkd_derive_jws(
+    kf: &KeyFile,
+    base_url: &str,
+    url: &str,
+    payload_json: &[u8],
+    prefer_async: bool,
+) -> Result<Vec<u8>, String> {
+    let mut idem_preimage = Vec::with_capacity(22 + payload_json.len());
+    idem_preimage.extend_from_slice(b"QTN-CLI-VETKD-IDEM-V1|");
+    idem_preimage.extend_from_slice(payload_json);
+    let idem_key = hex::encode(sha3_256_digest(&idem_preimage));
+    let deadline = Instant::now() + Duration::from_secs(240);
+
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        let nonce = fetch_acme_nonce(base_url)?;
+        let jws = make_jws_with_base(kf, base_url, url, &nonce, false, payload_json)?;
+        let mut extra = vec![("Idempotency-Key", idem_key.as_str())];
+        if prefer_async {
+            extra.push(("Prefer", "respond-async"));
+        }
+        match http_until_with_headers(
+            "POST",
+            url,
+            Some("application/jose+json"),
+            Some("application/json"),
+            &extra,
+            &jws,
+            deadline,
+        ) {
+            Ok(resp) if resp.status == 200 => return Ok(resp.body),
+            Ok(resp) if resp.status == 202 => {
+                let poll_path = resp
+                    .headers
+                    .get("location")
+                    .cloned()
+                    .or_else(|| {
+                        serde_json::from_slice::<Value>(&resp.body)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("pollUrl")
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned)
+                            })
+                    })
+                    .ok_or_else(|| "202 Accepted missing Location / pollUrl".to_string())?;
+                let poll_url = if poll_path.starts_with("http://") || poll_path.starts_with("https://") {
+                    poll_path
+                } else {
+                    format!("{}{}", base_url.trim_end_matches('/'), poll_path)
+                };
+                let mut wait_ms = 200u64;
+                loop {
+                    if Instant::now() >= deadline {
+                        return Err("vetkd async derivation polling timed out".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(wait_ms));
+                    wait_ms = (wait_ms * 2).min(1_000);
+                    let pr = http_until_with_headers(
+                        "GET",
+                        &poll_url,
+                        None,
+                        Some("application/json"),
+                        &[],
+                        &[],
+                        deadline,
+                    )?;
+                    if pr.status == 200 {
+                        return Ok(pr.body);
+                    }
+                    if pr.status != 202 {
+                        return Err(format!(
+                            "vetkd derive poll failed HTTP {}: {}",
+                            pr.status,
+                            String::from_utf8_lossy(&pr.body)
+                        ));
+                    }
+                }
+            }
+            Ok(resp) if matches!(resp.status, 502..=504) && attempt == 0 => {
+                last_err = format!(
+                    "HTTP {}: {}",
+                    resp.status,
+                    String::from_utf8_lossy(&resp.body)
+                );
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Ok(resp) => {
+                return Err(format!(
+                    "HTTP {}: {}",
+                    resp.status,
+                    String::from_utf8_lossy(&resp.body)
+                ));
+            }
+            Err(e) if attempt == 0 => {
+                last_err = e;
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err)
 }
 
 fn http_until(
@@ -357,6 +463,18 @@ fn http_until(
     url: &str,
     content_type: Option<&str>,
     accept: Option<&str>,
+    body: &[u8],
+    deadline: Instant,
+) -> Result<HttpResp, String> {
+    http_until_with_headers(method, url, content_type, accept, &[], body, deadline)
+}
+
+fn http_until_with_headers(
+    method: &str,
+    url: &str,
+    content_type: Option<&str>,
+    accept: Option<&str>,
+    extra_headers: &[(&str, &str)],
     body: &[u8],
     deadline: Instant,
 ) -> Result<HttpResp, String> {
@@ -406,6 +524,9 @@ fn http_until(
     }
     if let Some(ac) = accept {
         req.push_str(&format!("Accept: {}\r\n", ac));
+    }
+    for (hk, hv) in extra_headers {
+        req.push_str(&format!("{}: {}\r\n", hk, hv));
     }
     if !body.is_empty() || method == "POST" {
         req.push_str(&format!("Content-Length: {}\r\n", body.len()));

@@ -434,6 +434,9 @@ impl ConsensusState {
                         SystemOp::RegisterVetKdMaster { .. }
                             | SystemOp::CompleteVetKdBatchHandover { .. }
                             | SystemOp::ReplenishVetKdMasterPool { .. }
+                            | SystemOp::PlanVetKdMaster { .. }
+                            | SystemOp::ReplenishLegacyVetKdPool { .. }
+                            | SystemOp::SubmitVetKdDisputeProof { .. }
                     ))
             {
                 if attempt == 2 {

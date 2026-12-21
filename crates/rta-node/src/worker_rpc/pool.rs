@@ -21,6 +21,7 @@ type Generated = (
 pub(super) struct PendingPool {
     pub master_key_id: Option<Id>,
     pub capacity: u64,
+    pub participants: Vec<u32>,
     start: u64,
     first_unused: u64,
     state: CommitteeEpochState,
@@ -60,10 +61,16 @@ fn generate_slots<C: TrapdoorMpcChannel>(
     new_capacity: u64,
 ) -> Result<VerifiedAnchorOpenings, String> {
     let n = actor.member_ids().len();
+    let full_n = rep.mpk.num_parties;
     let threshold = rep.mpk.threshold;
-    if rep.node_id != actor.local_id() || n != rep.mpk.num_parties || !(2..n).contains(&threshold) {
+    if rep.node_id != actor.local_id()
+        || n < threshold
+        || n > full_n
+        || !(2..full_n).contains(&threshold)
+    {
         return Err("wrong refill participant or threshold".into());
     }
+    let f_priv = rta_mpc::vetkd_trapdoor_dkg::mp12_offline_privacy(full_n, threshold)?;
     let flags = actor.broadcast_public(44, &[u8::from(rep.lr_q2_share.is_some())])?;
     if flags.len() != n
         || flags
@@ -76,7 +83,7 @@ fn generate_slots<C: TrapdoorMpcChannel>(
         rep.lr_q2_share = Some(SecretMatrix(run_schur_factor_lr_mpc(
             actor,
             threshold - 1,
-            rta_mpc::vetkd_trapdoor_dkg::mp12_offline_privacy(n, threshold)?,
+            f_priv,
             &rep.r_trap_share,
         )?));
     }
@@ -209,7 +216,7 @@ impl WorkerNetwork {
         };
         let mut local = read()?;
         let reports = actor.broadcast_public(56, &local.to_be_bytes())?;
-        let target = agreed_refill_cursor(&reports, pending.state.members.len(), pending.start)?;
+        let target = agreed_refill_cursor(&reports, pending.participants.len(), pending.start)?;
         for attempt in 0..4 {
             if local >= target {
                 return Ok(target);
@@ -361,7 +368,9 @@ impl WorkerNetwork {
         pass: &[u8],
         new_capacity: u64,
     ) -> Result<SystemPrimitivePayload, String> {
-        let pending = self.start_pool(v, pass, new_capacity, false).await?;
+        let pending = self
+            .start_pool_with_participants(v, pass, new_capacity, Vec::new(), false)
+            .await?;
         self.finish_pool(v, pass, pending).await
     }
 
@@ -375,25 +384,34 @@ impl WorkerNetwork {
         new_capacity: u64,
     ) -> Result<rta_core::system_ops::SystemOp, String> {
         let pending = self
-            .start_pool_for_target(v, pass, Some(master_key_id), new_capacity, false)
+            .start_pool_for_target_with_participants(
+                v,
+                pass,
+                Some(master_key_id),
+                new_capacity,
+                Vec::new(),
+                false,
+            )
             .await?;
         self.finish_master_pool(v, pending).await
     }
 
-    pub(super) async fn start_pool_for_target<E: Context>(
+    pub(super) async fn start_pool_for_target_with_participants<E: Context>(
         &self,
         v: &mut IsolatedSignerVault<E>,
         pass: &[u8],
         master_key_id: Option<Id>,
         new_capacity: u64,
+        participants: Vec<u32>,
         automatic: bool,
     ) -> Result<PendingPool, String> {
         if let Some(target_id) = master_key_id {
             return self
-                .start_master_pool(v, target_id, new_capacity, automatic)
+                .start_master_pool(v, target_id, new_capacity, participants, automatic)
                 .await;
         }
-        self.start_pool(v, pass, new_capacity, automatic).await
+        self.start_pool_with_participants(v, pass, new_capacity, participants, automatic)
+            .await
     }
 
     pub(super) async fn finish_pool_raw<E: Context>(
@@ -408,8 +426,27 @@ impl WorkerNetwork {
             Ok((bytes, true))
         } else {
             let payload = self.finish_pool(v, pass, pending).await?;
-            let bytes = cbor2::to_canonical_vec(&payload).map_err(|e| e.to_string())?;
-            Ok((bytes, false))
+            if let SystemPrimitivePayload::ReplenishVetKdPerturbationPool {
+                epoch,
+                new_capacity,
+                new_share_commitments,
+                votes,
+            } = payload
+            {
+                let op = rta_core::system_ops::SystemOp::ReplenishLegacyVetKdPool {
+                    target_epoch: epoch,
+                    new_pool_slots: new_capacity,
+                    anchor_commitments: new_share_commitments
+                        .into_iter()
+                        .map(|(id, com)| (id, ByteArray::new(*com)))
+                        .collect(),
+                    readiness_signatures: votes,
+                };
+                let bytes = cbor2::to_canonical_vec(&op).map_err(|e| e.to_string())?;
+                Ok((bytes, true))
+            } else {
+                Err("unexpected pool replenishment payload".into())
+            }
         }
     }
 
@@ -418,6 +455,7 @@ impl WorkerNetwork {
         v: &mut IsolatedSignerVault<E>,
         target_id: Id,
         new_capacity: u64,
+        participants: Vec<u32>,
         automatic: bool,
     ) -> Result<PendingPool, String> {
         use rta_core::pq_vetkd::lifecycle::MasterLifecycleStatus;
@@ -483,6 +521,19 @@ impl WorkerNetwork {
         if new_capacity - start > 4095 {
             return Err("requested batch exceeds the active anchor window".into());
         }
+        let active_ids: Vec<u32> = if participants.is_empty() {
+            state.members.keys().copied().collect()
+        } else {
+            participants
+        };
+        if active_ids.len() < state.threshold
+            || active_ids.len() > state.members.len()
+            || !active_ids.contains(&node)
+            || active_ids.windows(2).any(|w| w[0] >= w[1])
+            || active_ids.iter().any(|id| !state.members.contains_key(id))
+        {
+            return Err("invalid active participant subset for master pool".into());
+        }
         let mut regs = BTreeMap::new();
         for (&id, who) in &state.members {
             let DecodedStateEntry::L2Signer(mut reg) =
@@ -493,9 +544,10 @@ impl WorkerNetwork {
             if let Some(ek) = state.transport_keys.get(&id) {
                 reg.kem_ek = ek.clone();
             }
-            if !reg.active
-                || self.peers[&id].auth != reg.auth_pk
-                || self.peers[&id].transport != reg.kem_ek
+            if active_ids.contains(&id)
+                && (!reg.active
+                    || self.peers[&id].auth != reg.auth_pk
+                    || self.peers[&id].transport != reg.kem_ek)
             {
                 return Err("unavailable or unpinned pool member".into());
             }
@@ -520,6 +572,15 @@ impl WorkerNetwork {
         v.checkpoint_master(h, d, rec.budget.used, used, scope, target_id)
             .await?;
 
+        let active_peers: BTreeMap<u32, Peer> = active_ids
+            .iter()
+            .map(|&id| (id, self.peers[&id].clone()))
+            .collect();
+        let width = if active_ids.len() == state.members.len() {
+            0
+        } else {
+            2
+        };
         let net = Network {
             plan: Plan {
                 chain: chain.clone(),
@@ -527,17 +588,32 @@ impl WorkerNetwork {
                 key: target_id,
                 epoch,
                 number: new_capacity,
-                participants: state.members.keys().copied().collect(),
-                roster_root: Network::root(&self.peers)?,
-                width: 0,
+                participants: active_ids.clone(),
+                roster_root: Network::root(&active_peers)?,
+                width,
                 proving_parallelism: 1,
             },
-            peers: self.peers.clone(),
+            peers: active_peers,
         };
-        let session = hash(
-            "ReplenishVetKdMasterPool",
-            &(chain, target_id, epoch, start, new_capacity, roster),
-        )?;
+        let session = if active_ids.len() == state.members.len() {
+            hash(
+                "ReplenishVetKdMasterPool",
+                &(chain, target_id, epoch, start, new_capacity, roster),
+            )?
+        } else {
+            hash(
+                "ReplenishVetKdMasterPoolSubset",
+                &(
+                    chain,
+                    target_id,
+                    epoch,
+                    start,
+                    new_capacity,
+                    roster,
+                    &active_ids,
+                ),
+            )?
+        };
         let io = SealedDelivery::for_network(&net, &v.data)?;
         let mesh = if automatic {
             Mesh::connect_refill(&net, &v.data, &io, session)?
@@ -546,8 +622,9 @@ impl WorkerNetwork {
         };
         let abort = mesh.abort_handle()?;
         let keys = net.peers.iter().map(|(&id, p)| (id, *p.auth)).collect();
-        let mut actor = LocalMpcParticipant::new_vetkd(
+        let mut actor = LocalMpcParticipant::new_vetkd_refill(
             node,
+            state.members.len(),
             state.threshold,
             session,
             keys,
@@ -573,7 +650,7 @@ impl WorkerNetwork {
                 .as_ref()
                 .map_or(&[], |info| info.output.as_slice()),
         )?;
-        if versions.len() != state.members.len()
+        if versions.len() != active_ids.len()
             || versions.iter().any(|f| !f.is_empty() && f.len() != 32)
         {
             return Err("invalid master refill resume flag".into());
@@ -632,6 +709,7 @@ impl WorkerNetwork {
         Ok(PendingPool {
             master_key_id: Some(target_id),
             capacity: new_capacity,
+            participants: active_ids,
             start,
             first_unused: used,
             state,
@@ -724,14 +802,16 @@ impl WorkerNetwork {
             // Resume only an exact output already checked and sealed by this worker.
             actor.broadcast_public(41, &local)?
         };
-        let mut headers = Headers::new();
-        let mut anchor_commitments = BTreeMap::new();
-        for (&id, raw) in state.members.keys().zip(commitments) {
+        let mut headers = state.share_commitments.clone();
+        for (&id, raw) in pending.participants.iter().zip(commitments) {
             let digest: [u8; 32] = raw.try_into().map_err(|_| "wrong commitment length")?;
             let _ = rta_zk::poseidon::bytes_to_digest(&digest)?;
             headers.insert(id, Id::new(digest));
-            anchor_commitments.insert(id, ByteArray::new(digest));
         }
+        let anchor_commitments: BTreeMap<u32, ByteArray<32>> = headers
+            .iter()
+            .map(|(&id, com)| (id, ByteArray::new(**com)))
+            .collect();
         let output = pool_output(state, &headers)?;
         if let Some(old_out) = saved_output {
             if old_out != *output {
@@ -782,7 +862,7 @@ impl WorkerNetwork {
             .try_sign(&digest, b"QTN-VETKD-MASTER-REPLENISH-SIG-V1")
             .map_err(|_| "failed to sign master pool replenishment".to_string())?;
         let mut readiness_signatures = BTreeMap::new();
-        for (&id, raw_sig) in state.members.keys().zip(actor.broadcast_public(43, &sig)?) {
+        for (&id, raw_sig) in pending.participants.iter().zip(actor.broadcast_public(43, &sig)?) {
             let sig_arr: [u8; ml_dsa_65::SIG_LEN] = raw_sig
                 .as_slice()
                 .try_into()
@@ -803,11 +883,12 @@ impl WorkerNetwork {
         })
     }
 
-    pub(super) async fn start_pool<E: Context>(
+    pub(super) async fn start_pool_with_participants<E: Context>(
         &self,
         v: &mut IsolatedSignerVault<E>,
         pass: &[u8],
         new_capacity: u64,
+        participants: Vec<u32>,
         automatic: bool,
     ) -> Result<PendingPool, String> {
         let node = v.data.node_id;
@@ -855,6 +936,19 @@ impl WorkerNetwork {
         if new_capacity - start > 4095 {
             return Err("requested batch exceeds the active anchor window".into());
         }
+        let active_ids: Vec<u32> = if participants.is_empty() {
+            state.members.keys().copied().collect()
+        } else {
+            participants
+        };
+        if active_ids.len() < state.threshold
+            || active_ids.len() > state.members.len()
+            || !active_ids.contains(&node)
+            || active_ids.windows(2).any(|w| w[0] >= w[1])
+            || active_ids.iter().any(|id| !state.members.contains_key(id))
+        {
+            return Err("invalid active participant subset for pool".into());
+        }
         let mut regs = BTreeMap::new();
         for (&id, who) in &state.members {
             let DecodedStateEntry::L2Signer(mut reg) =
@@ -865,9 +959,10 @@ impl WorkerNetwork {
             if let Some(ek) = state.transport_keys.get(&id) {
                 reg.kem_ek = ek.clone();
             }
-            if !reg.active
-                || self.peers[&id].auth != reg.auth_pk
-                || self.peers[&id].transport != reg.kem_ek
+            if active_ids.contains(&id)
+                && (!reg.active
+                    || self.peers[&id].auth != reg.auth_pk
+                    || self.peers[&id].transport != reg.kem_ek)
             {
                 return Err("unavailable or unpinned pool member".into());
             }
@@ -887,6 +982,15 @@ impl WorkerNetwork {
         let (h, d) = head.checkpoint();
         head.still_fresh()?;
         v.checkpoint_accounting(h, d, usage, scope).await?;
+        let active_peers: BTreeMap<u32, Peer> = active_ids
+            .iter()
+            .map(|&id| (id, self.peers[&id].clone()))
+            .collect();
+        let width = if active_ids.len() == state.members.len() {
+            0
+        } else {
+            2
+        };
         let net = Network {
             plan: Plan {
                 chain: chain.clone(),
@@ -894,17 +998,24 @@ impl WorkerNetwork {
                 key: usage.master.master_key_id,
                 epoch,
                 number: new_capacity,
-                participants: state.members.keys().copied().collect(),
-                roster_root: Network::root(&self.peers)?,
-                width: 0,
+                participants: active_ids.clone(),
+                roster_root: Network::root(&active_peers)?,
+                width,
                 proving_parallelism: 1,
             },
-            peers: self.peers.clone(),
+            peers: active_peers,
         };
-        let session = hash(
-            "ReplenishVetKdPool",
-            &(chain, epoch, start, new_capacity, roster),
-        )?;
+        let session = if active_ids.len() == state.members.len() {
+            hash(
+                "ReplenishVetKdPool",
+                &(chain, epoch, start, new_capacity, roster),
+            )?
+        } else {
+            hash(
+                "ReplenishVetKdPoolSubset",
+                &(chain, epoch, start, new_capacity, roster, &active_ids),
+            )?
+        };
         let io = SealedDelivery::for_network(&net, &v.data)?;
         let mesh = if automatic {
             Mesh::connect_refill(&net, &v.data, &io, session)?
@@ -913,8 +1024,9 @@ impl WorkerNetwork {
         };
         let abort = mesh.abort_handle()?;
         let keys = net.peers.iter().map(|(&id, p)| (id, *p.auth)).collect();
-        let mut actor = LocalMpcParticipant::new_vetkd(
+        let mut actor = LocalMpcParticipant::new_vetkd_refill(
             node,
+            state.members.len(),
             state.threshold,
             session,
             keys,
@@ -1013,6 +1125,7 @@ impl WorkerNetwork {
         Ok(PendingPool {
             master_key_id: None,
             capacity: new_capacity,
+            participants: active_ids,
             start,
             first_unused: usage.vetkd_epoch_used.get(&epoch).copied().unwrap_or(0),
             state,
@@ -1110,8 +1223,8 @@ impl WorkerNetwork {
             // Resume only an exact output already checked and sealed by this worker.
             actor.broadcast_public(41, &local)?
         };
-        let mut headers = Headers::new();
-        for (&id, raw) in state.members.keys().zip(commitments) {
+        let mut headers = state.share_commitments.clone();
+        for (&id, raw) in pending.participants.iter().zip(commitments) {
             let digest = raw.try_into().map_err(|_| "wrong commitment length")?;
             let _ = rta_zk::poseidon::bytes_to_digest(&digest)?;
             headers.insert(id, Id::new(digest));
@@ -1150,7 +1263,7 @@ impl WorkerNetwork {
         )?;
         let vote = sign_threshold_vote(node, "ReplenishVetKdPool", &digest, sk.raw_sk_bytes())?;
         let mut votes = Votes::new();
-        for (&id, sig) in state.members.keys().zip(actor.broadcast_public(43, &vote)?) {
+        for (&id, sig) in pending.participants.iter().zip(actor.broadcast_public(43, &vote)?) {
             rta_core::p2p_node::verify_threshold_vote(
                 id,
                 "ReplenishVetKdPool",
@@ -1341,6 +1454,7 @@ fn cancelling_a_refill_interrupts_the_actor_before_rebinding() {
         PendingPool {
             master_key_id: None,
             capacity: 2,
+            participants: vec![1, 2, 3],
             start: 1,
             first_unused: 0,
             current: [1; 32],
@@ -1414,4 +1528,145 @@ fn dev_pool_uses_genesis_commitments_and_epoch_transport_pins() {
     assert_eq!(key.output, pool_output(&state, &key.commitments).unwrap());
     genesis.genesis_snapshot.l2_signers.pop();
     assert!(StoredKey::dev_vetkd(&genesis, transcript).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn m_of_n_subset_refill_succeeds_with_offline_peer_and_preserves_privacy() {
+    use rand::SeedableRng;
+    use rta_core::{
+        pq_vetkd::{
+            aggregate_encrypted_vetkd_shares, client_decrypt_with_vetkd_share,
+            derive_quorum_encrypted_vetkd_shares, generate_transport_keypair,
+            replica_vetkd_share_from_vault_bytes, run_pq_vetkd_dkg_with_ids,
+            vetkd_ibe_encrypt,
+        },
+        shamir::setup_pairwise_prf_network_for_ids,
+    };
+
+    let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(0x4D4F_464E);
+    let all_ids = [2u32, 8, 21, 30]; // 3-of-4 committee; node 30 is OFFLINE during refill!
+    let active_subset = [2u32, 8, 21];
+    let prf = setup_pairwise_prf_network_for_ids(&all_ids, &mut rng);
+    let (mpk, initial) = run_pq_vetkd_dkg_with_ids(1, 3, &all_ids, 1, &prf, &mut rng).unwrap();
+    let ct = vetkd_ibe_encrypt(&mpk, "chain:test|m-of-n", "bob", b"m-of-n-refilled", &mut rng);
+
+    let mut sockets = Vec::new();
+    let mut peers = BTreeMap::new();
+    let mut vaults = BTreeMap::new();
+    let mut auth_keys = BTreeMap::new();
+    for &node in &active_subset {
+        let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let v = SignerVaultData::generate_fresh(node, Slot::VetKd, 1, vec![], vec![], BTreeMap::new());
+        let sk = MlDsa65PrivateKey::from_seed_bytes(*v.auth_sk_seed);
+        auth_keys.insert(node, *sk.raw_pk_bytes());
+        peers.insert(
+            node,
+            Peer {
+                addr: sock.local_addr().unwrap().to_string(),
+                auth: ByteArray::new(*sk.raw_pk_bytes()),
+                transport: v.kem_ek.clone(),
+            },
+        );
+        sockets.push(sock);
+        vaults.insert(node, v);
+    }
+    let key_id = Id::new(mpk.master_key_id().unwrap());
+    let net = Network::presign("test-m-of-n".into(), Slot::VetKd, key_id, 1, 2, peers).unwrap();
+    assert_eq!(net.plan.width, 2);
+    let session = net.plan.session().unwrap();
+    drop(sockets);
+
+    let bases: BTreeMap<_, _> = active_subset
+        .iter()
+        .map(|&id| {
+            (
+                id,
+                ByteArray::new(initial[&id].public_anchor.anchor_commitment(1, id).unwrap()),
+            )
+        })
+        .collect();
+
+    let refilled = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for &node in &active_subset {
+            let vault = &vaults[&node];
+            let net = &net;
+            let auth_keys = auth_keys.clone();
+            let raw = vetkd_epoch_header(&initial[&node]).unwrap();
+            let mut rep = replica_vetkd_share_from_vault_bytes(
+                node,
+                1,
+                &mpk,
+                &raw,
+                initial[&node].prf_book.clone(),
+            )
+            .unwrap();
+            rep.public_anchor
+                .restore_public_slots(|id, _| {
+                    Some(initial[&node].public_anchor.pool_v_off_packed[&id].to_vec())
+                })
+                .unwrap();
+            let prior = &initial[&node].public_anchor;
+            let bases = &bases;
+            handles.push(scope.spawn(move || {
+                let io = SealedDelivery::for_network(net, vault).unwrap();
+                let mesh = Mesh::connect_for(net, vault, &io, session).unwrap();
+                let sk = MlDsa65PrivateKey::from_seed_bytes(*vault.auth_sk_seed);
+                // `m = 3` of `full_n = 4` nodes participate, keeping full `f_priv = 1` privacy!
+                let mut actor = LocalMpcParticipant::new_vetkd_refill(
+                    node,
+                    all_ids.len(),
+                    3,
+                    session,
+                    auth_keys,
+                    Zeroizing::new(*sk.raw_sk_bytes()),
+                    mesh,
+                )
+                .unwrap();
+                let checked_openings = generate_slots(&mut actor, &mut rep, 1, 2).unwrap();
+                let checked = rta_mpc::vetkd_trapdoor_dkg::verify_mp12_anchor_exchange(
+                    &mut actor,
+                    1,
+                    3,
+                    1..2,
+                    &rep.public_anchor,
+                    &checked_openings,
+                    None,
+                    Some((prior, bases, 0)),
+                )
+                .unwrap();
+                assert_eq!(checked.len(), 3);
+                assert!(!checked.contains_key(&30));
+                assert_eq!(
+                    checked[&node],
+                    rep.public_anchor.anchor_commitment(1, node).unwrap()
+                );
+                (node, rep)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<BTreeMap<_, _>>()
+    });
+
+    let (tpk, tsk) = generate_transport_keypair(&mut rng);
+    let (shares, _) = derive_quorum_encrypted_vetkd_shares(
+        &refilled,
+        &active_subset,
+        1,
+        1,
+        "chain:test|m-of-n",
+        "bob",
+        Some(&ct),
+        &tpk,
+        &mut rng,
+    )
+    .unwrap();
+    let aggregate = aggregate_encrypted_vetkd_shares(&shares, 3).unwrap();
+    assert_eq!(
+        client_decrypt_with_vetkd_share(&mpk, &tsk, &ct, &aggregate).unwrap(),
+        b"m-of-n-refilled"
+    );
 }

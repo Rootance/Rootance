@@ -225,11 +225,11 @@ fn orders_harvest_preparation_once_and_cancel_unfinished_or_changed_groups() {
                     .unwrap();
                 let job = rta_zk::threshold::decode(&raw, worker_rpc::MAX_JOB).unwrap();
                 let reply = match job {
-                    Job::PrepareSampleG { signers } if signers.is_empty() => {
+                    Job::PrepareSampleG { signers, .. } if signers.is_empty() => {
                         cancelled.fetch_add(1, Ordering::SeqCst);
                         Reply::Discarded
                     }
-                    Job::PrepareSampleG { signers } => {
+                    Job::PrepareSampleG { signers, .. } => {
                         assert!(signers.contains(&node));
                         calls.fetch_add(1, Ordering::SeqCst);
                         match mode.load(Ordering::SeqCst) {
@@ -264,7 +264,7 @@ fn orders_harvest_preparation_once_and_cancel_unfinished_or_changed_groups() {
     }
     let mut health = VetKdHealth::default();
     health.precompute(&mut workers, 3);
-    assert!(health.prepared.is_none());
+    assert!(health.latest_prepared().is_none());
     mode.store(1, Ordering::SeqCst);
     assert_eq!(
         health.take_preparation(&mut workers, &[1, 2, 3]),
@@ -284,9 +284,10 @@ fn orders_harvest_preparation_once_and_cancel_unfinished_or_changed_groups() {
     mode.store(0, Ordering::SeqCst);
     for ids in [[1, 2, 3], [1, 2, 4]] {
         health.next_prepare = None;
+        health.subset_cursor = 0;
         health.precompute(&mut workers, 3);
         assert_eq!(health.take_preparation(&mut workers, &ids), None);
-        assert!(health.preparing.is_empty());
+        assert!(!health.has_inflight_preparation());
     }
     assert_eq!(cancelled.load(Ordering::SeqCst), 6);
     assert_eq!(calls.load(Ordering::SeqCst), 19);
@@ -294,20 +295,22 @@ fn orders_harvest_preparation_once_and_cancel_unfinished_or_changed_groups() {
     // A failed preflight rotates to a healthy spare after a short delay.
     mode.store(2, Ordering::SeqCst);
     health.next_prepare = None;
+    health.subset_cursor = 0;
     health.precompute(&mut workers, 3);
     assert_eq!(health.excluded.keys().copied().collect::<Vec<_>>(), vec![2]);
     assert!(health.next_prepare.unwrap() <= Instant::now() + Duration::from_secs(2));
     health.next_prepare = None;
     health.precompute(&mut workers, 3);
-    assert_eq!(health.prepared, Some(digest));
+    assert_eq!(health.latest_prepared(), Some(digest));
 
     let mut pool = PoolScheduler::default();
     let dir = std::env::temp_dir().join(format!("qtn-refill-test-{}", std::process::id()));
-    // A missing holder must not cancel a warm preparation before any refill can start.
+    // Fewer than `threshold` live holders (`4 < 5`) cannot start a refill and preserve warm slots.
     pool.poll(
         &mut workers,
         &mut health,
         &(1..=5).collect(),
+        5,
         &dir,
         1,
         64,
@@ -316,12 +319,15 @@ fn orders_harvest_preparation_once_and_cancel_unfinished_or_changed_groups() {
         "127.0.0.1:9",
         "/rpc/beacon/op",
     );
-    assert!(!pool.is_in_flight() && health.prepared == Some(digest));
+    assert!(!pool.is_in_flight() && health.latest_prepared() == Some(digest));
+    // `m-of-n` (`4-of-5` with node 5 offline and `threshold = 4`) starts concurrently while
+    // preserving the ready warm `SampleG` slot on the session-multiplexed mesh.
     pool.backoff.clear();
     pool.poll(
         &mut workers,
         &mut health,
-        &(1..=4).collect(),
+        &(1..=5).collect(),
+        4,
         &dir,
         1,
         64,
@@ -330,11 +336,13 @@ fn orders_harvest_preparation_once_and_cancel_unfinished_or_changed_groups() {
         "127.0.0.1:9",
         "/rpc/beacon/op",
     );
-    assert!(pool.is_in_flight() && health.preparing.is_empty() && health.prepared.is_none());
+    assert!(pool.is_in_flight() && health.latest_prepared() == Some(digest));
+    assert_eq!(pool.active_participants(), Some(&[1, 2, 3, 4][..]));
     pool.poll(
         &mut workers,
         &mut health,
-        &(1..=4).collect(),
+        &(1..=5).collect(),
+        4,
         &dir,
         1,
         64,

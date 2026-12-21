@@ -22,7 +22,7 @@ use rta_node::{
 };
 
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
@@ -1221,37 +1221,117 @@ fn exchange_frames(
     flight
 }
 
+const MAX_WARM_SAMPLE_G_SLOTS: usize = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WarmSampleGSlot {
+    group: Vec<(u32, u32)>,
+    seq: u64,
+    digest: Option<Id>,
+}
+
 #[derive(Default)]
 struct VetKdHealth {
     excluded: BTreeMap<u32, Instant>,
-    preparing: Vec<(u32, u32)>,
-    prepared: Option<Id>,
+    warm: VecDeque<WarmSampleGSlot>,
+    next_seq: u64,
+    subset_cursor: usize,
     next_prepare: Option<Instant>,
 }
 
 impl VetKdHealth {
-    fn cancel_preparation(&mut self, workers: &mut Workers) {
-        self.prepared = None;
-        let old: Vec<_> = self
-            .preparing
-            .drain(..)
-            .filter_map(|(id, pid)| workers.get(&id).filter(|w| w.child.id() == pid).map(|_| id))
+    fn prune_stale_workers(&mut self, workers: &Workers) {
+        self.warm.retain(|slot| {
+            slot.group
+                .iter()
+                .all(|&(id, pid)| workers.get(&id).is_some_and(|w| w.child.id() == pid))
+        });
+    }
+
+    fn cancel_slot(workers: &mut Workers, slot: &WarmSampleGSlot) {
+        let live: Vec<_> = slot
+            .group
+            .iter()
+            .filter_map(|&(id, pid)| {
+                workers
+                    .get(&id)
+                    .filter(|w| w.child.id() == pid)
+                    .map(|_| id)
+            })
             .collect();
-        if !old.is_empty() {
-            let _ = exchange(workers, &old, &Job::PrepareSampleG { signers: vec![] });
+        if !live.is_empty() {
+            let _ = exchange(
+                workers,
+                &live,
+                &Job::PrepareSampleG {
+                    signers: vec![],
+                    seq: slot.seq,
+                },
+            );
         }
+    }
+
+    fn cancel_preparation(&mut self, workers: &mut Workers) {
+        let drained: Vec<_> = self.warm.drain(..).collect();
+        for slot in &drained {
+            Self::cancel_slot(workers, slot);
+        }
+    }
+
+    fn cancel_unfinished(&mut self, workers: &mut Workers) {
+        let mut retained = VecDeque::with_capacity(self.warm.len());
+        for slot in self.warm.drain(..) {
+            if slot.digest.is_some() {
+                retained.push_back(slot);
+            } else {
+                Self::cancel_slot(workers, &slot);
+            }
+        }
+        self.warm = retained;
+    }
+
+    #[cfg(all(test, unix))]
+    fn latest_prepared(&self) -> Option<Id> {
+        self.warm.iter().rev().find_map(|s| s.digest)
+    }
+
+    #[cfg(all(test, unix))]
+    fn has_inflight_preparation(&self) -> bool {
+        self.warm.iter().any(|s| s.digest.is_none())
+    }
+
+    fn preferred_warm_signers(
+        &mut self,
+        workers: &Workers,
+        threshold: usize,
+        eligible: &impl Fn(u32) -> bool,
+    ) -> Option<Vec<u32>> {
+        self.excluded.retain(|_, until| *until > Instant::now());
+        self.prune_stale_workers(workers);
+        self.warm.iter().find_map(|slot| {
+            if slot.digest.is_none() || slot.group.len() != threshold {
+                return None;
+            }
+            let ok = slot
+                .group
+                .iter()
+                .all(|&(id, _)| !self.excluded.contains_key(&id) && eligible(id));
+            ok.then(|| slot.group.iter().map(|&(id, _)| id).collect())
+        })
     }
 
     fn poll_preparation(
         &mut self,
         workers: &mut Workers,
         ids: &[u32],
+        seq: u64,
     ) -> Result<Option<Id>, String> {
         let replies = exchange(
             workers,
             ids,
             &Job::PrepareSampleG {
                 signers: ids.to_vec(),
+                seq,
             },
         )?;
         self.observe(ids, &replies);
@@ -1270,7 +1350,7 @@ impl VetKdHealth {
                 Reply::SampleGPreparation { prepared: None } => complete = false,
                 Reply::Discarded => {
                     // A scoped-only worker needs an authorized master before preparing.
-                    self.cancel_preparation(workers);
+                    self.cancel_unfinished(workers);
                     self.next_prepare = Some(Instant::now() + Duration::from_secs(60));
                     return Ok(None);
                 }
@@ -1282,8 +1362,14 @@ impl VetKdHealth {
     }
 
     fn preparation_failed(&mut self, workers: &mut Workers, threshold: usize, error: String) {
-        self.cancel_preparation(workers);
+        self.cancel_unfinished(workers);
         let now = Instant::now();
+        self.prune_stale_workers(workers);
+        self.warm.retain(|slot| {
+            slot.group
+                .iter()
+                .all(|&(id, _)| self.excluded.get(&id).is_none_or(|until| *until <= now))
+        });
         let healthy = workers
             .keys()
             .filter(|id| self.excluded.get(*id).is_none_or(|until| *until <= now))
@@ -1294,65 +1380,124 @@ impl VetKdHealth {
     }
 
     fn precompute(&mut self, workers: &mut Workers, threshold: usize) {
+        self.prune_stale_workers(workers);
         if threshold < 3
             || workers.len() < threshold
             || self.next_prepare.is_some_and(|t| Instant::now() < t)
         {
             return;
         }
-        let mut ids = self.candidates(workers.keys().copied(), threshold, 0);
-        ids.truncate(threshold);
-        ids.sort_unstable();
+        if let Some(idx) = self.warm.iter().position(|s| s.digest.is_none()) {
+            let ids: Vec<u32> = self.warm[idx].group.iter().map(|&(id, _)| id).collect();
+            let seq = self.warm[idx].seq;
+            self.next_prepare = Some(Instant::now() + Duration::from_secs(1));
+            match self.poll_preparation(workers, &ids, seq) {
+                Ok(Some(d)) => {
+                    if let Some(slot) = self.warm.iter_mut().find(|s| s.seq == seq) {
+                        slot.digest = Some(d);
+                    }
+                    self.subset_cursor = self.subset_cursor.wrapping_add(1);
+                }
+                Ok(None) => {}
+                Err(e) => self.preparation_failed(workers, threshold, e),
+            }
+            return;
+        }
+        if self.warm.len() >= MAX_WARM_SAMPLE_G_SLOTS {
+            return;
+        }
+        let span = workers.len().max(1);
+        let mut chosen_ids = None;
+        for step in 0..span {
+            let attempt = self.subset_cursor.wrapping_add(step);
+            let mut ids = self.candidates(workers.keys().copied(), threshold, attempt);
+            ids.truncate(threshold);
+            ids.sort_unstable();
+            let already_warm = self.warm.iter().any(|s| {
+                s.group.len() == ids.len()
+                    && s.group.iter().map(|&(id, _)| id).eq(ids.iter().copied())
+            });
+            if !already_warm {
+                self.subset_cursor = attempt;
+                chosen_ids = Some(ids);
+                break;
+            }
+            if step + 1 == span {
+                chosen_ids = Some(ids);
+            }
+        }
+        let Some(ids) = chosen_ids else {
+            return;
+        };
         let group: Vec<_> = ids
             .iter()
             .map(|&id| (id, workers[&id].child.id()))
             .collect();
-        if group != self.preparing {
-            self.cancel_preparation(workers);
-            self.preparing = group;
-        }
-        if self.prepared.is_some() {
-            return;
-        }
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        self.warm.push_back(WarmSampleGSlot {
+            group,
+            seq,
+            digest: None,
+        });
         self.next_prepare = Some(Instant::now() + Duration::from_secs(1));
-        match self.poll_preparation(workers, &ids) {
-            Ok(ready) => self.prepared = ready,
+        match self.poll_preparation(workers, &ids, seq) {
+            Ok(Some(d)) => {
+                if let Some(slot) = self.warm.iter_mut().find(|s| s.seq == seq) {
+                    slot.digest = Some(d);
+                }
+                self.subset_cursor = self.subset_cursor.wrapping_add(1);
+            }
+            Ok(None) => {}
             Err(e) => self.preparation_failed(workers, threshold, e),
         }
     }
 
     /// An order can arrive between the worker completing preparation and the
-    /// next idle poll. Query the original processes once, without waiting for
-    /// unfinished sampling. Never transfer material across a process restart.
+    /// next idle poll. Consume an already-ready warm slot for `signers` first,
+    /// or query a matching in-flight slot once without waiting for unfinished
+    /// sampling. Ready slots for other subsets remain warm.
     fn take_preparation(&mut self, workers: &mut Workers, signers: &[u32]) -> Option<Id> {
-        if self.preparing.len() != signers.len()
-            || self
-                .preparing
-                .iter()
-                .zip(signers)
-                .any(|(&(id, pid), &selected)| {
-                    id != selected || workers.get(&id).is_none_or(|w| w.child.id() != pid)
-                })
-        {
-            self.cancel_preparation(workers);
-            return None;
+        self.prune_stale_workers(workers);
+        if let Some(idx) = self.warm.iter().position(|s| {
+            s.digest.is_some()
+                && s.group.len() == signers.len()
+                && s.group
+                    .iter()
+                    .map(|&(id, _)| id)
+                    .eq(signers.iter().copied())
+        }) {
+            return self.warm.remove(idx).and_then(|s| s.digest);
         }
-        let ready = match self.prepared.take() {
-            Some(d) => Some(d),
-            None => match self.poll_preparation(workers, signers) {
-                Ok(d) => d,
+        if let Some(idx) = self.warm.iter().position(|s| s.digest.is_none()) {
+            let matches_signers = self.warm[idx].group.len() == signers.len()
+                && self.warm[idx]
+                    .group
+                    .iter()
+                    .map(|&(id, _)| id)
+                    .eq(signers.iter().copied());
+            let slot = self.warm.remove(idx).unwrap();
+            if !matches_signers {
+                Self::cancel_slot(workers, &slot);
+                return None;
+            }
+            match self.poll_preparation(workers, signers, slot.seq) {
+                Ok(Some(d)) => {
+                    self.subset_cursor = self.subset_cursor.wrapping_add(1);
+                    return Some(d);
+                }
+                Ok(None) => {
+                    Self::cancel_slot(workers, &slot);
+                    return None;
+                }
                 Err(e) => {
+                    Self::cancel_slot(workers, &slot);
                     self.preparation_failed(workers, signers.len(), e);
                     return None;
                 }
-            },
-        };
-        if ready.is_some() {
-            self.preparing.clear();
-        } else {
-            self.cancel_preparation(workers);
+            }
         }
-        ready
+        None
     }
 
     fn exclude(&mut self, id: u32) {
@@ -1434,6 +1579,17 @@ fn approve_derivation(
         threshold,
         offset,
     );
+    if offset == 0 {
+        if let Some(warm_ids) = health.preferred_warm_signers(workers, threshold, &eligible) {
+            let mut prioritized = warm_ids.clone();
+            for id in candidates {
+                if !warm_ids.contains(&id) {
+                    prioritized.push(id);
+                }
+            }
+            candidates = prioritized;
+        }
+    }
     while candidates.len() >= threshold {
         let mut signers = candidates[..threshold].to_vec();
         signers.sort_unstable();
@@ -1683,17 +1839,48 @@ mod issuer;
 #[path = "signer/beacon.rs"]
 mod beacon;
 
-/// Produce a quorum-signed payload for the operator (legacy `K_0`) or submit a quorum-signed
-/// [`rta_core::system_ops::SystemOp::ReplenishVetKdMasterPool`] directly to `/rpc/beacon/op`
-/// (registered multi-master `NS_VETKD_KEY`). No account key or tx nonce is held by workers.
+/// Submit quorum-signed [`rta_core::system_ops::SystemOp::ReplenishLegacyVetKdPool`] (legacy `K_0`)
+/// or [`rta_core::system_ops::SystemOp::ReplenishVetKdMasterPool`] (registered multi-master
+/// `NS_VETKD_KEY`) directly to `/rpc/beacon/op`, supporting fault-tolerant `m-of-n`
+/// (`threshold <= m <= n`) holder subsets. No account key or tx nonce is held by workers.
 #[derive(Default)]
 struct PoolScheduler {
-    in_flight: Option<(Option<Id>, u64)>,
+    in_flight: Option<(Option<Id>, u64, Vec<u32>)>,
     /// True when the active in-flight refill targets a master whose slot pool is completely
     /// exhausted (`remaining == 0`), so unrelated healthy-master deliveries with deadline slack
-    /// defer instead of repeatedly aborting the 32-round STARK refill from slot 0.
+    /// defer instead of starving CPU during an urgent 32-round STARK refill.
     urgent: bool,
     backoff: BTreeMap<Option<Id>, (u32, Instant)>,
+}
+
+fn encode_dispute_beacon_op(raw: &[u8]) -> Result<Vec<u8>, String> {
+    if let Ok(op) = rta_zk::threshold::decode::<rta_core::system_ops::SystemOp>(
+        raw,
+        worker_rpc::MAX_JOB,
+    ) {
+        if matches!(
+            op,
+            rta_core::system_ops::SystemOp::SubmitVetKdDisputeProof { .. }
+        ) {
+            return Ok(raw.to_vec());
+        }
+    }
+    let payload: rta_core::chain_kernel::SystemPrimitivePayload =
+        rta_zk::threshold::decode(raw, worker_rpc::MAX_JOB)?;
+    let rta_core::chain_kernel::SystemPrimitivePayload::SubmitVetKdDisputeProof {
+        delivery_anchor,
+        share_input,
+        contribution,
+    } = payload
+    else {
+        return Err("expected SubmitVetKdDisputeProof payload".into());
+    };
+    let op = rta_core::system_ops::SystemOp::SubmitVetKdDisputeProof {
+        delivery_anchor,
+        share_input,
+        contribution,
+    };
+    cbor2::to_canonical_vec(&op).map_err(|e| e.to_string())
 }
 
 fn master_pool_outbox_path(dir: &std::path::Path, master: Option<Id>, epoch: u64, target: u64) -> PathBuf {
@@ -1783,19 +1970,29 @@ impl PoolScheduler {
         self.in_flight.is_some() && self.urgent
     }
 
+    fn active_participants(&self) -> Option<&[u32]> {
+        self.in_flight.as_ref().map(|(_, _, p)| p.as_slice())
+    }
+
     fn cancel(&mut self, workers: &mut Workers) {
         self.urgent = false;
-        if self.in_flight.take().is_some() {
-            let all: Vec<_> = workers.keys().copied().collect();
-            let _ = exchange(
-                workers,
-                &all,
-                &Job::Refill {
-                    capacity: 0,
-                    finish: false,
-                    master_key_id: None,
-                },
-            );
+        if let Some((_, _, participants)) = self.in_flight.take() {
+            let live: Vec<_> = participants
+                .into_iter()
+                .filter(|id| workers.contains_key(id))
+                .collect();
+            if !live.is_empty() {
+                let _ = exchange(
+                    workers,
+                    &live,
+                    &Job::Refill {
+                        capacity: 0,
+                        finish: false,
+                        master_key_id: None,
+                        participants: vec![],
+                    },
+                );
+            }
         }
     }
 
@@ -1803,8 +2000,9 @@ impl PoolScheduler {
     fn poll(
         &mut self,
         workers: &mut Workers,
-        health: &mut VetKdHealth,
+        _health: &mut VetKdHealth,
         roster: &BTreeSet<u32>,
+        threshold: usize,
         dir: &std::path::Path,
         epoch: u64,
         k0_capacity: u64,
@@ -1840,7 +2038,7 @@ impl PoolScheduler {
                 }
             }
         }
-        // Clean up superseded `pool-master-*` files once finalized capacity reaches target.
+        // Clean up superseded `pool-master-*` and `pool-*` files once finalized capacity reaches target.
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
                 if let Some(name) = entry.file_name().to_str() {
@@ -1862,6 +2060,20 @@ impl PoolScheduler {
                                 let _ = std::fs::remove_file(entry.path());
                             }
                         }
+                    } else if let Some(rest) =
+                        name.strip_prefix("pool-").and_then(|s| s.strip_suffix(".cbor"))
+                    {
+                        let parts: Vec<&str> = rest.split('-').collect();
+                        if parts.len() == 2 {
+                            let ep_ok = parts[0].parse::<u64>().ok();
+                            let tgt_ok = parts[1].parse::<u64>().ok();
+                            if ep_ok.is_some_and(|ep| ep < epoch)
+                                || (ep_ok == Some(epoch)
+                                    && tgt_ok.is_some_and(|tgt| k0_capacity >= tgt))
+                            {
+                                let _ = std::fs::remove_file(entry.path());
+                            }
+                        }
                     }
                 }
             }
@@ -1872,13 +2084,24 @@ impl PoolScheduler {
             candidates.push((None, k0_capacity, k0_remaining));
         }
 
-        let selected = if let Some((active_key, active_target)) = self.in_flight {
-            if let Some(&(_, cap, rem)) = candidates.iter().find(|&&(k, _, _)| k == active_key) {
-                let expected_target = cap
-                    .saturating_add(worker_rpc::VETKD_LOW_WATER)
-                    .min(rta_core::threshold::MASTER_LIMIT);
-                if expected_target == active_target {
-                    Some((active_key, cap, rem, active_target))
+        let selected = if let Some((active_key, active_target, ref active_ids)) = self.in_flight {
+            let active_ids = active_ids.clone();
+            if active_ids
+                .iter()
+                .all(|id| roster.contains(id) && workers.contains_key(id))
+            {
+                if let Some(&(_, cap, rem)) =
+                    candidates.iter().find(|&&(k, _, _)| k == active_key)
+                {
+                    let expected_target = cap
+                        .saturating_add(worker_rpc::VETKD_LOW_WATER)
+                        .min(rta_core::threshold::MASTER_LIMIT);
+                    if expected_target == active_target {
+                        Some((active_key, cap, rem, active_target, Some(active_ids)))
+                    } else {
+                        self.cancel(workers);
+                        None
+                    }
                 } else {
                     self.cancel(workers);
                     None
@@ -1898,58 +2121,77 @@ impl PoolScheduler {
                 let target = cap
                     .saturating_add(worker_rpc::VETKD_LOW_WATER)
                     .min(rta_core::threshold::MASTER_LIMIT);
-                let path = master_pool_outbox_path(dir, key, epoch, target);
-                if key.is_none() && path.is_file() {
-                    return None;
-                }
-                Some((key, cap, rem, target))
+                Some((key, cap, rem, target, None))
             })
         });
 
-        let Some((master_key_id, _capacity, remaining, target)) = selected else {
+        let Some((master_key_id, _capacity, remaining, target, existing_ids)) = selected else {
             return;
         };
         let path = master_pool_outbox_path(dir, master_key_id, epoch, target);
-        if master_key_id.is_some() && path.is_file() {
+        if path.is_file() {
             self.cancel(workers);
             if let Ok(raw) = std::fs::read(&path) {
-                let ok = forward_http_once(
-                    submit,
-                    "POST",
-                    beacon_submit_path,
-                    "application/cbor",
+                let is_sys_op = rta_zk::threshold::decode::<rta_core::system_ops::SystemOp>(
                     &raw,
-                    Duration::from_secs(5),
+                    worker_rpc::MAX_JOB,
                 )
-                .is_ok_and(|(code, _, _, _)| (200..300).contains(&code));
-                if !ok {
-                    eprintln!(
-                        "[driver] master vetKD pool replenishment submission unconfirmed: {}",
-                        path.display()
-                    );
+                .is_ok_and(|op| {
+                    matches!(
+                        op,
+                        rta_core::system_ops::SystemOp::ReplenishVetKdMasterPool { .. }
+                            | rta_core::system_ops::SystemOp::ReplenishLegacyVetKdPool { .. }
+                    )
+                });
+                if is_sys_op {
+                    let ok = forward_http_once(
+                        submit,
+                        "POST",
+                        beacon_submit_path,
+                        "application/cbor",
+                        &raw,
+                        Duration::from_secs(5),
+                    )
+                    .is_ok_and(|(code, _, _, _)| (200..300).contains(&code));
+                    if !ok {
+                        eprintln!(
+                            "[driver] vetKD pool replenishment submission unconfirmed: {}",
+                            path.display()
+                        );
+                    }
                 }
             }
             self.backoff
                 .insert(master_key_id, (0, now + Duration::from_secs(2)));
             return;
         }
-        let ids: Vec<_> = roster.iter().copied().collect();
-        if ids.iter().any(|id| !workers.contains_key(id)) {
+        let min_holders = threshold.max(3).min(roster.len());
+        let ids: Vec<u32> = match existing_ids {
+            Some(ids) => ids,
+            None => roster
+                .iter()
+                .copied()
+                .filter(|id| workers.contains_key(id))
+                .collect(),
+        };
+        if ids.len() < min_holders || ids.iter().any(|id| !workers.contains_key(id)) {
             self.cancel(workers);
             let fails = self
                 .backoff
                 .get(&master_key_id)
                 .map_or(1, |&(f, _)| (f + 1).min(5));
             let delay = 5 << fails;
-            self.backoff
-                .insert(master_key_id, (fails, Instant::now() + Duration::from_secs(delay)));
+            self.backoff.insert(
+                master_key_id,
+                (fails, Instant::now() + Duration::from_secs(delay)),
+            );
             eprintln!(
-                "[driver] vetKD pool refill failed ({remaining} slots remaining), retry in {delay}s: missing holder"
+                "[driver] vetKD pool refill failed ({remaining} slots remaining, live={}/{min_holders}), retry in {delay}s: missing holder",
+                ids.len()
             );
             return;
         }
-        health.cancel_preparation(workers);
-        self.in_flight = Some((master_key_id, target));
+        self.in_flight = Some((master_key_id, target, ids.clone()));
         self.urgent = remaining == 0;
         let mut run = || -> Result<bool, String> {
             let replies = exchange(
@@ -1959,6 +2201,7 @@ impl PoolScheduler {
                     capacity: target,
                     finish: false,
                     master_key_id,
+                    participants: ids.clone(),
                 },
             )?;
             let mut ready = true;
@@ -1980,6 +2223,7 @@ impl PoolScheduler {
                     capacity: target,
                     finish: true,
                     master_key_id,
+                    participants: ids.clone(),
                 },
             )? {
                 match r {
@@ -2033,12 +2277,49 @@ impl PoolScheduler {
                 .is_ok_and(|(code, _, _, _)| (200..300).contains(&code));
                 if submitted {
                     eprintln!(
-                        "[driver] master vetKD pool replenishment submitted (`target={target}`): {}",
+                        "[driver] master vetKD pool replenishment submitted (`target={target}`, `m={}`): {}",
+                        ids.len(),
                         path.display()
                     );
                 } else {
                     eprintln!(
                         "[driver] master vetKD pool replenishment staged for retry: {}",
+                        path.display()
+                    );
+                }
+            } else if is_beacon_system_op {
+                let op: rta_core::system_ops::SystemOp =
+                    rta_zk::threshold::decode(&raw, worker_rpc::MAX_JOB)?;
+                if !matches!(
+                    op,
+                    rta_core::system_ops::SystemOp::ReplenishLegacyVetKdPool {
+                        target_epoch: e,
+                        new_pool_slots: c,
+                        ref readiness_signatures,
+                        ..
+                    } if e == epoch && c == target && readiness_signatures.keys().eq(ids.iter())
+                ) {
+                    return Err("wrong epoch, capacity or incomplete legacy pool votes".into());
+                }
+                save_driver_command(&path, &raw)?;
+                let submitted = forward_http_once(
+                    submit,
+                    "POST",
+                    beacon_submit_path,
+                    "application/cbor",
+                    &raw,
+                    Duration::from_secs(5),
+                )
+                .is_ok_and(|(code, _, _, _)| (200..300).contains(&code));
+                if submitted {
+                    eprintln!(
+                        "[driver] legacy vetKD pool replenishment submitted (`target={target}`, `m={}`): {}",
+                        ids.len(),
+                        path.display()
+                    );
+                } else {
+                    eprintln!(
+                        "[driver] legacy vetKD pool replenishment staged for retry: {}",
                         path.display()
                     );
                 }
@@ -2443,14 +2724,13 @@ fn run_autonomous_order_driver(
                             st,
                         )
                     });
-                    // Cancel any in-flight `n`-of-`n` refill immediately when rotation is deferred
-                    // or any roster member is no longer confirmed/present so stale `in_flight`
-                    // never blocks `schedule_maintenance` on the remaining healthy workers.
+                    // Cancel an in-flight refill only when rotation is deferred or one of its
+                    // active `m-of-n` participants is no longer confirmed/present.
                     if refill.is_in_flight()
                         && (defer_rotation
-                            || roster
-                                .iter()
-                                .any(|id| !rotation.confirmed.contains_key(id)))
+                            || refill
+                                .active_participants()
+                                .is_some_and(|pids| pids.iter().any(|id| !rotation.confirmed.contains_key(id))))
                     {
                         refill.cancel(&mut workers);
                     }
@@ -2529,16 +2809,14 @@ fn run_autonomous_order_driver(
                             continue;
                         }
                         // When an exhausted master (`remaining == 0`) is urgently refilling,
-                        // let unrelated deliveries with comfortable `attempt_deadline` slack wait
-                        // instead of repeatedly aborting the 32-round STARK refill from slot 0.
+                        // let unrelated deliveries with comfortable `attempt_deadline` slack wait.
+                        // Session-multiplexed MPC ports allow normal orders and background refills
+                        // to coexist without canceling in-flight refills.
                         if decision.is_some() && !path.exists() {
                             let deadline = ord["attempt_deadline"].as_u64().unwrap_or(0);
                             if refill.is_urgent() && height.saturating_add(30) < deadline {
                                 continue;
                             }
-                            // A refill is an all-holder exchange. Cancel it on the
-                            // whole roster before a subset rebinds for an order.
-                            refill.cancel(&mut workers);
                         }
                         retry.insert(path.clone(), Instant::now() + Duration::from_secs(5));
                         match pending_command(
@@ -2579,13 +2857,35 @@ fn run_autonomous_order_driver(
                             &mut active,
                         );
                         for (delivery_anchor, anchor_hex, node_id, path) in dispute_work {
-                            if !workers.contains_key(&node_id)
-                                || path.is_file()
-                                || retry.get(&path).is_some_and(|t| *t > Instant::now())
-                            {
+                            if retry.get(&path).is_some_and(|t| *t > Instant::now()) {
                                 continue;
                             }
-                            retry.insert(path.clone(), Instant::now() + Duration::from_secs(10));
+                            if path.is_file() {
+                                retry.insert(path.clone(), Instant::now() + Duration::from_secs(4));
+                                if let Ok(existing) = std::fs::read(&path) {
+                                    if let Ok(sys_raw) = encode_dispute_beacon_op(&existing) {
+                                        let submitted = forward_http_once(
+                                            &submit,
+                                            "POST",
+                                            beacon_submit_path,
+                                            "application/cbor",
+                                            &sys_raw,
+                                            Duration::from_secs(5),
+                                        )
+                                        .is_ok_and(|(code, _, _, _)| (200..300).contains(&code));
+                                        if !submitted {
+                                            eprintln!(
+                                                "[driver] dispute={anchor_hex} node={node_id} beacon submission retry pending"
+                                            );
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            if !workers.contains_key(&node_id) {
+                                continue;
+                            }
+                            retry.insert(path.clone(), Instant::now() + Duration::from_secs(6));
                             match exchange(
                                 &mut workers,
                                 &[node_id],
@@ -2593,15 +2893,33 @@ fn run_autonomous_order_driver(
                             ) {
                                 Ok(mut replies) => match replies.pop() {
                                     Some((_, Reply::RetainedDisputePayload { dispute_payload })) => {
-                                        if let Err(e) = save_driver_command(&path, &dispute_payload) {
+                                        let to_persist = encode_dispute_beacon_op(&dispute_payload)
+                                            .unwrap_or_else(|_| dispute_payload.to_vec());
+                                        if let Err(e) = save_driver_command(&path, &to_persist) {
                                             eprintln!(
                                                 "[driver] dispute={anchor_hex} node={node_id} save failed: {e}"
                                             );
                                         } else {
-                                            eprintln!(
-                                                "[driver] vetKD dispute proof staged for operator signing: {}",
-                                                path.display()
-                                            );
+                                            let submitted = forward_http_once(
+                                                &submit,
+                                                "POST",
+                                                beacon_submit_path,
+                                                "application/cbor",
+                                                &to_persist,
+                                                Duration::from_secs(5),
+                                            )
+                                            .is_ok_and(|(code, _, _, _)| (200..300).contains(&code));
+                                            if submitted {
+                                                eprintln!(
+                                                    "[driver] vetKD dispute proof submitted (`node={node_id}`): {}",
+                                                    path.display()
+                                                );
+                                            } else {
+                                                eprintln!(
+                                                    "[driver] vetKD dispute proof staged for retry (`node={node_id}`): {}",
+                                                    path.display()
+                                                );
+                                            }
                                         }
                                     }
                                     Some((_, Reply::Refused { reason })) => {
@@ -2624,7 +2942,7 @@ fn run_autonomous_order_driver(
                         }
                     }
                     if !defer_rotation
-                        && all_reconciled
+                        && confirmed >= threshold
                         && specs
                             .iter()
                             .filter(|sp| roster.contains(&sp.node_id))
@@ -2632,11 +2950,20 @@ fn run_autonomous_order_driver(
                     {
                         if let (Some(epoch), Some(capacity), _, _) = &current {
                             let (epoch, capacity) = (*epoch, *capacity);
+                            let confirmed_roster: BTreeSet<u32> = roster
+                                .iter()
+                                .copied()
+                                .filter(|id| rotation.confirmed.contains_key(id))
+                                .collect();
                             let available: Option<Vec<_>> = v["vetkd_masters"].as_array().map(|ms| {
                                 ms.iter().filter(|m| {
                                     let mut id = [0; 32];
                                     m["key_id"].as_str().is_some_and(|s| hex::decode_to_slice(s, &mut id).is_ok())
-                                        && roster.iter().all(|&n| !rotation.missing(n, &Id::new(id)))
+                                        && confirmed_roster
+                                            .iter()
+                                            .filter(|&&n| !rotation.missing(n, &Id::new(id)))
+                                            .count()
+                                            >= threshold
                                 }).cloned().collect()
                             });
                             let masters_arr = available.as_ref();
@@ -2647,30 +2974,20 @@ fn run_autonomous_order_driver(
                                         && m["remaining_slots"].as_u64() == Some(0)
                                 })
                             });
-                            // Preserve a warm group between approval and delivery.
-                            // Otherwise keep replenishing even under sustained load.
-                            if health.preparing.is_empty()
-                                || active.is_empty()
-                                || remaining == 0
-                                || any_master_exhausted
-                            {
-                                refill.poll(
-                                    &mut workers,
-                                    &mut health,
-                                    &roster,
-                                    &dir,
-                                    epoch,
-                                    capacity,
-                                    remaining,
-                                    masters_arr,
-                                    &submit,
-                                    beacon_submit_path,
-                                );
-                            }
-                            if !refill.is_in_flight()
-                                && (remaining > 0 || !any_master_exhausted)
-                                && active.is_empty()
-                            {
+                            refill.poll(
+                                &mut workers,
+                                &mut health,
+                                &confirmed_roster,
+                                threshold,
+                                &dir,
+                                epoch,
+                                capacity,
+                                remaining,
+                                masters_arr,
+                                &submit,
+                                beacon_submit_path,
+                            );
+                            if remaining > 0 || !any_master_exhausted {
                                 health.precompute(&mut workers, threshold);
                             }
                         }

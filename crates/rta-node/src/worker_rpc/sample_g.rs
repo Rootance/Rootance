@@ -164,8 +164,11 @@ pub(super) fn run(
 
 use rta_core::mp12_mpc::{prepare_on_links, PreparedSampleG};
 
+pub(crate) const MAX_SAMPLE_G_PREPARATIONS: usize = 4;
+
 pub(super) struct Preparation {
     ids: Vec<u32>,
+    seq: u64,
     epoch: u64,
     abort: MeshAbort,
     task: Option<std::thread::JoinHandle<Result<PreparedSampleG, String>>>,
@@ -188,6 +191,7 @@ impl Preparation {
         node: u32,
         epoch: u64,
         ids: Vec<u32>,
+        seq: u64,
     ) -> Result<Self, String> {
         let abort = mesh.abort_handle()?;
         let seeds = mesh.preparation_seeds()?;
@@ -198,6 +202,7 @@ impl Preparation {
             .map_err(|e| e.to_string())?;
         Ok(Self {
             ids,
+            seq,
             epoch,
             abort,
             task: Some(task),
@@ -214,6 +219,7 @@ impl Preparation {
         Ok(self.data.as_ref().map(|p| Id::new(p.digest())))
     }
 
+    #[cfg(test)]
     fn poll_slot(
         slot: &mut Option<Self>,
         ids: &[u32],
@@ -235,6 +241,47 @@ impl Preparation {
         }
     }
 
+    fn poll_queue(
+        queue: &mut std::collections::VecDeque<Self>,
+        ids: &[u32],
+        seq: u64,
+        epoch: u64,
+    ) -> Result<Option<Option<Id>>, String> {
+        queue.retain(|p| p.epoch == epoch);
+        if let Some(pos) = queue.iter().position(|p| p.ids == ids && p.seq == seq) {
+            return match queue[pos].poll() {
+                Ok(prepared) => Ok(Some(prepared)),
+                Err(e) => {
+                    queue.remove(pos);
+                    Err(e)
+                }
+            };
+        }
+        Ok(None)
+    }
+
+    pub(super) fn take_matching(
+        queue: &mut std::collections::VecDeque<Self>,
+        digest: Id,
+        epoch: u64,
+    ) -> Result<PreparedSampleG, String> {
+        queue.retain(|p| p.epoch == epoch);
+        for idx in 0..queue.len() {
+            match queue[idx].poll() {
+                Ok(Some(d)) if d == digest => {
+                    let removed = queue.remove(idx).ok_or("missing SampleG preparation")?;
+                    return removed.take(digest, epoch);
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    queue.remove(idx);
+                    return Err("failed SampleG preparation".into());
+                }
+            }
+        }
+        Err("missing SampleG preparation".into())
+    }
+
     pub(super) fn take(mut self, digest: Id, epoch: u64) -> Result<PreparedSampleG, String> {
         if self.epoch != epoch || self.poll()? != Some(digest) {
             return Err("stale SampleG preparation".into());
@@ -251,44 +298,90 @@ impl WorkerNetwork {
         v: &IsolatedSignerVault<E>,
         live: &mut Session,
         ids: Vec<u32>,
+        seq: u64,
     ) -> Result<Reply, String> {
         if ids.is_empty() {
-            live.preparation = None;
+            if seq == 0 {
+                live.preparations.clear();
+            } else {
+                live.preparations.retain(|p| p.seq != seq);
+            }
             return Ok(Reply::Discarded);
-        }
-        // A completed refill still owns the Mesh used by the final vote.
-        if v.imported_mode() && v.data.offline.is_none() {
-            // Scoped workers learn the correct master and roster from the authorized order.
-            live.preparation = None;
-            return Ok(Reply::Discarded);
-        }
-        if live.pool.is_some() {
-            return Ok(Reply::SampleGPreparation { prepared: None });
         }
         let node = v.data.node_id;
         let epoch = v.data.epoch;
-        let key = self.vetkd_key(v)?;
         if v.data.key_slot != Slot::VetKd
-            || key.chain != self.genesis.chain_id
             || v.pending_rotation()?.is_some()
-            || key.threshold() != ids.len()
             || ids.len() < 3
             || !ids.contains(&node)
             || ids.windows(2).any(|w| w[0] >= w[1])
         {
             return Err("invalid preparation group".into());
         }
-        if let Some(prepared) = Preparation::poll_slot(&mut live.preparation, &ids, epoch)? {
+        let seq_num = seq.max(1);
+        if let Some(prepared) =
+            Preparation::poll_queue(&mut live.preparations, &ids, seq_num, epoch)?
+        {
             return Ok(Reply::SampleGPreparation { prepared });
         }
-        let peers = select_preparation_peers(&self.peers, &self.successor_peers, &ids, &key.roster)?;
+        let (chain, key_id, peers) = if v.imported_mode() && v.data.offline.is_none() {
+            if !v.has_scoped_masters()? {
+                return Ok(Reply::Discarded);
+            }
+            let chain = self.genesis.chain_id.clone();
+            let key_id = Id::new(hash("ScopedSampleGPrep", &(&chain, epoch))?);
+            let (head, proofs) = self.fresh(
+                v,
+                0,
+                action_digest("PrepareSampleG", node, &hash("PrepGroup", &(key_id, seq_num, &ids))?)?,
+            )?;
+            let DecodedStateEntry::CommitteeEpoch(state) =
+                head.lookup(&proofs, comm_state_key(Slot::VetKd))?
+            else {
+                return Err("missing committee for SampleG preparation".into());
+            };
+            if state.epoch != epoch || state.threshold != ids.len() {
+                return Err("invalid preparation group".into());
+            }
+            let mut roster_pins = BTreeMap::new();
+            for &id in &ids {
+                let who = state.members.get(&id).ok_or("unverified preparation peer")?;
+                let DecodedStateEntry::L2Signer(mut reg) =
+                    head.lookup(&proofs, signer_state_key(who))?
+                else {
+                    return Err("missing L2Signer for SampleG preparation".into());
+                };
+                if let Some(ek) = state.transport_keys.get(&id) {
+                    reg.kem_ek = ek.clone();
+                }
+                if !reg.active {
+                    return Err("inactive preparation peer".into());
+                }
+                roster_pins.insert(
+                    id,
+                    Id::new(hash("OfflinePeer", &(id, &reg.auth_pk, &reg.kem_ek))?),
+                );
+            }
+            head.still_fresh()?;
+            let peers =
+                select_preparation_peers(&self.peers, &self.successor_peers, &ids, &roster_pins)?;
+            (chain, key_id, peers)
+        } else {
+            let key = self.vetkd_key(v)?;
+            if key.chain != self.genesis.chain_id || key.threshold() != ids.len() {
+                return Err("invalid preparation group".into());
+            }
+            let peers =
+                select_preparation_peers(&self.peers, &self.successor_peers, &ids, &key.roster)?;
+            (key.chain.clone(), key.key_id, peers)
+        };
         let net = Network {
             plan: Plan {
-                chain: key.chain.clone(),
+                chain,
                 slot: Slot::VetKd,
-                key: key.key_id,
+                key: key_id,
                 epoch,
-                number: 1,
+                number: seq_num,
                 participants: ids.clone(),
                 roster_root: Network::root(&peers)?,
                 width: 1,
@@ -299,7 +392,11 @@ impl WorkerNetwork {
         let session = hash("VetKdPreparation", &net.plan)?;
         let io = SealedDelivery::for_network(&net, &v.data)?;
         let mesh = Mesh::connect_online(&net, &v.data, &io, session)?;
-        live.preparation = Some(Preparation::start(mesh, session, node, epoch, ids)?);
+        while live.preparations.len() >= MAX_SAMPLE_G_PREPARATIONS {
+            live.preparations.pop_front();
+        }
+        live.preparations
+            .push_back(Preparation::start(mesh, session, node, epoch, ids, seq_num)?);
         Ok(Reply::SampleGPreparation { prepared: None })
     }
 }
@@ -396,6 +493,7 @@ fn preparation_peers_follow_rotated_pins_and_clear_failed_polls() {
 
     let mut failed = Some(Preparation {
         ids: vec![1, 2, 3],
+        seq: 1,
         epoch: 1,
         abort: MeshAbort::default(),
         task: Some(std::thread::spawn(|| Err("mpc peer 2: connection timeout".into()))),
@@ -414,7 +512,7 @@ fn preparation_peers_follow_rotated_pins_and_clear_failed_polls() {
 #[test]
 fn cancelling_preparation_releases_the_listener_port() {
     crate::ceremony_net::assert_mesh_released_on_drop(|mesh, session| {
-        Preparation::start(mesh, session, 1, 1, vec![1, 2, 3]).unwrap()
+        Preparation::start(mesh, session, 1, 1, vec![1, 2, 3], 1).unwrap()
     });
 }
 
@@ -474,7 +572,7 @@ fn mesh_routes_private_sample_g_and_recovers_the_identity() {
             handles.push(scope.spawn(move || {
                 let io = SealedDelivery::for_network(net, v).unwrap();
                 let mesh = Mesh::connect_online(net, v, &io, preparation).unwrap();
-                Preparation::start(mesh, preparation, v.node_id, 1, ids).unwrap()
+                Preparation::start(mesh, preparation, v.node_id, 1, ids, 1).unwrap()
             }));
         }
         handles

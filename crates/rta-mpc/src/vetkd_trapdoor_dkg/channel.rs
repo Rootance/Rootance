@@ -58,16 +58,25 @@ pub(super) fn channel_open_degree_checked<C: TrapdoorMpcChannel>(
     Ok(opened)
 }
 
-/// 2-round commit-and-reveal public coin toss over `TrapdoorMpcChannel`.
+/// 2-round commit-and-reveal public coin toss over `TrapdoorMpcChannel`, binding the synchronized
+/// session transcript digest, round counter, and sorted roster into both commitments and output.
 pub(super) fn channel_coin_toss<C: TrapdoorMpcChannel>(ch: &mut C, label: &[u8]) -> Result<[u8; 32], String> {
     let ids = ch.member_ids().to_vec();
     let my_id = ch.local_id();
+    let (pre_transcript, pre_round) = ch.transcript_binding();
     let mut my_seed = Zeroizing::new([0u8; 32]);
     ch.rng_mut().fill(&mut *my_seed);
 
     let commit_of = |peer: NodeId, s: &[u8]| -> [u8; 32] {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-VETKD-MP12-COIN-COM-V3|");
+        h.update(b"QTN-VETKD-MP12-COIN-COM-V4|");
+        h.update(pre_transcript);
+        h.update(pre_round.to_be_bytes());
+        h.update((ids.len() as u32).to_be_bytes());
+        for &member in &ids {
+            h.update(member.to_be_bytes());
+        }
+        h.update((label.len() as u64).to_be_bytes());
         h.update(label);
         h.update(peer.to_be_bytes());
         h.update(s);
@@ -81,8 +90,18 @@ pub(super) fn channel_coin_toss<C: TrapdoorMpcChannel>(ch: &mut C, label: &[u8])
         return Err("INCOMPLETE_VETKD_COIN_ROSTER".into());
     }
 
+    let (post_transcript, post_round) = ch.transcript_binding();
     let mut h_out = Sha3_256::new();
-    h_out.update(b"QTN-VETKD-MP12-COIN-OUT-V3|");
+    h_out.update(b"QTN-VETKD-MP12-COIN-OUT-V4|");
+    h_out.update(pre_transcript);
+    h_out.update(pre_round.to_be_bytes());
+    h_out.update(post_transcript);
+    h_out.update(post_round.to_be_bytes());
+    h_out.update((ids.len() as u32).to_be_bytes());
+    for &member in &ids {
+        h_out.update(member.to_be_bytes());
+    }
+    h_out.update((label.len() as u64).to_be_bytes());
     h_out.update(label);
     for ((&peer, com), rev) in ids.iter().zip(&coms).zip(&revs) {
         if com.len() != 32 || rev.len() != 32 {
@@ -316,11 +335,8 @@ pub(super) fn channel_mul_scalars_deg<C: TrapdoorMpcChannel>(
         return Ok(Zeroizing::new(Vec::new()));
     }
     let ids = ch.member_ids().to_vec();
-    let f_low = mp12_offline_privacy(ids.len(), deg.saturating_add(1))?;
-    if f_priv != f_low {
-        return Err("INVALID_MP12_PRIVACY_DEGREE".into());
-    }
-    if f_low == 0 || deg >= ids.len() - f_low || 3 * f_low >= ids.len() {
+    let f_low = f_priv;
+    if f_low == 0 || deg >= ids.len() || 2 * f_low >= ids.len() {
         return Err("ROSTER_TOO_SMALL_FOR_BEAVER_TRIPLE_GENERATION".into());
     }
 

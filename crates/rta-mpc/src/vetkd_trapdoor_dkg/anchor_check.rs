@@ -378,11 +378,12 @@ pub fn verify_mp12_private_openings<C: TrapdoorMpcChannel>(
         .position(|&id| id == ch.local_id())
         .ok_or("unknown holder")?;
     let threshold = rep.mpk.threshold;
-    let f = mp12_offline_privacy(ids.len(), threshold)?;
+    let f = mp12_offline_privacy(rep.mpk.num_parties, threshold)?;
     if range.is_empty()
         || range.end - range.start > 4096
         || ids[me] != rep.node_id
-        || rep.mpk.num_parties != ids.len()
+        || ids.len() < threshold
+        || ids.len() > rep.mpk.num_parties
         || ids.windows(2).any(|p| p[0] >= p[1])
     {
         return Err("invalid anchor proof participants or range".into());

@@ -17,6 +17,8 @@ pub(super) struct LedgerUndo {
     beacon_entries: BTreeMap<Hash256, Option<BeaconNamespaceEntry>>,
     vetkd_masters: BTreeMap<Hash256, Option<VetKdMasterRecord>>,
     vetkd_directory: Option<VetKdDirectorySummary>,
+    vetkd_committee_epoch: Option<(bool, Option<CommitteeEpochState>)>,
+    vetkd_epoch_capacity: Option<BTreeMap<u64, u64>>,
     active_beacon_batch_id: Option<u64>,
     latest_strong_beacon: Hash256,
     latest_strong_beacon_round: u64,
@@ -66,9 +68,12 @@ impl LedgerUndo {
 
         let mut touch_mtc_a = false;
         let mut touch_mtc_b = false;
+        let mut touch_legacy_vetkd_pool = false;
         for op in ops {
             match op {
-                SystemOp::Threshold { .. } | SystemOp::EnqueueGatewayOrder { .. } => {}
+                SystemOp::Threshold { .. }
+                | SystemOp::EnqueueGatewayOrder { .. }
+                | SystemOp::SubmitVetKdDisputeProof { .. } => {}
                 SystemOp::FaucetCredit { account, .. }
                 | SystemOp::RegisterAccount { account, .. }
                 | SystemOp::SeedSponsorAccount { account, .. }
@@ -259,6 +264,19 @@ impl LedgerUndo {
                         .entry(kid)
                         .or_insert_with(|| c.vetkd_masters.get(&kid).cloned());
                 }
+                SystemOp::PlanVetKdMaster {
+                    purpose,
+                    target_generation,
+                    ..
+                } => {
+                    let k = crate::state_delta::vetkd_plan_state_key(*purpose, *target_generation);
+                    beacon_entries
+                        .entry(k)
+                        .or_insert_with(|| c.beacon_entries.get(&k).cloned());
+                }
+                SystemOp::ReplenishLegacyVetKdPool { .. } => {
+                    touch_legacy_vetkd_pool = true;
+                }
             }
         }
 
@@ -293,6 +311,16 @@ impl LedgerUndo {
             beacon_entries,
             vetkd_masters,
             vetkd_directory: c.vetkd_directory.clone(),
+            vetkd_committee_epoch: touch_legacy_vetkd_pool.then(|| {
+                (
+                    true,
+                    c.committee_epochs
+                        .get(&ThresholdKeySlot::VetKd)
+                        .cloned(),
+                )
+            }),
+            vetkd_epoch_capacity: touch_legacy_vetkd_pool
+                .then(|| c.threshold_accounting.vetkd_epoch_capacity.clone()),
             active_beacon_batch_id: c.active_beacon_batch_id,
             latest_strong_beacon: c.latest_strong_beacon,
             latest_strong_beacon_round: c.latest_strong_beacon_round,
@@ -422,6 +450,19 @@ impl LedgerUndo {
             }
         }
         c.vetkd_directory = self.vetkd_directory;
+        if let Some((_, prev_ep)) = self.vetkd_committee_epoch {
+            match prev_ep {
+                Some(st) => {
+                    c.committee_epochs.insert(ThresholdKeySlot::VetKd, st);
+                }
+                None => {
+                    c.committee_epochs.remove(&ThresholdKeySlot::VetKd);
+                }
+            }
+        }
+        if let Some(prev_cap) = self.vetkd_epoch_capacity {
+            c.threshold_accounting.vetkd_epoch_capacity = prev_cap;
+        }
         c.active_beacon_batch_id = self.active_beacon_batch_id;
         c.latest_strong_beacon = self.latest_strong_beacon;
         c.latest_strong_beacon_round = self.latest_strong_beacon_round;

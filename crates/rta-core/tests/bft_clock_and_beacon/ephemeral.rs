@@ -45,9 +45,9 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
 
     // 0. Guardrails: forged wrong-epoch batch must be rejected before registering valid batch 1.
     let (bad_ep_manifest, _, _) =
-        run_beacon_batch_keygen(&chain.chain_id, 99, 99, 1, 4, 2, &[1, 2, 3, 4], &mut rng).unwrap();
+        run_beacon_batch_keygen(&chain.chain_id, 99, 99, 1, 4, 3, &[1, 2, 3, 4], &mut rng).unwrap();
     let mut bad_ep_sigs = BTreeMap::new();
-    for nid in [1u32, 2] {
+    for nid in [1u32, 2, 3] {
         bad_ep_sigs.insert(
             nid,
             sign_beacon_batch_manifest(&chain.chain_id, &bad_ep_manifest, &l2_seeds[&nid]).unwrap(),
@@ -66,9 +66,9 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
 
     // 1. Dealerless 2-of-4 batch keygen for rounds 1..=4 (zero MP12 interaction).
     let (manifest, round_pks, vaults) =
-        run_beacon_batch_keygen(&chain.chain_id, 1, 1, 1, 4, 2, &[1, 2, 3, 4], &mut rng).unwrap();
+        run_beacon_batch_keygen(&chain.chain_id, 1, 1, 1, 4, 3, &[1, 2, 3, 4], &mut rng).unwrap();
     let mut batch_sigs = BTreeMap::new();
-    for nid in [1u32, 2] {
+    for nid in [1u32, 2, 3] {
         batch_sigs.insert(
             nid,
             sign_beacon_batch_manifest(&chain.chain_id, &manifest, &l2_seeds[&nid]).unwrap(),
@@ -133,9 +133,9 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
         .unwrap();
     // Guardrail: cannot switch batches mid-round once commitments are buffered for round 1!
     let (mid_manifest, mid_pks, _) =
-        run_beacon_batch_keygen(&chain.chain_id, 2, 1, 1, 4, 2, &[1, 2, 3, 4], &mut rng).unwrap();
+        run_beacon_batch_keygen(&chain.chain_id, 2, 1, 1, 4, 3, &[1, 2, 3, 4], &mut rng).unwrap();
     let mut mid_sigs = BTreeMap::new();
-    for nid in [1u32, 2] {
+    for nid in [1u32, 2, 3] {
         mid_sigs.insert(
             nid,
             sign_beacon_batch_manifest(&chain.chain_id, &mid_manifest, &l2_seeds[&nid]).unwrap(),
@@ -221,12 +221,16 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
         .unwrap_err()
         .starts_with("BEACON_REVEAL_INVALID_SHARE_ATTRIBUTED"));
 
+    let r4 = vaults[&4]
+        .reveal_round(&chain.chain_id, 1, &l2_seeds[&4])
+        .unwrap();
+
     let (sk1, bad_members) = reconstruct_beacon_round_secret(
         &chain.chain_id,
         &manifest,
         pk1,
         pk1_proof,
-        &[r1, r2, r3_bad],
+        &[r1, r2, r3_bad, r4],
         &l2_auth_pks,
     )
     .unwrap();
@@ -411,7 +415,7 @@ fn ephemeral_batch_switch_prunes_superseded_batch_and_supports_rollback() {
 
     let make_batch = |batch_id: u64, rng: &mut ChaCha20Rng| {
         let (manifest, pks, _) =
-            run_beacon_batch_keygen(&chain_id, batch_id, 1, 1, 4, 2, &[1, 2, 3, 4], rng).unwrap();
+            run_beacon_batch_keygen(&chain_id, batch_id, 1, 1, 4, 3, &[1, 2, 3, 4], rng).unwrap();
         let mut sigs = BTreeMap::new();
         for nid in [1u32, 2, 3] {
             sigs.insert(
@@ -442,7 +446,7 @@ fn ephemeral_batch_switch_prunes_superseded_batch_and_supports_rollback() {
     let batch2 = make_batch(2, &mut rng);
     let mut premature = batch2.clone();
     let (manifest, pks, _) =
-        run_beacon_batch_keygen(&chain_id, 2, 1, 2, 4, 2, &[1, 2, 3, 4], &mut rng).unwrap();
+        run_beacon_batch_keygen(&chain_id, 2, 1, 2, 4, 3, &[1, 2, 3, 4], &mut rng).unwrap();
     premature.manifest = manifest;
     premature.round_pks = pks.values().map(|(pk, _)| pk.pk_packed.clone()).collect();
     for (nid, sig) in &mut premature.committee_signatures {

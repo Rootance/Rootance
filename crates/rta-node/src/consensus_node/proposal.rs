@@ -417,6 +417,9 @@ impl ConsensusState {
                     | SystemOp::TransitionVetKdMasterStatus { .. }
                     | SystemOp::CompleteVetKdBatchHandover { .. }
                     | SystemOp::ReplenishVetKdMasterPool { .. }
+                    | SystemOp::PlanVetKdMaster { .. }
+                    | SystemOp::ReplenishLegacyVetKdPool { .. }
+                    | SystemOp::SubmitVetKdDisputeProof { .. }
             )
         }) {
             return Err("unauthorized standalone operation in Simplex proposal".into());

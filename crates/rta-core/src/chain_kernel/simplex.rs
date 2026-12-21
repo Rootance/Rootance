@@ -26,6 +26,9 @@ impl Chain {
                         | SystemOp::TransitionVetKdMasterStatus { .. }
                         | SystemOp::CompleteVetKdBatchHandover { .. }
                         | SystemOp::ReplenishVetKdMasterPool { .. }
+                        | SystemOp::PlanVetKdMaster { .. }
+                        | SystemOp::ReplenishLegacyVetKdPool { .. }
+                        | SystemOp::SubmitVetKdDisputeProof { .. }
                 )
             })
         {
@@ -37,7 +40,9 @@ impl Chain {
             .any(|op| {
                 !matches!(
                     op,
-                    SystemOp::Threshold { .. } | SystemOp::EnqueueGatewayOrder { .. }
+                    SystemOp::Threshold { .. }
+                        | SystemOp::EnqueueGatewayOrder { .. }
+                        | SystemOp::SubmitVetKdDisputeProof { .. }
                 )
             })
             .then(|| LedgerUndo::capture(self, &ops));
@@ -194,6 +199,15 @@ impl Chain {
                         if *sunset_height <= new_height {
                             return Err("INVALID_VETKD_SUNSET_HEIGHT".into());
                         }
+                    }
+                }
+                SystemOp::PlanVetKdMaster { height, .. } => {
+                    if *height == 0
+                        || new_height < *height
+                        || new_height
+                            > height.saturating_add(VETKD_MASTER_OP_HEIGHT_WINDOW_BLOCKS)
+                    {
+                        return Err("INVALID_PLAN_HEIGHT".into());
                     }
                 }
                 SystemOp::SettleEphemeralBeaconRound {
@@ -411,7 +425,9 @@ impl Chain {
             .any(|op| {
                 !matches!(
                     op,
-                    SystemOp::Threshold { .. } | SystemOp::EnqueueGatewayOrder { .. }
+                    SystemOp::Threshold { .. }
+                        | SystemOp::EnqueueGatewayOrder { .. }
+                        | SystemOp::SubmitVetKdDisputeProof { .. }
                 )
             })
             .then(|| LedgerUndo::capture(self, &system_ops));
@@ -548,6 +564,9 @@ impl Chain {
                         | SystemOp::TransitionVetKdMasterStatus { .. }
                         | SystemOp::CompleteVetKdBatchHandover { .. }
                         | SystemOp::ReplenishVetKdMasterPool { .. }
+                        | SystemOp::PlanVetKdMaster { .. }
+                        | SystemOp::ReplenishLegacyVetKdPool { .. }
+                        | SystemOp::SubmitVetKdDisputeProof { .. }
                 )
             {
                 rejected_pre_sys_op_errors

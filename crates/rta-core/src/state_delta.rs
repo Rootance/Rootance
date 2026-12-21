@@ -55,6 +55,7 @@ pub const NS_BEACON: &str = "BEACON";
 pub const NS_APP_COLLECTION: &str = "APPC";
 pub const NS_APP_RECORD: &str = "APPR";
 pub const NS_VETKD_KEY: &str = "VK";
+pub const NS_TPK: &str = "TPK";
 
 /// Authenticated directory summary key under `NS_VETKD_KEY` (`id = [0]`).
 pub fn vetkd_directory_state_key() -> Hash256 {
@@ -261,6 +262,39 @@ pub fn tsa_digest_state_key(digest: &Hash256) -> Hash256 {
     let mut id = [0u8; 36];
     id[..4].copy_from_slice(b"TSA|");
     id[4..].copy_from_slice(digest);
+    state_db_key(NS_BEACON, &id)
+}
+
+/// Content-addressed on-chain `PqTransportPublicKey` handle under `NS_TPK` (`RFC §6`).
+#[inline]
+pub fn registered_tpk_state_key(tpk_id: &Hash256) -> Hash256 {
+    state_db_key(NS_TPK, tpk_id)
+}
+
+/// Per-account targeted `PQ-vetKD` attempt reservation record (`"VKR|" || master_key_id || account_16B`).
+#[inline]
+pub fn vetkd_reservation_state_key(master_key_id: &Hash256, owner: &AccountId) -> Hash256 {
+    let mut id = [0u8; 52];
+    id[..4].copy_from_slice(b"VKR|");
+    id[4..36].copy_from_slice(master_key_id);
+    id[36..].copy_from_slice(owner.as_bytes());
+    state_db_key(NS_BEACON, &id)
+}
+
+/// Committee-planned successor `PQ-vetKD` master DKG intent (`"VKP|" || purpose_tag || generation_be8`).
+#[inline]
+pub fn vetkd_plan_state_key(purpose: crate::pq_vetkd::lifecycle::Purpose, target_generation: u64) -> Hash256 {
+    let tag: u8 = match purpose {
+        crate::pq_vetkd::lifecycle::Purpose::Beacon { .. } => 1,
+        crate::pq_vetkd::lifecycle::Purpose::Utc { .. } => 2,
+        crate::pq_vetkd::lifecycle::Purpose::Height { .. } => 3,
+        crate::pq_vetkd::lifecycle::Purpose::Identity => 4,
+        crate::pq_vetkd::lifecycle::Purpose::UtcLong { .. } => 5,
+    };
+    let mut id = [0u8; 13];
+    id[..4].copy_from_slice(b"VKP|");
+    id[4] = tag;
+    id[5..].copy_from_slice(&target_generation.to_be_bytes());
     state_db_key(NS_BEACON, &id)
 }
 
@@ -493,6 +527,11 @@ pub struct VetKdDirectorySummary {
     pub active_identity_key: Option<ByteArray<32>>,
     #[cbor(key = 4)]
     pub entries: Vec<VetKdDirectoryEntry>,
+    /// Set automatically once the active `Purpose::Identity` master reaches the 60% capacity
+    /// planning threshold (`MasterBudget::plan_identity_successor`) or via `SystemOp::PlanVetKdMaster`.
+    #[cbor(key = 5)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned_identity_generation: Option<u64>,
 }
 
 /// Historical draw inputs. Only current keys may authenticate the sampled
@@ -715,6 +754,32 @@ pub enum BeaconNamespaceEntry {
         #[cbor(key = 5)]
         batch: crate::beacon_pke::BeaconPkBatchRecord,
     },
+    RegisteredTransportKey {
+        #[cbor(key = 8)]
+        tpk_id: ByteArray<32>,
+        #[cbor(key = 9)]
+        owner: AccountId,
+        #[cbor(key = 10)]
+        registered_height: u64,
+        #[cbor(key = 11)]
+        tpk: std::sync::Arc<crate::pq_vetkd::PqTransportPublicKey>,
+    },
+    VetKdUseReservation {
+        #[cbor(key = 6)]
+        master_key_id: ByteArray<32>,
+        #[cbor(key = 9)]
+        owner: AccountId,
+        #[cbor(key = 12)]
+        reserved_uses: u64,
+    },
+    PlannedVetKdMaster {
+        #[cbor(key = 13)]
+        purpose: crate::pq_vetkd::lifecycle::Purpose,
+        #[cbor(key = 14)]
+        target_generation: u64,
+        #[cbor(key = 10)]
+        registered_height: u64,
+    },
 }
 
 impl BeaconNamespaceEntry {
@@ -734,6 +799,17 @@ impl BeaconNamespaceEntry {
                 tsa_digest_state_key(timestamp_anchor.digest.as_ref())
             }
             Self::EphemeralBatch { batch } => beacon_batch_state_key(batch.manifest.batch_id),
+            Self::RegisteredTransportKey { tpk_id, .. } => registered_tpk_state_key(tpk_id),
+            Self::VetKdUseReservation {
+                master_key_id,
+                owner,
+                ..
+            } => vetkd_reservation_state_key(master_key_id, owner),
+            Self::PlannedVetKdMaster {
+                purpose,
+                target_generation,
+                ..
+            } => vetkd_plan_state_key(*purpose, *target_generation),
         }
     }
 }

@@ -76,6 +76,7 @@ pub(super) fn boot_profile(ra: bool, sealed: bool) -> (Box<Chain>, Vec<User>) {
     if sealed {
         let mut committee = c.committee_epochs[&Slot::Ica].clone();
         committee.key_slot = Slot::VetKd;
+        committee.threshold = 3;
         committee.members.insert(4, u[3].0);
         committee.share_commitments.insert(4, [4; 32].into());
         committee.public_key_bytes = cbor2::to_canonical_vec(&c.vetkd_mpk).unwrap().into();

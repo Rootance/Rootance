@@ -63,10 +63,10 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
     }
     let _ = chain.produce_and_finalize_block(proposer, reg_txs).unwrap();
 
-    // Boot epoch 1 (2-of-4) PQ-vetKD DKG and encrypt a secret BEFORE resharing!
+    // Boot epoch 1 (3-of-4) PQ-vetKD DKG and encrypt a secret BEFORE resharing!
     let prf1 = setup_pairwise_prf_network(4, &mut rng);
     let (mpk1, reps1) =
-        run_pq_vetkd_dkg_with_ids(1, 2, &[1, 2, 3, 4], 4, &prf1, &mut rng).unwrap();
+        run_pq_vetkd_dkg_with_ids(1, 3, &[1, 2, 3, 4], 4, &prf1, &mut rng).unwrap();
     let secret_msg = b"QNT-M2-VetKD-Post-Reshare-Continuity-Secret!";
     let scope = "qtn-m2-test-scope";
     let identity = "alice:vault";
@@ -87,7 +87,7 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
             transport_keys: BTreeMap::new(),
             key_slot: ThresholdKeySlot::VetKd,
             epoch: 1,
-            threshold: 2,
+            threshold: 3,
             public_key_bytes: ByteBuf::from(mpk_cbor.clone()),
             members: (1..=4u32).map(|id| (id, signers[id as usize - 1].0)).collect(),
             share_commitments: vk_comms1.clone(),
@@ -132,11 +132,11 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
         .rotation_id
         .unwrap();
 
-    // Dealers 1 & 3 deal fresh degree-2 Module-MP12 trapdoor polynomials from their REAL `reps1`
+    // Dealers 1, 2 & 3 deal fresh degree-2 Module-MP12 trapdoor polynomials from their REAL `reps1`
     // vaults (`V04`), encrypt 345.6 KB sub-shares via FIPS 203 ML-KEM-768, and verify on-chain!
     let mut vk_cts: BTreeMap<(NodeId, NodeId), Vec<u8>> = BTreeMap::new();
     let mut deal_txs = Vec::new();
-    for (si, did) in [(0usize, 1u32), (2usize, 3u32)] {
+    for (si, did) in [(0usize, 1u32), (1usize, 2u32), (2usize, 3u32)] {
         let dealt = crate::pq_vetkd::deal_mp12_reshare_subshares(
             &rotation_id,
             &reps1[&did],

@@ -402,8 +402,33 @@ impl Chain {
         // Append accepted orders and commands directly to the same journal. Restore
         // it before propagating either error so the caller can undo the whole block.
         let mut system_ops = std::mem::take(&mut self.pending_system_ops);
-        let stages = self
-            .execute_candidates(
+        let stages = (|| -> Result<(), String> {
+            for op in &system_ops {
+                if let SystemOp::SubmitVetKdDisputeProof {
+                    delivery_anchor,
+                    share_input,
+                    contribution,
+                } = op
+                {
+                    if !simplex {
+                        return Err("vetKD dispute system ops require a Simplex block".into());
+                    }
+                    self.settle_vetkd_dispute_proof_on_staged(
+                        stake_time,
+                        new_height,
+                        &mut staged,
+                        &mut tx_dirty,
+                        *delivery_anchor,
+                        share_input,
+                        contribution,
+                        None,
+                    )?;
+                }
+            }
+            Ok(())
+        })()
+        .and_then(|()| {
+            self.execute_candidates(
                 &block,
                 &beacon,
                 &mut staged,
@@ -412,17 +437,18 @@ impl Chain {
                 filter_ctx.as_deref_mut(),
                 &mut system_ops,
             )
-            .and_then(|(txs, stage1_new_vetkd_count)| {
-                let ready = self.advance_commands(
-                    &block,
-                    &mut staged,
-                    &mut tx_dirty,
-                    stage1_new_vetkd_count,
-                    filter_ctx,
-                    &mut system_ops,
-                )?;
-                Ok((txs, ready))
-            });
+        })
+        .and_then(|(txs, stage1_new_vetkd_count)| {
+            let ready = self.advance_commands(
+                &block,
+                &mut staged,
+                &mut tx_dirty,
+                stage1_new_vetkd_count,
+                filter_ctx,
+                &mut system_ops,
+            )?;
+            Ok((txs, ready))
+        });
         self.pending_system_ops = system_ops;
         let (applied_txs, ready) = stages?;
         let commands::ReadyCalls {
@@ -732,6 +758,7 @@ impl Chain {
         let used_dacme_delta = maps.used_dacme.detach();
         let l2_signers_delta = maps.l2_signers.detach();
         let masters_delta = maps.masters.detach();
+        let masters_touched = masters_delta.changes().next().is_some();
         let stake_delta = maps.stake.detach();
         tx_dirty
             .stake_rows
@@ -837,6 +864,7 @@ impl Chain {
                 }),
                 prev_window: std::mem::replace(&mut self.beacon_window_slots, next_window),
                 prev_qvsp: std::mem::replace(&mut self.qvsp, qvsp),
+                prev_vetkd_directory: self.vetkd_directory.clone(),
                 masters_undo: masters_delta.apply_reversible(&mut self.vetkd_masters),
                 smt_undo,
                 accounts_undo,
@@ -871,6 +899,9 @@ impl Chain {
                 prev_active_round_start_slot,
                 prev_receipts,
             });
+            if masters_touched {
+                self.sync_auto_planned_identity_in_directory(&mut tx_dirty);
+            }
         } else {
             let pending_mtc = smt_delta.apply(&mut self.cert_registry)?;
             tx_dirty.mtc_entries.extend(pending_mtc);
@@ -892,6 +923,9 @@ impl Chain {
             }
             self.beacon_window_slots = next_window;
             masters_delta.apply(&mut self.vetkd_masters);
+            if masters_touched {
+                self.sync_auto_planned_identity_in_directory(&mut tx_dirty);
+            }
             committee_epochs_delta.apply(&mut self.committee_epochs);
             processed_fraud_delta.apply(&mut self.processed_fraud_proofs);
             self.next_call_id = next_call_id;

@@ -1318,6 +1318,7 @@ pub fn start_gateway_with_config(
         next_vetkd_session: 1,
         inflight_vetkd_gas: BTreeMap::new(),
         inflight_public_timelocks: BTreeSet::new(),
+        vetkd_http_jobs: VetKdHttpJobTable::default(),
         cached_v8_proof_index: Mutex::new(None),
         sponsor_accounts,
         blocks: genesis_blocks,

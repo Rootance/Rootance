@@ -71,7 +71,7 @@ impl Network {
             epoch,
             number,
             roster_root: Self::root(&peers)?,
-            width: 4,
+            width: if slot == Slot::VetKd { 2 } else { 4 },
             proving_parallelism: if parallel {
                 participants.len() as u8
             } else {
@@ -128,7 +128,12 @@ impl Network {
                     return Err("ceremony participants below committee threshold".into());
                 }
                 if p.slot == rta_core::committee::ThresholdKeySlot::VetKd {
-                    if p.participants.len() > rta_core::pq_vetkd::MAX_VETKD_THRESHOLD
+                    let max_len = if p.width == 2 {
+                        rta_core::committee::MAX_COMMITTEE_MEMBERS
+                    } else {
+                        rta_core::pq_vetkd::MAX_VETKD_THRESHOLD
+                    };
+                    if p.participants.len() > max_len
                         || p.participants[0] == 0
                         || p.participants.windows(2).any(|w| w[0] >= w[1])
                     {
@@ -265,7 +270,7 @@ impl MeshTimeouts {
     };
     // Reserve time for the worker to unwind and reply within the 35s pipe budget.
     const ONLINE: Self = Self {
-        connect: Duration::from_secs(10),
+        connect: Duration::from_secs(5),
         handshake: Duration::from_secs(2),
         io: Duration::from_secs(15),
     };
@@ -386,11 +391,208 @@ impl MeshAbort {
     }
 }
 
+struct SessionInboxEntry {
+    local_id: u32,
+    allowed_peers: BTreeSet<u32>,
+    tx: std::sync::mpsc::SyncSender<(u32, TcpStream)>,
+}
+
+type SessionInboxMap = std::sync::Mutex<BTreeMap<Hash, SessionInboxEntry>>;
+
+/// Process-local session multiplexer sharing a single `TcpListener` per `SocketAddr`, routing
+/// incoming MPC connections by 68-byte `[session (32B) || peer_id (4B) || nonce (32B)]` hello so
+/// background perturbation-pool refills, `PrepareSampleG`, and live `RunVetKdSampleG` execute
+/// concurrently on the pinned endpoint without port conflicts or session cross-talk.
+pub(crate) struct SharedSessionAcceptor {
+    addr: SocketAddr,
+    sessions: std::sync::Arc<SessionInboxMap>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+static SHARED_ACCEPTORS: std::sync::Mutex<
+    BTreeMap<SocketAddr, std::sync::Weak<SharedSessionAcceptor>>,
+> = std::sync::Mutex::new(BTreeMap::new());
+
+struct SessionAcceptRegistration {
+    acceptor: std::sync::Arc<SharedSessionAcceptor>,
+    session: Hash,
+}
+
+impl Drop for SessionAcceptRegistration {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.acceptor.sessions.lock() {
+            map.remove(&self.session);
+        }
+    }
+}
+
+impl Drop for SharedSessionAcceptor {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Ok(mut map) = SHARED_ACCEPTORS.lock() {
+            if map
+                .get(&self.addr)
+                .is_some_and(|w| w.strong_count() == 0)
+            {
+                map.remove(&self.addr);
+            }
+        }
+        if let Ok(mut g) = self.worker.lock() {
+            if let Some(handle) = g.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl SharedSessionAcceptor {
+    #[allow(clippy::type_complexity)]
+    fn register(
+        addr: SocketAddr,
+        session: Hash,
+        local_id: u32,
+        allowed_peers: BTreeSet<u32>,
+    ) -> Result<
+        (
+            std::sync::Arc<Self>,
+            SessionAcceptRegistration,
+            std::sync::mpsc::Receiver<(u32, TcpStream)>,
+        ),
+        String,
+    > {
+        let mut table = SHARED_ACCEPTORS
+            .lock()
+            .map_err(|_| "MPC acceptor registry poisoned".to_string())?;
+        let acceptor = if let Some(existing) = table.get(&addr).and_then(|w| w.upgrade()) {
+            existing
+        } else {
+            let listener = TcpListener::bind(addr).map_err(|e| e.to_string())?;
+            listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+            let sessions = std::sync::Arc::new(std::sync::Mutex::new(
+                BTreeMap::<Hash, SessionInboxEntry>::new(),
+            ));
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let sessions_bg = std::sync::Arc::clone(&sessions);
+            let stop_bg = std::sync::Arc::clone(&stop);
+            let worker = std::thread::Builder::new()
+                .name("mpc-mux".into())
+                .spawn(move || {
+                    let mut waiting =
+                        std::collections::VecDeque::<(TcpStream, Instant)>::new();
+                    while !stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                        for _ in 0..16 {
+                            match listener.accept() {
+                                Ok((s, _)) => {
+                                    if waiting.len() >= 128 {
+                                        waiting.pop_front();
+                                    }
+                                    if s.set_nonblocking(true).is_ok() {
+                                        waiting.push_back((
+                                            s,
+                                            Instant::now() + Duration::from_secs(3),
+                                        ));
+                                    }
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        std::io::ErrorKind::Interrupted
+                                            | std::io::ErrorKind::ConnectionAborted
+                                    ) =>
+                                {
+                                    continue;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let count = waiting.len();
+                        for _ in 0..count {
+                            let Some((stream, until)) = waiting.pop_front() else {
+                                break;
+                            };
+                            if Instant::now() >= until {
+                                continue;
+                            }
+                            let mut hello = [0u8; 68];
+                            match stream.peek(&mut hello) {
+                                Ok(0) => continue,
+                                Ok(68) => {
+                                    let sess: Hash = hello[..32].try_into().unwrap();
+                                    let peer =
+                                        u32::from_be_bytes(hello[32..36].try_into().unwrap());
+                                    let routed = if let Ok(map) = sessions_bg.lock() {
+                                        if let Some(entry) = map.get(&sess) {
+                                            if peer > entry.local_id
+                                                && entry.allowed_peers.contains(&peer)
+                                            {
+                                                let _ = entry.tx.try_send((peer, stream));
+                                            }
+                                            None
+                                        } else {
+                                            Some((stream, until))
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(unmatched) = routed {
+                                        waiting.push_back(unmatched);
+                                    }
+                                }
+                                Ok(_) => waiting.push_back((stream, until)),
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                    waiting.push_back((stream, until));
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(4));
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+            let arc = std::sync::Arc::new(Self {
+                addr,
+                sessions,
+                stop,
+                worker: std::sync::Mutex::new(Some(worker)),
+            });
+            table.insert(addr, std::sync::Arc::downgrade(&arc));
+            arc
+        };
+        drop(table);
+        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        {
+            let mut map = acceptor
+                .sessions
+                .lock()
+                .map_err(|_| "MPC session table poisoned".to_string())?;
+            if map.contains_key(&session) {
+                return Err("duplicate concurrent local MPC session".into());
+            }
+            map.insert(
+                session,
+                SessionInboxEntry {
+                    local_id,
+                    allowed_peers,
+                    tx,
+                },
+            );
+        }
+        let guard = SessionAcceptRegistration {
+            acceptor: std::sync::Arc::clone(&acceptor),
+            session,
+        };
+        Ok((acceptor, guard, rx))
+    }
+}
+
 pub struct Mesh {
     id: u32,
     session: Hash,
     round: u64,
     links: BTreeMap<u32, Link>,
+    _acceptor: Option<std::sync::Arc<SharedSessionAcceptor>>,
 }
 impl Mesh {
     pub(crate) fn abort_handle(&self) -> Result<MeshAbort, String> {
@@ -516,13 +718,21 @@ impl Mesh {
     ) -> Result<Self, String> {
         net.validate(v)?;
         let id = v.node_id;
-        let listener = TcpListener::bind(&net.peers[&id].addr).map_err(|e| e.to_string())?;
-        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let local_addr: SocketAddr = net.peers[&id]
+            .addr
+            .parse()
+            .map_err(|_| "invalid peer address".to_string())?;
+        let (acceptor, _session_reg, inbound_rx) = SharedSessionAcceptor::register(
+            local_addr,
+            session,
+            id,
+            net.peers.keys().copied().collect(),
+        )?;
         let deadline = Instant::now() + timeouts.connect;
         let key = MlDsa65PrivateKey::from_seed_bytes(*v.auth_sk_seed);
         let mut links = BTreeMap::new();
-        // Bind both signed contributions to fresh nonces. An old authenticated
-        // hello cannot occupy an incoming slot, even on a repeated connection.
+        // Bind both signed contributions to fresh nonces and the 32-byte session ID.
+        // An old or cross-session hello cannot occupy an incoming slot.
         let handshake = |mut stream: TcpStream,
                          outbound: Option<u32>,
                          known: &BTreeSet<u32>|
@@ -534,14 +744,18 @@ impl Mesh {
                 deadline.min(Instant::now() + timeouts.handshake),
             );
             let i = if let Some(peer) = outbound {
-                timed
-                    .write_all(&id.to_be_bytes())
-                    .map_err(|e| e.to_string())?;
+                let mut prefix = [0u8; 36];
+                prefix[..32].copy_from_slice(&session);
+                prefix[32..].copy_from_slice(&id.to_be_bytes());
+                timed.write_all(&prefix).map_err(|e| e.to_string())?;
                 peer
             } else {
-                let mut raw = [0; 4];
-                timed.read_exact(&mut raw).map_err(|e| e.to_string())?;
-                let peer = u32::from_be_bytes(raw);
+                let mut prefix = [0u8; 36];
+                timed.read_exact(&mut prefix).map_err(|e| e.to_string())?;
+                if prefix[..32] != session {
+                    return Err("mismatched MPC session hello".into());
+                }
+                let peer = u32::from_be_bytes(prefix[32..].try_into().unwrap());
                 if peer <= id || !net.peers.contains_key(&peer) || known.contains(&peer) {
                     return Err("unexpected peer".into());
                 }
@@ -618,13 +832,9 @@ impl Mesh {
                 );
             }
         }
-        // Keep unauthenticated sockets out of the cryptographic workers
-        // until the peer ID and nonce have arrived. Each bounded flight
-        // authenticates independently. No peer slot is reserved on a hello.
-        let mut waiting = std::collections::VecDeque::<(TcpStream, Instant)>::new();
         std::thread::scope(|scope| -> Result<(), String> {
             let (tx, rx) = std::sync::mpsc::channel();
-            let mut busy = 0;
+            let mut busy = 0usize;
             while links.len() + 1 < net.peers.len() {
                 while let Ok(result) = rx.try_recv() {
                     busy -= 1;
@@ -644,48 +854,10 @@ impl Mesh {
                         .collect();
                     return Err(format!("mpc peer {missing:?}: inbound connection timeout"));
                 }
-                for _ in 0..16 {
-                    match listener.accept() {
-                        Ok((s, _)) => {
-                            if waiting.len() >= 64 {
-                                waiting.pop_front();
-                            }
-                            s.set_nonblocking(true).map_err(|e| e.to_string())?;
-                            waiting
-                                .push_back((s, deadline.min(Instant::now() + timeouts.handshake)));
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                std::io::ErrorKind::Interrupted
-                                    | std::io::ErrorKind::ConnectionAborted
-                            ) =>
-                        {
-                            continue
-                        }
-                        Err(e) => return Err(e.to_string()),
-                    }
-                }
-                for _ in 0..waiting.len() {
-                    if busy >= 4 {
-                        break;
-                    }
-                    let Some((stream, until)) = waiting.pop_front() else {
-                        break;
-                    };
-                    if Instant::now() >= until {
-                        continue;
-                    }
-                    let mut hello = [0; 36];
-                    match stream.peek(&mut hello) {
-                        Ok(0) => continue,
-                        Ok(36) => {
-                            let peer = u32::from_be_bytes(hello[..4].try_into().unwrap());
-                            if peer <= id
-                                || !net.peers.contains_key(&peer)
-                                || links.contains_key(&peer)
-                            {
+                while busy < 4 {
+                    match inbound_rx.recv_timeout(Duration::from_millis(5)) {
+                        Ok((peer, stream)) => {
+                            if links.contains_key(&peer) {
                                 continue;
                             }
                             let send = tx.clone();
@@ -698,14 +870,12 @@ impl Mesh {
                                 .map_err(|e| e.to_string())?;
                             busy += 1;
                         }
-                        Ok(_) => waiting.push_back((stream, until)),
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            waiting.push_back((stream, until))
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            return Err("MPC session acceptor terminated".into());
                         }
-                        Err(_) => {}
                     }
                 }
-                std::thread::sleep(Duration::from_millis(5));
             }
             Ok(())
         })?;
@@ -714,6 +884,7 @@ impl Mesh {
             session,
             round: 0,
             links,
+            _acceptor: Some(acceptor),
         })
     }
 }
@@ -1399,6 +1570,7 @@ pub(crate) fn assert_mesh_released_on_drop<T>(launch: impl FnOnce(Mesh, Hash) ->
                 session: [42; 32],
                 round: 0,
                 links,
+                _acceptor: None,
             },
             peers,
         )
@@ -1503,6 +1675,7 @@ mod tests {
                 session: material,
                 round: 0,
                 links: BTreeMap::from([(peer, link)]),
+                _acceptor: None,
             };
             for session in [material, decision] {
                 if session == decision {
@@ -1665,5 +1838,88 @@ mod tests {
                 min_q - 1
             );
         }
+    }
+
+    #[test]
+    fn concurrent_multiplexed_sessions_share_single_mpc_port() {
+        use rta_core::threshold::Id;
+
+        let mut sockets = Vec::new();
+        let mut peers = BTreeMap::new();
+        let mut vaults = Vec::new();
+        for node in 1..=3u32 {
+            let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+            let v = SignerVaultData::generate_fresh(
+                node,
+                Slot::VetKd,
+                1,
+                vec![],
+                vec![],
+                BTreeMap::new(),
+            );
+            let key = MlDsa65PrivateKey::from_seed_bytes(*v.auth_sk_seed);
+            peers.insert(
+                node,
+                Peer {
+                    addr: socket.local_addr().unwrap().to_string(),
+                    auth: ByteArray::new(*key.raw_pk_bytes()),
+                    transport: v.kem_ek.clone(),
+                },
+            );
+            sockets.push(socket);
+            vaults.push(v);
+        }
+        let net_a =
+            Network::presign("mux-test".into(), Slot::VetKd, Id::new([0xA1; 32]), 1, 1, peers.clone())
+                .unwrap();
+        let net_b =
+            Network::presign("mux-test".into(), Slot::VetKd, Id::new([0xB2; 32]), 1, 2, peers)
+                .unwrap();
+        let sess_a = [0x11; 32];
+        let sess_b = [0x22; 32];
+        drop(sockets);
+
+        std::thread::scope(|scope| {
+            for vault in &vaults {
+                let (net_a, net_b) = (&net_a, &net_b);
+                scope.spawn(move || {
+                    let io_a = SealedDelivery::for_network(net_a, vault).unwrap();
+                    let io_b = SealedDelivery::for_network(net_b, vault).unwrap();
+                    // Hold session A open on the exact same `SocketAddr` while connecting session B!
+                    let mut mesh_a = Mesh::connect_online(net_a, vault, &io_a, sess_a).unwrap();
+                    let mut mesh_b = Mesh::connect_for(net_b, vault, &io_b, sess_b).unwrap();
+
+                    let mk_packets = |sess: Hash, tag: u8| -> Vec<Packet> {
+                        (1..=3u32)
+                            .map(|receiver| Packet {
+                                sender: vault.node_id,
+                                receiver,
+                                session: sess,
+                                previous: [0; 32],
+                                round: 1,
+                                domain: tag,
+                                phase: 0,
+                                payload: Zeroizing::new(vec![tag ^ (vault.node_id as u8); 64]),
+                                signature: vec![tag; 32],
+                            })
+                            .collect()
+                    };
+                    let in_b = mesh_b.exchange(mk_packets(sess_b, 0xB0)).unwrap();
+                    let in_a = mesh_a.exchange(mk_packets(sess_a, 0xA0)).unwrap();
+                    assert_eq!(in_a.len(), 3);
+                    assert_eq!(in_b.len(), 3);
+                    for p in &in_a {
+                        assert_eq!(p.session, sess_a);
+                        assert_eq!(p.domain, 0xA0);
+                        assert!(p.payload.iter().all(|&b| b == (0xA0 ^ (p.sender as u8))));
+                    }
+                    for p in &in_b {
+                        assert_eq!(p.session, sess_b);
+                        assert_eq!(p.domain, 0xB0);
+                        assert!(p.payload.iter().all(|&b| b == (0xB0 ^ (p.sender as u8))));
+                    }
+                });
+            }
+        });
     }
 }

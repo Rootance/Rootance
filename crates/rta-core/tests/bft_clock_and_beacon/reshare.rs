@@ -93,7 +93,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
     let books1 = setup_pairwise_prf_network(4, &mut rng);
     let (mpk, shares1) = run_pq_vetkd_dkg_with_rho(
         1,
-        2,
+        3,
         &[1, 2, 3, 4],
         3,
         &books1,
@@ -149,7 +149,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
     };
     let ready_d = Chain::vetkd_master_readiness_digest(&c.chain_id, &rec).unwrap();
     let sign_quorum = |msg: &[u8], ctx: &[u8]| -> BTreeMap<u32, ByteBuf> {
-        [1u32, 2]
+        [1u32, 2, 3, 4]
             .into_iter()
             .map(|i| {
                 (
@@ -166,7 +166,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
             .collect()
     };
     let votes = |stage: &str, msg: &[u8; 32]| {
-        [1u32, 2]
+        [1u32, 2, 3]
             .into_iter()
             .map(|i| {
                 (
@@ -257,7 +257,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
     let st1 = c.vetkd_masters[&key]
         .order_committee(&c.committee_epochs[&ThresholdKeySlot::VetKd])
         .unwrap();
-    let ids = vec![1u32, 2];
+    let ids = vec![1u32, 2, 3];
     let roster1 = Roster {
         state: &st1,
         registrations: &c.l2_signers,
@@ -327,7 +327,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         st.pending_reshare = Some(ReshareSession {
             rotation_id: Some(rotation_id),
             target_epoch: 2,
-            target_threshold: 2,
+            target_threshold: 3,
             target_members: st.members.clone(),
             transport_keys,
             phase: CommitteeEpochPhase::SelfTest {

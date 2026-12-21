@@ -300,6 +300,7 @@ pub enum SystemOp {
         #[cbor(key = 55)]
         outgoing_signatures: std::collections::BTreeMap<crate::shamir::NodeId, ByteBuf>,
         #[cbor(key = 56)]
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
         test_keys:
             std::collections::BTreeMap<ByteArray<32>, crate::pq_vetkd::PackedVetKdIdentityKeyV3>,
         #[cbor(key = 46)]
@@ -318,6 +319,40 @@ pub enum SystemOp {
         anchor_commitments: std::collections::BTreeMap<crate::shamir::NodeId, ByteArray<32>>,
         #[cbor(key = 46)]
         readiness_signatures: std::collections::BTreeMap<crate::shamir::NodeId, ByteBuf>,
+    },
+    /// Records a committee-signed successor generation plan (`PlanVetKdMaster`) once the active
+    /// `Identity` master crosses its 60% planning threshold (or for a scheduled horizon purpose).
+    PlanVetKdMaster {
+        #[cbor(key = 57)]
+        purpose: crate::pq_vetkd::lifecycle::Purpose,
+        #[cbor(key = 58)]
+        target_generation: u64,
+        #[cbor(key = 15)]
+        height: u64,
+        #[cbor(key = 46)]
+        readiness_signatures: std::collections::BTreeMap<crate::shamir::NodeId, ByteBuf>,
+    },
+    /// Autonomous committee-signed replenishment of the genesis/legacy `K_0` perturbation pool
+    /// (`POST /rpc/beacon/op`, zero operator passkey cliff).
+    ReplenishLegacyVetKdPool {
+        #[cbor(key = 49)]
+        target_epoch: u64,
+        #[cbor(key = 52)]
+        new_pool_slots: u64,
+        #[cbor(key = 53)]
+        anchor_commitments: std::collections::BTreeMap<crate::shamir::NodeId, ByteArray<32>>,
+        #[cbor(key = 46)]
+        readiness_signatures: std::collections::BTreeMap<crate::shamir::NodeId, ByteBuf>,
+    },
+    /// Autonomous gasless L2 signer submission of a post-delivery `PQ-vetKD` dispute proof
+    /// (`POST /rpc/beacon/op`), eliminating the 300-block manual operator passkey cliff.
+    SubmitVetKdDisputeProof {
+        #[cbor(key = 59)]
+        delivery_anchor: crate::threshold::Id,
+        #[cbor(key = 60)]
+        share_input: crate::pq_vetkd::protocol::ShareInput,
+        #[cbor(key = 61)]
+        contribution: crate::pq_vetkd::protocol::Contribution,
     },
 }
 
@@ -349,6 +384,9 @@ impl SystemOp {
             Self::TransitionVetKdMasterStatus { .. } => "TransitionVetKdMasterStatus",
             Self::CompleteVetKdBatchHandover { .. } => "CompleteVetKdBatchHandover",
             Self::ReplenishVetKdMasterPool { .. } => "ReplenishVetKdMasterPool",
+            Self::PlanVetKdMaster { .. } => "PlanVetKdMaster",
+            Self::ReplenishLegacyVetKdPool { .. } => "ReplenishLegacyVetKdPool",
+            Self::SubmitVetKdDisputeProof { .. } => "SubmitVetKdDisputeProof",
         }
     }
 
@@ -1072,6 +1110,50 @@ impl Chain {
                     anchor_commitments,
                     readiness_signatures,
                     dirty.as_deref_mut(),
+                )?;
+            }
+            SystemOp::PlanVetKdMaster {
+                purpose,
+                target_generation,
+                height,
+                readiness_signatures,
+            } => {
+                let exec_h = self.height.checked_add(1).ok_or("block height overflow")?;
+                self.plan_vetkd_master_on_chain(
+                    *purpose,
+                    *target_generation,
+                    *height,
+                    exec_h,
+                    readiness_signatures,
+                    dirty.as_deref_mut(),
+                )?;
+            }
+            SystemOp::ReplenishLegacyVetKdPool {
+                target_epoch,
+                new_pool_slots,
+                anchor_commitments,
+                readiness_signatures,
+            } => {
+                self.replenish_legacy_vetkd_pool(
+                    *target_epoch,
+                    *new_pool_slots,
+                    anchor_commitments,
+                    readiness_signatures,
+                    dirty.as_deref_mut(),
+                )?;
+            }
+            SystemOp::SubmitVetKdDisputeProof {
+                delivery_anchor,
+                share_input,
+                contribution,
+            } => {
+                if dirty.is_none() {
+                    return Err("vetKD dispute system ops require a Simplex block".into());
+                }
+                self.preflight_vetkd_dispute_system_op(
+                    *delivery_anchor,
+                    share_input,
+                    contribution,
                 )?;
             }
         }

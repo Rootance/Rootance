@@ -84,6 +84,9 @@ pub trait TrapdoorMpcChannel {
     fn local_id(&self) -> NodeId;
     fn member_ids(&self) -> &[NodeId];
     fn rng_mut(&mut self) -> &mut ChaCha20Rng;
+    /// Synchronized public transcript binding `(transcript_digest, current_round)` shared identically
+    /// across all honest participants at public coin-toss boundaries.
+    fn transcript_binding(&self) -> ([u8; 32], u64);
     /// Point-to-point private round exchange (`out` ordered parallel to `member_ids()`),
     /// returning incoming payloads ordered parallel to `member_ids()`.
     fn exchange_private(
@@ -126,6 +129,10 @@ impl TrapdoorMpcChannel for ScopedAeadChannelEndpoint {
 
     fn rng_mut(&mut self) -> &mut ChaCha20Rng {
         &mut self.rng
+    }
+
+    fn transcript_binding(&self) -> ([u8; 32], u64) {
+        (self.transcript_hash, self.round)
     }
 
     fn exchange_private(
@@ -463,7 +470,12 @@ pub fn run_schur_factor_lr_mpc<C: TrapdoorMpcChannel>(
     f_priv: usize,
     r_share: &[[[u32; MP12_N]; VETKD_M1_MP12]; VETKD_M0_MP12],
 ) -> Result<Box<[[[u32; MP12_N]; VETKD_M0_MP12]; VETKD_M0_MP12]>, String> {
-    if mp12_offline_privacy(ch.member_ids().len(), deg.saturating_add(1))? != f_priv {
+    let m_len = ch.member_ids().len();
+    if f_priv == 0
+        || deg >= m_len
+        || 2 * f_priv >= m_len
+        || (deg / 2) < f_priv
+    {
         return Err("INVALID_MP12_PRIVACY_DEGREE".into());
     }
     let mut r_ntt: Vec<[[u32; MP12_N]; VETKD_M1_MP12]> =
@@ -614,10 +626,11 @@ pub fn run_offline_perturbation_pool_replenish_mpc<C: TrapdoorMpcChannel>(
     ),
     String,
 > {
-    let n = ch.member_ids().len();
-    if threshold < 2 || threshold >= n {
+    let m = ch.member_ids().len();
+    let full_n = mpk.num_parties;
+    if threshold < 2 || threshold >= full_n || m < threshold || m > full_n {
         return Err(format!(
-            "INVALID_VETKD_REPLENISH_THRESHOLD: {threshold} of {n}"
+            "INVALID_VETKD_REPLENISH_THRESHOLD: {threshold} of {m} (committee {full_n})"
         ));
     }
     if add_slots == 0
@@ -625,12 +638,11 @@ pub fn run_offline_perturbation_pool_replenish_mpc<C: TrapdoorMpcChannel>(
             .checked_add(add_slots as u64)
             .is_none_or(|end| end > rta_core::threshold::MASTER_LIMIT)
         || mpk.threshold != threshold
-        || mpk.num_parties != n
     {
         return Err("invalid replenishment range or committee".into());
     }
     let deg = threshold - 1;
-    let f_priv = mp12_offline_privacy(n, threshold)?;
+    let f_priv = mp12_offline_privacy(full_n, threshold)?;
     let pub_mats = expand_mp12_public_matrices(&mpk.rho_a);
     let b_polys = unpack_poly_vec_mp12_30(&mpk.b_packed, VETKD_K_MP12 * VETKD_M1_MP12)?;
     let mut b_ntt = vec![[NttPolyMp12::ZERO; VETKD_M1_MP12]; VETKD_K_MP12];
@@ -981,7 +993,11 @@ fn run_offline_perturbation_pool_mpc_from_slot<C: TrapdoorMpcChannel>(
     // Use all `n` committee members as independent Gaussian dealers (each capped at `6 * sigma_dealer`),
     // eliminating the `f`-corrupt dealer birthday-collision spike attack against `VETKD_BETA_SK`.
     let num_dealers = ids.len();
-    if mp12_offline_privacy(ids.len(), deg.saturating_add(1))? != f_priv {
+    if f_priv == 0
+        || deg >= num_dealers
+        || 2 * f_priv >= num_dealers
+        || (deg / 2) < f_priv
+    {
         return Err("INVALID_VETKD_POOL_THRESHOLD".into());
     }
     let num_slots = pool_slots.max(1);
@@ -1463,7 +1479,12 @@ fn exchange_anchors<C: TrapdoorMpcChannel>(
 ) -> Result<BTreeMap<NodeId, [u8; 32]>, String> {
     use rta_core::pq_vetkd::VETKD_SLOT_PUBLIC_BYTES;
     let ids = ch.member_ids().to_vec();
-    if !(2..ids.len()).contains(&threshold)
+    let threshold_bounds_ok = if refill.is_some() {
+        (2..=ids.len()).contains(&threshold)
+    } else {
+        (2..ids.len()).contains(&threshold)
+    };
+    if !threshold_bounds_ok
         || range.is_empty()
         || range.end - range.start > 4096
         || setup_yr.is_some() == refill.is_some()

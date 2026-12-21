@@ -265,7 +265,7 @@ fn submit_beacon_op_rejects_unverified_multimaster_and_round_squatting() {
         .bootstrap_committee_epoch(CommitteeEpochState {
             key_slot: ThresholdKeySlot::VetKd,
             epoch: 1,
-            threshold: 2,
+            threshold: 3,
             public_key_bytes: ByteBuf::from(mpk_cbor),
             members,
             share_commitments: share_coms,
@@ -284,7 +284,7 @@ fn submit_beacon_op_rejects_unverified_multimaster_and_round_squatting() {
         1,
         1,
         4,
-        2,
+        3,
         &roster,
         &mut rng,
     )
@@ -385,7 +385,7 @@ fn submit_beacon_op_rejects_unverified_multimaster_and_round_squatting() {
         99, // wrong epoch
         2,
         4,
-        2,
+        3,
         &roster,
         &mut rng,
     )

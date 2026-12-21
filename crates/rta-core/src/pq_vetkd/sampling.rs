@@ -176,24 +176,49 @@ fn unit_gauss_cdt_table() -> &'static UnitGaussCdtTable {
 pub fn sample_unit_gauss_cdt_q20_bytes(r_bytes: &[u8; 12]) -> i64 {
     let u = u64::from_le_bytes(r_bytes[0..8].try_into().unwrap());
     let aux = u32::from_le_bytes(r_bytes[8..12].try_into().unwrap());
-    let sign_neg = (aux & 1) != 0;
     let table = &unit_gauss_cdt_table().half_cdf;
-    let bin = table.partition_point(|&c| c < u).min(511);
-    let lo = if bin == 0 { 0u64 } else { table[bin - 1] };
-    let hi = table[bin];
-    let width = hi.saturating_sub(lo);
-    // Each bin spans `1/64` in standard units = `2^{20} / 64 = 16,384` Q20 units:
-    let frac_q14 = if width > 0 {
-        (((u.saturating_sub(lo) as u128) * 16_384u128) / (width as u128)).min(16_383) as i64
-    } else {
-        ((aux >> 1) & 0x3FFF) as i64
-    };
-    let mag_q20 = (bin as i64) * 16_384 + frac_q14;
-    if sign_neg {
-        -mag_q20
-    } else {
-        mag_q20
+
+    // Constant-time branchless linear scan equivalent to `table.partition_point(|&c| c < u).min(511)`:
+    let mut lt_sum = 0usize;
+    for &c in table.iter() {
+        lt_sum += (((c as u128).wrapping_sub(u as u128)) >> 127) as usize;
     }
+    let bin = lt_sum - (lt_sum >> 9);
+    let mut lo = 0u64;
+    let mut hi = 0u64;
+    for (idx, &c) in table.iter().enumerate() {
+        let eq_hi = (((idx ^ bin).wrapping_sub(1)) >> (usize::BITS - 1)) as u64;
+        hi |= c & 0u64.wrapping_sub(eq_hi);
+        let eq_lo = ((((idx + 1) ^ bin).wrapping_sub(1)) >> (usize::BITS - 1)) as u64;
+        lo |= c & 0u64.wrapping_sub(eq_lo);
+    }
+
+    let width = hi.saturating_sub(lo);
+    let diff = u.saturating_sub(lo);
+    // Constant-time 14-step binary division `((diff * 16_384) / width).min(16_383)` with zero
+    // variable-latency hardware `udiv` or secret-dependent branch:
+    let width_is_zero = ((width.wrapping_sub(1)) >> 63) as u128;
+    let safe_den = (width as u128) | width_is_zero;
+    let diff_lt_width = (((diff as u128).wrapping_sub(safe_den)) >> 127) as i64;
+    let mut rem = (diff as u128) & 0u128.wrapping_sub(diff_lt_width as u128);
+    let mut quot = 0i64;
+    let mut bit = 13i32;
+    while bit >= 0 {
+        rem <<= 1;
+        let lt_den = ((rem.wrapping_sub(safe_den)) >> 127) as u128;
+        let ge_den = 1u128 - lt_den;
+        rem = rem.wrapping_sub(safe_den & 0u128.wrapping_sub(ge_den));
+        quot |= (ge_den as i64) << (bit as u32);
+        bit -= 1;
+    }
+    let div_clamped = (quot & 0i64.wrapping_sub(diff_lt_width))
+        | (16_383i64 & 0i64.wrapping_sub(1 - diff_lt_width));
+    let fallback_frac = ((aux >> 1) & 0x3FFF) as i64;
+    let zero_mask = 0i64.wrapping_sub(width_is_zero as i64);
+    let frac_q14 = (div_clamped & !zero_mask) | (fallback_frac & zero_mask);
+    let mag_q20 = (bin as i64) * 16_384 + frac_q14;
+    let neg_mask = 0i64.wrapping_sub((aux & 1) as i64);
+    (mag_q20 ^ neg_mask).wrapping_sub(neg_mask)
 }
 
 /// Samples a Q20 fixed-point standard normal scalar from an [`XofReader`] (`VK-11`).
@@ -218,14 +243,32 @@ pub fn sample_unit_gauss_cdt_q20_rng<R: Rng>(rng: &mut R) -> i64 {
 
 #[inline]
 fn sample_dgauss_1d_q20(mu_q20: i64, xof: &mut impl XofReader) -> i64 {
-    let base_int = mu_q20.div_euclid(1 << 20);
-    let frac_q20 = mu_q20.rem_euclid(1 << 20) as u64;
-    let bin = ((frac_q20 * 64) >> 20) as usize;
+    // Two's-complement arithmetic shift `>> 20` and `& 0xF_FFFF` equal exact Euclidean division
+    // and remainder by `2^20` with zero branches:
+    let base_int = mu_q20 >> 20;
+    let frac_q20 = (mu_q20 as u64) & 0xF_FFFF;
+    let bin = (((frac_q20 * 64) >> 20) as usize).min(63);
     let mut r_bytes = [0u8; 8];
     xof.read(&mut r_bytes);
     let u = u64::from_le_bytes(r_bytes);
-    let row = &dgauss_cdt_table().cdf[bin.min(63)];
-    let idx = row.partition_point(|&c| c < u).min(36);
+    r_bytes.zeroize();
+
+    // Constant-time branchless row + column scan over the 64x37 CDT table:
+    let cdf = &dgauss_cdt_table().cdf;
+    let mut selected = [0u64; 37];
+    for (r_idx, row) in cdf.iter().enumerate() {
+        let eq = (((r_idx ^ bin).wrapping_sub(1)) >> (usize::BITS - 1)) as u64;
+        let mask = 0u64.wrapping_sub(eq);
+        for c_idx in 0..37 {
+            selected[c_idx] |= row[c_idx] & mask;
+        }
+    }
+    let mut lt_sum = 0usize;
+    for &c in selected.iter() {
+        lt_sum += (((c as u128).wrapping_sub(u as u128)) >> 127) as usize;
+    }
+    let is_37 = ((lt_sum ^ 37).wrapping_sub(1)) >> (usize::BITS - 1);
+    let idx = lt_sum - is_37;
     base_int + (idx as i64 - 18)
 }
 

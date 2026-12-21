@@ -364,6 +364,10 @@ impl<T: MpcTransport> crate::vetkd_trapdoor_dkg::TrapdoorMpcChannel for LocalMpc
         &mut self.rng
     }
 
+    fn transcript_binding(&self) -> ([u8; 32], u64) {
+        (self.root, self.round)
+    }
+
     fn exchange_private(
         &mut self,
         phase: u8,
@@ -433,6 +437,31 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
     ) -> Result<Self, String> {
         let ids: Vec<_> = keys.keys().copied().collect();
         let f = check_vetkd_roster(&ids, threshold)?;
+        Self::new_checked(id, ids, f, session, keys, sk, transport)
+    }
+
+    /// Constructs a participant for an `m-of-n` (`threshold <= m <= full_n`) fault-tolerant
+    /// `Slot::VetKd` perturbation-pool refill ceremony, preserving the full committee's
+    /// `f_bft = mp12_offline_privacy(full_n, threshold)` privacy degree even when up to
+    /// `full_n - threshold` peers are offline.
+    pub fn new_vetkd_refill(
+        id: u32,
+        full_n: usize,
+        threshold: usize,
+        session: Hash,
+        keys: BTreeMap<u32, [u8; PK_BYTES]>,
+        sk: Zeroizing<[u8; 4032]>,
+        transport: T,
+    ) -> Result<Self, String> {
+        let f = rta_core::committee::mp12_offline_privacy(full_n, threshold)?;
+        let ids: Vec<_> = keys.keys().copied().collect();
+        if ids.len() < threshold
+            || ids.len() > full_n
+            || ids[0] == 0
+            || ids.windows(2).any(|w| w[0] >= w[1])
+        {
+            return Err("invalid vetKD refill participant subset".into());
+        }
         Self::new_checked(id, ids, f, session, keys, sk, transport)
     }
 

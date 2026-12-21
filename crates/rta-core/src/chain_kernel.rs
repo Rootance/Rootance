@@ -1626,6 +1626,7 @@ struct Stage4OverlayUndo {
     apps_undo: crate::mtc_plants::OverlayMapDelta<Hash256, crate::qvsp::AppValue>,
     prev_dacme_roster: Option<crate::qvsp::DacmeMap>,
     prev_qvsp: Option<crate::qvsp::QvspEconomics>,
+    prev_vetkd_directory: Option<VetKdDirectorySummary>,
     masters_undo: crate::mtc_plants::OverlayMapDelta<Hash256, VetKdMasterRecord>,
     smt_undo: crate::mtc_plants::CertRegistryUndo,
     accounts_undo: crate::mtc_plants::OverlayMapDelta<AccountId, PasskeyAccountState>,
@@ -1684,6 +1685,7 @@ impl Stage4OverlayUndo {
             c.dacme_attestor_pks = pks;
         }
         c.qvsp = self.prev_qvsp;
+        c.vetkd_directory = self.prev_vetkd_directory;
         self.masters_undo.apply(&mut c.vetkd_masters);
         self.committee_epochs_undo.apply(&mut c.committee_epochs);
         self.processed_fraud_undo

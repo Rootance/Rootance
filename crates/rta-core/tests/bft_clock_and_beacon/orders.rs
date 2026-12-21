@@ -112,7 +112,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
     c.accounts.get_mut(&alice).unwrap().randao_commit = initial.into();
     let books = setup_pairwise_prf_network(4, &mut rng);
     let (mpk, shares) =
-        run_pq_vetkd_dkg_with_rho(1, 2, &[1, 2, 3, 4], 2, &books, *c.vetkd_mpk.rho_a, &mut rng)
+        run_pq_vetkd_dkg_with_rho(1, 3, &[1, 2, 3, 4], 2, &books, *c.vetkd_mpk.rho_a, &mut rng)
             .unwrap();
     let key = mpk.master_key_id().unwrap();
     let anchors: BTreeMap<_, _> = shares
@@ -162,7 +162,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
         authority: None,
     };
     let h = Chain::vetkd_master_readiness_digest(&c.chain_id, &rec).unwrap();
-    let signatures = [1, 2]
+    let signatures = [1, 2, 3, 4]
         .map(|i| {
             (
                 i,
@@ -468,7 +468,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
     let st = c.vetkd_masters[&key]
         .order_committee(&c.committee_epochs[&ThresholdKeySlot::VetKd])
         .unwrap();
-    let ids = vec![1, 2];
+    let ids = vec![1, 2, 3];
     let roster = Roster {
         state: &st,
         registrations: &c.l2_signers,
@@ -477,7 +477,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
         .authorization(&roster, &(&ids, roster.pair_root().unwrap()))
         .unwrap();
     let votes = |stage: &str, msg: &[u8; 32]| {
-        [1, 2]
+        [1, 2, 3]
             .map(|i| {
                 (
                     i,
@@ -676,7 +676,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
                 chain_id, &key, status, height,
             )
             .unwrap();
-            let sigs = [1, 2]
+            let sigs = [1, 2, 3]
                 .map(|i| {
                     (
                         i,

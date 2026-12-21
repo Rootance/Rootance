@@ -54,7 +54,7 @@ pub struct BeaconOpPreflight {
 struct HandoverChecks {
     threshold: usize,
     outgoing: BTreeMap<NodeId, [u8; PK_BYTES]>,
-    masters: BTreeMap<ByteArray<32>, crate::pq_vetkd::PqVetKdMasterPublicKey>,
+    masters: BTreeMap<ByteArray<32>, (crate::pq_vetkd::PqVetKdMasterPublicKey, u64, u64)>,
 }
 
 impl HandoverChecks {
@@ -66,7 +66,7 @@ impl HandoverChecks {
         signatures: &BTreeMap<NodeId, ByteBuf>,
         tests: &BTreeMap<ByteArray<32>, crate::pq_vetkd::PackedVetKdIdentityKeyV3>,
     ) -> Result<(), String> {
-        if self.threshold < 2 || !tests.keys().eq(self.masters.keys()) {
+        if self.threshold < 2 {
             return Err("INCOMPLETE_VETKD_HANDOVER_SELF_TEST".into());
         }
         Chain::verify_committee_quorum_sigs_with(
@@ -79,10 +79,16 @@ impl HandoverChecks {
         let scope = format!("chain:{chain}|vetkd-handover:{epoch}");
         let identity = hex::encode(digest);
         for (id, test) in tests {
+            let Some((mpk, maint, used)) = self.masters.get(id) else {
+                return Err("INCOMPLETE_VETKD_HANDOVER_SELF_TEST".into());
+            };
+            if *maint == 0 || *used >= crate::threshold::MASTER_LIMIT {
+                return Err("VETKD_HANDOVER_SELF_TEST_BUDGET_EXHAUSTED".into());
+            }
             if test.canister_scope != scope || test.identity != identity {
                 return Err("INVALID_VETKD_HANDOVER_CHALLENGE".into());
             }
-            test.into_verified_key(&self.masters[id])?;
+            test.into_verified_key(mpk)?;
         }
         Ok(())
     }
@@ -110,6 +116,7 @@ enum BeaconOpPreflightKind {
         vetkd_epoch: Option<u64>,
         threshold: usize,
         auth_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
+        all_member_auth_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
         existing_masters: Vec<(
             Hash256,
             u64,
@@ -131,6 +138,7 @@ enum BeaconOpPreflightKind {
         target_committee_epoch: Option<u64>,
         threshold: usize,
         auth_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
+        all_member_auth_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
         live_masters: BTreeMap<Hash256, u64>,
         checks: HandoverChecks,
     },
@@ -140,8 +148,37 @@ enum BeaconOpPreflightKind {
         master_activated_epoch: u64,
         master_status: crate::pq_vetkd::lifecycle::MasterLifecycleStatus,
         current_pool_capacity: u64,
+        current_anchors: BTreeMap<NodeId, ByteArray<32>>,
         threshold: usize,
         auth_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
+        all_member_auth_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
+    },
+    PlanVetKdMaster {
+        chain_height: u64,
+        duplicate: bool,
+        threshold: usize,
+        auth_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
+        existing_masters: Vec<(
+            u64,
+            crate::pq_vetkd::lifecycle::Purpose,
+            crate::pq_vetkd::lifecycle::MasterLifecycleStatus,
+            crate::pq_vetkd::lifecycle::MasterBudget,
+        )>,
+    },
+    ReplenishLegacyVetKdPool {
+        roster_ids: Vec<NodeId>,
+        active_committee_epoch: Option<u64>,
+        current_pool_capacity: u64,
+        current_share_commitments: BTreeMap<NodeId, ByteArray<32>>,
+        threshold: usize,
+        auth_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
+        all_member_auth_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
+    },
+    SubmitVetKdDisputeProof {
+        next_height: u64,
+        derivation_anchor: crate::threshold::Id,
+        expected_output_digest: Option<crate::threshold::Id>,
+        history: crate::threshold_history::History,
     },
 }
 
@@ -253,6 +290,7 @@ impl BeaconOpPreflight {
                     vetkd_epoch,
                     threshold,
                     auth_pks,
+                    all_member_auth_pks,
                     existing_masters,
                 },
                 SystemOp::RegisterVetKdMaster {
@@ -275,13 +313,12 @@ impl BeaconOpPreflight {
                 {
                     return Err("INVALID_INITIAL_VETKD_EPOCH_SLOTS".into());
                 }
-                if readiness_signatures.len() < *threshold {
-                    return Err("VETKD_COMMITTEE_QUORUM_INSUFFICIENT".into());
-                }
                 let digest = Chain::vetkd_master_readiness_digest(&self.chain_id, rec)?;
-                Chain::verify_committee_quorum_sigs_with(
+                Chain::verify_all_member_anchor_consent_with(
                     *threshold,
                     auth_pks,
+                    all_member_auth_pks,
+                    roster_ids,
                     &digest,
                     b"QTN-VETKD-MASTER-READY-SIG-V1",
                     readiness_signatures,
@@ -414,6 +451,7 @@ impl BeaconOpPreflight {
                     target_committee_epoch,
                     threshold,
                     auth_pks,
+                    all_member_auth_pks,
                     live_masters,
                     checks,
                 },
@@ -469,9 +507,11 @@ impl BeaconOpPreflight {
                     master_capacities,
                     roster_root,
                 )?;
-                Chain::verify_committee_quorum_sigs_with(
+                Chain::verify_all_member_anchor_consent_with(
                     *threshold,
                     auth_pks,
+                    all_member_auth_pks,
+                    roster_ids,
                     &Chain::vetkd_handover_readiness_digest(&digest, test_keys)?,
                     b"QTN-VETKD-BATCH-HANDOVER-SIG-V2",
                     readiness_signatures,
@@ -491,8 +531,10 @@ impl BeaconOpPreflight {
                     master_activated_epoch,
                     master_status,
                     current_pool_capacity,
+                    current_anchors,
                     threshold,
                     auth_pks,
+                    all_member_auth_pks,
                 },
                 SystemOp::ReplenishVetKdMasterPool {
                     target_master_key_id,
@@ -527,13 +569,142 @@ impl BeaconOpPreflight {
                     *new_pool_slots,
                     anchor_commitments,
                 )?;
-                Chain::verify_committee_quorum_sigs_with(
+                Chain::verify_changed_anchor_consent_with(
                     *threshold,
                     auth_pks,
+                    all_member_auth_pks,
+                    current_anchors,
+                    anchor_commitments,
                     &digest,
                     b"QTN-VETKD-MASTER-REPLENISH-SIG-V1",
                     readiness_signatures,
                 )
+            }
+            (
+                BeaconOpPreflightKind::PlanVetKdMaster {
+                    chain_height,
+                    duplicate,
+                    threshold,
+                    auth_pks,
+                    existing_masters,
+                },
+                SystemOp::PlanVetKdMaster {
+                    purpose,
+                    target_generation,
+                    height,
+                    readiness_signatures,
+                },
+            ) => {
+                let next_height = chain_height.checked_add(1).ok_or("block height overflow")?;
+                if *height == 0
+                    || next_height < *height
+                    || next_height
+                        > height.saturating_add(VETKD_MASTER_OP_HEIGHT_WINDOW_BLOCKS)
+                {
+                    return Err("INVALID_PLAN_HEIGHT".into());
+                }
+                if *target_generation == 0 {
+                    return Err("INVALID_VETKD_PLAN_GENERATION".into());
+                }
+                if *duplicate {
+                    return Err("DUPLICATE_VETKD_MASTER_PLAN".into());
+                }
+                purpose.range()?;
+                for (generation, existing_purpose, status, budget) in existing_masters {
+                    purpose.follows(*target_generation, *existing_purpose, *generation)?;
+                    if *purpose == Purpose::Identity
+                        && *existing_purpose == Purpose::Identity
+                        && *status == MasterLifecycleStatus::Active
+                        && !budget.plan_identity_successor()?
+                    {
+                        return Err("PREMATURE_IDENTITY_MASTER_PLAN".into());
+                    }
+                }
+                let digest = Chain::vetkd_master_plan_digest(
+                    &self.chain_id,
+                    *purpose,
+                    *target_generation,
+                    *height,
+                )?;
+                Chain::verify_committee_quorum_sigs_with(
+                    *threshold,
+                    auth_pks,
+                    &digest,
+                    b"QTN-VETKD-MASTER-PLAN-SIG-V1",
+                    readiness_signatures,
+                )
+            }
+            (
+                BeaconOpPreflightKind::ReplenishLegacyVetKdPool {
+                    roster_ids,
+                    active_committee_epoch,
+                    current_pool_capacity,
+                    current_share_commitments,
+                    threshold,
+                    auth_pks,
+                    all_member_auth_pks,
+                },
+                SystemOp::ReplenishLegacyVetKdPool {
+                    target_epoch,
+                    new_pool_slots,
+                    anchor_commitments,
+                    readiness_signatures,
+                },
+            ) => {
+                if *target_epoch == 0 || Some(*target_epoch) != *active_committee_epoch {
+                    return Err("VETKD_POOL_REPLENISH_EPOCH_MISMATCH".into());
+                }
+                if *new_pool_slots <= *current_pool_capacity
+                    || *new_pool_slots > crate::threshold::MASTER_LIMIT
+                {
+                    return Err("VETKD_POOL_REPLENISH_INVALID_CAPACITY".into());
+                }
+                VetKdMasterRecord::validate_anchor_commitments(
+                    anchor_commitments,
+                    roster_ids.iter().copied(),
+                )?;
+                let digest = rta_zk::threshold::hash(
+                    "ReplenishVetKdPool",
+                    &(
+                        &self.chain_id,
+                        *target_epoch,
+                        *new_pool_slots,
+                        anchor_commitments,
+                    ),
+                )?;
+                Chain::verify_changed_legacy_pool_votes_with(
+                    *threshold,
+                    auth_pks,
+                    all_member_auth_pks,
+                    current_share_commitments,
+                    anchor_commitments,
+                    &digest,
+                    readiness_signatures,
+                )
+            }
+            (
+                BeaconOpPreflightKind::SubmitVetKdDisputeProof {
+                    next_height,
+                    derivation_anchor,
+                    expected_output_digest,
+                    history,
+                },
+                SystemOp::SubmitVetKdDisputeProof {
+                    share_input,
+                    contribution,
+                    ..
+                },
+            ) => {
+                let _ = crate::threshold_history::evaluate_vetkd_challenge_proof(
+                    &self.chain_id,
+                    *next_height,
+                    history,
+                    *derivation_anchor,
+                    expected_output_digest.as_ref(),
+                    share_input,
+                    contribution,
+                )?;
+                Ok(())
             }
             _ => Err("BEACON_OP_PREFLIGHT_MISMATCH".into()),
         }
@@ -629,13 +800,13 @@ impl Chain {
         }
         let mut masters = BTreeMap::new();
         for m in &mut live {
-            if m.authority.as_ref() != Some(authority)
-                || m.budget.maintenance == 0
-                || m.budget.used >= crate::threshold::MASTER_LIMIT
-            {
+            if m.authority.as_ref() != Some(authority) {
                 return Err("VETKD_HANDOVER_NOT_READY".into());
             }
-            masters.insert(m.master_key_id, m.mpk.clone());
+            masters.insert(
+                m.master_key_id,
+                (m.mpk.clone(), m.budget.maintenance, m.budget.used),
+            );
         }
         Ok(HandoverChecks {
             outgoing,
@@ -729,6 +900,175 @@ impl Chain {
         h.update(new_pool_slots.to_be_bytes());
         h.update(&raw);
         Ok(h.finalize().into())
+    }
+
+    /// Canonical committee signing digest for `SystemOp::PlanVetKdMaster`.
+    pub fn vetkd_master_plan_digest(
+        chain_id: &str,
+        purpose: crate::pq_vetkd::lifecycle::Purpose,
+        target_generation: u64,
+        height: u64,
+    ) -> Result<Hash256, String> {
+        use sha3::Digest;
+        let raw = cbor2::to_canonical_vec(&(purpose, target_generation))
+            .map_err(|e| format!("VETKD_MASTER_PLAN_CBOR: {e}"))?;
+        let mut h = Sha3_256::new();
+        h.update(b"QTN-VETKD-MASTER-PLAN-V1|");
+        h.update((chain_id.len() as u32).to_be_bytes());
+        h.update(chain_id.as_bytes());
+        h.update(height.to_be_bytes());
+        h.update(&raw);
+        Ok(h.finalize().into())
+    }
+
+    /// Collects all active registered L2 committee members' `ML-DSA-65` authentication public keys
+    /// (`NodeId -> PK`), including members currently in unbonding grace, for `n-of-n` self-anchor consent.
+    pub fn l2_all_committee_member_auth_pks(&self) -> BTreeMap<NodeId, [u8; PK_BYTES]> {
+        let mut pks = BTreeMap::new();
+        if let Some(st) = self.committee_epochs.get(&ThresholdKeySlot::VetKd) {
+            for (&node_id, acct) in &st.members {
+                if let Some(reg) = self.l2_signers.get(acct).filter(|r| r.active) {
+                    pks.insert(node_id, *reg.auth_pk);
+                }
+            }
+        }
+        pks
+    }
+
+    fn verify_all_member_anchor_consent_with(
+        threshold: usize,
+        bonded_auth_pks: &BTreeMap<NodeId, [u8; PK_BYTES]>,
+        all_member_auth_pks: &BTreeMap<NodeId, [u8; PK_BYTES]>,
+        roster_ids: &[NodeId],
+        digest: &Hash256,
+        domain: &[u8],
+        sigs: &BTreeMap<NodeId, ByteBuf>,
+    ) -> Result<(), String> {
+        if sigs.len() < threshold {
+            return Err(format!(
+                "VETKD_COMMITTEE_QUORUM_INSUFFICIENT: got {}, need {threshold}",
+                sigs.len()
+            ));
+        }
+        if roster_ids.is_empty() || !sigs.keys().eq(roster_ids.iter()) {
+            return Err("INCOMPLETE_VETKD_ANCHOR_CONSENT".into());
+        }
+        let mut bonded_valid = 0usize;
+        for (&node_id, sig_bytes) in sigs {
+            let pk_bytes = all_member_auth_pks
+                .get(&node_id)
+                .ok_or_else(|| format!("VETKD_UNKNOWN_COMMITTEE_SIGNER: {node_id}"))?;
+            let pk = ml_dsa_65::PublicKey::try_from_bytes(*pk_bytes)
+                .map_err(|_| "INVALID_VETKD_SIGNER_PK".to_string())?;
+            let sig: [u8; SIG_BYTES] = sig_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| "INVALID_VETKD_QUORUM_SIG_LEN".to_string())?;
+            if !pk.verify(digest, &sig, domain) {
+                return Err(format!("INVALID_VETKD_QUORUM_SIG: node_id={node_id}"));
+            }
+            if bonded_auth_pks.contains_key(&node_id) {
+                bonded_valid += 1;
+            }
+        }
+        if bonded_valid < threshold {
+            return Err(format!(
+                "VETKD_COMMITTEE_QUORUM_INSUFFICIENT: got {bonded_valid} bonded signers, need {threshold}"
+            ));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_changed_anchor_consent_with(
+        threshold: usize,
+        bonded_auth_pks: &BTreeMap<NodeId, [u8; PK_BYTES]>,
+        all_member_auth_pks: &BTreeMap<NodeId, [u8; PK_BYTES]>,
+        current_anchors: &BTreeMap<NodeId, ByteArray<32>>,
+        new_anchors: &BTreeMap<NodeId, ByteArray<32>>,
+        digest: &Hash256,
+        domain: &[u8],
+        sigs: &BTreeMap<NodeId, ByteBuf>,
+    ) -> Result<(), String> {
+        for (id, new_com) in new_anchors {
+            if current_anchors.get(id) != Some(new_com) && !sigs.contains_key(id) {
+                return Err("UNATTESTED_VETKD_ANCHOR_MUTATION".into());
+            }
+        }
+        if sigs.len() < threshold {
+            return Err(format!(
+                "VETKD_COMMITTEE_QUORUM_INSUFFICIENT: got {}, need {threshold}",
+                sigs.len()
+            ));
+        }
+        let mut bonded_valid = 0usize;
+        for (&node_id, sig_bytes) in sigs {
+            let pk_bytes = all_member_auth_pks
+                .get(&node_id)
+                .ok_or_else(|| format!("VETKD_UNKNOWN_COMMITTEE_SIGNER: {node_id}"))?;
+            let pk = ml_dsa_65::PublicKey::try_from_bytes(*pk_bytes)
+                .map_err(|_| "INVALID_VETKD_SIGNER_PK".to_string())?;
+            let sig: [u8; SIG_BYTES] = sig_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| "INVALID_VETKD_QUORUM_SIG_LEN".to_string())?;
+            if !pk.verify(digest, &sig, domain) {
+                return Err(format!("INVALID_VETKD_QUORUM_SIG: node_id={node_id}"));
+            }
+            if bonded_auth_pks.contains_key(&node_id) {
+                bonded_valid += 1;
+            }
+        }
+        if bonded_valid < threshold {
+            return Err(format!(
+                "VETKD_COMMITTEE_QUORUM_INSUFFICIENT: got {bonded_valid} bonded signers, need {threshold}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify_changed_legacy_pool_votes_with(
+        threshold: usize,
+        bonded_auth_pks: &BTreeMap<NodeId, [u8; PK_BYTES]>,
+        all_member_auth_pks: &BTreeMap<NodeId, [u8; PK_BYTES]>,
+        current_anchors: &BTreeMap<NodeId, ByteArray<32>>,
+        new_anchors: &BTreeMap<NodeId, ByteArray<32>>,
+        digest: &Hash256,
+        sigs: &BTreeMap<NodeId, ByteBuf>,
+    ) -> Result<(), String> {
+        for (id, new_com) in new_anchors {
+            if current_anchors.get(id) != Some(new_com) && !sigs.contains_key(id) {
+                return Err("UNATTESTED_VETKD_ANCHOR_MUTATION".into());
+            }
+        }
+        if sigs.len() < threshold {
+            return Err(format!(
+                "VETKD_COMMITTEE_QUORUM_INSUFFICIENT: got {}, need {threshold}",
+                sigs.len()
+            ));
+        }
+        let mut bonded_valid = 0usize;
+        for (&node_id, sig_bytes) in sigs {
+            let pk_bytes = all_member_auth_pks
+                .get(&node_id)
+                .ok_or_else(|| format!("VETKD_UNKNOWN_COMMITTEE_SIGNER: {node_id}"))?;
+            crate::p2p_node::verify_threshold_vote(
+                node_id,
+                "ReplenishVetKdPool",
+                digest,
+                sig_bytes,
+                pk_bytes,
+            )?;
+            if bonded_auth_pks.contains_key(&node_id) {
+                bonded_valid += 1;
+            }
+        }
+        if bonded_valid < threshold {
+            return Err(format!(
+                "VETKD_COMMITTEE_QUORUM_INSUFFICIENT: got {bonded_valid} bonded signers, need {threshold}"
+            ));
+        }
+        Ok(())
     }
 
     fn verify_committee_quorum_sigs_with(
@@ -860,6 +1200,62 @@ impl Chain {
                                 || *new_pool_slots <= rec.pool_capacity()
                         })
             }
+            SystemOp::PlanVetKdMaster {
+                purpose,
+                target_generation,
+                height,
+                ..
+            } => {
+                *height == 0
+                    || self.height.saturating_add(1)
+                        > height.saturating_add(VETKD_MASTER_OP_HEIGHT_WINDOW_BLOCKS)
+                    || self.beacon_entries.contains_key(
+                        &crate::state_delta::vetkd_plan_state_key(*purpose, *target_generation),
+                    )
+                    || self
+                        .vetkd_masters
+                        .values()
+                        .any(|m| purpose.follows(*target_generation, m.purpose, m.generation).is_err())
+            }
+            SystemOp::ReplenishLegacyVetKdPool {
+                target_epoch,
+                new_pool_slots,
+                ..
+            } => {
+                let cur_ep = self
+                    .committee_epochs
+                    .get(&ThresholdKeySlot::VetKd)
+                    .map(|st| st.epoch);
+                cur_ep != Some(*target_epoch)
+                    || *new_pool_slots
+                        <= self
+                            .threshold_accounting
+                            .vetkd_epoch_pool_capacity(*target_epoch)
+            }
+            SystemOp::SubmitVetKdDisputeProof {
+                delivery_anchor,
+                contribution,
+                ..
+            } => {
+                let next_h = self.height.saturating_add(1);
+                self.threshold_history
+                    .get(delivery_anchor)
+                    .filter(|r| next_h <= r.until)
+                    .is_none_or(|r| match &r.body {
+                        crate::threshold_history::EvidenceRecord::VetKdDelivery {
+                            response_deadline_height,
+                            proven_signers,
+                            resolved,
+                            ..
+                        } => {
+                            *resolved
+                                || *response_deadline_height == 0
+                                || next_h > *response_deadline_height
+                                || proven_signers.contains(&contribution.node)
+                        }
+                        _ => true,
+                    })
+            }
             _ => false,
         }
     }
@@ -874,6 +1270,7 @@ impl Chain {
         }
         let chain_id = self.chain_id.clone();
         let auth_pks = self.l2_committee_auth_pks();
+        let all_member_auth_pks = self.l2_all_committee_member_auth_pks();
         let vetkd_committee = self
             .committee_epochs
             .get(&ThresholdKeySlot::VetKd)
@@ -963,6 +1360,7 @@ impl Chain {
                     vetkd_epoch: vetkd_committee.map(|(e, _)| e),
                     threshold,
                     auth_pks,
+                    all_member_auth_pks,
                     existing_masters,
                 }
             }
@@ -1007,6 +1405,7 @@ impl Chain {
                     target_committee_epoch: vetkd_committee.map(|(ep, _)| ep),
                     threshold,
                     auth_pks,
+                    all_member_auth_pks,
                     live_masters,
                 }
             }
@@ -1035,13 +1434,155 @@ impl Chain {
                     master_activated_epoch: rec.activated_epoch,
                     master_status: rec.status,
                     current_pool_capacity: rec.pool_capacity(),
+                    current_anchors: rec.anchor_commitments.clone(),
                     threshold,
                     auth_pks,
+                    all_member_auth_pks,
+                }
+            }
+            SystemOp::PlanVetKdMaster {
+                purpose,
+                target_generation,
+                ..
+            } => {
+                let plan_key =
+                    crate::state_delta::vetkd_plan_state_key(*purpose, *target_generation);
+                let duplicate = self.beacon_entries.contains_key(&plan_key);
+                let threshold = vetkd_committee
+                    .map(|(_, t)| t)
+                    .unwrap_or(self.vetkd_mpk.threshold)
+                    .max(1);
+                let existing_masters = self
+                    .vetkd_masters
+                    .values()
+                    .map(|rec| (rec.generation, rec.purpose, rec.status, rec.budget.clone()))
+                    .collect();
+                BeaconOpPreflightKind::PlanVetKdMaster {
+                    chain_height: self.height,
+                    duplicate,
+                    threshold,
+                    auth_pks,
+                    existing_masters,
+                }
+            }
+            SystemOp::ReplenishLegacyVetKdPool { target_epoch, .. } => {
+                let state = self
+                    .committee_epochs
+                    .get(&ThresholdKeySlot::VetKd)
+                    .ok_or("MISSING_VETKD_COMMITTEE")?;
+                let threshold = state.threshold.max(1);
+                let current_share_commitments = state
+                    .share_commitments
+                    .iter()
+                    .map(|(&id, com)| (id, ByteArray::new(**com)))
+                    .collect();
+                BeaconOpPreflightKind::ReplenishLegacyVetKdPool {
+                    roster_ids: state.members.keys().copied().collect(),
+                    active_committee_epoch: Some(state.epoch),
+                    current_pool_capacity: self
+                        .threshold_accounting
+                        .vetkd_epoch_pool_capacity(*target_epoch),
+                    current_share_commitments,
+                    threshold,
+                    auth_pks,
+                    all_member_auth_pks,
+                }
+            }
+            SystemOp::SubmitVetKdDisputeProof {
+                delivery_anchor,
+                contribution,
+                ..
+            } => {
+                let next_height = self.height.checked_add(1).ok_or("block height overflow")?;
+                let rec = self
+                    .threshold_history
+                    .get(delivery_anchor)
+                    .filter(|r| next_height <= r.until)
+                    .ok_or("UNKNOWN_OR_EXPIRED_VETKD_DELIVERY_ANCHOR")?;
+                let crate::threshold_history::EvidenceRecord::VetKdDelivery {
+                    derivation_anchor,
+                    output_digests,
+                    response_deadline_height,
+                    proven_signers,
+                    resolved,
+                    ..
+                } = &rec.body
+                else {
+                    return Err("INVALID_VETKD_DELIVERY_ANCHOR_TYPE".into());
+                };
+                if *resolved || *response_deadline_height == 0 {
+                    return Err("VETKD_DELIVERY_CHALLENGE_NOT_OPEN".into());
+                }
+                if next_height > *response_deadline_height {
+                    return Err("VETKD_DELIVERY_RESPONSE_WINDOW_EXPIRED".into());
+                }
+                if proven_signers.contains(&contribution.node) {
+                    return Err("VETKD_SIGNER_ALREADY_PROVEN".into());
+                }
+                BeaconOpPreflightKind::SubmitVetKdDisputeProof {
+                    next_height,
+                    derivation_anchor: *derivation_anchor,
+                    expected_output_digest: output_digests.get(&contribution.node).copied(),
+                    history: self.threshold_history.clone(),
                 }
             }
             _ => return Err("unsupported beacon system op".into()),
         };
         Ok(BeaconOpPreflight { chain_id, kind })
+    }
+
+    fn compute_planned_identity_generation(&self) -> Option<u64> {
+        use crate::pq_vetkd::lifecycle::{MasterLifecycleStatus, Purpose};
+        let max_identity_gen = self
+            .vetkd_masters
+            .values()
+            .filter(|rec| rec.purpose == Purpose::Identity)
+            .map(|rec| rec.generation)
+            .max()
+            .unwrap_or(0);
+        let auto_planned = self.vetkd_masters.values().find_map(|rec| {
+            (rec.purpose == Purpose::Identity
+                && rec.status == MasterLifecycleStatus::Active
+                && rec.budget.plan_identity_successor() == Ok(true))
+            .then(|| max_identity_gen.saturating_add(1))
+        });
+        let explicit_planned = self
+            .beacon_entries
+            .values()
+            .filter_map(|e| match e {
+                BeaconNamespaceEntry::PlannedVetKdMaster {
+                    purpose: Purpose::Identity,
+                    target_generation,
+                    ..
+                } if *target_generation > max_identity_gen => Some(*target_generation),
+                _ => None,
+            })
+            .max();
+        match (auto_planned, explicit_planned) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    pub(super) fn sync_auto_planned_identity_in_directory(
+        &mut self,
+        dirty: &mut DirtyStateTracker,
+    ) {
+        if self.vetkd_directory.is_none() {
+            return;
+        }
+        let next_plan = self.compute_planned_identity_generation();
+        if self
+            .vetkd_directory
+            .as_ref()
+            .and_then(|d| d.planned_identity_generation)
+            != next_plan
+        {
+            self.rebuild_vetkd_directory_summary();
+            dirty.vetkd_directory_dirty = true;
+        }
     }
 
     fn rebuild_vetkd_directory_summary(&mut self) {
@@ -1075,11 +1616,13 @@ impl Chain {
             });
         }
         entries.sort_by_key(|e| (e.generation, *e.master_key_id));
+        let planned_identity_generation = self.compute_planned_identity_generation();
         self.vetkd_directory = Some(VetKdDirectorySummary {
             version: next_ver,
             rho_a: self.vetkd_mpk.rho_a,
             active_identity_key,
             entries,
+            planned_identity_generation,
         });
     }
 
@@ -1124,12 +1667,18 @@ impl Chain {
         {
             return Err("INVALID_INITIAL_VETKD_EPOCH_SLOTS".into());
         }
-        let minimum = self.committee_epochs[&ThresholdKeySlot::VetKd].threshold;
-        if readiness_signatures.len() < minimum {
-            return Err("VETKD_COMMITTEE_QUORUM_INSUFFICIENT".into());
-        }
+        let state_snapshot = self
+            .committee_epochs
+            .get(&ThresholdKeySlot::VetKd)
+            .ok_or("MISSING_VETKD_COMMITTEE")?;
+        let minimum = state_snapshot.threshold.max(1);
+        let roster_ids: Vec<NodeId> = state_snapshot.members.keys().copied().collect();
         let digest = Self::vetkd_master_readiness_digest(&self.chain_id, &rec)?;
-        self.verify_vetkd_committee_quorum_sigs(
+        Self::verify_all_member_anchor_consent_with(
+            minimum,
+            &self.l2_committee_auth_pks(),
+            &self.l2_all_committee_member_auth_pks(),
+            &roster_ids,
             &digest,
             b"QTN-VETKD-MASTER-READY-SIG-V1",
             readiness_signatures,
@@ -1375,7 +1924,14 @@ impl Chain {
             new_pool_slots,
             anchor_commitments,
         )?;
-        self.verify_vetkd_committee_quorum_sigs(
+        let minimum = state.threshold.max(1);
+        let current_anchors = rec.anchor_commitments.clone();
+        Self::verify_changed_anchor_consent_with(
+            minimum,
+            &self.l2_committee_auth_pks(),
+            &self.l2_all_committee_member_auth_pks(),
+            &current_anchors,
+            anchor_commitments,
             &digest,
             b"QTN-VETKD-MASTER-REPLENISH-SIG-V1",
             readiness_signatures,
@@ -1472,6 +2028,8 @@ impl Chain {
                 return Err("INVALID_HANDOVER_ANCHORS".into());
             }
         }
+        let minimum = target.threshold.max(1);
+        let roster_ids: Vec<NodeId> = target.members.keys().copied().collect();
         let digest = Self::vetkd_batch_handover_digest(
             &self.chain_id,
             target_epoch,
@@ -1487,7 +2045,11 @@ impl Chain {
             outgoing_signatures,
             test_keys,
         )?;
-        self.verify_vetkd_committee_quorum_sigs(
+        Self::verify_all_member_anchor_consent_with(
+            minimum,
+            &self.l2_committee_auth_pks(),
+            &self.l2_all_committee_member_auth_pks(),
+            &roster_ids,
             &Self::vetkd_handover_readiness_digest(&digest, test_keys)?,
             b"QTN-VETKD-BATCH-HANDOVER-SIG-V2",
             readiness_signatures,
@@ -1503,9 +2065,12 @@ impl Chain {
                 rec.epoch_pool_capacity
                     .insert(target_epoch, master_capacities[&rec.master_key_id]);
                 rec.authority = Some(next_authority.clone());
-                // One public, domain-bound maintenance extraction per master.
-                rec.budget.maintenance -= 1;
-                rec.budget.used += 1;
+                // Optional domain-bound self-test extraction: masters omitted from `test_keys`
+                // undergo pure RFC §3.3 zero-preimage anchor handover (`0 U, 0 M`).
+                if test_keys.contains_key(&rec.master_key_id) {
+                    rec.budget.maintenance -= 1;
+                    rec.budget.used += 1;
+                }
                 rec.activated_epoch = target_epoch;
                 rec.anchor_commitments = anchors;
                 rec.prior_anchor_generations.clear();
@@ -1517,6 +2082,220 @@ impl Chain {
         self.rebuild_vetkd_directory_summary();
         if let Some(d) = dirty.as_deref_mut() {
             d.vetkd_directory_dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Records a committee-signed successor generation plan (`SystemOp::PlanVetKdMaster`).
+    pub(crate) fn plan_vetkd_master_on_chain(
+        &mut self,
+        purpose: crate::pq_vetkd::lifecycle::Purpose,
+        target_generation: u64,
+        signed_height: u64,
+        executing_height: u64,
+        readiness_signatures: &BTreeMap<NodeId, ByteBuf>,
+        mut dirty: Option<&mut DirtyStateTracker>,
+    ) -> Result<(), String> {
+        use crate::pq_vetkd::lifecycle::{MasterLifecycleStatus, Purpose};
+        if signed_height == 0
+            || executing_height < signed_height
+            || executing_height > signed_height.saturating_add(VETKD_MASTER_OP_HEIGHT_WINDOW_BLOCKS)
+        {
+            return Err("INVALID_PLAN_HEIGHT".into());
+        }
+        if target_generation == 0 {
+            return Err("INVALID_VETKD_PLAN_GENERATION".into());
+        }
+        purpose.range()?;
+        let plan_key = crate::state_delta::vetkd_plan_state_key(purpose, target_generation);
+        if self.beacon_entries.contains_key(&plan_key) {
+            return Err("DUPLICATE_VETKD_MASTER_PLAN".into());
+        }
+        for existing in self.vetkd_masters.values() {
+            purpose.follows(target_generation, existing.purpose, existing.generation)?;
+            if purpose == Purpose::Identity
+                && existing.purpose == Purpose::Identity
+                && existing.status == MasterLifecycleStatus::Active
+                && !existing.budget.plan_identity_successor()?
+            {
+                return Err("PREMATURE_IDENTITY_MASTER_PLAN".into());
+            }
+        }
+        let digest = Self::vetkd_master_plan_digest(
+            &self.chain_id,
+            purpose,
+            target_generation,
+            signed_height,
+        )?;
+        self.verify_vetkd_committee_quorum_sigs(
+            &digest,
+            b"QTN-VETKD-MASTER-PLAN-SIG-V1",
+            readiness_signatures,
+        )?;
+        self.beacon_entries.insert(
+            plan_key,
+            BeaconNamespaceEntry::PlannedVetKdMaster {
+                purpose,
+                target_generation,
+                registered_height: executing_height,
+            },
+        );
+        if self.vetkd_directory.is_some() || purpose == Purpose::Identity {
+            self.rebuild_vetkd_directory_summary();
+        }
+        if let Some(d) = dirty.as_deref_mut() {
+            d.beacon_entries.insert(plan_key);
+            if self.vetkd_directory.is_some() {
+                d.vetkd_directory_dirty = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Autonomous committee-signed replenishment of the genesis/legacy `K_0` perturbation pool.
+    pub(crate) fn replenish_legacy_vetkd_pool(
+        &mut self,
+        target_epoch: u64,
+        new_pool_slots: u64,
+        anchor_commitments: &BTreeMap<NodeId, ByteArray<32>>,
+        readiness_signatures: &BTreeMap<NodeId, ByteBuf>,
+        mut dirty: Option<&mut DirtyStateTracker>,
+    ) -> Result<(), String> {
+        let state = self
+            .committee_epochs
+            .get(&ThresholdKeySlot::VetKd)
+            .ok_or("MISSING_VETKD_COMMITTEE")?;
+        if target_epoch == 0 || target_epoch != state.epoch {
+            return Err(format!(
+                "VETKD_POOL_REPLENISH_EPOCH_MISMATCH: got {target_epoch}, active {}",
+                state.epoch
+            ));
+        }
+        let cur_cap = self
+            .threshold_accounting
+            .vetkd_epoch_pool_capacity(target_epoch);
+        if new_pool_slots <= cur_cap || new_pool_slots > crate::threshold::MASTER_LIMIT {
+            return Err(format!(
+                "VETKD_POOL_REPLENISH_INVALID_CAPACITY: new={new_pool_slots} current={cur_cap}"
+            ));
+        }
+        VetKdMasterRecord::validate_anchor_commitments(
+            anchor_commitments,
+            state.members.keys().copied(),
+        )?;
+        let digest = rta_zk::threshold::hash(
+            "ReplenishVetKdPool",
+            &(
+                &self.chain_id,
+                target_epoch,
+                new_pool_slots,
+                anchor_commitments,
+            ),
+        )?;
+        let minimum = state.threshold.max(1);
+        let current_anchors: BTreeMap<NodeId, ByteArray<32>> = state
+            .share_commitments
+            .iter()
+            .map(|(&id, com)| (id, ByteArray::new(**com)))
+            .collect();
+        Self::verify_changed_legacy_pool_votes_with(
+            minimum,
+            &self.l2_committee_auth_pks(),
+            &self.l2_all_committee_member_auth_pks(),
+            &current_anchors,
+            anchor_commitments,
+            &digest,
+            readiness_signatures,
+        )?;
+        let new_headers: BTreeMap<NodeId, crate::threshold::Id> = anchor_commitments
+            .iter()
+            .map(|(&id, com)| (id, crate::threshold::Id::new(**com)))
+            .collect();
+        if let Some(st) = self.committee_epochs.get_mut(&ThresholdKeySlot::VetKd) {
+            st.share_commitments = new_headers;
+        }
+        self.threshold_accounting
+            .vetkd_epoch_capacity
+            .insert(target_epoch, new_pool_slots);
+        if let Some(d) = dirty.as_deref_mut() {
+            d.committee_epochs.insert(ThresholdKeySlot::VetKd);
+        }
+        Ok(())
+    }
+
+    /// Stage-0 preflight check for `SystemOp::SubmitVetKdDisputeProof` prior to Stage-1 overlay
+    /// settlement inside `execute_tx_block_stage123_inner`.
+    pub(crate) fn preflight_vetkd_dispute_system_op(
+        &self,
+        delivery_anchor: crate::threshold::Id,
+        share_input: &crate::pq_vetkd::protocol::ShareInput,
+        contribution: &crate::pq_vetkd::protocol::Contribution,
+    ) -> Result<(), String> {
+        let next_height = self.height.checked_add(1).ok_or("block height overflow")?;
+        let rec = self
+            .threshold_history
+            .get(&delivery_anchor)
+            .filter(|r| next_height <= r.until)
+            .ok_or("UNKNOWN_OR_EXPIRED_VETKD_DELIVERY_ANCHOR")?;
+        let crate::threshold_history::EvidenceRecord::VetKdDelivery {
+            derivation_anchor,
+            output_digests,
+            response_deadline_height,
+            proven_signers,
+            resolved,
+            ..
+        } = &rec.body
+        else {
+            return Err("INVALID_VETKD_DELIVERY_ANCHOR_TYPE".into());
+        };
+        if *resolved || *response_deadline_height == 0 {
+            return Err("VETKD_DELIVERY_CHALLENGE_NOT_OPEN".into());
+        }
+        if next_height > *response_deadline_height {
+            return Err("VETKD_DELIVERY_RESPONSE_WINDOW_EXPIRED".into());
+        }
+        if proven_signers.contains(&contribution.node) {
+            return Err("VETKD_SIGNER_ALREADY_PROVEN".into());
+        }
+        let mut prior_for_anchor = 0usize;
+        for pending in &self.pending_system_ops {
+            if let SystemOp::SubmitVetKdDisputeProof {
+                delivery_anchor: a,
+                contribution: c,
+                ..
+            } = pending
+            {
+                if *a == delivery_anchor {
+                    if c.node == contribution.node {
+                        return Err("VETKD_SIGNER_ALREADY_PROVEN".into());
+                    }
+                    prior_for_anchor += 1;
+                    // If a prior pending dispute op on this anchor did not match its delivered
+                    // share digest (meaning it was a slashing equivocation proof that resolves the
+                    // anchor), defer any additional op on the same anchor.
+                    let prior_matches = c
+                        .claim()
+                        .ok()
+                        .map(|cl| cl.output_digest)
+                        .is_some_and(|d| output_digests.get(&c.node) == Some(&d))
+                        && !c.proof.is_empty();
+                    if !prior_matches {
+                        return Err("DEFER_VETKD_DISPUTE_CONFLICT".into());
+                    }
+                }
+            }
+        }
+        let verdict = crate::threshold_history::evaluate_vetkd_challenge_proof(
+            &self.chain_id,
+            next_height,
+            &self.threshold_history,
+            *derivation_anchor,
+            output_digests.get(&contribution.node),
+            share_input,
+            contribution,
+        )?;
+        if verdict.is_some() && prior_for_anchor > 0 {
+            return Err("DEFER_VETKD_DISPUTE_CONFLICT".into());
         }
         Ok(())
     }

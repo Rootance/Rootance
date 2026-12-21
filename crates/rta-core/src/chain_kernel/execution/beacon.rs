@@ -58,6 +58,38 @@ impl Chain {
                     return Err("TSA_DIGEST_ALREADY_ANCHORED".into());
                 }
             }
+            SystemPrimitivePayload::RegisterVetKdTransportKey { tpk } => {
+                tpk.validate()
+                    .map_err(|e| format!("INVALID_TRANSPORT_PUBLIC_KEY: {e}"))?;
+            }
+            SystemPrimitivePayload::ReserveVetKdUse {
+                master_key_id,
+                from_recovery,
+            } => {
+                let rec = staged
+                    .maps
+                    .masters
+                    .get(&**master_key_id)
+                    .ok_or("UNKNOWN_VETKD_MASTER")?;
+                if matches!(
+                    rec.status,
+                    crate::pq_vetkd::lifecycle::MasterLifecycleStatus::Retired { .. }
+                ) {
+                    return Err("VETKD_MASTER_RETIRED".into());
+                }
+                if matches!(rec.purpose, crate::pq_vetkd::lifecycle::Purpose::Beacon { .. }) {
+                    return Err("KEY_SCOPE_MISMATCH".into());
+                }
+                let is_extract_only = matches!(
+                    rec.status,
+                    crate::pq_vetkd::lifecycle::MasterLifecycleStatus::ExtractOnly { .. }
+                );
+                if *from_recovery != is_extract_only {
+                    return Err("VETKD_RESERVATION_RECOVERY_STATUS_MISMATCH".into());
+                }
+                let mut probe = rec.budget.clone();
+                probe.reserve(*from_recovery)?;
+            }
             SystemPrimitivePayload::ReplenishVetKdPerturbationPool {
                 epoch,
                 new_capacity,
@@ -88,6 +120,13 @@ impl Chain {
                         .any(|c| rta_zk::poseidon::bytes_to_digest(c).is_err())
                 {
                     return Err("VETKD_POOL_REPLENISH_INVALID_COMMITMENTS".into());
+                }
+                for (id, new_com) in new_share_commitments {
+                    if state.share_commitments.get(id) != Some(new_com)
+                        && !votes.contains_key(id)
+                    {
+                        return Err("UNATTESTED_VETKD_ANCHOR_MUTATION".into());
+                    }
                 }
                 let eligible = stake_checked_members(
                     state.members.values(),
@@ -285,6 +324,52 @@ impl Chain {
                 );
                 tx_dirty.beacon_entries.insert(tsa_key);
             }
+            SystemPrimitivePayload::RegisterVetKdTransportKey { tpk } => {
+                let tpk_id = crate::pq_vetkd::compute_transport_key_id(&tpk);
+                let key = crate::state_delta::registered_tpk_state_key(&tpk_id);
+                if !staged.maps.beacon_entries.contains_key(&key) {
+                    staged.maps.beacon_entries.insert(
+                        key,
+                        BeaconNamespaceEntry::RegisteredTransportKey {
+                            tpk_id: ByteArray::new(tpk_id),
+                            owner: tx.sender,
+                            registered_height: new_height,
+                            tpk: std::sync::Arc::new(tpk),
+                        },
+                    );
+                    tx_dirty.beacon_entries.insert(key);
+                }
+            }
+            SystemPrimitivePayload::ReserveVetKdUse {
+                master_key_id,
+                from_recovery,
+            } => {
+                let rec = staged
+                    .maps
+                    .masters
+                    .get_mut(&*master_key_id)
+                    .ok_or("UNKNOWN_VETKD_MASTER")?;
+                rec.budget.reserve(from_recovery)?;
+                tx_dirty.vetkd_masters.insert(*master_key_id);
+                let res_key =
+                    crate::state_delta::vetkd_reservation_state_key(&master_key_id, &tx.sender);
+                let prev = match staged.maps.beacon_entries.get(&res_key) {
+                    Some(BeaconNamespaceEntry::VetKdUseReservation { reserved_uses, .. }) => {
+                        *reserved_uses
+                    }
+                    _ => 0,
+                };
+                let next_uses = prev.checked_add(1).ok_or("VETKD_RESERVATION_OVERFLOW")?;
+                staged.maps.beacon_entries.insert(
+                    res_key,
+                    BeaconNamespaceEntry::VetKdUseReservation {
+                        master_key_id,
+                        owner: tx.sender,
+                        reserved_uses: next_uses,
+                    },
+                );
+                tx_dirty.beacon_entries.insert(res_key);
+            }
             SystemPrimitivePayload::ReplenishVetKdPerturbationPool {
                 epoch,
                 new_capacity,
@@ -319,105 +404,19 @@ impl Chain {
             }
             SystemPrimitivePayload::SubmitVetKdDisputeProof {
                 delivery_anchor,
+                share_input,
                 contribution,
-                ..
             } => {
-                let mut rec = staged.history.get(&delivery_anchor).unwrap().clone();
-                let (
-                    derivation_anchor_id,
-                    call_id,
-                    requester_acct,
-                    refund_acct,
-                    paid_gas_amt,
-                    enqueued_h,
-                ) = match &rec.body {
-                    EvidenceRecord::VetKdDelivery {
-                        derivation_anchor,
-                        call_id,
-                        requester,
-                        debited_account,
-                        paid_gas,
-                        enqueued_height,
-                        ..
-                    } => (
-                        *derivation_anchor,
-                        *call_id,
-                        *requester,
-                        debited_account.unwrap_or(*requester),
-                        *paid_gas,
-                        *enqueued_height,
-                    ),
-                    _ => unreachable!(),
-                };
-                if let Some(v) = verified_vetkd_challenge_verdict.take() {
-                    let event = Record::new(new_height, EvidenceRecord::Slash { event: v.id })?;
-                    Self::slash_account_on_staged(
-                        staged.maps.rewards.g0.as_deref_mut(),
-                        &mut staged.maps.stake,
-                        stake_time,
-                        true,
-                        &mut staged.maps.accounts,
-                        &mut staged.maps.l2_signers,
-                        self.insurance_pool_account,
-                        v.culprit,
-                        v.bps,
-                        &mut staged.amounts.slashed_uqtn,
-                        &mut staged.amounts.slash_burned_uqtn,
-                    )?;
-                    tx_dirty
-                        .accounts
-                        .extend([v.culprit, self.insurance_pool_account]);
-                    tx_dirty.l2_signers.insert(v.culprit);
-                    tx_dirty.threshold_history.insert(event.id);
-                    staged.history.put(event);
-                    if paid_gas_amt > 0 {
-                        Self::credit_vetkd_challenge_refund_received_gas(
-                            self.genesis_unix_ms,
-                            new_height,
-                            call_id,
-                            requester_acct,
-                            "VETKD_CHALLENGE_SLASHED",
-                            &mut staged.maps.accounts,
-                            &mut staged.gas_rate,
-                            &mut staged.total_gas_supply,
-                            &mut staged.amounts.gas_refunded,
-                            &mut staged.delivered,
-                            &mut tx_dirty.accounts,
-                            refund_acct,
-                            paid_gas_amt,
-                            enqueued_h,
-                        )?;
-                    }
-                    if let EvidenceRecord::VetKdDelivery { resolved, .. } = &mut rec.body {
-                        *resolved = true;
-                    }
-                } else {
-                    let total_signers = staged
-                        .history
-                        .get(&derivation_anchor_id)
-                        .and_then(|r| match &r.body {
-                            EvidenceRecord::Derivation { derivation, .. } => {
-                                Some(derivation.signers.len())
-                            }
-                            _ => None,
-                        })
-                        .unwrap_or(0);
-                    if let EvidenceRecord::VetKdDelivery {
-                        proven_signers,
-                        resolved,
-                        ..
-                    } = &mut rec.body
-                    {
-                        proven_signers.push(contribution.node);
-                        proven_signers.sort_unstable();
-                        proven_signers.dedup();
-                        if total_signers > 0 && proven_signers.len() >= total_signers {
-                            *resolved = true;
-                        }
-                    }
-                }
-                tx_dirty.threshold_history.insert(rec.id);
-                staged.history.put(rec);
+                self.settle_vetkd_dispute_proof_on_staged(
+                    stake_time,
+                    new_height,
+                    staged,
+                    tx_dirty,
+                    delivery_anchor,
+                    &share_input,
+                    &contribution,
+                    Some(verified_vetkd_challenge_verdict.take()),
+                )?;
             }
             SystemPrimitivePayload::FinalizeVetKdChallenge {
                 delivery_anchor, ..
@@ -471,6 +470,151 @@ impl Chain {
             }
             _ => return Err("invalid beacon action".into()),
         }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn settle_vetkd_dispute_proof_on_staged(
+        &self,
+        stake_time: StakeTime,
+        new_height: u64,
+        staged: &mut ExecutionOverlay<'_>,
+        tx_dirty: &mut DirtyStateTracker,
+        delivery_anchor: crate::threshold::Id,
+        share_input: &crate::pq_vetkd::protocol::ShareInput,
+        contribution: &crate::pq_vetkd::protocol::Contribution,
+        precomputed_verdict: Option<Option<crate::threshold_history::Verdict>>,
+    ) -> Result<(), String> {
+        let mut rec = staged
+            .history
+            .get(&delivery_anchor)
+            .filter(|r| new_height <= r.until)
+            .ok_or("UNKNOWN_OR_EXPIRED_VETKD_DELIVERY_ANCHOR")?
+            .clone();
+        let (
+            derivation_anchor_id,
+            call_id,
+            requester_acct,
+            refund_acct,
+            paid_gas_amt,
+            enqueued_h,
+            verdict,
+        ) = match &rec.body {
+            EvidenceRecord::VetKdDelivery {
+                derivation_anchor,
+                call_id,
+                requester,
+                debited_account,
+                paid_gas,
+                enqueued_height,
+                output_digests,
+                response_deadline_height,
+                proven_signers,
+                resolved,
+                ..
+            } => {
+                let verdict = match precomputed_verdict {
+                    Some(v) => v,
+                    None => {
+                        if *resolved || *response_deadline_height == 0 {
+                            return Err("VETKD_DELIVERY_CHALLENGE_NOT_OPEN".into());
+                        }
+                        if new_height > *response_deadline_height {
+                            return Err("VETKD_DELIVERY_RESPONSE_WINDOW_EXPIRED".into());
+                        }
+                        if proven_signers.contains(&contribution.node) {
+                            return Err("VETKD_SIGNER_ALREADY_PROVEN".into());
+                        }
+                        crate::threshold_history::evaluate_vetkd_challenge_proof(
+                            &self.chain_id,
+                            new_height,
+                            &staged.history,
+                            *derivation_anchor,
+                            output_digests.get(&contribution.node),
+                            share_input,
+                            contribution,
+                        )?
+                    }
+                };
+                (
+                    *derivation_anchor,
+                    *call_id,
+                    *requester,
+                    debited_account.unwrap_or(*requester),
+                    *paid_gas,
+                    *enqueued_height,
+                    verdict,
+                )
+            }
+            _ => return Err("INVALID_VETKD_DELIVERY_ANCHOR_TYPE".into()),
+        };
+        if let Some(v) = verdict {
+            let event = Record::new(new_height, EvidenceRecord::Slash { event: v.id })?;
+            Self::slash_account_on_staged(
+                staged.maps.rewards.g0.as_deref_mut(),
+                &mut staged.maps.stake,
+                stake_time,
+                true,
+                &mut staged.maps.accounts,
+                &mut staged.maps.l2_signers,
+                self.insurance_pool_account,
+                v.culprit,
+                v.bps,
+                &mut staged.amounts.slashed_uqtn,
+                &mut staged.amounts.slash_burned_uqtn,
+            )?;
+            tx_dirty
+                .accounts
+                .extend([v.culprit, self.insurance_pool_account]);
+            tx_dirty.l2_signers.insert(v.culprit);
+            tx_dirty.threshold_history.insert(event.id);
+            staged.history.put(event);
+            if paid_gas_amt > 0 {
+                Self::credit_vetkd_challenge_refund_received_gas(
+                    self.genesis_unix_ms,
+                    new_height,
+                    call_id,
+                    requester_acct,
+                    "VETKD_CHALLENGE_SLASHED",
+                    &mut staged.maps.accounts,
+                    &mut staged.gas_rate,
+                    &mut staged.total_gas_supply,
+                    &mut staged.amounts.gas_refunded,
+                    &mut staged.delivered,
+                    &mut tx_dirty.accounts,
+                    refund_acct,
+                    paid_gas_amt,
+                    enqueued_h,
+                )?;
+            }
+            if let EvidenceRecord::VetKdDelivery { resolved, .. } = &mut rec.body {
+                *resolved = true;
+            }
+        } else {
+            let total_signers = staged
+                .history
+                .get(&derivation_anchor_id)
+                .and_then(|r| match &r.body {
+                    EvidenceRecord::Derivation { derivation, .. } => Some(derivation.signers.len()),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            if let EvidenceRecord::VetKdDelivery {
+                proven_signers,
+                resolved,
+                ..
+            } = &mut rec.body
+            {
+                proven_signers.push(contribution.node);
+                proven_signers.sort_unstable();
+                proven_signers.dedup();
+                if total_signers > 0 && proven_signers.len() >= total_signers {
+                    *resolved = true;
+                }
+            }
+        }
+        tx_dirty.threshold_history.insert(rec.id);
+        staged.history.put(rec);
         Ok(())
     }
 }

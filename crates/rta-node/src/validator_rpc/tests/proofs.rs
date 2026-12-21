@@ -196,7 +196,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
         .bootstrap_committee_epoch(rta_core::committee::CommitteeEpochState {
             key_slot: rta_core::committee::ThresholdKeySlot::VetKd,
             epoch: 1,
-            threshold: 2,
+            threshold: 3,
             public_key_bytes: ByteBuf::from(mpk_cbor),
             members: l2_members,
             share_commitments: l2_coms,
@@ -217,7 +217,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
     let books_k1 = rta_core::shamir::setup_pairwise_prf_network(4, &mut vetkd_rng);
     let (k1_mpk, k1_shares) = rta_core::pq_vetkd::run_pq_vetkd_dkg_with_rho(
         1,
-        2,
+        3,
         &[1, 2, 3, 4],
         2,
         &books_k1,

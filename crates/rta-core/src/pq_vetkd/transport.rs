@@ -188,8 +188,15 @@ pub fn generate_transport_keypair<R: Rng>(
     )
 }
 
+/// Maximum combined non-zero trit Hamming weight `||s_blk||_1 + ||e_blk||_1` per 2,048-slot
+/// Ring-LWE transport block (`Binomial(4096, 14/64)` has mean `896`, std `26.46`, so `1,250`
+/// accepts honest keys with `> 1 - 2^{-40}` probability while blocking full-weight `{\pm 1}^{2048}`
+/// adversarial `tpk` noise-amplification refund proofs).
+pub const MAX_TPK_BLOCK_HAMMING_WEIGHT: usize = 1_250;
+
 /// Verifies that `tsk` is the valid short ternary Ring-LWE secret opening (`s_blk, e_blk ∈ {-1, 0, 1}`)
-/// of `tpk` (`b_blk(Y) == a_base(Y) * s_blk(Y) + e_blk(Y) mod (Y^2048 + 1, Q_MP12)`).
+/// of `tpk` (`b_blk(Y) == a_base(Y) * s_blk(Y) + e_blk(Y) mod (Y^2048 + 1, Q_MP12)`) and satisfies
+/// the honest ternary sparsity bound [`MAX_TPK_BLOCK_HAMMING_WEIGHT`].
 pub fn verify_transport_keypair(
     tpk: &PqTransportPublicKey,
     tsk: &PqTransportSecretKey,
@@ -204,14 +211,20 @@ pub fn verify_transport_keypair(
 
     let multiplier = TransportMultiplier::new(&a_base);
     for blk in 0..VETKD_TPK_BLOCKS {
+        let mut s_weight = 0usize;
         for k in 0..VETKD_K_TPK {
             for m in 0..MP12_N {
-                if !(-1..=1).contains(&tsk.0.s_blocks[blk][k][m]) {
+                let sv = tsk.0.s_blocks[blk][k][m];
+                if !(-1..=1).contains(&sv) {
                     return Err("TSK_TRIT_OUT_OF_RANGE".into());
+                }
+                if sv != 0 {
+                    s_weight += 1;
                 }
             }
         }
         let prod = multiplier.mul(&tsk.0.ntt[blk]);
+        let mut e_weight = 0usize;
         for u in 0..VETKD_K_TPK {
             let diff = b_polys[blk * VETKD_K_TPK + u].sub(&prod[u]);
             for m in 0..MP12_N {
@@ -219,7 +232,13 @@ pub fn verify_transport_keypair(
                 if !(-1..=1).contains(&e) {
                     return Err("TPK_TSK_RLWE_NOISE_BOUND_MISMATCH".into());
                 }
+                if e != 0 {
+                    e_weight += 1;
+                }
             }
+        }
+        if s_weight == 0 || s_weight + e_weight > MAX_TPK_BLOCK_HAMMING_WEIGHT {
+            return Err("TPK_TSK_HAMMING_WEIGHT_OUT_OF_RANGE".into());
         }
     }
     Ok(())
@@ -294,4 +313,42 @@ pub fn derive_public_transport_keypair(
         cache[0].1.clone()
     };
     cell.get_or_init(derive).clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha20Rng;
+
+    #[test]
+    fn verify_transport_keypair_rejects_excessive_hamming_weight() {
+        let mut rng = ChaCha20Rng::seed_from_u64(0x5174_6E01);
+        let (honest_tpk, honest_tsk) = generate_transport_keypair(&mut rng);
+        verify_transport_keypair(&honest_tpk, &honest_tsk).expect("honest tpk/tsk must verify");
+
+        // Construct an algebraically consistent `b_blk = a_base * s_blk` with full-weight
+        // `s_blk = [1; 2048]` (`s_weight = 2048 > MAX_TPK_BLOCK_HAMMING_WEIGHT = 1250`).
+        let rho_tpk = *honest_tpk.rho_tpk;
+        let mut ha = Shake256::default();
+        ha.update(b"QTN-VETKD-TPK-A-V3|");
+        ha.update(&rho_tpk);
+        let mut xofa = ha.finalize_xof();
+        let a_base: [PolyMp12; VETKD_K_TPK] =
+            core::array::from_fn(|_| sample_uniform_poly_xof(&mut xofa));
+        let multiplier = TransportMultiplier::new(&a_base);
+        let dense_tsk =
+            PqTransportSecretKey::new(box_array_from_fn(|_| [[1i8; MP12_N]; VETKD_K_TPK]));
+        let mut b_polys = Vec::with_capacity(VETKD_TPK_BLOCKS * VETKD_K_TPK);
+        for blk in 0..VETKD_TPK_BLOCKS {
+            let prod = multiplier.mul(&dense_tsk.0.ntt[blk]);
+            b_polys.extend_from_slice(&prod);
+        }
+        let dense_tpk = PqTransportPublicKey {
+            rho_tpk: ByteArray::new(rho_tpk),
+            b_tpk_packed: Arc::new(ByteBuf::from(pack_poly_slice_mp12_30(&b_polys))),
+        };
+        let err = verify_transport_keypair(&dense_tpk, &dense_tsk).unwrap_err();
+        assert_eq!(err, "TPK_TSK_HAMMING_WEIGHT_OUT_OF_RANGE");
+    }
 }

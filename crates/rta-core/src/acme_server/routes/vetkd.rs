@@ -160,22 +160,33 @@ pub(in crate::acme_server) fn derive(
                 send_acme_problem(stream, &mut st, 409, "urn:qtn:error:simplexOrderRequired", "Submit SignedPasskeyTx(DeriveVetKdByKey) to POST /pki/vetkd/derive on the Simplex gateway. Standalone derivation accepts ACME JWS for K0 only.");
                 return;
             }
-            Ok(keyed) => match keyed.resolve(
-                &st.chain.chain_id,
-                &st.chain.threshold_accounting.master.master_key_id,
-            ) {
-                Ok(req) => req,
-                Err(e) => {
-                    send_acme_problem(
-                        stream,
-                        &mut st,
-                        400,
-                        "urn:ietf:params:acme:error:malformed",
-                        &e,
-                    );
-                    return;
+            Ok(keyed) => {
+                let chain_id = st.chain.chain_id.clone();
+                let k0_id = *st.chain.threshold_accounting.master.master_key_id;
+                let res = keyed.resolve_with(&chain_id, &k0_id, |tpk_id| {
+                    let key = crate::state_delta::registered_tpk_state_key(tpk_id);
+                    match st.chain.beacon_entries.get(&key) {
+                        Some(crate::state_delta::BeaconNamespaceEntry::RegisteredTransportKey {
+                            tpk,
+                            ..
+                        }) => Some((**tpk).clone()),
+                        _ => None,
+                    }
+                });
+                match res {
+                    Ok(req) => req,
+                    Err(e) => {
+                        send_acme_problem(
+                            stream,
+                            &mut st,
+                            400,
+                            "urn:ietf:params:acme:error:malformed",
+                            &e,
+                        );
+                        return;
+                    }
                 }
-            },
+            }
             Err(_) => {
                 let Ok(legacy) = serde_json::from_slice::<VetKdDeriveHttpRequest>(&payload) else {
                     send_acme_problem(
@@ -381,6 +392,122 @@ pub(in crate::acme_server) fn derive(
             );
             return;
         }
+        let fingerprint = compute_vetkd_http_fingerprint(
+            acct.account_id,
+            &scope,
+            &bound_id,
+            &vreq.transport_public_key,
+            vreq.ciphertext.as_ref(),
+        );
+        let request_id = match extract_idempotency_key_header(req) {
+            Ok(Some(idem)) => compute_vetkd_http_request_id_from_key(acct.account_id, idem),
+            Ok(None) => hex::encode(fingerprint),
+            Err(e) => {
+                send_acme_problem(
+                    stream,
+                    &mut st,
+                    400,
+                    "urn:ietf:params:acme:error:malformed",
+                    &e,
+                );
+                return;
+            }
+        };
+        let prefer_async = wants_async_vetkd_derive(req);
+        let poll_url = format!("/pki/vetkd/derive/{request_id}");
+
+        if let Some(existing) = st.vetkd_http_jobs.entries.get(&request_id) {
+            if existing.account_id != acct.account_id || existing.fingerprint != fingerprint {
+                send_acme_problem(
+                    stream,
+                    &mut st,
+                    409,
+                    "urn:ietf:params:acme:error:malformed",
+                    "VETKD_IDEMPOTENCY_KEY_CONFLICT: Idempotency-Key reused with different derivation parameters",
+                );
+                return;
+            }
+            match &existing.status {
+                VetKdHttpJobStatus::Completed { response_json } => {
+                    let body = response_json.clone();
+                    let nonce = st.issue_nonce();
+                    write_http_response(
+                        stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        &[
+                            ("Replay-Nonce", nonce),
+                            ("Location", poll_url),
+                            ("X-VetKd-Idempotent-Replay", "true".to_string()),
+                        ],
+                        &body,
+                    );
+                    return;
+                }
+                VetKdHttpJobStatus::InFlight { waiter } => {
+                    if prefer_async {
+                        let nonce = st.issue_nonce();
+                        let pending_body = serde_json::to_vec(&json!({
+                            "status": "pending",
+                            "requestId": request_id,
+                            "pollUrl": poll_url,
+                        }))
+                        .unwrap();
+                        write_http_response(
+                            stream,
+                            202,
+                            "Accepted",
+                            "application/json",
+                            &[
+                                ("Replay-Nonce", nonce),
+                                ("Location", poll_url),
+                                ("Retry-After", "1".to_string()),
+                            ],
+                            &pending_body,
+                        );
+                        return;
+                    }
+                    let waiter = Arc::clone(waiter);
+                    drop(st);
+                    let outcome = wait_for_inflight_vetkd_job(&waiter);
+                    let mut st = shared_state.lock().unwrap();
+                    match outcome {
+                        Ok(body) => {
+                            let nonce = st.issue_nonce();
+                            write_http_response(
+                                stream,
+                                200,
+                                "OK",
+                                "application/json",
+                                &[
+                                    ("Replay-Nonce", nonce),
+                                    ("Location", poll_url),
+                                    ("X-VetKd-Idempotent-Replay", "true".to_string()),
+                                ],
+                                &body,
+                            );
+                        }
+                        Err((code, kind, detail)) => {
+                            send_acme_problem(stream, &mut st, code, kind, &detail);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
+        if prefer_async && st.vetkd_http_jobs.async_inflight >= MAX_ASYNC_VETKD_HTTP_JOBS {
+            send_acme_problem(
+                stream,
+                &mut st,
+                429,
+                "urn:ietf:params:acme:error:rateLimited",
+                "VETKD_ASYNC_QUEUE_FULL: too many concurrent async /pki/vetkd/derive jobs",
+            );
+            return;
+        }
+
         let sponsor = st.resolve_sponsor(&acct);
         let billed_account = sponsor
             .as_ref()
@@ -458,16 +585,263 @@ pub(in crate::acme_server) fn derive(
             );
             return;
         }
+        let waiter: VetKdHttpWaiter =
+            Arc::new((Mutex::new(None), std::sync::Condvar::new()));
+        st.vetkd_http_jobs.entries.insert(
+            request_id.clone(),
+            VetKdHttpJobEntry {
+                account_id: acct.account_id,
+                fingerprint,
+                status: VetKdHttpJobStatus::InFlight {
+                    waiter: Arc::clone(&waiter),
+                },
+            },
+        );
+        if prefer_async {
+            st.vetkd_http_jobs.async_inflight += 1;
+        }
         *st.inflight_vetkd_gas.entry(billed_account).or_insert(0) += GAS_COST_PQ_VETKD;
         if let Some((secs, _)) = &public_utc {
             st.inflight_public_timelocks.insert(*secs);
         }
         let sid = GATEWAY_VETKD_SESSION_NAMESPACE | st.next_vetkd_session;
         st.next_vetkd_session += 1;
-        (acct, billed_account, sid, scope, bound_id, vreq, public_utc)
+        (
+            acct,
+            billed_account,
+            sid,
+            scope,
+            bound_id,
+            vreq,
+            public_utc,
+            request_id,
+            poll_url,
+            prefer_async,
+            waiter,
+        )
     };
-    let (acct, billed_account, session_id, enforced_scope, enforced_identity, vreq, public_utc) =
-        parsed;
+    let (
+        acct,
+        billed_account,
+        session_id,
+        enforced_scope,
+        enforced_identity,
+        vreq,
+        public_utc,
+        request_id,
+        poll_url,
+        prefer_async,
+        waiter,
+    ) = parsed;
+
+    if prefer_async {
+        let public_utc_secs = public_utc.as_ref().map(|(secs, _)| *secs);
+        let state_bg = Arc::clone(shared_state);
+        let req_id_bg = request_id.clone();
+        let spawn_res = std::thread::Builder::new()
+            .name("vetkd-http-async".into())
+            .spawn(move || {
+                let _ = execute_standalone_vetkd_job(
+                    &state_bg,
+                    &req_id_bg,
+                    true,
+                    &waiter,
+                    acct,
+                    billed_account,
+                    session_id,
+                    enforced_scope,
+                    enforced_identity,
+                    vreq,
+                    public_utc,
+                );
+            });
+        let mut st = shared_state.lock().unwrap();
+        match spawn_res {
+            Ok(_) => {
+                let nonce = st.issue_nonce();
+                let pending_body = serde_json::to_vec(&json!({
+                    "status": "pending",
+                    "requestId": request_id,
+                    "pollUrl": poll_url,
+                }))
+                .unwrap();
+                write_http_response(
+                    stream,
+                    202,
+                    "Accepted",
+                    "application/json",
+                    &[
+                        ("Replay-Nonce", nonce),
+                        ("Location", poll_url),
+                        ("Retry-After", "1".to_string()),
+                    ],
+                    &pending_body,
+                );
+            }
+            Err(e) => {
+                st.vetkd_http_jobs.async_inflight =
+                    st.vetkd_http_jobs.async_inflight.saturating_sub(1);
+                st.vetkd_http_jobs.entries.remove(&request_id);
+                if let Some(v) = st.inflight_vetkd_gas.get_mut(&billed_account) {
+                    *v = v.saturating_sub(GAS_COST_PQ_VETKD);
+                    if *v == 0 {
+                        st.inflight_vetkd_gas.remove(&billed_account);
+                    }
+                }
+                if let Some(secs) = public_utc_secs {
+                    st.inflight_public_timelocks.remove(&secs);
+                }
+                send_acme_problem(
+                    stream,
+                    &mut st,
+                    500,
+                    "urn:ietf:params:acme:error:serverInternal",
+                    &format!("spawn async vetkd worker: {e}"),
+                );
+            }
+        }
+        return;
+    }
+
+    let outcome = execute_standalone_vetkd_job(
+        shared_state,
+        &request_id,
+        false,
+        &waiter,
+        acct,
+        billed_account,
+        session_id,
+        enforced_scope,
+        enforced_identity,
+        vreq,
+        public_utc,
+    );
+    let mut st = shared_state.lock().unwrap();
+    match outcome {
+        Ok(body) => {
+            let nonce = st.issue_nonce();
+            write_http_response(
+                stream,
+                200,
+                "OK",
+                "application/json",
+                &[("Replay-Nonce", nonce), ("Location", poll_url)],
+                &body,
+            );
+        }
+        Err((code, kind, detail)) => {
+            send_acme_problem(stream, &mut st, code, kind, &detail);
+        }
+    }
+}
+
+const MAX_COMPLETED_VETKD_HTTP_JOBS: usize = 256;
+const MAX_ASYNC_VETKD_HTTP_JOBS: usize = 32;
+
+fn wants_async_vetkd_derive(req: &HttpRequest) -> bool {
+    if req
+        .query
+        .get("async")
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | ""))
+    {
+        return true;
+    }
+    req.headers.get("prefer").is_some_and(|p| {
+        p.split(',')
+            .any(|tok| tok.trim().eq_ignore_ascii_case("respond-async"))
+    })
+}
+
+fn extract_idempotency_key_header(req: &HttpRequest) -> Result<Option<&str>, String> {
+    let Some(raw) = req
+        .headers
+        .get("idempotency-key")
+        .or_else(|| req.headers.get("x-idempotency-key"))
+    else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 128 || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("INVALID_IDEMPOTENCY_KEY: must be 1..=128 graphic ASCII bytes".into());
+    }
+    Ok(Some(trimmed))
+}
+
+fn compute_vetkd_http_fingerprint(
+    account_id: AccountId,
+    scope: &str,
+    bound_id: &str,
+    tpk: &PqTransportPublicKey,
+    ciphertext: Option<&PqVetKdCiphertext>,
+) -> [u8; 32] {
+    use sha3::Digest;
+    let mut h = sha3::Sha3_256::new();
+    h.update(b"QTN-VETKD-HTTP-FINGERPRINT-V1|");
+    h.update(account_id.as_bytes());
+    h.update((scope.len() as u64).to_le_bytes());
+    h.update(scope.as_bytes());
+    h.update((bound_id.len() as u64).to_le_bytes());
+    h.update(bound_id.as_bytes());
+    if let Ok(tpk_cbor) = cbor2::to_canonical_vec(tpk) {
+        h.update((tpk_cbor.len() as u64).to_le_bytes());
+        h.update(&tpk_cbor);
+    }
+    match ciphertext.and_then(|ct| cbor2::to_canonical_vec(ct).ok()) {
+        Some(ct_cbor) => {
+            h.update([1u8]);
+            h.update((ct_cbor.len() as u64).to_le_bytes());
+            h.update(&ct_cbor);
+        }
+        None => h.update([0u8]),
+    }
+    h.finalize().into()
+}
+
+fn compute_vetkd_http_request_id_from_key(account_id: AccountId, idem_key: &str) -> String {
+    use sha3::Digest;
+    let mut h = sha3::Sha3_256::new();
+    h.update(b"QTN-VETKD-HTTP-IDEMKEY-V1|");
+    h.update(account_id.as_bytes());
+    h.update((idem_key.len() as u64).to_le_bytes());
+    h.update(idem_key.as_bytes());
+    let digest: [u8; 32] = h.finalize().into();
+    hex::encode(digest)
+}
+
+fn wait_for_inflight_vetkd_job(
+    waiter: &VetKdHttpWaiter,
+) -> Result<Vec<u8>, (u16, &'static str, String)> {
+    let (lock, cvar) = &**waiter;
+    let guard = lock.lock().unwrap();
+    let (guard, _) = cvar
+        .wait_timeout_while(guard, Duration::from_secs(240), |res| res.is_none())
+        .unwrap();
+    guard.clone().unwrap_or_else(|| {
+        Err((
+            504,
+            "urn:ietf:params:acme:error:serverInternal",
+            "VETKD_DERIVE_TIMEOUT: in-flight derivation timed out".into(),
+        ))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_standalone_vetkd_job(
+    shared_state: &Arc<Mutex<AcmeGatewayState>>,
+    request_id: &str,
+    counted_async: bool,
+    waiter: &VetKdHttpWaiter,
+    acct: AcmeAccountMeta,
+    billed_account: AccountId,
+    session_id: u64,
+    enforced_scope: String,
+    enforced_identity: String,
+    vreq: VetKdDeriveHttpRequest,
+    public_utc: Option<(u64, crate::pq_vetkd::PqTransportSecretKey)>,
+) -> Result<Vec<u8>, (u16, &'static str, String)> {
     let public_timelock_secs = public_utc.as_ref().map(|(secs, _)| *secs);
     let mut vetkd_guard = InflightVetKdGuard {
         state: Arc::clone(shared_state),
@@ -475,6 +849,42 @@ pub(in crate::acme_server) fn derive(
         reserved_gas: GAS_COST_PQ_VETKD,
         public_timelock_secs,
         released: false,
+    };
+    struct JobFinishGuard<'a> {
+        state: &'a Arc<Mutex<AcmeGatewayState>>,
+        request_id: &'a str,
+        counted_async: bool,
+        waiter: &'a VetKdHttpWaiter,
+        finished: bool,
+    }
+    impl Drop for JobFinishGuard<'_> {
+        fn drop(&mut self) {
+            if !self.finished {
+                if let Ok(mut st) = self.state.lock() {
+                    if self.counted_async {
+                        st.vetkd_http_jobs.async_inflight =
+                            st.vetkd_http_jobs.async_inflight.saturating_sub(1);
+                    }
+                    st.vetkd_http_jobs.entries.remove(self.request_id);
+                }
+                let (lock, cvar) = &**self.waiter;
+                if let Ok(mut g) = lock.lock() {
+                    *g = Some(Err((
+                        500,
+                        "urn:ietf:params:acme:error:serverInternal",
+                        "vetKD worker panicked".into(),
+                    )));
+                    cvar.notify_all();
+                }
+            }
+        }
+    }
+    let mut finish_guard = JobFinishGuard {
+        state: shared_state,
+        request_id,
+        counted_async,
+        waiter,
+        finished: false,
     };
 
     let (cluster, threshold, master) = {
@@ -489,9 +899,6 @@ pub(in crate::acme_server) fn derive(
         master.threshold = active_t;
         (Arc::clone(&st.chain.p2p_cluster), active_t, master)
     };
-    // The admission guard already proved the deterministic public transport identity.
-    // Recover and encode outside the gateway mutex. A failed archive must never fall
-    // through to an empty paid operation.
     let public_tsk = public_utc.as_ref().map(|(_, tsk)| tsk);
     let agg_res = cluster.derive_vetkd_with_live_quorum_optional_ct_verified(
         session_id,
@@ -514,68 +921,170 @@ pub(in crate::acme_server) fn derive(
         .map(Some),
         _ => Ok(None),
     };
-    let mut st = shared_state.lock().unwrap();
-    vetkd_guard.release_locked(&mut st);
-    match agg_res {
-        Ok(agg) => {
-            let (ops, pinned_height) = match vetkd_archive_ops(
+
+    let outcome = {
+        let mut st = shared_state.lock().unwrap();
+        vetkd_guard.release_locked(&mut st);
+        if counted_async {
+            st.vetkd_http_jobs.async_inflight =
+                st.vetkd_http_jobs.async_inflight.saturating_sub(1);
+        }
+        let res = match agg_res {
+            Ok(agg) => match vetkd_archive_ops(
                 public_timelock_secs,
                 archive,
                 || st.chain.next_block_height(),
                 st.chain.last_block_timestamp_ms,
             ) {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    send_acme_problem(
-                        stream,
-                        &mut st,
-                        500,
-                        "urn:ietf:params:acme:error:serverInternal",
-                        &error,
-                    );
-                    return;
+                Ok((ops, pinned_height)) => {
+                    let sponsor = st.resolve_sponsor(&acct);
+                    match st.chain.settle_gateway_operation(
+                        GATEWAY_PROPOSER_ACCOUNT,
+                        GatewayOperation {
+                            payer_account: acct.account_id,
+                            sponsor,
+                            gas_cost: GAS_COST_PQ_VETKD,
+                            note: format!("vetkd-derive:{}", vreq.identity_suffix),
+                            ops,
+                            at_height: pinned_height,
+                        },
+                    ) {
+                        Ok(_) => {
+                            let ch = st.chain.height;
+                            let cr = st.chain.v8_state_root();
+                            st.certify_smt_root(ch, cr);
+                            st.sync_block_header_snapshot();
+                            st.metrics_vetkd_derived += 1;
+                            st.persist_snapshot();
+                            Ok(serde_json::to_vec(&agg).unwrap())
+                        }
+                        Err(e) => {
+                            let (code, kind) = gateway_op_problem(&e);
+                            Err((code, kind, e))
+                        }
+                    }
                 }
-            };
-            let sponsor = st.resolve_sponsor(&acct);
-            if let Err(e) = st.chain.settle_gateway_operation(
-                GATEWAY_PROPOSER_ACCOUNT,
-                GatewayOperation {
-                    payer_account: acct.account_id,
-                    sponsor,
-                    gas_cost: GAS_COST_PQ_VETKD,
-                    note: format!("vetkd-derive:{}", vreq.identity_suffix),
-                    ops,
-                    at_height: pinned_height,
-                },
-            ) {
-                let (code, kind) = gateway_op_problem(&e);
-                send_acme_problem(stream, &mut st, code, kind, &e);
-                return;
+                Err(error) => Err((500, "urn:ietf:params:acme:error:serverInternal", error)),
+            },
+            Err(e) => Err((403, "urn:ietf:params:acme:error:unauthorized", e)),
+        };
+        match &res {
+            Ok(body) => {
+                if let Some(entry) = st.vetkd_http_jobs.entries.get_mut(request_id) {
+                    entry.status = VetKdHttpJobStatus::Completed {
+                        response_json: body.clone(),
+                    };
+                }
+                st.vetkd_http_jobs
+                    .completed_order
+                    .push_back(request_id.to_string());
+                while st.vetkd_http_jobs.completed_order.len() > MAX_COMPLETED_VETKD_HTTP_JOBS {
+                    if let Some(evicted) = st.vetkd_http_jobs.completed_order.pop_front() {
+                        if st
+                            .vetkd_http_jobs
+                            .entries
+                            .get(&evicted)
+                            .is_some_and(|e| matches!(e.status, VetKdHttpJobStatus::Completed { .. }))
+                        {
+                            st.vetkd_http_jobs.entries.remove(&evicted);
+                        }
+                    }
+                }
             }
-            let ch = st.chain.height;
-            let cr = st.chain.v8_state_root();
-            st.certify_smt_root(ch, cr);
-            st.sync_block_header_snapshot();
-            st.metrics_vetkd_derived += 1;
-            st.persist_snapshot();
-            let nonce = st.issue_nonce();
-            let body = serde_json::to_vec(&agg).unwrap();
+            Err(_) => {
+                st.vetkd_http_jobs.entries.remove(request_id);
+            }
+        }
+        finish_guard.finished = true;
+        res
+    };
+
+    let (lock, cvar) = &**waiter;
+    *lock.lock().unwrap() = Some(outcome.clone());
+    cvar.notify_all();
+    outcome
+}
+
+pub(in crate::acme_server) fn derive_status(
+    stream: &mut TcpStream,
+    req: &HttpRequest,
+    shared_state: &Arc<Mutex<AcmeGatewayState>>,
+) {
+    let Some(request_id) = req
+        .path
+        .strip_prefix("/pki/vetkd/derive/")
+        .filter(|s| !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    else {
+        let body = serde_json::to_vec(&json!({ "error": "INVALID_VETKD_REQUEST_ID" })).unwrap();
+        write_http_response(
+            stream,
+            400,
+            "Bad Request",
+            "application/json",
+            &[("Cache-Control", "no-store".to_string())],
+            &body,
+        );
+        return;
+    };
+    let poll_url = format!("/pki/vetkd/derive/{request_id}");
+    let lookup = {
+        let st = shared_state.lock().unwrap();
+        match st.vetkd_http_jobs.entries.get(request_id) {
+            Some(VetKdHttpJobEntry {
+                status: VetKdHttpJobStatus::Completed { response_json },
+                ..
+            }) => Some(Ok(response_json.clone())),
+            Some(VetKdHttpJobEntry {
+                status: VetKdHttpJobStatus::InFlight { .. },
+                ..
+            }) => Some(Err(())),
+            None => None,
+        }
+    };
+    match lookup {
+        Some(Ok(body)) => {
             write_http_response(
                 stream,
                 200,
                 "OK",
                 "application/json",
-                &[("Replay-Nonce", nonce)],
+                &[
+                    ("Cache-Control", "no-store".to_string()),
+                    ("Location", poll_url),
+                ],
                 &body,
             );
         }
-        Err(e) => {
-            send_acme_problem(
+        Some(Err(())) => {
+            let pending = serde_json::to_vec(&json!({
+                "status": "pending",
+                "requestId": request_id,
+                "pollUrl": poll_url,
+            }))
+            .unwrap();
+            write_http_response(
                 stream,
-                &mut st,
-                403,
-                "urn:ietf:params:acme:error:unauthorized",
-                &e,
+                202,
+                "Accepted",
+                "application/json",
+                &[
+                    ("Cache-Control", "no-store".to_string()),
+                    ("Location", poll_url),
+                    ("Retry-After", "1".to_string()),
+                ],
+                &pending,
+            );
+        }
+        None => {
+            let body =
+                serde_json::to_vec(&json!({ "error": "UNKNOWN_VETKD_REQUEST" })).unwrap();
+            write_http_response(
+                stream,
+                404,
+                "Not Found",
+                "application/json",
+                &[("Cache-Control", "no-store".to_string())],
+                &body,
             );
         }
     }

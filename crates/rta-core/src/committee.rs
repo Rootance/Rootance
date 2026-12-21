@@ -830,7 +830,9 @@ pub fn validate_committee_membership(
 }
 
 /// Common limit for governance, DKG, resharing and replenishment. Honest
-/// evaluations must determine both degree-(t-1) and degree-2f polynomials.
+/// evaluations must determine both degree-(t-1) and degree-2f polynomials, and
+/// online `SampleG` (`f_sample_g = (threshold - 1) / 2`) must also tolerate the
+/// full BFT fault budget `floor((n - 1) / 3)` (`threshold >= 2 * budget + 1`).
 /// The 31-member cap also bounds a 16-master handover under the proposal limit.
 pub fn mp12_offline_privacy(n: usize, threshold: usize) -> Result<usize, String> {
     if !(4..=31).contains(&n)
@@ -841,10 +843,18 @@ pub fn mp12_offline_privacy(n: usize, threshold: usize) -> Result<usize, String>
     }
     let budget = (n - 1) / 3;
     let f = (threshold - 1).min(n - threshold).min(budget);
-    if f != budget {
+    let f_sample_g = (threshold - 1) / 2;
+    if f != budget || f_sample_g < budget {
         return Err("INSUFFICIENT_MP12_OFFLINE_PRIVACY".into());
     }
     Ok(f)
+}
+
+/// Minimum number of passively compromised signer vaults (`f + 1`) capable of
+/// reconstructing degree-`f` offline Beaver masks or perturbation-slot `b_slot`
+/// masks (`5` vaults on `9-of-13`, distinct from the `t = 9` online quorum).
+pub fn mp12_passive_vault_breach_threshold(n: usize, threshold: usize) -> Result<usize, String> {
+    mp12_offline_privacy(n, threshold).map(|f| f + 1)
 }
 
 #[test]
@@ -854,25 +864,37 @@ fn vetkd_offline_roster_is_shared_with_l1() {
         (4, 3, Some(1)),
         (5, 3, Some(1)),
         (6, 4, Some(1)),
-        (7, 4, Some(2)),
+        (7, 4, None),
+        (7, 5, Some(2)),
+        (10, 6, None),
+        (10, 7, Some(3)),
         (10, 9, None),
+        (13, 7, None),
+        (13, 8, None),
         (13, 9, Some(4)),
+        (16, 10, None),
+        (16, 11, Some(5)),
         (16, 16, None),
+        (21, 13, Some(6)),
         (21, 14, Some(6)),
-        (31, 20, Some(10)),
+        (31, 20, None),
         (31, 21, Some(10)),
         (32, 21, None),
     ] {
         let roster = (1..=n as u32).map(|id| {
             (id, AccountId::from_u128((1u128 << 64) + u128::from(id)))
         }).collect();
-        assert_eq!(mp12_offline_privacy(n, t).ok(), expected);
+        assert_eq!(mp12_offline_privacy(n, t).ok(), expected, "n={n}, t={t}");
+        assert_eq!(
+            mp12_passive_vault_breach_threshold(n, t).ok(),
+            expected.map(|f| f + 1)
+        );
         assert_eq!(
             validate_committee_membership_for_slot(ThresholdKeySlot::VetKd, &roster, t).is_ok(),
             expected.is_some()
         );
         if let Some(f) = expected {
-            assert!(3 * f < n && t <= n - f);
+            assert!(3 * f < n && t <= n - f && (t - 1) / 2 >= f);
         }
     }
 }

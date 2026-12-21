@@ -10,7 +10,9 @@ impl WorkerNetwork {
         let node = v.data.node_id;
         live.reap(v);
         match job {
-            Job::PrepareSampleG { signers } => return self.prepare_sample_g(v, live, signers),
+            Job::PrepareSampleG { signers, seq } => {
+                return self.prepare_sample_g(v, live, signers, seq)
+            }
             Job::VetKdSampleGStep {
                 call_id,
                 decision,
@@ -361,13 +363,13 @@ impl WorkerNetwork {
                 if live.vetkd_sample_g.len() >= MAX_CONCURRENT_SAMPLE_G_SESSIONS {
                     return Err("WORKER_VETKD_BUSY".into());
                 }
-                // Release every background link before reusing the fixed
-                // endpoint. Even a finished pool task may contain a live actor.
-                live.pool = None;
-                let prepared = match (prepared, live.preparation.take()) {
-                    (Some(digest), Some(work)) => Some(work.take(digest, v.data.epoch)?),
-                    (Some(_), None) => return Err("missing SampleG preparation".into()),
-                    (None, _) => None,
+                let prepared = match prepared {
+                    Some(digest) => Some(sample_g::Preparation::take_matching(
+                        &mut live.preparations,
+                        digest,
+                        v.data.epoch,
+                    )?),
+                    None => None,
                 };
                 let (mut mesh, session) = self.sample_g_mesh(v, &auth, decision)?;
                 let (state, _, _, msg) = v

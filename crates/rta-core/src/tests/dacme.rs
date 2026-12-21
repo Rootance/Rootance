@@ -323,10 +323,41 @@ fn test_http_acme_dacme_filters_by_dacme_attestor_pks_and_fails_closed() {
     assert_eq!(c, 403, "rotated attestor set must block finalize: {b}");
     assert!(b.contains("0/5 dACME attestor confirmations"), "{b}");
 
-    // 4. Gateway `/pki/vetkd/derive` also rejects `next_vetkd_session >= VETKD_BASE_SESSION_LIMIT`.
+    // 4. Gateway `/pki/vetkd/derive` supports `Idempotency-Key` (`0` duplicate Gas on retry,
+    //    `409` on parameter mismatch) and `Prefer: respond-async` (`202 -> GET -> 200`), and
+    //    rejects `next_vetkd_session >= VETKD_BASE_SESSION_LIMIT`.
+    let http_req_headers =
+        |method: &str, path: &str, extra: &[(&str, &str)], body: &[u8]| -> (u16, String, String) {
+            let mut s = TcpStream::connect(gw_addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+            let mut req = format!(
+                "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/jose+json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                method, path, gw_addr, body.len()
+            );
+            for (hk, hv) in extra {
+                req.push_str(&format!("{hk}: {hv}\r\n"));
+            }
+            req.push_str("\r\n");
+            s.write_all(req.as_bytes()).unwrap();
+            s.write_all(body).unwrap();
+            s.flush().unwrap();
+            let mut raw = Vec::new();
+            s.read_to_end(&mut raw).unwrap();
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let (hdrs, resp_body) = text.split_once("\r\n\r\n").unwrap();
+            let code: u16 = hdrs
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            (code, hdrs.to_string(), resp_body.to_string())
+        };
     {
         let mut st = shared_st.lock().unwrap();
-        st.next_vetkd_session = crate::p2p_node::VETKD_BASE_SESSION_LIMIT;
         let aid = *st.accounts.keys().next().unwrap();
         st.chain.faucet_credit_devnet(aid, None, 0, 500 * MICRO_QTN, 2_000).unwrap();
     }
@@ -342,7 +373,92 @@ fn test_http_acme_dacme_filters_by_dacme_attestor_pks_and_fails_closed() {
         "transport_public_key": tpk,
     }))
     .unwrap();
-    let (c, _, b) = http_req("POST", "/pki/vetkd/derive", &sign_jws("/pki/vetkd/derive", Some(&kid), Some(&vbody)));
+    let gas_before = shared_st.lock().unwrap().chain.accounts[&aid].total_gas();
+
+    // Async `Prefer: respond-async` returns `202 Accepted` immediately and resolves to `200 OK` on poll.
+    let (c1, h1, b1_init) = http_req_headers(
+        "POST",
+        "/pki/vetkd/derive",
+        &[("Prefer", "respond-async"), ("Idempotency-Key", "idem-k1-001")],
+        &sign_jws("/pki/vetkd/derive", Some(&kid), Some(&vbody)),
+    );
+    assert!(c1 == 202 || c1 == 200, "async derive must be accepted: {c1} {b1_init}");
+    let poll_loc = h1
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("location").then(|| v.trim().to_string())
+        })
+        .expect("Location header on /pki/vetkd/derive");
+
+    let mut completed_body = (c1 == 200).then_some(b1_init);
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    while completed_body.is_none() && std::time::Instant::now() < deadline {
+        let (cg, _, bg) = http_req_headers("GET", &poll_loc, &[], b"");
+        if cg == 200 {
+            completed_body = Some(bg);
+            break;
+        }
+        assert_eq!(cg, 202, "expected 202 while pending: {bg}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let b1 = completed_body.expect("async /pki/vetkd/derive job must resolve to 200 OK");
+    let gas_after_first = shared_st.lock().unwrap().chain.accounts[&aid].total_gas();
+    assert_eq!(
+        gas_before - gas_after_first,
+        crate::chain_kernel::GAS_COST_PQ_VETKD
+    );
+
+    // Synchronous retry with fresh ACME nonce + identical Idempotency-Key & payload -> 200 OK, 0 extra Gas!
+    let (c2, h2, b2) = http_req_headers(
+        "POST",
+        "/pki/vetkd/derive",
+        &[("Idempotency-Key", "idem-k1-001")],
+        &sign_jws("/pki/vetkd/derive", Some(&kid), Some(&vbody)),
+    );
+    assert_eq!(c2, 200, "idempotent replay must succeed: {b2}");
+    assert_eq!(b1, b2, "idempotent replay must return exact cached share");
+    assert!(
+        h2.to_ascii_lowercase()
+            .contains("x-vetkd-idempotent-replay: true"),
+        "expected X-VetKd-Idempotent-Replay header: {h2}"
+    );
+    assert_eq!(
+        shared_st.lock().unwrap().chain.accounts[&aid].total_gas(),
+        gas_after_first,
+        "idempotent replay must charge 0 additional Gas"
+    );
+
+    // Reusing the same Idempotency-Key with a different payload MUST return 409 Conflict!
+    let vbody_conflict = serde_json::to_string(&serde_json::json!({
+        "identity_suffix": "k2-different",
+        "transport_public_key": tpk,
+    }))
+    .unwrap();
+    let (cc, _, bc) = http_req_headers(
+        "POST",
+        "/pki/vetkd/derive",
+        &[("Idempotency-Key", "idem-k1-001")],
+        &sign_jws("/pki/vetkd/derive", Some(&kid), Some(&vbody_conflict)),
+    );
+    assert_eq!(cc, 409, "mismatched Idempotency-Key reuse must fail 409: {bc}");
+    assert!(bc.contains("VETKD_IDEMPOTENCY_KEY_CONFLICT"), "{bc}");
+
+    {
+        let mut st = shared_st.lock().unwrap();
+        st.next_vetkd_session = crate::p2p_node::VETKD_BASE_SESSION_LIMIT;
+    }
+    let (tpk_lim, _) = generate_transport_keypair(&mut rng);
+    let vbody_lim = serde_json::to_string(&serde_json::json!({
+        "identity_suffix": "k4-limit",
+        "transport_public_key": tpk_lim,
+    }))
+    .unwrap();
+    let (c, _, b) = http_req(
+        "POST",
+        "/pki/vetkd/derive",
+        &sign_jws("/pki/vetkd/derive", Some(&kid), Some(&vbody_lim)),
+    );
     assert_eq!(c, 500, "expected session overflow rejection: {b}");
     assert!(b.contains("VETKD_SESSION_SPACE_EXHAUSTED"), "{b}");
     assert!(shared_st.lock().unwrap().inflight_vetkd_gas.values().all(|&g| g == 0));

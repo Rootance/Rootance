@@ -232,7 +232,7 @@ fn setup_2_of_4_l2_committee(
         .bootstrap_committee_epoch(CommitteeEpochState {
             key_slot: ThresholdKeySlot::VetKd,
             epoch: 1,
-            threshold: 2,
+            threshold: 3,
             public_key_bytes: ByteBuf::from(mpk_cbor),
             members,
             share_commitments: share_coms,
@@ -262,7 +262,7 @@ fn handover_key(
     let (tpk, tsk) = derive_public_transport_keypair(chain, &scope, &identity);
     let (outputs, _) = derive_quorum_encrypted_vetkd_shares(
         &dedicated,
-        &[1, 2],
+        &[1, 2, 3],
         901,
         slot,
         &scope,
@@ -272,7 +272,7 @@ fn handover_key(
         rng,
     )
     .unwrap();
-    let agg = aggregate_encrypted_vetkd_shares(&outputs, 2).unwrap();
+    let agg = aggregate_encrypted_vetkd_shares(&outputs, 3).unwrap();
     let key =
         client_recover_and_verify_identity_key(&shares[&1].mpk, &tsk, &scope, &identity, &agg)
             .unwrap();

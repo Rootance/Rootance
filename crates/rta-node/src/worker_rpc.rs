@@ -85,6 +85,10 @@ pub struct ProofBundle {
     pub proofs: BTreeMap<Id, VerifiableStateProof>,
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Cbor)]
 pub enum Job {
     ApproveTest {
@@ -105,10 +109,16 @@ pub enum Job {
         #[cbor(key = 56)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         master_key_id: Option<Id>,
+        #[cbor(key = 8)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        participants: Vec<u32>,
     },
     PrepareSampleG {
         #[cbor(key = 3)]
         signers: Vec<u32>,
+        #[cbor(key = 62)]
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        seq: u64,
     },
     RunVetKdSampleG {
         #[cbor(key = 25)]
@@ -565,7 +575,7 @@ pub enum ReconcileOutcome {
 #[derive(Default)]
 struct Session {
     pool: Option<pool::PendingPool>,
-    preparation: Option<sample_g::Preparation>,
+    preparations: std::collections::VecDeque<sample_g::Preparation>,
     rejected: Option<(u64, u64, Id, Id, Vec<Attestation>)>,
     prep: BTreeMap<(u64, u32), (Hash, Prepared, usize, Mesh)>,
     inbox: Option<(u64, Inbox, ByteArray<64>)>,

@@ -142,7 +142,7 @@ fn key_scoped_timelock_utc_archive_isolation_and_replay() {
     let prf = setup_pairwise_prf_network(4, &mut rng);
     let (k1_mpk, k1_shares) = run_pq_vetkd_dkg_with_rho(
         1,
-        2,
+        3,
         &[1, 2, 3, 4],
         4,
         &prf,
@@ -202,7 +202,7 @@ fn key_scoped_timelock_utc_archive_isolation_and_replay() {
     let ready_digest =
         Chain::vetkd_master_readiness_digest(&chain.chain_id, &k1_rec).unwrap();
     let mut ready_sigs = BTreeMap::new();
-    for nid in [1u32, 2] {
+    for nid in [1u32, 2, 3, 4] {
         let (_, sk) = ml_dsa_65::KG::keygen_from_seed(&l2_seeds[&nid]);
         ready_sigs.insert(
             nid,
@@ -260,7 +260,7 @@ fn key_scoped_timelock_utc_archive_isolation_and_replay() {
                          r: &mut ChaCha20Rng| {
         let (enc_shares, _) = derive_quorum_encrypted_vetkd_shares(
             shares,
-            &[1, 2],
+            &[1, 2, 3],
             sid,
             1,
             &canister_scope,
@@ -270,7 +270,7 @@ fn key_scoped_timelock_utc_archive_isolation_and_replay() {
             r,
         )
         .unwrap();
-        let agg = aggregate_encrypted_vetkd_shares(&enc_shares, 2).unwrap();
+        let agg = aggregate_encrypted_vetkd_shares(&enc_shares, 3).unwrap();
         let sk = client_recover_and_verify_identity_key(
             mpk,
             &tsk,

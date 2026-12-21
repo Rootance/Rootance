@@ -459,7 +459,24 @@ impl Chain {
                         {
                             return Err("MASTER_NOT_READY".into());
                         }
-                        let tpk = transport.resolve_legacy(&self.chain_id, scope, sub_identity)?;
+                        let tpk = transport.resolve_with(
+                            &self.chain_id,
+                            scope,
+                            sub_identity,
+                            |tpk_id| match staged
+                                .maps
+                                .beacon_entries
+                                .get(&crate::state_delta::registered_tpk_state_key(tpk_id))
+                            {
+                                Some(
+                                    crate::state_delta::BeaconNamespaceEntry::RegisteredTransportKey {
+                                        tpk,
+                                        ..
+                                    },
+                                ) => Some(tpk.as_ref().clone()),
+                                _ => None,
+                            },
+                        )?;
                         if let Some(key) = registered_key {
                             let rec = Self::validate_extraction(
                                 staged.maps.masters.get(&key).ok_or("UNKNOWN_MASTER")?,
@@ -500,7 +517,40 @@ impl Chain {
                                     )),
                                 _ => true,
                             };
-                            registered_hold = Some(rec.funding(scope, public && first_pulse)?);
+                            let res_key =
+                                crate::state_delta::vetkd_reservation_state_key(&key, &tx.sender);
+                            let reserved_count = if !public {
+                                match staged.maps.beacon_entries.get(&res_key) {
+                                    Some(
+                                        crate::state_delta::BeaconNamespaceEntry::VetKdUseReservation {
+                                            reserved_uses,
+                                            ..
+                                        },
+                                    ) if *reserved_uses > 0 => Some(*reserved_uses),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(rem) = reserved_count {
+                                rec.purpose.check_scope(scope)?;
+                                if rem == 1 {
+                                    staged.maps.beacon_entries.remove(&res_key);
+                                } else {
+                                    staged.maps.beacon_entries.insert(
+                                        res_key,
+                                        crate::state_delta::BeaconNamespaceEntry::VetKdUseReservation {
+                                            master_key_id: ByteArray::new(key),
+                                            owner: tx.sender,
+                                            reserved_uses: rem - 1,
+                                        },
+                                    );
+                                }
+                                tx_dirty.beacon_entries.insert(res_key);
+                                registered_hold = Some(crate::threshold::RegisteredHold::Targeted);
+                            } else {
+                                registered_hold = Some(rec.funding(scope, public && first_pulse)?);
+                            }
                         }
                         tx.payload = SystemPrimitivePayload::DeriveVetKdIdentityKey {
                             app_read_deps: app_read_deps.clone(),
@@ -918,6 +968,8 @@ impl Chain {
             }
             SystemPrimitivePayload::SubmitBeaconSeed { .. }
             | SystemPrimitivePayload::AnchorTimestampDigest { .. }
+            | SystemPrimitivePayload::RegisterVetKdTransportKey { .. }
+            | SystemPrimitivePayload::ReserveVetKdUse { .. }
             | SystemPrimitivePayload::ReplenishVetKdPerturbationPool { .. }
             | SystemPrimitivePayload::ChallengeDeliveredVetKd { .. }
             | SystemPrimitivePayload::SubmitVetKdDisputeProof { .. }

@@ -45,14 +45,26 @@ pub enum TransportKeyRef {
     },
 }
 
+/// Computes the canonical 32-byte content-addressed handle `tpk_id` for a registered
+/// [`PqTransportPublicKey`] under `NS_TPK` (`TransportKeyRef::Registered`).
+pub fn compute_transport_key_id(tpk: &PqTransportPublicKey) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"QTN-VETKD-TPK-ID-V1|");
+    h.update(*tpk.rho_tpk);
+    h.update((tpk.b_tpk_packed.len() as u64).to_be_bytes());
+    h.update((**tpk.b_tpk_packed).as_slice());
+    h.finalize()
+}
+
 impl TransportKeyRef {
-    /// Resolve the legacy-compatible transport encoding after authenticating the signed request.
-    /// The order and its extraction proof bind the selected master independently.
-    pub fn resolve_legacy(
+    /// Resolve the transport public key using an optional on-chain `NS_TPK` lookup closure
+    /// for [`TransportKeyRef::Registered`].
+    pub fn resolve_with(
         &self,
         chain: &str,
         scope: &VetKdIdentityScope,
         suffix: &str,
+        lookup: impl FnOnce(&[u8; 32]) -> Option<PqTransportPublicKey>,
     ) -> Result<PqTransportPublicKey, String> {
         let (tag, identity) = scope.extraction_input(chain, suffix)?;
         match self {
@@ -69,9 +81,29 @@ impl TransportKeyRef {
                 tpk.validate()?;
                 Ok(tpk.clone())
             }
-            Self::Registered { .. } => Err("UNKNOWN_TRANSPORT_KEY".into()),
+            Self::Registered { tpk_id }
+                if !matches!(scope, VetKdIdentityScope::BeaconRound { .. }) =>
+            {
+                let tpk = lookup(tpk_id).ok_or_else(|| "UNKNOWN_TRANSPORT_KEY".to_string())?;
+                if compute_transport_key_id(&tpk) != **tpk_id {
+                    return Err("TRANSPORT_KEY_ID_MISMATCH".into());
+                }
+                tpk.validate()?;
+                Ok(tpk)
+            }
             _ => Err("KEY_SCOPE_MISMATCH".into()),
         }
+    }
+
+    /// Resolve the legacy-compatible transport encoding after authenticating the signed request.
+    /// The order and its extraction proof bind the selected master independently.
+    pub fn resolve_legacy(
+        &self,
+        chain: &str,
+        scope: &VetKdIdentityScope,
+        suffix: &str,
+    ) -> Result<PqTransportPublicKey, String> {
+        self.resolve_with(chain, scope, suffix, |_| None)
     }
 }
 
