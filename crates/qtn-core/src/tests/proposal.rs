@@ -212,6 +212,187 @@ fn test_wave_l1_1_single_pass_propose_filter_savepoint_and_gateway_order_exhaust
 }
 
 #[test]
+fn test_filtered_proposal_recorded_journal_order_fails_closed() {
+    let mut rng = ChaCha20Rng::seed_from_u64(4042);
+    let (mut chain, _) = boot_headless_test_chain();
+    let chain_id = chain.chain_id.clone();
+
+    let (alice_pk, alice_sk) = keygen_ml_dsa_65(&mut rng);
+    let alice_pk_bytes = alice_pk.into_bytes();
+    let alice = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &alice_pk_bytes, 0);
+    let alice_open = test_faucet_opening(
+        &chain_id,
+        alice,
+        "alice-pq",
+        &alice_pk_bytes,
+        &alice_sk,
+        true,
+    );
+
+    let (bob_pk, bob_sk) = keygen_ml_dsa_65(&mut rng);
+    let bob_pk_bytes = bob_pk.into_bytes();
+    let bob = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &bob_pk_bytes, 0);
+    let bob_open = test_faucet_opening(&chain_id, bob, "bob-pq", &bob_pk_bytes, &bob_sk, true);
+
+    chain
+        .apply_system_op(crate::system_ops::SystemOp::FaucetCredit {
+            account: alice,
+            opening: Some(alice_open),
+            add_bond_uqtn: 10 * MICRO_QTN,
+            add_liquid_uqtn: 100 * MICRO_QTN,
+            add_gas: 51,
+        })
+        .unwrap();
+    chain
+        .apply_system_op(crate::system_ops::SystemOp::FaucetCredit {
+            account: bob,
+            opening: Some(bob_open),
+            add_bond_uqtn: 0,
+            add_liquid_uqtn: 100 * MICRO_QTN,
+            add_gas: 1,
+        })
+        .unwrap();
+    chain
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
+        .unwrap();
+
+    let next_h = chain.height + 1;
+    let next_ts = chain.last_block_timestamp_ms + 2_000;
+    let tx1 = crate::chain_kernel::sign_passkey_tx_for_chain(
+        &chain_id,
+        alice,
+        "alice-pq",
+        1,
+        SystemPrimitivePayload::TransferGas {
+            to: bob,
+            amount: 50,
+        },
+        Some(&alice_sk),
+        None,
+    );
+
+    let (tpk, _tsk) = generate_transport_keypair(&mut rng);
+    let ct = pq_vetkd_encrypt(
+        &chain.vetkd_mpk,
+        &compute_kernel_vetkd_scope("dmsg-vault"),
+        &format!("{alice}:inbox"),
+        b"secret-key-material",
+        &mut rng,
+    );
+    let order_req = crate::chain_kernel::sign_passkey_tx_for_chain(
+        &chain_id,
+        alice,
+        "alice-pq",
+        2,
+        SystemPrimitivePayload::CallAppVaultDerive {
+            identity_suffix: "inbox".into(),
+            ciphertext: ct,
+            tpk,
+        },
+        Some(&alice_sk),
+        None,
+    );
+    let paid_order = crate::threshold::GatewayOrder {
+        request: order_req.clone(),
+        fee: Some(crate::chain_kernel::sign_passkey_tx_for_chain(
+            &chain_id,
+            bob,
+            "bob-pq",
+            1,
+            SystemPrimitivePayload::AuthorizeThresholdFee {
+                order_digest: order_req.signing_digest().into(),
+                max_gas: 50,
+                valid_until: next_h,
+            },
+            Some(&bob_sk),
+            None,
+        )),
+    };
+    let unpaid_order = crate::threshold::GatewayOrder {
+        request: order_req,
+        fee: None,
+    };
+
+    let randao = headless_gateway_randao(&chain);
+
+    // 1. A valid pre-recorded journal order executes once without duplication and matches strict verify.
+    let paid_op = crate::system_ops::SystemOp::EnqueueGatewayOrder {
+        order: paid_order,
+    };
+    chain.pending_system_ops.push(paid_op.clone());
+    let pre_ok_root = chain.v8_state_root();
+    let outcome = chain
+        .prepare_simplex_block_filtered_with_randao(
+            AccountId::GATEWAY_PROPOSER,
+            next_h,
+            next_ts,
+            1,
+            [0xAC; 32],
+            Some(randao),
+            vec![],
+            vec![],
+            vec![],
+            vec![tx1.clone()],
+            true,
+        )
+        .expect("valid pre-recorded journal order must succeed in filtered proposal");
+    assert_eq!(chain.v8_state_root(), pre_ok_root);
+    assert_eq!(chain.pending_system_ops, vec![paid_op.clone()]);
+    assert!(outcome.rejected_order_digests.is_empty());
+    assert_eq!(outcome.prepared.system_ops(), &[paid_op]);
+    let accepted_ops = outcome.prepared.system_ops().to_vec();
+    let accepted_txs = outcome.accepted_txs.clone();
+    let (filtered_blk, _) = outcome.prepared.seal_standalone(&chain_id, None).unwrap();
+
+    chain.pending_system_ops.clear();
+    let strict_prep = chain
+        .prepare_simplex_block_speculative_with_randao(
+            AccountId::GATEWAY_PROPOSER,
+            next_h,
+            next_ts,
+            1,
+            [0xAC; 32],
+            Some(randao),
+            accepted_ops,
+            accepted_txs,
+            true,
+        )
+        .expect("strict verification must accept filtered proposal with pre-recorded order");
+    let (strict_blk, _) = strict_prep.seal_standalone(&chain_id, None).unwrap();
+    assert_eq!(filtered_blk.state_root, strict_blk.state_root);
+    assert_eq!(filtered_blk.header_hash(), strict_blk.header_hash());
+
+    // 2. A failing pre-recorded journal order must fail closed rather than stay sealed unexecuted.
+    let unpaid_op = crate::system_ops::SystemOp::EnqueueGatewayOrder {
+        order: unpaid_order,
+    };
+    chain.pending_system_ops = vec![unpaid_op.clone()];
+    let pre_err_root = chain.v8_state_root();
+    let err = chain
+        .prepare_simplex_block_filtered_with_randao(
+            AccountId::GATEWAY_PROPOSER,
+            next_h,
+            next_ts,
+            1,
+            [0xAD; 32],
+            Some(randao),
+            vec![],
+            vec![],
+            vec![],
+            vec![tx1],
+            true,
+        )
+        .err()
+        .expect("failing pre-recorded journal order must abort filtered proposal");
+    assert!(
+        err.starts_with("INSUFFICIENT_GAS"),
+        "unexpected error for failing pre-recorded journal order: {err}"
+    );
+    assert_eq!(chain.v8_state_root(), pre_err_root);
+    assert_eq!(chain.pending_system_ops, vec![unpaid_op]);
+}
+
+#[test]
 fn test_wave_l1_1_thousand_mldsa65_txs_single_pass_parallel_filter_and_strict_parity() {
     let mut rng = ChaCha20Rng::seed_from_u64(20261216);
     let (mut chain, _) = boot_headless_test_chain();

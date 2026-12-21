@@ -141,6 +141,8 @@ impl QuantumTrustChain {
             let pv = preverified_inputs.as_ref().map(|v| &v[input_idx]);
             let is_filtering = filter_ctx.is_some();
             let is_user_tx = input_idx < user_count;
+            let is_candidate = is_user_tx || input_idx >= candidate_order_start;
+            let filterable = is_filtering && is_candidate;
             let expected_nonce_at_attempt = staged
                 .maps
                 .accounts
@@ -151,8 +153,7 @@ impl QuantumTrustChain {
                 .map(|p| p.tx_digest)
                 .unwrap_or_else(|| tx.signing_digest());
 
-            let tx_for_record =
-                (is_user_tx || input_idx >= candidate_order_start).then(|| tx.clone());
+            let tx_for_record = is_candidate.then(|| tx.clone());
             let cred_mutated_accounts: Option<[Option<AccountId>; 2]> = match &tx.payload {
                 SystemPrimitivePayload::RotateOrAddPasskey { .. }
                 | SystemPrimitivePayload::SetGuardianRecovery { .. }
@@ -196,7 +197,7 @@ impl QuantumTrustChain {
 
             let prev_newly_queued_len = staged.queued.len();
             let step_res =
-                staged.attempt(is_filtering, tx, |staged, mut tx| {
+                staged.attempt(filterable, tx, |staged, mut tx| {
                     let mut tx_dirty = DirtyStateTracker::default();
                     // A parent signature cache is not evidence under a newly delivered roster.
                     if syscall_kind == Some(true)
@@ -809,7 +810,7 @@ impl QuantumTrustChain {
                     }
                 }
                 Err(err) => {
-                    if !is_filtering {
+                    if !filterable {
                         return Err(err);
                     }
                     if let Some(ref mut fc) = filter_ctx {
