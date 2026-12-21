@@ -1159,7 +1159,7 @@ def main():
         tl_sk_path = os.path.join(cli_tmp, "tl_key.sk.cbor")
         tl_pub_json_path = os.path.join(cli_tmp, "tl_public.json")
         tl_dec_path = os.path.join(cli_tmp, "tl_recovered.bin")
-        tl_plain_bytes = b"quantumtrust-utc-timelock-sealed-bid-v1\x00\xff"
+        tl_plain_bytes = b"rootance-utc-timelock-sealed-bid-v1\x00\xff"
         open(tl_plain_path, "wb").write(tl_plain_bytes)
         tl_enc = json.loads(
             run_cli(
@@ -1239,7 +1239,7 @@ def main():
 
         tsa_doc_path = os.path.join(cli_tmp, "tsa_contract.bin")
         tsa_tok_path = os.path.join(cli_tmp, "tsa_token.json")
-        open(tsa_doc_path, "wb").write(b"QuantumTrust post-quantum timestamped artifact 2026")
+        open(tsa_doc_path, "wb").write(b"Rootance post-quantum timestamped artifact 2026")
         tsa_tok = json.loads(
             run_cli("beacon", "tsa", "--url", BASE_URL, "--key", alice_k, "--file", tsa_doc_path, "--out", tsa_tok_path)
         )

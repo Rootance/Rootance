@@ -548,7 +548,6 @@ impl Chain {
                 staged.maps.cert_owners.insert(serial_be.clone(), tx.sender);
                 tx_dirty.certs.insert(smt_key);
                 tx_dirty.ct_events.push(new_rec.clone());
-                let (cdp, aia) = staged.accounting.issuer_urls();
                 let mut spec = crate::orders::AuthorizedOrderSpec {
                     issuer_country: self.ica_dn.country.clone(),
                     issuer_org: self.ica_dn.organization.clone(),
@@ -570,8 +569,8 @@ impl Chain {
                     email_sans,
                     registration: new_rec,
                     tx_index: tx_index as u64,
-                    cdp: cdp.into(),
-                    aia: aia.into(),
+                    cdp: crate::pki_chain::DEFAULT_PUBLIC_CRL_URL.into(),
+                    aia: crate::pki_chain::DEFAULT_PUBLIC_ICA_URL.into(),
                     authorization_digest: ByteArray::new(
                         crate::pki_chain::compute_dacme_evidence_digest(&dacme_attestations)?,
                     ),

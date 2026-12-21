@@ -53,10 +53,10 @@ pub struct IdentityRegistration {
 
 pub type IdentityRegistry = BTreeMap<String, IdentityRegistration>;
 
-/// Both schemes use a case-sensitive Base64URL authority. Keep the spelling
+/// `rta://` uses a case-sensitive Base64URL authority. Keep the spelling
 /// intact because the complete URI is a registry key and a vetKD scope.
 pub(crate) fn is_account_scheme(scheme: &str) -> bool {
-    matches!(scheme, "rta" | "qtn")
+    scheme == "rta"
 }
 
 /// Parses and classifies an identity URI. Rejects anything ambiguous: uppercase schemes or hosts,
@@ -281,7 +281,7 @@ where
         IdentityAuthority::Account(owner) => {
             if has_extra_dns_evidence {
                 return Err(
-                "VETKD_UNEXPECTED_DACME_EVIDENCE: account-scoped URI does not accept DNS attestations"
+                    "VETKD_UNEXPECTED_DACME_EVIDENCE: account-scoped URI does not accept DNS attestations"
                         .into(),
                 );
             }
@@ -368,7 +368,6 @@ mod tests {
             "did:web:",
             "agent://a b/x",
             "rta://not-an-account/x",
-            "qtn://not-an-account/x",
         ] {
             assert!(classify_identity_uri(bad).is_err(), "{bad} must be rejected");
         }
@@ -417,30 +416,28 @@ mod tests {
         })
         .is_ok());
         let certs = BTreeMap::new();
-        for scheme in ["rta", "qtn"] {
-            let scoped = format!("{scheme}://{alice}/agent");
-            assert!(authorize_identity_claim(&reg, &scoped, alice, |_| panic!()).is_ok());
-            assert!(
-                authorize_identity_claim(&reg, &scoped, mallory, |_| panic!())
-                    .unwrap_err()
-                    .contains("IDENTITY_ACCOUNT_SCOPE_MISMATCH")
-            );
-            let extract = |who| {
-                authorize_vetkd_verified_domain_extraction(
-                    &reg,
-                    &certs,
-                    &scoped,
-                    who,
-                    1,
-                    false,
-                    |_| panic!(),
-                )
-            };
-            assert_eq!(extract(alice), Ok(IdentityAuthority::Account(alice)));
-            assert!(extract(mallory)
+        let scoped = format!("rta://{alice}/agent");
+        assert!(authorize_identity_claim(&reg, &scoped, alice, |_| panic!()).is_ok());
+        assert!(
+            authorize_identity_claim(&reg, &scoped, mallory, |_| panic!())
                 .unwrap_err()
-                .contains("IDENTITY_ACCOUNT_SCOPE_MISMATCH"));
-        }
+                .contains("IDENTITY_ACCOUNT_SCOPE_MISMATCH")
+        );
+        let extract = |who| {
+            authorize_vetkd_verified_domain_extraction(
+                &reg,
+                &certs,
+                &scoped,
+                who,
+                1,
+                false,
+                |_| panic!(),
+            )
+        };
+        assert_eq!(extract(alice), Ok(IdentityAuthority::Account(alice)));
+        assert!(extract(mallory)
+            .unwrap_err()
+            .contains("IDENTITY_ACCOUNT_SCOPE_MISMATCH"));
         assert!(uri_authority_within(
             "spiffe://gw-1.dmsg.net/agent",
             &["gw-1.dmsg.net".to_string()]

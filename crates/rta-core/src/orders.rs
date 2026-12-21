@@ -348,7 +348,6 @@ fn type_specific_identity_and_serial_domains() {
     for x in [1, 2] {
         let id = crate::account_id::AccountId::from([x; 16]);
         uri.push(format!("rta://{id}/User"));
-        uri.push(format!("qtn://{id}/User"));
     }
     let original = uri[2..].to_vec();
     canonical_sans(&mut dns, &mut email, &mut uri).unwrap();

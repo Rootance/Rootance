@@ -59,9 +59,8 @@ const VAULT_MAGIC: &[u8; 8] = b"QTNVLT21";
 const VAULT_FORMAT_VERSION: u16 = 27;
 const VAULT_HEADER_LEN: usize = 8 + 2 + 16 + 12; // magic + version + salt + nonce = 38 B
 pub const VAULT_KDF_ROUNDS: u32 = 100_000;
-/// Partition prefix of the `rta-signer` vault, nonce WAL and slot stores. It names existing
-/// on-disk partitions, so it keeps its original spelling independent of the binary name.
-pub const SIGNER_PARTITION_PREFIX: &str = "qtn-signer";
+/// Partition prefix of the `rta-signer` vault, nonce WAL and slot stores.
+pub const SIGNER_PARTITION_PREFIX: &str = "rta-signer";
 /// Production RFC 9106 Argon2id memory parameter (`65,536 KiB` = `64 MiB`, `X-03`).
 pub const VAULT_ARGON2_M_COST_KIB: u32 = 65_536;
 /// Production RFC 9106 Argon2id time cost (`3` passes over 64 MiB memory, `X-03`).

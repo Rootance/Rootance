@@ -96,34 +96,6 @@ fn four_validator_setup(seed: u8) -> (GenesisTemplate, Vec<MlDsa65SimplexScheme>
     (template, schemes)
 }
 
-#[test]
-fn devnet_issuer_policy_separates_genesis_and_preserves_legacy_replay() {
-    let (mut template, _) = four_validator_setup(54);
-    let new_digest = template.genesis_digest();
-    let new = template.genesis_snapshot.clone();
-    let current = template.instantiate_chain(&new).unwrap();
-    assert_eq!(current.ica_dn.organization, "Rootance Authority");
-    template
-        .genesis_snapshot
-        .threshold_accounting
-        .rootance_issuer_urls = false;
-    assert_ne!(template.genesis_digest(), new_digest);
-    assert_eq!(
-        template.genesis_digest(),
-        Sha256::hash(&[
-            b"QTN-SIMPLEX-GENESIS-V1|",
-            template.chain_id.as_bytes(),
-            new.last_block_header_hash.as_ref(),
-        ])
-    );
-    assert!(template.instantiate_chain(&new).is_err());
-    let old = template
-        .instantiate_chain(&template.genesis_snapshot)
-        .unwrap();
-    assert_eq!(old.ica_dn.organization, "QuantumTrust Network");
-    assert_eq!(old.ica_dn.common_name, "QuantumTrust ICA");
-}
-
 /// A Simplex finalization of `block` signed by validators `0..3` (a 3-of-4 quorum).
 fn finalization_certificate(
     schemes: &[MlDsa65SimplexScheme],

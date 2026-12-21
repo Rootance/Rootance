@@ -290,14 +290,14 @@ fn restored_genesis_uses_the_signed_ca_names_and_checks_the_issuer() {
     let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[11; 32]);
     let root_pk = pk.into_bytes();
     let ica_pk = ml_dsa_65::KG::keygen_from_seed(&[12; 32]).0.into_bytes();
-    // Pre-rename CA names: a restored gateway must keep what its certificates sign.
+    // Names other than genesis_dns(): a restored gateway must keep what its certificates sign.
     let name = |cn: &str| DistinguishedName {
         country: "SG".into(),
-        organization: "QuantumTrust Authority".into(),
+        organization: "Example Authority".into(),
         common_name: cn.into(),
     };
-    let root = name("QuantumTrust Root G1");
-    let ica = name("QuantumTrust Issuing CA G1");
+    let root = name("Example Root G1");
+    let ica = name("Example Issuing CA G1");
     let signed = |issuer, subject, subject_pk, profile| {
         let tbs = build_tbs_certificate_der(&TbsCertParams {
             serial_be: vec![7; 16],

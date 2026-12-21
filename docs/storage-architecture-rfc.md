@@ -55,7 +55,7 @@ flowchart TB
 
 HeadMeta reads legacy single-value anchors at `U64(3,0)`. Above 1 MiB, new writes store `MAUX` and a big-endian 32-bit total length at that key, with chunks starting at `U64(3,1)`. Chunks are at most 1 MiB each, with a 64 MiB total limit. The same sync removes surplus chunks. Recovery truncates the MTC journal to the committed ordinal, replays the suffix from the anchor and updates the dual marker after checking leaf count and root. Each generation reads `append.wal` frame by frame. Vault metadata `U64(0,6)` holds the encrypted pending pool. Optional stored transcript key 8 records the epoch threshold.
 
-On restart the standalone gateway verifies the saved root and issuing CA signatures, committee public keys and issuer names. It reuses the signed subject names for new certificates and CRLs. `Accounting` key 11 selects the threshold certificate URLs. It remains absent when re-encoding an older snapshot, preserving the original state commitment.
+On restart the standalone gateway verifies the saved root and issuing CA signatures, committee public keys and issuer names. It reuses the signed subject names for new certificates and CRLs.
 
 ### 2.2 Retired Legacy Structures & Three-Root Header Convergence
 

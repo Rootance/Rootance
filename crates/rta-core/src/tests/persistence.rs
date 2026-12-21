@@ -119,7 +119,7 @@ fn test_persistent_cbor_and_wal_restart_preserves_ca_accounts_and_state() {
                 st.chain.beacon_window_slots,
                 crate::chain_kernel::DEFAULT_STRONG_BEACON_WINDOW_SLOTS
             );
-            // Reproduce the pre-rename gateway's block-based beacon configuration.
+            // A committed block-cadence window must survive a restart unchanged.
             st.chain.beacon_window_slots = 0;
             let u_open = test_faucet_opening_with_nonce(
                 &st.chain.chain_id,

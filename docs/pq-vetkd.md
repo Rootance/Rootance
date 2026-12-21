@@ -76,7 +76,7 @@ Suppose you are building an encrypted cloud vault, an autonomous AI agent secret
 | **`AppStateGuarded`** | `chain:<chain_id>\|app:self:<AccountId>:<slug>:<instance>:<policy>` | Senders with the verified active identity MPK | Callers authorized by the [QVSP read guard](qvsp-reference.md#guarded-key-extraction) using Simplex and private transport | Team documents |
 | **`BeaconRound`** | `"chain:<chain_id>\|beacon-round:<round>"` (default sub-identity `"seed"`) | Certified L1 validators (`beacon_l1_validators`, `>= 10 QTN` bond) submitting encrypted 32 B entropy seeds to `NS_BEACON_BUF` | **Consensus-only (`0 Gas` automatic syscall)** using deterministic public transport keypair `tpk_pub` (`derive_public_transport_keypair`); direct user transactions are rejected (`VETKD_RESERVED_BEACON_SCOPE`) | Subset-invariant post-quantum randomness beacon (`StrongBeacon`) |
 
-For an account URI in `VerifiedDomain`, use `rta://<AccountId>/...` for new identities. To open an existing envelope, keep the entire original URI, including any `qtn://` prefix. Both schemes require the named account. Changing the scheme or the case of the Base64URL ID or path changes the derivation input.
+An account URI in `VerifiedDomain` uses `rta://<AccountId>/...` and requires the named account. Changing the case of the Base64URL ID or path changes the derivation input.
 
 The [team voting tables](qvsp-reference.md#transparent-team-governance) and permanent rosters cannot be used as guarded derivation targets or dependencies. A public signaling result contains no decryption grant.
 

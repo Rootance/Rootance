@@ -270,7 +270,6 @@ fn exercise_retained_k0(app: bool) {
             vetkd_epoch_used: BTreeMap::from([(1, 1)]),
             vetkd_epoch_capacity: BTreeMap::new(),
             vetkd_policy: None,
-            rootance_issuer_urls: true,
         };
         v.checkpoint_accounting(121, [121; 32], &acc, [0x77; 32])
             .await

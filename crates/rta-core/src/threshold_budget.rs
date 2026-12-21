@@ -143,7 +143,6 @@ impl VetKdMasterRecord {
         // Signing bundle ranges and certificate history can be large and are unrelated.
         let mut usage = Accounting::genesis(*self.master_key_id);
         usage.signed_genesis = base.signed_genesis;
-        usage.rootance_issuer_urls = base.rootance_issuer_urls;
         usage.ceremonies.clone_from(&base.ceremonies);
         // Registered multi-masters (`K_1..K_16`) always carry an authoritative `MasterBudget`
         // regardless of whether legacy `K_0` opted into `base.vetkd_policy`.

@@ -26,12 +26,6 @@
 
 [组织证书订单](qvsp-reference.zh-CN.md#组织认证与证书签发)在 `AuthorizedOrderSpec` 键 23 固定声明。签名节点核对创世名录绑定、当前准入和声明的正式记录及组织集合模板，三项证明必须同根。节点独立检查用途、CAA、费用、登记项及按声明截止秒截断的 TBS。签发后仍通过证书吊销和 CRL 处理失效。
 
-### 与既有网络的兼容性
-
-新创世快照将 `Accounting` 的键 11 设为 `true`，选用 `pki.rootance.org` 的 CRL 和 CA 签发者证书地址。旧快照省略该键，继续使用 `pki.quantumtrust.network` 的原地址。两项地址都写入待签证书。验证者重放时沿用原配置，持份者签名前独立核对签名创世配置。未签名的开发网快照按此配置区分创世摘要前缀。新配置使用 `QTN-SIMPLEX-GENESIS-V2|`，旧配置保留 `QTN-SIMPLEX-GENESIS-V1|`。
-
-MPC 握手、回声许可、争议帧及争议证明沿用原有的 `qtn-` 签名上下文，签名者集合摘要也保留原前缀。具体字节见[协议常量](api-reference.md#62-state-evidence-and-transcripts)。
-
 ## 份额处理
 
 | 阶段 | 核验方式 |

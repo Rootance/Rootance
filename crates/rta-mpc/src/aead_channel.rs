@@ -39,7 +39,7 @@ pub const MLKEM768_DK_BYTES: usize = ml_kem_768::DK_LEN;
 pub const MLKEM768_CT_BYTES: usize = ml_kem_768::CT_LEN;
 pub const MLDSA65_SK_BYTES: usize = ml_dsa_65::SK_LEN;
 
-// These bytes are part of the deployed wire format, independent of crate names.
+// Fixed protocol bytes, independent of crate names.
 const HANDSHAKE_SIG_CTX: &[u8] = b"qtn-mpc-aead-hs-v3";
 const ECHO_PERMIT_SIG_CTX: &[u8] = b"qtn-mpc-echo-permit-v3";
 
@@ -1059,7 +1059,7 @@ mod tests {
         // 1. 1-RTT mutual handshake.
         let (hs1, pend1) = initiate_handshake_half("qtn-dev", 3, session, &id1, &pub2).unwrap();
         let (hs2, pend2) = initiate_handshake_half("qtn-dev", 3, session, &id2, &pub1).unwrap();
-        // Verify with the historical contexts independently of the receiving peer.
+        // Pin the signature contexts independently of the receiving peer.
         let pk1 = ml_dsa_65::PublicKey::try_from_bytes(id1.auth_pk).unwrap();
         let digest = MpcAeadHandshakeMsg::signing_transcript(
             "qtn-dev", 3, &session, 1, 2, &hs1.kem_ciphertext,

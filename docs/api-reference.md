@@ -920,7 +920,7 @@ The integer keys below are local to the named type. Wire enums follow the Rust `
 | `SystemPrimitivePayload` | `AuthorizeThresholdFee` uses 65 request signing digest, 66 maximum Gas and 67 valid-through height. `ReportThresholdFraud` uses 68 encoded `FraudEvidence`. `ProposeCommitteeRotation` uses 69 consent, required with signed genesis. `RequestThresholdX509Cert` also signs 70 leaf profile, 71 URI SANs and 72 email SANs. All six resharing actions after proposal require the exact 32-byte rotation ID at key 73 |
 | `PendingSyscallEntry` | 1 context, 2 debited account, 3 paid Gas, 4 next attempt, 5 attempt deadline, 6 previous digest, 7 signing, 8 derivation, 9 valid-through height, 10 specification, 11 fee digest, 12 CRL metadata, 13 optional test target, 14 optional `StrongBeacon` round |
 | `AuthorizedOrderSpec` | 1–4 issuer country, organization, CN and SKI, 5 entropy, 6 issue time, 7 days, 8 subject key, 9 CN, 10 DNS names, 11 registration, 12 reserved, 13 transaction index, 14 CDP, 15 AIA, 16 evidence digest, 17 TBS SHA-256, 18 CAA deadline in seconds, 19 profile, 20 URI SANs, 21 email SANs, 22 previous identity records (nullable, in URI order), optional 23 `org-order` |
-| `Accounting` | 1 master usage, 2 spent interval maps by [slot, key ID, epoch], 3 retired master usage by key ID, 4 rotation sequences, 5 signed genesis, 6 latest CRLs by issuer, 7 ceremony states by slot, 8 epoch usage, 9 epoch capacity, 10 optional vetKD policy, 11 optional Rootance issuer URL selection. Slot keys are integers 1, 2 and 3 for root, ICA and vetKD |
+| `Accounting` | 1 master usage, 2 spent interval maps by [slot, key ID, epoch], 3 retired master usage by key ID, 4 rotation sequences, 5 signed genesis, 6 latest CRLs by issuer, 7 ceremony states by slot, 8 epoch usage, 9 epoch capacity, 10 optional vetKD policy. Slot keys are integers 1, 2 and 3 for root, ICA and vetKD |
 | `CeremonyState` | 1 active epoch (0 while inactive), 2 last test sequence, 3 optional rotation pass with target and receipt digest |
 | `TestTarget` | 1 slot tag, 2 epoch, 3 optional rotation ID, 4 sequence, 5 roster root, 6 challenge, 7 key ID |
 | `TestGrant` | 1 target, 2 optional test ciphertext for vetKD, 3 member votes |
@@ -941,9 +941,7 @@ The integer keys below are local to the named type. Wire enums follow the Rust `
 - Local vault domains `VaultNonce`, `VaultDelivery`, `RetireBundle` and `QTN-THRESHOLD-21-VAULT-MATERIAL|` separate encrypted nonce and complaint records. A response requires the recipient’s signed `CiphertextDoesNotOpen` claim and the retained ciphertext path.
 - Validator channel IDs reserve 5 for resharing, 6 for signing, 7 for offline MPC and 8 for vetKD. See [the node library](../crates/rta-node/src/signer_worker.rs) for the steps requiring a new authorization.
 
-The optional `Accounting` key 11 selects threshold X.509 URLs at genesis. New chains encode `true` for `https://pki.rootance.org/crl.pem` and `https://pki.rootance.org/ica.pem`. Omission preserves the historical host `pki.quantumtrust.network` with the same paths. Keep this key absent when re-encoding legacy state. The URLs enter the pending order and its TBS digest. Signed genesis commits the selection in its snapshot. Unsigned development networks use `QTN-SIMPLEX-GENESIS-V2|` with the new URLs and retain `QTN-SIMPLEX-GENESIS-V1|` for legacy snapshots.
-
-Account authorities in `rta://` and legacy `qtn://` URIs retain their exact Base64URL spelling. The schemes share the same ownership rule and remain distinct registry keys and vetKD inputs.
+Account authorities in `rta://` URIs retain their exact Base64URL spelling. The complete URI is the registry key and the vetKD input.
 
 The byte strings for the MPC handshake, echo permit, dispute frame and dispute attestation are `qtn-mpc-aead-hs-v3`, `qtn-mpc-echo-permit-v3`, `qtn-mpc-dispute-frame-v3` and `qtn-zk-dispute-attest-v4`, respectively. The signer-set digest prefix is `qtn-signer-set-v3/`.
 

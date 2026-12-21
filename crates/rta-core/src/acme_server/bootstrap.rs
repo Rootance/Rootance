@@ -1107,8 +1107,8 @@ pub fn start_gateway_with_config(
             .max(min_next_root_bundle_id)
             .max(snap.mtc_window_id.saturating_add(16));
     } else {
-        // A zero slot window in an older snapshot selects block cadence and is
-        // committed in GLOBAL. Apply the wall-slot default only at fresh genesis.
+        // The slot window is committed in GLOBAL. Set the wall-slot default only
+        // at fresh genesis so a restart never changes the committed cadence.
         chain.beacon_window_slots = crate::chain_kernel::DEFAULT_STRONG_BEACON_WINDOW_SLOTS;
         if let Some(ref dir) = config.data_dir {
             chain.cert_registry.mtc_logs =

@@ -663,10 +663,9 @@ fn main() {
         let (wots_tx, wots_rx) = p2p_net.register(CH_LANDMARK_WOTS, quota);
 
         let mtc_tile_dir = std::path::PathBuf::from(&data_dir_display).join("mtc_tiles");
-        // The partition prefix names existing on-disk state, not the binary.
         let mut store = StorageEngine::open_with_mtc_dir(
             context.child("store"),
-            "qtn-validator",
+            "rta-validator",
             rayon.clone(),
             storage_profile,
             Some(mtc_tile_dir),
@@ -690,11 +689,6 @@ fn main() {
         match store.restore_validator_state(
             &mut restored_chain, genesis_digest_bytes, &voters, g0_import.as_deref(), g0_withdraw,
         ).await {
-            Ok(Some(_)) if restored_chain.threshold_accounting.issuer_urls()
-                != genesis_chain.threshold_accounting.issuer_urls() => {
-                eprintln!("refusing validator directory: issuer URLs differ from genesis");
-                std::process::exit(1);
-            }
             Ok(Some(anchor)) if anchor.height > 0 => {
                 if let Some(id) = restored_chain
                     .qvsp_economics()
