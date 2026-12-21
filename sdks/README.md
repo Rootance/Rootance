@@ -1,12 +1,12 @@
-# QuantumTrust Network SDKs (`sdks/`)
+# Rootance SDKs (`sdks/`)
 
-This directory holds official multi-language client and light-verifier SDKs for **QuantumTrust Network** (`AccountId` derivation, canonical CBOR / `COSE_Sign1` Passkey transaction signing, offline `MTC` & X.509 `ML-DSA-65` verification, light-client account proofs (`crates/qtn-core/src/light_client.rs` is the reference verifier), `PQ-ICCSA`, `PQ-vetKD`, and Chain RPC clients).
+This directory holds official multi-language client and light-verifier SDKs for **Rootance** (`AccountId` derivation, canonical CBOR / `COSE_Sign1` Passkey transaction signing, offline `MTC` & X.509 `ML-DSA-65` verification, light-client account proofs (`crates/rta-core/src/light_client.rs` is the reference verifier), `PQ-ICCSA`, `PQ-vetKD`, and Chain RPC clients).
 
-Protocol 21 clients should follow the [current wire contract](../docs/api-reference.md#6-simplex-threshold-protocol-21). Include the profile and typed SAN lists when signing leaf requests. Treat pending and canceled registrations as unusable. A failed vetKD order may refund less than 50 Gas after a finalized attempt.
+Protocol 21 clients should follow the [current wire contract](../docs/api-reference.md#6-simplex-threshold-protocol-21). Include the profile and typed SAN lists when signing leaf requests. Treat pending and canceled registrations as unusable. A failed vetKD order records a terminal finalized receipt.
 
 ## Rust
 
-Start with [Build an application on QTN](../docs/qvsp.md) or [中文开发指南](../docs/qvsp.zh-CN.md). The [release digest example](rust/examples/release_digest.rs) runs a local publisher and verifies a download.
+Start with [Build an application on Rootance](../docs/qvsp.md) or [中文开发指南](../docs/qvsp.zh-CN.md). The [release digest example](rust/examples/release_digest.rs) runs a local publisher and verifies a download.
 
 The [QVSP Rust client](rust/README.md) builds requests, submits signed transactions to a local gateway and verifies proofs against local trust settings. It also includes dMsg registration, PQ-II vaults, delegations and an optional mobile bridge.
 

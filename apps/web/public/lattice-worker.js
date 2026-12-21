@@ -257,7 +257,7 @@
   }
 
   if (typeof document !== 'undefined') {
-    window.QtnLatticeRenderer = attach;
+    window.RtaLatticeRenderer = attach;
   } else {
     self.onmessage = ({ data }) => {
       const handle = attach(data.canvas, msg => self.postMessage(msg));

@@ -1,0 +1,23 @@
+[package]
+name = "rta-cli"
+version.workspace = true
+edition.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+description = "Zero-dependency user, developer, and operator CLI for Rootance (keygen, vanity AccountId miner, COSE_Sign1 transactions, PQ-ICCSA, MTC, PQ-vetKD, and offline verification)"
+
+[dependencies]
+rta-core = { workspace = true, features = ["standalone-gateway"] }
+base64.workspace = true
+cbor2.workspace = true
+fips204.workspace = true
+hex.workspace = true
+p256.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+rta-core = { workspace = true, features = ["dev-single-host"] }

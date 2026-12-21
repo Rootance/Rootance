@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-End-to-End Live Networked Verification Suite for QuantumTrust Network v0.5.0:
+End-to-End Live Networked Verification Suite for Rootance v0.5.0:
 - RFC 8555 ACME v2 (both RFC 9964 ML-DSA-65 AND standard NIST P-256 ES256 accounts)
 - RFC 8555 §7.3.4 External Account Binding (EAB HS256 Web2 Sponsor zero-token billing)
 - RFC 8555 §7.3.5 keyChange (ES256 -> ML-DSA-65 upgrade with irreversible pqLock)
@@ -12,7 +12,7 @@ End-to-End Live Networked Verification Suite for QuantumTrust Network v0.5.0:
 - Unified PoS-BFT Chain Ledger RPC (`/chain/status`, real Quota/QTN/Sponsor burns) & `/metrics`
 - Negative security regression suite (unauth /pki/*, replay nonce, cross-account, SSRF port, CSR SAN/email injection, forged cert revoke)
 - Cold restart persistence (`--data-dir` with `state.cbor`, `devnet_keys.cbor`, `wal/replica-*.wal`)
-- Full `qtn-cli` smoke test (keygen, faucet, bond, transfer --cbor, iccsa register/get/revoke, vetkd encrypt/derive, verify cert/mtc)
+- Full `rta-cli` smoke test (keygen, faucet, bond, transfer --cbor, iccsa register/get/revoke, vetkd encrypt/derive, verify cert/mtc)
 """
 import base64
 import datetime
@@ -43,7 +43,7 @@ ACME_PORT = 18880
 HTTP01_PORT = 18881
 DNS01_PORT = 18853
 BASE_URL = f"http://127.0.0.1:{ACME_PORT}"
-UA = "QuantumTrust-ACME-E2E/0.5.0"
+UA = "Rootance-ACME-E2E/0.5.0"
 
 SPONSOR_KID = "devnet-sponsor-1"
 SPONSOR_SECRET = b"qtn-devnet-sponsor-hmac-secret-v4"
@@ -256,7 +256,7 @@ def wait_for_server(base_url: str, proc=None, timeout_s: float | None = None):
     while time.time() < deadline:
         if proc is not None and proc.poll() is not None:
             raise RuntimeError(
-                f"qtn-core server exited with code {proc.returncode} before becoming ready:\n"
+                f"rta-core server exited with code {proc.returncode} before becoming ready:\n"
                 + server_log_tail()
             )
         try:
@@ -267,7 +267,7 @@ def wait_for_server(base_url: str, proc=None, timeout_s: float | None = None):
             pass
         time.sleep(0.25)
     raise RuntimeError(
-        f"qtn-core server did not become ready within {timeout_s:.0f}s:\n" + server_log_tail()
+        f"rta-core server did not become ready within {timeout_s:.0f}s:\n" + server_log_tail()
     )
 
 
@@ -275,11 +275,11 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TARGET_DIR = os.environ.get("CARGO_TARGET_DIR", os.path.join(REPO_ROOT, "target"))
 _DEFAULT_PROFILE = os.environ.get("QTN_PROFILE")
 if not _DEFAULT_PROFILE:
-    _ci_core = os.path.join(TARGET_DIR, "ci", "qtn-core")
-    _rel_core = os.path.join(TARGET_DIR, "release", "qtn-core")
+    _ci_core = os.path.join(TARGET_DIR, "ci", "rta-core")
+    _rel_core = os.path.join(TARGET_DIR, "release", "rta-core")
     _DEFAULT_PROFILE = "ci" if (os.path.exists(_ci_core) and not os.path.exists(_rel_core)) else "release"
-QTN_CORE_BIN = os.path.join(TARGET_DIR, _DEFAULT_PROFILE, "qtn-core")
-QTN_CLI_BIN = os.path.join(TARGET_DIR, _DEFAULT_PROFILE, "qtn-cli")
+QTN_CORE_BIN = os.path.join(TARGET_DIR, _DEFAULT_PROFILE, "rta-core")
+QTN_CLI_BIN = os.path.join(TARGET_DIR, _DEFAULT_PROFILE, "rta-cli")
 CERTS_OUT_DIR = os.path.join(REPO_ROOT, "certs_out")
 
 
@@ -290,7 +290,7 @@ def run_cli(*args):
         text=True,
         timeout=300,
     )
-    assert proc.returncode == 0, f"qtn-cli {' '.join(args)} failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    assert proc.returncode == 0, f"rta-cli {' '.join(args)} failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
     return proc.stdout.strip()
 
 
@@ -410,7 +410,7 @@ def start_node(data_dir: str):
 
 def main():
     print("==========================================================================================")
-    print(" Live E2E Test v0.5.0: Unified 16B AccountId · ACME v2 (ML-DSA-65 + ES256 + DNS-01) · Chain RPC · qtn-cli")
+    print(" Live E2E Test v0.5.0: Unified 16B AccountId · ACME v2 (ML-DSA-65 + ES256 + DNS-01) · Chain RPC · rta-cli")
     print(f" Client Crypto Engine: {backend.openssl_version_text()}")
     print("==========================================================================================\n")
 
@@ -421,7 +421,7 @@ def main():
     dnsd.start()
 
     data_dir = tempfile.mkdtemp(prefix="qtn-e2e-v4-")
-    cli_tmp = tempfile.mkdtemp(prefix="qtn-cli-v4-")
+    cli_tmp = tempfile.mkdtemp(prefix="rta-cli-v4-")
     server_proc = start_node(data_dir)
     try:
         directory = wait_for_server(BASE_URL, server_proc)
@@ -769,7 +769,7 @@ def main():
 
         # 13. Track B `mtls` profile with SPIFFE URI SAN! The URI host must be a DNS identifier
         #     validated in the SAME order (no unvalidated third-party identities).
-        foreign = "spiffe://quantumtrust.network/agent/gateway-1"
+        foreign = "spiffe://rootance.org/agent/gateway-1"
         code, hdrs, body = http_req(
             "POST", directory["newOrder"],
             sign_jws_pq(new_pq_sk, directory["newOrder"], nonce, {
@@ -865,7 +865,7 @@ def main():
         open(mtc_cosigners_pin_path, "wb").write(cs_b)
         mtc_standalone_path = os.path.join(cli_tmp, "mtc_standalone.pem")
         open(mtc_standalone_path, "wb").write(mtc_st_pem)
-        # `M01`: Unpinned `qtn-cli verify mtc` without `--ca` & `--cosigners` MUST fail closed!
+        # `M01`: Unpinned `rta-cli verify mtc` without `--ca` & `--cosigners` MUST fail closed!
         unpinned = subprocess.run(
             [QTN_CLI_BIN, "verify", "mtc", "--url", BASE_URL, "--cert", mtc_standalone_path],
             capture_output=True, text=True,
@@ -920,7 +920,7 @@ def main():
             landmark_paths.append(local)
         print(f"[13b. PLANTS ACME MTC + Tiles OK] Standalone={len(mtc_st_pem)} B (CA+2 Mirrors) -> 202 -> Landmark 0-sig={len(mtc_lm_pem)} B | ARI=200 | C2SP tiles=200")
 
-        # 14. End-to-end `qtn-cli` test (vanity keygen, faucet, PoP register-account, bond, transfer --cbor, system-pool block, split-brain check, iccsa, vetkd, verify)
+        # 14. End-to-end `rta-cli` test (vanity keygen, faucet, PoP register-account, bond, transfer --cbor, system-pool block, split-brain check, iccsa, vetkd, verify)
         alice_k = os.path.join(cli_tmp, "alice.json")
         bob_k = os.path.join(cli_tmp, "bob.json")
         carol_k = os.path.join(cli_tmp, "carol.json")
@@ -993,7 +993,7 @@ def main():
         run_cli("iccsa", "revoke", "--url", BASE_URL, "--key", alice_k, "--uri", alice_uri)
         assert json.loads(run_cli("iccsa", "get", "--url", BASE_URL, "--uri", alice_uri))["is_active"] is False
 
-        # Single source of truth (no split-brain): enabling pq_lock on-chain via `qtn-cli tx add-key --enable-pq-lock`
+        # Single source of truth (no split-brain): enabling pq_lock on-chain via `rta-cli tx add-key --enable-pq-lock`
         # MUST immediately block ACME ES256 requests using the same unified AccountId!
         run_cli("keygen", "--alg", "es256", "--out", legacy_k)
         run_cli("keygen", "--alg", "mldsa65", "--out", legacy_pq_k)
@@ -1119,7 +1119,7 @@ def main():
         )
         assert bad_pin.returncode != 0 and "ACCOUNT_PROOF_UNTRUSTED_KEY" in (bad_pin.stdout + bad_pin.stderr)
 
-        # 14b. Randomness Beacon (`FastBeacon` + `qtn-cli beacon get/verify`), PQ UTC Timelock
+        # 14b. Randomness Beacon (`FastBeacon` + `rta-cli beacon get/verify`), PQ UTC Timelock
         #      (`timelock-encrypt` -> `425 Too Early` -> public `tpk_pub` archival -> `timelock-decrypt`),
         #      and Post-Quantum Timestamp Authority (`POST /pki/tsa/timestamp` + `beacon verify-tsa`)!
         beacon_latest_path = os.path.join(cli_tmp, "beacon_latest.json")
@@ -1277,7 +1277,7 @@ def main():
             )
         )
         assert v_tsa["status"] == "VALID" and v_tsa["consensusKeyPinned"] is True
-        print(f"[14. qtn-cli Full Workflow OK]   vanity({alice_info['accountId']}) · PoP register · reserved block · no split-brain · vetkd · beacon+timelock+TSA · verify mtc · rewards {pending/1e6:.3f} QTN · account proof")
+        print(f"[14. rta-cli Full Workflow OK]   vanity({alice_info['accountId']}) · PoP register · reserved block · no split-brain · vetkd · beacon+timelock+TSA · verify mtc · rewards {pending/1e6:.3f} QTN · account proof")
 
         # 15. Verify `/chain/status` burns & Prometheus `/metrics` BEFORE cold restart
         _, _, cs_before_b = http_req("GET", f"{BASE_URL}/chain/status")
@@ -1334,7 +1334,7 @@ def main():
         rv_after = json.loads(run_cli("reserve-votes", "--url", BASE_URL))
         assert rv_after["voteCount"] == 1 and rv_after["currentVoteMedianUqtn"] == 12_000
         # `M05`: Post-cold-restart MTC Landmark MUST remain HTTP 200 immediately (zero regression to 202)
-        #        and pinned `qtn-cli verify mtc` MUST continue verifying against the restored C2SP checkpoint!
+        #        and pinned `rta-cli verify mtc` MUST continue verifying against the restored C2SP checkpoint!
         lm_after_code, _, lm_after_pem = http_req("GET", lm_url)
         assert lm_after_code == 200 and lm_after_pem == mtc_lm_pem, "Landmark MTC regressed after cold restart!"
         v_mtc_after = json.loads(
@@ -1345,7 +1345,7 @@ def main():
             )
         )
         assert v_mtc_after["status"] == "VALID" and v_mtc_after["authentication"]["mode"] == "LandmarkRelative"
-        # `M04` & `M10`: Revoke MTC certificate after restart (`0 Gas`), verify `qtn-cli verify mtc`
+        # `M04` & `M10`: Revoke MTC certificate after restart (`0 Gas`), verify `rta-cli verify mtc`
         #                rejects BOTH Standalone and Landmark MTCs as `SerialRevoked`, while ICA `/pki/crl.pem`
         #                stays strictly isolated from MTC serials!
         _, h_n, _ = http_req("HEAD", directory["newNonce"])

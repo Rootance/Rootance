@@ -2,14 +2,14 @@
 
 [Build an application](../../docs/qvsp.md) · [中文开发指南](../../docs/qvsp.zh-CN.md) · [Wire format](../../docs/api-reference.md#qvsp)
 
-Use this crate to build requests and verify application records. `LocalClient` uses loopback HTTP. For remote deployments use an authenticated transport and the same `AppQuery`, `AppProof` and pinned `SimplexVerifierTrust` types from `qtn-core`. Keep keys and user authorization outside the transport.
+Use this crate to build requests and verify application records. `LocalClient` uses loopback HTTP. For remote deployments use an authenticated transport and the same `AppQuery`, `AppProof` and pinned `SimplexVerifierTrust` types from `rta-core`. Keep keys and user authorization outside the transport.
 
 ## Publish a release digest
 
-Run the [example](examples/release_digest.rs) from the QTN workspace root. It creates a disposable local publisher, writes two versions of a digest and verifies the download. It also checks that a stale write fails and an old file no longer matches the latest verified record.
+Run the [example](examples/release_digest.rs) from the Rootance workspace root. It creates a disposable local publisher, writes two versions of a digest and verifies the download. It also checks that a stale write fails and an old file no longer matches the latest verified record.
 
 ```sh
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p qtn-qvsp-client --example release_digest
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p rta-qvsp-client --example release_digest
 ```
 
 ## Register handles and devices with dMsg
@@ -26,7 +26,7 @@ The example uses ASCII alphanumerics, hyphens and underscores in handles. It low
 Run the isolated exercise from the repository root.
 
 ```bash
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-qvsp-client --test dmsg --success-output=immediate
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-qvsp-client --test dmsg --success-output=immediate
 ```
 
 It provisions test accounts on a local development gateway and checks signed writes, both proof encodings, rejected updates, revocation, expiry, witness-free replay and state reconstruction. The fixture prints actual response-body lengths and timings. It does not contact ICP or migrate users.
@@ -52,10 +52,10 @@ Supply a pinned `SimplexVerifierTrust`, a minimum acceptable height, the expecte
 
 ### Mobile bridge
 
-The optional `mobile` feature enables [UniFFI](src/mobile.rs). `pqii_site_identity` accepts fixed-width input bytes and returns only the site public key, subject and blind tag. Level 2 requires a separate 32-byte seed. `pqii_public_vectors` has no private inputs. Compare its output with `qtn-cli pq-ii vectors` and [the shared fixture](../pqii-vectors.json). The fixture uses root bytes 0 through 95, independent bytes 96 through 127, account bytes 0 through 15, chain `qtn-test`, generation 7, origin `https://app.example.test`, persona `0x01020304` and epoch `0x0102030405060708`.
+The optional `mobile` feature enables [UniFFI](src/mobile.rs). `pqii_site_identity` accepts fixed-width input bytes and returns only the site public key, subject and blind tag. Level 2 requires a separate 32-byte seed. `pqii_public_vectors` has no private inputs. Compare its output with `rta-cli pq-ii vectors` and [the shared fixture](../pqii-vectors.json). The fixture uses root bytes 0 through 95, independent bytes 96 through 127, account bytes 0 through 15, chain `qtn-test`, generation 7, origin `https://app.example.test`, persona `0x01020304` and epoch `0x0102030405060708`.
 
 Run from the workspace root.
 
 ```sh
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-qvsp-client --features mobile --lib --test pqii --test-threads=1 -E 'test(qvsp_q4)'
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-qvsp-client --features mobile --lib --test pqii --test-threads=1 -E 'test(qvsp_q4)'
 ```

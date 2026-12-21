@@ -1,13 +1,13 @@
-Unicode Quorum Q (default terminal banner):
+Unicode Quorum Seal (default terminal banner):
 
-  ■ ■ ■ □   QuantumTrust Network
-  ■ □ □ ■   Sovereign Post-Quantum PKI & Key-Derivation Chain
+  ■ ■ ■ □   Rootance
+  ■ □ □ ■   Decentralized Post-Quantum Root-of-Trust Network
   ■ □ ◆ ■   FIPS 204 ML-DSA-65 · 11-of-16 Root G1 · COSE -49
-  □ ■ ■ ◆   CAA: 0 issue "quantumtrust.network"
+  □ ■ ■ ◆   CAA: 0 issue "rootance.org"
 
 Pure ASCII fallback (7-bit terminals / logs):
 
-  # # # .   QuantumTrust Network
-  # . . #   Sovereign Post-Quantum PKI & Key-Derivation Chain
+  # # # .   Rootance
+  # . . #   Decentralized Post-Quantum Root-of-Trust Network
   # . * #   FIPS 204 ML-DSA-65 | 11-of-16 Root G1 | COSE -49
-  . # # *   CAA: 0 issue "quantumtrust.network"
+  . # # *   CAA: 0 issue "rootance.org"

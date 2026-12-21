@@ -16,8 +16,8 @@ FIXTURES = {
     CONTROL: "d79d1a73f714291703bf7721414ac69c24138c06",
     ORIGINAL: "e776297f806f63905b123969513ce12501ec889b",
 }
-CRYPTO = Path("crates/qtn-core/src/pq_vetkd/measurements.rs")
-VAULT = Path("crates/qtn-node/src/signer_vetkd_masters.rs")
+CRYPTO = Path("crates/rta-core/src/pq_vetkd/measurements.rs")
+VAULT = Path("crates/rta-node/src/signer_vetkd_masters.rs")
 CHUNK_TEST = "multi_master_chunked_blob_storage_65_slots_x_5_masters_and_cache"
 SWEEP_TEST = "scoped_retention_sweep_timings"
 
@@ -62,11 +62,11 @@ def measure(tree, dest, revision=None, timings_only=False):
             src.touch()
         env.update(CARGO_TARGET_DIR=str(cache / "target"), CARGO_BUILD_BUILD_DIR=str(cache / "build"))
     cmd = ["cargo", "test", "--locked", "--no-run", "--message-format=json-render-diagnostics",
-           "-p", "qtn-core", "--lib"]
+           "-p", "rta-core", "--lib"]
     if revision != ORIGINAL:
-        cmd.extend(["-p", "qtn-node"])
+        cmd.extend(["-p", "rta-node"])
     if revision is None:
-        cmd.extend(["-p", "qtn-mpc"])
+        cmd.extend(["-p", "rta-mpc"])
     with (dest / "build.log").open("w") as log:
         build = subprocess.run(cmd, cwd=tree, env=env, text=True, stdout=subprocess.PIPE, stderr=log)
     if build.returncode:
@@ -81,9 +81,9 @@ def measure(tree, dest, revision=None, timings_only=False):
     if not hasattr(os, "wait4"):
         raise RuntimeError("benchmark.py requires POSIX wait4")
     cases = [
-        ("crypto", "qtn_core", ["pq_vetkd::measurements", "--ignored"]),
-        ("sweep", "qtn_node", [SWEEP_TEST, "--ignored"]),
-        ("vault", "qtn_node", [CHUNK_TEST]),
+        ("crypto", "rta_core", ["pq_vetkd::measurements", "--ignored"]),
+        ("sweep", "rta_node", [SWEEP_TEST, "--ignored"]),
+        ("vault", "rta_node", [CHUNK_TEST]),
     ]
     if timings_only:
         cases[0][2].extend(["--skip", "rounding_study"])
@@ -91,14 +91,14 @@ def measure(tree, dest, revision=None, timings_only=False):
         cases = cases[:1]
     if not revision:
         for name in ("order", "order-2", "order-3", "order-4"):
-            cases.append((name, "qtn_core", ["sample_g_order_latency", "--ignored"]))
+            cases.append((name, "rta_core", ["sample_g_order_latency", "--ignored"]))
         cases.extend([
-            ("handover", "qtn_node", ["multi_master_cross_epoch_batch_handover_preserves_dispute_retention"]),
-            ("wal", "qtn_node", ["multi_master_streaming_replay_keeps_all_three_tombstones"]),
-            ("page", "qtn_node", ["multi_master_page_migration_expiry_and_retry"]),
-            ("public", "qtn_core", ["multi_master_simplex_activation_filter_restart_expiry_and_pruned_replay"]),
-            ("small", "qtn_core", ["prepared_three_of_five_and_four_of_six_recover_identity_keys"]),
-            ("refill", "qtn_mpc", ["cached_epoch_factor_refills_after_vault_reload"]),
+            ("handover", "rta_node", ["multi_master_cross_epoch_batch_handover_preserves_dispute_retention"]),
+            ("wal", "rta_node", ["multi_master_streaming_replay_keeps_all_three_tombstones"]),
+            ("page", "rta_node", ["multi_master_page_migration_expiry_and_retry"]),
+            ("public", "rta_core", ["multi_master_simplex_activation_filter_restart_expiry_and_pruned_replay"]),
+            ("small", "rta_core", ["prepared_three_of_five_and_four_of_six_recover_identity_keys"]),
+            ("refill", "rta_mpc", ["cached_epoch_factor_refills_after_vault_reload"]),
         ])
     for name, binary, args in cases:
         case_env = dict(env)

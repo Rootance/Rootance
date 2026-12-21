@@ -2,7 +2,7 @@
 
 > **Language**: English | [简体中文](trusted-time-and-randomness-beacon.zh-CN.md) · **Related**: [Whitepaper](whitepaper.md) · [Threshold ML-DSA-65 Guide](threshold-mldsa65.md) · [PQ-vetKD Guide](pq-vetkd.md) · [MTC Certificates Guide](merkle-tree-certificates.md) · [Protocol Blueprint](blueprint.md) · [Storage RFC-002](storage-architecture-rfc.md) · [User Guide](user-guide.md)
 
-This guide explains how QuantumTrust Network provides **BFT-trusted physical wall-clock time**, a **two-layer post-quantum public randomness beacon** (`FastBeacon` + round-finalized `StrongBeacon`), **post-quantum UTC time-lock encryption (`tlock`)**, and a **post-quantum Trusted Timestamp Authority (`PQ TSA`)** — all without trusting any single server, NTP operator, or classical elliptic-curve assumption. It is written for application developers, security engineers, and general technical readers.
+This guide explains how Rootance provides **BFT-trusted physical wall-clock time**, a **two-layer post-quantum public randomness beacon** (`FastBeacon` + round-finalized `StrongBeacon`), **post-quantum UTC time-lock encryption (`tlock`)**, and a **post-quantum Trusted Timestamp Authority (`PQ TSA`)** — all without trusting any single server, NTP operator, or classical elliptic-curve assumption. It is written for application developers, security engineers, and general technical readers.
 
 Every member signs its acceptance under `QTN-BEACON-ACCEPT-SIG-V1`. The digest binds the chain-scoped parameters, node ID, batch public-key root, dealer transcript and member share root. Workers verify all receipts and persist the first manifest digest before signing. The chain requires full committee coverage and rejects switches that leave the next unsettled round uncovered across any epoch boundary or overlap an outstanding legacy derivation.
 
@@ -32,13 +32,13 @@ Unfortunately:
 - **Quantum computers break `BLS12-381` completely** via Shor's algorithm.
 - **Post-quantum lattice trapdoors are inherently randomized, not unique**: in Module-Lattice trapdoor sampling (`Module-MP12` GPV preimage sampling), there are exponentially many valid short secret keys $\mathbf{sk}_{\mathsf{id}}$ satisfying $[A_0 \mid B]\,\mathbf{sk}_{\mathsf{id}} \equiv \mathbf{u}_{\mathsf{id}} \pmod Q$. Two different `9-of-13` subsets produce **two different valid keys** ($\mathbf{sk}^{(A)} \ne \mathbf{sk}^{(B)}$). If a protocol naively hashed $\mathbf{sk}_{\mathsf{id}}$ as its beacon output, a malicious aggregator could try up to $\binom{13}{9} = 715$ signer subsets and pick whichever output favored them!
 
-QuantumTrust solves **both** problems cleanly from first principles.
+Rootance solves **both** problems cleanly from first principles.
 
 ---
 
 ## 2. Part I: Bounded Monotonic BFT Trusted Wall-Clock Time
 
-QuantumTrust cleanly separates **block ordering** (`height = 1, 2, 3, ...`) from **physical elapsed time** (`timestamp_unix_ms` and 2-second `wall_slot`s):
+Rootance cleanly separates **block ordering** (`height = 1, 2, 3, ...`) from **physical elapsed time** (`timestamp_unix_ms` and 2-second `wall_slot`s):
 
 ```mermaid
 flowchart LR
@@ -56,7 +56,7 @@ flowchart LR
 ### 2.1 How Live Voting vs. Historical Replay Stay 100% Fork-Free
 
 - **Strict Monotonicity (`ts >= parent_ts + 1 ms`)**: Consensus time can **never** move backward — not even by 1 millisecond.
-- **Live Voting Upper-Bound Gate (`+5,000 ms`) & Async Suspend**: During live Simplex `Notarize` voting (`crates/qtn-node/src/consensus_node.rs`), honest validators refuse proposals whose `timestamp_unix_ms` exceeds their `Instant`-anchored `MonotonicWallClock` by more than `MAX_FUTURE_CLOCK_SKEW_MS = 5,000 ms` (if ahead by `< 2 * MAX_FUTURE_CLOCK_SKEW_MS`, `Automaton::verify` asynchronously suspends until the timestamp enters the `<= +5,000 ms` window before voting, while `MonotonicWallClock` detects and recovers cleanly from forward host NTP jumps instead of pinning the process). Because a block needs $2f+1$ (`43-of-64`) votes to finalize, at least $f+1$ (`22`) **honest** validators confirm the timestamp is not ahead of live wall time.
+- **Live Voting Upper-Bound Gate (`+5,000 ms`) & Async Suspend**: During live Simplex `Notarize` voting (`crates/rta-node/src/consensus_node.rs`), honest validators refuse proposals whose `timestamp_unix_ms` exceeds their `Instant`-anchored `MonotonicWallClock` by more than `MAX_FUTURE_CLOCK_SKEW_MS = 5,000 ms` (if ahead by `< 2 * MAX_FUTURE_CLOCK_SKEW_MS`, `Automaton::verify` asynchronously suspends until the timestamp enters the `<= +5,000 ms` window before voting, while `MonotonicWallClock` detects and recovers cleanly from forward host NTP jumps instead of pinning the process). Because a block needs $2f+1$ (`43-of-64`) votes to finalize, at least $f+1$ (`22`) **honest** validators confirm the timestamp is not ahead of live wall time.
 - **Pure Deterministic Catch-Up & Replay**: Once a block carries a valid $2f+1$ finality certificate, historical sync and `replay_block` check **only** `ts >= parent_ts + 1 ms` — **never** local `SystemTime::now()`. A node syncing months later reproduces every state root deterministically with zero risk of clock-skew forks.
 
 ### 2.2 Sub-Second Burst Blocks Without Token Inflation (`emission_slots == 0`)
@@ -82,7 +82,7 @@ flowchart LR
 
 ## 3. Part II: Two-Layer Post-Quantum Randomness Beacon
 
-Different applications need different trade-offs between per-block availability and a threshold round’s stronger release conditions. QuantumTrust combines two interlocked post-quantum layers:
+Different applications need different trade-offs between per-block availability and a threshold round’s stronger release conditions. Rootance combines two interlocked post-quantum layers:
 
 | Layer | Cadence | Latency | Cryptographic Mechanism | Bias Resistance | Best For |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -93,13 +93,13 @@ Different applications need different trade-offs between per-block availability 
 sequenceDiagram
     participant V as "Certified L1 Validators (beacon_l1_validators, >= 10 QTN)"
     participant C as "QTN L1 Consensus (NS_BEACON_BUF / NS_BEACON)"
-    participant S as "L2 qtn-signer Committee (9-of-13)"
+    participant S as "L2 rta-signer Committee (9-of-13)"
 
     Note over V,C: "Window (W = 30 wall slots): Open Seed Collection"
     V->>C: "Encrypt 32 B random seed_i offline to chain:<id>|beacon-round:<r> / seed"
     C->>C: "Buffer ciphertexts in NS_BEACON_BUF (up to K = min(f_1 + 1, n) certified L1 validators)"
 
-    Note over C,S: "Slot Boundary Reached: Freeze Window & Auto-Enqueue (0 Gas)"
+    Note over C,S: "Slot Boundary Reached: Freeze Window & Auto-Enqueue (Automatic)"
     C->>S: "Freeze collection (reject late/delivery-block seeds), commit seed_set_root + public tpk_pub"
     S->>C: "Deliver AggregatedEncryptedVetKdShare (optimistic 0-STARK; 58-Q STARK on dispute)"
 
@@ -113,7 +113,7 @@ sequenceDiagram
 
 Traditional `RANDAO` implementations force validators to pre-compute a 1,000,000-step hash chain and store it on disk — if a disk crashes or fails over, the validator loses its place and bricks its node.
 
-QuantumTrust uses **stateless-seed forward commitments**:
+Rootance uses **stateless-seed forward commitments**:
 - At proposal `nonce = k`, the validator deterministically derives its current reveal $r_k = \text{SHA3-256}(\text{"QTN-RANDAO-SECRET-V1|"} \parallel \text{seed} \parallel \text{chain\_id} \parallel \text{acct} \parallel k)$ and its *next* commitment $C_{k+1} = \text{SHA3-256}(\text{"QTN-RANDAO-COMMIT-V1|"} \parallel \dots \parallel r_{k+1})$ in microseconds with **zero mutable RANDAO disk files**.
 - Consensus verifies $\text{SHA3-256}(\dots \parallel k \parallel r_k) == \text{AccountState.randao\_commit}$ (`INVALID_RANDAO_REVEAL` on mismatch or omission), advances `randao_nonce = k + 1`, and mixes $r_k$ with `latest_strong_beacon` from the parent state to produce `fast_beacon` (`block.block_entropy`). (If a new `StrongBeacon` settles in the same block, it enters `fast_beacon` starting on the next block.)
 
@@ -155,15 +155,15 @@ A frozen empty round records a weak result. A delivered public UTC key is archiv
 
 Need to publish an encrypted vulnerability advisory, sealed auction bid, governance ballot, or press release today that becomes readable by the public at **`2027-01-01 00:00:00 UTC`** — even if the author goes completely offline?
 
-1. **Offline Zero-Gas Encryption (`51.64 µs`)**: Anyone with `MPK` encrypts offline to `VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs }` (canonical scope `"chain:<chain_id>|timelock-utc:<secs>"`, default sub-identity `"public"`). No account, no `QTN`, and no network connection required!
+1. **Offline Zero-RPC Encryption (`51.64 µs`)**: Anyone with `MPK` encrypts offline to `VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs }` (canonical scope `"chain:<chain_id>|timelock-utc:<secs>"`, default sub-identity `"public"`). No account, no `QTN`, and no network connection required!
 2. **BFT Clock Enforcement (`HTTP 425 Too Early`)**: On both single-host and multi-host deployments, before finalized BFT time (`last_block_timestamp_ms`) reaches `unlock_unix_secs * 1000`, `GET /chain/timelock/utc/{secs}` and `POST /pki/vetkd/derive` strictly refuse extraction with `425 Too Early` and a `Retry-After` countdown header.
-3. **Extract Once, Cache Forever on CDN (`29,568 B` Lattice Payload)**: Once unlocked, the first caller to extract with `--public-tpk` (`50 Gas`; concurrent/duplicate derivations are deduplicated) triggers write-once on-chain archival of `PublicTimelockKeyRecord` (`29,568 B` 22-bit offset-binary `PackedVetKdIdentityKeyV3` lattice payload + compact CBOR metadata) into `NS_BEACON`. Every subsequent reader worldwide fetches `GET /chain/timelock/utc/{secs}` (`200 OK`, `Cache-Control: public, max-age=60` + `Vary: Accept` for standalone JSON metadata/proofs, and `Cache-Control: public, max-age=31536000, immutable` on `?format=cbor` raw key bytes) for **free (`0 Gas`)** and decrypts unlimited ciphertexts offline in **`59.36 µs`**!
+3. **Extract Once, Cache Forever on CDN (`29,568 B` Lattice Payload)**: Once unlocked, the first caller to extract with `--public-tpk` ( concurrent/duplicate derivations are deduplicated) triggers write-once on-chain archival of `PublicTimelockKeyRecord` (`29,568 B` 22-bit offset-binary `PackedVetKdIdentityKeyV3` lattice payload + compact CBOR metadata) into `NS_BEACON`. Every subsequent reader worldwide fetches `GET /chain/timelock/utc/{secs}` (`200 OK`, `Cache-Control: public, max-age=60` + `Vary: Accept` for standalone JSON metadata/proofs, and `Cache-Control: public, max-age=31536000, immutable` on `?format=cbor` raw key bytes) for **free (`0 Gas`)** and decrypts unlimited ciphertexts offline in **`59.36 µs`**!
 
 Offline encryption and decryption timings are the medians of 15 batch means for a 64-byte message with a warm validated MPK, using the repository test profile on one M1 Pro. [Method and data](research/pq-vetkd/README.md)
 
 ### 4.3 Post-Quantum Trusted Timestamp Authority (`AnchorTimestampDigest` / `POST /pki/tsa/timestamp`)
 
-Traditional RFC 3161 Timestamp Authorities rely on a single company's RSA/ECDSA clock server. QuantumTrust's PQ TSA (**`1 Gas`**, `GAS_COST_LIGHT_STATE`) anchors any 32-byte `SHA3-256` document, release binary, or git commit digest into `NS_BEACON` (`TimestampAnchorRecord`) — available via `POST /pki/tsa/timestamp` on single-host nodes and via the signed `AnchorTimestampDigest` passkey transaction (`qtn-cli beacon tsa --multi-host`) + `GET /pki/tsa/timestamp/{digestHex}` (`qtn-cli beacon tsa-get`) on multi-host clusters. A repeat POST from any authenticated account returns `200 OK`, `alreadyAnchored: true` and the first anchor with its original `submitter`, at no extra charge. A signed transaction still rejects duplicate anchors (for low-entropy documents, hash a salted commitment `SHA3-256(salt || document)` to prevent dictionary probing). Each token proves **two directions of time simultaneously**:
+Traditional RFC 3161 Timestamp Authorities rely on a single company's RSA/ECDSA clock server. Rootance's PQ TSA anchors any 32-byte `SHA3-256` document, release binary, or git commit digest into `NS_BEACON` (`TimestampAnchorRecord`) — available via `POST /pki/tsa/timestamp` on single-host nodes and via the signed `AnchorTimestampDigest` passkey transaction (`rta-cli beacon tsa --multi-host`) + `GET /pki/tsa/timestamp/{digestHex}` (`rta-cli beacon tsa-get`) on multi-host clusters. A repeat POST from any authenticated account returns `200 OK`, `alreadyAnchored: true` and the first anchor with its original `submitter`, at no extra charge. A signed transaction still rejects duplicate anchors (for low-entropy documents, hash a salted commitment `SHA3-256(salt || document)` to prevent dictionary probing). Each token proves **two directions of time simultaneously**:
 - **"Existed no later than block time $T$ (RFC 3161 upper-bound semantics)"**: `anchored_timestamp_unix_ms` equals the exact finalizing block's `timestamp_unix_ms`, certified by the consensus quorum (`43-of-64` on standalone or `>= 2f+1` `ML-DSA-65` Simplex certificate on multi-host).
 - **"Could not have been backdated before height $H$"**: The anchor record binds `(fast_beacon, latest_strong_beacon)` from that exact finalizing block.
 
@@ -179,20 +179,19 @@ Monitor `clock_jump_events_total`, `last_clock_drift_ms` (absolute drift at the 
 
 ## 5. Hands-On CLI Quickstart (1 Minute)
 
-Start a local development node and test all three primitives end-to-end with `qtn-cli` (which has **zero `commonware-*` or OpenSSL runtime dependencies**):
+Start a local development node and test all three primitives end-to-end with `rta-cli` (which has **zero `commonware-*` or OpenSSL runtime dependencies**):
 
 For UTC files, `vetkd timelock-encrypt --envelope` writes canonical CBOR. The alternative `--master-key-id <64hex>` selects the same format and checks the ID against the local MPK. Pass an independently authenticated `--mpk` and the expected `--chain-id`. `timelock-decrypt` detects the envelope, checks the chain, master and UTC scope, then queries `/chain/timelock/utc/{secs}?key_id={K}` for the public identity. Supply `--key` for offline opening or a custom suffix. An explicit envelope flag or ID rejects legacy input. Without either flag, encryption still uses the legacy format and decryption also accepts legacy JSON and CBOR.
 
 ```bash
 # 1. Start a local development node in Terminal 1
-./target/release/qtn-core --serve --dev-single-host-direct-sign --dev --data-dir /tmp/qtn-time-demo
+./target/release/rta-core --serve --dev-single-host-direct-sign --dev --data-dir /tmp/qtn-time-demo
 
 # 2. Create & fund a post-quantum ML-DSA-65 account in Terminal 2
-./target/release/qtn-cli keygen --alg mldsa65 --out /tmp/alice.json
-./target/release/qtn-cli faucet --key /tmp/alice.json --liquid 50 --bond 20 --pq-lock
-./target/release/qtn-cli tx burn-gas --key /tmp/alice.json --gas 200 --cbor
+./target/release/rta-cli keygen --alg mldsa65 --out /tmp/alice.json
+./target/release/rta-cli faucet --key /tmp/alice.json --liquid 50 --bond 20 --pq-lock --gas 200
 # Note: On remote/production clusters, obtain `PK_PIN` (or `--validator-set-digest` for multi-host
-# Simplex clusters) from an independent out-of-band genesis source! `qtn-cli beacon verify` and
+# Simplex clusters) from an independent out-of-band genesis source! `rta-cli beacon verify` and
 # `verify timestamp-token` fail with `status: "UNPINNED"` (non-zero exit) unless a pin is passed
 # (or `--allow-unpinned` is explicitly given for local TOFU testing).
 # CBOR beacon and timestamp verification reports SIMPLEX_PROOF_UNPINNED without a trust anchor.
@@ -201,8 +200,8 @@ PK_PIN=$(curl -s http://127.0.0.1:18880/chain/status | python3 -c 'import json,s
 curl -s http://127.0.0.1:18880/pki/vetkd/mpk -o /tmp/mpk.json
 
 # 3. Fetch & verify the post-quantum randomness beacon offline (plus derive app-scoped randomness)
-./target/release/qtn-cli beacon get --out /tmp/beacon.json
-./target/release/qtn-cli beacon verify \
+./target/release/rta-cli beacon get --out /tmp/beacon.json
+./target/release/rta-cli beacon verify \
   --proof /tmp/beacon.json \
   --consensus-pk-digest "$PK_PIN" \
   --domain "lottery-draw-v1" \
@@ -210,57 +209,57 @@ curl -s http://127.0.0.1:18880/pki/vetkd/mpk -o /tmp/mpk.json
 
 # 4. Post-quantum UTC time-lock encryption (encrypt 100% offline -> wait for UTC unlock -> archive & decrypt offline)
 UNLOCK_UTC=$(($(date +%s) + 3))
-./target/release/qtn-cli vetkd timelock-encrypt \
+./target/release/rta-cli vetkd timelock-encrypt \
   --mpk /tmp/mpk.json \
   --chain-id qtn-sovereign-devnet-5 \
   --unlock-utc "$UNLOCK_UTC" \
   --message "Embargoed until $UNLOCK_UTC UTC!" \
   --out /tmp/sealed.ct.json
 sleep 4
-./target/release/qtn-cli vetkd extract-key \
+./target/release/rta-cli vetkd extract-key \
   --key /tmp/alice.json \
   --mpk /tmp/mpk.json \
   --scope-timelock-utc "$UNLOCK_UTC" \
   --public-tpk \
   --out /tmp/timelock.sk.cbor
-./target/release/qtn-cli vetkd timelock-decrypt --mpk /tmp/mpk.json --ct /tmp/sealed.ct.json
+./target/release/rta-cli vetkd timelock-decrypt --mpk /tmp/mpk.json --ct /tmp/sealed.ct.json
 
-# 5. Post-quantum Trusted Timestamp Authority (1 Gas; use `--multi-host` on Simplex clusters, `tsa-get` to fetch existing tokens)
-./target/release/qtn-cli beacon tsa \
+# 5. Post-quantum Trusted Timestamp Authority ( use `--multi-host` on Simplex clusters, `tsa-get` to fetch existing tokens)
+./target/release/rta-cli beacon tsa \
   --key /tmp/alice.json \
   --file /tmp/sealed.ct.json \
   --out /tmp/tsa_token.json
-./target/release/qtn-cli beacon tsa-get --file /tmp/sealed.ct.json
-./target/release/qtn-cli verify timestamp-token \
+./target/release/rta-cli beacon tsa-get --file /tmp/sealed.ct.json
+./target/release/rta-cli verify timestamp-token \
   --token /tmp/tsa_token.json \
   --file /tmp/sealed.ct.json \
   --consensus-pk-digest "$PK_PIN"
 
 # 6. Multi-host < 1 KB 0-signature Landmark-anchored binary CBOR Beacon & TSA proofs (RFC-004 L1 MTB)
-./target/release/qtn-cli beacon landmarks --cbor --trusted-pk ./validators.json --out /tmp/landmarks.cbor
-./target/release/qtn-cli beacon get --height 12 --cbor --known-landmark 1 --out /tmp/beacon_lm.cbor
-./target/release/qtn-cli beacon verify --proof /tmp/beacon_lm.cbor --landmarks /tmp/landmarks.cbor
-./target/release/qtn-cli beacon tsa-get --file /tmp/sealed.ct.json --cbor --known-landmark 1 --out /tmp/tsa_lm.cbor
-./target/release/qtn-cli verify timestamp-token --token /tmp/tsa_lm.cbor --file /tmp/sealed.ct.json --landmarks /tmp/landmarks.cbor
+./target/release/rta-cli beacon landmarks --cbor --trusted-pk ./validators.json --out /tmp/landmarks.cbor
+./target/release/rta-cli beacon get --height 12 --cbor --known-landmark 1 --out /tmp/beacon_lm.cbor
+./target/release/rta-cli beacon verify --proof /tmp/beacon_lm.cbor --landmarks /tmp/landmarks.cbor
+./target/release/rta-cli beacon tsa-get --file /tmp/sealed.ct.json --cbor --known-landmark 1 --out /tmp/tsa_lm.cbor
+./target/release/rta-cli verify timestamp-token --token /tmp/tsa_lm.cbor --file /tmp/sealed.ct.json --landmarks /tmp/landmarks.cbor
 ```
 
 ### Codebase Map
 
 | Module | Role |
 | :--- | :--- |
-| [`crates/qtn-core/src/clock.rs`](../crates/qtn-core/src/clock.rs) | `SLOT_MS = 2,000`, `MIN_BURST_PACE_MS = 250`, `MAX_FUTURE_CLOCK_SKEW_MS = 5,000`, `monotonic_unix_now_ms`, and `wall_slot_emission_slots` |
-| [`crates/qtn-node/src/consensus_node.rs`](../crates/qtn-node/src/consensus_node.rs) | Simplex BFT monotonic wall-clock proposal pacing, live `+5 s` voter skew gate, stateless-seed `RANDAO`, and automatic `StrongBeacon` seed submission |
-| [`crates/qtn-node/src/bin/signer/beacon.rs`](../crates/qtn-node/src/bin/signer/beacon.rs), [`crates/qtn-node/src/signer_beacon.rs`](../crates/qtn-node/src/signer_beacon.rs) | `qtn-signer --driver` ephemeral batch scheduler (per-worker dealing, sealed share relay, manifest signatures, reveal / reconstruct / settle) and the worker-side encrypted share store |
-| [`crates/qtn-core/src/beacon_pke.rs`](../crates/qtn-core/src/beacon_pke.rs) | Batch ephemeral RLWE-PKE with 4,720-byte ciphertexts, a single reveal round, committed share verification and a conditional honest-decoding bound |
-| [`crates/qtn-core/src/pq_vetkd.rs`](../crates/qtn-core/src/pq_vetkd.rs) | `derive_public_transport_keypair` (`tpk_pub`), `VetKdIdentityScope::{TimeLockUnixSec, BeaconRound}`, `Purpose::UtcLong` 30-year tiered pulses, and `29,568 B` 22-bit `PackedVetKdIdentityKeyV3` |
-| [`crates/qtn-core/src/state_delta.rs`](../crates/qtn-core/src/state_delta.rs) | `NS_GLOBAL` (`GlobalEconomicsState` optional key 38 `frozen_beacon` and key 39 `seeded_beacon_round` `(batch_id, round)`), `NS_BEACON_BUF` (`0x10`, pruned on resolution), `NS_BEACON` (`0x11`: `StrongBeaconRecord`, `BeaconPkBatchRecord` `"EBATCH|"`, legacy & key-scoped `"TL2|"` `PublicTimelockKeyRecord`, `TimestampAnchorRecord`), and `NS_VETKD_KEY` (`0x12`/`0x13`/`0x14`) |
-| [`crates/qtn-core/src/light_client.rs`](../crates/qtn-core/src/light_client.rs) | Standalone offline verifiers `verify_randomness_beacon_proof_json`, `verify_timestamp_token_json`, `verify_vetkd_directory_json`, and `verify_vetkd_master_json` |
+| [`crates/rta-core/src/clock.rs`](../crates/rta-core/src/clock.rs) | `SLOT_MS = 2,000`, `MIN_BURST_PACE_MS = 250`, `MAX_FUTURE_CLOCK_SKEW_MS = 5,000`, `monotonic_unix_now_ms`, and `wall_slot_emission_slots` |
+| [`crates/rta-node/src/consensus_node.rs`](../crates/rta-node/src/consensus_node.rs) | Simplex BFT monotonic wall-clock proposal pacing, live `+5 s` voter skew gate, stateless-seed `RANDAO`, and automatic `StrongBeacon` seed submission |
+| [`crates/rta-node/src/bin/signer/beacon.rs`](../crates/rta-node/src/bin/signer/beacon.rs), [`crates/rta-node/src/signer_beacon.rs`](../crates/rta-node/src/signer_beacon.rs) | `rta-signer --driver` ephemeral batch scheduler (per-worker dealing, sealed share relay, manifest signatures, reveal / reconstruct / settle) and the worker-side encrypted share store |
+| [`crates/rta-core/src/beacon_pke.rs`](../crates/rta-core/src/beacon_pke.rs) | Batch ephemeral RLWE-PKE with 4,720-byte ciphertexts, a single reveal round, committed share verification and a conditional honest-decoding bound |
+| [`crates/rta-core/src/pq_vetkd.rs`](../crates/rta-core/src/pq_vetkd.rs) | `derive_public_transport_keypair` (`tpk_pub`), `VetKdIdentityScope::{TimeLockUnixSec, BeaconRound}`, `Purpose::UtcLong` 30-year tiered pulses, and `29,568 B` 22-bit `PackedVetKdIdentityKeyV3` |
+| [`crates/rta-core/src/state_delta.rs`](../crates/rta-core/src/state_delta.rs) | `NS_GLOBAL` (`GlobalEconomicsState` optional key 38 `frozen_beacon` and key 39 `seeded_beacon_round` `(batch_id, round)`), `NS_BEACON_BUF` (`0x10`, pruned on resolution), `NS_BEACON` (`0x11`: `StrongBeaconRecord`, `BeaconPkBatchRecord` `"EBATCH|"`, legacy & key-scoped `"TL2|"` `PublicTimelockKeyRecord`, `TimestampAnchorRecord`), and `NS_VETKD_KEY` (`0x12`/`0x13`/`0x14`) |
+| [`crates/rta-core/src/light_client.rs`](../crates/rta-core/src/light_client.rs) | Standalone offline verifiers `verify_randomness_beacon_proof_json`, `verify_timestamp_token_json`, `verify_vetkd_directory_json`, and `verify_vetkd_master_json` |
 
 ---
 
 ## 6. Prototype Boundaries & Pre-Mainnet Security Gates
 
-In keeping with QuantumTrust's engineering transparency (internal wire-protocol, storage-schema, and signer-vault version headers will reset to `1` at public testnet launch):
+In keeping with Rootance's engineering transparency (internal wire-protocol, storage-schema, and signer-vault version headers will reset to `1` at public testnet launch):
 
 1. **Deployment and batch operation.** The single-host simulator derives test keys from its genesis seed. The batch driver currently needs joint custody of all local worker pipes during dealing. The driver assembles the public contributions and signed manifest, normally covering 64 rounds (maximum 128). An active batch incurs zero MP12 authorizations per covered round. Without coverage, the legacy MP12 path uses its pool. Once the first seed for a round is buffered, `GLOBAL` optional key 39 (`seeded_beacon_round`) records `(batch_id, round)` and outgoing-epoch members defer retirement/rotation until L1 settles or times out the round (while L1 rejects opening a brand-new unseeded round under a stale-epoch batch). Each worker independently checks `GLOBAL` optional key 38 (`frozen_beacon`) at a fresh finalized head before revealing. The proposer orders settlement before batch replacement. A missing witness stops settlement. Key provisioning and certified handover remain separate operator actions. [Pool replenishment](threshold-protocol-21.md#pool-replenish)
 2. **Liveness & Downtime Recovery**: If the L2 `PQ-vetKD` committee is temporarily unreachable or perturbation pool slots are exhausted, `FastBeacon` continues advancing every block with zero consensus stall. Under-threshold rounds (`< min_contributors`) settle cleanly with `weak = true` without overwriting `latest_strong_beacon`, and wall-slot cadence (`W = 30` slots) advances window origins cleanly without replaying backlogged empty rounds once `9-of-13` signers resume.

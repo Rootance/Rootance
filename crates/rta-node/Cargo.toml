@@ -1,0 +1,64 @@
+[package]
+name = "rta-node"
+version.workspace = true
+edition.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+description = "Rootance multi-host BFT stack on Commonware (Simplex ML-DSA-65, PQ-hybrid P2P, QMDB/MMR, isolated validator/signer/gateway binaries & deterministic chaos simulator)"
+
+[[bin]]
+name = "rta-validator"
+path = "src/bin/rta-validator.rs"
+
+[[bin]]
+name = "rta-signer"
+path = "src/bin/rta-signer.rs"
+
+[[bin]]
+name = "rta-gateway"
+path = "src/bin/rta-gateway.rs"
+
+[features]
+simulation = ["rta-mpc/simulation"]
+
+[dependencies]
+rta-core.workspace = true
+rta-mpc.workspace = true
+rta-zk.workspace = true
+bytes.workspace = true
+cbor2.workspace = true
+argon2.workspace = true
+chacha20poly1305.workspace = true
+commonware-actor.workspace = true
+commonware-codec.workspace = true
+commonware-consensus.workspace = true
+commonware-cryptography.workspace = true
+commonware-macros.workspace = true
+commonware-math.workspace = true
+commonware-p2p.workspace = true
+commonware-parallel.workspace = true
+commonware-runtime.workspace = true
+commonware-storage.workspace = true
+commonware-stream.workspace = true
+commonware-utils.workspace = true
+fips203.workspace = true
+fips204.workspace = true
+futures.workspace = true
+hex.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+rand_core.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sha3.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+rta-mpc = { workspace = true, features = ["simulation"] }
+rta-core = { workspace = true, features = ["dev-single-host"] }

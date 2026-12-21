@@ -1,0 +1,756 @@
+use super::*;
+
+impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> QtnSimplexAutomaton<S> {
+    pub fn new(
+        state: Arc<Mutex<QtnConsensusState>>,
+        backfill_sender: S,
+        archive: Option<ArchiveSender>,
+    ) -> Self {
+        let use_storage_commitments = archive.is_some();
+        let pace_proposals = {
+            let mut st = state.lock().unwrap();
+            st.set_require_external_commitments(use_storage_commitments);
+            st.template.trust.is_some()
+        };
+        Self {
+            state,
+            backfill_sender: Arc::new(Mutex::new(backfill_sender)),
+            archive,
+            use_storage_commitments,
+            slot_timer: None,
+            pace_proposals,
+            prebuilt_next: Arc::new(Mutex::new(None)),
+            prebuilt_hits: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            prebuild_tx: None,
+        }
+    }
+
+    pub(super) fn with_prebuild_worker(mut self, context: impl Spawner) -> Self {
+        // A busy worker can skip a speculative opportunity. Voting never waits
+        // for preparation of the next proposal or for its storage reply.
+        let (tx, mut rx) = futures::channel::mpsc::channel(1);
+        let worker = self.clone();
+        context.spawn(move |_| async move {
+            while let Some((epoch, view, parent)) = rx.next().await {
+                worker
+                    .prebuild_next_leader_proposal(epoch, view, parent)
+                    .await;
+            }
+        });
+        self.prebuild_tx = Some(tx);
+        self
+    }
+
+    /// Number of cached proposals reused by `Automaton::propose`.
+    pub fn prebuilt_proposal_hits(&self) -> u64 {
+        self.prebuilt_hits
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Signed networks pace proposals with an async clock (`2,000 ms` idle, `250 ms` when
+    /// mempool / threshold / gateway work is queued), and all live networks damp run-ahead skew.
+    /// Replay remains deterministic and needs no wall-clock reads.
+    pub fn with_slot_timer<C: Clock + Send + Sync + 'static>(mut self, clock: C) -> Self {
+        self.slot_timer = Some(Arc::new(move |ms| {
+            Box::pin(clock.sleep_until(std::time::UNIX_EPOCH + Duration::from_millis(ms)))
+        }));
+        self
+    }
+
+    /// Configures this validator as a mixed-cluster archive observer (used in large heterogeneous
+    /// simulations where only a subset of simulated nodes attach disk storage): finalized blocks
+    /// and incremental [`StateDelta`]s still commit across all four [`QtnStorageEngine`] pillars,
+    /// while consensus headers remain compatible with diskless simulation peers.
+    pub fn with_observer_only_archive(mut self) -> Self {
+        self.use_storage_commitments = false;
+        self.state
+            .lock()
+            .unwrap()
+            .set_require_external_commitments(false);
+        self
+    }
+
+    pub(super) fn send_backfill(&self, recipients: Recipients<MlDsa65PublicKey>, msg: &QtnBackfillMessage) {
+        if let Ok(bytes) = cbor2::to_canonical_vec(msg) {
+            if bytes.len() <= MAX_BACKFILL_MSG_BYTES {
+                let mut sender = self.backfill_sender.lock().unwrap();
+                let _ = sender.send(recipients, IoBuf::from(bytes), true);
+            }
+        }
+    }
+
+    /// Broadcasts `CompactProposal` (`~1.35 KB` for 1,000 txs) whenever `CH_MEMPOOL_BATCH` is active
+    /// and referenced micro-batches cover the block; otherwise broadcasts `AnnounceBlock`.
+    fn announce_proposal_or_block(&self, block: QtnSimplexBlock) {
+        let compact_opt = {
+            let bs_arc = self.state.lock().unwrap().batch_store.clone();
+            let bs = bs_arc.lock().unwrap();
+            CompactProposal::for_announcement(&block, &bs)
+        };
+        if let Some(proposal) = compact_opt {
+            self.send_backfill(
+                Recipients::All,
+                &QtnBackfillMessage::AnnounceCompactProposal { proposal },
+            );
+        } else {
+            self.send_backfill(Recipients::All, &QtnBackfillMessage::AnnounceBlock { block });
+        }
+    }
+
+    /// Speculatively pre-builds this validator's `view + 1` proposal during the `100–250 ms`
+    /// Notarize vote-aggregation RTT window whenever `RoundRobin::<Sha256>` schedules us as the
+    /// next leader (`RFC-004` §6.3).
+    pub async fn prebuild_next_leader_proposal(
+        &self,
+        parent_epoch: u64,
+        parent_view: u64,
+        parent_digest: Sha256Digest,
+    ) -> bool {
+        let next_view = parent_view.saturating_add(1);
+        let setup = {
+            let mut st = self.state.lock().unwrap();
+            let Some(my_pk) = st.is_local_round_robin_leader(parent_epoch, next_view) else {
+                return false;
+            };
+            let Some(&parent_meta) = st.snapshots.get(&parent_digest) else {
+                return false;
+            };
+            let revisions = (
+                st.threshold_revision,
+                st.mempool_revision,
+                st.order_revision,
+                st.beacon_op_revision,
+            );
+            let has_pending_work = st.has_pending_work();
+            let expected_pace_ms = if self.pace_proposals {
+                if has_pending_work {
+                    MIN_BURST_PACE_MS
+                } else {
+                    TARGET_SIMPLEX_PACE_MS.min(1_500)
+                }
+            } else {
+                0
+            };
+            let elapsed = st
+                .parent_received_instant
+                .get(&parent_digest)
+                .map_or(0, |t| t.elapsed().as_millis() as u64);
+            let predicted_ts_ms = match &st.wall_clock_ms {
+                Some(clock) => clock()
+                    .saturating_add(expected_pace_ms.saturating_sub(elapsed))
+                    .max(parent_meta.last_block_timestamp_ms.saturating_add(MIN_BLOCK_TIMESTAMP_STEP_MS)),
+                None => parent_meta.last_block_timestamp_ms.saturating_add(SLOT_MS),
+            };
+            let next_ctx = SimplexContext {
+                round: Round::new(Epoch::new(parent_epoch), View::new(next_view)),
+                leader: my_pk,
+                parent: (View::new(parent_view), parent_digest),
+            };
+            let Some(pending) =
+                st.prepare_proposal_with_timestamp(&next_ctx, Some(predicted_ts_ms), false)
+            else {
+                return false;
+            };
+            Some((next_ctx, predicted_ts_ms, revisions, pending))
+        };
+        let Some((
+            next_ctx,
+            predicted_ts_ms,
+            (threshold_revision, mempool_revision, order_revision, beacon_op_revision),
+            pending,
+        )) = setup
+        else {
+            return false;
+        };
+        let Ok(opt_spec) = self
+            .speculative_prepare_on_store(
+                digest_bytes(&pending.parent_digest),
+                pending.prepared.height(),
+                pending.prepared.state_delta().clone(),
+            )
+            .await
+        else {
+            return false;
+        };
+        let prep_token = opt_spec.map(|(tok, _)| tok);
+        let external_commitments = opt_spec.map(|(_, c)| c);
+        let finished = {
+            let mut st = self.state.lock().unwrap();
+            st.finish_proposal(&next_ctx, pending, external_commitments)
+        };
+        let Some((digest, block, header_hash)) = finished else {
+            if let Some(tok) = prep_token {
+                self.speculative_discard_on_store(tok);
+            }
+            return false;
+        };
+        let prev = self
+            .prebuilt_next
+            .lock()
+            .unwrap()
+            .replace(PrebuiltNextProposal {
+                epoch: parent_epoch,
+                view: next_view,
+                parent_view,
+                parent_digest,
+                predicted_ts_ms,
+                threshold_revision,
+                mempool_revision,
+                order_revision,
+                beacon_op_revision,
+                prep_token,
+                digest,
+                block,
+                header_hash,
+            });
+        if let Some(old) = prev {
+            if let Some(old_tok) = old.prep_token {
+                self.speculative_discard_on_store(old_tok);
+            }
+        }
+        true
+    }
+
+    pub(super) fn push_commits(&self, committed: Vec<(FinalizedSimplexEntry, StateDelta)>) {
+        if let Some(ref tx) = self.archive {
+            for (entry, delta) in committed {
+                let _ = tx.unbounded_send(ArchiveRequest::Commit(Box::new(entry), Box::new(delta)));
+            }
+        }
+    }
+
+    pub(super) fn push_landmarks(&self, landmarks: Vec<L1LandmarkRecord>) {
+        if let Some(ref tx) = self.archive {
+            for lm in landmarks {
+                let _ = tx.unbounded_send(ArchiveRequest::PersistLandmark(Box::new(lm)));
+            }
+        }
+    }
+
+    pub(super) async fn speculative_prepare_on_store(
+        &self,
+        parent_digest: [u8; 32],
+        height: u64,
+        delta: StateDelta,
+    ) -> Result<Option<(u64, ExternalBlockCommitments)>, String> {
+        if !self.use_storage_commitments {
+            return Ok(None);
+        }
+        let Some(ref archive_tx) = self.archive else {
+            return Ok(None);
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        archive_tx
+            .unbounded_send(ArchiveRequest::SpeculativePrepare {
+                parent_digest,
+                height,
+                delta: Box::new(delta),
+                reply: reply_tx,
+            })
+            .map_err(|_| "storage committer channel closed".to_string())?;
+        let res = reply_rx
+            .await
+            .map_err(|_| "storage committer dropped speculative prepare reply".to_string())??;
+        Ok(Some(res))
+    }
+
+    pub(super) fn speculative_register_on_store(
+        &self,
+        prep_token: u64,
+        simplex_digest: [u8; 32],
+        header_hash: [u8; 32],
+    ) {
+        if self.use_storage_commitments {
+            if let Some(ref archive_tx) = self.archive {
+                let _ = archive_tx.unbounded_send(ArchiveRequest::SpeculativeRegister {
+                    prep_token,
+                    simplex_digest,
+                    header_hash,
+                });
+            }
+        }
+    }
+
+    fn speculative_discard_on_store(&self, prep_token: u64) {
+        if self.use_storage_commitments {
+            if let Some(ref archive_tx) = self.archive {
+                let _ = archive_tx.unbounded_send(ArchiveRequest::SpeculativeDiscard(prep_token));
+            }
+        }
+    }
+
+    /// Verifies `block` against speculative `QtnStorageEngine` commitments (when storage is
+    /// attached) and registers its `MerkleizedBatch` so `Reporter::report` commits with zero re-hashing.
+    pub(super) async fn preverify_block_with_storage(
+        &self,
+        block: &QtnSimplexBlock,
+    ) -> Result<Sha256Digest, String> {
+        self.preverify_block_with_storage_mode(block, false).await
+    }
+
+    pub(super) async fn preverify_block_with_storage_mode(
+        &self,
+        block: &QtnSimplexBlock,
+        witness_free_replay: bool,
+    ) -> Result<Sha256Digest, String> {
+        if !self.use_storage_commitments || self.archive.is_none() {
+            return self
+                .state
+                .lock()
+                .unwrap()
+                .verify_standalone_block_with_mode(block, witness_free_replay);
+        }
+        let prep_opt = {
+            let mut st = self.state.lock().unwrap();
+            st.prepare_standalone_verification_with_mode(block, false, witness_free_replay)?
+        };
+        let Some(prepared) = prep_opt else {
+            return Ok(block.digest());
+        };
+        let delta_clone = prepared.state_delta().clone();
+        let Some((prep_token, commitments)) = self
+            .speculative_prepare_on_store(*block.parent_digest, block.height, delta_clone)
+            .await?
+        else {
+            return Err("storage commitments enabled but speculative prepare returned None".into());
+        };
+        let finish_res = {
+            let mut st = self.state.lock().unwrap();
+            st.finish_standalone_verification(block, prepared, Some(commitments))
+        };
+        match finish_res {
+            Ok(digest) => {
+                self.speculative_register_on_store(
+                    prep_token,
+                    digest_bytes(&digest),
+                    *block.expected_header_hash,
+                );
+                Ok(digest)
+            }
+            Err(e) => {
+                self.speculative_discard_on_store(prep_token);
+                Err(e)
+            }
+        }
+    }
+
+    /// Pre-verifies any buffered `received_raw` descendants rooted at `parent_digest` using real
+    /// `QtnStorageEngine` commitments so subsequent synchronous `cascade` never falls back to
+    /// standalone commitments.
+    pub(super) async fn preverify_ready_children_of(&self, parent_digest: Sha256Digest) {
+        if !self.use_storage_commitments || self.archive.is_none() {
+            return;
+        }
+        let initial_children: Vec<QtnSimplexBlock> = {
+            let st = self.state.lock().unwrap();
+            st.received_raw
+                .iter()
+                .filter(|(cd, b)| {
+                    !st.verified_blocks.contains_key(*cd)
+                        && Sha256Digest::from(*b.parent_digest) == parent_digest
+                })
+                .map(|(_, b)| b.clone())
+                .collect()
+        };
+        for child in initial_children {
+            self.preverify_ready_chain(&child).await;
+        }
+    }
+
+    /// Pre-verifies any buffered `received_raw` chain starting at `seed` whose parent snapshot is
+    /// already known, populating `verified_blocks` with real `QtnStorageEngine` commitments before
+    /// synchronous `cascade` / `retry_deferred_finalizations` run.
+    pub(super) async fn preverify_ready_chain(&self, seed: &QtnSimplexBlock) {
+        if !self.use_storage_commitments || self.archive.is_none() {
+            return;
+        }
+        let mut queue: VecDeque<QtnSimplexBlock> = VecDeque::from([seed.clone()]);
+        while let Some(blk) = queue.pop_front() {
+            let parent_known = {
+                let st = self.state.lock().unwrap();
+                let d = blk.digest();
+                if st.verified_blocks.contains_key(&d) {
+                    true
+                } else {
+                    st.snapshots
+                        .contains_key(&Sha256Digest::from(*blk.parent_digest))
+                }
+            };
+            if !parent_known {
+                continue;
+            }
+            if let Ok(verified_d) = self.preverify_block_with_storage(&blk).await {
+                let children: Vec<QtnSimplexBlock> = {
+                    let st = self.state.lock().unwrap();
+                    st.received_raw
+                        .iter()
+                        .filter(|(cd, b)| {
+                            !st.verified_blocks.contains_key(*cd)
+                                && Sha256Digest::from(*b.parent_digest) == verified_d
+                        })
+                        .map(|(_, b)| b.clone())
+                        .collect()
+                };
+                queue.extend(children);
+            }
+        }
+    }
+
+    pub(super) fn run_network_actions(
+        &self,
+        peer: &MlDsa65PublicKey,
+        request_blocks: Vec<Sha256Digest>,
+        request_finalized: Option<(u64, Vec<MlDsa65PublicKey>)>,
+    ) {
+        for d in request_blocks {
+            self.send_backfill(
+                Recipients::One(peer.clone()),
+                &QtnBackfillMessage::RequestBlock {
+                    digest: ByteArray::new(digest_bytes(&d)),
+                },
+            );
+        }
+        if let Some((from_height, targets)) = request_finalized {
+            if !targets.is_empty() {
+                self.send_backfill(
+                    Recipients::Some(targets),
+                    &QtnBackfillMessage::RequestFinalized { from_height },
+                );
+            }
+        }
+    }
+
+    pub fn retry_missing_backfills(&self) {
+        let missing: Vec<Sha256Digest> = {
+            let st = self.state.lock().unwrap();
+            let mut set = BTreeSet::new();
+            for (_, _, d, _) in &st.deferred_finalizations {
+                if !st.verified_blocks.contains_key(d) {
+                    set.insert(*d);
+                }
+            }
+            for d in st.waiting_on_parent.keys() {
+                if !st.snapshots.contains_key(d) {
+                    set.insert(*d);
+                }
+            }
+            set.into_iter().collect()
+        };
+        for d in missing {
+            self.send_backfill(
+                Recipients::All,
+                &QtnBackfillMessage::RequestBlock {
+                    digest: ByteArray::new(digest_bytes(&d)),
+                },
+            );
+        }
+    }
+}
+
+impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for QtnSimplexAutomaton<S> {
+    type Context = SimplexContext<Sha256Digest, MlDsa65PublicKey>;
+    type Digest = Sha256Digest;
+
+    async fn propose(&mut self, context: Self::Context) -> oneshot::Receiver<Self::Digest> {
+        let (tx, rx) = oneshot::channel();
+        if let Some(timer) = &self.slot_timer {
+            // `R2-TB-07`: Anchor proposal pacing to LOCAL monotonic receipt time of the parent
+            // block (capped strictly below `leader_timeout / 2`, <= 1,500 ms idle / <= 250 ms
+            // burst) so a Byzantine leader pushing `parent_ts` forward by up to +5 s cannot stall
+            // the next honest leader into view-change timeouts!
+            let mut wake_on_work = None;
+            let next = {
+                let mut st = self.state.lock().unwrap();
+                let now = st
+                    .wall_clock_ms
+                    .as_ref()
+                    .map(|c| c())
+                    .unwrap_or_else(rta_core::clock::monotonic_unix_now_ms);
+                let elapsed_since_parent_ms = st
+                    .parent_received_instant
+                    .get(&context.parent.1)
+                    .map(|t| t.elapsed().as_millis() as u64)
+                    .unwrap_or(TARGET_SIMPLEX_PACE_MS);
+                if self.pace_proposals {
+                    let has_pending_work = st.has_pending_work();
+                    if !has_pending_work
+                        && elapsed_since_parent_ms < TARGET_SIMPLEX_PACE_MS.min(1_500)
+                    {
+                        let (wake, rx) = futures::channel::oneshot::channel();
+                        st.idle_wakeup = Some(wake);
+                        wake_on_work = Some((
+                            rx,
+                            now.saturating_add(
+                                MIN_BURST_PACE_MS.saturating_sub(elapsed_since_parent_ms),
+                            ),
+                        ));
+                    }
+                    let pace = if has_pending_work {
+                        MIN_BURST_PACE_MS
+                    } else {
+                        TARGET_SIMPLEX_PACE_MS.min(1_500)
+                    };
+                    let remaining = pace.saturating_sub(elapsed_since_parent_ms);
+                    (remaining > 0).then(|| now.saturating_add(remaining))
+                } else {
+                    let parent_ts = st
+                        .snapshots
+                        .get(&context.parent.1)
+                        .map(|s| s.last_block_timestamp_ms);
+                    if let Some(ts) = parent_ts {
+                        let half_skew = MAX_FUTURE_CLOCK_SKEW_MS / 2;
+                        if ts.saturating_add(MIN_BLOCK_TIMESTAMP_STEP_MS)
+                            > now.saturating_add(half_skew)
+                        {
+                            // Bound unpaced dev wait to <= 250 ms so 600 ms leader_timeout is never tripped.
+                            Some(now.saturating_add(MIN_BURST_PACE_MS))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(ms) = next {
+                if let Some((wake, burst_at)) = wake_on_work {
+                    if let futures::future::Either::Right((Ok(()), _)) =
+                        futures::future::select(timer(ms), wake).await
+                    {
+                        if let Some(worker) = &mut self.prebuild_tx {
+                            let _ = worker.try_send((
+                                context.round.epoch().get(),
+                                context.parent.0.get(),
+                                context.parent.1,
+                            ));
+                        }
+                        timer(burst_at).await;
+                    }
+                } else {
+                    timer(ms).await;
+                }
+            }
+        }
+        // Check `PrebuiltNextProposal` zero-latency reuse gate (`RFC-004` §6.3):
+        if let Some(pre) = self.prebuilt_next.lock().unwrap().take() {
+            let reuse_ok = {
+                let st = self.state.lock().unwrap();
+                let ts_ok = st
+                    .wall_clock_ms
+                    .as_ref()
+                    .is_none_or(|clock| pre.predicted_ts_ms <= clock().saturating_add(500));
+                pre.epoch == context.round.epoch().get()
+                    && pre.view == context.round.view().get()
+                    && pre.parent_view == context.parent.0.get()
+                    && pre.parent_digest == context.parent.1
+                    && ts_ok
+                    && st.threshold_revision == pre.threshold_revision
+                    && st.mempool_revision == pre.mempool_revision
+                    && st.order_revision == pre.order_revision
+                    && st.beacon_op_revision == pre.beacon_op_revision
+            };
+            if reuse_ok {
+                if let Some(tok) = pre.prep_token {
+                    self.speculative_register_on_store(
+                        tok,
+                        digest_bytes(&pre.digest),
+                        pre.header_hash,
+                    );
+                }
+                self.prebuilt_hits
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.announce_proposal_or_block(pre.block);
+                tx.send_lossy(pre.digest);
+                return rx;
+            } else if let Some(tok) = pre.prep_token {
+                self.speculative_discard_on_store(tok);
+            }
+        }
+        let pending = {
+            let mut st = self.state.lock().unwrap();
+            st.prepare_proposal(&context)
+        };
+        if let Some(pending) = pending {
+            let spec = self
+                .speculative_prepare_on_store(
+                    digest_bytes(&pending.parent_digest),
+                    pending.prepared.height(),
+                    pending.prepared.state_delta().clone(),
+                )
+                .await;
+            if let Ok(opt_spec) = spec {
+                let external_commitments = opt_spec.map(|(_, c)| c);
+                let finished = {
+                    let mut st = self.state.lock().unwrap();
+                    st.finish_proposal(&context, pending, external_commitments)
+                };
+                if let Some((digest, block, header_hash)) = finished {
+                    if let Some((prep_token, _)) = opt_spec {
+                        self.speculative_register_on_store(
+                            prep_token,
+                            digest_bytes(&digest),
+                            header_hash,
+                        );
+                    }
+                    self.announce_proposal_or_block(block);
+                    tx.send_lossy(digest);
+                } else if let Some((prep_token, _)) = opt_spec {
+                    self.speculative_discard_on_store(prep_token);
+                }
+            }
+        }
+        rx
+    }
+
+    async fn verify(
+        &mut self,
+        context: Self::Context,
+        payload: Self::Digest,
+    ) -> oneshot::Receiver<bool> {
+        let (tx, rx) = oneshot::channel();
+
+        let known_with_parent = {
+            let st = self.state.lock().unwrap();
+            st.get_known_block(&payload)
+                .filter(|_| st.snapshots.contains_key(&context.parent.1))
+        };
+        if let Some(raw) = known_with_parent {
+            // `R2-TB-07` & RFC §2.1: If a live proposal timestamp is moderately ahead
+            // (`+SKEW < ts - now <= 2*SKEW`), asynchronously suspend until it enters `+SKEW`
+            // instead of immediately rejecting an honest leader with small NTP drift.
+            if let Some(timer) = &self.slot_timer {
+                let suspend_until = {
+                    let st = self.state.lock().unwrap();
+                    st.wall_clock_ms.as_ref().and_then(|clock| {
+                        let now = clock();
+                        let max_now = now.saturating_add(MAX_FUTURE_CLOCK_SKEW_MS);
+                        let max_suspend = now.saturating_add(MAX_FUTURE_CLOCK_SKEW_MS * 2);
+                        if raw.timestamp_unix_ms > max_now && raw.timestamp_unix_ms <= max_suspend {
+                            Some(raw.timestamp_unix_ms.saturating_sub(MAX_FUTURE_CLOCK_SKEW_MS))
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if let Some(target_ms) = suspend_until {
+                    timer(target_ms).await;
+                }
+            }
+            let pre_ok = self.preverify_block_with_storage(&raw).await.is_ok();
+            let ok = pre_ok && {
+                let mut st = self.state.lock().unwrap();
+                st.verify_block_against_context(&context, payload, &raw).is_ok()
+            };
+            tx.send_lossy(ok);
+            if ok {
+                if let Some(worker) = &mut self.prebuild_tx {
+                    let _ = worker.try_send((
+                        context.round.epoch().get(),
+                        context.round.view().get(),
+                        payload,
+                    ));
+                }
+            }
+            return rx;
+        }
+
+        let request_digests = {
+            let mut st = self.state.lock().unwrap();
+            if st.get_known_block(&payload).is_some() {
+                st.waiting_on_parent
+                    .entry(context.parent.1)
+                    .or_default()
+                    .push((payload, (context.clone(), tx)));
+                vec![context.parent.1]
+            } else {
+                st.pending_verifies
+                    .entry(payload)
+                    .or_default()
+                    .push((context.clone(), tx));
+                let mut reqs = vec![payload];
+                if !st.snapshots.contains_key(&context.parent.1) {
+                    reqs.push(context.parent.1);
+                }
+                reqs
+            }
+        };
+
+        for d in request_digests {
+            let arr: [u8; 32] = d.as_ref().try_into().expect("32-byte digest");
+            self.send_backfill(
+                Recipients::All,
+                &QtnBackfillMessage::RequestBlock {
+                    digest: ByteArray::new(arr),
+                },
+            );
+        }
+        rx
+    }
+}
+
+impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> CertifiableAutomaton for QtnSimplexAutomaton<S> {}
+
+impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Relay for QtnSimplexAutomaton<S> {
+    type Digest = Sha256Digest;
+    type PublicKey = MlDsa65PublicKey;
+    type Plan = Plan<MlDsa65PublicKey>;
+
+    fn broadcast(&mut self, payload: Self::Digest, _plan: Self::Plan) -> Feedback {
+        let block = {
+            let st = self.state.lock().unwrap();
+            st.get_known_block(&payload)
+        };
+        if let Some(block) = block {
+            self.announce_proposal_or_block(block);
+        }
+        Feedback::Ok
+    }
+}
+
+impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Reporter for QtnSimplexAutomaton<S> {
+    type Activity = Activity<MlDsa65SimplexScheme, Sha256Digest>;
+
+    fn report(&mut self, activity: Self::Activity) -> Feedback {
+        match &activity {
+            Activity::Finalization(fin) => {
+                let epoch = fin.proposal.round.epoch().get();
+                let view = fin.proposal.round.view().get();
+                let digest = fin.proposal.payload;
+                let cert = fin.certificate.clone();
+                let missing = {
+                    let mut st = self.state.lock().unwrap();
+                    match st.try_commit_finalization(epoch, view, digest, cert.clone()) {
+                        Some(items) => {
+                            // Enqueue archive commits while holding `state` so no concurrent
+                            // archive lookup can race ahead of newly evicted in-memory entries.
+                            self.push_commits(items);
+                            None
+                        }
+                        None => {
+                            st.defer_finalization(epoch, view, digest, cert);
+                            Some(digest)
+                        }
+                    }
+                };
+                if let Some(d) = missing {
+                    self.send_backfill(
+                        Recipients::All,
+                        &QtnBackfillMessage::RequestBlock {
+                            digest: ByteArray::new(digest_bytes(&d)),
+                        },
+                    );
+                }
+            }
+            Activity::ConflictingNotarize(_)
+            | Activity::ConflictingFinalize(_)
+            | Activity::NullifyFinalize(_) => {
+                let mut st = self.state.lock().unwrap();
+                if let Some(pair) = activity_to_l1_equivocation(&st.scheme, &activity) {
+                    st.equivocations.push(pair);
+                }
+            }
+            _ => {}
+        }
+        Feedback::Ok
+    }
+}

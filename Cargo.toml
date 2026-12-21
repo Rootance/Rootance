@@ -1,25 +1,25 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/qtn-zk",
-    "crates/qtn-core",
-    "crates/qtn-mpc",
-    "crates/qtn-cli",
+    "crates/rta-zk",
+    "crates/rta-core",
+    "crates/rta-mpc",
+    "crates/rta-cli",
     "sdks/rust",
-    "crates/qtn-node",
+    "crates/rta-node",
 ]
 
 [workspace.package]
 version = "0.5.0"
 edition = "2021"
-homepage = "https://quantumtrust.network"
-repository = "https://github.com/quantumtrust-network/qtn"
+homepage = "https://rootance.org"
+repository = "https://github.com/Rootance/rootance"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-qtn-zk = { path = "crates/qtn-zk", version = "0.5.0" }
-qtn-core = { path = "crates/qtn-core", version = "0.5.0", default-features = false }
-qtn-mpc = { path = "crates/qtn-mpc", version = "0.5.0" }
+rta-zk = { path = "crates/rta-zk", version = "0.5.0" }
+rta-core = { path = "crates/rta-core", version = "0.5.0", default-features = false }
+rta-mpc = { path = "crates/rta-mpc", version = "0.5.0" }
 fips203 = "0.5"
 fips204 = "0.5"
 aes = { version = "0.9.4", features = ["zeroize"] }

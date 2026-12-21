@@ -1,0 +1,575 @@
+use super::*;
+use std::os::unix::fs::PermissionsExt;
+
+#[test]
+fn mesh_timeouts_rotate_only_the_missing_holder() {
+    let mut health = VetKdHealth::default();
+    let ids: Vec<_> = (1..=9).collect();
+    let errors = ids
+        .iter()
+        .filter(|&&id| id != 5)
+        .map(|&id| {
+            (
+                id,
+                Reply::Refused {
+                    reason: if id < 5 {
+                        "mpc peer [5]: inbound connection timeout"
+                    } else {
+                        "mpc peer 5: connection timeout"
+                    }
+                    .into(),
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    health.observe(&ids, &errors);
+    assert_eq!(health.excluded.keys().copied().collect::<Vec<_>>(), vec![5]);
+    assert!(!health.candidates(1..=13, 9, 1)[..9].contains(&5));
+}
+
+#[test]
+fn rotation_defers_assigned_workers_and_isolates_missing_master() {
+    let mut rotation = RotationTracker {
+        epoch: Some(3),
+        ..Default::default()
+    };
+    let key = Id::new([7; 32]);
+    let mut workers = Workers::new();
+    let (send, recv) = mpsc::channel();
+    workers.insert(
+        1,
+        DriverWorker::mock(move |_| {
+            recv.recv_timeout(Duration::from_secs(3)).unwrap();
+            Ok(Reply::ScopedMaintenance {
+                node: 1,
+                epoch: 3,
+                missing_masters: [key].into(),
+            })
+        }),
+    );
+    rotation.poll(&mut workers, true).unwrap();
+    let roster = BTreeSet::from([1u32]);
+    let mut order = serde_json::json!({"active_signers": [1], "key_id": hex::encode([8; 32])});
+    assert!(rotation.order_waits(&order, 1, Some(&roster)));
+    let path = std::env::temp_dir().join(format!("qtn-wait-{}.cbor", std::process::id()));
+    let mut health = VetKdHealth::default();
+    assert!(pending_command(
+        &mut workers,
+        &mut health,
+        &path,
+        10,
+        1,
+        0,
+        Some(Id::new([1; 32])),
+        &order,
+        &rotation
+    )
+    .unwrap_err()
+    .contains("reconciling"));
+    assert!(!path.exists() && health.excluded.is_empty());
+    rotation.pending.get_mut(&1).unwrap().warn_after = Instant::now();
+    rotation.poll(&mut workers, false).unwrap();
+    assert!(rotation.pending.contains_key(&1));
+    send.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !rotation.pending.is_empty() {
+        rotation.poll(&mut workers, false).unwrap();
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert!(rotation.confirmed.contains_key(&1));
+    assert!(!rotation.order_waits(&order, 1, Some(&roster)));
+    // Erased ex-roster workers in `confirmed` must not count toward `threshold`.
+    rotation.confirmed.insert(99, 999);
+    let unassigned = serde_json::json!({"key_id": hex::encode([8; 32])});
+    assert!(rotation.order_waits(&unassigned, 2, Some(&roster)));
+    rotation.confirmed.remove(&99);
+    order["key_id"] = hex::encode(*key).into();
+    assert!(rotation.order_waits(&order, 1, Some(&roster)));
+    rotation.maintenance.get_mut(&1).unwrap().0 = Instant::now();
+    rotation.schedule_maintenance();
+    assert!(!rotation.confirmed.contains_key(&1));
+    // After a maintenance worker completes, `next_maintenance` enforces a cluster cooldown
+    // so `all_reconciled` is guaranteed at least one scheduling window before the next pass.
+    rotation.confirmed.insert(2, 2);
+    rotation.maintenance.insert(2, (Instant::now(), BTreeSet::new()));
+    rotation.next_maintenance = Some(Instant::now() + Duration::from_secs(2));
+    rotation.schedule_maintenance();
+    assert!(rotation.confirmed.contains_key(&2));
+}
+
+#[test]
+fn rotation_tracks_late_members_and_retries_only_refusals() {
+    let mut rotation = RotationTracker::default();
+    let mut workers = Workers::new();
+    for node in 1..=4 {
+        let mut calls = 0;
+        workers.insert(
+            node,
+            DriverWorker::mock(move |job| {
+                assert!(matches!(job, Job::ReconcileRotation));
+                calls += 1;
+                if node == 4 && calls == 1 {
+                    return Ok(Reply::Refused {
+                        reason: "busy".into(),
+                    });
+                }
+                if node == 3 {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert!(calls <= if node == 4 { 2 } else { 1 });
+                Ok(Reply::Status {
+                    node,
+                    height: 1,
+                    consumed: 0,
+                })
+            }),
+        );
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    for expected in [3, 4] {
+        loop {
+            rotation.poll(&mut workers, true).unwrap();
+            if rotation.pending.is_empty() && rotation.confirmed.len() == expected {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(workers.len(), 4);
+        rotation.backoff.clear();
+    }
+}
+
+#[test]
+fn multi_peer_reports_count_each_selected_reporter_once() {
+    let ids: Vec<_> = (1..=9).collect();
+    let refused = |node, reason: &str| {
+        (
+            node,
+            Reply::Refused {
+                reason: reason.into(),
+            },
+        )
+    };
+    let mut health = VetKdHealth::default();
+    let mut replies: Vec<_> = (1..=4)
+        .map(|id| refused(id, "mpc peer [5, 8, 8, 42]: inbound connection timeout"))
+        .collect();
+    replies.extend([6, 7, 9].map(|id| refused(id, "mpc peer 5: connection timeout")));
+    // A peer error from 5 or 8 does not by itself identify the failed node.
+    replies.push(refused(5, "mpc peer 5: connection timeout"));
+    replies.push(refused(8, "mpc peer 8: connection timeout"));
+    health.observe(&ids, &replies);
+    assert_eq!(health.excluded.keys().copied().collect::<Vec<_>>(), vec![5]);
+    let next = [1, 2, 3, 4, 6, 7, 8, 9, 10];
+    let replies = next.map(|id| refused(id, "mpc peer [8]: inbound connection timeout"));
+    health.observe(&next, &replies);
+    assert_eq!(
+        health.excluded.keys().copied().collect::<Vec<_>>(),
+        vec![5, 8]
+    );
+
+    let mut health = VetKdHealth::default();
+    let replies: Vec<_> = (1..=7)
+        .map(|id| refused(id, "mpc peer [8, 9]: inbound connection timeout"))
+        // Neither target has a local failure. Only the independent lists
+        // above can cause both cooldowns in this round.
+        .chain([8, 9].map(|id| refused(id, "mpc peer []: connection timeout")))
+        .collect();
+    health.observe(&ids, &replies);
+    assert_eq!(
+        health.excluded.keys().copied().collect::<Vec<_>>(),
+        vec![8, 9]
+    );
+    let retry = health.candidates(1..=13, 9, 1);
+    assert!(retry[..9].iter().all(|id| !matches!(id, 8 | 9)));
+    assert!(retry[..9].iter().filter(|&&id| id >= 10).count() >= 2);
+
+    // Missing replies and local failures are actionable even when many
+    // peers were affected, without cooling down the reporting holders.
+    let mut health = VetKdHealth::default();
+    let replies: Vec<_> = (1..=4)
+        .map(|id| refused(id, "mpc peer [5, 8]: inbound connection timeout"))
+        .chain([6, 7, 9].map(|id| refused(id, "mpc peer 5: connection timeout")))
+        .chain([refused(8, "no available slot")])
+        .collect();
+    health.observe(&ids, &replies);
+    assert_eq!(
+        health.excluded.keys().copied().collect::<Vec<_>>(),
+        vec![5, 8]
+    );
+}
+
+#[test]
+fn orders_harvest_preparation_once_and_cancel_unfinished_or_changed_groups() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let cancelled = Arc::new(AtomicUsize::new(0));
+    let mode = Arc::new(AtomicUsize::new(0));
+    let mut workers = Workers::new();
+    let digest = Id::new([42; 32]);
+    for node in 1..=4 {
+        let child = Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (requests, rx) = mpsc::sync_channel::<Arc<Vec<u8>>>(1);
+        let (tx, replies) = mpsc::sync_channel(1);
+        let (calls, cancelled, mode) = (calls.clone(), cancelled.clone(), mode.clone());
+        std::thread::spawn(move || {
+            while let Ok(frame) = rx.recv() {
+                let raw = worker_rpc::read_frame(&mut frame.as_slice())
+                    .unwrap()
+                    .unwrap();
+                let job = rta_zk::threshold::decode(&raw, worker_rpc::MAX_JOB).unwrap();
+                let reply = match job {
+                    Job::PrepareSampleG { signers } if signers.is_empty() => {
+                        cancelled.fetch_add(1, Ordering::SeqCst);
+                        Reply::Discarded
+                    }
+                    Job::PrepareSampleG { signers } => {
+                        assert!(signers.contains(&node));
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        match mode.load(Ordering::SeqCst) {
+                            0 => Reply::SampleGPreparation { prepared: None },
+                            2 if node == 2 => Reply::Refused {
+                                reason: "unavailable".into(),
+                            },
+                            _ => Reply::SampleGPreparation {
+                                prepared: Some(digest),
+                            },
+                        }
+                    }
+                    Job::Refill { capacity: 0, .. } => Reply::Discarded,
+                    Job::Refill { finish: false, .. } => Reply::Refilling { pool_ready: false },
+                    _ => panic!("unexpected job during preparation"),
+                };
+                if tx.send(Ok(reply)).is_err() {
+                    break;
+                }
+            }
+        });
+        workers.insert(
+            node,
+            DriverWorker {
+                child,
+                auth: None,
+                requests,
+                replies,
+                discard_next_reply: false,
+            },
+        );
+    }
+    let mut health = VetKdHealth::default();
+    health.precompute(&mut workers, 3);
+    assert!(health.prepared.is_none());
+    mode.store(1, Ordering::SeqCst);
+    assert_eq!(
+        health.take_preparation(&mut workers, &[1, 2, 3]),
+        Some(digest)
+    );
+    assert_eq!(health.take_preparation(&mut workers, &[1, 2, 3]), None);
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
+    assert_eq!(cancelled.load(Ordering::SeqCst), 0);
+
+    health.next_prepare = None;
+    health.precompute(&mut workers, 4);
+    assert_eq!(
+        health.take_preparation(&mut workers, &[1, 2, 3, 4]),
+        Some(digest)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 10);
+    mode.store(0, Ordering::SeqCst);
+    for ids in [[1, 2, 3], [1, 2, 4]] {
+        health.next_prepare = None;
+        health.precompute(&mut workers, 3);
+        assert_eq!(health.take_preparation(&mut workers, &ids), None);
+        assert!(health.preparing.is_empty());
+    }
+    assert_eq!(cancelled.load(Ordering::SeqCst), 6);
+    assert_eq!(calls.load(Ordering::SeqCst), 19);
+
+    // A failed preflight rotates to a healthy spare after a short delay.
+    mode.store(2, Ordering::SeqCst);
+    health.next_prepare = None;
+    health.precompute(&mut workers, 3);
+    assert_eq!(health.excluded.keys().copied().collect::<Vec<_>>(), vec![2]);
+    assert!(health.next_prepare.unwrap() <= Instant::now() + Duration::from_secs(2));
+    health.next_prepare = None;
+    health.precompute(&mut workers, 3);
+    assert_eq!(health.prepared, Some(digest));
+
+    let mut pool = PoolScheduler::default();
+    let dir = std::env::temp_dir().join(format!("qtn-refill-test-{}", std::process::id()));
+    // A missing holder must not cancel a warm preparation before any refill can start.
+    pool.poll(
+        &mut workers,
+        &mut health,
+        &(1..=5).collect(),
+        &dir,
+        1,
+        64,
+        32,
+        None,
+        "127.0.0.1:9",
+        "/rpc/beacon/op",
+    );
+    assert!(!pool.is_in_flight() && health.prepared == Some(digest));
+    pool.backoff.clear();
+    pool.poll(
+        &mut workers,
+        &mut health,
+        &(1..=4).collect(),
+        &dir,
+        1,
+        64,
+        32,
+        None,
+        "127.0.0.1:9",
+        "/rpc/beacon/op",
+    );
+    assert!(pool.is_in_flight() && health.preparing.is_empty() && health.prepared.is_none());
+    pool.poll(
+        &mut workers,
+        &mut health,
+        &(1..=4).collect(),
+        &dir,
+        1,
+        64,
+        32,
+        None,
+        "127.0.0.1:9",
+        "/rpc/beacon/op",
+    );
+    assert!(pool.is_in_flight());
+    pool.cancel(&mut workers);
+    assert!(!pool.is_in_flight());
+}
+
+#[test]
+fn vetkd_cooldown_avoids_failed_middle_holder() {
+    let mut h = VetKdHealth::default();
+    assert_eq!(
+        &h.candidates(1..=13, 9, 1)[..9],
+        &[5, 6, 7, 8, 9, 10, 11, 12, 13]
+    );
+    h.exclude(5);
+    for attempt in 1..5 {
+        assert!(!h.candidates(1..=13, 9, attempt)[..9].contains(&5));
+    }
+    assert!(h.candidates(1..=9, 9, 1)[..9].contains(&5));
+}
+
+#[test]
+fn driver_reselects_before_authorization_on_exit_and_empty_inventory() {
+    // Exercise the same framed job queue as a real worker. One channel
+    // closes, one holder refuses, and the others approve the final set.
+    let mut workers = Workers::new();
+    for node in 1..=5 {
+        let child = Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (requests, rx) = mpsc::sync_channel::<Arc<Vec<u8>>>(1);
+        let (tx, replies) = mpsc::sync_channel(1);
+        if node == 1 {
+            drop(rx);
+        } else {
+            std::thread::spawn(move || {
+                while let Ok(bytes) = rx.recv() {
+                    let raw = worker_rpc::read_frame(&mut bytes.as_slice())
+                        .unwrap()
+                        .unwrap();
+                    let Job::ApproveDerivation { call_id, signers } =
+                        rta_zk::threshold::decode(&raw, worker_rpc::MAX_JOB).unwrap()
+                    else {
+                        panic!("cannot consume a session during selection")
+                    };
+                    assert_eq!(call_id, 8);
+                    let reply = if node == 2 {
+                        Reply::Refused {
+                            reason: "no available slot".into(),
+                        }
+                    } else {
+                        Reply::Vote {
+                            node,
+                            digest: Id::new([signers[0] as u8; 32]),
+                            signature: vec![signers[0] as u8].into(),
+                        }
+                    };
+                    if tx.send(Ok(reply)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        workers.insert(
+            node,
+            DriverWorker {
+                auth: None,
+                child,
+                requests,
+                replies,
+                discard_next_reply: false,
+            },
+        );
+    }
+    let Action::AuthorizeVetKdAttempt { signers, votes } =
+        approve_derivation(&mut workers, &mut VetKdHealth::default(), 8, 3, 0, |_| true)
+            .unwrap()
+    else {
+        panic!("missing proposal")
+    };
+    assert_eq!(signers, [3, 4, 5]);
+    assert!(votes.values().all(|v| v.as_slice() == [3]));
+}
+
+#[test]
+fn outbox_replays_exact_bytes_without_new_worker_calls() {
+    let dir = std::env::temp_dir().join(format!(
+        "qtn-driver-{}-{}",
+        std::process::id(),
+        rta_core::clock::unix_now_ms()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("call-42-a1.cbor");
+    let cmd = ThresholdCommand {
+        call_id: 42,
+        action: Action::AuthorizeVetKdAttempt {
+            signers: vec![1, 2, 3],
+            votes: BTreeMap::new(),
+        },
+    };
+    let bytes = cbor2::to_canonical_vec(&cmd).unwrap();
+    save_driver_command(&path, &bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let mut workers = Workers::new();
+    for _ in 0..2 {
+        assert_eq!(
+            pending_command(
+                &mut workers,
+                &mut VetKdHealth::default(),
+                &path,
+                42,
+                3,
+                1,
+                None,
+                &json!({}),
+                &RotationTracker::default(),
+            )
+            .unwrap(),
+            bytes
+        );
+    }
+    save_driver_command(&path, &[]).unwrap();
+    assert!(pending_command(
+        &mut workers,
+        &mut VetKdHealth::default(),
+        &path,
+        42,
+        3,
+        1,
+        Some(Id::new([5; 32])),
+        &json!({}),
+        &RotationTracker::default(),
+    )
+    .unwrap_err()
+    .contains("close quorum"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn passphrase_file_enforces_0600_and_trims_trailing_newline() {
+    let path = std::env::temp_dir().join(format!(
+        "rta-signer-pwd-test-{}-{}",
+        std::process::id(),
+        rta_core::clock::unix_now_ms()
+    ));
+    std::fs::write(&path, b"battery-staple-secret\r\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let err = read_passphrase_from_file(&path).unwrap_err();
+    assert!(
+        err.contains("SECURITY_BOUNDARY"),
+        "world-readable passphrase file must be rejected: {err}"
+    );
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let ok = read_passphrase_from_file(&path).unwrap();
+    assert_eq!(ok.as_slice(), b"battery-staple-secret");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn disconnected_worker_preserves_staged_dispute_and_per_master_proposal_tags() {
+    let dir = std::env::temp_dir().join(format!(
+        "rta-signer-dispute-gc-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // `[P2-6]`: Even if worker 2 is temporarily disconnected (`workers` empty), an already-staged
+    // `dispute-<anchor>-2.cbor` for an open challenge MUST stay in `active` (not GC'd), whereas
+    // already-proven worker 1's file is NOT in `active` and gets cleaned up!
+    let anchor_hex = hex::encode([0xAB; 32]);
+    let staged_n1 = dir.join(format!("dispute-{anchor_hex}-1.cbor"));
+    let staged_n2 = dir.join(format!("dispute-{anchor_hex}-2.cbor"));
+    save_driver_command(&staged_n1, b"proven-node-1").unwrap();
+    save_driver_command(&staged_n2, b"pending-operator-submit-node-2").unwrap();
+
+    let configured: std::collections::BTreeSet<u32> = [1, 2, 3].into_iter().collect();
+    let challenges = vec![json!({
+        "delivery_anchor_hex": anchor_hex,
+        "response_deadline_height": 500,
+        "signers": [1, 2],
+        "proven_signers": [1],
+    })];
+    let mut active = std::collections::BTreeSet::new();
+    let work = collect_active_challenge_disputes(&dir, 200, &challenges, &configured, &mut active);
+    assert_eq!(work.len(), 1);
+    assert_eq!(work[0].2, 2);
+    assert!(
+        active.contains(&staged_n2),
+        "staged dispute file for temporarily disconnected worker 2 must remain protected from GC"
+    );
+    assert!(
+        !active.contains(&staged_n1),
+        "already-proven worker 1 dispute file should be eligible for GC"
+    );
+
+    // `[P1-5]`: Per-master `pool_capacity` invalidates stale proposals for replenished `K_1`
+    // without invalidating `K_2` or legacy `K_0`.
+    let k1_hex = hex::encode([0x11; 32]);
+    let k2_hex = hex::encode([0x22; 32]);
+    let ord_k1_pre = json!({ "key_id": k1_hex, "pool_capacity": 64 });
+    let ord_k1_post = json!({ "key_id": k1_hex, "pool_capacity": 96 });
+    let ord_k2 = json!({ "key_id": k2_hex, "pool_capacity": 64 });
+    let tag_k1_pre = order_proposal_cache_tag(&ord_k1_pre, 0, 2, 64, None);
+    let tag_k1_post = order_proposal_cache_tag(&ord_k1_post, 0, 2, 64, None);
+    let tag_k2 = order_proposal_cache_tag(&ord_k2, 0, 2, 64, None);
+    assert_ne!(tag_k1_pre, tag_k1_post);
+    assert_ne!(tag_k1_pre, tag_k2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "simulation")]
+#[test]
+fn mpc_self_test_profile_p2_3_of_5_passes() {
+    let report = run_mpc_self_test().expect("Profile P2 3-of-5 self-test must pass");
+    assert_eq!(report["status"], "ok");
+    assert_eq!(report["protocol_version"], 21);
+    assert_eq!(report["committee"], "3-of-5");
+    assert_eq!(report["opened_z_slots"], 1);
+    assert_eq!(report["fips204_release_gate_verified"], true);
+}

@@ -26,7 +26,7 @@
 
 ## 三、打开一台签名节点的硬盘，里面到底存了什么？
 
-在签名守护进程 `qtn-signer` 的隔离密钥库中（核心实现位于 `crates/qtn-node/src/signer_vault.rs`、`signer_material.rs` 和 `signer_vetkd_masters.rs`），本地数据被拆成 **4 层隔离存储**，各司其职：
+在签名守护进程 `rta-signer` 的隔离密钥库中（核心实现位于 `crates/rta-node/src/signer_vault.rs`、`signer_material.rs` 和 `signer_vetkd_masters.rs`），本地数据被拆成 **4 层隔离存储**，各司其职：
 
 ```mermaid
 flowchart TB
@@ -70,8 +70,8 @@ flowchart TB
 - **通俗应用指南**：[`PQ-vetKD` 后量子身份加密与时间锁指南](pq-vetkd.zh-CN.md)、[可信时间与随机信标指南](trusted-time-and-randomness-beacon.zh-CN.md)
 - **协议与工程规范**：[21 步门限协议规范](threshold-protocol-21.zh-CN.md)、[门限 ML-DSA-65 签名指南](threshold-mldsa65.zh-CN.md)、[存储架构 RFC](storage-architecture-rfc.zh-CN.md)
 - **核心代码位置**：
-  - 签名节点隔离保险库与 WAL：[`crates/qtn-node/src/signer_vault.rs`](../crates/qtn-node/src/signer_vault.rs)
-  - 届绑定加密与争议留存密钥分离：[`crates/qtn-node/src/signer_material.rs`](../crates/qtn-node/src/signer_material.rs)
-  - 多主密钥分块存储、流式跨届交接与崩溃自愈：[`crates/qtn-node/src/signer_vetkd_masters.rs`](../crates/qtn-node/src/signer_vetkd_masters.rs)
-  - 无庄家分布式密钥生成（DKG）与重分享：[`crates/qtn-mpc/src/vetkd_trapdoor_dkg.rs`](../crates/qtn-mpc/src/vetkd_trapdoor_dkg.rs)
-  - 一次性门限信标 PKE（零主密钥消耗）：[`crates/qtn-core/src/beacon_pke.rs`](../crates/qtn-core/src/beacon_pke.rs)
+  - 签名节点隔离保险库与 WAL：[`crates/rta-node/src/signer_vault.rs`](../crates/rta-node/src/signer_vault.rs)
+  - 届绑定加密与争议留存密钥分离：[`crates/rta-node/src/signer_material.rs`](../crates/rta-node/src/signer_material.rs)
+  - 多主密钥分块存储、流式跨届交接与崩溃自愈：[`crates/rta-node/src/signer_vetkd_masters.rs`](../crates/rta-node/src/signer_vetkd_masters.rs)
+  - 无庄家分布式密钥生成（DKG）与重分享：[`crates/rta-mpc/src/vetkd_trapdoor_dkg.rs`](../crates/rta-mpc/src/vetkd_trapdoor_dkg.rs)
+  - 一次性门限信标 PKE（零主密钥消耗）：[`crates/rta-core/src/beacon_pke.rs`](../crates/rta-core/src/beacon_pke.rs)

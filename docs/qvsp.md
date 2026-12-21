@@ -1,4 +1,4 @@
-# Build an application on QTN with QVSP
+# Build an application on Rootance with QVSP
 
 [简体中文](qvsp.zh-CN.md) · [Run the example](#run-the-example) · [Rust client](../sdks/rust/README.md) · [HTTP and CBOR](api-reference.md#qvsp) · [Protocol reference](qvsp-reference.md)
 
@@ -13,7 +13,7 @@ QVSP is QTN’s interface for **verifiable application state and policies**. It 
 With Rust and Cargo installed, run this command from the root of the QTN checkout.
 
 ```sh
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p qtn-qvsp-client --example release_digest
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p rta-qvsp-client --example release_digest
 ```
 
 [`release_digest.rs`](../sdks/rust/examples/release_digest.rs) starts a loopback gateway, enables application records in a disposable ledger and funds a temporary publisher. No external endpoint, account or key is needed. The gateway exits with the example. The first run builds the node dependencies and prepares a test genesis.
@@ -51,7 +51,7 @@ Each key has two slots. The **formal** slot holds the published value or its rev
 
 ### Create and pin the collection
 
-The example uses `reference` and `request` from `qtn_qvsp_client`. The following snippets use the [example’s imports and helpers](../sdks/rust/examples/release_digest.rs).
+The example uses `reference` and `request` from `rta_qvsp_client`. The following snippets use the [example’s imports and helpers](../sdks/rust/examples/release_digest.rs).
 
 ```rust
 let install = request(
@@ -153,8 +153,8 @@ For a Rust project checked out next to `qtn/`, use both crates from the same rev
 
 ```toml
 [dependencies]
-qtn-core = { path = "../qtn/crates/qtn-core", default-features = false }
-qtn-qvsp-client = { path = "../qtn/sdks/rust" }
+rta-core = { path = "../qtn/crates/rta-core", default-features = false }
+rta-qvsp-client = { path = "../qtn/sdks/rust" }
 cbor2 = "1"
 fips204 = "0.5"
 sha2 = "0.11"
@@ -166,7 +166,7 @@ Keep your signing implementation separate. The example uses `fips204` for a temp
 
 ### Set trust before contacting a gateway
 
-Obtain the expected chain ID, a recent verified height and the appropriate consensus trust anchor through an independent channel. For Simplex validator signatures, pass the trusted sorted validator public keys to `compute_simplex_validator_set_digest`. In the standalone simulator, use the consensus public key digest. Both go in `SimplexVerifierTrust::pinned_validator_set_digest`. Other proof types can require additional pins, such as a trusted landmark. See the [light client](../crates/qtn-core/src/light_client.rs).
+Obtain the expected chain ID, a recent verified height and the appropriate consensus trust anchor through an independent channel. For Simplex validator signatures, pass the trusted sorted validator public keys to `compute_simplex_validator_set_digest`. In the standalone simulator, use the consensus public key digest. Both go in `SimplexVerifierTrust::pinned_validator_set_digest`. Other proof types can require additional pins, such as a trusted landmark. See the [light client](../crates/rta-core/src/light_client.rs).
 
 ```rust
 let trust = SimplexVerifierTrust {
@@ -197,11 +197,11 @@ if view.height < min_height {
 }
 ```
 
-Import `AppProof` from `qtn_core::qvsp`. With JSON use `AppProof::from_json(&value)?` and perform the same verification and application checks. Other languages can use the [wire contract](api-reference.md#qvsp) and [interoperability vectors](qvsp-reference.md#interoperability-vector).
+Import `AppProof` from `rta_core::qvsp`. With JSON use `AppProof::from_json(&value)?` and perform the same verification and application checks. Other languages can use the [wire contract](api-reference.md#qvsp) and [interoperability vectors](qvsp-reference.md#interoperability-vector).
 
 When a decision depends on **several records**, such as a manifest and its chunks, call `read_many(&queries, min_height)` with 1–17 distinct queries. For remote reads use `AppQuery::batch_path` and `AppProof::verify_batch`. The batch verifies a common finalized header. `split_batch` only separates the paths. If a first read identified the chunks, include the manifest again and restart if it changed.
 
-A newer release may supersede yours before you read it. When you need **a receipt for a specific transaction**, obtain its block height and zero-based ordinal on Simplex. Fetch `GET /chain/tx/{height}/{ordinal}/proof?format=cbor`. Use `verify_tx_proof_cbor` from `qtn_core::light_client`, compare the chain, height and ordinal, and require `entry.tx_id() == tx.signing_digest()`. Use a record proof for the current value.
+A newer release may supersede yours before you read it. When you need **a receipt for a specific transaction**, obtain its block height and zero-based ordinal on Simplex. Fetch `GET /chain/tx/{height}/{ordinal}/proof?format=cbor`. Use `verify_tx_proof_cbor` from `rta_core::light_client`, compare the chain, height and ordinal, and require `entry.tx_id() == tx.signing_digest()`. Use a record proof for the current value.
 
 ## Design your own collection
 

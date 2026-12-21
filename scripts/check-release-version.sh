@@ -15,15 +15,15 @@ error() { printf 'Error: %s\n' "$1" >&2; exit 1; }
 
 [ -n "$VERSION" ] || error "Usage: $0 <tag>"
 
-for crate in qtn-zk qtn-core qtn-mpc qtn-cli qtn-node; do
+for crate in rta-zk rta-core rta-mpc rta-cli rta-node; do
     # `cargo pkgid` ends in `#<version>` or `#<name>@<version>`.
     actual=$(cargo pkgid --offline -p "$crate" 2>/dev/null || cargo pkgid -p "$crate")
     actual="${actual##*[#@]}"
     [ "$actual" = "$VERSION" ] || error "${crate} is ${actual}, but the tag is ${TAG}"
 done
 
-if ! grep -Fq "\"version\": \"${VERSION}" crates/qtn-core/src/acme_server.rs; then
-    error "crates/qtn-core/src/acme_server.rs does not advertise version ${VERSION}"
+if ! grep -Fq "\"version\": \"${VERSION}" crates/rta-core/src/acme_server.rs; then
+    error "crates/rta-core/src/acme_server.rs does not advertise version ${VERSION}"
 fi
 
 if ! grep -Fq "assert \"${VERSION}\" in directory[\"meta\"][\"version\"]" scripts/e2e_acme_client.py; then

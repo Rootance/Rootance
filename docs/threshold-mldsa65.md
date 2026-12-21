@@ -2,7 +2,7 @@
 
 > **Language**: English | [简体中文](threshold-mldsa65.zh-CN.md) · **Related**: [Whitepaper](whitepaper.md) · [PQ-vetKD Guide](pq-vetkd.md) · [MTC Certificates Guide](merkle-tree-certificates.md) · [Protocol Blueprint](blueprint.md) · [Simplex Threshold Protocol](threshold-protocol-21.md) · [RFC-001](multi-node-architecture-rfc.md)
 
-This guide explains how QuantumTrust Network turns **NIST FIPS 204 `ML-DSA-65`** — the primary post-quantum digital signature standard — into a **decentralized threshold Certificate Authority** without single points of compromise, custom verifier plugins, or secret-key leakage. It is written for software engineers and general technical readers who want clear intuition before diving into lattice math or source code.
+This guide explains how Rootance turns **NIST FIPS 204 `ML-DSA-65`** — the primary post-quantum digital signature standard — into a **decentralized threshold Certificate Authority** without single points of compromise, custom verifier plugins, or secret-key leakage. It is written for software engineers and general technical readers who want clear intuition before diving into lattice math or source code.
 
 ---
 
@@ -25,7 +25,7 @@ Today's Internet trust rests on two fragile assumptions:
 
 If you have worked with elliptic-curve threshold signatures (such as threshold `BLS`), distributed signing looks almost effortless: each node multiplies the message hash by its secret key share, sends back a partial signature, and anyone adds the shares together in one shot.
 
-**Lattice-based signatures (`ML-DSA-65`) break that simple pattern.** Understanding *why* is the key to understanding QuantumTrust's entire threshold architecture.
+**Lattice-based signatures (`ML-DSA-65`) break that simple pattern.** Understanding *why* is the key to understanding Rootance's entire threshold architecture.
 
 ### 2.1 The Intuition: Hiding Secrets Inside a Bounded Noise Box
 
@@ -52,11 +52,11 @@ When $s_1 = \sum s_{1,i}$ and $y = \sum y_i$ are split across 13 or 16 independe
 | **Trap 1: Opening Rejected Attempts** | Nodes broadcast their partial shares $z_i = y_i + c \cdot s_{1,i}$ in the clear so an aggregator can sum $z = \sum z_i$ and check if $z$ fits inside the safe box. | Every rejected $z$ failed *specifically because* $y + c \cdot s_1$ crossed the boundary. Collecting thousands of rejected $z$ vectors lets an observer measure the shifted edges of the box and **recover the CA private key $s_1$**. |
 | **Trap 2: Nonce ($y$) Replay After Crash** | A node crashes or rolls back disk state and accidentally uses the same mask share $y_i$ to sign two different challenges $c \neq c'$. | Subtracting the two responses gives $z - z' = (c - c') \cdot s_1$, canceling $y$ completely and **exposing the private key in a single algebraic equation**. |
 
-QuantumTrust's threshold engine (`crates/qtn-mpc`, `crates/qtn-zk`, and `crates/qtn-node`) is purpose-built to eliminate both traps without relying on trusted hardware enclaves for correctness.
+Rootance's threshold engine (`crates/rta-mpc`, `crates/rta-zk`, and `crates/rta-node`) is purpose-built to eliminate both traps without relying on trusted hardware enclaves for correctness.
 
 ---
 
-## 3. How QuantumTrust Threshold `ML-DSA-65` Works Step by Step
+## 3. How Rootance Threshold `ML-DSA-65` Works Step by Step
 
 ```mermaid
 flowchart LR
@@ -93,7 +93,7 @@ Signers can jointly prepare bundles of 16 candidate nonces before an order arriv
 
 When a finalized signing order arrives from the L1 BFT consensus chain:
 
-1. Each isolated `qtn-signer` process independently verifies the consensus finality proof, `dACME` multi-perspective domain attestations, `CAA` policy, and the exact X.509 `To-Be-Signed` (`TBS`) certificate bytes.
+1. Each isolated `rta-signer` process independently verifies the consensus finality proof, `dACME` multi-perspective domain attestations, `CAA` policy, and the exact X.509 `To-Be-Signed` (`TBS`) certificate bytes.
 2. Each worker reserves the full bundle for this attempt and syncs a 128-byte WAL frame before releasing shares. One WAL sync covers all new ready headers in a batch. The next metadata write also records journal size. Nonce stock and delivery seeds use separate encrypted partitions.
 3. If `fsync` fails, the vault immediately disables itself (`SIGNER_VAULT_POISONED`) and refuses to sign rather than risk nonce reuse. On restart after a power loss, any reserved or partially used bundle is retired automatically.
 
@@ -101,13 +101,13 @@ When a finalized signing order arrives from the L1 BFT consensus chain:
 
 Once the WAL tombstone is durable on disk:
 
-- Instead of broadcasting $z_{i,m}$ in the clear, the signers run a **private multi-party bound check** (`crates/qtn-mpc`, authenticated with hardware carryless-multiply `GF(2^128)` SPDZ MACs via ARM `vmull_p64` / x86 `pclmulqdq`).
+- Instead of broadcasting $z_{i,m}$ in the clear, the signers run a **private multi-party bound check** (`crates/rta-mpc`, authenticated with hardware carryless-multiply `GF(2^128)` SPDZ MACs via ARM `vmull_p64` / x86 `pclmulqdq`).
 - In groups of at most four slots, the circuit checks the four exact FIPS 204 acceptance rules **without revealing $z_m$ or $r_{0,m}$**:
   1. Response norm: $||z_m||_\infty < \gamma_1 - \beta$
   2. Low-bits rounding margin: $||r_{0,m}||_\infty < \gamma_2 - \beta$
   3. Hint norm bound: $||c \cdot t_0||_\infty < \gamma_2$
   4. Total hint weight: $\text{weight}(h_m) \le \omega = 55$
-- **Honest-Majority Signing-Session Privacy Threshold & `t <= 15` Field Limit**: Inside each `t`-party online bit-sliced MPC session (`crates/qtn-core/src/bitsliced_mpc.rs`), the active-secure core comprises `2 f_s + 1` parties where $f_s = \lfloor (t - 1) / 2 \rfloor$. Consequently, **signing-session privacy holds against up to $f_s$ colluding core signers** (for example, up to `4` of `9` in the `9-of-13` ICA session or `5` of `11` in the `11-of-16` Root session — **not** `(t - 1)` dishonest-majority privacy). Because bit-sliced sharing operates over $\mathbb{F}_{2^4} \subset \mathbb{F}_{2^{128}}$, which has `15` non-zero evaluation points, active bit-sliced sessions support **`t <= 15`** (covering both `9-of-13` ICA and `11-of-16` Root; `t >= 16` requires an extension field).
+- **Honest-Majority Signing-Session Privacy Threshold & `t <= 15` Field Limit**: Inside each `t`-party online bit-sliced MPC session (`crates/rta-core/src/bitsliced_mpc.rs`), the active-secure core comprises `2 f_s + 1` parties where $f_s = \lfloor (t - 1) / 2 \rfloor$. Consequently, **signing-session privacy holds against up to $f_s$ colluding core signers** (for example, up to `4` of `9` in the `9-of-13` ICA session or `5` of `11` in the `11-of-16` Root session — **not** `(t - 1)` dishonest-majority privacy). Because bit-sliced sharing operates over $\mathbb{F}_{2^4} \subset \mathbb{F}_{2^{128}}$, which has `15` non-zero evaluation points, active bit-sliced sessions support **`t <= 15`** (covering both `9-of-13` ICA and `11-of-16` Root; `t >= 16` requires an extension field).
 - **CRL scheduling.** Root and ICA have separate inventories. Each issuer finishes its live bundle and gives CRLs priority at the next allocation. Revocation is effective immediately. Publishing the signed list still requires issuer capacity.
 - **Rejected responses stay secret.** The circuit checks cross-domain parity and multiplications before opening decision bits. Failed slots expose neither `z` nor `r₀`. A carry-envelope alarm aborts the batch but cannot by itself identify a sender.
 - Only the **lowest-index passing slot** $m^* \in \{0..15\}$ is opened to assemble the winning $(c, z_{m^*}, h_{m^*})$ signature. If all 16 slots happen to reject (~3% probability), the ledger cleanly closes the attempt and the coordinator must use a fresh bundle (up to a bounded renewal limit).
@@ -121,7 +121,7 @@ A bundle may have more holders than the threshold. The driver rotates through li
 
 Real-world infrastructure operators upgrade hardware, rotate keys, and occasionally go offline. A decentralized CA must survive operator churn **without ever changing its Root or Issuing CA public key** (since root public keys are pinned inside browsers, operating systems, and trust stores for years).
 
-QuantumTrust pairs active MPC with **Plonky3 post-quantum STARK proofs** over the 31-bit `KoalaBear` prime field ($p = 2^{31} - 2^{24} + 1$, quintic extension $|\mathbb{F}_{p^5}| \approx 2^{154.94}$, `Poseidon2KoalaBear<16>` sponge, zero trusted setup):
+Rootance pairs active MPC with **Plonky3 post-quantum STARK proofs** over the 31-bit `KoalaBear` prime field ($p = 2^{31} - 2^{24} + 1$, quintic extension $|\mathbb{F}_{p^5}| \approx 2^{154.94}$, `Poseidon2KoalaBear<16>` sponge, zero trusted setup):
 
 - **Public-Key-Invariant Resharing (`ReshareDealAir` & `ReshareAccAir`)**: Outgoing committee members re-split their secret shares to the incoming `(t', n')` roster and attach a zero-knowledge STARK proof (`HidingFriPcs`) showing that the re-dealt shares interpolate to the exact same CA key and stay strictly bounded (zero norm growth across arbitrarily many rotations).
 - **Deterministic Delivery Dispute Resolution**: Sub-shares are encrypted under each receiver's `FIPS 203 ML-KEM-768` transport key. If a dishonest dealer sends invalid ciphertext and blames the receiver, the on-chain judge deterministically replays `ML-KEM-768 Encaps_internal` against the committed ciphertext and slashes the dishonest party automatically.
@@ -134,7 +134,7 @@ QuantumTrust pairs active MPC with **Plonky3 post-quantum STARK proofs** over th
 
 A natural engineering question is: *"Can a 13-node MPC committee sign millions of web TLS certificates per day?"*
 
-It doesn't need to — because QuantumTrust stratifies workloads across two complementary post-quantum primitives:
+It doesn't need to — because Rootance stratifies workloads across two complementary post-quantum primitives:
 
 | Workload | Mechanism Used | Why It Fits |
 | :--- | :--- | :--- |
@@ -166,33 +166,33 @@ You can run an isolated in-process active-MPC `ML-DSA-65` self-test (dealerless 
 
 ```bash
 # 1. Run the standalone 3-of-5 active-MPC ML-DSA-65 ceremony self-test
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p qtn-node --features simulation --bin qtn-signer -- --mpc-self-test
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p rta-node --features simulation --bin rta-signer -- --mpc-self-test
 
 # 2. Run the bounded local threshold and ledger checks
 python3 -B scripts/accept_threshold_light.py
 
 # 3. Query a threshold order or receipt proof on a running multi-node gateway
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p qtn-cli -- threshold status --call-id 1 --url http://127.0.0.1:18880
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p rta-cli -- threshold status --call-id 1 --url http://127.0.0.1:18880
 ```
 
 ### Codebase Map
 
 | Module | Role |
 | :--- | :--- |
-| [`crates/qtn-mpc/`](../crates/qtn-mpc/) | Pure-Rust threshold `ML-DSA-65` MPC engine: hardware `GF(2^128)` SPDZ MACs, `1-RTT` PQ AEAD transport, dealerless DKG, 16-slot offline preprocessing, and private FIPS 204 bound checking |
-| [`crates/qtn-zk/`](../crates/qtn-zk/) | Plonky3 `KoalaBear` STARK circuits: `MlDsaKoalaAir` (`DkgBind`, `NonceBind`, `SignAndShare`), `ReshareDealAir`, `ReshareAccAir`, `SignDisputeAir`, and `PairSeedDeriveAir` |
-| [`crates/qtn-node/src/signer_vault.rs`](../crates/qtn-node/src/signer_vault.rs) | Encrypted ping-pong vault and `128-byte` `fixed::Journal` `fsync` WAL tombstones |
-| [`crates/qtn-node/src/signer_worker.rs`](../crates/qtn-node/src/signer_worker.rs) | Isolated `qtn-signer` worker enforcing consensus finality, `dACME`, `CAA`, and full `TBS` verification before releasing shares |
-| [`crates/qtn-core/src/threshold.rs`](../crates/qtn-core/src/threshold.rs) | On-chain `CommitteeEpochState`, rotation state machine, `ExcludeSilent` roster rules, and attributable slashing verifiers |
+| [`crates/rta-mpc/`](../crates/rta-mpc/) | Pure-Rust threshold `ML-DSA-65` MPC engine: hardware `GF(2^128)` SPDZ MACs, `1-RTT` PQ AEAD transport, dealerless DKG, 16-slot offline preprocessing, and private FIPS 204 bound checking |
+| [`crates/rta-zk/`](../crates/rta-zk/) | Plonky3 `KoalaBear` STARK circuits: `MlDsaKoalaAir` (`DkgBind`, `NonceBind`, `SignAndShare`), `ReshareDealAir`, `ReshareAccAir`, `SignDisputeAir`, and `PairSeedDeriveAir` |
+| [`crates/rta-node/src/signer_vault.rs`](../crates/rta-node/src/signer_vault.rs) | Encrypted ping-pong vault and `128-byte` `fixed::Journal` `fsync` WAL tombstones |
+| [`crates/rta-node/src/signer_worker.rs`](../crates/rta-node/src/signer_worker.rs) | Isolated `rta-signer` worker enforcing consensus finality, `dACME`, `CAA`, and full `TBS` verification before releasing shares |
+| [`crates/rta-core/src/threshold.rs`](../crates/rta-core/src/threshold.rs) | On-chain `CommitteeEpochState`, rotation state machine, `ExcludeSilent` roster rules, and attributable slashing verifiers |
 
 ---
 
 ## 8. Current Prototype Boundaries & Mainnet Gates
 
-QuantumTrust documents its engineering maturity transparently (internal wire-protocol, storage-schema, and vault-format version headers will reset cleanly to `1` when the public testnet launches):
+Rootance documents its engineering maturity transparently (internal wire-protocol, storage-schema, and vault-format version headers will reset cleanly to `1` when the public testnet launches):
 
 1. **Two Execution Tiers Today**:
-   - **Single-Host Devnet Simulator (`qtn-core --serve --dev-single-host-direct-sign --dev`)**: Requires explicit `--dev` acknowledgement and derives deterministic test keys from `genesis_seed` in one process for fast local ACME/CLI integration testing — *never for production custody*.
-   - **Multi-Process Active-MPC Stack (`qtn-validator` + `qtn-signer`)**: Runs isolated RFC 9106 `Argon2id` (`64 MiB`) encrypted vaults (`--passphrase-file`), `128 B` WAL tombstones, and the unified honest-majority active-secure 128-way bit-sliced `GF(2^4) \subset GF(2^{128})` MPC engine (`bitsliced_mpc.rs` + `qtn-mpc`, with `BBCG+19`/`BGIN19` `dZK` multiplication checks before opening and on-demand `SignAndShareAir` defenses).
+   - **Single-Host Devnet Simulator (`rta-core --serve --dev-single-host-direct-sign --dev`)**: Requires explicit `--dev` acknowledgement and derives deterministic test keys from `genesis_seed` in one process for fast local ACME/CLI integration testing — *never for production custody*.
+   - **Multi-Process Active-MPC Stack (`rta-validator` + `rta-signer`)**: Runs isolated RFC 9106 `Argon2id` (`64 MiB`) encrypted vaults (`--passphrase-file`), `128 B` WAL tombstones, and the unified honest-majority active-secure 128-way bit-sliced `GF(2^4) \subset GF(2^{128})` MPC engine (`bitsliced_mpc.rs` + `rta-mpc`, with `BBCG+19`/`BGIN19` `dZK` multiplication checks before opening and on-demand `SignAndShareAir` defenses).
 2. **Proof parameters.** Worker dispute proofs use 58 FRI queries. Offline `DkgBind` and `NonceBind` use 30 queries. The [parameter checker](../scripts/verify_lattice_security.py) lists the soundness assumptions for each circuit. The complete protocol still needs independent cryptographic review.
 3. **Hardware & Audit Prerequisites**: Before mainnet root generation, the stack requires cross-region WAN distributed DKG ceremonies, physical power-cut soak testing, FIPS 140-3 Level 3 HSM / hardware monotonic counter integration for Track A trust anchors, and an independent third-party cryptographic audit.

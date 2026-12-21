@@ -1,5 +1,5 @@
 use super::*;
-use qtn_core::{
+use rta_core::{
     chain_kernel::{GAS_COST_LIGHT_STATE, GAS_COST_PQ_VETKD},
     pq_vetkd::{
         generate_transport_keypair, PqTransportSecretKey, ValidatedVetKdMpk,
@@ -616,7 +616,7 @@ pub struct LegacyImport {
     chain: String,
     scope: VetKdIdentityScope,
     k0: [u8; 32],
-    ciphertext: qtn_core::pq_vetkd::VetKdIbeCiphertextV3,
+    ciphertext: rta_core::pq_vetkd::VetKdIbeCiphertextV3,
 }
 
 impl Vault<'_> {
@@ -634,7 +634,7 @@ impl Vault<'_> {
         {
             return Err("legacy vault pin mismatch".into());
         }
-        let ciphertext: qtn_core::pq_vetkd::VetKdIbeCiphertextV3 =
+        let ciphertext: rta_core::pq_vetkd::VetKdIbeCiphertextV3 =
             cbor2::from_slice(wire).map_err(|_| "invalid K0 ciphertext")?;
         let scope = VetKdIdentityScope::AccountPrivate { owner: self.owner };
         let suffix = obj.identity(self.generation);
@@ -683,7 +683,7 @@ impl LocalClient<'_> {
         let bundle = serde_json::from_slice(&self.exchange(&path, None, false)?)
             .map_err(|e| e.to_string())?;
         let (_, retired, mpk) =
-            qtn_core::light_client::verify_vetkd_legacy_key_status_json_with_trust(
+            rta_core::light_client::verify_vetkd_legacy_key_status_json_with_trust(
                 &bundle,
                 self.chain_id,
                 min_height,

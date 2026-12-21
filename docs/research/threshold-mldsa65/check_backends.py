@@ -1,7 +1,7 @@
-"""Compare the locked RustCrypto portable AES backend with the normal QTN build.
+"""Compare the locked RustCrypto portable AES backend with the normal Rootance build.
 
 Input is the local cargo test --no-run --message-format=json output for
-qtn-mpc's signing_study target. Run in the same checkout and toolchain.
+rta-mpc's signing_study target. Run in the same checkout and toolchain.
 Only the temporary copy of the AES library uses the software backend.
 """
 
@@ -38,7 +38,7 @@ def main(log):
             *link("cipher", "cpubits", "cpufeatures", "zeroize"), src, "-o", soft,
         ], check=True)
         subprocess.run([
-            *common, "--edition=2021", *link("rand", "rand_chacha", "zeroize", "qtn_core"),
+            *common, "--edition=2021", *link("rand", "rand_chacha", "zeroize", "rta_core"),
             "--extern", f"aes={soft}", "--extern", f"aes_native={native}",
             HERE / "interop.rs", "-o", check,
         ], check=True)

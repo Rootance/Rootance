@@ -1,0 +1,508 @@
+//! Rootance (`rta-zk`) — Plonky3 31-bit `KoalaBear` + quintic extension (`p^5 ≈ 2^154.94`)
+//! + LogUp (`Range13` + `Poseidon2Perm16` Bus) Zero-Knowledge STARK & FIPS 203 `ML-KEM-768`
+//! verifiable threshold cryptography crate (`QTN-REFACTOR-V3`).
+//!
+//! Provides:
+//! - [`stark_config`]: `KoalaBear` + `QuinticTrinomialExtensionField<KoalaBear>`, `Poseidon2KoalaBear<16>` /
+//!   `Poseidon2KoalaBear<24>`, `MerkleTreeHidingMmcs`, `HidingFriPcs`, and canonical RFC 8949 CBOR
+//!   [`ZkStarkProofV3`] envelopes (`>= 128.0`-bit composite STARK soundness).
+//! - [`lookup_range`]: Preprocessed $2^{13} = 8,192$-entry range table, `Poseidon2KoalaSubAir`, and
+//!   SIMD-vectorized (`Packing` + `ExtensionPacking` + `ZeroizingFlatMatrix`) 2-phase LogUp STARK engine.
+//! - [`poseidon`]: Canonical `KoalaBear` width-16 Rate-8 Poseidon2 share/sub-share/nonce commitments
+//!   (`C_i^(e)`, `D_{i,j}`, `Y_i^(b,s)`) and statement transcript digests.
+//! - [`field_ext`]: `F_{q^6} = Z_q[u]/(u^6 - 7)` (`ML-DSA-65`, `~138`-bit Schwartz-Zippel) and
+//!   `Z_{Q_C}` (`PQ-vetKD` bridge) algebra.
+//! - [`mldsa_air`] (`MlDsaKoalaAir`, `130` cols x `168` rows/block, degree 4) & [`vetkd_air`]
+//!   (including Module-MP12 [`VetKdExtractShareAir`], `112` cols x `4,096` rows).
+//! - [`kem_delivery`] & [`delivery`]: FIPS 203 `ML-KEM-768` encrypted sub-share delivery & complaint replay.
+//! - [`reshare`], [`threshold`], & [`finality_air`].
+
+pub mod beacon_air;
+pub mod delivery;
+pub mod field_ext;
+pub mod finality_air;
+pub mod kem_delivery;
+pub mod lookup_range;
+pub mod mldsa_air;
+pub mod poseidon;
+pub mod reshare;
+pub(crate) mod secret_trace;
+pub mod stark_config;
+pub mod threshold;
+pub mod vetkd_air;
+
+pub use beacon_air::{
+    compute_beacon_shortness_commitment, prove_beacon_shortness_chunk,
+    verify_beacon_shortness_chunk, BeaconShortnessAir, BeaconShortnessStatement,
+    BEACON_AIR_ALPHA_BOUND, BEACON_AIR_CHUNK_ROUNDS, BEACON_AIR_COORDS, BEACON_AIR_NUM_MASKS,
+    BEACON_AIR_NUM_RLC,
+};
+pub use finality_air::{
+    build_validator_merkle_tree, compute_finality_checkpoint_digest,
+    compute_landmark_checkpoint_digest, compute_wots_validator_set_anchor, derive_wots_digits,
+    find_target_sum_salt, landmark_checkpoint_slot, prove_finality_aggregate,
+    prove_landmark_finality_aggregate, verify_finality_aggregate, verify_landmark_wots_share,
+    wots_keygen_from_seed, wots_sign_checkpoint, FinalityAggregateAir, FinalityAggregateProofV3,
+    FinalityCheckpointStatement, LandmarkWotsShare, ValidatorWotsEpochTree,
+    WotsCheckpointPublicKey, WotsCheckpointSecretKey, WotsCheckpointSignature, WOTS_CHAINS,
+    WOTS_SLOTS_PER_EPOCH, WOTS_SLOT_TREE_DEPTH, WOTS_TARGET_SUM,
+};
+pub use kem_delivery::{
+    decrypt_and_verify_subshare, decrypt_arbitrary_payload, encrypt_arbitrary_payload_deterministic,
+    encrypt_subshare_deterministic, expected_ciphertext_len, ml_kem_768_keygen,
+    ml_kem_768_keygen_from_seed, replay_arbitrary_payload_complaint, replay_subshare_complaint,
+    validate_ml_kem_768_ek, ML_KEM_768_CT_BYTES, ML_KEM_768_DK_BYTES, ML_KEM_768_EK_BYTES,
+};
+pub use mldsa_air::{MlDsaKoalaAir, MLDSA_ROWS_PER_BLOCK, MLDSA_TRACE_WIDTH};
+pub use poseidon::{
+    compute_mp12_extract_aux0_commitment, compute_mp12_full_trapdoor_commitment,
+    compute_mp12_perturbation_commitment, compute_mp12_quotient_commitment,
+    compute_mp12_ternary_pad_commitment, compute_mp12_trapdoor_blind_commitment,
+    compute_nonce_commitment, compute_share_commitment, compute_sign_blind_commitment,
+    compute_sign_v_commitment, compute_subshare_commitment, ShareProfile, MLDSA_COEFFS,
+    MLDSA_NUM_POLYS, Q_MLDSA, Q_MP12, Q_VETKD, VETKD_COEFFS, VETKD_MP12_BLIND_POLYS,
+    VETKD_MP12_LWE_TRIT_POLYS, VETKD_MP12_PAD_POLYS, VETKD_MP12_PERTURB_POLYS,
+    VETKD_MP12_QUOT_POLYS, VETKD_MP12_TRAPDOOR_POLYS, VETKD_MP12_Y0_LIMB_POLYS, VETKD_NUM_POLYS,
+};
+pub use reshare::{
+    prove_reshare_accumulate, prove_reshare_deal, prove_sign_dispute, prove_zk_sign_dispute_v4,
+    verify_reshare_accumulate, verify_reshare_deal, verify_sign_dispute, verify_zk_sign_dispute_v4,
+    ReshareAccStatement, ReshareAccWitness, ReshareDealStatement, ReshareDealWitness,
+    SignDisputeProofV3, SignDisputeStatement, SignDisputeWitness, ZkSignDisputeProofV4,
+    ZkSignDisputeStatementV4, ZkSignDisputeWitnessV4,
+};
+pub use stark_config::ZkStarkProofV3;
+pub use vetkd_air::share::{
+    add_mp12, classify_vetkd_extract_share_mismatch, compute_mp12_fq5_combined_quotient_ntt512,
+    inv_mp12, mp12_ntt512_forward, mp12_ntt512_inverse, mp12_poly_mul_with_quotient, mul_mp12,
+    pack_lwe_trit_polys_canonical, pack_pad_trit_polys_canonical, pow_mp12,
+    prove_vetkd_extract_share, split_y0_limb_polys, sub_mp12, verify_vetkd_extract_share, Fq5Mp12,
+    VetKdExtractShareAir, VetKdExtractStatementV3, VetKdExtractWitnessV3, VETKD_BIND_ROWS_MP12,
+    VETKD_EXTRACT_NUM_PUBLIC_VALUES, VETKD_EXTRACT_P2_ROWS, VETKD_EXTRACT_ROWS,
+    VETKD_EXTRACT_TRACE_WIDTH, VETKD_K_MP12, VETKD_K_TPK, VETKD_M0_MP12, VETKD_M1_MP12,
+    VETKD_SK_POLYS_MP12, VETKD_TPK_COLS, VETKD_TPK_DELTA,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::field_ext::{add_qc, lagrange_weights_at, mul_qc, FsChallengeStream};
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+
+    fn sample_poly_deal(
+        old_share: &[u64],
+        target_threshold: usize,
+        target_n: usize,
+        modulus: u64,
+        seed: [u8; 32],
+    ) -> BTreeMap<u32, (Vec<u64>, [u8; 32])> {
+        let mut fs = FsChallengeStream::from_seed(seed);
+        let m = old_share.len();
+        let mut higher: Vec<Vec<u64>> = Vec::with_capacity(target_threshold - 1);
+        for _ in 1..target_threshold {
+            higher.push((0..m).map(|_| fs.sample_mod(modulus)).collect());
+        }
+        let m128 = modulus as u128;
+        let mut out = BTreeMap::new();
+        for j in 1..=(target_n as u32) {
+            let x = j as u128;
+            let mut eval = Vec::with_capacity(m);
+            for k in 0..m {
+                let mut acc = 0u128;
+                for deg in (1..target_threshold).rev() {
+                    acc = (acc * x + higher[deg - 1][k] as u128) % m128;
+                }
+                acc = (acc * x + old_share[k] as u128) % m128;
+                eval.push(acc as u64);
+            }
+            let salt = [((j as u8).wrapping_mul(17)) ^ seed[0]; 32];
+            out.insert(j, (eval, salt));
+        }
+        out
+    }
+
+    #[test]
+    fn reshare_deal_and_acc_end_to_end_mldsa_and_vetkd_with_adversarial_rejections() {
+        for (slot, profile, modulus) in [
+            (2u8, ShareProfile::MlDsa65, Q_MLDSA),
+            (3u8, ShareProfile::VetKd, Q_VETKD),
+        ] {
+            let m = profile.num_coeffs();
+            let mut fs = FsChallengeStream::from_seed([slot.wrapping_mul(37); 32]);
+            let secret: Vec<u64> = (0..m).map(|_| fs.sample_mod(modulus)).collect();
+            let slope: Vec<u64> = (0..m).map(|_| fs.sample_mod(modulus)).collect();
+            let old_shares: BTreeMap<u32, (Vec<u64>, [u8; 32])> = (1..=3u32)
+                .map(|i| {
+                    let sh: Vec<u64> = (0..m)
+                        .map(|k| {
+                            ((secret[k] as u128 + (i as u128) * (slope[k] as u128))
+                                % (modulus as u128)) as u64
+                        })
+                        .collect();
+                    (i, (sh, [0x10 + i as u8; 32]))
+                })
+                .collect();
+            let old_comms: BTreeMap<u32, [u8; 32]> = old_shares
+                .iter()
+                .map(|(&i, (sh, salt))| {
+                    (
+                        i,
+                        compute_share_commitment(slot, profile, 1, i, sh, salt).unwrap(),
+                    )
+                })
+                .collect();
+
+            let qualified = [1u32, 3u32];
+            let mut all_subshares: BTreeMap<u32, BTreeMap<u32, (Vec<u64>, [u8; 32])>> =
+                BTreeMap::new();
+            let mut all_subcomms: BTreeMap<u32, BTreeMap<u32, [u8; 32]>> = BTreeMap::new();
+
+            for &dealer_id in &qualified {
+                let (old_sh, old_salt) = &old_shares[&dealer_id];
+                let dealt = sample_poly_deal(old_sh, 3, 4, modulus, [dealer_id as u8; 32]);
+                let sub_comms: BTreeMap<u32, [u8; 32]> = dealt
+                    .iter()
+                    .map(|(&j, (u, salt))| {
+                        (
+                            j,
+                            compute_subshare_commitment(slot, profile, 2, dealer_id, j, u, salt)
+                                .unwrap(),
+                        )
+                    })
+                    .collect();
+
+                let deal_stmt = ReshareDealStatement {
+                    rotation_id: [4; 32],
+                    key_slot_tag: slot,
+                    profile,
+                    old_epoch: 1,
+                    target_epoch: 2,
+                    dealer_id,
+                    target_threshold: 3,
+                    old_commitment: &old_comms[&dealer_id],
+                    subshare_commitments: &sub_comms,
+                };
+                let deal_wit = ReshareDealWitness {
+                    old_share: old_sh,
+                    old_salt,
+                    subshares: &dealt,
+                };
+
+                let t0 = Instant::now();
+                let proof = prove_reshare_deal(&deal_stmt, &deal_wit).unwrap();
+                let prove_ms = t0.elapsed().as_millis();
+                let t1 = Instant::now();
+                verify_reshare_deal(&deal_stmt, &proof).unwrap();
+                let verify_ms = t1.elapsed().as_millis();
+                eprintln!(
+                    "ReshareDealAir ({profile:?}, dealer={dealer_id}, 2-of-3->3-of-4): proof={} B, prove={} ms, verify={} ms",
+                    proof.len(),
+                    prove_ms,
+                    verify_ms
+                );
+
+                let other = ReshareDealStatement {
+                    rotation_id: [5; 32],
+                    ..deal_stmt.clone()
+                };
+                assert!(verify_reshare_deal(&other, &proof).is_err());
+
+                let mut wrong_old = old_comms[&dealer_id];
+                wrong_old[0] ^= 1;
+                let bad_deal_stmt = ReshareDealStatement {
+                    old_commitment: &wrong_old,
+                    ..deal_stmt.clone()
+                };
+                assert!(verify_reshare_deal(&bad_deal_stmt, &proof).is_err());
+
+                let mut forged_old = old_sh.clone();
+                forged_old[0] = (forged_old[0] + 1) % modulus;
+                let forged_dealt = sample_poly_deal(&forged_old, 3, 4, modulus, [99u8; 32]);
+                let forged_comms: BTreeMap<u32, [u8; 32]> = forged_dealt
+                    .iter()
+                    .map(|(&j, (u, s))| {
+                        (
+                            j,
+                            compute_subshare_commitment(slot, profile, 2, dealer_id, j, u, s)
+                                .unwrap(),
+                        )
+                    })
+                    .collect();
+                let forged_stmt = ReshareDealStatement {
+                    subshare_commitments: &forged_comms,
+                    ..deal_stmt.clone()
+                };
+                let forged_wit = ReshareDealWitness {
+                    old_share: old_sh,
+                    old_salt,
+                    subshares: &forged_dealt,
+                };
+                assert!(prove_reshare_deal(&forged_stmt, &forged_wit).is_err());
+
+                let deg3_dealt = sample_poly_deal(old_sh, 4, 4, modulus, [88u8; 32]);
+                let deg3_comms: BTreeMap<u32, [u8; 32]> = deg3_dealt
+                    .iter()
+                    .map(|(&j, (u, s))| {
+                        (
+                            j,
+                            compute_subshare_commitment(slot, profile, 2, dealer_id, j, u, s)
+                                .unwrap(),
+                        )
+                    })
+                    .collect();
+                let deg3_stmt = ReshareDealStatement {
+                    subshare_commitments: &deg3_comms,
+                    ..deal_stmt
+                };
+                let deg3_wit = ReshareDealWitness {
+                    old_share: old_sh,
+                    old_salt,
+                    subshares: &deg3_dealt,
+                };
+                assert!(prove_reshare_deal(&deg3_stmt, &deg3_wit).is_err());
+
+                all_subshares.insert(dealer_id, dealt);
+                all_subcomms.insert(dealer_id, sub_comms);
+            }
+
+            let lambdas = lagrange_weights_at(&qualified, 0, modulus).unwrap();
+            let recv_id = 2u32;
+            let mut new_share = vec![0u64; m];
+            for (idx, &d_id) in qualified.iter().enumerate() {
+                let (u, _) = &all_subshares[&d_id][&recv_id];
+                let lam = lambdas[idx];
+                for k in 0..m {
+                    new_share[k] = if profile == ShareProfile::VetKd {
+                        add_qc(new_share[k], mul_qc(lam, u[k]))
+                    } else {
+                        ((new_share[k] as u128 + (lam as u128) * (u[k] as u128))
+                            % (modulus as u128)) as u64
+                    };
+                }
+            }
+            let new_salt = [0xEEu8; 32];
+            let new_comm =
+                compute_share_commitment(slot, profile, 2, recv_id, &new_share, &new_salt).unwrap();
+            let qual_d: BTreeMap<u32, [u8; 32]> = qualified
+                .iter()
+                .map(|&d| (d, all_subcomms[&d][&recv_id]))
+                .collect();
+            let qual_sub: BTreeMap<u32, (Vec<u64>, [u8; 32])> = qualified
+                .iter()
+                .map(|&d| (d, all_subshares[&d][&recv_id].clone()))
+                .collect();
+
+            let acc_stmt = ReshareAccStatement {
+                rotation_id: [4; 32],
+                key_slot_tag: slot,
+                profile,
+                target_epoch: 2,
+                receiver_id: recv_id,
+                qualified_subshare_commitments: &qual_d,
+                new_share_commitment: &new_comm,
+            };
+            let acc_wit = ReshareAccWitness {
+                qualified_subshares: &qual_sub,
+                new_share: &new_share,
+                new_salt: &new_salt,
+            };
+            let t0 = Instant::now();
+            let acc_proof = prove_reshare_accumulate(&acc_stmt, &acc_wit).unwrap();
+            let prove_ms = t0.elapsed().as_millis();
+            let t1 = Instant::now();
+            verify_reshare_accumulate(&acc_stmt, &acc_proof).unwrap();
+            let verify_ms = t1.elapsed().as_millis();
+            eprintln!(
+                "ReshareAccAir  ({profile:?}, recv={recv_id}): proof={} B, prove={} ms, verify={} ms",
+                acc_proof.len(),
+                prove_ms,
+                verify_ms
+            );
+
+            let mut forged_new = new_share.clone();
+            forged_new[7] = (forged_new[7] + 1) % modulus;
+            let forged_new_comm =
+                compute_share_commitment(slot, profile, 2, recv_id, &forged_new, &new_salt)
+                    .unwrap();
+            let bad_acc_stmt = ReshareAccStatement {
+                new_share_commitment: &forged_new_comm,
+                ..acc_stmt.clone()
+            };
+            let bad_acc_wit = ReshareAccWitness {
+                qualified_subshares: &qual_sub,
+                new_share: &forged_new,
+                new_salt: &new_salt,
+            };
+            assert!(prove_reshare_accumulate(&bad_acc_stmt, &bad_acc_wit).is_err());
+            assert!(verify_reshare_accumulate(&bad_acc_stmt, &acc_proof).is_err());
+        }
+    }
+
+    #[test]
+    fn sign_dispute_air_proves_honest_share_and_rejects_compensated_tampering() {
+        let mut fs = FsChallengeStream::from_seed([0x77u8; 32]);
+        let share: Vec<u64> = (0..MLDSA_COEFFS).map(|_| fs.sample_mod(Q_MLDSA)).collect();
+        let nonce: Vec<u64> = (0..MLDSA_COEFFS).map(|_| fs.sample_mod(Q_MLDSA)).collect();
+        let c_prime: [u64; 256] = core::array::from_fn(|_| fs.sample_mod(Q_MLDSA));
+        let share_salt = [0x11u8; 32];
+        let nonce_salt = [0x22u8; 32];
+        let quot_salt = [0x33u8; 32];
+
+        let mut v_pub = vec![0u64; MLDSA_COEFFS];
+        for l in 0..MLDSA_NUM_POLYS {
+            for i in 0..256 {
+                for j in 0..256 {
+                    let p = (c_prime[i] as u128 * share[l * 256 + j] as u128) % (Q_MLDSA as u128);
+                    if i + j < 256 {
+                        v_pub[l * 256 + i + j] = (v_pub[l * 256 + i + j] + p as u64) % Q_MLDSA;
+                    } else {
+                        v_pub[l * 256 + i + j - 256] =
+                            (v_pub[l * 256 + i + j - 256] + Q_MLDSA - p as u64) % Q_MLDSA;
+                    }
+                }
+            }
+            for k in 0..256 {
+                v_pub[l * 256 + k] = (v_pub[l * 256 + k] + nonce[l * 256 + k]) % Q_MLDSA;
+            }
+        }
+
+        let share_com =
+            compute_share_commitment(2, ShareProfile::MlDsa65, 1, 3, &share, &share_salt).unwrap();
+        let nonce_com = compute_nonce_commitment(2, 42, 3, 0, &nonce, &nonce_salt).unwrap();
+
+        let stmt = SignDisputeStatement {
+            key_slot_tag: 2,
+            epoch: 1,
+            bundle_id: 42,
+            node_id: 3,
+            slot_idx: 0,
+            c_prime: &c_prime,
+            v_pub: &v_pub,
+            share_commitment: &share_com,
+            nonce_commitment: &nonce_com,
+        };
+        let wit = SignDisputeWitness {
+            share_coeffs: &share,
+            share_salt: &share_salt,
+            nonce_coeffs: &nonce,
+            nonce_salt: &nonce_salt,
+            quot_salt: &quot_salt,
+        };
+
+        let t0 = Instant::now();
+        let proof = prove_sign_dispute(&stmt, &wit).unwrap();
+        let prove_ms = t0.elapsed().as_millis();
+        let t1 = Instant::now();
+        verify_sign_dispute(&stmt, &proof).unwrap();
+        let verify_ms = t1.elapsed().as_millis();
+        eprintln!(
+            "SignDisputeAir (KoalaBear V3 ML-DSA-65): proof={} B, prove={} ms, verify={} ms",
+            proof.len(),
+            prove_ms,
+            verify_ms
+        );
+
+        let mut tampered_v = v_pub.clone();
+        tampered_v[0] = (tampered_v[0] + 1) % Q_MLDSA;
+        let bad_stmt = SignDisputeStatement {
+            v_pub: &tampered_v,
+            ..stmt
+        };
+        assert!(prove_sign_dispute(&bad_stmt, &wit).is_err());
+        assert!(verify_sign_dispute(&bad_stmt, &proof).is_err());
+    }
+
+    #[test]
+    fn finality_aggregate_air_compresses_43_of_64_quorum_and_rejects_forgeries() {
+        let num_validators = 64usize;
+        let quorum = 43u32;
+        let ckpt_slot = 7u64;
+
+        let mut sks = Vec::with_capacity(num_validators);
+        let mut pks = Vec::with_capacity(num_validators);
+        for vid in 0..(num_validators as u32) {
+            let mut seed = [0u8; 32];
+            seed[0..4].copy_from_slice(&vid.to_be_bytes());
+            seed[4] = 0x99;
+            let (sk, pk) = wots_keygen_from_seed(&seed, vid, ckpt_slot);
+            sks.push(sk);
+            pks.push(pk);
+        }
+
+        let (val_root, tree_depth, _) = build_validator_merkle_tree(&pks).unwrap();
+        assert_eq!(tree_depth, 6);
+        let ckpt_digest = compute_finality_checkpoint_digest(
+            "qtn-testnet-1",
+            1,
+            1024,
+            1025,
+            &[0xABu8; 32],
+            &val_root,
+        );
+        let (salt, _) = find_target_sum_salt(&ckpt_digest, &val_root);
+
+        let signer_ids: Vec<usize> = (0..64).filter(|i| i % 3 != 1).take(43).collect();
+        assert_eq!(signer_ids.len(), 43);
+        let sigs: Vec<WotsCheckpointSignature> = signer_ids
+            .iter()
+            .map(|&vid| wots_sign_checkpoint(&sks[vid], &ckpt_digest, &val_root, salt).unwrap())
+            .collect();
+
+        let stmt = FinalityCheckpointStatement {
+            validator_set_root: val_root.into(),
+            checkpoint_digest: ckpt_digest.into(),
+            checkpoint_slot: ckpt_slot,
+            quorum_threshold: quorum,
+            tree_depth,
+            slot_tree_depth: 0,
+            epoch_landmark_idx: 0,
+            validator_count: num_validators as u32,
+        };
+
+        let t0 = Instant::now();
+        let proof = prove_finality_aggregate(&stmt, &pks, &sigs, salt).unwrap();
+        let prove_ms = t0.elapsed().as_millis();
+        let t1 = Instant::now();
+        verify_finality_aggregate(&stmt, &proof).unwrap();
+        let verify_ms = t1.elapsed().as_millis();
+        let unpinned_mldsa_43_of_64_bytes = 43 * 3_309 + 64 * 1_952;
+        eprintln!(
+            "FinalityAggregateAir (KoalaBear Q=58 Proven-Johnson, 43-of-64 WOTS-C): proof={} B (vs {} B unpinned 43xML-DSA-65 + 64xPK), prove={} ms, verify={} ms",
+            proof.len(),
+            unpinned_mldsa_43_of_64_bytes,
+            prove_ms,
+            verify_ms
+        );
+        assert!(
+            proof.len() < unpinned_mldsa_43_of_64_bytes,
+            "58-query Johnson-Bound finality STARK ({} B) must stay below unpinned 43-of-64 ML-DSA-65 cert+PKs ({} B)",
+            proof.len(),
+            unpinned_mldsa_43_of_64_bytes
+        );
+
+        let mut wrong_stmt = stmt.clone();
+        wrong_stmt.checkpoint_digest = {
+            let mut d = *wrong_stmt.checkpoint_digest;
+            d[0] ^= 1;
+            d.into()
+        };
+        assert!(verify_finality_aggregate(&wrong_stmt, &proof).is_err());
+
+        let mut wrong_root = stmt.clone();
+        wrong_root.validator_set_root = {
+            let mut r = *wrong_root.validator_set_root;
+            r[0] ^= 1;
+            r.into()
+        };
+        assert!(verify_finality_aggregate(&wrong_root, &proof).is_err());
+
+        let mut dup_sigs = sigs.clone();
+        dup_sigs[1] = dup_sigs[0].clone();
+        assert!(prove_finality_aggregate(&stmt, &pks, &dup_sigs, salt).is_err());
+
+        let mut forged_sigs = sigs;
+        forged_sigs[0].chain_elements[0][0] ^= 1;
+        assert!(prove_finality_aggregate(&stmt, &pks, &forged_sigs, salt).is_err());
+    }
+}

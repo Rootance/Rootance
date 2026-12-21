@@ -3,14 +3,14 @@
 **[English](multi-node-architecture-rfc.md) | [简体中文](multi-node-architecture-rfc.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [门限 ML-DSA-65](threshold-mldsa65.zh-CN.md) · [PQ-vetKD](pq-vetkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
 
 - **文档状态**：**全部实施完成（M1、M2、M3、M4 已全部落地 `main`）** — 已满足首个公开多主机测试网启动条件（外部独立审计与 Track A HSM / CCADB 认证作为主网上线门控）
-- **协议基线**：`qtn-core` + `qtn-zk` + `qtn-mpc` + `qtn-node`（Clean-Slate 核心子系统与 [RFC-002](storage-architecture-rfc.zh-CN.md) 四支柱存储架构；公开测试网启动时内部协议、存储与密钥库版本号将统一重置为 `1`）
+- **协议基线**：`rta-core` + `rta-zk` + `rta-mpc` + `rta-node`（Clean-Slate 核心子系统与 [RFC-002](storage-architecture-rfc.zh-CN.md) 四支柱存储架构；公开测试网启动时内部协议、存储与密钥库版本号将统一重置为 `1`）
 - **核心技术栈**：
   - **零知识证明后端**：**Plonky3**（纯 Rust 原生 31-bit `KoalaBear` 5 次扩域 + `Poseidon2KoalaBear<16>` + SIMD LogUp AIR STARK；后量子、透明、无信任设置）
   - **多主机 BFT 共识、网络与存储**：**Commonware**（`commonware-consensus::simplex`、`commonware-p2p`、`commonware-runtime` 确定性与 `storage::faulty` 混沌仿真器、`commonware-storage` 四支柱 `qmdb::current` + `mmb::full` + `archive` + `fixed::Journal`）
-  - **门限 Nonce 与拒绝采样**：业务分层降维 + **`arXiv:2601.20917` Profile P2** 零硬件信任离线 MPC（`crates/qtn-mpc`）
+  - **门限 Nonce 与拒绝采样**：业务分层降维 + **`arXiv:2601.20917` Profile P2** 零硬件信任离线 MPC（`crates/rta-mpc`）
   - **公开测试网准出门控**：M1–M4 全量完工并通过确定性拜占庭仿真与多机故障注入验证后，直接上线首个零硬件信任公开多机测试网（跳过 TEE Profile P1 过渡）；外部第三方密码学审计与 Track A HSM / CCADB 认证仅作为主网上线门控。
 
-> 本文记录 M1–M4 的原型设计。[Simplex 门限协议实现说明](threshold-protocol-21.zh-CN.md) 列出当前执行路径与发布条件。生产签名服务仍未启用。`qtn-signer --ceremony` 通过固定地址的认证 TCP 连接运行单次仪式。`--worker` 使用本地私有管道并独立向固定验证者查询终局。两个入口均不提供公网 HTTP 签名。先认证全部对端再预留仪式编号，首轮 MPC 投票前同步预留记录。
+> 本文记录 M1–M4 的原型设计。[Simplex 门限协议实现说明](threshold-protocol-21.zh-CN.md) 列出当前执行路径与发布条件。生产签名服务仍未启用。`rta-signer --ceremony` 通过固定地址的认证 TCP 连接运行单次仪式。`--worker` 使用本地私有管道并独立向固定验证者查询终局。两个入口均不提供公网 HTTP 签名。先认证全部对端再预留仪式编号，首轮 MPC 投票前同步预留记录。
 >
 > 活跃 MPC 在认证域 `7` 下公开域元素，`Fq6` 和基域 `F_q` 的规范编码分别占 18 字节与 3 字节。位切片引擎使用 AES-256 计数器模式（套件 `2`）展开共享随机流。PRSS/DN07 掩码准备用 6 次交换，胜者释放用 4 次交换。挑战币承诺随先前的报文发送。同一仪式的节点须协调升级，保留密钥库和预写日志，先关闭在途尝试，再生成新库存。首批掩码可在等待终局期间准备，交付仍需独立核验终局。
 
@@ -24,7 +24,7 @@
 
 | 密码学支柱 | 配对群（BLS12-381 $\mathbb{G}_2$） | 模格环（`ML-DSA-65`, $R_q^L$） | 根本失效原因 |
 | :--- | :--- | :--- | :--- |
-| **1. 旧份额公开绑定承诺** | $VK_i = g_2^{s_i}$ 对任意均匀 $s_i \in \mathbb{Z}_r$ **同时满足隐藏性（DL 困难）与完美绑定性（群双射）**。 | ① 裸线性映射 $A \cdot s_{1,i}$ **不隐藏**：Shamir 份额 $s_{1,i}$ 在 $\mathbb{Z}_q$ 上均匀分布（非短向量），且 $A \in R_q^{6\times 5}$ 列满秩，直接 NTT 高斯消元即可反解 $s_{1,i}$。<br>② 满秩 Pedersen $C_i = A s_{1,i} + B \cdot \text{blind}_i$（[dkg.rs](../crates/qtn-core/src/dkg.rs)）**完美隐藏但不绑定**：$B \in R_q^{6\times 6}$ 公开可逆，恶意节点可任意偏移 $s_{1,i} \mapsto s_{1,i} + \Delta$ 并以 $\text{blind}_i \mapsto \text{blind}_i - B^{-1} A \Delta \pmod q$ 补偿，使 $C_i$ 保持不变（已由 [signer.rs](../crates/qtn-core/src/signer.rs) 中的 `compensated_tampering_detected_but_still_needs_zk_attribution` 单测钉死）。 | 格上不存在既对任意均匀模 $q$ 份额隐藏、又无需短开启随机数的同态绑定承诺。 |
+| **1. 旧份额公开绑定承诺** | $VK_i = g_2^{s_i}$ 对任意均匀 $s_i \in \mathbb{Z}_r$ **同时满足隐藏性（DL 困难）与完美绑定性（群双射）**。 | ① 裸线性映射 $A \cdot s_{1,i}$ **不隐藏**：Shamir 份额 $s_{1,i}$ 在 $\mathbb{Z}_q$ 上均匀分布（非短向量），且 $A \in R_q^{6\times 5}$ 列满秩，直接 NTT 高斯消元即可反解 $s_{1,i}$。<br>② 满秩 Pedersen $C_i = A s_{1,i} + B \cdot \text{blind}_i$（[dkg.rs](../crates/rta-core/src/dkg.rs)）**完美隐藏但不绑定**：$B \in R_q^{6\times 6}$ 公开可逆，恶意节点可任意偏移 $s_{1,i} \mapsto s_{1,i} + \Delta$ 并以 $\text{blind}_i \mapsto \text{blind}_i - B^{-1} A \Delta \pmod q$ 补偿，使 $C_i$ 保持不变（已由 [signer.rs](../crates/rta-core/src/signer.rs) 中的 `compensated_tampering_detected_but_still_needs_zk_attribution` 单测钉死）。 | 格上不存在既对任意均匀模 $q$ 份额隐藏、又无需短开启随机数的同态绑定承诺。 |
 | **2. 跨 Epoch 同态线性组合** | $VK'_j = \prod_{i \in S_{\text{old}}} \big(\prod_{k=0}^{t'-1} C_{i,k}^{j^k}\big)^{\lambda_i}$ 在指数上运算，**无范数膨胀**，支持无限次轮换。 | 短随机数格承诺（BDLOP / Ajtai）依赖 MSIS 绑定性，要求开启随机数 $r$ 必须保持**短向量**（$\|r\|_\infty \le \beta_{\text{SIS}}$）。但多项式求值 $g_i(j) = \sum a_{i,k} j^k$（如 $13^8 \approx 2^{30} \gg q$）与拉格朗日加权组合 $s'_{1,j} = \sum \lambda_i g_i(j)$（$\lambda_i \in [1, q-1]$ 量级达 $2^{22}$）会立刻令范数溢出 $q$，第一轮轮换即摧毁 MSIS 绑定性。 | 同态乘法破坏格短性假设；而“整数 Shamir 消分母”需乘以 $n!$（$13! \approx 2^{33} \gg q = 2^{23}$），根本装不进 FIPS 204 固定模数 $q$。 |
 | **3. 密文分发可验证性** | 指数域分块 ElGamal + NIZK 可在链上直接证明密文解密值等于承诺值，无需投诉轮。 | 后量子 KEM（`ML-KEM`）不具备指数同态性；仅靠点对点发密文，当接收方声称收到垃圾数据时，链上无法裁决是发牌方作恶还是接收方诬告。 | 需要确定性链上争议重演机制，或电路内可验证加密。 |
 
@@ -112,13 +112,13 @@ sequenceDiagram
 3. **平滑演进至完全非交互（PQ-NiDKG）**：
    - 后续可在 $\pi^{\text{deal}}_i$ 电路内追加 13 次轻量 RLWE 封装 + Poseidon2 流加密约束以移除 Phase 2 投诉轮，且无需变更链上承诺格式或 Epoch 状态机。
 
-### 2.3 统一 Plonky3 零知识子系统（`crates/qtn-zk`）
+### 2.3 统一 Plonky3 零知识子系统（`crates/rta-zk`）
 
 统一采用基于 31-bit **`KoalaBear`** 素域（$p = 2^{31} - 2^{24} + 1$）及其 5 次扩域（`QuinticTrinomialExtensionField<KoalaBear>`，$p^5 \approx 2^{154.94}$）、`Poseidon2KoalaBear<16>` / `Poseidon2KoalaBear<24>` 与 SIMD 向量化 LogUp 范围查表（`Range13` / `Range15`）的 **Plonky3**，并按职责显式区分两档经脚本审计的 FRI 可靠性配置（`ZK-01`）：
 - `SignAndShareAir`、签名争议、重分享证明和 `VetKdExtractShareAir` 使用 58 次 FRI 查询，按 Johnson 界估算。各电路假设见[参数检查](../scripts/verify_lattice_security.py)。
 - 离线 `DkgBind` 和 `NonceBind` 证明使用 30 次查询，较高的可靠性估计依赖 FRI 接近容量猜想。
 
-| `crates/qtn-zk` 电路 | 触发频率 | 协议职责 | 实测 / 目标性能预算 |
+| `crates/rta-zk` 电路 | 触发频率 | 协议职责 | 实测 / 目标性能预算 |
 | :--- | :--- | :--- | :--- |
 | **`MlDsaKoalaAir`** | DKG、预签名包绑定与争议响应 | 130 个主列、41 个五次扩域置换列，每块 168 行 | [工作进程测量结果](threshold-protocol-21.zh-CN.md#测量结果与局限) |
 | **`ReshareDealAir` & `ReshareAccAir`** *（M2 交付，已升级至 `KoalaBear`）* | 低频（委员会轮换） | `ML-DSA-65`（$q$, $\mathbb{F}_{p^5}$）与 `PQ-vetKD` 零范数膨胀可追责轮换（全零知识 `HidingFriPcs`，复合可靠性 `129.35 bits`） | `MAX_RESHARE_PAYLOAD_BYTES = 512 KiB` |
@@ -139,16 +139,16 @@ Simplex 门限协议将签名头绑定到批次、承诺列表、证明和密文
 
 ## 3. 消除可信 Nonce 发牌方：业务分层降维与 Profile P2 离线 MPC
 
-在单机模拟器中，[stash.rs](../crates/qtn-core/src/stash.rs) 在网关进程内生成明文 nonce $y$（网关被攻破后凭单条签名即可由 $c s_1 = z - y$ 反解私钥），[signer.rs](../crates/qtn-core/src/signer.rs) 也在网关进程内明文评估被拒槽位 `z_sum`。生产终局架构由**按业务严格分层降维**与 **`arXiv:2601.20917` Profile P2 零硬件信任离线 MPC** 共同构成。
+在单机模拟器中，[stash.rs](../crates/rta-core/src/stash.rs) 在网关进程内生成明文 nonce $y$（网关被攻破后凭单条签名即可由 $c s_1 = z - y$ 反解私钥），[signer.rs](../crates/rta-core/src/signer.rs) 也在网关进程内明文评估被拒槽位 `z_sum`。生产终局架构由**按业务严格分层降维**与 **`arXiv:2601.20917` Profile P2 零硬件信任离线 MPC** 共同构成。
 
 ### 3.1 业务分层降维（先剔除不需要门限 Nonce MPC 的场景）
 
 | 子系统 | 是否强制要求“单把 3.3 KB 标准 FIPS 204 签名”？ | 生产终局架构 | 是否需要门限 Nonce MPC / Reshare？ |
 | :--- | :---: | :--- | :--- |
 | **L1 BFT 共识（`43-of-64`）** | 否（链内逐票验签；轻客户端用 STARK 检查点） | **Commonware `simplex` + 独立可归因 `ML-DSA-65` 签名**（可选叠加 Plonky3 `FinalityAggregateAir`） | **不需要。** 彻底淘汰 `fast_plane.rs` 的未证明 ROS/Wagner 风险，双签天然可归因罚没。 |
-| **Track A 公共根与 PLANTS MTC 检查点** | MTC 共签不需要；Root CA 签发 ICA / Root CRL 极低频 | **现成认证 FIPS 140-3 L3 HSM 执行 `CA + >= 2` 独立标准 `ML-DSA-65` Mirror 共签**（[mtc_plants](../crates/qtn-core/src/mtc_plants/mod.rs)） | **不需要。** 直接对齐 `draft-ietf-plants-merkle-tree-certs` 与 Chrome CQRP 硬件合规要求。 |
+| **Track A 公共根与 PLANTS MTC 检查点** | MTC 共签不需要；Root CA 签发 ICA / Root CRL 极低频 | **现成认证 FIPS 140-3 L3 HSM 执行 `CA + >= 2` 独立标准 `ML-DSA-65` Mirror 共签**（[mtc_plants](../crates/rta-core/src/mtc_plants/mod.rs)） | **不需要。** 直接对齐 `draft-ietf-plants-merkle-tree-certs` 与 Chrome CQRP 硬件合规要求。 |
 | **Module-MP12 离线 `PQ-vetKD`（`t-of-n`）** | 长期固定 `MPK = (rho_A, B)`，**无在线拒绝采样** | 0-STARK 离线 FO-IBE + 乐观 0-STARK 提取（争议按需触发 `VetKdExtractShareAir`）+ Schur 补陷门 DKG 与 MPK 不变重分享 | **仅需线性陷门重分享**（无需 `ML-DSA-65` `HighBits` Nonce MPC）。 |
-| **在线 X.509 ICA 与 Track B 门限 CA（`9-of-13` / `11-of-16`）** | **是** — RFC 9881 X.509v3 与 CRL 严格仅允许 1 个 `3,309 B` FIPS 204 `signatureValue` | **`arXiv:2601.20917` Profile P2 离线 MPC 预签名池** + 1 轮在线签名 + 短周期 ICA 轮换 | **需要**（`crates/qtn-mpc` 的核心目标）。 |
+| **在线 X.509 ICA 与 Track B 门限 CA（`9-of-13` / `11-of-16`）** | **是** — RFC 9881 X.509v3 与 CRL 严格仅允许 1 个 `3,309 B` FIPS 204 `signatureValue` | **`arXiv:2601.20917` Profile P2 离线 MPC 预签名池** + 1 轮在线签名 + 短周期 ICA 轮换 | **需要**（`crates/rta-mpc` 的核心目标）。 |
 
 ### 3.2 无发牌方门限 `ML-DSA-65` 三大路线对比
 
@@ -158,9 +158,9 @@ Simplex 门限协议将签名头绑定到批次、承诺列表、证明和密文
 | **委员会可扩展性（`9-of-13` / `11-of-16`）** | **$O(n)$ 线性份额数**（Shamir 份额轻松扩展至 13/16/31+ 节点） | **$O(n)$ 线性份额数** | **$\binom{n}{t-1}$ 组合爆炸**：`9-of-13` 需 **1,287** 份、`11-of-16` 需 **8,008** 份子份额 |
 | **跨洲 WAN 在线延迟** | **仅 1 轮在线通信（毫秒级）**；繁重的 `mod 2γ₁` 与 `HighBits(Ay)` 均在后台离线预计算 | **≥ 3 轮在线通信**；拒绝重试时整轮重复，WAN 延迟显著放大 | 2–3 轮在线通信且带宽随组合数爆炸 |
 | **被拒槽位隐私** | 拒绝边界在 MPC 内私有判定，被拒槽位 `z_sum` 永不以明文公开 | 公开 $w_i$ 与多次重试的泄漏分析复杂 | 仅限小门限委员会避免全局中止 |
-| **与 QTN 现有代码契合度** | **平滑演进**，直接承接 [shamir.rs](../crates/qtn-core/src/shamir.rs) 与 [stash.rs](../crates/qtn-core/src/stash.rs) 架构 | 需推翻现有预签名池与单轮签名管线 | 与大委员会 Shamir 体系不兼容 |
+| **与 QTN 现有代码契合度** | **平滑演进**，直接承接 [shamir.rs](../crates/rta-core/src/shamir.rs) 与 [stash.rs](../crates/rta-core/src/stash.rs) 架构 | 需推翻现有预签名池与单轮签名管线 | 与大委员会 Shamir 体系不兼容 |
 
-### 3.3 `crates/qtn-mpc`：零硬件信任 Profile P2 纯 Rust 设计
+### 3.3 `crates/rta-mpc`：零硬件信任 Profile P2 纯 Rust 设计
 
 Profile P2 **不依赖任何 TEE 证明硬件、芯片厂商或未冻结外部标准**（NIST FIPS 203/204、Plonky3 与 Commonware 均已就绪），可完全通过内部纯 Rust 研发交付，并充分利用 FIPS 204 参数特性：
 
@@ -194,24 +194,24 @@ flowchart TB
         CW_NET["commonware-p2p\n多路复用信道 + PQ-mTLS"]
         CW_CON["commonware-consensus::simplex\n自定义可归因 ML-DSA-65 Scheme"]
         CW_STR["commonware-storage\n四支柱 QMDB Current + MMB + Archive"]
-        KERN["qtn-core::chain_kernel\nAutomaton + 统一状态机 + Slashing"]
+        KERN["rta-core::chain_kernel\nAutomaton + 统一状态机 + Slashing"]
         CW_NET <--> CW_CON
         CW_CON <--> KERN
         KERN <--> CW_STR
     end
 
-    subgraph L2["L2 门限与 vetKD 委员会 — 独立进程 qtn-signer（9-of-13 / 11-of-16）"]
+    subgraph L2["L2 门限与 vetKD 委员会 — 独立进程 rta-signer（9-of-13 / 11-of-16）"]
         direction LR
         S_SYNC["L1 终局订阅器\n本地确定性重建 TBS（绝不盲签）"]
         S_VAULT["独立加密 Vault + fsync WAL\n仅存本节点当前 Epoch 份额与 ek/dk"]
-        S_ZK["crates/qtn-zk（Plonky3）\nReshareDeal / ReshareAcc / SignDispute"]
-        S_MPC["crates/qtn-mpc（Profile P2）\n离线预签名池 + 私有拒绝判定"]
+        S_ZK["crates/rta-zk（Plonky3）\nReshareDeal / ReshareAcc / SignDispute"]
+        S_MPC["crates/rta-mpc（Profile P2）\n离线预签名池 + 私有拒绝判定"]
         S_SYNC --> S_MPC
         S_VAULT --> S_MPC
         S_VAULT --> S_ZK
     end
 
-    subgraph Edge["完全不可信的无状态 HTTP/ACME 边缘 — qtn-gateway"]
+    subgraph Edge["完全不可信的无状态 HTTP/ACME 边缘 — rta-gateway"]
         GW["RFC 8555 ACME v2 / RFC 9773 ARI / Chain RPC / Metrics\n零私钥份额 · 零明文 Nonce · 零块外改账"]
     end
 
@@ -221,31 +221,31 @@ flowchart TB
     S_MPC -->|"终局 X.509 / CRL / vetKD 回执"| L1
 ```
 
-### 4.1 Commonware 核心原语与 `qtn-core` 的精确映射
+### 4.1 Commonware 核心原语与 `rta-core` 的精确映射
 
 | Commonware 原语 | 替换单机模拟器中的组件 | 具体集成设计 |
 | :--- | :--- | :--- |
-| **`commonware-consensus::simplex`** | 进程内 [fast_plane.rs](../crates/qtn-core/src/fast_plane.rs)（`43-of-64`）与 [chain_kernel.rs](../crates/qtn-core/src/chain_kernel.rs) 单机出块循环 | 实现封装 FIPS 204 `ML-DSA-65` 的自定义后量子可归因 **`Scheme`**（支持逐验证者双签罚没）；以 `QuantumTrustChain` 实现 `Automaton`（复用 `replay_block` 确定性核验）；通过 `Marshal` 实现终局区块有序交付与追块同步（2 跳公证、3 跳终局，稳定落入 `2.0 s` 墙钟槽位）。 |
-| **`commonware-p2p`** | [p2p_node.rs](../crates/qtn-core/src/p2p_node.rs) 星型本机明文 TCP | 拆分独立多路复用 Channel（`CH_CONSENSUS_*`、`CH_BACKFILL`、`CH_DACME`、`CH_RESHARE`、`CH_SIGNING`、`CH_MPC_OFFLINE`、`CH_VETKD`、`CH_MEMPOOL_BATCH = 9`、`CH_LANDMARK_WOTS = 10`），将主备静默去重微批分发（`primary 50 ms` / `backup 250 ms`）、`CompactProposal` 拼装、地标 WOTS 顺风车 STARK 聚合与离线 MPC 流量同共识投票物理隔离；传输层启用后量子混合加密（`X25519MLKEM768` / `Noise_PQ`），应用层回包强制携带 `COSE_Sign1` 签名。 |
-| **`commonware-storage`（`QMDB` / `MMR`）** | [storage.rs](../crates/qtn-core/src/storage.rs) 单文件 `state.cbor` 与内存 128 块窗口 | 使用 **QMDB** 持久化账户、证书归属、身份注册表、委员会 Epoch 与罚没账本；使用 **MMR** 归档完整历史区块体与追加型透明日志，平滑衔接 Track A 向 IETF PLANTS 稠密追加型默克尔树证书演进。 |
+| **`commonware-consensus::simplex`** | 进程内 [fast_plane.rs](../crates/rta-core/src/fast_plane.rs)（`43-of-64`）与 [chain_kernel.rs](../crates/rta-core/src/chain_kernel.rs) 单机出块循环 | 实现封装 FIPS 204 `ML-DSA-65` 的自定义后量子可归因 **`Scheme`**（支持逐验证者双签罚没）；以 `QuantumTrustChain` 实现 `Automaton`（复用 `replay_block` 确定性核验）；通过 `Marshal` 实现终局区块有序交付与追块同步（2 跳公证、3 跳终局，稳定落入 `2.0 s` 墙钟槽位）。 |
+| **`commonware-p2p`** | [p2p_node.rs](../crates/rta-core/src/p2p_node.rs) 星型本机明文 TCP | 拆分独立多路复用 Channel（`CH_CONSENSUS_*`、`CH_BACKFILL`、`CH_DACME`、`CH_RESHARE`、`CH_SIGNING`、`CH_MPC_OFFLINE`、`CH_VETKD`、`CH_MEMPOOL_BATCH = 9`、`CH_LANDMARK_WOTS = 10`），将主备静默去重微批分发（`primary 50 ms` / `backup 250 ms`）、`CompactProposal` 拼装、地标 WOTS 顺风车 STARK 聚合与离线 MPC 流量同共识投票物理隔离；传输层启用后量子混合加密（`X25519MLKEM768` / `Noise_PQ`），应用层回包强制携带 `COSE_Sign1` 签名。 |
+| **`commonware-storage`（`QMDB` / `MMR`）** | [storage.rs](../crates/rta-core/src/storage.rs) 单文件 `state.cbor` 与内存 128 块窗口 | 使用 **QMDB** 持久化账户、证书归属、身份注册表、委员会 Epoch 与罚没账本；使用 **MMR** 归档完整历史区块体与追加型透明日志，平滑衔接 Track A 向 IETF PLANTS 稠密追加型默克尔树证书演进。 |
 | **`commonware-runtime`** | 本机临时多线程与静态单测 | 生产运行 Tokio，CI 零改代码切换至 Commonware **确定性仿真运行时**，可在单机上确定性模拟 64 个 L1 节点 + 13 个 L2 节点的丢包、分区、时钟偏移、恶意发牌、恶意诬告、补偿篡改与崩溃重启，凭单一 `u64` seed 100% 复现任意故障。 |
 
 验证者每轮通过 `CH_MEMPOOL_BATCH` 预广播一次加密种子。接收方只允许已认证的来源验证者发布自己账户的一条 `SubmitBeaconSeed` 系统操作，并检查轮次作用域、身份、密文结构和承诺。每个来源的 16 个缓存位置优先保留当轮种子，所有批次共用 32 MiB 上限。紧凑提案用批次摘要和 `sysop_accept_mask` 引用已广播的种子。若本地缺批则直接内联，超过内联预算时发送完整块。接收方补齐缺失批次，在投票前校验规范条目根和见证根。新交易、门限命令和网关订单会唤醒空闲提议者，并使旧预构建提案失效。
 
 ### 4.2 进程角色与最小权限隔离
 
-将单体 `qtn-core` 按信任边界拆分为三个独立二进制进程：
+将单体 `rta-core` 按信任边界拆分为三个独立二进制进程：
 
-1. **`qtn-validator`（L1 共识）**
+1. **`rta-validator`（L1 共识）**
    - 运行 Commonware `simplex`（对 `~460 B` `SimplexHeader::simplex_digest()` 投票、`1,024` 笔/块单遍三态 `MapSavepoint` 过滤、`RoundRobin` 下一任 Leader 投票空窗期预构建 `PrebuiltNextProposal`）+ `chain_kernel` + 四支柱 `QtnStorageEngine`；
    - 内存仅保留最近 `512` 个终局块（及有界 `finalized_digests`、`16,384` 笔交易池与 `<= 32 MiB` `VerifiedBatchStore`）；分离见证后的紧凑规范块归档于 `ColdCanonicalArchive`，最近 24 小时热窗口终局证书与见证包存放于 `PrunableAuthArchive`，每 30 槽生成的永久地标锚点 `L1LandmarkRecord`（在 `CH_LANDMARK_WOTS` 后台异步升级为 58-query Proven Johnson-Bound `FinalityAggregateAir` STARK）存放于 `LandmarkAnchorStore`。落后验证者可跨越热证书区间与 `> 24h` 已裁剪冷区间（`BatchFinalityAuth::LandmarkAnchored` + 无见证 `replay_canonical_block`）平滑追块，零死锁；
-   - 启用可选的 WOTS 聚合时，每个验证者通过 `QTN_LANDMARK_WOTS_SEED` 读取独立的 32 字节十六进制种子。签署创世文件前，各验证者运行 `qtn-validator --print-pubkey --peers <完整名单> --epoch <纪元>`，按 `validator_index` 升序将公开的 `wots_epoch_root_hex` 写入 `PublicGenesis` 的可选 CBOR 键 10，格式为 `[epoch, [root, ...]]`，每个根编码为 32 字节。验证者和委员会的创世投票均覆盖此字段，节点启动时核对本地根。种子仅在本机保存，每个网络和纪元独立使用。未配置根、纪元不匹配或槽位耗尽时，节点保留 ML-DSA 法定人数证书。备用证明者在 5 秒后可接手聚合。
+   - 启用可选的 WOTS 聚合时，每个验证者通过 `QTN_LANDMARK_WOTS_SEED` 读取独立的 32 字节十六进制种子。签署创世文件前，各验证者运行 `rta-validator --print-pubkey --peers <完整名单> --epoch <纪元>`，按 `validator_index` 升序将公开的 `wots_epoch_root_hex` 写入 `PublicGenesis` 的可选 CBOR 键 10，格式为 `[epoch, [root, ...]]`，每个根编码为 32 字节。验证者和委员会的创世投票均覆盖此字段，节点启动时核对本地根。种子仅在本机保存，每个网络和纪元独立使用。未配置根、纪元不匹配或槽位耗尽时，节点保留 ML-DSA 法定人数证书。备用证明者在 5 秒后可接手聚合。
    - 每条轨道通过 `--mtc-trust FILE` 独立固定 CA 证书和镜像机构公钥。未配置该轨道时拒绝发布。WOTS 聚合器按本地地标进度保留最近 512 个已证明编号和最多 32 组提前到达的份额。
    - 按签名创世文件指定的独立见证密钥核验 dACME 证据。见证者名单与 L1 验证者及 L2 委员会分离。
-2. **`qtn-signer`（L2 门限签名与 `PQ-vetKD` 副本）**：
+2. **`rta-signer`（L2 门限签名与 `PQ-vetKD` 副本）**：
    - Commonware 元数据分别保存现役与候选届的加密载荷（公开测试网启动时密钥库格式版本号将重置为 `1`），日志使用 128 字节帧。初始化只生成身份和传输密钥，此时没有现役份额。
    - 守护进程提供状态服务。工作模块在释放份额前核验当前授权、dACME、CAA 和完整 TBS。网络调度及完整分布式预处理仍待接入。
-3. **`qtn-gateway`（无状态代理）**
+3. **`rta-gateway`（无状态代理）**
    - 基于持久 `UpstreamKeepAlivePool` HTTP/1.1 长连接池转发链查询、`C2SP /mtc/*` 与 `/chain/tlog/*` 瓦片、二进制 CBOR/JSON 证明，以及按 `sender` 哈希确定的 `(primary, backup)` 双投递交易路由（`POST /chain/tx` 与 `POST /chain/tx/batch`；通过 `/rpc/validators` 与各上游 `/rpc/status` 的 `validator_pk_hex` 把共识参与者下标映射到 `--validators` 条目，无法解析时回退为按已配置上游取模）。完整本地 ACME 与 PKI 接口可通过 `--acme-upstream` 反代隔离进程。
    - 透传 `Accept` 和 `Cache-Control`。边缘节点仅在上游明确允许公开长期缓存时复用完整瓦片，缓存上限为 32 MiB。账户与状态证明使用与交易相同的三层终局认证，客户端还需针对已认证的状态根验证 QMDB 路径。
    - 不持有任何私钥份额、不生成任何明文 nonce、不具备特权 `SystemOp` 改账权限，支持任意水平扩展。
@@ -287,7 +287,7 @@ flowchart LR
 | M1 | 响应签名、争议状态机、预签名与拒绝采样接口 | 拒绝采样和超时不能用于归责。 |
 | M2 | `ReshareDealAir`、`ReshareAccAir`、`SignDisputeAir` 与 ML-KEM 投递重演 | 测试覆盖两种模数、见证篡改和迟到消息。 |
 | M3 | Commonware Simplex、混合传输、可验证存储、进程隔离 | 确定性故障模拟与本地多进程测试覆盖不同场景。 |
-| M4 | Profile P2 参考 DKG、预处理与私有拒绝、密文证明和检查点 | `qtn-signer --mpc-self-test` (`--features simulation`) 在单个进程内运行 3-of-5 案例。Simplex 门限协议有独立的发布条件。 |
+| M4 | Profile P2 参考 DKG、预处理与私有拒绝、密文证明和检查点 | `rta-signer --mpc-self-test` (`--features simulation`) 在单个进程内运行 3-of-5 案例。Simplex 门限协议有独立的发布条件。 |
 
 ---
 
@@ -295,10 +295,10 @@ flowchart LR
 
 | 模块维度 | 目标技术规范 | 测试网上线前外部依赖 |
 | :--- | :--- | :---: |
-| **零知识证明后端** | `Plonky3`（`crates/qtn-zk`，`KoalaBear` 5 次扩域 + `Poseidon2KoalaBear<16>` + SIMD LogUp AIR） | 无（开源纯 Rust） |
+| **零知识证明后端** | `Plonky3`（`crates/rta-zk`，`KoalaBear` 5 次扩域 + `Poseidon2KoalaBear<16>` + SIMD LogUp AIR） | 无（开源纯 Rust） |
 | **共识、P2P 与存储** | `Commonware`（`simplex` + 可归因 `ML-DSA-65` `Scheme`、`p2p` + PQ-mTLS、`runtime` 确定性仿真、`QMDB/MMR`） | 无（开源纯 Rust） |
 | **可追责委员会轮换** | Plonky3 Hash-Committed ZK-VSR + FIPS 203 `ML-KEM.Encaps_internal` 确定性争议罚没 | 无（FIPS 203/204 已冻结） |
-| **无发牌方 Nonce 与拒绝采样** | `crates/qtn-mpc`（`arXiv:2601.20917` Profile P2 离线 MPC + 私有拒绝判定，无 TEE 依赖） | 无（纯软件自研；外部审计门控主网） |
+| **无发牌方 Nonce 与拒绝采样** | `crates/rta-mpc`（`arXiv:2601.20917` Profile P2 离线 MPC + 私有拒绝判定，无 TEE 依赖） | 无（纯软件自研；外部审计门控主网） |
 | **公开测试网准出门控** | M1–M4 全量完工并通过确定性仿真与真实多机拜占庭测试 | 无 |
 
 Simplex 门限协议将每次重分享的轮换标识写入签名交易、发牌和累加证明转录本以及投递附加认证数据。采用新分区，详见[换届与证据规则](threshold-protocol-21.zh-CN.md)。

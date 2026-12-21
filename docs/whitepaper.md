@@ -1,14 +1,14 @@
-# QuantumTrust Network (QTN) Whitepaper
+# Rootance Whitepaper
 
 **[English](whitepaper.md) | [简体中文](whitepaper.zh-CN.md)** · [Protocol Blueprint](blueprint.md) · [Threshold ML-DSA-65](threshold-mldsa65.md) · [PQ-vetKD](pq-vetkd.md) · [MTC Certificates](merkle-tree-certificates.md) · [L1 Merkle Tree Blocks (MTB)](merkle-tree-blocks.md) · [Trusted Time & Beacon](trusted-time-and-randomness-beacon.md) · [Governance & Roles](governance-and-roles.md) · [User Guide](user-guide.md) · [AccountId Spec](account-id-design.md) · [API Reference](api-reference.md)
 
-**A Sovereign Post-Quantum Threshold PKI & Confidential Key-Derivation Public Blockchain**
-*Trust a quorum, not a key vault.*
+**A Decentralized Post-Quantum Threshold Root-of-Trust Network**
+*Building a decentralized root of trust for the digital world. — Trust a quorum, not a key vault.*
 
 - **Architecture Scope**: Sovereign PoS-BFT Consensus, Multi-Node Threshold Architecture ([RFC-001](multi-node-architecture-rfc.md)), Four-Pillar Verifiable Storage ([RFC-002](storage-architecture-rfc.md)) & L1 Merkle Tree Blocks ([MTB Guide](merkle-tree-blocks.md))
-- **Open-Source License**: Apache-2.0 (`github.com/quantumtrust-network/qtn`)
-- **Canonical Domain & DNS `CAA` Identity**: `quantumtrust.network` (`0 issue "quantumtrust.network"`)
-- **Authority Distinguished Names**: `O=QuantumTrust Authority` (`CN=QuantumTrust Root G1` / `CN=QuantumTrust Issuing CA G1`)
+- **Open-Source License**: Apache-2.0 (`github.com/Rootance/rootance`)
+- **Canonical Domain & DNS `CAA` Identity**: `rootance.org` (`0 issue "rootance.org"`)
+- **Authority Distinguished Names**: `O=Rootance Authority` (`CN=Rootance Root G1` / `CN=Rootance Issuing CA G1`)
 
 ---
 
@@ -16,9 +16,9 @@
 
 Digital trust across the modern internet rests on two fragile foundations. First, classical public-key cryptography built on elliptic-curve discrete logarithms (ECDSA `P-256`) and integer factorization (RSA) admits polynomial-time attacks on fault-tolerant quantum computers, while "Harvest Now, Decrypt Later" (HNDL) interception already threatens long-lived confidential data today. Second, although browser root programs and IETF standards working groups (such as IETF PLANTS Merkle Tree Certificates, TLS certificate compression, and trust-anchor negotiation) are actively eliminating wire-level post-quantum handshake bloat, incumbent Certificate Authorities (CAs) and cloud Key Management Services (KMS) still concentrate root signing authority and master decryption secrets inside single-operator Hardware Security Module (HSM) key vaults—magnifying the blast radius of single-point breaches or mis-issuance when millions of certificates condense under a single signed Merkle tree head.
 
-**QuantumTrust Network (QTN)** is a self-sustaining, open-source (Apache-2.0) sovereign blockchain purpose-built for Post-Quantum Threshold Public Key Infrastructure (PKI) and decentralized confidential key derivation. QTN eliminates single-vault private-key custody by distributing root authority across independent lattice threshold committees: **`11-of-16` and `9-of-13` threshold `ML-DSA-65` (FIPS 204)** sign standard post-quantum X.509 certificates, CRLs, and rolling tree heads; a **`43-of-64` post-quantum Simplex BFT finality plane (`2.0 s` wall-clock slots) and L1 Merkle Tree Block (`MTB`) architecture** anchor **dual-track height-8 tiled IETF PLANTS Merkle Tree Certificates (`ct_mmb_root`) alongside a unified block-header history tree (`L1HeaderTiledLog`)**—keeping both 0-signature Landmark-Relative certificate proofs and historical block landmark proofs **strictly under `1 KB` (verified offline via pure hashing in microseconds)**; and a zero-knowledge-accountable **Module-MP12 true offline `PQ-vetKD`** committee (`51.64 µs` 0-STARK sender encryption, optimistic 1-round blinded key extraction, dispute-only `112 × 4,096` `KoalaBear` `VetKdExtractShareAir` accountability, `59.36 µs` reusable offline decryption) delivers reusable post-quantum identity keys to on-chain applications, cross-network AI agents, and end-to-end encrypted workspaces.
+**Rootance** is a self-sustaining, open-source (Apache-2.0) sovereign blockchain purpose-built for Post-Quantum Threshold Public Key Infrastructure (PKI) and decentralized confidential key derivation. Rootance eliminates single-vault private-key custody by distributing root authority across independent lattice threshold committees: **`11-of-16` and `9-of-13` threshold `ML-DSA-65` (FIPS 204)** sign standard post-quantum X.509 certificates, CRLs, and rolling tree heads; a **`43-of-64` post-quantum Simplex BFT finality plane (`2.0 s` wall-clock slots) and L1 Merkle Tree Block (`MTB`) architecture** anchor **dual-track height-8 tiled IETF PLANTS Merkle Tree Certificates (`ct_mmb_root`) alongside a unified block-header history tree (`L1HeaderTiledLog`)**—keeping both 0-signature Landmark-Relative certificate proofs and historical block landmark proofs **strictly under `1 KB` (verified offline via pure hashing in microseconds)**; and a zero-knowledge-accountable **Module-MP12 true offline `PQ-vetKD`** committee (`51.64 µs` 0-STARK sender encryption, optimistic 1-round blinded key extraction, dispute-only `112 × 4,096` `KoalaBear` `VetKdExtractShareAir` accountability, `59.36 µs` reusable offline decryption) delivers reusable post-quantum identity keys to on-chain applications, cross-network AI agents, and end-to-end encrypted workspaces.
 
-Strategically, QTN introduces a **Dual-Root Parallel Architecture**: **Track B (Sovereign Native Trust Root)** launches first to secure cross-network AI agent credentials (`PQ-ICCSA`), zero-trust service meshes (SPIFFE / `mTLS`), encrypted workspaces (`dMsg`), IoT fleets, and offline light clients; **Track A (Public WebPKI Compliance Root)** enforces CA/Browser Forum Baseline Requirements and Chrome Quantum-resistant Root Program (`CQRP`) invariants directly inside consensus from Block Zero, creating a clean, auditable path to public browser trust stores under the non-profit **`QuantumTrust Authority`**. Economically, QTN operates an **Equilibrium Root-of-Trust (E-RoT) Service-Staked PoS-BFT Pure Burn-and-Mint Equilibrium (Pure-BME)** model: `QTN` provides slashable Sybil resistance and reserve-floor governance, while network operations settle strictly in one-hop transferable, non-redeemable capacity credits (**`Gas`**). Emergency certificate and identity revocations are prepaid at issuance (**`0 Gas` and rate-limit exempt**), `75%` of burned `QTN` is permanently removed from supply, and `25%` recycles smoothly via a 30-day integer exponential moving average (EMA) across five Proof-of-Service pools—mathematically ruling out wash-burn arbitrage while aligning token value directly with real cryptographic service demand.
+Strategically, Rootance introduces a **Dual-Root Parallel Architecture**: **Track B (Sovereign Native Trust Root)** launches first to secure cross-network AI agent credentials (`PQ-ICCSA`), zero-trust service meshes (SPIFFE / `mTLS`), encrypted workspaces (`dMsg`), IoT fleets, and offline light clients; **Track A (Public WebPKI Compliance Root)** enforces CA/Browser Forum Baseline Requirements and Chrome Quantum-resistant Root Program (`CQRP`) invariants directly inside consensus from Block Zero, creating a clean, auditable path to public browser trust stores under the non-profit **`Rootance Authority`**. Operationally, Rootance pairs deterministic per-block resource admission with an unthrottled **priority revocation lane**—ensuring emergency certificate and identity revocations are never delayed by congestion—while holding consensus validators and threshold key holders cryptographically accountable through verifiable fraud and dispute proofs.
 
 ---
 
@@ -31,7 +31,7 @@ Strategically, QTN introduces a **Dual-Root Parallel Architecture**: **Track B (
 5. [Merkle Tree Certificates (MTC), L1 Merkle Tree Blocks (MTB) & the Replayable State Machine](#5-merkle-tree-certificates-mtc-l1-merkle-tree-blocks-mtb--the-replayable-state-machine)
 6. [Unified 16-Byte `AccountId` & the Irreversible `pq_lock` Ratchet](#6-unified-16-byte-accountid--the-irreversible-pq_lock-ratchet)
 7. [Decentralized Domain Validation (dACME / MPIC) & Sovereign Identity (`PQ-ICCSA`)](#7-decentralized-domain-validation-dacme--mpic--sovereign-identity-pq-iccsa)
-8. [E-RoT PoS-BFT Pure-BME Tokenomics](#8-e-rot-pos-bft-pure-bme-tokenomics)
+8. [Service Admission, Priority Revocation & Cryptographic Accountability](#8-service-admission-priority-revocation--cryptographic-accountability)
 9. [Multi-Party Governance Matrix & Off-Chain Legal Bridge](#9-multi-party-governance-matrix--off-chain-legal-bridge)
 10. [Threat Analysis & Prototype Honesty Boundaries](#10-threat-analysis--prototype-honesty-boundaries)
 11. [Four-Phase Gate-Driven Mainnet Roadmap](#11-four-phase-gate-driven-mainnet-roadmap)
@@ -63,23 +63,23 @@ QTN addresses both layers by uniting **IETF PLANTS sub-kilobyte Merkle architect
 
 ## 2. Design Philosophy & Five First Principles
 
-Every subsystem in `QTN` is governed by five non-negotiable engineering principles:
+Every subsystem in Rootance is governed by five non-negotiable engineering principles:
 
 1. **Quorum Over Key Vault**: Across the `11-of-16` Root CA, `9-of-13` Issuing CA, `43-of-64` BFT validator set, and `9-of-13` `PQ-vetKD` committee, the target mainnet architecture ensures full private keys never assemble inside any single-point key vault.
-2. **Zero-Float Bit-Exact Determinism**: From polynomial Number Theoretic Transforms (NTT) and tiled Merkle Tree Certificate and block proof verification to token emission decay, 30-day EMA burn recycling, and dual-layer fee-rate control, the consensus kernel executes **zero floating-point operations**, relying exclusively on checked integer arithmetic and RFC 8949 canonical integer-keyed CBOR serialization.
-3. **Revocation Never Blocks on Balance**: Security infrastructure must never demand that a compromised victim acquire tokens before revoking a leaked certificate. QTN pre-funds lifecycle revocation costs at issuance, granting `RevokeCert`, `/acme/revoke-cert`, and `/pki/iccsa/revoke` **`0 Gas` cost**; gateway revocations (`/acme/revoke-cert` and `/pki/iccsa/revoke`) additionally journal `SystemOp::RevokeCertRecord` immediately, **exempt from block rate limits and `MAX_PENDING_SYSTEM_OPS` backlog caps** (direct on-chain `POST /chain/tx` `RevokeCert` shares the single-host block rate limiter).
-4. **One-Way Post-Quantum Security Ratchet**: QTN supports classical `ES256` (NIST P-256) keys and unmodified ACME clients for smooth onboarding, paired with an account-level irreversible boolean `pq_lock` that permanently disables classical elliptic-curve authentication across both the chain kernel and the ACME gateway once sealed in a block.
-5. **Capacity-Anchored Proof-of-Service**: Protocol fuel (`Gas`) reflects real physical state, bandwidth, and threshold-round consumption. Staking `QTN` secures consensus and qualifies operators for work-based rewards—it never mints free `Gas` quotas, never relies on external fiat price oracles, and never exposes reward weights to `veToken` vote-escrow bribing.
+2. **Zero-Float Bit-Exact Determinism**: From polynomial Number Theoretic Transforms (NTT) and tiled Merkle Tree Certificate and block proof verification to monotonic BFT wall-clock slot progression, the consensus kernel executes **zero floating-point operations**, relying exclusively on checked integer arithmetic and RFC 8949 canonical integer-keyed CBOR serialization.
+3. **Priority Revocation Never Blocks**: Security infrastructure must never obstruct a compromised operator from revoking a leaked certificate. Gateway revocations (`/acme/revoke-cert` and `/pki/iccsa/revoke`) journal `SystemOp::RevokeCertRecord` on a dedicated priority path, **exempt from block rate limits and `MAX_PENDING_SYSTEM_OPS` backlog caps**.
+4. **One-Way Post-Quantum Security Ratchet**: Rootance supports classical `ES256` (NIST P-256) keys and unmodified ACME clients for smooth onboarding, paired with an account-level irreversible boolean `pq_lock` that permanently disables classical elliptic-curve authentication across both the chain kernel and the ACME gateway once sealed in a block.
+5. **Cryptographic Accountability Over Implicit Trust**: Validator equivocation, active-MPC transcript faults, and invalid `PQ-vetKD` share deliveries generate deterministic, independently verifiable cryptographic fraud evidence (`ZkSignDisputeProofV4`, `VetKdExtractShareAir`) rather than relying on opaque operator promises.
 
 ---
 
 ## 3. Dual-Root Parallel Architecture: Track B Sovereign Root & Track A WebPKI Root
 
-Public browser root store inclusion (Chrome, Apple, Mozilla, Microsoft) typically requires 2–5 years of operational history, strict legal entity accountability, and recurring WebTrust / ETSI audits—yet AI agent networks, zero-trust service meshes, and encrypted communication suites need post-quantum, vault-free trust immediately. To break the cold-start deadlock, QTN runs **two strictly isolated parallel trust tracks over a single replayable PoS-BFT ledger**.
+Public browser root store inclusion (Chrome, Apple, Mozilla, Microsoft) typically requires 2–5 years of operational history, strict legal entity accountability, and recurring WebTrust / ETSI audits—yet AI agent networks, zero-trust service meshes, and encrypted communication suites need post-quantum, vault-free trust immediately. To break the cold-start deadlock, Rootance runs **two strictly isolated parallel trust tracks over a single replayable PoS-BFT ledger**.
 
 ```mermaid
 flowchart TB
-    subgraph Kernel["QTN Deterministic Consensus & Threshold Crypto Kernel"]
+    subgraph Kernel["Rootance Deterministic Consensus & Threshold Crypto Kernel"]
         BFT["43-of-64 Simplex ML-DSA-65 BFT & Landmark STARKs (2.0s Wall-Clock Slots)"]
         SMT["Dual-Track IETF PLANTS Height-8 Tiled Log (ct_mmb_root)"]
         TDSA["Threshold ML-DSA-65 Committees (Root 11-of-16 / ICA 9-of-13)"]
@@ -95,7 +95,7 @@ flowchart TB
         IOT["IoT Device Fleets & < 1 KB 0-Sig Landmark Light Clients"]
     end
 
-    subgraph TrackA["Track A: Public WebPKI Compliance Root (PEN 56555.1 · QuantumTrust Authority)"]
+    subgraph TrackA["Track A: Public WebPKI Compliance Root (PEN 56555.1 · Rootance Authority)"]
         MTC["CQRP-Aligned Merkle Tree Certificates (< 1 KB Inline Proof)"]
         X509["Threshold ML-DSA-65 Compatible X.509 Certificates (<= 100d)"]
         CRL["Dynamic RFC 9773 ARI + Root/ICA Dual CRLs + Witness Mirrors"]
@@ -111,7 +111,7 @@ flowchart TB
 
 ### 3.1 Track B: Sovereign Native Trust Root
 
-Track B (`<56555>.2`) anchors trust directly in QTN's authenticated validator roster (or pinned WOTS landmark anchor) and `43-of-64` BFT finality without waiting on third-party browser gatekeepers:
+Track B (`<56555>.2`) anchors trust directly in Rootance's authenticated validator roster (or pinned WOTS landmark anchor) and `43-of-64` BFT finality without waiting on third-party browser gatekeepers:
 
 - **Offline Sub-Kilobyte Verification**: Relying parties pin the validator-set digest or rolling MTC / L1 landmark anchor and verify `< 1 KB` IETF PLANTS Merkle Tree Certificate proofs, post-quantum timestamp tokens (PQ TSA), randomness beacons, and authenticated light-client state proofs completely offline in microseconds—with zero OCSP phone-home latency or browsing-history leakage.
 - **Flagship Workloads**:
@@ -121,14 +121,14 @@ Track B (`<56555>.2`) anchors trust directly in QTN's authenticated validator ro
 
 ### 3.2 Track A: Public WebPKI Compliance Root
 
-Track A (`<56555>.1`) is legally stewarded by the non-profit **`QuantumTrust Authority`** (`O=QuantumTrust Authority`) and **hard-codes WebPKI Baseline Requirements and Chrome `CQRP` invariants directly into consensus state transitions from Block Zero**:
+Track A (`<56555>.1`) is legally stewarded by the non-profit **`Rootance Authority`** (`O=Rootance Authority`) and **hard-codes WebPKI Baseline Requirements and Chrome `CQRP` invariants directly into consensus state transitions from Block Zero**:
 
 | Compliance Dimension | WebPKI / CQRP Mandate | QTN Consensus Enforcement |
 | :--- | :--- | :--- |
 | **Strict EKU Isolation** | Server TLS authentication and S/MIME email protection must never co-exist in one leaf cert | `EndEntityTlsServer` encodes pure `id-kp-serverAuth`; `EndEntitySmime` encodes pure `id-kp-emailProtection`; mixed EKUs are deterministically rejected |
 | **Inclusive Validity Cap** | `<= 100 days` inclusive by March 2027 (`<= 47 days` by March 2029) | Inclusive bound `notAfter = notBefore + days * 86,400 - 1` capped strictly at `<= 100 days` (default `90 days = 3,888,000` 2s slots; `shortlived` profile exact `7 days = 604,800 s`) |
 | **Serial Number Entropy** | CA/B Forum BR §7.1 requires $\ge 64$ bits of CSPRNG positive serial entropy | 16-byte positive **126-bit** CSPRNG serials for X.509 (ACME gateway draws from OS CSPRNG; on-chain tx requests derive deterministically from `block_entropy` and tx index), or `(log_number << 48) \| index` for PLANTS MTC |
-| **8-Hour Fresh DNS CAA** | BR §3.2.2.8 requires CAA verification within 8 hours prior to issuance | Checked before challenge validation and enforced within `CAA_MAX_AGE_SECS = 8 h` at ACME `finalize` (`0 issue "quantumtrust.network"`) |
+| **8-Hour Fresh DNS CAA** | BR §3.2.2.8 requires CAA verification within 8 hours prior to issuance | Checked before challenge validation and enforced within `CAA_MAX_AGE_SECS = 8 h` at ACME `finalize` (`0 issue "rootance.org"`) |
 | **Dual-Tier CRLs & Monotonic `cRLNumber`** | Both leaf CRL and Root-signed ICA CRL required with strictly monotonic numbering | Publishes `/pki/crl.pem` (leaf) and `/pki/root-crl.pem` (Root-signed ICA) with 7-day `nextUpdate`, auto-resigning immediately on revocation or at 3.5 days; subscriber reason codes restricted to `{0, 1, 3, 4, 5, 9}` |
 | **Dynamic RFC 9773 ARI** | Automated short-notice renewal orchestration | `/acme/renewal-info/{certID}` serves a window at `2/3` lifetime (`Retry-After: 21600`) and shifts immediately to `[now, now + 1h]` upon revocation |
 | **Witness Cosigning & Certified HSM Path** | Split-view protection via external witnesses & FIPS 140-3 Level 3 custody | Implements IETF PLANTS (`draft-ietf-plants-merkle-tree-certs`) RFC 9925 unsigned MTC CA trust anchors (`id-pe-mtcCertificationAuthority-SHA256 = 1.3.6.1.5.5.7.1.38`), `id-alg-mtcProof = 1.3.6.1.5.5.7.6.67` Standalone & 0-signature Landmark-Relative MTCs, `CA + >= 2` independent Mirror Cosigner quorum, and height-8 (`8,192 B` immutable tile) `C2SP mtc-tlog` serving; mainnet targets certified **FIPS 140-3 Level 3 HSM** cosigning & WebTrust/CCADB audits |
@@ -137,7 +137,7 @@ Track A (`<56555>.1`) is legally stewarded by the non-profit **`QuantumTrust Aut
 
 ## 4. Full-Stack Post-Quantum Lattice Cryptography
 
-QTN eliminates every dependency on integer factorization, elliptic curves, or bilinear pairings across its core trust planes, grounding all threshold primitives in **Module Learning With Errors (MLWE)**, **Module Short Integer Solution (MSIS)**, and **hash-based zero-knowledge STARKs (Plonky3 `KoalaBear`)**.
+Rootance eliminates every dependency on integer factorization, elliptic curves, or bilinear pairings across its core trust planes, grounding all threshold primitives in **Module Learning With Errors (MLWE)**, **Module Short Integer Solution (MSIS)**, and **hash-based zero-knowledge STARKs (Plonky3 `KoalaBear`)**.
 
 | Subsystem | Quorum & Ring Parameters | Hardness Assumption & Internal Security Estimate (Pending External Audit) | Protocol Role |
 | :--- | :--- | :--- | :--- |
@@ -159,7 +159,7 @@ Operating over the polynomial ring $R_q = \mathbb{Z}_q[X] / (X^{256} + 1)$ (modu
 
 ### 4.2 `43-of-64` Simplex Post-Quantum BFT Finality & Two-Layer Asymmetric Landmark STARKs
 
-To combine attributable double-sign slashing, high-throughput block execution, and sub-kilobyte historical light-client verification, the multi-host consensus stack (`crates/qtn-node`) pairs **Commonware `simplex` attributable `ML-DSA-65` header voting with 30-slot two-layer asymmetric WOTS-C Landmark STARK aggregation** (while retaining the 52-bit NTT prime $Q_C = 2^{52} - 4095$ noise-flooding plane with `FLOOD_BOUND = 2^40` in the single-host Devnet simulator):
+To combine attributable double-sign slashing, high-throughput block execution, and sub-kilobyte historical light-client verification, the multi-host consensus stack (`crates/rta-node`) pairs **Commonware `simplex` attributable `ML-DSA-65` header voting with 30-slot two-layer asymmetric WOTS-C Landmark STARK aggregation** (while retaining the 52-bit NTT prime $Q_C = 2^{52} - 4095$ noise-flooding plane with `FLOOD_BOUND = 2^40` in the single-host Devnet simulator):
 
 - **Fixed `~460 B` `SimplexHeader` Voting & Wall-Slot Decoupling**: Validators sign compact header digests (referencing a 2-byte sorted validator index rather than an inline `1,952 B` public key), supporting `250 ms` burst blocks under active load and `2.0 s` physical wall-clock slots (`15,768,000` slots/year) with zero extra base emission on same-slot burst blocks.
 - **Two-Layer Asymmetric 58-Query `FinalityAggregateAir` Landmarks**: Each validator locally derives its own `2,048` per-epoch landmark WOTS-C public keys in `< 15 ms`; every 30 wall-clock slots, background aggregation compresses $2f + 1$ validator endorsements into a single **`>= 131.8-bit` unconditional Proven Johnson-Bound** Plonky3 `KoalaBear` STARK, enabling `< 1 KB` 0-signature offline verification for all covered blocks, beacons, and timestamps.
@@ -174,7 +174,7 @@ Offline encryption and decryption timings are the medians of 15 batch means for 
 
 QTN re-architects verifiable encrypted threshold key derivation on **Module-MP12 lattice trapdoors** (parameters $k = 6, m_0 = 12, b = 64, \ell = 5, m_1 = 30, \mathrm{sk} = 42$ over $R_Q = \mathbb{Z}_Q[X] / (X^{256} + 1)$, modulus $Q = 2^{30} - 2^{18} + 1 = 1,073,479,681$, delivering `148.0-bit` classical / `134.4-bit` quantum Core-SVP security):
 
-1. **Pure Offline Sender Encryption (`51.64 µs`, `0` STARK, `0` Gas, `0` RPC)**: Senders encrypt directly against the static master public key $\mathsf{MPK} = (\rho_A, B = G - A_0 R \bmod Q)$ and chain-bound target scope (`AccountPrivate`, `VerifiedDomain`, `TimeLock`, or `TimeLockUnixSec`) using Fujisaki–Okamoto re-encryption and authenticated encryption, with zero per-ciphertext zero-knowledge proofs or blockchain calls.
+1. **Pure Offline Sender Encryption (`51.64 µs`, `0` STARK, `0` RPC)**: Senders encrypt directly against the static master public key $\mathsf{MPK} = (\rho_A, B = G - A_0 R \bmod Q)$ and chain-bound target scope (`AccountPrivate`, `VerifiedDomain`, `TimeLock`, or `TimeLockUnixSec`) using Fujisaki–Okamoto re-encryption and authenticated encryption, with zero per-ciphertext zero-knowledge proofs or blockchain calls.
 2. **Optimistic 1-Round Blinded Reusable Key Extraction (Dispute-Only 58-Query Proven Johnson-Bound `112 × 4,096` `KoalaBear` `VetKdExtractShareAir`)**: Authorized receivers extract their reusable identity secret key $\mathbf{sk} _ {\mathsf{id}}$ once. Using active-secure oblivious `SampleG` (`sample_g_draws = 1`, with $\sigma _ G = 150$, $\sigma _ {\mathrm{pre}} = 150,000$, and $\beta _ {\mathrm{sk}} = 1,125,000$, zero public `SampleG` seed) and dense-ternary $\mathbb{Z}_Q[Y] / (Y^{2048} + 1)$ Ring-LWE transport blinding, replicas release blinded shares after `fsync`ing a monotonic `128 B` WAL tombstone (`0` STARKs on the happy path; `58`-query `131.70-bit` Proven Johnson-Bound / `134.12-bit` conjectured `VetKdExtractShareAir` invoked strictly on dispute). One round refers to the receiver’s request and receipt. Holders exchange multiple authenticated Mesh messages. They persist the actual epoch slot before reading its secrets and sync the delivery path and dispute digests before returning a contribution.
 3. **Algebraic Self-Verification, Reusable Offline Decryption (`59.36 µs`) & MPK-Invariant Reshare**: Receivers unblind, verify $[A_0 \mid B] \mathbf{sk} _ {\mathsf{id}} \equiv \mathbf{u} _ {\mathsf{id}} \pmod Q$ and $\lVert \mathbf{sk} _ {\mathsf{id}} \rVert _ {\infty} \le \beta _ {\mathrm{sk}}$ locally, and decrypt past and future ciphertexts for the same identity offline—while $\mathsf{MPK} = (\rho_A, B)$ remains bit-identical across dynamic committee reshares.
 
@@ -184,7 +184,7 @@ QTN re-architects verifiable encrypted threshold key derivation on **Module-MP12
 
 ### 5.1 Sub-Kilobyte Dense IETF PLANTS Scaling
 
-Under QTN's IETF PLANTS (`draft-ietf-plants-merkle-tree-certs`) Merkle Tree Certificate architecture, routine TLS handshakes omit multi-level CA post-quantum signature chains. Instead, canonical `MTCLogEntry` records append into physically partitioned dual-track height-8 (`8,192 B` immutable tile) `C2SP tlog-tiles` trees (`Track A 56555.1` `log_number 1..=32768`, `Track B 56555.2` `log_number 32769..=65535`) committed into every finalized block's `ct_mmb_root`. Under QTN PEN `56555` + C2SP log-prefix OID `1.3.6.1.4.1.64829.2.2` (`SEQUENCE OF IA5String`) and the `0x06` `ML-DSA-44` `c2sp.org/signed-note` profile, QTN serves two complementary certificate forms—self-contained **Standalone cosigned MTCs** (`CA + >= 2` independent external Mirror Cosigners for cold peers) and `< 2 µs` **0-signature Landmark-Relative MTCs** for landmark-synced clients:
+Under QTN's IETF PLANTS (`draft-ietf-plants-merkle-tree-certs`) Merkle Tree Certificate architecture, routine TLS handshakes omit multi-level CA post-quantum signature chains. Instead, canonical `MTCLogEntry` records append into physically partitioned dual-track height-8 (`8,192 B` immutable tile) `C2SP tlog-tiles` trees (`Track A 56555.1` `log_number 1..=32768`, `Track B 56555.2` `log_number 32769..=65535`) committed into every finalized block's `ct_mmb_root`. Under Rootance IANA PEN `56555` + C2SP log-prefix OID `1.3.6.1.4.1.64829.2.2` (`SEQUENCE OF IA5String`) and the `0x06` `ML-DSA-44` `c2sp.org/signed-note` profile, QTN serves two complementary certificate forms—self-contained **Standalone cosigned MTCs** (`CA + >= 2` independent external Mirror Cosigners for cold peers) and `< 2 µs` **0-signature Landmark-Relative MTCs** for landmark-synced clients:
 
 | Entries in Landmark Window $W$ | Inclusion Path Siblings | 0-Signature Landmark-Relative `mtcProof` | Standalone Cosigned MTC (`CA + 2 Mirrors`) | Ratio vs. Single `ML-DSA-65` Signature (`3,309 B`) |
 | :--- | :---: | :---: | :--- | :--- |
@@ -204,10 +204,10 @@ QTN brings the same tiled Merkle tree and landmark design down into the L1 block
 - **`state_root`**: Unified 21-namespace active state root (`QtnStateDb::root()` supporting both `KeyValueProof` and `ExclusionProof` across `GLOBAL`, `ACCT`, `DELEG`, `RVOTE`, `CERT`, `IDENT`, `DACME`, `SIGNER`, `COMM`, `SLASH`, `REWARD`, `SYSCALL`, `RECEIPT`, `SYSOP`, `THIST`, `BBUF`, `BEACON`, `VK`, `APPC`, `APPR`, `STKCP`);
 - **`parent_header_log_root` & `ct_mmb_root`**: Unified height-8 RFC 9162 block-header tiled log root (`L1HeaderTiledLog`, allowing descendant certificates and 30-slot `L1LandmarkRecord` checkpoints to endorse all ancestor blocks, serving `< 1 KB` 0-signature `"simplex-landmark"` proofs and static `/chain/tlog/tile/*` CDN tiles) alongside the dual-track IETF PLANTS transparency log root;
 - **Surgical Post-Quantum Witness Separation & Four Intra-Block RFC 9162 Subtrees (`tx_subtree_root`, `system_ops_subtree_root`, `receipts_subtree_root`, `witness_subtree_root`)**: Strips transient `3,309 B` authentication signatures into `DetachedWitnessBundle` (verified in full before live `Notarize` voting and prunable from `PrunableAuthArchive` 24 hours after landmark coverage, cutting archival footprint by `92%–96%`), paired with lock-free `ChainAuthSnapshot` parallel pre-verification, tri-state `MapSavepoint` single-pass filtering, `CH_MEMPOOL_BATCH` primary/backup deduplicated micro-batches, and `~1.35 KB` `CompactProposal` broadcasts supporting up to **`1,024` post-quantum transactions per block**;
-- **[Simplex Threshold Protocol](threshold-protocol-21.md) & 17 Typed `SystemOp` Variants**: Commits payer, expiry, execution lock, master-key usage, and historical dispute evidence (each finalized vetKD attempt consumes `10` of the `50` prepaid Gas and refunds the remainder on failure or expiry; signed-genesis key slots activate only after verified on-chain committee self-tests), alongside ordered digests of `FaucetCredit`, `RegisterAccount`, `SeedSponsorAccount`, `MintGasByBurn`, `UpsertCertRecord`, `AppendMtcLogEntry`, `RevokeCertRecord`, `SetCertOwner`, `BindIdentity`, `SupersedeIdentity`, `RotateCredential`, `SlashValidator`, `SubmitBeaconSeed`, `AnchorTimestampDigest`, `ArchivePublicTimelockKey`, `Threshold`, and `EnqueueGatewayOrder`;
-- **Per-Block Accounting, BFT Wall-Clock & Two-Layer PQ Randomness Fields**: Per-wall-slot base emission (`0` on same-slot burst blocks), 30-day EMA recycled burn, five-pool reward split, `insurance_overflow_burned_uqtn`, total circulating supply, cumulative permanent burns, unspent `Gas` supply, active mint and reserve rates, and `block_entropy` (`FastBeacon` mixing proposer stateless-seed `RANDAO` reveal with the round-finalized `StrongBeacon`).
+- **[Simplex Threshold Protocol](threshold-protocol-21.md) & 17 Typed `SystemOp` Variants**: Commits payer, expiry, execution lock, master-key usage, and historical dispute evidence (bounded per-order attempt accounting with signed-genesis key slots activating only after verified on-chain committee self-tests), alongside ordered digests of `FaucetCredit`, `RegisterAccount`, `SeedSponsorAccount`, `UpsertCertRecord`, `AppendMtcLogEntry`, `RevokeCertRecord`, `SetCertOwner`, `BindIdentity`, `SupersedeIdentity`, `RotateCredential`, `SlashValidator`, `SubmitBeaconSeed`, `AnchorTimestampDigest`, `ArchivePublicTimelockKey`, `Threshold`, and `EnqueueGatewayOrder`;
+- **BFT Wall-Clock & Two-Layer PQ Randomness Commitments**: Monotonic 2-second wall-slot delta (`0` on same-slot burst blocks), deterministic state commitments, and `block_entropy` (`FastBeacon` mixing proposer stateless-seed `RANDAO` reveal with the round-finalized `StrongBeacon`).
 
-Via `replay_block` and witness-pruned `replay_canonical_block`, any auditing node re-executes historical blocks from parent state—even after 24-hour transient witness bundles have been pruned—and reproduces bit-identical state roots, while the zero-`commonware-*`-dependency `qtn-cli` verifies account, certificate, beacon, and post-quantum timestamp proofs offline.
+Via `replay_block` and witness-pruned `replay_canonical_block`, any auditing node re-executes historical blocks from parent state—even after 24-hour transient witness bundles have been pruned—and reproduces bit-identical state roots, while the zero-`commonware-*`-dependency `rta-cli` verifies account, certificate, beacon, and post-quantum timestamp proofs offline.
 
 ---
 
@@ -218,7 +218,7 @@ Via `replay_block` and witness-pruned `replay_canonical_block`, any auditing nod
 QTN unifies L1 PoS-BFT accounts, Passkey transactions, ACME v2 (`kid`), `PQ-ICCSA`, and `PQ-vetKD` under a **single 16-byte (`128-bit`) big-endian `AccountId` (`u128`)**:
 
 - **Strict 22-Character Base64URL Bijection**: Raw `[u8; 16]` bytes (encoded as `17 B` `bstr(16)` in CBOR), `u128`, and 22-character unpadded Base64URL strings form an exact $1 : 1$ bijection. Because $22 \times 6 = 132$ bits carry 4 trailing padding bits, those 4 bits MUST be zero—restricting the 22nd character to `{A, Q, g, w}` (`^[A-Za-z0-9_-]{21}[AQgw]$`) and eliminating string malleability.
-- **System-Reserved Low 32-Bit Range (`0 ..= u32::MAX`)**: Every ID with zeroed high 96 bits starts with `AAAAAAAAAAAAAAAA` (16 `'A'`s) in Base64URL and is permanently reserved for keyless protocol accounts: `ZERO = 0`, `SIGNER_POOL = 1` (`40%`), `ARCHIVE_POOL = 2` (`15%`), `INSURANCE_POOL = 3` (`3%`), `TREASURY_POOL = 4` (`7%`), `GATEWAY_PROPOSER = 5`, `VALIDATOR_POOL = 6` (`35%`), built-in module IDs `SYS_QTN = 0x0100`..`SYS_GOVERNANCE = 0x0105`, and `TESTNET_RESERVED_START = 0x8000_0000` (prohibited on mainnet).
+- **System-Reserved Low 32-Bit Range (`0 ..= u32::MAX`)**: Every ID with zeroed high 96 bits starts with `AAAAAAAAAAAAAAAA` (16 `'A'`s) in Base64URL and is permanently reserved for keyless protocol accounts (`0..=6`), built-in system module namespaces (`0x0100..=0x0105`), and `TESTNET_RESERVED_START = 0x8000_0000` (prohibited on mainnet).
 
 ### 6.2 Tail-Nonce 15× Single-Permutation Vanity Speedup & Zero-Key Outsourcing
 
@@ -262,7 +262,7 @@ For cross-organization AI agents and zero-trust workloads, QTN maintains an on-c
 | Identity URI Form | Consensus Authorization & Ownership Rule |
 | :--- | :--- |
 | **`scheme://<dns-name>/...` & `did:web:<dns-name>`** | Caller account must hold a fresh corroborated dACME authorization for `<dns-name>` (a fresh DNS proof also transfers ownership cleanly upon domain sale) |
-| **`qtn://<AccountId>/...`** | Account-scoped namespace; exclusively registrable, rotatable, and revocable by `<AccountId>` |
+| **`rta://<AccountId>/...`** | Account-scoped namespace; exclusively registrable, rotatable, and revocable by `<AccountId>` |
 | **`urn:<nid>:<nss>` & non-web `did:<method>:<id>`** | First-come, owner-only thereafter; ownership persists across revocations to prevent name squatting |
 | **`dns:...`** | Reserved for validated ACME domain bindings |
 
@@ -270,104 +270,35 @@ Remote peers verify an agent's organizational identity, domain authority, post-q
 
 ---
 
-## 8. E-RoT PoS-BFT Pure-BME Tokenomics
+## 8. Service Admission, Priority Revocation & Cryptographic Accountability
 
-Token inflation is a cold-start subsidy, not sustainable revenue. QTN eliminates Proof-of-Work energy bleed in favor of an **Equilibrium Root-of-Trust (E-RoT) Service-Staked PoS-BFT Pure Burn-and-Mint Equilibrium (Pure-BME)** economic engine.
+Public trust infrastructure requires predictable latency under load, guaranteed emergency revocation during active incidents, and attributable fault isolation across independent operators—without exposing relying parties or certificate automation pipelines to speculative fee spikes.
 
-### 8.1 Self-Sustainability & Cryptoeconomic Solvency
+### 8.1 Bounded Block & Committee Admission
 
-Long-term solvency requires external paid demand—driven by high-frequency machine identity (`PQ-ICCSA` / `mTLS`), confidential threshold derivation (`PQ-vetKD`), and third-party CQRP witness cosigning—to exceed validator, HSM, bandwidth, and compliance audit opex. Simultaneously, attacking `43-of-64` BFT finality requires corrupting $\ge 1/3$ of active stake, while attacking `11-of-16` / `9-of-13` threshold committees requires corrupting independent cross-jurisdictional operators bound by a **28-day slashable unbonding freeze**.
+Rootance decouples physical time from block height using a **bounded monotonic BFT wall clock (`2.0 s` wall-clock slots)** while bounding per-block execution work:
 
-### 8.2 Genesis Allocation (`100,000,000 QTN`) & 30-Day Stepped Exponential Decay
+- **Deterministic Block Admission Caps**: Each finalized block enforces strict structural ceilings on canonical transaction entries, detached `COSE_Sign1` post-quantum witnesses, and queued threshold committee orders (`ML-DSA-65` X.509 issuance, `PQ-vetKD` key extraction, and `StrongBeacon` round resolution).
+- **Short-Lived Certificate Preference**: IETF PLANTS Merkle Tree Certificate registrations (`7-day` short-lived profile) commit compact leaves into the height-8 tiled transparency log (`ct_mmb_root`) without invoking interactive online `ML-DSA-65` per-leaf signing rounds, reserving interactive `9-of-13` threshold signing capacity for legacy X.509 compatibility and periodic Landmark checkpoints.
 
-Mainnet reference genesis supply equals **`100,000,000 QTN`** (`1 QTN = 1,000,000 uQTN`):
+### 8.2 Dedicated Priority Revocation Lane
 
-| Genesis Bucket | Share | Amount (`QTN`) | Protocol Constant & Vesting Schedule |
-| :--- | :---: | :---: | :--- |
-| **Ecosystem, Grants & Mirror Cold-Start** | `35%` | `35,000,000` | `GENESIS_ALLOC_ECOSYSTEM_BPS = 3,500` |
-| **Non-Profit Foundation (`QuantumTrust Authority`)** | `20%` | `20,000,000` | `GENESIS_ALLOC_FOUNDATION_BPS = 2,000` (Track A WebTrust/ETSI/CCADB compliance stewardship) |
-| **Core Contributors** | `18%` | `18,000,000` | `GENESIS_ALLOC_TEAM_BPS = 1,800` (**1-year full cliff + 4-year linear vesting**) |
-| **Early Infrastructure & Strategic Supporters** | `15%` | `15,000,000` | `GENESIS_ALLOC_SUPPORTERS_BPS = 1,500` (**1-year full cliff + 3-year linear vesting**) |
-| **Initial Liquidity** | `7%` | `7,000,000` | `GENESIS_ALLOC_LIQUIDITY_BPS = 700` |
-| **`INSURANCE_POOL` Day-One Seed** | `5%` | `5,000,000` | `GENESIS_ALLOC_INSURANCE_SEED_BPS = 500` (locked in `AccountId = 3` at genesis, hitting the `5%` cap on Day 1) |
+Revoking a compromised TLS server key, mutual-TLS workload certificate, or `PQ-ICCSA` agent credential is a non-negotiable public security operation:
 
-Replacing disruptive cliff halvings, base slot emission follows a **pure-integer 30-day stepped exponential decay** (`2 s` wall-clock slots, `15,768,000` slots/year, `EMISSION_DECAY_STEP_BLOCKS = 1,296,000` slots, multiplier `977,469,294 / 10^9`, half-life $T _ {1/2} \approx 2.5\text{ years}$):
+- **Congestion-Exempt Gateway Revocation**: `POST /acme/revoke-cert` (RFC 8555) and `POST /pki/iccsa/revoke` validate subscriber or domain authorization and immediately journal `SystemOp::RevokeCertRecord` through a dedicated priority lane—**exempt from ordinary per-block admission throttling and `MAX_PENDING_SYSTEM_OPS` queue caps**.
+- **Immediate CRL & RFC 9773 ARI Propagation**: Every finalized revocation immediately advances the monotonic `cRLNumber`, re-signs the active CRL, updates the $O(\log R)$ sorted revocation range commitment for Landmark MTC verifiers, and shifts RFC 9773 ACME Renewal Information (`GET /acme/renewal-info/{cert_id}`) to an immediate renewal window so automated ACME clients replace compromised credentials without manual intervention.
 
-$$
-R_{\mathrm{base}}(h) = R_{\mathrm{tail}} + \left\lfloor (R_{\mathrm{init}} - R_{\mathrm{tail}}) \cdot \left(\frac{977,469,294}{10^9}\right)^{\lfloor h / 1,296,000 \rfloor} \right\rfloor
-$$
+### 8.3 Attributable Consensus & Threshold Accountability
 
-decaying smoothly from $R _ {\mathrm{init}} = 1.50\text{ QTN/slot}$ to a perpetual security floor $R _ {\mathrm{tail}} = 0.25\text{ QTN/slot}$ (**`3,942,000 QTN/year`**), paid per elapsed wall-clock slot (capped at `1,800` catch-up slots = 1 hour per block).
+Every consensus and threshold committee role operates under machine-verifiable accountability:
 
-- **Zero-Burn Upper-Bound Supply Trajectory**: With zero burns, year-end supply reaches `121.35M` at Y1 (`21.35%`), `173.64M` at Y5 (`5.91%`), `206.83M` at Y10 (`2.67%`), and `250.46M` at Y20 (`1.64%`).
-- **Dynamic "Burn vs. Low Tail" Net Deflation**: Without an artificial hard cap that could starve long-run security budgets, steady-state net deflation begins once annual burns exceed **`5,256,000 QTN/year`** ($3,942,000 / 0.75$). At `50,000,000 QTN/year` burned, net supply contracts by **`-33,558,000 QTN/year`** after paying `3.942M` tail emission plus `12.50M` (`25%`) recycled operator rewards.
+1. **L1 Simplex BFT Equivocation & Clock Bounds**: Double-voting on conflicting proposals at the same view produces compact, self-verifying `ML-DSA-65` equivocation evidence; live block proposals exceeding `MAX_FUTURE_CLOCK_SKEW_MS = 5,000` are deterministically rejected by honest validators.
+2. **L2 Active-Secure MPC & Zero-Knowledge Dispute Proofs**: Online threshold `ML-DSA-65` signing verifies $\mathrm{GF}(2^{128})$ SPDZ MACs and echo transcripts *before* opening masked shares (`Zero Rejected-z Leakage`). Any malformed share or reshare dealing is attributable via 58-query Proven Johnson-Bound `KoalaBear` STARKs (`ZkSignDisputeProofV4`, `ReshareDealAir`, `ReshareAccAir`).
+3. **Optimistic `PQ-vetKD` with Dispute-Only STARK Verification**: Happy-path identity key extraction runs with zero STARK prover overhead; if an encrypted share fails local lattice relation checks against committed verification keys, `VetKdExtractShareAir` (`112 × 4,096`) pinpoints the faulty signer replica on-chain, and `28-day` L2 signer cooldown windows prevent rapid exit after a fault.
 
-### 8.3 Symmetric One-Hop `Gas`, Fiat Decoupling & `0-Gas` Prepaid Revocation
+### 8.4 Standard ACME EAB & Enterprise Integration
 
-The chain kernel contains **zero fiat/USDC logic and zero privileged `Sponsor` roles**. Every `AccountId` holds two symmetric `u64` fuel balances:
-
-1. **`minted_gas` (1-Hop Transferable, 100% Burn-Minted)**: `BurnQtnForGas` permanently destroys `100%` of the spent `QTN` (**reverse `Gas → QTN` redemption does not exist**) to credit `recipient.minted_gas`. When `sender.total_gas() == 0`, `BurnQtnForGas` inline-mints and consumes its own `1 Gas` tx fee so `QTN`-funded accounts never soft-lock.
-2. **`received_gas` (0-Hop Consume-Only, Spent First)**: `TransferGas` moves `minted_gas` **exactly one hop** into `to.received_gas` (enabling account key migration and voluntary off-chain Web2 Sponsor refunds while blocking multi-hop DEX/AMM secondary markets). Every transaction and gateway settlement **spends `received_gas` strictly before `minted_gas`**.
-
-Under a per-block ceiling of `MAX_BLOCK_GAS = 10,000 Gas`, fixed operation costs reflect cryptographic resource weight:
-
-| Operation Class | Fixed Cost (`Gas`) | Reference Genesis Cost (`@ 0.01 QTN/Gas`) | Pricing & Security Rationale |
-| :--- | :---: | :---: | :--- |
-| **Light State Tx** (`TransferQtn`, `BurnQtnForGas`, `TransferGas`, `SetReserveGasRateVote`, bond/delegate/claim, Passkey rotate/revoke & on-chain `pq_lock`, `RegisterAccount`, `SetGuardianRecovery`, `AnchorTimestampDigest`) | **`1`** | `0.01 QTN` | Single `COSE_Sign1` check & state leaf update (note: ACME `keyChange` journals `SystemOp::RotateCredential` at `0` tx Gas) |
-| **7-Day Short-Lived MTC Registration** (`shortlived: true`) | **`2`** | `0.02 QTN` | Incentivizes Chrome `CQRP` 7-day automated short-lived rotation |
-| **90-Day MTC / `PQ-ICCSA` Registration & Rotation** | **`5`** | `0.05 QTN` | Height-8 tiled transparency log & active registry write with up to 100-day residency |
-| **Certificate / ACME / `PQ-ICCSA` Revocation (`RevokeCert`)** | **`0` (Free)** | **`0.00 QTN` (Gateway Rate-Limit Exempt)** | **Prepaid at issuance; gateway `/acme/revoke-cert` & `/pki/iccsa/revoke` never block on `0` balance or rate limits** |
-| **Signed `SubmitBeaconSeed` fallback** | **`50`** | `0.50 QTN` | Covers ciphertext transport and validation. Proposer system operations are free. |
-| **Confidential `PQ-vetKD` Key Derivation** | **`50`** | `0.50 QTN` | `9-of-13` dense-ternary Ring-LWE blinded Module-MP12 identity-key extraction + dispute-only `VetKdExtractShareAir` accountability |
-| **`9-of-13` Threshold `ML-DSA-65` X.509 Short-Lived (7d)** | **`80`** | `0.80 QTN` | Interactive threshold lattice signing + dual CRL maintenance (`33%` discount vs. 90d) |
-| **`9-of-13` Threshold `ML-DSA-65` X.509 Standard (90d)** | **`120`** | `1.20 QTN` | Quorum dACME attestations + `9-of-13` `ML-DSA-65` signature + 90-day CRL state (nudges MTC adoption) |
-
-### 8.4 `75%` Net Burn, `25%` 30-Day EMA Recycling & Wash-Burn Impossibility
-
-Of every $B$ `QTN` burned via `BurnQtnForGas`, **`75%` is permanently removed from supply**, while **`25%`** ($\alpha = 0.25$, `BURN_RECYCLE_BPS = 2,500`) rolls into `EmissionEmaState` at each 24-hour epoch close ($\mathrm{EMA} _ t = \lfloor (29 \cdot \mathrm{EMA} _ {t-1} + B _ {\mathrm{epoch}}) / 30 \rfloor$, strictly excluding insurance overflow burns) and releases per elapsed slot across all five pools.
-
-Because block proposers receive zero direct transaction fee tips, even a cartel controlling fraction $\sigma \in (0, 1]$ of total network stake and self-burning $B$ `QTN` recovers at most $\sigma \cdot \alpha \cdot B \le 0.25 B$, suffering a guaranteed net loss $\Delta = (\sigma \cdot \alpha - 1) B \le -0.75 B < 0$. Self-dealing wash burns are strictly unprofitable at every stake distribution.
-
-### 8.5 Five-Pool Proof-of-Service Split (`35 / 40 / 15 / 7 / 3`), Tiered Unbonding & Slashing
-
-Per-slot gross emission (`R_base + burn_recycled`) splits deterministically across five keyless system pools (with zero `veToken` bribing):
-
-| System Pool (`AccountId`) | Share | Unbonding Cooldown & Cap Guardrails | Proof-of-Service Duty, Payouts & Overflow Mechanics |
-| :--- | :---: | :--- | :--- |
-| **`SIGNER_POOL` (`1`)**<br>L2 Threshold & HSM Signers | **`40%`** | **28-day cooldown** (`1,209,600` slots), reference min bond `100 QTN` | Custodies Root/ICA threshold shares & `PQ-vetKD`; accrues pro rata to `is_l2_signer` self-bonds and withdraws via `ClaimStakingRewards` |
-| **`VALIDATOR_POOL` (`6`)**<br>L1 Validators & dACME | **`35%`** | **14-day cooldown** (`604,800` slots), **`15%` per-operator soft cap** *(constant reserved in prototype)* | Secures `43-of-64` post-quantum finality & domain corroboration; accrues pro rata to `locked_bond + delegated` with exact rounding carry (`pool == pending + carry`) |
-| **`ARCHIVE_POOL` (`2`)**<br>MTC Archive & Witness Mirrors | **`15%`** | Service bond & availability SLAs | Funds full block and height-8 static tile archival, high-availability CRL/ARI serving, and independent third-party `C2SP mtc-tlog` `CosignedSubtree` mirror cosigning |
-| **`TREASURY_POOL` (`4`)**<br>Compliance & Audit Treasury | **`7%`** | Hard protocol ceiling **`<= 10%`** (`TREASURY_POOL_MAX_BPS = 1,000`) | Funds Track A annual WebTrust / ETSI audits, certified FIPS 140-3 Level 3 HSM operations, and external cryptographic audits |
-| **`INSURANCE_POOL` (`3`)**<br>PKI Mis-Issuance Insurance | **`3%`** | Dynamic cap at **`5%` of total supply** (`INSURANCE_POOL_CAP_BPS = 500`) | Seeded with `5M QTN` at genesis + `3%` emission + `50%` of slashed bonds; **any excess above `5%` of total supply is auto-burned (`insurance_overflow_burned_uqtn`) and excluded from EMA recycling** |
-
-**Slashing and cooling stake.** Penalties draw on the offender’s bonded principal first, then its cooling stake. Under G0 an L1 penalty reaches only L1 self-bond and the corresponding cooling tranche. Threshold penalties use the L2 sources. Half of the penalty, rounded down, is burned. The balance enters `INSURANCE_POOL`.
-
-### 8.6 Zero-Oracle Dual-Layer Adaptive `Gas` Rate Controller (`GasRateState`)
-
-To prevent cold-start price collapse and defeat silent `Gas` stockpiling without external price oracles, `GasRateState` runs two pure-integer control loops:
-
-1. **Lower Floor `r_reserve` (`reserve_rate_uqtn`)**: Active validators (`effective_stake > 0`) submit `COSE_Sign1`-signed `SetReserveGasRateVote` transactions (zero SSH or daemon restart required; genesis `0.01 QTN/Gas = 10,000 uQTN`, bounds `[100, 10,000,000] uQTN`). Every 24-hour epoch (`43,200` slots) adopts the **stake-weighted 50% median** (BFT-resilient against `< 1/3` outlier manipulation), clamped to **`±12.5%`**.
-2. **Upper Stock-Flow Dual-Pressure Layer**: Every `1,800`-slot (1-hour) window (target $C _ {\mathrm{target}} = 10,000\text{ Gas/h}$, per-window mint cap $2 \times C _ {\mathrm{target}} = 20,000\text{ Gas}$) combines peak window flow with unspent `Gas` stock pressure above a 24-hour buffer ($24 C _ {\mathrm{target}} = 240,000\text{ Gas}$):
-
-[QVSP](qvsp.md) is off by default. `LiquidGas` equals total Gas less storage and governance locks. Locking and unlocking count as neither minting nor consumption. Applications can also gate future key releases on public records. Previously delivered keys remain usable offline after revocation.
-
-The opt-in [PQ-II](qvsp-reference.md#pq-ii-device-login-and-recovery) profile separates recovery of account control from access to encrypted site material. A guardian can propose replacement keys after device loss. The owner has 48 hours to veto. Successful execution preserves the account ID. Historical data still requires an intact envelope and an available original identity master.
-
-The optional [stake accounting upgrade](qvsp-reference.md#stake-accounting) reconciles a finalized parent before separating validator and signer collateral. The split does not create principal. It preserves pending rewards and keeps the five pool shares unchanged. Two independent indices accrue future rewards. Historical balances convey no voting authority in this profile. Elapsed rewards use parent holdings. Both system and signed deposits start warming up on the executing block’s UTC day.
-
-The optional [team governance module](qvsp-reference.md#transparent-team-governance) lets a team select a fixed committee, a dedicated permanent roster or mature G0 stake. Its transparent votes act only within the authority the team signed at installation. Proposal deposits are refundable unless the veto threshold is reached.
-
-The optional [protocol vote](qvsp-reference.md#protocol-governance) uses mature L1 stake. Upgrades also require approval by at least 66.7% of all eligible L2 seats at proposal creation. The activation height and minimum BFT time must both be reached. These test settings confer no external compliance status.
-
-Optional [sealed voting](qvsp-reference.md#sealed-voting) delays disclosure until a named UTC pulse. Public commitments and mirror receipts leave turnout observable. Only valid openings count, and an unrevealed delegation never returns to a validator’s tally. The reveal, delay and execution window must fit within 64 days of service history.
-
-An isolated network can enable [organization claims](qvsp-reference.md#organization-claims-and-issuance). The co-signed claim covers organization data. Issuance still checks current accreditation and domain control. Public MTCs do not depend on application state.
-
-$$
-P_{\mathrm{stock}} = \begin{cases} 0 & \text{if } \mathsf{LiquidGas} \le 24 C_{\mathrm{target}} \\ \max\left(1, \left\lfloor \dfrac{\mathsf{LiquidGas} - 24 C_{\mathrm{target}}}{8} \right\rfloor\right) & \text{if } \mathsf{LiquidGas} > 24 C_{\mathrm{target}} \end{cases}, \qquad D_{\mathrm{eff}} = \max(G_{\mathrm{mint}}, G_{\mathrm{used}}) + P_{\mathrm{stock}}
-$$
-
-When $D _ {\mathrm{eff}} > C _ {\mathrm{target}}$, `mint_rate_uqtn` steps upward by up to **`+12.5%`**; when $D _ {\mathrm{eff}} < C _ {\mathrm{target}}$, `mint_rate_uqtn` steps downward by up to **`-12.5%` only if** $\mathsf{LiquidGas} \le 24 C _ {\mathrm{target}}$ **(the Overhang Brake)**, and **never below `reserve_rate_uqtn`**. Even silent hoarding at exactly $G _ {\mathrm{mint}} = C _ {\mathrm{target}}$ with zero consumption triggers $P _ {\mathrm{stock}}$ and ratchets the mint price up to `10.0 QTN/Gas`.
+Rootance preserves 100% wire compatibility with standard enterprise certificate automation (`certbot`, `caddy`, `acme.sh`, `cert-manager`). Organizations and platform operators authenticate automated enrollment fleets via standard **RFC 8555 §7.3.4 External Account Binding (`HS256` EAB)** or on-chain `COSE_Sign1` Passkey credentials without custom billing proxies or proprietary client plugins.
 
 ---
 
@@ -375,12 +306,12 @@ When $D _ {\mathrm{eff}} > C _ {\mathrm{target}}$, `mint_rate_uqtn` steps upward
 
 Bridging a decentralized PoS-BFT state machine with regulated public browser root programs requires explicit separation of powers across nine stakeholder groups (specified in full in [governance-and-roles.md](governance-and-roles.md)):
 
-1. **Separation of Powers & Zero God-Keys**: L1 block finality and domain corroboration (validators), L2 threshold share and HSM custody (independent signers), and Track A legal/audit representation (non-profit `QuantumTrust Authority`) are structurally separated. The Foundation holds **zero backdoor recovery keys**, cannot mutate ledger state outside finalized blocks, and cannot unlock `pq_lock`; conversely, operators cannot bypass pure EKU, `<= 100-day` validity, or 8-hour fresh CAA rules enforced in consensus.
+1. **Separation of Powers & Zero God-Keys**: L1 block finality and domain corroboration (validators), L2 threshold share and HSM custody (independent signers), and Track A legal/audit representation (non-profit `Rootance Authority`) are structurally separated. The Foundation holds **zero backdoor recovery keys**, cannot mutate ledger state outside finalized blocks, and cannot unlock `pq_lock`; conversely, operators cannot bypass pure EKU, `<= 100-day` validity, or 8-hour fresh CAA rules enforced in consensus.
 2. **Four Pre-Mainnet Legal Instruments**:
    - **RFC 3647 Certificate Policy & CPS (CP/CPS)**: Binds Dual-Track isolation, validity bounds, and CRL/ARI SLAs for CCADB audits;
-   - **ACME Subscriber Agreement**: To be published via `/acme/directory` `meta.termsOfService` *(not yet emitted in the current prototype)* and JWS-accepted at account creation, binding rightful domain control and mandatory `0-Gas` compromise revocation;
-   - **Relying Party Agreement**: Defines signature-chain, expiry, and CRL/MTC verification duties alongside `INSURANCE_POOL`-capped mis-issuance recourse;
-   - **L2 HSM Custody & Signer SLA**: Pairs on-chain 28-day slashable bonds with off-chain FIPS 140-3 Level 3 physical dual-control and audit obligations.
+   - **ACME Subscriber Agreement**: To be published via `/acme/directory` `meta.termsOfService` *(not yet emitted in the current prototype)* and JWS-accepted at account creation, binding rightful domain control and mandatory priority compromise revocation;
+   - **Relying Party Agreement**: Defines signature-chain, expiry, and CRL/MTC verification duties alongside transparent audit and mis-issuance accountability;
+   - **L2 HSM Custody & Signer SLA**: Pairs on-chain 28-day accountable operator cooldowns with off-chain FIPS 140-3 Level 3 physical dual-control and audit obligations.
 
 ---
 
@@ -392,19 +323,19 @@ Public trust infrastructure cannot afford vague claims. Below we separate archit
 
 ### 10.1 Core Threat Mitigation Matrix
 
-| Threat Vector | QTN Architectural Defense |
+| Threat Vector | Rootance Architectural Defense |
 | :--- | :--- |
 | **Fault-Tolerant Quantum Adversary (Shor / Grover)** | FIPS 204 `ML-DSA-65` certificates, consensus votes & transactions (RFC 9881 / RFC 9964), 58-query Proven Johnson-Bound `KoalaBear` STARK landmarks & dispute proofs, high-dimension MLWE/MSIS Module-MP12 `PQ-vetKD` (`~130–165b` internal quantum Core-SVP estimates), and 256-bit `SHA-256` / `SHA3-256` Merkle trees |
 | **Classical Passkey Downgrade Attack** | Irreversible account-level `pq_lock` ratchet + `LOCKOUT_GUARD` invariants permanently barring `COSE -7` (`ES256`) across chain kernel and ACME gateway |
-| **Crash / Rollback Threshold Nonce Reuse** | Hedged nonces + mandatory pre-share `fsync` monotonic WAL tombstones (`128 B` `fixed::Journal` frames in `qtn-signer`, `wal/replica-*.wal` in simulator) + immediate `zeroize` on rejected slots |
+| **Crash / Rollback Threshold Nonce Reuse** | Hedged nonces + mandatory pre-share `fsync` monotonic WAL tombstones (`128 B` `fixed::Journal` frames in `rta-signer`, `wal/replica-*.wal` in simulator) + immediate `zeroize` on rejected slots |
 | **Mempool Front-Running & Encoding Malleability** | Strict `{A, Q, g, w}` 22nd Base64URL char, canonical `33 B` compressed SEC1 keys, transfers restricted to registered IDs, and mandatory `COSE_Sign1` registration PoP |
-| **Wash-Burn Farming & Silent `Gas` Hoarding** | `75%` permanent net burn guarantees at least a `75%` net loss on wash burns; `24×` stock-pressure term + overhang brake defeat low-rate silent hoarding |
+| **Resource Exhaustion & Revocation Starvation** | Strict per-block admission caps paired with a dedicated, rate-limit-exempt priority revocation lane (`/acme/revoke-cert`, `/pki/iccsa/revoke`) |
 
 ### 10.2 Three-Tier Maturity & Remaining Mainnet Gates (Do Not Use Unaudited Builds in Production)
 
-The current codebase distinguishes **three deployment & trust tiers**: *(i)* the single-host ACME simulator (`qtn-core --serve --dev-single-host-direct-sign --dev`, failing closed unless `--dev` is explicitly passed) where all devnet keys derive deterministically from `genesis_seed` across isolated per-replica vaults (`vaults/{root,ica,mirrors}/`) and external HTTP `MtcMirrorCosignerDaemon` services; *(ii)* the multi-process BFT and threshold daemon stack (`qtn-validator`, RFC 9106 `Argon2id` `qtn-signer --passphrase-file`, `qtn-gateway` over Commonware `simplex` + `X25519 + ML-KEM-768 + ML-DSA-65` PQ-hybrid transport, L1 Merkle Tree Blocks `MTB`, four-pillar `QtnStorageEngine`, unified active-secure $\mathrm{GF}(2^4) \subset \mathrm{GF}(2^{128})$ bit-sliced MPC + 58-query Proven Johnson-Bound `SignDisputeAir` / `ReshareDealAir` / `ReshareAccAir` / `FinalityAggregateAir`, Module-MP12 true offline FO-IBE + optimistic `PQ-vetKD`, and dual-track height-8 tiled IETF PLANTS MTC logs — note that internal wire/schema/vault version headers will reset cleanly to `1` upon public testnet launch); and *(iii)* four mandatory mainnet certification gates:
+The current codebase distinguishes **three deployment & trust tiers**: *(i)* the single-host ACME simulator (`rta-core --serve --dev-single-host-direct-sign --dev`, failing closed unless `--dev` is explicitly passed) where all devnet keys derive deterministically from `genesis_seed` across isolated per-replica vaults (`vaults/{root,ica,mirrors}/`) and external HTTP `MtcMirrorCosignerDaemon` services; *(ii)* the multi-process BFT and threshold daemon stack (`rta-validator`, RFC 9106 `Argon2id` `rta-signer --passphrase-file`, `rta-gateway` over Commonware `simplex` + `X25519 + ML-KEM-768 + ML-DSA-65` PQ-hybrid transport, L1 Merkle Tree Blocks `MTB`, four-pillar `QtnStorageEngine`, unified active-secure $\mathrm{GF}(2^4) \subset \mathrm{GF}(2^{128})$ bit-sliced MPC + 58-query Proven Johnson-Bound `SignDisputeAir` / `ReshareDealAir` / `ReshareAccAir` / `FinalityAggregateAir`, Module-MP12 true offline FO-IBE + optimistic `PQ-vetKD`, and dual-track height-8 tiled IETF PLANTS MTC logs — note that internal wire/schema/vault version headers will reset cleanly to `1` upon public testnet launch); and *(iii)* four mandatory mainnet certification gates:
 
-1. **External Third-Party Cryptographic Audit**: Obtaining formal independent third-party audit sign-off across the unified $\mathrm{GF}(2^4) \subset \mathrm{GF}(2^{128})$ active-MPC engine (`bitsliced_mpc` / `qtn-mpc`), distributed `SampleG` `pq_vetkd`, and `KoalaBear` Plonky3 AIR constraints.
+1. **External Third-Party Cryptographic Audit**: Obtaining formal independent third-party audit sign-off across the unified $\mathrm{GF}(2^4) \subset \mathrm{GF}(2^{128})$ active-MPC engine (`bitsliced_mpc` / `rta-mpc`), distributed `SampleG` `pq_vetkd`, and `KoalaBear` Plonky3 AIR constraints.
 2. **Operator-Authorized `SystemOp`s → Fully Signed Consensus Transactions**: In the single-host ACME simulator, gateway `SystemOp`s are operator-authorized (devnet faucet and welcome grants are disabled by default unless `--dev`); mainnet requires user/validator-signed transactions across all entrypoints plus multi-operator archive mirrors.
 3. **Single-Resolver Checks → Multi-ASN MPIC Corroboration**: `HTTP-01`, `DNS-01`, and `CAA` currently query from one network vantage point; mainnet requires multi-ASN Multi-Perspective Issuance Corroboration (MPIC) by L1 validators and `TLS-ALPN-01`.
 4. **Certified HSMs, Browser Interop & WebTrust / ETSI Audits**: Track A runs in software (`fips_140_3_l3_hsm_attested = false`); public root inclusion requires certified **FIPS 140-3 Level 3 HSM** ceremonies, external browser MTC interoperability testing, WebTrust / ETSI / CCADB audits, native browser WebAuthn assertion verification, and time-locked guardian recovery transactions.
@@ -413,14 +344,14 @@ The current codebase distinguishes **three deployment & trust tiers**: *(i)* the
 
 ## 11. Four-Phase Gate-Driven Mainnet Roadmap
 
-QTN advances strictly by **publicly verifiable security and compliance exit gates** rather than arbitrary marketing dates:
+Rootance advances strictly by **publicly verifiable security and compliance exit gates** rather than arbitrary marketing dates:
 
 | Phase | Engineering Scope | Mandatory Exit Gate |
 | :--- | :--- | :--- |
-| **Phase 0: Full-Stack Prototype, L1 Merkle Tree Blocks (`MTB`) & Multi-Node BFT Foundation**<br>*(Implemented in Repository)* | Open-source `qtn-zk` (`KoalaBear` quintic-extension + 58-query Proven Johnson-Bound STARKs), `qtn-core`, `qtn-mpc`, `qtn-node` (Commonware `simplex` BFT, L1 `MTB` witness separation & `1,024` txs/block compact proposals, height-8 RFC 9162 `L1HeaderTiledLog`, `< 1 KB` 0-signature landmark proofs, bounded monotonic wall clock + `RANDAO`, PQ-hybrid P2P, four-pillar `QtnStorageEngine`) & zero-dep `qtn-cli`; unified 16 B `AccountId`; Module-MP12 offline FO-IBE `PQ-vetKD`, round-finalized `StrongBeacon`, public UTC timelocks & PQ TSA; dual-track IETF PLANTS height-8 tiled MTCs; dynamic ARI, dual CRLs & pure-integer E-RoT economics | Reproducible lattice/STARK parameter audit, lightweight threshold acceptance, external OpenSSL 4.1+ X.509v3/CRL verifier, 16-stage live ACME E2E, and Byzantine + `storage::faulty` chaos suites passing |
+| **Phase 0: Full-Stack Prototype, L1 Merkle Tree Blocks (`MTB`) & Multi-Node BFT Foundation**<br>*(Implemented in Repository)* | Open-source `rta-zk` (`KoalaBear` quintic-extension + 58-query Proven Johnson-Bound STARKs), `rta-core`, `rta-mpc`, `rta-node` (Commonware `simplex` BFT, L1 `MTB` witness separation & `1,024` txs/block compact proposals, height-8 RFC 9162 `L1HeaderTiledLog`, `< 1 KB` 0-signature landmark proofs, bounded monotonic wall clock + `RANDAO`, PQ-hybrid P2P, four-pillar `QtnStorageEngine`) & zero-dep `rta-cli`; unified 16 B `AccountId`; Module-MP12 offline FO-IBE `PQ-vetKD`, round-finalized `StrongBeacon`, public UTC timelocks & PQ TSA; dual-track IETF PLANTS height-8 tiled MTCs; dynamic ARI, dual CRLs & deterministic resource admission | Reproducible lattice/STARK parameter audit, lightweight threshold acceptance, external OpenSSL 4.1+ X.509v3/CRL verifier, 16-stage live ACME E2E, and Byzantine + `storage::faulty` chaos suites passing |
 | **Phase 1: Cryptographic Hardening, Verifiable App State & Public Multi-Host Testnet**<br>*(Version Reset to `1` at Testnet Genesis)* | Unified honest-majority malicious-secure bit-sliced MPC engine consolidation, verifiable app state & declarative policy primitives (native WebAuthn assertions & time-locked recovery), multi-ASN MPIC domain corroboration across distributed L1 validators, and independent third-party cryptographic audit | Sustained WAN fault-injected operation across independent validators and cross-jurisdictional signers with all critical/high audit findings resolved |
-| **Phase 2: Track B Sovereign Mainnet Launch**<br>*(Sovereign Mainnet)* | QTN Mainnet Genesis (`100M QTN` + `5M INSURANCE_POOL` seed); Track B production launch for `PQ-ICCSA` AI agents, encrypted workspaces (`dMsg`), offline `PQ-vetKD`, and zero-trust `mTLS`; multi-language light-client SDKs | Publicly verifiable dealerless genesis ceremony transcript published; live dual-layer rate controller, on-chain L2 signer onboarding, and five-pool accounting verified |
-| **Phase 3: Track A HSM Ceremony & Public Root Store Inclusion**<br>*(Public WebPKI & `CQRP` Inclusion)* | `QuantumTrust Authority` executes witnessed cross-jurisdictional FIPS 140-3 Level 3 HSM ceremonies, completes browser MTC interoperability & WebTrust / ETSI audits, and submits to Chrome `CQRP`, Mozilla, and Apple root programs | Unqualified WebTrust / ETSI audit reports issued and root inclusion accepted into public MTC-capable browser trust stores |
+| **Phase 2: Track B Sovereign Mainnet Launch**<br>*(Sovereign Mainnet)* | Rootance Mainnet Genesis; Track B production launch for `PQ-ICCSA` AI agents, encrypted workspaces (`dMsg`), offline `PQ-vetKD`, and zero-trust `mTLS`; multi-language light-client SDKs | Publicly verifiable dealerless genesis ceremony transcript published; multi-operator L1 validator and L2 threshold signer committees verified end-to-end |
+| **Phase 3: Track A HSM Ceremony & Public Root Store Inclusion**<br>*(Public WebPKI & `CQRP` Inclusion)* | `Rootance Authority` executes witnessed cross-jurisdictional FIPS 140-3 Level 3 HSM ceremonies, completes browser MTC interoperability & WebTrust / ETSI audits, and submits to Chrome `CQRP`, Mozilla, and Apple root programs | Unqualified WebTrust / ETSI audit reports issued and root inclusion accepted into public MTC-capable browser trust stores |
 
 ---
 
@@ -428,7 +359,7 @@ QTN advances strictly by **publicly verifiable security and compliance exit gate
 
 As quantum computing erodes classical public-key assumptions and autonomous AI agents scale machine-to-machine authentication by orders of magnitude, the internet needs both the wire-level efficiency of IETF PLANTS sub-kilobyte Merkle proofs and a root-custody model that eliminates single-operator HSM vaults.
 
-**QuantumTrust Network** delivers a cohesive, open-source synthesis: **lattice threshold quorums** replace single-point key vaults; **`< 1 KB` dual-track IETF PLANTS Merkle Tree Certificates and L1 Merkle Tree Blocks (`MTB`)** pair post-quantum security with microsecond offline verification; **optimistic zero-knowledge-accountable offline `PQ-vetKD`** brings escrow-free confidential key derivation to every account and cross-network agent; and a **zero-float, `0-Gas`-revocation, Pure-BME E-RoT economic engine** sustains global public trust infrastructure without inflationary decay or single-vendor capture.
+**Rootance** delivers a cohesive, open-source synthesis: **lattice threshold quorums** replace single-point key vaults; **`< 1 KB` dual-track IETF PLANTS Merkle Tree Certificates and L1 Merkle Tree Blocks (`MTB`)** pair post-quantum security with microsecond offline verification; **optimistic zero-knowledge-accountable offline `PQ-vetKD`** brings escrow-free confidential key derivation to every account and cross-network agent; and **zero-float deterministic consensus paired with an unthrottled priority revocation lane** anchors global public trust infrastructure without single-vendor capture.
 
 **Trust a quorum, not a key vault.**
 

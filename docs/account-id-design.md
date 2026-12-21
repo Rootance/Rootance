@@ -1,14 +1,14 @@
-# QuantumTrust Network Unified `AccountId` Specification
+# Rootance Unified `AccountId` Specification
 
 **[English](account-id-design.md) | [简体中文](account-id-design.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Protocol Blueprint](blueprint.md) · [Threshold ML-DSA-65](threshold-mldsa65.md) · [PQ-vetKD](pq-vetkd.md) · [MTC Certificates](merkle-tree-certificates.md) · [Governance & Roles](governance-and-roles.md) · [User Guide](user-guide.md) · [API Reference](api-reference.md)
 
-This document is the canonical specification for **QuantumTrust `AccountId`** (`qtn-core`).
+This document is the canonical specification for **Rootance `AccountId`** (`rta-core`).
 
 ---
 
 ## 1. Overview & Core Invariants
 
-QuantumTrust uses a **single, unified 16-byte `AccountId`** across the entire protocol stack — L1 PoS-BFT state, Passkey transactions, ACME v2 (`kid`), `PQ-ICCSA`, `PQ-vetKD`, certificate ownership, validator delegations, recovery guardians, reward pools, and CLI tooling.
+Rootance uses a **single, unified 16-byte `AccountId`** across the entire protocol stack — L1 PoS-BFT state, Passkey transactions, ACME v2 (`kid`), `PQ-ICCSA`, `PQ-vetKD`, certificate ownership, validator delegations, recovery guardians, reward pools, and CLI tooling.
 
 The implementation enforces six protocol-level invariants:
 
@@ -230,7 +230,7 @@ flowchart LR
 
 ### 5.1 On-Chain `AccountState` (Single Source of Truth)
 
-Stored in `QuantumTrustChain.accounts: BTreeMap<AccountId, AccountState>` and committed under the `QTN-STATE-V8|ACCT|` namespace of the unified state root (`state_root`), so a light client can verify inclusion or exclusion of one account against a finalized block (`GET /chain/account/{id}/proof`, `qtn-cli verify account-proof`):
+Stored in `QuantumTrustChain.accounts: BTreeMap<AccountId, AccountState>` and committed under the `QTN-STATE-V8|ACCT|` namespace of the unified state root (`state_root`), so a light client can verify inclusion or exclusion of one account against a finalized block (`GET /chain/account/{id}/proof`, `rta-cli verify account-proof`):
 
 - **Identity & Auth**: `account_id` (`AccountId`), `credentials` (`BTreeMap<cred_id, PasskeyCredential>`), `pq_lock` (`bool`, irreversible quantum ratchet blocking `ES256` across **both** L1 transactions and ACME requests), `key_epoch` (`u64`), `tx_nonce` (`u64`), `guardian_account` (`Option<AccountId>`, non-self, non-reserved).
 - **Four-State Balances, Tiered Staking & `RANDAO` State (`1 QTN = 1_000_000 uQTN`)**: `liquid_uqtn`, `locked_bond_uqtn`, `delegated_uqtn`, `unbonding_uqtn` + `unbond_unlock_unix_ms` (CBOR key `26`, physical BFT wall-clock unlock timestamp; `unbond_unlock_height` retained as clockless fallback), `is_l2_signer: bool` (CBOR key `14`: **14-day** cooldown for L1 validators/delegators, **28-day** cooldown for L2 threshold-HSM signers), and proposer stateless-seed `RANDAO` fields `randao_nonce: u64` (key `24`) + `randao_commit: [u8; 32]` (key `25`).
@@ -271,7 +271,7 @@ Because ACME JWS verification reads `credentials[active_cred_id]` and `pq_lock` 
 
 ```mermaid
 sequenceDiagram
-    participant U as Client / qtn-cli / Certbot
+    participant U as Client / rta-cli / Certbot
     participant G as Unified HTTP Gateway
     participant K as QuantumTrustChain Kernel
 
@@ -354,11 +354,11 @@ sequenceDiagram
 | `QTN-WIRE-SLOT-MASK-DIGEST-V1\|` | `WireSlotMaskOpening::canonical_digest()` (disputed-slot mask opening) |
 | `QTN-RESHARE-SELFTEST-V1\|` | `compute_reshare_selftest_digest()` (epoch activation self-test message) |
 | `QTN-VETKD-SELFTEST-ATTEST-V1\|` | `VetKdSelfTestAttestation` per-member `ML-DSA-65` cosignature payload (context `qtn-vetkd-selftest-v1`) |
-| `QTN-RESHARE-AEAD-KEY-V1\|` | `ML-KEM-768` sub-share `ChaCha20-Poly1305` AEAD key derivation (`crates/qtn-zk`) |
+| `QTN-RESHARE-AEAD-KEY-V1\|` | `ML-KEM-768` sub-share `ChaCha20-Poly1305` AEAD key derivation (`crates/rta-zk`) |
 | `QTN-OFFLINE-AEAD-KEY-21\|` | Offline delivery key bound to session, recipient key fingerprint, shared secret and KEM ciphertext |
 | `QTN-RESHARE-SUBSHARE-AAD-V2\|` | `ML-KEM-768` sub-share AEAD associated data binding `(rotation_id, slot, epoch, dealer, receiver, D_{i,j})` |
-| `QTN-ZK-RESHARE-DEAL-FS-V2\|` | Plonky3 `ReshareDealAir` Fiat-Shamir challenge seed (`crates/qtn-zk`) |
-| `QTN-ZK-RESHARE-ACC-FS-V2\|` | Plonky3 `ReshareAccAir` Fiat-Shamir challenge seed (`crates/qtn-zk`) |
+| `QTN-ZK-RESHARE-DEAL-FS-V2\|` | Plonky3 `ReshareDealAir` Fiat-Shamir challenge seed (`crates/rta-zk`) |
+| `QTN-ZK-RESHARE-ACC-FS-V2\|` | Plonky3 `ReshareAccAir` Fiat-Shamir challenge seed (`crates/rta-zk`) |
 | `QTN-ZK-SIGN-DISPUTE-FS-V1\|` | Plonky3 `SignDisputeAir` Fiat-Shamir challenge seed (after committing `C_Q`) |
 | `QTN-ZK-FS-XOF-V1\|` | `FsChallengeStream` SHA3-256 counter-mode XOF for 31-bit `KoalaBear` quintic-extension ($\mathbb{F}_{p^5}$) and lattice ring challenges |
 | `QSHR` / `QSUB` / `QNON` / `QSGQ` / `QVTR` / `QVPT` / `QVEX` | 4-byte `ascii_tag4` `Poseidon2KoalaBear<16>` domain tags (`poseidon.rs`) for $C_i^{(e)}$, $D_{i,j}$, $Y_i^{(b,s)}$, $C_Q$, and Module-MP12 `PQ-vetKD` trapdoor, perturbation, and extraction commitments |
@@ -406,22 +406,22 @@ sequenceDiagram
 
 ```bash
 # Generate a standard account key (derivation_nonce = "0")
-qtn-cli keygen --alg mldsa65 --out ./alice.json
+rta-cli keygen --alg mldsa65 --out ./alice.json
 
 # Generate a key and mine a vanity AccountId in parallel
-qtn-cli keygen --alg mldsa65 --prefix PANDA --out ./alice.json
+rta-cli keygen --alg mldsa65 --prefix PANDA --out ./alice.json
 
 # Re-mine a vanity AccountId for an existing keyfile (keeps private key)
-qtn-cli vanity --key ./alice.json --prefix PANDA --ignore-case --threads 16
+rta-cli vanity --key ./alice.json --prefix PANDA --ignore-case --threads 16
 
 # Zero-private-key outsourced vanity mining (public key only)
-qtn-cli vanity --alg mldsa65 --pubkey <hex> --prefix PANDA
+rta-cli vanity --alg mldsa65 --pubkey <hex> --prefix PANDA
 
 # Inspect an account (supports leading '-' via --id=...)
-qtn-cli account --id=PANDAx...w
+rta-cli account --id=PANDAx...w
 
 # Sponsor and register a new account on-chain (automatically signs COSE_Sign1 PoP)
-qtn-cli tx register-account --key ./sponsor.json --new-key ./alice.json --bond 10 --liquid 2 --pq-lock --cbor
+rta-cli tx register-account --key ./sponsor.json --new-key ./alice.json --bond 10 --liquid 2 --pq-lock --cbor
 ```
 
-`qtn-cli` keyfiles store `account_id` (22-char Base64URL) and `derivation_nonce` (canonical decimal `u128` string). ACME `kid` is derived deterministically as `{base_url}/acme/acct/{account_id}`.
+`rta-cli` keyfiles store `account_id` (22-char Base64URL) and `derivation_nonce` (canonical decimal `u128` string). ACME `kid` is derived deterministically as `{base_url}/acme/acct/{account_id}`.

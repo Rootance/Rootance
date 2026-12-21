@@ -1,5 +1,5 @@
 [package]
-name = "qtn-qvsp-client"
+name = "rta-qvsp-client"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,7 +10,7 @@ mobile = ["dep:uniffi"]
 
 [dependencies]
 uniffi = { workspace = true, optional = true }
-qtn-core.workspace = true
+rta-core.workspace = true
 serde.workspace = true
 cbor2.workspace = true
 serde_bytes.workspace = true
@@ -25,4 +25,4 @@ base64.workspace = true
 
 [dev-dependencies]
 p256.workspace = true
-qtn-core = { workspace = true, features = ["standalone-gateway"] }
+rta-core = { workspace = true, features = ["standalone-gateway"] }

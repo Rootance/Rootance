@@ -4,7 +4,7 @@ Independent External Verification Suite using OpenSSL 4.1+ (via PyCA cryptograph
 Verifies RFC 9881 ML-DSA-65 OIDs, ASN.1 parameter absence, pure serverAuth EKU isolation,
 CA/B BR §7.1 >= 64-bit serial entropy, <= 100-day leaf validity (Chrome March 2027 cap),
 full RFC 5280 TLS Server X.509v3 Chain Path Validation, X.509v2 CRL Verification,
-and Embedded QuantumTrust Network Sparse Merkle CT Extension extraction.
+and Embedded Rootance Sparse Merkle CT Extension extraction.
 """
 import argparse
 import datetime
@@ -74,7 +74,7 @@ def main():
     # 3. Full RFC 5280 TLS Server Certificate Chain Path Validation against REAL current UTC clock!
     validation_time = datetime.datetime.now(datetime.timezone.utc)
     store = Store([root])
-    for dns_target in ["mail.dmsg.net", "pki.quantumtrust.network"]:
+    for dns_target in ["mail.dmsg.net", "pki.rootance.org"]:
         verifier = (
             PolicyBuilder()
             .store(store)

@@ -2,7 +2,7 @@
 
 > **Language**: English | [简体中文](merkle-tree-certificates.zh-CN.md) · **Related**: [Whitepaper](whitepaper.md) · [Threshold ML-DSA-65 Guide](threshold-mldsa65.md) · [PQ-vetKD Guide](pq-vetkd.md) · [Protocol Blueprint](blueprint.md) · [Storage RFC-002](storage-architecture-rfc.md) · [User Guide](user-guide.md)
 
-This guide explains **Merkle Tree Certificates (`MTC`)** — how QuantumTrust Network implements the **IETF PLANTS** architecture (`draft-ietf-plants-merkle-tree-certs`) and **`C2SP tlog-tiles`** to shrink post-quantum HTTPS certificates from bulky `15–25 KB` signature chains down to **under `1 KB` of proof bytes** verified in **under `2 microseconds`**. It is written for web engineers, SREs, and general technical readers.
+This guide explains **Merkle Tree Certificates (`MTC`)** — how Rootance implements the **IETF PLANTS** architecture (`draft-ietf-plants-merkle-tree-certs`) and **`C2SP tlog-tiles`** to shrink post-quantum HTTPS certificates from bulky `15–25 KB` signature chains down to **under `1 KB` of proof bytes** verified in **under `2 microseconds`**. It is written for web engineers, SREs, and general technical readers.
 
 ---
 
@@ -63,7 +63,7 @@ flowchart TB
 
 A practical question immediately pops up: *"If Landmarks are published periodically, does a brand-new server have to wait for the next Landmark before it can serve HTTPS traffic?"*
 
-**No.** Following `draft-ietf-plants-merkle-tree-certs`, QuantumTrust supports **both** standard MTC delivery modes seamlessly through standard **RFC 8555 ACME v2**:
+**No.** Following `draft-ietf-plants-merkle-tree-certs`, Rootance supports **both** standard MTC delivery modes seamlessly through standard **RFC 8555 ACME v2**:
 
 | Mode | How ACME Delivers It | What's Inside the Proof (`id-alg-mtcProof`) | Typical Size & Speed | When to Use |
 | :--- | :--- | :--- | :--- | :--- |
@@ -76,7 +76,7 @@ A practical question immediately pops up: *"If Landmarks are published periodica
 
 ### 4.1 Strict Dual-Track Physical Isolation (`Track A` vs. `Track B`)
 
-Public browser root programs enforce strict rules: a tree trusted for public websites (`serverAuth`) must never mix in enterprise client certificates, VPN identities, or custom URI SANs. QuantumTrust enforces **physical tree and Trust Anchor ID separation** under Private Enterprise Number (`PEN`) `56555` (`CA ID = <56555>.<track>`, `Log ID = <56555>.<track>.0.<log_number>`; note that `1.3.6.1.4.1.64829.2.2` is the separate C2SP `mtc-tlog` log-prefix X.509 extension OID):
+Public browser root programs enforce strict rules: a tree trusted for public websites (`serverAuth`) must never mix in enterprise client certificates, VPN identities, or custom URI SANs. Rootance enforces **physical tree and Trust Anchor ID separation** under Private Enterprise Number (`PEN`) `56555` (`CA ID = <56555>.<track>`, `Log ID = <56555>.<track>.0.<log_number>`; note that `1.3.6.1.4.1.64829.2.2` is the separate C2SP `mtc-tlog` log-prefix X.509 extension OID):
 
 | Track | Trust Anchor Prefix (`TrustAnchorId`) | `log_number` Range | Allowed Workloads & ACME Profiles | Mirror Cosigner Policy |
 | :--- | :--- | :--- | :--- | :--- |
@@ -89,7 +89,7 @@ That means a verifier can read the exact generation (`log_number`) and leaf posi
 
 ### 4.2 CDN-Native `C2SP tlog-tiles` (`8,192-Byte` Immutable Static Files)
 
-Instead of forcing billions of clients or mirrors to query a live SQL/RPC database, `MtcTiledLogStore` (`crates/qtn-node/src/mtc_tiled_store.rs`) organizes the Merkle tree into **height-8 static tiles** (`256` hashes $\times 32\text{ B} = 8{,}192\text{ B}$ per full tile):
+Instead of forcing billions of clients or mirrors to query a live SQL/RPC database, `MtcTiledLogStore` (`crates/rta-node/src/mtc_tiled_store.rs`) organizes the Merkle tree into **height-8 static tiles** (`256` hashes $\times 32\text{ B} = 8{,}192\text{ B}$ per full tile):
 
 - Served via standard `C2SP tlog-tiles` endpoints:
   - `/mtc/{track}/{log_no}/checkpoint` (`c2sp.org/signed-note` text note)
@@ -97,9 +97,9 @@ Instead of forcing billions of clients or mirrors to query a live SQL/RPC databa
   - `/mtc/{track}/{log_no}/tile/{level}/{index...}` (`Cache-Control: public, max-age=31536000, immutable`)
   - `/mtc/{track}/{log_no}/tile/entries/{index...}`
 - Any off-the-shelf CDN, S3/R2 bucket, or nginx cache can mirror the entire global PKI effortlessly.
-- **Disk-Backed Multi-Host Validator Storage & `O(Δ)` Zero-Clone Rollback**: On multi-host `qtn-validator` nodes, the in-memory chain runs in `frontier_only` mode (keeping only `O(log N)` frontier hashes in RAM) while full entries and height-8 tiles persist directly in `QtnStorageEngine.mtc_tiles` (`MtcTiledLogStore`), with speculative `O(Δ)` batch rollback and explicit multi-host checkpoint publishing (`POST /rpc/mtc/{track}/publish-checkpoint`).
+- **Disk-Backed Multi-Host Validator Storage & `O(Δ)` Zero-Clone Rollback**: On multi-host `rta-validator` nodes, the in-memory chain runs in `frontier_only` mode (keeping only `O(log N)` frontier hashes in RAM) while full entries and height-8 tiles persist directly in `QtnStorageEngine.mtc_tiles` (`MtcTiledLogStore`), with speculative `O(Δ)` batch rollback and explicit multi-host checkpoint publishing (`POST /rpc/mtc/{track}/publish-checkpoint`).
 
-Before publishing checkpoints, configure `qtn-validator --mtc-trust FILE` once per track. Each local JSON file contains `track` (`track-a` or `track-b`), `caDerHex` (hexadecimal CA certificate DER) and the `mirrorCosigners` array in the format used by `cosigners.json`. Authenticate the keys and operator identities independently. Unconfigured tracks reject external publication. Landmark promotion verifies the CA and witness signatures over the same log, size and root. Trimmed, lowercased operator names count once. Track A requires two independent operators and Track B requires one.
+Before publishing checkpoints, configure `rta-validator --mtc-trust FILE` once per track. Each local JSON file contains `track` (`track-a` or `track-b`), `caDerHex` (hexadecimal CA certificate DER) and the `mirrorCosigners` array in the format used by `cosigners.json`. Authenticate the keys and operator identities independently. Unconfigured tracks reject external publication. Landmark promotion verifies the CA and witness signatures over the same log, size and root. Trimmed, lowercased operator names count once. Track A requires two independent operators and Track B requires one.
 
 At publication the validator derives the covering ranges from the previous and current tree sizes. The full tree and each nonempty covering subtree must independently meet the CA and mirror quorum. Each group lists signer IDs in strictly increasing order. Covering signatures use timestamp zero. Empty ranges carry no signatures. Full-tree witness times must be within 300 seconds of the CA timestamp.
 
@@ -113,11 +113,11 @@ Because cryptographic trust in MTC comes from cosigned checkpoints and TLS `trus
 
 ---
 
-## 5. Clock-Anchored 12-Step Verification & Free (`0-Gas`) Revocation
+## 5. Clock-Anchored 12-Step Verification & Priority Revocation
 
 A subtle pitfall in stateless proof verification is forgetting time and revocation: a structurally valid Merkle hash path proves a certificate was *once* appended, not that it is *currently* valid or unrevoked.
 
-QuantumTrust's offline verifier (`verify_mtc_certificate` in `crates/qtn-core/src/mtc_plants/verify.rs`, exposed via `qtn-cli mtc-verify`) enforces a **mandatory wall-clock-anchored 12-step check**:
+Rootance's offline verifier (`verify_mtc_certificate` in `crates/rta-core/src/mtc_plants/verify.rs`, exposed via `rta-cli mtc-verify`) enforces a **mandatory wall-clock-anchored 12-step check**:
 
 1. Validates X.509v3 outer/inner algorithm OID (`id-alg-mtcProof = 1.3.6.1.5.5.7.6.67`) and track-specific EKU/SAN rules;
 2. Checks `not_before <= validation_unix_secs <= not_after` and enforces maximum validity caps;
@@ -128,9 +128,9 @@ QuantumTrust's offline verifier (`verify_mtc_certificate` in `crates/qtn-core/sr
    - **Landmark-Relative (0-sig)**: exact match against a locally trusted Landmark `(start=0, end, root_hash)`, or
    - **Standalone**: valid `CA Cosigner` signature **plus** `>= 2` distinct trusted Mirror Cosigner `ML-DSA-44` signatures (`2,420 B` each, matching `c2sp.org/mtc-tlog` & Chrome CQRP, with C2SP `0x06` `signed-note` 4-byte key ID `SHA-256(name || "\n" || 0x06 || pk)[..4]` and independent mirror witness timestamps validated against revocation windows) over `"subtree/v1\n\0"`.
 
-For air-gapped verification without any HTTP calls, `qtn-cli mtc-verify` also accepts local `--checkpoint-file`, `--landmarks-file`, and `--revocation-status` inputs while enforcing the identical trust-pinning and freshness rules.
+For air-gapped verification without any HTTP calls, `rta-cli mtc-verify` also accepts local `--checkpoint-file`, `--landmarks-file`, and `--revocation-status` inputs while enforcing the identical trust-pinning and freshness rules.
 
-**Emergency Revocation Is Permanently `0 Gas`**: Reporting a compromised TLS key is a public security good. `POST /acme/revoke-cert` costs **`0 Gas`**, immediately publishing the serial into the CA-signed MTC revocation feed and setting `replaced: true` on RFC 9773 ACME Renewal Info (`GET /acme/renewal-info/{certID}`) so automated clients rotate within minutes.
+**Unthrottled Priority Revocation**: Reporting a compromised TLS key is a public security good. `POST /acme/revoke-cert` executes on a dedicated priority path exempt from block rate limits, immediately updates the signed revocation feed, and shifts RFC 9773 ACME Renewal Information (`GET /acme/renewal-info/{cert_id}`) to an immediate renewal window.
 
 ---
 
@@ -140,23 +140,23 @@ You can issue an IETF PLANTS Merkle Tree Certificate, inspect the tiled checkpoi
 
 ```bash
 # 1. Start a local development node in Terminal 1 (default HTTP port 18880)
-cargo run --release -p qtn-core -- --serve --dev-single-host-direct-sign --dev --data-dir /tmp/qtn-dev
+cargo run --release -p rta-core -- --serve --dev-single-host-direct-sign --dev --data-dir /tmp/qtn-dev
 
 # 2. Run the live ACME v2 + PLANTS MTC issuance & Landmark upgrade suite in Terminal 2
 #    (or connect any RFC 8555 ACME v2 client to http://127.0.0.1:18880/acme/directory)
 python3 -B scripts/e2e_acme_client.py
 
 # 3. Fetch the Track A RFC 9925 unsigned MTC CA, cosigners/revocation feed, & C2SP checkpoint
-cargo run --release -p qtn-cli -- mtc tree-head
-cargo run --release -p qtn-cli -- mtc ca --track track-a --out /tmp/track_a_ca.pem
-cargo run --release -p qtn-cli -- mtc cosigners --track track-a --out /tmp/track_a_cosigners.json
-cargo run --release -p qtn-cli -- mtc checkpoint --track track-a --log 1
-cargo run --release -p qtn-cli -- mtc landmarks --track track-a --log 1
+cargo run --release -p rta-cli -- mtc tree-head
+cargo run --release -p rta-cli -- mtc ca --track track-a --out /tmp/track_a_ca.pem
+cargo run --release -p rta-cli -- mtc cosigners --track track-a --out /tmp/track_a_cosigners.json
+cargo run --release -p rta-cli -- mtc checkpoint --track track-a --log 1
+cargo run --release -p rta-cli -- mtc landmarks --track track-a --log 1
 
 # 4. Export evidence for a certificate issued by this gateway. Verify trust pins independently.
-qtn-cli mtc-verify --cert issued.pem --ca /tmp/track_a_ca.pem \
+rta-cli mtc-verify --cert issued.pem --ca /tmp/track_a_ca.pem \
   --cosigners /tmp/track_a_cosigners.json --save-evidence /tmp/issued.json
-qtn-cli mtc-verify --cert issued.pem --ca /tmp/track_a_ca.pem \
+rta-cli mtc-verify --cert issued.pem --ca /tmp/track_a_ca.pem \
   --cosigners /tmp/track_a_cosigners.json --evidence /tmp/issued.json \
   --url http://127.0.0.1:1
 ```
@@ -169,15 +169,15 @@ In multi-host deployments the log operator collects mirror signatures and submit
 
 | Module | Role |
 | :--- | :--- |
-| [`crates/qtn-core/src/mtc_plants/`](../crates/qtn-core/src/mtc_plants/) | Core IETF PLANTS implementation: `TrustAnchorId`, `MTCLogEntry`, RFC 9925 unsigned CA builder, Standalone & Landmark-Relative `id-alg-mtcProof` X.509 encoder, height-8 tiled math, and 12-step clock-anchored `verify.rs` |
-| [`crates/qtn-node/src/mtc_tiled_store.rs`](../crates/qtn-node/src/mtc_tiled_store.rs) | Persistent dual-track `C2SP tlog-tiles` store (`8,192 B` immutable tiles), `MtcDualTrackFrontier`, multi-generation rotation, and background retired-generation pruning |
-| [`crates/qtn-core/src/acme_server.rs`](../crates/qtn-core/src/acme_server.rs) | Standard RFC 8555 ACME v2 endpoints, `202 -> 200` `/acme/cert/{id}/landmark` polling, `/mtc/{track}/{log_no}/*` static tile routes, and CA-signed `cosigners.json` revocation feed |
+| [`crates/rta-core/src/mtc_plants/`](../crates/rta-core/src/mtc_plants/) | Core IETF PLANTS implementation: `TrustAnchorId`, `MTCLogEntry`, RFC 9925 unsigned CA builder, Standalone & Landmark-Relative `id-alg-mtcProof` X.509 encoder, height-8 tiled math, and 12-step clock-anchored `verify.rs` |
+| [`crates/rta-node/src/mtc_tiled_store.rs`](../crates/rta-node/src/mtc_tiled_store.rs) | Persistent dual-track `C2SP tlog-tiles` store (`8,192 B` immutable tiles), `MtcDualTrackFrontier`, multi-generation rotation, and background retired-generation pruning |
+| [`crates/rta-core/src/acme_server.rs`](../crates/rta-core/src/acme_server.rs) | Standard RFC 8555 ACME v2 endpoints, `202 -> 200` `/acme/cert/{id}/landmark` polling, `/mtc/{track}/{log_no}/*` static tile routes, and CA-signed `cosigners.json` revocation feed |
 
 ---
 
 ## 7. Current Prototype Boundaries & Mainnet Gates
 
-QuantumTrust clearly separates what runs in code today from external ecosystem gates required for public browser root inclusion (internal wire-protocol, storage-schema, and vault-format version headers will reset to `1` when the public testnet launches):
+Rootance clearly separates what runs in code today from external ecosystem gates required for public browser root inclusion (internal wire-protocol, storage-schema, and vault-format version headers will reset to `1` when the public testnet launches):
 
 1. **Independent External Mirror Cosigner Operators**: In local devnet/simulator runs, mirror cosigner keys run locally for end-to-end testing. On public testnet and mainnet, Track A Mirror Cosigners must be operated by **legally and infrastructurally independent third-party organizations** verifying append-only consistency proofs before cosigning `"subtree/v1\n\0"`.
 2. **Browser TLS `trust_anchors` Handshake Interop**: As browser implementations of `draft-ietf-plants-merkle-tree-certs` and `draft-ietf-tls-trust-anchor-ids` advance in Chromium and BoringSSL/Rustls, wire-level interop testing against upstream browser builds is a continuous pre-mainnet milestone.

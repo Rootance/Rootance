@@ -4,7 +4,7 @@ use fips204::{
     ml_dsa_65,
     traits::{KeyGen, SerDes},
 };
-use qtn_core::{
+use rta_core::{
     acme_server::start_cached_test_qtn_acme_cluster,
     chain_kernel::{
         derive_account_id, sign_account_registration_pop, sign_passkey_tx_for_chain, AccountId,
@@ -18,7 +18,7 @@ use qtn_core::{
     },
     system_ops::SystemOp,
 };
-use qtn_qvsp_client::{reference, request, LocalClient};
+use rta_qvsp_client::{reference, request, LocalClient};
 use sha2::{Digest, Sha256};
 
 const CREDENTIAL: &str = "publisher";

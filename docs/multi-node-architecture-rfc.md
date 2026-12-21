@@ -3,14 +3,14 @@
 **[English](multi-node-architecture-rfc.md) | [简体中文](multi-node-architecture-rfc.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Blueprint](blueprint.md) · [Threshold ML-DSA-65](threshold-mldsa65.md) · [PQ-vetKD](pq-vetkd.md) · [MTC Certificates](merkle-tree-certificates.md) · [Governance & Roles](governance-and-roles.md) · [User Guide](user-guide.md) · [AccountId Spec](account-id-design.md) · [API Reference](api-reference.md)
 
 - **Status**: **Implemented (M1, M2, M3 & M4 Completed on `main`)** — Ready for First Public Multi-Host Testnet Launch (External Audit & Track A HSM/CCADB Certification Gate Mainnet)
-- **Baseline**: `qtn-core` + `qtn-zk` + `qtn-mpc` + `qtn-node` (Clean-Slate core subsystems & [RFC-002](storage-architecture-rfc.md) Four-Pillar Storage; internal wire, storage, and vault version headers reset to `1` at public testnet launch)
+- **Baseline**: `rta-core` + `rta-zk` + `rta-mpc` + `rta-node` (Clean-Slate core subsystems & [RFC-002](storage-architecture-rfc.md) Four-Pillar Storage; internal wire, storage, and vault version headers reset to `1` at public testnet launch)
 - **Core Stack**:
   - **Zero-Knowledge Proofs**: **Plonky3** (pure-Rust native AIR STARKs over 31-bit `KoalaBear` quintic extension + `Poseidon2KoalaBear<16>` + SIMD LogUp; post-quantum, transparent, no trusted setup)
   - **Multi-Host BFT Consensus, P2P & Storage**: **Commonware** (`commonware-consensus::simplex`, `commonware-p2p`, `commonware-runtime` deterministic + `storage::faulty` simulator, `commonware-storage` four-pillar `qmdb::current` + `mmb::full` + `archive` + `fixed::Journal`)
-  - **Threshold Nonce & Rejection Sampling**: Workload stratification + **`arXiv:2601.20917` Profile P2** zero-hardware-trust offline MPC (`crates/qtn-mpc`)
+  - **Threshold Nonce & Rejection Sampling**: Workload stratification + **`arXiv:2601.20917` Profile P2** zero-hardware-trust offline MPC (`crates/rta-mpc`)
   - **Public Testnet Launch Gate**: Complete M1–M4 end-to-end (no TEE Profile P1 detour) and pass deterministic Byzantine simulation + live multi-host fault testing before launching the first public multi-host testnet; external cryptographic audit and Track A HSM/CCADB certification gate mainnet launch.
 
-> This RFC describes the original M1–M4 prototype. The [Simplex threshold protocol implementation notes](threshold-protocol-21.md) describe the current execution and release boundaries. The production signing service remains disabled. `qtn-signer --ceremony` runs a one-session authenticated TCP mesh with pinned addresses. `--worker` uses private local pipes and obtains finality from pinned validators. Neither interface is a public HTTP signer. Authenticate the full peer mesh before reserving the ceremony number. Sync the reservation before the first MPC vote.
+> This RFC describes the original M1–M4 prototype. The [Simplex threshold protocol implementation notes](threshold-protocol-21.md) describe the current execution and release boundaries. The production signing service remains disabled. `rta-signer --ceremony` runs a one-session authenticated TCP mesh with pinned addresses. `--worker` uses private local pipes and obtains finality from pinned validators. Neither interface is a public HTTP signer. Authenticate the full peer mesh before reserving the ceremony number. Sync the reservation before the first MPC vote.
 >
 > Active MPC uses PRSS suite `2` (AES-256 counter mode) in the bit-sliced engine and authenticated domain `7` with canonical 18-byte `Fq6` and 3-byte base-field `F_q` encodings. PRSS/DN07 preparation takes six exchanges and winner release takes four. Earlier packets carry the challenge commitments. Coordinate upgrades across peers, preserve vaults and journals, and close in-flight attempts before preparing new inventory. First-batch masks may be prepared while waiting for finality. Delivery still requires independent finality verification.
 
@@ -24,7 +24,7 @@ In pairing-based systems such as ICP's BLS12-381 Groth21 NiDKG, three algebraic 
 
 | Cryptographic Pillar | Pairing Group (BLS12-381 $\mathbb{G}_2$) | Lattice Ring (`ML-DSA-65`, $R_q^L$) | Root Failure Mode |
 | :--- | :--- | :--- | :--- |
-| **1. Binding Share Commitments** | $VK_i = g_2^{s_i}$ is simultaneously **hiding** (DL hardness) and **perfectly binding** (group bijection) for arbitrary uniform $s_i \in \mathbb{Z}_r$. | (a) Raw linear maps $A \cdot s_{1,i}$ are **not hiding**: Shamir shares $s_{1,i}$ are uniform mod $q$ (not short), and $A \in R_q^{6\times 5}$ has full column rank, so NTT Gaussian elimination recovers $s_{1,i}$ directly.<br>(b) Full-rank Pedersen $C_i = A s_{1,i} + B \cdot \text{blind}_i$ ([dkg.rs](../crates/qtn-core/src/dkg.rs)) is **perfectly hiding but not binding**: because $B \in R_q^{6\times 6}$ is publicly invertible, a malicious party can shift $s_{1,i} \mapsto s_{1,i} + \Delta$ and compensate $\text{blind}_i \mapsto \text{blind}_i - B^{-1} A \Delta \pmod q$ while keeping $C_i$ unchanged (pinned by `compensated_tampering_detected_but_still_needs_zk_attribution` in [signer.rs](../crates/qtn-core/src/signer.rs)). | No homomorphic lattice commitment is simultaneously hiding and binding for arbitrary uniform mod-$q$ shares without a short opening witness. |
+| **1. Binding Share Commitments** | $VK_i = g_2^{s_i}$ is simultaneously **hiding** (DL hardness) and **perfectly binding** (group bijection) for arbitrary uniform $s_i \in \mathbb{Z}_r$. | (a) Raw linear maps $A \cdot s_{1,i}$ are **not hiding**: Shamir shares $s_{1,i}$ are uniform mod $q$ (not short), and $A \in R_q^{6\times 5}$ has full column rank, so NTT Gaussian elimination recovers $s_{1,i}$ directly.<br>(b) Full-rank Pedersen $C_i = A s_{1,i} + B \cdot \text{blind}_i$ ([dkg.rs](../crates/rta-core/src/dkg.rs)) is **perfectly hiding but not binding**: because $B \in R_q^{6\times 6}$ is publicly invertible, a malicious party can shift $s_{1,i} \mapsto s_{1,i} + \Delta$ and compensate $\text{blind}_i \mapsto \text{blind}_i - B^{-1} A \Delta \pmod q$ while keeping $C_i$ unchanged (pinned by `compensated_tampering_detected_but_still_needs_zk_attribution` in [signer.rs](../crates/rta-core/src/signer.rs)). | No homomorphic lattice commitment is simultaneously hiding and binding for arbitrary uniform mod-$q$ shares without a short opening witness. |
 | **2. Cross-Epoch Homomorphic Accumulation** | $VK'_j = \prod_{i \in S_{\text{old}}} \big(\prod_{k=0}^{t'-1} C_{i,k}^{j^k}\big)^{\lambda_i}$ operates in the exponent with **zero norm growth**, allowing unbounded resharing epochs. | Short-randomness lattice commitments (BDLOP / Ajtai) rely on MSIS binding, which requires opening randomness $r$ to stay **short** ($\|r\|_\infty \le \beta_{\text{SIS}}$). Evaluating $g_i(j) = \sum a_{i,k} j^k$ (e.g., $13^8 \approx 2^{30} \gg q$) and combining $s'_{1,j} = \sum \lambda_i g_i(j)$ with Lagrange scalars $\lambda_i \in [1, q-1]$ ($\sim 2^{22}$) immediately blows up the norm past $q$, destroying MSIS binding by the very next epoch. | Homomorphic multiplication destroys lattice shortness; clearing denominators via integer Shamir requires multiplying by $n!$ ($13! \approx 2^{33} \gg q = 2^{23}$), which does not fit inside FIPS 204's fixed modulus $q$. |
 | **3. Verifiable Encrypted Delivery** | Chunked ElGamal encryption in the exponent + NIZK proves on-chain that every ciphertext decrypts to the committed share evaluation, eliminating complaint rounds. | Post-quantum KEMs (`ML-KEM`) are not exponent-homomorphic. Point-to-point ciphertext delivery alone creates unresolvable "he-said / she-said" disputes when a recipient claims a dealer sent garbage. | Requires deterministic on-chain dispute replay or in-circuit verifiable encryption. |
 
@@ -112,13 +112,13 @@ sequenceDiagram
 3. **Non-Interactive Evolution Path (PQ-NiDKG)**:
    - Adding 13 lightweight RLWE encryptions + Poseidon2 stream-cipher constraints directly inside $\pi^{\text{deal}}_i$ can later eliminate Phase 2 complaints completely without altering on-chain commitments or epoch state transitions.
 
-### 2.3 Unified Plonky3 Subsystem (`crates/qtn-zk`)
+### 2.3 Unified Plonky3 Subsystem (`crates/rta-zk`)
 
 Standardizing on **Plonky3** over the 31-bit **`KoalaBear`** prime field ($p = 2^{31} - 2^{24} + 1$) with its quintic extension (`QuinticTrinomialExtensionField<KoalaBear>`, $p^5 \approx 2^{154.94}$), `Poseidon2KoalaBear<16>` / `Poseidon2KoalaBear<24>`, and SIMD vectorized LogUp range tables (`Range13` / `Range15`) explicitly distinguishes two FRI soundness profiles (`ZK-01`):
 - `SignAndShareAir`, signing dispute proofs, resharing proofs and `VetKdExtractShareAir` use 58 FRI queries with a Johnson-bound estimate. The [parameter check](../scripts/verify_lattice_security.py) gives per-circuit assumptions.
 - Offline `DkgBind` and `NonceBind` proofs use 30 queries and rely on the FRI proximity-gap conjecture for the higher estimate.
 
-| Circuit in `crates/qtn-zk` | Frequency | Purpose | Measured / Target Cost Envelope |
+| Circuit in `crates/rta-zk` | Frequency | Purpose | Measured / Target Cost Envelope |
 | :--- | :--- | :--- | :--- |
 | **`MlDsaKoalaAir`** | DKG, nonce binding and dispute response | 130 main columns, 41 quintic permutation columns and 168 rows per block | [Worker measurements](threshold-protocol-21.md#measurements-and-limits) |
 | **`ReshareDealAir` & `ReshareAccAir`** *(Shipped in M2, upgraded to `KoalaBear`)* | Infrequent (committee rotation) | Verifiable `ML-DSA-65` ($q$, $\mathbb{F}_{p^5}$) and `PQ-vetKD` committee resharing with full ZK hiding (`HidingFriPcs`, `129.35`-bit composite soundness) | `MAX_RESHARE_PAYLOAD_BYTES = 512 KiB` |
@@ -139,16 +139,16 @@ The Simplex threshold protocol binds a signed header to a batch, commitment list
 
 ## 3. Eliminating the Trusted Nonce Dealer: Workload Stratification & Profile P2 Offline MPC
 
-In the single-host simulator, [stash.rs](../crates/qtn-core/src/stash.rs) generates nonce vectors $y$ inside the gateway process, allowing a compromised gateway to solve $c s_1 = z - y$ from a single signature, while [signer.rs](../crates/qtn-core/src/signer.rs) evaluates rejected `z_sum` slots in the clear inside the gateway. The production endgame combines **strict workload stratification** with **`arXiv:2601.20917` Profile P2** pure-MPC preprocessing.
+In the single-host simulator, [stash.rs](../crates/rta-core/src/stash.rs) generates nonce vectors $y$ inside the gateway process, allowing a compromised gateway to solve $c s_1 = z - y$ from a single signature, while [signer.rs](../crates/rta-core/src/signer.rs) evaluates rejected `z_sum` slots in the clear inside the gateway. The production endgame combines **strict workload stratification** with **`arXiv:2601.20917` Profile P2** pure-MPC preprocessing.
 
 ### 3.1 Workload Stratification (Avoid Threshold Nonce MPC Where Unnecessary)
 
 | Subsystem | Requires Single Standard 3.3 KB FIPS 204 Signature? | Production Architecture | Threshold Nonce MPC / Reshare Needed? |
 | :--- | :---: | :--- | :--- |
 | **L1 BFT Consensus (`43-of-64`)** | No (validators verify individually; light clients use STARK checkpoints) | **Commonware `simplex` + attributable independent `ML-DSA-65` signatures** (+ optional Plonky3 `FinalityAggregateAir`) | **None.** Eliminates `fast_plane.rs` unproved ROS/Wagner surface; equivocation is directly attributable for slashing. |
-| **Track A Public Root & PLANTS MTC Checkpoints** | No for MTC cosignatures; ultra-low frequency for Root CA cert/CRL signing | **Off-the-shelf FIPS 140-3 Level 3 HSMs executing `CA + >= 2` independent `ML-DSA-65` Mirror Cosignatures** ([mtc_plants](../crates/qtn-core/src/mtc_plants/mod.rs)) | **None.** Aligns directly with `draft-ietf-plants-merkle-tree-certs` & Chrome CQRP hardware compliance. |
+| **Track A Public Root & PLANTS MTC Checkpoints** | No for MTC cosignatures; ultra-low frequency for Root CA cert/CRL signing | **Off-the-shelf FIPS 140-3 Level 3 HSMs executing `CA + >= 2` independent `ML-DSA-65` Mirror Cosignatures** ([mtc_plants](../crates/rta-core/src/mtc_plants/mod.rs)) | **None.** Aligns directly with `draft-ietf-plants-merkle-tree-certs` & Chrome CQRP hardware compliance. |
 | **Module-MP12 Offline `PQ-vetKD` (`t-of-n`)** | Fixed long-lived `MPK = (rho_A, B)`, **0 online rejection sampling** | 0-STARK offline FO-IBE + optimistic 0-STARK derive (dispute-only `VetKdExtractShareAir`) + Schur-complement trapdoor DKG & MPK-invariant resharing | **Linear trapdoor reshare** (no `ML-DSA-65` `HighBits` nonce MPC). |
-| **Online X.509 ICA & Track B Threshold CA (`9-of-13` / `11-of-16`)** | **Yes** — RFC 9881 X.509v3 / CRL wire format permits exactly one 3,309 B FIPS 204 `signatureValue` | **`arXiv:2601.20917` Profile P2 offline MPC pre-signature pool** + 1-round online signing + short-lived rotating ICAs | **Required** (primary target of `crates/qtn-mpc`). |
+| **Online X.509 ICA & Track B Threshold CA (`9-of-13` / `11-of-16`)** | **Yes** — RFC 9881 X.509v3 / CRL wire format permits exactly one 3,309 B FIPS 204 `signatureValue` | **`arXiv:2601.20917` Profile P2 offline MPC pre-signature pool** + 1-round online signing + short-lived rotating ICAs | **Required** (primary target of `crates/rta-mpc`). |
 
 ### 3.2 Evaluation of Dealerless Threshold `ML-DSA-65` Designs
 
@@ -158,11 +158,11 @@ In the single-host simulator, [stash.rs](../crates/qtn-core/src/stash.rs) genera
 | **Committee Scalability (`9-of-13` / `11-of-16`)** | **$O(n)$ share count** (Shamir shares scale cleanly to 13/16/31+ nodes) | **$O(n)$ share count** | **$\binom{n}{t-1}$ blowup**: `9-of-13` requires **1,287** sub-shares; `11-of-16` requires **8,008** sub-shares |
 | **Online WAN Latency** | **1 online round** (milliseconds); all heavy `mod 2γ₁` and `HighBits(Ay)` work runs offline in the background | **>= 3 online rounds** per attempt; multiplied on rejection retries over WAN | 2–3 online rounds with combinatorial share bandwidth |
 | **Rejected-Slot Privacy** | Rejection bounds checked inside MPC; rejected `z_sum` never opens in the clear | Complex leakage analysis across public $w_i$ and retries | Local rejection avoids global abort only at small committee sizes |
-| **Alignment with QTN Codebase** | **Direct evolution** of QTN's existing Shamir + pairwise-mask + stash architecture ([shamir.rs](../crates/qtn-core/src/shamir.rs), [stash.rs](../crates/qtn-core/src/stash.rs)) | Requires replacing stash and 1-round signing pipeline | Incompatible with Shamir architecture at L2 committee sizes |
+| **Alignment with QTN Codebase** | **Direct evolution** of QTN's existing Shamir + pairwise-mask + stash architecture ([shamir.rs](../crates/rta-core/src/shamir.rs), [stash.rs](../crates/rta-core/src/stash.rs)) | Requires replacing stash and 1-round signing pipeline | Incompatible with Shamir architecture at L2 committee sizes |
 
-### 3.3 `crates/qtn-mpc`: Pure-Rust Profile P2 Design (Zero Hardware / External Dependencies)
+### 3.3 `crates/rta-mpc`: Pure-Rust Profile P2 Design (Zero Hardware / External Dependencies)
 
-Profile P2 requires **no TEE attestation, no third-party vendor hardware, and no unfinalized standards** (NIST FIPS 203/204, Plonky3, and Commonware are all open and finalized). `crates/qtn-mpc` exploits the exact structure of FIPS 204 `ML-DSA-65` parameters:
+Profile P2 requires **no TEE attestation, no third-party vendor hardware, and no unfinalized standards** (NIST FIPS 203/204, Plonky3, and Commonware are all open and finalized). `crates/rta-mpc` exploits the exact structure of FIPS 204 `ML-DSA-65` parameters:
 
 1. **Offline `mod 2γ₁` Uniform Sampling (Minimal Boolean Depth)**:
    - In `ML-DSA-65`, $\gamma_1 = 2^{19}$, so $2\gamma_1 = 2^{20}$ is an **exact power of two**. Summing $f+1 = 5$ dealer-supplied uniform 20-bit integers produces at most a 23-bit integer; reducing modulo $2\gamma_1$ is simply **dropping the top 3 carry bits** in binary-shared form (using Shamir arithmetic shares + precomputed edaBits for constant-round arithmetic↔boolean conversion across $1{,}280$ coefficients per slot).
@@ -194,24 +194,24 @@ flowchart TB
         CW_NET["commonware-p2p\nMultiplexed Channels + PQ-mTLS"]
         CW_CON["commonware-consensus::simplex\nCustom Attributable ML-DSA-65 Scheme"]
         CW_STR["commonware-storage\nFour-Pillar QMDB Current + MMB + Archive"]
-        KERN["qtn-core::chain_kernel\nAutomaton + Unified State Machine + Slashing"]
+        KERN["rta-core::chain_kernel\nAutomaton + Unified State Machine + Slashing"]
         CW_NET <--> CW_CON
         CW_CON <--> KERN
         KERN <--> CW_STR
     end
 
-    subgraph L2["L2 Threshold & vetKD Committee — Standalone qtn-signer (9-of-13 / 11-of-16)"]
+    subgraph L2["L2 Threshold & vetKD Committee — Standalone rta-signer (9-of-13 / 11-of-16)"]
         direction LR
         S_SYNC["L1 Finality Subscriber\nDeterministic Local TBS Reconstruction"]
         S_VAULT["Isolated Encrypted Vault + fsync WAL\nLocal Epoch Share + ek/dk Only"]
-        S_ZK["crates/qtn-zk (Plonky3)\nReshareDeal / ReshareAcc / SignDispute"]
-        S_MPC["crates/qtn-mpc (Profile P2)\nOffline Pre-Sig Pool + Private Rejection"]
+        S_ZK["crates/rta-zk (Plonky3)\nReshareDeal / ReshareAcc / SignDispute"]
+        S_MPC["crates/rta-mpc (Profile P2)\nOffline Pre-Sig Pool + Private Rejection"]
         S_SYNC --> S_MPC
         S_VAULT --> S_MPC
         S_VAULT --> S_ZK
     end
 
-    subgraph Edge["Untrusted Stateless HTTP/ACME Edge — qtn-gateway"]
+    subgraph Edge["Untrusted Stateless HTTP/ACME Edge — rta-gateway"]
         GW["RFC 8555 ACME v2 / RFC 9773 ARI / Chain RPC / Metrics\nZero Private Shares · Zero Plaintext Nonces · Zero Off-Block Mutations"]
     end
 
@@ -221,32 +221,32 @@ flowchart TB
     S_MPC -->|"Finalized X.509 / CRL / vetKD Receipts"| L1
 ```
 
-### 4.1 Mapping Commonware Primitives onto `qtn-core`
+### 4.1 Mapping Commonware Primitives onto `rta-core`
 
 | Commonware Primitive | Replaces in Single-Host Simulator | Integration Design |
 | :--- | :--- | :--- |
-| **`commonware-consensus::simplex`** | In-process [fast_plane.rs](../crates/qtn-core/src/fast_plane.rs) (`43-of-64`) & single-host block loop in [chain_kernel.rs](../crates/qtn-core/src/chain_kernel.rs) | Implement a custom post-quantum attributable **`Scheme`** wrapping FIPS 204 `ML-DSA-65` (enabling direct per-validator equivocation slashing), wire `QuantumTrustChain` as the `Automaton` (reusing `replay_block` for deterministic verification), and use `Marshal` for ordered finalized block delivery and backfill (2-hop notarization, 3-hop finalization within the `2.0 s` slot budget). |
-| **`commonware-p2p`** | Hub-and-spoke localhost TCP in [p2p_node.rs](../crates/qtn-core/src/p2p_node.rs) | Separate dedicated multiplexed channels (`CH_CONSENSUS_*`, `CH_BACKFILL`, `CH_DACME`, `CH_RESHARE`, `CH_SIGNING`, `CH_MPC_OFFLINE`, `CH_VETKD`, `CH_MEMPOOL_BATCH = 9`, `CH_LANDMARK_WOTS = 10`) to decouple bulk micro-batch dissemination (`primary 50 ms` / `backup 250 ms` silent dedup), `CompactProposal` assembly, piggybacked WOTS landmark STARK aggregation, and offline MPC payloads from consensus votes; enforce PQ-hybrid transport encryption (`X25519MLKEM768` / `Noise_PQ`) and `COSE_Sign1` signatures on every replica response. |
-| **`commonware-storage` (`QMDB` / `MMR`)** | Monolithic `state.cbor` snapshot in [storage.rs](../crates/qtn-core/src/storage.rs) & in-memory 128-block buffer | Persist accounts, certificate ownership, identity registry, committee epochs, and slashing ledgers in **QMDB**; store full historical block bodies and append-only certificate transparency history in **MMR**, directly preparing Track A for IETF PLANTS append-only dense MTC migration. |
+| **`commonware-consensus::simplex`** | In-process [fast_plane.rs](../crates/rta-core/src/fast_plane.rs) (`43-of-64`) & single-host block loop in [chain_kernel.rs](../crates/rta-core/src/chain_kernel.rs) | Implement a custom post-quantum attributable **`Scheme`** wrapping FIPS 204 `ML-DSA-65` (enabling direct per-validator equivocation slashing), wire `QuantumTrustChain` as the `Automaton` (reusing `replay_block` for deterministic verification), and use `Marshal` for ordered finalized block delivery and backfill (2-hop notarization, 3-hop finalization within the `2.0 s` slot budget). |
+| **`commonware-p2p`** | Hub-and-spoke localhost TCP in [p2p_node.rs](../crates/rta-core/src/p2p_node.rs) | Separate dedicated multiplexed channels (`CH_CONSENSUS_*`, `CH_BACKFILL`, `CH_DACME`, `CH_RESHARE`, `CH_SIGNING`, `CH_MPC_OFFLINE`, `CH_VETKD`, `CH_MEMPOOL_BATCH = 9`, `CH_LANDMARK_WOTS = 10`) to decouple bulk micro-batch dissemination (`primary 50 ms` / `backup 250 ms` silent dedup), `CompactProposal` assembly, piggybacked WOTS landmark STARK aggregation, and offline MPC payloads from consensus votes; enforce PQ-hybrid transport encryption (`X25519MLKEM768` / `Noise_PQ`) and `COSE_Sign1` signatures on every replica response. |
+| **`commonware-storage` (`QMDB` / `MMR`)** | Monolithic `state.cbor` snapshot in [storage.rs](../crates/rta-core/src/storage.rs) & in-memory 128-block buffer | Persist accounts, certificate ownership, identity registry, committee epochs, and slashing ledgers in **QMDB**; store full historical block bodies and append-only certificate transparency history in **MMR**, directly preparing Track A for IETF PLANTS append-only dense MTC migration. |
 | **`commonware-runtime`** | Ad-hoc local threads & fixed-seed unit tests | Run Tokio in production and switch zero-code-change to Commonware's **deterministic simulation runtime** in CI to fuzz 64 L1 validators + 13 L2 signers under packet loss, partitions, clock skew, malicious dealings, false complaints, compensated share tampering, and crash-restarts — with 100% single-seed reproducibility. |
 
 The validator announces its encrypted seed once per round on `CH_MEMPOOL_BATCH`. A system-operation batch may carry only one `SubmitBeaconSeed` from its authenticated validator for its own account. Receivers check the round scope, identity, ciphertext structure and commitment. The 16 slots per origin prioritize its active seed within the shared 32 MiB cap. A compact proposal references a broadcast seed by digest and `sysop_accept_mask`. A missing seed batch goes inline, with full-block fallback above the inline budget. Receivers fetch missing batches and check the canonical and witness roots before voting. User transactions, threshold commands and gateway orders wake idle proposal pacing and invalidate stale prebuilds.
 
 ### 4.2 Process & Trust Boundary Separation
 
-The monolithic `qtn-core` daemon splits into three independent binaries with strict least-privilege isolation:
+The monolithic `rta-core` daemon splits into three independent binaries with strict least-privilege isolation:
 
-1. **`qtn-validator` (L1 consensus)**
+1. **`rta-validator` (L1 consensus)**
    - Runs Commonware `simplex` (voting over compact `~460 B` `SimplexHeader::simplex_digest()`, `1,024`-tx single-pass 3-state `MapSavepoint` filter, `RoundRobin` next-leader vote-window `PrebuiltNextProposal`) + `chain_kernel` + four-pillar `QtnStorageEngine`.
    - Keeps only the latest `512` finalized blocks (and bounded `finalized_digests` / `16,384`-tx mempool / `<= 32 MiB` `VerifiedBatchStore`) in memory; canonical SegWit blocks are stored in `ColdCanonicalArchive`, hot 24h certificates & detached witnesses in `PrunableAuthArchive`, and permanent 30-slot `L1LandmarkRecord`s (upgraded asynchronously to 58-query Proven Johnson-Bound `FinalityAggregateAir` STARKs on `CH_LANDMARK_WOTS`) in `LandmarkAnchorStore`. Lagging validators catch up across both hot certified ranges and `> 24h` pruned cold ranges (`BatchFinalityAuth::LandmarkAnchored` + witness-free `replay_canonical_block`) without deadlock.
-   - For optional WOTS aggregation, each validator uses a separate 32-byte seed in `QTN_LANDMARK_WOTS_SEED` (hex). Before signing genesis, run `qtn-validator --print-pubkey --peers <full-roster> --epoch <epoch>` on each validator. Put the public `wots_epoch_root_hex` values in `validator_index` order in optional `PublicGenesis` CBOR key 10 as `[epoch, [root, ...]]`, with each root encoded as 32 bytes. All validator and committee votes cover this field. The node checks its own root at startup. Keep each seed private and unique to the network and epoch. With no roster, a different epoch or exhausted slots, the validator retains the ML-DSA quorum certificate. The backup prover can take over after five seconds.
+   - For optional WOTS aggregation, each validator uses a separate 32-byte seed in `QTN_LANDMARK_WOTS_SEED` (hex). Before signing genesis, run `rta-validator --print-pubkey --peers <full-roster> --epoch <epoch>` on each validator. Put the public `wots_epoch_root_hex` values in `validator_index` order in optional `PublicGenesis` CBOR key 10 as `[epoch, [root, ...]]`, with each root encoded as 32 bytes. All validator and committee votes cover this field. The node checks its own root at startup. Keep each seed private and unique to the network and epoch. With no roster, a different epoch or exhausted slots, the validator retains the ML-DSA quorum certificate. The backup prover can take over after five seconds.
    - Pin the CA certificate and mirror roster for each track with `--mtc-trust FILE`. Unconfigured tracks reject publication. The WOTS aggregator follows local landmark progress and retains up to 512 proven IDs and 32 sets of early shares.
    - Verifies signed dACME evidence using keys pinned independently of the validator and L2 rosters. The signed public genesis specifies the attestor keys.
-2. **`qtn-signer` (L2 Threshold Signing & `PQ-vetKD` Replica)**:
+2. **`rta-signer` (L2 Threshold Signing & `PQ-vetKD` Replica)**:
    - Stores separate encrypted active and candidate payloads (vault format version resets to `1` at public testnet launch) in Commonware metadata and a 128-byte fixed-frame journal. Initialization creates identity and transport keys. An initialized vault alone has no active share.
    - The daemon serves status. The worker library verifies current authorization, dACME, CAA and the exact TBS before releasing a share. Network scheduling and full distributed preprocessing remain open.
-3. **`qtn-gateway` (stateless proxy)**
-   - Forwards the implemented chain, `C2SP /mtc/*` & `/chain/tlog/*` tile, binary CBOR/JSON proof, and `POST /chain/tx` & `POST /chain/tx/batch` routes over a persistent `UpstreamKeepAlivePool` with sender-hashed `(primary, backup)` dual-delivery (participant indices are mapped to `--validators` entries via `/rpc/validators` and each upstream's `/rpc/status` `validator_pk_hex`, falling back to hashing over the configured upstreams). The complete local ACME and PKI surface runs in `qtn-core` (proxied via `--acme-upstream`).
+3. **`rta-gateway` (stateless proxy)**
+   - Forwards the implemented chain, `C2SP /mtc/*` & `/chain/tlog/*` tile, binary CBOR/JSON proof, and `POST /chain/tx` & `POST /chain/tx/batch` routes over a persistent `UpstreamKeepAlivePool` with sender-hashed `(primary, backup)` dual-delivery (participant indices are mapped to `--validators` entries via `/rpc/validators` and each upstream's `/rpc/status` `validator_pk_hex`, falling back to hashing over the configured upstreams). The complete local ACME and PKI surface runs in `rta-core` (proxied via `--acme-upstream`).
    - Preserve `Accept` and `Cache-Control`. A 32 MiB edge cache reuses sealed tiles only with explicit public immutable caching directives. Account and state proofs use the same three finality tiers as transactions. Clients also verify the QMDB path against the authenticated state root.
    - Holds zero private key shares, generates zero plaintext nonces, and cannot execute privileged `SystemOp` mutations; any number of stateless gateways can be deployed horizontally.
 
@@ -287,7 +287,7 @@ flowchart LR
 | M1 | Signed responses, dispute state machine, nonce and rejection interfaces | Rejection and timeout never establish culpability. |
 | M2 | `ReshareDealAir`, `ReshareAccAir`, `SignDisputeAir` and ML-KEM delivery replay | Tests cover both moduli, altered witnesses and delayed messages. |
 | M3 | Commonware Simplex, hybrid transport, verifiable storage, isolated processes | Deterministic fault simulations and local process tests cover different scenarios. |
-| M4 | Profile P2 reference DKG, preprocessing and private rejection, ciphertext proofs and checkpoints | `qtn-signer --mpc-self-test` (`--features simulation`) runs a 3-of-5 example within one process. See the separate Simplex threshold protocol release gates. |
+| M4 | Profile P2 reference DKG, preprocessing and private rejection, ciphertext proofs and checkpoints | `rta-signer --mpc-self-test` (`--features simulation`) runs a 3-of-5 example within one process. See the separate Simplex threshold protocol release gates. |
 
 ---
 
@@ -295,10 +295,10 @@ flowchart LR
 
 | Component | Target Specification | External Dependencies Before Testnet |
 | :--- | :--- | :---: |
-| **Zero-Knowledge Backend** | `Plonky3` (`KoalaBear` quintic-extension + `Poseidon2KoalaBear<16>` + SIMD LogUp AIRs in `crates/qtn-zk`) | None (open-source pure Rust) |
+| **Zero-Knowledge Backend** | `Plonky3` (`KoalaBear` quintic-extension + `Poseidon2KoalaBear<16>` + SIMD LogUp AIRs in `crates/rta-zk`) | None (open-source pure Rust) |
 | **Consensus, P2P & Storage** | `Commonware` (`simplex` + attributable `ML-DSA-65` `Scheme`, `p2p` + PQ-mTLS, `runtime` deterministic sim, `QMDB/MMR`) | None (open-source pure Rust) |
 | **Accountable Resharing** | Plonky3 Hash-Committed ZK-VSR + FIPS 203 `ML-KEM.Encaps_internal` deterministic dispute slashing | None (FIPS 203/204 finalized) |
-| **Dealerless Nonce & Rejection** | `crates/qtn-mpc` (`arXiv:2601.20917` Profile P2 offline MPC + private rejection; no TEE dependency) | None (pure software; third-party audit gates mainnet) |
+| **Dealerless Nonce & Rejection** | `crates/rta-mpc` (`arXiv:2601.20917` Profile P2 offline MPC + private rejection; no TEE dependency) | None (pure software; third-party audit gates mainnet) |
 | **Public Testnet Launch Gate** | Complete M1–M4 and pass deterministic + live multi-host Byzantine fault suites | None |
 
 The Simplex threshold protocol binds the rotation ID in signed resharing operations, dealing and accumulation transcripts and delivery AAD. Use fresh partitions. See [rotation and evidence rules](threshold-protocol-21.md).

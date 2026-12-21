@@ -1,0 +1,2088 @@
+//! Compact integer-keyed CBOR representations (`cbor2::Cbor`) for persistent disk snapshots
+//! (`state.cbor`, `devnet_keys.cbor`).
+//!
+//! Modeled after `ic-panda`'s `StableCodec` + `ConfigRepr` pattern:
+//! - Key `0` is reserved; fields use positive integer keys (prioritizing `1..=23` single-byte keys).
+//! - All variable-length binary fields use `serde_bytes::ByteBuf` (CBOR Major Type 2 `bstr`),
+//!   and fixed-length digests/keys use `serde_bytes::ByteArray<N>` — never `Vec<u8>` or bare `[u8; N]`.
+//! - Hex-encoded hashes/signatures/serials are packed as raw `bstr` bytes on disk/wire while
+//!   domain structs retain human-friendly JSON `*_hex` fields.
+//! - Duplicate map keys (`account_id`, `cred_id`, `order_id`, `authz_id`) and zero/false/empty
+//!   defaults are omitted via `skip_serializing_if`.
+//! - `issued_certs_pem_chain` persists only leaf X.509 DER bytes (`ByteBuf`) and reconstructs
+//!   the exact 3-cert PEM chain using `ica_cert_der` + `root_cert_der` on restore.
+//! - `AggregatedEncryptedVetKdShare` uses tight 52-bit coefficient packing (`1,664 B` / poly,
+//!   `18,304 B` per share) with an automatic raw fallback if a polynomial is non-canonical.
+
+use crate::account_id::AccountId;
+#[cfg(any(test, feature = "standalone-gateway"))]
+use crate::acme_server::{
+    AcmeAccountMeta, AcmeAccountStatus, AcmeAuthz, AcmeOrder, CertAriMeta,
+    GatewayPersistentSnapshot, IssuedMtcCertMeta, SettledMtcOrderProgress,
+};
+use crate::chain_kernel::{
+    AccountState, ChainLedgerSnapshot, CosePasskeyAlg, EmissionEmaState, FinalizedBlockSummary,
+    GasRateState, PasskeyCredential, QueuedThresholdSyscall, ThresholdSyscallReceipt,
+};
+use crate::committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot};
+use crate::identity::IdentityRegistration;
+use crate::mtc_plants::{CertLifecycleStatus, CertRegistrySnapshot, CtCertRecord};
+#[cfg(any(test, feature = "standalone-gateway"))]
+use crate::p2p_node::SignedNodeAcmeAttestation;
+use crate::pki_chain::PkiBlockHeader;
+use crate::pq_vetkd::{
+    AggregatedEncryptedVetKdShare, PqTransportPublicKey, PqVetKdCiphertext,
+};
+use crate::rewards::StakingRewardLedger;
+use crate::shamir::NodeId;
+use crate::state_delta::{BeaconNamespaceEntry, BeaconSeedCommitmentRecord};
+use crate::storage::DevnetKeystoreFile;
+use crate::system_ops::SystemOp;
+#[cfg(any(test, feature = "standalone-gateway"))]
+use crate::x509::{from_pem, to_pem};
+use cbor2::Cbor;
+use serde::{de::DeserializeOwned, Serialize};
+use serde_bytes::{ByteArray, ByteBuf};
+use std::collections::BTreeMap;
+use zeroize::Zeroize;
+
+pub type Bytes20 = ByteArray<20>;
+pub type Bytes32 = ByteArray<32>;
+
+/// Domain type with a dedicated, compact RFC 8949 CBOR storage/wire representation.
+///
+/// Conversions are fallible so corrupted snapshots or malformed wire inputs return
+/// structured errors instead of panicking.
+pub trait StableCodec: Sized {
+    type Repr: Serialize + DeserializeOwned;
+
+    fn to_repr(&self) -> Result<Self::Repr, String>;
+    fn from_repr(repr: Self::Repr) -> Result<Self, String>;
+}
+
+/// Encodes `value` into deterministic RFC 8949 canonical CBOR via its compact `StableCodec::Repr`.
+#[inline(never)]
+pub fn to_canonical_compact_vec<T: StableCodec>(value: &T) -> Result<Vec<u8>, String> {
+    let repr = value.to_repr()?;
+    cbor2::to_canonical_vec(&repr).map_err(|e| format!("compact CBOR encode error: {}", e))
+}
+
+/// Appends deterministic RFC 8949 canonical CBOR for `value` directly into `out` via its compact
+/// `StableCodec::Repr`, avoiding an intermediate buffer allocation and copy.
+#[inline(never)]
+pub fn to_canonical_compact_vec_into<T: StableCodec>(
+    value: &T,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let repr = value.to_repr()?;
+    cbor2::to_canonical_vec_into(&repr, out)
+        .map_err(|e| format!("compact CBOR encode error: {}", e))
+}
+
+/// Decodes `value` from compact CBOR bytes via its `StableCodec::Repr`.
+#[inline(never)]
+pub fn from_compact_slice<T: StableCodec>(bytes: &[u8]) -> Result<T, String> {
+    let repr: T::Repr =
+        cbor2::from_slice(bytes).map_err(|e| format!("compact CBOR decode error: {}", e))?;
+    T::from_repr(repr)
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+fn is_empty_bytes(value: &ByteBuf) -> bool {
+    value.is_empty()
+}
+
+fn is_zero_bytes32(value: &Bytes32) -> bool {
+    **value == [0u8; 32]
+}
+
+fn decode_hex_array<const N: usize>(s: &str, field: &str) -> Result<ByteArray<N>, String> {
+    let raw = hex::decode(s).map_err(|e| format!("invalid hex in {}: {}", field, e))?;
+    let arr: [u8; N] = raw.try_into().map_err(|v: Vec<u8>| {
+        format!(
+            "invalid {} length: expected {} bytes, got {}",
+            field,
+            N,
+            v.len()
+        )
+    })?;
+    Ok(ByteArray::new(arr))
+}
+
+fn decode_hex_buf(s: &str, field: &str) -> Result<ByteBuf, String> {
+    let raw = hex::decode(s).map_err(|e| format!("invalid hex in {}: {}", field, e))?;
+    Ok(ByteBuf::from(raw))
+}
+
+fn u64_to_usize(value: u64, field: &str) -> Result<usize, String> {
+    usize::try_from(value).map_err(|_| format!("{} overflows usize: {}", field, value))
+}
+
+// =============================================================================
+// 1. Devnet Keystore (`<data_dir>/devnet_keys.cbor`)
+// =============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct DevnetKeystoreRepr {
+    #[cbor(key = 1)]
+    pub schema_version: u32,
+    #[cbor(key = 2)]
+    pub warning: String,
+    #[cbor(key = 3)]
+    pub genesis_seed: Bytes32,
+    /// Genesis Root CA certificate DER (omitted until the one-time ceremony ran).
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "is_empty_bytes")]
+    pub root_cert_der: ByteBuf,
+    /// Genesis Issuing CA certificate DER (omitted until the one-time ceremony ran).
+    #[cbor(key = 5)]
+    #[serde(default, skip_serializing_if = "is_empty_bytes")]
+    pub ica_cert_der: ByteBuf,
+}
+
+impl Drop for DevnetKeystoreRepr {
+    fn drop(&mut self) {
+        (*self.genesis_seed).zeroize();
+    }
+}
+
+impl StableCodec for DevnetKeystoreFile {
+    type Repr = DevnetKeystoreRepr;
+
+    fn to_repr(&self) -> Result<Self::Repr, String> {
+        Ok(DevnetKeystoreRepr {
+            schema_version: self.schema_version,
+            warning: self.warning.clone(),
+            genesis_seed: self.genesis_seed,
+            root_cert_der: self.root_cert_der.clone(),
+            ica_cert_der: self.ica_cert_der.clone(),
+        })
+    }
+
+    fn from_repr(repr: Self::Repr) -> Result<Self, String> {
+        Ok(Self {
+            schema_version: repr.schema_version,
+            warning: repr.warning.clone(),
+            genesis_seed: repr.genesis_seed,
+            root_cert_der: repr.root_cert_der.clone(),
+            ica_cert_der: repr.ica_cert_der.clone(),
+        })
+    }
+}
+
+// =============================================================================
+// 3. Chain Ledger State (`AccountState`, `CertRegistrySnapshot`, Receipts, Syscalls)
+// =============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct PasskeyCredentialRepr {
+    /// Omitted when stored inside `AccountStateRepr.credentials` (already the map key).
+    #[cbor(key = 1)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cred_id: Option<String>,
+    /// Signed COSE algorithm ID, including the QTN-private hybrid value -65570.
+    #[cbor(key = 2)]
+    pub alg: i32,
+    #[cbor(key = 3)]
+    pub public_key_bytes: ByteBuf,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webauthn_rp_id_sha256: Option<Bytes32>,
+}
+
+impl PasskeyCredentialRepr {
+    fn for_map(cred: &PasskeyCredential, map_key: &str) -> Self {
+        Self {
+            cred_id: (cred.cred_id != map_key).then(|| cred.cred_id.clone()),
+            alg: cred.alg as i32,
+            webauthn_rp_id_sha256: cred.webauthn_rp_id_sha256,
+            public_key_bytes: cred.public_key_bytes.clone(),
+        }
+    }
+
+    fn into_credential(self, map_key: String) -> Result<PasskeyCredential, String> {
+        let alg = match self.alg {
+            -7 => CosePasskeyAlg::Es256Classical,
+            -49 => CosePasskeyAlg::MlDsa65PostQuantum,
+            -65570 => CosePasskeyAlg::HybridBiometricPq,
+            other => return Err(format!("unknown COSE Passkey alg code {}", other)),
+        };
+        Ok(PasskeyCredential {
+            webauthn_rp_id_sha256: self.webauthn_rp_id_sha256,
+            cred_id: self.cred_id.unwrap_or(map_key),
+            alg,
+            public_key_bytes: self.public_key_bytes,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct AccountStateRepr {
+    /// Omitted when stored inside `ChainLedgerSnapshotRepr.accounts` (already the map key).
+    #[cbor(key = 1)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<AccountId>,
+    #[cbor(key = 2)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub credentials: BTreeMap<String, PasskeyCredentialRepr>,
+    #[cbor(key = 3)]
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pq_lock: bool,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub key_epoch: u64,
+    #[cbor(key = 5)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub tx_nonce: u64,
+    #[cbor(key = 6)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub locked_bond_uqtn: u64,
+    #[cbor(key = 7)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub delegated_uqtn: u64,
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub unbonding_uqtn: u64,
+    #[cbor(key = 9)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub unbond_unlock_height: u64,
+    #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub liquid_uqtn: u64,
+    #[cbor(key = 11)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub minted_gas: u64,
+    #[cbor(key = 12)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub received_gas: u64,
+    #[cbor(key = 13)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardian_account: Option<AccountId>,
+    #[cbor(key = 14)]
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_l2_signer: bool,
+    #[cbor(key = 24)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub randao_nonce: u64,
+    #[cbor(key = 25)]
+    #[serde(default, skip_serializing_if = "is_zero_bytes32")]
+    pub randao_commit: Bytes32,
+    #[cbor(key = 26)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub unbond_unlock_unix_ms: u64,
+    #[cbor(key = 27)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub locked_storage_gas: u64,
+    #[cbor(key = 28)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardian_policy_ref: Option<crate::qvsp::GuardianPolicyRef>,
+    #[cbor(key = 29)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_recovery: Option<Box<crate::qvsp::PendingAccountRecovery>>,
+    #[cbor(key = 30)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub recovery_frozen_until_unix_ms: u64,
+    #[cbor(key = 31)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stake_sheet: Option<Box<crate::stake::QtnStakeSheet>>,
+    #[cbor(key = 32)]
+    #[serde(default, skip_serializing_if = "crate::qvsp::zero")]
+    pub locked_governance_gas: u64,
+}
+
+impl AccountStateRepr {
+    pub fn for_store(acct: &AccountState) -> Self {
+        Self {
+            account_id: None,
+            credentials: acct
+                .credentials
+                .iter()
+                .map(|(cid, cred)| (cid.clone(), PasskeyCredentialRepr::for_map(cred, cid)))
+                .collect(),
+            pq_lock: acct.pq_lock,
+            key_epoch: acct.key_epoch,
+            tx_nonce: acct.tx_nonce,
+            locked_bond_uqtn: acct.locked_bond_uqtn,
+            delegated_uqtn: acct.delegated_uqtn,
+            unbonding_uqtn: acct.unbonding_uqtn,
+            unbond_unlock_height: acct.unbond_unlock_height,
+            liquid_uqtn: acct.liquid_uqtn,
+            minted_gas: acct.minted_gas,
+            received_gas: acct.received_gas,
+            guardian_account: acct.guardian_account,
+            guardian_policy_ref: acct.guardian_policy_ref,
+            pending_recovery: acct.pending_recovery.clone(),
+            recovery_frozen_until_unix_ms: acct.recovery_frozen_until_unix_ms,
+            is_l2_signer: acct.is_l2_signer,
+            randao_nonce: acct.randao_nonce,
+            randao_commit: acct.randao_commit,
+            unbond_unlock_unix_ms: acct.unbond_unlock_unix_ms,
+            stake_sheet: acct.stake_sheet.clone(),
+            locked_governance_gas: acct.locked_governance_gas,
+            locked_storage_gas: acct.locked_storage_gas,
+        }
+    }
+
+    pub fn into_account(self, key_account_id: AccountId) -> Result<AccountState, String> {
+        let mut credentials = BTreeMap::new();
+        for (cid, repr) in self.credentials {
+            let cred = repr.into_credential(cid.clone())?;
+            credentials.insert(cid, cred);
+        }
+        let account = AccountState {
+            account_id: self.account_id.unwrap_or(key_account_id),
+            credentials,
+            pq_lock: self.pq_lock,
+            key_epoch: self.key_epoch,
+            tx_nonce: self.tx_nonce,
+            locked_bond_uqtn: self.locked_bond_uqtn,
+            delegated_uqtn: self.delegated_uqtn,
+            unbonding_uqtn: self.unbonding_uqtn,
+            unbond_unlock_height: self.unbond_unlock_height,
+            liquid_uqtn: self.liquid_uqtn,
+            minted_gas: self.minted_gas,
+            received_gas: self.received_gas,
+            guardian_account: self.guardian_account,
+            guardian_policy_ref: self.guardian_policy_ref,
+            pending_recovery: self.pending_recovery.clone(),
+            recovery_frozen_until_unix_ms: self.recovery_frozen_until_unix_ms,
+            is_l2_signer: self.is_l2_signer,
+            randao_nonce: self.randao_nonce,
+            randao_commit: self.randao_commit,
+            unbond_unlock_unix_ms: self.unbond_unlock_unix_ms,
+            stake_sheet: self.stake_sheet,
+            locked_governance_gas: self.locked_governance_gas,
+            locked_storage_gas: self.locked_storage_gas,
+        };
+        account.check_projection()?;
+        Ok(account)
+    }
+}
+
+impl StableCodec for AccountState {
+    type Repr = AccountStateRepr;
+
+    fn to_repr(&self) -> Result<Self::Repr, String> {
+        self.check_projection()?;
+        let mut repr = AccountStateRepr::for_store(self);
+        repr.account_id = Some(self.account_id);
+        Ok(repr)
+    }
+
+    fn from_repr(repr: Self::Repr) -> Result<Self, String> {
+        let id = repr
+            .account_id
+            .ok_or_else(|| "AccountStateRepr missing account_id".to_string())?;
+        repr.into_account(id)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct CtCertRecordRepr {
+    #[cbor(key = 1)]
+    pub serial_bytes: ByteBuf,
+    #[cbor(key = 2)]
+    pub subject_dn: String,
+    #[cbor(key = 3)]
+    pub spki_sha256: Bytes32,
+    #[cbor(key = 4)]
+    pub logged_at_height: u64,
+    #[cbor(key = 5)]
+    pub updated_at_height: u64,
+    #[cbor(key = 6)]
+    pub expires_at_height: u64,
+    /// A reason paired with a call id marks a canceled registration.
+    #[cbor(key = 7)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_reason: Option<u8>,
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_call: Option<u64>,
+    #[cbor(key = 9)]
+    #[serde(default)]
+    pub expires_at_unix_secs: u64,
+}
+
+impl StableCodec for CtCertRecord {
+    type Repr = CtCertRecordRepr;
+
+    fn to_repr(&self) -> Result<Self::Repr, String> {
+        let revoked_reason = match self.status {
+            CertLifecycleStatus::Active | CertLifecycleStatus::PendingIssuance { .. } => None,
+            CertLifecycleStatus::Revoked { reason_code }
+            | CertLifecycleStatus::CanceledIssuance { reason_code, .. } => Some(reason_code),
+        };
+        Ok(CtCertRecordRepr {
+            serial_bytes: self.serial_bytes.clone(),
+            subject_dn: self.subject_dn.clone(),
+            spki_sha256: self.spki_sha256,
+            logged_at_height: self.logged_at_height,
+            updated_at_height: self.updated_at_height,
+            expires_at_height: self.expires_at_height,
+            revoked_reason,
+            pending_call: match self.status {
+                CertLifecycleStatus::PendingIssuance { call_id }
+                | CertLifecycleStatus::CanceledIssuance { call_id, .. } => Some(call_id),
+                _ => None,
+            },
+            expires_at_unix_secs: self.expires_at_unix_secs,
+        })
+    }
+
+    fn from_repr(repr: Self::Repr) -> Result<Self, String> {
+        let status = match (repr.revoked_reason, repr.pending_call) {
+            (None, None) => CertLifecycleStatus::Active,
+            (Some(reason_code), None) => CertLifecycleStatus::Revoked { reason_code },
+            (None, Some(call_id)) if call_id > 0 && call_id < 1 << 56 => {
+                CertLifecycleStatus::PendingIssuance { call_id }
+            }
+            (Some(reason_code), Some(call_id))
+                if call_id > 0
+                    && call_id < 1 << 56
+                    && crate::x509::SUBSCRIBER_REVOCATION_REASONS.contains(&reason_code) =>
+            {
+                CertLifecycleStatus::CanceledIssuance {
+                    call_id,
+                    reason_code,
+                }
+            }
+            _ => return Err("invalid pending CT status".into()),
+        };
+        Ok(Self {
+            serial_bytes: repr.serial_bytes,
+            subject_dn: repr.subject_dn,
+            spki_sha256: repr.spki_sha256,
+            logged_at_height: repr.logged_at_height,
+            updated_at_height: repr.updated_at_height,
+            expires_at_height: repr.expires_at_height,
+            status,
+            expires_at_unix_secs: repr.expires_at_unix_secs,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct CertRegistrySnapshotRepr {
+    #[cbor(key = 1)]
+    pub block_height: u64,
+    #[cbor(key = 2)]
+    pub expected_root: Bytes32,
+    #[cbor(key = 3)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub records: BTreeMap<Bytes32, CtCertRecordRepr>,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub revocation_dates: BTreeMap<Bytes32, String>,
+    #[cbor(key = 5)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mtc_entries: Vec<(u8, ByteBuf)>,
+    #[cbor(key = 6)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtc_store_state: Option<ByteBuf>,
+}
+
+impl StableCodec for CertRegistrySnapshot {
+    type Repr = CertRegistrySnapshotRepr;
+
+    fn to_repr(&self) -> Result<Self::Repr, String> {
+        let mut records = BTreeMap::new();
+        for (k, v) in &self.records {
+            records.insert(*k, v.to_repr()?);
+        }
+        Ok(CertRegistrySnapshotRepr {
+            block_height: self.block_height,
+            expected_root: self.expected_root,
+            records,
+            revocation_dates: self.revocation_dates.iter().cloned().collect(),
+            mtc_entries: self.mtc_entries.clone(),
+            mtc_store_state: self.mtc_store_state.clone(),
+        })
+    }
+
+    fn from_repr(repr: Self::Repr) -> Result<Self, String> {
+        let mut records = Vec::with_capacity(repr.records.len());
+        for (k, v) in repr.records {
+            records.push((k, CtCertRecord::from_repr(v)?));
+        }
+        Ok(Self {
+            block_height: repr.block_height,
+            expected_root: repr.expected_root,
+            records,
+            revocation_dates: repr.revocation_dates.into_iter().collect(),
+            mtc_entries: repr.mtc_entries,
+            mtc_store_state: repr.mtc_store_state,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct PkiBlockHeaderRepr {
+    #[cbor(key = 1)]
+    pub height: u64,
+    #[cbor(key = 2)]
+    pub smt_ct_state_root: Bytes32,
+    #[cbor(key = 3)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub active_certs: u64,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub revoked_certs: u64,
+}
+
+impl StableCodec for PkiBlockHeader {
+    type Repr = PkiBlockHeaderRepr;
+
+    fn to_repr(&self) -> Result<Self::Repr, String> {
+        Ok(PkiBlockHeaderRepr {
+            height: self.height,
+            smt_ct_state_root: self.smt_ct_state_root,
+            active_certs: self.active_certs as u64,
+            revoked_certs: self.revoked_certs as u64,
+        })
+    }
+
+    fn from_repr(repr: Self::Repr) -> Result<Self, String> {
+        Ok(Self {
+            height: repr.height,
+            smt_ct_state_root: repr.smt_ct_state_root,
+            active_certs: u64_to_usize(repr.active_certs, "active_certs")?,
+            revoked_certs: u64_to_usize(repr.revoked_certs, "revoked_certs")?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct FinalizedBlockSummaryRepr {
+    #[cbor(key = 1)]
+    pub chain_id: String,
+    #[cbor(key = 2)]
+    pub height: u64,
+    #[cbor(key = 3)]
+    pub header_hash: Bytes32,
+    #[cbor(key = 4)]
+    pub prev_block_hash: Bytes32,
+    #[cbor(key = 5)]
+    pub state_root: Bytes32,
+    #[cbor(key = 6)]
+    pub block_mmb_root: Bytes32,
+    #[cbor(key = 7)]
+    pub block_state_root: Bytes32,
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub tx_count: u64,
+    #[cbor(key = 9)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub gas_minted: u64,
+    #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub gas_consumed: u64,
+    #[cbor(key = 11)]
+    pub gas_mint_rate_uqtn: u64,
+    #[cbor(key = 12)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub total_gas_supply: u64,
+    #[cbor(key = 13)]
+    pub reserve_rate_uqtn: u64,
+    #[cbor(key = 14)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub gas_mint_burned_uqtn: u64,
+    #[cbor(key = 15)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub insurance_overflow_burned_uqtn: u64,
+    #[cbor(key = 16)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub burned_uqtn: u64,
+    #[cbor(key = 17)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub burn_recycled_uqtn: u64,
+    #[cbor(key = 18)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub validator_pool_uqtn: u64,
+    #[cbor(key = 19)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub signer_pool_uqtn: u64,
+    #[cbor(key = 20)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub archive_pool_uqtn: u64,
+    #[cbor(key = 21)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub treasury_pool_uqtn: u64,
+    #[cbor(key = 22)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub insurance_pool_uqtn: u64,
+    #[cbor(key = 23)]
+    pub total_supply_uqtn: u64,
+    #[cbor(key = 24)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cumulative_burned_uqtn: u64,
+    #[cbor(key = 25)]
+    pub finality_c_tilde: Bytes32,
+    #[cbor(key = 26)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub receipt_count: u64,
+    #[cbor(key = 27)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    #[cbor(key = 28)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub timestamp_unix_ms: u64,
+    #[cbor(key = 29)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub gas_refunded: u64,
+    #[cbor(key = 30)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub emission_slots: u64,
+    #[cbor(key = 31)]
+    #[serde(default, skip_serializing_if = "is_empty_bytes")]
+    pub ct_mmb_root: ByteBuf,
+    #[cbor(key = 32)]
+    #[serde(default, skip_serializing_if = "is_empty_bytes")]
+    pub system_ops_root: ByteBuf,
+    #[cbor(key = 33)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub system_op_kinds: Vec<String>,
+}
+
+impl StableCodec for FinalizedBlockSummary {
+    type Repr = FinalizedBlockSummaryRepr;
+
+    fn to_repr(&self) -> Result<Self::Repr, String> {
+        Ok(FinalizedBlockSummaryRepr {
+            chain_id: self.chain_id.clone(),
+            height: self.height,
+            header_hash: decode_hex_array::<32>(&self.header_hash_hex, "header_hash_hex")?,
+            prev_block_hash: decode_hex_array::<32>(
+                &self.prev_block_hash_hex,
+                "prev_block_hash_hex",
+            )?,
+            state_root: decode_hex_array::<32>(&self.state_root_hex, "state_root_hex")?,
+            block_mmb_root: decode_hex_array::<32>(
+                &self.block_mmb_root_hex,
+                "block_mmb_root_hex",
+            )?,
+            block_state_root: decode_hex_array::<32>(
+                &self.block_state_root_hex,
+                "block_state_root_hex",
+            )?,
+            tx_count: self.tx_count as u64,
+            gas_minted: self.gas_minted,
+            gas_consumed: self.gas_consumed,
+            gas_mint_rate_uqtn: self.gas_mint_rate_uqtn,
+            total_gas_supply: self.total_gas_supply,
+            reserve_rate_uqtn: self.reserve_rate_uqtn,
+            gas_mint_burned_uqtn: self.gas_mint_burned_uqtn,
+            insurance_overflow_burned_uqtn: self.insurance_overflow_burned_uqtn,
+            burned_uqtn: self.burned_uqtn,
+            burn_recycled_uqtn: self.burn_recycled_uqtn,
+            validator_pool_uqtn: self.validator_pool_uqtn,
+            signer_pool_uqtn: self.signer_pool_uqtn,
+            archive_pool_uqtn: self.archive_pool_uqtn,
+            treasury_pool_uqtn: self.treasury_pool_uqtn,
+            insurance_pool_uqtn: self.insurance_pool_uqtn,
+            total_supply_uqtn: self.total_supply_uqtn,
+            cumulative_burned_uqtn: self.cumulative_burned_uqtn,
+            finality_c_tilde: decode_hex_array::<32>(
+                &self.finality_c_tilde_hex,
+                "finality_c_tilde_hex",
+            )?,
+            receipt_count: self.receipt_count as u64,
+            note: self.note.clone(),
+            timestamp_unix_ms: self.timestamp_unix_ms,
+            gas_refunded: self.gas_refunded,
+            emission_slots: self.emission_slots,
+            ct_mmb_root: ByteBuf::from(
+                hex::decode(&self.ct_mmb_root_hex)
+                    .map_err(|_| "invalid ct_mmb_root_hex".to_string())?,
+            ),
+            system_ops_root: ByteBuf::from(
+                hex::decode(&self.system_ops_root_hex)
+                    .map_err(|_| "invalid system_ops_root_hex".to_string())?,
+            ),
+            system_op_kinds: self.system_op_kinds.clone(),
+        })
+    }
+
+    fn from_repr(repr: Self::Repr) -> Result<Self, String> {
+        Ok(Self {
+            chain_id: repr.chain_id,
+            height: repr.height,
+            header_hash_hex: hex::encode(*repr.header_hash),
+            prev_block_hash_hex: hex::encode(*repr.prev_block_hash),
+            state_root_hex: hex::encode(*repr.state_root),
+            block_mmb_root_hex: hex::encode(*repr.block_mmb_root),
+            block_state_root_hex: hex::encode(*repr.block_state_root),
+            tx_count: u64_to_usize(repr.tx_count, "tx_count")?,
+            gas_minted: repr.gas_minted,
+            gas_consumed: repr.gas_consumed,
+            gas_mint_rate_uqtn: repr.gas_mint_rate_uqtn,
+            total_gas_supply: repr.total_gas_supply,
+            reserve_rate_uqtn: repr.reserve_rate_uqtn,
+            gas_mint_burned_uqtn: repr.gas_mint_burned_uqtn,
+            insurance_overflow_burned_uqtn: repr.insurance_overflow_burned_uqtn,
+            burned_uqtn: repr.burned_uqtn,
+            burn_recycled_uqtn: repr.burn_recycled_uqtn,
+            validator_pool_uqtn: repr.validator_pool_uqtn,
+            signer_pool_uqtn: repr.signer_pool_uqtn,
+            archive_pool_uqtn: repr.archive_pool_uqtn,
+            treasury_pool_uqtn: repr.treasury_pool_uqtn,
+            insurance_pool_uqtn: repr.insurance_pool_uqtn,
+            total_supply_uqtn: repr.total_supply_uqtn,
+            cumulative_burned_uqtn: repr.cumulative_burned_uqtn,
+            finality_c_tilde_hex: hex::encode(*repr.finality_c_tilde),
+            receipt_count: u64_to_usize(repr.receipt_count, "receipt_count")?,
+            note: repr.note,
+            timestamp_unix_ms: repr.timestamp_unix_ms,
+            gas_refunded: repr.gas_refunded,
+            emission_slots: repr.emission_slots,
+            ct_mmb_root_hex: hex::encode(&repr.ct_mmb_root),
+            system_ops_root_hex: hex::encode(&repr.system_ops_root),
+            system_op_kinds: repr.system_op_kinds,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct AggregatedVetKdShareRepr {
+    /// Tight 30-bit/coeff packed `u_sum` (`8 * 960 = 7,680 B`).
+    #[cbor(key = 1)]
+    pub u_sum_packed: ByteBuf,
+    /// Tight 30-bit/coeff packed `v_sum` (`84 * 960 = 80,640 B`).
+    #[cbor(key = 2)]
+    pub v_sum_packed: ByteBuf,
+    /// Number of encrypted shares summed (`1..=31`).
+    #[cbor(key = 3)]
+    pub share_count: u32,
+}
+
+impl StableCodec for AggregatedEncryptedVetKdShare {
+    type Repr = AggregatedVetKdShareRepr;
+
+    fn to_repr(&self) -> Result<Self::Repr, String> {
+        self.validate()?;
+        Ok(AggregatedVetKdShareRepr {
+            u_sum_packed: self.u_sum_packed.clone(),
+            v_sum_packed: self.v_sum_packed.clone(),
+            share_count: self.share_count,
+        })
+    }
+
+    fn from_repr(repr: Self::Repr) -> Result<Self, String> {
+        let s = Self {
+            u_sum_packed: repr.u_sum_packed,
+            v_sum_packed: repr.v_sum_packed,
+            share_count: repr.share_count,
+        };
+        s.validate()?;
+        Ok(s)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct QueuedThresholdSyscallRepr {
+    /// `1` = `VetKdDerive`, `2` = `ThresholdX509Sign`.
+    #[cbor(key = 1)]
+    pub kind: u8,
+    #[cbor(key = 2)]
+    pub call_id: u64,
+    #[cbor(key = 3)]
+    pub enqueued_height: u64,
+    #[cbor(key = 4)]
+    pub caller_account: AccountId,
+    #[cbor(key = 5)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforced_scope: Option<String>,
+    #[cbor(key = 6)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    #[cbor(key = 7)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ciphertext: Option<PqVetKdCiphertext>,
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tpk: Option<PqTransportPublicKey>,
+    #[cbor(key = 9)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signer_quorum: Vec<NodeId>,
+    #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_be: Option<ByteBuf>,
+    #[cbor(key = 11)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tbs_der: Option<ByteBuf>,
+    #[cbor(key = 12)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub paid_gas: u64,
+    #[cbor(key = 13)]
+    pub execution: Option<crate::threshold::PendingSyscallEntry>,
+    #[cbor(key = 14)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_guard_deps: Vec<ByteArray<32>>,
+}
+
+impl StableCodec for QueuedThresholdSyscall {
+    type Repr = QueuedThresholdSyscallRepr;
+
+    fn to_repr(&self) -> Result<Self::Repr, String> {
+        match self {
+            Self::VetKdDerive {
+                app_guard_deps,
+                call_id,
+                enqueued_height,
+                caller_account,
+                enforced_scope,
+                identity,
+                ciphertext,
+                tpk,
+                paid_gas,
+                execution,
+            } => Ok(QueuedThresholdSyscallRepr {
+                kind: 1,
+                app_guard_deps: app_guard_deps.clone(),
+                call_id: *call_id,
+                enqueued_height: *enqueued_height,
+                caller_account: *caller_account,
+                enforced_scope: Some(enforced_scope.clone()),
+                identity: Some(identity.clone()),
+                ciphertext: ciphertext.clone(),
+                tpk: Some(tpk.clone()),
+                signer_quorum: Vec::new(),
+                serial_be: None,
+                tbs_der: None,
+                paid_gas: *paid_gas,
+                execution: execution.clone(),
+            }),
+            Self::ThresholdX509Sign {
+                call_id,
+                enqueued_height,
+                caller_account,
+                signer_quorum,
+                serial_be,
+                tbs_der,
+                paid_gas,
+                execution,
+            } => Ok(QueuedThresholdSyscallRepr {
+                kind: 2,
+                app_guard_deps: vec![],
+                call_id: *call_id,
+                enqueued_height: *enqueued_height,
+                caller_account: *caller_account,
+                enforced_scope: None,
+                identity: None,
+                ciphertext: None,
+                tpk: None,
+                signer_quorum: signer_quorum.clone(),
+                serial_be: Some(serial_be.clone()),
+                tbs_der: Some(tbs_der.clone()),
+                paid_gas: *paid_gas,
+                execution: execution.clone(),
+            }),
+        }
+    }
+
+    fn from_repr(repr: Self::Repr) -> Result<Self, String> {
+        match repr.kind {
+            1 => Ok(Self::VetKdDerive {
+                app_guard_deps: repr.app_guard_deps,
+                call_id: repr.call_id,
+                enqueued_height: repr.enqueued_height,
+                caller_account: repr.caller_account,
+                enforced_scope: repr
+                    .enforced_scope
+                    .ok_or("VetKdDerive missing enforced_scope")?,
+                identity: repr.identity.ok_or("VetKdDerive missing identity")?,
+                ciphertext: repr.ciphertext,
+                tpk: repr.tpk.ok_or("VetKdDerive missing tpk")?,
+                paid_gas: repr.paid_gas,
+                execution: repr.execution,
+            }),
+            2 if repr.app_guard_deps.is_empty() => Ok(Self::ThresholdX509Sign {
+                call_id: repr.call_id,
+                enqueued_height: repr.enqueued_height,
+                caller_account: repr.caller_account,
+                signer_quorum: repr.signer_quorum,
+                serial_be: repr.serial_be.ok_or("ThresholdX509Sign missing serial_be")?,
+                tbs_der: repr.tbs_der.ok_or("ThresholdX509Sign missing tbs_der")?,
+                paid_gas: repr.paid_gas,
+                execution: repr.execution,
+            }),
+            other => Err(format!("unknown QueuedThresholdSyscall kind {}", other)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct ThresholdSyscallReceiptRepr {
+    /// `1` = `VetKdDerived`, `2` = `X509CertificateIssued`.
+    #[cbor(key = 1)]
+    pub kind: u8,
+    #[cbor(key = 2)]
+    pub call_id: u64,
+    #[cbor(key = 3)]
+    pub completed_height: u64,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforced_scope: Option<String>,
+    #[cbor(key = 5)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    #[cbor(key = 6)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregated_share: Option<AggregatedVetKdShareRepr>,
+    #[cbor(key = 7)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_bytes: Option<ByteBuf>,
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_der: Option<ByteBuf>,
+    #[cbor(key = 9)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winning_slot: Option<u64>,
+    #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_account: Option<AccountId>,
+    #[cbor(key = 11)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[cbor(key = 12)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub refunded_gas: u64,
+    #[cbor(key = 13)]
+    pub debited_account: Option<AccountId>,
+    #[cbor(key = 16)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_epoch: Option<crate::chain_kernel::VetKdDeliveryEpoch>,
+}
+
+impl StableCodec for ThresholdSyscallReceipt {
+    type Repr = ThresholdSyscallReceiptRepr;
+
+    fn to_repr(&self) -> Result<Self::Repr, String> {
+        match self {
+            Self::Expired {
+                call_id,
+                completed_height,
+                caller_account,
+                debited_account,
+                refunded_gas,
+            } => Ok(ThresholdSyscallReceiptRepr {
+                kind: 5,
+                call_id: *call_id,
+                completed_height: *completed_height,
+                enforced_scope: None,
+                identity: None,
+                aggregated_share: None,
+                delivery_epoch: None,
+                serial_bytes: None,
+                cert_der: None,
+                winning_slot: None,
+                caller_account: Some(*caller_account),
+                debited_account: Some(*debited_account),
+                error: None,
+                refunded_gas: *refunded_gas,
+            }),
+            Self::CommitteeTestPassed {
+                call_id,
+                completed_height,
+                proof,
+            } => Ok(ThresholdSyscallReceiptRepr {
+                kind: 6,
+                call_id: *call_id,
+                completed_height: *completed_height,
+                cert_der: Some(proof.to_vec().into()),
+                enforced_scope: None,
+                identity: None,
+                aggregated_share: None,
+                delivery_epoch: None,
+                serial_bytes: None,
+                winning_slot: None,
+                caller_account: None,
+                debited_account: None,
+                error: None,
+                refunded_gas: 0,
+            }),
+            Self::CrlPublished {
+                call_id,
+                completed_height,
+                crl,
+                signature,
+            } => Ok(ThresholdSyscallReceiptRepr {
+                debited_account: None,
+                kind: 4,
+                call_id: *call_id,
+                completed_height: *completed_height,
+                enforced_scope: None,
+                identity: None,
+                aggregated_share: None,
+                delivery_epoch: None,
+                serial_bytes: None,
+                cert_der: Some(ByteBuf::from(
+                    cbor2::to_canonical_vec(&(crl, signature)).map_err(|e| e.to_string())?,
+                )),
+                winning_slot: None,
+                caller_account: None,
+                error: None,
+                refunded_gas: 0,
+            }),
+            Self::VetKdDerived {
+                call_id,
+                completed_height,
+                enforced_scope,
+                identity,
+                aggregated_share,
+                delivery_epoch,
+            } => Ok(ThresholdSyscallReceiptRepr {
+                delivery_epoch: *delivery_epoch,
+                debited_account: None,
+                kind: 1,
+                call_id: *call_id,
+                completed_height: *completed_height,
+                enforced_scope: Some(enforced_scope.clone()),
+                identity: Some(identity.clone()),
+                aggregated_share: Some(aggregated_share.to_repr()?),
+                serial_bytes: None,
+                cert_der: None,
+                winning_slot: None,
+                caller_account: None,
+                error: None,
+                refunded_gas: 0,
+            }),
+            Self::X509CertificateIssued {
+                call_id,
+                completed_height,
+                serial_hex,
+                cert_der,
+                winning_slot,
+            } => Ok(ThresholdSyscallReceiptRepr {
+                debited_account: None,
+                kind: 2,
+                call_id: *call_id,
+                completed_height: *completed_height,
+                enforced_scope: None,
+                identity: None,
+                aggregated_share: None,
+                delivery_epoch: None,
+                serial_bytes: Some(decode_hex_buf(serial_hex, "receipt.serial_hex")?),
+                cert_der: Some(cert_der.clone()),
+                winning_slot: Some(*winning_slot as u64),
+                caller_account: None,
+                error: None,
+                refunded_gas: 0,
+            }),
+            Self::SyscallFailed {
+                call_id,
+                completed_height,
+                caller_account,
+                debited_account,
+                error,
+                refunded_gas,
+            } => Ok(ThresholdSyscallReceiptRepr {
+                debited_account: Some(*debited_account),
+                kind: 3,
+                call_id: *call_id,
+                completed_height: *completed_height,
+                enforced_scope: None,
+                identity: None,
+                aggregated_share: None,
+                delivery_epoch: None,
+                serial_bytes: None,
+                cert_der: None,
+                winning_slot: None,
+                caller_account: Some(*caller_account),
+                error: Some(error.clone()),
+                refunded_gas: *refunded_gas,
+            }),
+        }
+    }
+
+    fn from_repr(repr: Self::Repr) -> Result<Self, String> {
+        if let Some(epoch) = repr.delivery_epoch {
+            epoch.validate()?;
+            if repr.kind != 1
+                || repr.aggregated_share.as_ref().map(|a| a.share_count)
+                    != Some(u32::from(epoch.threshold))
+            {
+                return Err("INVALID_VETKD_RECEIPT_CONTEXT".into());
+            }
+        }
+        match repr.kind {
+            6 => Ok(Self::CommitteeTestPassed {
+                call_id: repr.call_id,
+                completed_height: repr.completed_height,
+                proof: ByteArray::new(
+                    repr.cert_der
+                        .ok_or("missing test proof")?
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| "wrong test digest length")?,
+                ),
+            }),
+            5 => Ok(Self::Expired {
+                call_id: repr.call_id,
+                completed_height: repr.completed_height,
+                caller_account: repr.caller_account.ok_or("missing caller")?,
+                debited_account: repr.debited_account.ok_or("missing payer")?,
+                refunded_gas: repr.refunded_gas,
+            }),
+            4 => {
+                let (crl, signature): (crate::orders::CrlOrder, ByteBuf) =
+                    rta_zk::threshold::decode(&repr.cert_der.ok_or("no CRL receipt")?, 8192)?;
+                if signature.len() != crate::ring::SIG_BYTES {
+                    return Err("wrong CRL signature length".into());
+                }
+                Ok(Self::CrlPublished {
+                    call_id: repr.call_id,
+                    completed_height: repr.completed_height,
+                    crl,
+                    signature,
+                })
+            }
+            1 => Ok(Self::VetKdDerived {
+                delivery_epoch: repr.delivery_epoch,
+                call_id: repr.call_id,
+                completed_height: repr.completed_height,
+                enforced_scope: repr
+                    .enforced_scope
+                    .ok_or("VetKdDerived missing enforced_scope")?,
+                identity: repr.identity.ok_or("VetKdDerived missing identity")?,
+                aggregated_share: AggregatedEncryptedVetKdShare::from_repr(
+                    repr.aggregated_share
+                        .ok_or("VetKdDerived missing aggregated_share")?,
+                )?,
+            }),
+            2 => Ok(Self::X509CertificateIssued {
+                call_id: repr.call_id,
+                completed_height: repr.completed_height,
+                serial_hex: hex::encode(
+                    repr.serial_bytes
+                        .ok_or("X509CertificateIssued missing serial_bytes")?,
+                ),
+                cert_der: repr
+                    .cert_der
+                    .ok_or("X509CertificateIssued missing cert_der")?,
+                winning_slot: u64_to_usize(
+                    repr.winning_slot
+                        .ok_or("X509CertificateIssued missing winning_slot")?,
+                    "winning_slot",
+                )?,
+            }),
+            3 => Ok(Self::SyscallFailed {
+                debited_account: repr.debited_account.ok_or("missing payer")?,
+                call_id: repr.call_id,
+                completed_height: repr.completed_height,
+                caller_account: repr
+                    .caller_account
+                    .ok_or("SyscallFailed missing caller_account")?,
+                error: repr.error.ok_or("SyscallFailed missing error")?,
+                refunded_gas: repr.refunded_gas,
+            }),
+            other => Err(format!("unknown ThresholdSyscallReceipt kind {}", other)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct GasRateStateRepr {
+    #[cbor(key = 1)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub window_index: u64,
+    #[cbor(key = 2)]
+    pub mint_rate_uqtn: u64,
+    #[cbor(key = 3)]
+    pub target_gas_per_window: u64,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub window_gas_minted: u64,
+    #[cbor(key = 5)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub window_gas_consumed: u64,
+    #[cbor(key = 6)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub reserve_epoch: u64,
+    #[cbor(key = 7)]
+    pub reserve_rate_uqtn: u64,
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub window_open_height: u64,
+}
+
+impl StableCodec for GasRateState {
+    type Repr = GasRateStateRepr;
+
+    fn to_repr(&self) -> Result<Self::Repr, String> {
+        Ok(GasRateStateRepr {
+            window_index: self.window_index,
+            mint_rate_uqtn: self.mint_rate_uqtn,
+            target_gas_per_window: self.target_gas_per_window,
+            window_gas_minted: self.window_gas_minted,
+            window_gas_consumed: self.window_gas_consumed,
+            reserve_epoch: self.reserve_epoch,
+            reserve_rate_uqtn: self.reserve_rate_uqtn,
+            window_open_height: self.window_open_height,
+        })
+    }
+
+    fn from_repr(repr: Self::Repr) -> Result<Self, String> {
+        Ok(Self {
+            window_index: repr.window_index,
+            mint_rate_uqtn: repr.mint_rate_uqtn,
+            target_gas_per_window: repr.target_gas_per_window,
+            window_gas_minted: repr.window_gas_minted,
+            window_gas_consumed: repr.window_gas_consumed,
+            reserve_epoch: repr.reserve_epoch,
+            reserve_rate_uqtn: repr.reserve_rate_uqtn,
+            window_open_height: repr.window_open_height,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct EmissionEmaStateRepr {
+    #[cbor(key = 1)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub ema_epoch: u64,
+    #[cbor(key = 2)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub epoch_burned_uqtn: u64,
+    #[cbor(key = 3)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub ema_daily_burned_uqtn: u64,
+}
+
+impl StableCodec for EmissionEmaState {
+    type Repr = EmissionEmaStateRepr;
+
+    fn to_repr(&self) -> Result<Self::Repr, String> {
+        Ok(EmissionEmaStateRepr {
+            ema_epoch: self.ema_epoch,
+            epoch_burned_uqtn: self.epoch_burned_uqtn,
+            ema_daily_burned_uqtn: self.ema_daily_burned_uqtn,
+        })
+    }
+
+    fn from_repr(repr: Self::Repr) -> Result<Self, String> {
+        Ok(Self {
+            ema_epoch: repr.ema_epoch,
+            epoch_burned_uqtn: repr.epoch_burned_uqtn,
+            ema_daily_burned_uqtn: repr.ema_daily_burned_uqtn,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct ChainLedgerSnapshotRepr {
+    #[cbor(key = 1)]
+    pub chain_id: String,
+    #[cbor(key = 2)]
+    pub height: u64,
+    #[cbor(key = 3)]
+    pub total_liquid_and_locked_supply_uqtn: u64,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cumulative_burned_uqtn: u64,
+    #[cbor(key = 5)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cumulative_slashed_uqtn: u64,
+    #[cbor(key = 6)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub accounts: BTreeMap<AccountId, AccountStateRepr>,
+    #[cbor(key = 7)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegations: Vec<(AccountId, AccountId, u64)>,
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cert_owners: BTreeMap<ByteBuf, AccountId>,
+    #[cbor(key = 9)]
+    pub smt_snapshot: CertRegistrySnapshotRepr,
+    #[cbor(key = 10)]
+    pub next_call_id: u64,
+    #[cbor(key = 32)]
+    pub threshold_accounting: crate::threshold::Accounting,
+    #[cbor(key = 33)]
+    pub threshold_history: crate::threshold_history::History,
+    #[cbor(key = 11)]
+    pub next_bundle_id: u64,
+    #[cbor(key = 12)]
+    pub last_block_header_hash: Bytes32,
+    #[cbor(key = 13)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block_summaries: Vec<FinalizedBlockSummaryRepr>,
+    #[cbor(key = 14)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub completed_receipts: BTreeMap<u64, ThresholdSyscallReceiptRepr>,
+    #[cbor(key = 15)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_syscalls: Vec<QueuedThresholdSyscallRepr>,
+    #[cbor(key = 16)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub total_gas_supply: u64,
+    #[cbor(key = 17)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cumulative_gas_minted: u64,
+    #[cbor(key = 18)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cumulative_gas_consumed: u64,
+    #[cbor(key = 19)]
+    pub gas_rate: GasRateStateRepr,
+    #[cbor(key = 20)]
+    pub emission_ema: EmissionEmaStateRepr,
+    #[cbor(key = 21)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reserve_rate_votes: BTreeMap<AccountId, u64>,
+    #[cbor(key = 22)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cumulative_gas_refunded: u64,
+    /// On-chain identity registry (`identity_uri -> {1 owner, 2 record_key, 3 registered_height,
+    /// 4 updated_height}`).
+    #[cbor(key = 23)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub identity_registry: BTreeMap<String, IdentityRegistration>,
+    /// Wall-clock slot genesis in UNIX ms (`0` = manual clock).
+    #[cbor(key = 24)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub clock_genesis_unix_ms: u64,
+    #[cbor(key = 25)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub last_block_timestamp_ms: u64,
+    /// Staking reward ledger (`{1 pending, 2 validator_carry, 3 signer_carry}`).
+    #[cbor(key = 26)]
+    #[serde(default)]
+    pub staking_rewards: StakingRewardLedger,
+    /// Gateway system-operation journal awaiting the next block.
+    #[cbor(key = 27)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_system_ops: Vec<SystemOp>,
+    /// Consumed on-chain `dACME` attestation digests (`digest -> expires_at_height`, pruned on expiry).
+    #[cbor(key = 28)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub used_dacme_attestations: BTreeMap<ByteArray<32>, u64>,
+    /// On-chain registered L2 threshold signers (`AccountId -> L2SignerRegistration`).
+    #[cbor(key = 29)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub l2_signers: BTreeMap<AccountId, L2SignerRegistration>,
+    /// On-chain threshold committee epoch & resharing state per key slot.
+    #[cbor(key = 30)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub committee_epochs: BTreeMap<ThresholdKeySlot, CommitteeEpochState>,
+    /// Replay-protection set of already-slashed `(key_slot, bundle_id, slot_idx, culprit)` tuples.
+    #[cbor(key = 31)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub processed_fraud_proofs: Vec<(ThresholdKeySlot, u64, u32, AccountId)>,
+    #[cbor(key = 34)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub genesis_unix_ms: u64,
+    #[cbor(key = 35)]
+    #[serde(default, skip_serializing_if = "is_zero_bytes32")]
+    pub fast_beacon: Bytes32,
+    #[cbor(key = 36)]
+    #[serde(default, skip_serializing_if = "is_zero_bytes32")]
+    pub latest_strong_beacon: Bytes32,
+    #[cbor(key = 37)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub latest_strong_beacon_round: u64,
+    #[cbor(key = 38)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub beacon_window_blocks: u64,
+    #[cbor(key = 39)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beacon_buffer: Vec<BeaconSeedCommitmentRecord>,
+    #[cbor(key = 40)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beacon_entries: Vec<BeaconNamespaceEntry>,
+    #[cbor(key = 41)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beacon_l1_validators: Vec<AccountId>,
+    #[cbor(key = 42)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub beacon_window_slots: u64,
+    #[cbor(key = 43)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub active_beacon_round_start_height: u64,
+    #[cbor(key = 44)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub active_beacon_round_start_slot: u64,
+    #[cbor(key = 45)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub header_log_peaks: Vec<Bytes32>,
+    #[cbor(key = 46)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub header_log_tree_size: u64,
+    #[cbor(key = 47)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_beacon_batch_id: Option<u64>,
+    #[cbor(key = 48)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vetkd_masters: Vec<crate::state_delta::VetKdMasterRecord>,
+    #[cbor(key = 49)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vetkd_directory: Option<crate::state_delta::VetKdDirectorySummary>,
+    #[cbor(key = 50)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qvsp: Option<crate::qvsp::QvspEconomics>,
+    #[cbor(key = 51)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_rows: Vec<ByteBuf>,
+    #[cbor(key = 52)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub g0_cutover: Option<Box<crate::stake::StakeCutover>>,
+    #[cbor(key = 53)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stake_rows: Vec<ByteBuf>,
+    #[cbor(key = 54)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub governed_dacme: Option<crate::qvsp::DacmeRoster>,
+}
+
+impl StableCodec for ChainLedgerSnapshot {
+    type Repr = ChainLedgerSnapshotRepr;
+
+    fn to_repr(&self) -> Result<Self::Repr, String> {
+        let mut block_summaries = Vec::with_capacity(self.block_summaries.len());
+        for s in &self.block_summaries {
+            block_summaries.push(s.to_repr()?);
+        }
+        let mut completed_receipts = BTreeMap::new();
+        for (id, r) in &self.completed_receipts {
+            completed_receipts.insert(*id, r.to_repr()?);
+        }
+        let mut pending_syscalls = Vec::with_capacity(self.pending_syscalls.len());
+        for c in &self.pending_syscalls {
+            pending_syscalls.push(c.to_repr()?);
+        }
+        Ok(ChainLedgerSnapshotRepr {
+            chain_id: self.chain_id.clone(),
+            height: self.height,
+            total_liquid_and_locked_supply_uqtn: self.total_liquid_and_locked_supply_uqtn,
+            cumulative_burned_uqtn: self.cumulative_burned_uqtn,
+            cumulative_slashed_uqtn: self.cumulative_slashed_uqtn,
+            accounts: self
+                .accounts
+                .iter()
+                .map(|a| (a.account_id, AccountStateRepr::for_store(a)))
+                .collect(),
+            delegations: self.delegations.clone(),
+            cert_owners: self.cert_owners.iter().cloned().collect(),
+            smt_snapshot: self.smt_snapshot.to_repr()?,
+            next_call_id: self.next_call_id,
+            threshold_accounting: self.threshold_accounting.clone(),
+            threshold_history: self.threshold_history.clone(),
+            next_bundle_id: self.next_bundle_id,
+            last_block_header_hash: self.last_block_header_hash,
+            block_summaries,
+            completed_receipts,
+            pending_syscalls,
+            total_gas_supply: self.total_gas_supply,
+            cumulative_gas_minted: self.cumulative_gas_minted,
+            cumulative_gas_consumed: self.cumulative_gas_consumed,
+            gas_rate: self.gas_rate.to_repr()?,
+            emission_ema: self.emission_ema.to_repr()?,
+            reserve_rate_votes: self.reserve_rate_votes.iter().cloned().collect(),
+            cumulative_gas_refunded: self.cumulative_gas_refunded,
+            identity_registry: self.identity_registry.iter().cloned().collect(),
+            clock_genesis_unix_ms: self.clock_genesis_unix_ms,
+            last_block_timestamp_ms: self.last_block_timestamp_ms,
+            staking_rewards: self.staking_rewards.clone(),
+            pending_system_ops: self.pending_system_ops.clone(),
+            used_dacme_attestations: self.used_dacme_attestations.iter().cloned().collect(),
+            l2_signers: self.l2_signers.iter().cloned().collect(),
+            committee_epochs: self.committee_epochs.iter().cloned().collect(),
+            processed_fraud_proofs: self.processed_fraud_proofs.clone(),
+            genesis_unix_ms: self.genesis_unix_ms,
+            fast_beacon: self.fast_beacon,
+            latest_strong_beacon: self.latest_strong_beacon,
+            latest_strong_beacon_round: self.latest_strong_beacon_round,
+            beacon_window_blocks: self.beacon_window_blocks,
+            beacon_buffer: self.beacon_buffer.clone(),
+            beacon_entries: self.beacon_entries.clone(),
+            beacon_l1_validators: self.beacon_l1_validators.clone(),
+            beacon_window_slots: self.beacon_window_slots,
+            active_beacon_round_start_height: self.active_beacon_round_start_height,
+            active_beacon_round_start_slot: self.active_beacon_round_start_slot,
+            header_log_peaks: self.header_log_peaks.clone(),
+            header_log_tree_size: self.header_log_tree_size,
+            active_beacon_batch_id: self.active_beacon_batch_id,
+            vetkd_masters: self.vetkd_masters.clone(),
+            vetkd_directory: self.vetkd_directory.clone(),
+            qvsp: self.qvsp,
+            g0_cutover: self.g0_cutover.clone(),
+            stake_rows: self.stake_rows.clone(),
+            governed_dacme: self.governed_dacme.clone(),
+            app_rows: self.app_rows.clone(),
+        })
+    }
+
+    fn from_repr(repr: Self::Repr) -> Result<Self, String> {
+        let mut accounts = Vec::with_capacity(repr.accounts.len());
+        for (id, a) in repr.accounts {
+            accounts.push(a.into_account(id)?);
+        }
+        let mut block_summaries = Vec::with_capacity(repr.block_summaries.len());
+        for s in repr.block_summaries {
+            block_summaries.push(FinalizedBlockSummary::from_repr(s)?);
+        }
+        let mut completed_receipts = Vec::with_capacity(repr.completed_receipts.len());
+        for (id, r) in repr.completed_receipts {
+            completed_receipts.push((id, ThresholdSyscallReceipt::from_repr(r)?));
+        }
+        let mut pending_syscalls = Vec::with_capacity(repr.pending_syscalls.len());
+        for c in repr.pending_syscalls {
+            pending_syscalls.push(QueuedThresholdSyscall::from_repr(c)?);
+        }
+        Ok(Self {
+            chain_id: repr.chain_id,
+            height: repr.height,
+            total_liquid_and_locked_supply_uqtn: repr.total_liquid_and_locked_supply_uqtn,
+            cumulative_burned_uqtn: repr.cumulative_burned_uqtn,
+            cumulative_slashed_uqtn: repr.cumulative_slashed_uqtn,
+            accounts,
+            delegations: repr.delegations,
+            cert_owners: repr.cert_owners.into_iter().collect(),
+            smt_snapshot: CertRegistrySnapshot::from_repr(repr.smt_snapshot)?,
+            next_call_id: repr.next_call_id,
+            threshold_accounting: repr.threshold_accounting,
+            threshold_history: repr.threshold_history,
+            next_bundle_id: repr.next_bundle_id,
+            last_block_header_hash: repr.last_block_header_hash,
+            block_summaries,
+            completed_receipts,
+            pending_syscalls,
+            total_gas_supply: repr.total_gas_supply,
+            cumulative_gas_minted: repr.cumulative_gas_minted,
+            cumulative_gas_consumed: repr.cumulative_gas_consumed,
+            gas_rate: GasRateState::from_repr(repr.gas_rate)?,
+            emission_ema: EmissionEmaState::from_repr(repr.emission_ema)?,
+            reserve_rate_votes: repr.reserve_rate_votes.into_iter().collect(),
+            cumulative_gas_refunded: repr.cumulative_gas_refunded,
+            identity_registry: repr.identity_registry.into_iter().collect(),
+            clock_genesis_unix_ms: repr.clock_genesis_unix_ms,
+            last_block_timestamp_ms: repr.last_block_timestamp_ms,
+            staking_rewards: repr.staking_rewards,
+            pending_system_ops: repr.pending_system_ops,
+            used_dacme_attestations: repr.used_dacme_attestations.into_iter().collect(),
+            l2_signers: repr.l2_signers.into_iter().collect(),
+            committee_epochs: repr.committee_epochs.into_iter().collect(),
+            processed_fraud_proofs: repr.processed_fraud_proofs,
+            genesis_unix_ms: repr.genesis_unix_ms,
+            fast_beacon: repr.fast_beacon,
+            latest_strong_beacon: repr.latest_strong_beacon,
+            latest_strong_beacon_round: repr.latest_strong_beacon_round,
+            beacon_window_blocks: repr.beacon_window_blocks,
+            beacon_buffer: repr.beacon_buffer,
+            beacon_entries: repr.beacon_entries,
+            beacon_l1_validators: repr.beacon_l1_validators,
+            beacon_window_slots: repr.beacon_window_slots,
+            active_beacon_round_start_height: repr.active_beacon_round_start_height,
+            active_beacon_round_start_slot: repr.active_beacon_round_start_slot,
+            header_log_peaks: repr.header_log_peaks,
+            header_log_tree_size: repr.header_log_tree_size,
+            active_beacon_batch_id: repr.active_beacon_batch_id,
+            vetkd_masters: repr.vetkd_masters,
+            vetkd_directory: repr.vetkd_directory,
+            qvsp: repr.qvsp,
+            g0_cutover: repr.g0_cutover,
+            stake_rows: repr.stake_rows,
+            governed_dacme: repr.governed_dacme,
+            app_rows: repr.app_rows,
+        })
+    }
+}
+
+// =============================================================================
+// 4. ACME Metadata & Gateway Snapshot (`<data_dir>/state.cbor`)
+// =============================================================================
+
+#[cfg(any(test, feature = "standalone-gateway"))]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct AcmeAccountMetaRepr {
+    #[cbor(key = 1)]
+    pub active_cred_id: String,
+    #[cbor(key = 2)]
+    pub thumbprint: String,
+    #[cbor(key = 3)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contacts: Vec<String>,
+    /// `None` = `Valid`, `Some(1)` = `Deactivated`.
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u8>,
+    #[cbor(key = 5)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sponsor_id: Option<String>,
+}
+
+#[cfg(any(test, feature = "standalone-gateway"))]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct AcmeOrderRepr {
+    #[cbor(key = 1)]
+    pub account_id: AccountId,
+    #[cbor(key = 2)]
+    pub domains: Vec<String>,
+    #[cbor(key = 3)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uri_sans: Vec<String>,
+    #[cbor(key = 4)]
+    pub profile_name: String,
+    #[cbor(key = 5)]
+    pub status: String,
+    #[cbor(key = 6)]
+    pub expires_rfc3339: String,
+    #[cbor(key = 7)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authz_ids: Vec<String>,
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_id: Option<String>,
+    #[cbor(key = 9)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_serial: Option<ByteBuf>,
+    #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ari_cert_id: Option<String>,
+}
+
+#[cfg(any(test, feature = "standalone-gateway"))]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct SignedNodeAcmeAttestationRepr {
+    #[cbor(key = 1)]
+    pub node_id: NodeId,
+    #[cbor(key = 2)]
+    pub order_id: String,
+    #[cbor(key = 3)]
+    pub domain: String,
+    #[cbor(key = 4)]
+    pub verified_key_auth: String,
+    #[cbor(key = 5)]
+    pub node_sig: ByteBuf,
+}
+
+#[cfg(any(test, feature = "standalone-gateway"))]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct AcmeAuthzRepr {
+    #[cbor(key = 1)]
+    pub order_id: String,
+    #[cbor(key = 2)]
+    pub account_id: AccountId,
+    #[cbor(key = 3)]
+    pub domain: String,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub wildcard: bool,
+    #[cbor(key = 5)]
+    pub status: String,
+    #[cbor(key = 6)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_chall_id: Option<String>,
+    #[cbor(key = 7)]
+    pub dns_chall_id: String,
+    #[cbor(key = 8)]
+    pub token: String,
+    #[cbor(key = 9)]
+    pub http_chall_status: String,
+    #[cbor(key = 10)]
+    pub dns_chall_status: String,
+    #[cbor(key = 11)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attestations: Vec<SignedNodeAcmeAttestationRepr>,
+    #[cbor(key = 12)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub caa_checked_unix: u64,
+}
+
+#[cfg(any(test, feature = "standalone-gateway"))]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct CertAriMetaRepr {
+    #[cbor(key = 1)]
+    pub serial_be: ByteBuf,
+    #[cbor(key = 2)]
+    pub cert_id: String,
+    #[cbor(key = 3)]
+    pub ari_cert_id: String,
+    #[cbor(key = 4)]
+    pub profile_name: String,
+    #[cbor(key = 5)]
+    pub not_before_unix: u64,
+    #[cbor(key = 6)]
+    pub not_after_unix: u64,
+    #[cbor(key = 7)]
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub revoked: bool,
+}
+
+#[cfg(any(test, feature = "standalone-gateway"))]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct GatewaySnapshotRepr {
+    #[cbor(key = 1)]
+    pub schema_version: u32,
+    #[cbor(key = 2)]
+    pub root_cert_der: ByteBuf,
+    #[cbor(key = 3)]
+    pub ica_cert_der: ByteBuf,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "is_empty_bytes")]
+    pub latest_crl_der: ByteBuf,
+    #[cbor(key = 6)]
+    pub mtc_window_id: u64,
+    #[cbor(key = 7)]
+    pub next_vetkd_session: u64,
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sponsor_accounts: BTreeMap<String, AccountId>,
+// Keys 9/10 (gateway-local ICCSA index/owners) retired in schema 7: identities live in the
+    // on-chain identity registry (`chain_snapshot`, ledger key 23).
+    #[cbor(key = 11)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<PkiBlockHeaderRepr>,
+    #[cbor(key = 12)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub accounts: BTreeMap<AccountId, AcmeAccountMetaRepr>,
+    #[cbor(key = 13)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub orders: BTreeMap<String, AcmeOrderRepr>,
+    #[cbor(key = 14)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub authzs: BTreeMap<String, AcmeAuthzRepr>,
+    /// `chall_id -> (authz_id, kind_code)` where `1 = "http-01"`, `2 = "dns-01"`.
+    #[cbor(key = 15)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub chall_to_authz: BTreeMap<String, (String, u8)>,
+    /// Stores only leaf X.509 DER bytes (`~6 KB`) instead of repeated 3-cert PEM chains (`~24 KB`).
+    /// Reconstructed on load using `ica_cert_der` + `root_cert_der`.
+    #[cbor(key = 16)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub issued_certs_leaf_der: BTreeMap<String, ByteBuf>,
+    #[cbor(key = 17)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cert_id_to_account: BTreeMap<String, AccountId>,
+    #[cbor(key = 18)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cert_ari_meta: Vec<CertAriMetaRepr>,
+    #[cbor(key = 19)]
+    pub chain_snapshot: ChainLedgerSnapshotRepr,
+    /// Last issued CRL number (RFC 5280 §5.2.3 strict monotonicity across restarts/clock steps).
+    #[cbor(key = 20)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub last_crl_number: u64,
+    /// `thisUpdate` (UNIX s) of `latest_crl_der`, avoiding redundant re-signs across restarts.
+    #[cbor(key = 21)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub crl_this_update_unix: u64,
+    /// Persisted IETF PLANTS MTC order metadata (Standalone + Landmark-Relative assembly).
+    #[cbor(key = 22)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issued_mtc_certs: Vec<IssuedMtcCertMeta>,
+    /// Persisted per-track last Landmark promotion timestamp (`M05`, `M06`).
+    #[cbor(key = 23)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mtc_last_landmark_unix: Vec<(crate::mtc_plants::MtcCaTrack, u64)>,
+    /// Persisted settled MTC orders awaiting idempotent post-settlement checkpoint/DER completion (`M13`).
+    #[cbor(key = 24)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_settled_mtc_orders: Vec<SettledMtcOrderProgress>,
+}
+
+#[cfg(any(test, feature = "standalone-gateway"))]
+fn encode_chall_kind(kind: &str) -> Result<u8, String> {
+    match kind {
+        "http-01" => Ok(1),
+        "dns-01" => Ok(2),
+        other => Err(format!("unknown ACME challenge kind '{}'", other)),
+    }
+}
+
+#[cfg(any(test, feature = "standalone-gateway"))]
+fn decode_chall_kind(code: u8) -> Result<String, String> {
+    match code {
+        1 => Ok("http-01".to_string()),
+        2 => Ok("dns-01".to_string()),
+        other => Err(format!("unknown ACME challenge kind code {}", other)),
+    }
+}
+
+#[cfg(any(test, feature = "standalone-gateway"))]
+impl StableCodec for GatewayPersistentSnapshot {
+    type Repr = GatewaySnapshotRepr;
+
+    fn to_repr(&self) -> Result<Self::Repr, String> {
+        let mut blocks = Vec::with_capacity(self.blocks.len());
+        for b in &self.blocks {
+            blocks.push(b.to_repr()?);
+        }
+
+        let accounts = self
+            .accounts
+            .iter()
+            .map(|a| {
+                let status = match a.status {
+                    AcmeAccountStatus::Valid => None,
+                    AcmeAccountStatus::Deactivated => Some(1),
+                };
+                (
+                    a.account_id,
+                    AcmeAccountMetaRepr {
+                        active_cred_id: a.active_cred_id.clone(),
+                        thumbprint: a.thumbprint.clone(),
+                        contacts: a.contacts.clone(),
+                        status,
+                        sponsor_id: a.sponsor_id.clone(),
+                    },
+                )
+            })
+            .collect();
+
+        let mut orders = BTreeMap::new();
+        for o in &self.orders {
+            let cert_serial = match &o.cert_serial_hex {
+                Some(h) => Some(decode_hex_buf(h, "order.cert_serial_hex")?),
+                None => None,
+            };
+            orders.insert(
+                o.order_id.clone(),
+                AcmeOrderRepr {
+                    account_id: o.account_id,
+                    domains: o.domains.clone(),
+                    uri_sans: o.uri_sans.clone(),
+                    profile_name: o.profile_name.clone(),
+                    status: o.status.clone(),
+                    expires_rfc3339: o.expires_rfc3339.clone(),
+                    authz_ids: o.authz_ids.clone(),
+                    cert_id: o.cert_id.clone(),
+                    cert_serial,
+                    ari_cert_id: o.ari_cert_id.clone(),
+                },
+            );
+        }
+
+        let mut authzs = BTreeMap::new();
+        for a in &self.authzs {
+            let mut attestations = Vec::with_capacity(a.attestations.len());
+            for att in &a.attestations {
+                attestations.push(SignedNodeAcmeAttestationRepr {
+                    node_id: att.node_id,
+                    order_id: att.order_id.clone(),
+                    domain: att.domain.clone(),
+                    verified_key_auth: att.verified_key_auth.clone(),
+                    node_sig: decode_hex_buf(&att.node_sig_hex, "attestation.node_sig_hex")?,
+                });
+            }
+            authzs.insert(
+                a.authz_id.clone(),
+                AcmeAuthzRepr {
+                    order_id: a.order_id.clone(),
+                    account_id: a.account_id,
+                    domain: a.domain.clone(),
+                    wildcard: a.wildcard,
+                    status: a.status.clone(),
+                    http_chall_id: a.http_chall_id.clone(),
+                    dns_chall_id: a.dns_chall_id.clone(),
+                    token: a.token.clone(),
+                    http_chall_status: a.http_chall_status.clone(),
+                    dns_chall_status: a.dns_chall_status.clone(),
+                    attestations,
+                    caa_checked_unix: a.caa_checked_unix,
+                },
+            );
+        }
+
+        let mut chall_to_authz = BTreeMap::new();
+        for (cid, (aid, kind)) in &self.chall_to_authz {
+            chall_to_authz.insert(cid.clone(), (aid.clone(), encode_chall_kind(kind)?));
+        }
+
+        let mut issued_certs_leaf_der = BTreeMap::new();
+        for (cert_id, pem_chain) in &self.issued_certs_pem_chain {
+            let (label, leaf_der) = from_pem(pem_chain)
+                .map_err(|e| format!("extract leaf DER for cert '{}': {}", cert_id, e))?;
+            if label != "CERTIFICATE" {
+                return Err(format!(
+                    "unexpected PEM label '{}' for cert '{}' (expected CERTIFICATE)",
+                    label, cert_id
+                ));
+            }
+            issued_certs_leaf_der.insert(cert_id.clone(), ByteBuf::from(leaf_der));
+        }
+
+        let cert_ari_meta = self
+            .cert_ari_meta
+            .iter()
+            .map(|m| CertAriMetaRepr {
+                serial_be: m.serial_be.clone(),
+                cert_id: m.cert_id.clone(),
+                ari_cert_id: m.ari_cert_id.clone(),
+                profile_name: m.profile_name.clone(),
+                not_before_unix: m.not_before_unix,
+                not_after_unix: m.not_after_unix,
+                revoked: m.revoked,
+            })
+            .collect();
+
+        Ok(GatewaySnapshotRepr {
+            schema_version: self.schema_version,
+            root_cert_der: self.root_cert_der.clone(),
+            ica_cert_der: self.ica_cert_der.clone(),
+            latest_crl_der: self.latest_crl_der.clone(),
+            mtc_window_id: self.mtc_window_id,
+            next_vetkd_session: self.next_vetkd_session,
+            sponsor_accounts: self.sponsor_accounts.iter().cloned().collect(),
+            blocks,
+            accounts,
+            orders,
+            authzs,
+            chall_to_authz,
+            issued_certs_leaf_der,
+            cert_id_to_account: self.cert_id_to_account.iter().cloned().collect(),
+            cert_ari_meta,
+            chain_snapshot: self.chain_snapshot.to_repr()?,
+            last_crl_number: self.last_crl_number,
+            crl_this_update_unix: self.crl_this_update_unix,
+            issued_mtc_certs: self.issued_mtc_certs.clone(),
+            mtc_last_landmark_unix: self.mtc_last_landmark_unix.clone(),
+            pending_settled_mtc_orders: self.pending_settled_mtc_orders.clone(),
+        })
+    }
+
+    fn from_repr(repr: Self::Repr) -> Result<Self, String> {
+        let mut blocks = Vec::with_capacity(repr.blocks.len());
+        for b in repr.blocks {
+            blocks.push(PkiBlockHeader::from_repr(b)?);
+        }
+
+        let mut accounts = Vec::with_capacity(repr.accounts.len());
+        for (account_id, a) in repr.accounts {
+            let status = match a.status {
+                None => AcmeAccountStatus::Valid,
+                Some(1) => AcmeAccountStatus::Deactivated,
+                Some(other) => return Err(format!("unknown ACME account status code {}", other)),
+            };
+            accounts.push(AcmeAccountMeta {
+                account_id,
+                active_cred_id: a.active_cred_id,
+                thumbprint: a.thumbprint,
+                contacts: a.contacts,
+                status,
+                sponsor_id: a.sponsor_id,
+            });
+        }
+
+        let orders = repr
+            .orders
+            .into_iter()
+            .map(|(order_id, o)| AcmeOrder {
+                order_id,
+                account_id: o.account_id,
+                domains: o.domains,
+                uri_sans: o.uri_sans,
+                profile_name: o.profile_name,
+                status: o.status,
+                expires_rfc3339: o.expires_rfc3339,
+                authz_ids: o.authz_ids,
+                cert_id: o.cert_id,
+                cert_serial_hex: o.cert_serial.map(|s| hex::encode(&s)),
+                ari_cert_id: o.ari_cert_id,
+            })
+            .collect();
+
+        let authzs = repr
+            .authzs
+            .into_iter()
+            .map(|(authz_id, a)| AcmeAuthz {
+                authz_id,
+                order_id: a.order_id,
+                account_id: a.account_id,
+                domain: a.domain,
+                wildcard: a.wildcard,
+                status: a.status,
+                http_chall_id: a.http_chall_id,
+                dns_chall_id: a.dns_chall_id,
+                token: a.token,
+                http_chall_status: a.http_chall_status,
+                dns_chall_status: a.dns_chall_status,
+                attestations: a
+                    .attestations
+                    .into_iter()
+                    .map(|att| SignedNodeAcmeAttestation {
+                        node_id: att.node_id,
+                        order_id: att.order_id,
+                        domain: att.domain,
+                        verified_key_auth: att.verified_key_auth,
+                        node_sig_hex: hex::encode(&att.node_sig),
+                    })
+                    .collect(),
+                caa_checked_unix: a.caa_checked_unix,
+            })
+            .collect();
+
+        let mut chall_to_authz = Vec::with_capacity(repr.chall_to_authz.len());
+        for (cid, (aid, code)) in repr.chall_to_authz {
+            chall_to_authz.push((cid, (aid, decode_chall_kind(code)?)));
+        }
+
+        let ica_pem = to_pem("CERTIFICATE", &repr.ica_cert_der);
+        let root_pem = to_pem("CERTIFICATE", &repr.root_cert_der);
+        let mtc_cert_ids: std::collections::BTreeSet<&str> = repr
+            .issued_mtc_certs
+            .iter()
+            .map(|m| m.cert_id.as_str())
+            .collect();
+        let issued_certs_pem_chain = repr
+            .issued_certs_leaf_der
+            .into_iter()
+            .map(|(cert_id, leaf_der)| {
+                let chain_pem = if mtc_cert_ids.contains(cert_id.as_str()) {
+                    to_pem("CERTIFICATE", &leaf_der)
+                } else {
+                    format!(
+                        "{}{}{}",
+                        to_pem("CERTIFICATE", &leaf_der),
+                        ica_pem,
+                        root_pem
+                    )
+                };
+                (cert_id, chain_pem)
+            })
+            .collect();
+
+        let cert_ari_meta = repr
+            .cert_ari_meta
+            .into_iter()
+            .map(|m| CertAriMeta {
+                serial_be: m.serial_be,
+                cert_id: m.cert_id,
+                ari_cert_id: m.ari_cert_id,
+                profile_name: m.profile_name,
+                not_before_unix: m.not_before_unix,
+                not_after_unix: m.not_after_unix,
+                revoked: m.revoked,
+            })
+            .collect();
+
+        Ok(Self {
+            schema_version: repr.schema_version,
+            root_cert_der: repr.root_cert_der,
+            ica_cert_der: repr.ica_cert_der,
+            latest_crl_der: repr.latest_crl_der,
+            mtc_window_id: repr.mtc_window_id,
+            next_vetkd_session: repr.next_vetkd_session,
+            sponsor_accounts: repr.sponsor_accounts.into_iter().collect(),
+            blocks,
+            accounts,
+            orders,
+            authzs,
+            chall_to_authz,
+            issued_certs_pem_chain,
+            cert_id_to_account: repr.cert_id_to_account.into_iter().collect(),
+            cert_ari_meta,
+            chain_snapshot: ChainLedgerSnapshot::from_repr(repr.chain_snapshot)?,
+            last_crl_number: repr.last_crl_number,
+            crl_this_update_unix: repr.crl_this_update_unix,
+            issued_mtc_certs: repr.issued_mtc_certs,
+            mtc_last_landmark_unix: repr.mtc_last_landmark_unix,
+            pending_settled_mtc_orders: repr.pending_settled_mtc_orders,
+        })
+    }
+}

@@ -1,14 +1,14 @@
-# QuantumTrust Network 统一 `AccountId` 设计规范
+# Rootance 统一 `AccountId` 设计规范
 
 **[English](account-id-design.md) | [简体中文](account-id-design.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议与密码学蓝图](blueprint.zh-CN.md) · [门限 ML-DSA-65](threshold-mldsa65.zh-CN.md) · [PQ-vetKD](pq-vetkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [API 参考](api-reference.md)
 
-本文档是 **QuantumTrust `AccountId`** 的唯一权威规范（`qtn-core`）。
+本文档是 **Rootance `AccountId`** 的唯一权威规范（`rta-core`）。
 
 ---
 
 ## 1. 概述与核心不变量
 
-QuantumTrust 在全协议栈使用**单一、统一的 16 字节 `AccountId`**，覆盖 L1 PoS-BFT 账本状态、Passkey 交易、ACME v2（`kid`）、`PQ-ICCSA`、`PQ-vetKD`、证书归属、验证者委托、恢复守护者、收益池与 CLI 工具。
+Rootance 在全协议栈使用**单一、统一的 16 字节 `AccountId`**，覆盖 L1 PoS-BFT 账本状态、Passkey 交易、ACME v2（`kid`）、`PQ-ICCSA`、`PQ-vetKD`、证书归属、验证者委托、恢复守护者、收益池与 CLI 工具。
 
 协议强制保证以下 6 条核心不变量：
 
@@ -230,7 +230,7 @@ flowchart LR
 
 ### 5.1 链上 `AccountState`（唯一事实来源）
 
-存于 `QuantumTrustChain.accounts: BTreeMap<AccountId, AccountState>` 并提交至统一状态根（`state_root`）下的 `QTN-STATE-V8|ACCT|` 命名空间，轻客户端可据此针对已终局区块校验单个账户的存在性或不存在性（`GET /chain/account/{id}/proof`、`qtn-cli verify account-proof`）：
+存于 `QuantumTrustChain.accounts: BTreeMap<AccountId, AccountState>` 并提交至统一状态根（`state_root`）下的 `QTN-STATE-V8|ACCT|` 命名空间，轻客户端可据此针对已终局区块校验单个账户的存在性或不存在性（`GET /chain/account/{id}/proof`、`rta-cli verify account-proof`）：
 
 - **身份与认证**：`account_id`（`AccountId`）、`credentials`（`BTreeMap<cred_id, PasskeyCredential>`）、`pq_lock`（`bool`，不可逆量子棘轮，开启后同时在 L1 交易与 ACME 网关永久禁止 `ES256`）、`key_epoch`（`u64`）、`tx_nonce`（`u64`）、`guardian_account`（`Option<AccountId>`，非自身、非保留区）。
 - **四态资金、分层质押与 `RANDAO` 状态（`1 QTN = 1_000_000 uQTN`）**：`liquid_uqtn`、`locked_bond_uqtn`、`delegated_uqtn`、`unbonding_uqtn` + `unbond_unlock_unix_ms`（CBOR key `26`，按 BFT 物理时钟强制执行的解锁毫秒时间戳；无墙钟快照回退 `unbond_unlock_height`）、`is_l2_signer: bool`（CBOR key `14`：L1 验证与委托解押冷却期 **14 天**，L2 门限-HSM 签名者自质押解押冷却期 **28 天**），以及提案者无状态种子 `RANDAO` 字段 `randao_nonce: u64`（key `24`）+ `randao_commit: [u8; 32]`（key `25`）。
@@ -271,7 +271,7 @@ flowchart LR
 
 ```mermaid
 sequenceDiagram
-    participant U as Client / qtn-cli / Certbot
+    participant U as Client / rta-cli / Certbot
     participant G as 统一 HTTP 网关
     participant K as QuantumTrustChain 内核
 
@@ -354,11 +354,11 @@ sequenceDiagram
 | `QTN-WIRE-SLOT-MASK-DIGEST-V1\|` | `WireSlotMaskOpening::canonical_digest()`（争议槽位掩码揭示） |
 | `QTN-RESHARE-SELFTEST-V1\|` | `compute_reshare_selftest_digest()`（Epoch 激活自检消息摘要） |
 | `QTN-VETKD-SELFTEST-ATTEST-V1\|` | `VetKdSelfTestAttestation` 成员 `ML-DSA-65` 共签载荷（上下文 `qtn-vetkd-selftest-v1`） |
-| `QTN-RESHARE-AEAD-KEY-V1\|` | `ML-KEM-768` 子份额 `ChaCha20-Poly1305` AEAD 密钥派生（`crates/qtn-zk`） |
+| `QTN-RESHARE-AEAD-KEY-V1\|` | `ML-KEM-768` 子份额 `ChaCha20-Poly1305` AEAD 密钥派生（`crates/rta-zk`） |
 | `QTN-OFFLINE-AEAD-KEY-21\|` | 离线投递密钥，绑定会话、接收者密钥指纹、共享密钥及 KEM 密文 |
 | `QTN-RESHARE-SUBSHARE-AAD-V2\|` | `ML-KEM-768` 子份额 AEAD 关联数据，绑定 `(rotation_id, slot, epoch, dealer, receiver, D_{i,j})` |
-| `QTN-ZK-RESHARE-DEAL-FS-V2\|` | Plonky3 `ReshareDealAir` Fiat-Shamir 挑战种子（`crates/qtn-zk`） |
-| `QTN-ZK-RESHARE-ACC-FS-V2\|` | Plonky3 `ReshareAccAir` Fiat-Shamir 挑战种子（`crates/qtn-zk`） |
+| `QTN-ZK-RESHARE-DEAL-FS-V2\|` | Plonky3 `ReshareDealAir` Fiat-Shamir 挑战种子（`crates/rta-zk`） |
+| `QTN-ZK-RESHARE-ACC-FS-V2\|` | Plonky3 `ReshareAccAir` Fiat-Shamir 挑战种子（`crates/rta-zk`） |
 | `QTN-ZK-SIGN-DISPUTE-FS-V1\|` | Plonky3 `SignDisputeAir` Fiat-Shamir 挑战种子（承诺 `C_Q` 后派生） |
 | `QTN-ZK-FS-XOF-V1\|` | `FsChallengeStream` SHA3-256 计数器模式 XOF（31-bit `KoalaBear` 5 次扩域 $\mathbb{F}_{p^5}$ 与格环挑战采样） |
 | `QSHR` / `QSUB` / `QNON` / `QSGQ` / `QVTR` / `QVPT` / `QVEX` | 4 字节 `ascii_tag4` `Poseidon2KoalaBear<16>` 域标签（`poseidon.rs`），分别对应 $C_i^{(e)}$、$D_{i,j}$、$Y_i^{(b,s)}$、$C_Q$ 以及 Module-MP12 `PQ-vetKD` 陷门、扰动与提取承诺 |
@@ -406,22 +406,22 @@ sequenceDiagram
 
 ```bash
 # 生成标准账户密钥（derivation_nonce = "0"）
-qtn-cli keygen --alg mldsa65 --out ./alice.json
+rta-cli keygen --alg mldsa65 --out ./alice.json
 
 # 生成密钥并并行挖取靓号 AccountId
-qtn-cli keygen --alg mldsa65 --prefix PANDA --out ./alice.json
+rta-cli keygen --alg mldsa65 --prefix PANDA --out ./alice.json
 
 # 为已有密钥文件重挖靓号（保留原私钥）
-qtn-cli vanity --key ./alice.json --prefix PANDA --ignore-case --threads 16
+rta-cli vanity --key ./alice.json --prefix PANDA --ignore-case --threads 16
 
 # 零私钥外包挖矿（仅传公钥）
-qtn-cli vanity --alg mldsa65 --pubkey <hex> --prefix PANDA
+rta-cli vanity --alg mldsa65 --pubkey <hex> --prefix PANDA
 
 # 查询账户（'-' 开头 ID 可用 --id=... 传入）
-qtn-cli account --id=PANDAx...w
+rta-cli account --id=PANDAx...w
 
 # 赞助并链上注册新账户（自动签发强制 COSE_Sign1 PoP）
-qtn-cli tx register-account --key ./sponsor.json --new-key ./alice.json --bond 10 --liquid 2 --pq-lock --cbor
+rta-cli tx register-account --key ./sponsor.json --new-key ./alice.json --bond 10 --liquid 2 --pq-lock --cbor
 ```
 
-`qtn-cli` 密钥文件记录 `account_id`（22 字符 Base64URL）与 `derivation_nonce`（规范十进制 `u128` 字符串）；ACME `kid` 始终确定性表示为 `{base_url}/acme/acct/{account_id}`。
+`rta-cli` 密钥文件记录 `account_id`（22 字符 Base64URL）与 `derivation_nonce`（规范十进制 `u128` 字符串）；ACME `kid` 始终确定性表示为 `{base_url}/acme/acct/{account_id}`。

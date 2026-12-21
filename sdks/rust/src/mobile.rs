@@ -2,7 +2,7 @@
 //! bytes. The application entry point returns public site material.
 use crate::pqii::{SiteContext, SiteMaterial};
 use fips204::traits::SerDes;
-use qtn_core::chain_kernel::AccountId;
+use rta_core::chain_kernel::AccountId;
 use zeroize::Zeroizing;
 
 #[derive(uniffi::Record)]

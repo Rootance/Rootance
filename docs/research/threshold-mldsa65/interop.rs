@@ -1,10 +1,10 @@
-use qtn_core::bitsliced_mpc::{FqShamirContext, SHAMIR_SUBFIELD_PLANES};
-use qtn_core::ring::Q;
+use rta_core::bitsliced_mpc::{FqShamirContext, SHAMIR_SUBFIELD_PLANES};
+use rta_core::ring::Q;
 use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
-// The linked qtn_core uses the normal backend. This second instance of
+// The linked rta_core uses the normal backend. This second instance of
 // the same stream source uses only the RustCrypto software backend.
-#[path = "../../../crates/qtn-core/src/bitsliced_mpc/prss.rs"]
+#[path = "../../../crates/rta-core/src/bitsliced_mpc/prss.rs"]
 mod prss;
 fn main() {
     use aes_native::cipher::{BlockCipherEncrypt, KeyInit};

@@ -30,7 +30,7 @@
 
 | 阶段 | 核验方式 |
 | --- | --- |
-| ICA 与根 | 门限分别为 9/13 和 11/16。每包 16 槽（`qtn_zk::threshold::SLOTS = 16`，下标 `0..15`），账本校验签名清单、覆盖一致的投递回执与唯一执行锁。后续批次沿用锁定的发送者和 MPC 成员。 |
+| ICA 与根 | 门限分别为 9/13 和 11/16。每包 16 槽（`rta_zk::threshold::SLOTS = 16`，下标 `0..15`），账本校验签名清单、覆盖一致的投递回执与唯一执行锁。后续批次沿用锁定的发送者和 MPC 成员。 |
 | 私有拒绝采样 | 接收方核验发送者签名、消息摘要、密文路径及解密后的承诺。正常投递的 STARK 为 0 字节。位切片电路检查进位包络和 FIPS 204 条件。开放胜出槽需要全员签署 `OpenWinner`，独立验签成功后再收集至少门限份 `ReleaseAck`。 |
 | vetKD | 每次授权都消耗一次主密钥用量，中止不退。上限为 2²⁰。尝试号 0–4 占用会话编号的高字节。签名者核验扰动池容量界（`slot_id < capacity`）、运行主动安全不经意 `SampleG`（`mp12_mpc.rs`, `sample_g_draws = 1`）并投递稠密三元 Ring-LWE 传输盲化份额（乐观正常路径 `0` STARK，交付后挑战争议按需触发 `58` 查询 Proven Johnson-Bound `112 × 4,096` `VetKdExtractShareAir`，单帧上限 `<= 384 KiB`），见证者核验 36 对掩码并签发聚合回执。L1 核验见证签名与系数规范性。 |
 | 归责 | 缺失消息、正常拒绝采样、超时均免罚。历史记录将签名头、投递重演、证明不匹配和成对争议绑定到事发届。成对争议只揭示该次会话种子及其派生证明。 |
@@ -41,7 +41,7 @@
 
 - 每名 MPC 参与者均须签署 `LockSelection`，绑定发送者、成员及回执根。仅凭 `DeliveryReady` 无权改组。缺席时可由委员会法定人数提前关闭尝试，下轮必须重新授权并使用新材料。投递沉默、交点不一致和轮换超时不能单独证明欺诈。
 - 签名原文与历史输入均可复核时，成员签署的坏编码、错误证明形状、份额或 nonce 承诺不符可归责。`InvalidVetKdShareProof` 另验证订单输入摘要和输出。举报人换字节、错锚或验证器内部出错均不能处罚。成对版本与届次独立。
-- Track A 只允许 DNS 服务器证书。Track B 的客户端 TLS 可仅含 URI，双用途 mTLS 仍需 DNS。每个 DNS SAN、SPIFFE 或 did:web 主机均需独立的域名证明。qtn:// 限本人，标识字节及路径保留大小写。签名端核对同根身份包含或排除证明，交付时条件更新并以原因 4 撤销原绑定。邮箱控制权未验证时拒绝签发。
+- Track A 只允许 DNS 服务器证书。Track B 的客户端 TLS 可仅含 URI，双用途 mTLS 仍需 DNS。每个 DNS SAN、SPIFFE 或 did:web 主机均需独立的域名证明。rta:// 限本人，标识字节及路径保留大小写。签名端核对同根身份包含或排除证明，交付时条件更新并以原因 4 撤销原绑定。邮箱控制权未验证时拒绝签发。
 - 入池先取不可变快照，锁外验证，写回时复核快照。转发者不能替代签名。已验回执优先于待关闭命令。提案在字节上限内合并试算最多 32 条命令和 8 笔网关订单，冲突时有界拆分。每个订单每块仍最多一个决定。
 - 历史表与到期索引共享不可变树节点，按 `(until, id)` 增量清理。密钥库按槽和收件人加密，WAL 同步后方可消费。已预留包重启作废。争议种子仅响应有签名、路径匹配的投诉，随终局检查点到期或换届清理。磁盘旧副本和备份的物理擦除仍需验证。
 
@@ -125,7 +125,7 @@
 
 ## 分布式仪式与签名进程
 
-1. 每个成员在自己的空目录执行 `qtn-signer --init-vault`。只交换节点编号、认证公钥、传输公钥和地址。所有成员核对同一份规范 CBOR `Network`。`Plan.width = 0` 要求届内全员参加 DKG，`key` 为新仪式标识。非零宽度要求已经装入对应签发密钥，`key` 为签发密钥标识，`number` 为递增包号。参考[可运行示例](../crates/qtn-node/examples/offline_ceremony.rs)。
+1. 每个成员在自己的空目录执行 `rta-signer --init-vault`。只交换节点编号、认证公钥、传输公钥和地址。所有成员核对同一份规范 CBOR `Network`。`Plan.width = 0` 要求届内全员参加 DKG，`key` 为新仪式标识。非零宽度要求已经装入对应签发密钥，`key` 为签发密钥标识，`number` 为递增包号。参考[可运行示例](../crates/rta-node/examples/offline_ceremony.rs)。
 2. 在各自机器上执行 `--ceremony PLAN.cbor --vault-dir DIR`。双向 ML-KEM 随机量和 ML-DSA 身份签名绑定本次连接。帧按方向使用独立的 ChaCha20-Poly1305 密钥、递增轮号和转录本上下文。升次投递再按接收者加密。先完成双向认证，首轮 MPC 前同步启动日志，揭示联合挑战前同步冻结根。vetKD 双方先承诺各自贡献，再定向交换开口。所有参与者核对折叠、多项式关系和每份绑定证明。每个节点只把自己的份额和必要的委员会内部数据写入密钥库。
 3. 在独立核对创世摘要后执行 `--endorse-genesis FILE --expect-digest HEX --vault-dir DIR`。持份者匹配本地仪式、所有同槽密钥、承诺和配对根，持久化单一选择并输出 `GenesisMember` 票。验证者和在线工作进程仍须核验完整 `PublicGenesis` 和各角色联署。
 4. 使用 `--worker --vault-dir DIR --chain-id ID --genesis FILE --validators PK@IP:PORT,...`，签名 MPC 另需本地 `--mpc-peers PEERS.cbor`。仅明确指定 `--dev` 才允许 4–63 个环回验证者。通过[私有管道](api-reference.md#63-local-holder-interface)派发任务。每个节点独立向固定验证者请求签名报告并核验终局和同根证明。长时间证明生成后再次取证。调度端只能看到签署的结果和定向密文。
@@ -141,9 +141,9 @@ DKG 仍用随机平方生成短秘密。预签名包联合采样 20,480 个符�
 每个角色单独运行一个协调器。每份 JSON 配置列出本地 worker 的 `node_id`、`vault_dir`、`passphrase_file`、`genesis`、`chain_id`、`validators`，签名与 vetKD 直连均需 `mpc_peers`。各进程独占自己的密钥库。配置文件使用不同的可写路径，重启时保留旁边的 `.driver` 待提交目录。
 
 ```sh
-qtn-signer --driver --validator-rpc "$RPC" --worker-specs vetkd.json
-qtn-signer --driver --validator-rpc "$RPC" --worker-specs ica.json --slot ica --issuer-jobs ica/
-qtn-signer --driver --validator-rpc "$RPC" --worker-specs root.json --slot root --issuer-jobs root/
+rta-signer --driver --validator-rpc "$RPC" --worker-specs vetkd.json
+rta-signer --driver --validator-rpc "$RPC" --worker-specs ica.json --slot ica --issuer-jobs ica/
+rta-signer --driver --validator-rpc "$RPC" --worker-specs root.json --slot root --issuer-jobs root/
 ```
 
 建批采用联合托管。一个驱动器需要访问全部成员的本地工作进程和口令文件。各自仅持有一份密钥的独立驱动器无法跨主机联合建批。全员签署接收回执及掩码校验回执后，清单签名和揭示只需达到门限。Unix 上驱动目录和新命令文件分别使用 0700 和 0600 权限。
@@ -162,7 +162,7 @@ qtn-signer --driver --validator-rpc "$RPC" --worker-specs root.json --slot root 
 
 补池先按终局锚点校验旧树，再将每个保留槽位的公开数据分别按旧树和新树的位置重新验算。遗漏未消费槽位会导致整批被拒。旧版槽位也只在验证后写盘。
 
-离线调度方按尝试提供规范 CBOR [IssuerJob](../crates/qtn-node/src/worker_rpc.rs)，文件名为 `<call_id>-<attempt>.cbor`，从 0 开始。内容包括已确认的授权 ID、有序持有人、全部 16 个公开槽叶、dACME 见证及适用的冻结 CRL 条目。持有人数至少达到门限。驱动器把在线持有人按编号排序，以 `(call_id + attempt) mod live_count` 为起点循环选足门限人数，再按编号排序，整包固定使用该组。下次分配优先处理 CRL。
+离线调度方按尝试提供规范 CBOR [IssuerJob](../crates/rta-node/src/worker_rpc.rs)，文件名为 `<call_id>-<attempt>.cbor`，从 0 开始。内容包括已确认的授权 ID、有序持有人、全部 16 个公开槽叶、dACME 见证及适用的冻结 CRL 条目。持有人数至少达到门限。驱动器把在线持有人按编号排序，以 `(call_id + attempt) mod live_count` 为起点循环选足门限人数，再按编号排序，整包固定使用该组。下次分配优先处理 CRL。
 
 在线建连总限时为 10 秒，每次握手限时 2 秒，每帧读写限时 15 秒，工作进程管道限时 35 秒。离线仪式的建连、握手、读写限时分别为 90、3、180 秒。管道失联或本地拒绝会触发 20 秒冷却。全连接阶段至少需要 `f + 1` 名不同参与者指认同一对端，驱动器才会据此隔离该对端。报告人保留候选资格。
 
@@ -190,12 +190,12 @@ MPC 中止后，驱动器要求 `f + 1` 名参与者提供一致的公开上下�
 2. 全体在任成员分别使用各自的本地参数运行同一操作。示例把容量从 64 增至 68。
 
 ```sh
-qtn-signer --worker --vault-dir "$VAULT" --passphrase-file "$PASS" \
+rta-signer --worker --vault-dir "$VAULT" --passphrase-file "$PASS" \
   --genesis "$GENESIS" --chain-id "$CHAIN" --validators "$PINS" \
   --mpc-peers peers.cbor --replenish-vetkd 68 > pool.cbor
 ```
 
-3. 各节点重新解码快照、检查第一个新增槽、暂存加密候选密钥库，互相确认就绪后才对承诺表签名。中途失败时全员按相同参数重跑，完整的暂存结果可以继续使用。不要同时提交竞争提案。全部成功后选取一份输出，用 `qtn-cli tx replenish-vetkd --key operator.json --cbor-file pool.cbor --url "$GATEWAY"` 签名提交。
+3. 各节点重新解码快照、检查第一个新增槽、暂存加密候选密钥库，互相确认就绪后才对承诺表签名。中途失败时全员按相同参数重跑，完整的暂存结果可以继续使用。不要同时提交竞争提案。全部成功后选取一份输出，用 `rta-cli tx replenish-vetkd --key operator.json --cbor-file pool.cbor --url "$GATEWAY"` 签名提交。
 4. 等待终局状态显示新容量，再重启驱动器，核对下一笔回执。worker 按已验证的链上状态比对本地和委员会承诺，一致后才提升暂存密钥库。此前旧库继续有效。每槽独立加密。主密钥库只保留静态材料和叶子摘要。当前锚定窗口最多容纳 4,096 个叶子，须为尚在争议期内的槽位预留空间。过期后在检查点清理槽位，下一次补池再压缩窗口。主密钥累计使用上限独立计算。
 
 ## 证明误差估算
@@ -208,7 +208,7 @@ qtn-signer --worker --vault-dir "$VAULT" --passphrase-file "$PASS" \
 
 ### 轻量验收
 
-单独构建签名节点时无需单机 ACME 网关。`qtn-core` 默认启用 `standalone-gateway`，CLI 也显式启用它。进程内的 `--mpc-self-test` 需要以 `--features simulation` 构建 `qtn-signer`。
+单独构建签名节点时无需单机 ACME 网关。`rta-core` 默认启用 `standalone-gateway`，CLI 也显式启用它。进程内的 `--mpc-self-test` 需要以 `--features simulation` 构建 `rta-signer`。
 
 在 macOS 或 Linux 开发机的仓库根目录单独执行以下命令。需要 Rust 工具链、Python 3、`ps`、`nice` 和本机环回 TCP。不要同时运行其他构建或压力测试。
 
@@ -216,7 +216,7 @@ qtn-signer --worker --vault-dir "$VAULT" --passphrase-file "$PASS" \
 python3 -B scripts/accept_threshold_light.py
 ```
 
-[启动脚本](../scripts/accept_threshold_light.py) 只构建[轻量示例](../crates/qtn-node/examples/threshold_light.rs)及其依赖。它使用单个 Cargo 任务、低调度优先级和独立临时目录，清除子进程继承的 `QTN_*` 环境变量。同一工作区只允许一个实例。编译限时 20 分钟，vetKD 与账本用例限时 15 分钟，其余各项限时 4 分钟。
+[启动脚本](../scripts/accept_threshold_light.py) 只构建[轻量示例](../crates/rta-node/examples/threshold_light.rs)及其依赖。它使用单个 Cargo 任务、低调度优先级和独立临时目录，清除子进程继承的 `QTN_*` 环境变量。同一工作区只允许一个实例。编译限时 20 分钟，vetKD 与账本用例限时 15 分钟，其余各项限时 4 分钟。
 
 macOS 默认使用 `--profile test` 复用 Rust 增量回归测试产物，并让子进程使用节省内存的分配策略。Linux 默认使用 `--profile dev`，仅对部分依赖启用优化。vetKD 用例按需准备两个扰动槽，分别用独立会话验证争议与后续派生。两种配置均由 Cargo 确认实际可执行文件，执行相同的六项检查，使用相同的资源限制。报告记录构建配置。有缓存时的峰值不能代表冷构建。
 
@@ -229,7 +229,7 @@ macOS 默认使用 `--profile test` 复用 Rust 增量回归测试产物，并�
 | 配对 | 生成并验证 `PairSeedDeriveAir` 证明，改动会话后验证失败 |
 | 网络 | 3 个环回子进程模拟 9 名持份者，建立 36 条双向认证连接。两个域均执行 VSS、三元组牺牲检查和带 MAC 校验的打开。核对九份签名、共同转录本与独立插值结果，拒绝篡改 |
 | 重启 | 空密钥库拒绝预留请求。导入带两个槽位的临时主钥分片、完成首次预留并重启后，WAL 拒绝重放相同记录，也拒绝在同一主钥下复用会话 ID、授权序号或同一届次内的物理槽位。三者均未使用过时才接受新记录 |
-| vetKD 与账本 | 门限成对争议证明绑定主密钥用量。参考实现从 2/3 重分享到 3/4，验证主密钥标识、密文 STARK、门槛与轮换前密文的客户端解密。独立的[订单用例](../crates/qtn-node/examples/threshold_light/ledger.rs)复用公开密文，检查 3/4 终局证书、独立重放连续 153 个区块、单机状态证明、重复拒绝及到期只退一次 50 Gas |
+| vetKD 与账本 | 门限成对争议证明绑定主密钥用量。参考实现从 2/3 重分享到 3/4，验证主密钥标识、密文 STARK、门槛与轮换前密文的客户端解密。独立的[订单用例](../crates/rta-node/examples/threshold_light/ledger.rs)复用公开密文，检查 3/4 终局证书、独立重放连续 153 个区块、单机状态证明、重复拒绝及到期只退一次 50 Gas |
 
 脚本按阶段原子更新 `target/threshold-light/report.json`，记录源码摘要、耗时、内存采样峰值和未覆盖项目。仅当命令退出码为 0 且报告为 `status = passed` 时认可本轮轻量结果。未完成、无法监控、输入中途变化或验证失败都不能记为通过。可单独运行 `python3 -B scripts/test_accept_threshold_light.py` 测试启动脚本的保护措施。
 
@@ -248,7 +248,7 @@ macOS 默认使用 `--profile test` 复用 Rust 增量回归测试产物，并�
 ```sh
 cargo test --release -j 1 --workspace --all-targets -- --test-threads=1
 cargo build --release -j 1 --workspace --bins
-cargo build --release -j 1 -p qtn-node --example threshold_dev_order --example offline_ceremony
+cargo build --release -j 1 -p rta-node --example threshold_dev_order --example offline_ceremony
 python3 -B scripts/verify_lattice_security.py
 python3 -B scripts/e2e_acme_client.py
 python3 -B scripts/e2e_threshold_nodes.py
@@ -260,13 +260,13 @@ cargo test --release -j 1 --workspace --lib -- --test-threads=1 --nocapture thre
 **不要在日常工作机上运行以下两项验收。** 旧版同时启动 13 个 vetKD 证明进程，叠加 release 编译时，16 GiB 的测试机发生 watchdog 重启。新版本将折叠矩阵按行摘要，环回仪式固定 `proving_parallelism = 1`，每轮证明后等待全员确认。该限制只控制同时生成证明的人数，无法保证整机内存峰值。`--dev` 每个工作进程同一包最多同时预备四个在线槽。请在独立机器上设置进程组内存预算，一次只运行一个场景，避免同时编译。常规测试默认跳过两个多进程用例。以下命令用于独立验收，修改后的资源峰值尚待实测。
 
 ```sh
-cargo test --release -j 1 -p qtn-node --test threshold_workers -- --ignored --test-threads=1 signed_genesis_self_test_then_real_derivation_and_restart
+cargo test --release -j 1 -p rta-node --test threshold_workers -- --ignored --test-threads=1 signed_genesis_self_test_then_real_derivation_and_restart
 ```
 
-[双批次 ICA 场景](../crates/qtn-node/tests/threshold_workers/ica.rs) 启动四个验证者和九个持份者，先建立两批真实 MPC 库存，使用一次性测试密钥和已知 nonce 强制首批拒绝、第二批胜出。检查开放票不足时保留胜出槽、成功回执终局后响应上一批投诉。该场景使用预置份额，可能长时间占用大量资源。九个在线证明可同时运行，离线仪式的串行限制不适用。此用例仍待专用机器实测，不能用它代替完整 DKG 或多机验收。
+[双批次 ICA 场景](../crates/rta-node/tests/threshold_workers/ica.rs) 启动四个验证者和九个持份者，先建立两批真实 MPC 库存，使用一次性测试密钥和已知 nonce 强制首批拒绝、第二批胜出。检查开放票不足时保留胜出槽、成功回执终局后响应上一批投诉。该场景使用预置份额，可能长时间占用大量资源。九个在线证明可同时运行，离线仪式的串行限制不适用。此用例仍待专用机器实测，不能用它代替完整 DKG 或多机验收。
 
 ```sh
-cargo test --release -j 1 -p qtn-node --test threshold_workers -- --ignored --test-threads=1 two_batch_ica_workers_reject_then_release
+cargo test --release -j 1 -p rta-node --test threshold_workers -- --ignored --test-threads=1 two_batch_ica_workers_reject_then_release
 ```
 
 停止其他测试后，单独运行密钥生成示例。每次只选一个槽位。下例的 `vetkd` 和可替换的 `ica` 各启动 13 个进程，`root` 启动 16 个。
@@ -275,18 +275,18 @@ cargo test --release -j 1 -p qtn-node --test threshold_workers -- --ignored --te
 ./target/release/examples/offline_ceremony --run-isolated vetkd
 ```
 
-`qtn-core --serve --dev-single-host-direct-sign --dev` 运行独立的 ACME 模拟器。`qtn-validator` 通过 `--genesis <file>` 加载规范编码并经联署的 `PublicGenesis`。`--dev` 仅允许环回地址，单独使用为确定性网络，配合 `--genesis` 可运行 4–63 个验证者的联署测试网。此时创世和新鲜度都使用 `bft_quorum(N)`。共享网络禁止使用模拟器密钥。
+`rta-core --serve --dev-single-host-direct-sign --dev` 运行独立的 ACME 模拟器。`rta-validator` 通过 `--genesis <file>` 加载规范编码并经联署的 `PublicGenesis`。`--dev` 仅允许环回地址，单独使用为确定性网络，配合 `--genesis` 可运行 4–63 个验证者的联署测试网。此时创世和新鲜度都使用 `bft_quorum(N)`。共享网络禁止使用模拟器密钥。
 
 ```sh
-./target/release/qtn-cli threshold order --cbor-file order.cbor --url http://127.0.0.1:8443
-./target/release/qtn-cli threshold status --call-id 1 --url http://127.0.0.1:8443
+./target/release/rta-cli threshold order --cbor-file order.cbor --url http://127.0.0.1:8443
+./target/release/rta-cli threshold status --call-id 1 --url http://127.0.0.1:8443
 ```
 
-示例 URL 指向 `qtn-gateway`。命令默认标记响应未核验。加上 `--chain-id ID --validator-keys keys.json`，由同目录的 `qtn-validator` 独立校验指定高度的终局证明和状态值。密钥文件是本地固定的验证者公钥十六进制 JSON 数组。历史包含证明不保证最新性。HTTP 202 仅表示受理。从终局订单获取实际调用编号，核验回执证明后才能使用结果。
+示例 URL 指向 `rta-gateway`。命令默认标记响应未核验。加上 `--chain-id ID --validator-keys keys.json`，由同目录的 `rta-validator` 独立校验指定高度的终局证明和状态值。密钥文件是本地固定的验证者公钥十六进制 JSON 数组。历史包含证明不保证最新性。HTTP 202 仅表示受理。从终局订单获取实际调用编号，核验回执证明后才能使用结果。
 
 ## 实测与发布边界
 
-[多进程测试](../crates/qtn-node/tests/threshold_workers.rs) 启动 4 个验证者与 13 个持份者，使用测试夹具预置的一次性份额。它覆盖激活前拒绝业务、联署创世自测、九份贡献和九人见证、持份者重启后拒绝重复会话、真实订单、客户端解密和主密钥两次计数。独立的网关测试覆盖过期、验证者重启及一次性退款。64 验证者故障测试使用模拟网络。DKG 示例单独创建空密钥库，仪式结束后销毁测试目录。
+[多进程测试](../crates/rta-node/tests/threshold_workers.rs) 启动 4 个验证者与 13 个持份者，使用测试夹具预置的一次性份额。它覆盖激活前拒绝业务、联署创世自测、九份贡献和九人见证、持份者重启后拒绝重复会话、真实订单、客户端解密和主密钥两次计数。独立的网关测试覆盖过期、验证者重启及一次性退款。64 验证者故障测试使用模拟网络。DKG 示例单独创建空密钥库，仪式结束后销毁测试目录。
 
 HTTP 状态端继续报告 `signing_ready: false`。仍需用完整分布式库存完成 ICA 与根证书签发、跨机器轮换和断电恢复验收，验证真实性能及备份擦除。旧参考路径保留。自适应查询隐私、累计误差和独立密码学审计仍未完成。
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible Post-Quantum Lattice & STARK Security Verification for QuantumTrust Network (QTN V3).
+"""Reproducible Post-Quantum Lattice & STARK Security Verification for Rootance (QTN V3).
 
 Implements:
 1. Pure-Python Core-SVP BKZ-beta primal uSVP + dual lattice estimator (BDGL16 classical 0.292*beta
@@ -30,7 +30,7 @@ import sys
 from dataclasses import dataclass
 
 # ---------------------------------------------------------------------------
-# Canonical QTN V3 Protocol Constants (synchronized with crates/qtn-core & qtn-zk)
+# Canonical QTN V3 Protocol Constants (synchronized with crates/rta-core & rta-zk)
 # ---------------------------------------------------------------------------
 Q_MLDSA = 8_380_417
 MLDSA_N = 256
@@ -350,15 +350,15 @@ def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:
 
     # 3. Offline FO-IBE (exact 30-bit NTT `c`, 8-bit `c_v`) decryption signal-to-noise ratio
     #    both on average (`Cov(sk_id) = sigma_pre^2 I_{42}`) and at worst-case `VK-09` l_2 bound:
-    assert_rust_const_absent("crates/qtn-core/src/pq_vetkd.rs", "VETKD_TPK_SPARSE_WEIGHT")
-    assert parse_rust_int_const("crates/qtn-core/src/pq_vetkd.rs", "VETKD_SIGMA_G") == VETKD_SIGMA_G
-    assert parse_rust_int_const("crates/qtn-core/src/pq_vetkd.rs", "VETKD_SIGMA_PRE") == VETKD_SIGMA_PRE
-    assert parse_rust_int_const("crates/qtn-core/src/pq_vetkd.rs", "VETKD_BETA_SK") == VETKD_BETA_SK
-    assert parse_rust_int_const("crates/qtn-core/src/pq_vetkd.rs", "VETKD_MAX_SK_L2_SQ") == VETKD_MAX_SK_L2_SQ
-    assert parse_rust_int_const("crates/qtn-core/src/pq_vetkd.rs", "VETKD_IBE_CT_VERSION") == 4
-    assert parse_rust_int_const("crates/qtn-core/src/pq_vetkd.rs", "VETKD_TPK_DENSE_TRIT_VAR_NUM") == VETKD_TPK_DENSE_TRIT_VAR_NUM
-    assert parse_rust_int_const("crates/qtn-core/src/pq_vetkd.rs", "VETKD_TPK_DENSE_TRIT_VAR_DEN") == VETKD_TPK_DENSE_TRIT_VAR_DEN
-    assert parse_rust_int_const("crates/qtn-zk/src/vetkd_share.rs", "VETKD_TPK_DELTA") == VETKD_TPK_DELTA
+    assert_rust_const_absent("crates/rta-core/src/pq_vetkd.rs", "VETKD_TPK_SPARSE_WEIGHT")
+    assert parse_rust_int_const("crates/rta-core/src/pq_vetkd.rs", "VETKD_SIGMA_G") == VETKD_SIGMA_G
+    assert parse_rust_int_const("crates/rta-core/src/pq_vetkd.rs", "VETKD_SIGMA_PRE") == VETKD_SIGMA_PRE
+    assert parse_rust_int_const("crates/rta-core/src/pq_vetkd.rs", "VETKD_BETA_SK") == VETKD_BETA_SK
+    assert parse_rust_int_const("crates/rta-core/src/pq_vetkd.rs", "VETKD_MAX_SK_L2_SQ") == VETKD_MAX_SK_L2_SQ
+    assert parse_rust_int_const("crates/rta-core/src/pq_vetkd.rs", "VETKD_IBE_CT_VERSION") == 4
+    assert parse_rust_int_const("crates/rta-core/src/pq_vetkd.rs", "VETKD_TPK_DENSE_TRIT_VAR_NUM") == VETKD_TPK_DENSE_TRIT_VAR_NUM
+    assert parse_rust_int_const("crates/rta-core/src/pq_vetkd.rs", "VETKD_TPK_DENSE_TRIT_VAR_DEN") == VETKD_TPK_DENSE_TRIT_VAR_DEN
+    assert parse_rust_int_const("crates/rta-zk/src/vetkd_share.rs", "VETKD_TPK_DELTA") == VETKD_TPK_DELTA
 
     step_cv8 = Q_MP12 / 256.0
     var_x = cbd_sigma(4) ** 2  # FO e and e_v, distinct from the trapdoor sampler
@@ -380,7 +380,7 @@ def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:
     beta_sk_sigma_ratio = VETKD_BETA_SK / float(VETKD_SIGMA_PRE)
 
     # 4. Transport Ring-LWE (`Delta = 1536`, dense i.i.d. ternary `P(+-1) = 7/64, Var = 7/32`, `VK-02`, `X-04`):
-    max_vetkd_t = parse_rust_usize_const("crates/qtn-core/src/pq_vetkd.rs", "MAX_VETKD_THRESHOLD")
+    max_vetkd_t = parse_rust_usize_const("crates/rta-core/src/pq_vetkd.rs", "MAX_VETKD_THRESHOLD")
     assert max_vetkd_t == 21, f"MAX_VETKD_THRESHOLD={max_vetkd_t} exceeds verified signal+noise bound"
     trit_var = VETKD_TPK_DENSE_TRIT_VAR_NUM / float(VETKD_TPK_DENSE_TRIT_VAR_DEN)
     # Per-replica transport error `r_i * e_pk - s_tpk * e_u,i + e_v,i` in `Z_Q[Y]/(Y^2048 + 1)`:
@@ -481,23 +481,23 @@ def verify_stark_and_protocol_soundness() -> bool:
     """Verifies exact KoalaBear quintic extension + LogUp + FRI + Schwartz-Zippel >= 128-bit soundness,
     and explicitly separates fixed-statement STARK soundness from commitment collision bounds (`Z01`, `Z02`)."""
     print("\n=== 3. Plonky3 KoalaBear Deg-5 + LogUp STARK & Commitment Security Audit ===")
-    # Cross-check key STARK parameters directly against crates/qtn-zk/src/* (`Z01`).
-    assert parse_rust_usize_const("crates/qtn-zk/src/stark_config.rs", "MMCS_DIGEST_ELEMS") == MMCS_DIGEST_ELEMS
-    assert parse_rust_usize_const("crates/qtn-zk/src/stark_config.rs", "FRI_LOG_BLOWUP") == FRI_ZK_LOG_BLOWUP
-    assert parse_rust_usize_const("crates/qtn-zk/src/stark_config.rs", "FRI_NUM_QUERIES") == FRI_ZK_QUERIES
-    assert parse_rust_usize_const("crates/qtn-zk/src/stark_config.rs", "FRI_QUERY_POW_BITS") == FRI_ZK_POW_BITS
-    assert parse_rust_usize_const("crates/qtn-zk/src/stark_config.rs", "JOHNSON_FRI_LOG_BLOWUP") == FRI_JOHNSON_LOG_BLOWUP
-    assert parse_rust_usize_const("crates/qtn-zk/src/stark_config.rs", "JOHNSON_FRI_NUM_QUERIES") == FRI_JOHNSON_QUERIES
-    assert parse_rust_usize_const("crates/qtn-zk/src/stark_config.rs", "JOHNSON_FRI_QUERY_POW_BITS") == FRI_JOHNSON_POW_BITS
-    assert parse_rust_usize_const("crates/qtn-zk/src/stark_config.rs", "JOHNSON_FRI_BATCH_POW_BITS") == FRI_JOHNSON_BATCH_POW_BITS
-    assert parse_rust_usize_const("crates/qtn-zk/src/stark_config.rs", "PUBLIC_FRI_LOG_BLOWUP") == FRI_PUB_LOG_BLOWUP
-    assert parse_rust_usize_const("crates/qtn-zk/src/stark_config.rs", "PUBLIC_FRI_NUM_QUERIES") == FRI_PUB_QUERIES
-    assert parse_rust_usize_const("crates/qtn-zk/src/stark_config.rs", "PUBLIC_FRI_QUERY_POW_BITS") == FRI_PUB_POW_BITS
-    assert parse_rust_usize_const("crates/qtn-zk/src/stark_config.rs", "PUBLIC_FRI_BATCH_POW_BITS") == FRI_PUB_BATCH_POW_BITS
-    assert parse_rust_usize_const("crates/qtn-zk/src/finality_air.rs", "FINALITY_TRACE_WIDTH") == 223
-    assert parse_rust_usize_const("crates/qtn-zk/src/finality_air.rs", "WOTS_SLOT_TREE_DEPTH") == 11
-    assert_rust_const_absent("crates/qtn-zk/src/stark_config.rs", "AIR_ID_VETKD_CIPHERTEXT_LEGACY")
-    assert parse_rust_usize_const("crates/qtn-zk/src/mldsa_air.rs", "NUM_FRAC_COLS") == 40
+    # Cross-check key STARK parameters directly against crates/rta-zk/src/* (`Z01`).
+    assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "MMCS_DIGEST_ELEMS") == MMCS_DIGEST_ELEMS
+    assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "FRI_LOG_BLOWUP") == FRI_ZK_LOG_BLOWUP
+    assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "FRI_NUM_QUERIES") == FRI_ZK_QUERIES
+    assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "FRI_QUERY_POW_BITS") == FRI_ZK_POW_BITS
+    assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "JOHNSON_FRI_LOG_BLOWUP") == FRI_JOHNSON_LOG_BLOWUP
+    assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "JOHNSON_FRI_NUM_QUERIES") == FRI_JOHNSON_QUERIES
+    assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "JOHNSON_FRI_QUERY_POW_BITS") == FRI_JOHNSON_POW_BITS
+    assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "JOHNSON_FRI_BATCH_POW_BITS") == FRI_JOHNSON_BATCH_POW_BITS
+    assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "PUBLIC_FRI_LOG_BLOWUP") == FRI_PUB_LOG_BLOWUP
+    assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "PUBLIC_FRI_NUM_QUERIES") == FRI_PUB_QUERIES
+    assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "PUBLIC_FRI_QUERY_POW_BITS") == FRI_PUB_POW_BITS
+    assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "PUBLIC_FRI_BATCH_POW_BITS") == FRI_PUB_BATCH_POW_BITS
+    assert parse_rust_usize_const("crates/rta-zk/src/finality_air.rs", "FINALITY_TRACE_WIDTH") == 223
+    assert parse_rust_usize_const("crates/rta-zk/src/finality_air.rs", "WOTS_SLOT_TREE_DEPTH") == 11
+    assert_rust_const_absent("crates/rta-zk/src/stark_config.rs", "AIR_ID_VETKD_CIPHERTEXT_LEGACY")
+    assert parse_rust_usize_const("crates/rta-zk/src/mldsa_air.rs", "NUM_FRAC_COLS") == 40
 
     zk_q_err = fri_query_error(FRI_ZK_LOG_BLOWUP, FRI_ZK_QUERIES, FRI_ZK_POW_BITS)
     zk_johnson_q_err = fri_johnson_error(FRI_ZK_LOG_BLOWUP, FRI_ZK_QUERIES, FRI_ZK_POW_BITS)
@@ -730,8 +730,8 @@ def verify_protocol_21() -> bool:
     pub_conj_err = fri_query_error(FRI_PUB_LOG_BLOWUP, FRI_PUB_QUERIES, FRI_PUB_POW_BITS)
     pub_john_err = fri_johnson_error(FRI_PUB_LOG_BLOWUP, FRI_PUB_QUERIES, FRI_PUB_POW_BITS)
 
-    mldsa_frac_cols = parse_rust_usize_const("crates/qtn-zk/src/mldsa_air.rs", "NUM_FRAC_COLS")
-    vetkd_frac_cols = parse_rust_usize_const("crates/qtn-zk/src/vetkd_share.rs", "NUM_FRAC_COLS")
+    mldsa_frac_cols = parse_rust_usize_const("crates/rta-zk/src/mldsa_air.rs", "NUM_FRAC_COLS")
+    vetkd_frac_cols = parse_rust_usize_const("crates/rta-zk/src/vetkd_share.rs", "NUM_FRAC_COLS")
 
     # Main trace, quintic fractions and accumulator, preprocessed columns,
     # Poseidon subtrace and its two quintic permutation columns.

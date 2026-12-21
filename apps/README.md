@@ -1,10 +1,8 @@
-# QuantumTrust Network Client Applications (`apps/`)
+# Rootance Applications (`apps/`)
 
-This directory hosts first-party end-user and validator operator applications built on top of the QuantumTrust HTTP / CBOR / `COSE_Sign1` APIs (`docs/api-reference.md`).
+This directory hosts first-party web, end-user, and operator applications built on top of the Rootance HTTP / CBOR / `COSE_Sign1` APIs (`docs/api-reference.md`) and SDKs (`sdks/`):
 
-## Current & Planned Layout
-
-- [`apps/web/`](web/README.md) — Bilingual static site for [QuantumTrust Network](https://quantumtrust.network). The homepage includes an interactive 11-of-16 root signing demo, both trust tracks, a local Devnet guide and security details. The DNS CAA generator and node economics simulator have dedicated pages.
-- `apps/operator/` *(planned)* — Mobile / PWA **Validator Operator App** for monitoring node & cluster health (`GET /chain/status`, `GET /pki/status`, `GET /chain/reserve-votes`) and signing on-chain `SetReserveGasRateVote` (`r_reserve`) adjustments with zero SSH or daemon restarts. Today these votes are signed with a `qtn-cli` key file (`tx set-reserve-rate`); signing with a platform Passkey (Face ID / Touch ID via WebAuthn) needs the planned WebAuthn wrapper and a chain-side `authenticatorData || SHA256(clientDataJSON)` verification path (see [`docs/user-guide.md` §6](../docs/user-guide.md#6-qtn-cli--passkey-account-reference)).
-- `apps/explorer/` *(planned)* — Public PoS-BFT block, E-RoT `Gas` rate, five-pool emission, and SMT-CT / MTC transparency explorer.
-- `apps/wallet/` *(planned)* — Passkey-native `QTN` & one-hop `Gas` account management app.
+- [`apps/web/`](web/README.md) — Official static bilingual website (`rootance.org`) featuring interactive lattice cryptography demos, handshake simulator, priority revocation drill, and DNS `CAA` record generator.
+- `apps/operator/` *(planned)* — Mobile / PWA **Validator & Signer Operator App** for monitoring node & committee health (`GET /chain/status`, `GET /pki/root.pem`, `GET /metrics`) and submitting Passkey-signed governance votes without SSH access to node hosts.
+- `apps/explorer/` *(planned)* — Public Simplex BFT block, L1 Merkle Tree Block (`MTB`), and dual-track `C2SP mtc-tlog` transparency explorer.
+- `apps/wallet/` *(planned)* — Passkey-native `AccountId`, `pq_lock`, and social-recovery guardian management app (`rta-cli` companion).

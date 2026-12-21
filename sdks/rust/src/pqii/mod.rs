@@ -1,7 +1,7 @@
 //! PQ-II vault, site keys and relying-party verification.
 use super::*;
 use cbor2::Cbor;
-pub use qtn_core::qvsp::{pqii_vectors, SiteContext, SiteKeys, SiteMaterial};
+pub use rta_core::qvsp::{pqii_vectors, SiteContext, SiteKeys, SiteMaterial};
 use serde_bytes::{ByteArray, ByteBuf};
 use zeroize::Zeroizing;
 mod delegation;

@@ -84,8 +84,8 @@
       }).observe(stage);
     }
     document.addEventListener('visibilitychange', sync);
-    document.addEventListener('qtn:motion', sync);
-    document.addEventListener('qtn:quorum', event => {
+    document.addEventListener('rta:motion', sync);
+    document.addEventListener('rta:quorum', event => {
       state = event.detail.state.map(Boolean);
       valid = event.detail.valid;
       sync();
@@ -117,13 +117,13 @@
 
   function inline() {
     resetCanvas();
-    if (typeof window.QtnLatticeRenderer === 'function') {
-      start(window.QtnLatticeRenderer(canvas, receive));
+    if (typeof window.RtaLatticeRenderer === 'function') {
+      start(window.RtaLatticeRenderer(canvas, receive));
       return;
     }
     const script = document.createElement('script');
     script.src = '/lattice-worker.js';
-    script.onload = () => start(window.QtnLatticeRenderer(canvas, receive));
+    script.onload = () => start(window.RtaLatticeRenderer(canvas, receive));
     document.head.append(script);
   }
 

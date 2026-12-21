@@ -14,7 +14,7 @@ env:
   CARGO_TERM_COLOR: always
   # IMPORTANT: Do NOT set top-level `RUSTFLAGS` here — overriding `RUSTFLAGS` in the environment
   # silently wipes out `.cargo/config.toml` hardware SIMD flags (`+avx2,+pclmulqdq` on x86_64 and
-  # `+neon,+aes` on aarch64), making Plonky3 STARK & qtn-mpc tests 3-6x slower!
+  # `+neon,+aes` on aarch64), making Plonky3 STARK & rta-mpc tests 3-6x slower!
   # Compiler warnings are strictly denied by the `lint` (`clippy -D warnings`) and `docs` jobs.
   # Do NOT hardcode `RAYON_NUM_THREADS=2` globally: exclusive `heavy-mem` tests otherwise leave
   # 50% of 4-vCPU Linux / 33% of 3-vCPU macOS runners idle; multi-process E2E jobs cap threads
@@ -37,22 +37,22 @@ jobs:
           - os: macos-latest
         # Split suites across runners and run tests via cargo-nextest (`--cargo-profile ci`,
         # `-O2` + 16 codegen units + `.config/nextest.toml` `heavy-mem` serialization).
-        # Pass `--features simulation` on `qtn-node` so `qtn-signer`'s Profile P2 self-test runs
+        # Pass `--features simulation` on `rta-node` so `rta-signer`'s Profile P2 self-test runs
         # inside the single nextest build without a second multi-minute recompilation.
         suite:
           - name: core-cli
             args: >-
-              --workspace --exclude qtn-node --exclude qtn-mpc --exclude qtn-zk
+              --workspace --exclude rta-node --exclude rta-mpc --exclude rta-zk
               --tool-config-file "qtn-ci:$GITHUB_WORKSPACE/.config/nextest-core-cli.toml"
             macos_pr_filter: >-
               test(/(simd_cbd4|mtc_plants::|account_id::|offline_ibe|beacon_pke::|p2p_cose_rpc_auth)/)
               | test(/bitsliced_mpc::tests::(in_memory_exchange_|test_r2_ts_01_04_)/)
-              | binary(qtn-cli)
+              | binary(rta-cli)
           - name: mpc-zk
-            args: -p qtn-mpc -p qtn-zk
+            args: -p rta-mpc -p rta-zk
             macos_pr_filter: "not test(/(dealerless_aead_mp12_dkg|cached_epoch_factor_refills|pinned_plan_three_of_five|profile_p2_traits_hit_rate|aead_9_node_offline_presig|on_chain_slashing_executes|sign_and_share_hides_the_constant|bind_proofs_require_the_frozen_coin)/)"
           - name: node
-            args: -p qtn-node --features simulation
+            args: -p rta-node --features simulation
             macos_pr_filter: "test(/(signer_vault::|storage_engine::|mtc_tiled_store::|mpc_self_test|mldsa_scheme::|pq_transport::|local_tbs::)/)"
     steps:
       - uses: actions/checkout@v5
@@ -96,7 +96,7 @@ jobs:
       - name: Check entire workspace compiles on MSRV 1.95.0
         run: cargo check --workspace --all-targets
       - name: Run smoke unit tests on MSRV 1.95.0
-        run: cargo nextest run --cargo-profile ci --profile ci -p qtn-core --lib -E 'test(/mtc_plants::|account_id::/)'
+        run: cargo nextest run --cargo-profile ci --profile ci -p rta-core --lib -E 'test(/mtc_plants::|account_id::/)'
 
   e2e-threshold-nodes:
     if: github.event.repository.private == false
@@ -114,8 +114,8 @@ jobs:
         with:
           key: ci-e2e-nodes
           cache-on-failure: true
-      # One Cargo invocation: a separate `-p qtn-node --example` build resolves a different
-      # feature set and recompiles qtn-core / qtn-mpc / qtn-node from scratch.
+      # One Cargo invocation: a separate `-p rta-node --example` build resolves a different
+      # feature set and recompiles rta-core / rta-mpc / rta-node from scratch.
       - name: Build multi-host binaries & threshold fixture (ci profile)
         run: cargo build --profile ci --locked --workspace --bins --example threshold_dev_order
       - name: Run loopback threshold order and recovery E2E
@@ -162,12 +162,12 @@ jobs:
         with:
           key: ci-windows-portable
           cache-on-failure: true
-      # qtn-node depends on Unix-only commonware-runtime I/O (`FileExt` / `preadv2`);
-      # qtn-zk, qtn-core, qtn-mpc, and qtn-cli stay portable across Windows.
+      # rta-node depends on Unix-only commonware-runtime I/O (`FileExt` / `preadv2`);
+      # rta-zk, rta-core, rta-mpc, and rta-cli stay portable across Windows.
       - name: Check portable crates
-        run: cargo check -p qtn-zk -p qtn-core -p qtn-mpc -p qtn-cli --all-targets
+        run: cargo check -p rta-zk -p rta-core -p rta-mpc -p rta-cli --all-targets
       - name: Build Windows binaries (ci profile)
-        run: cargo build --profile ci -p qtn-core -p qtn-cli --bins
+        run: cargo build --profile ci -p rta-core -p rta-cli --bins
 
   e2e-and-security:
     if: github.event.repository.private == false
@@ -190,10 +190,10 @@ jobs:
       - name: Install PyCA cryptography >= 50.0 (OpenSSL 4.1+ ML-DSA-65)
         run: python3 -m pip install --upgrade "cryptography>=50.0"
       - name: Build the server and CLI for E2E (ci profile)
-        run: cargo build --profile ci -p qtn-core -p qtn-cli --bins
+        run: cargo build --profile ci -p rta-core -p rta-cli --bins
       - name: Verify exported X.509v3 chain & CRL with external OpenSSL 4.1+
         run: |
-          ./target/ci/qtn-core
+          ./target/ci/rta-core
           python3 -B scripts/verify_openssl.py
           rm -rf certs_out
       - name: Run 16-stage live ACME v2, Chain RPC, cold-restart & CLI E2E

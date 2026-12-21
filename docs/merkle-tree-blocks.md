@@ -2,7 +2,7 @@
 
 > **Language**: English | [简体中文](merkle-tree-blocks.zh-CN.md) · **Related Docs**: [Whitepaper](whitepaper.md) · [Merkle Tree Certificates (`MTC`) Guide](merkle-tree-certificates.md) · [Trusted Time & PQ Randomness Beacon Guide](trusted-time-and-randomness-beacon.md) · [Threshold `ML-DSA-65` Guide](threshold-mldsa65.md) · [Multi-Node Architecture RFC-001](multi-node-architecture-rfc.md) · [Storage Architecture RFC-002](storage-architecture-rfc.md) · [User & Developer Guide](user-guide.md)
 
-This guide explains QuantumTrust Network's next-generation L1 block architecture — **Merkle Tree Blocks (`MTB`)** — in plain language for application engineers, infrastructure architects, and general technical readers: why classical linear blockchains hit severe bandwidth, verification, and disk bottlenecks once every user transaction and validator vote upgrades to post-quantum cryptography, and how bringing the core primitives of **IETF PLANTS Merkle Tree Certificates (`MTC`)** down into the L1 ledger enables **`~1.35 KB` 1,000-tx block proposals**, **`92%–96%` smaller witness-pruned canonical archives**, and **`< 1 KB`, `0`-signature microsecond light-client proofs**.
+This guide explains Rootance's next-generation L1 block architecture — **Merkle Tree Blocks (`MTB`)** — in plain language for application engineers, infrastructure architects, and general technical readers: why classical linear blockchains hit severe bandwidth, verification, and disk bottlenecks once every user transaction and validator vote upgrades to post-quantum cryptography, and how bringing the core primitives of **IETF PLANTS Merkle Tree Certificates (`MTC`)** down into the L1 ledger enables **`~1.35 KB` 1,000-tx block proposals**, **`92%–96%` smaller witness-pruned canonical archives**, and **`< 1 KB`, `0`-signature microsecond light-client proofs**.
 
 ---
 
@@ -37,7 +37,7 @@ In the [Merkle Tree Certificates (`MTC`) Guide](merkle-tree-certificates.md), we
 
 **Merkle Tree Blocks (`MTB`)** apply those exact five primitives directly to L1 consensus, proof serving, and storage:
 
-| IETF PLANTS `MTC` Primitive | QuantumTrust L1 Merkle Tree Block (`MTB`) Counterpart | Bottleneck Solved |
+| IETF PLANTS `MTC` Primitive | Rootance L1 Merkle Tree Block (`MTB`) Counterpart | Bottleneck Solved |
 | :--- | :--- | :--- |
 | **Signatureless `MTCLogEntry`** | **Surgical Post-Quantum SegWit**: `CanonicalTxEntry` (`~85–220 B`) separated from transient `DetachedWitnessBundle` | **`92%–96%` smaller** cold block archive with 100% bit-exact witness-free replay |
 | **Append-Only RFC 9162 Transparency Log** | **Unified `L1HeaderTiledLog`**: every finalized `SimplexHeader` (`~460 B`) appends at `leaf_idx = H - 1` into a single RFC 9162 tree | Every child block natively endorses all ancestors; indirect finality proofs shrink to **`< 1.1 KB`** |
@@ -71,7 +71,7 @@ flowchart TB
 
     HDR -->|"Appends 32 B leaf hash\nBlock H+1 parent_header_log_root commits MTH(D[0:H])"| LH
     WIT -.->|"Verified live before voting;\npruned safely after 24h once covered by a Landmark"| PRUNE["PrunableAuthArchive (24h sliding window)"]
-    LM -->|"With known Landmark ID: 0 signatures!\nOnly < 640 B SHA-256 inclusion path"| CLI["qtn-cli / Light Client (< 1 KB, < 5 us offline verify)"]
+    LM -->|"With known Landmark ID: 0 signatures!\nOnly < 640 B SHA-256 inclusion path"| CLI["rta-cli / Light Client (< 1 KB, < 5 us offline verify)"]
 ```
 
 ---
@@ -86,7 +86,7 @@ Each `SimplexHeader` commits four intra-block RFC 9162 subtrees (`tx_subtree_roo
 
 - Because Block `H + 1`'s `parent_header_log_root` equals $\text{MTH}(D[0:H])$, **any finality certificate or STARK on any descendant `H + k` cryptographically endorses every ancestor `1 ..= H + k - 1` without a single gap**;
 - Indirectly finalized blocks never ship intermediate full blocks: a **`< 1.1 KB` `SimplexAncestryProof`** proves membership in `< 2 µs`;
-- Ancestor proofs, `< 1 KB` 0-signature Landmark proofs, `/chain/tlog/tile/*` static tiles, and `qtn-cli` offline verification share **one ~50-line pure SHA-256 verifier** with strictly zero `commonware-*` dependencies in `qtn-core` and `qtn-cli`.
+- Ancestor proofs, `< 1 KB` 0-signature Landmark proofs, `/chain/tlog/tile/*` static tiles, and `rta-cli` offline verification share **one ~50-line pure SHA-256 verifier** with strictly zero `commonware-*` dependencies in `rta-core` and `rta-cli`.
 
 ---
 
@@ -123,7 +123,7 @@ When optional WOTS aggregation is enabled in signed genesis, validators broadcas
 
 QMDB proofs for accounts, certificates and arbitrary state keys also support these three tiers with `Accept: application/cbor`, `known_landmark` and `omit_pks=1`. Authenticate the header, then verify the requested key’s inclusion or exclusion against its state root. Total size includes the QMDB path and value. Cross-epoch ancestry uses the validator set of the directly certified descendant. A new epoch can reset the view counter. Heights and timestamps must increase strictly.
 
-`qtn-cli verify account-proof` checks all three tiers offline. The core function `verify_qmdb_verifiable_state_proof_cbor` handles both inclusion and exclusion. After an epoch transition, a node with no directly certified successor in the active epoch can serve a covering STARK landmark or a landmark certified by the active roster.
+`rta-cli verify account-proof` checks all three tiers offline. The core function `verify_qmdb_verifiable_state_proof_cbor` handles both inclusion and exclusion. After an epoch transition, a node with no directly certified successor in the active epoch can serve a covering STARK landmark or a landmark certified by the active roster.
 
 ---
 
@@ -146,7 +146,7 @@ To match compact storage with high live throughput, `MTB` restructures the trans
 ```mermaid
 sequenceDiagram
     participant C as "Client / SDK"
-    participant G as "qtn-gateway (Stateless Edge)"
+    participant G as "rta-gateway (Stateless Edge)"
     participant P as "Primary Validator"
     participant B as "Backup Validator"
     participant N as "Next Leader (RoundRobin)"
@@ -161,7 +161,7 @@ sequenceDiagram
 ```
 
 1. **Sender-Hashed Primary/Backup Silent-Dedup Micro-Batches & `~1.35 KB` `CompactProposal`s**:
-   - `qtn-gateway` maps Simplex participant indices in the background via `/rpc/validators` + `/rpc/status` and delivers each sender's transactions concurrently to `(primary, backup)` (`primary = hash(sender) % N`, `backup = (primary + 1) % N`), preferring `2xx` acceptances without stalling on a slow sibling;
+   - `rta-gateway` maps Simplex participant indices in the background via `/rpc/validators` + `/rpc/status` and delivers each sender's transactions concurrently to `(primary, backup)` (`primary = hash(sender) % N`, `backup = (primary + 1) % N`), preferring `2xx` acceptances without stalling on a slow sibling;
    - `primary` flushes a `MicroBatch` every `50 ms` while `backup` watches silently for `250 ms` (**zero duplicate network broadcasts** in steady state; automatic censorship-resistant failover if `primary` stays silent);
    - Because peers already hold pre-verified micro-batches in `VerifiedBatchStore`, the Leader broadcasts a **`~1.35 KB` `CompactProposal`** referencing `54-byte` `MicroBatchSliceRef` bitmasks (with non-blocking background pulls if any slice is missing).
 2. **Lock-Free `ChainAuthSnapshot` Parallel Verification & Single-Pass 3-State `MapSavepoint`**:
@@ -184,38 +184,38 @@ sequenceDiagram
 | **Light-Client Beacon / TSA Proof** | `~142–536 KB` (43 `ML-DSA-65` sigs) | **`~750–930 B` (`< 1 KB`, `0` signatures!)** | **`> 99%` smaller, `< 5 µs` verify** |
 | **Block Capacity & Proposal Filtering** | Multi-pass retry on bad tx | **`1,024` txs/block · lock-free sigs + single-pass $O(K)$ `MapSavepoint`** | **`~0 ms` prebuilt proposal hit** |
 
-### 5.2 Verify `< 1 KB` 0-Signature Landmark Proofs with `qtn-cli`
+### 5.2 Verify `< 1 KB` 0-Signature Landmark Proofs with `rta-cli`
 
 ```bash
 # 1. Fetch the active validator roster (or record its 32-byte wots_validator_set_root_hex)
 curl -s http://127.0.0.1:18880/chain/validators > /tmp/validators.json
 
 # 2. Page through and cryptographically verify permanent L1 Landmarks into a compact local cache
-./target/release/qtn-cli beacon landmarks \
+./target/release/rta-cli beacon landmarks \
   --cbor \
   --trusted-pk /tmp/validators.json \
   --out /tmp/landmarks.cbor
 
 # 3. Request a binary CBOR randomness beacon proof relative to Landmark #1 (~752 B, 0 signatures!)
-./target/release/qtn-cli beacon get \
+./target/release/rta-cli beacon get \
   --height 12 \
   --known-landmark 1 \
   --cbor \
   --out /tmp/beacon_h12.cbor
 
 # 4. Verify offline in microseconds using only the compact local Landmark cache
-./target/release/qtn-cli beacon verify \
+./target/release/rta-cli beacon verify \
   --proof /tmp/beacon_h12.cbor \
   --landmarks /tmp/landmarks.cbor
 
 # 5. Fetch and verify a < 1 KB (~922 B, 0-signature) Post-Quantum Timestamp Token (PQ TSA) offline
-./target/release/qtn-cli beacon tsa-get \
+./target/release/rta-cli beacon tsa-get \
   --file ./contract.pdf \
   --known-landmark 1 \
   --cbor \
   --out /tmp/contract.tsa.cbor
 
-./target/release/qtn-cli verify timestamp-token \
+./target/release/rta-cli verify timestamp-token \
   --token /tmp/contract.tsa.cbor \
   --file ./contract.pdf \
   --landmarks /tmp/landmarks.cbor
@@ -227,13 +227,13 @@ curl -s http://127.0.0.1:18880/chain/validators > /tmp/validators.json
 
 | Module Path | Responsibility |
 | :--- | :--- |
-| `crates/qtn-core/src/block.rs` | `SimplexHeader`, `SimplexAncestryProof`, `L1LandmarkRecord`, surgical PQ SegWit (`CanonicalTxEntry`, `DetachedWitnessBundle`, `StoredCanonicalBlock`) & intra-block RFC 9162 subtrees |
-| `crates/qtn-core/src/mtc_plants/tiled_log.rs` / `ledger.rs` | Height-8 RFC 9162 `L1HeaderTiledLog` (`8,192 B` immutable tiles) & generic 3-state `MapSavepoint` / `SetSavepoint` |
-| `crates/qtn-core/src/chain_kernel.rs` | Lock-free `ChainAuthSnapshot` (`rpds`), `Rayon` parallel pre-verification, single-pass $O(K)$ proposal filter & witness-free `replay_canonical_block` |
-| `crates/qtn-core/src/light_client.rs` | `verify_l1_landmark_record`, count-bound WOTS anchor `compute_simplex_wots_anchor` & 3-tier binary CBOR offline proof verifiers |
-| `crates/qtn-zk/src/finality_air.rs` | 58-query Proven Johnson-Bound two-layer asymmetric `FinalityAggregateAir`, `ValidatorWotsEpochTree` (`2,048` slots/epoch) & `< 60 µs` share verifier |
-| `crates/qtn-node/src/storage_engine.rs` | `ColdCanonicalArchive` + 24h `PrunableAuthArchive` + append-only `LandmarkAnchorStore` journal & `/chain/tlog/*` tile endpoints |
-| `crates/qtn-node/src/consensus_node.rs` / `gateway_edge.rs` | `CH_MEMPOOL_BATCH` primary/backup silent-dedup micro-batches, `CompactProposal` non-blocking pull assembly, `PrebuiltNextProposal`, `CH_LANDMARK_WOTS` aggregator & `UpstreamKeepAlivePool` dual delivery |
+| `crates/rta-core/src/block.rs` | `SimplexHeader`, `SimplexAncestryProof`, `L1LandmarkRecord`, surgical PQ SegWit (`CanonicalTxEntry`, `DetachedWitnessBundle`, `StoredCanonicalBlock`) & intra-block RFC 9162 subtrees |
+| `crates/rta-core/src/mtc_plants/tiled_log.rs` / `ledger.rs` | Height-8 RFC 9162 `L1HeaderTiledLog` (`8,192 B` immutable tiles) & generic 3-state `MapSavepoint` / `SetSavepoint` |
+| `crates/rta-core/src/chain_kernel.rs` | Lock-free `ChainAuthSnapshot` (`rpds`), `Rayon` parallel pre-verification, single-pass $O(K)$ proposal filter & witness-free `replay_canonical_block` |
+| `crates/rta-core/src/light_client.rs` | `verify_l1_landmark_record`, count-bound WOTS anchor `compute_simplex_wots_anchor` & 3-tier binary CBOR offline proof verifiers |
+| `crates/rta-zk/src/finality_air.rs` | 58-query Proven Johnson-Bound two-layer asymmetric `FinalityAggregateAir`, `ValidatorWotsEpochTree` (`2,048` slots/epoch) & `< 60 µs` share verifier |
+| `crates/rta-node/src/storage_engine.rs` | `ColdCanonicalArchive` + 24h `PrunableAuthArchive` + append-only `LandmarkAnchorStore` journal & `/chain/tlog/*` tile endpoints |
+| `crates/rta-node/src/consensus_node.rs` / `gateway_edge.rs` | `CH_MEMPOOL_BATCH` primary/backup silent-dedup micro-batches, `CompactProposal` non-blocking pull assembly, `PrebuiltNextProposal`, `CH_LANDMARK_WOTS` aggregator & `UpstreamKeepAlivePool` dual delivery |
 
 > [!NOTE]
-> **Pre-Mainnet Security Caveat**: QuantumTrust Network is currently an active pre-testnet prototype (internal wire, storage, and signer-vault format versions reset to `1` at public testnet launch). While the 58-query Proven Johnson-Bound soundness parameters for `FinalityAggregateAir` are reproducibly checked by `python3 -B scripts/verify_lattice_security.py`, the circuits, storage engine, and validator key custody have not yet undergone external third-party cryptographic audit sign-off, nor do they claim production FIPS 140-3 Level 3 HSM custody or CCADB / WebTrust audit completion.
+> **Pre-Mainnet Security Caveat**: Rootance is currently an active pre-testnet prototype (internal wire, storage, and signer-vault format versions reset to `1` at public testnet launch). While the 58-query Proven Johnson-Bound soundness parameters for `FinalityAggregateAir` are reproducibly checked by `python3 -B scripts/verify_lattice_security.py`, the circuits, storage engine, and validator key custody have not yet undergone external third-party cryptographic audit sign-off, nor do they claim production FIPS 140-3 Level 3 HSM custody or CCADB / WebTrust audit completion.

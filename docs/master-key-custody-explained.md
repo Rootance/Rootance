@@ -22,7 +22,7 @@ A person who controls an unlocked signer can copy its share, epoch keys and node
 | Generate then split | The original generator and any retained copies | Compromise during generation can expose the original key. |
 | Dealerless threshold generation | Independent holders, their hosts and provisioning channels | Collecting enough same-epoch shares compromises that master. A smaller coalition can disrupt service or expose its protocol state. |
 
-QuantumTrust Network isolates committees by role:
+Rootance isolates committees by role:
 
 - **Root CA committee**: `11-of-16` (at least 11 of 16 independent signers required);
 - **Issuing CA (ICA) committee**: `9-of-13` (at least 9 of 13 required);
@@ -32,7 +32,7 @@ QuantumTrust Network isolates committees by role:
 
 ## 3. Inside a Signer's Hard Drive: The 4-Layer Isolated Vault
 
-Inside each `qtn-signer` daemon (implemented in `crates/qtn-node/src/signer_vault.rs`, `signer_material.rs`, and `signer_vetkd_masters.rs`), local custody is separated into four encrypted layers:
+Inside each `rta-signer` daemon (implemented in `crates/rta-node/src/signer_vault.rs`, `signer_material.rs`, and `signer_vetkd_masters.rs`), local custody is separated into four encrypted layers:
 
 ```mermaid
 flowchart TB
@@ -72,8 +72,8 @@ The prototype uses a software vault, memory clearing and logical file deletion. 
 - **Application Guides**: [`PQ-vetKD` Guide](pq-vetkd.md) · [Trusted Time & Randomness Beacon](trusted-time-and-randomness-beacon.md)
 - **Protocol Specifications**: [Threshold Protocol 21](threshold-protocol-21.md) · [Threshold ML-DSA-65](threshold-mldsa65.md) · [Storage Architecture RFC](storage-architecture-rfc.md)
 - **Key Implementation Files**:
-  - Isolated signer vault & fixed WAL: [`crates/qtn-node/src/signer_vault.rs`](../crates/qtn-node/src/signer_vault.rs)
-  - Epoch-bound vs. persistent dispute material keying: [`crates/qtn-node/src/signer_material.rs`](../crates/qtn-node/src/signer_material.rs)
-  - Chunked multi-master storage, streaming batch handover & crash self-healing: [`crates/qtn-node/src/signer_vetkd_masters.rs`](../crates/qtn-node/src/signer_vetkd_masters.rs)
-  - Dealerless DKG & resharing: [`crates/qtn-mpc/src/vetkd_trapdoor_dkg.rs`](../crates/qtn-mpc/src/vetkd_trapdoor_dkg.rs)
-  - Ephemeral `StrongBeacon` threshold PKE (zero master key usage): [`crates/qtn-core/src/beacon_pke.rs`](../crates/qtn-core/src/beacon_pke.rs)
+  - Isolated signer vault & fixed WAL: [`crates/rta-node/src/signer_vault.rs`](../crates/rta-node/src/signer_vault.rs)
+  - Epoch-bound vs. persistent dispute material keying: [`crates/rta-node/src/signer_material.rs`](../crates/rta-node/src/signer_material.rs)
+  - Chunked multi-master storage, streaming batch handover & crash self-healing: [`crates/rta-node/src/signer_vetkd_masters.rs`](../crates/rta-node/src/signer_vetkd_masters.rs)
+  - Dealerless DKG & resharing: [`crates/rta-mpc/src/vetkd_trapdoor_dkg.rs`](../crates/rta-mpc/src/vetkd_trapdoor_dkg.rs)
+  - Ephemeral `StrongBeacon` threshold PKE (zero master key usage): [`crates/rta-core/src/beacon_pke.rs`](../crates/rta-core/src/beacon_pke.rs)

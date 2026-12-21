@@ -6,7 +6,7 @@ use fips204::{
     ml_dsa_65,
     traits::{SerDes, Signer, Verifier},
 };
-use qtn_core::chain_kernel::CosePasskeyAlg;
+use rta_core::chain_kernel::CosePasskeyAlg;
 use std::collections::BTreeMap;
 
 const SESSION: &[u8] = b"QTN-PQII-SESSION-V1";
@@ -216,7 +216,7 @@ impl RelyingParty {
             -49 => CosePasskeyAlg::MlDsa65PostQuantum,
             _ => return Err("unsupported session algorithm".into()),
         };
-        qtn_core::account_id::validate_canonical_public_key_bytes(alg, &d.session_public_key)
+        rta_core::account_id::validate_canonical_public_key_bytes(alg, &d.session_public_key)
             .map_err(|e| e.to_string())?;
         if d.session_public_key.as_ref() == d.rp_public_key.as_ref() {
             return Err("session key must be independent".into());

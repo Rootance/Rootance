@@ -2,7 +2,7 @@
 
 Stage 1 runs on an unsigned devnet genesis (verifying admission, proofs, validator
 restart, expiry and single consume-only refund). Stage 2 runs a signed 4-validator
-genesis with isolated `qtn-signer --worker` processes, exercising committee self-test,
+genesis with isolated `rta-signer --worker` processes, exercising committee self-test,
 128 B WAL single-use session consumption across worker restart, worker exit +
 reselection (`{1..=8, 10}`), streamed witness aggregation, and verified `VetKdDerived`
 receipt decryption (`A05`, `V12`).
@@ -24,7 +24,7 @@ _PROFILE = os.environ.get("QTN_PROFILE")
 if not _PROFILE:
     _PROFILE = (
         "ci"
-        if ((_TARGET_DIR / "ci" / "qtn-validator").exists() and not (_TARGET_DIR / "release" / "qtn-validator").exists())
+        if ((_TARGET_DIR / "ci" / "rta-validator").exists() and not (_TARGET_DIR / "release" / "rta-validator").exists())
         else "release"
     )
 BIN = _TARGET_DIR / _PROFILE
@@ -63,14 +63,14 @@ def run(directory):
     peers = addresses(10)
     rpc, p2p, edge, signer = peers[:4], peers[4:8], peers[8], peers[9]
     seeds = [dict(env, QTN_VALIDATOR_SEED=secrets.token_hex(32)) for _ in rpc]
-    validator = BIN / "qtn-validator"
+    validator = BIN / "rta-validator"
     keys = []
     for seed in seeds:
         lines = subprocess.check_output([validator, "--print-pubkey"], env=seed, text=True)
         keys.append(dict(line.split("=", 1) for line in lines.splitlines())["ml_dsa_65_pk_hex"])
     example = BIN / "examples" / "threshold_dev_order"
     if not example.exists():
-        raise RuntimeError("Build the fixture with cargo build --release -p qtn-node --example threshold_dev_order")
+        raise RuntimeError("Build the fixture with cargo build --release -p rta-node --example threshold_dev_order")
     fixture = json.loads(subprocess.check_output(
         [example, str(sorted(keys).index(keys[0]))],
         env=dict(env, QTN_E2E_EPHEMERAL_SEED=seeds[0]["QTN_VALIDATOR_SEED"]),
@@ -144,11 +144,11 @@ def run(directory):
         assert list(foreign.iterdir()) == [marker] and marker.read_bytes() == b"preserve"
         for i in range(4):
             launch(i)
-        spawn("edge", [BIN / "qtn-gateway", "--validators", ",".join(rpc), "--bind", edge], env)
-        subprocess.run([BIN / "qtn-signer", "--init-vault", "--vault-dir", vault,
+        spawn("edge", [BIN / "rta-gateway", "--validators", ",".join(rpc), "--bind", edge], env)
+        subprocess.run([BIN / "rta-signer", "--init-vault", "--vault-dir", vault,
                         "--passphrase-file", passphrase_file],
                        check=True, stdout=subprocess.DEVNULL, env=env)
-        spawn("signer", [BIN / "qtn-signer", "--vault-dir", vault, "--passphrase-file", passphrase_file,
+        spawn("signer", [BIN / "rta-signer", "--vault-dir", vault, "--passphrase-file", passphrase_file,
                          "--validator-rpc", rpc[0], "--bind", signer], env)
         wait_until(lambda: all(fetch(a, "/rpc/status")["height"] >= 2 for a in rpc))
         wait_until(lambda: fetch(signer, "/health")["validator_height"] >= 2)
@@ -170,7 +170,7 @@ def run(directory):
         gas = fetch(rpc[0], account)["total_gas"]
         order_file = directory / "order.cbor"
         order_file.write_bytes(bytes.fromhex(fixture["order"]))
-        client = [BIN / "qtn-cli", "threshold"]
+        client = [BIN / "rta-cli", "threshold"]
         gateway = ["--url", "http://" + edge]
         order_response = subprocess.check_output(client + ["order", "--cbor-file", order_file] + gateway)
         admitted = json.loads(order_response)
@@ -223,7 +223,7 @@ def run(directory):
             settled = fetch(addr, account)
             assert settled["total_gas"] == gas and settled["received_gas"] == 50
         # Fetch through the gateway, then verify offline using only the local anchor cache.
-        beacon = [BIN / "qtn-cli", "beacon"]
+        beacon = [BIN / "rta-cli", "beacon"]
         anchors = directory / "landmarks.cbor"
         proof = directory / "beacon.cbor"
         landmarks = json.loads(subprocess.check_output(beacon + [
@@ -246,7 +246,7 @@ def run(directory):
         for proc in processes.values():
             stop(proc)
 
-    # Stage 2 (`A05` / `V12`): Signed genesis with active `qtn-signer --worker` L2 completion,
+    # Stage 2 (`A05` / `V12`): Signed genesis with active `rta-signer --worker` L2 completion,
     # single-use WAL check across worker restart, worker #9 exit + reselection, and verified receipt.
     l2_dir = directory / "live_l2"
     l2_dir.mkdir()
@@ -267,5 +267,5 @@ def run(directory):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="qtn-nodes-21-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="rta-nodes-21-") as tmp:
         run(Path(tmp))

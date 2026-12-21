@@ -1,13 +1,13 @@
 {
-  "name": "@qtn/web",
+  "name": "@rootance/web",
   "version": "0.5.0",
   "private": true,
-  "description": "Bilingual (EN / zh-CN) static landing page for QuantumTrust Network (https://quantumtrust.network).",
+  "description": "Bilingual (EN / zh-CN) static website for Rootance (https://rootance.org).",
   "license": "Apache-2.0",
-  "homepage": "https://quantumtrust.network",
+  "homepage": "https://rootance.org",
   "repository": {
     "type": "git",
-    "url": "https://github.com/quantumtrust-network/qtn.git",
+    "url": "https://github.com/Rootance/rootance.git",
     "directory": "apps/web"
   },
   "type": "module",

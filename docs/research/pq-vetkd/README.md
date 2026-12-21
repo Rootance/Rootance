@@ -22,7 +22,7 @@ Existing snapshots without an activation policy remain on their original rules. 
 
 ```rust
 chain.threshold_accounting.vetkd_policy =
-    Some(qtn_core::threshold::VetKdPolicy::at_height(activation_height)?);
+    Some(rta_core::threshold::VetKdPolicy::at_height(activation_height)?);
 ```
 
 New signed `VetKdPolicy::at_height` policies commit `registered_beacon = true` at key 3. Old policies omit the key and preserve their original MP12 K₀ route across replay. Activation follows the height committed in genesis. The optional configuration is part of a newly signed genesis. Retrofitting it into an existing historical snapshot would change that snapshot's commitment. The new freeze leaf and handover certificate affect consensus. Nodes that retain an older deployment need a coordinated state and protocol upgrade. The pre-testnet snapshot loader enforces the storage schema version.
@@ -33,7 +33,7 @@ The caller of `PinnedDirectory::publish` authenticates the publication, chain, g
 
 ## Published measurements
 
-The [December 20 archive](https://github.com/quantumtrust-network/QTN/tree/aee69ed12cc599a9881b4aef907df429dccb4c3a/docs/research/pq-vetkd/runs/2026-12-20) contains the raw logs, CSVs, source revisions and checksums for the paper. Git tracks the [manuscript](paper.zh-CN.md) and scripts. Measurements and rendered PDFs live under the repository's ignored `output/` directory.
+The [December 20 archive](https://github.com/Rootance/QTN/tree/aee69ed12cc599a9881b4aef907df429dccb4c3a/docs/research/pq-vetkd/runs/2026-12-20) contains the raw logs, CSVs, source revisions and checksums for the paper. Git tracks the [manuscript](paper.zh-CN.md) and scripts. Measurements and rendered PDFs live under the repository's ignored `output/` directory.
 
 From the repository root, restore the published measurements once if `output/pq-vetkd/runs/` is absent. This requires the archive commit in your local Git history. The command preserves existing files.
 
@@ -107,7 +107,7 @@ The CSVs beside the manuscript and original entries in [validation.txt](validati
 The deliberate slow-response CLI regression runs from the paper revision. A loopback server reads one POST and waits 92 seconds before returning HTTP 503. The test requires the CLI to deliver that response with no second request.
 
 ```sh
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo test --locked -p qtn-cli --bin qtn-cli \
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo test --locked -p rta-cli --bin rta-cli \
   tests::synchronous_vetkd_waits_for_a_delayed_response_without_reposting -- --ignored --exact --test-threads=1
 ```
 
@@ -127,8 +127,8 @@ The worker regression uses one pinned test validator on loopback, a certified Si
 Run the storage and CLI failure regressions in isolation from the repository root.
 
 ```sh
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-node -p qtn-cli \
-  --lib --bin qtn-cli --test threshold_order --test-threads=1 \
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-node -p rta-cli \
+  --lib --bin rta-cli --test threshold_order --test-threads=1 \
   -E 'test(/worker_rotation_|mixed_legacy_and_scoped_expiry|invalid_order_arguments/)'
 ```
 
@@ -164,7 +164,7 @@ CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-node -p
 | P2-5 · expiry | Expired obligations and observed unused slots are reclaimed across restart. Indexed unbound slots and per-slot deadlines keep unrelated live deliveries off the sweep path. |
 | P2-6 · driver files | Remove superseded public records after worker confirmation, preserve the active and future files, and repeat the cleanup. |
 
-The consensus cases run in [the clock and beacon integration suite](../../../crates/qtn-core/tests/bft_clock_and_beacon.rs). The [vault regressions](../../../crates/qtn-node/src/signer_vetkd_masters.rs) use deterministic storage and a test KDF. The [driver regressions](../../../crates/qtn-node/src/bin/signer/beacon.rs) cover public-file retention.
+The consensus cases run in [the clock and beacon integration suite](../../../crates/rta-core/tests/bft_clock_and_beacon.rs). The [vault regressions](../../../crates/rta-node/src/signer_vetkd_masters.rs) use deterministic storage and a test KDF. The [driver regressions](../../../crates/rta-node/src/bin/signer/beacon.rs) cover public-file retention.
 
 ## RFC acceptance matrix
 
@@ -183,4 +183,4 @@ The consensus cases run in [the clock and beacon integration suite](../../../cra
 
 ## Interpretation of the beacon bound
 
-For correctly generated keys, honest bounded noise and a complete ciphertext, the worst-case coefficient error is 1,540,085 against a decoding threshold of 2,095,104. This integer bound concerns correct decoding of a complete honest ciphertext in the separate ephemeral Beacon implementation. It does not measure key extraction, network failures or the distribution of outputs when participants withhold shares. The ephemeral batch configuration and acceptance checks can be read in [beacon_pke.rs](../../../crates/qtn-core/src/beacon_pke.rs) and [beacon_air.rs](../../../crates/qtn-zk/src/beacon_air.rs) at the source in the current manifest. ML-KEM is used for separate transport in this prototype. [NIST FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)
+For correctly generated keys, honest bounded noise and a complete ciphertext, the worst-case coefficient error is 1,540,085 against a decoding threshold of 2,095,104. This integer bound concerns correct decoding of a complete honest ciphertext in the separate ephemeral Beacon implementation. It does not measure key extraction, network failures or the distribution of outputs when participants withhold shares. The ephemeral batch configuration and acceptance checks can be read in [beacon_pke.rs](../../../crates/rta-core/src/beacon_pke.rs) and [beacon_air.rs](../../../crates/rta-zk/src/beacon_air.rs) at the source in the current manifest. ML-KEM is used for separate transport in this prototype. [NIST FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)

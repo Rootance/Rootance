@@ -1,4 +1,4 @@
-# AGENTS.md — QuantumTrust Network (`qtn`)
+# AGENTS.md — Rootance (`rta`)
 
 > This codebase is yours: what it's for and how it's built are your call, and you'll keep building on it.
 >
@@ -9,12 +9,12 @@
 ## 1. Workspace Layout
 
 ```text
-qtn/
+rootance/
 ├── Cargo.toml                 # Cargo virtual workspace (resolver = "2"), shared version & deps
 ├── Cargo.lock                 # Unified Rust lockfile (keep committed)
 ├── crates/
-│   ├── qtn-zk/                # Plonky3 KoalaBear deg-5 + SIMD LogUp STARKs (58-query Proven Johnson-Bound ZkSignDisputeProofV4 / ReshareDeal/AccAir, MlDsaKoalaAir, dispute-only VetKdExtractShareAir, FinalityAggregateAir) & FIPS 203 ML-KEM-768 delivery
-│   ├── qtn-core/              # Core protocol lib + unified node daemon binary (`qtn-core`)
+│   ├── rta-zk/                # Plonky3 KoalaBear deg-5 + SIMD LogUp STARKs (58-query Proven Johnson-Bound ZkSignDisputeProofV4 / ReshareDeal/AccAir, MlDsaKoalaAir, dispute-only VetKdExtractShareAir, FinalityAggregateAir) & FIPS 203 ML-KEM-768 delivery
+│   ├── rta-core/              # Core protocol lib + unified node daemon binary (`rta-core`)
 │   │   └── src/
 │   │       ├── account_id.rs  # 16B unified Base64URL AccountId, derivation, vanity miner
 │   │       ├── chain_kernel.rs# Zero-clone OverlayMap/CertRegistryOverlay 3-state MapSavepoint E-RoT PoS-BFT state machine, lock-free ChainAuthSnapshot, VetKdIdentityScope, Passkey COSE_Sign1, Gas controller & witness-free replay
@@ -34,11 +34,11 @@ qtn/
 │   │       ├── dkg.rs / stash.rs / signer.rs / ring.rs / shamir.rs
 │   │       ├── fast_plane.rs  # 43-of-64 52-bit NTT lattice BFT finality & PQ-ICCSA
 │   │       ├── pq_vetkd.rs / vetkd_protocol.rs / mp12_mpc.rs # Module-MP12 true offline FO-IBE (see the warm 64 B measurements in `docs/research/pq-vetkd`), active-secure oblivious `SampleG` (`sample_g_draws = 1`), dense RLWE-2048 tpk, optimistic 0-STARK derive & dispute-only 58-query Johnson-bound 112x4096 VetKdExtractShareAir
-│   │       ├── mtc_plants/    # IETF PLANTS (`draft-ietf-plants-merkle-tree-certs-09`) TrustAnchorId (PEN 56555), C2SP `0x06` ML-DSA-44 signed-note cosigners, `SEQUENCE OF IA5String` prefix, 12-step clock-anchored O(log R) verifier, height-8 tiled log & O(Δ) zero-clone ledger overlays
+│   │       ├── mtc_plants/    # IETF PLANTS (`draft-ietf-plants-merkle-tree-certs-09`) TrustAnchorId (PEN 56555, Rootance Authority), C2SP `0x06` ML-DSA-44 signed-note cosigners, `SEQUENCE OF IA5String` prefix, 12-step clock-anchored O(log R) verifier, height-8 tiled log & O(Δ) zero-clone ledger overlays
 │   │       ├── x509.rs / csr.rs / pki_chain.rs / time_util.rs
 │   │       ├── lib.rs         # Public module exports & integration test suite
 │   │       └── main.rs        # Simulation exporter & `--serve` node entrypoint
-│   ├── qtn-mpc/               # Hardware-accelerated accountable pure-Rust MPC (arXiv:2601.20917)
+│   ├── rta-mpc/               # Hardware-accelerated accountable pure-Rust MPC (arXiv:2601.20917)
 │   │   └── src/
 │   │       ├── gf2_128_hw.rs / gf256.rs # Hardware `vmull_p64`/`pclmulqdq` GF(2^128) SPDZ MACs, 128-way bit-sliced comparators & SWAR GF(2^8) Shamir/RS checks
 │   │       ├── aead_channel.rs# 1-RTT mutual ML-KEM-768 + ML-DSA-65 handshake -> ChaCha20-Poly1305 streams, EchoTranscriptHasher & dispute frames
@@ -47,7 +47,7 @@ qtn/
 │   │       ├── offline.rs     # Dealerless AEAD 16-slot pre-signature pipeline (`PreSigBundleManifest`, unbiased 20-bit FIPS 204 nonces `~97%` bundle hit rate, zero `w_0` leakage)
 │   │       ├── online.rs      # Pre-Open MAC/Echo gated online signing (`ExcludeSilent` liveness retry, zero rejected-`z` leakage, `Equivocation`/`InvalidShare`)
 │   │       └── wire.rs        # Wire framing for Commonware `CH_MPC_OFFLINE`
-│   ├── qtn-node/              # Commonware multi-host BFT stack (`qtn-validator`, `qtn-signer`, `qtn-gateway`) & Byzantine + faulty-storage chaos sim
+│   ├── rta-node/              # Commonware multi-host BFT stack (`rta-validator`, `rta-signer`, `rta-gateway`) & Byzantine + faulty-storage chaos sim
 │   │   └── src/
 │   │       ├── mldsa_scheme.rs# Attributable deterministic FIPS 204 ML-DSA-65 Simplex Scheme & equivocation bridge
 │   │       ├── pq_transport.rs# Multiplexed commonware-p2p over X25519 + FIPS 203 ML-KEM-768 + ML-DSA-65 PQ-hybrid Upgrader (channels 0..=10 incl. CH_MEMPOOL_BATCH=9 & CH_LANDMARK_WOTS=10)
@@ -59,9 +59,9 @@ qtn/
 │   │       ├── mpc_offline.rs # Signed `CH_MPC_OFFLINE` Profile P2 runtime & two-layer asymmetric 58-query `FinalityAggregateAir` landmark checkpoints
 │   │       ├── validator_rpc.rs / gateway_edge.rs # Verifiable KeyValueProof/ExclusionProof/L1HeaderTiledLog/AnchoredMtcInclusionProof + 3-tier CBOR/JSON (`simplex-landmark` 0-sig < 1 KB / `simplex-stark` / `simplex-mldsa65`) proofs + `/chain/tlog/*` & Keep-Alive batch gateway proxy
 │   │       ├── chaos_sim.rs   # Deterministic Byzantine + silent-exclusion + active-slashing + `storage::faulty` torn-write chaos simulation suites
-│   │       └── bin/{qtn-validator,qtn-signer,qtn-gateway}.rs # incl. `qtn-signer --driver` autonomous L2 threshold / StrongBeacon order driver
-│   └── qtn-cli/               # Standalone zero-runtime-dependency CLI binary (`qtn-cli`, strictly zero `commonware-*` deps)
-│       └── src/main.rs        # Uses only `qtn_core::*` public APIs (incl. PLANTS `mtc-verify`, `beacon` / PQ TSA & offline Module-MP12 `vetkd`)
+│   │       └── bin/{rta-validator,rta-signer,rta-gateway}.rs # incl. `rta-signer --driver` autonomous L2 threshold / StrongBeacon order driver
+│   └── rta-cli/               # Standalone zero-runtime-dependency CLI binary (`rta-cli`, strictly zero `commonware-*` deps)
+│       └── src/main.rs        # Uses only `rta_core::*` public APIs (incl. PLANTS `mtc-verify`, `beacon` / PQ TSA & offline Module-MP12 `vetkd`)
 ├── sdks/                      # Multi-language SDKs (rust, ts, python, go, swift, kotlin)
 ├── apps/                      # First-party clients (mobile/PWA operator app, explorer, wallet)
 ├── scripts/
@@ -72,7 +72,7 @@ qtn/
 ```
 
 - Declare shared Rust versions and third-party crates in root `Cargo.toml` (`[workspace.package]` / `[workspace.dependencies]`), and inherit them via `.workspace = true` in member crates.
-- Keep `crates/qtn-cli` strictly decoupled via `qtn_core` public APIs and minimal dependencies.
+- Keep `crates/rta-cli` strictly decoupled via `rta_core` public APIs and minimal dependencies.
 
 ---
 
@@ -87,7 +87,7 @@ qtn/
 > - **Serialize all Cargo invocations**: NEVER run two `cargo` commands concurrently. Use `CARGO_BUILD_JOBS=2` (or `3` on Apple Silicon with `[profile.test]`) and `RAYON_NUM_THREADS=2` (or `RAYON_NUM_THREADS=1 TOKIO_WORKER_THREADS=2` for multi-process E2E helpers).
 > - **NEVER override `RUSTFLAGS`**: `.cargo/config.toml` sets the workspace CPU ISA baseline to `+avx2,+pclmulqdq` (`x86_64` Haswell+) and `+neon,+aes` (`aarch64` ARMv8-A+Crypto / Apple Silicon). Overriding `RUSTFLAGS` wipes out SIMD acceleration (making STARK/MPC tests 3–6× slower) and invalidates the compiled target cache.
 
-Run fast, 16 GB-safe commands from the repository root (`qtn/`):
+Run fast, 16 GB-safe commands from the repository root (`rootance/`):
 
 ```bash
 # 1. Fast workspace compile & lint gate (ALWAYS pass with 0 warnings before finishing Rust changes)
@@ -97,7 +97,7 @@ CARGO_BUILD_JOBS=2 cargo check --workspace --all-targets
 #    (Light tests run 3-way parallel; heavy STARK/chaos/cluster tests serialize automatically!)
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run -p <crate> <specific_test_filter>
 # Example lightweight chaos check (use instead of the heavy 64+13 simulation):
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run -p qtn-node v3_lightweight_byzantine_chaos
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run -p rta-node v3_lightweight_byzantine_chaos
 # Fallback if cargo-nextest is not installed:
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo test -p <crate> --lib <specific_test_filter> -- --test-threads=2
 
@@ -109,14 +109,14 @@ python3 -B scripts/verify_lattice_security.py
 QTN_PROFILE=ci python3 -B scripts/e2e_acme_client.py
 QTN_PROFILE=ci RAYON_NUM_THREADS=1 TOKIO_WORKER_THREADS=2 python3 -B scripts/e2e_threshold_nodes.py
 
-# 5. External X.509v3 + CRL check (only after exporting certs_out/* via `./target/ci/qtn-core`)
+# 5. External X.509v3 + CRL check (only after exporting certs_out/* via `./target/ci/rta-core`)
 python3 -B scripts/verify_openssl.py
 ```
 
 **Operational caveats:**
 - Everyday tests no longer need `--release`: `[profile.test]` already runs at `opt-level = 2` with incremental compilation and 256 codegen units. Reserve `--release` (`codegen-units = 1`) for final distribution builds (`release.yml`) and formal benchmarks.
 - Always run Python with **`python3 -B`** to avoid leaving `__pycache__/` in the working tree.
-- Do **not** run `./target/{ci,release}/qtn-core` without `--serve` unless you specifically need to regenerate `certs_out/` artifacts.
+- Do **not** run `./target/{ci,release}/rta-core` without `--serve` unless you specifically need to regenerate `certs_out/` artifacts.
 - `scripts/e2e_acme_client.py` auto-resolves binaries relative to repo root (`CARGO_TARGET_DIR` and `QTN_PROFILE` respected if set) and asserts that `/acme/directory` reports the active workspace version from root `Cargo.toml`. Keep workspace version updates synchronized across root `Cargo.toml`, `acme_server.rs`, and `e2e_acme_client.py` (and omit hardcoded version numbers from `docs/` during active pre-testnet development; internal protocol/schema/vault versions reset to `1` at public testnet launch).
 
 ---
@@ -140,16 +140,16 @@ python3 -B scripts/verify_openssl.py
    - System reserved IDs `0..=u32::MAX` (`AccountId::is_system_reserved()`) must remain rejected as tx senders, registration targets, transfer/mint recipients, guardians, and delegation targets.
    - Once `pq_lock = true`, classical `COSE -7` (`ES256`) must remain rejected across **all** state-mutating paths. Preserve lockout guards preventing revocation of the last credential (or last `ML-DSA-65` credential under `pq_lock`).
    - **Every ledger mutation goes through a block**: user actions are `SignedPasskeyTx` transactions (executed via zero-clone `OverlayMap` / `CertRegistryOverlay` + `MtcDualTrackFrontier`); gateway-side mutations (faucet, ACME account opening / welcome burn, EAB sponsor seeding, `AppendMtcLogEntry`, certificate records & ownership, identity bindings, revocations, `keyChange`) are typed `SystemOp`s applied with `apply_system_op` and sealed by `settle_gateway_operation` (ops + fee atomically, undo on failure). `acme_server.rs` must never write `chain.accounts`, `cert_registry`, `cert_owners` or `identity_registry` directly. Adding a mutation path means adding a `SystemOp` variant, and `replay_block` must still reproduce every state root (covered by `test_block_replay_reproduces_every_state_root_and_rejects_tampering`).
-   - Identity URIs (`identity.rs`): `scheme://<dns-name>` / `did:web:` need fresh proof of DNS control, `qtn://<AccountId>/` belongs to that account, `urn:` / non-web `did:` are first come + owner only, and `dns:` is reserved for ACME. Re-binding supersedes (revokes, reason `4`) the previous record in the same block.
-4. **Compact CBOR & `StableCodec` (`crates/qtn-core/src/stable_codec.rs`)**:
+   - Identity URIs (`identity.rs`): `scheme://<dns-name>` / `did:web:` need fresh proof of DNS control, `rta://<AccountId>/` belongs to that account, `urn:` / non-web `did:` are first come + owner only, and `dns:` is reserved for ACME. Re-binding supersedes (revokes, reason `4`) the previous record in the same block.
+4. **Compact CBOR & `StableCodec` (`crates/rta-core/src/stable_codec.rs`)**:
    - Key `0` is reserved; use positive integer CBOR keys (`cbor2::Cbor`) matching between domain structs and `*Repr`.
    - With `cbor2::Cbor` on enums (`SystemPrimitivePayload`), reusing an integer key across two variants requires the **exact same Rust field name** in both variants (e.g., `shortlived` uses key `35` in both `RegisterMtcCert` and `RequestThresholdX509Cert`).
    - Encode binary fields strictly with `serde_bytes::ByteBuf` / `serde_bytes::ByteArray<N>` (never raw `Vec<u8>` or `[u8; N]`).
-   - Bump `STORAGE_SCHEMA_VERSION` in `crates/qtn-core/src/storage.rs` whenever making an incompatible change to persisted CBOR schemas.
+   - Bump `STORAGE_SCHEMA_VERSION` in `crates/rta-core/src/storage.rs` whenever making an incompatible change to persisted CBOR schemas.
    - When adding many fields to `serde_json::json!({ ... })` in `acme_server.rs`, split nested objects into local `let *_json = json!({ ... });` bindings instead of raising `#![recursion_limit]`.
 5. **Security & zero-dependency discipline**:
    - Zeroize secret keys, nonces, rejected signing slots, and loaded genesis seeds on drop (`zeroize`).
-   - Preserve per-replica `fsync`ed WAL tombstones (`fixed::Journal<E, ConsumedNonceFrame>` in `qtn-signer`, `wal/replica-*.wal` in single-host `qtn-core`), private-IP SSRF blocking for public HTTP-01 (the default; loopback only with `--loopback-http01` / `--dev`), minimal-DER CSR validation, and pure `serverAuth` EKU isolation on Track A profiles.
+   - Preserve per-replica `fsync`ed WAL tombstones (`fixed::Journal<E, ConsumedNonceFrame>` in `rta-signer`, `wal/replica-*.wal` in single-host `rta-core`), private-IP SSRF blocking for public HTTP-01 (the default; loopback only with `--loopback-http01` / `--dev`), minimal-DER CSR validation, and pure `serverAuth` EKU isolation on Track A profiles.
    - Threshold signing: every threshold `ML-DSA-65` signature passes the release gate (independent `fips204` verification under the committee key) inside `aggregate_bundle_and_finalize` before it is returned. Pre-signature bundles and vetKD session ids are single-use: after a failed round, retry with a fresh bundle or session (`VETKD_RETRY_SHIFT`, base IDs strictly `< VETKD_BASE_SESSION_LIMIT = 2^56`) and other replicas, never re-send one to a different signer set. Signer selection (`choose_live_signers`, per-call exclusion, suspected replicas) only affects liveness; replay checks the recorded receipts, not who signed.
    - Secure defaults: the faucet, ACME welcome grant, loopback HTTP-01 and the well-known devnet EAB key stay **off** unless `--dev` (or the individual flag) is passed.
    - WebPKI rules: RFC 8659 CAA is checked before the challenge and must be at most `CAA_MAX_AGE_SECS` (8 h) old at finalize; validity periods are inclusive (`notAfter = notBefore + days * 86_400 - 1`); serials derive from `block_entropy` (`fast_beacon`, binding `latest_strong_beacon` + `RANDAO` reveal, never from predictable public data alone); subscriber revocation reasons are limited to `0, 1, 3, 4, 5, 9` (`validate_subscriber_revocation_reason`) and revocation is never blocked by billing or the block rate; the ICA CRL is signed by the ICA and the ICA's own revocation status by the root (`/pki/root-crl.pem`); CRLs are re-signed on every revocation and, when served, once older than half of their 7-day validity, with strictly increasing `cRLNumber`s.
@@ -161,6 +161,7 @@ python3 -B scripts/verify_openssl.py
 
 ## 4. Documentation
 
+- **Public Brand & No-Tokenomics Presentation Policy**: Canonical brand is **Rootance** (`rootance.org`, `github.com/Rootance/rootance`, authority `O=Rootance Authority`, crates `rta-*`). Public website (`apps/web/`), `README.md` / `README.zh-CN.md`, and public overview documentation intentionally **hide tokenomics and `Gas` fee tables** while underlying `crates/rta-core` consensus/accounting state invariants remain intact. Never use `金库` for key vaults in Simplified Chinese (`单点密钥库` / `密钥库`). Omit hardcoded version numbers (`v0.5.0`, `STORAGE_SCHEMA_VERSION = ...`) from public docs.
 - **Keep bilingual docs synchronized** whenever modifying tokenomics, CLI subcommands, HTTP routes, CBOR keys, `SystemOp` variants or domain-separation tags:
   - `README.md` & `README.zh-CN.md` (overview, quickstart, docs table)
   - `docs/whitepaper.md` & `docs/whitepaper.zh-CN.md`

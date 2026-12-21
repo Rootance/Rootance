@@ -2,8 +2,8 @@ use fips204::{
     ml_dsa_65,
     traits::{KeyGen, SerDes},
 };
-use qtn_core::{chain_kernel::AccountId, pq_vetkd::*, qvsp::*, ring::os_seeded_rng};
-use qtn_qvsp_client::pqii::*;
+use rta_core::{chain_kernel::AccountId, pq_vetkd::*, qvsp::*, ring::os_seeded_rng};
+use rta_qvsp_client::pqii::*;
 use serde_bytes::ByteBuf;
 use std::collections::BTreeMap;
 
@@ -81,13 +81,13 @@ fn qvsp_q4_vectors_delegation_rotation_and_lost_device_review() {
         hex::decode("036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296").unwrap();
     components.extend(old.public_key.clone().into_bytes());
     components.extend(rp);
-    let hybrid = qtn_core::chain_kernel::PasskeyCredential {
+    let hybrid = rta_core::chain_kernel::PasskeyCredential {
         cred_id: "k".into(),
-        alg: qtn_core::chain_kernel::CosePasskeyAlg::HybridBiometricPq,
+        alg: rta_core::chain_kernel::CosePasskeyAlg::HybridBiometricPq,
         public_key_bytes: components.into(),
         webauthn_rp_id_sha256: Some(rp.into()),
     };
-    qtn_core::chain_kernel::validate_passkey_credential(&hybrid).unwrap();
+    rta_core::chain_kernel::validate_passkey_credential(&hybrid).unwrap();
     assert_eq!(
         hex::encode(hybrid.challenge(PRIMARY_CONTEXT, &[0; 32], 0).unwrap()),
         "ae4f1aabb27ada373d653ceb8a68070c6e30961547bbdcc21e7ac450602ba176"

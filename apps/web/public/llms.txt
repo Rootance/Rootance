@@ -1,44 +1,36 @@
-# QuantumTrust Network (QTN)
+# Rootance (RTA)
 
-> QuantumTrust Network (QTN) is an open-source network for post-quantum certificates and digital identity. Use v0.5.0 for local integration tests and protocol review only. Issuance and revocation are recorded on a replayable ledger. The Devnet demo uses isolated development keys.
+> Building a decentralized root of trust for the digital world. Rootance is an open-source post-quantum threshold PKI, Merkle Tree Certificate (MTC) authority, and verifiable key-derivation network written in Rust. Currently in pre-testnet development for local testing and protocol review only.
 
-- Canonical Domain: `quantumtrust.network`
-- Open-Source Repository: `github.com/quantumtrust-network/qtn`
-- Authority Distinguished Names: `O=QuantumTrust Authority, CN=QuantumTrust Root G1` / `CN=QuantumTrust Issuing CA G1`
-- DNS CAA Identity: `0 issue "quantumtrust.network"` (verified within 8 h of ACME finalize)
+- Canonical Domain: `rootance.org`
+- Open-Source Repository: `github.com/Rootance/rootance`
+- X (Twitter): `@Rootance`
+- Authority Distinguished Names: `O=Rootance Authority, CN=Rootance Root G1` / `CN=Rootance Issuing CA G1`
+- DNS CAA Identity: `0 issue "rootance.org"` (re-verified within 8 h of ACME finalize)
 - Simplified Chinese Summary: `/llms-zh.txt`
-- [Local Devnet guide](/#quickstart) · [DNS CAA generator](/caa/) · [Node economics simulator](/economics/)
+- [Local Devnet guide](/#quickstart) · [DNS CAA generator](/caa/)
 
-## Why QuantumTrust Matters
+## Core Capabilities
 
-1. **Post-quantum signatures** use the ML-DSA-65 algorithm from FIPS 204.
-2. **Threshold signing** requires 11 of 16 members for the root and 9 of 13 for the issuing CA. Block finality uses a separate 43-of-64 quorum.
-3. **Compact proofs** let clients verify a Merkle Tree Certificate (MTC) using a short inclusion proof. The 100 million certificate example estimates 960 B for the proof alone. Actual handshake sizes and latency vary.
+1. **Threshold Post-Quantum PKI (`ML-DSA-65`)**: Root signing requires 11 of 16 independent nodes; issuing CA and key-derivation committees require 9 of 13. No single vault ever holds the full root key.
+2. **Merkle Tree Certificates (`IETF PLANTS MTC`)**: Height-8 tiled Merkle logs with CA and independent Mirror Cosigner Landmarks deliver `< 1 KB` (`~960 B` at 100M active certificates) offline inclusion proofs in microseconds, plus priority emergency revocations.
+3. **Offline Identity Key Derivation (`Module-MP12 PQ-vetKD`)**: Senders encrypt offline in `~30 μs` using the master public key; authorized identity holders extract blinded decryption shares without key escrow.
+4. **Trusted Time & Verifiable App State (`PQ TSA`, `tlock`, `QVSP`)**: Monotonic 2-second BFT wall-clock slots power `< 1 KB` post-quantum document timestamps, public UTC timelocks, and verifiable light-client application records.
 
-## Architecture & Dual-Root Model
+## Dual-Root Architecture
 
-- **Track B** lets applications test agent identity (PQ-ICCSA), service credentials and experimental PQ-vetKD with a separately configured trust root.
-- **Track A** targets public WebPKI with ACME v2, serverAuth-only profiles and revocation lists. Browser root inclusion and independent audits are outstanding. Both the 15 March 2027 automation milestone in the [Chrome Root Program Policy](https://googlechrome.github.io/chromerootprogram/crp/policy/) and the MTC requirements in the [Chrome Quantum-resistant Root Program Policy](https://googlechrome.github.io/chromerootprogram/cqrp/policy/) are separate from QTN’s roadmap.
+- **Track B (Application & Agent Root)**: Applications pin the Rootance trust anchor directly for `mTLS`, AI agent credentials (`PQ-ICCSA`), `PQ-vetKD`, and `QVSP` records.
+- **Track A (Public WebPKI Root — Pre-Inclusion Prototype)**: Standards-compliant RFC 8555 ACME v2 and IETF PLANTS MTC issuance targeting future browser root-program qualification after certified FIPS 140-3 Level 3 HSM ceremonies and independent audits.
 
-## Safety Guarantees & E-RoT Pure-BME Economics
+## Documentation Index
 
-- **`pq_lock` One-Way Upgrade Ratchet**: Onboard smoothly with existing `ES256` (`COSE -7`) passkeys or ACME clients, rotate to `ML-DSA-65` (`COSE -49`), and engage `pq_lock = true` to permanently block classical downgrade attacks across every state-mutating path.
-- **Always-Free (`0 Gas`) Emergency Revocations**: Prepaid at issuance, with ACME/gateway revocations exempt from block rate limits—compromised keys can always be revoked immediately even with a `0.00 QTN` / `0 Gas` balance.
-- **E-RoT Pure-BME `Gas` & `QTN`**: Capacity-anchored one-hop `Gas` (`minted_gas` 1-hop / `received_gas` 0-hop spent first) minted solely by burning `QTN` (zero PoW, zero fiat oracles, zero free staking quotas, optional fiat billing via off-chain ACME EAB sponsors). Costs: light tx `1`, 7d MTC `2`, 90d MTC / `PQ-ICCSA` `5`, revocation `0`, `PQ-vetKD` `50`, 7d X.509 `80`, 90d X.509 `120`.
-- **Supply & Five-Pool Split**: `100M QTN` reference genesis, smooth exponential decay `1.50 -> 0.25 QTN/block` (`3,942,000 QTN/yr` perpetual tail). `75%` of every burn is permanently removed; `25%` recycles via 30-day EMA into Five-Pool Proof-of-Service rewards: `35%` L1 Validators (14d unbond) / `40%` L2 Signers (28d unbond) / `15%` MTC Archive / `7%` Treasury (10% cap) / `3%` Insurance (5% supply cap, overflow auto-burned).
-
-## Devnet v0.5.0 Honesty Boundaries
-
-- **Available for review** — Local HTTP/ACME v2 gateway and CLI, replayable block commitments, Commonware multi-host components, the QTN storage engine, Profile P2 MPC, Plonky3 STARK circuits, verification scripts and tests. The combined local server requires `--dev-single-host-direct-sign`. Use only isolated development keys.
-- **Mandatory Mainnet Gates**: External third-party cryptographic and BFT safety/liveness audits, multi-ASN MPIC domain validation, certified FIPS 140-3 Level 3 HSM ceremonies, WebTrust/ETSI audits, and CCADB / browser root-store inclusion. Do NOT use v0.5.0 in production or to custody real funds.
-
-## Primary Repository Specifications (`github.com/quantumtrust-network/qtn`)
-
-- `docs/whitepaper.md` — QuantumTrust Network Whitepaper (`v1.0`)
-- `docs/blueprint.md` — Protocol, Crypto & Tokenomics Blueprint (`v0.5.0`)
-- `docs/multi-node-architecture-rfc.md` — Multi-Node BFT, ZK-VSR & Profile P2 MPC (`RFC-001`)
-- `docs/storage-architecture-rfc.md` — Four-Pillar QMDB/MMB Storage Engine (`RFC-002`)
-- `docs/governance-and-roles.md` — Ecosystem Stakeholders, Governance & Rights-Obligations Spec (`v1.0`)
-- `docs/user-guide.md` — Complete User & Developer Guide (`v0.5.0`)
-- `docs/account-id-design.md` — Unified 16-Byte AccountId Specification (`v0.5.0`)
-- `docs/api-reference.md` — HTTP & CBOR/COSE API Reference (`v0.5.0`)
+- Whitepaper: `https://github.com/Rootance/rootance/blob/main/docs/whitepaper.md`
+- Protocol Blueprint: `https://github.com/Rootance/rootance/blob/main/docs/blueprint.md`
+- Master Key Custody Explained: `https://github.com/Rootance/rootance/blob/main/docs/master-key-custody-explained.md`
+- Merkle Tree Certificates: `https://github.com/Rootance/rootance/blob/main/docs/merkle-tree-certificates.md`
+- Offline Module-MP12 PQ-vetKD: `https://github.com/Rootance/rootance/blob/main/docs/pq-vetkd.md`
+- Trusted Time & Randomness Beacon: `https://github.com/Rootance/rootance/blob/main/docs/trusted-time-and-randomness-beacon.md`
+- Verifiable App State (QVSP): `https://github.com/Rootance/rootance/blob/main/docs/qvsp.md`
+- Governance & Roles: `https://github.com/Rootance/rootance/blob/main/docs/governance-and-roles.md`
+- User & Developer Guide: `https://github.com/Rootance/rootance/blob/main/docs/user-guide.md`
+- API Reference: `https://github.com/Rootance/rootance/blob/main/docs/api-reference.md`

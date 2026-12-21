@@ -1,7 +1,7 @@
 {
-  // Cloudflare Pages configuration for https://quantumtrust.network
+  // Cloudflare Pages configuration for https://rootance.org
   //
-  "name": "quantumtrust-web",
+  "name": "rootance-web",
   "compatibility_date": "2026-12-08",
   "pages_build_output_dir": "./public"
 }

@@ -195,7 +195,7 @@ def summary(log):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", nargs="?", type=Path)
-    parser.add_argument("--driver", action="store_true", help="use the nine-worker qtn-signer test")
+    parser.add_argument("--driver", action="store_true", help="use the nine-worker rta-signer test")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--save-binary", nargs=2, type=Path, metavar=("CARGO_JSONL", "DEST"))
     action.add_argument("--measure", nargs=2, type=Path, metavar=("REF_EXE", "FIXED_EXE"))
@@ -205,7 +205,7 @@ if __name__ == "__main__":
     if args.save_binary:
         if args.log:
             parser.error("--save-binary does not take a timing log")
-        save_binary(*args.save_binary, "qtn-signer" if args.driver else "signing_study")
+        save_binary(*args.save_binary, "rta-signer" if args.driver else "signing_study")
         raise SystemExit(0)
     if args.measure:
         if args.log is None or args.log.exists():

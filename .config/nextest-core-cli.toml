@@ -12,5 +12,5 @@ priority = 50
 
 [[profile.ci.overrides]]
 # Leave shorter tests available to fill slots as these long-running cases finish.
-filter = 'package(=qtn-core) & test(/test_audit_fixes_gateway_genesis|test_vetkd_derivation_routes|test_wave4_vetkd_identity_scopes/)'
+filter = 'package(=rta-core) & test(/test_audit_fixes_gateway_genesis|test_vetkd_derivation_routes|test_wave4_vetkd_identity_scopes/)'
 priority = 25

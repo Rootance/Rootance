@@ -1,6 +1,6 @@
 //! Small QVSP client for isolated deployments. Keep application data validation
 //! separate from consensus and authenticate every read against local pins.
-use qtn_core::{
+use rta_core::{
     chain_kernel::{AccountId, SignedPasskeyTx, SystemPrimitivePayload},
     light_client::{verify_app_master_json_with_trust, AppMasterUse, SimplexVerifierTrust},
     pq_vetkd::{PqTransportPublicKey, TransportKeyRef, VetKdEnvelope, VetKdIdentityScope},
@@ -133,7 +133,7 @@ impl LocalClient<'_> {
             scope,
             suffix,
             plaintext,
-            &mut qtn_core::ring::os_seeded_rng(),
+            &mut rta_core::ring::os_seeded_rng(),
         )
     }
 
@@ -167,7 +167,7 @@ impl LocalClient<'_> {
         key: &[u8; 32],
         min_height: u64,
         usage: AppMasterUse,
-    ) -> Result<qtn_core::light_client::VerifiedVetKdMaster, String> {
+    ) -> Result<rta_core::light_client::VerifiedVetKdMaster, String> {
         let path = format!("/pki/vetkd/keys/{}", hex::encode(key));
         let bundle = serde_json::from_slice(&self.exchange(&path, None, false)?)
             .map_err(|e| e.to_string())?;
@@ -190,7 +190,7 @@ impl LocalClient<'_> {
         min_height: u64,
         profile: &str,
         csr_der: &[u8],
-        attestations: Vec<qtn_core::pki_chain::DAcmeReplicaAttestation>,
+        attestations: Vec<rta_core::pki_chain::DAcmeReplicaAttestation>,
     ) -> Result<SystemPrimitivePayload, String> {
         claim.state_keys()?;
         let query = |r: &CollectionRef, key: &[u8]| AppQuery {

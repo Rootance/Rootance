@@ -2,7 +2,7 @@
 
 > **语言**: [English](merkle-tree-certificates.md) | 简体中文 · **关联文档**: [技术白皮书](whitepaper.zh-CN.md) · [门限签名 ML-DSA-65 指南](threshold-mldsa65.zh-CN.md) · [PQ-vetKD 指南](pq-vetkd.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [存储架构 RFC-002](storage-architecture-rfc.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md)
 
-本文面向前端/后端工程师、运维架构师与普通技术读者，通俗讲解 **MTC（Merkle Tree Certificates，默克尔树证书）**：为什么传统 X.509 证书一旦换成抗量子算法就会让网页握手体积暴涨数倍，以及 QuantumTrust Network 如何遵循 **IETF PLANTS 标准**（`draft-ietf-plants-merkle-tree-certs`）与 **`C2SP tlog-tiles`**，把抗量子证书证明压缩到 **不足 `1 KB`**、验签耗时压到 **不足 `2 微秒`**。
+本文面向前端/后端工程师、运维架构师与普通技术读者，通俗讲解 **MTC（Merkle Tree Certificates，默克尔树证书）**：为什么传统 X.509 证书一旦换成抗量子算法就会让网页握手体积暴涨数倍，以及 Rootance 如何遵循 **IETF PLANTS 标准**（`draft-ietf-plants-merkle-tree-certs`）与 **`C2SP tlog-tiles`**，把抗量子证书证明压缩到 **不足 `1 KB`**、验签耗时压到 **不足 `2 微秒`**。
 
 ---
 
@@ -63,7 +63,7 @@ flowchart TB
 
 很多工程师看到这里会马上追问：*“如果地标（Landmark）是周期性推进的，我刚扩容一台新服务器申请证书，难道要干等下一个地标发布才能上线提供 HTTPS 服务吗？”*
 
-**完全不用等。** QuantumTrust 严格按照 IETF PLANTS 规范，在标准 **RFC 8555 ACME v2** 流程上同时提供两种互补证书形态：
+**完全不用等。** Rootance 严格按照 IETF PLANTS 规范，在标准 **RFC 8555 ACME v2** 流程上同时提供两种互补证书形态：
 
 | 证书形态 | ACME 获取方式 | 证明字段（`id-alg-mtcProof`）里装了什么 | 体积与验签耗时 | 适用时机 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -72,11 +72,11 @@ flowchart TB
 
 ---
 
-## 4. QuantumTrust 的四大工程架构亮点
+## 4. Rootance 的四大工程架构亮点
 
 ### 4.1 双轨物理隔离（`Track A` 公网 Web vs. `Track B` 企业与智能体）
 
-浏览器根证书计划有一条铁律：受公网浏览器无条件信任的网站 HTTPS 证书树（纯 `serverAuth`），绝不允许混入企业内部 mTLS 客户端证书或自定义 URI 身份。QuantumTrust 在 IANA 私营企业号（`PEN`）`56555` 下实施了**物理双树与独立信任锚 ID 隔离**（CA ID 为 `56555.<track>`，日志 ID 为 `56555.<track>.0.<log_number>`；另注：`1.3.6.1.4.1.64829.2.2` 是 C2SP `mtc-tlog` 规范定义的日志前缀 X.509 扩展 OID）：
+浏览器根证书计划有一条铁律：受公网浏览器无条件信任的网站 HTTPS 证书树（纯 `serverAuth`），绝不允许混入企业内部 mTLS 客户端证书或自定义 URI 身份。Rootance 在 IANA 私营企业号（`PEN`）`56555` 下实施了**物理双树与独立信任锚 ID 隔离**（CA ID 为 `56555.<track>`，日志 ID 为 `56555.<track>.0.<log_number>`；另注：`1.3.6.1.4.1.64829.2.2` 是 C2SP `mtc-tlog` 规范定义的日志前缀 X.509 扩展 OID）：
 
 | 轨道 | 信任锚前缀（`TrustAnchorId`） | 日志代际号 `log_number` | 允许签发的业务与 ACME Profile | 独立镜像共签门禁 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -89,7 +89,7 @@ $$\text{serial} = (\text{log\_number} \ll 48) \;\mid\; \text{leaf\_index} \quad 
 
 ### 4.2 原生适配全球 CDN 的静态瓦片架构（`C2SP tlog-tiles`）
 
-如果全网几十亿客户端都去戳验证节点的动态数据库查证明，任何 RPC 集群都会被冲垮。`MtcTiledLogStore`（`crates/qtn-node/src/mtc_tiled_store.rs`）把整棵默克尔树切成了**高度为 8 的固定大小不可变静态文件瓦片**（每块满瓦片含 $256 \times 32\text{ B} = 8{,}192\text{ 字节}$）：
+如果全网几十亿客户端都去戳验证节点的动态数据库查证明，任何 RPC 集群都会被冲垮。`MtcTiledLogStore`（`crates/rta-node/src/mtc_tiled_store.rs`）把整棵默克尔树切成了**高度为 8 的固定大小不可变静态文件瓦片**（每块满瓦片含 $256 \times 32\text{ B} = 8{,}192\text{ 字节}$）：
 
 - 通过标准 `C2SP tlog-tiles` 静态路径对外暴露：
   - `/mtc/{track}/{log_no}/checkpoint`（标准 `c2sp.org/signed-note` 签名文本）
@@ -97,9 +97,9 @@ $$\text{serial} = (\text{log\_number} \ll 48) \;\mid\; \text{leaf\_index} \quad 
   - `/mtc/{track}/{log_no}/tile/{level}/{index...}`（永久强缓存 `Cache-Control: public, max-age=31536000, immutable`）
   - `/mtc/{track}/{log_no}/tile/entries/{index...}`
 - 任何普通对象存储（S3 / R2）、Nginx 或静态 CDN 都能以接近零成本镜像全网证书透明树。
-- **多机磁盘瓦片持久化与 `O(Δ)` 零拷贝回滚**：在多机 `qtn-validator` 节点中，内存链以 `frontier_only` 模式运行（内存仅保留 `O(log N)` 前沿哈希），完整叶子条目与高度-8 瓦片全部直落 `QtnStorageEngine.mtc_tiles`（`MtcTiledLogStore`），配合投机批 `O(Δ)` 回滚与多机显式检查点发布接口（`POST /rpc/mtc/{track}/publish-checkpoint`）。
+- **多机磁盘瓦片持久化与 `O(Δ)` 零拷贝回滚**：在多机 `rta-validator` 节点中，内存链以 `frontier_only` 模式运行（内存仅保留 `O(log N)` 前沿哈希），完整叶子条目与高度-8 瓦片全部直落 `QtnStorageEngine.mtc_tiles`（`MtcTiledLogStore`），配合投机批 `O(Δ)` 回滚与多机显式检查点发布接口（`POST /rpc/mtc/{track}/publish-checkpoint`）。
 
-验证者发布检查点前，运营者需用 `qtn-validator --mtc-trust FILE` 为每条轨道指定本地可信 JSON 文件。文件包含 `track`（`track-a` 或 `track-b`）、`caDerHex`（CA 证书 DER 的十六进制编码）和与 `cosigners.json` 同格式的 `mirrorCosigners` 数组。请通过独立渠道核实这些密钥和机构归属。未配置的轨道拒绝外部发布。晋升地标时，CA 和各见证者必须对同一个日志、树大小和根签名。按去除首尾空白并转为小写的机构名去重，A 轨至少两家，B 轨至少一家。
+验证者发布检查点前，运营者需用 `rta-validator --mtc-trust FILE` 为每条轨道指定本地可信 JSON 文件。文件包含 `track`（`track-a` 或 `track-b`）、`caDerHex`（CA 证书 DER 的十六进制编码）和与 `cosigners.json` 同格式的 `mirrorCosigners` 数组。请通过独立渠道核实这些密钥和机构归属。未配置的轨道拒绝外部发布。晋升地标时，CA 和各见证者必须对同一个日志、树大小和根签名。按去除首尾空白并转为小写的机构名去重，A 轨至少两家，B 轨至少一家。
 
 发布检查点时，验证者根据前后树大小重算覆盖区间，分别核验整树和每个非空覆盖子树的 CA 与独立镜像会签。各组签名按共签者 ID 严格升序排列。覆盖子树的签名时间戳为零，空区间不得附签名。整树见证时间与 CA 时间最多相差 300 秒。
 
@@ -111,11 +111,11 @@ $$\text{serial} = (\text{log\_number} \ll 48) \;\mid\; \text{leaf\_index} \quad 
 
 ---
 
-## 5. 带时钟锚定的 12 步离线验证与永久免费（`0 Gas`）紧急吊销
+## 5. 带时钟锚定的 12 步离线验证与优先通道紧急吊销
 
 如果一个验证器只算哈希路径、不看系统时间与吊销状态，就会把“曾经入树但已过期或已被黑客盗用吊销”的旧证书误判为合法。
 
-QuantumTrust 的离线验证器（`crates/qtn-core/src/mtc_plants/verify.rs` 中的 `verify_mtc_certificate` 及命令行 `qtn-cli mtc-verify`）强制执行**绑定真实时钟的 12 步闭环核验**：
+Rootance 的离线验证器（`crates/rta-core/src/mtc_plants/verify.rs` 中的 `verify_mtc_certificate` 及命令行 `rta-cli mtc-verify`）强制执行**绑定真实时钟的 12 步闭环核验**：
 
 1. 校验 X.509v3 内外层算法标识一致为 `id-alg-mtcProof`（`1.3.6.1.5.5.7.6.67`），并核对 Track A / Track B 的 EKU 与 SAN 合规边界；
 2. 校验当前真实时间 `not_before <= validation_unix_secs <= not_after` 且总有效期未超标；
@@ -126,9 +126,9 @@ QuantumTrust 的离线验证器（`crates/qtn-core/src/mtc_plants/verify.rs` 中
    - **0 签名地标模式**：计算出的根与本地钉住的可信 Landmark `(0, end, root_hash)` 逐字节完全相等；或
    - **Standalone 自包含模式**：通过 `CA Cosigner` **加** `>= 2` 家不同可信镜像共签机构的标准 `ML-DSA-44` 签名（单签名 `2,420 B`，对齐 `c2sp.org/mtc-tlog` 与 Chrome CQRP，采用 C2SP `0x06` `signed-note` 4 字节公钥绑定 `key_id = SHA-256(name || "\n" || 0x06 || pk)[..4]` 并校验镜像见证时间戳与吊销有效窗）在 `"subtree/v1\n\0"` 上的独立验签。
 
-针对完全断网环境，`qtn-cli mtc-verify` 还支持直接传入本地 `--checkpoint-file`、`--landmarks-file` 与 `--revocation-status` 文件，在零 HTTP 请求下执行同等严格的信任钉扎与新鲜度检查。
+针对完全断网环境，`rta-cli mtc-verify` 还支持直接传入本地 `--checkpoint-file`、`--landmarks-file` 与 `--revocation-status` 文件，在零 HTTP 请求下执行同等严格的信任钉扎与新鲜度检查。
 
-**紧急吊销永久 `0 Gas`**：私钥泄露后的紧急吊销属于全网公共安全基础设施，绝不应因运维人员账户里没钱买代币而被卡住。`POST /acme/revoke-cert` 在协议层永久免收 `Gas`，吊销一经确认即同步写入签名吊销源，并自动将 RFC 9773 ACME 续期信息（`GET /acme/renewal-info/{certID}`）标记为 `replaced: true`，驱动自动化运维客户端在数分钟内完成无感换证。
+**紧急吊销走独立优先通道**：私钥泄露后的紧急吊销属于全网公共安全基础设施，绝不应受到拥堵限流阻碍。`POST /acme/revoke-cert` 在协议层走豁免限流的独立优先通道，确认后同步写入签名吊销源，并自动将 RFC 9773 ACME 续期信息（`GET /acme/renewal-info/{cert_id}`）切换至立即续期窗口。
 
 ---
 
@@ -138,23 +138,23 @@ QuantumTrust 的离线验证器（`crates/qtn-core/src/mtc_plants/verify.rs` 中
 
 ```bash
 # 1. 在终端 1 启动本地单机开发节点（默认监听 127.0.0.1:18880）
-cargo run --release -p qtn-core -- --serve --dev-single-host-direct-sign --dev --data-dir /tmp/qtn-dev
+cargo run --release -p rta-core -- --serve --dev-single-host-direct-sign --dev --data-dir /tmp/qtn-dev
 
 # 2. 在终端 2 运行实机 ACME v2 + PLANTS MTC 签发与 Landmark 升级测试套件
 #    （也可将任意标准 RFC 8555 ACME v2 客户端指向 http://127.0.0.1:18880/acme/directory）
 python3 -B scripts/e2e_acme_client.py
 
 # 3. 拉取 Track A 的 RFC 9925 无签名 MTC CA、共签/吊销源与标准 C2SP 检查点
-cargo run --release -p qtn-cli -- mtc tree-head
-cargo run --release -p qtn-cli -- mtc ca --track track-a --out /tmp/track_a_ca.pem
-cargo run --release -p qtn-cli -- mtc cosigners --track track-a --out /tmp/track_a_cosigners.json
-cargo run --release -p qtn-cli -- mtc checkpoint --track track-a --log 1
-cargo run --release -p qtn-cli -- mtc landmarks --track track-a --log 1
+cargo run --release -p rta-cli -- mtc tree-head
+cargo run --release -p rta-cli -- mtc ca --track track-a --out /tmp/track_a_ca.pem
+cargo run --release -p rta-cli -- mtc cosigners --track track-a --out /tmp/track_a_cosigners.json
+cargo run --release -p rta-cli -- mtc checkpoint --track track-a --log 1
+cargo run --release -p rta-cli -- mtc landmarks --track track-a --log 1
 
 # 4. 用该网关已签发的证书导出验证材料。CA 和镜像公钥需事先独立核对。
-qtn-cli mtc-verify --cert issued.pem --ca /tmp/track_a_ca.pem \
+rta-cli mtc-verify --cert issued.pem --ca /tmp/track_a_ca.pem \
   --cosigners /tmp/track_a_cosigners.json --save-evidence /tmp/issued.json
-qtn-cli mtc-verify --cert issued.pem --ca /tmp/track_a_ca.pem \
+rta-cli mtc-verify --cert issued.pem --ca /tmp/track_a_ca.pem \
   --cosigners /tmp/track_a_cosigners.json --evidence /tmp/issued.json \
   --url http://127.0.0.1:1
 ```
@@ -167,15 +167,15 @@ qtn-cli mtc-verify --cert issued.pem --ca /tmp/track_a_ca.pem \
 
 | 代码路径 | 职责说明 |
 | :--- | :--- |
-| [`crates/qtn-core/src/mtc_plants/`](../crates/qtn-core/src/mtc_plants/) | IETF PLANTS 核心实现：`TrustAnchorId`、`MTCLogEntry`、RFC 9925 无签名 CA 构造器、Standalone 与 Landmark-Relative `id-alg-mtcProof` X.509 编码器、高度-8 瓦片树算法以及 12 步离线验证器 `verify.rs` |
-| [`crates/qtn-node/src/mtc_tiled_store.rs`](../crates/qtn-node/src/mtc_tiled_store.rs) | 持久化双轨 `C2SP tlog-tiles` 存储引擎（`8,192 B` 不可变瓦片）、`MtcDualTrackFrontier` 投机承诺、多代际日志轮换与 后台退役目录清理 |
-| [`crates/qtn-core/src/acme_server.rs`](../crates/qtn-core/src/acme_server.rs) | 标准 RFC 8555 ACME v2 网关路由、`202 -> 200` `/acme/cert/{id}/landmark` 升级轮询、`/mtc/{track}/{log_no}/*` 静态瓦片服务与 CA 签名 `cosigners.json` 吊销状态源 |
+| [`crates/rta-core/src/mtc_plants/`](../crates/rta-core/src/mtc_plants/) | IETF PLANTS 核心实现：`TrustAnchorId`、`MTCLogEntry`、RFC 9925 无签名 CA 构造器、Standalone 与 Landmark-Relative `id-alg-mtcProof` X.509 编码器、高度-8 瓦片树算法以及 12 步离线验证器 `verify.rs` |
+| [`crates/rta-node/src/mtc_tiled_store.rs`](../crates/rta-node/src/mtc_tiled_store.rs) | 持久化双轨 `C2SP tlog-tiles` 存储引擎（`8,192 B` 不可变瓦片）、`MtcDualTrackFrontier` 投机承诺、多代际日志轮换与 后台退役目录清理 |
+| [`crates/rta-core/src/acme_server.rs`](../crates/rta-core/src/acme_server.rs) | 标准 RFC 8555 ACME v2 网关路由、`202 -> 200` `/acme/cert/{id}/landmark` 升级轮询、`/mtc/{track}/{log_no}/*` 静态瓦片服务与 CA 签名 `cosigners.json` 吊销状态源 |
 
 ---
 
 ## 7. 当前原型边界与主网入根前置条件
 
-QuantumTrust 清晰区分“仓库内已交付的协议代码能力”与“进入公网主流浏览器根库所需的外部生态合规门禁”（当前项目处于活跃开发阶段，线上协议、存储 Schema 与签名密钥库等内部版本号将在公开测试网启动时统一重置为 `1`）：
+Rootance 清晰区分“仓库内已交付的协议代码能力”与“进入公网主流浏览器根库所需的外部生态合规门禁”（当前项目处于活跃开发阶段，线上协议、存储 Schema 与签名密钥库等内部版本号将在公开测试网启动时统一重置为 `1`）：
 
 1. **跨机构独立第三方镜像共签运营**：在本地开发网与单机模拟器中，镜像共签密钥由本地进程模拟以便跑通端到端测试；在公开测试网与主网上，Track A 的 Mirror Cosigners 必须由**法律实体、机房网络与运维权限完全独立的外部第三方机构**运营，先独立拉取瓦片验证追加一致性证明后再签署 `"subtree/v1\n\0"`。
 2. **主流浏览器 TLS `trust_anchors` 握手互通联调**：随着 Chromium、BoringSSL 与 Rustls 对 `draft-ietf-plants-merkle-tree-certs` 及 `draft-ietf-tls-trust-anchor-ids` 标准草案的持续跟进，与上游浏览器真实 TLS 握手的跨实现互通测试将持续推进。

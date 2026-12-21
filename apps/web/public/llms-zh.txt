@@ -1,44 +1,36 @@
-# QuantumTrust Network (QTN) · 中文协议摘要
+# Rootance (RTA)
 
-> QuantumTrust Network（QTN）是开源的抗量子证书与数字身份网络。v0.5.0 测试网原型仅供开发联调与协议验证。签发与吊销均写入可重放的公开账本。本地演示使用隔离的开发密钥。
+> 为数字世界构建去中心化信任根网络。Rootance 是基于纯 Rust 实现的开源后量子门限 PKI、默克尔树证书（MTC）颁发机构与可验证机密密钥派生网络。当前处于公开测试网启动前的开发原型阶段，仅供本地集成测试与协议评估。
 
-- 官方域名：`quantumtrust.network`（中文直达：`/?lang=zh`）
-- 开源仓库：`github.com/quantumtrust-network/qtn`
-- 签发机构 DN：`O=QuantumTrust Authority, CN=QuantumTrust Root G1` / `CN=QuantumTrust Issuing CA G1`
-- DNS CAA 标识：`0 issue "quantumtrust.network"`（ACME finalize 前 8 小时内强制复核）
+- 官方主域名：`rootance.org`
+- 开源代码仓库：`github.com/Rootance/rootance`
+- 官方 X 账号：`@Rootance`
+- 证书颁发机构主体（Subject DN）：`O=Rootance Authority, CN=Rootance Root G1` / `CN=Rootance Issuing CA G1`
+- DNS CAA 授权记录：`0 issue "rootance.org"`（ACME 签发完成前 8 小时内强制复核）
 - 英文摘要：`/llms.txt`
-- [本地运行 Devnet](/?lang=zh#quickstart) · [DNS CAA 记录生成器](/caa/?lang=zh) · [节点经济模拟器](/economics/?lang=zh)
+- [本地快速体验](/#quickstart) · [DNS CAA 记录生成器](/caa/)
 
-## 解决的核心问题
+## 核心技术能力
 
-1. **抗量子签名**采用 FIPS 204 中的 ML-DSA-65 算法。
-2. **多方共管密钥**。根签名门限为 11/16，签发 CA 的门限为 9/13。区块终局使用独立的 43/64 门限。
-3. **轻量验证**。客户端通过包含证明核验默克尔树证书（MTC）。1 亿张活跃证书的示例中，包含证明约为 960 B。完整握手的数据量和延迟取决于实际环境。
+1. **门限后量子 PKI（`ML-DSA-65`）**：根 CA 签名须满 16 个独立节点中的至少 11 方协作，签发 CA 与密钥派生委员会采用 9-of-13 门限，根私钥从不在任何单点密钥库中完整拼合。
+2. **默克尔树证书（`IETF PLANTS MTC`）**：高度 8 分片默克尔透明日志结合独立镜像共签地标，在 1 亿张活跃证书规模下仍可提供不足 `1 KB`（约 `960 B`）的微秒级离线包含证明，并支持无门槛优先紧急吊销。
+3. **离线按身份密钥派生（`Module-MP12 PQ-vetKD`）**：发送方仅凭主公钥即可在约 `30 μs` 内离线完成加密；合法身份持有人通过盲化传输密钥提取派生分片，全程无中心化私钥托管。
+4. **可信时间与可验证应用状态（`PQ TSA`、`tlock`、`QVSP`）**：单调递增的 2 秒 BFT 物理时隙驱动不足 `1 KB` 的后量子文档时间戳、UTC 公开时间锁与轻客户端可验证应用记录。
 
-## 应用场景与双轨并行信任根
+## 双轨信任根架构
 
-- **Track B 应用与 AI**。应用可通过自己的信任配置，在测试网验证智能体身份（PQ-ICCSA）、服务证书及实验性 PQ-vetKD 密钥派生。
-- **Track A 公共浏览器**。目标是支持 ACME v2、仅限 serverAuth 的证书与吊销列表。独立审计与浏览器入根仍待完成。[Chrome 根计划政策](https://googlechrome.github.io/chromerootprogram/crp/policy/)中的 2027 年 3 月 15 日是自动化要求的政策节点，[Chrome 抗量子根计划政策](https://googlechrome.github.io/chromerootprogram/cqrp/policy/)规定了 MTC 的要求；两者均与 QTN 的路线图分开，QTN 尚无确定的入根日期。
+- **Track B（应用与智能体原生根）**：应用与基础设施直接锚定 Rootance 信任根，用于微服务双向 `mTLS`、AI 智能体身份（`PQ-ICCSA`）、`PQ-vetKD` 机密派生与 `QVSP` 状态核验。
+- **Track A（公共 WebPKI 浏览器根 — 入根前原型）**：遵循 RFC 8555 ACME v2 与 IETF PLANTS MTC 规范，待完成认证 FIPS 140-3 Level 3 HSM 密钥仪式与第三方独立审计后推进浏览器根计划准入。
 
-## 安全兜底机制与 E-RoT Pure-BME 经济模型
+## 公开文档索引
 
-- **`pq_lock` 单向防降级棘轮**：支持先用现有 `ES256`（`COSE -7`）通行密钥或常规 ACME 工具平滑接入，轮换至 `ML-DSA-65`（`COSE -49`）后开启 `pq_lock = true`，永久阻断所有路径上的经典算法降级攻击。
-- **紧急挂失永远 `0 Gas` 免费**：吊销成本在发证时已预付，且 ACME/网关吊销豁免出块限流——哪怕账户余额为 `0.00 QTN` / `0 Gas`，泄露密钥也能立即免费吊销。
-- **低成本固定 `Gas` 与法币代付解耦**：容量锚定的一跳 `Gas`（`minted_gas` 一跳可转 / `received_gas` 零跳优先消耗）仅通过销毁 `QTN` 铸造（零 PoW、零外部预言机、零免费质押配额，支持云服务商通过 ACME EAB 提供法币账单无感代付）。固定定价：轻量交易 `1`、7 天 MTC `2`、90 天 MTC / AI 身份 `5`、紧急吊销 `0`、`PQ-vetKD` `50`、7 天 X.509 `80`、90 天 X.509 `120`。
-- **供应与五池按劳分配**：创世参考量 `1 亿 QTN`，平滑指数衰减至 `0.25 QTN/块` 永续安全保底排放（`3,942,000 QTN/年`）。每笔销毁的 `75%` 永久退出流通（自买自卖刷量必亏至少 75%），`25%` 经 30 天 EMA 回流至五池：`35%` L1 验证节点（14 天解绑）/ `40%` L2 门限签名节点（28 天解绑）/ `15%` MTC 归档镜像 / `7%` 合规国库（10% 上限）/ `3%` 误签保险（总流通量 5% 上限，溢出自动销毁）。
-
-## Devnet v0.5.0 的适用范围
-
-- **可供验证的组件**包括本地 HTTP/ACME v2 网关与命令行工具、可重放的区块承诺、Commonware 多主机组件、QTN 存储引擎、Profile P2 MPC、Plonky3 STARK 电路及验证脚本和测试。单机服务需要显式传入 `--dev-single-host-direct-sign` 并使用隔离的开发密钥。
-- **主网上线前置门槛**：第三方独立密码学与多机 BFT 安全/活性审计、跨独立自治系统（Multi-ASN）MPIC 多视角域名校验、认证 FIPS 140-3 Level 3 HSM 见证仪式、WebTrust/ETSI 年度审计及 CCADB / 浏览器根库准入审批。请勿将 v0.5.0 直接用于生产环境或托管真实资金。
-
-## 核心双语技术文档（`github.com/quantumtrust-network/qtn`）
-
-- `docs/whitepaper.zh-CN.md` — QuantumTrust Network 项目白皮书（`v1.0` 中文版）
-- `docs/blueprint.zh-CN.md` — 协议、密码学与代币经济蓝图（`v0.5.0` 中文版）
-- `docs/multi-node-architecture-rfc.zh-CN.md` — 多节点 BFT、ZK-VSR 轮换与 Profile P2 MPC 规范（`RFC-001`）
-- `docs/storage-architecture-rfc.zh-CN.md` — 四支柱 QMDB/MMB 存储引擎重构规范（`RFC-002`）
-- `docs/governance-and-roles.zh-CN.md` — 生态参与主体、治理边界与权责规范（`v1.0` 中文版）
-- `docs/user-guide.zh-CN.md` — 用户与开发者完整指南（`v0.5.0` 中文版）
-- `docs/account-id-design.zh-CN.md` — 统一 16 字节 AccountId 设计规范（`v0.5.0` 中文版）
-- `docs/api-reference.md` — HTTP 与 CBOR/COSE API 参考（`v0.5.0`）
+- 白皮书：`https://github.com/Rootance/rootance/blob/main/docs/whitepaper.zh-CN.md`
+- 协议与密码学蓝图：`https://github.com/Rootance/rootance/blob/main/docs/blueprint.zh-CN.md`
+- 主密钥门限托管通俗科普：`https://github.com/Rootance/rootance/blob/main/docs/master-key-custody-explained.zh-CN.md`
+- 默克尔树证书（MTC）：`https://github.com/Rootance/rootance/blob/main/docs/merkle-tree-certificates.zh-CN.md`
+- 离线 Module-MP12 PQ-vetKD：`https://github.com/Rootance/rootance/blob/main/docs/pq-vetkd.zh-CN.md`
+- 可信时间与随机信标：`https://github.com/Rootance/rootance/blob/main/docs/trusted-time-and-randomness-beacon.zh-CN.md`
+- 可验证应用状态层（QVSP）：`https://github.com/Rootance/rootance/blob/main/docs/qvsp.zh-CN.md`
+- 生态治理与主体权责：`https://github.com/Rootance/rootance/blob/main/docs/governance-and-roles.zh-CN.md`
+- 用户与开发者指南：`https://github.com/Rootance/rootance/blob/main/docs/user-guide.zh-CN.md`
+- HTTP API 参考：`https://github.com/Rootance/rootance/blob/main/docs/api-reference.md`

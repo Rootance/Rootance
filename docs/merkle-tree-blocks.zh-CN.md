@@ -2,7 +2,7 @@
 
 > **语言**: [English](merkle-tree-blocks.md) | 简体中文 · **关联文档**: [技术白皮书](whitepaper.zh-CN.md) · [MTC 默克尔树证书指南](merkle-tree-certificates.zh-CN.md) · [可信时间与后量子随机信标指南](trusted-time-and-randomness-beacon.zh-CN.md) · [门限签名 ML-DSA-65 指南](threshold-mldsa65.zh-CN.md) · [多节点架构 RFC-001](multi-node-architecture-rfc.zh-CN.md) · [存储架构 RFC-002](storage-architecture-rfc.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md)
 
-本文面向前后端开发者、基础架构工程师与普通技术读者，通俗讲解 QuantumTrust Network 的新一代 L1 区块架构——**默克尔树区块（Merkle Tree Block，简称 `MTB`）**：为什么传统区块链的线性区块结构一旦全面换上抗量子密码就会撞上带宽、验签与磁盘三重瓶颈，以及我们如何把 **IETF PLANTS 默克尔树证书（`MTC`）** 的核心思想下沉为 L1 账本底座，实现 **`~1.35 KB` 千笔交易提案广播**、**体积缩减 `92%–96%` 的无见证确定性归档**，以及**不到 `1 KB`、`0` 个签名的微秒级轻客户端证明**。
+本文面向前后端开发者、基础架构工程师与普通技术读者，通俗讲解 Rootance 的新一代 L1 区块架构——**默克尔树区块（Merkle Tree Block，简称 `MTB`）**：为什么传统区块链的线性区块结构一旦全面换上抗量子密码就会撞上带宽、验签与磁盘三重瓶颈，以及我们如何把 **IETF PLANTS 默克尔树证书（`MTC`）** 的核心思想下沉为 L1 账本底座，实现 **`~1.35 KB` 千笔交易提案广播**、**体积缩减 `92%–96%` 的无见证确定性归档**，以及**不到 `1 KB`、`0` 个签名的微秒级轻客户端证明**。
 
 ---
 
@@ -25,7 +25,7 @@
 如果不彻底重构 L1 区块骨架，整条链会立刻撞上四堵硬墙：
 
 1. **Leader 出块瞬间的“扇出带宽墙”**：如果一个装满 1,000 笔后量子交易的区块重达 `3.4 MB`，当值 Leader 出块瞬间向全网 63 台验证者广播完整区块，单机网卡要在几十毫秒内吐出 **`> 210 MB`** 突发流量，极易撑爆跨地域 WAN 链路并引发共识超时换主。
-2. **轻客户端证明的“头重脚轻墙”**：用户只是想用 `qtn-cli` 查一个 `32 字节` 的链上随机信标或给一份 PDF 文件盖个可信时间戳，结果为了证明“这个区块确实终局了”，每次响应竟要附带 **`142 KB–530 KB`** 的验证者签名与公钥！如果这个区块还是由后续子孙块“间接终局”的，甚至还要把中间几个区块连串搬回来。
+2. **轻客户端证明的“头重脚轻墙”**：用户只是想用 `rta-cli` 查一个 `32 字节` 的链上随机信标或给一份 PDF 文件盖个可信时间戳，结果为了证明“这个区块确实终局了”，每次响应竟要附带 **`142 KB–530 KB`** 的验证者签名与公钥！如果这个区块还是由后续子孙块“间接终局”的，甚至还要把中间几个区块连串搬回来。
 3. **节点磁盘的“签名膨胀墙”**：`3,309 字节` 的交易鉴权签名只在入块那一刻用于核验“是不是本人发的”；一旦区块终局，这些一次性大签名会占掉区块历史 **`92%–96%`** 的物理磁盘空间。可如果粗暴删掉签名，新加入的节点在同步历史账本时又该如何确保没人篡改、且重放出来的状态根一字不差？
 4. **单把共识互斥锁的“CPU 排队墙”**：在单线程锁内串行校验 1,000 枚 `ML-DSA-65` 签名再加上任何一笔坏交易触发整批重算，会把单块打包与验块耗时拖入百毫秒以上。
 
@@ -39,7 +39,7 @@
 
 答案是肯定的。两者的结构在数学上严丝合缝地一一对应：
 
-| IETF PLANTS 默克尔树证书 (`MTC`) 原语 | QuantumTrust 新一代 L1 默克尔树区块 (`MTB`) 对应设计 | 解决的核心痛点 |
+| IETF PLANTS 默克尔树证书 (`MTC`) 原语 | Rootance 新一代 L1 默克尔树区块 (`MTB`) 对应设计 | 解决的核心痛点 |
 | :--- | :--- | :--- |
 | **无签名的紧凑 `MTCLogEntry`** | **外科手术式后量子分离见证（Surgical PQ SegWit）**：`CanonicalTxEntry`（`~85–220 B`）与一次性大签名包 `DetachedWitnessBundle` 物理分离 | 历史区块体积缩减 **`92%–96%`**，且 100% 保持无见证确定性重放 |
 | **只增不删的 RFC 9162 证书透明树** | **全链路唯一的区块头历史树 `L1HeaderTiledLog`**：每个终局块头 `SimplexHeader`（`~460 B`）按 `leaf_idx = H - 1` 追加进统一 RFC 9162 树 | 子块天然背书父辈全部历史；跨代终局证明压至 **`< 1.1 KB`**，彻底告别多块连串回溯 |
@@ -73,7 +73,7 @@ flowchart TB
 
     HDR -->|"追加 32 B 叶哈希\n块 H+1 的 parent_header_log_root 天然背书 MTH(D[0:H])"| LH
     WIT -.->|"实时出块全量验签；\n被地标覆盖满 24 小时后从热库安全物理裁剪"| PRUNE["PrunableAuthArchive (24h 滑动窗口)"]
-    LM -->|"已知地标 ID 后：0 个签名！\n仅携带 < 640 B SHA-256 包含路径"| CLI["qtn-cli / 轻客户端 (< 1 KB, < 5 us 离线验真)"]
+    LM -->|"已知地标 ID 后：0 个签名！\n仅携带 < 640 B SHA-256 包含路径"| CLI["rta-cli / 轻客户端 (< 1 KB, < 5 us 离线验真)"]
 ```
 
 ---
@@ -91,7 +91,7 @@ flowchart TB
 - 块 `H + 1` 头部的 `parent_header_log_root`，定义上**严格等于**截至父块 `1 ..= H` 的整棵历史树根 $\text{MTH}(D[0:H])$！
 - 这意味着：**后续任意一个块 `H + k` 上的终局证书，天然直接对它之前所有祖先块 `1 ..= H + k - 1` 完成了密码学背书**！
   - 当块 `H` 是被后代块 `H + k` 顺带敲定（间接终局）时，再也不用把中间 `k` 个区块打包发给客户端，只需附带一个 **`< 1.1 KB`** 的 `SimplexAncestryProof`（后代块头 + 一串 32 字节 SHA-256 兄弟哈希），客户端做十几次哈希即可在 `< 2 µs` 内确认块 `H` 已终局；
-  - 跨代终局证明、地标 0 签名证明、`/chain/tlog/tile/*` 静态 CDN 瓦片与零外部依赖的 `qtn-cli` 离线校验，**100% 共享同一套约 50 行纯 SHA-256 代码**（`qtn-core` 与 `qtn-cli` 保持严格零 `commonware-*` 依赖）。
+  - 跨代终局证明、地标 0 签名证明、`/chain/tlog/tile/*` 静态 CDN 瓦片与零外部依赖的 `rta-cli` 离线校验，**100% 共享同一套约 50 行纯 SHA-256 代码**（`rta-core` 与 `rta-cli` 保持严格零 `commonware-*` 依赖）。
 
 ---
 
@@ -104,7 +104,7 @@ flowchart TB
 2. **`dACME` 单条凭证防重放表**：链上防重放命名空间会逐条记录生效的 `dACME` 域名核验摘要。如果裁掉签名时连元数据也丢了，重放节点就写不出相同的防重放状态键，`state_root` 会当场分叉；
 3. **双分支争议交易的“伪证反噬”语义**：在门限重分享投诉回应或 `PQ-vetKD` 争议裁决中，哪怕节点提交了错误的开封证明，交易本身依然合法入块并触发“伪证罚没”分支。如果把这类争议证明也裁掉，后世重放节点就无法判断当年究竟走了“自证清白”还是“伪证罚没”分支。
 
-QuantumTrust 的外科手术式方案精准划定了边界：
+Rootance 的外科手术式方案精准划定了边界：
 - **解耦 `tx_id`**：`SignedPasskeyTx::signing_digest()` 只哈希业务载荷与 `dACME` 规范签名原文（`canonical_message`），不哈希外层签名体与开户 `initial_pop`。由此保证剥离后的 `CanonicalTxEntry::tx_id()` 与原始 `signing_digest()` **逐比特恒等**；
 - **剥离高频一次性鉴权大签名（占日常流量 >99.9%）**：用户 Passkey 的 `3,309 B` `ML-DSA-65` 签名、开户持有证明 `initial_pop`、`dACME` 见证的 `3,309 B` 签名体，以及 `SystemOp::Threshold` 外层中继投票签名，全部移入 `DetachedWitnessBundle`（实时投票时全网严格验签，24 小时后可安全裁剪）；
 - **在规范块体保留确定性状态线索**：`dACME` 按 `(domain, validator_id)` 严格单调递增保留每条仅 `~103 B` 的无签名元数据 `StrippedDAcmeAttestation`（实时入块拒绝任何未知见证者或坏签名，重放时零歧义还原防重放表）；极低频的双分支争议证据完整保留在 `CanonicalTxEntry` 中，日常磁盘成本几乎为零，却换来 **`replay_canonical_block` 在无任何见证包的情况下 100% 逐比特复现每一个历史 `state_root` 与 `block_state_root`**！
@@ -137,7 +137,7 @@ QuantumTrust 的外科手术式方案精准划定了边界：
 
 账户、证书和任意状态键的 QMDB 证明也支持这三层终局认证。客户端可使用 `Accept: application/cbor`、`known_landmark` 和 `omit_pks=1`。先认证区块头，再针对其中的状态根验证目标键的存在或缺失。证明总长还包括 QMDB 路径和值。跨 Epoch 的祖先证明使用直签后继区块所属 Epoch 的验证者集合，允许视图号重置，要求高度和时间戳严格递增。
 
-`qtn-cli verify account-proof` 可离线验证三类证明，核心库的 `verify_qmdb_verifiable_state_proof_cbor` 支持包含与排除证明。切换 Epoch 后，若尚无当前验证者集合直接认证的后继区块，节点可回退到覆盖目标高度的 STARK 地标或由当前集合签发的地标证书。
+`rta-cli verify account-proof` 可离线验证三类证明，核心库的 `verify_qmdb_verifiable_state_proof_cbor` 支持包含与排除证明。切换 Epoch 后，若尚无当前验证者集合直接认证的后继区块，节点可回退到覆盖目标高度的 STARK 地标或由当前集合签发的地标证书。
 
 ---
 
@@ -160,7 +160,7 @@ QuantumTrust 的外科手术式方案精准划定了边界：
 ```mermaid
 sequenceDiagram
     participant C as "客户端 / SDK"
-    participant G as "qtn-gateway (无状态边缘网关)"
+    participant G as "rta-gateway (无状态边缘网关)"
     participant P as "Primary 主归属验证者"
     participant B as "Backup 备归属验证者"
     participant N as "下一任 Leader (RoundRobin 预知)"
@@ -198,40 +198,40 @@ sequenceDiagram
 | **轻客户端随机信标 / 时间戳证明** | `~142–536 KB`（每次必验 43 枚格签名） | **已知地标 `~750–930 B`（`< 1 KB`，`0` 签名！）** | **体积缩小 `> 99%`，验签 `< 5 µs`** |
 | **单块交易容量上限与打包过滤复杂度** | 最坏反复重跑 | **`1,024` 笔/块 · 锁外多核验签 + 单遍 $O(K)$ 回滚点** | **投票空窗期预构建后 `~0 ms` 吐块** |
 
-### 5.2 用 `qtn-cli` 亲手体验 `< 1 KB` 零签名地标证明
+### 5.2 用 `rta-cli` 亲手体验 `< 1 KB` 零签名地标证明
 
-在启动多节点集群（或运行 `python3 -B scripts/e2e_threshold_nodes.py`）并产生首个 30 槽地标后，你可以直接用零外部依赖的 `qtn-cli` 体验先同步一次地标锚点、随后以 **不到 `1 KB`、`0` 个公钥签名** 离线核验随机信标与文件可信时间戳：
+在启动多节点集群（或运行 `python3 -B scripts/e2e_threshold_nodes.py`）并产生首个 30 槽地标后，你可以直接用零外部依赖的 `rta-cli` 体验先同步一次地标锚点、随后以 **不到 `1 KB`、`0` 个公钥签名** 离线核验随机信标与文件可信时间戳：
 
 ```bash
 # 1. 拉取当前验证者名单（或记录 32 字节 WOTS 锚点 wots_validator_set_root_hex）
 curl -s http://127.0.0.1:18880/chain/validators > /tmp/validators.json
 
 # 2. 分页同步并密码学核验链上永久地标，保存为极简本地可信地标锚点缓存
-./target/release/qtn-cli beacon landmarks \
+./target/release/rta-cli beacon landmarks \
   --cbor \
   --trusted-pk /tmp/validators.json \
   --out /tmp/landmarks.cbor
 
 # 3. 携带 --known-landmark 1 获取原生二进制 CBOR 随机信标证明（实测仅 ~752 字节，0 个签名！）
-./target/release/qtn-cli beacon get \
+./target/release/rta-cli beacon get \
   --height 12 \
   --known-landmark 1 \
   --cbor \
   --out /tmp/beacon_h12.cbor
 
 # 4. 纯离线微秒级校验（无需联网、无需重复传入 125 KB 验证者公钥表！）
-./target/release/qtn-cli beacon verify \
+./target/release/rta-cli beacon verify \
   --proof /tmp/beacon_h12.cbor \
   --landmarks /tmp/landmarks.cbor
 
 # 5. 同理：获取并纯离线校验 < 1 KB（实测 ~922 字节）的后量子可信时间戳令牌（PQ TSA）
-./target/release/qtn-cli beacon tsa-get \
+./target/release/rta-cli beacon tsa-get \
   --file ./contract.pdf \
   --known-landmark 1 \
   --cbor \
   --out /tmp/contract.tsa.cbor
 
-./target/release/qtn-cli verify timestamp-token \
+./target/release/rta-cli verify timestamp-token \
   --token /tmp/contract.tsa.cbor \
   --file ./contract.pdf \
   --landmarks /tmp/landmarks.cbor
@@ -243,13 +243,13 @@ curl -s http://127.0.0.1:18880/chain/validators > /tmp/validators.json
 
 | 模块路径 | 职责说明 |
 | :--- | :--- |
-| `crates/qtn-core/src/block.rs` | `SimplexHeader`、`SimplexAncestryProof`、`L1LandmarkRecord`、外科手术式分离见证（`CanonicalTxEntry` + `DetachedWitnessBundle` + `StoredCanonicalBlock`）与块内 RFC 9162 子树 |
-| `crates/qtn-core/src/mtc_plants/tiled_log.rs` / `ledger.rs` | 高度-8 RFC 9162 `L1HeaderTiledLog`（`8,192 B` 不可变静态瓦片）与泛型三态 `MapSavepoint` / `SetSavepoint` |
-| `crates/qtn-core/src/chain_kernel.rs` | 无锁持久化红黑树 `ChainAuthSnapshot`、`Rayon` 并行预验签、单遍 $O(K)$ 提案过滤与无见证确定性重放 `replay_canonical_block` |
-| `crates/qtn-core/src/light_client.rs` | `verify_l1_landmark_record`、WOTS 人数绑定信任锚 `compute_simplex_wots_anchor` 与三级二进制 CBOR 离线证明校验器 |
-| `crates/qtn-zk/src/finality_air.rs` | 58 查询 Proven Johnson-Bound 双层非对称 `FinalityAggregateAir`、`ValidatorWotsEpochTree`（2,048 槽/纪元）与 `< 60 µs` 单份额校验 |
-| `crates/qtn-node/src/storage_engine.rs` | `ColdCanonicalArchive` + 24h `PrunableAuthArchive` + 独立追加式 `LandmarkAnchorStore` 日志及 `/chain/tlog/*` 瓦片服务 |
-| `crates/qtn-node/src/consensus_node.rs` / `gateway_edge.rs` | `CH_MEMPOOL_BATCH` 主备静默去重微批、`CompactProposal` 异步补拉组装、后台 `PrebuiltNextProposal` 预构建、`CH_LANDMARK_WOTS` STARK 聚合与网关 `UpstreamKeepAlivePool` 双路投递 |
+| `crates/rta-core/src/block.rs` | `SimplexHeader`、`SimplexAncestryProof`、`L1LandmarkRecord`、外科手术式分离见证（`CanonicalTxEntry` + `DetachedWitnessBundle` + `StoredCanonicalBlock`）与块内 RFC 9162 子树 |
+| `crates/rta-core/src/mtc_plants/tiled_log.rs` / `ledger.rs` | 高度-8 RFC 9162 `L1HeaderTiledLog`（`8,192 B` 不可变静态瓦片）与泛型三态 `MapSavepoint` / `SetSavepoint` |
+| `crates/rta-core/src/chain_kernel.rs` | 无锁持久化红黑树 `ChainAuthSnapshot`、`Rayon` 并行预验签、单遍 $O(K)$ 提案过滤与无见证确定性重放 `replay_canonical_block` |
+| `crates/rta-core/src/light_client.rs` | `verify_l1_landmark_record`、WOTS 人数绑定信任锚 `compute_simplex_wots_anchor` 与三级二进制 CBOR 离线证明校验器 |
+| `crates/rta-zk/src/finality_air.rs` | 58 查询 Proven Johnson-Bound 双层非对称 `FinalityAggregateAir`、`ValidatorWotsEpochTree`（2,048 槽/纪元）与 `< 60 µs` 单份额校验 |
+| `crates/rta-node/src/storage_engine.rs` | `ColdCanonicalArchive` + 24h `PrunableAuthArchive` + 独立追加式 `LandmarkAnchorStore` 日志及 `/chain/tlog/*` 瓦片服务 |
+| `crates/rta-node/src/consensus_node.rs` / `gateway_edge.rs` | `CH_MEMPOOL_BATCH` 主备静默去重微批、`CompactProposal` 异步补拉组装、后台 `PrebuiltNextProposal` 预构建、`CH_LANDMARK_WOTS` STARK 聚合与网关 `UpstreamKeepAlivePool` 双路投递 |
 
 > [!NOTE]
 > **主网前诚实安全声明**：当前仓库处于活跃公开测试网前原型阶段（公开测试网启动时内部线协议、存储与密钥库格式版本号将统一重置为 `1`）。双层非对称 `FinalityAggregateAir` 的 58 查询 Proven Johnson-Bound 参数可通过 `python3 -B scripts/verify_lattice_security.py` 独立复现核验，但整套协议电路、存储引擎与验证者密钥托管尚未完成外部独立第三方密码学审计，亦未声明生产级 FIPS 140-3 Level 3 HSM 托管或 WebTrust / CCADB 根计划审计签字。

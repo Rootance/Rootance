@@ -2,7 +2,7 @@
 
 > **语言**: [English](threshold-mldsa65.md) | 简体中文 · **关联文档**: [技术白皮书](whitepaper.zh-CN.md) · [PQ-vetKD 指南](pq-vetkd.zh-CN.md) · [MTC 证书指南](merkle-tree-certificates.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [Simplex 门限协议](threshold-protocol-21.zh-CN.md) · [RFC-001](multi-node-architecture-rfc.zh-CN.md)
 
-本文面向普通开发者与技术读者，用直观的工程视角讲清楚 QuantumTrust Network 如何把美国国家标准与技术研究院（NIST）抗量子签名标准 **`FIPS 204 ML-DSA-65`** 改造为**无单点私钥、零秘密泄露、百分之百兼容标准验签器**的去中心化门限证书签发机构（CA）。阅读本文无需预先掌握格密码学术细节。
+本文面向普通开发者与技术读者，用直观的工程视角讲清楚 Rootance 如何把美国国家标准与技术研究院（NIST）抗量子签名标准 **`FIPS 204 ML-DSA-65`** 改造为**无单点私钥、零秘密泄露、百分之百兼容标准验签器**的去中心化门限证书签发机构（CA）。阅读本文无需预先掌握格密码学术细节。
 
 ---
 
@@ -24,7 +24,7 @@
 
 如果你接触过椭圆曲线门限签名（例如门限 `BLS`），分布式签名看起来非常直接：每个节点用自己的私钥碎片乘一下消息哈希，发回部分签名，把大家的碎片加起来就一次成功了。
 
-但在后量子格密码（`ML-DSA-65`）里，**“算完直接广播相加”会直接导致私钥泄露**。理解这一点，就能看懂 QuantumTrust 门限引擎的全部设计巧思。
+但在后量子格密码（`ML-DSA-65`）里，**“算完直接广播相加”会直接导致私钥泄露**。理解这一点，就能看懂 Rootance 门限引擎的全部设计巧思。
 
 ### 2.1 直观比喻：用“有限宽度的幕布”遮住私钥
 
@@ -51,11 +51,11 @@
 | **陷阱一：明文广播被拒绝的尝试** | 各节点直接把自己的部分签名 $z_i = y_i + c \cdot s_{1,i}$ 明文发给网关，由网关加总成 $z$ 后再检查是否越界。 | 每一条被拒绝的 $z$ 之所以失败，正是因为 $y + c \cdot s_1$ 撞到了边界！观察者只要收集几千条失败的 $z$，通过统计边界偏移就能**直接反推出 CA 私钥 $s_1$**。 |
 | **陷阱二：崩溃重启后重复使用掩码 $y$** | 节点在断电或磁盘回滚后，不小心用同一份掩码碎片 $y_i$ 签了两条不同的消息挑战 $c \neq c'$。 | 两次签名一做减法：$z - z' = (c - c') \cdot s_1$，掩码 $y$ 瞬间抵消，**仅凭一条方程即可当场算出私钥**。 |
 
-QuantumTrust 的门限签名子系统（`crates/qtn-mpc`、`crates/qtn-zk` 与 `crates/qtn-node`）正是为了在不依赖可信硬件黑盒（TEE）的前提下，从数学与工程上彻底消除这两个隐患。
+Rootance 的门限签名子系统（`crates/rta-mpc`、`crates/rta-zk` 与 `crates/rta-node`）正是为了在不依赖可信硬件黑盒（TEE）的前提下，从数学与工程上彻底消除这两个隐患。
 
 ---
 
-## 3. QuantumTrust 门限签名的四步工作流
+## 3. Rootance 门限签名的四步工作流
 
 ```mermaid
 flowchart LR
@@ -92,7 +92,7 @@ flowchart LR
 
 当 L1 BFT 共识链敲定一笔签名订单后：
 
-1. 每个隔离运行的 `qtn-signer` 进程不会盲信网关，而是**独立核验** L1 共识终局证明、`dACME` 多视角域名所有权证明、`CAA` 授权记录以及完整的待签 X.509 `TBS` 字节。
+1. 每个隔离运行的 `rta-signer` 进程不会盲信网关，而是**独立核验** L1 共识终局证明、`dACME` 多视角域名所有权证明、`CAA` 授权记录以及完整的待签 X.509 `TBS` 字节。
 2. 每个工作进程为本次尝试预留整包。释放份额前须同步 128 字节定长 WAL 帧。同批新增的就绪头合并同步一次，日志长度随下次元数据写入持久化。nonce 库存和投递种子使用各自的加密分区。
 3. 如果磁盘故障导致 `fsync` 失败，密钥库立刻进入自锁保护态（`SIGNER_VAULT_POISONED`），宁可停签也绝不冒险复用掩码；断电重启后，任何处于半途状态的预留掩码包都会被自动废弃。
 
@@ -106,7 +106,7 @@ flowchart LR
   2. 低位舍入余量：$||r_{0,m}||_\infty < \gamma_2 - \beta$
   3. 提示项边界：$||c \cdot t_0||_\infty < \gamma_2$
   4. 提示位总权重：$\text{weight}(h_m) \le \omega = 55$
-- **签名会话内的诚实大多数隐私门槛与 `t <= 15` 扩域限制**：每次 `t` 方在线位切片 MPC 会话（`crates/qtn-core/src/bitsliced_mpc.rs`）采用由 `2 f_s + 1` 个核心方组成的主动安全诚实大多数模型（其中 $f_s = \lfloor(t - 1) / 2\rfloor$）。因此**会话内隐私抗合谋门槛为核心方中最多 $f_s$ 人合谋**（例如 `9-of-13` ICA 中容忍 4 人、`11-of-16` Root 中容忍 5 人，**并非** `(t - 1)` 恶意大多数隐私）。由于位切片秘密共享工作在 $\mathbb{F}_{2^4} \subset \mathbb{F}_{2^{128}}$ 上（仅含 `15` 个非零求值点），当前主动位切片签名会话支持 **`t <= 15`**（覆盖 `9-of-13` 与 `11-of-16`；若需 `t >= 16` 则需切换更大扩域）。
+- **签名会话内的诚实大多数隐私门槛与 `t <= 15` 扩域限制**：每次 `t` 方在线位切片 MPC 会话（`crates/rta-core/src/bitsliced_mpc.rs`）采用由 `2 f_s + 1` 个核心方组成的主动安全诚实大多数模型（其中 $f_s = \lfloor(t - 1) / 2\rfloor$）。因此**会话内隐私抗合谋门槛为核心方中最多 $f_s$ 人合谋**（例如 `9-of-13` ICA 中容忍 4 人、`11-of-16` Root 中容忍 5 人，**并非** `(t - 1)` 恶意大多数隐私）。由于位切片秘密共享工作在 $\mathbb{F}_{2^4} \subset \mathbb{F}_{2^{128}}$ 上（仅含 `15` 个非零求值点），当前主动位切片签名会话支持 **`t <= 15`**（覆盖 `9-of-13` 与 `11-of-16`；若需 `t >= 16` 则需切换更大扩域）。
 - **CRL 调度**。Root 与 ICA 各自维护预签名库存。每个签发方一次只使用一个包，完成已锁定的工作后优先分配 CRL。撤销立即生效，发布下一份签名列表仍需等待签发方完成。
 - **拒绝槽的响应保密。** 电路先核验跨域奇偶性和乘法一致性，再打开判定位。拒绝槽不公开 `z` 和 `r₀`。进位包络告警会中止整批，单靠告警无法指认发送者。
 - 委员会只揭开**编号最小的那个合格槽位** $m^* \in \{0..15\}$，拼出标准签名 $(c, z_{m^*}, h_{m^*})$。万一遇到约 3% 的全包未命中情况，账本会关闭当前尝试，协调器须分配新包。
@@ -120,7 +120,7 @@ flowchart LR
 
 现实中的节点运营商会更换机器、进出委员会，甚至偶尔遇到网络抖动。而根 CA 和中间 CA 的公钥一旦预置进操作系统或信任库，就**几年都不能变**。
 
-QuantumTrust 结合 `crates/qtn-zk` 中的 **Plonky3 后量子透明 STARK 零知识证明**（基于 31-bit `KoalaBear` 素数域 $p = 2^{31} - 2^{24} + 1$ 及其 5 次扩域 $\mathbb{F}_{p^5}$，无任何可信设置），实现了安全平滑的动态换届：
+Rootance 结合 `crates/rta-zk` 中的 **Plonky3 后量子透明 STARK 零知识证明**（基于 31-bit `KoalaBear` 素数域 $p = 2^{31} - 2^{24} + 1$ 及其 5 次扩域 $\mathbb{F}_{p^5}$，无任何可信设置），实现了安全平滑的动态换届：
 
 - **CA 公钥逐比特不变的零膨胀重分享（`ReshareDealAir` & `ReshareAccAir`）**：老一届成员把自己的秘密份额重新切分给新一届 `(t', n')` 名单，并附上全零知识 STARK 证明（`HidingFriPcs`），在数学上严格证明新份额还原出的依然是同一把 CA 私钥，且系数范数在任意次换届后绝不膨胀。
 - **确定性加密投递争议裁决**：重分享子份额使用接收方的 `FIPS 203 ML-KEM-768` 公钥加密投递。如果作恶发牌人塞入无效密文却归咎于接收方，链上裁判只需对已承诺密文确定性重放 `ML-KEM-768 Encaps_internal` 即可当场查明责任并自动罚没违约方质押金。
@@ -133,7 +133,7 @@ QuantumTrust 结合 `crates/qtn-zk` 中的 **Plonky3 后量子透明 STARK 零�
 
 很多读者会问：*“全网每天海量网站申请 HTTPS 证书，难道每一张都要让 13 台签名节点跑一遍 MPC 吗？”*
 
-并不需要——QuantumTrust 采用了**按业务特征分层降维**的工程架构：
+并不需要——Rootance 采用了**按业务特征分层降维**的工程架构：
 
 | 业务场景 | 采用的后量子机制 | 为什么这样分工最优 |
 | :--- | :--- | :--- |
@@ -165,33 +165,33 @@ QuantumTrust 结合 `crates/qtn-zk` 中的 **Plonky3 后量子透明 STARK 零�
 
 ```bash
 # 1. 运行进程内 3-of-5 主动安全 MPC ML-DSA-65 全流程自检仪式
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p qtn-node --features simulation --bin qtn-signer -- --mpc-self-test
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p rta-node --features simulation --bin rta-signer -- --mpc-self-test
 
 # 2. 运行带内存监测的本地门限与账本验收
 python3 -B scripts/accept_threshold_light.py
 
 # 3. 查询运行中多节点网关的门限订单或回执证明状态
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p qtn-cli -- threshold status --call-id 1 --url http://127.0.0.1:18880
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p rta-cli -- threshold status --call-id 1 --url http://127.0.0.1:18880
 ```
 
 ### 核心代码模块地图
 
 | 代码路径 | 职责说明 |
 | :--- | :--- |
-| [`crates/qtn-mpc/`](../crates/qtn-mpc/) | 纯 Rust 门限 `ML-DSA-65` MPC 引擎：硬件加速 `GF(2^128)` SPDZ MAC、`1-RTT` 后量子加密传输、无发牌方 DKG、16 槽离线预处理与密态 FIPS 204 范数校验 |
-| [`crates/qtn-zk/`](../crates/qtn-zk/) | Plonky3 `KoalaBear` STARK 证明电路：`MlDsaKoalaAir`（`DkgBind`、`NonceBind`、`SignAndShare`）、`ReshareDealAir`、`ReshareAccAir`、`SignDisputeAir` 与 `PairSeedDeriveAir` |
-| [`crates/qtn-node/src/signer_vault.rs`](../crates/qtn-node/src/signer_vault.rs) | 双副本交替写入的加密密钥库与 `128 字节` 定长帧 `fsync` 墓碑日志 |
-| [`crates/qtn-node/src/signer_worker.rs`](../crates/qtn-node/src/signer_worker.rs) | 隔离 `qtn-signer` 工作进程：在释放任何签名份额前独立复核区块终局、`dACME`、`CAA` 与完整 `TBS` |
-| [`crates/qtn-core/src/threshold.rs`](../crates/qtn-core/src/threshold.rs) | 链上委员会生命周期状态机、`ExcludeSilent` 活性选组与可归因欺诈罚没校验器 |
+| [`crates/rta-mpc/`](../crates/rta-mpc/) | 纯 Rust 门限 `ML-DSA-65` MPC 引擎：硬件加速 `GF(2^128)` SPDZ MAC、`1-RTT` 后量子加密传输、无发牌方 DKG、16 槽离线预处理与密态 FIPS 204 范数校验 |
+| [`crates/rta-zk/`](../crates/rta-zk/) | Plonky3 `KoalaBear` STARK 证明电路：`MlDsaKoalaAir`（`DkgBind`、`NonceBind`、`SignAndShare`）、`ReshareDealAir`、`ReshareAccAir`、`SignDisputeAir` 与 `PairSeedDeriveAir` |
+| [`crates/rta-node/src/signer_vault.rs`](../crates/rta-node/src/signer_vault.rs) | 双副本交替写入的加密密钥库与 `128 字节` 定长帧 `fsync` 墓碑日志 |
+| [`crates/rta-node/src/signer_worker.rs`](../crates/rta-node/src/signer_worker.rs) | 隔离 `rta-signer` 工作进程：在释放任何签名份额前独立复核区块终局、`dACME`、`CAA` 与完整 `TBS` |
+| [`crates/rta-core/src/threshold.rs`](../crates/rta-core/src/threshold.rs) | 链上委员会生命周期状态机、`ExcludeSilent` 活性选组与可归因欺诈罚没校验器 |
 
 ---
 
 ## 8. 当前原型边界与主网上线前置条件
 
-QuantumTrust 坚持如实披露工程成熟度边界（当前项目处于测试网前活跃开发阶段，线上协议、存储 Schema 与签名密钥库等内部版本号将在公开测试网启动时统一重置为 `1`）：
+Rootance 坚持如实披露工程成熟度边界（当前项目处于测试网前活跃开发阶段，线上协议、存储 Schema 与签名密钥库等内部版本号将在公开测试网启动时统一重置为 `1`）：
 
 1. **严格区分当前两层运行形态**：
-   - **单机开发模拟器（`qtn-core --serve --dev-single-host-direct-sign --dev`）**：强制要求同时传入 `--dev` 确认仿真身份，在单进程内从本地 `genesis_seed` 派生测试密钥以方便快速联调 ACME 与 CLI，**绝不可用于生产密钥托管**。
-   - **多进程主动安全协议栈（`qtn-validator` + `qtn-signer`）**：启用独立进程 RFC 9106 `Argon2id`（`64 MiB`）加密密钥库（`--passphrase-file`）、`128 B` 定长 WAL 墓碑以及统一的诚实大多数主动安全 128 路位切片 `GF(2^4) \subset GF(2^{128})` MPC 引擎（`bitsliced_mpc.rs` + `qtn-mpc`，在任何公开揭示前执行 `BBCG+19`/`BGIN19` `dZK` 乘法校验，并在争议路径按需生成 `SignAndShareAir` 证明）。
+   - **单机开发模拟器（`rta-core --serve --dev-single-host-direct-sign --dev`）**：强制要求同时传入 `--dev` 确认仿真身份，在单进程内从本地 `genesis_seed` 派生测试密钥以方便快速联调 ACME 与 CLI，**绝不可用于生产密钥托管**。
+   - **多进程主动安全协议栈（`rta-validator` + `rta-signer`）**：启用独立进程 RFC 9106 `Argon2id`（`64 MiB`）加密密钥库（`--passphrase-file`）、`128 B` 定长 WAL 墓碑以及统一的诚实大多数主动安全 128 路位切片 `GF(2^4) \subset GF(2^{128})` MPC 引擎（`bitsliced_mpc.rs` + `rta-mpc`，在任何公开揭示前执行 `BBCG+19`/`BGIN19` `dZK` 乘法校验，并在争议路径按需生成 `SignAndShareAir` 证明）。
 2. **证明参数。** 工作进程的争议证明使用 58 次 FRI 查询，离线 `DkgBind` 和 `NonceBind` 使用 30 次查询。[参数检查脚本](../scripts/verify_lattice_security.py)列出各电路的可靠性假设。完整协议仍需独立密码学审查。
 3. **硬件托管与第三方审计门禁**：在主网创世之前，系统还需完成跨洲广域网分布式 DKG 演练、物理断电故障压测、Track A 信任锚的 FIPS 140-3 Level 3 HSM / 硬件单调计数器集成，以及独立第三方密码学安全审计。

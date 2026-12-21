@@ -3,8 +3,8 @@
 **[English](storage-architecture-rfc.md) | [简体中文](storage-architecture-rfc.zh-CN.md)** · [RFC-001 多节点架构](multi-node-architecture-rfc.zh-CN.md) · [白皮书](whitepaper.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [门限 ML-DSA-65](threshold-mldsa65.zh-CN.md) · [PQ-vetKD](pq-vetkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [API 参考](api-reference.md)
 
 - **状态**：已全量落地实施（PR-1 ~ PR-4 及 `RFC-004` L1 默克尔树区块 `L1HeaderTiledLog` 与冷热分层 `ColdCanonicalArchive` / `PrunableAuthArchive` / `LandmarkAnchorStore` 全部完成并通过确定性 `storage::faulty` 页撕裂测试）
-- **适用基线**：`qtn-core` / `qtn-node`（基于 `commonware-*`；公开测试网启动时存储与密钥库内部版本号将统一重置为 `1`）
-- **核心模块**：`crates/qtn-core/src/state_delta.rs`、`crates/qtn-core/src/mtc_plants/`、`crates/qtn-node/src/mtc_tiled_store.rs`、`crates/qtn-node/src/storage_engine.rs`、`crates/qtn-node/src/consensus_node.rs`、`crates/qtn-node/src/validator_rpc.rs`、`crates/qtn-node/src/signer_vault.rs`
+- **适用基线**：`rta-core` / `rta-node`（基于 `commonware-*`；公开测试网启动时存储与密钥库内部版本号将统一重置为 `1`）
+- **核心模块**：`crates/rta-core/src/state_delta.rs`、`crates/rta-core/src/mtc_plants/`、`crates/rta-node/src/mtc_tiled_store.rs`、`crates/rta-node/src/storage_engine.rs`、`crates/rta-node/src/consensus_node.rs`、`crates/rta-node/src/validator_rpc.rs`、`crates/rta-node/src/signer_vault.rs`
 
 ## 1. 背景与重构目标
 
@@ -12,16 +12,16 @@
 
 1. **每块 $O(|\text{State}|)$ 全量重写放大**：每次提交区块遍历全链状态表重复写入 `QMDB`，且未按周期调用 `prune` 回收已失效日志段。
 2. **`4 MiB` 单键值硬上限停机隐患**：单键 `snapshot_checkpoint_key` 与 `ct_leaf_index_key` 随账户与证书规模线性膨胀，超过上限即导致节点停机。
-3. **缺乏当前活跃性与不存在性证明，且内存双树冗余**：`qmdb::any` 无法直接证明证书当前仍处于 `Active` 或身份 URI 当前未被注册（`Exclusion`），同时 `qtn-core` 在内存中重复维护全量重算的 `merkle.rs`（`accounts_root`）与每叶子展开 256 层的 `SparseMerklePkiTree`。
+3. **缺乏当前活跃性与不存在性证明，且内存双树冗余**：`qmdb::any` 无法直接证明证书当前仍处于 `Active` 或身份 URI 当前未被注册（`Exclusion`），同时 `rta-core` 在内存中重复维护全量重算的 `merkle.rs`（`accounts_root`）与每叶子展开 256 层的 `SparseMerklePkiTree`。
 4. **状态树被大体积区块归档污染**：包含完整 `QtnSimplexBlock` 与 `~142 KB`（`43-of-64 ML-DSA-65`）终局聚合证书的记录混入状态树，既拖慢状态哈希，又需额外维护 `simplex_digest -> height` 二级索引。
 5. **未启用 `MMB` 右深折叠与多核并行策略**：固定使用 `mmr::Family`（`ForwardFold`）与单线程 `Sequential`，未利用 Commonware 的 `mmb::Family`（`BackwardFold`）与 `Rayon` 多核并行策略。
-6. **跨引擎崩溃窗口错位与裸文本 WAL 脱离混沌仿真**：多组件独立刷盘缺乏统一权威提交点，`qtn-signer` 使用 `std::fs::OpenOptions` 裸文本 WAL，无法接入 `deterministic::Runner` 的 `storage::faulty` 半页撕裂压测。
+6. **跨引擎崩溃窗口错位与裸文本 WAL 脱离混沌仿真**：多组件独立刷盘缺乏统一权威提交点，`rta-signer` 使用 `std::fs::OpenOptions` 裸文本 WAL，无法接入 `deterministic::Runner` 的 `storage::faulty` 半页撕裂压测。
 
 本规范采用 **Clean-Slate 零历史包袱一步到位架构**：解耦四支柱存储引擎、切换增量 `StateDelta` 驱动、升级 `qmdb::current` + `mmb::Family`（三根承诺）、打通 `Strategy` 多核泛化，并建立跨四支柱与 L2 Nonce WAL 的严格断电恢复协议。
 
 ## 2. 四支柱存储拓扑架构（4-Pillar Storage Topology）
 
-`QtnStorageEngine<E, S>` 同时对运行时上下文 `E: commonware_storage::Context + Spawner + Supervisor` 与并行策略 `S: commonware_parallel::Strategy` 泛型化（生产进程 `qtn-validator` 注入 `commonware_parallel::Rayon`，确定性混沌仿真器 `chaos_sim` 注入 `commonware_parallel::Sequential`）。
+`QtnStorageEngine<E, S>` 同时对运行时上下文 `E: commonware_storage::Context + Spawner + Supervisor` 与并行策略 `S: commonware_parallel::Strategy` 泛型化（生产进程 `rta-validator` 注入 `commonware_parallel::Rayon`，确定性混沌仿真器 `chaos_sim` 注入 `commonware_parallel::Sequential`）。
 
 ```mermaid
 flowchart TB
@@ -47,7 +47,7 @@ flowchart TB
 | :--- | :--- | :--- | :--- |
 | **`QtnStateDb`** | `qmdb::current::ordered::variable::partitioned::p64k::Db<mmb::Family, E, FixedBytes<32>, Vec<u8>, Sha256, EightCap, 32, S>` | 全部活跃可变账本状态（21 个 `QTN-STATE-V8` 命名空间） | 纯追加日志 + `32 B`（256-bit，嫁接高度 `h = 8`）活跃位图嫁接；`65,536` 分区（`P = 2`，约 3,300 万键内联无溢写）；单根 `QtnStateDb::root()` 同时产出 `KeyValueProof` 与 `ExclusionProof`。 |
 | **`ColdCanonicalArchive` + `PrunableAuthArchive`** | `archive::prunable::Archive` / `archive::immutable::Archive`（`zstd` 级别 `3`）+ 永久追加式 `LandmarkAnchorStore`（`journal::contiguous::variable::Journal`；`HeadMeta` `META_PREFIX_LANDMARK = 4` 仅保存热窗口裁剪水位） | `ColdCanonicalArchive` 存放外科手术式后量子分离见证后的紧凑 `StoredCanonicalBlock`（体积缩减 `92–96%`）；`PrunableAuthArchive` 仅保留最近 24 小时热窗口（`AUTH_HOT_RETENTION_BLOCKS = 43,200`）内的 `MlDsa65Certificate` 与 `DetachedWitnessBundle`；永久 `L1LandmarkRecord`（58-query `Stark` 或 `QuorumCert`）锚定冷追块与 `< 1 KB` 0 签名地标证明 | 零 Compaction 写放大，按 `height` 与 `simplex_digest` 双索引并受 Window-A 可见性屏障保护；落后超 24 小时的节点通过 `BatchFinalityAuth::LandmarkAnchored` + 无见证 `replay_canonical_block` 无死锁追平。 |
-| **`L1HeaderTiledLog`（`parent_header_log_root`）** | 高度-8（`8,192 B` 不可变瓦片）RFC 9162 `L1HeaderTiledLog` + `journal::contiguous::fixed::Journal<E, FixedBytes<32>>`（彻底取代原 `BlockMmb`） | 按高度递增的 32 字节终局区块头叶哈希 `mtc_leaf_hash(b"QTN-L1-HDR|" \|\| SimplexHeader.simplex_digest())`（`leaf_idx = H - 1`） | 单树大一统：跨代祖先终局证明（`< 1.1 KB` `SimplexAncestryProof`）、`< 1 KB` 0 签名地标证明、`/chain/tlog/tile/*` 静态瓦片与 `qtn-cli` 离线校验（`< 2 µs`，严格零 `commonware-*` 依赖）共享同一套纯 SHA-256 RFC 9162 代码。 |
+| **`L1HeaderTiledLog`（`parent_header_log_root`）** | 高度-8（`8,192 B` 不可变瓦片）RFC 9162 `L1HeaderTiledLog` + `journal::contiguous::fixed::Journal<E, FixedBytes<32>>`（彻底取代原 `BlockMmb`） | 按高度递增的 32 字节终局区块头叶哈希 `mtc_leaf_hash(b"QTN-L1-HDR|" \|\| SimplexHeader.simplex_digest())`（`leaf_idx = H - 1`） | 单树大一统：跨代祖先终局证明（`< 1.1 KB` `SimplexAncestryProof`）、`< 1 KB` 0 签名地标证明、`/chain/tlog/tile/*` 静态瓦片与 `rta-cli` 离线校验（`< 2 µs`，严格零 `commonware-*` 依赖）共享同一套纯 SHA-256 RFC 9162 代码。 |
 | **`MtcTiledLogStore`（`ct_mmb_root`）** | 高度-8（`8,192 B` 不可变瓦片）`C2SP mtc-tlog` 双轨日志存储 + `journal::contiguous::variable::Journal<E, Vec<u8>>`（按 `leaf_ordinal` 定序） | 按块内执行顺序追加的 `AppendedMtcEntry`（`Track A log 1..=32768` 与 `Track B log 32769..=65535` 规范 `MTCLogEntry` 流） | 投机期 `3,104 B` `Copy` `MtcDualTrackFrontier` 实现单机网关与 Simplex 共识 `ct_mmb_root` 逐比特统一；原生提供 `AnchoredMtcInclusionProof`、`C2SP tlog-tiles` 静态瓦片服务与按代退休、后台删除目录。 |
 | **`HeadMeta`** | `metadata::Metadata<E, U64, Vec<u8>>` | `U64(0, 0)` `GenesisStaticAnchor`（含 `ica_transcript_pk_sha256`）、`U64(1, 0)` `CommitAnchor` 镜像、`U64(2, 0)` 创世 Simplex 摘要与 `PersistedEngineMtcAux`（多代际 MTC 检查点、地标、轮换与已裁剪退役区间快照） | Left/Right 双 Blob 乒乓覆写 + `CRC32` 校验。 |
 
@@ -57,9 +57,9 @@ flowchart TB
 
 ### 2.2 已退役的旧结构与三根区块头收敛
 
-- 彻底删除 `crates/qtn-core/src/merkle.rs`（旧 `accounts_root`）以及 `storage_engine.rs` 中的 `snapshot_checkpoint_key`、`ct_leaf_index_key`、`simplex_digest_key`、`block_body_key`、`archived_ct_keys`。
-- 物理删除 `crates/qtn-core/src/smt_ct.rs` 与 `crates/qtn-core/src/mtc_cqrp.rs`，将原 256 层稀疏默克尔树全面切换为 `crates/qtn-core/src/mtc_plants/`（`draft-ietf-plants-merkle-tree-certs`）、零全表拷贝 `OverlayMap` / `CertRegistryOverlay` 与高度-8（`8,192 B` 不可变瓦片）`C2SP mtc-tlog` 双轨 `MtcTiledLogStore`。
-- 区块头升级为 `QTN-BLOCK-STATE-ROOT-V8|`，直接承诺 `(state_root, block_mmb_root, ct_mmb_root)` 三大根；`qtn-cli` 保持零 `commonware-*` 依赖。
+- 彻底删除 `crates/rta-core/src/merkle.rs`（旧 `accounts_root`）以及 `storage_engine.rs` 中的 `snapshot_checkpoint_key`、`ct_leaf_index_key`、`simplex_digest_key`、`block_body_key`、`archived_ct_keys`。
+- 物理删除 `crates/rta-core/src/smt_ct.rs` 与 `crates/rta-core/src/mtc_cqrp.rs`，将原 256 层稀疏默克尔树全面切换为 `crates/rta-core/src/mtc_plants/`（`draft-ietf-plants-merkle-tree-certs`）、零全表拷贝 `OverlayMap` / `CertRegistryOverlay` 与高度-8（`8,192 B` 不可变瓦片）`C2SP mtc-tlog` 双轨 `MtcTiledLogStore`。
+- 区块头升级为 `QTN-BLOCK-STATE-ROOT-V8|`，直接承诺 `(state_root, block_mmb_root, ct_mmb_root)` 三大根；`rta-cli` 保持零 `commonware-*` 依赖。
 
 ## 3. `QtnStateDb` 21 命名空间规范与 `p64k` 分区均衡
 
@@ -78,7 +78,7 @@ flowchart TB
 | `SIGNER` | `AccountId`（`16 B`） | `L2SignerRegistration` | 证明 L2 门限签名者认证公钥与 `ML-KEM-768` 公钥 |
 | `COMM` | `[slot_tag]`（`1 B`：`Root` / `Ica` / `VetKd`） | `CommitteeEpochState` | 证明三大门限委员会当前 Epoch 成员与 Poseidon2 份额承诺 |
 | `VK` | `0x01 ‖ K`、`0x02 ‖ K`、`0x00` | `0x12` 预算、`0x13` 主密钥记录、`0x14` 目录 | 同一命名空间使用三个值标签，K 是 32 字节密钥 ID。 |
-| `APPC` | 所有者 ‖ 带长度的集合名 | `0x15` 集合 | [QVSP](qvsp.zh-CN.md) 的实例、策略序号、行数、金库和可选派生守卫（键 12）及固定组织模板摘要（键 21）。 |
+| `APPC` | 所有者 ‖ 带长度的集合名 | `0x15` 集合 | [QVSP](qvsp.zh-CN.md) 的实例、策略序号、行数、密钥库和可选派生守卫（键 12）及固定组织模板摘要（键 21）。 |
 | `APPR` | APPC 前像 ‖ 槽号 ‖ 带长度的记录键 | `0x16` 记录 | 正式槽 `0x00` 与暂存槽 `0x01` 分别证明，恢复时核对键前像和所属实例。 |
 | `SLASH` | `tag (1B) \|\| bundle_id (8B) \|\| slot_idx (4B) \|\| culprit (16B)` | `[1u8]` | 防同一欺诈证据重复裁决罚没 |
 | `REWARD` | `AccountId`（16 字节） | 旧验证者与签名者待领额 | 均为零时删除。G0 起还须读取同根的 `ACCT` 与 `GLOBAL` 来计算指数应计额。 |
@@ -128,10 +128,10 @@ flowchart TB
 | **Window B** | QMDB 已提交而 `HeadMeta` 落后 | 按已提交序号重放 MTC 日志后缀，从 `WalCommitMeta` 和该高度的归档恢复提交锚点并同步。 |
 | **Window C**（Step 5 `prune` 中途崩溃） | 日志剪枝水位已推进，旧段文件删除中断 | Commonware `authenticated::Journal::init` 自动续扫清理中断删除的残留 Blob。 |
 
-## 6. L2 `qtn-signer` 定长帧 Nonce WAL 与双 Blob 加密密钥库
+## 6. L2 `rta-signer` 定长帧 Nonce WAL 与双 Blob 加密密钥库
 
-`crates/qtn-node/src/signer_vault.rs`（`IsolatedSignerVault<E>` / `SignerVault<E>`）全面迁入 Commonware 存储抽象：
-- **128 字节 WAL 帧**采用大端序。字节 0–3 为帧版本号（公开测试网启动时重置为 `1`）、类型、密钥槽和标志。字节 4–31 为届次、主编号、子操作号、16 槽累积位图（`qtn_zk::threshold::SLOTS = 16`）和 4 个保留字节。字节 32–127 为密钥标识、请求摘要和绑定摘要。页校验另计。释放前执行追加与同步，同步失败停用密钥库。重启核验持久化高水位并烧掉未完成的预留。详见[Simplex 门限协议](threshold-protocol-21.zh-CN.md)。门限历史在内存中使用共享树节点的有序映射，导入时从认证记录重建到期索引。Metadata 分开加密存放最多 32 包 nonce 和 1,024 批投递种子。工作接口核验投诉签名后仅揭示指定收件人的种子。经验证的检查点清理过期记录。换届原子替换经校验的 ML-KEM 密钥对并清除旧记录。备份擦除仍需独立处理。Simplex 门限协议的加密密钥库键 11 保存 DKG 上下文，日志类型 11–16 分别记录自测投票、尝试投票、离线启动、预处理、创世联署和仅发送者的批次推进。在线库存保存在内存，重启作废。密钥库键 (0,3–5) 保存加密旧份额、待决轮换编号和日志最高届次。前缀 19 保存认证后的分配期限。关闭时回收剩余槽位，投诉材料按独立期限处理。
+`crates/rta-node/src/signer_vault.rs`（`IsolatedSignerVault<E>` / `SignerVault<E>`）全面迁入 Commonware 存储抽象：
+- **128 字节 WAL 帧**采用大端序。字节 0–3 为帧版本号（公开测试网启动时重置为 `1`）、类型、密钥槽和标志。字节 4–31 为届次、主编号、子操作号、16 槽累积位图（`rta_zk::threshold::SLOTS = 16`）和 4 个保留字节。字节 32–127 为密钥标识、请求摘要和绑定摘要。页校验另计。释放前执行追加与同步，同步失败停用密钥库。重启核验持久化高水位并烧掉未完成的预留。详见[Simplex 门限协议](threshold-protocol-21.zh-CN.md)。门限历史在内存中使用共享树节点的有序映射，导入时从认证记录重建到期索引。Metadata 分开加密存放最多 32 包 nonce 和 1,024 批投递种子。工作接口核验投诉签名后仅揭示指定收件人的种子。经验证的检查点清理过期记录。换届原子替换经校验的 ML-KEM 密钥对并清除旧记录。备份擦除仍需独立处理。Simplex 门限协议的加密密钥库键 11 保存 DKG 上下文，日志类型 11–16 分别记录自测投票、尝试投票、离线启动、预处理、创世联署和仅发送者的批次推进。在线库存保存在内存，重启作废。密钥库键 (0,3–5) 保存加密旧份额、待决轮换编号和日志最高届次。前缀 19 保存认证后的分配期限。关闭时回收剩余槽位，投诉材料按独立期限处理。
 - **双 Blob 乒乓加密密钥库**：`ChaCha20-Poly1305` + 内存困难型 RFC 9106 `Argon2id`（`64 MiB`, `t = 3`, `p = 1`）加密的密钥库密文（通过 `0600` 权限 `--passphrase-file` 或 `--passphrase-stdin` 解锁；公开测试网启动时密钥库格式版本号将重置为 `1`）存入位于 `0700` 权限 `--vault-dir`（Unix）下的 `Metadata<E, U64, Vec<u8>>`；`IsolatedSignerVault::create` 拒绝覆盖已存在密钥库（`VAULT_ALREADY_EXISTS`），`rotate_epoch` 保证轮换并 `Zeroize` 旧份额具备断电原子性，且存储写故障时优雅中毒（`SIGNER_VAULT_POISONED`）而不 panic。
 - 现役和暂存届的 nonce 库存独立存放在 `nonce_stock` 分区。WAL 同步后在内存中移除已消费槽，重启先重放日志再使用库存。元数据同步时更新日志水位，可检测低于该水位的截断，无法发现仅回滚水位之后记录的情形。`dispute_seeds` 分区使用 17 字节键，包含批次标签、完整届次和包编号。每个信封认证完整头摘要和投递路径。未过期的种子跨届保留。vetKD 以完整会话编号索引并核验完整决策摘要。旧开发版密钥库需重新配置。
 - `VetKdSession` 的 `sub_slot` 保存主密钥终身单调使用序号（换届不重置），`bitmap` 保存届内真实槽号（每届重置），两者独立防重放。密钥库先同步 WAL，再按需解密目标槽位。在多主密钥隔离模式（`signer_vetkd_masters.rs`）中，静态密态 `SLOT` 槽位（每槽约 `80.8 KiB`）落盘存储于每 64 槽分块的 Commonware `Storage` Blob（`VSK1 || epoch || chunk_id || master`），`vetkd_slots` Metadata 内仅保留每槽 `20 B` 的紧凑 `SLOT_INDEX`（`tag = 48`，同时兼容旧 `tag = 43` 只读回退），配合内存态 `ScopedMasterRuntime` LRU 缓存（最多 16 把在役主密钥）与零解密过期索引，大幅降低 Metadata 内存与写放大。返回份额前以持久化 `retention_key` 封装并同步保存 `BINDING` 争议凭证；Metadata 同步落盘后回收空分块，物理删除失败时重试。跨届批量交接（`rotate_scoped_masters_batch`）在提交 `vault_meta` 前原子写入所有在役主密钥的新届分块与头记录，随后擦除旧届秘密头与分块，同时严格保留 `retention_key` 封装的旧届 `BINDING` 争议证据直至 `retain_through`。
@@ -142,7 +142,7 @@ flowchart TB
 
 ## 7. 可验证 RPC 路由与生产调优参数
 
-`qtn-validator` 暴露 `--page-cache-mb <MB>`（默认 `256`，即 `16 KiB × 16,384` 页 SLRU 共享缓存）、`--archive-mode`（永久保留全历史 `ImmutableArchive`）与 `--threads <N>`（`commonware_parallel::Rayon` 线程池与 `QtnStateDb` `init_concurrency`），并在 `validator_rpc.rs` 提供 **自验证锚定证明载荷**（`proof_format: "qmdb-current-v8"`，同步携带 `anchor_height`、`block_summary`、`certified_digest_hex`、`certificate_hex` 与 `simplex_block_cbor_hex`；无状态 `qtn-gateway` 经 `/chain/*` 自动故障转移代理）：
+`rta-validator` 暴露 `--page-cache-mb <MB>`（默认 `256`，即 `16 KiB × 16,384` 页 SLRU 共享缓存）、`--archive-mode`（永久保留全历史 `ImmutableArchive`）与 `--threads <N>`（`commonware_parallel::Rayon` 线程池与 `QtnStateDb` `init_concurrency`），并在 `validator_rpc.rs` 提供 **自验证锚定证明载荷**（`proof_format: "qmdb-current-v8"`，同步携带 `anchor_height`、`block_summary`、`certified_digest_hex`、`certificate_hex` 与 `simplex_block_cbor_hex`；无状态 `rta-gateway` 经 `/chain/*` 自动故障转移代理）：
 
 - `GET /rpc/account/{id}/proof`（网关：`/chain/account/{id}/proof`）：返回自验证账户 `QtnStateDb` `KeyValueProof`（存在时附解码账户状态）或 `ExclusionProof`（未注册）。
 - `GET /rpc/cert/{smt_key_hex}/proof`（网关：`/chain/cert/{smt_key_hex}/proof`）：返回自验证证书 `KeyValueProof`（直接证明当前为 `active` 或 `revoked`）或 `ExclusionProof`（证明 `never_issued`）。
@@ -156,7 +156,7 @@ flowchart TB
 
 签名节点分批回放 WAL，按主钥用稀疏位图保留会话、终身序号和届内槽位的精确占用历史。仍需读取完整日志。打开旧库时，将地址坐标 0 的 `VSI1` 整表原子迁移为按物理块编号加一寻址的 `VSI2` 页，每页至多 64 条。升级前备份，迁移后旧读取器不能打开分页索引。过期时只重新编码受影响的页，底层元数据仍需同步。索引持久化后，物理分块删除失败会记录 `VETKD_CHUNK_CLEANUP_PENDING`。检查点先清理同一高度到期的新格式和旧 K0 绑定，再持久化高度。孤块仍在磁盘时，worker 也能启用已终局的新届次或补槽结果。检查点、换届、补池协调和冷启动重试前均重新核对当前与暂存索引，保护已复用的文件名。
 
-写入端逐槽认证开口，每批至多 64 个加密槽，先同步分块再发布独立的头部和索引。启动时优先处理持久退役墓碑，再加载残留绑定。按槽的留存索引及未绑定槽前缀索引使检查点无须遍历存活交付。切换届密钥前，持有人为有效争议期内的每次交付保存可验证证明，以持久留存密钥保护，并绑定决策、份额输入和原始输出。缺少必要输入的旧交付会使换届推迟到有效期结束。引用或元数据错误会中止操作。新届次提交后若旧争议输入无法删除，持久化队列会保留该文件，worker 返回 `ROTATION_COMMITTED_CLEANUP_PENDING`。下次换届协调先清空队列，再报告就绪。元数据同步失败需要重新打开金库。
+写入端逐槽认证开口，每批至多 64 个加密槽，先同步分块再发布独立的头部和索引。启动时优先处理持久退役墓碑，再加载残留绑定。按槽的留存索引及未绑定槽前缀索引使检查点无须遍历存活交付。切换届密钥前，持有人为有效争议期内的每次交付保存可验证证明，以持久留存密钥保护，并绑定决策、份额输入和原始输出。缺少必要输入的旧交付会使换届推迟到有效期结束。引用或元数据错误会中止操作。新届次提交后若旧争议输入无法删除，持久化队列会保留该文件，worker 返回 `ROTATION_COMMITTED_CLEANUP_PENDING`。下次换届协调先清空队列，再报告就绪。元数据同步失败需要重新打开密钥库。
 
 即使纪元号不变，启动时也会按已提交的空密钥库清理旧版槽位和分块文件，保留已认证的争议证据。AEAD 认证候选池输出、原锚点及槽位上下界。元数据 `(0, 8)` 封装旧版候选池边界，删除失败的证据文件记入 `(0, 7)`，重新打开或清扫时重试。
 

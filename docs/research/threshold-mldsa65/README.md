@@ -44,7 +44,7 @@
 | 四槽单方峰值字节 | 9 | 202,540,032 | 251,560 | 99.88% |
 | 四槽单方峰值字节 | 11 | 304,788,000 | 259,430 | 99.91% |
 
-9 方与 11 方单槽准备分别贡献四阶段所节省字节的 92.32% 和 93.47%。相对 Triptych 论文附录 8.1 的成功候选在线公式，QTN 的字节量比值从 28.36、34.74 倍降至 18.82、23.14 倍。该公式按人数代入，未运行 Triptych 的实现。QTN 的交换调用、论文轮次和网络 RTT 含义不同。
+9 方与 11 方单槽准备分别贡献四阶段所节省字节的 92.32% 和 93.47%。相对 Triptych 论文附录 8.1 的成功候选在线公式，Rootance 的字节量比值从 28.36、34.74 倍降至 18.82、23.14 倍。该公式按人数代入，未运行 Triptych 的实现。Rootance 的交换调用、论文轮次和网络 RTT 含义不同。
 
 ### 五版同机记录
 
@@ -80,10 +80,10 @@ python3 -B docs/research/threshold-mldsa65/cumulative.py --measure "$run_dir/new
 python3 -B docs/research/threshold-mldsa65/cumulative.py "$run_dir/new.txt"
 ```
 
-1. [程序](cumulative.py)从每个提交导出 `.cargo`、`.config`、根清单、依赖锁和 `crates/`。五个快照统一覆盖为 E 的 [signing_study.rs](../../../crates/qtn-mpc/tests/signing_study.rs) 与 [signing_study/](../../../crates/qtn-mpc/tests/signing_study/)。A 原本没有该测试。计量器按照实际编码域校验准备调用数，并对每方出站量取最大值。生产代码、依赖锁和 ISA 配置分别取自被测提交。五版的 `traffic.rs` 文件 SHA-256 同为 `b257cf94221a7a40d81d81a02ebf0ecec68dffcbc87ba78e29681557efeef0ec`。
-2. 逐个执行 `cargo test --locked -p qtn-mpc --test signing_study --no-run --message-format=json`。临时缓存仅供此次重测使用。每个版本构建后立即复制测试程序，等所有构建结束再计时。`CARGO_BUILD_JOBS=2`、`RAYON_NUM_THREADS=2`，没有并行 Cargo 进程。
+1. [程序](cumulative.py)从每个提交导出 `.cargo`、`.config`、根清单、依赖锁和 `crates/`。五个快照统一覆盖为 E 的 [signing_study.rs](../../../crates/rta-mpc/tests/signing_study.rs) 与 [signing_study/](../../../crates/rta-mpc/tests/signing_study/)。A 原本没有该测试。计量器按照实际编码域校验准备调用数，并对每方出站量取最大值。生产代码、依赖锁和 ISA 配置分别取自被测提交。五版的 `traffic.rs` 文件 SHA-256 同为 `b257cf94221a7a40d81d81a02ebf0ecec68dffcbc87ba78e29681557efeef0ec`。
+2. 逐个执行 `cargo test --locked -p rta-mpc --test signing_study --no-run --message-format=json`。临时缓存仅供此次重测使用。每个版本构建后立即复制测试程序，等所有构建结束再计时。`CARGO_BUILD_JOBS=2`、`RAYON_NUM_THREADS=2`，没有并行 Cargo 进程。
 3. 四组执行顺序为 `ABCDE`、`EDCBA`、`CEADB`、`BDAEC`。每版每组仅运行一次 `traffic::timing_samples`，使用 `--test-threads=1 --nocapture --ignored --exact`。每次依次采 9、11 方单槽各 5 次，在前 3 次后各加一次四槽准备。主实验共 20 次进程调用、200 个单槽和 120 次四槽准备。所有观测均保留。
-4. [计时入口](../../../crates/qtn-mpc/tests/signing_study/traffic.rs)在计时前生成标准验证通过的公开合成候选，重新分享响应。各方用内存 FIFO 通信，建立新鲜掩码库存，核对准备根。在线阶段包含真实签名许可的生成和验证、测试屏障与释放。各方最终签名字节必须逐一匹配参考值。四槽只计准备。
+4. [计时入口](../../../crates/rta-mpc/tests/signing_study/traffic.rs)在计时前生成标准验证通过的公开合成候选，重新分享响应。各方用内存 FIFO 通信，建立新鲜掩码库存，核对准备根。在线阶段包含真实签名许可的生成和验证、测试屏障与释放。各方最终签名字节必须逐一匹配参考值。四槽只计准备。
 5. 计时排除编译、预签名生成、候选预选、重试、驱动器转发、金库与 WAL 持久化、传输封装和账本终局。每版各阶段的发送量均排除本机回送。重测会受温度和调度影响，次数与字节数可精确核对。本文不据此推算真实签发吞吐或尾延迟。
 
 ## 独立实验与验收材料
@@ -147,7 +147,7 @@ python3 -B "$study/repair.py" --driver
 for revision in "$ref" "$fixed"; do
   (
     cd "$run_dir/$revision"
-    cargo test --locked -p qtn-mpc --test signing_study --no-run --message-format=json \
+    cargo test --locked -p rta-mpc --test signing_study --no-run --message-format=json \
       > "$run_dir/$revision.jsonl"
   )
   python3 -B "$study/repair.py" --save-binary "$run_dir/$revision.jsonl" "$run_dir/$revision.test"
@@ -169,7 +169,7 @@ python3 -B "$study/repair.py" "$run_dir/new.txt" \
 for revision in "$ref" "$fixed"; do
   (
     cd "$run_dir/$revision"
-    cargo test --locked -p qtn-core -p qtn-mpc -p qtn-node --lib --bin qtn-signer \
+    cargo test --locked -p rta-core -p rta-mpc -p rta-node --lib --bin rta-signer \
       --no-run --message-format=json > "$run_dir/$revision-driver.jsonl"
   )
   python3 -B "$study/repair.py" --driver --save-binary \
@@ -224,7 +224,7 @@ python3 -B docs/research/threshold-mldsa65/performance.py
 | [packed.txt](packed.txt) | 仅改 `active.rs` 中的编码及 VSS、`active_signing.rs` 中的掩码和打开分块。仍调用旧的区间、合取与提示函数 |
 | [after.txt](after.txt) | 修订版的同一计量窗口。默认签名路径保留 24 位检查。驱动器调度独立回归，不进入计时 |
 | [poll.txt](poll.txt) | 默认 1 秒轮询间隔的受控对照，每种人数 3 对。两组均用修订版四槽代码，轮换先后次序。`prep_us` 覆盖完整本地准备函数，比 `prepare` 行多计算参与者初始化与断言。没有 HTTP、工作进程管道或 L1 |
-| [residual.txt](residual.txt) | [隔离实验](../../../crates/qtn-mpc/tests/signing_study/residual.rs) 和标量复测。可信构建者、合成输入，不向签名服务提供接口 |
+| [residual.txt](residual.txt) | [隔离实验](../../../crates/rta-mpc/tests/signing_study/residual.rs) 和标量复测。可信构建者、合成输入，不向签名服务提供接口 |
 | [validation.txt](validation.txt) | 仓库定向回归和实验命令与通过行。重复执行不计作新的用例 |
 
 [performance.py](performance.py) 检查每种配置的 5 组四阶段计数、3 组四槽准备计数、分块公式、认证签名字节与两轮标量直方图，输出各阶段中位数、范围、变化率和批宽表。三份时间日志按基线、中间版、修订版顺序采集。仅保留公开计数、时间与通过行。中间版末次的测试框架输出穿插在最后一条释放计数中，按原始标准输出与错误输出拆回两行，未改计数。
@@ -238,20 +238,20 @@ set -eu
 export CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2
 run_dir=$(mktemp -d)
 printf '%s\n' "$run_dir"
-cargo nextest run --locked -p qtn-mpc --test signing_study --run-ignored ignored-only \
+cargo nextest run --locked -p rta-mpc --test signing_study --run-ignored ignored-only \
   --no-capture -E 'test(timing_samples)' > "$run_dir/after.txt" 2>&1
 python3 -B docs/research/threshold-mldsa65/performance.py "$run_dir/after.txt"
-cargo nextest run --locked -p qtn-mpc --test signing_study --run-ignored all \
+cargo nextest run --locked -p rta-mpc --test signing_study --run-ignored all \
   --no-capture -E 'not test(timing_samples)'
 cargo check --workspace --all-targets --locked
 ```
 
 ### 复测三个阶段
 
-上面的命令用于优化版本。复测全部三个阶段时，在三个独立源码快照中分别运行 `timing_samples`，按下列顺序保存日志。基线提交尚未包含随文实验，三个快照统一使用 `28841c8c9265` 的 `crates/qtn-mpc/tests/signing_study.rs` 和 `crates/qtn-mpc/tests/signing_study/`。
+上面的命令用于优化版本。复测全部三个阶段时，在三个独立源码快照中分别运行 `timing_samples`，按下列顺序保存日志。基线提交尚未包含随文实验，三个快照统一使用 `28841c8c9265` 的 `crates/rta-mpc/tests/signing_study.rs` 和 `crates/rta-mpc/tests/signing_study/`。
 
 1. **基线版本**使用 `6e3e36c81e9b` 的生产代码，补入上述测试文件，输出 `before.txt`。
-2. **中间版**从基线快照出发，取 `28841c8c9265` 的 `crates/qtn-mpc/src/active.rs` 和 `crates/qtn-mpc/src/active_signing.rs`，在 `check_batch` 中保留基线的 `secret_shared_modular_interval_lt`、`and_reduce_tree_multi` 和 `popcount_le_public_multi` 三处调用，输出 `packed.txt`。
+2. **中间版**从基线快照出发，取 `28841c8c9265` 的 `crates/rta-mpc/src/active.rs` 和 `crates/rta-mpc/src/active_signing.rs`，在 `check_batch` 中保留基线的 `secret_shared_modular_interval_lt`、`and_reduce_tree_multi` 和 `popcount_le_public_multi` 三处调用，输出 `packed.txt`。
 3. **优化版本**直接使用 `28841c8c9265` 的生产代码及测试文件，输出 `after.txt`。
 
 在优化版本的仓库根目录，用同一临时目录内的三份日志复算对照表。
@@ -270,6 +270,6 @@ python3 -B docs/research/threshold-mldsa65/performance.py \
 ### 正确性与恢复
 
 - `public_intervals` 遍历 8,380,417 个余数与 16 个高位，核对桶、包络、低位和响应区间。`scalar_calibration` 使用 `ChaCha20Rng::seed_from_u64(0x514e6500 + i)`，其中 `i=0..15`。每组 64 个不同的四字节大端消息，每条检查全部 16 槽。`first_or_miss` 的最后一列表示全拒。
-- [多槽差分](../../../crates/qtn-mpc/tests/signing_study/traffic.rs) 在三方秘密共享上构造六组独立输入，覆盖所有合法批宽、整批拒绝、同波多个通过、跨波首胜和首波通过后的早停。每个槽使用新的公开模拟随机数。通过时验证授权屏障回调、已检查槽数和输出签名字节。
-- [驱动器测试](../../../crates/qtn-node/src/bin/signer/issuer.rs) 使用有固定公钥的模拟管道，验证重复受理、摘要分歧、持份者更换、冷启动与提前准备后的锁定。真实链上签发和物理断电不在范围内。
+- [多槽差分](../../../crates/rta-mpc/tests/signing_study/traffic.rs) 在三方秘密共享上构造六组独立输入，覆盖所有合法批宽、整批拒绝、同波多个通过、跨波首胜和首波通过后的早停。每个槽使用新的公开模拟随机数。通过时验证授权屏障回调、已检查槽数和输出签名字节。
+- [驱动器测试](../../../crates/rta-node/src/bin/signer/issuer.rs) 使用有固定公钥的模拟管道，验证重复受理、摘要分歧、持份者更换、冷启动与提前准备后的锁定。真实链上签发和物理断电不在范围内。
 - `validation.txt` 中的第一条命令运行 53 项仓库定向测试。轻量验收使用 `python3 -B scripts/accept_threshold_light.py`，开发机及自托管编译上限 2,000 MiB，GitHub 托管编译上限 3,072 MiB，运行用例上限 768 MiB。结果写入 `target/threshold-light/report.json`。不要并发运行 Cargo，不覆盖 `RUSTFLAGS`。

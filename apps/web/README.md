@@ -1,12 +1,12 @@
-# QuantumTrust Network Landing Page (`apps/web/`)
+# Rootance Landing Page (`apps/web/`)
 
-Zero-dependency bilingual (**English / 简体中文**) static site for `https://quantumtrust.network`, implementing the **HSM Monolith × Quorum `Q`** brand identity (`../../brand/`).
+Zero-dependency bilingual (**English / 简体中文**) static site for `https://rootance.org`, implementing the **HSM Monolith × Quorum `Q`** brand identity (`../../brand/`).
 
 ## Layout
 
 ```text
 apps/web/
-├── package.json            # Workspace dev/deploy/check scripts (`@qtn/web`, Wrangler devDependency)
+├── package.json            # Workspace dev/deploy/check scripts (`@rootance/web`, Wrangler devDependency)
 ├── wrangler.jsonc          # Cloudflare Pages config (`pages_build_output_dir: "./public"`)
 ├── README.md               # Not uploaded to Pages
 └── public/                 # Clean static deploy artifact root
@@ -32,7 +32,7 @@ Only `public/` ships. Serve it at the root of the origin so the shared assets an
 - The canvas stops below quorum, outside the viewport and in hidden tabs. The header control remembers the motion preference. Until explicitly set, it follows `prefers-reduced-motion`. Both the worker and inline fallback use the same frame-synchronized renderer. Browsers with scroll timelines also show a segmented reading indicator below the header.
 - The homepage uses native disclosures for handshake estimates, trust architecture, command blocks, security drills and protocol details. The local test workflow requires isolated development keys and the explicit `--dev-single-host-direct-sign` option. The local faucet also requires `--dev` in these examples.
 - `/caa/` previews DNS records locally. Use a test domain and preserve existing CA authorizations during migration. `/economics/` models annualized burn and distribution with BigInt arithmetic. Presets illustrate hypothetical usage.
-- The browser roadmap links to both the [Chrome Root Program Policy](https://googlechrome.github.io/chromerootprogram/crp/policy/) (automation milestone) and the [Chrome Quantum-resistant Root Program Policy](https://googlechrome.github.io/chromerootprogram/cqrp/policy/) (MTC requirements). QTN has no scheduled root inclusion date.
+- The browser roadmap links to both the [Chrome Root Program Policy](https://googlechrome.github.io/chromerootprogram/crp/policy/) (automation milestone) and the [Chrome Quantum-resistant Root Program Policy](https://googlechrome.github.io/chromerootprogram/cqrp/policy/) (MTC requirements). Rootance has no scheduled root inclusion date.
 
 ## Local Preview
 
@@ -42,20 +42,20 @@ python3 -B -m http.server 8080 --directory apps/web/public
 
 # Or Cloudflare Pages emulator via pnpm workspace (also applies public/_headers)
 pnpm install
-pnpm --filter @qtn/web dev
+pnpm --filter @rootance/web dev
 # Append ?lang=zh or ?lang=en to force language
 
 # Syntax-check static JS files
-pnpm --filter @qtn/web check
+pnpm --filter @rootance/web check
 ```
 
-## Deploy to Cloudflare Pages (`quantumtrust.network`)
+## Deploy to Cloudflare Pages (`rootance.org`)
 
 ### Option 1: Git Integration (Recommended)
 
 1. In **Cloudflare Dashboard → Workers & Pages → Create → Pages → Connect to Git**, select `quantumtrust-network/qtn`.
 2. Set:
-   - **Project name**: `quantumtrust-web` (matches `wrangler.jsonc`)
+   - **Project name**: `rootance-web` (matches `wrangler.jsonc`)
    - **Production branch**: `main`
    - **Root directory**: `apps/web`
    - **Build command**: *(leave empty)*
@@ -66,17 +66,17 @@ pnpm --filter @qtn/web check
 
 ```bash
 pnpm install
-pnpm --filter @qtn/web exec wrangler login
-pnpm --filter @qtn/web exec wrangler pages project create quantumtrust-web --production-branch main
-pnpm --filter @qtn/web deploy
+pnpm --filter @rootance/web exec wrangler login
+pnpm --filter @rootance/web exec wrangler pages project create rootance-web --production-branch main
+pnpm --filter @rootance/web deploy
 ```
 
-### Bind Custom Domain (`quantumtrust.network`)
+### Bind Custom Domain (`rootance.org`)
 
 Cloudflare Pages does **not** accept `routes` / `custom_domain` inside `wrangler.jsonc`. Bind the domain in the dashboard after the first deployment:
 
-1. Open **Workers & Pages → `quantumtrust-web` → Custom domains → Set up a custom domain**.
-2. Add `quantumtrust.network` (and optionally `www.quantumtrust.network`, redirected to apex via a Cloudflare Redirect Rule).
-3. If the `quantumtrust.network` zone is already on Cloudflare DNS, Cloudflare creates the apex `CNAME` (flattened) and provisions the TLS certificate automatically.
+1. Open **Workers & Pages → `rootance-web` → Custom domains → Set up a custom domain**.
+2. Add `rootance.org` (and optionally `www.rootance.org`, redirected to apex via a Cloudflare Redirect Rule).
+3. If the `rootance.org` zone is already on Cloudflare DNS, Cloudflare creates the apex `CNAME` (flattened) and provisions the TLS certificate automatically.
 
-> **DNS `CAA` note for Universal SSL**: Do not publish *only* `0 issue "quantumtrust.network"` on the live `quantumtrust.network` zone until Track A is trusted by public browsers. While Cloudflare Universal SSL serves the site, allow Cloudflare's issuing CAs (e.g. `pki.goog` / `letsencrypt.org`) or let Cloudflare manage automatic `CAA` records when binding the domain.
+> **DNS `CAA` note for Universal SSL**: Do not publish *only* `0 issue "rootance.org"` on the live `rootance.org` zone until Track A is trusted by public browsers. While Cloudflare Universal SSL serves the site, allow Cloudflare's issuing CAs (e.g. `pki.goog` / `letsencrypt.org`) or let Cloudflare manage automatic `CAA` records when binding the domain.

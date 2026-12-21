@@ -17,13 +17,13 @@ The namespace `self:<AccountId>` belongs to an account. Credential rotation keep
 
 `ApplyAppBlueprint` creates 1–8 collections with up to 16 initial records. The target names the first collection. Sign the ordered manifest. Inside a draft dependency, instance zero and an absent explicit owner select a local reference. The sequence field then carries the zero-based collection index. The signed slug must match that index. Execution resolves the concrete instance and policy before persisting anything. Duplicate names, repeated initial keys, invalid references, failed guards or insufficient funds abort the entire transaction. Initial records undergo normal write or staging checks. Explicit read dependencies refer to the pre-transaction state.
 
-The 24-object blueprint limit counts new application objects. The [execution budget](../crates/qtn-core/src/qvsp/execution/budget.rs) combines signed dependencies and actual overlay lookups, including sponsors, independent refund recipients, member and proxy rows, payments and credentials. It counts distinct keys separately in each direction. An application request can read up to 192 keys and 4 MiB and write up to 32 keys and 1 MiB. Each key costs 32 bytes in addition to the encoded value. Mutable account counters and the stake accounting header have conservative growth allowances. An over-budget plan fails before settlement.
+The 24-object blueprint limit counts new application objects. The [execution budget](../crates/rta-core/src/qvsp/execution/budget.rs) combines signed dependencies and actual overlay lookups, including sponsors, independent refund recipients, member and proxy rows, payments and credentials. It counts distinct keys separately in each direction. An application request can read up to 192 keys and 4 MiB and write up to 32 keys and 1 MiB. Each key costs 32 bytes in addition to the encoded value. Mutable account counters and the stake accounting header have conservative growth allowances. An over-budget plan fails before settlement.
 
 The namespace owner controls installation and deletion of empty collections. For this implementation, `UpdateAppPolicy` requires an empty collection funded by that owner. It increments the policy sequence. Replacing a vault sponsor leaves authority, instance and policy sequence unchanged.
 
 ### Bounded policies
 
-A [VerifyGuard](../crates/qtn-core/src/qvsp/guard.rs) has 1–32 nodes in topological order. Children are distinct earlier nodes. Every node must reach the final output. Execution evaluates each once against the sequential overlay and block timestamp. Write, revoke/delete and veto have separate policies.
+A [VerifyGuard](../crates/rta-core/src/qvsp/guard.rs) has 1–32 nodes in topological order. Children are distinct earlier nodes. Every node must reach the final output. Execution evaluates each once against the sequential overlay and block timestamp. Write, revoke/delete and veto have separate policies.
 
 | Predicate family | Rule |
 |---|---|
@@ -101,7 +101,7 @@ The [Rust client](../sdks/rust/README.md) provides `seal_app` and `app_order`. T
 
 ### Evaluate the read guard
 
-The [shared evaluator](../crates/qtn-core/src/qvsp/derivation.rs) uses the original caller, sub-identity, BFT timestamp and authenticated state. A read guard has at most 32 nodes and two identity lookups. Each declared slot needs an exact instance, policy and collection. Every branch that reads an attribute or key component must establish that the corresponding formal record is active. Signed-account predicates, raw signatures, signature thresholds, target records, TTL constraints and write schemas are excluded. `CallerMatches` compares the caller with a subject. `OwnsVerifiedIdentity` additionally checks the bound registration and certificate.
+The [shared evaluator](../crates/rta-core/src/qvsp/derivation.rs) uses the original caller, sub-identity, BFT timestamp and authenticated state. A read guard has at most 32 nodes and two identity lookups. Each declared slot needs an exact instance, policy and collection. Every branch that reads an attribute or key component must establish that the corresponding formal record is active. Signed-account predicates, raw signatures, signature thresholds, target records, TTL constraints and write schemas are excluded. `CallerMatches` compares the caller with a subject. `OwnsVerifiedIdentity` additionally checks the bound registration and certificate.
 
 `VetKdSubIdPrefixKey` compares the first component of the sub-identity with the first component of a delimited, printable ASCII record key. The attribute variant compares with the entire `ShortAscii` value. Separators are single bytes from `._:/@+-`. Both sides of a split must be nonempty. A verified exclusion can establish absence of a pinned record. An omitted proof cannot.
 
@@ -136,8 +136,8 @@ A write requires the RA’s ML-DSA-65 signature and consent from a distinct subs
 
 ### From claim to threshold signature
 
-1. Use the [CLI](../crates/qtn-cli/README.md) to prepare and co-sign on separate machines. Once finalized, fetch the public accreditation and claim proofs. Verify chain, trust anchor, minimum height and a common block header. Sign the RA identity, both exact collection references, key, claim sequence, tier and record digest. The digest distinguishes a replacement after sweeping a key even if the sequence restarts.
-2. `organization_request_from_csr` verifies PKCS#10 proof of possession, extracts the key and SANs and checks the CN. Only the verified claim supplies organization fields. Each DNS name, including a URI’s DNS authority, needs an independent dACME quorum and current CAA evidence. DNS-free code signing and agent orders must bind a subscriber-owned `qtn://` URI or an exact claimed `urn:lei:` URI. An empty CN selects the first canonical SAN.
+1. Use the [CLI](../crates/rta-cli/README.md) to prepare and co-sign on separate machines. Once finalized, fetch the public accreditation and claim proofs. Verify chain, trust anchor, minimum height and a common block header. Sign the RA identity, both exact collection references, key, claim sequence, tier and record digest. The digest distinguishes a replacement after sweeping a key even if the sequence restarts.
+2. `organization_request_from_csr` verifies PKCS#10 proof of possession, extracts the key and SANs and checks the CN. Only the verified claim supplies organization fields. Each DNS name, including a URI’s DNS authority, needs an independent dACME quorum and current CAA evidence. DNS-free code signing and agent orders must bind a subscriber-owned `rta://` URI or an exact claimed `urn:lei:` URI. An empty CN selects the first canonical SAN.
 3. Admission reads the sequential block overlay. Holders verify three inclusions under one current certified root, covering the accreditation APPR, fixed-template APPC and claim APPR. Signed genesis pins the system collection versions. Each holder checks scope, authority, price and registration and independently rebuilds the TBS. Missing or mixed proofs, stale versions, expiry or revocation prevent signing. Pending orders that lose authorization refund the actual payer.
 
 | Tier bit | Test profile | Usage and constraints |
@@ -159,7 +159,7 @@ PQ-II is an opt-in test profile. It requires guarded key extraction and works wi
 
 ### Authenticate a device
 
-The [assertion verifier](../crates/qtn-core/src/qvsp/webauthn.rs) implements a narrow [WebAuthn assertion profile](https://www.w3.org/TR/webauthn-3/#sctn-verifying-assertion). Genesis commits SHA-256 of the canonical HTTPS origin and its exact DNS hostname as RP ID. Origin matching includes any non-default port. Native app origins, related origins, cross-origin frames and authenticator extension data are unsupported. The client signs a transaction-specific challenge with user presence and verification. Account nonces and role-specific challenges prevent reuse. UV alone does not establish that a biometric was used.
+The [assertion verifier](../crates/rta-core/src/qvsp/webauthn.rs) implements a narrow [WebAuthn assertion profile](https://www.w3.org/TR/webauthn-3/#sctn-verifying-assertion). Genesis commits SHA-256 of the canonical HTTPS origin and its exact DNS hostname as RP ID. Origin matching includes any non-default port. Native app origins, related origins, cross-origin frames and authenticator extension data are unsupported. The client signs a transaction-specific challenge with user presence and verification. Account nonces and role-specific challenges prevent reuse. UV alone does not establish that a biometric was used.
 
 - Existing unbound ES256 and ML-DSA-65 credentials keep their COSE signing path. An RP-bound ES256 credential requires an assertion. A locked account cannot use classical credentials.
 - Private algorithm `-65570` binds a compressed 33-byte P-256 key, 1,952-byte ML-DSA-65 key and 32-byte RP digest in that order. Registration, addition, replacement and use require both signatures. No account may repeat a component. The hybrid credential can remain as the last PQ key. Standard ACME cannot use these device assertions.
@@ -174,7 +174,7 @@ The [assertion verifier](../crates/qtn-core/src/qvsp/webauthn.rs) implements a n
 | `VetoAccountRecovery` | 0 | The owner cancels the exact request before maturity. A new request must wait seven days unless the owner reconfigures. |
 | `ExecuteAccountRecovery` | 1 | Any funded sender can settle the named request at or after maturity. The ledger rechecks the target epoch, guardian, policy and PQ lock, replaces all keys and increments the epoch. |
 
-A [policy reference](../crates/qtn-core/src/qvsp/recovery.rs) pins the owner's APPC key, instance and policy sequence. Recovery uses the write guard restricted to pinned accounts or raw digests and positive signature combinations. The target cannot count as a guardian. Neither transaction sender predicates nor record-dependent conditions are available. Policy changes and collection recreation invalidate the pin. Rebind explicitly. Rotation or revocation invalidates a pending replacement. Later transactions in the same block resolve primary and auxiliary credentials against the new state, including during pruned replay.
+A [policy reference](../crates/rta-core/src/qvsp/recovery.rs) pins the owner's APPC key, instance and policy sequence. Recovery uses the write guard restricted to pinned accounts or raw digests and positive signature combinations. The target cannot count as a guardian. Neither transaction sender predicates nor record-dependent conditions are available. Policy changes and collection recreation invalidate the pin. Rebind explicitly. Rotation or revocation invalidates a pending replacement. Later transactions in the same block resolve primary and auxiliary credentials against the new state, including during pruned replay.
 
 ### Synchronize and price a vault
 
@@ -206,7 +206,7 @@ The [site verifier](../sdks/rust/src/pqii/delegation.rs) checks the signed origi
 
 [Browser login](../sdks/ts/README.md) defaults to a full-page [authorization code flow](https://openid.net/specs/openid-connect-core-1_0.html#AuthRequest) with [S256 PKCE](https://www.rfc-editor.org/rfc/rfc7636). The RP server retains state, nonce and verifier, matches the entire registered callback, exchanges a one-time code and validates a verified token's issuer and audience. A popup is optional. [COOP](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Cross-Origin-Opener-Policy#opening_with_window.open) can sever the opener. Only a matching origin, window and state may deliver a code. The SDK falls back to full-page navigation without changing isolation headers.
 
-Run `qtn-cli pq-ii vectors` against the [public fixture](../sdks/pqii-vectors.json). Rust, UniFFI and the browser worker derive both ML-DSA public key digests. [Swift](../sdks/swift/README.md) independently verifies the blind tag, subject and both HKDF outputs. JS buffer clearing is best effort. The test worker and local OIDC components require trusted application code and independent authentication in a deployment.
+Run `rta-cli pq-ii vectors` against the [public fixture](../sdks/pqii-vectors.json). Rust, UniFFI and the browser worker derive both ML-DSA public key digests. [Swift](../sdks/swift/README.md) independently verifies the blind tag, subject and both HKDF outputs. JS buffer clearing is best effort. The test worker and local OIDC components require trusted application code and independent authentication in a deployment.
 
 ## Stake accounting
 
@@ -215,8 +215,8 @@ Stake accounting is optional for application records, key extraction, organizati
 ### Review and activate
 
 1. Pin the finalized header at H−1, export its clean `ChainLedgerSnapshot` and verify it against the trusted network state. Drain pending system operations first. A new isolated genesis can instead choose H = 1.
-2. Prepare a canonical [StakeMapping](../crates/qtn-core/src/stake/migration.rs). For every bonded or cooling account, specify the L1 and L2 portions and each cooling source. Supply dated L1 history and a history for **every** delegation edge. An empty history explicitly certifies that all this principal is mature. Retain both original unlock coordinates in every split tranche. The implementation checks totals and dates. It cannot establish historical provenance from an aggregate balance.
-3. Run `qtn-cli stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001` for a parent at height 1000. Compare account and global principal, role, incoming and outgoing edges, deadlines, both weights, pending credits, carries and pool balances. An old 20 QTN dual-role bond may have earned on 20 in each pool. A reviewed 12/8 split now earns on 12 and 8, with exactly 20 QTN of collateral. Check active signer minima separately from the validator roster.
+2. Prepare a canonical [StakeMapping](../crates/rta-core/src/stake/migration.rs). For every bonded or cooling account, specify the L1 and L2 portions and each cooling source. Supply dated L1 history and a history for **every** delegation edge. An empty history explicitly certifies that all this principal is mature. Retain both original unlock coordinates in every split tranche. The implementation checks totals and dates. It cannot establish historical provenance from an aggregate balance.
+3. Run `rta-cli stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001` for a parent at height 1000. Compare account and global principal, role, incoming and outgoing edges, deadlines, both weights, pending credits, carries and pool balances. An old 20 QTN dual-role bond may have earned on 20 in each pool. A reviewed 12/8 split now earns on 12 and 8, with exactly 20 QTN of collateral. Check active signer minima separately from the validator roster.
 4. After independent review, pass the approved 32-byte digest to `snapshot.schedule_g0(h, mapping, approved_digest)?`. Distribute the same trusted cutover and static anchor to every replica. No transaction can install a plan. The plan is bounded to 256 KiB and leaves the parent state root intact. At H the execution overlay checks the parent and reconciliation again, replaces legacy delegation values in place and commits the plan digest. Budget a full account and edge rewrite at H. Keep the old snapshot, keys and journal together. For an existing validator directory follow the [approved restart procedure](user-guide.md#existing-ledger-g0-cutover). Validators store a separate signed approval in HeadMeta. The signed genesis stays unchanged.
 
 System bonds and signed bonds enter the warmup ring on the executing block’s UTC day. While a gateway journal awaits sealing, the sheet remembers the opening validator weight and remaining new bond after slashes. Both fee and transaction blocks index elapsed rewards against parent positions, then switch weights. A restart during the unsealed interval preserves this information.
@@ -239,7 +239,7 @@ Each new action costs 1 Gas. A sheet has eight cooling slots. Only identical sou
 
 The 35% validator pool uses L1 self plus **outgoing** delegations. The 40% signer pool uses marked signers’ L2 self. Each pool has an independent Q64.64 index. Pre-cutover payable balances and whole-unit carry survive intact. For inflow `r`, release `min(carry, max(r, holders))`. With zero weight, add all inflow to carry and leave the index unchanged. Otherwise divide `((r + release) × 2^64 + previous_remainder)` by total weight. Add the quotient to the index and retain the remainder. For example, 1 µQTN over weight 3 advances the index by 6,148,914,691,236,517,205 and retains 1 scaled unit.
 
-Settle old weights before changing positions. Elapsed emissions use the opening weights, then the changed accounts start at the new index. Each cursor retains its own fractional credit across changes and claims. Only `ClaimStakingRewards` transfers whole units out. For each pool, balance equals unclaimed legacy credit plus indexed reserves plus whole carry. Restore also verifies the scaled reserve against all accrued credits, fractions and pool dust. Independent [vectors](../crates/qtn-core/src/stake/tests.rs) compare the old rounding rule and indexed distribution after each block. Claimable amounts may differ as fractions accumulate.
+Settle old weights before changing positions. Elapsed emissions use the opening weights, then the changed accounts start at the new index. Each cursor retains its own fractional credit across changes and claims. Only `ClaimStakingRewards` transfers whole units out. For each pool, balance equals unclaimed legacy credit plus indexed reserves plus whole carry. Restore also verifies the scaled reserve against all accrued credits, fractions and pool dust. Independent [vectors](../crates/rta-core/src/stake/tests.rs) compare the old rounding rule and indexed distribution after each block. Claimable amounts may differ as fractions accumulate.
 
 ### Historical balances
 
@@ -247,9 +247,9 @@ The optional cutover observations are test fixtures. Accepted stake-weighted pro
 
 Before the first change or day rotation, save principal and mature weight for the affected self, edge, inbound and global objects. A new edge has a frozen zero. Deletion leaves its checkpoint until expiry. `stake_at` falls back to the live object only when it has not changed. For example, a mature edge of 100 reduced by 30 still contributes 100 to the earlier window and 70 to the next one. The global mature denominator is fixed on opening.
 
-At most eight windows including cleanup backlog are retained, each lasting at most seven days. At 65,536 indexed rows, admission pauses. Existing windows keep recording withdrawals and slashes. Expired rows are inaccessible immediately and drained by window ID, up to 64 per block. The [QMDB test](../crates/qtn-node/src/storage_engine/tests/g0.rs) verifies both the updated edge and its checkpoint after restart. These bounded fixtures do not establish network-wide voting capacity.
+At most eight windows including cleanup backlog are retained, each lasting at most seven days. At 65,536 indexed rows, admission pauses. Existing windows keep recording withdrawals and slashes. Expired rows are inaccessible immediately and drained by window ID, up to 64 per block. The [QMDB test](../crates/rta-node/src/storage_engine/tests/g0.rs) verifies both the updated edge and its checkpoint after restart. These bounded fixtures do not establish network-wide voting capacity.
 
-The [encoding and cleanup fixture](../crates/qtn-core/src/stake/tests.rs) uses 16 wide day and amount pairs. Its ring takes 243 bytes and an eight-lot edge with former liabilities takes 2,430 bytes. Eight windows over 11 objects yield 88 checkpoints totaling 4,688 tagged value bytes, excluding keys and database overhead. Two blocks remove 64 and 24 rows after expiry.
+The [encoding and cleanup fixture](../crates/rta-core/src/stake/tests.rs) uses 16 wide day and amount pairs. Its ring takes 243 bytes and an eight-lot edge with former liabilities takes 2,430 bytes. Eight windows over 11 objects yield 88 checkpoints totaling 4,688 tagged value bytes, excluding keys and database overhead. Two blocks remove 64 and 24 rows after expiry.
 
 ## Transparent team governance
 
@@ -301,7 +301,7 @@ Each transition requires a signed transaction. Anyone may close after voting end
 
 After the voting deadline, prune terminal ballots in batches of up to 16 exact keys. Removing the last row normally removes the proposal and refunds its storage payer. A live decrypt grant retains its proposal and storage bond even with no ballots. An empty batch removes a terminal proposal with no ballots. If execution staged a business candidate, activate, veto or sweep that candidate before pruning the proposal. Release free module vault funds, remove roster members and prune all outstanding rows before uninstall. Uninstall detaches the empty roster and refunds module descriptors and the final configuration atomically. The roster remains independently funded.
 
-Use the [wire contract](api-reference.md#g1-transparent-governance) and [CLI guide](user-guide.md#g1-team-voting) for commands and proof inputs. The [execution tests](../crates/qtn-core/src/tests/qvsp/g1.rs) cover replay, rejection and escrow. The [QMDB test](../crates/qtn-node/src/storage_engine/tests/g0.rs) verifies the proposal, ballot and historical edge against the same finalized state after restart.
+Use the [wire contract](api-reference.md#g1-transparent-governance) and [CLI guide](user-guide.md#g1-team-voting) for commands and proof inputs. The [execution tests](../crates/rta-core/src/tests/qvsp/g1.rs) cover replay, rejection and escrow. The [QMDB test](../crates/rta-node/src/storage_engine/tests/g0.rs) verifies the proposal, ballot and historical edge against the same finalized state after restart.
 
 ## Protocol governance
 
@@ -389,7 +389,7 @@ An unextended snapshot decodes with zero locked Gas, the entire existing supply 
 
 ## Interoperability vector
 
-Use chain ID `q0`, sender `2^64` encoded in 16 big-endian bytes, credential `k` and nonce 1. Create collection `a` with `MonotonicSeq`, `RecordCreatorPayer`, no initial vault, no dependencies or extra signers and an 8 Gas limit. The 104-byte canonical request yields transaction ID `8e55a116789b68bd65885f08ddfe606545178f4bd3e56e057270b925827f38e7`. The descriptor uses 159 bytes. Its 165-byte pricing projection costs 3 Gas in addition to the 5 Gas fee. The [test vectors](../crates/qtn-core/src/tests/qvsp.rs) include the exact bytes and a legacy transaction.
+Use chain ID `q0`, sender `2^64` encoded in 16 big-endian bytes, credential `k` and nonce 1. Create collection `a` with `MonotonicSeq`, `RecordCreatorPayer`, no initial vault, no dependencies or extra signers and an 8 Gas limit. The 104-byte canonical request yields transaction ID `8e55a116789b68bd65885f08ddfe606545178f4bd3e56e057270b925827f38e7`. The descriptor uses 159 bytes. Its 165-byte pricing projection costs 3 Gas in addition to the 5 Gas fee. The [test vectors](../crates/rta-core/src/tests/qvsp.rs) include the exact bytes and a legacy transaction.
 
 For a second vector use the same sender, credential and nonce on chain `q2`. Compare `AccountPrivate` for that sender with `chain:q2|app:self:AAAAAAAAAAEAAAAAAAAAAA:docs:2:1`. Use sub-identity `team/doc` and the codec-only transport fixture with 32 bytes of `cd` followed by 84,480 zero bytes. The named master ID is 32 bytes of `55`. The sole application dependency is 32 bytes of `44`. The private scope has no dependencies. The transaction IDs below exercise both signing formats.
 
@@ -404,9 +404,9 @@ For these vectors the canonical transaction entry, excluding detached witnesses,
 
 ## Local measurements
 
-The [local HTTP test](../sdks/rust/tests/dmsg.rs) published a manifest and 16 real ciphertext chunks. One run completed all four batches without a retry. The first read established a baseline and a producer then sealed up to 24 empty blocks. The verified responses spanned heights 4–6. The separate [validator and gateway test](../crates/qtn-node/src/validator_rpc.rs) checked the 35 distinct QMDB paths for one descriptor and 17 dual-slot queries. These are functional checks on loopback, with no throughput guarantee.
+The [local HTTP test](../sdks/rust/tests/dmsg.rs) published a manifest and 16 real ciphertext chunks. One run completed all four batches without a retry. The first read established a baseline and a producer then sealed up to 24 empty blocks. The verified responses spanned heights 4–6. The separate [validator and gateway test](../crates/rta-node/src/validator_rpc.rs) checked the 35 distinct QMDB paths for one descriptor and 17 dual-slot queries. These are functional checks on loopback, with no throughput guarantee.
 
-The [genesis-key fixture](../crates/qtn-core/src/tests/qvsp.rs) and [registered-key fixture](../crates/qtn-core/tests/bft_clock_and_beacon.rs) use private transport and hold at most one pending order per scenario. Requests include pre-admission rejections. The two named-key rows branch from the same authorized snapshot. They test different outcomes and cannot be summed to estimate throughput.
+The [genesis-key fixture](../crates/rta-core/src/tests/qvsp.rs) and [registered-key fixture](../crates/rta-core/tests/bft_clock_and_beacon.rs) use private transport and hold at most one pending order per scenario. Requests include pre-admission rejections. The two named-key rows branch from the same authorized snapshot. They test different outcomes and cannot be summed to estimate throughput.
 
 | Master and scenario | Requests | Queued | Delivered | Refunds | Gas returned |
 |---|---:|---:|---:|---:|---:|
@@ -443,15 +443,15 @@ Run each command separately. The storage fixture uses an in-process deterministi
 
 ```bash
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo check --locked --workspace --all-targets
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-core -p qtn-cli -p qtn-node --lib --bin qtn-cli --test-threads=1 -E 'test(g0_) | test(g1_)'
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-core --lib --test bft_clock_and_beacon -E 'test(qvsp) | test(multi_master_directory_lifecycle)'
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-cli qvsp
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-node --lib -E 'test(qvsp) | test(validator_rpc_serves_verifiable_state_and_mmb_proofs)'
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-qvsp-client --test dmsg --success-output=immediate
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-qvsp-client --features mobile --lib --test pqii --test-threads=1 -E 'test(qvsp_q4)'
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-core -p rta-cli -p rta-node --lib --bin rta-cli --test-threads=1 -E 'test(g0_) | test(g1_)'
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-core --lib --test bft_clock_and_beacon -E 'test(qvsp) | test(multi_master_directory_lifecycle)'
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-cli qvsp
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-node --lib -E 'test(qvsp) | test(validator_rpc_serves_verifiable_state_and_mmb_proofs)'
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-qvsp-client --test dmsg --success-output=immediate
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-qvsp-client --features mobile --lib --test pqii --test-threads=1 -E 'test(qvsp_q4)'
 QTN_Q3_CERT_DIR="$(mktemp -d)"
 export QTN_Q3_CERT_DIR
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p qtn-core --lib qvsp_q3_signed_orders
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-core --lib qvsp_q3_signed_orders
 python3 -B scripts/verify_openssl.py --qvsp-dir "$QTN_Q3_CERT_DIR"
 ```
 

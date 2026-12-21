@@ -1,4 +1,4 @@
-# 用 QVSP 在 QTN 上开发应用
+# 用 QVSP 在 Rootance 上开发应用
 
 [English](qvsp.md) · [运行示例](#运行示例) · [Rust 客户端](../sdks/rust/README.md) · [HTTP 与 CBOR](api-reference.md#qvsp) · [协议参考](qvsp-reference.zh-CN.md)
 
@@ -6,14 +6,14 @@
 
 这篇指南带你实现更新程序中的发布和校验逻辑。你会创建集合、签名发布两个版本、处理一次写入冲突，并验证客户端能拒绝旧文件。同样的方法也适用于用户名目录、设备登记和配置分发。
 
-QVSP 是 QTN 提供的**可验证应用状态与策略**接口。你可以发布记录，并指定谁有权修改它。应用定义记录键、数据格式和业务含义。QTN 检查签名、版本和集合规则，将结果写入账本。任何人都能读取公开数据，删除记录后仍能从历史交易看到原文。安装包、私信、个人证件和密钥等内容应保存在链下。
+QVSP 是 Rootance 提供的**可验证应用状态与策略**接口。你可以发布记录，并指定谁有权修改它。应用定义记录键、数据格式和业务含义。QTN 检查签名、版本和集合规则，将结果写入账本。任何人都能读取公开数据，删除记录后仍能从历史交易看到原文。安装包、私信、个人证件和密钥等内容应保存在链下。
 
 ## 运行示例
 
 安装 Rust 和 Cargo 后，在 QTN 仓库根目录执行以下命令。
 
 ```sh
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p qtn-qvsp-client --example release_digest
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p rta-qvsp-client --example release_digest
 ```
 
 [`release_digest.rs`](../sdks/rust/examples/release_digest.rs) 会启动只监听本机的网关，在临时账本中启用应用记录，创建发布账户并划入测试用 Gas。你无需准备远程节点、账户或密钥。进程退出时网关随之关闭。首次运行会编译节点依赖并准备测试用的创世数据。
@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p qtn-qv
 
 ### 创建集合并固定引用
 
-示例用 `qtn_qvsp_client` 的 `reference` 和 `request` 构造请求。下文代码片段沿用[示例的导入和辅助函数](../sdks/rust/examples/release_digest.rs)。
+示例用 `rta_qvsp_client` 的 `reference` 和 `request` 构造请求。下文代码片段沿用[示例的导入和辅助函数](../sdks/rust/examples/release_digest.rs)。
 
 ```rust
 let install = request(
@@ -147,14 +147,14 @@ let view = client.read(&query, min_height)?;
 
 ## 接入自己的应用
 
-QTN 目前是测试网原型。先确认目标网络已启用所需能力。应用记录需要在[网络初始化](qvsp-reference.zh-CN.md#启用与兼容)时配置，单独启动开发网关不会自动启用。接入已有网络时，用已登记的凭证、可用 Gas 和账户 nonce 管理逻辑替换示例中的模拟器初始化和测试拨款。
+Rootance 目前是测试网原型。先确认目标网络已启用所需能力。应用记录需要在[网络初始化](qvsp-reference.zh-CN.md#启用与兼容)时配置，单独启动开发网关不会自动启用。接入已有网络时，用已登记的凭证、可用 Gas 和账户 nonce 管理逻辑替换示例中的模拟器初始化和测试拨款。
 
 Rust 项目如果与 `qtn/` 目录并列，可以从同一份源码引用下面的依赖。SDK 随工作区提供。这些依赖覆盖客户端、协议类型和示例使用的编码与摘要函数。
 
 ```toml
 [dependencies]
-qtn-core = { path = "../qtn/crates/qtn-core", default-features = false }
-qtn-qvsp-client = { path = "../qtn/sdks/rust" }
+rta-core = { path = "../qtn/crates/rta-core", default-features = false }
+rta-qvsp-client = { path = "../qtn/sdks/rust" }
 cbor2 = "1"
 fips204 = "0.5"
 sha2 = "0.11"
@@ -166,7 +166,7 @@ sha2 = "0.11"
 
 ### 先配置信任锚
 
-通过独立渠道取得预期链 ID、近期已验证高度和共识信任锚。验证 Simplex 验证者签名时，可将可信且已排序的验证者公钥列表传给 `compute_simplex_validator_set_digest`。单机模拟器使用共识公钥摘要。两者都填入 `SimplexVerifierTrust::pinned_validator_set_digest`。其他证明类型可能还需要可信的地标锚等配置，具体见[轻客户端](../crates/qtn-core/src/light_client.rs)。
+通过独立渠道取得预期链 ID、近期已验证高度和共识信任锚。验证 Simplex 验证者签名时，可将可信且已排序的验证者公钥列表传给 `compute_simplex_validator_set_digest`。单机模拟器使用共识公钥摘要。两者都填入 `SimplexVerifierTrust::pinned_validator_set_digest`。其他证明类型可能还需要可信的地标锚等配置，具体见[轻客户端](../crates/rta-core/src/light_client.rs)。
 
 ```rust
 let trust = SimplexVerifierTrust {
@@ -197,11 +197,11 @@ if view.height < min_height {
 }
 ```
 
-从 `qtn_core::qvsp` 导入 `AppProof`。使用 JSON 时改用 `AppProof::from_json(&value)?` 解码，后续验真和业务检查相同。其他语言可按[接口契约](api-reference.md#qvsp)实现，并用[互操作向量](qvsp-reference.zh-CN.md#互操作向量)校对。
+从 `rta_core::qvsp` 导入 `AppProof`。使用 JSON 时改用 `AppProof::from_json(&value)?` 解码，后续验真和业务检查相同。其他语言可按[接口契约](api-reference.md#qvsp)实现，并用[互操作向量](qvsp-reference.zh-CN.md#互操作向量)校对。
 
 **一次决策依赖多条记录时**，例如读取清单和分片，向 `read_many(&queries, min_height)` 传入 1–17 个不同的查询。远程调用用 `AppQuery::batch_path` 和 `AppProof::verify_batch`，确保所有记录属于同一个已终结区块。`split_batch` 只拆分证明。如果先读了清单才知道分片的键，批量查询时要把清单一起读回来。清单有变就重新开始。
 
-读取记录时，新发布的版本可能已覆盖你提交的值。要**证明某笔交易确实上链**，先取得交易所在的 Simplex 区块高度和从零开始的序号，请求 `GET /chain/tx/{height}/{ordinal}/proof?format=cbor`。用 `qtn_core::light_client` 的 `verify_tx_proof_cbor` 验证，再比对链 ID、高度和序号，确认 `entry.tx_id() == tx.signing_digest()`。查询当前值仍需记录证明。
+读取记录时，新发布的版本可能已覆盖你提交的值。要**证明某笔交易确实上链**，先取得交易所在的 Simplex 区块高度和从零开始的序号，请求 `GET /chain/tx/{height}/{ordinal}/proof?format=cbor`。用 `rta_core::light_client` 的 `verify_tx_proof_cbor` 验证，再比对链 ID、高度和序号，确认 `entry.tx_id() == tx.signing_digest()`。查询当前值仍需记录证明。
 
 ## 设计自己的集合
 
@@ -228,7 +228,7 @@ if view.height < min_height {
 
 创建集合每个收取 5 Gas，另计存储押金。写入或暂存的手续费为 `2 + ceil(B / 1024) + 依赖数` Gas。`B` 是计费编码的字节数，包含外层结构，扣除押金字段。例如，计费长度为 256 字节、无依赖时，手续费为 3 Gas。按默认每 Gas 128 字节计算，首次写入一条永久普通记录还要锁定 `2 × ceil((256 + 128) / 128) = 6` Gas。自行出资的写入者需要准备 9 Gas。
 
-`RecordCreatorPayer` 由写入者承担记录押金，`CollectionVault` 从预先充值的集合金库中锁定押金。释放的押金退回原付款人的接收 Gas 余额或原金库。发送者签署的 `max_debit_gas` 需要覆盖手续费和本次净新增锁定额。初次建表并由所有者写入时，可用 `quote_owner_inserts_at_rate` 和目标网络的存储费率估算。候选记录和吊销预留规则见[费用与清理](qvsp-reference.zh-CN.md#记录生命周期费用与押金)。
+`RecordCreatorPayer` 由写入者承担记录押金，`CollectionVault` 从预先充值的集合托管池中锁定押金。释放的押金退回原付款人的接收 Gas 余额或原托管池。发送者签署的 `max_debit_gas` 需要覆盖手续费和本次净新增锁定额。初次建表并由所有者写入时，可用 `quote_owner_inserts_at_rate` 和目标网络的存储费率估算。候选记录和吊销预留规则见[费用与清理](qvsp-reference.zh-CN.md#记录生命周期费用与押金)。
 
 ## 常见问题
 
@@ -238,7 +238,7 @@ if view.height < min_height {
 | `QVSP write conflict` | 重新验证两个槽位，检查序号、只写一次限制、吊销状态和待生效候选。 |
 | 实例号或策略序号变化 | 暂停签名，向应用发布者核实是否发生了迁移。 |
 | 写入被拒绝 | 按已验证的规则核对凭证、联署、必需属性、有效期及依赖顺序。 |
-| 记录过大或超过扣款上限 | 测量完整记录的编码长度，检查可用 Gas 和金库余额，重新报价后再请求授权。 |
+| 记录过大或超过扣款上限 | 测量完整记录的编码长度，检查可用 Gas 和托管池余额，重新报价后再请求授权。 |
 | HTTP 202、超时或提交中断 | 在构造替代交易前，核对交易 ID、发送者 nonce 和已终结状态。 |
 | 证明过旧或无法验证 | 保留上次可信检查点，使用相同的信任配置更换网关。遇到 HTTP 503 时整批重试读取，Rust 客户端最多尝试三次。 |
 

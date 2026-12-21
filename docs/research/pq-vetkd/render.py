@@ -38,7 +38,7 @@ RULE, FILL = "#CAD8DC", "#F0F6F5"
 paper = BytesIO()
 c = canvas.Canvas(paper, pagesize=A4, pageCompression=1, invariant=1)
 c.setTitle("多主密钥门限身份加密的正确性与资源隔离")
-c.setAuthor("QuantumTrust Network, OpenAI Codex (工程实现与实验复核)")
+c.setAuthor("Rootance, OpenAI Codex (工程实现与实验复核)")
 c.setSubject("PQ-vetKD 条件正确性、配对量化实验与崩溃恢复")
 
 
@@ -120,7 +120,7 @@ for idx, page in enumerate(pages, 1):
     c.bookmarkPage(f"p{idx}")
     headline = page.strip().splitlines()[0].lstrip("# ")
     c.addOutlineEntry(headline, f"p{idx}")
-    text(X,H-37,"QUANTUMTRUST NETWORK","Bold",8.5,TEAL)
+    text(X,H-37,"ROOTANCE","Bold",8.5,TEAL)
     text(W-X,H-37,"PQ-vetKD     /     CRYPTOGRAPHIC ENGINEERING","UI",8.4,NOTE,True)
     line(X,W-X,H-47)
     text(X,30,"研究稿    /    2026 年 12 月 20 日","Song",9,NOTE)
@@ -150,7 +150,7 @@ for idx, page in enumerate(pages, 1):
             table([[cell.strip() for cell in row.strip("|").split("|")] for row in chunk.splitlines()], idx)
         elif chunk.startswith("["):
             para(chunk,face="Song" if "[6]" in chunk else "Roman",size=10.3,leading=13.8,gap=4.5)
-        elif chunk.startswith("QuantumTrust") or chunk.startswith("**表") or chunk.startswith("**关键词"):
+        elif chunk.startswith("Rootance") or chunk.startswith("**表") or chunk.startswith("**关键词"):
             para(chunk,size=9.7,leading=15.5,color=NOTE,gap=9)
         else:
             para(chunk,size=11 if idx>=9 else 11.55,leading=19 if idx>=9 else 20.5)
@@ -174,7 +174,7 @@ with ZipFile(archive, "w") as bundle:
 paper.seek(0)
 pdf = PdfWriter(clone_from=paper)
 pdf.add_metadata({
-    "/Creator": "QuantumTrust Network / OpenAI Codex",
+    "/Creator": "Rootance / OpenAI Codex",
     "/CreationDate": "D:20261220000000Z",
     "/ModDate": "D:20261220000000Z",
 })

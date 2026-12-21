@@ -3617,162 +3617,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "qtn-cli"
-version = "0.5.0"
-dependencies = [
- "base64",
- "cbor2",
- "fips204",
- "hex",
- "p256",
- "qtn-core",
- "rand 0.10.5",
- "serde",
- "serde_json",
- "zeroize",
-]
-
-[[package]]
-name = "qtn-core"
-version = "0.5.0"
-dependencies = [
- "aes",
- "base64",
- "cbor2",
- "chacha20poly1305",
- "cose2",
- "fips204",
- "hex",
- "hkdf",
- "hmac",
- "p256",
- "qtn-core",
- "qtn-zk",
- "rand 0.10.5",
- "rand_chacha 0.10.0",
- "rayon",
- "rpds",
- "serde",
- "serde_bytes",
- "serde_json",
- "sha2",
- "sha3 0.12.0",
- "shake",
- "zeroize",
-]
-
-[[package]]
-name = "qtn-mpc"
-version = "0.5.0"
-dependencies = [
- "cbor2",
- "chacha20poly1305",
- "fips203",
- "fips204",
- "hex",
- "postcard",
- "qtn-core",
- "qtn-zk",
- "rand 0.10.5",
- "rand_chacha 0.10.0",
- "rayon",
- "serde",
- "serde_bytes",
- "sha3 0.12.0",
- "zeroize",
-]
-
-[[package]]
-name = "qtn-node"
-version = "0.5.0"
-dependencies = [
- "argon2",
- "bytes",
- "cbor2",
- "chacha20poly1305",
- "commonware-actor",
- "commonware-codec",
- "commonware-consensus",
- "commonware-cryptography",
- "commonware-macros",
- "commonware-math",
- "commonware-p2p",
- "commonware-parallel",
- "commonware-runtime",
- "commonware-storage",
- "commonware-stream",
- "commonware-utils",
- "fips203",
- "fips204",
- "futures",
- "hex",
- "qtn-core",
- "qtn-mpc",
- "qtn-zk",
- "rand 0.10.5",
- "rand_chacha 0.10.0",
- "rand_core 0.10.1",
- "rayon",
- "serde",
- "serde_bytes",
- "serde_json",
- "sha2",
- "sha3 0.12.0",
- "thiserror",
- "tracing",
- "zeroize",
-]
-
-[[package]]
-name = "qtn-qvsp-client"
-version = "0.5.0"
-dependencies = [
- "base64",
- "cbor2",
- "fips204",
- "hex",
- "p256",
- "qtn-core",
- "rand 0.10.5",
- "serde",
- "serde_bytes",
- "serde_json",
- "sha2",
- "sha3 0.12.0",
- "uniffi",
- "zeroize",
-]
-
-[[package]]
-name = "qtn-zk"
-version = "0.5.0"
-dependencies = [
- "cbor2",
- "chacha20poly1305",
- "fips203",
- "p3-air",
- "p3-challenger",
- "p3-commit",
- "p3-dft",
- "p3-field",
- "p3-fri",
- "p3-koala-bear",
- "p3-matrix",
- "p3-merkle-tree",
- "p3-poseidon2",
- "p3-poseidon2-air",
- "p3-symmetric",
- "p3-uni-stark",
- "postcard",
- "rand 0.10.5",
- "rayon",
- "serde",
- "serde_bytes",
- "sha3 0.12.0",
- "zeroize",
-]
-
-[[package]]
 name = "quanta"
 version = "0.12.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4074,6 +3918,162 @@ checksum = "e025feb26210bc196b908e72deb063b1b4000754304341cbc168a1e72c857ebc"
 dependencies = [
  "archery",
  "smallvec",
+]
+
+[[package]]
+name = "rta-cli"
+version = "0.5.0"
+dependencies = [
+ "base64",
+ "cbor2",
+ "fips204",
+ "hex",
+ "p256",
+ "rand 0.10.5",
+ "rta-core",
+ "serde",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
+name = "rta-core"
+version = "0.5.0"
+dependencies = [
+ "aes",
+ "base64",
+ "cbor2",
+ "chacha20poly1305",
+ "cose2",
+ "fips204",
+ "hex",
+ "hkdf",
+ "hmac",
+ "p256",
+ "rand 0.10.5",
+ "rand_chacha 0.10.0",
+ "rayon",
+ "rpds",
+ "rta-core",
+ "rta-zk",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "sha2",
+ "sha3 0.12.0",
+ "shake",
+ "zeroize",
+]
+
+[[package]]
+name = "rta-mpc"
+version = "0.5.0"
+dependencies = [
+ "cbor2",
+ "chacha20poly1305",
+ "fips203",
+ "fips204",
+ "hex",
+ "postcard",
+ "rand 0.10.5",
+ "rand_chacha 0.10.0",
+ "rayon",
+ "rta-core",
+ "rta-zk",
+ "serde",
+ "serde_bytes",
+ "sha3 0.12.0",
+ "zeroize",
+]
+
+[[package]]
+name = "rta-node"
+version = "0.5.0"
+dependencies = [
+ "argon2",
+ "bytes",
+ "cbor2",
+ "chacha20poly1305",
+ "commonware-actor",
+ "commonware-codec",
+ "commonware-consensus",
+ "commonware-cryptography",
+ "commonware-macros",
+ "commonware-math",
+ "commonware-p2p",
+ "commonware-parallel",
+ "commonware-runtime",
+ "commonware-storage",
+ "commonware-stream",
+ "commonware-utils",
+ "fips203",
+ "fips204",
+ "futures",
+ "hex",
+ "rand 0.10.5",
+ "rand_chacha 0.10.0",
+ "rand_core 0.10.1",
+ "rayon",
+ "rta-core",
+ "rta-mpc",
+ "rta-zk",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "sha2",
+ "sha3 0.12.0",
+ "thiserror",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "rta-qvsp-client"
+version = "0.5.0"
+dependencies = [
+ "base64",
+ "cbor2",
+ "fips204",
+ "hex",
+ "p256",
+ "rand 0.10.5",
+ "rta-core",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "sha2",
+ "sha3 0.12.0",
+ "uniffi",
+ "zeroize",
+]
+
+[[package]]
+name = "rta-zk"
+version = "0.5.0"
+dependencies = [
+ "cbor2",
+ "chacha20poly1305",
+ "fips203",
+ "p3-air",
+ "p3-challenger",
+ "p3-commit",
+ "p3-dft",
+ "p3-field",
+ "p3-fri",
+ "p3-koala-bear",
+ "p3-matrix",
+ "p3-merkle-tree",
+ "p3-poseidon2",
+ "p3-poseidon2-air",
+ "p3-symmetric",
+ "p3-uni-stark",
+ "postcard",
+ "rand 0.10.5",
+ "rayon",
+ "serde",
+ "serde_bytes",
+ "sha3 0.12.0",
+ "zeroize",
 ]
 
 [[package]]

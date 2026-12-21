@@ -3,7 +3,7 @@ use fips204::{
     ml_dsa_65,
     traits::{KeyGen, SerDes, Signer},
 };
-use qtn_core::{
+use rta_core::{
     acme_server::start_cached_test_qtn_acme_cluster,
     block::StoredCanonicalBlock,
     chain_kernel::{
@@ -15,7 +15,7 @@ use qtn_core::{
     qvsp::*,
     system_ops::SystemOp,
 };
-use qtn_qvsp_client::{dmsg::*, *};
+use rta_qvsp_client::{dmsg::*, *};
 use std::time::Instant;
 
 struct User(AccountId, ml_dsa_65::PrivateKey);
@@ -137,7 +137,7 @@ fn qvsp_dmsg_http_two_tables_replay_and_restart() {
         snap.schedule_qvsp(activation).unwrap();
         snap.schedule_qvsp_q1(activation).unwrap();
         c.restore_ledger_snapshot(snap).unwrap();
-        c.clock = qtn_core::clock::ChainClock::Manual;
+        c.clock = rta_core::clock::ChainClock::Manual;
         let (app, a, b) = (fund(c, 31), fund(c, 32), fund(c, 33));
         c.produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
             .unwrap();
@@ -396,7 +396,7 @@ fn qvsp_dmsg_http_two_tables_replay_and_restart() {
             10,
         )
     };
-    let expires = qtn_core::clock::unix_now_ms() + 3000;
+    let expires = rta_core::clock::unix_now_ms() + 3000;
     submit(&sign(&chain, &app, 3, stage(0, expires), None, None));
     let first = proof(&client, &staged_query)
         .verify(&staged_query, &chain, &client.trust)
@@ -405,7 +405,7 @@ fn qvsp_dmsg_http_two_tables_replay_and_restart() {
     let candidate = first.staged.unwrap();
     let wait_until = |t: u64| {
         std::thread::sleep(std::time::Duration::from_millis(
-            t.saturating_sub(qtn_core::clock::unix_now_ms()),
+            t.saturating_sub(rta_core::clock::unix_now_ms()),
         ))
     };
     wait_until(candidate.executable_after_unix_ms);
@@ -505,8 +505,8 @@ fn qvsp_dmsg_http_two_tables_replay_and_restart() {
 
 #[test]
 fn qvsp_q4_atomic_first_sync_under_continuous_blocks() {
-    use qtn_core::pq_vetkd::ValidatedVetKdMpk;
-    use qtn_qvsp_client::pqii::{Object, Vault, VAULT};
+    use rta_core::pq_vetkd::ValidatedVetKdMpk;
+    use rta_qvsp_client::pqii::{Object, Vault, VAULT};
     let (addr, shared) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19999, 0, false);
     let (app, chain, pin, mpk) = {
         let mut st = shared.lock().unwrap();
@@ -514,7 +514,7 @@ fn qvsp_q4_atomic_first_sync_under_continuous_blocks() {
         let mut snap = c.export_ledger_snapshot();
         snap.schedule_qvsp(snap.height + 1).unwrap();
         c.restore_ledger_snapshot(snap).unwrap();
-        c.clock = qtn_core::clock::ChainClock::Manual;
+        c.clock = rta_core::clock::ChainClock::Manual;
         let app = fund(c, 44);
         c.apply_system_op(SystemOp::FaucetCredit {
             account: app.0,

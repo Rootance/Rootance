@@ -70,28 +70,28 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build all QTN binaries (Unix)
+      - name: Build all Rootance binaries (Unix)
         if: ${{ matrix.include_node }}
         shell: bash
         run: cargo build --release --locked --target ${{ matrix.rust_target }} --workspace --bins
 
-      - name: Build portable QTN binaries (Windows)
+      - name: Build portable Rootance binaries (Windows)
         if: ${{ !matrix.include_node }}
         shell: bash
-        run: cargo build --release --locked --target ${{ matrix.rust_target }} -p qtn-core -p qtn-cli --bins
+        run: cargo build --release --locked --target ${{ matrix.rust_target }} -p rta-core -p rta-cli --bins
 
       - name: Stage binaries
         shell: bash
         run: |
-          stage="staging/qtn-${{ matrix.target }}"
+          stage="staging/rootance-${{ matrix.target }}"
           bin_dir="target/${{ matrix.rust_target }}/release"
           mkdir -p "$stage"
-          cp "${bin_dir}/qtn-core${{ matrix.exe_ext }}" "$stage/"
-          cp "${bin_dir}/qtn-cli${{ matrix.exe_ext }}" "$stage/"
+          cp "${bin_dir}/rta-core${{ matrix.exe_ext }}" "$stage/"
+          cp "${bin_dir}/rta-cli${{ matrix.exe_ext }}" "$stage/"
           if [ "${{ matrix.include_node }}" = "true" ]; then
-            cp "${bin_dir}/qtn-validator${{ matrix.exe_ext }}" "$stage/"
-            cp "${bin_dir}/qtn-signer${{ matrix.exe_ext }}" "$stage/"
-            cp "${bin_dir}/qtn-gateway${{ matrix.exe_ext }}" "$stage/"
+            cp "${bin_dir}/rta-validator${{ matrix.exe_ext }}" "$stage/"
+            cp "${bin_dir}/rta-signer${{ matrix.exe_ext }}" "$stage/"
+            cp "${bin_dir}/rta-gateway${{ matrix.exe_ext }}" "$stage/"
           fi
           cp LICENSE README.md "$stage/"
           ls -lah "$stage"
@@ -140,19 +140,19 @@ jobs:
           endpoint: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
           signing-account-name: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT_NAME }}
           certificate-profile-name: ${{ vars.AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME }}
-          files-folder: ${{ github.workspace }}\staging\qtn-${{ matrix.target }}
+          files-folder: ${{ github.workspace }}\staging\rootance-${{ matrix.target }}
           files-folder-filter: exe,dll
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
-          description: QuantumTrust Network
-          description-url: https://github.com/quantumtrust-network/qtn
+          description: Rootance
+          description-url: https://github.com/Rootance/rootance
 
       - name: Verify Windows binary signatures
         if: ${{ runner.os == 'Windows' && steps.artifact-signing-config.outputs.configured == 'true' }}
         shell: pwsh
         run: |
-          $stage = Join-Path $PWD "staging\qtn-${{ matrix.target }}"
+          $stage = Join-Path $PWD "staging\rootance-${{ matrix.target }}"
           foreach ($file in Get-ChildItem -LiteralPath $stage -File | Where-Object { $_.Extension.ToLowerInvariant() -eq ".exe" }) {
             $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
             if ($signature.Status -ne "Valid") {
@@ -166,7 +166,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p release
-          tar -C staging -czf "release/qtn-${{ matrix.target }}.tar.gz" "qtn-${{ matrix.target }}"
+          tar -C staging -czf "release/rootance-${{ matrix.target }}.tar.gz" "rootance-${{ matrix.target }}"
           ls -lah release
 
       - name: Package zip archive (Windows)
@@ -174,7 +174,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release | Out-Null
-          Compress-Archive -Path "staging\qtn-${{ matrix.target }}" -DestinationPath "release\qtn-${{ matrix.target }}.zip" -Force
+          Compress-Archive -Path "staging\rootance-${{ matrix.target }}" -DestinationPath "release\rootance-${{ matrix.target }}.zip" -Force
           Get-ChildItem release
 
       - name: Generate checksums

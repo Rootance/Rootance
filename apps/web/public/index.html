@@ -3,19 +3,20 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>QuantumTrust Network · Post-quantum certificates and digital identity</title>
-  <meta name="description" content="Explore open-source post-quantum certificates, threshold root signing and identity verification on a local QTN devnet. For testing only.">
+  <title>Rootance · Decentralized Post-Quantum Root of Trust</title>
+  <meta name="description" content="Building a decentralized root of trust for the digital world. Open-source post-quantum threshold PKI, Merkle Tree Certificates, and verifiable key derivation.">
   <meta name="theme-color" content="#0B0D10">
-  <link rel="canonical" href="https://quantumtrust.network/">
+  <link rel="canonical" href="https://rootance.org/">
   <meta property="og:type" content="website">
-  <meta property="og:url" content="https://quantumtrust.network/">
-  <meta property="og:title" content="QuantumTrust Network · Post-quantum certificates and digital identity">
-  <meta property="og:description" content="Explore open-source post-quantum certificates, threshold root signing and identity verification on a local QTN devnet. For testing only.">
-  <meta property="og:image" content="https://quantumtrust.network/assets/og-card.png">
+  <meta property="og:url" content="https://rootance.org/">
+  <meta property="og:title" content="Rootance · Decentralized Post-Quantum Root of Trust">
+  <meta property="og:description" content="Building a decentralized root of trust for the digital world. Open-source post-quantum threshold PKI, Merkle Tree Certificates, and verifiable key derivation.">
+  <meta property="og:image" content="https://rootance.org/assets/og-card.png">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="QuantumTrust Network · Post-quantum certificates and digital identity">
-  <meta name="twitter:description" content="Explore open-source post-quantum certificates, threshold root signing and identity verification on a local QTN devnet. For testing only.">
-  <meta name="twitter:image" content="https://quantumtrust.network/assets/og-card.png">
+  <meta name="twitter:site" content="@Rootance">
+  <meta name="twitter:title" content="Rootance · Decentralized Post-Quantum Root of Trust">
+  <meta name="twitter:description" content="Building a decentralized root of trust for the digital world. Open-source post-quantum threshold PKI, Merkle Tree Certificates, and verifiable key derivation.">
+  <meta name="twitter:image" content="https://rootance.org/assets/og-card.png">
   <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
   <link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32x32.png">
   <link rel="icon" href="/assets/favicon.ico" sizes="any">
@@ -29,7 +30,7 @@
   <a class="skip-link" href="#main-content" data-i18n="skip">Skip to content</a>
   <header class="site-header">
     <div class="container nav-inner">
-      <a class="brand-link" href="#top" aria-label="QuantumTrust Network Home" data-i18n-aria="aria.home">
+      <a class="brand-link" href="#top" aria-label="Rootance Home" data-i18n-aria="aria.home">
         <svg class="brand-q" viewBox="0 0 64 64" width="32" height="32" aria-hidden="true" focusable="false">
           <g fill="none" stroke="#F0EFEA" stroke-opacity="0.28" stroke-width="1.5">
             <rect x="49.75" y="4.75" width="9.5" height="9.5" rx="0.75"/>
@@ -55,7 +56,7 @@
           </g>
           <line class="q-tail" x1="43" y1="43" x2="51" y2="51" stroke="#D9A441" stroke-width="4.2" stroke-linecap="butt"/>
         </svg>
-        <span class="brand-name">Quantum<span>Trust</span></span>
+        <span class="brand-name">Root<span>ance</span></span>
       </a>
       <nav aria-label="Primary" data-i18n-aria="aria.primaryNav">
         <button type="button" class="nav-menu-btn" id="mobile-menu-btn" popovertarget="site-menu" aria-controls="site-menu" data-i18n="nav.menu">Menu</button>
@@ -64,7 +65,7 @@
             <li><a href="#why" data-i18n="nav.why">Overview</a></li>
             <li><a href="#scenarios" data-i18n="nav.scenarios">Use cases</a></li>
             <li><a href="#quickstart" data-i18n="cta.quickstart">Run locally</a></li>
-            <li><a href="#security" data-i18n="nav.security">Security &amp; fees</a></li>
+            <li><a href="#security" data-i18n="nav.security">Security</a></li>
             <li><a href="#roadmap" data-i18n="nav.roadmap">Roadmap</a></li>
           </ul>
           <div class="lang-toggle" role="group" aria-label="Language" data-i18n-aria="aria.lang">
@@ -86,12 +87,12 @@
       <canvas class="lattice-canvas" aria-hidden="true"></canvas>
       <div class="container hero-inner">
         <div class="hero-copy">
-          <p class="stage" data-i18n="hero.stage">v0.5.0 Devnet · Testing only</p>
-          <h1 id="hero-title"><span data-i18n="hero.line1">Post-quantum certificates</span> <span data-i18n="hero.line2">and digital identity</span></h1>
-          <p class="hero-sub" data-i18n="hero.sub">QTN is an open-source network for websites, apps and AI agents. Signing with the root key takes at least 11 of 16 nodes. Anyone can verify issuance on the public ledger.</p>
+          <p class="stage" data-i18n="hero.stage">Pre-Testnet Prototype · Testing only</p>
+          <h1 id="hero-title"><span data-i18n="hero.line1">Trust a quorum,</span> <span data-i18n="hero.line2">not a key vault.</span></h1>
+          <p class="hero-sub" data-i18n="hero.sub">Building a decentralized root of trust for the digital world. Rootance delivers open-source post-quantum threshold PKI, Merkle Tree Certificates, and verifiable key derivation—requiring at least 11 of 16 independent nodes to sign with the root key.</p>
           <div class="hero-actions">
             <a class="btn btn-primary" href="#quickstart" data-i18n="hero.run">Run locally</a>
-            <a data-doc="whitepaper" href="https://github.com/quantumtrust-network/qtn/blob/main/docs/whitepaper.md" data-i18n="cta.whitepaper">Read the whitepaper</a>
+            <a data-doc="whitepaper" href="https://github.com/Rootance/rootance/blob/main/docs/whitepaper.md" data-i18n="cta.whitepaper">Read the whitepaper</a>
           </div>
         </div>
         <aside id="quorum-plate" data-valid="true" aria-label="Root signing simulation" data-i18n-aria="aria.quorumPlate">
@@ -100,7 +101,7 @@
             <div class="lattice-grid" id="quorum-grid" role="group" aria-label="16 independent root signer shares" data-i18n-aria="aria.quorumGrid" aria-describedby="quorum-hint">
               <span class="lattice-bridge" aria-hidden="true"></span>
             </div>
-            <noscript><img src="/assets/logo-mark.svg" alt="Quorum Q" width="240" height="240"></noscript>
+            <noscript><img src="/assets/logo-mark.svg" alt="Quorum Seal" width="240" height="240"></noscript>
           </div>
           <span class="sr-only" id="quorum-hint" data-i18n="quorum.hint">Toggle any node to simulate an outage. Use the arrow keys to move between nodes.</span>
           <div class="quorum-actions">
@@ -113,29 +114,29 @@
 
     <section class="band strengths" id="why" tabindex="-1" aria-labelledby="why-title">
       <div class="container">
-        <h2 class="sr-only" id="why-title" data-i18n="why.title">Why QTN</h2>
+        <h2 class="sr-only" id="why-title" data-i18n="why.title">Why Rootance</h2>
         <div class="benefits">
           <article>
             <h3 data-i18n="why.pq">Post-quantum signatures</h3>
-            <p data-i18n="why.pqDesc">Root, issuing CA and subscriber certificates use ML-DSA-65, the signature algorithm in FIPS 204.</p>
+            <p data-i18n="why.pqDesc">Root, issuing CA and subscriber certificates use ML-DSA-65, the lattice signature algorithm standardized in FIPS 204.</p>
           </article>
           <article>
-            <h3 data-i18n="why.shared">Shared signing authority</h3>
-            <p data-i18n="why.sharedDesc">Independent signers work together. A single operator cannot authorize a root signature.</p>
+            <h3 data-i18n="why.shared">Threshold root custody</h3>
+            <p data-i18n="why.sharedDesc">Independent signers co-authorize every signature without assembling the root private key in a single vault.</p>
           </article>
           <article>
-            <h3 data-i18n="why.compact">Compact proofs</h3>
-            <p data-i18n="why.compactDesc">A Merkle tree lets clients verify inclusion with a small proof, about 960 B in the 100 million certificate example.</p>
+            <h3 data-i18n="why.compact">Sub-kilobyte MTC proofs</h3>
+            <p data-i18n="why.compactDesc">Tiled Merkle Tree Certificates let clients verify inclusion offline in microseconds—about 960 B even at 100M active certificates.</p>
           </article>
         </div>
         <details class="technical">
           <summary data-i18n="why.more">Explore signing thresholds and proof sizes</summary>
-          <p data-i18n="why.params">The root committee requires 11 of 16 members. The issuing CA requires 9 of 13. The demo above models the root committee. The network uses a separate 43-of-64 quorum for block finality and two-second slots.</p>
+          <p data-i18n="why.params">The root committee requires 11 of 16 members. The issuing CA and key-derivation committees require 9 of 13. Block finality uses a separate 43-of-64 quorum with monotonic two-second wall slots.</p>
           <div class="race-shell">
             <div class="race-head">
               <div class="race-title-wrap">
                 <h3 data-i18n="race.title">Handshake payload simulation</h3>
-                <p data-i18n="race.sub">Compare a sample X.509 chain with the MTC inclusion proof at three scales. These estimates exclude other handshake data and network conditions.</p>
+                <p data-i18n="race.sub">Compare a sample post-quantum X.509 chain with a Rootance MTC inclusion proof at three scales. Estimates exclude other TLS handshake fields and network variance.</p>
               </div>
 
               <div class="race-controls">
@@ -164,18 +165,18 @@
                 </div>
               </div>
 
-              <div class="race-lane race-lane-qtn">
+              <div class="race-lane race-lane-rta">
                 <div class="race-lane-top">
-                  <span class="race-lane-name" data-i18n="race.qtnName">QuantumTrust Merkle Tree Certificate (MTC Inclusion Proof)</span>
-                  <span class="race-lane-stat" id="race-qtn-stat">960 B · 1 single packet (95.2% smaller)</span>
+                  <span class="race-lane-name" data-i18n="race.qtnName">Rootance Merkle Tree Certificate (MTC Inclusion Proof)</span>
+                  <span class="race-lane-stat" id="race-rta-stat">960 B · 1 single packet (95.2% smaller)</span>
                 </div>
                 <div class="packet-track-wrap">
-                  <div class="packet-track" id="track-qtn" aria-hidden="true"></div>
+                  <div class="packet-track" id="track-rta" aria-hidden="true"></div>
                   <span class="iw10-marker iw10-marker-subtle" aria-hidden="true"></span>
                 </div>
                 <div class="race-lane-foot">
                   <span class="race-badge-ok" data-i18n="race.qtnOk">Proof alone fits in one packet in this model</span>
-                  <span id="race-qtn-state" data-i18n="race.ready">Ready to simulate</span>
+                  <span id="race-rta-state" data-i18n="race.ready">Ready to simulate</span>
                 </div>
               </div>
               <span class="sr-only" id="race-status-sr" role="status"></span>
@@ -192,18 +193,19 @@
           <article>
             <p class="eyebrow" data-i18n="arch.bTag">Track B · Test on Devnet</p>
             <h3 data-i18n="arch.b">Apps and AI agents</h3>
-            <p data-i18n="arch.bDesc">Apps can verify identities and service certificates against the QTN ledger using their own trust configuration.</p>
+            <p data-i18n="arch.bDesc">Apps pin the Rootance trust anchor directly to verify service credentials, agent identities, confidential keys, and timestamps.</p>
             <ul class="inline-links">
-              <li><a data-doc="user-guide" data-en-anchor="#51-ai-agent-pq-iccsa-credential-lifecycle" data-zh-anchor="#51-ai-agent-pq-iccsa-身份凭证全生命周期" href="https://github.com/quantumtrust-network/qtn/blob/main/docs/user-guide.md#51-ai-agent-pq-iccsa-credential-lifecycle" data-i18n="arch.agent">Agent identity</a></li>
-              <li><a data-doc="user-guide" data-en-anchor="#53-zk-bound-pq-vetkd-threshold-encryption-experimental" data-zh-anchor="#53-pq-vetkd-zk-绑定门限机密加解密实验性" href="https://github.com/quantumtrust-network/qtn/blob/main/docs/user-guide.md#53-zk-bound-pq-vetkd-threshold-encryption-experimental" data-i18n="arch.keys">Key derivation</a></li>
-              <li><a data-doc="user-guide" data-en-anchor="#42-certificate-profiles-profile-field-on-acmenew-order" data-zh-anchor="#42-证书-profile-选型acmenew-order-的-profile-字段" href="https://github.com/quantumtrust-network/qtn/blob/main/docs/user-guide.md#42-certificate-profiles-profile-field-on-acmenew-order" data-i18n="arch.mtls">Service certificates</a></li>
+              <li><a data-doc="pq-vetkd" href="https://github.com/Rootance/rootance/blob/main/docs/pq-vetkd.md" data-i18n="arch.keys">Identity key derivation</a></li>
+              <li><a data-doc="trusted-time-and-randomness-beacon" href="https://github.com/Rootance/rootance/blob/main/docs/trusted-time-and-randomness-beacon.md" data-i18n="arch.time">Trusted time &amp; timelocks</a></li>
+              <li><a data-doc="qvsp" href="https://github.com/Rootance/rootance/blob/main/docs/qvsp.md" data-i18n="arch.agent">Verifiable app state</a></li>
             </ul>
           </article>
           <article>
             <p class="eyebrow" data-i18n="arch.aTag">Track A · Public trust not yet available</p>
             <h3 data-i18n="arch.a">Public HTTPS</h3>
-            <p data-i18n="arch.aDesc">Test ACME v2 issuance and renewal with a local root. Public browser trust requires separate audits and root program approval.</p>
+            <p data-i18n="arch.aDesc">Test RFC 8555 ACME v2 issuance, IETF PLANTS MTC proofs, and renewal with a local root. Public browser trust requires separate hardware audits and root program approval.</p>
             <ul class="inline-links">
+              <li><a data-doc="merkle-tree-certificates" href="https://github.com/Rootance/rootance/blob/main/docs/merkle-tree-certificates.md" data-i18n="arch.mtc">Merkle Tree Certificates</a></li>
               <li><a href="#roadmap" data-i18n="arch.aLink">Browser roadmap</a></li>
               <li id="caa"><a data-local href="/caa/" data-i18n="tool.caa">DNS CAA generator</a></li>
             </ul>
@@ -213,7 +215,7 @@
           <summary data-i18n="arch.diagram">Compare the two trust roots</summary>
           <figure>
             <img src="/assets/vault-optics-plate.png" alt="" width="960" height="640" loading="lazy">
-            <figcaption data-i18n="arch.caption">The application root (left, gold) and the browser root (right, silver) share a ledger but use separate trust policies.</figcaption>
+            <figcaption data-i18n="arch.caption">The application root (left, gold) and the browser root (right, silver) share a verifiable ledger while enforcing isolated trust policies.</figcaption>
           </figure>
         </details>
       </div>
@@ -223,103 +225,87 @@
       <div class="container split">
         <div>
           <h2 id="quickstart-title" data-i18n="qs.title">Run a local devnet</h2>
-          <p data-i18n="qs.lead">Use Rust and two terminals. The last step uses Python 3 to read the account ID. Initial build time depends on your machine.</p>
+          <p data-i18n="qs.lead">Use stable Rust, curl, and two terminals to stamp a file with a post-quantum timestamp and verify it offline.</p>
           <ul class="inline-links">
-            <li><a data-doc="user-guide" href="https://github.com/quantumtrust-network/qtn/blob/main/docs/user-guide.md" data-i18n="foot.guide">User Guide</a></li>
-            <li><a href="https://github.com/quantumtrust-network/qtn">GitHub</a></li>
+            <li><a data-doc="user-guide" href="https://github.com/Rootance/rootance/blob/main/docs/user-guide.md" data-i18n="foot.guide">User Guide</a></li>
+            <li><a href="https://github.com/Rootance/rootance">GitHub</a></li>
           </ul>
         </div>
         <div class="steps">
           <details open>
-            <summary id="step-build"><span class="index">01</span><span data-i18n="qs.build">Build the node and CLI</span></summary>
+            <summary id="step-build"><span class="index">01</span><span data-i18n="qs.build">Build the simulator and CLI</span></summary>
             <div class="console-panel">
               <div class="console-toolbar">
                 <span>Shell</span>
                 <span class="copy-wrap">
-                  <button type="button" class="copy-button" command="--copy" commandfor="code-build"><span class="copy-label" data-i18n="btn.copy">Copy</span> <span class="sr-only" data-i18n="qs.build">Build the node and CLI</span></button>
+                  <button type="button" class="copy-button" command="--copy" commandfor="code-build"><span class="copy-label" data-i18n="btn.copy">Copy</span> <span class="sr-only" data-i18n="qs.build">Build the simulator and CLI</span></button>
                   <span class="copy-tip" role="status"></span>
                 </span>
               </div>
-              <pre tabindex="0" role="region" aria-labelledby="step-build"><code id="code-build">git clone https://github.com/quantumtrust-network/qtn.git
-cd qtn
-cargo build --release --locked -p qtn-core -p qtn-cli --bins</code></pre>
+              <pre tabindex="0" role="region" aria-labelledby="step-build"><code id="code-build">git clone https://github.com/Rootance/rootance.git
+cd rootance
+CARGO_BUILD_JOBS=2 cargo build --locked --profile ci -p rta-core -p rta-cli --bins</code></pre>
             </div>
           </details>
           <details>
-            <summary id="step-node"><span class="index">02</span><span data-i18n="qs.node">Start the test node</span></summary>
-            <p data-i18n="qs.keep">In terminal 1, keep the node on 127.0.0.1:18880. Use isolated development keys only. This enables local signing, the faucet and loopback HTTP validation.</p>
+            <summary id="step-node"><span class="index">02</span><span data-i18n="qs.node">Start the local devnet</span></summary>
+            <p data-i18n="qs.keep">In terminal 1, bind strictly to 127.0.0.1:18880 with isolated local development keys.</p>
             <div class="console-panel">
               <div class="console-toolbar">
                 <span>Shell</span>
                 <span class="copy-wrap">
-                  <button type="button" class="copy-button" command="--copy" commandfor="code-node"><span class="copy-label" data-i18n="btn.copy">Copy</span> <span class="sr-only" data-i18n="qs.node">Start the test node</span></button>
+                  <button type="button" class="copy-button" command="--copy" commandfor="code-node"><span class="copy-label" data-i18n="btn.copy">Copy</span> <span class="sr-only" data-i18n="qs.node">Start the local devnet</span></button>
                   <span class="copy-tip" role="status"></span>
                 </span>
               </div>
-              <pre tabindex="0" role="region" aria-labelledby="step-node"><code id="code-node">./target/release/qtn-core --serve --dev-single-host-direct-sign --dev --data-dir ./target/qtn-devnet</code></pre>
+              <pre tabindex="0" role="region" aria-labelledby="step-node"><code id="code-node">./target/ci/rta-core --serve --dev-single-host-direct-sign --dev --bind 127.0.0.1:18880</code></pre>
             </div>
           </details>
           <details>
-            <summary id="step-cli"><span class="index">03</span><span data-i18n="qs.cli">Create an account and mint Gas</span></summary>
-            <p data-i18n="qs.keys">In terminal 2, open the cloned qtn directory. Use these temporary keys for testing only. Keep this shell open for step 4.</p>
+            <summary id="step-cli"><span class="index">03</span><span data-i18n="qs.cli">Anchor a post-quantum timestamp</span></summary>
+            <p data-i18n="qs.keys">In terminal 2, generate an ML-DSA-65 keypair and anchor the SHA3-256 digest of README.md into a finalized block. The file stays local.</p>
             <div class="console-panel">
               <div class="console-toolbar">
                 <span>Shell</span>
                 <span class="copy-wrap">
-                  <button type="button" class="copy-button" command="--copy" commandfor="code-cli"><span class="copy-label" data-i18n="btn.copy">Copy</span> <span class="sr-only" data-i18n="qs.cli">Create an account and mint Gas</span></button>
+                  <button type="button" class="copy-button" command="--copy" commandfor="code-cli"><span class="copy-label" data-i18n="btn.copy">Copy</span> <span class="sr-only" data-i18n="qs.cli">Anchor a post-quantum timestamp</span></button>
                   <span class="copy-tip" role="status"></span>
                 </span>
               </div>
-              <pre tabindex="0" role="region" aria-labelledby="step-cli"><code id="code-cli">key="$(mktemp -d ./target/qtn-demo.XXXXXXXX)/alice.json"
-./target/release/qtn-cli keygen --alg mldsa65 --out "$key"
-./target/release/qtn-cli faucet --key "$key" --liquid 50 --bond 20 --pq-lock
-./target/release/qtn-cli tx burn-gas --key "$key" --gas 200 --cbor
-./target/release/qtn-cli account --key "$key"</code></pre>
+              <pre tabindex="0" role="region" aria-labelledby="step-cli"><code id="code-cli">demo=$(mktemp -d)
+curl -fsS http://127.0.0.1:18880/chain/status -o "$demo/devnet.json"
+./target/ci/rta-cli keygen --alg mldsa65 --out "$demo/key.json"
+./target/ci/rta-cli beacon tsa --key "$demo/key.json" --file README.md &gt; "$demo/token.json"</code></pre>
             </div>
           </details>
           <details>
-            <summary id="step-proof"><span class="index">04</span><span data-i18n="qs.proof">Verify the account proof</span></summary>
-            <p data-i18n="qs.valid">Check for VALID and the same account ID. This local demo trusts the first consensus key the node returns. For independent verification, pin a separately confirmed key digest with --consensus-pk-digest.</p>
+            <summary id="step-proof"><span class="index">04</span><span data-i18n="qs.proof">Verify the timestamp offline</span></summary>
+            <p data-i18n="qs.valid">Even after stopping the node in terminal 1, offline verification confirms VALID against the pinned consensus key digest.</p>
             <div class="console-panel">
               <div class="console-toolbar">
                 <span>Shell</span>
                 <span class="copy-wrap">
-                  <button type="button" class="copy-button" command="--copy" commandfor="code-proof"><span class="copy-label" data-i18n="btn.copy">Copy</span> <span class="sr-only" data-i18n="qs.proof">Verify the account proof</span></button>
+                  <button type="button" class="copy-button" command="--copy" commandfor="code-proof"><span class="copy-label" data-i18n="btn.copy">Copy</span> <span class="sr-only" data-i18n="qs.proof">Verify the timestamp offline</span></button>
                   <span class="copy-tip" role="status"></span>
                 </span>
               </div>
-              <pre tabindex="0" role="region" aria-labelledby="step-proof"><code id="code-proof">id=$(python3 -B -c 'import json,sys; print(json.load(sys.stdin)["account_id"])' &lt; "$key")
-./target/release/qtn-cli verify account-proof --id "$id"</code></pre>
+              <pre tabindex="0" role="region" aria-labelledby="step-proof"><code id="code-proof">./target/ci/rta-cli verify timestamp-token --file README.md \
+  --token "$demo/token.json" --trusted-pk "$demo/devnet.json"</code></pre>
             </div>
           </details>
           <details class="optional">
-            <summary data-i18n="qs.other">Other launch mode and full verification</summary>
-            <h3 id="step-alt" data-i18n="qs.alt">Local signing without faucet</h3>
-            <p data-i18n="qs.otherHelp">Alternative only. Without --dev the faucet is off. Use a different data directory and stop the first node before using the same port.</p>
+            <summary data-i18n="qs.other">Workspace checks and protocol acceptance</summary>
+            <p data-i18n="qs.checkHelp">Bounded-memory verification from the repository root for 16 GB developer machines.</p>
             <div class="console-panel">
               <div class="console-toolbar">
                 <span>Shell</span>
                 <span class="copy-wrap">
-                  <button type="button" class="copy-button" command="--copy" commandfor="code-alt"><span class="copy-label" data-i18n="btn.copy">Copy</span> <span class="sr-only" data-i18n="qs.alt">Local signing without faucet</span></button>
+                  <button type="button" class="copy-button" command="--copy" commandfor="code-extra"><span class="copy-label" data-i18n="btn.copy">Copy</span> <span class="sr-only" data-i18n="qs.other">Workspace checks and protocol acceptance</span></button>
                   <span class="copy-tip" role="status"></span>
                 </span>
               </div>
-              <pre tabindex="0" role="region" aria-labelledby="step-alt"><code id="code-alt">./target/release/qtn-core --serve --dev-single-host-direct-sign --data-dir ./target/qtn-default</code></pre>
-            </div>
-            <h3 id="step-extra" data-i18n="qs.extra">Build and test the workspace</h3>
-            <p data-i18n="qs.checkHelp">Optional checks from the repository root. The ACME suite needs Python with cryptography 50+ and OpenSSL 4.1+.</p>
-            <div class="console-panel">
-              <div class="console-toolbar">
-                <span>Shell</span>
-                <span class="copy-wrap">
-                  <button type="button" class="copy-button" command="--copy" commandfor="code-extra"><span class="copy-label" data-i18n="btn.copy">Copy</span> <span class="sr-only" data-i18n="qs.extra">Build and test the workspace</span></button>
-                  <span class="copy-tip" role="status"></span>
-                </span>
-              </div>
-              <pre tabindex="0" role="region" aria-labelledby="step-extra"><code id="code-extra">cargo test --release --workspace --all-targets
-cargo build --release --workspace --bins
-./target/release/qtn-signer --mpc-self-test
-python3 -B scripts/e2e_acme_client.py</code></pre>
+              <pre tabindex="0" role="region" aria-labelledby="step-extra"><code id="code-extra">CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo check --workspace --all-targets
+python3 -B scripts/accept_threshold_light.py</code></pre>
             </div>
           </details>
         </div>
@@ -328,7 +314,7 @@ python3 -B scripts/e2e_acme_client.py</code></pre>
 
     <section class="band" id="security" tabindex="-1" aria-labelledby="security-title">
       <div class="container">
-        <h2 id="security-title" data-i18n="safe.title">Security and fees</h2>
+        <h2 id="security-title" data-i18n="safe.title">Security and verification</h2>
         <div class="pair">
           <div class="policies">
             <details>
@@ -351,56 +337,55 @@ python3 -B scripts/e2e_acme_client.py</code></pre>
               </div>
             </details>
             <details>
-              <summary data-i18n="safe.revoke">Revoke a certificate with zero balance</summary>
-              <p data-i18n="safe.revokeDesc">The issuance fee covers revocation. The ACME gateway exempts this request from the block rate limit.</p>
+              <summary data-i18n="safe.revoke">Priority emergency certificate revocation</summary>
+              <p data-i18n="safe.revokeDesc">Emergency revocations bypass congestion limits and require no account balance, immediately updating CRL and ARI status.</p>
               <div class="revoke-box">
                 <div class="revoke-head">
-                  <span class="text-slate" data-i18n="crypto.revWallet">WALLET BALANCE: 0.00 QTN · 0 GAS</span>
+                  <span class="text-slate" data-i18n="crypto.revWallet">CHANNEL: EMERGENCY PRIORITY · RATE-LIMIT EXEMPT</span>
                   <span class="revoke-badge" id="revoke-badge" data-revoked="false" data-i18n="crypto.revActive">CERT ACTIVE</span>
                 </div>
 
                 <div class="revoke-steps" id="revoke-steps">
-                  <div class="revoke-step" data-step="1" data-done="false" data-i18n="crypto.revStep1">1. 0-Gas revoke request</div>
+                  <div class="revoke-step" data-step="1" data-done="false" data-i18n="crypto.revStep1">1. Priority revoke request</div>
                   <div class="revoke-step" data-step="2" data-done="false" data-i18n="crypto.revStep2">2. Exempt from rate limit</div>
                   <div class="revoke-step" data-step="3" data-done="false" data-i18n="crypto.revStep3">3. Sealed + CRL/ARI pushed</div>
                 </div>
 
                 <div class="revoke-actions">
                   <button type="button" class="btn-micro" id="revoke-run-btn" data-i18n="crypto.revBtn">Simulate revocation</button>
-                  <span class="mono text-gold" id="revoke-status-msg" role="status" data-i18n="crypto.revIdle">Ready · works even with empty balance</span>
+                  <span class="mono text-gold" id="revoke-status-msg" role="status" data-i18n="crypto.revIdle">Ready · never blocked by congestion</span>
                 </div>
               </div>
             </details>
             <details>
               <summary data-i18n="safe.ledger">Replay public issuance records</summary>
-              <p data-i18n="safe.ledgerDesc">Issuance, rotation and revocation are recorded in finalized blocks. A verifier can replay the operations and compare the resulting state commitments.</p>
-              <a data-doc="blueprint" href="https://github.com/quantumtrust-network/qtn/blob/main/docs/blueprint.md" data-i18n="foot.blueprint">Blueprint</a>
+              <p data-i18n="safe.ledgerDesc">Issuance, key rotation, and revocation are sealed in finalized blocks. Any verifier can replay operations and audit the state commitments.</p>
+              <a data-doc="blueprint" href="https://github.com/Rootance/rootance/blob/main/docs/blueprint.md" data-i18n="foot.blueprint">Blueprint</a>
             </details>
           </div>
-          <div id="economics">
+          <div id="capabilities">
             <table>
-              <caption class="sr-only" data-i18n="fees.caption">Gas per operation</caption>
-              <thead><tr><th scope="col" data-i18n="fees.service">Operation</th><th scope="col">Gas</th></tr></thead>
+              <caption class="sr-only" data-i18n="cap.caption">Core cryptographic services</caption>
+              <thead><tr><th scope="col" data-i18n="cap.service">Capability</th><th scope="col" data-i18n="cap.spec">Cryptographic design</th></tr></thead>
               <tbody>
-                <tr><th scope="row" data-i18n="fees.mtc7">7-day MTC certificate</th><td>2</td></tr>
-                <tr><th scope="row" data-i18n="fees.mtc90">90-day MTC or agent identity</th><td>5</td></tr>
-                <tr><th scope="row" data-i18n="fees.x7">7-day threshold X.509</th><td>80</td></tr>
-                <tr><th scope="row" data-i18n="fees.x90">90-day threshold X.509</th><td>120</td></tr>
-                <tr><th scope="row" data-i18n="fees.key">PQ-vetKD key derivation</th><td>50</td></tr>
-                <tr><th scope="row" data-i18n="fees.rev">Certificate revocation</th><td>0</td></tr>
+                <tr><th scope="row" data-i18n="cap.mtc">Merkle Tree Certificates</th><td data-i18n="cap.mtcVal">IETF PLANTS · &lt; 1 KB offline proof</td></tr>
+                <tr><th scope="row" data-i18n="cap.x509">Threshold X.509 &amp; ACME v2</th><td data-i18n="cap.x509Val">11/16 Root · 9/13 ICA (ML-DSA-65)</td></tr>
+                <tr><th scope="row" data-i18n="cap.vetkd">Identity key derivation</th><td data-i18n="cap.vetkdVal">Offline Module-MP12 PQ-vetKD</td></tr>
+                <tr><th scope="row" data-i18n="cap.time">Trusted time &amp; timelocks</th><td data-i18n="cap.timeVal">&lt; 1 KB PQ TSA · Public UTC tlock</td></tr>
+                <tr><th scope="row" data-i18n="cap.custody">Master key custody</th><td data-i18n="cap.custodyVal">Dealerless MPC · Proactive reshare</td></tr>
               </tbody>
             </table>
-            <a data-local href="/economics/" class="tool-link" data-i18n="tool.econ">Node economics simulator</a>
+            <a data-local href="/caa/" class="tool-link" data-i18n="tool.caa">DNS CAA generator</a>
           </div>
         </div>
         <details class="technical audit-drawer" id="audit-drawer">
           <summary data-i18n="crypto.auditSummary">Cryptography and proof details</summary>
           <div class="audit-drawer-body">
             <div class="audit-subblock">
-              <h3 class="audit-subhead" data-i18n="crypto.smtTitle">Logarithmic Sparse Merkle Proof Scaling (158 B → 960 B)</h3>
-              <p data-i18n="crypto.smtDesc">Example sizes for path-compressed SHA3-256 inclusion proofs. The actual size depends on the number of non-empty siblings.</p>
+              <h3 class="audit-subhead" data-i18n="crypto.smtTitle">Logarithmic Merkle Proof Scaling (158 B → 960 B)</h3>
+              <p data-i18n="crypto.smtDesc">Example sizes for inclusion proofs across active certificate scales.</p>
 
-              <svg class="smt-chart" viewBox="0 0 420 214" role="img" aria-label="CompressedSmtProof byte sizes from 158 bytes at 2-3 certificates to 960 bytes at 100 million certificates" data-i18n-aria="aria.smtChart">
+              <svg class="smt-chart" viewBox="0 0 420 214" role="img" aria-label="Inclusion proof byte sizes from 158 bytes at 2-3 certificates to 960 bytes at 100 million certificates" data-i18n-aria="aria.smtChart">
                 <g stroke="#272D38" stroke-width="1">
                   <line x1="64" y1="28" x2="406" y2="28" stroke-dasharray="3 3"/>
                   <line x1="64" y1="68" x2="406" y2="68" stroke-dasharray="3 3"/>
@@ -439,29 +424,29 @@ python3 -B scripts/e2e_acme_client.py</code></pre>
             </div>
 
             <div class="audit-subblock">
-              <h3 class="audit-subhead" data-i18n="crypto.paramsTitle">Auditable Lattice Parameters &amp; Three-Root State Commitments</h3>
-              <p data-i18n="crypto.paramsDesc">Finalized blocks commit three roots (state_root, block_mmb_root, ct_mmb_root) across domain-separated state namespaces. Bit-security figures below are internal core-SVP estimates pending third-party audit:</p>
+              <h3 class="audit-subhead" data-i18n="crypto.paramsTitle">Auditable Lattice Parameters &amp; Verifiable State Commitments</h3>
+              <p data-i18n="crypto.paramsDesc">Finalized blocks commit domain-separated state and transparency roots. Bit-security figures below are internal Core-SVP estimates pending external audit:</p>
 
               <div class="param-grid">
                 <div class="param-tile">
                   <div class="param-num gold">165-bit</div>
                   <div class="param-title">QUANTUM MLWE · FIPS 204</div>
-                  <div class="param-note" data-i18n="crypto.p1">11-of-16 Root &amp; 9-of-13 ICA; f + 1 uniform U[-4, 4] mod-9 sum, 6×6 Pedersen blinding ker(Bᵀ)={0}, w₁-only export.</div>
+                  <div class="param-note" data-i18n="crypto.p1">11-of-16 Root &amp; 9-of-13 ICA; dealerless Profile P2 active MPC with 128 B fixed-frame WAL tombstones.</div>
                 </div>
                 <div class="param-tile">
                   <div class="param-num">43-of-64</div>
-                  <div class="param-title">NTT FAST BFT · N = 2,560</div>
-                  <div class="param-note" data-i18n="crypto.p2">Two-round noise-flooded finality over 52-bit NTT prime Q_C = 2⁵² − 4095; strict finality / SMT-root domain separation.</div>
+                  <div class="param-title">SIMPLEX BFT · 2.0s SLOTS</div>
+                  <div class="param-note" data-i18n="crypto.p2">Multi-host ML-DSA-65 BFT finality with height-8 Merkle Tree Blocks (MTB) and 30-slot Plonky3 STARK landmarks.</div>
                 </div>
                 <div class="param-tile">
                   <div class="param-num">9-of-13</div>
-                  <div class="param-title">PQ-vetKD · PLONKY3 STARK</div>
-                  <div class="param-note" data-i18n="crypto.p3">257-bit ID space; replicas verify tight Plonky3 VetKdCiphertextAir STARK proofs before releasing blinded shares.</div>
+                  <div class="param-title">MODULE-MP12 · PQ-vetKD</div>
+                  <div class="param-note" data-i18n="crypto.p3">~30 μs offline FO-IBE encryption with RLWE-2048 blinded extraction and MPK-invariant resharing.</div>
                 </div>
                 <div class="param-tile">
-                  <div class="param-num">126-bit</div>
-                  <div class="param-title">CSPRNG SERIAL ENTROPY</div>
-                  <div class="param-note" data-i18n="crypto.p4">Serials derive from the proposer’s random block entropy. Secret signing material stays outside the public ledger.</div>
+                  <div class="param-num">132-bit</div>
+                  <div class="param-title">KOALABEAR · LOGUP STARK</div>
+                  <div class="param-note" data-i18n="crypto.p4">58-query Proven Johnson-Bound Plonky3 STARKs for accountable slashing, resharing, and finality proofs.</div>
                 </div>
               </div>
             </div>
@@ -471,8 +456,8 @@ python3 -B scripts/e2e_acme_client.py</code></pre>
             <ul class="standards-list" role="list">
               <li>NIST FIPS 204 (ML-DSA)</li>
               <li>NIST FIPS 203 (ML-KEM)</li>
+              <li>IETF PLANTS MTC</li>
               <li>RFC 9881</li>
-              <li>RFC 9964</li>
               <li>RFC 9052 / 9053 COSE</li>
               <li>RFC 8949 CBOR</li>
               <li>RFC 8555 ACME v2</li>
@@ -489,25 +474,25 @@ python3 -B scripts/e2e_acme_client.py</code></pre>
         <h2 id="roadmap-title" data-i18n="road.title">Network status</h2>
         <div class="pair">
           <article>
-            <h3 data-i18n="road.ready">Available on Devnet</h3>
-            <p data-i18n="road.readyDesc">Try ACME v2, certificate revocation and account proofs locally. The repository includes the multi-host consensus stack and experimental MPC tooling.</p>
+            <h3 data-i18n="road.ready">Available in repository</h3>
+            <p data-i18n="road.readyDesc">Verify ACME v2, Merkle Tree Certificates, offline Module-MP12 PQ-vetKD, trusted timestamps, and multi-host Simplex BFT locally.</p>
           </article>
           <article>
-            <h3 data-i18n="road.next">Before mainnet</h3>
-            <p data-i18n="road.nextDesc">Independent cryptographic and consensus audits, multi-network domain validation and distributed deployment testing are still required.</p>
+            <h3 data-i18n="road.next">Before public production</h3>
+            <p data-i18n="road.nextDesc">Independent cryptographic and consensus audits, multi-vantage MPIC validation, and certified HSM ceremonies remain required.</p>
           </article>
         </div>
         <details class="technical">
           <summary data-i18n="road.browser">Browser trust and Chrome policy</summary>
-          <p data-i18n="road.browserDesc">Track A uses a software prototype. Certified hardware custody, WebTrust or ETSI audits and browser root program approval remain pending.</p>
-          <p><time datetime="2027-03-15" data-i18n="road.deadline">15 March 2027 · Chrome automation requirements</time> <span id="deadline-text"></span></p>
-          <p data-i18n="road.policyNote">This policy milestone applies to CAs in the Chrome Root Store. QTN has no scheduled inclusion date.</p>
+          <p data-i18n="road.browserDesc">Track A currently runs in software for testing. Certified FIPS 140-3 Level 3 HSM custody, qualified key-ceremony audits, and Chrome CQRS Mirror-to-CA onboarding remain pending.</p>
+          <p><time datetime="2027-03-15" data-i18n="road.deadline">15 March 2027 · Chrome P-256 &amp; automation milestone</time> <span id="deadline-text"></span></p>
+          <p data-i18n="road.policyNote">This policy milestone applies to CAs in the Chrome Root Store. Rootance has no scheduled inclusion date.</p>
           <ul class="inline-links">
             <li><a href="https://googlechrome.github.io/chromerootprogram/crp/policy/" data-i18n="road.policy">Chrome Root Program Policy</a></li>
             <li><a href="https://googlechrome.github.io/chromerootprogram/cqrp/policy/" data-i18n="road.cqrpPolicy">Chrome Quantum-resistant Root Program Policy (MTC)</a></li>
           </ul>
         </details>
-        <p class="notice" data-i18n="road.notice">Use v0.5.0 only for development and testing. Keep production TLS keys and real funds out of this network.</p>
+        <p class="notice" data-i18n="road.notice">Pre-testnet prototype for development and protocol evaluation only. Do not use for production TLS keys or sensitive secrets.</p>
       </div>
     </section>
   </main>
@@ -515,30 +500,31 @@ python3 -B scripts/e2e_acme_client.py</code></pre>
   <footer class="site-footer">
     <div class="container footer-grid">
       <div>
-        <a class="brand-link" href="#top" aria-label="QuantumTrust Network Home" data-i18n-aria="aria.home">
+        <a class="brand-link" href="#top" aria-label="Rootance Home" data-i18n-aria="aria.home">
           <img src="/assets/logo-mark.svg" width="28" height="28" alt="">
-          <span class="brand-name">Quantum<span>Trust</span> Network</span>
+          <span class="brand-name">Root<span>ance</span></span>
         </a>
-        <p>v0.5.0 · Apache-2.0</p>
+        <p>Apache-2.0 · Open Source</p>
       </div>
       <div>
         <h2 data-i18n="foot.docs">Documentation</h2>
-        <a data-doc="user-guide" href="https://github.com/quantumtrust-network/qtn/blob/main/docs/user-guide.md" data-i18n="foot.guide">User Guide</a>
-        <a data-doc="api-reference" href="https://github.com/quantumtrust-network/qtn/blob/main/docs/api-reference.md" data-i18n="foot.api">API Reference</a>
-        <a data-doc="account-id-design" href="https://github.com/quantumtrust-network/qtn/blob/main/docs/account-id-design.md" data-i18n="foot.acct">AccountId Spec</a>
+        <a data-doc="user-guide" href="https://github.com/Rootance/rootance/blob/main/docs/user-guide.md" data-i18n="foot.guide">User Guide</a>
+        <a data-doc="api-reference" href="https://github.com/Rootance/rootance/blob/main/docs/api-reference.md" data-i18n="foot.api">API Reference</a>
+        <a data-doc="account-id-design" href="https://github.com/Rootance/rootance/blob/main/docs/account-id-design.md" data-i18n="foot.acct">AccountId Spec</a>
       </div>
       <div>
         <h2 data-i18n="foot.project">Project</h2>
-        <a href="https://github.com/quantumtrust-network/qtn" data-i18n="foot.github">GitHub</a>
-        <a data-doc="whitepaper" href="https://github.com/quantumtrust-network/qtn/blob/main/docs/whitepaper.md" data-i18n="foot.whitepaper">Whitepaper</a>
-        <a data-doc="blueprint" href="https://github.com/quantumtrust-network/qtn/blob/main/docs/blueprint.md" data-i18n="foot.blueprint">Blueprint</a>
-        <a data-doc="governance-and-roles" href="https://github.com/quantumtrust-network/qtn/blob/main/docs/governance-and-roles.md" data-i18n="foot.gov">Governance</a>
+        <a href="https://github.com/Rootance/rootance" data-i18n="foot.github">GitHub</a>
+        <a href="https://x.com/Rootance">X (@Rootance)</a>
+        <a data-doc="whitepaper" href="https://github.com/Rootance/rootance/blob/main/docs/whitepaper.md" data-i18n="foot.whitepaper">Whitepaper</a>
+        <a data-doc="blueprint" href="https://github.com/Rootance/rootance/blob/main/docs/blueprint.md" data-i18n="foot.blueprint">Blueprint</a>
+        <a data-doc="governance-and-roles" href="https://github.com/Rootance/rootance/blob/main/docs/governance-and-roles.md" data-i18n="foot.gov">Governance</a>
       </div>
       <div>
         <h2 data-i18n="foot.tools">Developer tools</h2>
         <a data-local href="/caa/" data-i18n="tool.caa">DNS CAA generator</a>
-        <a data-local href="/economics/" data-i18n="tool.econ">Node economics simulator</a>
-        <a href="https://github.com/quantumtrust-network/qtn/tree/main/brand" data-i18n="foot.brand">Brand Kit</a>
+        <a data-doc="master-key-custody-explained" href="https://github.com/Rootance/rootance/blob/main/docs/master-key-custody-explained.md" data-i18n="foot.custody">Key Custody Guide</a>
+        <a href="https://github.com/Rootance/rootance/tree/main/brand" data-i18n="foot.brand">Brand Kit</a>
       </div>
     </div>
   </footer>

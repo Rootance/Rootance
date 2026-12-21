@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="QuantumTrust Network Quorum Q mark">
-  <title>QuantumTrust Network — Quorum Q (11-of-16)</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Rootance Quorum Seal mark">
+  <title>Rootance — Quorum Seal (11-of-16)</title>
   <!-- 4x4 discrete integer lattice: 11 active shares form symmetric Q (y = x), 5 hollow slots represent f = 5 fault tolerance -->
   <!-- Hollow fault-tolerance slots (f = 5) -->
   <g fill="none" stroke="#F0EFEA" stroke-opacity="0.28" stroke-width="1.5">

@@ -87,7 +87,7 @@ pub fn blueprint(app: AccountId, handle_gas: u64, device_gas: u64, limit: u64) -
             team,
             owner(TargetNew),
             RawKeySigned {
-                alg: qtn_core::chain_kernel::CosePasskeyAlg::MlDsa65PostQuantum,
+                alg: rta_core::chain_kernel::CosePasskeyAlg::MlDsa65PostQuantum,
                 key_source: RawKeySource::RecordAttrDigest {
                     source: TargetNew,
                     attr_slot: 4,
@@ -225,7 +225,7 @@ impl Device {
     }
     pub fn raw_claim(&self) -> RawKeySignerClaim {
         RawKeySignerClaim {
-            alg: qtn_core::chain_kernel::CosePasskeyAlg::MlDsa65PostQuantum,
+            alg: rta_core::chain_kernel::CosePasskeyAlg::MlDsa65PostQuantum,
             pubkey_sha256: schema(&self.pq_signing),
             rp_id_sha256: None,
         }

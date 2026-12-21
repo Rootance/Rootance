@@ -29,7 +29,7 @@ GITHUB_HOSTED_BUILD_MIB = 3072
 RUN_MIB = 768
 CASE_TIMEOUT = 240
 # The vetKD case runs a full 2/3 -> 3/4 reshare, distributed SampleG, a dispute STARK and a
-# 150-block expiry ledger with qtn-core in the dev profile: ~3 min on an Apple M-series core and
+# 150-block expiry ledger with rta-core in the dev profile: ~3 min on an Apple M-series core and
 # well over 240 s on a hosted 2-vCPU runner.
 CASE_TIMEOUTS = {"vetkd": 900}
 POLL = 0.15
@@ -157,16 +157,16 @@ def build_example(row, profile=DEFAULT_PROFILE):
     # The cold CI build optimizes only the arithmetic hot paths.
     row["profile"] = profile
     command = [
-        "cargo", "build", "--locked", "-j", "1", "-p", "qtn-node",
+        "cargo", "build", "--locked", "-j", "1", "-p", "rta-node",
         "--example", "threshold_light", "--message-format=json-render-diagnostics",
     ]
     command += ["--profile", "test"] if profile == "test" else [
         "--config", "profile.dev.incremental=false",
-        "--config", "profile.dev.package.qtn-core.codegen-units=256",
-        "--config", "profile.dev.package.qtn-core.opt-level=1",
-        "--config", "profile.dev.package.qtn-node.codegen-units=256",
-        "--config", "profile.dev.package.qtn-zk.opt-level=1",
-        "--config", "profile.dev.package.qtn-mpc.opt-level=2",
+        "--config", "profile.dev.package.rta-core.codegen-units=256",
+        "--config", "profile.dev.package.rta-core.opt-level=1",
+        "--config", "profile.dev.package.rta-node.codegen-units=256",
+        "--config", "profile.dev.package.rta-zk.opt-level=1",
+        "--config", "profile.dev.package.rta-mpc.opt-level=2",
         "--config", "profile.dev.package.fips204.opt-level=2",
         "--config", "profile.dev.package.rand_chacha.opt-level=2",
         # SHAKE/Keccak and the Plonky3 KoalaBear field dominate the vetKD case when unoptimized.
