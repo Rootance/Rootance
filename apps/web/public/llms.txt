@@ -14,7 +14,7 @@
 
 1. **Threshold Post-Quantum PKI (`ML-DSA-65`)**: Root signing requires 11 of 16 independent nodes; issuing CA and key-derivation committees require 9 of 13. No single vault ever holds the full root key.
 2. **Merkle Tree Certificates (`IETF PLANTS MTC`)**: Height-8 tiled Merkle logs with CA and independent Mirror Cosigner Landmarks deliver `< 1 KB` (`~960 B` at 100M active certificates) offline inclusion proofs in microseconds, plus priority emergency revocations.
-3. **Offline Identity Key Derivation (`Module-MP12 PQ-vetKD`)**: Senders encrypt offline in `~30 μs` using the master public key; authorized identity holders extract blinded decryption shares without key escrow.
+3. **Offline Identity Key Derivation (`Module-MP12 PQ-vetKD`)**: Senders encrypt offline in `~52 μs` using the master public key; authorized identity holders extract blinded decryption shares without key escrow.
 4. **Trusted time and verifiable app state** use two-second BFT wall slots for document timestamps (`PQ TSA`), public UTC timelocks (`tlock`) and application records (`QVSP`). Multi-host clients with a verified landmark can request compact CBOR timestamp proofs for covered blocks. The local demo returns a larger JSON token.
 
 ## Dual-Root Architecture
