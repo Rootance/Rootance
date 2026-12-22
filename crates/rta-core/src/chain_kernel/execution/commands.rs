@@ -595,22 +595,33 @@ impl Chain {
                 }
                 if let Some(key) = registered_key {
                     if e.next_attempt != initial_attempt || result.is_some() {
-                        let master = staged
-                            .maps
-                            .masters
-                            .get_mut(&key)
-                            .ok_or("UNKNOWN_VETKD_MASTER")?;
                         if e.next_attempt != initial_attempt {
+                            let master = staged
+                                .maps
+                                .masters
+                                .get_mut(&key)
+                                .ok_or("UNKNOWN_VETKD_MASTER")?;
                             master.record_attempt(&e)?;
                         }
                         if result.is_some() {
-                            master.settle_order(&e)?;
-                            if let Some((key, entry)) =
-                                restored_reservation(&call, &e, &staged.maps.beacon_entries)
-                            {
-                                staged.maps.beacon_entries.insert(key, entry);
-                                tx_dirty.beacon_entries.insert(key);
-                            }
+                            let (now_coord, _) =
+                                crate::pq_vetkd::lifecycle::vetkd_limit_coordinate(
+                                    block.stake_time.clocked,
+                                    new_height,
+                                    timestamp_unix_ms,
+                                );
+                            let slot_expired = staged.maps.settle_reservation_slot_for_order(
+                                &call,
+                                &e,
+                                now_coord,
+                                &mut tx_dirty.beacon_entries,
+                            );
+                            let master = staged
+                                .maps
+                                .masters
+                                .get_mut(&key)
+                                .ok_or("UNKNOWN_VETKD_MASTER")?;
+                            master.settle_order(&e, slot_expired)?;
                         }
                         if result.as_ref().is_some_and(Result::is_err) {
                             if let Some(marker) = spent_scheduled_pulse(&call, &e) {

@@ -444,6 +444,42 @@ fn test_http_acme_dacme_filters_by_dacme_attestor_pks_and_fails_closed() {
     assert_eq!(cc, 409, "mismatched Idempotency-Key reuse must fail 409: {bc}");
     assert!(bc.contains("VETKD_IDEMPOTENCY_KEY_CONFLICT"), "{bc}");
 
+    // Public `GET /pki/vetkd/derive/{requestId}` polling of a `Failed` job MUST return static
+    // `application/problem+json` without issuing/evicting any global ACME `Replay-Nonce`.
+    let failed_req_id = "f".repeat(64);
+    let (nonces_before, order_before) = {
+        let mut st = shared_st.lock().unwrap();
+        st.vetkd_http_jobs.entries.insert(
+            failed_req_id.clone(),
+            crate::acme_server::VetKdHttpJobEntry {
+                account_id: aid,
+                fingerprint: [0xAB; 32],
+                status: crate::acme_server::VetKdHttpJobStatus::Failed {
+                    code: 503,
+                    kind: "urn:ietf:params:acme:error:serverInternal",
+                    detail: "VETKD_CLUSTER_TIMEOUT: simulated background worker failure".into(),
+                },
+            },
+        );
+        (st.active_nonces.clone(), st.nonce_order.clone())
+    };
+    let failed_poll_path = format!("/pki/vetkd/derive/{failed_req_id}");
+    let (cf, hf, bf) = http_req_headers("GET", &failed_poll_path, &[], b"");
+    assert_eq!(cf, 503, "failed job poll must return recorded problem code: {bf}");
+    assert!(bf.contains("VETKD_CLUSTER_TIMEOUT"), "{bf}");
+    let hf_lower = hf.to_ascii_lowercase();
+    assert!(
+        !hf_lower.contains("replay-nonce:"),
+        "public GET poll of Failed job must NOT mint Replay-Nonce: {hf}"
+    );
+    assert!(hf_lower.contains("cache-control: no-store"), "{hf}");
+    assert!(hf_lower.contains(&format!("location: {failed_poll_path}")), "{hf}");
+    {
+        let st = shared_st.lock().unwrap();
+        assert_eq!(st.active_nonces, nonces_before);
+        assert_eq!(st.nonce_order, order_before);
+    }
+
     {
         let mut st = shared_st.lock().unwrap();
         st.next_vetkd_session = crate::p2p_node::VETKD_BASE_SESSION_LIMIT;

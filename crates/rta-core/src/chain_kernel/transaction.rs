@@ -519,19 +519,23 @@ pub enum SystemPrimitivePayload {
         #[cbor(key = 94)]
         transport: crate::pq_vetkd::TransportKeyRef,
     },
-    /// Registers an `84.5 KiB` Ring-LWE transport public key once into `NS_TPK` (`5 Gas`) so
-    /// subsequent `DeriveVetKdByKey` transactions reference it via a 32-byte `TransportKeyRef::Registered`.
+    /// Registers or renews an `84.5 KiB` Ring-LWE transport public key into `NS_TPK`
+    /// (`50 Gas × periods`, `periods` in `1..=12`, global cap `1,024`, per-account cap `16`).
     RegisterVetKdTransportKey {
         #[cbor(key = 18)]
         tpk: PqTransportPublicKey,
+        #[cbor(key = 151)]
+        periods: u8,
     },
-    /// Pre-reserves `ATTEMPTS` (`5`) into `MasterBudget.targeted` (`5 Gas`) for the sender on a
-    /// registered multi-master key (`from_recovery = true` when the master is `ExtractOnly`).
+    /// Pre-reserves one 5-attempt slot into `MasterBudget.targeted` (`10 Gas × periods`,
+    /// `periods` in `1..=36`, up to `8` slots per `(K, sender)` and at most half of `F` or `R`).
     ReserveVetKdUse {
         #[cbor(key = 93)]
         master_key_id: ByteArray<32>,
         #[cbor(key = 150)]
         from_recovery: bool,
+        #[cbor(key = 151)]
+        periods: u8,
     },
 }
 
@@ -1362,17 +1366,19 @@ fn signed_payload_digest(
             sha3::Digest::update(&mut h, [0x29]);
             sha3::Digest::update(&mut h, &**digest);
         }
-        SystemPrimitivePayload::RegisterVetKdTransportKey { tpk } => {
+        SystemPrimitivePayload::RegisterVetKdTransportKey { tpk, periods } => {
             sha3::Digest::update(&mut h, [0x32]);
             hash_tpk(&mut h, tpk);
+            sha3::Digest::update(&mut h, [*periods]);
         }
         SystemPrimitivePayload::ReserveVetKdUse {
             master_key_id,
             from_recovery,
+            periods,
         } => {
             sha3::Digest::update(&mut h, [0x33]);
             sha3::Digest::update(&mut h, &**master_key_id);
-            sha3::Digest::update(&mut h, [u8::from(*from_recovery)]);
+            sha3::Digest::update(&mut h, [u8::from(*from_recovery), *periods]);
         }
     }
     sha3::Digest::finalize(h).into()

@@ -44,6 +44,8 @@ rta-cli vetkd recover-key --mpk mpk.cbor --tsk tsk.cbor --delivery delivery.json
 
 `extract-key` 和旧版 `derive` 的收费 JWS POST 最多等待 240 秒。请求携带由载荷派生的 `Idempotency-Key`，连接出错或返回 `502`–`504` 时用同一幂等键重发一次；`--async` 改为异步提交并轮询结果。网关只在内存中保存任务，网关重启后丢失的响应仍无法确定是否已结算。
 
+链上 Simplex 交易 `RegisterVetKdTransportKey`（`periods` `1..=12`，每 30 天期 `50 Gas`，全网最多 `1,024` 条、单账户最多 `16` 条有效句柄）与 `ReserveVetKdUse`（`periods` `1..=36` 覆盖 3 年期精确秒 UTC 时间锁，每期 `10 Gas`，每 `(K, 账户)` 最多 `8` 个 5 次尝试槽位，且最多锁定对应 `Free` 或 `Recovery` 池剩余容量的一半）均按区块头部 `O(k log N)` 到期索引即时自动回收，不设可退押金；未登记句柄时始终可退回 `TransportKeyRef::Inline` 内联公钥提取。
+
 ## 1. 现实痛点：开发者在“中心化托管”与“助记词裸奔”之间的两难
 
 假设你正在开发一款端到端加密云笔记、AI 智能体机密保险箱、跨设备密码同步工具，或者一套密封竞价拍卖系统，今天通常会陷入两难：

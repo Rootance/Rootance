@@ -459,6 +459,12 @@ impl Chain {
                         {
                             return Err("MASTER_NOT_READY".into());
                         }
+                        let (now_coord, _) =
+                            crate::pq_vetkd::lifecycle::vetkd_limit_coordinate(
+                                stake_time.clocked,
+                                new_height,
+                                timestamp_unix_ms,
+                            );
                         let tpk = transport.resolve_with(
                             &self.chain_id,
                             scope,
@@ -471,9 +477,10 @@ impl Chain {
                                 Some(
                                     crate::state_delta::BeaconNamespaceEntry::RegisteredTransportKey {
                                         tpk,
+                                        expires_at_unix_ms,
                                         ..
                                     },
-                                ) => Some(tpk.as_ref().clone()),
+                                ) if *expires_at_unix_ms > now_coord => Some(tpk.as_ref().clone()),
                                 _ => None,
                             },
                         )?;
@@ -519,35 +526,46 @@ impl Chain {
                             };
                             let res_key =
                                 crate::state_delta::vetkd_reservation_state_key(&key, &tx.sender);
-                            let reserved_count = if !public {
+                            let chosen_slot = if !public {
                                 match staged.maps.beacon_entries.get(&res_key) {
                                     Some(
                                         crate::state_delta::BeaconNamespaceEntry::VetKdUseReservation {
-                                            reserved_uses,
+                                            slots,
                                             ..
                                         },
-                                    ) if *reserved_uses > 0 => Some(*reserved_uses),
+                                    ) => slots
+                                        .iter()
+                                        .copied()
+                                        .filter(|s| !s.in_use && s.expires_at_unix_ms > now_coord)
+                                        .min_by_key(|s| (s.expires_at_unix_ms, s.slot_id))
+                                        .map(|s| (s, slots.clone())),
                                     _ => None,
                                 }
                             } else {
                                 None
                             };
-                            if let Some(rem) = reserved_count {
+                            if let Some((chosen, mut next_slots)) = chosen_slot {
                                 rec.purpose.check_scope(scope)?;
-                                if rem == 1 {
-                                    staged.maps.beacon_entries.remove(&res_key);
-                                } else {
-                                    staged.maps.beacon_entries.insert(
-                                        res_key,
+                                if let Some(slot_mut) =
+                                    next_slots.iter_mut().find(|s| s.slot_id == chosen.slot_id)
+                                {
+                                    slot_mut.in_use = true;
+                                }
+                                staged.maps.put_vetkd_limit_entry(
+                                    res_key,
+                                    Some(
                                         crate::state_delta::BeaconNamespaceEntry::VetKdUseReservation {
                                             master_key_id: ByteArray::new(key),
                                             owner: tx.sender,
-                                            reserved_uses: rem - 1,
+                                            slots: next_slots,
                                         },
-                                    );
-                                }
+                                    ),
+                                );
                                 tx_dirty.beacon_entries.insert(res_key);
-                                registered_hold = Some(crate::threshold::RegisteredHold::Targeted);
+                                registered_hold = Some(crate::threshold::RegisteredHold::Targeted {
+                                    slot: chosen.slot_id,
+                                    from_recovery: chosen.from_recovery,
+                                });
                             } else {
                                 registered_hold = Some(rec.funding(scope, public && first_pulse)?);
                             }
@@ -763,21 +781,57 @@ impl Chain {
                         if let Err(err) = hold.hold(&mut master.budget) {
                             // Probe the actual release destinations, including this block's prior holds.
                             if is_filtering && master.budget.pending > 0 {
+                                let (now_coord, _) =
+                                    crate::pq_vetkd::lifecycle::vetkd_limit_coordinate(
+                                        stake_time.clocked,
+                                        new_height,
+                                        timestamp_unix_ms,
+                                    );
                                 let mut released = master.budget.clone();
-                                for e in self
-                                    .pending_syscalls
-                                    .iter()
-                                    .filter_map(QueuedThresholdSyscall::execution)
-                                    .filter(|e| {
-                                        e.registered_hold.is_some()
-                                            && *e.context.key_id == key
-                                            && new_height <= e.context.expires_at_height
-                                    })
-                                {
-                                    e.registered_hold.unwrap().probe_release(
+                                for call in &self.pending_syscalls {
+                                    let Some(e) = call.execution() else {
+                                        continue;
+                                    };
+                                    let Some(prior_hold) = e.registered_hold else {
+                                        continue;
+                                    };
+                                    if *e.context.key_id != key
+                                        || new_height > e.context.expires_at_height
+                                    {
+                                        continue;
+                                    }
+                                    let slot_expired = match prior_hold {
+                                        crate::threshold::RegisteredHold::Targeted {
+                                            slot, ..
+                                        } => {
+                                            let rk =
+                                                crate::state_delta::vetkd_reservation_state_key(
+                                                    &key,
+                                                    &call.caller_account(),
+                                                );
+                                            match staged.maps.beacon_entries.get(&rk) {
+                                                Some(
+                                                    crate::state_delta::BeaconNamespaceEntry::VetKdUseReservation {
+                                                        slots,
+                                                        ..
+                                                    },
+                                                ) => slots
+                                                    .iter()
+                                                    .find(|s| s.slot_id == slot)
+                                                    .is_none_or(|s| {
+                                                        s.expires_at_unix_ms <= now_coord
+                                                    }),
+                                                _ => true,
+                                            }
+                                        }
+                                        _ => false,
+                                    };
+                                    prior_hold.probe_release(
                                         &mut released,
+                                        master.purpose,
                                         master.status,
                                         e.remaining()?,
+                                        slot_expired,
                                         hold,
                                     )?;
                                 }
@@ -785,8 +839,10 @@ impl Chain {
                                     if k == key {
                                         prior.probe_release(
                                             &mut released,
+                                            master.purpose,
                                             master.status,
                                             crate::pq_vetkd::lifecycle::ATTEMPTS,
+                                            false,
                                             hold,
                                         )?;
                                     }

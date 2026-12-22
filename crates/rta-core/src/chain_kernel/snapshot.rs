@@ -337,6 +337,138 @@ impl Chain {
         if records.len() != snap.vetkd_masters.len() {
             return Err("duplicate vetKD master".into());
         }
+        let (
+            rebuilt_tpk_expiries,
+            rebuilt_account_tpks,
+            rebuilt_slot_expiries,
+            rebuilt_master_reservations,
+        ) = {
+            use crate::pq_vetkd::lifecycle::{
+                ATTEMPTS, MAX_ACCOUNT_REGISTERED_TPKS, MAX_ACTIVE_REGISTERED_TPKS,
+                MAX_RESERVATION_SLOTS_PER_ACCOUNT, MasterLifecycleStatus, Purpose,
+            };
+            let mut tpk_exp = BTreeSet::new();
+            let mut acct_tpks = BTreeSet::new();
+            let mut acct_tpk_counts: BTreeMap<AccountId, usize> = BTreeMap::new();
+            let mut slot_exp = BTreeSet::new();
+            let mut master_res = BTreeSet::new();
+            let mut seen_beacon_keys = BTreeSet::new();
+            let mut expected_targeted: BTreeMap<ByteArray<32>, (u64, u64)> = BTreeMap::new();
+            let mut in_use_slots: BTreeMap<(ByteArray<32>, AccountId, u8), bool> = BTreeMap::new();
+
+            for entry in &snap.beacon_entries {
+                if !seen_beacon_keys.insert(entry.state_key()) {
+                    return Err("duplicate beacon_entries state key in snapshot".into());
+                }
+                match entry {
+                    BeaconNamespaceEntry::RegisteredTransportKey {
+                        tpk_id,
+                        owner,
+                        expires_at_unix_ms,
+                        tpk,
+                        ..
+                    } => {
+                        tpk.validate()
+                            .map_err(|e| format!("corrupt snapshot TPK: {e}"))?;
+                        if crate::pq_vetkd::compute_transport_key_id(tpk) != **tpk_id {
+                            return Err("corrupt snapshot: TPK handle mismatch".into());
+                        }
+                        tpk_exp.insert((*expires_at_unix_ms, **tpk_id));
+                        acct_tpks.insert((*owner, **tpk_id));
+                        let cnt = acct_tpk_counts.entry(*owner).or_insert(0);
+                        *cnt += 1;
+                        if *cnt > MAX_ACCOUNT_REGISTERED_TPKS {
+                            return Err("corrupt snapshot: per-account TPK limit exceeded".into());
+                        }
+                    }
+                    BeaconNamespaceEntry::VetKdUseReservation {
+                        master_key_id,
+                        owner,
+                        slots,
+                    } => {
+                        let rec = records
+                            .get(master_key_id)
+                            .ok_or("corrupt snapshot: reservation for unknown vetKD master")?;
+                        if matches!(rec.status, MasterLifecycleStatus::Retired { .. })
+                            || matches!(rec.purpose, Purpose::Beacon { .. })
+                            || slots.is_empty()
+                            || slots.len() > MAX_RESERVATION_SLOTS_PER_ACCOUNT
+                        {
+                            return Err("corrupt snapshot: invalid vetKD reservation entry".into());
+                        }
+                        let mut prev_slot: Option<u8> = None;
+                        for s in slots {
+                            if usize::from(s.slot_id) >= MAX_RESERVATION_SLOTS_PER_ACCOUNT
+                                || prev_slot.is_some_and(|p| s.slot_id <= p)
+                                || (s.from_recovery && rec.purpose != Purpose::Identity)
+                            {
+                                return Err(
+                                    "corrupt snapshot: non-canonical vetKD reservation slots".into(),
+                                );
+                            }
+                            prev_slot = Some(s.slot_id);
+                            if s.in_use {
+                                in_use_slots
+                                    .insert((*master_key_id, *owner, s.slot_id), s.from_recovery);
+                            } else {
+                                slot_exp.insert((
+                                    s.expires_at_unix_ms,
+                                    **master_key_id,
+                                    *owner,
+                                    s.slot_id,
+                                ));
+                                let (tot, rec_tot) =
+                                    expected_targeted.entry(*master_key_id).or_insert((0, 0));
+                                *tot = tot
+                                    .checked_add(ATTEMPTS)
+                                    .ok_or("corrupt snapshot: targeted overflow")?;
+                                if s.from_recovery {
+                                    *rec_tot = rec_tot
+                                        .checked_add(ATTEMPTS)
+                                        .ok_or("corrupt snapshot: targeted_recovery overflow")?;
+                                }
+                            }
+                        }
+                        master_res.insert((**master_key_id, *owner));
+                    }
+                    _ => {}
+                }
+            }
+            if tpk_exp.len() > MAX_ACTIVE_REGISTERED_TPKS {
+                return Err("corrupt snapshot: global TPK limit exceeded".into());
+            }
+            for call in &snap.pending_syscalls {
+                if let Some(e) = call.execution() {
+                    if let Some(crate::threshold::RegisteredHold::Targeted {
+                        slot,
+                        from_recovery,
+                    }) = e.registered_hold
+                    {
+                        let matched =
+                            in_use_slots.remove(&(e.context.key_id, call.caller_account(), slot));
+                        if matched != Some(from_recovery) {
+                            return Err(
+                                "corrupt snapshot: targeted pending order missing in_use reservation slot"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+            }
+            if !in_use_slots.is_empty() {
+                return Err("corrupt snapshot: orphaned in_use vetKD reservation slot".into());
+            }
+            for rec in &snap.vetkd_masters {
+                let (exp_tot, exp_rec) = expected_targeted
+                    .get(&rec.master_key_id)
+                    .copied()
+                    .unwrap_or((0, 0));
+                if rec.budget.targeted != exp_tot || rec.budget.targeted_recovery != exp_rec {
+                    return Err("VETKD_REGISTERED_QUEUE_BUDGET_MISMATCH".into());
+                }
+            }
+            (tpk_exp, acct_tpks, slot_exp, master_res)
+        };
         let mut testing = BTreeSet::new();
         let committees: BTreeMap<_, _> =
             snap.committee_epochs.iter().map(|(k, v)| (*k, v)).collect();
@@ -775,6 +907,10 @@ impl Chain {
             .into_iter()
             .map(|e| (e.state_key(), e))
             .collect();
+        self.tpk_expiries = rebuilt_tpk_expiries;
+        self.account_tpks = rebuilt_account_tpks;
+        self.vetkd_slot_expiries = rebuilt_slot_expiries;
+        self.vetkd_master_reservations = rebuilt_master_reservations;
         self.beacon_l1_validators = snap.beacon_l1_validators.into_iter().collect();
         if snap.beacon_window_slots != 0 || snap.qvsp.is_some_and(|q| q.g2.is_some()) {
             self.beacon_window_slots = snap.beacon_window_slots;

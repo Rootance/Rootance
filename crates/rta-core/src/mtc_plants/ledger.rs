@@ -1149,6 +1149,69 @@ impl<'a, K: Ord + Clone> OverlaySet<'a, K> {
     }
 
     #[inline]
+    pub fn len(&self) -> usize {
+        self.base
+            .len()
+            .saturating_sub(self.removed.len())
+            .saturating_add(self.added.len())
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Counts elements inside `range` in `O(k + log N)` without allocating.
+    pub fn count_range<R>(&self, range: R) -> usize
+    where
+        R: core::ops::RangeBounds<K> + Clone,
+    {
+        let base_n = self
+            .base
+            .range(range.clone())
+            .filter(|k| !self.removed.contains(*k))
+            .count();
+        base_n + self.added.range(range).count()
+    }
+
+    /// Collects all elements inside `range` in ascending `Ord` order in `O(k + log N)`.
+    pub fn collect_range<R>(&self, range: R) -> Vec<K>
+    where
+        R: core::ops::RangeBounds<K> + Clone,
+    {
+        let mut out = Vec::new();
+        let mut base_it = self
+            .base
+            .range(range.clone())
+            .filter(|k| !self.removed.contains(*k))
+            .peekable();
+        let mut add_it = self.added.range(range).peekable();
+        loop {
+            match (base_it.peek(), add_it.peek()) {
+                (Some(&b), Some(&a)) => {
+                    if b <= a {
+                        out.push(b.clone());
+                        base_it.next();
+                    } else {
+                        out.push(a.clone());
+                        add_it.next();
+                    }
+                }
+                (Some(&b), None) => {
+                    out.push(b.clone());
+                    base_it.next();
+                }
+                (None, Some(&a)) => {
+                    out.push(a.clone());
+                    add_it.next();
+                }
+                (None, None) => break,
+            }
+        }
+        out
+    }
+
+    #[inline]
     pub fn detach(self) -> OverlaySetDelta<K> {
         OverlaySetDelta {
             added: self.added,

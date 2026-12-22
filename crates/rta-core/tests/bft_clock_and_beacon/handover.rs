@@ -1246,6 +1246,17 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
         chain.threshold_accounting.vetkd_policy =
             Some(rta_core::threshold::VetKdPolicy::at_height(1).unwrap());
         chain.threshold_accounting.signed_genesis = true;
+        {
+            let st = chain
+                .committee_epochs
+                .get_mut(&ThresholdKeySlot::VetKd)
+                .unwrap();
+            for &(i, j) in [(1u32, 2u32), (1, 3), (2, 3), (1, 4), (2, 4), (3, 4)].iter() {
+                st.pair_versions.insert((i, j), 1);
+                st.pairwise_seed_commitments
+                    .insert((i, j), ByteArray::new([1u8; 32]));
+            }
+        }
         chain.threshold_accounting.ceremonies.insert(
             ThresholdKeySlot::VetKd,
             rta_core::threshold::CeremonyState {
@@ -1287,7 +1298,10 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
             alice,
             "alice-tpk",
             alice_nonce,
-            SystemPrimitivePayload::RegisterVetKdTransportKey { tpk: tpk.clone() },
+            SystemPrimitivePayload::RegisterVetKdTransportKey {
+                tpk: tpk.clone(),
+                periods: 1,
+            },
             Some(&alice_sk),
             None,
         );
@@ -1298,11 +1312,14 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
             SystemPrimitivePayload::ReserveVetKdUse {
                 master_key_id: ByteArray::new(k1_id),
                 from_recovery: false,
+                periods: 1,
             },
             Some(&alice_sk),
             None,
         );
+        let gas_before = chain.accounts[&alice].total_gas();
         seal_simplex(&mut chain, vec![tx_reg_tpk, tx_reserve]);
+        assert_eq!(gas_before - chain.accounts[&alice].total_gas(), 50 + 10);
         assert!(chain
             .beacon_entries
             .contains_key(&registered_tpk_state_key(&tpk_id)));
@@ -1329,9 +1346,17 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
         );
         seal_simplex(&mut chain, vec![tx_derive_reg]);
         assert_eq!(chain.vetkd_masters[&k1_id].budget.targeted, 0);
-        assert!(!chain
-            .beacon_entries
-            .contains_key(&vetkd_reservation_state_key(&k1_id, &alice)));
+        assert_eq!(chain.vetkd_masters[&k1_id].budget.pending, 5);
+        match &chain.beacon_entries[&vetkd_reservation_state_key(&k1_id, &alice)] {
+            BeaconNamespaceEntry::VetKdUseReservation { slots, .. } => {
+                assert_eq!(slots.len(), 1);
+                assert!(slots[0].in_use);
+            }
+            other => panic!("unexpected entry: {other:?}"),
+        }
+        // Snapshot round-trip while a targeted slot is `in_use` MUST validate 1-to-1 with `pending_syscalls`!
+        let inflight_snap = chain.export_ledger_snapshot();
+        chain.restore_ledger_snapshot(inflight_snap).unwrap();
     }
     chain.restore_ledger_snapshot(pre_order_snap).unwrap();
     {
@@ -1366,6 +1391,7 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
         m.budget.used_new = sixty_pct;
         m.budget.used = sixty_pct;
         m.epoch_slots_used.insert(1, sixty_pct);
+        m.epoch_pool_capacity.insert(1, MASTER_LIMIT);
     }
     chain
         .apply_system_op(SystemOp::PlanVetKdMaster {
@@ -1391,34 +1417,10 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
         Some(2)
     );
 
-    // Exhaust `k1_id` completely (`used = MASTER_LIMIT, maintenance = 0`) in `ExtractOnly`, rotate
-    // committee to epoch 2, and execute `CompleteVetKdBatchHandover` with `test_keys = empty`!
-    {
-        let m = chain.vetkd_masters.get_mut(&k1_id).unwrap();
-        m.status = MasterLifecycleStatus::ExtractOnly {
-            sunset_height: chain.height + 500,
-        };
-        m.budget.maintenance = 0;
-        m.budget.recovery = 0;
-        m.budget.retry_pool = 0;
-        m.budget.used_new = 0;
-        m.budget.used = MASTER_LIMIT;
-        // `sum(epoch_slots_used) + (MAINTENANCE - 0) == MASTER_LIMIT`.
-        m.epoch_slots_used
-            .insert(1, MASTER_LIMIT - rta_core::pq_vetkd::lifecycle::MAINTENANCE);
-    }
     let prf_e2 = setup_pairwise_prf_network(4, &mut rng);
     let (_, shares2) =
         reshare_pq_vetkd_committee_with_ids(&shares1, 2, 3, &[1, 2, 3, 4], 2, &prf_e2, &mut rng)
             .unwrap();
-    let e1_state = chain.committee_epochs[&ThresholdKeySlot::VetKd].clone();
-    chain.committee_epochs.insert(
-        ThresholdKeySlot::VetKd,
-        CommitteeEpochState {
-            epoch: 2,
-            ..e1_state
-        },
-    );
     let anchors2: BTreeMap<u32, ByteArray<32>> = shares2
         .iter()
         .map(|(&nid, sh)| {
@@ -1449,6 +1451,84 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
     let full_anchors = BTreeMap::from([(ByteArray::new(k1_id), anchors2)]);
     let full_pairs = BTreeMap::from([(ByteArray::new(k1_id), pairs2)]);
     let full_caps = BTreeMap::from([(ByteArray::new(k1_id), 64u64)]);
+    let empty_tests = BTreeMap::new();
+
+    // First verify RFC §3.3 `0 U, 0 M` handover while `k1_id` is still `Active` with full
+    // `maintenance == MAINTENANCE (4,096) > 0` and `used < MASTER_LIMIT`: omitting `k1_id` from
+    // `test_keys` MUST succeed and consume `0 U` and `0 M`!
+    let pre_handover_snap = chain.export_ledger_snapshot();
+    {
+        let maint_before = chain.vetkd_masters[&k1_id].budget.maintenance;
+        let used_before = chain.vetkd_masters[&k1_id].budget.used;
+        assert!(maint_before > 0 && used_before < MASTER_LIMIT);
+        let e1_state = chain.committee_epochs[&ThresholdKeySlot::VetKd].clone();
+        chain.committee_epochs.insert(
+            ThresholdKeySlot::VetKd,
+            CommitteeEpochState {
+                epoch: 2,
+                ..e1_state
+            },
+        );
+        let dh_active = Chain::vetkd_batch_handover_digest(
+            &chain.chain_id,
+            2,
+            &full_anchors,
+            &full_pairs,
+            &full_caps,
+            &chain.vetkd_handover_roster_root().unwrap(),
+        )
+        .unwrap();
+        let ready_active =
+            Chain::vetkd_handover_readiness_digest(&dh_active, &empty_tests).unwrap();
+        chain
+            .apply_system_op(SystemOp::CompleteVetKdBatchHandover {
+                target_epoch: 2,
+                master_anchors: full_anchors.clone(),
+                master_pairs: full_pairs.clone(),
+                master_capacities: full_caps.clone(),
+                outgoing_signatures: sign_subset(
+                    &[1, 2, 3],
+                    &dh_active,
+                    b"QTN-VETKD-HANDOVER-OUTGOING-V1",
+                ),
+                test_keys: empty_tests.clone(),
+                readiness_signatures: sign_subset(
+                    &[1, 2, 3, 4],
+                    &ready_active,
+                    b"QTN-VETKD-BATCH-HANDOVER-SIG-V2",
+                ),
+            })
+            .unwrap();
+        assert_eq!(chain.vetkd_masters[&k1_id].activated_epoch, 2);
+        assert_eq!(chain.vetkd_masters[&k1_id].budget.maintenance, maint_before);
+        assert_eq!(chain.vetkd_masters[&k1_id].budget.used, used_before);
+    }
+    chain.restore_ledger_snapshot(pre_handover_snap).unwrap();
+
+    // Also exhaust `k1_id` completely (`used = MASTER_LIMIT, maintenance = 0`) in `ExtractOnly`,
+    // rotate committee to epoch 2, and execute `CompleteVetKdBatchHandover` with `test_keys = empty`!
+    {
+        let m = chain.vetkd_masters.get_mut(&k1_id).unwrap();
+        m.status = MasterLifecycleStatus::ExtractOnly {
+            sunset_height: chain.height + 500,
+        };
+        m.budget.maintenance = 0;
+        m.budget.recovery = 0;
+        m.budget.retry_pool = 0;
+        m.budget.used_new = 0;
+        m.budget.used = MASTER_LIMIT;
+        // `sum(epoch_slots_used) + (MAINTENANCE - 0) == MASTER_LIMIT`.
+        m.epoch_slots_used
+            .insert(1, MASTER_LIMIT - rta_core::pq_vetkd::lifecycle::MAINTENANCE);
+    }
+    let e1_state = chain.committee_epochs[&ThresholdKeySlot::VetKd].clone();
+    chain.committee_epochs.insert(
+        ThresholdKeySlot::VetKd,
+        CommitteeEpochState {
+            epoch: 2,
+            ..e1_state
+        },
+    );
     let dh = Chain::vetkd_batch_handover_digest(
         &chain.chain_id,
         2,
@@ -1458,7 +1538,6 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
         &chain.vetkd_handover_roster_root().unwrap(),
     )
     .unwrap();
-    let empty_tests = BTreeMap::new();
     let ready = Chain::vetkd_handover_readiness_digest(&dh, &empty_tests).unwrap();
 
     // Missing node 4's readiness signature MUST fail (`INCOMPLETE_VETKD_ANCHOR_CONSENT`).
@@ -1498,4 +1577,655 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
     assert_eq!(chain.vetkd_masters[&k1_id].activated_epoch, 2);
     assert_eq!(chain.vetkd_masters[&k1_id].budget.used, MASTER_LIMIT);
     assert_eq!(chain.vetkd_masters[&k1_id].budget.maintenance, 0);
+}
+
+#[test]
+fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
+    use fips204::ml_dsa_65;
+    use fips204::traits::{KeyGen, Signer};
+    use rta_core::pq_vetkd::lifecycle::{
+        MasterBudget, MasterLifecycleStatus, Purpose, GAS_PER_RESERVATION_PERIOD,
+        GAS_PER_TPK_PERIOD, MAX_ACCOUNT_REGISTERED_TPKS, MAX_RESERVATION_SLOTS_PER_ACCOUNT,
+        VETKD_LIMIT_PERIOD_MS,
+    };
+    use rta_core::pq_vetkd::{
+        compute_transport_key_id, generate_transport_keypair, run_pq_vetkd_dkg_with_rho,
+        TransportKeyRef,
+    };
+    use rta_core::state_delta::{
+        registered_tpk_state_key, vetkd_reservation_state_key, VetKdMasterRecord,
+    };
+
+    let (mut chain, mut rng) = build_headless_test_chain(0x5A5E_7711);
+    let genesis_ms = 1_780_000_000_000u64;
+    chain.genesis_unix_ms = genesis_ms;
+    chain.last_block_timestamp_ms = genesis_ms;
+    chain.beacon_window_blocks = 0;
+    chain.beacon_window_slots = 0;
+
+    let (l2_seeds, _) = setup_2_of_4_l2_committee(&mut chain, &mut rng);
+    let rho = *chain.vetkd_mpk.rho_a;
+    let prf = setup_pairwise_prf_network(4, &mut rng);
+    let sign_all = |digest: &[u8; 32], domain: &[u8]| -> BTreeMap<u32, ByteBuf> {
+        [1u32, 2, 3, 4]
+            .into_iter()
+            .map(|nid| {
+                let (_, sk) = ml_dsa_65::KG::keygen_from_seed(&l2_seeds[&nid]);
+                (
+                    nid,
+                    ByteBuf::from(sk.try_sign(digest, domain).unwrap().to_vec()),
+                )
+            })
+            .collect()
+    };
+
+    let h1 = chain.next_block_height().unwrap();
+    let (mpk, shares) =
+        run_pq_vetkd_dkg_with_rho(1, 3, &[1, 2, 3, 4], 2, &prf, rho, &mut rng).unwrap();
+    let k_id = mpk.master_key_id().unwrap();
+    let anchors: BTreeMap<u32, ByteArray<32>> = shares
+        .iter()
+        .map(|(&nid, sh)| {
+            (
+                nid,
+                ByteArray::new(sh.public_anchor.anchor_commitment(1, nid).unwrap()),
+            )
+        })
+        .collect();
+    let pairs: BTreeMap<_, _> = [(1, 2), (1, 3), (2, 3), (1, 4), (2, 4), (3, 4)]
+        .into_iter()
+        .map(|(i, j)| {
+            (
+                (i, j),
+                rta_core::pq_vetkd::protocol::epoch_pair_commitment(
+                    &chain.chain_id,
+                    &k_id,
+                    1,
+                    (i, j),
+                    1,
+                    prf[&i].peer_seed(j).unwrap(),
+                )
+                .unwrap()
+                .into(),
+            )
+        })
+        .collect();
+    let rec = VetKdMasterRecord {
+        master_key_id: ByteArray::new(k_id),
+        generation: 1,
+        purpose: Purpose::Identity,
+        status: MasterLifecycleStatus::Active,
+        mpk,
+        budget: MasterBudget::prepare(k_id.into(), Purpose::Identity).unwrap(),
+        activated_epoch: 1,
+        activated_height: h1,
+        anchor_commitments: anchors,
+        epoch_slots_used: BTreeMap::new(),
+        epoch_pool_capacity: [(1, 64)].into(),
+        pair_commitments: pairs,
+        prior_anchor_generations: BTreeMap::new(),
+        retired_effective_height: None,
+        authority: None,
+        plan_id: ByteArray::new([7u8; 32]),
+    };
+    let d_reg = Chain::vetkd_master_readiness_digest(&chain.chain_id, &rec).unwrap();
+    chain
+        .apply_system_op(SystemOp::RegisterVetKdMaster {
+            master_record: rec,
+            readiness_signatures: sign_all(&d_reg, b"QTN-VETKD-MASTER-READY-SIG-V1"),
+        })
+        .unwrap();
+    chain
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
+        .unwrap();
+
+    let (alice, _, alice_sk) =
+        register_pq_account(&mut chain, &mut rng, "alice-lim", 20_000 * MICRO_QTN, MICRO_QTN);
+    let (bob, _, bob_sk) =
+        register_pq_account(&mut chain, &mut rng, "bob-lim", 20_000 * MICRO_QTN, MICRO_QTN);
+    for acct in [alice, bob] {
+        chain
+            .apply_system_op(SystemOp::FaucetCredit {
+                account: acct,
+                opening: None,
+                add_bond_uqtn: 0,
+                add_liquid_uqtn: 0,
+                add_gas: 50_000,
+            })
+            .unwrap();
+    }
+    chain.pending_system_ops.clear();
+    chain.threshold_accounting.vetkd_policy =
+        Some(rta_core::threshold::VetKdPolicy::at_height(1).unwrap());
+    chain.threshold_accounting.signed_genesis = true;
+    {
+        let st = chain
+            .committee_epochs
+            .get_mut(&ThresholdKeySlot::VetKd)
+            .unwrap();
+        for &(i, j) in [(1u32, 2u32), (1, 3), (2, 3), (1, 4), (2, 4), (3, 4)].iter() {
+            st.pair_versions.insert((i, j), 1);
+            st.pairwise_seed_commitments
+                .insert((i, j), ByteArray::new([1u8; 32]));
+        }
+    }
+    chain.threshold_accounting.ceremonies.insert(
+        ThresholdKeySlot::VetKd,
+        rta_core::threshold::CeremonyState {
+            active_epoch: 1,
+            sequence: 1,
+            passed_rotation: None,
+        },
+    );
+    let randao_seed = [0x77; 32];
+    let r0 = derive_randao_step(&randao_seed, &chain.chain_id, alice, 0).0;
+    let c0 = compute_randao_commit(&chain.chain_id, alice, 0, &r0);
+    chain.accounts.get_mut(&alice).unwrap().randao_commit = ByteArray::new(c0);
+
+    let seal_at = |c: &mut Chain,
+                   ts_ms: u64,
+                   sys_ops: Vec<SystemOp>,
+                   txs: Vec<rta_core::chain_kernel::SignedPasskeyTx>| {
+        let h = c.height + 1;
+        let randao = derive_randao_step(
+            &randao_seed,
+            &c.chain_id,
+            alice,
+            c.accounts[&alice].randao_nonce,
+        );
+        let prepared = c.prepare_simplex_block_with_randao(
+            alice,
+            h,
+            ts_ms,
+            h,
+            [h as u8; 32],
+            Some(randao),
+            sys_ops,
+            txs,
+        )?;
+        c.finalize_prepared_simplex_block(prepared, None)
+    };
+
+    // 1. Invalid `periods` (`0`, `13`, `37`) rejected cleanly without debiting Gas.
+    let (tpk0, _) = generate_transport_keypair(&mut rng);
+    let tpk0_id = compute_transport_key_id(&tpk0);
+    for bad_p in [0u8, 13u8] {
+        let n = chain.accounts[&alice].tx_nonce + 1;
+        let tx = sign_passkey_tx(
+            alice,
+            "alice-lim",
+            n,
+            SystemPrimitivePayload::RegisterVetKdTransportKey {
+                tpk: tpk0.clone(),
+                periods: bad_p,
+            },
+            Some(&alice_sk),
+            None,
+        );
+        let ts = chain.last_block_timestamp_ms + 2_000;
+        let err = seal_at(&mut chain, ts, vec![], vec![tx]).unwrap_err();
+        assert!(err.contains("INVALID_VETKD_TPK_PERIODS"), "{err}");
+    }
+    for bad_p in [0u8, 37u8] {
+        let n = chain.accounts[&alice].tx_nonce + 1;
+        let tx = sign_passkey_tx(
+            alice,
+            "alice-lim",
+            n,
+            SystemPrimitivePayload::ReserveVetKdUse {
+                master_key_id: ByteArray::new(k_id),
+                from_recovery: false,
+                periods: bad_p,
+            },
+            Some(&alice_sk),
+            None,
+        );
+        let ts = chain.last_block_timestamp_ms + 2_000;
+        let err = seal_at(&mut chain, ts, vec![], vec![tx]).unwrap_err();
+        assert!(err.contains("INVALID_VETKD_RESERVATION_PERIODS"), "{err}");
+    }
+
+    // 2. Per-account TPK cap (`16` succeeds, `17`th fails) + renewal horizon clamping + third-party
+    //    renewal quota ownership transfer + per-block automatic expiry reclamation + replay!
+    let mut alice_tpks = Vec::new();
+    let base_ts = chain.last_block_timestamp_ms + 10_000;
+    {
+        let mut batch = Vec::new();
+        let base_nonce = chain.accounts[&alice].tx_nonce;
+        for i in 0..MAX_ACCOUNT_REGISTERED_TPKS {
+            let (t, _) = if i == 0 {
+                (tpk0.clone(), ())
+            } else {
+                let (t, _) = generate_transport_keypair(&mut rng);
+                (t, ())
+            };
+            let periods = if i == 0 { 12u8 } else { 1u8 };
+            alice_tpks.push((compute_transport_key_id(&t), t.clone()));
+            batch.push(sign_passkey_tx(
+                alice,
+                "alice-lim",
+                base_nonce + 1 + i as u64,
+                SystemPrimitivePayload::RegisterVetKdTransportKey { tpk: t, periods },
+                Some(&alice_sk),
+                None,
+            ));
+        }
+        let gas_pre = chain.accounts[&alice].total_gas();
+        seal_at(&mut chain, base_ts, vec![], batch).unwrap();
+        let expected_gas =
+            12 * GAS_PER_TPK_PERIOD + (MAX_ACCOUNT_REGISTERED_TPKS as u64 - 1) * GAS_PER_TPK_PERIOD;
+        assert_eq!(gas_pre - chain.accounts[&alice].total_gas(), expected_gas);
+    }
+    // 17th distinct TPK for Alice MUST fail with `ACCOUNT_VETKD_TPK_LIMIT_REACHED`!
+    {
+        let (t17, _) = generate_transport_keypair(&mut rng);
+        let tx17 = sign_passkey_tx(
+            alice,
+            "alice-lim",
+            chain.accounts[&alice].tx_nonce + 1,
+            SystemPrimitivePayload::RegisterVetKdTransportKey {
+                tpk: t17.clone(),
+                periods: 1,
+            },
+            Some(&alice_sk),
+            None,
+        );
+        let err = seal_at(&mut chain, base_ts + 2_000, vec![], vec![tx17]).unwrap_err();
+        assert!(err.contains("ACCOUNT_VETKD_TPK_LIMIT_REACHED"), "{err}");
+
+        // Advance `0.4` period (`11.6` periods remaining on `tpk0`):
+        // - Renewing `tpk0` with `periods = 2` fails `VETKD_TPK_RENEWAL_EXCEEDS_MAX_HORIZON`;
+        // - Bob renewing `tpk0` with `periods = 1` succeeds, tops up `tpk0` to `now + 12` periods,
+        //   AND transfers quota ownership of `tpk0` to Bob, freeing 1 of Alice's 16 slots so Alice
+        //   can immediately register `t17`!
+        let ts_mid = base_ts + (VETKD_LIMIT_PERIOD_MS * 2) / 5;
+        let tx_over = sign_passkey_tx(
+            alice,
+            "alice-lim",
+            chain.accounts[&alice].tx_nonce + 1,
+            SystemPrimitivePayload::RegisterVetKdTransportKey {
+                tpk: tpk0.clone(),
+                periods: 2,
+            },
+            Some(&alice_sk),
+            None,
+        );
+        let err = seal_at(&mut chain, ts_mid, vec![], vec![tx_over]).unwrap_err();
+        assert!(
+            err.contains("VETKD_TPK_RENEWAL_EXCEEDS_MAX_HORIZON"),
+            "{err}"
+        );
+
+        let tx_bob_renew = sign_passkey_tx(
+            bob,
+            "bob-lim",
+            chain.accounts[&bob].tx_nonce + 1,
+            SystemPrimitivePayload::RegisterVetKdTransportKey {
+                tpk: tpk0.clone(),
+                periods: 1,
+            },
+            Some(&bob_sk),
+            None,
+        );
+        let tx_alice_17 = sign_passkey_tx(
+            alice,
+            "alice-lim",
+            chain.accounts[&alice].tx_nonce + 1,
+            SystemPrimitivePayload::RegisterVetKdTransportKey {
+                tpk: t17,
+                periods: 1,
+            },
+            Some(&alice_sk),
+            None,
+        );
+        seal_at(&mut chain, ts_mid, vec![], vec![tx_bob_renew, tx_alice_17]).unwrap();
+        match &chain.beacon_entries[&registered_tpk_state_key(&tpk0_id)] {
+            BeaconNamespaceEntry::RegisteredTransportKey {
+                owner,
+                expires_at_unix_ms,
+                ..
+            } => {
+                assert_eq!(*owner, bob);
+                assert_eq!(*expires_at_unix_ms, ts_mid + 12 * VETKD_LIMIT_PERIOD_MS);
+            }
+            other => panic!("unexpected entry: {other:?}"),
+        }
+    }
+
+    // Snapshot BEFORE the 1-period TPKs expire, seal the block at `base_ts + 1 period`, verify
+    // immediate reclamation + `UNKNOWN_TRANSPORT_KEY` on expired handle + deterministic replay!
+    let pre_tpk_expiry_snap = chain.export_ledger_snapshot();
+    let expired_tpk_id = alice_tpks[1].0;
+    assert!(chain
+        .beacon_entries
+        .contains_key(&registered_tpk_state_key(&expired_tpk_id)));
+    let expiry_ts = base_ts + VETKD_LIMIT_PERIOD_MS;
+    let (cleanup_blk, cleanup_delta) = seal_at(&mut chain, expiry_ts, vec![], vec![]).unwrap();
+    assert!(!chain
+        .beacon_entries
+        .contains_key(&registered_tpk_state_key(&expired_tpk_id)));
+    assert!(chain
+        .beacon_entries
+        .contains_key(&registered_tpk_state_key(&tpk0_id)));
+    let expected_root_after_cleanup = chain.v8_state_root();
+
+    // Replay the cleanup block via `StateDelta` reversible apply + rollback + full Simplex re-execution!
+    {
+        let mut replayer = build_headless_test_chain(0x5A5E_7711).0;
+        replayer
+            .restore_ledger_snapshot(pre_tpk_expiry_snap)
+            .unwrap();
+        let undo = replayer
+            .apply_state_delta_reversible(&cleanup_delta, cleanup_blk.header_hash(), None)
+            .unwrap();
+        assert_eq!(replayer.v8_state_root(), expected_root_after_cleanup);
+        undo.rollback(&mut replayer).unwrap();
+        assert!(replayer
+            .beacon_entries
+            .contains_key(&registered_tpk_state_key(&expired_tpk_id)));
+        let (replayed_blk, _) = seal_at(&mut replayer, expiry_ts, vec![], vec![]).unwrap();
+        assert_eq!(replayed_blk.block_state_root, cleanup_blk.block_state_root);
+        assert_eq!(replayed_blk.header_hash(), cleanup_blk.header_hash());
+    }
+    // Referencing the expired handle MUST fail with `UNKNOWN_TRANSPORT_KEY`!
+    {
+        let tx_use_expired = sign_passkey_tx(
+            alice,
+            "alice-lim",
+            chain.accounts[&alice].tx_nonce + 1,
+            SystemPrimitivePayload::DeriveVetKdByKey {
+                app_read_deps: vec![],
+                master_key_id: ByteArray::new(k_id),
+                scope: VetKdIdentityScope::AccountPrivate { owner: alice },
+                sub_identity: "expired-tpk".into(),
+                transport: TransportKeyRef::Registered {
+                    tpk_id: ByteArray::new(expired_tpk_id),
+                },
+            },
+            Some(&alice_sk),
+            None,
+        );
+        let err = seal_at(&mut chain, expiry_ts + 2_000, vec![], vec![tx_use_expired]).unwrap_err();
+        assert!(err.contains("UNKNOWN_TRANSPORT_KEY"), "{err}");
+    }
+
+    // 3. Multi-slot reservations (`0..8`, 36-period 3-year horizon), earliest-expiring idle slot
+    //    selection, AND both 0-attempt order settlements (before vs after slot expiry)!
+    let res_start_ts = chain.last_block_timestamp_ms + 2_000;
+    {
+        // Slot 0: 36 periods (3 years); Slot 1: 1 period; Slots 2..8: 2 periods -> 8 slots total.
+        let mut batch = Vec::new();
+        let base_n = chain.accounts[&alice].tx_nonce;
+        let periods_list = [36u8, 1, 2, 2, 2, 2, 2, 2];
+        assert_eq!(periods_list.len(), MAX_RESERVATION_SLOTS_PER_ACCOUNT);
+        for (idx, &p) in periods_list.iter().enumerate() {
+            batch.push(sign_passkey_tx(
+                alice,
+                "alice-lim",
+                base_n + 1 + idx as u64,
+                SystemPrimitivePayload::ReserveVetKdUse {
+                    master_key_id: ByteArray::new(k_id),
+                    from_recovery: false,
+                    periods: p,
+                },
+                Some(&alice_sk),
+                None,
+            ));
+        }
+        let gas_pre = chain.accounts[&alice].total_gas();
+        seal_at(&mut chain, res_start_ts, vec![], batch).unwrap();
+        let total_p: u64 = periods_list.iter().map(|&p| u64::from(p)).sum();
+        assert_eq!(
+            gas_pre - chain.accounts[&alice].total_gas(),
+            total_p * GAS_PER_RESERVATION_PERIOD
+        );
+        assert_eq!(chain.vetkd_masters[&k_id].budget.targeted, 40);
+
+        // 9th slot for `(k_id, alice)` MUST fail with `ACCOUNT_VETKD_RESERVATION_SLOTS_FULL`!
+        let tx9 = sign_passkey_tx(
+            alice,
+            "alice-lim",
+            chain.accounts[&alice].tx_nonce + 1,
+            SystemPrimitivePayload::ReserveVetKdUse {
+                master_key_id: ByteArray::new(k_id),
+                from_recovery: false,
+                periods: 1,
+            },
+            Some(&alice_sk),
+            None,
+        );
+        let err = seal_at(&mut chain, res_start_ts + 2_000, vec![], vec![tx9]).unwrap_err();
+        assert!(err.contains("ACCOUNT_VETKD_RESERVATION_SLOTS_FULL"), "{err}");
+    }
+
+    // Submit private `DeriveVetKdByKey` using `tpk0_id` (12-period live handle): MUST select
+    // `slot_id == 1` (1-period earliest expiry) rather than `slot_id == 0` (36-period)!
+    {
+        let tx_d1 = sign_passkey_tx(
+            alice,
+            "alice-lim",
+            chain.accounts[&alice].tx_nonce + 1,
+            SystemPrimitivePayload::DeriveVetKdByKey {
+                app_read_deps: vec![],
+                master_key_id: ByteArray::new(k_id),
+                scope: VetKdIdentityScope::AccountPrivate { owner: alice },
+                sub_identity: "order-unexpired-close".into(),
+                transport: TransportKeyRef::Registered {
+                    tpk_id: ByteArray::new(tpk0_id),
+                },
+            },
+            Some(&alice_sk),
+            None,
+        );
+        seal_at(&mut chain, res_start_ts + 4_000, vec![], vec![tx_d1]).unwrap();
+        assert_eq!(chain.vetkd_masters[&k_id].budget.targeted, 35);
+        assert_eq!(chain.vetkd_masters[&k_id].budget.pending, 5);
+        let exp_h = chain.pending_syscalls[0]
+            .execution()
+            .unwrap()
+            .context
+            .expires_at_height;
+        assert_eq!(
+            chain.pending_syscalls[0].execution().unwrap().registered_hold,
+            Some(rta_core::threshold::RegisteredHold::Targeted {
+                slot: 1,
+                from_recovery: false,
+            })
+        );
+        // Case A: Advance height past `exp_h` BEFORE `slot 1`'s 30-day timestamp expires ->
+        // 0-attempt order settlement MUST restore `slot 1` to `in_use = false` and `targeted == 40`!
+        while chain.height <= exp_h {
+            let next_ts = chain.last_block_timestamp_ms + 2_000;
+            seal_at(&mut chain, next_ts, vec![], vec![]).unwrap();
+        }
+        assert!(chain.pending_syscalls.is_empty());
+        assert_eq!(chain.vetkd_masters[&k_id].budget.targeted, 40);
+        assert_eq!(chain.vetkd_masters[&k_id].budget.pending, 0);
+
+        // Case B: Re-claim `slot 1` right before its 30-day deadline, then let the order expire
+        // AFTER `res_start_ts + VETKD_LIMIT_PERIOD_MS` -> 0-attempt order settlement MUST delete
+        // `slot 1` and return all 5 attempts to `Free` (`targeted == 35`, 7 slots left)!
+        let free_before_claim = chain.vetkd_masters[&k_id].budget.free().unwrap();
+        let tx_d2 = sign_passkey_tx(
+            alice,
+            "alice-lim",
+            chain.accounts[&alice].tx_nonce + 1,
+            SystemPrimitivePayload::DeriveVetKdByKey {
+                app_read_deps: vec![],
+                master_key_id: ByteArray::new(k_id),
+                scope: VetKdIdentityScope::AccountPrivate { owner: alice },
+                sub_identity: "order-expired-close".into(),
+                transport: TransportKeyRef::Registered {
+                    tpk_id: ByteArray::new(tpk0_id),
+                },
+            },
+            Some(&alice_sk),
+            None,
+        );
+        seal_at(
+            &mut chain,
+            res_start_ts + VETKD_LIMIT_PERIOD_MS - 10_000,
+            vec![],
+            vec![tx_d2],
+        )
+        .unwrap();
+        let exp_h2 = chain.pending_syscalls[0]
+            .execution()
+            .unwrap()
+            .context
+            .expires_at_height;
+        while chain.height <= exp_h2 {
+            let next_ts = (chain.last_block_timestamp_ms + 5_000)
+                .max(res_start_ts + VETKD_LIMIT_PERIOD_MS + 1_000);
+            seal_at(&mut chain, next_ts, vec![], vec![]).unwrap();
+        }
+        assert!(chain.pending_syscalls.is_empty());
+        assert_eq!(chain.vetkd_masters[&k_id].budget.targeted, 35);
+        assert_eq!(
+            chain.vetkd_masters[&k_id].budget.free().unwrap(),
+            free_before_claim + 5
+        );
+    }
+
+    // 4. Transition `k_id` to `ExtractOnly`:
+    //    - Lingering `targeted_free == 35` does NOT block `from_recovery = true` reservations,
+    //      even when `recovery` is shrunk to `10` (`< targeted_free == 35`)!
+    //    - Half-pool cap on `Recovery` (`recovery == 10` -> 1st `from_recovery` reservation succeeds
+    //      leaving `recovery == 5 == targeted_recovery`; 2nd fails `VETKD_RESERVATION_POOL_CAP_EXCEEDED`)!
+    //    - When Alice's 2-period `Active`-phase slots (`6 × 5 = 30` attempts) expire during
+    //      `ExtractOnly`, they merge into `Recovery` (`+30`, zero dead capacity in `Free`!)!
+    //    - Transitioning `k_id` to `Retired` after `sunset_height` immediately purges all remaining
+    //      reservations (`slot 0` 36-period & Bob's recovery slot) and sets `targeted = 0`!
+    let sunset_h = chain.height + 20;
+    {
+        let h_eo = chain.height + 1;
+        let d_eo = Chain::vetkd_master_status_transition_digest(
+            &chain.chain_id,
+            &k_id,
+            MasterLifecycleStatus::ExtractOnly {
+                sunset_height: sunset_h,
+            },
+            h_eo,
+        )
+        .unwrap();
+        let op_eo = SystemOp::TransitionVetKdMasterStatus {
+            target_master_key_id: ByteArray::new(k_id),
+            new_status: MasterLifecycleStatus::ExtractOnly {
+                sunset_height: sunset_h,
+            },
+            height: h_eo,
+            readiness_signatures: sign_all(&d_eo, b"QTN-VETKD-MASTER-STATUS-SIG-V1"),
+        };
+        let ts = chain.last_block_timestamp_ms + 2_000;
+        seal_at(&mut chain, ts, vec![op_eo], vec![]).unwrap();
+    }
+    {
+        // Shrink `recovery` to `10` while keeping budget accounting exact (`used` + `epoch_slots_used`).
+        let m = chain.vetkd_masters.get_mut(&k_id).unwrap();
+        let drain_r = m.budget.recovery - 10;
+        m.budget.recovery = 10;
+        m.budget.used += drain_r;
+        m.epoch_slots_used.insert(1, drain_r);
+        m.epoch_pool_capacity.insert(1, drain_r + 64);
+        assert_eq!(m.budget.targeted_free(), 35);
+        assert_eq!(m.budget.recovery, 10);
+    }
+    // Bob reserves 1 recovery slot (`5` out of `10` < `targeted_free == 35`!) -> succeeds;
+    // Bob's 2nd recovery slot fails `VETKD_RESERVATION_POOL_CAP_EXCEEDED`!
+    {
+        let tx_r1 = sign_passkey_tx(
+            bob,
+            "bob-lim",
+            chain.accounts[&bob].tx_nonce + 1,
+            SystemPrimitivePayload::ReserveVetKdUse {
+                master_key_id: ByteArray::new(k_id),
+                from_recovery: true,
+                periods: 6,
+            },
+            Some(&bob_sk),
+            None,
+        );
+        let ts = chain.last_block_timestamp_ms + 2_000;
+        seal_at(&mut chain, ts, vec![], vec![tx_r1]).unwrap();
+        assert_eq!(chain.vetkd_masters[&k_id].budget.recovery, 5);
+        assert_eq!(chain.vetkd_masters[&k_id].budget.targeted_recovery, 5);
+        assert_eq!(chain.vetkd_masters[&k_id].budget.targeted, 40);
+
+        let tx_r2 = sign_passkey_tx(
+            bob,
+            "bob-lim",
+            chain.accounts[&bob].tx_nonce + 1,
+            SystemPrimitivePayload::ReserveVetKdUse {
+                master_key_id: ByteArray::new(k_id),
+                from_recovery: true,
+                periods: 1,
+            },
+            Some(&bob_sk),
+            None,
+        );
+        let err = seal_at(&mut chain, ts + 2_000, vec![], vec![tx_r2]).unwrap_err();
+        assert!(
+            err.contains("VETKD_RESERVATION_POOL_CAP_EXCEEDED"),
+            "{err}"
+        );
+    }
+
+    // Advance timestamp past `res_start_ts + 2 * VETKD_LIMIT_PERIOD_MS`: Alice's 6 two-period
+    // `Active`-phase slots (`30` attempts) expire while `k_id` is `ExtractOnly` -> all `30` attempts
+    // MUST return to `Recovery` (`5 + 30 == 35`), NOT dead `Free`!
+    let free_eo_before = chain.vetkd_masters[&k_id].budget.free().unwrap();
+    seal_at(
+        &mut chain,
+        res_start_ts + 2 * VETKD_LIMIT_PERIOD_MS + 2_000,
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    assert_eq!(
+        chain.vetkd_masters[&k_id].budget.free().unwrap(),
+        free_eo_before
+    );
+    assert_eq!(chain.vetkd_masters[&k_id].budget.recovery, 35);
+    // Remaining targeted: Alice's 36-period `slot 0` (`5` free-targeted) + Bob's 6-period recovery slot (`5` recovery-targeted) == `10`.
+    assert_eq!(chain.vetkd_masters[&k_id].budget.targeted, 10);
+    assert_eq!(chain.vetkd_masters[&k_id].budget.targeted_recovery, 5);
+
+    // Advance height to `sunset_h` and retire `k_id`: remaining reservations for BOTH Alice and Bob
+    // MUST be purged in the retirement block and `targeted` / `targeted_recovery` zeroed!
+    while chain.height + 1 < sunset_h {
+        let ts = chain.last_block_timestamp_ms + 2_000;
+        seal_at(&mut chain, ts, vec![], vec![]).unwrap();
+    }
+    let h_ret = chain.height + 1;
+    let d_ret = Chain::vetkd_master_status_transition_digest(
+        &chain.chain_id,
+        &k_id,
+        MasterLifecycleStatus::Retired {
+            retired_height: h_ret,
+        },
+        h_ret,
+    )
+    .unwrap();
+    let op_ret = SystemOp::TransitionVetKdMasterStatus {
+        target_master_key_id: ByteArray::new(k_id),
+        new_status: MasterLifecycleStatus::Retired {
+            retired_height: h_ret,
+        },
+        height: h_ret,
+        readiness_signatures: sign_all(&d_ret, b"QTN-VETKD-MASTER-STATUS-SIG-V1"),
+    };
+    let ts_ret = chain.last_block_timestamp_ms + 2_000;
+    seal_at(&mut chain, ts_ret, vec![op_ret], vec![]).unwrap();
+    assert!(!chain
+        .beacon_entries
+        .contains_key(&vetkd_reservation_state_key(&k_id, &alice)));
+    assert!(!chain
+        .beacon_entries
+        .contains_key(&vetkd_reservation_state_key(&k_id, &bob)));
+    assert_eq!(chain.vetkd_masters[&k_id].budget.targeted, 0);
+    assert_eq!(chain.vetkd_masters[&k_id].budget.targeted_recovery, 0);
+
+    // Final snapshot round-trip verifies all budget, queue, and derived index invariants!
+    let final_snap = chain.export_ledger_snapshot();
+    chain.restore_ledger_snapshot(final_snap).unwrap();
 }

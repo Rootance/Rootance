@@ -66,9 +66,17 @@ impl FeePlan {
             | SystemPrimitivePayload::SubmitVetKdDisputeProof { .. }
             | SystemPrimitivePayload::FinalizeVetKdChallenge { .. }
             | SystemPrimitivePayload::AnchorTimestampDigest { .. } => GAS_COST_LIGHT_STATE,
-            SystemPrimitivePayload::RegisterVetKdTransportKey { .. }
-            | SystemPrimitivePayload::ReserveVetKdUse { .. } => {
-                crate::pq_vetkd::lifecycle::BASE_ENQUEUE_GAS
+            SystemPrimitivePayload::RegisterVetKdTransportKey { periods, .. } => {
+                if !(1..=crate::pq_vetkd::lifecycle::MAX_TPK_PERIODS).contains(periods) {
+                    return Err("INVALID_VETKD_TPK_PERIODS".into());
+                }
+                crate::pq_vetkd::lifecycle::GAS_PER_TPK_PERIOD * u64::from(*periods)
+            }
+            SystemPrimitivePayload::ReserveVetKdUse { periods, .. } => {
+                if !(1..=crate::pq_vetkd::lifecycle::MAX_RESERVATION_PERIODS).contains(periods) {
+                    return Err("INVALID_VETKD_RESERVATION_PERIODS".into());
+                }
+                crate::pq_vetkd::lifecycle::GAS_PER_RESERVATION_PERIOD * u64::from(*periods)
             }
             SystemPrimitivePayload::SubmitBeaconSeed { .. } => GAS_COST_BEACON_SEED,
             SystemPrimitivePayload::RegisterMtcCert { shortlived, .. } => {

@@ -444,6 +444,14 @@ pub struct Chain {
     pub beacon_buffer: BTreeMap<(u64, AccountId), BeaconSeedCommitmentRecord>,
     /// Permanent beacon records and dACME checkpoints retained for the attestation TTL.
     pub beacon_entries: BTreeMap<Hash256, BeaconNamespaceEntry>,
+    /// Derived sorted `(expires_at_coord, tpk_id)` index for O(k log N) per-block TPK reclamation and O(1) global cap checks.
+    pub(crate) tpk_expiries: BTreeSet<(u64, Hash256)>,
+    /// Derived `(owner, tpk_id)` index for O(log N + 16) per-account TPK cap checks.
+    pub(crate) account_tpks: BTreeSet<(AccountId, Hash256)>,
+    /// Derived sorted `(expires_at_coord, master_key_id, owner, slot_id)` index of idle reservation slots.
+    pub(crate) vetkd_slot_expiries: BTreeSet<(u64, Hash256, AccountId, u8)>,
+    /// Derived `(master_key_id, owner)` index for immediate O(m log N) reservation cleanup when a master retires.
+    pub(crate) vetkd_master_reservations: BTreeSet<(Hash256, AccountId)>,
     /// Active ephemeral threshold RLWE-PKE `StrongBeacon` batch ID (Phase 4A, zero MP12 usage).
     pub active_beacon_batch_id: Option<u64>,
     /// Bounded on-chain multi-master `PQ-vetKD` registry (`NS_VETKD_KEY`, `<= 16` live masters; Phase 5).
@@ -595,6 +603,10 @@ impl Chain {
             active_beacon_round_start_slot: 0,
             beacon_buffer: BTreeMap::new(),
             beacon_entries: BTreeMap::new(),
+            tpk_expiries: BTreeSet::new(),
+            account_tpks: BTreeSet::new(),
+            vetkd_slot_expiries: BTreeSet::new(),
+            vetkd_master_reservations: BTreeSet::new(),
             active_beacon_batch_id: None,
             vetkd_masters: BTreeMap::new(),
             qvsp: None,
@@ -1657,6 +1669,10 @@ struct Stage4OverlayUndo {
     beacon_buffer_undo:
         crate::mtc_plants::OverlayMapDelta<(u64, AccountId), BeaconSeedCommitmentRecord>,
     beacon_entries_undo: crate::mtc_plants::OverlayMapDelta<Hash256, BeaconNamespaceEntry>,
+    tpk_expiries_undo: crate::mtc_plants::OverlaySetDelta<(u64, Hash256)>,
+    account_tpks_undo: crate::mtc_plants::OverlaySetDelta<(AccountId, Hash256)>,
+    vetkd_slot_expiries_undo: crate::mtc_plants::OverlaySetDelta<(u64, Hash256, AccountId, u8)>,
+    vetkd_master_reservations_undo: crate::mtc_plants::OverlaySetDelta<(Hash256, AccountId)>,
     prev_fast_beacon: Hash256,
     prev_latest_strong_beacon: Hash256,
     prev_latest_strong_beacon_round: u64,
@@ -1706,6 +1722,12 @@ impl Stage4OverlayUndo {
         self.rewards_undo.rollback(&mut c.staking_rewards);
         self.beacon_buffer_undo.apply(&mut c.beacon_buffer);
         self.beacon_entries_undo.apply(&mut c.beacon_entries);
+        self.tpk_expiries_undo.apply(&mut c.tpk_expiries);
+        self.account_tpks_undo.apply(&mut c.account_tpks);
+        self.vetkd_slot_expiries_undo
+            .apply(&mut c.vetkd_slot_expiries);
+        self.vetkd_master_reservations_undo
+            .apply(&mut c.vetkd_master_reservations);
         c.fast_beacon = self.prev_fast_beacon;
         c.latest_strong_beacon = self.prev_latest_strong_beacon;
         c.latest_strong_beacon_round = self.prev_latest_strong_beacon_round;
@@ -1934,14 +1956,11 @@ impl SimplexStateUndo {
             }
         }
         for (k, opt) in self.prev_beacon_entries {
-            match opt {
-                Some(entry) => {
-                    c.beacon_entries.insert(k, entry);
-                }
-                None => {
-                    c.beacon_entries.remove(&k);
-                }
-            }
+            let old = match &opt {
+                Some(entry) => c.beacon_entries.insert(k, entry.clone()),
+                None => c.beacon_entries.remove(&k),
+            };
+            c.sync_vetkd_limit_entry(old.as_ref(), opt.as_ref());
         }
         if let Some(pks) = self.prev_dacme_roster {
             c.dacme_attestor_pks = pks;

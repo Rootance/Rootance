@@ -19,7 +19,12 @@ pub enum RegisteredHold {
     Recovery,
     Scheduled,
     Pooled,
-    Targeted,
+    Targeted {
+        #[cbor(key = 1)]
+        slot: u8,
+        #[cbor(key = 2)]
+        from_recovery: bool,
+    },
 }
 
 impl RegisteredHold {
@@ -29,33 +34,38 @@ impl RegisteredHold {
             Self::NewIdentity => Source::NewIdentity,
             Self::Recovery => Source::Recovery,
             Self::Scheduled | Self::Pooled => Source::Scheduled,
-            Self::Targeted => Source::Targeted,
+            Self::Targeted {
+                from_recovery: false,
+                ..
+            } => Source::Targeted,
+            Self::Targeted {
+                from_recovery: true,
+                ..
+            } => Source::TargetedRecovery,
         }
     }
 
     pub(crate) fn release(
         self,
         budget: &mut MasterBudget,
+        purpose: Purpose,
         status: MasterLifecycleStatus,
         unused: u64,
         zero: bool,
+        slot_expired: bool,
     ) -> Result<(), String> {
         if self == Self::Pooled {
             return budget.release_pooled_scheduled(unused, zero, zero);
         }
         let source = self.source();
-        let destination = match source {
-            Source::NewIdentity if status != MasterLifecycleStatus::Active => Source::Recovery,
-            Source::NewIdentity => Source::Free,
-            Source::Scheduled if !zero => Source::Free,
-            Source::Targeted if !zero => {
-                if status != MasterLifecycleStatus::Active {
-                    Source::Recovery
-                } else {
-                    Source::Free
-                }
+        let destination = match self {
+            Self::NewIdentity if status != MasterLifecycleStatus::Active => Source::Recovery,
+            Self::NewIdentity => Source::Free,
+            Self::Scheduled if !zero => Source::Free,
+            Self::Targeted { from_recovery, .. } if !zero || slot_expired => {
+                MasterBudget::unreserved_return_source(purpose, status, from_recovery)
             }
-            other => other,
+            _ => source,
         };
         budget.release(source, destination, unused)
     }
@@ -65,16 +75,18 @@ impl RegisteredHold {
     pub(crate) fn probe_release(
         self,
         budget: &mut MasterBudget,
+        purpose: Purpose,
         status: MasterLifecycleStatus,
         remaining: u64,
+        slot_expired: bool,
         waiting: Self,
     ) -> Result<(), String> {
         let zero = remaining == ATTEMPTS;
         if zero && self == Self::Scheduled && waiting == Self::Free {
             budget.authorize(Source::Scheduled)?;
-            self.release(budget, status, remaining - 1, false)
+            self.release(budget, purpose, status, remaining - 1, false, false)
         } else {
-            self.release(budget, status, remaining, zero)
+            self.release(budget, purpose, status, remaining, zero, slot_expired)
         }
     }
 
@@ -313,13 +325,19 @@ impl VetKdMasterRecord {
         Ok(RegisteredHold::Free)
     }
 
-    pub(crate) fn settle_order(&mut self, e: &PendingSyscallEntry) -> Result<(), String> {
+    pub(crate) fn settle_order(
+        &mut self,
+        e: &PendingSyscallEntry,
+        slot_expired: bool,
+    ) -> Result<(), String> {
         let hold = e.registered_hold.ok_or("missing registered hold")?;
         hold.release(
             &mut self.budget,
+            self.purpose,
             self.status,
             e.remaining()?,
             e.next_attempt == 0,
+            slot_expired,
         )
     }
 
@@ -361,7 +379,10 @@ pub(crate) fn verify_registered_queue<'a>(
         };
         if b.key_id != rec.master_key_id
             || rec.invalid_epoch_capacities()
-            || (is_retired && !rec.prior_anchor_generations.is_empty())
+            || (is_retired
+                && (!rec.prior_anchor_generations.is_empty()
+                    || b.targeted != 0
+                    || b.targeted_recovery != 0))
             || (!is_retired
                 && rec.prior_anchor_generations.iter().any(|(&cap, anchors)| {
                     cap >= rec.pool_capacity()
@@ -398,7 +419,15 @@ pub(crate) fn verify_registered_queue<'a>(
             RegisteredHold::Scheduled => {
                 matches!(rec.purpose, Purpose::Utc { .. } | Purpose::Beacon { .. })
             }
-            RegisteredHold::Targeted => !matches!(rec.purpose, Purpose::Beacon { .. }),
+            RegisteredHold::Targeted {
+                slot,
+                from_recovery,
+            } => {
+                !matches!(rec.purpose, Purpose::Beacon { .. })
+                    && usize::from(slot)
+                        < crate::pq_vetkd::lifecycle::MAX_RESERVATION_SLOTS_PER_ACCOUNT
+                    && (!from_recovery || rec.purpose == Purpose::Identity)
+            }
         };
         if !valid_source
             || matches!(rec.status, MasterLifecycleStatus::Retired { .. })
@@ -765,15 +794,17 @@ mod tests {
 
     #[test]
     fn scheduled_probe_only_releases_unused_attempts_after_first_success() {
-        let mut b =
-            MasterBudget::prepare([3; 32].into(), Purpose::Utc { first_year: 2029 }).unwrap();
+        let purpose = Purpose::Utc { first_year: 2029 };
+        let mut b = MasterBudget::prepare([3; 32].into(), purpose).unwrap();
         let before = b.free().unwrap();
         RegisteredHold::Scheduled.hold(&mut b).unwrap();
         RegisteredHold::Scheduled
             .probe_release(
                 &mut b,
+                purpose,
                 MasterLifecycleStatus::Active,
                 ATTEMPTS,
+                false,
                 RegisteredHold::Free,
             )
             .unwrap();

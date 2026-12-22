@@ -24,6 +24,10 @@ ledger_maps! {
     identities: OverlayMap<'a, String, IdentityRegistration>,
     beacon_buffer: OverlayMap<'a, (u64, AccountId), BeaconSeedCommitmentRecord>,
     beacon_entries: OverlayMap<'a, Hash256, BeaconNamespaceEntry>,
+    tpk_expiries: OverlaySet<'a, (u64, Hash256)>,
+    account_tpks: OverlaySet<'a, (AccountId, Hash256)>,
+    vetkd_slot_expiries: OverlaySet<'a, (u64, Hash256, AccountId, u8)>,
+    vetkd_master_reservations: OverlaySet<'a, (Hash256, AccountId)>,
     used_dacme: OverlayMap<'a, Hash256, u64>,
     l2_signers: OverlayMap<'a, AccountId, L2SignerRegistration>,
     committee_epochs: OverlayMap<'a, ThresholdKeySlot, CommitteeEpochState>,
@@ -33,6 +37,197 @@ ledger_maps! {
     stake: OverlayMap<'a, StakeKey, StakeRow>,
     apps: OverlayMap<'a, Hash256, crate::qvsp::AppValue>,
     reserve_votes: OverlayMap<'a, AccountId, u64>,
+}
+
+impl LedgerMaps<'_> {
+    #[inline]
+    pub(crate) fn account_tpk_count(&self, owner: AccountId) -> usize {
+        self.account_tpks
+            .count_range((owner, [0u8; 32])..=(owner, [0xffu8; 32]))
+    }
+
+    /// Atomically updates a `RegisteredTransportKey` or `VetKdUseReservation` in `beacon_entries`
+    /// while keeping all four derived limit/expiry `OverlaySet`s strictly aligned across savepoints.
+    pub(crate) fn put_vetkd_limit_entry(
+        &mut self,
+        key: Hash256,
+        next: Option<BeaconNamespaceEntry>,
+    ) {
+        let old = self.beacon_entries.get(&key).cloned();
+        match &old {
+            Some(BeaconNamespaceEntry::RegisteredTransportKey {
+                tpk_id,
+                owner,
+                expires_at_unix_ms,
+                ..
+            }) => {
+                self.tpk_expiries.remove(&(*expires_at_unix_ms, **tpk_id));
+                self.account_tpks.remove(&(*owner, **tpk_id));
+            }
+            Some(BeaconNamespaceEntry::VetKdUseReservation {
+                master_key_id,
+                owner,
+                slots,
+            }) => {
+                self.vetkd_master_reservations
+                    .remove(&(**master_key_id, *owner));
+                for s in slots {
+                    if !s.in_use {
+                        self.vetkd_slot_expiries.remove(&(
+                            s.expires_at_unix_ms,
+                            **master_key_id,
+                            *owner,
+                            s.slot_id,
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+        match next {
+            Some(entry) => {
+                match &entry {
+                    BeaconNamespaceEntry::RegisteredTransportKey {
+                        tpk_id,
+                        owner,
+                        expires_at_unix_ms,
+                        ..
+                    } => {
+                        self.tpk_expiries.insert((*expires_at_unix_ms, **tpk_id));
+                        self.account_tpks.insert((*owner, **tpk_id));
+                    }
+                    BeaconNamespaceEntry::VetKdUseReservation {
+                        master_key_id,
+                        owner,
+                        slots,
+                    } if !slots.is_empty() => {
+                        self.vetkd_master_reservations
+                            .insert((**master_key_id, *owner));
+                        for s in slots {
+                            if !s.in_use {
+                                self.vetkd_slot_expiries.insert((
+                                    s.expires_at_unix_ms,
+                                    **master_key_id,
+                                    *owner,
+                                    s.slot_id,
+                                ));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                self.beacon_entries.insert(key, entry);
+            }
+            None => {
+                self.beacon_entries.remove(&key);
+            }
+        }
+    }
+
+    /// Settles the per-account reservation slot (if `e.registered_hold` is `Targeted`) at `now_coord`
+    /// and returns `slot_expired` for [`VetKdMasterRecord::settle_order`].
+    pub(super) fn settle_reservation_slot_for_order(
+        &mut self,
+        call: &QueuedThresholdSyscall,
+        e: &crate::threshold::PendingSyscallEntry,
+        now_coord: u64,
+        dirty_beacon: &mut BTreeSet<Hash256>,
+    ) -> bool {
+        let Some(crate::threshold::RegisteredHold::Targeted { slot, .. }) = e.registered_hold
+        else {
+            return false;
+        };
+        let owner = call.caller_account();
+        let key = crate::state_delta::vetkd_reservation_state_key(&e.context.key_id, &owner);
+        let Some(BeaconNamespaceEntry::VetKdUseReservation {
+            master_key_id,
+            owner: rec_owner,
+            slots,
+        }) = self.beacon_entries.get(&key).cloned()
+        else {
+            return true;
+        };
+        let mut next_slots = slots;
+        let mut slot_expired = true;
+        if let Some(pos) = next_slots.iter().position(|s| s.slot_id == slot) {
+            let exp = next_slots[pos].expires_at_unix_ms <= now_coord;
+            slot_expired = exp;
+            if e.next_attempt == 0 && !exp {
+                next_slots[pos].in_use = false;
+            } else {
+                next_slots.remove(pos);
+            }
+        }
+        let next_entry =
+            (!next_slots.is_empty()).then_some(BeaconNamespaceEntry::VetKdUseReservation {
+                master_key_id,
+                owner: rec_owner,
+                slots: next_slots,
+            });
+        self.put_vetkd_limit_entry(key, next_entry);
+        dirty_beacon.insert(key);
+        slot_expired
+    }
+
+    /// Reclaims all `RegisteredTransportKey` and idle `VetKdReservationSlot` entries with
+    /// `expires_at_unix_ms <= now_coord` in `O(k log N)` at the start of Stage 1 block execution.
+    pub(super) fn expire_vetkd_limits_at_block_start(
+        &mut self,
+        now_coord: u64,
+        tx_dirty: &mut DirtyStateTracker,
+    ) -> Result<(), String> {
+        let due_tpks = self
+            .tpk_expiries
+            .collect_range(..=(now_coord, [0xffu8; 32]));
+        for (_, tpk_id) in due_tpks {
+            let key = crate::state_delta::registered_tpk_state_key(&tpk_id);
+            self.put_vetkd_limit_entry(key, None);
+            tx_dirty.beacon_entries.insert(key);
+        }
+
+        let due_slots = self.vetkd_slot_expiries.collect_range(
+            ..=(
+                now_coord,
+                [0xffu8; 32],
+                AccountId::MAX,
+                u8::MAX,
+            ),
+        );
+        for (_, master_id, owner, slot_id) in due_slots {
+            let res_key = crate::state_delta::vetkd_reservation_state_key(&master_id, &owner);
+            let Some(BeaconNamespaceEntry::VetKdUseReservation {
+                master_key_id,
+                owner: rec_owner,
+                mut slots,
+            }) = self.beacon_entries.get(&res_key).cloned()
+            else {
+                continue;
+            };
+            let Some(pos) = slots
+                .iter()
+                .position(|s| s.slot_id == slot_id && !s.in_use && s.expires_at_unix_ms <= now_coord)
+            else {
+                continue;
+            };
+            let removed = slots.remove(pos);
+            let rec = self
+                .masters
+                .get_mut(&master_id)
+                .ok_or("UNKNOWN_VETKD_MASTER")?;
+            rec.budget
+                .unreserve(removed.from_recovery, rec.purpose, rec.status)?;
+            tx_dirty.vetkd_masters.insert(master_id);
+            let next_entry =
+                (!slots.is_empty()).then_some(BeaconNamespaceEntry::VetKdUseReservation {
+                    master_key_id,
+                    owner: rec_owner,
+                    slots,
+                });
+            self.put_vetkd_limit_entry(res_key, next_entry);
+            tx_dirty.beacon_entries.insert(res_key);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default, Clone, Copy)]

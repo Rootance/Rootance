@@ -163,13 +163,19 @@ pub(in crate::acme_server) fn derive(
             Ok(keyed) => {
                 let chain_id = st.chain.chain_id.clone();
                 let k0_id = *st.chain.threshold_accounting.master.master_key_id;
+                let (now_coord, _) = crate::pq_vetkd::lifecycle::vetkd_limit_coordinate(
+                    st.chain.genesis_unix_ms != 0,
+                    st.chain.height,
+                    st.chain.last_block_timestamp_ms,
+                );
                 let res = keyed.resolve_with(&chain_id, &k0_id, |tpk_id| {
                     let key = crate::state_delta::registered_tpk_state_key(tpk_id);
                     match st.chain.beacon_entries.get(&key) {
                         Some(crate::state_delta::BeaconNamespaceEntry::RegisteredTransportKey {
                             tpk,
+                            expires_at_unix_ms,
                             ..
-                        }) => Some((**tpk).clone()),
+                        }) if *expires_at_unix_ms > now_coord => Some((**tpk).clone()),
                         _ => None,
                     }
                 });
@@ -1087,8 +1093,23 @@ pub(in crate::acme_server) fn derive_status(
             );
         }
         Some(Err(Some((code, kind, detail)))) => {
-            let mut st = shared_state.lock().unwrap();
-            send_acme_problem(stream, &mut st, code, kind, &detail);
+            let problem = serde_json::to_vec_pretty(&json!({
+                "type": kind,
+                "detail": detail,
+                "status": code,
+            }))
+            .unwrap();
+            write_http_response(
+                stream,
+                code,
+                "Error",
+                "application/problem+json",
+                &[
+                    ("Cache-Control", "no-store".to_string()),
+                    ("Location", poll_url),
+                ],
+                &problem,
+            );
         }
         Some(Err(None)) => {
             let pending = serde_json::to_vec(&json!({

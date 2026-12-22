@@ -219,12 +219,43 @@ impl Purpose {
     }
 }
 
+/// 30-day billing & expiration period in BFT wall-clock milliseconds (`genesis_unix_ms > 0`).
+pub const VETKD_LIMIT_PERIOD_MS: u64 = 30 * 86_400 * 1_000;
+/// 30-day billing & expiration period in 2-second block heights on clockless test chains (`genesis_unix_ms == 0`).
+pub const VETKD_LIMIT_PERIOD_BLOCKS: u64 = 30 * 43_200;
+/// Maximum billing periods (`30..=360` days) for `RegisterVetKdTransportKey`.
+pub const MAX_TPK_PERIODS: u8 = 12;
+/// Maximum billing periods (`30..=1,080` days, covering 3-year exact-second UTC timelocks) for `ReserveVetKdUse`.
+pub const MAX_RESERVATION_PERIODS: u8 = 36;
+/// Gas cost per 30-day period for `RegisterVetKdTransportKey` (`84.6 KiB` Ring-LWE transport key).
+pub const GAS_PER_TPK_PERIOD: u64 = 50;
+/// Gas cost per 30-day period for `ReserveVetKdUse` (one 5-attempt slot).
+pub const GAS_PER_RESERVATION_PERIOD: u64 = 10;
+/// Chain-wide active `RegisteredTransportKey` cap (`~85 MiB` worst-case resident memory).
+pub const MAX_ACTIVE_REGISTERED_TPKS: usize = 1_024;
+/// Per-account active `RegisteredTransportKey` cap.
+pub const MAX_ACCOUNT_REGISTERED_TPKS: usize = 16;
+/// Maximum concurrent reservation slots (`0..8`) per `(master_key_id, AccountId)`.
+pub const MAX_RESERVATION_SLOTS_PER_ACCOUNT: usize = 8;
+
+/// Returns `(now_coordinate, period_step)` in BFT wall-clock milliseconds when `clocked`,
+/// or in block heights on clockless test snapshots (`genesis_unix_ms == 0`).
+#[inline]
+pub fn vetkd_limit_coordinate(clocked: bool, height: u64, timestamp_unix_ms: u64) -> (u64, u64) {
+    if clocked {
+        (timestamp_unix_ms, VETKD_LIMIT_PERIOD_MS)
+    } else {
+        (height, VETKD_LIMIT_PERIOD_BLOCKS)
+    }
+}
+
 /// Source of a hold. Free space is always recomputed, never incremented.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Free,
     Scheduled,
     Targeted,
+    TargetedRecovery,
     Maintenance,
     Recovery,
     NewIdentity,
@@ -255,6 +286,11 @@ pub struct MasterBudget {
     #[cbor(key = 10)]
     #[serde(default, skip_serializing_if = "is_zero")]
     pub retry_pool: u64,
+    /// Portion of idle `targeted` attempts drawn from `recovery` (`ExtractOnly` reservations).
+    /// `targeted_free() == targeted - targeted_recovery`; omitted in CBOR when zero.
+    #[cbor(key = 11)]
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub targeted_recovery: u64,
 }
 
 impl MasterBudget {
@@ -270,9 +306,29 @@ impl MasterBudget {
             used_new: 0,
             pending_new: 0,
             retry_pool: 0,
+            targeted_recovery: 0,
         };
         b.maintenance = MAINTENANCE.min(b.free()?);
         Ok(b)
+    }
+
+    #[inline]
+    pub fn targeted_free(&self) -> u64 {
+        self.targeted.saturating_sub(self.targeted_recovery)
+    }
+
+    #[inline]
+    pub fn unreserved_return_source(
+        purpose: Purpose,
+        status: MasterLifecycleStatus,
+        from_recovery: bool,
+    ) -> Source {
+        if from_recovery || (purpose == Purpose::Identity && status != MasterLifecycleStatus::Active)
+        {
+            Source::Recovery
+        } else {
+            Source::Free
+        }
     }
 
     pub fn prepare(key_id: Id, purpose: Purpose) -> Result<Self, String> {
@@ -307,6 +363,7 @@ impl MasterBudget {
         if *self.key_id == [0; 32]
             || self.used_new > self.used
             || self.pending_new > self.pending
+            || self.targeted_recovery > self.targeted
             || self
                 .used_new
                 .checked_add(self.pending_new)
@@ -330,10 +387,13 @@ impl MasterBudget {
 
     pub fn plan_identity_successor(&self) -> Result<bool, String> {
         let free = self.free()?;
-        // Plan once finalized new business reaches 60% of MASTER_LIMIT, or
-        // earlier if free capacity is permanently exhausted even if all
-        // pending holds were released back to Free.
-        Ok(100 * self.used_new >= 60 * MASTER_LIMIT || free.saturating_add(self.pending) < ATTEMPTS)
+        let committed_new = self
+            .used_new
+            .max(IDENTITY_CAP.saturating_sub(free.saturating_add(self.pending)));
+        // Plan once finalized + targeted-reserved identity capacity reaches 60% of MASTER_LIMIT,
+        // or earlier if free capacity is permanently exhausted even if all pending holds were
+        // released back to Free.
+        Ok(100 * committed_new >= 60 * MASTER_LIMIT || free.saturating_add(self.pending) < ATTEMPTS)
     }
 
     pub fn should_switch_identity(&self) -> Result<bool, String> {
@@ -350,6 +410,9 @@ impl MasterBudget {
         Ok(())
     }
 
+    /// Reserves `ATTEMPTS` (`5`) into the free-targeted or recovery-targeted sub-pool, enforcing
+    /// that the unreserved balance remaining in that source pool stays `>=` its targeted total
+    /// (so reservations can lock at most half of `Free` or half of `Recovery`, independently).
     pub fn reserve(&mut self, from_recovery: bool) -> Result<(), String> {
         self.apply(|b| {
             if from_recovery {
@@ -357,10 +420,63 @@ impl MasterBudget {
                     .recovery
                     .checked_sub(ATTEMPTS)
                     .ok_or("NO_UNRESERVED_CAPACITY")?;
+                b.targeted = b
+                    .targeted
+                    .checked_add(ATTEMPTS)
+                    .ok_or("NO_UNRESERVED_CAPACITY")?;
+                b.targeted_recovery = b
+                    .targeted_recovery
+                    .checked_add(ATTEMPTS)
+                    .ok_or("NO_UNRESERVED_CAPACITY")?;
+                if b.recovery < b.targeted_recovery {
+                    return Err("VETKD_RESERVATION_POOL_CAP_EXCEEDED".into());
+                }
+            } else {
+                b.targeted = b
+                    .targeted
+                    .checked_add(ATTEMPTS)
+                    .ok_or("NO_UNRESERVED_CAPACITY")?;
+                let free_after = b.free()?;
+                if free_after < b.targeted_free() {
+                    return Err("VETKD_RESERVATION_POOL_CAP_EXCEEDED".into());
+                }
             }
-            b.targeted += ATTEMPTS;
             Ok(())
         })
+    }
+
+    /// Reclaims one expired idle reservation slot (`ATTEMPTS = 5`) back into the live unreserved pool.
+    pub fn unreserve(
+        &mut self,
+        from_recovery: bool,
+        purpose: Purpose,
+        status: MasterLifecycleStatus,
+    ) -> Result<(), String> {
+        self.apply(|b| {
+            b.targeted = b
+                .targeted
+                .checked_sub(ATTEMPTS)
+                .ok_or("UNRESERVED_ATTEMPT")?;
+            if from_recovery {
+                b.targeted_recovery = b
+                    .targeted_recovery
+                    .checked_sub(ATTEMPTS)
+                    .ok_or("UNRESERVED_ATTEMPT")?;
+            } else if b.targeted < b.targeted_recovery {
+                return Err("UNRESERVED_ATTEMPT".into());
+            }
+            if Self::unreserved_return_source(purpose, status, from_recovery) == Source::Recovery {
+                b.recovery += ATTEMPTS;
+            }
+            Ok(())
+        })
+    }
+
+    /// Clears remaining idle targeted reservations when a master reaches terminal `Retired`.
+    #[inline]
+    pub fn clear_targeted_on_retire(&mut self) {
+        self.targeted = 0;
+        self.targeted_recovery = 0;
     }
 
     pub fn hold(&mut self, source: Source, n: u64) -> Result<(), String> {
@@ -368,19 +484,36 @@ impl MasterBudget {
             return Err("INVALID_ATTEMPT_COUNT".into());
         }
         self.apply(|b| {
-            let from = match source {
-                Source::Scheduled => Some(&mut b.scheduled),
-                Source::Targeted => Some(&mut b.targeted),
-                Source::Recovery => Some(&mut b.recovery),
-                Source::Maintenance => Some(&mut b.maintenance),
+            match source {
+                Source::Scheduled => {
+                    b.scheduled = b.scheduled.checked_sub(n).ok_or("NO_UNRESERVED_CAPACITY")?;
+                }
+                Source::Targeted => {
+                    if b.targeted_free() < n {
+                        return Err("NO_UNRESERVED_CAPACITY".into());
+                    }
+                    b.targeted -= n;
+                }
+                Source::TargetedRecovery => {
+                    b.targeted_recovery = b
+                        .targeted_recovery
+                        .checked_sub(n)
+                        .ok_or("NO_UNRESERVED_CAPACITY")?;
+                    b.targeted = b.targeted.checked_sub(n).ok_or("NO_UNRESERVED_CAPACITY")?;
+                }
+                Source::Recovery => {
+                    b.recovery = b.recovery.checked_sub(n).ok_or("NO_UNRESERVED_CAPACITY")?;
+                }
+                Source::Maintenance => {
+                    b.maintenance = b
+                        .maintenance
+                        .checked_sub(n)
+                        .ok_or("NO_UNRESERVED_CAPACITY")?;
+                }
                 Source::NewIdentity => {
                     b.pending_new += n;
-                    None
                 }
-                Source::Free => None,
-            };
-            if let Some(bucket) = from {
-                *bucket = bucket.checked_sub(n).ok_or("NO_UNRESERVED_CAPACITY")?;
+                Source::Free => {}
             }
             b.pending += n;
             Ok(())
@@ -470,6 +603,10 @@ impl MasterBudget {
                         Source::Targeted,
                         Source::Targeted | Source::Free | Source::Recovery
                     )
+                    | (
+                        Source::TargetedRecovery,
+                        Source::TargetedRecovery | Source::Recovery
+                    )
                     | (Source::Scheduled, Source::Scheduled | Source::Free)
                     | (Source::NewIdentity, Source::Free | Source::Recovery)
             )
@@ -486,6 +623,10 @@ impl MasterBudget {
                 Source::Recovery => b.recovery += n,
                 Source::Scheduled => b.scheduled += n,
                 Source::Targeted => b.targeted += n,
+                Source::TargetedRecovery => {
+                    b.targeted += n;
+                    b.targeted_recovery += n;
+                }
                 Source::Free => {}
                 Source::NewIdentity => unreachable!(),
             }
@@ -499,13 +640,20 @@ mod tests {
     use super::*;
     #[test]
     fn last_five_and_reservation() {
-        let mut b = MasterBudget::legacy(Id::new([1; 32]), MASTER_LIMIT - 10, 0).unwrap();
+        let mut b = MasterBudget::legacy(Id::new([1; 32]), MASTER_LIMIT - 15, 0).unwrap();
         b.maintenance = 0;
         b.scheduled = 5;
+        // `free == 10`: reserving `5` leaves `free == 5 == targeted_free` (half-pool cap exact boundary).
         b.reserve(false).unwrap();
+        assert_eq!(
+            b.reserve(false).unwrap_err(),
+            "VETKD_RESERVATION_POOL_CAP_EXCEEDED"
+        );
+        b.hold(Source::Free, 5).unwrap();
         let snapshot = b.clone();
         assert!(b.hold(Source::Free, 5).is_err());
         assert_eq!(b, snapshot);
+        b.release(Source::Free, Source::Free, 5).unwrap();
         b.hold(Source::Targeted, 5).unwrap();
         for _ in 0..2 {
             b.authorize(Source::Targeted).unwrap();
@@ -513,7 +661,7 @@ mod tests {
         b.release(Source::Targeted, Source::Free, 3).unwrap();
         assert_eq!(
             (b.used, b.scheduled, b.pending, b.free().unwrap()),
-            (MASTER_LIMIT - 8, 5, 0, 3)
+            (MASTER_LIMIT - 13, 5, 0, 8)
         );
         let mut last = MasterBudget::legacy(b.key_id, MASTER_LIMIT - 1, 1).unwrap();
         assert_eq!(last.authorize(Source::Free).unwrap(), MASTER_LIMIT);

@@ -13,7 +13,9 @@ impl Chain {
         staged: &mut ExecutionOverlay<'_>,
     ) -> Result<Plan, String> {
         let BlockContext {
+            stake_time,
             new_height,
+            timestamp_unix_ms,
             effective_slot,
             witness_free_replay,
             ..
@@ -58,14 +60,69 @@ impl Chain {
                     return Err("TSA_DIGEST_ALREADY_ANCHORED".into());
                 }
             }
-            SystemPrimitivePayload::RegisterVetKdTransportKey { tpk } => {
+            SystemPrimitivePayload::RegisterVetKdTransportKey { tpk, periods } => {
+                use crate::pq_vetkd::lifecycle::{
+                    vetkd_limit_coordinate, MAX_ACCOUNT_REGISTERED_TPKS,
+                    MAX_ACTIVE_REGISTERED_TPKS, MAX_TPK_PERIODS,
+                };
+                if !(1..=MAX_TPK_PERIODS).contains(periods) {
+                    return Err("INVALID_VETKD_TPK_PERIODS".into());
+                }
                 tpk.validate()
                     .map_err(|e| format!("INVALID_TRANSPORT_PUBLIC_KEY: {e}"))?;
+                let (now_coord, period_step) =
+                    vetkd_limit_coordinate(stake_time.clocked, new_height, timestamp_unix_ms);
+                let max_expiry = now_coord
+                    .checked_add(u64::from(MAX_TPK_PERIODS) * period_step)
+                    .ok_or("VETKD_EXPIRY_OVERFLOW")?;
+                let tpk_id = crate::pq_vetkd::compute_transport_key_id(tpk);
+                let key = crate::state_delta::registered_tpk_state_key(&tpk_id);
+                match staged.maps.beacon_entries.get(&key) {
+                    Some(BeaconNamespaceEntry::RegisteredTransportKey {
+                        owner: old_owner,
+                        expires_at_unix_ms: old_exp,
+                        ..
+                    }) if *old_exp > now_coord => {
+                        let base_exp = (*old_exp).max(now_coord);
+                        if base_exp >= max_expiry
+                            || base_exp
+                                .checked_add(u64::from(*periods - 1) * period_step)
+                                .is_none_or(|p| p >= max_expiry)
+                        {
+                            return Err("VETKD_TPK_RENEWAL_EXCEEDS_MAX_HORIZON".into());
+                        }
+                        if *old_owner != tx.sender
+                            && staged.maps.account_tpk_count(tx.sender)
+                                >= MAX_ACCOUNT_REGISTERED_TPKS
+                        {
+                            return Err("ACCOUNT_VETKD_TPK_LIMIT_REACHED".into());
+                        }
+                    }
+                    _ => {
+                        if staged.maps.tpk_expiries.len() >= MAX_ACTIVE_REGISTERED_TPKS {
+                            return Err("VETKD_TPK_REGISTRY_FULL".into());
+                        }
+                        if staged.maps.account_tpk_count(tx.sender) >= MAX_ACCOUNT_REGISTERED_TPKS {
+                            return Err("ACCOUNT_VETKD_TPK_LIMIT_REACHED".into());
+                        }
+                        now_coord
+                            .checked_add(u64::from(*periods) * period_step)
+                            .ok_or("VETKD_EXPIRY_OVERFLOW")?;
+                    }
+                }
             }
             SystemPrimitivePayload::ReserveVetKdUse {
                 master_key_id,
                 from_recovery,
+                periods,
             } => {
+                use crate::pq_vetkd::lifecycle::{
+                    vetkd_limit_coordinate, MAX_RESERVATION_PERIODS,
+                    MAX_RESERVATION_SLOTS_PER_ACCOUNT,
+                };
+                if !(1..=MAX_RESERVATION_PERIODS).contains(periods) {
+                    return Err("INVALID_VETKD_RESERVATION_PERIODS".into());
+                }
                 let rec = staged
                     .maps
                     .masters
@@ -86,6 +143,20 @@ impl Chain {
                 );
                 if *from_recovery != is_extract_only {
                     return Err("VETKD_RESERVATION_RECOVERY_STATUS_MISMATCH".into());
+                }
+                let (now_coord, period_step) =
+                    vetkd_limit_coordinate(stake_time.clocked, new_height, timestamp_unix_ms);
+                now_coord
+                    .checked_add(u64::from(*periods) * period_step)
+                    .ok_or("VETKD_EXPIRY_OVERFLOW")?;
+                let res_key =
+                    crate::state_delta::vetkd_reservation_state_key(&**master_key_id, &tx.sender);
+                if let Some(BeaconNamespaceEntry::VetKdUseReservation { slots, .. }) =
+                    staged.maps.beacon_entries.get(&res_key)
+                {
+                    if slots.len() >= MAX_RESERVATION_SLOTS_PER_ACCOUNT {
+                        return Err("ACCOUNT_VETKD_RESERVATION_SLOTS_FULL".into());
+                    }
                 }
                 let mut probe = rec.budget.clone();
                 probe.reserve(*from_recovery)?;
@@ -324,26 +395,61 @@ impl Chain {
                 );
                 tx_dirty.beacon_entries.insert(tsa_key);
             }
-            SystemPrimitivePayload::RegisterVetKdTransportKey { tpk } => {
+            SystemPrimitivePayload::RegisterVetKdTransportKey { tpk, periods } => {
+                use crate::pq_vetkd::lifecycle::{vetkd_limit_coordinate, MAX_TPK_PERIODS};
+                let (now_coord, period_step) =
+                    vetkd_limit_coordinate(stake_time.clocked, new_height, timestamp_unix_ms);
+                let max_expiry = now_coord
+                    .checked_add(u64::from(MAX_TPK_PERIODS) * period_step)
+                    .ok_or("VETKD_EXPIRY_OVERFLOW")?;
+                let add_step = u64::from(periods) * period_step;
                 let tpk_id = crate::pq_vetkd::compute_transport_key_id(&tpk);
                 let key = crate::state_delta::registered_tpk_state_key(&tpk_id);
-                if !staged.maps.beacon_entries.contains_key(&key) {
-                    staged.maps.beacon_entries.insert(
-                        key,
-                        BeaconNamespaceEntry::RegisteredTransportKey {
-                            tpk_id: ByteArray::new(tpk_id),
-                            owner: tx.sender,
-                            registered_height: new_height,
-                            tpk: std::sync::Arc::new(tpk),
-                        },
-                    );
-                    tx_dirty.beacon_entries.insert(key);
-                }
+                let (registered_height, expires_at_unix_ms) =
+                    match staged.maps.beacon_entries.get(&key) {
+                        Some(BeaconNamespaceEntry::RegisteredTransportKey {
+                            registered_height: old_h,
+                            expires_at_unix_ms: old_exp,
+                            ..
+                        }) if *old_exp > now_coord => {
+                            let uncapped = (*old_exp)
+                                .max(now_coord)
+                                .checked_add(add_step)
+                                .ok_or("VETKD_EXPIRY_OVERFLOW")?;
+                            (*old_h, uncapped.min(max_expiry))
+                        }
+                        _ => (
+                            new_height,
+                            now_coord
+                                .checked_add(add_step)
+                                .ok_or("VETKD_EXPIRY_OVERFLOW")?,
+                        ),
+                    };
+                staged.maps.put_vetkd_limit_entry(
+                    key,
+                    Some(BeaconNamespaceEntry::RegisteredTransportKey {
+                        tpk_id: ByteArray::new(tpk_id),
+                        owner: tx.sender,
+                        registered_height,
+                        expires_at_unix_ms,
+                        tpk: std::sync::Arc::new(tpk),
+                    }),
+                );
+                tx_dirty.beacon_entries.insert(key);
             }
             SystemPrimitivePayload::ReserveVetKdUse {
                 master_key_id,
                 from_recovery,
+                periods,
             } => {
+                use crate::pq_vetkd::lifecycle::{
+                    vetkd_limit_coordinate, MAX_RESERVATION_SLOTS_PER_ACCOUNT,
+                };
+                let (now_coord, period_step) =
+                    vetkd_limit_coordinate(stake_time.clocked, new_height, timestamp_unix_ms);
+                let expires_at_unix_ms = now_coord
+                    .checked_add(u64::from(periods) * period_step)
+                    .ok_or("VETKD_EXPIRY_OVERFLOW")?;
                 let rec = staged
                     .maps
                     .masters
@@ -353,20 +459,27 @@ impl Chain {
                 tx_dirty.vetkd_masters.insert(*master_key_id);
                 let res_key =
                     crate::state_delta::vetkd_reservation_state_key(&master_key_id, &tx.sender);
-                let prev = match staged.maps.beacon_entries.get(&res_key) {
-                    Some(BeaconNamespaceEntry::VetKdUseReservation { reserved_uses, .. }) => {
-                        *reserved_uses
-                    }
-                    _ => 0,
+                let mut slots = match staged.maps.beacon_entries.get(&res_key) {
+                    Some(BeaconNamespaceEntry::VetKdUseReservation { slots, .. }) => slots.clone(),
+                    _ => Vec::new(),
                 };
-                let next_uses = prev.checked_add(1).ok_or("VETKD_RESERVATION_OVERFLOW")?;
-                staged.maps.beacon_entries.insert(
+                let slot_id = (0..MAX_RESERVATION_SLOTS_PER_ACCOUNT as u8)
+                    .find(|id| !slots.iter().any(|s| s.slot_id == *id))
+                    .ok_or("ACCOUNT_VETKD_RESERVATION_SLOTS_FULL")?;
+                slots.push(crate::state_delta::VetKdReservationSlot {
+                    slot_id,
+                    from_recovery,
+                    expires_at_unix_ms,
+                    in_use: false,
+                });
+                slots.sort_by_key(|s| s.slot_id);
+                staged.maps.put_vetkd_limit_entry(
                     res_key,
-                    BeaconNamespaceEntry::VetKdUseReservation {
+                    Some(BeaconNamespaceEntry::VetKdUseReservation {
                         master_key_id,
                         owner: tx.sender,
-                        reserved_uses: next_uses,
-                    },
+                        slots,
+                    }),
                 );
                 tx_dirty.beacon_entries.insert(res_key);
             }

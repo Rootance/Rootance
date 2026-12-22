@@ -108,6 +108,10 @@ impl Chain {
                 identities: OverlayMap::new(&self.identity_registry),
                 beacon_buffer: OverlayMap::new(&self.beacon_buffer),
                 beacon_entries: OverlayMap::new(&self.beacon_entries),
+                tpk_expiries: OverlaySet::new(&self.tpk_expiries),
+                account_tpks: OverlaySet::new(&self.account_tpks),
+                vetkd_slot_expiries: OverlaySet::new(&self.vetkd_slot_expiries),
+                vetkd_master_reservations: OverlaySet::new(&self.vetkd_master_reservations),
                 used_dacme: OverlayMap::new(&self.used_dacme_attestations),
                 l2_signers: OverlayMap::new(&self.l2_signers),
                 committee_epochs: OverlayMap::new(&self.committee_epochs),
@@ -154,6 +158,14 @@ impl Chain {
         staged
             .history
             .expire(new_height, &mut tx_dirty.threshold_history);
+        let (now_limit_coord, _) = crate::pq_vetkd::lifecycle::vetkd_limit_coordinate(
+            self.genesis_unix_ms != 0,
+            new_height,
+            timestamp_unix_ms,
+        );
+        staged
+            .maps
+            .expire_vetkd_limits_at_block_start(now_limit_coord, &mut tx_dirty)?;
         crate::qvsp::advance_protocol(&mut staged.qvsp, new_height, timestamp_unix_ms)?;
         let simplex = dirty_out.is_some();
         if self.threshold_accounting.signed_genesis && !simplex {
@@ -241,26 +253,33 @@ impl Chain {
                 }
                 if e.registered_hold.is_some() {
                     let key = *e.context.key_id;
+                    {
+                        let rec = staged
+                            .maps
+                            .masters
+                            .get(&key)
+                            .ok_or("UNKNOWN_VETKD_MASTER")?;
+                        call.validate_pending(
+                            &self.chain_id,
+                            &rec.order_accounting(&staged.accounting),
+                            &self.ica_transcript.pk_bytes,
+                        )?;
+                    }
+                    let slot_expired = staged.maps.settle_reservation_slot_for_order(
+                        call,
+                        e,
+                        now_limit_coord,
+                        &mut tx_dirty.beacon_entries,
+                    );
                     let rec = staged
                         .maps
                         .masters
                         .get_mut(&key)
                         .ok_or("UNKNOWN_VETKD_MASTER")?;
-                    call.validate_pending(
-                        &self.chain_id,
-                        &rec.order_accounting(&staged.accounting),
-                        &self.ica_transcript.pk_bytes,
-                    )?;
-                    rec.settle_order(e)?;
+                    rec.settle_order(e, slot_expired)?;
                     if let Some(marker) = spent_scheduled_pulse(call, e) {
                         let key = marker.state_key();
                         staged.maps.beacon_entries.insert(key, marker);
-                        tx_dirty.beacon_entries.insert(key);
-                    }
-                    if let Some((key, entry)) =
-                        restored_reservation(call, e, &staged.maps.beacon_entries)
-                    {
-                        staged.maps.beacon_entries.insert(key, entry);
                         tx_dirty.beacon_entries.insert(key);
                     }
                     tx_dirty.vetkd_masters.insert(key);
@@ -779,6 +798,10 @@ impl Chain {
         let rewards_delta = maps.rewards.detach();
         let beacon_buffer_delta = maps.beacon_buffer.detach();
         let beacon_entries_delta = maps.beacon_entries.detach();
+        let tpk_expiries_delta = maps.tpk_expiries.detach();
+        let account_tpks_delta = maps.account_tpks.detach();
+        let vetkd_slot_expiries_delta = maps.vetkd_slot_expiries.detach();
+        let vetkd_master_reservations_delta = maps.vetkd_master_reservations.detach();
         tx_dirty
             .beacon_entries
             .extend(beacon_entries_delta.changes().map(|(k, _)| *k));
@@ -825,6 +848,12 @@ impl Chain {
             let beacon_buffer_undo = beacon_buffer_delta.apply_reversible(&mut self.beacon_buffer);
             let beacon_entries_undo =
                 beacon_entries_delta.apply_reversible(&mut self.beacon_entries);
+            let tpk_expiries_undo = tpk_expiries_delta.apply_reversible(&mut self.tpk_expiries);
+            let account_tpks_undo = account_tpks_delta.apply_reversible(&mut self.account_tpks);
+            let vetkd_slot_expiries_undo =
+                vetkd_slot_expiries_delta.apply_reversible(&mut self.vetkd_slot_expiries);
+            let vetkd_master_reservations_undo = vetkd_master_reservations_delta
+                .apply_reversible(&mut self.vetkd_master_reservations);
             let prev_fast_beacon = std::mem::replace(&mut self.fast_beacon, next_fast_beacon);
             let prev_latest_strong_beacon =
                 std::mem::replace(&mut self.latest_strong_beacon, staged_latest_strong_beacon);
@@ -898,6 +927,10 @@ impl Chain {
                 rewards_undo,
                 beacon_buffer_undo,
                 beacon_entries_undo,
+                tpk_expiries_undo,
+                account_tpks_undo,
+                vetkd_slot_expiries_undo,
+                vetkd_master_reservations_undo,
                 prev_fast_beacon,
                 prev_latest_strong_beacon,
                 prev_latest_strong_beacon_round,
@@ -950,6 +983,10 @@ impl Chain {
             rewards_delta.apply(&mut self.staking_rewards);
             beacon_buffer_delta.apply(&mut self.beacon_buffer);
             beacon_entries_delta.apply(&mut self.beacon_entries);
+            tpk_expiries_delta.apply(&mut self.tpk_expiries);
+            account_tpks_delta.apply(&mut self.account_tpks);
+            vetkd_slot_expiries_delta.apply(&mut self.vetkd_slot_expiries);
+            vetkd_master_reservations_delta.apply(&mut self.vetkd_master_reservations);
             self.fast_beacon = next_fast_beacon;
             self.latest_strong_beacon = staged_latest_strong_beacon;
             self.latest_strong_beacon_round = staged_latest_strong_beacon_round;

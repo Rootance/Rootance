@@ -78,6 +78,9 @@ impl HandoverChecks {
         )?;
         let scope = format!("chain:{chain}|vetkd-handover:{epoch}");
         let identity = hex::encode(digest);
+        // Per Multi-Master RFC §3.3, cross-epoch handover defaults to zero-preimage (`0 U, 0 M`)
+        // so `M = 4,096` stays reserved for `Preparing` smoke self-tests and active diagnostics;
+        // any master explicitly included in `tests` is verified and charged `1 M, 1 U`.
         for (id, test) in tests {
             let Some((mpk, maint, used)) = self.masters.get(id) else {
                 return Err("INCOMPLETE_VETKD_HANDOVER_SELF_TEST".into());
@@ -89,12 +92,6 @@ impl HandoverChecks {
                 return Err("INVALID_VETKD_HANDOVER_CHALLENGE".into());
             }
             test.into_verified_key(mpk)?;
-        }
-        // Only a master without any budget left for a test extraction may skip its self-test.
-        if self.masters.iter().any(|(id, (_, maint, used))| {
-            *maint > 0 && *used < crate::threshold::MASTER_LIMIT && !tests.contains_key(id)
-        }) {
-            return Err("INCOMPLETE_VETKD_HANDOVER_SELF_TEST".into());
         }
         Ok(())
     }
@@ -1856,13 +1853,28 @@ impl Chain {
             b"QTN-VETKD-MASTER-STATUS-SIG-V1",
             readiness_signatures,
         )?;
+        if matches!(new_status, MasterLifecycleStatus::Retired { .. }) {
+            let owners: Vec<AccountId> = self
+                .vetkd_master_reservations
+                .range((*key_id, AccountId::MIN)..=(*key_id, AccountId::MAX))
+                .map(|&(_, owner)| owner)
+                .collect();
+            for owner in owners {
+                let rk = crate::state_delta::vetkd_reservation_state_key(key_id, &owner);
+                let old = self.beacon_entries.remove(&rk);
+                self.sync_vetkd_limit_entry(old.as_ref(), None);
+                if let Some(d) = dirty.as_deref_mut() {
+                    d.beacon_entries.insert(rk);
+                }
+            }
+        }
         let rec = self.vetkd_masters.get_mut(key_id).unwrap();
         rec.status = new_status;
         if matches!(new_status, MasterLifecycleStatus::Retired { .. }) {
             // `P1-8` & `P2-12`: Preserve the immutable `172.8 KiB` read-only `rec.mpk` so
             // historical timelock verifiers without a pre-cached MPK can still fetch and verify
-            // `GET /pki/vetkd/keys/{K}` after retirement, while clearing mutable per-epoch maps
-            // and recording the exact `executing_height` alongside `retired_height == signed_height`.
+            // `GET /pki/vetkd/keys/{K}` after retirement, while clearing mutable per-epoch maps,
+            // purging any remaining idle reservations, and recording `retired_effective_height`.
             rec.retired_effective_height = Some(executing_height);
             rec.anchor_commitments.clear();
             rec.pair_commitments.clear();
@@ -1870,6 +1882,7 @@ impl Chain {
             rec.epoch_pool_capacity.clear();
             rec.authority = None;
             rec.prior_anchor_generations.clear();
+            rec.budget.clear_targeted_on_retire();
         }
         self.rebuild_vetkd_directory_summary();
         if let Some(d) = dirty.as_deref_mut() {

@@ -28,8 +28,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
-/// Bumped for `NS_TPK`, `VetKdUseReservation`, `PlannedVetKdMaster`, and autonomous vetKD `SystemOp`s.
-pub const STORAGE_SCHEMA_VERSION: u32 = 41;
+/// Bumped for `RegisteredTransportKey` / `VetKdUseReservation` limits, multi-slot expiry, and split `MasterBudget.targeted_recovery`.
+pub const STORAGE_SCHEMA_VERSION: u32 = 42;
 
 /// `<data_dir>/devnet_keys.cbor` (encoded via `stable_codec::DevnetKeystoreRepr`).
 #[derive(Clone, Debug, PartialEq, Eq)]

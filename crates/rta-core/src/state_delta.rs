@@ -725,6 +725,26 @@ pub struct TimestampAnchorRecord {
     pub source: Option<TimestampSource>,
 }
 
+#[inline]
+fn is_false_bool(b: &bool) -> bool {
+    !*b
+}
+
+/// Single per-account attempt reservation slot (`0..8`) on a registered `PQ-vetKD` master key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
+pub struct VetKdReservationSlot {
+    #[cbor(key = 1)]
+    pub slot_id: u8,
+    #[cbor(key = 2)]
+    pub from_recovery: bool,
+    /// Expiration BFT timestamp in milliseconds when `genesis_unix_ms > 0`, or block height on clockless test chains.
+    #[cbor(key = 3)]
+    pub expires_at_unix_ms: u64,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "is_false_bool")]
+    pub in_use: bool,
+}
+
 /// Discriminated record stored under `NS_BEACON`.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum BeaconNamespaceEntry {
@@ -761,6 +781,8 @@ pub enum BeaconNamespaceEntry {
         owner: AccountId,
         #[cbor(key = 10)]
         registered_height: u64,
+        #[cbor(key = 15)]
+        expires_at_unix_ms: u64,
         #[cbor(key = 11)]
         tpk: std::sync::Arc<crate::pq_vetkd::PqTransportPublicKey>,
     },
@@ -769,8 +791,8 @@ pub enum BeaconNamespaceEntry {
         master_key_id: ByteArray<32>,
         #[cbor(key = 9)]
         owner: AccountId,
-        #[cbor(key = 12)]
-        reserved_uses: u64,
+        #[cbor(key = 16)]
+        slots: Vec<VetKdReservationSlot>,
     },
     PlannedVetKdMaster {
         #[cbor(key = 13)]

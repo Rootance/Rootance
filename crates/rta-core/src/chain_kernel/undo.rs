@@ -243,12 +243,27 @@ impl LedgerUndo {
                 }
                 SystemOp::TransitionVetKdMasterStatus {
                     target_master_key_id,
+                    new_status,
                     ..
                 } => {
                     let kid = **target_master_key_id;
                     vetkd_masters
                         .entry(kid)
                         .or_insert_with(|| c.vetkd_masters.get(&kid).cloned());
+                    if matches!(
+                        new_status,
+                        crate::pq_vetkd::lifecycle::MasterLifecycleStatus::Retired { .. }
+                    ) {
+                        for &(_, owner) in c
+                            .vetkd_master_reservations
+                            .range((kid, AccountId::MIN)..=(kid, AccountId::MAX))
+                        {
+                            let rk = crate::state_delta::vetkd_reservation_state_key(&kid, &owner);
+                            beacon_entries
+                                .entry(rk)
+                                .or_insert_with(|| c.beacon_entries.get(&rk).cloned());
+                        }
+                    }
                 }
                 SystemOp::CompleteVetKdBatchHandover { .. } => {
                     for (kid, rec) in &c.vetkd_masters {
@@ -430,14 +445,11 @@ impl LedgerUndo {
             }
         }
         for (k, opt) in self.beacon_entries {
-            match opt {
-                Some(entry) => {
-                    c.beacon_entries.insert(k, entry);
-                }
-                None => {
-                    c.beacon_entries.remove(&k);
-                }
-            }
+            let old = match &opt {
+                Some(entry) => c.beacon_entries.insert(k, entry.clone()),
+                None => c.beacon_entries.remove(&k),
+            };
+            c.sync_vetkd_limit_entry(old.as_ref(), opt.as_ref());
         }
         for (k, opt) in self.vetkd_masters {
             match opt {

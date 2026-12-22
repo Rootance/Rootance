@@ -930,6 +930,7 @@ impl Chain {
                 Some(entry) => self.beacon_entries.insert(*k, entry.clone()),
                 None => self.beacon_entries.remove(k),
             };
+            self.sync_vetkd_limit_entry(old.as_ref(), opt.as_ref());
             prev_beacon_entries.insert(*k, old);
         }
         let prev_g0 = std::mem::replace(&mut self.staking_rewards.g0, g.g0.clone());
