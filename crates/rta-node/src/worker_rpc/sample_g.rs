@@ -266,16 +266,17 @@ impl Preparation {
         epoch: u64,
     ) -> Result<PreparedSampleG, String> {
         queue.retain(|p| p.epoch == epoch);
-        for idx in 0..queue.len() {
+        let mut idx = 0;
+        while idx < queue.len() {
             match queue[idx].poll() {
                 Ok(Some(d)) if d == digest => {
                     let removed = queue.remove(idx).ok_or("missing SampleG preparation")?;
                     return removed.take(digest, epoch);
                 }
-                Ok(_) => {}
+                Ok(_) => idx += 1,
+                // An unrelated failed preparation must not hide a later match.
                 Err(_) => {
                     queue.remove(idx);
-                    return Err("failed SampleG preparation".into());
                 }
             }
         }

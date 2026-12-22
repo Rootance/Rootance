@@ -416,6 +416,8 @@ pub(in crate::acme_server) fn derive(
         let prefer_async = wants_async_vetkd_derive(req);
         let poll_url = format!("/pki/vetkd/derive/{request_id}");
 
+        // A failed job stays readable by polling until the same request is submitted again.
+        st.vetkd_http_jobs.forget_failed(&request_id);
         if let Some(existing) = st.vetkd_http_jobs.entries.get(&request_id) {
             if existing.account_id != acct.account_id || existing.fingerprint != fingerprint {
                 send_acme_problem(
@@ -494,6 +496,7 @@ pub(in crate::acme_server) fn derive(
                     }
                     return;
                 }
+                VetKdHttpJobStatus::Failed { .. } => unreachable!("forgotten above"),
             }
         }
 
@@ -738,6 +741,38 @@ pub(in crate::acme_server) fn derive(
 const MAX_COMPLETED_VETKD_HTTP_JOBS: usize = 256;
 const MAX_ASYNC_VETKD_HTTP_JOBS: usize = 32;
 
+impl VetKdHttpJobTable {
+    /// Records a job's final status and evicts the oldest finished entries beyond the cap.
+    fn finish(&mut self, request_id: &str, status: VetKdHttpJobStatus) {
+        if let Some(entry) = self.entries.get_mut(request_id) {
+            entry.status = status;
+        }
+        self.completed_order.push_back(request_id.to_string());
+        while self.completed_order.len() > MAX_COMPLETED_VETKD_HTTP_JOBS {
+            if let Some(evicted) = self.completed_order.pop_front() {
+                if self
+                    .entries
+                    .get(&evicted)
+                    .is_some_and(|e| !matches!(e.status, VetKdHttpJobStatus::InFlight { .. }))
+                {
+                    self.entries.remove(&evicted);
+                }
+            }
+        }
+    }
+
+    fn forget_failed(&mut self, request_id: &str) {
+        if self
+            .entries
+            .get(request_id)
+            .is_some_and(|e| matches!(e.status, VetKdHttpJobStatus::Failed { .. }))
+        {
+            self.entries.remove(request_id);
+            self.completed_order.retain(|id| id != request_id);
+        }
+    }
+}
+
 fn wants_async_vetkd_derive(req: &HttpRequest) -> bool {
     if req
         .query
@@ -860,20 +895,28 @@ fn execute_standalone_vetkd_job(
     impl Drop for JobFinishGuard<'_> {
         fn drop(&mut self) {
             if !self.finished {
+                let (code, kind, detail) = (
+                    500,
+                    "urn:ietf:params:acme:error:serverInternal",
+                    "vetKD worker panicked",
+                );
                 if let Ok(mut st) = self.state.lock() {
                     if self.counted_async {
                         st.vetkd_http_jobs.async_inflight =
                             st.vetkd_http_jobs.async_inflight.saturating_sub(1);
                     }
-                    st.vetkd_http_jobs.entries.remove(self.request_id);
+                    st.vetkd_http_jobs.finish(
+                        self.request_id,
+                        VetKdHttpJobStatus::Failed {
+                            code,
+                            kind,
+                            detail: detail.into(),
+                        },
+                    );
                 }
                 let (lock, cvar) = &**self.waiter;
                 if let Ok(mut g) = lock.lock() {
-                    *g = Some(Err((
-                        500,
-                        "urn:ietf:params:acme:error:serverInternal",
-                        "vetKD worker panicked".into(),
-                    )));
+                    *g = Some(Err((code, kind, detail.into())));
                     cvar.notify_all();
                 }
             }
@@ -968,33 +1011,17 @@ fn execute_standalone_vetkd_job(
             },
             Err(e) => Err((403, "urn:ietf:params:acme:error:unauthorized", e)),
         };
-        match &res {
-            Ok(body) => {
-                if let Some(entry) = st.vetkd_http_jobs.entries.get_mut(request_id) {
-                    entry.status = VetKdHttpJobStatus::Completed {
-                        response_json: body.clone(),
-                    };
-                }
-                st.vetkd_http_jobs
-                    .completed_order
-                    .push_back(request_id.to_string());
-                while st.vetkd_http_jobs.completed_order.len() > MAX_COMPLETED_VETKD_HTTP_JOBS {
-                    if let Some(evicted) = st.vetkd_http_jobs.completed_order.pop_front() {
-                        if st
-                            .vetkd_http_jobs
-                            .entries
-                            .get(&evicted)
-                            .is_some_and(|e| matches!(e.status, VetKdHttpJobStatus::Completed { .. }))
-                        {
-                            st.vetkd_http_jobs.entries.remove(&evicted);
-                        }
-                    }
-                }
-            }
-            Err(_) => {
-                st.vetkd_http_jobs.entries.remove(request_id);
-            }
-        }
+        let status = match &res {
+            Ok(body) => VetKdHttpJobStatus::Completed {
+                response_json: body.clone(),
+            },
+            Err((code, kind, detail)) => VetKdHttpJobStatus::Failed {
+                code: *code,
+                kind,
+                detail: detail.clone(),
+            },
+        };
+        st.vetkd_http_jobs.finish(request_id, status);
         finish_guard.finished = true;
         res
     };
@@ -1037,7 +1064,11 @@ pub(in crate::acme_server) fn derive_status(
             Some(VetKdHttpJobEntry {
                 status: VetKdHttpJobStatus::InFlight { .. },
                 ..
-            }) => Some(Err(())),
+            }) => Some(Err(None)),
+            Some(VetKdHttpJobEntry {
+                status: VetKdHttpJobStatus::Failed { code, kind, detail },
+                ..
+            }) => Some(Err(Some((*code, *kind, detail.clone())))),
             None => None,
         }
     };
@@ -1055,7 +1086,11 @@ pub(in crate::acme_server) fn derive_status(
                 &body,
             );
         }
-        Some(Err(())) => {
+        Some(Err(Some((code, kind, detail)))) => {
+            let mut st = shared_state.lock().unwrap();
+            send_acme_problem(stream, &mut st, code, kind, &detail);
+        }
+        Some(Err(None)) => {
             let pending = serde_json::to_vec(&json!({
                 "status": "pending",
                 "requestId": request_id,

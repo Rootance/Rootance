@@ -239,7 +239,7 @@ fn archive(c: &mut Chain, r: SealRequest, ms: u64) -> PublicTimelockKeyRecord {
     let mut rng = ChaCha20Rng::seed_from_u64(127);
     let (shares, _) = pq::derive_quorum_encrypted_vetkd_shares(
         &reps,
-        &[1, 2],
+        &[1, 2, 3],
         1,
         0,
         &tag,
@@ -249,7 +249,7 @@ fn archive(c: &mut Chain, r: SealRequest, ms: u64) -> PublicTimelockKeyRecord {
         &mut rng,
     )
     .unwrap();
-    let agg = pq::aggregate_encrypted_vetkd_shares(&shares, 2).unwrap();
+    let agg = pq::aggregate_encrypted_vetkd_shares(&shares, 3).unwrap();
     let sk = pq::client_recover_and_verify_identity_key(&mpk, &tsk, &tag, "public", &agg).unwrap();
     c.apply_system_op(SystemOp::ArchivePublicTimelockKey {
         unlock_unix_secs: r.end_secs,

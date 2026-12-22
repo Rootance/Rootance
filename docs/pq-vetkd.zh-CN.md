@@ -42,7 +42,7 @@ rta-cli vetkd recover-key --mpk mpk.cbor --tsk tsk.cbor --delivery delivery.json
 
 对已注册 UTC 主钥，保存 `verify-key --record-out master.cbor` 的认证记录并传给 `timelock-encrypt --master-record master.cbor`。精确秒与脉冲模式都检查主钥状态、用途和最终秒数，窗口右端点属于下一窗口。仅凭裸 MPK 无法确认覆盖期。单机 `extract-key` 在派生前检查本地传输密钥配对，显式私有作用域也发送 K。公共 UTC 的密钥恢复、归档构造或原子结算失败时，不收取派生费。
 
-同步 `extract-key` 和旧版 `derive` 的收费 JWS POST 最多等待 240 秒，每次调用只发送一次。连接中断时，链上仍可能已结算。
+`extract-key` 和旧版 `derive` 的收费 JWS POST 最多等待 240 秒。请求携带由载荷派生的 `Idempotency-Key`，连接出错或返回 `502`–`504` 时用同一幂等键重发一次；`--async` 改为异步提交并轮询结果。网关只在内存中保存任务，网关重启后丢失的响应仍无法确定是否已结算。
 
 ## 1. 现实痛点：开发者在“中心化托管”与“助记词裸奔”之间的两难
 

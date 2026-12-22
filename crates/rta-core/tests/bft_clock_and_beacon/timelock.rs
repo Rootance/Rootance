@@ -256,11 +256,12 @@ fn key_scoped_timelock_utc_archive_isolation_and_replay() {
     );
     let derive_packed = |mpk: &rta_core::pq_vetkd::VetKdIbeMasterPublicKeyV3,
                          shares: &BTreeMap<u32, rta_core::pq_vetkd::ReplicaVetKdShare>,
+                         signers: &[u32],
                          sid: u64,
                          r: &mut ChaCha20Rng| {
         let (enc_shares, _) = derive_quorum_encrypted_vetkd_shares(
             shares,
-            &[1, 2, 3],
+            signers,
             sid,
             1,
             &canister_scope,
@@ -270,7 +271,7 @@ fn key_scoped_timelock_utc_archive_isolation_and_replay() {
             r,
         )
         .unwrap();
-        let agg = aggregate_encrypted_vetkd_shares(&enc_shares, 3).unwrap();
+        let agg = aggregate_encrypted_vetkd_shares(&enc_shares, signers.len()).unwrap();
         let sk = client_recover_and_verify_identity_key(
             mpk,
             &tsk,
@@ -281,8 +282,8 @@ fn key_scoped_timelock_utc_archive_isolation_and_replay() {
         .unwrap();
         ByteBuf::from(sk.to_compact_cbor_bytes().unwrap())
     };
-    let packed_k0 = derive_packed(&chain.vetkd_mpk, &k0_shares, 101, &mut rng);
-    let packed_k1 = derive_packed(&k1_mpk, &k1_shares, 102, &mut rng);
+    let packed_k0 = derive_packed(&chain.vetkd_mpk, &k0_shares, &[1, 2], 101, &mut rng);
+    let packed_k1 = derive_packed(&k1_mpk, &k1_shares, &[1, 2, 3], 102, &mut rng);
 
     let archive_h = chain.next_block_height().unwrap();
     let archive_ts = chain.last_block_timestamp_ms + 2_000;

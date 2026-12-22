@@ -550,8 +550,9 @@ fn exercise_registered_master(beacon: bool, app: bool) {
         .clone()
         .unwrap();
     assert_eq!((d.slot_id, d.use_index), (0, 1));
+    let chain_id = c.chain_id.clone();
     let session = Session {
-        chain: &c.chain_id,
+        chain: &chain_id,
         epoch: 1,
         sid: d.session_id,
         use_index: 1,
@@ -763,7 +764,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
     assert_eq!(delivery_epoch.master_key_id, d.attempt.order.key_id);
     assert_eq!(delivery_epoch.epoch, d.attempt.exec_epoch);
     assert_eq!(delivery_epoch.roster_root, d.attempt.roster_root);
-    assert_eq!((delivery_epoch.threshold, delivery_epoch.members), (2, 4));
+    assert_eq!((delivery_epoch.threshold, delivery_epoch.members), (3, 4));
     let input = rta_core::pq_vetkd::protocol::ShareInput::from_call(&call, &d).unwrap();
     assert_eq!(
         rta_core::threshold_history::verify_vetkd_invalid_delivery_refund_proof(
@@ -805,6 +806,63 @@ fn exercise_registered_master(beacon: bool, app: bool) {
             .threshold_history
             .open_vetkd_challenge_ids()
             .any(|id| id == &delivery_anchor));
+
+        // Any proof may slash and close the challenge, so a proposal takes one dispute op per
+        // delivery: a second one used to fail at settlement and stall block production.
+        let decision = hash("VetKdDecision", &d).unwrap();
+        let mut prove = |i: u32| {
+            let sk = ml_dsa_65::KG::keygen_from_seed(&seeds[&i]).1.into_bytes();
+            let proof = session
+                .prove_dispute_contribution(&shares[&i], &delta, &sk, &mut rng)
+                .unwrap();
+            (proof, sk)
+        };
+        let (honest, _) = prove(1);
+        let (mut forged, forged_sk) = prove(2);
+        forged.proof[0] ^= 1;
+        let claim = forged.claim().unwrap();
+        forged.signature = sign_threshold_vote(
+            2,
+            "VetKdShare",
+            &claim.message(decision, d.session_id, d.use_index).unwrap(),
+            &forged_sk,
+        )
+        .unwrap();
+        let op = |contribution| SystemOp::SubmitVetKdDisputeProof {
+            delivery_anchor,
+            share_input: input.clone(),
+            contribution,
+        };
+        let before = c.export_ledger_snapshot();
+        let h = c.height + 1;
+        let randao = derive_randao_step(
+            &randao_seed,
+            &c.chain_id,
+            alice,
+            c.accounts[&alice].randao_nonce,
+        );
+        let outcome = c
+            .prepare_simplex_block_filtered_with_randao(
+                alice,
+                h,
+                c.genesis_unix_ms + h * 2000,
+                h,
+                [h as u8; 32],
+                Some(randao),
+                vec![op(forged), op(honest)],
+                vec![],
+                vec![],
+                vec![],
+                false,
+            )
+            .unwrap();
+        let rejected: Vec<_> = outcome
+            .rejected_pre_sys_op_errors
+            .iter()
+            .map(|(_, e)| e.as_str())
+            .collect();
+        assert_eq!(rejected, ["DEFER_VETKD_DISPUTE_CONFLICT"]);
+        c.restore_ledger_snapshot(before).unwrap();
     } else {
         assert_eq!(
             (b.used, b.pending, b.scheduled, b.retry_pool),

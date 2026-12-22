@@ -605,6 +605,12 @@ impl Chain {
                         }
                         if result.is_some() {
                             master.settle_order(&e)?;
+                            if let Some((key, entry)) =
+                                restored_reservation(&call, &e, &staged.maps.beacon_entries)
+                            {
+                                staged.maps.beacon_entries.insert(key, entry);
+                                tx_dirty.beacon_entries.insert(key);
+                            }
                         }
                         if result.as_ref().is_some_and(Result::is_err) {
                             if let Some(marker) = spent_scheduled_pulse(&call, &e) {

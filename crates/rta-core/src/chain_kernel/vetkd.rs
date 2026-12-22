@@ -90,6 +90,12 @@ impl HandoverChecks {
             }
             test.into_verified_key(mpk)?;
         }
+        // Only a master without any budget left for a test extraction may skip its self-test.
+        if self.masters.iter().any(|(id, (_, maint, used))| {
+            *maint > 0 && *used < crate::threshold::MASTER_LIMIT && !tests.contains_key(id)
+        }) {
+            return Err("INCOMPLETE_VETKD_HANDOVER_SELF_TEST".into());
+        }
         Ok(())
     }
 }
@@ -2257,7 +2263,6 @@ impl Chain {
         if proven_signers.contains(&contribution.node) {
             return Err("VETKD_SIGNER_ALREADY_PROVEN".into());
         }
-        let mut prior_for_anchor = 0usize;
         for pending in &self.pending_system_ops {
             if let SystemOp::SubmitVetKdDisputeProof {
                 delivery_anchor: a,
@@ -2269,23 +2274,13 @@ impl Chain {
                     if c.node == contribution.node {
                         return Err("VETKD_SIGNER_ALREADY_PROVEN".into());
                     }
-                    prior_for_anchor += 1;
-                    // If a prior pending dispute op on this anchor did not match its delivered
-                    // share digest (meaning it was a slashing equivocation proof that resolves the
-                    // anchor), defer any additional op on the same anchor.
-                    let prior_matches = c
-                        .claim()
-                        .ok()
-                        .map(|cl| cl.output_digest)
-                        .is_some_and(|d| output_digests.get(&c.node) == Some(&d))
-                        && !c.proof.is_empty();
-                    if !prior_matches {
-                        return Err("DEFER_VETKD_DISPUTE_CONFLICT".into());
-                    }
+                    // Any proof may slash (digest or STARK mismatch), which resolves the challenge
+                    // and would make a later op fail the whole block at settlement: one per block.
+                    return Err("DEFER_VETKD_DISPUTE_CONFLICT".into());
                 }
             }
         }
-        let verdict = crate::threshold_history::evaluate_vetkd_challenge_proof(
+        crate::threshold_history::evaluate_vetkd_challenge_proof(
             &self.chain_id,
             next_height,
             &self.threshold_history,
@@ -2294,9 +2289,6 @@ impl Chain {
             share_input,
             contribution,
         )?;
-        if verdict.is_some() && prior_for_anchor > 0 {
-            return Err("DEFER_VETKD_DISPUTE_CONFLICT".into());
-        }
         Ok(())
     }
 

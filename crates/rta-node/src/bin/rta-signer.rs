@@ -1234,6 +1234,8 @@ struct WarmSampleGSlot {
 struct VetKdHealth {
     excluded: BTreeMap<u32, Instant>,
     warm: VecDeque<WarmSampleGSlot>,
+    /// Dropped slots that the surviving members still hold until they are cancelled.
+    orphaned: Vec<WarmSampleGSlot>,
     next_seq: u64,
     subset_cursor: usize,
     next_prepare: Option<Instant>,
@@ -1242,9 +1244,14 @@ struct VetKdHealth {
 impl VetKdHealth {
     fn prune_stale_workers(&mut self, workers: &Workers) {
         self.warm.retain(|slot| {
-            slot.group
+            let alive = slot
+                .group
                 .iter()
-                .all(|&(id, pid)| workers.get(&id).is_some_and(|w| w.child.id() == pid))
+                .all(|&(id, pid)| workers.get(&id).is_some_and(|w| w.child.id() == pid));
+            if !alive {
+                self.orphaned.push(slot.clone());
+            }
+            alive
         });
     }
 
@@ -1272,7 +1279,7 @@ impl VetKdHealth {
     }
 
     fn cancel_preparation(&mut self, workers: &mut Workers) {
-        let drained: Vec<_> = self.warm.drain(..).collect();
+        let drained: Vec<_> = self.warm.drain(..).chain(self.orphaned.drain(..)).collect();
         for slot in &drained {
             Self::cancel_slot(workers, slot);
         }
@@ -1366,9 +1373,14 @@ impl VetKdHealth {
         let now = Instant::now();
         self.prune_stale_workers(workers);
         self.warm.retain(|slot| {
-            slot.group
+            let usable = slot
+                .group
                 .iter()
-                .all(|&(id, _)| self.excluded.get(&id).is_none_or(|until| *until <= now))
+                .all(|&(id, _)| self.excluded.get(&id).is_none_or(|until| *until <= now));
+            if !usable {
+                self.orphaned.push(slot.clone());
+            }
+            usable
         });
         let healthy = workers
             .keys()
@@ -1381,6 +1393,10 @@ impl VetKdHealth {
 
     fn precompute(&mut self, workers: &mut Workers, threshold: usize) {
         self.prune_stale_workers(workers);
+        // Free the workers' bounded queue before preparing anything new.
+        for slot in std::mem::take(&mut self.orphaned) {
+            Self::cancel_slot(workers, &slot);
+        }
         if threshold < 3
             || workers.len() < threshold
             || self.next_prepare.is_some_and(|t| Instant::now() < t)

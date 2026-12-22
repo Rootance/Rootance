@@ -476,6 +476,8 @@ sleep 3
 
 > With exact 30-bit coefficients, the compact ciphertext adds 40,592 bytes to the plaintext. Resharing preserves the master public key. Signers use the new epoch’s material for delivery.
 
+Add `--async` to `extract-key` or `derive` to submit the paid request asynchronously and poll for the result.
+
 ### 5.4 Light-Client Account Proofs
 
 `rta-cli verify account-proof` detects standalone JSON, multi-host JSON and binary CBOR. Use `--id` to fetch from a gateway or `--proof` to read a local file. Supply `--id` with a file to check the intended account. An exclusion requires `--id` and returns `exists: false` and `account: null`.

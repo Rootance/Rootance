@@ -1181,8 +1181,17 @@ pub(crate) type VetKdHttpWaiter = Arc<(
 )>;
 
 pub(crate) enum VetKdHttpJobStatus {
-    InFlight { waiter: VetKdHttpWaiter },
-    Completed { response_json: Vec<u8> },
+    InFlight {
+        waiter: VetKdHttpWaiter,
+    },
+    Completed {
+        response_json: Vec<u8>,
+    },
+    Failed {
+        code: u16,
+        kind: &'static str,
+        detail: String,
+    },
 }
 
 pub(crate) struct VetKdHttpJobEntry {

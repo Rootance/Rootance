@@ -467,7 +467,20 @@ impl SharedSessionAcceptor {
         let acceptor = if let Some(existing) = table.get(&addr).and_then(|w| w.upgrade()) {
             existing
         } else {
-            let listener = TcpListener::bind(addr).map_err(|e| e.to_string())?;
+            // The last owner of a previous acceptor may still be closing its listener.
+            let retry_until = Instant::now() + Duration::from_millis(200);
+            let listener = loop {
+                match TcpListener::bind(addr) {
+                    Ok(listener) => break listener,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::AddrInUse
+                            && Instant::now() < retry_until =>
+                    {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
+            };
             listener.set_nonblocking(true).map_err(|e| e.to_string())?;
             let sessions = std::sync::Arc::new(std::sync::Mutex::new(
                 BTreeMap::<Hash, SessionInboxEntry>::new(),
@@ -853,6 +866,16 @@ impl Mesh {
                         .filter(|peer| *peer > id && !links.contains_key(peer))
                         .collect();
                     return Err(format!("mpc peer {missing:?}: inbound connection timeout"));
+                }
+                if busy >= 4 {
+                    // Every handshake slot is taken: wait for one instead of spinning.
+                    if let Ok(result) = rx.recv_timeout(Duration::from_millis(5)) {
+                        busy -= 1;
+                        if let Ok((peer, link)) = result {
+                            links.entry(peer).or_insert(link);
+                        }
+                    }
+                    continue;
                 }
                 while busy < 4 {
                     match inbound_rx.recv_timeout(Duration::from_millis(5)) {

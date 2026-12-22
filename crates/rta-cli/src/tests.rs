@@ -51,7 +51,7 @@ fn vetkd_chain_id_online_checks_gateway_and_zero_deadline_expires_cleanly() {
 
 #[test]
 #[ignore = "waits past the ordinary 90-second HTTP deadline on loopback"]
-fn synchronous_vetkd_waits_for_a_delayed_response_without_reposting() {
+fn long_post_waits_for_a_delayed_response_without_reposting() {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use std::sync::mpsc;
@@ -60,7 +60,16 @@ fn synchronous_vetkd_waits_for_a_delayed_response_without_reposting() {
     let url = format!("http://{}/pki/vetkd/derive", listener.local_addr().unwrap());
     let (tx, rx) = mpsc::channel();
     let client = std::thread::spawn(move || {
-        let _ = tx.send(post_vetkd_derive(&url, b"{}"));
+        let deadline = Instant::now() + Duration::from_secs(240);
+        let _ = tx.send(http_until_with_headers(
+            "POST",
+            &url,
+            Some("application/jose+json"),
+            None,
+            &[],
+            b"{}",
+            deadline,
+        ));
     });
     let (mut stream, _) = listener.accept().unwrap();
     stream

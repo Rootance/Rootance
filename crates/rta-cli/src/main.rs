@@ -339,21 +339,6 @@ fn http_request(
         Instant::now() + Duration::from_secs(90),
     )
 }
-// Synchronous extraction includes the replica exchange and durable settlement.
-// Bound the entire paid POST and return its first response without resubmitting.
-#[cfg_attr(not(test), allow(dead_code))]
-fn post_vetkd_derive(url: &str, jws: &[u8]) -> Result<HttpResp, String> {
-    http_until_with_headers(
-        "POST",
-        url,
-        Some("application/jose+json"),
-        None,
-        &[],
-        jws,
-        Instant::now() + Duration::from_secs(240),
-    )
-}
-
 fn submit_idempotent_vetkd_derive_jws(
     kf: &KeyFile,
     base_url: &str,

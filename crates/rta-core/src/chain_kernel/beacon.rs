@@ -247,6 +247,31 @@ pub(super) fn spent_scheduled_pulse(
     })
 }
 
+/// A reservation-funded order that closes without any attempt keeps its capacity targeted, so the
+/// consumed use is handed back to the account that reserved it.
+pub(super) fn restored_reservation(
+    call: &QueuedThresholdSyscall,
+    e: &crate::threshold::PendingSyscallEntry,
+    entries: &OverlayMap<'_, Hash256, BeaconNamespaceEntry>,
+) -> Option<(Hash256, BeaconNamespaceEntry)> {
+    use crate::threshold::RegisteredHold::Targeted;
+    if e.next_attempt != 0 || e.registered_hold != Some(Targeted) {
+        return None;
+    }
+    let owner = call.caller_account();
+    let key = crate::state_delta::vetkd_reservation_state_key(&e.context.key_id, &owner);
+    let held = match entries.get(&key) {
+        Some(BeaconNamespaceEntry::VetKdUseReservation { reserved_uses, .. }) => *reserved_uses,
+        _ => 0,
+    };
+    let entry = BeaconNamespaceEntry::VetKdUseReservation {
+        master_key_id: e.context.key_id,
+        owner,
+        reserved_uses: held.saturating_add(1),
+    };
+    Some((key, entry))
+}
+
 pub fn parse_chain_timelock_utc_scope(chain_id: &str, enforced_scope: &str) -> Option<u64> {
     let rest = enforced_scope.strip_prefix("chain:")?;
     let (embedded_chain, inner) = rest.split_once('|')?;

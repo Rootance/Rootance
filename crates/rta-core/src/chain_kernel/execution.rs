@@ -257,6 +257,12 @@ impl Chain {
                         staged.maps.beacon_entries.insert(key, marker);
                         tx_dirty.beacon_entries.insert(key);
                     }
+                    if let Some((key, entry)) =
+                        restored_reservation(call, e, &staged.maps.beacon_entries)
+                    {
+                        staged.maps.beacon_entries.insert(key, entry);
+                        tx_dirty.beacon_entries.insert(key);
+                    }
                     tx_dirty.vetkd_masters.insert(key);
                 } else {
                     call.validate_pending(

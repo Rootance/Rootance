@@ -1363,14 +1363,14 @@ fn signed_payload_digest(
             sha3::Digest::update(&mut h, &**digest);
         }
         SystemPrimitivePayload::RegisterVetKdTransportKey { tpk } => {
-            sha3::Digest::update(&mut h, [0x2b]);
+            sha3::Digest::update(&mut h, [0x32]);
             hash_tpk(&mut h, tpk);
         }
         SystemPrimitivePayload::ReserveVetKdUse {
             master_key_id,
             from_recovery,
         } => {
-            sha3::Digest::update(&mut h, [0x2c]);
+            sha3::Digest::update(&mut h, [0x33]);
             sha3::Digest::update(&mut h, &**master_key_id);
             sha3::Digest::update(&mut h, [u8::from(*from_recovery)]);
         }
