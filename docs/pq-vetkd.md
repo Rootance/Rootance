@@ -44,8 +44,6 @@ For registered UTC masters, save the authenticated record with `verify-key --rec
 
 The `extract-key` and legacy `derive` commands allow up to 240 seconds for the paid JWS POST. They send an `Idempotency-Key` derived from the payload and resubmit once with the same key after a connection error or `502`–`504`; `--async` polls for the result instead. The gateway keeps jobs in memory, so after a gateway restart a lost response leaves settlement uncertain.
 
-On-chain Simplex transactions `RegisterVetKdTransportKey` (`periods` `1..=12`, `50 Gas × periods`, `1,024` global / `16` per-account active handles) and `ReserveVetKdUse` (`periods` `1..=36` covering 3-year exact-second UTC timelocks, `10 Gas × periods`, up to `8` 5-attempt slots per `(K, account)` and at most half of the active `Free` or `Recovery` pool) expire automatically per block in `O(k log N)` without refundable storage-deposit bonds; callers without a registered handle can always fall back to `TransportKeyRef::Inline`.
-
 ## 1. The Developer's Key-Management Dilemma
 
 Suppose you are building an encrypted cloud vault, an autonomous AI agent secret store, a cross-device password manager, or a sealed-bid auction. Today you face an uncomfortable trade-off:

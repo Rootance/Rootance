@@ -1453,9 +1453,8 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
     let full_caps = BTreeMap::from([(ByteArray::new(k1_id), 64u64)]);
     let empty_tests = BTreeMap::new();
 
-    // First verify RFC §3.3 `0 U, 0 M` handover while `k1_id` is still `Active` with full
-    // `maintenance == MAINTENANCE (4,096) > 0` and `used < MASTER_LIMIT`: omitting `k1_id` from
-    // `test_keys` MUST succeed and consume `0 U` and `0 M`!
+    // While `k1_id` still has remaining maintenance & lifetime budget (`maintenance > 0 && used < MASTER_LIMIT`),
+    // omitting its self-test from `test_keys` MUST fail with `INCOMPLETE_VETKD_HANDOVER_SELF_TEST`!
     let pre_handover_snap = chain.export_ledger_snapshot();
     {
         let maint_before = chain.vetkd_masters[&k1_id].budget.maintenance;
@@ -1480,7 +1479,7 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
         .unwrap();
         let ready_active =
             Chain::vetkd_handover_readiness_digest(&dh_active, &empty_tests).unwrap();
-        chain
+        let err = chain
             .apply_system_op(SystemOp::CompleteVetKdBatchHandover {
                 target_epoch: 2,
                 master_anchors: full_anchors.clone(),
@@ -1498,10 +1497,8 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
                     b"QTN-VETKD-BATCH-HANDOVER-SIG-V2",
                 ),
             })
-            .unwrap();
-        assert_eq!(chain.vetkd_masters[&k1_id].activated_epoch, 2);
-        assert_eq!(chain.vetkd_masters[&k1_id].budget.maintenance, maint_before);
-        assert_eq!(chain.vetkd_masters[&k1_id].budget.used, used_before);
+            .unwrap_err();
+        assert!(err.contains("INCOMPLETE_VETKD_HANDOVER_SELF_TEST"), "{err}");
     }
     chain.restore_ledger_snapshot(pre_handover_snap).unwrap();
 

@@ -78,9 +78,6 @@ impl HandoverChecks {
         )?;
         let scope = format!("chain:{chain}|vetkd-handover:{epoch}");
         let identity = hex::encode(digest);
-        // Per Multi-Master RFC §3.3, cross-epoch handover defaults to zero-preimage (`0 U, 0 M`)
-        // so `M = 4,096` stays reserved for `Preparing` smoke self-tests and active diagnostics;
-        // any master explicitly included in `tests` is verified and charged `1 M, 1 U`.
         for (id, test) in tests {
             let Some((mpk, maint, used)) = self.masters.get(id) else {
                 return Err("INCOMPLETE_VETKD_HANDOVER_SELF_TEST".into());
@@ -92,6 +89,12 @@ impl HandoverChecks {
                 return Err("INVALID_VETKD_HANDOVER_CHALLENGE".into());
             }
             test.into_verified_key(mpk)?;
+        }
+        // Only a master without any budget left for a test extraction may skip its self-test.
+        if self.masters.iter().any(|(id, (_, maint, used))| {
+            *maint > 0 && *used < crate::threshold::MASTER_LIMIT && !tests.contains_key(id)
+        }) {
+            return Err("INCOMPLETE_VETKD_HANDOVER_SELF_TEST".into());
         }
         Ok(())
     }
@@ -2084,8 +2087,8 @@ impl Chain {
                 rec.epoch_pool_capacity
                     .insert(target_epoch, master_capacities[&rec.master_key_id]);
                 rec.authority = Some(next_authority.clone());
-                // Optional domain-bound self-test extraction: masters omitted from `test_keys`
-                // undergo pure RFC §3.3 zero-preimage anchor handover (`0 U, 0 M`).
+                // Domain-bound handover self-test extraction: required whenever maintenance and
+                // lifetime capacity remain; only exhausted masters may omit `test_keys`.
                 if test_keys.contains_key(&rec.master_key_id) {
                     rec.budget.maintenance -= 1;
                     rec.budget.used += 1;
