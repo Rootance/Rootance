@@ -650,6 +650,7 @@ fn forward_http_once_with_headers_and_accept(
             || path.starts_with("/rpc/tx/")
             || path.starts_with("/rpc/app/")
             || path.starts_with("/rpc/state/proof/")
+            || path.starts_with("/chain/state/proof/")
             || path.starts_with("/rpc/mtc/")
             || path.starts_with("/mtc/")
             || path.starts_with("/pki/vetkd/keys")
