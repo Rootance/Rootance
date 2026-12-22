@@ -114,8 +114,11 @@ fn active_checks_reject_wrong_degree_and_fold_before_delta() {
         BTreeMap::new(),
         ChaCha20Rng::seed_from_u64(3),
         |_, mut b, p| {
-            if b.len() == 4 * MP12_ACTIVE_CHECK_LANES * FOLD_EVALS + 32 {
-                b[0] ^= 1;
+            let fold0_bytes =
+                4 * (2 * MP12_ACTIVE_CHECK_LANES + MP12_ACTIVE_CHECK_LANES * FOLD_EVALS) + 32;
+            if b.len() == fold0_bytes {
+                // Corrupt `H_0(0)` right after the `2 * MP12_ACTIVE_CHECK_LANES` prefix scalars.
+                b[8 * MP12_ACTIVE_CHECK_LANES] ^= 1;
             }
             Ok((vec![(1, b)], p, [0; 32]))
         },
@@ -126,6 +129,154 @@ fn active_checks_reject_wrong_degree_and_fold_before_delta() {
         .verify_mul_tape_active()
         .unwrap_err()
         .contains("SUM_CHECK_FAILED"));
+}
+
+#[test]
+fn subset_independent_batch_preparation_serves_distinct_online_subsets() {
+    use crate::pq_vetkd::*;
+    use crate::shamir::setup_pairwise_prf_network_for_ids;
+
+    let mut rng = ChaCha20Rng::seed_from_u64(0x5EED_BA7C);
+    let full_members = [1u32, 3, 5, 7, 9];
+    let threshold = 3usize;
+    let batch_size = 2usize;
+    let books = setup_pairwise_prf_network_for_ids(&full_members, &mut rng);
+    let (master, reps) =
+        run_pq_vetkd_dkg_with_ids(1, threshold, &full_members, 2, &books, &mut rng).unwrap();
+
+    // Run ONE committee-wide `(n = 5, f = 1)` vectorized batch preparation of `B = 2` slots:
+    let fresh = setup_pairwise_prf_network_for_ids(&full_members, &mut rng);
+    let mut channels = BTreeMap::new();
+    let mut inputs = BTreeMap::new();
+    for &id in &full_members {
+        let mut tx = BTreeMap::new();
+        for &dest in &full_members {
+            let (send, recv) = std::sync::mpsc::sync_channel(1);
+            tx.insert(dest, send);
+            inputs
+                .entry(dest)
+                .or_insert_with(BTreeMap::new)
+                .insert(id, recv);
+        }
+        channels.insert(id, tx);
+    }
+    let mut batches = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for (id, tx) in channels {
+            let rx = inputs.remove(&id).unwrap();
+            let seeds = fresh[&id].peer_seeds.clone();
+            handles.push(scope.spawn(move || {
+                let batch = prepare_batch_on_links(
+                    id,
+                    1,
+                    &full_members,
+                    threshold,
+                    batch_size,
+                    seeds,
+                    [0x42; 32],
+                    |r, tr, packets| {
+                        for (dest, bytes) in packets {
+                            tx[&dest].send((r, tr, bytes)).unwrap();
+                        }
+                        Ok(rx
+                            .iter()
+                            .map(|(&sender, ch)| {
+                                let (rr, prev, bytes) = ch.recv().unwrap();
+                                assert_eq!((r, tr), (rr, prev));
+                                (sender, bytes)
+                            })
+                            .collect())
+                    },
+                )
+                .unwrap();
+                (id, batch)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<BTreeMap<_, _>>()
+    });
+
+    // Consume slot 0 on subset A `[1, 5, 9]` and slot 1 on DIFFERENT subset B `[3, 5, 7]`!
+    let (tpk, tsk) = generate_transport_keypair(&mut rng);
+    for (idx, subset) in [[1u32, 5, 9], [3u32, 5, 7]].into_iter().enumerate() {
+        let ct = pq_vetkd_encrypt(&master, "batch-test", &format!("id-{idx}"), b"subset-ok", &mut rng);
+        let (mut states, mut msgs): (Vec<_>, Vec<_>) = subset
+            .iter()
+            .map(|id| {
+                let prep = batches.get_mut(id).unwrap().remove(0);
+                InteractiveObliviousSampleG::start_prepared(
+                    &reps[id],
+                    &subset,
+                    (idx as u64) + 10,
+                    idx as u64,
+                    "batch-test",
+                    &format!("id-{idx}"),
+                    None,
+                    None,
+                    Some(prep),
+                )
+                .unwrap()
+            })
+            .unzip();
+        // Ensure non-participating members also advance past slot 0 for the second iteration:
+        for &id in &full_members {
+            if !subset.contains(&id) {
+                batches.get_mut(&id).unwrap().remove(0);
+            }
+        }
+        let mut rounds = 0usize;
+        let mut deltas = Vec::new();
+        while !msgs.is_empty() {
+            rounds += 1;
+            let mut next = Vec::new();
+            for st in &states {
+                st.in_tx
+                    .as_ref()
+                    .unwrap()
+                    .send(msgs.iter().map(|m| m.for_recipient(st.node_id)).collect())
+                    .unwrap();
+            }
+            for st in &mut states {
+                match st.out_rx.recv().unwrap().unwrap() {
+                    ObliviousSampleGStepOut::NextRound(m) => next.push(m),
+                    ObliviousSampleGStepOut::Done { delta_z_packed, .. } => deltas.push(delta_z_packed),
+                }
+            }
+            msgs = next;
+        }
+        // Verify online round count dropped below 21 (`20` rounds vs former `25` rounds)!
+        assert!(rounds <= 20, "expected <= 20 online rounds, got {rounds}");
+        let shares: Vec<_> = subset
+            .iter()
+            .zip(&deltas)
+            .map(|(id, delta)| {
+                replica_derive_encrypted_vetkd_share_with_delta(
+                    &reps[id],
+                    &subset,
+                    (idx as u64) + 10,
+                    idx as u64,
+                    "batch-test",
+                    &format!("id-{idx}"),
+                    Some(&ct),
+                    &tpk,
+                    delta,
+                )
+                .unwrap()
+            })
+            .collect();
+        let agg = aggregate_encrypted_vetkd_shares(&shares, threshold).unwrap();
+        let sk = client_recover_and_verify_identity_key(
+            &master,
+            &tsk,
+            "batch-test",
+            &format!("id-{idx}"),
+            &agg,
+        )
+        .unwrap();
+        assert_eq!(vetkd_ibe_decrypt(&master, &sk, &ct).unwrap(), b"subset-ok");
+    }
 }
 
 #[test]

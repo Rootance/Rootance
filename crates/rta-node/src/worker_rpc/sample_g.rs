@@ -162,17 +162,20 @@ pub(super) fn run(
     }
 }
 
-use rta_core::mp12_mpc::{prepare_on_links, PreparedSampleG};
+use rta_core::mp12_mpc::{
+    prepare_batch_on_links, PreparedSampleG, DEFAULT_SAMPLE_G_BATCH_SIZE,
+};
 
-pub(crate) const MAX_SAMPLE_G_PREPARATIONS: usize = 4;
+pub(crate) const MAX_SAMPLE_G_PREPARATIONS: usize = 32;
 
 pub(super) struct Preparation {
     ids: Vec<u32>,
     seq: u64,
     epoch: u64,
     abort: MeshAbort,
-    task: Option<std::thread::JoinHandle<Result<PreparedSampleG, String>>>,
-    data: Option<PreparedSampleG>,
+    task: Option<std::thread::JoinHandle<Result<Vec<PreparedSampleG>, String>>>,
+    batch_digest: Option<Id>,
+    data: std::collections::VecDeque<PreparedSampleG>,
 }
 
 impl Drop for Preparation {
@@ -191,6 +194,8 @@ impl Preparation {
         node: u32,
         epoch: u64,
         ids: Vec<u32>,
+        threshold: usize,
+        batch_size: usize,
         seq: u64,
     ) -> Result<Self, String> {
         let abort = mesh.abort_handle()?;
@@ -198,7 +203,18 @@ impl Preparation {
         let members = ids.clone();
         let task = std::thread::Builder::new()
             .name("vetkd-prepare".into())
-            .spawn(move || prepare_group(&mut mesh, session, node, epoch, &members, seeds))
+            .spawn(move || {
+                prepare_group(
+                    &mut mesh,
+                    session,
+                    node,
+                    epoch,
+                    &members,
+                    threshold,
+                    batch_size,
+                    seeds,
+                )
+            })
             .map_err(|e| e.to_string())?;
         Ok(Self {
             ids,
@@ -206,17 +222,29 @@ impl Preparation {
             epoch,
             abort,
             task: Some(task),
-            data: None,
+            batch_digest: None,
+            data: std::collections::VecDeque::new(),
         })
+    }
+
+    fn slot_count(&self) -> usize {
+        if self.task.is_some() {
+            1
+        } else {
+            self.data.len()
+        }
     }
 
     fn poll(&mut self) -> Result<Option<Id>, String> {
         if self.task.as_ref().is_some_and(|t| t.is_finished()) {
             let task = self.task.take().ok_or("missing preparation task")?;
-            self.data = Some(task.join().map_err(|_| "preparation stopped")??);
+            let slots = task.join().map_err(|_| "preparation stopped")??;
+            let first = slots.first().ok_or("empty preparation batch")?;
+            self.batch_digest = Some(Id::new(first.digest()));
+            self.data = slots.into();
             self.abort = MeshAbort::default();
         }
-        Ok(self.data.as_ref().map(|p| Id::new(p.digest())))
+        Ok(self.batch_digest)
     }
 
     #[cfg(test)]
@@ -247,7 +275,7 @@ impl Preparation {
         seq: u64,
         epoch: u64,
     ) -> Result<Option<Option<Id>>, String> {
-        queue.retain(|p| p.epoch == epoch);
+        queue.retain(|p| p.epoch == epoch && (p.task.is_some() || !p.data.is_empty()));
         if let Some(pos) = queue.iter().position(|p| p.ids == ids && p.seq == seq) {
             return match queue[pos].poll() {
                 Ok(prepared) => Ok(Some(prepared)),
@@ -269,12 +297,24 @@ impl Preparation {
         let mut idx = 0;
         while idx < queue.len() {
             match queue[idx].poll() {
-                Ok(Some(d)) if d == digest => {
-                    let removed = queue.remove(idx).ok_or("missing SampleG preparation")?;
-                    return removed.take(digest, epoch);
+                Ok(Some(_)) => {
+                    if let Some(s_pos) = queue[idx]
+                        .data
+                        .iter()
+                        .position(|slot| slot.digest() == *digest)
+                    {
+                        let taken = queue[idx]
+                            .data
+                            .remove(s_pos)
+                            .ok_or("missing SampleG preparation")?;
+                        if queue[idx].data.is_empty() {
+                            queue.remove(idx);
+                        }
+                        return Ok(taken);
+                    }
+                    idx += 1;
                 }
-                Ok(_) => idx += 1,
-                // An unrelated failed preparation must not hide a later match.
+                Ok(None) => idx += 1,
                 Err(_) => {
                     queue.remove(idx);
                 }
@@ -283,12 +323,18 @@ impl Preparation {
         Err("missing SampleG preparation".into())
     }
 
+    #[cfg(test)]
     pub(super) fn take(mut self, digest: Id, epoch: u64) -> Result<PreparedSampleG, String> {
-        if self.epoch != epoch || self.poll()? != Some(digest) {
+        if self.epoch != epoch || self.poll()?.is_none() {
             return Err("stale SampleG preparation".into());
         }
+        let pos = self
+            .data
+            .iter()
+            .position(|s| s.digest() == *digest)
+            .ok_or_else(|| String::from("stale SampleG preparation"))?;
         self.data
-            .take()
+            .remove(pos)
             .ok_or_else(|| "missing SampleG preparation".into())
     }
 }
@@ -300,6 +346,7 @@ impl WorkerNetwork {
         live: &mut Session,
         ids: Vec<u32>,
         seq: u64,
+        batch: u32,
     ) -> Result<Reply, String> {
         if ids.is_empty() {
             if seq == 0 {
@@ -320,12 +367,13 @@ impl WorkerNetwork {
             return Err("invalid preparation group".into());
         }
         let seq_num = seq.max(1);
+        let batch_size = (batch.max(1) as usize).min(DEFAULT_SAMPLE_G_BATCH_SIZE);
         if let Some(prepared) =
             Preparation::poll_queue(&mut live.preparations, &ids, seq_num, epoch)?
         {
             return Ok(Reply::SampleGPreparation { prepared });
         }
-        let (chain, key_id, peers) = if v.imported_mode() && v.data.offline.is_none() {
+        let (chain, key_id, threshold, peers) = if v.imported_mode() && v.data.offline.is_none() {
             if !v.has_scoped_masters()? {
                 return Ok(Reply::Discarded);
             }
@@ -334,14 +382,21 @@ impl WorkerNetwork {
             let (head, proofs) = self.fresh(
                 v,
                 0,
-                action_digest("PrepareSampleG", node, &hash("PrepGroup", &(key_id, seq_num, &ids))?)?,
+                action_digest(
+                    "PrepareSampleG",
+                    node,
+                    &hash("PrepGroup", &(key_id, seq_num, batch_size as u32, &ids))?,
+                )?,
             )?;
             let DecodedStateEntry::CommitteeEpoch(state) =
                 head.lookup(&proofs, comm_state_key(Slot::VetKd))?
             else {
                 return Err("missing committee for SampleG preparation".into());
             };
-            if state.epoch != epoch || state.threshold != ids.len() {
+            if state.epoch != epoch
+                || ids.len() < state.threshold
+                || ids.len() > state.members.len()
+            {
                 return Err("invalid preparation group".into());
             }
             let mut roster_pins = BTreeMap::new();
@@ -366,15 +421,18 @@ impl WorkerNetwork {
             head.still_fresh()?;
             let peers =
                 select_preparation_peers(&self.peers, &self.successor_peers, &ids, &roster_pins)?;
-            (chain, key_id, peers)
+            (chain, key_id, state.threshold, peers)
         } else {
             let key = self.vetkd_key(v)?;
-            if key.chain != self.genesis.chain_id || key.threshold() != ids.len() {
+            if key.chain != self.genesis.chain_id
+                || ids.len() < key.threshold()
+                || ids.len() > key.roster.len()
+            {
                 return Err("invalid preparation group".into());
             }
             let peers =
                 select_preparation_peers(&self.peers, &self.successor_peers, &ids, &key.roster)?;
-            (key.chain.clone(), key.key_id, peers)
+            (key.chain.clone(), key.key_id, key.threshold(), peers)
         };
         let net = Network {
             plan: Plan {
@@ -385,7 +443,7 @@ impl WorkerNetwork {
                 number: seq_num,
                 participants: ids.clone(),
                 roster_root: Network::root(&peers)?,
-                width: 1,
+                width: batch_size as u8,
                 proving_parallelism: 1,
             },
             peers,
@@ -393,11 +451,28 @@ impl WorkerNetwork {
         let session = hash("VetKdPreparation", &net.plan)?;
         let io = SealedDelivery::for_network(&net, &v.data)?;
         let mesh = Mesh::connect_online(&net, &v.data, &io, session)?;
-        while live.preparations.len() >= MAX_SAMPLE_G_PREPARATIONS {
-            live.preparations.pop_front();
+        while live
+            .preparations
+            .iter()
+            .map(Preparation::slot_count)
+            .sum::<usize>()
+            + batch_size
+            > MAX_SAMPLE_G_PREPARATIONS
+            && !live.preparations.is_empty()
+        {
+            let pop_whole = live
+                .preparations
+                .front()
+                .is_none_or(|front| front.task.is_some() || front.data.len() <= 1);
+            if pop_whole {
+                live.preparations.pop_front();
+            } else if let Some(front) = live.preparations.front_mut() {
+                front.data.pop_front();
+            }
         }
-        live.preparations
-            .push_back(Preparation::start(mesh, session, node, epoch, ids, seq_num)?);
+        live.preparations.push_back(Preparation::start(
+            mesh, session, node, epoch, ids, threshold, batch_size, seq_num,
+        )?);
         Ok(Reply::SampleGPreparation { prepared: None })
     }
 }
@@ -428,18 +503,23 @@ fn select_preparation_peers(
     Ok(peers)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_group(
     mesh: &mut Mesh,
     session: Hash,
     node: u32,
     epoch: u64,
     members: &[u32],
+    threshold: usize,
+    batch_size: usize,
     seeds: BTreeMap<u32, Hash>,
-) -> Result<PreparedSampleG, String> {
-    prepare_on_links(
+) -> Result<Vec<PreparedSampleG>, String> {
+    prepare_batch_on_links(
         node,
         epoch,
         members,
+        threshold,
+        batch_size,
         seeds,
         session,
         |r, previous, packets| {
@@ -498,7 +578,8 @@ fn preparation_peers_follow_rotated_pins_and_clear_failed_polls() {
         epoch: 1,
         abort: MeshAbort::default(),
         task: Some(std::thread::spawn(|| Err("mpc peer 2: connection timeout".into()))),
-        data: None,
+        batch_digest: None,
+        data: std::collections::VecDeque::new(),
     });
     while !failed.as_ref().unwrap().task.as_ref().unwrap().is_finished() {
         std::thread::sleep(Duration::from_millis(1));
@@ -513,7 +594,7 @@ fn preparation_peers_follow_rotated_pins_and_clear_failed_polls() {
 #[test]
 fn cancelling_preparation_releases_the_listener_port() {
     crate::ceremony_net::assert_mesh_released_on_drop(|mesh, session| {
-        Preparation::start(mesh, session, 1, 1, vec![1, 2, 3], 1).unwrap()
+        Preparation::start(mesh, session, 1, 1, vec![1, 2, 3], 3, 1, 1).unwrap()
     });
 }
 
@@ -566,6 +647,7 @@ fn mesh_routes_private_sample_g_and_recovers_the_identity() {
     let (tpk, tsk) = generate_transport_keypair(&mut rng);
     drop(sockets);
     let preparation = hash("VetKdPreparation", &net.plan).unwrap();
+    let threshold = master.threshold;
     let mut jobs = std::thread::scope(|scope| {
         let mut handles = vec![];
         for v in &vaults {
@@ -573,7 +655,7 @@ fn mesh_routes_private_sample_g_and_recovers_the_identity() {
             handles.push(scope.spawn(move || {
                 let io = SealedDelivery::for_network(net, v).unwrap();
                 let mesh = Mesh::connect_online(net, v, &io, preparation).unwrap();
-                Preparation::start(mesh, preparation, v.node_id, 1, ids, 1).unwrap()
+                Preparation::start(mesh, preparation, v.node_id, 1, ids, threshold, 1, 1).unwrap()
             }));
         }
         handles

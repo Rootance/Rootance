@@ -189,10 +189,10 @@ pub fn generate_transport_keypair<R: Rng>(
 }
 
 /// Maximum combined non-zero trit Hamming weight `||s_blk||_1 + ||e_blk||_1` per 2,048-slot
-/// Ring-LWE transport block (`Binomial(4096, 14/64)` has mean `896`, std `26.46`, so `1,250`
-/// accepts honest keys with `> 1 - 2^{-40}` probability while blocking full-weight `{\pm 1}^{2048}`
-/// adversarial `tpk` noise-amplification refund proofs).
-pub const MAX_TPK_BLOCK_HAMMING_WEIGHT: usize = 1_250;
+/// Ring-LWE transport block (`Binomial(4096, 14/64)` has mean `896`, std `26.46`, so `1,150`
+/// (`+9.6 sigma`) accepts honest keys with `> 1 - 2^{-60}` probability while tightly bounding
+/// 28-bit `u_sum` modulus-switching cross-term noise and blocking adversarial `tpk` refund proofs).
+pub const MAX_TPK_BLOCK_HAMMING_WEIGHT: usize = 1_150;
 
 /// Verifies that `tsk` is the valid short ternary Ring-LWE secret opening (`s_blk, e_blk ∈ {-1, 0, 1}`)
 /// of `tpk` (`b_blk(Y) == a_base(Y) * s_blk(Y) + e_blk(Y) mod (Y^2048 + 1, Q_MP12)`) and satisfies

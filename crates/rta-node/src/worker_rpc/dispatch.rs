@@ -575,6 +575,22 @@ impl WorkerNetwork {
                 v.swap_staged()?;
                 result
             }
+            Job::WithProofBundle {
+                proof_bundle,
+                request,
+            } => {
+                if proof_bundle.len() > MAX_BUNDLE {
+                    return Err("oversized driver proof bundle".into());
+                }
+                let inner = decode_worker_job(&request)?;
+                if matches!(inner, Job::WithProofBundle { .. }) {
+                    return Err("nested WithProofBundle forbidden".into());
+                }
+                *self.hint_bundle.lock().unwrap() = Some(proof_bundle);
+                let result = Box::pin(self.dispatch(v, live, staged, pass, inner)).await;
+                *self.hint_bundle.lock().unwrap() = None;
+                result
+            }
             other => self.run(v, live, other).await,
         }
     }

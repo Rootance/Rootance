@@ -10,9 +10,11 @@ impl WorkerNetwork {
         let node = v.data.node_id;
         live.reap(v);
         match job {
-            Job::PrepareSampleG { signers, seq } => {
-                return self.prepare_sample_g(v, live, signers, seq)
-            }
+            Job::PrepareSampleG {
+                signers,
+                seq,
+                batch,
+            } => return self.prepare_sample_g(v, live, signers, seq, batch),
             Job::VetKdSampleGStep {
                 call_id,
                 decision,
@@ -334,6 +336,8 @@ impl WorkerNetwork {
             None
         };
         let action = action_digest(stage, node, &decision)?;
+        let cp_at_fetch = v.verified_checkpoint()?.map(|c| (c.0, c.1));
+        let auth_fetched_at = std::time::Instant::now();
         let auth = match cached {
             Some(auth) => auth,
             None if matches!(job, Job::Witness { .. }) => {
@@ -377,7 +381,21 @@ impl WorkerNetwork {
                     .await?;
                 let (delta, binding) = sample_g::run(&mut mesh, session, state, msg)?;
                 let action = action_digest("DeriveAndWitness", node, &decision)?;
-                let fresh = self.authorize_vetkd(v, call_id, decision, action)?;
+                let can_reuse_auth = auth
+                    .call()
+                    .is_ok_and(|c| c.app_derivation(&self.genesis.chain_id).is_ok_and(|a| a.is_none()))
+                    && reuse_signing_head(
+                        auth_fetched_at.elapsed(),
+                        cp_at_fetch,
+                        v.verified_checkpoint()?.map(|c| (c.0, c.1)),
+                        (auth.height, auth.head()),
+                        auth.call().is_ok(),
+                    );
+                let fresh = if can_reuse_auth {
+                    auth.rebind_action(action)?
+                } else {
+                    self.authorize_vetkd(v, call_id, decision, action)?
+                };
                 let fresh_master = fresh
                     .registered_mpk
                     .as_ref()

@@ -41,11 +41,11 @@ fn largest_vetkd_handover_fits_the_http_and_proposal_limit() {
         outgoing_signatures: signatures.clone(),
         readiness_signatures: signatures,
         test_keys: ids.iter().map(|&k| (k, PackedVetKdIdentityKeyV3 {
-            version: 3,
+            version: 5,
             mpk_digest: k,
             canister_scope: "X".repeat(256),
             identity: "0".repeat(64),
-            sk_packed_22bit: ByteBuf::from(vec![0; 29_568]),
+            sk_packed_22bit: ByteBuf::from(vec![0; rta_core::pq_vetkd::VETKD_PACKED_SK_20BIT_BYTES]),
         })).collect(),
     };
     let size = cbor2::to_canonical_vec(&op).unwrap().len();

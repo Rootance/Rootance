@@ -1,11 +1,11 @@
 use super::*;
 
-/// Packs `sk_signed ∈ R^{42}` (`|coeff| <= VETKD_BETA_SK = 1,125,000`) into exact 22-bit
-/// offset-binary form (`u = (coeff + VETKD_BETA_SK) as u32 ∈ [0, 2,250,000] < 2^22`, `29,568 B`).
-pub fn pack_sk_signed_22bit(
+/// Packs `sk_signed ∈ R^{42}` (`|coeff| <= VETKD_BETA_SK = 480,000`) into exact 20-bit
+/// offset-binary form (`u = (coeff + VETKD_BETA_SK) as u32 ∈ [0, 960,000] < 2^20`, `26,880 B`).
+pub fn pack_sk_signed_20bit(
     sk_signed: &[[i32; MP12_N]; VETKD_SK_POLYS_MP12],
 ) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(VETKD_PACKED_SK_22BIT_BYTES);
+    let mut out = Vec::with_capacity(VETKD_PACKED_SK_20BIT_BYTES);
     let mut bit_buf = 0u64;
     let mut bit_len = 0u32;
     for poly in sk_signed.iter() {
@@ -14,8 +14,8 @@ pub fn pack_sk_signed_22bit(
                 return Err("VETKD_SK_NORM_EXCEEDED".into());
             }
             let u = (coeff + VETKD_BETA_SK) as u64;
-            bit_buf |= (u & 0x3F_FFFF) << bit_len;
-            bit_len += 22;
+            bit_buf |= (u & 0x0F_FFFF) << bit_len;
+            bit_len += 20;
             while bit_len >= 8 {
                 out.push((bit_buf & 0xFF) as u8);
                 bit_buf >>= 8;
@@ -24,18 +24,24 @@ pub fn pack_sk_signed_22bit(
         }
     }
     debug_assert_eq!(bit_len, 0);
-    debug_assert_eq!(out.len(), VETKD_PACKED_SK_22BIT_BYTES);
+    debug_assert_eq!(out.len(), VETKD_PACKED_SK_20BIT_BYTES);
     Ok(out)
 }
 
-/// Unpacks a `29,568`-byte 22-bit offset-binary buffer into `sk_signed ∈ R^{42}`, enforcing
+pub fn pack_sk_signed_22bit(
+    sk_signed: &[[i32; MP12_N]; VETKD_SK_POLYS_MP12],
+) -> Result<Vec<u8>, String> {
+    pack_sk_signed_20bit(sk_signed)
+}
+
+/// Unpacks a `26,880`-byte 20-bit offset-binary buffer into `sk_signed ∈ R^{42}`, enforcing
 /// `|coeff| <= VETKD_BETA_SK`.
-pub fn unpack_sk_signed_22bit(
+pub fn unpack_sk_signed_20bit(
     packed: &[u8],
 ) -> Result<Box<[[i32; MP12_N]; VETKD_SK_POLYS_MP12]>, String> {
-    if packed.len() != VETKD_PACKED_SK_22BIT_BYTES {
+    if packed.len() != VETKD_PACKED_SK_20BIT_BYTES {
         return Err(format!(
-            "INVALID_PACKED_SK_22BIT_LEN: expected {VETKD_PACKED_SK_22BIT_BYTES}, got {}",
+            "INVALID_PACKED_SK_20BIT_LEN: expected {VETKD_PACKED_SK_20BIT_BYTES}, got {}",
             packed.len()
         ));
     }
@@ -46,17 +52,17 @@ pub fn unpack_sk_signed_22bit(
     let max_u = (2 * VETKD_BETA_SK) as u32;
     for k in 0..VETKD_SK_POLYS_MP12 {
         for m in 0..MP12_N {
-            while bit_len < 22 {
+            while bit_len < 20 {
                 bit_buf |= (packed[byte_idx] as u64) << bit_len;
                 bit_len += 8;
                 byte_idx += 1;
             }
-            let u = (bit_buf & 0x3F_FFFF) as u32;
-            bit_buf >>= 22;
-            bit_len -= 22;
+            let u = (bit_buf & 0x0F_FFFF) as u32;
+            bit_buf >>= 20;
+            bit_len -= 20;
             if u > max_u {
                 sk_signed.zeroize();
-                return Err("VETKD_PACKED_SK_22BIT_COEFF_OUT_OF_RANGE".into());
+                return Err("VETKD_PACKED_SK_20BIT_COEFF_OUT_OF_RANGE".into());
             }
             sk_signed[k][m] = (u as i32) - VETKD_BETA_SK;
         }
@@ -64,7 +70,13 @@ pub fn unpack_sk_signed_22bit(
     Ok(sk_signed)
 }
 
-/// Compact 22-bit wire envelope (`~29.0 KiB`) for publicly archived identity private keys
+pub fn unpack_sk_signed_22bit(
+    packed: &[u8],
+) -> Result<Box<[[i32; MP12_N]; VETKD_SK_POLYS_MP12]>, String> {
+    unpack_sk_signed_20bit(packed)
+}
+
+/// Compact 20-bit wire envelope (`~26.3 KiB`) for publicly archived identity private keys
 /// (`PublicTimelockKeyRecord` in `NS_BEACON` and HTTP `GET /chain/timelock/utc/{secs}`).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct PackedVetKdIdentityKeyV3 {
@@ -85,12 +97,12 @@ impl PackedVetKdIdentityKeyV3 {
         let id_str = core::str::from_utf8(&sk.sub_identity)
             .map_err(|_| "VETKD_IDENTITY_NOT_UTF8".to_string())?;
         let mut sk_signed = sk.reconstruct_sk_signed();
-        let packed_res = pack_sk_signed_22bit(&sk_signed);
+        let packed_res = pack_sk_signed_20bit(&sk_signed);
         for p in sk_signed.iter_mut() {
             p.zeroize();
         }
         Ok(Self {
-            version: 4,
+            version: 5,
             mpk_digest: ByteArray::new(sk.mpk_digest),
             canister_scope: sk.canister_scope.clone(),
             identity: id_str.to_string(),
@@ -102,10 +114,10 @@ impl PackedVetKdIdentityKeyV3 {
         &self,
         mpk: &VetKdIbeMasterPublicKeyV3,
     ) -> Result<VetKdDerivedIdentityKeyV3, String> {
-        if self.version != 4 || self.mpk_digest != mpk.mpk_digest {
+        if self.version != 5 || self.mpk_digest != mpk.mpk_digest {
             return Err("PACKED_SK_ID_MPK_DIGEST_OR_VERSION_MISMATCH".into());
         }
-        let sk_signed = unpack_sk_signed_22bit(&self.sk_packed_22bit)?;
+        let sk_signed = unpack_sk_signed_20bit(&self.sk_packed_22bit)?;
         build_derived_identity_key(mpk, &self.canister_scope, &self.identity, sk_signed)
     }
 }
@@ -232,7 +244,7 @@ impl VetKdDerivedIdentityKeyV3 {
                 }
                 signed
             }
-            4 => unpack_sk_signed_22bit(&w.sk_packed)?,
+            5 => unpack_sk_signed_20bit(&w.sk_packed)?,
             _ => return Err("SK_ID_MPK_DIGEST_OR_VERSION_MISMATCH".into()),
         };
         build_derived_identity_key(mpk, &w.canister_scope, &w.identity, sk_signed)

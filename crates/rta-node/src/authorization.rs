@@ -206,6 +206,7 @@ impl FreshnessChallenge {
     }
 }
 
+#[derive(Clone)]
 pub struct VerifiedOrder {
     pub(crate) stage: VetKdAuthStage,
     head: Hash,
@@ -244,6 +245,17 @@ impl VerifiedOrder {
             return Err("order authorization expired".into());
         }
         Ok(self.call)
+    }
+    /// Rebinds a still-fresh `VerifiedOrder` to the adjacent signer stage action within the
+    /// local fast window (`< 600 ms`), avoiding a redundant validator state-proof fetch right
+    /// after an in-memory/LAN `SampleG` completion on non-`app_derivation` orders.
+    pub(crate) fn rebind_action(&self, action: Hash) -> Result<Self, String> {
+        if self.started.elapsed() > self.limit {
+            return Err("order authorization expired".into());
+        }
+        let mut next = self.clone();
+        next.action = action;
+        Ok(next)
     }
 }
 pub struct VerifiedHead {

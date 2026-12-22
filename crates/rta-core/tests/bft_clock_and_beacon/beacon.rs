@@ -150,9 +150,9 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
             vetkd_ibe_decrypt(&mpk3, &sk23, &sub_ct).unwrap()
         );
 
-        // Verify 22-bit compact packing (`29,568 B` payload) roundtrips losslessly!
+        // Verify 20-bit compact packing (`26,880 B` payload) roundtrips losslessly!
         let compact = sk12.to_compact_cbor_bytes().unwrap();
-        assert!(compact.len() >= VETKD_PACKED_SK_22BIT_BYTES && compact.len() < 30_000);
+        assert!(compact.len() >= VETKD_PACKED_SK_22BIT_BYTES && compact.len() < 27_500);
         let unpacked = VetKdDerivedIdentityKeyV3::from_cbor_bytes(&mpk3, &compact).unwrap();
         assert_eq!(
             unpacked.canonical_sk_digest().unwrap(),

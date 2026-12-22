@@ -89,6 +89,10 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 #[derive(Cbor)]
 pub enum Job {
     ApproveTest {
@@ -119,6 +123,9 @@ pub enum Job {
         #[cbor(key = 62)]
         #[serde(default, skip_serializing_if = "is_zero_u64")]
         seq: u64,
+        #[cbor(key = 7)]
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        batch: u32,
     },
     RunVetKdSampleG {
         #[cbor(key = 25)]
@@ -250,6 +257,15 @@ pub enum Job {
     Candidate {
         #[cbor(key = 11)]
         rotation: Id,
+        #[cbor(key = 13)]
+        request: ByteBuf,
+    },
+    /// Wraps a worker job alongside a driver-prefetched `ProofBundle` hint. Every worker still
+    /// executes its own fresh random `HeadReport` quorum challenge against pinned L1 validators
+    /// and verifies `FinalityPacket` + QMDB Merkle proofs locally before accepting the bundle.
+    WithProofBundle {
+        #[cbor(key = 63)]
+        proof_bundle: ByteBuf,
         #[cbor(key = 13)]
         request: ByteBuf,
     },
@@ -875,6 +891,7 @@ pub struct WorkerNetwork {
     successor_peers: BTreeMap<u32, Peer>,
     dev: bool,
     beacon_dir: Option<std::path::PathBuf>,
+    hint_bundle: std::sync::Mutex<Option<ByteBuf>>,
 }
 
 #[test]
@@ -979,6 +996,7 @@ impl WorkerNetwork {
             successor_peers: BTreeMap::new(),
             dev,
             beacon_dir: None,
+            hint_bundle: std::sync::Mutex::new(None),
         })
     }
 

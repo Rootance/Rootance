@@ -61,21 +61,22 @@ fn seed_errors(kem: &[u8], sk: &[NttPolyMp12], seed: &[u8; 32], d: u32) -> u32 {
     let q = u64::from(Q_MP12);
     let scale = 1u64 << d;
     let mut acc = NttPolyMp12::ZERO;
-    let mut polys = kem.chunks_exact(POLY_MP12_PACKED_BYTES);
+    let mut polys = kem[..VETKD_SK_POLYS_MP12 * VETKD_CT_C_POLY_BYTES]
+        .chunks_exact(VETKD_CT_C_POLY_BYTES);
     for (raw, secret) in polys.by_ref().zip(sk) {
-        let mut c = NttPolyMp12(unpack_poly_mp12_30(raw).unwrap().0).inv_ntt();
-        for x in &mut c.0 {
-            let y = ((u64::from(*x) * scale + q / 2) / q) % scale;
-            let rounded = ((y * q + scale / 2) / scale) as u32;
-            if d == 30 {
-                assert_eq!(*x, rounded);
+        let mut coeffs = [0u32; MP12_N];
+        unpack_one_poly_decompressed_27(raw, &mut coeffs);
+        let mut c = PolyMp12(coeffs);
+        if d < 27 {
+            for x in &mut c.0 {
+                let y = ((u64::from(*x) * scale + q / 2) / q) % scale;
+                *x = ((y * q + scale / 2) / scale) as u32;
             }
-            *x = rounded;
         }
         acc.add_assign(&c.ntt().pointwise_mul(secret));
     }
     let inner = acc.inv_ntt();
-    let cv = polys.remainder();
+    let cv = &kem[VETKD_SK_POLYS_MP12 * VETKD_CT_C_POLY_BYTES..];
     assert_eq!(cv.len(), MP12_N);
     (0..MP12_N)
         .filter(|&j| {

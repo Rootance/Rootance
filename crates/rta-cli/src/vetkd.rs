@@ -9,12 +9,14 @@ pub(super) fn run(args: &[String], base_url: &str) -> Result<(), String> {
         _ => args
             .get(1)
             .map(String::as_str)
-            .ok_or("vetkd requires keygen-tpk|verify-key|encrypt|request-key|extract-key|recover-key|decrypt|derive")?,
+            .ok_or("vetkd requires keygen-tpk|register-tpk|reserve-use|verify-key|encrypt|request-key|extract-key|recover-key|decrypt|derive")?,
     };
     vetkd_inputs::validate_app_options(args, sub)?;
     match sub {
         "verify-key" => verify_key(args, base_url)?,
         "keygen-tpk" => keygen_tpk(args)?,
+        "register-tpk" => register_tpk(args, base_url)?,
+        "reserve-use" => reserve_use(args, base_url)?,
         "encrypt" => encrypt(args, base_url)?,
         "request-key" => request_key(args, base_url)?,
         "extract-key" => extract_key(args, base_url)?,
@@ -38,6 +40,7 @@ fn keygen_tpk(args: &[String]) -> Result<(), String> {
     let out_tsk = get_opt(args, "--out-tsk").ok_or("keygen-tpk requires --out-tsk <tsk.cbor>")?;
     let mut rng = os_seeded_rng();
     let (tpk, tsk) = generate_transport_keypair(&mut rng);
+    let tpk_id = rta_core::pq_vetkd::compute_transport_key_id(&tpk);
     let tpk_bytes = cbor2::to_canonical_vec(&tpk).map_err(|e| e.to_string())?;
     let tsk_bytes = tsk.to_cbor_bytes()?;
     fs::write(&out_tpk, &tpk_bytes).map_err(|e| e.to_string())?;
@@ -46,6 +49,7 @@ fn keygen_tpk(args: &[String]) -> Result<(), String> {
         "{}",
         serde_json::to_string_pretty(&json!({
             "status": "generated",
+            "tpkId": hex::encode(tpk_id),
             "tpkBytes": tpk_bytes.len(),
             "tskBytes": tsk_bytes.len(),
             "tpkPath": out_tpk,
@@ -53,6 +57,83 @@ fn keygen_tpk(args: &[String]) -> Result<(), String> {
         }))
         .unwrap()
     );
+    Ok(())
+}
+
+fn register_tpk(args: &[String], base_url: &str) -> Result<(), String> {
+    let kf = KeyFile::load(
+        &get_opt_checked(args, "--key")?.ok_or("register-tpk requires --key <key.json>")?,
+    )?;
+    let tpk_path =
+        get_opt_checked(args, "--tpk")?.ok_or("register-tpk requires --tpk <tpk.cbor>")?;
+    let periods: u8 = match get_opt_checked(args, "--periods")? {
+        Some(raw) => raw.parse().map_err(|_| "invalid --periods (1..=12)")?,
+        None => 1,
+    };
+    if !(1..=rta_core::pq_vetkd::lifecycle::MAX_TPK_PERIODS).contains(&periods) {
+        return Err(format!(
+            "--periods must be in 1..={}",
+            rta_core::pq_vetkd::lifecycle::MAX_TPK_PERIODS
+        ));
+    }
+    let tpk: PqTransportPublicKey =
+        cbor2::from_slice(&fs::read(&tpk_path).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("decode tpk CBOR: {e}"))?;
+    tpk.validate()?;
+    let tpk_id = rta_core::pq_vetkd::compute_transport_key_id(&tpk);
+    let owner = kf.account_id()?;
+    let (chain, nonce) = fetch_next_nonce(base_url, &owner.to_string())?;
+    if get_opt_checked(args, "--chain-id")?.is_some_and(|expected| expected != chain) {
+        return Err("chain id mismatch".into());
+    }
+    submit_signed_tx(
+        base_url,
+        &chain,
+        nonce,
+        &kf,
+        SystemPrimitivePayload::RegisterVetKdTransportKey { tpk, periods },
+        true,
+    )?;
+    eprintln!("Registered NS_TPK handle tpkId={}", hex::encode(tpk_id));
+    Ok(())
+}
+
+fn reserve_use(args: &[String], base_url: &str) -> Result<(), String> {
+    let kf = KeyFile::load(
+        &get_opt_checked(args, "--key")?.ok_or("reserve-use requires --key <key.json>")?,
+    )?;
+    let master_hex = get_opt_checked(args, "--master-key-id")?
+        .ok_or("reserve-use requires --master-key-id <64-hex>")?;
+    let mut master_id = [0u8; 32];
+    hex::decode_to_slice(master_hex.trim(), &mut master_id)
+        .map_err(|_| "expected a 64-char hex --master-key-id")?;
+    let periods: u8 = match get_opt_checked(args, "--periods")? {
+        Some(raw) => raw.parse().map_err(|_| "invalid --periods (1..=36)")?,
+        None => 1,
+    };
+    if !(1..=rta_core::pq_vetkd::lifecycle::MAX_RESERVATION_PERIODS).contains(&periods) {
+        return Err(format!(
+            "--periods must be in 1..={}",
+            rta_core::pq_vetkd::lifecycle::MAX_RESERVATION_PERIODS
+        ));
+    }
+    let owner = kf.account_id()?;
+    let (chain, nonce) = fetch_next_nonce(base_url, &owner.to_string())?;
+    if get_opt_checked(args, "--chain-id")?.is_some_and(|expected| expected != chain) {
+        return Err("chain id mismatch".into());
+    }
+    submit_signed_tx(
+        base_url,
+        &chain,
+        nonce,
+        &kf,
+        SystemPrimitivePayload::ReserveVetKdUse {
+            master_key_id: master_id.into(),
+            from_recovery: has_flag(args, "--from-recovery"),
+            periods,
+        },
+        true,
+    )?;
     Ok(())
 }
 
@@ -166,19 +247,34 @@ fn request_key(args: &[String], base_url: &str) -> Result<(), String> {
         .collect::<Vec<_>>();
     scope.validate_app_deps(&app_read_deps)?;
     let (_, identity) = scope.extraction_input(&chain, &suffix)?;
+    let tpk_opt = get_opt_checked(args, "--tpk")?;
+    let tpk_id_opt = get_opt_checked(args, "--tpk-id")?;
     let transport = if has_flag(args, "--public-tpk") {
-        if get_opt_checked(args, "--tpk")?.is_some() {
+        if tpk_opt.is_some() || tpk_id_opt.is_some() {
             return Err("choose one transport key".into());
         }
         TransportKeyRef::PublicDeterministic
+    } else if let Some(raw_id) = tpk_id_opt {
+        if tpk_opt.is_some() {
+            return Err("choose either --tpk or --tpk-id".into());
+        }
+        if matches!(scope, VetKdIdentityScope::BeaconRound { .. }) {
+            return Err("KEY_SCOPE_MISMATCH".into());
+        }
+        TransportKeyRef::Registered {
+            tpk_id: vetkd_inputs::parse_tpk_id_hex(&raw_id)?.into(),
+        }
     } else {
-        let path =
-            get_opt_checked(args, "--tpk")?.ok_or("request-key requires --tpk or --public-tpk")?;
+        let path = tpk_opt.ok_or("request-key requires --tpk, --tpk-id or --public-tpk")?;
         let tpk = cbor2::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
-        TransportKeyRef::Inline { tpk }
+        let tr = TransportKeyRef::Inline { tpk };
+        tr.resolve_legacy(&chain, &scope, identity)?;
+        tr
     };
-    transport.resolve_legacy(&chain, &scope, identity)?;
+    if matches!(transport, TransportKeyRef::PublicDeterministic) {
+        transport.resolve_legacy(&chain, &scope, identity)?;
+    }
     submit_signed_tx(
         base_url,
         &chain,
@@ -230,14 +326,26 @@ fn extract_key(args: &[String], base_url: &str) -> Result<(), String> {
         explicit_scope,
         Some(VetKdIdentityScope::TimeLock { .. } | VetKdIdentityScope::TimeLockUnixSec { .. })
     ) && id_str == DEFAULT_PUBLIC_TIMELOCK_IDENTITY;
-    let inline = get_opt(args, "--tpk").is_some() || get_opt(args, "--tsk").is_some();
+    let inline = get_opt(args, "--tpk").is_some()
+        || get_opt(args, "--tsk").is_some()
+        || get_opt(args, "--tpk-id").is_some();
     if has_flag(args, "--public-tpk") && (!public_scope || inline) {
         return Err("--public-tpk requires a public timelock and no inline keys".into());
     }
     let use_public_tpk =
         has_flag(args, "--public-tpk") || (is_utc_timelock && public_scope && !inline);
-    let (tpk, tsk) = if use_public_tpk {
-        derive_public_transport_keypair(&chain_id, &scope_str, &id_str)
+    let (tpk_opt, registered_tpk_id, tsk) = if use_public_tpk {
+        let (tpk, tsk) = derive_public_transport_keypair(&chain_id, &scope_str, &id_str);
+        (Some(tpk), None, tsk)
+    } else if let Some(raw_id) = get_opt(args, "--tpk-id") {
+        if get_opt(args, "--tpk").is_some() {
+            return Err("choose either --tpk or --tpk-id".into());
+        }
+        let tsk_p = get_opt(args, "--tsk").ok_or("--tpk-id requires --tsk <tsk.cbor>")?;
+        let tpk_id = vetkd_inputs::parse_tpk_id_hex(&raw_id)?;
+        let tsk_raw = Zeroizing::new(fs::read(&tsk_p).map_err(|e| e.to_string())?);
+        let tsk = PqTransportSecretKey::from_cbor_bytes(&tsk_raw)?;
+        (None, Some(tpk_id), tsk)
     } else {
         match (get_opt(args, "--tpk"), get_opt(args, "--tsk")) {
             (Some(tpk_p), Some(tsk_p)) => {
@@ -247,13 +355,14 @@ fn extract_key(args: &[String], base_url: &str) -> Result<(), String> {
                 let tsk_raw = Zeroizing::new(fs::read(&tsk_p).map_err(|e| e.to_string())?);
                 let tsk = PqTransportSecretKey::from_cbor_bytes(&tsk_raw)?;
                 rta_core::pq_vetkd::verify_transport_keypair(&tpk, &tsk)?;
-                (tpk, tsk)
+                (Some(tpk), None, tsk)
             }
             (None, None) => {
                 let mut rng = os_seeded_rng();
-                generate_transport_keypair(&mut rng)
+                let (tpk, tsk) = generate_transport_keypair(&mut rng);
+                (Some(tpk), None, tsk)
             }
-            _ => return Err("pass both --tpk and --tsk, or omit both".into()),
+            _ => return Err("pass both --tpk and --tsk, or --tpk-id and --tsk, or omit all".into()),
         }
     };
     let pay = vetkd_inputs::request(
@@ -262,7 +371,8 @@ fn extract_key(args: &[String], base_url: &str) -> Result<(), String> {
         &mpk,
         explicit_scope,
         suffix.clone(),
-        tpk,
+        tpk_opt,
+        registered_tpk_id,
         use_public_tpk,
     )?;
     ensure_acme_account(&kf, base_url)?;
@@ -402,9 +512,27 @@ fn derive(args: &[String], base_url: &str) -> Result<(), String> {
         }
     };
     ct.validate_structure(&expected_scope, &expected_id)?;
-    let mut rng = os_seeded_rng();
-    let (tpk, tsk) = generate_transport_keypair(&mut rng);
-    let pay = vetkd_inputs::request(args, base_url, &mpk, scope_opt, suffix, tpk, false)?;
+    let (tpk_opt, registered_tpk_id, tsk) = if let Some(raw_id) = get_opt(args, "--tpk-id") {
+        let tsk_p = get_opt(args, "--tsk").ok_or("--tpk-id requires --tsk <tsk.cbor>")?;
+        let tpk_id = vetkd_inputs::parse_tpk_id_hex(&raw_id)?;
+        let tsk_raw = Zeroizing::new(fs::read(&tsk_p).map_err(|e| e.to_string())?);
+        let tsk = PqTransportSecretKey::from_cbor_bytes(&tsk_raw)?;
+        (None, Some(tpk_id), tsk)
+    } else {
+        let mut rng = os_seeded_rng();
+        let (tpk, tsk) = generate_transport_keypair(&mut rng);
+        (Some(tpk), None, tsk)
+    };
+    let pay = vetkd_inputs::request(
+        args,
+        base_url,
+        &mpk,
+        scope_opt,
+        suffix,
+        tpk_opt,
+        registered_tpk_id,
+        false,
+    )?;
     ensure_acme_account(&kf, base_url)?;
     let url = format!("{}/pki/vetkd/derive", base_url);
     let resp_body = submit_idempotent_vetkd_derive_jws(

@@ -911,50 +911,231 @@ pub(super) fn decompress_8(y: u8) -> u32 {
     if d < v { d } else { v }
 }
 
-/// Register-direct 15-byte (`4 x 30`-bit = `120`-bit) canonical polynomial packer (`2` `u64` stores!).
+/// Exact ceil reciprocal `ceil(2^88 / Q_MP12)` — provably exact for `floor(N / Q_MP12)` across all
+/// `0 <= N <= ((Q_MP12 - 1) << 28) + (Q_MP12 / 2)` (`N * (Q_MP12 - 1) < 2^88`), providing branchless
+/// constant-time modulus-switching compression (`compress_27`, `compress_28`, `compress_23`).
+const RECIP_Q_U128: u128 = ((1u128 << 88) + (Q_MP12 as u128 - 1)) / (Q_MP12 as u128);
+const _: () = assert!(
+    ((((Q_MP12 as u128 - 1) << 28) + (Q_MP12 as u128 / 2)) * (Q_MP12 as u128 - 1))
+        < (1u128 << 88)
+);
+
 #[inline(always)]
-pub(super) fn pack_one_poly_30_fast(coeffs: &[u32; MP12_N], dst_960: &mut [u8]) {
-    for (quad, dst15) in coeffs.chunks_exact(4).zip(dst_960.chunks_exact_mut(15)) {
-        let c0 = quad[0] as u64;
-        let c1 = quad[1] as u64;
-        let c2 = quad[2] as u64;
-        let c3 = quad[3] as u64;
-        let w0 = c0 | (c1 << 30) | ((c2 & 0x0F) << 60);
-        let w1 = (c1 >> 26) | (c2 << 4) | (c3 << 34);
-        dst15[0..8].copy_from_slice(&w0.to_le_bytes());
-        dst15[7..15].copy_from_slice(&w1.to_le_bytes());
+pub(super) const fn compress_27(x: u32) -> u32 {
+    let n = ((x as u128) << 27) + ((Q_MP12 / 2) as u128);
+    (((n * RECIP_Q_U128) >> 88) as u32) & 0x07FF_FFFF
+}
+
+#[inline(always)]
+pub(super) const fn decompress_27(y: u32) -> u32 {
+    ((((y & 0x07FF_FFFF) as u64) * (Q_MP12 as u64) + (1u64 << 26)) >> 27) as u32
+}
+
+#[inline(always)]
+pub(super) const fn compress_28(x: u32) -> u32 {
+    let n = ((x as u128) << 28) + ((Q_MP12 / 2) as u128);
+    (((n * RECIP_Q_U128) >> 88) as u32) & 0x0FFF_FFFF
+}
+
+#[inline(always)]
+pub(super) const fn decompress_28(y: u32) -> u32 {
+    ((((y & 0x0FFF_FFFF) as u64) * (Q_MP12 as u64) + (1u64 << 27)) >> 28) as u32
+}
+
+#[inline(always)]
+pub(super) const fn compress_23(x: u32) -> u32 {
+    let n = ((x as u128) << 23) + ((Q_MP12 / 2) as u128);
+    (((n * RECIP_Q_U128) >> 88) as u32) & 0x007F_FFFF
+}
+
+#[inline(always)]
+pub(super) const fn decompress_23(y: u32) -> u32 {
+    ((((y & 0x007F_FFFF) as u64) * (Q_MP12 as u64) + (1u64 << 22)) >> 23) as u32
+}
+
+/// Packs one canonical `256`-coefficient `R_Q` polynomial via 27-bit modulus-switching into `864` bytes
+/// (`8 x 27` bits = `216` bits = `27` bytes per 8-coefficient block).
+#[inline(always)]
+pub(super) fn pack_one_poly_compressed_27(coeffs: &[u32; MP12_N], dst_864: &mut [u8]) {
+    for (oct, dst27) in coeffs.chunks_exact(8).zip(dst_864.chunks_exact_mut(27)) {
+        let y0 = compress_27(oct[0]) as u64;
+        let y1 = compress_27(oct[1]) as u64;
+        let y2 = compress_27(oct[2]) as u64;
+        let y3 = compress_27(oct[3]) as u64;
+        let y4 = compress_27(oct[4]) as u64;
+        let y5 = compress_27(oct[5]) as u64;
+        let y6 = compress_27(oct[6]) as u64;
+        let y7 = compress_27(oct[7]) as u64;
+
+        let w0 = y0 | (y1 << 27) | (y2 << 54);
+        let w1 = (y2 >> 10) | (y3 << 17) | (y4 << 44);
+        let w2 = (y4 >> 20) | (y5 << 7) | (y6 << 34) | (y7 << 61);
+        let t3 = (y7 >> 3) as u32;
+
+        dst27[0..8].copy_from_slice(&w0.to_le_bytes());
+        dst27[8..16].copy_from_slice(&w1.to_le_bytes());
+        dst27[16..24].copy_from_slice(&w2.to_le_bytes());
+        dst27[24..27].copy_from_slice(&t3.to_le_bytes()[..3]);
     }
 }
 
-/// Register-direct 15-byte (`4 x 30`-bit = `120`-bit) polynomial unpacker (`2` unaligned `u64` loads!).
+/// Unpacks `864` bytes of 27-bit modulus-switched coefficients and decompresses them to `[0, Q_MP12)`.
 #[inline(always)]
-pub(super) fn unpack_one_poly_30_fast(src_960: &[u8], dst: &mut [u32; MP12_N]) {
-    for (src15, quad) in src_960.chunks_exact(15).zip(dst.chunks_exact_mut(4)) {
-        let lo = u64::from_le_bytes(src15[0..8].try_into().unwrap());
-        let hi = u64::from_le_bytes(src15[7..15].try_into().unwrap());
-        quad[0] = (lo & 0x3FFF_FFFF) as u32;
-        quad[1] = ((lo >> 30) & 0x3FFF_FFFF) as u32;
-        quad[2] = ((hi >> 4) & 0x3FFF_FFFF) as u32;
-        quad[3] = (hi >> 34) as u32;
+pub(super) fn unpack_one_poly_decompressed_27(src_864: &[u8], dst: &mut [u32; MP12_N]) {
+    for (src27, oct) in src_864.chunks_exact(27).zip(dst.chunks_exact_mut(8)) {
+        let w0 = u64::from_le_bytes(src27[0..8].try_into().unwrap());
+        let w1 = u64::from_le_bytes(src27[8..16].try_into().unwrap());
+        let w2 = u64::from_le_bytes(src27[16..24].try_into().unwrap());
+        let t3 = (src27[24] as u64) | ((src27[25] as u64) << 8) | ((src27[26] as u64) << 16);
+
+        oct[0] = decompress_27((w0 & 0x07FF_FFFF) as u32);
+        oct[1] = decompress_27(((w0 >> 27) & 0x07FF_FFFF) as u32);
+        oct[2] = decompress_27((((w0 >> 54) | (w1 << 10)) & 0x07FF_FFFF) as u32);
+        oct[3] = decompress_27(((w1 >> 17) & 0x07FF_FFFF) as u32);
+        oct[4] = decompress_27((((w1 >> 44) | (w2 << 20)) & 0x07FF_FFFF) as u32);
+        oct[5] = decompress_27(((w2 >> 7) & 0x07FF_FFFF) as u32);
+        oct[6] = decompress_27(((w2 >> 34) & 0x07FF_FFFF) as u32);
+        oct[7] = decompress_27((((w2 >> 61) | (t3 << 3)) & 0x07FF_FFFF) as u32);
     }
 }
 
-/// Constant-time register-direct 15-byte comparison against `src_960` (checks every single bit of all 15 bytes!).
+/// Constant-time bit-exact comparison of compressed `coeffs` against `src_864` (checks all 216 bits per block).
 #[inline(always)]
-pub(super) fn diff_one_poly_30_against_packed(coeffs: &[u32; MP12_N], src_960: &[u8]) -> u64 {
+pub(super) fn diff_one_poly_compressed_27_against_packed(
+    coeffs: &[u32; MP12_N],
+    src_864: &[u8],
+) -> u64 {
     let mut diff = 0u64;
-    for (quad, src15) in coeffs.chunks_exact(4).zip(src_960.chunks_exact(15)) {
-        let raw_lo = u64::from_le_bytes(src15[0..8].try_into().unwrap());
-        let raw_hi = u64::from_le_bytes(src15[7..15].try_into().unwrap());
-        let c0 = quad[0] as u64;
-        let c1 = quad[1] as u64;
-        let c2 = quad[2] as u64;
-        let c3 = quad[3] as u64;
-        let exp_lo = c0 | (c1 << 30) | ((c2 & 0x0F) << 60);
-        let exp_hi = (c1 >> 26) | (c2 << 4) | (c3 << 34);
-        diff |= (raw_lo ^ exp_lo) | (raw_hi ^ exp_hi);
+    for (oct, src27) in coeffs.chunks_exact(8).zip(src_864.chunks_exact(27)) {
+        let raw_w0 = u64::from_le_bytes(src27[0..8].try_into().unwrap());
+        let raw_w1 = u64::from_le_bytes(src27[8..16].try_into().unwrap());
+        let raw_w2 = u64::from_le_bytes(src27[16..24].try_into().unwrap());
+        let raw_t3 = (src27[24] as u64) | ((src27[25] as u64) << 8) | ((src27[26] as u64) << 16);
+
+        let y0 = compress_27(oct[0]) as u64;
+        let y1 = compress_27(oct[1]) as u64;
+        let y2 = compress_27(oct[2]) as u64;
+        let y3 = compress_27(oct[3]) as u64;
+        let y4 = compress_27(oct[4]) as u64;
+        let y5 = compress_27(oct[5]) as u64;
+        let y6 = compress_27(oct[6]) as u64;
+        let y7 = compress_27(oct[7]) as u64;
+
+        let exp_w0 = y0 | (y1 << 27) | (y2 << 54);
+        let exp_w1 = (y2 >> 10) | (y3 << 17) | (y4 << 44);
+        let exp_w2 = (y4 >> 20) | (y5 << 7) | (y6 << 34) | (y7 << 61);
+        let exp_t3 = y7 >> 3;
+
+        diff |= (raw_w0 ^ exp_w0) | (raw_w1 ^ exp_w1) | (raw_w2 ^ exp_w2) | (raw_t3 ^ exp_t3);
     }
     diff
+}
+
+/// Packs a slice of `PolyMp12` via 28-bit modulus-switching (`896 B`/poly, `2` coeffs -> `7` bytes).
+pub fn pack_poly_slice_compressed_28(polys: &[PolyMp12]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(polys.len() * VETKD_SHARE_U_28_POLY_BYTES);
+    for p in polys {
+        for pair in p.0.chunks_exact(2) {
+            let y0 = compress_28(pair[0]) as u64;
+            let y1 = compress_28(pair[1]) as u64;
+            let w = y0 | (y1 << 28);
+            out.extend_from_slice(&w.to_le_bytes()[..7]);
+        }
+    }
+    out
+}
+
+/// Unpacks 28-bit modulus-switched polynomials (`896 B`/poly) into `PolyMp12`.
+pub fn unpack_poly_vec_decompressed_28(
+    bytes: &[u8],
+    expected_polys: usize,
+) -> Result<Vec<PolyMp12>, String> {
+    let expected_bytes = expected_polys
+        .checked_mul(VETKD_SHARE_U_28_POLY_BYTES)
+        .ok_or("INVALID_MP12_PACKED_U28_LEN")?;
+    if bytes.len() != expected_bytes {
+        return Err(format!(
+            "INVALID_MP12_PACKED_U28_LEN: expected {expected_bytes} B ({expected_polys} polys), got {} B",
+            bytes.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(expected_polys);
+    for poly_bytes in bytes.chunks_exact(VETKD_SHARE_U_28_POLY_BYTES) {
+        let mut coeffs = [0u32; MP12_N];
+        for (src7, dst2) in poly_bytes.chunks_exact(7).zip(coeffs.chunks_exact_mut(2)) {
+            let mut buf = [0u8; 8];
+            buf[..7].copy_from_slice(src7);
+            let w = u64::from_le_bytes(buf);
+            dst2[0] = decompress_28((w & 0x0FFF_FFFF) as u32);
+            dst2[1] = decompress_28(((w >> 28) & 0x0FFF_FFFF) as u32);
+        }
+        out.push(PolyMp12(coeffs));
+    }
+    Ok(out)
+}
+
+/// Packs a slice of `PolyMp12` via 23-bit modulus-switching (`736 B`/poly, `8` coeffs -> `23` bytes).
+pub fn pack_poly_slice_compressed_23(polys: &[PolyMp12]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(polys.len() * VETKD_SHARE_V_23_POLY_BYTES);
+    for p in polys {
+        for oct in p.0.chunks_exact(8) {
+            let y0 = compress_23(oct[0]) as u64;
+            let y1 = compress_23(oct[1]) as u64;
+            let y2 = compress_23(oct[2]) as u64;
+            let y3 = compress_23(oct[3]) as u64;
+            let y4 = compress_23(oct[4]) as u64;
+            let y5 = compress_23(oct[5]) as u64;
+            let y6 = compress_23(oct[6]) as u64;
+            let y7 = compress_23(oct[7]) as u64;
+
+            let w0 = y0 | (y1 << 23) | (y2 << 46);
+            let w1 = (y2 >> 18) | (y3 << 5) | (y4 << 28) | (y5 << 51);
+            let w2 = (y5 >> 13) | (y6 << 10) | (y7 << 33);
+
+            out.extend_from_slice(&w0.to_le_bytes());
+            out.extend_from_slice(&w1.to_le_bytes());
+            out.extend_from_slice(&w2.to_le_bytes()[..7]);
+        }
+    }
+    out
+}
+
+/// Unpacks 23-bit modulus-switched polynomials (`736 B`/poly) into `PolyMp12`.
+pub fn unpack_poly_vec_decompressed_23(
+    bytes: &[u8],
+    expected_polys: usize,
+) -> Result<Vec<PolyMp12>, String> {
+    let expected_bytes = expected_polys
+        .checked_mul(VETKD_SHARE_V_23_POLY_BYTES)
+        .ok_or("INVALID_MP12_PACKED_V23_LEN")?;
+    if bytes.len() != expected_bytes {
+        return Err(format!(
+            "INVALID_MP12_PACKED_V23_LEN: expected {expected_bytes} B ({expected_polys} polys), got {} B",
+            bytes.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(expected_polys);
+    for poly_bytes in bytes.chunks_exact(VETKD_SHARE_V_23_POLY_BYTES) {
+        let mut coeffs = [0u32; MP12_N];
+        for (src23, oct) in poly_bytes.chunks_exact(23).zip(coeffs.chunks_exact_mut(8)) {
+            let w0 = u64::from_le_bytes(src23[0..8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(src23[8..16].try_into().unwrap());
+            let mut b2 = [0u8; 8];
+            b2[..7].copy_from_slice(&src23[16..23]);
+            let w2 = u64::from_le_bytes(b2);
+
+            oct[0] = decompress_23((w0 & 0x007F_FFFF) as u32);
+            oct[1] = decompress_23(((w0 >> 23) & 0x007F_FFFF) as u32);
+            oct[2] = decompress_23((((w0 >> 46) | (w1 << 18)) & 0x007F_FFFF) as u32);
+            oct[3] = decompress_23(((w1 >> 5) & 0x007F_FFFF) as u32);
+            oct[4] = decompress_23(((w1 >> 28) & 0x007F_FFFF) as u32);
+            oct[5] = decompress_23((((w1 >> 51) | (w2 << 13)) & 0x007F_FFFF) as u32);
+            oct[6] = decompress_23(((w2 >> 10) & 0x007F_FFFF) as u32);
+            oct[7] = decompress_23(((w2 >> 33) & 0x007F_FFFF) as u32);
+        }
+        out.push(PolyMp12(coeffs));
+    }
+    Ok(out)
 }
 
 // ============================================================================

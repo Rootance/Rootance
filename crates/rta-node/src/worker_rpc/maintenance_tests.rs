@@ -386,6 +386,7 @@ pub(crate) async fn certified_worker(
         successor_peers: BTreeMap::new(),
         dev: true,
         beacon_dir: Some(dir.join("beacon")),
+        hint_bundle: std::sync::Mutex::new(None),
     };
     CertifiedWorker {
         worker,

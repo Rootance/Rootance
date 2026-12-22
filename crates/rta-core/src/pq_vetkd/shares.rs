@@ -718,15 +718,15 @@ pub fn aggregate_encrypted_vetkd_shares(
         }
     }
     Ok(AggregatedEncryptedVetKdShare {
-        u_sum_packed: ByteBuf::from(pack_poly_slice_mp12_30(&u_sum)),
-        v_sum_packed: ByteBuf::from(pack_poly_slice_mp12_30(&v_sum)),
+        u_sum_packed: ByteBuf::from(pack_poly_slice_compressed_28(&u_sum)),
+        v_sum_packed: ByteBuf::from(pack_poly_slice_compressed_23(&v_sum)),
         share_count: threshold as u32,
     })
 }
 
 /// Decrypts an [`AggregatedEncryptedVetKdShare`] using `tsk`, recovers `sk_id ∈ R^{42}`, and
 /// executes the 0-STARK algebraic self-check `[A_0 | B] * sk_id ≡ H_id (mod Q_MP12)` +
-/// `||sk_id||_∞ <= 1,125,000` before returning the reusable offline [`VetKdDerivedIdentityKeyV3`].
+/// `||sk_id||_∞ <= 480,000` before returning the reusable offline [`VetKdDerivedIdentityKeyV3`].
 pub fn client_recover_and_verify_identity_key(
     mpk: &VetKdIbeMasterPublicKeyV3,
     tsk: &PqTransportSecretKey,
@@ -736,8 +736,8 @@ pub fn client_recover_and_verify_identity_key(
 ) -> Result<VetKdDerivedIdentityKeyV3, String> {
     // `R2-VK-04`: Enforce exact `share_count == mpk.threshold` before transport uncentering!
     agg.validate_for_threshold(mpk.threshold)?;
-    let u_vec = unpack_poly_vec_mp12_30(&agg.u_sum_packed, VETKD_K_TPK)?;
-    let v_vec = unpack_poly_vec_mp12_30(&agg.v_sum_packed, VETKD_TPK_COLS)?;
+    let u_vec = unpack_poly_vec_decompressed_28(&agg.u_sum_packed, VETKD_K_TPK)?;
+    let v_vec = unpack_poly_vec_decompressed_23(&agg.v_sum_packed, VETKD_TPK_COLS)?;
     let u_arr: [PolyMp12; VETKD_K_TPK] = core::array::from_fn(|k| u_vec[k]);
 
     let mut limb15_sums: Box<[[i64; MP12_N]; VETKD_TPK_COLS]> = box_array([0i64; MP12_N]);

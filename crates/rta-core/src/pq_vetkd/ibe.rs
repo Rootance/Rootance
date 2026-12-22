@@ -455,18 +455,20 @@ pub(super) fn pack_deterministic_kem_streaming(
     let mut kem_packed = vec![0u8; VETKD_CT_KEM_PACKED_BYTES];
     for col in 0..VETKD_M0_MP12 {
         cbd4_from_bytes(cbd_slice(VETKD_K_MP12 + col), &mut cbd_buf);
-        let mut c_ntt = ntt256_small_signed_to_canon(&mut cbd_buf);
-        dot6_mont_add_canon(&cached.a0.a0_t_mont_centered[col], &s_centered, &mut c_ntt);
+        let mut c_poly = ntt256_small_signed_to_canon(&mut cbd_buf);
+        dot6_mont_add_canon(&cached.a0.a0_t_mont_centered[col], &s_centered, &mut c_poly);
+        inv_ntt256_in_place(&mut c_poly);
         let off = col * VETKD_CT_C_POLY_BYTES;
-        pack_one_poly_30_fast(&c_ntt, &mut kem_packed[off..off + VETKD_CT_C_POLY_BYTES]);
+        pack_one_poly_compressed_27(&c_poly, &mut kem_packed[off..off + VETKD_CT_C_POLY_BYTES]);
     }
     for col in 0..VETKD_M1_MP12 {
         let abs_col = VETKD_M0_MP12 + col;
         cbd4_from_bytes(cbd_slice(VETKD_K_MP12 + abs_col), &mut cbd_buf);
-        let mut c_ntt = ntt256_small_signed_to_canon(&mut cbd_buf);
-        dot6_mont_add_canon(&cached.b_t_mont_centered[col], &s_centered, &mut c_ntt);
+        let mut c_poly = ntt256_small_signed_to_canon(&mut cbd_buf);
+        dot6_mont_add_canon(&cached.b_t_mont_centered[col], &s_centered, &mut c_poly);
+        inv_ntt256_in_place(&mut c_poly);
         let off = abs_col * VETKD_CT_C_POLY_BYTES;
-        pack_one_poly_30_fast(&c_ntt, &mut kem_packed[off..off + VETKD_CT_C_POLY_BYTES]);
+        pack_one_poly_compressed_27(&c_poly, &mut kem_packed[off..off + VETKD_CT_C_POLY_BYTES]);
     }
 
     let mut acc = [0u32; MP12_N];
@@ -519,22 +521,24 @@ fn verify_deterministic_kem_streaming(
     let mut diff_acc = 0u64;
     for col in 0..VETKD_M0_MP12 {
         cbd4_from_bytes(cbd_slice(VETKD_K_MP12 + col), &mut cbd_buf);
-        let mut c_ntt = ntt256_small_signed_to_canon(&mut cbd_buf);
-        dot6_mont_add_canon(&cached.a0.a0_t_mont_centered[col], &s_centered, &mut c_ntt);
+        let mut c_poly = ntt256_small_signed_to_canon(&mut cbd_buf);
+        dot6_mont_add_canon(&cached.a0.a0_t_mont_centered[col], &s_centered, &mut c_poly);
+        inv_ntt256_in_place(&mut c_poly);
         let off = col * VETKD_CT_C_POLY_BYTES;
-        diff_acc |= diff_one_poly_30_against_packed(
-            &c_ntt,
+        diff_acc |= diff_one_poly_compressed_27_against_packed(
+            &c_poly,
             &kem_packed[off..off + VETKD_CT_C_POLY_BYTES],
         );
     }
     for col in 0..VETKD_M1_MP12 {
         let abs_col = VETKD_M0_MP12 + col;
         cbd4_from_bytes(cbd_slice(VETKD_K_MP12 + abs_col), &mut cbd_buf);
-        let mut c_ntt = ntt256_small_signed_to_canon(&mut cbd_buf);
-        dot6_mont_add_canon(&cached.b_t_mont_centered[col], &s_centered, &mut c_ntt);
+        let mut c_poly = ntt256_small_signed_to_canon(&mut cbd_buf);
+        dot6_mont_add_canon(&cached.b_t_mont_centered[col], &s_centered, &mut c_poly);
+        inv_ntt256_in_place(&mut c_poly);
         let off = abs_col * VETKD_CT_C_POLY_BYTES;
-        diff_acc |= diff_one_poly_30_against_packed(
-            &c_ntt,
+        diff_acc |= diff_one_poly_compressed_27_against_packed(
+            &c_poly,
             &kem_packed[off..off + VETKD_CT_C_POLY_BYTES],
         );
     }
@@ -715,7 +719,7 @@ pub fn build_derived_identity_key(
     scope_h.update(canister_scope.as_bytes());
     let scope_digest: [u8; 32] = scope_h.finalize();
 
-    let packed = Zeroizing::new(pack_sk_signed_22bit(&sk_signed)?);
+    let packed = Zeroizing::new(pack_sk_signed_20bit(&sk_signed)?);
     let mut digest = Sha3_256::new();
     digest.update(b"QTN-VETKD-SK-DIGEST-V1|");
     digest.update(&*mpk.mpk_digest);
@@ -821,7 +825,7 @@ pub(super) fn decrypt_cached_owned(
 
     let cached = &sk_id.cached_mpk;
 
-    // Zero-NTT inner product `<c_ntt, sk_ntt>` (SIMD 6 × 7 signed Montgomery dot products):
+    // Decompress 27-bit coefficient-domain `c`, transform to NTT, and accumulate `<c_ntt, sk_ntt>`:
     let mut inner = [0u32; MP12_N];
     let mut c_ntt_buf = [0u32; MP12_N];
     let mut c_chunk = [[0i32; MP12_N]; 7];
@@ -829,10 +833,11 @@ pub(super) fn decrypt_cached_owned(
         let base = chunk * 7;
         for j in 0..7 {
             let off = (base + j) * VETKD_CT_C_POLY_BYTES;
-            unpack_one_poly_30_fast(
+            unpack_one_poly_decompressed_27(
                 &kem_packed[off..off + VETKD_CT_C_POLY_BYTES],
                 &mut c_ntt_buf,
             );
+            ntt256_in_place(&mut c_ntt_buf);
             center_u32_to_i32_mp12(&c_ntt_buf, &mut c_chunk[j]);
         }
         let sk_refs = core::array::from_fn(|j| &sk_id.sk_ntt_mont_centered[base + j]);

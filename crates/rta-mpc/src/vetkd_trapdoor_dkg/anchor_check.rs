@@ -1,26 +1,33 @@
-//! Offline consistency check for the private openings behind the anchor.
+//! Batched offline consistency check for the private openings behind the anchor.
 //!
-//! C_aux0 binds two independent six-polynomial Shamir masks before the joint coin.
-//! Each dealer proves T0 = M0 + H p and T1 + Z z = M1 + (S A_pad + E) z
-//! against the very same P and C_pad used in disputes. Check T0 and T1 across
-//! the complete roster. The second check complements the existing Y check.
-//! Only masked responses leave this worker. No master secret is reconstructed.
+//! For each batch of up to [`MAX_ANCHOR_BATCH_SLOTS`] (`22`) perturbation slots:
+//! - `C_mask` binds `35` independent degree-`(threshold - 1)` Shamir mask polynomials
+//!   (`M_0[0..5]` and `M_{1, 0..4}[0..6]`) before the joint public coin toss.
+//! - After the joint coin toss samples `\tau ∈ F_{Q^5}^*` and `5` independent right challenges
+//!   `z^{(0..4)} ∈ R_Q^{30}` (`Q^{-5} ≈ 2^{-150}` soundness across all 256 NTT roots), each holder
+//!   proves in **one single 30-query `VetKdAnchorBatchAir` STARK proof** that:
+//!   1. `T_0(X) = M_0(X) + \sum_{s=0}^{B-1} \sum_{c=0}^{41} \tau^{42 s + c + 1} p^{(s)}[c](X)`
+//!      against **every** slot's anchored `Poseidon2` perturbation commitment `P_s`, and
+//!   2. `T_{1, k} + Z_R z^{(k)} ≡ M_{1, k} + (S_pad A_pad + E_pad) z^{(k)} (mod X^256 + 1, Q)`
+//!      for all `k ∈ 0..5` against the very same `C_pad` used in disputes.
+//! - All `35` masked response polynomials are degree-checked across the active roster (`<= t - 1`).
+//!   Only masked responses leave each worker; no master secret or perturbation is reconstructed.
+
 use super::*;
-use rta_zk::vetkd_air::share::{
-    prove_vetkd_anchor_check, verify_vetkd_anchor_check, VetKdExtractStatementV3,
-    VetKdExtractWitnessV3, VETKD_TPK_COLS,
+use rta_zk::{
+    compute_mp12_anchor_mask_commitment, prove_vetkd_anchor_batch, verify_vetkd_anchor_batch,
+    Fq5Mp12, VetKdAnchorBatchStatement, VetKdAnchorBatchWitness, ANCHOR_MASK_POLYS,
+    ANCHOR_T0_POLYS, ANCHOR_T1_POLYS, ANCHOR_Z_CHALLENGES, MAX_ANCHOR_BATCH_SLOTS,
 };
 
 type Poly = [u32; MP12_N];
-type Target = [Poly; VETKD_K_MP12];
-type Matrix<const N: usize> = [[Poly; N]; VETKD_K_MP12];
-const ROWS: usize = VETKD_M0_MP12;
-const RESPONSE: usize = ROWS * rta_core::pq_vetkd::POLY_MP12_PACKED_BYTES;
+const RESPONSE_POLYS: usize = ANCHOR_MASK_POLYS; // 35
+const RESPONSE_BYTES: usize = RESPONSE_POLYS * rta_core::pq_vetkd::POLY_MP12_PACKED_BYTES;
 const CHUNK: usize = 96 * 1024;
 const Z_BYTES: usize =
     VETKD_BIND_ROWS_MP12 * VETKD_M1_MP12 * rta_core::pq_vetkd::POLY_MP12_PACKED_BYTES;
 
-// One prover per process, including multi-participant in-memory simulations.
+// One prover per process, serializing LDE allocations on 16 GB hosts during multi-party simulations.
 static PROVER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Local, non-serializable verification result. Finalization can trim spent
@@ -45,8 +52,7 @@ impl VerifiedAnchorOpenings {
         if self.epoch != epoch
             || self.threshold != threshold
             || &self.range != range
-            || self.digests.get(&id).map(|h| h.as_slice())
-                != Some(Sha3_256::digest(&raw).as_slice())
+            || self.digests.get(&id).map(|h| h.as_slice()) != Some(Sha3_256::digest(&raw).as_slice())
         {
             return Err(format!("MP12_ANCHOR_OPENING_CHANGED: {id}"));
         }
@@ -138,152 +144,166 @@ impl Header {
         })
     }
 
-    fn target(&self, z: &[NttPolyMp12], masked: &[PolyMp12]) -> Target {
-        core::array::from_fn(|r| {
-            let mut acc = NttPolyMp12::ZERO;
-            for (c, zc) in z.iter().enumerate() {
-                acc.add_assign(&self.z[r * VETKD_M1_MP12 + c].pointwise_mul(zc));
+    fn pad_targets(
+        &self,
+        z_ntt_all: &[[NttPolyMp12; VETKD_M1_MP12]; ANCHOR_Z_CHALLENGES],
+        masked: &[PolyMp12],
+    ) -> Box<[[u32; MP12_N]; ANCHOR_T1_POLYS]> {
+        let mut out = Box::new([[0u32; MP12_N]; ANCHOR_T1_POLYS]);
+        for k in 0..ANCHOR_Z_CHALLENGES {
+            for r in 0..VETKD_BIND_ROWS_MP12 {
+                let mut acc = NttPolyMp12::ZERO;
+                for (c, zc) in z_ntt_all[k].iter().enumerate() {
+                    acc.add_assign(&self.z[r * VETKD_M1_MP12 + c].pointwise_mul(zc));
+                }
+                out[6 * k + r] = masked[ANCHOR_T0_POLYS + 6 * k + r].add(&acc.inv_ntt()).0;
             }
-            masked[r + VETKD_K_MP12].add(&acc.inv_ntt()).0
-        })
+        }
+        out
     }
 }
 
-fn matrix<const N: usize>(rng: &mut ChaCha20Rng) -> Box<Matrix<N>> {
-    let mut rows = vec![[[0; MP12_N]; N]; VETKD_K_MP12];
-    for c in rows.iter_mut().flatten().flatten() {
-        *c = rng.random_range(0..Q_MP12);
-    }
-    rows.into_boxed_slice().try_into().unwrap()
+struct BatchProjection {
+    tau: Fq5Mp12,
+    z_challenges: Box<[[Poly; VETKD_M1_MP12]; ANCHOR_Z_CHALLENGES]>,
+    z_ntt_all: Box<[[NttPolyMp12; VETKD_M1_MP12]; ANCHOR_Z_CHALLENGES]>,
 }
 
-struct Projection {
-    left: Box<Matrix<VETKD_M0_MP12>>,
-    right: Box<Matrix<VETKD_M1_MP12>>,
-    z: [Poly; VETKD_M1_MP12],
-    z_ntt: Vec<NttPolyMp12>,
-}
-
-impl Projection {
+impl BatchProjection {
     fn sample(seed: [u8; 32]) -> Self {
         let mut rng = ChaCha20Rng::from_seed(seed);
-        let left = matrix(&mut rng);
-        let right = matrix(&mut rng);
-        let z: [Poly; VETKD_M1_MP12] =
-            core::array::from_fn(|_| core::array::from_fn(|_| rng.random_range(0..Q_MP12)));
-        let z_ntt = z.iter().map(|p| PolyMp12(*p).ntt()).collect();
+        let tau = loop {
+            let limbs: [u32; 5] = core::array::from_fn(|_| rng.random_range(0..Q_MP12));
+            let el = Fq5Mp12(limbs);
+            if !el.is_zero() {
+                break el;
+            }
+        };
+        let z_challenges: Box<[[Poly; VETKD_M1_MP12]; ANCHOR_Z_CHALLENGES]> =
+            Box::new(core::array::from_fn(|_| {
+                core::array::from_fn(|_| {
+                    loop {
+                        let poly: Poly = core::array::from_fn(|_| rng.random_range(0..Q_MP12));
+                        if poly.iter().any(|&c| c != 0) {
+                            break poly;
+                        }
+                    }
+                })
+            }));
+        let z_ntt_all: Box<[[NttPolyMp12; VETKD_M1_MP12]; ANCHOR_Z_CHALLENGES]> =
+            Box::new(core::array::from_fn(|k| {
+                core::array::from_fn(|n| PolyMp12(z_challenges[k][n]).ntt())
+            }));
         Self {
-            left,
-            right,
-            z,
-            z_ntt,
+            tau,
+            z_challenges,
+            z_ntt_all,
         }
     }
 
     fn response(
         &self,
         share: &ReplicaVetKdShare,
-        slot: &Mp12ReplicaPerturbationSlot,
-        masks: &[Poly],
-    ) -> Vec<PolyMp12> {
+        slot_ids: &[u64],
+        masks: &[Poly; ANCHOR_MASK_POLYS],
+    ) -> Result<Vec<PolyMp12>, String> {
         let matrices = expand_mp12_public_matrices(&share.mpk.rho_a);
-        let mut rz = Zeroizing::new(vec![NttPolyMp12::ZERO; ROWS]);
-        for (row, acc) in share.r_trap_share.iter().zip(rz.iter_mut()) {
-            for (poly, z) in row.iter().zip(&self.z_ntt) {
-                acc.add_assign(&PolyMp12(*poly).ntt().pointwise_mul(z));
+        let mut out = Vec::with_capacity(RESPONSE_POLYS);
+
+        // 1. `T_0(X) = M_0(X) + \sum_{s, c} \tau^{42*s + c + 1} p^{(s)}[c](X) ∈ F_{Q^5}[X]_{<256}`
+        let mut t0: [Poly; ANCHOR_T0_POLYS] = core::array::from_fn(|d| masks[d]);
+        let mut tau_pow = self.tau;
+        for &sid in slot_ids {
+            let slot = share
+                .perturbation_pool
+                .get(&sid)
+                .ok_or("missing fresh slot")?;
+            for c in 0..VETKD_MP12_PERTURB_POLYS {
+                for m in 0..MP12_N {
+                    let scaled = tau_pow.scale(slot.perturb_polys[c][m]);
+                    for d in 0..ANCHOR_T0_POLYS {
+                        t0[d][m] = add_mp12_fast(t0[d][m], scaled.0[d]);
+                    }
+                }
+                tau_pow = tau_pow.mul(self.tau);
             }
         }
-        let p = Zeroizing::new(
-            slot.perturb_polys
-                .iter()
-                .map(|v| PolyMp12(*v).ntt())
-                .collect::<Vec<_>>(),
-        );
-        let mut out = Vec::with_capacity(ROWS);
-        for r in 0..VETKD_K_MP12 {
-            let mut acc = NttPolyMp12::ZERO;
-            for (a, b) in self.left[r]
-                .iter()
-                .chain(self.right[r].iter())
-                .zip(p.iter())
-            {
-                acc.add_assign(&PolyMp12(*a).ntt().pointwise_mul(b));
-            }
-            out.push(PolyMp12(masks[r]).add(&acc.inv_ntt()));
-            acc.zeroize();
+        for d in 0..ANCHOR_T0_POLYS {
+            out.push(PolyMp12(t0[d]));
         }
-        for r in 0..VETKD_BIND_ROWS_MP12 {
-            let mut acc = NttPolyMp12::ZERO;
-            for (a, b) in matrices.a_bind[r].iter().zip(rz.iter()) {
-                acc.add_assign(&PolyMp12(*a).ntt().pointwise_mul(b));
+
+        // 2. `T_{1, k}[r] = M_{1, k}[r] - (A_bind R z^{(k)})[r] mod (X^256+1, Q)` for `k = 0..5, r = 0..6`
+        let mut r_ntt: Box<[[NttPolyMp12; VETKD_M1_MP12]; VETKD_M0_MP12]> =
+            Box::new(core::array::from_fn(|l| {
+                core::array::from_fn(|n| PolyMp12(share.r_trap_share[l][n]).ntt())
+            }));
+        let a_bind_ntt: Box<[[NttPolyMp12; VETKD_M0_MP12]; VETKD_BIND_ROWS_MP12]> =
+            Box::new(core::array::from_fn(|r| {
+                core::array::from_fn(|l| PolyMp12(matrices.a_bind[r][l]).ntt())
+            }));
+
+        for k in 0..ANCHOR_Z_CHALLENGES {
+            let mut rz = Zeroizing::new([NttPolyMp12::ZERO; VETKD_M0_MP12]);
+            for l in 0..VETKD_M0_MP12 {
+                for n in 0..VETKD_M1_MP12 {
+                    rz[l].add_assign(&r_ntt[l][n].pointwise_mul(&self.z_ntt_all[k][n]));
+                }
             }
-            out.push(PolyMp12(masks[VETKD_K_MP12 + r]).sub(&acc.inv_ntt()));
-            acc.zeroize();
+            for r in 0..VETKD_BIND_ROWS_MP12 {
+                let mut acc = NttPolyMp12::ZERO;
+                for l in 0..VETKD_M0_MP12 {
+                    acc.add_assign(&a_bind_ntt[r][l].pointwise_mul(&rz[l]));
+                }
+                out.push(PolyMp12(masks[ANCHOR_T0_POLYS + 6 * k + r]).sub(&acc.inv_ntt()));
+                acc.zeroize();
+            }
         }
-        out
+        r_ntt.zeroize();
+        Ok(out)
     }
 }
 
-// No real transport or ciphertext is used by the offline relation.
-static TPK: [[Poly; VETKD_K_TPK]; VETKD_K_TPK] = {
-    let mut a = [[[0; MP12_N]; VETKD_K_TPK]; VETKD_K_TPK];
-    let mut i = 0;
-    while i < VETKD_K_TPK {
-        a[i][i][0] = 1;
-        i += 1;
-    }
-    a
-};
-static ZERO_TPK: [[Poly; VETKD_TPK_COLS]; VETKD_K_TPK] =
-    [[[0; MP12_N]; VETKD_TPK_COLS]; VETKD_K_TPK];
-static ZERO_R: Matrix<VETKD_M1_MP12> = [[[0; MP12_N]; VETKD_M1_MP12]; VETKD_K_MP12];
-
-struct Round<'a> {
+struct BatchRound<'a> {
     session: u64,
     epoch: u64,
-    slot: u64,
-    offset: usize,
+    slot_ids: Vec<u64>,
+    offset_start: usize,
     seed: [u8; 32],
-    projection: Projection,
+    projection: BatchProjection,
     matrices: &'a rta_core::pq_vetkd::Mp12PublicMatrices,
 }
 
-impl Round<'_> {
+impl BatchRound<'_> {
+    #[allow(clippy::too_many_arguments)]
     fn statement<'a>(
         &'a self,
         id: NodeId,
-        header: &Header,
-        aux: [u8; 32],
+        header: &'a Header,
+        mask_com: [u8; 32],
         response: &[PolyMp12],
-        image: &'a Target,
-    ) -> VetKdExtractStatementV3<'a> {
+        t0_response: &'a [[u32; MP12_N]; ANCHOR_T0_POLYS],
+        pad_targets: &'a [[u32; MP12_N]; ANCHOR_T1_POLYS],
+    ) -> VetKdAnchorBatchStatement<'a> {
         let mut transcript = Sha3_256::new();
-        transcript.update(b"QTN-MP12-ANCHOR-PROOF-V1|");
+        transcript.update(b"QTN-MP12-ANCHOR-BATCH-PROOF-V1|");
         transcript.update(self.seed);
         transcript.update(pack_poly_slice_mp12_30(response));
-        VetKdExtractStatementV3 {
+        let b_len = self.slot_ids.len();
+        VetKdAnchorBatchStatement {
             context_digest: transcript.finalize().into(),
             epoch: self.epoch,
             session_id: self.session,
-            perturb_slot_id: self.slot,
             node_id: id,
-            mu_lagrange: 0,
-            lambda_lagrange: 1,
-            b_mpk_polys: &self.projection.right,
-            perturb_image: image,
-            a0_polys: &self.projection.left,
-            a_bind_polys: &self.matrices.a_bind,
+            slot_ids: &self.slot_ids,
             a_pad_polys: &self.matrices.a_pad,
-            yr_polys: &ZERO_R,
-            zr_polys: &ZERO_R,
-            z_polys: &self.projection.z,
-            a_tpk_polys: &TPK,
-            b_tpk_polys: &ZERO_TPK,
-            u_ct_polys: &[[0; MP12_N]; VETKD_K_TPK],
-            v_ct_polys: &[[0; MP12_N]; VETKD_TPK_COLS],
+            tau: self.projection.tau,
+            z_challenges: &self.projection.z_challenges,
+            t0_response,
+            pad_targets,
             epoch_pad_commitment: header.pad,
-            perturbation_commitment: header.perturbations[self.offset],
-            session_aux_commitment: aux,
+            mask_commitment: mask_com,
+            perturbation_commitments: &header.perturbations
+                [self.offset_start..self.offset_start + b_len],
             quotient_commitment: [0; 32],
         }
     }
@@ -292,35 +312,48 @@ impl Round<'_> {
         &self,
         rep: &ReplicaVetKdShare,
         header: &Header,
-        aux: [u8; 32],
-        y: &[Poly; 42],
-        salt: &[u8; 32],
+        mask_com: [u8; 32],
+        masks: &[Poly; ANCHOR_MASK_POLYS],
+        salt_mask: &[u8; 32],
         quot_salt: &[u8; 32],
     ) -> Result<Vec<u8>, String> {
-        let slot = rep
-            .perturbation_pool
-            .get(&self.slot)
-            .ok_or("missing fresh slot")?;
-        let response = self.projection.response(rep, slot, y);
-        let image = core::array::from_fn(|i| response[i].0);
-        let target = header.target(&self.projection.z_ntt, &response);
-        let stmt = self.statement(rep.node_id, header, aux, &response, &image);
+        let response = self.projection.response(rep, &self.slot_ids, masks)?;
+        let t0_response: [[u32; MP12_N]; ANCHOR_T0_POLYS] =
+            core::array::from_fn(|d| response[d].0);
+        let pad_targets = header.pad_targets(&self.projection.z_ntt_all, &response);
+        let stmt = self.statement(
+            rep.node_id,
+            header,
+            mask_com,
+            &response,
+            &t0_response,
+            &pad_targets,
+        );
+
+        let mut slot_refs = Vec::with_capacity(self.slot_ids.len());
+        let mut slot_salts = Vec::with_capacity(self.slot_ids.len());
+        for &sid in &self.slot_ids {
+            let slot = rep
+                .perturbation_pool
+                .get(&sid)
+                .ok_or("missing fresh slot")?;
+            slot_refs.push(&*slot.perturb_polys);
+            slot_salts.push(slot.salt_perturb);
+        }
         let trits =
             rta_core::pq_vetkd::SecretMatrix(pack_pad_trit_polys_canonical(&rep.s_pad, &rep.e_pad));
-        let wit = VetKdExtractWitnessV3 {
+        let wit = VetKdAnchorBatchWitness {
             pad_trit_polys: &trits,
             salt_pad: &rep.salt_pad,
-            r_tpk_polys: &[[0; 256]; 8],
-            e_u_polys: &[[0; 256]; 8],
-            e_v_polys: &[[0; 256]; 84],
-            y_share_polys: y,
-            salt_aux0: salt,
-            perturb_polys: &slot.perturb_polys,
-            salt_perturb: &slot.salt_perturb,
+            mask_polys: masks,
+            salt_mask,
+            slot_perturb_polys: &slot_refs,
+            slot_salts: &slot_salts,
             salt_quot: quot_salt,
         };
         let _guard = PROVER.lock().map_err(|_| "offline prover unavailable")?;
-        let (quot, proof) = prove_vetkd_anchor_check(&stmt, &wit, &target)?;
+        let (quot, proof) = prove_vetkd_anchor_batch(&stmt, &wit)?;
+        slot_salts.zeroize();
         let mut raw = pack_poly_slice_mp12_30(&response);
         raw.extend(quot);
         raw.extend(proof);
@@ -331,19 +364,20 @@ impl Round<'_> {
         &self,
         id: NodeId,
         header: &Header,
-        aux: [u8; 32],
+        mask_com: [u8; 32],
         raw: &[u8],
     ) -> Result<Vec<PolyMp12>, String> {
-        if raw.len() <= RESPONSE + 32 {
+        if raw.len() <= RESPONSE_BYTES + 32 {
             return Err("short masked response".into());
         }
-        let response = unpack_poly_vec_mp12_30(&raw[..RESPONSE], ROWS)?;
-        let image = core::array::from_fn(|i| response[i].0);
-        let target = header.target(&self.projection.z_ntt, &response);
-        let mut stmt = self.statement(id, header, aux, &response, &image);
+        let response = unpack_poly_vec_mp12_30(&raw[..RESPONSE_BYTES], RESPONSE_POLYS)?;
+        let t0_response: [[u32; MP12_N]; ANCHOR_T0_POLYS] =
+            core::array::from_fn(|d| response[d].0);
+        let pad_targets = header.pad_targets(&self.projection.z_ntt_all, &response);
+        let mut stmt = self.statement(id, header, mask_com, &response, &t0_response, &pad_targets);
         stmt.quotient_commitment
-            .copy_from_slice(&raw[RESPONSE..RESPONSE + 32]);
-        verify_vetkd_anchor_check(&stmt, &raw[RESPONSE + 32..], &target)?;
+            .copy_from_slice(&raw[RESPONSE_BYTES..RESPONSE_BYTES + 32]);
+        verify_vetkd_anchor_batch(&stmt, &raw[RESPONSE_BYTES + 32..])?;
         Ok(response)
     }
 }
@@ -351,7 +385,7 @@ impl Round<'_> {
 fn check_degree(ids: &[NodeId], threshold: usize, rows: &[Vec<PolyMp12>]) -> Result<(), String> {
     for (&id, expected) in ids[threshold..].iter().zip(&rows[threshold..]) {
         let weights = lagrange_weights_at_mp12(&ids[..threshold], eval_point_mp12(id)?)?;
-        for i in 0..ROWS {
+        for i in 0..RESPONSE_POLYS {
             let value = weights
                 .iter()
                 .zip(rows)
@@ -364,9 +398,8 @@ fn check_degree(ids: &[NodeId], threshold: usize, rows: &[Vec<PolyMp12>]) -> Res
     Ok(())
 }
 
-/// Run before final anchor publication. New slots each use six independently
-/// sampled rows. At least six independent right challenges cover the epoch
-/// binding, including on small batches. Keep one round of proofs in memory.
+/// Run before final anchor publication. Proves up to `22` new slots + all `5` independent
+/// zero-kernel `Z_R` challenges in a single 30-query `VetKdAnchorBatchAir` STARK proof per batch.
 pub fn verify_mp12_private_openings<C: TrapdoorMpcChannel>(
     ch: &mut C,
     rep: &ReplicaVetKdShare,
@@ -392,7 +425,7 @@ pub fn verify_mp12_private_openings<C: TrapdoorMpcChannel>(
     let local = header_bytes(&rep.public_anchor, range.clone())?;
     let all = exchange(ch, 57, &local, local.len())?;
     let mut transcript = Sha3_256::new();
-    transcript.update(b"QTN-MP12-ANCHOR-ROSTER-V1|");
+    transcript.update(b"QTN-MP12-ANCHOR-ROSTER-V2|");
     transcript.update(rep.mpk.master_key_id()?);
     transcript.update(rep.epoch.to_be_bytes());
     transcript.update((threshold as u64).to_be_bytes());
@@ -408,67 +441,72 @@ pub fn verify_mp12_private_openings<C: TrapdoorMpcChannel>(
         headers.push(Header::parse(bytes, count)?);
     }
     drop(all);
+
     let matrices = expand_mp12_public_matrices(&rep.mpk.rho_a);
-    for i in 0..count.max(6) {
-        let offset = i % count;
-        let slot = range.start + offset as u64;
-        let session = i as u64 + 1;
-        let bits = channel_random_shares(ch, 58, threshold - 1, f, ROWS * MP12_N)?;
-        let mut y = Zeroizing::new(vec![[0u32; MP12_N]; VETKD_MP12_PERTURB_POLYS]);
-        for (out, values) in y.iter_mut().zip(bits.chunks_exact(MP12_N)) {
+    for (chunk_idx, offset_start) in (0..count).step_by(MAX_ANCHOR_BATCH_SLOTS).enumerate() {
+        let batch_len = (count - offset_start).min(MAX_ANCHOR_BATCH_SLOTS);
+        let slot_ids: Vec<u64> = (0..batch_len)
+            .map(|k| range.start + (offset_start + k) as u64)
+            .collect();
+        let session = chunk_idx as u64 + 1;
+
+        let mask_scalars =
+            channel_random_shares(ch, 58, threshold - 1, f, ANCHOR_MASK_POLYS * MP12_N)?;
+        let mut masks_box = Box::new([[0u32; MP12_N]; ANCHOR_MASK_POLYS]);
+        for (out, values) in masks_box.iter_mut().zip(mask_scalars.chunks_exact(MP12_N)) {
             out.copy_from_slice(values);
         }
-        let mut salt = Zeroizing::new([0u8; 32]);
+        let masks = rta_core::pq_vetkd::SecretMatrix(masks_box);
+        let mut salt_mask = Zeroizing::new([0u8; 32]);
         let mut quot_salt = Zeroizing::new([0u8; 32]);
-        ch.rng_mut().fill(&mut *salt);
+        ch.rng_mut().fill(&mut *salt_mask);
         ch.rng_mut().fill(&mut *quot_salt);
-        let limbs = Zeroizing::new(rta_zk::split_y0_limb_polys(
-            y.as_slice().try_into().unwrap(),
-        ));
-        let aux = rta_zk::compute_mp12_extract_aux0_commitment(
+
+        let mask_com = compute_mp12_anchor_mask_commitment(
             rep.epoch,
             session,
             rep.node_id,
-            &[[0; MP12_N]; rta_zk::VETKD_MP12_LWE_TRIT_POLYS],
-            &limbs,
-            &salt,
+            &masks,
+            &salt_mask,
         )?;
-        let commitments = ch.broadcast_public(59, &aux)?;
-        if commitments.len() != ids.len() || commitments[me] != aux {
+        let commitments = ch.broadcast_public(59, &mask_com)?;
+        if commitments.len() != ids.len() || commitments[me] != mask_com {
             return Err("incomplete anchor mask commitments".into());
         }
         let mut context = transcript.clone();
         context.update(session.to_be_bytes());
+        context.update((offset_start as u64).to_be_bytes());
+        context.update((batch_len as u64).to_be_bytes());
         let mut fixed = Vec::<[u8; 32]>::with_capacity(ids.len());
         for bytes in commitments {
             context.update(&bytes);
             fixed.push(bytes.try_into().map_err(|_| "bad anchor mask commitment")?);
         }
         let seed = channel_coin_toss(ch, &context.finalize())?;
-        let round = Round {
+        let round = BatchRound {
             session,
             epoch: rep.epoch,
-            slot,
-            offset,
+            slot_ids,
+            offset_start,
             seed,
-            projection: Projection::sample(seed),
+            projection: BatchProjection::sample(seed),
             matrices: &matrices,
         };
-        y[ROWS..].copy_from_slice(&round.projection.z);
-        let proof = round.prove(
-            rep,
-            &headers[me],
-            aux,
-            y.as_slice().try_into().unwrap(),
-            &salt,
-            &quot_salt,
+        let proof = round.prove(rep, &headers[me], mask_com, &masks, &salt_mask, &quot_salt)?;
+        let proofs = exchange(
+            ch,
+            60,
+            &proof,
+            RESPONSE_BYTES + 32 + rta_zk::threshold::MAX_PROOF,
         )?;
-        let proofs = exchange(ch, 60, &proof, RESPONSE + 32 + rta_zk::threshold::MAX_PROOF)?;
         let mut rows = Vec::with_capacity(ids.len());
         for (j, raw) in proofs.iter().enumerate() {
-            let response = round
-                .verify(ids[j], &headers[j], fixed[j], raw)
-                .map_err(|e| format!("invalid MP12 opening by {} at slot {slot}: {e}", ids[j]))?;
+            let response = round.verify(ids[j], &headers[j], fixed[j], raw).map_err(|e| {
+                format!(
+                    "invalid MP12 batched opening by {} at offset {offset_start}: {e}",
+                    ids[j]
+                )
+            })?;
             rows.push(response);
         }
         check_degree(&ids, threshold, &rows)?;
@@ -488,65 +526,51 @@ fn offline_opening_stark_binds_both_masked_targets_and_commitments() {
     let mut rng = ChaCha20Rng::seed_from_u64(0x9aac7);
     let ids = [1, 3, 4, 7];
     let books = setup_pairwise_prf_network_for_ids(&ids, &mut rng);
-    let (_, reps) = run_pq_vetkd_dkg_with_ids(1, 3, &ids, 1, &books, &mut rng).unwrap();
+    // Test multi-slot batch (`3` slots in 1 single STARK proof!)
+    let (_, reps) = run_pq_vetkd_dkg_with_ids(1, 3, &ids, 3, &books, &mut rng).unwrap();
     let rep = &reps[&1];
-    let mut hdr = Header::parse(&header_bytes(&rep.public_anchor, 0..1).unwrap(), 1).unwrap();
+    let mut hdr = Header::parse(&header_bytes(&rep.public_anchor, 0..3).unwrap(), 3).unwrap();
     let matrices = expand_mp12_public_matrices(&rep.mpk.rho_a);
-    let mut y = Zeroizing::new(vec![[0; MP12_N]; 42]);
-    for c in y[..ROWS].iter_mut().flatten() {
+    let mut masks_box = Box::new([[0u32; MP12_N]; ANCHOR_MASK_POLYS]);
+    for c in masks_box.iter_mut().flatten() {
         *c = rng.random_range(0..Q_MP12);
     }
-    let salt = [45; 32];
-    let limbs = Zeroizing::new(rta_zk::split_y0_limb_polys(
-        y.as_slice().try_into().unwrap(),
-    ));
-    let aux = rta_zk::compute_mp12_extract_aux0_commitment(
-        1,
-        1,
-        1,
-        &[[0; MP12_N]; rta_zk::VETKD_MP12_LWE_TRIT_POLYS],
-        &limbs,
-        &salt,
-    )
-    .unwrap();
+    let masks = rta_core::pq_vetkd::SecretMatrix(masks_box);
+    let salt_mask = [45; 32];
+    let mask_com =
+        compute_mp12_anchor_mask_commitment(1, 1, 1, &masks, &salt_mask).unwrap();
     let seed = rng.random();
-    let round = Round {
+    let round = BatchRound {
         session: 1,
         epoch: 1,
-        slot: 0,
-        offset: 0,
+        slot_ids: vec![0, 1, 2],
+        offset_start: 0,
         seed,
-        projection: Projection::sample(seed),
+        projection: BatchProjection::sample(seed),
         matrices: &matrices,
     };
-    y[ROWS..].copy_from_slice(&round.projection.z);
     let mut proof = round
-        .prove(
-            rep,
-            &hdr,
-            aux,
-            y.as_slice().try_into().unwrap(),
-            &salt,
-            &[37; 32],
-        )
+        .prove(rep, &hdr, mask_com, &masks, &salt_mask, &[37; 32])
         .unwrap();
-    round.verify(1, &hdr, aux, &proof).unwrap();
-    for index in [0, RESPONSE / 2, RESPONSE] {
+    round.verify(1, &hdr, mask_com, &proof).unwrap();
+    for index in [0, RESPONSE_BYTES / 2, RESPONSE_BYTES] {
         proof[index] ^= 1;
-        assert!(round.verify(1, &hdr, aux, &proof).is_err());
+        assert!(round.verify(1, &hdr, mask_com, &proof).is_err());
         proof[index] ^= 1;
     }
-    hdr.perturbations[0][0] ^= 1;
-    assert!(round.verify(1, &hdr, aux, &proof).is_err());
-    hdr.perturbations[0][0] ^= 1;
+    for slot_idx in 0..3 {
+        hdr.perturbations[slot_idx][0] ^= 1;
+        assert!(round.verify(1, &hdr, mask_com, &proof).is_err());
+        hdr.perturbations[slot_idx][0] ^= 1;
+    }
     hdr.pad[0] ^= 1;
-    assert!(round.verify(1, &hdr, aux, &proof).is_err());
+    assert!(round.verify(1, &hdr, mask_com, &proof).is_err());
     hdr.pad[0] ^= 1;
     hdr.z[0].0[0] = add_mp12_fast(hdr.z[0].0[0], 1);
-    assert!(round.verify(1, &hdr, aux, &proof).is_err());
-    let mut rows = vec![vec![PolyMp12::ZERO; ROWS]; ids.len()];
+    assert!(round.verify(1, &hdr, mask_com, &proof).is_err());
+    let mut rows = vec![vec![PolyMp12::ZERO; RESPONSE_POLYS]; ids.len()];
     check_degree(&ids, 3, &rows).unwrap();
-    for col in [0, ROWS - 1] {
+    for col in [0, RESPONSE_POLYS - 1] {
         rows[3][col].0[13] = 1;
         assert!(check_degree(&ids, 3, &rows).is_err());
         rows[3][col].0[13] = 0;

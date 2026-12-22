@@ -11,8 +11,8 @@ use rand::RngExt;
 use sha3::{Digest, Sha3_256};
 
 pub const VAULT: &str = "pq-ii-vault";
-pub const CHUNK_SIZE: usize = 2543;
 pub const CHUNKS: usize = 16;
+pub const CHUNK_SIZE: usize = (VETKD_CT_KEM_PACKED_BYTES + 96 + 16) / CHUNKS;
 const _: () = assert!(VETKD_CT_KEM_PACKED_BYTES + 96 + 16 == CHUNKS * CHUNK_SIZE);
 
 pub fn fresh_root(previous: Option<&[u8; 96]>) -> Zeroizing<[u8; 96]> {

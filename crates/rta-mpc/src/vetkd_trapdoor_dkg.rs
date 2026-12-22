@@ -63,6 +63,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod anchor_check;
 mod channel;
+mod crt_p2;
 use channel::{
     channel_coin_toss, channel_mul_scalars_deg, channel_open_degree_checked, channel_random_shares,
     channel_sample_uniform_eta2, channel_trunc_signed_zero_leakage, channel_zero_shares,
@@ -389,55 +390,6 @@ fn decode_u32_slice(bytes: &[u8], expected_len: usize) -> Result<Zeroizing<Vec<u
     Ok(out)
 }
 
-/// Multiplies two `12 x 12` shared Hermitian `R_{Q_MP12}` polynomial matrices `[A] * [B]`
-/// for the `78` upper-triangle entries (`i <= j`) in **1 batched NTT Beaver round**!
-fn channel_mul_12x12_hermitian_upper<C: TrapdoorMpcChannel>(
-    ch: &mut C,
-    deg: usize,
-    f_priv: usize,
-    a_mat: &[[[u32; MP12_N]; VETKD_M0_MP12]; VETKD_M0_MP12],
-    b_mat: &[[[u32; MP12_N]; VETKD_M0_MP12]; VETKD_M0_MP12],
-) -> Result<Zeroizing<Vec<u32>>, String> {
-    let mut a_ntt = vec![[0u32; MP12_N]; VETKD_M0_MP12 * VETKD_M0_MP12];
-    let mut b_ntt = vec![[0u32; MP12_N]; VETKD_M0_MP12 * VETKD_M0_MP12];
-    for i in 0..VETKD_M0_MP12 {
-        for j in 0..VETKD_M0_MP12 {
-            a_ntt[i * VETKD_M0_MP12 + j] = PolyMp12(a_mat[i][j]).ntt().0;
-            b_ntt[i * VETKD_M0_MP12 + j] = PolyMp12(b_mat[i][j]).ntt().0;
-        }
-    }
-    let upper_pairs = (VETKD_M0_MP12 * (VETKD_M0_MP12 + 1)) / 2; // 78
-    let triples = upper_pairs * VETKD_M0_MP12;
-    let mut lhs = Zeroizing::new(Vec::with_capacity(triples * MP12_N));
-    let mut rhs = Zeroizing::new(Vec::with_capacity(triples * MP12_N));
-    for i in 0..VETKD_M0_MP12 {
-        for j in i..VETKD_M0_MP12 {
-            for k in 0..VETKD_M0_MP12 {
-                lhs.extend_from_slice(&a_ntt[i * VETKD_M0_MP12 + k]);
-                rhs.extend_from_slice(&b_ntt[k * VETKD_M0_MP12 + j]);
-            }
-        }
-    }
-    let prods = channel_mul_scalars_deg(ch, deg, f_priv, &lhs, &rhs)?;
-    a_ntt.zeroize();
-    b_ntt.zeroize();
-
-    let mut out = Zeroizing::new(Vec::with_capacity(upper_pairs * MP12_N));
-    let mut idx = 0usize;
-    for _pair in 0..upper_pairs {
-        let mut sum_ntt = [0u32; MP12_N];
-        for _k in 0..VETKD_M0_MP12 {
-            let slice = &prods[idx * MP12_N..(idx + 1) * MP12_N];
-            for s in 0..MP12_N {
-                sum_ntt[s] = add_mp12_fast(sum_ntt[s], slice[s]);
-            }
-            idx += 1;
-        }
-        out.extend_from_slice(&NttPolyMp12(sum_ntt).inv_ntt().0);
-    }
-    Ok(out)
-}
-
 fn unflatten_12x12_hermitian_upper(
     upper_flat: &[u32],
 ) -> Box<[[[u32; MP12_N]; VETKD_M0_MP12]; VETKD_M0_MP12]> {
@@ -470,98 +422,7 @@ pub fn run_schur_factor_lr_mpc<C: TrapdoorMpcChannel>(
     f_priv: usize,
     r_share: &[[[u32; MP12_N]; VETKD_M1_MP12]; VETKD_M0_MP12],
 ) -> Result<Box<[[[u32; MP12_N]; VETKD_M0_MP12]; VETKD_M0_MP12]>, String> {
-    let m_len = ch.member_ids().len();
-    if f_priv == 0
-        || deg >= m_len
-        || 2 * f_priv >= m_len
-        || (deg / 2) < f_priv
-    {
-        return Err("INVALID_MP12_PRIVACY_DEGREE".into());
-    }
-    let mut r_ntt: Vec<[[u32; MP12_N]; VETKD_M1_MP12]> =
-        vec![[[0u32; MP12_N]; VETKD_M1_MP12]; VETKD_M0_MP12];
-    let mut r_conj_ntt: Vec<[[u32; MP12_N]; VETKD_M1_MP12]> =
-        vec![[[0u32; MP12_N]; VETKD_M1_MP12]; VETKD_M0_MP12];
-    for i in 0..VETKD_M0_MP12 {
-        for col in 0..VETKD_M1_MP12 {
-            let p = PolyMp12(r_share[i][col]);
-            r_ntt[i][col] = p.ntt().0;
-            r_conj_ntt[i][col] = p.conjugate().ntt().0;
-        }
-    }
-
-    let upper_pairs = (VETKD_M0_MP12 * (VETKD_M0_MP12 + 1)) / 2; // 78
-    let mut g_lhs = Zeroizing::new(Vec::with_capacity(upper_pairs * VETKD_M1_MP12 * MP12_N));
-    let mut g_rhs = Zeroizing::new(Vec::with_capacity(upper_pairs * VETKD_M1_MP12 * MP12_N));
-    for i in 0..VETKD_M0_MP12 {
-        for j in i..VETKD_M0_MP12 {
-            for col in 0..VETKD_M1_MP12 {
-                g_lhs.extend_from_slice(&r_ntt[i][col]);
-                g_rhs.extend_from_slice(&r_conj_ntt[j][col]);
-            }
-        }
-    }
-    let g_prods = channel_mul_scalars_deg(ch, deg, f_priv, &g_lhs, &g_rhs)?;
-    r_ntt.zeroize();
-    r_conj_ntt.zeroize();
-
-    // `R2-VK-01`: Single oblivious `SampleG` draw (`sample_g_draws = 1`, `VETKD_SIGMA_G = 150`).
-    let sg_sq = effective_sample_g_var_for_draws(1);
-    let spre_sq: u128 = (VETKD_SIGMA_PRE as u128) * (VETKD_SIGMA_PRE as u128);
-    let den = spre_sq - sg_sq;
-    let gamma_q27 = (((sg_sq << 27) + den / 2) / den) as u32;
-
-    let mut scaled_g_upper = Zeroizing::new(Vec::with_capacity(upper_pairs * MP12_N));
-    let mut p_idx = 0usize;
-    for _pair in 0..upper_pairs {
-        let mut sum_ntt = [0u32; MP12_N];
-        for _col in 0..VETKD_M1_MP12 {
-            let sl = &g_prods[p_idx * MP12_N..(p_idx + 1) * MP12_N];
-            for s in 0..MP12_N {
-                sum_ntt[s] = add_mp12_fast(sum_ntt[s], sl[s]);
-            }
-            p_idx += 1;
-        }
-        let poly = NttPolyMp12(sum_ntt).inv_ntt();
-        for &c in &poly.0 {
-            scaled_g_upper.push(mul_fast_mp12(gamma_q27, c));
-        }
-    }
-    let e_upper_q13 = channel_trunc_signed_zero_leakage(ch, deg, f_priv, &scaled_g_upper, 14)?;
-    let e1_q13 = unflatten_12x12_hermitian_upper(&e_upper_q13);
-
-    // 8-term binomial series `(I - E)^{1/2} = I - \sum_{k=1}^8 c_k E^k` in Q21 (`VK-11`):
-    const C_Q8: [u32; 8] = [128, 32, 16, 10, 7, 5, 4, 3];
-    let mut cur_q13 = e1_q13.clone();
-    let mut pow_terms = Vec::with_capacity(8);
-    pow_terms.push(cur_q13.clone());
-    for _deg_idx in 1..8 {
-        let raw_upper = channel_mul_12x12_hermitian_upper(ch, deg, f_priv, &cur_q13, &e1_q13)?;
-        let next_upper = channel_trunc_signed_zero_leakage(ch, deg, f_priv, &raw_upper, 13)?;
-        cur_q13 = unflatten_12x12_hermitian_upper(&next_upper);
-        pow_terms.push(cur_q13.clone());
-    }
-
-    let mut s_q21_upper = Zeroizing::new(Vec::with_capacity(upper_pairs * MP12_N));
-    for i in 0..VETKD_M0_MP12 {
-        for j in i..VETKD_M0_MP12 {
-            for m in 0..MP12_N {
-                let id_term = if i == j && m == 0 { 1u32 << 21 } else { 0u32 };
-                let mut sub_acc = 0u32;
-                for (k_idx, &c_num) in C_Q8.iter().enumerate() {
-                    sub_acc = add_mp12_fast(sub_acc, mul_fast_mp12(c_num, pow_terms[k_idx][i][j][m]));
-                }
-                s_q21_upper.push(sub_mp12_fast(id_term, sub_acc));
-            }
-        }
-    }
-    let s_q10_upper = channel_trunc_signed_zero_leakage(ch, deg, f_priv, &s_q21_upper, 11)?;
-    let mut lr_q10_upper = Zeroizing::new(Vec::with_capacity(s_q10_upper.len()));
-    for &v in s_q10_upper.iter() {
-        lr_q10_upper.push(mul_fast_mp12(VETKD_SIGMA_PRE as u32, v));
-    }
-    let lr_q2_upper = channel_trunc_signed_zero_leakage(ch, deg, f_priv, &lr_q10_upper, 8)?;
-    Ok(unflatten_12x12_hermitian_upper(&lr_q2_upper))
+    crt_p2::run_schur_factor_lr_crt_mpc(ch, deg, f_priv, r_share)
 }
 
 #[inline]
@@ -1025,7 +886,7 @@ fn run_offline_perturbation_pool_mpc_from_slot<C: TrapdoorMpcChannel>(
     let p1 = GaussianBand::new(p1_len, sigma_p1_q20_dealer)?;
     let xi = GaussianBand::new(gaussian_len - p1_len, sigma_xi0_q20_dealer)?;
     // Match the worker refill batch. Bound peak memory even for large DKG pools.
-    for batch in dealt_acc.chunks_mut(4 * per_slot_len) {
+    for batch in dealt_acc.chunks_mut(8 * per_slot_len) {
         let count = batch.len() / per_slot_len;
         let bands: Vec<_> = (0..count)
             .flat_map(|i| {
@@ -1419,8 +1280,15 @@ fn retained_slots(
     {
         return Err(format!("changed epoch anchor from {id}"));
     }
-    if first_unused > range.start || range.end - first_unused > 4096
-        || !(first_unused..range.start).all(|slot| next.perturb_commitments.contains_key(&slot))
+    // Require every unspent slot present in `old` (`first_unused..range.start`) to survive in `next`,
+    // while allowing a holder that missed an intermediate `m-of-n` replenishment batch to rejoin
+    // and self-heal on subsequent refills.
+    if first_unused > range.start
+        || range.end - first_unused > 4096
+        || old
+            .perturb_commitments
+            .range(first_unused..range.start)
+            .any(|(slot, _)| !next.perturb_commitments.contains_key(slot))
     {
         return Err(format!("missing unspent refill slot from {id}"));
     }

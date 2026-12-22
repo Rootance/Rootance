@@ -798,8 +798,8 @@ impl Session<'_> {
         }
 
         Ok(AggregatedEncryptedVetKdShare {
-            u_sum_packed: ByteBuf::from(pack_poly_slice_mp12_30(&u_sum)),
-            v_sum_packed: ByteBuf::from(pack_poly_slice_mp12_30(&v_sum)),
+            u_sum_packed: ByteBuf::from(pack_poly_slice_compressed_28(&u_sum)),
+            v_sum_packed: ByteBuf::from(pack_poly_slice_compressed_23(&v_sum)),
             share_count: shares.len() as u32,
         })
     }

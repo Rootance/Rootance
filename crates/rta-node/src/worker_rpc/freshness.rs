@@ -183,6 +183,12 @@ impl WorkerNetwork {
         let mut observed = checkpoint;
         let mut failures = vec![0usize; self.validators.len()];
         let mut last = "proof unavailable".to_owned();
+        let mut hint = if history.is_none() && masters.is_empty() {
+            self.hint_bundle.lock().unwrap().take()
+        } else {
+            let _ = self.hint_bundle.lock().unwrap().take();
+            None
+        };
         for turn in 0..4 {
             let challenge = FreshnessChallenge::new(action, Duration::from_secs(8));
             let now = std::time::Instant::now();
@@ -227,6 +233,48 @@ impl WorkerNetwork {
                         .filter(|idx| tried.insert(*idx))
                         .take(4)
                         .collect::<Vec<_>>();
+                    if reports.len() >= quorum {
+                        if let Some(raw_hint) = hint.take() {
+                            let mut conflict = false;
+                            let attempt = (|| {
+                                let bundle: ProofBundle = decode(&raw_hint, MAX_BUNDLE)?;
+                                if bundle.suffix.len() > 32 || bundle.height < observed.0 {
+                                    return Err("invalid finality range".into());
+                                }
+                                let entry = FinalityPacket::verify(
+                                    &bundle.packet,
+                                    &self.scheme,
+                                    chain,
+                                    bundle.height,
+                                    &bundle.suffix,
+                                )?;
+                                let digest = digest_bytes(&entry.digest);
+                                if entry.height == observed.0 && digest != observed.1 {
+                                    conflict = true;
+                                    return Err("conflicting certified tip".into());
+                                }
+                                let head = challenge.verify_candidate(
+                                    &self.scheme,
+                                    chain,
+                                    checkpoint,
+                                    &reports,
+                                    &entry,
+                                    &bundle.suffix,
+                                    &self.genesis,
+                                )?;
+                                observed = (entry.height, digest);
+                                let proofs =
+                                    bundle.proofs.into_iter().map(|(k, p)| (*k, p)).collect();
+                                head.check_bundle(v.data.key_slot, id, &proofs)?;
+                                Ok((head, proofs))
+                            })();
+                            match attempt {
+                                Ok(pair) => return Ok(Some(pair)),
+                                Err(err) if conflict => return Err(err),
+                                Err(_) => {}
+                            }
+                        }
+                    }
                     if reports.len() < quorum || wave.is_empty() {
                         let Some(left) =
                             collect_until.checked_duration_since(std::time::Instant::now())

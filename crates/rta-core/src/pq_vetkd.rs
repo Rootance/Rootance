@@ -143,34 +143,43 @@ pub const VETKD_GADGET_DIGITS: usize = 5;
 pub const VETKD_SHORT_ETA: i32 = 2;
 /// `MP12` `SampleG` Gaussian width `sigma_G = 150`.
 pub const VETKD_SIGMA_G: i64 = 150;
-/// Spherical preimage Gaussian width `sigma_pre = 150,000` (calibrated so `9-of-13` / `11-of-16`
-/// distributed secret `SampleG` has `||E||_2 <= 0.45 < 0.50` and `> 12.1 sigma` offline FO-IBE margin; `VK-01`, `VK-09`).
-pub const VETKD_SIGMA_PRE: i64 = 150_000;
-/// Deterministic infinity-norm self-verification bound `beta_sk = 7.5 * sigma_pre = 1,125,000`
-/// (`VK-09`: per-coeff tail `6.38e-14`, union bound across `10,752` coeffs `< 2^{-30}`).
-pub const VETKD_BETA_SK: i32 = 1_125_000;
-/// Deterministic Euclidean `\ell_2^2` self-verification bound `(10,752 + 8 * sqrt(21,504)) * sigma_pre^2`
-/// The conditional correctness bound assumes exact 30-bit c. See docs/research/pq-vetkd.
-pub const VETKD_MAX_SK_L2_SQ: u128 = 268_335_000_000_000;
-/// Clean-slate FO-IBE ciphertext wire version (`SHAKE256` constant-time `CBD_4` PRG; `VK-04`).
-pub const VETKD_IBE_CT_VERSION: u8 = 4;
+/// Spherical preimage Gaussian width `sigma_pre = 64,000` (calibrated for oblivious single-draw
+/// `SampleG` (`sample_g_draws = 1`) so `||E||_2 <= 0.225 < 0.50` with 16-term Schur `[L_R]` error
+/// `< 1e-13`, enabling 27-bit `CT` modulus-switching compression with `> 14.1 sigma` worst-L2 margin).
+pub const VETKD_SIGMA_PRE: i64 = 64_000;
+/// Deterministic infinity-norm self-verification bound `beta_sk = 7.5 * sigma_pre = 480,000`
+/// (`VK-09`: per-coeff tail `6.38e-14`, union bound across `10,752` coeffs `< 2^{-30}`, `< 2^{19}`).
+pub const VETKD_BETA_SK: i32 = 480_000;
+/// Deterministic Euclidean `\ell_2^2` self-verification bound `ceil((10,752 + 8 * sqrt(21,504)) * sigma_pre^2)`
+/// (`48,850,000,000,000` at `sigma_pre = 64,000`, `> 14.15 sigma` worst-L2 margin with 27-bit `c`).
+pub const VETKD_MAX_SK_L2_SQ: u128 = 48_850_000_000_000;
+/// Clean-slate FO-IBE ciphertext wire version (`27-bit` coefficient-domain `c` + `8-bit` `c_v` + `SHAKE256` `CBD_4`).
+pub const VETKD_IBE_CT_VERSION: u8 = 5;
 /// Number of `Z_Q[Y]/(Y^2048 + 1) ≅ R_Q^8` blocks in `PqTransportPublicKey` (`11 * 8 = 88 >= 84`).
 pub const VETKD_TPK_BLOCKS: usize = 11;
 /// Exact packed byte length of `VetKdIbeMasterPublicKeyV3::b_packed` (`6 * 30 * 960 = 172,800 B`).
 pub const VETKD_MPK_B_PACKED_BYTES: usize = VETKD_K_MP12 * VETKD_M1_MP12 * POLY_MP12_PACKED_BYTES;
 /// Exact packed byte length of `PqTransportPublicKey::b_tpk_packed` (`11 * 8 * 960 = 84,480 B`).
 pub const VETKD_TPK_B_PACKED_BYTES: usize = VETKD_TPK_BLOCKS * VETKD_K_TPK * POLY_MP12_PACKED_BYTES;
-/// Exact packed byte length of `U_i` / `u_sum` (`8 * 960 = 7,680 B`).
-pub const VETKD_SHARE_U_PACKED_BYTES: usize = VETKD_K_TPK * POLY_MP12_PACKED_BYTES;
-/// Exact packed byte length of `V_i` / `v_sum` (`84 * 960 = 80,640 B`).
-pub const VETKD_SHARE_V_PACKED_BYTES: usize = VETKD_TPK_COLS * POLY_MP12_PACKED_BYTES;
+/// Exact 30-bit packed byte length of a single replica's `U_i` (`8 * 960 = 7,680 B`, for STARK dispute proofs).
+pub const VETKD_REPLICA_SHARE_U_PACKED_BYTES: usize = VETKD_K_TPK * POLY_MP12_PACKED_BYTES;
+/// Exact 30-bit packed byte length of a single replica's `V_i` (`84 * 960 = 80,640 B`, for STARK dispute proofs).
+pub const VETKD_REPLICA_SHARE_V_PACKED_BYTES: usize = VETKD_TPK_COLS * POLY_MP12_PACKED_BYTES;
+/// Exact 28-bit modulus-switched byte length of one aggregated `u_sum` polynomial (`256 * 28 / 8 = 896 B`).
+pub const VETKD_SHARE_U_28_POLY_BYTES: usize = (MP12_N * 28) / 8;
+/// Exact 23-bit modulus-switched byte length of one aggregated `v_sum` polynomial (`256 * 23 / 8 = 736 B`).
+pub const VETKD_SHARE_V_23_POLY_BYTES: usize = (MP12_N * 23) / 8;
+/// Exact packed byte length of aggregated `u_sum` (`8 * 896 = 7,168 B`).
+pub const VETKD_SHARE_U_PACKED_BYTES: usize = VETKD_K_TPK * VETKD_SHARE_U_28_POLY_BYTES;
+/// Exact packed byte length of aggregated `v_sum` (`84 * 736 = 61,824 B`; total aggregate `68,992 B`, `-21.9%`).
+pub const VETKD_SHARE_V_PACKED_BYTES: usize = VETKD_TPK_COLS * VETKD_SHARE_V_23_POLY_BYTES;
 /// Exact packed byte length of `delta_z_packed` (`30 * 960 = 28,800 B`).
 pub const VETKD_DELTA_Z_PACKED_BYTES: usize = VETKD_M1_MP12 * POLY_MP12_PACKED_BYTES;
-/// Exact byte length of one canonical 30-bit NTT `R_Q` ciphertext polynomial (`256 * 30 / 8 = 960 B`).
-pub const VETKD_CT_C_POLY_BYTES: usize = POLY_MP12_PACKED_BYTES;
+/// Exact byte length of one 27-bit modulus-switched coefficient-domain `R_Q` ciphertext polynomial (`256 * 27 / 8 = 864 B`).
+pub const VETKD_CT_C_POLY_BYTES: usize = (MP12_N * 27) / 8;
 /// Exact byte length of one 8-bit compressed `R_Q` `c_v` polynomial (`256 * 8 / 8 = 256 B`).
 pub const VETKD_CT_CV_POLY_BYTES: usize = MP12_N;
-/// Exact byte length of `VetKdIbeCiphertextV3::kem_packed` (`42 * 960 + 256 = 40,576 B`, `> 34.7 sigma` margin).
+/// Exact byte length of `VetKdIbeCiphertextV3::kem_packed` (`42 * 864 + 256 = 36,544 B`, `> 14.15 sigma` worst-L2 margin).
 pub const VETKD_CT_KEM_PACKED_BYTES: usize =
     VETKD_SK_POLYS_MP12 * VETKD_CT_C_POLY_BYTES + VETKD_CT_CV_POLY_BYTES;
 /// Numerator of i.i.d. dense ternary variance `Var(trit) = 7 / 32 = 0.21875` (`P(±1) = 7/64, P(0) = 50/64`,
@@ -723,8 +732,10 @@ pub fn normalize_vetkd_sub_identity<'a>(
         sub_identity
     }
 }
-/// Exact packed byte length of a 22-bit offset-binary signed `sk_id ∈ R^{42}` (`42 * 256 * 22 / 8 = 29,568 B`).
-pub const VETKD_PACKED_SK_22BIT_BYTES: usize = (VETKD_SK_POLYS_MP12 * MP12_N * 22) / 8;
+/// Exact packed byte length of a 20-bit offset-binary signed `sk_id ∈ R^{42}` (`42 * 256 * 20 / 8 = 26,880 B`).
+pub const VETKD_PACKED_SK_20BIT_BYTES: usize = (VETKD_SK_POLYS_MP12 * MP12_N * 20) / 8;
+/// Compatibility alias for [`VETKD_PACKED_SK_20BIT_BYTES`] (`26,880 B`).
+pub const VETKD_PACKED_SK_22BIT_BYTES: usize = VETKD_PACKED_SK_20BIT_BYTES;
 
 /// Hierarchical identity namespace enforced on-chain before key extraction (`QTN-REFACTOR-VETKD-V3` §6).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -1169,7 +1180,8 @@ impl ReplicaEncryptedVetKdShare {
     }
 }
 
-/// Homomorphically summed encrypted identity key share `(U_sum ∈ R_Q^8, V_sum ∈ R_Q^{84})` (`88,320 B`).
+/// Homomorphically summed encrypted identity key share `(U_sum ∈ R_Q^8, V_sum ∈ R_Q^{84})`
+/// (`88,320 B` exact 30-bit for single-replica `share_count == 1`; `68,992 B` 28/23-bit modulus-switched for `share_count >= 2`).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct AggregatedEncryptedVetKdShare {
     #[cbor(key = 1)]
@@ -1189,8 +1201,23 @@ impl AggregatedEncryptedVetKdShare {
                 self.share_count
             ));
         }
-        unpack_poly_vec_mp12_30(&self.u_sum_packed, VETKD_K_TPK)?;
-        unpack_poly_vec_mp12_30(&self.v_sum_packed, VETKD_TPK_COLS)?;
+        if self.share_count == 1 {
+            validate_packed_poly_vec_mp12_30(&self.u_sum_packed, VETKD_K_TPK)?;
+            validate_packed_poly_vec_mp12_30(&self.v_sum_packed, VETKD_TPK_COLS)?;
+        } else {
+            if self.u_sum_packed.len() != VETKD_SHARE_U_PACKED_BYTES {
+                return Err(format!(
+                    "INVALID_VETKD_AGG_U_PACKED_LEN: expected {VETKD_SHARE_U_PACKED_BYTES}, got {}",
+                    self.u_sum_packed.len()
+                ));
+            }
+            if self.v_sum_packed.len() != VETKD_SHARE_V_PACKED_BYTES {
+                return Err(format!(
+                    "INVALID_VETKD_AGG_V_PACKED_LEN: expected {VETKD_SHARE_V_PACKED_BYTES}, got {}",
+                    self.v_sum_packed.len()
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -2206,6 +2233,66 @@ mod tests {
         // Once `recv_ratchet` has advanced past step 0, replaying `(s0, c0)` is rejected and step 0's key is gone:
         assert!(recv_ratchet.open_next(s0, b"hdr0", &c0).is_err());
         assert_eq!(recv_ratchet.open_next(s1, b"hdr1", &c1).unwrap(), b"second-secret");
+    }
+
+    #[test]
+    fn stage4_modulus_switching_wire_sizes_and_exact_recip_bounds() {
+        assert_eq!(VETKD_CT_C_POLY_BYTES, 864);
+        assert_eq!(VETKD_CT_KEM_PACKED_BYTES, 36_544);
+        assert_eq!(VETKD_PACKED_SK_20BIT_BYTES, 26_880);
+        assert_eq!(VETKD_SHARE_U_PACKED_BYTES, 7_168);
+        assert_eq!(VETKD_SHARE_V_PACKED_BYTES, 61_824);
+        assert_eq!(
+            VETKD_SHARE_U_PACKED_BYTES + VETKD_SHARE_V_PACKED_BYTES,
+            68_992
+        );
+
+        // Verify constant-time `compress_{27, 28, 23}` matches exact integer division and error bounds
+        // across boundaries and rounding transitions.
+        let mut samples = vec![0u32, 1, 2, 3, 4, 5, Q_MP12 / 2 - 1, Q_MP12 / 2, Q_MP12 / 2 + 1, Q_MP12 - 2, Q_MP12 - 1];
+        let mut rng = ChaCha20Rng::seed_from_u64(0x51A6_E400);
+        for _ in 0..4_096 {
+            samples.push(rng.random_range(0..Q_MP12));
+        }
+        for x in samples {
+            let exp27 = ((((x as u64) << 27) + (Q_MP12 as u64 / 2)) / (Q_MP12 as u64)) as u32 & 0x07FF_FFFF;
+            let exp28 = ((((x as u64) << 28) + (Q_MP12 as u64 / 2)) / (Q_MP12 as u64)) as u32 & 0x0FFF_FFFF;
+            let exp23 = ((((x as u64) << 23) + (Q_MP12 as u64 / 2)) / (Q_MP12 as u64)) as u32 & 0x007F_FFFF;
+            assert_eq!(compress_27(x), exp27);
+            assert_eq!(compress_28(x), exp28);
+            assert_eq!(compress_23(x), exp23);
+
+            let d27 = decompress_27(exp27);
+            let d28 = decompress_28(exp28);
+            let d23 = decompress_23(exp23);
+            assert!(d27 < Q_MP12 && d28 < Q_MP12 && d23 < Q_MP12);
+            assert!(center_mp12(sub_mp12_fast(d27, x)).abs() <= 4);
+            assert!(center_mp12(sub_mp12_fast(d28, x)).abs() <= 2);
+            assert!(center_mp12(sub_mp12_fast(d23, x)).abs() <= 64);
+        }
+
+        // Verify 27-bit, 28-bit, and 23-bit polynomial pack/unpack/diff roundtrips:
+        let poly = PolyMp12(core::array::from_fn(|_| rng.random_range(0..Q_MP12)));
+        let mut p27 = [0u8; VETKD_CT_C_POLY_BYTES];
+        pack_one_poly_compressed_27(&poly.0, &mut p27);
+        assert_eq!(diff_one_poly_compressed_27_against_packed(&poly.0, &p27), 0);
+        p27[13] ^= 0x40;
+        assert_ne!(diff_one_poly_compressed_27_against_packed(&poly.0, &p27), 0);
+        p27[13] ^= 0x40;
+        let mut u27 = [0u32; MP12_N];
+        unpack_one_poly_decompressed_27(&p27, &mut u27);
+        for i in 0..MP12_N {
+            assert_eq!(u27[i], decompress_27(compress_27(poly.0[i])));
+        }
+
+        let p28 = pack_poly_slice_compressed_28(&[poly]);
+        let u28 = unpack_poly_vec_decompressed_28(&p28, 1).unwrap();
+        let p23 = pack_poly_slice_compressed_23(&[poly]);
+        let u23 = unpack_poly_vec_decompressed_23(&p23, 1).unwrap();
+        for i in 0..MP12_N {
+            assert_eq!(u28[0].0[i], decompress_28(compress_28(poly.0[i])));
+            assert_eq!(u23[0].0[i], decompress_23(compress_23(poly.0[i])));
+        }
     }
 }
 

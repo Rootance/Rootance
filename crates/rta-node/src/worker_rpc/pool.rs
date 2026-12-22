@@ -93,7 +93,7 @@ fn generate_slots<C: TrapdoorMpcChannel>(
         .ok_or("inconsistent Schur cache status")?;
     let mut cursor = start;
     while cursor < new_capacity {
-        let count = (new_capacity - cursor).min(4) as usize;
+        let count = (new_capacity - cursor).min(16) as usize;
         let (slots, public) = run_offline_perturbation_pool_replenish_mpc(
             actor,
             rep.epoch,

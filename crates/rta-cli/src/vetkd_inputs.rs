@@ -51,7 +51,7 @@ pub(super) fn validate_app_options(args: &[String], sub: &str) -> Result<(), Str
                 || get_opt_checked(args, "--master-record")?.is_none()))
         || (envelope
             && (count("--suffix") + count("--identity") > 0
-                || get_opt_checked(args, "--tpk")?.is_none()))
+                || (count("--tpk") + count("--tpk-id") != 1)))
     {
         return Err("application orders need a single scope, pinned chain and MPK, an active record for encryption or a private transport key for extraction".into());
     }
@@ -126,13 +126,22 @@ pub(super) fn utc_second(
     Ok(effective)
 }
 
+pub(super) fn parse_tpk_id_hex(raw: &str) -> Result<[u8; 32], String> {
+    let mut tpk_id = [0u8; 32];
+    hex::decode_to_slice(raw.trim(), &mut tpk_id)
+        .map_err(|_| "expected a 64-char hex --tpk-id".to_string())?;
+    Ok(tpk_id)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn request(
     args: &[String],
     base_url: &str,
     mpk: &PqVetKdMasterPublicKey,
     scope: Option<VetKdIdentityScope>,
     identity_suffix: String,
-    tpk: PqTransportPublicKey,
+    tpk: Option<PqTransportPublicKey>,
+    registered_tpk_id: Option<[u8; 32]>,
     public: bool,
 ) -> Result<Vec<u8>, String> {
     let id = mpk.master_key_id()?;
@@ -144,8 +153,14 @@ pub(super) fn request(
     if let Some(scope) = scope {
         let transport = if public {
             TransportKeyRef::PublicDeterministic
+        } else if let Some(tpk_id) = registered_tpk_id {
+            TransportKeyRef::Registered {
+                tpk_id: tpk_id.into(),
+            }
         } else {
-            TransportKeyRef::Inline { tpk }
+            TransportKeyRef::Inline {
+                tpk: tpk.ok_or("missing inline --tpk or --tpk-id")?,
+            }
         };
         serde_json::to_vec(&KeyedVetKdDeriveHttpRequest {
             master_key_id: hex::encode(id),
@@ -156,8 +171,8 @@ pub(super) fn request(
     } else {
         // Preserve the original implicit account namespace. Its legacy JWS
         // has no master field and the direct endpoint provisions only K0.
-        if public {
-            return Err("missing public scope".into());
+        if public || registered_tpk_id.is_some() {
+            return Err("--public-tpk and --tpk-id require an explicit typed scope".into());
         }
         if get_opt_checked(args, "--mpk")?.is_some()
             && load_vetkd_mpk(&[], base_url)?.master_key_id()? != id
@@ -168,7 +183,7 @@ pub(super) fn request(
             identity_suffix,
             scope: None,
             ciphertext: None,
-            transport_public_key: tpk,
+            transport_public_key: tpk.ok_or("implicit gateway derive requires inline --tpk")?,
         })
     }
     .map_err(|e| e.to_string())
@@ -284,13 +299,34 @@ mod tests {
         let (_, other) = generate_transport_keypair(&mut rng);
         rta_core::pq_vetkd::verify_transport_keypair(&pk, &sk).unwrap();
         assert!(rta_core::pq_vetkd::verify_transport_keypair(&pk, &other).is_err());
+        let tpk_id = rta_core::pq_vetkd::compute_transport_key_id(&pk);
+        let reg_req = request(
+            &[],
+            "",
+            &mpk,
+            Some(VetKdIdentityScope::TimeLock { unlock_height: 1 }),
+            "secret".into(),
+            None,
+            Some(tpk_id),
+            false,
+        )
+        .unwrap();
+        let reg_keyed: KeyedVetKdDeriveHttpRequest = serde_json::from_slice(&reg_req).unwrap();
+        assert_eq!(
+            reg_keyed.transport,
+            TransportKeyRef::Registered {
+                tpk_id: tpk_id.into()
+            }
+        );
+
         let request = request(
             &[],
             "",
             &mpk,
             Some(VetKdIdentityScope::TimeLock { unlock_height: 1 }),
             "secret".into(),
-            pk.clone(),
+            Some(pk.clone()),
+            None,
             false,
         )
         .unwrap();

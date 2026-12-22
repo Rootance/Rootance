@@ -62,7 +62,8 @@ fn rotation_defers_assigned_workers_and_isolates_missing_master() {
         0,
         Some(Id::new([1; 32])),
         &order,
-        &rotation
+        &rotation,
+        None,
     )
     .unwrap_err()
     .contains("reconciling"));
@@ -426,13 +427,92 @@ fn driver_reselects_before_authorization_on_exit_and_empty_inventory() {
         );
     }
     let Action::AuthorizeVetKdAttempt { signers, votes } =
-        approve_derivation(&mut workers, &mut VetKdHealth::default(), 8, 3, 0, |_| true)
+        approve_derivation(&mut workers, &mut VetKdHealth::default(), 8, 3, 0, None, |_| true)
             .unwrap()
     else {
         panic!("missing proposal")
     };
     assert_eq!(signers, [3, 4, 5]);
     assert!(votes.values().all(|v| v.as_slice() == [3]));
+}
+
+#[test]
+fn missing_pool_slot_isolates_master_without_global_health_exclusion() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let k1 = Id::new([0x11; 32]);
+    let k2 = Id::new([0x22; 32]);
+    let node2_k1_probes = Arc::new(AtomicUsize::new(0));
+    let mut workers = Workers::new();
+    for node in 1..=4 {
+        let probes = node2_k1_probes.clone();
+        workers.insert(
+            node,
+            DriverWorker::mock(move |job| {
+                let Job::ApproveDerivation { call_id, signers } = job else {
+                    panic!("unexpected job");
+                };
+                // Simulate node 2 having missed the `m-of-n` refill for master `K_1` (`call_id < 20`),
+                // while still holding all slots for master `K_2` (`call_id >= 20`).
+                if node == 2 && call_id < 20 {
+                    probes.fetch_add(1, Ordering::SeqCst);
+                    return Ok(Reply::Refused {
+                        reason: "VETKD_PERTURBATION_POOL_EXHAUSTED: local vault missing slot_id=64"
+                            .into(),
+                    });
+                }
+                Ok(Reply::Vote {
+                    node,
+                    digest: Id::new([signers[0] as u8; 32]),
+                    signature: vec![signers[0] as u8].into(),
+                })
+            }),
+        );
+    }
+
+    let mut health = VetKdHealth::default();
+    // 1. Order on `K_1` (`pool_capacity = 96`): node 2 reports missing slot 64, driver rotates to
+    //    `[1, 3, 4]` and caches `(Some(k1), 2) -> 96` WITHOUT globally cooling down node 2!
+    let Action::AuthorizeVetKdAttempt { signers, .. } =
+        approve_derivation(&mut workers, &mut health, 10, 3, 0, Some((Some(k1), 96)), |_| true)
+            .unwrap()
+    else {
+        panic!("expected K_1 approval");
+    };
+    assert_eq!(signers, [1, 3, 4]);
+    assert!(health.excluded.is_empty(), "lagging m-of-n holder must not enter global cooldown");
+    assert!(health.is_missing_pool_slot(Some(k1), 2, 96));
+    assert_eq!(node2_k1_probes.load(Ordering::SeqCst), 1);
+
+    // 2. Subsequent order on `K_1` at `pool_capacity = 96` skips node 2 on the very first probe.
+    let Action::AuthorizeVetKdAttempt { signers: signers2, .. } =
+        approve_derivation(&mut workers, &mut health, 11, 3, 0, Some((Some(k1), 96)), |_| true)
+            .unwrap()
+    else {
+        panic!("expected cached K_1 approval");
+    };
+    assert_eq!(signers2, [1, 3, 4]);
+    assert_eq!(node2_k1_probes.load(Ordering::SeqCst), 1);
+
+    // 3. Order on `K_2` (`pool_capacity = 64`) continues to include healthy node 2 (`[2, 3, 4]`).
+    let Action::AuthorizeVetKdAttempt { signers: signers_k2, .. } =
+        approve_derivation(&mut workers, &mut health, 20, 3, 1, Some((Some(k2), 64)), |_| true)
+            .unwrap()
+    else {
+        panic!("expected K_2 approval");
+    };
+    assert!(signers_k2.contains(&2), "healthy holder must still serve K_2: {signers_k2:?}");
+
+    // 4. Once `K_1` completes its next self-healing refill (`pool_capacity = 128`), stale `96`
+    //    records are pruned and node 2 becomes eligible again.
+    health.retain_live_missing_pool_slots(
+        Some(64),
+        &[
+            (hex::encode(*k1), Some(1), Some(128)),
+            (hex::encode(*k2), Some(1), Some(64)),
+        ],
+    );
+    assert!(!health.is_missing_pool_slot(Some(k1), 2, 128));
+    assert!(health.missing_pool_slots.is_empty());
 }
 
 #[test]
@@ -474,6 +554,7 @@ fn outbox_replays_exact_bytes_without_new_worker_calls() {
                 None,
                 &json!({}),
                 &RotationTracker::default(),
+                None,
             )
             .unwrap(),
             bytes
@@ -490,6 +571,7 @@ fn outbox_replays_exact_bytes_without_new_worker_calls() {
         Some(Id::new([5; 32])),
         &json!({}),
         &RotationTracker::default(),
+        None,
     )
     .unwrap_err()
     .contains("close quorum"));

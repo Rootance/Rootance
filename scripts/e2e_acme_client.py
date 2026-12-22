@@ -1183,7 +1183,7 @@ def main():
                 "--out", tl_sk_path,
             )
         )
-        assert tl_ext["publicTransportKey"] is True and 29_568 <= tl_ext["skIdCborBytes"] < 30_000
+        assert tl_ext["publicTransportKey"] is True and 26_880 <= tl_ext["skIdCborBytes"] < 27_500
         # K0 is explicitly selected even when an immutable archive hit already exists.
         vetkd_directory = json.loads(http_req("GET", f"{BASE_URL}/pki/vetkd/keys")[2])
         key_id = vetkd_directory["legacyMasterKeyId"]
@@ -1219,7 +1219,7 @@ def main():
             "GET", f"{BASE_URL}/chain/timelock/utc/{unlock_utc}?format=cbor"
         )
         assert tl_cbor_code == 200 and "immutable" in get_header_ci(tl_cbor_hdrs, "Cache-Control")
-        assert len(tl_cbor_body) >= 29_568
+        assert len(tl_cbor_body) >= 26_880
         open(tl_pub_json_path, "wb").write(tl_pub_body)
         tl_dec = json.loads(
             run_cli(

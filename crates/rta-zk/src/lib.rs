@@ -30,6 +30,7 @@ pub(crate) mod secret_trace;
 pub mod stark_config;
 pub mod threshold;
 pub mod vetkd_air;
+pub mod vetkd_anchor_air;
 
 pub use beacon_air::{
     compute_beacon_shortness_commitment, prove_beacon_shortness_chunk,
@@ -81,6 +82,13 @@ pub use vetkd_air::share::{
     VETKD_EXTRACT_NUM_PUBLIC_VALUES, VETKD_EXTRACT_P2_ROWS, VETKD_EXTRACT_ROWS,
     VETKD_EXTRACT_TRACE_WIDTH, VETKD_K_MP12, VETKD_K_TPK, VETKD_M0_MP12, VETKD_M1_MP12,
     VETKD_SK_POLYS_MP12, VETKD_TPK_COLS, VETKD_TPK_DELTA,
+};
+pub use vetkd_anchor_air::{
+    anchor_batch_active_rows, anchor_batch_p2_trace_height, anchor_batch_trace_height,
+    compute_mp12_anchor_mask_commitment, prove_vetkd_anchor_batch, verify_vetkd_anchor_batch,
+    VetKdAnchorBatchAir, VetKdAnchorBatchStatement, VetKdAnchorBatchWitness, ANCHOR_MASK_POLYS,
+    ANCHOR_T0_POLYS, ANCHOR_T1_POLYS, ANCHOR_Z_CHALLENGES, MAX_ANCHOR_BATCH_SLOTS,
+    VETKD_ANCHOR_NUM_PUBLIC_VALUES, VETKD_ANCHOR_TRACE_WIDTH,
 };
 
 #[cfg(test)]

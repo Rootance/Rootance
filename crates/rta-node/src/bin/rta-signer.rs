@@ -1027,7 +1027,25 @@ fn restart_worker(workers: &mut Workers, specs: &[DriverWorkerSpec], id: u32) ->
 
 type Workers = BTreeMap<u32, DriverWorker>;
 fn exchange(workers: &mut Workers, ids: &[u32], job: &Job) -> Result<Vec<(u32, Reply)>, String> {
-    let frame = job_frame(job)?;
+    exchange_with_bundle(workers, ids, job, None)
+}
+
+fn exchange_with_bundle(
+    workers: &mut Workers,
+    ids: &[u32],
+    job: &Job,
+    proof_bundle: Option<&[u8]>,
+) -> Result<Vec<(u32, Reply)>, String> {
+    let frame = match proof_bundle {
+        Some(raw) if !raw.is_empty() && raw.len() <= worker_rpc::MAX_BUNDLE => {
+            let inner = cbor2::to_canonical_vec(job).map_err(|e| e.to_string())?;
+            job_frame(&Job::WithProofBundle {
+                proof_bundle: serde_bytes::ByteBuf::from(raw.to_vec()),
+                request: serde_bytes::ByteBuf::from(inner),
+            })?
+        }
+        _ => job_frame(job)?,
+    };
     let mut replies = Vec::with_capacity(ids.len());
     let mut failure = None;
     // Mesh phases require every participant to connect before any peer can finish.
@@ -1221,18 +1239,25 @@ fn exchange_frames(
     flight
 }
 
-const MAX_WARM_SAMPLE_G_SLOTS: usize = 4;
+const MAX_WARM_SAMPLE_G_SLOTS: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WarmSampleGSlot {
     group: Vec<(u32, u32)>,
     seq: u64,
+    batch: u32,
     digest: Option<Id>,
 }
 
 #[derive(Default)]
 struct VetKdHealth {
+    upstream: Option<String>,
     excluded: BTreeMap<u32, Instant>,
+    /// Per-master `(master_key_id, node_id) -> pool_capacity` record for holders that missed an
+    /// `m-of-n` background pool refill (`VETKD_PERTURBATION_POOL_EXHAUSTED`), skipping them for
+    /// that master at that `pool_capacity` without globally cooling them down across other masters
+    /// or committee-wide `PrepareSampleG`.
+    missing_pool_slots: BTreeMap<(Option<Id>, u32), u64>,
     warm: VecDeque<WarmSampleGSlot>,
     /// Dropped slots that the surviving members still hold until they are cancelled.
     orphaned: Vec<WarmSampleGSlot>,
@@ -1242,16 +1267,42 @@ struct VetKdHealth {
 }
 
 impl VetKdHealth {
+    fn fetch_proof_bundle(&self, call_id: u64) -> Option<Vec<u8>> {
+        let upstream = self.upstream.as_deref()?;
+        let path = format!("/rpc/threshold/proofs/{}/{call_id}", ThresholdKeySlot::VetKd.tag_byte());
+        let (code, ty, _, body) = forward_http_once(
+            upstream,
+            "GET",
+            &path,
+            "application/cbor",
+            &[],
+            Duration::from_millis(1500),
+        )
+        .ok()?;
+        (code == 200
+            && ty.eq_ignore_ascii_case("application/cbor")
+            && !body.is_empty()
+            && body.len() <= worker_rpc::MAX_BUNDLE)
+            .then_some(body)
+    }
     fn prune_stale_workers(&mut self, workers: &Workers) {
         self.warm.retain(|slot| {
             let alive = slot
                 .group
                 .iter()
-                .all(|&(id, pid)| workers.get(&id).is_some_and(|w| w.child.id() == pid));
-            if !alive {
+                .filter(|&&(id, pid)| workers.get(&id).is_some_and(|w| w.child.id() == pid))
+                .count();
+            // An in-flight ceremony requires all its participants; an already-finished
+            // `(m, f)` slot remains usable by any surviving `t`-subset (`alive >= 3`)!
+            let keep = if slot.digest.is_none() {
+                alive == slot.group.len()
+            } else {
+                alive >= 3
+            };
+            if !keep {
                 self.orphaned.push(slot.clone());
             }
-            alive
+            keep
         });
     }
 
@@ -1273,6 +1324,7 @@ impl VetKdHealth {
                 &Job::PrepareSampleG {
                     signers: vec![],
                     seq: slot.seq,
+                    batch: 0,
                 },
             );
         }
@@ -1316,15 +1368,52 @@ impl VetKdHealth {
         self.excluded.retain(|_, until| *until > Instant::now());
         self.prune_stale_workers(workers);
         self.warm.iter().find_map(|slot| {
-            if slot.digest.is_none() || slot.group.len() != threshold {
+            if slot.digest.is_none() || slot.group.len() < threshold {
                 return None;
             }
-            let ok = slot
+            let mut usable: Vec<u32> = slot
                 .group
                 .iter()
-                .all(|&(id, _)| !self.excluded.contains_key(&id) && eligible(id));
-            ok.then(|| slot.group.iter().map(|&(id, _)| id).collect())
+                .filter_map(|&(id, pid)| {
+                    (workers.get(&id).is_some_and(|w| w.child.id() == pid)
+                        && !self.excluded.contains_key(&id)
+                        && eligible(id))
+                    .then_some(id)
+                })
+                .collect();
+            if usable.len() < threshold {
+                return None;
+            }
+            let start = self.subset_cursor % usable.len();
+            usable.rotate_left(start);
+            usable.truncate(threshold);
+            usable.sort_unstable();
+            Some(usable)
         })
+    }
+
+    fn expand_completed_batch(
+        &mut self,
+        group: Vec<(u32, u32)>,
+        seq: u64,
+        batch: u32,
+        batch_digest: Id,
+    ) {
+        let count = (batch.max(1) as usize).min(rta_core::mp12_mpc::DEFAULT_SAMPLE_G_BATCH_SIZE);
+        self.warm.retain(|s| s.seq != seq || s.digest.is_some());
+        for k in 0..count {
+            if self.warm.len() >= MAX_WARM_SAMPLE_G_SLOTS {
+                break;
+            }
+            let slot_d = Id::new(rta_core::mp12_mpc::sample_g_batch_slot_digest(*batch_digest, k));
+            self.warm.push_back(WarmSampleGSlot {
+                group: group.clone(),
+                seq,
+                batch,
+                digest: Some(slot_d),
+            });
+        }
+        self.subset_cursor = self.subset_cursor.wrapping_add(1);
     }
 
     fn poll_preparation(
@@ -1332,14 +1421,18 @@ impl VetKdHealth {
         workers: &mut Workers,
         ids: &[u32],
         seq: u64,
+        batch: u32,
     ) -> Result<Option<Id>, String> {
-        let replies = exchange(
+        let hint = self.fetch_proof_bundle(0);
+        let replies = exchange_with_bundle(
             workers,
             ids,
             &Job::PrepareSampleG {
                 signers: ids.to_vec(),
                 seq,
+                batch,
             },
+            hint.as_deref(),
         )?;
         self.observe(ids, &replies);
         if !replies.iter().map(|r| r.0).eq(ids.iter().copied()) {
@@ -1373,10 +1466,17 @@ impl VetKdHealth {
         let now = Instant::now();
         self.prune_stale_workers(workers);
         self.warm.retain(|slot| {
-            let usable = slot
-                .group
-                .iter()
-                .all(|&(id, _)| self.excluded.get(&id).is_none_or(|until| *until <= now));
+            let usable = if slot.digest.is_none() {
+                slot.group
+                    .iter()
+                    .all(|&(id, _)| self.excluded.get(&id).is_none_or(|until| *until <= now))
+            } else {
+                slot.group
+                    .iter()
+                    .filter(|&&(id, _)| self.excluded.get(&id).is_none_or(|until| *until <= now))
+                    .count()
+                    >= threshold
+            };
             if !usable {
                 self.orphaned.push(slot.clone());
             }
@@ -1404,46 +1504,70 @@ impl VetKdHealth {
             return;
         }
         if let Some(idx) = self.warm.iter().position(|s| s.digest.is_none()) {
-            let ids: Vec<u32> = self.warm[idx].group.iter().map(|&(id, _)| id).collect();
+            let group = self.warm[idx].group.clone();
+            let ids: Vec<u32> = group.iter().map(|&(id, _)| id).collect();
             let seq = self.warm[idx].seq;
-            self.next_prepare = Some(Instant::now() + Duration::from_secs(1));
-            match self.poll_preparation(workers, &ids, seq) {
-                Ok(Some(d)) => {
-                    if let Some(slot) = self.warm.iter_mut().find(|s| s.seq == seq) {
-                        slot.digest = Some(d);
-                    }
-                    self.subset_cursor = self.subset_cursor.wrapping_add(1);
-                }
+            let batch = self.warm[idx].batch;
+            self.next_prepare = Some(Instant::now() + Duration::from_millis(150));
+            match self.poll_preparation(workers, &ids, seq, batch) {
+                Ok(Some(d)) => self.expand_completed_batch(group, seq, batch, d),
                 Ok(None) => {}
                 Err(e) => self.preparation_failed(workers, threshold, e),
             }
             return;
         }
-        if self.warm.len() >= MAX_WARM_SAMPLE_G_SLOTS {
+        let batch: u32 = if self.upstream.is_some() {
+            rta_core::mp12_mpc::DEFAULT_SAMPLE_G_BATCH_SIZE as u32
+        } else {
+            0
+        };
+        let effective_width = batch.max(1) as usize;
+        if self.warm.len() + effective_width > MAX_WARM_SAMPLE_G_SLOTS {
             return;
         }
-        let span = workers.len().max(1);
-        let mut chosen_ids = None;
-        for step in 0..span {
-            let attempt = self.subset_cursor.wrapping_add(step);
-            let mut ids = self.candidates(workers.keys().copied(), threshold, attempt);
-            ids.truncate(threshold);
-            ids.sort_unstable();
-            let already_warm = self.warm.iter().any(|s| {
-                s.group.len() == ids.len()
-                    && s.group.iter().map(|&(id, _)| id).eq(ids.iter().copied())
-            });
-            if !already_warm {
-                self.subset_cursor = attempt;
-                chosen_ids = Some(ids);
-                break;
+        let ids = if self.upstream.is_some() {
+            // Committee-wide `(m, f)` subset-independent batch preparation across ALL healthy live
+            // workers (`threshold <= m <= n`), serving all `C(m, threshold)` online subsets!
+            self.excluded.retain(|_, until| *until > Instant::now());
+            let mut healthy: Vec<u32> = workers
+                .keys()
+                .copied()
+                .filter(|id| !self.excluded.contains_key(id))
+                .collect();
+            if healthy.len() < threshold {
+                let mut all = self.candidates(workers.keys().copied(), threshold, self.subset_cursor);
+                all.truncate(threshold);
+                all.sort_unstable();
+                healthy = all;
+            } else {
+                healthy.sort_unstable();
             }
-            if step + 1 == span {
-                chosen_ids = Some(ids);
+            healthy
+        } else {
+            let span = workers.len().max(1);
+            let mut chosen_ids = None;
+            for step in 0..span {
+                let attempt = self.subset_cursor.wrapping_add(step);
+                let mut ids = self.candidates(workers.keys().copied(), threshold, attempt);
+                ids.truncate(threshold);
+                ids.sort_unstable();
+                let already_warm = self.warm.iter().any(|s| {
+                    s.group.len() == ids.len()
+                        && s.group.iter().map(|&(id, _)| id).eq(ids.iter().copied())
+                });
+                if !already_warm {
+                    self.subset_cursor = attempt;
+                    chosen_ids = Some(ids);
+                    break;
+                }
+                if step + 1 == span {
+                    chosen_ids = Some(ids);
+                }
             }
-        }
-        let Some(ids) = chosen_ids else {
-            return;
+            let Some(ids) = chosen_ids else {
+                return;
+            };
+            ids
         };
         let group: Vec<_> = ids
             .iter()
@@ -1452,55 +1576,50 @@ impl VetKdHealth {
         self.next_seq = self.next_seq.saturating_add(1);
         let seq = self.next_seq;
         self.warm.push_back(WarmSampleGSlot {
-            group,
+            group: group.clone(),
             seq,
+            batch,
             digest: None,
         });
-        self.next_prepare = Some(Instant::now() + Duration::from_secs(1));
-        match self.poll_preparation(workers, &ids, seq) {
-            Ok(Some(d)) => {
-                if let Some(slot) = self.warm.iter_mut().find(|s| s.seq == seq) {
-                    slot.digest = Some(d);
-                }
-                self.subset_cursor = self.subset_cursor.wrapping_add(1);
-            }
+        self.next_prepare = Some(Instant::now() + Duration::from_millis(150));
+        match self.poll_preparation(workers, &ids, seq, batch) {
+            Ok(Some(d)) => self.expand_completed_batch(group, seq, batch, d),
             Ok(None) => {}
             Err(e) => self.preparation_failed(workers, threshold, e),
         }
     }
 
-    /// An order can arrive between the worker completing preparation and the
-    /// next idle poll. Consume an already-ready warm slot for `signers` first,
-    /// or query a matching in-flight slot once without waiting for unfinished
-    /// sampling. Ready slots for other subsets remain warm.
+    /// Consume an already-ready warm slot whose `group` is a superset of `signers` (`S ⊆ group`),
+    /// or query a matching in-flight slot once without waiting for unfinished sampling.
     fn take_preparation(&mut self, workers: &mut Workers, signers: &[u32]) -> Option<Id> {
         self.prune_stale_workers(workers);
-        if let Some(idx) = self.warm.iter().position(|s| {
-            s.digest.is_some()
-                && s.group.len() == signers.len()
-                && s.group
-                    .iter()
-                    .map(|&(id, _)| id)
-                    .eq(signers.iter().copied())
-        }) {
+        let covers = |group: &[(u32, u32)]| {
+            group.len() >= signers.len()
+                && signers.iter().all(|&id| {
+                    group.iter().any(|&(gid, pid)| {
+                        gid == id && workers.get(&id).is_some_and(|w| w.child.id() == pid)
+                    })
+                })
+        };
+        if let Some(idx) = self
+            .warm
+            .iter()
+            .position(|s| s.digest.is_some() && covers(&s.group))
+        {
             return self.warm.remove(idx).and_then(|s| s.digest);
         }
         if let Some(idx) = self.warm.iter().position(|s| s.digest.is_none()) {
-            let matches_signers = self.warm[idx].group.len() == signers.len()
-                && self.warm[idx]
-                    .group
-                    .iter()
-                    .map(|&(id, _)| id)
-                    .eq(signers.iter().copied());
+            let matches_signers = covers(&self.warm[idx].group);
             let slot = self.warm.remove(idx).unwrap();
             if !matches_signers {
                 Self::cancel_slot(workers, &slot);
                 return None;
             }
-            match self.poll_preparation(workers, signers, slot.seq) {
+            let poll_ids: Vec<u32> = slot.group.iter().map(|&(id, _)| id).collect();
+            match self.poll_preparation(workers, &poll_ids, slot.seq, slot.batch) {
                 Ok(Some(d)) => {
-                    self.subset_cursor = self.subset_cursor.wrapping_add(1);
-                    return Some(d);
+                    self.expand_completed_batch(slot.group, slot.seq, slot.batch, d);
+                    return self.warm.pop_front().and_then(|s| s.digest);
                 }
                 Ok(None) => {
                     Self::cancel_slot(workers, &slot);
@@ -1519,6 +1638,33 @@ impl VetKdHealth {
     fn exclude(&mut self, id: u32) {
         self.excluded
             .insert(id, Instant::now() + Duration::from_secs(20));
+    }
+
+    fn is_missing_pool_slot(&self, master: Option<Id>, node: u32, pool_capacity: u64) -> bool {
+        self.missing_pool_slots
+            .get(&(master, node))
+            .is_some_and(|&cap| cap == pool_capacity)
+    }
+
+    fn mark_missing_pool_slot(&mut self, master: Option<Id>, node: u32, pool_capacity: u64) {
+        self.missing_pool_slots
+            .insert((master, node), pool_capacity);
+    }
+
+    fn retain_live_missing_pool_slots(
+        &mut self,
+        legacy_capacity: Option<u64>,
+        master_caps: &[(String, Option<u64>, Option<u64>)],
+    ) {
+        self.missing_pool_slots.retain(|(master, _), &mut cap| match master {
+            None => legacy_capacity == Some(cap),
+            Some(kid) => {
+                let kid_hex = hex::encode(**kid);
+                master_caps
+                    .iter()
+                    .any(|(hex_id, _, mcap)| hex_id == &kid_hex && *mcap == Some(cap))
+            }
+        });
     }
 
     fn candidates(
@@ -1588,15 +1734,27 @@ fn approve_derivation(
     call_id: u64,
     threshold: usize,
     offset: usize,
+    master_ctx: Option<(Option<Id>, u64)>,
     eligible: impl Fn(u32) -> bool,
 ) -> Result<Action, String> {
-    let mut candidates = health.candidates(
-        workers.keys().copied().filter(|&id| eligible(id)),
-        threshold,
-        offset,
-    );
+    let filtered: Vec<u32> = workers
+        .keys()
+        .copied()
+        .filter(|&id| {
+            eligible(id)
+                && master_ctx.is_none_or(|(master, cap)| !health.is_missing_pool_slot(master, id, cap))
+        })
+        .collect();
+    let mut candidates = health.candidates(filtered.into_iter(), threshold, offset);
     if offset == 0 {
-        if let Some(warm_ids) = health.preferred_warm_signers(workers, threshold, &eligible) {
+        let missing_snapshot = health.missing_pool_slots.clone();
+        let warm_eligible = |id: u32| {
+            eligible(id)
+                && master_ctx.is_none_or(|(master, cap)| {
+                    missing_snapshot.get(&(master, id)).copied() != Some(cap)
+                })
+        };
+        if let Some(warm_ids) = health.preferred_warm_signers(workers, threshold, &warm_eligible) {
             let mut prioritized = warm_ids.clone();
             for id in candidates {
                 if !warm_ids.contains(&id) {
@@ -1606,6 +1764,7 @@ fn approve_derivation(
             candidates = prioritized;
         }
     }
+    let hint = health.fetch_proof_bundle(call_id);
     while candidates.len() >= threshold {
         let mut signers = candidates[..threshold].to_vec();
         signers.sort_unstable();
@@ -1614,27 +1773,35 @@ fn approve_derivation(
             signers: signers.clone(),
         };
         let mut by_digest = BTreeMap::<Id, BTreeMap<_, _>>::new();
-        for (id, reply) in exchange(workers, &signers, &job)? {
-            if let Reply::Vote {
-                node,
-                digest,
-                signature,
-            } = reply
-            {
-                if node == id
-                    && workers[&id].auth.as_ref().is_none_or(|pk| {
-                        rta_core::p2p_node::verify_threshold_vote(
-                            id,
-                            "AuthorizeVetKdAttempt",
-                            &digest,
-                            &signature,
-                            pk,
-                        )
-                        .is_ok()
-                    })
-                {
-                    by_digest.entry(digest).or_default().insert(id, signature);
+        let mut missing_slot_holders = BTreeSet::<u32>::new();
+        for (id, reply) in exchange_with_bundle(workers, &signers, &job, hint.as_deref())? {
+            match reply {
+                Reply::Vote {
+                    node,
+                    digest,
+                    signature,
+                } => {
+                    if node == id
+                        && workers[&id].auth.as_ref().is_none_or(|pk| {
+                            rta_core::p2p_node::verify_threshold_vote(
+                                id,
+                                "AuthorizeVetKdAttempt",
+                                &digest,
+                                &signature,
+                                pk,
+                            )
+                            .is_ok()
+                        })
+                    {
+                        by_digest.entry(digest).or_default().insert(id, signature);
+                    }
                 }
+                Reply::Refused { reason }
+                    if reason.contains("VETKD_PERTURBATION_POOL_EXHAUSTED") =>
+                {
+                    missing_slot_holders.insert(id);
+                }
+                _ => {}
             }
         }
         let votes = by_digest
@@ -1643,7 +1810,13 @@ fn approve_derivation(
             .unwrap_or_default();
         for &id in &signers {
             if !votes.contains_key(&id) {
-                health.exclude(id);
+                if missing_slot_holders.contains(&id) {
+                    if let Some((master, cap)) = master_ctx {
+                        health.mark_missing_pool_slot(master, id, cap);
+                    }
+                } else {
+                    health.exclude(id);
+                }
             }
         }
         if votes.len() == threshold {
@@ -1664,10 +1837,11 @@ fn derive_receipt(
     decision: Id,
 ) -> Result<Action, String> {
     let start = Instant::now();
+    let hint = health.fetch_proof_bundle(call_id);
     let direct = signers.iter().all(|id| workers[id].auth.is_some()) && signers.len() >= 3;
     let shares = if direct {
         let prepared = health.take_preparation(workers, signers);
-        let replies = exchange(
+        let replies = exchange_with_bundle(
             workers,
             signers,
             &Job::RunVetKdSampleG {
@@ -1675,6 +1849,7 @@ fn derive_receipt(
                 decision,
                 prepared,
             },
+            hint.as_deref(),
         )?;
         health.observe(signers, &replies);
         if !replies.iter().map(|r| r.0).eq(signers.iter().copied()) {
@@ -1700,7 +1875,10 @@ fn derive_receipt(
     };
     let mut combined: Option<VetKdAggregatedReceipt> = None;
     for (id, reply) in worker_rpc::stream_witness(call_id, decision, &shares, |job| {
-        let replies = exchange(workers, signers, job)?;
+        let b = matches!(job, Job::WitnessFinish { .. })
+            .then_some(hint.as_deref())
+            .flatten();
+        let replies = exchange_with_bundle(workers, signers, job, b)?;
         health.observe(signers, &replies);
         Ok(replies)
     })? {
@@ -1778,6 +1956,7 @@ fn save_driver_command(path: &std::path::Path, bytes: &[u8]) -> Result<(), Strin
         .map_err(|e| format!("persist driver command: {e}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pending_command(
     workers: &mut Workers,
     health: &mut VetKdHealth,
@@ -1788,6 +1967,7 @@ fn pending_command(
     decision: Option<Id>,
     order: &serde_json::Value,
     rotation: &RotationTracker,
+    fallback_capacity: Option<u64>,
 ) -> Result<Vec<u8>, String> {
     let saved = match std::fs::read(path) {
         Ok(bytes) => Some(bytes),
@@ -1832,12 +2012,17 @@ fn pending_command(
         }
     } else {
         let key = RotationTracker::order_key(order);
+        let master_cap = match key {
+            Some(_) => order["pool_capacity"].as_u64(),
+            None => order["pool_capacity"].as_u64().or(fallback_capacity),
+        };
         approve_derivation(
             workers,
             health,
             call_id,
             threshold,
             attempt as usize,
+            master_cap.map(|cap| (key, cap)),
             |id| {
                 rotation.confirmed.contains_key(&id)
                     && key.as_ref().is_none_or(|k| !rotation.missing(id, k))
@@ -2615,7 +2800,10 @@ fn run_autonomous_order_driver(
     }
     let mut issuer = issuer::Scheduler::default();
     let mut beacon = beacon::Scheduler::default();
-    let mut health = VetKdHealth::default();
+    let mut health = VetKdHealth {
+        upstream: Some(upstream.clone()),
+        ..Default::default()
+    };
     let mut refill = PoolScheduler::default();
     loop {
         workers.retain(|_, w| matches!(w.child.try_wait(), Ok(None)));
@@ -2712,9 +2900,16 @@ fn run_autonomous_order_driver(
                     // across pre-rotation outgoing round protection (`P1-3`/`P1-4`) and normal polling.
                     let beacon_status = beacon.fetch_status(&upstream, chain);
                     let changed = last_capacity.as_ref() != Some(&current);
+                    let epoch_changed =
+                        last_capacity.as_ref().map(|(ep, _, _, _)| *ep) != Some(current.0);
                     if changed {
                         refill.cancel(&mut workers);
                         health.cancel_preparation(&mut workers);
+                        if epoch_changed {
+                            health.missing_pool_slots.clear();
+                        } else {
+                            health.retain_live_missing_pool_slots(current.1, &current.3);
+                        }
                         rotation.invalidate();
                         last_capacity = Some(current.clone());
                         refill = PoolScheduler::default();
@@ -2845,6 +3040,7 @@ fn run_autonomous_order_driver(
                             decision,
                             ord,
                             &rotation,
+                            current.1,
                         ) {
                             Ok(bytes) => {
                                 let result = forward_http_once(

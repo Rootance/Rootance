@@ -48,7 +48,10 @@ use std::collections::BTreeMap;
 use zeroize::{Zeroize, Zeroizing};
 
 mod preparation;
-pub use preparation::{prepare_on_links, PreparedSampleG};
+pub use preparation::{
+    prepare_batch_on_links, prepare_on_links, sample_g_batch_slot_digest, PreparedSampleG,
+    DEFAULT_SAMPLE_G_BATCH_SIZE,
+};
 use preparation::{Blind, Masks};
 
 /// `Q_MP12 = 2^30 - 2^18 + 1 = Q_HI * 2^12 + 1` (`Q_HI = 262,080`, `Q_LO = 1`).
@@ -80,9 +83,17 @@ const BQ_I32: [[i32; 5]; 5] = [
 /// Independent degree and folding challenges. The wider fold increases the
 /// polynomial degree, so we also increase the number of independent lanes.
 pub const MP12_ACTIVE_CHECK_LANES: usize = 7;
-/// Fan-in for recursive polynomial inner-product folding (32 nodes, degree at most 62).
-const FOLD_FAN_IN: usize = 32;
+/// Fan-in for recursive root-of-unity NTT polynomial inner-product folding
+/// (`1024` nodes -> `1024^2 = 1,048,576` gates in 2 folds, `> 133`-bit soundness across 7 lanes).
+const FOLD_FAN_IN: usize = 1024;
 const FOLD_EVALS: usize = 2 * FOLD_FAN_IN - 1;
+/// Primitive `2048`-th root of unity mod `Q_MP12` (`11^((Q_MP12 - 1) / 2048) mod Q_MP12`).
+const FOLD_ZETA_2048: u32 = 530_309_095;
+/// Primitive `1024`-th root of unity mod `Q_MP12` (`FOLD_ZETA_2048^2 mod Q_MP12`).
+const FOLD_OMEGA_1024: u32 = 561_564_687;
+const FOLD_OMEGA_1024_INV: u32 = 502_894_179;
+const FOLD_INV_1024: u32 = 1_072_431_361;
+const FOLD_INV_2048: u32 = 1_072_955_521;
 
 /// Number of `w` syndrome scalars (`6 * 256 = 1,536`).
 const NUM_W: usize = VETKD_K_MP12 * MP12_N;
@@ -155,52 +166,196 @@ pub fn lagrange_weights_at_mp12_slice(eval_xs: &[u32], target: u32) -> Result<Ve
     Ok(out)
 }
 
-// Public consecutive interpolation domains only. Denominators depend on
-// the domain, never on the post-opening challenge. Prefix/suffix products
-// avoid division at evaluation points, including the domain itself.
-struct FoldBasis<const N: usize>([u32; N]);
+struct FoldNttTables {
+    omega_pows: [u32; FOLD_FAN_IN],
+    zeta_twist: [u32; FOLD_FAN_IN],
+    eval_pts: [u32; FOLD_EVALS],
+    p_omit: u32,
+    bit_rev: [u16; FOLD_FAN_IN],
+    fwd_wlen: [u32; 11],
+    inv_wlen: [u32; 11],
+}
 
-impl<const N: usize> FoldBasis<N> {
-    fn new() -> Self {
-        Self(core::array::from_fn(|i| {
-            let den = (0..N)
-                .filter(|&j| i != j)
-                .fold(1, |v, j| mul_fast_mp12(v, sub_mp12(i as u32, j as u32)));
-            inv_mp12(den)
-        }))
+impl FoldNttTables {
+    fn get() -> &'static Self {
+        static TABLES: std::sync::OnceLock<FoldNttTables> = std::sync::OnceLock::new();
+        TABLES.get_or_init(|| {
+            let mut omega_pows = [0u32; FOLD_FAN_IN];
+            let mut zeta_twist = [0u32; FOLD_FAN_IN];
+            let mut cur_w = 1u32;
+            let mut cur_z = 1u32;
+            for i in 0..FOLD_FAN_IN {
+                omega_pows[i] = cur_w;
+                zeta_twist[i] = cur_z;
+                cur_w = mul_fast_mp12(cur_w, FOLD_OMEGA_1024);
+                cur_z = mul_fast_mp12(cur_z, FOLD_ZETA_2048);
+            }
+            let mut eval_pts = [0u32; FOLD_EVALS];
+            eval_pts[..FOLD_FAN_IN].copy_from_slice(&omega_pows);
+            for u in 0..(FOLD_FAN_IN - 1) {
+                eval_pts[FOLD_FAN_IN + u] = mul_fast_mp12(FOLD_ZETA_2048, omega_pows[u]);
+            }
+            let p_omit = mul_fast_mp12(FOLD_ZETA_2048, omega_pows[FOLD_FAN_IN - 1]);
+            let mut bit_rev = [0u16; FOLD_FAN_IN];
+            let mut j = 0usize;
+            for i in 1..FOLD_FAN_IN {
+                let mut bit = FOLD_FAN_IN >> 1;
+                while (j & bit) != 0 {
+                    j ^= bit;
+                    bit >>= 1;
+                }
+                j ^= bit;
+                bit_rev[i] = j as u16;
+            }
+            let mut fwd_wlen = [1u32; 11];
+            let mut inv_wlen = [1u32; 11];
+            for stage in 1..=10 {
+                let length = 1usize << stage;
+                let step = (FOLD_FAN_IN / length) as u64;
+                fwd_wlen[stage] = pow_mod_mp12(FOLD_OMEGA_1024, step);
+                inv_wlen[stage] = pow_mod_mp12(FOLD_OMEGA_1024_INV, step);
+            }
+            Self {
+                omega_pows,
+                zeta_twist,
+                eval_pts,
+                p_omit,
+                bit_rev,
+                fwd_wlen,
+                inv_wlen,
+            }
+        })
     }
 
-    fn at(&self, x: u32) -> [u32; N] {
-        let mut prefix = 1;
-        let mut weights = self.0;
-        for (j, w) in weights.iter_mut().enumerate() {
-            *w = mul_fast_mp12(*w, prefix);
-            prefix = mul_fast_mp12(prefix, sub_mp12(x, j as u32));
+    #[inline]
+    fn transform_1024(&self, a: &mut [u32; FOLD_FAN_IN], inverse: bool) {
+        for i in 1..FOLD_FAN_IN {
+            let j = self.bit_rev[i] as usize;
+            if i < j {
+                a.swap(i, j);
+            }
         }
-        let mut suffix = 1;
-        for (j, w) in weights.iter_mut().enumerate().rev() {
-            *w = mul_fast_mp12(*w, suffix);
-            suffix = mul_fast_mp12(suffix, sub_mp12(x, j as u32));
+        let wlens = if inverse {
+            &self.inv_wlen
+        } else {
+            &self.fwd_wlen
+        };
+        for stage in 1..=10 {
+            let length = 1usize << stage;
+            let half = length >> 1;
+            let wlen = wlens[stage];
+            for base in (0..FOLD_FAN_IN).step_by(length) {
+                let mut w = 1u32;
+                for k in 0..half {
+                    let u = a[base + k];
+                    let v = mul_fast_mp12(a[base + k + half], w);
+                    a[base + k] = add_mp12(u, v);
+                    a[base + k + half] = sub_mp12(u, v);
+                    w = mul_fast_mp12(w, wlen);
+                }
+            }
         }
-        weights
+        if inverse {
+            for x in a.iter_mut() {
+                *x = mul_fast_mp12(*x, FOLD_INV_1024);
+            }
+        }
+    }
+
+    /// Evaluates degree-`< 1024` polynomial defined by `vals` on `D_K = {omega^u}` at the
+    /// `1023` coset points `{zeta * omega^u}_{u=0..1022}` in `O(K log K)` via INTT + twist + NTT.
+    #[inline]
+    fn coset_eval_1023(&self, vals: &[u32; FOLD_FAN_IN], out: &mut [u32; FOLD_FAN_IN - 1]) {
+        let mut buf = *vals;
+        self.transform_1024(&mut buf, true);
+        for j in 0..FOLD_FAN_IN {
+            buf[j] = mul_fast_mp12(buf[j], self.zeta_twist[j]);
+        }
+        self.transform_1024(&mut buf, false);
+        out.copy_from_slice(&buf[..FOLD_FAN_IN - 1]);
+    }
+
+    /// Computes closed-form Lagrange weights on `D_K` (`1024` pts) and `E` (`2047` pts) at `r`
+    /// (`r^{2048} != 1 mod Q_MP12`) using a single Montgomery batch inversion (`1` `inv_mp12`).
+    fn weights_at(&self, r: u32) -> (Vec<u32>, Vec<u32>) {
+        const M: usize = FOLD_EVALS + 1; // 2048
+        let mut diffs = [0u32; M];
+        for i in 0..FOLD_EVALS {
+            diffs[i] = sub_mp12(r, self.eval_pts[i]);
+        }
+        diffs[FOLD_EVALS] = sub_mp12(r, self.p_omit);
+
+        let mut pref = [0u32; M];
+        let mut acc = 1u32;
+        for i in 0..M {
+            pref[i] = acc;
+            acc = mul_fast_mp12(acc, diffs[i]);
+        }
+        let mut inv_acc = inv_mp12(acc);
+        let mut invs = [0u32; M];
+        for i in (0..M).rev() {
+            invs[i] = mul_fast_mp12(inv_acc, pref[i]);
+            inv_acc = mul_fast_mp12(inv_acc, diffs[i]);
+        }
+
+        let r_k = pow_mod_mp12(r, FOLD_FAN_IN as u64);
+        let r_2k = mul_fast_mp12(r_k, r_k);
+        let num_k = mul_fast_mp12(sub_mp12(r_k, 1), FOLD_INV_1024);
+        let mut wk = Vec::with_capacity(FOLD_FAN_IN);
+        for u in 0..FOLD_FAN_IN {
+            wk.push(mul_fast_mp12(
+                mul_fast_mp12(num_k, self.omega_pows[u]),
+                invs[u],
+            ));
+        }
+
+        let num_e = mul_fast_mp12(
+            mul_fast_mp12(sub_mp12(r_2k, 1), FOLD_INV_2048),
+            invs[FOLD_EVALS],
+        );
+        let mut we = Vec::with_capacity(FOLD_EVALS);
+        for i in 0..FOLD_EVALS {
+            let xv = self.eval_pts[i];
+            let factor = mul_fast_mp12(xv, sub_mp12(xv, self.p_omit));
+            we.push(mul_fast_mp12(mul_fast_mp12(num_e, factor), invs[i]));
+        }
+        (wk, we)
     }
 }
 
 #[cfg(test)]
 #[test]
 fn fold_basis_matches_generic_interpolation() {
-    fn compare<const N: usize>() {
-        let basis = FoldBasis::<N>::new();
-        let domain: Vec<_> = (0..N as u32).collect();
-        for x in (0..=FOLD_EVALS as u32).chain([113, 953_133, Q_MP12 - 1]) {
-            assert_eq!(
-                basis.at(x).as_slice(),
-                lagrange_weights_at_mp12_slice(&domain, x).unwrap()
-            );
-        }
+    let tables = FoldNttTables::get();
+    for x in [2u32, 113, 953_133, Q_MP12 - 2] {
+        assert_ne!(pow_mod_mp12(x, 2048), 1);
+        let (wk, we) = tables.weights_at(x);
+        assert_eq!(
+            wk.as_slice(),
+            lagrange_weights_at_mp12_slice(&tables.omega_pows, x)
+                .unwrap()
+                .as_slice()
+        );
+        assert_eq!(
+            we.as_slice(),
+            lagrange_weights_at_mp12_slice(&tables.eval_pts, x)
+                .unwrap()
+                .as_slice()
+        );
     }
-    compare::<FOLD_FAN_IN>();
-    compare::<FOLD_EVALS>();
+    let vals: [u32; FOLD_FAN_IN] =
+        core::array::from_fn(|i| ((i as u64 * 173 + 19) % Q_MP12 as u64) as u32);
+    let mut coset = [0u32; FOLD_FAN_IN - 1];
+    tables.coset_eval_1023(&vals, &mut coset);
+    for idx in [0usize, 1, 17, 511, 1022] {
+        let pt = tables.eval_pts[FOLD_FAN_IN + idx];
+        let w = lagrange_weights_at_mp12_slice(&tables.omega_pows, pt).unwrap();
+        let mut expected = 0u32;
+        for (v, wi) in vals.iter().zip(w.iter()) {
+            expected = add_mp12(expected, mul_fast_mp12(*v, *wi));
+        }
+        assert_eq!(coset[idx], expected);
+    }
 }
 
 /// Computes `x^exp mod Q_MP12`.
@@ -658,8 +813,8 @@ where
         for &target in &eval_xs {
             lam_f_to_peers.push(lagrange_weights_at_mp12_slice(&eval_xs[..=f], target)?);
         }
-        // `(f + 1) x t` Vandermonde matrix extracting `f + 1` uniform shares from `t` dealers:
-        let batch_out = f + 1;
+        // `(t - f) x t` Vandermonde matrix extracting `t - f >= f + 1` uniform shares from `t` dealers:
+        let batch_out = t - f;
         let mut vandermonde = vec![vec![0u32; t]; batch_out];
         for r in 0..batch_out {
             for c in 0..t {
@@ -730,7 +885,7 @@ where
         let t = self.signers.len();
         let f = self.f;
         let limit = if self.direct {
-            (MAX_VETKD_MPC_PACKET_SCALARS / 2) * (f + 1)
+            (MAX_VETKD_MPC_PACKET_SCALARS / 2) * (t - f)
         } else {
             round_scalar_limit(t, f)
         };
@@ -745,7 +900,7 @@ where
             return Ok((left, right));
         }
         let round = self.next_round()?;
-        let batch_out = f + 1;
+        let batch_out = t - f;
         let cols = count.div_ceil(batch_out);
 
         // 1. Each party `p` generates `cols` random degree-`f` sharings `P_p` and matching degree-`2f`
@@ -972,7 +1127,7 @@ where
             return Ok(Zeroizing::new(Vec::new()));
         }
         let limit = if self.direct {
-            self.scalar_limit * self.signers.len()
+            MAX_VETKD_MPC_PACKET_SCALARS
         } else {
             self.scalar_limit
         };
@@ -987,10 +1142,9 @@ where
         let t = self.signers.len();
         let in_basis = self.my_pos < self.basis_len;
 
-        // Below one digit plane, broadcast the same masked DN07 residuals
-        // that the kings interpolate. This saves a return trip. Larger
-        // batches retain the striped king schedule to bound network use.
-        if self.direct && n <= NUM_Y {
+        // Over direct authenticated Mesh links (`n <= MAX_VETKD_MPC_PACKET_SCALARS`), broadcast
+        // the masked DN07 residuals in 1 single round without a 2-hop multi-king relay.
+        if self.direct && n <= MAX_VETKD_MPC_PACKET_SCALARS {
             // An even quorum has one extra recipient beyond the 2f+1
             // interpolation basis. It participates but sends no evaluation.
             let payload = if in_basis {
@@ -1229,18 +1383,26 @@ where
         Ok(out)
     }
 
-    /// Open only the weighted sum. Each pair in the interpolation basis
-    /// contributes opposite fresh masks, so no unblinded local product is
-    /// broadcast. The post-opening coin still uses commit then reveal.
+    /// Open only the weighted sum (optionally prefixed with degree-`f` RS-checked shares in Fold 0).
+    /// Each pair in the interpolation basis contributes opposite fresh masks, so no unblinded local
+    /// product is broadcast. The post-opening coin still uses commit then reveal.
     fn open_blinded_products(
         &mut self,
         values: &[u32],
+        deg_f_prefix: Option<&[u32]>,
         step: u8,
-    ) -> Result<(Vec<u32>, [u8; 32]), String> {
+    ) -> Result<(Option<Vec<u32>>, Vec<u32>, [u8; 32]), String> {
         let round = self.round;
-        let mut row = Zeroizing::new(Vec::new());
+        let prefix_len = deg_f_prefix.map_or(0, <[u32]>::len);
+        let mut row = Zeroizing::new(Vec::with_capacity(
+            prefix_len + if self.my_pos < self.basis_len { values.len() } else { 0 },
+        ));
+        if let Some(pref) = deg_f_prefix {
+            row.extend_from_slice(pref);
+        }
         if self.my_pos < self.basis_len {
             let lambda = self.lam_2f_at_0[self.my_pos];
+            let h_start = row.len();
             row.extend(values.iter().map(|&x| mul_fast_mp12(lambda, x)));
             for &peer in &self.signers[..self.basis_len] {
                 if peer == self.my_id {
@@ -1257,7 +1419,7 @@ where
                     peer.max(self.my_id),
                     values.len(),
                 ));
-                for (x, &m) in row.iter_mut().zip(masks.iter()) {
+                for (x, &m) in row[h_start..].iter_mut().zip(masks.iter()) {
                     *x = if self.my_id < peer {
                         add_mp12(*x, m)
                     } else {
@@ -1266,24 +1428,45 @@ where
                 }
             }
         }
-        // Commit alongside H. The subsequent reveal is authenticated under
-        // the transcript containing everyone's H and commitments.
         let (coin, rows) = self.coin_with_payload(&[b'F', step], pack_u32_vec(&row))?;
         if !rows.iter().map(|r| r.0).eq(self.signers.iter().copied()) {
             return Err("invalid fold roster".into());
         }
+        let mut opened_pref = (prefix_len > 0).then(|| vec![0u32; prefix_len]);
+        let mut pref_basis: Vec<Vec<u32>> = Vec::with_capacity(if prefix_len > 0 { self.f + 1 } else { 0 });
         let mut result = vec![0; values.len()];
-        for (i, (_, raw)) in rows.iter().enumerate() {
-            let len = if i < self.basis_len { values.len() } else { 0 };
-            for (dst, src) in result.iter_mut().zip(unpack_u32_vec(raw, len)?) {
+        for (i, (_, raw)) in rows.into_iter().enumerate() {
+            let h_len = if i < self.basis_len { values.len() } else { 0 };
+            let unpacked = unpack_u32_vec(&raw, prefix_len + h_len)?;
+            if let Some(ref mut out_p) = opened_pref {
+                let p_row = &unpacked[..prefix_len];
+                if i <= self.f {
+                    let weight = self.lam_f_at_0[i];
+                    for (dst, &x) in out_p.iter_mut().zip(p_row) {
+                        *dst = add_mp12(*dst, mul_fast_mp12(weight, x));
+                    }
+                    pref_basis.push(p_row.to_vec());
+                } else {
+                    for (idx, &actual) in p_row.iter().enumerate() {
+                        let expected = pref_basis
+                            .iter()
+                            .zip(&self.lam_f_to_peers[i])
+                            .fold(0, |acc, (r, &w)| add_mp12(acc, mul_fast_mp12(w, r[idx])));
+                        if actual != expected {
+                            return Err(format!("MP12_MPC_DEGREE_F_RS_CHECK_FAILED: index={idx}"));
+                        }
+                    }
+                }
+            }
+            for (dst, &src) in result.iter_mut().zip(&unpacked[prefix_len..]) {
                 *dst = add_mp12(*dst, src);
             }
         }
-        Ok((result, coin))
+        Ok((opened_pref, result, coin))
     }
 
-    /// Seven-lane fan-in-32 active-secure Polynomial Inner-Product Verification over ALL triples in
-    /// `mul_tape` (`R2-VK-01`, `V08`).
+    /// Seven-lane fan-in-1024 NTT active-secure Polynomial Inner-Product Verification over ALL triples
+    /// in `mul_tape` (`R2-VK-01`, `V08`), fusing Fold 0's degree-`f` opening to save an extra round.
     pub fn verify_mul_tape_active(&mut self) -> Result<(), String> {
         let tape_x = core::mem::take(&mut self.mul_tape_x);
         let tape_y = core::mem::take(&mut self.mul_tape_y);
@@ -1293,21 +1476,16 @@ where
             return Ok(());
         }
 
-        // 1. Pre-generate `MP12_ACTIVE_CHECK_LANES * FOLD_FAN_IN` blinding triples BEFORE
-        //    sampling the challenge coin so every opened `H(u)` and final `(A[0], B[0])` leaks 0 bits!
         let blind_n = MP12_ACTIVE_CHECK_LANES * FOLD_FAN_IN;
         let (bx, by, bz, deg_masks) = match self.blind.take() {
             Some(blind) => blind,
             None => self.blinding_triples()?,
         };
 
-        // 2. Sample post-multiplication public coin (0 rushing bias):
         let coin_seed = self.sample_public_coin(b"MP12-ACTIVE-IP-CHECK")?;
         let mut ch_rng = ChaCha20Rng::from_seed(coin_seed);
 
-        // 3. Verify degree-`<= f` of all `bx, by, bz` and `tape_x, tape_y, tape_z` via seven independent
-        //    random linear combinations with fresh nonzero coefficients in every lane.
-        let mut deg_checks = vec![0u32; MP12_ACTIVE_CHECK_LANES];
+        let mut deg_checks = Vec::with_capacity(2 * MP12_ACTIVE_CHECK_LANES);
         for lane in 0..MP12_ACTIVE_CHECK_LANES {
             let mut acc = deg_masks[lane];
             for i in 0..blind_n {
@@ -1326,11 +1504,9 @@ where
                 acc = add_mp12(acc, mul_fast_mp12(c2, tape_y[i]));
                 acc = add_mp12(acc, mul_fast_mp12(c3, tape_z[i]));
             }
-            deg_checks[lane] = acc;
+            deg_checks.push(acc);
         }
 
-        // 4. Build initial lane vectors `a_lanes[lane]` and `b_lanes[lane]` (with 32 blinding triples
-        //    at slots `0..32`) and target inner product shares `t_lanes[lane]`:
         let total_len = FOLD_FAN_IN + n;
         let mut a_lanes = Zeroizing::new(Vec::with_capacity(MP12_ACTIVE_CHECK_LANES));
         let mut b_lanes = Zeroizing::new(Vec::with_capacity(MP12_ACTIVE_CHECK_LANES));
@@ -1338,7 +1514,6 @@ where
 
         for lane in 0..MP12_ACTIVE_CHECK_LANES {
             let mut a = Vec::with_capacity(total_len);
-            // In fold zero only the 32 blinders differ across B lanes.
             let mut b = Vec::with_capacity(FOLD_FAN_IN);
             let mut t_acc = 0u32;
             let b_off = lane * FOLD_FAN_IN;
@@ -1360,85 +1535,73 @@ where
         let mut shared_y = tape_y;
         drop(tape_z);
 
-        // All these tables contain only public constants.
-        static BASIS: std::sync::OnceLock<FoldBasis<FOLD_FAN_IN>> = std::sync::OnceLock::new();
-        static EXTENDED: std::sync::OnceLock<FoldBasis<FOLD_EVALS>> = std::sync::OnceLock::new();
-        static EXT_WEIGHTS: std::sync::OnceLock<Vec<[u32; FOLD_FAN_IN]>> =
-            std::sync::OnceLock::new();
-        let basis = BASIS.get_or_init(FoldBasis::new);
-        let extended = EXTENDED.get_or_init(FoldBasis::new);
-        let ext_weights = EXT_WEIGHTS.get_or_init(|| {
-            (FOLD_FAN_IN..FOLD_EVALS)
-                .map(|x| basis.at(x as u32))
-                .collect()
-        });
-
-        // Open the initial target inner-product shares `t_lanes` (masked by `sum bz[0..32]`, 0 leakage!):
+        let ntt = FoldNttTables::get();
         deg_checks.extend_from_slice(&t_lanes);
-        let mut pub_targets = self
-            .open_degree_f(&deg_checks)?
-            .split_off(MP12_ACTIVE_CHECK_LANES);
+        let mut pending_deg_prefix = Some(deg_checks);
+        let mut pub_targets = vec![0u32; MP12_ACTIVE_CHECK_LANES];
 
-        // 5. Recursive fan-in-32 folding until `cur_len == 1`:
         let mut fold_step = 0u8;
+        let mut fa_buf = Zeroizing::new(vec![0u32; FOLD_FAN_IN]);
+        let mut gb_buf = Zeroizing::new(vec![0u32; FOLD_FAN_IN]);
+        let mut fa_coset = Zeroizing::new(vec![0u32; FOLD_FAN_IN - 1]);
+        let mut shared_gb_coset = Zeroizing::new(vec![0u32; FOLD_FAN_IN - 1]);
+
         while a_lanes[0].len() > 1 {
             let cur_len = a_lanes[0].len();
             let blocks = cur_len.div_ceil(FOLD_FAN_IN);
-            // Compute local degree-`2f` shares of `H_lane(u)` for `u = 0..63` across all seven lanes:
             let mut h_2f_local = vec![0u32; MP12_ACTIVE_CHECK_LANES * FOLD_EVALS];
             for blk in 0..blocks {
                 let base = blk * FOLD_FAN_IN;
-                // In the first fold, the right input of every non-blinding
-                // block is identical across lanes. Interpolate it once per
-                // block, retaining neither a full expanded tape nor secrets.
                 let shared = fold_step == 0 && blk != 0;
-                let mut evaluations = Zeroizing::new([0u32; FOLD_EVALS - FOLD_FAN_IN]);
                 for lane in 0..MP12_ACTIVE_CHECK_LANES {
                     let a = &a_lanes[lane];
                     let b = &b_lanes[lane];
                     let h_slice = &mut h_2f_local[lane * FOLD_EVALS..(lane + 1) * FOLD_EVALS];
-                    let mut fa = [0u32; FOLD_FAN_IN];
-                    let mut gb = [0u32; FOLD_FAN_IN];
-                    for u in 0..FOLD_FAN_IN {
-                        if base + u < cur_len {
-                            fa[u] = a[base + u];
-                            gb[u] = if shared {
-                                shared_y[base + u - FOLD_FAN_IN]
-                            } else {
-                                b[base + u]
-                            };
+                    let valid_u = (cur_len - base).min(FOLD_FAN_IN);
+                    fa_buf[..valid_u].copy_from_slice(&a[base..base + valid_u]);
+                    fa_buf[valid_u..].fill(0);
+                    if !shared || lane == 0 {
+                        if shared {
+                            let y_base = base - FOLD_FAN_IN;
+                            gb_buf[..valid_u].copy_from_slice(&shared_y[y_base..y_base + valid_u]);
+                        } else {
+                            gb_buf[..valid_u].copy_from_slice(&b[base..base + valid_u]);
                         }
+                        gb_buf[valid_u..].fill(0);
+                        ntt.coset_eval_1023(
+                            gb_buf.as_slice().try_into().unwrap(),
+                            shared_gb_coset.as_mut_slice().try_into().unwrap(),
+                        );
                     }
-                    for u in 0..FOLD_FAN_IN {
-                        h_slice[u] = add_mp12(h_slice[u], mul_fast_mp12(fa[u], gb[u]));
-                    }
-                    for (e_idx, w) in ext_weights.iter().enumerate() {
-                        // Q < 2^30, so sixteen products fit in a u64.
-                        let dot = |v: &[u32]| {
-                            let mut acc = 0;
-                            for (a, b) in w.chunks_exact(16).zip(v.chunks_exact(16)) {
-                                let mut sum = 0u64;
-                                for i in 0..16 {
-                                    sum += u64::from(a[i]) * u64::from(b[i]);
-                                }
-                                acc = add_mp12(acc, crate::pq_vetkd::reduce_mp12_u64(sum));
-                            }
-                            acc
+                    for u in 0..valid_u {
+                        let y_val = if shared {
+                            shared_y[base - FOLD_FAN_IN + u]
+                        } else {
+                            b[base + u]
                         };
-                        let f_eval = dot(&fa);
-                        if !shared || lane == 0 {
-                            evaluations[e_idx] = dot(&gb);
-                        }
-                        let g_eval = evaluations[e_idx];
+                        h_slice[u] = add_mp12(h_slice[u], mul_fast_mp12(fa_buf[u], y_val));
+                    }
+                    ntt.coset_eval_1023(
+                        fa_buf.as_slice().try_into().unwrap(),
+                        fa_coset.as_mut_slice().try_into().unwrap(),
+                    );
+                    for e_idx in 0..(FOLD_FAN_IN - 1) {
                         let pt = FOLD_FAN_IN + e_idx;
-                        h_slice[pt] = add_mp12(h_slice[pt], mul_fast_mp12(f_eval, g_eval));
+                        h_slice[pt] = add_mp12(
+                            h_slice[pt],
+                            mul_fast_mp12(fa_coset[e_idx], shared_gb_coset[e_idx]),
+                        );
                     }
                 }
             }
 
-            let (h_opened, f_coin) = self.open_blinded_products(&h_2f_local, fold_step)?;
+            let pref_ref = pending_deg_prefix.take();
+            let (opened_pref, h_opened, f_coin) =
+                self.open_blinded_products(&h_2f_local, pref_ref.as_deref(), fold_step)?;
+            if let Some(mut opened_dt) = opened_pref {
+                pub_targets = opened_dt.split_off(MP12_ACTIVE_CHECK_LANES);
+            }
 
-            // Verify `sum_{u=0..32} H_lane(u) == pub_targets[lane]` for every lane!
             for lane in 0..MP12_ACTIVE_CHECK_LANES {
                 let h_slice = &h_opened[lane * FOLD_EVALS..(lane + 1) * FOLD_EVALS];
                 let mut sum_u = 0u32;
@@ -1452,16 +1615,15 @@ where
                 }
             }
 
-            // Sample independent post-opening folding challenges `r_fold_lane ∈ F_Q \ {0..31}`
-            // per lane so no single low-degree polynomial root collision can pass all seven lanes
-            // simultaneously.
-
             let mut f_rng = ChaCha20Rng::from_seed(f_coin);
-
             for lane in 0..MP12_ACTIVE_CHECK_LANES {
-                let r_fold = f_rng.random_range((FOLD_EVALS as u32)..Q_MP12);
-                let weights = basis.at(r_fold);
-                let extended_weights = extended.at(r_fold);
+                let r_fold = loop {
+                    let cand = f_rng.random_range(2..Q_MP12);
+                    if pow_mod_mp12(cand, (2 * FOLD_FAN_IN) as u64) != 1 {
+                        break cand;
+                    }
+                };
+                let (weights, extended_weights) = ntt.weights_at(r_fold);
                 let h_slice = &h_opened[lane * FOLD_EVALS..(lane + 1) * FOLD_EVALS];
                 let mut new_t = 0u32;
                 for u in 0..FOLD_EVALS {
@@ -1475,18 +1637,17 @@ where
                 let mut next_b = Vec::with_capacity(blocks);
                 for blk in 0..blocks {
                     let base = blk * FOLD_FAN_IN;
+                    let valid_u = (cur_len - base).min(FOLD_FAN_IN);
                     let mut fa = 0u32;
                     let mut gb = 0u32;
-                    for u in 0..FOLD_FAN_IN {
-                        if base + u < cur_len {
-                            fa = add_mp12(fa, mul_fast_mp12(weights[u], a[base + u]));
-                            let y = if fold_step == 0 && base != 0 {
-                                shared_y[base + u - FOLD_FAN_IN]
-                            } else {
-                                b[base + u]
-                            };
-                            gb = add_mp12(gb, mul_fast_mp12(weights[u], y));
-                        }
+                    for u in 0..valid_u {
+                        fa = add_mp12(fa, mul_fast_mp12(weights[u], a[base + u]));
+                        let y = if fold_step == 0 && base != 0 {
+                            shared_y[base + u - FOLD_FAN_IN]
+                        } else {
+                            b[base + u]
+                        };
+                        gb = add_mp12(gb, mul_fast_mp12(weights[u], y));
                     }
                     next_a.push(fa);
                     next_b.push(gb);
@@ -1502,8 +1663,6 @@ where
             fold_step = fold_step.checked_add(1).ok_or("VETKD_MPC_FOLD_OVERFLOW")?;
         }
 
-        // 6. Final check at `len == 1`: open `(A_lane[0], B_lane[0])` (degree-`f` RS checked) and
-        //    assert `A_lane[0] * B_lane[0] == pub_targets[lane]` for every lane!
         let mut final_ab = Vec::with_capacity(2 * MP12_ACTIVE_CHECK_LANES);
         for lane in 0..MP12_ACTIVE_CHECK_LANES {
             final_ab.push(a_lanes[lane][0]);
@@ -1723,125 +1882,145 @@ where
     }
 
     fn generate_masks(&mut self, extra: usize) -> Result<Masks, String> {
-        // Deterministic gate budget. A width-b comparison uses 2b-3 gates,
-        // equality uses b-1. Include square inputs, blinds and the degree masks.
-        let bits = TOTAL_MASK_CANDS * 30 + NUM_Y * RG_OBLIVIOUS_BITS_PER_COORD + 16;
+        let mut batch = self.generate_masks_batch(1, extra)?;
+        batch
+            .pop()
+            .ok_or_else(|| "MP12_OBLIVIOUS_MASK_UNDERSAMPLE".into())
+    }
+
+    fn generate_masks_batch(
+        &mut self,
+        batch_size: usize,
+        extra_per_slot: usize,
+    ) -> Result<Vec<Masks>, String> {
+        let mask_bits_per_slot = TOTAL_MASK_CANDS * 30;
+        let rg_bits_per_slot = NUM_Y * RG_OBLIVIOUS_BITS_PER_COORD;
+        let total_mask_cands = batch_size * TOTAL_MASK_CANDS;
+        let total_mask_bits = batch_size * mask_bits_per_slot;
+        let total_rg_bits = batch_size * rg_bits_per_slot;
+        let bits = total_mask_bits + total_rg_bits + 16;
         let masks = 2 * bits
-            + (11 + 29) * TOTAL_MASK_CANDS
-            + extra
+            + (11 + 29) * total_mask_cands
+            + batch_size * extra_per_slot
             + (3 * FOLD_FAN_IN + 1) * MP12_ACTIVE_CHECK_LANES;
         self.preallocated_double_random = self.gen_double_random(masks)?;
-        // 1. Generate all oblivious random bits in a DFKNT06 batch:
-        //    - `TOTAL_MASK_CANDS * 30` bits for uniform mod-`Q` masks `m` (`NUM_M_CAND`) and `s` (`NUM_S_CAND`)
-        //    - `NUM_Y * 22` bits for exact oblivious Q12 Gaussian `r_g` (0 bits known to any `<= f` coalition!)
-        let mask_bits_total = TOTAL_MASK_CANDS * 30;
-        let rg_bits_total = NUM_Y * RG_OBLIVIOUS_BITS_PER_COORD;
-        let all_bits = self.gen_oblivious_bits(mask_bits_total + rg_bits_total)?;
-        // Transpose mask bits to bit-major layout `cand_bits[k * TOTAL_MASK_CANDS + i]`:
-        let mut cand_bits = Zeroizing::new(vec![0u32; mask_bits_total]);
-        for i in 0..TOTAL_MASK_CANDS {
+
+        let all_bits = self.gen_oblivious_bits(total_mask_bits + total_rg_bits)?;
+        let mut cand_bits = Zeroizing::new(vec![0u32; total_mask_bits]);
+        for i in 0..total_mask_cands {
             for k in 0..30 {
-                cand_bits[k * TOTAL_MASK_CANDS + i] = all_bits[i * 30 + k];
+                cand_bits[k * total_mask_cands + i] = all_bits[i * 30 + k];
             }
         }
-        // Build oblivious `[r_g]_f` purely linearly from the trailing `NUM_Y * 22` oblivious bits (0 muls!):
-        let rg_bits_slice = &all_bits[mask_bits_total..];
-        let mut rg_q12_share = Zeroizing::new(vec![0u32; NUM_Y]);
-        let neg_1087 = sub_mp12(0, 1087); // -128*8 - 63 = -1087
-        for r in 0..VETKD_K_MP12 {
-            for coeff in 0..MP12_N {
-                let mut xi = [0u32; 5];
-                for k in 0..5 {
-                    let y_idx = (r * VETKD_GADGET_DIGITS + k) * MP12_N + coeff;
-                    let b_off = y_idx * RG_OBLIVIOUS_BITS_PER_COORD;
-                    let mut pop16 = 0u32;
-                    for j in 0..16 {
-                        pop16 = add_mp12(pop16, rg_bits_slice[b_off + j]);
-                    }
-                    let mut u6 = 0u32;
-                    for j in 0..6 {
-                        u6 = add_mp12(u6, mul_fast_mp12(rg_bits_slice[b_off + 16 + j], 1u32 << j));
-                    }
-                    // `xi_k = 128 * (pop16 - 8) + (2 * u6 - 63) = 128 * pop16 + 2 * u6 - 1087 mod Q_MP12`
-                    let term = add_mp12(mul_fast_mp12(128, pop16), add_mp12(u6, u6));
-                    xi[k] = add_mp12(term, neg_1087);
-                }
-                for d in 0..VETKD_GADGET_DIGITS {
-                    let y_idx = (r * VETKD_GADGET_DIGITS + d) * MP12_N + coeff;
-                    let mut rg_val = 0u32;
-                    for k in 0..=d {
-                        let l_dk = OBLIVIOUS_RG_L_Q12[d][k];
-                        if l_dk > 0 {
-                            rg_val = add_mp12(rg_val, mul_fast_mp12(l_dk as u32, xi[k]));
-                        } else if l_dk < 0 {
-                            rg_val = sub_mp12(rg_val, mul_fast_mp12((-l_dk) as u32, xi[k]));
+        let rg_all_slice = &all_bits[total_mask_bits..];
+        let mut rg_shares = Vec::with_capacity(batch_size);
+        let neg_1087 = sub_mp12(0, 1087);
+        for slot_idx in 0..batch_size {
+            let rg_bits_slice =
+                &rg_all_slice[slot_idx * rg_bits_per_slot..(slot_idx + 1) * rg_bits_per_slot];
+            let mut rg_q12_share = Zeroizing::new(vec![0u32; NUM_Y]);
+            for r in 0..VETKD_K_MP12 {
+                for coeff in 0..MP12_N {
+                    let mut xi = [0u32; 5];
+                    for k in 0..5 {
+                        let y_idx = (r * VETKD_GADGET_DIGITS + k) * MP12_N + coeff;
+                        let b_off = y_idx * RG_OBLIVIOUS_BITS_PER_COORD;
+                        let mut pop16 = 0u32;
+                        for j in 0..16 {
+                            pop16 = add_mp12(pop16, rg_bits_slice[b_off + j]);
                         }
+                        let mut u6 = 0u32;
+                        for j in 0..6 {
+                            u6 = add_mp12(
+                                u6,
+                                mul_fast_mp12(rg_bits_slice[b_off + 16 + j], 1u32 << j),
+                            );
+                        }
+                        let term = add_mp12(mul_fast_mp12(128, pop16), add_mp12(u6, u6));
+                        xi[k] = add_mp12(term, neg_1087);
                     }
-                    rg_q12_share[y_idx] = rg_val;
+                    for d in 0..VETKD_GADGET_DIGITS {
+                        let y_idx = (r * VETKD_GADGET_DIGITS + d) * MP12_N + coeff;
+                        let mut rg_val = 0u32;
+                        for k in 0..=d {
+                            let l_dk = OBLIVIOUS_RG_L_Q12[d][k];
+                            if l_dk > 0 {
+                                rg_val = add_mp12(rg_val, mul_fast_mp12(l_dk as u32, xi[k]));
+                            } else if l_dk < 0 {
+                                rg_val = sub_mp12(rg_val, mul_fast_mp12((-l_dk) as u32, xi[k]));
+                            }
+                        }
+                        rg_q12_share[y_idx] = rg_val;
+                    }
                 }
             }
+            rg_shares.push(rg_q12_share);
         }
         drop(all_bits);
 
-        // 2. Check exact `cand < Q_MP12` (`Q_MP12 = 2^30 - 2^18 + 1`) on all candidates and open `is_valid`:
-        let ge_q = self.invalid_masks(&cand_bits, TOTAL_MASK_CANDS)?;
+        let ge_q = self.invalid_masks(&cand_bits, total_mask_cands)?;
         let ge_q_opened = self.open_degree_f(&ge_q)?;
 
-        let mut valid_m_indices = Vec::with_capacity(NUM_W);
-        for i in 0..NUM_M_CAND {
-            if ge_q_opened[i] == 0 && valid_m_indices.len() < NUM_W {
-                valid_m_indices.push(i);
-            }
-        }
-        let mut valid_s_indices = Vec::with_capacity(NUM_Y);
-        for i in NUM_M_CAND..TOTAL_MASK_CANDS {
-            if ge_q_opened[i] == 0 && valid_s_indices.len() < NUM_Y {
-                valid_s_indices.push(i);
-            }
-        }
-        if valid_m_indices.len() < NUM_W || valid_s_indices.len() < NUM_Y {
-            return Err("MP12_OBLIVIOUS_MASK_UNDERSAMPLE".into());
-        }
-
-        // Pack selected `m_bits` (`30 x NUM_W`) and `m_arith` (`NUM_W`), and `s_bits` (`30 x NUM_Y`), `s_arith`, `s_hi`:
-        let mut m_bits = Zeroizing::new(vec![0u32; 30 * NUM_W]);
-        let mut m_arith = Zeroizing::new(vec![0u32; NUM_W]);
-        for (dst, &src) in valid_m_indices.iter().enumerate() {
-            let mut val = 0u32;
-            for k in 0..30 {
-                let bk = cand_bits[k * TOTAL_MASK_CANDS + src];
-                m_bits[k * NUM_W + dst] = bk;
-                val = add_mp12(val, mul_fast_mp12(bk, 1u32 << k));
-            }
-            m_arith[dst] = val;
-        }
-        let mut s_bits = Zeroizing::new(vec![0u32; 30 * NUM_Y]);
-        let mut s_arith = Zeroizing::new(vec![0u32; NUM_Y]);
-        let mut s_hi = Zeroizing::new(vec![0u32; NUM_Y]);
-        for (dst, &src) in valid_s_indices.iter().enumerate() {
-            let mut val = 0u32;
-            let mut hi = 0u32;
-            for k in 0..30 {
-                let bk = cand_bits[k * TOTAL_MASK_CANDS + src];
-                s_bits[k * NUM_Y + dst] = bk;
-                val = add_mp12(val, mul_fast_mp12(bk, 1u32 << k));
-                if k >= 12 {
-                    hi = add_mp12(hi, mul_fast_mp12(bk, 1u32 << (k - 12)));
+        let mut out = Vec::with_capacity(batch_size);
+        for (slot_idx, rg_q12_share) in rg_shares.into_iter().enumerate() {
+            let cand_base = slot_idx * TOTAL_MASK_CANDS;
+            let mut valid_m_indices = Vec::with_capacity(NUM_W);
+            for i in 0..NUM_M_CAND {
+                let idx = cand_base + i;
+                if ge_q_opened[idx] == 0 && valid_m_indices.len() < NUM_W {
+                    valid_m_indices.push(idx);
                 }
             }
-            s_arith[dst] = val;
-            s_hi[dst] = hi;
+            let mut valid_s_indices = Vec::with_capacity(NUM_Y);
+            for i in NUM_M_CAND..TOTAL_MASK_CANDS {
+                let idx = cand_base + i;
+                if ge_q_opened[idx] == 0 && valid_s_indices.len() < NUM_Y {
+                    valid_s_indices.push(idx);
+                }
+            }
+            if valid_m_indices.len() < NUM_W || valid_s_indices.len() < NUM_Y {
+                return Err("MP12_OBLIVIOUS_MASK_UNDERSAMPLE".into());
+            }
+
+            let mut m_bits = Zeroizing::new(vec![0u32; 30 * NUM_W]);
+            let mut m_arith = Zeroizing::new(vec![0u32; NUM_W]);
+            for (dst, &src) in valid_m_indices.iter().enumerate() {
+                let mut val = 0u32;
+                for k in 0..30 {
+                    let bk = cand_bits[k * total_mask_cands + src];
+                    m_bits[k * NUM_W + dst] = bk;
+                    val = add_mp12(val, mul_fast_mp12(bk, 1u32 << k));
+                }
+                m_arith[dst] = val;
+            }
+            let mut s_bits = Zeroizing::new(vec![0u32; 30 * NUM_Y]);
+            let mut s_arith = Zeroizing::new(vec![0u32; NUM_Y]);
+            let mut s_hi = Zeroizing::new(vec![0u32; NUM_Y]);
+            for (dst, &src) in valid_s_indices.iter().enumerate() {
+                let mut val = 0u32;
+                let mut hi = 0u32;
+                for k in 0..30 {
+                    let bk = cand_bits[k * total_mask_cands + src];
+                    s_bits[k * NUM_Y + dst] = bk;
+                    val = add_mp12(val, mul_fast_mp12(bk, 1u32 << k));
+                    if k >= 12 {
+                        hi = add_mp12(hi, mul_fast_mp12(bk, 1u32 << (k - 12)));
+                    }
+                }
+                s_arith[dst] = val;
+                s_hi[dst] = hi;
+            }
+            out.push(Masks {
+                m_bits,
+                s_bits,
+                m_arith,
+                s_arith,
+                s_hi,
+                rg_q12_share,
+            });
         }
         drop(cand_bits);
-
-        Ok(Masks {
-            m_bits,
-            s_bits,
-            m_arith,
-            s_arith,
-            s_hi,
-            rg_q12_share,
-        })
+        Ok(out)
     }
 
     /// Executes the full Oblivious Active-Secure `SampleG` protocol for one replica inside `self`,
@@ -1879,7 +2058,11 @@ where
             s_hi,
             rg_q12_share,
         } = if let Some(p) = prepared {
-            if p.epoch != self.epoch || p.node != self.my_id || p.roster != self.signers {
+            if p.epoch != self.epoch
+                || p.node != self.my_id
+                || p.degree_f != self.f
+                || !self.signers.iter().all(|id| p.roster.binary_search(id).is_ok())
+            {
                 return Err("foreign SampleG preparation".into());
             }
             self.preallocated_double_random = p.double;

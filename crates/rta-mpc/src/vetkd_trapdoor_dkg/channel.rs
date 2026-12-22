@@ -116,8 +116,31 @@ pub(super) fn channel_coin_toss<C: TrapdoorMpcChannel>(ch: &mut C, label: &[u8])
     Ok(h_out.finalize().into())
 }
 
+#[inline]
+pub(super) fn sample_mp12_det(rng: &mut ChaCha20Rng) -> u32 {
+    loop {
+        let cand = rng.next_u32() & 0x3FFF_FFFF;
+        if cand < Q_MP12 {
+            return cand;
+        }
+    }
+}
+
+/// Lagrange weights at `target_x` for the `(deg + 1)`-point zero-pinned basis `{0, x_0, ..., x_{deg - 1}}`
+/// when `P(0) == 0` (`L_b^{(0)}(target_x) = (target_x / x_b) * L_b^{std}(target_x)`).
+fn lagrange_zero_pinned_weights_mp12(basis: &[NodeId], target_x: u32) -> Result<Vec<u32>, String> {
+    let std_w = lagrange_weights_at_mp12(basis, target_x)?;
+    let mut out = Vec::with_capacity(basis.len());
+    for (&b_id, &w) in basis.iter().zip(std_w.iter()) {
+        let xb = eval_point_mp12(b_id)?;
+        out.push(mul_fast_mp12(w, mul_fast_mp12(target_x, inv_mp12(xb))));
+    }
+    Ok(out)
+}
+
 /// Dealerless joint Shamir sharing of `count` uniformly random `F_{Q_MP12}` elements of degree `deg`
 /// (sum of `f_priv + 1` independent dealers so no coalition of `<= f_priv` peers knows any secret).
+/// Uses 32-byte PRG seed compression for the `deg + 1` basis peers whenever `count >= 64`.
 pub(super) fn channel_random_shares<C: TrapdoorMpcChannel>(
     ch: &mut C,
     phase: u8,
@@ -125,6 +148,9 @@ pub(super) fn channel_random_shares<C: TrapdoorMpcChannel>(
     f_priv: usize,
     count: usize,
 ) -> Result<Zeroizing<Vec<u32>>, String> {
+    if count == 0 {
+        return Ok(Zeroizing::new(Vec::new()));
+    }
     let ids = ch.member_ids().to_vec();
     let xs: Vec<u32> = ids
         .iter()
@@ -136,8 +162,95 @@ pub(super) fn channel_random_shares<C: TrapdoorMpcChannel>(
         .ok_or("LOCAL_ID_NOT_IN_ROSTER")?;
     let num_dealers = (f_priv + 1).min(ids.len());
     let mut acc = Zeroizing::new(vec![0u32; count]);
-    let mut higher = Zeroizing::new(vec![0u32; deg]);
 
+    if count >= 64 && deg < ids.len() {
+        let basis_len = deg + 1;
+        let basis_ids = &ids[..basis_len];
+        let mut w_red = Vec::with_capacity(ids.len() - basis_len);
+        for &rx in &xs[basis_len..] {
+            w_red.push(lagrange_weights_at_mp12(basis_ids, rx)?);
+        }
+
+        let mut dealer_basis_rngs: Vec<ChaCha20Rng> = Vec::new();
+        let mut dealer_seeds_for_basis: Vec<[u8; 32]> = Vec::new();
+        if my_pos < num_dealers {
+            dealer_basis_rngs.reserve(basis_len);
+            dealer_seeds_for_basis.reserve(basis_len);
+            for _ in 0..basis_len {
+                let mut seed = [0u8; 32];
+                ch.rng_mut().fill(&mut seed);
+                dealer_basis_rngs.push(ChaCha20Rng::from_seed(seed));
+                dealer_seeds_for_basis.push(seed);
+            }
+        }
+        let mut recv_rngs: Vec<ChaCha20Rng> = Vec::new();
+        let mut basis_vals = Zeroizing::new(vec![0u32; basis_len]);
+
+        for chunk_start in (0..count).step_by(MAX_U32_PER_PACKET) {
+            let chunk_len = (count - chunk_start).min(MAX_U32_PER_PACKET);
+            let mut wire_out: Vec<Zeroizing<Vec<u8>>> =
+                (0..ids.len()).map(|_| Zeroizing::new(Vec::new())).collect();
+
+            if my_pos < num_dealers {
+                if chunk_start == 0 {
+                    for b in 0..basis_len {
+                        wire_out[b] = Zeroizing::new(dealer_seeds_for_basis[b].to_vec());
+                    }
+                    dealer_seeds_for_basis.zeroize();
+                }
+                let mut red_vecs: Vec<Zeroizing<Vec<u32>>> = (0..w_red.len())
+                    .map(|_| Zeroizing::new(Vec::with_capacity(chunk_len)))
+                    .collect();
+                for _ in 0..chunk_len {
+                    for b in 0..basis_len {
+                        basis_vals[b] = sample_mp12_det(&mut dealer_basis_rngs[b]);
+                    }
+                    for (r_off, weights) in w_red.iter().enumerate() {
+                        let mut sum = 0u32;
+                        for b in 0..basis_len {
+                            sum = add_mp12_fast(sum, mul_fast_mp12(weights[b], basis_vals[b]));
+                        }
+                        red_vecs[r_off].push(sum);
+                    }
+                }
+                for (r_off, v) in red_vecs.iter().enumerate() {
+                    wire_out[basis_len + r_off] = encode_u32_slice(v);
+                }
+            }
+
+            let incoming = ch.exchange_private(phase, wire_out)?;
+            if my_pos < basis_len {
+                if chunk_start == 0 {
+                    recv_rngs.reserve(num_dealers);
+                    for row_raw in incoming.iter().take(num_dealers) {
+                        let seed: [u8; 32] = row_raw
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| "INVALID_PRG_RANDOM_SHARE_SEED_LEN".to_string())?;
+                        recv_rngs.push(ChaCha20Rng::from_seed(seed));
+                    }
+                } else if incoming.iter().take(num_dealers).any(|r| !r.is_empty()) {
+                    return Err("UNEXPECTED_PRG_BASIS_CONTINUATION_BYTES".into());
+                }
+                for rng in &mut recv_rngs {
+                    for j in 0..chunk_len {
+                        acc[chunk_start + j] =
+                            add_mp12_fast(acc[chunk_start + j], sample_mp12_det(rng));
+                    }
+                }
+            } else {
+                for row_raw in incoming.iter().take(num_dealers) {
+                    let row = decode_u32_slice(row_raw, chunk_len)?;
+                    for j in 0..chunk_len {
+                        acc[chunk_start + j] = add_mp12_fast(acc[chunk_start + j], row[j]);
+                    }
+                }
+            }
+        }
+        return Ok(acc);
+    }
+
+    let mut higher = Zeroizing::new(vec![0u32; deg]);
     for chunk_start in (0..count).step_by(MAX_U32_PER_PACKET) {
         let chunk_len = (count - chunk_start).min(MAX_U32_PER_PACKET);
         let mut out_vecs: Vec<Zeroizing<Vec<u32>>> =
@@ -179,6 +292,7 @@ pub(super) fn channel_random_shares<C: TrapdoorMpcChannel>(
 
 /// Dealerless joint Shamir sharing of `count` zero-at-0 random polynomials of degree `deg` (`P(0) == 0`)
 /// used to mask active-security verification openings with zero secret leakage (`V08`).
+/// Uses 32-byte PRG seed compression for the `deg` non-origin basis peers whenever `count >= 64`.
 pub(super) fn channel_zero_shares<C: TrapdoorMpcChannel>(
     ch: &mut C,
     phase: u8,
@@ -186,6 +300,9 @@ pub(super) fn channel_zero_shares<C: TrapdoorMpcChannel>(
     f_priv: usize,
     count: usize,
 ) -> Result<Zeroizing<Vec<u32>>, String> {
+    if count == 0 || deg == 0 {
+        return Ok(Zeroizing::new(vec![0u32; count]));
+    }
     let ids = ch.member_ids().to_vec();
     let xs: Vec<u32> = ids
         .iter()
@@ -197,8 +314,94 @@ pub(super) fn channel_zero_shares<C: TrapdoorMpcChannel>(
         .ok_or("LOCAL_ID_NOT_IN_ROSTER")?;
     let num_dealers = (f_priv + 1).min(ids.len());
     let mut acc = Zeroizing::new(vec![0u32; count]);
-    let mut higher = Zeroizing::new(vec![0u32; deg]);
 
+    if count >= 64 && deg < ids.len() {
+        let basis_ids = &ids[..deg];
+        let mut w_red = Vec::with_capacity(ids.len() - deg);
+        for &rx in &xs[deg..] {
+            w_red.push(lagrange_zero_pinned_weights_mp12(basis_ids, rx)?);
+        }
+
+        let mut dealer_basis_rngs: Vec<ChaCha20Rng> = Vec::new();
+        let mut dealer_seeds_for_basis: Vec<[u8; 32]> = Vec::new();
+        if my_pos < num_dealers {
+            dealer_basis_rngs.reserve(deg);
+            dealer_seeds_for_basis.reserve(deg);
+            for _ in 0..deg {
+                let mut seed = [0u8; 32];
+                ch.rng_mut().fill(&mut seed);
+                dealer_basis_rngs.push(ChaCha20Rng::from_seed(seed));
+                dealer_seeds_for_basis.push(seed);
+            }
+        }
+        let mut recv_rngs: Vec<ChaCha20Rng> = Vec::new();
+        let mut basis_vals = Zeroizing::new(vec![0u32; deg]);
+
+        for chunk_start in (0..count).step_by(MAX_U32_PER_PACKET) {
+            let chunk_len = (count - chunk_start).min(MAX_U32_PER_PACKET);
+            let mut wire_out: Vec<Zeroizing<Vec<u8>>> =
+                (0..ids.len()).map(|_| Zeroizing::new(Vec::new())).collect();
+
+            if my_pos < num_dealers {
+                if chunk_start == 0 {
+                    for b in 0..deg {
+                        wire_out[b] = Zeroizing::new(dealer_seeds_for_basis[b].to_vec());
+                    }
+                    dealer_seeds_for_basis.zeroize();
+                }
+                let mut red_vecs: Vec<Zeroizing<Vec<u32>>> = (0..w_red.len())
+                    .map(|_| Zeroizing::new(Vec::with_capacity(chunk_len)))
+                    .collect();
+                for _ in 0..chunk_len {
+                    for b in 0..deg {
+                        basis_vals[b] = sample_mp12_det(&mut dealer_basis_rngs[b]);
+                    }
+                    for (r_off, weights) in w_red.iter().enumerate() {
+                        let mut sum = 0u32;
+                        for b in 0..deg {
+                            sum = add_mp12_fast(sum, mul_fast_mp12(weights[b], basis_vals[b]));
+                        }
+                        red_vecs[r_off].push(sum);
+                    }
+                }
+                for (r_off, v) in red_vecs.iter().enumerate() {
+                    wire_out[deg + r_off] = encode_u32_slice(v);
+                }
+            }
+
+            let incoming = ch.exchange_private(phase, wire_out)?;
+            if my_pos < deg {
+                if chunk_start == 0 {
+                    recv_rngs.reserve(num_dealers);
+                    for row_raw in incoming.iter().take(num_dealers) {
+                        let seed: [u8; 32] = row_raw
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| "INVALID_PRG_ZERO_SHARE_SEED_LEN".to_string())?;
+                        recv_rngs.push(ChaCha20Rng::from_seed(seed));
+                    }
+                } else if incoming.iter().take(num_dealers).any(|r| !r.is_empty()) {
+                    return Err("UNEXPECTED_PRG_ZERO_CONTINUATION_BYTES".into());
+                }
+                for rng in &mut recv_rngs {
+                    for j in 0..chunk_len {
+                        acc[chunk_start + j] =
+                            add_mp12_fast(acc[chunk_start + j], sample_mp12_det(rng));
+                    }
+                }
+            } else {
+                for row_raw in incoming.iter().take(num_dealers) {
+                    let row = decode_u32_slice(row_raw, chunk_len)?;
+                    for j in 0..chunk_len {
+                        acc[chunk_start + j] = add_mp12_fast(acc[chunk_start + j], row[j]);
+                    }
+                }
+            }
+        }
+        return Ok(acc);
+    }
+
+    let mut higher = Zeroizing::new(vec![0u32; deg]);
     for chunk_start in (0..count).step_by(MAX_U32_PER_PACKET) {
         let chunk_len = (count - chunk_start).min(MAX_U32_PER_PACKET);
         let mut out_vecs: Vec<Zeroizing<Vec<u32>>> =
