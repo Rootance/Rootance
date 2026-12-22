@@ -89,7 +89,7 @@ flowchart TB
 | `SYSOP` | `seq`（`8 B` 大端） | `SystemOp`（打包入块后 `delete`） | 持久化排队待封块的网关系统操作 |
 | `THIST` | 记录 ID（`32 B`） | `0x0f` + `Record` | 保留委员会、决定和罚没证据 |
 | `BBUF` | `round (8B 大端) \|\| validator (16B)` | `0x10` + `BeaconSeedCommitmentRecord`（`StrongBeacon` 轮次揭盲结算同块立即 `delete`） | 提交轮次、贡献者、高度和规范密文的 SHA3-256 摘要（结算后支持 `ExclusionProof` 验证零状态膨胀） |
-| `BEACON` | 子前缀 + `round (8B)` / `unlock_secs (8B)` / `digest (32B)` / `height ÷ 32 (8B)` | `0x11` + `BeaconNamespaceEntry`（`StrongBeaconRecord` / `PublicTimelockKeyRecord` 含 `29,568 B` 22-bit 紧凑私钥 / `TimestampAnchorRecord` / `DacmeCheckpoint`） | 保存 StrongBeacon 轮次输出、已归档公共 UTC 时间锁密钥、后量子 TSA 时间戳锚点和有期限的 dACME 抽样检查点 |
+| `BEACON` | 子前缀 + `round (8B)` / `unlock_secs (8B)` / `digest (32B)` / `height ÷ 32 (8B)` | `0x11` + `BeaconNamespaceEntry`（`StrongBeaconRecord` / `PublicTimelockKeyRecord` 含 `26,880 B` 20-bit 紧凑私钥 / `TimestampAnchorRecord` / `DacmeCheckpoint`） | 保存 StrongBeacon 轮次输出、已归档公共 UTC 时间锁密钥、后量子 TSA 时间戳锚点和有期限的 dACME 抽样检查点 |
 
 [分源质押](qvsp-reference.zh-CN.md#分源质押)将键表扩至 21 个命名空间和 24 个值标签。`ACCT` 键 31 存放分源余额和分红游标，`GLOBAL` 键 41 承诺计划摘要、全网历史、两池指数和窗口目录。迁移时全量重写用户质押表，在原键替换旧委托边。后续增量只包含触及的键，包括检查点删除。恢复前核验静态计划、账户投影、分源总额、检查点计数和精确缩放后的池内储备。带标签的质押行和编码后的头部各自上限为 4,096 字节。 已有账本在 HeadMeta 前缀 5、索引 0 保存法定人数联署的批准文件。恢复时用固定验证者集合重验，原创世锚点保持不变。
 

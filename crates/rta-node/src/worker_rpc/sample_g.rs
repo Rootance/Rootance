@@ -172,6 +172,7 @@ pub(super) struct Preparation {
     ids: Vec<u32>,
     seq: u64,
     epoch: u64,
+    batch_size: usize,
     abort: MeshAbort,
     task: Option<std::thread::JoinHandle<Result<Vec<PreparedSampleG>, String>>>,
     batch_digest: Option<Id>,
@@ -220,6 +221,7 @@ impl Preparation {
             ids,
             seq,
             epoch,
+            batch_size,
             abort,
             task: Some(task),
             batch_digest: None,
@@ -229,7 +231,7 @@ impl Preparation {
 
     fn slot_count(&self) -> usize {
         if self.task.is_some() {
-            1
+            self.batch_size
         } else {
             self.data.len()
         }
@@ -576,6 +578,7 @@ fn preparation_peers_follow_rotated_pins_and_clear_failed_polls() {
         ids: vec![1, 2, 3],
         seq: 1,
         epoch: 1,
+        batch_size: 1,
         abort: MeshAbort::default(),
         task: Some(std::thread::spawn(|| Err("mpc peer 2: connection timeout".into()))),
         batch_digest: None,

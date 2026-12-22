@@ -157,7 +157,7 @@ dACME 的见证池共有 `n` 个节点，抽样数量为 `min(n, max(13, bft_quo
 
 1. **发送方 100% 离线零成本加密（`51.64 µs`，完全离线）**：只需本地持有 `MPK`，指定未来 Unix UTC 秒级时间戳（规范作用域 `"chain:<chain_id>|timelock-utc:<secs>"`，默认子身份 `"public"`）即可离线生成抗量子密文，无需注册链上账户或联网。
 2. **BFT 时钟严格看门（`HTTP 425 Too Early`）**：单机与多机路径统一以链上已终局 BFT 时钟（`last_block_timestamp_ms`）为准；在达到 `unlock_unix_secs * 1000` 之前，`GET /chain/timelock/utc/{secs}` 与 `POST /pki/vetkd/derive` 均严格拦截并返回 `425 Too Early` 及 `Retry-After` 倒计时响应头。
-3. **一次写死归档，全网 CDN 免费离线解密（纯格载荷 `29,568 B`）**：到点解锁后，首个使用 `--public-tpk` 触发提取的调用者（并发/重复提取自动去重）触发一次写死（write-once）链上归档 `PublicTimelockKeyRecord`（22-bit 偏移二进制 `PackedVetKdIdentityKeyV3` 纯格载荷 `29,568 B` 加紧凑 CBOR 元数据）至 `NS_BEACON`。此后全球读者访问 `GET /chain/timelock/utc/{secs}`（单机 JSON 响应带 `Cache-Control: public, max-age=60` + `Vary: Accept`，原始 CBOR `?format=cbor` 带 `Cache-Control: public, max-age=31536000, immutable`）即可 **`0 Gas` 免费**拿回解锁密钥并在本地以 **`59.36 µs`/条**的速度离线解密！
+3. **一次写死归档，全网 CDN 免费离线解密（纯格载荷 `26,880 B`）**：到点解锁后，首个使用 `--public-tpk` 触发提取的调用者（并发/重复提取自动去重）触发一次写死（write-once）链上归档 `PublicTimelockKeyRecord`（20-bit 偏移二进制 `PackedVetKdIdentityKeyV3` 纯格载荷 `26,880 B` 加紧凑 CBOR 元数据）至 `NS_BEACON`。此后全球读者访问 `GET /chain/timelock/utc/{secs}`（单机 JSON 响应带 `Cache-Control: public, max-age=60` + `Vary: Accept`，原始 CBOR `?format=cbor` 带 `Cache-Control: public, max-age=31536000, immutable`）即可 **`0 Gas` 免费**拿回解锁密钥并在本地以 **`59.36 µs`/条**的速度离线解密！
 
 离线加密与解密的耗时来自同一台 M1 Pro 上 64 字节消息的成对复测，使用已验证公钥及仓库 test 配置，报告 15 批均值的中位数。[实验方法和数据](research/pq-vetkd/README.md)
 
@@ -250,7 +250,7 @@ sleep 4
 | [`crates/rta-node/src/consensus_node.rs`](../crates/rta-node/src/consensus_node.rs) | Simplex BFT 有界单调物理时钟出块节拍、实时 `+5 s` 投票上界门禁、无状态种子 `RANDAO` 与自动 `StrongBeacon` 种子提案 |
 | [`crates/rta-node/src/bin/signer/beacon.rs`](../crates/rta-node/src/bin/signer/beacon.rs)、[`crates/rta-node/src/signer_beacon.rs`](../crates/rta-node/src/signer_beacon.rs) | `rta-signer --driver` 一次性批次调度器（各 worker 独立出份、密封份额转发、manifest 签名、reveal / 重构 / 结算）与 worker 端加密份额存储 |
 | [`crates/rta-core/src/beacon_pke.rs`](../crates/rta-core/src/beacon_pke.rs) | 批次一次性 RLWE-PKE，4,720 字节密文，一轮揭示；核验已承诺份额及诚实解码的条件误差界 |
-| [`crates/rta-core/src/pq_vetkd.rs`](../crates/rta-core/src/pq_vetkd.rs) | 确定性公开传输密钥对 `derive_public_transport_keypair`（`tpk_pub`）、`VetKdIdentityScope::{TimeLockUnixSec, BeaconRound}`、`Purpose::UtcLong` 30 年分层时间锁与 `29,568 B` 22-bit `PackedVetKdIdentityKeyV3` |
+| [`crates/rta-core/src/pq_vetkd.rs`](../crates/rta-core/src/pq_vetkd.rs) | 确定性公开传输密钥对 `derive_public_transport_keypair`（`tpk_pub`）、`VetKdIdentityScope::{TimeLockUnixSec, BeaconRound}`、`Purpose::UtcLong` 30 年分层时间锁与 `26,880 B` 20-bit `PackedVetKdIdentityKeyV3` |
 | [`crates/rta-core/src/state_delta.rs`](../crates/rta-core/src/state_delta.rs) | `NS_GLOBAL`（`GlobalEconomicsState` 可选键 38 `frozen_beacon` 与键 39 `seeded_beacon_round` `(batch_id, round)`）、`NS_BEACON_BUF`（`0x10`，结算同块清理）、`NS_BEACON`（`0x11`：`StrongBeaconRecord`、`"EBATCH|"` `BeaconPkBatchRecord`、旧版及按主密钥隔离的 `"TL2|"` `PublicTimelockKeyRecord`、`TimestampAnchorRecord`）与 `NS_VETKD_KEY`（`0x12`/`0x13`/`0x14`） |
 | [`crates/rta-core/src/light_client.rs`](../crates/rta-core/src/light_client.rs) | 零依赖离线验证函数 `verify_randomness_beacon_proof_json`、`verify_timestamp_token_json`、`verify_vetkd_directory_json` 与 `verify_vetkd_master_json` |
 

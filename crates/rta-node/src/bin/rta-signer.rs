@@ -1285,6 +1285,12 @@ impl VetKdHealth {
             && body.len() <= worker_rpc::MAX_BUNDLE)
             .then_some(body)
     }
+    fn push_orphan_unique(orphaned: &mut Vec<WarmSampleGSlot>, slot: &WarmSampleGSlot) {
+        if !orphaned.iter().any(|o| o.seq == slot.seq) {
+            orphaned.push(slot.clone());
+        }
+    }
+
     fn prune_stale_workers(&mut self, workers: &Workers) {
         self.warm.retain(|slot| {
             let alive = slot
@@ -1300,7 +1306,7 @@ impl VetKdHealth {
                 alive >= 3
             };
             if !keep {
-                self.orphaned.push(slot.clone());
+                Self::push_orphan_unique(&mut self.orphaned, slot);
             }
             keep
         });
@@ -1331,9 +1337,12 @@ impl VetKdHealth {
     }
 
     fn cancel_preparation(&mut self, workers: &mut Workers) {
+        let mut seen = BTreeSet::new();
         let drained: Vec<_> = self.warm.drain(..).chain(self.orphaned.drain(..)).collect();
         for slot in &drained {
-            Self::cancel_slot(workers, slot);
+            if seen.insert(slot.seq) {
+                Self::cancel_slot(workers, slot);
+            }
         }
     }
 
@@ -1478,7 +1487,7 @@ impl VetKdHealth {
                     >= threshold
             };
             if !usable {
-                self.orphaned.push(slot.clone());
+                Self::push_orphan_unique(&mut self.orphaned, slot);
             }
             usable
         });
@@ -1589,6 +1598,14 @@ impl VetKdHealth {
         }
     }
 
+    fn take_warm_slot_at(&mut self, idx: usize, signers_len: usize) -> Option<Id> {
+        let slot = self.warm.remove(idx)?;
+        if slot.group.len() > signers_len && !self.warm.iter().any(|s| s.seq == slot.seq) {
+            Self::push_orphan_unique(&mut self.orphaned, &slot);
+        }
+        slot.digest
+    }
+
     /// Consume an already-ready warm slot whose `group` is a superset of `signers` (`S ⊆ group`),
     /// or query a matching in-flight slot once without waiting for unfinished sampling.
     fn take_preparation(&mut self, workers: &mut Workers, signers: &[u32]) -> Option<Id> {
@@ -1606,7 +1623,7 @@ impl VetKdHealth {
             .iter()
             .position(|s| s.digest.is_some() && covers(&s.group))
         {
-            return self.warm.remove(idx).and_then(|s| s.digest);
+            return self.take_warm_slot_at(idx, signers.len());
         }
         if let Some(idx) = self.warm.iter().position(|s| s.digest.is_none()) {
             let matches_signers = covers(&self.warm[idx].group);
@@ -1618,8 +1635,16 @@ impl VetKdHealth {
             let poll_ids: Vec<u32> = slot.group.iter().map(|&(id, _)| id).collect();
             match self.poll_preparation(workers, &poll_ids, slot.seq, slot.batch) {
                 Ok(Some(d)) => {
-                    self.expand_completed_batch(slot.group, slot.seq, slot.batch, d);
-                    return self.warm.pop_front().and_then(|s| s.digest);
+                    let completed_seq = slot.seq;
+                    self.expand_completed_batch(slot.group, completed_seq, slot.batch, d);
+                    if let Some(pos) = self
+                        .warm
+                        .iter()
+                        .position(|s| s.seq == completed_seq && s.digest.is_some())
+                    {
+                        return self.take_warm_slot_at(pos, signers.len());
+                    }
+                    return None;
                 }
                 Ok(None) => {
                     Self::cancel_slot(workers, &slot);

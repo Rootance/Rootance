@@ -146,8 +146,8 @@ impl VetKdDerivedIdentityKeyV3 {
         Ok(self.sk_digest)
     }
 
-    /// Serializes this verified identity key into the compact 22-bit CBOR format (`version = 4`,
-    /// `~29.0 KiB`), compatible with [`Self::from_cbor_bytes`].
+    /// Serializes this verified identity key into the compact 20-bit CBOR format (`version = 5`,
+    /// `~26.3 KiB`), compatible with [`Self::from_cbor_bytes`].
     pub fn to_compact_cbor_bytes(&self) -> Result<Vec<u8>, String> {
         let packed = PackedVetKdIdentityKeyV3::from_derived_key(self)?;
         cbor2::to_canonical_vec(&packed)
@@ -203,7 +203,7 @@ impl VetKdDerivedIdentityKeyV3 {
 
     /// Loads and re-verifies `[A_0 | B] * sk_id ≡ H_id (mod Q_MP12)` + `||sk_id||_∞ <= VETKD_BETA_SK`
     /// + `||sk_id||_2^2 <= VETKD_MAX_SK_L2_SQ` from canonical RFC 8949 CBOR bytes (`version = 3`
-    /// 30-bit or `version = 4` compact 22-bit [`PackedVetKdIdentityKeyV3`]).
+    /// 30-bit or `version = 5` compact 20-bit [`PackedVetKdIdentityKeyV3`]).
     pub fn from_cbor_bytes(
         mpk: &VetKdIbeMasterPublicKeyV3,
         bytes: &[u8],

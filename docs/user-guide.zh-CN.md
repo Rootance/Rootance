@@ -474,7 +474,7 @@ sleep 3
 ./target/ci/rta-cli verify timestamp-token --token ./tsa_token.json --file ./vault.ct.json --trusted-pk ./devnet.json
 ```
 
-> 使用精确的 30 位编码时，紧凑密文比明文多 40,592 字节。委员会换届重分享保留原主公钥。签名者使用新届材料交付身份密钥。
+> 使用 27 位模数切换压缩编码时，紧凑密文比明文多 36,560 字节。委员会换届重分享保留原主公钥。签名者使用新届材料交付身份密钥。
 
 `extract-key` 和 `derive` 可加 `--async`：异步提交收费请求，再轮询结果。
 

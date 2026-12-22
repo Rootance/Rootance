@@ -474,7 +474,7 @@ sleep 3
 ./target/ci/rta-cli verify timestamp-token --token ./tsa_token.json --file ./vault.ct.json --trusted-pk ./devnet.json
 ```
 
-> With exact 30-bit coefficients, the compact ciphertext adds 40,592 bytes to the plaintext. Resharing preserves the master public key. Signers use the new epoch’s material for delivery.
+> With 27-bit modulus-switched coefficients, the compact ciphertext adds 36,560 bytes to the plaintext. Resharing preserves the master public key. Signers use the new epoch’s material for delivery.
 
 Add `--async` to `extract-key` or `derive` to submit the paid request asynchronously and poll for the result.
 

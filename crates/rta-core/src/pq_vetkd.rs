@@ -7,7 +7,7 @@
 //!      `MPK = (rho_A, B = G - A_0 R mod Q)` and target `(scope, identity)` using Fujisaki-Okamoto
 //!      re-encryption with Module-LWE (`k = 6, m_0 = 12, b = 64, ell = 5`, `m_1 = 30, sk = 42` polynomials
 //!      over `R_Q = Z_Q[X]/(X^256 + 1)`, `Q = 2^30 - 2^18 + 1 = 1,073,479,681`, `134.4`-bit quantum /
-//!      `148.0`-bit classical Core-SVP) + exact 30-bit NTT `c` / 8-bit `c_v` + `ChaCha20-Poly1305`.
+//!      `148.0`-bit classical Core-SVP) + 27-bit modulus-switched `c` / 8-bit `c_v` + `ChaCha20-Poly1305`.
 //!    - **Receiver (offline reuse, 0 Gas, 0 RPC, 0 STARK)**: Extracts
 //!      `sk_id ∈ R^{42}` **once** per identity lifetime, verifies `[A_0 | B] sk_id ≡ u_id (mod Q)`
 //!      and `||sk_id||_∞ <= beta_sk` algebraically (`0` client STARK verification on happy path),
@@ -15,7 +15,7 @@
 //! 2. **Schur-complement perturbation and `MP12` `SampleG`**:
 //!    - Combines `MP12` §4.2 exact integer `SampleG` (`sigma_G = 150`) with a pre-factored `12 x 12`
 //!      Schur-complement ring perturbation `(p_0, p_1)` (`M_R = sigma_pre^2 I_{12} - sigma_G^2 (1 + alpha) R R^*`,
-//!      `sigma_pre = 150,000, beta_sk = 1,125,000`) targeting spherical covariance in the ideal sampler.
+//!      `sigma_pre = 64,000, beta_sk = 480,000`) targeting spherical covariance in the ideal sampler.
 //!      Covariance alone does not establish distributional independence from `R`.
 //! 3. **Dynamic `t-of-n` & Arbitrary `NodeId` (`1..=u32::MAX`, including `NodeId > 20`)**:
 //!    - Zero `9-of-13` or `NodeId <= 13` caps; cross-epoch linear trapdoor resharing preserves
@@ -916,7 +916,7 @@ pub struct VetKdDerivedIdentityKeyV3 {
     pub(crate) cached_mpk: Arc<CachedMpkNtt>,
 }
 
-/// Compact offline Fujisaki-Okamoto Module-LWE ciphertext (`0` STARK, `40,576 B` KEM).
+/// Compact offline Fujisaki-Okamoto Module-LWE ciphertext (`0` STARK, `36,544 B` KEM).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct VetKdIbeCiphertextV3 {
     #[cbor(key = 1)]

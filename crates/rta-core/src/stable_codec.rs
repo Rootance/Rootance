@@ -750,10 +750,10 @@ impl StableCodec for FinalizedBlockSummary {
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct AggregatedVetKdShareRepr {
-    /// Tight 30-bit/coeff packed `u_sum` (`8 * 960 = 7,680 B`).
+    /// Tight 28-bit/coeff modulus-switched `u_sum` (`8 * 896 = 7,168 B`; 30-bit `7,680 B` when `share_count == 1`).
     #[cbor(key = 1)]
     pub u_sum_packed: ByteBuf,
-    /// Tight 30-bit/coeff packed `v_sum` (`84 * 960 = 80,640 B`).
+    /// Tight 23-bit/coeff modulus-switched `v_sum` (`84 * 736 = 61,824 B`; 30-bit `80,640 B` when `share_count == 1`).
     #[cbor(key = 2)]
     pub v_sum_packed: ByteBuf,
     /// Number of encrypted shares summed (`1..=31`).

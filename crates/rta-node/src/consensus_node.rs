@@ -128,7 +128,7 @@ mod scheduling;
 
 /// Maximum user transactions considered in a single Simplex block proposal (`RFC-004` §5.2).
 pub const MAX_PROPOSAL_USER_TXS: usize = 1_024;
-/// One serialized 40,576-byte KEM, encrypted seed, scope and CBOR framing.
+/// One serialized 36,544-byte KEM, encrypted seed, scope and CBOR framing.
 const BEACON_SEED_WIRE_RESERVE_BYTES: usize = 42 * 1024;
 
 /// Maximum `SystemOp::Threshold` commands considered in a single Simplex block proposal.

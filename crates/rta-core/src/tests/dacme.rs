@@ -480,6 +480,54 @@ fn test_http_acme_dacme_filters_by_dacme_attestor_pks_and_fails_closed() {
         assert_eq!(st.nonce_order, order_before);
     }
 
+    // Reusing the `Idempotency-Key` of a `Failed` job with DIFFERENT derivation parameters MUST
+    // return `409 VETKD_IDEMPOTENCY_KEY_CONFLICT` without wiping the recorded `Failed` poll entry!
+    let failed_idem_key = "idem-failed-conflict-001";
+    let failed_idem_req_id = {
+        use sha3::Digest;
+        let mut h = sha3::Sha3_256::new();
+        h.update(b"QTN-VETKD-HTTP-IDEMKEY-V1|");
+        h.update(aid.as_bytes());
+        h.update((failed_idem_key.len() as u64).to_le_bytes());
+        h.update(failed_idem_key.as_bytes());
+        let d: [u8; 32] = h.finalize().into();
+        hex::encode(d)
+    };
+    {
+        let mut st = shared_st.lock().unwrap();
+        st.vetkd_http_jobs.entries.insert(
+            failed_idem_req_id.clone(),
+            crate::acme_server::VetKdHttpJobEntry {
+                account_id: aid,
+                fingerprint: [0xCD; 32],
+                status: crate::acme_server::VetKdHttpJobStatus::Failed {
+                    code: 503,
+                    kind: "urn:ietf:params:acme:error:serverInternal",
+                    detail: "VETKD_CLUSTER_TIMEOUT: prior failed attempt".into(),
+                },
+            },
+        );
+    }
+    let (cf_conf, _, bf_conf) = http_req_headers(
+        "POST",
+        "/pki/vetkd/derive",
+        &[("Idempotency-Key", failed_idem_key)],
+        &sign_jws("/pki/vetkd/derive", Some(&kid), Some(&vbody_conflict)),
+    );
+    assert_eq!(
+        cf_conf, 409,
+        "conflicting reuse of Failed Idempotency-Key must fail 409: {bf_conf}"
+    );
+    assert!(bf_conf.contains("VETKD_IDEMPOTENCY_KEY_CONFLICT"), "{bf_conf}");
+    let (cf_still, _, bf_still) = http_req_headers(
+        "GET",
+        &format!("/pki/vetkd/derive/{failed_idem_req_id}"),
+        &[],
+        b"",
+    );
+    assert_eq!(cf_still, 503, "Failed entry must survive conflicting POST: {bf_still}");
+    assert!(bf_still.contains("prior failed attempt"), "{bf_still}");
+
     {
         let mut st = shared_st.lock().unwrap();
         st.next_vetkd_session = crate::p2p_node::VETKD_BASE_SESSION_LIMIT;

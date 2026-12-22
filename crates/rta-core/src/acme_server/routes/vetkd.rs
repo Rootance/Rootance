@@ -422,8 +422,8 @@ pub(in crate::acme_server) fn derive(
         let prefer_async = wants_async_vetkd_derive(req);
         let poll_url = format!("/pki/vetkd/derive/{request_id}");
 
-        // A failed job stays readable by polling until the same request is submitted again.
-        st.vetkd_http_jobs.forget_failed(&request_id);
+        // A failed job stays readable by polling until the exact same request is submitted again;
+        // reusing its Idempotency-Key with different parameters still returns 409 Conflict.
         if let Some(existing) = st.vetkd_http_jobs.entries.get(&request_id) {
             if existing.account_id != acct.account_id || existing.fingerprint != fingerprint {
                 send_acme_problem(
@@ -502,7 +502,9 @@ pub(in crate::acme_server) fn derive(
                     }
                     return;
                 }
-                VetKdHttpJobStatus::Failed { .. } => unreachable!("forgotten above"),
+                VetKdHttpJobStatus::Failed { .. } => {
+                    st.vetkd_http_jobs.forget_failed(&request_id);
+                }
             }
         }
 

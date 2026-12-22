@@ -653,6 +653,85 @@ fn disconnected_worker_preserves_staged_dispute_and_per_master_proposal_tags() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn take_preparation_skips_non_matching_front_slot_and_queues_orphan_cleanup() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let batch_digest = Id::new([0x7A; 32]);
+    let old_digest = Id::new([0x33; 32]);
+    let cancels = Arc::new(AtomicUsize::new(0));
+    let mut workers = Workers::new();
+    for node in 1..=4 {
+        let cancels_ref = cancels.clone();
+        workers.insert(
+            node,
+            DriverWorker::mock(move |job| match job {
+                Job::PrepareSampleG { signers, seq, .. } if signers.is_empty() => {
+                    assert_eq!(seq, 2);
+                    cancels_ref.fetch_add(1, Ordering::SeqCst);
+                    Ok(Reply::SampleGPreparation { prepared: None })
+                }
+                Job::PrepareSampleG { signers, seq, batch } => {
+                    assert_eq!((signers.as_slice(), seq, batch), (&[1, 2, 3, 4][..], 2, 2));
+                    Ok(Reply::SampleGPreparation {
+                        prepared: Some(batch_digest),
+                    })
+                }
+                _ => panic!("unexpected worker job"),
+            }),
+        );
+    }
+
+    let grp_123: Vec<_> = [1u32, 2, 3]
+        .into_iter()
+        .map(|id| (id, workers[&id].child.id()))
+        .collect();
+    let grp_all: Vec<_> = [1u32, 2, 3, 4]
+        .into_iter()
+        .map(|id| (id, workers[&id].child.id()))
+        .collect();
+
+    let mut health = VetKdHealth::default();
+    // Front ready slot covers `[1, 2, 3]` only; trailing in-flight batch (`seq = 2, batch = 2`) covers `[1, 2, 3, 4]`.
+    health.warm.push_back(WarmSampleGSlot {
+        group: grp_123,
+        seq: 1,
+        batch: 1,
+        digest: Some(old_digest),
+    });
+    health.warm.push_back(WarmSampleGSlot {
+        group: grp_all,
+        seq: 2,
+        batch: 2,
+        digest: None,
+    });
+
+    // Requesting `[1, 2, 4]` MUST return slot 0 of `seq = 2` (NOT `old_digest` at the front of `warm`!).
+    let expected_s0 = Id::new(rta_core::mp12_mpc::sample_g_batch_slot_digest(*batch_digest, 0));
+    let expected_s1 = Id::new(rta_core::mp12_mpc::sample_g_batch_slot_digest(*batch_digest, 1));
+    assert_eq!(
+        health.take_preparation(&mut workers, &[1, 2, 4]),
+        Some(expected_s0)
+    );
+    assert!(
+        health.orphaned.is_empty(),
+        "seq = 2 still has slot 1 remaining in warm"
+    );
+
+    // Consuming the final slot of `seq = 2` on a 3-of-4 subset queues 1 deduplicated orphan cancel
+    // for `seq = 2` so non-participating workers drop their leftover slots on the next `precompute`,
+    // while `old_digest` (`seq = 1`, `[1, 2, 3]`) remains intact at the front!
+    assert_eq!(
+        health.take_preparation(&mut workers, &[2, 3, 4]),
+        Some(expected_s1)
+    );
+    assert_eq!(health.orphaned.len(), 1);
+    assert_eq!(health.orphaned[0].seq, 2);
+    assert_eq!(
+        health.take_preparation(&mut workers, &[1, 2, 3]),
+        Some(old_digest)
+    );
+}
+
 #[cfg(feature = "simulation")]
 #[test]
 fn mpc_self_test_profile_p2_3_of_5_passes() {

@@ -220,7 +220,7 @@ impl VetKdEnvelope {
     }
 
     /// Verify exact RFC 8949 canonical CBOR layout without re-allocating or copying
-    /// `kem_packed` (`40.6 KiB`) or arbitrarily large `encrypted_payload`.
+    /// `kem_packed` (`36.5 KiB`) or arbitrarily large `encrypted_payload`.
     fn matches_canonical_wire(&self, bytes: &[u8]) -> Result<bool, String> {
         let mut head = Vec::with_capacity(128 + self.chain_id.len() + self.identity.len());
         head.push(0xa9); // 9-entry map

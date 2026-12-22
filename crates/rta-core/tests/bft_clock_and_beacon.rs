@@ -2,7 +2,7 @@
 //! 1. Simplex BFT bounded monotonic wall-clock (`wall_slot_emission_slots`, `0`-emission burst blocks)
 //!    & physical wall-clock unbonding cooldown (`unbond_unlock_unix_ms`).
 //! 2. Stateless-seed `RANDAO` (`FastBeacon`, `INVALID_RANDAO_REVEAL`, `replay_simplex_block`).
-//! 3. `PQ-vetKD` public transport keypair (`tpk_pub`), compact 22-bit `PackedVetKdIdentityKeyV3`,
+//! 3. `PQ-vetKD` public transport keypair (`tpk_pub`), compact 20-bit `PackedVetKdIdentityKeyV3`,
 //!    subset-invariant `StrongBeacon` resolution, garbage-ciphertext slashing (`100 bps`),
 //!    immediate `NS_BEACON_BUF` deletion + `V8StateProof` exclusion, `TimeLockUnixSec`, and PQ TSA.
 
