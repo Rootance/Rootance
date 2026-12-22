@@ -1291,7 +1291,8 @@ impl VetKdHealth {
         }
     }
 
-    fn prune_stale_workers(&mut self, workers: &Workers) {
+    fn prune_stale_workers(&mut self, workers: &Workers, min_alive: usize) {
+        let min_alive = min_alive.max(3);
         self.warm.retain(|slot| {
             let alive = slot
                 .group
@@ -1299,17 +1300,39 @@ impl VetKdHealth {
                 .filter(|&&(id, pid)| workers.get(&id).is_some_and(|w| w.child.id() == pid))
                 .count();
             // An in-flight ceremony requires all its participants; an already-finished
-            // `(m, f)` slot remains usable by any surviving `t`-subset (`alive >= 3`)!
+            // `(m, f)` slot remains usable by any surviving `t`-subset (`alive >= min_alive`).
             let keep = if slot.digest.is_none() {
                 alive == slot.group.len()
             } else {
-                alive >= 3
+                alive >= min_alive
             };
             if !keep {
                 Self::push_orphan_unique(&mut self.orphaned, slot);
             }
             keep
         });
+    }
+
+    /// Conservative upper bound on warm `SampleG` slots currently held on worker `id`.
+    /// A committee-wide batch (`group.len() > threshold`) can keep its full `batch` width
+    /// resident on non-participating workers until every slot of `seq` is consumed and cancelled.
+    fn worker_held_warm_slots(&self, id: u32, threshold: usize) -> usize {
+        let mut by_seq: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
+        for slot in &self.warm {
+            if !slot.group.iter().any(|&(gid, _)| gid == id) {
+                continue;
+            }
+            let entry = by_seq.entry(slot.seq).or_insert_with(|| {
+                let full = (slot.batch.max(1) as usize)
+                    .min(rta_core::mp12_mpc::DEFAULT_SAMPLE_G_BATCH_SIZE);
+                (if slot.group.len() > threshold { full } else { 0 }, 0)
+            });
+            entry.1 += 1;
+        }
+        by_seq
+            .values()
+            .map(|&(floor, remaining)| floor.max(remaining))
+            .sum()
     }
 
     fn cancel_slot(workers: &mut Workers, slot: &WarmSampleGSlot) {
@@ -1375,7 +1398,7 @@ impl VetKdHealth {
         eligible: &impl Fn(u32) -> bool,
     ) -> Option<Vec<u32>> {
         self.excluded.retain(|_, until| *until > Instant::now());
-        self.prune_stale_workers(workers);
+        self.prune_stale_workers(workers, threshold);
         self.warm.iter().find_map(|slot| {
             if slot.digest.is_none() || slot.group.len() < threshold {
                 return None;
@@ -1431,8 +1454,9 @@ impl VetKdHealth {
         ids: &[u32],
         seq: u64,
         batch: u32,
+        fetch_hint: bool,
     ) -> Result<Option<Id>, String> {
-        let hint = self.fetch_proof_bundle(0);
+        let hint = fetch_hint.then(|| self.fetch_proof_bundle(0)).flatten();
         let replies = exchange_with_bundle(
             workers,
             ids,
@@ -1473,7 +1497,7 @@ impl VetKdHealth {
     fn preparation_failed(&mut self, workers: &mut Workers, threshold: usize, error: String) {
         self.cancel_unfinished(workers);
         let now = Instant::now();
-        self.prune_stale_workers(workers);
+        self.prune_stale_workers(workers, threshold);
         self.warm.retain(|slot| {
             let usable = if slot.digest.is_none() {
                 slot.group
@@ -1500,14 +1524,24 @@ impl VetKdHealth {
         eprintln!("[driver] SampleG preparation failed, retry in {delay}s: {error}");
     }
 
-    fn precompute(&mut self, workers: &mut Workers, threshold: usize) {
-        self.prune_stale_workers(workers);
+    fn precompute(
+        &mut self,
+        workers: &mut Workers,
+        threshold: usize,
+        roster: Option<&BTreeSet<u32>>,
+    ) {
+        self.prune_stale_workers(workers, threshold);
         // Free the workers' bounded queue before preparing anything new.
         for slot in std::mem::take(&mut self.orphaned) {
             Self::cancel_slot(workers, &slot);
         }
+        let eligible: Vec<u32> = workers
+            .keys()
+            .copied()
+            .filter(|id| roster.is_none_or(|r| r.contains(id)))
+            .collect();
         if threshold < 3
-            || workers.len() < threshold
+            || eligible.len() < threshold
             || self.next_prepare.is_some_and(|t| Instant::now() < t)
         {
             return;
@@ -1518,7 +1552,7 @@ impl VetKdHealth {
             let seq = self.warm[idx].seq;
             let batch = self.warm[idx].batch;
             self.next_prepare = Some(Instant::now() + Duration::from_millis(150));
-            match self.poll_preparation(workers, &ids, seq, batch) {
+            match self.poll_preparation(workers, &ids, seq, batch, false) {
                 Ok(Some(d)) => self.expand_completed_batch(group, seq, batch, d),
                 Ok(None) => {}
                 Err(e) => self.preparation_failed(workers, threshold, e),
@@ -1536,15 +1570,15 @@ impl VetKdHealth {
         }
         let ids = if self.upstream.is_some() {
             // Committee-wide `(m, f)` subset-independent batch preparation across ALL healthy live
-            // workers (`threshold <= m <= n`), serving all `C(m, threshold)` online subsets!
+            // roster workers (`threshold <= m <= n`), serving all `C(m, threshold)` online subsets.
             self.excluded.retain(|_, until| *until > Instant::now());
-            let mut healthy: Vec<u32> = workers
-                .keys()
+            let mut healthy: Vec<u32> = eligible
+                .iter()
                 .copied()
                 .filter(|id| !self.excluded.contains_key(id))
                 .collect();
             if healthy.len() < threshold {
-                let mut all = self.candidates(workers.keys().copied(), threshold, self.subset_cursor);
+                let mut all = self.candidates(eligible.iter().copied(), threshold, self.subset_cursor);
                 all.truncate(threshold);
                 all.sort_unstable();
                 healthy = all;
@@ -1553,11 +1587,11 @@ impl VetKdHealth {
             }
             healthy
         } else {
-            let span = workers.len().max(1);
+            let span = eligible.len().max(1);
             let mut chosen_ids = None;
             for step in 0..span {
                 let attempt = self.subset_cursor.wrapping_add(step);
-                let mut ids = self.candidates(workers.keys().copied(), threshold, attempt);
+                let mut ids = self.candidates(eligible.iter().copied(), threshold, attempt);
                 ids.truncate(threshold);
                 ids.sort_unstable();
                 let already_warm = self.warm.iter().any(|s| {
@@ -1578,6 +1612,11 @@ impl VetKdHealth {
             };
             ids
         };
+        if ids.iter().any(|&id| {
+            self.worker_held_warm_slots(id, threshold) + effective_width > MAX_WARM_SAMPLE_G_SLOTS
+        }) {
+            return;
+        }
         let group: Vec<_> = ids
             .iter()
             .map(|&id| (id, workers[&id].child.id()))
@@ -1591,7 +1630,7 @@ impl VetKdHealth {
             digest: None,
         });
         self.next_prepare = Some(Instant::now() + Duration::from_millis(150));
-        match self.poll_preparation(workers, &ids, seq, batch) {
+        match self.poll_preparation(workers, &ids, seq, batch, true) {
             Ok(Some(d)) => self.expand_completed_batch(group, seq, batch, d),
             Ok(None) => {}
             Err(e) => self.preparation_failed(workers, threshold, e),
@@ -1609,7 +1648,7 @@ impl VetKdHealth {
     /// Consume an already-ready warm slot whose `group` is a superset of `signers` (`S ⊆ group`),
     /// or query a matching in-flight slot once without waiting for unfinished sampling.
     fn take_preparation(&mut self, workers: &mut Workers, signers: &[u32]) -> Option<Id> {
-        self.prune_stale_workers(workers);
+        self.prune_stale_workers(workers, signers.len());
         let covers = |group: &[(u32, u32)]| {
             group.len() >= signers.len()
                 && signers.iter().all(|&id| {
@@ -1633,7 +1672,7 @@ impl VetKdHealth {
                 return None;
             }
             let poll_ids: Vec<u32> = slot.group.iter().map(|&(id, _)| id).collect();
-            match self.poll_preparation(workers, &poll_ids, slot.seq, slot.batch) {
+            match self.poll_preparation(workers, &poll_ids, slot.seq, slot.batch, false) {
                 Ok(Some(d)) => {
                     let completed_seq = slot.seq;
                     self.expand_completed_batch(slot.group, completed_seq, slot.batch, d);
@@ -3225,7 +3264,7 @@ fn run_autonomous_order_driver(
                                 beacon_submit_path,
                             );
                             if remaining > 0 || !any_master_exhausted {
-                                health.precompute(&mut workers, threshold);
+                                health.precompute(&mut workers, threshold, Some(&confirmed_roster));
                             }
                         }
                     }

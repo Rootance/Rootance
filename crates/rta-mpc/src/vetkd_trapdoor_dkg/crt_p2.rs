@@ -1487,12 +1487,12 @@ fn trunc_signed_statistical_p2<C: TrapdoorMpcChannel>(
     let my_pos = ids.iter().position(|&id| id == ch.local_id()).unwrap();
     let num_dealers = (f_priv + 1).min(ids.len());
 
-    // 1. Deal `m * k` boolean `r_lo` bits (`b(1-b) == 0` verified) + `m + 140` `r_hi_scaled = 2^k * r_hi` scalars:
+    // 1. Deal `m * k` boolean `r_lo` bits (`deg <= f_priv` and `b(1-b) == 0` verified) + `m + 140` unscaled `r_hi` scalars:
     let lo_bits_len = m * k;
     let hi_total_len = m + ACTIVE_STAT_LANES;
     let r_hi_bits = 104 - shift_k; // `2^k * r_hi in [0, 2^104)` -> `< 2^{-44}` statistical hiding on `|x| < 2^60`
 
-    let (my_lo_bits, my_hi_vals, mut my_r_hi_unscaled) = if my_pos < num_dealers {
+    let (my_lo_bits, my_hi_vals) = if my_pos < num_dealers {
         let mut lb = Zeroizing::new(Vec::with_capacity(lo_bits_len));
         let mut word = 0u64;
         for idx in 0..lo_bits_len {
@@ -1501,23 +1501,18 @@ fn trunc_signed_statistical_p2<C: TrapdoorMpcChannel>(
             }
             lb.push(Fp2::from_u64((word >> (idx % 64)) & 1));
         }
-        let mut hv_scaled = Zeroizing::new(Vec::with_capacity(hi_total_len));
-        let mut hv_raw = Zeroizing::new(Vec::with_capacity(m));
+        let mut hv = Zeroizing::new(Vec::with_capacity(hi_total_len));
         for _ in 0..m {
-            let r_hi = sample_bits_p2(ch.rng_mut(), r_hi_bits);
-            hv_scaled.push(r_hi.shl_bits(shift_k));
-            hv_raw.push(r_hi);
+            hv.push(sample_bits_p2(ch.rng_mut(), r_hi_bits));
         }
         for _ in 0..ACTIVE_STAT_LANES {
-            // `164 - k`-bit sacrificial mask scaled by `2^k` (`in [0, 2^164)`, `< 2^{-44}` hiding on `m * 2^104 < 2^120`!)
-            let sac_hi = sample_bits_p2(ch.rng_mut(), 164 - shift_k);
-            hv_scaled.push(sac_hi.shl_bits(shift_k));
+            // `164 - k`-bit sacrificial mask (`2^k * sac_hi in [0, 2^164)`, `< 2^{-44}` hiding on `m * 2^104 < 2^120`!)
+            hv.push(sample_bits_p2(ch.rng_mut(), 164 - shift_k));
         }
-        (Some(lb), Some(hv_scaled), Some(hv_raw))
+        (Some(lb), Some(hv))
     } else {
-        (None, None, None)
+        (None, None)
     };
-    let _ = &mut my_r_hi_unscaled;
 
     let dealt_lo = p2_deal_dealer_secrets(
         ch,
@@ -1528,39 +1523,38 @@ fn trunc_signed_statistical_p2<C: TrapdoorMpcChannel>(
         my_lo_bits.as_deref().map(|v| v.as_slice()),
         true,
     )?;
-    // Deal `r_hi` (unscaled!) so verifiers compute `2^k * [r_hi]` locally and avoid any misalignment between `2^k r_hi` and `r_hi`!
-    let my_hi_unscaled_with_sac = my_hi_vals.as_ref().map(|scaled| {
-        let mut v = Zeroizing::new(Vec::with_capacity(hi_total_len));
-        for x in scaled.iter() {
-            v.push(x.shr_bits(shift_k));
-        }
-        v
-    });
+    // Deal `r_hi` unscaled so verifiers compute `2^k * [r_hi]` locally and avoid any misalignment between `2^k r_hi` and `r_hi`.
     let dealt_hi = p2_deal_dealer_secrets(
         ch,
         96,
         f_priv,
         num_dealers,
         hi_total_len,
-        my_hi_unscaled_with_sac.as_deref().map(|v| v.as_slice()),
+        my_hi_vals.as_deref().map(|v| v.as_slice()),
         false,
     )?;
 
     // 2. Active verification (`0` Beaver gates):
-    //    (a) `b(1 - b) == 0` on all `dealt_lo` bits at degree `2 * f_priv` (`< 2^{-740}` soundness).
+    //    (a) `dealt_lo` has Shamir degree `<= f_priv` (`< 2^{-370}` soundness, 0 leakage) AND
+    //        `b(1 - b) == 0` at degree `2 * f_priv` (`< 2^{-740}` soundness).
     //    (b) `140`-lane binary-challenge interval check `< 2^(165 - k)` on `dealt_hi` at degree `f_priv` (`< 2^{-140}` soundness).
+    let mut deg_lo = p2_random_shares(ch, 110, f_priv, f_priv, 2)?;
     let mut z_bool = p2_zero_shares(ch, 97, 2 * f_priv, f_priv, 4)?;
     let coin = channel_coin_toss(ch, b"P2-STAT-TRUNC-ACTIVE-CHECK-V1")?;
     let mut v_rng = ChaCha20Rng::from_seed(coin);
 
-    for check in z_bool.iter_mut() {
-        for d in 0..num_dealers {
-            for &bp in dealt_lo[d].iter() {
-                let err = bp.mul(bp).sub(bp);
+    for d in 0..num_dealers {
+        for &bp in dealt_lo[d].iter() {
+            let err = bp.mul(bp).sub(bp);
+            for check in z_bool.iter_mut() {
                 *check = check.add(sample_p2_det(&mut v_rng).mul(err));
+            }
+            for lane in deg_lo.iter_mut() {
+                *lane = lane.add(sample_p2_det(&mut v_rng).mul(bp));
             }
         }
     }
+    let _ = p2_open_degree_checked(ch, 111, f_priv, &deg_lo)?;
     if p2_open_degree_checked(ch, 98, 2 * f_priv, &z_bool)?
         .iter()
         .any(|&v| v != Fp2::ZERO)
@@ -1601,10 +1595,7 @@ fn trunc_signed_statistical_p2<C: TrapdoorMpcChannel>(
     // 3. Linearly mask and open `C_i = x_i + 2^182 - ((num_dealers - 1) * 2^{k-1}) + \sum_d (2^k r_{d,i,hi} + r_{d,i,lo})`:
     let bias = Fp2::from_pow2(182);
     let bias_shifted = Fp2::from_pow2(182 - shift_k);
-    // Center the sum of `num_dealers` uniform `[0, 2^k)` variables around `+2^{k-1}` for zero-mean rounding!
-    let center_sub = Fp2::from_u64(((num_dealers - 1) as u64) << (shift_k - 1)). shr_bits(0);
-    // Note: for `shift_k <= 40` and `num_dealers <= 11`, `((num_dealers - 1) << (shift_k - 1)) < 2^44` fits in `u64`!
-    let _ = center_sub;
+    // Center the sum of `num_dealers` uniform `[0, 2^k)` variables around `+2^{k-1}` for zero-mean rounding.
     let center_offset = Fp2::from_u128(((num_dealers.saturating_sub(1)) as u128) << (shift_k - 1));
     let two_pow_k = Fp2::from_pow2(shift_k);
     let pow2_lo: Vec<Fp2> = (0..k).map(|b| Fp2::from_pow2(b as u32)).collect();
@@ -2170,5 +2161,94 @@ mod tests {
             max_diff <= 6,
             "CRT statistical [L_R] Q2 drift {max_diff} exceeds 6 Q2 units (1.5 integer units)"
         );
+    }
+
+    #[test]
+    fn trunc_signed_statistical_rejects_high_degree_boolean_lo_shares() {
+        // In a 3-of-4 (`deg = 2, f_priv = 1`) committee, a corrupt dealer can deal a degree-2
+        // polynomial `P(X) = -1/2 * (X - 1)(X - 4)` whose evaluations at `[1, 2, 3, 4]` are
+        // `[0, 1, 1, 0]` (`b(1 - b) == 0` at every party!) while `P(0) = -2 mod P_2`.
+        // The `deg_lo` degree-`f_priv` check MUST reject this before `c_shares` opens.
+        struct CorruptLoDealer<C> {
+            inner: C,
+        }
+        impl<C: TrapdoorMpcChannel> TrapdoorMpcChannel for CorruptLoDealer<C> {
+            fn local_id(&self) -> NodeId {
+                self.inner.local_id()
+            }
+            fn member_ids(&self) -> &[NodeId] {
+                self.inner.member_ids()
+            }
+            fn rng_mut(&mut self) -> &mut ChaCha20Rng {
+                self.inner.rng_mut()
+            }
+            fn transcript_binding(&self) -> ([u8; 32], u64) {
+                self.inner.transcript_binding()
+            }
+            fn exchange_private(
+                &mut self,
+                phase: u8,
+                mut out: Vec<Zeroizing<Vec<u8>>>,
+            ) -> Result<Vec<Zeroizing<Vec<u8>>>, String> {
+                if phase == 95 && out.len() == 4 {
+                    for (dst, bit) in [(1usize, Fp2::ONE), (2, Fp2::ONE), (3, Fp2::ZERO)] {
+                        let count = out[dst].len() / 24;
+                        let mut vals = decode_p2_slice(&out[dst], count)?;
+                        vals[0] = bit;
+                        out[dst] = encode_p2_slice(&vals);
+                    }
+                }
+                self.inner.exchange_private(phase, out)
+            }
+            fn broadcast_public(
+                &mut self,
+                phase: u8,
+                payload: &[u8],
+            ) -> Result<Vec<Vec<u8>>, String> {
+                self.inner.broadcast_public(phase, payload)
+            }
+        }
+
+        let mut rng = ChaCha20Rng::seed_from_u64(0xB001_DE91);
+        let ids = [1u32, 2, 3, 4];
+        let mut peer_ids = BTreeMap::new();
+        for &id in &ids {
+            let mut ds = [0u8; 32];
+            let mut ks = [0u8; 64];
+            rng.fill(&mut ds);
+            rng.fill(&mut ks);
+            peer_ids.insert(id, MpcPeerPrivateIdentity::from_seeds(id, &ds, &ks));
+        }
+        let eps =
+            build_scoped_aead_endpoints("crt-trunc-deg-test", 1, [0x77; 32], &peer_ids, &mut rng)
+                .unwrap();
+        let results: BTreeMap<NodeId, Result<Zeroizing<Vec<Fp2>>, String>> =
+            std::thread::scope(|s| {
+                let handles: Vec<_> = eps
+                    .into_iter()
+                    .map(|(id, mut ep)| {
+                        s.spawn(move || {
+                            let xs = [Fp2::from_u64(1024)];
+                            let res = if id == 1 {
+                                let mut corrupt = CorruptLoDealer { inner: ep };
+                                trunc_signed_statistical_p2(&mut corrupt, 2, 1, &xs, 10)
+                            } else {
+                                trunc_signed_statistical_p2(&mut ep, 2, 1, &xs, 10)
+                            };
+                            (id, res)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+        for &id in &[2u32, 3, 4] {
+            let err = results[&id]
+                .as_ref()
+                .expect_err("honest party must reject degree-2 dealt_lo polynomial");
+            assert!(
+                err.contains("INCONSISTENT_DEGREE_1_P2_OPENING_AT_MEMBER_"),
+                "unexpected error on honest member {id}: {err}"
+            );
+        }
     }
 }

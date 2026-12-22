@@ -264,7 +264,7 @@ fn orders_harvest_preparation_once_and_cancel_unfinished_or_changed_groups() {
         );
     }
     let mut health = VetKdHealth::default();
-    health.precompute(&mut workers, 3);
+    health.precompute(&mut workers, 3, None);
     assert!(health.latest_prepared().is_none());
     mode.store(1, Ordering::SeqCst);
     assert_eq!(
@@ -276,7 +276,7 @@ fn orders_harvest_preparation_once_and_cancel_unfinished_or_changed_groups() {
     assert_eq!(cancelled.load(Ordering::SeqCst), 0);
 
     health.next_prepare = None;
-    health.precompute(&mut workers, 4);
+    health.precompute(&mut workers, 4, None);
     assert_eq!(
         health.take_preparation(&mut workers, &[1, 2, 3, 4]),
         Some(digest)
@@ -286,7 +286,7 @@ fn orders_harvest_preparation_once_and_cancel_unfinished_or_changed_groups() {
     for ids in [[1, 2, 3], [1, 2, 4]] {
         health.next_prepare = None;
         health.subset_cursor = 0;
-        health.precompute(&mut workers, 3);
+        health.precompute(&mut workers, 3, None);
         assert_eq!(health.take_preparation(&mut workers, &ids), None);
         assert!(!health.has_inflight_preparation());
     }
@@ -297,11 +297,11 @@ fn orders_harvest_preparation_once_and_cancel_unfinished_or_changed_groups() {
     mode.store(2, Ordering::SeqCst);
     health.next_prepare = None;
     health.subset_cursor = 0;
-    health.precompute(&mut workers, 3);
+    health.precompute(&mut workers, 3, None);
     assert_eq!(health.excluded.keys().copied().collect::<Vec<_>>(), vec![2]);
     assert!(health.next_prepare.unwrap() <= Instant::now() + Duration::from_secs(2));
     health.next_prepare = None;
-    health.precompute(&mut workers, 3);
+    health.precompute(&mut workers, 3, None);
     assert_eq!(health.latest_prepared(), Some(digest));
 
     let mut pool = PoolScheduler::default();
@@ -730,6 +730,101 @@ fn take_preparation_skips_non_matching_front_slot_and_queues_orphan_cleanup() {
         health.take_preparation(&mut workers, &[1, 2, 3]),
         Some(old_digest)
     );
+}
+
+#[test]
+fn warm_sample_g_enforces_roster_threshold_pruning_and_per_worker_cap() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let launched = Arc::new(AtomicUsize::new(0));
+    let mut workers = Workers::new();
+    for node in 1..=5 {
+        let launched_ref = launched.clone();
+        workers.insert(
+            node,
+            DriverWorker::mock(move |job| match job {
+                Job::PrepareSampleG { signers, batch, .. } if !signers.is_empty() => {
+                    assert_eq!(signers, vec![1, 2, 3, 4], "non-roster worker 5 must be excluded");
+                    assert_eq!(
+                        batch,
+                        rta_core::mp12_mpc::DEFAULT_SAMPLE_G_BATCH_SIZE as u32
+                    );
+                    launched_ref.fetch_add(1, Ordering::SeqCst);
+                    Ok(Reply::SampleGPreparation { prepared: None })
+                }
+                Job::PrepareSampleG { signers, .. } if signers.is_empty() => {
+                    Ok(Reply::SampleGPreparation { prepared: None })
+                }
+                _ => panic!("unexpected worker job"),
+            }),
+        );
+    }
+
+    // 1. `prune_stale_workers` must use `threshold` (4), NOT hardcoded `3`:
+    //    when 2 of 5 members restart (`alive = 3 < 4`), the slot must be pruned and orphaned.
+    let mut health = VetKdHealth::default();
+    let grp_stale: Vec<_> = (1..=5u32)
+        .map(|id| {
+            let pid = if id <= 3 { workers[&id].child.id() } else { 0 };
+            (id, pid)
+        })
+        .collect();
+    health.warm.push_back(WarmSampleGSlot {
+        group: grp_stale,
+        seq: 1,
+        batch: 8,
+        digest: Some(Id::new([0x11; 32])),
+    });
+    health.prune_stale_workers(&workers, 4);
+    assert!(health.warm.is_empty(), "slot with 3 < 4 alive members must be pruned");
+    assert_eq!(health.orphaned.len(), 1);
+    health.orphaned.clear();
+
+    // 2. Per-worker cap: `warm.len() == 24` (`24 + 8 <= 32`) MUST NOT start a new `batch = 8`
+    //    committee-wide batch when worker 3 still holds `4` (`[1,2,3]`) + `8 + 8 + 8` (`[1,2,3,4]`)
+    //    = `28` slots (`28 + 8 = 36 > 32`).
+    let grp_123: Vec<_> = [1u32, 2, 3]
+        .into_iter()
+        .map(|id| (id, workers[&id].child.id()))
+        .collect();
+    let grp_1234: Vec<_> = [1u32, 2, 3, 4]
+        .into_iter()
+        .map(|id| (id, workers[&id].child.id()))
+        .collect();
+    let roster: BTreeSet<u32> = [1, 2, 3, 4].into_iter().collect();
+    health.upstream = Some("127.0.0.1:9".into());
+    for i in 0..4u8 {
+        health.warm.push_back(WarmSampleGSlot {
+            group: grp_123.clone(),
+            seq: 10,
+            batch: 8,
+            digest: Some(Id::new([0x20 + i; 32])),
+        });
+    }
+    for (seq, rem) in [(11u64, 4u8), (12, 8), (13, 8)] {
+        for i in 0..rem {
+            health.warm.push_back(WarmSampleGSlot {
+                group: grp_1234.clone(),
+                seq,
+                batch: 8,
+                digest: Some(Id::new([0x40 + i; 32])),
+            });
+        }
+    }
+    assert_eq!(health.warm.len(), 24);
+    assert_eq!(health.worker_held_warm_slots(3, 3), 28);
+    health.precompute(&mut workers, 3, Some(&roster));
+    assert_eq!(
+        launched.load(Ordering::SeqCst),
+        0,
+        "must not start a new batch that would evict worker 3's warm queue"
+    );
+
+    // 3. Once `seq = 10` is cleared (`worker_held = 24`, `24 + 8 <= 32`), committee-wide
+    //    `precompute` launches strictly on `confirmed_roster = {1, 2, 3, 4}` (excluding worker 5).
+    health.warm.retain(|s| s.seq != 10);
+    health.precompute(&mut workers, 3, Some(&roster));
+    assert_eq!(launched.load(Ordering::SeqCst), 4);
+    assert!(health.has_inflight_preparation());
 }
 
 #[cfg(feature = "simulation")]
