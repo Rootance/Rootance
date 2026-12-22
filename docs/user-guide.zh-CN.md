@@ -524,7 +524,7 @@ sleep 3
 | `iccsa`               | `register` / `rotate` / `get` / `revoke`           | 详见 [§5.1](#51-ai-agent-pq-iccsa-身份凭证全生命周期)                                                |
 | `mtc`                 | `tree-head` / `ca` / `cosigners` / `checkpoint` / `landmarks`（`--cbor`） | 详见 [§5.2](#52-ietf-plants-默克尔树证书与-c2sp-mtc-tlog-离线验签)            |
 | `mtc-verify`          | 带时钟锚定的 12 步 IETF PLANTS 离线校验器          | `--cert <pem> --ca <pem> --cosigners <json>`（或显式 `--allow-unpinned`）                            |
-| `vetkd`               | `keygen-tpk` / `encrypt` / `extract-key` / `recover-key` / `decrypt` / `derive` / `timelock-encrypt` / `timelock-decrypt` | 详见 [§5.3](#53-module-mp12-门限身份加解密)（`--mpk` 离线、`--scope-timelock-utc <secs>`、`--public-tpk`） |
+| `vetkd`               | `keygen-tpk` / `register-tpk` / `reserve-use` / `encrypt` / `extract-key` / `recover-key` / `decrypt` / `derive` / `timelock-encrypt` / `timelock-decrypt` | 详见 [§5.3](#53-module-mp12-门限身份加解密)（`--mpk` 离线、`--scope-timelock-utc <secs>`、`--public-tpk`、`--tpk-id <hex> --tsk <f>`） |
 | `beacon`              | `landmarks` / `get` / `verify` / `tsa` / `tsa-get` / `verify-tsa`（后量子随机信标与可信时间戳） | `landmarks --cbor --trusted-pk validators.json [--out <f>]`、`get [--round R\|--height H] [--cbor] [--known-landmark L]`、`verify --proof <f> [--landmarks <f>]`、`tsa --key <f> --file <f>`、`tsa-get --file <f> [--cbor] [--known-landmark L]` |
 | `verify`              | 离线密码学校验：`cert` / `mtc` / `account-proof` / `timestamp-token` | `--cert`/`--issuer`、`--cert --ca --cosigners`、`--id`/`--proof` 或 `--token <f> [--file <f>] [--trusted-pk <f>]` |
 
@@ -602,7 +602,7 @@ sleep 3
 
 用 `threshold status --delivery-out delivery.json` 保存已核验的交付证明。换届后，`vetkd recover-key --delivery delivery.json` 按回执里的执行届次恢复。两步都要提供 `--validator-keys`、`--chain-id` 和 `--call-id`，并安装同版本的本地 `rta-validator`。精确秒 UTC 加密也应传入 `--master-record`，以便在写盘前检查有效范围。
 
-使用加密时的原始认证主公钥。对私密作用域，妥善保存 `vetkd keygen-tpk` 生成的传输私钥，只提交对应公钥。Simplex 网关接受 `vetkd request-key` 签署的交易。公共 UTC 时间锁使用 `--scope-timelock-utc` 和 `--public-tpk`。交付后，`timelock-decrypt` 按信封中的主钥和 UTC 秒获取公开密钥。[完整命令与证明校验](pq-vetkd.zh-CN.md)
+使用加密时的原始认证主公钥。对私密作用域，妥善保存 `vetkd keygen-tpk` 生成的传输私钥，只提交对应公钥。启用相应策略后，也可先用 `vetkd register-tpk --key <f> --tpk <tpk.cbor> [--periods 1..12]`（每期 30 天）把公钥登记上链，之后以输出的句柄 `--tpk-id <hex>` 发起提取（`extract-key` 还需 `--tsk <tsk.cbor>`）。`vetkd reserve-use --key <f> --master-key-id <hex> [--periods 1..36] [--from-recovery]` 为该主钥下的下一次私密提取预留一个含 5 次尝试的槽位，限额见 [API 参考](api-reference.md)。Simplex 网关接受 `vetkd request-key` 签署的交易。公共 UTC 时间锁使用 `--scope-timelock-utc` 和 `--public-tpk`。交付后，`timelock-decrypt` 按信封中的主钥和 UTC 秒获取公开密钥。[完整命令与证明校验](pq-vetkd.zh-CN.md)
 
 签名 CBOR 交易提交至 Simplex 网关的 `POST /pki/vetkd/derive`。独立服务器接受创世主钥的 ACME JWS 请求，尚未建立注册目录时会返回目录排除证明。
 
