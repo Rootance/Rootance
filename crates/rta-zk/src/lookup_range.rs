@@ -836,6 +836,14 @@ fn preprocessed_cache() -> &'static RwLock<BTreeMap<(u8, usize), Arc<CachedPrepr
     CACHE.get_or_init(|| RwLock::new(BTreeMap::new()))
 }
 
+/// Keep the active schedule for a parameterized AIR without retaining LDEs for previous sizes.
+pub(crate) fn retain_preprocessed_variant(tags: std::ops::RangeInclusive<u8>, active: u8) {
+    preprocessed_cache()
+        .write()
+        .unwrap()
+        .retain(|&(tag, _), _| tag == active || !tags.contains(&tag));
+}
+
 fn get_or_init_preprocessed(
     air: &dyn LogUpAirInstance,
     log_degree: usize,

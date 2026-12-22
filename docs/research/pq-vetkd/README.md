@@ -4,6 +4,8 @@
 
 This is a reproducible engineering study of the pre-testnet QTN implementation. It includes a conditional honest-decryption bound and a counterexample to enabling the proposed 17-bit suite. It makes no claim of a complete adaptive security proof or external audit.
 
+The implementation table and published data below describe the archived 30-bit ciphertext encoding and its parameters. The current checkout uses 27-bit modulus switching and batched `SampleG` preparation. Reproduce the published results from the pinned revisions below. The current `rounding_study` starts with the production 27-bit ciphertext and measures further rounding.
+
 ## Implementation boundary
 
 | Layer | Available | Remaining work |

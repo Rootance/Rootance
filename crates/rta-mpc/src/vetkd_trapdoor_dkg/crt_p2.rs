@@ -15,7 +15,7 @@
 //! 4. **0-Beaver-gate dual-field projection** `[L_{R, q2}]_{P_2} -> [L_{R, q2}]_Q` (`1` scalar per
 //!    coordinate, verified via `140`-lane `S_Q == S_{P_2} mod Q_MP12`).
 
-use super::channel::sample_mp12_det;
+use super::channel::{channel_invalid_mask_shares, sample_mp12_det};
 use super::*;
 use std::sync::OnceLock;
 
@@ -1324,28 +1324,11 @@ fn lift_bounded_g_from_q_to_p2<C: TrapdoorMpcChannel>(
     let bits_q = &cur_q[0];
     let bits_p2 = &cur_p2[0];
 
-    // 4. Filter `< Q_MP12 - 1` (`!(b_18 & ... & b_29)`) in `F_Q` only:
-    let mut top_cur: Vec<Vec<u32>> = (0..12)
-        .map(|b| (0..cand).map(|i| bits_q[30 * i + 18 + b]).collect())
-        .collect();
-    while top_cur.len() > 1 {
-        let pairs = top_cur.len() / 2;
-        let mut lhs = Vec::with_capacity(pairs * cand);
-        let mut rhs = Vec::with_capacity(pairs * cand);
-        for p in 0..pairs {
-            lhs.extend_from_slice(&top_cur[2 * p]);
-            rhs.extend_from_slice(&top_cur[2 * p + 1]);
-        }
-        let prod = channel_mul_scalars_deg(ch, f_priv, f_priv, &lhs, &rhs)?;
-        let mut next: Vec<Vec<u32>> = prod.chunks_exact(cand).map(|s| s.to_vec()).collect();
-        if top_cur.len() % 2 == 1 {
-            next.push(top_cur.pop().unwrap());
-        }
-        top_cur = next;
-    }
-    let top_flags = channel_open_degree_checked(ch, 91, f_priv, &top_cur[0])?;
+    // 4. Accept every canonical field word, including Q_MP12 - 1, to sample a full-field mask.
+    let invalid = channel_invalid_mask_shares(ch, f_priv, f_priv, bits_q)?;
+    let invalid_flags = channel_open_degree_checked(ch, 91, f_priv, &invalid)?;
     let mut accepted_idx = Vec::with_capacity(m);
-    for (idx, &fl) in top_flags.iter().enumerate() {
+    for (idx, &fl) in invalid_flags.iter().enumerate() {
         if fl > 1 {
             return Err("INVALID_DUAL_TOP12_FLAG".into());
         }

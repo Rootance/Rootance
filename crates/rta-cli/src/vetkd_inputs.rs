@@ -126,11 +126,17 @@ pub(super) fn utc_second(
     Ok(effective)
 }
 
-pub(super) fn parse_tpk_id_hex(raw: &str) -> Result<[u8; 32], String> {
+pub(super) fn registered_tpk_id(args: &[String]) -> Result<Option<[u8; 32]>, String> {
+    let Some(raw) = get_opt_checked(args, "--tpk-id")? else {
+        return Ok(None);
+    };
+    if get_opt_checked(args, "--tpk")?.is_some() || has_flag(args, "--public-tpk") {
+        return Err("choose one transport key".into());
+    }
     let mut tpk_id = [0u8; 32];
     hex::decode_to_slice(raw.trim(), &mut tpk_id)
         .map_err(|_| "expected a 64-char hex --tpk-id".to_string())?;
-    Ok(tpk_id)
+    Ok(Some(tpk_id))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -197,6 +203,30 @@ mod tests {
         run_pq_vetkd_dkg_with_ids,
     };
     use rand::{rngs::StdRng, SeedableRng};
+
+    #[test]
+    fn registered_transport_option_rejects_missing_and_conflicting_values() {
+        let id = hex::encode([7u8; 32]);
+        assert_eq!(registered_tpk_id(&[]).unwrap(), None);
+        assert_eq!(
+            registered_tpk_id(&["--tpk-id".into(), id.clone()]).unwrap(),
+            Some([7; 32])
+        );
+        for args in [
+            vec!["--tpk-id".into()],
+            vec!["--tpk-id=".into()],
+            vec!["--tpk-id".into(), "ab".into()],
+            vec![
+                "--tpk-id".into(),
+                id.clone(),
+                "--tpk".into(),
+                "tpk.cbor".into(),
+            ],
+            vec!["--tpk-id".into(), id, "--public-tpk".into()],
+        ] {
+            assert!(registered_tpk_id(&args).is_err());
+        }
+    }
 
     #[test]
     fn qvsp_cli_binds_the_app_namespace_and_preserves_dependency_order() {

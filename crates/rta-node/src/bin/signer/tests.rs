@@ -290,7 +290,8 @@ fn orders_harvest_preparation_once_and_cancel_unfinished_or_changed_groups() {
         assert_eq!(health.take_preparation(&mut workers, &ids), None);
         assert!(!health.has_inflight_preparation());
     }
-    assert_eq!(cancelled.load(Ordering::SeqCst), 6);
+    // The two consumed sequences are also cancelled before another preparation starts.
+    assert_eq!(cancelled.load(Ordering::SeqCst), 13);
     assert_eq!(calls.load(Ordering::SeqCst), 19);
 
     // A failed preflight rotates to a healthy spare after a short delay.
@@ -451,9 +452,8 @@ fn missing_pool_slot_isolates_master_without_global_health_exclusion() {
                 let Job::ApproveDerivation { call_id, signers } = job else {
                     panic!("unexpected job");
                 };
-                // Simulate node 2 having missed the `m-of-n` refill for master `K_1` (`call_id < 20`),
-                // while still holding all slots for master `K_2` (`call_id >= 20`).
-                if node == 2 && call_id < 20 {
+                // Node 2 missed slot 64 on K_1 and holds subsequent slots and K_2.
+                if node == 2 && call_id < 12 {
                     probes.fetch_add(1, Ordering::SeqCst);
                     return Ok(Reply::Refused {
                         reason: "VETKD_PERTURBATION_POOL_EXHAUSTED: local vault missing slot_id=64"
@@ -470,22 +470,22 @@ fn missing_pool_slot_isolates_master_without_global_health_exclusion() {
     }
 
     let mut health = VetKdHealth::default();
-    // 1. Order on `K_1` (`pool_capacity = 96`): node 2 reports missing slot 64, driver rotates to
-    //    `[1, 3, 4]` and caches `(Some(k1), 2) -> 96` WITHOUT globally cooling down node 2!
+    // 1. Node 2 reports missing slot 64 on K_1. The driver selects [1, 3, 4]
+    //    and records just that slot without globally cooling down node 2.
     let Action::AuthorizeVetKdAttempt { signers, .. } =
-        approve_derivation(&mut workers, &mut health, 10, 3, 0, Some((Some(k1), 96)), |_| true)
+        approve_derivation(&mut workers, &mut health, 10, 3, 0, Some((Some(k1), 64)), |_| true)
             .unwrap()
     else {
         panic!("expected K_1 approval");
     };
     assert_eq!(signers, [1, 3, 4]);
     assert!(health.excluded.is_empty(), "lagging m-of-n holder must not enter global cooldown");
-    assert!(health.is_missing_pool_slot(Some(k1), 2, 96));
+    assert!(health.is_missing_pool_slot(Some(k1), 2, 64));
     assert_eq!(node2_k1_probes.load(Ordering::SeqCst), 1);
 
-    // 2. Subsequent order on `K_1` at `pool_capacity = 96` skips node 2 on the very first probe.
+    // 2. Another authorization for the same slot skips node 2 on the first probe.
     let Action::AuthorizeVetKdAttempt { signers: signers2, .. } =
-        approve_derivation(&mut workers, &mut health, 11, 3, 0, Some((Some(k1), 96)), |_| true)
+        approve_derivation(&mut workers, &mut health, 11, 3, 0, Some((Some(k1), 64)), |_| true)
             .unwrap()
     else {
         panic!("expected cached K_1 approval");
@@ -493,7 +493,7 @@ fn missing_pool_slot_isolates_master_without_global_health_exclusion() {
     assert_eq!(signers2, [1, 3, 4]);
     assert_eq!(node2_k1_probes.load(Ordering::SeqCst), 1);
 
-    // 3. Order on `K_2` (`pool_capacity = 64`) continues to include healthy node 2 (`[2, 3, 4]`).
+    // 3. An order on K_2 can still use node 2 even at the same slot ID.
     let Action::AuthorizeVetKdAttempt { signers: signers_k2, .. } =
         approve_derivation(&mut workers, &mut health, 20, 3, 1, Some((Some(k2), 64)), |_| true)
             .unwrap()
@@ -502,17 +502,16 @@ fn missing_pool_slot_isolates_master_without_global_health_exclusion() {
     };
     assert!(signers_k2.contains(&2), "healthy holder must still serve K_2: {signers_k2:?}");
 
-    // 4. Once `K_1` completes its next self-healing refill (`pool_capacity = 128`), stale `96`
-    //    records are pruned and node 2 becomes eligible again.
-    health.retain_live_missing_pool_slots(
-        Some(64),
-        &[
-            (hex::encode(*k1), Some(1), Some(128)),
-            (hex::encode(*k2), Some(1), Some(64)),
-        ],
-    );
-    assert!(!health.is_missing_pool_slot(Some(k1), 2, 128));
-    assert!(health.missing_pool_slots.is_empty());
+    // 4. Once the cursor advances, node 2 may serve the already-refilled slot 65.
+    //    Capacity need not change between these orders.
+    let Action::AuthorizeVetKdAttempt { signers: next_signers, .. } =
+        approve_derivation(&mut workers, &mut health, 12, 3, 0, Some((Some(k1), 65)), |_| true)
+            .unwrap()
+    else {
+        panic!("expected next K_1 approval");
+    };
+    assert_eq!(next_signers, [1, 2, 3]);
+    assert!(!health.is_missing_pool_slot(Some(k1), 2, 65));
 }
 
 #[test]
@@ -730,6 +729,10 @@ fn take_preparation_skips_non_matching_front_slot_and_queues_orphan_cleanup() {
         health.take_preparation(&mut workers, &[1, 2, 3]),
         Some(old_digest)
     );
+    assert_eq!(
+        health.orphaned.iter().map(|s| s.seq).collect::<Vec<_>>(),
+        [2, 1]
+    );
 }
 
 #[test]
@@ -780,8 +783,8 @@ fn warm_sample_g_enforces_roster_threshold_pruning_and_per_worker_cap() {
     health.orphaned.clear();
 
     // 2. Per-worker cap: `warm.len() == 24` (`24 + 8 <= 32`) MUST NOT start a new `batch = 8`
-    //    committee-wide batch when worker 3 still holds `4` (`[1,2,3]`) + `8 + 8 + 8` (`[1,2,3,4]`)
-    //    = `28` slots (`28 + 8 = 36 > 32`).
+    //    committee-wide batch when worker 3 may still hold four full batches.
+    //    Even an exact-threshold group can leave slots after a refused order.
     let grp_123: Vec<_> = [1u32, 2, 3]
         .into_iter()
         .map(|id| (id, workers[&id].child.id()))
@@ -811,7 +814,7 @@ fn warm_sample_g_enforces_roster_threshold_pruning_and_per_worker_cap() {
         }
     }
     assert_eq!(health.warm.len(), 24);
-    assert_eq!(health.worker_held_warm_slots(3, 3), 28);
+    assert_eq!(health.worker_held_warm_slots(3), 32);
     health.precompute(&mut workers, 3, Some(&roster));
     assert_eq!(
         launched.load(Ordering::SeqCst),

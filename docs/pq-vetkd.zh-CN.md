@@ -8,9 +8,9 @@
 
 ## 多主钥研究与可用范围
 
-[中文论文](research/pq-vetkd/paper.zh-CN.md)与[复现资料](research/pq-vetkd/README.md)给出了 17 位舍入的 1,024 组配对试验，所有种子均恢复失败。显式主钥信封采用精确的 30 位套件。按用途固定的半开区间可以有间隔，代际递增且区间不重叠。落入缺口返回 `MASTER_NOT_READY`。终局目录认证 K₀ 和已注册主钥。签名节点从同一终局状态根核验订单、指定主钥、成对承诺和委员会。早期注册记录须具备经认证的成对承诺才能处理在线提取。
+[中文论文](research/pq-vetkd/paper.zh-CN.md)与[复现资料](research/pq-vetkd/README.md)给出了先前参数下 17 位舍入的 1,024 组配对试验，所有种子均恢复失败。当前显式主钥信封采用 27 位模数切换系数和 8 位标量多项式。按用途固定的半开区间可以有间隔，代际递增且区间不重叠。落入缺口返回 `MASTER_NOT_READY`。终局目录认证 K₀ 和已注册主钥。签名节点从同一终局状态根核验订单、指定主钥、成对承诺和委员会。早期注册记录须具备经认证的成对承诺才能处理在线提取。
 
-CLI 的 `vetkd encrypt` 和 `vetkd decrypt` 可同时选用 `--envelope --mpk <文件> --chain-id <链>`。新信封使用规范 CBOR，加密时必须给出结构化作用域。旧格式不变。`timelock-encrypt --public-pulse` 采用已认证主钥记录的网格，分层长期主钥依次使用 600 秒、1 小时和 1 天。使用 `verify-key --record-out` 导出的 `--master-record`，或用 `--legacy-k0` 选择原网格，未传参数时保留精确秒。公共 UTC 的 `extract-key` 默认通过 K₀ 和确定性引用提交，无需上传传输公钥。私密身份必须使用自有传输密钥。
+CLI 的 `vetkd encrypt` 和 `vetkd decrypt` 可同时选用 `--envelope --mpk <文件> --chain-id <链>`。新信封使用规范 CBOR，加密时必须给出结构化作用域。两种密文容器均采用当前 27 位系数编码。`timelock-encrypt --public-pulse` 采用已认证主钥记录的网格，分层长期主钥依次使用 600 秒、1 小时和 1 天。使用 `verify-key --record-out` 导出的 `--master-record`，或用 `--legacy-k0` 选择原网格，未传参数时保留精确秒。公共 UTC 的 `extract-key` 默认通过 K₀ 和确定性引用提交，无需上传传输公钥。私密身份必须使用自有传输密钥。
 
 对 UTC 文件，`vetkd timelock-encrypt --envelope` 输出规范 CBOR。也可指定 `--master-key-id <64个十六进制字符>` 选择同一格式，并校验主钥标识与本地公钥一致。请提供独立认证过的 `--mpk` 和预期的 `--chain-id`。`timelock-decrypt` 自动识别信封，核对链、主钥及 UTC 作用域后，为公共身份查询 `/chain/timelock/utc/{secs}?key_id={K}`。离线解密或使用自定义后缀时须提供 `--key`。显式要求信封或主钥标识时拒绝旧密文。省略这两个选项时，加密沿用旧格式，解密也接受旧 JSON 和 CBOR。
 
@@ -40,7 +40,7 @@ rta-cli vetkd recover-key --mpk mpk.cbor --tsk tsk.cbor --delivery delivery.json
 
 导出和离线恢复时，CLI 同目录都需要匹配的 `rta-validator`。`delivery.json` 内含终局包、祖先路径和状态证明。接收方独立提供链 ID、调用号和可信验证者公钥，核验后按原交付届次的 K、门限和成员数恢复。`--aggregate-out` 可省略。旧回执用 `--agg-share agg.cbor` 配合原届次的可信 MPK，不能从聚合份额数推断门限。
 
-对已注册 UTC 主钥，保存 `verify-key --record-out master.cbor` 的认证记录并传给 `timelock-encrypt --master-record master.cbor`。精确秒与脉冲模式都检查主钥状态、用途和最终秒数，窗口右端点属于下一窗口。仅凭裸 MPK 无法确认覆盖期。单机 `extract-key` 在派生前检查本地传输密钥配对，显式私有作用域也发送 K。公共 UTC 的密钥恢复、归档构造或原子结算失败时，不收取派生费。
+对已注册 UTC 主钥，保存 `verify-key --record-out master.cbor` 的认证记录并传给 `timelock-encrypt --master-record master.cbor`。精确秒与脉冲模式都检查主钥状态、用途和最终秒数，窗口右端点属于下一窗口。仅凭裸 MPK 无法确认覆盖期。单机 `extract-key` 在派生前检查内联传输密钥文件的配对，显式私有作用域也发送 K。`register-tpk` 交易终局后，`request-key` 可传入 `--tpk-id <hex>`。单机 `extract-key` 或 `derive` 使用该句柄时，还需指定对应的 `--tsk <文件>` 和结构化作用域。公共 UTC 的密钥恢复、归档构造或原子结算失败时，不收取派生费。
 
 `extract-key` 和旧版 `derive` 的收费 JWS POST 最多等待 240 秒。请求携带由载荷派生的 `Idempotency-Key`，连接出错或返回 `502`–`504` 时用同一幂等键重发一次；`--async` 改为异步提交并轮询结果。网关只在内存中保存任务，网关重启后丢失的响应仍无法确定是否已结算。
 
@@ -310,4 +310,4 @@ Rootance 如实披露主网上线前置条件（项目当前处于测试网前�
 
 1. **单机联调模拟器与多机密钥库隔离边界**：`rta-core --serve --dev-single-host-direct-sign --dev` 会从本地 `genesis_seed` 确定性派生测试密钥，仅供本地快速开发仿真；非仿真环境必须使用具备 `Argon2id` 加密密钥库（`--passphrase-file`）的独立多机 `rta-signer` 节点及无发牌方分布式陷门 DKG（`rta_mpc::vetkd_trapdoor_dkg`）。
 2. **STARK 双口径可靠性说明**：换届重分享证明（`ReshareDealAir` / `ReshareAccAir`，`>= 129.1 bits`）与争议按需触发的 `VetKdExtractShareAir`（**`131.70 bits` 无条件 Proven Johnson-Bound** / `134.12 bits` 猜想口径）均统一升级为 `58` 次 FRI 查询（`log_blowup = 4`, `16-bit` PoW）。
-3. **外部独立密码学审计与内存压测**：主动敌手模型下不经意 `SampleG` 多查询分布分析、全合法原像集合的解密失败率（`DFR`）形式化论证、`VetKdExtractShareAir` 约束完备性审计以及大批量离线 DKG/扰动池内存峰值实测，均须在主网上线前独立完成。
+3. **外部独立密码学审计与内存压测**：主动敌手模型下不经意 `SampleG` 多查询分布分析、全合法原像集合的解密失败率（`DFR`）形式化论证、`VetKdExtractShareAir` 约束完备性审计以及大批量离线 DKG/扰动池内存峰值实测，均须在主网上线前独立完成。`scripts/verify_lattice_security.py` 中 27 位密文与 28/23 位传输分片的噪声裕量基于独立、中心化舍入误差模型，实际确定性模数切换误差的上界仍待证明。

@@ -1253,10 +1253,8 @@ struct WarmSampleGSlot {
 struct VetKdHealth {
     upstream: Option<String>,
     excluded: BTreeMap<u32, Instant>,
-    /// Per-master `(master_key_id, node_id) -> pool_capacity` record for holders that missed an
-    /// `m-of-n` background pool refill (`VETKD_PERTURBATION_POOL_EXHAUSTED`), skipping them for
-    /// that master at that `pool_capacity` without globally cooling them down across other masters
-    /// or committee-wide `PrepareSampleG`.
+    /// Per-master `(master_key_id, node_id) -> slot_id` record for holders that missed an
+    /// `m-of-n` background pool refill. Later slots and other masters remain eligible.
     missing_pool_slots: BTreeMap<(Option<Id>, u32), u64>,
     warm: VecDeque<WarmSampleGSlot>,
     /// Dropped slots that the surviving members still hold until they are cancelled.
@@ -1314,25 +1312,19 @@ impl VetKdHealth {
     }
 
     /// Conservative upper bound on warm `SampleG` slots currently held on worker `id`.
-    /// A committee-wide batch (`group.len() > threshold`) can keep its full `batch` width
-    /// resident on non-participating workers until every slot of `seq` is consumed and cancelled.
-    fn worker_held_warm_slots(&self, id: u32, threshold: usize) -> usize {
-        let mut by_seq: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
+    /// Workers can retain an unconsumed slot after a subset extraction or a failed order.
+    /// Count the full batch until every tracked slot is consumed and the batch cancelled.
+    fn worker_held_warm_slots(&self, id: u32) -> usize {
+        let mut by_seq = BTreeMap::new();
         for slot in &self.warm {
             if !slot.group.iter().any(|&(gid, _)| gid == id) {
                 continue;
             }
-            let entry = by_seq.entry(slot.seq).or_insert_with(|| {
-                let full = (slot.batch.max(1) as usize)
-                    .min(rta_core::mp12_mpc::DEFAULT_SAMPLE_G_BATCH_SIZE);
-                (if slot.group.len() > threshold { full } else { 0 }, 0)
+            by_seq.entry(slot.seq).or_insert_with(|| {
+                (slot.batch.max(1) as usize).min(rta_core::mp12_mpc::DEFAULT_SAMPLE_G_BATCH_SIZE)
             });
-            entry.1 += 1;
         }
-        by_seq
-            .values()
-            .map(|&(floor, remaining)| floor.max(remaining))
-            .sum()
+        by_seq.values().sum()
     }
 
     fn cancel_slot(workers: &mut Workers, slot: &WarmSampleGSlot) {
@@ -1613,7 +1605,7 @@ impl VetKdHealth {
             ids
         };
         if ids.iter().any(|&id| {
-            self.worker_held_warm_slots(id, threshold) + effective_width > MAX_WARM_SAMPLE_G_SLOTS
+            self.worker_held_warm_slots(id) + effective_width > MAX_WARM_SAMPLE_G_SLOTS
         }) {
             return;
         }
@@ -1637,9 +1629,9 @@ impl VetKdHealth {
         }
     }
 
-    fn take_warm_slot_at(&mut self, idx: usize, signers_len: usize) -> Option<Id> {
+    fn take_warm_slot_at(&mut self, idx: usize) -> Option<Id> {
         let slot = self.warm.remove(idx)?;
-        if slot.group.len() > signers_len && !self.warm.iter().any(|s| s.seq == slot.seq) {
+        if !self.warm.iter().any(|s| s.seq == slot.seq) {
             Self::push_orphan_unique(&mut self.orphaned, &slot);
         }
         slot.digest
@@ -1662,7 +1654,7 @@ impl VetKdHealth {
             .iter()
             .position(|s| s.digest.is_some() && covers(&s.group))
         {
-            return self.take_warm_slot_at(idx, signers.len());
+            return self.take_warm_slot_at(idx);
         }
         if let Some(idx) = self.warm.iter().position(|s| s.digest.is_none()) {
             let matches_signers = covers(&self.warm[idx].group);
@@ -1681,7 +1673,7 @@ impl VetKdHealth {
                         .iter()
                         .position(|s| s.seq == completed_seq && s.digest.is_some())
                     {
-                        return self.take_warm_slot_at(pos, signers.len());
+                        return self.take_warm_slot_at(pos);
                     }
                     return None;
                 }
@@ -1704,31 +1696,14 @@ impl VetKdHealth {
             .insert(id, Instant::now() + Duration::from_secs(20));
     }
 
-    fn is_missing_pool_slot(&self, master: Option<Id>, node: u32, pool_capacity: u64) -> bool {
+    fn is_missing_pool_slot(&self, master: Option<Id>, node: u32, slot_id: u64) -> bool {
         self.missing_pool_slots
             .get(&(master, node))
-            .is_some_and(|&cap| cap == pool_capacity)
+            .is_some_and(|&missing| missing == slot_id)
     }
 
-    fn mark_missing_pool_slot(&mut self, master: Option<Id>, node: u32, pool_capacity: u64) {
-        self.missing_pool_slots
-            .insert((master, node), pool_capacity);
-    }
-
-    fn retain_live_missing_pool_slots(
-        &mut self,
-        legacy_capacity: Option<u64>,
-        master_caps: &[(String, Option<u64>, Option<u64>)],
-    ) {
-        self.missing_pool_slots.retain(|(master, _), &mut cap| match master {
-            None => legacy_capacity == Some(cap),
-            Some(kid) => {
-                let kid_hex = hex::encode(**kid);
-                master_caps
-                    .iter()
-                    .any(|(hex_id, _, mcap)| hex_id == &kid_hex && *mcap == Some(cap))
-            }
-        });
+    fn mark_missing_pool_slot(&mut self, master: Option<Id>, node: u32, slot_id: u64) {
+        self.missing_pool_slots.insert((master, node), slot_id);
     }
 
     fn candidates(
@@ -1798,7 +1773,7 @@ fn approve_derivation(
     call_id: u64,
     threshold: usize,
     offset: usize,
-    master_ctx: Option<(Option<Id>, u64)>,
+    master_slot: Option<(Option<Id>, u64)>,
     eligible: impl Fn(u32) -> bool,
 ) -> Result<Action, String> {
     let filtered: Vec<u32> = workers
@@ -1806,7 +1781,7 @@ fn approve_derivation(
         .copied()
         .filter(|&id| {
             eligible(id)
-                && master_ctx.is_none_or(|(master, cap)| !health.is_missing_pool_slot(master, id, cap))
+                && master_slot.is_none_or(|(master, slot)| !health.is_missing_pool_slot(master, id, slot))
         })
         .collect();
     let mut candidates = health.candidates(filtered.into_iter(), threshold, offset);
@@ -1814,8 +1789,8 @@ fn approve_derivation(
         let missing_snapshot = health.missing_pool_slots.clone();
         let warm_eligible = |id: u32| {
             eligible(id)
-                && master_ctx.is_none_or(|(master, cap)| {
-                    missing_snapshot.get(&(master, id)).copied() != Some(cap)
+                && master_slot.is_none_or(|(master, slot)| {
+                    missing_snapshot.get(&(master, id)).copied() != Some(slot)
                 })
         };
         if let Some(warm_ids) = health.preferred_warm_signers(workers, threshold, &warm_eligible) {
@@ -1875,8 +1850,8 @@ fn approve_derivation(
         for &id in &signers {
             if !votes.contains_key(&id) {
                 if missing_slot_holders.contains(&id) {
-                    if let Some((master, cap)) = master_ctx {
-                        health.mark_missing_pool_slot(master, id, cap);
+                    if let Some((master, slot)) = master_slot {
+                        health.mark_missing_pool_slot(master, id, slot);
                     }
                 } else {
                     health.exclude(id);
@@ -2080,13 +2055,16 @@ fn pending_command(
             Some(_) => order["pool_capacity"].as_u64(),
             None => order["pool_capacity"].as_u64().or(fallback_capacity),
         };
+        let next_slot = master_cap
+            .zip(order["remaining_slots"].as_u64())
+            .and_then(|(capacity, remaining)| capacity.checked_sub(remaining));
         approve_derivation(
             workers,
             health,
             call_id,
             threshold,
             attempt as usize,
-            master_cap.map(|cap| (key, cap)),
+            next_slot.map(|slot| (key, slot)),
             |id| {
                 rotation.confirmed.contains_key(&id)
                     && key.as_ref().is_none_or(|k| !rotation.missing(id, k))
@@ -2964,16 +2942,10 @@ fn run_autonomous_order_driver(
                     // across pre-rotation outgoing round protection (`P1-3`/`P1-4`) and normal polling.
                     let beacon_status = beacon.fetch_status(&upstream, chain);
                     let changed = last_capacity.as_ref() != Some(&current);
-                    let epoch_changed =
-                        last_capacity.as_ref().map(|(ep, _, _, _)| *ep) != Some(current.0);
                     if changed {
                         refill.cancel(&mut workers);
                         health.cancel_preparation(&mut workers);
-                        if epoch_changed {
-                            health.missing_pool_slots.clear();
-                        } else {
-                            health.retain_live_missing_pool_slots(current.1, &current.3);
-                        }
+                        health.missing_pool_slots.clear();
                         rotation.invalidate();
                         last_capacity = Some(current.clone());
                         refill = PoolScheduler::default();

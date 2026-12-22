@@ -8,7 +8,7 @@
 //!   `burn-gas`, `transfer-gas`, `transfer`, `bond`, `unbond`, `claim`, `delegate`, `undelegate`,
 //!   `add-key`, `revoke-key`, `register-account`, `set-guardian`
 //! - Track B **`PQ-ICCSA`** register / rotate / get / revoke (JWS authenticated)
-//! - Track B **Module-MP12 Offline `PQ-vetKD` V3** (`vetkd keygen-tpk|encrypt|request-key|extract-key|recover-key|decrypt|derive`)
+//! - Track B **Module-MP12 Offline `PQ-vetKD` V3** (`vetkd keygen-tpk|register-tpk|reserve-use|encrypt|request-key|extract-key|recover-key|decrypt|derive`)
 //! - Dual-Track **IETF PLANTS MTC** (`draft-ietf-plants-merkle-tree-certs-09`) `C2SP mtc-tlog` fetch
 //! - Offline cryptographic **`verify cert`** (RFC 9881 `ML-DSA-65`) and **`mtc-verify` / `verify mtc`**
 //!   (mandatory clock-anchored 12-step IETF PLANTS verifier for Standalone & 0-sig Landmark-Relative MTCs)
@@ -929,21 +929,24 @@ COMMANDS:
       & `/consistency` proofs before trusting any Landmark (`§7.4`), and enforces CA-signed fresh
       revocation & retired-generation status.
 
-  vetkd <keygen-tpk|verify-key|encrypt|request-key|extract-key|recover-key|decrypt|derive|timelock-encrypt|timelock-decrypt>
+  vetkd <keygen-tpk|register-tpk|reserve-use|verify-key|encrypt|request-key|extract-key|recover-key|decrypt|derive|timelock-encrypt|timelock-decrypt>
       verify-key       --chain-id <id> --key-id <64-hex> --min-height <h> (--trusted-pk <file> | --consensus-pk-digest <64-hex> | --validator-set-digest <64-hex> | --wots-root <64-hex> | --landmarks <landmarks.cbor|json>) [--known-landmark <id>] [--omit-pks] --out <mpk.cbor> [--record-out <record.cbor>]
       keygen-tpk       --out-tpk <tpk.cbor> --out-tsk <tsk.cbor>
+      register-tpk     --key <key.json> --tpk <tpk.cbor> [--periods 1..12] [--chain-id <id>]
+      reserve-use      --key <key.json> --master-key-id <64-hex> [--periods 1..36] [--from-recovery] [--chain-id <id>]
       encrypt          [--mpk <mpk.cbor|json>] [--key <key.json>] [--scope-account <id> | --scope-domain <uri> | --scope-timelock <h> | --scope-timelock-utc <secs>] --suffix <id> --message <text> --out <ct.json|cbor>
                        [--envelope --chain-id <id>] (explicit typed scope, canonical CBOR)
-      extract-key      --key <key.json> [--suffix <id>] [--scope-account <id> | --scope-domain <uri> | --scope-timelock <h> | --scope-timelock-utc <secs>] [--public-tpk] --out <sk_id.cbor>
+      extract-key      --key <key.json> [--suffix <id>] [--scope-account <id> | --scope-domain <uri> | --scope-timelock <h> | --scope-timelock-utc <secs>] --out <sk_id.cbor>
+                       [--tpk <tpk.cbor> --tsk <tsk.cbor> | --tpk-id <64-hex> --tsk <tsk.cbor> | --public-tpk]
                        (1-round RLWE-blinded extraction with zero ciphertext uploaded + 0-STARK algebraic check)
       recover-key      --mpk <mpk.cbor|json> --tsk <tsk.cbor> (--agg-share <agg.cbor|json> | --delivery <proof.json> --validator-keys <keys.json> --chain-id <chain> --call-id <id> [--dev]) --scope <str> --identity <str> --out <sk_id.cbor>
       decrypt          --mpk <mpk.cbor|json> --sk-id <sk_id.cbor> --ct <ct.json|cbor>
                        [--envelope --chain-id <id>] (requires a matching MPK and identity key)
-      derive           --key <key.json> --ct <ct.json>
+      derive           --key <key.json> --ct <ct.json> [--tpk-id <64-hex> --tsk <tsk.cbor>]
       verify-key       --app-use encrypt|extract --key-id <hex> --chain-id <chain> --min-height <h> --trusted-pk <file> --out <mpk.cbor> --record-out <record.cbor>
       encrypt          --scope-app self:<account>:<slug>:<instance>:<policy> --chain-id <chain> --envelope --mpk <mpk.cbor> --master-record <record.cbor> --suffix <id> --message <text> --out <envelope.cbor>
-      request-key      --app-envelope <envelope.cbor> [--app-read-deps <hex32,...>] --chain-id <chain> --mpk <mpk.cbor> --tpk <public.cbor> --key <passkey.json>
-      request-key --key <passkey.json> --mpk <pinned.cbor> [--master-key-id <hex>] [--scope-account <id> | --scope-timelock-utc <secs>] [--suffix <id>] (--tpk <public.cbor> | --public-tpk)
+      request-key      --app-envelope <envelope.cbor> [--app-read-deps <hex32,...>] --chain-id <chain> --mpk <mpk.cbor> (--tpk <public.cbor> | --tpk-id <64-hex>) --key <passkey.json>
+      request-key --key <passkey.json> --mpk <pinned.cbor> [--master-key-id <hex>] [--scope-account <id> | --scope-timelock-utc <secs>] [--suffix <id>] (--tpk <public.cbor> | --tpk-id <64-hex> | --public-tpk)
       timelock-encrypt --mpk <mpk.cbor|json> --unlock-utc <unix_secs> [--public-pulse] [--master-record <record.cbor> | --legacy-k0] [--envelope | --master-key-id <hex>] [--chain-id <id>] [--identity <id>] (--in <plain> | --message <text>) --out <ct.cbor|json>
                        [--envelope] [--master-key-id <64hex>] (either selects canonical CBOR)
       timelock-decrypt --mpk <mpk.cbor|json> [--key <tl_key.cbor|json>] --in <ct.cbor|json> [--out <plain>]

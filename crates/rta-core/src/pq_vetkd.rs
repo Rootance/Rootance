@@ -144,14 +144,14 @@ pub const VETKD_SHORT_ETA: i32 = 2;
 /// `MP12` `SampleG` Gaussian width `sigma_G = 150`.
 pub const VETKD_SIGMA_G: i64 = 150;
 /// Spherical preimage Gaussian width `sigma_pre = 64,000` (calibrated for oblivious single-draw
-/// `SampleG` (`sample_g_draws = 1`) so `||E||_2 <= 0.225 < 0.50` with 16-term Schur `[L_R]` error
-/// `< 1e-13`, enabling 27-bit `CT` modulus-switching compression with `> 14.1 sigma` worst-L2 margin).
+/// `SampleG` (`sample_g_draws = 1`) with an estimated Schur norm `||E||_2 ≈ 0.225` and a 16-term
+/// series, targeting 27-bit `CT` modulus switching with a modeled `> 14.1 sigma` worst-L2 margin.
 pub const VETKD_SIGMA_PRE: i64 = 64_000;
 /// Deterministic infinity-norm self-verification bound `beta_sk = 7.5 * sigma_pre = 480,000`
 /// (`VK-09`: per-coeff tail `6.38e-14`, union bound across `10,752` coeffs `< 2^{-30}`, `< 2^{19}`).
 pub const VETKD_BETA_SK: i32 = 480_000;
 /// Deterministic Euclidean `\ell_2^2` self-verification bound `ceil((10,752 + 8 * sqrt(21,504)) * sigma_pre^2)`
-/// (`48,850,000,000,000` at `sigma_pre = 64,000`, `> 14.15 sigma` worst-L2 margin with 27-bit `c`).
+/// (`48,850,000,000,000` at `sigma_pre = 64,000`, with a modeled `14.15 sigma` worst-L2 margin).
 pub const VETKD_MAX_SK_L2_SQ: u128 = 48_850_000_000_000;
 /// Clean-slate FO-IBE ciphertext wire version (`27-bit` coefficient-domain `c` + `8-bit` `c_v` + `SHAKE256` `CBD_4`).
 pub const VETKD_IBE_CT_VERSION: u8 = 5;
@@ -179,7 +179,7 @@ pub const VETKD_DELTA_Z_PACKED_BYTES: usize = VETKD_M1_MP12 * POLY_MP12_PACKED_B
 pub const VETKD_CT_C_POLY_BYTES: usize = (MP12_N * 27) / 8;
 /// Exact byte length of one 8-bit compressed `R_Q` `c_v` polynomial (`256 * 8 / 8 = 256 B`).
 pub const VETKD_CT_CV_POLY_BYTES: usize = MP12_N;
-/// Exact byte length of `VetKdIbeCiphertextV3::kem_packed` (`42 * 864 + 256 = 36,544 B`, `> 14.15 sigma` worst-L2 margin).
+/// Exact byte length of `VetKdIbeCiphertextV3::kem_packed` (`42 * 864 + 256 = 36,544 B`).
 pub const VETKD_CT_KEM_PACKED_BYTES: usize =
     VETKD_SK_POLYS_MP12 * VETKD_CT_C_POLY_BYTES + VETKD_CT_CV_POLY_BYTES;
 /// Numerator of i.i.d. dense ternary variance `Var(trit) = 7 / 32 = 0.21875` (`P(±1) = 7/64, P(0) = 50/64`,

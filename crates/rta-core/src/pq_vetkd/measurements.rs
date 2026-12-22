@@ -55,8 +55,8 @@ fn fixture(seed: u64) -> (ValidatedVetKdMpk, VetKdDerivedIdentityKeyV3, ChaCha20
 
 // Separate rounding and decision loop, sharing the production unpacker, NTT,
 // centering and scalar decompression. Round coefficients, never NTT evaluations.
-// d=30 is an exact copy (also exercises both transforms). The reference stops
-// BEFORE FO, so the result is not a trivial rejection of changed wire bytes.
+// d=27 is the production compressed baseline. Smaller widths round its
+// decompressed coefficients again. The reference measures seed decoding before FO.
 fn seed_errors(kem: &[u8], sk: &[NttPolyMp12], seed: &[u8; 32], d: u32) -> u32 {
     let q = u64::from(Q_MP12);
     let scale = 1u64 << d;
@@ -91,7 +91,7 @@ fn seed_errors(kem: &[u8], sk: &[NttPolyMp12], seed: &[u8; 32], d: u32) -> u32 {
 #[ignore = "paired research sample, see docs/research/pq-vetkd"]
 fn rounding_study() {
     const N: usize = 256;
-    const WIDTHS: [u32; 6] = [30, 29, 28, 27, 26, 17];
+    const WIDTHS: [u32; 3] = [27, 26, 17];
     for rep in 0..4 {
         let (mpk, sk, mut rng) = fixture(0x514d_0000 + rep);
         let mut signed = sk.reconstruct_sk_signed();

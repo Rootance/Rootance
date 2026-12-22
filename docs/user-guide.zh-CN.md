@@ -602,7 +602,7 @@ sleep 3
 
 用 `threshold status --delivery-out delivery.json` 保存已核验的交付证明。换届后，`vetkd recover-key --delivery delivery.json` 按回执里的执行届次恢复。两步都要提供 `--validator-keys`、`--chain-id` 和 `--call-id`，并安装同版本的本地 `rta-validator`。精确秒 UTC 加密也应传入 `--master-record`，以便在写盘前检查有效范围。
 
-使用加密时的原始认证主公钥。对私密作用域，妥善保存 `vetkd keygen-tpk` 生成的传输私钥，只提交对应公钥。启用相应策略后，也可先用 `vetkd register-tpk --key <f> --tpk <tpk.cbor> [--periods 1..12]`（每期 30 天）把公钥登记上链，之后以输出的句柄 `--tpk-id <hex>` 发起提取（`extract-key` 还需 `--tsk <tsk.cbor>`）。`vetkd reserve-use --key <f> --master-key-id <hex> [--periods 1..36] [--from-recovery]` 为该主钥下的下一次私密提取预留一个含 5 次尝试的槽位，限额见 [API 参考](api-reference.md)。Simplex 网关接受 `vetkd request-key` 签署的交易。公共 UTC 时间锁使用 `--scope-timelock-utc` 和 `--public-tpk`。交付后，`timelock-decrypt` 按信封中的主钥和 UTC 秒获取公开密钥。[完整命令与证明校验](pq-vetkd.zh-CN.md)
+使用加密时的原始认证主公钥。对私密作用域，妥善保存 `vetkd keygen-tpk` 生成的传输私钥，只提交对应公钥。启用相应策略后，也可先用 `vetkd register-tpk --key <f> --tpk <tpk.cbor> [--periods 1..12]`（每期 30 天）把公钥登记上链。交易终局后，以输出的句柄 `--tpk-id <hex>` 发起提取。单机 `extract-key` 和 `derive` 还需结构化作用域及对应的 `--tsk <tsk.cbor>`。`vetkd reserve-use --key <f> --master-key-id <hex> [--periods 1..36] [--from-recovery]` 为该主钥下的下一次私密提取预留一个含 5 次尝试的槽位，限额见 [API 参考](api-reference.md)。Simplex 网关接受 `vetkd request-key` 签署的交易。公共 UTC 时间锁使用 `--scope-timelock-utc` 和 `--public-tpk`。交付后，`timelock-decrypt` 按信封中的主钥和 UTC 秒获取公开密钥。[完整命令与证明校验](pq-vetkd.zh-CN.md)
 
 签名 CBOR 交易提交至 Simplex 网关的 `POST /pki/vetkd/derive`。独立服务器接受创世主钥的 ACME JWS 请求，尚未建立注册目录时会返回目录排除证明。
 

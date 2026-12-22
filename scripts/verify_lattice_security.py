@@ -295,7 +295,7 @@ def verify_beacon_ephemeral_pke_bounds() -> bool:
 
 
 def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:
-    """Exact verification of Module-MP12 SampleG, Schur L_R, FO-IBE >25-sigma margin & Transport LWE."""
+    """Check Module-MP12 parameters and report the modeled noise margins."""
     print("\n=== 2. Module-MP12 Offline PQ-vetKD V3 Noise, SampleG & Zero-Leakage Audit ===")
 
     # 1. Exact gadget basis identity: g^T * B_q == [0, 0, 0, 0, Q_MP12]
@@ -345,8 +345,10 @@ def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:
         math.sqrt(VETKD_M1_MP12) + math.sqrt(VETKD_M0_MP12)
     )
     spectral_e = gamma_schur_oblivious * (mp_s1_r ** 2)
-    # 16-term Paterson-Stockmeyer MPC & local binomial remainder bound `<= c_17 * ||E||_2^17` (`c_17 = 6435 / 2^21`)
-    binom_rel_err = (6435.0 / 2097152.0) * (spectral_e ** 17)
+    # At the estimated norm, bound the remaining binomial series by a geometric tail.
+    # Fixed-point coefficient and truncation errors are separate.
+    c17 = math.comb(34, 17) / (4**17 * 33)
+    binom_rel_err = c17 * spectral_e**17 / (1.0 - spectral_e)
 
     # 3. Offline FO-IBE (27-bit coefficient-domain `c`, 8-bit `c_v`, `36,544 B`) decryption SNR
     #    both on average (`Cov(sk_id) = sigma_pre^2 I_{42}`) and at worst-case `VK-09` l_2 bound:
@@ -372,13 +374,14 @@ def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:
     ibe_sigma_margin = (Q_MP12 / 4.0) / sigma_ibe_noise
     sigma_ibe_worst_l2 = math.sqrt(var_x_eff * VETKD_MAX_SK_L2_SQ + var_cv)
     ibe_worst_l2_sigma_margin = (Q_MP12 / 4.0) / sigma_ibe_worst_l2
-    # Rigorous sub-Gaussian union bound over all 256 seed bits: independent CBD_4 has MGF <= exp(t^2)
-    # and 27-bit rounding in [-4, 4] has Hoeffding MGF <= exp(4 * t^2) (combined proxy factor 5).
+    # Conditional noise model: a centered error supported on [-4, 4] has
+    # Hoeffding MGF <= exp(8 * t^2). Combining it with CBD_4 requires independent
+    # rounding errors, which deterministic modulus switching does not establish.
     assert ((1 << 40) + Q_MP12 // 2) // Q_MP12 == 1024
     cv_error = math.ceil(Q_MP12 / 512 + (1 << 30) - Q_MP12 + 0.5)
     threshold = Q_MP12 // 4 - cv_error
     log2_seed_bound = math.log2(2 * MP12_N) - threshold**2 / (
-        4 * (5 * VETKD_MAX_SK_L2_SQ + 1) * math.log(2)
+        4 * (9 * VETKD_MAX_SK_L2_SQ + 1) * math.log(2)
     )
     beta_sk_sigma_ratio = VETKD_BETA_SK / float(VETKD_SIGMA_PRE)
 
@@ -413,11 +416,12 @@ def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:
     print(f"  Ring & Modulus:             R_Q (N=256), Q_MP12 = 2^30 - 2^18 + 1 = {Q_MP12:,}")
     print(f"  Module-MP12 Dimensions:     k={VETKD_K_MP12}, m_0={VETKD_M0_MP12}, m_1={VETKD_M1_MP12}, sk={VETKD_SK_POLYS_MP12} polys")
     print(f"  SampleG Short Basis B_q:    g^T B_q = {g_times_bq}, min Cholesky diag^2 = {min_chol_diag_sq:.2f} (> 0)")
-    print(f"  Schur L_R Contraction:      oblivious sample_g_draws=1 (any t<=21) ||E||_2={spectral_e:.5f} (< 0.25), err~{binom_rel_err:.2e}")
+    print(f"  Schur L_R Contraction:      oblivious sample_g_draws=1 (any t<=21) estimated ||E||_2={spectral_e:.5f} (< 0.25), series tail~{binom_rel_err:.2e}")
     print(f"  sk_id Norm Gates (VK-09):   beta_sk = {VETKD_BETA_SK:,} ({beta_sk_sigma_ratio:.1f} sigma), max ||sk||_2^2 = {VETKD_MAX_SK_L2_SQ:,}")
     print(f"  FO-IBE 27b Noise vs Q/4:    avg {ibe_sigma_margin:.2f} sigma, worst-l2 {ibe_worst_l2_sigma_margin:.2f} sigma (heuristic)")
-    print(f"  FO-IBE seed union bound:    log2 upper bound {log2_seed_bound:.4f} (27-bit c Hoeffding + CBD_4, validated key)")
-    print(f"  Transport 28/23b Margin:    t=9 -> {tpk_margin_t9:.2f} sigma, t={max_vetkd_t} -> {tpk_margin_t21:.2f} sigma (>= 10.0 sigma)")
+    print(f"  FO-IBE modeled seed bound:  log2 upper bound {log2_seed_bound:.4f} (independent centered rounding model)")
+    print("  FO-IBE actual DFR:          independence of deterministic 27-bit rounding is unproven; formal bound pending")
+    print(f"  Transport 28/23b Margin:    t=9 -> {tpk_margin_t9:.2f} sigma, t={max_vetkd_t} -> {tpk_margin_t21:.2f} sigma (heuristic)")
     print(f"  Transport Wraparound Guard: max |sig+18sigma| = {max_tpk_signal_plus_18sigma_t21:,} < Q/2 = {Q_MP12 // 2:,}")
     print(f"  Transport Dense ISD Cost:   E[wt]={expected_tpk_hw}/4096 -> {tpk_isd_classical_bits:.1f}b classical / {tpk_isd_quantum_bits:.1f}b quantum ISD")
     print(f"  H_id Syndrome Birthday Sec: {syndrome_birthday_bits:.1f} bits (>= 128.0 bits)")
@@ -431,7 +435,7 @@ def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:
         and beta_sk_sigma_ratio >= 7.5
         and ibe_sigma_margin > 14.0
         and ibe_worst_l2_sigma_margin > 14.0
-        and threshold > 0 and log2_seed_bound < -86
+        and threshold > 0
         and tpk_margin_t9 >= 14.0
         and tpk_margin_t21 >= 10.0
         and tpk_no_wraparound

@@ -64,6 +64,7 @@ pub const ANCHOR_T1_POLYS: usize = ANCHOR_Z_CHALLENGES * VETKD_BIND_ROWS_MP12;
 pub const ANCHOR_MASK_POLYS: usize = ANCHOR_T0_POLYS + ANCHOR_T1_POLYS;
 
 const MAX_ANCHOR_BLOCKS: usize = 3 + MAX_ANCHOR_BATCH_SLOTS; // 25
+const ANCHOR_PREP_CACHE_TAG_BASE: u8 = 0x90;
 const RANGE15_SIZE: usize = 1 << 15; // 32,768
 const RANGE15_ACTIVE_ROWS: usize = 8192;
 const RANGE15_LANES: usize = RANGE15_SIZE / RANGE15_ACTIVE_ROWS; // 4
@@ -419,14 +420,15 @@ fn compute_h_pad_all(
             mp12_ntt512_forward(&mut z_ntt[n]);
         }
         for p in 0..VETKD_K_TPK {
-            let mut acc = [0u64; 512];
+            // Thirty products of 30-bit coefficients can exceed u64 before reduction.
+            let mut acc = [0u128; 512];
             for n in 0..VETKD_M1_MP12 {
                 for i in 0..512 {
-                    acc[i] += (a_pad_ntt[p][n][i] as u64) * (z_ntt[n][i] as u64);
+                    acc[i] += u128::from(a_pad_ntt[p][n][i]) * u128::from(z_ntt[n][i]);
                 }
             }
             for i in 0..512 {
-                tmp[i] = (acc[i] % Q_MP12) as u32;
+                tmp[i] = (acc[i] % u128::from(Q_MP12)) as u32;
             }
             mp12_ntt512_inverse(&mut tmp);
             for m in 0..256 {
@@ -781,6 +783,13 @@ fn prepare_anchor_inputs(
             }
         }
     }
+
+    // DKG and refill use different batch widths. Evict earlier schedules to bound the
+    // memory retained by long-lived workers.
+    crate::lookup_range::retain_preprocessed_variant(
+        ANCHOR_PREP_CACHE_TAG_BASE + 1..=ANCHOR_PREP_CACHE_TAG_BASE + MAX_ANCHOR_BATCH_SLOTS as u8,
+        ANCHOR_PREP_CACHE_TAG_BASE + b_slots as u8,
+    );
 
     let gamma = derive_anchor_gamma(stmt);
     let alpha = derive_anchor_alpha(stmt, gamma);
@@ -1727,7 +1736,7 @@ fn build_anchor_row_exprs<VarF: Copy + Algebra<Val>>(
 
 impl LogUpAirInstance for VetKdAnchorBatchAir {
     fn preprocessed_cache_tag(&self) -> Option<u8> {
-        Some(0x90u8.checked_add(self.num_slots as u8).unwrap())
+        Some(ANCHOR_PREP_CACHE_TAG_BASE.checked_add(self.num_slots as u8).unwrap())
     }
 
     fn build_preprocessed(&self, height: usize) -> Option<RowMajorMatrix<Val>> {
@@ -2250,6 +2259,18 @@ mod tests {
     use crate::vetkd_air::share::{
         add_mp12, mp12_poly_mul_with_quotient, pack_pad_trit_polys_canonical,
     };
+
+    #[test]
+    fn anchor_pad_dot_product_reduces_the_full_sum() {
+        let mut constant = [0u32; 256];
+        constant[0] = (Q_MP12 - 1) as u32;
+        let a_pad = Box::new([[constant; VETKD_M1_MP12]; VETKD_K_TPK]);
+        let z = Box::new([[constant; VETKD_M1_MP12]; ANCHOR_Z_CHALLENGES]);
+        let targets = compute_h_pad_all(&a_pad, &z);
+        let mut expected = [0u32; 256];
+        expected[0] = VETKD_M1_MP12 as u32;
+        assert!(targets.iter().flatten().all(|poly| *poly == expected));
+    }
 
     #[test]
     fn vetkd_anchor_batch_air_proves_multi_slot_batch_and_rejects_tampering() {

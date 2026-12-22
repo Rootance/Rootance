@@ -711,6 +711,68 @@ pub(super) fn channel_sample_uniform_eta2<C: TrapdoorMpcChannel>(
     Ok(out)
 }
 
+/// Computes the secret rejection flag for each 30-bit word in candidate-major order.
+/// `Q_MP12 - 1` has twelve leading ones and eighteen low zeroes and is a valid field element.
+pub(super) fn channel_invalid_mask_shares<C: TrapdoorMpcChannel>(
+    ch: &mut C,
+    deg: usize,
+    f_priv: usize,
+    bits: &[u32],
+) -> Result<Zeroizing<Vec<u32>>, String> {
+    if bits.len() % 30 != 0 {
+        return Err("INVALID_MP12_MASK_BITS_LEN".into());
+    }
+    let count = bits.len() / 30;
+    if count == 0 {
+        return Ok(Zeroizing::new(Vec::new()));
+    }
+    let mut groups: [Vec<Zeroizing<Vec<u32>>>; 2] = [
+        (18..30)
+            .map(|b| Zeroizing::new(bits.chunks_exact(30).map(|word| word[b]).collect()))
+            .collect(),
+        (0..18)
+            .map(|b| {
+                Zeroizing::new(
+                    bits.chunks_exact(30)
+                        .map(|word| sub_mp12_fast(1, word[b]))
+                        .collect(),
+                )
+            })
+            .collect(),
+    ];
+    // Reduce the high-ones and low-zeroes indicators in the same multiplication rounds.
+    while groups.iter().any(|g| g.len() > 1) {
+        let mut lhs = Zeroizing::new(Vec::new());
+        let mut rhs = Zeroizing::new(Vec::new());
+        for group in &groups {
+            for pair in group.chunks_exact(2) {
+                lhs.extend_from_slice(&pair[0]);
+                rhs.extend_from_slice(&pair[1]);
+            }
+        }
+        let products = channel_mul_scalars_deg(ch, deg, f_priv, &lhs, &rhs)?;
+        let mut rows = products.chunks_exact(count);
+        for group in &mut groups {
+            let mut next: Vec<_> = rows
+                .by_ref()
+                .take(group.len() / 2)
+                .map(|row| Zeroizing::new(row.to_vec()))
+                .collect();
+            if group.len() % 2 == 1 {
+                next.push(group.pop().unwrap());
+            }
+            *group = next;
+        }
+    }
+    let low_nonzero = Zeroizing::new(
+        groups[1][0]
+            .iter()
+            .map(|&v| sub_mp12_fast(1, v))
+            .collect::<Vec<_>>(),
+    );
+    channel_mul_scalars_deg(ch, deg, f_priv, &groups[0][0], &low_nonzero)
+}
+
 /// Zero-leakage full-field masked fixed-point truncation `[round(x / 2^shift_k)]_deg` for signed
 /// shared integers `|x| < 2^27` in `F_{Q_MP12}` (`C = (x + 2^27 + R_full) mod Q_MP12`).
 pub(super) fn channel_trunc_signed_zero_leakage<C: TrapdoorMpcChannel>(
@@ -732,26 +794,9 @@ pub(super) fn channel_trunc_signed_zero_leakage<C: TrapdoorMpcChannel>(
         }
         let cand = need + (need / 256) + 16;
         let raw_bits = channel_random_bits(ch, deg, f_priv, 30 * cand)?;
-        let mut cur: Vec<Vec<u32>> = (0..12)
-            .map(|b| (0..cand).map(|i| raw_bits[30 * i + 18 + b]).collect())
-            .collect();
-        while cur.len() > 1 {
-            let pairs = cur.len() / 2;
-            let mut lhs = Vec::with_capacity(pairs * cand);
-            let mut rhs = Vec::with_capacity(pairs * cand);
-            for p in 0..pairs {
-                lhs.extend_from_slice(&cur[2 * p]);
-                rhs.extend_from_slice(&cur[2 * p + 1]);
-            }
-            let prod = channel_mul_scalars_deg(ch, deg, f_priv, &lhs, &rhs)?;
-            let mut next: Vec<Vec<u32>> = prod.chunks_exact(cand).map(|s| s.to_vec()).collect();
-            if cur.len() % 2 == 1 {
-                next.push(cur.pop().unwrap());
-            }
-            cur = next;
-        }
-        let top12_flags = channel_open_degree_checked(ch, 18, deg, &cur[0])?;
-        for (i, &flag) in top12_flags.iter().enumerate() {
+        let invalid = channel_invalid_mask_shares(ch, deg, f_priv, &raw_bits)?;
+        let invalid_flags = channel_open_degree_checked(ch, 18, deg, &invalid)?;
+        for (i, &flag) in invalid_flags.iter().enumerate() {
             if flag > 1 {
                 return Err("INVALID_TOP12_MASK_FLAG".into());
             }

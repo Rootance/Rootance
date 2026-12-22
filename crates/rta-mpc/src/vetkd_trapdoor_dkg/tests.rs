@@ -25,6 +25,30 @@ fn make_peer_identities<R: Rng>(
 }
 
 #[test]
+fn full_field_mask_rejection_accepts_all_canonical_words() {
+    let mut rng = ChaCha20Rng::seed_from_u64(0x4d41534b);
+    let nodes = make_peer_identities(&[1, 2, 3], &mut rng);
+    let endpoints = build_scoped_aead_endpoints("mask-test", 1, [1; 32], &nodes, &mut rng).unwrap();
+    let words = [0, Q_MP12 - 2, Q_MP12 - 1, Q_MP12, (1 << 30) - 1];
+    let bits: Vec<_> = words
+        .iter()
+        .flat_map(|&word| (0..30).map(move |b| (word >> b) & 1))
+        .collect();
+    std::thread::scope(|scope| {
+        for (_, mut ch) in endpoints {
+            let bits = &bits;
+            scope.spawn(move || {
+                let flags = channel::channel_invalid_mask_shares(&mut ch, 1, 1, bits).unwrap();
+                assert_eq!(
+                    channel_open_degree_checked(&mut ch, 18, 1, &flags).unwrap(),
+                    [0, 0, 0, 1, 1]
+                );
+            });
+        }
+    });
+}
+
+#[test]
 fn gaussian_limb_checks_bound_integer_norm_without_wrap() {
     for (count, sigma) in [
         (7680, 26940i128),

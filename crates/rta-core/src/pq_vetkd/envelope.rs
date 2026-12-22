@@ -3,6 +3,7 @@
 use super::*;
 
 pub const ENVELOPE_FORMAT: u8 = 0x51;
+/// Active suite identifier for 27-bit modulus-switched `c` and 8-bit `c_v`.
 pub const EXACT_SUITE: u8 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
