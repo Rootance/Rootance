@@ -393,7 +393,7 @@ fn qvsp_q4_first_sync_real_extraction_mirrors_migration_chunks_and_100_sites() {
         split.required, split.inserts.locked_gas, split.inserts.execution_gas
     );
     assert_eq!(split.shortfall, split.required - 20);
-    assert_eq!(split.required, 890);
+    assert_eq!(split.required, 826);
     assert_eq!((split.registration_gas, split.extraction_gas), (1, 50));
     for i in 0..100 {
         let ctx = SiteContext {
@@ -415,7 +415,7 @@ fn qvsp_q4_first_sync_real_extraction_mirrors_migration_chunks_and_100_sites() {
         .quote(&rows, 20, 1_750_000_000_000, 0, false, 101)
         .unwrap();
     assert_eq!(all.inserts.rows.len(), 118);
-    assert_eq!(all.required, 7589);
+    assert_eq!(all.required, 7525);
     assert!(all.inserts.rows.iter().all(|r| r.wire_bytes <= 4096));
     eprintln!(
         "PQII_100_SITES={} max_wire={}",

@@ -433,7 +433,7 @@ The complete tagged device value used 3,757 B and its tombstone used 297 B. One 
 
 The [SDK test](../sdks/rust/tests/pqii.rs) starts with no subsidy. The mode 0 fixture uses two one-byte hints, instance 2, generation 7 and the chain `qtn-test`. Its APPC and manifest APPR occupy 169 and 357 bytes. The pricing projections are 175 and 355 bytes. The corresponding locks are 3 and 8 Gas. With 8 Gas in fees, an existing account needs **19 Gas**.
 
-Mode 1 with two 128-byte hints requires 88 Gas for execution and 751 for locks. Registration and one extraction bring the sample total to 890 Gas. Adding 100 independently anchored sites and pricing 101 extractions without registration gives 7,589 Gas. The largest tagged record is 2,782 bytes. These are fixture values. Use the planner for each publication.
+Mode 1 with two 128-byte hints requires 88 Gas for execution and 687 for locks. Registration and one extraction bring the sample total to 826 Gas. Adding 100 independently anchored sites and pricing 101 extractions without registration gives 7,525 Gas. The largest tagged record is 2,530 bytes. These are fixture values. Use the planner for each publication.
 
 On local HTTPS, Chromium, Firefox and WebKit each completed nine full-page and nine popup-requested sessions. With the portal at `unsafe-none`, the RP at `unsafe-none` or `same-origin-allow-popups` received a message. Seven other combinations per browser fell back to full-page. The tests use local tokens and synthetic PRF input. They do not establish physical authenticator or mobile browser support.
 
