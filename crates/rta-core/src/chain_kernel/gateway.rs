@@ -412,6 +412,33 @@ impl Chain {
         out
     }
 
+    /// Atomically applies protocol/operator [`SystemOp`]s and seals them into a finalized 0-Gas
+    /// block, rolling back all ledger mutations if any operation or block seal fails (`C2`).
+    pub fn settle_system_ops_block(
+        &mut self,
+        proposer_account: AccountId,
+        ops: Vec<SystemOp>,
+        at_height: Option<u64>,
+    ) -> Result<FinalizedPublicBlock, String> {
+        if ops.is_empty() {
+            return self.produce_and_finalize_block(proposer_account, Vec::new());
+        }
+        self.check_next_block_slot(at_height)?;
+        let undo = LedgerUndo::capture(self, &ops);
+        let mut res = Ok(());
+        for sys_op in ops {
+            res = self.apply_system_op(sys_op);
+            if res.is_err() {
+                break;
+            }
+        }
+        let out = res.and_then(|_| self.produce_and_finalize_block(proposer_account, Vec::new()));
+        if out.is_err() {
+            undo.restore(self);
+        }
+        out
+    }
+
     /// Applies a batch of gateway system operations atomically (rolling back ALL mutations and
     /// journal entries on any error) WITHOUT sealing a dedicated block. Used by zero-Gas account
     /// operations during same-slot bursts so unauthenticated traffic cannot advance `height` into

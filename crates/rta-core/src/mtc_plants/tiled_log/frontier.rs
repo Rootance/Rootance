@@ -152,6 +152,54 @@ impl MtcDualTrackFrontier {
         }
     }
 
+    /// Applies a deterministic multi-generation lifecycle transition (`RotateLog` or
+    /// `PruneExpiredLogs`) onto this speculative `Copy` frontier (`C2`).
+    pub fn apply_lifecycle_op(&mut self, op: &MtcLifecycleOp) -> Result<(), String> {
+        match op {
+            MtcLifecycleOp::RotateLog {
+                track,
+                new_log_number,
+                post_historical_digest,
+            } => {
+                if !track.allows_log_number(*new_log_number) {
+                    return Err("MTC_LIFECYCLE_LOG_NUMBER_TRACK_MISMATCH".into());
+                }
+                let slot = match track {
+                    MtcCaTrack::TrackAPublicWebPki => &mut self.track_a,
+                    MtcCaTrack::TrackBSovereignAgent => &mut self.track_b,
+                };
+                if slot.log_number.checked_add(1) != Some(*new_log_number) {
+                    return Err(format!(
+                        "MTC_LIFECYCLE_ROTATE_SEQUENCE_MISMATCH: current {} -> {}",
+                        slot.log_number, new_log_number
+                    ));
+                }
+                *slot = MtcSingleLogFrontier::new(*new_log_number);
+                self.historical_generations_digest = **post_historical_digest;
+                Ok(())
+            }
+            MtcLifecycleOp::PruneExpiredLogs {
+                track,
+                pruned_logs,
+                post_historical_digest,
+                ..
+            } => {
+                let cur_no = match track {
+                    MtcCaTrack::TrackAPublicWebPki => self.track_a.log_number,
+                    MtcCaTrack::TrackBSovereignAgent => self.track_b.log_number,
+                };
+                if pruned_logs
+                    .iter()
+                    .any(|&no| !track.allows_log_number(no) || no >= cur_no)
+                {
+                    return Err("MTC_LIFECYCLE_PRUNE_INVALID_LOG_NUMBER".into());
+                }
+                self.historical_generations_digest = **post_historical_digest;
+                Ok(())
+            }
+        }
+    }
+
     pub fn ct_commitment_root(&self) -> [u8; 32] {
         if self.track_a.log_number == TRACK_A_INITIAL_LOG_NUMBER
             && self.track_b.log_number == TRACK_B_INITIAL_LOG_NUMBER
@@ -175,4 +223,27 @@ impl MtcDualTrackFrontier {
         }
         h.finalize().into()
     }
+}
+
+/// Deterministic multi-generation MTC lifecycle transition streamed in [`crate::state_delta::StateDelta`] (`C2`).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub enum MtcLifecycleOp {
+    RotateLog {
+        #[cbor(key = 1)]
+        track: MtcCaTrack,
+        #[cbor(key = 2)]
+        new_log_number: u16,
+        #[cbor(key = 3)]
+        post_historical_digest: ByteArray<32>,
+    },
+    PruneExpiredLogs {
+        #[cbor(key = 1)]
+        track: MtcCaTrack,
+        #[cbor(key = 4)]
+        cutoff_unix_secs: u64,
+        #[cbor(key = 5)]
+        pruned_logs: Vec<u16>,
+        #[cbor(key = 3)]
+        post_historical_digest: ByteArray<32>,
+    },
 }

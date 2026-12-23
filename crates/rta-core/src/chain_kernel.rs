@@ -1418,6 +1418,7 @@ pub(crate) struct DirtyStateTracker {
     pub vetkd_directory_dirty: bool,
     pub ct_events: Vec<CtCertRecord>,
     pub mtc_entries: Vec<(MtcCaTrack, MtcLogEntry)>,
+    pub mtc_lifecycle_ops: Vec<crate::mtc_plants::tiled_log::MtcLifecycleOp>,
 }
 
 impl DirtyStateTracker {
@@ -1444,6 +1445,7 @@ impl DirtyStateTracker {
         self.vetkd_directory_dirty |= other.vetkd_directory_dirty;
         self.ct_events.extend(other.ct_events);
         self.mtc_entries.extend(other.mtc_entries);
+        self.mtc_lifecycle_ops.extend(other.mtc_lifecycle_ops);
     }
 }
 
@@ -1785,6 +1787,7 @@ struct SimplexScalarUndo {
 /// Reversible `O(Δ)` undo token returned by [`Chain::apply_state_delta_reversible`] (`MT-01`, `R2-MT-01`).
 pub struct SimplexStateUndo {
     prev_scalars: SimplexScalarUndo,
+    prev_mtc_logs_full: Option<crate::mtc_plants::tiled_log::MtcDualTrackTiledStore>,
     mtc_undo: crate::mtc_plants::tiled_log::MtcDualTrackUndo,
     prev_accounts: BTreeMap<AccountId, Option<PasskeyAccountState>>,
     prev_delegations: BTreeMap<(AccountId, AccountId), Option<u64>>,
@@ -1817,10 +1820,16 @@ impl SimplexStateUndo {
         if self.pushed_summary {
             c.block_summaries.pop();
         }
-        let mtc_res = c
-            .cert_registry
-            .mtc_logs
-            .rollback_dual_track_undo(self.mtc_undo);
+        let mtc_res = if let Some(full) = self.prev_mtc_logs_full {
+            c.cert_registry.mtc_logs = full;
+            c.cert_registry
+                .mtc_logs
+                .sync_index_and_commit_marker_if_disk_backed()
+        } else {
+            c.cert_registry
+                .mtc_logs
+                .rollback_dual_track_undo(self.mtc_undo)
+        };
         for (id, opt) in self.prev_accounts {
             match opt {
                 Some(v) => {

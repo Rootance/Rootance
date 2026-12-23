@@ -1046,6 +1046,25 @@ fn serialize_anchored_mtc_proof_json(anchored: &AnchoredMtcInclusionProof) -> se
         "anchored_to_header_root": true,
         "ct_mmb_root_hex": hex::encode(*anchored.anchor.ct_mmb_root),
     });
+    if let Some(ref hb) = anchored.historical_binding {
+        body["historical_binding"] = json!({
+            "current_track_log_number": hb.current_track_log_number,
+            "current_track_tree_size": hb.current_track_tree_size,
+            "current_track_root_hash_hex": hex::encode(hb.current_track_root_hash),
+            "track_a_historical_logs": hb.track_a_historical_logs.iter().map(|(no, sz, r)| {
+                json!({ "log_number": no, "tree_size": sz, "root_hash_hex": hex::encode(r) })
+            }).collect::<Vec<_>>(),
+            "track_a_retired_ranges": hb.track_a_retired_ranges.iter().map(|(s, e)| {
+                json!({ "start_inclusive": s, "end_inclusive": e })
+            }).collect::<Vec<_>>(),
+            "track_b_historical_logs": hb.track_b_historical_logs.iter().map(|(no, sz, r)| {
+                json!({ "log_number": no, "tree_size": sz, "root_hash_hex": hex::encode(r) })
+            }).collect::<Vec<_>>(),
+            "track_b_retired_ranges": hb.track_b_retired_ranges.iter().map(|(s, e)| {
+                json!({ "start_inclusive": s, "end_inclusive": e })
+            }).collect::<Vec<_>>(),
+        });
+    }
     attach_anchor_and_cert_fields(&mut body, &anchored.anchor, anchored.block_record.as_ref());
     body
 }

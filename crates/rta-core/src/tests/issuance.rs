@@ -1317,3 +1317,537 @@ fn test_stage1_concurrent_mtc_finalize_singleflight_and_offline_mirror_revoke() 
 
     stop.store(true, Ordering::Relaxed);
 }
+
+#[test]
+fn test_stage2_multi_gen_rotation_pem_with_properties_profiles_and_mirror_window() {
+    use crate::acme_server::DEFAULT_DEVNET_OPERATOR_TOKEN;
+    use crate::mtc_plants::{
+        parse_unsigned_mtc_ca_certificate_der, verify_mtc_certificate, MtcAuthMode, MtcCaTrack,
+        MTC_MAX_LOOKAHEAD_GENERATIONS, QTN_DEFAULT_PEN,
+    };
+    use crate::x509::from_pem;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use fips204::traits::{SerDes, Signer};
+    use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    let chall_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http01_port = chall_listener.local_addr().unwrap().port();
+    chall_listener.set_nonblocking(true).unwrap();
+    let token_map: Arc<Mutex<BTreeMap<String, String>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let tm_srv = Arc::clone(&token_map);
+    let stop_srv = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            if let Ok((mut s, _)) = chall_listener.accept() {
+                let mut buf = [0u8; 1024];
+                if let Ok(n) = s.read(&mut buf) {
+                    let req_s = String::from_utf8_lossy(&buf[..n]);
+                    let first = req_s.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("");
+                    let tok = path
+                        .strip_prefix("/.well-known/acme-challenge/")
+                        .unwrap_or("");
+                    if let Some(ka) = tm_srv.lock().unwrap().get(tok).cloned() {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            ka.len(),
+                            ka
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+
+    let (gw_addr, shared_st) =
+        start_cached_test_qtn_acme_cluster("127.0.0.1:0", http01_port, 0, false);
+    let base_url = format!("http://{}", gw_addr);
+    shared_st.lock().unwrap().config.dns_resolver = None;
+
+    let http_req_hdrs = move |method: &str,
+                              path: &str,
+                              ctype: &str,
+                              extra_hdrs: &[(&str, &str)],
+                              body: &[u8]|
+          -> (u16, String, Vec<u8>) {
+        let mut s = TcpStream::connect(gw_addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let mut extra = String::new();
+        for (k, v) in extra_hdrs {
+            extra.push_str(&format!("{k}: {v}\r\n"));
+        }
+        let req = format!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
+            method, path, gw_addr, ctype, body.len(), extra
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        s.write_all(body).unwrap();
+        s.flush().unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).unwrap();
+        let split_idx = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let hdrs = String::from_utf8_lossy(&raw[..split_idx]).into_owned();
+        let resp_body = raw[split_idx + 4..].to_vec();
+        let code: u16 = hdrs
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (code, hdrs, resp_body)
+    };
+    let get_nonce = move || -> String {
+        let (code, hdrs, _) = http_req_hdrs("HEAD", "/acme/new-nonce", "text/plain", &[], b"");
+        assert!(code == 200 || code == 204);
+        hdrs.lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("replay-nonce").then(|| v.trim().to_string())
+            })
+            .unwrap()
+    };
+
+    let mut rng = ChaCha20Rng::seed_from_u64(0xC2_C3_C5_53);
+    let (acct_pk, acct_sk) = keygen_ml_dsa_65(&mut rng);
+    let acct_sk = Arc::new(acct_sk);
+    let pub_b64 = URL_SAFE_NO_PAD.encode(acct_pk.into_bytes());
+    let jwk = serde_json::json!({ "kty": "AKP", "alg": "ML-DSA-65", "pub": pub_b64 });
+    let base_url_for_sign = base_url.clone();
+    let acct_sk_for_sign = Arc::clone(&acct_sk);
+    let sign_jws = move |path: &str, kid: Option<&str>, payload_json: Option<&str>| -> Vec<u8> {
+        let nonce = get_nonce();
+        let url = format!("{}{}", base_url_for_sign, path);
+        let prot = match kid {
+            Some(k) => {
+                serde_json::json!({ "alg": "ML-DSA-65", "kid": k, "nonce": nonce, "url": url })
+            }
+            None => {
+                serde_json::json!({ "alg": "ML-DSA-65", "jwk": jwk, "nonce": nonce, "url": url })
+            }
+        };
+        let prot_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&prot).unwrap());
+        let pay_b64 = payload_json
+            .map(|p| URL_SAFE_NO_PAD.encode(p.as_bytes()))
+            .unwrap_or_default();
+        let input = format!("{}.{}", prot_b64, pay_b64);
+        let sig = acct_sk_for_sign.try_sign(input.as_bytes(), b"").unwrap();
+        serde_json::to_vec(&serde_json::json!({
+            "protected": prot_b64,
+            "payload": pay_b64,
+            "signature": URL_SAFE_NO_PAD.encode(sig),
+        }))
+        .unwrap()
+    };
+
+    let (code, hdrs, _) = http_req_hdrs(
+        "POST",
+        "/acme/new-account",
+        "application/jose+json",
+        &[],
+        &sign_jws(
+            "/acme/new-account",
+            None,
+            Some(r#"{"termsOfServiceAgreed":true}"#),
+        ),
+    );
+    assert_eq!(code, 201);
+    let kid = hdrs
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("location").then(|| v.trim().to_string())
+        })
+        .unwrap();
+    let (acct_id, thumbprint) = {
+        let st = shared_st.lock().unwrap();
+        let meta = st.accounts.values().next().unwrap();
+        (meta.account_id, meta.thumbprint.clone())
+    };
+
+    let der_tlv = |tag: u8, content: &[u8]| -> Vec<u8> {
+        let mut out = vec![tag];
+        let len = content.len();
+        if len < 0x80 {
+            out.push(len as u8);
+        } else if len <= 0xff {
+            out.extend_from_slice(&[0x81, len as u8]);
+        } else {
+            out.extend_from_slice(&[0x82, (len >> 8) as u8, len as u8]);
+        }
+        out.extend_from_slice(content);
+        out
+    };
+
+    // 1. Check initial rolling CA serial bounds (`S3`): log 1 -> max log `1 + 4 = 5`!
+    {
+        let st = shared_st.lock().unwrap();
+        let ca_parsed = parse_unsigned_mtc_ca_certificate_der(&st.mtc_track_a_ca_der).unwrap();
+        assert_eq!(ca_parsed.min_serial, 1u64 << 48);
+        assert_eq!(
+            ca_parsed.max_serial,
+            ((1 + MTC_MAX_LOOKAHEAD_GENERATIONS as u64) << 48) | 0x0000_FFFF_FFFF_FFFF
+        );
+    }
+
+    // 2. Issue a 45-day `mtcServer` Track A order (`C5`):
+    let domain = "stage2-srv.qtn.example";
+    let ord_payload = format!(
+        r#"{{"profile":"mtcServer","identifiers":[{{"type":"dns","value":"{domain}"}}]}}"#
+    );
+    let (c_ord, _, ord_body) = http_req_hdrs(
+        "POST",
+        "/acme/new-order",
+        "application/jose+json",
+        &[],
+        &sign_jws("/acme/new-order", Some(&kid), Some(&ord_payload)),
+    );
+    assert_eq!(c_ord, 201);
+    let ord_v: serde_json::Value = serde_json::from_slice(&ord_body).unwrap();
+    let authz_path = ord_v["authorizations"][0]
+        .as_str()
+        .unwrap()
+        .strip_prefix(&base_url)
+        .unwrap()
+        .to_string();
+    let finalize_path = ord_v["finalize"]
+        .as_str()
+        .unwrap()
+        .strip_prefix(&base_url)
+        .unwrap()
+        .to_string();
+    let (_, _, az_body) = http_req_hdrs(
+        "POST",
+        &authz_path,
+        "application/jose+json",
+        &[],
+        &sign_jws(&authz_path, Some(&kid), None),
+    );
+    let az_v: serde_json::Value = serde_json::from_slice(&az_body).unwrap();
+    let chall = az_v["challenges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["type"] == "http-01")
+        .unwrap();
+    let chall_path = chall["url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix(&base_url)
+        .unwrap()
+        .to_string();
+    let token = chall["token"].as_str().unwrap().to_string();
+    token_map
+        .lock()
+        .unwrap()
+        .insert(token.clone(), format!("{token}.{thumbprint}"));
+    let (c_ch, _, _) = http_req_hdrs(
+        "POST",
+        &chall_path,
+        "application/jose+json",
+        &[],
+        &sign_jws(&chall_path, Some(&kid), Some("{}")),
+    );
+    assert_eq!(c_ch, 200);
+
+    let build_csr = |cn_opt: Option<&str>, dns_opt: Option<&str>, uri_opt: Option<&str>, rng: &mut ChaCha20Rng| -> Vec<u8> {
+        let (leaf_pk, leaf_sk) = keygen_ml_dsa_65(rng);
+        let spki = encode_spki_ml_dsa_65(&leaf_pk.into_bytes());
+        let subject = if let Some(cn) = cn_opt {
+            let mut atv = vec![0x06, 0x03, 0x55, 0x04, 0x03];
+            atv.extend_from_slice(&der_tlv(0x0c, cn.as_bytes()));
+            der_tlv(0x30, &der_tlv(0x31, &der_tlv(0x30, &atv)))
+        } else {
+            vec![0x30, 0x00]
+        };
+        let mut cri_body = vec![0x02, 0x01, 0x00];
+        cri_body.extend_from_slice(&subject);
+        cri_body.extend_from_slice(&spki);
+        let mut san_items = Vec::new();
+        if let Some(d) = dns_opt {
+            san_items.extend_from_slice(&der_tlv(0x82, d.as_bytes()));
+        }
+        if let Some(u) = uri_opt {
+            san_items.extend_from_slice(&der_tlv(0x86, u.as_bytes()));
+        }
+        let san_val = der_tlv(0x30, &san_items);
+        let mut ext = vec![0x06, 0x03, 0x55, 0x1d, 0x11];
+        ext.extend_from_slice(&der_tlv(0x04, &san_val));
+        let exts = der_tlv(0x30, &der_tlv(0x30, &ext));
+        let mut attr = vec![0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x0e];
+        attr.extend_from_slice(&der_tlv(0x31, &exts));
+        cri_body.extend_from_slice(&der_tlv(0xa0, &der_tlv(0x30, &attr)));
+        let cri = der_tlv(0x30, &cri_body);
+        let csr_sig = leaf_sk.try_sign(&cri, b"").unwrap();
+        let mut sig_bs = vec![0x00];
+        sig_bs.extend_from_slice(&csr_sig);
+        let mut csr_body = cri;
+        csr_body.extend_from_slice(&[
+            0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12,
+        ]);
+        csr_body.extend_from_slice(&der_tlv(0x03, &sig_bs));
+        der_tlv(0x30, &csr_body)
+    };
+
+    let srv_csr = build_csr(Some(domain), Some(domain), None, &mut rng);
+    let fin_payload = format!(r#"{{"csr":"{}"}}"#, URL_SAFE_NO_PAD.encode(&srv_csr));
+    let (c_fin, _, fin_body) = http_req_hdrs(
+        "POST",
+        &finalize_path,
+        "application/jose+json",
+        &[],
+        &sign_jws(&finalize_path, Some(&kid), Some(&fin_payload)),
+    );
+    assert_eq!(c_fin, 200, "{}", String::from_utf8_lossy(&fin_body));
+    let fin_v: serde_json::Value = serde_json::from_slice(&fin_body).unwrap();
+    assert_eq!(fin_v["qtnFeeReceipt"]["gas_consumed"], 5);
+    assert!(fin_v["qtnMtcLandmarkCertificate"].as_str().is_some());
+    let cert_path = fin_v["certificate"]
+        .as_str()
+        .unwrap()
+        .strip_prefix(&base_url)
+        .unwrap()
+        .to_string();
+    let serial_hex = fin_v["qtnSerialHex"].as_str().unwrap().to_string();
+
+    // 3. Issue a DNS-less pure `clientAuth` `mtcClient` Track B order with account-scoped URI SAN (`C5`):
+    let agent_uri = format!("rta://{}/agent-worker-01", acct_id);
+    let cli_ord_payload = format!(
+        r#"{{"profile":"mtcClient","identifiers":[{{"type":"uri","value":"{agent_uri}"}}]}}"#
+    );
+    let (c_cli_ord, _, cli_ord_body) = http_req_hdrs(
+        "POST",
+        "/acme/new-order",
+        "application/jose+json",
+        &[],
+        &sign_jws("/acme/new-order", Some(&kid), Some(&cli_ord_payload)),
+    );
+    assert_eq!(c_cli_ord, 201, "{}", String::from_utf8_lossy(&cli_ord_body));
+    let cli_ord_v: serde_json::Value = serde_json::from_slice(&cli_ord_body).unwrap();
+    assert_eq!(cli_ord_v["status"], "ready");
+    let cli_fin_path = cli_ord_v["finalize"]
+        .as_str()
+        .unwrap()
+        .strip_prefix(&base_url)
+        .unwrap()
+        .to_string();
+    let cli_csr = build_csr(None, None, Some(&agent_uri), &mut rng);
+    let cli_fin_payload = format!(r#"{{"csr":"{}"}}"#, URL_SAFE_NO_PAD.encode(&cli_csr));
+    let (c_cli_fin, _, cli_fin_body) = http_req_hdrs(
+        "POST",
+        &cli_fin_path,
+        "application/jose+json",
+        &[],
+        &sign_jws(&cli_fin_path, Some(&kid), Some(&cli_fin_payload)),
+    );
+    assert_eq!(c_cli_fin, 200, "{}", String::from_utf8_lossy(&cli_fin_body));
+    let cli_fin_v: serde_json::Value = serde_json::from_slice(&cli_fin_body).unwrap();
+    let cli_serial_hex = cli_fin_v["qtnSerialHex"].as_str().unwrap().to_string();
+    let (c_cli_get, cli_hdrs, cli_pem_bytes) = http_req_hdrs(
+        "GET",
+        &format!("/pki/mtc/track-b/cert/{cli_serial_hex}"),
+        "text/plain",
+        &[("Accept", "application/pem-certificate-chain-with-properties")],
+        b"",
+    );
+    assert_eq!(c_cli_get, 200);
+    assert!(cli_hdrs
+        .to_ascii_lowercase()
+        .contains("application/pem-certificate-chain-with-properties"));
+    let cli_pem_str = String::from_utf8(cli_pem_bytes).unwrap();
+    assert!(cli_pem_str.starts_with(&format!("trust_anchor_id: {QTN_DEFAULT_PEN}.2\ntrust_anchor_groups: {QTN_DEFAULT_PEN}.2.2.{{0-}}.{{0-}}\n")));
+    let now_unix = crate::time_util::unix_now_secs();
+    let ctx_b = shared_st
+        .lock()
+        .unwrap()
+        .build_mtc_verifier_context(MtcCaTrack::TrackBSovereignAgent, now_unix)
+        .unwrap();
+    let (_, cli_der) = from_pem(&cli_pem_str).unwrap();
+    let verified_cli = verify_mtc_certificate(&cli_der, &ctx_b, now_unix).unwrap();
+    assert_eq!(verified_cli.track, MtcCaTrack::TrackBSovereignAgent);
+    assert_eq!(
+        verified_cli.not_after_unix - verified_cli.not_before_unix + 1,
+        90 * 86_400
+    );
+
+    // 4. Fetch Standalone Track A cert with `application/pem-certificate-chain-with-properties`,
+    // promote Landmark on log 1, and fetch Landmark-Relative cert (`C5`):
+    let (c_st_props, st_props_hdrs, st_props_body) = http_req_hdrs(
+        "POST",
+        &cert_path,
+        "application/jose+json",
+        &[("Accept", "application/pem-certificate-chain-with-properties")],
+        &sign_jws(&cert_path, Some(&kid), None),
+    );
+    assert_eq!(c_st_props, 200);
+    assert!(st_props_hdrs
+        .to_ascii_lowercase()
+        .contains("application/pem-certificate-chain-with-properties"));
+    let st_props_str = String::from_utf8(st_props_body).unwrap();
+    assert!(st_props_str.starts_with(&format!(
+        "trust_anchor_id: {QTN_DEFAULT_PEN}.1\ntrust_anchor_groups: {QTN_DEFAULT_PEN}.1.2.{{0-}}.{{0-}}\n"
+    )));
+    let (_, srv_standalone_der) = from_pem(&st_props_str).unwrap();
+    let ctx_a_initial = shared_st
+        .lock()
+        .unwrap()
+        .build_mtc_verifier_context(MtcCaTrack::TrackAPublicWebPki, now_unix)
+        .unwrap();
+    let verified_srv = verify_mtc_certificate(&srv_standalone_der, &ctx_a_initial, now_unix).unwrap();
+    assert_eq!(
+        verified_srv.not_after_unix - verified_srv.not_before_unix + 1,
+        45 * 86_400
+    );
+
+    let (c_adv, _, adv_body) = http_req_hdrs(
+        "POST",
+        "/pki/mtc/track-a/advance-landmark",
+        "application/json",
+        &[(
+            "X-QTN-Operator-Token",
+            DEFAULT_DEVNET_OPERATOR_TOKEN,
+        )],
+        b"{}",
+    );
+    assert_eq!(c_adv, 200, "{}", String::from_utf8_lossy(&adv_body));
+
+    let (c_lm_props, lm_props_hdrs, lm_props_body) = http_req_hdrs(
+        "GET",
+        &format!("/pki/mtc/track-a/cert/{serial_hex}?landmark=1"),
+        "text/plain",
+        &[("Accept", "application/pem-certificate-chain-with-properties")],
+        b"",
+    );
+    assert_eq!(c_lm_props, 200);
+    assert!(lm_props_hdrs
+        .to_ascii_lowercase()
+        .contains("application/pem-certificate-chain-with-properties"));
+    let lm_props_str = String::from_utf8(lm_props_body).unwrap();
+    assert!(
+        lm_props_str.starts_with(&format!(
+            "trust_anchor_id: {QTN_DEFAULT_PEN}.1.1.1.1\ntrust_anchor_groups: {QTN_DEFAULT_PEN}.1.2.1.{{1-}}\n"
+        )),
+        "unexpected Landmark-Relative PEM properties: {lm_props_str}"
+    );
+    let (_, srv_lm_der) = from_pem(&lm_props_str).unwrap();
+
+    // 5. Rotate Track A log (`1 -> 2`) via `POST /pki/mtc/track-a/rotate-log` (`C2`, `C3`, `S3`):
+    let (c_rot, _, rot_body) = http_req_hdrs(
+        "POST",
+        "/pki/mtc/track-a/rotate-log",
+        "application/json",
+        &[(
+            "X-QTN-Operator-Token",
+            DEFAULT_DEVNET_OPERATOR_TOKEN,
+        )],
+        b"{}",
+    );
+    assert_eq!(c_rot, 200, "{}", String::from_utf8_lossy(&rot_body));
+    let rot_v: serde_json::Value = serde_json::from_slice(&rot_body).unwrap();
+    assert_eq!(rot_v["newLogNumber"], 2);
+
+    // Rolling CA `maxSerial` MUST advance to `2 + 4 = 6`, while `minSerial` remains log 1 (`S3`)!
+    {
+        let st = shared_st.lock().unwrap();
+        let ca_parsed = parse_unsigned_mtc_ca_certificate_der(&st.mtc_track_a_ca_der).unwrap();
+        assert_eq!(ca_parsed.min_serial, 1u64 << 48);
+        assert_eq!(
+            ca_parsed.max_serial,
+            ((2 + MTC_MAX_LOOKAHEAD_GENERATIONS as u64) << 48) | 0x0000_FFFF_FFFF_FFFF
+        );
+    }
+
+    // `cosigners.json` MUST still include draining log-1 Landmark, and log-1 Landmark-Relative MTC MUST still verify (`C3`)!
+    let (c_cos, _, cos_body) = http_req_hdrs("GET", "/pki/mtc/track-a/cosigners.json", "text/plain", &[], b"");
+    assert_eq!(c_cos, 200);
+    let cos_v: serde_json::Value = serde_json::from_slice(&cos_body).unwrap();
+    assert_eq!(cos_v["currentLogNumber"], 2);
+    assert_eq!(cos_v["minActiveLogNumber"], 1);
+    assert_eq!(cos_v["activeGenerationsCount"], 2);
+    assert!(cos_v["activeLandmarkSubtrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|lm| lm["logNumber"] == 1));
+    let ctx_after_rot = shared_st
+        .lock()
+        .unwrap()
+        .build_mtc_verifier_context(MtcCaTrack::TrackAPublicWebPki, now_unix)
+        .unwrap();
+    let verified_lm_draining = verify_mtc_certificate(&srv_lm_der, &ctx_after_rot, now_unix).unwrap();
+    assert!(matches!(
+        verified_lm_draining.auth_mode,
+        MtcAuthMode::LandmarkRelative { .. }
+    ));
+
+    // 6. Mirror Cosigner MUST reject far-future `log_number = 500` (`MIRROR_LOG_NUMBER_OUTSIDE_ACTIVE_WINDOW`, `S3`)!
+    {
+        use crate::acme_server::MtcHttpMirrorCosignerClient;
+        use crate::mtc_plants::TrustAnchorId;
+        let ca_pk_a = shared_st.lock().unwrap().mtc_track_a_ca_pk;
+        let mut mirror_cli = MtcHttpMirrorCosignerClient::from_seed(
+            &[0x53; 32],
+            TrustAnchorId::from_arcs(&[56_558, 9]).unwrap(),
+            "mirror-s3-window-test",
+            MtcCaTrack::TrackAPublicWebPki,
+            QTN_DEFAULT_PEN,
+        );
+        mirror_cli.pin_ca_public_key(MtcCaTrack::TrackAPublicWebPki, ca_pk_a);
+        // Log 1 has a published checkpoint, so auditing log 1 establishes `highest_seen = 1`.
+        mirror_cli
+            .pull_audit_and_cosign_bundle_for_track(
+                gw_addr,
+                MtcCaTrack::TrackAPublicWebPki,
+                1,
+                now_unix,
+            )
+            .unwrap();
+        let err = mirror_cli
+            .pull_audit_and_cosign_bundle_for_track(
+                gw_addr,
+                MtcCaTrack::TrackAPublicWebPki,
+                500,
+                now_unix,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("MIRROR_LOG_NUMBER_OUTSIDE_ACTIVE_WINDOW"),
+            "unexpected mirror error: {err}"
+        );
+    }
+
+    // 7. `0-Gas` emergency revocation of draining log-1 certificate MUST still succeed (`C3`)!
+    let rev_payload = serde_json::to_string(&serde_json::json!({
+        "certificate": URL_SAFE_NO_PAD.encode(&srv_lm_der),
+        "reason": 1,
+    }))
+    .unwrap();
+    let (c_rev, _, rev_body) = http_req_hdrs(
+        "POST",
+        "/acme/revoke-cert",
+        "application/jose+json",
+        &[],
+        &sign_jws("/acme/revoke-cert", Some(&kid), Some(&rev_payload)),
+    );
+    assert_eq!(c_rev, 200, "{}", String::from_utf8_lossy(&rev_body));
+    let ctx_after_rev = shared_st
+        .lock()
+        .unwrap()
+        .build_mtc_verifier_context(MtcCaTrack::TrackAPublicWebPki, now_unix)
+        .unwrap();
+    assert!(verify_mtc_certificate(&srv_lm_der, &ctx_after_rev, now_unix).is_err());
+
+    stop.store(true, Ordering::Relaxed);
+}

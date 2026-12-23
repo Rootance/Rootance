@@ -1165,11 +1165,33 @@ pub fn start_gateway_with_config(
         .map(|s| s.trim_end_matches('/').to_string())
         .unwrap_or_else(|| format!("http://{}", local_http_addr));
 
-    // Embed live `{base_url}/mtc/{track}` in non-critical `1.3.6.1.4.1.64829.2.2` on MTC CA certs (`M07`):
+    // Embed live `{base_url}/mtc/{track}` in non-critical `1.3.6.1.4.1.64829.2.2` on MTC CA certs (`M07`, `S3`):
     let ca_nb_unix = 1_700_000_000u64;
     let ca_na_unix = 2_050_000_000u64;
     let track_a_prefix = format!("{base_url}/mtc/track-a");
     let track_b_prefix = format!("{base_url}/mtc/track-b");
+    let (a_min_serial, a_max_serial) = compute_rolling_mtc_ca_serial_bounds(
+        MtcCaTrack::TrackAPublicWebPki,
+        chain
+            .cert_registry
+            .mtc_logs
+            .min_active_log_number(MtcCaTrack::TrackAPublicWebPki),
+        chain
+            .cert_registry
+            .mtc_logs
+            .current_log_number(MtcCaTrack::TrackAPublicWebPki),
+    );
+    let (b_min_serial, b_max_serial) = compute_rolling_mtc_ca_serial_bounds(
+        MtcCaTrack::TrackBSovereignAgent,
+        chain
+            .cert_registry
+            .mtc_logs
+            .min_active_log_number(MtcCaTrack::TrackBSovereignAgent),
+        chain
+            .cert_registry
+            .mtc_logs
+            .current_log_number(MtcCaTrack::TrackBSovereignAgent),
+    );
     let mtc_track_a_ca_der = build_unsigned_mtc_ca_certificate_der_with_log_prefix(
         &MtcCaCertificateParams {
             ca_id: MtcCaTrack::TrackAPublicWebPki.ca_id(QTN_DEFAULT_PEN),
@@ -1178,8 +1200,8 @@ pub fn start_gateway_with_config(
             serial_number: 1,
             not_before_unix: ca_nb_unix,
             not_after_unix: ca_na_unix,
-            min_serial: MTC_MIN_SERIAL,
-            max_serial: crate::mtc_plants::TRACK_A_MAX_SERIAL,
+            min_serial: a_min_serial,
+            max_serial: a_max_serial,
         },
         Some(&track_a_prefix),
     )?;
@@ -1191,8 +1213,8 @@ pub fn start_gateway_with_config(
             serial_number: 2,
             not_before_unix: ca_nb_unix,
             not_after_unix: ca_na_unix,
-            min_serial: crate::mtc_plants::TRACK_B_MIN_SERIAL,
-            max_serial: MTC_MAX_SERIAL,
+            min_serial: b_min_serial,
+            max_serial: b_max_serial,
         },
         Some(&track_b_prefix),
     )?;
@@ -1513,6 +1535,11 @@ pub fn start_gateway_with_config(
                     if now_unix < last.saturating_add(interval) {
                         continue;
                     }
+                    if let Ok(pruned) = st.prune_expired_mtc_logs_via_block(track, now_unix) {
+                        if !pruned.is_empty() {
+                            advanced_any = true;
+                        }
+                    }
                     let has_unlandmarked = {
                         let log = st.chain.cert_registry.mtc_logs.current_log(track);
                         log.tree_size() > log.landmarks.latest_tree_size()
@@ -1532,6 +1559,17 @@ pub fn start_gateway_with_config(
                         }
                     } else {
                         st.mtc_last_landmark_unix.insert(track, now_unix);
+                    }
+                    let max_gen = st.config.mtc_max_entries_per_generation;
+                    if max_gen > 0 {
+                        let should_rotate = {
+                            let log = st.chain.cert_registry.mtc_logs.current_log(track);
+                            log.tree_size() >= max_gen
+                                && log.landmarks.latest_tree_size() >= log.tree_size()
+                        };
+                        if should_rotate && st.rotate_mtc_log_via_block(track).is_ok() {
+                            advanced_any = true;
+                        }
                     }
                 }
                 if advanced_any {

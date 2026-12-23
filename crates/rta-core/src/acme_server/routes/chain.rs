@@ -661,7 +661,33 @@ pub(in crate::acme_server) fn submit(
         _ => Vec::new(),
     };
     let is_explicit_revoke = matches!(&tx.payload, SystemPrimitivePayload::RevokeCert { .. });
-    let is_register_mtc = matches!(&tx.payload, SystemPrimitivePayload::RegisterMtcCert { .. });
+    let onchain_mtc_registration: Option<(AccountId, MtcCaTrack, u16, u64, Option<Vec<u8>>)> =
+        match &tx.payload {
+            SystemPrimitivePayload::RegisterMtcCert {
+                root_track,
+                spki_der,
+                ..
+            } => {
+                let mtc_track = match root_track {
+                    crate::pki_chain::RootTrack::PublicCqrpCompliant => {
+                        MtcCaTrack::TrackAPublicWebPki
+                    }
+                    crate::pki_chain::RootTrack::SovereignNative => {
+                        MtcCaTrack::TrackBSovereignAgent
+                    }
+                };
+                let cur_log = st.chain.cert_registry.mtc_logs.current_log(mtc_track);
+                Some((
+                    tx.sender,
+                    mtc_track,
+                    cur_log.log_number,
+                    cur_log.tree_size(),
+                    spki_der.as_ref().map(|b| b.to_vec()),
+                ))
+            }
+            _ => None,
+        };
+    let is_register_mtc = onchain_mtc_registration.is_some();
     match st
         .chain
         .produce_and_finalize_block(GATEWAY_PROPOSER_ACCOUNT, vec![tx])
@@ -708,7 +734,7 @@ pub(in crate::acme_server) fn submit(
             }
             if is_register_mtc {
                 let now_unix = unix_now_secs();
-                let mut minted_any = false;
+                let mut dirty_meta = false;
                 for track in [
                     MtcCaTrack::TrackAPublicWebPki,
                     MtcCaTrack::TrackBSovereignAgent,
@@ -726,11 +752,65 @@ pub(in crate::acme_server) fn submit(
                         );
                         st = guard;
                         if res.is_ok() {
-                            minted_any = true;
+                            dirty_meta = true;
                         }
                     }
                 }
-                if minted_any {
+                if let Some((owner, track, log_no, index, Some(raw_spki))) =
+                    onchain_mtc_registration
+                {
+                    if let Ok(serial_u64) = encode_mtc_serial(log_no, index) {
+                        let cert_id = format!("onchain-{:016x}", serial_u64);
+                        if let Some(log) = st.chain.cert_registry.mtc_logs.log(track, log_no) {
+                            if let Ok(entry) = log.get_entry(index) {
+                                if let MtcLogEntryPayload::TbsCertEntry(tbs) = entry.payload {
+                                    let na_unix = tbs.validity_unix().map_or(0, |(_, na)| na);
+                                    let tbs_der = tbs.to_der_sequence();
+                                    let standalone_der = log
+                                        .find_covering_checkpoint_for_index(index)
+                                        .and_then(|cp| {
+                                            let (cov, sigs) = cp.covering_for_index(index)?;
+                                            let pf = log
+                                                .build_inclusion_proof(cov.start, cov.end, index)
+                                                .ok()?;
+                                            assemble_standalone_mtc_x509_der(
+                                                &tbs,
+                                                Vec::new(),
+                                                log_no,
+                                                index,
+                                                &raw_spki,
+                                                cov.start,
+                                                cov.end,
+                                                pf,
+                                                sigs.to_vec(),
+                                            )
+                                            .ok()
+                                        })
+                                        .unwrap_or_default();
+                                    st.issued_mtc_certs.insert(
+                                        cert_id.clone(),
+                                        IssuedMtcCertMeta {
+                                            cert_id: cert_id.clone(),
+                                            track,
+                                            log_number: log_no,
+                                            index,
+                                            serial_u64,
+                                            tbs_entry_der: ByteBuf::from(tbs_der),
+                                            spki_der: ByteBuf::from(raw_spki),
+                                            standalone_cert_der: ByteBuf::from(standalone_der),
+                                            issued_unix: now_unix,
+                                            not_after_unix: na_unix,
+                                            subject_pk: ByteArray::new([0u8; PK_BYTES]),
+                                        },
+                                    );
+                                    st.cert_id_to_account.insert(cert_id, owner);
+                                    dirty_meta = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if dirty_meta {
                     let _ = st.try_persist_snapshot();
                 }
             }

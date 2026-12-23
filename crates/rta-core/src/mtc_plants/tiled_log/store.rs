@@ -271,6 +271,50 @@ impl MtcDualTrackTiledStore {
             .expect("current MTC log always present")
     }
 
+    /// Iterates all active + draining (non-pruned) generations on `track` in ascending `log_number` order (`C3`).
+    pub fn active_logs(
+        &self,
+        track: MtcCaTrack,
+    ) -> impl Iterator<Item = (&u16, &Arc<MtcTiledIssuanceLog>)> {
+        match track {
+            MtcCaTrack::TrackAPublicWebPki => self.track_a_logs.iter(),
+            MtcCaTrack::TrackBSovereignAgent => self.track_b_logs.iter(),
+        }
+    }
+
+    /// Smallest non-pruned `log_number` currently active or draining on `track` (`S3`).
+    pub fn min_active_log_number(&self, track: MtcCaTrack) -> u16 {
+        self.active_logs(track)
+            .next()
+            .map(|(&no, _)| no)
+            .unwrap_or_else(|| self.current_log_number(track))
+    }
+
+    /// Collects all non-expired Landmark subtrees across BOTH the current active generation AND
+    /// any draining historical generations on `track` (`C3`: keeps draining Landmark-Relative MTCs
+    /// verifiable and emergency-revocable until `max_not_after_unix` passes).
+    pub fn active_trusted_subtrees_across_generations(
+        &self,
+        track: MtcCaTrack,
+        now_unix: u64,
+    ) -> Vec<TrustedLandmarkSubtree> {
+        let mut out = Vec::new();
+        for (_no, log) in self.active_logs(track) {
+            out.extend(log.landmarks.active_trusted_subtrees(now_unix));
+        }
+        out
+    }
+
+    /// Lists historical generations (`log_no < current_log_number`) eligible for retirement at `now_unix` (`C2`).
+    pub fn eligible_expired_logs(&self, track: MtcCaTrack, now_unix: u64) -> Vec<u16> {
+        let cur_no = self.current_log_number(track);
+        self.active_logs(track)
+            .filter_map(|(&no, log)| {
+                (no < cur_no && now_unix > log.max_not_after_unix).then_some(no)
+            })
+            .collect()
+    }
+
     pub fn append_to_current_log(
         &mut self,
         track: MtcCaTrack,
@@ -517,6 +561,8 @@ impl MtcDualTrackTiledStore {
         if self.base_dir.is_some() && !was_frontier_only {
             self.current_log(track)
                 .persist_checkpoint_and_compact_wal(0, false)?;
+        } else {
+            self.current_log(track).close_append_handle();
         }
         let dir = if was_frontier_only {
             None
@@ -581,7 +627,7 @@ impl MtcDualTrackTiledStore {
         }
     }
 
-    fn sweep_retired_directories(&self) {
+    pub fn sweep_retired_directories(&self) {
         let Some(ref base) = self.base_dir else {
             return;
         };
@@ -601,29 +647,17 @@ impl MtcDualTrackTiledStore {
         }
     }
 
-    pub fn prune_expired_logs(
+    /// Updates in-memory active generations and `retired_ranges` + `store_index.cbor` without yet
+    /// unlinking physical directories on disk (safe across speculative `LedgerUndo` rollbacks; `C2`, `R4`).
+    pub fn stage_prune_expired_logs(
         &mut self,
         track: MtcCaTrack,
         now_unix: u64,
     ) -> Result<Vec<u16>, String> {
-        let cur_no = self.current_log_number(track);
-        let candidates: Vec<u16> = {
-            let logs = match track {
-                MtcCaTrack::TrackAPublicWebPki => &self.track_a_logs,
-                MtcCaTrack::TrackBSovereignAgent => &self.track_b_logs,
-            };
-            logs.iter()
-                .filter_map(|(&no, log)| {
-                    (no < cur_no && now_unix > log.max_not_after_unix).then_some(no)
-                })
-                .collect()
-        };
+        let candidates = self.eligible_expired_logs(track, now_unix);
         if candidates.is_empty() {
-            self.sweep_retired_directories();
             return Ok(Vec::new());
         }
-
-        let mut dirs_to_unlink = Vec::with_capacity(candidates.len());
         {
             let (logs, retired) = match track {
                 MtcCaTrack::TrackAPublicWebPki => {
@@ -641,18 +675,31 @@ impl MtcDualTrackTiledStore {
                     retired.push(range);
                 }
                 if let Some(removed) = logs.remove(&no) {
-                    if let Some(dir) = removed.log_dir.clone() {
-                        dirs_to_unlink.push(dir);
-                    }
+                    removed.close_append_handle();
                 }
             }
         }
         self.persist_index()?;
-
-        for dir in dirs_to_unlink {
-            Self::retire_directory(&dir);
-        }
         Ok(candidates)
+    }
+
+    pub fn prune_expired_logs(
+        &mut self,
+        track: MtcCaTrack,
+        now_unix: u64,
+    ) -> Result<Vec<u16>, String> {
+        let candidates = self.stage_prune_expired_logs(track, now_unix)?;
+        self.sweep_retired_directories();
+        Ok(candidates)
+    }
+
+    /// Syncs `store_index.cbor` and `dual_commit.cbor` after a `LedgerUndo` restores a full store snapshot (`C2`).
+    pub fn sync_index_and_commit_marker_if_disk_backed(&self) -> Result<(), String> {
+        if self.base_dir.is_some() {
+            self.persist_index()?;
+            self.persist_dual_commit_marker()?;
+        }
+        Ok(())
     }
 
     #[inline]

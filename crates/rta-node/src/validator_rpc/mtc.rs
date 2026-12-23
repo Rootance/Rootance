@@ -315,8 +315,27 @@ pub(super) fn inclusion_proof(
             return;
         }
     };
+    let log_opt = match parse_query_usize(&req.query, "log") {
+        Ok(None) => None,
+        Ok(Some(v)) => match u16::try_from(v).ok().filter(|&n| track.allows_log_number(n)) {
+            Some(n) => Some(n),
+            None => {
+                write_json(
+                    stream,
+                    400,
+                    "Bad Request",
+                    json!({ "error": format!("invalid MTC log '{v}' for {}", track.slug()) }),
+                );
+                return;
+            }
+        },
+        Err(e) => {
+            write_json(stream, 400, "Bad Request", json!({ "error": e }));
+            return;
+        }
+    };
     let Some(anchored) = query_archive_blocking(archive, |tx| {
-        ArchiveRequest::ProveMtcLog(track, leaf_idx, tx)
+        ArchiveRequest::ProveMtcLog(track, log_opt, leaf_idx, tx)
     }) else {
         write_json(
             stream,

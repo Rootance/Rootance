@@ -273,7 +273,19 @@ pub(in crate::acme_server) fn finalize(
     }
 
     let cn = if verified_csr.subject.common_name.is_empty() {
-        ord_domains[0].clone()
+        ord_domains.first().cloned().unwrap_or_default()
+    } else if ord_domains.is_empty() {
+        if !final_uri_sans.contains(&verified_csr.subject.common_name) {
+            send_acme_problem(
+                stream,
+                &mut st,
+                403,
+                "urn:ietf:params:acme:error:badCSR",
+                "CSR Subject CN must be empty or match an authorized URI SAN on DNS-less Track B orders",
+            );
+            return;
+        }
+        verified_csr.subject.common_name.clone()
     } else {
         let lower_cn = verified_csr.subject.common_name.to_lowercase();
         if !ord_domains.contains(&lower_cn) {
@@ -373,7 +385,7 @@ pub(in crate::acme_server) fn finalize(
     // Branch A: Standard IETF PLANTS Merkle Tree Certificate (`mtc*`) (`W4.4`)
     // ---------------------------------------------------------------------
     if let Some(mtc_track) = mtc_track_opt {
-        let finalize_gas = if mtc_track == MtcCaTrack::TrackAPublicWebPki {
+        let finalize_gas = if validity_days <= SHORTLIVED_LEAF_VALIDITY_DAYS {
             GAS_COST_MTC_SHORTLIVED
         } else {
             GAS_COST_MTC_ENTRY
@@ -391,6 +403,33 @@ pub(in crate::acme_server) fn finalize(
             );
             return;
         }
+        let max_gen = st.config.mtc_max_entries_per_generation;
+        if max_gen > 0
+            && st
+                .chain
+                .cert_registry
+                .mtc_logs
+                .current_log(mtc_track)
+                .tree_size()
+                >= max_gen
+        {
+            let (guard, cp_res) =
+                ensure_checkpoint(shared_state, st, CheckpointFor::Landmark(mtc_track), now_unix);
+            st = guard;
+            if cp_res.is_ok() {
+                let _ = st.advance_mtc_landmark(mtc_track, now_unix);
+                let _ = st.rotate_mtc_log_via_block(mtc_track);
+            }
+        }
+        let target_height = match st.chain.next_block_height() {
+            Ok(h) => h,
+            Err(e) => {
+                let (code, kind) = gateway_op_problem(&e);
+                send_acme_problem(stream, &mut st, code, kind, &e);
+                return;
+            }
+        };
+        let expires_at = target_height + validity_blocks;
         let aia_url = format!("{}/pki/mtc/{}/ca.pem", st.base_url, mtc_track.slug());
         let tbs_entry = match (TbsCertLogEntryParams {
             issuer_ca_id: mtc_track.ca_id(QTN_DEFAULT_PEN),
@@ -408,7 +447,7 @@ pub(in crate::acme_server) fn finalize(
             authority_key_id: None,
             aia_ca_issuers_url: Some(aia_url),
         })
-        .encode_entry()
+        .encode_entry_with_profile(cert_profile)
         {
             Ok(e) => e,
             Err(e) => {

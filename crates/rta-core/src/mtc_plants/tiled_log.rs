@@ -228,6 +228,29 @@ impl BoundedTileLruCache {
     }
 }
 
+#[derive(Debug, Default)]
+pub(super) struct WalAppendHandle(Mutex<Option<fs::File>>);
+
+impl Clone for WalAppendHandle {
+    /// Clones (such as read-only `mtc_http_view` snapshots) never inherit or pin an open `O_APPEND`
+    /// file descriptor (`R4`).
+    fn clone(&self) -> Self {
+        Self(Mutex::new(None))
+    }
+}
+
+impl WalAppendHandle {
+    #[inline]
+    pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, Option<fs::File>> {
+        self.0.lock().unwrap()
+    }
+
+    #[inline]
+    pub(super) fn close(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
 #[derive(Debug)]
 struct RenderedLandmarks {
     count: usize,
@@ -263,7 +286,7 @@ pub struct MtcTiledIssuanceLog {
     latest_checkpoint_verified_trust: Option<[u8; 32]>,
     checkpoint_bodies: [std::sync::OnceLock<Arc<[u8]>>; 2],
     landmarks_body: Arc<Mutex<Option<RenderedLandmarks>>>,
-    append_file: Arc<Mutex<Option<fs::File>>>,
+    append_file: WalAppendHandle,
     /// Bounded history of recent published checkpoints (up to [`MTC_RECENT_CHECKPOINTS_CAP`]) so
     /// already-settled orders can recover covering subtrees even after later checkpoints advance (`M10`).
     pub recent_checkpoints: Vec<Arc<MtcCheckpoint>>,

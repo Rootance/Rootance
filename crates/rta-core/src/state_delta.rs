@@ -1655,6 +1655,8 @@ pub struct StateDelta {
     pub appended_ct_records: Vec<CtCertRecord>,
     /// Ordered dual-track IETF PLANTS `MtcLogEntry` leaves appended in this block (`W4.2`).
     pub appended_mtc_entries: Vec<(MtcCaTrack, MtcLogEntry)>,
+    /// Ordered deterministic multi-generation MTC lifecycle transitions (`RotateLog`, `PruneExpiredLogs`; `C2`).
+    pub mtc_lifecycle_ops: Vec<crate::mtc_plants::tiled_log::MtcLifecycleOp>,
 }
 
 impl StateDelta {

@@ -63,6 +63,7 @@ pub enum ArchiveRequest {
     /// Atomically anchored verifiable IETF PLANTS / RFC 9162 `MtcTiledLogStore` subtree inclusion proof.
     ProveMtcLog(
         rta_core::mtc_plants::MtcCaTrack,
+        Option<u16>,
         u64,
         oneshot::Sender<Option<AnchoredMtcInclusionProof>>,
     ),
@@ -729,10 +730,10 @@ where
                         .await;
                         reply.send_lossy(out);
                     }
-                    ArchiveRequest::ProveMtcLog(track, leaf_idx, reply) => {
+                    ArchiveRequest::ProveMtcLog(track, log_opt, leaf_idx, reply) => {
                         reply.send_lossy(
                             store
-                                .prove_mtc_inclusion_anchored(track, leaf_idx)
+                                .prove_mtc_inclusion_anchored_for_log(track, log_opt, leaf_idx)
                                 .await
                                 .ok(),
                         );

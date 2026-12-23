@@ -106,7 +106,8 @@ pub(in crate::acme_server) fn create(
             return;
         }
     }
-    if domains.is_empty()
+    let has_pure_uri_ident = allow_uri_sans && !uri_sans.is_empty();
+    if (domains.is_empty() && !has_pure_uri_ident)
         || domains.len() > 100
         || uri_sans.len() > 16
         || !domains.iter().all(|d| is_safe_acme_dns_identifier(d))
@@ -116,7 +117,7 @@ pub(in crate::acme_server) fn create(
             &mut st,
             400,
             "urn:ietf:params:acme:error:rejectedIdentifier",
-            "1..=100 valid RFC 1035 dns identifiers required (wildcards require dns-01)",
+            "1..=100 valid RFC 1035 dns identifiers (or Track B authorized URI identifiers) required (wildcards require dns-01)",
         );
         return;
     }
@@ -173,13 +174,18 @@ pub(in crate::acme_server) fn create(
         authz_ids.push(authz_id);
     }
 
+    let initial_status = if authz_ids.is_empty() {
+        "ready".into()
+    } else {
+        "pending".into()
+    };
     let order = AcmeOrder {
         order_id: order_id.clone(),
         account_id: acct.account_id,
         domains,
         uri_sans,
         profile_name,
-        status: "pending".into(),
+        status: initial_status,
         expires_rfc3339: format_rfc3339_from_unix(unix_now_secs().saturating_add(7 * 86_400)),
         authz_ids,
         cert_id: None,

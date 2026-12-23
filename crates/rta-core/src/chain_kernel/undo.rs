@@ -25,6 +25,7 @@ pub(super) struct LedgerUndo {
     active_beacon_round_start_height: u64,
     active_beacon_round_start_slot: u64,
     cert_counts: (u64, u64, u64),
+    prev_mtc_logs_full: Option<crate::mtc_plants::tiled_log::MtcDualTrackTiledStore>,
     mtc_undo: Option<crate::mtc_plants::tiled_log::MtcDualTrackUndo>,
     gas_rate: GasRateState,
     emission_ema: EmissionEmaState,
@@ -68,6 +69,7 @@ impl LedgerUndo {
 
         let mut touch_mtc_a = false;
         let mut touch_mtc_b = false;
+        let mut touch_mtc_lifecycle = false;
         let mut touch_legacy_vetkd_pool = false;
         for op in ops {
             match op {
@@ -292,10 +294,14 @@ impl LedgerUndo {
                 SystemOp::ReplenishLegacyVetKdPool { .. } => {
                     touch_legacy_vetkd_pool = true;
                 }
+                SystemOp::RotateMtcLog { .. } | SystemOp::PruneExpiredMtcLogs { .. } => {
+                    touch_mtc_lifecycle = true;
+                }
             }
         }
 
-        let mtc_undo = (touch_mtc_a || touch_mtc_b).then(|| {
+        let prev_mtc_logs_full = touch_mtc_lifecycle.then(|| c.cert_registry.mtc_logs.clone());
+        let mtc_undo = (!touch_mtc_lifecycle && (touch_mtc_a || touch_mtc_b)).then(|| {
             c.cert_registry
                 .mtc_logs
                 .capture_dual_track_undo(touch_mtc_a, touch_mtc_b)
@@ -346,6 +352,7 @@ impl LedgerUndo {
                 c.cert_registry.active_count(),
                 c.cert_registry.revoked_count(),
             ),
+            prev_mtc_logs_full,
             mtc_undo,
             gas_rate: c.gas_rate.clone(),
             emission_ema: c.emission_ema.clone(),
@@ -381,7 +388,13 @@ impl LedgerUndo {
                 }
             }
         }
-        if let Some(mtc_undo) = self.mtc_undo {
+        if let Some(full) = self.prev_mtc_logs_full {
+            c.cert_registry.mtc_logs = full;
+            c.cert_registry
+                .mtc_logs
+                .sync_index_and_commit_marker_if_disk_backed()
+                .expect("MTC store index rollback must succeed");
+        } else if let Some(mtc_undo) = self.mtc_undo {
             c.cert_registry
                 .mtc_logs
                 .rollback_dual_track_undo(mtc_undo)

@@ -440,10 +440,23 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
     }
 
     /// Generates an atomically anchored IETF PLANTS (`draft-09` §4.4 / RFC 9162) subtree inclusion
-    /// proof for `(track, leaf_idx)` against `anchor.ct_mmb_root`.
+    /// proof for `(track, leaf_idx)` on `track`'s current active generation against `anchor.ct_mmb_root`.
     pub async fn prove_mtc_inclusion_anchored(
         &self,
         track: MtcCaTrack,
+        leaf_idx: u64,
+    ) -> Result<AnchoredMtcInclusionProof, String> {
+        self.prove_mtc_inclusion_anchored_for_log(track, None, leaf_idx)
+            .await
+    }
+
+    /// Generates an atomically anchored IETF PLANTS (`draft-09` §4.4 / RFC 9162) subtree inclusion
+    /// proof for `(track, log_number_opt, leaf_idx)` against `anchor.ct_mmb_root` (`C3`), supporting
+    /// both the current active generation and any draining (non-pruned) historical generation.
+    pub async fn prove_mtc_inclusion_anchored_for_log(
+        &self,
+        track: MtcCaTrack,
+        log_number_opt: Option<u16>,
         leaf_idx: u64,
     ) -> Result<AnchoredMtcInclusionProof, String> {
         self.check_not_poisoned()?;
@@ -454,11 +467,16 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         if self.mtc_store.ct_mmb_root() != *anchor.ct_mmb_root {
             return Err("ct_mmb_root diverged from CommitAnchor".into());
         }
-        let log = self.mtc_store.current_log(track);
+        let cur_log = self.mtc_store.current_log(track);
+        let target_log_no = log_number_opt.unwrap_or(cur_log.log_number);
+        let log = self
+            .mtc_store
+            .log(track, target_log_no)
+            .ok_or_else(|| format!("UNKNOWN_OR_PRUNED_MTC_LOG: {}/{target_log_no}", track.slug()))?;
         let tree_size = log.tree_size();
         if leaf_idx >= tree_size {
             return Err(format!(
-                "MTC leaf_idx {leaf_idx} >= {} tree_size {tree_size}",
+                "MTC leaf_idx {leaf_idx} >= {}/{target_log_no} tree_size {tree_size}",
                 track.slug()
             ));
         }
@@ -470,6 +488,36 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             MtcCaTrack::TrackBSovereignAgent => MtcCaTrack::TrackAPublicWebPki,
         };
         let sib_log = self.mtc_store.current_log(sibling_track);
+        let inner = self.mtc_store.inner();
+        let historical_binding = (target_log_no != cur_log.log_number).then(|| {
+            let cur_a = inner.current_log_number(MtcCaTrack::TrackAPublicWebPki);
+            let cur_b = inner.current_log_number(MtcCaTrack::TrackBSovereignAgent);
+            crate::storage_engine::HistoricalMtcGenerationBinding {
+                current_track_log_number: cur_log.log_number,
+                current_track_tree_size: cur_log.tree_size(),
+                current_track_root_hash: cur_log.root_hash(),
+                track_a_historical_logs: inner
+                    .active_logs(MtcCaTrack::TrackAPublicWebPki)
+                    .filter(|(&no, _)| no != cur_a)
+                    .map(|(&no, l)| (no, l.tree_size(), l.root_hash()))
+                    .collect(),
+                track_a_retired_ranges: inner
+                    .track_a_retired_ranges
+                    .iter()
+                    .map(|r| (r.start_inclusive, r.end_inclusive))
+                    .collect(),
+                track_b_historical_logs: inner
+                    .active_logs(MtcCaTrack::TrackBSovereignAgent)
+                    .filter(|(&no, _)| no != cur_b)
+                    .map(|(&no, l)| (no, l.tree_size(), l.root_hash()))
+                    .collect(),
+                track_b_retired_ranges: inner
+                    .track_b_retired_ranges
+                    .iter()
+                    .map(|r| (r.start_inclusive, r.end_inclusive))
+                    .collect(),
+            }
+        });
         let block_record = if anchor.height > 0 {
             self.get_block_record(anchor.height).await?
         } else {
@@ -487,7 +535,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             sibling_track_log_number: sib_log.log_number,
             sibling_track_tree_size: sib_log.tree_size(),
             sibling_track_root_hash: sib_log.root_hash(),
-            historical_generations_digest: self.mtc_store.inner().historical_generations_digest(),
+            historical_generations_digest: inner.historical_generations_digest(),
+            historical_binding,
             encoded_entry,
             inclusion_proof,
         })

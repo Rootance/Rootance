@@ -71,6 +71,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             ));
         };
 
+        for op in &delta.mtc_lifecycle_ops {
+            mtc_frontier.apply_lifecycle_op(op)?;
+        }
         for (track, entry) in &delta.appended_mtc_entries {
             mtc_frontier.append_entry(*track, entry)?;
         }
@@ -354,6 +357,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             c.post_mtc_frontier.ct_commitment_root()
         } else {
             let mut frontier = self.mtc_store.inner().frontier();
+            for op in &delta.mtc_lifecycle_ops {
+                frontier.apply_lifecycle_op(op)?;
+            }
             for (track, entry) in &delta.appended_mtc_entries {
                 frontier.append_entry(*track, entry)?;
             }
@@ -390,6 +396,46 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             .map(|track| store.current_log(track).tree_size() / 256)
         };
         let old_seals = sealed_counts(&self.mtc_store);
+        for op in &delta.mtc_lifecycle_ops {
+            match op {
+                rta_core::mtc_plants::tiled_log::MtcLifecycleOp::RotateLog {
+                    track,
+                    new_log_number,
+                    post_historical_digest,
+                } => {
+                    let actual_new = self
+                        .mtc_store
+                        .rotate_to_next_log(*track)
+                        .inspect_err(|_| self.poisoned = true)?;
+                    if actual_new != *new_log_number
+                        || self.mtc_store.inner().historical_generations_digest()
+                            != **post_historical_digest
+                    {
+                        self.poisoned = true;
+                        return Err("STORAGE_ENGINE_MTC_ROTATE_DIGEST_MISMATCH".into());
+                    }
+                }
+                rta_core::mtc_plants::tiled_log::MtcLifecycleOp::PruneExpiredLogs {
+                    track,
+                    cutoff_unix_secs,
+                    pruned_logs,
+                    post_historical_digest,
+                } => {
+                    let actual_pruned = self
+                        .mtc_store
+                        .inner_mut()
+                        .stage_prune_expired_logs(*track, *cutoff_unix_secs)
+                        .inspect_err(|_| self.poisoned = true)?;
+                    if &actual_pruned != pruned_logs
+                        || self.mtc_store.inner().historical_generations_digest()
+                            != **post_historical_digest
+                    {
+                        self.poisoned = true;
+                        return Err("STORAGE_ENGINE_MTC_PRUNE_DIGEST_MISMATCH".into());
+                    }
+                }
+            }
+        }
         self.append_mtc_entries(&delta.appended_mtc_entries, false)
             .await?;
         let actual_post_ct_root = self.mtc_store.ct_mmb_root();
@@ -608,8 +654,14 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         }
         self.commit_anchor = Some(anchor);
         self.checkpoint_bodies = Default::default();
-        if self.mtc_store.inner().is_disk_backed() && old_seals != sealed_counts(&self.mtc_store) {
+        if !delta.mtc_lifecycle_ops.is_empty()
+            || (self.mtc_store.inner().is_disk_backed()
+                && old_seals != sealed_counts(&self.mtc_store))
+        {
             self.persist_mtc_aux_metadata().await?;
+        }
+        if !delta.mtc_lifecycle_ops.is_empty() {
+            self.mtc_store.inner().sweep_retired_directories();
         }
         if height.is_multiple_of(256) {
             let _ = self.header_log.save_sealed_frontier();

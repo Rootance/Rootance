@@ -67,8 +67,8 @@ flowchart TB
 
 | 证书形态 | ACME 获取方式 | 证明字段（`id-alg-mtcProof`）里装了什么 | 体积与验签耗时 | 适用时机 |
 | :--- | :--- | :--- | :--- | :--- |
-| **1. Standalone MTC（独立自包含证书）** | 订单 `finalize` 完成后访问 `GET /acme/cert/{id}` **秒级立即返回**（`200 OK`），响应头附带 `Link: <.../acme/cert/{id}/landmark>; rel="acme-optional-alternate"` | 通向当前最新树头的默克尔路径 **+** `CA + >= 2` 家独立镜像共签者在 `"subtree/v1\n\0"` 上的 `ML-DSA` 共签 | 完整 DER 约 `10.3–12.3 KB`（依然显著小于传统后量子多级签名链 + SCT！） | **第 0 秒即刻上线**：新业务启动无需等待任何地标周期 |
-| **2. Landmark-Relative MTC（0 签名地标相对证书）** | 后台轮询 `GET /acme/cert/{id}/landmark`：地标未覆盖前返回 `202 Accepted` + `Retry-After`；一旦地标推进覆盖该叶子，立即返回 `200 OK` PEM | **0 个签名！** 仅含覆盖目标叶子的左或右子树区间 `[start, end)` + 若干个 32 字节 SHA-256 兄弟哈希 | 证明仅 **`~300–812 B`（`< 1 KB`）** · 完整证书 DER **`~2.4 KB`** · 验签 **`~1.69 µs`** | **稳态极致性能**：ACME 客户端拿到 `200 OK` 后在后台热替换，享受亚千字节极速握手 |
+| **1. Standalone MTC（独立自包含证书）** | 订单 `finalize` 完成后访问 `GET /acme/cert/{id}`（或 `GET /pki/mtc/{track}/cert/{serial_hex}`）**秒级立即返回**（`200 OK`），响应头附带 `Link: <.../acme/cert/{id}/landmark>; rel="acme-optional-alternate"`（支持 `Accept: application/pem-certificate-chain-with-properties` 返回 `trust_anchor_id` 与 `trust_anchor_groups` 属性） | 通向当前最新树头的默克尔路径 **+** `CA + >= 2` 家独立镜像共签者在 `"subtree/v1\n\0"` 上的 `ML-DSA` 共签 | 完整 DER 约 `10.3–12.3 KB`（依然显著小于传统后量子多级签名链 + SCT！） | **第 0 秒即刻上线**：新业务启动无需等待任何地标周期 |
+| **2. Landmark-Relative MTC（0 签名地标相对证书）** | 后台轮询 `GET /acme/cert/{id}/landmark`（或 `GET /pki/mtc/{track}/cert/{serial_hex}?landmark=1`）：地标未覆盖前返回 `202 Accepted` + `Retry-After`；一旦地标推进覆盖该叶子，立即返回 `200 OK` PEM（同样支持 `application/pem-certificate-chain-with-properties`） | **0 个签名！** 仅含覆盖目标叶子的左或右子树区间 `[start, end)` + 若干个 32 字节 SHA-256 兄弟哈希 | 证明仅 **`~300–812 B`（`< 1 KB`）** · 完整证书 DER **`~2.4 KB`** · 验签 **`~1.69 µs`** | **稳态极致性能**：ACME 客户端拿到 `200 OK` 后在后台热替换，享受亚千字节极速握手 |
 
 ---
 
@@ -80,8 +80,8 @@ flowchart TB
 
 | 轨道 | 信任锚前缀（`TrustAnchorId`） | 日志代际号 `log_number` | 允许签发的业务与 ACME Profile | 独立镜像共签门禁 |
 | :--- | :--- | :--- | :--- | :--- |
-| **`Track A`** *（公网 Web HTTPS 专轨）* | `56555.1`（日志 `56555.1.0.<log_number>`） | `1 ..= 32,768`（`0x0001..=0x8000`） | 纯 `id-kp-serverAuth` 公网域名/IP 证书（`mtcServer` 45 天、`mtcShortlived` 7 天；硬上限 47 天） | **严格失败关闭（Fail-Closed）**：必须凑齐 `CA + >= 2` 家独立外部镜像共签，缺一不可 |
-| **`Track B`** *（企业 mTLS 与智能体专轨）* | `56555.2`（日志 `56555.2.0.<log_number>`） | `32,769 ..= 65,535`（`0x8001..=0xFFFF`） | `clientAuth` 双向认证、微服务网格、自主 AI 智能体 URI SAN 身份 | 遵循 Track B 治理策略，与公网浏览器根信任锚物理隔离 |
+| **`Track A`** *（公网 Web HTTPS 专轨）* | `56555.1`（日志 `56555.1.0.<log_number>`） | `1 ..= 32,768`（`0x0001..=0x8000`） | 纯 `id-kp-serverAuth` 公网域名/IP 证书（`mtcServer` 45 天、`mtcShortlived` / `mtc` 7 天；硬上限 47 天） | **严格失败关闭（Fail-Closed）**：必须凑齐 `CA + >= 2` 家独立外部镜像共签，缺一不可 |
+| **`Track B`** *（企业 mTLS 与智能体专轨）* | `56555.2`（日志 `56555.2.0.<log_number>`） | `32,769 ..= 65,535`（`0x8001..=0xFFFF`） | 纯 `clientAuth`（`mtcClient` 90 天）或双向 `mTLS`（`mtc-track-b` 90 天）、微服务网格、自主 AI 智能体 URI SAN 身份 | 遵循 Track B 治理策略，与公网浏览器根信任锚物理隔离 |
 
 同时，每张 MTC 证书都拥有**确定性编码的 64 位序列号**：
 $$\text{serial} = (\text{log\_number} \ll 48) \;\mid\; \text{leaf\_index} \quad (\ge 2^{48})$$
@@ -99,15 +99,15 @@ $$\text{serial} = (\text{log\_number} \ll 48) \;\mid\; \text{leaf\_index} \quad 
 - 任何普通对象存储（S3 / R2）、Nginx 或静态 CDN 都能以接近零成本镜像全网证书透明树。
 - **多机磁盘瓦片持久化与 `O(Δ)` 零拷贝回滚**：在多机 `rta-validator` 节点中，内存链以 `frontier_only` 模式运行（内存仅保留 `O(log N)` 前沿哈希），完整叶子条目与高度-8 瓦片全部直落 `StorageEngine.mtc_tiles`（`MtcTiledLogStore`），配合投机批 `O(Δ)` 回滚与多机显式检查点发布接口（`POST /rpc/mtc/{track}/publish-checkpoint`）。
 
-验证者发布检查点前，运营者需用 `rta-validator --mtc-trust FILE` 为每条轨道指定本地可信 JSON 文件。文件包含 `track`（`track-a` 或 `track-b`）、`caDerHex`（CA 证书 DER 的十六进制编码）和与 `cosigners.json` 同格式的 `mirrorCosigners` 数组。请通过独立渠道核实这些密钥和机构归属。未配置的轨道拒绝外部发布。晋升地标时，CA 和各见证者必须对同一个日志、树大小和根签名。按去除首尾空白并转为小写的机构名去重，A 轨至少两家，B 轨至少一家。
+验证者发布检查点前，运营者需用 `rta-validator --mtc-trust FILE` 为每条轨道指定本地可信 JSON 文件。文件包含 `track`（`track-a` 或 `track-b`）、`caDerHex`（CA 证书 DER 的十六进制编码）和与 `cosigners.json` 同格式的 `mirrorCosigners` 数组。请通过独立渠道核实这些密钥和机构归属。未配置的轨道拒绝外部发布。请求晋升地标（`?landmark=1`）时还须携带运营者 Bearer 令牌或由该轨道 CA 共签者签署 `"QTN-MTC-LANDMARK-ALLOC-V1\n\0"` 的 `X-RTA-MTC-Landmark-Sig` 请求头并遵守最小地标间隔；同时 CA 和各见证者必须对同一个日志、树大小和根签名。按去除首尾空白并转为小写的机构名去重，A 轨至少两家，B 轨至少一家。
 
 发布检查点时，验证者根据前后树大小重算覆盖区间，分别核验整树和每个非空覆盖子树的 CA 与独立镜像会签。各组签名按共签者 ID 严格升序排列。覆盖子树的签名时间戳为零，空区间不得附签名。整树见证时间与 CA 时间最多相差 300 秒。
 
-- **按代退休**。Track A 最长 47 天，Track B 最长 90 天。旧代次在 `now_unix > max_not_after_unix` 后才可退休。先持久化退休区间并移出服务目录，再后台删除，重启时重试。清理成本取决于目录和文件数量。历史日志有独立的保留周期。正常投机回滚按增量处理，磁盘截断仍需按瓦片流式扫描保留前缀。
+- **确定性跨代轮换与按代退休**。代际轮换（`SystemOp::RotateMtcLog`、`POST /pki/mtc/{track}/rotate-log`）与过期代际清理（`SystemOp::PruneExpiredMtcLogs`、`POST /pki/mtc/{track}/prune-expired`）均作为确定性区块系统操作执行，确保全网节点与历史区块重放算出完全一致的 `ct_mmb_root`。在旧代次（`log_number < current_log_number`）排空存续期内，其有效 Landmark 继续汇总发布在 `cosigners.json` 中，链上锚定包含证明可通过 `?log=<log_number>` 查询，`0 Gas` 紧急吊销保持立即可用。Track A 最长 47 天，Track B 最长 90 天；旧代次在 `now_unix > max_not_after_unix` 后才可退休，物理瓦片目录仅在区块终局提交后异步清扫以保障投机回滚安全。
 
-### 4.3 RFC 9925 无签名 MTC CA 信任锚
+### 4.3 RFC 9925 无签名 MTC CA 信任锚与滚动序列号窗口
 
-因为在 MTC 体系中，密码学信任直接来自共签检查点与 TLS 握手协商的 `TrustAnchorId`（`draft-ietf-tls-trust-anchor-ids`），`GET /pki/mtc/{track}/ca.pem` 输出严格遵循 **RFC 9925** 的无签名 MTC CA 锚证书（携带 `id-pe-mtcCertificationAuthority-SHA256 = 1.3.6.1.5.5.7.1.38` 与符合 `c2sp.org/mtc-tlog` 的 ASN.1 `SEQUENCE OF IA5String` 日志前缀发现扩展 `1.3.6.1.4.1.64829.2.2`）。
+因为在 MTC 体系中，密码学信任直接来自共签检查点与 TLS 握手协商的 `TrustAnchorId`（`draft-ietf-tls-trust-anchor-ids`），`GET /pki/mtc/{track}/ca.pem` 输出严格遵循 **RFC 9925** 的无签名 MTC CA 锚证书，携带动态滚动 `[minSerial, maxSerial]` 代际窗口（随退役清理抬升 `minSerial`、将 `maxSerial` 限制在当前代际往后至多 4 代，并由镜像共签节点同步执行代际窗口校验）的 `id-pe-mtcCertificationAuthority-SHA256 = 1.3.6.1.5.5.7.1.38`，以及符合 `c2sp.org/mtc-tlog` 的 ASN.1 `SEQUENCE OF IA5String` 日志前缀发现扩展 `1.3.6.1.4.1.64829.2.2`。
 
 ---
 
@@ -119,7 +119,7 @@ Rootance 的离线验证器（`crates/rta-core/src/mtc_plants/verify.rs` 中的 
 
 1. 校验 X.509v3 内外层算法标识一致为 `id-alg-mtcProof`（`1.3.6.1.5.5.7.6.67`），并核对 Track A / Track B 的 EKU 与 SAN 合规边界；
 2. 校验当前真实时间 `not_before <= validation_unix_secs <= not_after` 且总有效期未超标；
-3. 校验由 CA 签名的吊销与退役状态源（`GET /pki/mtc/{track}/cosigners.json`，签名域 `"QTN-MTC-REVOCATION-STATUS-V3\n\0"`），强制要求该状态源处于新鲜有效窗口内（`status_issued_at <= validation_unix_secs <= status_expires_at`）；
+3. 校验由 CA 签名的吊销、退役代际与活跃地标状态源（`GET /pki/mtc/{track}/cosigners.json`，签名域 `"QTN-MTC-REVOCATION-STATUS-V3\n\0"`，同时绑定 `revokedSerials`、`retiredSerialRanges` 与 `activeLandmarkSubtrees`），强制要求该状态源处于新鲜有效窗口内（`status_issued_at <= validation_unix_secs <= status_expires_at`；仅纯结构测试可显式传入 `--allow-missing-revocation`）；
 4. 对有序区间列表 `revokedSerials`（`RevokedSerialRange`）和 `retiredSerialRanges` 执行 $O(\log R)$ 二分查找，命中已吊销或已退役代际立即拒绝；
 5. 直接从待验 X.509 `TBS` 证书正文中确定性重建 `MTCLogEntry` 叶子字节（确保证书上的每一个字段都无法篡改）；
 6. 沿默克尔兄弟哈希重算子树根，并校验：

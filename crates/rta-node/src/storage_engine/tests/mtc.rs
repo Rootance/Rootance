@@ -923,3 +923,243 @@ fn stage1_window_a_mtc_crash_preserves_l1_header_tiles_and_guards_landmark_auth(
     });
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn stage2_simplex_rotate_and_prune_ops_and_draining_generation_anchored_proof() {
+    let runner = deterministic::Runner::seeded(0x90DB_57A2);
+    runner.start(|context| async move {
+        let mut chain = make_small_chain(202);
+        let (alice_pk, _) = ml_dsa_65::KG::keygen_from_seed(&[0xD2; 32]);
+        let alice_pk_bytes = alice_pk.into_bytes().to_vec();
+        let alice = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &alice_pk_bytes, 0);
+        let proposer = AccountId::GATEWAY_PROPOSER;
+        chain
+            .apply_system_op(SystemOp::RegisterAccount {
+                account: alice,
+                add_bond_uqtn: 100 * MICRO_QTN,
+                add_liquid_uqtn: 500 * MICRO_QTN,
+                credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
+                    cred_id: "alice-0".into(),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: alice_pk_bytes.into(),
+                },
+                derivation_nonce: 0,
+                pq_lock: true,
+            })
+            .unwrap();
+
+        let d0 = [0x60u8; 32];
+        let mut store = StorageEngine::open_simulation(context.child("s2_store"), "val-s2")
+            .await
+            .unwrap();
+        store.seed_genesis_if_empty(&chain, d0).await.unwrap();
+
+        let track_a = MtcCaTrack::TrackAPublicWebPki;
+        let mk_entry = |host: &str, nb: u64, na: u64, tag: u8| {
+            MtcLogEntry::new_tbs_cert(
+                (TbsCertLogEntryParams {
+                    issuer_ca_id: track_a.ca_id(QTN_DEFAULT_PEN),
+                    track: track_a,
+                    not_before_unix: nb,
+                    not_after_unix: na,
+                    common_name: host.into(),
+                    dns_sans: vec![host.into()],
+                    ip_sans: vec![],
+                    uri_sans: vec![],
+                    email_sans: vec![],
+                    spki_alg_tlv: DER_ALG_ID_ML_DSA_65.to_vec(),
+                    spki_sha256: [tag; 32],
+                    subject_key_id: None,
+                    authority_key_id: None,
+                    aia_ca_issuers_url: None,
+                })
+                .encode_entry()
+                .unwrap(),
+            )
+        };
+
+        // Block 1: append entry (log 1, index 0) expiring at `1_750_100_000`.
+        let entry1 = mk_entry("gen1-s2.qtn.network", 1_750_000_000, 1_750_100_000, 0x11);
+        let s1 = encode_mtc_serial(1, 0).unwrap().to_be_bytes().to_vec();
+        let k1 = leaf_or_mtc_cert_smt_key(&chain.ica_ski, QTN_DEFAULT_PEN, &s1);
+        let prep1 = chain
+            .prepare_simplex_block(
+                proposer,
+                1,
+                2_000,
+                1,
+                [0x61; 32],
+                vec![SystemOp::AppendMtcLogEntry {
+                    track: track_a,
+                    expected_log_number: 1,
+                    expected_index: 0,
+                    entry_tls: ByteBuf::from(entry1.encode().unwrap()),
+                    record_key: ByteArray::new(k1),
+                    height: 1,
+                    record: CtCertRecord {
+                        serial_bytes: s1.into(),
+                        subject_dn: "CN=gen1-s2.qtn.network".into(),
+                        spki_sha256: ByteArray::new([0x11; 32]),
+                        logged_at_height: 1,
+                        updated_at_height: 1,
+                        expires_at_height: 50_001,
+                        status: CertLifecycleStatus::Active,
+                        expires_at_unix_secs: 1_750_100_000,
+                    },
+                    owner: alice,
+                }],
+                vec![],
+            )
+            .unwrap();
+        let (tok1, c1) = store
+            .prepare_speculative_block(d0, 1, prep1.state_delta())
+            .await
+            .unwrap();
+        let (blk1, delta1) = chain.finalize_prepared_simplex_block(prep1, Some(c1)).unwrap();
+        let d1 = [0x61u8; 32];
+        store
+            .register_speculative_block(tok1, d1, blk1.header_hash())
+            .unwrap();
+        store
+            .commit_block(
+                FinalizedBlockArchive {
+                    ledger_block: &blk1,
+                    simplex_digest: d1,
+                    simplex_block: b"s2-blk-1",
+                    certificate: b"s2-cert-1",
+                    certified_digest: d1,
+                },
+                &delta1,
+            )
+            .await
+            .unwrap();
+
+        // Block 2: deterministic `SystemOp::RotateMtcLog` (`1 -> 2`) + append entry in log 2!
+        let entry2 = mk_entry("gen2-s2.qtn.network", 1_750_000_000, 1_750_500_000, 0x22);
+        let s2 = encode_mtc_serial(2, 0).unwrap().to_be_bytes().to_vec();
+        let k2 = leaf_or_mtc_cert_smt_key(&chain.ica_ski, QTN_DEFAULT_PEN, &s2);
+        let prep2 = chain
+            .prepare_simplex_block(
+                proposer,
+                2,
+                4_000,
+                2,
+                [0x62; 32],
+                vec![
+                    SystemOp::RotateMtcLog {
+                        track: track_a,
+                        expected_new_log_number: 2,
+                        height: 2,
+                    },
+                    SystemOp::AppendMtcLogEntry {
+                        track: track_a,
+                        expected_log_number: 2,
+                        expected_index: 0,
+                        entry_tls: ByteBuf::from(entry2.encode().unwrap()),
+                        record_key: ByteArray::new(k2),
+                        height: 2,
+                        record: CtCertRecord {
+                            serial_bytes: s2.into(),
+                            subject_dn: "CN=gen2-s2.qtn.network".into(),
+                            spki_sha256: ByteArray::new([0x22; 32]),
+                            logged_at_height: 2,
+                            updated_at_height: 2,
+                            expires_at_height: 250_002,
+                            status: CertLifecycleStatus::Active,
+                            expires_at_unix_secs: 1_750_500_000,
+                        },
+                        owner: alice,
+                    },
+                ],
+                vec![],
+            )
+            .unwrap();
+        let (tok2, c2) = store
+            .prepare_speculative_block(d1, 2, prep2.state_delta())
+            .await
+            .unwrap();
+        let (blk2, delta2) = chain.finalize_prepared_simplex_block(prep2, Some(c2)).unwrap();
+        let d2 = [0x62u8; 32];
+        store
+            .register_speculative_block(tok2, d2, blk2.header_hash())
+            .unwrap();
+        store
+            .commit_block(
+                FinalizedBlockArchive {
+                    ledger_block: &blk2,
+                    simplex_digest: d2,
+                    simplex_block: b"s2-blk-2",
+                    certificate: b"s2-cert-2",
+                    certified_digest: d2,
+                },
+                &delta2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.mtc_tiled_store().current_log_number(track_a),
+            2
+        );
+        assert_eq!(store.mtc_tiled_store().ct_mmb_root(), chain.cert_registry.root());
+
+        // `C3`: Prove anchored inclusion for draining generation `log 1` while `current_log == 2`!
+        let draining_proof = store
+            .prove_mtc_inclusion_anchored_for_log(track_a, Some(1), 0)
+            .await
+            .unwrap();
+        assert_eq!(draining_proof.log_number, 1);
+        assert!(draining_proof.historical_binding.is_some());
+        draining_proof
+            .verify_against_ct_root(&draining_proof.anchor.ct_mmb_root)
+            .unwrap();
+        let mut tampered = draining_proof.clone();
+        tampered.track_root_hash[0] ^= 0xFF;
+        assert!(tampered
+            .verify_against_ct_root(&draining_proof.anchor.ct_mmb_root)
+            .is_err());
+
+        // Block 3: deterministic `SystemOp::PruneExpiredMtcLogs` retiring log 1 at `cutoff = 1_750_200_000`!
+        let prep3 = chain
+            .prepare_simplex_block(
+                proposer,
+                3,
+                6_000,
+                3,
+                [0x63; 32],
+                vec![SystemOp::PruneExpiredMtcLogs {
+                    track: track_a,
+                    cutoff_unix_secs: 1_750_200_000,
+                    expected_pruned_logs: vec![1],
+                    height: 3,
+                }],
+                vec![],
+            )
+            .unwrap();
+        let (tok3, c3) = store
+            .prepare_speculative_block(d2, 3, prep3.state_delta())
+            .await
+            .unwrap();
+        let (blk3, delta3) = chain.finalize_prepared_simplex_block(prep3, Some(c3)).unwrap();
+        let d3 = [0x63u8; 32];
+        store
+            .register_speculative_block(tok3, d3, blk3.header_hash())
+            .unwrap();
+        store
+            .commit_block(
+                FinalizedBlockArchive {
+                    ledger_block: &blk3,
+                    simplex_digest: d3,
+                    simplex_block: b"s2-blk-3",
+                    certificate: b"s2-cert-3",
+                    certified_digest: d3,
+                },
+                &delta3,
+            )
+            .await
+            .unwrap();
+        assert!(store.mtc_tiled_store().log(track_a, 1).is_none());
+        assert_eq!(chain.cert_registry.mtc_logs.track_a_retired_ranges.len(), 1);
+        assert_eq!(store.mtc_tiled_store().ct_mmb_root(), chain.cert_registry.root());
+    });
+}

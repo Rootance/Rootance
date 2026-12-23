@@ -2182,7 +2182,23 @@ pub struct TbsCertLogEntryParams {
 }
 
 impl TbsCertLogEntryParams {
+    /// Validates `params` against `params.track` policy and constructs `TbsCertificateLogEntry`
+    /// using the default EKU set for `self.track`.
     pub fn encode_entry(&self) -> Result<TbsCertificateLogEntry, String> {
+        let default_profile = match self.track {
+            MtcCaTrack::TrackAPublicWebPki => crate::x509::CertProfile::EndEntityTlsServer,
+            MtcCaTrack::TrackBSovereignAgent => crate::x509::CertProfile::EndEntityMtlsDual,
+        };
+        self.encode_entry_with_profile(default_profile)
+    }
+
+    /// Encodes `TbsCertificateLogEntry` with profile-specific EKU OIDs (`EndEntityTlsServer` ->
+    /// pure `serverAuth`, `EndEntityTlsClient` -> pure `clientAuth` on Track B, `EndEntityMtlsDual`
+    /// -> `serverAuth + clientAuth` on Track B; `C5`).
+    pub fn encode_entry_with_profile(
+        &self,
+        profile: crate::x509::CertProfile,
+    ) -> Result<TbsCertificateLogEntry, String> {
         if self.not_after_unix < self.not_before_unix {
             return Err("LEAF_INVALID_VALIDITY_WINDOW".into());
         }
@@ -2229,9 +2245,15 @@ impl TbsCertLogEntryParams {
             &der_seq(&[der_tlv(0x80, aki_bytes)]),
         ));
 
-        let eku_oids: Vec<Vec<u8>> = match self.track {
-            MtcCaTrack::TrackAPublicWebPki => vec![der_oid(OID_KP_SERVER_AUTH)],
-            MtcCaTrack::TrackBSovereignAgent => {
+        let eku_oids: Vec<Vec<u8>> = match (self.track, profile) {
+            (MtcCaTrack::TrackAPublicWebPki, _)
+            | (MtcCaTrack::TrackBSovereignAgent, crate::x509::CertProfile::EndEntityTlsServer) => {
+                vec![der_oid(OID_KP_SERVER_AUTH)]
+            }
+            (MtcCaTrack::TrackBSovereignAgent, crate::x509::CertProfile::EndEntityTlsClient) => {
+                vec![der_oid(OID_KP_CLIENT_AUTH)]
+            }
+            (MtcCaTrack::TrackBSovereignAgent, _) => {
                 vec![der_oid(OID_KP_SERVER_AUTH), der_oid(OID_KP_CLIENT_AUTH)]
             }
         };
@@ -2280,6 +2302,56 @@ impl TbsCertLogEntryParams {
         entry.validate_for_track(self.track)?;
         Ok(entry)
     }
+}
+
+/// Maximum lookahead log generations beyond `current_log_number` permitted in rolling MTC CA
+/// `maxSerial` bounds and Mirror Cosigner active generation windows (`draft-09` §7.5 & §12.2.2, `S3`).
+pub const MTC_MAX_LOOKAHEAD_GENERATIONS: u16 = 4;
+
+/// Computes the rolling `(min_serial, max_serial)` bounds for an MTC CA certificate (`S3`),
+/// advancing `min_serial` as retired generations are pruned and bounding `max_serial` to at most
+/// [`MTC_MAX_LOOKAHEAD_GENERATIONS`] generations ahead of `current_log`.
+pub fn compute_rolling_mtc_ca_serial_bounds(
+    track: MtcCaTrack,
+    min_active_log: u16,
+    current_log: u16,
+) -> (u64, u64) {
+    let (part_min_log, part_max_log) = match track {
+        MtcCaTrack::TrackAPublicWebPki => (TRACK_A_INITIAL_LOG_NUMBER, TRACK_A_MAX_LOG_NUMBER),
+        MtcCaTrack::TrackBSovereignAgent => (TRACK_B_INITIAL_LOG_NUMBER, TRACK_B_MAX_LOG_NUMBER),
+    };
+    let eff_min_log = min_active_log.clamp(part_min_log, part_max_log);
+    let eff_cur_log = current_log.clamp(eff_min_log, part_max_log);
+    let eff_max_log = eff_cur_log
+        .saturating_add(MTC_MAX_LOOKAHEAD_GENERATIONS)
+        .min(part_max_log);
+    let min_serial = (eff_min_log as u64) << 48;
+    let max_serial = ((eff_max_log as u64) << 48) | 0x0000_FFFF_FFFF_FFFF;
+    (min_serial, max_serial)
+}
+
+/// Formats an `application/pem-certificate-chain-with-properties` response body (`draft-09` §8.1,
+/// §8.2, §8.2.1 & §9.2; `C5`) attaching `trust_anchor_id` and `trust_anchor_groups` properties:
+/// - Standalone (`landmark_number == None`): `trust_anchor_id: <caID>`, `trust_anchor_groups: <caID>.2.{0-}.{0-}`
+/// - Landmark-Relative (`landmark_number == Some(L)`): `trust_anchor_id: <caID>.1.<N>.<L>`,
+///   `trust_anchor_groups: <caID>.2.<N>.{<L>-}`
+pub fn format_mtc_pem_with_properties(
+    pem_block: &str,
+    ca_id: &TrustAnchorId,
+    log_number: u16,
+    landmark_number: Option<u64>,
+) -> Result<String, String> {
+    let ca_dotted = ca_id.to_dotted_ascii()?;
+    let (tai_str, groups_str) = match landmark_number {
+        None => (ca_dotted.clone(), format!("{ca_dotted}.2.{{0-}}.{{0-}}")),
+        Some(lm_no) => {
+            let lm_tai = ca_id.landmark_id(log_number, lm_no)?.to_dotted_ascii()?;
+            (lm_tai, format!("{ca_dotted}.2.{log_number}.{{{lm_no}-}}"))
+        }
+    };
+    Ok(format!(
+        "trust_anchor_id: {tai_str}\ntrust_anchor_groups: {groups_str}\n{pem_block}"
+    ))
 }
 
 /// Domain-separation prefix for CA-signed MTC revocation, retired-generation & active-landmark status responses (`M04`, `S1`).

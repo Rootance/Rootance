@@ -352,6 +352,23 @@ impl MtcHttpMirrorCosignerClient {
         if !track.allows_log_number(log_no) {
             return Err(format!("MIRROR_LOG_NUMBER_OUTSIDE_TRACK_PARTITION: {log_no}"));
         }
+        // Bound accepted `log_no` to a rolling window around the highest audited generation on
+        // `track` (`draft-09` §7.5 & §12.2.2, `S3`), preventing unbounded future generation creation.
+        let highest_seen = self
+            .verified_frontiers
+            .keys()
+            .filter_map(|&(t, no)| (t == track).then_some(no))
+            .max()
+            .unwrap_or_else(|| track.initial_log_number());
+        let min_allowed = highest_seen
+            .saturating_sub(MTC_MAX_LOOKAHEAD_GENERATIONS)
+            .max(track.initial_log_number());
+        let max_allowed = highest_seen.saturating_add(MTC_MAX_LOOKAHEAD_GENERATIONS);
+        if log_no < min_allowed || log_no > max_allowed {
+            return Err(format!(
+                "MIRROR_LOG_NUMBER_OUTSIDE_ACTIVE_WINDOW: log_no={log_no} outside [{min_allowed}, {max_allowed}]"
+            ));
+        }
         let ca_pk_arr = self.resolve_pinned_ca_pk(track)?;
         let prev_frontier = self
             .verified_frontiers

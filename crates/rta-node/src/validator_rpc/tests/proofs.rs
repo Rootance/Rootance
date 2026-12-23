@@ -874,6 +874,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
                 .unwrap()
                 .try_into()
                 .unwrap(),
+                historical_binding: None,
                 encoded_entry: hex::decode(ctv["encoded_entry_hex"].as_str().unwrap()).unwrap(),
                 inclusion_proof: inc_bytes,
             };

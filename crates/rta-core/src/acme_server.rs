@@ -69,17 +69,19 @@ use crate::mtc_plants::tiled_log::{
 use crate::mtc_plants::{
     assemble_landmark_relative_mtc_x509_der, assemble_standalone_mtc_x509_der,
     build_unsigned_mtc_ca_certificate_der_with_log_prefix, cert_smt_key,
+    compute_rolling_mtc_ca_serial_bounds, decode_mtc_serial,
     encode_mtc_revocation_status_signing_payload, encode_mtc_serial,
-    extract_mtc_x509_serial_and_mldsa65_pk, extract_x509_aki_and_der_serial_content,
-    find_covering_subtrees, is_valid_subtree_in_tree, leaf_or_mtc_cert_smt_key, mtc_issuer_ski_20,
-    sign_cosigned_subtree_mldsa44, verify_mtc_certificate, verify_subtree_consistency_proof,
-    CertLifecycleStatus, CertRegistryLedger, CosignedSubtree, CtCertRecord, Hash256,
-    MtcCaCertificateParams, MtcCaTrack, MtcCosignerPolicy, MtcCosignerSigAlg, MtcCosignature,
-    MtcLogEntry, MtcLogEntryPayload, MtcVerifierContext, RevokedSerialRange, TbsCertLogEntryParams,
-    TbsCertificateLogEntry, TrustAnchorId, TrustedCosignerKey, CHROME_CQRP_SHORTLIVED_BLOCKS,
-    DEFAULT_LEAF_VALIDITY_BLOCKS, DER_ALG_ID_ML_DSA_65, ML_DSA_44_PK_BYTES, ML_DSA_44_SIG_BYTES,
-    ML_DSA_44_SK_BYTES, MTC_MAX_SERIAL, MTC_MIN_SERIAL, MTC_REVOCATION_STATUS_TTL_SECS,
-    QTN_DEFAULT_PEN,
+    extract_mtc_x509_serial_and_mldsa65_pk, extract_mtc_x509_serial_and_spki,
+    extract_x509_aki_and_der_serial_content, find_covering_subtrees,
+    format_mtc_pem_with_properties, is_valid_subtree_in_tree, leaf_or_mtc_cert_smt_key,
+    mtc_issuer_ski_20, sign_cosigned_subtree_mldsa44, verify_mtc_certificate,
+    verify_subtree_consistency_proof, CertLifecycleStatus, CertRegistryLedger, CosignedSubtree,
+    CtCertRecord, Hash256, MtcCaCertificateParams, MtcCaTrack, MtcCosignerPolicy,
+    MtcCosignerSigAlg, MtcCosignature, MtcLogEntry, MtcLogEntryPayload, MtcVerifierContext,
+    RevokedSerialRange, TbsCertLogEntryParams, TbsCertificateLogEntry, TrustAnchorId,
+    TrustedCosignerKey, CHROME_CQRP_SHORTLIVED_BLOCKS, DEFAULT_LEAF_VALIDITY_BLOCKS,
+    DER_ALG_ID_ML_DSA_65, ML_DSA_44_PK_BYTES, ML_DSA_44_SIG_BYTES, ML_DSA_44_SK_BYTES,
+    MTC_MAX_LOOKAHEAD_GENERATIONS, MTC_MIN_SERIAL, MTC_REVOCATION_STATUS_TTL_SECS, QTN_DEFAULT_PEN,
 };
 use crate::p2p_node::{
     check_caa_issuance, is_safe_acme_dns_identifier, load_wal_tombstones, system_dns_resolver,
@@ -200,6 +202,8 @@ pub struct GatewayConfig {
     pub operator_bearer_token: Option<String>,
     /// Periodic automatic Landmark progression interval in seconds (`0` disables background thread, `M06`).
     pub mtc_landmark_interval_secs: u64,
+    /// Optional automatic log-generation rotation threshold (`0` disables entry-count auto-rotation; `C2`).
+    pub mtc_max_entries_per_generation: u64,
     /// Optional external independent Mirror Cosigner endpoints (`M02`). When empty, local devnet
     /// startup spawns 2 isolated `MtcMirrorCosignerDaemon` services with independent OS-CSPRNG keys
     /// persisted in `<data_dir>/mirrors/mirror-*.cbor` (zero gateway access to mirror private keys).
@@ -236,6 +240,7 @@ impl Default for GatewayConfig {
             sponsor_account_overrides: BTreeMap::new(),
             operator_bearer_token: None,
             mtc_landmark_interval_secs: DEFAULT_MTC_LANDMARK_INTERVAL_SECS,
+            mtc_max_entries_per_generation: 0,
             external_mtc_mirrors: Vec::new(),
             dev_simulation_acknowledged: false,
             initial_presig_bundles: 2,
@@ -1212,6 +1217,7 @@ pub(crate) struct VetKdHttpJobTable {
 struct CachedMtcCosignersStatus {
     revision: u64,
     log_number: u16,
+    active_gen_count: usize,
     tree_size: u64,
     root_hash: [u8; 32],
     retired_len: usize,
@@ -1567,6 +1573,205 @@ impl AcmeGatewayState {
         None
     }
 
+    /// Resolves full DER `SubjectPublicKeyInfo` for an issued MTC order across in-memory,
+    /// offloaded `<data_dir>/certs/{cert_id}.der`, and algorithm-agnostic on-chain paths (`C4`).
+    pub(crate) fn resolve_issued_mtc_spki_der(
+        &self,
+        meta: &IssuedMtcCertMeta,
+    ) -> Result<Vec<u8>, String> {
+        if !meta.spki_der.is_empty() {
+            return Ok(meta.spki_der.to_vec());
+        }
+        if !meta.standalone_cert_der.is_empty() {
+            let (_, spki) = extract_mtc_x509_serial_and_spki(&meta.standalone_cert_der)?;
+            return Ok(spki);
+        }
+        if let Some(ref dir) = self.config.data_dir {
+            if let Ok(path) = Self::offloaded_cert_der_path(dir, &meta.cert_id) {
+                if let Ok(der) = fs::read(&path) {
+                    let (_, spki) = extract_mtc_x509_serial_and_spki(&der)?;
+                    return Ok(spki);
+                }
+            }
+        }
+        Ok(encode_spki_ml_dsa_65(&meta.subject_pk))
+    }
+
+    /// Recomputes both Track A and Track B unsigned MTC CA certificates with rolling
+    /// `[minSerial, maxSerial]` generation bounds (`draft-09` §7.5 & §12.2.2; `S3`) and refreshes
+    /// `mtc_checkpoint_trust` after log rotation or expired-generation pruning.
+    pub(crate) fn refresh_mtc_ca_certificates(&mut self) -> Result<(), String> {
+        let ca_nb_unix = 1_700_000_000u64;
+        let ca_na_unix = 2_050_000_000u64;
+        let track_a_prefix = format!("{}/mtc/track-a", self.base_url);
+        let track_b_prefix = format!("{}/mtc/track-b", self.base_url);
+        let (a_min, a_max) = compute_rolling_mtc_ca_serial_bounds(
+            MtcCaTrack::TrackAPublicWebPki,
+            self.chain
+                .cert_registry
+                .mtc_logs
+                .min_active_log_number(MtcCaTrack::TrackAPublicWebPki),
+            self.chain
+                .cert_registry
+                .mtc_logs
+                .current_log_number(MtcCaTrack::TrackAPublicWebPki),
+        );
+        let (b_min, b_max) = compute_rolling_mtc_ca_serial_bounds(
+            MtcCaTrack::TrackBSovereignAgent,
+            self.chain
+                .cert_registry
+                .mtc_logs
+                .min_active_log_number(MtcCaTrack::TrackBSovereignAgent),
+            self.chain
+                .cert_registry
+                .mtc_logs
+                .current_log_number(MtcCaTrack::TrackBSovereignAgent),
+        );
+        let a_der = build_unsigned_mtc_ca_certificate_der_with_log_prefix(
+            &MtcCaCertificateParams {
+                ca_id: MtcCaTrack::TrackAPublicWebPki.ca_id(QTN_DEFAULT_PEN),
+                cosigner_alg: MtcCosignerSigAlg::MlDsa44,
+                cosigner_public_key: self.mtc_track_a_ca_pk.to_vec(),
+                serial_number: 1,
+                not_before_unix: ca_nb_unix,
+                not_after_unix: ca_na_unix,
+                min_serial: a_min,
+                max_serial: a_max,
+            },
+            Some(&track_a_prefix),
+        )?;
+        let b_der = build_unsigned_mtc_ca_certificate_der_with_log_prefix(
+            &MtcCaCertificateParams {
+                ca_id: MtcCaTrack::TrackBSovereignAgent.ca_id(QTN_DEFAULT_PEN),
+                cosigner_alg: MtcCosignerSigAlg::MlDsa44,
+                cosigner_public_key: self.mtc_track_b_ca_pk.to_vec(),
+                serial_number: 2,
+                not_before_unix: ca_nb_unix,
+                not_after_unix: ca_na_unix,
+                min_serial: b_min,
+                max_serial: b_max,
+            },
+            Some(&track_b_prefix),
+        )?;
+        for (track, der, policy) in [
+            (
+                MtcCaTrack::TrackAPublicWebPki,
+                &a_der,
+                MtcCosignerPolicy::track_a_cqrp(),
+            ),
+            (
+                MtcCaTrack::TrackBSovereignAgent,
+                &b_der,
+                MtcCosignerPolicy::track_b_default(),
+            ),
+        ] {
+            let keys = self
+                .mtc_mirrors
+                .iter()
+                .map(|m| TrustedCosignerKey {
+                    cosigner_id: m.cosigner_id.clone(),
+                    operator_org_id: m.operator_org.clone(),
+                    is_ca_cosigner: false,
+                    sig_alg: MtcCosignerSigAlg::MlDsa44,
+                    public_key_bytes: m.pk_bytes.to_vec(),
+                })
+                .collect();
+            self.mtc_checkpoint_trust.insert(
+                track,
+                Arc::new(MtcVerifierContext::from_ca_certificate_der(
+                    der,
+                    track,
+                    policy,
+                    track.default_max_lifetime_secs(),
+                    keys,
+                    vec![],
+                    vec![],
+                )?),
+            );
+        }
+        self.mtc_track_a_ca_der = a_der;
+        self.mtc_track_b_ca_der = b_der;
+        self.mtc_cosigners_cache.lock().unwrap().clear();
+        Ok(())
+    }
+
+    /// Rotates `track` to `current_log_number + 1` via a deterministic sealed `SystemOp::RotateMtcLog`
+    /// block so `replay_block` reproduces the exact `ct_mmb_root` (`C2`).
+    pub fn rotate_mtc_log_via_block(&mut self, track: MtcCaTrack) -> Result<u16, String> {
+        let cur = self.chain.cert_registry.mtc_logs.current_log_number(track);
+        let expected_new = cur
+            .checked_add(1)
+            .ok_or_else(|| "MTC_LOG_NUMBER_OVERFLOW".to_string())?;
+        let target_height = self.chain.next_block_height()?;
+        self.chain.settle_system_ops_block(
+            GATEWAY_PROPOSER_ACCOUNT,
+            vec![SystemOp::RotateMtcLog {
+                track,
+                expected_new_log_number: expected_new,
+                height: target_height,
+            }],
+            Some(target_height),
+        )?;
+        self.chain
+            .cert_registry
+            .mtc_logs
+            .sync_index_and_commit_marker_if_disk_backed()?;
+        self.refresh_mtc_ca_certificates()?;
+        self.mtc_status_revision = self.mtc_status_revision.wrapping_add(1);
+        let cur_h = self.chain.height;
+        let v8_root = self.chain.v8_state_root();
+        self.sync_block_header_snapshot();
+        self.certify_smt_root(cur_h, v8_root);
+        self.sync_mtc_http_view();
+        Ok(expected_new)
+    }
+
+    /// Retires and prunes expired historical generations on `track` (`cutoff_unix_secs > max_not_after_unix`)
+    /// via a deterministic sealed `SystemOp::PruneExpiredMtcLogs` block, unlinking retired tile
+    /// directories only AFTER block finalization (`C2`).
+    pub fn prune_expired_mtc_logs_via_block(
+        &mut self,
+        track: MtcCaTrack,
+        cutoff_unix_secs: u64,
+    ) -> Result<Vec<u16>, String> {
+        let eligible = self
+            .chain
+            .cert_registry
+            .mtc_logs
+            .eligible_expired_logs(track, cutoff_unix_secs);
+        if eligible.is_empty() {
+            return Ok(Vec::new());
+        }
+        let target_height = self.chain.next_block_height()?;
+        self.chain.settle_system_ops_block(
+            GATEWAY_PROPOSER_ACCOUNT,
+            vec![SystemOp::PruneExpiredMtcLogs {
+                track,
+                cutoff_unix_secs,
+                expected_pruned_logs: eligible.clone(),
+                height: target_height,
+            }],
+            Some(target_height),
+        )?;
+        self.chain
+            .cert_registry
+            .mtc_logs
+            .sweep_retired_directories();
+        self.chain
+            .cert_registry
+            .mtc_logs
+            .sync_index_and_commit_marker_if_disk_backed()?;
+        self.prune_expired_ephemeral_acme_state(cutoff_unix_secs);
+        self.refresh_mtc_ca_certificates()?;
+        self.mtc_status_revision = self.mtc_status_revision.wrapping_add(1);
+        let cur_h = self.chain.height;
+        let v8_root = self.chain.v8_state_root();
+        self.sync_block_header_snapshot();
+        self.certify_smt_root(cur_h, v8_root);
+        self.sync_mtc_http_view();
+        Ok(eligible)
+    }
+
     /// Prunes expired ACME `orders` (> 24 h past `expires_rfc3339`), orphaned `authzs` /
     /// `chall_to_authz`, and caps `self.blocks` to prevent unbounded in-RAM growth (`MT-02`).
     pub fn prune_expired_ephemeral_acme_state(&mut self, now_unix: u64) {
@@ -1781,6 +1986,23 @@ fn send_acme_problem(
     );
 }
 
+pub(crate) fn is_mtc_profile_name(profile: &str) -> bool {
+    matches!(
+        profile,
+        "mtc"
+            | "mtc-track-a"
+            | "mtcShortlived"
+            | "mtc-shortlived"
+            | "mtcServer"
+            | "mtc-server"
+            | "mtc-track-b"
+            | "mtcClient"
+            | "mtc-client"
+            | "mtcMtls"
+            | "mtc-mtls"
+    )
+}
+
 fn format_order_json(base_url: &str, order: &AcmeOrder) -> Value {
     let mut idents: Vec<Value> = order
         .domains
@@ -1805,7 +2027,7 @@ fn format_order_json(base_url: &str, order: &AcmeOrder) -> Value {
     });
     if let Some(ref cid) = order.cert_id {
         obj["certificate"] = json!(format!("{}/acme/cert/{}", base_url, cid));
-        if matches!(order.profile_name.as_str(), "mtc" | "mtc-track-a" | "mtc-track-b") {
+        if is_mtc_profile_name(&order.profile_name) {
             obj["qtnMtcLandmarkCertificate"] =
                 json!(format!("{}/acme/cert/{}/landmark", base_url, cid));
         }
@@ -2116,7 +2338,11 @@ fn parse_mtc_track_slug(slug: &str) -> Result<MtcCaTrack, String> {
     }
 }
 
+const MTC_SERVER_VALIDITY_DAYS: i64 = 45;
+const MTC_SERVER_VALIDITY_BLOCKS: u64 = DEFAULT_LEAF_VALIDITY_BLOCKS / 2;
+
 fn profile_spec(name: &str) -> Result<(CertProfile, i64, u64, bool, Option<MtcCaTrack>), String> {
+    let _ = MTC_MAX_LOOKAHEAD_GENERATIONS;
     match name {
         "tls-server" | "" => Ok((
             CertProfile::EndEntityTlsServer,
@@ -2146,14 +2372,28 @@ fn profile_spec(name: &str) -> Result<(CertProfile, i64, u64, bool, Option<MtcCa
             true,
             None,
         )),
-        "mtc" | "mtc-track-a" => Ok((
+        "mtc" | "mtc-track-a" | "mtcShortlived" | "mtc-shortlived" => Ok((
             CertProfile::EndEntityTlsServer,
             SHORTLIVED_LEAF_VALIDITY_DAYS,
             CHROME_CQRP_SHORTLIVED_BLOCKS,
             false,
             Some(MtcCaTrack::TrackAPublicWebPki),
         )),
-        "mtc-track-b" => Ok((
+        "mtcServer" | "mtc-server" => Ok((
+            CertProfile::EndEntityTlsServer,
+            MTC_SERVER_VALIDITY_DAYS,
+            MTC_SERVER_VALIDITY_BLOCKS,
+            false,
+            Some(MtcCaTrack::TrackAPublicWebPki),
+        )),
+        "mtcClient" | "mtc-client" => Ok((
+            CertProfile::EndEntityTlsClient,
+            DEFAULT_LEAF_VALIDITY_DAYS,
+            DEFAULT_LEAF_VALIDITY_BLOCKS,
+            true,
+            Some(MtcCaTrack::TrackBSovereignAgent),
+        )),
+        "mtc-track-b" | "mtcMtls" | "mtc-mtls" => Ok((
             CertProfile::EndEntityMtlsDual,
             DEFAULT_LEAF_VALIDITY_DAYS,
             DEFAULT_LEAF_VALIDITY_BLOCKS,
@@ -2161,7 +2401,7 @@ fn profile_spec(name: &str) -> Result<(CertProfile, i64, u64, bool, Option<MtcCa
             Some(MtcCaTrack::TrackBSovereignAgent),
         )),
         other => Err(format!(
-            "unknown ACME profile '{}' (supported: tls-server, shortlived, tls-client, mtls, mtc, mtc-track-a, mtc-track-b)",
+            "unknown ACME profile '{}' (supported: tls-server, shortlived, tls-client, mtls, mtc, mtc-track-a, mtcShortlived, mtcServer, mtcClient, mtc-track-b)",
             other
         )),
     }
@@ -2196,9 +2436,12 @@ fn directory(
         "shortlived": "Chrome CQRP short-lived TLS server cert (pure serverAuth EKU, 7 days)",
         "tls-client": "Track B workload/Agent client auth cert (pure clientAuth EKU, 90 days, URI SANs)",
         "mtls": "Track B sovereign mutual TLS cert (serverAuth + clientAuth EKU, 90 days, URI SANs)",
-        "mtc": "IETF PLANTS Track A Public WebPKI Merkle Tree Certificate (id-alg-mtcProof, 7 days)",
+        "mtc": "IETF PLANTS Track A Public WebPKI Short-Lived Merkle Tree Certificate (id-alg-mtcProof, 7 days)",
+        "mtcShortlived": "IETF PLANTS Track A Public WebPKI Short-Lived Merkle Tree Certificate (pure serverAuth, 7 days)",
+        "mtcServer": "IETF PLANTS Track A Public WebPKI Standard Server Merkle Tree Certificate (pure serverAuth, 45 days)",
         "mtc-track-a": "IETF PLANTS Track A Public WebPKI Merkle Tree Certificate (<PEN>.1, 7 days)",
-        "mtc-track-b": "IETF PLANTS Track B Sovereign Agent Merkle Tree Certificate (<PEN>.2, 90 days, URI SANs)"
+        "mtcClient": "IETF PLANTS Track B Workload/Agent Client Merkle Tree Certificate (pure clientAuth, 90 days, URI SANs)",
+        "mtc-track-b": "IETF PLANTS Track B Sovereign Agent Mutual-TLS Merkle Tree Certificate (<PEN>.2, 90 days, URI SANs)"
     });
     let dir = serde_json::to_vec_pretty(&json!({
         "newNonce": format!("{}/acme/new-nonce", base_url),

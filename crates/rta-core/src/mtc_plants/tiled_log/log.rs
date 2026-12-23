@@ -58,6 +58,12 @@ impl MtcTiledIssuanceLog {
         self.frontier_only
     }
 
+    /// Closes any cached `O_APPEND` WAL file descriptor (`R4`).
+    #[inline]
+    pub fn close_append_handle(&self) {
+        self.append_file.close();
+    }
+
     /// Creates a lightweight `O(1)` (`~1.5 KiB`) frontier-only view of this log (`R2-MT-02`).
     pub fn to_frontier_only_clone(&self) -> Self {
         Self {
@@ -367,6 +373,7 @@ impl MtcTiledIssuanceLog {
         if self.landmarks.latest_tree_size() > target_size {
             return Err("MTC_TRUNCATE_PAST_PUBLISHED_LANDMARK_FORBIDDEN".into());
         }
+        self.close_append_handle();
         // Rebuild one tile at a time before touching the live log or files.
         let mut rebuilt = Self::new(self.ca_id.clone(), self.track, self.log_number, None)?;
         rebuilt.log_dir = self.log_dir.clone();
@@ -698,7 +705,7 @@ impl MtcTiledIssuanceLog {
                 record.extend_from_slice(&payload);
 
                 let wal_path = dir.join("append.wal");
-                let mut handle = self.append_file.lock().unwrap();
+                let mut handle = self.append_file.lock();
                 if handle.is_none() {
                     *handle = Some(
                         OpenOptions::new()
@@ -763,6 +770,7 @@ impl MtcTiledIssuanceLog {
             }
             drop(cache);
             if let Some(prev_wal_len) = undo.prev_wal_len {
+                self.close_append_handle();
                 let wal_path = dir.join("append.wal");
                 if wal_path.exists() {
                     let f = OpenOptions::new()
@@ -1625,7 +1633,9 @@ impl MtcTiledIssuanceLog {
 
         // Publish the authoritative metadata only after all derived files succeeded.
         atomic_write_file_counted(&dir.join("meta.cbor"), &meta_cbor, &self.fsync_ops)?;
-        // Truncate `append.wal` now that `meta.cbor` durably anchors `tree_size` + tails (`MT-04`):
+        // Close any cached `O_APPEND` WAL handle BEFORE truncating `append.wal` (`R4`), now that
+        // `meta.cbor` durably anchors `tree_size` + tails (`MT-04`):
+        self.close_append_handle();
         let wal_path = dir.join("append.wal");
         if wal_path.exists() {
             let f = OpenOptions::new()

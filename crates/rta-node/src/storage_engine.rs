@@ -700,6 +700,20 @@ fn decode_mtc_journal_frame(raw: &[u8]) -> Result<(u64, MtcCaTrack, u16, MtcLogE
     Ok((rec.leaf_ordinal, track, log_no, entry))
 }
 
+/// Cryptographic binding for an inclusion proof targeting a draining historical (non-current)
+/// MTC generation (`log_number < current_log_number`) so `AnchoredMtcInclusionProof::verify_against_ct_root`
+/// authenticates `self.track_root_hash` through `historical_generations_digest -> ct_mmb_root` (`C3`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoricalMtcGenerationBinding {
+    pub current_track_log_number: u16,
+    pub current_track_tree_size: u64,
+    pub current_track_root_hash: [u8; 32],
+    pub track_a_historical_logs: Vec<(u16, u64, [u8; 32])>,
+    pub track_a_retired_ranges: Vec<(u64, u64)>,
+    pub track_b_historical_logs: Vec<(u16, u64, [u8; 32])>,
+    pub track_b_retired_ranges: Vec<(u64, u64)>,
+}
+
 /// Atomically anchored IETF PLANTS (`draft-ietf-plants-merkle-tree-certs-09` §4.4 / RFC 9162)
 /// subtree inclusion proof against the dual-track [`MtcTiledLogStore`] commitment `anchor.ct_mmb_root`.
 #[derive(Clone, Debug)]
@@ -716,6 +730,7 @@ pub struct AnchoredMtcInclusionProof {
     pub sibling_track_tree_size: u64,
     pub sibling_track_root_hash: [u8; 32],
     pub historical_generations_digest: [u8; 32],
+    pub historical_binding: Option<HistoricalMtcGenerationBinding>,
     pub encoded_entry: Vec<u8>,
     /// Concatenated 32-byte RFC 9162 / PLANTS §4.4 sibling hashes (`inclusion_proof<0..2^16-1>`).
     pub inclusion_proof: Vec<u8>,
@@ -740,9 +755,66 @@ impl AnchoredMtcInclusionProof {
         if computed_mth != self.track_root_hash {
             return Err("MTC_INCLUSION_PROOF_MTH_MISMATCH".into());
         }
+        let (eff_track_log, eff_track_sz, eff_track_root) =
+            if let Some(ref hb) = self.historical_binding {
+                let target_list = match self.track {
+                    MtcCaTrack::TrackAPublicWebPki => &hb.track_a_historical_logs,
+                    MtcCaTrack::TrackBSovereignAgent => &hb.track_b_historical_logs,
+                };
+                if !target_list.contains(&(self.log_number, self.tree_size, self.track_root_hash)) {
+                    return Err("MTC_HISTORICAL_GENERATION_NOT_IN_BINDING".into());
+                }
+                let mut hh = <sha2::Sha256 as sha2::Digest>::new();
+                sha2::Digest::update(&mut hh, b"QTN-MTC-HIST-GENS-V3|");
+                sha2::Digest::update(
+                    &mut hh,
+                    (hb.track_a_historical_logs.len() as u32).to_be_bytes(),
+                );
+                for &(no, sz, root) in &hb.track_a_historical_logs {
+                    sha2::Digest::update(&mut hh, no.to_be_bytes());
+                    sha2::Digest::update(&mut hh, sz.to_be_bytes());
+                    sha2::Digest::update(&mut hh, root);
+                }
+                sha2::Digest::update(
+                    &mut hh,
+                    (hb.track_a_retired_ranges.len() as u32).to_be_bytes(),
+                );
+                for &(s, e) in &hb.track_a_retired_ranges {
+                    sha2::Digest::update(&mut hh, s.to_be_bytes());
+                    sha2::Digest::update(&mut hh, e.to_be_bytes());
+                }
+                sha2::Digest::update(
+                    &mut hh,
+                    (hb.track_b_historical_logs.len() as u32).to_be_bytes(),
+                );
+                for &(no, sz, root) in &hb.track_b_historical_logs {
+                    sha2::Digest::update(&mut hh, no.to_be_bytes());
+                    sha2::Digest::update(&mut hh, sz.to_be_bytes());
+                    sha2::Digest::update(&mut hh, root);
+                }
+                sha2::Digest::update(
+                    &mut hh,
+                    (hb.track_b_retired_ranges.len() as u32).to_be_bytes(),
+                );
+                for &(s, e) in &hb.track_b_retired_ranges {
+                    sha2::Digest::update(&mut hh, s.to_be_bytes());
+                    sha2::Digest::update(&mut hh, e.to_be_bytes());
+                }
+                let computed_hist: [u8; 32] = sha2::Digest::finalize(hh).into();
+                if computed_hist != self.historical_generations_digest {
+                    return Err("MTC_HISTORICAL_GENERATIONS_DIGEST_MISMATCH".into());
+                }
+                (
+                    hb.current_track_log_number,
+                    hb.current_track_tree_size,
+                    hb.current_track_root_hash,
+                )
+            } else {
+                (self.log_number, self.tree_size, self.track_root_hash)
+            };
         let ((a_log, a_sz, a_root), (b_log, b_sz, b_root)) = match self.track {
             MtcCaTrack::TrackAPublicWebPki => (
-                (self.log_number, self.tree_size, self.track_root_hash),
+                (eff_track_log, eff_track_sz, eff_track_root),
                 (
                     self.sibling_track_log_number,
                     self.sibling_track_tree_size,
@@ -755,7 +827,7 @@ impl AnchoredMtcInclusionProof {
                     self.sibling_track_tree_size,
                     self.sibling_track_root_hash,
                 ),
-                (self.log_number, self.tree_size, self.track_root_hash),
+                (eff_track_log, eff_track_sz, eff_track_root),
             ),
         };
         let mut h = <sha2::Sha256 as sha2::Digest>::new();

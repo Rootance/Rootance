@@ -190,12 +190,25 @@ pub(in crate::acme_server) fn fetch(
                 return;
             }
         };
+        let spki_der = match st.resolve_issued_mtc_spki_der(&meta) {
+            Ok(s) => s,
+            Err(e) => {
+                send_acme_problem(
+                    stream,
+                    &mut st,
+                    500,
+                    "urn:ietf:params:acme:error:serverInternal",
+                    &e,
+                );
+                return;
+            }
+        };
         let lm_der = match assemble_landmark_relative_mtc_x509_der(
             &tbs_entry,
             Vec::new(),
             meta.log_number,
             meta.index,
-            &encode_spki_ml_dsa_65(&meta.subject_pk),
+            &spki_der,
             sub.start,
             sub.end,
             inc_proof,
@@ -212,15 +225,31 @@ pub(in crate::acme_server) fn fetch(
                 return;
             }
         };
-        let pem = to_pem("CERTIFICATE", &lm_der);
+        let raw_pem = to_pem("CERTIFICATE", &lm_der);
+        let wants_props = req
+            .headers
+            .get("accept")
+            .is_some_and(|a| a.contains("application/pem-certificate-chain-with-properties"));
+        let (ctype, out_body) = if wants_props {
+            let ca_id = meta.track.ca_id(QTN_DEFAULT_PEN);
+            match format_mtc_pem_with_properties(&raw_pem, &ca_id, meta.log_number, Some(lm_no)) {
+                Ok(with_props) => (
+                    "application/pem-certificate-chain-with-properties",
+                    with_props,
+                ),
+                Err(_) => ("application/pem-certificate-chain", raw_pem),
+            }
+        } else {
+            ("application/pem-certificate-chain", raw_pem)
+        };
         if req.method == "GET" {
             write_http_response(
                 stream,
                 200,
                 "OK",
-                "application/pem-certificate-chain",
+                ctype,
                 &[("X-MTC-Landmark-Number", lm_no.to_string())],
-                pem.as_bytes(),
+                out_body.as_bytes(),
             );
         } else {
             let nonce = st.issue_nonce();
@@ -228,12 +257,12 @@ pub(in crate::acme_server) fn fetch(
                 stream,
                 200,
                 "OK",
-                "application/pem-certificate-chain",
+                ctype,
                 &[
                     ("Replay-Nonce", nonce),
                     ("X-MTC-Landmark-Number", lm_no.to_string()),
                 ],
-                pem.as_bytes(),
+                out_body.as_bytes(),
             );
         }
         return;
@@ -249,21 +278,37 @@ pub(in crate::acme_server) fn fetch(
         );
         return;
     };
-    let is_mtc = st.issued_mtc_certs.contains_key(cert_id);
+    let mtc_meta_opt = st.issued_mtc_certs.get(cert_id).cloned();
     let base_url = st.base_url.clone();
     let nonce = st.issue_nonce();
-    if is_mtc {
+    if let Some(meta) = mtc_meta_opt {
         let link = format!(
             "<{}/acme/cert/{}/landmark>; rel=\"acme-optional-alternate\"",
             base_url, cert_id
         );
+        let wants_props = req
+            .headers
+            .get("accept")
+            .is_some_and(|a| a.contains("application/pem-certificate-chain-with-properties"));
+        let (ctype, out_body) = if wants_props {
+            let ca_id = meta.track.ca_id(QTN_DEFAULT_PEN);
+            match format_mtc_pem_with_properties(&pem, &ca_id, meta.log_number, None) {
+                Ok(with_props) => (
+                    "application/pem-certificate-chain-with-properties",
+                    with_props,
+                ),
+                Err(_) => ("application/pem-certificate-chain", pem),
+            }
+        } else {
+            ("application/pem-certificate-chain", pem)
+        };
         write_http_response(
             stream,
             200,
             "OK",
-            "application/pem-certificate-chain",
+            ctype,
             &[("Replay-Nonce", nonce), ("Link", link)],
-            pem.as_bytes(),
+            out_body.as_bytes(),
         );
     } else {
         write_http_response(
@@ -351,65 +396,69 @@ pub(in crate::acme_server) fn revoke(
         );
         return;
     };
-    let (serial_be, cert_pk) = match verify_and_extract_x509_cert_serial_and_pk(
-        &cert_der,
-        &st.chain.ica_transcript.pk_bytes,
-    ) {
-        Ok(v) => v,
-        Err(x509_err) => {
-            // Also support revoking standard IETF PLANTS `id-alg-mtcProof` MTCs at `0 Gas`:
-            let now_unix = unix_now_secs();
-            let mut mtc_verified = None;
-            if let Ok((s_u64, spk)) = extract_mtc_x509_serial_and_mldsa65_pk(&cert_der) {
-                for track in [
-                    MtcCaTrack::TrackAPublicWebPki,
-                    MtcCaTrack::TrackBSovereignAgent,
-                ] {
-                    if let Ok(ctx) = st.build_mtc_verifier_context(track, now_unix) {
-                        match verify_mtc_certificate(&cert_der, &ctx, now_unix) {
-                            Ok(_) => {
-                                mtc_verified = Some((s_u64.to_be_bytes().to_vec(), spk));
-                                break;
-                            }
-                            Err(crate::mtc_plants::MtcVerifyError::SerialRevoked(_)) => {
-                                let sb = s_u64.to_be_bytes().to_vec();
-                                if st.unpersisted_revocations.contains(&sb) {
-                                    mtc_verified = Some((sb, spk));
+    let (serial_be, cert_pk_opt): (Vec<u8>, Option<[u8; PK_BYTES]>) =
+        match verify_and_extract_x509_cert_serial_and_pk(
+            &cert_der,
+            &st.chain.ica_transcript.pk_bytes,
+        ) {
+            Ok((s, pk)) => (s, Some(pk)),
+            Err(x509_err) => {
+                // Also support revoking standard IETF PLANTS `id-alg-mtcProof` MTCs at `0 Gas`,
+                // without restricting leaf SPKI algorithm for account-authenticated revocations (`C4`):
+                let now_unix = unix_now_secs();
+                let mut mtc_verified = None;
+                if let Ok((s_u64, _spki_der)) = extract_mtc_x509_serial_and_spki(&cert_der) {
+                    let opt_mldsa65 =
+                        extract_mtc_x509_serial_and_mldsa65_pk(&cert_der).ok().map(|(_, pk)| pk);
+                    for track in [
+                        MtcCaTrack::TrackAPublicWebPki,
+                        MtcCaTrack::TrackBSovereignAgent,
+                    ] {
+                        if let Ok(ctx) = st.build_mtc_verifier_context(track, now_unix) {
+                            match verify_mtc_certificate(&cert_der, &ctx, now_unix) {
+                                Ok(_) => {
+                                    mtc_verified = Some((s_u64.to_be_bytes().to_vec(), opt_mldsa65));
                                     break;
                                 }
-                                send_acme_problem(
-                                    stream,
-                                    &mut st,
-                                    400,
-                                    "urn:ietf:params:acme:error:alreadyRevoked",
-                                    "certificate has already been revoked",
-                                );
-                                return;
+                                Err(crate::mtc_plants::MtcVerifyError::SerialRevoked(_)) => {
+                                    let sb = s_u64.to_be_bytes().to_vec();
+                                    if st.unpersisted_revocations.contains(&sb) {
+                                        mtc_verified = Some((sb, opt_mldsa65));
+                                        break;
+                                    }
+                                    send_acme_problem(
+                                        stream,
+                                        &mut st,
+                                        400,
+                                        "urn:ietf:params:acme:error:alreadyRevoked",
+                                        "certificate has already been revoked",
+                                    );
+                                    return;
+                                }
+                                Err(_) => {}
                             }
-                            Err(_) => {}
                         }
                     }
                 }
-            }
-            match mtc_verified {
-                Some(v) => v,
-                None => {
-                    send_acme_problem(
-                        stream,
-                        &mut st,
-                        403,
-                        "urn:ietf:params:acme:error:unauthorized",
-                        &x509_err,
-                    );
-                    return;
+                match mtc_verified {
+                    Some(v) => v,
+                    None => {
+                        send_acme_problem(
+                            stream,
+                            &mut st,
+                            403,
+                            "urn:ietf:params:acme:error:unauthorized",
+                            &x509_err,
+                        );
+                        return;
+                    }
                 }
             }
-        }
-    };
+        };
 
     let billing_acct: Option<AccountId> = match caller {
         VerifiedJwsCaller::NewOrJwk { decoded, .. } => {
-            if decoded != DecodedAcmeKey::MlDsa65(cert_pk) {
+            if cert_pk_opt.map(DecodedAcmeKey::MlDsa65) != Some(decoded) {
                 send_acme_problem(
                     stream,
                     &mut st,

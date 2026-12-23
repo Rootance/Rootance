@@ -190,6 +190,7 @@ impl Chain {
             vetkd_directory: self.vetkd_directory.clone(),
             appended_ct_records: Vec::new(),
             appended_mtc_entries: Vec::new(),
+            mtc_lifecycle_ops: Vec::new(),
         }
     }
 
@@ -758,6 +759,7 @@ impl Chain {
             vetkd_directory,
             appended_ct_records: dirty.ct_events,
             appended_mtc_entries: dirty.mtc_entries,
+            mtc_lifecycle_ops: dirty.mtc_lifecycle_ops,
         }
     }
 }

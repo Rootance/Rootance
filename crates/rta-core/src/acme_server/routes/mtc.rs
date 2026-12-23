@@ -308,6 +308,8 @@ pub(in crate::acme_server) fn by_track(
                 ca_id_snap,
                 ca_pk_snap,
                 ca_sk,
+                min_active_log_snap,
+                active_gen_count_snap,
                 log_number_snap,
                 tree_size_snap,
                 root_hash_snap,
@@ -318,17 +320,16 @@ pub(in crate::acme_server) fn by_track(
                 landmarks_valid_until,
             ) = {
                 let st = shared_state.lock().unwrap();
-                let log = st.chain.cert_registry.mtc_logs.current_log(track);
+                let logs = &st.chain.cert_registry.mtc_logs;
+                let log = logs.current_log(track);
+                let min_active_log = logs.min_active_log_number(track);
+                let active_gen_count = logs.active_logs(track).count();
                 let log_number = log.log_number;
                 let tree_size = log.tree_size();
                 let root_hash = log.root_hash();
                 let retired = match track {
-                    MtcCaTrack::TrackAPublicWebPki => {
-                        &st.chain.cert_registry.mtc_logs.track_a_retired_ranges
-                    }
-                    MtcCaTrack::TrackBSovereignAgent => {
-                        &st.chain.cert_registry.mtc_logs.track_b_retired_ranges
-                    }
+                    MtcCaTrack::TrackAPublicWebPki => &logs.track_a_retired_ranges,
+                    MtcCaTrack::TrackBSovereignAgent => &logs.track_b_retired_ranges,
                 };
                 let hit = st
                     .mtc_cosigners_cache
@@ -338,6 +339,7 @@ pub(in crate::acme_server) fn by_track(
                     .filter(|c| {
                         c.revision == st.mtc_status_revision
                             && c.log_number == log_number
+                            && c.active_gen_count == active_gen_count
                             && c.tree_size == tree_size
                             && c.root_hash == root_hash
                             && c.retired_len == retired.len()
@@ -356,6 +358,8 @@ pub(in crate::acme_server) fn by_track(
                         log.ca_id.clone(),
                         [0u8; ML_DSA_44_PK_BYTES],
                         st.mtc_track_a_ca_sk.clone(),
+                        min_active_log,
+                        active_gen_count,
                         0,
                         0,
                         [0u8; 32],
@@ -366,8 +370,13 @@ pub(in crate::acme_server) fn by_track(
                         0,
                     )
                 } else {
-                    let active_lms = log.landmarks.active_trusted_subtrees(now_unix);
-                    let lm_expiry = active_lms.first().map_or(u64::MAX, |lm| lm.expiry_unix);
+                    let active_lms =
+                        logs.active_trusted_subtrees_across_generations(track, now_unix);
+                    let lm_expiry = active_lms
+                        .iter()
+                        .map(|lm| lm.expiry_unix)
+                        .min()
+                        .unwrap_or(u64::MAX);
                     let (ca_pk, ca_sk) = match track {
                         MtcCaTrack::TrackAPublicWebPki => {
                             (st.mtc_track_a_ca_pk, st.mtc_track_a_ca_sk.clone())
@@ -387,6 +396,8 @@ pub(in crate::acme_server) fn by_track(
                         log.ca_id.clone(),
                         ca_pk,
                         ca_sk,
+                        min_active_log,
+                        active_gen_count,
                         log_number,
                         tree_size,
                         root_hash,
@@ -457,10 +468,12 @@ pub(in crate::acme_server) fn by_track(
                     })
                 })
                 .collect();
-            let body = serde_json::to_vec_pretty(&json!({
+            let status_json = json!({
                 "track": track.slug(),
                 "caIdRelOidHex": hex::encode(ca_id_snap.as_bytes()),
                 "caCosignerPublicKeyHex": hex::encode(ca_pk_snap),
+                "minActiveLogNumber": min_active_log_snap,
+                "activeGenerationsCount": active_gen_count_snap,
                 "currentLogNumber": log_number_snap,
                 "treeSize": tree_size_snap,
                 "rootHashHex": hex::encode(root_hash_snap),
@@ -471,8 +484,8 @@ pub(in crate::acme_server) fn by_track(
                 "statusIssuedAtUnix": status_issued_unix,
                 "statusExpiresAtUnix": status_expires_unix,
                 "statusSignatureHex": hex::encode(status_sig),
-            }))
-            .unwrap();
+            });
+            let body = serde_json::to_vec_pretty(&status_json).unwrap();
             {
                 let st = shared_state.lock().unwrap();
                 if st.mtc_status_revision == revision_snap {
@@ -481,6 +494,7 @@ pub(in crate::acme_server) fn by_track(
                         CachedMtcCosignersStatus {
                             revision: revision_snap,
                             log_number: log_number_snap,
+                            active_gen_count: active_gen_count_snap,
                             tree_size: tree_size_snap,
                             root_hash: root_hash_snap,
                             retired_len: retired_ranges.len(),
@@ -496,6 +510,10 @@ pub(in crate::acme_server) fn by_track(
             return;
         }
         if req.method == "POST" && action == "advance-landmark" {
+            let requested_log: Option<u16> = req
+                .query
+                .get("log")
+                .and_then(|v| v.parse::<u16>().ok());
             let st = shared_state.lock().unwrap();
             let Some(ref expected_tok) = st.config.operator_bearer_token else {
                 let body = serde_json::to_vec_pretty(&json!({
@@ -522,13 +540,23 @@ pub(in crate::acme_server) fn by_track(
                 return;
             }
             let now_unix = unix_now_secs();
-            let (mut st, ready) =
-                ensure_checkpoint(shared_state, st, CheckpointFor::Landmark(track), now_unix);
-            match ready.and_then(|_| st.advance_mtc_landmark(track, now_unix)) {
+            let target_log = requested_log
+                .unwrap_or_else(|| st.chain.cert_registry.mtc_logs.current_log_number(track));
+            let (mut st, ready) = ensure_checkpoint(
+                shared_state,
+                st,
+                CheckpointFor::LandmarkLog {
+                    track,
+                    log_number: target_log,
+                },
+                now_unix,
+            );
+            match ready.and_then(|_| st.advance_mtc_landmark_for_log(track, target_log, now_unix)) {
                 Ok(Some(rec)) => {
                     st.persist_snapshot();
                     let body = serde_json::to_vec_pretty(&json!({
                         "landmarkAllocated": true,
+                        "logNumber": target_log,
                         "landmarkNumber": rec.landmark_number,
                         "treeSize": rec.tree_size,
                         "expiryUnix": rec.expiry_unix,
@@ -539,6 +567,7 @@ pub(in crate::acme_server) fn by_track(
                 Ok(None) => {
                     let body = serde_json::to_vec_pretty(&json!({
                         "landmarkAllocated": false,
+                        "logNumber": target_log,
                         "detail": "no new checkpointed MTC entries since previous Landmark",
                     }))
                     .unwrap();
@@ -550,6 +579,310 @@ pub(in crate::acme_server) fn by_track(
                 }
             }
             return;
+        }
+        if req.method == "POST" && action == "rotate-log" {
+            let mut st = shared_state.lock().unwrap();
+            let Some(ref expected_tok) = st.config.operator_bearer_token else {
+                let body = serde_json::to_vec_pretty(&json!({
+                    "error": "OPERATOR_TOKEN_NOT_CONFIGURED: manual MTC log rotation is disabled"
+                }))
+                .unwrap();
+                write_http_response(stream, 403, "Forbidden", "application/json", &[], &body);
+                return;
+            };
+            let Some(provided_tok) = extract_operator_bearer_token(req) else {
+                let body = serde_json::to_vec_pretty(&json!({
+                    "error": "OPERATOR_AUTH_REQUIRED: pass Authorization: Bearer <token> or X-QTN-Operator-Token"
+                }))
+                .unwrap();
+                write_http_response(stream, 401, "Unauthorized", "application/json", &[], &body);
+                return;
+            };
+            if !ct_eq_bytes(provided_tok.as_bytes(), expected_tok.as_bytes()) {
+                let body = serde_json::to_vec_pretty(&json!({
+                    "error": "OPERATOR_AUTH_FORBIDDEN: invalid operator bearer token"
+                }))
+                .unwrap();
+                write_http_response(stream, 403, "Forbidden", "application/json", &[], &body);
+                return;
+            }
+            match st.rotate_mtc_log_via_block(track) {
+                Ok(new_log_no) => {
+                    st.persist_snapshot();
+                    let body = serde_json::to_vec_pretty(&json!({
+                        "rotated": true,
+                        "track": track.slug(),
+                        "newLogNumber": new_log_no,
+                        "minActiveLogNumber": st.chain.cert_registry.mtc_logs.min_active_log_number(track),
+                        "height": st.chain.height,
+                    }))
+                    .unwrap();
+                    write_http_response(stream, 200, "OK", "application/json", &[], &body);
+                }
+                Err(e) => {
+                    let body = serde_json::to_vec_pretty(&json!({ "error": e })).unwrap();
+                    write_http_response(stream, 400, "Bad Request", "application/json", &[], &body);
+                }
+            }
+            return;
+        }
+        if req.method == "POST" && action == "prune-expired" {
+            let mut st = shared_state.lock().unwrap();
+            let Some(ref expected_tok) = st.config.operator_bearer_token else {
+                let body = serde_json::to_vec_pretty(&json!({
+                    "error": "OPERATOR_TOKEN_NOT_CONFIGURED: manual MTC log pruning is disabled"
+                }))
+                .unwrap();
+                write_http_response(stream, 403, "Forbidden", "application/json", &[], &body);
+                return;
+            };
+            let Some(provided_tok) = extract_operator_bearer_token(req) else {
+                let body = serde_json::to_vec_pretty(&json!({
+                    "error": "OPERATOR_AUTH_REQUIRED: pass Authorization: Bearer <token> or X-QTN-Operator-Token"
+                }))
+                .unwrap();
+                write_http_response(stream, 401, "Unauthorized", "application/json", &[], &body);
+                return;
+            };
+            if !ct_eq_bytes(provided_tok.as_bytes(), expected_tok.as_bytes()) {
+                let body = serde_json::to_vec_pretty(&json!({
+                    "error": "OPERATOR_AUTH_FORBIDDEN: invalid operator bearer token"
+                }))
+                .unwrap();
+                write_http_response(stream, 403, "Forbidden", "application/json", &[], &body);
+                return;
+            }
+            let cutoff_unix = req
+                .query
+                .get("cutoff_unix")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or_else(unix_now_secs);
+            match st.prune_expired_mtc_logs_via_block(track, cutoff_unix) {
+                Ok(pruned) => {
+                    if !pruned.is_empty() {
+                        st.persist_snapshot();
+                    }
+                    let body = serde_json::to_vec_pretty(&json!({
+                        "prunedLogNumbers": pruned,
+                        "track": track.slug(),
+                        "minActiveLogNumber": st.chain.cert_registry.mtc_logs.min_active_log_number(track),
+                        "height": st.chain.height,
+                    }))
+                    .unwrap();
+                    write_http_response(stream, 200, "OK", "application/json", &[], &body);
+                }
+                Err(e) => {
+                    let body = serde_json::to_vec_pretty(&json!({ "error": e })).unwrap();
+                    write_http_response(stream, 400, "Bad Request", "application/json", &[], &body);
+                }
+            }
+            return;
+        }
+        if req.method == "GET" {
+            if let Some(serial_hex) = action.strip_prefix("cert/") {
+                let Ok(serial_bytes) = hex::decode(serial_hex) else {
+                    write_http_response(stream, 400, "Bad Request", "text/plain", &[], b"invalid serial hex");
+                    return;
+                };
+                if serial_bytes.len() != 8 {
+                    write_http_response(stream, 400, "Bad Request", "text/plain", &[], b"expected 8-byte MTC serial hex");
+                    return;
+                }
+                let serial_u64 = u64::from_be_bytes(serial_bytes.try_into().unwrap());
+                let Ok((log_number, index)) = decode_mtc_serial(serial_u64) else {
+                    write_http_response(stream, 400, "Bad Request", "text/plain", &[], b"invalid MTC serial encoding");
+                    return;
+                };
+                let want_landmark = req
+                    .query
+                    .get("landmark")
+                    .is_some_and(|v| v == "1" || v == "true");
+                let wants_props = req
+                    .headers
+                    .get("accept")
+                    .is_some_and(|a| a.contains("application/pem-certificate-chain-with-properties"));
+                let now_unix = unix_now_secs();
+                let mut st = shared_state.lock().unwrap();
+                let onchain_key = format!("onchain-{}", hex::encode(serial_u64.to_be_bytes()));
+                let meta_opt = st
+                    .issued_mtc_certs
+                    .get(&onchain_key)
+                    .filter(|m| m.track == track && m.serial_u64 == serial_u64)
+                    .cloned()
+                    .or_else(|| {
+                        st.issued_mtc_certs
+                            .values()
+                            .find(|m| m.track == track && m.serial_u64 == serial_u64)
+                            .cloned()
+                    });
+                let Some(meta) = meta_opt else {
+                    write_http_response(stream, 404, "Not Found", "text/plain", &[], b"MTC certificate SPKI not indexed on gateway");
+                    return;
+                };
+                let Ok(spki_der) = st.resolve_issued_mtc_spki_der(&meta) else {
+                    write_http_response(stream, 500, "Error", "text/plain", &[], b"failed to resolve MTC SPKI");
+                    return;
+                };
+                if want_landmark {
+                    let Some(log) = st.chain.cert_registry.mtc_logs.log(track, log_number) else {
+                        write_http_response(stream, 404, "Not Found", "text/plain", &[], b"MTC log generation retired or missing");
+                        return;
+                    };
+                    let Some((lm_no, sub)) =
+                        log.landmarks.select_landmark_subtree_for_index(index)
+                    else {
+                        let retry = st.seconds_until_next_landmark(track, now_unix);
+                        let body = serde_json::to_vec_pretty(&json!({
+                            "status": "pending_landmark",
+                            "logNumber": log_number,
+                            "leafIndex": index,
+                            "retryAfterSecs": retry,
+                        }))
+                        .unwrap();
+                        write_http_response(
+                            stream,
+                            202,
+                            "Accepted",
+                            "application/json",
+                            &[("Retry-After", retry.to_string())],
+                            &body,
+                        );
+                        return;
+                    };
+                    let Ok(inc_proof) = log.build_inclusion_proof(sub.start, sub.end, index) else {
+                        write_http_response(stream, 500, "Error", "text/plain", &[], b"failed to build landmark inclusion proof");
+                        return;
+                    };
+                    let tbs_entry = if !meta.tbs_entry_der.is_empty() {
+                        TbsCertificateLogEntry::from_full_der(&meta.tbs_entry_der)
+                    } else {
+                        log.get_entry(index).and_then(|e| match e.payload {
+                            MtcLogEntryPayload::TbsCertEntry(t) => Ok(t),
+                            _ => Err("MTC_CERT_ENTRY_MISSING".into()),
+                        })
+                    };
+                    let Ok(tbs) = tbs_entry else {
+                        write_http_response(stream, 500, "Error", "text/plain", &[], b"failed to load MTC TBS entry");
+                        return;
+                    };
+                    let Ok(lm_der) = assemble_landmark_relative_mtc_x509_der(
+                        &tbs,
+                        Vec::new(),
+                        log_number,
+                        index,
+                        &spki_der,
+                        sub.start,
+                        sub.end,
+                        inc_proof,
+                    ) else {
+                        write_http_response(stream, 500, "Error", "text/plain", &[], b"failed to assemble Landmark-Relative MTC");
+                        return;
+                    };
+                    let raw_pem = to_pem("CERTIFICATE", &lm_der);
+                    let ca_id = track.ca_id(QTN_DEFAULT_PEN);
+                    let (ctype, out_body) = if wants_props {
+                        match format_mtc_pem_with_properties(&raw_pem, &ca_id, log_number, Some(lm_no)) {
+                            Ok(with_props) => ("application/pem-certificate-chain-with-properties", with_props),
+                            Err(_) => ("application/pem-certificate-chain", raw_pem),
+                        }
+                    } else {
+                        ("application/pem-certificate-chain", raw_pem)
+                    };
+                    write_http_response(
+                        stream,
+                        200,
+                        "OK",
+                        ctype,
+                        &[("X-MTC-Landmark-Number", lm_no.to_string())],
+                        out_body.as_bytes(),
+                    );
+                    return;
+                }
+
+                // Standalone MTC path: reuse pre-assembled PEM if present, otherwise ensure a
+                // covering checkpoint on `(track, log_number, index)` and assemble on demand!
+                let pem = if let Some(existing_pem) = st.load_issued_cert_pem_chain(&meta.cert_id) {
+                    existing_pem
+                } else {
+                    let (guard, ready) = ensure_checkpoint(
+                        shared_state,
+                        st,
+                        CheckpointFor::LeafIndex {
+                            track,
+                            log_number,
+                            index,
+                        },
+                        now_unix,
+                    );
+                    st = guard;
+                    if let Err(e) = ready {
+                        write_http_response(stream, 503, "Service Unavailable", "text/plain", &[], e.as_bytes());
+                        return;
+                    }
+                    let Some(log) = st.chain.cert_registry.mtc_logs.log(track, log_number) else {
+                        write_http_response(stream, 404, "Not Found", "text/plain", &[], b"MTC log generation retired or missing");
+                        return;
+                    };
+                    let Some(cp) = log.find_covering_checkpoint_for_index(index) else {
+                        write_http_response(stream, 503, "Service Unavailable", "text/plain", &[], b"missing covering checkpoint");
+                        return;
+                    };
+                    let Some((cov_sub, cov_sigs)) = cp.covering_for_index(index) else {
+                        write_http_response(stream, 500, "Error", "text/plain", &[], b"checkpoint covering subtree missing");
+                        return;
+                    };
+                    let Ok(inc_proof) = log.build_inclusion_proof(cov_sub.start, cov_sub.end, index) else {
+                        write_http_response(stream, 500, "Error", "text/plain", &[], b"failed to build inclusion proof");
+                        return;
+                    };
+                    let tbs_entry = if !meta.tbs_entry_der.is_empty() {
+                        TbsCertificateLogEntry::from_full_der(&meta.tbs_entry_der)
+                    } else {
+                        log.get_entry(index).and_then(|e| match e.payload {
+                            MtcLogEntryPayload::TbsCertEntry(t) => Ok(t),
+                            _ => Err("MTC_CERT_ENTRY_MISSING".into()),
+                        })
+                    };
+                    let Ok(tbs) = tbs_entry else {
+                        write_http_response(stream, 500, "Error", "text/plain", &[], b"failed to load MTC TBS entry");
+                        return;
+                    };
+                    let Ok(standalone_der) = assemble_standalone_mtc_x509_der(
+                        &tbs,
+                        Vec::new(),
+                        log_number,
+                        index,
+                        &spki_der,
+                        cov_sub.start,
+                        cov_sub.end,
+                        inc_proof,
+                        cov_sigs.to_vec(),
+                    ) else {
+                        write_http_response(stream, 500, "Error", "text/plain", &[], b"failed to assemble Standalone MTC");
+                        return;
+                    };
+                    let raw_pem = to_pem("CERTIFICATE", &standalone_der);
+                    if let Ok(offloaded) = st.persist_offloaded_cert_der(&meta.cert_id, &standalone_der) {
+                        if let Some(m) = st.issued_mtc_certs.get_mut(&meta.cert_id) {
+                            if !offloaded {
+                                m.standalone_cert_der = ByteBuf::from(standalone_der);
+                            }
+                        }
+                    }
+                    raw_pem
+                };
+                let ca_id = track.ca_id(QTN_DEFAULT_PEN);
+                let (ctype, out_body) = if wants_props {
+                    match format_mtc_pem_with_properties(&pem, &ca_id, log_number, None) {
+                        Ok(with_props) => ("application/pem-certificate-chain-with-properties", with_props),
+                        Err(_) => ("application/pem-certificate-chain", pem),
+                    }
+                } else {
+                    ("application/pem-certificate-chain", pem)
+                };
+                write_http_response(stream, 200, "OK", ctype, &[], out_body.as_bytes());
+                return;
+            }
         }
     }
     unknown_endpoint(stream, shared_state);

@@ -354,6 +354,27 @@ pub enum SystemOp {
         #[cbor(key = 61)]
         contribution: crate::pq_vetkd::protocol::Contribution,
     },
+    /// Deterministic multi-generation MTC issuance log rotation (`current_log_number -> current_log_number + 1`; `C2`).
+    RotateMtcLog {
+        #[cbor(key = 28)]
+        track: MtcCaTrack,
+        #[cbor(key = 62)]
+        expected_new_log_number: u16,
+        #[cbor(key = 15)]
+        height: u64,
+    },
+    /// Deterministic retirement & pruning of expired historical MTC log generations
+    /// (`log_no < current_log_number && cutoff_unix_secs > max_not_after_unix`; `C2`).
+    PruneExpiredMtcLogs {
+        #[cbor(key = 28)]
+        track: MtcCaTrack,
+        #[cbor(key = 63)]
+        cutoff_unix_secs: u64,
+        #[cbor(key = 64)]
+        expected_pruned_logs: Vec<u16>,
+        #[cbor(key = 15)]
+        height: u64,
+    },
 }
 
 impl SystemOp {
@@ -387,6 +408,8 @@ impl SystemOp {
             Self::PlanVetKdMaster { .. } => "PlanVetKdMaster",
             Self::ReplenishLegacyVetKdPool { .. } => "ReplenishLegacyVetKdPool",
             Self::SubmitVetKdDisputeProof { .. } => "SubmitVetKdDisputeProof",
+            Self::RotateMtcLog { .. } => "RotateMtcLog",
+            Self::PruneExpiredMtcLogs { .. } => "PruneExpiredMtcLogs",
         }
     }
 
@@ -1155,6 +1178,71 @@ impl Chain {
                     share_input,
                     contribution,
                 )?;
+            }
+            SystemOp::RotateMtcLog {
+                track,
+                expected_new_log_number,
+                height,
+            } => {
+                future_height(*height)?;
+                let cur_no = self.cert_registry.mtc_logs.current_log_number(*track);
+                if cur_no.checked_add(1) != Some(*expected_new_log_number)
+                    || !track.allows_log_number(*expected_new_log_number)
+                {
+                    return Err(format!(
+                        "MTC_ROTATE_LOG_SEQUENCE_MISMATCH: current {} cannot rotate to {}",
+                        cur_no, expected_new_log_number
+                    ));
+                }
+                let actual_new = self.cert_registry.mtc_logs.rotate_to_next_log(*track)?;
+                debug_assert_eq!(actual_new, *expected_new_log_number);
+                let post_hist = self.cert_registry.mtc_logs.historical_generations_digest();
+                if let Some(d) = dirty.as_deref_mut() {
+                    d.mtc_lifecycle_ops.push(
+                        crate::mtc_plants::tiled_log::MtcLifecycleOp::RotateLog {
+                            track: *track,
+                            new_log_number: actual_new,
+                            post_historical_digest: ByteArray::new(post_hist),
+                        },
+                    );
+                }
+            }
+            SystemOp::PruneExpiredMtcLogs {
+                track,
+                cutoff_unix_secs,
+                expected_pruned_logs,
+                height,
+            } => {
+                future_height(*height)?;
+                if expected_pruned_logs.is_empty() {
+                    return Err("MTC_PRUNE_EXPIRED_LOGS_EMPTY".into());
+                }
+                let eligible = self
+                    .cert_registry
+                    .mtc_logs
+                    .eligible_expired_logs(*track, *cutoff_unix_secs);
+                if &eligible != expected_pruned_logs {
+                    return Err(format!(
+                        "MTC_PRUNE_EXPIRED_LOGS_MISMATCH: expected {:?}, eligible {:?}",
+                        expected_pruned_logs, eligible
+                    ));
+                }
+                let pruned = self
+                    .cert_registry
+                    .mtc_logs
+                    .stage_prune_expired_logs(*track, *cutoff_unix_secs)?;
+                debug_assert_eq!(&pruned, expected_pruned_logs);
+                let post_hist = self.cert_registry.mtc_logs.historical_generations_digest();
+                if let Some(d) = dirty.as_deref_mut() {
+                    d.mtc_lifecycle_ops.push(
+                        crate::mtc_plants::tiled_log::MtcLifecycleOp::PruneExpiredLogs {
+                            track: *track,
+                            cutoff_unix_secs: *cutoff_unix_secs,
+                            pruned_logs: pruned,
+                            post_historical_digest: ByteArray::new(post_hist),
+                        },
+                    );
+                }
             }
         }
         self.pending_system_ops.push(op);

@@ -419,14 +419,31 @@ impl AcmeGatewayState {
         track: MtcCaTrack,
         now_unix: u64,
     ) -> Result<Option<crate::mtc_plants::tiled_log::MtcLandmarkRecord>, String> {
+        let log_no = self.chain.cert_registry.mtc_logs.current_log_number(track);
+        self.advance_mtc_landmark_for_log(track, log_no, now_unix)
+    }
+
+    /// Advances a specific active or draining `log_number` generation's Landmark sequence up to
+    /// its latest policy-cosigned checkpoint (`draft-09` §6.4.2, `C2`, `C3`).
+    pub fn advance_mtc_landmark_for_log(
+        &mut self,
+        track: MtcCaTrack,
+        log_number: u16,
+        now_unix: u64,
+    ) -> Result<Option<crate::mtc_plants::tiled_log::MtcLandmarkRecord>, String> {
         let needs_cp = {
-            let log = self.chain.cert_registry.mtc_logs.current_log(track);
+            let log = self
+                .chain
+                .cert_registry
+                .mtc_logs
+                .log(track, log_number)
+                .ok_or_else(|| format!("MTC log generation ({track:?}, {log_number}) not found"))?;
             let cp_sz = log.latest_checkpoint.as_ref().map_or(0, |c| c.tree_size);
             let lm_sz = log.landmarks.latest_tree_size();
             cp_sz <= lm_sz && log.tree_size() > cp_sz
         };
         if needs_cp {
-            self.mint_mtc_checkpoint_for_track(track, now_unix)?;
+            self.mint_mtc_checkpoint_for_log_inner(track, log_number, now_unix, None)?;
         }
         let max_life = match track {
             MtcCaTrack::TrackAPublicWebPki => 47 * 86_400,
@@ -436,7 +453,8 @@ impl AcmeGatewayState {
             .chain
             .cert_registry
             .mtc_logs
-            .current_log_mut(track)
+            .log_mut(track, log_number)
+            .ok_or_else(|| format!("MTC log generation ({track:?}, {log_number}) not found"))?
             .allocate_landmark(now_unix, max_life, &self.mtc_checkpoint_trust[&track])?;
         if rec.is_some() {
             self.mtc_last_landmark_unix.insert(track, now_unix);
@@ -459,29 +477,33 @@ impl AcmeGatewayState {
     }
 
     /// Builds a complete 12-step [`MtcVerifierContext`] for `track` at `now_unix` (including
-    /// active Landmarks, CA Cosigner + 2 independent Mirror Cosigners, and revoked serials).
+    /// active Landmarks across all live + draining generations, CA Cosigner + Mirror Cosigners,
+    /// and `O(R_revoked)` revoked serials; `C3`).
     pub fn build_mtc_verifier_context(
         &self,
         track: MtcCaTrack,
         now_unix: u64,
     ) -> Result<MtcVerifierContext, String> {
         let mut ctx = (*self.mtc_checkpoint_trust[&track]).clone();
-        let log = self.chain.cert_registry.mtc_logs.current_log(track);
-        let landmarks = log.landmarks.active_trusted_subtrees(now_unix);
+        let landmarks = self
+            .chain
+            .cert_registry
+            .mtc_logs
+            .active_trusted_subtrees_across_generations(track, now_unix);
         let retired = match track {
-            MtcCaTrack::TrackAPublicWebPki => &self.chain.cert_registry.mtc_logs.track_a_retired_ranges,
-            MtcCaTrack::TrackBSovereignAgent => &self.chain.cert_registry.mtc_logs.track_b_retired_ranges,
-        };
-        let mut revoked_ranges: Vec<RevokedSerialRange> = retired.clone();
-        for rec in self.chain.cert_registry.records.values() {
-            if matches!(rec.status, CertLifecycleStatus::Revoked { .. })
-                && rec.serial_bytes.len() == 8
-            {
-                let s = u64::from_be_bytes(rec.serial_bytes.as_slice().try_into().unwrap());
-                if s >= MTC_MIN_SERIAL && track.allows_log_number((s >> 48) as u16) {
-                    revoked_ranges.push(RevokedSerialRange::single(s));
-                }
+            MtcCaTrack::TrackAPublicWebPki => {
+                &self.chain.cert_registry.mtc_logs.track_a_retired_ranges
             }
+            MtcCaTrack::TrackBSovereignAgent => {
+                &self.chain.cert_registry.mtc_logs.track_b_retired_ranges
+            }
+        };
+        let rev_set = self.mtc_revoked_serials.get(&track);
+        let mut revoked_ranges: Vec<RevokedSerialRange> =
+            Vec::with_capacity(retired.len() + rev_set.map_or(0, BTreeSet::len));
+        revoked_ranges.extend_from_slice(retired);
+        if let Some(set) = rev_set {
+            revoked_ranges.extend(set.iter().copied().map(RevokedSerialRange::single));
         }
         for lm in landmarks {
             ctx.upsert_trusted_landmark_subtree(lm)?;
@@ -686,6 +708,12 @@ impl Drop for SingleflightResetGuard {
 pub(super) enum CheckpointFor<'a> {
     Order(&'a str),
     Landmark(MtcCaTrack),
+    LandmarkLog { track: MtcCaTrack, log_number: u16 },
+    LeafIndex {
+        track: MtcCaTrack,
+        log_number: u16,
+        index: u64,
+    },
 }
 pub(super) fn ensure_checkpoint<'a>(
     shared: &'a Mutex<AcmeGatewayState>,
@@ -723,6 +751,35 @@ pub(super) fn ensure_checkpoint<'a>(
                     return (st, Ok(()));
                 }
                 (track, log.log_number, None)
+            }
+            CheckpointFor::LandmarkLog { track, log_number } => {
+                let Some(log) = st.chain.cert_registry.mtc_logs.log(track, log_number) else {
+                    return (st, Err("missing MTC log generation".into()));
+                };
+                if log.tree_size() <= log.latest_checkpoint.as_ref().map_or(0, |cp| cp.tree_size) {
+                    return (st, Ok(()));
+                }
+                (track, log_number, None)
+            }
+            CheckpointFor::LeafIndex {
+                track,
+                log_number,
+                index,
+            } => {
+                let Some(log) = st.chain.cert_registry.mtc_logs.log(track, log_number) else {
+                    return (st, Err("missing MTC log generation".into()));
+                };
+                if log.find_covering_checkpoint_for_index(index).is_some() {
+                    return (st, Ok(()));
+                }
+                (
+                    track,
+                    log_number,
+                    log.latest_checkpoint
+                        .as_ref()
+                        .filter(|cp| cp.tree_size > index)
+                        .map(|_| index),
+                )
             }
         };
         let track_idx = mtc_track_idx(track);
