@@ -212,9 +212,9 @@ impl AcmeGatewayState {
             let (sender, replies) = std::sync::mpsc::channel();
             let request = Arc::new(rpc_req);
             for endpoint in mirrors {
-                // A slow mirror cannot accumulate one outstanding call per issuance.
-                let addr = endpoint.rpc_addr;
-                if !in_flight.lock().unwrap().insert(addr) {
+                // Limit slow mirrors independently on each track. Both tracks share endpoints.
+                let key = (track, endpoint.rpc_addr);
+                if !in_flight.lock().unwrap().insert(key) {
                     continue;
                 }
                 let active = in_flight.clone();
@@ -225,11 +225,11 @@ impl AcmeGatewayState {
                         .name("mtc-cosign".into())
                         .spawn(move || {
                             let result = call_external_mirror_cosigner(&endpoint, &req);
-                            active.lock().unwrap().remove(&addr);
+                            active.lock().unwrap().remove(&key);
                             let _ = tx.send((endpoint, result));
                         })
                 {
-                    in_flight.lock().unwrap().remove(&addr);
+                    in_flight.lock().unwrap().remove(&key);
                     mirror_errors.push(e.to_string());
                 }
             }
@@ -723,6 +723,39 @@ impl Drop for SingleflightResetGuard {
     }
 }
 
+#[test]
+fn mtc_checkpoint_can_use_mirrors_busy_on_the_other_track() {
+    let (_, shared) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19999, 0, false);
+    let mut st = shared.lock().unwrap();
+    let track = MtcCaTrack::TrackBSovereignAgent;
+    st.chain
+        .cert_registry
+        .mtc_logs
+        .append_to_current_log(track, &[MtcLogEntry::null_entry()])
+        .unwrap();
+    let busy = Arc::clone(&st.mirror_in_flight);
+    for mirror in &st.mtc_mirrors {
+        busy.lock()
+            .unwrap()
+            .insert((MtcCaTrack::TrackAPublicWebPki, mirror.rpc_addr));
+    }
+    let (st, result) =
+        ensure_checkpoint(&shared, st, CheckpointFor::Landmark(track), unix_now_secs());
+    result.unwrap();
+    assert_eq!(busy.lock().unwrap().len(), st.mtc_mirrors.len());
+    assert_eq!(
+        st.chain
+            .cert_registry
+            .mtc_logs
+            .current_log(track)
+            .latest_checkpoint
+            .as_ref()
+            .unwrap()
+            .tree_size,
+        1
+    );
+}
+
 pub(super) enum CheckpointFor<'a> {
     Order(&'a str),
     Landmark(MtcCaTrack),
@@ -760,6 +793,10 @@ pub(super) fn ensure_checkpoint<'a>(
     loop {
         let (track, log_no, previous) = match target {
             CheckpointFor::Order(id) => {
+                // A concurrent finalize or poll can finish the order while we wait for the track.
+                if st.orders.get(id).is_some_and(|o| o.status == "valid") {
+                    return (st, Ok(()));
+                }
                 let Some(p) = st.pending_settled_mtc_orders.get(id) else {
                     return (st, Err("missing settled order".into()));
                 };

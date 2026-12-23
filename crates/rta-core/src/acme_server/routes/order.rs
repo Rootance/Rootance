@@ -743,9 +743,13 @@ pub(in crate::acme_server) fn lookup(
         let (guard, ready) =
             ensure_checkpoint(shared_state, st, CheckpointFor::Order(order_id), now);
         st = guard;
-        if let Ok((completed, _)) = ready.and_then(|_| st.complete_settled_mtc_order(order_id, now))
-        {
-            order = completed;
+        if ready.is_ok() {
+            let (guard, done) =
+                complete_settled_mtc_order_parallel(shared_state, st, order_id, now);
+            st = guard;
+            if let Ok((completed, _)) = done {
+                order = completed;
+            }
         }
     }
     let resp = format_order_json(&st.base_url, &order);

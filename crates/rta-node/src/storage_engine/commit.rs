@@ -396,45 +396,20 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             .map(|track| store.current_log(track).tree_size() / 256)
         };
         let old_seals = sealed_counts(&self.mtc_store);
-        for op in &delta.mtc_lifecycle_ops {
-            match op {
-                rta_core::mtc_plants::tiled_log::MtcLifecycleOp::RotateLog {
-                    track,
-                    new_log_number,
-                    post_historical_digest,
-                } => {
-                    let actual_new = self
-                        .mtc_store
-                        .rotate_to_next_log(*track)
-                        .inspect_err(|_| self.poisoned = true)?;
-                    if actual_new != *new_log_number
-                        || self.mtc_store.inner().historical_generations_digest()
-                            != **post_historical_digest
-                    {
-                        self.poisoned = true;
-                        return Err("STORAGE_ENGINE_MTC_ROTATE_DIGEST_MISMATCH".into());
-                    }
-                }
-                rta_core::mtc_plants::tiled_log::MtcLifecycleOp::PruneExpiredLogs {
-                    track,
-                    cutoff_unix_secs,
-                    pruned_logs,
-                    post_historical_digest,
-                } => {
-                    let actual_pruned = self
-                        .mtc_store
-                        .inner_mut()
-                        .stage_prune_expired_logs(*track, *cutoff_unix_secs)
-                        .inspect_err(|_| self.poisoned = true)?;
-                    if &actual_pruned != pruned_logs
-                        || self.mtc_store.inner().historical_generations_digest()
-                            != **post_historical_digest
-                    {
-                        self.poisoned = true;
-                        return Err("STORAGE_ENGINE_MTC_PRUNE_DIGEST_MISMATCH".into());
-                    }
-                }
-            }
+        if !delta.mtc_lifecycle_ops.is_empty() {
+            // The entry journal alone cannot describe a prune or an empty rotation.
+            // Save the parent anchor and the transitions together before touching the index.
+            let pending = cbor2::to_canonical_vec(&(height, &delta.mtc_lifecycle_ops))
+                .map_err(|e| format!("encode pending MTC transitions: {e}"))?;
+            self.head_meta
+                .as_mut()
+                .ok_or("missing HeadMeta")?
+                .put(meta_pending_mtc_key(), pending);
+            self.persist_mtc_aux_metadata().await?;
+            self.mtc_store
+                .inner_mut()
+                .apply_lifecycle_ops(&delta.mtc_lifecycle_ops)
+                .inspect_err(|_| self.poisoned = true)?;
         }
         self.append_mtc_entries(&delta.appended_mtc_entries, false)
             .await?;
@@ -658,6 +633,10 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             || (self.mtc_store.inner().is_disk_backed()
                 && old_seals != sealed_counts(&self.mtc_store))
         {
+            self.head_meta
+                .as_mut()
+                .ok_or("missing HeadMeta")?
+                .remove(&meta_pending_mtc_key());
             self.persist_mtc_aux_metadata().await?;
         }
         if !delta.mtc_lifecycle_ops.is_empty() {

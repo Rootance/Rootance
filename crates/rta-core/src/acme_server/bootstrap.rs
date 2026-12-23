@@ -1446,6 +1446,16 @@ pub fn start_gateway_with_config(
                 .pending_settled_mtc_orders
                 .insert(prog.order_id.clone(), prog);
         }
+        // A snapshot may have captured an order waiting in the in-memory finalize queue.
+        // Only orders with a committed leaf can resume checkpoint collection after restart.
+        for (id, order) in &mut state.orders {
+            if order.status == "processing"
+                && is_mtc_profile_name(&order.profile_name)
+                && !state.pending_settled_mtc_orders.contains_key(id)
+            {
+                order.status = "ready".into();
+            }
+        }
         state.mtc_window_id = snap.mtc_window_id;
         state.rebuild_mtc_revoked_index();
         state.sync_mtc_http_view();

@@ -126,6 +126,11 @@ const META_PREFIX_GENESIS_DIGEST: u8 = 2;
 const META_PREFIX_MTC_AUX: u8 = 3;
 const META_PREFIX_LANDMARK: u8 = 4;
 const META_PREFIX_G0: u8 = 5;
+const META_PREFIX_PENDING_MTC: u8 = 6;
+
+fn meta_pending_mtc_key() -> U64 {
+    U64::new(META_PREFIX_PENDING_MTC, 0)
+}
 
 fn meta_landmark_index_key() -> U64 {
     U64::new(META_PREFIX_LANDMARK, 0)

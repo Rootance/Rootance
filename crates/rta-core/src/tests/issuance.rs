@@ -2502,11 +2502,51 @@ fn test_stage3_microbatch_finalize_keepalive_gwl2_delta_wal_and_spki_offload() {
     let v_lm = verify_mtc_certificate(&lm_der, &ctx, now_unix).unwrap();
     assert!(matches!(v_lm.auth_mode, MtcAuthMode::LandmarkRelative { .. }));
 
-    // 4. Cold-restart from `data_dir` (replaying `GWL2` delta `gateway.wal` without pre-stop compaction!)
-    //    and verify all 6 certificates & chain state root survive identically!
+    // 4. Register a Track B leaf. Simulate stopping immediately after its block became
+    // durable, before the later mirror checkpoint frame reached gateway.wal.
+    let wal = data_dir.join("gateway.wal");
+    let boundary = std::fs::metadata(&wal).unwrap().len() as usize;
+    let account = shared_st
+        .lock()
+        .unwrap()
+        .accounts
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    let (key, _) = keygen_ml_dsa_65(&mut rng);
+    let spki = encode_spki_ml_dsa_65(&key.into_bytes());
+    let tx = sign_passkey_tx(
+        account.account_id,
+        &account.active_cred_id,
+        1,
+        SystemPrimitivePayload::RegisterMtcCert {
+            root_track: crate::pki_chain::RootTrack::SovereignNative,
+            identity_uri: format!("rta://{}/restart", account.account_id),
+            spki_sha256: <[u8; 32]>::from(Sha256::digest(&spki)).into(),
+            dacme_attestations: vec![],
+            shortlived: false,
+            spki_der: Some(spki.clone().into()),
+        },
+        Some(&acct_sk),
+        None,
+    );
+    let (code, _, reply) = http_req(
+        "POST",
+        "/chain/tx",
+        "application/cbor",
+        &[],
+        &cbor2::to_canonical_vec(&tx).unwrap(),
+    );
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&reply));
     let expected_state_root = shared_st.lock().unwrap().chain.v8_state_root();
     gw_handle.stop();
     drop(shared_st);
+    let bytes = std::fs::read(&wal).unwrap();
+    let frame = &bytes[boundary..];
+    assert_eq!(&frame[..4], b"GWL2");
+    let len = u32::from_be_bytes(frame[4..8].try_into().unwrap()) as usize;
+    std::fs::write(&wal, &bytes[..boundary + 40 + len]).unwrap();
 
     let (gw_addr2, shared_st2, gw_handle2) =
         start_gateway_with_config(make_cfg("127.0.0.1:0")).unwrap();
@@ -2514,7 +2554,16 @@ fn test_stage3_microbatch_finalize_keepalive_gwl2_delta_wal_and_spki_offload() {
         shared_st2.lock().unwrap().chain.v8_state_root(),
         expected_state_root
     );
-    assert_eq!(shared_st2.lock().unwrap().issued_mtc_certs.len(), 6);
+    {
+        let st = shared_st2.lock().unwrap();
+        assert_eq!(st.issued_mtc_certs.len(), 7);
+        assert_eq!(
+            st.issued_mtc_certs["onchain-8001000000000000"]
+                .spki_der
+                .as_slice(),
+            spki
+        );
+    }
     assert_eq!(
         shared_st2
             .lock()
@@ -2534,6 +2583,20 @@ fn test_stage3_microbatch_finalize_keepalive_gwl2_delta_wal_and_spki_offload() {
     let mut raw2 = Vec::new();
     s2.read_to_end(&mut raw2).unwrap();
     assert!(String::from_utf8_lossy(&raw2).starts_with("HTTP/1.1 200"));
+
+    let mut s = TcpStream::connect(gw_addr2).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(s, "GET /pki/mtc/track-b/cert/8001000000000000 HTTP/1.1\r\nHost: {gw_addr2}\r\nConnection: close\r\n\r\n").unwrap();
+    let mut response = String::new();
+    s.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let (_, der) = from_pem(&response).unwrap();
+    let ctx = shared_st2
+        .lock()
+        .unwrap()
+        .build_mtc_verifier_context(MtcCaTrack::TrackBSovereignAgent, now_unix)
+        .unwrap();
+    verify_mtc_certificate(&der, &ctx, crate::time_util::unix_now_secs()).unwrap();
 
     gw_handle2.stop();
     stop.store(true, Ordering::Relaxed);
@@ -2700,6 +2763,23 @@ fn review_mtc_stage1_to_3_regressions() {
     // doesn't trigger compaction on its own), then cold-restart and verify boot succeeds!
     {
         let mut st = shared_st.lock().unwrap();
+        // Simulate a finalize worker waiting in the queue during compaction.
+        st.orders.insert(
+            "queued".into(),
+            crate::acme_server::AcmeOrder {
+                order_id: "queued".into(),
+                account_id: AccountId::GATEWAY_PROPOSER,
+                domains: vec!["queued.example".into()],
+                uri_sans: vec![],
+                profile_name: "mtc".into(),
+                status: "processing".into(),
+                expires_rfc3339: "2030-01-01T00:00:00Z".into(),
+                authz_ids: vec![],
+                cert_id: None,
+                cert_serial_hex: None,
+                ari_cert_id: None,
+            },
+        );
         assert_eq!(
             st.rotate_mtc_log_via_block(MtcCaTrack::TrackAPublicWebPki)
                 .unwrap(),
@@ -2718,6 +2798,7 @@ fn review_mtc_stage1_to_3_regressions() {
     {
         let st2 = shared_st2.lock().unwrap();
         assert_eq!(st2.chain.v8_state_root(), expected_root);
+        assert_eq!(st2.orders["queued"].status, "ready");
         assert_eq!(
             st2.chain
                 .cert_registry

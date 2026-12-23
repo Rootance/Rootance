@@ -616,6 +616,35 @@ pub(in crate::acme_server) fn faucet(
     }
 }
 
+fn assemble_registered_mtc(st: &AcmeGatewayState, id: &str) -> Option<Vec<u8>> {
+    let meta = st.issued_mtc_certs.get(id)?;
+    let log = st
+        .chain
+        .cert_registry
+        .mtc_logs
+        .log(meta.track, meta.log_number)?;
+    let MtcLogEntryPayload::TbsCertEntry(tbs) = log.get_entry(meta.index).ok()?.payload else {
+        return None;
+    };
+    let cp = log.find_covering_checkpoint_for_index(meta.index)?;
+    let (cov, sigs) = cp.covering_for_index(meta.index)?;
+    let proof = log
+        .build_inclusion_proof(cov.start, cov.end, meta.index)
+        .ok()?;
+    assemble_standalone_mtc_x509_der(
+        &tbs,
+        Vec::new(),
+        meta.log_number,
+        meta.index,
+        &meta.spki_der,
+        cov.start,
+        cov.end,
+        proof,
+        sigs.to_vec(),
+    )
+    .ok()
+}
+
 pub(in crate::acme_server) fn submit(
     stream: &mut TcpStream,
     req: &HttpRequest,
@@ -661,33 +690,27 @@ pub(in crate::acme_server) fn submit(
         _ => Vec::new(),
     };
     let is_explicit_revoke = matches!(&tx.payload, SystemPrimitivePayload::RevokeCert { .. });
-    let onchain_mtc_registration: Option<(AccountId, MtcCaTrack, u16, u64, Option<Vec<u8>>)> =
-        match &tx.payload {
-            SystemPrimitivePayload::RegisterMtcCert {
-                root_track,
-                spki_der,
-                ..
-            } => {
-                let mtc_track = match root_track {
-                    crate::pki_chain::RootTrack::PublicCqrpCompliant => {
-                        MtcCaTrack::TrackAPublicWebPki
-                    }
-                    crate::pki_chain::RootTrack::SovereignNative => {
-                        MtcCaTrack::TrackBSovereignAgent
-                    }
-                };
-                let cur_log = st.chain.cert_registry.mtc_logs.current_log(mtc_track);
-                Some((
-                    tx.sender,
-                    mtc_track,
-                    cur_log.log_number,
-                    cur_log.tree_size(),
-                    spki_der.as_ref().map(|b| b.to_vec()),
-                ))
-            }
-            _ => None,
-        };
-    let is_register_mtc = onchain_mtc_registration.is_some();
+    let onchain_mtc_registration = match &tx.payload {
+        SystemPrimitivePayload::RegisterMtcCert {
+            root_track,
+            spki_der,
+            ..
+        } => {
+            let mtc_track = match root_track {
+                crate::pki_chain::RootTrack::PublicCqrpCompliant => MtcCaTrack::TrackAPublicWebPki,
+                crate::pki_chain::RootTrack::SovereignNative => MtcCaTrack::TrackBSovereignAgent,
+            };
+            let cur_log = st.chain.cert_registry.mtc_logs.current_log(mtc_track);
+            Some((
+                tx.sender,
+                mtc_track,
+                cur_log.log_number,
+                cur_log.tree_size(),
+                spki_der.clone(),
+            ))
+        }
+        _ => None,
+    };
     match st
         .chain
         .produce_and_finalize_block(GATEWAY_PROPOSER_ACCOUNT, vec![tx])
@@ -695,8 +718,50 @@ pub(in crate::acme_server) fn submit(
         Ok(blk) => {
             st.certify_smt_root(blk.height, blk.state_root);
             st.sync_block_header_snapshot();
-            if is_register_mtc {
+            // The log only retains the SPKI hash. Include the full key in the same WAL
+            // frame as the registration, before releasing the lock for mirror I/O.
+            let mut registered_leaf = None;
+            if let Some((owner, track, log_number, index, spki)) = onchain_mtc_registration {
                 st.sync_mtc_http_view();
+                let cert_id = spki.map(|raw_spki| {
+                    let serial_u64 = encode_mtc_serial(log_number, index)
+                        .expect("the finalized registration assigned this serial");
+                    let cert_id = format!("onchain-{serial_u64:016x}");
+                    let key = leaf_or_mtc_cert_smt_key(
+                        &st.chain.ica_ski,
+                        QTN_DEFAULT_PEN,
+                        &serial_u64.to_be_bytes(),
+                    );
+                    let not_after_unix = st.chain.cert_registry.records[&key].expires_at_unix_secs;
+                    st.issued_mtc_certs.insert(
+                        cert_id.clone(),
+                        IssuedMtcCertMeta {
+                            cert_id: cert_id.clone(),
+                            track,
+                            log_number,
+                            index,
+                            serial_u64,
+                            tbs_entry_der: ByteBuf::new(),
+                            spki_der: raw_spki,
+                            standalone_cert_der: ByteBuf::new(),
+                            issued_unix: blk.timestamp_unix_ms / 1_000,
+                            not_after_unix,
+                            subject_pk: ByteBuf::new(),
+                        },
+                    );
+                    st.cert_id_to_account.insert(cert_id.clone(), owner);
+                    st.mark_wal_mtc_cert(&cert_id);
+                    st.mark_wal_cert_owner(&cert_id);
+                    cert_id
+                });
+                registered_leaf = Some((
+                    CheckpointFor::LeafIndex {
+                        track,
+                        log_number,
+                        index,
+                    },
+                    cert_id,
+                ));
             }
             for serial_be in revoked_serials.drain(..) {
                 st.note_revoked_cert_serial(&serial_be);
@@ -733,88 +798,22 @@ pub(in crate::acme_server) fn submit(
                 );
                 return;
             }
-            if is_register_mtc {
-                let now_unix = unix_now_secs();
-                let mut dirty_meta = false;
-                for track in [
-                    MtcCaTrack::TrackAPublicWebPki,
-                    MtcCaTrack::TrackBSovereignAgent,
-                ] {
-                    let needs = {
-                        let log = st.chain.cert_registry.mtc_logs.current_log(track);
-                        log.tree_size() > log.latest_checkpoint.as_ref().map_or(0, |c| c.tree_size)
-                    };
-                    if needs {
-                        let (guard, res) = ensure_checkpoint(
-                            shared_state,
-                            st,
-                            CheckpointFor::Landmark(track),
-                            now_unix,
-                        );
-                        st = guard;
-                        if res.is_ok() {
-                            dirty_meta = true;
+            if let Some((target, registered_cert)) = registered_leaf {
+                // Cache the Standalone DER if available. Serial lookup can also assemble
+                // it later from the persisted key and log if this step is interrupted.
+                let (guard, ready) = ensure_checkpoint(shared_state, st, target, unix_now_secs());
+                st = guard;
+                if ready.is_ok() {
+                    if let Some(id) = registered_cert {
+                        if let Some(der) = assemble_registered_mtc(&st, &id) {
+                            st.issued_mtc_certs
+                                .get_mut(&id)
+                                .unwrap()
+                                .standalone_cert_der = der.into();
+                            st.mark_wal_mtc_cert(&id);
                         }
                     }
-                }
-                if let Some((owner, track, log_no, index, Some(raw_spki))) =
-                    onchain_mtc_registration
-                {
-                    if let Ok(serial_u64) = encode_mtc_serial(log_no, index) {
-                        let cert_id = format!("onchain-{:016x}", serial_u64);
-                        if let Some(log) = st.chain.cert_registry.mtc_logs.log(track, log_no) {
-                            if let Ok(entry) = log.get_entry(index) {
-                                if let MtcLogEntryPayload::TbsCertEntry(tbs) = entry.payload {
-                                    let na_unix = tbs.validity_unix().map_or(0, |(_, na)| na);
-                                    let tbs_der = tbs.to_der_sequence();
-                                    let standalone_der = log
-                                        .find_covering_checkpoint_for_index(index)
-                                        .and_then(|cp| {
-                                            let (cov, sigs) = cp.covering_for_index(index)?;
-                                            let pf = log
-                                                .build_inclusion_proof(cov.start, cov.end, index)
-                                                .ok()?;
-                                            assemble_standalone_mtc_x509_der(
-                                                &tbs,
-                                                Vec::new(),
-                                                log_no,
-                                                index,
-                                                &raw_spki,
-                                                cov.start,
-                                                cov.end,
-                                                pf,
-                                                sigs.to_vec(),
-                                            )
-                                            .ok()
-                                        })
-                                        .unwrap_or_default();
-                                    st.issued_mtc_certs.insert(
-                                        cert_id.clone(),
-                                        IssuedMtcCertMeta {
-                                            cert_id: cert_id.clone(),
-                                            track,
-                                            log_number: log_no,
-                                            index,
-                                            serial_u64,
-                                            tbs_entry_der: ByteBuf::from(tbs_der),
-                                            spki_der: ByteBuf::from(raw_spki),
-                                            standalone_cert_der: ByteBuf::from(standalone_der),
-                                            issued_unix: now_unix,
-                                            not_after_unix: na_unix,
-                                            subject_pk: ByteBuf::new(),
-                                        },
-                                    );
-                                    st.cert_id_to_account.insert(cert_id.clone(), owner);
-                                    st.mark_wal_mtc_cert(&cert_id);
-                                    st.mark_wal_cert_owner(&cert_id);
-                                    dirty_meta = true;
-                                }
-                            }
-                        }
-                    }
-                }
-                if dirty_meta {
-                    let _ = st.try_persist_snapshot();
+                    st.persist_snapshot();
                 }
             }
             let summary = blk.to_summary(if is_cbor {

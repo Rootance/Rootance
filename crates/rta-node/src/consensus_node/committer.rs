@@ -577,11 +577,13 @@ where
                                     landmark_ca_sig.as_deref(),
                                 )?;
                             }
+                            let log_number = checkpoint.log_number;
                             store.publish_mtc_checkpoint_durable(track, checkpoint).await?;
                             if allocate_landmark {
                                 let lm = store
-                                    .allocate_mtc_landmark_durable(
+                                    .allocate_mtc_landmark_for_log_durable(
                                         track,
+                                        log_number,
                                         eff_now,
                                         track.default_max_lifetime_secs(),
                                     )

@@ -627,6 +627,39 @@ impl MtcDualTrackTiledStore {
         h.finalize().into()
     }
 
+    /// Apply the generation transitions before appending a block's leaves. The caller
+    /// owns rollback and must wait for a durable anchor before sweeping retired directories.
+    pub fn apply_lifecycle_ops(&mut self, ops: &[MtcLifecycleOp]) -> Result<(), String> {
+        for op in ops {
+            match op {
+                MtcLifecycleOp::RotateLog {
+                    track,
+                    new_log_number,
+                    post_historical_digest,
+                } => {
+                    if self.rotate_to_next_log(*track)? != *new_log_number
+                        || self.historical_generations_digest() != **post_historical_digest
+                    {
+                        return Err("MTC_DELTA_ROTATE_DIGEST_MISMATCH".into());
+                    }
+                }
+                MtcLifecycleOp::PruneExpiredLogs {
+                    track,
+                    cutoff_unix_secs,
+                    pruned_logs,
+                    post_historical_digest,
+                } => {
+                    if &self.stage_prune_expired_logs(*track, *cutoff_unix_secs)? != pruned_logs
+                        || self.historical_generations_digest() != **post_historical_digest
+                    {
+                        return Err("MTC_DELTA_PRUNE_DIGEST_MISMATCH".into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn rotate_to_next_log(&mut self, track: MtcCaTrack) -> Result<u16, String> {
         let cur = self.current_log_number(track);
         let max_no = match track {

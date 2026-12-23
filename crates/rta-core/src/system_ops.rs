@@ -1186,6 +1186,13 @@ impl Chain {
                 height,
             } => {
                 future_height(*height)?;
+                // StateDelta replays generation changes before its per-track append batches.
+                // A leaf already assigned to this generation cannot move to the next one.
+                if self.pending_system_ops.iter().any(
+                    |op| matches!(op, SystemOp::AppendMtcLogEntry { track: t, .. } if t == track),
+                ) {
+                    return Err("MTC_ROTATE_MUST_PRECEDE_TRACK_APPENDS".into());
+                }
                 let cur_no = self.cert_registry.mtc_logs.current_log_number(*track);
                 if cur_no.checked_add(1) != Some(*expected_new_log_number)
                     || !track.allows_log_number(*expected_new_log_number)

@@ -1315,7 +1315,7 @@ pub struct AcmeGatewayState {
     /// signed `cosigners.json` responses immediately (`M12`).
     pub mtc_status_revision: u64,
     cleaned_retired_generations: usize,
-    mirror_in_flight: Arc<Mutex<BTreeSet<SocketAddr>>>,
+    mirror_in_flight: Arc<Mutex<BTreeSet<(MtcCaTrack, SocketAddr)>>>,
     mtc_checkpoint_singleflight: Arc<(Mutex<[bool; 2]>, std::sync::Condvar)>,
     pub(crate) mtc_microbatch: Arc<MtcFinalizeBatchCoordinator>,
     mtc_cosigners_cache: Mutex<BTreeMap<MtcCaTrack, CachedMtcCosignersStatus>>,

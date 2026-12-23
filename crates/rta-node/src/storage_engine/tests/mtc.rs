@@ -139,6 +139,26 @@ fn global_state_stays_constant_size_and_dual_track_mtc_appends_plus_revocation()
                 height: 1,
             },
         ];
+        // A late rotation would make the delta apply the first leaf to the wrong generation.
+        let mut out_of_order = sys_ops.clone();
+        out_of_order.push(SystemOp::RotateMtcLog {
+            track: track_a,
+            expected_new_log_number: 2,
+            height: 1,
+        });
+        let err = chain
+            .prepare_simplex_block(proposer, 1, 2_000, 1, [0x99; 32], out_of_order, vec![])
+            .err()
+            .expect("late rotation must fail during preparation");
+        assert_eq!(err, "MTC_ROTATE_MUST_PRECEDE_TRACK_APPENDS");
+        assert_eq!(
+            chain
+                .cert_registry
+                .mtc_logs
+                .current_log(track_a)
+                .tree_size(),
+            0
+        );
         let prep = chain
             .prepare_simplex_block(proposer, 1, 2_000, 1, [0x99; 32], sys_ops, vec![])
             .unwrap();
@@ -898,6 +918,32 @@ fn stage1_window_a_mtc_crash_preserves_l1_header_tiles_and_guards_landmark_auth(
                 "idempotent MtcCheckpoint replay must perform 0 fsyncs (`S2`)"
             );
 
+            // A checkpoint targeting log 1 still promotes log 1 after log 2 opens.
+            assert_eq!(reopened.rotate_mtc_log_durable(track_a).await.unwrap(), 2);
+            reopened
+                .publish_mtc_checkpoint_durable(track_a, cp.clone())
+                .await
+                .unwrap();
+            let lm = reopened
+                .allocate_mtc_landmark_for_log_durable(
+                    track_a,
+                    cp.log_number,
+                    1_750_000_110,
+                    track_a.default_max_lifetime_secs(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(lm.tree_size, cp.tree_size);
+            assert_eq!(
+                reopened
+                    .mtc_tiled_store()
+                    .current_log(track_a)
+                    .landmarks
+                    .latest_tree_size(),
+                0
+            );
+
             // Enforce minimum landmark interval once a landmark is promoted:
             reopened.note_external_mtc_landmark_allocated(track_a, 1_750_000_110);
             assert!(reopened
@@ -1120,6 +1166,9 @@ fn stage2_simplex_rotate_and_prune_ops_and_draining_generation_anchored_proof() 
             .is_err());
 
         // Block 3: deterministic `SystemOp::PruneExpiredMtcLogs` retiring log 1 at `cutoff = 1_750_200_000`!
+        let parent_aux = read_mtc_aux(store.try_head_meta_ref().unwrap())
+            .unwrap()
+            .unwrap();
         let prep3 = chain
             .prepare_simplex_block(
                 proposer,
@@ -1161,5 +1210,32 @@ fn stage2_simplex_rotate_and_prune_ops_and_draining_generation_anchored_proof() 
         assert!(store.mtc_tiled_store().log(track_a, 1).is_none());
         assert_eq!(chain.cert_registry.mtc_logs.track_a_retired_ranges.len(), 1);
         assert_eq!(store.mtc_tiled_store().ct_mmb_root(), chain.cert_registry.root());
+
+        // Simulate a stop after StateDb committed the prune but before the new anchor
+        // replaced the parent. This block has no leaf journal frames to replay.
+        let meta = store.head_meta.as_mut().unwrap();
+        write_mtc_aux(meta, cbor2::to_canonical_vec(&parent_aux).unwrap()).unwrap();
+        meta.put(
+            meta_pending_mtc_key(),
+            cbor2::to_canonical_vec(&(3u64, &delta3.mtc_lifecycle_ops)).unwrap(),
+        );
+        store.head_dirty = true;
+        store.flush_head().await.unwrap();
+        drop(store);
+        for label in ["s2_repair", "s2_reopen"] {
+            let reopened = StorageEngine::open_simulation(context.child(label), "val-s2")
+                .await
+                .unwrap();
+            assert_eq!(
+                reopened.mtc_tiled_store().ct_mmb_root(),
+                chain.cert_registry.root()
+            );
+            assert!(reopened.mtc_tiled_store().log(track_a, 1).is_none());
+            assert!(reopened
+                .try_head_meta_ref()
+                .unwrap()
+                .get(&meta_pending_mtc_key())
+                .is_none());
+        }
     });
 }

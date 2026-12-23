@@ -740,33 +740,7 @@ impl Chain {
         }
         let logs = &mut self.cert_registry.mtc_logs;
         let applied = (|| -> Result<_, String> {
-            for op in &delta.mtc_lifecycle_ops {
-                match op {
-                    crate::mtc_plants::tiled_log::MtcLifecycleOp::RotateLog {
-                        track,
-                        new_log_number,
-                        post_historical_digest,
-                    } => {
-                        if logs.rotate_to_next_log(*track)? != *new_log_number
-                            || logs.historical_generations_digest() != **post_historical_digest
-                        {
-                            return Err("MTC_DELTA_ROTATE_DIGEST_MISMATCH".into());
-                        }
-                    }
-                    crate::mtc_plants::tiled_log::MtcLifecycleOp::PruneExpiredLogs {
-                        track,
-                        cutoff_unix_secs,
-                        pruned_logs,
-                        post_historical_digest,
-                    } => {
-                        if &logs.stage_prune_expired_logs(*track, *cutoff_unix_secs)? != pruned_logs
-                            || logs.historical_generations_digest() != **post_historical_digest
-                        {
-                            return Err("MTC_DELTA_PRUNE_DIGEST_MISMATCH".into());
-                        }
-                    }
-                }
-            }
+            logs.apply_lifecycle_ops(&delta.mtc_lifecycle_ops)?;
             logs.append_dual_track_atomic_reversible(&track_a_batch, &track_b_batch)
         })();
         let (_, _, mtc_undo) = match applied {

@@ -337,8 +337,30 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         now_unix: u64,
         max_cert_lifetime_secs: u64,
     ) -> Result<Option<rta_core::mtc_plants::tiled_log::MtcLandmarkRecord>, String> {
+        let log_number = self.mtc_store.current_log_number(track);
+        self.allocate_mtc_landmark_for_log_durable(
+            track,
+            log_number,
+            now_unix,
+            max_cert_lifetime_secs,
+        )
+        .await
+    }
+
+    /// Promote the exact generation targeted by the published checkpoint, even after rotation.
+    pub(crate) async fn allocate_mtc_landmark_for_log_durable(
+        &mut self,
+        track: MtcCaTrack,
+        log_number: u16,
+        now_unix: u64,
+        max_cert_lifetime_secs: u64,
+    ) -> Result<Option<rta_core::mtc_plants::tiled_log::MtcLandmarkRecord>, String> {
         self.check_not_poisoned()?;
-        let rec = self.mtc_store.current_log_mut(track).allocate_landmark(
+        let log = self
+            .mtc_store
+            .log_mut(track, log_number)
+            .ok_or_else(|| format!("UNKNOWN_MTC_LOG: {}/{log_number}", track.slug()))?;
+        let rec = log.allocate_landmark(
             now_unix,
             max_cert_lifetime_secs,
             self.mtc_trust

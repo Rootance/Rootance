@@ -35,10 +35,22 @@ fn preverify_jws_csr_outside_lock(
     )
 }
 
+// Encoding and queueing release the gateway lock. Recheck first-come URI ownership against
+// the ledger that will actually settle this payer, including any earlier payer in this batch.
+fn recheck_mtc_uris(st: &AcmeGatewayState, item: &StagedMtcFinalizeItem) -> Result<(), String> {
+    for uri in &item.final_uri_sans {
+        authorize_identity_claim(&st.chain.identity_registry, uri, item.account_id, |host| {
+            order_validates_host(&item.ord_domains, host)
+        })?;
+    }
+    Ok(())
+}
+
 fn settle_single_staged_mtc_item(
     st: &mut AcmeGatewayState,
     item: &StagedMtcFinalizeItem,
 ) -> Result<(), String> {
+    recheck_mtc_uris(st, item)?;
     let target_height = st.chain.next_block_height()?;
     let expires_at = target_height + item.validity_blocks;
     let log_no = st
@@ -157,6 +169,46 @@ fn settle_single_staged_mtc_item(
     Ok(())
 }
 
+// Attribute prepaid Gas in arrival order, as for sequential settlements at the block rate.
+fn mtc_order_receipt(
+    batch: &GatewayFeeReceipt,
+    prepaid_left: &mut u64,
+    gas: u64,
+) -> GatewayFeeReceipt {
+    let prepaid = gas.min(*prepaid_left);
+    *prepaid_left -= prepaid;
+    let minted = gas - prepaid;
+    GatewayFeeReceipt {
+        gas_consumed: gas,
+        gas_minted: minted,
+        total_burned_uqtn: minted
+            .checked_mul(batch.gas_mint_rate_uqtn)
+            .expect("individual burn is bounded by the settled batch burn"),
+        ..batch.clone()
+    }
+}
+
+#[test]
+fn mtc_sponsored_receipts_partition_the_batch_burn() {
+    let batch = GatewayFeeReceipt {
+        payer_account: AccountId::GATEWAY_PROPOSER,
+        sponsored: true,
+        sponsor_id: Some("sponsor".into()),
+        gas_consumed: 9,
+        gas_minted: 5,
+        gas_mint_rate_uqtn: 10,
+        total_burned_uqtn: 50,
+        block_height: 1,
+    };
+    let mut prepaid = batch.gas_consumed - batch.gas_minted;
+    let receipts = [2, 5, 2].map(|cost| mtc_order_receipt(&batch, &mut prepaid, cost));
+    assert_eq!(receipts.each_ref().map(|r| r.gas_minted), [0, 3, 2]);
+    assert_eq!(
+        receipts.iter().map(|r| r.total_burned_uqtn).sum::<u64>(),
+        batch.total_burned_uqtn
+    );
+}
+
 /// Settles a group of `>= 2` concurrent MTC finalize items sharing the SAME `(payer_account, sponsor)`
 /// into **ONE finalized block** (`1` `43-of-64` consensus signature, `1` group-commit `append.wal`
 /// frame), falling back to individual settlement if the combined block fails (`P1`).
@@ -209,6 +261,7 @@ fn settle_payer_group_mtc_items(
         let mut seen_uris_in_batch = BTreeSet::new();
 
         for item in group {
+            recheck_mtc_uris(st, item)?;
             total_gas = total_gas
                 .checked_add(item.finalize_gas)
                 .ok_or("BATCH_GAS_OVERFLOW")?;
@@ -310,9 +363,10 @@ fn settle_payer_group_mtc_items(
         }
         st.sync_block_header_snapshot();
 
+        let mut prepaid_left = batch_rcpt.gas_consumed - batch_rcpt.gas_minted;
         for (item, (log_no, index, serial_u64)) in group.iter().zip(assigned.iter().copied()) {
-            let mut per_item_rcpt = batch_rcpt.clone();
-            per_item_rcpt.gas_consumed = item.finalize_gas;
+            let per_item_rcpt =
+                mtc_order_receipt(&batch_rcpt, &mut prepaid_left, item.finalize_gas);
             let fee_rcpt_json =
                 serde_json::to_string(&per_item_rcpt).unwrap_or_else(|_| "{}".into());
             let cert_id = st.random_id("cert");

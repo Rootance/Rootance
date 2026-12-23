@@ -295,6 +295,25 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 aux.committed_height <= wm.height && aux.journal_ordinals <= target_journal_ordinals
             })
         });
+        // The parent anchor and pending transitions were synced together. StateDb decides
+        // whether to roll back to the parent or replay the transitions before the new leaves.
+        let pending_mtc = head_meta.get(&meta_pending_mtc_key());
+        let repair_mtc = pending_mtc.is_some();
+        let mut transitions = Vec::new();
+        if let Some(raw) = pending_mtc {
+            let (height, ops): (u64, Vec<rta_core::mtc_plants::tiled_log::MtcLifecycleOp>) =
+                cbor2::from_slice(raw)
+                    .map_err(|e| format!("decode pending MTC transitions: {e}"))?;
+            let parent = persisted_mtc_aux
+                .as_ref()
+                .ok_or("missing MTC parent anchor")?;
+            if parent.committed_height.checked_add(1) != Some(height) {
+                return Err("pending MTC transitions do not follow the parent anchor".into());
+            }
+            if wal_meta.as_ref().is_some_and(|wm| wm.height == height) {
+                transitions = ops;
+            }
+        }
 
         let (
             mut mtc_store,
@@ -470,11 +489,13 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                     .drop_retired_generation_in_memory(MtcCaTrack::TrackBSovereignAgent, no, *r);
             }
             store.inner_mut().apply_disk_anchor_meta(anchor_bytes)?;
-            Ok(())
+            store.inner_mut().apply_lifecycle_ops(&transitions)
         };
 
         let mut anchor_applied = false;
-        if let Some((0, _, _)) = inmem_anchor_layout {
+        if inmem_anchor_layout.is_none() {
+            mtc_store.inner_mut().apply_lifecycle_ops(&transitions)?;
+        } else if let Some((0, _, _)) = inmem_anchor_layout {
             apply_anchor_boundary(&mut mtc_store)?;
             anchor_applied = true;
         }
@@ -858,8 +879,18 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             prepared_batches: BTreeMap::new(),
             speculative_batches: BTreeMap::new(),
         };
-        if replayed_disk_tails {
+        if repair_mtc {
+            engine
+                .head_meta
+                .as_mut()
+                .ok_or("missing HeadMeta")?
+                .remove(&meta_pending_mtc_key());
+        }
+        if replayed_disk_tails || repair_mtc {
             engine.persist_mtc_aux_metadata().await?;
+        }
+        if repair_mtc {
+            engine.mtc_store.inner().sweep_retired_directories();
         }
         Ok(engine)
     }
