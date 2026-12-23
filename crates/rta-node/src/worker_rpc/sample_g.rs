@@ -237,6 +237,24 @@ impl Preparation {
         }
     }
 
+    pub(super) fn matches_epoch(&self, epoch: u64) -> bool {
+        self.epoch == epoch && (self.task.is_some() || !self.data.is_empty())
+    }
+
+    #[cfg(test)]
+    pub(super) fn stub_inflight_for_test(epoch: u64, seq: u64) -> Self {
+        Self {
+            ids: vec![1, 2, 3],
+            seq,
+            epoch,
+            batch_size: 1,
+            abort: MeshAbort::default(),
+            task: Some(std::thread::spawn(|| Ok(Vec::new()))),
+            batch_digest: None,
+            data: std::collections::VecDeque::new(),
+        }
+    }
+
     fn poll(&mut self) -> Result<Option<Id>, String> {
         if self.task.as_ref().is_some_and(|t| t.is_finished()) {
             let task = self.task.take().ok_or("missing preparation task")?;

@@ -482,52 +482,36 @@ impl WorkerNetwork {
                 // `P1-6` & `P2-6`: Clear active sessions whenever `erase_superseded` ACTUALLY
                 // committed (even if post-commit `flush_pending_dispute_unlinks` returned an error —
                 // the pending unlinks remain durably persisted in `vault_meta` for automatic retry).
-                let before_custody = (
-                    v.data.epoch,
-                    v.data.offline.is_some(),
-                    v.data.kem_dk.is_empty(),
-                    v.data.vetkd_mp12_payload.is_some(),
-                    v.imported_mode().then(|| v.installed_master_ids()),
-                );
+                let before_base = Session::sample_g_custody_fingerprint(&v.data);
+                let before_masters = v.imported_mode().then(|| v.installed_master_ids());
                 let res = self.retire_superseded(v, pass).await;
-                let after_custody = (
-                    v.data.epoch,
-                    v.data.offline.is_some(),
-                    v.data.kem_dk.is_empty(),
-                    v.data.vetkd_mp12_payload.is_some(),
-                    v.imported_mode().then(|| v.installed_master_ids()),
-                );
-                if before_custody.4.as_ref().is_some_and(Result::is_err)
-                    || before_custody != after_custody
+                let after_base = Session::sample_g_custody_fingerprint(&v.data);
+                let after_masters = v.imported_mode().then(|| v.installed_master_ids());
+                if before_base != after_base {
+                    live.clear_active_sessions();
+                } else if before_masters.as_ref().is_some_and(Result::is_err)
+                    || before_masters != after_masters
                     || matches!(res, Ok(ReconcileOutcome::Updated))
                 {
-                    live.clear_active_sessions();
+                    live.clear_active_sessions_preserving_epoch_preparations(&v.data);
                 }
                 let _ = res?;
                 self.run(v, live, Job::Sweep).await
             }
             Job::ReconcileRotation => {
                 // `P1-5`, `P2-1`, & `P2-6`: Snapshot live custody BEFORE reconciliation so even if
-                // post-commit `flush_pending_dispute_unlinks` fails, `live.clear_active_sessions()`
-                // still invalidates stale `SampleG`/pool sessions immediately while pending unlinks
-                // remain durably persisted in `vault_meta`.
-                let before_custody = (
-                    v.data.epoch,
-                    v.data.offline.is_some(),
-                    v.data.kem_dk.is_empty(),
-                    v.data.vetkd_mp12_payload.is_some(),
-                    v.imported_mode().then(|| v.installed_master_ids()),
-                );
+                // post-commit `flush_pending_dispute_unlinks` fails, active protocol sessions are
+                // invalidated immediately while same-epoch `SampleG` preparations stay synchronized
+                // with the driver unless epoch/transport custody itself changed.
+                let before_base = Session::sample_g_custody_fingerprint(&v.data);
+                let before_masters = v.imported_mode().then(|| v.installed_master_ids());
                 let res = self.reconcile_rotation_with_summary(v, pass).await;
-                let after_custody = (
-                    v.data.epoch,
-                    v.data.offline.is_some(),
-                    v.data.kem_dk.is_empty(),
-                    v.data.vetkd_mp12_payload.is_some(),
-                    v.imported_mode().then(|| v.installed_master_ids()),
-                );
-                if before_custody.4.as_ref().is_some_and(Result::is_err)
-                    || before_custody != after_custody
+                let after_base = Session::sample_g_custody_fingerprint(&v.data);
+                let after_masters = v.imported_mode().then(|| v.installed_master_ids());
+                if before_base != after_base {
+                    live.clear_active_sessions();
+                } else if before_masters.as_ref().is_some_and(Result::is_err)
+                    || before_masters != after_masters
                     || matches!(
                         res,
                         Ok(lifecycle::ScopedLifecycleSummary {
@@ -536,7 +520,7 @@ impl WorkerNetwork {
                         })
                     )
                 {
-                    live.clear_active_sessions();
+                    live.clear_active_sessions_preserving_epoch_preparations(&v.data);
                 }
                 let summary = res?;
                 match summary.outcome {

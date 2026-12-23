@@ -1256,6 +1256,9 @@ struct VetKdHealth {
     /// Per-master `(master_key_id, node_id) -> slot_id` record for holders that missed an
     /// `m-of-n` background pool refill. Later slots and other masters remain eligible.
     missing_pool_slots: BTreeMap<(Option<Id>, u32), u64>,
+    /// Live child PIDs temporarily checked out of `workers` into `RotationTracker::pending`
+    /// while running `Job::ReconcileRotation`.
+    checked_out_pids: BTreeMap<u32, u32>,
     warm: VecDeque<WarmSampleGSlot>,
     /// Dropped slots that the surviving members still hold until they are cancelled.
     orphaned: Vec<WarmSampleGSlot>,
@@ -1283,19 +1286,39 @@ impl VetKdHealth {
             && body.len() <= worker_rpc::MAX_BUNDLE)
             .then_some(body)
     }
+    fn set_checked_out_pids(&mut self, pids: BTreeMap<u32, u32>) {
+        self.checked_out_pids = pids;
+    }
+
+    fn is_process_alive(&self, workers: &Workers, id: u32, pid: u32) -> bool {
+        if let Some(w) = workers.get(&id) {
+            w.child.id() == pid
+        } else {
+            self.checked_out_pids.get(&id) == Some(&pid)
+        }
+    }
+
     fn push_orphan_unique(orphaned: &mut Vec<WarmSampleGSlot>, slot: &WarmSampleGSlot) {
-        if !orphaned.iter().any(|o| o.seq == slot.seq) {
+        if let Some(existing) = orphaned.iter_mut().find(|o| o.seq == slot.seq) {
+            for &member in &slot.group {
+                if !existing.group.contains(&member) {
+                    existing.group.push(member);
+                }
+            }
+            existing.batch = existing.batch.max(slot.batch);
+        } else {
             orphaned.push(slot.clone());
         }
     }
 
     fn prune_stale_workers(&mut self, workers: &Workers, min_alive: usize) {
         let min_alive = min_alive.max(3);
-        self.warm.retain(|slot| {
+        let mut newly_orphaned = Vec::new();
+        for slot in &self.warm {
             let alive = slot
                 .group
                 .iter()
-                .filter(|&&(id, pid)| workers.get(&id).is_some_and(|w| w.child.id() == pid))
+                .filter(|&&(id, pid)| self.is_process_alive(workers, id, pid))
                 .count();
             // An in-flight ceremony requires all its participants; an already-finished
             // `(m, f)` slot remains usable by any surviving `t`-subset (`alive >= min_alive`).
@@ -1305,18 +1328,25 @@ impl VetKdHealth {
                 alive >= min_alive
             };
             if !keep {
-                Self::push_orphan_unique(&mut self.orphaned, slot);
+                Self::push_orphan_unique(&mut newly_orphaned, slot);
             }
-            keep
-        });
+        }
+        if !newly_orphaned.is_empty() {
+            let drop_seqs: BTreeSet<u64> = newly_orphaned.iter().map(|s| s.seq).collect();
+            self.warm.retain(|s| !drop_seqs.contains(&s.seq));
+            for slot in newly_orphaned {
+                Self::push_orphan_unique(&mut self.orphaned, &slot);
+            }
+        }
     }
 
     /// Conservative upper bound on warm `SampleG` slots currently held on worker `id`.
-    /// Workers can retain an unconsumed slot after a subset extraction or a failed order.
-    /// Count the full batch until every tracked slot is consumed and the batch cancelled.
+    /// Workers can retain an unconsumed slot after a subset extraction or a failed order,
+    /// and a worker checked out in `RotationTracker::pending` holds orphaned slots until
+    /// `flush_orphaned` delivers the cancellation upon its return to `workers`.
     fn worker_held_warm_slots(&self, id: u32) -> usize {
         let mut by_seq = BTreeMap::new();
-        for slot in &self.warm {
+        for slot in self.warm.iter().chain(self.orphaned.iter()) {
             if !slot.group.iter().any(|&(gid, _)| gid == id) {
                 continue;
             }
@@ -1327,38 +1357,44 @@ impl VetKdHealth {
         by_seq.values().sum()
     }
 
-    fn cancel_slot(workers: &mut Workers, slot: &WarmSampleGSlot) {
-        let live: Vec<_> = slot
-            .group
-            .iter()
-            .filter_map(|&(id, pid)| {
-                workers
-                    .get(&id)
-                    .filter(|w| w.child.id() == pid)
-                    .map(|_| id)
-            })
-            .collect();
-        if !live.is_empty() {
-            let _ = exchange(
-                workers,
-                &live,
-                &Job::PrepareSampleG {
-                    signers: vec![],
-                    seq: slot.seq,
-                    batch: 0,
-                },
-            );
-        }
+    /// Deliver `PrepareSampleG { signers: [], seq }` to every member of each orphaned batch
+    /// currently present in `workers`, retaining members temporarily checked out in
+    /// `RotationTracker::pending` until their pipes return to `workers`.
+    fn flush_orphaned(&mut self, workers: &mut Workers) {
+        let checked_out = &self.checked_out_pids;
+        self.orphaned.retain_mut(|slot| {
+            let mut ready_now = Vec::new();
+            let mut still_checked_out = Vec::new();
+            for &(id, pid) in &slot.group {
+                if let Some(w) = workers.get(&id) {
+                    if w.child.id() == pid {
+                        ready_now.push(id);
+                    }
+                } else if checked_out.get(&id) == Some(&pid) {
+                    still_checked_out.push((id, pid));
+                }
+            }
+            if !ready_now.is_empty() {
+                let _ = exchange(
+                    workers,
+                    &ready_now,
+                    &Job::PrepareSampleG {
+                        signers: vec![],
+                        seq: slot.seq,
+                        batch: 0,
+                    },
+                );
+            }
+            slot.group = still_checked_out;
+            !slot.group.is_empty()
+        });
     }
 
     fn cancel_preparation(&mut self, workers: &mut Workers) {
-        let mut seen = BTreeSet::new();
-        let drained: Vec<_> = self.warm.drain(..).chain(self.orphaned.drain(..)).collect();
-        for slot in &drained {
-            if seen.insert(slot.seq) {
-                Self::cancel_slot(workers, slot);
-            }
+        for slot in self.warm.drain(..) {
+            Self::push_orphan_unique(&mut self.orphaned, &slot);
         }
+        self.flush_orphaned(workers);
     }
 
     fn cancel_unfinished(&mut self, workers: &mut Workers) {
@@ -1367,10 +1403,11 @@ impl VetKdHealth {
             if slot.digest.is_some() {
                 retained.push_back(slot);
             } else {
-                Self::cancel_slot(workers, &slot);
+                Self::push_orphan_unique(&mut self.orphaned, &slot);
             }
         }
         self.warm = retained;
+        self.flush_orphaned(workers);
     }
 
     #[cfg(all(test, unix))]
@@ -1524,9 +1561,7 @@ impl VetKdHealth {
     ) {
         self.prune_stale_workers(workers, threshold);
         // Free the workers' bounded queue before preparing anything new.
-        for slot in std::mem::take(&mut self.orphaned) {
-            Self::cancel_slot(workers, &slot);
-        }
+        self.flush_orphaned(workers);
         let eligible: Vec<u32> = workers
             .keys()
             .copied()
@@ -1539,6 +1574,15 @@ impl VetKdHealth {
             return;
         }
         if let Some(idx) = self.warm.iter().position(|s| s.digest.is_none()) {
+            let all_pipes_present = self.warm[idx]
+                .group
+                .iter()
+                .all(|&(id, pid)| workers.get(&id).is_some_and(|w| w.child.id() == pid));
+            if !all_pipes_present {
+                // One participant is temporarily checked out in `RotationTracker::pending`;
+                // wait for its pipe to return before polling the whole group.
+                return;
+            }
             let group = self.warm[idx].group.clone();
             let ids: Vec<u32> = group.iter().map(|&(id, _)| id).collect();
             let seq = self.warm[idx].seq;
@@ -1658,11 +1702,22 @@ impl VetKdHealth {
         }
         if let Some(idx) = self.warm.iter().position(|s| s.digest.is_none()) {
             let matches_signers = covers(&self.warm[idx].group);
-            let slot = self.warm.remove(idx).unwrap();
             if !matches_signers {
-                Self::cancel_slot(workers, &slot);
+                let slot = self.warm.remove(idx).unwrap();
+                Self::push_orphan_unique(&mut self.orphaned, &slot);
+                self.flush_orphaned(workers);
                 return None;
             }
+            let all_pipes_present = self.warm[idx]
+                .group
+                .iter()
+                .all(|&(id, pid)| workers.get(&id).is_some_and(|w| w.child.id() == pid));
+            if !all_pipes_present {
+                // A non-participating member of the committee-wide batch is checked out in
+                // `RotationTracker::pending`; let the background batch finish undisturbed.
+                return None;
+            }
+            let slot = self.warm.remove(idx).unwrap();
             let poll_ids: Vec<u32> = slot.group.iter().map(|&(id, _)| id).collect();
             match self.poll_preparation(workers, &poll_ids, slot.seq, slot.batch, false) {
                 Ok(Some(d)) => {
@@ -1678,11 +1733,13 @@ impl VetKdHealth {
                     return None;
                 }
                 Ok(None) => {
-                    Self::cancel_slot(workers, &slot);
+                    Self::push_orphan_unique(&mut self.orphaned, &slot);
+                    self.flush_orphaned(workers);
                     return None;
                 }
                 Err(e) => {
-                    Self::cancel_slot(workers, &slot);
+                    Self::push_orphan_unique(&mut self.orphaned, &slot);
+                    self.flush_orphaned(workers);
                     self.preparation_failed(workers, signers.len(), e);
                     return None;
                 }
@@ -2643,6 +2700,13 @@ impl RotationTracker {
         }
     }
 
+    fn pending_pids(&self) -> BTreeMap<u32, u32> {
+        self.pending
+            .iter()
+            .map(|(&id, req)| (id, req.worker.child.id()))
+            .collect()
+    }
+
     fn schedule_maintenance(&mut self) {
         // Revisit withheld files and retired headers one pipe at a time,
         // respecting the cluster-level cooldown so maintenance never starves `all_reconciled`.
@@ -2942,6 +3006,7 @@ fn run_autonomous_order_driver(
                     // across pre-rotation outgoing round protection (`P1-3`/`P1-4`) and normal polling.
                     let beacon_status = beacon.fetch_status(&upstream, chain);
                     let changed = last_capacity.as_ref() != Some(&current);
+                    health.set_checked_out_pids(rotation.pending_pids());
                     if changed {
                         refill.cancel(&mut workers);
                         health.cancel_preparation(&mut workers);
@@ -2961,6 +3026,8 @@ fn run_autonomous_order_driver(
                         .unwrap_or_else(|| ids.clone());
                     rotation.epoch = current.0;
                     rotation.poll(&mut workers, false)?;
+                    health.set_checked_out_pids(rotation.pending_pids());
+                    health.flush_orphaned(&mut workers);
                     let defer_rotation = beacon_status.as_ref().is_some_and(|st| {
                         beacon.poll_outgoing_before_rotation(
                             &mut workers,
@@ -2986,6 +3053,8 @@ fn run_autonomous_order_driver(
                             rotation.schedule_maintenance();
                         }
                         rotation.poll(&mut workers, true)?;
+                        health.set_checked_out_pids(rotation.pending_pids());
+                        health.flush_orphaned(&mut workers);
                     }
                     let confirmed = roster
                         .iter()

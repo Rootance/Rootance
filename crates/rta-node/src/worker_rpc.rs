@@ -613,6 +613,48 @@ impl Session {
     fn clear_active_sessions(&mut self) {
         *self = Self::default();
     }
+    /// Fingerprint of the epoch-level vault custody that `SampleG` preparations depend on.
+    /// Same-epoch scoped master imports or dispute-retention erasures do not alter this tuple.
+    fn sample_g_custody_fingerprint(
+        data: &crate::signer_vault::SignerVaultData,
+    ) -> (
+        Slot,
+        u64,
+        ByteArray<32>,
+        Vec<u8>,
+        bool,
+        ByteArray<32>,
+        Option<Id>,
+        bool,
+    ) {
+        (
+            data.key_slot,
+            data.epoch,
+            data.auth_sk_seed,
+            data.kem_ek.to_vec(),
+            data.kem_dk.is_empty(),
+            data.share_salt,
+            data.offline.as_ref().map(|k| k.key_id),
+            data.vetkd_mp12_payload.is_some(),
+        )
+    }
+    /// Clears live protocol/derivation sessions while retaining master-independent `SampleG`
+    /// preparations bound to `data.epoch` when epoch-level transport and identity custody is intact.
+    fn clear_active_sessions_preserving_epoch_preparations(
+        &mut self,
+        data: &crate::signer_vault::SignerVaultData,
+    ) {
+        let mut kept = std::mem::take(&mut self.preparations);
+        if data.key_slot != Slot::VetKd || data.kem_dk.is_empty() {
+            kept.clear();
+        } else {
+            kept.retain(|p| p.matches_epoch(data.epoch));
+        }
+        *self = Self {
+            preparations: kept,
+            ..Self::default()
+        };
+    }
     fn cancel_vetkd(&mut self, key: (u64, Id)) {
         self.vetkd_sample_g.remove(&key);
         self.vetkd_ready_slots.remove(&key);
@@ -1527,5 +1569,32 @@ mod tests {
             .insert((7, Id::new([0x11; 32])), ([0x22; 32], [0x33; 32]));
         sess.clear_active_sessions();
         assert!(sess.vetkd_ready_slots.is_empty());
+
+        // Same-epoch scoped master import/retirement clears active protocol sessions while
+        // preserving current-epoch master-independent `SampleG` preparations.
+        let mut vault_data = crate::signer_vault::SignerVaultData::generate_fresh(
+            1,
+            Slot::VetKd,
+            2,
+            vec![],
+            vec![],
+            BTreeMap::new(),
+        );
+        let mut sess = Session::default();
+        sess.vetkd_ready_slots
+            .insert((9, Id::new([0x44; 32])), ([0x55; 32], [0x66; 32]));
+        sess.preparations
+            .push_back(sample_g::Preparation::stub_inflight_for_test(1, 10));
+        sess.preparations
+            .push_back(sample_g::Preparation::stub_inflight_for_test(2, 11));
+        sess.clear_active_sessions_preserving_epoch_preparations(&vault_data);
+        assert!(sess.vetkd_ready_slots.is_empty());
+        assert_eq!(sess.preparations.len(), 1);
+        assert!(sess.preparations[0].matches_epoch(2));
+
+        // Erasing `kem_dk` (superseded custody) drops preserved preparations as well.
+        vault_data.kem_dk = ByteBuf::new();
+        sess.clear_active_sessions_preserving_epoch_preparations(&vault_data);
+        assert!(sess.preparations.is_empty());
     }
 }

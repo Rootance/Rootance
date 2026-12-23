@@ -830,6 +830,163 @@ fn warm_sample_g_enforces_roster_threshold_pruning_and_per_worker_cap() {
     assert!(health.has_inflight_preparation());
 }
 
+#[test]
+fn checked_out_rotation_worker_preserves_inflight_and_delivers_deferred_orphan_cancel() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    };
+    let cancels: Arc<Mutex<BTreeMap<u32, Vec<u64>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let polls = Arc::new(AtomicUsize::new(0));
+    let (gate_tx, gate_rx) = mpsc::sync_channel::<()>(1);
+    let gate_rx = Arc::new(Mutex::new(gate_rx));
+    let mut workers = Workers::new();
+    for node in 1..=4u32 {
+        let cancels_ref = cancels.clone();
+        let polls_ref = polls.clone();
+        let gate_ref = gate_rx.clone();
+        workers.insert(
+            node,
+            DriverWorker::mock(move |job| match job {
+                Job::ReconcileRotation => {
+                    if node == 4 {
+                        let _ = gate_ref.lock().unwrap().recv();
+                    }
+                    Ok(Reply::Status {
+                        node,
+                        height: 1,
+                        consumed: 0,
+                    })
+                }
+                Job::PrepareSampleG { signers, seq, .. } if signers.is_empty() => {
+                    cancels_ref
+                        .lock()
+                        .unwrap()
+                        .entry(node)
+                        .or_default()
+                        .push(seq);
+                    Ok(Reply::Discarded)
+                }
+                Job::PrepareSampleG { seq, batch, .. } => {
+                    assert_eq!((seq, batch), (4, 8));
+                    polls_ref.fetch_add(1, Ordering::SeqCst);
+                    Ok(Reply::SampleGPreparation {
+                        prepared: Some(Id::new([0x99; 32])),
+                    })
+                }
+                _ => panic!("unexpected worker job"),
+            }),
+        );
+    }
+
+    let grp_all: Vec<_> = (1..=4u32)
+        .map(|id| (id, workers[&id].child.id()))
+        .collect();
+    let mut rotation = RotationTracker {
+        epoch: Some(1),
+        ..Default::default()
+    };
+    for &(id, pid) in &grp_all {
+        rotation.confirmed.insert(id, pid);
+    }
+    // Schedule periodic scoped maintenance on worker 4 and block its reply until gated.
+    rotation
+        .maintenance
+        .insert(4, (Instant::now(), BTreeSet::from([Id::new([0xAA; 32])])));
+    rotation.schedule_maintenance();
+    rotation.poll(&mut workers, true).unwrap();
+    assert!(!workers.contains_key(&4));
+    assert!(rotation.pending.contains_key(&4));
+
+    let mut health = VetKdHealth {
+        upstream: Some("127.0.0.1:9".into()),
+        ..Default::default()
+    };
+    health.set_checked_out_pids(rotation.pending_pids());
+
+    // `seq = 1` has 1 remaining ready slot; `seq = 2, 3` have 8 ready slots each; `seq = 4` is in-flight (`batch = 8`).
+    health.warm.push_back(WarmSampleGSlot {
+        group: grp_all.clone(),
+        seq: 1,
+        batch: 8,
+        digest: Some(Id::new([0x11; 32])),
+    });
+    for seq in [2u64, 3] {
+        for k in 0..8u8 {
+            health.warm.push_back(WarmSampleGSlot {
+                group: grp_all.clone(),
+                seq,
+                batch: 8,
+                digest: Some(Id::new([seq as u8 * 16 + k; 32])),
+            });
+        }
+    }
+    health.warm.push_back(WarmSampleGSlot {
+        group: grp_all,
+        seq: 4,
+        batch: 8,
+        digest: None,
+    });
+
+    // 1. Consuming `seq = 1`'s final slot on `[1, 2, 3]` while worker 4 is checked out MUST
+    //    keep in-flight `seq = 4` alive (not falsely pruned or error-polled) and retain worker 4's
+    //    deferred orphan cancel for `seq = 1`!
+    assert_eq!(
+        health.take_preparation(&mut workers, &[1, 2, 3]),
+        Some(Id::new([0x11; 32]))
+    );
+    let confirmed_now: BTreeSet<u32> = rotation.confirmed.keys().copied().collect();
+    health.precompute(&mut workers, 3, Some(&confirmed_now));
+    assert!(
+        health.has_inflight_preparation(),
+        "in-flight batch must not be killed while worker 4 is checked out in RotationTracker"
+    );
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        0,
+        "must not poll 4-party in-flight batch while worker 4's pipe is checked out"
+    );
+    {
+        let map = cancels.lock().unwrap();
+        for id in [1u32, 2, 3] {
+            assert_eq!(map.get(&id), Some(&vec![1]));
+        }
+        assert!(!map.contains_key(&4));
+    }
+    assert_eq!(health.orphaned.len(), 1);
+    assert_eq!(health.orphaned[0].seq, 1);
+    assert_eq!(health.orphaned[0].group.len(), 1);
+    assert_eq!(health.orphaned[0].group[0].0, 4);
+    // Worker 4 still holds all 4 batches (`seq = 1` orphaned + `seq = 2, 3, 4` in warm = 32 slots),
+    // whereas workers 1..=3 already dropped `seq = 1` (`24` slots).
+    assert_eq!(health.worker_held_warm_slots(4), 32);
+    assert_eq!(health.worker_held_warm_slots(1), 24);
+
+    // 2. Release worker 4's `ReconcileRotation`: as soon as `rotation.poll` returns worker 4 to
+    //    `workers`, `flush_orphaned` delivers the deferred `seq = 1` cancel to worker 4 and the
+    //    next `precompute` harvests all 8 slots of in-flight `seq = 4`!
+    gate_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while rotation.pending.contains_key(&4) {
+        assert!(Instant::now() < deadline, "ReconcileRotation timed out");
+        rotation.poll(&mut workers, false).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    health.set_checked_out_pids(rotation.pending_pids());
+    health.flush_orphaned(&mut workers);
+    assert!(health.orphaned.is_empty());
+    assert_eq!(cancels.lock().unwrap().get(&4), Some(&vec![1]));
+    assert_eq!(health.worker_held_warm_slots(4), 24);
+
+    health.next_prepare = None;
+    let full_confirmed: BTreeSet<u32> = rotation.confirmed.keys().copied().collect();
+    assert_eq!(full_confirmed, BTreeSet::from([1, 2, 3, 4]));
+    health.precompute(&mut workers, 3, Some(&full_confirmed));
+    assert_eq!(polls.load(Ordering::SeqCst), 4);
+    assert!(!health.has_inflight_preparation());
+    assert_eq!(health.warm.len(), 24);
+}
+
 #[cfg(feature = "simulation")]
 #[test]
 fn mpc_self_test_profile_p2_3_of_5_passes() {
