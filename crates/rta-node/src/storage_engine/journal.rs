@@ -168,6 +168,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             Ok(m) => {
                 self.head_meta = Some(m);
                 self.head_dirty = false;
+                self.mtc_aux_dirty = false;
                 Ok(())
             }
             Err(e) => {
@@ -200,11 +201,96 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
 
     /// Local operator trust only. Never accept public keys from a checkpoint RPC.
     pub fn pin_mtc_cosigners(&mut self, ctx: rta_core::mtc_plants::MtcVerifierContext) {
-        self.mtc_trust.insert(ctx.track, ctx);
+        self.pin_mtc_cosigners_with_policy(ctx, MtcValidatorLandmarkPolicy::default());
+    }
+
+    /// Pins local MTC cosigner trust together with external Landmark allocation policy (`S2`).
+    pub fn pin_mtc_cosigners_with_policy(
+        &mut self,
+        ctx: rta_core::mtc_plants::MtcVerifierContext,
+        policy: MtcValidatorLandmarkPolicy,
+    ) {
+        let track = ctx.track;
+        self.mtc_trust.insert(track, ctx);
+        self.mtc_landmark_policies.insert(track, policy);
+    }
+
+    /// Authorizes an external `?landmark=1` request on `POST /rpc/mtc/{track}/publish-checkpoint`
+    /// via either a CA Cosigner signature (`X-RTA-MTC-Landmark-Sig`) or a configured operator
+    /// bearer token, and enforces `min_landmark_interval_secs` (`S2`).
+    pub fn authorize_external_mtc_landmark_alloc(
+        &self,
+        track: MtcCaTrack,
+        cp: &rta_core::mtc_plants::tiled_log::MtcCheckpoint,
+        now_unix: u64,
+        operator_token: Option<&str>,
+        ca_sig_bytes: Option<&[u8]>,
+    ) -> Result<(), String> {
+        fn ct_eq_bytes_local(a: &[u8], b: &[u8]) -> bool {
+            if a.len() != b.len() {
+                return false;
+            }
+            let mut diff = 0u8;
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                diff |= x ^ y;
+            }
+            diff == 0
+        }
+
+        let trust = self
+            .mtc_trust
+            .get(&track)
+            .ok_or("MTC_COSIGNERS_NOT_PINNED")?;
+        let policy = self.mtc_landmark_policies.get(&track);
+        if let Some(sig) = ca_sig_bytes {
+            trust.verify_ca_landmark_alloc_signature(
+                cp.log_number,
+                cp.tree_size,
+                cp.timestamp_unix,
+                sig,
+            )?;
+        } else if let Some(provided) = operator_token {
+            let Some(expected) = policy.and_then(|p| p.operator_token.as_deref()) else {
+                return Err(
+                    "MTC_LANDMARK_OPERATOR_TOKEN_NOT_CONFIGURED: pass X-RTA-MTC-Landmark-Sig or configure operatorToken"
+                        .into(),
+                );
+            };
+            if expected.is_empty() || !ct_eq_bytes_local(provided.as_bytes(), expected.as_bytes()) {
+                return Err("MTC_LANDMARK_AUTH_FORBIDDEN: invalid operator token".into());
+            }
+        } else {
+            return Err(
+                "MTC_LANDMARK_AUTH_REQUIRED: external ?landmark=1 requires X-RTA-MTC-Landmark-Sig or operator bearer token"
+                    .into(),
+            );
+        }
+
+        let min_interval = policy.map_or(0, |p| p.min_landmark_interval_secs);
+        if min_interval > 0 {
+            if let Some(&last_ts) = self.mtc_last_external_landmark_unix.get(&track) {
+                if now_unix < last_ts.saturating_add(min_interval) {
+                    return Err(
+                        "MTC_LANDMARK_RATE_LIMITED: minimum landmark promotion interval not elapsed"
+                            .into(),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn note_external_mtc_landmark_allocated(&mut self, track: MtcCaTrack, now_unix: u64) {
+        self.mtc_last_external_landmark_unix
+            .insert(track, now_unix.max(1));
     }
 
     /// Installs an externally assembled & verified `MtcCheckpoint` on `(track, cp.log_number)` and
-    /// durably persists it in `HeadMeta` (`M08`).
+    /// durably persists it in `HeadMeta` (`M08`, `S2`).
+    ///
+    /// Idempotent replay of the exact active `latest_checkpoint` succeeds in `O(1)` (`0` signature
+    /// verifications and `0` `fsync`s once clean) so `?landmark=1` retries remain safe without
+    /// amplifying disk I/O.
     pub async fn publish_mtc_checkpoint_durable(
         &mut self,
         track: MtcCaTrack,
@@ -218,17 +304,33 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         if cp.ca_id != log.ca_id || cp.tree_size > log.tree_size() {
             return Err("PUBLISHED_CHECKPOINT_EXCEEDS_LOG_TREE_SIZE".into());
         }
-        let now = cp.timestamp_unix;
         let trust = self
             .mtc_trust
             .get(&track)
             .ok_or("MTC_COSIGNERS_NOT_PINNED")?;
+        if log.is_checkpoint_verified_under(&cp, trust) {
+            return if self.mtc_aux_dirty {
+                self.persist_mtc_aux_metadata().await
+            } else {
+                Ok(())
+            };
+        }
+        if let Some(ref prev) = log.latest_checkpoint {
+            if cp.tree_size < prev.tree_size {
+                return Err("CHECKPOINT_TREE_SIZE_REGRESSION".into());
+            }
+            if log.has_quorum_verified_checkpoint_under(trust) && cp.tree_size == prev.tree_size {
+                return Err("CHECKPOINT_DOES_NOT_ADVANCE_TREE_SIZE".into());
+            }
+        }
+        let now = cp.timestamp_unix;
         log.install_checkpoint(cp, now, trust)?;
+        self.mtc_aux_dirty = true;
         self.persist_mtc_aux_metadata().await
     }
 
     /// Allocates a new Landmark strictly up to `track`'s latest cosigned checkpoint and durably
-    /// persists it (`M06`, `M08`, `S05`).
+    /// persists it (`M06`, `M08`, `S05`, `S2`).
     pub async fn allocate_mtc_landmark_durable(
         &mut self,
         track: MtcCaTrack,
@@ -243,8 +345,13 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 .get(&track)
                 .ok_or("MTC_COSIGNERS_NOT_PINNED")?,
         )?;
-        // An identical retry may be repairing an interrupted HeadMeta sync.
-        self.persist_mtc_aux_metadata().await?;
+        if rec.is_some() {
+            self.mtc_aux_dirty = true;
+            self.persist_mtc_aux_metadata().await?;
+        } else if self.mtc_aux_dirty {
+            // Repair an interrupted prior HeadMeta sync if dirty.
+            self.persist_mtc_aux_metadata().await?;
+        }
         Ok(rec)
     }
 

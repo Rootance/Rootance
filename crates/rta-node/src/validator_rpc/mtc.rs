@@ -182,14 +182,46 @@ pub(super) fn publish_checkpoint(
             return;
         }
     };
+    // Pre-validate signed-note formatting on the HTTP worker before touching the committer queue (`S2`):
+    if !cp.has_complete_note_meta() {
+        write_json(
+            stream,
+            422,
+            "Unprocessable Entity",
+            json!({ "error": "MISSING_CHECKPOINT_NOTE_KEY_ID_META" }),
+        );
+        return;
+    }
+    if let Err(e) = cp.to_c2sp_checkpoint_text() {
+        write_json(stream, 422, "Unprocessable Entity", json!({ "error": e }));
+        return;
+    }
     let allocate_landmark = req.query.split('&').any(|kv| {
         kv.eq_ignore_ascii_case("landmark=1") || kv.eq_ignore_ascii_case("landmark=true")
     });
+    let landmark_ca_sig = match req.mtc_landmark_sig_hex.as_deref() {
+        Some(hex_s) => match hex::decode(hex_s) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                write_json(
+                    stream,
+                    400,
+                    "Bad Request",
+                    json!({ "error": format!("invalid X-RTA-MTC-Landmark-Sig hex: {e}") }),
+                );
+                return;
+            }
+        },
+        None => None,
+    };
+    let operator_token = req.operator_token.clone();
     let now_unix = unix_now_secs().max(1);
     let Some(res) = query_archive_blocking(archive, |tx| ArchiveRequest::PublishMtcCheckpoint {
         track,
         checkpoint: cp,
         allocate_landmark,
+        operator_token,
+        landmark_ca_sig,
         now_unix,
         reply: tx,
     }) else {
@@ -217,7 +249,21 @@ pub(super) fn publish_checkpoint(
             );
         }
         Err(e) => {
-            write_json(stream, 422, "Unprocessable Entity", json!({ "error": e }));
+            let (code, reason) = if e.starts_with("MTC_LANDMARK_AUTH_REQUIRED") {
+                (401, "Unauthorized")
+            } else if e.starts_with("MTC_LANDMARK_AUTH_FORBIDDEN")
+                || e.starts_with("MTC_LANDMARK_OPERATOR_TOKEN_NOT_CONFIGURED")
+                || e.starts_with("MTC_LANDMARK_ALLOC_SIGNATURE_INVALID")
+            {
+                (403, "Forbidden")
+            } else if e.starts_with("MTC_LANDMARK_RATE_LIMITED")
+                || e.starts_with("MTC_PUBLISH_QUEUE_FULL")
+            {
+                (429, "Too Many Requests")
+            } else {
+                (422, "Unprocessable Entity")
+            };
+            write_json(stream, code, reason, json!({ "error": e }));
         }
     }
 }

@@ -442,8 +442,8 @@ impl MtcCheckpoint {
             return Err("EMPTY_SIGNED_NOTE_SIGNATURE_BLOCK".into());
         }
 
-        let mut ca_ok = false;
-        let mut mirror_orgs = std::collections::BTreeSet::new();
+        let mut ca_timestamps: Vec<u64> = Vec::new();
+        let mut verified_mirrors: Vec<(String, u64)> = Vec::new();
         // Per `c2sp.org/signed-note@v1.1.0`, lines are uniquely keyed by `(signer_name, key_id_4b)`
         // so the same cosigner can co-sign under an old and rotated key during key rollover (`M03`).
         let mut seen_signer_key_ids: std::collections::BTreeSet<(Vec<u8>, [u8; 4])> =
@@ -452,7 +452,7 @@ impl MtcCheckpoint {
             std::collections::BTreeSet::new();
         let mut mismatched_trusted_cosigners: std::collections::BTreeSet<Vec<u8>> =
             std::collections::BTreeSet::new();
-        let mut min_ts = u64::MAX;
+        let mut saw_skewed_mirror_ts = false;
 
         for line in sig_block_trimmed.split('\n') {
             let Some(rest) = line.strip_prefix("— ") else {
@@ -504,18 +504,51 @@ impl MtcCheckpoint {
                 subtree_hash: root_hash,
             };
             if prepared.verify(&target, &expected_origin, sig_bytes) {
-                min_ts = min_ts.min(ts);
                 verified_cosigner_ids.insert(cid_bytes);
                 if trusted.is_ca_cosigner {
-                    ca_ok = true;
+                    ca_timestamps.push(ts);
                 } else {
-                    mirror_orgs.insert(trusted.operator_org_id.trim().to_ascii_lowercase());
+                    verified_mirrors.push((trusted.operator_org_id.clone(), ts));
+                }
+            }
+        }
+
+        let ca_ok = !ca_timestamps.is_empty();
+        let mut mirror_orgs = std::collections::BTreeSet::new();
+        let mut min_ts = u64::MAX;
+        if ca_ok {
+            for &cts in &ca_timestamps {
+                min_ts = min_ts.min(cts);
+            }
+            for (org, ts) in verified_mirrors {
+                if ca_timestamps
+                    .iter()
+                    .any(|&cts| ts.abs_diff(cts) <= MIRROR_MAX_CLOCK_SKEW_SECS)
+                {
+                    min_ts = min_ts.min(ts);
+                    mirror_orgs.insert(org);
+                } else {
+                    saw_skewed_mirror_ts = true;
+                }
+            }
+        } else if !ctx.policy.require_ca_cosigner {
+            if let Some(first_ts) = verified_mirrors.first().map(|(_, ts)| *ts) {
+                for (org, ts) in verified_mirrors {
+                    if ts.abs_diff(first_ts) <= MIRROR_MAX_CLOCK_SKEW_SECS {
+                        min_ts = min_ts.min(ts);
+                        mirror_orgs.insert(org);
+                    } else {
+                        saw_skewed_mirror_ts = true;
+                    }
                 }
             }
         }
 
         let ca_satisfied = !ctx.policy.require_ca_cosigner || ca_ok;
         if !ca_satisfied || mirror_orgs.len() < ctx.policy.min_independent_mirror_orgs {
+            if saw_skewed_mirror_ts {
+                return Err("CHECKPOINT_WITNESS_TIMESTAMP_SKEW_EXCEEDED".into());
+            }
             if mismatched_trusted_cosigners
                 .iter()
                 .any(|cid| !verified_cosigner_ids.contains(cid))

@@ -1304,7 +1304,7 @@ pub fn start_gateway_with_config(
         mtc_window_id: 1,
         cleaned_retired_generations: 0,
         mirror_in_flight: Default::default(),
-        mtc_checkpoint_in_flight: false,
+        mtc_checkpoint_singleflight: Arc::new((Mutex::new([false; 2]), std::sync::Condvar::new())),
         mtc_revoked_serials: BTreeMap::new(),
         mtc_status_revision: 1,
         mtc_cosigners_cache: Mutex::new(BTreeMap::new()),

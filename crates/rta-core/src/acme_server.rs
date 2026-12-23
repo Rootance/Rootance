@@ -1266,7 +1266,7 @@ pub struct AcmeGatewayState {
     pub mtc_status_revision: u64,
     cleaned_retired_generations: usize,
     mirror_in_flight: Arc<Mutex<BTreeSet<SocketAddr>>>,
-    mtc_checkpoint_in_flight: bool,
+    mtc_checkpoint_singleflight: Arc<(Mutex<[bool; 2]>, std::sync::Condvar)>,
     mtc_cosigners_cache: Mutex<BTreeMap<MtcCaTrack, CachedMtcCosignersStatus>>,
     /// Revoked certificate serials whose in-memory revocation succeeded but disk persistence failed,
     /// allowing idempotent HTTP retry to flush durability without returning `alreadyRevoked` (`M13`).

@@ -14,10 +14,9 @@ use super::{
     compare_cosigner_ids, decode_mtc_serial, encode_mtc_serial, evaluate_subtree_inclusion_proof,
     extract_spki_alg_and_key_bytes, is_valid_subtree, parse_der_positive_u64,
     parse_der_validity_seq, parse_unsigned_mtc_ca_certificate_der, read_uint48_be,
-    validate_der_bit_string, validate_mtc_leaf_extensions_policy,
-    verify_mtc_revocation_status_signature, CosignedSubtree, MtcCaTrack, MtcCosignerSigAlg,
-    TrustAnchorId, DER_ALG_ID_MTC_PROOF, MTC_LOG_ENTRY_TYPE_TBS_CERT, MTC_MAX_TREE_SIZE,
-    MTC_MIN_SERIAL,
+    validate_der_bit_string, validate_mtc_leaf_extensions_policy, CosignedSubtree, MtcCaTrack,
+    MtcCosignerSigAlg, TrustAnchorId, DER_ALG_ID_MTC_PROOF, MTC_LOG_ENTRY_TYPE_TBS_CERT,
+    MTC_MAX_TREE_SIZE, MTC_MIN_SERIAL,
 };
 use crate::csr::DerReader;
 use crate::ring::ct_eq_bytes;
@@ -94,6 +93,62 @@ pub struct TrustedLandmarkSubtree {
     pub subtree_hash: [u8; 32],
     #[cbor(key = 6)]
     pub expiry_unix: u64,
+}
+
+impl TrustedLandmarkSubtree {
+    /// Parses `activeLandmarkSubtrees` from a `cosigners.json` / revocation-status object or a bare JSON array (`S1`).
+    pub fn vec_from_json(doc: &serde_json::Value) -> Result<Vec<Self>, String> {
+        let arr_opt = if let Some(arr) = doc.as_array() {
+            Some(arr)
+        } else {
+            match doc.get("activeLandmarkSubtrees") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => Some(
+                    v.as_array()
+                        .ok_or("activeLandmarkSubtrees must be a JSON array")?,
+                ),
+            }
+        };
+        let Some(arr) = arr_opt else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let raw_log_no = item["logNumber"]
+                .as_u64()
+                .ok_or("activeLandmarkSubtrees entry missing logNumber")?;
+            let log_number = u16::try_from(raw_log_no)
+                .map_err(|_| format!("landmark logNumber {} exceeds u16::MAX", raw_log_no))?;
+            let landmark_number = item["landmarkNumber"]
+                .as_u64()
+                .ok_or("activeLandmarkSubtrees entry missing landmarkNumber")?;
+            let start = item["start"]
+                .as_u64()
+                .ok_or("activeLandmarkSubtrees entry missing start")?;
+            let end = item["end"]
+                .as_u64()
+                .ok_or("activeLandmarkSubtrees entry missing end")?;
+            let expiry_unix = item["expiryUnix"]
+                .as_u64()
+                .ok_or("activeLandmarkSubtrees entry missing expiryUnix")?;
+            let h_hex = item["subtreeHashHex"]
+                .as_str()
+                .ok_or("activeLandmarkSubtrees entry missing subtreeHashHex")?;
+            let subtree_hash: [u8; 32] = hex::decode(h_hex)
+                .map_err(|e| format!("invalid activeLandmarkSubtrees.subtreeHashHex: {e}"))?
+                .try_into()
+                .map_err(|_| "activeLandmarkSubtrees.subtreeHashHex must be 32 bytes")?;
+            out.push(Self {
+                log_number,
+                landmark_number,
+                start,
+                end,
+                subtree_hash,
+                expiry_unix,
+            });
+        }
+        Ok(out)
+    }
 }
 
 /// Configured CA or external Mirror/Witness Cosigner public key (`draft-09` §7.1 & §7.3).
@@ -206,9 +261,13 @@ impl PreparedCosigner {
         let Ok(msg) = target.signing_bytes_with_origins(&self.name, origin) else {
             return false;
         };
+        self.verify_raw(&msg, sig)
+    }
+
+    pub(super) fn verify_raw(&self, msg: &[u8], sig: &[u8]) -> bool {
         match &self.parsed {
-            ParsedPublicKey::Small(pk) => sig.try_into().is_ok_and(|s| pk.verify(&msg, s, b"")),
-            ParsedPublicKey::Large(pk) => sig.try_into().is_ok_and(|s| pk.verify(&msg, s, b"")),
+            ParsedPublicKey::Small(pk) => sig.try_into().is_ok_and(|s| pk.verify(msg, s, b"")),
+            ParsedPublicKey::Large(pk) => sig.try_into().is_ok_and(|s| pk.verify(msg, s, b"")),
         }
     }
 }
@@ -250,6 +309,7 @@ pub enum MtcVerifyError {
     CertificateLifetimeExceedsPolicy { lifetime_secs: u64, max_secs: u64 },
     SerialOutOfCaBounds { serial: u64, min_serial: u64, max_serial: u64 },
     SerialRevoked(u64),
+    RevocationStatusMissing,
     RevocationStatusExpired { issued_at_unix: u64, expires_at_unix: u64, now_unix: u64 },
     RevocationStatusNotYetValid { issued_at_unix: u64, now_unix: u64 },
     InvalidSerialLogNumber,
@@ -315,6 +375,11 @@ pub struct MtcVerifierContext {
     /// Freshness window of the currently loaded CA-signed revocation status (`M05`).
     pub revocation_status_issued_at_unix: Option<u64>,
     pub revocation_status_expires_at_unix: Option<u64>,
+    /// When `true`, [`verify_mtc_certificate`] fails closed with [`MtcVerifyError::RevocationStatusMissing`]
+    /// if no CA-signed revocation status validity window has been loaded (`S1`).
+    pub require_fresh_revocation_status: bool,
+    /// Precomputed 32-byte digest of `(ca_id, track, policy, trusted_cosigners)` (`S2`).
+    trust_fingerprint: [u8; 32],
     /// Keyed by `(log_number, start, end)` for `O(log K)` zero-allocation Landmark lookup.
     trusted_subtrees: BTreeMap<(u16, u64, u64), TrustedLandmarkSubtree>,
     /// Keyed by binary `cosigner_id` bytes for zero-allocation lookup.
@@ -452,6 +517,21 @@ impl MtcVerifierContext {
         let mut normalized_revoked = revoked_ranges;
         normalize_revoked_ranges(&mut normalized_revoked);
         let expected_issuer_dn_tlv = parsed.ca_id.to_pkix_dn_der();
+        let mut fp_hasher = Sha256::new();
+        fp_hasher.update(b"QTN-MTC-TRUST-FP-V1|");
+        fp_hasher.update([track as u8, u8::from(enforced_policy.require_ca_cosigner)]);
+        fp_hasher.update((enforced_policy.min_independent_mirror_orgs as u64).to_be_bytes());
+        fp_hasher.update((trusted_cosigners.len() as u32).to_be_bytes());
+        for (cid, tk) in &trusted_cosigners {
+            fp_hasher.update((cid.len() as u16).to_be_bytes());
+            fp_hasher.update(cid);
+            fp_hasher.update([u8::from(tk.is_ca_cosigner), tk.sig_alg as u8]);
+            fp_hasher.update((tk.operator_org_id.len() as u16).to_be_bytes());
+            fp_hasher.update(tk.operator_org_id.as_bytes());
+            fp_hasher.update((tk.public_key_bytes.len() as u32).to_be_bytes());
+            fp_hasher.update(&tk.public_key_bytes);
+        }
+        let trust_fingerprint: [u8; 32] = fp_hasher.finalize().into();
         Ok(Self {
             ca_id: parsed.ca_id,
             expected_issuer_dn_tlv,
@@ -464,6 +544,8 @@ impl MtcVerifierContext {
             revoked_ranges: normalized_revoked,
             revocation_status_issued_at_unix: None,
             revocation_status_expires_at_unix: None,
+            require_fresh_revocation_status: false,
+            trust_fingerprint,
             trusted_subtrees,
             trusted_cosigners: trusted_cosigners
                 .into_iter()
@@ -510,9 +592,48 @@ impl MtcVerifierContext {
         Ok(())
     }
 
-    /// Cryptographically verifies a CA-signed revocation status payload against this context's
-    /// pinned CA Cosigner key at `now_unix`, then atomically replaces the active revocation range
-    /// set (`O(R log R)`) and refreshes its expiry deadline (`M05`, `R2-MT-04`).
+    /// Enables or disables mandatory fresh revocation-status enforcement (`S1`).
+    pub fn set_require_fresh_revocation_status(&mut self, require: bool) {
+        self.require_fresh_revocation_status = require;
+    }
+
+    /// 32-byte cryptographic fingerprint of this context's pinned CA + Mirror Cosigner roster & quorum policy (`S2`).
+    #[inline]
+    pub const fn trust_fingerprint(&self) -> [u8; 32] {
+        self.trust_fingerprint
+    }
+
+    /// Verifies a CA-signed external Landmark promotion signature against this context's pinned
+    /// CA Cosigner key (`S2`).
+    pub fn verify_ca_landmark_alloc_signature(
+        &self,
+        log_number: u16,
+        tree_size: u64,
+        checkpoint_timestamp_unix: u64,
+        sig_bytes: &[u8],
+    ) -> Result<(), String> {
+        if !self.track.allows_log_number(log_number) {
+            return Err("MTC_LANDMARK_ALLOC_TRACK_MISMATCH".into());
+        }
+        let ca_prepared = self
+            .prepared_cosigner(self.ca_id.as_bytes())
+            .ok_or("MTC_VERIFIER_MISSING_CA_COSIGNER_KEY")?;
+        let msg = super::encode_mtc_landmark_alloc_auth_msg(
+            &self.ca_id,
+            log_number,
+            tree_size,
+            checkpoint_timestamp_unix,
+        )?;
+        if ca_prepared.verify_raw(&msg, sig_bytes) {
+            Ok(())
+        } else {
+            Err("MTC_LANDMARK_ALLOC_SIGNATURE_INVALID".into())
+        }
+    }
+
+    /// Cryptographically verifies a CA-signed revocation & active-landmark status payload against
+    /// this context's pinned CA Cosigner key at `now_unix`, then atomically replaces the active
+    /// revocation range set (`O(R log R)`) and refreshes its expiry deadline (`M05`, `R2-MT-04`, `S1`).
     #[allow(clippy::too_many_arguments)]
     pub fn update_verified_revocation_status(
         &mut self,
@@ -521,6 +642,7 @@ impl MtcVerifierContext {
         current_log_number: u16,
         revoked_serials: &[u64],
         retired_ranges: &[RevokedSerialRange],
+        active_landmarks: &[TrustedLandmarkSubtree],
         signature_bytes: &[u8],
         now_unix: u64,
     ) -> Result<(), String> {
@@ -530,21 +652,28 @@ impl MtcVerifierContext {
         {
             return Err("STALE_MTC_REVOCATION_STATUS_ROLLBACK".into());
         }
-        let ca_key = self
-            .trusted_cosigner(self.ca_id.as_bytes())
+        const MAX_CLOCK_SKEW_SECS: u64 = 300;
+        if now_unix.saturating_add(MAX_CLOCK_SKEW_SECS) < issued_at_unix {
+            return Err("MTC_REVOCATION_STATUS_IN_FUTURE".into());
+        }
+        if now_unix > expires_at_unix {
+            return Err("MTC_REVOCATION_STATUS_EXPIRED".into());
+        }
+        let ca_prepared = self
+            .prepared_cosigner(self.ca_id.as_bytes())
             .ok_or("MTC_VERIFIER_MISSING_CA_COSIGNER_KEY")?;
-        verify_mtc_revocation_status_signature(
+        let msg = super::encode_mtc_revocation_status_signing_payload(
             &self.ca_id,
-            ca_key.sig_alg,
-            &ca_key.public_key_bytes,
             issued_at_unix,
             expires_at_unix,
             current_log_number,
             revoked_serials,
             retired_ranges,
-            signature_bytes,
-            now_unix,
+            active_landmarks,
         )?;
+        if !ca_prepared.verify_raw(&msg, signature_bytes) {
+            return Err("MTC_REVOCATION_STATUS_SIGNATURE_INVALID".into());
+        }
         let mut next_ranges = Vec::with_capacity(
             self.base_serial_bound_ranges.len() + retired_ranges.len() + revoked_serials.len(),
         );
@@ -1052,25 +1181,31 @@ pub fn verify_mtc_certificate(
         ));
     }
 
-    // Step 3 & 4: Check CA serial bounds, revocation-status freshness (`M05`), & `RevokedSerialRange`s
-    if let (Some(issued_at_unix), Some(expires_at_unix)) = (
+    // Step 3 & 4: Check CA serial bounds, revocation-status freshness (`M05`, `S1`), & `RevokedSerialRange`s
+    match (
         ctx.revocation_status_issued_at_unix,
         ctx.revocation_status_expires_at_unix,
     ) {
-        const MAX_CLOCK_SKEW_SECS: u64 = 300;
-        if now_unix.saturating_add(MAX_CLOCK_SKEW_SECS) < issued_at_unix {
-            return Err(MtcVerifyError::RevocationStatusNotYetValid {
-                issued_at_unix,
-                now_unix,
-            });
+        (Some(issued_at_unix), Some(expires_at_unix)) => {
+            const MAX_CLOCK_SKEW_SECS: u64 = 300;
+            if now_unix.saturating_add(MAX_CLOCK_SKEW_SECS) < issued_at_unix {
+                return Err(MtcVerifyError::RevocationStatusNotYetValid {
+                    issued_at_unix,
+                    now_unix,
+                });
+            }
+            if now_unix > expires_at_unix {
+                return Err(MtcVerifyError::RevocationStatusExpired {
+                    issued_at_unix,
+                    expires_at_unix,
+                    now_unix,
+                });
+            }
         }
-        if now_unix > expires_at_unix {
-            return Err(MtcVerifyError::RevocationStatusExpired {
-                issued_at_unix,
-                expires_at_unix,
-                now_unix,
-            });
+        _ if ctx.require_fresh_revocation_status => {
+            return Err(MtcVerifyError::RevocationStatusMissing);
         }
+        _ => {}
     }
     if serial < MTC_MIN_SERIAL || serial < ctx.min_serial || serial > ctx.max_serial {
         return Err(MtcVerifyError::SerialOutOfCaBounds {

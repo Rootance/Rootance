@@ -26,6 +26,7 @@ impl MtcTiledIssuanceLog {
             fsync_ops: Arc::new(AtomicU64::new(0)),
             max_not_after_unix: 0,
             latest_checkpoint: None,
+            latest_checkpoint_verified_trust: None,
             checkpoint_bodies: Default::default(),
             landmarks_body: Default::default(),
             append_file: Default::default(),
@@ -72,6 +73,7 @@ impl MtcTiledIssuanceLog {
             fsync_ops: Arc::new(AtomicU64::new(0)),
             max_not_after_unix: self.max_not_after_unix,
             latest_checkpoint: None,
+            latest_checkpoint_verified_trust: None,
             checkpoint_bodies: Default::default(),
             landmarks_body: Default::default(),
             append_file: Default::default(),
@@ -168,6 +170,7 @@ impl MtcTiledIssuanceLog {
             fsync_ops: Arc::new(AtomicU64::new(0)),
             max_not_after_unix: meta.max_not_after_unix,
             latest_checkpoint: meta.latest_checkpoint,
+            latest_checkpoint_verified_trust: None,
             checkpoint_bodies: Default::default(),
             landmarks_body: Default::default(),
             append_file: Default::default(),
@@ -1369,6 +1372,24 @@ impl MtcTiledIssuanceLog {
         Ok(cp)
     }
 
+    /// Returns `true` iff `self.latest_checkpoint == Some(cp)` AND `cp` already passed
+    /// `verify_quorum` under `trust`'s exact pinned cosigner roster & quorum policy (`S2`).
+    #[inline]
+    pub fn is_checkpoint_verified_under(
+        &self,
+        cp: &MtcCheckpoint,
+        trust: &MtcVerifierContext,
+    ) -> bool {
+        self.latest_checkpoint_verified_trust == Some(trust.trust_fingerprint())
+            && self.latest_checkpoint.as_ref() == Some(cp)
+    }
+
+    #[inline]
+    pub fn has_quorum_verified_checkpoint_under(&self, trust: &MtcVerifierContext) -> bool {
+        self.latest_checkpoint.is_some()
+            && self.latest_checkpoint_verified_trust == Some(trust.trust_fingerprint())
+    }
+
     /// Installation of an external bundle always requires locally pinned keys.
     /// A staged CA-only head can be audited but cannot become a landmark.
     pub fn install_checkpoint(
@@ -1380,8 +1401,24 @@ impl MtcTiledIssuanceLog {
         if trust.track != self.track || cp.ca_id != self.ca_id || cp.log_number != self.log_number {
             return Err("CHECKPOINT_LOG_MISMATCH".into());
         }
+        if self.is_checkpoint_verified_under(&cp, trust) {
+            return Ok(());
+        }
+        if let Some(ref prev) = self.latest_checkpoint {
+            if cp.tree_size < prev.tree_size {
+                return Err("CHECKPOINT_TREE_SIZE_REGRESSION".into());
+            }
+            if self.has_quorum_verified_checkpoint_under(trust)
+                && cp.tree_size == prev.tree_size
+                && *cp.root_hash != *prev.root_hash
+            {
+                return Err("CHECKPOINT_EQUIVOCATION_AT_SAME_TREE_SIZE".into());
+            }
+        }
         cp.verify_quorum(trust)?;
-        self.persist_local_checkpoint(cp, now)
+        self.persist_local_checkpoint(cp, now)?;
+        self.latest_checkpoint_verified_trust = Some(trust.trust_fingerprint());
+        Ok(())
     }
 
     pub(super) fn persist_local_checkpoint(&mut self, cp: MtcCheckpoint, now: u64) -> Result<(), String> {
@@ -1411,6 +1448,7 @@ impl MtcTiledIssuanceLog {
     /// ring buffer so already-settled orders remain completable across subsequent checkpoints (`M10`).
     pub fn record_published_checkpoint(&mut self, cp: MtcCheckpoint) {
         self.checkpoint_bodies = Default::default();
+        self.latest_checkpoint_verified_trust = None;
         self.latest_checkpoint = Some(cp.clone());
         if let Some(pos) = self.recent_checkpoints.iter().position(|c| {
             c.tree_size == cp.tree_size

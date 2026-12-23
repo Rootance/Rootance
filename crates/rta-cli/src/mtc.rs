@@ -210,6 +210,7 @@ pub(super) fn verify(args: &[String], base_url: &str) -> Result<(), String> {
 
     let mut revocation_verified = false;
     let mut verified_rev_window: Option<(u64, u64)> = None;
+    let mut verified_status_landmarks: Vec<TrustedLandmarkSubtree> = Vec::new();
     if let Some(ref sdoc) = rev_status_doc {
         let sig_hex = sdoc["statusSignatureHex"].as_str().ok_or(
             "MTC_REVOCATION_STATUS_UNSIGNED: missing statusSignatureHex in revocation status response",
@@ -248,6 +249,7 @@ pub(super) fn verify(args: &[String], base_url: &str) -> Result<(), String> {
                 ret_ranges.push(RevokedSerialRange::inclusive(start_inc, end_inc));
             }
         }
+        let status_landmarks = TrustedLandmarkSubtree::vec_from_json(sdoc)?;
         verify_mtc_revocation_status_signature(
             &parsed_ca.ca_id,
             parsed_ca.cosigner_alg,
@@ -257,6 +259,7 @@ pub(super) fn verify(args: &[String], base_url: &str) -> Result<(), String> {
             cur_log_no,
             &rev_serials,
             &ret_ranges,
+            &status_landmarks,
             &sig_bytes,
             now_unix,
         )?;
@@ -265,6 +268,7 @@ pub(super) fn verify(args: &[String], base_url: &str) -> Result<(), String> {
         }
         revoked_ranges.extend(ret_ranges);
         verified_rev_window = Some((issued_at, expires_at));
+        verified_status_landmarks = status_landmarks;
         revocation_verified = true;
     }
 
@@ -273,8 +277,8 @@ pub(super) fn verify(args: &[String], base_url: &str) -> Result<(), String> {
         MtcCaTrack::TrackBSovereignAgent => MtcCosignerPolicy::track_b_default(),
     };
     // Initialize verifier context with ZERO pre-trusted landmarks (`M01`); landmarks are admitted
-    // ONLY after verifying a policy-cosigned `c2sp.org/signed-note` checkpoint AND RFC 9162
-    // consistency proof against that checkpoint root (`PLANTS draft-09` §7.4)!
+    // ONLY after verifying BOTH CA-signed status metadata (`S1`) AND a policy-cosigned
+    // `c2sp.org/signed-note` checkpoint + RFC 9162 consistency proof (`PLANTS draft-09` §7.4)!
     let mut ctx = MtcVerifierContext::from_ca_certificate_der(
         &ca_der,
         track,
@@ -284,6 +288,7 @@ pub(super) fn verify(args: &[String], base_url: &str) -> Result<(), String> {
         Vec::new(),
         revoked_ranges,
     )?;
+    ctx.set_require_fresh_revocation_status(!allow_missing_revocation);
     if let Some((issued_at, expires_at)) = verified_rev_window {
         ctx.set_revocation_status_validity(issued_at, expires_at)?;
     }
@@ -381,6 +386,20 @@ pub(super) fn verify(args: &[String], base_url: &str) -> Result<(), String> {
                     .map_err(|e| e.to_string())?
                     .try_into()
                     .map_err(|_| "landmark subtreeHashHex must be 32 bytes")?;
+                let candidate_lm = TrustedLandmarkSubtree {
+                    log_number: lm_log_no,
+                    landmark_number: lm_no,
+                    start,
+                    end,
+                    subtree_hash,
+                    expiry_unix,
+                };
+                if revocation_verified && !verified_status_landmarks.contains(&candidate_lm) {
+                    return Err(
+                        "MTC_LANDMARK_NOT_AUTHENTICATED_BY_CA_STATUS: landmark metadata/expiry does not match CA-signed activeLandmarkSubtrees"
+                            .into(),
+                    );
+                }
                 if end > cp_tree_size || !is_valid_subtree_in_tree(start, end, cp_tree_size) {
                     return Err("MTC_LANDMARK_OUTSIDE_VERIFIED_CHECKPOINT_TREE".into());
                 }
@@ -423,14 +442,7 @@ pub(super) fn verify(args: &[String], base_url: &str) -> Result<(), String> {
                     )
                     .map_err(|e| format!("MTC_LANDMARK_CONSISTENCY_PROOF_INVALID: {e}"))?;
                 }
-                ctx.upsert_trusted_landmark_subtree(TrustedLandmarkSubtree {
-                    log_number: lm_log_no,
-                    landmark_number: lm_no,
-                    start,
-                    end,
-                    subtree_hash,
-                    expiry_unix,
-                })?;
+                ctx.upsert_trusted_landmark_subtree(candidate_lm)?;
                 exported_subtrees.push(exported);
                 break;
             }

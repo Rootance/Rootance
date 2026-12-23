@@ -741,7 +741,6 @@ pub(in crate::acme_server) fn finalize(
         st.note_revoked_cert_serial(&old_s);
     }
     st.sync_block_header_snapshot();
-    st.roll_mtc_tree_head();
 
     let leaf_der = assemble_x509_certificate_der(&tbs_der, &sig_bytes);
     let full_chain_pem = format!(

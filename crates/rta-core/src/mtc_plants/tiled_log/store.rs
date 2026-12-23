@@ -181,6 +181,23 @@ impl MtcDualTrackTiledStore {
         self.base_dir.as_deref()
     }
 
+    /// Atomically updates only `track`'s generation map, current log pointer, and retired ranges
+    /// from `src` (`Arc` CoW `O(G)` clone), leaving the other track untouched (`C1`).
+    pub fn sync_track_from(&mut self, track: MtcCaTrack, src: &Self) {
+        match track {
+            MtcCaTrack::TrackAPublicWebPki => {
+                self.track_a_logs = src.track_a_logs.clone();
+                self.track_a_current_log = src.track_a_current_log;
+                self.track_a_retired_ranges = src.track_a_retired_ranges.clone();
+            }
+            MtcCaTrack::TrackBSovereignAgent => {
+                self.track_b_logs = src.track_b_logs.clone();
+                self.track_b_current_log = src.track_b_current_log;
+                self.track_b_retired_ranges = src.track_b_retired_ranges.clone();
+            }
+        }
+    }
+
     pub fn persist_dual_commit_marker(&self) -> Result<(), String> {
         let Some(ref base) = self.base_dir else {
             return Ok(());
@@ -741,6 +758,7 @@ impl MtcDualTrackTiledStore {
                         fsync_ops: Arc::new(AtomicU64::new(0)),
                         max_not_after_unix: g.max_not_after_unix,
                         latest_checkpoint: None,
+                        latest_checkpoint_verified_trust: None,
                         checkpoint_bodies: Default::default(),
                         landmarks_body: Default::default(),
                         append_file: Default::default(),
@@ -934,6 +952,7 @@ impl MtcDualTrackTiledStore {
                 }
                 log.max_not_after_unix = g.max_not_after_unix.max(log.max_not_after_unix);
                 log.latest_checkpoint = g.latest_checkpoint;
+                log.latest_checkpoint_verified_trust = None;
                 log.checkpoint_bodies = Default::default();
                 log.landmarks_body = Default::default();
                 log.recent_checkpoints = g.recent_checkpoints.into_iter().map(Arc::new).collect();
@@ -1027,6 +1046,7 @@ impl MtcDualTrackTiledStore {
                     log.max_not_after_unix = g.max_not_after_unix;
                 }
                 log.latest_checkpoint = g.latest_checkpoint;
+                log.latest_checkpoint_verified_trust = None;
                 log.checkpoint_bodies = Default::default();
                 log.landmarks_body = Default::default();
                 log.recent_checkpoints = g.recent_checkpoints.into_iter().map(Arc::new).collect();

@@ -258,6 +258,9 @@ pub struct MtcTiledIssuanceLog {
     fsync_ops: Arc<AtomicU64>,
     pub max_not_after_unix: u64,
     pub latest_checkpoint: Option<MtcCheckpoint>,
+    /// Trust-roster fingerprint under which `latest_checkpoint` passed `install_checkpoint` (`None`
+    /// for staged/CA-only checkpoints minted without `verify_quorum`; `S2`).
+    latest_checkpoint_verified_trust: Option<[u8; 32]>,
     checkpoint_bodies: [std::sync::OnceLock<Arc<[u8]>>; 2],
     landmarks_body: Arc<Mutex<Option<RenderedLandmarks>>>,
     append_file: Arc<Mutex<Option<fs::File>>>,

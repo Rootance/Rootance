@@ -75,11 +75,13 @@ pub enum ArchiveRequest {
         reply: oneshot::Sender<Option<crate::mtc_tiled_store::TlogReply>>,
     },
     /// Publishes an externally cosigned `MtcCheckpoint` onto `StorageEngine` and optionally
-    /// allocates a Landmark strictly up to that cosigned checkpoint boundary (`R2-MT-03`).
+    /// allocates a Landmark strictly up to that cosigned checkpoint boundary (`R2-MT-03`, `S2`).
     PublishMtcCheckpoint {
         track: rta_core::mtc_plants::MtcCaTrack,
         checkpoint: rta_core::mtc_plants::tiled_log::MtcCheckpoint,
         allocate_landmark: bool,
+        operator_token: Option<String>,
+        landmark_ca_sig: Option<Vec<u8>>,
         now_unix: u64,
         reply: oneshot::Sender<
             Option<Result<Option<rta_core::mtc_plants::tiled_log::MtcLandmarkRecord>, String>>,
@@ -348,22 +350,30 @@ where
 
         let participants = state.lock().unwrap().scheme.participants().len();
         let mut priority_queue: VecDeque<ArchiveRequest> = VecDeque::new();
+        let mut mtc_publish_queue: VecDeque<ArchiveRequest> = VecDeque::new();
         let mut read_queue: VecDeque<ArchiveRequest> = VecDeque::new();
         let mut pending_landmark_boundaries: Vec<(SimplexHeader, [u8; 32])> = Vec::new();
         let mut closed = false;
+        const MAX_QUEUED_MTC_PUBLISH: usize = 16;
 
         let route = |req: ArchiveRequest,
                      priority: &mut VecDeque<ArchiveRequest>,
+                     mtc_pub: &mut VecDeque<ArchiveRequest>,
                      reads: &mut VecDeque<ArchiveRequest>| {
             match req {
                 ArchiveRequest::SpeculativePrepare { .. }
                 | ArchiveRequest::SpeculativeRegister { .. }
                 | ArchiveRequest::SpeculativeDiscard(_)
                 | ArchiveRequest::Commit(_, _)
-                | ArchiveRequest::PublishMtcCheckpoint { .. }
                 | ArchiveRequest::PersistLandmark(_)
                 | ArchiveRequest::UpgradeLandmarkStark { .. }
                 | ArchiveRequest::PruneHotAuthUpTo(_, _) => priority.push_back(req),
+                ArchiveRequest::PublishMtcCheckpoint { reply, .. }
+                    if mtc_pub.len() >= MAX_QUEUED_MTC_PUBLISH =>
+                {
+                    reply.send_lossy(Some(Err("MTC_PUBLISH_QUEUE_FULL".into())));
+                }
+                ArchiveRequest::PublishMtcCheckpoint { .. } => mtc_pub.push_back(req),
                 other => {
                     if reads.len() >= MAX_QUEUED_ARCHIVE_READS {
                         let _ = reads.pop_front();
@@ -376,7 +386,7 @@ where
         loop {
             loop {
                 match rx.try_recv() {
-                    Ok(r) => route(r, &mut priority_queue, &mut read_queue),
+                    Ok(r) => route(r, &mut priority_queue, &mut mtc_publish_queue, &mut read_queue),
                     Err(futures::channel::mpsc::TryRecvError::Closed) => {
                         closed = true;
                         break;
@@ -384,7 +394,7 @@ where
                     Err(futures::channel::mpsc::TryRecvError::Empty) => break,
                 }
             }
-            if priority_queue.is_empty() && read_queue.is_empty() {
+            if priority_queue.is_empty() && mtc_publish_queue.is_empty() && read_queue.is_empty() {
                 if let Err(e) = store.flush_head().await {
                     eprintln!("FATAL: failed to flush storage head: {e}");
                     break;
@@ -393,12 +403,15 @@ where
                     break;
                 }
                 match rx.next().await {
-                    Some(r) => route(r, &mut priority_queue, &mut read_queue),
+                    Some(r) => route(r, &mut priority_queue, &mut mtc_publish_queue, &mut read_queue),
                     None => break,
                 }
                 continue;
             }
-            if let Some(req) = priority_queue.pop_front() {
+            if let Some(req) = priority_queue
+                .pop_front()
+                .or_else(|| mtc_publish_queue.pop_front())
+            {
                 match req {
                     ArchiveRequest::SpeculativePrepare {
                         parent_digest,
@@ -543,6 +556,8 @@ where
                         track,
                         checkpoint,
                         allocate_landmark,
+                        operator_token,
+                        landmark_ca_sig,
                         now_unix,
                         reply,
                     } => {
@@ -551,15 +566,30 @@ where
                                 return Err("MISSING_CHECKPOINT_NOTE_KEY_ID_META".to_string());
                             }
                             let _ = checkpoint.to_c2sp_checkpoint_text()?;
+                            let eff_now = now_unix.max(1);
+                            if allocate_landmark {
+                                store.authorize_external_mtc_landmark_alloc(
+                                    track,
+                                    &checkpoint,
+                                    eff_now,
+                                    operator_token.as_deref(),
+                                    landmark_ca_sig.as_deref(),
+                                )?;
+                            }
                             store.publish_mtc_checkpoint_durable(track, checkpoint).await?;
                             if allocate_landmark {
-                                store
+                                let lm = store
                                     .allocate_mtc_landmark_durable(
                                         track,
-                                        now_unix.max(1),
+                                        eff_now,
                                         track.default_max_lifetime_secs(),
                                     )
-                                    .await.map_err(|e| format!("CHECKPOINT_COMMITTED_LANDMARK_PENDING: {e}"))
+                                    .await
+                                    .map_err(|e| format!("CHECKPOINT_COMMITTED_LANDMARK_PENDING: {e}"))?;
+                                if lm.is_some() {
+                                    store.note_external_mtc_landmark_allocated(track, eff_now);
+                                }
+                                Ok(lm)
                             } else {
                                 Ok(None)
                             }

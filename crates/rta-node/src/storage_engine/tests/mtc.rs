@@ -547,3 +547,379 @@ fn mtc_multi_generation_rotation_pruning_checkpoint_persistence_and_s07_ct_root_
         );
     });
 }
+
+#[test]
+fn stage1_window_a_mtc_crash_preserves_l1_header_tiles_and_guards_landmark_auth() {
+    use crate::storage_engine::{FinalizedBlockArchive, MtcValidatorLandmarkPolicy};
+    use fips204::ml_dsa_44;
+    use fips204::traits::{KeyGen, SerDes, Signer};
+    use rta_core::mtc_plants::{
+        build_unsigned_mtc_ca_certificate_der, encode_mtc_landmark_alloc_auth_msg,
+        MtcCaCertificateParams, MtcCosignerPolicy, MtcCosignerSigAlg, MtcCosignature,
+        MtcVerifierContext, TrustAnchorId, TrustedCosignerKey, MTC_MIN_SERIAL, TRACK_A_MAX_SERIAL,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "qtn-stage1-r1-s2-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let runner = deterministic::Runner::seeded(0x90DB_5152);
+    runner.start(|context| {
+        let tile_dir = tmp_dir.clone();
+        async move {
+            let mut chain = make_small_chain(88);
+            let proposer = AccountId::GATEWAY_PROPOSER;
+            let genesis_digest = [0x61u8; 32];
+            let mut store = StorageEngine::open_with_mtc_dir(
+                context.child("run1"),
+                "val-r1",
+                Sequential,
+                StorageProfile::simulation_default(),
+                Some(tile_dir.clone()),
+            )
+            .await
+            .unwrap();
+            store
+                .seed_genesis_if_empty(&chain, genesis_digest)
+                .await
+                .unwrap();
+
+            // Commit 260 finalized L1 blocks -> seals `tile_dir/l1_headers/tile/0/000` (`8,192 B`)
+            // while `PersistedEngineMtcAux` is still `None` (< 256 MTC entries).
+            let (alice_pk, _) = ml_dsa_65::KG::keygen_from_seed(&[0xB9; 32]);
+            let alice_pk_bytes = alice_pk.into_bytes().to_vec();
+            let alice = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &alice_pk_bytes, 0);
+            let track_a = MtcCaTrack::TrackAPublicWebPki;
+            let mut parent_dig = genesis_digest;
+            for h in 1..=260u64 {
+                let sys_ops = if h == 1 {
+                    let e1 = MtcLogEntry::new_tbs_cert(
+                        (TbsCertLogEntryParams {
+                            issuer_ca_id: track_a.ca_id(QTN_DEFAULT_PEN),
+                            track: track_a,
+                            not_before_unix: 1_750_000_000,
+                            not_after_unix: 1_750_600_000,
+                            common_name: "committed.qtn.example".into(),
+                            dns_sans: vec!["committed.qtn.example".into()],
+                            ip_sans: vec![],
+                            uri_sans: vec![],
+                            email_sans: vec![],
+                            spki_alg_tlv: DER_ALG_ID_ML_DSA_65.to_vec(),
+                            spki_sha256: [0x11; 32],
+                            subject_key_id: None,
+                            authority_key_id: None,
+                            aia_ca_issuers_url: None,
+                        })
+                        .encode_entry()
+                        .unwrap(),
+                    );
+                    let serial_a = encode_mtc_serial(1, 0).unwrap().to_be_bytes().to_vec();
+                    let smt_key = leaf_or_mtc_cert_smt_key(&chain.ica_ski, QTN_DEFAULT_PEN, &serial_a);
+                    let exp_h = 1 + (1_750_600_000 - 1_750_000_000 + 1) / 2;
+                    let issued = CtCertRecord {
+                        serial_bytes: serial_a.into(),
+                        subject_dn: "CN=committed.qtn.example".into(),
+                        spki_sha256: ByteArray::new([0x11; 32]),
+                        logged_at_height: 1,
+                        updated_at_height: 1,
+                        expires_at_height: exp_h,
+                        status: CertLifecycleStatus::Active,
+                        expires_at_unix_secs: 1_750_600_000,
+                    };
+                    vec![SystemOp::AppendMtcLogEntry {
+                        track: track_a,
+                        expected_log_number: 1,
+                        expected_index: 0,
+                        entry_tls: ByteBuf::from(e1.encode().unwrap()),
+                        record_key: ByteArray::new(smt_key),
+                        height: 1,
+                        record: issued,
+                        owner: alice,
+                    }]
+                } else {
+                    vec![]
+                };
+                let prep = chain
+                    .prepare_simplex_block(
+                        proposer,
+                        h,
+                        h * 2_000,
+                        1,
+                        [0x99; 32],
+                        sys_ops,
+                        vec![],
+                    )
+                    .unwrap();
+                let (tok, comm) = store
+                    .prepare_speculative_block(parent_dig, h, prep.state_delta())
+                    .await
+                    .unwrap();
+                let (blk, delta) = chain
+                    .finalize_prepared_simplex_block(prep, Some(comm))
+                    .unwrap();
+                let s_dig = [h as u8; 32];
+                store
+                    .register_speculative_block(tok, s_dig, blk.header_hash())
+                    .unwrap();
+                store
+                    .commit_block(
+                        FinalizedBlockArchive {
+                            ledger_block: &blk,
+                            simplex_digest: s_dig,
+                            simplex_block: &[0xAA],
+                            certificate: &[0xBB],
+                            certified_digest: s_dig,
+                        },
+                        &delta,
+                    )
+                    .await
+                    .unwrap();
+                parent_dig = s_dig;
+            }
+            let l1_sealed_tile = tile_dir.join("l1_headers/tile/0/000");
+            assert!(
+                l1_sealed_tile.exists(),
+                "expected sealed L1 header tile at {:?}",
+                l1_sealed_tile
+            );
+            let committed_ct_root = store.ct_mmb_root().unwrap();
+            let committed_hdr_root = store.block_mmb_root().unwrap();
+            drop(store);
+
+            // Simulate a Window-A torn crash: an extra uncommitted MTC leaf was flushed to
+            // `tile_dir/track-a/log-1` on disk ahead of `StateDb` (`disk_entries = 2 > target_ct_leaves = 1`).
+            {
+                let mut torn_mtc = MtcTiledLogStore::open_or_init(&tile_dir, QTN_DEFAULT_PEN).unwrap();
+                let e_torn = MtcLogEntry::new_tbs_cert(
+                    (TbsCertLogEntryParams {
+                        issuer_ca_id: track_a.ca_id(QTN_DEFAULT_PEN),
+                        track: track_a,
+                        not_before_unix: 1_750_000_010,
+                        not_after_unix: 1_750_600_010,
+                        common_name: "uncommitted-torn.qtn.example".into(),
+                        dns_sans: vec!["uncommitted-torn.qtn.example".into()],
+                        ip_sans: vec![],
+                        uri_sans: vec![],
+                        email_sans: vec![],
+                        spki_alg_tlv: DER_ALG_ID_ML_DSA_65.to_vec(),
+                        spki_sha256: [0x22; 32],
+                        subject_key_id: None,
+                        authority_key_id: None,
+                        aia_ca_issuers_url: None,
+                    })
+                    .encode_entry()
+                    .unwrap(),
+                );
+                torn_mtc
+                    .current_log_mut(track_a)
+                    .append_entries(&[e_torn.clone(), e_torn])
+                    .unwrap();
+                assert_eq!(torn_mtc.inner().total_active_entries(), 2);
+            }
+
+            // Reopen `StorageEngine`: MUST roll back uncommitted MTC tail to 1 leaf while
+            // preserving `tile_dir/l1_headers/tile/0/000` so L1 header proofs keep working (`R1`)!
+            let mut reopened = StorageEngine::open_with_mtc_dir(
+                context.child("run2"),
+                "val-r1",
+                Sequential,
+                StorageProfile::simulation_default(),
+                Some(tile_dir.clone()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reopened.ct_mmb_leaves(), 1);
+            assert_eq!(reopened.ct_mmb_root().unwrap(), committed_ct_root);
+            assert_eq!(reopened.block_mmb_root().unwrap(), committed_hdr_root);
+            assert!(
+                l1_sealed_tile.exists(),
+                "Window-A MTC reset MUST NOT delete tile_dir/l1_headers (`R1`)"
+            );
+            let hdr_proof = reopened
+                .prove_block_inclusion(0)
+                .await
+                .expect("historical L1 header inclusion proof in sealed tile 0 must succeed (`R1`)");
+            assert!(StorageEngine::<deterministic::Context, Sequential>::verify_mmb_inclusion(
+                &hdr_proof,
+                0,
+                &[1u8; 32],
+                &committed_hdr_root,
+            ));
+
+            // `S2`: Verify external Landmark promotion authorization, cadence guard, and O(1) idempotent checkpoint replay!
+            let (ca_pk, ca_sk) = ml_dsa_44::KG::keygen_from_seed(&[0x71; 32]);
+            let (m1_pk, m1_sk) = ml_dsa_44::KG::keygen_from_seed(&[0x72; 32]);
+            let (m2_pk, m2_sk) = ml_dsa_44::KG::keygen_from_seed(&[0x73; 32]);
+            let ca_pk_bytes = ca_pk.into_bytes();
+            let m1_pk_bytes = m1_pk.into_bytes();
+            let m2_pk_bytes = m2_pk.into_bytes();
+            let tai = track_a.ca_id(QTN_DEFAULT_PEN);
+            let m1_id = TrustAnchorId::from_arc_list(&[56_556, 1]).unwrap();
+            let m2_id = TrustAnchorId::from_arc_list(&[56_557, 1]).unwrap();
+            let ca_der = build_unsigned_mtc_ca_certificate_der(&MtcCaCertificateParams {
+                ca_id: tai.clone(),
+                cosigner_alg: MtcCosignerSigAlg::MlDsa44,
+                cosigner_public_key: ca_pk_bytes.to_vec(),
+                serial_number: 1,
+                not_before_unix: 1_700_000_000,
+                not_after_unix: 1_800_000_000,
+                min_serial: MTC_MIN_SERIAL,
+                max_serial: TRACK_A_MAX_SERIAL,
+            })
+            .unwrap();
+            let ctx = MtcVerifierContext::from_ca_certificate_der(
+                &ca_der,
+                track_a,
+                MtcCosignerPolicy::track_a_cqrp(),
+                track_a.default_max_lifetime_secs(),
+                vec![
+                    TrustedCosignerKey {
+                        cosigner_id: m1_id.clone(),
+                        operator_org_id: "mirror-1".into(),
+                        is_ca_cosigner: false,
+                        sig_alg: MtcCosignerSigAlg::MlDsa44,
+                        public_key_bytes: m1_pk_bytes.to_vec(),
+                    },
+                    TrustedCosignerKey {
+                        cosigner_id: m2_id.clone(),
+                        operator_org_id: "mirror-2".into(),
+                        is_ca_cosigner: false,
+                        sig_alg: MtcCosignerSigAlg::MlDsa44,
+                        public_key_bytes: m2_pk_bytes.to_vec(),
+                    },
+                ],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+            reopened.pin_mtc_cosigners_with_policy(
+                ctx,
+                MtcValidatorLandmarkPolicy {
+                    operator_token: Some("secret-op-tok".into()),
+                    min_landmark_interval_secs: 60,
+                },
+            );
+
+            let mut cp = reopened
+                .mint_mtc_checkpoint_durable(track_a, 1_750_000_100, |sub| {
+                    let mut out = Vec::with_capacity(3);
+                    for (id, sk) in [(&tai, &ca_sk), (&m1_id, &m1_sk), (&m2_id, &m2_sk)] {
+                        let mut s = sub.clone();
+                        s.cosigner_id = id.clone();
+                        let msg = s.to_signing_bytes()?;
+                        let sig = sk.try_sign(&msg, b"").map_err(|e| e.to_string())?;
+                        out.push(MtcCosignature {
+                            cosigner_id: id.clone(),
+                            signature: ByteBuf::from(sig.to_vec()),
+                        });
+                    }
+                    Ok(out)
+                })
+                .await
+                .unwrap();
+            for (id, pk_b) in [
+                (&tai, &ca_pk_bytes),
+                (&m1_id, &m1_pk_bytes),
+                (&m2_id, &m2_pk_bytes),
+            ] {
+                cp.record_cosigner_note_meta(
+                    id.clone(),
+                    MtcCosignerSigAlg::MlDsa44,
+                    pk_b,
+                    cp.timestamp_unix,
+                )
+                .unwrap();
+            }
+
+            // Unauthenticated `?landmark=1` MUST fail closed!
+            assert!(reopened
+                .authorize_external_mtc_landmark_alloc(track_a, &cp, 1_750_000_110, None, None)
+                .unwrap_err()
+                .starts_with("MTC_LANDMARK_AUTH_REQUIRED"));
+            assert!(reopened
+                .authorize_external_mtc_landmark_alloc(
+                    track_a,
+                    &cp,
+                    1_750_000_110,
+                    Some("wrong-tok"),
+                    None,
+                )
+                .unwrap_err()
+                .starts_with("MTC_LANDMARK_AUTH_FORBIDDEN"));
+            // Valid operator token AND valid CA Cosigner signature MUST both authorize!
+            reopened
+                .authorize_external_mtc_landmark_alloc(
+                    track_a,
+                    &cp,
+                    1_750_000_110,
+                    Some("secret-op-tok"),
+                    None,
+                )
+                .unwrap();
+            let auth_msg =
+                encode_mtc_landmark_alloc_auth_msg(&tai, cp.log_number, cp.tree_size, cp.timestamp_unix)
+                    .unwrap();
+            let ca_lm_sig = ca_sk.try_sign(&auth_msg, b"").unwrap();
+            reopened
+                .authorize_external_mtc_landmark_alloc(
+                    track_a,
+                    &cp,
+                    1_750_000_110,
+                    None,
+                    Some(&ca_lm_sig),
+                )
+                .unwrap();
+
+            // First publish updates note_meta; second identical publish MUST execute in 0 fsyncs!
+            reopened
+                .publish_mtc_checkpoint_durable(track_a, cp.clone())
+                .await
+                .unwrap();
+            let fsyncs_before = reopened
+                .mtc_tiled_store()
+                .current_log(track_a)
+                .fsync_count();
+            reopened
+                .publish_mtc_checkpoint_durable(track_a, cp.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                reopened
+                    .mtc_tiled_store()
+                    .current_log(track_a)
+                    .fsync_count(),
+                fsyncs_before,
+                "idempotent MtcCheckpoint replay must perform 0 fsyncs (`S2`)"
+            );
+
+            // Enforce minimum landmark interval once a landmark is promoted:
+            reopened.note_external_mtc_landmark_allocated(track_a, 1_750_000_110);
+            assert!(reopened
+                .authorize_external_mtc_landmark_alloc(
+                    track_a,
+                    &cp,
+                    1_750_000_140,
+                    Some("secret-op-tok"),
+                    None,
+                )
+                .unwrap_err()
+                .starts_with("MTC_LANDMARK_RATE_LIMITED"));
+            reopened
+                .authorize_external_mtc_landmark_alloc(
+                    track_a,
+                    &cp,
+                    1_750_000_171,
+                    Some("secret-op-tok"),
+                    None,
+                )
+                .unwrap();
+        }
+    });
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

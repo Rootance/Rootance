@@ -230,7 +230,6 @@ pub(in crate::acme_server) fn register(
         st.note_revoked_cert_serial(&old_s);
     }
     st.sync_block_header_snapshot();
-    st.roll_mtc_tree_head();
     let Some(committed_rec) = st.chain.cert_registry.records.get(&smt_key).cloned() else {
         send_acme_problem(
             stream,
@@ -376,7 +375,6 @@ pub(in crate::acme_server) fn revoke(
     let v8_root = st.chain.v8_state_root();
     st.sync_block_header_snapshot();
     st.certify_smt_root(cur_h, v8_root);
-    st.roll_mtc_tree_head();
     if let Err(persist_err) = st.try_persist_snapshot() {
         send_acme_problem(
             stream,

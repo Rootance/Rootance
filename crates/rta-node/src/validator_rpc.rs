@@ -90,6 +90,8 @@ pub struct SimpleHttpRequest {
     pub content_type: String,
     pub accept: String,
     pub keep_alive: bool,
+    pub operator_token: Option<String>,
+    pub mtc_landmark_sig_hex: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -171,6 +173,8 @@ fn parse_head(
     let mut content_type = String::new();
     let mut accept = String::new();
     let mut keep_alive = false;
+    let mut operator_token: Option<String> = None;
+    let mut mtc_landmark_sig_hex: Option<String> = None;
     for line in lines {
         if line.is_empty() {
             continue;
@@ -195,6 +199,22 @@ fn parse_head(
                 accept = v_trim.to_string();
             } else if k_lower == "connection" {
                 keep_alive = v_trim.to_ascii_lowercase().contains("keep-alive");
+            } else if k_lower == "x-qtn-operator-token" {
+                if !v_trim.is_empty() {
+                    operator_token = Some(v_trim.to_string());
+                }
+            } else if k_lower == "authorization" {
+                if let Some(rest) = v_trim
+                    .strip_prefix("Bearer ")
+                    .or_else(|| v_trim.strip_prefix("bearer "))
+                {
+                    let tok = rest.trim();
+                    if !tok.is_empty() && operator_token.is_none() {
+                        operator_token = Some(tok.to_string());
+                    }
+                }
+            } else if k_lower == "x-rta-mtc-landmark-sig" && !v_trim.is_empty() {
+                mtc_landmark_sig_hex = Some(v_trim.to_string());
             }
         }
     }
@@ -215,6 +235,8 @@ fn parse_head(
             content_type,
             accept,
             keep_alive,
+            operator_token,
+            mtc_landmark_sig_hex,
             body: buf[header_end..].to_vec(),
         },
         content_length,

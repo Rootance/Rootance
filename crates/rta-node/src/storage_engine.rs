@@ -778,6 +778,13 @@ impl AnchoredMtcInclusionProof {
     }
 }
 
+/// External Landmark promotion authorization & cadence policy for `rta-validator` (`S2`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MtcValidatorLandmarkPolicy {
+    pub operator_token: Option<String>,
+    pub min_landmark_interval_secs: u64,
+}
+
 /// Finalized Simplex block payload passed to [`StorageEngine::commit_block`].
 pub struct FinalizedBlockArchive<'a> {
     pub ledger_block: &'a FinalizedPublicBlock,
@@ -971,6 +978,9 @@ pub struct StorageEngine<E: StorageContext + Spawner + Supervisor, S: Strategy =
     header_journal: Option<FixedJournal<E, FixedBytes<32>>>,
     mtc_store: MtcTiledLogStore,
     mtc_trust: BTreeMap<MtcCaTrack, rta_core::mtc_plants::MtcVerifierContext>,
+    mtc_landmark_policies: BTreeMap<MtcCaTrack, MtcValidatorLandmarkPolicy>,
+    mtc_last_external_landmark_unix: BTreeMap<MtcCaTrack, u64>,
+    mtc_aux_dirty: bool,
     mtc_journal: Option<VariableJournal<E, Vec<u8>>>,
     mtc_journal_ordinals: u64,
     archive: Option<BlockArchiveBackend<E>>,

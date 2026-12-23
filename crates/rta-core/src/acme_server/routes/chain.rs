@@ -639,7 +639,6 @@ pub(in crate::acme_server) fn submit(
         }
     };
     let mut st = shared_state.lock().unwrap();
-    let prev_smt_root = st.chain.cert_registry.root();
     let mut revoked_serials: Vec<Vec<u8>> = match &tx.payload {
         SystemPrimitivePayload::RevokeCert { serial_be, .. } => vec![serial_be.to_vec()],
         SystemPrimitivePayload::RegisterMtcCert { identity_uri, .. } => st
@@ -662,16 +661,16 @@ pub(in crate::acme_server) fn submit(
         _ => Vec::new(),
     };
     let is_explicit_revoke = matches!(&tx.payload, SystemPrimitivePayload::RevokeCert { .. });
+    let is_register_mtc = matches!(&tx.payload, SystemPrimitivePayload::RegisterMtcCert { .. });
     match st
         .chain
         .produce_and_finalize_block(GATEWAY_PROPOSER_ACCOUNT, vec![tx])
     {
         Ok(blk) => {
-            let smt_root = st.chain.cert_registry.root();
             st.certify_smt_root(blk.height, blk.state_root);
             st.sync_block_header_snapshot();
-            if smt_root != prev_smt_root {
-                st.roll_mtc_tree_head();
+            if is_register_mtc {
+                st.sync_mtc_http_view();
             }
             for serial_be in revoked_serials.drain(..) {
                 st.note_revoked_cert_serial(&serial_be);
@@ -706,6 +705,34 @@ pub(in crate::acme_server) fn submit(
                     &body,
                 );
                 return;
+            }
+            if is_register_mtc {
+                let now_unix = unix_now_secs();
+                let mut minted_any = false;
+                for track in [
+                    MtcCaTrack::TrackAPublicWebPki,
+                    MtcCaTrack::TrackBSovereignAgent,
+                ] {
+                    let needs = {
+                        let log = st.chain.cert_registry.mtc_logs.current_log(track);
+                        log.tree_size() > log.latest_checkpoint.as_ref().map_or(0, |c| c.tree_size)
+                    };
+                    if needs {
+                        let (guard, res) = ensure_checkpoint(
+                            shared_state,
+                            st,
+                            CheckpointFor::Landmark(track),
+                            now_unix,
+                        );
+                        st = guard;
+                        if res.is_ok() {
+                            minted_any = true;
+                        }
+                    }
+                }
+                if minted_any {
+                    let _ = st.try_persist_snapshot();
+                }
             }
             let summary = blk.to_summary(if is_cbor {
                 "rpc-tx-cbor"

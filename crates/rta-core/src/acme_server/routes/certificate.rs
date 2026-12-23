@@ -119,7 +119,6 @@ pub(in crate::acme_server) fn fetch(
             return;
         };
         let Some((lm_no, sub)) = log.landmarks.select_landmark_subtree_for_index(meta.index) else {
-            let nonce = st.issue_nonce();
             let body = serde_json::to_vec_pretty(&json!({
                 "status": "pending-landmark",
                 "certId": meta.cert_id,
@@ -129,17 +128,29 @@ pub(in crate::acme_server) fn fetch(
                 "retryAfterSeconds": retry_after,
             }))
             .unwrap();
-            write_http_response(
-                stream,
-                202,
-                "Accepted",
-                "application/json",
-                &[
-                    ("Replay-Nonce", nonce),
-                    ("Retry-After", retry_after.to_string()),
-                ],
-                &body,
-            );
+            if req.method == "GET" {
+                write_http_response(
+                    stream,
+                    202,
+                    "Accepted",
+                    "application/json",
+                    &[("Retry-After", retry_after.to_string())],
+                    &body,
+                );
+            } else {
+                let nonce = st.issue_nonce();
+                write_http_response(
+                    stream,
+                    202,
+                    "Accepted",
+                    "application/json",
+                    &[
+                        ("Replay-Nonce", nonce),
+                        ("Retry-After", retry_after.to_string()),
+                    ],
+                    &body,
+                );
+            }
             return;
         };
         let inc_proof = match log.build_inclusion_proof(sub.start, sub.end, meta.index) {
@@ -202,18 +213,29 @@ pub(in crate::acme_server) fn fetch(
             }
         };
         let pem = to_pem("CERTIFICATE", &lm_der);
-        let nonce = st.issue_nonce();
-        write_http_response(
-            stream,
-            200,
-            "OK",
-            "application/pem-certificate-chain",
-            &[
-                ("Replay-Nonce", nonce),
-                ("X-MTC-Landmark-Number", lm_no.to_string()),
-            ],
-            pem.as_bytes(),
-        );
+        if req.method == "GET" {
+            write_http_response(
+                stream,
+                200,
+                "OK",
+                "application/pem-certificate-chain",
+                &[("X-MTC-Landmark-Number", lm_no.to_string())],
+                pem.as_bytes(),
+            );
+        } else {
+            let nonce = st.issue_nonce();
+            write_http_response(
+                stream,
+                200,
+                "OK",
+                "application/pem-certificate-chain",
+                &[
+                    ("Replay-Nonce", nonce),
+                    ("X-MTC-Landmark-Number", lm_no.to_string()),
+                ],
+                pem.as_bytes(),
+            );
+        }
         return;
     }
 
@@ -502,7 +524,6 @@ pub(in crate::acme_server) fn revoke(
         let v8_root = st.chain.v8_state_root();
         st.sync_block_header_snapshot();
         st.certify_smt_root(cur_h, v8_root);
-        st.roll_mtc_tree_head();
         st.metrics_certs_revoked += 1;
     }
     let crl_res = if is_traditional_ica_cert {

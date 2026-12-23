@@ -1,12 +1,30 @@
 use super::*;
 
+#[inline]
+const fn mtc_track_idx(track: MtcCaTrack) -> usize {
+    match track {
+        MtcCaTrack::TrackAPublicWebPki => 0,
+        MtcCaTrack::TrackBSovereignAgent => 1,
+    }
+}
+
 impl AcmeGatewayState {
     pub fn sync_mtc_http_view(&self) {
-        // A mirror must see the same staged checkpoint for its whole audit.
-        if self.mtc_checkpoint_in_flight {
-            return;
+        // A mirror must see the same staged checkpoint on its track for its whole audit (`C1`).
+        let in_flight = *self.mtc_checkpoint_singleflight.0.lock().unwrap();
+        let mut view = self.mtc_http_view.write().unwrap();
+        if !in_flight[0] {
+            view.sync_track_from(
+                MtcCaTrack::TrackAPublicWebPki,
+                &self.chain.cert_registry.mtc_logs,
+            );
         }
-        *self.mtc_http_view.write().unwrap() = self.chain.cert_registry.mtc_logs.clone();
+        if !in_flight[1] {
+            view.sync_track_from(
+                MtcCaTrack::TrackBSovereignAgent,
+                &self.chain.cert_registry.mtc_logs,
+            );
+        }
     }
 
     /// Rebuilds the incremental per-track revoked MTC serial index from `cert_registry` (used once
@@ -102,7 +120,8 @@ impl AcmeGatewayState {
         impl FnOnce() -> Result<crate::mtc_plants::tiled_log::MtcCheckpoint, String> + use<>,
         String,
     > {
-        if self.mtc_checkpoint_in_flight {
+        let track_idx = mtc_track_idx(track);
+        if self.mtc_checkpoint_singleflight.0.lock().unwrap()[track_idx] {
             return Err("MTC_CHECKPOINT_BUSY".into());
         }
         let now_unix = now_unix.max(1);
@@ -176,8 +195,11 @@ impl AcmeGatewayState {
         let mirrors = self.mtc_mirrors.clone();
         let in_flight = self.mirror_in_flight.clone();
         let trust = self.mtc_checkpoint_trust[&track].clone();
-        self.mtc_checkpoint_in_flight = true;
-        *self.mtc_http_view.write().unwrap() = staged_store;
+        self.mtc_checkpoint_singleflight.0.lock().unwrap()[track_idx] = true;
+        self.mtc_http_view
+            .write()
+            .unwrap()
+            .sync_track_from(track, &staged_store);
         Ok(move || {
             let mut mirror_bundles: Vec<(ExternalMirrorCosignerEndpoint, MirrorCosignBundle)> =
                 Vec::new();
@@ -358,7 +380,11 @@ impl AcmeGatewayState {
         track: MtcCaTrack,
         result: Result<crate::mtc_plants::tiled_log::MtcCheckpoint, String>,
     ) -> Result<crate::mtc_plants::tiled_log::MtcCheckpoint, String> {
-        self.mtc_checkpoint_in_flight = false;
+        {
+            let mut flags = self.mtc_checkpoint_singleflight.0.lock().unwrap();
+            flags[mtc_track_idx(track)] = false;
+            self.mtc_checkpoint_singleflight.1.notify_all();
+        }
         let published = result.and_then(|cp| {
             let log = self
                 .chain
@@ -366,7 +392,11 @@ impl AcmeGatewayState {
                 .mtc_logs
                 .log_mut(track, cp.log_number)
                 .ok_or("MTC_LOG_GENERATION_NOT_FOUND")?;
-            if log.tree_size() != cp.tree_size || log.root_hash() != *cp.root_hash {
+            if cp.tree_size > log.tree_size() {
+                return Err("MTC_CHECKPOINT_EXCEEDS_LOG_TREE_SIZE".into());
+            }
+            let expected_root = log.subtree_hash(0, cp.tree_size)?;
+            if expected_root != *cp.root_hash {
                 return Err("MTC_CHECKPOINT_TREE_CHANGED".into());
             }
             log.install_checkpoint(
@@ -392,7 +422,8 @@ impl AcmeGatewayState {
         let needs_cp = {
             let log = self.chain.cert_registry.mtc_logs.current_log(track);
             let cp_sz = log.latest_checkpoint.as_ref().map_or(0, |c| c.tree_size);
-            log.tree_size() > cp_sz
+            let lm_sz = log.landmarks.latest_tree_size();
+            cp_sz <= lm_sz && log.tree_size() > cp_sz
         };
         if needs_cp {
             self.mint_mtc_checkpoint_for_track(track, now_unix)?;
@@ -634,6 +665,24 @@ impl AcmeGatewayState {
 
 // The caller has already authenticated the request and, for issuance, persisted
 // its settled leaf. Only the mirror I/O runs with the gateway mutex released.
+// Concurrent callers on the same track coalesce via per-track Singleflight Condvar (`C1`).
+struct SingleflightResetGuard {
+    sf: Arc<(Mutex<[bool; 2]>, std::sync::Condvar)>,
+    track_idx: usize,
+    armed: bool,
+}
+
+impl Drop for SingleflightResetGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(mut flags) = self.sf.0.lock() {
+                flags[self.track_idx] = false;
+                self.sf.1.notify_all();
+            }
+        }
+    }
+}
+
 pub(super) enum CheckpointFor<'a> {
     Order(&'a str),
     Landmark(MtcCaTrack),
@@ -647,41 +696,65 @@ pub(super) fn ensure_checkpoint<'a>(
     std::sync::MutexGuard<'a, AcmeGatewayState>,
     Result<(), String>,
 ) {
-    let (track, log_no, previous) = match target {
-        CheckpointFor::Order(id) => {
-            let Some(p) = st.pending_settled_mtc_orders.get(id) else {
-                return (st, Err("missing settled order".into()));
-            };
-            let Some(log) = st.chain.cert_registry.mtc_logs.log(p.track, p.log_number) else {
-                return (st, Err("missing settled generation".into()));
-            };
-            if log.find_covering_checkpoint_for_index(p.index).is_some() {
-                return (st, Ok(()));
+    loop {
+        let (track, log_no, previous) = match target {
+            CheckpointFor::Order(id) => {
+                let Some(p) = st.pending_settled_mtc_orders.get(id) else {
+                    return (st, Err("missing settled order".into()));
+                };
+                let Some(log) = st.chain.cert_registry.mtc_logs.log(p.track, p.log_number) else {
+                    return (st, Err("missing settled generation".into()));
+                };
+                if log.find_covering_checkpoint_for_index(p.index).is_some() {
+                    return (st, Ok(()));
+                }
+                (
+                    p.track,
+                    p.log_number,
+                    log.latest_checkpoint
+                        .as_ref()
+                        .filter(|cp| cp.tree_size > p.index)
+                        .map(|_| p.index),
+                )
             }
-            (
-                p.track,
-                p.log_number,
-                log.latest_checkpoint
-                    .as_ref()
-                    .filter(|cp| cp.tree_size > p.index)
-                    .map(|_| p.index),
-            )
-        }
-        CheckpointFor::Landmark(track) => {
-            let log = st.chain.cert_registry.mtc_logs.current_log(track);
-            if log.tree_size() <= log.latest_checkpoint.as_ref().map_or(0, |cp| cp.tree_size) {
-                return (st, Ok(()));
+            CheckpointFor::Landmark(track) => {
+                let log = st.chain.cert_registry.mtc_logs.current_log(track);
+                if log.tree_size() <= log.latest_checkpoint.as_ref().map_or(0, |cp| cp.tree_size) {
+                    return (st, Ok(()));
+                }
+                (track, log.log_number, None)
             }
-            (track, log.log_number, None)
+        };
+        let track_idx = mtc_track_idx(track);
+        let is_busy = st.mtc_checkpoint_singleflight.0.lock().unwrap()[track_idx];
+        if is_busy {
+            let sf = Arc::clone(&st.mtc_checkpoint_singleflight);
+            drop(st);
+            {
+                let mut flags = sf.0.lock().unwrap();
+                while flags[track_idx] {
+                    flags = sf.1.wait(flags).unwrap();
+                }
+            }
+            st = shared.lock().unwrap();
+            continue;
         }
-    };
-    let collect = match st.prepare_checkpoint(track, log_no, now, previous) {
-        Ok(job) => job,
-        Err(e) => return (st, Err(e)),
-    };
-    drop(st);
-    let result = collect();
-    let mut st = shared.lock().unwrap();
-    let done = st.finish_checkpoint(track, result).map(|_| ());
-    (st, done)
+        let collect = match st.prepare_checkpoint(track, log_no, now, previous) {
+            Ok(job) => job,
+            Err(e) => return (st, Err(e)),
+        };
+        let mut guard = SingleflightResetGuard {
+            sf: Arc::clone(&st.mtc_checkpoint_singleflight),
+            track_idx,
+            armed: true,
+        };
+        drop(st);
+        let result = collect();
+        st = shared.lock().unwrap();
+        let done = st.finish_checkpoint(track, result);
+        guard.armed = false;
+        if let Err(e) = done {
+            return (st, Err(e));
+        }
+    }
 }

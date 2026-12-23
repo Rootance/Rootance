@@ -103,12 +103,17 @@ impl L1HeaderTiledLog {
             peaks: self.frontier.active_peaks(),
         })
         .map_err(|e| e.to_string())?;
-        // A crash between renames is harmless. Both files are disposable.
+        // Fsync disposable temp files before atomic rename so reopened hints are never torn (`R1`).
         for (name, data) in [("frontier.tails", tails), ("frontier.cbor", bytes)] {
             let tmp = dir.join(format!("{name}.tmp"));
-            fs::write(&tmp, data)
-                .and_then(|_| fs::rename(tmp, dir.join(name)))
-                .map_err(|e| format!("save L1 frontier: {e}"))?;
+            (|| -> std::io::Result<()> {
+                let mut f = fs::File::create(&tmp)?;
+                f.write_all(&data)?;
+                f.sync_data()?;
+                drop(f);
+                fs::rename(&tmp, dir.join(name))
+            })()
+            .map_err(|e| format!("save L1 frontier: {e}"))?;
         }
         Ok(())
     }

@@ -1,5 +1,32 @@
 use super::*;
 
+fn reset_mtc_only_tile_entries(tile_dir: &std::path::Path) -> Result<(), String> {
+    if !tile_dir.exists() {
+        return Ok(());
+    }
+    let entries = std::fs::read_dir(tile_dir)
+        .map_err(|e| format!("READ_MTC_TILE_DIR_FOR_RESET_FAILED: {e}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("ITER_MTC_TILE_DIR_FOR_RESET_FAILED: {e}"))?;
+        if entry.file_name() == "l1_headers" {
+            // Preserve `tile_dir/l1_headers` sealed tiles and frontier hints (`R1`)!
+            continue;
+        }
+        let path = entry.path();
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("STAT_MTC_TILE_ENTRY_FAILED: {e}"))?;
+        if ft.is_dir() {
+            std::fs::remove_dir_all(&path)
+                .map_err(|e| format!("REMOVE_MTC_TILE_SUBDIR_FAILED: {e}"))?;
+        } else {
+            std::fs::remove_file(&path)
+                .map_err(|e| format!("REMOVE_MTC_TILE_FILE_FAILED: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> {
     /// Opens all four storage pillars and executes `RFC-002 §5.2–§5.3` Window A / B / C crash
     /// alignment against `StateDb`'s authoritative WAL commit metadata (in-memory MTC tiles).
@@ -328,9 +355,10 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 {
                     disk_entries
                 } else {
-                    // Torn crash wrote MTC tiles ahead of StateDb WAL: reset tile dir and
+                    // Torn crash wrote MTC tiles ahead of StateDb WAL: reset only MTC tile
+                    // subdirectories/files (preserving `tile_dir/l1_headers`, `R1`) and
                     // stream-replay the exact committed prefix from `mtc_journal`.
-                    let _ = std::fs::remove_dir_all(tile_dir);
+                    reset_mtc_only_tile_entries(tile_dir)?;
                     disk_store = MtcTiledLogStore::open_or_init(tile_dir, QTN_DEFAULT_PEN)?;
                     0
                 };
@@ -811,6 +839,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             header_journal: Some(header_journal),
             mtc_store,
             mtc_trust: BTreeMap::new(),
+            mtc_landmark_policies: BTreeMap::new(),
+            mtc_last_external_landmark_unix: BTreeMap::new(),
+            mtc_aux_dirty: false,
             mtc_journal: Some(mtc_journal),
             mtc_journal_ordinals: target_journal_ordinals,
             archive: Some(archive),

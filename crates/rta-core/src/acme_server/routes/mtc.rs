@@ -41,8 +41,13 @@ pub(in crate::acme_server) fn tiles(
                 && view.current_log_number(track) == log_no
         };
         if needs_mint {
-            let mut st = shared_state.lock().unwrap();
-            let _ = st.mint_mtc_checkpoint_for_track(track, unix_now_secs());
+            let st = shared_state.lock().unwrap();
+            let (_st, _) = ensure_checkpoint(
+                shared_state,
+                st,
+                CheckpointFor::Landmark(track),
+                unix_now_secs(),
+            );
         }
         let view = mtc_http_view.read().unwrap();
         let Some(log) = view.log(track, log_no) else {
@@ -407,6 +412,7 @@ pub(in crate::acme_server) fn by_track(
                 log_number_snap,
                 &revoked_serials,
                 &retired_ranges,
+                &landmarks_snap,
             ) {
                 Ok(p) => p,
                 Err(e) => {

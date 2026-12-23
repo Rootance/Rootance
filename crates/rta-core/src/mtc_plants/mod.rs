@@ -2282,14 +2282,37 @@ impl TbsCertLogEntryParams {
     }
 }
 
-/// Domain-separation prefix for CA-signed MTC revocation & retired-generation status responses (`M04`).
+/// Domain-separation prefix for CA-signed MTC revocation, retired-generation & active-landmark status responses (`M04`, `S1`).
 pub const MTC_REVOCATION_STATUS_SIG_LABEL: &[u8; 30] = b"QTN-MTC-REVOCATION-STATUS-V3\n\0";
+
+/// Domain-separation prefix for CA-signed external Landmark promotion authorization (`S2`).
+pub const MTC_LANDMARK_ALLOC_AUTH_LABEL: &[u8; 27] = b"QTN-MTC-LANDMARK-ALLOC-V1\n\0";
 
 /// Default freshness TTL (`3,600 s` = 1 hour) for CA-signed MTC revocation status responses (`M04`).
 pub const MTC_REVOCATION_STATUS_TTL_SECS: u64 = 3_600;
 
+/// Encodes the canonical binary message signed by the Track's MTC CA Cosigner to authorize
+/// external `?landmark=1` promotion on `rta-validator` (`S2`).
+pub fn encode_mtc_landmark_alloc_auth_msg(
+    ca_id: &TrustAnchorId,
+    log_number: u16,
+    tree_size: u64,
+    checkpoint_timestamp_unix: u64,
+) -> Result<Vec<u8>, String> {
+    let ca_bytes = ca_id.as_bytes();
+    let ca_len = u8::try_from(ca_bytes.len()).map_err(|_| "CA_ID_TOO_LONG")?;
+    let mut out = Vec::with_capacity(27 + 1 + ca_bytes.len() + 2 + 8 + 8);
+    out.extend_from_slice(MTC_LANDMARK_ALLOC_AUTH_LABEL);
+    out.push(ca_len);
+    out.extend_from_slice(ca_bytes);
+    out.extend_from_slice(&log_number.to_be_bytes());
+    out.extend_from_slice(&tree_size.to_be_bytes());
+    out.extend_from_slice(&checkpoint_timestamp_unix.to_be_bytes());
+    Ok(out)
+}
+
 /// Encodes the canonical binary message signed by the Track's MTC CA Cosigner over
-/// `(ca_id, issued_at_unix, expires_at_unix, current_log_number, revoked_serials, retired_ranges)` (`M04`).
+/// `(ca_id, issued_at_unix, expires_at_unix, current_log_number, revoked_serials, retired_ranges, active_landmarks)` (`M04`, `S1`).
 pub fn encode_mtc_revocation_status_signing_payload(
     ca_id: &TrustAnchorId,
     issued_at_unix: u64,
@@ -2297,6 +2320,7 @@ pub fn encode_mtc_revocation_status_signing_payload(
     current_log_number: u16,
     revoked_serials: &[u64],
     retired_ranges: &[RevokedSerialRange],
+    active_landmarks: &[TrustedLandmarkSubtree],
 ) -> Result<Vec<u8>, String> {
     if expires_at_unix < issued_at_unix {
         return Err("INVALID_MTC_REVOCATION_STATUS_WINDOW".into());
@@ -2307,8 +2331,20 @@ pub fn encode_mtc_revocation_status_signing_payload(
         u32::try_from(revoked_serials.len()).map_err(|_| "TOO_MANY_MTC_REVOKED_SERIALS")?;
     let ret_len =
         u32::try_from(retired_ranges.len()).map_err(|_| "TOO_MANY_MTC_RETIRED_RANGES")?;
+    let lm_len =
+        u32::try_from(active_landmarks.len()).map_err(|_| "TOO_MANY_MTC_ACTIVE_LANDMARKS")?;
     let mut out = Vec::with_capacity(
-        30 + 1 + ca_bytes.len() + 8 + 8 + 2 + 4 + revoked_serials.len() * 8 + 4 + retired_ranges.len() * 16,
+        30 + 1
+            + ca_bytes.len()
+            + 8
+            + 8
+            + 2
+            + 4
+            + revoked_serials.len() * 8
+            + 4
+            + retired_ranges.len() * 16
+            + 4
+            + active_landmarks.len() * 66,
     );
     out.extend_from_slice(MTC_REVOCATION_STATUS_SIG_LABEL);
     out.push(ca_len);
@@ -2325,11 +2361,20 @@ pub fn encode_mtc_revocation_status_signing_payload(
         out.extend_from_slice(&r.start_inclusive.to_be_bytes());
         out.extend_from_slice(&r.end_inclusive.to_be_bytes());
     }
+    out.extend_from_slice(&lm_len.to_be_bytes());
+    for lm in active_landmarks {
+        out.extend_from_slice(&lm.log_number.to_be_bytes());
+        out.extend_from_slice(&lm.landmark_number.to_be_bytes());
+        out.extend_from_slice(&lm.start.to_be_bytes());
+        out.extend_from_slice(&lm.end.to_be_bytes());
+        out.extend_from_slice(&lm.subtree_hash);
+        out.extend_from_slice(&lm.expiry_unix.to_be_bytes());
+    }
     Ok(out)
 }
 
-/// Verifies a CA-signed MTC revocation status payload under `(cosigner_alg, ca_cosigner_pk)`
-/// and enforces the freshness window `[issued_at_unix - skew, expires_at_unix]` at `now_unix` (`M04`).
+/// Verifies a CA-signed MTC revocation & active-landmark status payload under `(cosigner_alg, ca_cosigner_pk)`
+/// and enforces the freshness window `[issued_at_unix - skew, expires_at_unix]` at `now_unix` (`M04`, `S1`).
 #[allow(clippy::too_many_arguments)]
 pub fn verify_mtc_revocation_status_signature(
     ca_id: &TrustAnchorId,
@@ -2340,6 +2385,7 @@ pub fn verify_mtc_revocation_status_signature(
     current_log_number: u16,
     revoked_serials: &[u64],
     retired_ranges: &[RevokedSerialRange],
+    active_landmarks: &[TrustedLandmarkSubtree],
     signature_bytes: &[u8],
     now_unix: u64,
 ) -> Result<(), String> {
@@ -2357,6 +2403,7 @@ pub fn verify_mtc_revocation_status_signature(
         current_log_number,
         revoked_serials,
         retired_ranges,
+        active_landmarks,
     )?;
     verify_raw_cosigner_sig(cosigner_alg, ca_cosigner_pk, &msg, signature_bytes)
 }

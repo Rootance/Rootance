@@ -766,6 +766,12 @@ fn test_wave4_acme_mtc_standalone_202_landmark_200_mirror_pull_and_free_revoke()
     let status_expires = cos_json["statusExpiresAtUnix"].as_u64().unwrap();
     let cur_log_no = cos_json["currentLogNumber"].as_u64().unwrap() as u16;
     let status_sig = hex::decode(cos_json["statusSignatureHex"].as_str().unwrap()).unwrap();
+    let status_landmarks =
+        crate::mtc_plants::TrustedLandmarkSubtree::vec_from_json(&cos_json).unwrap();
+    assert!(
+        !status_landmarks.is_empty(),
+        "activeLandmarkSubtrees must include promoted landmark"
+    );
     let ca_parsed = crate::mtc_plants::parse_unsigned_mtc_ca_certificate_der(&ca_der).unwrap();
     crate::mtc_plants::verify_mtc_revocation_status_signature(
         &ca_parsed.ca_id,
@@ -776,10 +782,74 @@ fn test_wave4_acme_mtc_standalone_202_landmark_200_mirror_pull_and_free_revoke()
         cur_log_no,
         &rev_list,
         &[],
+        &status_landmarks,
         &status_sig,
         now_rev,
     )
     .expect("CA-signed MTC revocation status feed must verify");
+
+    // `S1` regression: tampering with `expiryUnix` or injecting an unauthenticated subtree into
+    // `activeLandmarkSubtrees` MUST invalidate the CA revocation-status signature!
+    let mut forged_expiry_lms = status_landmarks.clone();
+    forged_expiry_lms[0].expiry_unix = forged_expiry_lms[0].expiry_unix.saturating_add(86_400);
+    assert!(
+        crate::mtc_plants::verify_mtc_revocation_status_signature(
+            &ca_parsed.ca_id,
+            ca_parsed.cosigner_alg,
+            &ca_parsed.cosigner_public_key,
+            status_issued,
+            status_expires,
+            cur_log_no,
+            &rev_list,
+            &[],
+            &forged_expiry_lms,
+            &status_sig,
+            now_rev,
+        )
+        .is_err(),
+        "forged landmark expiryUnix must fail CA signature check (`S1`)"
+    );
+    let mut injected_lms = status_landmarks.clone();
+    injected_lms.push(crate::mtc_plants::TrustedLandmarkSubtree {
+        log_number: cur_log_no,
+        landmark_number: 99,
+        start: 0,
+        end: 1,
+        subtree_hash: [0xAB; 32],
+        expiry_unix: status_expires + 10_000,
+    });
+    assert!(
+        crate::mtc_plants::verify_mtc_revocation_status_signature(
+            &ca_parsed.ca_id,
+            ca_parsed.cosigner_alg,
+            &ca_parsed.cosigner_public_key,
+            status_issued,
+            status_expires,
+            cur_log_no,
+            &rev_list,
+            &[],
+            &injected_lms,
+            &status_sig,
+            now_rev,
+        )
+        .is_err(),
+        "injected non-landmark subtree must fail CA signature check (`S1`)"
+    );
+    let mut ctx_require_rev = crate::mtc_plants::MtcVerifierContext::from_ca_certificate_der(
+        &ca_der,
+        MtcCaTrack::TrackAPublicWebPki,
+        crate::mtc_plants::MtcCosignerPolicy::track_a_cqrp(),
+        MtcCaTrack::TrackAPublicWebPki.default_max_lifetime_secs(),
+        crate::mtc_plants::TrustedCosignerKey::mirrors_from_json(&cos_json).unwrap(),
+        status_landmarks,
+        vec![],
+    )
+    .unwrap();
+    ctx_require_rev.set_require_fresh_revocation_status(true);
+    assert_eq!(
+        verify_mtc_certificate(&lm_der, &ctx_require_rev, now_rev),
+        Err(MtcVerifyError::RevocationStatusMissing)
+    );
 
     let (c_crl, _, crl_pem_bytes) = http_req("GET", "/pki/crl.pem", "application/x-pem-file", b"");
     assert_eq!(c_crl, 200);
@@ -889,4 +959,361 @@ fn test_mtc_dual_track_atomic_rollback_and_ledger_undo_restores_max_not_after() 
         crate::mtc_plants::cert_smt_key(&[0xAA; 20], &s8),
         "8-byte MTC serials must isolate from 20B ICA SKI (`M10`)"
     );
+}
+
+#[test]
+fn test_stage1_concurrent_mtc_finalize_singleflight_and_offline_mirror_revoke() {
+    use crate::mtc_plants::{verify_mtc_certificate, MtcAuthMode, MtcCaTrack};
+    use crate::x509::{encode_spki_ml_dsa_65, from_pem};
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use fips204::traits::Signer;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha20Rng;
+    use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Barrier, Mutex,
+    };
+    use std::time::{Duration, Instant};
+
+    let http01_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http01_port = http01_listener.local_addr().unwrap().port();
+    http01_listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let token_map: Arc<Mutex<BTreeMap<String, String>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    {
+        let stop = Arc::clone(&stop);
+        let token_map = Arc::clone(&token_map);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match http01_listener.accept() {
+                    Ok((mut conn, _)) => {
+                        let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 1024];
+                        let n = conn.read(&mut buf).unwrap_or(0);
+                        let req_s = String::from_utf8_lossy(&buf[..n]);
+                        let tok = req_s
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .and_then(|p| p.strip_prefix("/.well-known/acme-challenge/"))
+                            .unwrap_or("");
+                        let body = token_map
+                            .lock()
+                            .unwrap()
+                            .get(tok)
+                            .cloned()
+                            .unwrap_or_default();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = conn.write_all(resp.as_bytes());
+                        let _ = conn.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+
+    let (gw_addr, shared_st) =
+        start_cached_test_qtn_acme_cluster("127.0.0.1:0", http01_port, 0, false);
+    let base_url = format!("http://{}", gw_addr);
+    shared_st.lock().unwrap().config.dns_resolver = None;
+
+    let http_req = move |method: &str, path: &str, ctype: &str, body: &[u8]| -> (u16, String, Vec<u8>) {
+        let mut s = TcpStream::connect(gw_addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let req = format!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            method, path, gw_addr, ctype, body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        s.write_all(body).unwrap();
+        s.flush().unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).unwrap();
+        let split_idx = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let hdrs = String::from_utf8_lossy(&raw[..split_idx]).into_owned();
+        let resp_body = raw[split_idx + 4..].to_vec();
+        let code: u16 = hdrs
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (code, hdrs, resp_body)
+    };
+    let get_nonce = move || -> String {
+        let (code, hdrs, _) = http_req("HEAD", "/acme/new-nonce", "text/plain", b"");
+        assert!(code == 200 || code == 204);
+        hdrs.lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("replay-nonce").then(|| v.trim().to_string())
+            })
+            .unwrap()
+    };
+
+    let mut rng = ChaCha20Rng::seed_from_u64(0xC1_51_52_54);
+    let (acct_pk, acct_sk) = keygen_ml_dsa_65(&mut rng);
+    let acct_sk = Arc::new(acct_sk);
+    let pub_b64 = URL_SAFE_NO_PAD.encode(acct_pk.into_bytes());
+    let jwk = serde_json::json!({ "kty": "AKP", "alg": "ML-DSA-65", "pub": pub_b64 });
+    let base_url_for_sign = base_url.clone();
+    let acct_sk_for_sign = Arc::clone(&acct_sk);
+    let sign_jws = move |path: &str, kid: Option<&str>, payload_json: Option<&str>| -> Vec<u8> {
+        let nonce = get_nonce();
+        let url = format!("{}{}", base_url_for_sign, path);
+        let prot = match kid {
+            Some(k) => serde_json::json!({ "alg": "ML-DSA-65", "kid": k, "nonce": nonce, "url": url }),
+            None => serde_json::json!({ "alg": "ML-DSA-65", "jwk": jwk, "nonce": nonce, "url": url }),
+        };
+        let prot_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&prot).unwrap());
+        let pay_b64 = payload_json
+            .map(|p| URL_SAFE_NO_PAD.encode(p.as_bytes()))
+            .unwrap_or_default();
+        let input = format!("{}.{}", prot_b64, pay_b64);
+        let sig = acct_sk_for_sign.try_sign(input.as_bytes(), b"").unwrap();
+        serde_json::to_vec(&serde_json::json!({
+            "protected": prot_b64,
+            "payload": pay_b64,
+            "signature": URL_SAFE_NO_PAD.encode(sig),
+        }))
+        .unwrap()
+    };
+
+    let (code, hdrs, _) = http_req(
+        "POST",
+        "/acme/new-account",
+        "application/jose+json",
+        &sign_jws("/acme/new-account", None, Some(r#"{"termsOfServiceAgreed":true}"#)),
+    );
+    assert_eq!(code, 201);
+    let kid = hdrs
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("location").then(|| v.trim().to_string())
+        })
+        .unwrap();
+    let thumbprint = shared_st
+        .lock()
+        .unwrap()
+        .accounts
+        .values()
+        .next()
+        .unwrap()
+        .thumbprint
+        .clone();
+
+    let der_tlv = |tag: u8, content: &[u8]| -> Vec<u8> {
+        let mut out = vec![tag];
+        let len = content.len();
+        if len < 0x80 {
+            out.push(len as u8);
+        } else if len <= 0xff {
+            out.extend_from_slice(&[0x81, len as u8]);
+        } else {
+            out.extend_from_slice(&[0x82, (len >> 8) as u8, len as u8]);
+        }
+        out.extend_from_slice(content);
+        out
+    };
+
+    // Prepare 4 ready MTC orders and pre-sign their finalize JWS payloads so all 4 fire simultaneously!
+    let mut prepared_finalizes: Vec<(String, Vec<u8>)> = Vec::new();
+    for i in 0..4 {
+        let domain = format!("conc-{i}.qtn.example");
+        let ord_payload = format!(
+            r#"{{"profile":"mtc","identifiers":[{{"type":"dns","value":"{domain}"}}]}}"#
+        );
+        let (c_ord, _, ord_body) = http_req(
+            "POST",
+            "/acme/new-order",
+            "application/jose+json",
+            &sign_jws("/acme/new-order", Some(&kid), Some(&ord_payload)),
+        );
+        assert_eq!(c_ord, 201);
+        let ord_v: serde_json::Value = serde_json::from_slice(&ord_body).unwrap();
+        let authz_path = ord_v["authorizations"][0]
+            .as_str()
+            .unwrap()
+            .strip_prefix(&base_url)
+            .unwrap()
+            .to_string();
+        let finalize_path = ord_v["finalize"]
+            .as_str()
+            .unwrap()
+            .strip_prefix(&base_url)
+            .unwrap()
+            .to_string();
+        let (_, _, az_body) = http_req(
+            "POST",
+            &authz_path,
+            "application/jose+json",
+            &sign_jws(&authz_path, Some(&kid), None),
+        );
+        let az_v: serde_json::Value = serde_json::from_slice(&az_body).unwrap();
+        let chall = az_v["challenges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["type"] == "http-01")
+            .unwrap();
+        let chall_path = chall["url"]
+            .as_str()
+            .unwrap()
+            .strip_prefix(&base_url)
+            .unwrap()
+            .to_string();
+        let token = chall["token"].as_str().unwrap().to_string();
+        token_map
+            .lock()
+            .unwrap()
+            .insert(token.clone(), format!("{token}.{thumbprint}"));
+        let (c_ch, _, _) = http_req(
+            "POST",
+            &chall_path,
+            "application/jose+json",
+            &sign_jws(&chall_path, Some(&kid), Some("{}")),
+        );
+        assert_eq!(c_ch, 200);
+
+        let (leaf_pk, leaf_sk) = keygen_ml_dsa_65(&mut rng);
+        let spki = encode_spki_ml_dsa_65(&leaf_pk.into_bytes());
+        let mut atv = vec![0x06, 0x03, 0x55, 0x04, 0x03];
+        atv.extend_from_slice(&der_tlv(0x0c, domain.as_bytes()));
+        let subject = der_tlv(0x30, &der_tlv(0x31, &der_tlv(0x30, &atv)));
+        let mut cri_body = vec![0x02, 0x01, 0x00];
+        cri_body.extend_from_slice(&subject);
+        cri_body.extend_from_slice(&spki);
+        let san_val = der_tlv(0x30, &der_tlv(0x82, domain.as_bytes()));
+        let mut ext = vec![0x06, 0x03, 0x55, 0x1d, 0x11];
+        ext.extend_from_slice(&der_tlv(0x04, &san_val));
+        let exts = der_tlv(0x30, &der_tlv(0x30, &ext));
+        let mut attr = vec![0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x0e];
+        attr.extend_from_slice(&der_tlv(0x31, &exts));
+        cri_body.extend_from_slice(&der_tlv(0xa0, &der_tlv(0x30, &attr)));
+        let cri = der_tlv(0x30, &cri_body);
+        let csr_sig = leaf_sk.try_sign(&cri, b"").unwrap();
+        let mut sig_bs = vec![0x00];
+        sig_bs.extend_from_slice(&csr_sig);
+        let mut csr_body = cri;
+        csr_body.extend_from_slice(&[0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12]);
+        csr_body.extend_from_slice(&der_tlv(0x03, &sig_bs));
+        let csr_der = der_tlv(0x30, &csr_body);
+        let fin_payload = format!(r#"{{"csr":"{}"}}"#, URL_SAFE_NO_PAD.encode(&csr_der));
+        let jws_bytes = sign_jws(&finalize_path, Some(&kid), Some(&fin_payload));
+        prepared_finalizes.push((finalize_path, jws_bytes));
+    }
+
+    // `C1`: Fire all 4 `POST /acme/finalize/{id}` concurrently; zero 500s allowed!
+    let barrier = Arc::new(Barrier::new(prepared_finalizes.len()));
+    let mut handles = Vec::new();
+    for (fin_path, jws_bytes) in prepared_finalizes {
+        let bar = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            bar.wait();
+            http_req("POST", &fin_path, "application/jose+json", &jws_bytes)
+        }));
+    }
+    let mut cert_paths = Vec::new();
+    for h in handles {
+        let (c_fin, _, fin_body) = h.join().unwrap();
+        assert_eq!(
+            c_fin,
+            200,
+            "concurrent finalize livelocked (`C1`): {}",
+            String::from_utf8_lossy(&fin_body)
+        );
+        let v: serde_json::Value = serde_json::from_slice(&fin_body).unwrap();
+        cert_paths.push(
+            v["certificate"]
+                .as_str()
+                .unwrap()
+                .strip_prefix(&base_url)
+                .unwrap()
+                .to_string(),
+        );
+    }
+
+    // Verify all 4 issued Standalone MTCs pass 12-step verification!
+    let now_unix = crate::time_util::unix_now_secs();
+    let ctx = shared_st
+        .lock()
+        .unwrap()
+        .build_mtc_verifier_context(MtcCaTrack::TrackAPublicWebPki, now_unix)
+        .unwrap();
+    let mut first_cert_der = Vec::new();
+    for cp in &cert_paths {
+        let (c_cert, _, pem_bytes) = http_req(
+            "POST",
+            cp,
+            "application/jose+json",
+            &sign_jws(cp, Some(&kid), None),
+        );
+        assert_eq!(c_cert, 200);
+        let (_, der) = from_pem(&String::from_utf8(pem_bytes).unwrap()).unwrap();
+        let verified = verify_mtc_certificate(&der, &ctx, now_unix).unwrap();
+        assert!(matches!(verified.auth_mode, MtcAuthMode::StandaloneCosigned { .. }));
+        if first_cert_der.is_empty() {
+            first_cert_der = der;
+        }
+    }
+
+    // `S4`: Unauthenticated `GET /acme/cert/{id}/landmark` MUST NOT allocate from `active_nonces`!
+    let lm_path = format!("{}/landmark", cert_paths[0]);
+    let nonces_before = shared_st.lock().unwrap().active_nonces.len();
+    let (c_lm_get, lm_get_hdrs, _) = http_req("GET", &lm_path, "text/plain", b"");
+    assert_eq!(c_lm_get, 202);
+    assert!(
+        !lm_get_hdrs.to_ascii_lowercase().contains("replay-nonce:"),
+        "unauthenticated GET /landmark must not issue Replay-Nonce (`S4`)"
+    );
+    assert_eq!(shared_st.lock().unwrap().active_nonces.len(), nonces_before);
+
+    // `R2`: Break external mirror reachability and verify `POST /acme/revoke-cert` still succeeds
+    // immediately at `0 Gas` without blocking on Mirror Cosigner I/O!
+    let saved_mirrors = {
+        let mut st = shared_st.lock().unwrap();
+        let orig = st.mtc_mirrors.clone();
+        for m in &mut st.mtc_mirrors {
+            m.rpc_addr = "127.0.0.1:1".parse().unwrap();
+        }
+        orig
+    };
+    let rev_payload = serde_json::to_string(&serde_json::json!({
+        "certificate": URL_SAFE_NO_PAD.encode(&first_cert_der),
+        "reason": 1,
+    }))
+    .unwrap();
+    let rev_jws = sign_jws("/acme/revoke-cert", Some(&kid), Some(&rev_payload));
+    let t0 = Instant::now();
+    let (c_rev, _, rev_body) = http_req("POST", "/acme/revoke-cert", "application/jose+json", &rev_jws);
+    let rev_elapsed = t0.elapsed();
+    shared_st.lock().unwrap().mtc_mirrors = saved_mirrors;
+    assert_eq!(
+        c_rev,
+        200,
+        "revoke-cert failed while mirrors offline (`R2`): {}",
+        String::from_utf8_lossy(&rev_body)
+    );
+    assert!(
+        rev_elapsed < Duration::from_secs(2),
+        "revoke-cert took {:?} despite zero mirror dependency",
+        rev_elapsed
+    );
+
+    stop.store(true, Ordering::Relaxed);
 }

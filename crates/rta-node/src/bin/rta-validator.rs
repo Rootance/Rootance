@@ -85,7 +85,15 @@ OPTIONS:
   -h, --help                       Show this help message
 ";
 
-fn load_mtc_trust(path: &str) -> Result<rta_core::mtc_plants::MtcVerifierContext, String> {
+fn load_mtc_trust(
+    path: &str,
+) -> Result<
+    (
+        rta_core::mtc_plants::MtcVerifierContext,
+        rta_node::storage_engine::MtcValidatorLandmarkPolicy,
+    ),
+    String,
+> {
     use rta_core::mtc_plants::{
         MtcCaTrack, MtcCosignerPolicy, MtcVerifierContext, TrustedCosignerKey,
     };
@@ -105,7 +113,18 @@ fn load_mtc_trust(path: &str) -> Result<rta_core::mtc_plants::MtcVerifierContext
     let der = hex::decode(doc["caDerHex"].as_str().ok_or("missing caDerHex")?)
         .map_err(|e| e.to_string())?;
     let mirrors = TrustedCosignerKey::mirrors_from_json(&doc)?;
-    MtcVerifierContext::from_ca_certificate_der(
+    let operator_token = doc["operatorToken"]
+        .as_str()
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("QTN_MTC_OPERATOR_TOKEN")
+                .ok()
+                .or_else(|| std::env::var("QTN_OPERATOR_TOKEN").ok())
+                .filter(|s| !s.is_empty())
+        });
+    let min_landmark_interval_secs = doc["minLandmarkIntervalSecs"].as_u64().unwrap_or(0);
+    let ctx = MtcVerifierContext::from_ca_certificate_der(
         &der,
         track,
         policy,
@@ -113,7 +132,14 @@ fn load_mtc_trust(path: &str) -> Result<rta_core::mtc_plants::MtcVerifierContext
         mirrors,
         vec![],
         vec![],
-    )
+    )?;
+    Ok((
+        ctx,
+        rta_node::storage_engine::MtcValidatorLandmarkPolicy {
+            operator_token,
+            min_landmark_interval_secs,
+        },
+    ))
 }
 
 fn parse_seed_hex(hex_str: &str) -> Result<Zeroizing<[u8; 32]>, String> {
@@ -219,7 +245,7 @@ fn main() {
                 return;
             }
             "--mtc-trust" => {
-                let ctx = args
+                let (ctx, lm_policy) = args
                     .get(idx + 1)
                     .ok_or_else(|| "missing file".to_string())
                     .and_then(|p| load_mtc_trust(p))
@@ -227,7 +253,7 @@ fn main() {
                         eprintln!("invalid --mtc-trust file: {e}");
                         std::process::exit(2)
                     });
-                if mtc_trust.insert(ctx.track, ctx).is_some() {
+                if mtc_trust.insert(ctx.track, (ctx, lm_policy)).is_some() {
                     eprintln!("duplicate --mtc-trust track");
                     std::process::exit(2)
                 }
@@ -676,8 +702,8 @@ fn main() {
             std::process::exit(1);
         });
 
-        for ctx in mtc_trust.into_values() {
-            store.pin_mtc_cosigners(ctx);
+        for (ctx, lm_policy) in mtc_trust.into_values() {
+            store.pin_mtc_cosigners_with_policy(ctx, lm_policy);
         }
         store.check_genesis(&genesis_digest_bytes,&genesis_chain.export_genesis_static_anchor())
             .unwrap_or_else(|e|{eprintln!("refusing validator directory: {e}");std::process::exit(1)});
