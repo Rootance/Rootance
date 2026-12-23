@@ -730,46 +730,6 @@ impl Chain {
         delta.validate_app_keys()?;
         let prev_mtc_logs_full =
             (!delta.mtc_lifecycle_ops.is_empty()).then(|| self.cert_registry.mtc_logs.clone());
-        for op in &delta.mtc_lifecycle_ops {
-            match op {
-                crate::mtc_plants::tiled_log::MtcLifecycleOp::RotateLog {
-                    track,
-                    new_log_number,
-                    post_historical_digest,
-                } => {
-                    let actual_new = self.cert_registry.mtc_logs.rotate_to_next_log(*track)?;
-                    if actual_new != *new_log_number
-                        || self.cert_registry.mtc_logs.historical_generations_digest()
-                            != **post_historical_digest
-                    {
-                        if let Some(full) = prev_mtc_logs_full {
-                            self.cert_registry.mtc_logs = full;
-                        }
-                        return Err("MTC_DELTA_ROTATE_DIGEST_MISMATCH".into());
-                    }
-                }
-                crate::mtc_plants::tiled_log::MtcLifecycleOp::PruneExpiredLogs {
-                    track,
-                    cutoff_unix_secs,
-                    pruned_logs,
-                    post_historical_digest,
-                } => {
-                    let actual_pruned = self
-                        .cert_registry
-                        .mtc_logs
-                        .stage_prune_expired_logs(*track, *cutoff_unix_secs)?;
-                    if &actual_pruned != pruned_logs
-                        || self.cert_registry.mtc_logs.historical_generations_digest()
-                            != **post_historical_digest
-                    {
-                        if let Some(full) = prev_mtc_logs_full {
-                            self.cert_registry.mtc_logs = full;
-                        }
-                        return Err("MTC_DELTA_PRUNE_DIGEST_MISMATCH".into());
-                    }
-                }
-            }
-        }
         let mut track_a_batch = Vec::new();
         let mut track_b_batch = Vec::new();
         for (track, entry) in &delta.appended_mtc_entries {
@@ -778,11 +738,38 @@ impl Chain {
                 MtcCaTrack::TrackBSovereignAgent => track_b_batch.push(entry.clone()),
             }
         }
-        let (_, _, mtc_undo) = match self
-            .cert_registry
-            .mtc_logs
-            .append_dual_track_atomic_reversible(&track_a_batch, &track_b_batch)
-        {
+        let logs = &mut self.cert_registry.mtc_logs;
+        let applied = (|| -> Result<_, String> {
+            for op in &delta.mtc_lifecycle_ops {
+                match op {
+                    crate::mtc_plants::tiled_log::MtcLifecycleOp::RotateLog {
+                        track,
+                        new_log_number,
+                        post_historical_digest,
+                    } => {
+                        if logs.rotate_to_next_log(*track)? != *new_log_number
+                            || logs.historical_generations_digest() != **post_historical_digest
+                        {
+                            return Err("MTC_DELTA_ROTATE_DIGEST_MISMATCH".into());
+                        }
+                    }
+                    crate::mtc_plants::tiled_log::MtcLifecycleOp::PruneExpiredLogs {
+                        track,
+                        cutoff_unix_secs,
+                        pruned_logs,
+                        post_historical_digest,
+                    } => {
+                        if &logs.stage_prune_expired_logs(*track, *cutoff_unix_secs)? != pruned_logs
+                            || logs.historical_generations_digest() != **post_historical_digest
+                        {
+                            return Err("MTC_DELTA_PRUNE_DIGEST_MISMATCH".into());
+                        }
+                    }
+                }
+            }
+            logs.append_dual_track_atomic_reversible(&track_a_batch, &track_b_batch)
+        })();
+        let (_, _, mtc_undo) = match applied {
             Ok(v) => v,
             Err(e) => {
                 if let Some(full) = prev_mtc_logs_full {

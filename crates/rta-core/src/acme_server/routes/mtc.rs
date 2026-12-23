@@ -651,11 +651,13 @@ pub(in crate::acme_server) fn by_track(
                 write_http_response(stream, 403, "Forbidden", "application/json", &[], &body);
                 return;
             }
+            // A future cutoff would retire unexpired generations and drop live ACME state.
+            let now_unix = unix_now_secs();
             let cutoff_unix = req
                 .query
                 .get("cutoff_unix")
                 .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or_else(unix_now_secs);
+                .map_or(now_unix, |v| v.min(now_unix));
             match st.prune_expired_mtc_logs_via_block(track, cutoff_unix) {
                 Ok(pruned) => {
                     let body = serde_json::to_vec_pretty(&json!({

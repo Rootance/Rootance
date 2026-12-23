@@ -1509,7 +1509,10 @@ pub fn start_gateway_with_config(
                 }
             }
             let _guard = ConnGuard(Arc::clone(&ctr));
-            handle_http_connection(stream, st_weak.clone(), Arc::clone(&vw), Arc::clone(&stp));
+            // A panicking request must not shrink the fixed pool.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handle_http_connection(stream, st_weak.clone(), Arc::clone(&vw), Arc::clone(&stp))
+            }));
         });
     }
 
@@ -1628,6 +1631,32 @@ pub fn start_gateway_with_config(
                         }
                     } else {
                         st.mtc_last_landmark_unix.insert(track, now_unix);
+                    }
+                    // Rotation can leave leaves without a Landmark, so drain those generations too.
+                    let current = st.chain.cert_registry.mtc_logs.current_log_number(track);
+                    let draining: Vec<u16> = st
+                        .chain
+                        .cert_registry
+                        .mtc_logs
+                        .active_logs(track)
+                        .filter_map(|(&no, log)| {
+                            (no != current && log.tree_size() > log.landmarks.latest_tree_size())
+                                .then_some(no)
+                        })
+                        .collect();
+                    for log_number in draining {
+                        let (guard, ready) = ensure_checkpoint(
+                            &sched_arc,
+                            st,
+                            CheckpointFor::LandmarkLog { track, log_number },
+                            now_unix,
+                        );
+                        st = guard;
+                        if let Ok(Some(_)) = ready.and_then(|_| {
+                            st.advance_mtc_landmark_for_log(track, log_number, now_unix)
+                        }) {
+                            advanced_any = true;
+                        }
                     }
                     let max_gen = st.config.mtc_max_entries_per_generation;
                     if max_gen > 0 {

@@ -1112,7 +1112,8 @@ impl MtcMirrorCosignerDaemon {
                     }
                 }
                 let _guard = WorkerGuard(Arc::clone(&worker_ctr));
-                handler(stream);
+                // A panicking request must not shrink the fixed pool.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(stream)));
             });
         }
 

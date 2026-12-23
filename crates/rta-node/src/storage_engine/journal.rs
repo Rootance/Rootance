@@ -371,9 +371,14 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         now_unix: u64,
     ) -> Result<Vec<u16>, String> {
         self.check_not_poisoned()?;
-        let pruned = self.mtc_store.prune_expired_logs(track, now_unix)?;
+        let pruned = self
+            .mtc_store
+            .inner_mut()
+            .stage_prune_expired_logs(track, now_unix)?;
         if !pruned.is_empty() {
             self.persist_mtc_aux_metadata().await?;
+            // Delete retired tiles only once the anchor that retires them is durable.
+            self.mtc_store.inner().sweep_retired_directories();
         }
         Ok(pruned)
     }

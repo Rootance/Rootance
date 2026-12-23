@@ -99,7 +99,7 @@ $$\text{serial} = (\text{log\_number} \ll 48) \;\mid\; \text{leaf\_index} \quad 
 - 任何普通对象存储（S3 / R2）、Nginx 或静态 CDN 都能以接近零成本镜像全网证书透明树。
 - **多机磁盘瓦片持久化与 `O(Δ)` 零拷贝回滚**：在多机 `rta-validator` 节点中，内存链以 `frontier_only` 模式运行（内存仅保留 `O(log N)` 前沿哈希），完整叶子条目与高度-8 瓦片全部直落 `StorageEngine.mtc_tiles`（`MtcTiledLogStore`），配合投机批 `O(Δ)` 回滚与多机显式检查点发布接口（`POST /rpc/mtc/{track}/publish-checkpoint`）。
 
-验证者发布检查点前，运营者需用 `rta-validator --mtc-trust FILE` 为每条轨道指定本地可信 JSON 文件。文件包含 `track`（`track-a` 或 `track-b`）、`caDerHex`（CA 证书 DER 的十六进制编码）和与 `cosigners.json` 同格式的 `mirrorCosigners` 数组。请通过独立渠道核实这些密钥和机构归属。未配置的轨道拒绝外部发布。请求晋升地标（`?landmark=1`）时还须携带运营者 Bearer 令牌或由该轨道 CA 共签者签署 `"QTN-MTC-LANDMARK-ALLOC-V1\n\0"` 的 `X-RTA-MTC-Landmark-Sig` 请求头并遵守最小地标间隔；同时 CA 和各见证者必须对同一个日志、树大小和根签名。按去除首尾空白并转为小写的机构名去重，A 轨至少两家，B 轨至少一家。
+验证者发布检查点前，运营者需用 `rta-validator --mtc-trust FILE` 为每条轨道指定本地可信 JSON 文件。文件包含 `track`（`track-a` 或 `track-b`）、`caDerHex`（CA 证书 DER 的十六进制编码）和与 `cosigners.json` 同格式的 `mirrorCosigners` 数组。请通过独立渠道核实这些密钥和机构归属。未配置的轨道拒绝外部发布。请求晋升地标（`?landmark=1`）时还须携带运营者 Bearer 令牌或由该轨道 CA 共签者签署 `"QTN-MTC-LANDMARK-ALLOC-V1\n\0"` 的 `X-RTA-MTC-Landmark-Sig` 请求头；同时 CA 和各见证者必须对同一个日志、树大小和根签名。文件还可设置 `operatorToken`（未设置时读取环境变量 `QTN_MTC_OPERATOR_TOKEN` 或 `QTN_OPERATOR_TOKEN`）和 `minLandmarkIntervalSecs`（两次外部晋升的最小间隔秒数，默认 0 表示不限制）。按去除首尾空白并转为小写的机构名去重，A 轨至少两家，B 轨至少一家。
 
 发布检查点时，验证者根据前后树大小重算覆盖区间，分别核验整树和每个非空覆盖子树的 CA 与独立镜像会签。各组签名按共签者 ID 严格升序排列。覆盖子树的签名时间戳为零，空区间不得附签名。整树见证时间与 CA 时间最多相差 300 秒。
 

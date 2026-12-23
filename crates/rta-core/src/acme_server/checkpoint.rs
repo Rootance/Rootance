@@ -526,7 +526,11 @@ impl AcmeGatewayState {
             .cloned()
             .ok_or_else(|| format!("missing pending_settled_mtc_orders entry for '{order_id}'"))?;
 
-        if self.fail_next_mtc_post_settle_step.take() == Some("checkpoint") {
+        if self
+            .fail_next_mtc_post_settle_step
+            .take_if(|s| *s == "checkpoint")
+            .is_some()
+        {
             return Err("INJECTED_POST_SETTLEMENT_CHECKPOINT_FAILURE".into());
         }
 
@@ -574,7 +578,11 @@ impl AcmeGatewayState {
             .ok_or("settled MTC log generation not found")?
             .build_inclusion_proof(cov_sub.start, cov_sub.end, prog.index)?;
 
-        if self.fail_next_mtc_post_settle_step.take() == Some("assemble") {
+        if self
+            .fail_next_mtc_post_settle_step
+            .take_if(|s| *s == "assemble")
+            .is_some()
+        {
             return Err("INJECTED_POST_SETTLEMENT_ASSEMBLE_FAILURE".into());
         }
 
@@ -734,6 +742,21 @@ pub(super) fn ensure_checkpoint<'a>(
     std::sync::MutexGuard<'a, AcmeGatewayState>,
     Result<(), String>,
 ) {
+    // Landmark targets only need the tree as it stood on entry. Chasing the newest leaf would
+    // never converge while issuance keeps appending during mirror I/O.
+    let goal = match target {
+        CheckpointFor::Landmark(track) => {
+            let log = st.chain.cert_registry.mtc_logs.current_log(track);
+            Some((track, log.log_number, log.tree_size()))
+        }
+        CheckpointFor::LandmarkLog { track, log_number } => st
+            .chain
+            .cert_registry
+            .mtc_logs
+            .log(track, log_number)
+            .map(|log| (track, log_number, log.tree_size())),
+        CheckpointFor::Order(_) | CheckpointFor::LeafIndex { .. } => None,
+    };
     loop {
         let (track, log_no, previous) = match target {
             CheckpointFor::Order(id) => {
@@ -755,18 +778,14 @@ pub(super) fn ensure_checkpoint<'a>(
                         .map(|_| p.index),
                 )
             }
-            CheckpointFor::Landmark(track) => {
-                let log = st.chain.cert_registry.mtc_logs.current_log(track);
-                if log.tree_size() <= log.latest_checkpoint.as_ref().map_or(0, |cp| cp.tree_size) {
-                    return (st, Ok(()));
-                }
-                (track, log.log_number, None)
-            }
-            CheckpointFor::LandmarkLog { track, log_number } => {
+            CheckpointFor::Landmark(_) | CheckpointFor::LandmarkLog { .. } => {
+                let Some((track, log_number, size)) = goal else {
+                    return (st, Err("missing MTC log generation".into()));
+                };
                 let Some(log) = st.chain.cert_registry.mtc_logs.log(track, log_number) else {
                     return (st, Err("missing MTC log generation".into()));
                 };
-                if log.tree_size() <= log.latest_checkpoint.as_ref().map_or(0, |cp| cp.tree_size) {
+                if log.latest_checkpoint.as_ref().map_or(0, |cp| cp.tree_size) >= size {
                     return (st, Ok(()));
                 }
                 (track, log_number, None)
@@ -847,7 +866,11 @@ pub(super) fn complete_settled_mtc_order_parallel<'a>(
             Err(format!("missing pending_settled_mtc_orders entry for '{order_id}'")),
         );
     };
-    if st.fail_next_mtc_post_settle_step.take() == Some("checkpoint") {
+    if st
+        .fail_next_mtc_post_settle_step
+        .take_if(|s| *s == "checkpoint")
+        .is_some()
+    {
         return (
             st,
             Err("INJECTED_POST_SETTLEMENT_CHECKPOINT_FAILURE".into()),
@@ -863,7 +886,11 @@ pub(super) fn complete_settled_mtc_order_parallel<'a>(
         let res = st.complete_settled_mtc_order(order_id, now_unix);
         return (st, res);
     };
-    if st.fail_next_mtc_post_settle_step.take() == Some("assemble") {
+    if st
+        .fail_next_mtc_post_settle_step
+        .take_if(|s| *s == "assemble")
+        .is_some()
+    {
         return (st, Err("INJECTED_POST_SETTLEMENT_ASSEMBLE_FAILURE".into()));
     }
     let Some(log_arc) = st

@@ -2597,7 +2597,9 @@ fn handle_http_connection(
         let Some(st_arc) = shared_state.upgrade() else {
             break;
         };
+        // Only `new-nonce` answers HEAD without a body; other HEAD replies would desync the stream.
         let allow_ka = req.client_allows_keep_alive()
+            && (req.method != "HEAD" || req.path == "/acme/new-nonce")
             && reqs_served + 1 < MAX_HTTP_KEEP_ALIVE_REQS
             && !stop_flag.load(Ordering::Relaxed);
         set_http_keep_alive_for_current_request(allow_ka);

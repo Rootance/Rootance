@@ -2735,3 +2735,130 @@ fn review_mtc_stage1_to_3_regressions() {
     gw_handle2.stop();
     let _ = std::fs::remove_dir_all(&tmp_root);
 }
+
+#[test]
+fn review_mtc_landmark_scheduler_and_operator_route_regressions() {
+    use crate::acme_server::{
+        seed_cached_test_data_dir, start_gateway_with_config, GatewayConfig,
+        DEFAULT_DEVNET_OPERATOR_TOKEN,
+    };
+    use crate::mtc_plants::{MtcCaTrack, MtcLogEntry};
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let data_dir = std::env::temp_dir().join(format!(
+        "qtn-review-mtc-drain-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    seed_cached_test_data_dir(&data_dir).unwrap();
+    let (gw_addr, shared, gw_handle) = start_gateway_with_config(GatewayConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        data_dir: Some(data_dir.clone()),
+        initial_presig_bundles: 0,
+        eager_initial_crls: false,
+        mtc_landmark_interval_secs: 1,
+        ..GatewayConfig::devnet_local()
+    })
+    .unwrap();
+    let track = MtcCaTrack::TrackAPublicWebPki;
+    let request = |method: &str, target: &str, connection: &str| -> String {
+        let mut s = TcpStream::connect(gw_addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let req = format!(
+            "{method} {target} HTTP/1.1\r\nHost: {gw_addr}\r\nAuthorization: Bearer {DEFAULT_DEVNET_OPERATOR_TOKEN}\r\nContent-Length: 0\r\nConnection: {connection}\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).unwrap();
+        String::from_utf8_lossy(&raw).into_owned()
+    };
+
+    // A Landmark request must return even while new leaves arrive during mirror I/O.
+    let append = {
+        let shared = Arc::clone(&shared);
+        move || {
+            let mut st = shared.lock().unwrap();
+            st.chain
+                .cert_registry
+                .mtc_logs
+                .append_to_current_log(track, &[MtcLogEntry::null_entry()])
+                .unwrap();
+            st.sync_mtc_http_view();
+        }
+    };
+    append();
+    let stop = Arc::new(AtomicBool::new(false));
+    let appender = std::thread::spawn({
+        let stop = Arc::clone(&stop);
+        move || {
+            while !stop.load(Ordering::Relaxed) {
+                append();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    });
+    let advanced = request("POST", "/pki/mtc/track-a/advance-landmark", "close");
+    stop.store(true, Ordering::Relaxed);
+    appender.join().unwrap();
+    assert!(advanced.starts_with("HTTP/1.1 200"), "{advanced}");
+
+    // Leaves left behind by a rotation must still receive a Landmark automatically.
+    let drained_size = {
+        let mut st = shared.lock().unwrap();
+        let logs = &mut st.chain.cert_registry.mtc_logs;
+        logs.append_to_current_log(track, &[MtcLogEntry::null_entry()])
+            .unwrap();
+        // Keep the generation unexpired so it is drained instead of pruned.
+        logs.current_log_mut(track).max_not_after_unix = crate::time_util::unix_now_secs() + 86_400;
+        let size = logs.current_log(track).tree_size();
+        assert_eq!(st.rotate_mtc_log_via_block(track).unwrap(), 2);
+        size
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let covered = shared
+            .lock()
+            .unwrap()
+            .chain
+            .cert_registry
+            .mtc_logs
+            .log(track, 1)
+            .unwrap()
+            .landmarks
+            .latest_tree_size();
+        if covered >= drained_size {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "draining generation never received a Landmark: {covered} < {drained_size}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // A future cutoff must not retire a generation that has not expired yet.
+    let pruned = request(
+        "POST",
+        "/pki/mtc/track-a/prune-expired?cutoff_unix=18000000000",
+        "close",
+    );
+    assert!(pruned.starts_with("HTTP/1.1 200"), "{pruned}");
+    assert!(pruned.contains("\"prunedLogNumbers\": []"), "{pruned}");
+
+    // A HEAD reply carries a body here, so the connection must not be reused.
+    let head = request("HEAD", "/acme/directory", "keep-alive");
+    assert!(
+        head.to_ascii_lowercase().contains("connection: close"),
+        "{head}"
+    );
+
+    gw_handle.stop();
+    let _ = std::fs::remove_dir_all(&data_dir);
+}

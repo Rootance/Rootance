@@ -39,6 +39,14 @@ impl MtcDualTrackTiledStore {
     }
 
     pub fn open_or_init(base_dir: impl AsRef<Path>, pen: u64) -> Result<Self, String> {
+        let store = Self::open_indexed(base_dir, pen)?;
+        store.sweep_retired_directories();
+        Ok(store)
+    }
+
+    /// Opens the indexed generations without deleting retired directories. The index can run ahead
+    /// of the durable snapshot after a crash mid-prune, so anchor reconciliation must run first.
+    fn open_indexed(base_dir: impl AsRef<Path>, pen: u64) -> Result<Self, String> {
         let base_dir = base_dir.as_ref().to_path_buf();
         fs::create_dir_all(&base_dir).map_err(|e| format!("CREATE_STORE_BASE_DIR_FAILED: {e}"))?;
         let index_path = base_dir.join("store_index.cbor");
@@ -120,7 +128,6 @@ impl MtcDualTrackTiledStore {
                     }
                 }
             }
-            reopened.sweep_retired_directories();
             return Ok(reopened);
         }
 
@@ -1093,8 +1100,9 @@ impl MtcDualTrackTiledStore {
         }
         let anchor: DiskDualTrackStoreAnchorCbor = cbor2::from_slice(&anchor_bytes[4..])
             .map_err(|e| format!("DECODE_MTC_DISK_ANCHOR: {e}"))?;
-        let mut store = Self::open_or_init(base_dir, anchor.pen)?;
+        let mut store = Self::open_indexed(base_dir, anchor.pen)?;
         store.apply_disk_anchor_reconcile(anchor, true)?;
+        store.sweep_retired_directories();
         Ok(Some(store))
     }
 
@@ -1148,6 +1156,21 @@ impl MtcDualTrackTiledStore {
                 }
             }
             for g in gens {
+                // A prune that never reached the snapshot has already left the index.
+                if allow_truncate && !map.contains_key(&g.log_number) {
+                    if let Some(base) = &self.base_dir {
+                        let dir = Self::generation_dir(base, track, g.log_number);
+                        if dir.join("meta.cbor").exists() {
+                            let log = MtcTiledIssuanceLog::open_from_dir_verified(
+                                dir,
+                                &track.ca_id(self.pen),
+                                track,
+                                g.log_number,
+                            )?;
+                            map.insert(g.log_number, log);
+                        }
+                    }
+                }
                 let Some(log) = map.get_mut(&g.log_number) else {
                     return Err(format!(
                         "MTC_DISK_ANCHOR_MISSING_ON_DISK_GENERATION: track={} log={}",

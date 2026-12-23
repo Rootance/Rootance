@@ -1268,4 +1268,35 @@ mod frontier_tests {
         assert_eq!(reopened.ct_commitment_root(), expected_ct_root);
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn mtc_anchor_reopen_restores_generation_dropped_by_unfinished_prune() {
+        let track = MtcCaTrack::TrackAPublicWebPki;
+        let tmp = std::env::temp_dir().join(format!(
+            "qtn-mtc-torn-prune-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut store = MtcDualTrackTiledStore::open_or_init(&tmp, QTN_DEFAULT_PEN).unwrap();
+        store
+            .append_journaled(&vec![MtcLogEntry::null_entry(); 5], &[])
+            .unwrap();
+        store.rotate_to_next_log(track).unwrap();
+        store.checkpoint_journaled_tails().unwrap();
+        let expected_ct_root = store.ct_commitment_root();
+        let anchor = store.to_disk_anchor_bytes().unwrap();
+        // Crash after the pruned index is written but before the snapshot that authorizes it.
+        assert_eq!(store.stage_prune_expired_logs(track, 1).unwrap(), vec![1]);
+        drop(store);
+
+        let reopened = MtcDualTrackTiledStore::open_and_reconcile_disk_anchor(tmp.clone(), &anchor)
+            .unwrap()
+            .expect("MTDA disk anchor should reopen disk store");
+        assert_eq!(reopened.log(track, 1).unwrap().tree_size(), 5);
+        assert_eq!(reopened.ct_commitment_root(), expected_ct_root);
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
