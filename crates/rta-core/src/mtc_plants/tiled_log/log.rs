@@ -774,6 +774,7 @@ impl MtcTiledIssuanceLog {
         if self.landmarks.latest_tree_size() > target_size {
             return Err("MTC_ROLLBACK_PAST_PUBLISHED_LANDMARK_FORBIDDEN".into());
         }
+        self.abort_deferred_wal_sync();
         if let Some(ref dir) = self.log_dir {
             let old_entry_bundles = cur_size / (MTC_TILE_WIDTH as u64);
             let new_entry_bundles = target_size / (MTC_TILE_WIDTH as u64);

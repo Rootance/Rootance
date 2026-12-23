@@ -930,7 +930,15 @@ pub(in crate::acme_server) fn finalize(
             let (guard, cp_res) =
                 ensure_checkpoint(shared_state, st, CheckpointFor::Landmark(mtc_track), now_unix);
             st = guard;
-            if cp_res.is_ok() {
+            if cp_res.is_ok()
+                && st
+                    .chain
+                    .cert_registry
+                    .mtc_logs
+                    .current_log(mtc_track)
+                    .tree_size()
+                    >= max_gen
+            {
                 let _ = st.advance_mtc_landmark(mtc_track, now_unix);
                 let _ = st.rotate_mtc_log_via_block(mtc_track);
             }

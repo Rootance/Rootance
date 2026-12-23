@@ -608,7 +608,6 @@ pub(in crate::acme_server) fn by_track(
             }
             match st.rotate_mtc_log_via_block(track) {
                 Ok(new_log_no) => {
-                    st.persist_snapshot();
                     let body = serde_json::to_vec_pretty(&json!({
                         "rotated": true,
                         "track": track.slug(),
@@ -659,9 +658,6 @@ pub(in crate::acme_server) fn by_track(
                 .unwrap_or_else(unix_now_secs);
             match st.prune_expired_mtc_logs_via_block(track, cutoff_unix) {
                 Ok(pruned) => {
-                    if !pruned.is_empty() {
-                        st.persist_snapshot();
-                    }
                     let body = serde_json::to_vec_pretty(&json!({
                         "prunedLogNumbers": pruned,
                         "track": track.slug(),

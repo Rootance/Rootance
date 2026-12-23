@@ -91,8 +91,33 @@ pub(in crate::acme_server) fn fetch(
     }
 
     if is_landmark_req {
+        let send_landmark_problem =
+            |stream: &mut TcpStream,
+             st: &mut AcmeGatewayState,
+             status: u16,
+             err_type: &str,
+             detail: &str| {
+                if req.method == "GET" {
+                    let body = serde_json::to_vec_pretty(&json!({
+                        "type": err_type,
+                        "detail": detail,
+                        "status": status,
+                    }))
+                    .unwrap();
+                    write_http_response(
+                        stream,
+                        status,
+                        "Error",
+                        "application/problem+json",
+                        &[],
+                        &body,
+                    );
+                } else {
+                    send_acme_problem(stream, st, status, err_type, detail);
+                }
+            };
         let Some(meta) = st.issued_mtc_certs.get(cert_id).cloned() else {
-            send_acme_problem(
+            send_landmark_problem(
                 stream,
                 &mut st,
                 404,
@@ -109,7 +134,7 @@ pub(in crate::acme_server) fn fetch(
             .mtc_logs
             .log(meta.track, meta.log_number)
         else {
-            send_acme_problem(
+            send_landmark_problem(
                 stream,
                 &mut st,
                 404,
@@ -156,7 +181,7 @@ pub(in crate::acme_server) fn fetch(
         let inc_proof = match log.build_inclusion_proof(sub.start, sub.end, meta.index) {
             Ok(p) => p,
             Err(e) => {
-                send_acme_problem(
+                send_landmark_problem(
                     stream,
                     &mut st,
                     500,
@@ -180,7 +205,7 @@ pub(in crate::acme_server) fn fetch(
         let tbs_entry = match tbs_result {
             Ok(t) => t,
             Err(e) => {
-                send_acme_problem(
+                send_landmark_problem(
                     stream,
                     &mut st,
                     500,
@@ -193,7 +218,7 @@ pub(in crate::acme_server) fn fetch(
         let spki_der = match st.resolve_issued_mtc_spki_der(&meta) {
             Ok(s) => s,
             Err(e) => {
-                send_acme_problem(
+                send_landmark_problem(
                     stream,
                     &mut st,
                     500,
@@ -215,7 +240,7 @@ pub(in crate::acme_server) fn fetch(
         ) {
             Ok(d) => d,
             Err(e) => {
-                send_acme_problem(
+                send_landmark_problem(
                     stream,
                     &mut st,
                     500,

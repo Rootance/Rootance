@@ -384,12 +384,14 @@ impl MtcDualTrackTiledStore {
         if self.base_dir.is_none() {
             return Ok(());
         }
-        let flushed_a = self
+        let res_a = self
             .current_log_mut(MtcCaTrack::TrackAPublicWebPki)
-            .flush_deferred_wal_sync()?;
-        let flushed_b = self
+            .flush_deferred_wal_sync();
+        let res_b = self
             .current_log_mut(MtcCaTrack::TrackBSovereignAgent)
-            .flush_deferred_wal_sync()?;
+            .flush_deferred_wal_sync();
+        let flushed_a = res_a?;
+        let flushed_b = res_b?;
         if flushed_a || flushed_b {
             self.persist_dual_commit_marker()?;
         }
@@ -630,6 +632,9 @@ impl MtcDualTrackTiledStore {
         let next = cur + 1;
         let ca_id = track.ca_id(self.pen);
         let was_frontier_only = self.current_log(track).is_frontier_only();
+        if self.current_log(track).defer_wal_sync {
+            let _ = self.current_log_mut(track).flush_deferred_wal_sync()?;
+        }
         if self.base_dir.is_some() && !was_frontier_only {
             self.current_log(track)
                 .persist_checkpoint_and_compact_wal(0, false, false)?;
@@ -985,10 +990,27 @@ impl MtcDualTrackTiledStore {
             h.update(cp.prev_tree_size.to_be_bytes());
             h.update(cp.tree_size.to_be_bytes());
             h.update(cp.root_hash.as_slice());
-            h.update((cp.checkpoint_signatures.len() as u64).to_be_bytes());
-            for sig in &cp.checkpoint_signatures {
-                let sb = sig.signature.as_slice();
-                h.update(&sb[..sb.len().min(32)]);
+            for sub in [cp.left_covering, cp.right_covering] {
+                h.update(sub.start.to_be_bytes());
+                h.update(sub.end.to_be_bytes());
+                h.update(sub.subtree_hash.as_slice());
+            }
+            for sigs in [
+                &cp.checkpoint_signatures,
+                &cp.left_subtree_signatures,
+                &cp.right_subtree_signatures,
+            ] {
+                h.update((sigs.len() as u64).to_be_bytes());
+                for sig in sigs {
+                    let sb = sig.signature.as_slice();
+                    h.update(&sb[..sb.len().min(32)]);
+                }
+            }
+            h.update((cp.checkpoint_note_meta.len() as u64).to_be_bytes());
+            for m in &cp.checkpoint_note_meta {
+                h.update(m.cosigner_id.as_bytes());
+                h.update(m.key_id.as_slice());
+                h.update(m.timestamp_unix.to_be_bytes());
             }
         };
         for map in [&self.track_a_logs, &self.track_b_logs] {
@@ -1009,6 +1031,9 @@ impl MtcDualTrackTiledStore {
                 if let Some(last_lm) = log.landmarks.records.last() {
                     h.update(last_lm.landmark_number.to_be_bytes());
                     h.update(last_lm.tree_size.to_be_bytes());
+                    h.update(last_lm.expiry_unix.to_be_bytes());
+                    h.update(last_lm.left_subtree.subtree_hash.as_slice());
+                    h.update(last_lm.right_subtree.subtree_hash.as_slice());
                 }
                 h.update((log.recent_checkpoints.len() as u64).to_be_bytes());
                 if let Some(last_rcp) = log.recent_checkpoints.last() {
@@ -1105,6 +1130,23 @@ impl MtcDualTrackTiledStore {
                 MtcCaTrack::TrackAPublicWebPki => &mut self.track_a_logs,
                 MtcCaTrack::TrackBSovereignAgent => &mut self.track_b_logs,
             };
+            if allow_truncate {
+                let expected_nos: std::collections::BTreeSet<u16> =
+                    gens.iter().map(|g| g.log_number).collect();
+                let extra_nos: Vec<u16> = map
+                    .keys()
+                    .copied()
+                    .filter(|no| !expected_nos.contains(no))
+                    .collect();
+                for no in extra_nos {
+                    if let Some(removed) = map.remove(&no) {
+                        removed.close_append_handle();
+                        if let Some(ref dir) = removed.log_dir {
+                            Self::retire_directory(dir);
+                        }
+                    }
+                }
+            }
             for g in gens {
                 let Some(log) = map.get_mut(&g.log_number) else {
                     return Err(format!(

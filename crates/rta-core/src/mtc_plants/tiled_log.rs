@@ -180,6 +180,7 @@ impl ShardedTileCache {
         let mut s = self.shards[Self::hash_shard_idx(lvl, idx)].lock().unwrap();
         if let Some(existing) = s.hash_map.get_mut(&(lvl, idx)) {
             existing.0 = tile;
+            existing.1 = None;
             if let Some(pos) = s.hash_order.iter().position(|&k| k == (lvl, idx)) {
                 s.hash_order.remove(pos);
             }

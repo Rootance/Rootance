@@ -2539,3 +2539,199 @@ fn test_stage3_microbatch_finalize_keepalive_gwl2_delta_wal_and_spki_offload() {
     stop.store(true, Ordering::Relaxed);
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+#[test]
+fn review_mtc_stage1_to_3_regressions() {
+    use crate::acme_server::{
+        seed_cached_test_data_dir, start_gateway_with_config, GatewayConfig,
+    };
+    use crate::mtc_plants::tiled_log::MtcDualTrackTiledStore;
+    use crate::mtc_plants::{MtcCaTrack, MtcCosignerSigAlg, QTN_DEFAULT_PEN};
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let tmp_root = std::env::temp_dir().join(format!(
+        "qtn-review-mtc-reg-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+
+    // 1. `open_and_reconcile_disk_anchor` MUST drop extra future generations on disk when rolling
+    //    back to an older `state.cbor` anchor so `historical_generations_digest()` stays exact,
+    //    and `disk_anchor_fingerprint()` MUST reflect `checkpoint_note_meta` updates.
+    {
+        let mtc_dir = tmp_root.join("reconcile_tiles");
+        let mut store = MtcDualTrackTiledStore::open_or_init(&mtc_dir, QTN_DEFAULT_PEN).unwrap();
+        let anchor_at_gen1 = store.to_disk_anchor_bytes().unwrap();
+        let expected_root_gen1 = store.ct_commitment_root();
+        assert_eq!(store.historical_generations_digest(), [0u8; 32]);
+
+        // Rotate `1 -> 2` on disk (simulating a rotation written ahead of an older `state.cbor`).
+        assert_eq!(store.rotate_to_next_log(MtcCaTrack::TrackAPublicWebPki).unwrap(), 2);
+        drop(store);
+
+        let rolled_back = MtcDualTrackTiledStore::open_and_reconcile_disk_anchor(
+            mtc_dir.clone(),
+            &anchor_at_gen1,
+        )
+        .unwrap()
+        .expect("MTDA anchor");
+        assert_eq!(
+            rolled_back.current_log_number(MtcCaTrack::TrackAPublicWebPki),
+            1
+        );
+        assert_eq!(
+            rolled_back
+                .active_logs(MtcCaTrack::TrackAPublicWebPki)
+                .count(),
+            1,
+            "reconciling to an older anchor must prune extra future generations on disk"
+        );
+        assert_eq!(rolled_back.historical_generations_digest(), [0u8; 32]);
+        assert_eq!(rolled_back.ct_commitment_root(), expected_root_gen1);
+
+        // Verify `disk_anchor_fingerprint` changes when `checkpoint_note_meta` changes.
+        let mut mem_store = MtcDualTrackTiledStore::new_in_memory(QTN_DEFAULT_PEN);
+        let ca_id = MtcCaTrack::TrackAPublicWebPki.ca_id(QTN_DEFAULT_PEN);
+        let cp = crate::mtc_plants::tiled_log::MtcCheckpoint {
+            ca_id: ca_id.clone(),
+            log_number: 1,
+            timestamp_unix: 1_750_000_000,
+            prev_tree_size: 0,
+            tree_size: 0,
+            root_hash: serde_bytes::ByteArray::new([0u8; 32]),
+            left_covering: crate::mtc_plants::tiled_log::AlignedSubtreeDigest {
+                start: 0,
+                end: 0,
+                subtree_hash: serde_bytes::ByteArray::new([0u8; 32]),
+            },
+            right_covering: crate::mtc_plants::tiled_log::AlignedSubtreeDigest {
+                start: 0,
+                end: 0,
+                subtree_hash: serde_bytes::ByteArray::new([0u8; 32]),
+            },
+            checkpoint_signatures: Vec::new(),
+            left_subtree_signatures: Vec::new(),
+            right_subtree_signatures: Vec::new(),
+            checkpoint_note_meta: Vec::new(),
+        };
+        mem_store
+            .current_log_mut(MtcCaTrack::TrackAPublicWebPki)
+            .record_published_checkpoint(cp);
+        let fp_before = mem_store.disk_anchor_fingerprint();
+        mem_store
+            .current_log_mut(MtcCaTrack::TrackAPublicWebPki)
+            .latest_checkpoint
+            .as_mut()
+            .unwrap()
+            .record_cosigner_note_meta(
+                ca_id,
+                MtcCosignerSigAlg::MlDsa44,
+                &[0x42u8; crate::mtc_plants::ML_DSA_44_PK_BYTES],
+                1_750_000_000,
+            )
+            .unwrap();
+        let fp_after = mem_store.disk_anchor_fingerprint();
+        assert_ne!(
+            fp_before, fp_after,
+            "disk_anchor_fingerprint must change when checkpoint_note_meta is updated"
+        );
+    }
+
+    // 2. Disk-backed gateway: `rotate-log` + `prune-expired` (even with 0 `issued_mtc_certs`)
+    //    MUST compact `state.cbor` before sweeping retired dirs so cold restart succeeds;
+    //    unauthenticated `GET /acme/cert/missing/landmark` MUST NOT allocate a `Replay-Nonce`;
+    //    duplicate `Content-Length` headers MUST be rejected.
+    let data_dir = tmp_root.join("gw");
+    seed_cached_test_data_dir(&data_dir).unwrap();
+    let make_cfg = || GatewayConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        data_dir: Some(data_dir.clone()),
+        initial_presig_bundles: 0,
+        eager_initial_crls: false,
+        mtc_landmark_interval_secs: 0,
+        ..GatewayConfig::devnet_local()
+    };
+
+    let (gw_addr, shared_st, gw_handle) = start_gateway_with_config(make_cfg()).unwrap();
+
+    // Unauthenticated `GET /acme/cert/missing/landmark` 404 must not allocate `Replay-Nonce`.
+    let nonces_before = shared_st.lock().unwrap().active_nonces.len();
+    {
+        let mut s = TcpStream::connect(gw_addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let req = format!(
+            "GET /acme/cert/nonexistent/landmark HTTP/1.1\r\nHost: {gw_addr}\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.starts_with("HTTP/1.1 404"), "unexpected resp: {text}");
+        assert!(
+            !text.to_ascii_lowercase().contains("replay-nonce:"),
+            "unauthenticated GET /landmark 404 must not allocate Replay-Nonce"
+        );
+    }
+    assert_eq!(shared_st.lock().unwrap().active_nonces.len(), nonces_before);
+
+    // Duplicate `Content-Length` headers must be rejected cleanly on persistent HTTP connections.
+    {
+        let mut s = TcpStream::connect(gw_addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let smuggle = format!(
+            "POST /acme/directory HTTP/1.1\r\nHost: {gw_addr}\r\nContent-Length: 0\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello"
+        );
+        s.write_all(smuggle.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).unwrap();
+        assert!(
+            raw.is_empty(),
+            "duplicate Content-Length request must be dropped without response, got {:?}",
+            String::from_utf8_lossy(&raw)
+        );
+    }
+
+    // Rotate empty log 1 -> 2, then prune log 1 (with 0 issued_mtc_certs so ephemeral pruning
+    // doesn't trigger compaction on its own), then cold-restart and verify boot succeeds!
+    {
+        let mut st = shared_st.lock().unwrap();
+        assert_eq!(
+            st.rotate_mtc_log_via_block(MtcCaTrack::TrackAPublicWebPki)
+                .unwrap(),
+            2
+        );
+        let pruned = st
+            .prune_expired_mtc_logs_via_block(MtcCaTrack::TrackAPublicWebPki, 1_750_000_000)
+            .unwrap();
+        assert_eq!(pruned, vec![1]);
+    }
+    let expected_root = shared_st.lock().unwrap().chain.v8_state_root();
+    gw_handle.stop();
+    drop(shared_st);
+
+    let (_gw_addr2, shared_st2, gw_handle2) = start_gateway_with_config(make_cfg()).unwrap();
+    {
+        let st2 = shared_st2.lock().unwrap();
+        assert_eq!(st2.chain.v8_state_root(), expected_root);
+        assert_eq!(
+            st2.chain
+                .cert_registry
+                .mtc_logs
+                .current_log_number(MtcCaTrack::TrackAPublicWebPki),
+            2
+        );
+        assert!(st2
+            .chain
+            .cert_registry
+            .mtc_logs
+            .log(MtcCaTrack::TrackAPublicWebPki, 1)
+            .is_none());
+    }
+    gw_handle2.stop();
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}

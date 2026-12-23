@@ -1566,6 +1566,7 @@ impl AcmeGatewayState {
         cert_id: &str,
         der: &[u8],
     ) -> Result<bool, String> {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let Some(dir) = dir_opt else {
             return Ok(false);
         };
@@ -1574,14 +1575,19 @@ impl AcmeGatewayState {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("create certs dir {}: {e}", parent.display()))?;
         }
-        let tmp_path = cert_path.with_extension("der.tmp");
-        let mut f = File::create(&tmp_path)
-            .map_err(|e| format!("create {}: {e}", tmp_path.display()))?;
-        f.write_all(der)
-            .and_then(|()| f.sync_data())
-            .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
-        fs::rename(&tmp_path, &cert_path)
-            .map_err(|e| format!("rename {}: {e}", cert_path.display()))?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = cert_path.with_extension(format!("{seq}.der.tmp"));
+        let res = (|| -> std::io::Result<()> {
+            let mut f = File::create(&tmp_path)?;
+            f.write_all(der)?;
+            f.sync_data()?;
+            drop(f);
+            fs::rename(&tmp_path, &cert_path)
+        })();
+        if let Err(e) = res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("persist {}: {e}", cert_path.display()));
+        }
         Ok(true)
     }
 
@@ -1780,12 +1786,14 @@ impl AcmeGatewayState {
         self.sync_block_header_snapshot();
         self.certify_smt_root(cur_h, v8_root);
         self.sync_mtc_http_view();
+        self.mark_wal_force_compact();
+        self.try_persist_snapshot()?;
         Ok(expected_new)
     }
 
     /// Retires and prunes expired historical generations on `track` (`cutoff_unix_secs > max_not_after_unix`)
     /// via a deterministic sealed `SystemOp::PruneExpiredMtcLogs` block, unlinking retired tile
-    /// directories only AFTER block finalization (`C2`).
+    /// directories only AFTER compacted `state.cbor` durability succeeds (`C2`).
     pub fn prune_expired_mtc_logs_via_block(
         &mut self,
         track: MtcCaTrack,
@@ -1813,10 +1821,6 @@ impl AcmeGatewayState {
         self.chain
             .cert_registry
             .mtc_logs
-            .sweep_retired_directories();
-        self.chain
-            .cert_registry
-            .mtc_logs
             .sync_index_and_commit_marker_if_disk_backed()?;
         self.prune_expired_ephemeral_acme_state(cutoff_unix_secs);
         self.refresh_mtc_ca_certificates()?;
@@ -1826,6 +1830,12 @@ impl AcmeGatewayState {
         self.sync_block_header_snapshot();
         self.certify_smt_root(cur_h, v8_root);
         self.sync_mtc_http_view();
+        self.mark_wal_force_compact();
+        self.try_persist_snapshot()?;
+        self.chain
+            .cert_registry
+            .mtc_logs
+            .sweep_retired_directories();
         Ok(eligible)
     }
 

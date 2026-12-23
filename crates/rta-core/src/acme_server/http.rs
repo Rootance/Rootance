@@ -152,7 +152,11 @@ fn parse_http_request_from_buf_reader<R: Read>(
             return Err(HttpReadError::Malformed);
         }
         if let Some((k, v)) = trimmed.split_once(':') {
-            headers.insert(k.trim().to_lowercase(), v.trim().to_string());
+            let key = k.trim().to_lowercase();
+            if key == "content-length" && headers.contains_key("content-length") {
+                return Err(HttpReadError::Malformed);
+            }
+            headers.insert(key, v.trim().to_string());
         }
     }
     if headers.contains_key("transfer-encoding") {
