@@ -63,8 +63,8 @@ use crate::identity::{
 };
 use crate::block::FinalizedPublicBlock;
 use crate::mtc_plants::tiled_log::{
-    format_c2sp_entry_bundle_path, MtcCheckpoint, MtcDualTrackTiledStore, MtcLandmarkBundle,
-    MtcSingleLogFrontier, MIRROR_MAX_CLOCK_SKEW_SECS, MTC_TILE_WIDTH,
+    format_c2sp_entry_bundle_path, MtcCheckpoint, MtcDualTrackTiledStore, MtcSingleLogFrontier,
+    MIRROR_MAX_CLOCK_SKEW_SECS, MTC_TILE_WIDTH,
 };
 use crate::mtc_plants::{
     assemble_landmark_relative_mtc_x509_der, assemble_standalone_mtc_x509_der,
@@ -150,14 +150,18 @@ const MAX_HTTP_HEADERS: usize = 64;
 const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
 const MAX_ACTIVE_NONCES: usize = 10_000;
 const MAX_CONCURRENT_HTTP_CONNS: usize = 128;
+const GATEWAY_HTTP_POOL_WORKERS: usize = 32;
+const HTTP_KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_HTTP_KEEP_ALIVE_REQS: usize = 256;
 
 const MAX_MIRROR_RPC_BODY_BYTES: usize = 16 * 1024;
 const MAX_MIRROR_UPSTREAM_BODY_BYTES: usize = 1024 * 1024;
 const MIRROR_HTTP_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_MIRROR_CONCURRENT_CONNS: usize = 16;
 const MIRROR_NONCE_REPLAY_CACHE_CAP: usize = 256;
-const GATEWAY_WAL_COMPACT_INTERVAL: u32 = 64;
+const GATEWAY_WAL_COMPACT_INTERVAL: u32 = 512;
 const GATEWAY_WAL_FRAME_MAGIC: [u8; 4] = *b"GWL1";
+const GATEWAY_WAL_DELTA_FRAME_MAGIC: [u8; 4] = *b"GWL2";
 
 pub const DEFAULT_DEVNET_SPONSOR_KID: &str = "devnet-sponsor-1";
 pub const DEFAULT_DEVNET_SPONSOR_SECRET: &str = "qtn-devnet-sponsor-hmac-secret-v4";
@@ -881,7 +885,8 @@ pub struct VetKdDeriveHttpRequest {
     pub transport_public_key: PqTransportPublicKey,
 }
 
-/// Canonical CBOR record for an issued IETF PLANTS MTC order (`zero` `*_hex` fields; Red Line #3).
+/// Canonical CBOR record for an issued IETF PLANTS MTC order (`zero` `*_hex` fields; Red Line #3;
+/// `P2`: `subject_pk` is empty `0 B` when `offloaded == true`, shrinking per-cert RAM from `~2 KB` to `~96 B`).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct IssuedMtcCertMeta {
     #[cbor(key = 1)]
@@ -905,7 +910,7 @@ pub struct IssuedMtcCertMeta {
     #[cbor(key = 10)]
     pub not_after_unix: u64,
     #[cbor(key = 11)]
-    pub subject_pk: ByteArray<PK_BYTES>,
+    pub subject_pk: ByteBuf,
 }
 
 /// Durable post-settlement MTC finalize progress record (`M13`): binds an ACME `order_id` to its
@@ -1071,7 +1076,7 @@ mod persistence;
 mod routes;
 
 pub use bootstrap::*;
-use checkpoint::{ensure_checkpoint, CheckpointFor};
+use checkpoint::{complete_settled_mtc_order_parallel, ensure_checkpoint, CheckpointFor};
 use http::*;
 use jws::{verify_acme_jws, VerifiedJwsCaller};
 pub use mirror::*;
@@ -1212,6 +1217,45 @@ pub(crate) struct VetKdHttpJobTable {
     pub(crate) async_inflight: usize,
 }
 
+pub(crate) struct StagedMtcFinalizeItem {
+    pub(crate) order_id: String,
+    pub(crate) account_id: AccountId,
+    pub(crate) sponsor: Option<(AccountId, String)>,
+    pub(crate) finalize_gas: u64,
+    pub(crate) profile_name: String,
+    pub(crate) ord_domains: Vec<String>,
+    pub(crate) csr_domains: Vec<String>,
+    pub(crate) final_uri_sans: Vec<String>,
+    pub(crate) subject_dn: String,
+    pub(crate) mtc_track: MtcCaTrack,
+    pub(crate) validity_blocks: u64,
+    pub(crate) nb_unix: u64,
+    pub(crate) na_unix: u64,
+    pub(crate) finalize_utc: String,
+    pub(crate) tbs_entry_der: Vec<u8>,
+    pub(crate) entry_tls: Vec<u8>,
+    pub(crate) spki_der: Vec<u8>,
+    pub(crate) spki_sha256: Hash256,
+    pub(crate) subject_pk: [u8; PK_BYTES],
+    pub(crate) outcome: Arc<(Mutex<Option<Result<(), String>>>, std::sync::Condvar)>,
+}
+
+#[derive(Default)]
+pub(crate) struct MtcFinalizeBatchQueue {
+    pub(crate) leader_active: bool,
+    pub(crate) items: Vec<StagedMtcFinalizeItem>,
+}
+
+/// Group-commit micro-batch settlement coordinator for concurrent `POST /acme/finalize/{id}`
+/// requests (`P1`: 0 ms latency when `active_workers == 1`; coalesces `B >= 2` concurrent orders
+/// into 1 block per payer, 1 deferred `append.wal` fsync, and 1 `GWL2` `gateway.wal` delta fsync).
+#[derive(Default)]
+pub(crate) struct MtcFinalizeBatchCoordinator {
+    pub(crate) active_workers: AtomicUsize,
+    pub(crate) queue: Mutex<MtcFinalizeBatchQueue>,
+    pub(crate) queue_cv: std::sync::Condvar,
+}
+
 /// Cached CA-signed `/pki/mtc/{track}/cosigners.json` payload (`M12`).
 #[derive(Clone, Debug)]
 struct CachedMtcCosignersStatus {
@@ -1273,6 +1317,7 @@ pub struct AcmeGatewayState {
     cleaned_retired_generations: usize,
     mirror_in_flight: Arc<Mutex<BTreeSet<SocketAddr>>>,
     mtc_checkpoint_singleflight: Arc<(Mutex<[bool; 2]>, std::sync::Condvar)>,
+    pub(crate) mtc_microbatch: Arc<MtcFinalizeBatchCoordinator>,
     mtc_cosigners_cache: Mutex<BTreeMap<MtcCaTrack, CachedMtcCosignersStatus>>,
     /// Revoked certificate serials whose in-memory revocation succeeded but disk persistence failed,
     /// allowing idempotent HTTP retry to flush durability without returning `alreadyRevoked` (`M13`).
@@ -1516,9 +1561,12 @@ impl AcmeGatewayState {
         Ok(dir.join("certs").join(format!("{cert_id}.der")))
     }
 
-    /// Writes `der` once to `<data_dir>/certs/{cert_id}.der` when `--data-dir` is configured (`MT-02`).
-    fn persist_offloaded_cert_der(&self, cert_id: &str, der: &[u8]) -> Result<bool, String> {
-        let Some(ref dir) = self.config.data_dir else {
+    pub(crate) fn persist_offloaded_cert_der_to_dir(
+        dir_opt: Option<&Path>,
+        cert_id: &str,
+        der: &[u8],
+    ) -> Result<bool, String> {
+        let Some(dir) = dir_opt else {
             return Ok(false);
         };
         let cert_path = Self::offloaded_cert_der_path(dir, cert_id)?;
@@ -1535,6 +1583,11 @@ impl AcmeGatewayState {
         fs::rename(&tmp_path, &cert_path)
             .map_err(|e| format!("rename {}: {e}", cert_path.display()))?;
         Ok(true)
+    }
+
+    /// Writes `der` once to `<data_dir>/certs/{cert_id}.der` when `--data-dir` is configured (`MT-02`).
+    fn persist_offloaded_cert_der(&self, cert_id: &str, der: &[u8]) -> Result<bool, String> {
+        Self::persist_offloaded_cert_der_to_dir(self.config.data_dir.as_deref(), cert_id, der)
     }
 
     /// Loads an issued certificate's PEM chain on demand from in-memory map, `IssuedMtcCertMeta`,
@@ -1594,7 +1647,11 @@ impl AcmeGatewayState {
                 }
             }
         }
-        Ok(encode_spki_ml_dsa_65(&meta.subject_pk))
+        if meta.subject_pk.len() == PK_BYTES {
+            let pk_arr: [u8; PK_BYTES] = meta.subject_pk.as_slice().try_into().unwrap();
+            return Ok(encode_spki_ml_dsa_65(&pk_arr));
+        }
+        Err("MTC_SPKI_NOT_AVAILABLE".into())
     }
 
     /// Recomputes both Track A and Track B unsigned MTC CA certificates with rolling
@@ -1775,6 +1832,10 @@ impl AcmeGatewayState {
     /// Prunes expired ACME `orders` (> 24 h past `expires_rfc3339`), orphaned `authzs` /
     /// `chall_to_authz`, and caps `self.blocks` to prevent unbounded in-RAM growth (`MT-02`).
     pub fn prune_expired_ephemeral_acme_state(&mut self, now_unix: u64) {
+        let prev_mtc_len = self.issued_mtc_certs.len();
+        let prev_orders_len = self.orders.len();
+        let prev_authzs_len = self.authzs.len();
+        let prev_challs_len = self.chall_to_authz.len();
         // Retirement happens only after every leaf in a generation has expired.
         // Avoid scanning the full certificate history on every issuance.
         let logs = &self.chain.cert_registry.mtc_logs;
@@ -1833,6 +1894,13 @@ impl AcmeGatewayState {
         if self.blocks.len() > MAX_BLOCK_SUMMARIES + RETENTION_PRUNE_BATCH {
             let excess = self.blocks.len() - MAX_BLOCK_SUMMARIES;
             self.blocks.drain(..excess);
+        }
+        if self.issued_mtc_certs.len() < prev_mtc_len
+            || self.orders.len() < prev_orders_len
+            || self.authzs.len() < prev_authzs_len
+            || self.chall_to_authz.len() < prev_challs_len
+        {
+            self.mark_wal_force_compact();
         }
     }
 
@@ -2480,32 +2548,70 @@ fn directory(
 }
 
 fn handle_http_connection(
-    mut stream: TcpStream,
-    shared_state: Arc<Mutex<AcmeGatewayState>>,
+    stream: TcpStream,
+    shared_state: std::sync::Weak<Mutex<AcmeGatewayState>>,
     mtc_http_view: Arc<RwLock<MtcDualTrackTiledStore>>,
+    stop_flag: Arc<AtomicBool>,
 ) {
-    let req = match read_http_request(&mut stream) {
-        Ok(r) => r,
-        Err(HttpReadError::PayloadTooLarge) => {
-            write_http_response(
-                &mut stream,
-                413,
-                "Payload Too Large",
-                "application/problem+json",
-                &[],
-                br#"{"type":"urn:ietf:params:acme:error:malformed","detail":"HTTP request body exceeds 2 MiB limit","status":413}"#,
-            );
-            return;
+    let mut reader = BufReader::new(stream);
+    let mut reqs_served = 0usize;
+    loop {
+        if stop_flag.load(Ordering::Relaxed) {
+            break;
         }
-        Err(HttpReadError::Malformed) => return,
-    };
+        let timeout = if reqs_served == 0 {
+            Duration::from_secs(10)
+        } else {
+            HTTP_KEEP_ALIVE_IDLE_TIMEOUT
+        };
+        set_http_keep_alive_for_current_request(false);
+        let req = match read_http_request_from_persistent_reader(
+            &mut reader,
+            Instant::now() + timeout,
+            MAX_HTTP_BODY_BYTES,
+        ) {
+            Ok(r) => r,
+            Err(HttpReadError::PayloadTooLarge) => {
+                write_http_response(
+                    reader.get_mut(),
+                    413,
+                    "Payload Too Large",
+                    "application/problem+json",
+                    &[],
+                    br#"{"type":"urn:ietf:params:acme:error:malformed","detail":"HTTP request body exceeds 2 MiB limit","status":413}"#,
+                );
+                break;
+            }
+            Err(HttpReadError::Malformed) => break,
+        };
+        let Some(st_arc) = shared_state.upgrade() else {
+            break;
+        };
+        let allow_ka = req.client_allows_keep_alive()
+            && reqs_served + 1 < MAX_HTTP_KEEP_ALIVE_REQS
+            && !stop_flag.load(Ordering::Relaxed);
+        set_http_keep_alive_for_current_request(allow_ka);
+        reqs_served += 1;
 
+        dispatch_single_http_request(reader.get_mut(), &req, &st_arc, &mtc_http_view);
+        if !take_http_keep_alive_after_response() {
+            break;
+        }
+    }
+}
+
+fn dispatch_single_http_request(
+    mut stream: &mut TcpStream,
+    req: &HttpRequest,
+    shared_state: &Arc<Mutex<AcmeGatewayState>>,
+    mtc_http_view: &Arc<RwLock<MtcDualTrackTiledStore>>,
+) {
     // Lock-free `C2SP mtc-tlog@v0.2.0` / `tlog-tiles@v1.0.0` static & cacheable endpoints
     // (`/mtc/{track}/{log_no}/{checkpoint,landmarks,consistency,tile/*}`, `M02`, `M03`, `M07`):
     // Served directly from `mtc_http_view` so external HTTP Mirror Cosigners can pull tiles and
     // checkpoints concurrently while `/acme/finalize/{id}` holds `shared_state`.
     if req.method == "GET" && req.path.starts_with("/mtc/") {
-        return mtc::tiles(&mut stream, &req, &shared_state, &mtc_http_view);
+        return mtc::tiles(&mut stream, req, shared_state, mtc_http_view);
     }
 
     shared_state.lock().unwrap().metrics_http_requests += 1;
@@ -2514,7 +2620,7 @@ fn handle_http_connection(
     // 1. Public ACME Discovery, Nonce, & Dynamic RFC 9773 ARI
     // -------------------------------------------------------------------------
     if req.method == "GET" && req.path == "/acme/directory" {
-        return directory(&mut stream, &shared_state);
+        return directory(&mut stream, shared_state);
     }
 
     if req.path == "/acme/new-nonce" && (req.method == "HEAD" || req.method == "GET") {

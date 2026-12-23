@@ -249,6 +249,15 @@ impl MtcDualTrackTiledStore {
         }
     }
 
+    /// Returns a cloned `Arc<MtcTiledIssuanceLog>` so HTTP workers can build inclusion proofs and
+    /// assemble Standalone DERs in parallel outside the global gateway mutex (`P1`).
+    pub fn log_arc(&self, track: MtcCaTrack, log_number: u16) -> Option<Arc<MtcTiledIssuanceLog>> {
+        match track {
+            MtcCaTrack::TrackAPublicWebPki => self.track_a_logs.get(&log_number).cloned(),
+            MtcCaTrack::TrackBSovereignAgent => self.track_b_logs.get(&log_number).cloned(),
+        }
+    }
+
     pub fn log_mut(
         &mut self,
         track: MtcCaTrack,
@@ -321,16 +330,79 @@ impl MtcDualTrackTiledStore {
         entries: &[MtcLogEntry],
     ) -> Result<(u16, u64, Vec<u64>), String> {
         let log_no = self.current_log_number(track);
+        let deferred = self.current_log(track).defer_wal_sync;
         let (first_idx, serials, undo) = self
             .current_log_mut(track)
             .append_entries_reversible(entries)?;
-        if let Err(e) = self.persist_dual_commit_marker() {
-            if let Some(u) = undo {
-                let _ = self.current_log_mut(track).rollback_undo(u);
+        if !deferred {
+            if let Err(e) = self.persist_dual_commit_marker() {
+                if let Some(u) = undo {
+                    let _ = self.current_log_mut(track).rollback_undo(u);
+                }
+                return Err(e);
             }
-            return Err(e);
         }
         Ok((log_no, first_idx, serials))
+    }
+
+    /// Fast single-entry append for pre-validated `MTCLogEntry` wire bytes (`P5`: avoids redundant
+    /// decode + track validation + re-encode in `SystemOp::AppendMtcLogEntry`).
+    pub fn append_prevalidated_wire_to_current_log(
+        &mut self,
+        track: MtcCaTrack,
+        entry_wire: &[u8],
+        entry_not_after_unix: u64,
+    ) -> Result<(u16, u64, u64), String> {
+        let log_no = self.current_log_number(track);
+        let deferred = self.current_log(track).defer_wal_sync;
+        let (idx, serial, undo) = self
+            .current_log_mut(track)
+            .append_prevalidated_wire_reversible(entry_wire, entry_not_after_unix)?;
+        if !deferred {
+            if let Err(e) = self.persist_dual_commit_marker() {
+                if let Some(u) = undo {
+                    let _ = self.current_log_mut(track).rollback_undo(u);
+                }
+                return Err(e);
+            }
+        }
+        Ok((log_no, idx, serial))
+    }
+
+    /// Begins intra-block group-commit WAL deferral so multiple `AppendMtcLogEntry` operations in
+    /// one block coalesce into a single `append.wal` frame & 1 `dual_commit.cbor` sync (`P1`, `P2`).
+    pub fn begin_deferred_disk_sync(&mut self) {
+        if self.base_dir.is_some() {
+            self.current_log_mut(MtcCaTrack::TrackAPublicWebPki)
+                .begin_deferred_wal_sync();
+            self.current_log_mut(MtcCaTrack::TrackBSovereignAgent)
+                .begin_deferred_wal_sync();
+        }
+    }
+
+    pub fn flush_deferred_disk_sync(&mut self) -> Result<(), String> {
+        if self.base_dir.is_none() {
+            return Ok(());
+        }
+        let flushed_a = self
+            .current_log_mut(MtcCaTrack::TrackAPublicWebPki)
+            .flush_deferred_wal_sync()?;
+        let flushed_b = self
+            .current_log_mut(MtcCaTrack::TrackBSovereignAgent)
+            .flush_deferred_wal_sync()?;
+        if flushed_a || flushed_b {
+            self.persist_dual_commit_marker()?;
+        }
+        Ok(())
+    }
+
+    pub fn abort_deferred_disk_sync(&mut self) {
+        if self.base_dir.is_some() {
+            self.current_log_mut(MtcCaTrack::TrackAPublicWebPki)
+                .abort_deferred_wal_sync();
+            self.current_log_mut(MtcCaTrack::TrackBSovereignAgent)
+                .abort_deferred_wal_sync();
+        }
     }
 
     pub fn append_dual_track_atomic(
@@ -366,7 +438,7 @@ impl MtcDualTrackTiledStore {
             MtcCaTrack::TrackBSovereignAgent,
         ] {
             self.current_log(track)
-                .persist_checkpoint_and_compact_wal(0, false)?;
+                .persist_checkpoint_and_compact_wal(0, false, false)?;
         }
         self.persist_dual_commit_marker()
     }
@@ -560,7 +632,7 @@ impl MtcDualTrackTiledStore {
         let was_frontier_only = self.current_log(track).is_frontier_only();
         if self.base_dir.is_some() && !was_frontier_only {
             self.current_log(track)
-                .persist_checkpoint_and_compact_wal(0, false)?;
+                .persist_checkpoint_and_compact_wal(0, false, false)?;
         } else {
             self.current_log(track).close_append_handle();
         }
@@ -801,7 +873,7 @@ impl MtcDualTrackTiledStore {
                         tail_entries: Vec::new(),
                         mem_hash_tiles: Default::default(),
                         mem_entry_tiles: Default::default(),
-                        disk_cache: Arc::new(Mutex::new(BoundedTileLruCache::default())),
+                        disk_cache: Arc::new(ShardedTileCache::default()),
                         fsync_ops: Arc::new(AtomicU64::new(0)),
                         max_not_after_unix: g.max_not_after_unix,
                         latest_checkpoint: None,
@@ -809,6 +881,10 @@ impl MtcDualTrackTiledStore {
                         checkpoint_bodies: Default::default(),
                         landmarks_body: Default::default(),
                         append_file: Default::default(),
+                        defer_wal_sync: false,
+                        deferred_wal_start_index: None,
+                        deferred_wal_max_na: 0,
+                        deferred_wal_entries: Vec::new(),
                         recent_checkpoints: Vec::new(),
                         landmarks: Arc::new(MtcLandmarkBundle::new(g.log_number)),
                         log_dir: None,
@@ -881,6 +957,66 @@ impl MtcDualTrackTiledStore {
         if !retired.contains(&range) {
             retired.push(range);
         }
+    }
+
+    /// Computes a zero-allocation `32 B` fingerprint of all metadata serialized by
+    /// [`Self::to_disk_anchor_bytes`] so `GWL2` delta WAL frames can skip anchor serialization
+    /// whenever the MTC dual-track store is unchanged (`P2`).
+    pub fn disk_anchor_fingerprint(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"QTN-MTDA-FP-V1|");
+        h.update(self.pen.to_be_bytes());
+        h.update(self.track_a_current_log.to_be_bytes());
+        h.update((self.track_a_retired_ranges.len() as u64).to_be_bytes());
+        for r in &self.track_a_retired_ranges {
+            h.update(r.start_inclusive.to_be_bytes());
+            h.update(r.end_inclusive.to_be_bytes());
+        }
+        h.update(self.track_b_current_log.to_be_bytes());
+        h.update((self.track_b_retired_ranges.len() as u64).to_be_bytes());
+        for r in &self.track_b_retired_ranges {
+            h.update(r.start_inclusive.to_be_bytes());
+            h.update(r.end_inclusive.to_be_bytes());
+        }
+        let hash_cp = |h: &mut Sha256, cp: &MtcCheckpoint| {
+            h.update(cp.log_number.to_be_bytes());
+            h.update(cp.timestamp_unix.to_be_bytes());
+            h.update(cp.prev_tree_size.to_be_bytes());
+            h.update(cp.tree_size.to_be_bytes());
+            h.update(cp.root_hash.as_slice());
+            h.update((cp.checkpoint_signatures.len() as u64).to_be_bytes());
+            for sig in &cp.checkpoint_signatures {
+                let sb = sig.signature.as_slice();
+                h.update(&sb[..sb.len().min(32)]);
+            }
+        };
+        for map in [&self.track_a_logs, &self.track_b_logs] {
+            h.update((map.len() as u64).to_be_bytes());
+            for (&no, log) in map.iter() {
+                h.update(no.to_be_bytes());
+                h.update(log.tree_size().to_be_bytes());
+                h.update(log.root_hash());
+                h.update(log.max_not_after_unix.to_be_bytes());
+                match log.latest_checkpoint {
+                    Some(ref cp) => {
+                        h.update([1u8]);
+                        hash_cp(&mut h, cp);
+                    }
+                    None => h.update([0u8]),
+                }
+                h.update((log.landmarks.records.len() as u64).to_be_bytes());
+                if let Some(last_lm) = log.landmarks.records.last() {
+                    h.update(last_lm.landmark_number.to_be_bytes());
+                    h.update(last_lm.tree_size.to_be_bytes());
+                }
+                h.update((log.recent_checkpoints.len() as u64).to_be_bytes());
+                if let Some(last_rcp) = log.recent_checkpoints.last() {
+                    hash_cp(&mut h, last_rcp);
+                }
+            }
+        }
+        h.finalize().into()
     }
 
     /// Exports an `O(1)` lightweight disk-anchor reference (`< 1 KiB`, zero entry wires) when this
@@ -1006,7 +1142,7 @@ impl MtcDualTrackTiledStore {
                 log.landmarks = Arc::new(g.landmarks);
                 log.validate_landmarks_and_checkpoint_integrity()?;
                 if log.log_dir.is_some() {
-                    log.persist_checkpoint_and_compact_wal(0, false)?;
+                    log.persist_checkpoint_and_compact_wal(0, false, true)?;
                 }
             }
         }

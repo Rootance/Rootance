@@ -123,107 +123,217 @@ struct WalAppendFrame {
     entries: Vec<ByteBuf>,
 }
 
+const TILE_CACHE_SHARDS: usize = 8;
+const MAX_LRU_HASH_TILES_PER_SHARD: usize = MAX_LRU_HASH_TILES / TILE_CACHE_SHARDS; // 16 * 8 = 128 tiles (1 MiB)
+const MAX_LRU_ENTRY_TILES_PER_SHARD: usize = MAX_LRU_ENTRY_TILES / TILE_CACHE_SHARDS; // 2 * 8 = 16 bundles (~1 MiB)
+
 #[derive(Debug, Default)]
-struct BoundedTileLruCache {
+struct TileCacheShard {
     hash_order: VecDeque<(u8, u64)>,
-    hash_map: BTreeMap<(u8, u64), Arc<[[u8; 32]; MTC_TILE_WIDTH]>>,
-    http: BTreeMap<String, Arc<[u8]>>,
-    http_order: VecDeque<String>,
-    http_bytes: usize,
+    hash_map: BTreeMap<(u8, u64), (Arc<[[u8; 32]; MTC_TILE_WIDTH]>, Option<Arc<[u8]>>)>,
     entry_order: VecDeque<u64>,
-    entry_map: BTreeMap<u64, Arc<Vec<u8>>>,
+    entry_map: BTreeMap<u64, (Arc<Vec<u8>>, Option<Arc<[u8]>>)>,
 }
 
-/// Bounded immutable wire bodies. Do not hold the mutex during disk I/O.
-fn tile_body(
-    cache: &Mutex<BoundedTileLruCache>,
-    path: &str,
-    sealed: bool,
-    load: impl FnOnce() -> Result<Vec<u8>, String>,
-) -> Result<Arc<[u8]>, String> {
-    if !sealed {
-        return load().map(Into::into);
+/// 8-way sharded integer-keyed LRU tile cache (`P4`: eliminates single-mutex contention and
+/// `String`-keyed duplicate `http` maps while preserving `Arc<[u8]>` pointer sharing for HTTP GETs).
+#[derive(Debug, Default)]
+pub(super) struct ShardedTileCache {
+    shards: [Mutex<TileCacheShard>; TILE_CACHE_SHARDS],
+}
+
+impl ShardedTileCache {
+    #[inline]
+    fn hash_shard_idx(lvl: u8, idx: u64) -> usize {
+        (((lvl as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ idx.wrapping_mul(0xBF58_476D_1CE4_E5B9)) as usize)
+            & (TILE_CACHE_SHARDS - 1)
     }
-    if let Some(hit) = cache.lock().unwrap().http.get(path).cloned() {
-        return Ok(hit);
+
+    #[inline]
+    fn entry_shard_idx(idx: u64) -> usize {
+        (idx.wrapping_mul(0xBF58_476D_1CE4_E5B9) as usize) & (TILE_CACHE_SHARDS - 1)
     }
-    let bytes: Arc<[u8]> = load()?.into();
-    const LIMIT: usize = 8 * 1024 * 1024;
-    if bytes.len() <= LIMIT {
-        let mut c = cache.lock().unwrap();
-        if !c.http.contains_key(path) {
-            while c.http_bytes + bytes.len() > LIMIT || c.http.len() >= 1024 {
-                let key = c.http_order.pop_front().unwrap();
-                c.http_bytes -= c.http.remove(&key).unwrap().len();
+
+    pub(super) fn get_hash_tile(
+        &self,
+        lvl: u8,
+        idx: u64,
+    ) -> Option<Arc<[[u8; 32]; MTC_TILE_WIDTH]>> {
+        let mut s = self.shards[Self::hash_shard_idx(lvl, idx)].lock().unwrap();
+        let tile = s.hash_map.get(&(lvl, idx)).map(|(t, _)| Arc::clone(t))?;
+        if s.hash_order.back() != Some(&(lvl, idx)) {
+            if let Some(pos) = s.hash_order.iter().position(|&k| k == (lvl, idx)) {
+                s.hash_order.remove(pos);
             }
-            c.http_order.push_back(path.to_owned());
-            c.http_bytes += bytes.len();
-            c.http.insert(path.to_owned(), bytes.clone());
+            s.hash_order.push_back((lvl, idx));
         }
-    }
-    Ok(bytes)
-}
-
-impl BoundedTileLruCache {
-    fn get_hash_tile(&mut self, lvl: u8, idx: u64) -> Option<Arc<[[u8; 32]; MTC_TILE_WIDTH]>> {
-        let tile = self.hash_map.get(&(lvl, idx)).cloned()?;
-        if let Some(pos) = self.hash_order.iter().position(|&k| k == (lvl, idx)) {
-            self.hash_order.remove(pos);
-        }
-        self.hash_order.push_back((lvl, idx));
         Some(tile)
     }
 
-    fn insert_hash_tile(&mut self, lvl: u8, idx: u64, tile: Arc<[[u8; 32]; MTC_TILE_WIDTH]>) {
-        if self.hash_map.contains_key(&(lvl, idx)) {
-            if let Some(pos) = self.hash_order.iter().position(|&k| k == (lvl, idx)) {
-                self.hash_order.remove(pos);
+    pub(super) fn insert_hash_tile(
+        &self,
+        lvl: u8,
+        idx: u64,
+        tile: Arc<[[u8; 32]; MTC_TILE_WIDTH]>,
+    ) {
+        let mut s = self.shards[Self::hash_shard_idx(lvl, idx)].lock().unwrap();
+        if let Some(existing) = s.hash_map.get_mut(&(lvl, idx)) {
+            existing.0 = tile;
+            if let Some(pos) = s.hash_order.iter().position(|&k| k == (lvl, idx)) {
+                s.hash_order.remove(pos);
             }
-        } else if self.hash_map.len() >= MAX_LRU_HASH_TILES {
-            if let Some(evict) = self.hash_order.pop_front() {
-                self.hash_map.remove(&evict);
+            s.hash_order.push_back((lvl, idx));
+            return;
+        }
+        if s.hash_map.len() >= MAX_LRU_HASH_TILES_PER_SHARD {
+            if let Some(evict) = s.hash_order.pop_front() {
+                s.hash_map.remove(&evict);
             }
         }
-        self.hash_map.insert((lvl, idx), tile);
-        self.hash_order.push_back((lvl, idx));
+        s.hash_map.insert((lvl, idx), (tile, None));
+        s.hash_order.push_back((lvl, idx));
     }
 
-    fn get_entry_tile(&mut self, idx: u64) -> Option<Arc<Vec<u8>>> {
-        let bundle = self.entry_map.get(&idx).cloned()?;
-        if let Some(pos) = self.entry_order.iter().position(|&k| k == idx) {
-            self.entry_order.remove(pos);
+    pub(super) fn serve_sealed_hash_http(
+        &self,
+        lvl: u8,
+        idx: u64,
+        load: impl FnOnce() -> Result<Arc<[[u8; 32]; MTC_TILE_WIDTH]>, String>,
+    ) -> Result<Arc<[u8]>, String> {
+        let shard = &self.shards[Self::hash_shard_idx(lvl, idx)];
+        {
+            let mut s = shard.lock().unwrap();
+            if let Some((tile, ref mut http_opt)) = s.hash_map.get_mut(&(lvl, idx)) {
+                let body = match http_opt {
+                    Some(b) => Arc::clone(b),
+                    None => {
+                        let b: Arc<[u8]> = tile.as_flattened().into();
+                        *http_opt = Some(Arc::clone(&b));
+                        b
+                    }
+                };
+                if s.hash_order.back() != Some(&(lvl, idx)) {
+                    if let Some(pos) = s.hash_order.iter().position(|&k| k == (lvl, idx)) {
+                        s.hash_order.remove(pos);
+                    }
+                    s.hash_order.push_back((lvl, idx));
+                }
+                return Ok(body);
+            }
         }
-        self.entry_order.push_back(idx);
+        let tile = load()?;
+        let body: Arc<[u8]> = tile.as_flattened().into();
+        let mut s = shard.lock().unwrap();
+        if let Some((_, ref mut http_opt)) = s.hash_map.get_mut(&(lvl, idx)) {
+            return Ok(http_opt.get_or_insert_with(|| Arc::clone(&body)).clone());
+        }
+        if s.hash_map.len() >= MAX_LRU_HASH_TILES_PER_SHARD {
+            if let Some(evict) = s.hash_order.pop_front() {
+                s.hash_map.remove(&evict);
+            }
+        }
+        s.hash_map
+            .insert((lvl, idx), (tile, Some(Arc::clone(&body))));
+        s.hash_order.push_back((lvl, idx));
+        Ok(body)
+    }
+
+    pub(super) fn get_entry_tile(&self, idx: u64) -> Option<Arc<Vec<u8>>> {
+        let mut s = self.shards[Self::entry_shard_idx(idx)].lock().unwrap();
+        let bundle = s.entry_map.get(&idx).map(|(b, _)| Arc::clone(b))?;
+        if s.entry_order.back() != Some(&idx) {
+            if let Some(pos) = s.entry_order.iter().position(|&k| k == idx) {
+                s.entry_order.remove(pos);
+            }
+            s.entry_order.push_back(idx);
+        }
         Some(bundle)
     }
 
-    fn insert_entry_tile(&mut self, idx: u64, bundle: Arc<Vec<u8>>) {
-        if self.entry_map.contains_key(&idx) {
-            if let Some(pos) = self.entry_order.iter().position(|&k| k == idx) {
-                self.entry_order.remove(pos);
+    pub(super) fn insert_entry_tile(&self, idx: u64, bundle: Arc<Vec<u8>>) {
+        let mut s = self.shards[Self::entry_shard_idx(idx)].lock().unwrap();
+        if let Some(existing) = s.entry_map.get_mut(&idx) {
+            existing.0 = bundle;
+            existing.1 = None;
+            if let Some(pos) = s.entry_order.iter().position(|&k| k == idx) {
+                s.entry_order.remove(pos);
             }
-        } else if self.entry_map.len() >= MAX_LRU_ENTRY_TILES {
-            if let Some(evict) = self.entry_order.pop_front() {
-                self.entry_map.remove(&evict);
+            s.entry_order.push_back(idx);
+            return;
+        }
+        if s.entry_map.len() >= MAX_LRU_ENTRY_TILES_PER_SHARD {
+            if let Some(evict) = s.entry_order.pop_front() {
+                s.entry_map.remove(&evict);
             }
         }
-        self.entry_map.insert(idx, bundle);
-        self.entry_order.push_back(idx);
+        s.entry_map.insert(idx, (bundle, None));
+        s.entry_order.push_back(idx);
     }
 
-    fn evict_hash_tile(&mut self, lvl: u8, idx: u64) {
-        if self.hash_map.remove(&(lvl, idx)).is_some() {
-            if let Some(pos) = self.hash_order.iter().position(|&k| k == (lvl, idx)) {
-                self.hash_order.remove(pos);
+    pub(super) fn serve_sealed_entry_http(
+        &self,
+        idx: u64,
+        load: impl FnOnce() -> Result<Arc<Vec<u8>>, String>,
+    ) -> Result<Arc<[u8]>, String> {
+        let shard = &self.shards[Self::entry_shard_idx(idx)];
+        {
+            let mut s = shard.lock().unwrap();
+            if let Some((bundle, ref mut http_opt)) = s.entry_map.get_mut(&idx) {
+                let body = match http_opt {
+                    Some(b) => Arc::clone(b),
+                    None => {
+                        let b: Arc<[u8]> = bundle.as_slice().into();
+                        *http_opt = Some(Arc::clone(&b));
+                        b
+                    }
+                };
+                if s.entry_order.back() != Some(&idx) {
+                    if let Some(pos) = s.entry_order.iter().position(|&k| k == idx) {
+                        s.entry_order.remove(pos);
+                    }
+                    s.entry_order.push_back(idx);
+                }
+                return Ok(body);
+            }
+        }
+        let bundle = load()?;
+        let body: Arc<[u8]> = bundle.as_slice().into();
+        let mut s = shard.lock().unwrap();
+        if let Some((_, ref mut http_opt)) = s.entry_map.get_mut(&idx) {
+            return Ok(http_opt.get_or_insert_with(|| Arc::clone(&body)).clone());
+        }
+        if s.entry_map.len() >= MAX_LRU_ENTRY_TILES_PER_SHARD {
+            if let Some(evict) = s.entry_order.pop_front() {
+                s.entry_map.remove(&evict);
+            }
+        }
+        s.entry_map.insert(idx, (bundle, Some(Arc::clone(&body))));
+        s.entry_order.push_back(idx);
+        Ok(body)
+    }
+
+    pub(super) fn evict_hash_tile(&self, lvl: u8, idx: u64) {
+        let mut s = self.shards[Self::hash_shard_idx(lvl, idx)].lock().unwrap();
+        if s.hash_map.remove(&(lvl, idx)).is_some() {
+            if let Some(pos) = s.hash_order.iter().position(|&k| k == (lvl, idx)) {
+                s.hash_order.remove(pos);
             }
         }
     }
 
-    fn evict_entry_tile(&mut self, idx: u64) {
-        if self.entry_map.remove(&idx).is_some() {
-            if let Some(pos) = self.entry_order.iter().position(|&k| k == idx) {
-                self.entry_order.remove(pos);
+    pub(super) fn evict_entry_tile(&self, idx: u64) {
+        let mut s = self.shards[Self::entry_shard_idx(idx)].lock().unwrap();
+        if s.entry_map.remove(&idx).is_some() {
+            if let Some(pos) = s.entry_order.iter().position(|&k| k == idx) {
+                s.entry_order.remove(pos);
             }
+        }
+    }
+
+    pub(super) fn clear(&self) {
+        for sh in &self.shards {
+            *sh.lock().unwrap() = TileCacheShard::default();
         }
     }
 }
@@ -275,8 +385,8 @@ pub struct MtcTiledIssuanceLog {
     mem_hash_tiles: [SharedHashTiles; 7],
     /// In-memory-only sealed 256-entry bundles (`Arc`-shared; empty in disk mode).
     mem_entry_tiles: Arc<Vec<Arc<Vec<u8>>>>,
-    /// Bounded `~2 MiB` LRU cache for disk-backed immutable tiles (`MT-03`).
-    disk_cache: Arc<Mutex<BoundedTileLruCache>>,
+    /// Bounded `~2 MiB` 8-way sharded LRU cache for disk-backed immutable tiles (`MT-03`, `P4`).
+    disk_cache: Arc<ShardedTileCache>,
     /// Counter of disk `fsync` calls performed by this log handle (`MT-04` observability).
     fsync_ops: Arc<AtomicU64>,
     pub max_not_after_unix: u64,
@@ -287,6 +397,12 @@ pub struct MtcTiledIssuanceLog {
     checkpoint_bodies: [std::sync::OnceLock<Arc<[u8]>>; 2],
     landmarks_body: Arc<Mutex<Option<RenderedLandmarks>>>,
     append_file: WalAppendHandle,
+    /// Optional intra-block WAL group-commit buffer so multiple `AppendMtcLogEntry` operations in
+    /// one block coalesce into a single `append.wal` frame & 1 `fsync` (`P1`, `P2`).
+    defer_wal_sync: bool,
+    deferred_wal_start_index: Option<u64>,
+    deferred_wal_max_na: u64,
+    deferred_wal_entries: Vec<Vec<u8>>,
     /// Bounded history of recent published checkpoints (up to [`MTC_RECENT_CHECKPOINTS_CAP`]) so
     /// already-settled orders can recover covering subtrees even after later checkpoints advance (`M10`).
     pub recent_checkpoints: Vec<Arc<MtcCheckpoint>>,
@@ -300,7 +416,7 @@ pub struct MtcTiledIssuanceLog {
 
 type PreparedAppendBatch = (u64, Vec<Vec<u8>>, Vec<[u8; 32]>, u64, Vec<u64>);
 
-fn fold_power_of_two_hashes(slice: &[[u8; 32]]) -> [u8; 32] {
+pub(crate) fn fold_power_of_two_hashes(slice: &[[u8; 32]]) -> [u8; 32] {
     debug_assert!(!slice.is_empty() && slice.len().is_power_of_two());
     if slice.len() == 1 {
         return slice[0];
@@ -383,6 +499,28 @@ pub fn audit_and_fold_entry_bundle(
     expected_ca_id: &TrustAnchorId,
     frontier: &mut MtcSingleLogFrontier,
 ) -> Result<(), String> {
+    audit_and_fold_entry_bundle_with_leaves(
+        raw,
+        expected_count,
+        skip_prefix_count,
+        track,
+        expected_ca_id,
+        frontier,
+        None,
+    )
+}
+
+/// Audits an entry bundle and optionally appends the audited unseen leaf hashes to `out_leaves`
+/// so Mirror Cosigners can verify covering subtrees in `[prev_size, tree_size)` locally (`P3`).
+pub(crate) fn audit_and_fold_entry_bundle_with_leaves(
+    raw: &[u8],
+    expected_count: usize,
+    skip_prefix_count: usize,
+    track: MtcCaTrack,
+    expected_ca_id: &TrustAnchorId,
+    frontier: &mut MtcSingleLogFrontier,
+    mut out_leaves: Option<&mut Vec<[u8; 32]>>,
+) -> Result<(), String> {
     use rayon::prelude::*;
     if expected_count > MTC_TILE_WIDTH || skip_prefix_count > expected_count {
         return Err("MIRROR_ENTRY_BUNDLE_COUNT_MISMATCH".into());
@@ -423,12 +561,20 @@ pub fn audit_and_fold_entry_bundle(
     let mut next = *frontier;
     if entries.len() >= 32 {
         let hashes: Result<Vec<_>, _> = entries.par_iter().map(audit).collect();
-        for leaf in hashes? {
+        let hashes = hashes?;
+        for &leaf in &hashes {
             next.append_leaf_hash(leaf)?;
+        }
+        if let Some(ref mut dst) = out_leaves {
+            dst.extend_from_slice(&hashes);
         }
     } else {
         for wire in &entries {
-            next.append_leaf_hash(audit(wire)?)?;
+            let leaf = audit(wire)?;
+            next.append_leaf_hash(leaf)?;
+            if let Some(ref mut dst) = out_leaves {
+                dst.push(leaf);
+            }
         }
     }
     *frontier = next;
@@ -495,33 +641,28 @@ fn write_immutable_tile_no_dir_sync(
     fs::rename(&tmp, target).map_err(|e| format!("ATOMIC_RENAME_FAILED: {e}"))
 }
 
+fn sync_parent_dir_counted(dir_path: &Path, fsync_counter: &AtomicU64) -> Result<(), String> {
+    #[cfg(unix)]
+    if !dir_path.as_os_str().is_empty() {
+        let dir =
+            fs::File::open(dir_path).map_err(|e| format!("OPEN_PARENT_DIR_FAILED: {e}"))?;
+        dir.sync_all()
+            .map_err(|e| format!("FSYNC_PARENT_DIR_FAILED: {e}"))?;
+        fsync_counter.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+    #[cfg(not(unix))]
+    let _ = (dir_path, fsync_counter);
+    Ok(())
+}
+
 fn atomic_write_file_counted(
     target: &Path,
     bytes: &[u8],
     fsync_counter: &AtomicU64,
 ) -> Result<(), String> {
+    write_immutable_tile_no_dir_sync(target, bytes, fsync_counter)?;
     if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("MKDIR_FAILED: {e}"))?;
-    }
-    let tmp = target.with_extension("tmp");
-    {
-        let mut f = fs::File::create(&tmp).map_err(|e| format!("CREATE_TMP_FAILED: {e}"))?;
-        f.write_all(bytes)
-            .map_err(|e| format!("WRITE_TMP_FAILED: {e}"))?;
-        f.sync_all()
-            .map_err(|e| format!("FSYNC_TMP_FAILED: {e}"))?;
-        fsync_counter.fetch_add(1, AtomicOrdering::Relaxed);
-    }
-    fs::rename(&tmp, target).map_err(|e| format!("ATOMIC_RENAME_FAILED: {e}"))?;
-    #[cfg(unix)]
-    if let Some(parent) = target.parent() {
-        if !parent.as_os_str().is_empty() {
-            let dir =
-                fs::File::open(parent).map_err(|e| format!("OPEN_PARENT_DIR_FAILED: {e}"))?;
-            dir.sync_all()
-                .map_err(|e| format!("FSYNC_PARENT_DIR_FAILED: {e}"))?;
-            fsync_counter.fetch_add(1, AtomicOrdering::Relaxed);
-        }
+        sync_parent_dir_counted(parent, fsync_counter)?;
     }
     Ok(())
 }

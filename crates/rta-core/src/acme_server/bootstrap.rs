@@ -131,6 +131,30 @@ pub fn start_cached_test_qtn_acme_cluster(
     (addr, st)
 }
 
+#[cfg(test)]
+#[doc(hidden)]
+pub fn seed_cached_test_data_dir(target_dir: &Path) -> Result<(), String> {
+    fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+        fs::create_dir_all(dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
+        for entry in fs::read_dir(src).map_err(|e| format!("readdir {}: {e}", src.display()))? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let ty = entry.file_type().map_err(|e| e.to_string())?;
+            let dst_path = dst.join(entry.file_name());
+            if ty.is_dir() {
+                copy_dir_recursive(&entry.path(), &dst_path)?;
+            } else if entry.file_name() != "ready" {
+                fs::copy(entry.path(), &dst_path)
+                    .map_err(|e| format!("copy {} -> {}: {e}", entry.path().display(), dst_path.display()))?;
+            }
+        }
+        Ok(())
+    }
+    let tpl_dir = ensure_cached_test_genesis_template_dir()?;
+    copy_dir_recursive(&tpl_dir, target_dir)?;
+    fs::create_dir_all(target_dir.join("wal"))
+        .map_err(|e| format!("mkdir {}/wal: {e}", target_dir.display()))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 struct PersistedCommitteeTranscriptCbor {
     #[cbor(key = 1)]
@@ -1327,6 +1351,7 @@ pub fn start_gateway_with_config(
         cleaned_retired_generations: 0,
         mirror_in_flight: Default::default(),
         mtc_checkpoint_singleflight: Arc::new((Mutex::new([false; 2]), std::sync::Condvar::new())),
+        mtc_microbatch: Arc::new(MtcFinalizeBatchCoordinator::default()),
         mtc_revoked_serials: BTreeMap::new(),
         mtc_status_revision: 1,
         mtc_cosigners_cache: Mutex::new(BTreeMap::new()),
@@ -1459,36 +1484,80 @@ pub fn start_gateway_with_config(
     };
     shared.lock().unwrap().shutdown_handle = Some(shutdown_handle.clone());
 
+    // `P3`: Pre-warmed HTTP/1.1 worker pool (`32` persistent workers -> 0 `pthread_create` churn
+    // under steady-state Keep-Alive traffic) with bounded overflow up to `MAX_CONCURRENT_HTTP_CONNS`
+    // (`128`) so re-entrant mirror callbacks into `/mtc/*` can never deadlock behind finalize calls!
+    let (conn_tx, conn_rx) =
+        std::sync::mpsc::sync_channel::<TcpStream>(MAX_CONCURRENT_HTTP_CONNS);
+    let shared_conn_rx = Arc::new(Mutex::new(conn_rx));
+    for _ in 0..GATEWAY_HTTP_POOL_WORKERS {
+        let rx_w = Arc::clone(&shared_conn_rx);
+        let st_weak = shared_srv.clone();
+        let vw = Arc::clone(&view_srv);
+        let ctr = Arc::clone(&active_conns);
+        let stp = Arc::clone(&stop_srv);
+        thread::spawn(move || loop {
+            let next = {
+                let guard = rx_w.lock().unwrap();
+                guard.recv()
+            };
+            let Ok(stream) = next else { break };
+            struct ConnGuard(Arc<AtomicUsize>);
+            impl Drop for ConnGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            let _guard = ConnGuard(Arc::clone(&ctr));
+            handle_http_connection(stream, st_weak.clone(), Arc::clone(&vw), Arc::clone(&stp));
+        });
+    }
+
     thread::spawn(move || {
         for conn in http_listener.incoming() {
             if stop_srv.load(Ordering::SeqCst) {
                 break;
             }
-            let Some(st) = shared_srv.upgrade() else {
+            if shared_srv.strong_count() == 0 {
                 break;
-            };
+            }
             if let Ok(mut stream) = conn {
-                if active_conns.load(Ordering::Relaxed) >= MAX_CONCURRENT_HTTP_CONNS {
+                let cur = active_conns.load(Ordering::Relaxed);
+                if cur >= MAX_CONCURRENT_HTTP_CONNS {
                     let _ = stream.write_all(
                         b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     );
                     continue;
                 }
-                let vw = Arc::clone(&view_srv);
-                let ctr = Arc::clone(&active_conns);
-                ctr.fetch_add(1, Ordering::Relaxed);
-                thread::spawn(move || {
-                    struct ConnGuard(Arc<AtomicUsize>);
-                    impl Drop for ConnGuard {
-                        fn drop(&mut self) {
-                            self.0.fetch_sub(1, Ordering::Relaxed);
+                active_conns.fetch_add(1, Ordering::Relaxed);
+                if cur + 1 <= GATEWAY_HTTP_POOL_WORKERS {
+                    if let Err(err) = conn_tx.try_send(stream) {
+                        active_conns.fetch_sub(1, Ordering::Relaxed);
+                        if let std::sync::mpsc::TrySendError::Full(mut s) = err {
+                            let _ = s.write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
                         }
                     }
-                    let _guard = ConnGuard(ctr);
-                    handle_http_connection(stream, st, vw);
-                });
+                } else {
+                    let st_weak = shared_srv.clone();
+                    let vw = Arc::clone(&view_srv);
+                    let ctr = Arc::clone(&active_conns);
+                    let stp = Arc::clone(&stop_srv);
+                    thread::spawn(move || {
+                        struct ConnGuard(Arc<AtomicUsize>);
+                        impl Drop for ConnGuard {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::Relaxed);
+                            }
+                        }
+                        let _guard = ConnGuard(ctr);
+                        handle_http_connection(stream, st_weak, vw, stp);
+                    });
+                }
             }
         }
+        drop(conn_tx);
     });
 
     // Ensure any uncheckpointed restored MTC leaves are checkpointed now that `http_listener` is live:

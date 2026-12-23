@@ -23,7 +23,7 @@ pub struct L1HeaderTiledLog {
     tail_hash_tiles: [Vec<[u8; 32]>; 7],
     mem_hash_tiles: [Vec<Arc<[[u8; 32]; MTC_TILE_WIDTH]>>; 7],
     tile_dir: Option<PathBuf>,
-    disk_cache: Arc<Mutex<BoundedTileLruCache>>,
+    disk_cache: Arc<ShardedTileCache>,
     fsync_ops: Arc<AtomicU64>,
 }
 
@@ -48,7 +48,7 @@ impl L1HeaderTiledLog {
             tail_hash_tiles: core::array::from_fn(|_| Vec::new()),
             mem_hash_tiles: core::array::from_fn(|_| Vec::new()),
             tile_dir: None,
-            disk_cache: Arc::new(Mutex::new(BoundedTileLruCache::default())),
+            disk_cache: Arc::new(ShardedTileCache::default()),
             fsync_ops: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -63,7 +63,7 @@ impl L1HeaderTiledLog {
             tail_hash_tiles: core::array::from_fn(|_| Vec::new()),
             mem_hash_tiles: core::array::from_fn(|_| Vec::new()),
             tile_dir,
-            disk_cache: Arc::new(Mutex::new(BoundedTileLruCache::default())),
+            disk_cache: Arc::new(ShardedTileCache::default()),
             fsync_ops: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -209,8 +209,6 @@ impl L1HeaderTiledLog {
                 }
                 cleanup_sealed_partial_dir(dir, &rel);
                 self.disk_cache
-                    .lock()
-                    .unwrap()
                     .insert_hash_tile(lvl as u8, t_idx, Arc::clone(&arc_tile));
             }
             if !is_disk {
@@ -240,12 +238,7 @@ impl L1HeaderTiledLog {
                 .cloned()
                 .ok_or_else(|| "L1_HDR_MEM_TILE_OUT_OF_BOUNDS".to_string());
         }
-        if let Some(hit) = self
-            .disk_cache
-            .lock()
-            .unwrap()
-            .get_hash_tile(tile_level, tile_index)
-        {
+        if let Some(hit) = self.disk_cache.get_hash_tile(tile_level, tile_index) {
             return Ok(hit);
         }
         let dir = self.tile_dir.as_ref().unwrap();
@@ -260,8 +253,6 @@ impl L1HeaderTiledLog {
         }
         let arc = Arc::new(arr);
         self.disk_cache
-            .lock()
-            .unwrap()
             .insert_hash_tile(tile_level, tile_index, Arc::clone(&arc));
         Ok(arc)
     }
@@ -491,9 +482,15 @@ impl L1HeaderTiledLog {
                 let sealed = partial_width.is_none()
                     && level <= 6
                     && tile_index < self.tree_size() >> (8 * (level + 1));
-                let bytes = tile_body(&self.disk_cache, rel_path, sealed, || {
-                    self.read_hash_tile(level, tile_index, partial_width)
-                })?;
+                let bytes = if sealed {
+                    self.disk_cache
+                        .serve_sealed_hash_http(level, tile_index, || {
+                            self.load_sealed_hash_tile(level, tile_index)
+                        })?
+                } else {
+                    self.read_hash_tile(level, tile_index, partial_width)?
+                        .into()
+                };
                 Ok((partial_width.is_none(), bytes))
             }
             C2spTileRequest::EntryBundle { .. } => {

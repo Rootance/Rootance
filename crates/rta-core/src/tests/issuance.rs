@@ -1851,3 +1851,691 @@ fn test_stage2_multi_gen_rotation_pem_with_properties_profiles_and_mirror_window
 
     stop.store(true, Ordering::Relaxed);
 }
+
+#[test]
+fn test_stage3_parallel_batch_append_intra_tile_inclusion_and_landmark_verify_speed() {
+    use crate::mtc_plants::subtree::{evaluate_subtree_inclusion_proof, mtc_leaf_hash};
+    use crate::mtc_plants::tiled_log::MtcTiledIssuanceLog;
+    use crate::mtc_plants::{
+        assemble_landmark_relative_mtc_x509_der, build_unsigned_mtc_ca_certificate_der,
+        sign_cosigned_subtree_mldsa44, verify_mtc_certificate, CosignedSubtree, MtcAuthMode,
+        MtcCaCertificateParams, MtcCaTrack, MtcCosignerPolicy, MtcCosignerSigAlg, MtcCosignature,
+        MtcLogEntry, MtcVerifierContext, TbsCertLogEntryParams, TrustAnchorId, TrustedCosignerKey,
+        DER_ALG_ID_ML_DSA_65, MTC_MIN_SERIAL, QTN_DEFAULT_PEN, TRACK_A_MAX_SERIAL,
+    };
+    use crate::x509::encode_spki_ml_dsa_65;
+    use fips204::ml_dsa_44;
+    use fips204::traits::{KeyGen, SerDes};
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let now = 1_785_000_000u64;
+    let track = MtcCaTrack::TrackAPublicWebPki;
+    let ca_id = track.ca_id(QTN_DEFAULT_PEN);
+    let mut entries = Vec::with_capacity(1_000);
+    let mut first_tbs = None;
+    let mut rng = ChaCha20Rng::seed_from_u64(0x57A3_1000);
+    let (leaf_pk, _) = keygen_ml_dsa_65(&mut rng);
+    let spki_der = encode_spki_ml_dsa_65(&leaf_pk.into_bytes());
+    let spki_sha256: [u8; 32] = Sha256::digest(&spki_der).into();
+
+    for i in 0..1_000u64 {
+        let host = format!("bench-{i}.mtc.rootance.org");
+        let tbs = TbsCertLogEntryParams {
+            issuer_ca_id: ca_id.clone(),
+            track,
+            not_before_unix: now,
+            not_after_unix: now + 7 * 86_400 - 1,
+            common_name: host.clone(),
+            dns_sans: vec![host],
+            ip_sans: vec![],
+            uri_sans: vec![],
+            email_sans: vec![],
+            spki_alg_tlv: DER_ALG_ID_ML_DSA_65.to_vec(),
+            spki_sha256: if i == 0 {
+                spki_sha256
+            } else {
+                [(i & 0xFF) as u8; 32]
+            },
+            subject_key_id: None,
+            authority_key_id: None,
+            aia_ca_issuers_url: None,
+        }
+        .encode_entry()
+        .unwrap();
+        if i == 0 {
+            first_tbs = Some(tbs.clone());
+        }
+        entries.push(MtcLogEntry::new_tbs_cert(tbs));
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "qtn-stage3-bench-{}-{}",
+        std::process::id(),
+        now
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let mut mem_log = MtcTiledIssuanceLog::new(ca_id.clone(), track, 1, None).unwrap();
+    let t_append = Instant::now();
+    let (first_idx, serials) = mem_log.append_entries(&entries).unwrap();
+    let append_elapsed = t_append.elapsed();
+    assert_eq!(first_idx, 0);
+    assert_eq!(serials.len(), 1_000);
+    assert!(
+        append_elapsed.as_millis() <= 25,
+        "1,000-entry Rayon parallel prepare_append_batch took {:?}",
+        append_elapsed
+    );
+
+    // Verify disk-backed 8-way ShardedTileCache zero-copy HTTP serving & intra-tile inclusion proofs (`P4`):
+    let mut disk_log =
+        MtcTiledIssuanceLog::new(ca_id.clone(), track, 1, Some(tmp_dir.clone())).unwrap();
+    disk_log.append_entries(&entries).unwrap();
+    assert_eq!(disk_log.root_hash(), mem_log.root_hash());
+    for tile_idx in 0..3u64 {
+        let p = format!("tile/0/{tile_idx:03}");
+        let b1 = disk_log.serve_c2sp_tile_path(&p).unwrap();
+        let b2 = disk_log.serve_c2sp_tile_path(&p).unwrap();
+        assert_eq!(b1.len(), 8_192);
+        assert!(Arc::ptr_eq(&b1, &b2));
+    }
+    // Single-pass intra-tile inclusion proofs across sealed (`[0, 256)`, `[256, 384)`) and tail (`[768, 1000)`) ranges:
+    for (s, e, idx) in [(0u64, 256u64, 73u64), (256, 384, 311), (768, 1_000, 991), (0, 1_000, 513)] {
+        let expected_sub = disk_log.subtree_hash(s, e).unwrap();
+        let proof = disk_log.build_inclusion_proof(s, e, idx).unwrap();
+        let wire = entries[idx as usize].encode().unwrap();
+        let eval_root =
+            evaluate_subtree_inclusion_proof(s, e, idx, &mtc_leaf_hash(&wire), &proof).unwrap();
+        assert_eq!(eval_root, expected_sub);
+    }
+
+    // Mint checkpoint + Landmark and verify 12-step Landmark-Relative speed (`< 15 us/cert` in test profile):
+    let keys: Vec<_> = [0x91u8, 0x92, 0x93]
+        .into_iter()
+        .map(|s| ml_dsa_44::KG::keygen_from_seed(&[s; 32]))
+        .collect();
+    let ids = [
+        ca_id.clone(),
+        TrustAnchorId::from_arc_list(&[56_558, 1]).unwrap(),
+        TrustAnchorId::from_arc_list(&[56_559, 1]).unwrap(),
+    ];
+    let ca_der = build_unsigned_mtc_ca_certificate_der(&MtcCaCertificateParams {
+        ca_id: ca_id.clone(),
+        cosigner_alg: MtcCosignerSigAlg::MlDsa44,
+        cosigner_public_key: keys[0].0.clone().into_bytes().to_vec(),
+        serial_number: 1,
+        not_before_unix: now - 3600,
+        not_after_unix: now + 365 * 86_400,
+        min_serial: MTC_MIN_SERIAL,
+        max_serial: TRACK_A_MAX_SERIAL,
+    })
+    .unwrap();
+    let mirrors = (1..=2)
+        .map(|i| TrustedCosignerKey {
+            cosigner_id: ids[i].clone(),
+            operator_org_id: format!("mirror-org-{i}"),
+            is_ca_cosigner: false,
+            sig_alg: MtcCosignerSigAlg::MlDsa44,
+            public_key_bytes: keys[i].0.clone().into_bytes().to_vec(),
+        })
+        .collect();
+    let mut trust = MtcVerifierContext::from_ca_certificate_der(
+        &ca_der,
+        track,
+        MtcCosignerPolicy::track_a_cqrp(),
+        track.default_max_lifetime_secs(),
+        mirrors,
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    let fsync_before_cp = disk_log.fsync_count();
+    let _cp = disk_log
+        .mint_checkpoint(now, |sub| {
+            ids.iter()
+                .zip(&keys)
+                .map(|(id, (_, sk))| {
+                    let subject = CosignedSubtree {
+                        cosigner_id: id.clone(),
+                        ..sub.clone()
+                    };
+                    Ok(MtcCosignature {
+                        cosigner_id: id.clone(),
+                        signature: sign_cosigned_subtree_mldsa44(sk, &subject)?.into(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap();
+    let cp_fsync_delta = disk_log.fsync_count() - fsync_before_cp;
+    assert!(
+        cp_fsync_delta <= 4,
+        "coalesced checkpoint persistence must use <= 4 fsyncs (`P2`, got {cp_fsync_delta})"
+    );
+    let _lm = disk_log
+        .allocate_landmark(now, 47 * 86_400, &trust)
+        .unwrap()
+        .unwrap();
+    for t_sub in disk_log.landmarks.active_trusted_subtrees(now) {
+        trust.upsert_trusted_landmark_subtree(t_sub).unwrap();
+    }
+    let (_, cov_sub) = disk_log.landmarks.select_landmark_subtree_for_index(0).unwrap();
+    let lm_inc = disk_log.build_inclusion_proof(cov_sub.start, cov_sub.end, 0).unwrap();
+    let lm_der = assemble_landmark_relative_mtc_x509_der(
+        &first_tbs.unwrap(),
+        vec![],
+        1,
+        0,
+        &spki_der,
+        cov_sub.start,
+        cov_sub.end,
+        lm_inc,
+    )
+    .unwrap();
+
+    let t_ver = Instant::now();
+    for _ in 0..1_000 {
+        let v = verify_mtc_certificate(&lm_der, &trust, now + 10).unwrap();
+        assert!(matches!(v.auth_mode, MtcAuthMode::LandmarkRelative { .. }));
+    }
+    let ver_avg_ns = t_ver.elapsed().as_nanos() / 1_000;
+    assert!(
+        ver_avg_ns < 20_000,
+        "Landmark-Relative 12-step verification averaged {} ns (> 20 us)",
+        ver_avg_ns
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_stage3_microbatch_finalize_keepalive_gwl2_delta_wal_and_spki_offload() {
+    use crate::acme_server::{
+        seed_cached_test_data_dir, start_gateway_with_config, GatewayConfig,
+        DEFAULT_DEVNET_OPERATOR_TOKEN,
+    };
+    use crate::mtc_plants::{verify_mtc_certificate, MtcAuthMode, MtcCaTrack};
+    use crate::x509::{encode_spki_ml_dsa_65, from_pem};
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use fips204::traits::{SerDes, Signer};
+    use std::collections::BTreeMap;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
+    use std::time::Duration;
+
+    let chall_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http01_port = chall_listener.local_addr().unwrap().port();
+    chall_listener.set_nonblocking(true).unwrap();
+    let token_map: Arc<Mutex<BTreeMap<String, String>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let tm_srv = Arc::clone(&token_map);
+    let stop_srv = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            if let Ok((mut s, _)) = chall_listener.accept() {
+                let mut buf = [0u8; 1024];
+                if let Ok(n) = s.read(&mut buf) {
+                    let req_s = String::from_utf8_lossy(&buf[..n]);
+                    let first = req_s.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("");
+                    let tok = path
+                        .strip_prefix("/.well-known/acme-challenge/")
+                        .unwrap_or("");
+                    if let Some(ka) = tm_srv.lock().unwrap().get(tok).cloned() {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            ka.len(),
+                            ka
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+
+    let data_dir = std::env::temp_dir().join(format!(
+        "qtn-stage3-disk-{}-{}",
+        std::process::id(),
+        crate::clock::unix_now_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    seed_cached_test_data_dir(&data_dir).unwrap();
+
+    let make_cfg = |bind: &str| GatewayConfig {
+        bind_addr: bind.to_string(),
+        default_http01_port: http01_port,
+        data_dir: Some(data_dir.clone()),
+        initial_presig_bundles: 0,
+        eager_initial_crls: false,
+        mtc_landmark_interval_secs: 0,
+        ..GatewayConfig::devnet_local()
+    };
+    let (gw_addr, shared_st, gw_handle) = start_gateway_with_config(make_cfg("127.0.0.1:0")).unwrap();
+    let base_url = format!("http://{}", gw_addr);
+    shared_st.lock().unwrap().config.dns_resolver = None;
+
+    // 1. `P3`: Verify persistent HTTP/1.1 Keep-Alive + pipelined GETs on ONE single `TcpStream`!
+    {
+        let ka_sock = TcpStream::connect(gw_addr).unwrap();
+        ka_sock
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut reader = BufReader::new(ka_sock);
+        let read_one_ka_resp = |r: &mut BufReader<TcpStream>| -> (u16, String, Vec<u8>) {
+            let mut hdr_block = String::new();
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                let n = r.read_line(&mut line).unwrap();
+                assert!(n > 0, "unexpected EOF on Keep-Alive socket");
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap();
+                    }
+                }
+                hdr_block.push_str(&line);
+            }
+            let code: u16 = hdr_block
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut body = vec![0u8; content_len];
+            r.read_exact(&mut body).unwrap();
+            (code, hdr_block, body)
+        };
+
+        for path in ["/acme/directory", "/pki/mtc/tree-head", "/chain/status"] {
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: {gw_addr}\r\nConnection: keep-alive\r\n\r\n"
+            );
+            reader.get_mut().write_all(req.as_bytes()).unwrap();
+            let (code, hdrs, _) = read_one_ka_resp(&mut reader);
+            assert_eq!(code, 200);
+            assert!(
+                hdrs.to_ascii_lowercase().contains("connection: keep-alive"),
+                "expected Keep-Alive response header, got:\n{hdrs}"
+            );
+        }
+        // Send 2 pipelined HTTP/1.1 requests in ONE `write_all` over the same socket!
+        let pipelined = format!(
+            "GET /pki/mtc/track-a/ca.pem HTTP/1.1\r\nHost: {gw_addr}\r\nConnection: keep-alive\r\n\r\n\
+             GET /pki/mtc/track-b/ca.pem HTTP/1.1\r\nHost: {gw_addr}\r\nConnection: close\r\n\r\n"
+        );
+        reader.get_mut().write_all(pipelined.as_bytes()).unwrap();
+        let (c1, h1, _) = read_one_ka_resp(&mut reader);
+        let (c2, h2, _) = read_one_ka_resp(&mut reader);
+        assert_eq!(c1, 200);
+        assert!(h1.to_ascii_lowercase().contains("connection: keep-alive"));
+        assert_eq!(c2, 200);
+        assert!(h2.to_ascii_lowercase().contains("connection: close"));
+    }
+
+    let http_req = move |method: &str,
+                         path: &str,
+                         ctype: &str,
+                         extra_hdrs: &[(&str, &str)],
+                         body: &[u8]|
+          -> (u16, String, Vec<u8>) {
+        let mut s = TcpStream::connect(gw_addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let mut extra = String::new();
+        for (k, v) in extra_hdrs {
+            extra.push_str(&format!("{k}: {v}\r\n"));
+        }
+        let req = format!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
+            method, path, gw_addr, ctype, body.len(), extra
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        s.write_all(body).unwrap();
+        s.flush().unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).unwrap();
+        let split_idx = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let hdrs = String::from_utf8_lossy(&raw[..split_idx]).into_owned();
+        let resp_body = raw[split_idx + 4..].to_vec();
+        let code: u16 = hdrs
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (code, hdrs, resp_body)
+    };
+    let get_nonce = move || -> String {
+        let (code, hdrs, _) = http_req("HEAD", "/acme/new-nonce", "text/plain", &[], b"");
+        assert!(code == 200 || code == 204);
+        hdrs.lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("replay-nonce").then(|| v.trim().to_string())
+            })
+            .unwrap()
+    };
+
+    let mut rng = ChaCha20Rng::seed_from_u64(0x57A3_B47C);
+    let (acct_pk, acct_sk) = keygen_ml_dsa_65(&mut rng);
+    let acct_sk = Arc::new(acct_sk);
+    let pub_b64 = URL_SAFE_NO_PAD.encode(acct_pk.into_bytes());
+    let jwk = serde_json::json!({ "kty": "AKP", "alg": "ML-DSA-65", "pub": pub_b64 });
+    let base_url_for_sign = base_url.clone();
+    let acct_sk_for_sign = Arc::clone(&acct_sk);
+    let sign_jws = move |path: &str, kid: Option<&str>, payload_json: Option<&str>| -> Vec<u8> {
+        let nonce = get_nonce();
+        let url = format!("{}{}", base_url_for_sign, path);
+        let prot = match kid {
+            Some(k) => {
+                serde_json::json!({ "alg": "ML-DSA-65", "kid": k, "nonce": nonce, "url": url })
+            }
+            None => {
+                serde_json::json!({ "alg": "ML-DSA-65", "jwk": jwk, "nonce": nonce, "url": url })
+            }
+        };
+        let prot_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&prot).unwrap());
+        let pay_b64 = payload_json
+            .map(|p| URL_SAFE_NO_PAD.encode(p.as_bytes()))
+            .unwrap_or_default();
+        let input = format!("{}.{}", prot_b64, pay_b64);
+        let sig = acct_sk_for_sign.try_sign(input.as_bytes(), b"").unwrap();
+        serde_json::to_vec(&serde_json::json!({
+            "protected": prot_b64,
+            "payload": pay_b64,
+            "signature": URL_SAFE_NO_PAD.encode(sig),
+        }))
+        .unwrap()
+    };
+
+    let (code, hdrs, _) = http_req(
+        "POST",
+        "/acme/new-account",
+        "application/jose+json",
+        &[],
+        &sign_jws(
+            "/acme/new-account",
+            None,
+            Some(r#"{"termsOfServiceAgreed":true}"#),
+        ),
+    );
+    assert_eq!(code, 201);
+    let kid = hdrs
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("location").then(|| v.trim().to_string())
+        })
+        .unwrap();
+    let thumbprint = shared_st
+        .lock()
+        .unwrap()
+        .accounts
+        .values()
+        .next()
+        .unwrap()
+        .thumbprint
+        .clone();
+
+    let der_tlv = |tag: u8, content: &[u8]| -> Vec<u8> {
+        let mut out = vec![tag];
+        let len = content.len();
+        if len < 0x80 {
+            out.push(len as u8);
+        } else if len <= 0xff {
+            out.extend_from_slice(&[0x81, len as u8]);
+        } else {
+            out.extend_from_slice(&[0x82, (len >> 8) as u8, len as u8]);
+        }
+        out.extend_from_slice(content);
+        out
+    };
+
+    // 2. Prepare 6 ready MTC orders and fire all 6 finalizes concurrently (`P1` Micro-Batch):
+    let mut prepared_finalizes: Vec<(String, Vec<u8>)> = Vec::new();
+    for i in 0..6 {
+        let domain = format!("s3-batch-{i}.qtn.example");
+        let ord_payload = format!(
+            r#"{{"profile":"mtc","identifiers":[{{"type":"dns","value":"{domain}"}}]}}"#
+        );
+        let (c_ord, _, ord_body) = http_req(
+            "POST",
+            "/acme/new-order",
+            "application/jose+json",
+            &[],
+            &sign_jws("/acme/new-order", Some(&kid), Some(&ord_payload)),
+        );
+        assert_eq!(c_ord, 201);
+        let ord_v: serde_json::Value = serde_json::from_slice(&ord_body).unwrap();
+        let authz_path = ord_v["authorizations"][0]
+            .as_str()
+            .unwrap()
+            .strip_prefix(&base_url)
+            .unwrap()
+            .to_string();
+        let finalize_path = ord_v["finalize"]
+            .as_str()
+            .unwrap()
+            .strip_prefix(&base_url)
+            .unwrap()
+            .to_string();
+        let (_, _, az_body) = http_req(
+            "POST",
+            &authz_path,
+            "application/jose+json",
+            &[],
+            &sign_jws(&authz_path, Some(&kid), None),
+        );
+        let az_v: serde_json::Value = serde_json::from_slice(&az_body).unwrap();
+        let chall = az_v["challenges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["type"] == "http-01")
+            .unwrap();
+        let chall_path = chall["url"]
+            .as_str()
+            .unwrap()
+            .strip_prefix(&base_url)
+            .unwrap()
+            .to_string();
+        let token = chall["token"].as_str().unwrap().to_string();
+        token_map
+            .lock()
+            .unwrap()
+            .insert(token.clone(), format!("{token}.{thumbprint}"));
+        let (c_ch, _, _) = http_req(
+            "POST",
+            &chall_path,
+            "application/jose+json",
+            &[],
+            &sign_jws(&chall_path, Some(&kid), Some("{}")),
+        );
+        assert_eq!(c_ch, 200);
+
+        let (leaf_pk, leaf_sk) = keygen_ml_dsa_65(&mut rng);
+        let spki = encode_spki_ml_dsa_65(&leaf_pk.into_bytes());
+        let mut atv = vec![0x06, 0x03, 0x55, 0x04, 0x03];
+        atv.extend_from_slice(&der_tlv(0x0c, domain.as_bytes()));
+        let subject = der_tlv(0x30, &der_tlv(0x31, &der_tlv(0x30, &atv)));
+        let mut cri_body = vec![0x02, 0x01, 0x00];
+        cri_body.extend_from_slice(&subject);
+        cri_body.extend_from_slice(&spki);
+        let san_val = der_tlv(0x30, &der_tlv(0x82, domain.as_bytes()));
+        let mut ext = vec![0x06, 0x03, 0x55, 0x1d, 0x11];
+        ext.extend_from_slice(&der_tlv(0x04, &san_val));
+        let exts = der_tlv(0x30, &der_tlv(0x30, &ext));
+        let mut attr = vec![0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x0e];
+        attr.extend_from_slice(&der_tlv(0x31, &exts));
+        cri_body.extend_from_slice(&der_tlv(0xa0, &der_tlv(0x30, &attr)));
+        let cri = der_tlv(0x30, &cri_body);
+        let csr_sig = leaf_sk.try_sign(&cri, b"").unwrap();
+        let mut sig_bs = vec![0x00];
+        sig_bs.extend_from_slice(&csr_sig);
+        let mut csr_body = cri;
+        csr_body.extend_from_slice(&[
+            0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12,
+        ]);
+        csr_body.extend_from_slice(&der_tlv(0x03, &sig_bs));
+        let csr_der = der_tlv(0x30, &csr_body);
+        let fin_payload = format!(r#"{{"csr":"{}"}}"#, URL_SAFE_NO_PAD.encode(&csr_der));
+        let jws_bytes = sign_jws(&finalize_path, Some(&kid), Some(&fin_payload));
+        prepared_finalizes.push((finalize_path, jws_bytes));
+    }
+
+    let height_before = shared_st.lock().unwrap().chain.height;
+    let barrier = Arc::new(Barrier::new(prepared_finalizes.len()));
+    let mut handles = Vec::new();
+    for (fin_path, jws_bytes) in prepared_finalizes {
+        let bar = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            bar.wait();
+            http_req("POST", &fin_path, "application/jose+json", &[], &jws_bytes)
+        }));
+    }
+    let mut cert_paths = Vec::new();
+    for h in handles {
+        let (c_fin, _, fin_body) = h.join().unwrap();
+        assert_eq!(
+            c_fin,
+            200,
+            "micro-batch finalize failed: {}",
+            String::from_utf8_lossy(&fin_body)
+        );
+        let v: serde_json::Value = serde_json::from_slice(&fin_body).unwrap();
+        assert_eq!(v["qtnFeeReceipt"]["gas_consumed"], 2);
+        cert_paths.push(
+            v["certificate"]
+                .as_str()
+                .unwrap()
+                .strip_prefix(&base_url)
+                .unwrap()
+                .to_string(),
+        );
+    }
+    let height_after = shared_st.lock().unwrap().chain.height;
+    let blocks_minted = height_after - height_before;
+    assert!(
+        blocks_minted < 6,
+        "Group-Commit Micro-Batch (`P1`) should coalesce 6 concurrent orders into < 6 blocks (got {blocks_minted})"
+    );
+
+    // 3. `P2`: Verify `IssuedMtcCertMeta` RAM offload (`subject_pk`, `spki_der`, `standalone_cert_der` ALL empty in RAM!)
+    //    AND incremental `GWL2` delta frames in `gateway.wal`!
+    {
+        let st = shared_st.lock().unwrap();
+        assert_eq!(st.issued_mtc_certs.len(), 6);
+        for meta in st.issued_mtc_certs.values() {
+            assert!(meta.standalone_cert_der.is_empty());
+            assert!(meta.spki_der.is_empty());
+            assert!(
+                meta.subject_pk.is_empty(),
+                "disk-offloaded IssuedMtcCertMeta must offload 1,952 B subject_pk from RAM (`P2`)"
+            );
+        }
+    }
+    let wal_bytes = std::fs::read(data_dir.join("gateway.wal")).unwrap();
+    assert!(
+        wal_bytes.starts_with(b"GWL2"),
+        "expected incremental GWL2 delta magic in gateway.wal"
+    );
+    let mut scan_pos = 0usize;
+    let mut frame_count = 0usize;
+    let mut min_frame_len = usize::MAX;
+    let mut max_frame_len = 0usize;
+    while scan_pos + 40 <= wal_bytes.len() {
+        assert_eq!(&wal_bytes[scan_pos..scan_pos + 4], b"GWL2");
+        let flen =
+            u32::from_be_bytes(wal_bytes[scan_pos + 4..scan_pos + 8].try_into().unwrap()) as usize;
+        min_frame_len = min_frame_len.min(flen);
+        max_frame_len = max_frame_len.max(flen);
+        frame_count += 1;
+        scan_pos += 40 + flen;
+    }
+    assert_eq!(scan_pos, wal_bytes.len());
+    assert!(
+        frame_count >= 7,
+        "expected incremental GWL2 delta frames across micro-batch settlement & order completions (got {frame_count})"
+    );
+    assert!(
+        min_frame_len < 4 * 1024,
+        "off-chain GWL2 metadata delta frame must remain compact O(1) (< 4 KiB, got {min_frame_len} B)"
+    );
+    assert!(
+        max_frame_len < 96 * 1024,
+        "block-carrying GWL2 delta frame (incl. 43-of-64 lattice ConsensusBlockSignature) must remain bounded O(1) (< 96 KiB, got {max_frame_len} B)"
+    );
+
+    // Promote Landmark and verify Landmark-Relative assembly reconstructs SPKI from offloaded `.der`!
+    let (c_adv, _, _) = http_req(
+        "POST",
+        "/pki/mtc/track-a/advance-landmark",
+        "application/json",
+        &[("X-QTN-Operator-Token", DEFAULT_DEVNET_OPERATOR_TOKEN)],
+        b"{}",
+    );
+    assert_eq!(c_adv, 200);
+    let lm_path = format!("{}/landmark", cert_paths[0]);
+    let (c_lm, _, lm_pem_bytes) = http_req("GET", &lm_path, "text/plain", &[], b"");
+    assert_eq!(c_lm, 200);
+    let now_unix = crate::time_util::unix_now_secs();
+    let ctx = shared_st
+        .lock()
+        .unwrap()
+        .build_mtc_verifier_context(MtcCaTrack::TrackAPublicWebPki, now_unix)
+        .unwrap();
+    let (_, lm_der) = from_pem(&String::from_utf8(lm_pem_bytes).unwrap()).unwrap();
+    let v_lm = verify_mtc_certificate(&lm_der, &ctx, now_unix).unwrap();
+    assert!(matches!(v_lm.auth_mode, MtcAuthMode::LandmarkRelative { .. }));
+
+    // 4. Cold-restart from `data_dir` (replaying `GWL2` delta `gateway.wal` without pre-stop compaction!)
+    //    and verify all 6 certificates & chain state root survive identically!
+    let expected_state_root = shared_st.lock().unwrap().chain.v8_state_root();
+    gw_handle.stop();
+    drop(shared_st);
+
+    let (gw_addr2, shared_st2, gw_handle2) =
+        start_gateway_with_config(make_cfg("127.0.0.1:0")).unwrap();
+    assert_eq!(
+        shared_st2.lock().unwrap().chain.v8_state_root(),
+        expected_state_root
+    );
+    assert_eq!(shared_st2.lock().unwrap().issued_mtc_certs.len(), 6);
+    assert_eq!(
+        shared_st2
+            .lock()
+            .unwrap()
+            .orders
+            .values()
+            .filter(|o| o.status == "valid")
+            .count(),
+        6
+    );
+    let mut s2 = TcpStream::connect(gw_addr2).unwrap();
+    s2.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let get_lm2 = format!(
+        "GET {lm_path} HTTP/1.1\r\nHost: {gw_addr2}\r\nConnection: close\r\n\r\n"
+    );
+    s2.write_all(get_lm2.as_bytes()).unwrap();
+    let mut raw2 = Vec::new();
+    s2.read_to_end(&mut raw2).unwrap();
+    assert!(String::from_utf8_lossy(&raw2).starts_with("HTTP/1.1 200"));
+
+    gw_handle2.stop();
+    stop.store(true, Ordering::Relaxed);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}

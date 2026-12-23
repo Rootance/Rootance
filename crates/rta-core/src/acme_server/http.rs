@@ -1,11 +1,37 @@
 use super::*;
+use std::cell::Cell;
+
+thread_local! {
+    static HTTP_CONN_KEEP_ALIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn set_http_keep_alive_for_current_request(keep_alive: bool) {
+    HTTP_CONN_KEEP_ALIVE.with(|c| c.set(keep_alive));
+}
+
+pub(super) fn take_http_keep_alive_after_response() -> bool {
+    HTTP_CONN_KEEP_ALIVE.with(|c| c.replace(false))
+}
 
 pub(super) struct HttpRequest {
     pub(super) method: String,
     pub(super) path: String,
+    pub(super) is_http11: bool,
     pub(super) query: BTreeMap<String, String>,
     pub(super) headers: BTreeMap<String, String>,
     pub(super) body: Vec<u8>,
+}
+
+impl HttpRequest {
+    pub(super) fn client_allows_keep_alive(&self) -> bool {
+        if !self.is_http11 {
+            return false;
+        }
+        !self.headers.get("connection").is_some_and(|v| {
+            v.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+        })
+    }
 }
 
 pub(super) enum HttpReadError {
@@ -13,17 +39,23 @@ pub(super) enum HttpReadError {
     PayloadTooLarge,
 }
 
-pub(super) fn read_bounded_line_with_deadline(
-    reader: &mut BufReader<&mut TcpStream>,
+fn read_bounded_line_from_reader<R: Read>(
+    reader: &mut BufReader<R>,
+    set_timeout: impl FnOnce(Duration),
     deadline: Instant,
     max_bytes: usize,
 ) -> Option<String> {
-    let rem = deadline
-        .checked_duration_since(Instant::now())
-        .filter(|d| !d.is_zero())?;
-    let _ = reader.get_ref().set_read_timeout(Some(rem));
+    if reader.buffer().is_empty() {
+        let rem = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())?;
+        set_timeout(rem);
+    }
     let mut buf = Vec::new();
-    let n = reader.take((max_bytes + 1) as u64).read_until(b'\n', &mut buf).ok()?;
+    let n = reader
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)
+        .ok()?;
     if n == 0 || buf.len() > max_bytes {
         return None;
     }
@@ -45,29 +77,55 @@ pub(super) fn parse_query_params(raw_q: &str) -> BTreeMap<String, String> {
     out
 }
 
-pub(super) fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadError> {
-    read_http_request_with_limits(
-        stream,
-        Instant::now() + Duration::from_secs(10),
-        MAX_HTTP_BODY_BYTES,
-    )
-}
-
-pub(super) fn read_http_request_with_limits(
-    stream: &mut TcpStream,
+/// Keep-Alive-safe HTTP/1.1 request reader retaining any pipelined bytes in `reader` across
+/// multiple requests on the same persistent `TcpStream` (`P3`).
+pub(super) fn read_http_request_from_persistent_reader(
+    reader: &mut BufReader<TcpStream>,
     deadline: Instant,
     max_body_bytes: usize,
 ) -> Result<HttpRequest, HttpReadError> {
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-    let mut reader = BufReader::new(stream);
-    let req_line = read_bounded_line_with_deadline(&mut reader, deadline, MAX_HEADER_LINE_BYTES)
-        .ok_or(HttpReadError::Malformed)?;
+    let _ = reader.get_ref().set_write_timeout(Some(Duration::from_secs(10)));
+    parse_http_request_from_buf_reader(
+        reader,
+        |rem, r| {
+            let _ = r.get_ref().set_read_timeout(Some(rem));
+        },
+        deadline,
+        max_body_bytes,
+    )
+}
+
+fn parse_http_request_from_buf_reader<R: Read>(
+    reader: &mut BufReader<R>,
+    set_timeout: fn(Duration, &mut BufReader<R>),
+    deadline: Instant,
+    max_body_bytes: usize,
+) -> Result<HttpRequest, HttpReadError> {
+    let req_line = {
+        if reader.buffer().is_empty() {
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or(HttpReadError::Malformed)?;
+            set_timeout(rem, reader);
+        }
+        let mut buf = Vec::new();
+        let n = reader
+            .take((MAX_HEADER_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut buf)
+            .map_err(|_| HttpReadError::Malformed)?;
+        if n == 0 || buf.len() > MAX_HEADER_LINE_BYTES {
+            return Err(HttpReadError::Malformed);
+        }
+        String::from_utf8(buf).map_err(|_| HttpReadError::Malformed)?
+    };
     let parts: Vec<&str> = req_line.split_whitespace().collect();
     if parts.len() < 2 {
         return Err(HttpReadError::Malformed);
     }
     let method = parts[0].to_string();
     let raw_target = parts[1];
+    let is_http11 = parts.get(2).copied() == Some("HTTP/1.1");
     let (path, query) = match raw_target.split_once('?') {
         Some((p, q)) => (p.to_string(), parse_query_params(q)),
         None => (raw_target.to_string(), BTreeMap::new()),
@@ -76,7 +134,14 @@ pub(super) fn read_http_request_with_limits(
     let mut headers = BTreeMap::new();
     let mut header_count = 0usize;
     loop {
-        let line = read_bounded_line_with_deadline(&mut reader, deadline, MAX_HEADER_LINE_BYTES)
+        if reader.buffer().is_empty() {
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or(HttpReadError::Malformed)?;
+            set_timeout(rem, reader);
+        }
+        let line = read_bounded_line_from_reader(reader, |_| {}, deadline, MAX_HEADER_LINE_BYTES)
             .ok_or(HttpReadError::Malformed)?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -90,6 +155,9 @@ pub(super) fn read_http_request_with_limits(
             headers.insert(k.trim().to_lowercase(), v.trim().to_string());
         }
     }
+    if headers.contains_key("transfer-encoding") {
+        return Err(HttpReadError::Malformed);
+    }
 
     let content_len: usize = match headers.get("content-length") {
         Some(v) => v.parse().map_err(|_| HttpReadError::Malformed)?,
@@ -101,11 +169,13 @@ pub(super) fn read_http_request_with_limits(
     let mut body = Vec::with_capacity(content_len.min(64 * 1024));
     let mut chunk = [0u8; 8192];
     while body.len() < content_len {
-        let rem = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-            .ok_or(HttpReadError::Malformed)?;
-        let _ = reader.get_ref().set_read_timeout(Some(rem));
+        if reader.buffer().is_empty() {
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or(HttpReadError::Malformed)?;
+            set_timeout(rem, reader);
+        }
         let want = (content_len - body.len()).min(chunk.len());
         let n = reader
             .read(&mut chunk[..want])
@@ -119,6 +189,7 @@ pub(super) fn read_http_request_with_limits(
     Ok(HttpRequest {
         method,
         path,
+        is_http11,
         query,
         headers,
         body,
@@ -149,20 +220,45 @@ pub(super) fn write_http_response(
     } else {
         "Cache-Control: no-store\r\n"
     };
+    let explicit_close = status_code == 413
+        || status_code == 503
+        || extra_headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("Connection") && v.eq_ignore_ascii_case("close"));
+    let has_custom_conn = extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("Connection"));
+    let keep_alive = !explicit_close && HTTP_CONN_KEEP_ALIVE.with(|c| c.get());
+    if explicit_close {
+        HTTP_CONN_KEEP_ALIVE.with(|c| c.set(false));
+    }
+    let conn_hdr = if has_custom_conn {
+        ""
+    } else if keep_alive {
+        "Connection: keep-alive\r\nKeep-Alive: timeout=5, max=256\r\n"
+    } else {
+        "Connection: close\r\n"
+    };
     let mut head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Connection: close\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}{}",
         status_code,
         status_text,
         content_type,
         body.len(),
-        default_cc
+        default_cc,
+        conn_hdr
     );
     for (k, v) in extra_headers {
         let safe_v = v.replace(['\r', '\n'], "");
         head.push_str(&format!("{}: {}\r\n", k, safe_v));
     }
     head.push_str("\r\n");
-    let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(body);
-    let _ = stream.flush();
+    if stream
+        .write_all(head.as_bytes())
+        .and_then(|()| stream.write_all(body))
+        .and_then(|()| stream.flush())
+        .is_err()
+    {
+        HTTP_CONN_KEEP_ALIVE.with(|c| c.set(false));
+    }
 }

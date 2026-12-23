@@ -339,6 +339,22 @@ impl CertRegistryLedger {
         Ok((log_no, first_idx, serials[0]))
     }
 
+    /// Appends a pre-validated `MTCLogEntry` wire payload without double-decoding or re-encoding (`P5`).
+    pub fn append_prevalidated_mtc_wire(
+        &mut self,
+        track: MtcCaTrack,
+        entry_wire: &[u8],
+        entry_not_after_unix: u64,
+        new_height: u64,
+    ) -> Result<(u16, u64, u64), String> {
+        self.block_height = new_height;
+        self.mtc_logs.append_prevalidated_wire_to_current_log(
+            track,
+            entry_wire,
+            entry_not_after_unix,
+        )
+    }
+
     /// Revokes a subscriber certificate record using CA/B BR §7.2.2 subscriber reason codes
     /// (`{0, 1, 3, 4, 5, 9}`).
     pub fn revoke_certificate_at(

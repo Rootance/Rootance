@@ -362,6 +362,7 @@ pub(in crate::acme_server) fn new_account(
     let resp =
         serde_json::to_vec_pretty(&format_account_json(&st.base_url, &acct, &st.chain)).unwrap();
     st.accounts.insert(acct_id, acct);
+    st.mark_wal_account(acct_id);
     st.persist_snapshot();
     let loc = format!("{}/acme/acct/{}", st.base_url, acct_id);
     let nonce = st.issue_nonce();
@@ -636,6 +637,7 @@ pub(in crate::acme_server) fn key_change(
         entry.thumbprint = new_tp;
         entry.clone()
     };
+    st.mark_wal_account(acct.account_id);
     st.persist_snapshot();
     let resp =
         serde_json::to_vec_pretty(&format_account_json(&st.base_url, &updated, &st.chain)).unwrap();
@@ -738,6 +740,7 @@ pub(in crate::acme_server) fn update(
         if pval["status"].as_str() == Some("deactivated") {
             st.accounts.get_mut(&acct.account_id).unwrap().status = AcmeAccountStatus::Deactivated;
         }
+        st.mark_wal_account(acct.account_id);
         st.persist_snapshot();
     }
     let updated = st.accounts[&acct.account_id].clone();

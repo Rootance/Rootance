@@ -704,6 +704,7 @@ pub(in crate::acme_server) fn submit(
                     if let Some(meta) = st.cert_ari_by_id.get_mut(&ari_id) {
                         meta.revoked = true;
                     }
+                    st.mark_wal_ari(&ari_id);
                 }
                 if is_explicit_revoke {
                     let rev_utc = format_x509_time_from_unix(blk.timestamp_unix_ms / 1_000);
@@ -800,10 +801,12 @@ pub(in crate::acme_server) fn submit(
                                             standalone_cert_der: ByteBuf::from(standalone_der),
                                             issued_unix: now_unix,
                                             not_after_unix: na_unix,
-                                            subject_pk: ByteArray::new([0u8; PK_BYTES]),
+                                            subject_pk: ByteBuf::new(),
                                         },
                                     );
-                                    st.cert_id_to_account.insert(cert_id, owner);
+                                    st.cert_id_to_account.insert(cert_id.clone(), owner);
+                                    st.mark_wal_mtc_cert(&cert_id);
+                                    st.mark_wal_cert_owner(&cert_id);
                                     dirty_meta = true;
                                 }
                             }

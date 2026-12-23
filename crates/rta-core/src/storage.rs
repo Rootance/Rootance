@@ -28,8 +28,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
-/// Bumped for Stage 4 `PQ-vetKD` V5 modulus-switched `36,544 B` ciphertexts, `26,880 B` 20-bit archived keys, and `68,992 B` aggregated transport shares.
-pub const STORAGE_SCHEMA_VERSION: u32 = 43;
+/// Bumped for Stage 3 MTC high-throughput `IssuedMtcCertMeta` `subject_pk` RAM offload (`ByteBuf`) and incremental `GWL2` delta WAL.
+pub const STORAGE_SCHEMA_VERSION: u32 = 44;
 
 /// `<data_dir>/devnet_keys.cbor` (encoded via `stable_codec::DevnetKeystoreRepr`).
 #[derive(Clone, Debug, PartialEq, Eq)]

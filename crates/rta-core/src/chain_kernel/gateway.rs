@@ -398,11 +398,22 @@ impl Chain {
         // Cheap pre-checks before touching the ledger.
         self.check_next_block_slot(op.at_height)?;
         let undo = LedgerUndo::capture(self, &op.ops);
+        let batch_defer = op.ops.len() > 1;
+        if batch_defer {
+            self.cert_registry.mtc_logs.begin_deferred_disk_sync();
+        }
         let mut res = Ok(());
         for sys_op in op.ops {
             res = self.apply_system_op(sys_op);
             if res.is_err() {
                 break;
+            }
+        }
+        if batch_defer {
+            if res.is_ok() {
+                res = self.cert_registry.mtc_logs.flush_deferred_disk_sync();
+            } else {
+                self.cert_registry.mtc_logs.abort_deferred_disk_sync();
             }
         }
         let out = res.and_then(|_| self.execute_fee_block(proposer_account, fee, op.at_height, None));

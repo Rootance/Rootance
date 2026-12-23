@@ -620,49 +620,27 @@ fn audit_upstream_mtc_log_without_lock(
         )?;
     }
 
-    let (status_lm, lm_bytes) =
-        source.get(addr, &format!("/mtc/{slug}/{log_no}/landmarks"), None)?;
-    if status_lm != 200 {
-        return Err(format!("MIRROR_HTTP_LANDMARKS_STATUS_{status_lm}"));
-    }
-    let lm_text =
-        String::from_utf8(lm_bytes).map_err(|_| "MIRROR_LANDMARKS_NOT_UTF8".to_string())?;
-    let _ = MtcLandmarkBundle::decode_c2sp_landmarks_text(&lm_text, witness_now_unix)?;
-
     let prev_size = prev_frontier.tree_size;
     let prev_root = prev_frontier.root_hash();
     if cp.tree_size < prev_size {
         return Err("MIRROR_SPLIT_VIEW_TREE_SIZE_REGRESSION".into());
     }
+    // `P3`: Prune redundant `/landmarks` & `/consistency` HTTP round-trips in steady state:
+    // Folding audited unseen entries `[prev_size, cp.tree_size)` directly onto locally persisted
+    // `prev_frontier` and verifying `staged_frontier.root_hash() == *cp.root_hash` already proves
+    // prefix extension from `prev_frontier` (`prev_root`)! Retain `audited_new_leaves` so any
+    // covering subtree `[s, e)` inside `[prev_size, cp.tree_size)` folds locally in memory.
+    let mut audited_new_leaves: Vec<[u8; 32]> = Vec::new();
     let next_frontier_opt = if cp.tree_size == prev_size {
         if *cp.root_hash != prev_root {
             return Err("MIRROR_SPLIT_VIEW_SAME_SIZE_ROOT_MISMATCH".into());
         }
         None
     } else {
-        if prev_size > 0 {
-            let (st_cons, proof) = source.get(
-                addr,
-                &format!(
-                    "/mtc/{slug}/{log_no}/consistency?old={prev_size}&new={}",
-                    cp.tree_size
-                ),
-                None,
-            )?;
-            if st_cons != 200 {
-                return Err(format!("MIRROR_HTTP_CONSISTENCY_STATUS_{st_cons}"));
-            }
-            verify_subtree_consistency_proof(
-                cp.tree_size,
-                0,
-                prev_size,
-                &prev_root,
-                &*cp.root_hash,
-                &proof,
-            )
-            .map_err(|e| format!("MIRROR_HTTP_CONSISTENCY_FAILED: {e:?}"))?;
+        let delta_len = usize::try_from(cp.tree_size - prev_size).unwrap_or(0);
+        if delta_len <= 65_536 {
+            audited_new_leaves.reserve(delta_len);
         }
-
         let mut staged_frontier = prev_frontier;
         let first_tile = prev_size / (MTC_TILE_WIDTH as u64);
         let skip_in_first_tile = (prev_size % (MTC_TILE_WIDTH as u64)) as usize;
@@ -679,13 +657,14 @@ fn audit_upstream_mtc_log_without_lock(
             } else {
                 0
             };
-            crate::mtc_plants::tiled_log::audit_and_fold_entry_bundle(
+            crate::mtc_plants::tiled_log::audit_and_fold_entry_bundle_with_leaves(
                 &bundle,
                 MTC_TILE_WIDTH,
                 skip,
                 track,
                 &ca_id,
                 &mut staged_frontier,
+                (delta_len <= 65_536).then_some(&mut audited_new_leaves),
             )?;
         }
         if rem_entries > 0 {
@@ -699,13 +678,14 @@ fn audit_upstream_mtc_log_without_lock(
             } else {
                 0
             };
-            crate::mtc_plants::tiled_log::audit_and_fold_entry_bundle(
+            crate::mtc_plants::tiled_log::audit_and_fold_entry_bundle_with_leaves(
                 &bundle,
                 rem_entries as usize,
                 skip,
                 track,
                 &ca_id,
                 &mut staged_frontier,
+                (delta_len <= 65_536).then_some(&mut audited_new_leaves),
             )?;
         }
         if staged_frontier.tree_size != cp.tree_size || staged_frontier.root_hash() != *cp.root_hash {
@@ -740,6 +720,23 @@ fn audit_upstream_mtc_log_without_lock(
             if s == 0 && e == cp.tree_size {
                 if sub_hash != *cp.root_hash {
                     return Err("MIRROR_FULL_COVERING_SUBTREE_HASH_MISMATCH".into());
+                }
+            } else if s == 0 && e == prev_size {
+                if sub_hash != prev_root {
+                    return Err("MIRROR_PREV_ROOT_COVERING_SUBTREE_HASH_MISMATCH".into());
+                }
+            } else if s >= prev_size
+                && e <= cp.tree_size
+                && (e - s).is_power_of_two()
+                && !audited_new_leaves.is_empty()
+            {
+                let rel_s = (s - prev_size) as usize;
+                let rel_e = (e - prev_size) as usize;
+                let local_h = crate::mtc_plants::tiled_log::fold_power_of_two_hashes(
+                    &audited_new_leaves[rel_s..rel_e],
+                );
+                if sub_hash != local_h {
+                    return Err("MIRROR_COVERING_SUBTREE_LOCAL_HASH_MISMATCH".into());
                 }
             } else {
                 let (st_sub, sub_proof) = source.get(
@@ -815,132 +812,140 @@ impl MtcMirrorCosignerDaemon {
         let replay_nonces: Arc<Mutex<VecDeque<([u8; 16], u64)>>> =
             Arc::new(Mutex::new(VecDeque::new()));
         let active_workers = Arc::new(AtomicUsize::new(0));
-
-        thread::spawn(move || {
-            for conn in listener.incoming() {
-                if stop_srv.load(Ordering::SeqCst) {
-                    break;
-                }
-                let Ok(mut stream) = conn else {
-                    continue;
-                };
-                if !online_srv.load(Ordering::SeqCst) {
-                    write_http_response(
-                        &mut stream,
-                        503,
-                        "Service Unavailable",
-                        "text/plain",
-                        &[],
-                        b"MIRROR_COSIGNER_OFFLINE",
-                    );
-                    continue;
-                }
-                if active_workers.load(Ordering::Relaxed) >= MAX_MIRROR_CONCURRENT_CONNS {
-                    write_http_response(
-                        &mut stream,
-                        503,
-                        "Service Unavailable",
-                        "text/plain",
-                        &[],
-                        b"MIRROR_COSIGNER_BUSY",
-                    );
-                    continue;
-                }
-                let worker_ctr = Arc::clone(&active_workers);
-                worker_ctr.fetch_add(1, Ordering::Relaxed);
-                let client_arc = Arc::clone(&shared_client);
-                let pinned_arc = Arc::clone(&pinned_map);
-                let nonces_arc = Arc::clone(&replay_nonces);
-
-                thread::spawn(move || {
-                    struct WorkerGuard(Arc<AtomicUsize>);
-                    impl Drop for WorkerGuard {
-                        fn drop(&mut self) {
-                            self.0.fetch_sub(1, Ordering::Relaxed);
-                        }
+        let (conn_tx, conn_rx) =
+            std::sync::mpsc::sync_channel::<TcpStream>(MAX_MIRROR_CONCURRENT_CONNS);
+        let shared_rx = Arc::new(Mutex::new(conn_rx));
+        let serve_mirror_conn = {
+            let client_arc = Arc::clone(&shared_client);
+            let pinned_arc = Arc::clone(&pinned_map);
+            let nonces_arc = Arc::clone(&replay_nonces);
+            let stop_w = Arc::clone(&stop_srv);
+            let online_w = Arc::clone(&online_srv);
+            Arc::new(move |stream: TcpStream| {
+                let mut reader = BufReader::new(stream);
+                let mut reqs_served = 0usize;
+                loop {
+                    if stop_w.load(Ordering::Relaxed) || !online_w.load(Ordering::Relaxed) {
+                        break;
                     }
-                    let _guard = WorkerGuard(worker_ctr);
-
-                    let deadline = Instant::now() + MIRROR_HTTP_DEADLINE;
-                    let req = match read_http_request_with_limits(
-                        &mut stream,
+                    let timeout = if reqs_served == 0 {
+                        MIRROR_HTTP_DEADLINE
+                    } else {
+                        HTTP_KEEP_ALIVE_IDLE_TIMEOUT
+                    };
+                    let deadline = Instant::now() + timeout;
+                    set_http_keep_alive_for_current_request(false);
+                    let req = match read_http_request_from_persistent_reader(
+                        &mut reader,
                         deadline,
                         MAX_MIRROR_RPC_BODY_BYTES,
                     ) {
                         Ok(r) => r,
                         Err(HttpReadError::PayloadTooLarge) => {
                             write_http_response(
-                                &mut stream,
+                                reader.get_mut(),
                                 413,
                                 "Payload Too Large",
                                 "text/plain",
                                 &[],
                                 b"MIRROR_RPC_PAYLOAD_TOO_LARGE",
                             );
-                            return;
+                            break;
                         }
-                        Err(HttpReadError::Malformed) => return,
+                        Err(HttpReadError::Malformed) => break,
                     };
+                    if !online_w.load(Ordering::SeqCst) {
+                        write_http_response(
+                            reader.get_mut(),
+                            503,
+                            "Service Unavailable",
+                            "text/plain",
+                            &[],
+                            b"MIRROR_COSIGNER_OFFLINE",
+                        );
+                        break;
+                    }
+                    let allow_ka = req.client_allows_keep_alive()
+                        && reqs_served + 1 < MAX_HTTP_KEEP_ALIVE_REQS
+                        && !stop_w.load(Ordering::Relaxed);
+                    set_http_keep_alive_for_current_request(allow_ka);
+                    reqs_served += 1;
+
                     if req.method != "POST" || req.path != "/cosign" {
                         write_http_response(
-                            &mut stream,
+                            reader.get_mut(),
                             404,
                             "Not Found",
                             "text/plain",
                             &[],
                             b"not found",
                         );
-                        return;
+                        if !take_http_keep_alive_after_response() {
+                            break;
+                        }
+                        continue;
                     }
                     let rpc_req: MirrorCosignRpcRequest = match cbor2::from_slice(&req.body) {
                         Ok(r) => r,
                         Err(e) => {
                             write_http_response(
-                                &mut stream,
+                                reader.get_mut(),
                                 400,
                                 "Bad Request",
                                 "text/plain",
                                 &[],
                                 e.to_string().as_bytes(),
                             );
-                            return;
+                            if !take_http_keep_alive_after_response() {
+                                break;
+                            }
+                            continue;
                         }
                     };
                     let Some(MirrorSource { ca_pk, .. }) = pinned_arc.get(&rpc_req.track) else {
                         write_http_response(
-                            &mut stream,
+                            reader.get_mut(),
                             403,
                             "Forbidden",
                             "text/plain",
                             &[],
                             b"MIRROR_TRACK_CA_NOT_PINNED",
                         );
-                        return;
+                        if !take_http_keep_alive_after_response() {
+                            break;
+                        }
+                        continue;
                     };
                     let mirror_now = unix_now_secs().max(1);
                     if mirror_now.abs_diff(rpc_req.request_unix_secs) > MIRROR_MAX_CLOCK_SKEW_SECS {
                         write_http_response(
-                            &mut stream,
+                            reader.get_mut(),
                             401,
                             "Unauthorized",
                             "text/plain",
                             &[],
                             b"MIRROR_AUTH_TIMESTAMP_SKEW",
                         );
-                        return;
+                        if !take_http_keep_alive_after_response() {
+                            break;
+                        }
+                        continue;
                     }
                     let Ok(sig_arr) =
                         <[u8; ML_DSA_44_SIG_BYTES]>::try_from(rpc_req.ca_auth_sig.as_slice())
                     else {
                         write_http_response(
-                            &mut stream,
+                            reader.get_mut(),
                             401,
                             "Unauthorized",
                             "text/plain",
                             &[],
                             b"MIRROR_AUTH_SIG_LEN_INVALID",
                         );
-                        return;
+                        if !take_http_keep_alive_after_response() {
+                            break;
+                        }
+                        continue;
                     };
                     let auth_msg = encode_mirror_cosign_auth_msg(
                         rpc_req.track,
@@ -950,14 +955,17 @@ impl MtcMirrorCosignerDaemon {
                     );
                     if !ca_pk.verify(&auth_msg, &sig_arr, b"") {
                         write_http_response(
-                            &mut stream,
+                            reader.get_mut(),
                             401,
                             "Unauthorized",
                             "text/plain",
                             &[],
                             b"MIRROR_AUTH_SIGNATURE_INVALID",
                         );
-                        return;
+                        if !take_http_keep_alive_after_response() {
+                            break;
+                        }
+                        continue;
                     }
                     {
                         let mut nonces = nonces_arc.lock().unwrap();
@@ -970,31 +978,35 @@ impl MtcMirrorCosignerDaemon {
                         }
                         if nonces.iter().any(|(n, _)| n == &*rpc_req.request_nonce) {
                             write_http_response(
-                                &mut stream,
+                                reader.get_mut(),
                                 401,
                                 "Unauthorized",
                                 "text/plain",
                                 &[],
                                 b"MIRROR_AUTH_REPLAYED_NONCE",
                             );
-                            return;
+                            if !take_http_keep_alive_after_response() {
+                                break;
+                            }
+                            continue;
                         }
                         if nonces.len() >= MIRROR_NONCE_REPLAY_CACHE_CAP {
-                            // Never evict live-window nonces (`R2-MT-05`): shed excess traffic with 429.
                             write_http_response(
-                                &mut stream,
+                                reader.get_mut(),
                                 429,
                                 "Too Many Requests",
                                 "text/plain",
                                 &[],
                                 b"MIRROR_NONCE_CACHE_FULL",
                             );
-                            return;
+                            if !take_http_keep_alive_after_response() {
+                                break;
+                            }
+                            continue;
                         }
                         nonces.push_back((*rpc_req.request_nonce, mirror_now));
                     }
 
-                    // Step 1: Read lightweight frontier snapshot under brief lock.
                     let snap_res = client_arc
                         .lock()
                         .unwrap()
@@ -1003,18 +1015,20 @@ impl MtcMirrorCosignerDaemon {
                         Ok(v) => v,
                         Err(e) => {
                             write_http_response(
-                                &mut stream,
+                                reader.get_mut(),
                                 422,
                                 "Unprocessable Entity",
                                 "text/plain",
                                 &[],
                                 e.as_bytes(),
                             );
-                            return;
+                            if !take_http_keep_alive_after_response() {
+                                break;
+                            }
+                            continue;
                         }
                     };
 
-                    // Step 2: Pull & audit upstream log WITHOUT holding `client_arc` Mutex (`MT-06`)!
                     let audit_res = audit_upstream_mtc_log_without_lock(
                         pinned_source_http_addr,
                         rpc_req.track,
@@ -1028,18 +1042,20 @@ impl MtcMirrorCosignerDaemon {
                         Ok(v) => v,
                         Err(e) => {
                             write_http_response(
-                                &mut stream,
+                                reader.get_mut(),
                                 422,
                                 "Unprocessable Entity",
                                 "text/plain",
                                 &[],
                                 e.as_bytes(),
                             );
-                            return;
+                            if !take_http_keep_alive_after_response() {
+                                break;
+                            }
+                            continue;
                         }
                     };
 
-                    // Step 3: Commit audited frontier & emit `ML-DSA-44` signatures under brief lock.
                     let commit_res = client_arc.lock().unwrap().commit_audited_and_sign(
                         rpc_req.track,
                         rpc_req.log_no,
@@ -1053,7 +1069,7 @@ impl MtcMirrorCosignerDaemon {
                         Ok(bundle) => {
                             let body = cbor2::to_canonical_vec(&bundle).unwrap();
                             write_http_response(
-                                &mut stream,
+                                reader.get_mut(),
                                 200,
                                 "OK",
                                 "application/cbor",
@@ -1063,7 +1079,7 @@ impl MtcMirrorCosignerDaemon {
                         }
                         Err(e) => {
                             write_http_response(
-                                &mut stream,
+                                reader.get_mut(),
                                 422,
                                 "Unprocessable Entity",
                                 "text/plain",
@@ -1072,8 +1088,98 @@ impl MtcMirrorCosignerDaemon {
                             );
                         }
                     }
-                });
+                    if !take_http_keep_alive_after_response() {
+                        break;
+                    }
+                }
+            })
+        };
+
+        for _ in 0..4usize {
+            let rx_w = Arc::clone(&shared_rx);
+            let handler = Arc::clone(&serve_mirror_conn);
+            let worker_ctr = Arc::clone(&active_workers);
+            thread::spawn(move || loop {
+                let next = {
+                    let guard = rx_w.lock().unwrap();
+                    guard.recv()
+                };
+                let Ok(stream) = next else { break };
+                struct WorkerGuard(Arc<AtomicUsize>);
+                impl Drop for WorkerGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::Relaxed);
+                    }
+                }
+                let _guard = WorkerGuard(Arc::clone(&worker_ctr));
+                handler(stream);
+            });
+        }
+
+        thread::spawn(move || {
+            for conn in listener.incoming() {
+                if stop_srv.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = conn else {
+                    continue;
+                };
+                if !online_srv.load(Ordering::SeqCst) {
+                    set_http_keep_alive_for_current_request(false);
+                    write_http_response(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        "text/plain",
+                        &[],
+                        b"MIRROR_COSIGNER_OFFLINE",
+                    );
+                    continue;
+                }
+                if active_workers.load(Ordering::Relaxed) >= MAX_MIRROR_CONCURRENT_CONNS {
+                    set_http_keep_alive_for_current_request(false);
+                    write_http_response(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        "text/plain",
+                        &[],
+                        b"MIRROR_COSIGNER_BUSY",
+                    );
+                    continue;
+                }
+                active_workers.fetch_add(1, Ordering::Relaxed);
+                if active_workers.load(Ordering::Relaxed) <= 4 {
+                    if let Err(err) = conn_tx.try_send(stream) {
+                        active_workers.fetch_sub(1, Ordering::Relaxed);
+                        if let std::sync::mpsc::TrySendError::Full(mut s) = err {
+                            set_http_keep_alive_for_current_request(false);
+                            write_http_response(
+                                &mut s,
+                                503,
+                                "Service Unavailable",
+                                "text/plain",
+                                &[],
+                                b"MIRROR_COSIGNER_BUSY",
+                            );
+                        }
+                    }
+                } else {
+                    let handler = Arc::clone(&serve_mirror_conn);
+                    let worker_ctr = Arc::clone(&active_workers);
+                    thread::spawn(move || {
+                        struct WorkerGuard(Arc<AtomicUsize>);
+                        impl Drop for WorkerGuard {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::Relaxed);
+                            }
+                        }
+                        let _guard = WorkerGuard(worker_ctr);
+                        handler(stream);
+                    });
+                }
             }
+            drop(conn_tx);
         });
 
         let norm_org = org.trim().to_ascii_lowercase();
@@ -1243,34 +1349,72 @@ fn read_bounded_http_response(
     Ok((status_code, body, reuse.then(|| reader.into_inner())))
 }
 
+fn mirror_rpc_idle_pool() -> &'static Mutex<BTreeMap<SocketAddr, Vec<TcpStream>>> {
+    static POOL: std::sync::OnceLock<Mutex<BTreeMap<SocketAddr, Vec<TcpStream>>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
 pub(super) fn call_external_mirror_cosigner(
     endpoint: &ExternalMirrorCosignerEndpoint,
     req_cbor: &[u8],
 ) -> Result<MirrorCosignBundle, String> {
     let deadline = Instant::now() + MIRROR_HTTP_DEADLINE;
-    let mut s = TcpStream::connect_timeout(&endpoint.rpc_addr, Duration::from_secs(5))
-        .map_err(|e| format!("MIRROR_RPC_CONNECT_FAILED({}): {e}", endpoint.operator_org))?;
-    s.set_write_timeout(Some(Duration::from_secs(5)))
-        .map_err(|e| e.to_string())?;
     let hdr = format!(
-        "POST /cosign HTTP/1.1\r\nHost: {}\r\nContent-Type: application/cbor\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST /cosign HTTP/1.1\r\nHost: {}\r\nContent-Type: application/cbor\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
         endpoint.rpc_addr,
         req_cbor.len()
     );
-    s.write_all(hdr.as_bytes())
-        .and_then(|()| s.write_all(req_cbor))
-        .map_err(|e| format!("MIRROR_RPC_WRITE_FAILED({}): {e}", endpoint.operator_org))?;
-    let (status_code, body, _) =
-        read_bounded_http_response(s, deadline, MAX_MIRROR_RPC_BODY_BYTES, "MIRROR_RPC")?;
-    if status_code != 200 {
-        return Err(format!(
-            "MIRROR_RPC_REJECTED({}, HTTP {}): {}",
-            endpoint.operator_org,
-            status_code,
-            String::from_utf8_lossy(&body)
-        ));
+    let send_once = |mut s: TcpStream| -> Result<MirrorCosignBundle, String> {
+        let rem = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| format!("MIRROR_RPC_DEADLINE_EXCEEDED({})", endpoint.operator_org))?;
+        s.set_write_timeout(Some(rem.min(Duration::from_secs(5))))
+            .map_err(|e| e.to_string())?;
+        s.write_all(hdr.as_bytes())
+            .and_then(|()| s.write_all(req_cbor))
+            .map_err(|e| format!("MIRROR_RPC_WRITE_FAILED({}): {e}", endpoint.operator_org))?;
+        let (status_code, body, idle_opt) =
+            read_bounded_http_response(s, deadline, MAX_MIRROR_RPC_BODY_BYTES, "MIRROR_RPC")?;
+        if let Some(reusable_sock) = idle_opt {
+            let mut pool = mirror_rpc_idle_pool().lock().unwrap();
+            let list = pool.entry(endpoint.rpc_addr).or_default();
+            if list.len() < 4 {
+                list.push(reusable_sock);
+            }
+        }
+        if status_code != 200 {
+            return Err(format!(
+                "MIRROR_RPC_REJECTED({}, HTTP {}): {}",
+                endpoint.operator_org,
+                status_code,
+                String::from_utf8_lossy(&body)
+            ));
+        }
+        cbor2::from_slice(&body).map_err(|e| format!("MIRROR_RPC_DECODE_FAILED: {e}"))
+    };
+
+    let pooled = mirror_rpc_idle_pool()
+        .lock()
+        .unwrap()
+        .get_mut(&endpoint.rpc_addr)
+        .and_then(Vec::pop);
+    if let Some(stream) = pooled {
+        match send_once(stream) {
+            Err(e)
+                if e == "MIRROR_RPC_UNEXPECTED_EOF"
+                    || e.starts_with("MIRROR_RPC_WRITE_FAILED")
+                    || e.starts_with("MIRROR_RPC_READ_HEADER_FAILED") => {}
+            other => return other,
+        }
     }
-    cbor2::from_slice(&body).map_err(|e| format!("MIRROR_RPC_DECODE_FAILED: {e}"))
+
+    let rem = deadline
+        .checked_duration_since(Instant::now())
+        .ok_or_else(|| format!("MIRROR_RPC_DEADLINE_EXCEEDED({})", endpoint.operator_org))?;
+    let s = TcpStream::connect_timeout(&endpoint.rpc_addr, rem.min(Duration::from_secs(5)))
+        .map_err(|e| format!("MIRROR_RPC_CONNECT_FAILED({}): {e}", endpoint.operator_org))?;
+    send_once(s)
 }
 
 /// At most one idle connection per pinned source. A stale socket can

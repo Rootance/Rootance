@@ -1,16 +1,121 @@
 use super::*;
 
 impl AcmeGatewayState {
-    fn build_ephemeral_meta_cbor(&self) -> Result<GatewayWalEphemeralMetaCbor, String> {
-        let mtc_disk_anchor = if self.chain.cert_registry.mtc_logs.is_disk_backed() {
-            Some(ByteBuf::from(
-                self.chain.cert_registry.mtc_logs.to_disk_anchor_bytes()?,
-            ))
+    pub(crate) fn mark_wal_account(&self, id: AccountId) {
+        self.wal_tracker.lock().unwrap().dirty.accounts.insert(id);
+    }
+
+    pub(crate) fn mark_wal_order(&self, id: &str) {
+        self.wal_tracker
+            .lock()
+            .unwrap()
+            .dirty
+            .orders
+            .insert(id.to_string());
+    }
+
+    pub(crate) fn mark_wal_authz(&self, id: &str) {
+        self.wal_tracker
+            .lock()
+            .unwrap()
+            .dirty
+            .authzs
+            .insert(id.to_string());
+    }
+
+    pub(crate) fn mark_wal_chall(&self, id: &str) {
+        self.wal_tracker
+            .lock()
+            .unwrap()
+            .dirty
+            .challs
+            .insert(id.to_string());
+    }
+
+    pub(crate) fn mark_wal_pem_chain(&self, cert_id: &str) {
+        self.wal_tracker
+            .lock()
+            .unwrap()
+            .dirty
+            .pem_chains
+            .insert(cert_id.to_string());
+    }
+
+    pub(crate) fn mark_wal_cert_owner(&self, cert_id: &str) {
+        self.wal_tracker
+            .lock()
+            .unwrap()
+            .dirty
+            .cert_owners
+            .insert(cert_id.to_string());
+    }
+
+    pub(crate) fn mark_wal_ari(&self, ari_id: &str) {
+        self.wal_tracker
+            .lock()
+            .unwrap()
+            .dirty
+            .ari_meta
+            .insert(ari_id.to_string());
+    }
+
+    pub(crate) fn mark_wal_mtc_cert(&self, cert_id: &str) {
+        self.wal_tracker
+            .lock()
+            .unwrap()
+            .dirty
+            .mtc_certs
+            .insert(cert_id.to_string());
+    }
+
+    pub(crate) fn mark_wal_pending_mtc_upsert(&self, order_id: &str) {
+        let mut t = self.wal_tracker.lock().unwrap();
+        t.dirty.removed_pending_mtc.remove(order_id);
+        t.dirty.pending_mtc.insert(order_id.to_string());
+    }
+
+    pub(crate) fn mark_wal_pending_mtc_remove(&self, order_id: &str) {
+        let mut t = self.wal_tracker.lock().unwrap();
+        t.dirty.pending_mtc.remove(order_id);
+        t.dirty.removed_pending_mtc.insert(order_id.to_string());
+    }
+
+    pub(crate) fn mark_wal_force_compact(&self) {
+        self.wal_tracker.lock().unwrap().dirty.force_full_compact = true;
+    }
+
+    fn build_delta_meta_cbor(
+        &self,
+        tracker: &GatewayWalTracker,
+    ) -> Result<(GatewayWalDeltaMetaCbor, Option<[u8; 32]>), String> {
+        let (mtc_disk_anchor, next_mtc_fp) = if self.chain.cert_registry.mtc_logs.is_disk_backed() {
+            let fp = self.chain.cert_registry.mtc_logs.disk_anchor_fingerprint();
+            if tracker.last_persisted_mtc_anchor_fp == Some(fp) {
+                (None, Some(fp))
+            } else {
+                (
+                    Some(ByteBuf::from(
+                        self.chain.cert_registry.mtc_logs.to_disk_anchor_bytes()?,
+                    )),
+                    Some(fp),
+                )
+            }
         } else {
-            None
+            (None, None)
         };
-        Ok(GatewayWalEphemeralMetaCbor {
-            latest_crl_der: ByteBuf::from(self.latest_crl_der.clone()),
+        let crl_changed = self.last_crl_number != tracker.last_persisted_crl_number
+            || self.crl_this_update_unix != tracker.last_persisted_crl_unix;
+        let latest_crl_der = crl_changed.then(|| ByteBuf::from(self.latest_crl_der.clone()));
+        let new_pki_headers: Vec<PkiBlockHeader> = self
+            .blocks
+            .iter()
+            .filter(|h| h.height > tracker.last_persisted_pki_block_height)
+            .cloned()
+            .collect();
+        let d = &tracker.dirty;
+        Ok((
+            GatewayWalDeltaMetaCbor {
+                latest_crl_der,
             mtc_window_id: self.mtc_window_id,
             next_vetkd_session: self.next_vetkd_session,
             sponsor_accounts: self
@@ -18,41 +123,68 @@ impl AcmeGatewayState {
                 .iter()
                 .map(|(k, v)| (k.clone(), *v))
                 .collect(),
-            blocks: self.blocks.clone(),
-            accounts: self.accounts.values().cloned().collect(),
-            orders: self.orders.values().cloned().collect(),
-            authzs: self.authzs.values().cloned().collect(),
-            chall_to_authz: self
-                .chall_to_authz
+            new_pki_headers,
+            upserted_accounts: d
+                .accounts
                 .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
+                .filter_map(|id| self.accounts.get(id).cloned())
                 .collect(),
-            issued_certs_pem_chain: self
-                .issued_certs_pem_chain
+            upserted_orders: d
+                .orders
                 .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
+                .filter_map(|id| self.orders.get(id).cloned())
                 .collect(),
-            cert_id_to_account: self
-                .cert_id_to_account
+            upserted_authzs: d
+                .authzs
                 .iter()
-                .map(|(k, v)| (k.clone(), *v))
+                .filter_map(|id| self.authzs.get(id).cloned())
                 .collect(),
-            cert_ari_meta: self.cert_ari_by_id.values().cloned().collect(),
+            upserted_challs: d
+                .challs
+                .iter()
+                .filter_map(|id| self.chall_to_authz.get(id).map(|v| (id.clone(), v.clone())))
+                .collect(),
+            upserted_pem_chains: d
+                .pem_chains
+                .iter()
+                .filter_map(|id| {
+                    self.issued_certs_pem_chain
+                        .get(id)
+                        .map(|v| (id.clone(), v.clone()))
+                })
+                .collect(),
+            upserted_cert_owners: d
+                .cert_owners
+                .iter()
+                .filter_map(|id| self.cert_id_to_account.get(id).map(|&v| (id.clone(), v)))
+                .collect(),
+            upserted_ari_meta: d
+                .ari_meta
+                .iter()
+                .filter_map(|id| self.cert_ari_by_id.get(id).cloned())
+                .collect(),
             last_crl_number: self.last_crl_number,
             crl_this_update_unix: self.crl_this_update_unix,
-            issued_mtc_certs: self.issued_mtc_certs.values().cloned().collect(),
+            upserted_mtc_certs: d
+                .mtc_certs
+                .iter()
+                .filter_map(|id| self.issued_mtc_certs.get(id).cloned())
+                .collect(),
             mtc_last_landmark_unix: self
                 .mtc_last_landmark_unix
                 .iter()
                 .map(|(&t, &ts)| (t, ts))
                 .collect(),
-            pending_settled_mtc_orders: self
-                .pending_settled_mtc_orders
-                .values()
-                .cloned()
+            upserted_pending_mtc: d
+                .pending_mtc
+                .iter()
+                .filter_map(|id| self.pending_settled_mtc_orders.get(id).cloned())
                 .collect(),
+            removed_pending_mtc: d.removed_pending_mtc.iter().cloned().collect(),
             mtc_disk_anchor,
-        })
+        },
+        next_mtc_fp,
+        ))
     }
 
     /// Writes a full compacted `<data_dir>/state.cbor` checkpoint and truncates `<data_dir>/gateway.wal` (`MT-02`).
@@ -141,23 +273,35 @@ impl AcmeGatewayState {
         tracker.wal_file = Some(f);
         tracker.last_persisted_chain_height = self.chain.height;
         tracker.last_persisted_header_hash = self.chain.last_block_header_hash;
+        tracker.last_persisted_pki_block_height = self.blocks.last().map_or(0, |h| h.height);
+        tracker.last_persisted_crl_number = self.last_crl_number;
+        tracker.last_persisted_crl_unix = self.crl_this_update_unix;
+        tracker.last_persisted_mtc_anchor_fp = self
+            .chain
+            .cert_registry
+            .mtc_logs
+            .is_disk_backed()
+            .then(|| self.chain.cert_registry.mtc_logs.disk_anchor_fingerprint());
         tracker.frames_since_compact = 0;
+        tracker.dirty.clear();
         tracker.initialized = true;
         self.chain
             .arm_wal_baseline_state_root(self.chain.v8_state_root());
         Ok(())
     }
 
-    /// Persists gateway + chain ledger mutations incrementally to `<data_dir>/gateway.wal` (or falls
-    /// back to atomic full snapshot compaction) and surfaces any persistence failure as `Err` (`M13`).
+    /// Persists gateway + chain ledger mutations incrementally (`O(Δ)` `GWL2` delta frame) to
+    /// `<data_dir>/gateway.wal` (or falls back to atomic full snapshot compaction) (`M13`, `P2`).
     pub fn try_persist_snapshot(&self) -> Result<(), String> {
         let Some(ref dir) = self.config.data_dir else {
+            self.wal_tracker.lock().unwrap().dirty.clear();
             return Ok(());
         };
         let mut tracker = self.wal_tracker.lock().unwrap();
         let cur_state_root = self.chain.v8_state_root();
         let expected_baseline = *self.chain.wal_baseline_state_root.lock().unwrap();
         if !tracker.initialized
+            || tracker.dirty.force_full_compact
             || tracker.frames_since_compact + 1 >= GATEWAY_WAL_COMPACT_INTERVAL
             || !self.chain.pending_system_ops.is_empty()
             || self.chain.height < tracker.last_persisted_chain_height
@@ -216,15 +360,17 @@ impl AcmeGatewayState {
                     }
                 }
             };
-        let (Ok(new_blocks), Ok(meta)) = (delta_blocks_res, self.build_ephemeral_meta_cbor()) else {
+        let (Ok(new_blocks), Ok((delta_meta, next_mtc_fp))) =
+            (delta_blocks_res, self.build_delta_meta_cbor(&tracker))
+        else {
             return self.persist_full_compacted_snapshot_locked(dir, &mut tracker);
         };
 
-        let frame = GatewayWalFrameCbor {
+        let frame = GatewayWalDeltaFrameCbor {
             base_height: tracker.last_persisted_chain_height,
             target_height: self.chain.height,
             new_blocks,
-            meta,
+            meta: delta_meta,
         };
         let Ok(payload) = cbor2::to_canonical_vec(&frame) else {
             return self.persist_full_compacted_snapshot_locked(dir, &mut tracker);
@@ -234,7 +380,7 @@ impl AcmeGatewayState {
         };
         let digest: [u8; 32] = Sha256::digest(&payload).into();
         let mut record = Vec::with_capacity(40 + payload.len());
-        record.extend_from_slice(&GATEWAY_WAL_FRAME_MAGIC);
+        record.extend_from_slice(&GATEWAY_WAL_DELTA_FRAME_MAGIC);
         record.extend_from_slice(&len_u32.to_be_bytes());
         record.extend_from_slice(&digest);
         record.extend_from_slice(&payload);
@@ -253,7 +399,12 @@ impl AcmeGatewayState {
         if wrote_ok {
             tracker.last_persisted_chain_height = self.chain.height;
             tracker.last_persisted_header_hash = self.chain.last_block_header_hash;
+            tracker.last_persisted_pki_block_height = self.blocks.last().map_or(0, |h| h.height);
+            tracker.last_persisted_crl_number = self.last_crl_number;
+            tracker.last_persisted_crl_unix = self.crl_this_update_unix;
+            tracker.last_persisted_mtc_anchor_fp = next_mtc_fp;
             tracker.frames_since_compact += 1;
+            tracker.dirty.clear();
             Ok(())
         } else {
             tracker.wal_file = None;
@@ -268,11 +419,47 @@ impl AcmeGatewayState {
 }
 
 #[derive(Default)]
+struct DirtyGatewayWalKeys {
+    accounts: BTreeSet<AccountId>,
+    orders: BTreeSet<String>,
+    authzs: BTreeSet<String>,
+    challs: BTreeSet<String>,
+    pem_chains: BTreeSet<String>,
+    cert_owners: BTreeSet<String>,
+    ari_meta: BTreeSet<String>,
+    mtc_certs: BTreeSet<String>,
+    pending_mtc: BTreeSet<String>,
+    removed_pending_mtc: BTreeSet<String>,
+    force_full_compact: bool,
+}
+
+impl DirtyGatewayWalKeys {
+    fn clear(&mut self) {
+        self.accounts.clear();
+        self.orders.clear();
+        self.authzs.clear();
+        self.challs.clear();
+        self.pem_chains.clear();
+        self.cert_owners.clear();
+        self.ari_meta.clear();
+        self.mtc_certs.clear();
+        self.pending_mtc.clear();
+        self.removed_pending_mtc.clear();
+        self.force_full_compact = false;
+    }
+}
+
+#[derive(Default)]
 pub(super) struct GatewayWalTracker {
     initialized: bool,
     last_persisted_chain_height: u64,
     last_persisted_header_hash: Hash256,
+    last_persisted_pki_block_height: u64,
+    last_persisted_crl_number: u64,
+    last_persisted_crl_unix: u64,
+    last_persisted_mtc_anchor_fp: Option<[u8; 32]>,
     frames_since_compact: u32,
+    dirty: DirtyGatewayWalKeys,
     wal_file: Option<File>,
 }
 
@@ -280,6 +467,7 @@ fn gateway_wal_path(dir: &Path) -> PathBuf {
     dir.join("gateway.wal")
 }
 
+/// Legacy `GWL1` full-table ephemeral snapshot frame (retained for backwards-compatible WAL replay).
 #[derive(Clone, Debug, Cbor)]
 struct GatewayWalEphemeralMetaCbor {
     #[cbor(key = 1)]
@@ -331,6 +519,65 @@ struct GatewayWalEphemeralMetaCbor {
     #[cbor(key = 18)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mtc_disk_anchor: Option<ByteBuf>,
+}
+
+/// Incremental `O(Δ)` `GWL2` WAL delta frame (`P2`: records ONLY upserted/removed entries since the
+/// previous WAL frame, keeping frame size `< 4 KiB` regardless of historical order count).
+#[derive(Clone, Debug, Cbor)]
+struct GatewayWalDeltaMetaCbor {
+    #[cbor(key = 1)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    latest_crl_der: Option<ByteBuf>,
+    #[cbor(key = 2)]
+    mtc_window_id: u64,
+    #[cbor(key = 3)]
+    next_vetkd_session: u64,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sponsor_accounts: Vec<(String, AccountId)>,
+    #[cbor(key = 5)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    new_pki_headers: Vec<PkiBlockHeader>,
+    #[cbor(key = 6)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    upserted_accounts: Vec<AcmeAccountMeta>,
+    #[cbor(key = 7)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    upserted_orders: Vec<AcmeOrder>,
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    upserted_authzs: Vec<AcmeAuthz>,
+    #[cbor(key = 9)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    upserted_challs: Vec<(String, (String, String))>,
+    #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    upserted_pem_chains: Vec<(String, String)>,
+    #[cbor(key = 11)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    upserted_cert_owners: Vec<(String, AccountId)>,
+    #[cbor(key = 12)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    upserted_ari_meta: Vec<CertAriMeta>,
+    #[cbor(key = 13)]
+    last_crl_number: u64,
+    #[cbor(key = 14)]
+    crl_this_update_unix: u64,
+    #[cbor(key = 15)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    upserted_mtc_certs: Vec<IssuedMtcCertMeta>,
+    #[cbor(key = 16)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mtc_last_landmark_unix: Vec<(MtcCaTrack, u64)>,
+    #[cbor(key = 17)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    upserted_pending_mtc: Vec<SettledMtcOrderProgress>,
+    #[cbor(key = 18)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mtc_disk_anchor: Option<ByteBuf>,
+    #[cbor(key = 19)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    removed_pending_mtc: Vec<String>,
 }
 
 #[derive(Clone, Debug, Cbor)]
@@ -529,6 +776,19 @@ struct GatewayWalFrameCbor {
     meta: GatewayWalEphemeralMetaCbor,
 }
 
+#[derive(Clone, Debug, Cbor)]
+struct GatewayWalDeltaFrameCbor {
+    #[cbor(key = 1)]
+    base_height: u64,
+    #[cbor(key = 2)]
+    target_height: u64,
+    #[cbor(key = 3)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    new_blocks: Vec<PersistedWalBlockCbor>,
+    #[cbor(key = 4)]
+    meta: GatewayWalDeltaMetaCbor,
+}
+
 pub(super) fn replay_gateway_wal_if_exists(
     dir: &Path,
     chain: &mut Chain,
@@ -544,20 +804,54 @@ pub(super) fn replay_gateway_wal_if_exists(
         return Ok(());
     }
     let consensus_pk = chain.fast_consensus.pk.clone();
+    let mut accounts_map: BTreeMap<AccountId, AcmeAccountMeta> = snap
+        .accounts
+        .drain(..)
+        .map(|a| (a.account_id, a))
+        .collect();
+    let mut orders_map: BTreeMap<String, AcmeOrder> = snap
+        .orders
+        .drain(..)
+        .map(|o| (o.order_id.clone(), o))
+        .collect();
+    let mut authzs_map: BTreeMap<String, AcmeAuthz> = snap
+        .authzs
+        .drain(..)
+        .map(|a| (a.authz_id.clone(), a))
+        .collect();
+    let mut challs_map: BTreeMap<String, (String, String)> =
+        snap.chall_to_authz.drain(..).collect();
+    let mut pem_map: BTreeMap<String, String> = snap.issued_certs_pem_chain.drain(..).collect();
+    let mut owner_map: BTreeMap<String, AccountId> = snap.cert_id_to_account.drain(..).collect();
+    let mut ari_map: BTreeMap<String, CertAriMeta> = snap
+        .cert_ari_meta
+        .drain(..)
+        .map(|m| (m.ari_cert_id.clone(), m))
+        .collect();
+    let mut mtc_map: BTreeMap<String, IssuedMtcCertMeta> = snap
+        .issued_mtc_certs
+        .drain(..)
+        .map(|m| (m.cert_id.clone(), m))
+        .collect();
+    let mut pending_mtc_map: BTreeMap<String, SettledMtcOrderProgress> = snap
+        .pending_settled_mtc_orders
+        .drain(..)
+        .map(|p| (p.order_id.clone(), p))
+        .collect();
+    let mut last_disk_anchor: Option<ByteBuf> = None;
+
     let mut pos = 0usize;
-    let mut last_meta: Option<GatewayWalEphemeralMetaCbor> = None;
     while pos < raw.len() {
         if pos + 40 > raw.len() {
-            // Torn trailing header from abrupt power loss before `fsync`.
             break;
         }
-        if raw[pos..pos + 4] != GATEWAY_WAL_FRAME_MAGIC {
+        let magic: [u8; 4] = raw[pos..pos + 4].try_into().unwrap();
+        if magic != GATEWAY_WAL_FRAME_MAGIC && magic != GATEWAY_WAL_DELTA_FRAME_MAGIC {
             return Err("corrupt gateway.wal: invalid frame magic".into());
         }
         let frame_len = u32::from_be_bytes(raw[pos + 4..pos + 8].try_into().unwrap()) as usize;
         let expected_digest = &raw[pos + 8..pos + 40];
         if pos + 40 + frame_len > raw.len() {
-            // Torn trailing payload before `fsync`.
             break;
         }
         let payload = &raw[pos + 40..pos + 40 + frame_len];
@@ -567,61 +861,166 @@ pub(super) fn replay_gateway_wal_if_exists(
         }
         pos += 40 + frame_len;
 
-        let frame: GatewayWalFrameCbor = cbor2::from_slice(payload)
-            .map_err(|e| format!("decode gateway.wal frame: {e}"))?;
-        if frame.target_height < chain.height {
-            continue;
-        }
-        if frame.base_height > chain.height {
-            return Err(format!(
-                "corrupt gateway.wal: height gap (chain={}, frame_base={})",
-                chain.height, frame.base_height
-            ));
-        }
-        for wb in frame.new_blocks {
-            let wb_next_bid = wb.next_bundle_id;
-            let blk = wb.into_block()?;
-            if blk.height <= chain.height {
+        if magic == GATEWAY_WAL_FRAME_MAGIC {
+            let frame: GatewayWalFrameCbor = cbor2::from_slice(payload)
+                .map_err(|e| format!("decode gateway.wal GWL1 frame: {e}"))?;
+            if frame.target_height < chain.height {
                 continue;
             }
-            if wb_next_bid > chain.next_bundle_id {
-                chain.next_bundle_id = wb_next_bid;
+            if frame.base_height > chain.height {
+                return Err(format!(
+                    "corrupt gateway.wal: height gap (chain={}, frame_base={})",
+                    chain.height, frame.base_height
+                ));
             }
-            chain.replay_block(&blk, &consensus_pk)?;
+            for wb in frame.new_blocks {
+                let wb_next_bid = wb.next_bundle_id;
+                let blk = wb.into_block()?;
+                if blk.height <= chain.height {
+                    continue;
+                }
+                if wb_next_bid > chain.next_bundle_id {
+                    chain.next_bundle_id = wb_next_bid;
+                }
+                chain.replay_block(&blk, &consensus_pk)?;
+            }
+            if chain.height != frame.target_height {
+                return Err(format!(
+                    "corrupt gateway.wal: post-replay height {} != target {}",
+                    chain.height, frame.target_height
+                ));
+            }
+            let meta = frame.meta;
+            if let Some(a) = meta.mtc_disk_anchor {
+                last_disk_anchor = Some(a);
+            }
+            snap.latest_crl_der = meta.latest_crl_der;
+            snap.mtc_window_id = meta.mtc_window_id;
+            snap.next_vetkd_session = meta.next_vetkd_session;
+            snap.sponsor_accounts = meta.sponsor_accounts;
+            snap.blocks = meta.blocks;
+            snap.last_crl_number = meta.last_crl_number;
+            snap.crl_this_update_unix = meta.crl_this_update_unix;
+            snap.mtc_last_landmark_unix = meta.mtc_last_landmark_unix;
+            accounts_map = meta.accounts.into_iter().map(|a| (a.account_id, a)).collect();
+            orders_map = meta.orders.into_iter().map(|o| (o.order_id.clone(), o)).collect();
+            authzs_map = meta.authzs.into_iter().map(|a| (a.authz_id.clone(), a)).collect();
+            challs_map = meta.chall_to_authz.into_iter().collect();
+            pem_map = meta.issued_certs_pem_chain.into_iter().collect();
+            owner_map = meta.cert_id_to_account.into_iter().collect();
+            ari_map = meta
+                .cert_ari_meta
+                .into_iter()
+                .map(|m| (m.ari_cert_id.clone(), m))
+                .collect();
+            mtc_map = meta
+                .issued_mtc_certs
+                .into_iter()
+                .map(|m| (m.cert_id.clone(), m))
+                .collect();
+            pending_mtc_map = meta
+                .pending_settled_mtc_orders
+                .into_iter()
+                .map(|p| (p.order_id.clone(), p))
+                .collect();
+        } else {
+            let frame: GatewayWalDeltaFrameCbor = cbor2::from_slice(payload)
+                .map_err(|e| format!("decode gateway.wal GWL2 delta frame: {e}"))?;
+            if frame.target_height < chain.height {
+                continue;
+            }
+            if frame.base_height > chain.height {
+                return Err(format!(
+                    "corrupt gateway.wal: height gap (chain={}, frame_base={})",
+                    chain.height, frame.base_height
+                ));
+            }
+            for wb in frame.new_blocks {
+                let wb_next_bid = wb.next_bundle_id;
+                let blk = wb.into_block()?;
+                if blk.height <= chain.height {
+                    continue;
+                }
+                if wb_next_bid > chain.next_bundle_id {
+                    chain.next_bundle_id = wb_next_bid;
+                }
+                chain.replay_block(&blk, &consensus_pk)?;
+            }
+            if chain.height != frame.target_height {
+                return Err(format!(
+                    "corrupt gateway.wal: post-replay height {} != target {}",
+                    chain.height, frame.target_height
+                ));
+            }
+            let meta = frame.meta;
+            if let Some(a) = meta.mtc_disk_anchor {
+                last_disk_anchor = Some(a);
+            }
+            if let Some(crl) = meta.latest_crl_der {
+                snap.latest_crl_der = crl;
+            }
+            snap.mtc_window_id = meta.mtc_window_id;
+            snap.next_vetkd_session = meta.next_vetkd_session;
+            snap.sponsor_accounts = meta.sponsor_accounts;
+            for hdr in meta.new_pki_headers {
+                if snap.blocks.last().map_or(true, |last| hdr.height > last.height) {
+                    snap.blocks.push(hdr);
+                }
+            }
+            if snap.blocks.len() > MAX_BLOCK_SUMMARIES + RETENTION_PRUNE_BATCH {
+                let excess = snap.blocks.len() - MAX_BLOCK_SUMMARIES;
+                snap.blocks.drain(..excess);
+            }
+            snap.last_crl_number = meta.last_crl_number;
+            snap.crl_this_update_unix = meta.crl_this_update_unix;
+            snap.mtc_last_landmark_unix = meta.mtc_last_landmark_unix;
+            for a in meta.upserted_accounts {
+                accounts_map.insert(a.account_id, a);
+            }
+            for o in meta.upserted_orders {
+                orders_map.insert(o.order_id.clone(), o);
+            }
+            for az in meta.upserted_authzs {
+                authzs_map.insert(az.authz_id.clone(), az);
+            }
+            for (k, v) in meta.upserted_challs {
+                challs_map.insert(k, v);
+            }
+            for (k, v) in meta.upserted_pem_chains {
+                pem_map.insert(k, v);
+            }
+            for (k, v) in meta.upserted_cert_owners {
+                owner_map.insert(k, v);
+            }
+            for m in meta.upserted_ari_meta {
+                ari_map.insert(m.ari_cert_id.clone(), m);
+            }
+            for m in meta.upserted_mtc_certs {
+                mtc_map.insert(m.cert_id.clone(), m);
+            }
+            for oid in meta.removed_pending_mtc {
+                pending_mtc_map.remove(&oid);
+            }
+            for p in meta.upserted_pending_mtc {
+                pending_mtc_map.insert(p.order_id.clone(), p);
+            }
         }
-        if chain.height != frame.target_height {
-            return Err(format!(
-                "corrupt gateway.wal: post-replay height {} != target {}",
-                chain.height, frame.target_height
-            ));
-        }
-        last_meta = Some(frame.meta);
     }
 
-    if let Some(meta) = last_meta {
-        if let Some(ref anchor) = meta.mtc_disk_anchor {
-            chain
-                .cert_registry
-                .mtc_logs
-                .apply_disk_anchor_meta(anchor)?;
-        }
-        snap.latest_crl_der = meta.latest_crl_der;
-        snap.mtc_window_id = meta.mtc_window_id;
-        snap.next_vetkd_session = meta.next_vetkd_session;
-        snap.sponsor_accounts = meta.sponsor_accounts;
-        snap.blocks = meta.blocks;
-        snap.accounts = meta.accounts;
-        snap.orders = meta.orders;
-        snap.authzs = meta.authzs;
-        snap.chall_to_authz = meta.chall_to_authz;
-        snap.issued_certs_pem_chain = meta.issued_certs_pem_chain;
-        snap.cert_id_to_account = meta.cert_id_to_account;
-        snap.cert_ari_meta = meta.cert_ari_meta;
-        snap.last_crl_number = meta.last_crl_number;
-        snap.crl_this_update_unix = meta.crl_this_update_unix;
-        snap.issued_mtc_certs = meta.issued_mtc_certs;
-        snap.mtc_last_landmark_unix = meta.mtc_last_landmark_unix;
-        snap.pending_settled_mtc_orders = meta.pending_settled_mtc_orders;
+    if let Some(ref anchor) = last_disk_anchor {
+        chain
+            .cert_registry
+            .mtc_logs
+            .apply_disk_anchor_meta(anchor)?;
     }
+    snap.accounts = accounts_map.into_values().collect();
+    snap.orders = orders_map.into_values().collect();
+    snap.authzs = authzs_map.into_values().collect();
+    snap.chall_to_authz = challs_map.into_iter().collect();
+    snap.issued_certs_pem_chain = pem_map.into_iter().collect();
+    snap.cert_id_to_account = owner_map.into_iter().collect();
+    snap.cert_ari_meta = ari_map.into_values().collect();
+    snap.issued_mtc_certs = mtc_map.into_values().collect();
+    snap.pending_settled_mtc_orders = pending_mtc_map.into_values().collect();
     Ok(())
 }

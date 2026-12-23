@@ -567,6 +567,7 @@ pub(in crate::acme_server) fn revoke(
             if let Some(meta) = st.cert_ari_by_id.get_mut(&ari_id) {
                 meta.revoked = true;
             }
+            st.mark_wal_ari(&ari_id);
         }
         st.note_revoked_cert_serial(&serial_be);
         let cur_h = st.chain.height;

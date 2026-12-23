@@ -789,8 +789,9 @@ impl Chain {
                         record.expires_at_unix_secs, na
                     ));
                 }
-                let (log_no, idx, serial_u64) =
-                    self.cert_registry.append_mtc_entry(*track, &entry, *height)?;
+                let (log_no, idx, serial_u64) = self
+                    .cert_registry
+                    .append_prevalidated_mtc_wire(*track, entry_tls, na, *height)?;
                 debug_assert_eq!(
                     (log_no, idx, serial_u64),
                     (*expected_log_number, *expected_index, expected_serial_u64)

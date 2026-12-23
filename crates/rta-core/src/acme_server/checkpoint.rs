@@ -603,13 +603,18 @@ impl AcmeGatewayState {
         let profile_name = self.orders[order_id].profile_name.clone();
 
         // Offload `standalone_der` to `<data_dir>/certs/{cert_id}.der` when disk-backed, and never
-        // duplicate MTC certificates in `issued_certs_pem_chain` (`MT-02`).
+        // duplicate MTC certificates in `issued_certs_pem_chain` or `subject_pk` (`MT-02`, `P2`).
         let offloaded = self.persist_offloaded_cert_der(&cert_id, &standalone_der)?;
         let tiled = offloaded && self.chain.cert_registry.mtc_logs.is_disk_backed();
         let mem_standalone_der = if offloaded {
             ByteBuf::new()
         } else {
             ByteBuf::from(standalone_der)
+        };
+        let mem_subject_pk = if offloaded {
+            ByteBuf::new()
+        } else {
+            ByteBuf::from(prog.subject_pk.to_vec())
         };
         self.issued_mtc_certs.insert(
             cert_id.clone(),
@@ -628,7 +633,7 @@ impl AcmeGatewayState {
                 standalone_cert_der: mem_standalone_der,
                 issued_unix: now_unix,
                 not_after_unix: prog.not_after_unix,
-                subject_pk: prog.subject_pk,
+                subject_pk: mem_subject_pk,
             },
         );
         self.cert_id_to_account.insert(cert_id.clone(), account_id);
@@ -648,11 +653,16 @@ impl AcmeGatewayState {
         );
         let ord_mut = self.orders.get_mut(order_id).unwrap();
         ord_mut.status = "valid".into();
-        ord_mut.cert_id = Some(cert_id);
+        ord_mut.cert_id = Some(cert_id.clone());
         ord_mut.cert_serial_hex = Some(serial_hex);
-        ord_mut.ari_cert_id = Some(ari_cert_id);
+        ord_mut.ari_cert_id = Some(ari_cert_id.clone());
         let ord_clone = ord_mut.clone();
         self.pending_settled_mtc_orders.remove(order_id);
+        self.mark_wal_mtc_cert(&cert_id);
+        self.mark_wal_cert_owner(&cert_id);
+        self.mark_wal_ari(&ari_cert_id);
+        self.mark_wal_order(order_id);
+        self.mark_wal_pending_mtc_remove(order_id);
         self.metrics_certs_issued += 1;
         self.prune_expired_ephemeral_acme_state(now_unix);
         self.sync_mtc_http_view();
@@ -814,4 +824,167 @@ pub(super) fn ensure_checkpoint<'a>(
             return (st, Err(e));
         }
     }
+}
+
+/// Lock-releasing parallel Standalone MTC completion (`P1`): builds the RFC 9162 inclusion proof,
+/// assembles the `id-alg-mtcProof` X.509 DER, computes RFC 9773 `ari_cert_id`, and writes/fsyncs
+/// `<data_dir>/certs/{cert_id}.der` completely OUTSIDE the global gateway mutex!
+pub(super) fn complete_settled_mtc_order_parallel<'a>(
+    shared: &'a Mutex<AcmeGatewayState>,
+    mut st: std::sync::MutexGuard<'a, AcmeGatewayState>,
+    order_id: &str,
+    now_unix: u64,
+) -> (
+    std::sync::MutexGuard<'a, AcmeGatewayState>,
+    Result<(AcmeOrder, Value), String>,
+) {
+    if let Some(ord) = st.orders.get(order_id).filter(|o| o.status == "valid").cloned() {
+        return (st, Ok((ord, json!({}))));
+    }
+    let Some(prog) = st.pending_settled_mtc_orders.get(order_id).cloned() else {
+        return (
+            st,
+            Err(format!("missing pending_settled_mtc_orders entry for '{order_id}'")),
+        );
+    };
+    if st.fail_next_mtc_post_settle_step.take() == Some("checkpoint") {
+        return (
+            st,
+            Err("INJECTED_POST_SETTLEMENT_CHECKPOINT_FAILURE".into()),
+        );
+    }
+    let cp_opt = st
+        .chain
+        .cert_registry
+        .mtc_logs
+        .log(prog.track, prog.log_number)
+        .and_then(|l| l.find_covering_checkpoint_for_index(prog.index));
+    let Some(cp) = cp_opt else {
+        let res = st.complete_settled_mtc_order(order_id, now_unix);
+        return (st, res);
+    };
+    if st.fail_next_mtc_post_settle_step.take() == Some("assemble") {
+        return (st, Err("INJECTED_POST_SETTLEMENT_ASSEMBLE_FAILURE".into()));
+    }
+    let Some(log_arc) = st
+        .chain
+        .cert_registry
+        .mtc_logs
+        .log_arc(prog.track, prog.log_number)
+    else {
+        return (st, Err("settled MTC log generation not found".into()));
+    };
+    let data_dir = st.config.data_dir.clone();
+    let is_disk_tiled = st.chain.cert_registry.mtc_logs.is_disk_backed();
+    drop(st);
+
+    // Parallel CPU + disk work outside `shared_state` lock:
+    let built = (|| -> Result<(Vec<u8>, String, bool), String> {
+        let (cov_sub, cov_sigs) = cp
+            .covering_for_index(prog.index)
+            .ok_or("MTC checkpoint covering subtree missing settled index")?;
+        let inc_proof = log_arc.build_inclusion_proof(cov_sub.start, cov_sub.end, prog.index)?;
+        let tbs_entry = TbsCertificateLogEntry::from_full_der(&prog.tbs_entry_der)?;
+        let standalone_der = assemble_standalone_mtc_x509_der(
+            &tbs_entry,
+            Vec::new(),
+            prog.log_number,
+            prog.index,
+            &prog.spki_der,
+            cov_sub.start,
+            cov_sub.end,
+            inc_proof,
+            cov_sigs.to_vec(),
+        )?;
+        let ari_cert_id = compute_rfc9773_cert_id_from_der(&standalone_der)?;
+        let offloaded = AcmeGatewayState::persist_offloaded_cert_der_to_dir(
+            data_dir.as_deref(),
+            &prog.cert_id,
+            &standalone_der,
+        )?;
+        Ok((standalone_der, ari_cert_id, offloaded))
+    })();
+
+    st = shared.lock().unwrap();
+    let (standalone_der, ari_cert_id, offloaded) = match built {
+        Ok(v) => v,
+        Err(e) => return (st, Err(e)),
+    };
+    if let Some(ord) = st.orders.get(order_id).filter(|o| o.status == "valid").cloned() {
+        let fee_json: Value =
+            serde_json::from_str(&prog.fee_receipt_json).unwrap_or_else(|_| json!({}));
+        return (st, Ok((ord, fee_json)));
+    }
+    let Some(account_id) = st.orders.get(order_id).map(|o| o.account_id) else {
+        return (st, Err("settled ACME order missing".into()));
+    };
+    let profile_name = st.orders[order_id].profile_name.clone();
+    let serial_be = prog.serial_u64.to_be_bytes().to_vec();
+    let serial_hex = hex::encode(&serial_be);
+    let cert_id = prog.cert_id.clone();
+    let tiled = offloaded && is_disk_tiled;
+    let mem_standalone_der = if offloaded {
+        ByteBuf::new()
+    } else {
+        ByteBuf::from(standalone_der)
+    };
+    let mem_subject_pk = if offloaded {
+        ByteBuf::new()
+    } else {
+        ByteBuf::from(prog.subject_pk.to_vec())
+    };
+    st.issued_mtc_certs.insert(
+        cert_id.clone(),
+        IssuedMtcCertMeta {
+            cert_id: cert_id.clone(),
+            track: prog.track,
+            log_number: prog.log_number,
+            index: prog.index,
+            serial_u64: prog.serial_u64,
+            tbs_entry_der: if tiled {
+                ByteBuf::new()
+            } else {
+                prog.tbs_entry_der
+            },
+            spki_der: if tiled { ByteBuf::new() } else { prog.spki_der },
+            standalone_cert_der: mem_standalone_der,
+            issued_unix: now_unix,
+            not_after_unix: prog.not_after_unix,
+            subject_pk: mem_subject_pk,
+        },
+    );
+    st.cert_id_to_account.insert(cert_id.clone(), account_id);
+    st.cert_ari_by_serial
+        .insert(serial_be.clone(), ari_cert_id.clone());
+    st.cert_ari_by_id.insert(
+        ari_cert_id.clone(),
+        CertAriMeta {
+            serial_be: ByteBuf::from(serial_be),
+            cert_id: cert_id.clone(),
+            ari_cert_id: ari_cert_id.clone(),
+            profile_name,
+            not_before_unix: prog.not_before_unix,
+            not_after_unix: prog.not_after_unix,
+            revoked: false,
+        },
+    );
+    let ord_mut = st.orders.get_mut(order_id).unwrap();
+    ord_mut.status = "valid".into();
+    ord_mut.cert_id = Some(cert_id.clone());
+    ord_mut.cert_serial_hex = Some(serial_hex);
+    ord_mut.ari_cert_id = Some(ari_cert_id.clone());
+    let ord_clone = ord_mut.clone();
+    st.pending_settled_mtc_orders.remove(order_id);
+    st.mark_wal_mtc_cert(&cert_id);
+    st.mark_wal_cert_owner(&cert_id);
+    st.mark_wal_ari(&ari_cert_id);
+    st.mark_wal_order(order_id);
+    st.mark_wal_pending_mtc_remove(order_id);
+    st.metrics_certs_issued += 1;
+    st.prune_expired_ephemeral_acme_state(now_unix);
+    st.persist_snapshot();
+
+    let fee_json: Value =
+        serde_json::from_str(&prog.fee_receipt_json).unwrap_or_else(|_| json!({}));
+    (st, Ok((ord_clone, fee_json)))
 }

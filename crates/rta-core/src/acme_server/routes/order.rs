@@ -147,11 +147,13 @@ pub(in crate::acme_server) fn create(
             let cid = st.random_id("chall");
             st.chall_to_authz
                 .insert(cid.clone(), (authz_id.clone(), "http-01".into()));
+            st.mark_wal_chall(&cid);
             Some(cid)
         };
         let dns_chall_id = st.random_id("dchall");
         st.chall_to_authz
             .insert(dns_chall_id.clone(), (authz_id.clone(), "dns-01".into()));
+        st.mark_wal_chall(&dns_chall_id);
 
         st.authzs.insert(
             authz_id.clone(),
@@ -171,6 +173,7 @@ pub(in crate::acme_server) fn create(
                 attestations: Vec::new(),
             },
         );
+        st.mark_wal_authz(&authz_id);
         authz_ids.push(authz_id);
     }
 
@@ -194,7 +197,8 @@ pub(in crate::acme_server) fn create(
     };
     let resp_val = format_order_json(&st.base_url, &order);
     let loc = format!("{}/acme/order/{}", st.base_url, order_id);
-    st.orders.insert(order_id, order);
+    st.orders.insert(order_id.clone(), order);
+    st.mark_wal_order(&order_id);
     st.persist_snapshot();
     let nonce = st.issue_nonce();
     write_http_response(
@@ -466,6 +470,7 @@ pub(in crate::acme_server) fn challenge(
                 az.http_chall_status = "processing".into();
             }
         }
+        st.mark_wal_authz(&aid);
         (
             task,
             st.caa_resolver(),
@@ -578,6 +583,7 @@ pub(in crate::acme_server) fn challenge(
                 *cs = "invalid".into();
             }
         }
+        st.mark_wal_authz(&authz_id);
         send_acme_problem(
             stream,
             &mut st,
@@ -617,6 +623,8 @@ pub(in crate::acme_server) fn challenge(
         if let Some(ord) = st.orders.get_mut(&order_id) {
             ord.status = "invalid".into();
         }
+        st.mark_wal_authz(&authz_id);
+        st.mark_wal_order(&order_id);
         st.persist_snapshot();
         if let Some(e) = caa_error {
             send_acme_problem(stream, &mut st, 403, "urn:ietf:params:acme:error:caa", &e);
@@ -664,7 +672,9 @@ pub(in crate::acme_server) fn challenge(
         if let Some(ord) = st.orders.get_mut(&order_id) {
             ord.status = "ready".into();
         }
+        st.mark_wal_order(&order_id);
     }
+    st.mark_wal_authz(&authz_id);
     st.persist_snapshot();
     let nonce = st.issue_nonce();
     let resp = serde_json::to_vec_pretty(&json!({

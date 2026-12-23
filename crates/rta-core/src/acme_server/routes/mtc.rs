@@ -866,6 +866,7 @@ pub(in crate::acme_server) fn by_track(
                         if let Some(m) = st.issued_mtc_certs.get_mut(&meta.cert_id) {
                             if !offloaded {
                                 m.standalone_cert_der = ByteBuf::from(standalone_der);
+                                st.mark_wal_mtc_cert(&meta.cert_id);
                             }
                         }
                     }

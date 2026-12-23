@@ -22,7 +22,7 @@ impl MtcTiledIssuanceLog {
             tail_entries: Vec::new(),
             mem_hash_tiles: Default::default(),
             mem_entry_tiles: Default::default(),
-            disk_cache: Arc::new(Mutex::new(BoundedTileLruCache::default())),
+            disk_cache: Arc::new(ShardedTileCache::default()),
             fsync_ops: Arc::new(AtomicU64::new(0)),
             max_not_after_unix: 0,
             latest_checkpoint: None,
@@ -30,13 +30,17 @@ impl MtcTiledIssuanceLog {
             checkpoint_bodies: Default::default(),
             landmarks_body: Default::default(),
             append_file: Default::default(),
+            defer_wal_sync: false,
+            deferred_wal_start_index: None,
+            deferred_wal_max_na: 0,
+            deferred_wal_entries: Vec::new(),
             recent_checkpoints: Vec::new(),
             landmarks: Arc::new(MtcLandmarkBundle::new(log_number)),
             log_dir,
             frontier_only: false,
         };
         if out.log_dir.is_some() {
-            out.persist_checkpoint_and_compact_wal(0, false)?;
+            out.persist_checkpoint_and_compact_wal(0, false, true)?;
         }
         Ok(out)
     }
@@ -75,7 +79,7 @@ impl MtcTiledIssuanceLog {
             tail_entries: Vec::new(),
             mem_hash_tiles: Default::default(),
             mem_entry_tiles: Default::default(),
-            disk_cache: Arc::new(Mutex::new(BoundedTileLruCache::default())),
+            disk_cache: Arc::new(ShardedTileCache::default()),
             fsync_ops: Arc::new(AtomicU64::new(0)),
             max_not_after_unix: self.max_not_after_unix,
             latest_checkpoint: None,
@@ -83,6 +87,10 @@ impl MtcTiledIssuanceLog {
             checkpoint_bodies: Default::default(),
             landmarks_body: Default::default(),
             append_file: Default::default(),
+            defer_wal_sync: false,
+            deferred_wal_start_index: None,
+            deferred_wal_max_na: 0,
+            deferred_wal_entries: Vec::new(),
             recent_checkpoints: Vec::new(),
             landmarks: Arc::new(MtcLandmarkBundle::new(self.log_number)),
             log_dir: None,
@@ -172,7 +180,7 @@ impl MtcTiledIssuanceLog {
             tail_entries,
             mem_hash_tiles: Default::default(),
             mem_entry_tiles: Default::default(),
-            disk_cache: Arc::new(Mutex::new(BoundedTileLruCache::default())),
+            disk_cache: Arc::new(ShardedTileCache::default()),
             fsync_ops: Arc::new(AtomicU64::new(0)),
             max_not_after_unix: meta.max_not_after_unix,
             latest_checkpoint: meta.latest_checkpoint,
@@ -180,6 +188,10 @@ impl MtcTiledIssuanceLog {
             checkpoint_bodies: Default::default(),
             landmarks_body: Default::default(),
             append_file: Default::default(),
+            defer_wal_sync: false,
+            deferred_wal_start_index: None,
+            deferred_wal_max_na: 0,
+            deferred_wal_entries: Vec::new(),
             recent_checkpoints: meta.recent_checkpoints.into_iter().map(Arc::new).collect(),
             landmarks: Arc::new(meta.landmarks),
             log_dir: Some(log_dir.clone()),
@@ -406,7 +418,7 @@ impl MtcTiledIssuanceLog {
                     let _ = fs::remove_file(dir.join(format_c2sp_hash_tile_path(lvl, t_idx, None)));
                 }
             }
-            *self.disk_cache.lock().unwrap() = BoundedTileLruCache::default();
+            self.disk_cache.clear();
         }
         self.disk_cache = Default::default();
         self.frontier = rebuilt.frontier;
@@ -425,7 +437,7 @@ impl MtcTiledIssuanceLog {
         }
         self.recent_checkpoints.retain(|cp| cp.tree_size <= target_size);
         if self.log_dir.is_some() {
-            self.persist_checkpoint_and_compact_wal(0, false)?;
+            self.persist_checkpoint_and_compact_wal(0, false, true)?;
         }
         Ok(())
     }
@@ -459,6 +471,7 @@ impl MtcTiledIssuanceLog {
     }
 
     pub(super) fn prepare_append_batch(&self, entries: &[MtcLogEntry]) -> Result<PreparedAppendBatch, String> {
+        use rayon::prelude::*;
         let start_index = self.tree_size();
         if entries.is_empty() {
             return Ok((
@@ -475,6 +488,51 @@ impl MtcTiledIssuanceLog {
         if new_size > MTC_MAX_TREE_SIZE {
             return Err("MTC_LOG_EXCEEDS_UINT48_CAPACITY".into());
         }
+        // `P5`: Rayon parallel validation, serialization & SHA-256 leaf hashing for batches >= 16.
+        if entries.len() >= 16 {
+            let expected_ca = &self.ca_id;
+            let expected_ca_dn = expected_ca.to_pkix_dn_der();
+            let track = self.track;
+            let log_no = self.log_number;
+            let per_entry: Result<Vec<(Vec<u8>, [u8; 32], u64, u64)>, String> = entries
+                .par_iter()
+                .enumerate()
+                .map(|(off, entry)| {
+                    let mut entry_na = 0u64;
+                    if let MtcLogEntryPayload::TbsCertEntry(ref tbs) = entry.payload {
+                        if tbs.issuer_tlv.as_slice() != expected_ca_dn.as_slice()
+                            && &tbs.issuer_ca_id()? != expected_ca
+                        {
+                            return Err("LOG_ENTRY_ISSUER_DOES_NOT_MATCH_CA_ID".into());
+                        }
+                        entry_na = tbs.validate_and_get_expiry(track)?;
+                    }
+                    let wire = entry.encode()?;
+                    let leaf_h = mtc_leaf_hash(&wire);
+                    let serial = encode_mtc_serial(log_no, start_index + (off as u64))?;
+                    Ok((wire, leaf_h, entry_na, serial))
+                })
+                .collect();
+            let items = per_entry?;
+            let mut batch_wires = Vec::with_capacity(items.len());
+            let mut batch_leaves = Vec::with_capacity(items.len());
+            let mut serials = Vec::with_capacity(items.len());
+            let mut batch_max_na = self.max_not_after_unix;
+            for (w, h, na, s) in items {
+                batch_wires.push(w);
+                batch_leaves.push(h);
+                batch_max_na = batch_max_na.max(na);
+                serials.push(s);
+            }
+            return Ok((
+                start_index,
+                batch_wires,
+                batch_leaves,
+                batch_max_na,
+                serials,
+            ));
+        }
+
         let mut batch_wires = Vec::with_capacity(entries.len());
         let mut batch_leaves = Vec::with_capacity(entries.len());
         let mut batch_max_na = self.max_not_after_unix;
@@ -589,8 +647,6 @@ impl MtcTiledIssuanceLog {
                     }
                     cleanup_sealed_partial_dir(dir, &rel);
                     self.disk_cache
-                        .lock()
-                        .unwrap()
                         .insert_hash_tile(*lvl, *t_idx, Arc::clone(tile));
                 }
                 for (b_idx, bundle) in &newly_sealed_entries {
@@ -601,8 +657,6 @@ impl MtcTiledIssuanceLog {
                     }
                     cleanup_sealed_partial_dir(dir, &rel);
                     self.disk_cache
-                        .lock()
-                        .unwrap()
                         .insert_entry_tile(*b_idx, Arc::clone(bundle));
                 }
             }
@@ -668,59 +722,28 @@ impl MtcTiledIssuanceLog {
                     }
                     write_immutable_tile_no_dir_sync(&dir.join(&rel), &bytes, &self.fsync_ops)?;
                     cleanup_sealed_partial_dir(dir, &rel);
-                    self.disk_cache
-                        .lock()
-                        .unwrap()
-                        .insert_hash_tile(lvl, t_idx, tile);
+                    self.disk_cache.insert_hash_tile(lvl, t_idx, tile);
                 }
                 for (b_idx, bundle) in sealed_e {
                     let rel = format_c2sp_entry_bundle_path(b_idx, None);
                     write_immutable_tile_no_dir_sync(&dir.join(&rel), &bundle, &self.fsync_ops)?;
                     cleanup_sealed_partial_dir(dir, &rel);
-                    self.disk_cache
-                        .lock()
-                        .unwrap()
-                        .insert_entry_tile(b_idx, bundle);
+                    self.disk_cache.insert_entry_tile(b_idx, bundle);
                 }
                 // The node already journals these exact entries in the pre-QMDB
                 // barrier. Standalone callers still require the local WAL.
                 if journaled {
                     return Ok(());
                 }
-                // 2. Single group-commit WAL append + 1 `fsync` per batch (`MT-04`):
-                let frame = WalAppendFrame {
-                    start_index,
-                    batch_max_na,
-                    entries: batch_wires.into_iter().map(ByteBuf::from).collect(),
-                };
-                let payload = cbor2::to_canonical_vec(&frame)
-                    .map_err(|e| format!("ENCODE_MTC_WAL_FRAME: {e}"))?;
-                let len_u32 =
-                    u32::try_from(payload.len()).map_err(|_| "MTC_WAL_FRAME_TOO_LARGE")?;
-                let digest: [u8; 32] = Sha256::digest(&payload).into();
-                let mut record = Vec::with_capacity(40 + payload.len());
-                record.extend_from_slice(&WAL_FRAME_MAGIC);
-                record.extend_from_slice(&len_u32.to_be_bytes());
-                record.extend_from_slice(&digest);
-                record.extend_from_slice(&payload);
-
-                let wal_path = dir.join("append.wal");
-                let mut handle = self.append_file.lock();
-                if handle.is_none() {
-                    *handle = Some(
-                        OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(&wal_path)
-                            .map_err(|e| format!("OPEN_MTC_WAL_FAILED: {e}"))?,
-                    );
+                if self.defer_wal_sync {
+                    if self.deferred_wal_start_index.is_none() {
+                        self.deferred_wal_start_index = Some(start_index);
+                    }
+                    self.deferred_wal_max_na = self.deferred_wal_max_na.max(batch_max_na);
+                    self.deferred_wal_entries.extend(batch_wires);
+                    return Ok(());
                 }
-                let f = handle.as_mut().unwrap();
-                f.write_all(&record)
-                    .map_err(|e| format!("WRITE_MTC_WAL_FAILED: {e}"))?;
-                f.sync_data()
-                    .map_err(|e| format!("FSYNC_MTC_WAL_FAILED: {e}"))?;
-                self.fsync_ops.fetch_add(1, AtomicOrdering::Relaxed);
+                self.write_and_fsync_wal_frame(start_index, batch_max_na, batch_wires)?;
             }
             Ok(())
         })();
@@ -754,10 +777,9 @@ impl MtcTiledIssuanceLog {
         if let Some(ref dir) = self.log_dir {
             let old_entry_bundles = cur_size / (MTC_TILE_WIDTH as u64);
             let new_entry_bundles = target_size / (MTC_TILE_WIDTH as u64);
-            let mut cache = self.disk_cache.lock().unwrap();
             for b_idx in new_entry_bundles..old_entry_bundles {
                 let _ = fs::remove_file(dir.join(format_c2sp_entry_bundle_path(b_idx, None)));
-                cache.evict_entry_tile(b_idx);
+                self.disk_cache.evict_entry_tile(b_idx);
             }
             for lvl in 0..7u8 {
                 let shift = ((lvl as usize) + 1) * MTC_TILE_HEIGHT;
@@ -765,10 +787,9 @@ impl MtcTiledIssuanceLog {
                 let new_tiles = if shift < 64 { target_size >> shift } else { 0 };
                 for t_idx in new_tiles..old_tiles {
                     let _ = fs::remove_file(dir.join(format_c2sp_hash_tile_path(lvl, t_idx, None)));
-                    cache.evict_hash_tile(lvl, t_idx);
+                    self.disk_cache.evict_hash_tile(lvl, t_idx);
                 }
             }
-            drop(cache);
             if let Some(prev_wal_len) = undo.prev_wal_len {
                 self.close_append_handle();
                 let wal_path = dir.join("append.wal");
@@ -812,6 +833,106 @@ impl MtcTiledIssuanceLog {
         Ok(())
     }
 
+    fn write_and_fsync_wal_frame(
+        &self,
+        start_index: u64,
+        batch_max_na: u64,
+        batch_wires: Vec<Vec<u8>>,
+    ) -> Result<(), String> {
+        let Some(ref dir) = self.log_dir else {
+            return Ok(());
+        };
+        let frame = WalAppendFrame {
+            start_index,
+            batch_max_na,
+            entries: batch_wires.into_iter().map(ByteBuf::from).collect(),
+        };
+        let payload = cbor2::to_canonical_vec(&frame)
+            .map_err(|e| format!("ENCODE_MTC_WAL_FRAME: {e}"))?;
+        let len_u32 = u32::try_from(payload.len()).map_err(|_| "MTC_WAL_FRAME_TOO_LARGE")?;
+        let digest: [u8; 32] = Sha256::digest(&payload).into();
+        let mut record = Vec::with_capacity(40 + payload.len());
+        record.extend_from_slice(&WAL_FRAME_MAGIC);
+        record.extend_from_slice(&len_u32.to_be_bytes());
+        record.extend_from_slice(&digest);
+        record.extend_from_slice(&payload);
+
+        let wal_path = dir.join("append.wal");
+        let mut handle = self.append_file.lock();
+        if handle.is_none() {
+            *handle = Some(
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&wal_path)
+                    .map_err(|e| format!("OPEN_MTC_WAL_FAILED: {e}"))?,
+            );
+        }
+        let f = handle.as_mut().unwrap();
+        f.write_all(&record)
+            .map_err(|e| format!("WRITE_MTC_WAL_FAILED: {e}"))?;
+        f.sync_data()
+            .map_err(|e| format!("FSYNC_MTC_WAL_FAILED: {e}"))?;
+        self.fsync_ops.fetch_add(1, AtomicOrdering::Relaxed);
+        Ok(())
+    }
+
+    pub(super) fn begin_deferred_wal_sync(&mut self) {
+        self.defer_wal_sync = true;
+        self.deferred_wal_start_index = None;
+        self.deferred_wal_max_na = 0;
+        self.deferred_wal_entries.clear();
+    }
+
+    pub(super) fn flush_deferred_wal_sync(&mut self) -> Result<bool, String> {
+        self.defer_wal_sync = false;
+        let entries = std::mem::take(&mut self.deferred_wal_entries);
+        let max_na = self.deferred_wal_max_na;
+        self.deferred_wal_max_na = 0;
+        let Some(start_idx) = self.deferred_wal_start_index.take() else {
+            return Ok(false);
+        };
+        if entries.is_empty() {
+            return Ok(false);
+        }
+        self.write_and_fsync_wal_frame(start_idx, max_na, entries)?;
+        Ok(true)
+    }
+
+    pub(super) fn abort_deferred_wal_sync(&mut self) {
+        self.defer_wal_sync = false;
+        self.deferred_wal_start_index = None;
+        self.deferred_wal_max_na = 0;
+        self.deferred_wal_entries.clear();
+    }
+
+    /// Appends a single pre-validated `MTCLogEntry` wire payload without double-decoding or
+    /// re-encoding (`P5`: used by `SystemOp::AppendMtcLogEntry` after `apply_system_op` validation).
+    pub fn append_prevalidated_wire_reversible(
+        &mut self,
+        entry_wire: &[u8],
+        entry_not_after_unix: u64,
+    ) -> Result<(u64, u64, Option<MtcSingleLogUndo>), String> {
+        let start_index = self.tree_size();
+        let new_size = start_index
+            .checked_add(1)
+            .ok_or("MTC_TREE_SIZE_U64_OVERFLOW")?;
+        if new_size > MTC_MAX_TREE_SIZE {
+            return Err("MTC_LOG_EXCEEDS_UINT48_CAPACITY".into());
+        }
+        let serial = encode_mtc_serial(self.log_number, start_index)?;
+        let leaf_h = mtc_leaf_hash(entry_wire);
+        let batch_max_na = self.max_not_after_unix.max(entry_not_after_unix);
+        let undo = self.apply_prepared_append(
+            start_index,
+            vec![entry_wire.to_vec()],
+            vec![leaf_h],
+            batch_max_na,
+            false,
+        )?;
+        Ok((start_index, serial, undo))
+    }
+
     /// Appends a batch of `MtcLogEntry` records atomically, returning `(first_index, serial_numbers)`.
     pub fn append_entries(&mut self, entries: &[MtcLogEntry]) -> Result<(u64, Vec<u64>), String> {
         let (first_index, serials, _undo) = self.append_entries_reversible(entries)?;
@@ -850,7 +971,7 @@ impl MtcTiledIssuanceLog {
                 .cloned()
                 .ok_or_else(|| "MEM_HASH_TILE_OUT_OF_BOUNDS".to_string());
         }
-        if let Some(hit) = self.disk_cache.lock().unwrap().get_hash_tile(lvl, tile_index) {
+        if let Some(hit) = self.disk_cache.get_hash_tile(lvl, tile_index) {
             return Ok(hit);
         }
         let dir = self.log_dir.as_ref().unwrap();
@@ -865,8 +986,6 @@ impl MtcTiledIssuanceLog {
         }
         let arc = Arc::new(arr);
         self.disk_cache
-            .lock()
-            .unwrap()
             .insert_hash_tile(lvl, tile_index, Arc::clone(&arc));
         Ok(arc)
     }
@@ -879,7 +998,7 @@ impl MtcTiledIssuanceLog {
                 .cloned()
                 .ok_or_else(|| "MEM_ENTRY_BUNDLE_OUT_OF_BOUNDS".to_string());
         }
-        if let Some(hit) = self.disk_cache.lock().unwrap().get_entry_tile(tile_index) {
+        if let Some(hit) = self.disk_cache.get_entry_tile(tile_index) {
             return Ok(hit);
         }
         let dir = self.log_dir.as_ref().unwrap();
@@ -888,8 +1007,6 @@ impl MtcTiledIssuanceLog {
             fs::read(dir.join(rel)).map_err(|e| format!("READ_SEALED_ENTRY_BUNDLE: {e}"))?;
         let arc = Arc::new(raw);
         self.disk_cache
-            .lock()
-            .unwrap()
             .insert_entry_tile(tile_index, Arc::clone(&arc));
         Ok(arc)
     }
@@ -983,6 +1100,26 @@ impl MtcTiledIssuanceLog {
         if size <= 1 {
             return Ok(());
         }
+        // `P4`: Single-pass intra-tile inclusion proof — whenever `[start, end)` lies inside a
+        // single height-8 leaf tile, load that level-0 tile at most ONCE and fold in stack memory!
+        let tile_idx = start / (MTC_TILE_WIDTH as u64);
+        if size <= (MTC_TILE_WIDTH as u64) && tile_idx == ((end - 1) / (MTC_TILE_WIDTH as u64)) {
+            let off_s = (start % (MTC_TILE_WIDTH as u64)) as usize;
+            let off_e = off_s + (size as usize);
+            let rel_idx = (index - start) as usize;
+            let sealed_l0 = self.tree_size() / (MTC_TILE_WIDTH as u64);
+            if tile_idx < sealed_l0 {
+                let tile = self.load_sealed_hash_tile(0, tile_idx)?;
+                Self::append_inclusion_from_slice(&tile[off_s..off_e], rel_idx, out);
+                return Ok(());
+            } else if tile_idx == sealed_l0 {
+                let slice = self.tail_hash_tiles[0]
+                    .get(off_s..off_e)
+                    .ok_or("TAIL_HASH_SLICE_OUT_OF_BOUNDS")?;
+                Self::append_inclusion_from_slice(slice, rel_idx, out);
+                return Ok(());
+            }
+        }
         let k = 1u64 << (63 - (size - 1).leading_zeros());
         let split = start + k;
         if index < split {
@@ -993,6 +1130,33 @@ impl MtcTiledIssuanceLog {
             out.extend_from_slice(&self.subtree_hash_internal(start, split)?);
         }
         Ok(())
+    }
+
+    fn fold_arbitrary_leaf_slice(leaves: &[[u8; 32]]) -> [u8; 32] {
+        if leaves.is_empty() {
+            return EMPTY_TREE_SHA256;
+        }
+        if leaves.len().is_power_of_two() {
+            return fold_power_of_two_hashes(leaves);
+        }
+        let k = 1usize << (usize::BITS - 1 - (leaves.len() - 1).leading_zeros());
+        let left = fold_power_of_two_hashes(&leaves[..k]);
+        let right = Self::fold_arbitrary_leaf_slice(&leaves[k..]);
+        mtc_node_hash(&left, &right)
+    }
+
+    fn append_inclusion_from_slice(leaves: &[[u8; 32]], rel_idx: usize, out: &mut Vec<u8>) {
+        if leaves.len() <= 1 {
+            return;
+        }
+        let k = 1usize << (usize::BITS - 1 - (leaves.len() - 1).leading_zeros());
+        if rel_idx < k {
+            Self::append_inclusion_from_slice(&leaves[..k], rel_idx, out);
+            out.extend_from_slice(&Self::fold_arbitrary_leaf_slice(&leaves[k..]));
+        } else {
+            Self::append_inclusion_from_slice(&leaves[k..], rel_idx - k, out);
+            out.extend_from_slice(&fold_power_of_two_hashes(&leaves[..k]));
+        }
     }
 
     /// Constructs the `SUBTREE_PROOF(start, end, D_n)` consistency proof for snapshot size `n <= self.tree_size()`
@@ -1120,30 +1284,39 @@ impl MtcTiledIssuanceLog {
 
     /// Serves any `C2SP tlog-tiles` relative path (`tile/<L>/...` or `tile/entries/...`).
     pub fn serve_c2sp_tile_path(&self, rel_path: &str) -> Result<Arc<[u8]>, String> {
-        let request = parse_c2sp_tile_rel_path(rel_path)?;
-        let sealed = match request {
+        match parse_c2sp_tile_rel_path(rel_path)? {
             C2spTileRequest::HashTile {
                 level,
                 tile_index,
                 partial_width: None,
-            } => level <= 6 && tile_index < self.tree_size() >> (8 * (level + 1)),
-            C2spTileRequest::EntryBundle {
-                tile_index,
-                partial_width: None,
-            } => tile_index < self.tree_size() / 256,
-            _ => false,
-        };
-        tile_body(&self.disk_cache, rel_path, sealed, || match request {
+            } if level <= 6 && tile_index < self.tree_size() >> (8 * (level + 1)) => {
+                self.disk_cache
+                    .serve_sealed_hash_http(level, tile_index, || {
+                        self.load_sealed_hash_tile(level, tile_index)
+                    })
+            }
             C2spTileRequest::HashTile {
                 level,
                 tile_index,
                 partial_width,
-            } => self.read_hash_tile(level, tile_index, partial_width),
+            } => self
+                .read_hash_tile(level, tile_index, partial_width)
+                .map(Into::into),
+            C2spTileRequest::EntryBundle {
+                tile_index,
+                partial_width: None,
+            } if tile_index < self.tree_size() / 256 => {
+                self.disk_cache.serve_sealed_entry_http(tile_index, || {
+                    self.load_sealed_entry_tile(tile_index)
+                })
+            }
             C2spTileRequest::EntryBundle {
                 tile_index,
                 partial_width,
-            } => self.read_entry_bundle(tile_index, partial_width),
-        })
+            } => self
+                .read_entry_bundle(tile_index, partial_width)
+                .map(Into::into),
+        }
     }
 
     pub fn checkpoint_body(&self, cbor: bool) -> Result<Arc<[u8]>, String> {
@@ -1444,7 +1617,7 @@ impl MtcTiledIssuanceLog {
         }
         let history = self.recent_checkpoints.clone();
         self.record_published_checkpoint(cp);
-        if let Err(e) = self.persist_checkpoint_and_compact_wal(now, false) {
+        if let Err(e) = self.persist_checkpoint_and_compact_wal(now, false, false) {
             self.latest_checkpoint = previous;
             self.recent_checkpoints = history;
             return Err(e);
@@ -1516,7 +1689,7 @@ impl MtcTiledIssuanceLog {
     /// Persists updated `checkpoint_note_meta` (`MT-08`, `M03`) to `meta.cbor` and `checkpoint` on disk if disk-backed.
     pub fn flush_checkpoint_note_meta(&self, now_unix: u64) -> Result<(), String> {
         if self.log_dir.is_some() {
-            self.persist_checkpoint_and_compact_wal(now_unix, true)?;
+            self.persist_checkpoint_and_compact_wal(now_unix, true, false)?;
         }
         Ok(())
     }
@@ -1577,7 +1750,7 @@ impl MtcTiledIssuanceLog {
         self.landmarks_body = Default::default();
         Arc::make_mut(&mut self.landmarks).records.push(rec.clone());
         if self.log_dir.is_some() {
-            if let Err(e) = self.persist_checkpoint_and_compact_wal(now_unix, false) {
+            if let Err(e) = self.persist_checkpoint_and_compact_wal(now_unix, false, true) {
                 Arc::make_mut(&mut self.landmarks).records.pop();
                 return Err(e);
             }
@@ -1589,6 +1762,7 @@ impl MtcTiledIssuanceLog {
         &self,
         now_unix: u64,
         require_checkpoint_note_meta: bool,
+        write_landmarks: bool,
     ) -> Result<(), String> {
         let Some(ref dir) = self.log_dir else {
             return Ok(());
@@ -1621,18 +1795,32 @@ impl MtcTiledIssuanceLog {
         let meta_cbor = cbor2::to_canonical_vec(&meta)
             .map_err(|e| format!("ENCODE_LOG_META_CBOR_FAILED: {e}"))?;
 
-        let lm_text = self.landmarks.encode_c2sp_landmarks_text(now_unix);
-        atomic_write_file_counted(&dir.join("landmarks"), lm_text.as_bytes(), &self.fsync_ops)?;
+        // `P2`: Fsync each modified file once before atomic rename, skip rewriting `landmarks`
+        // when unchanged (`write_landmarks == false`), and fsync the parent directory ONCE!
+        if write_landmarks || !dir.join("landmarks").exists() {
+            let lm_text = self.landmarks.encode_c2sp_landmarks_text(now_unix);
+            write_immutable_tile_no_dir_sync(
+                &dir.join("landmarks"),
+                lm_text.as_bytes(),
+                &self.fsync_ops,
+            )?;
+        }
 
         if let Some(ref cp) = self.latest_checkpoint {
             if cp.has_complete_note_meta() || require_checkpoint_note_meta {
                 let cp_text = cp.to_c2sp_checkpoint_text()?;
-                atomic_write_file_counted(&dir.join("checkpoint"), cp_text.as_bytes(), &self.fsync_ops)?;
+                write_immutable_tile_no_dir_sync(
+                    &dir.join("checkpoint"),
+                    cp_text.as_bytes(),
+                    &self.fsync_ops,
+                )?;
             }
         }
 
-        // Publish the authoritative metadata only after all derived files succeeded.
-        atomic_write_file_counted(&dir.join("meta.cbor"), &meta_cbor, &self.fsync_ops)?;
+        // Publish authoritative `meta.cbor` only after derived files succeeded, then sync parent dir ONCE.
+        write_immutable_tile_no_dir_sync(&dir.join("meta.cbor"), &meta_cbor, &self.fsync_ops)?;
+        sync_parent_dir_counted(dir, &self.fsync_ops)?;
+
         // Close any cached `O_APPEND` WAL handle BEFORE truncating `append.wal` (`R4`), now that
         // `meta.cbor` durably anchors `tree_size` + tails (`MT-04`):
         self.close_append_handle();
