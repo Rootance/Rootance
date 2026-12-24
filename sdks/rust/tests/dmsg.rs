@@ -477,7 +477,7 @@ fn qvsp_dmsg_http_two_tables_replay_and_restart() {
         blocks.len(),
         blocks.last().unwrap().header.timestamp_unix_ms - before.last_block_timestamp_ms
     );
-    let (root, kv) = c.export_v8_state_index().unwrap();
+    let (root, kv) = (c.v8_state_root(), c.build_standalone_v8_kv_map().unwrap());
     let head = c.last_block_header_hash;
     let anchor = c.export_genesis_static_anchor();
     c.restore_ledger_snapshot(before).unwrap();

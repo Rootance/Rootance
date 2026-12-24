@@ -1,4 +1,5 @@
 use super::*;
+use crate::mtc_plants::tiled_log::{MtcPublicationDelta, MtcPublicationMark};
 
 impl AcmeGatewayState {
     pub(crate) fn mark_wal_account(&self, id: AccountId) {
@@ -87,22 +88,12 @@ impl AcmeGatewayState {
     fn build_delta_meta_cbor(
         &self,
         tracker: &GatewayWalTracker,
-    ) -> Result<(GatewayWalDeltaMetaCbor, Option<[u8; 32]>), String> {
-        let (mtc_disk_anchor, next_mtc_fp) = if self.chain.cert_registry.mtc_logs.is_disk_backed() {
-            let fp = self.chain.cert_registry.mtc_logs.disk_anchor_fingerprint();
-            if tracker.last_persisted_mtc_anchor_fp == Some(fp) {
-                (None, Some(fp))
-            } else {
-                (
-                    Some(ByteBuf::from(
-                        self.chain.cert_registry.mtc_logs.to_disk_anchor_bytes()?,
-                    )),
-                    Some(fp),
-                )
-            }
-        } else {
-            (None, None)
-        };
+    ) -> Result<(GatewayWalDeltaMetaCbor, Option<Vec<u8>>), String> {
+        let mtc_anchor = self.mtc_disk_anchor()?;
+        let mtc_disk_anchor = mtc_anchor
+            .clone()
+            .filter(|_| tracker.last_persisted_mtc_anchor != mtc_anchor)
+            .map(ByteBuf::from);
         let crl_changed = self.last_crl_number != tracker.last_persisted_crl_number
             || self.crl_this_update_unix != tracker.last_persisted_crl_unix;
         let latest_crl_der = crl_changed.then(|| ByteBuf::from(self.latest_crl_der.clone()));
@@ -182,9 +173,22 @@ impl AcmeGatewayState {
                 .collect(),
             removed_pending_mtc: d.removed_pending_mtc.iter().cloned().collect(),
             mtc_disk_anchor,
+            mtc_published: self
+                .chain
+                .cert_registry
+                .mtc_logs
+                .published_since(&tracker.last_persisted_mtc_publication),
         },
-        next_mtc_fp,
+        mtc_anchor,
         ))
+    }
+
+    /// Reference to the on-disk MTC store, `None` when the logs live in memory only.
+    fn mtc_disk_anchor(&self) -> Result<Option<Vec<u8>>, String> {
+        let logs = &self.chain.cert_registry.mtc_logs;
+        logs.is_disk_backed()
+            .then(|| logs.to_disk_anchor_bytes())
+            .transpose()
     }
 
     /// Writes a full compacted `<data_dir>/state.cbor` checkpoint and truncates `<data_dir>/gateway.wal` (`MT-02`).
@@ -270,18 +274,15 @@ impl AcmeGatewayState {
             eprintln!("[rta-core] WARNING: {msg}");
             msg
         })?;
-        tracker.wal_file = Some(f);
+        tracker.wal_file = Some(Arc::new(f));
+        tracker.sync.reset();
         tracker.last_persisted_chain_height = self.chain.height;
         tracker.last_persisted_header_hash = self.chain.last_block_header_hash;
         tracker.last_persisted_pki_block_height = self.blocks.last().map_or(0, |h| h.height);
         tracker.last_persisted_crl_number = self.last_crl_number;
         tracker.last_persisted_crl_unix = self.crl_this_update_unix;
-        tracker.last_persisted_mtc_anchor_fp = self
-            .chain
-            .cert_registry
-            .mtc_logs
-            .is_disk_backed()
-            .then(|| self.chain.cert_registry.mtc_logs.disk_anchor_fingerprint());
+        tracker.last_persisted_mtc_anchor = self.mtc_disk_anchor()?;
+        tracker.last_persisted_mtc_publication = self.chain.cert_registry.mtc_logs.publication_mark();
         tracker.frames_since_compact = 0;
         tracker.dirty.clear();
         tracker.initialized = true;
@@ -293,22 +294,34 @@ impl AcmeGatewayState {
     /// Persists gateway + chain ledger mutations incrementally (`O(Δ)` `GWL2` delta frame) to
     /// `<data_dir>/gateway.wal` (or falls back to atomic full snapshot compaction) (`M13`, `P2`).
     pub fn try_persist_snapshot(&self) -> Result<(), String> {
+        match self.append_wal_frame()? {
+            // The failed sync marked the WAL broken, so this call writes a full snapshot.
+            Some(pending) if pending.wait().is_err() => self.append_wal_frame().map(drop),
+            _ => Ok(()),
+        }
+    }
+
+    /// Writes the pending mutations without waiting for the disk. They are durable once the
+    /// returned [`PendingWalSync::wait`] succeeds, which needs no gateway lock, or already if
+    /// `None` is returned.
+    pub(super) fn append_wal_frame(&self) -> Result<Option<PendingWalSync>, String> {
         let Some(ref dir) = self.config.data_dir else {
             self.wal_tracker.lock().unwrap().dirty.clear();
-            return Ok(());
+            return Ok(None);
         };
         let mut tracker = self.wal_tracker.lock().unwrap();
         let cur_state_root = self.chain.v8_state_root();
         let expected_baseline = *self.chain.wal_baseline_state_root.lock().unwrap();
         if !tracker.initialized
             || tracker.dirty.force_full_compact
+            || tracker.sync.broken.load(Ordering::SeqCst)
             || tracker.frames_since_compact + 1 >= GATEWAY_WAL_COMPACT_INTERVAL
             || !self.chain.pending_system_ops.is_empty()
             || self.chain.height < tracker.last_persisted_chain_height
             || self.chain.wal_unjournaled_mutation.load(Ordering::SeqCst)
             || expected_baseline != Some(cur_state_root)
         {
-            return self.persist_full_compacted_snapshot_locked(dir, &mut tracker);
+            return self.compact_locked(dir, &mut tracker);
         }
 
         let delta_blocks_res: Result<Vec<PersistedWalBlockCbor>, String> =
@@ -360,10 +373,10 @@ impl AcmeGatewayState {
                     }
                 }
             };
-        let (Ok(new_blocks), Ok((delta_meta, next_mtc_fp))) =
+        let (Ok(new_blocks), Ok((delta_meta, mtc_anchor))) =
             (delta_blocks_res, self.build_delta_meta_cbor(&tracker))
         else {
-            return self.persist_full_compacted_snapshot_locked(dir, &mut tracker);
+            return self.compact_locked(dir, &mut tracker);
         };
 
         let frame = GatewayWalDeltaFrameCbor {
@@ -373,10 +386,10 @@ impl AcmeGatewayState {
             meta: delta_meta,
         };
         let Ok(payload) = cbor2::to_canonical_vec(&frame) else {
-            return self.persist_full_compacted_snapshot_locked(dir, &mut tracker);
+            return self.compact_locked(dir, &mut tracker);
         };
         let Ok(len_u32) = u32::try_from(payload.len()) else {
-            return self.persist_full_compacted_snapshot_locked(dir, &mut tracker);
+            return self.compact_locked(dir, &mut tracker);
         };
         let digest: [u8; 32] = Sha256::digest(&payload).into();
         let mut record = Vec::with_capacity(40 + payload.len());
@@ -388,28 +401,74 @@ impl AcmeGatewayState {
         if tracker.wal_file.is_none() {
             let wal_path = gateway_wal_path(dir);
             if let Ok(f) = OpenOptions::new().create(true).append(true).open(&wal_path) {
-                tracker.wal_file = Some(f);
+                tracker.wal_file = Some(Arc::new(f));
             }
         }
-        let wrote_ok = if let Some(ref mut f) = tracker.wal_file {
-            f.write_all(&record).and_then(|()| f.sync_data()).is_ok()
-        } else {
-            false
-        };
-        if wrote_ok {
+        let written = tracker
+            .wal_file
+            .clone()
+            .filter(|f| (&**f).write_all(&record).is_ok());
+        if let Some(file) = written {
+            let seq = tracker.sync.written.fetch_add(1, Ordering::SeqCst) + 1;
             tracker.last_persisted_chain_height = self.chain.height;
             tracker.last_persisted_header_hash = self.chain.last_block_header_hash;
             tracker.last_persisted_pki_block_height = self.blocks.last().map_or(0, |h| h.height);
             tracker.last_persisted_crl_number = self.last_crl_number;
             tracker.last_persisted_crl_unix = self.crl_this_update_unix;
-            tracker.last_persisted_mtc_anchor_fp = next_mtc_fp;
+            tracker.last_persisted_mtc_anchor = mtc_anchor;
+            tracker.last_persisted_mtc_publication =
+                self.chain.cert_registry.mtc_logs.publication_mark();
             tracker.frames_since_compact += 1;
             tracker.dirty.clear();
-            Ok(())
+            Ok(Some(PendingWalSync {
+                sync: Arc::clone(&tracker.sync),
+                file,
+                seq,
+            }))
         } else {
             tracker.wal_file = None;
-            self.persist_full_compacted_snapshot_locked(dir, &mut tracker)
+            self.compact_locked(dir, &mut tracker)
         }
+    }
+
+    fn compact_locked(
+        &self,
+        dir: &Path,
+        tracker: &mut GatewayWalTracker,
+    ) -> Result<Option<PendingWalSync>, String> {
+        self.persist_full_compacted_snapshot_locked(dir, tracker)
+            .map(|()| None)
+    }
+
+    /// Fails unless every sealed MTC leaf already survives a restart.
+    pub(super) fn ensure_ledger_durable(&self) -> Result<(), String> {
+        if self.config.data_dir.is_none() {
+            return Ok(());
+        }
+        let written = {
+            let t = self.wal_tracker.lock().unwrap();
+            let complete = t.initialized
+                && t.last_persisted_chain_height == self.chain.height
+                && t.last_persisted_header_hash == self.chain.last_block_header_hash
+                && !self
+                    .chain
+                    .pending_system_ops
+                    .iter()
+                    .any(|op| matches!(op, SystemOp::AppendMtcLogEntry { .. }));
+            if complete && t.sync.is_durable() {
+                return Ok(());
+            }
+            t.wal_file.clone().filter(|_| complete).map(|file| PendingWalSync {
+                sync: Arc::clone(&t.sync),
+                file,
+                seq: t.sync.written.load(Ordering::SeqCst),
+            })
+        };
+        if written.is_some_and(|pending| pending.wait().is_ok()) {
+            return Ok(());
+        }
+        self.try_persist_snapshot()
+            .map_err(|e| format!("MTC_LEDGER_NOT_DURABLE: {e}"))
     }
 
     /// Best-effort wrapper around [`Self::try_persist_snapshot`] for background / non-critical updates.
@@ -457,10 +516,84 @@ pub(super) struct GatewayWalTracker {
     last_persisted_pki_block_height: u64,
     last_persisted_crl_number: u64,
     last_persisted_crl_unix: u64,
-    last_persisted_mtc_anchor_fp: Option<[u8; 32]>,
+    last_persisted_mtc_anchor: Option<Vec<u8>>,
+    last_persisted_mtc_publication: MtcPublicationMark,
     frames_since_compact: u32,
     dirty: DirtyGatewayWalKeys,
-    wal_file: Option<File>,
+    wal_file: Option<Arc<File>>,
+    sync: Arc<WalSync>,
+}
+
+/// How much of `gateway.wal` has reached the disk. Reading it never waits for a running sync, so
+/// it is safe to do with the gateway lock held.
+#[derive(Default)]
+struct WalSync {
+    /// Frames written so far.
+    written: AtomicU64,
+    /// Frames known to be durable.
+    synced: AtomicU64,
+    /// A sync failed. The kernel may have dropped the dirty pages, so only a new full snapshot
+    /// makes the ledger durable again.
+    broken: AtomicBool,
+    /// Held while the disk works, so that waiting callers share the next sync.
+    syncing: Mutex<()>,
+}
+
+impl WalSync {
+    fn is_durable(&self) -> bool {
+        !self.broken.load(Ordering::SeqCst)
+            && self.synced.load(Ordering::SeqCst) >= self.written.load(Ordering::SeqCst)
+    }
+
+    /// A full snapshot now holds everything written so far.
+    fn reset(&self) {
+        self.synced
+            .fetch_max(self.written.load(Ordering::SeqCst), Ordering::SeqCst);
+        self.broken.store(false, Ordering::SeqCst);
+    }
+}
+
+/// A frame of `gateway.wal` that may not have reached the disk yet.
+#[must_use = "the frame is not durable until `wait` succeeds"]
+pub(super) struct PendingWalSync {
+    sync: Arc<WalSync>,
+    file: Arc<File>,
+    seq: u64,
+}
+
+impl PendingWalSync {
+    /// Blocks until the frame is durable. One sync covers every frame written before it started,
+    /// so concurrent callers share it.
+    pub(super) fn wait(&self) -> Result<(), String> {
+        let _syncing = self.sync.syncing.lock().unwrap();
+        if self.sync.synced.load(Ordering::SeqCst) >= self.seq {
+            return Ok(());
+        }
+        if self.sync.broken.load(Ordering::SeqCst) {
+            return Err("gateway.wal sync failed earlier".into());
+        }
+        let written = self.sync.written.load(Ordering::SeqCst);
+        if let Err(e) = self.file.sync_data() {
+            self.sync.broken.store(true, Ordering::SeqCst);
+            return Err(format!("failed to fsync gateway.wal: {e}"));
+        }
+        self.sync.synced.fetch_max(written, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Persists the ledger, releasing the gateway lock while the disk works. A failure is not
+/// reported here: `prepare_checkpoint` refuses to sign until the ledger is durable.
+pub(super) fn persist_unlocked<'a>(
+    shared: &'a Mutex<AcmeGatewayState>,
+    st: std::sync::MutexGuard<'a, AcmeGatewayState>,
+) -> std::sync::MutexGuard<'a, AcmeGatewayState> {
+    let Ok(Some(pending)) = st.append_wal_frame() else {
+        return st;
+    };
+    drop(st);
+    let _ = pending.wait();
+    shared.lock().unwrap()
 }
 
 fn gateway_wal_path(dir: &Path) -> PathBuf {
@@ -578,6 +711,10 @@ struct GatewayWalDeltaMetaCbor {
     #[cbor(key = 19)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     removed_pending_mtc: Vec<String>,
+    /// Published since the previous frame.
+    #[cbor(key = 20)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mtc_published: Vec<MtcPublicationDelta>,
 }
 
 #[derive(Clone, Debug, Cbor)]
@@ -655,8 +792,8 @@ struct PersistedWalBlockCbor {
     #[cbor(key = 36)]
     system_ops_root: ByteArray<32>,
     #[cbor(key = 37)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    gateway_fee: Option<crate::system_ops::GatewayFeeRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    gateway_fees: Vec<crate::system_ops::GatewayFeeRecord>,
     #[cbor(key = 38)]
     block_entropy: ByteArray<32>,
     #[cbor(key = 39)]
@@ -708,7 +845,7 @@ impl PersistedWalBlockCbor {
             txs: b.txs.clone(),
             system_ops: b.system_ops.clone(),
             system_ops_root: ByteArray::new(b.system_ops_root),
-            gateway_fee: b.gateway_fee.clone(),
+            gateway_fees: b.gateway_fees.clone(),
             block_entropy: ByteArray::new(b.block_entropy),
             next_bundle_id,
         })
@@ -757,7 +894,7 @@ impl PersistedWalBlockCbor {
             txs: self.txs,
             system_ops: self.system_ops,
             system_ops_root: *self.system_ops_root,
-            gateway_fee: self.gateway_fee,
+            gateway_fees: self.gateway_fees,
             block_entropy: *self.block_entropy,
         })
     }
@@ -839,6 +976,7 @@ pub(super) fn replay_gateway_wal_if_exists(
         .map(|p| (p.order_id.clone(), p))
         .collect();
     let mut last_disk_anchor: Option<ByteBuf> = None;
+    let mut published = Vec::new();
 
     let mut pos = 0usize;
     while pos < raw.len() {
@@ -956,6 +1094,7 @@ pub(super) fn replay_gateway_wal_if_exists(
             if let Some(a) = meta.mtc_disk_anchor {
                 last_disk_anchor = Some(a);
             }
+            published.extend(meta.mtc_published);
             if let Some(crl) = meta.latest_crl_der {
                 snap.latest_crl_der = crl;
             }
@@ -1007,6 +1146,10 @@ pub(super) fn replay_gateway_wal_if_exists(
         }
     }
 
+    chain
+        .cert_registry
+        .mtc_logs
+        .restore_publications(published)?;
     if let Some(ref anchor) = last_disk_anchor {
         chain
             .cert_registry
@@ -1023,4 +1166,68 @@ pub(super) fn replay_gateway_wal_if_exists(
     snap.issued_mtc_certs = mtc_map.into_values().collect();
     snap.pending_settled_mtc_orders = pending_mtc_map.into_values().collect();
     Ok(())
+}
+
+#[test]
+fn one_wal_sync_covers_earlier_frames_and_a_failed_one_forces_a_snapshot() {
+    let dir = std::env::temp_dir().join(format!("qtn-wal-sync-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    super::bootstrap::seed_cached_test_data_dir(&dir).unwrap();
+    let (_, shared, handle) = start_gateway_with_config(GatewayConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        data_dir: Some(dir.clone()),
+        initial_presig_bundles: 0,
+        vetkd_pool_slots: 16,
+        eager_initial_crls: false,
+        mtc_landmark_interval_secs: 0,
+        ..GatewayConfig::devnet_local()
+    })
+    .unwrap();
+    let mut st = shared.lock().unwrap();
+    st.persist_full_compacted_snapshot();
+    let mut frame = || {
+        st.chain
+            .produce_and_finalize_block(GATEWAY_PROPOSER_ACCOUNT, vec![])
+            .unwrap();
+        st.append_wal_frame().unwrap().expect("delta frame")
+    };
+    let (first, second) = (frame(), frame());
+    let sync = Arc::clone(&first.sync);
+    assert!(!sync.is_durable());
+    first.wait().unwrap();
+    assert!(sync.is_durable());
+    second.wait().unwrap();
+    {
+        // Another thread is syncing: writing a frame must not wait for it.
+        let _syncing = sync.syncing.lock().unwrap();
+        let _ = frame();
+        assert!(!sync.is_durable());
+    }
+
+    let third = frame();
+    sync.broken.store(true, Ordering::SeqCst);
+    third.wait().unwrap_err();
+    st.ensure_ledger_durable().unwrap();
+    assert!(sync.is_durable());
+    let wal = fs::metadata(gateway_wal_path(&dir)).unwrap();
+    assert_eq!(wal.len(), 0, "the snapshot replaced the WAL");
+    // The snapshot covers the frame whose own sync failed.
+    third.wait().unwrap();
+
+    // Frames written after the snapshot replay on top of it.
+    st.chain
+        .produce_and_finalize_block(GATEWAY_PROPOSER_ACCOUNT, vec![])
+        .unwrap();
+    st.try_persist_snapshot().unwrap();
+    let expected = (st.chain.height, st.chain.v8_state_root());
+    let config = st.config.clone();
+    drop(st);
+    handle.stop();
+    drop(shared);
+    let (_, shared, handle) = start_gateway_with_config(config).unwrap();
+    let st = shared.lock().unwrap();
+    assert_eq!((st.chain.height, st.chain.v8_state_root()), expected);
+    drop(st);
+    handle.stop();
+    fs::remove_dir_all(&dir).unwrap();
 }

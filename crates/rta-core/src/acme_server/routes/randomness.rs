@@ -1,7 +1,7 @@
 use super::*;
 
 pub(in crate::acme_server) fn latest(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
     let snap = {
@@ -58,7 +58,7 @@ pub(in crate::acme_server) fn latest(
 }
 
 pub(in crate::acme_server) fn round(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
@@ -127,7 +127,7 @@ pub(in crate::acme_server) fn round(
 }
 
 pub(in crate::acme_server) fn by_height(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
@@ -213,7 +213,7 @@ pub(in crate::acme_server) fn by_height(
 }
 
 pub(in crate::acme_server) fn timelock(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {

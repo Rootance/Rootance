@@ -587,14 +587,15 @@ mod tests {
             assert_eq!(disk_out.ct_mmb_root, outcome.ct_mmb_root);
             // MT-03 + MT-04 regression assertions:
             // - Only unsealed tail (< 256 entries) stays permanently resident outside bounded LRU!
-            // - Group-commit WAL executes 1 WAL fsync + 2*3 immutable 256-item tile fsyncs = 7 fsyncs
+            // - Group-commit WAL executes 1 WAL fsync + 2*3 immutable 256-item tile fsyncs + 4 fsyncs
+            //   of the directories that name them (`tile/0`, `tile/entries`, `tile`, the log) = 11
             //   total for a 1,000-entry block (0 partial `.p/` renames, 0 `meta.cbor` rewrites)!
             let disk_log = disk_store.current_log(MtcCaTrack::TrackAPublicWebPki);
             assert_eq!(disk_log.uncached_resident_entry_count(), 232);
             assert_eq!(
                 disk_log.fsync_count() - fsync_before,
-                7,
-                "expected 1 WAL fsync + 6 sealed 256-item tile fsyncs, got {}",
+                11,
+                "expected 1 WAL fsync + 6 sealed 256-item tile fsyncs + 4 directory fsyncs, got {}",
                 disk_log.fsync_count() - fsync_before
             );
 
@@ -840,9 +841,15 @@ mod tests {
                 .is_empty());
             assert!(tmp_dir.join("track-a").join("log-1").exists());
 
-            // After `log-1`'s `max_not_after_unix` passes, `prune_expired_logs` removes `log-1/` in `O(1)`
-            // and records its 48-bit serial space into `retired_revoked_ranges`!
-            let after_exp = base_t + TRACK_A_SHORTLIVED_LIFETIME_SECS + 10;
+            // Once `log-1`'s last certificate expired and the grace period is over too,
+            // `prune_expired_logs` removes `log-1/` in `O(1)` and records its 48-bit serial space
+            // into `retired_revoked_ranges`!
+            let expired = base_t + TRACK_A_SHORTLIVED_LIFETIME_SECS + 10;
+            let after_exp = expired + rta_core::mtc_plants::tiled_log::MTC_LOG_PRUNE_GRACE_SECS;
+            assert!(reopened
+                .prune_expired_logs(MtcCaTrack::TrackAPublicWebPki, expired)
+                .unwrap()
+                .is_empty());
             let pruned = reopened
                 .prune_expired_logs(MtcCaTrack::TrackAPublicWebPki, after_exp)
                 .unwrap();

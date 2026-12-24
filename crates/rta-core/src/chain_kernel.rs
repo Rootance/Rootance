@@ -74,24 +74,25 @@ use crate::fast_plane::{
 };
 use crate::identity::{
     authorize_identity_claim, authorize_vetkd_verified_domain_extraction_at_time,
-    IdentityRegistration, IdentityRegistry,
+    IdentityRegistration,
 };
 use crate::rewards::{StakingRewardBalance, StakingRewardLedger};
 use crate::stake::{G0Header, StakeKey, StakeRow, StakeRows, StakeTime};
 pub use crate::state_delta::{
     acct_state_key, beacon_batch_state_key, beacon_buf_state_key, beacon_round_state_key,
-    cert_state_key, comm_state_key, compute_standalone_v8_state_root, dacme_state_key,
+    cert_state_key, comm_state_key, dacme_state_key,
     decode_state_db_entry, deleg_state_key, fold_standalone_append_root, global_state_key,
-    ident_state_key, prove_standalone_v8_state_key, receipt_state_key, reward_state_key,
+    ident_state_key, receipt_state_key, reward_state_key,
     rvote_state_key, signer_state_key, slash_state_key, state_db_key, syscall_state_key,
     sysop_state_key, timelock_utc_key_scoped_state_key, timelock_utc_state_key,
     tsa_digest_state_key, verify_standalone_v8_state_proof, vetkd_directory_state_key,
     vetkd_master_state_key, BeaconNamespaceEntry, BeaconSeedCommitmentRecord, DecodedStateEntry,
     ExternalBlockCommitments, GenesisStaticAnchor, GlobalEconomicsState, PersistedCertState,
-    PublicTimelockKeyRecord, StateDelta, StrongBeaconRecord, TimestampAnchorRecord, V8StateProof,
+    PublicTimelockKeyRecord, StateDelta, StateTree, StrongBeaconRecord, TimestampAnchorRecord, V8StateProof,
     VetKdDirectoryEntry, VetKdDirectorySummary, VetKdMasterRecord, MAX_ACTIVE_VETKD_MASTERS,
     NS_BEACON, NS_BEACON_BUF,
 };
+use crate::state_tree::TrackedMap;
 use crate::system_ops::{compute_system_ops_root, GatewayFeeRecord, SystemOp};
 
 /// Bounded finality window (`64` blocks, `~2 min` at 2 s slots) during which a quorum-signed
@@ -290,8 +291,8 @@ struct BlockSealInputs {
     prev_block_hash: Hash256,
     /// User transactions (transaction blocks) ...
     txs: Vec<SignedPasskeyTx>,
-    /// ... or the settled gateway fee (gateway-operation blocks).
-    gateway_fee: Option<GatewayFeeRecord>,
+    /// ... or the settled gateway fees (gateway-operation blocks).
+    gateway_fees: Vec<GatewayFeeRecord>,
     block_entropy: Hash256,
     delivered_receipts: Vec<ThresholdSyscallReceipt>,
     gas_minted: u64,
@@ -359,7 +360,7 @@ pub struct Chain {
     /// Maps `(delegator_account, validator_account)` -> actively delegated `uQTN`.
     pub delegations: BTreeMap<(AccountId, AccountId), u64>,
     /// Maps certificate `serial_be` -> owning `AccountId` (authorizes on-chain `RevokeCert`).
-    pub cert_owners: BTreeMap<Vec<u8>, AccountId>,
+    pub cert_owners: TrackedMap<Vec<u8>, AccountId>,
     /// How heights advance ([`ChainClock::WallClock`] on the gateway, manual in tests).
     pub clock: ChainClock,
     /// Timestamp (UNIX ms) of the last finalized block.
@@ -373,7 +374,7 @@ pub struct Chain {
     pub pending_system_ops: Vec<SystemOp>,
     /// On-chain identity registry (`identity_uri -> owner + current SMT-CT record`), shared by
     /// `RegisterMtcCert`, `/pki/iccsa/*`, ACME `dns:` bindings and Track B URI SANs.
-    pub identity_registry: IdentityRegistry,
+    pub identity_registry: TrackedMap<String, IdentityRegistration>,
     /// Single-use replay-protection set of consumed on-chain `dACME` attestation digests
     /// (`digest -> expires_at_height`, pruned automatically once `expires_at_height < height`).
     pub used_dacme_attestations: BTreeMap<Hash256, u64>,
@@ -411,7 +412,7 @@ pub struct Chain {
     pub next_bundle_id: u64,
     /// Requests committed in finalized Block `h`, executed post-finality in Block `h + 1`!
     pub pending_syscalls: Vec<QueuedThresholdSyscall>,
-    pub completed_receipts: BTreeMap<u64, ThresholdSyscallReceipt>,
+    pub completed_receipts: TrackedMap<u64, ThresholdSyscallReceipt>,
     pub finalized_chain: Vec<FinalizedPublicBlock>,
     pub block_summaries: Vec<FinalizedBlockSummary>,
     pub last_block_header_hash: Hash256,
@@ -443,7 +444,7 @@ pub struct Chain {
     /// Active `NS_BEACON_BUF` encrypted validator seed pre-commitments (`(round, validator) -> record`).
     pub beacon_buffer: BTreeMap<(u64, AccountId), BeaconSeedCommitmentRecord>,
     /// Permanent beacon records and dACME checkpoints retained for the attestation TTL.
-    pub beacon_entries: BTreeMap<Hash256, BeaconNamespaceEntry>,
+    pub beacon_entries: TrackedMap<Hash256, BeaconNamespaceEntry>,
     /// Derived sorted `(expires_at_coord, tpk_id)` index for O(k log N) per-block TPK reclamation and O(1) global cap checks.
     pub(crate) tpk_expiries: BTreeSet<(u64, Hash256)>,
     /// Derived `(owner, tpk_id)` index for O(log N + 16) per-account TPK cap checks.
@@ -467,6 +468,8 @@ pub struct Chain {
     local_randao_seed: zeroize::Zeroizing<[u8; 32]>,
     next_call_id: u64,
     rng: ChaCha20Rng,
+    /// Derived from the ledger, see [`Self::v8_state_tree`].
+    state_tree: std::sync::Mutex<state::StateTreeCache>,
     pub(crate) wal_baseline_state_root: std::sync::Mutex<Option<Hash256>>,
     pub(crate) wal_unjournaled_mutation: std::sync::atomic::AtomicBool,
     pub(crate) block_next_bundle_ids: BTreeMap<u64, u64>,
@@ -563,8 +566,8 @@ impl Chain {
             staking_rewards: StakingRewardLedger::default(),
             pending_system_ops: Vec::new(),
             delegations: BTreeMap::new(),
-            cert_owners: BTreeMap::new(),
-            identity_registry: BTreeMap::new(),
+            cert_owners: TrackedMap::default(),
+            identity_registry: TrackedMap::default(),
             used_dacme_attestations: BTreeMap::new(),
             l2_signers: BTreeMap::new(),
             committee_epochs: BTreeMap::new(),
@@ -584,7 +587,7 @@ impl Chain {
             presig_holders: BTreeMap::new(),
             next_bundle_id: max_existing_bundle.saturating_add(1).max(1),
             pending_syscalls: Vec::new(),
-            completed_receipts: BTreeMap::new(),
+            completed_receipts: TrackedMap::default(),
             finalized_chain: Vec::new(),
             block_summaries: Vec::new(),
             last_block_header_hash: [0u8; 32],
@@ -602,7 +605,7 @@ impl Chain {
             active_beacon_round_start_height: 0,
             active_beacon_round_start_slot: 0,
             beacon_buffer: BTreeMap::new(),
-            beacon_entries: BTreeMap::new(),
+            beacon_entries: TrackedMap::default(),
             tpk_expiries: BTreeSet::new(),
             account_tpks: BTreeSet::new(),
             vetkd_slot_expiries: BTreeSet::new(),
@@ -617,6 +620,7 @@ impl Chain {
             local_randao_seed: zeroize::Zeroizing::new([0u8; 32]),
             next_call_id: 1,
             rng: os_seeded_rng(),
+            state_tree: Default::default(),
             wal_baseline_state_root: std::sync::Mutex::new(None),
             wal_unjournaled_mutation: std::sync::atomic::AtomicBool::new(false),
             block_next_bundle_ids: BTreeMap::new(),
@@ -762,7 +766,7 @@ impl Chain {
         external_commitments: Option<ExternalBlockCommitments>,
     ) -> Result<FinalizedPublicBlock, String> {
         let system_ops_root = compute_system_ops_root(&system_ops);
-        let tx_digests = block_tx_digests(i.new_height, &i.txs, i.gateway_fee.as_ref());
+        let tx_digests = block_tx_digests(i.new_height, &i.txs, &i.gateway_fees);
         let commitments = match external_commitments {
             Some(c) => c,
             None => self.standalone_v8_commitments(i.prev_block_hash, i.new_height)?,
@@ -902,7 +906,7 @@ impl Chain {
             txs: i.txs,
             system_ops,
             system_ops_root,
-            gateway_fee: i.gateway_fee,
+            gateway_fees: i.gateway_fees,
             block_entropy: i.block_entropy,
         };
         if let Some(recorded) = replay {
@@ -1305,13 +1309,11 @@ impl Chain {
         for op in &blk.system_ops[done..] {
             self.apply_system_op(op.clone())?;
         }
-        match &blk.gateway_fee {
-            Some(fee) => {
-                self.execute_fee_block(blk.pos_seal.proposer_account, fee.clone(), None, Some(blk))?;
-            }
-            None => {
-                self.execute_tx_block(blk.pos_seal.proposer_account, blk.txs.clone(), Some(blk))?;
-            }
+        let proposer = blk.pos_seal.proposer_account;
+        if blk.gateway_fees.is_empty() {
+            self.execute_tx_block(proposer, blk.txs.clone(), Some(blk))?;
+        } else {
+            self.execute_fee_block(proposer, blk.gateway_fees.clone(), None, Some(blk))?;
         }
         Ok(())
     }
@@ -1527,7 +1529,7 @@ impl PreparedSimplexBlock {
             None => return Err("MISSING_SIMPLEX_BLOCK_COMMITMENTS".into()),
         };
         let system_ops_root = compute_system_ops_root(&system_ops);
-        let tx_digests = block_tx_digests(i.new_height, &i.txs, i.gateway_fee.as_ref());
+        let tx_digests = block_tx_digests(i.new_height, &i.txs, &i.gateway_fees);
         let tx_merkle_root = compute_tx_subtree_root(&tx_digests);
         let receipts_root = compute_receipts_subtree_root(&i.delivered_receipts);
         let view_round = self.simplex_view_round.unwrap_or(0);
@@ -1626,7 +1628,7 @@ impl PreparedSimplexBlock {
             txs: i.txs,
             system_ops,
             system_ops_root,
-            gateway_fee: i.gateway_fee,
+            gateway_fees: i.gateway_fees,
             block_entropy: i.block_entropy,
         };
         Ok((blk, self.delta))

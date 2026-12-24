@@ -175,8 +175,8 @@ pub struct FinalizedPublicBlock {
     pub system_ops: Vec<SystemOp>,
     /// Commitment to `system_ops`.
     pub system_ops_root: Hash256,
-    /// Fee settled by a gateway-operation block (`None` for transaction blocks).
-    pub gateway_fee: Option<GatewayFeeRecord>,
+    /// Fees settled by a gateway-operation block, in charging order (empty for transaction blocks).
+    pub gateway_fees: Vec<GatewayFeeRecord>,
     /// Proposer CSPRNG seed; certificate serials of transactions are derived from it, so they
     /// are unpredictable before the block and reproducible after it.
     pub block_entropy: Hash256,
@@ -462,10 +462,10 @@ pub fn verify_block_body_and_invariants_with_clock(
     if compute_system_ops_root(&block.system_ops) != block.system_ops_root {
         return Err("system_ops_root does not match the block's system operations".into());
     }
-    if block.gateway_fee.is_some() && !block.txs.is_empty() {
+    if !block.gateway_fees.is_empty() && !block.txs.is_empty() {
         return Err("a gateway-operation block carries no user transactions".into());
     }
-    let tx_digests = block_tx_digests(block.height, &block.txs, block.gateway_fee.as_ref());
+    let tx_digests = block_tx_digests(block.height, &block.txs, &block.gateway_fees);
     if block.tx_count != tx_digests.len()
         || compute_tx_subtree_root(&tx_digests) != block.tx_merkle_root
     {
@@ -580,16 +580,17 @@ pub(crate) fn hash_digest_list(domain: &[u8], items: &[Hash256]) -> Hash256 {
     sha3::Digest::finalize(h).into()
 }
 
-/// Digests committed by `tx_merkle_root`: the transactions' signing digests (`tx_id`s), or the
-/// single gateway-fee digest of a gateway-operation block.
+/// Digests committed by `tx_merkle_root`: the transactions' signing digests (`tx_id`s), or one
+/// digest per fee of a gateway-operation block.
 pub(crate) fn block_tx_digests(
     height: u64,
     txs: &[SignedPasskeyTx],
-    gateway_fee: Option<&GatewayFeeRecord>,
+    gateway_fees: &[GatewayFeeRecord],
 ) -> Vec<Hash256> {
-    match gateway_fee {
-        Some(fee) => vec![fee.digest(height)],
-        None => txs.iter().map(SignedPasskeyTx::signing_digest).collect(),
+    if gateway_fees.is_empty() {
+        txs.iter().map(SignedPasskeyTx::signing_digest).collect()
+    } else {
+        gateway_fees.iter().map(|fee| fee.digest(height)).collect()
     }
 }
 
@@ -1821,11 +1822,11 @@ pub struct StoredCanonicalBlock {
     pub delivered_receipts: Vec<ThresholdSyscallReceipt>,
     #[cbor(key = 7)]
     pub pending_syscalls_root: ByteArray<32>,
-    /// A standalone gateway fee contributes one leaf to the transaction
+    /// Standalone gateway fees each contribute one leaf to the transaction
     /// subtree even though the user transaction list is empty.
     #[cbor(key = 9)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gateway_fee: Option<GatewayFeeRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gateway_fees: Vec<GatewayFeeRecord>,
 }
 
 impl StoredCanonicalBlock {
@@ -1839,7 +1840,7 @@ impl StoredCanonicalBlock {
             pos_seal: blk.pos_seal.clone(),
             delivered_receipts: blk.delivered_receipts.clone(),
             pending_syscalls_root: ByteArray::new(blk.pending_syscalls_root),
-            gateway_fee: blk.gateway_fee.clone(),
+            gateway_fees: blk.gateway_fees.clone(),
         }
     }
 
@@ -1850,10 +1851,10 @@ impl StoredCanonicalBlock {
             return Err("CANONICAL_BLOCK_UNSUPPORTED_VERSION".into());
         }
         let s = &self.summary;
-        let tx_count = self.canonical_txs.len() + usize::from(self.gateway_fee.is_some());
+        let tx_count = self.canonical_txs.len() + self.gateway_fees.len();
         if s.chain_id != self.header.chain_id
             || s.height != self.header.height
-            || (self.gateway_fee.is_some() && !self.canonical_txs.is_empty())
+            || (!self.gateway_fees.is_empty() && !self.canonical_txs.is_empty())
             || s.tx_count != tx_count
             || self.header.tx_count as usize != tx_count
             || self.header.system_op_count as usize != self.canonical_sys_ops.len()
@@ -1926,7 +1927,7 @@ impl StoredCanonicalBlock {
             txs,
             system_ops,
             system_ops_root: *self.header.system_ops_subtree_root,
-            gateway_fee: self.gateway_fee.clone(),
+            gateway_fees: self.gateway_fees.clone(),
             block_entropy: *self.header.block_entropy,
         };
         if blk.header_hash() != *self.header.header_hash {

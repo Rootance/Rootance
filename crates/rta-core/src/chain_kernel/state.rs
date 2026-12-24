@@ -2,6 +2,45 @@
 
 use super::*;
 
+/// The standalone state tree together with what it was last built from.
+#[derive(Default)]
+pub(super) struct StateTreeCache {
+    tree: StateTree,
+    /// Encoded rows outside the [`TrackedMap`]s, compared with the current ones on every update.
+    untracked: BTreeMap<Hash256, Vec<u8>>,
+    /// `(serial, record key)`: a certificate row also embeds the owner, which is keyed by serial.
+    /// Pairs of removed records are left behind and do no harm.
+    cert_keys: BTreeSet<(Vec<u8>, Hash256)>,
+    cursors: TrackedCursors,
+}
+
+#[derive(Default)]
+struct TrackedCursors {
+    accounts: u64,
+    records: u64,
+    revocation_dates: u64,
+    owners: u64,
+    identities: u64,
+    beacon_entries: u64,
+    receipts: u64,
+}
+
+struct TrackedKeys {
+    accounts: BTreeSet<AccountId>,
+    certs: BTreeSet<Hash256>,
+    identities: BTreeSet<String>,
+    beacon_entries: BTreeSet<Hash256>,
+    receipts: BTreeSet<u64>,
+}
+
+fn active_rows(delta: &StateDelta) -> Result<BTreeMap<Hash256, Vec<u8>>, String> {
+    Ok(delta
+        .to_kv_writes()?
+        .into_iter()
+        .filter_map(|(key, value)| Some((key, value?)))
+        .collect())
+}
+
 impl Chain {
     /// Exports the immutable genesis static anchor persisted once in `HeadMeta` (`RFC-002 §3.1`).
     pub fn export_genesis_static_anchor(&self) -> GenesisStaticAnchor {
@@ -87,17 +126,58 @@ impl Chain {
     /// Exports active `(StateDb key -> encoded value)` state without sorting historical CT events
     /// or decoding historical `MtcLogEntry` leaves (`S01`).
     fn export_active_state_delta_without_history(&self) -> StateDelta {
-        let mut cert_states = BTreeMap::new();
-        for (smt_key, rec) in &self.cert_registry.records {
-            cert_states.insert(
-                *smt_key,
-                PersistedCertState {
-                    owner: self.cert_owners.get(rec.serial_bytes.as_slice()).copied(),
-                    record: rec.clone(),
-                    revocation_date: self.cert_registry.revocation_dates.get(smt_key).cloned(),
-                },
-            );
+        let mut delta = self.export_untracked_state_delta();
+        self.export_tracked_rows(
+            &TrackedKeys {
+                accounts: self.accounts.keys().copied().collect(),
+                certs: self.cert_registry.records.keys().copied().collect(),
+                identities: self.identity_registry.keys().cloned().collect(),
+                beacon_entries: self.beacon_entries.keys().copied().collect(),
+                receipts: self.completed_receipts.keys().copied().collect(),
+            },
+            &mut delta,
+        );
+        delta
+    }
+
+    /// Adds the current rows of `keys`, `None` for rows that no longer exist. `cert_states` cannot
+    /// express a missing row, so the caller handles removed certificates.
+    fn export_tracked_rows(&self, keys: &TrackedKeys, delta: &mut StateDelta) {
+        let certs = &self.cert_registry;
+        for id in &keys.accounts {
+            delta.accounts.insert(*id, self.accounts.get(id).cloned());
         }
+        for smt_key in &keys.certs {
+            if let Some(rec) = certs.records.get(smt_key) {
+                delta.cert_states.insert(
+                    *smt_key,
+                    PersistedCertState {
+                        owner: self.cert_owners.get(rec.serial_bytes.as_slice()).copied(),
+                        record: rec.clone(),
+                        revocation_date: certs.revocation_dates.get(smt_key).cloned(),
+                    },
+                );
+            }
+        }
+        for uri in &keys.identities {
+            delta
+                .identities
+                .insert(uri.clone(), self.identity_registry.get(uri).cloned());
+        }
+        for key in &keys.beacon_entries {
+            delta
+                .beacon_entries
+                .insert(*key, self.beacon_entries.get(key).cloned());
+        }
+        for id in &keys.receipts {
+            delta
+                .completed_receipts
+                .insert(*id, self.completed_receipts.get(id).cloned());
+        }
+    }
+
+    /// Every active row outside the [`TrackedMap`]s. These tables stay small.
+    fn export_untracked_state_delta(&self) -> StateDelta {
         StateDelta {
             global_economics: self.export_global_economics_state(),
             stake_rows: self
@@ -110,11 +190,7 @@ impl Chain {
                 .iter()
                 .map(|(k, v)| (*k, Some(v.clone())))
                 .collect(),
-            accounts: self
-                .accounts
-                .iter()
-                .map(|(k, v)| (*k, Some(v.clone())))
-                .collect(),
+            accounts: BTreeMap::new(),
             delegations: self
                 .delegations
                 .iter()
@@ -126,12 +202,8 @@ impl Chain {
                 .iter()
                 .map(|(k, &v)| (*k, Some(v)))
                 .collect(),
-            cert_states,
-            identities: self
-                .identity_registry
-                .iter()
-                .map(|(k, v)| (k.clone(), Some(v.clone())))
-                .collect(),
+            cert_states: BTreeMap::new(),
+            identities: BTreeMap::new(),
             dacme_attestations: self
                 .used_dacme_attestations
                 .iter()
@@ -161,11 +233,7 @@ impl Chain {
                 .iter()
                 .map(|c| (c.call_id(), Some(c.clone())))
                 .collect(),
-            completed_receipts: self
-                .completed_receipts
-                .iter()
-                .map(|(&id, r)| (id, Some(r.clone())))
-                .collect(),
+            completed_receipts: BTreeMap::new(),
             pending_system_ops: self
                 .pending_system_ops
                 .iter()
@@ -177,11 +245,7 @@ impl Chain {
                 .iter()
                 .map(|(k, rec)| (*k, Some(rec.clone())))
                 .collect(),
-            beacon_entries: self
-                .beacon_entries
-                .iter()
-                .map(|(k, entry)| (*k, Some(entry.clone())))
-                .collect(),
+            beacon_entries: BTreeMap::new(),
             vetkd_masters: self
                 .vetkd_masters
                 .iter()
@@ -220,17 +284,110 @@ impl Chain {
         delta
     }
 
-    /// Builds the sorted active `(StateDb key -> encoded value)` map for standalone `V8` roots & proofs
-    /// without reconstructing historical CT or MTC append streams (`S01`).
+    /// Encodes the whole active state as a sorted `(StateDb key -> encoded value)` map without
+    /// reconstructing historical CT or MTC append streams (`S01`). `O(N)`: roots and proofs come
+    /// from [`Self::v8_state_tree`] instead.
     pub fn build_standalone_v8_kv_map(&self) -> Result<BTreeMap<Hash256, Vec<u8>>, String> {
-        let writes = self.export_active_state_delta_without_history().to_kv_writes()?;
-        let mut map = BTreeMap::new();
-        for (k, opt) in writes {
-            if let Some(v) = opt {
-                map.insert(k, v);
+        active_rows(&self.export_active_state_delta_without_history())
+    }
+
+    /// The authenticated tree over the current state. Only rows changed since the last call are
+    /// encoded and rehashed. The returned copy is a cheap snapshot.
+    pub fn v8_state_tree(&self) -> Result<StateTree, String> {
+        let mut slot = self.state_tree.lock().unwrap();
+        // An error leaves the default behind, and the next call starts from scratch.
+        let cache = self.updated_state_tree(std::mem::take(&mut *slot))?;
+        let tree = cache.tree.clone();
+        *slot = cache;
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            tree.root(),
+            self.build_standalone_v8_kv_map()?
+                .into_iter()
+                .collect::<StateTree>()
+                .root(),
+            "incremental state tree differs from the ledger"
+        );
+        Ok(tree)
+    }
+
+    fn updated_state_tree(&self, mut cache: StateTreeCache) -> Result<StateTreeCache, String> {
+        let certs = &self.cert_registry;
+        let c = &mut cache.cursors;
+        // Take the changes of every map, so that all cursors are current whatever happens next.
+        let accounts = self.accounts.take_changes(&mut c.accounts);
+        let records = certs.records.take_changes(&mut c.records);
+        let dates = certs.revocation_dates.take_changes(&mut c.revocation_dates);
+        let owners = self.cert_owners.take_changes(&mut c.owners);
+        let identities = self.identity_registry.take_changes(&mut c.identities);
+        let beacon_entries = self.beacon_entries.take_changes(&mut c.beacon_entries);
+        let receipts = self.completed_receipts.take_changes(&mut c.receipts);
+
+        let delta = self.export_untracked_state_delta();
+        let untracked = active_rows(&delta)?;
+        let (
+            Some(accounts),
+            Some(mut certs_changed),
+            Some(dates),
+            Some(owners),
+            Some(identities),
+            Some(beacon_entries),
+            Some(receipts),
+        ) = (accounts, records, dates, owners, identities, beacon_entries, receipts)
+        else {
+            cache.tree = self.build_standalone_v8_kv_map()?.into_iter().collect();
+            cache.untracked = untracked;
+            cache.cert_keys = certs
+                .records
+                .iter()
+                .map(|(key, rec)| (rec.serial_bytes.to_vec(), *key))
+                .collect();
+            return Ok(cache);
+        };
+
+        for key in &certs_changed {
+            if let Some(rec) = certs.records.get(key) {
+                cache.cert_keys.insert((rec.serial_bytes.to_vec(), *key));
             }
         }
-        Ok(map)
+        certs_changed.extend(dates);
+        for serial in owners {
+            certs_changed.extend(
+                cache
+                    .cert_keys
+                    .range((serial.clone(), [0; 32])..=(serial, [0xff; 32]))
+                    .map(|(_, key)| *key),
+            );
+        }
+        for key in &certs_changed {
+            if !certs.records.contains_key(key) {
+                cache.tree.remove(&cert_state_key(key));
+            }
+        }
+        for key in cache.untracked.keys() {
+            if !untracked.contains_key(key) {
+                cache.tree.remove(key);
+            }
+        }
+        for (key, value) in &untracked {
+            if cache.untracked.get(key) != Some(value) {
+                cache.tree.insert(*key, value.clone());
+            }
+        }
+        cache.untracked = untracked;
+        let keys = TrackedKeys {
+            accounts,
+            certs: certs_changed,
+            identities,
+            beacon_entries,
+            receipts,
+        };
+        let mut changed = StateDelta::empty(delta.global_economics);
+        self.export_tracked_rows(&keys, &mut changed);
+        for (key, value) in changed.to_kv_writes()? {
+            cache.tree.write(key, value);
+        }
+        Ok(cache)
     }
 
     pub fn standalone_v8_commitments(
@@ -238,8 +395,7 @@ impl Chain {
         _prev_block_hash: Hash256,
         _new_height: u64,
     ) -> Result<ExternalBlockCommitments, String> {
-        let kv_map = self.build_standalone_v8_kv_map()?;
-        let state_root = compute_standalone_v8_state_root(&kv_map);
+        let state_root = self.v8_state_tree()?.root();
         let block_mmb_root = self.header_log_frontier.root_hash();
         let ct_mmb_root = self.cert_registry.root();
         Ok(ExternalBlockCommitments {
@@ -262,10 +418,9 @@ impl Chain {
 
     /// Unified Clean-Slate `V8` active state root committing all 10 `QTN-STATE-V8|<NS>|` namespaces.
     pub fn v8_state_root(&self) -> Hash256 {
-        let kv_map = self
-            .build_standalone_v8_kv_map()
-            .expect("valid in-memory ledger state encodes to V8 KV map");
-        compute_standalone_v8_state_root(&kv_map)
+        self.v8_state_tree()
+            .expect("valid in-memory ledger state encodes to V8 KV map")
+            .root()
     }
 
     /// Compatibility helper returning `v8_state_root()` for cross-replica state equality assertions.
@@ -277,25 +432,14 @@ impl Chain {
     /// `(canonical account hash, V8StateProof::Inclusion)`.
     pub fn account_proof(&self, account_id: &AccountId) -> Option<(Hash256, V8StateProof)> {
         let acct = self.accounts.get(account_id)?;
-        let kv_map = self.build_standalone_v8_kv_map().ok()?;
-        let key = acct_state_key(account_id);
-        let proof = prove_standalone_v8_state_key(&kv_map, &key);
+        let proof = self.v8_state_tree().ok()?.prove(&acct_state_key(account_id));
         Some((acct.canonical_hash(), proof))
     }
 
-    /// Builds the unified `V8` active KV map once and returns `(v8_state_root, kv_map)` so HTTP
-    /// proof endpoints can cache a single read-only index per finalized block (`B17`).
-    pub fn export_v8_state_index(&self) -> Result<(Hash256, BTreeMap<Hash256, Vec<u8>>), String> {
-        let kv_map = self.build_standalone_v8_kv_map()?;
-        let root = compute_standalone_v8_state_root(&kv_map);
-        Ok((root, kv_map))
-    }
-
-    /// Generates a unified `V8StateProof` (`Inclusion` or adjacent-key `Exclusion`) for any
+    /// Generates a unified `V8StateProof` (`Inclusion` or `Exclusion`) for any
     /// `QTN-STATE-V8|<NS>|` hashed key in single-host mode.
     pub fn v8_state_proof(&self, state_key: &Hash256) -> Result<V8StateProof, String> {
-        let kv_map = self.build_standalone_v8_kv_map()?;
-        Ok(prove_standalone_v8_state_key(&kv_map, state_key))
+        Ok(self.v8_state_tree()?.prove(state_key))
     }
 
     #[cfg(any(test, feature = "standalone-gateway"))]

@@ -1,7 +1,7 @@
 use super::*;
 
 pub(in crate::acme_server) fn new_nonce(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
@@ -22,7 +22,7 @@ pub(in crate::acme_server) fn new_nonce(
 }
 
 pub(in crate::acme_server) fn new_account(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
@@ -377,7 +377,7 @@ pub(in crate::acme_server) fn new_account(
 }
 
 pub(in crate::acme_server) fn key_change(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
@@ -653,7 +653,7 @@ pub(in crate::acme_server) fn key_change(
 }
 
 pub(in crate::acme_server) fn update(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
     rest: &str,

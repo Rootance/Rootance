@@ -1121,9 +1121,9 @@ impl Chain {
                 "REPLAY_DIVERGED: pending system operations are not a prefix of the block's".into(),
             );
         }
-        if blk.gateway_fee.is_some() {
+        if !blk.gateway_fees.is_empty() {
             return Err(
-                "SIMPLEX_REPLAY: Simplex consensus blocks do not carry standalone gateway_fee"
+                "SIMPLEX_REPLAY: Simplex consensus blocks do not carry standalone gateway fees"
                     .into(),
             );
         }
@@ -1259,7 +1259,7 @@ impl Chain {
                 recorded.height
             ));
         }
-        if recorded.gateway_fee.is_some() {
+        if !recorded.gateway_fees.is_empty() {
             if self.threshold_accounting.signed_genesis {
                 return Err("signed genesis forbids standalone fee blocks".into());
             }
@@ -1283,11 +1283,11 @@ impl Chain {
             &mut dirty,
             true,
             |chain, dirty| {
-                if let Some(fee) = &recorded.gateway_fee {
+                if !recorded.gateway_fees.is_empty() {
                     return chain
                         .stage_fee_block(
                             recorded.pos_seal.proposer_account,
-                            fee.clone(),
+                            recorded.gateway_fees.clone(),
                             None,
                             Some(&recorded),
                             Some(dirty),
@@ -1360,7 +1360,7 @@ impl Chain {
 
     /// Deterministically verifies and applies a Simplex-finalized block in standalone single-host mode.
     pub fn replay_simplex_block(&mut self, blk: &FinalizedPublicBlock) -> Result<(), String> {
-        if blk.gateway_fee.is_some() {
+        if !blk.gateway_fees.is_empty() {
             if self.threshold_accounting.signed_genesis {
                 return Err("signed genesis forbids standalone fee blocks".into());
             }
@@ -1384,8 +1384,8 @@ impl Chain {
             for op in &blk.system_ops[done..] {
                 self.apply_system_op(op.clone())?;
             }
-            let fee = blk.gateway_fee.clone().unwrap();
-            self.execute_fee_block(blk.pos_seal.proposer_account, fee, None, Some(blk))?;
+            let fees = blk.gateway_fees.clone();
+            self.execute_fee_block(blk.pos_seal.proposer_account, fees, None, Some(blk))?;
             return Ok(());
         }
         let prepared = self.prepare_replay_simplex_block(blk)?;

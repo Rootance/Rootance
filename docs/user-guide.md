@@ -264,7 +264,9 @@ The defaults are the **secure configuration**: public-DNS HTTP-01 (with SSRF blo
 | `--data-dir <PATH>`          | in-memory                    | Atomic CBOR persistence (`state.cbor`, `devnet_keys.cbor`, `vaults/{root,ica,mirrors}/`, `wal/replica-*.wal`) |
 | `--sponsor-eab <KID:SECRET>` | none                         | Registers an HS256 sponsor EAB key (repeatable)                                                             |
 | `--operator-token <TOKEN>`   | none (disabled unless `--dev`) | Operator bearer token (`Authorization: Bearer <TOKEN>`) gating administrative `POST /pki/mtc/advance-landmark` (`401`/`403` otherwise) |
-| `--mtc-landmark-interval-secs <SECS>` | `0` (disabled)      | Optional background periodic landmark advancement interval in seconds                                       |
+| `--mtc-landmark-interval-secs <SECS>` | `3600`              | How often new MTC landmarks are published, in seconds (`0` turns this off, and automatic log rotation with it) |
+| `--mtc-max-log-age-days <DAYS>` | `30`                    | Start a new MTC log this many days after the current log's first landmark (`0` = never by age). Old logs are deleted as a whole, 7 days after their last certificate expired |
+| `--mtc-max-log-entries <N>`  | `0` (no limit)               | Start a new MTC log once the current one holds this many entries                                            |
 | `--dev`                      | off                          | **Local development only**: same as `--loopback-http01 --enable-faucet --auto-fund --devnet-sponsor`        |
 | `--loopback-http01`          | off                          | Validates HTTP-01 for **any domain** against `127.0.0.1:<http01-port>` (local testing only)                 |
 | `--http01-port <PORT>`       | `18881`                      | Loopback HTTP-01 test port                                                                                  |

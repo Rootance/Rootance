@@ -48,7 +48,7 @@ pub struct FinalityPacket {
 impl FinalityPacket {
     pub fn encode(entry: &FinalizedSimplexEntry) -> Result<Vec<u8>, String> {
         let l = &entry.ledger_block;
-        if l.gateway_fee.is_some() {
+        if !l.gateway_fees.is_empty() {
             return Err("unexpected local settlement".into());
         }
         let packet = Self {
@@ -136,7 +136,7 @@ impl FinalityPacket {
             txs: b.reconstruct_txs()?,
             system_ops: b.reconstruct_system_ops()?,
             system_ops_root: parse(&s.system_ops_root_hex)?,
-            gateway_fee: None,
+            gateway_fees: Vec::new(),
             block_entropy: *b.block_entropy,
             height: s.height,
             tx_count: s.tx_count,

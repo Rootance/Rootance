@@ -38,7 +38,7 @@ HTTP limits: max body **`4 MiB`** (`413 Payload Too Large` on `rta-core` ACME ga
 | `GET` | `/pki/mtc/{track}/cosigners.json` | Public | `application/json` | Trusted CA Cosigner, independent Mirror Cosigner public keys, active Landmark subtrees aggregated across live + draining generations, and **CA-signed revocation, retired-generation & active-landmark feed** (`revokedSerials`, `retiredSerialRanges`, `activeLandmarkSubtrees`, `statusIssuedAtUnix`, `statusExpiresAtUnix`, `statusSignatureHex` over `"QTN-MTC-REVOCATION-STATUS-V3\n\0"`) |
 | `POST` | `/pki/mtc/{track}/advance-landmark` | Operator Bearer (`X-QTN-Operator-Token` / `Authorization: Bearer`) | `application/json` | Promotes the next Landmark strictly up to the latest policy-cosigned checkpoint (optional `?log=<log_number>` targets a draining generation; `403` when `--operator-token` is unset, `401` on missing token; periodic background scheduler runs automatically every `--mtc-landmark-interval-secs`) |
 | `POST` | `/pki/mtc/{track}/rotate-log` | Operator Bearer | `application/json` | Seals a deterministic `SystemOp::RotateMtcLog` block advancing `current_log_number -> current_log_number + 1` and updating rolling MTC CA `[minSerial, maxSerial]` bounds |
-| `POST` | `/pki/mtc/{track}/prune-expired` | Operator Bearer | `application/json` | Seals a deterministic `SystemOp::PruneExpiredMtcLogs` block retiring expired draining generations (`cutoff_unix > max_not_after_unix`) and sweeping retired tile directories post-commit |
+| `POST` | `/pki/mtc/{track}/prune-expired` | Operator Bearer | `application/json` | Seals a deterministic `SystemOp::PruneExpiredMtcLogs` block retiring draining generations whose last certificate expired more than 7 days before `cutoff_unix`, and sweeping retired tile directories post-commit |
 | `GET` | `/pki/mtc/{track}/cert/{serial_hex}` | Public | PEM / `application/pem-certificate-chain-with-properties` | Retrieves assembled Standalone or `?landmark=1` Landmark-Relative MTC PEM by 8-byte hex serial for ACME-issued and `RegisterMtcCert` (`spki_der`-carrying) on-chain certificates |
 | `GET` | `/mtc/{track}/{log_no}/{checkpoint,landmarks,consistency,tile/*}` | Public | `text/plain` / `application/octet-stream` / `application/cbor` | Static cacheable `c2sp.org/signed-note` checkpoint (`?format=cbor` returns `MtcCheckpoint` CBOR), `landmarks`, `consistency?old=&new=` / `?start=&end=&new=`, and `C2SP tlog-tiles` (`8,192 B` immutable full tiles `Cache-Control: public, max-age=31536000, immutable`; partial `.p/<W>` tiles & mutable checkpoints/landmarks `Cache-Control: no-store`). QTN MTC cosigner profile uses C2SP **`0x06` `ML-DSA-44` (`2,420 B` signature)** with `SHA-256(name || "\n" || 0x06 || pk)[..4]` 4-byte `key_id` + per-mirror witness timestamps + Rootance IANA PEN (`56555`) `oid/1.3.6.1.4.1.56555...` origin/signer lines |
 | `GET` | `/pki/root.pem` | Public | `application/x-pem-file` | Root CA X.509v3 PEM (`ML-DSA-65`) |
@@ -76,7 +76,7 @@ HTTP limits: max body **`4 MiB`** (`413 Payload Too Large` on `rta-core` ACME ga
 | `GET` | `/chain/randomness/round/{round}` | Public | `application/json` | Resolved `StrongBeaconRecord` (`beaconKind: "round"`, `strongBeaconHex`, `resolvedHeight`, `resolvedTimestampUnixMs`, `contributorCount`, `minContributors`, `weak`, `thresholdEntropy`, `seedSetRootHex`, `slashedContributors`, `skDigestHex`) with offline-verifiable proof (`standalone-v8` or `simplex-mldsa65-v1`); per-round derivation uses immutable `derive_strong_beacon_round_randomness` and rejects `weak == true` |
 | `GET` | `/chain/timelock/utc/{unlock_unix_secs}` | Public | `application/json` or `application/cbor` (`?format=cbor`) | Public UTC timelock decryption key lookup (`chain:<chain_id>\|timelock-utc:<secs>`, default sub-identity `"public"`): returns `425 Too Early` + `Retry-After` strictly while finalized `last_block_timestamp_ms < unlock_unix_secs * 1000`, `404` when unlocked and awaiting first `public_tpk` extraction, `503` on archive failure, and `200 OK` once write-once archived (`Cache-Control: public, max-age=60` + `Vary: Accept` on standalone JSON, `Cache-Control: public, max-age=31536000, immutable` + `Vary: Accept` on `?format=cbor` raw `26,880 B` lattice payload) |
 | `GET` | `/chain/blocks?from=H&limit=N` | Public | `application/json` | Paginated `FinalizedBlockSummary` list (`limit <= 200`; includes `timestamp_unix_ms`, `emission_slots`, `gas_refunded`, `aux_root_hex`, `system_ops_root_hex`, `system_op_kinds`) |
-| `GET` | `/chain/block/{height}` | Public | `application/json` | Single `FinalizedBlockSummary`, plus `body` (`systemOps`, `gatewayFee`, `txs`, `blockEntropyHex`) while the full block is retained in memory (last 128 blocks) |
+| `GET` | `/chain/block/{height}` | Public | `application/json` | Single `FinalizedBlockSummary`, plus `body` (`systemOps`, `gatewayFees` (array, one entry per charged account), `txs`, `blockEntropyHex`) while the full block is retained in memory (last 128 blocks) |
 | `GET` | `/chain/receipt/{call_id}` | Public | `application/json` | Async post-finality threshold syscall receipt (`VetKdDerived` / `X509CertificateIssued`) |
 | `GET` | `/chain/audit/smt` | Public | `application/json` | Full SMT-CT leaf audit listing (status, expiry heights, historical `revocationDateUtc`) |
 | `POST` | `/chain/faucet` | Devnet flag | `application/json` | **Disabled by default** (enable with `--enable-faucet` or `--dev`, local only). Creates (mandatory `COSE_Sign1` PoP `pop_hex`, same digest as `RegisterAccount`) or tops up a Passkey account with `add_bond_uqtn` / `add_liquid_uqtn` / optional `add_gas`; never touches credentials of an existing account. Recorded as a `FaucetCredit` system operation in its own block |
@@ -200,7 +200,7 @@ Multi-host `/rpc/status` and its `/chain/status` proxy expose `clock_jump_events
 
 `SimplexTsaProofCbor` uses keys 1 (version), 2 (digest), 3 (original submitter), 4 (finalized header), 5 (ordinal), 7 (inclusion path) and 8 (finality authentication). Exactly one of key 6 (`CanonicalTxEntry`) or 9 (`CanonicalSysOpEntry`) selects the transaction or system-operation subtree. JSON uses `tsaTxOrdinal`, `tsaTxEntryCborHex` and `tsaTxInclusionProofHex` or the corresponding `tsaSysOp` fields. `TimestampAnchorRecord` key 7 optionally records the source (`Tx` or `SysOp`, ordinal at key 1). The signed `AnchorTimestampDigest` transaction still rejects a second anchor.
 
-A signed `SubmitBeaconSeed` costs 50 Gas. The signing digest feeds discriminator `0x24`, big-endian round and SHA3-256 of canonical ciphertext CBOR after the normal transaction prefix. The compact payload uses keys 83 and 84 for round and digest. The detached transaction witness carries the ciphertext at key 5. Proposer submissions are free. Their canonical system entry uses keys 5–7 for round, account and digest, and the `BeaconSeed` witness uses key 4. `ArchivePublicTimelockKey` stays in `CanonicalSysOpEntry::Standard`, including its packed key bytes. Its witness is `None`. `StoredCanonicalBlock` uses optional key 9 for `GatewayFeeRecord`. Its digest supplies the single transaction leaf for a standalone fee block with no user transactions.
+A signed `SubmitBeaconSeed` costs 50 Gas. The signing digest feeds discriminator `0x24`, big-endian round and SHA3-256 of canonical ciphertext CBOR after the normal transaction prefix. The compact payload uses keys 83 and 84 for round and digest. The detached transaction witness carries the ciphertext at key 5. Proposer submissions are free. Their canonical system entry uses keys 5–7 for round, account and digest, and the `BeaconSeed` witness uses key 4. `ArchivePublicTimelockKey` stays in `CanonicalSysOpEntry::Standard`, including its packed key bytes. Its witness is `None`. `StoredCanonicalBlock` uses optional key 9 for an array of `GatewayFeeRecord`. A standalone fee block has no user transactions and can charge several accounts. Each record supplies one transaction leaf, in order.
 
 `BBUF` records use keys 1–3 for round, contributor and committed height, key 5 for the ciphertext digest and optional key 4 for the live ciphertext in standalone snapshots. QMDB stores the commitment. `NS_BEACON` stores one `DacmeCheckpoint` per 32-height interval under `DACME|` followed by the big-endian 64-bit interval index `height / 32`. Variant field 4 holds the checkpoint with keys 1 (first finalized height), 2 (fast beacon), 3 (strong beacon) and 4 (sorted candidate IDs) and optional 5 (ordered pairs of effective height and replacement ID list inside this bucket). Use the latest change at or before issuance, retaining the bucket beacons. A later transaction at handover uses the replacement draw for a challenge at the parent tip. Nodes retain the entire interval containing the oldest still-valid height, up to 451 intervals for a 14,400-block lifetime. A sampled name must use one signed `issued_at_height`. Sample at most `max(13, bft_quorum(n) + 4)` IDs from its checkpoint roster of size `n`. Current keys and the full current roster determine valid signatures and the required quorum.
 
@@ -495,18 +495,30 @@ devnet-keys-file = {
 }
 
 ; Unified state proof (GET /chain/account/{id}/proof & GET /chain/state/proof/{key_hex},
-; V8StateProof in crates/rta-core/src/state_delta.rs; root commits leaf_count via QTN-STATE-ROOT-V8|)
+; V8StateProof in crates/rta-core/src/state_tree.rs). The tree is a binary Merkle tree over 256-bit
+; keys in which every branch splits on the first bit where its keys differ (bit 0 = most significant):
+;   leaf   = SHA-256(0x00 || "QTN-STATE-LEAF-V9|" || state_key || SHA-256(encoded_value))
+;   branch = SHA-256(0x01 || "QTN-STATE-NODE-V9|" || bit (1 byte) || left || right)
+;   root of an empty state = SHA-256("QTN-STATE-ROOT-V9-EMPTY|")
+; Steps run from the leaf to the root, so `bit` must strictly decrease. A set key bit means the path
+; is the right child. An exclusion proof shows the entry that a lookup of the queried key ends at:
+; its key differs from the queried key but agrees with it on every step's bit.
 state-merkle-step = {
   1 => bstr .size 32,   ; sibling
-  2 => bool             ; sibling_is_left
+  2 => 0..255           ; bit
 }
 state-leaf-merkle-path = {
   1 => bstr .size 32,   ; state_key = Sha256("QTN-STATE-V8|<NS>|" || canonical_id)
   2 => bstr,            ; encoded_value (tagged preimage-checked CBOR)
-  3 => uint,            ; leaf_index
-  4 => uint,            ; leaf_count
-  ? 5 => [ * state-merkle-step ] ; steps
+  ? 3 => [ * state-merkle-step ] ; steps
 }
+state-exclusion-path = {
+  1 => bstr .size 32,   ; key of the entry found instead
+  2 => bstr .size 32,   ; SHA-256 of its encoded value
+  ? 3 => [ * state-merkle-step ] ; steps
+}
+v8-state-proof = { "Inclusion": state-leaf-merkle-path }
+               / { "Exclusion": { ? 1 => state-exclusion-path } } ; absent only for an empty state
 
 ; Gateway system operation (FinalizedPublicBlock.system_ops, ChainLedgerSnapshot key 27).
 ; Externally tagged by variant name; a key reused across variants always names the same field.

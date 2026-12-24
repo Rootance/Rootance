@@ -208,8 +208,49 @@ pub(super) fn wants_cbor(req: &HttpRequest) -> bool {
             .is_some_and(|a| a.contains("application/cbor"))
 }
 
+/// A complete response held in memory until its handler has returned and dropped the gateway
+/// lock. Handlers never touch the socket, so a client that stops reading only blocks itself.
+#[derive(Default)]
+pub(super) struct ResponseBuf(Vec<u8>);
+
+impl Write for ResponseBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl ResponseBuf {
+    /// Sends the response under one overall deadline (10 s plus 1 s per 16 KiB), so a client that
+    /// drains a few bytes at a time cannot hold a worker by restarting a per-write timeout.
+    pub(super) fn send(&self, stream: &mut TcpStream) -> std::io::Result<()> {
+        let deadline = Instant::now()
+            + Duration::from_secs(10)
+            + Duration::from_secs(self.0.len() as u64 / (16 * 1024));
+        let mut rest = self.0.as_slice();
+        while !rest.is_empty() {
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or(std::io::ErrorKind::TimedOut)?;
+            stream.set_write_timeout(Some(left))?;
+            match stream.write(rest) {
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(n) => rest = &rest[n..],
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn write_http_response(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     status_code: u16,
     status_text: &str,
     content_type: &str,
@@ -265,4 +306,23 @@ pub(super) fn write_http_response(
     {
         HTTP_CONN_KEEP_ALIVE.with(|c| c.set(false));
     }
+}
+
+#[test]
+fn client_that_never_reads_cannot_stall_other_requests() {
+    let (addr, _shared) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19999, 0, false);
+    let mut idle = TcpStream::connect(addr).unwrap();
+    let request = "GET /pki/mtc/tree-head HTTP/1.1\r\nHost: x\r\n\r\n";
+    idle.write_all(request.repeat(MAX_HTTP_KEEP_ALIVE_REQS).as_bytes())
+        .unwrap();
+    thread::sleep(Duration::from_millis(1_000));
+    let started = Instant::now();
+    let mut other = TcpStream::connect(addr).unwrap();
+    other
+        .write_all(b"GET /acme/new-nonce HTTP/1.1\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut reply = String::new();
+    other.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 20"), "{reply}");
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
 }

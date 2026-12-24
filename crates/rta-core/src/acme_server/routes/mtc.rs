@@ -1,7 +1,7 @@
 use super::*;
 
 pub(in crate::acme_server) fn tiles(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
     mtc_http_view: &RwLock<MtcDualTrackTiledStore>,
@@ -194,7 +194,7 @@ pub(in crate::acme_server) fn tiles(
 }
 
 pub(in crate::acme_server) fn tree_head(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
@@ -264,7 +264,7 @@ pub(in crate::acme_server) fn tree_head(
 }
 
 pub(in crate::acme_server) fn by_track(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
     rest: &str,
@@ -340,8 +340,6 @@ pub(in crate::acme_server) fn by_track(
                         c.revision == st.mtc_status_revision
                             && c.log_number == log_number
                             && c.active_gen_count == active_gen_count
-                            && c.tree_size == tree_size
-                            && c.root_hash == root_hash
                             && c.retired_len == retired.len()
                             && now_unix < c.landmarks_valid_until
                             && now_unix >= c.issued_unix
@@ -350,10 +348,12 @@ pub(in crate::acme_server) fn by_track(
                                     .saturating_add((MTC_REVOCATION_STATUS_TTL_SECS / 2).max(1))
                             && now_unix < c.expires_unix
                     })
-                    .map(|c| c.body_bytes.clone());
-                if let Some(cached_body) = hit {
+                    .map(|c| c.status.clone());
+                if let Some(mut status) = hit {
+                    status["treeSize"] = json!(tree_size);
+                    status["rootHashHex"] = json!(hex::encode(root_hash));
                     (
-                        Some(cached_body),
+                        Some(status),
                         0,
                         log.ca_id.clone(),
                         [0u8; ML_DSA_44_PK_BYTES],
@@ -409,7 +409,8 @@ pub(in crate::acme_server) fn by_track(
                     )
                 }
             };
-            if let Some(body) = cached_hit {
+            if let Some(status) = cached_hit {
+                let body = serde_json::to_vec_pretty(&status).unwrap();
                 write_http_response(stream, 200, "OK", "application/json", &[], &body);
                 return;
             }
@@ -495,13 +496,11 @@ pub(in crate::acme_server) fn by_track(
                             revision: revision_snap,
                             log_number: log_number_snap,
                             active_gen_count: active_gen_count_snap,
-                            tree_size: tree_size_snap,
-                            root_hash: root_hash_snap,
                             retired_len: retired_ranges.len(),
                             landmarks_valid_until,
                             issued_unix: status_issued_unix,
                             expires_unix: status_expires_unix,
-                            body_bytes: body.clone(),
+                            status: status_json,
                         },
                     );
                 }
@@ -710,10 +709,10 @@ pub(in crate::acme_server) fn by_track(
                     .filter(|m| m.track == track && m.serial_u64 == serial_u64)
                     .cloned()
                     .or_else(|| {
-                        st.issued_mtc_certs
-                            .values()
-                            .find(|m| m.track == track && m.serial_u64 == serial_u64)
-                            .cloned()
+                        let ari = st.cert_ari_by_serial.get(serial_u64.to_be_bytes().as_slice())?;
+                        let cert_id = &st.cert_ari_by_id.get(ari)?.cert_id;
+                        let meta = st.issued_mtc_certs.get(cert_id)?;
+                        (meta.track == track).then(|| meta.clone())
                     });
                 let Some(meta) = meta_opt else {
                     write_http_response(stream, 404, "Not Found", "text/plain", &[], b"MTC certificate SPKI not indexed on gateway");

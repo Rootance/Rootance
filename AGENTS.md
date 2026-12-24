@@ -19,7 +19,8 @@ rootance/
 │   │       ├── account_id.rs  # 16B unified Base64URL AccountId, derivation, vanity miner
 │   │       ├── chain_kernel.rs# Zero-clone OverlayMap/CertRegistryOverlay 3-state MapSavepoint E-RoT PoS-BFT state machine, lock-free ChainAuthSnapshot, VetKdIdentityScope, Passkey COSE_Sign1, Gas controller & witness-free replay
 │   │       ├── block.rs       # FinalizedPublicBlock, SimplexHeader, SimplexAncestryProof, L1LandmarkRecord, surgical PQ SegWit (CanonicalTxEntry + DetachedWitnessBundle) & RFC 9162 intra-block subtrees
-│   │       ├── state_delta.rs # 17-namespace QTN-STATE-V8 keyspace (incl. NS_BEACON_BUF & NS_BEACON), O(1) GlobalEconomicsState, PersistedCertState, StateDelta & V8StateProof
+│   │       ├── state_delta.rs # 17-namespace QTN-STATE-V8 keyspace (incl. NS_BEACON_BUF & NS_BEACON), O(1) GlobalEconomicsState, PersistedCertState & StateDelta
+│   │       ├── state_tree.rs  # Incremental crit-bit Merkle tree behind the standalone state root, V8StateProof & TrackedMap change tracking
 │   │       ├── system_ops.rs  # Typed gateway SystemOp journal (incl. AppendMtcLogEntry, SubmitBeaconSeed, AnchorTimestampDigest, ArchivePublicTimelockKey) sealed into blocks
 │   │       ├── clock.rs       # Bounded monotonic BFT wall-clock milliseconds & 2 s wall-slot emission (ChainClock)
 │   │       ├── committee.rs   # L2 signer registry, CommitteeEpochState, Plonky3ReshareProofVerifier, VetKdSelfTestAttestation & fraud proofs

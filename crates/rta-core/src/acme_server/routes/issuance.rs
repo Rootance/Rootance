@@ -1,5 +1,8 @@
 use super::*;
 
+/// Most orders one MTC settlement block carries.
+const MTC_MICROBATCH_MAX_ORDERS: usize = 64;
+
 struct ActiveMtcFinalizeWorkerGuard(Arc<MtcFinalizeBatchCoordinator>);
 
 impl Drop for ActiveMtcFinalizeWorkerGuard {
@@ -36,7 +39,7 @@ fn preverify_jws_csr_outside_lock(
 }
 
 // Encoding and queueing release the gateway lock. Recheck first-come URI ownership against
-// the ledger that will actually settle this payer, including any earlier payer in this batch.
+// the ledger that will actually settle this order.
 fn recheck_mtc_uris(st: &AcmeGatewayState, item: &StagedMtcFinalizeItem) -> Result<(), String> {
     for uri in &item.final_uri_sans {
         authorize_identity_claim(&st.chain.identity_registry, uri, item.account_id, |host| {
@@ -46,111 +49,118 @@ fn recheck_mtc_uris(st: &AcmeGatewayState, item: &StagedMtcFinalizeItem) -> Resu
     Ok(())
 }
 
-fn settle_single_staged_mtc_item(
+/// Settles every order in one block with one fee record per order, whoever pays for it.
+/// All or nothing: on error the ledger is unchanged and no order was settled.
+fn settle_mtc_block(
     st: &mut AcmeGatewayState,
-    item: &StagedMtcFinalizeItem,
+    items: &[&StagedMtcFinalizeItem],
 ) -> Result<(), String> {
-    recheck_mtc_uris(st, item)?;
     let target_height = st.chain.next_block_height()?;
-    let expires_at = target_height + item.validity_blocks;
-    let log_no = st
-        .chain
-        .cert_registry
-        .mtc_logs
-        .current_log_number(item.mtc_track);
-    let index = st
-        .chain
-        .cert_registry
-        .mtc_logs
-        .current_log(item.mtc_track)
-        .tree_size();
-    let serial_u64 = encode_mtc_serial(log_no, index)?;
-    let serial_be = serial_u64.to_be_bytes().to_vec();
-    let smt_key = cert_smt_key(
-        &mtc_issuer_ski_20(&item.mtc_track.ca_id(QTN_DEFAULT_PEN)),
-        &serial_be,
-    );
-    let rec = CtCertRecord {
-        serial_bytes: ByteBuf::from(serial_be),
-        subject_dn: item.subject_dn.clone(),
-        spki_sha256: ByteArray::new(item.spki_sha256),
-        logged_at_height: target_height,
-        updated_at_height: target_height,
-        expires_at_height: expires_at,
-        status: CertLifecycleStatus::Active,
-        expires_at_unix_secs: item.na_unix,
-    };
-    let superseded_mtc_serials: Vec<Vec<u8>> = item
-        .final_uri_sans
-        .iter()
-        .filter_map(|uri| {
-            st.chain
-                .identity_registry
-                .get(uri)
-                .and_then(|reg| st.chain.cert_registry.records.get(&*reg.record_key))
-                .map(|r| r.serial_bytes.to_vec())
-        })
-        .collect();
-    let mut ops: Vec<SystemOp> = item
-        .final_uri_sans
-        .iter()
-        .map(|uri| SystemOp::SupersedeIdentity {
-            height: target_height,
-            revocation_utc: item.finalize_utc.clone(),
-            identity_uri: uri.clone(),
-        })
-        .collect();
-    ops.push(SystemOp::AppendMtcLogEntry {
-        track: item.mtc_track,
-        expected_log_number: log_no,
-        expected_index: index,
-        entry_tls: ByteBuf::from(item.entry_tls.clone()),
-        record_key: ByteArray::new(smt_key),
-        height: target_height,
-        record: rec,
-        owner: item.account_id,
-    });
-    ops.extend(
-        item.csr_domains
+    let mut next = BTreeMap::new();
+    for track in [MtcCaTrack::TrackAPublicWebPki, MtcCaTrack::TrackBSovereignAgent] {
+        let log = st.chain.cert_registry.mtc_logs.current_log(track);
+        next.insert(track, (log.log_number, log.tree_size()));
+    }
+    let mut fees = Vec::with_capacity(items.len());
+    let mut ops = Vec::with_capacity(items.len() * 3);
+    let mut assigned = Vec::with_capacity(items.len());
+    let mut superseded: Vec<Vec<u8>> = Vec::new();
+    let mut seen_uris = BTreeSet::new();
+    for item in items {
+        recheck_mtc_uris(st, item)?;
+        let bound: BTreeSet<String> = item
+            .csr_domains
             .iter()
-            .map(|d| format!("dns:{}", d))
+            .map(|d| format!("dns:{d}"))
             .chain(item.final_uri_sans.iter().cloned())
-            .map(|uri| SystemOp::BindIdentity {
-                record_key: ByteArray::new(smt_key),
+            .collect();
+        // Two orders for one URI settle in separate blocks, so the later one supersedes a sealed one.
+        if bound.iter().any(|uri| seen_uris.contains(uri)) {
+            return Err("DUPLICATE_URI_IN_MICROBATCH".into());
+        }
+        let (log_no, next_index) = next.get_mut(&item.mtc_track).expect("both tracks present");
+        let (log_no, index) = (*log_no, *next_index);
+        *next_index += 1;
+        let serial_u64 = encode_mtc_serial(log_no, index)?;
+        let serial_be = serial_u64.to_be_bytes().to_vec();
+        let smt_key = cert_smt_key(
+            &mtc_issuer_ski_20(&item.mtc_track.ca_id(QTN_DEFAULT_PEN)),
+            &serial_be,
+        );
+        for uri in &item.final_uri_sans {
+            superseded.extend(
+                st.chain
+                    .identity_registry
+                    .get(uri)
+                    .and_then(|reg| st.chain.cert_registry.records.get(&*reg.record_key))
+                    .map(|r| r.serial_bytes.to_vec()),
+            );
+            ops.push(SystemOp::SupersedeIdentity {
                 height: target_height,
-                owner: item.account_id,
-                identity_uri: uri,
-            }),
-    );
-    let (blk, fee_rcpt) = st.chain.settle_gateway_operation(
-        GATEWAY_PROPOSER_ACCOUNT,
-        GatewayOperation {
+                revocation_utc: item.finalize_utc.clone(),
+                identity_uri: uri.clone(),
+            });
+        }
+        ops.push(SystemOp::AppendMtcLogEntry {
+            track: item.mtc_track,
+            expected_log_number: log_no,
+            expected_index: index,
+            entry_tls: ByteBuf::from(item.entry_tls.clone()),
+            record_key: ByteArray::new(smt_key),
+            height: target_height,
+            record: CtCertRecord {
+                serial_bytes: ByteBuf::from(serial_be),
+                subject_dn: item.subject_dn.clone(),
+                spki_sha256: ByteArray::new(item.spki_sha256),
+                logged_at_height: target_height,
+                updated_at_height: target_height,
+                expires_at_height: target_height + item.validity_blocks,
+                status: CertLifecycleStatus::Active,
+                expires_at_unix_secs: item.na_unix,
+            },
+            owner: item.account_id,
+        });
+        ops.extend(bound.iter().map(|uri| SystemOp::BindIdentity {
+            record_key: ByteArray::new(smt_key),
+            height: target_height,
+            owner: item.account_id,
+            identity_uri: uri.clone(),
+        }));
+        seen_uris.extend(bound);
+        let (sponsor_account, sponsor_id) = item.sponsor.clone().unzip();
+        fees.push(GatewayFeeRecord {
             payer_account: item.account_id,
-            sponsor: item.sponsor.clone(),
+            sponsor_account,
+            sponsor_id,
             gas_cost: item.finalize_gas,
             note: format!(
                 "acme-finalize-mtc:{}:{}",
                 item.profile_name,
                 item.ord_domains.join(",")
             ),
-            ops,
-            at_height: Some(target_height),
-        },
+        });
+        assigned.push((log_no, index, serial_u64));
+    }
+
+    let (blk, receipts) = st.chain.settle_gateway_fees(
+        GATEWAY_PROPOSER_ACCOUNT,
+        fees,
+        ops,
+        Some(target_height),
     )?;
     st.certify_smt_root(blk.height, blk.state_root);
-    for old_s in superseded_mtc_serials {
-        st.note_revoked_cert_serial(&old_s);
+    for serial in superseded {
+        st.note_revoked_cert_serial(&serial);
     }
     st.sync_block_header_snapshot();
-    let cert_id = st.random_id("cert");
-    let fee_rcpt_json = serde_json::to_string(&fee_rcpt).unwrap_or_else(|_| "{}".into());
-    st.pending_settled_mtc_orders.insert(
-        item.order_id.clone(),
-        SettledMtcOrderProgress {
+    for ((item, (log_number, index, serial_u64)), receipt) in
+        items.iter().zip(assigned).zip(receipts)
+    {
+        let progress = SettledMtcOrderProgress {
             order_id: item.order_id.clone(),
-            cert_id,
+            cert_id: st.random_id("cert"),
             track: item.mtc_track,
-            log_number: log_no,
+            log_number,
             index,
             serial_u64,
             tbs_entry_der: ByteBuf::from(item.tbs_entry_der.clone()),
@@ -158,263 +168,140 @@ fn settle_single_staged_mtc_item(
             subject_pk: ByteArray::new(item.subject_pk),
             not_before_unix: item.nb_unix,
             not_after_unix: item.na_unix,
-            fee_receipt_json: fee_rcpt_json,
-        },
-    );
-    if let Some(ord_mut) = st.orders.get_mut(&item.order_id) {
-        ord_mut.status = "processing".into();
+            fee_receipt_json: serde_json::to_string(&receipt).unwrap_or_else(|_| "{}".into()),
+        };
+        st.pending_settled_mtc_orders
+            .insert(item.order_id.clone(), progress);
+        if let Some(order) = st.orders.get_mut(&item.order_id) {
+            order.status = "processing".into();
+        }
+        st.mark_wal_order(&item.order_id);
+        st.mark_wal_pending_mtc_upsert(&item.order_id);
     }
-    st.mark_wal_order(&item.order_id);
-    st.mark_wal_pending_mtc_upsert(&item.order_id);
     Ok(())
 }
 
-// Attribute prepaid Gas in arrival order, as for sequential settlements at the block rate.
-fn mtc_order_receipt(
-    batch: &GatewayFeeReceipt,
-    prepaid_left: &mut u64,
-    gas: u64,
-) -> GatewayFeeReceipt {
-    let prepaid = gas.min(*prepaid_left);
-    *prepaid_left -= prepaid;
-    let minted = gas - prepaid;
-    GatewayFeeReceipt {
-        gas_consumed: gas,
-        gas_minted: minted,
-        total_burned_uqtn: minted
-            .checked_mul(batch.gas_mint_rate_uqtn)
-            .expect("individual burn is bounded by the settled batch burn"),
-        ..batch.clone()
-    }
-}
-
-#[test]
-fn mtc_sponsored_receipts_partition_the_batch_burn() {
-    let batch = GatewayFeeReceipt {
-        payer_account: AccountId::GATEWAY_PROPOSER,
-        sponsored: true,
-        sponsor_id: Some("sponsor".into()),
-        gas_consumed: 9,
-        gas_minted: 5,
-        gas_mint_rate_uqtn: 10,
-        total_burned_uqtn: 50,
-        block_height: 1,
-    };
-    let mut prepaid = batch.gas_consumed - batch.gas_minted;
-    let receipts = [2, 5, 2].map(|cost| mtc_order_receipt(&batch, &mut prepaid, cost));
-    assert_eq!(receipts.each_ref().map(|r| r.gas_minted), [0, 3, 2]);
-    assert_eq!(
-        receipts.iter().map(|r| r.total_burned_uqtn).sum::<u64>(),
-        batch.total_burned_uqtn
-    );
-}
-
-/// Settles a group of `>= 2` concurrent MTC finalize items sharing the SAME `(payer_account, sponsor)`
-/// into **ONE finalized block** (`1` `43-of-64` consensus signature, `1` group-commit `append.wal`
-/// frame), falling back to individual settlement if the combined block fails (`P1`).
-fn settle_payer_group_mtc_items(
+/// Settles `items` in as few blocks as possible. A block that fails is split in half and
+/// retried, so an unfunded or conflicting order fails alone while the others still share blocks.
+fn settle_mtc_items(
     st: &mut AcmeGatewayState,
-    group: &[&StagedMtcFinalizeItem],
+    items: &[&StagedMtcFinalizeItem],
 ) -> Vec<Result<(), String>> {
-    if group.len() == 1 {
-        let res = settle_single_staged_mtc_item(st, group[0]);
-        if res.is_err() && !st.pending_settled_mtc_orders.contains_key(&group[0].order_id) {
-            if let Some(ord_mut) = st.orders.get_mut(&group[0].order_id) {
-                if ord_mut.status == "processing" {
-                    ord_mut.status = "ready".into();
-                    st.mark_wal_order(&group[0].order_id);
-                }
-            }
-        }
-        return vec![res];
-    }
-
-    let combined_try = (|| -> Result<Vec<(u16, u64, u64)>, String> {
-        let target_height = st.chain.next_block_height()?;
-        let mut next_idx_a = st
-            .chain
-            .cert_registry
-            .mtc_logs
-            .current_log(MtcCaTrack::TrackAPublicWebPki)
-            .tree_size();
-        let mut next_idx_b = st
-            .chain
-            .cert_registry
-            .mtc_logs
-            .current_log(MtcCaTrack::TrackBSovereignAgent)
-            .tree_size();
-        let log_a = st
-            .chain
-            .cert_registry
-            .mtc_logs
-            .current_log_number(MtcCaTrack::TrackAPublicWebPki);
-        let log_b = st
-            .chain
-            .cert_registry
-            .mtc_logs
-            .current_log_number(MtcCaTrack::TrackBSovereignAgent);
-
-        let mut total_gas = 0u64;
-        let mut combined_ops = Vec::with_capacity(group.len() * 3);
-        let mut assigned = Vec::with_capacity(group.len());
-        let mut superseded_all: Vec<Vec<u8>> = Vec::new();
-        let mut seen_uris_in_batch = BTreeSet::new();
-
-        for item in group {
-            recheck_mtc_uris(st, item)?;
-            total_gas = total_gas
-                .checked_add(item.finalize_gas)
-                .ok_or("BATCH_GAS_OVERFLOW")?;
-            if total_gas > MAX_BLOCK_GAS {
-                return Err("BATCH_EXCEEDS_MAX_BLOCK_GAS".into());
-            }
-            let (log_no, index) = match item.mtc_track {
-                MtcCaTrack::TrackAPublicWebPki => {
-                    let i = next_idx_a;
-                    next_idx_a += 1;
-                    (log_a, i)
-                }
-                MtcCaTrack::TrackBSovereignAgent => {
-                    let i = next_idx_b;
-                    next_idx_b += 1;
-                    (log_b, i)
-                }
-            };
-            let serial_u64 = encode_mtc_serial(log_no, index)?;
-            let serial_be = serial_u64.to_be_bytes().to_vec();
-            let smt_key = cert_smt_key(
-                &mtc_issuer_ski_20(&item.mtc_track.ca_id(QTN_DEFAULT_PEN)),
-                &serial_be,
-            );
-            let expires_at = target_height + item.validity_blocks;
-            let rec = CtCertRecord {
-                serial_bytes: ByteBuf::from(serial_be),
-                subject_dn: item.subject_dn.clone(),
-                spki_sha256: ByteArray::new(item.spki_sha256),
-                logged_at_height: target_height,
-                updated_at_height: target_height,
-                expires_at_height: expires_at,
-                status: CertLifecycleStatus::Active,
-                expires_at_unix_secs: item.na_unix,
-            };
-            for uri in &item.final_uri_sans {
-                if !seen_uris_in_batch.insert(uri.clone()) {
-                    return Err("DUPLICATE_URI_IN_MICROBATCH".into());
-                }
-                if let Some(old_s) = st
-                    .chain
-                    .identity_registry
-                    .get(uri)
-                    .and_then(|reg| st.chain.cert_registry.records.get(&*reg.record_key))
-                    .map(|r| r.serial_bytes.to_vec())
-                {
-                    superseded_all.push(old_s);
-                }
-                combined_ops.push(SystemOp::SupersedeIdentity {
-                    height: target_height,
-                    revocation_utc: item.finalize_utc.clone(),
-                    identity_uri: uri.clone(),
-                });
-            }
-            combined_ops.push(SystemOp::AppendMtcLogEntry {
-                track: item.mtc_track,
-                expected_log_number: log_no,
-                expected_index: index,
-                entry_tls: ByteBuf::from(item.entry_tls.clone()),
-                record_key: ByteArray::new(smt_key),
-                height: target_height,
-                record: rec,
-                owner: item.account_id,
-            });
-            for uri in item
-                .csr_domains
-                .iter()
-                .map(|d| format!("dns:{}", d))
-                .chain(item.final_uri_sans.iter().cloned())
-            {
-                if uri.starts_with("dns:") && !seen_uris_in_batch.insert(uri.clone()) {
-                    return Err("DUPLICATE_DNS_URI_IN_MICROBATCH".into());
-                }
-                combined_ops.push(SystemOp::BindIdentity {
-                    record_key: ByteArray::new(smt_key),
-                    height: target_height,
-                    owner: item.account_id,
-                    identity_uri: uri,
-                });
-            }
-            assigned.push((log_no, index, serial_u64));
-        }
-
-        let first = group[0];
-        let (blk, batch_rcpt) = st.chain.settle_gateway_operation(
-            GATEWAY_PROPOSER_ACCOUNT,
-            GatewayOperation {
-                payer_account: first.account_id,
-                sponsor: first.sponsor.clone(),
-                gas_cost: total_gas,
-                note: format!("acme-finalize-mtc-batch:n={}", group.len()),
-                ops: combined_ops,
-                at_height: Some(target_height),
-            },
-        )?;
-        st.certify_smt_root(blk.height, blk.state_root);
-        for old_s in superseded_all {
-            st.note_revoked_cert_serial(&old_s);
-        }
-        st.sync_block_header_snapshot();
-
-        let mut prepaid_left = batch_rcpt.gas_consumed - batch_rcpt.gas_minted;
-        for (item, (log_no, index, serial_u64)) in group.iter().zip(assigned.iter().copied()) {
-            let per_item_rcpt =
-                mtc_order_receipt(&batch_rcpt, &mut prepaid_left, item.finalize_gas);
-            let fee_rcpt_json =
-                serde_json::to_string(&per_item_rcpt).unwrap_or_else(|_| "{}".into());
-            let cert_id = st.random_id("cert");
-            st.pending_settled_mtc_orders.insert(
-                item.order_id.clone(),
-                SettledMtcOrderProgress {
-                    order_id: item.order_id.clone(),
-                    cert_id,
-                    track: item.mtc_track,
-                    log_number: log_no,
-                    index,
-                    serial_u64,
-                    tbs_entry_der: ByteBuf::from(item.tbs_entry_der.clone()),
-                    spki_der: ByteBuf::from(item.spki_der.clone()),
-                    subject_pk: ByteArray::new(item.subject_pk),
-                    not_before_unix: item.nb_unix,
-                    not_after_unix: item.na_unix,
-                    fee_receipt_json: fee_rcpt_json,
-                },
-            );
-            if let Some(ord_mut) = st.orders.get_mut(&item.order_id) {
-                ord_mut.status = "processing".into();
-            }
-            st.mark_wal_order(&item.order_id);
-            st.mark_wal_pending_mtc_upsert(&item.order_id);
-        }
-        Ok(assigned)
-    })();
-
-    if combined_try.is_ok() {
-        return vec![Ok(()); group.len()];
-    }
-
-    // Automatic per-item isolation fallback so one invalid/unfunded order never fails siblings!
-    let mut results = Vec::with_capacity(group.len());
-    for item in group {
-        let r = settle_single_staged_mtc_item(st, item);
-        if r.is_err() && !st.pending_settled_mtc_orders.contains_key(&item.order_id) {
-            if let Some(ord_mut) = st.orders.get_mut(&item.order_id) {
-                if ord_mut.status == "processing" {
-                    ord_mut.status = "ready".into();
+    let err = match settle_mtc_block(st, items) {
+        Ok(()) => return vec![Ok(()); items.len()],
+        Err(e) => e,
+    };
+    if let [item] = items {
+        if !st.pending_settled_mtc_orders.contains_key(&item.order_id) {
+            if let Some(order) = st.orders.get_mut(&item.order_id) {
+                if order.status == "processing" {
+                    order.status = "ready".into();
                     st.mark_wal_order(&item.order_id);
                 }
             }
         }
-        results.push(r);
+        return vec![Err(err)];
     }
+    let (left, right) = items.split_at(items.len() / 2);
+    let mut results = settle_mtc_items(st, left);
+    results.extend(settle_mtc_items(st, right));
     results
+}
+
+#[test]
+fn unfunded_order_fails_alone_in_a_shared_block() {
+    let (_, shared) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19999, 0, false);
+    let mut st = shared.lock().unwrap();
+    let now = unix_now_secs();
+    let track = MtcCaTrack::TrackAPublicWebPki;
+    let mut open = |n: u8, gas: u64| {
+        let id = AccountId::from_bytes([n; 16]);
+        st.chain
+            .register_passkey_account(
+                id,
+                PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
+                    cred_id: format!("c{n}"),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: vec![n; PK_BYTES].into(),
+                },
+                true,
+                0,
+                0,
+            )
+            .unwrap();
+        st.chain.accounts.get_mut(&id).unwrap().minted_gas = gas;
+        st.chain.total_gas_supply += gas;
+        id
+    };
+    let payers: Vec<AccountId> = (0..8).map(|n| open(0x40 + n, if n == 5 { 0 } else { 9 })).collect();
+    let items: Vec<StagedMtcFinalizeItem> = payers
+        .iter()
+        .enumerate()
+        .map(|(n, &account_id)| {
+            let domain = format!("payer{n}.example");
+            let nb_unix = now - 60;
+            let na_unix = nb_unix + 7 * 86_400 - 1;
+            let tbs = TbsCertLogEntryParams {
+                issuer_ca_id: track.ca_id(QTN_DEFAULT_PEN),
+                track,
+                not_before_unix: nb_unix,
+                not_after_unix: na_unix,
+                common_name: domain.clone(),
+                dns_sans: vec![domain.clone()],
+                ip_sans: Vec::new(),
+                uri_sans: Vec::new(),
+                email_sans: Vec::new(),
+                spki_alg_tlv: DER_ALG_ID_ML_DSA_65.to_vec(),
+                spki_sha256: [n as u8; 32],
+                subject_key_id: None,
+                authority_key_id: None,
+                aia_ca_issuers_url: None,
+            }
+            .encode_entry()
+            .unwrap();
+            StagedMtcFinalizeItem {
+                order_id: format!("order{n}"),
+                account_id,
+                sponsor: None,
+                finalize_gas: 5,
+                profile_name: "mtc".into(),
+                ord_domains: vec![domain.clone()],
+                csr_domains: vec![domain.clone()],
+                final_uri_sans: Vec::new(),
+                subject_dn: format!("CN={domain}"),
+                mtc_track: track,
+                validity_blocks: 7 * 86_400 / 2,
+                nb_unix,
+                na_unix,
+                finalize_utc: "20261224000000Z".into(),
+                tbs_entry_der: tbs.to_der_sequence(),
+                entry_tls: MtcLogEntry::new_tbs_cert(tbs).encode().unwrap(),
+                spki_der: Vec::new(),
+                spki_sha256: [n as u8; 32],
+                subject_pk: [n as u8; PK_BYTES],
+                outcome: Default::default(),
+            }
+        })
+        .collect();
+    let refs: Vec<&StagedMtcFinalizeItem> = items.iter().collect();
+    let height = st.chain.height;
+    let results = settle_mtc_items(&mut st, &refs);
+    for (n, result) in results.iter().enumerate() {
+        assert_eq!(result.is_ok(), n != 5, "order {n}: {result:?}");
+    }
+    // Halving isolates order 5: 0..4 share a block, 4 and 6..8 need one each.
+    assert_eq!(st.chain.height, height + 3);
+    assert_eq!(st.chain.cert_registry.mtc_logs.current_log(track).tree_size(), 7);
+    for (n, payer) in payers.iter().enumerate() {
+        let left = if n == 5 { 0 } else { 4 };
+        assert_eq!(st.chain.accounts[payer].total_gas(), left);
+        let receipt = st
+            .pending_settled_mtc_orders
+            .get(&format!("order{n}"))
+            .map(|p| serde_json::from_str::<GatewayFeeReceipt>(&p.fee_receipt_json).unwrap());
+        assert_eq!(receipt.map(|r| r.payer_account), (n != 5).then_some(*payer));
+    }
 }
 
 fn execute_mtc_microbatch_settlement<'a>(
@@ -427,17 +314,10 @@ fn execute_mtc_microbatch_settlement<'a>(
     if coord.active_workers.load(Ordering::SeqCst) <= 1
         && coord.queue.lock().unwrap().items.is_empty()
     {
-        let res = settle_single_staged_mtc_item(&mut st, &item);
+        let res = settle_mtc_items(&mut st, &[&item]).remove(0);
         if res.is_ok() {
             st.sync_mtc_http_view();
-            st.persist_snapshot();
-        } else if !st.pending_settled_mtc_orders.contains_key(&item.order_id) {
-            if let Some(ord_mut) = st.orders.get_mut(&item.order_id) {
-                if ord_mut.status == "processing" {
-                    ord_mut.status = "ready".into();
-                    st.mark_wal_order(&item.order_id);
-                }
-            }
+            st = persist_unlocked(shared_state, st);
         }
         return (st, res);
     }
@@ -461,7 +341,7 @@ fn execute_mtc_microbatch_settlement<'a>(
             let batch: Vec<StagedMtcFinalizeItem> = {
                 let mut q = coord.queue.lock().unwrap();
                 let deadline = Instant::now() + Duration::from_millis(2);
-                while q.items.len() < 64
+                while q.items.len() < MTC_MICROBATCH_MAX_ORDERS
                     && q.items.len() < coord.active_workers.load(Ordering::SeqCst)
                 {
                     let Some(rem) = deadline
@@ -481,40 +361,18 @@ fn execute_mtc_microbatch_settlement<'a>(
             };
 
             let mut st_batch = shared_state.lock().unwrap();
-            // Group items by `(account_id, sponsor)` preserving arrival order within each group.
-            let mut groups: Vec<(
-                (AccountId, Option<(AccountId, String)>),
-                Vec<usize>,
-            )> = Vec::new();
-            for (idx, it) in batch.iter().enumerate() {
-                let key = (it.account_id, it.sponsor.clone());
-                if let Some((_, indices)) = groups.iter_mut().find(|(k, _)| *k == key) {
-                    indices.push(idx);
-                } else {
-                    groups.push((key, vec![idx]));
-                }
-            }
-            let mut outcomes: Vec<Option<Result<(), String>>> = vec![None; batch.len()];
-            let mut settled_any = false;
-            for (_, indices) in groups {
-                let refs: Vec<&StagedMtcFinalizeItem> =
-                    indices.iter().map(|&i| &batch[i]).collect();
-                let group_res = settle_payer_group_mtc_items(&mut st_batch, &refs);
-                for (i, r) in indices.into_iter().zip(group_res) {
-                    if r.is_ok() {
-                        settled_any = true;
-                    }
-                    outcomes[i] = Some(r);
-                }
-            }
-            if settled_any {
+            let refs: Vec<&StagedMtcFinalizeItem> = batch.iter().collect();
+            let outcomes: Vec<Result<(), String>> = refs
+                .chunks(MTC_MICROBATCH_MAX_ORDERS)
+                .flat_map(|chunk| settle_mtc_items(&mut st_batch, chunk))
+                .collect();
+            if outcomes.iter().any(Result::is_ok) {
                 st_batch.sync_mtc_http_view();
-                st_batch.persist_snapshot();
+                st_batch = persist_unlocked(shared_state, st_batch);
             }
             drop(st_batch);
 
-            for (it, res_opt) in batch.into_iter().zip(outcomes) {
-                let res = res_opt.unwrap_or_else(|| Err("MICROBATCH_MISSING_OUTCOME".into()));
+            for (it, res) in batch.into_iter().zip(outcomes) {
                 let mut slot = it.outcome.0.lock().unwrap();
                 *slot = Some(res);
                 it.outcome.1.notify_all();
@@ -540,7 +398,7 @@ fn execute_mtc_microbatch_settlement<'a>(
 }
 
 pub(in crate::acme_server) fn finalize(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
     order_id: &str,
@@ -1381,7 +1239,7 @@ pub(in crate::acme_server) fn finalize(
     let ord_clone = ord_mut.clone();
     st.mark_wal_order(order_id);
     st.metrics_certs_issued += 1;
-    st.prune_expired_ephemeral_acme_state(unix_now_secs());
+    st.prune_ephemeral_acme_state_if_due(unix_now_secs());
     st.persist_snapshot();
 
     let mut resp = format_order_json(&st.base_url, &ord_clone);

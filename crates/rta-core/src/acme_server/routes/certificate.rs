@@ -1,7 +1,7 @@
 use super::*;
 
 pub(in crate::acme_server) fn renewal_info(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
@@ -58,7 +58,7 @@ pub(in crate::acme_server) fn renewal_info(
 }
 
 pub(in crate::acme_server) fn fetch(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
     cert_rest: &str,
@@ -92,7 +92,7 @@ pub(in crate::acme_server) fn fetch(
 
     if is_landmark_req {
         let send_landmark_problem =
-            |stream: &mut TcpStream,
+            |stream: &mut ResponseBuf,
              st: &mut AcmeGatewayState,
              status: u16,
              err_type: &str,
@@ -348,7 +348,7 @@ pub(in crate::acme_server) fn fetch(
 }
 
 pub(in crate::acme_server) fn revoke(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {

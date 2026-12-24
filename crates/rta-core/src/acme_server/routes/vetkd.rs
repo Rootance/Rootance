@@ -1,7 +1,7 @@
 use super::*;
 
 pub(in crate::acme_server) fn keys(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
@@ -114,7 +114,7 @@ pub(in crate::acme_server) fn keys(
 }
 
 pub(in crate::acme_server) fn mpk(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
     let body = {
@@ -134,7 +134,7 @@ pub(in crate::acme_server) fn mpk(
 }
 
 pub(in crate::acme_server) fn derive(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
@@ -1041,7 +1041,7 @@ fn execute_standalone_vetkd_job(
 }
 
 pub(in crate::acme_server) fn derive_status(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {

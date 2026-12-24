@@ -1,7 +1,7 @@
 use super::*;
 
 pub(in crate::acme_server) fn status(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
     let st = shared_state.lock().unwrap();
@@ -157,7 +157,7 @@ pub(in crate::acme_server) fn status(
 }
 
 pub(in crate::acme_server) fn reserve_votes(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
     let st = shared_state.lock().unwrap();
@@ -191,7 +191,7 @@ pub(in crate::acme_server) fn reserve_votes(
 }
 
 pub(in crate::acme_server) fn app(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
@@ -214,7 +214,7 @@ pub(in crate::acme_server) fn app(
         };
         let mut paths = Vec::with_capacity(keys.len());
         for key in keys {
-            let proof = crate::state_delta::prove_standalone_v8_state_key(&idx.kv_map, &key);
+            let proof = idx.tree.prove(&key);
             paths.push(
                 cbor2::to_canonical_vec(&proof)
                     .map_err(|e| (500, e.to_string()))?
@@ -254,7 +254,7 @@ pub(in crate::acme_server) fn app(
 }
 
 pub(in crate::acme_server) fn state_proof(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
@@ -286,7 +286,7 @@ pub(in crate::acme_server) fn state_proof(
 }
 
 pub(in crate::acme_server) fn account_proof(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
@@ -314,7 +314,7 @@ pub(in crate::acme_server) fn account_proof(
 }
 
 pub(in crate::acme_server) fn account(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
@@ -347,7 +347,7 @@ pub(in crate::acme_server) fn account(
 }
 
 pub(in crate::acme_server) fn blocks(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
@@ -382,7 +382,7 @@ pub(in crate::acme_server) fn blocks(
 }
 
 pub(in crate::acme_server) fn block(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
@@ -400,7 +400,7 @@ pub(in crate::acme_server) fn block(
             v["body"] = json!({
                 "blockEntropyHex": hex::encode(full.block_entropy),
                 "systemOps": full.system_ops,
-                "gatewayFee": full.gateway_fee,
+                "gatewayFees": full.gateway_fees,
                 "txs": full.txs,
             });
         }
@@ -419,7 +419,7 @@ pub(in crate::acme_server) fn block(
 }
 
 pub(in crate::acme_server) fn receipt(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
@@ -452,7 +452,7 @@ pub(in crate::acme_server) fn receipt(
 }
 
 pub(in crate::acme_server) fn audit_smt(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
     let st = shared_state.lock().unwrap();
@@ -492,7 +492,7 @@ pub(in crate::acme_server) fn audit_smt(
 }
 
 pub(in crate::acme_server) fn faucet(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
@@ -646,7 +646,7 @@ fn assemble_registered_mtc(st: &AcmeGatewayState, id: &str) -> Option<Vec<u8>> {
 }
 
 pub(in crate::acme_server) fn submit(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {

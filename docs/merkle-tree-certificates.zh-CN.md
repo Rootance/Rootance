@@ -103,7 +103,9 @@ $$\text{serial} = (\text{log\_number} \ll 48) \;\mid\; \text{leaf\_index} \quad 
 
 发布检查点时，验证者根据前后树大小重算覆盖区间，分别核验整树和每个非空覆盖子树的 CA 与独立镜像会签。各组签名按共签者 ID 严格升序排列。覆盖子树的签名时间戳为零，空区间不得附签名。整树见证时间与 CA 时间最多相差 300 秒。
 
-- **确定性跨代轮换与按代退休**。代际轮换（`SystemOp::RotateMtcLog`、`POST /pki/mtc/{track}/rotate-log`）与过期代际清理（`SystemOp::PruneExpiredMtcLogs`、`POST /pki/mtc/{track}/prune-expired`）均作为确定性区块系统操作执行，确保全网节点与历史区块重放算出完全一致的 `ct_mmb_root`。在旧代次（`log_number < current_log_number`）排空存续期内，其有效 Landmark 继续汇总发布在 `cosigners.json` 中，链上锚定包含证明可通过 `?log=<log_number>` 查询，`0 Gas` 紧急吊销保持立即可用。Track A 最长 47 天，Track B 最长 90 天；旧代次在 `now_unix > max_not_after_unix` 后才可退休，物理瓦片目录仅在区块终局提交后异步清扫以保障投机回滚安全。
+- **确定性跨代轮换与按代退休**。代际轮换（`SystemOp::RotateMtcLog`、`POST /pki/mtc/{track}/rotate-log`）与过期代际清理（`SystemOp::PruneExpiredMtcLogs`、`POST /pki/mtc/{track}/prune-expired`）均作为确定性区块系统操作执行，确保全网节点与历史区块重放算出完全一致的 `ct_mmb_root`。在旧代次（`log_number < current_log_number`）排空存续期内，其有效 Landmark 继续汇总发布在 `cosigners.json` 中，链上锚定包含证明可通过 `?log=<log_number>` 查询，`0 Gas` 紧急吊销保持立即可用。Track A 最长 47 天，Track B 最长 90 天；单机网关默认在日志的首个地标发布 30 天后轮换，且要等全部条目都被地标覆盖（可用 `--mtc-max-log-age-days`、`--mtc-max-log-entries` 调整）。旧代次在最后一张证书过期 7 天后才可退休，给曾经离线的监控方和时钟偏慢的验证器留出时间；物理瓦片目录仅在区块终局提交后异步清扫以保障投机回滚安全。
+
+- **共用区块与检查点**。几乎同时 finalize 的订单共用一个区块、一次日志追加和一组共签，付费账户不同也可以合并。某个订单扣费失败时，只有它自己失败。条目尚未落盘时，网关不会为其签署检查点：如果重启后丢了这些条目，镜像会拒绝之后的所有检查点。
 
 ### 4.3 RFC 9925 无签名 MTC CA 信任锚与滚动序列号窗口
 

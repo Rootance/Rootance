@@ -1,7 +1,7 @@
 use super::*;
 
 pub(in crate::acme_server) fn create(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
@@ -212,7 +212,7 @@ pub(in crate::acme_server) fn create(
 }
 
 pub(in crate::acme_server) fn authorization(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
     authz_id: &str,
@@ -287,7 +287,7 @@ pub(in crate::acme_server) fn authorization(
 }
 
 pub(in crate::acme_server) fn challenge(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
     chall_id: &str,
@@ -702,7 +702,7 @@ pub(in crate::acme_server) fn challenge(
 }
 
 pub(in crate::acme_server) fn lookup(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
     order_id: &str,

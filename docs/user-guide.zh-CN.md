@@ -264,7 +264,9 @@ rta-cli gov reveal "${trust[@]}" "${proposal[@]}" --url "$URL" --key relay.json 
 | `--data-dir <PATH>`          | 内存模式                     | 开启原子 CBOR 持久化（`state.cbor`、`devnet_keys.cbor`、`vaults/{root,ica,mirrors}/`、`wal/replica-*.wal`） |
 | `--sponsor-eab <KID:SECRET>` | 无                           | 注册 HS256 Sponsor EAB 密钥（可重复传入）                                                                   |
 | `--operator-token <TOKEN>`   | 无（未开启 `--dev` 时禁用）  | 运维鉴权 Bearer Token（`Authorization: Bearer <TOKEN>`），保护 `POST /pki/mtc/advance-landmark`（未授权返回 `401`/`403`） |
-| `--mtc-landmark-interval-secs <SECS>` | `0`（关闭）         | 可选后台周期性自动推进 MTC 地标的间隔秒数                                                                   |
+| `--mtc-landmark-interval-secs <SECS>` | `3600`              | 发布新 MTC 地标的间隔秒数（`0` 表示关闭，日志自动轮换也随之关闭）                                           |
+| `--mtc-max-log-age-days <DAYS>` | `30`                      | 当前 MTC 日志的首个地标发布满这么多天后启用新日志（`0` 表示不按时间轮换）。旧日志在最后一张证书过期 7 天后整体删除 |
+| `--mtc-max-log-entries <N>`  | `0`（不限）                  | 当前 MTC 日志达到这么多条目后启用新日志                                                                     |
 | `--dev`                      | 关闭                         | **仅限本机开发**：等价于 `--loopback-http01 --enable-faucet --auto-fund --devnet-sponsor`                   |
 | `--loopback-http01`          | 关闭                         | 对**任意域名**都向 `127.0.0.1:<http01-port>` 发起 HTTP-01 校验（仅限本机测试）                               |
 | `--http01-port <PORT>`       | `18881`                      | 回环 HTTP-01 测试端口                                                                                       |

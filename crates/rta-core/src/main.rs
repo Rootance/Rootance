@@ -669,6 +669,9 @@ SERVE OPTIONS (secure defaults: public-DNS HTTP-01 + SSRF guard, no faucet, no g
   --dns-resolver <IP:PORT>      dns-01 TXT challenges + RFC 8659 CAA checks via this resolver
                                 (CAA default in public mode: first nameserver in /etc/resolv.conf)
   --data-dir <PATH>             Enable atomic CBOR persistence (state.cbor, devnet_keys.cbor, wal/*.wal)
+  --mtc-landmark-interval-secs <SECS>  Promote MTC landmarks this often (default: 3600; 0 = off)
+  --mtc-max-log-age-days <DAYS> Start a new MTC log this long after its first landmark (default: 30; 0 = off)
+  --mtc-max-log-entries <N>     Start a new MTC log at this many entries (default: 0 = off)
   --sponsor-eab <KID:SECRET>    Register an RFC 8555 EAB HMAC-SHA256 sponsor (repeatable)
 
 LOCAL DEVELOPMENT ONLY (never on a network-reachable node; all single-host Root/ICA & vetKD keys derive from genesis_seed):
@@ -773,6 +776,21 @@ fn parse_serve_config(args: &[String]) -> Result<GatewayConfig, String> {
                 cfg.mtc_landmark_interval_secs = s
                     .parse()
                     .map_err(|_| format!("invalid --mtc-landmark-interval-secs '{}'", s))?;
+            }
+            "--mtc-max-log-entries" | "--mtc-max-log-age-days" => {
+                let flag = args[i].clone();
+                i += 1;
+                let value = args.get(i).ok_or_else(|| format!("{flag} requires <N>"))?;
+                let value: u64 = value
+                    .parse()
+                    .map_err(|_| format!("invalid {flag} '{value}'"))?;
+                if flag == "--mtc-max-log-entries" {
+                    cfg.mtc_max_entries_per_generation = value;
+                } else {
+                    cfg.mtc_max_generation_age_secs = value
+                        .checked_mul(86_400)
+                        .ok_or_else(|| format!("invalid {flag} '{value}'"))?;
+                }
             }
             "--help" | "-h" => {
                 print_usage();

@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
 /// Bumped for Stage 3 MTC high-throughput `IssuedMtcCertMeta` `subject_pk` RAM offload (`ByteBuf`) and incremental `GWL2` delta WAL.
-pub const STORAGE_SCHEMA_VERSION: u32 = 44;
+pub const STORAGE_SCHEMA_VERSION: u32 = 45;
 
 /// `<data_dir>/devnet_keys.cbor` (encoded via `stable_codec::DevnetKeystoreRepr`).
 #[derive(Clone, Debug, PartialEq, Eq)]

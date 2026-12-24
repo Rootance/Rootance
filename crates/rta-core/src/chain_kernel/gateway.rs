@@ -57,6 +57,23 @@ pub struct GatewayOperation {
     pub at_height: Option<u64>,
 }
 
+impl GatewayOperation {
+    fn into_fee(self) -> (GatewayFeeRecord, Vec<SystemOp>, Option<u64>) {
+        let (sponsor_account, sponsor_id) = self.sponsor.unzip();
+        let fee = GatewayFeeRecord {
+            payer_account: self.payer_account,
+            sponsor_account,
+            sponsor_id,
+            gas_cost: self.gas_cost,
+            note: self.note,
+        };
+        (fee, self.ops, self.at_height)
+    }
+}
+
+/// Most fees one gateway-operation block may carry.
+pub const MAX_GATEWAY_FEES_PER_BLOCK: usize = 128;
+
 impl Chain {
     /// Direct kernel helper performing a strict 100%-burn pure-BME `QTN -> Gas` conversion
     /// (`payer` permanently burns `gas_amount * mint_rate_uqtn` `uQTN` to credit `recipient.minted_gas`).
@@ -381,29 +398,34 @@ impl Chain {
         proposer_account: AccountId,
         op: GatewayOperation,
     ) -> Result<(FinalizedPublicBlock, GatewayFeeReceipt), String> {
-        let (sponsor_account, sponsor_id) = match op.sponsor {
-            Some((a, id)) => (Some(a), Some(id)),
-            None => (None, None),
-        };
-        let fee = GatewayFeeRecord {
-            payer_account: op.payer_account,
-            sponsor_account,
-            sponsor_id,
-            gas_cost: op.gas_cost,
-            note: op.note,
-        };
-        if op.ops.is_empty() {
-            return self.execute_fee_block(proposer_account, fee, op.at_height, None);
+        let (fee, ops, at_height) = op.into_fee();
+        let (blk, mut receipts) =
+            self.settle_gateway_fees(proposer_account, vec![fee], ops, at_height)?;
+        Ok((blk, receipts.remove(0)))
+    }
+
+    /// Settles several fees, each with its own payer or sponsor, and their operations in ONE
+    /// block. All or nothing: one failing fee or operation rolls the whole batch back. Receipts
+    /// follow the order of `fees`, which is also the charging order.
+    pub fn settle_gateway_fees(
+        &mut self,
+        proposer_account: AccountId,
+        fees: Vec<GatewayFeeRecord>,
+        ops: Vec<SystemOp>,
+        at_height: Option<u64>,
+    ) -> Result<(FinalizedPublicBlock, Vec<GatewayFeeReceipt>), String> {
+        if ops.is_empty() {
+            return self.execute_fee_block(proposer_account, fees, at_height, None);
         }
         // Cheap pre-checks before touching the ledger.
-        self.check_next_block_slot(op.at_height)?;
-        let undo = LedgerUndo::capture(self, &op.ops);
-        let batch_defer = op.ops.len() > 1;
+        self.check_next_block_slot(at_height)?;
+        let undo = LedgerUndo::capture(self, &ops);
+        let batch_defer = ops.len() > 1;
         if batch_defer {
             self.cert_registry.mtc_logs.begin_deferred_disk_sync();
         }
         let mut res = Ok(());
-        for sys_op in op.ops {
+        for sys_op in ops {
             res = self.apply_system_op(sys_op);
             if res.is_err() {
                 break;
@@ -416,7 +438,7 @@ impl Chain {
                 self.cert_registry.mtc_logs.abort_deferred_disk_sync();
             }
         }
-        let out = res.and_then(|_| self.execute_fee_block(proposer_account, fee, op.at_height, None));
+        let out = res.and_then(|_| self.execute_fee_block(proposer_account, fees, at_height, None));
         if out.is_err() {
             undo.restore(self);
         }
@@ -477,19 +499,19 @@ impl Chain {
         }
     }
 
-    /// Settles a gateway fee in its own block (live: `replay = None`; replay: inputs from the
+    /// Settles gateway fees in their own block (live: `replay = None`; replay: inputs from the
     /// recorded block).
     pub(super) fn execute_fee_block(
         &mut self,
         proposer_account: AccountId,
-        fee: GatewayFeeRecord,
+        fees: Vec<GatewayFeeRecord>,
         at_height: Option<u64>,
         replay: Option<&FinalizedPublicBlock>,
-    ) -> Result<(FinalizedPublicBlock, GatewayFeeReceipt), String> {
-        let (inputs, receipt) =
-            self.stage_fee_block(proposer_account, fee, at_height, replay, None)?;
+    ) -> Result<(FinalizedPublicBlock, Vec<GatewayFeeReceipt>), String> {
+        let (inputs, receipts) =
+            self.stage_fee_block(proposer_account, fees, at_height, replay, None)?;
         let blk = self.seal_block(inputs, replay)?;
-        Ok((blk, receipt))
+        Ok((blk, receipts))
     }
 
     /// Shared by live standalone fee settlement and canonical replay. Replay
@@ -497,17 +519,25 @@ impl Chain {
     pub(super) fn stage_fee_block(
         &mut self,
         proposer_account: AccountId,
-        fee: GatewayFeeRecord,
+        fees: Vec<GatewayFeeRecord>,
         at_height: Option<u64>,
         replay: Option<&FinalizedPublicBlock>,
         mut dirty: Option<&mut DirtyStateTracker>,
-    ) -> Result<(BlockSealInputs, GatewayFeeReceipt), String> {
+    ) -> Result<(BlockSealInputs, Vec<GatewayFeeReceipt>), String> {
         if replay.is_none() {
             self.check_unjournaled_mutation_before_step();
         }
-        let payer_account = fee.payer_account;
-        let sponsor = fee.sponsor();
-        let gas_cost = fee.gas_cost;
+        if fees.is_empty() || fees.len() > MAX_GATEWAY_FEES_PER_BLOCK {
+            return Err(format!(
+                "GATEWAY_FEE_COUNT_INVALID: {} fees, a block carries 1 to {}",
+                fees.len(),
+                MAX_GATEWAY_FEES_PER_BLOCK
+            ));
+        }
+        let total_gas = fees
+            .iter()
+            .try_fold(0u64, |sum, fee| sum.checked_add(fee.gas_cost))
+            .ok_or("block gas overflow")?;
         let (new_height, timestamp_unix_ms, mut block_entropy) =
             self.next_block_slot(at_height, replay)?;
         let (effective_slot, emission_slots) = if self.genesis_unix_ms > 0 {
@@ -523,10 +553,10 @@ impl Chain {
         } else {
             (new_height, emission_slots(self.height, new_height))
         };
-        if gas_cost > MAX_BLOCK_GAS {
+        if total_gas > MAX_BLOCK_GAS {
             return Err(format!(
-                "BLOCK_GAS_LIMIT_EXCEEDED: operation costs {} Gas > block cap {} Gas",
-                gas_cost, MAX_BLOCK_GAS
+                "BLOCK_GAS_LIMIT_EXCEEDED: operations cost {} Gas > block cap {} Gas",
+                total_gas, MAX_BLOCK_GAS
             ));
         }
         let prev_block_hash = self
@@ -576,8 +606,14 @@ impl Chain {
         let active_rate = staged_gas_rate.mint_rate_uqtn;
         let active_reserve = staged_gas_rate.reserve_rate_uqtn;
 
-        let (gas_minted, gas_mint_burned_uqtn, sponsored, sponsor_id, billed_acct) =
-            if let Some((sponsor_acct_id, sid)) = sponsor {
+        let mut gas_minted = 0u64;
+        let mut gas_mint_burned_uqtn = 0u64;
+        let mut receipts = Vec::with_capacity(fees.len());
+        for fee in &fees {
+            let payer_account = fee.payer_account;
+            let gas_cost = fee.gas_cost;
+            let sponsor = fee.sponsor();
+            let (minted, burned, sponsored, sponsor_id, billed_acct) = if let Some((sponsor_acct_id, sid)) = sponsor {
                 if sponsor_acct_id.is_system_reserved() {
                     return Err(
                         "ACCOUNT_ID_SYSTEM_RESERVED: sponsor account cannot be a system pool".into(),
@@ -662,6 +698,23 @@ impl Chain {
                 }
                 (0, 0, false, None, payer_account)
             };
+            gas_minted = gas_minted
+                .checked_add(minted)
+                .ok_or("block gas minted overflow")?;
+            gas_mint_burned_uqtn = gas_mint_burned_uqtn
+                .checked_add(burned)
+                .ok_or("block gas burn overflow")?;
+            receipts.push(GatewayFeeReceipt {
+                payer_account: billed_acct,
+                sponsored,
+                sponsor_id,
+                gas_consumed: gas_cost,
+                gas_minted: minted,
+                gas_mint_rate_uqtn: active_rate,
+                total_burned_uqtn: burned,
+                block_height: new_height,
+            });
+        }
 
         // E-RoT five-pool PoS split (35 / 40 / 15 / 7 / 3) + 30d EMA burn recycling + 5% insurance
         // cap auto-burn + staking reward distribution.
@@ -690,7 +743,7 @@ impl Chain {
             .ok_or("cumulative gas minted overflow")?;
         let new_cum_gas_consumed = self
             .cumulative_gas_consumed
-            .checked_add(gas_cost)
+            .checked_add(total_gas)
             .ok_or("cumulative gas consumed overflow")?;
 
         let (randao_reveal, next_randao_commit, next_fast_beacon) =
@@ -775,7 +828,10 @@ impl Chain {
         });
 
         let economic_epoch = effective_slot / EPOCH_BLOCKS;
-        let note = fee.note.clone();
+        let note = match fees.as_slice() {
+            [fee] => fee.note.clone(),
+            _ => format!("gateway-fees:{}", fees.len()),
+        };
         let inputs = BlockSealInputs {
             canonical_header_digest: None,
             proposer_account,
@@ -784,11 +840,11 @@ impl Chain {
             timestamp_unix_ms,
             prev_block_hash,
             txs: Vec::new(),
-            gateway_fee: Some(fee),
+            gateway_fees: fees,
             block_entropy,
             delivered_receipts: Vec::new(),
             gas_minted,
-            gas_consumed: gas_cost,
+            gas_consumed: total_gas,
             gas_refunded: 0,
             gas_mint_burned_uqtn,
             gas_mint_rate_uqtn: active_rate,
@@ -799,16 +855,6 @@ impl Chain {
             next_randao_commit,
             note,
         };
-        let receipt = GatewayFeeReceipt {
-            payer_account: billed_acct,
-            sponsored,
-            sponsor_id,
-            gas_consumed: gas_cost,
-            gas_minted,
-            gas_mint_rate_uqtn: active_rate,
-            total_burned_uqtn: gas_mint_burned_uqtn,
-            block_height: new_height,
-        };
-        Ok((inputs, receipt))
+        Ok((inputs, receipts))
     }
 }

@@ -28,6 +28,7 @@ pub mod stable_codec;
 pub mod stash;
 pub mod stake;
 pub mod state_delta;
+pub mod state_tree;
 pub mod storage;
 pub mod system_ops;
 pub mod threshold;

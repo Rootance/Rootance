@@ -167,6 +167,14 @@ impl MtcTiledIssuanceLog {
             tail_entries.push(v.into());
         }
 
+        // Older checkpoints only save a mirror round trip for orders that were being finished, so
+        // the latest one is all a restart needs.
+        let recent_checkpoints = meta
+            .latest_checkpoint
+            .iter()
+            .cloned()
+            .map(Arc::new)
+            .collect();
         let mut out = Self {
             ca_id: meta.ca_id,
             track: meta.track,
@@ -192,7 +200,7 @@ impl MtcTiledIssuanceLog {
             deferred_wal_start_index: None,
             deferred_wal_max_na: 0,
             deferred_wal_entries: Vec::new(),
-            recent_checkpoints: meta.recent_checkpoints.into_iter().map(Arc::new).collect(),
+            recent_checkpoints,
             landmarks: Arc::new(meta.landmarks),
             log_dir: Some(log_dir.clone()),
             frontier_only: false,
@@ -437,10 +445,7 @@ impl MtcTiledIssuanceLog {
             self.checkpoint_bodies = Default::default();
         }
         self.recent_checkpoints.retain(|cp| cp.tree_size <= target_size);
-        if self.log_dir.is_some() {
-            self.persist_checkpoint_and_compact_wal(0, false, true)?;
-        }
-        Ok(())
+        self.persist_checkpoint_and_truncate_wal(0, false, true, true)
     }
 
     pub(super) fn collect_all_entry_wires_up_to(&self, limit: u64) -> Result<Vec<Vec<u8>>, String> {
@@ -635,34 +640,42 @@ impl MtcTiledIssuanceLog {
         self.max_not_after_unix = self.max_not_after_unix.max(batch_max_na);
 
         if ensure_sealed_on_disk {
-            if let Some(ref dir) = self.log_dir {
-                for (lvl, t_idx, tile) in &newly_sealed_hashes {
-                    let rel = format_c2sp_hash_tile_path(*lvl, *t_idx, None);
-                    let path = dir.join(&rel);
-                    if !path.exists() {
-                        let mut bytes = Vec::with_capacity(MTC_FULL_TILE_BYTES);
-                        for h in tile.iter() {
-                            bytes.extend_from_slice(h);
-                        }
-                        write_immutable_tile_no_dir_sync(&path, &bytes, &self.fsync_ops)?;
-                    }
-                    cleanup_sealed_partial_dir(dir, &rel);
-                    self.disk_cache
-                        .insert_hash_tile(*lvl, *t_idx, Arc::clone(tile));
-                }
-                for (b_idx, bundle) in &newly_sealed_entries {
-                    let rel = format_c2sp_entry_bundle_path(*b_idx, None);
-                    let path = dir.join(&rel);
-                    if !path.exists() {
-                        write_immutable_tile_no_dir_sync(&path, bundle, &self.fsync_ops)?;
-                    }
-                    cleanup_sealed_partial_dir(dir, &rel);
-                    self.disk_cache
-                        .insert_entry_tile(*b_idx, Arc::clone(bundle));
-                }
-            }
+            self.write_sealed_tiles(&newly_sealed_hashes, &newly_sealed_entries, true)?;
         }
         Ok((newly_sealed_hashes, newly_sealed_entries))
+    }
+
+    /// Durably writes newly sealed tiles and drops the partial tiles they replace. WAL replay sets
+    /// `keep_identical`, because most of the tiles it seals again are already on disk.
+    fn write_sealed_tiles(
+        &self,
+        hashes: &[(u8, u64, Arc<[[u8; 32]; MTC_TILE_WIDTH]>)],
+        entries: &[(u64, Arc<Vec<u8>>)],
+        keep_identical: bool,
+    ) -> Result<(), String> {
+        let Some(ref dir) = self.log_dir else {
+            return Ok(());
+        };
+        let mut written = Vec::new();
+        let mut write = |rel: &str, bytes: &[u8]| -> Result<(), String> {
+            let path = dir.join(rel);
+            // A file of the same name may be left over from entries that were rolled back.
+            if !keep_identical || !fs::read(&path).is_ok_and(|old| old == bytes) {
+                write_immutable_tile_no_dir_sync(&path, bytes, &self.fsync_ops)?;
+                written.push(path);
+            }
+            cleanup_sealed_partial_dir(dir, rel);
+            Ok(())
+        };
+        for (lvl, idx, tile) in hashes {
+            write(&format_c2sp_hash_tile_path(*lvl, *idx, None), tile.as_flattened())?;
+            self.disk_cache.insert_hash_tile(*lvl, *idx, Arc::clone(tile));
+        }
+        for (idx, bundle) in entries {
+            write(&format_c2sp_entry_bundle_path(*idx, None), bundle)?;
+            self.disk_cache.insert_entry_tile(*idx, Arc::clone(bundle));
+        }
+        sync_tile_dirs(dir, &written, &self.fsync_ops)
     }
 
     /// Captures an `O(1)` in-memory / WAL undo snapshot of this log generation (`R2-MT-01`),
@@ -712,25 +725,8 @@ impl MtcTiledIssuanceLog {
                 batch_max_na,
                 false,
             )?;
-            if let Some(ref dir) = self.log_dir {
-                // 1. Write any newly sealed full 256-item immutable tiles (only crosses boundary once per 256 entries)
-                //    and garbage-collect any superseded `.p/` partial directory (`MT-04`):
-                for (lvl, t_idx, tile) in sealed_h {
-                    let rel = format_c2sp_hash_tile_path(lvl, t_idx, None);
-                    let mut bytes = Vec::with_capacity(MTC_FULL_TILE_BYTES);
-                    for h in tile.iter() {
-                        bytes.extend_from_slice(h);
-                    }
-                    write_immutable_tile_no_dir_sync(&dir.join(&rel), &bytes, &self.fsync_ops)?;
-                    cleanup_sealed_partial_dir(dir, &rel);
-                    self.disk_cache.insert_hash_tile(lvl, t_idx, tile);
-                }
-                for (b_idx, bundle) in sealed_e {
-                    let rel = format_c2sp_entry_bundle_path(b_idx, None);
-                    write_immutable_tile_no_dir_sync(&dir.join(&rel), &bundle, &self.fsync_ops)?;
-                    cleanup_sealed_partial_dir(dir, &rel);
-                    self.disk_cache.insert_entry_tile(b_idx, bundle);
-                }
+            if self.log_dir.is_some() {
+                self.write_sealed_tiles(&sealed_h, &sealed_e, false)?;
                 // The node already journals these exact entries in the pre-QMDB
                 // barrier. Standalone callers still require the local WAL.
                 if journaled {
@@ -1766,6 +1762,21 @@ impl MtcTiledIssuanceLog {
         require_checkpoint_note_meta: bool,
         write_landmarks: bool,
     ) -> Result<(), String> {
+        self.persist_checkpoint_and_truncate_wal(
+            now_unix,
+            require_checkpoint_note_meta,
+            write_landmarks,
+            false,
+        )
+    }
+
+    fn persist_checkpoint_and_truncate_wal(
+        &self,
+        now_unix: u64,
+        require_checkpoint_note_meta: bool,
+        write_landmarks: bool,
+        sync_wal_truncation: bool,
+    ) -> Result<(), String> {
         let Some(ref dir) = self.log_dir else {
             return Ok(());
         };
@@ -1788,34 +1799,22 @@ impl MtcTiledIssuanceLog {
                 .iter()
                 .map(|wire| ByteBuf::from(wire.as_ref()))
                 .collect(),
-            recent_checkpoints: self
-                .recent_checkpoints
-                .iter()
-                .map(|cp| (**cp).clone())
-                .collect(),
         };
         let meta_cbor = cbor2::to_canonical_vec(&meta)
             .map_err(|e| format!("ENCODE_LOG_META_CBOR_FAILED: {e}"))?;
 
-        // `P2`: Fsync each modified file once before atomic rename, skip rewriting `landmarks`
-        // when unchanged (`write_landmarks == false`), and fsync the parent directory ONCE!
+        // `landmarks` and `checkpoint` are exports of `meta.cbor` for static file servers. Nothing
+        // reads them back, and reconciling with the ledger at startup writes them again, so only
+        // `meta.cbor` and the directory are synced (`P2`).
         if write_landmarks || !dir.join("landmarks").exists() {
             let lm_text = self.landmarks.encode_c2sp_landmarks_text(now_unix);
-            write_immutable_tile_no_dir_sync(
-                &dir.join("landmarks"),
-                lm_text.as_bytes(),
-                &self.fsync_ops,
-            )?;
+            write_derived_file(&dir.join("landmarks"), lm_text.as_bytes())?;
         }
 
         if let Some(ref cp) = self.latest_checkpoint {
             if cp.has_complete_note_meta() || require_checkpoint_note_meta {
                 let cp_text = cp.to_c2sp_checkpoint_text()?;
-                write_immutable_tile_no_dir_sync(
-                    &dir.join("checkpoint"),
-                    cp_text.as_bytes(),
-                    &self.fsync_ops,
-                )?;
+                write_derived_file(&dir.join("checkpoint"), cp_text.as_bytes())?;
             }
         }
 
@@ -1833,9 +1832,13 @@ impl MtcTiledIssuanceLog {
                 .truncate(true)
                 .open(&wal_path)
                 .map_err(|e| format!("TRUNCATE_MTC_WAL_FAILED: {e}"))?;
-            f.sync_data()
-                .map_err(|e| format!("FSYNC_TRUNCATED_MTC_WAL_FAILED: {e}"))?;
-            self.fsync_ops.fetch_add(1, AtomicOrdering::Relaxed);
+            // Replay skips frames that `meta.cbor` already covers, so only a rollback has to make
+            // sure that the old frames are gone.
+            if sync_wal_truncation {
+                f.sync_data()
+                    .map_err(|e| format!("FSYNC_TRUNCATED_MTC_WAL_FAILED: {e}"))?;
+                self.fsync_ops.fetch_add(1, AtomicOrdering::Relaxed);
+            }
         }
         Ok(())
     }

@@ -47,9 +47,9 @@ fn test_fast_plane_43_of_64_128bit_pq_ntt_and_tamper_resistance() {
             v8_key,
             crate::state_delta::encode_cert_value(&smt_key, &persisted).unwrap(),
         );
-        let root = crate::state_delta::compute_standalone_v8_state_root(&kv_map);
-        let crate::state_delta::V8StateProof::Inclusion(v8_cert_proof) =
-            crate::state_delta::prove_standalone_v8_state_key(&kv_map, &v8_key)
+        let tree: crate::state_delta::StateTree = kv_map.clone().into_iter().collect();
+        let root = tree.root();
+        let crate::state_delta::V8StateProof::Inclusion(v8_cert_proof) = tree.prove(&v8_key)
         else {
             panic!("expected V8 inclusion proof");
         };

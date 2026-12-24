@@ -1035,7 +1035,7 @@ impl Chain {
             timestamp_unix_ms,
             prev_block_hash,
             txs: applied_txs,
-            gateway_fee: None,
+            gateway_fees: Vec::new(),
             block_entropy,
             delivered_receipts: delivered,
             gas_minted: amounts.gas_minted,

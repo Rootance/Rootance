@@ -2565,6 +2565,14 @@ fn test_stage3_microbatch_finalize_keepalive_gwl2_delta_wal_and_spki_offload() {
     );
     assert_eq!(code, 200, "{}", String::from_utf8_lossy(&reply));
     let expected_state_root = shared_st.lock().unwrap().chain.v8_state_root();
+    let published = |st: &crate::acme_server::AcmeGatewayState| {
+        let logs = &st.chain.cert_registry.mtc_logs;
+        let log = logs.current_log(MtcCaTrack::TrackAPublicWebPki);
+        (log.latest_checkpoint.clone(), log.landmarks.records.clone())
+    };
+    let expected_published = published(&shared_st.lock().unwrap());
+    assert!(expected_published.0.is_some());
+    assert_eq!(expected_published.1.len(), 2);
     gw_handle.stop();
     drop(shared_st);
     let bytes = std::fs::read(&wal).unwrap();
@@ -2581,6 +2589,8 @@ fn test_stage3_microbatch_finalize_keepalive_gwl2_delta_wal_and_spki_offload() {
     );
     {
         let st = shared_st2.lock().unwrap();
+        // Replay grew the log back from the older snapshot, and published it again.
+        assert_eq!(published(&st), expected_published);
         assert_eq!(st.issued_mtc_certs.len(), 7);
         assert_eq!(
             st.issued_mtc_certs["onchain-8001000000000000"]
@@ -2650,7 +2660,7 @@ fn review_mtc_stage1_to_3_regressions() {
 
     // 1. `open_and_reconcile_disk_anchor` MUST drop extra future generations on disk when rolling
     //    back to an older `state.cbor` anchor so `historical_generations_digest()` stays exact,
-    //    and `disk_anchor_fingerprint()` MUST reflect `checkpoint_note_meta` updates.
+    //    and an in-memory anchor MUST reflect `checkpoint_note_meta` updates.
     {
         let mtc_dir = tmp_root.join("reconcile_tiles");
         let mut store = MtcDualTrackTiledStore::open_or_init(&mtc_dir, QTN_DEFAULT_PEN).unwrap();
@@ -2682,7 +2692,7 @@ fn review_mtc_stage1_to_3_regressions() {
         assert_eq!(rolled_back.historical_generations_digest(), [0u8; 32]);
         assert_eq!(rolled_back.ct_commitment_root(), expected_root_gen1);
 
-        // Verify `disk_anchor_fingerprint` changes when `checkpoint_note_meta` changes.
+        // Verify the anchor of an in-memory store changes when `checkpoint_note_meta` changes.
         let mut mem_store = MtcDualTrackTiledStore::new_in_memory(QTN_DEFAULT_PEN);
         let ca_id = MtcCaTrack::TrackAPublicWebPki.ca_id(QTN_DEFAULT_PEN);
         let cp = crate::mtc_plants::tiled_log::MtcCheckpoint {
@@ -2710,7 +2720,7 @@ fn review_mtc_stage1_to_3_regressions() {
         mem_store
             .current_log_mut(MtcCaTrack::TrackAPublicWebPki)
             .record_published_checkpoint(cp);
-        let fp_before = mem_store.disk_anchor_fingerprint();
+        let fp_before = mem_store.to_disk_anchor_bytes().unwrap();
         mem_store
             .current_log_mut(MtcCaTrack::TrackAPublicWebPki)
             .latest_checkpoint
@@ -2723,10 +2733,10 @@ fn review_mtc_stage1_to_3_regressions() {
                 1_750_000_000,
             )
             .unwrap();
-        let fp_after = mem_store.disk_anchor_fingerprint();
+        let fp_after = mem_store.to_disk_anchor_bytes().unwrap();
         assert_ne!(
             fp_before, fp_after,
-            "disk_anchor_fingerprint must change when checkpoint_note_meta is updated"
+            "the anchor must change when checkpoint_note_meta is updated"
         );
     }
 

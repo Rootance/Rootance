@@ -335,8 +335,8 @@ sequenceDiagram
 | `QTN-RANDAO-SEED-V1\|` / `QTN-RANDAO-SECRET-V1\|` / `QTN-RANDAO-COMMIT-V1\|` | 验证者无状态种子 `RANDAO` 派生与哈希承诺校验 |
 | `QTN-FAST-BEACON-V1\|` / `QTN-STRONG-BEACON-V1\|` / `QTN-RANDOM-TAPE-V1\|` | 逐块 `FastBeacon`、按轮次终局确认的 `StrongBeacon` 与 `derive_onchain_randomness` 派生 |
 | `QTN-VETKD-PUBLIC-TPK-SEED-V1\|` | 确定性公开 `RLWE-2048` 传输密钥对 `derive_public_transport_keypair` |
-| `QTN-STATE-ROOT-V8\|` | 单机状态根域标签（绑定 `(leaf_count, merkle_root)`） |
-| `QTN-STATE-LEAF-V8\|` / `QTN-STATE-NODE-V8\|` | 单机二叉 Merkle 叶子与内部节点域标签（`state_delta.rs`） |
+| `QTN-STATE-ROOT-V9-EMPTY\|` | 单机空状态的状态根 |
+| `QTN-STATE-LEAF-V9\|` / `QTN-STATE-NODE-V9\|` | 单机状态树叶子与分支节点域标签（`state_tree.rs`） |
 | `QTN-PASSKEY-TX-V5\|` | `SignedPasskeyTx::signing_digest()` |
 | `QTN-COSE-TX-V5\|` | `SignedPasskeyTx` `COSE_Sign1` `external_aad` |
 | `QTN-SYSTEM-OP-V7\|` | `SystemOp::digest()`（网关执行的系统操作） |

@@ -618,6 +618,33 @@ fn build_or_restore_genesis_registry(
     })
 }
 
+/// Serves `GET /mtc/*` to the local mirror daemons on a listener separate from public traffic.
+fn spawn_mirror_source_listener(
+    listener: TcpListener,
+    shared: std::sync::Weak<Mutex<AcmeGatewayState>>,
+    view: Arc<RwLock<MtcDualTrackTiledStore>>,
+    stop: Arc<AtomicBool>,
+) {
+    let active = Arc::new(());
+    thread::spawn(move || {
+        for conn in listener.incoming() {
+            if stop.load(Ordering::SeqCst) || shared.strong_count() == 0 {
+                break;
+            }
+            let Ok(stream) = conn else { continue };
+            if Arc::strong_count(&active) > MAX_MIRROR_CONCURRENT_CONNS {
+                continue;
+            }
+            let slot = Arc::clone(&active);
+            let (shared, view, stop) = (shared.clone(), Arc::clone(&view), Arc::clone(&stop));
+            thread::spawn(move || {
+                let _slot = slot;
+                handle_http_connection(stream, shared, view, stop, HttpScope::MirrorSource);
+            });
+        }
+    });
+}
+
 /// Launches the full `v0.5.0` Unified ACME v2 + Isolated Root (`11-of-16`) & ICA (`9-of-13`)
 /// P2P Replica Clusters + Chain RPC (`T01`, `T02`).
 ///
@@ -1246,6 +1273,7 @@ pub fn start_gateway_with_config(
     // Connect to configured external independent Mirror Cosigner services or spawn 2 isolated
     // TCP/HTTP Mirror Cosigner daemons with OS-CSPRNG `0o600` vaults (`M02`, `M03`, `MT-05..08`):
     let mut spawned_mirror_handles = Vec::new();
+    let mut mirror_source_listener = None;
     let mtc_mirrors: Vec<ExternalMirrorCosignerEndpoint> = if !config.external_mtc_mirrors.is_empty() {
         config.external_mtc_mirrors.clone()
     } else {
@@ -1253,6 +1281,12 @@ pub fn start_gateway_with_config(
         pinned_ca_pks.insert(MtcCaTrack::TrackAPublicWebPki, mtc_track_a_ca_pk);
         pinned_ca_pks.insert(MtcCaTrack::TrackBSovereignAgent, mtc_track_b_ca_pk);
         let mut eps = Vec::with_capacity(2);
+        // Local mirrors pull the log over their own listener. Public clients share the main
+        // listener's connection cap, so exhausting it must not also stop checkpoint cosigning.
+        let source = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("bind MTC mirror source listener: {e}"))?;
+        let source_addr = source.local_addr().map_err(|e| e.to_string())?;
+        mirror_source_listener = Some((source, source_addr));
         for (pen_m, org) in [
             (56_556u64, "eu-mirror-1.example"),
             (56_557u64, "us-mirror-1.example"),
@@ -1267,7 +1301,7 @@ pub fn start_gateway_with_config(
                 TrustAnchorId::from_arc_list(&[pen_m, 1])?,
                 org,
                 QTN_DEFAULT_PEN,
-                local_http_addr,
+                source_addr,
                 pinned_ca_pks.clone(),
             )?;
             eps.push(ep);
@@ -1349,8 +1383,9 @@ pub fn start_gateway_with_config(
         fail_next_mtc_post_settle_step: None,
         mtc_window_id: 1,
         cleaned_retired_generations: 0,
+        last_ephemeral_prune_unix: 0,
         mirror_in_flight: Default::default(),
-        mtc_checkpoint_singleflight: Arc::new((Mutex::new([false; 2]), std::sync::Condvar::new())),
+        mtc_checkpoint_singleflight: Default::default(),
         mtc_microbatch: Arc::new(MtcFinalizeBatchCoordinator::default()),
         mtc_revoked_serials: BTreeMap::new(),
         mtc_status_revision: 1,
@@ -1490,8 +1525,17 @@ pub fn start_gateway_with_config(
     let shutdown_handle = GatewayShutdownHandle {
         stop_flag: Arc::clone(&stop_flag),
         listen_addr: local_http_addr,
+        mirror_source_addr: mirror_source_listener.as_ref().map(|(_, addr)| *addr),
         mirror_daemons: spawned_mirror_handles,
     };
+    if let Some((listener, _)) = mirror_source_listener {
+        spawn_mirror_source_listener(
+            listener,
+            shared_srv.clone(),
+            Arc::clone(&view_srv),
+            Arc::clone(&stop_srv),
+        );
+    }
     shared.lock().unwrap().shutdown_handle = Some(shutdown_handle.clone());
 
     // `P3`: Pre-warmed HTTP/1.1 worker pool (`32` persistent workers -> 0 `pthread_create` churn
@@ -1521,7 +1565,13 @@ pub fn start_gateway_with_config(
             let _guard = ConnGuard(Arc::clone(&ctr));
             // A panicking request must not shrink the fixed pool.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                handle_http_connection(stream, st_weak.clone(), Arc::clone(&vw), Arc::clone(&stp))
+                handle_http_connection(
+                    stream,
+                    st_weak.clone(),
+                    Arc::clone(&vw),
+                    Arc::clone(&stp),
+                    HttpScope::Public,
+                )
             }));
         });
     }
@@ -1565,7 +1615,7 @@ pub fn start_gateway_with_config(
                             }
                         }
                         let _guard = ConnGuard(ctr);
-                        handle_http_connection(stream, st_weak, vw, stp);
+                        handle_http_connection(stream, st_weak, vw, stp, HttpScope::Public);
                     });
                 }
             }
@@ -1609,6 +1659,7 @@ pub fn start_gateway_with_config(
                 }
                 let now_unix = unix_now_secs();
                 let mut advanced_any = false;
+                st.prune_ephemeral_acme_state_if_due(now_unix);
                 for track in [
                     MtcCaTrack::TrackAPublicWebPki,
                     MtcCaTrack::TrackBSovereignAgent,
@@ -1679,16 +1730,10 @@ pub fn start_gateway_with_config(
                             advanced_any = true;
                         }
                     }
-                    let max_gen = st.config.mtc_max_entries_per_generation;
-                    if max_gen > 0 {
-                        let should_rotate = {
-                            let log = st.chain.cert_registry.mtc_logs.current_log(track);
-                            log.tree_size() >= max_gen
-                                && log.landmarks.latest_tree_size() >= log.tree_size()
-                        };
-                        if should_rotate && st.rotate_mtc_log_via_block(track).is_ok() {
-                            advanced_any = true;
-                        }
+                    if st.mtc_log_rotation_due(track, now_unix)
+                        && st.rotate_mtc_log_via_block(track).is_ok()
+                    {
+                        advanced_any = true;
                     }
                 }
                 if advanced_any {

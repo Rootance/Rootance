@@ -445,3 +445,86 @@ fn test_block_replay_reproduces_every_state_root_and_rejects_tampering() {
     let err = fresh_replica(no_journal).replay_block(&blocks[0], &pk).unwrap_err();
     assert!(!err.is_empty());
 }
+
+#[test]
+fn gateway_block_charges_every_payer_and_replays() {
+    use crate::stable_codec::{from_compact_slice, to_canonical_compact_vec};
+    use crate::system_ops::{GatewayFeeRecord, SystemOp};
+    let mut rng = ChaCha20Rng::seed_from_u64(0xfee5);
+    let (mut chain, _) = boot_test_sovereign_chain();
+    let proposer = AccountId::GATEWAY_PROPOSER;
+    let mut open = |gas: u64, liquid: u64| {
+        let (pk, sk) = keygen_ml_dsa_65(&mut rng);
+        let pk = pk.into_bytes();
+        let id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk, 0);
+        let opening = test_faucet_opening(&chain.chain_id, id, "pq", &pk, &sk, true);
+        chain
+            .apply_system_op(SystemOp::FaucetCredit {
+                account: id,
+                opening: Some(opening),
+                add_bond_uqtn: 0,
+                add_liquid_uqtn: liquid,
+                add_gas: gas,
+            })
+            .unwrap();
+        id
+    };
+    let prepaid = open(10, 0);
+    let customer = open(0, 0);
+    let sponsor = open(1, 50 * MICRO_QTN);
+    chain.produce_and_finalize_block(proposer, vec![]).unwrap();
+    let genesis = to_canonical_compact_vec(&chain.export_ledger_snapshot()).unwrap();
+
+    let fee = |payer, sponsor: Option<AccountId>, gas| GatewayFeeRecord {
+        payer_account: payer,
+        sponsor_account: sponsor,
+        sponsor_id: sponsor.map(|_| "sponsor".into()),
+        gas_cost: gas,
+        note: "order".into(),
+    };
+    // One payer that cannot pay leaves nobody charged.
+    let before = chain.v8_state_root();
+    let unfunded = vec![fee(prepaid, None, 2), fee(customer, None, 1)];
+    let err = chain
+        .settle_gateway_fees(proposer, unfunded, vec![], None)
+        .unwrap_err();
+    assert!(err.contains("INSUFFICIENT_GAS"), "{err}");
+    assert_eq!(chain.v8_state_root(), before);
+
+    let fees = vec![
+        fee(prepaid, None, 2),
+        fee(customer, Some(sponsor), 3),
+        fee(prepaid, None, 1),
+    ];
+    let (blk, receipts) = chain
+        .settle_gateway_fees(proposer, fees, vec![], None)
+        .unwrap();
+    let rate = blk.gas_mint_rate_uqtn;
+    assert_eq!((blk.gas_consumed, blk.gas_minted, blk.tx_count), (6, 2, 3));
+    assert_eq!(blk.gas_mint_burned_uqtn, 2 * rate);
+    let summary: Vec<_> = receipts
+        .iter()
+        .map(|r| (r.payer_account, r.gas_consumed, r.gas_minted, r.total_burned_uqtn))
+        .collect();
+    assert_eq!(
+        summary,
+        [(prepaid, 2, 0, 0), (sponsor, 3, 2, 2 * rate), (prepaid, 1, 0, 0)]
+    );
+    assert_eq!(chain.accounts[&prepaid].total_gas(), 7);
+    assert_eq!(chain.accounts[&sponsor].total_gas(), 0);
+
+    let restore = |chain: &mut crate::chain_kernel::Chain| {
+        chain
+            .restore_ledger_snapshot(from_compact_slice(&genesis).unwrap())
+            .unwrap();
+    };
+    restore(&mut chain);
+    let pk = chain.fast_consensus.pk.clone();
+    chain.replay_block(&blk, &pk).unwrap();
+    assert_eq!(chain.v8_state_root(), blk.state_root);
+    restore(&mut chain);
+    let mut moved = blk.clone();
+    moved.gateway_fees[1].gas_cost = 2;
+    moved.gateway_fees[2].gas_cost = 2;
+    assert!(chain.replay_block(&moved, &pk).is_err());
+}

@@ -1,7 +1,7 @@
 use super::*;
 
 pub(in crate::acme_server) fn credential(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
@@ -66,7 +66,7 @@ pub(in crate::acme_server) fn credential(
 }
 
 pub(in crate::acme_server) fn register(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
@@ -279,7 +279,7 @@ pub(in crate::acme_server) fn register(
 }
 
 pub(in crate::acme_server) fn revoke(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {

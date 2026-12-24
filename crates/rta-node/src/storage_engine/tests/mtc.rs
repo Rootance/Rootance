@@ -538,7 +538,7 @@ fn mtc_multi_generation_rotation_pruning_checkpoint_persistence_and_s07_ct_root_
         assert_eq!(store.rotate_mtc_log_durable(track_a).await.unwrap(), 2);
         assert_eq!(store.rotate_mtc_log_durable(track_a).await.unwrap(), 3);
         let pruned = store
-            .prune_expired_mtc_logs_durable(track_a, 1_750_200_000)
+            .prune_expired_mtc_logs_durable(track_a, 1_750_800_000)
             .await
             .unwrap();
         assert_eq!(pruned, vec![1, 2]);
@@ -1165,7 +1165,7 @@ fn stage2_simplex_rotate_and_prune_ops_and_draining_generation_anchored_proof() 
             .verify_against_ct_root(&draining_proof.anchor.ct_mmb_root)
             .is_err());
 
-        // Block 3: deterministic `SystemOp::PruneExpiredMtcLogs` retiring log 1 at `cutoff = 1_750_200_000`!
+        // Block 3: deterministic `SystemOp::PruneExpiredMtcLogs` retiring log 1 at `cutoff = 1_750_800_000`!
         let parent_aux = read_mtc_aux(store.try_head_meta_ref().unwrap())
             .unwrap()
             .unwrap();
@@ -1178,7 +1178,7 @@ fn stage2_simplex_rotate_and_prune_ops_and_draining_generation_anchored_proof() 
                 [0x63; 32],
                 vec![SystemOp::PruneExpiredMtcLogs {
                     track: track_a,
-                    cutoff_unix_secs: 1_750_200_000,
+                    cutoff_unix_secs: 1_750_800_000,
                     expected_pruned_logs: vec![1],
                     height: 3,
                 }],

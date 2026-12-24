@@ -335,8 +335,8 @@ sequenceDiagram
 | `QTN-RANDAO-SEED-V1\|` / `QTN-RANDAO-SECRET-V1\|` / `QTN-RANDAO-COMMIT-V1\|` | Validator stateless-seed `RANDAO` derivation & commitment verification |
 | `QTN-FAST-BEACON-V1\|` / `QTN-STRONG-BEACON-V1\|` / `QTN-RANDOM-TAPE-V1\|` | Per-block `FastBeacon`, round-finalized `StrongBeacon`, and `derive_onchain_randomness` |
 | `QTN-VETKD-PUBLIC-TPK-SEED-V1\|` | Deterministic public `RLWE-2048` transport keypair `derive_public_transport_keypair` |
-| `QTN-STATE-ROOT-V8\|` | Standalone state root binding `(leaf_count, merkle_root)` |
-| `QTN-STATE-LEAF-V8\|` / `QTN-STATE-NODE-V8\|` | Standalone binary Merkle leaf & internal node domain tags (`state_delta.rs`) |
+| `QTN-STATE-ROOT-V9-EMPTY\|` | Standalone state root of an empty state |
+| `QTN-STATE-LEAF-V9\|` / `QTN-STATE-NODE-V9\|` | Standalone state tree leaf & branch domain tags (`state_tree.rs`) |
 | `QTN-PASSKEY-TX-V5\|` | `SignedPasskeyTx::signing_digest()` |
 | `QTN-COSE-TX-V5\|` | `SignedPasskeyTx` `COSE_Sign1` `external_aad` |
 | `QTN-SYSTEM-OP-V7\|` | `SystemOp::digest()` (gateway-executed system operation) |

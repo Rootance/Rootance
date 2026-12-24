@@ -101,10 +101,10 @@ fn permanent_timelock_replays_from_canonical_gateway_block() {
     let expected_balance = chain.accounts[&payer].liquid_uqtn;
     chain.restore_ledger_snapshot(parent).unwrap();
     let mut tampered = stored.clone();
-    tampered.gateway_fee.as_mut().unwrap().gas_cost = 0;
+    tampered.gateway_fees[0].gas_cost = 0;
     assert!(chain.replay_canonical_block(&tampered, None).is_err());
     let (replayed, delta) = chain.replay_canonical_block(&stored, None).unwrap();
-    assert_eq!(replayed.gateway_fee, block.gateway_fee);
+    assert_eq!(replayed.gateway_fees, block.gateway_fees);
     assert_eq!(chain.v8_state_root(), block.state_root);
     assert_eq!(chain.header_log_frontier.root_hash(), expected_log);
     assert_eq!(chain.accounts[&payer].liquid_uqtn, expected_balance);

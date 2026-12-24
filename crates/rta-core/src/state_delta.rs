@@ -1660,6 +1660,36 @@ pub struct StateDelta {
 }
 
 impl StateDelta {
+    /// A delta that only rewrites the economics header.
+    pub(crate) fn empty(global_economics: GlobalEconomicsState) -> Self {
+        Self {
+            global_economics,
+            stake_rows: BTreeMap::new(),
+            app_rows: BTreeMap::new(),
+            accounts: BTreeMap::new(),
+            delegations: BTreeMap::new(),
+            reserve_rate_votes: BTreeMap::new(),
+            cert_states: BTreeMap::new(),
+            identities: BTreeMap::new(),
+            dacme_attestations: BTreeMap::new(),
+            l2_signers: BTreeMap::new(),
+            committee_epochs: BTreeMap::new(),
+            threshold_history: BTreeMap::new(),
+            new_fraud_slashes: BTreeSet::new(),
+            staking_rewards: BTreeMap::new(),
+            pending_syscalls: BTreeMap::new(),
+            completed_receipts: BTreeMap::new(),
+            pending_system_ops: BTreeMap::new(),
+            beacon_buffer: BTreeMap::new(),
+            beacon_entries: BTreeMap::new(),
+            vetkd_masters: BTreeMap::new(),
+            vetkd_directory: None,
+            appended_ct_records: Vec::new(),
+            appended_mtc_entries: Vec::new(),
+            mtc_lifecycle_ops: Vec::new(),
+        }
+    }
+
     pub(crate) fn validate_app_keys(&self) -> Result<(), String> {
         let g = &self.global_economics;
         use crate::qvsp::AppValue;
@@ -1903,272 +1933,10 @@ impl StateDelta {
 // Standalone Single-Host V8 State Commitment & Inclusion/Exclusion Proof
 // =============================================================================
 
-const STANDALONE_V8_EMPTY_ROOT_DOMAIN: &[u8] = b"QTN-STATE-ROOT-V8-EMPTY|";
-const STANDALONE_V8_ROOT_DOMAIN: &[u8] = b"QTN-STATE-ROOT-V8|";
-const STANDALONE_V8_LEAF_DOMAIN: &[u8] = b"QTN-STATE-LEAF-V8|";
-const STANDALONE_V8_NODE_DOMAIN: &[u8] = b"QTN-STATE-NODE-V8|";
-
-/// Binds `leaf_count` to the top Merkle root (`H("QTN-STATE-ROOT-V8|" || leaf_count || tree_root)`)
-/// so `V8LeafMerklePath::leaf_count` and `leaf_index` are strictly non-malleable (mirroring
-/// Commonware `bmt` root commitment).
-fn v8_final_root(leaf_count: u64, tree_root: &Hash256) -> Hash256 {
-    let mut h = Sha256::new();
-    h.update(STANDALONE_V8_ROOT_DOMAIN);
-    h.update(leaf_count.to_be_bytes());
-    h.update(tree_root);
-    h.finalize().into()
-}
-
-pub fn v8_kv_leaf_hash(key: &Hash256, value: &[u8]) -> Hash256 {
-    let mut h = Sha256::new();
-    h.update([0x00]);
-    h.update(STANDALONE_V8_LEAF_DOMAIN);
-    h.update(key);
-    h.update((value.len() as u64).to_be_bytes());
-    h.update(value);
-    h.finalize().into()
-}
-
-fn v8_node_hash(left: &Hash256, right: &Hash256) -> Hash256 {
-    let mut h = Sha256::new();
-    h.update([0x01]);
-    h.update(STANDALONE_V8_NODE_DOMAIN);
-    h.update(left);
-    h.update(right);
-    h.finalize().into()
-}
-
-/// Sibling step in a standalone V8 binary Merkle audit path.
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub struct V8MerkleStep {
-    #[cbor(key = 1)]
-    pub sibling: ByteArray<32>,
-    #[cbor(key = 2)]
-    pub sibling_is_left: bool,
-}
-
-/// Standalone V8 Merkle path authenticating a single `(key, value)` leaf at `leaf_index` out of
-/// `leaf_count` lexicographically sorted keys.
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub struct V8LeafMerklePath {
-    #[cbor(key = 1)]
-    pub key: ByteArray<32>,
-    #[cbor(key = 2)]
-    pub value: ByteBuf,
-    #[cbor(key = 3)]
-    pub leaf_index: u64,
-    #[cbor(key = 4)]
-    pub leaf_count: u64,
-    #[cbor(key = 5)]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub steps: Vec<V8MerkleStep>,
-}
-
-/// Verifiable V8 state proof over the unified `QTN-STATE-V8|<NS>|` keyspace (supports both
-/// inclusion of an active key-value pair and adjacent-key non-existence / exclusion!).
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub enum V8StateProof {
-    Inclusion(V8LeafMerklePath),
-    Exclusion {
-        /// Greatest active key strictly less than `queried_key` (`None` if `queried_key` precedes all active keys).
-        #[cbor(key = 1)]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        left_neighbor: Option<V8LeafMerklePath>,
-        /// Smallest active key strictly greater than `queried_key` (`None` if `queried_key` follows all active keys).
-        #[cbor(key = 2)]
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        right_neighbor: Option<V8LeafMerklePath>,
-    },
-}
-
-fn compute_levels(leaves: &[Hash256]) -> Vec<Vec<Hash256>> {
-    if leaves.is_empty() {
-        return Vec::new();
-    }
-    let mut levels = vec![leaves.to_vec()];
-    while levels.last().unwrap().len() > 1 {
-        let cur = levels.last().unwrap();
-        let mut next = Vec::with_capacity(cur.len().div_ceil(2));
-        for pair in cur.chunks(2) {
-            if pair.len() == 2 {
-                next.push(v8_node_hash(&pair[0], &pair[1]));
-            } else {
-                next.push(pair[0]);
-            }
-        }
-        levels.push(next);
-    }
-    levels
-}
-
-pub fn compute_standalone_v8_state_root(kv_map: &BTreeMap<Hash256, Vec<u8>>) -> Hash256 {
-    if kv_map.is_empty() {
-        return Sha256::digest(STANDALONE_V8_EMPTY_ROOT_DOMAIN).into();
-    }
-    let leaves: Vec<Hash256> = kv_map
-        .iter()
-        .map(|(k, v)| v8_kv_leaf_hash(k, v))
-        .collect();
-    let tree_root = compute_levels(&leaves).pop().unwrap()[0];
-    v8_final_root(kv_map.len() as u64, &tree_root)
-}
-
-fn build_leaf_path(
-    entries: &[(&Hash256, &Vec<u8>)],
-    levels: &[Vec<Hash256>],
-    mut idx: usize,
-) -> V8LeafMerklePath {
-    let (k, v) = entries[idx];
-    let leaf_index = idx as u64;
-    let leaf_count = entries.len() as u64;
-    let mut steps = Vec::with_capacity(levels.len().saturating_sub(1));
-    for level in &levels[..levels.len().saturating_sub(1)] {
-        let sib_idx = idx ^ 1;
-        if sib_idx < level.len() {
-            steps.push(V8MerkleStep {
-                sibling: ByteArray::new(level[sib_idx]),
-                sibling_is_left: sib_idx < idx,
-            });
-        }
-        idx /= 2;
-    }
-    V8LeafMerklePath {
-        key: ByteArray::new(*k),
-        value: ByteBuf::from((*v).clone()),
-        leaf_index,
-        leaf_count,
-        steps,
-    }
-}
-
-pub fn verify_v8_leaf_path(path: &V8LeafMerklePath, expected_root: &Hash256) -> bool {
-    if path.leaf_count == 0 || path.leaf_index >= path.leaf_count {
-        return false;
-    }
-    let mut idx = path.leaf_index;
-    let mut width = path.leaf_count;
-    let mut cur = v8_kv_leaf_hash(path.key.as_ref(), &path.value);
-    let mut steps = path.steps.iter();
-    while width > 1 {
-        let sib_idx = idx ^ 1;
-        if sib_idx < width {
-            let Some(step) = steps.next() else {
-                return false;
-            };
-            if step.sibling_is_left != (sib_idx < idx) {
-                return false;
-            }
-            cur = if step.sibling_is_left {
-                v8_node_hash(step.sibling.as_ref(), &cur)
-            } else {
-                v8_node_hash(&cur, step.sibling.as_ref())
-            };
-        }
-        idx /= 2;
-        width = width.div_ceil(2);
-    }
-    steps.next().is_none() && &v8_final_root(path.leaf_count, &cur) == expected_root
-}
-
-/// Generates either an `Inclusion` or adjacent-key `Exclusion` proof for `queried_key` against `kv_map`.
-pub fn prove_standalone_v8_state_key(
-    kv_map: &BTreeMap<Hash256, Vec<u8>>,
-    queried_key: &Hash256,
-) -> V8StateProof {
-    if kv_map.is_empty() {
-        return V8StateProof::Exclusion {
-            left_neighbor: None,
-            right_neighbor: None,
-        };
-    }
-    let entries: Vec<(&Hash256, &Vec<u8>)> = kv_map.iter().collect();
-    let leaves: Vec<Hash256> = entries
-        .iter()
-        .map(|(k, v)| v8_kv_leaf_hash(k, v))
-        .collect();
-    let levels = compute_levels(&leaves);
-    match entries.binary_search_by(|(k, _)| (*k).cmp(queried_key)) {
-        Ok(idx) => V8StateProof::Inclusion(build_leaf_path(&entries, &levels, idx)),
-        Err(ins_idx) => {
-            let left_neighbor = ins_idx
-                .checked_sub(1)
-                .map(|li| build_leaf_path(&entries, &levels, li));
-            let right_neighbor =
-                (ins_idx < entries.len()).then(|| build_leaf_path(&entries, &levels, ins_idx));
-            V8StateProof::Exclusion {
-                left_neighbor,
-                right_neighbor,
-            }
-        }
-    }
-}
-
-/// Verifies a standalone `V8StateProof` against `expected_root` and returns `Some(&value)` for a
-/// valid inclusion proof, `None` for a valid exclusion proof, or `Err` if forged/malformed.
-pub fn verify_standalone_v8_state_proof<'a>(
-    proof: &'a V8StateProof,
-    queried_key: &Hash256,
-    expected_root: &Hash256,
-) -> Result<Option<&'a [u8]>, String> {
-    match proof {
-        V8StateProof::Inclusion(path) => {
-            if path.key.as_ref() != queried_key {
-                return Err("V8_STATE_PROOF_INVALID: inclusion key does not match queried key".into());
-            }
-            if !verify_v8_leaf_path(path, expected_root) {
-                return Err("V8_STATE_PROOF_INVALID: Merkle path does not reach state_root".into());
-            }
-            Ok(Some(path.value.as_slice()))
-        }
-        V8StateProof::Exclusion {
-            left_neighbor,
-            right_neighbor,
-        } => {
-            match (left_neighbor, right_neighbor) {
-                (None, None) => {
-                    let empty_root: Hash256 = Sha256::digest(STANDALONE_V8_EMPTY_ROOT_DOMAIN).into();
-                    if expected_root != &empty_root {
-                        return Err("V8_STATE_PROOF_INVALID: empty exclusion proof against non-empty state_root".into());
-                    }
-                    Ok(None)
-                }
-                (Some(left), None) => {
-                    if !verify_v8_leaf_path(left, expected_root) {
-                        return Err("V8_STATE_PROOF_INVALID: left neighbor path invalid".into());
-                    }
-                    if left.leaf_index + 1 != left.leaf_count || left.key.as_ref() >= queried_key {
-                        return Err("V8_STATE_PROOF_INVALID: left neighbor is not the final key < queried_key".into());
-                    }
-                    Ok(None)
-                }
-                (None, Some(right)) => {
-                    if !verify_v8_leaf_path(right, expected_root) {
-                        return Err("V8_STATE_PROOF_INVALID: right neighbor path invalid".into());
-                    }
-                    if right.leaf_index != 0 || right.key.as_ref() <= queried_key {
-                        return Err("V8_STATE_PROOF_INVALID: right neighbor is not index-0 key > queried_key".into());
-                    }
-                    Ok(None)
-                }
-                (Some(left), Some(right)) => {
-                    if !verify_v8_leaf_path(left, expected_root)
-                        || !verify_v8_leaf_path(right, expected_root)
-                    {
-                        return Err("V8_STATE_PROOF_INVALID: neighbor Merkle path invalid".into());
-                    }
-                    if left.leaf_count != right.leaf_count
-                        || left.leaf_index + 1 != right.leaf_index
-                        || left.key.as_ref() >= queried_key
-                        || right.key.as_ref() <= queried_key
-                    {
-                        return Err("V8_STATE_PROOF_INVALID: neighbors are not adjacent around queried_key".into());
-                    }
-                    Ok(None)
-                }
-            }
-        }
-    }
-}
+pub use crate::state_tree::{
+    verify_standalone_v8_state_proof, verify_v8_leaf_path, StateTree, V8ExclusionPath,
+    V8LeafMerklePath, V8MerkleStep, V8StateProof,
+};
 
 /// Rolling append-only accumulator used in standalone single-host `rta-core` mode when Commonware
 /// `BlockMmb` / `CtMmb` are not attached.

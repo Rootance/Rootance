@@ -91,7 +91,7 @@ pub(super) fn enable(c: &mut Chain, mapping: StakeMapping) -> StakeAudit {
     audit
 }
 pub(super) fn cold(c: &Chain) -> Box<Chain> {
-    let (root, kv) = c.export_v8_state_index().unwrap();
+    let (root, kv) = (c.v8_state_root(), c.build_standalone_v8_kv_map().unwrap());
     let mut peer = boot_headless_replica_from(c);
     peer.restore_from_state_entries(
         &c.export_genesis_static_anchor(),

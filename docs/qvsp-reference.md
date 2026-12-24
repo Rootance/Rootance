@@ -421,13 +421,13 @@ Each row samples one standalone proof. B denotes bytes. Path bytes include value
 
 | Case | Collection B | Formal B | Staged B | CBOR B | JSON B | Time ms |
 |---|---:|---:|---:|---:|---:|---:|
-| Unregistered handle | 630 | 2481 | 456 | 74144 | 148309 | 5.79 |
-| Active device | 718 | 4004 | 2552 | 77867 | 155755 | 5.97 |
-| Revoked device | 717 | 544 | 2552 | 74402 | 148825 | 6.19 |
-| Candidate only | 419 | 896 | 349 | 72258 | 144537 | 6.57 |
-| Formal and candidate | 419 | 409 | 303 | 71721 | 143463 | 6.27 |
+| Unregistered handle | 664 | 314 | 200 | 71770 | 143563 | 5.97 |
+| Active device | 714 | 4000 | 390 | 75689 | 151399 | 6.48 |
+| Revoked device | 713 | 540 | 390 | 72236 | 144493 | 6.35 |
+| Candidate only | 453 | 200 | 383 | 71629 | 143281 | 6.36 |
+| Formal and candidate | 453 | 367 | 375 | 71781 | 143583 | 5.98 |
 
-The complete tagged device value used 3,757 B and its tombstone used 297 B. One successful submission each for registration, transfer, device enrollment and revocation took 165.2, 169.3, 185.4, 175.1 ms respectively. Replaying 11 pruned blocks took 3.35 ms. Rebuilding from exported entries took 3.87 ms, excluding database open and disk reads.
+The complete tagged device value used 3,757 B and its tombstone used 297 B. One successful submission each for registration, transfer, device enrollment and revocation took 165.2, 169.3, 185.4, 175.1 ms respectively. Replaying 11 pruned blocks took 5.93 ms. Rebuilding from exported entries took 7.21 ms. Both include the full state root recomputation that the test profile checks the incremental root against. The rebuild time excludes database open and disk reads.
 
 ### PQ-II fixture
 

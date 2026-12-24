@@ -420,7 +420,7 @@ pub fn check_credential_invariants(acct: &AccountState) -> Result<(), String> {
 /// access so direct genesis edits, speculative commits and undo all update it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IndexedAccounts {
-    entries: BTreeMap<AccountId, AccountState>,
+    entries: TrackedMap<AccountId, AccountState>,
     active_stakers: BTreeSet<AccountId>,
 }
 
@@ -467,6 +467,11 @@ impl IndexedAccounts {
             Self::reindex(&mut self.active_stakers, id, value);
         }
         delta.apply_reversible(&mut self.entries)
+    }
+
+    /// See [`TrackedMap::take_changes`].
+    pub(super) fn take_changes(&self, cursor: &mut u64) -> Option<BTreeSet<AccountId>> {
+        self.entries.take_changes(cursor)
     }
 
     pub(crate) fn active_len(&self) -> usize {

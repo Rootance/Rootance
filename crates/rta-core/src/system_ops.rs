@@ -478,7 +478,7 @@ impl SystemOp {
     }
 }
 
-/// The fee settled by a gateway-operation block (carried in the block body for replay).
+/// One fee settled by a gateway-operation block (carried in the block body for replay).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct GatewayFeeRecord {
     #[cbor(key = 1)]
@@ -502,7 +502,7 @@ impl GatewayFeeRecord {
         }
     }
 
-    /// Digest committed as the block's single "transaction" (`QTN-GATEWAY-OP-V7|`).
+    /// Digest committed as one "transaction" leaf of the block (`QTN-GATEWAY-OP-V7|`).
     pub fn digest(&self, height: u64) -> Hash256 {
         let mut h = Sha3_256::new();
         h.update(b"QTN-GATEWAY-OP-V7|");

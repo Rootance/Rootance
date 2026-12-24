@@ -1,7 +1,7 @@
 use super::*;
 
 pub(in crate::acme_server) fn root(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
     let pem = to_pem(
@@ -19,7 +19,7 @@ pub(in crate::acme_server) fn root(
 }
 
 pub(in crate::acme_server) fn ica(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
     let pem = to_pem(
@@ -37,7 +37,7 @@ pub(in crate::acme_server) fn ica(
 }
 
 pub(in crate::acme_server) fn crl(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
@@ -61,7 +61,7 @@ pub(in crate::acme_server) fn crl(
 }
 
 pub(in crate::acme_server) fn consensus_key(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
     let body = serde_json::to_vec(&shared_state.lock().unwrap().chain.fast_consensus.pk).unwrap();
@@ -69,7 +69,7 @@ pub(in crate::acme_server) fn consensus_key(
 }
 
 pub(in crate::acme_server) fn status(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
     let (health, height, smt_root, active, revoked, q_len, mtc_win, persisted, burned) = {

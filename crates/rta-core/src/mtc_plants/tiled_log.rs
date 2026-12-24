@@ -84,10 +84,11 @@ struct PersistedGenerationMeta {
     tail_hash_tiles: Vec<Vec<ByteArray<32>>>,
     #[cbor(key = 10)]
     tail_entries: Vec<ByteBuf>,
-    #[cbor(key = 11)]
-    #[serde(default)]
-    recent_checkpoints: Vec<MtcCheckpoint>,
 }
+
+/// How long a log stays available after its last certificate expired, so that monitors which were
+/// offline and verifiers with a slow clock can still fetch it.
+pub const MTC_LOG_PRUNE_GRACE_SECS: u64 = 7 * 86_400;
 
 /// Bounded ring-buffer cap on recent published checkpoints retained per log generation (`M10`).
 pub const MTC_RECENT_CHECKPOINTS_CAP: usize = 64;
@@ -642,6 +643,36 @@ fn write_immutable_tile_no_dir_sync(
     fs::rename(&tmp, target).map_err(|e| format!("ATOMIC_RENAME_FAILED: {e}"))
 }
 
+/// Syncs every directory from `log_dir` down to `files`. Without this a power loss can undo the
+/// rename of a synced tile after the WAL that could rebuild it was truncated.
+fn sync_tile_dirs(
+    log_dir: &Path,
+    files: &[PathBuf],
+    fsync_counter: &AtomicU64,
+) -> Result<(), String> {
+    let dirs: std::collections::BTreeSet<&Path> = files
+        .iter()
+        .flat_map(|file| {
+            file.ancestors()
+                .skip(1)
+                .take_while(|dir| dir.starts_with(log_dir))
+        })
+        .collect();
+    // Deepest first, so a synced directory never names a child that is not durable yet.
+    for dir in dirs.into_iter().rev() {
+        sync_parent_dir_counted(dir, fsync_counter)?;
+    }
+    Ok(())
+}
+
+/// Atomically replaces a file that can be written again from durable data. Not synced, so a power
+/// loss may leave it empty.
+fn write_derived_file(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = target.with_extension("tmp");
+    fs::write(&tmp, bytes).map_err(|e| format!("WRITE_TMP_FAILED: {e}"))?;
+    fs::rename(&tmp, target).map_err(|e| format!("ATOMIC_RENAME_FAILED: {e}"))
+}
+
 fn sync_parent_dir_counted(dir_path: &Path, fsync_counter: &AtomicU64) -> Result<(), String> {
     #[cfg(unix)]
     if !dir_path.as_os_str().is_empty() {
@@ -826,14 +857,45 @@ struct DiskGenerationAnchorCbor {
     root_hash: ByteArray<32>,
     #[cbor(key = 4)]
     max_not_after_unix: u64,
+    /// Landmarks published by then. `meta.cbor` is synced before any anchor that counts them.
     #[cbor(key = 5)]
-    latest_checkpoint: Option<MtcCheckpoint>,
+    landmark_count: u64,
+    /// Checkpoints and landmarks of a store without tile files. With tile files, `meta.cbor` holds
+    /// them, and repeating them here would add their signatures to every ledger commit.
     #[cbor(key = 6)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publication: Option<GenerationPublicationCbor>,
+}
+
+#[derive(Clone, Debug, Cbor)]
+struct GenerationPublicationCbor {
+    #[cbor(key = 1)]
+    latest_checkpoint: Option<MtcCheckpoint>,
+    #[cbor(key = 2)]
     landmarks: MtcLandmarkBundle,
-    #[cbor(key = 7)]
+    #[cbor(key = 3)]
     #[serde(default)]
     recent_checkpoints: Vec<MtcCheckpoint>,
 }
+
+/// What one log published since a [`MtcPublicationMark`] was taken.
+#[derive(Clone, Debug, Cbor)]
+pub(crate) struct MtcPublicationDelta {
+    #[cbor(key = 1)]
+    log_number: u16,
+    /// Present if there is a newer one.
+    #[cbor(key = 2)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    latest_checkpoint: Option<MtcCheckpoint>,
+    #[cbor(key = 3)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    landmarks: Vec<MtcLandmarkRecord>,
+}
+
+/// Per log number: how many landmark records there were, and tree size and time of the latest
+/// checkpoint.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MtcPublicationMark(BTreeMap<u16, (usize, Option<(u64, u64)>)>);
 
 #[derive(Clone, Debug, Cbor)]
 struct DiskDualTrackStoreAnchorCbor {
@@ -1289,7 +1351,12 @@ mod frontier_tests {
         let expected_ct_root = store.ct_commitment_root();
         let anchor = store.to_disk_anchor_bytes().unwrap();
         // Crash after the pruned index is written but before the snapshot that authorizes it.
-        assert_eq!(store.stage_prune_expired_logs(track, 1).unwrap(), vec![1]);
+        assert_eq!(
+            store
+                .stage_prune_expired_logs(track, MTC_LOG_PRUNE_GRACE_SECS + 1)
+                .unwrap(),
+            vec![1]
+        );
         drop(store);
 
         let reopened = MtcDualTrackTiledStore::open_and_reconcile_disk_anchor(tmp.clone(), &anchor)
@@ -1298,5 +1365,80 @@ mod frontier_tests {
         assert_eq!(reopened.log(track, 1).unwrap().tree_size(), 5);
         assert_eq!(reopened.ct_commitment_root(), expected_ct_root);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn disk_anchor_stays_small_and_reopens_published_state() {
+        let track = MtcCaTrack::TrackAPublicWebPki;
+        let tmp = std::env::temp_dir().join(format!("qtn-mtc-slim-anchor-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let mut store = MtcDualTrackTiledStore::open_or_init(&tmp, QTN_DEFAULT_PEN).unwrap();
+        let ca = track.ca_id(QTN_DEFAULT_PEN);
+        let sign = |sub: &CosignedSubtree| {
+            Ok(vec![MtcCosignature {
+                cosigner_id: sub.cosigner_id.clone(),
+                signature: ByteBuf::from(vec![7; crate::mtc_plants::ML_DSA_44_SIG_BYTES]),
+            }])
+        };
+        let mut anchor = Vec::new();
+        for n in 1..=5u64 {
+            store
+                .append_to_current_log(track, &[MtcLogEntry::null_entry()])
+                .unwrap();
+            store
+                .current_log_mut(track)
+                .mint_checkpoint(1_780_000_000 + n, sign)
+                .unwrap();
+            // The last checkpoint is published after the ledger wrote its anchor.
+            if n < 5 {
+                anchor = store.to_disk_anchor_bytes().unwrap();
+            }
+        }
+        assert!(anchor.len() < 400, "{} bytes", anchor.len());
+        drop(store);
+
+        // Entry 5 never reached the ledger, so its checkpoint goes with it.
+        let reopened =
+            MtcDualTrackTiledStore::open_and_reconcile_disk_anchor(tmp.clone(), &anchor)
+                .unwrap()
+                .unwrap();
+        assert_eq!(reopened.current_log(track).tree_size(), 4);
+        assert!(reopened.current_log(track).latest_checkpoint.is_none());
+        drop(reopened);
+
+        let mut store = MtcDualTrackTiledStore::open_or_init(&tmp, QTN_DEFAULT_PEN).unwrap();
+        let log = store.current_log_mut(track);
+        let cp = log.mint_checkpoint(1_780_000_100, sign).unwrap();
+        assert_eq!((cp.tree_size, &cp.ca_id), (4, &ca));
+        drop(store);
+        let reopened =
+            MtcDualTrackTiledStore::open_and_reconcile_disk_anchor(tmp.clone(), &anchor)
+                .unwrap()
+                .unwrap();
+        assert_eq!(reopened.current_log(track).latest_checkpoint, Some(cp));
+        fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn wal_replay_replaces_a_stale_sealed_tile() {
+        let tmp = std::env::temp_dir().join(format!("qtn-mtc-stale-tile-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let track = MtcCaTrack::TrackAPublicWebPki;
+        let ca = track.ca_id(QTN_DEFAULT_PEN);
+        let mut log = MtcTiledIssuanceLog::new(ca, track, 1, Some(tmp.clone())).unwrap();
+        log.append_entries(&vec![MtcLogEntry::null_entry(); MTC_TILE_WIDTH])
+            .unwrap();
+        let root = log.root_hash();
+        drop(log);
+        for rel in [
+            format_c2sp_hash_tile_path(0, 0, None),
+            format_c2sp_entry_bundle_path(0, None),
+        ] {
+            fs::write(tmp.join(rel), b"left over from a rolled back batch").unwrap();
+        }
+        let reopened = MtcTiledIssuanceLog::open_from_dir(tmp.clone()).unwrap();
+        assert_eq!(reopened.root_hash(), root);
+        assert_eq!(reopened.get_entry(7).unwrap(), MtcLogEntry::null_entry());
+        fs::remove_dir_all(&tmp).unwrap();
     }
 }

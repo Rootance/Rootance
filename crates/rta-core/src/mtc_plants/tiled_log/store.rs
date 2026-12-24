@@ -321,12 +321,14 @@ impl MtcDualTrackTiledStore {
         out
     }
 
-    /// Lists historical generations (`log_no < current_log_number`) eligible for retirement at `now_unix` (`C2`).
+    /// Lists historical generations (`log_no < current_log_number`) whose certificates all expired
+    /// more than [`MTC_LOG_PRUNE_GRACE_SECS`] before `now_unix` (`C2`).
     pub fn eligible_expired_logs(&self, track: MtcCaTrack, now_unix: u64) -> Vec<u16> {
         let cur_no = self.current_log_number(track);
         self.active_logs(track)
             .filter_map(|(&no, log)| {
-                (no < cur_no && now_unix > log.max_not_after_unix).then_some(no)
+                let keep_until = log.max_not_after_unix.saturating_add(MTC_LOG_PRUNE_GRACE_SECS);
+                (no < cur_no && now_unix > keep_until).then_some(no)
             })
             .collect()
     }
@@ -1119,88 +1121,8 @@ impl MtcDualTrackTiledStore {
         }
     }
 
-    /// Computes a zero-allocation `32 B` fingerprint of all metadata serialized by
-    /// [`Self::to_disk_anchor_bytes`] so `GWL2` delta WAL frames can skip anchor serialization
-    /// whenever the MTC dual-track store is unchanged (`P2`).
-    pub fn disk_anchor_fingerprint(&self) -> [u8; 32] {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        h.update(b"QTN-MTDA-FP-V1|");
-        h.update(self.pen.to_be_bytes());
-        h.update(self.track_a_current_log.to_be_bytes());
-        h.update((self.track_a_retired_ranges.len() as u64).to_be_bytes());
-        for r in &self.track_a_retired_ranges {
-            h.update(r.start_inclusive.to_be_bytes());
-            h.update(r.end_inclusive.to_be_bytes());
-        }
-        h.update(self.track_b_current_log.to_be_bytes());
-        h.update((self.track_b_retired_ranges.len() as u64).to_be_bytes());
-        for r in &self.track_b_retired_ranges {
-            h.update(r.start_inclusive.to_be_bytes());
-            h.update(r.end_inclusive.to_be_bytes());
-        }
-        let hash_cp = |h: &mut Sha256, cp: &MtcCheckpoint| {
-            h.update(cp.log_number.to_be_bytes());
-            h.update(cp.timestamp_unix.to_be_bytes());
-            h.update(cp.prev_tree_size.to_be_bytes());
-            h.update(cp.tree_size.to_be_bytes());
-            h.update(cp.root_hash.as_slice());
-            for sub in [cp.left_covering, cp.right_covering] {
-                h.update(sub.start.to_be_bytes());
-                h.update(sub.end.to_be_bytes());
-                h.update(sub.subtree_hash.as_slice());
-            }
-            for sigs in [
-                &cp.checkpoint_signatures,
-                &cp.left_subtree_signatures,
-                &cp.right_subtree_signatures,
-            ] {
-                h.update((sigs.len() as u64).to_be_bytes());
-                for sig in sigs {
-                    let sb = sig.signature.as_slice();
-                    h.update(&sb[..sb.len().min(32)]);
-                }
-            }
-            h.update((cp.checkpoint_note_meta.len() as u64).to_be_bytes());
-            for m in &cp.checkpoint_note_meta {
-                h.update(m.cosigner_id.as_bytes());
-                h.update(m.key_id.as_slice());
-                h.update(m.timestamp_unix.to_be_bytes());
-            }
-        };
-        for map in [&self.track_a_logs, &self.track_b_logs] {
-            h.update((map.len() as u64).to_be_bytes());
-            for (&no, log) in map.iter() {
-                h.update(no.to_be_bytes());
-                h.update(log.tree_size().to_be_bytes());
-                h.update(log.root_hash());
-                h.update(log.max_not_after_unix.to_be_bytes());
-                match log.latest_checkpoint {
-                    Some(ref cp) => {
-                        h.update([1u8]);
-                        hash_cp(&mut h, cp);
-                    }
-                    None => h.update([0u8]),
-                }
-                h.update((log.landmarks.records.len() as u64).to_be_bytes());
-                if let Some(last_lm) = log.landmarks.records.last() {
-                    h.update(last_lm.landmark_number.to_be_bytes());
-                    h.update(last_lm.tree_size.to_be_bytes());
-                    h.update(last_lm.expiry_unix.to_be_bytes());
-                    h.update(last_lm.left_subtree.subtree_hash.as_slice());
-                    h.update(last_lm.right_subtree.subtree_hash.as_slice());
-                }
-                h.update((log.recent_checkpoints.len() as u64).to_be_bytes());
-                if let Some(last_rcp) = log.recent_checkpoints.last() {
-                    hash_cp(&mut h, last_rcp);
-                }
-            }
-        }
-        h.finalize().into()
-    }
-
-    /// Exports an `O(1)` lightweight disk-anchor reference (`< 1 KiB`, zero entry wires) when this
-    /// dual-track store is backed by an on-disk `mtc_tiles` directory (`MT-02`).
+    /// Exports the ledger's reference to this store: under 100 bytes per generation when the tiles,
+    /// checkpoints and landmarks live in an on-disk `mtc_tiles` directory (`MT-02`).
     pub fn to_disk_anchor_bytes(&self) -> Result<Vec<u8>, String> {
         let export_gens = |map: &Generations| -> Vec<DiskGenerationAnchorCbor> {
             map.iter()
@@ -1209,13 +1131,16 @@ impl MtcDualTrackTiledStore {
                     tree_size: log.tree_size(),
                     root_hash: ByteArray::new(log.root_hash()),
                     max_not_after_unix: log.max_not_after_unix,
-                    latest_checkpoint: log.latest_checkpoint.clone(),
-                    landmarks: (*log.landmarks).clone(),
-                    recent_checkpoints: log
-                        .recent_checkpoints
-                        .iter()
-                        .map(|cp| (**cp).clone())
-                        .collect(),
+                    landmark_count: log.landmarks.records.len() as u64,
+                    publication: log.log_dir.is_none().then(|| GenerationPublicationCbor {
+                        latest_checkpoint: log.latest_checkpoint.clone(),
+                        landmarks: (*log.landmarks).clone(),
+                        recent_checkpoints: log
+                            .recent_checkpoints
+                            .iter()
+                            .map(|cp| (**cp).clone())
+                            .collect(),
+                    }),
                 })
                 .collect()
         };
@@ -1234,6 +1159,94 @@ impl MtcDualTrackTiledStore {
         out.extend_from_slice(b"MTDA");
         out.extend_from_slice(&body);
         Ok(out)
+    }
+
+    fn all_logs(&self) -> impl Iterator<Item = (u16, &MtcTiledIssuanceLog)> {
+        self.track_a_logs
+            .iter()
+            .chain(self.track_b_logs.iter())
+            .map(|(&no, log)| (no, &**log))
+    }
+
+    pub(crate) fn publication_mark(&self) -> MtcPublicationMark {
+        MtcPublicationMark(
+            self.all_logs()
+                .map(|(no, log)| {
+                    let checkpoint = log.latest_checkpoint.as_ref();
+                    let checkpoint = checkpoint.map(|cp| (cp.tree_size, cp.timestamp_unix));
+                    (no, (log.landmarks.records.len(), checkpoint))
+                })
+                .collect(),
+        )
+    }
+
+    /// Landmarks and checkpoints published since `mark`. A ledger WAL has to carry them: reopening
+    /// the ledger rolls the logs back to its last full snapshot, which drops everything that was
+    /// published for later entries, and then grows them again.
+    pub(crate) fn published_since(&self, mark: &MtcPublicationMark) -> Vec<MtcPublicationDelta> {
+        self.all_logs()
+            .filter_map(|(no, log)| {
+                // Every log starts with landmark zero.
+                let (landmarks, checkpoint) = mark.0.get(&no).copied().unwrap_or((1, None));
+                let new_landmarks = log.landmarks.records.get(landmarks..).unwrap_or_default();
+                let new_checkpoint = log
+                    .latest_checkpoint
+                    .as_ref()
+                    .filter(|cp| checkpoint != Some((cp.tree_size, cp.timestamp_unix)));
+                (new_checkpoint.is_some() || !new_landmarks.is_empty()).then(|| {
+                    MtcPublicationDelta {
+                        log_number: no,
+                        latest_checkpoint: new_checkpoint.cloned(),
+                        landmarks: new_landmarks.to_vec(),
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// Publishes `published` (oldest first) again once the logs hold their entries again. What is
+    /// still there is skipped.
+    pub(crate) fn restore_publications(
+        &mut self,
+        published: Vec<MtcPublicationDelta>,
+    ) -> Result<(), String> {
+        let mut restored = std::collections::BTreeSet::new();
+        for p in published {
+            let track = if MtcCaTrack::TrackAPublicWebPki.allows_log_number(p.log_number) {
+                MtcCaTrack::TrackAPublicWebPki
+            } else {
+                MtcCaTrack::TrackBSovereignAgent
+            };
+            let Some(log) = self.log_mut(track, p.log_number) else {
+                continue; // Retired since.
+            };
+            let known = log.landmarks.records.len() as u64;
+            Arc::make_mut(&mut log.landmarks).records.extend(
+                p.landmarks
+                    .into_iter()
+                    .filter(|lm| lm.landmark_number >= known),
+            );
+            if let Some(cp) = p.latest_checkpoint {
+                let newest = log.latest_checkpoint.as_ref();
+                if newest.map_or(true, |old| {
+                    (old.tree_size, old.timestamp_unix) < (cp.tree_size, cp.timestamp_unix)
+                }) {
+                    log.recent_checkpoints = vec![Arc::new(cp.clone())];
+                    log.latest_checkpoint = Some(cp);
+                    log.latest_checkpoint_verified_trust = None;
+                }
+            }
+            log.checkpoint_bodies = Default::default();
+            log.landmarks_body = Default::default();
+            restored.insert((track, p.log_number));
+        }
+        for (track, log_number) in restored {
+            if let Some(log) = self.log(track, log_number) {
+                log.validate_landmarks_and_checkpoint_integrity()?;
+                log.persist_checkpoint_and_compact_wal(0, false, true)?;
+            }
+        }
+        Ok(())
     }
 
     /// Opens `base_dir` in `O(log N + Δ_wal)` and reconciles any crash-tail entries / checkpoints
@@ -1333,7 +1346,9 @@ impl MtcDualTrackTiledStore {
                     // Crash occurred after `mtc_tiles/append.wal` flush before `state.cbor`/`gateway.wal`:
                     // roll back uncommitted tail entries before replaying `gateway.wal`.
                     if log.landmarks.latest_tree_size() > g.tree_size {
-                        log.landmarks = Arc::new(g.landmarks.clone());
+                        Arc::make_mut(&mut log.landmarks)
+                            .records
+                            .retain(|lm| lm.tree_size <= g.tree_size);
                     }
                     log.truncate_to_size(g.tree_size)?;
                 } else if log.tree_size() < g.tree_size {
@@ -1347,12 +1362,29 @@ impl MtcDualTrackTiledStore {
                     return Err("MTC_DISK_ANCHOR_ROOT_HASH_MISMATCH".into());
                 }
                 log.max_not_after_unix = g.max_not_after_unix.max(log.max_not_after_unix);
-                log.latest_checkpoint = g.latest_checkpoint;
+                match g.publication {
+                    Some(p) => {
+                        log.latest_checkpoint = p.latest_checkpoint;
+                        log.recent_checkpoints =
+                            p.recent_checkpoints.into_iter().map(Arc::new).collect();
+                        log.landmarks = Arc::new(p.landmarks);
+                    }
+                    None if log.log_dir.is_none() => {
+                        return Err("MTC_DISK_ANCHOR_REQUIRES_TILE_DIRECTORY".into());
+                    }
+                    None if (log.landmarks.records.len() as u64) < g.landmark_count => {
+                        return Err(format!(
+                            "MTC_DISK_ANCHOR_LANDMARKS_LOST: expected {}, found {}",
+                            g.landmark_count,
+                            log.landmarks.records.len()
+                        ));
+                    }
+                    // Checkpoints and landmarks published after the anchor cover this same tree.
+                    None => {}
+                }
                 log.latest_checkpoint_verified_trust = None;
                 log.checkpoint_bodies = Default::default();
                 log.landmarks_body = Default::default();
-                log.recent_checkpoints = g.recent_checkpoints.into_iter().map(Arc::new).collect();
-                log.landmarks = Arc::new(g.landmarks);
                 log.validate_landmarks_and_checkpoint_integrity()?;
                 if log.log_dir.is_some() {
                     log.persist_checkpoint_and_compact_wal(0, false, true)?;

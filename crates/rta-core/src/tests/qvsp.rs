@@ -362,7 +362,7 @@ fn qvsp_mixed_slots_projection_cold_restore_and_pruned_replay() {
     let txs = vec![owner.sign(&live, 3, activate), owner.sign(&live, 4, stage2)];
     replay(&mut live, &mut pruned, txs);
     assert!(matches!(live.app_row(&formal), Some(AppValue::Record(_))));
-    let (root, kv) = live.export_v8_state_index().unwrap();
+    let (root, kv) = (live.v8_state_root(), live.build_standalone_v8_kv_map().unwrap());
     let mut restored = boot_headless_replica_from(&live);
     let anchor = live.export_genesis_static_anchor();
     let head = live.last_block_header_hash;
@@ -1077,7 +1077,7 @@ fn qvsp_blueprint_local_refs_sponsor_transfer_sweep_and_pruning() {
     let root = c.v8_state_root();
     assert!(step(&mut c, vec![tx.clone()]).is_err());
     assert_eq!(root, c.v8_state_root());
-    let (root, kv) = c.export_v8_state_index().unwrap();
+    let (root, kv) = (c.v8_state_root(), c.build_standalone_v8_kv_map().unwrap());
     let mut restored = boot_headless_replica_from(&c);
     restored
         .restore_from_state_entries(

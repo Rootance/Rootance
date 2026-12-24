@@ -1,7 +1,7 @@
 use super::*;
 
 pub(in crate::acme_server) fn lookup(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
@@ -59,7 +59,7 @@ pub(in crate::acme_server) fn lookup(
 }
 
 pub(in crate::acme_server) fn timestamp(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {

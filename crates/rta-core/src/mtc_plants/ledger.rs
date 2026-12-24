@@ -13,6 +13,7 @@
 use crate::account_id::AccountId;
 use crate::mtc_plants::tiled_log::{MtcDualTrackFrontier, MtcDualTrackTiledStore};
 use crate::mtc_plants::{MtcCaTrack, MtcLogEntry, QTN_DEFAULT_PEN};
+use crate::state_tree::TrackedMap;
 use crate::rewards::{StakingRewardBalance, StakingRewardLedger};
 use cbor2::Cbor;
 use core::borrow::Borrow;
@@ -170,8 +171,8 @@ pub struct CertRegistrySnapshot {
 #[derive(Clone, Debug)]
 pub struct CertRegistryLedger {
     pub block_height: u64,
-    pub records: BTreeMap<Hash256, CtCertRecord>,
-    pub revocation_dates: BTreeMap<Hash256, String>,
+    pub records: TrackedMap<Hash256, CtCertRecord>,
+    pub revocation_dates: TrackedMap<Hash256, String>,
     active_count: u64,
     revoked_count: u64,
     pub mtc_logs: MtcDualTrackTiledStore,
@@ -219,8 +220,8 @@ impl CertRegistryLedger {
     pub fn with_pen(pen: u64) -> Self {
         Self {
             block_height: 0,
-            records: BTreeMap::new(),
-            revocation_dates: BTreeMap::new(),
+            records: TrackedMap::default(),
+            revocation_dates: TrackedMap::default(),
             active_count: 0,
             revoked_count: 0,
             mtc_logs: MtcDualTrackTiledStore::new_in_memory(pen),
@@ -638,6 +639,38 @@ impl<K: Ord + Clone, V: Clone> MapWrite<K, V> for BTreeMap<K, V> {
     }
 }
 
+impl<K: Ord + Clone, V> MapRead<K, V> for TrackedMap<K, V> {
+    #[inline]
+    fn map_get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        self.get(key)
+    }
+}
+
+impl<K: Ord + Clone, V: Clone> MapWrite<K, V> for TrackedMap<K, V> {
+    #[inline]
+    fn map_get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.get_mut(key)
+    }
+
+    #[inline]
+    fn map_insert(&mut self, key: K, val: V) -> Option<V> {
+        self.insert(key, val)
+    }
+
+    #[inline]
+    fn map_remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ToOwned<Owned = K> + ?Sized,
+    {
+        self.remove(key)
+    }
+}
+
 /// Three-state per-transaction savepoint for [`OverlayMap`] (`RFC-004` §5.1).
 ///
 /// Records `prev_len` and the pre-transaction state of each key on its **first** write within
@@ -900,7 +933,7 @@ impl<'a, K: Ord + Clone, V: Clone> OverlayMap<'a, K, V> {
     }
 
     /// Applies only mutated/deleted entries to `target` in `O(|writes| log N)`.
-    pub fn commit_into(self, target: &mut BTreeMap<K, V>) {
+    pub fn commit_into(self, target: &mut impl MapWrite<K, V>) {
         self.detach().apply(target);
     }
 }
@@ -911,33 +944,30 @@ pub struct OverlayMapDelta<K, V> {
     writes: BTreeMap<K, Option<V>>,
 }
 
-impl<K: Ord, V> OverlayMapDelta<K, V> {
+impl<K: Ord + Clone, V: Clone> OverlayMapDelta<K, V> {
     pub(crate) fn changes(&self) -> impl Iterator<Item = (&K, Option<&V>)> {
         self.writes.iter().map(|(k, v)| (k, v.as_ref()))
     }
 
-    pub fn apply(self, target: &mut BTreeMap<K, V>) {
+    pub fn apply(self, target: &mut impl MapWrite<K, V>) {
         for (k, opt) in self.writes {
             match opt {
                 Some(v) => {
-                    target.insert(k, v);
+                    target.map_insert(k, v);
                 }
                 None => {
-                    target.remove(&k);
+                    target.map_remove(&k);
                 }
             }
         }
     }
 
-    pub fn apply_reversible(self, target: &mut BTreeMap<K, V>) -> Self
-    where
-        K: Clone,
-    {
+    pub fn apply_reversible(self, target: &mut impl MapWrite<K, V>) -> Self {
         let mut inverse = BTreeMap::new();
         for (k, opt) in self.writes {
             let prev = match opt {
-                Some(v) => target.insert(k.clone(), v),
-                None => target.remove(&k),
+                Some(v) => target.map_insert(k.clone(), v),
+                None => target.map_remove(&k),
             };
             inverse.insert(k, prev);
         }

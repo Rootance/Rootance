@@ -8,10 +8,31 @@ const fn mtc_track_idx(track: MtcCaTrack) -> usize {
     }
 }
 
+/// How long a landmark of `track` stays trusted.
+fn mtc_landmark_lifetime_secs(track: MtcCaTrack) -> u64 {
+    match track {
+        MtcCaTrack::TrackAPublicWebPki => 47 * 86_400,
+        MtcCaTrack::TrackBSovereignAgent => 90 * 86_400,
+    }
+}
+
+/// Checkpoint collection state of one track. At most one round runs at a time.
+#[derive(Default)]
+pub(super) struct CheckpointFlight {
+    busy: bool,
+    round: u64,
+    log_number: u16,
+    /// Last round whose cosignature collection failed, as `(round, log_number, error)`.
+    failed: Option<(u64, u16, String)>,
+}
+
 impl AcmeGatewayState {
     pub fn sync_mtc_http_view(&self) {
         // A mirror must see the same staged checkpoint on its track for its whole audit (`C1`).
-        let in_flight = *self.mtc_checkpoint_singleflight.0.lock().unwrap();
+        let in_flight = {
+            let flights = self.mtc_checkpoint_singleflight.0.lock().unwrap();
+            [flights[0].busy, flights[1].busy]
+        };
         let mut view = self.mtc_http_view.write().unwrap();
         if !in_flight[0] {
             view.sync_track_from(
@@ -121,9 +142,12 @@ impl AcmeGatewayState {
         String,
     > {
         let track_idx = mtc_track_idx(track);
-        if self.mtc_checkpoint_singleflight.0.lock().unwrap()[track_idx] {
+        if self.mtc_checkpoint_singleflight.0.lock().unwrap()[track_idx].busy {
             return Err("MTC_CHECKPOINT_BUSY".into());
         }
+        // A signature over leaves that a crash can still erase would fork this log for good:
+        // mirrors never cosign the shorter tree the gateway restarts with.
+        self.ensure_ledger_durable()?;
         let now_unix = now_unix.max(1);
         let ca_id = track.ca_id(QTN_DEFAULT_PEN);
         let (ca_pk_bytes, ca_sk) = match track {
@@ -195,7 +219,13 @@ impl AcmeGatewayState {
         let mirrors = self.mtc_mirrors.clone();
         let in_flight = self.mirror_in_flight.clone();
         let trust = self.mtc_checkpoint_trust[&track].clone();
-        self.mtc_checkpoint_singleflight.0.lock().unwrap()[track_idx] = true;
+        {
+            let mut flights = self.mtc_checkpoint_singleflight.0.lock().unwrap();
+            let flight = &mut flights[track_idx];
+            flight.busy = true;
+            flight.round += 1;
+            flight.log_number = log_no;
+        }
         self.mtc_http_view
             .write()
             .unwrap()
@@ -381,8 +411,12 @@ impl AcmeGatewayState {
         result: Result<crate::mtc_plants::tiled_log::MtcCheckpoint, String>,
     ) -> Result<crate::mtc_plants::tiled_log::MtcCheckpoint, String> {
         {
-            let mut flags = self.mtc_checkpoint_singleflight.0.lock().unwrap();
-            flags[mtc_track_idx(track)] = false;
+            let mut flights = self.mtc_checkpoint_singleflight.0.lock().unwrap();
+            let flight = &mut flights[mtc_track_idx(track)];
+            flight.busy = false;
+            if let Err(e) = &result {
+                flight.failed = Some((flight.round, flight.log_number, e.clone()));
+            }
             self.mtc_checkpoint_singleflight.1.notify_all();
         }
         let published = result.and_then(|cp| {
@@ -405,7 +439,6 @@ impl AcmeGatewayState {
                 &self.mtc_checkpoint_trust[&track],
             )?;
             self.mtc_window_id = self.mtc_window_id.saturating_add(1);
-            self.invalidate_mtc_status_cache();
             Ok(cp)
         });
         self.sync_mtc_http_view();
@@ -444,10 +477,7 @@ impl AcmeGatewayState {
         if !can_promote {
             return Ok(None);
         }
-        let max_life = match track {
-            MtcCaTrack::TrackAPublicWebPki => 47 * 86_400,
-            MtcCaTrack::TrackBSovereignAgent => 90 * 86_400,
-        };
+        let max_life = mtc_landmark_lifetime_secs(track);
         let rec = self
             .chain
             .cert_registry
@@ -486,6 +516,25 @@ impl AcmeGatewayState {
             self.mint_mtc_checkpoint_for_log_inner(track, log_number, now_unix, None)?;
         }
         self.promote_checkpointed_mtc_landmark_for_log(track, log_number, now_unix)
+    }
+
+    /// `true` when `track`'s current log reached its size or age limit and every leaf already has
+    /// a landmark. The age counts from the first landmark, whose expiry records when it was made.
+    pub(super) fn mtc_log_rotation_due(&self, track: MtcCaTrack, now_unix: u64) -> bool {
+        let log = self.chain.cert_registry.mtc_logs.current_log(track);
+        if log.tree_size() == 0 || log.landmarks.latest_tree_size() < log.tree_size() {
+            return false;
+        }
+        let first_landmark_unix = log.landmarks.records.get(1).map_or(now_unix, |lm| {
+            lm.expiry_unix
+                .saturating_sub(mtc_landmark_lifetime_secs(track))
+        });
+        let (max_entries, max_age) = (
+            self.config.mtc_max_entries_per_generation,
+            self.config.mtc_max_generation_age_secs,
+        );
+        (max_entries > 0 && log.tree_size() >= max_entries)
+            || (max_age > 0 && now_unix.saturating_sub(first_landmark_unix) >= max_age)
     }
 
     /// Seconds remaining until the next Landmark promotion window (`>= 1`).
@@ -696,7 +745,7 @@ impl AcmeGatewayState {
         self.mark_wal_order(order_id);
         self.mark_wal_pending_mtc_remove(order_id);
         self.metrics_certs_issued += 1;
-        self.prune_expired_ephemeral_acme_state(now_unix);
+        self.prune_ephemeral_acme_state_if_due(now_unix);
         self.sync_mtc_http_view();
         self.persist_snapshot();
 
@@ -731,7 +780,7 @@ impl AcmeGatewayState {
 // its settled leaf. Only the mirror I/O runs with the gateway mutex released.
 // Concurrent callers on the same track coalesce via per-track Singleflight Condvar (`C1`).
 struct SingleflightResetGuard {
-    sf: Arc<(Mutex<[bool; 2]>, std::sync::Condvar)>,
+    sf: Arc<(Mutex<[CheckpointFlight; 2]>, std::sync::Condvar)>,
     track_idx: usize,
     armed: bool,
 }
@@ -739,8 +788,8 @@ struct SingleflightResetGuard {
 impl Drop for SingleflightResetGuard {
     fn drop(&mut self) {
         if self.armed {
-            if let Ok(mut flags) = self.sf.0.lock() {
-                flags[self.track_idx] = false;
+            if let Ok(mut flights) = self.sf.0.lock() {
+                flights[self.track_idx].busy = false;
                 self.sf.1.notify_all();
             }
         }
@@ -778,6 +827,134 @@ fn mtc_checkpoint_can_use_mirrors_busy_on_the_other_track() {
             .tree_size,
         1
     );
+}
+
+#[test]
+fn checkpoint_waiters_share_a_failed_round() {
+    let (_, shared) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19999, 0, false);
+    let track = MtcCaTrack::TrackAPublicWebPki;
+    let idx = mtc_track_idx(track);
+    let sf = {
+        let mut st = shared.lock().unwrap();
+        st.chain
+            .cert_registry
+            .mtc_logs
+            .append_to_current_log(track, &[MtcLogEntry::null_entry()])
+            .unwrap();
+        let sf = Arc::clone(&st.mtc_checkpoint_singleflight);
+        let mut flights = sf.0.lock().unwrap();
+        flights[idx] = CheckpointFlight {
+            busy: true,
+            round: 7,
+            log_number: 1,
+            failed: None,
+        };
+        drop(flights);
+        sf
+    };
+    std::thread::scope(|scope| {
+        let waiters: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    let st = shared.lock().unwrap();
+                    let target = CheckpointFor::Landmark(track);
+                    ensure_checkpoint(&shared, st, target, unix_now_secs()).1
+                })
+            })
+            .collect();
+        thread::sleep(Duration::from_millis(100));
+        {
+            let mut flights = sf.0.lock().unwrap();
+            flights[idx].busy = false;
+            flights[idx].failed = Some((7, 1, "mirrors unreachable".into()));
+        }
+        sf.1.notify_all();
+        for waiter in waiters {
+            assert_eq!(waiter.join().unwrap().unwrap_err(), "mirrors unreachable");
+        }
+    });
+    assert_eq!(sf.0.lock().unwrap()[idx].round, 7, "no waiter may start its own round");
+    // A later caller is not bound by the old failure.
+    let st = shared.lock().unwrap();
+    ensure_checkpoint(&shared, st, CheckpointFor::Landmark(track), unix_now_secs())
+        .1
+        .unwrap();
+}
+
+#[test]
+fn log_rotation_waits_for_landmarks_and_follows_age_or_size() {
+    use crate::mtc_plants::tiled_log::MtcLandmarkRecord;
+    let (_, shared) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19999, 0, false);
+    let mut st = shared.lock().unwrap();
+    let track = MtcCaTrack::TrackAPublicWebPki;
+    let (t0, month) = (1_780_000_000, DEFAULT_MTC_MAX_GENERATION_AGE_SECS);
+    assert_eq!(st.config.mtc_max_generation_age_secs, month);
+    assert!(!st.mtc_log_rotation_due(track, t0 + 10 * month), "empty log");
+    let log = st.chain.cert_registry.mtc_logs.current_log_mut(track);
+    log.append_entries(&[MtcLogEntry::null_entry()]).unwrap();
+    assert!(!st.mtc_log_rotation_due(track, t0 + 10 * month), "no landmark");
+    let log = st.chain.cert_registry.mtc_logs.current_log_mut(track);
+    Arc::make_mut(&mut log.landmarks).records.push(MtcLandmarkRecord {
+        landmark_number: 1,
+        tree_size: 1,
+        expiry_unix: t0 + mtc_landmark_lifetime_secs(track),
+        ..MtcLandmarkRecord::landmark_zero()
+    });
+    assert!(!st.mtc_log_rotation_due(track, t0 + month - 1));
+    assert!(st.mtc_log_rotation_due(track, t0 + month));
+    st.config.mtc_max_generation_age_secs = 0;
+    assert!(!st.mtc_log_rotation_due(track, t0 + 10 * month));
+    st.config.mtc_max_entries_per_generation = 1;
+    assert!(st.mtc_log_rotation_due(track, t0));
+    let log = st.chain.cert_registry.mtc_logs.current_log_mut(track);
+    log.append_entries(&[MtcLogEntry::null_entry()]).unwrap();
+    assert!(!st.mtc_log_rotation_due(track, t0), "leaf without a landmark");
+}
+
+#[cfg(unix)]
+#[test]
+fn checkpoint_is_never_signed_before_the_ledger_is_durable() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("qtn-mtc-durable-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    super::bootstrap::seed_cached_test_data_dir(&dir).unwrap();
+    let (_, shared, handle) = start_gateway_with_config(GatewayConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        data_dir: Some(dir.clone()),
+        initial_presig_bundles: 0,
+        vetkd_pool_slots: 16,
+        eager_initial_crls: false,
+        mtc_landmark_interval_secs: 0,
+        ..GatewayConfig::devnet_local()
+    })
+    .unwrap();
+    let track = MtcCaTrack::TrackAPublicWebPki;
+    let mut st = shared.lock().unwrap();
+    st.chain
+        .cert_registry
+        .mtc_logs
+        .append_to_current_log(track, &[MtcLogEntry::null_entry()])
+        .unwrap();
+    st.chain
+        .produce_and_finalize_block(GATEWAY_PROPOSER_ACCOUNT, vec![])
+        .unwrap();
+    // The small tile append succeeded, the ledger frame cannot be written.
+    st.mark_wal_force_compact();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let round = |st: &AcmeGatewayState| {
+        st.mtc_checkpoint_singleflight.0.lock().unwrap()[mtc_track_idx(track)].round
+    };
+    let before = round(&st);
+    let err = st
+        .mint_mtc_checkpoint_for_track(track, unix_now_secs())
+        .unwrap_err();
+    assert!(err.contains("MTC_LEDGER_NOT_DURABLE"), "{err}");
+    assert_eq!(round(&st), before);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    st.mint_mtc_checkpoint_for_track(track, unix_now_secs()).unwrap();
+    drop(st);
+    handle.stop();
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 pub(super) enum CheckpointFor<'a> {
@@ -873,17 +1050,30 @@ pub(super) fn ensure_checkpoint<'a>(
             }
         };
         let track_idx = mtc_track_idx(track);
-        let is_busy = st.mtc_checkpoint_singleflight.0.lock().unwrap()[track_idx];
-        if is_busy {
+        let joined = {
+            let flights = st.mtc_checkpoint_singleflight.0.lock().unwrap();
+            flights[track_idx].busy.then_some(flights[track_idx].round)
+        };
+        if let Some(round) = joined {
             let sf = Arc::clone(&st.mtc_checkpoint_singleflight);
             drop(st);
-            {
-                let mut flags = sf.0.lock().unwrap();
-                while flags[track_idx] {
-                    flags = sf.1.wait(flags).unwrap();
+            // Share a failed round instead of letting every waiter repeat it in turn. Otherwise
+            // N orders behind an unreachable mirror would wait N deadlines, one after another.
+            let failure = {
+                let mut flights = sf.0.lock().unwrap();
+                while flights[track_idx].busy && flights[track_idx].round == round {
+                    flights = sf.1.wait(flights).unwrap();
                 }
-            }
+                flights[track_idx]
+                    .failed
+                    .as_ref()
+                    .filter(|(failed, log, _)| *failed >= round && *log == log_no)
+                    .map(|(_, _, e)| e.clone())
+            };
             st = shared.lock().unwrap();
+            if let Some(e) = failure {
+                return (st, Err(e));
+            }
             continue;
         }
         let collect = match st.prepare_checkpoint(track, log_no, now, previous) {
@@ -1069,8 +1259,8 @@ pub(super) fn complete_settled_mtc_order_parallel<'a>(
     st.mark_wal_order(order_id);
     st.mark_wal_pending_mtc_remove(order_id);
     st.metrics_certs_issued += 1;
-    st.prune_expired_ephemeral_acme_state(now_unix);
-    st.persist_snapshot();
+    st.prune_ephemeral_acme_state_if_due(now_unix);
+    st = persist_unlocked(shared, st);
 
     let fee_json: Value =
         serde_json::from_str(&prog.fee_receipt_json).unwrap_or_else(|_| json!({}));

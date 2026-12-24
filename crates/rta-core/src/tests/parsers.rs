@@ -116,12 +116,10 @@ fn test_parsers_survive_random_and_mutated_inputs() {
         let proof = V8StateProof::Inclusion(V8LeafMerklePath {
             key: serde_bytes::ByteArray::new([1; 32]),
             value: serde_bytes::ByteBuf::from(vec![3; 8]),
-            leaf_index: rng.random(),
-            leaf_count: rng.random(),
             steps: (0..rng.random_range(0..70usize))
-                .map(|i| V8MerkleStep {
+                .map(|_| V8MerkleStep {
                     sibling: serde_bytes::ByteArray::new([7; 32]),
-                    sibling_is_left: i % 2 == 0,
+                    bit: rng.random(),
                 })
                 .collect(),
         });

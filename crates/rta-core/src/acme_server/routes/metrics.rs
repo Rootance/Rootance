@@ -1,7 +1,7 @@
 use super::*;
 
 pub(in crate::acme_server) fn render(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
     let st = shared_state.lock().unwrap();

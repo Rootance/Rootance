@@ -53,7 +53,7 @@ use crate::committee::{
 };
 use crate::csr::{parse_and_verify_mldsa65_csr, verify_and_extract_x509_cert_serial_and_pk};
 use crate::dkg::{run_distributed_keygen, PqKeyTranscript, ReplicaState};
-use crate::system_ops::SystemOp;
+use crate::system_ops::{GatewayFeeRecord, SystemOp};
 use crate::fast_plane::{
     ConsensusBlockSignature, ConsensusPurpose, ConsensusSession, FastConsensusPlane,
     PqIccsaCredential,
@@ -102,7 +102,7 @@ use crate::ring::{
 };
 use crate::shamir::{setup_pairwise_prf_network, NodeId, PairwisePrfBook};
 use crate::stash::PreSignatureBundlePublic;
-use crate::state_delta::{cert_state_key, prove_standalone_v8_state_key, V8StateProof};
+use crate::state_delta::{cert_state_key, StateTree, V8StateProof};
 use crate::storage::{
     committee_transcripts_path, devnet_keystore_path, load_cbor_if_exists,
     load_compact_cbor_if_exists, load_or_create_devnet_keystore, persist_genesis_certificates,
@@ -139,7 +139,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -208,6 +208,8 @@ pub struct GatewayConfig {
     pub mtc_landmark_interval_secs: u64,
     /// Optional automatic log-generation rotation threshold (`0` disables entry-count auto-rotation; `C2`).
     pub mtc_max_entries_per_generation: u64,
+    /// Rotate an MTC log this many seconds after its first landmark (`0` = never by age).
+    pub mtc_max_generation_age_secs: u64,
     /// Optional external independent Mirror Cosigner endpoints (`M02`). When empty, local devnet
     /// startup spawns 2 isolated `MtcMirrorCosignerDaemon` services with independent OS-CSPRNG keys
     /// persisted in `<data_dir>/mirrors/mirror-*.cbor` (zero gateway access to mirror private keys).
@@ -245,6 +247,7 @@ impl Default for GatewayConfig {
             operator_bearer_token: None,
             mtc_landmark_interval_secs: DEFAULT_MTC_LANDMARK_INTERVAL_SECS,
             mtc_max_entries_per_generation: 0,
+            mtc_max_generation_age_secs: DEFAULT_MTC_MAX_GENERATION_AGE_SECS,
             external_mtc_mirrors: Vec::new(),
             dev_simulation_acknowledged: false,
             initial_presig_bundles: 2,
@@ -325,6 +328,7 @@ impl GatewayConfig {
 pub struct GatewayShutdownHandle {
     stop_flag: Arc<AtomicBool>,
     listen_addr: SocketAddr,
+    mirror_source_addr: Option<SocketAddr>,
     mirror_daemons: Vec<MtcMirrorCosignerDaemonHandle>,
 }
 
@@ -347,6 +351,9 @@ impl GatewayShutdownHandle {
             return;
         }
         poke_gateway_listener(self.listen_addr);
+        if let Some(addr) = self.mirror_source_addr {
+            poke_gateway_listener(addr);
+        }
         for m in &self.mirror_daemons {
             m.stop();
         }
@@ -1067,6 +1074,13 @@ pub(crate) struct GatewayPersistentSnapshot {
 /// Default Landmark progression interval (`1 hour = 3,600 s`, `draft-09` §6.4.2).
 pub const DEFAULT_MTC_LANDMARK_INTERVAL_SECS: u64 = 3_600;
 
+/// Default age at which an MTC issuance log is replaced by the next one (30 days). A log can only
+/// be deleted as a whole, so a log that is never replaced grows forever.
+pub const DEFAULT_MTC_MAX_GENERATION_AGE_SECS: u64 = 30 * 86_400;
+
+/// Shortest time between two scans for expired ACME orders. Removing any forces a full snapshot.
+const EPHEMERAL_PRUNE_INTERVAL_SECS: u64 = 300;
+
 mod bootstrap;
 mod checkpoint;
 mod http;
@@ -1077,10 +1091,11 @@ mod routes;
 
 pub use bootstrap::*;
 use checkpoint::{complete_settled_mtc_order_parallel, ensure_checkpoint, CheckpointFor};
+use checkpoint::CheckpointFlight;
 use http::*;
 use jws::{verify_acme_jws, VerifiedJwsCaller};
 pub use mirror::*;
-use persistence::{replay_gateway_wal_if_exists, GatewayWalTracker};
+use persistence::{persist_unlocked, replay_gateway_wal_if_exists, GatewayWalTracker};
 use routes::*;
 
 /// Cap on unsealed zero-Gas gateway operations (`new-account`, `key-change`) buffered within a
@@ -1167,7 +1182,7 @@ struct CachedV8ProofIndex {
     height: u64,
     header_hash: Hash256,
     state_root: Hash256,
-    kv_map: BTreeMap<Hash256, Vec<u8>>,
+    tree: StateTree,
     block_json: Value,
     sig_cbor_hex: String,
     pk_cbor_hex: String,
@@ -1248,7 +1263,7 @@ pub(crate) struct MtcFinalizeBatchQueue {
 
 /// Group-commit micro-batch settlement coordinator for concurrent `POST /acme/finalize/{id}`
 /// requests (`P1`: 0 ms latency when `active_workers == 1`; coalesces `B >= 2` concurrent orders
-/// into 1 block per payer, 1 deferred `append.wal` fsync, and 1 `GWL2` `gateway.wal` delta fsync).
+/// into 1 block for all payers, 1 deferred `append.wal` fsync, and 1 `GWL2` `gateway.wal` delta fsync).
 #[derive(Default)]
 pub(crate) struct MtcFinalizeBatchCoordinator {
     pub(crate) active_workers: AtomicUsize,
@@ -1256,19 +1271,18 @@ pub(crate) struct MtcFinalizeBatchCoordinator {
     pub(crate) queue_cv: std::sync::Condvar,
 }
 
-/// Cached CA-signed `/pki/mtc/{track}/cosigners.json` payload (`M12`).
+/// Cached CA-signed `/pki/mtc/{track}/cosigners.json` payload (`M12`). The signature does not
+/// cover `treeSize` and `rootHashHex`, so those are filled in for every response.
 #[derive(Clone, Debug)]
 struct CachedMtcCosignersStatus {
     revision: u64,
     log_number: u16,
     active_gen_count: usize,
-    tree_size: u64,
-    root_hash: [u8; 32],
     retired_len: usize,
     landmarks_valid_until: u64,
     issued_unix: u64,
     expires_unix: u64,
-    body_bytes: Vec<u8>,
+    status: Value,
 }
 
 pub struct AcmeGatewayState {
@@ -1315,8 +1329,9 @@ pub struct AcmeGatewayState {
     /// signed `cosigners.json` responses immediately (`M12`).
     pub mtc_status_revision: u64,
     cleaned_retired_generations: usize,
+    last_ephemeral_prune_unix: u64,
     mirror_in_flight: Arc<Mutex<BTreeSet<(MtcCaTrack, SocketAddr)>>>,
-    mtc_checkpoint_singleflight: Arc<(Mutex<[bool; 2]>, std::sync::Condvar)>,
+    mtc_checkpoint_singleflight: Arc<(Mutex<[CheckpointFlight; 2]>, std::sync::Condvar)>,
     pub(crate) mtc_microbatch: Arc<MtcFinalizeBatchCoordinator>,
     mtc_cosigners_cache: Mutex<BTreeMap<MtcCaTrack, CachedMtcCosignersStatus>>,
     /// Revoked certificate serials whose in-memory revocation succeeded but disk persistence failed,
@@ -1839,6 +1854,15 @@ impl AcmeGatewayState {
         Ok(eligible)
     }
 
+    /// [`Self::prune_expired_ephemeral_acme_state`], at most every
+    /// [`EPHEMERAL_PRUNE_INTERVAL_SECS`].
+    pub(crate) fn prune_ephemeral_acme_state_if_due(&mut self, now_unix: u64) {
+        if now_unix.abs_diff(self.last_ephemeral_prune_unix) >= EPHEMERAL_PRUNE_INTERVAL_SECS {
+            self.last_ephemeral_prune_unix = now_unix;
+            self.prune_expired_ephemeral_acme_state(now_unix);
+        }
+    }
+
     /// Prunes expired ACME `orders` (> 24 h past `expires_rfc3339`), orphaned `authzs` /
     /// `chall_to_authz`, and caps `self.blocks` to prevent unbounded in-RAM growth (`MT-02`).
     pub fn prune_expired_ephemeral_acme_state(&mut self, now_unix: u64) {
@@ -1988,12 +2012,9 @@ impl AcmeGatewayState {
         smt_key: &Hash256,
         rec: &CtCertRecord,
     ) -> Result<PqIccsaCredential, String> {
-        let kv_map = self.chain.build_standalone_v8_kv_map()?;
-        let v8_root = crate::state_delta::compute_standalone_v8_state_root(&kv_map);
-        let queried_key = cert_state_key(smt_key);
-        let V8StateProof::Inclusion(v8_cert_proof) =
-            prove_standalone_v8_state_key(&kv_map, &queried_key)
-        else {
+        let tree = self.chain.v8_state_tree()?;
+        let v8_root = tree.root();
+        let V8StateProof::Inclusion(v8_cert_proof) = tree.prove(&cert_state_key(smt_key)) else {
             return Err("ICCSA_MISSING_V8_CERT_STATE_PROOF".into());
         };
         let cur_h = self.chain.height;
@@ -2041,7 +2062,7 @@ impl AcmeGatewayState {
 }
 
 fn send_acme_problem(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     state: &mut AcmeGatewayState,
     status: u16,
     err_type: &str,
@@ -2255,10 +2276,8 @@ impl AcmeGatewayState {
                 }
             }
         }
-        let (root, kv_map) = self
-            .chain
-            .export_v8_state_index()
-            .map_err(|e| (500, e))?;
+        let tree = self.chain.v8_state_tree().map_err(|e| (500, e))?;
+        let root = tree.root();
         if root != blk.state_root {
             return Err((
                 409,
@@ -2274,7 +2293,7 @@ impl AcmeGatewayState {
             height: blk.height,
             header_hash,
             state_root: root,
-            kv_map,
+            tree,
             block_json: finalized_block_proof_header_json(blk),
             sig_cbor_hex: hex::encode(sig_cbor),
             pk_cbor_hex: hex::encode(pk_cbor),
@@ -2324,7 +2343,7 @@ fn state_proof_json_from_index(
     idx: &CachedV8ProofIndex,
     state_key: &Hash256,
 ) -> Result<Value, (u16, String)> {
-    let proof = crate::state_delta::prove_standalone_v8_state_key(&idx.kv_map, state_key);
+    let proof = idx.tree.prove(state_key);
     let kind = match &proof {
         crate::state_delta::V8StateProof::Inclusion(_) => "inclusion",
         crate::state_delta::V8StateProof::Exclusion { .. } => "exclusion",
@@ -2504,7 +2523,7 @@ fn extract_operator_bearer_token(req: &HttpRequest) -> Option<&str> {
 }
 
 fn directory(
-    stream: &mut TcpStream,
+    stream: &mut ResponseBuf,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
     let st = shared_state.lock().unwrap();
@@ -2557,11 +2576,20 @@ fn directory(
     write_http_response(stream, 200, "OK", "application/json", &[], &dir);
 }
 
+/// Which routes a listener serves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HttpScope {
+    Public,
+    /// `GET /mtc/*` only, for the local mirror daemons.
+    MirrorSource,
+}
+
 fn handle_http_connection(
     stream: TcpStream,
     shared_state: std::sync::Weak<Mutex<AcmeGatewayState>>,
     mtc_http_view: Arc<RwLock<MtcDualTrackTiledStore>>,
     stop_flag: Arc<AtomicBool>,
+    scope: HttpScope,
 ) {
     let mut reader = BufReader::new(stream);
     let mut reqs_served = 0usize;
@@ -2594,6 +2622,10 @@ fn handle_http_connection(
             }
             Err(HttpReadError::Malformed) => break,
         };
+        if scope == HttpScope::MirrorSource && !(req.method == "GET" && req.path.starts_with("/mtc/"))
+        {
+            break;
+        }
         let Some(st_arc) = shared_state.upgrade() else {
             break;
         };
@@ -2605,15 +2637,17 @@ fn handle_http_connection(
         set_http_keep_alive_for_current_request(allow_ka);
         reqs_served += 1;
 
-        dispatch_single_http_request(reader.get_mut(), &req, &st_arc, &mtc_http_view);
-        if !take_http_keep_alive_after_response() {
+        let mut response = ResponseBuf::default();
+        dispatch_single_http_request(&mut response, &req, &st_arc, &mtc_http_view);
+        drop(st_arc);
+        if response.send(reader.get_mut()).is_err() || !take_http_keep_alive_after_response() {
             break;
         }
     }
 }
 
 fn dispatch_single_http_request(
-    mut stream: &mut TcpStream,
+    mut stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
     mtc_http_view: &Arc<RwLock<MtcDualTrackTiledStore>>,
@@ -2849,7 +2883,7 @@ fn dispatch_single_http_request(
     unknown_endpoint(&mut stream, &shared_state);
 }
 
-fn unknown_endpoint(stream: &mut TcpStream, shared_state: &Mutex<AcmeGatewayState>) {
+fn unknown_endpoint(stream: &mut ResponseBuf, shared_state: &Mutex<AcmeGatewayState>) {
     let mut st = shared_state.lock().unwrap();
     send_acme_problem(
         stream,
