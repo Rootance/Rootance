@@ -869,10 +869,13 @@ pub(in crate::acme_server) fn finalize(
                     .tree_size()
                     >= max_gen
             {
-                let _ = st.promote_checkpointed_mtc_landmark_for_log(
-                    mtc_track,
-                    target_log,
-                    now_unix,
+                let promoted = matches!(
+                    st.promote_checkpointed_mtc_landmark_for_log(
+                        mtc_track,
+                        target_log,
+                        now_unix,
+                    ),
+                    Ok(Some(_))
                 );
                 let covered_or_bg_drained = st.config.mtc_landmark_interval_secs > 0
                     || st
@@ -888,8 +891,10 @@ pub(in crate::acme_server) fn finalize(
                             .mtc_logs
                             .current_log(mtc_track)
                             .tree_size();
-                if covered_or_bg_drained {
-                    let _ = st.rotate_mtc_log_via_block(mtc_track);
+                let rotated =
+                    covered_or_bg_drained && st.rotate_mtc_log_via_block(mtc_track).is_ok();
+                if promoted && !rotated {
+                    st.persist_snapshot();
                 }
             }
         }

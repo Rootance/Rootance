@@ -1124,9 +1124,19 @@ pub fn start_gateway_with_config(
             );
         }
         let mtc_dir = config.data_dir.as_ref().map(|d| d.join("mtc_tiles"));
+        let disk_pubs = mtc_dir
+            .as_deref()
+            .map(MtcDualTrackTiledStore::read_disk_publications)
+            .unwrap_or_default();
         chain.restore_ledger_snapshot_with_mtc_dir(snap.chain_snapshot.clone(), mtc_dir)?;
         if let Some(ref dir) = config.data_dir {
             replay_gateway_wal_if_exists(dir, &mut chain, snap)?;
+        }
+        if !disk_pubs.is_empty() {
+            chain
+                .cert_registry
+                .mtc_logs
+                .salvage_valid_publications(disk_pubs)?;
         }
         chain.next_bundle_id = chain.next_bundle_id.max(min_next_ica_bundle_id);
         if chain.clock == ChainClock::Manual {
@@ -1696,7 +1706,8 @@ pub fn start_gateway_with_config(
                                 track, cur_log_no, now_unix,
                             )
                         }) {
-                            advanced_any = true;
+                            st.persist_snapshot();
+                            advanced_any = false;
                         }
                     }
                     // Rotation can leave leaves without a Landmark, so drain those generations too.
@@ -1727,7 +1738,8 @@ pub fn start_gateway_with_config(
                                 track, log_number, now_unix,
                             )
                         }) {
-                            advanced_any = true;
+                            st.persist_snapshot();
+                            advanced_any = false;
                         }
                     }
                     if st.mtc_log_rotation_due(track, now_unix)

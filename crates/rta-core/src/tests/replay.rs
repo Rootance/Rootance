@@ -527,4 +527,20 @@ fn gateway_block_charges_every_payer_and_replays() {
     moved.gateway_fees[1].gas_cost = 2;
     moved.gateway_fees[2].gas_cost = 2;
     assert!(chain.replay_block(&moved, &pk).is_err());
+
+    // Structural block body verification must reject tampered `gateway_fees` gas sum or oversized
+    // `gateway_fees` vectors BEFORE running 43-of-64 finality signature verification.
+    let mut wrong_sum = blk.clone();
+    wrong_sum.gateway_fees[0].gas_cost += 1;
+    let sum_err = crate::block::verify_block_body_and_invariants_with_clock(&wrong_sum, None, 0)
+        .unwrap_err();
+    assert!(sum_err.contains("gas_cost sum"), "{sum_err}");
+
+    let mut too_many = blk.clone();
+    too_many.gateway_fees =
+        vec![fee(prepaid, None, 0); crate::chain_kernel::MAX_GATEWAY_FEES_PER_BLOCK + 1];
+    too_many.tx_count = too_many.gateway_fees.len();
+    let cap_err = crate::block::verify_block_body_and_invariants_with_clock(&too_many, None, 0)
+        .unwrap_err();
+    assert!(cap_err.contains("exceeds cap"), "{cap_err}");
 }

@@ -319,6 +319,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             }
         }
 
+        let disk_mtc_pubs = mtc_tile_dir
+            .as_deref()
+            .map(rta_core::mtc_plants::tiled_log::MtcDualTrackTiledStore::read_disk_publications)
+            .unwrap_or_default();
+
         let (
             mut mtc_store,
             replay_from_ord,
@@ -587,6 +592,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         }
         if !anchor_applied && inmem_anchor_layout.is_some() {
             apply_anchor_boundary(&mut mtc_store)?;
+        }
+        if !disk_mtc_pubs.is_empty() {
+            mtc_store
+                .inner_mut()
+                .salvage_valid_publications(disk_mtc_pubs)?;
         }
 
         if header_log.tree_size() != target_block_leaves {

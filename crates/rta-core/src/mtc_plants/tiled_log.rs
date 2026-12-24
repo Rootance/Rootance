@@ -879,23 +879,64 @@ struct GenerationPublicationCbor {
 }
 
 /// What one log published since a [`MtcPublicationMark`] was taken.
-#[derive(Clone, Debug, Cbor)]
-pub(crate) struct MtcPublicationDelta {
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct MtcPublicationDelta {
     #[cbor(key = 1)]
-    log_number: u16,
-    /// Present if there is a newer one.
+    pub(crate) log_number: u16,
+    /// Present if there is a newer or updated one.
     #[cbor(key = 2)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    latest_checkpoint: Option<MtcCheckpoint>,
+    pub(crate) latest_checkpoint: Option<MtcCheckpoint>,
     #[cbor(key = 3)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    landmarks: Vec<MtcLandmarkRecord>,
+    pub(crate) landmarks: Vec<MtcLandmarkRecord>,
 }
 
-/// Per log number: how many landmark records there were, and tree size and time of the latest
-/// checkpoint.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct MtcPublicationMark(BTreeMap<u16, (usize, Option<(u64, u64)>)>);
+#[cfg(any(test, feature = "standalone-gateway"))]
+pub(super) fn checkpoint_publication_digest(cp: &MtcCheckpoint) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"QTN-MTC-CP-MARK-V1|");
+    h.update((cp.ca_id.as_bytes().len() as u32).to_be_bytes());
+    h.update(cp.ca_id.as_bytes());
+    h.update(cp.log_number.to_be_bytes());
+    h.update(cp.timestamp_unix.to_be_bytes());
+    h.update(cp.prev_tree_size.to_be_bytes());
+    h.update(cp.tree_size.to_be_bytes());
+    h.update(cp.root_hash.as_slice());
+    for sub in [cp.left_covering, cp.right_covering] {
+        h.update(sub.start.to_be_bytes());
+        h.update(sub.end.to_be_bytes());
+        h.update(sub.subtree_hash.as_slice());
+    }
+    for sigs in [
+        &cp.checkpoint_signatures,
+        &cp.left_subtree_signatures,
+        &cp.right_subtree_signatures,
+    ] {
+        h.update((sigs.len() as u32).to_be_bytes());
+        for sig in sigs {
+            h.update((sig.cosigner_id.as_bytes().len() as u32).to_be_bytes());
+            h.update(sig.cosigner_id.as_bytes());
+            h.update((sig.signature.len() as u32).to_be_bytes());
+            h.update(sig.signature.as_slice());
+        }
+    }
+    h.update((cp.checkpoint_note_meta.len() as u32).to_be_bytes());
+    for m in &cp.checkpoint_note_meta {
+        h.update((m.cosigner_id.as_bytes().len() as u32).to_be_bytes());
+        h.update(m.cosigner_id.as_bytes());
+        h.update(m.key_id.as_slice());
+        h.update(m.timestamp_unix.to_be_bytes());
+    }
+    h.finalize().into()
+}
+
+/// Per log number: how many landmark records there were, and `(tree_size, timestamp_unix, digest)`
+/// of the latest checkpoint so same-second targeted coverings and `note_meta` updates are tracked.
+#[cfg(any(test, feature = "standalone-gateway"))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MtcPublicationMark(BTreeMap<u16, (usize, Option<(u64, u64, [u8; 32])>)>);
 
 #[derive(Clone, Debug, Cbor)]
 struct DiskDualTrackStoreAnchorCbor {

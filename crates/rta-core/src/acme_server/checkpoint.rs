@@ -22,7 +22,9 @@ pub(super) struct CheckpointFlight {
     busy: bool,
     round: u64,
     log_number: u16,
-    /// Last round whose cosignature collection failed, as `(round, log_number, error)`.
+    /// Highest round whose checkpoint was verified and installed in memory / `meta.cbor`.
+    last_ok_round: u64,
+    /// Last round whose cosignature collection or installation failed, as `(round, log_number, error)`.
     failed: Option<(u64, u16, String)>,
 }
 
@@ -410,15 +412,6 @@ impl AcmeGatewayState {
         track: MtcCaTrack,
         result: Result<crate::mtc_plants::tiled_log::MtcCheckpoint, String>,
     ) -> Result<crate::mtc_plants::tiled_log::MtcCheckpoint, String> {
-        {
-            let mut flights = self.mtc_checkpoint_singleflight.0.lock().unwrap();
-            let flight = &mut flights[mtc_track_idx(track)];
-            flight.busy = false;
-            if let Err(e) = &result {
-                flight.failed = Some((flight.round, flight.log_number, e.clone()));
-            }
-            self.mtc_checkpoint_singleflight.1.notify_all();
-        }
         let published = result.and_then(|cp| {
             let log = self
                 .chain
@@ -441,6 +434,16 @@ impl AcmeGatewayState {
             self.mtc_window_id = self.mtc_window_id.saturating_add(1);
             Ok(cp)
         });
+        {
+            let mut flights = self.mtc_checkpoint_singleflight.0.lock().unwrap();
+            let flight = &mut flights[mtc_track_idx(track)];
+            flight.busy = false;
+            match &published {
+                Ok(_) => flight.last_ok_round = flight.round,
+                Err(e) => flight.failed = Some((flight.round, flight.log_number, e.clone())),
+            }
+            self.mtc_checkpoint_singleflight.1.notify_all();
+        }
         self.sync_mtc_http_view();
         published
     }
@@ -477,6 +480,7 @@ impl AcmeGatewayState {
         if !can_promote {
             return Ok(None);
         }
+        self.ensure_ledger_durable()?;
         let max_life = mtc_landmark_lifetime_secs(track);
         let rec = self
             .chain
@@ -789,7 +793,13 @@ impl Drop for SingleflightResetGuard {
     fn drop(&mut self) {
         if self.armed {
             if let Ok(mut flights) = self.sf.0.lock() {
-                flights[self.track_idx].busy = false;
+                let flight = &mut flights[self.track_idx];
+                flight.busy = false;
+                flight.failed = Some((
+                    flight.round,
+                    flight.log_number,
+                    "MTC_CHECKPOINT_ROUND_ABORTED".into(),
+                ));
                 self.sf.1.notify_all();
             }
         }
@@ -847,6 +857,7 @@ fn checkpoint_waiters_share_a_failed_round() {
             busy: true,
             round: 7,
             log_number: 1,
+            last_ok_round: 0,
             failed: None,
         };
         drop(flights);
@@ -957,6 +968,301 @@ fn checkpoint_is_never_signed_before_the_ledger_is_durable() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn completed_round_waiter_ignores_later_round_failure_and_install_error_is_shared() {
+    let (_, shared) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19999, 0, false);
+    let track = MtcCaTrack::TrackAPublicWebPki;
+    let idx = mtc_track_idx(track);
+    let now = unix_now_secs();
+    {
+        let mut st = shared.lock().unwrap();
+        st.chain
+            .cert_registry
+            .mtc_logs
+            .append_to_current_log(track, &[MtcLogEntry::null_entry()])
+            .unwrap();
+        // Mint a real checkpoint at tree_size = 1, then simulate a waiter that joined round 7
+        // right before round 7 succeeded and round 8 failed.
+        st.mint_mtc_checkpoint_for_track(track, now).unwrap();
+        let mut flights = st.mtc_checkpoint_singleflight.0.lock().unwrap();
+        flights[idx] = CheckpointFlight {
+            busy: true,
+            round: 7,
+            log_number: 1,
+            last_ok_round: 0,
+            failed: None,
+        };
+        // Temporarily clear `latest_checkpoint` until round 7 "finishes" while waiter sleeps.
+    }
+    let saved_cp = {
+        let mut st = shared.lock().unwrap();
+        let log = st.chain.cert_registry.mtc_logs.current_log_mut(track);
+        log.recent_checkpoints.clear();
+        log.latest_checkpoint.take().unwrap()
+    };
+    let sf = Arc::clone(&shared.lock().unwrap().mtc_checkpoint_singleflight);
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            let st = shared.lock().unwrap();
+            ensure_checkpoint(&shared, st, CheckpointFor::Landmark(track), now).1
+        });
+        thread::sleep(Duration::from_millis(80));
+        {
+            let mut st = shared.lock().unwrap();
+            st.chain
+                .cert_registry
+                .mtc_logs
+                .current_log_mut(track)
+                .record_published_checkpoint(saved_cp.clone());
+            let mut flights = sf.0.lock().unwrap();
+            // Round 7 succeeded (`last_ok_round = 7`), then round 8 ran and failed before
+            // the waiter woke up from the condvar.
+            flights[idx].busy = false;
+            flights[idx].round = 8;
+            flights[idx].last_ok_round = 7;
+            flights[idx].failed = Some((8, 1, "later round failed".into()));
+        }
+        sf.1.notify_all();
+        waiter
+            .join()
+            .unwrap()
+            .expect("waiter whose round succeeded must not be failed by round 8");
+    });
+
+    // Also verify `finish_checkpoint` records `flight.failed` when post-collect installation fails.
+    {
+        let mut st = shared.lock().unwrap();
+        {
+            let mut flights = st.mtc_checkpoint_singleflight.0.lock().unwrap();
+            flights[idx] = CheckpointFlight {
+                busy: true,
+                round: 9,
+                log_number: 1,
+                last_ok_round: 7,
+                failed: None,
+            };
+        }
+        let mut bad_cp = saved_cp;
+        bad_cp.tree_size = 99;
+        let err = st.finish_checkpoint(track, Ok(bad_cp)).unwrap_err();
+        assert!(err.contains("MTC_CHECKPOINT_EXCEEDS_LOG_TREE_SIZE"), "{err}");
+        let flights = st.mtc_checkpoint_singleflight.0.lock().unwrap();
+        assert!(!flights[idx].busy);
+        assert_eq!(flights[idx].last_ok_round, 7);
+        assert_eq!(
+            flights[idx].failed.as_ref().map(|(r, l, _)| (*r, *l)),
+            Some((9, 1))
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unsealed_mtc_append_fails_closed_and_crash_salvages_landmark_and_same_sec_checkpoint() {
+    use crate::mtc_plants::{
+        encode_mtc_serial, leaf_or_mtc_cert_smt_key, DER_ALG_ID_ML_DSA_65, TbsCertLogEntryParams,
+        QTN_DEFAULT_PEN,
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "qtn-mtc-salvage-{}-{}",
+        std::process::id(),
+        unix_now_ms()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    super::bootstrap::seed_cached_test_data_dir(&dir).unwrap();
+    let cfg = GatewayConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        data_dir: Some(dir.clone()),
+        initial_presig_bundles: 0,
+        vetkd_pool_slots: 16,
+        eager_initial_crls: false,
+        mtc_landmark_interval_secs: 0,
+        ..GatewayConfig::devnet_local()
+    };
+    let (_, shared, handle) = start_gateway_with_config(cfg.clone()).unwrap();
+    let track = MtcCaTrack::TrackAPublicWebPki;
+    let t0 = unix_now_secs().max(1_780_000_000);
+    let user_owner = AccountId::from_bytes([0x55; 16]);
+
+    let make_append_op = |ica_ski: &[u8; 20], idx: u64, h: u64, nb: u64| -> SystemOp {
+        let na = nb + 3_599; // inclusive validity = 3,600 s => 1,800 blocks
+        let spki_sha256 = [idx as u8 + 0x21; 32];
+        let tbs = (TbsCertLogEntryParams {
+            issuer_ca_id: track.ca_id(QTN_DEFAULT_PEN),
+            track,
+            not_before_unix: nb,
+            not_after_unix: na,
+            common_name: format!("leaf{idx}.example"),
+            dns_sans: vec![format!("leaf{idx}.example")],
+            ip_sans: vec![],
+            uri_sans: vec![],
+            email_sans: vec![],
+            spki_alg_tlv: DER_ALG_ID_ML_DSA_65.to_vec(),
+            spki_sha256,
+            subject_key_id: None,
+            authority_key_id: None,
+            aia_ca_issuers_url: None,
+        })
+        .encode_entry()
+        .unwrap();
+        let entry_tls = MtcLogEntry::new_tbs_cert(tbs).encode().unwrap();
+        let serial_be = encode_mtc_serial(1, idx).unwrap().to_be_bytes().to_vec();
+        let smt_key = leaf_or_mtc_cert_smt_key(ica_ski, QTN_DEFAULT_PEN, &serial_be);
+        SystemOp::AppendMtcLogEntry {
+            track,
+            expected_log_number: 1,
+            expected_index: idx,
+            entry_tls: ByteBuf::from(entry_tls),
+            record_key: ByteArray::new(smt_key),
+            height: h,
+            record: CtCertRecord {
+                serial_bytes: ByteBuf::from(serial_be),
+                subject_dn: format!("CN=leaf{idx}.example"),
+                spki_sha256: ByteArray::new(spki_sha256),
+                logged_at_height: h,
+                updated_at_height: h,
+                expires_at_height: h + 1_800,
+                status: CertLifecycleStatus::Active,
+                expires_at_unix_secs: na,
+            },
+            owner: user_owner,
+        }
+    };
+
+    // 1. Compact baseline snapshot at `tree_size = 1`, Landmark #1 at `tree_size = 1`.
+    {
+        let mut st = shared.lock().unwrap();
+        let h = st.chain.next_block_height().unwrap();
+        let op0 = make_append_op(&st.chain.ica_ski, 0, h, t0);
+        st.chain
+            .settle_system_ops_block(GATEWAY_PROPOSER_ACCOUNT, vec![op0], Some(h))
+            .unwrap();
+        st.try_persist_snapshot().unwrap();
+        st.mint_mtc_checkpoint_for_track(track, t0).unwrap();
+        let lm1 = st
+            .promote_checkpointed_mtc_landmark_for_log(track, 1, t0)
+            .unwrap()
+            .expect("landmark #1");
+        assert_eq!((lm1.landmark_number, lm1.tree_size), (1, 1));
+        st.persist_full_compacted_snapshot();
+    }
+
+    // 2. Grow log via sealed blocks in `GWL2` WAL frames (`tree_size = 1 -> 3`) WITHOUT compacting
+    //    `state.cbor`, mint two checkpoints at the SAME `t1` second (the second with `prev_size_override = 0`),
+    //    persist the `GWL2` frame, and then allocate Landmark #2 in `meta.cbor` WITHOUT writing a
+    //    follow-up `GWL2` frame (simulating crash right after `meta.cbor` fsync).
+    let t1 = t0 + 10;
+    let (expected_cp, expected_lm2) = {
+        let mut st = shared.lock().unwrap();
+        for expected_idx in [1u64, 2u64] {
+            let h = st.chain.next_block_height().unwrap();
+            let op = make_append_op(&st.chain.ica_ski, expected_idx, h, t1);
+            st.chain
+                .settle_system_ops_block(GATEWAY_PROPOSER_ACCOUNT, vec![op], Some(h))
+                .unwrap();
+        }
+        st.try_persist_snapshot().unwrap();
+
+        // Checkpoint A at `(tree_size = 3, ts = t1)` with default `prev_tree_size = 1`:
+        let cp_a = st.mint_mtc_checkpoint_for_log_inner(track, 1, t1, None).unwrap();
+        assert_eq!((cp_a.tree_size, cp_a.prev_tree_size, cp_a.timestamp_unix), (3, 1, t1));
+        st.try_persist_snapshot().unwrap();
+
+        // Same-second targeted Checkpoint B at `(tree_size = 3, ts = t1)` with `prev_size_override = Some(0)`:
+        let cp_b = st
+            .mint_mtc_checkpoint_for_log_inner(track, 1, t1, Some(0))
+            .unwrap();
+        assert_eq!((cp_b.tree_size, cp_b.prev_tree_size, cp_b.timestamp_unix), (3, 0, t1));
+        assert_ne!(cp_a.left_covering, cp_b.left_covering);
+        st.try_persist_snapshot().unwrap();
+
+        // Allocate Landmark #2 (`tree_size = 3`) in `meta.cbor` and simulate abrupt crash BEFORE
+        // `gateway.wal` records Landmark #2!
+        let trust = Arc::clone(&st.mtc_checkpoint_trust[&track]);
+        let lm2 = st
+            .chain
+            .cert_registry
+            .mtc_logs
+            .log_mut(track, 1)
+            .unwrap()
+            .allocate_landmark(t1, mtc_landmark_lifetime_secs(track), &trust)
+            .unwrap()
+            .expect("landmark #2");
+        assert_eq!((lm2.landmark_number, lm2.tree_size), (2, 3));
+        assert!(
+            fs::metadata(dir.join("gateway.wal")).unwrap().len() > 0,
+            "must recover through non-empty GWL2 WAL on top of older state.cbor"
+        );
+        (cp_b, lm2)
+    };
+    handle.stop();
+    drop(shared);
+
+    // 3. Cold restart MUST preserve BOTH same-second Checkpoint B (`prev_tree_size == 0`) AND
+    //    salvaged Landmark #2 (`landmark_number == 2, tree_size == 3`), and the next landmark must
+    //    advance to `#3` (never equivocating `#2`).
+    let (_, shared2, handle2) = start_gateway_with_config(cfg).unwrap();
+    {
+        let mut st2 = shared2.lock().unwrap();
+        let log = st2.chain.cert_registry.mtc_logs.current_log(track);
+        assert_eq!(log.tree_size(), 3);
+        assert_eq!(log.latest_checkpoint.as_ref(), Some(&expected_cp));
+        assert_eq!(log.landmarks.records.len(), 3);
+        assert_eq!(log.landmarks.records[2], expected_lm2);
+
+        let h = st2.chain.next_block_height().unwrap();
+        let op3 = make_append_op(&st2.chain.ica_ski, 3, h, t1);
+        st2.chain
+            .settle_system_ops_block(GATEWAY_PROPOSER_ACCOUNT, vec![op3], Some(h))
+            .unwrap();
+        st2.try_persist_snapshot().unwrap();
+        let lm3 = st2
+            .advance_mtc_landmark_for_log(track, 1, t1 + 60)
+            .unwrap()
+            .expect("landmark #3");
+        assert_eq!((lm3.landmark_number, lm3.tree_size), (3, 4));
+
+        // 4a. Pending MTC `SystemOp` (`RotateMtcLog`) MUST fail closed even when `data_dir` is writable.
+        let next_h = st2.chain.next_block_height().unwrap();
+        st2.chain.pending_system_ops.push(SystemOp::RotateMtcLog {
+            track,
+            expected_new_log_number: 2,
+            height: next_h,
+        });
+        let pending_err = st2.mint_mtc_checkpoint_for_track(track, t1 + 80).unwrap_err();
+        assert!(pending_err.contains("MTC_LEDGER_NOT_DURABLE"), "{pending_err}");
+        st2.chain.pending_system_ops.clear();
+
+        // 4b. Direct unsealed `mtc_logs` append (without advancing `chain.height`, after `gateway.wal`
+        //     was already fsynced!) MUST NOT be treated as durable via stale `last_persisted_chain_height`:
+        //     it fails closed when `data_dir` is unwritable, and forces full `state.cbor` compaction
+        //     (`gateway.wal` truncated to 0) when `data_dir` is writable.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            st2.chain
+                .cert_registry
+                .mtc_logs
+                .append_to_current_log(track, &[MtcLogEntry::null_entry()])
+                .unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+            let err = st2.mint_mtc_checkpoint_for_track(track, t1 + 90).unwrap_err();
+            assert!(err.contains("MTC_LEDGER_NOT_DURABLE"), "{err}");
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let cp5 = st2.mint_mtc_checkpoint_for_track(track, t1 + 90).unwrap();
+            assert_eq!(cp5.tree_size, 5);
+            assert_eq!(
+                fs::metadata(dir.join("gateway.wal")).unwrap().len(),
+                0,
+                "unsealed mtc_logs mutation must force full state.cbor compaction instead of delta GWL2"
+            );
+        }
+    }
+    handle2.stop();
+    drop(shared2);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 pub(super) enum CheckpointFor<'a> {
     Order(&'a str),
     Landmark(MtcCaTrack),
@@ -1057,21 +1363,63 @@ pub(super) fn ensure_checkpoint<'a>(
         if let Some(round) = joined {
             let sf = Arc::clone(&st.mtc_checkpoint_singleflight);
             drop(st);
-            // Share a failed round instead of letting every waiter repeat it in turn. Otherwise
-            // N orders behind an unreachable mirror would wait N deadlines, one after another.
+            // Share a failed round instead of letting every waiter repeat it in turn, unless that
+            // round actually succeeded before a later round failed.
             let failure = {
                 let mut flights = sf.0.lock().unwrap();
                 while flights[track_idx].busy && flights[track_idx].round == round {
                     flights = sf.1.wait(flights).unwrap();
                 }
-                flights[track_idx]
-                    .failed
-                    .as_ref()
-                    .filter(|(failed, log, _)| *failed >= round && *log == log_no)
-                    .map(|(_, _, e)| e.clone())
+                let flight = &flights[track_idx];
+                (flight.last_ok_round < round)
+                    .then(|| {
+                        flight
+                            .failed
+                            .as_ref()
+                            .filter(|(failed, log, _)| *failed >= round && *log == log_no)
+                            .map(|(_, _, e)| e.clone())
+                    })
+                    .flatten()
             };
             st = shared.lock().unwrap();
             if let Some(e) = failure {
+                let already_satisfied = match target {
+                    CheckpointFor::Order(id) => {
+                        st.orders.get(id).is_some_and(|o| o.status == "valid")
+                            || st.pending_settled_mtc_orders.get(id).is_some_and(|p| {
+                                st.chain
+                                    .cert_registry
+                                    .mtc_logs
+                                    .log(p.track, p.log_number)
+                                    .and_then(|l| l.find_covering_checkpoint_for_index(p.index))
+                                    .is_some()
+                            })
+                    }
+                    CheckpointFor::Landmark(_) | CheckpointFor::LandmarkLog { .. } => {
+                        goal.is_some_and(|(t, lno, sz)| {
+                            st.chain
+                                .cert_registry
+                                .mtc_logs
+                                .log(t, lno)
+                                .and_then(|l| l.latest_checkpoint.as_ref())
+                                .is_some_and(|cp| cp.tree_size >= sz)
+                        })
+                    }
+                    CheckpointFor::LeafIndex {
+                        track: t,
+                        log_number: lno,
+                        index,
+                    } => st
+                        .chain
+                        .cert_registry
+                        .mtc_logs
+                        .log(t, lno)
+                        .and_then(|l| l.find_covering_checkpoint_for_index(index))
+                        .is_some(),
+                };
+                if already_satisfied {
+                    return (st, Ok(()));
+                }
                 return (st, Err(e));
             }
             continue;

@@ -1529,3 +1529,265 @@ fn disk_backed_lifecycle_window_a_unseeded_and_window_b_rotate_recover_cleanly()
     });
     let _ = std::fs::remove_dir_all(&tile_dir_cleanup);
 }
+
+#[test]
+fn disk_backed_salvages_meta_cbor_landmark_and_checkpoint_across_stale_mtc_aux_replay() {
+    use crate::storage_engine::{read_mtc_aux, write_mtc_aux, FinalizedBlockArchive};
+    use fips204::traits::{KeyGen, SerDes, Signer};
+    use rta_core::mtc_plants::{
+        build_unsigned_mtc_ca_certificate_der, DER_ALG_ID_ML_DSA_65, MtcCaCertificateParams,
+        MtcCosignerPolicy, MtcCosignerSigAlg, MtcCosignature, MtcLogEntry, MtcVerifierContext,
+        TbsCertLogEntryParams, TrustAnchorId, TrustedCosignerKey, MTC_MIN_SERIAL,
+        QTN_DEFAULT_PEN, TRACK_A_MAX_SERIAL,
+    };
+    use rta_core::system_ops::SystemOp;
+
+    let tile_dir = std::env::temp_dir().join(format!(
+        "qtn-salvage-mtc-aux-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tile_dir);
+    let tile_dir_cleanup = tile_dir.clone();
+
+    let runner = deterministic::Runner::seeded(0x5A17_A6E1);
+    runner.start(|context| async move {
+        let mut chain = make_small_chain(93);
+        let proposer = AccountId::GATEWAY_PROPOSER;
+        let track_a = MtcCaTrack::TrackAPublicWebPki;
+        let ca_id = track_a.ca_id(QTN_DEFAULT_PEN);
+        let genesis_digest = [0x80u8; 32];
+
+        let user_owner = AccountId::from_bytes([0x55; 16]);
+        let ica_ski = chain.ica_ski;
+        let make_append_op = |idx: u64, h: u64| -> SystemOp {
+            let tbs = (TbsCertLogEntryParams {
+                issuer_ca_id: ca_id.clone(),
+                track: track_a,
+                not_before_unix: 1_750_000_000,
+                not_after_unix: 1_750_086_399,
+                common_name: format!("salvage-{idx}.example"),
+                dns_sans: vec![format!("salvage-{idx}.example")],
+                ip_sans: vec![],
+                uri_sans: vec![],
+                email_sans: vec![],
+                spki_alg_tlv: DER_ALG_ID_ML_DSA_65.to_vec(),
+                spki_sha256: [idx as u8 + 1; 32],
+                subject_key_id: None,
+                authority_key_id: None,
+                aia_ca_issuers_url: None,
+            })
+            .encode_entry()
+            .unwrap();
+            let entry_tls = MtcLogEntry::new_tbs_cert(tbs).encode().unwrap();
+            let serial_u64 = rta_core::mtc_plants::encode_mtc_serial(1, idx).unwrap();
+            let serial_be = serial_u64.to_be_bytes().to_vec();
+            let smt_key =
+                rta_core::mtc_plants::leaf_or_mtc_cert_smt_key(&ica_ski, QTN_DEFAULT_PEN, &serial_be);
+            SystemOp::AppendMtcLogEntry {
+                track: track_a,
+                expected_log_number: 1,
+                expected_index: idx,
+                entry_tls: ByteBuf::from(entry_tls),
+                record_key: ByteArray::new(smt_key),
+                height: h,
+                record: rta_core::mtc_plants::CtCertRecord {
+                    serial_bytes: ByteBuf::from(serial_be),
+                    subject_dn: format!("CN=salvage-{idx}.example"),
+                    spki_sha256: ByteArray::new([idx as u8 + 1; 32]),
+                    logged_at_height: h,
+                    updated_at_height: h,
+                    expires_at_height: h + 43_200,
+                    status: rta_core::mtc_plants::CertLifecycleStatus::Active,
+                    expires_at_unix_secs: 1_750_086_399,
+                },
+                owner: user_owner,
+            }
+        };
+
+        let mut store = StorageEngine::open_with_mtc_dir(
+            context.child("salvage_boot"),
+            "val-salvage",
+            Sequential,
+            StorageProfile::simulation_default(),
+            Some(tile_dir.clone()),
+        )
+        .await
+        .unwrap();
+        store
+            .seed_genesis_if_empty(&chain, genesis_digest)
+            .await
+            .unwrap();
+
+        let (ca_pk, ca_sk) = fips204::ml_dsa_65::KG::keygen_from_seed(&[0x31; 32]);
+        let (m1_pk, m1_sk) = fips204::ml_dsa_65::KG::keygen_from_seed(&[0x32; 32]);
+        let (m2_pk, m2_sk) = fips204::ml_dsa_65::KG::keygen_from_seed(&[0x33; 32]);
+        let m1_id = TrustAnchorId::from_arc_list(&[32_473, 1]).unwrap();
+        let m2_id = TrustAnchorId::from_arc_list(&[44_123, 2]).unwrap();
+        let ca_der = build_unsigned_mtc_ca_certificate_der(&MtcCaCertificateParams {
+            ca_id: ca_id.clone(),
+            cosigner_alg: MtcCosignerSigAlg::MlDsa65,
+            cosigner_public_key: ca_pk.into_bytes().to_vec(),
+            serial_number: 1,
+            not_before_unix: 1_700_000_000,
+            not_after_unix: 1_800_000_000,
+            min_serial: MTC_MIN_SERIAL,
+            max_serial: TRACK_A_MAX_SERIAL,
+        })
+        .unwrap();
+        let mirrors: Vec<_> = [(&m1_id, "eu", m1_pk), (&m2_id, "us", m2_pk)]
+            .into_iter()
+            .map(|(id, org, pk)| TrustedCosignerKey {
+                cosigner_id: id.clone(),
+                operator_org_id: org.into(),
+                is_ca_cosigner: false,
+                sig_alg: MtcCosignerSigAlg::MlDsa65,
+                public_key_bytes: pk.into_bytes().to_vec(),
+            })
+            .collect();
+        store.pin_mtc_cosigners(
+            MtcVerifierContext::from_ca_certificate_der(
+                &ca_der,
+                track_a,
+                MtcCosignerPolicy::track_a_cqrp(),
+                track_a.default_max_lifetime_secs(),
+                mirrors,
+                vec![],
+                vec![],
+            )
+            .unwrap(),
+        );
+
+        // Block #1: 1 MTC entry + persisted `PersistedEngineMtcAux` at `tree_size = 1`:
+        let prep1 = chain
+            .prepare_simplex_block(
+                proposer,
+                1,
+                2_000,
+                1,
+                [0x81; 32],
+                vec![make_append_op(0, 1)],
+                vec![],
+            )
+            .unwrap();
+        let (tok1, c1) = store
+            .prepare_speculative_block(genesis_digest, 1, prep1.state_delta())
+            .await
+            .unwrap();
+        let (blk1, delta1) = chain.finalize_prepared_simplex_block(prep1, Some(c1)).unwrap();
+        let d1 = [0x81u8; 32];
+        store
+            .register_speculative_block(tok1, d1, blk1.header_hash())
+            .unwrap();
+        store
+            .commit_block(
+                FinalizedBlockArchive {
+                    ledger_block: &blk1,
+                    simplex_digest: d1,
+                    simplex_block: b"salvage-blk-1",
+                    certificate: b"salvage-cert-1",
+                    certified_digest: d1,
+                },
+                &delta1,
+            )
+            .await
+            .unwrap();
+        store.persist_mtc_aux_metadata().await.unwrap();
+        let stale_aux = read_mtc_aux(store.try_head_meta_ref().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(stale_aux.post_ct_mmb_leaves, 1);
+
+        // Block #2: 2 more MTC entries (`tree_size = 3 < 256`), then mint checkpoint + allocate
+        // Landmark #1 (`tree_size = 3`), and rewind `HeadMeta`'s `PersistedEngineMtcAux` to
+        // `stale_aux` (`tree_size = 1`) to simulate crash after `meta.cbor` fsync before `HeadMeta.sync()`.
+        let prep2 = chain
+            .prepare_simplex_block(
+                proposer,
+                2,
+                4_000,
+                2,
+                [0x82; 32],
+                vec![make_append_op(1, 2), make_append_op(2, 2)],
+                vec![],
+            )
+            .unwrap();
+        let (tok2, c2) = store
+            .prepare_speculative_block(d1, 2, prep2.state_delta())
+            .await
+            .unwrap();
+        let (blk2, delta2) = chain.finalize_prepared_simplex_block(prep2, Some(c2)).unwrap();
+        let d2 = [0x82u8; 32];
+        store
+            .register_speculative_block(tok2, d2, blk2.header_hash())
+            .unwrap();
+        store
+            .commit_block(
+                FinalizedBlockArchive {
+                    ledger_block: &blk2,
+                    simplex_digest: d2,
+                    simplex_block: b"salvage-blk-2",
+                    certificate: b"salvage-cert-2",
+                    certified_digest: d2,
+                },
+                &delta2,
+            )
+            .await
+            .unwrap();
+
+        let expected_cp = store
+            .mint_mtc_checkpoint_durable(track_a, 1_750_000_110, |sub| {
+                let mut out = Vec::with_capacity(3);
+                for (id, sk) in [(&ca_id, &ca_sk), (&m1_id, &m1_sk), (&m2_id, &m2_sk)] {
+                    let mut s = sub.clone();
+                    s.cosigner_id = id.clone();
+                    let msg = s.to_signing_bytes()?;
+                    let sig = sk.try_sign(&msg, b"").map_err(|e| e.to_string())?;
+                    out.push(MtcCosignature {
+                        cosigner_id: id.clone(),
+                        signature: ByteBuf::from(sig.to_vec()),
+                    });
+                }
+                Ok(out)
+            })
+            .await
+            .unwrap();
+        let expected_lm = store
+            .allocate_mtc_landmark_durable(
+                track_a,
+                1_750_000_120,
+                track_a.default_max_lifetime_secs(),
+            )
+            .await
+            .unwrap()
+            .expect("landmark #1 at tree_size = 3");
+        assert_eq!((expected_lm.landmark_number, expected_lm.tree_size), (1, 3));
+
+        {
+            let meta = store.head_meta.as_mut().unwrap();
+            write_mtc_aux(meta, cbor2::to_canonical_vec(&stale_aux).unwrap()).unwrap();
+            store.head_dirty = true;
+            store.flush_head().await.unwrap();
+        }
+        drop(store);
+
+        let reopened = StorageEngine::open_with_mtc_dir(
+            context.child("salvage_reopen"),
+            "val-salvage",
+            Sequential,
+            StorageProfile::simulation_default(),
+            Some(tile_dir),
+        )
+        .await
+        .unwrap();
+        let log = reopened.mtc_tiled_store().current_log(track_a);
+        assert_eq!(log.tree_size(), 3);
+        assert_eq!(log.latest_checkpoint.as_ref(), Some(&expected_cp));
+        assert_eq!(log.landmarks.records.len(), 2);
+        assert_eq!(log.landmarks.records[1], expected_lm);
+    });
+    let _ = std::fs::remove_dir_all(&tile_dir_cleanup);
+}

@@ -462,8 +462,25 @@ pub fn verify_block_body_and_invariants_with_clock(
     if compute_system_ops_root(&block.system_ops) != block.system_ops_root {
         return Err("system_ops_root does not match the block's system operations".into());
     }
-    if !block.gateway_fees.is_empty() && !block.txs.is_empty() {
-        return Err("a gateway-operation block carries no user transactions".into());
+    if !block.gateway_fees.is_empty() {
+        if !block.txs.is_empty() {
+            return Err("a gateway-operation block carries no user transactions".into());
+        }
+        if block.gateway_fees.len() > crate::chain_kernel::MAX_GATEWAY_FEES_PER_BLOCK {
+            return Err(format!(
+                "gateway_fees count {} exceeds cap {}",
+                block.gateway_fees.len(),
+                crate::chain_kernel::MAX_GATEWAY_FEES_PER_BLOCK
+            ));
+        }
+        let fees_gas = block
+            .gateway_fees
+            .iter()
+            .try_fold(0u64, |sum, fee| sum.checked_add(fee.gas_cost))
+            .ok_or("gateway_fees gas_cost sum overflow")?;
+        if fees_gas > crate::chain_kernel::MAX_BLOCK_GAS || fees_gas != block.gas_consumed {
+            return Err("gateway_fees gas_cost sum does not match block.gas_consumed".into());
+        }
     }
     let tx_digests = block_tx_digests(block.height, &block.txs, &block.gateway_fees);
     if block.tx_count != tx_digests.len()
@@ -1852,6 +1869,19 @@ impl StoredCanonicalBlock {
         }
         let s = &self.summary;
         let tx_count = self.canonical_txs.len() + self.gateway_fees.len();
+        if self.gateway_fees.len() > crate::chain_kernel::MAX_GATEWAY_FEES_PER_BLOCK {
+            return Err("CANONICAL_BLOCK_GATEWAY_FEES_EXCEED_CAP".into());
+        }
+        if !self.gateway_fees.is_empty() {
+            let fees_gas = self
+                .gateway_fees
+                .iter()
+                .try_fold(0u64, |sum, fee| sum.checked_add(fee.gas_cost))
+                .ok_or("CANONICAL_BLOCK_GATEWAY_FEES_GAS_OVERFLOW")?;
+            if fees_gas > crate::chain_kernel::MAX_BLOCK_GAS || fees_gas != s.gas_consumed {
+                return Err("CANONICAL_BLOCK_GATEWAY_FEES_GAS_MISMATCH".into());
+            }
+        }
         if s.chain_id != self.header.chain_id
             || s.height != self.header.height
             || (!self.gateway_fees.is_empty() && !self.canonical_txs.is_empty())

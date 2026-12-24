@@ -1161,6 +1161,7 @@ impl MtcDualTrackTiledStore {
         Ok(out)
     }
 
+    #[cfg(any(test, feature = "standalone-gateway"))]
     fn all_logs(&self) -> impl Iterator<Item = (u16, &MtcTiledIssuanceLog)> {
         self.track_a_logs
             .iter()
@@ -1168,12 +1169,18 @@ impl MtcDualTrackTiledStore {
             .map(|(&no, log)| (no, &**log))
     }
 
+    #[cfg(any(test, feature = "standalone-gateway"))]
     pub(crate) fn publication_mark(&self) -> MtcPublicationMark {
         MtcPublicationMark(
             self.all_logs()
                 .map(|(no, log)| {
-                    let checkpoint = log.latest_checkpoint.as_ref();
-                    let checkpoint = checkpoint.map(|cp| (cp.tree_size, cp.timestamp_unix));
+                    let checkpoint = log.latest_checkpoint.as_ref().map(|cp| {
+                        (
+                            cp.tree_size,
+                            cp.timestamp_unix,
+                            checkpoint_publication_digest(cp),
+                        )
+                    });
                     (no, (log.landmarks.records.len(), checkpoint))
                 })
                 .collect(),
@@ -1183,16 +1190,21 @@ impl MtcDualTrackTiledStore {
     /// Landmarks and checkpoints published since `mark`. A ledger WAL has to carry them: reopening
     /// the ledger rolls the logs back to its last full snapshot, which drops everything that was
     /// published for later entries, and then grows them again.
+    #[cfg(any(test, feature = "standalone-gateway"))]
     pub(crate) fn published_since(&self, mark: &MtcPublicationMark) -> Vec<MtcPublicationDelta> {
         self.all_logs()
             .filter_map(|(no, log)| {
                 // Every log starts with landmark zero.
                 let (landmarks, checkpoint) = mark.0.get(&no).copied().unwrap_or((1, None));
                 let new_landmarks = log.landmarks.records.get(landmarks..).unwrap_or_default();
-                let new_checkpoint = log
-                    .latest_checkpoint
-                    .as_ref()
-                    .filter(|cp| checkpoint != Some((cp.tree_size, cp.timestamp_unix)));
+                let new_checkpoint = log.latest_checkpoint.as_ref().filter(|cp| {
+                    checkpoint
+                        != Some((
+                            cp.tree_size,
+                            cp.timestamp_unix,
+                            checkpoint_publication_digest(cp),
+                        ))
+                });
                 (new_checkpoint.is_some() || !new_landmarks.is_empty()).then(|| {
                     MtcPublicationDelta {
                         log_number: no,
@@ -1206,6 +1218,7 @@ impl MtcDualTrackTiledStore {
 
     /// Publishes `published` (oldest first) again once the logs hold their entries again. What is
     /// still there is skipped.
+    #[cfg(any(test, feature = "standalone-gateway"))]
     pub(crate) fn restore_publications(
         &mut self,
         published: Vec<MtcPublicationDelta>,
@@ -1229,11 +1242,9 @@ impl MtcDualTrackTiledStore {
             if let Some(cp) = p.latest_checkpoint {
                 let newest = log.latest_checkpoint.as_ref();
                 if newest.map_or(true, |old| {
-                    (old.tree_size, old.timestamp_unix) < (cp.tree_size, cp.timestamp_unix)
+                    (old.tree_size, old.timestamp_unix) <= (cp.tree_size, cp.timestamp_unix)
                 }) {
-                    log.recent_checkpoints = vec![Arc::new(cp.clone())];
-                    log.latest_checkpoint = Some(cp);
-                    log.latest_checkpoint_verified_trust = None;
+                    log.record_published_checkpoint(cp);
                 }
             }
             log.checkpoint_bodies = Default::default();
@@ -1241,6 +1252,176 @@ impl MtcDualTrackTiledStore {
             restored.insert((track, p.log_number));
         }
         for (track, log_number) in restored {
+            if let Some(log) = self.log(track, log_number) {
+                log.validate_landmarks_and_checkpoint_integrity()?;
+                log.persist_checkpoint_and_compact_wal(0, false, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Snapshots any durable `meta.cbor` landmarks and checkpoints currently on disk under
+    /// `base_dir` BEFORE an older ledger snapshot temporarily truncates the logs prior to WAL /
+    /// journal replay. Call [`Self::salvage_valid_publications`] once replay completes so no
+    /// already-published Landmark or checkpoint over committed leaves can be lost or equivocated.
+    pub fn read_disk_publications(base_dir: &Path) -> Vec<MtcPublicationDelta> {
+        let mut out = Vec::new();
+        for track in [
+            MtcCaTrack::TrackAPublicWebPki,
+            MtcCaTrack::TrackBSovereignAgent,
+        ] {
+            let Ok(entries) = fs::read_dir(base_dir.join(track.slug())) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(s) = name.to_str() else {
+                    continue;
+                };
+                let Some(no_str) = s.strip_prefix("log-") else {
+                    continue;
+                };
+                if no_str.contains('.') {
+                    continue;
+                }
+                let Ok(no) = no_str.parse::<u16>() else {
+                    continue;
+                };
+                if !track.allows_log_number(no) {
+                    continue;
+                }
+                let Ok(raw) = fs::read(entry.path().join("meta.cbor")) else {
+                    continue;
+                };
+                let Ok(meta) = cbor2::from_slice::<PersistedGenerationMeta>(&raw) else {
+                    continue;
+                };
+                if meta.track != track || meta.log_number != no {
+                    continue;
+                }
+                let landmarks = meta
+                    .landmarks
+                    .records
+                    .get(1..)
+                    .unwrap_or_default()
+                    .to_vec();
+                if meta.latest_checkpoint.is_some() || !landmarks.is_empty() {
+                    out.push(MtcPublicationDelta {
+                        log_number: no,
+                        latest_checkpoint: meta.latest_checkpoint,
+                        landmarks,
+                    });
+                }
+            }
+        }
+        out.sort_by_key(|p| p.log_number);
+        out
+    }
+
+    /// Re-attaches any pre-truncation `meta.cbor` landmarks and checkpoints captured by
+    /// [`Self::read_disk_publications`] whose covered leaves and RFC 9162 subtree hashes match the
+    /// post-replay committed log state, discarding anything that belonged to uncommitted tail leaves.
+    pub fn salvage_valid_publications(
+        &mut self,
+        candidates: Vec<MtcPublicationDelta>,
+    ) -> Result<(), String> {
+        let mut touched = std::collections::BTreeSet::new();
+        for p in candidates {
+            let track = if MtcCaTrack::TrackAPublicWebPki.allows_log_number(p.log_number) {
+                MtcCaTrack::TrackAPublicWebPki
+            } else if MtcCaTrack::TrackBSovereignAgent.allows_log_number(p.log_number) {
+                MtcCaTrack::TrackBSovereignAgent
+            } else {
+                continue;
+            };
+            let Some(log) = self.log_mut(track, p.log_number) else {
+                continue;
+            };
+            if log.is_frontier_only() {
+                continue;
+            }
+            let cur_n = log.tree_size();
+            let mut changed = false;
+
+            for lm in p.landmarks {
+                let expected_no = log.landmarks.records.len() as u64;
+                if lm.landmark_number < expected_no {
+                    continue;
+                }
+                if lm.landmark_number != expected_no {
+                    break;
+                }
+                let prev = log.landmarks.records.last().unwrap();
+                if lm.tree_size <= prev.tree_size
+                    || lm.tree_size > cur_n
+                    || lm.expiry_unix < prev.expiry_unix
+                {
+                    break;
+                }
+                let Ok(((ls, le), (rs, re))) =
+                    find_covering_subtrees(prev.tree_size, lm.tree_size)
+                else {
+                    break;
+                };
+                if (lm.left_subtree.start, lm.left_subtree.end) != (ls, le)
+                    || (lm.right_subtree.start, lm.right_subtree.end) != (rs, re)
+                {
+                    break;
+                }
+                let subtrees_match = [lm.left_subtree, lm.right_subtree].iter().all(|sub| {
+                    if sub.start < sub.end {
+                        log.subtree_hash(sub.start, sub.end)
+                            .is_ok_and(|h| ct_eq_bytes(&h, &*sub.subtree_hash))
+                    } else {
+                        sub.start == sub.end && *sub.subtree_hash == EMPTY_TREE_SHA256
+                    }
+                });
+                if !subtrees_match {
+                    break;
+                }
+                Arc::make_mut(&mut log.landmarks).records.push(lm);
+                changed = true;
+            }
+
+            if let Some(cp) = p.latest_checkpoint {
+                let newer = log.latest_checkpoint.as_ref().map_or(true, |old| {
+                    (old.tree_size, old.timestamp_unix) < (cp.tree_size, cp.timestamp_unix)
+                });
+                if newer
+                    && cp.ca_id == log.ca_id
+                    && cp.log_number == log.log_number
+                    && cp.tree_size <= cur_n
+                    && cp.tree_size >= log.landmarks.latest_tree_size()
+                    && cp.validate_covering_ranges().is_ok()
+                {
+                    let root_ok = if cp.tree_size == cur_n {
+                        ct_eq_bytes(&*cp.root_hash, &log.root_hash())
+                    } else {
+                        log.subtree_hash(0, cp.tree_size)
+                            .is_ok_and(|h| ct_eq_bytes(&*cp.root_hash, &h))
+                    };
+                    let coverings_ok = [cp.left_covering, cp.right_covering].iter().all(|sub| {
+                        if sub.start < sub.end {
+                            log.subtree_hash(sub.start, sub.end)
+                                .is_ok_and(|h| ct_eq_bytes(&h, &*sub.subtree_hash))
+                        } else {
+                            sub.start == sub.end && *sub.subtree_hash == EMPTY_TREE_SHA256
+                        }
+                    });
+                    if root_ok && coverings_ok {
+                        log.record_published_checkpoint(cp);
+                        changed = true;
+                    }
+                }
+            }
+
+            if changed {
+                log.checkpoint_bodies = Default::default();
+                log.landmarks_body = Default::default();
+                touched.insert((track, p.log_number));
+            }
+        }
+        for (track, log_number) in touched {
             if let Some(log) = self.log(track, log_number) {
                 log.validate_landmarks_and_checkpoint_integrity()?;
                 log.persist_checkpoint_and_compact_wal(0, false, true)?;

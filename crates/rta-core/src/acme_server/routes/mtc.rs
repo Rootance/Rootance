@@ -554,7 +554,21 @@ pub(in crate::acme_server) fn by_track(
                 st.promote_checkpointed_mtc_landmark_for_log(track, target_log, now_unix)
             }) {
                 Ok(Some(rec)) => {
-                    st.persist_snapshot();
+                    if let Err(persist_err) = st.try_persist_snapshot() {
+                        let body = serde_json::to_vec_pretty(&json!({
+                            "error": format!("LANDMARK_PERSISTENCE_FAILED: {persist_err}"),
+                        }))
+                        .unwrap();
+                        write_http_response(
+                            stream,
+                            503,
+                            "Service Unavailable",
+                            "application/json",
+                            &[],
+                            &body,
+                        );
+                        return;
+                    }
                     let body = serde_json::to_vec_pretty(&json!({
                         "landmarkAllocated": true,
                         "logNumber": target_log,

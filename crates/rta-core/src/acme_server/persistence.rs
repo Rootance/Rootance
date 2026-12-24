@@ -312,6 +312,10 @@ impl AcmeGatewayState {
         let mut tracker = self.wal_tracker.lock().unwrap();
         let cur_state_root = self.chain.v8_state_root();
         let expected_baseline = *self.chain.wal_baseline_state_root.lock().unwrap();
+        let unsealed_mtc_mutation = match self.chain.finalized_chain.last() {
+            Some(b) => b.ct_mmb_root != self.chain.cert_registry.root(),
+            None => self.chain.cert_registry.mtc_logs.ct_commitment_root() != [0u8; 32],
+        };
         if !tracker.initialized
             || tracker.dirty.force_full_compact
             || tracker.sync.broken.load(Ordering::SeqCst)
@@ -319,6 +323,7 @@ impl AcmeGatewayState {
             || !self.chain.pending_system_ops.is_empty()
             || self.chain.height < tracker.last_persisted_chain_height
             || self.chain.wal_unjournaled_mutation.load(Ordering::SeqCst)
+            || unsealed_mtc_mutation
             || expected_baseline != Some(cur_state_root)
         {
             return self.compact_locked(dir, &mut tracker);
@@ -440,21 +445,39 @@ impl AcmeGatewayState {
             .map(|()| None)
     }
 
-    /// Fails unless every sealed MTC leaf already survives a restart.
+    /// Fails unless every MTC leaf and generation transition already survives a restart.
     pub(super) fn ensure_ledger_durable(&self) -> Result<(), String> {
         if self.config.data_dir.is_none() {
             return Ok(());
         }
+        let has_pending_mtc_ops = self.chain.pending_system_ops.iter().any(|op| {
+            matches!(
+                op,
+                SystemOp::AppendMtcLogEntry { .. }
+                    | SystemOp::RotateMtcLog { .. }
+                    | SystemOp::PruneExpiredMtcLogs { .. }
+            )
+        });
+        if has_pending_mtc_ops {
+            return Err(
+                "MTC_LEDGER_NOT_DURABLE: pending MTC SystemOp is not finalized in a block".into(),
+            );
+        }
+        let current_anchor = self
+            .mtc_disk_anchor()
+            .map_err(|e| format!("MTC_LEDGER_NOT_DURABLE: {e}"))?;
+        let unsealed_mtc_mutation = match self.chain.finalized_chain.last() {
+            Some(b) => b.ct_mmb_root != self.chain.cert_registry.root(),
+            None => self.chain.cert_registry.mtc_logs.ct_commitment_root() != [0u8; 32],
+        };
         let written = {
             let t = self.wal_tracker.lock().unwrap();
             let complete = t.initialized
                 && t.last_persisted_chain_height == self.chain.height
                 && t.last_persisted_header_hash == self.chain.last_block_header_hash
-                && !self
-                    .chain
-                    .pending_system_ops
-                    .iter()
-                    .any(|op| matches!(op, SystemOp::AppendMtcLogEntry { .. }));
+                && !self.chain.wal_unjournaled_mutation.load(Ordering::SeqCst)
+                && !unsealed_mtc_mutation
+                && t.last_persisted_mtc_anchor == current_anchor;
             if complete && t.sync.is_durable() {
                 return Ok(());
             }
