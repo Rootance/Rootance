@@ -301,6 +301,20 @@ impl AcmeGatewayState {
         }
     }
 
+    fn has_unsealed_mtc_mutation(&self) -> bool {
+        let root = self.chain.cert_registry.root();
+        if let Some(block) = self.chain.finalized_chain.last() {
+            return block.ct_mmb_root != root;
+        }
+        // Restoring a snapshot clears full blocks but retains their summaries.
+        match self.chain.block_summaries.last() {
+            Some(head) => {
+                head.height != self.chain.height || head.ct_mmb_root_hex != hex::encode(root)
+            }
+            None => root != [0; 32],
+        }
+    }
+
     /// Writes the pending mutations without waiting for the disk. They are durable once the
     /// returned [`PendingWalSync::wait`] succeeds, which needs no gateway lock, or already if
     /// `None` is returned.
@@ -312,10 +326,6 @@ impl AcmeGatewayState {
         let mut tracker = self.wal_tracker.lock().unwrap();
         let cur_state_root = self.chain.v8_state_root();
         let expected_baseline = *self.chain.wal_baseline_state_root.lock().unwrap();
-        let unsealed_mtc_mutation = match self.chain.finalized_chain.last() {
-            Some(b) => b.ct_mmb_root != self.chain.cert_registry.root(),
-            None => self.chain.cert_registry.mtc_logs.ct_commitment_root() != [0u8; 32],
-        };
         if !tracker.initialized
             || tracker.dirty.force_full_compact
             || tracker.sync.broken.load(Ordering::SeqCst)
@@ -323,7 +333,7 @@ impl AcmeGatewayState {
             || !self.chain.pending_system_ops.is_empty()
             || self.chain.height < tracker.last_persisted_chain_height
             || self.chain.wal_unjournaled_mutation.load(Ordering::SeqCst)
-            || unsealed_mtc_mutation
+            || self.has_unsealed_mtc_mutation()
             || expected_baseline != Some(cur_state_root)
         {
             return self.compact_locked(dir, &mut tracker);
@@ -431,6 +441,9 @@ impl AcmeGatewayState {
                 seq,
             }))
         } else {
+            // A short write can leave a torn frame. Do not append past it if
+            // compaction fails as well.
+            tracker.sync.broken.store(true, Ordering::SeqCst);
             tracker.wal_file = None;
             self.compact_locked(dir, &mut tracker)
         }
@@ -466,17 +479,13 @@ impl AcmeGatewayState {
         let current_anchor = self
             .mtc_disk_anchor()
             .map_err(|e| format!("MTC_LEDGER_NOT_DURABLE: {e}"))?;
-        let unsealed_mtc_mutation = match self.chain.finalized_chain.last() {
-            Some(b) => b.ct_mmb_root != self.chain.cert_registry.root(),
-            None => self.chain.cert_registry.mtc_logs.ct_commitment_root() != [0u8; 32],
-        };
         let written = {
             let t = self.wal_tracker.lock().unwrap();
             let complete = t.initialized
                 && t.last_persisted_chain_height == self.chain.height
                 && t.last_persisted_header_hash == self.chain.last_block_header_hash
                 && !self.chain.wal_unjournaled_mutation.load(Ordering::SeqCst)
-                && !unsealed_mtc_mutation
+                && !self.has_unsealed_mtc_mutation()
                 && t.last_persisted_mtc_anchor == current_anchor;
             if complete && t.sync.is_durable() {
                 return Ok(());
@@ -605,18 +614,25 @@ impl PendingWalSync {
     }
 }
 
-/// Persists the ledger, releasing the gateway lock while the disk works. A failure is not
-/// reported here: `prepare_checkpoint` refuses to sign until the ledger is durable.
+/// Wait for the shared sync outside the gateway lock. A failed sync requires the
+/// same snapshot fallback as the synchronous path, including after order completion.
 pub(super) fn persist_unlocked<'a>(
     shared: &'a Mutex<AcmeGatewayState>,
     st: std::sync::MutexGuard<'a, AcmeGatewayState>,
-) -> std::sync::MutexGuard<'a, AcmeGatewayState> {
-    let Ok(Some(pending)) = st.append_wal_frame() else {
-        return st;
+) -> (std::sync::MutexGuard<'a, AcmeGatewayState>, Result<(), String>) {
+    const SAVE_FAILED: &str = "PERSISTENCE_FAILED: could not save MTC order";
+    let pending = match st.append_wal_frame() {
+        Ok(Some(pending)) => pending,
+        Ok(None) => return (st, Ok(())),
+        Err(_) => return (st, Err(SAVE_FAILED.into())),
     };
     drop(st);
-    let _ = pending.wait();
-    shared.lock().unwrap()
+    let synced = pending.wait();
+    let st = shared.lock().unwrap();
+    let result = synced
+        .or_else(|_| st.try_persist_snapshot())
+        .map_err(|_| SAVE_FAILED.to_owned());
+    (st, result)
 }
 
 fn gateway_wal_path(dir: &Path) -> PathBuf {
@@ -1236,6 +1252,27 @@ fn one_wal_sync_covers_earlier_frames_and_a_failed_one_forces_a_snapshot() {
     assert_eq!(wal.len(), 0, "the snapshot replaced the WAL");
     // The snapshot covers the frame whose own sync failed.
     third.wait().unwrap();
+
+    // A finalize worker releases the gateway while waiting on a shared sync.
+    // If that sync fails, the worker must repair the WAL before reporting success.
+    drop(st);
+    let started = std::sync::Barrier::new(2);
+    thread::scope(|scope| {
+        let syncing = sync.syncing.lock().unwrap();
+        scope.spawn(|| {
+            let st = shared.lock().unwrap();
+            started.wait();
+            persist_unlocked(&shared, st).1.unwrap();
+        });
+        started.wait();
+        let guard = shared.lock().unwrap();
+        assert!(!sync.is_durable());
+        sync.broken.store(true, Ordering::SeqCst);
+        drop(guard);
+        drop(syncing);
+    });
+    assert!(sync.is_durable(), "unlocked sync failure was ignored");
+    let mut st = shared.lock().unwrap();
 
     // Frames written after the snapshot replay on top of it.
     st.chain

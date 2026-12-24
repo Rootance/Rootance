@@ -317,7 +317,7 @@ fn execute_mtc_microbatch_settlement<'a>(
         let res = settle_mtc_items(&mut st, &[&item]).remove(0);
         if res.is_ok() {
             st.sync_mtc_http_view();
-            st = persist_unlocked(shared_state, st);
+            return persist_unlocked(shared_state, st);
         }
         return (st, res);
     }
@@ -366,15 +366,16 @@ fn execute_mtc_microbatch_settlement<'a>(
                 .chunks(MTC_MICROBATCH_MAX_ORDERS)
                 .flat_map(|chunk| settle_mtc_items(&mut st_batch, chunk))
                 .collect();
+            let mut saved = Ok(());
             if outcomes.iter().any(Result::is_ok) {
                 st_batch.sync_mtc_http_view();
-                st_batch = persist_unlocked(shared_state, st_batch);
+                (st_batch, saved) = persist_unlocked(shared_state, st_batch);
             }
             drop(st_batch);
 
             for (it, res) in batch.into_iter().zip(outcomes) {
                 let mut slot = it.outcome.0.lock().unwrap();
-                *slot = Some(res);
+                *slot = Some(res.and(saved.clone()));
                 it.outcome.1.notify_all();
             }
 

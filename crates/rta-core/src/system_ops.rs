@@ -494,6 +494,18 @@ pub struct GatewayFeeRecord {
 }
 
 impl GatewayFeeRecord {
+    /// Validate the records before charging or replaying them. An incomplete EAB
+    /// reference must never fall back to charging the customer.
+    pub(crate) fn checked_total_gas(fees: &[Self]) -> Result<u64, &'static str> {
+        fees.iter().try_fold(0u64, |sum, fee| {
+            if fee.sponsor_account.is_some() != fee.sponsor_id.is_some() {
+                return Err("GATEWAY_FEE_INCOMPLETE_SPONSOR");
+            }
+            sum.checked_add(fee.gas_cost)
+                .ok_or("gateway_fees gas_cost sum overflow")
+        })
+    }
+
     /// EAB sponsor `(account, id)`, if the fee is sponsored.
     pub fn sponsor(&self) -> Option<(AccountId, String)> {
         match (self.sponsor_account, &self.sponsor_id) {

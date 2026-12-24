@@ -961,8 +961,29 @@ fn checkpoint_is_never_signed_before_the_ledger_is_durable() {
         .unwrap_err();
     assert!(err.contains("MTC_LEDGER_NOT_DURABLE"), "{err}");
     assert_eq!(round(&st), before);
+    let (mut st, saved) = persist_unlocked(&shared, st);
+    assert_eq!(gateway_op_problem(&saved.unwrap_err()).0, 503);
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     st.mint_mtc_checkpoint_for_track(track, unix_now_secs()).unwrap();
+    st.persist_full_compacted_snapshot();
+    let cfg = st.config.clone();
+    drop(st);
+    handle.stop();
+    drop(shared);
+
+    // With no WAL to replay, only the summary of the last sealed block survives.
+    let (_, shared, handle) = start_gateway_with_config(cfg).unwrap();
+    let mut st = shared.lock().unwrap();
+    assert!(st.chain.finalized_chain.is_empty());
+    st.try_persist_snapshot().unwrap();
+    assert!(fs::metadata(dir.join("gateway.wal")).unwrap().len() > 0);
+    st.chain
+        .cert_registry
+        .mtc_logs
+        .append_to_current_log(track, &[MtcLogEntry::null_entry()])
+        .unwrap();
+    st.try_persist_snapshot().unwrap();
+    assert_eq!(fs::metadata(dir.join("gateway.wal")).unwrap().len(), 0);
     drop(st);
     handle.stop();
     fs::remove_dir_all(&dir).unwrap();
@@ -1150,8 +1171,7 @@ fn unsealed_mtc_append_fails_closed_and_crash_salvages_landmark_and_same_sec_che
 
     // 2. Grow log via sealed blocks in `GWL2` WAL frames (`tree_size = 1 -> 3`) WITHOUT compacting
     //    `state.cbor`, mint two checkpoints at the SAME `t1` second (the second with `prev_size_override = 0`),
-    //    persist the `GWL2` frame, and then allocate Landmark #2 in `meta.cbor` WITHOUT writing a
-    //    follow-up `GWL2` frame (simulating crash right after `meta.cbor` fsync).
+    //    persist only A in the WAL, then crash after B and Landmark #2 reach `meta.cbor`.
     let t1 = t0 + 10;
     let (expected_cp, expected_lm2) = {
         let mut st = shared.lock().unwrap();
@@ -1168,6 +1188,7 @@ fn unsealed_mtc_append_fails_closed_and_crash_salvages_landmark_and_same_sec_che
         let cp_a = st.mint_mtc_checkpoint_for_log_inner(track, 1, t1, None).unwrap();
         assert_eq!((cp_a.tree_size, cp_a.prev_tree_size, cp_a.timestamp_unix), (3, 1, t1));
         st.try_persist_snapshot().unwrap();
+        let mark = st.chain.cert_registry.mtc_logs.publication_mark();
 
         // Same-second targeted Checkpoint B at `(tree_size = 3, ts = t1)` with `prev_size_override = Some(0)`:
         let cp_b = st
@@ -1175,7 +1196,8 @@ fn unsealed_mtc_append_fails_closed_and_crash_salvages_landmark_and_same_sec_che
             .unwrap();
         assert_eq!((cp_b.tree_size, cp_b.prev_tree_size, cp_b.timestamp_unix), (3, 0, t1));
         assert_ne!(cp_a.left_covering, cp_b.left_covering);
-        st.try_persist_snapshot().unwrap();
+        let delta = st.chain.cert_registry.mtc_logs.published_since(&mark);
+        assert_eq!(delta[0].latest_checkpoint.as_ref(), Some(&cp_b));
 
         // Allocate Landmark #2 (`tree_size = 3`) in `meta.cbor` and simulate abrupt crash BEFORE
         // `gateway.wal` records Landmark #2!
@@ -1207,6 +1229,7 @@ fn unsealed_mtc_append_fails_closed_and_crash_salvages_landmark_and_same_sec_che
         let mut st2 = shared2.lock().unwrap();
         let log = st2.chain.cert_registry.mtc_logs.current_log(track);
         assert_eq!(log.tree_size(), 3);
+        assert_eq!(log.latest_checkpoint.as_ref().unwrap().prev_tree_size, 0);
         assert_eq!(log.latest_checkpoint.as_ref(), Some(&expected_cp));
         assert_eq!(log.landmarks.records.len(), 3);
         assert_eq!(log.landmarks.records[2], expected_lm2);
@@ -1608,9 +1631,9 @@ pub(super) fn complete_settled_mtc_order_parallel<'a>(
     st.mark_wal_pending_mtc_remove(order_id);
     st.metrics_certs_issued += 1;
     st.prune_ephemeral_acme_state_if_due(now_unix);
-    st = persist_unlocked(shared, st);
+    let (st, saved) = persist_unlocked(shared, st);
 
     let fee_json: Value =
         serde_json::from_str(&prog.fee_receipt_json).unwrap_or_else(|_| json!({}));
-    (st, Ok((ord_clone, fee_json)))
+    (st, saved.map(|()| (ord_clone, fee_json)))
 }

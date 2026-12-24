@@ -473,11 +473,7 @@ pub fn verify_block_body_and_invariants_with_clock(
                 crate::chain_kernel::MAX_GATEWAY_FEES_PER_BLOCK
             ));
         }
-        let fees_gas = block
-            .gateway_fees
-            .iter()
-            .try_fold(0u64, |sum, fee| sum.checked_add(fee.gas_cost))
-            .ok_or("gateway_fees gas_cost sum overflow")?;
+        let fees_gas = GatewayFeeRecord::checked_total_gas(&block.gateway_fees)?;
         if fees_gas > crate::chain_kernel::MAX_BLOCK_GAS || fees_gas != block.gas_consumed {
             return Err("gateway_fees gas_cost sum does not match block.gas_consumed".into());
         }
@@ -1873,11 +1869,7 @@ impl StoredCanonicalBlock {
             return Err("CANONICAL_BLOCK_GATEWAY_FEES_EXCEED_CAP".into());
         }
         if !self.gateway_fees.is_empty() {
-            let fees_gas = self
-                .gateway_fees
-                .iter()
-                .try_fold(0u64, |sum, fee| sum.checked_add(fee.gas_cost))
-                .ok_or("CANONICAL_BLOCK_GATEWAY_FEES_GAS_OVERFLOW")?;
+            let fees_gas = GatewayFeeRecord::checked_total_gas(&self.gateway_fees)?;
             if fees_gas > crate::chain_kernel::MAX_BLOCK_GAS || fees_gas != s.gas_consumed {
                 return Err("CANONICAL_BLOCK_GATEWAY_FEES_GAS_MISMATCH".into());
             }

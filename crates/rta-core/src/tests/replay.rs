@@ -482,8 +482,22 @@ fn gateway_block_charges_every_payer_and_replays() {
         gas_cost: gas,
         note: "order".into(),
     };
-    // One payer that cannot pay leaves nobody charged.
     let before = chain.v8_state_root();
+    // An incomplete sponsor pair must not silently bill the customer.
+    for missing_id in [true, false] {
+        let mut partial = fee(prepaid, Some(sponsor), 1);
+        if missing_id {
+            partial.sponsor_id = None;
+        } else {
+            partial.sponsor_account = None;
+        }
+        let err = chain
+            .settle_gateway_fees(proposer, vec![partial], vec![], None)
+            .unwrap_err();
+        assert_eq!(err, "GATEWAY_FEE_INCOMPLETE_SPONSOR");
+        assert_eq!(chain.v8_state_root(), before);
+    }
+    // One payer that cannot pay leaves nobody charged.
     let unfunded = vec![fee(prepaid, None, 2), fee(customer, None, 1)];
     let err = chain
         .settle_gateway_fees(proposer, unfunded, vec![], None)
@@ -535,6 +549,18 @@ fn gateway_block_charges_every_payer_and_replays() {
     let sum_err = crate::block::verify_block_body_and_invariants_with_clock(&wrong_sum, None, 0)
         .unwrap_err();
     assert!(sum_err.contains("gas_cost sum"), "{sum_err}");
+
+    let mut partial = blk.clone();
+    partial.gateway_fees[1].sponsor_id = None;
+    let err = crate::block::verify_block_body_and_invariants_with_clock(&partial, None, 0)
+        .unwrap_err();
+    assert_eq!(err, "GATEWAY_FEE_INCOMPLETE_SPONSOR");
+    let header = blk.to_standalone_simplex_header([0; 32], 0, None);
+    let canonical = crate::block::StoredCanonicalBlock::from_finalized(header, &partial, "");
+    assert_eq!(
+        canonical.to_witness_free_ledger_block().unwrap_err(),
+        "GATEWAY_FEE_INCOMPLETE_SPONSOR"
+    );
 
     let mut too_many = blk.clone();
     too_many.gateway_fees =

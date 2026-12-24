@@ -534,10 +534,7 @@ impl Chain {
                 MAX_GATEWAY_FEES_PER_BLOCK
             ));
         }
-        let total_gas = fees
-            .iter()
-            .try_fold(0u64, |sum, fee| sum.checked_add(fee.gas_cost))
-            .ok_or("block gas overflow")?;
+        let total_gas = GatewayFeeRecord::checked_total_gas(&fees)?;
         let (new_height, timestamp_unix_ms, mut block_entropy) =
             self.next_block_slot(at_height, replay)?;
         let (effective_slot, emission_slots) = if self.genesis_unix_ms > 0 {

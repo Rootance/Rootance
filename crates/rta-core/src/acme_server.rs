@@ -2170,7 +2170,9 @@ fn format_account_json(base_url: &str, acct: &AcmeAccountMeta, chain: &Chain) ->
 
 /// Maps a gateway-operation error to an ACME problem `(status, type)`.
 fn gateway_op_problem(e: &str) -> (u16, &'static str) {
-    if e.contains("BLOCK_RATE_LIMITED") || e.contains("SYSTEM_OP_BACKLOG") {
+    if e.starts_with("PERSISTENCE_FAILED:") {
+        (503, "urn:ietf:params:acme:error:serverInternal")
+    } else if e.contains("BLOCK_RATE_LIMITED") || e.contains("SYSTEM_OP_BACKLOG") {
         (429, "urn:ietf:params:acme:error:rateLimited")
     } else {
         (403, "urn:ietf:params:acme:error:unauthorized")

@@ -1384,10 +1384,13 @@ impl MtcDualTrackTiledStore {
             }
 
             if let Some(cp) = p.latest_checkpoint {
-                let newer = log.latest_checkpoint.as_ref().map_or(true, |old| {
-                    (old.tree_size, old.timestamp_unix) < (cp.tree_size, cp.timestamp_unix)
+                // meta.cbor is synced before the WAL records a publication. On a tie,
+                // disk can already hold a different targeted covering from the same second.
+                let should_restore = log.latest_checkpoint.as_ref().is_none_or(|old| {
+                    old != &cp
+                        && (old.tree_size, old.timestamp_unix) <= (cp.tree_size, cp.timestamp_unix)
                 });
-                if newer
+                if should_restore
                     && cp.ca_id == log.ca_id
                     && cp.log_number == log.log_number
                     && cp.tree_size <= cur_n
