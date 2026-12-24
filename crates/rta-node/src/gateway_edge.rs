@@ -828,39 +828,103 @@ const MAX_THRESHOLD_FANOUT: usize = 4;
 /// multi-master `SystemOp`s (`/chain/beacon/op`), which are rare (~2/min) and need fast round-
 /// boundary inclusion across multi-validator clusters.
 const MAX_BEACON_FANOUT: usize = 8;
-/// Persistent bounded worker pool for dual/fan-out upstream HTTP deliveries (`0` OS thread spawns
-/// per HTTP request; `16` persistent 512 KiB-stack worker threads sharing a `256`-slot queue).
-const BG_DELIVERY_POOL_THREADS: usize = 16;
-const BG_DELIVERY_QUEUE_CAP: usize = 256;
+/// Upper bound on concurrent upstream deliveries across the gateway process.
+const MAX_DELIVERY_WORKERS: usize = 256;
 
-type BgDeliveryJob = Box<dyn FnOnce() + Send + 'static>;
+type DeliveryJob = Box<dyn FnOnce() + Send + 'static>;
 
-fn try_submit_bg_delivery(job: BgDeliveryJob) -> Result<(), BgDeliveryJob> {
-    static POOL_TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<BgDeliveryJob>> =
-        std::sync::OnceLock::new();
-    let sender = POOL_TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<BgDeliveryJob>(BG_DELIVERY_QUEUE_CAP);
-        let shared_rx = Arc::new(Mutex::new(rx));
-        for i in 0..BG_DELIVERY_POOL_THREADS {
-            let rx_c = Arc::clone(&shared_rx);
-            let _ = thread::Builder::new()
-                .name(format!("rta-gw-deliver-{i}"))
-                .stack_size(512 * 1024)
-                .spawn(move || loop {
-                    let next = rx_c.lock().unwrap().recv();
-                    match next {
-                        Ok(task) => task(),
-                        Err(_) => break,
-                    }
-                });
+#[derive(Default)]
+struct DeliveryLoad {
+    workers: usize,
+    /// Accepted jobs that have not finished yet (`<= workers`).
+    active: usize,
+}
+
+/// Persistent delivery threads (`512 KiB` stacks), added on demand up to `max_workers`.
+///
+/// A job is accepted only when a thread is free for it and is never queued behind others: the leg
+/// to a stalled validator holds its thread until the deadline, long after the request was answered.
+struct DeliveryPool {
+    jobs: std::sync::mpsc::Sender<DeliveryJob>,
+    queue: Arc<Mutex<std::sync::mpsc::Receiver<DeliveryJob>>>,
+    load: Arc<Mutex<DeliveryLoad>>,
+    max_workers: usize,
+}
+
+impl DeliveryPool {
+    fn new(max_workers: usize) -> Self {
+        let (jobs, queue) = std::sync::mpsc::channel();
+        Self {
+            jobs,
+            queue: Arc::new(Mutex::new(queue)),
+            load: Arc::default(),
+            max_workers,
         }
-        tx
-    });
-    match sender.try_send(job) {
-        Ok(()) => Ok(()),
-        Err(std::sync::mpsc::TrySendError::Full(j))
-        | Err(std::sync::mpsc::TrySendError::Disconnected(j)) => Err(j),
     }
+
+    fn global() -> &'static Self {
+        static POOL: std::sync::OnceLock<DeliveryPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| Self::new(MAX_DELIVERY_WORKERS))
+    }
+
+    /// Runs `job` on a delivery thread, or hands it back while all `max_workers` are busy.
+    fn try_spawn(&self, job: DeliveryJob) -> Result<(), DeliveryJob> {
+        let mut load = self.load.lock().unwrap();
+        if load.active == load.workers {
+            if load.workers == self.max_workers || !self.add_worker(load.workers) {
+                return Err(job);
+            }
+            load.workers += 1;
+        }
+        load.active += 1;
+        self.jobs.send(job).expect("the pool owns the receiver");
+        Ok(())
+    }
+
+    fn add_worker(&self, id: usize) -> bool {
+        let (queue, load) = (Arc::clone(&self.queue), Arc::clone(&self.load));
+        thread::Builder::new()
+            .name(format!("rta-gw-deliver-{id}"))
+            .stack_size(512 * 1024)
+            .spawn(move || loop {
+                let job = queue.lock().unwrap().recv();
+                let Ok(job) = job else {
+                    break;
+                };
+                // A panicking job must not take its thread and its `active` slot with it.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                load.lock().unwrap().active -= 1;
+            })
+            .is_ok()
+    }
+}
+
+/// Runs `deliver(upstream, deadline)` for every upstream on `pool` and returns the replies as they
+/// arrive. Upstreams without a free thread are served here one by one, each within an equal share
+/// of the remaining time, so a stalled validator still leaves the next one its turn.
+fn fan_out(
+    pool: &DeliveryPool,
+    upstreams: &[&str],
+    deadline: Instant,
+    deliver: impl Fn(&str, Instant) -> Result<UpstreamHttpReply, String> + Clone + Send + 'static,
+) -> std::sync::mpsc::Receiver<Result<UpstreamHttpReply, String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut inline = Vec::new();
+    for &upstream in upstreams {
+        let (tx, deliver, target) = (tx.clone(), deliver.clone(), upstream.to_string());
+        let job = Box::new(move || {
+            let _ = tx.send(deliver(&target, deadline));
+        });
+        if pool.try_spawn(job).is_err() {
+            inline.push(upstream);
+        }
+    }
+    for (done, upstream) in inline.iter().enumerate() {
+        let now = Instant::now();
+        let share = deadline.saturating_duration_since(now) / (inline.len() - done) as u32;
+        let _ = tx.send(deliver(upstream, now + share));
+    }
+    rx
 }
 
 fn is_full_success_tx_reply(path: &str, reply: &UpstreamHttpReply) -> bool {
@@ -941,14 +1005,15 @@ fn deliver_single_upstream(
     upstream: &str,
     pool: &UpstreamKeepAlivePool,
     path: &str,
-    cbor_body: &[u8],
+    content_type: &str,
+    body: &[u8],
     attempt_deadline: Instant,
 ) -> Result<UpstreamHttpReply, String> {
     let left = attempt_deadline.saturating_duration_since(Instant::now());
     if left.is_zero() {
         return Err("upstream delivery timed out".to_string());
     }
-    let reply = pool.forward_http(upstream, "POST", path, "application/cbor", "", cbor_body, left)?;
+    let reply = pool.forward_http(upstream, "POST", path, content_type, "", body, left)?;
     if reply.0 >= 500 {
         return Err(format!(
             "upstream {upstream} returned {} {}",
@@ -984,34 +1049,21 @@ fn deliver_to_primary_and_backup(
         .unwrap_or(deadline)
         .min(deadline);
 
+    let deliver = {
+        let (pool, path, body) = (pool.clone(), path.to_string(), Arc::<[u8]>::from(cbor_body));
+        move |upstream: &str, deadline: Instant| {
+            deliver_single_upstream(upstream, &pool, &path, "application/cbor", &body, deadline)
+        }
+    };
     let pair = if primary == backup {
-        deliver_single_upstream(&upstreams[primary], pool, path, cbor_body, pair_deadline)
+        deliver(&upstreams[primary], pair_deadline)
     } else {
-        let (tx, rx) = std::sync::mpsc::channel::<Result<UpstreamHttpReply, String>>();
-        let body_arc = Arc::<[u8]>::from(cbor_body);
-        let path_owned = path.to_string();
-        let mut inline_fallbacks = Vec::new();
-
-        for target_idx in [primary, backup] {
-            let tx_c = tx.clone();
-            let up = upstreams[target_idx].clone();
-            let pool_c = pool.clone();
-            let path_c = path_owned.clone();
-            let body_c = Arc::clone(&body_arc);
-            let job: BgDeliveryJob = Box::new(move || {
-                let res =
-                    deliver_single_upstream(&up, &pool_c, &path_c, &body_c, pair_deadline);
-                let _ = tx_c.send(res);
-            });
-            if let Err(unscheduled) = try_submit_bg_delivery(job) {
-                inline_fallbacks.push(unscheduled);
-            }
-        }
-        drop(tx);
-        for task in inline_fallbacks {
-            task();
-        }
-
+        let rx = fan_out(
+            DeliveryPool::global(),
+            &[&upstreams[primary], &upstreams[backup]],
+            pair_deadline,
+            deliver.clone(),
+        );
         let wait_first = pair_deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(wait_first) {
             Ok(Ok(first)) => {
@@ -1050,7 +1102,7 @@ fn deliver_to_primary_and_backup(
     };
     for idx in 0..upstreams.len() {
         if idx != primary && idx != backup && Instant::now() < deadline {
-            match deliver_single_upstream(&upstreams[idx], pool, path, cbor_body, deadline) {
+            match deliver(&upstreams[idx], deadline) {
                 Ok(reply) => return Ok(reply),
                 Err(e) => last_err = e,
             }
@@ -1505,46 +1557,38 @@ fn handle_gateway_tx_batch(
         prepared_groups.push((primary, backup, indices, sub_txs, sub_cbor));
     }
 
-    // Fan out all `(primary, backup)` sub-batches concurrently across Rayon/delivery workers so a
-    // 64-sender batch completes in ~1 upstream RTT instead of up to 64 sequential RTTs!
-    let group_outcomes: Vec<(
-        Vec<usize>,
-        Vec<SignedPasskeyTx>,
-        Result<UpstreamHttpReply, String>,
-    )> = if prepared_groups.len() <= 1 {
-        prepared_groups
-            .into_iter()
-            .map(|(primary, backup, indices, sub_txs, sub_cbor)| {
-                let res = deliver_to_primary_and_backup(
-                    upstreams,
-                    pool,
-                    primary,
-                    backup,
-                    "/rpc/tx/batch",
-                    &sub_cbor,
-                    deadline,
-                );
-                (indices, sub_txs, res)
-            })
-            .collect()
-    } else {
-        use rayon::prelude::*;
-        prepared_groups
-            .into_par_iter()
-            .map(|(primary, backup, indices, sub_txs, sub_cbor)| {
-                let res = deliver_to_primary_and_backup(
-                    upstreams,
-                    pool,
-                    primary,
-                    backup,
-                    "/rpc/tx/batch",
-                    &sub_cbor,
-                    deadline,
-                );
-                (indices, sub_txs, res)
-            })
-            .collect()
-    };
+    // Fan out all `(primary, backup)` sub-batches concurrently so a 64-sender batch completes in
+    // ~1 upstream RTT. These jobs block on the network: they belong on delivery threads, not on
+    // the CPU-sized Rayon pool. This thread takes the last group and any that find no free thread.
+    let upstreams = Arc::<[String]>::from(upstreams);
+    let (tx, group_outcomes) = std::sync::mpsc::channel();
+    let mut inline = Vec::new();
+    let mut remaining = prepared_groups.len();
+    for (primary, backup, indices, sub_txs, sub_cbor) in prepared_groups {
+        let (tx, upstreams, pool) = (tx.clone(), Arc::clone(&upstreams), pool.clone());
+        let job: DeliveryJob = Box::new(move || {
+            let res = deliver_to_primary_and_backup(
+                &upstreams,
+                &pool,
+                primary,
+                backup,
+                "/rpc/tx/batch",
+                &sub_cbor,
+                deadline,
+            );
+            let _ = tx.send((indices, sub_txs, res));
+        });
+        remaining -= 1;
+        if remaining == 0 {
+            inline.push(job);
+        } else if let Err(job) = DeliveryPool::global().try_spawn(job) {
+            inline.push(job);
+        }
+    }
+    drop(tx);
+    for job in inline {
+        job();
+    }
 
     for (indices, sub_txs, reply_res) in group_outcomes {
         let reply = match reply_res {
@@ -2333,55 +2377,28 @@ fn proxy_threshold_fanout(
             return;
         };
         let start = rr_cursor.fetch_add(1, Ordering::Relaxed) % upstreams.len();
-        let (tx, rx) = std::sync::mpsc::channel::<Result<UpstreamHttpReply, String>>();
-        let body_arc = Arc::<[u8]>::from(body);
-        let path_owned = upstream_path.to_string();
-        let ct_owned = ct.to_string();
-        let mut inline_fallbacks = Vec::new();
-
-        for offset in 0..fanout {
-            let idx = (start + offset) % upstreams.len();
-            let tx_c = tx.clone();
-            let up = upstreams[idx].clone();
-            let pool_c = pool.clone();
-            let path_c = path_owned.clone();
-            let ct_c = ct_owned.clone();
-            let body_c = Arc::clone(&body_arc);
-            let job: BgDeliveryJob = Box::new(move || {
-                let left = deadline.saturating_duration_since(Instant::now());
-                let res = if left.is_zero() {
-                    Err("upstream delivery timed out".to_string())
-                } else {
-                    match pool_c.forward_http(&up, "POST", &path_c, &ct_c, "", &body_c, left) {
-                        Ok(reply) if reply.0 >= 500 => Err(format!(
-                            "upstream {up} returned {} {}",
-                            reply.0, reply.1
-                        )),
-                        other => other,
-                    }
-                };
-                let _ = tx_c.send(res);
-            });
-            if let Err(unscheduled) = try_submit_bg_delivery(job) {
-                inline_fallbacks.push(unscheduled);
-            }
-        }
-        drop(tx);
-        for task in inline_fallbacks {
-            task();
-        }
+        let targets: Vec<&str> = (0..fanout)
+            .map(|offset| upstreams[(start + offset) % upstreams.len()].as_str())
+            .collect();
+        let rx = {
+            let (pool, path, ct) = (pool.clone(), upstream_path.to_string(), ct.to_string());
+            let body = Arc::<[u8]>::from(body);
+            fan_out(
+                DeliveryPool::global(),
+                &targets,
+                deadline,
+                move |upstream: &str, deadline: Instant| {
+                    deliver_single_upstream(upstream, &pool, &path, &ct, &body, deadline)
+                },
+            )
+        };
 
         let mut accepted: Option<UpstreamHttpReply> = None;
         let mut first_4xx: Option<UpstreamHttpReply> = None;
         let mut last_err = String::new();
         for _ in 0..fanout {
+            // A zero wait still returns replies that already arrived.
             let wait = deadline.saturating_duration_since(Instant::now());
-            if wait.is_zero() {
-                if last_err.is_empty() {
-                    last_err = "upstream delivery timed out".to_string();
-                }
-                break;
-            }
             match rx.recv_timeout(wait) {
                 Ok(Ok(reply)) if reply.0 < 400 => {
                     accepted = Some(reply);

@@ -126,7 +126,7 @@ Every 256 headers the node atomically replaces each of `l1_headers/frontier.cbor
 
 | Crash Window | On-Disk State at Restart | Deterministic Recovery Action in `StorageEngine::open` & `commit_block` |
 | :--- | :--- | :--- |
-| **Window A** | A crash before QMDB commit can leave either archive ahead | Truncate journals at the committed counts. Compare the cold block, certified digest, witnesses and certificate before retrying. Conflicts return `WINDOW_A_ARCHIVE_MISMATCH` or `WINDOW_A_HOT_AUTH_MISMATCH` without advancing height. |
+| **Window A** | A crash before QMDB commit can leave either archive ahead | Truncate journals at the committed counts. Compare the leftover cold block, and the witnesses when the retry carries them. Conflicts return `WINDOW_A_ARCHIVE_MISMATCH` or `WINDOW_A_HOT_AUTH_MISMATCH` without advancing height. The retry may carry another valid certificate for the same block, from a different quorum or a finalized descendant. A leftover hot record keeps its own certificate together with the digest that certificate finalizes. |
 | **Window B** | QMDB has committed and `HeadMeta` lags | Replay the MTC journal suffix to the committed ordinal and rebuild the anchor from `WalCommitMeta` and the archive record at that height. Sync the repaired mirror. |
 | **Window C** (crash mid-`prune` in Step 5) | Journal frontier updated while old blob deletion was interrupted | Commonware `authenticated::Journal::init` automatically resumes and completes interrupted blob deletions on startup. |
 

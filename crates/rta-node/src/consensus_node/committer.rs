@@ -310,6 +310,65 @@ async fn persist_certified_landmark<E: StorageContext + Spawner + Supervisor, S:
     .await
 }
 
+/// Genesis time that selects the landmark boundary rule.
+async fn landmark_genesis_ms<E: StorageContext + Spawner + Supervisor, S: Strategy>(
+    store: &StorageEngine<E, S>,
+) -> Result<u64, String> {
+    Ok(store
+        .get_global_economics()
+        .await?
+        .ok_or("L1_LANDMARK_MISSING_GLOBAL_ECONOMICS")?
+        .genesis_unix_ms)
+}
+
+/// Numbers a `QuorumCert` landmark received from a peer by counting the boundaries committed
+/// locally since the latest landmark.
+///
+/// The certificate authenticates the header only, so `landmark_id` and `epoch_landmark_idx` are
+/// whatever the peer wrote. Every later landmark continues from them, and the WOTS actor signs the
+/// one-time slot `epoch_landmark_idx` selects.
+async fn number_synced_landmark<E: StorageContext + Spawner + Supervisor, S: Strategy>(
+    store: &StorageEngine<E, S>,
+    lm: &mut L1LandmarkRecord,
+) -> Result<(), String> {
+    let genesis_ms = landmark_genesis_ms(store).await?;
+    let mut last = store
+        .latest_landmark()
+        .map(|r| (r.tree_size, r.landmark_id, r.epoch, r.epoch_landmark_idx));
+    for h in last.map_or(1, |(tree_size, ..)| tree_size + 1)..=lm.tree_size {
+        let rec = store
+            .get_cold_block_record(h)
+            .await?
+            .ok_or("L1_LANDMARK_MISSING_BLOCK_RECORD")?;
+        if !is_l1_landmark_boundary(
+            genesis_ms,
+            h,
+            rec.summary.timestamp_unix_ms,
+            rec.summary.emission_slots,
+        ) {
+            continue;
+        }
+        let epoch = cbor2::from_slice::<SimplexBlock>(&rec.simplex_block)
+            .map_err(|e| format!("decode landmark boundary block #{h}: {e}"))?
+            .epoch;
+        last = Some(match last {
+            Some((_, id, e, idx)) if e == epoch => {
+                (h, id.saturating_add(1), epoch, idx.saturating_add(1))
+            }
+            Some((_, id, ..)) => (h, id.saturating_add(1), epoch, 0),
+            None => (h, 1, epoch, 0),
+        });
+    }
+    match last {
+        Some((tree_size, id, _, idx)) if tree_size == lm.tree_size => {
+            lm.landmark_id = id;
+            lm.epoch_landmark_idx = idx;
+            Ok(())
+        }
+        _ => Err("L1_LANDMARK_NOT_AT_BOUNDARY".into()),
+    }
+}
+
 /// Reconciles any committed landmark boundaries in `(max_landmark_covered_height + 1)..=committed_height`
 /// that were committed to `StateDb` before a crash interrupted `persist_certified_landmark` (or
 /// whose certifying descendant had not yet committed), preventing cross-validator `landmark_id` /
@@ -328,12 +387,14 @@ async fn reconcile_unpersisted_landmarks_on_open<
     if start_h == 0 || start_h > committed_top {
         return pending;
     }
-    let genesis_ms = store
-        .get_global_economics()
-        .await
-        .ok()
-        .flatten()
-        .map_or(0, |g| g.genesis_unix_ms);
+    // Never guess: `0` would select the clockless rule and persist landmarks at other heights.
+    let genesis_ms = match landmark_genesis_ms(store).await {
+        Ok(ms) => ms,
+        Err(e) => {
+            eprintln!("[rta-validator] post-crash L1 landmark recovery skipped: {e}");
+            return pending;
+        }
+    };
     for h in start_h..=committed_top {
         let Ok(Some(rec)) = store.get_block_record(h).await else {
             continue;
@@ -716,14 +777,25 @@ where
                         .await;
                         reply.send_lossy(Some(res));
                     }
-                    ArchiveRequest::PersistLandmark(lm) => {
-                        pending_landmark_boundaries.retain(|h| h.height > lm.tree_size);
-                        if store.landmark_by_id(lm.landmark_id).is_none()
-                            && store.max_landmark_covered_height() < lm.tree_size
-                        {
-                            let rec = *lm;
-                            match store.persist_l1_landmark(rec.clone()).await {
-                                Ok(()) => state.lock().unwrap().notify_landmark_persisted(&rec),
+                    ArchiveRequest::PersistLandmark(mut lm) => {
+                        if store.max_landmark_covered_height() < lm.tree_size {
+                            let res = async {
+                                // A `Stark` binds its number through the signed checkpoint digest.
+                                if matches!(lm.auth, L1LandmarkAuthProof::QuorumCert { .. }) {
+                                    number_synced_landmark(&store, &mut lm).await?;
+                                }
+                                if store.landmark_by_id(lm.landmark_id).is_some() {
+                                    return Err("L1_LANDMARK_ID_ALREADY_PERSISTED".into());
+                                }
+                                store.persist_l1_landmark((*lm).clone()).await
+                            }
+                            .await;
+                            match res {
+                                Ok(()) => {
+                                    pending_landmark_boundaries
+                                        .retain(|h| h.height > lm.tree_size);
+                                    state.lock().unwrap().notify_landmark_persisted(&lm);
+                                }
                                 Err(e) => {
                                     eprintln!("[rta-validator] L1 landmark persistence failed: {e}")
                                 }
@@ -953,6 +1025,10 @@ where
                             }
                             for h in (floor..=top).rev() {
                                 if let Some(info) = archived_info(&store, h, participants).await {
+                                    // Epochs never decrease with height: nothing older can match.
+                                    if info.simplex_block.epoch < epoch {
+                                        return None;
+                                    }
                                     if info.simplex_block.epoch == epoch
                                         && info.digest == info.certified_digest
                                         && !info.encoded_certificate.is_empty()

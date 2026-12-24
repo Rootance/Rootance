@@ -137,6 +137,8 @@ QMDB proofs for accounts, certificates and arbitrary state keys also support the
 
 Validators catching up from `> 24h` behind receive `BatchFinalityAuth::LandmarkAnchored` batches, verify the landmark and RFC 9162 header inclusion path, and replay witness-free canonical blocks straight up to the hot window — and can immediately relay `LandmarkAnchored` batches to downstream peers as well.
 
+A quorum certificate authenticates only the landmark's header. The receiver therefore assigns `landmark_id` and `epoch_landmark_idx` by counting its own committed 30-slot boundaries, and refuses a landmark at any other height.
+
 ---
 
 ## 4. Consensus & Network Pipeline Acceleration

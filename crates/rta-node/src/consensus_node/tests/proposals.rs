@@ -1179,3 +1179,213 @@ fn reconcile_unpersisted_landmarks_on_open_recovers_post_commit_crash_boundary()
             .expect("reconciled Landmark #1 must pass full ML-DSA-65 quorum verification");
     });
 }
+
+/// The outer signature is not part of `tx_id`, so a leader can pair a transaction its followers
+/// already authenticated with a different witness. A cached token must not vouch for that witness.
+#[test]
+fn cached_tx_auth_rejects_a_replaced_witness_signature() {
+    let (mut template, schemes) = four_validator_setup(0x8C);
+    let user_sk = MlDsa65PrivateKey::from_seed_bytes([0x43; 32]);
+    let user_pk = user_sk.public_key();
+    let user = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, user_pk.as_array(), 0);
+    let mut chain = template
+        .instantiate_chain(&template.genesis_snapshot)
+        .unwrap();
+    chain
+        .apply_system_op(SystemOp::RegisterAccount {
+            account: user,
+            add_bond_uqtn: 0,
+            add_liquid_uqtn: 10 * MICRO_QTN,
+            credential: PasskeyCredential {
+                webauthn_rp_id_sha256: None,
+                cred_id: "u-0".into(),
+                alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                public_key_bytes: ByteBuf::from(user_pk.as_array().to_vec()),
+            },
+            derivation_nonce: 0,
+            pq_lock: true,
+        })
+        .unwrap();
+    template.set_genesis_state_from_chain(&mut chain);
+    let fips = fips204::ml_dsa_65::PrivateKey::try_from_bytes(*user_sk.raw_sk_bytes()).unwrap();
+    let tx = rta_core::chain_kernel::sign_passkey_tx_for_chain(
+        &template.chain_id,
+        user,
+        "u-0",
+        1,
+        SystemPrimitivePayload::BurnQtnForGas {
+            recipient: user,
+            gas_amount: 1,
+            max_burn_uqtn: MICRO_QTN,
+        },
+        Some(&fips),
+        None,
+    );
+
+    let mut leader = ConsensusState::new(template.clone(), schemes[0].clone());
+    assert!(leader.submit_tx(tx.clone()));
+    let ctx = SimplexContext {
+        round: Round::new(Epoch::new(0), View::new(1)),
+        leader: schemes[0].signing_key().unwrap().public_key(),
+        parent: (View::new(0), template.genesis_digest()),
+    };
+    let (_, block) = leader.build_proposal(&ctx).unwrap();
+    assert_eq!(block.canonical_txs.len(), 1);
+
+    let mut tampered = block.clone();
+    let witnesses = tampered.detached_witnesses.as_mut().unwrap();
+    witnesses.tx_witnesses[0].signature[16] ^= 0xFF;
+    let root = witnesses.subtree_root();
+    tampered.header.as_mut().unwrap().witness_subtree_root = ByteArray::new(root);
+
+    let follower = |cached: bool| {
+        let st = ConsensusState::new(template.clone(), schemes[1].clone());
+        if cached {
+            let token = st
+                .current_auth_snapshot()
+                .verify_mempool_tx_admission_with_token(&tx)
+                .unwrap();
+            st.batch_store
+                .lock()
+                .unwrap()
+                .record_preverified_auth(token);
+        }
+        st
+    };
+    assert!(follower(false).verify_standalone_block(&tampered).is_err());
+    assert!(
+        follower(true).verify_standalone_block(&tampered).is_err(),
+        "a follower holding the token must reject the same block as one without it"
+    );
+    follower(true).verify_standalone_block(&block).unwrap();
+}
+
+/// A quorum certificate authenticates the landmark's header, not `landmark_id` or
+/// `epoch_landmark_idx`. The latter selects a one-time WOTS slot, so a peer must not choose it.
+#[test]
+fn synced_quorum_landmark_is_numbered_from_local_boundaries() {
+    let runner = deterministic::Runner::seeded(0x51AB_9902);
+    runner.start(|context| async move {
+        let (template, schemes) = four_validator_setup(0x94);
+        let leader = schemes[0].signing_key().unwrap().public_key();
+        let state = Arc::new(Mutex::new(ConsensusState::new(
+            template.clone(),
+            schemes[0].clone(),
+        )));
+        let mut store = StorageEngine::open_simulation(context.child("lm_sync"), "val-lm-sync")
+            .await
+            .unwrap();
+        let genesis_chain = template
+            .instantiate_chain(&template.genesis_snapshot)
+            .unwrap();
+        store
+            .seed_genesis_if_empty(&genesis_chain, digest_bytes(&template.genesis_digest()))
+            .await
+            .unwrap();
+
+        // Cold catch-up commits blocks without certificates, so the boundaries at 30 and 60 get
+        // no local landmark.
+        let mut parent = (View::new(0), template.genesis_digest());
+        let mut certified = BTreeMap::new();
+        for h in 1..=60u64 {
+            let ctx = SimplexContext {
+                round: Round::new(Epoch::new(0), View::new(h)),
+                leader: leader.clone(),
+                parent,
+            };
+            let pending = state.lock().unwrap().prepare_proposal(&ctx).unwrap();
+            let (tok, comm) = store
+                .prepare_speculative_block(
+                    digest_bytes(&parent.1),
+                    h,
+                    pending.prepared.state_delta(),
+                )
+                .await
+                .unwrap();
+            let (d, blk, hdr) = state
+                .lock()
+                .unwrap()
+                .finish_proposal(&ctx, pending, Some(comm))
+                .unwrap();
+            store
+                .register_speculative_block(tok, digest_bytes(&d), hdr)
+                .unwrap();
+            let cert = finalization_certificate(&schemes, &blk, d);
+            certified.insert(h, (blk, d, cert.clone()));
+            let mut committed = state
+                .lock()
+                .unwrap()
+                .try_commit_finalization(0, h, d, cert)
+                .unwrap();
+            let (mut entry, delta) = committed.pop().unwrap();
+            entry.encoded_certificate.clear();
+            store.commit_entry(&mut entry, &delta).await.unwrap();
+            parent = (View::new(h), d);
+        }
+        // Both records claim the already used number `(1, 0)`.
+        let forged: Vec<L1LandmarkRecord> = [59u64, 60]
+            .into_iter()
+            .map(|h| {
+                let (blk, d, cert) = &certified[&h];
+                L1LandmarkRecord {
+                    landmark_id: 1,
+                    epoch: 0,
+                    epoch_landmark_idx: 0,
+                    tree_size: h,
+                    post_header_log_root: store.header_log().historical_root(h).unwrap().into(),
+                    prev_frontier_peaks: store.header_log().active_peaks_at_size(h - 1).unwrap(),
+                    header: blk.effective_simplex_header(),
+                    auth: L1LandmarkAuthProof::QuorumCert {
+                        certified_epoch: 0,
+                        certified_view: blk.view,
+                        certified_parent_view: blk.parent_view,
+                        certified_digest: digest_bytes(d).into(),
+                        ancestry_proof: None,
+                        signatures: extract_cert_signatures(cert).unwrap(),
+                    },
+                }
+            })
+            .collect();
+
+        let mut notified = state.lock().unwrap().subscribe_landmarks();
+        let (arch_tx, arch_rx) = futures::channel::mpsc::unbounded();
+        spawn_qmdb_committer(
+            context.child("committer_sync"),
+            store,
+            Arc::clone(&state),
+            arch_rx,
+        );
+        let mut forged = forged.into_iter();
+        arch_tx
+            .unbounded_send(ArchiveRequest::PersistLandmark(Box::new(
+                forged.next().unwrap(),
+            )))
+            .unwrap();
+        let lms = query_archive(Some(&arch_tx), ArchiveRequest::GetLandmarks)
+            .await
+            .unwrap();
+        assert!(lms.is_empty(), "height 59 is not a landmark boundary");
+
+        arch_tx
+            .unbounded_send(ArchiveRequest::PersistLandmark(Box::new(
+                forged.next().unwrap(),
+            )))
+            .unwrap();
+        let lms = query_archive(Some(&arch_tx), ArchiveRequest::GetLandmarks)
+            .await
+            .unwrap();
+        assert_eq!(lms.len(), 1);
+        assert_eq!(
+            (
+                lms[0].tree_size,
+                lms[0].landmark_id,
+                lms[0].epoch_landmark_idx
+            ),
+            (60, 2, 1),
+            "the boundary at 30 must be counted even though its landmark is missing"
+        );
+        let seen = notified.try_recv().unwrap();
+        assert_eq!((seen.landmark_id, seen.epoch_landmark_idx), (2, 1));
+        assert!(notified.try_recv().is_err());
+    });
+}

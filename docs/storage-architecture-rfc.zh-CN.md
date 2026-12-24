@@ -126,7 +126,7 @@ flowchart TB
 
 | 崩溃窗口 | 磁盘特征 | `StorageEngine::open` 与 `commit_block` 确定性恢复动作 |
 | :--- | :--- | :--- |
-| **Window A** | QMDB 提交前中断，任一归档可能领先 | 日志截断到已提交叶数。重试时对比冷区块、终局摘要、见证和证书。冲突返回 `WINDOW_A_ARCHIVE_MISMATCH` 或 `WINDOW_A_HOT_AUTH_MISMATCH`，不推进高度。 |
+| **Window A** | QMDB 提交前中断，任一归档可能领先 | 日志截断到已提交叶数。重试时对比残留的冷区块；若重试携带见证，也对比见证。冲突返回 `WINDOW_A_ARCHIVE_MISMATCH` 或 `WINDOW_A_HOT_AUTH_MISMATCH`，不推进高度。重试可以携带同一区块的另一份有效证书，它可能来自不同的签名子集或已终局的后代区块。残留的热记录保留自己的证书，以及该证书所认证的摘要。 |
 | **Window B** | QMDB 已提交而 `HeadMeta` 落后 | 按已提交序号重放 MTC 日志后缀，从 `WalCommitMeta` 和该高度的归档恢复提交锚点并同步。 |
 | **Window C**（Step 5 `prune` 中途崩溃） | 日志剪枝水位已推进，旧段文件删除中断 | Commonware `authenticated::Journal::init` 自动续扫清理中断删除的残留 Blob。 |
 

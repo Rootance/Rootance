@@ -846,6 +846,7 @@ The site key signs the canonical delegation under `QTN-PQII-SESSION-V1`. Fields 
 | `429` | `urn:ietf:params:acme:error:rateLimited` | `BLOCK_RATE_LIMITED` (block production > 300 slots ahead of the wall clock) or `SYSTEM_OP_BACKLOG` |
 | `413` | `urn:ietf:params:acme:error:malformed` | HTTP body exceeds `4 MiB` on `rta-core` ACME gateway (`2 MiB` wire / `1 MiB` CBOR on `rta-validator`) |
 | `503` | *(empty body)* | Concurrency limit (`128` active connections) exceeded |
+| `503` | *(JSON `{"error": …}`, `Retry-After: 1`)* | `VALIDATOR_STORAGE_RECOVERING`: `rta-validator` is still recovering its storage after a cold boot. Until it finishes, `GET /health` also answers `503`, with `"status": "recovering_storage"` |
 
 Chain transaction errors (`POST /chain/tx`, JSON `{"error": …}`) use stable prefixes, e.g.
 `NO_STAKING_REWARDS`, `REWARD_POOL_INSOLVENT`, `QUANTUM_RATCHET_REJECTED`, `DACME_QUORUM_REQUIRED`,

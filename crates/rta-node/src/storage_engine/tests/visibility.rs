@@ -82,6 +82,7 @@ fn window_a_visibility_wall_and_mismatch_rejection_plus_stored_record_v2_codec()
                 &StoredHotAuthRecord {
                     simplex_finality_cert: b"cert-2".to_vec().into(),
                     detached_witnesses: None,
+                    certified_digest: Some(ByteArray::new(d2)),
                 },
             )
             .await
@@ -139,6 +140,7 @@ fn window_a_visibility_wall_and_mismatch_rejection_plus_stored_record_v2_codec()
                 sysop_witnesses: vec![],
                 tx_witnesses: vec![],
             }),
+            certified_digest: Some(ByteArray::new(d2)),
         };
         let err = reopened
             .commit_pre_split(
@@ -199,5 +201,87 @@ fn window_a_visibility_wall_and_mismatch_rejection_plus_stored_record_v2_codec()
         assert_eq!(recovered.committed_height(), 2);
         assert_eq!(recovered.block_mmb_root().unwrap(), expected_root);
         assert_eq!(*recovered.commit_anchor().unwrap().simplex_digest, d2);
+    });
+}
+
+/// The cold and hot archives sync concurrently, so a crash can keep only the hot record. The
+/// certificate read back afterwards must still belong to the digest reported next to it.
+#[test]
+fn window_a_hot_only_crash_keeps_certificate_and_digest_paired() {
+    let runner = deterministic::Runner::seeded(0x90DB_0014);
+    runner.start(|context| async move {
+        let mut chain = make_small_chain(89);
+        let genesis_digest = [0x31u8; 32];
+        let mut store = StorageEngine::open_simulation(context.child("wh_run1"), "val-wh")
+            .await
+            .unwrap();
+        store
+            .seed_genesis_if_empty(&chain, genesis_digest)
+            .await
+            .unwrap();
+        let prep = chain
+            .prepare_simplex_block(
+                AccountId::GATEWAY_PROPOSER,
+                1,
+                2_000,
+                1,
+                [0x01; 32],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        let (_, commitments) = store
+            .prepare_speculative_block(genesis_digest, 1, prep.state_delta())
+            .await
+            .unwrap();
+        let (blk, delta) = chain
+            .finalize_prepared_simplex_block(prep, Some(commitments))
+            .unwrap();
+        let own = [0xD1; 32];
+        let auth = store.take_auth_archive().unwrap();
+        store.auth_archive = Some(
+            auth.put(
+                1,
+                FixedBytes::new(own),
+                &StoredHotAuthRecord {
+                    simplex_finality_cert: b"cert-own".to_vec().into(),
+                    detached_witnesses: None,
+                    certified_digest: Some(ByteArray::new(own)),
+                },
+            )
+            .await
+            .unwrap()
+            .sync()
+            .await
+            .unwrap(),
+        );
+        drop(store);
+
+        let mut reopened = StorageEngine::open_simulation(context.child("wh_run2"), "val-wh")
+            .await
+            .unwrap();
+        assert_eq!(reopened.committed_height(), 0);
+        // Catch-up after the restart finalizes the same block through a descendant.
+        let descendant = [0xD5; 32];
+        reopened
+            .commit_block(
+                FinalizedBlockArchive {
+                    ledger_block: &blk,
+                    simplex_digest: own,
+                    simplex_block: b"block-1",
+                    certificate: b"cert-descendant",
+                    certified_digest: descendant,
+                },
+                &delta,
+            )
+            .await
+            .unwrap();
+        let got = reopened.get_block_record(1).await.unwrap().unwrap();
+        let expected: &[u8] = if *got.certified_digest == own {
+            b"cert-own"
+        } else {
+            b"cert-descendant"
+        };
+        assert_eq!(got.simplex_finality_cert.as_slice(), expected);
     });
 }

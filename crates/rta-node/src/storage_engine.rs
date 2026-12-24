@@ -583,6 +583,12 @@ pub struct StoredHotAuthRecord {
     #[cbor(key = 2)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detached_witnesses: Option<DetachedWitnessBundle>,
+    /// Simplex digest `simplex_finality_cert` finalizes. After a crash this record and the cold one
+    /// can come from different finalizations of the same block, so the pair is stored together.
+    /// Absent in records written before this field existed.
+    #[cbor(key = 3)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certified_digest: Option<ByteArray<32>>,
 }
 
 const STORED_HOT_AUTH_CODEC_V1: u8 = 0x01;
@@ -1477,6 +1483,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         {
             if rec.simplex_finality_cert.is_empty() {
                 rec.simplex_finality_cert = hot.simplex_finality_cert;
+                rec.certified_digest = hot.certified_digest.unwrap_or(rec.certified_digest);
             }
             if let Some(wit) = hot.detached_witnesses {
                 if let Ok(mut blk) = cbor2::from_slice::<crate::consensus_node::SimplexBlock>(

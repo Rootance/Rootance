@@ -269,6 +269,112 @@ fn stalled_backup_does_not_block_healthy_primary_and_2xx_overrides_lagging_4xx()
     stall_thread.join().unwrap();
 }
 
+/// A delivery returns once its healthy leg accepted, but the leg to a stalled validator keeps
+/// waiting for its deadline. Those leftovers must not delay deliveries that avoid the validator.
+#[test]
+fn stalled_validator_does_not_delay_other_deliveries() {
+    // Connections complete in the kernel backlog and are never answered.
+    let stalled = TcpListener::bind("127.0.0.1:0").unwrap();
+    let healthy = [
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+    ];
+    let upstreams = [
+        stalled.local_addr().unwrap().to_string(),
+        healthy[0].local_addr().unwrap().to_string(),
+        healthy[1].local_addr().unwrap().to_string(),
+    ];
+    let stop = Arc::new(AtomicBool::new(false));
+    let servers = healthy.map(|listener| {
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || {
+            crate::validator_rpc::serve_http(listener, &stop, MAX_RPC_BODY_BYTES, |stream, _| {
+                write_json(stream, 202, "Accepted", json!({"accepted": true}));
+            });
+        })
+    });
+
+    let pool = UpstreamKeepAlivePool::new();
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(6);
+    let deliver = |primary, backup| {
+        deliver_to_primary_and_backup(
+            &upstreams, &pool, primary, backup, "/rpc/tx", b"tx", deadline,
+        )
+        .unwrap()
+        .0
+    };
+    thread::scope(|s| {
+        for _ in 0..24 {
+            s.spawn(|| assert_eq!(deliver(0, 1), 202));
+        }
+    });
+    assert_eq!(deliver(1, 2), 202);
+    let elapsed = started.elapsed();
+    stop.store(true, Ordering::Release);
+    for server in servers {
+        server.join().unwrap();
+    }
+    assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+}
+
+#[test]
+fn saturated_delivery_pool_still_reaches_the_next_target_and_survives_panics() {
+    let pool = DeliveryPool::new(1);
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    assert!(pool
+        .try_spawn(Box::new(move || {
+            let _ = blocked.recv();
+            panic!("a failing delivery");
+        }))
+        .is_ok());
+    assert!(pool.try_spawn(Box::new(|| {})).is_err());
+
+    // Both legs run on this thread. The stalled first one must not use up the second one's time.
+    let rx = fan_out(
+        &pool,
+        &["stalled", "healthy"],
+        Instant::now() + Duration::from_millis(400),
+        |upstream: &str, deadline: Instant| {
+            if upstream == "stalled" {
+                thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                return Err("stalled".into());
+            }
+            if Instant::now() >= deadline {
+                return Err("no time left".into());
+            }
+            Ok((
+                202,
+                "Accepted".into(),
+                String::new(),
+                None,
+                None,
+                Vec::new(),
+            ))
+        },
+    );
+    let replies: Vec<_> = rx.into_iter().collect();
+    assert_eq!(replies.len(), 2);
+    assert!(replies.iter().flatten().any(|reply| reply.0 == 202));
+
+    // The panicking job gives its only thread back.
+    release.send(()).unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
+    let retry_until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let done = done.clone();
+        if pool
+            .try_spawn(Box::new(move || done.send(()).unwrap()))
+            .is_ok()
+        {
+            break;
+        }
+        assert!(Instant::now() < retry_until, "the worker slot was lost");
+        thread::sleep(Duration::from_millis(5));
+    }
+    finished.recv_timeout(Duration::from_secs(5)).unwrap();
+}
+
 #[test]
 fn stateless_gateway_proxies_to_validator_with_failover_and_verifies_passkey_tx() {
     let sks: Vec<MlDsa65PrivateKey> = (0..4)

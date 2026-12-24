@@ -1736,21 +1736,23 @@ pub fn sign_passkey_tx_for_chain(
     tx
 }
 
-/// Lock-free immutable account-credential & `dACME` snapshot backed by persistent
-/// [`rpds::RedBlackTreeMapSync`] (`RFC-004` §5.3).
-///
-/// Updated incrementally in `O(|StateDelta.accounts| log A)` on block finalization so RPC worker
-/// threads and `MicroBatchActor` verify `ML-DSA-65`, `ES256`, `RegisterAccount` PoP, and `dACME`
-/// replica attestations completely outside `Mutex<ConsensusState>`.
 /// Pre-verified transaction signature token produced outside the consensus lock (`ChainAuthSnapshot`)
 /// and consumed by Stage-1 block execution (`verify_passkey_auth_stage1`) so already-verified
 /// `MicroBatch` / RPC transactions pay zero redundant `ML-DSA-65` signature verifications.
+///
+/// It vouches only for the signature bytes hashed in `signature_digest`. `tx_digest` does not
+/// cover the outer signature, and the witnesses of a block are chosen by its proposer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PreverifiedTxAuth {
     pub tx_digest: [u8; 32],
+    pub signature_digest: [u8; 32],
     pub key_epoch: u64,
     pub alg: CosePasskeyAlg,
     pub q4: Option<crate::qvsp::Q4Schedule>,
+}
+
+fn tx_signature_digest(tx: &SignedPasskeyTx) -> [u8; 32] {
+    <sha2::Sha256 as sha2::Digest>::digest(tx.signature.as_slice()).into()
 }
 
 const MLDSA_PK_CACHE_SHARDS: usize = 64;
@@ -1794,6 +1796,12 @@ pub(crate) fn cached_ml_dsa_65_pk(raw: &[u8]) -> Result<Arc<ml_dsa_65::PublicKey
     Ok(parsed)
 }
 
+/// Lock-free immutable account-credential & `dACME` snapshot backed by persistent
+/// [`rpds::RedBlackTreeMapSync`] (`RFC-004` §5.3).
+///
+/// Updated incrementally in `O(|StateDelta.accounts| log A)` on block finalization so RPC worker
+/// threads and `MicroBatchActor` verify `ML-DSA-65`, `ES256`, `RegisterAccount` PoP, and `dACME`
+/// replica attestations completely outside `Mutex<ConsensusState>`.
 #[derive(Clone, Debug)]
 pub struct ChainAuthSnapshot {
     reveals: crate::qvsp::RevealIndex,
@@ -2086,6 +2094,7 @@ impl ChainAuthSnapshot {
             .and_then(|q| q.q4_at(self.height.saturating_add(1)));
         Ok(PreverifiedTxAuth {
             tx_digest: tx.signing_digest(),
+            signature_digest: tx_signature_digest(tx),
             key_epoch: acct.key_epoch,
             alg,
             q4,
@@ -2280,7 +2289,7 @@ impl Chain {
                 let hint = tx_hints
                     .and_then(|h| h.get(idx))
                     .and_then(|opt| *opt)
-                    .filter(|pv| pv.q4 == q4);
+                    .filter(|pv| pv.q4 == q4 && pv.signature_digest == tx_signature_digest(tx));
                 let (tx_digest, tx_sig_ok) = match hint {
                     Some(pv) => (pv.tx_digest, Some((pv.key_epoch, pv.alg))),
                     None => {
