@@ -1320,6 +1320,7 @@ pub(super) fn ensure_checkpoint<'a>(
             .map(|log| (track, log_number, log.tree_size())),
         CheckpointFor::Order(_) | CheckpointFor::LeafIndex { .. } => None,
     };
+    let mut shared_failure = None;
     loop {
         let (track, log_no, previous) = match target {
             CheckpointFor::Order(id) => {
@@ -1378,6 +1379,10 @@ pub(super) fn ensure_checkpoint<'a>(
                 )
             }
         };
+        // The round we waited for failed, and nobody else has covered the target since.
+        if let Some(e) = shared_failure {
+            return (st, Err(e));
+        }
         let track_idx = mtc_track_idx(track);
         let joined = {
             let flights = st.mtc_checkpoint_singleflight.0.lock().unwrap();
@@ -1388,63 +1393,21 @@ pub(super) fn ensure_checkpoint<'a>(
             drop(st);
             // Share a failed round instead of letting every waiter repeat it in turn, unless that
             // round actually succeeded before a later round failed.
-            let failure = {
+            shared_failure = {
                 let mut flights = sf.0.lock().unwrap();
                 while flights[track_idx].busy && flights[track_idx].round == round {
                     flights = sf.1.wait(flights).unwrap();
                 }
                 let flight = &flights[track_idx];
-                (flight.last_ok_round < round)
-                    .then(|| {
-                        flight
-                            .failed
-                            .as_ref()
-                            .filter(|(failed, log, _)| *failed >= round && *log == log_no)
-                            .map(|(_, _, e)| e.clone())
+                flight
+                    .failed
+                    .as_ref()
+                    .filter(|(failed, log, _)| {
+                        flight.last_ok_round < round && *failed >= round && *log == log_no
                     })
-                    .flatten()
+                    .map(|(_, _, e)| e.clone())
             };
             st = shared.lock().unwrap();
-            if let Some(e) = failure {
-                let already_satisfied = match target {
-                    CheckpointFor::Order(id) => {
-                        st.orders.get(id).is_some_and(|o| o.status == "valid")
-                            || st.pending_settled_mtc_orders.get(id).is_some_and(|p| {
-                                st.chain
-                                    .cert_registry
-                                    .mtc_logs
-                                    .log(p.track, p.log_number)
-                                    .and_then(|l| l.find_covering_checkpoint_for_index(p.index))
-                                    .is_some()
-                            })
-                    }
-                    CheckpointFor::Landmark(_) | CheckpointFor::LandmarkLog { .. } => {
-                        goal.is_some_and(|(t, lno, sz)| {
-                            st.chain
-                                .cert_registry
-                                .mtc_logs
-                                .log(t, lno)
-                                .and_then(|l| l.latest_checkpoint.as_ref())
-                                .is_some_and(|cp| cp.tree_size >= sz)
-                        })
-                    }
-                    CheckpointFor::LeafIndex {
-                        track: t,
-                        log_number: lno,
-                        index,
-                    } => st
-                        .chain
-                        .cert_registry
-                        .mtc_logs
-                        .log(t, lno)
-                        .and_then(|l| l.find_covering_checkpoint_for_index(index))
-                        .is_some(),
-                };
-                if already_satisfied {
-                    return (st, Ok(()));
-                }
-                return (st, Err(e));
-            }
             continue;
         }
         let collect = match st.prepare_checkpoint(track, log_no, now, previous) {
