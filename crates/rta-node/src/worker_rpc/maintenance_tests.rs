@@ -243,6 +243,7 @@ pub(crate) async fn certified_worker(
         attestors: BTreeMap::new(),
         digest: parent,
         landmark_wots: None,
+        epoch_start: None,
         q3: None,
     }));
     let mut store = StorageEngine::open_simulation(ctx.child("ledger"), "maintenance-ledger")

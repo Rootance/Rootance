@@ -456,6 +456,7 @@ impl VerifiedHead {
                 attestors: BTreeMap::new(),
                 digest: [0; 32],
                 landmark_wots: None,
+                epoch_start: None,
             }),
             height,
             state_root,

@@ -22,6 +22,7 @@
 //!    `journal::contiguous::variable::Journal<E, Vec<u8>>` and `HeadMeta` keeps only the
 //!    `PrunableAuthArchive` pruning watermark (`RFC-004` §4.3).
 
+use crate::genesis::EpochStart;
 use crate::mtc_tiled_store::{MtcPendingLogBatch, MtcTiledLogStore};
 use bytes::{BufMut, Bytes};
 use cbor2::Cbor;
@@ -127,11 +128,6 @@ const META_PREFIX_MTC_AUX: u8 = 3;
 const META_PREFIX_LANDMARK: u8 = 4;
 const META_PREFIX_G0: u8 = 5;
 const META_PREFIX_PENDING_MTC: u8 = 6;
-const META_PREFIX_EPOCH_FLOOR: u8 = 7;
-
-fn meta_epoch_floor_key(epoch: u64) -> U64 {
-    U64::new(META_PREFIX_EPOCH_FLOOR, epoch)
-}
 
 fn meta_pending_mtc_key() -> U64 {
     U64::new(META_PREFIX_PENDING_MTC, 0)
@@ -1281,52 +1277,53 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         }
     }
 
-    /// Resolves (and durably pins on first epoch cutover) the Simplex `Floor::Genesis` payload
-    /// digest for `epoch`, ensuring both epoch transitions (`epoch > prev_epoch`) and subsequent
-    /// mid-epoch restarts in `epoch` boot `simplex::Engine` from the exact same floor digest.
-    pub async fn resolve_or_persist_epoch_floor(
-        &mut self,
-        epoch: u64,
-        genesis_digest: [u8; 32],
-    ) -> Result<[u8; 32], String> {
+    /// Checks that the committed blocks fit the signed start of the Simplex epoch: the block at
+    /// `start.height` is the signed one, no block after it belongs to another epoch, and no block up
+    /// to it belongs to this one. A node that has not reached the start yet passes and catches up.
+    pub async fn check_epoch_start(&self, start: &EpochStart) -> Result<(), String> {
         self.check_not_poisoned()?;
-        if epoch == 0 {
-            return Ok(genesis_digest);
+        let head = self.committed_height();
+        if head == 0 {
+            return Ok(());
         }
-        let key = meta_epoch_floor_key(epoch);
-        if let Some(raw) = self.try_head_meta_ref()?.get(&key) {
-            if let Ok(arr) = <[u8; 32]>::try_from(raw.as_slice()) {
-                return Ok(arr);
+        if (1..=head).contains(&start.height) {
+            // `BlockArchive` may have pruned this height. The header journal keeps every digest.
+            let local = self
+                .header_journal
+                .as_ref()
+                .ok_or("L1HeaderTiledLog journal handle missing")?
+                .read(start.height - 1)
+                .await
+                .map_err(|e| format!("read header digest #{}: {e}", start.height))?;
+            if local.as_ref() != start.digest.as_slice() {
+                return Err(format!(
+                    "EPOCH_START_MISMATCH: local block #{} is {}, the signed epoch start is {}",
+                    start.height,
+                    hex::encode(&local),
+                    hex::encode(*start.digest),
+                ));
             }
         }
-        let floor = match &self.commit_anchor {
-            Some(anchor) if anchor.height > 0 => {
-                let block_epoch = self
-                    .get_cold_block_record(anchor.height)
-                    .await?
-                    .and_then(|rec| {
-                        cbor2::from_slice::<crate::consensus_node::SimplexBlock>(&rec.simplex_block)
-                            .ok()
-                    })
-                    .map_or(0, |b| b.epoch);
-                if block_epoch < epoch {
-                    *anchor.simplex_digest
-                } else {
-                    genesis_digest
-                }
-            }
-            _ => genesis_digest,
+        let rec = self
+            .get_cold_block_record(head)
+            .await?
+            .ok_or_else(|| format!("missing archive record of committed block #{head}"))?;
+        let head_epoch =
+            cbor2::from_slice::<crate::consensus_node::SimplexBlock>(&rec.simplex_block)
+                .map_err(|e| format!("decode committed block #{head}: {e}"))?
+                .epoch;
+        let fits = if head > start.height {
+            head_epoch == start.epoch
+        } else {
+            head_epoch < start.epoch
         };
-        let mut hm = self.take_head_meta()?;
-        hm.put(key, floor.to_vec());
-        match hm.sync().await {
-            Ok(synced) => self.head_meta = Some(synced),
-            Err(e) => {
-                self.poisoned = true;
-                return Err(format!("HeadMeta epoch floor sync failed: {e}"));
-            }
+        if !fits {
+            return Err(format!(
+                "EPOCH_START_MISMATCH: local block #{head} belongs to epoch {head_epoch}, but epoch {} starts after block #{}",
+                start.epoch, start.height,
+            ));
         }
-        Ok(floor)
+        Ok(())
     }
 
     /// Flushes QMDB recovery metadata and the recoverable head mirror.

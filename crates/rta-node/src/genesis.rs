@@ -24,6 +24,18 @@ use std::{
 };
 type Pk = ByteArray<PK_BYTES>;
 
+/// The finalized block that Simplex `epoch` continues from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
+pub struct EpochStart {
+    #[cbor(key = 1)]
+    pub epoch: u64,
+    #[cbor(key = 2)]
+    pub height: u64,
+    /// Simplex digest of the block at `height`.
+    #[cbor(key = 3)]
+    pub digest: Id,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct PublicGenesis {
     #[cbor(key = 1)]
@@ -48,6 +60,10 @@ pub struct PublicGenesis {
     #[cbor(key = 10)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landmark_wots: Option<(u64, Vec<Id>)>,
+    /// Where the current Simplex epoch starts. Required for every epoch after 0.
+    #[cbor(key = 11)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch_start: Option<EpochStart>,
 }
 
 #[derive(Clone)]
@@ -58,9 +74,30 @@ pub(crate) struct Trust {
     pub attestors: BTreeMap<u32, [u8; PK_BYTES]>,
     pub digest: [u8; 32],
     pub landmark_wots: Option<(u64, Vec<Id>)>,
+    pub epoch_start: Option<EpochStart>,
 }
 
 impl GenesisTemplate {
+    /// Where Simplex `epoch` starts. Epoch 0 starts at genesis. A later epoch needs a start signed
+    /// by the validators: nodes that took it from their own tips could disagree about it.
+    pub fn epoch_start(&self, epoch: u64) -> Result<EpochStart, String> {
+        match self.trust.as_ref().and_then(|t| t.epoch_start) {
+            Some(start) if start.epoch == epoch => Ok(start),
+            Some(start) => Err(format!(
+                "EPOCH_START_MISMATCH: the genesis file starts epoch {}, not {epoch}",
+                start.epoch
+            )),
+            None if epoch == 0 => Ok(EpochStart {
+                epoch,
+                height: 0,
+                digest: Id::new(crate::consensus_node::digest_bytes(&self.genesis_digest())),
+            }),
+            None => Err(format!(
+                "EPOCH_START_MISSING: epoch {epoch} needs a genesis file with a signed epoch start"
+            )),
+        }
+    }
+
     pub fn landmark_wots(&self) -> Option<&(u64, Vec<Id>)> {
         self.trust.as_ref()?.landmark_wots.as_ref()
     }
@@ -78,6 +115,8 @@ pub fn initial_validator_randao_commit(
 }
 
 impl PublicGenesis {
+    /// Permanent identity of the network. It binds validator directories and committee members, so
+    /// it leaves out `epoch_start`, which changes with every epoch.
     pub fn digest(&self) -> Result<[u8; 32], String> {
         let body = (
             self.version,
@@ -93,6 +132,16 @@ impl PublicGenesis {
             None => hash("Genesis", &body),
         }
     }
+
+    /// Message of the `validator_votes`: the identity together with `epoch_start`, if present.
+    pub fn validator_vote_digest(&self) -> Result<[u8; 32], String> {
+        let digest = self.digest()?;
+        match &self.epoch_start {
+            Some(start) => hash("GenesisEpochStart", &(Id::new(digest), start)),
+            None => Ok(digest),
+        }
+    }
+
     pub fn load(
         bytes: &[u8],
         chain_id: &str,
@@ -149,13 +198,17 @@ impl PublicGenesis {
             let leaves: Vec<_> = roots.iter().map(|r| **r).collect();
             rta_zk::build_validator_merkle_tree(&leaves)?;
         }
+        if g.epoch_start.is_some_and(|s| s.epoch == 0 || s.height == 0) {
+            return Err("invalid genesis epoch start".into());
+        }
         let digest = g.digest()?;
+        let vote_digest = g.validator_vote_digest()?;
         for (&id, vote) in &g.validator_votes {
             let pk = g
                 .validators
                 .get(id.checked_sub(1).ok_or("invalid validator index")? as usize)
                 .ok_or("unknown validator")?;
-            verify_threshold_vote(id, "Genesis", &digest, vote, pk)?;
+            verify_threshold_vote(id, "Genesis", &vote_digest, vote, pk)?;
         }
         let snapshot: ChainLedgerSnapshot = from_compact_slice(&g.snapshot)?;
         if to_canonical_compact_vec(&snapshot)? != g.snapshot.as_slice()
@@ -334,6 +387,7 @@ impl PublicGenesis {
         let trust = Trust {
             q3: snapshot.qvsp.and_then(|q| q.q3),
             landmark_wots: g.landmark_wots,
+            epoch_start: g.epoch_start,
             validator_count: validators.len(),
             anchor: g.anchor.clone(),
             attestors: g.attestors.into_iter().map(|(i, p)| (i, *p)).collect(),
@@ -610,6 +664,7 @@ mod tests {
                 let roots = (0..n).map(|i| Id::new([i + 1; 32])).collect();
                 (0, roots)
             }),
+            epoch_start: None,
         };
         let digest = g.digest().unwrap();
         for (&(slot, i), k) in &holders {
@@ -642,6 +697,49 @@ mod tests {
             let mut changed = g.clone();
             changed.landmark_wots = None;
             assert!(load(&changed).is_err());
+
+            // The next epoch reuses the network identity and every committee vote. Only the
+            // validators sign again, and their votes cover where the epoch starts.
+            assert_eq!(loaded.epoch_start(0).unwrap().height, 0);
+            assert!(loaded.epoch_start(1).is_err());
+            let start = EpochStart {
+                epoch: 1,
+                height: 42,
+                digest: Id::new([7; 32]),
+            };
+            let resign = |start: EpochStart| {
+                let mut next = g.clone();
+                next.epoch_start = Some(start);
+                let message = next.validator_vote_digest().unwrap();
+                for (index, k) in keys.values().take(quorum).enumerate() {
+                    let node = index as u32 + 1;
+                    let vote = sign_threshold_vote(node, "Genesis", &message, k.raw_sk_bytes());
+                    next.validator_votes.insert(node, vote.unwrap());
+                }
+                next
+            };
+            let next = resign(start);
+            let template = load(&next).unwrap();
+            assert_eq!(template.genesis_digest(), loaded.genesis_digest());
+            assert_eq!(template.epoch_start(1).unwrap(), start);
+            assert!(template.epoch_start(0).is_err());
+            assert!(template.epoch_start(2).is_err());
+            for tampered in [
+                None,
+                Some(EpochStart {
+                    height: 43,
+                    ..start
+                }),
+            ] {
+                let mut bad = next.clone();
+                bad.epoch_start = tampered;
+                assert!(load(&bad).is_err());
+            }
+            let mut unsigned = g.clone();
+            unsigned.epoch_start = Some(start);
+            assert!(load(&unsigned).is_err());
+            assert!(load(&resign(EpochStart { epoch: 0, ..start })).is_err());
+            assert!(load(&resign(EpochStart { height: 0, ..start })).is_err());
         }
         let mut primary = loaded.instantiate_chain(&loaded.genesis_snapshot).unwrap();
         let mut replica = loaded.instantiate_chain(&loaded.genesis_snapshot).unwrap();

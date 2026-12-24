@@ -74,7 +74,8 @@ OPTIONS:
   --sign-g0 <DIGEST> <VOTE-FILE>   Sign a reviewed approval digest offline and exit
   --dev                             Loopback only. With --genesis allow 4..63 signed test validators
   --chain-id <ID>                  Ledger chain_id (default: qtn-sovereign-devnet-5)
-  --epoch <U64>                    Initial Simplex consensus epoch (default: 0)
+  --epoch <U64>                    Simplex consensus epoch (default: 0). Later epochs need a --genesis
+                                   file whose validator votes cover the epoch start block
   --page-cache-mb <MB>             Shared 16 KiB SLRU page cache budget in MiB (default: 256)
   --archive-mode                   Retain full genesis-to-tip immutable BlockArchive (disables 28-day validator pruning)
   --threads <N>                    Rayon parallel worker threads for StateDb/MMB merkleization & ML-DSA-65 batch verify
@@ -609,6 +610,10 @@ fn main() {
         return;
     }
 
+    let epoch_start = template.epoch_start(epoch).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(2)
+    });
     // Refuse foreign directories before Commonware initializes any partitions.
     if let Err(error) =
         rta_node::genesis::bind_validator_directory(&data_dir, genesis_digest_bytes, pk.as_array())
@@ -764,14 +769,10 @@ fn main() {
             }
         }
 
-        let epoch_floor_bytes = store
-            .resolve_or_persist_epoch_floor(epoch, genesis_digest_bytes)
-            .await
-            .unwrap_or_else(|e| {
-                eprintln!("error: failed to persist epoch floor in HeadMeta: {e}");
-                std::process::exit(1);
-            });
-        let epoch_floor_digest = Sha256Digest::from(epoch_floor_bytes);
+        if let Err(e) = store.check_epoch_start(&epoch_start).await {
+            eprintln!("refusing to start Simplex epoch {epoch}: {e}");
+            std::process::exit(1);
+        }
 
         let _committer = spawn_qmdb_committer(
             context.child("committer"),
@@ -822,7 +823,7 @@ fn main() {
             simplex_page_cache,
             oracle,
             automaton,
-            epoch_floor_digest,
+            Sha256Digest::from(*epoch_start.digest),
             &timing,
             votes,
             certs,

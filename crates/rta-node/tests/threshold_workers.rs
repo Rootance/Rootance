@@ -269,6 +269,7 @@ fn fixture(
         member_votes: BTreeMap::new(),
         validator_votes: Votes::new(),
         landmark_wots: None,
+        epoch_start: None,
     };
     let digest = g.digest().unwrap();
     for ((slot, i), k) in identities {

@@ -31,6 +31,10 @@ Built on [Commonware](https://commonware.xyz) (`2026.11.0`, `simplex` BFT, `auth
 
 For optional WOTS aggregation, each validator uses a separate 32-byte seed in `QTN_LANDMARK_WOTS_SEED` (hex). Before signing genesis, run `rta-validator --print-pubkey --peers <full-roster> --epoch <epoch>` on each validator. Put the public `wots_epoch_root_hex` values in `validator_index` order in optional `PublicGenesis` CBOR key 10 as `[epoch, [root, ...]]`, with each root encoded as 32 bytes. All validator and committee votes cover this field. The node checks its own root at startup. Keep each seed private and unique to the network and epoch. With no roster, a different epoch or exhausted slots, the validator retains the ML-DSA quorum certificate. The backup prover can take over after five seconds.
 
+### Starting a later Simplex epoch
+
+Epoch 0 starts at genesis. For `--epoch N` with `N > 0`, `PublicGenesis` must carry CBOR key 11, `{1: epoch, 2: height, 3: digest}`, naming the finalized block that the epoch continues from. Stop all validators, then run each one alone in the old epoch, where it cannot finalize new blocks, and compare the committed heights. Take the highest block and its `digest_hex` from `/rpc/block/{height}`. A BFT quorum of validators signs `PublicGenesis::validator_vote_digest()`, which covers the genesis digest and key 11. The genesis digest itself does not change, so committee votes and validator directories stay valid. A validator refuses to start if `--epoch` differs from the signed epoch, if its own block at that height is a different one, or if it committed later blocks in another epoch. A validator that has not reached the height yet starts and fetches the missing blocks from its peers.
+
 Use the [existing-ledger G0 procedure](../../docs/user-guide.md#existing-ledger-g0-cutover) for `--sign-g0`, `--g0-cutover` and `--withdraw-g0`. A quorum approval is tied to the exact genesis, parent, mapping and reconciliation. The first activated block commits the plan and ends the withdrawal window.
 
 ## Build, Test & Quick Start

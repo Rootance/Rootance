@@ -606,6 +606,9 @@ vetkd-ibe-ciphertext = {
 ; CH_LANDMARK_WOTS (10) carries LandmarkWotsShare and 58-query FinalityAggregateAir StarkReady broadcasts.
 ; Optional signed PublicGenesis key 10 is [epoch: uint, validator_roots: [1* bstr .size 32]] in validator PK order.
 ; With key 10 the Genesis hash covers [original_body, landmark_wots]. Omitting it preserves the original hash.
+; Optional PublicGenesis key 11 is {1: epoch uint, 2: height uint, 3: Simplex digest bstr .size 32}, the finalized block a
+; later Simplex epoch continues from. It is outside the Genesis hash. With key 11 the validator votes sign the
+; GenesisEpochStart hash of [Genesis hash, key 11]. Without it they sign the Genesis hash.
 ; A validator checks its local WOTS root before starting the actor. Quorum certificates cover other epochs.
 ; dACME attestations in a user transaction must be ordered strictly by (domain, validator_id) and all belong to the active roster.
 ```

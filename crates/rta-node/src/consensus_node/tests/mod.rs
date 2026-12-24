@@ -25,6 +25,19 @@ async fn spawn_sim_validator(
     scheme: MlDsa65SimplexScheme,
     template: &GenesisTemplate,
 ) -> (Arc<Mutex<ConsensusState>>, ArchiveSender) {
+    let start = template.epoch_start(0).unwrap();
+    spawn_sim_validator_at(context, oracle, index, scheme, template, &start).await
+}
+
+/// Continues from the committed blocks in the validator's store, in the epoch of `start`.
+async fn spawn_sim_validator_at(
+    context: &deterministic::Context,
+    oracle: &Oracle<MlDsa65PublicKey, deterministic::Context>,
+    index: usize,
+    scheme: MlDsa65SimplexScheme,
+    template: &GenesisTemplate,
+    start: &crate::genesis::EpochStart,
+) -> (Arc<Mutex<ConsensusState>>, ArchiveSender) {
     let quota = Quota::per_second(NZU32!(500));
     let pk = scheme
         .signing_key()
@@ -37,30 +50,55 @@ async fn spawn_sim_validator(
     let resolver = ctrl.register(CH_CONSENSUS_RESOLVER, quota).await.unwrap();
     let (bf_tx, bf_rx) = ctrl.register(CH_BACKFILL, quota).await.unwrap();
 
-    let state = Arc::new(Mutex::new(ConsensusState::new(
-        template.clone(),
-        scheme.clone(),
-    )));
+    let mut state = ConsensusState::new(template.clone(), scheme.clone());
+    state.set_validator_epoch(start.epoch);
     let (archive, archive_rx) = futures::channel::mpsc::unbounded();
-    let store = StorageEngine::open_simulation(vctx.child("store"), &format!("val-{index}"))
+    let mut store = StorageEngine::open_simulation(vctx.child("store"), &format!("val-{index}"))
         .await
         .unwrap();
+    restore_sim_node(&mut state, &mut store, template).await;
+    store.check_epoch_start(start).await.unwrap();
+    let state = Arc::new(Mutex::new(state));
     spawn_qmdb_committer(vctx.child("committer"), store, Arc::clone(&state), archive_rx);
     let automaton = SimplexAutomaton::new(Arc::clone(&state), bf_tx, Some(archive.clone()));
     spawn_backfill_actor(vctx.child("backfill"), automaton.clone(), bf_rx);
+    let mut timing = SimplexTimingConfig::default();
+    timing.epoch = start.epoch;
     start_simplex_engine(
         vctx.child("engine"),
         format!("qtn-simplex-val-{index}"),
         scheme,
         oracle.control(pk),
         automaton,
-        template.genesis_digest(),
-        &SimplexTimingConfig::default(),
+        Sha256Digest::from(*start.digest),
+        &timing,
         votes,
         certs,
         resolver,
     );
     (state, archive)
+}
+
+/// Seeds an empty store, or restores `state` from its committed blocks like `rta-validator`.
+async fn restore_sim_node(
+    state: &mut ConsensusState,
+    store: &mut StorageEngine<deterministic::Context>,
+    template: &GenesisTemplate,
+) {
+    let mut chain = template
+        .instantiate_chain(&template.genesis_snapshot)
+        .unwrap();
+    match store.restore_chain_state(&mut chain).await.unwrap() {
+        Some(anchor) if anchor.height > 0 => {
+            state.restore_checkpoint_chain(Sha256Digest::from(*anchor.simplex_digest), chain);
+        }
+        _ => {
+            store
+                .seed_genesis_if_empty(&chain, digest_bytes(&template.genesis_digest()))
+                .await
+                .unwrap();
+        }
+    }
 }
 
 /// Four validators' signing schemes and a matching empty genesis template.
@@ -124,5 +162,6 @@ fn finalization_certificate(
 mod backfill;
 mod batches;
 mod beacon;
+mod epoch;
 mod landmark;
 mod proposals;
