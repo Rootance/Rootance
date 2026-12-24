@@ -301,7 +301,7 @@ impl LedgerUndo {
         }
 
         let prev_mtc_logs_full = touch_mtc_lifecycle.then(|| c.cert_registry.mtc_logs.clone());
-        let mtc_undo = (!touch_mtc_lifecycle && (touch_mtc_a || touch_mtc_b)).then(|| {
+        let mtc_undo = (touch_mtc_a || touch_mtc_b).then(|| {
             c.cert_registry
                 .mtc_logs
                 .capture_dual_track_undo(touch_mtc_a, touch_mtc_b)
@@ -389,11 +389,10 @@ impl LedgerUndo {
             }
         }
         if let Some(full) = self.prev_mtc_logs_full {
-            c.cert_registry.mtc_logs = full;
             c.cert_registry
                 .mtc_logs
-                .sync_index_and_commit_marker_if_disk_backed()
-                .expect("MTC store index rollback must succeed");
+                .restore_full_snapshot_after_undo(full, self.mtc_undo)
+                .expect("MTC store lifecycle + append rollback must succeed");
         } else if let Some(mtc_undo) = self.mtc_undo {
             c.cert_registry
                 .mtc_logs

@@ -374,6 +374,57 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             ));
         }
 
+        struct CommitAbortGuard<'a, E: StorageContext + Spawner + Supervisor, S: Strategy> {
+            engine: &'a mut StorageEngine<E, S>,
+            completed: bool,
+        }
+        impl<E: StorageContext + Spawner + Supervisor, S: Strategy> Drop
+            for CommitAbortGuard<'_, E, S>
+        {
+            fn drop(&mut self) {
+                if !self.completed {
+                    self.engine.poisoned = true;
+                }
+            }
+        }
+
+        let mut guard = CommitAbortGuard {
+            engine: self,
+            completed: false,
+        };
+        let summary = guard
+            .engine
+            .commit_block_mutating_steps(
+                height,
+                hdr,
+                simplex_digest,
+                blk,
+                delta,
+                cached,
+                rec,
+                hot_auth_rec,
+                archive_already_present,
+                hot_already_present,
+            )
+            .await?;
+        guard.completed = true;
+        Ok(summary)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_block_mutating_steps(
+        &mut self,
+        height: u64,
+        hdr: [u8; 32],
+        simplex_digest: [u8; 32],
+        blk: &FinalizedPublicBlock,
+        delta: &StateDelta,
+        cached: Option<RegisteredSpeculativeBatch<S>>,
+        rec: StoredBlockRecord,
+        hot_auth_rec: StoredHotAuthRecord,
+        archive_already_present: bool,
+        hot_already_present: bool,
+    ) -> Result<StorageCommitSummary, String> {
         // =====================================================================
         // Step 1: Stage the finalized Simplex digest at leaf H - 1.
         // =====================================================================
@@ -401,11 +452,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             // Save the parent anchor and the transitions together before touching the index.
             let pending = cbor2::to_canonical_vec(&(height, &delta.mtc_lifecycle_ops))
                 .map_err(|e| format!("encode pending MTC transitions: {e}"))?;
-            self.head_meta
-                .as_mut()
-                .ok_or("missing HeadMeta")?
-                .put(meta_pending_mtc_key(), pending);
-            self.persist_mtc_aux_metadata().await?;
+            self.persist_mtc_aux_metadata_with_pending(Some(pending))
+                .await?;
             self.mtc_store
                 .inner_mut()
                 .apply_lifecycle_ops(&delta.mtc_lifecycle_ops)
@@ -633,10 +681,6 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             || (self.mtc_store.inner().is_disk_backed()
                 && old_seals != sealed_counts(&self.mtc_store))
         {
-            self.head_meta
-                .as_mut()
-                .ok_or("missing HeadMeta")?
-                .remove(&meta_pending_mtc_key());
             self.persist_mtc_aux_metadata().await?;
         }
         if !delta.mtc_lifecycle_ops.is_empty() {

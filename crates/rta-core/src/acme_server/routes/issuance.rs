@@ -981,10 +981,28 @@ pub(in crate::acme_server) fn finalize(
                 .tree_size()
                 >= max_gen
         {
-            let (guard, cp_res) =
-                ensure_checkpoint(shared_state, st, CheckpointFor::Landmark(mtc_track), now_unix);
+            let target_log = st
+                .chain
+                .cert_registry
+                .mtc_logs
+                .current_log_number(mtc_track);
+            let (guard, cp_res) = ensure_checkpoint(
+                shared_state,
+                st,
+                CheckpointFor::LandmarkLog {
+                    track: mtc_track,
+                    log_number: target_log,
+                },
+                now_unix,
+            );
             st = guard;
             if cp_res.is_ok()
+                && st
+                    .chain
+                    .cert_registry
+                    .mtc_logs
+                    .current_log_number(mtc_track)
+                    == target_log
                 && st
                     .chain
                     .cert_registry
@@ -993,8 +1011,28 @@ pub(in crate::acme_server) fn finalize(
                     .tree_size()
                     >= max_gen
             {
-                let _ = st.advance_mtc_landmark(mtc_track, now_unix);
-                let _ = st.rotate_mtc_log_via_block(mtc_track);
+                let _ = st.promote_checkpointed_mtc_landmark_for_log(
+                    mtc_track,
+                    target_log,
+                    now_unix,
+                );
+                let covered_or_bg_drained = st.config.mtc_landmark_interval_secs > 0
+                    || st
+                        .chain
+                        .cert_registry
+                        .mtc_logs
+                        .current_log(mtc_track)
+                        .landmarks
+                        .latest_tree_size()
+                        >= st
+                            .chain
+                            .cert_registry
+                            .mtc_logs
+                            .current_log(mtc_track)
+                            .tree_size();
+                if covered_or_bg_drained {
+                    let _ = st.rotate_mtc_log_via_block(mtc_track);
+                }
             }
         }
         let aia_url = format!("{}/pki/mtc/{}/ca.pem", st.base_url, mtc_track.slug());

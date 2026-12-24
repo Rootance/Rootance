@@ -2403,8 +2403,33 @@ fn test_stage3_microbatch_finalize_keepalive_gwl2_delta_wal_and_spki_offload() {
     for (fin_path, jws_bytes) in prepared_finalizes {
         let bar = Arc::clone(&barrier);
         handles.push(std::thread::spawn(move || {
+            let mut s = TcpStream::connect(gw_addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+            s.set_nodelay(true).unwrap();
+            let mut wire = format!(
+                "POST {fin_path} HTTP/1.1\r\nHost: {gw_addr}\r\nContent-Type: application/jose+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                jws_bytes.len()
+            )
+            .into_bytes();
+            wire.extend_from_slice(&jws_bytes);
             bar.wait();
-            http_req("POST", &fin_path, "application/jose+json", &[], &jws_bytes)
+            s.write_all(&wire).unwrap();
+            s.flush().unwrap();
+            let mut raw = Vec::new();
+            s.read_to_end(&mut raw).unwrap();
+            let split_idx = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let hdrs = String::from_utf8_lossy(&raw[..split_idx]).into_owned();
+            let resp_body = raw[split_idx + 4..].to_vec();
+            let code: u16 = hdrs
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            (code, hdrs, resp_body)
         }));
     }
     let mut cert_paths = Vec::new();
@@ -2942,4 +2967,590 @@ fn review_mtc_landmark_scheduler_and_operator_route_regressions() {
 
     gw_handle.stop();
     let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn review_mtc_post_17da62d_regressions() {
+    use crate::acme_server::{
+        seed_cached_test_data_dir, start_gateway_with_config, GatewayConfig,
+        DEFAULT_DEVNET_OPERATOR_TOKEN,
+    };
+    use crate::chain_kernel::{
+        derive_account_id, sign_passkey_tx, AccountId, CosePasskeyAlg, PasskeyCredential,
+        SystemPrimitivePayload,
+    };
+    use crate::mtc_plants::tiled_log::MtcDualTrackTiledStore;
+    use crate::mtc_plants::{
+        cert_smt_key, encode_mtc_serial, mtc_issuer_ski_20, CertLifecycleStatus, CtCertRecord,
+        MtcCaTrack, MtcLogEntry, QTN_DEFAULT_PEN,
+    };
+    use crate::system_ops::SystemOp;
+    use crate::x509::{encode_spki_ml_dsa_65, from_pem};
+    use rand::rngs::StdRng;
+    use rand::SeedableRng;
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::{Duration, Instant};
+
+    let tmp_root = std::env::temp_dir().join(format!(
+        "qtn-review-mtc-post17da62d-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+
+    // 1. Disk-backed `SimplexStateUndo::rollback` MUST truncate `append.wal` on surviving tracks
+    //    when a delta carries BOTH `mtc_lifecycle_ops` and `appended_mtc_entries`, AND
+    //    `retire_directory` + `sweep_retired_directories` MUST NOT fail or orphan directories
+    //    when `<gen>.retired` already exists on disk.
+    {
+        let mtc_dir = tmp_root.join("undo_tiles");
+        let (mut chain, _) = boot_test_sovereign_chain();
+        chain.cert_registry.mtc_logs =
+            MtcDualTrackTiledStore::open_or_init(&mtc_dir, QTN_DEFAULT_PEN).unwrap();
+        let track_a = MtcCaTrack::TrackAPublicWebPki;
+        let track_b = MtcCaTrack::TrackBSovereignAgent;
+        chain
+            .cert_registry
+            .mtc_logs
+            .append_dual_track_atomic_reversible(
+                &[MtcLogEntry::null_entry(), MtcLogEntry::null_entry()],
+                &[MtcLogEntry::null_entry(), MtcLogEntry::null_entry()],
+            )
+            .unwrap();
+        let baseline_ct_root = chain.cert_registry.mtc_logs.ct_commitment_root();
+
+        // Pre-populate a non-empty `log-2.retired` directory to exercise collision-free retirement.
+        let preexisting_retired = mtc_dir.join("track-a").join("log-2.retired");
+        std::fs::create_dir_all(&preexisting_retired).unwrap();
+        std::fs::write(preexisting_retired.join("stale.bin"), b"leftover").unwrap();
+
+        let mut rng = StdRng::seed_from_u64(0x55AA);
+        let (alice_pk, _) = keygen_ml_dsa_65(&mut rng);
+        let alice_pk_bytes = alice_pk.into_bytes().to_vec();
+        let alice = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &alice_pk_bytes, 0);
+        let proposer = AccountId::GATEWAY_PROPOSER;
+        let h1 = chain.height + 1;
+        let ts1 = chain.last_block_timestamp_ms + 2_000;
+        let reg_blk = chain
+            .execute_simplex_block(
+                proposer,
+                h1,
+                ts1,
+                1,
+                [0x11; 32],
+                vec![SystemOp::RegisterAccount {
+                    account: alice,
+                    add_bond_uqtn: 0,
+                    add_liquid_uqtn: 1_000_000,
+                    credential: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
+                        cred_id: "alice".into(),
+                        alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                        public_key_bytes: alice_pk_bytes.into(),
+                    },
+                    derivation_nonce: 0,
+                    pq_lock: true,
+                }],
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(reg_blk.height, h1);
+
+        let h2 = chain.height + 1;
+        let ts2 = chain.last_block_timestamp_ms + 2_000;
+        let mk_wire = |tr: MtcCaTrack, host: &str, tag: u8| {
+            MtcLogEntry::new_tbs_cert(
+                (crate::mtc_plants::TbsCertLogEntryParams {
+                    issuer_ca_id: tr.ca_id(QTN_DEFAULT_PEN),
+                    track: tr,
+                    not_before_unix: 1_750_000_000,
+                    not_after_unix: 1_750_099_999,
+                    common_name: host.into(),
+                    dns_sans: vec![host.into()],
+                    ip_sans: vec![],
+                    uri_sans: vec![],
+                    email_sans: vec![],
+                    spki_alg_tlv: crate::mtc_plants::DER_ALG_ID_ML_DSA_65.to_vec(),
+                    spki_sha256: [tag; 32],
+                    subject_key_id: None,
+                    authority_key_id: None,
+                    aia_ca_issuers_url: None,
+                })
+                .encode_entry()
+                .unwrap(),
+            )
+            .encode()
+            .unwrap()
+        };
+        let wire_a = mk_wire(track_a, "rot-a.example", 0xA1);
+        let wire_b = mk_wire(track_b, "surviving-b.example", 0xB1);
+        let sa = encode_mtc_serial(2, 0).unwrap().to_be_bytes().to_vec();
+        let ka = cert_smt_key(&mtc_issuer_ski_20(&track_a.ca_id(QTN_DEFAULT_PEN)), &sa);
+        let sb = encode_mtc_serial(0x8001, 2).unwrap().to_be_bytes().to_vec();
+        let kb = cert_smt_key(&mtc_issuer_ski_20(&track_b.ca_id(QTN_DEFAULT_PEN)), &sb);
+
+        // 1a. Verify `LedgerUndo::restore` on disk-backed `chain` when `RotateMtcLog` + `AppendMtcLogEntry`
+        //     are followed by an invalid trailing `SystemOp`:
+        assert!(chain
+            .prepare_simplex_block(
+                proposer,
+                h2,
+                ts2,
+                2,
+                [0x21; 32],
+                vec![
+                    SystemOp::RotateMtcLog {
+                        track: track_a,
+                        expected_new_log_number: 2,
+                        height: h2,
+                    },
+                    SystemOp::AppendMtcLogEntry {
+                        track: track_b,
+                        expected_log_number: 0x8001,
+                        expected_index: 2,
+                        entry_tls: wire_b.clone().into(),
+                        record_key: kb.into(),
+                        height: h2,
+                        record: CtCertRecord {
+                            serial_bytes: sb.clone().into(),
+                            subject_dn: "CN=surviving-b.example".into(),
+                            spki_sha256: [0xB1; 32].into(),
+                            logged_at_height: h2,
+                            updated_at_height: h2,
+                            expires_at_height: h2 + 50_000,
+                            status: CertLifecycleStatus::Active,
+                            expires_at_unix_secs: 1_750_099_999,
+                        },
+                        owner: alice,
+                    },
+                    // Invalid trailing op forces `LedgerUndo::restore`!
+                    SystemOp::RotateMtcLog {
+                        track: track_a,
+                        expected_new_log_number: 99,
+                        height: h2,
+                    },
+                ],
+                vec![],
+            )
+            .is_err());
+        assert_eq!(chain.cert_registry.mtc_logs.current_log_number(track_a), 1);
+        assert_eq!(
+            chain.cert_registry.mtc_logs.current_log(track_b).tree_size(),
+            2
+        );
+        assert!(!mtc_dir.join("track-a").join("log-2").exists());
+
+        // 1b. Build `StateDelta` on an in-memory proposer clone, then apply & roll back
+        //     `SimplexStateUndo` on the disk-backed `chain` (with `log-2.retired` pre-existing again):
+        std::fs::create_dir_all(&preexisting_retired).unwrap();
+        std::fs::write(preexisting_retired.join("stale2.bin"), b"leftover2").unwrap();
+        let frontier_logs = chain.cert_registry.mtc_logs.to_frontier_only_clone();
+        let disk_logs = std::mem::replace(&mut chain.cert_registry.mtc_logs, frontier_logs);
+        let snap = chain.export_ledger_snapshot();
+        chain.cert_registry.mtc_logs = disk_logs;
+        let (mut proposer_chain, _) = boot_test_sovereign_chain();
+        proposer_chain
+            .restore_ledger_snapshot_with_mtc_dir(snap, None)
+            .unwrap();
+        let prep = proposer_chain
+            .prepare_simplex_block(
+                proposer,
+                h2,
+                ts2,
+                2,
+                [0x22; 32],
+                vec![
+                    SystemOp::RotateMtcLog {
+                        track: track_a,
+                        expected_new_log_number: 2,
+                        height: h2,
+                    },
+                    SystemOp::AppendMtcLogEntry {
+                        track: track_a,
+                        expected_log_number: 2,
+                        expected_index: 0,
+                        entry_tls: wire_a.into(),
+                        record_key: ka.into(),
+                        height: h2,
+                        record: CtCertRecord {
+                            serial_bytes: sa.into(),
+                            subject_dn: "CN=rot-a.example".into(),
+                            spki_sha256: [0xA1; 32].into(),
+                            logged_at_height: h2,
+                            updated_at_height: h2,
+                            expires_at_height: h2 + 50_000,
+                            status: CertLifecycleStatus::Active,
+                            expires_at_unix_secs: 1_750_099_999,
+                        },
+                        owner: alice,
+                    },
+                    SystemOp::AppendMtcLogEntry {
+                        track: track_b,
+                        expected_log_number: 0x8001,
+                        expected_index: 2,
+                        entry_tls: wire_b.into(),
+                        record_key: kb.into(),
+                        height: h2,
+                        record: CtCertRecord {
+                            serial_bytes: sb.into(),
+                            subject_dn: "CN=surviving-b.example".into(),
+                            spki_sha256: [0xB1; 32].into(),
+                            logged_at_height: h2,
+                            updated_at_height: h2,
+                            expires_at_height: h2 + 50_000,
+                            status: CertLifecycleStatus::Active,
+                            expires_at_unix_secs: 1_750_099_999,
+                        },
+                        owner: alice,
+                    },
+                ],
+                vec![],
+            )
+            .unwrap();
+        let undo = chain
+            .apply_state_delta_reversible(prep.state_delta(), [0x33; 32], None)
+            .unwrap();
+        assert_eq!(chain.cert_registry.mtc_logs.current_log_number(track_a), 2);
+        assert_eq!(
+            chain.cert_registry.mtc_logs.current_log(track_b).tree_size(),
+            3
+        );
+        undo.rollback(&mut chain).unwrap();
+
+        assert_eq!(chain.cert_registry.mtc_logs.current_log_number(track_a), 1);
+        assert_eq!(
+            chain.cert_registry.mtc_logs.current_log(track_b).tree_size(),
+            2
+        );
+        assert_eq!(
+            chain.cert_registry.mtc_logs.ct_commitment_root(),
+            baseline_ct_root
+        );
+        assert!(
+            !mtc_dir.join("track-a").join("log-2").exists(),
+            "rolled-back log-2 must be retired even when log-2.retired pre-existed"
+        );
+
+        // Append a real 3rd leaf on Track B and cold-reopen from disk to prove `append.wal` had no duplicate index 2!
+        chain
+            .cert_registry
+            .mtc_logs
+            .append_to_current_log(track_b, &[MtcLogEntry::null_entry()])
+            .unwrap();
+        let expected_after_b3 = chain.cert_registry.mtc_logs.ct_commitment_root();
+        chain.cert_registry.mtc_logs.sweep_retired_directories();
+        let sweep_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let any_retired = std::fs::read_dir(mtc_dir.join("track-a"))
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().contains(".retired"));
+            if !any_retired {
+                break;
+            }
+            assert!(
+                Instant::now() < sweep_deadline,
+                "sweep_retired_directories must clean up lingering *.retired* dirs"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        drop(chain);
+
+        let reopened = MtcDualTrackTiledStore::open_or_init(&mtc_dir, QTN_DEFAULT_PEN).unwrap();
+        assert_eq!(reopened.current_log_number(track_a), 1);
+        assert_eq!(reopened.current_log(track_b).tree_size(), 3);
+        assert_eq!(reopened.ct_commitment_root(), expected_after_b3);
+    }
+
+    // 2. Gateway regressions:
+    //    - `promote_checkpointed_mtc_landmark_for_log` MUST NOT invoke mirror RPCs under lock when `cp_sz == lm_sz < tree_size`.
+    //    - Draining scheduler MUST NOT bump `mtc_last_landmark_unix` when `current_log` is empty and draining fails transiently.
+    //    - `GET /pki/mtc/{track}/cert/{serial_hex}` fallback assembly MUST persist the minted checkpoint to `gateway.wal`.
+    let data_dir = tmp_root.join("gw");
+    seed_cached_test_data_dir(&data_dir).unwrap();
+    let make_cfg = |interval_secs: u64| GatewayConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        data_dir: Some(data_dir.clone()),
+        initial_presig_bundles: 0,
+        eager_initial_crls: false,
+        mtc_landmark_interval_secs: interval_secs,
+        ..GatewayConfig::devnet_local()
+    };
+
+    let (gw_addr, shared, gw_handle) = start_gateway_with_config(make_cfg(3600)).unwrap();
+    let track_a = MtcCaTrack::TrackAPublicWebPki;
+    let track_b = MtcCaTrack::TrackBSovereignAgent;
+
+    let http_req = |addr: std::net::SocketAddr,
+                    method: &str,
+                    target: &str,
+                    ctype: &str,
+                    extra: &[(&str, &str)],
+                    body: &[u8]|
+     -> (u16, Vec<u8>) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let mut req = format!(
+            "{method} {target} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        for (k, v) in extra {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        s.write_all(req.as_bytes()).unwrap();
+        if !body.is_empty() {
+            s.write_all(body).unwrap();
+        }
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).unwrap();
+        let sep = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&raw[..sep]);
+        let code: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (code, raw[sep + 4..].to_vec())
+    };
+
+    // Append 1 entry to Track A log 1, promote landmark #1 (`cp_sz = 1, lm_sz = 1`), then append
+    // leaf #1 (`tree_size = 2`) and take mirrors offline: `promote_checkpointed_mtc_landmark_for_log`
+    // must return `Ok(None)` immediately without attempting mirror RPCs!
+    {
+        let mut st = shared.lock().unwrap();
+        st.chain
+            .cert_registry
+            .mtc_logs
+            .append_to_current_log(track_a, &[MtcLogEntry::null_entry()])
+            .unwrap();
+        st.sync_mtc_http_view();
+    }
+    let auth_hdr = format!("Bearer {DEFAULT_DEVNET_OPERATOR_TOKEN}");
+    let (code, _) = http_req(
+        gw_addr,
+        "POST",
+        "/pki/mtc/track-a/advance-landmark",
+        "application/json",
+        &[("Authorization", &auth_hdr)],
+        b"",
+    );
+    assert_eq!(code, 200);
+    for m in gw_handle.local_mirror_handles() {
+        m.set_online(false);
+    }
+    {
+        let mut st = shared.lock().unwrap();
+        st.chain
+            .cert_registry
+            .mtc_logs
+            .append_to_current_log(track_a, &[MtcLogEntry::null_entry()])
+            .unwrap();
+        st.chain
+            .cert_registry
+            .mtc_logs
+            .current_log_mut(track_a)
+            .max_not_after_unix = crate::time_util::unix_now_secs() + 86_400;
+        assert_eq!(
+            st.promote_checkpointed_mtc_landmark_for_log(
+                track_a,
+                1,
+                crate::time_util::unix_now_secs(),
+            )
+            .unwrap(),
+            None,
+            "promote_checkpointed_mtc_landmark_for_log must not perform mirror I/O when cp_sz <= lm_sz"
+        );
+        // Rotate `1 -> 2` while `log 1` still has unlandmarked leaf #1 (`tree_size = 2 > lm_sz = 1`)
+        // and reset `mtc_last_landmark_unix` to `0` while mirrors remain offline!
+        assert_eq!(st.rotate_mtc_log_via_block(track_a).unwrap(), 2);
+        st.mtc_last_landmark_unix.insert(track_a, 0);
+    }
+    // Wait > 1.2s (`poll_ms <= 1_000 ms`) while mirrors are offline: `mtc_last_landmark_unix` must stay `0`!
+    std::thread::sleep(Duration::from_millis(1_300));
+    assert_eq!(
+        shared
+            .lock()
+            .unwrap()
+            .mtc_last_landmark_unix
+            .get(&track_a)
+            .copied()
+            .unwrap_or(0),
+        0,
+        "failed draining tick with empty current_log must not bump mtc_last_landmark_unix by 1h"
+    );
+    // Bring mirrors back online: draining `log 1` must receive its Landmark on the very next poll tick (`<< 3600s`)!
+    for m in gw_handle.local_mirror_handles() {
+        m.set_online(true);
+    }
+    let drain_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let covered = shared
+            .lock()
+            .unwrap()
+            .chain
+            .cert_registry
+            .mtc_logs
+            .log(track_a, 1)
+            .unwrap()
+            .landmarks
+            .latest_tree_size();
+        if covered >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < drain_deadline,
+            "draining log 1 did not retry promptly after mirrors recovered: {covered} < 2"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Open a funded account via devnet faucet, submit an on-chain Track B `RegisterMtcCert`,
+    // truncate the post-checkpoint WAL frame, restart, fetch `/pki/mtc/track-b/cert/8001000000000000`,
+    // and verify the fallback-minted checkpoint is persisted to `gateway.wal` across a 3rd restart!
+    let mut rng = StdRng::seed_from_u64(0x7788);
+    let (acct_pk, acct_sk) = keygen_ml_dsa_65(&mut rng);
+    let acct_pk_bytes = acct_pk.into_bytes().to_vec();
+    let acct_id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &acct_pk_bytes, 0);
+    let gw_chain_id = shared.lock().unwrap().chain.chain_id.clone();
+    let pop = crate::chain_kernel::sign_account_registration_pop(
+        &gw_chain_id,
+        acct_id,
+        0,
+        "k1",
+        true,
+        Some(&acct_sk),
+        None,
+    );
+    let faucet_body = serde_json::to_vec(&serde_json::json!({
+        "account_id": acct_id.to_base64url(),
+        "derivation_nonce": "0",
+        "cred_id": "k1",
+        "alg": "ML-DSA-65",
+        "public_key_hex": hex::encode(&acct_pk_bytes),
+        "pq_lock": true,
+        "pop_hex": hex::encode(pop),
+        "add_liquid_uqtn": 100 * MICRO_QTN,
+        "add_gas": 50,
+    }))
+    .unwrap();
+    let (fcode, fresp) = http_req(
+        gw_addr,
+        "POST",
+        "/chain/faucet",
+        "application/json",
+        &[],
+        &faucet_body,
+    );
+    assert_eq!(fcode, 200, "{}", String::from_utf8_lossy(&fresp));
+    {
+        let mut st = shared.lock().unwrap();
+        if !st.chain.pending_system_ops.is_empty() {
+            let _ = st
+                .chain
+                .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
+                .unwrap();
+        }
+        st.persist_full_compacted_snapshot();
+    }
+
+    let wal_path = data_dir.join("gateway.wal");
+    let wal_before_tx = std::fs::metadata(&wal_path).unwrap().len() as usize;
+    let (leaf_pk, _) = keygen_ml_dsa_65(&mut rng);
+    let spki = encode_spki_ml_dsa_65(&leaf_pk.into_bytes());
+    let tx = sign_passkey_tx(
+        acct_id,
+        "k1",
+        1,
+        SystemPrimitivePayload::RegisterMtcCert {
+            root_track: crate::pki_chain::RootTrack::SovereignNative,
+            identity_uri: format!("rta://{acct_id}/persist-cp"),
+            spki_sha256: <[u8; 32]>::from(Sha256::digest(&spki)).into(),
+            dacme_attestations: vec![],
+            shortlived: false,
+            spki_der: Some(spki.into()),
+        },
+        Some(&acct_sk),
+        None,
+    );
+    let (tx_code, tx_resp) = http_req(
+        gw_addr,
+        "POST",
+        "/chain/tx",
+        "application/cbor",
+        &[],
+        &cbor2::to_canonical_vec(&tx).unwrap(),
+    );
+    assert_eq!(tx_code, 200, "{}", String::from_utf8_lossy(&tx_resp));
+    gw_handle.stop();
+    drop(shared);
+
+    // Truncate `gateway.wal` right after the registration block frame (dropping the post-checkpoint frame).
+    let wal_bytes = std::fs::read(&wal_path).unwrap();
+    let first_frame = &wal_bytes[wal_before_tx..];
+    assert_eq!(&first_frame[..4], b"GWL2");
+    let first_len = u32::from_be_bytes(first_frame[4..8].try_into().unwrap()) as usize;
+    std::fs::write(&wal_path, &wal_bytes[..wal_before_tx + 40 + first_len]).unwrap();
+
+    let (gw_addr2, shared2, gw_handle2) = start_gateway_with_config(make_cfg(0)).unwrap();
+    // Temporarily clear `latest_checkpoint` if startup `roll_mtc_tree_head` minted one, then compact
+    // so `GET /pki/mtc/track-b/cert/8001000000000000` exercises the exact on-demand mint + WAL persist path!
+    {
+        let mut st2 = shared2.lock().unwrap();
+        let log_b = st2.chain.cert_registry.mtc_logs.current_log_mut(track_b);
+        log_b.latest_checkpoint = None;
+        log_b.recent_checkpoints.clear();
+        st2.sync_mtc_http_view();
+        st2.persist_full_compacted_snapshot();
+    }
+    assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 0);
+    let (cert_code, cert_pem_bytes) = http_req(
+        gw_addr2,
+        "GET",
+        "/pki/mtc/track-b/cert/8001000000000000",
+        "text/plain",
+        &[],
+        b"",
+    );
+    assert_eq!(cert_code, 200);
+    let (_, _der) = from_pem(&String::from_utf8_lossy(&cert_pem_bytes)).unwrap();
+    assert!(
+        std::fs::metadata(&wal_path).unwrap().len() > 0,
+        "GET /pki/mtc/track-b/cert/{{serial}} on-demand checkpoint assembly must flush gateway.wal"
+    );
+    gw_handle2.stop();
+    drop(shared2);
+
+    // Cold-restart with unreachable external mirrors so startup `roll_mtc_tree_head` cannot mint a new
+    // checkpoint: verify the checkpoint persisted by `GET /pki/mtc/track-b/cert/...` survived via `gateway.wal`!
+    let mut dead_mirror_cfg = make_cfg(0);
+    dead_mirror_cfg.external_mtc_mirrors = vec![crate::acme_server::ExternalMirrorCosignerEndpoint {
+        cosigner_id: crate::mtc_plants::TrustAnchorId::from_arc_list(&[56_556, 1]).unwrap(),
+        operator_org: "offline-mirror.example".into(),
+        rpc_addr: "127.0.0.1:9".parse().unwrap(),
+        pk_bytes: [0x11u8; crate::mtc_plants::ML_DSA_44_PK_BYTES],
+    }];
+    let (_gw_addr3, shared3, gw_handle3) = start_gateway_with_config(dead_mirror_cfg).unwrap();
+    assert!(
+        shared3
+            .lock()
+            .unwrap()
+            .chain
+            .cert_registry
+            .mtc_logs
+            .current_log(track_b)
+            .latest_checkpoint
+            .is_some(),
+        "persisted checkpoint from GET /pki/mtc/track-b/cert/... must survive restart without re-minting"
+    );
+    gw_handle3.stop();
+    let _ = std::fs::remove_dir_all(&tmp_root);
 }

@@ -1821,10 +1821,9 @@ impl SimplexStateUndo {
             c.block_summaries.pop();
         }
         let mtc_res = if let Some(full) = self.prev_mtc_logs_full {
-            c.cert_registry.mtc_logs = full;
             c.cert_registry
                 .mtc_logs
-                .sync_index_and_commit_marker_if_disk_backed()
+                .restore_full_snapshot_after_undo(full, Some(self.mtc_undo))
         } else {
             c.cert_registry
                 .mtc_logs

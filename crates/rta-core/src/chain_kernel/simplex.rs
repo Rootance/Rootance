@@ -747,11 +747,10 @@ impl Chain {
             Ok(v) => v,
             Err(e) => {
                 if let Some(full) = prev_mtc_logs_full {
-                    self.cert_registry.mtc_logs = full;
                     let _ = self
                         .cert_registry
                         .mtc_logs
-                        .sync_index_and_commit_marker_if_disk_backed();
+                        .restore_full_snapshot_after_undo(full, None);
                 }
                 return Err(e);
             }

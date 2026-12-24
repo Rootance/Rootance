@@ -1239,3 +1239,293 @@ fn stage2_simplex_rotate_and_prune_ops_and_draining_generation_anchored_proof() 
         }
     });
 }
+
+#[test]
+fn disk_backed_lifecycle_window_a_unseeded_and_window_b_rotate_recover_cleanly() {
+    let executor = deterministic::Runner::default();
+    let tile_dir = std::env::temp_dir().join(format!(
+        "qtn-disk-lifecycle-rec-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let tile_dir_cleanup = tile_dir.clone();
+    executor.start(|context| async move {
+        let mut chain = make_small_chain(97);
+        let proposer = AccountId::GATEWAY_PROPOSER;
+        let track_a = MtcCaTrack::TrackAPublicWebPki;
+        let (alice_pk, _) = ml_dsa_65::KG::keygen_from_seed(&[0xC4; 32]);
+        let alice_pk_bytes = alice_pk.into_bytes().to_vec();
+        let alice = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &alice_pk_bytes, 0);
+        chain
+            .apply_system_op(SystemOp::RegisterAccount {
+                account: alice,
+                add_bond_uqtn: 0,
+                add_liquid_uqtn: 100 * MICRO_QTN,
+                credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
+                    cred_id: "alice-disk-lc".into(),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: alice_pk_bytes.into(),
+                },
+                derivation_nonce: 0,
+                pq_lock: true,
+            })
+            .unwrap();
+
+        // 1. Open disk-backed store WITHOUT `seed_genesis_if_empty` (`wal_meta == None`) and
+        //    simulate a height-1 Window-A crash after `persist_mtc_aux_metadata_with_pending`
+        //    and `rotate_to_next_log`, with a pre-existing non-empty `log-2.retired` directory!
+        let mut store = StorageEngine::open_with_mtc_dir(
+            context.child("unseeded_w_a"),
+            "val-dlc",
+            Sequential,
+            StorageProfile::simulation_default(),
+            Some(tile_dir.clone()),
+        )
+        .await
+        .unwrap();
+        let stale_retired = tile_dir.join("track-a").join("log-2.retired");
+        std::fs::create_dir_all(&stale_retired).unwrap();
+        std::fs::write(stale_retired.join("leftover.bin"), b"stale").unwrap();
+
+        let fake_ops = vec![rta_core::mtc_plants::tiled_log::MtcLifecycleOp::RotateLog {
+            track: track_a,
+            new_log_number: 2,
+            post_historical_digest: ByteArray::new([0u8; 32]),
+        }];
+        let pending_b1 = cbor2::to_canonical_vec(&(1u64, &fake_ops)).unwrap();
+        store
+            .persist_mtc_aux_metadata_with_pending(Some(pending_b1))
+            .await
+            .unwrap();
+        assert_eq!(store.mtc_store.rotate_to_next_log(track_a).unwrap(), 2);
+        drop(store);
+
+        let mut store = StorageEngine::open_with_mtc_dir(
+            context.child("unseeded_w_a_reopen"),
+            "val-dlc",
+            Sequential,
+            StorageProfile::simulation_default(),
+            Some(tile_dir.clone()),
+        )
+        .await
+        .expect("unseeded block-1 Window-A pending_mtc crash must recover cleanly");
+        assert_eq!(store.mtc_tiled_store().current_log_number(track_a), 1);
+        assert_eq!(store.mtc_tiled_store().ct_mmb_root(), [0u8; 32]);
+        assert!(store
+            .try_head_meta_ref()
+            .unwrap()
+            .get(&meta_pending_mtc_key())
+            .is_none());
+
+        // 2. Seed genesis, commit Block #1 appending 1 entry to log 1, then commit Block #2
+        //    carrying BOTH `RotateMtcLog(1 -> 2)` AND `AppendMtcLogEntry(log 2, index 0)`!
+        let d0 = [0x70u8; 32];
+        store.seed_genesis_if_empty(&chain, d0).await.unwrap();
+
+        let mk_entry = |host: &str, tag: u8| {
+            MtcLogEntry::new_tbs_cert(
+                (TbsCertLogEntryParams {
+                    issuer_ca_id: track_a.ca_id(QTN_DEFAULT_PEN),
+                    track: track_a,
+                    not_before_unix: 1_750_000_000,
+                    not_after_unix: 1_750_100_000,
+                    common_name: host.into(),
+                    dns_sans: vec![host.into()],
+                    ip_sans: vec![],
+                    uri_sans: vec![],
+                    email_sans: vec![],
+                    spki_alg_tlv: DER_ALG_ID_ML_DSA_65.to_vec(),
+                    spki_sha256: [tag; 32],
+                    subject_key_id: None,
+                    authority_key_id: None,
+                    aia_ca_issuers_url: None,
+                })
+                .encode_entry()
+                .unwrap(),
+            )
+        };
+
+        let e1 = mk_entry("dlc-g1.qtn.network", 0x41);
+        let s1 = encode_mtc_serial(1, 0).unwrap().to_be_bytes().to_vec();
+        let k1 = leaf_or_mtc_cert_smt_key(&chain.ica_ski, QTN_DEFAULT_PEN, &s1);
+        let prep1 = chain
+            .prepare_simplex_block(
+                proposer,
+                1,
+                2_000,
+                1,
+                [0x71; 32],
+                vec![SystemOp::AppendMtcLogEntry {
+                    track: track_a,
+                    expected_log_number: 1,
+                    expected_index: 0,
+                    entry_tls: ByteBuf::from(e1.encode().unwrap()),
+                    record_key: ByteArray::new(k1),
+                    height: 1,
+                    record: CtCertRecord {
+                        serial_bytes: s1.into(),
+                        subject_dn: "CN=dlc-g1.qtn.network".into(),
+                        spki_sha256: ByteArray::new([0x41; 32]),
+                        logged_at_height: 1,
+                        updated_at_height: 1,
+                        expires_at_height: 50_001,
+                        status: CertLifecycleStatus::Active,
+                        expires_at_unix_secs: 1_750_100_000,
+                    },
+                    owner: alice,
+                }],
+                vec![],
+            )
+            .unwrap();
+        let (tok1, c1) = store
+            .prepare_speculative_block(d0, 1, prep1.state_delta())
+            .await
+            .unwrap();
+        let (blk1, delta1) = chain.finalize_prepared_simplex_block(prep1, Some(c1)).unwrap();
+        let d1 = [0x71u8; 32];
+        store
+            .register_speculative_block(tok1, d1, blk1.header_hash())
+            .unwrap();
+        store
+            .commit_block(
+                FinalizedBlockArchive {
+                    ledger_block: &blk1,
+                    simplex_digest: d1,
+                    simplex_block: b"dlc-blk-1",
+                    certificate: b"dlc-cert-1",
+                    certified_digest: d1,
+                },
+                &delta1,
+            )
+            .await
+            .unwrap();
+        store.persist_mtc_aux_metadata().await.unwrap();
+        let parent_aux = read_mtc_aux(store.try_head_meta_ref().unwrap())
+            .unwrap()
+            .unwrap();
+
+        let e2 = mk_entry("dlc-g2.qtn.network", 0x42);
+        let s2 = encode_mtc_serial(2, 0).unwrap().to_be_bytes().to_vec();
+        let k2 = leaf_or_mtc_cert_smt_key(&chain.ica_ski, QTN_DEFAULT_PEN, &s2);
+        let prep2 = chain
+            .prepare_simplex_block(
+                proposer,
+                2,
+                4_000,
+                2,
+                [0x72; 32],
+                vec![
+                    SystemOp::RotateMtcLog {
+                        track: track_a,
+                        expected_new_log_number: 2,
+                        height: 2,
+                    },
+                    SystemOp::AppendMtcLogEntry {
+                        track: track_a,
+                        expected_log_number: 2,
+                        expected_index: 0,
+                        entry_tls: ByteBuf::from(e2.encode().unwrap()),
+                        record_key: ByteArray::new(k2),
+                        height: 2,
+                        record: CtCertRecord {
+                            serial_bytes: s2.into(),
+                            subject_dn: "CN=dlc-g2.qtn.network".into(),
+                            spki_sha256: ByteArray::new([0x42; 32]),
+                            logged_at_height: 2,
+                            updated_at_height: 2,
+                            expires_at_height: 50_002,
+                            status: CertLifecycleStatus::Active,
+                            expires_at_unix_secs: 1_750_100_000,
+                        },
+                        owner: alice,
+                    },
+                ],
+                vec![],
+            )
+            .unwrap();
+        let (tok2, c2) = store
+            .prepare_speculative_block(d1, 2, prep2.state_delta())
+            .await
+            .unwrap();
+        let (blk2, delta2) = chain.finalize_prepared_simplex_block(prep2, Some(c2)).unwrap();
+        let d2 = [0x72u8; 32];
+        store
+            .register_speculative_block(tok2, d2, blk2.header_hash())
+            .unwrap();
+        store
+            .commit_block(
+                FinalizedBlockArchive {
+                    ledger_block: &blk2,
+                    simplex_digest: d2,
+                    simplex_block: b"dlc-blk-2",
+                    certificate: b"dlc-cert-2",
+                    certified_digest: d2,
+                },
+                &delta2,
+            )
+            .await
+            .unwrap();
+
+        // Simulate Window-B crash on disk-backed store (with a pre-existing `log-2.retired` dir on disk):
+        std::fs::create_dir_all(&stale_retired).unwrap();
+        std::fs::write(stale_retired.join("leftover2.bin"), b"stale2").unwrap();
+        {
+            let meta = store.head_meta.as_mut().unwrap();
+            write_mtc_aux(meta, cbor2::to_canonical_vec(&parent_aux).unwrap()).unwrap();
+            meta.put(
+                meta_pending_mtc_key(),
+                cbor2::to_canonical_vec(&(2u64, &delta2.mtc_lifecycle_ops)).unwrap(),
+            );
+            store.head_dirty = true;
+            store.flush_head().await.unwrap();
+        }
+        drop(store);
+
+        let mut repaired = StorageEngine::open_with_mtc_dir(
+            context.child("dlc_w_b_repair"),
+            "val-dlc",
+            Sequential,
+            StorageProfile::simulation_default(),
+            Some(tile_dir.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(repaired.mtc_tiled_store().current_log_number(track_a), 2);
+        assert_eq!(repaired.mtc_tiled_store().log(track_a, 1).unwrap().tree_size(), 1);
+        assert_eq!(repaired.mtc_tiled_store().log(track_a, 2).unwrap().tree_size(), 1);
+        assert_eq!(repaired.mtc_tiled_store().ct_mmb_root(), chain.cert_registry.root());
+        assert!(repaired
+            .try_head_meta_ref()
+            .unwrap()
+            .get(&meta_pending_mtc_key())
+            .is_none());
+
+        // Inject a stale `meta_pending_mtc_key` and verify `persist_mtc_aux_metadata()` clears it defensively:
+        repaired.head_meta.as_mut().unwrap().put(
+            meta_pending_mtc_key(),
+            cbor2::to_canonical_vec(&(1u64, &delta2.mtc_lifecycle_ops)).unwrap(),
+        );
+        repaired.persist_mtc_aux_metadata().await.unwrap();
+        assert!(repaired
+            .try_head_meta_ref()
+            .unwrap()
+            .get(&meta_pending_mtc_key())
+            .is_none());
+        drop(repaired);
+
+        let reopened = StorageEngine::open_with_mtc_dir(
+            context.child("dlc_w_b_reopen"),
+            "val-dlc",
+            Sequential,
+            StorageProfile::simulation_default(),
+            Some(tile_dir),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reopened.mtc_tiled_store().ct_mmb_root(), chain.cert_registry.root());
+    });
+    let _ = std::fs::remove_dir_all(&tile_dir_cleanup);
+}

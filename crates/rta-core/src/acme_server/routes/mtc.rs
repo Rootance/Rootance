@@ -551,7 +551,9 @@ pub(in crate::acme_server) fn by_track(
                 },
                 now_unix,
             );
-            match ready.and_then(|_| st.advance_mtc_landmark_for_log(track, target_log, now_unix)) {
+            match ready.and_then(|_| {
+                st.promote_checkpointed_mtc_landmark_for_log(track, target_log, now_unix)
+            }) {
                 Ok(Some(rec)) => {
                     st.persist_snapshot();
                     let body = serde_json::to_vec_pretty(&json!({
@@ -868,6 +870,7 @@ pub(in crate::acme_server) fn by_track(
                             }
                         }
                     }
+                    st.persist_snapshot();
                     raw_pem
                 };
                 let ca_id = track.ca_id(QTN_DEFAULT_PEN);

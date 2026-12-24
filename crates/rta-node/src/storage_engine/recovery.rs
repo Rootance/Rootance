@@ -291,9 +291,13 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         }
 
         let persisted_mtc_aux = read_mtc_aux(&head_meta)?.filter(|aux: &PersistedEngineMtcAux| {
-            wal_meta.as_ref().is_some_and(|wm| {
-                aux.committed_height <= wm.height && aux.journal_ordinals <= target_journal_ordinals
-            })
+            match wal_meta.as_ref() {
+                Some(wm) => {
+                    aux.committed_height <= wm.height
+                        && aux.journal_ordinals <= target_journal_ordinals
+                }
+                None => aux.committed_height == 0 && aux.journal_ordinals == 0,
+            }
         });
         // The parent anchor and pending transitions were synced together. StateDb decides
         // whether to roll back to the parent or replay the transitions before the new leaves.
@@ -343,13 +347,14 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                             .into(),
                     );
                 }
-                let wm = wal_meta.as_ref().unwrap();
-                let (exp_leaves, exp_root) = if aux.committed_height == wm.height
-                    && aux.journal_ordinals == target_journal_ordinals
-                {
-                    (aux.post_ct_mmb_leaves, *aux.post_ct_mmb_root)
-                } else {
-                    (wm.ct_mmb_leaves, *wm.ct_mmb_root)
+                let (exp_leaves, exp_root) = match wal_meta.as_ref() {
+                    Some(wm)
+                        if !(aux.committed_height == wm.height
+                            && aux.journal_ordinals == target_journal_ordinals) =>
+                    {
+                        (wm.ct_mmb_leaves, *wm.ct_mmb_root)
+                    }
+                    _ => (aux.post_ct_mmb_leaves, *aux.post_ct_mmb_root),
                 };
                 (
                     MtcTiledLogStore::from_inner(inner),
@@ -390,13 +395,14 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 )
             }
         } else if let Some(ref aux) = persisted_mtc_aux {
-            let wm = wal_meta.as_ref().unwrap();
-            let (exp_leaves, exp_root) = if aux.committed_height == wm.height
-                && aux.journal_ordinals == target_journal_ordinals
-            {
-                (aux.post_ct_mmb_leaves, *aux.post_ct_mmb_root)
-            } else {
-                (wm.ct_mmb_leaves, *wm.ct_mmb_root)
+            let (exp_leaves, exp_root) = match wal_meta.as_ref() {
+                Some(wm)
+                    if !(aux.committed_height == wm.height
+                        && aux.journal_ordinals == target_journal_ordinals) =>
+                {
+                    (wm.ct_mmb_leaves, *wm.ct_mmb_root)
+                }
+                _ => (aux.post_ct_mmb_leaves, *aux.post_ct_mmb_root),
             };
             if aux.portable_store_bytes.starts_with(b"MTDA") {
                 // Compact `b"MTDA"` anchor without tile dir (Simulation): stream `mtc_journal`

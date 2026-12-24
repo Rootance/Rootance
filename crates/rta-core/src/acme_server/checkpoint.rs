@@ -423,6 +423,46 @@ impl AcmeGatewayState {
         self.advance_mtc_landmark_for_log(track, log_no, now_unix)
     }
 
+    /// Promotes `log_number`'s Landmark sequence up to an ALREADY-installed policy-cosigned
+    /// checkpoint without ever performing mirror network I/O under the global gateway mutex.
+    pub(crate) fn promote_checkpointed_mtc_landmark_for_log(
+        &mut self,
+        track: MtcCaTrack,
+        log_number: u16,
+        now_unix: u64,
+    ) -> Result<Option<crate::mtc_plants::tiled_log::MtcLandmarkRecord>, String> {
+        let can_promote = {
+            let log = self
+                .chain
+                .cert_registry
+                .mtc_logs
+                .log(track, log_number)
+                .ok_or_else(|| format!("MTC log generation ({track:?}, {log_number}) not found"))?;
+            let cp_sz = log.latest_checkpoint.as_ref().map_or(0, |c| c.tree_size);
+            cp_sz > log.landmarks.latest_tree_size()
+        };
+        if !can_promote {
+            return Ok(None);
+        }
+        let max_life = match track {
+            MtcCaTrack::TrackAPublicWebPki => 47 * 86_400,
+            MtcCaTrack::TrackBSovereignAgent => 90 * 86_400,
+        };
+        let rec = self
+            .chain
+            .cert_registry
+            .mtc_logs
+            .log_mut(track, log_number)
+            .ok_or_else(|| format!("MTC log generation ({track:?}, {log_number}) not found"))?
+            .allocate_landmark(now_unix, max_life, &self.mtc_checkpoint_trust[&track])?;
+        if rec.is_some() {
+            self.mtc_last_landmark_unix.insert(track, now_unix);
+            self.invalidate_mtc_status_cache();
+            self.sync_mtc_http_view();
+        }
+        Ok(rec)
+    }
+
     /// Advances a specific active or draining `log_number` generation's Landmark sequence up to
     /// its latest policy-cosigned checkpoint (`draft-09` §6.4.2, `C2`, `C3`).
     pub fn advance_mtc_landmark_for_log(
@@ -445,23 +485,7 @@ impl AcmeGatewayState {
         if needs_cp {
             self.mint_mtc_checkpoint_for_log_inner(track, log_number, now_unix, None)?;
         }
-        let max_life = match track {
-            MtcCaTrack::TrackAPublicWebPki => 47 * 86_400,
-            MtcCaTrack::TrackBSovereignAgent => 90 * 86_400,
-        };
-        let rec = self
-            .chain
-            .cert_registry
-            .mtc_logs
-            .log_mut(track, log_number)
-            .ok_or_else(|| format!("MTC log generation ({track:?}, {log_number}) not found"))?
-            .allocate_landmark(now_unix, max_life, &self.mtc_checkpoint_trust[&track])?;
-        if rec.is_some() {
-            self.mtc_last_landmark_unix.insert(track, now_unix);
-            self.invalidate_mtc_status_cache();
-            self.sync_mtc_http_view();
-        }
-        Ok(rec)
+        self.promote_checkpointed_mtc_landmark_for_log(track, log_number, now_unix)
     }
 
     /// Seconds remaining until the next Landmark promotion window (`>= 1`).

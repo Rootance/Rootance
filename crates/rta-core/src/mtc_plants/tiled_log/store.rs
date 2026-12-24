@@ -707,13 +707,7 @@ impl MtcDualTrackTiledStore {
         Ok(next)
     }
 
-    // The retired index is already durable. Rename first so serving stops
-    // immediately. A later sweep retries interrupted physical deletion.
-    fn retire_directory(dir: &Path) {
-        let retired = dir.with_extension("retired");
-        if dir.exists() && fs::rename(dir, &retired).is_err() {
-            return;
-        }
+    fn enqueue_retired_path_deletion(retired: PathBuf) {
         if !retired.exists() {
             return;
         }
@@ -744,6 +738,34 @@ impl MtcDualTrackTiledStore {
         }
     }
 
+    // The retired index is already durable (or an uncommitted future generation is being rolled back).
+    // Rename to a collision-free retired path first so serving stops immediately even if an earlier
+    // `<gen>.retired` directory has not finished background deletion yet.
+    fn retire_directory(dir: &Path) {
+        static RETIRE_SEQ: AtomicU64 = AtomicU64::new(1);
+        let default_retired = dir.with_extension("retired");
+        if dir.exists() {
+            let target = if !default_retired.exists() {
+                default_retired.clone()
+            } else {
+                let seq = RETIRE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+                dir.with_extension(format!("retired-{}-{seq}", std::process::id()))
+            };
+            if fs::rename(dir, &target).is_ok() {
+                Self::enqueue_retired_path_deletion(target);
+            } else {
+                let seq = RETIRE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+                let fallback = dir.with_extension(format!("retired-{}-{seq}", std::process::id()));
+                if fs::rename(dir, &fallback).is_ok() {
+                    Self::enqueue_retired_path_deletion(fallback);
+                }
+            }
+        }
+        if default_retired.exists() {
+            Self::enqueue_retired_path_deletion(default_retired);
+        }
+    }
+
     pub fn sweep_retired_directories(&self) {
         let Some(ref base) = self.base_dir else {
             return;
@@ -761,6 +783,99 @@ impl MtcDualTrackTiledStore {
                     Self::retire_directory(&dir);
                 }
             }
+            if let Ok(entries) = fs::read_dir(base.join(track.slug())) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let Some(s) = name.to_str() else {
+                        continue;
+                    };
+                    if s.starts_with("log-") && s.contains(".retired") {
+                        Self::enqueue_retired_path_deletion(entry.path());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Restores `self` to a pre-lifecycle `prev_full` snapshot, first rolling back any on-disk
+    /// `append.wal` / sealed-tile writes on surviving generations and retiring any newly created
+    /// generation directories that did not exist in `prev_full`.
+    pub fn restore_full_snapshot_after_undo(
+        &mut self,
+        prev_full: Self,
+        mtc_undo: Option<MtcDualTrackUndo>,
+    ) -> Result<(), String> {
+        let (ua_opt, ub_opt) = match mtc_undo {
+            Some(u) => (u.track_a, u.track_b),
+            None => (None, None),
+        };
+        let mut first_err: Option<String> = None;
+        for (cur_map, prev_map, undo_opt) in [
+            (&mut self.track_a_logs, &prev_full.track_a_logs, ua_opt),
+            (&mut self.track_b_logs, &prev_full.track_b_logs, ub_opt),
+        ] {
+            let mut undo_slot = undo_opt;
+            let nos: Vec<u16> = cur_map.keys().copied().collect();
+            for no in nos {
+                if let Some(prev_arc) = prev_map.get(&no) {
+                    let prev_sz = prev_arc.tree_size();
+                    let needs_mut = {
+                        let cur_arc = &cur_map[&no];
+                        if Arc::ptr_eq(cur_arc, prev_arc) {
+                            cur_arc.close_append_handle();
+                            false
+                        } else if cur_arc.tree_size() > prev_sz || cur_arc.defer_wal_sync {
+                            true
+                        } else {
+                            cur_arc.close_append_handle();
+                            false
+                        }
+                    };
+                    if needs_mut {
+                        let cur_log = cur_map.get_mut(&no).unwrap();
+                        cur_log.abort_deferred_wal_sync();
+                        if cur_log.tree_size() > prev_sz {
+                            let matched_undo = undo_slot.take_if(|u| {
+                                u.log_number == no && u.prev_frontier.tree_size == prev_sz
+                            });
+                            let res = if let Some(u) = matched_undo {
+                                cur_log.rollback_undo(u)
+                            } else if cur_log.log_dir.is_some() && !cur_log.is_frontier_only() {
+                                cur_log.truncate_to_size(prev_sz)
+                            } else {
+                                Ok(())
+                            };
+                            if let Err(e) = res {
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
+                            }
+                        } else {
+                            cur_log.close_append_handle();
+                        }
+                    }
+                } else {
+                    if cur_map[&no].defer_wal_sync {
+                        cur_map.get_mut(&no).unwrap().abort_deferred_wal_sync();
+                    }
+                    if let Some(removed) = cur_map.remove(&no) {
+                        removed.close_append_handle();
+                        if let Some(ref dir) = removed.log_dir {
+                            Self::retire_directory(dir);
+                        }
+                    }
+                }
+            }
+        }
+        *self = prev_full;
+        if let Err(e) = self.sync_index_and_commit_marker_if_disk_backed() {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 

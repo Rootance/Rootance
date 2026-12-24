@@ -385,6 +385,7 @@ impl MtcTiledIssuanceLog {
         if self.landmarks.latest_tree_size() > target_size {
             return Err("MTC_TRUNCATE_PAST_PUBLISHED_LANDMARK_FORBIDDEN".into());
         }
+        self.abort_deferred_wal_sync();
         self.close_append_handle();
         // Rebuild one tile at a time before touching the live log or files.
         let mut rebuilt = Self::new(self.ca_id.clone(), self.track, self.log_number, None)?;

@@ -135,8 +135,16 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         Ok(())
     }
 
-    /// Persist the frontiers and publication history in the same Metadata sync as the anchor.
+    /// Persist the frontiers and publication history in the same Metadata sync as the anchor,
+    /// clearing any stale `meta_pending_mtc_key()` unless explicitly staging transitions.
     pub(super) async fn persist_mtc_aux_metadata(&mut self) -> Result<(), String> {
+        self.persist_mtc_aux_metadata_with_pending(None).await
+    }
+
+    pub(super) async fn persist_mtc_aux_metadata_with_pending(
+        &mut self,
+        pending_mtc: Option<Vec<u8>>,
+    ) -> Result<(), String> {
         self.check_not_poisoned()?;
         self.mtc_store.inner().checkpoint_journaled_tails()?;
         let compact_anchor = self.mtc_store.inner().to_disk_anchor_bytes()?;
@@ -152,10 +160,18 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         };
         let aux_bytes = cbor2::to_canonical_vec(&aux)
             .map_err(|e| format!("encode PersistedEngineMtcAux: {e}"))?;
-        write_mtc_aux(
-            self.head_meta.as_mut().ok_or("missing HeadMeta")?,
-            aux_bytes,
-        )?;
+        {
+            let meta_ref = self.head_meta.as_mut().ok_or("missing HeadMeta")?;
+            match pending_mtc {
+                Some(pending) => {
+                    meta_ref.put(meta_pending_mtc_key(), pending);
+                }
+                None => {
+                    meta_ref.remove(&meta_pending_mtc_key());
+                }
+            }
+            write_mtc_aux(meta_ref, aux_bytes)?;
+        }
         let mut meta = self.take_head_meta()?;
         if let Some(ref mut anchor) = self.commit_anchor {
             anchor.ct_mmb_leaves = ct_leaves;

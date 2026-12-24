@@ -1622,25 +1622,31 @@ pub fn start_gateway_with_config(
                             advanced_any = true;
                         }
                     }
-                    let has_unlandmarked = {
+                    let (cur_log_no, has_unlandmarked) = {
                         let log = st.chain.cert_registry.mtc_logs.current_log(track);
-                        log.tree_size() > log.landmarks.latest_tree_size()
+                        (
+                            log.log_number,
+                            log.tree_size() > log.landmarks.latest_tree_size(),
+                        )
                     };
                     if has_unlandmarked {
                         let (guard, ready) = ensure_checkpoint(
                             &sched_arc,
                             st,
-                            CheckpointFor::Landmark(track),
+                            CheckpointFor::LandmarkLog {
+                                track,
+                                log_number: cur_log_no,
+                            },
                             now_unix,
                         );
                         st = guard;
-                        if let Ok(Some(_)) =
-                            ready.and_then(|_| st.advance_mtc_landmark(track, now_unix))
-                        {
+                        if let Ok(Some(_)) = ready.and_then(|_| {
+                            st.promote_checkpointed_mtc_landmark_for_log(
+                                track, cur_log_no, now_unix,
+                            )
+                        }) {
                             advanced_any = true;
                         }
-                    } else {
-                        st.mtc_last_landmark_unix.insert(track, now_unix);
                     }
                     // Rotation can leave leaves without a Landmark, so drain those generations too.
                     let current = st.chain.cert_registry.mtc_logs.current_log_number(track);
@@ -1654,6 +1660,9 @@ pub fn start_gateway_with_config(
                                 .then_some(no)
                         })
                         .collect();
+                    if !has_unlandmarked && draining.is_empty() {
+                        st.mtc_last_landmark_unix.insert(track, now_unix);
+                    }
                     for log_number in draining {
                         let (guard, ready) = ensure_checkpoint(
                             &sched_arc,
@@ -1663,7 +1672,9 @@ pub fn start_gateway_with_config(
                         );
                         st = guard;
                         if let Ok(Some(_)) = ready.and_then(|_| {
-                            st.advance_mtc_landmark_for_log(track, log_number, now_unix)
+                            st.promote_checkpointed_mtc_landmark_for_log(
+                                track, log_number, now_unix,
+                            )
                         }) {
                             advanced_any = true;
                         }
