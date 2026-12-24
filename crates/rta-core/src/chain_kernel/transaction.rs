@@ -1742,6 +1742,58 @@ pub fn sign_passkey_tx_for_chain(
 /// Updated incrementally in `O(|StateDelta.accounts| log A)` on block finalization so RPC worker
 /// threads and `MicroBatchActor` verify `ML-DSA-65`, `ES256`, `RegisterAccount` PoP, and `dACME`
 /// replica attestations completely outside `Mutex<ConsensusState>`.
+/// Pre-verified transaction signature token produced outside the consensus lock (`ChainAuthSnapshot`)
+/// and consumed by Stage-1 block execution (`verify_passkey_auth_stage1`) so already-verified
+/// `MicroBatch` / RPC transactions pay zero redundant `ML-DSA-65` signature verifications.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreverifiedTxAuth {
+    pub tx_digest: [u8; 32],
+    pub key_epoch: u64,
+    pub alg: CosePasskeyAlg,
+    pub q4: Option<crate::qvsp::Q4Schedule>,
+}
+
+const MLDSA_PK_CACHE_SHARDS: usize = 64;
+const MLDSA_PK_CACHE_PER_SHARD: usize = 32;
+
+type MlDsaPkShard = std::sync::RwLock<Vec<(Box<[u8; PK_BYTES]>, Arc<ml_dsa_65::PublicKey>)>>;
+
+/// 64-shard bounded cache of parsed FIPS 204 `ML-DSA-65` public keys (`tr = SHAKE256(pk)` +
+/// 6-poly NTT `t1_d2_hat_mont`), avoiding repeated unpacking/hashing/NTT across admissions and
+/// quorum checks without mutating `PasskeyCredential` wire/literal layout.
+pub(crate) fn cached_ml_dsa_65_pk(raw: &[u8]) -> Result<Arc<ml_dsa_65::PublicKey>, &'static str> {
+    static CACHE: std::sync::OnceLock<Box<[MlDsaPkShard]>> = std::sync::OnceLock::new();
+    let pk_arr: &[u8; PK_BYTES] = raw
+        .try_into()
+        .map_err(|_| "bad ML-DSA-65 Passkey PK length (expected 1952 B)")?;
+    let shards = CACHE.get_or_init(|| {
+        (0..MLDSA_PK_CACHE_SHARDS)
+            .map(|_| std::sync::RwLock::new(Vec::with_capacity(MLDSA_PK_CACHE_PER_SHARD)))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    });
+    let shard_idx = (u64::from_le_bytes(pk_arr[0..8].try_into().unwrap()) as usize)
+        & (MLDSA_PK_CACHE_SHARDS - 1);
+    let shard = &shards[shard_idx];
+    if let Ok(guard) = shard.read() {
+        for (k, parsed) in guard.iter() {
+            if k.as_slice() == pk_arr {
+                return Ok(Arc::clone(parsed));
+            }
+        }
+    }
+    let parsed = Arc::new(ml_dsa_65::PublicKey::try_from_bytes(*pk_arr).map_err(|_| "bad PK")?);
+    if let Ok(mut guard) = shard.write() {
+        if !guard.iter().any(|(k, _)| k.as_slice() == pk_arr) {
+            if guard.len() >= MLDSA_PK_CACHE_PER_SHARD {
+                guard.remove(0);
+            }
+            guard.push((Box::new(*pk_arr), Arc::clone(&parsed)));
+        }
+    }
+    Ok(parsed)
+}
+
 #[derive(Clone, Debug)]
 pub struct ChainAuthSnapshot {
     reveals: crate::qvsp::RevealIndex,
@@ -1986,6 +2038,23 @@ impl ChainAuthSnapshot {
         Ok(alg)
     }
 
+    /// Cryptographically verifies a transaction's `chain_id`, Passkey `COSE_Sign1` signature,
+    /// `pq_lock`, and QVSP co-signer authorization against `self` without enforcing a future
+    /// nonce window (used to authenticate recently finalized in-flight duplicates inside a
+    /// [`MicroBatch`] without opening an unsigned stale-nonce bypass).
+    pub fn verify_tx_signature_only(&self, tx: &SignedPasskeyTx) -> Result<CosePasskeyAlg, String> {
+        let acct = self
+            .get_account(&tx.sender)
+            .ok_or_else(|| "unknown sender PasskeyAccount".to_string())?;
+        let digest = tx.signing_digest();
+        let q4 = self
+            .qvsp
+            .and_then(|q| q.q4_at(self.height.saturating_add(1)));
+        let alg = Chain::verify_signature_at(&self.chain_id, acct, tx, &digest, q4)?;
+        crate::qvsp::verify_authorization(tx, &digest, false, q4, |id| self.get_account(id))?;
+        Ok(alg)
+    }
+
     /// Multi-core `Rayon` parallel pre-verification for transaction batches (`RFC-004` §5.3).
     pub fn preverify_tx_batch_parallel(
         &self,
@@ -1999,6 +2068,43 @@ impl ChainAuthSnapshot {
         }
         txs.par_iter()
             .map(|tx| self.verify_mempool_tx_admission(tx))
+            .collect()
+    }
+
+    /// Verifies mempool admission and returns a [`PreverifiedTxAuth`] token reusable during
+    /// Stage-1 block proposal & follower verification without re-running `ML-DSA-65`.
+    pub fn verify_mempool_tx_admission_with_token(
+        &self,
+        tx: &SignedPasskeyTx,
+    ) -> Result<PreverifiedTxAuth, String> {
+        let alg = self.verify_mempool_tx_admission(tx)?;
+        let acct = self
+            .get_account(&tx.sender)
+            .ok_or_else(|| "unknown sender PasskeyAccount".to_string())?;
+        let q4 = self
+            .qvsp
+            .and_then(|q| q.q4_at(self.height.saturating_add(1)));
+        Ok(PreverifiedTxAuth {
+            tx_digest: tx.signing_digest(),
+            key_epoch: acct.key_epoch,
+            alg,
+            q4,
+        })
+    }
+
+    /// Parallel batch admission returning reusable [`PreverifiedTxAuth`] tokens.
+    pub fn preverify_tx_batch_tokens_parallel(
+        &self,
+        txs: &[SignedPasskeyTx],
+    ) -> Vec<Result<PreverifiedTxAuth, String>> {
+        if txs.len() < 4 {
+            return txs
+                .iter()
+                .map(|tx| self.verify_mempool_tx_admission_with_token(tx))
+                .collect();
+        }
+        txs.par_iter()
+            .map(|tx| self.verify_mempool_tx_admission_with_token(tx))
             .collect()
     }
 }
@@ -2059,12 +2165,7 @@ impl Chain {
         let verified_msg = match cred.alg {
             CosePasskeyAlg::HybridBiometricPq => return Err("missing WebAuthn RP".into()),
             CosePasskeyAlg::MlDsa65PostQuantum => {
-                let pk_arr: [u8; PK_BYTES] = cred
-                    .public_key_bytes
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| "bad ML-DSA-65 Passkey PK length (expected 1952 B)")?;
-                let pk = ml_dsa_65::PublicKey::try_from_bytes(pk_arr).map_err(|_| "bad PK")?;
+                let pk = cached_ml_dsa_65_pk(&cred.public_key_bytes)?;
                 let verifier = PasskeyMlDsaVerifier { pk: &pk };
                 Sign1Message::verify_and_decode(&verifier, &tx.signature, Some(&aad))
                     .map_err(|e| format!("COSE_Sign1 (-49 ML-DSA-65) verification failed: {}", e))?
@@ -2151,6 +2252,12 @@ impl Chain {
         }
         if let Some((pv_epoch, alg)) = preverified_sig {
             if !mutated_cred_accounts.contains(&tx.sender) && acct.key_epoch == pv_epoch {
+                if acct.pq_lock && alg == CosePasskeyAlg::Es256Classical {
+                    return Err(
+                        "QUANTUM_RATCHET_REJECTED: pq_lock is active; classical COSE -7 key is permanently barred from all transactions"
+                            .into(),
+                    );
+                }
                 return Ok(alg);
             }
         }
@@ -2160,6 +2267,7 @@ impl Chain {
     pub(super) fn preverify_stage1_inputs_parallel(
         &self,
         inputs: &[(SignedPasskeyTx, Option<SignedPasskeyTx>)],
+        tx_hints: Option<&[Option<PreverifiedTxAuth>]>,
         q4: Option<crate::qvsp::Q4Schedule>,
     ) -> Vec<PreverifiedStage1Input> {
         let chain_id = &self.chain_id;
@@ -2167,13 +2275,24 @@ impl Chain {
         let dacme_pks = &self.dacme_attestor_pks;
         inputs
             .par_iter()
-            .map(|(tx, fee)| {
-                let tx_digest = tx.signing_digest();
-                let tx_sig_ok = base_accounts.get(&tx.sender).and_then(|acct| {
-                    Self::verify_signature_at(chain_id, acct, tx, &tx_digest, q4)
-                        .ok()
-                        .map(|alg| (acct.key_epoch, alg))
-                });
+            .enumerate()
+            .map(|(idx, (tx, fee))| {
+                let hint = tx_hints
+                    .and_then(|h| h.get(idx))
+                    .and_then(|opt| *opt)
+                    .filter(|pv| pv.q4 == q4);
+                let (tx_digest, tx_sig_ok) = match hint {
+                    Some(pv) => (pv.tx_digest, Some((pv.key_epoch, pv.alg))),
+                    None => {
+                        let d = tx.signing_digest();
+                        let sig = base_accounts.get(&tx.sender).and_then(|acct| {
+                            Self::verify_signature_at(chain_id, acct, tx, &d, q4)
+                                .ok()
+                                .map(|alg| (acct.key_epoch, alg))
+                        });
+                        (d, sig)
+                    }
+                };
                 let fee_preverified = fee.as_ref().map(|proof| {
                     let fd = proof.signing_digest();
                     let fsig = base_accounts.get(&proof.sender).and_then(|acct| {

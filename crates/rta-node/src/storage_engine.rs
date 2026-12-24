@@ -127,6 +127,11 @@ const META_PREFIX_MTC_AUX: u8 = 3;
 const META_PREFIX_LANDMARK: u8 = 4;
 const META_PREFIX_G0: u8 = 5;
 const META_PREFIX_PENDING_MTC: u8 = 6;
+const META_PREFIX_EPOCH_FLOOR: u8 = 7;
+
+fn meta_epoch_floor_key(epoch: u64) -> U64 {
+    U64::new(META_PREFIX_EPOCH_FLOOR, epoch)
+}
 
 fn meta_pending_mtc_key() -> U64 {
     U64::new(META_PREFIX_PENDING_MTC, 0)
@@ -1063,6 +1068,7 @@ pub struct StorageEngine<E: StorageContext + Spawner + Supervisor, S: Strategy =
     archive: Option<BlockArchiveBackend<E>>,
     auth_archive: Option<PrunableArchive<EightCap, E, FixedBytes<32>, StoredHotAuthRecord>>,
     landmarks: BTreeMap<u64, L1LandmarkRecord>,
+    landmark_positions: BTreeMap<u64, u64>,
     landmark_journal: Option<VariableJournal<E, Vec<u8>>>,
     hot_pruned_below_height: u64,
     head_meta: Option<Metadata<E, U64, Vec<u8>>>,
@@ -1267,6 +1273,54 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 .map_err(|e| format!("decode GenesisStaticAnchor: {e}")),
             None => Ok(None),
         }
+    }
+
+    /// Resolves (and durably pins on first epoch cutover) the Simplex `Floor::Genesis` payload
+    /// digest for `epoch`, ensuring both epoch transitions (`epoch > prev_epoch`) and subsequent
+    /// mid-epoch restarts in `epoch` boot `simplex::Engine` from the exact same floor digest.
+    pub async fn resolve_or_persist_epoch_floor(
+        &mut self,
+        epoch: u64,
+        genesis_digest: [u8; 32],
+    ) -> Result<[u8; 32], String> {
+        self.check_not_poisoned()?;
+        if epoch == 0 {
+            return Ok(genesis_digest);
+        }
+        let key = meta_epoch_floor_key(epoch);
+        if let Some(raw) = self.try_head_meta_ref()?.get(&key) {
+            if let Ok(arr) = <[u8; 32]>::try_from(raw.as_slice()) {
+                return Ok(arr);
+            }
+        }
+        let floor = match &self.commit_anchor {
+            Some(anchor) if anchor.height > 0 => {
+                let block_epoch = self
+                    .get_cold_block_record(anchor.height)
+                    .await?
+                    .and_then(|rec| {
+                        cbor2::from_slice::<crate::consensus_node::SimplexBlock>(&rec.simplex_block)
+                            .ok()
+                    })
+                    .map_or(0, |b| b.epoch);
+                if block_epoch < epoch {
+                    *anchor.simplex_digest
+                } else {
+                    genesis_digest
+                }
+            }
+            _ => genesis_digest,
+        };
+        let mut hm = self.take_head_meta()?;
+        hm.put(key, floor.to_vec());
+        match hm.sync().await {
+            Ok(synced) => self.head_meta = Some(synced),
+            Err(e) => {
+                self.poisoned = true;
+                return Err(format!("HeadMeta epoch floor sync failed: {e}"));
+            }
+        }
+        Ok(floor)
     }
 
     /// Flushes QMDB recovery metadata and the recoverable head mirror.

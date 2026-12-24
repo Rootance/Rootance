@@ -102,22 +102,29 @@ fn wave_l1_3_hot_auth_pruning_landmark_wots_stark_and_cold_catchup_from_genesis(
         );
         spawn_backfill_actor(context.child("val0_bf"), val0_auto.clone(), val0_bf_rx);
 
+        let sorted_pks: Vec<MlDsa65PublicKey> =
+            schemes[0].participants().iter().cloned().collect();
+        let remote_vids: Vec<usize> = (0..4usize)
+            .filter(|&vid| vid != 2 && sorted_pks[vid] != pks[0])
+            .take(2)
+            .collect();
+        assert_eq!(remote_vids.len(), 2);
         let (w0_tx, w0_rx) = oracle
             .control(pks[0].clone())
             .register(CH_LANDMARK_WOTS, quota)
             .await
             .unwrap();
-        let (mut w1_tx, _w1_rx) = oracle
-            .control(pks[1].clone())
+        let (mut w_remote0_tx, _w_remote0_rx) = oracle
+            .control(sorted_pks[remote_vids[0]].clone())
             .register(CH_LANDMARK_WOTS, quota)
             .await
             .unwrap();
-        let (mut w2_tx, _w2_rx) = oracle
-            .control(pks[2].clone())
+        let (mut w_remote1_tx, _w_remote1_rx) = oracle
+            .control(sorted_pks[remote_vids[1]].clone())
             .register(CH_LANDMARK_WOTS, quota)
             .await
             .unwrap();
-        // Run the backup prover (WOTS index 2 for landmark 1) on the source.
+        // Run the backup prover (WOTS index 2 for landmark 1) on the source (`pks[0]`).
         spawn_landmark_wots_actor(
             context.child("val0_wots"),
             wots_cfgs[2].clone(),
@@ -263,7 +270,9 @@ fn wave_l1_3_hot_auth_pruning_landmark_wots_stark_and_cold_catchup_from_genesis(
             &pinned_wots_merkle_root,
         );
         let (salt, _) = rta_zk::find_target_sum_salt(&ckpt_digest, &pinned_wots_merkle_root);
-        let shares: Vec<rta_zk::LandmarkWotsShare> = (0..2usize)
+        let shares: Vec<rta_zk::LandmarkWotsShare> = remote_vids
+            .iter()
+            .copied()
             .map(|vid| {
                 wots_cfgs[vid]
                     .local_tree
@@ -295,8 +304,22 @@ fn wave_l1_3_hot_auth_pruning_landmark_wots_stark_and_cold_catchup_from_genesis(
             statement: stmt,
             stark_proof: ByteBuf::new(),
         }).unwrap();
-        let _ = w1_tx.send(Recipients::One(pks[0].clone()), IoBuf::from(early), true);
-        for (share, tx) in shares.into_iter().zip([&mut w1_tx, &mut w2_tx]) {
+        let _ = w_remote0_tx.send(Recipients::One(pks[0].clone()), IoBuf::from(early), true);
+        // Spoofed share from `remote_vids[0]` claiming `validator_id = remote_vids[1]` must be rejected!
+        let mut spoofed_share = shares[1].clone();
+        spoofed_share.chain_elements[0] = ByteArray::new([0xFF; 32]);
+        let spoofed_wire =
+            cbor2::to_canonical_vec(&LandmarkWotsWireMessage::Share { share: spoofed_share })
+                .unwrap();
+        let _ = w_remote0_tx.send(
+            Recipients::One(pks[0].clone()),
+            IoBuf::from(spoofed_wire),
+            true,
+        );
+        for (share, tx) in shares
+            .into_iter()
+            .zip([&mut w_remote0_tx, &mut w_remote1_tx])
+        {
             let wire = cbor2::to_canonical_vec(&LandmarkWotsWireMessage::Share { share }).unwrap();
             let _ = tx.send(Recipients::One(pks[0].clone()), IoBuf::from(wire), true);
         }

@@ -140,19 +140,17 @@ impl ConsensusState {
         if landmark.header.chain_id != self.template.chain_id {
             return Err("SIMPLEX_SYNC: Landmark chain_id mismatch".into());
         }
-        if matches!(landmark.auth, L1LandmarkAuthProof::Stark { .. })
-            && self.wots_validator_set_root.is_none()
-        {
+        let (pks, wots_root) = self.landmark_verifiers_for_epoch(landmark.epoch);
+        if matches!(landmark.auth, L1LandmarkAuthProof::Stark { .. }) && wots_root.is_none() {
             return Err(
                 "SIMPLEX_SYNC: Stark landmark rejected because no wots_validator_set_root is pinned"
                     .into(),
             );
         }
-        let pks = self.validator_pks_sorted();
         let trusted = rta_core::light_client::verify_l1_landmark_record(
             landmark,
             Some(&pks),
-            self.wots_validator_set_root.as_ref(),
+            wots_root.as_ref(),
         )
         .map_err(|e| format!("SIMPLEX_SYNC: invalid Landmark record: {e}"))?;
         trusted
@@ -243,6 +241,40 @@ impl ConsensusState {
             return BackfillActions::default();
         }
         self.received_raw.entry(digest).or_insert(block);
+        BackfillActions {
+            request_blocks: self.cascade(VecDeque::from([digest])),
+            request_finalized_from: None,
+            committed: self.retry_deferred_finalizations(),
+            landmarks_to_persist: Vec::new(),
+        }
+    }
+
+    /// Ingests a block just assembled and subtree-verified by [`CompactProposal::try_assemble_block`],
+    /// replacing any unverified raw body under `digest` so a racing malformed `AnnounceBlock` with
+    /// the same header digest can never shadow the verified compact assembly.
+    pub(super) fn ingest_verified_compact_block(&mut self, block: SimplexBlock) -> BackfillActions {
+        let digest = block.digest();
+        let tip_height = self.canonical_chain.height;
+        if block.height <= tip_height {
+            return BackfillActions::default();
+        }
+        if block.height > tip_height.saturating_add(MAX_BACKWARD_WALK_BLOCKS)
+            && !self
+                .snapshots
+                .contains_key(&Sha256Digest::from(*block.parent_digest))
+        {
+            self.highest_announced_height = self.highest_announced_height.max(block.height);
+            return BackfillActions {
+                request_finalized_from: self.next_sync_request(),
+                ..BackfillActions::default()
+            };
+        }
+        if !self.received_raw.contains_key(&digest)
+            && self.received_raw.len() >= MAX_RECEIVED_RAW_BLOCKS
+        {
+            return BackfillActions::default();
+        }
+        self.received_raw.insert(digest, block);
         BackfillActions {
             request_blocks: self.cascade(VecDeque::from([digest])),
             request_finalized_from: None,
@@ -472,7 +504,7 @@ impl ConsensusState {
             let tx_digests: BTreeSet<[u8; 32]> =
                 cached.simplex_block.tx_ids().into_iter().collect();
             self.mempool
-                .retain(|t| !tx_digests.contains(&t.signing_digest()));
+                .retain(|e| !tx_digests.contains(&e.digest));
             for td in &tx_digests {
                 self.mempool_seen.remove(td);
             }
@@ -561,10 +593,12 @@ impl ConsensusState {
                         .all(|t| accts.get(&t.sender).is_some_and(|a| t.nonce > a.tx_nonce))
                 });
                 let mut stale = Vec::new();
-                self.mempool.retain(|t| {
-                    let is_stale = accts.get(&t.sender).is_some_and(|a| t.nonce <= a.tx_nonce);
+                self.mempool.retain(|e| {
+                    let is_stale = accts
+                        .get(&e.tx.sender)
+                        .is_some_and(|a| e.tx.nonce <= a.tx_nonce);
                     if is_stale {
-                        stale.push(t.signing_digest());
+                        stale.push(e.digest);
                     }
                     !is_stale
                 });

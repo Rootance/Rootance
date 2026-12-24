@@ -1557,6 +1557,24 @@ pub fn verify_randomness_beacon_proof_json(
     })
 }
 
+/// Closed-fail variant of [`verify_randomness_beacon_proof_json`] requiring an explicit pinned
+/// 32-byte consensus key / validator-set digest (never accepts TOFU/unpinned bundles).
+pub fn verify_randomness_beacon_proof_json_pinned(
+    bundle: &Value,
+    pinned_consensus_pk_digest: &Hash256,
+    derive_domain_and_context: Option<(&str, &[u8])>,
+) -> Result<VerifiedRandomnessBeaconProof, String> {
+    let verified = verify_randomness_beacon_proof_json(
+        bundle,
+        Some(pinned_consensus_pk_digest),
+        derive_domain_and_context,
+    )?;
+    if !verified.consensus_pk_pinned {
+        return Err("BEACON_PROOF_UNPINNED".into());
+    }
+    Ok(verified)
+}
+
 /// Computes `SHA3-256(data)` for offline CLI document hashing (`POST /pki/tsa/timestamp`).
 pub fn sha3_256_digest(data: &[u8]) -> Hash256 {
     use sha3::{Digest, Sha3_256};
@@ -1825,6 +1843,21 @@ pub fn verify_timestamp_token_json(
     })
 }
 
+/// Closed-fail variant of [`verify_timestamp_token_json`] requiring an explicit pinned
+/// 32-byte consensus key / validator-set digest (never accepts TOFU/unpinned tokens).
+pub fn verify_timestamp_token_json_pinned(
+    bundle: &Value,
+    expected_digest: Option<&Hash256>,
+    pinned_consensus_pk_digest: &Hash256,
+) -> Result<VerifiedTimestampToken, String> {
+    let verified =
+        verify_timestamp_token_json(bundle, expected_digest, Some(pinned_consensus_pk_digest))?;
+    if !verified.consensus_pk_pinned {
+        return Err("TSA_TOKEN_UNPINNED".into());
+    }
+    Ok(verified)
+}
+
 // =========================================================================
 // Wave L1-3 (`RFC-004` §4.2): Three-Tier Offline Proof Envelopes (`Accept: application/cbor`)
 //   1. `"simplex-landmark"` — `0` signatures, `0` STARKs, `~1.0–1.3 KB` CBOR, `< 5 µs` verify!
@@ -2029,7 +2062,7 @@ fn verify_raw_simplex_quorum_signatures(
 ) -> Result<(), String> {
     let mut parsed_pks = Vec::with_capacity(raw_pks.len());
     for (i, raw) in raw_pks.iter().enumerate() {
-        let pk = ml_dsa_65::PublicKey::try_from_bytes(*raw)
+        let pk = crate::chain_kernel::cached_ml_dsa_65_pk(raw)
             .map_err(|_| format!("SIMPLEX_PROOF_MALFORMED: validator PK[{i}] invalid"))?;
         parsed_pks.push(pk);
     }

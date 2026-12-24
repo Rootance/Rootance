@@ -155,15 +155,17 @@ fn window_a_visibility_wall_and_mismatch_rejection_plus_stored_record_v2_codec()
         assert!(!reopened.is_poisoned());
         assert_eq!(reopened.header_log.tree_size(), 1);
 
-        // Committing the MATCHING block #2 succeeds cleanly and exposes height #2!
+        // Committing the IDENTICAL block #2 via a post-crash backfill batch carrying a DIFFERENT
+        // descendant certificate (`certified_digest = [0xD5; 32]`, `certificate = b"cert-descendant-5"`)
+        // MUST succeed cleanly without `WINDOW_A_ARCHIVE_MISMATCH` or `WINDOW_A_HOT_AUTH_MISMATCH`!
         reopened
             .commit_block(
                 FinalizedBlockArchive {
                     ledger_block: &blk2,
                     simplex_digest: d2,
                     simplex_block: b"block-2",
-                    certificate: b"cert-2",
-                    certified_digest: d2,
+                    certificate: b"cert-descendant-5",
+                    certified_digest: [0xD5; 32],
                 },
                 &delta2,
             )
@@ -173,6 +175,8 @@ fn window_a_visibility_wall_and_mismatch_rejection_plus_stored_record_v2_codec()
         let got2 = reopened.get_block_record(2).await.unwrap().unwrap();
         assert_eq!(*got2.simplex_digest, d2);
         assert_eq!(got2.simplex_block.as_slice(), b"block-2");
+        assert_eq!(*got2.certified_digest, d2);
+        assert_eq!(got2.simplex_finality_cert.as_slice(), b"cert-2");
 
         // StoredBlockRecord v2 codec roundtrip & oversize rejection.
         let encoded = got2.encode();

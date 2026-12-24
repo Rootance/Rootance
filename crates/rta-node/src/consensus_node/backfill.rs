@@ -339,10 +339,12 @@ where
                     };
                     match attempt {
                         Ok(Ok(block)) => {
-                            automaton.preverify_ready_chain(&block).await;
+                            automaton
+                                .preverify_ready_chain_with_envelope(&block, true)
+                                .await;
                             let (req_blocks, req_fin) = {
                                 let mut st = automaton.state.lock().unwrap();
-                                let actions = st.ingest_received_block(block);
+                                let actions = st.ingest_verified_compact_block(block);
                                 automaton.push_commits(actions.committed);
                                 let req_fin = actions
                                     .request_finalized_from
@@ -430,10 +432,10 @@ where
                                 }
                                 pa_arc.lock().unwrap().remove(&round_key);
                                 if let Some(block) = assembled {
-                                    auto.preverify_ready_chain(&block).await;
+                                    auto.preverify_ready_chain_with_envelope(&block, true).await;
                                     let (req_blocks, req_fin) = {
                                         let mut st = auto.state.lock().unwrap();
-                                        let actions = st.ingest_received_block(block);
+                                        let actions = st.ingest_verified_compact_block(block);
                                         auto.push_commits(actions.committed);
                                         let req_fin = actions
                                             .request_finalized_from

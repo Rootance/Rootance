@@ -64,6 +64,37 @@ impl Chain {
         replay: Option<&FinalizedPublicBlock>,
         simplex_slot: Option<(u64, u64, Hash256, u64)>,
         simplex_randao: Option<(Hash256, Hash256)>,
+        dirty_out: Option<&mut DirtyStateTracker>,
+        stage4_undo_out: Option<&mut Option<Stage4OverlayUndo>>,
+        filter_ctx: Option<&mut Stage12FilterContext>,
+        witness_free_replay: bool,
+        replay_settlement: Option<&StrongBeaconRecord>,
+    ) -> Result<BlockSealInputs, String> {
+        self.execute_tx_block_stage123_with_hints(
+            proposer_account,
+            candidate_txs,
+            None,
+            replay,
+            simplex_slot,
+            simplex_randao,
+            dirty_out,
+            stage4_undo_out,
+            filter_ctx,
+            witness_free_replay,
+            replay_settlement,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn execute_tx_block_stage123_with_hints(
+        &mut self,
+        proposer_account: AccountId,
+        candidate_txs: Vec<SignedPasskeyTx>,
+        tx_auth_hints: Option<&[Option<PreverifiedTxAuth>]>,
+        replay: Option<&FinalizedPublicBlock>,
+        simplex_slot: Option<(u64, u64, Hash256, u64)>,
+        simplex_randao: Option<(Hash256, Hash256)>,
         mut dirty_out: Option<&mut DirtyStateTracker>,
         mut stage4_undo_out: Option<&mut Option<Stage4OverlayUndo>>,
         mut filter_ctx: Option<&mut Stage12FilterContext>,
@@ -459,6 +490,7 @@ impl Chain {
                 &mut staged,
                 &mut tx_dirty,
                 candidate_txs,
+                tx_auth_hints,
                 filter_ctx.as_deref_mut(),
                 &mut system_ops,
             )

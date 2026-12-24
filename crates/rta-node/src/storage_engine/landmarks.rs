@@ -76,8 +76,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         }
 
         let journal = self.take_landmark_journal()?;
-        let journal = match journal.append(&rec_bytes).await {
-            Ok((journal, _)) => journal,
+        let (journal, pos) = match journal.append(&rec_bytes).await {
+            Ok(res) => res,
             Err(e) => {
                 self.poisoned = true;
                 return Err(format!("LandmarkAnchorStore journal append failed: {e}"));
@@ -90,10 +90,81 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 return Err(format!("LandmarkAnchorStore journal sync failed: {e}"));
             }
         }
+        self.landmark_positions.insert(record.landmark_id, pos);
         self.landmarks.insert(record.landmark_id, record);
         self.checkpoint_bodies = Default::default();
         self.landmark_bodies = Default::default();
         Ok(())
+    }
+
+    /// Reclaims superseded `~143 KB` `QuorumCert` journal blobs once dead frames exceed at least
+    /// one section (`>= 16` frames) by copying active records out of the oldest section, syncing
+    /// the new tail, and pruning whole superseded blobs.
+    pub(crate) async fn compact_landmark_journal_if_needed(&mut self) -> Result<bool, String> {
+        self.check_not_poisoned()?;
+        let threshold: u64 = match self.profile {
+            StorageProfile::Production { .. } => 16_384,
+            StorageProfile::Simulation { .. } => 16,
+        };
+        let bounds = self
+            .landmark_journal
+            .as_ref()
+            .ok_or("LandmarkAnchorStore journal missing")?
+            .bounds();
+        let total_frames = bounds.end.saturating_sub(bounds.start);
+        let active_frames = self.landmarks.len() as u64;
+        if total_frames < active_frames.saturating_add(threshold) {
+            return Ok(false);
+        }
+        let target_cutoff = bounds
+            .start
+            .saturating_add(threshold)
+            .min(bounds.end);
+        let to_relocate: Vec<u64> = self
+            .landmark_positions
+            .iter()
+            .filter_map(|(&id, &pos)| (pos < target_cutoff).then_some(id))
+            .collect();
+        let mut journal = self.take_landmark_journal()?;
+        for id in to_relocate {
+            if let Some(rec) = self.landmarks.get(&id) {
+                let raw = cbor2::to_canonical_vec(rec)
+                    .map_err(|e| format!("encode L1LandmarkRecord during compaction: {e}"))?;
+                match journal.append(&raw).await {
+                    Ok((j, new_pos)) => {
+                        journal = j;
+                        self.landmark_positions.insert(id, new_pos);
+                    }
+                    Err(e) => {
+                        self.poisoned = true;
+                        return Err(format!("LandmarkAnchorStore compaction append failed: {e}"));
+                    }
+                }
+            }
+        }
+        let journal = match journal.sync().await {
+            Ok(j) => j,
+            Err(e) => {
+                self.poisoned = true;
+                return Err(format!("LandmarkAnchorStore compaction sync failed: {e}"));
+            }
+        };
+        let min_active = self
+            .landmark_positions
+            .values()
+            .copied()
+            .min()
+            .unwrap_or(journal.bounds().end);
+        match journal.prune(min_active).await {
+            Ok((pruned_journal, did_prune)) => {
+                self.landmark_journal = Some(pruned_journal);
+                Ok(did_prune)
+            }
+            Err(e) => {
+                self.poisoned = true;
+                Err(format!("LandmarkAnchorStore compaction prune failed: {e}"))
+            }
+        }
     }
 
     #[cfg(test)]
@@ -134,6 +205,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             Some(pinned_root),
         )?;
         self.persist_l1_landmark(existing).await?;
+        let _ = self.compact_landmark_journal_if_needed().await?;
         Ok(true)
     }
 

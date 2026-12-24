@@ -151,6 +151,52 @@ impl PendingRequest {
         Ok(req.body.len() == *expected)
     }
 }
+/// Inspects the top-level RFC 8949 CBOR array header (`major type 4`) in `O(1)` before allocating
+/// or deserializing elements so oversized `application/cbor` batches fail closed without vector
+/// pre-allocation amplification.
+pub fn check_cbor_array_max_len(raw: &[u8], max_len: usize) -> Result<usize, Option<u64>> {
+    let Some(&b0) = raw.first() else {
+        return Err(None);
+    };
+    if (b0 >> 5) != 4 {
+        return Err(None);
+    }
+    let len: u64 = match b0 & 0x1f {
+        n @ 0..=23 => u64::from(n),
+        24 => u64::from(*raw.get(1).ok_or(None)?),
+        25 => u64::from(u16::from_be_bytes([
+            *raw.get(1).ok_or(None)?,
+            *raw.get(2).ok_or(None)?,
+        ])),
+        26 => u64::from(u32::from_be_bytes([
+            *raw.get(1).ok_or(None)?,
+            *raw.get(2).ok_or(None)?,
+            *raw.get(3).ok_or(None)?,
+            *raw.get(4).ok_or(None)?,
+        ])),
+        27 => u64::from_be_bytes([
+            *raw.get(1).ok_or(None)?,
+            *raw.get(2).ok_or(None)?,
+            *raw.get(3).ok_or(None)?,
+            *raw.get(4).ok_or(None)?,
+            *raw.get(5).ok_or(None)?,
+            *raw.get(6).ok_or(None)?,
+            *raw.get(7).ok_or(None)?,
+            *raw.get(8).ok_or(None)?,
+        ]),
+        _ => return Err(None),
+    };
+    if len > max_len as u64 {
+        return Err(Some(len));
+    }
+    usize::try_from(len).map_err(|_| Some(len))
+}
+
+fn has_http_ctl_bytes(s: &str) -> bool {
+    s.bytes()
+        .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+}
+
 fn parse_head(
     buf: &[u8],
     header_end: usize,
@@ -160,6 +206,9 @@ fn parse_head(
         std::str::from_utf8(&buf[..header_end]).map_err(|_| "HTTP headers are not valid UTF-8")?;
     let mut lines = header_str.split("\r\n");
     let request_line = lines.next().ok_or("missing HTTP request line")?;
+    if has_http_ctl_bytes(request_line) {
+        return Err("malformed HTTP request line (control bytes)".into());
+    }
     let mut parts = request_line.split_whitespace();
     let method = parts.next().ok_or("missing HTTP method")?.to_string();
     let raw_target = parts.next().ok_or("missing HTTP target")?;
@@ -178,6 +227,9 @@ fn parse_head(
     for line in lines {
         if line.is_empty() {
             continue;
+        }
+        if has_http_ctl_bytes(line) {
+            return Err("malformed HTTP header line (bare LF or control bytes)".into());
         }
         if let Some((k, v)) = line.split_once(':') {
             let k_lower = k.trim().to_ascii_lowercase();
@@ -373,16 +425,17 @@ pub fn serve_http(
         return;
     }
     const PENDING: usize = 64;
+    const WORKERS: usize = 8;
     const BUFFER_BYTES: usize = 16 * 1024 * 1024;
     let (tx, rx) =
-        std::sync::mpsc::sync_channel::<(TcpStream, Result<SimpleHttpRequest, String>)>(8);
+        std::sync::mpsc::sync_channel::<(TcpStream, Result<SimpleHttpRequest, String>)>(PENDING);
     let (ka_tx, ka_rx) = std::sync::mpsc::sync_channel::<TcpStream>(PENDING);
     let rx = Mutex::new(rx);
     let rx = &rx;
     let ka_tx = &ka_tx;
     let handler = &handler;
     thread::scope(move |scope| {
-        for _ in 0..4 {
+        for _ in 0..WORKERS {
             scope.spawn(move || loop {
                 let item = rx.lock().unwrap().recv();
                 let Ok((mut stream, r)) = item else {
@@ -418,8 +471,11 @@ pub fn serve_http(
             });
         }
         let mut clients = std::collections::VecDeque::<PendingRequest>::new();
+        let mut idle_spins = 0u32;
         while !stop.load(Ordering::Acquire) {
+            let mut did_work = false;
             while let Ok(recycled) = ka_rx.try_recv() {
+                did_work = true;
                 if clients.len() == PENDING {
                     clients.pop_front();
                 }
@@ -433,6 +489,8 @@ pub fn serve_http(
             for _ in 0..16 {
                 match listener.accept() {
                     Ok((stream, _)) if stream.set_nonblocking(true).is_ok() => {
+                        let _ = stream.set_nodelay(true);
+                        did_work = true;
                         if clients.len() == PENDING {
                             clients.pop_front();
                         }
@@ -457,8 +515,15 @@ pub fn serve_http(
                 if std::time::Instant::now() >= c.until {
                     continue;
                 }
+                let prev_bytes =
+                    c.head.len() + c.parsed.as_ref().map_or(0, |(r, _)| r.body.len());
                 let result = match c.poll(limit) {
                     Ok(false) => {
+                        let cur_bytes =
+                            c.head.len() + c.parsed.as_ref().map_or(0, |(r, _)| r.body.len());
+                        if cur_bytes != prev_bytes {
+                            did_work = true;
+                        }
                         let size = c.head.capacity()
                             + c.parsed.as_ref().map_or(0, |(r, _)| r.body.capacity());
                         if buffered + size <= BUFFER_BYTES {
@@ -471,13 +536,31 @@ pub fn serve_http(
                     Err(e) if e == "idle EOF" => continue,
                     Err(e) => Err(e),
                 };
-                let _ = tx.try_send((c.stream, result));
+                did_work = true;
+                match tx.try_send((c.stream, result)) {
+                    Ok(()) => {}
+                    Err(std::sync::mpsc::TrySendError::Full((stream, res))) => {
+                        let _ = tx.send((stream, res));
+                    }
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+                }
             }
-            thread::sleep(Duration::from_millis(if clients.is_empty() {
-                5
+            if did_work {
+                idle_spins = 0;
             } else {
-                1
-            }));
+                idle_spins = idle_spins.saturating_add(1);
+                if idle_spins <= 8 {
+                    thread::yield_now();
+                } else if idle_spins <= 32 {
+                    thread::sleep(Duration::from_micros(50));
+                } else if idle_spins <= 128 {
+                    thread::sleep(Duration::from_micros(250));
+                } else {
+                    thread::sleep(Duration::from_millis(
+                        if clients.is_empty() { 2 } else { 1 },
+                    ));
+                }
+            }
         }
     });
 }
@@ -503,8 +586,14 @@ pub fn spawn_validator_rpc_server(
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
     let pk_hex = hex::encode(validator_pk.as_array());
-    let auth_handle = state.lock().unwrap().auth_snapshot_handle();
-    let proofs = beacon::ProofCache::new(state.lock().unwrap().beacon_tip.clone());
+    let (auth_handle, rpc_ready, proofs) = {
+        let st = state.lock().unwrap();
+        (
+            st.auth_snapshot_handle(),
+            st.rpc_ready_handle(),
+            beacon::ProofCache::new(st.beacon_tip.clone()),
+        )
+    };
 
     let join = thread::spawn(move || {
         serve_http(listener, &stop_bg, MAX_RPC_BODY_BYTES, |stream, req| {
@@ -513,6 +602,7 @@ pub fn spawn_validator_rpc_server(
                 req,
                 &state,
                 &auth_handle,
+                &rpc_ready,
                 archive.as_ref(),
                 &pk_hex,
                 &proofs,
@@ -912,13 +1002,18 @@ fn simplex_proof_parts(
                 matches!(lm.auth, rta_core::block::L1LandmarkAuthProof::Stark { .. })
             }))
     {
-        if let Some(cut) =
-            query_archive_blocking(archive, |tx| ArchiveRequest::LatestSelfCertifiedCut {
-                min_after_height: target_height,
-                epoch: active_epoch,
-                reply: tx,
-            })
-        {
+        let cut_opt = state
+            .lock()
+            .unwrap()
+            .latest_in_memory_self_certified_cut(target_height, active_epoch)
+            .or_else(|| {
+                query_archive_blocking(archive, |tx| ArchiveRequest::LatestSelfCertifiedCut {
+                    min_after_height: target_height,
+                    epoch: active_epoch,
+                    reply: tx,
+                })
+            });
+        if let Some(cut) = cut_opt {
             info.encoded_certificate = cut.encoded_certificate;
             info.certified_digest = cut.certified_digest;
         } else if target_header.epoch < active_epoch {
@@ -1074,10 +1169,40 @@ fn handle_validator_rpc_connection(
     req: SimpleHttpRequest,
     state: &Arc<Mutex<ConsensusState>>,
     auth_handle: &RwLock<Arc<ChainAuthSnapshot>>,
+    rpc_ready: &AtomicBool,
     archive: Option<&ArchiveSender>,
     validator_pk_hex: &str,
     proofs: &beacon::ProofCache,
 ) {
+    if !rpc_ready.load(Ordering::Acquire) {
+        if req.method == "GET" && req.path == "/health" {
+            write_json(
+                stream,
+                503,
+                "Service Unavailable",
+                json!({
+                    "status": "recovering_storage",
+                    "role": "rta-validator",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }),
+            );
+        } else {
+            let body = serde_json::to_vec(&json!({
+                "error": "VALIDATOR_STORAGE_RECOVERING: cold-boot storage recovery in progress"
+            }))
+            .unwrap_or_default();
+            write_http_response_with_headers(
+                stream,
+                503,
+                "Service Unavailable",
+                "application/json",
+                None,
+                Some("1"),
+                &body,
+            );
+        }
+        return;
+    }
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => {
             write_json(

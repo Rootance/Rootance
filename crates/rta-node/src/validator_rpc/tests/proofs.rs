@@ -1082,3 +1082,100 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
     rpc.shutdown();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn http_bare_lf_smuggling_cbor_batch_precheck_and_rpc_recovery_gate() {
+    use std::io::{Read, Write};
+
+    // 1. `check_cbor_array_max_len` rejects a 1,000,000-element CBOR array header (`0x9a 0x000f4240`)
+    //    in `O(1)` before any Vec allocation!
+    let million_hdr = [0x9au8, 0x00, 0x0f, 0x42, 0x40];
+    assert_eq!(
+        crate::validator_rpc::check_cbor_array_max_len(&million_hdr, 64),
+        Err(Some(1_000_000))
+    );
+    let ok_hdr = [0x82u8, 0x01, 0x02];
+    assert_eq!(
+        crate::validator_rpc::check_cbor_array_max_len(&ok_hdr, 64),
+        Ok(2)
+    );
+
+    // 2. Boot a real `spawn_validator_rpc_server` with `rpc_ready = false`:
+    let sk = MlDsa65PrivateKey::from_seed_bytes([0x66; 32]);
+    let pk = sk.public_key();
+    let participants: Set<MlDsa65PublicKey> = [pk.clone()].into_iter().try_collect().unwrap();
+    let val_acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, pk.as_array(), 0);
+    let template = GenesisTemplate::deterministic(
+        "qtn-rpc-gate-test",
+        0x9292,
+        1_750_000_000_000,
+        BTreeMap::from([(pk.clone(), val_acct)]),
+    );
+    let scheme =
+        MlDsa65SimplexScheme::signer(b"QTN-SIMPLEX-V1", participants, sk).unwrap();
+    let state = Arc::new(Mutex::new(ConsensusState::new(template, scheme)));
+    state.lock().unwrap().set_rpc_ready(false);
+
+    let rpc = spawn_validator_rpc_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&state),
+        pk,
+        None,
+    )
+    .unwrap();
+    let addr = rpc.local_addr.to_string();
+
+    // While `rpc_ready == false`, BOTH `/health` and `/rpc/status` return `503 Service Unavailable`!
+    let (h_code, _, _, h_body) =
+        forward_http_once(&addr, "GET", "/health", "application/json", b"", Duration::from_secs(2))
+            .unwrap();
+    assert_eq!(h_code, 503, "recovering validator /health must return 503: {}", String::from_utf8_lossy(&h_body));
+    let (s_code, _, _, s_body) = forward_http_once(
+        &addr,
+        "GET",
+        "/rpc/status",
+        "application/json",
+        b"",
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    assert_eq!(s_code, 503, "recovering validator /rpc/status must return 503: {}", String::from_utf8_lossy(&s_body));
+
+    // Flip `rpc_ready = true`: `/health` immediately becomes `200 OK`!
+    state.lock().unwrap().set_rpc_ready(true);
+    let (h_ok, _, _, _) =
+        forward_http_once(&addr, "GET", "/health", "application/json", b"", Duration::from_secs(2))
+            .unwrap();
+    assert_eq!(h_ok, 200);
+
+    // Oversized CBOR array header (`1,000,000` elements in 5 bytes) on `/rpc/tx/batch` returns `413` immediately!
+    let (b_code, _, _, b_body) = forward_http_once(
+        &addr,
+        "POST",
+        "/rpc/tx/batch",
+        "application/cbor",
+        &million_hdr,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    assert_eq!(b_code, 413, "oversized CBOR array header must fail closed with 413: {}", String::from_utf8_lossy(&b_body));
+
+    // Bare `\n` header smuggling attempt (`Accept: application/json\nX-Injected: 1\r\n`) returns `400 Bad Request`!
+    let mut raw_conn = TcpStream::connect(rpc.local_addr).unwrap();
+    raw_conn
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    raw_conn
+        .write_all(
+            b"GET /health HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\nX-Smuggled: evil\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+    let mut resp = String::new();
+    raw_conn.read_to_string(&mut resp).unwrap();
+    assert!(
+        resp.starts_with("HTTP/1.1 400 "),
+        "bare LF inside HTTP header must be rejected with 400, got: {resp}"
+    );
+
+    rpc.shutdown();
+}

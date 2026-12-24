@@ -118,6 +118,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
             let revisions = (
                 st.threshold_revision,
                 st.mempool_revision,
+                st.emergency_mempool_revision,
                 st.order_revision,
                 st.beacon_op_revision,
             );
@@ -156,12 +157,19 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
         let Some((
             next_ctx,
             predicted_ts_ms,
-            (threshold_revision, mempool_revision, order_revision, beacon_op_revision),
-            pending,
+            (
+                threshold_revision,
+                mempool_revision,
+                emergency_mempool_revision,
+                order_revision,
+                beacon_op_revision,
+            ),
+            mut pending,
         )) = setup
         else {
             return false;
         };
+        let cleanup = std::mem::take(&mut pending.cleanup);
         let Ok(opt_spec) = self
             .speculative_prepare_on_store(
                 digest_bytes(&pending.parent_digest),
@@ -196,8 +204,10 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
                 predicted_ts_ms,
                 threshold_revision,
                 mempool_revision,
+                emergency_mempool_revision,
                 order_revision,
                 beacon_op_revision,
+                cleanup,
                 prep_token,
                 digest,
                 block,
@@ -285,7 +295,8 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
         &self,
         block: &SimplexBlock,
     ) -> Result<Sha256Digest, String> {
-        self.preverify_block_with_storage_mode(block, false).await
+        self.preverify_block_with_storage_inner(block, false, false)
+            .await
     }
 
     pub(super) async fn preverify_block_with_storage_mode(
@@ -293,16 +304,44 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
         block: &SimplexBlock,
         witness_free_replay: bool,
     ) -> Result<Sha256Digest, String> {
+        self.preverify_block_with_storage_inner(block, witness_free_replay, false)
+            .await
+    }
+
+    pub(super) async fn preverify_block_with_storage_inner(
+        &self,
+        block: &SimplexBlock,
+        witness_free_replay: bool,
+        subtrees_preverified: bool,
+    ) -> Result<Sha256Digest, String> {
         if !self.use_storage_commitments || self.archive.is_none() {
-            return self
-                .state
-                .lock()
-                .unwrap()
-                .verify_standalone_block_with_mode(block, witness_free_replay);
+            let ok_bytes = !subtrees_preverified
+                || cbor2::serialized_size(block)
+                    .is_ok_and(|sz| sz <= (MAX_BACKFILL_MSG_BYTES - 256 * 1024) as u64);
+            if !ok_bytes {
+                return Err("oversized Simplex proposal".into());
+            }
+            return self.state.lock().unwrap().verify_standalone_block_inner(
+                block,
+                witness_free_replay,
+                subtrees_preverified,
+            );
+        }
+        if subtrees_preverified
+            && cbor2::serialized_size(block)
+                .map_err(|e| e.to_string())?
+                > (MAX_BACKFILL_MSG_BYTES - 256 * 1024) as u64
+        {
+            return Err("oversized Simplex proposal".into());
         }
         let prep_opt = {
             let mut st = self.state.lock().unwrap();
-            st.prepare_standalone_verification_with_mode(block, false, witness_free_replay)?
+            st.prepare_standalone_verification_inner(
+                block,
+                false,
+                witness_free_replay,
+                subtrees_preverified,
+            )?
         };
         let Some(prepared) = prep_opt else {
             return Ok(block.digest());
@@ -361,11 +400,29 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
     /// already known, populating `verified_blocks` with real `StorageEngine` commitments before
     /// synchronous `cascade` / `retry_deferred_finalizations` run.
     pub(super) async fn preverify_ready_chain(&self, seed: &SimplexBlock) {
+        self.preverify_ready_chain_with_envelope(seed, false).await;
+    }
+
+    pub(super) async fn preverify_ready_chain_with_envelope(
+        &self,
+        seed: &SimplexBlock,
+        seed_subtrees_preverified: bool,
+    ) {
         if !self.use_storage_commitments || self.archive.is_none() {
+            if seed_subtrees_preverified {
+                let mut st = self.state.lock().unwrap();
+                if st
+                    .snapshots
+                    .contains_key(&Sha256Digest::from(*seed.parent_digest))
+                {
+                    let _ = st.verify_standalone_block_inner(seed, false, true);
+                }
+            }
             return;
         }
-        let mut queue: VecDeque<SimplexBlock> = VecDeque::from([seed.clone()]);
-        while let Some(blk) = queue.pop_front() {
+        let mut queue: VecDeque<(SimplexBlock, bool)> =
+            VecDeque::from([(seed.clone(), seed_subtrees_preverified)]);
+        while let Some((blk, trusted_subtrees)) = queue.pop_front() {
             let parent_known = {
                 let st = self.state.lock().unwrap();
                 let d = blk.digest();
@@ -379,8 +436,11 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
             if !parent_known {
                 continue;
             }
-            if let Ok(verified_d) = self.preverify_block_with_storage(&blk).await {
-                let children: Vec<SimplexBlock> = {
+            if let Ok(verified_d) = self
+                .preverify_block_with_storage_inner(&blk, false, trusted_subtrees)
+                .await
+            {
+                let children: Vec<(SimplexBlock, bool)> = {
                     let st = self.state.lock().unwrap();
                     st.received_raw
                         .iter()
@@ -388,7 +448,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
                             !st.verified_blocks.contains_key(*cd)
                                 && Sha256Digest::from(*b.parent_digest) == verified_d
                         })
-                        .map(|(_, b)| b.clone())
+                        .map(|(_, b)| (b.clone(), false))
                         .collect()
                 };
                 queue.extend(children);
@@ -532,22 +592,33 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for SimplexAutomaton<
             }
         }
         // Check `PrebuiltNextProposal` zero-latency reuse gate (`RFC-004` §6.3):
-        if let Some(pre) = self.prebuilt_next.lock().unwrap().take() {
+        if let Some(mut pre) = self.prebuilt_next.lock().unwrap().take() {
             let reuse_ok = {
-                let st = self.state.lock().unwrap();
+                let mut st = self.state.lock().unwrap();
                 let ts_ok = st
                     .wall_clock_ms
                     .as_ref()
                     .is_none_or(|clock| pre.predicted_ts_ms <= clock().saturating_add(500));
-                pre.epoch == context.round.epoch().get()
+                let pre_tx_count = pre.block.canonical_txs.len();
+                let mempool_ok = st.mempool_revision == pre.mempool_revision
+                    || (pre_tx_count > 0
+                        && st.emergency_mempool_revision == pre.emergency_mempool_revision
+                        && (pre_tx_count >= MAX_MICRO_BATCH_TXS
+                            || st.mempool.len().saturating_sub(pre_tx_count)
+                                < MAX_MICRO_BATCH_TXS));
+                let ok = pre.epoch == context.round.epoch().get()
                     && pre.view == context.round.view().get()
                     && pre.parent_view == context.parent.0.get()
                     && pre.parent_digest == context.parent.1
                     && ts_ok
                     && st.threshold_revision == pre.threshold_revision
-                    && st.mempool_revision == pre.mempool_revision
+                    && mempool_ok
                     && st.order_revision == pre.order_revision
-                    && st.beacon_op_revision == pre.beacon_op_revision
+                    && st.beacon_op_revision == pre.beacon_op_revision;
+                if ok {
+                    st.apply_proposal_pool_cleanup(std::mem::take(&mut pre.cleanup));
+                }
+                ok
             };
             if reuse_ok {
                 if let Some(tok) = pre.prep_token {

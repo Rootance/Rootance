@@ -627,11 +627,12 @@ fn main() {
         template.clone(),
         scheme.clone(),
     )));
-    state.lock().unwrap().set_validator_epoch(epoch);
-    state
-        .lock()
-        .unwrap()
-        .set_wall_clock(rta_core::clock::monotonic_unix_now_ms);
+    {
+        let mut st = state.lock().unwrap();
+        st.set_validator_epoch(epoch);
+        st.set_wall_clock(rta_core::clock::monotonic_unix_now_ms);
+        st.set_rpc_ready(false);
+    }
 
     let (archive_tx, archive_rx) = futures::channel::mpsc::unbounded();
     let rpc_handle = spawn_validator_rpc_server(
@@ -763,13 +764,26 @@ fn main() {
             }
         }
 
+        let epoch_floor_bytes = store
+            .resolve_or_persist_epoch_floor(epoch, genesis_digest_bytes)
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("error: failed to persist epoch floor in HeadMeta: {e}");
+                std::process::exit(1);
+            });
+        let epoch_floor_digest = Sha256Digest::from(epoch_floor_bytes);
+
         let _committer = spawn_qmdb_committer(
             context.child("committer"),
             store,
             Arc::clone(&state),
             archive_rx,
         );
-        let signed = state.lock().unwrap().is_signed_genesis();
+        let signed = {
+            let st = state.lock().unwrap();
+            st.set_rpc_ready(true);
+            st.is_signed_genesis()
+        };
         if let Some(cfg) = landmark_cfg {
             spawn_landmark_wots_actor(
                 context.child("landmark_wots"),
@@ -808,7 +822,7 @@ fn main() {
             simplex_page_cache,
             oracle,
             automaton,
-            genesis_digest,
+            epoch_floor_digest,
             &timing,
             votes,
             certs,

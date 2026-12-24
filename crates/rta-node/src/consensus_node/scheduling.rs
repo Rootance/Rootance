@@ -1,30 +1,33 @@
 //! The reservation is a proposer preference. Only the maintenance ceiling is consensus-critical.
-use super::{AccountId, SignedPasskeyTx, MAX_PROPOSAL_USER_TXS};
+use super::{AccountId, MempoolTxEntry, SignedPasskeyTx, MAX_PROPOSAL_USER_TXS};
 use rta_core::qvsp::{EMERGENCY_RESERVE, MAX_BACKGROUND_TXS, MAX_REVEALS_PER_BLOCK};
 use std::collections::{BTreeMap, VecDeque};
 
-fn cost(tx: &SignedPasskeyTx) -> Option<usize> {
+pub(crate) fn tx_wire_cost(tx: &SignedPasskeyTx) -> Option<usize> {
     let bytes = cbor2::serialized_size(tx).ok()?;
     // Account for separate canonical and witness framing, including all auxiliary signatures.
     let split = cbor2::serialized_size(&tx.split_witness()).ok()?;
     usize::try_from(bytes.max(split)).ok()
 }
 
-pub(super) fn select(
-    pool: &VecDeque<SignedPasskeyTx>,
+pub(super) fn select_entries(
+    pool: &VecDeque<MempoolTxEntry>,
     budget: &mut usize,
     mut next: BTreeMap<AccountId, u64>,
     q1: bool,
-) -> Vec<SignedPasskeyTx> {
+) -> Vec<(SignedPasskeyTx, Option<rta_core::chain_kernel::PreverifiedTxAuth>)> {
     let mut groups = BTreeMap::<AccountId, usize>::new();
     let mut ordered = Vec::<Vec<usize>>::new();
+    let mut group_of_idx = Vec::<usize>::with_capacity(pool.len());
     let mut prefixes = BTreeMap::new();
-    for (idx, tx) in pool.iter().enumerate() {
-        let group = groups.entry(tx.sender).or_insert_with(|| {
+    for (idx, entry) in pool.iter().enumerate() {
+        let tx = &entry.tx;
+        let group = *groups.entry(tx.sender).or_insert_with(|| {
             ordered.push(Vec::new());
             ordered.len() - 1
         });
-        ordered[*group].push(idx);
+        ordered[group].push(idx);
+        group_of_idx.push(group);
         if next.contains_key(&tx.sender) {
             prefixes.entry((tx.sender, tx.nonce)).or_insert(idx);
         }
@@ -33,13 +36,12 @@ pub(super) fn select(
     let mut result = Vec::new();
     let mut maintenance = 0usize;
     let mut emergency = 0usize;
-    let mut costs = vec![None; pool.len()];
-    let mut size = |i: usize| *costs[i].get_or_insert_with(|| cost(&pool[i]).unwrap_or(usize::MAX));
     // Always reserve emergencies first. Reveals then have a bounded share,
     // including any reveals in a required nonce prefix.
     let mut reveals = 0usize;
     for opening in [false, true] {
-        for (idx, tx) in pool.iter().enumerate() {
+        for (idx, entry) in pool.iter().enumerate() {
+            let tx = &entry.tx;
             if result.len() == MAX_PROPOSAL_USER_TXS
                 || if opening {
                     !q1 || reveals >= MAX_REVEALS_PER_BLOCK
@@ -79,15 +81,15 @@ pub(super) fn select(
                 } else {
                     break;
                 };
-                count += usize::from(q1 && pool[i].payload.is_background_maintenance());
-                pending_reveals += usize::from(pool[i].payload.is_governance_reveal());
+                count += usize::from(q1 && pool[i].tx.payload.is_background_maintenance());
+                pending_reveals += usize::from(pool[i].tx.payload.is_governance_reveal());
                 if pending_reveals > MAX_REVEALS_PER_BLOCK
                     || count > MAX_BACKGROUND_TXS
                     || result.len() + prefix.len() >= MAX_PROPOSAL_USER_TXS
                 {
                     break;
                 }
-                let Some(remaining) = left.checked_sub(size(i)) else {
+                let Some(remaining) = left.checked_sub(pool[i].wire_cost) else {
                     break;
                 };
                 left = remaining;
@@ -98,8 +100,8 @@ pub(super) fn select(
             }
             for i in prefix {
                 chosen[i] = true;
-                result.push(pool[i].clone());
-                emergency += usize::from(pool[i].payload.is_emergency());
+                result.push((pool[i].tx.clone(), pool[i].preverified_sig));
+                emergency += usize::from(pool[i].tx.payload.is_emergency());
             }
             *budget = left;
             maintenance = count;
@@ -107,47 +109,100 @@ pub(super) fn select(
             next.insert(tx.sender, tx.nonce.saturating_add(1));
         }
     }
-    // Reuse all unreserved capacity. Leave oversized or deferred transactions in the pool.
-    for mut group in ordered {
-        group.sort_by_key(|&idx| pool[idx].nonce);
-        for idx in group {
+    // Reuse all unreserved capacity while preserving `MicroBatch` arrival locality across senders
+    // (`RFC-004` §6.2): each sender's own queue stays strictly sorted by `nonce`, while independent
+    // senders emit in wave/batch order (`front_idx <= scan_idx`) instead of interleaving batches.
+    let mut sender_queues: Vec<VecDeque<usize>> = ordered
+        .into_iter()
+        .map(|mut g| {
+            g.sort_by_key(|&i| pool[i].tx.nonce);
+            VecDeque::from(g)
+        })
+        .collect();
+    let mut sender_blocked = vec![false; sender_queues.len()];
+    for scan_idx in 0..pool.len() {
+        if result.len() == MAX_PROPOSAL_USER_TXS {
+            return result;
+        }
+        let g = group_of_idx[scan_idx];
+        if sender_blocked[g] {
+            continue;
+        }
+        while let Some(&idx) = sender_queues[g].front() {
             if result.len() == MAX_PROPOSAL_USER_TXS {
                 return result;
             }
             if chosen[idx] {
+                sender_queues[g].pop_front();
                 continue;
             }
-            let tx = &pool[idx];
+            if idx > scan_idx {
+                break;
+            }
+            let entry = &pool[idx];
+            let tx = &entry.tx;
             // A deferred emergency must not re-enter through the ordinary pass
             // without the same contiguous prefix, even with spare capacity.
             if let Some(&nonce) = next.get(&tx.sender) {
                 if nonce == 0 || tx.nonce > nonce {
+                    sender_blocked[g] = true;
                     break;
                 }
                 if tx.nonce < nonce {
+                    sender_queues[g].pop_front();
                     continue;
                 }
             }
             let background = q1 && tx.payload.is_background_maintenance();
             let reveal = tx.payload.is_governance_reveal();
             if (reveal && reveals == MAX_REVEALS_PER_BLOCK)
-                || background && maintenance == MAX_BACKGROUND_TXS
+                || (background && maintenance == MAX_BACKGROUND_TXS)
             {
+                sender_blocked[g] = true;
                 break;
             }
-            let Some(remaining) = budget.checked_sub(size(idx)) else {
+            let Some(remaining) = budget.checked_sub(entry.wire_cost) else {
+                sender_blocked[g] = true;
                 break;
             };
+            sender_queues[g].pop_front();
+            chosen[idx] = true;
             if let Some(nonce) = next.get_mut(&tx.sender) {
                 *nonce = tx.nonce.saturating_add(1);
             }
             maintenance += usize::from(background);
             reveals += usize::from(reveal);
             *budget = remaining;
-            result.push(tx.clone());
+            result.push((tx.clone(), entry.preverified_sig));
         }
     }
     result
+}
+
+#[cfg(test)]
+fn cost(tx: &SignedPasskeyTx) -> Option<usize> {
+    tx_wire_cost(tx)
+}
+
+#[cfg(test)]
+pub(super) fn select(
+    pool: &VecDeque<SignedPasskeyTx>,
+    budget: &mut usize,
+    next: BTreeMap<AccountId, u64>,
+    q1: bool,
+) -> Vec<SignedPasskeyTx> {
+    let entries: VecDeque<MempoolTxEntry> = pool
+        .iter()
+        .cloned()
+        .map(|tx| {
+            let d = tx.signing_digest();
+            MempoolTxEntry::new(tx, d, None)
+        })
+        .collect();
+    select_entries(&entries, budget, next, q1)
+        .into_iter()
+        .map(|(tx, _)| tx)
+        .collect()
 }
 
 #[cfg(test)]

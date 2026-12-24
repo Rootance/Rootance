@@ -1,10 +1,7 @@
 //! Signed QVSP actions, read/write boundary and detachable co-signatures.
 use super::*;
 use crate::ring::{PK_BYTES, SIG_BYTES};
-use fips204::{
-    ml_dsa_65,
-    traits::{SerDes, Verifier},
-};
+use fips204::traits::Verifier;
 use sha2::{Digest, Sha256};
 
 pub const ACCOUNT_SIGNATURE_CONTEXT: &[u8] = b"QTN-QVSP-ACCOUNT-V1";
@@ -331,7 +328,7 @@ pub(super) fn verify_sig(
     let sig: [u8; SIG_BYTES] = signature
         .try_into()
         .map_err(|_| "invalid QVSP signature length")?;
-    if !ml_dsa_65::PublicKey::try_from_bytes(pk)
+    if !crate::chain_kernel::cached_ml_dsa_65_pk(&pk)
         .map_err(|_| "invalid QVSP key")?
         .verify(digest, &sig, ctx)
     {

@@ -15,6 +15,7 @@ enum ActionPlan {
 }
 
 impl Chain {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn execute_candidates(
         &self,
         block: &BlockContext<'_>,
@@ -22,6 +23,7 @@ impl Chain {
         staged: &mut ExecutionOverlay<'_>,
         block_dirty: &mut DirtyStateTracker,
         candidate_txs: Vec<SignedPasskeyTx>,
+        tx_auth_hints: Option<&[Option<PreverifiedTxAuth>]>,
         mut filter_ctx: Option<&mut Stage12FilterContext>,
         system_ops: &mut Vec<SystemOp>,
     ) -> Result<(Vec<SignedPasskeyTx>, u64), String> {
@@ -89,8 +91,9 @@ impl Chain {
         }
 
         let q4 = staged.qvsp.and_then(|q| q.q4_at(new_height));
-        let preverified_inputs = (!witness_free_replay && inputs.len() >= 4)
-            .then(|| self.preverify_stage1_inputs_parallel(&inputs, q4));
+        let preverified_inputs = (!witness_free_replay
+            && (inputs.len() >= 4 || tx_auth_hints.is_some()))
+        .then(|| self.preverify_stage1_inputs_parallel(&inputs, tx_auth_hints, q4));
         let mut mutated_cred_accounts: BTreeSet<AccountId> = BTreeSet::new();
         let mut accepted_ordinal: usize = 0;
         let mut background_count = 0usize;

@@ -415,6 +415,39 @@ impl Chain {
         witness_free_replay: bool,
         replay_settlement: Option<&StrongBeaconRecord>,
     ) -> Result<PreparedSimplexBlock, String> {
+        self.prepare_simplex_block_speculative_with_randao_mode_and_hints(
+            proposer_account,
+            height,
+            timestamp_unix_ms,
+            view_round,
+            block_entropy,
+            randao_pair,
+            system_ops,
+            candidate_txs,
+            None,
+            precompute_standalone_v8,
+            witness_free_replay,
+            replay_settlement,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_simplex_block_speculative_with_randao_mode_and_hints(
+        &mut self,
+        proposer_account: AccountId,
+        height: u64,
+        timestamp_unix_ms: u64,
+        view_round: u64,
+        block_entropy: Hash256,
+        randao_pair: Option<(Hash256, Hash256)>,
+        system_ops: Vec<SystemOp>,
+        candidate_txs: Vec<SignedPasskeyTx>,
+        tx_auth_hints: Option<&[Option<PreverifiedTxAuth>]>,
+        precompute_standalone_v8: bool,
+        witness_free_replay: bool,
+        replay_settlement: Option<&StrongBeaconRecord>,
+    ) -> Result<PreparedSimplexBlock, String> {
         self.check_simplex_parent_child_linkage(height, timestamp_unix_ms)?;
         self.clock
             .check_height(self.height, height, timestamp_unix_ms)
@@ -440,9 +473,10 @@ impl Chain {
             &mut dirty,
             witness_free_replay,
             |chain, dirty| {
-                chain.execute_tx_block_stage123_inner(
+                chain.execute_tx_block_stage123_with_hints(
                     proposer_account,
                     candidate_txs,
+                    tx_auth_hints,
                     None,
                     Some((height, timestamp_unix_ms, block_entropy, view_round)),
                     randao_pair,
@@ -523,6 +557,39 @@ impl Chain {
         candidate_threshold_cmds: Vec<crate::threshold::Command>,
         candidate_gateway_orders: Vec<crate::threshold::GatewayOrder>,
         candidate_txs: Vec<SignedPasskeyTx>,
+        precompute_standalone_v8: bool,
+    ) -> Result<SimplexProposalFilterOutcome, String> {
+        self.prepare_simplex_block_filtered_with_randao_and_hints(
+            proposer_account,
+            height,
+            timestamp_unix_ms,
+            view_round,
+            block_entropy,
+            randao_pair,
+            pre_stage1_sys_ops,
+            candidate_threshold_cmds,
+            candidate_gateway_orders,
+            candidate_txs,
+            None,
+            precompute_standalone_v8,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_simplex_block_filtered_with_randao_and_hints(
+        &mut self,
+        proposer_account: AccountId,
+        height: u64,
+        timestamp_unix_ms: u64,
+        view_round: u64,
+        block_entropy: Hash256,
+        randao_pair: Option<(Hash256, Hash256)>,
+        pre_stage1_sys_ops: Vec<SystemOp>,
+        candidate_threshold_cmds: Vec<crate::threshold::Command>,
+        candidate_gateway_orders: Vec<crate::threshold::GatewayOrder>,
+        candidate_txs: Vec<SignedPasskeyTx>,
+        tx_auth_hints: Option<&[Option<PreverifiedTxAuth>]>,
         precompute_standalone_v8: bool,
     ) -> Result<SimplexProposalFilterOutcome, String> {
         self.check_simplex_parent_child_linkage(height, timestamp_unix_ms)?;
@@ -607,9 +674,10 @@ impl Chain {
             deferred_threshold_keys: Vec::new(),
         };
         let mut stage4_undo: Option<Stage4OverlayUndo> = None;
-        let exec_res = self.execute_tx_block_stage123_inner(
+        let exec_res = self.execute_tx_block_stage123_with_hints(
             proposer_account,
             candidate_txs,
+            tx_auth_hints,
             None,
             Some((height, timestamp_unix_ms, block_entropy, view_round)),
             randao_pair,

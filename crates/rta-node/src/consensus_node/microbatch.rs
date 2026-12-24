@@ -200,6 +200,12 @@ pub struct CompactProposal {
     pub inline_txs: Vec<CanonicalTxEntry>,
     #[cbor(key = 6)]
     pub inline_witnesses: DetachedWitnessBundle,
+    /// Optional sorted block indices (`0..tx_count`) of `inline_txs` when priority scheduling
+    /// hoists an unbatched emergency/reveal ahead of batched transactions. Omitted (`0 B`) whenever
+    /// all inline transactions sit at the contiguous tail.
+    #[cbor(key = 7)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inline_tx_positions: Vec<u16>,
 }
 
 #[derive(Clone)]
@@ -220,7 +226,10 @@ pub struct VerifiedBatchStore {
     tx_to_batch: BTreeMap<[u8; 32], ([u8; 32], usize)>,
     observed_tx_ids: BTreeSet<[u8; 32]>,
     observed_tx_fifo: VecDeque<[u8; 32]>,
+    preverified_tx_cache: BTreeMap<[u8; 32], rta_core::chain_kernel::PreverifiedTxAuth>,
+    preverified_tx_fifo: VecDeque<[u8; 32]>,
     total_bytes: usize,
+    pub(super) validator_count: usize,
     pub(super) micro_batch_enabled: bool,
     pub(super) settled_beacon_round: u64,
     pub(super) requester: Option<futures::channel::mpsc::UnboundedSender<BatchFetchRequest>>,
@@ -271,6 +280,78 @@ impl VerifiedBatchStore {
 
     pub fn has_observed_tx(&self, tx_id: &[u8; 32]) -> bool {
         self.observed_tx_ids.contains(tx_id)
+    }
+
+    /// Records a pre-verified transaction signature token so subsequent `Automaton::verify`
+    /// executions skip re-verifying already-authenticated `ML-DSA-65` signatures.
+    pub fn record_preverified_auth(&mut self, auth: rta_core::chain_kernel::PreverifiedTxAuth) {
+        if let std::collections::btree_map::Entry::Vacant(e) =
+            self.preverified_tx_cache.entry(auth.tx_digest)
+        {
+            e.insert(auth);
+            self.preverified_tx_fifo.push_back(auth.tx_digest);
+            while self.preverified_tx_fifo.len() > MAX_MEMPOOL_TXS * 2 {
+                if let Some(old_id) = self.preverified_tx_fifo.pop_front() {
+                    self.preverified_tx_cache.remove(&old_id);
+                }
+            }
+        } else {
+            self.preverified_tx_cache.insert(auth.tx_digest, auth);
+        }
+    }
+
+    /// Looks up cached [`PreverifiedTxAuth`] tokens for a slice of canonical block transactions.
+    pub(super) fn lookup_preverified_auths(
+        &self,
+        entries: &[CanonicalTxEntry],
+    ) -> Vec<Option<rta_core::chain_kernel::PreverifiedTxAuth>> {
+        if self.preverified_tx_cache.is_empty() || entries.is_empty() {
+            return Vec::new();
+        }
+        entries
+            .iter()
+            .map(|c| {
+                let id = c.tx_id();
+                self.preverified_tx_cache.get(&id).copied()
+            })
+            .collect()
+    }
+
+    #[inline]
+    fn is_primary_origin(&self, origin_idx: u16, sender: &AccountId) -> bool {
+        self.validator_count > 0
+            && primary_backup_validators_for_sender(sender, self.validator_count).0
+                == origin_idx as usize
+    }
+
+    /// Returns `true` when an unrequested transaction batch only repackages `tx_id`s already
+    /// mapped to live batches in `self` without upgrading any entry to its `primary(sender)`
+    /// origin (blocking single-validator repackage/withholding poisoning of `VerifiedBatchStore`).
+    pub(super) fn is_redundant_repackaged_tx_batch(
+        &self,
+        batch: &MicroBatch,
+        ids: &[[u8; 32]],
+    ) -> bool {
+        if batch.tx_entries.is_empty() || batch.tx_entries.len() != ids.len() {
+            return false;
+        }
+        batch
+            .tx_entries
+            .iter()
+            .zip(ids.iter())
+            .all(|(entry, tx_id)| {
+                let Some(&(existing_bd, _)) = self.tx_to_batch.get(tx_id) else {
+                    return false;
+                };
+                let Some(existing) = self.batches.get(&existing_bd) else {
+                    return false;
+                };
+                let incoming_primary =
+                    self.is_primary_origin(batch.origin_validator_idx, &entry.sender);
+                let existing_primary =
+                    self.is_primary_origin(existing.batch.origin_validator_idx, &entry.sender);
+                !incoming_primary || existing_primary
+            })
     }
 
     // Keep at most one seed per origin for the active round within both
@@ -364,7 +445,21 @@ impl VerifiedBatchStore {
         let mut tx_pos = BTreeMap::new();
         for (idx, &tx_id) in ids.iter().enumerate() {
             tx_pos.insert(tx_id, idx);
-            self.tx_to_batch.insert(tx_id, (digest, idx));
+            let can_bind = match self
+                .tx_to_batch
+                .get(&tx_id)
+                .and_then(|(existing_bd, _)| self.batches.get(existing_bd))
+            {
+                None => true,
+                Some(existing) => {
+                    let sender = &batch.tx_entries[idx].sender;
+                    self.is_primary_origin(batch.origin_validator_idx, sender)
+                        && !self.is_primary_origin(existing.batch.origin_validator_idx, sender)
+                }
+            };
+            if can_bind {
+                self.tx_to_batch.insert(tx_id, (digest, idx));
+            }
             if self.observed_tx_ids.insert(tx_id) {
                 self.observed_tx_fifo.push_back(tx_id);
                 while self.observed_tx_fifo.len() > MAX_MEMPOOL_TXS * 2 {
@@ -456,22 +551,31 @@ impl CompactProposal {
                 op_cursor += 1;
             }
         }
+        let mut inline_indices: Vec<usize> = Vec::new();
         let mut cursor = 0usize;
-        while cursor < block.canonical_txs.len()
-            && batch_slices.len() < MAX_COMPACT_PROPOSAL_BATCH_SLICES
-        {
+        while cursor < block.canonical_txs.len() {
             let first_id = block.canonical_txs[cursor].tx_id();
-            let Some(&(bd, first_pos)) = store.tx_to_batch.get(&first_id) else {
-                break;
+            let valid_batched = store
+                .tx_to_batch
+                .get(&first_id)
+                .and_then(|&(bd, first_pos)| {
+                    let stored = store.batches.get(&bd)?;
+                    (first_pos < 64
+                        && stored.batch.tx_entries.get(first_pos)
+                            == Some(&block.canonical_txs[cursor])
+                        && stored.batch.witnesses.tx_witnesses.get(first_pos)
+                            == Some(&witnesses.tx_witnesses[cursor]))
+                    .then_some((bd, first_pos, stored))
+                });
+            let Some((bd, first_pos, stored)) = valid_batched else {
+                if inline_indices.len() >= MAX_COMPACT_PROPOSAL_INLINE_TXS {
+                    return None;
+                }
+                inline_indices.push(cursor);
+                cursor += 1;
+                continue;
             };
-            let Some(stored) = store.batches.get(&bd) else {
-                break;
-            };
-            if first_pos >= 64
-                || stored.batch.tx_entries.get(first_pos) != Some(&block.canonical_txs[cursor])
-                || stored.batch.witnesses.tx_witnesses.get(first_pos)
-                    != Some(&witnesses.tx_witnesses[cursor])
-            {
+            if batch_slices.len() >= MAX_COMPACT_PROPOSAL_BATCH_SLICES {
                 break;
             }
             let mut mask = 1u64 << first_pos;
@@ -503,9 +607,15 @@ impl CompactProposal {
                 sysop_accept_mask: 0,
             });
         }
+        while cursor < block.canonical_txs.len() {
+            if inline_indices.len() >= MAX_COMPACT_PROPOSAL_INLINE_TXS {
+                return None;
+            }
+            inline_indices.push(cursor);
+            cursor += 1;
+        }
 
-        let rem_txs = block.canonical_txs.len() - cursor;
-        if rem_txs > MAX_COMPACT_PROPOSAL_INLINE_TXS
+        if inline_indices.len() > MAX_COMPACT_PROPOSAL_INLINE_TXS
             || header.system_op_count as usize
                 > MAX_PROPOSAL_THRESHOLD_CMDS
                     + MAX_PROPOSAL_GATEWAY_ORDERS
@@ -514,11 +624,31 @@ impl CompactProposal {
         {
             return None;
         }
+        let total_txs = block.canonical_txs.len();
+        let is_contiguous_tail = inline_indices
+            .iter()
+            .enumerate()
+            .all(|(k, &pos)| pos == total_txs - inline_indices.len() + k);
+        let inline_tx_positions = if is_contiguous_tail {
+            Vec::new()
+        } else {
+            let mut pos_u16 = Vec::with_capacity(inline_indices.len());
+            for &idx in &inline_indices {
+                pos_u16.push(u16::try_from(idx).ok()?);
+            }
+            pos_u16
+        };
         let inline_sys_ops = block.canonical_sys_ops[op_cursor..].to_vec();
-        let inline_txs = block.canonical_txs[cursor..].to_vec();
+        let inline_txs: Vec<CanonicalTxEntry> = inline_indices
+            .iter()
+            .map(|&idx| block.canonical_txs[idx].clone())
+            .collect();
         let inline_witnesses = DetachedWitnessBundle {
             sysop_witnesses: witnesses.sysop_witnesses[op_cursor..].to_vec(),
-            tx_witnesses: witnesses.tx_witnesses[cursor..].to_vec(),
+            tx_witnesses: inline_indices
+                .iter()
+                .map(|&idx| witnesses.tx_witnesses[idx].clone())
+                .collect(),
         };
         let inline_bytes = cbor2::serialized_size(&(&inline_sys_ops, &inline_txs, &inline_witnesses))
             .ok()
@@ -533,6 +663,7 @@ impl CompactProposal {
             inline_sys_ops,
             inline_txs,
             inline_witnesses,
+            inline_tx_positions,
         })
     }
 
@@ -562,6 +693,18 @@ impl CompactProposal {
         }
         for tx in &self.inline_txs {
             tx.payload.validate_canonical()?;
+        }
+        if !self.inline_tx_positions.is_empty() {
+            if self.inline_tx_positions.len() != self.inline_txs.len() {
+                return Err("COMPACT_PROPOSAL_INLINE_POSITIONS_LEN_MISMATCH".into());
+            }
+            for (k, &pos) in self.inline_tx_positions.iter().enumerate() {
+                if u32::from(pos) >= self.header.tx_count
+                    || (k > 0 && pos <= self.inline_tx_positions[k - 1])
+                {
+                    return Err("COMPACT_PROPOSAL_INVALID_INLINE_POSITIONS".into());
+                }
+            }
         }
         if self.inline_txs.len() > MAX_COMPACT_PROPOSAL_INLINE_TXS {
             return Err("COMPACT_PROPOSAL_TOO_MANY_INLINE_TXS".into());
@@ -602,8 +745,8 @@ impl CompactProposal {
 
         let mut canonical_sys_ops = Vec::with_capacity(self.header.system_op_count as usize);
         let mut sysop_witnesses = Vec::with_capacity(self.header.system_op_count as usize);
-        let mut canonical_txs = Vec::with_capacity(self.header.tx_count as usize);
-        let mut tx_witnesses = Vec::with_capacity(self.header.tx_count as usize);
+        let mut batched_txs = Vec::with_capacity(self.header.tx_count as usize);
+        let mut batched_tx_witnesses = Vec::with_capacity(self.header.tx_count as usize);
 
         for s in &self.batch_slices {
             let batch = store
@@ -635,16 +778,49 @@ impl CompactProposal {
                 }
                 for i in 0..batch.tx_entries.len() {
                     if ((s.tx_accept_mask >> i) & 1) == 1 {
-                        canonical_txs.push(batch.tx_entries[i].clone());
-                        tx_witnesses.push(batch.witnesses.tx_witnesses[i].clone());
+                        batched_txs.push(batch.tx_entries[i].clone());
+                        batched_tx_witnesses.push(batch.witnesses.tx_witnesses[i].clone());
                     }
                 }
             }
         }
         canonical_sys_ops.extend_from_slice(&self.inline_sys_ops);
         sysop_witnesses.extend_from_slice(&self.inline_witnesses.sysop_witnesses);
-        canonical_txs.extend_from_slice(&self.inline_txs);
-        tx_witnesses.extend_from_slice(&self.inline_witnesses.tx_witnesses);
+
+        let (canonical_txs, tx_witnesses) = if self.inline_tx_positions.is_empty() {
+            batched_txs.extend_from_slice(&self.inline_txs);
+            batched_tx_witnesses.extend_from_slice(&self.inline_witnesses.tx_witnesses);
+            (batched_txs, batched_tx_witnesses)
+        } else {
+            let expected_total = self.header.tx_count as usize;
+            if batched_txs.len().saturating_add(self.inline_txs.len()) != expected_total {
+                return Err("COMPACT_PROPOSAL_ASSEMBLED_COUNT_MISMATCH".into());
+            }
+            let mut merged_txs = Vec::with_capacity(expected_total);
+            let mut merged_wits = Vec::with_capacity(expected_total);
+            let mut b_iter = batched_txs
+                .into_iter()
+                .zip(batched_tx_witnesses);
+            let mut inline_cursor = 0usize;
+            for slot in 0..expected_total {
+                if self
+                    .inline_tx_positions
+                    .get(inline_cursor)
+                    .is_some_and(|&p| usize::from(p) == slot)
+                {
+                    merged_txs.push(self.inline_txs[inline_cursor].clone());
+                    merged_wits.push(self.inline_witnesses.tx_witnesses[inline_cursor].clone());
+                    inline_cursor += 1;
+                } else {
+                    let (t, w) = b_iter
+                        .next()
+                        .ok_or("COMPACT_PROPOSAL_ASSEMBLED_COUNT_MISMATCH")?;
+                    merged_txs.push(t);
+                    merged_wits.push(w);
+                }
+            }
+            (merged_txs, merged_wits)
+        };
 
         if canonical_txs.len() != self.header.tx_count as usize
             || canonical_sys_ops.len() != self.header.system_op_count as usize
@@ -696,12 +872,22 @@ impl CompactProposal {
 
 /// Admission rule for each transaction of a received [`MicroBatch`] (`RFC-004` §6.1).
 ///
-/// A transaction whose nonce is already finalized is a primary/backup duplicate: no block can
-/// include it again and proposers mask it out, so it must not discard the rest of the batch.
+/// A transaction whose nonce recently finalized on-chain is a primary/backup duplicate: no block
+/// can include it again and proposers mask it out, so it must not discard the rest of the batch —
+/// **provided** it carries a genuine cryptographic Passkey signature (never bypassing signature
+/// checks on forged stale-nonce spam).
 pub(super) fn micro_batch_tx_admissible(auth: &ChainAuthSnapshot, tx: &SignedPasskeyTx) -> bool {
-    auth.get_account(&tx.sender)
-        .is_some_and(|acct| tx.nonce <= acct.tx_nonce)
-        || auth.verify_mempool_tx_admission(tx).is_ok()
+    if auth.verify_mempool_tx_admission(tx).is_ok() {
+        return true;
+    }
+    auth.get_account(&tx.sender).is_some_and(|acct| {
+        tx.nonce > 0
+            && tx.nonce <= acct.tx_nonce
+            && tx.nonce
+                >= acct
+                    .tx_nonce
+                    .saturating_sub(rta_core::chain_kernel::MAX_MEMPOOL_NONCE_AHEAD)
+    }) && auth.verify_tx_signature_only(tx).is_ok()
 }
 
 /// Spawns the `CH_MEMPOOL_BATCH = 9` deterministic Primary (`50 ms` batch broadcast) + Backup
@@ -730,13 +916,14 @@ where
     let (batch_store, auth_handle, template, participants, my_idx_opt) = {
         let st = state.lock().unwrap();
         let bs = Arc::clone(&st.batch_store);
+        let parts: Vec<MlDsa65PublicKey> = st.scheme.participants().iter().cloned().collect();
         {
             let mut g = bs.lock().unwrap();
+            g.validator_count = parts.len();
             g.micro_batch_enabled = true;
             g.settled_beacon_round = st.canonical_chain.latest_strong_beacon_round;
             g.requester = Some(fetch_tx);
         }
-        let parts: Vec<MlDsa65PublicKey> = st.scheme.participants().iter().cloned().collect();
         (
             bs,
             st.auth_snapshot_handle(),
@@ -850,7 +1037,9 @@ where
                         if let MicroBatchWireMessage::RequestMicroBatch { batch_digest, .. } = &msg
                         {
                             if requested_batches.len()
-                                >= MAX_PENDING_BATCH_ASSEMBLIES * MAX_COMPACT_PROPOSAL_BATCH_SLICES
+                                >= (MAX_PENDING_BATCH_ASSEMBLIES
+                                    * MAX_COMPACT_PROPOSAL_BATCH_SLICES)
+                                    .min(1024)
                             {
                                 requested_batches.pop_front();
                             }
@@ -1013,11 +1202,12 @@ where
                                 continue;
                             }
                             let digest = batch.batch_digest();
+                            let was_requested = requested_batches.contains(&digest);
                             if !batch.admissible_origin(
                                 &peer_pk,
                                 &participants[orig],
                                 &template,
-                                requested_batches.contains(&digest),
+                                was_requested,
                             ) {
                                 continue;
                             }
@@ -1025,37 +1215,63 @@ where
                             if batch_store.lock().unwrap().contains_batch(&digest) {
                                 continue;
                             }
-                            let Ok(txs) = batch.reconstruct_txs() else {
-                                continue;
-                            };
-                            // Verify ALL Passkey + PoP + dACME signatures in parallel OUTSIDE `Mutex<ConsensusState>`!
-                            let auth_snap = auth_handle.read().unwrap().clone();
-                            let all_valid = {
-                                use rayon::prelude::*;
-                                txs.par_iter()
-                                    .all(|tx| micro_batch_tx_admissible(&auth_snap, tx))
-                            };
-                            if !all_valid {
-                                continue;
-                            }
                             let ids: Vec<_> = batch
                                 .tx_entries
                                 .iter()
                                 .map(CanonicalTxEntry::tx_id)
                                 .collect();
+                            if !was_requested
+                                && !batch.tx_entries.is_empty()
+                                && batch_store
+                                    .lock()
+                                    .unwrap()
+                                    .is_redundant_repackaged_tx_batch(&batch, &ids)
+                            {
+                                continue;
+                            }
+                            let Ok(txs) = batch.reconstruct_txs() else {
+                                continue;
+                            };
+                            // Verify ALL Passkey + PoP + dACME signatures + wire costs in parallel OUTSIDE `Mutex<ConsensusState>`!
+                            let auth_snap = auth_handle.read().unwrap().clone();
+                            let verified_entries: Option<Vec<MempoolTxEntry>> = {
+                                use rayon::prelude::*;
+                                txs.into_par_iter()
+                                    .zip(ids.par_iter().copied())
+                                    .map(|(tx, tx_id)| {
+                                        if let Ok(token) =
+                                            auth_snap.verify_mempool_tx_admission_with_token(&tx)
+                                        {
+                                            Some(MempoolTxEntry::new(tx, tx_id, Some(token)))
+                                        } else if micro_batch_tx_admissible(&auth_snap, &tx) {
+                                            Some(MempoolTxEntry::new(tx, tx_id, None))
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .collect()
+                            };
+                            let Some(entries) = verified_entries else {
+                                continue;
+                            };
                             let batch_tx_ids: BTreeSet<_> = ids.iter().copied().collect();
                             let before_watch = backup_watch_queue.len();
                             backup_watch_queue.retain(|(_, id, _)| !batch_tx_ids.contains(id));
                             let removed_watch = (before_watch - backup_watch_queue.len()) as u64;
                             {
                                 let mut bs = batch_store.lock().unwrap();
+                                for e in &entries {
+                                    if let Some(tok) = e.preverified_sig {
+                                        bs.record_preverified_auth(tok);
+                                    }
+                                }
                                 bs.insert_indexed(batch, digest, &ids);
                                 bs.backup_silent_dedup_count += removed_watch;
                             }
                             state
                                 .lock()
                                 .unwrap()
-                                .ingest_verified_micro_batch_txs(txs, ids);
+                                .ingest_verified_micro_batch_entries(entries);
                         }
                         MicroBatchWireMessage::RequestMicroBatch { batch_digest, .. } => {
                             let found = batch_store

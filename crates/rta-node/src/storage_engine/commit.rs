@@ -286,7 +286,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         // silent no-op when `height` already exists, a conflicting Window-A entry MUST fail
         // loudly here instead of silently persisting the wrong block.
         let expected_block_leaf_idx = self.try_block_mmb_leaves()?;
-        let rec = StoredBlockRecord {
+        let mut rec = StoredBlockRecord {
             summary: blk.to_summary(format!("simplex-h{height}")),
             simplex_finality_cert: ByteBuf::new(),
             block_mmb_leaf_index: expected_block_leaf_idx,
@@ -295,8 +295,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             certified_digest: ByteArray::new(certified_digest),
         };
         rec.validate_encoded_size()?;
+        let mut hot_auth_rec = hot_auth_rec;
 
-        let archive_already_present = match self
+        let (archive_already_present, existing_certified_digest) = match self
             .try_archive_ref()?
             .get_by_index(height)
             .await
@@ -304,10 +305,13 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         {
             Some(existing) => {
                 let hdr_hex = hex::encode(hdr);
+                // `certified_digest` is a non-unique finality witness (a post-crash backfill batch
+                // may authenticate the exact same block via a descendant certificate or different
+                // quorum subset), whereas digest, header_hash, cold block body, and leaf index are
+                // intrinsic deterministic properties of finalized block `#height`.
                 if *existing.simplex_digest != simplex_digest
                     || existing.summary.header_hash_hex != hdr_hex
                     || existing.simplex_block != rec.simplex_block
-                    || existing.certified_digest != rec.certified_digest
                     || existing.block_mmb_leaf_index != expected_block_leaf_idx
                 {
                     return Err(format!(
@@ -316,26 +320,40 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                         hex::encode(simplex_digest),
                     ));
                 }
-                true
+                (true, Some(*existing.certified_digest))
             }
-            None => false,
+            None => (false, None),
         };
 
         // Window A can leave either archive ahead independently. Check before
         // touching any journal, including an incoming block with no hot data.
+        // Note: `simplex_finality_cert` is non-unique across quorum subsets / descendant batches;
+        // `detached_witnesses` MUST match whenever the incoming replay carries witnesses.
         let hot_already_present = if let Some(old) = self
             .try_auth_archive_ref()?
             .get(ArchiveIdentifier::Index(height))
             .await
             .map_err(|e| format!("PrunableAuthArchive Window-A pre-check #{height} failed: {e}"))?
         {
-            if old.detached_witnesses != hot_auth_rec.detached_witnesses
-                || old.simplex_finality_cert != hot_auth_rec.simplex_finality_cert
+            if hot_auth_rec.detached_witnesses.is_some()
+                && old.detached_witnesses != hot_auth_rec.detached_witnesses
             {
                 return Err(format!("WINDOW_A_HOT_AUTH_MISMATCH at height #{height}"));
             }
+            if !archive_already_present && !old.simplex_finality_cert.is_empty() {
+                // `BlockArchive` always writes before `PrunableAuthArchive`, so this branch is
+                // defensive: only advertise a self-certificate in `rec` if `old` was direct.
+                if certified_digest != simplex_digest {
+                    rec.certified_digest = ByteArray::new(certified_digest);
+                }
+            }
             true
         } else {
+            if archive_already_present && existing_certified_digest != Some(certified_digest) {
+                // Keep `BlockArchive`'s `existing.certified_digest` self-consistent by omitting a
+                // mismatched descendant certificate on this partial Window-A recovery height.
+                hot_auth_rec.simplex_finality_cert = ByteBuf::new();
+            }
             false
         };
 
@@ -629,6 +647,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         }
         self.db = Some(db);
 
+        let mut pruned_hot_auth = false;
         if do_periodic_maintenance {
             if let ArchiveMode::ValidatorPrunable { retention_blocks } = self.profile.archive_mode()
             {
@@ -644,8 +663,10 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 }
             }
             if height > AUTH_HOT_RETENTION_BLOCKS && self.max_landmark_covered_height() > 0 {
+                let prev_cutoff = self.hot_pruned_below_height;
                 let target_cutoff = height - AUTH_HOT_RETENTION_BLOCKS;
-                let _ = self.prune_hot_auth_up_to_nosync(target_cutoff).await?;
+                let new_cutoff = self.prune_hot_auth_up_to_nosync(target_cutoff).await?;
+                pruned_hot_auth = new_cutoff > prev_cutoff;
             }
         }
 
@@ -671,7 +692,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             meta.put(meta_commit_anchor_key(), anchor_bytes);
             self.head_meta = Some(meta);
             self.head_dirty = true;
-            if height.is_multiple_of(16) {
+            if height.is_multiple_of(16) || pruned_hot_auth {
                 self.flush_head().await?;
             }
         }

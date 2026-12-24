@@ -1165,13 +1165,33 @@ pub struct TxWitnessEntry {
     pub beacon_seed: Option<crate::pq_vetkd::PqVetKdCiphertext>,
 }
 
+struct Sha256Writer<'a>(&'a mut sha2::Sha256);
+impl std::io::Write for Sha256Writer<'_> {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        sha2::Digest::update(self.0, buf);
+        Ok(buf.len())
+    }
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl TxWitnessEntry {
     pub fn leaf_hash(&self) -> Hash256 {
-        let raw = cbor2::to_canonical_vec(self).expect("TxWitnessEntry canonical CBOR");
-        let mut pre = Vec::with_capacity(14 + raw.len());
-        pre.extend_from_slice(b"QTN-L1-TX-WIT|");
-        pre.extend_from_slice(&raw);
-        mtc_leaf_hash(&pre)
+        let mut h = <sha2::Sha256 as sha2::Digest>::new();
+        sha2::Digest::update(&mut h, [0x00]);
+        sha2::Digest::update(&mut h, b"QTN-L1-TX-WIT|");
+        if self.beacon_seed.is_none() {
+            // Flat ascending integer CBOR keys `1..=4` (`ByteBuf` / `Vec<ByteBuf>`) serialize
+            // canonically in one streaming pass with zero heap allocations.
+            cbor2::to_writer(self, Sha256Writer(&mut h)).expect("TxWitnessEntry canonical CBOR");
+        } else {
+            let raw = cbor2::to_canonical_vec(self).expect("TxWitnessEntry canonical CBOR");
+            sha2::Digest::update(&mut h, &raw);
+        }
+        sha2::Digest::finalize(h).into()
     }
 }
 
@@ -1660,10 +1680,11 @@ pub enum SysOpWitnessEntry {
 impl SysOpWitnessEntry {
     pub fn leaf_hash(&self) -> Hash256 {
         let raw = cbor2::to_canonical_vec(self).expect("SysOpWitnessEntry canonical CBOR");
-        let mut pre = Vec::with_capacity(17 + raw.len());
-        pre.extend_from_slice(b"QTN-L1-SYSOP-WIT|");
-        pre.extend_from_slice(&raw);
-        mtc_leaf_hash(&pre)
+        let mut h = <sha2::Sha256 as sha2::Digest>::new();
+        sha2::Digest::update(&mut h, [0x00]);
+        sha2::Digest::update(&mut h, b"QTN-L1-SYSOP-WIT|");
+        sha2::Digest::update(&mut h, &raw);
+        sha2::Digest::finalize(h).into()
     }
 }
 
@@ -1780,10 +1801,11 @@ impl CanonicalSysOpEntry {
     /// RFC 9162 leaf hash inside `system_ops_subtree_root`.
     pub fn leaf_hash(&self) -> Hash256 {
         let raw = cbor2::to_canonical_vec(self).expect("CanonicalSysOpEntry canonical CBOR");
-        let mut pre = Vec::with_capacity(13 + raw.len());
-        pre.extend_from_slice(b"QTN-L1-SYSOP|");
-        pre.extend_from_slice(&raw);
-        mtc_leaf_hash(&pre)
+        let mut h = <sha2::Sha256 as sha2::Digest>::new();
+        sha2::Digest::update(&mut h, [0x00]);
+        sha2::Digest::update(&mut h, b"QTN-L1-SYSOP|");
+        sha2::Digest::update(&mut h, &raw);
+        sha2::Digest::finalize(h).into()
     }
 }
 
@@ -1803,12 +1825,26 @@ pub struct DetachedWitnessBundle {
 
 impl DetachedWitnessBundle {
     pub fn subtree_root(&self) -> Hash256 {
-        let mut leaves = Vec::with_capacity(self.sysop_witnesses.len() + self.tx_witnesses.len());
+        let total = self.sysop_witnesses.len() + self.tx_witnesses.len();
+        if total == 0 {
+            return mth_from_leaf_hashes(&[]);
+        }
+        let mut leaves = Vec::with_capacity(total);
         for w in &self.sysop_witnesses {
             leaves.push(w.leaf_hash());
         }
-        for w in &self.tx_witnesses {
-            leaves.push(w.leaf_hash());
+        if self.tx_witnesses.len() >= 32 {
+            use rayon::prelude::*;
+            let tx_leaves: Vec<Hash256> = self
+                .tx_witnesses
+                .par_iter()
+                .map(TxWitnessEntry::leaf_hash)
+                .collect();
+            leaves.extend(tx_leaves);
+        } else {
+            for w in &self.tx_witnesses {
+                leaves.push(w.leaf_hash());
+            }
         }
         mth_from_leaf_hashes(&leaves)
     }
@@ -2148,6 +2184,54 @@ fn block_parallel_tx_tree_matches_rfc9162() {
             compute_tx_subtree_root(&ids[..n]),
             mth_from_leaf_hashes(&leaves)
         );
+    }
+}
+
+#[test]
+fn streaming_witness_leaf_hash_and_parallel_bundle_subtree_match_canonical_cbor() {
+    let samples = vec![
+        TxWitnessEntry {
+            signature: ByteBuf::from(vec![0xAA; 128]),
+            initial_pop: None,
+            dacme_signatures: Vec::new(),
+            qvsp_auth_bundle: None,
+            beacon_seed: None,
+        },
+        TxWitnessEntry {
+            signature: ByteBuf::from(vec![0xBB; 64]),
+            initial_pop: Some(ByteBuf::from(vec![0xCC; 96])),
+            dacme_signatures: vec![ByteBuf::from(vec![0xDD; 48])],
+            qvsp_auth_bundle: Some(ByteBuf::from(vec![0xEE; 72])),
+            beacon_seed: None,
+        },
+        TxWitnessEntry {
+            signature: ByteBuf::from(vec![0x11; 64]),
+            initial_pop: None,
+            dacme_signatures: Vec::new(),
+            qvsp_auth_bundle: None,
+            beacon_seed: Some(crate::pq_vetkd::PqVetKdCiphertext::pruned_seed(
+                ByteArray::new([0x77; 32]),
+            )),
+        },
+    ];
+    for w in &samples {
+        let raw = cbor2::to_canonical_vec(w).unwrap();
+        let mut pre = Vec::with_capacity(14 + raw.len());
+        pre.extend_from_slice(b"QTN-L1-TX-WIT|");
+        pre.extend_from_slice(&raw);
+        assert_eq!(w.leaf_hash(), mtc_leaf_hash(&pre));
+    }
+    for count in [0usize, 1, 31, 32, 33, 65] {
+        let tx_witnesses: Vec<TxWitnessEntry> = (0..count)
+            .map(|i| samples[i % samples.len()].clone())
+            .collect();
+        let bundle = DetachedWitnessBundle {
+            sysop_witnesses: vec![SysOpWitnessEntry::None],
+            tx_witnesses,
+        };
+        let mut expected_leaves = vec![SysOpWitnessEntry::None.leaf_hash()];
+        expected_leaves.extend(bundle.tx_witnesses.iter().map(TxWitnessEntry::leaf_hash));
+        assert_eq!(bundle.subtree_root(), mth_from_leaf_hashes(&expected_leaves));
     }
 }
 

@@ -316,6 +316,14 @@ fn send_and_read_keepalive_http(
     body: &[u8],
     deadline: Instant,
 ) -> Result<(UpstreamHttpReply, bool), KeepAliveAttemptErr> {
+    if [host_port, method, path, content_type, accept]
+        .into_iter()
+        .any(|s| s.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f))
+    {
+        return Err(KeepAliveAttemptErr::Fatal(
+            "refusing upstream HTTP request with control characters in headers".into(),
+        ));
+    }
     let mut conn = crate::deadline_io::Timed::until(stream, deadline);
     let ct_header = if content_type.is_empty() {
         "application/json"
@@ -820,43 +828,38 @@ const MAX_THRESHOLD_FANOUT: usize = 4;
 /// multi-master `SystemOp`s (`/chain/beacon/op`), which are rare (~2/min) and need fast round-
 /// boundary inclusion across multi-validator clusters.
 const MAX_BEACON_FANOUT: usize = 8;
-/// Hard cap on concurrent detached dual-delivery worker threads across the gateway process.
-const MAX_BG_DELIVERY_WORKERS: usize = 256;
-static ACTIVE_BG_DELIVERY_WORKERS: AtomicUsize = AtomicUsize::new(0);
+/// Persistent bounded worker pool for dual/fan-out upstream HTTP deliveries (`0` OS thread spawns
+/// per HTTP request; `16` persistent 512 KiB-stack worker threads sharing a `256`-slot queue).
+const BG_DELIVERY_POOL_THREADS: usize = 16;
+const BG_DELIVERY_QUEUE_CAP: usize = 256;
 
-struct BgDeliveryWorkerGuard;
+type BgDeliveryJob = Box<dyn FnOnce() + Send + 'static>;
 
-impl BgDeliveryWorkerGuard {
-    fn try_acquire_n(count: usize) -> Option<Vec<Self>> {
-        if count == 0 {
-            return Some(Vec::new());
+fn try_submit_bg_delivery(job: BgDeliveryJob) -> Result<(), BgDeliveryJob> {
+    static POOL_TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<BgDeliveryJob>> =
+        std::sync::OnceLock::new();
+    let sender = POOL_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<BgDeliveryJob>(BG_DELIVERY_QUEUE_CAP);
+        let shared_rx = Arc::new(Mutex::new(rx));
+        for i in 0..BG_DELIVERY_POOL_THREADS {
+            let rx_c = Arc::clone(&shared_rx);
+            let _ = thread::Builder::new()
+                .name(format!("rta-gw-deliver-{i}"))
+                .stack_size(512 * 1024)
+                .spawn(move || loop {
+                    let next = rx_c.lock().unwrap().recv();
+                    match next {
+                        Ok(task) => task(),
+                        Err(_) => break,
+                    }
+                });
         }
-        let mut cur = ACTIVE_BG_DELIVERY_WORKERS.load(Ordering::Relaxed);
-        loop {
-            if cur + count > MAX_BG_DELIVERY_WORKERS {
-                return None;
-            }
-            match ACTIVE_BG_DELIVERY_WORKERS.compare_exchange_weak(
-                cur,
-                cur + count,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Some((0..count).map(|_| Self).collect()),
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-
-    fn try_acquire_pair() -> Option<(Self, Self)> {
-        let mut v = Self::try_acquire_n(2)?;
-        Some((v.pop().unwrap(), v.pop().unwrap()))
-    }
-}
-
-impl Drop for BgDeliveryWorkerGuard {
-    fn drop(&mut self) {
-        ACTIVE_BG_DELIVERY_WORKERS.fetch_sub(1, Ordering::AcqRel);
+        tx
+    });
+    match sender.try_send(job) {
+        Ok(()) => Ok(()),
+        Err(std::sync::mpsc::TrySendError::Full(j))
+        | Err(std::sync::mpsc::TrySendError::Disconnected(j)) => Err(j),
     }
 }
 
@@ -983,25 +986,31 @@ fn deliver_to_primary_and_backup(
 
     let pair = if primary == backup {
         deliver_single_upstream(&upstreams[primary], pool, path, cbor_body, pair_deadline)
-    } else if let Some((g1, g2)) = BgDeliveryWorkerGuard::try_acquire_pair() {
+    } else {
         let (tx, rx) = std::sync::mpsc::channel::<Result<UpstreamHttpReply, String>>();
         let body_arc = Arc::<[u8]>::from(cbor_body);
         let path_owned = path.to_string();
+        let mut inline_fallbacks = Vec::new();
 
-        for (target_idx, guard) in [(primary, g1), (backup, g2)] {
+        for target_idx in [primary, backup] {
             let tx_c = tx.clone();
             let up = upstreams[target_idx].clone();
             let pool_c = pool.clone();
             let path_c = path_owned.clone();
             let body_c = Arc::clone(&body_arc);
-            thread::spawn(move || {
-                let _guard = guard;
+            let job: BgDeliveryJob = Box::new(move || {
                 let res =
                     deliver_single_upstream(&up, &pool_c, &path_c, &body_c, pair_deadline);
                 let _ = tx_c.send(res);
             });
+            if let Err(unscheduled) = try_submit_bg_delivery(job) {
+                inline_fallbacks.push(unscheduled);
+            }
         }
         drop(tx);
+        for task in inline_fallbacks {
+            task();
+        }
 
         let wait_first = pair_deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(wait_first) {
@@ -1032,18 +1041,6 @@ fn deliver_to_primary_and_backup(
                 }
             }
             Err(_) => Err("upstream delivery timed out".to_string()),
-        }
-    } else {
-        // Worker pool saturated: degrade gracefully to bounded sequential dual delivery.
-        let half = (pair_budget / 2).max(Duration::from_millis(50));
-        let d1 = Instant::now().checked_add(half).unwrap_or(pair_deadline).min(pair_deadline);
-        let r1 = deliver_single_upstream(&upstreams[primary], pool, path, cbor_body, d1);
-        let r2 = deliver_single_upstream(&upstreams[backup], pool, path, cbor_body, pair_deadline);
-        match (r1, r2) {
-            (Ok(a), Ok(b)) => Ok(merge_tx_replies(path, a, b)),
-            (Ok(a), Err(_)) => Ok(a),
-            (Err(_), Ok(b)) => Ok(b),
-            (Err(e1), Err(_)) => Err(e1),
         }
     };
 
@@ -1330,6 +1327,23 @@ fn handle_gateway_tx_batch(
         .to_ascii_lowercase()
         .contains("application/cbor")
     {
+        if let Err(Some(over_len)) = crate::validator_rpc::check_cbor_array_max_len(
+            &req.body,
+            crate::consensus_node::MAX_MICRO_BATCH_TXS,
+        ) {
+            write_json(
+                stream,
+                413,
+                "Payload Too Large",
+                json!({
+                    "error": format!(
+                        "tx batch count {over_len} exceeds MAX_MICRO_BATCH_TXS ({})",
+                        crate::consensus_node::MAX_MICRO_BATCH_TXS
+                    )
+                }),
+            );
+            return;
+        }
         match cbor2::from_slice(&req.body) {
             Ok(v) => v,
             Err(e) => {
@@ -1475,6 +1489,7 @@ fn handle_gateway_tx_batch(
     let mut deduplicated_count = 0usize;
     let mut rejected_count = 0usize;
 
+    let mut prepared_groups = Vec::with_capacity(grouped.len());
     for ((primary, backup), entries) in grouped {
         let indices: Vec<usize> = entries.iter().map(|(i, _)| *i).collect();
         let sub_txs: Vec<SignedPasskeyTx> = entries.into_iter().map(|(_, t)| t).collect();
@@ -1487,15 +1502,52 @@ fn handle_gateway_tx_batch(
             );
             return;
         };
-        let reply = match deliver_to_primary_and_backup(
-            upstreams,
-            pool,
-            primary,
-            backup,
-            "/rpc/tx/batch",
-            &sub_cbor,
-            deadline,
-        ) {
+        prepared_groups.push((primary, backup, indices, sub_txs, sub_cbor));
+    }
+
+    // Fan out all `(primary, backup)` sub-batches concurrently across Rayon/delivery workers so a
+    // 64-sender batch completes in ~1 upstream RTT instead of up to 64 sequential RTTs!
+    let group_outcomes: Vec<(
+        Vec<usize>,
+        Vec<SignedPasskeyTx>,
+        Result<UpstreamHttpReply, String>,
+    )> = if prepared_groups.len() <= 1 {
+        prepared_groups
+            .into_iter()
+            .map(|(primary, backup, indices, sub_txs, sub_cbor)| {
+                let res = deliver_to_primary_and_backup(
+                    upstreams,
+                    pool,
+                    primary,
+                    backup,
+                    "/rpc/tx/batch",
+                    &sub_cbor,
+                    deadline,
+                );
+                (indices, sub_txs, res)
+            })
+            .collect()
+    } else {
+        use rayon::prelude::*;
+        prepared_groups
+            .into_par_iter()
+            .map(|(primary, backup, indices, sub_txs, sub_cbor)| {
+                let res = deliver_to_primary_and_backup(
+                    upstreams,
+                    pool,
+                    primary,
+                    backup,
+                    "/rpc/tx/batch",
+                    &sub_cbor,
+                    deadline,
+                );
+                (indices, sub_txs, res)
+            })
+            .collect()
+    };
+
+    for (indices, sub_txs, reply_res) in group_outcomes {
+        let reply = match reply_res {
             Ok(r) => r,
             Err(e) => {
                 write_json(stream, 502, "Bad Gateway", json!({ "error": e }));
@@ -2276,19 +2328,6 @@ fn proxy_threshold_fanout(
         )
     } else {
         let fanout = upstreams.len().min(max_fanout);
-        let Some(guards) = BgDeliveryWorkerGuard::try_acquire_n(fanout) else {
-            return proxy_to_validators(
-                stream,
-                upstreams,
-                rr_cursor,
-                pool,
-                "POST",
-                upstream_path,
-                ct,
-                body,
-                timeout,
-            );
-        };
         let Some(deadline) = Instant::now().checked_add(timeout) else {
             write_json(stream, 502, "Bad Gateway", json!({ "error": "invalid timeout" }));
             return;
@@ -2298,8 +2337,9 @@ fn proxy_threshold_fanout(
         let body_arc = Arc::<[u8]>::from(body);
         let path_owned = upstream_path.to_string();
         let ct_owned = ct.to_string();
+        let mut inline_fallbacks = Vec::new();
 
-        for (offset, guard) in guards.into_iter().enumerate() {
+        for offset in 0..fanout {
             let idx = (start + offset) % upstreams.len();
             let tx_c = tx.clone();
             let up = upstreams[idx].clone();
@@ -2307,8 +2347,7 @@ fn proxy_threshold_fanout(
             let path_c = path_owned.clone();
             let ct_c = ct_owned.clone();
             let body_c = Arc::clone(&body_arc);
-            thread::spawn(move || {
-                let _guard = guard;
+            let job: BgDeliveryJob = Box::new(move || {
                 let left = deadline.saturating_duration_since(Instant::now());
                 let res = if left.is_zero() {
                     Err("upstream delivery timed out".to_string())
@@ -2323,8 +2362,14 @@ fn proxy_threshold_fanout(
                 };
                 let _ = tx_c.send(res);
             });
+            if let Err(unscheduled) = try_submit_bg_delivery(job) {
+                inline_fallbacks.push(unscheduled);
+            }
         }
         drop(tx);
+        for task in inline_fallbacks {
+            task();
+        }
 
         let mut accepted: Option<UpstreamHttpReply> = None;
         let mut first_4xx: Option<UpstreamHttpReply> = None;

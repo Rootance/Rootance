@@ -168,6 +168,23 @@ pub(super) fn batch(
         .to_ascii_lowercase()
         .contains("application/cbor")
     {
+        if let Err(Some(over_len)) = crate::validator_rpc::check_cbor_array_max_len(
+            &req.body,
+            crate::consensus_node::MAX_MICRO_BATCH_TXS,
+        ) {
+            write_json(
+                stream,
+                413,
+                "Payload Too Large",
+                json!({
+                    "error": format!(
+                        "tx batch count {over_len} exceeds MAX_MICRO_BATCH_TXS ({})",
+                        crate::consensus_node::MAX_MICRO_BATCH_TXS
+                    )
+                }),
+            );
+            return;
+        }
         match cbor2::from_slice(&req.body) {
             Ok(v) => v,
             Err(e) => {
@@ -293,19 +310,37 @@ pub(super) fn batch(
 
     // Parallel Rayon signature verification completely OUTSIDE `Mutex<ConsensusState>`!
     let auth_snap = auth_handle.read().unwrap().clone();
-    let verifications = auth_snap.preverify_tx_batch_parallel(&txs);
+    let verifications = auth_snap.preverify_tx_batch_tokens_parallel(&txs);
+    let entries_with_ver: Vec<_> = txs
+        .into_iter()
+        .zip(verifications)
+        .map(|(tx, ver)| match ver {
+            Ok(token) => {
+                let hex_id = hex::encode(token.tx_digest);
+                let entry =
+                    crate::consensus_node::MempoolTxEntry::new(tx, token.tx_digest, Some(token));
+                (hex_id, Ok((entry, token)))
+            }
+            Err(e) => {
+                let hex_id = hex::encode(tx.signing_digest());
+                (hex_id, Err(format!("PASSKEY_AUTH_REJECTED: {e}")))
+            }
+        })
+        .collect();
 
     let mut accepted_count = 0usize;
     let mut deduplicated_count = 0usize;
     let mut rejected_count = 0usize;
-    let mut results = Vec::with_capacity(txs.len());
-    {
+    let mut results = Vec::with_capacity(entries_with_ver.len());
+    let mut tokens_for_store = Vec::with_capacity(entries_with_ver.len());
+    let batch_store_arc = {
         let mut st = state.lock().unwrap();
-        for (tx, ver) in txs.into_iter().zip(verifications.into_iter()) {
-            let tx_id_hex = hex::encode(tx.signing_digest());
-            let result = ver
-                .map_err(|e| format!("PASSKEY_AUTH_REJECTED: {e}"))
-                .and_then(|_| st.try_submit_tx(tx).map_err(str::to_owned));
+        for (tx_id_hex, item_res) in entries_with_ver {
+            let result = item_res.and_then(|(entry, token)| {
+                let ins = st.try_submit_mempool_entry(entry).map_err(str::to_owned)?;
+                tokens_for_store.push(token);
+                Ok(ins)
+            });
             match result {
                 Ok(inserted) => {
                     accepted_count += 1;
@@ -327,6 +362,13 @@ pub(super) fn batch(
                     }));
                 }
             }
+        }
+        Arc::clone(&st.batch_store)
+    };
+    if !tokens_for_store.is_empty() {
+        let mut bs = batch_store_arc.lock().unwrap();
+        for tok in tokens_for_store {
+            bs.record_preverified_auth(tok);
         }
     }
     let status_code = if accepted_count > 0 { 202 } else { 400 };
@@ -464,21 +506,31 @@ pub(super) fn submit(
         return;
     }
 
-    // Verify ML-DSA-65 / ES256 / PoP / dACME completely OUTSIDE `Mutex<ConsensusState>`!
+    // Verify ML-DSA-65 / ES256 / PoP / dACME + wire cost completely OUTSIDE `Mutex<ConsensusState>`!
     let auth_snap = auth_handle.read().unwrap().clone();
-    if let Err(e) = auth_snap.verify_mempool_tx_admission(&tx) {
-        write_json(
-            stream,
-            400,
-            "Bad Request",
-            json!({ "error": format!("PASSKEY_AUTH_REJECTED: {e}") }),
-        );
-        return;
-    }
-    let digest_hex = hex::encode(tx.signing_digest());
-    let submission = state.lock().unwrap().try_submit_tx(tx);
+    let token = match auth_snap.verify_mempool_tx_admission_with_token(&tx) {
+        Ok(tok) => tok,
+        Err(e) => {
+            write_json(
+                stream,
+                400,
+                "Bad Request",
+                json!({ "error": format!("PASSKEY_AUTH_REJECTED: {e}") }),
+            );
+            return;
+        }
+    };
+    let digest_hex = hex::encode(token.tx_digest);
+    let entry = crate::consensus_node::MempoolTxEntry::new(tx, token.tx_digest, Some(token));
+    let (submission, bs_arc) = {
+        let mut st = state.lock().unwrap();
+        (st.try_submit_mempool_entry(entry), Arc::clone(&st.batch_store))
+    };
     let inserted = match submission {
-        Ok(inserted) => inserted,
+        Ok(inserted) => {
+            bs_arc.lock().unwrap().record_preverified_auth(token);
+            inserted
+        }
         Err(e) => {
             write_json(stream, 503, "Service Unavailable", json!({ "error": e }));
             return;

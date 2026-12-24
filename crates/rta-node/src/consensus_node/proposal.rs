@@ -51,9 +51,9 @@ impl ConsensusState {
             .saturating_sub(pool_bytes);
         // Reserve complete nonce prefixes before truncating the ordinary queue.
         let mut next = BTreeMap::new();
-        for tx in &self.mempool {
-            if tx.payload.is_emergency() || tx.payload.is_governance_reveal() {
-                next.insert(tx.sender, 0);
+        for entry in &self.mempool {
+            if entry.tx.payload.is_emergency() || entry.tx.payload.is_governance_reveal() {
+                next.insert(entry.tx.sender, 0);
             }
         }
         if !next.is_empty() {
@@ -65,7 +65,13 @@ impl ConsensusState {
             }).ok()?;
         }
         let q1 = self.canonical_chain.qvsp_economics().is_some_and(|q| q.q1_active(next_height));
-        let candidate_batch = scheduling::select(&self.mempool, &mut budget, next, q1);
+        let selected_entries = scheduling::select_entries(&self.mempool, &mut budget, next, q1);
+        let mut candidate_batch = Vec::with_capacity(selected_entries.len());
+        let mut candidate_hints = Vec::with_capacity(selected_entries.len());
+        for (tx, pv) in selected_entries {
+            candidate_batch.push(tx);
+            candidate_hints.push(pv);
+        }
 
         let mut commands: Vec<_> = self.threshold_pool.values().cloned().collect();
         commands.sort_by_key(|cmd| std::cmp::Reverse(cmd.priority()));
@@ -163,7 +169,7 @@ impl ConsensusState {
                     );
                 }
 
-                let outcome = chain.prepare_simplex_block_filtered_with_randao(
+                let outcome = chain.prepare_simplex_block_filtered_with_randao_and_hints(
                     proposer_account,
                     next_height,
                     next_ts,
@@ -174,6 +180,7 @@ impl ConsensusState {
                     selected_cmds,
                     selected_orders,
                     candidate_batch,
+                    Some(&candidate_hints),
                     need_standalone_v8,
                 )?;
 
@@ -229,45 +236,57 @@ impl ConsensusState {
             .ok()?;
         self.cached_local_beacon_seed = seed_cache;
 
+        let mut cleanup = ProposalPoolCleanup {
+            permanently_rejected,
+            deferred_digests,
+            stale_threshold_keys,
+            stale_order_digests,
+            stale_beacon_op_keys,
+        };
         if mutate_pools {
-            if !permanently_rejected.is_empty() {
-                self.mempool
-                    .retain(|t| !permanently_rejected.contains(&t.signing_digest()));
-                for d in &permanently_rejected {
-                    self.mempool_seen.remove(d);
-                }
-            }
-            if !deferred_digests.is_empty() {
-                let mut deferred_txs = Vec::new();
-                let mut kept = VecDeque::with_capacity(self.mempool.len());
-                while let Some(t) = self.mempool.pop_front() {
-                    if deferred_digests.contains(&t.signing_digest()) {
-                        deferred_txs.push(t);
-                    } else {
-                        kept.push_back(t);
-                    }
-                }
-                kept.extend(deferred_txs);
-                self.mempool = kept;
-            }
-            for key in stale_threshold_keys {
-                self.threshold_pool.remove(&key);
-            }
-            for order_digest in stale_order_digests {
-                self.order_pool.remove(&order_digest);
-            }
-            if !stale_beacon_op_keys.is_empty() {
-                self.beacon_op_pool.retain(|(_, op)| {
-                    beacon_op_key(op).is_ok_and(|k| !stale_beacon_op_keys.contains(&k))
-                });
-            }
+            self.apply_proposal_pool_cleanup(std::mem::take(&mut cleanup));
         }
         Some(PendingProposal {
             parent_digest,
             proposer_account,
             accepted_txs,
             prepared,
+            cleanup,
         })
+    }
+
+    pub(crate) fn apply_proposal_pool_cleanup(&mut self, cleanup: ProposalPoolCleanup) {
+        if !cleanup.permanently_rejected.is_empty() {
+            self.mempool
+                .retain(|e| !cleanup.permanently_rejected.contains(&e.digest));
+            for d in &cleanup.permanently_rejected {
+                self.mempool_seen.remove(d);
+            }
+        }
+        if !cleanup.deferred_digests.is_empty() {
+            let mut deferred_txs = Vec::new();
+            let mut kept = VecDeque::with_capacity(self.mempool.len());
+            while let Some(e) = self.mempool.pop_front() {
+                if cleanup.deferred_digests.contains(&e.digest) {
+                    deferred_txs.push(e);
+                } else {
+                    kept.push_back(e);
+                }
+            }
+            kept.extend(deferred_txs);
+            self.mempool = kept;
+        }
+        for key in cleanup.stale_threshold_keys {
+            self.threshold_pool.remove(&key);
+        }
+        for order_digest in cleanup.stale_order_digests {
+            self.order_pool.remove(&order_digest);
+        }
+        if !cleanup.stale_beacon_op_keys.is_empty() {
+            self.beacon_op_pool.retain(|(_, op)| {
+                beacon_op_key(op).is_ok_and(|k| !cleanup.stale_beacon_op_keys.contains(&k))
+            });
+        }
     }
 
     pub(crate) fn finish_proposal(
@@ -389,13 +408,19 @@ impl ConsensusState {
         Some((digest, block))
     }
 
-    pub(super) fn prepare_standalone_verification_with_mode(
+    pub(super) fn prepare_standalone_verification_inner(
         &mut self,
         block: &SimplexBlock,
         need_standalone_v8: bool,
         witness_free_replay: bool,
+        subtrees_preverified: bool,
     ) -> Result<Option<PreparedSimplexBlock>, String> {
-        block.verify_envelope(&self.scheme, &self.template.chain_id, witness_free_replay)?;
+        block.verify_envelope_inner(
+            &self.scheme,
+            &self.template.chain_id,
+            witness_free_replay,
+            subtrees_preverified,
+        )?;
         let (reconstructed_sys_ops, reconstructed_txs) = if witness_free_replay {
             (
                 block.reconstruct_witness_free_system_ops()?,
@@ -424,8 +449,9 @@ impl ConsensusState {
         }) {
             return Err("unauthorized standalone operation in Simplex proposal".into());
         }
-        if cbor2::serialized_size(block).map_err(|e| e.to_string())?
-            > (MAX_BACKFILL_MSG_BYTES - 256 * 1024) as u64
+        if !subtrees_preverified
+            && cbor2::serialized_size(block).map_err(|e| e.to_string())?
+                > (MAX_BACKFILL_MSG_BYTES - 256 * 1024) as u64
         {
             return Err("oversized Simplex proposal".into());
         }
@@ -452,8 +478,18 @@ impl ConsensusState {
             } else {
                 None
             };
+        let tx_hints = if !witness_free_replay && !block.canonical_txs.is_empty() {
+            let v = self
+                .batch_store
+                .lock()
+                .unwrap()
+                .lookup_preverified_auths(&block.canonical_txs);
+            (!v.is_empty()).then_some(v)
+        } else {
+            None
+        };
         let prepared = self.with_parent_chain(parent_digest, |chain| {
-            chain.prepare_simplex_block_speculative_with_randao_mode(
+            chain.prepare_simplex_block_speculative_with_randao_mode_and_hints(
                 block.proposer_account,
                 block.height,
                 block.timestamp_unix_ms,
@@ -462,6 +498,7 @@ impl ConsensusState {
                 randao_pair,
                 reconstructed_sys_ops,
                 reconstructed_txs,
+                tx_hints.as_deref(),
                 need_standalone_v8,
                 witness_free_replay,
                 block
@@ -551,6 +588,15 @@ impl ConsensusState {
         block: &SimplexBlock,
         witness_free_replay: bool,
     ) -> Result<Sha256Digest, String> {
+        self.verify_standalone_block_inner(block, witness_free_replay, false)
+    }
+
+    pub(super) fn verify_standalone_block_inner(
+        &mut self,
+        block: &SimplexBlock,
+        witness_free_replay: bool,
+        subtrees_preverified: bool,
+    ) -> Result<Sha256Digest, String> {
         let digest = block.digest();
         if let Some(cached) = self.verified_blocks.get(&digest) {
             // Only the header is hashed. A different envelope needs its own checks.
@@ -569,8 +615,12 @@ impl ConsensusState {
                     .into(),
             );
         }
-        let Some(prepared) =
-            self.prepare_standalone_verification_with_mode(block, true, witness_free_replay)?
+        let Some(prepared) = self.prepare_standalone_verification_inner(
+            block,
+            true,
+            witness_free_replay,
+            subtrees_preverified,
+        )?
         else {
             return Ok(digest);
         };

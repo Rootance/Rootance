@@ -264,7 +264,7 @@ impl DAcmeReplicaAttestation {
         let Ok(sig_arr): Result<[u8; SIG_BYTES], _> = self.signature.as_ref().try_into() else {
             return false;
         };
-        let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(*validator_pk_bytes) else {
+        let Ok(pk) = crate::chain_kernel::cached_ml_dsa_65_pk(validator_pk_bytes) else {
             return false;
         };
         pk.verify(&self.canonical_message(), &sig_arr, DACME_ATT_CTX)

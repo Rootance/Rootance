@@ -316,8 +316,9 @@ pub const MAX_VERIFIED_BATCH_STORE_BYTES: usize = 32 * 1024 * 1024;
 /// Per-validator batch retention cap in [`VerifiedBatchStore`] (`16` batches/validator, `RFC-004` §8).
 pub const MAX_BATCHES_PER_VALIDATOR: usize = 16;
 
-/// Hard upper bound on [`MicroBatchSliceRef`] references per [`CompactProposal`] (`32 * 64 = 2,048` txs).
-pub const MAX_COMPACT_PROPOSAL_BATCH_SLICES: usize = 32;
+/// Hard upper bound on [`MicroBatchSliceRef`] references per [`CompactProposal`] (`128` slices,
+/// comfortably covering all `64` primary validators plus failover/pipelined waves in `< 7 KiB`).
+pub const MAX_COMPACT_PROPOSAL_BATCH_SLICES: usize = 128;
 
 /// Hard upper bound on unbatched inline tail transactions in a [`CompactProposal`] (`<= 16` txs).
 pub const MAX_COMPACT_PROPOSAL_INLINE_TXS: usize = 16;
@@ -664,6 +665,16 @@ impl SimplexBlock {
         chain_id: &str,
         witness_free_replay: bool,
     ) -> Result<(), String> {
+        self.verify_envelope_inner(scheme, chain_id, witness_free_replay, false)
+    }
+
+    fn verify_envelope_inner(
+        &self,
+        scheme: &MlDsa65SimplexScheme,
+        chain_id: &str,
+        witness_free_replay: bool,
+        subtrees_preverified: bool,
+    ) -> Result<(), String> {
         let block = self;
         let hdr = block
             .header
@@ -700,12 +711,16 @@ impl SimplexBlock {
         if idx >= participants.len() || participants[idx].as_array() != &*block.proposer_pk {
             return Err("SIMPLEX_VERIFY: proposer_validator_idx mismatches proposer_pk".into());
         }
+        if !witness_free_replay && block.detached_witnesses.is_none() {
+            return Err(
+                "SIMPLEX_VERIFY: detached_witnesses required on SimplexHeader block".into(),
+            );
+        }
+        if subtrees_preverified {
+            return Ok(());
+        }
         if !witness_free_replay {
-            let Some(ref witnesses) = block.detached_witnesses else {
-                return Err(
-                    "SIMPLEX_VERIFY: detached_witnesses required on SimplexHeader block".into(),
-                );
-            };
+            let witnesses = block.detached_witnesses.as_ref().unwrap();
             if witnesses.subtree_root() != *hdr.witness_subtree_root {
                 return Err("SIMPLEX_VERIFY: witness_subtree_root mismatch".into());
             }
@@ -1016,11 +1031,45 @@ struct CachedBlock {
     state_delta: StateDelta,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct MempoolTxEntry {
+    pub tx: SignedPasskeyTx,
+    pub digest: [u8; 32],
+    pub wire_cost: usize,
+    pub preverified_sig: Option<rta_core::chain_kernel::PreverifiedTxAuth>,
+}
+
+impl MempoolTxEntry {
+    pub fn new(
+        tx: SignedPasskeyTx,
+        digest: [u8; 32],
+        preverified_sig: Option<rta_core::chain_kernel::PreverifiedTxAuth>,
+    ) -> Self {
+        let wire_cost = scheduling::tx_wire_cost(&tx).unwrap_or(usize::MAX);
+        Self {
+            tx,
+            digest,
+            wire_cost,
+            preverified_sig,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ProposalPoolCleanup {
+    pub permanently_rejected: BTreeSet<[u8; 32]>,
+    pub deferred_digests: BTreeSet<[u8; 32]>,
+    pub stale_threshold_keys: Vec<(u64, u8)>,
+    pub stale_order_digests: Vec<[u8; 32]>,
+    pub stale_beacon_op_keys: Vec<(u8, Vec<u8>)>,
+}
+
 pub(crate) struct PendingProposal {
     parent_digest: Sha256Digest,
     proposer_account: AccountId,
     accepted_txs: Vec<SignedPasskeyTx>,
     prepared: PreparedSimplexBlock,
+    pub(crate) cleanup: ProposalPoolCleanup,
 }
 
 type PendingVerify = (
@@ -1067,10 +1116,11 @@ pub struct ConsensusState {
     /// Pending `Automaton::verify` requests whose block arrived before its parent was verified.
     waiting_on_parent: BTreeMap<Sha256Digest, Vec<(Sha256Digest, PendingVerify)>>,
     /// Pending user / fraud-proof transactions waiting for inclusion in a proposed block.
-    mempool: VecDeque<SignedPasskeyTx>,
+    mempool: VecDeque<MempoolTxEntry>,
     threshold_pool: BTreeMap<(u64, u8), rta_core::threshold::Command>,
     threshold_revision: u64,
     mempool_revision: u64,
+    emergency_mempool_revision: u64,
     order_revision: u64,
     beacon_op_revision: u64,
     idle_wakeup: Option<futures::channel::oneshot::Sender<()>>,
@@ -1140,8 +1190,17 @@ pub struct ConsensusState {
     /// Optional pinned WOTS-C `validator_set_root` (`FinalityAggregateAir` upper 6-level root)
     /// authenticating `L1LandmarkAuthProof::Stark` records during P2P catch-up (`RFC-004` §4.1).
     wots_validator_set_root: Option<[u8; 32]>,
+    /// Historical per-epoch `(sorted_validator_pks, wots_validator_set_root)` anchors enabling
+    /// cold `LandmarkAnchored` catch-up from height 0 across committee rotations.
+    epoch_landmark_verifiers:
+        BTreeMap<u64, (Vec<[u8; PK_BYTES]>, Option<[u8; 32]>)>,
     /// Subscribers notified asynchronously whenever a new [`L1LandmarkRecord`] is persisted.
     landmark_notifiers: Vec<futures::channel::mpsc::UnboundedSender<L1LandmarkRecord>>,
+    /// Subscribers notified whenever [`LandmarkWotsNodeConfig`] rotates to a new epoch.
+    wots_config_notifiers:
+        Vec<futures::channel::mpsc::UnboundedSender<(LandmarkWotsNodeConfig, Vec<MlDsa65PublicKey>)>>,
+    /// Lock-free readiness flag gating HTTP RPC traffic until cold-boot storage recovery finishes.
+    rpc_ready: Arc<std::sync::atomic::AtomicBool>,
     /// Shared verified micro-batch store (`CH_MEMPOOL_BATCH = 9`, `RFC-004` §6.1–§6.2).
     pub batch_store: Arc<Mutex<VerifiedBatchStore>>,
     /// Newly admitted local transactions awaiting routing by [`spawn_micro_batch_actor`].
@@ -1158,8 +1217,10 @@ pub(crate) struct PrebuiltNextProposal {
     pub predicted_ts_ms: u64,
     pub threshold_revision: u64,
     pub mempool_revision: u64,
+    pub emergency_mempool_revision: u64,
     pub order_revision: u64,
     pub beacon_op_revision: u64,
+    pub cleanup: ProposalPoolCleanup,
     pub prep_token: Option<u64>,
     pub digest: Sha256Digest,
     pub block: SimplexBlock,
@@ -1232,6 +1293,7 @@ impl ConsensusState {
             threshold_pool: BTreeMap::new(),
             threshold_revision: 0,
             mempool_revision: 0,
+            emergency_mempool_revision: 0,
             order_revision: 0,
             beacon_op_revision: 0,
             idle_wakeup: None,
@@ -1277,7 +1339,10 @@ impl ConsensusState {
                 m
             },
             wots_validator_set_root: None,
+            epoch_landmark_verifiers: BTreeMap::new(),
             landmark_notifiers: Vec::new(),
+            wots_config_notifiers: Vec::new(),
+            rpc_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             batch_store: Arc::new(Mutex::new(VerifiedBatchStore::new())),
             micro_batch_outbox: VecDeque::new(),
         }
@@ -1286,11 +1351,82 @@ impl ConsensusState {
     /// Pins the active epoch's WOTS-C `validator_set_root` (`FinalityAggregateAir` upper Merkle root).
     pub fn set_wots_validator_set_root(&mut self, root: [u8; 32]) {
         self.wots_validator_set_root = Some(root);
+        let ep = self.active_simplex_epoch();
+        let pks = self.validator_pks_sorted();
+        self.epoch_landmark_verifiers.insert(ep, (pks, Some(root)));
     }
 
     /// Returns the pinned WOTS-C `validator_set_root`, if configured.
     pub fn wots_validator_set_root(&self) -> Option<[u8; 32]> {
         self.wots_validator_set_root
+    }
+
+    /// Registers historical `(sorted_validator_pks, wots_validator_set_root)` trust anchors for
+    /// `epoch` so cold `LandmarkAnchored` catch-up verifies historical landmarks across rotations.
+    pub fn register_historical_epoch_verifiers(
+        &mut self,
+        epoch: u64,
+        sorted_pks: Vec<[u8; PK_BYTES]>,
+        wots_root: Option<[u8; 32]>,
+    ) {
+        self.epoch_landmark_verifiers
+            .insert(epoch, (sorted_pks, wots_root));
+    }
+
+    pub(crate) fn landmark_verifiers_for_epoch(
+        &self,
+        epoch: u64,
+    ) -> (Vec<[u8; PK_BYTES]>, Option<[u8; 32]>) {
+        if let Some((pks, root)) = self.epoch_landmark_verifiers.get(&epoch) {
+            return (pks.clone(), *root);
+        }
+        (self.validator_pks_sorted(), self.wots_validator_set_root)
+    }
+
+    /// Rotates the active WOTS-C epoch configuration, archiving the previous epoch's trust anchor
+    /// and pushing the new config + participant roster to any live [`spawn_landmark_wots_actor`].
+    pub fn rotate_landmark_wots_config(
+        &mut self,
+        cfg: LandmarkWotsNodeConfig,
+        participants: Vec<MlDsa65PublicKey>,
+    ) {
+        let prev_epoch = self.active_simplex_epoch();
+        let prev_pks = self.validator_pks_sorted();
+        let prev_root = self.wots_validator_set_root;
+        self.epoch_landmark_verifiers
+            .entry(prev_epoch)
+            .or_insert((prev_pks, prev_root));
+        let new_epoch = cfg.local_tree.epoch;
+        let new_pks: Vec<[u8; PK_BYTES]> = participants.iter().map(|pk| *pk.as_array()).collect();
+        self.wots_validator_set_root = Some(cfg.wots_validator_set_root);
+        self.epoch_landmark_verifiers
+            .insert(new_epoch, (new_pks, Some(cfg.wots_validator_set_root)));
+        self.wots_config_notifiers
+            .retain(|tx| tx.unbounded_send((cfg.clone(), participants.clone())).is_ok());
+    }
+
+    pub(crate) fn subscribe_wots_configs(
+        &mut self,
+    ) -> futures::channel::mpsc::UnboundedReceiver<(LandmarkWotsNodeConfig, Vec<MlDsa65PublicKey>)>
+    {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        self.wots_config_notifiers.push(tx);
+        rx
+    }
+
+    /// Controls whether HTTP RPC endpoints are ready to serve live traffic (set `false` while
+    /// cold-boot `StorageEngine` recovery is streaming so genesis state is never exposed).
+    pub fn set_rpc_ready(&self, ready: bool) {
+        self.rpc_ready
+            .store(ready, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn is_rpc_ready(&self) -> bool {
+        self.rpc_ready.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn rpc_ready_handle(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.rpc_ready)
     }
 
     /// Subscribes to newly persisted local [`L1LandmarkRecord`]s (used by [`spawn_landmark_wots_actor`]).
@@ -1370,19 +1506,32 @@ impl ConsensusState {
 
     pub(crate) fn try_submit_tx(&mut self, tx: SignedPasskeyTx) -> Result<bool, &'static str> {
         let digest = tx.signing_digest();
-        if self.mempool_seen.contains(&digest) {
+        let entry = MempoolTxEntry::new(tx, digest, None);
+        self.try_submit_mempool_entry(entry)
+    }
+
+    pub(crate) fn try_submit_mempool_entry(
+        &mut self,
+        entry: MempoolTxEntry,
+    ) -> Result<bool, &'static str> {
+        if self.mempool_seen.contains(&entry.digest) {
             return Ok(false);
         }
         if self.mempool.len() >= MAX_MEMPOOL_TXS {
             return Err("MEMPOOL_FULL");
         }
-        self.mempool_seen.insert(digest);
+        let is_priority =
+            entry.tx.payload.is_emergency() || entry.tx.payload.is_governance_reveal();
+        self.mempool_seen.insert(entry.digest);
         if self.micro_batch_outbox.len() >= MAX_MEMPOOL_TXS {
             self.micro_batch_outbox.pop_front();
         }
-        self.micro_batch_outbox.push_back(tx.clone());
-        self.mempool.push_back(tx);
+        self.micro_batch_outbox.push_back(entry.tx.clone());
+        self.mempool.push_back(entry);
         self.mempool_revision = self.mempool_revision.wrapping_add(1);
+        if is_priority {
+            self.emergency_mempool_revision = self.emergency_mempool_revision.wrapping_add(1);
+        }
         self.wake_proposer();
         Ok(true)
     }
@@ -1401,31 +1550,32 @@ impl ConsensusState {
 
     /// Ingests pre-verified transactions from a network [`MicroBatch`] into `mempool` without
     /// re-queuing them into `micro_batch_outbox` (preventing re-broadcast loops).
-    pub(crate) fn ingest_verified_micro_batch_txs(
-        &mut self,
-        txs: Vec<SignedPasskeyTx>,
-        ids: Vec<[u8; 32]>,
-    ) -> usize {
-        debug_assert_eq!(txs.len(), ids.len());
+    pub(crate) fn ingest_verified_micro_batch_entries(&mut self, entries: Vec<MempoolTxEntry>) -> usize {
         let mut added = 0usize;
-        for (tx, digest) in txs.into_iter().zip(ids) {
-            if self.mempool_seen.contains(&digest) || self.mempool.len() >= MAX_MEMPOOL_TXS {
+        let mut saw_priority = false;
+        for entry in entries {
+            if self.mempool_seen.contains(&entry.digest) || self.mempool.len() >= MAX_MEMPOOL_TXS {
                 continue;
             }
             if self
                 .canonical_chain
                 .accounts
-                .get(&tx.sender)
-                .is_some_and(|a| tx.nonce <= a.tx_nonce)
+                .get(&entry.tx.sender)
+                .is_some_and(|a| entry.tx.nonce <= a.tx_nonce)
             {
                 continue;
             }
-            self.mempool_seen.insert(digest);
-            self.mempool.push_back(tx);
+            saw_priority |=
+                entry.tx.payload.is_emergency() || entry.tx.payload.is_governance_reveal();
+            self.mempool_seen.insert(entry.digest);
+            self.mempool.push_back(entry);
             added += 1;
         }
         if added != 0 {
             self.mempool_revision = self.mempool_revision.wrapping_add(1);
+            if saw_priority {
+                self.emergency_mempool_revision = self.emergency_mempool_revision.wrapping_add(1);
+            }
             self.wake_proposer();
         }
         added
@@ -1724,11 +1874,20 @@ impl ConsensusState {
         self.finalized_digests.clear();
         self.finalized_digests.insert(anchor_digest);
         self.tip_digest = anchor_digest;
-        self.tip_epoch = 0;
+        self.tip_epoch = self.validator_epoch.unwrap_or(self.tip_epoch);
         self.tip_view = 0;
         self.finalized_total = usize::try_from(restored_height).unwrap_or(usize::MAX);
-        *self.auth_snapshot.write().unwrap() =
-            Arc::new(ChainAuthSnapshot::from_chain(&restored_chain));
+        let next_auth = Arc::new(ChainAuthSnapshot::from_chain(&restored_chain));
+        if !self.mempool.is_empty() || !self.micro_batch_outbox.is_empty() {
+            self.mempool
+                .retain(|e| next_auth.verify_mempool_tx_admission(&e.tx).is_ok());
+            self.mempool_seen = self.mempool.iter().map(|e| e.digest).collect();
+            self.micro_batch_outbox
+                .retain(|tx| self.mempool_seen.contains(&tx.signing_digest()));
+            self.mempool_revision = self.mempool_revision.wrapping_add(1);
+            self.emergency_mempool_revision = self.emergency_mempool_revision.wrapping_add(1);
+        }
+        *self.auth_snapshot.write().unwrap() = next_auth;
         self.canonical_chain = restored_chain;
         self.publish_beacon_tip();
     }
@@ -1839,6 +1998,25 @@ impl ConsensusState {
             .iter()
             .map(|pk| *pk.as_array())
             .collect()
+    }
+
+    /// Returns the newest in-memory self-certified finalized block strictly above `min_after_height`
+    /// in `epoch` (`certified_digest == digest && !encoded_certificate.is_empty()`).
+    pub fn latest_in_memory_self_certified_cut(
+        &self,
+        min_after_height: u64,
+        epoch: u64,
+    ) -> Option<FinalizedBlockInfo> {
+        self.finalized_log
+            .iter()
+            .rev()
+            .find(|e| {
+                e.height > min_after_height
+                    && e.simplex_block.epoch == epoch
+                    && e.digest == e.certified_digest
+                    && !e.encoded_certificate.is_empty()
+            })
+            .map(FinalizedBlockInfo::from)
     }
 
     /// Collects the consecutive finalized successor blocks from `target_height + 1` up to the

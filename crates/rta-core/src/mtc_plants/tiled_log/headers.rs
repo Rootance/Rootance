@@ -115,6 +115,7 @@ impl L1HeaderTiledLog {
             })()
             .map_err(|e| format!("save L1 frontier: {e}"))?;
         }
+        sync_parent_dir_counted(dir, &self.fsync_ops)?;
         Ok(())
     }
 
@@ -206,6 +207,9 @@ impl L1HeaderTiledLog {
                         bytes.extend_from_slice(h);
                     }
                     write_immutable_tile_no_dir_sync(&path, &bytes, &self.fsync_ops)?;
+                    if let Some(parent) = path.parent() {
+                        sync_parent_dir_counted(parent, &self.fsync_ops)?;
+                    }
                 }
                 cleanup_sealed_partial_dir(dir, &rel);
                 self.disk_cache
