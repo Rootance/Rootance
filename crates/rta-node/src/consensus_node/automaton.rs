@@ -22,7 +22,19 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
             prebuilt_next: Arc::new(Mutex::new(None)),
             prebuilt_hits: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             prebuild_tx: None,
+            background: None,
+            announced: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Runs proposals, verifications, certifications and block fetches as their own tasks.
+    ///
+    /// Consensus calls the automaton from the loop that also sends votes and handles timeouts,
+    /// so a call must return at once and answer through its channel. Without this, calls finish
+    /// their work before they return, which only tests without a running engine rely on.
+    pub(super) fn with_background(mut self, context: impl Spawner + Clock) -> Self {
+        self.background = Some(admission::Background::new(context));
+        self
     }
 
     pub(super) fn with_prebuild_worker(mut self, context: impl Spawner) -> Self {
@@ -37,8 +49,16 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
                     .await;
             }
         });
-        self.prebuild_tx = Some(tx);
+        self.prebuild_tx = Some(Arc::new(Mutex::new(tx)));
         self
+    }
+
+    /// Asks the prebuild worker for a proposal on top of `parent`, unless it is busy.
+    fn schedule_prebuild(&self, epoch: Epoch, parent_view: View, parent: Sha256Digest) {
+        if let Some(worker) = &self.prebuild_tx {
+            let request = (epoch.get(), parent_view.get(), parent);
+            let _ = worker.lock().unwrap().try_send(request);
+        }
     }
 
     /// Number of cached proposals reused by `Automaton::propose`.
@@ -312,7 +332,8 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
         }
     }
 
-    /// Announces our own proposal and hands it to consensus once it is on disk.
+    /// Announces our own proposal and hands it to consensus once it is on disk. Peers get the
+    /// block while we wait for the disk, so `Relay::broadcast` does not send it again.
     async fn submit_proposal(
         &self,
         prep_token: Option<u64>,
@@ -333,6 +354,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
                 Some(encoded_block),
             );
         }
+        *self.announced.lock().unwrap() = Some(digest);
         self.announce_proposal_or_block(block);
         if self.sync_registered_blocks().await {
             proposed.send_lossy(digest);
@@ -443,6 +465,11 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
             return Err("storage commitments enabled but speculative prepare returned None".into());
         };
         let mut st = self.state.lock().unwrap();
+        if st.verified_blocks.contains_key(&block.digest()) {
+            // Another task verified and registered the same block in the meantime.
+            self.speculative_discard_on_store(prep_token);
+            return Ok(block.digest());
+        }
         match st.finish_standalone_verification(block, prepared, Some(commitments)) {
             Ok(digest) => {
                 // Registered while holding `state`, so nobody can see the block as verified and
@@ -553,12 +580,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
         request_finalized: Option<(u64, Vec<MlDsa65PublicKey>)>,
     ) {
         for d in request_blocks {
-            self.send_backfill(
-                Recipients::One(peer.clone()),
-                &BackfillMessage::RequestBlock {
-                    digest: ByteArray::new(digest_bytes(&d)),
-                },
-            );
+            self.fetch_block(d, Some(peer.clone()), Duration::ZERO);
         }
         if let Some((from_height, targets)) = request_finalized {
             if !targets.is_empty() {
@@ -613,6 +635,39 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for SimplexAutomaton<
 
     async fn propose(&mut self, context: Self::Context) -> oneshot::Receiver<Self::Digest> {
         let (tx, rx) = oneshot::channel();
+        let this = self.clone();
+        self.run(async move { this.propose_for(context, tx).await })
+            .await;
+        rx
+    }
+
+    async fn verify(
+        &mut self,
+        context: Self::Context,
+        payload: Self::Digest,
+    ) -> oneshot::Receiver<bool> {
+        let (tx, rx) = oneshot::channel();
+        let this = self.clone();
+        self.run(async move { this.verify_for(context, payload, tx).await })
+            .await;
+        rx
+    }
+}
+
+impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
+    /// Runs `work` as its own task when [`Self::with_background`] is set, or to completion.
+    async fn run(&self, work: impl Future<Output = ()> + Send + 'static) {
+        match &self.background {
+            Some(background) => background.spawn(work),
+            None => work.await,
+        }
+    }
+
+    async fn propose_for(
+        &self,
+        context: SimplexContext<Sha256Digest, MlDsa65PublicKey>,
+        tx: oneshot::Sender<Sha256Digest>,
+    ) {
         if let Some(timer) = &self.slot_timer {
             // `R2-TB-07`: Anchor proposal pacing to LOCAL monotonic receipt time of the parent
             // block (capped strictly below `leader_timeout / 2`, <= 1,500 ms idle / <= 250 ms
@@ -677,19 +732,21 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for SimplexAutomaton<
                     if let futures::future::Either::Right((Ok(()), _)) =
                         futures::future::select(timer(ms), wake).await
                     {
-                        if let Some(worker) = &mut self.prebuild_tx {
-                            let _ = worker.try_send((
-                                context.round.epoch().get(),
-                                context.parent.0.get(),
-                                context.parent.1,
-                            ));
-                        }
+                        self.schedule_prebuild(
+                            context.round.epoch(),
+                            context.parent.0,
+                            context.parent.1,
+                        );
                         timer(burst_at).await;
                     }
                 } else {
                     timer(ms).await;
                 }
             }
+        }
+        if tx.is_closed() {
+            // Consensus left this view while we were pacing.
+            return;
         }
         // Check `PrebuiltNextProposal` zero-latency reuse gate (`RFC-004` §6.3):
         let prebuilt = self.prebuilt_next.lock().unwrap().take();
@@ -726,7 +783,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for SimplexAutomaton<
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.submit_proposal(pre.prep_token, pre.digest, pre.header_hash, pre.block, tx)
                     .await;
-                return rx;
+                return;
             } else if let Some(tok) = pre.prep_token {
                 self.speculative_discard_on_store(tok);
             }
@@ -758,107 +815,93 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for SimplexAutomaton<
                 }
             }
         }
-        rx
     }
 
-    async fn verify(
-        &mut self,
-        context: Self::Context,
-        payload: Self::Digest,
-    ) -> oneshot::Receiver<bool> {
-        let (tx, rx) = oneshot::channel();
-
-        let known_with_parent = {
-            let st = self.state.lock().unwrap();
-            st.get_known_block(&payload)
-                .filter(|_| st.snapshots.contains_key(&context.parent.1))
-        };
-        if let Some(raw) = known_with_parent {
-            // `R2-TB-07` & RFC §2.1: If a live proposal timestamp is moderately ahead
-            // (`+SKEW < ts - now <= 2*SKEW`), asynchronously suspend until it enters `+SKEW`
-            // instead of immediately rejecting an honest leader with small NTP drift.
-            if let Some(timer) = &self.slot_timer {
-                let suspend_until = {
-                    let st = self.state.lock().unwrap();
-                    st.wall_clock_ms.as_ref().and_then(|clock| {
-                        let now = clock();
-                        let max_now = now.saturating_add(MAX_FUTURE_CLOCK_SKEW_MS);
-                        let max_suspend = now.saturating_add(MAX_FUTURE_CLOCK_SKEW_MS * 2);
-                        if raw.timestamp_unix_ms > max_now && raw.timestamp_unix_ms <= max_suspend {
-                            Some(raw.timestamp_unix_ms.saturating_sub(MAX_FUTURE_CLOCK_SKEW_MS))
-                        } else {
-                            None
-                        }
-                    })
-                };
-                if let Some(target_ms) = suspend_until {
-                    timer(target_ms).await;
-                }
-            }
-            let pre_ok = self.preverify_block_with_storage(&raw).await.is_ok();
-            let ok = pre_ok && {
-                let mut st = self.state.lock().unwrap();
-                st.verify_block_against_context(&context, payload, &raw).is_ok()
-            };
-            if ok && !self.sync_registered_blocks().await {
-                return rx;
-            }
-            tx.send_lossy(ok);
-            if ok {
-                if let Some(worker) = &mut self.prebuild_tx {
-                    let _ = worker.try_send((
-                        context.round.epoch().get(),
-                        context.round.view().get(),
-                        payload,
-                    ));
-                }
-            }
-            return rx;
-        }
-
-        let request_digests = {
+    async fn verify_for(
+        &self,
+        context: SimplexContext<Sha256Digest, MlDsa65PublicKey>,
+        payload: Sha256Digest,
+        tx: oneshot::Sender<bool>,
+    ) {
+        // One lock for the lookup and the wait: a block that arrived in between would find
+        // nobody waiting for it.
+        let raw = {
             let mut st = self.state.lock().unwrap();
-            if st.get_known_block(&payload).is_some() {
-                st.waiting_on_parent
-                    .entry(context.parent.1)
-                    .or_default()
-                    .push((payload, (context.clone(), tx)));
-                vec![context.parent.1]
-            } else {
-                st.pending_verifies
-                    .entry(payload)
-                    .or_default()
-                    .push((context.clone(), tx));
-                let mut reqs = vec![payload];
-                if !st.snapshots.contains_key(&context.parent.1) {
-                    reqs.push(context.parent.1);
+            st.enter_view(context.round.epoch().get(), context.round.view().get());
+            let known = st.get_known_block(&payload);
+            match known {
+                Some(raw) if st.snapshots.contains_key(&context.parent.1) => Some((raw, tx)),
+                Some(raw) if Sha256Digest::from(*raw.parent_digest) != context.parent.1 => {
+                    tx.send_lossy(false);
+                    return;
                 }
-                reqs
+                Some(_) => {
+                    st.waiting_on_parent
+                        .entry(context.parent.1)
+                        .or_default()
+                        .push((payload, (context.clone(), tx)));
+                    None
+                }
+                None => {
+                    st.pending_verifies
+                        .entry(payload)
+                        .or_default()
+                        .push((context.clone(), tx));
+                    None
+                }
             }
         };
-
-        for d in request_digests {
-            let arr: [u8; 32] = d.as_ref().try_into().expect("32-byte digest");
-            self.send_backfill(
-                Recipients::All,
-                &BackfillMessage::RequestBlock {
-                    digest: ByteArray::new(arr),
-                },
-            );
+        let Some((raw, tx)) = raw else {
+            let parent_leader = {
+                let st = self.state.lock().unwrap();
+                st.leader_of(context.round.epoch().get(), context.parent.0.get())
+            };
+            self.fetch_block(context.parent.1, parent_leader, admission::BLOCK_FETCH_GRACE);
+            self.fetch_block(payload, Some(context.leader), admission::BLOCK_FETCH_GRACE);
+            return;
+        };
+        // `R2-TB-07` & RFC §2.1: If a live proposal timestamp is moderately ahead
+        // (`+SKEW < ts - now <= 2*SKEW`), asynchronously suspend until it enters `+SKEW`
+        // instead of immediately rejecting an honest leader with small NTP drift.
+        if let Some(timer) = &self.slot_timer {
+            let suspend_until = {
+                let st = self.state.lock().unwrap();
+                st.wall_clock_ms.as_ref().and_then(|clock| {
+                    let now = clock();
+                    let max_now = now.saturating_add(MAX_FUTURE_CLOCK_SKEW_MS);
+                    let max_suspend = now.saturating_add(MAX_FUTURE_CLOCK_SKEW_MS * 2);
+                    if raw.timestamp_unix_ms > max_now && raw.timestamp_unix_ms <= max_suspend {
+                        Some(raw.timestamp_unix_ms.saturating_sub(MAX_FUTURE_CLOCK_SKEW_MS))
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(target_ms) = suspend_until {
+                timer(target_ms).await;
+            }
         }
-        rx
+        let pre_ok = self.preverify_block_with_storage(&raw).await.is_ok();
+        let ok = pre_ok && {
+            let mut st = self.state.lock().unwrap();
+            st.verify_block_against_context(&context, payload, &raw).is_ok()
+        };
+        if ok && !self.sync_registered_blocks().await {
+            return;
+        }
+        tx.send_lossy(ok);
+        if ok {
+            self.schedule_prebuild(context.round.epoch(), context.round.view(), payload);
+        }
     }
-}
 
-impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> CertifiableAutomaton for SimplexAutomaton<S> {
-    async fn certify(&mut self, round: Round, payload: Self::Digest) -> oneshot::Receiver<bool> {
+    async fn certify_for(&self, round: Round, payload: Sha256Digest, tx: oneshot::Sender<bool>) {
         enum CertifyAction {
             Finalized(bool, oneshot::Sender<bool>),
             Ready(SimplexBlock, oneshot::Sender<bool>),
-            Fetch(Vec<Sha256Digest>),
+            Fetch,
         }
 
-        let (tx, rx) = oneshot::channel();
         let action = {
             let mut st = self.state.lock().unwrap();
             let is_final = payload == st.tip_digest || st.finalized_digests.contains(&payload);
@@ -876,7 +919,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> CertifiableAutomaton for Simple
                             .entry(payload)
                             .or_default()
                             .push((round, tx));
-                        CertifyAction::Fetch(vec![payload])
+                        CertifyAction::Fetch
                     } else if is_final {
                         let round_ok =
                             blk.epoch == round.epoch().get() && blk.view == round.view().get();
@@ -890,30 +933,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> CertifiableAutomaton for Simple
                                 .entry(parent_d)
                                 .or_default()
                                 .push((payload, (round, tx)));
-                            let mut reqs = vec![parent_d];
-                            let mut cursor = parent_d;
-                            for _ in 0..MAX_BACKWARD_WALK_BLOCKS {
-                                let Some(anc) = st.get_known_block(&cursor).filter(|b| {
-                                    st.verified_blocks.contains_key(&cursor)
-                                        || b.verify_envelope(
-                                            &st.scheme,
-                                            &st.template.chain_id,
-                                            false,
-                                        )
-                                        .is_ok()
-                                }) else {
-                                    break;
-                                };
-                                let next_p = Sha256Digest::from(*anc.parent_digest);
-                                if st.snapshots.contains_key(&next_p) {
-                                    break;
-                                }
-                                cursor = next_p;
-                            }
-                            if cursor != parent_d {
-                                reqs.push(cursor);
-                            }
-                            CertifyAction::Fetch(reqs)
+                            CertifyAction::Fetch
                         }
                     }
                 }
@@ -923,7 +943,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> CertifiableAutomaton for Simple
                         .entry(payload)
                         .or_default()
                         .push((round, tx));
-                    CertifyAction::Fetch(vec![payload])
+                    CertifyAction::Fetch
                 }
             }
         };
@@ -942,7 +962,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> CertifiableAutomaton for Simple
                 let pre_res = self.preverify_block_with_storage(&raw).await;
                 if let Err(ref e) = pre_res {
                     if e.starts_with("storage committer") {
-                        return rx;
+                        return;
                     }
                 }
                 let ok = pre_res.is_ok() && {
@@ -951,28 +971,32 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> CertifiableAutomaton for Simple
                         .is_ok()
                 };
                 if ok && !self.sync_registered_blocks().await {
-                    return rx;
+                    return;
                 }
                 tx.send_lossy(ok);
                 if ok {
-                    if let Some(worker) = &mut self.prebuild_tx {
-                        let _ = worker.try_send((round.epoch().get(), round.view().get(), payload));
-                    }
+                    self.schedule_prebuild(round.epoch(), round.view(), payload);
                 }
             }
-            CertifyAction::Fetch(request_digests) => {
+            CertifyAction::Fetch => {
                 // Block body or parent chain is not verified locally yet: keep `certify` pending
-                // (never return `false` on missing data) and fetch the missing block(s) first.
-                for d in request_digests {
-                    self.send_backfill(
-                        Recipients::All,
-                        &BackfillMessage::RequestBlock {
-                            digest: ByteArray::new(digest_bytes(&d)),
-                        },
-                    );
-                }
+                // (never return `false` on missing data) and fetch what is missing.
+                let leader = {
+                    let st = self.state.lock().unwrap();
+                    st.leader_of(round.epoch().get(), round.view().get())
+                };
+                self.fetch_block(payload, leader, admission::BLOCK_FETCH_GRACE);
             }
         }
+    }
+}
+
+impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> CertifiableAutomaton for SimplexAutomaton<S> {
+    async fn certify(&mut self, round: Round, payload: Self::Digest) -> oneshot::Receiver<bool> {
+        let (tx, rx) = oneshot::channel();
+        let this = self.clone();
+        self.run(async move { this.certify_for(round, payload, tx).await })
+            .await;
         rx
     }
 }
@@ -982,13 +1006,22 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Relay for SimplexAutomaton<S> {
     type PublicKey = MlDsa65PublicKey;
     type Plan = Plan<MlDsa65PublicKey>;
 
-    fn broadcast(&mut self, payload: Self::Digest, _plan: Self::Plan) -> Feedback {
+    fn broadcast(&mut self, payload: Self::Digest, plan: Self::Plan) -> Feedback {
+        if !matches!(plan, Plan::Forward { .. })
+            && *self.announced.lock().unwrap() == Some(payload)
+        {
+            return Feedback::Ok;
+        }
         let block = {
             let st = self.state.lock().unwrap();
             st.get_known_block(&payload)
         };
-        if let Some(block) = block {
-            self.announce_proposal_or_block(block);
+        match (block, plan) {
+            (None, _) => {}
+            (Some(block), Plan::Forward { recipients, .. }) => {
+                self.send_backfill(recipients, &BackfillMessage::AnnounceBlock { block });
+            }
+            (Some(block), _) => self.announce_proposal_or_block(block),
         }
         Feedback::Ok
     }
@@ -998,6 +1031,18 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Reporter for SimplexAutomaton<S
     type Activity = Activity<MlDsa65SimplexScheme, Sha256Digest>;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
+        // A certificate for a view lets consensus enter the next one.
+        let certified = match &activity {
+            Activity::Notarization(n) | Activity::Certification(n) => Some(n.proposal.round),
+            Activity::Nullification(n) => Some(n.round),
+            Activity::Finalization(f) => Some(f.proposal.round),
+            _ => None,
+        };
+        if let Some(round) = certified {
+            let next = round.view().get().saturating_add(1);
+            let mut st = self.state.lock().unwrap();
+            st.enter_view(round.epoch().get(), next);
+        }
         match &activity {
             Activity::Finalization(fin) => {
                 let epoch = fin.proposal.round.epoch().get();
@@ -1020,12 +1065,8 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Reporter for SimplexAutomaton<S
                     }
                 };
                 if let Some(d) = missing {
-                    self.send_backfill(
-                        Recipients::All,
-                        &BackfillMessage::RequestBlock {
-                            digest: ByteArray::new(digest_bytes(&d)),
-                        },
-                    );
+                    let leader = self.state.lock().unwrap().leader_of(epoch, view);
+                    self.fetch_block(d, leader, admission::BLOCK_FETCH_GRACE);
                 }
             }
             Activity::ConflictingNotarize(_)

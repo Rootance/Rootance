@@ -104,12 +104,10 @@ pub const MAX_BACKFILL_MSG_BYTES: usize = 4 * 1024 * 1024;
 /// the QMDB archive).
 pub const MAX_FINALIZED_LOG_ENTRIES: usize = 512;
 
-/// Upper bound on not-yet-verified blocks buffered from `CH_BACKFILL` peers.
-pub const MAX_RECEIVED_RAW_BLOCKS: usize = 1_024;
-
 /// Upper bound on pending transactions buffered in the local validator mempool (`RFC-004` §8).
 pub const MAX_MEMPOOL_TXS: usize = 16_384;
 
+mod admission;
 mod automaton;
 mod backfill;
 pub use backfill::*;
@@ -1111,8 +1109,17 @@ pub struct ConsensusState {
     snapshots: BTreeMap<Sha256Digest, BlockAnchorMeta>,
     /// Verified block cache keyed by [`SimplexBlock::digest`].
     verified_blocks: BTreeMap<Sha256Digest, CachedBlock>,
-    /// Raw blocks received over `CH_BACKFILL` awaiting verification or parent resolution.
+    /// Raw blocks received over `CH_BACKFILL` awaiting verification or parent resolution. Only
+    /// blocks that pass [`Self::admit_block`] get here.
     received_raw: BTreeMap<Sha256Digest, SimplexBlock>,
+    /// The view consensus is in, as far as its reports show.
+    current_view: u64,
+    /// Blocks admitted for each view from the one before `current_view` on.
+    announced_blocks: BTreeMap<u64, Vec<Sha256Digest>>,
+    /// Blocks being assembled or executed right now, so there is no need to ask peers for them.
+    blocks_in_progress: BTreeSet<Sha256Digest>,
+    /// Missing blocks that a [`SimplexAutomaton::fetch_block`] task is asking peers for.
+    fetching: BTreeSet<Sha256Digest>,
     /// Pending `Automaton::verify` requests waiting for a block digest to arrive on `CH_BACKFILL`.
     pending_verifies: BTreeMap<Sha256Digest, Vec<PendingVerify>>,
     /// Pending `Automaton::verify` requests whose block arrived before its parent was verified.
@@ -1295,6 +1302,10 @@ impl ConsensusState {
             snapshots,
             verified_blocks: BTreeMap::new(),
             received_raw: BTreeMap::new(),
+            current_view: 0,
+            announced_blocks: BTreeMap::new(),
+            blocks_in_progress: BTreeSet::new(),
+            fetching: BTreeSet::new(),
             pending_verifies: BTreeMap::new(),
             waiting_on_parent: BTreeMap::new(),
             pending_certifies: BTreeMap::new(),
@@ -1641,18 +1652,7 @@ impl ConsensusState {
     /// leader for `(epoch, view)` (`RFC-004` §6.3).
     pub fn is_local_round_robin_leader(&self, epoch: u64, view: u64) -> Option<MlDsa65PublicKey> {
         let my_pk = self.scheme.signing_key()?.public_key();
-        let participants = self.scheme.participants();
-        if participants.is_empty() {
-            return None;
-        }
-        let elector =
-            <RoundRobin<Sha256> as ElectorConfig<MlDsa65SimplexScheme>>::build(
-                RoundRobin::<Sha256>::default(),
-                participants,
-            );
-        let leader_idx = elector.elect(Round::new(Epoch::new(epoch), View::new(view)), ());
-        let elected_pk = participants.get(usize::from(leader_idx))?;
-        (elected_pk == &my_pk).then_some(my_pk)
+        (self.leader_of(epoch, view)? == my_pk).then_some(my_pk)
     }
 
     /// Exports a full `ChainLedgerSnapshot` on demand for explicit checkpointing/tests (`MT-01`).
@@ -2015,6 +2015,7 @@ impl ConsensusState {
     /// including immediately after a cold restart with an empty live tip.
     pub fn set_validator_epoch(&mut self, epoch: u64) {
         self.validator_epoch = Some(epoch);
+        self.current_view = 0;
     }
 
     /// Returns the strictly sorted L1 Simplex validator public keys (`1,952 B` each) for building
@@ -2090,7 +2091,11 @@ pub struct SimplexAutomaton<S: P2pSender<PublicKey = MlDsa65PublicKey>> {
     pace_proposals: bool,
     pub(crate) prebuilt_next: Arc<Mutex<Option<PrebuiltNextProposal>>>,
     prebuilt_hits: Arc<std::sync::atomic::AtomicU64>,
-    prebuild_tx: Option<futures::channel::mpsc::Sender<(u64, u64, Sha256Digest)>>,
+    prebuild_tx: Option<Arc<Mutex<futures::channel::mpsc::Sender<(u64, u64, Sha256Digest)>>>>,
+    /// Runs proposals, verifications and block fetches outside the consensus voter's loop.
+    background: Option<admission::Background>,
+    /// Our latest proposal that peers have already been sent.
+    announced: Arc<Mutex<Option<Sha256Digest>>>,
 }
 
 /// Tuning parameters for a QTN Commonware `simplex` L1 validator engine.
@@ -2149,7 +2154,9 @@ where
     RR: P2pReceiver<PublicKey = MlDsa65PublicKey>,
     SB: P2pSender<PublicKey = MlDsa65PublicKey>,
 {
-    let automaton = automaton.with_prebuild_worker(context.child("prebuild"));
+    let automaton = automaton
+        .with_background(context.child("automaton"))
+        .with_prebuild_worker(context.child("prebuild"));
     let cfg = simplex::Config {
         scheme,
         elector: RoundRobin::<Sha256>::default(),
@@ -2177,7 +2184,9 @@ where
         fetch_timeout: NonZeroDuration::new(timing.fetch_timeout)
             .expect("fetch_timeout must be non-zero"),
         fetch_retry_delay: Duration::from_millis(100),
-        forward: ForwardPolicy::SilentLeader,
+        // A validator that lacks a certified block asks for it (`fetch_block`). Forwarding would
+        // have every validator send the next leader a copy.
+        forward: ForwardPolicy::Disabled,
     };
     let engine = simplex::Engine::new(context, cfg);
     engine.start(votes, certs, resolver)

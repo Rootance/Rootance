@@ -432,7 +432,7 @@ fn idle_leader_wakes_and_rejects_stale_empty_prebuild() {
             })
         }));
         let (refresh, mut requested) = futures::channel::mpsc::channel(1);
-        auto.prebuild_tx = Some(refresh);
+        auto.prebuild_tx = Some(Arc::new(Mutex::new(refresh)));
         assert!(
             auto.prebuild_next_leader_proposal(0, view - 1, genesis)
                 .await

@@ -76,6 +76,7 @@ where
     S: P2pSender<PublicKey = MlDsa65PublicKey>,
     R: P2pReceiver<PublicKey = MlDsa65PublicKey>,
 {
+    let automaton = automaton.with_background(context.child("fetch"));
     let in_flight_sync_peers: Arc<Mutex<BTreeSet<MlDsa65PublicKey>>> =
         Arc::new(Mutex::new(BTreeSet::new()));
     let pending_assemblies: Arc<Mutex<BTreeSet<(u64, u64)>>> =
@@ -109,29 +110,26 @@ where
             };
             match msg {
                 BackfillMessage::AnnounceBlock { block } => {
-                    let should_preverify = {
-                        let st = automaton.state.lock().unwrap();
-                        let tip_h = st.canonical_chain.height;
-                        let digest = block.digest();
-                        let valid_proposer = MlDsa65PublicKey::from_bytes(*block.proposer_pk)
-                            .ok()
-                            .is_some_and(|pk| {
-                                st.scheme.participants().iter().any(|p| p == &pk)
-                                    && block.proposer_account == st.proposer_account_for(&pk)
-                            });
-                        let within_capacity = st.received_raw.contains_key(&digest)
-                            || st.received_raw.len() < MAX_RECEIVED_RAW_BLOCKS;
-                        valid_proposer
-                            && within_capacity
-                            && block.height > tip_h
-                            && block.height <= tip_h.saturating_add(MAX_BACKWARD_WALK_BLOCKS)
+                    let digest = block.digest();
+                    let refused = {
+                        let mut st = automaton.state.lock().unwrap();
+                        if st.admit_block(&sender_pk, &block) {
+                            st.blocks_in_progress.insert(digest);
+                            None
+                        } else {
+                            let from = st.sync_if_far_behind(block.height, &block.parent_digest);
+                            Some(from.map(|h| (h, st.pick_sync_peers(Some(&sender_pk)))))
+                        }
                     };
-                    if should_preverify {
-                        automaton.preverify_ready_chain(&block).await;
+                    if let Some(req_fin) = refused {
+                        automaton.run_network_actions(&sender_pk, Vec::new(), req_fin);
+                        continue;
                     }
+                    automaton.preverify_ready_chain(&block).await;
                     let (req_blocks, req_fin) = {
                         let mut st = automaton.state.lock().unwrap();
                         let actions = st.ingest_received_block(block);
+                        st.blocks_in_progress.remove(&digest);
                         automaton.push_commits(actions.committed);
                         let req_fin = actions
                             .request_finalized_from
@@ -315,26 +313,16 @@ where
                 BackfillMessage::AnnounceCompactProposal { proposal } => {
                     // Non-blocking `CompactProposal` assembly (`RFC-004` §6.2):
                     // NEVER `.await` missing micro-batches inside the `CH_BACKFILL` receive loop!
-                    let (check_res, participants, batch_store_arc) = {
-                        let st = automaton.state.lock().unwrap();
-                        let tip_h = st.canonical_chain.height;
+                    let digest = Sha256Digest::from(proposal.header.simplex_digest());
+                    let (participants, batch_store_arc) = {
+                        let mut st = automaton.state.lock().unwrap();
+                        if !st.admit_compact_proposal(&sender_pk, &proposal.header) {
+                            continue;
+                        }
                         let parts: Vec<MlDsa65PublicKey> =
                             st.scheme.participants().iter().cloned().collect();
-                        let prop_idx = proposal.header.proposer_validator_idx as usize;
-                        let valid_proposer = parts.get(prop_idx).is_some_and(|pk| {
-                            pk == &sender_pk
-                                && proposal.header.proposer_account == st.proposer_account_for(pk)
-                        });
-                        let ok_window = valid_proposer
-                            && st.received_raw.len() < MAX_RECEIVED_RAW_BLOCKS
-                            && proposal.header.height > tip_h
-                            && proposal.header.height
-                                <= tip_h.saturating_add(MAX_BACKWARD_WALK_BLOCKS);
-                        (ok_window, parts, Arc::clone(&st.batch_store))
+                        (parts, Arc::clone(&st.batch_store))
                     };
-                    if !check_res {
-                        continue;
-                    }
                     let attempt = {
                         let bs = batch_store_arc.lock().unwrap();
                         proposal.try_assemble_block(&bs, &participants)
@@ -342,11 +330,18 @@ where
                     match attempt {
                         Ok(Ok(block)) => {
                             automaton
+                                .state
+                                .lock()
+                                .unwrap()
+                                .blocks_in_progress
+                                .insert(digest);
+                            automaton
                                 .preverify_ready_chain_with_envelope(&block, true)
                                 .await;
                             let (req_blocks, req_fin) = {
                                 let mut st = automaton.state.lock().unwrap();
                                 let actions = st.ingest_verified_compact_block(block);
+                                st.blocks_in_progress.remove(&digest);
                                 automaton.push_commits(actions.committed);
                                 let req_fin = actions
                                     .request_finalized_from
@@ -372,6 +367,12 @@ where
                             if !admitted {
                                 continue;
                             }
+                            automaton
+                                .state
+                                .lock()
+                                .unwrap()
+                                .blocks_in_progress
+                                .insert(digest);
                             let auto = automaton.clone();
                             let pa_arc = Arc::clone(&pending_assemblies);
                             let timer_ctx = inner_ctx.child("batch_pull");
@@ -448,6 +449,7 @@ where
                                     auto.release_approvals().await;
                                     auto.run_network_actions(&proposer_peer, req_blocks, req_fin);
                                 }
+                                auto.state.lock().unwrap().blocks_in_progress.remove(&digest);
                             }));
                         }
                         Err(_) => {}

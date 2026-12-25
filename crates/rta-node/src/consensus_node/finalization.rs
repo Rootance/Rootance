@@ -373,22 +373,11 @@ impl ConsensusState {
             return BackfillActions::default();
         }
         // Too far ahead to walk back one parent at a time: catch up with finalized batches.
-        if block.height > tip_height.saturating_add(MAX_BACKWARD_WALK_BLOCKS)
-            && !self
-                .snapshots
-                .contains_key(&Sha256Digest::from(*block.parent_digest))
-        {
-            self.highest_announced_height = self.highest_announced_height.max(block.height);
+        if !self.within_backfill_window(block.height, &block.parent_digest) {
             return BackfillActions {
-                request_finalized_from: self.next_sync_request(),
+                request_finalized_from: self.sync_if_far_behind(block.height, &block.parent_digest),
                 ..BackfillActions::default()
             };
-        }
-        // Unverified peer blocks are buffered only up to a bound.
-        if !self.received_raw.contains_key(&digest)
-            && self.received_raw.len() >= MAX_RECEIVED_RAW_BLOCKS
-        {
-            return BackfillActions::default();
         }
         match self.received_raw.entry(digest) {
             std::collections::btree_map::Entry::Vacant(e) => {
@@ -424,21 +413,11 @@ impl ConsensusState {
         if block.height <= tip_height {
             return BackfillActions::default();
         }
-        if block.height > tip_height.saturating_add(MAX_BACKWARD_WALK_BLOCKS)
-            && !self
-                .snapshots
-                .contains_key(&Sha256Digest::from(*block.parent_digest))
-        {
-            self.highest_announced_height = self.highest_announced_height.max(block.height);
+        if !self.within_backfill_window(block.height, &block.parent_digest) {
             return BackfillActions {
-                request_finalized_from: self.next_sync_request(),
+                request_finalized_from: self.sync_if_far_behind(block.height, &block.parent_digest),
                 ..BackfillActions::default()
             };
-        }
-        if !self.received_raw.contains_key(&digest)
-            && self.received_raw.len() >= MAX_RECEIVED_RAW_BLOCKS
-        {
-            return BackfillActions::default();
         }
         self.received_raw.insert(digest, block);
         BackfillActions {
@@ -490,7 +469,8 @@ impl ConsensusState {
     }
 
     /// Verifies the buffered blocks in `queue` whose parents are known, answering their pending
-    /// verify / certify requests and cascading to their children. Returns the missing digests to fetch.
+    /// verify / certify requests and cascading to their children. Returns the missing digests that
+    /// consensus needs.
     /// With storage attached, approvals wait for `SimplexAutomaton::release_approvals`.
     pub(super) fn cascade(&mut self, mut queue: VecDeque<Sha256Digest>) -> Vec<Sha256Digest> {
         let mut missing_parents = Vec::new();
@@ -523,10 +503,17 @@ impl ConsensusState {
             }
             let parent_d = Sha256Digest::from(*raw.parent_digest);
             if !self.snapshots.contains_key(&parent_d) {
-                missing_parents.push(parent_d);
                 if let Some(waiters) = self.pending_verifies.remove(&d) {
-                    for pv in waiters {
-                        self.waiting_on_parent.entry(parent_d).or_default().push((d, pv));
+                    for (ctx, tx) in waiters {
+                        if ctx.parent.1 == parent_d {
+                            self.waiting_on_parent
+                                .entry(parent_d)
+                                .or_default()
+                                .push((d, (ctx, tx)));
+                        } else {
+                            // Not built on the certified parent, so never go looking for its own.
+                            tx.send_lossy(false);
+                        }
                     }
                 }
                 if let Some(waiters) = self.pending_certifies.remove(&d) {
@@ -537,6 +524,8 @@ impl ConsensusState {
                             .push((d, pc));
                     }
                 }
+                // Only consensus makes an ancestor worth fetching, not an announcement.
+                missing_parents.extend(self.awaited_missing(parent_d));
                 continue;
             }
 
@@ -862,6 +851,7 @@ impl ConsensusState {
             self.tip_digest = tip_digest;
             self.tip_epoch = last_entry.epoch;
             self.tip_view = last_entry.view;
+            self.enter_view(last_entry.epoch, last_entry.view.saturating_add(1));
             self.prune_after_finalization(tip_digest, tip_height);
             self.publish_beacon_tip();
         }

@@ -1,0 +1,301 @@
+//! Which peer blocks a validator executes and keeps before they are finalized, and how it asks
+//! for the ones it is missing.
+
+use super::*;
+
+/// How far ahead of our own view a leader may be when it announces a block.
+const MAX_ANNOUNCED_VIEWS_AHEAD: u64 = 8;
+
+/// Different blocks accepted from one leader for one view. A leader that restarts within its view
+/// can announce a second one.
+const MAX_ANNOUNCED_BLOCKS_PER_VIEW: usize = 2;
+
+/// How long a missing block may still arrive by itself before we ask for it.
+pub(super) const BLOCK_FETCH_GRACE: Duration = Duration::from_millis(100);
+
+/// Pause before asking other peers. It doubles up to [`BLOCK_FETCH_MAX_RETRY`].
+const BLOCK_FETCH_RETRY: Duration = Duration::from_millis(500);
+const BLOCK_FETCH_MAX_RETRY: Duration = Duration::from_secs(4);
+
+/// How often to look again at a block that is being assembled or executed.
+const BLOCK_IN_PROGRESS_POLL: Duration = Duration::from_millis(25);
+
+type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Runs work outside the task that asked for it.
+#[derive(Clone)]
+pub(super) struct Background {
+    spawn: Arc<dyn Fn(Task) + Send + Sync>,
+    sleep: Arc<dyn Fn(Duration) -> Task + Send + Sync>,
+}
+
+impl Background {
+    pub(super) fn new(context: impl Spawner + Clock) -> Self {
+        let context = Arc::new(context);
+        let timer = Arc::clone(&context);
+        Self {
+            spawn: Arc::new(move |task| {
+                context.child("task").spawn(move |_| task);
+            }),
+            sleep: Arc::new(move |duration| Box::pin(timer.sleep(duration))),
+        }
+    }
+
+    pub(super) fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) {
+        (self.spawn)(Box::pin(work));
+    }
+}
+
+impl ConsensusState {
+    /// The leader that Commonware's `RoundRobin::<Sha256>` elects for `(epoch, view)`.
+    pub(super) fn leader_of(&self, epoch: u64, view: u64) -> Option<MlDsa65PublicKey> {
+        let participants = self.scheme.participants();
+        if participants.is_empty() {
+            return None;
+        }
+        let elector = <RoundRobin<Sha256> as ElectorConfig<MlDsa65SimplexScheme>>::build(
+            RoundRobin::<Sha256>::default(),
+            participants,
+        );
+        let leader = elector.elect(Round::new(Epoch::new(epoch), View::new(view)), ());
+        participants.get(usize::from(leader)).cloned()
+    }
+
+    /// Follows the consensus view, and drops announced blocks of past views that nobody needs.
+    pub(super) fn enter_view(&mut self, epoch: u64, view: u64) {
+        if epoch != self.active_simplex_epoch() || view <= self.current_view {
+            return;
+        }
+        self.current_view = view;
+        // The block of the view just left may still be on its way to being certified.
+        let oldest = view.saturating_sub(1);
+        self.announced_blocks = self.announced_blocks.split_off(&oldest);
+        let awaited = self.awaited_blocks();
+        self.received_raw.retain(|d, b| {
+            b.view >= oldest || self.verified_blocks.contains_key(d) || awaited.contains(d)
+        });
+    }
+
+    /// Every block that consensus is waiting for, with all unverified ancestors known so far.
+    fn awaited_blocks(&self) -> BTreeSet<Sha256Digest> {
+        let mut roots = Vec::new();
+        for (d, waiters) in &self.pending_verifies {
+            for (ctx, _) in waiters.iter().filter(|(_, tx)| !tx.is_closed()) {
+                roots.extend([*d, ctx.parent.1]);
+            }
+        }
+        for (parent, waiters) in &self.waiting_on_parent {
+            for (d, _) in waiters.iter().filter(|(_, (_, tx))| !tx.is_closed()) {
+                roots.extend([*d, *parent]);
+            }
+        }
+        for (d, waiters) in &self.pending_certifies {
+            if waiters.iter().any(|(_, tx)| !tx.is_closed()) {
+                roots.push(*d);
+            }
+        }
+        for (parent, waiters) in &self.waiting_certifies_on_parent {
+            for (d, _) in waiters.iter().filter(|(_, (_, tx))| !tx.is_closed()) {
+                roots.extend([*d, *parent]);
+            }
+        }
+        // The newest finalization also commits every older one.
+        let newest = self
+            .deferred_finalizations
+            .iter()
+            .max_by_key(|(epoch, view, ..)| (*epoch, *view));
+        roots.extend(newest.map(|(_, _, d, _)| *d));
+
+        let mut awaited = BTreeSet::new();
+        for mut d in roots {
+            while !self.snapshots.contains_key(&d) && awaited.insert(d) {
+                let Some(block) = self.received_raw.get(&d) else {
+                    break;
+                };
+                d = Sha256Digest::from(*block.parent_digest);
+            }
+        }
+        awaited
+    }
+
+    /// The first block we do not have on the way from `digest` back to a verified one.
+    fn first_missing(&self, digest: Sha256Digest) -> Option<Sha256Digest> {
+        let mut d = digest;
+        while !self.snapshots.contains_key(&d) {
+            let Some(block) = self.received_raw.get(&d) else {
+                return Some(d);
+            };
+            d = Sha256Digest::from(*block.parent_digest);
+        }
+        None
+    }
+
+    /// The missing ancestor to fetch for `digest`, if consensus needs it.
+    pub(super) fn awaited_missing(&self, digest: Sha256Digest) -> Option<Sha256Digest> {
+        self.first_missing(digest)
+            .filter(|d| self.awaited_blocks().contains(d))
+    }
+
+    /// Decides whether to execute and keep a block that `sender` sent us.
+    ///
+    /// Blocks are unsigned, so anyone can make them up in another validator's name. We take one
+    /// only if consensus is waiting for exactly this digest, or if the leader of its view
+    /// announces it, within [`MAX_ANNOUNCED_VIEWS_AHEAD`] and [`MAX_ANNOUNCED_BLOCKS_PER_VIEW`].
+    /// Awaited blocks have no limit: refusing one would stop this validator.
+    pub(super) fn admit_block(&mut self, sender: &MlDsa65PublicKey, block: &SimplexBlock) -> bool {
+        let Ok(proposer) = MlDsa65PublicKey::from_bytes(*block.proposer_pk) else {
+            return false;
+        };
+        let digest = block.digest();
+        self.within_backfill_window(block.height, &block.parent_digest)
+            && block.proposer_account == self.proposer_account_for(&proposer)
+            && (self.awaited_blocks().contains(&digest)
+                || (&proposer == sender && self.may_announce(sender, block.epoch, block.view, digest)))
+            // The digest covers only the header. Under an awaited digest, a made-up body would
+            // get the honest proposal rejected.
+            && block
+                .verify_envelope(&self.scheme, &self.template.chain_id, false)
+                .is_ok()
+            && self.note_announced(block.view, digest)
+    }
+
+    /// Same as [`Self::admit_block`] for a compact proposal, which only its proposer may send.
+    pub(super) fn admit_compact_proposal(
+        &mut self,
+        sender: &MlDsa65PublicKey,
+        header: &SimplexHeader,
+    ) -> bool {
+        let digest = Sha256Digest::from(header.simplex_digest());
+        self.scheme
+            .participants()
+            .get(header.proposer_validator_idx as usize)
+            == Some(sender)
+            && header.proposer_account == self.proposer_account_for(sender)
+            && self.within_backfill_window(header.height, &header.parent_digest)
+            && (self.awaited_blocks().contains(&digest)
+                || self.may_announce(sender, header.epoch, header.view, digest))
+            && self.note_announced(header.view, digest)
+    }
+
+    pub(super) fn within_backfill_window(&self, height: u64, parent_digest: &[u8; 32]) -> bool {
+        let tip = self.canonical_chain.height;
+        height > tip
+            && (height <= tip.saturating_add(MAX_BACKWARD_WALK_BLOCKS)
+                || self.snapshots.contains_key(&Sha256Digest::from(*parent_digest)))
+    }
+
+    fn may_announce(
+        &self,
+        sender: &MlDsa65PublicKey,
+        epoch: u64,
+        view: u64,
+        digest: Sha256Digest,
+    ) -> bool {
+        let views = self.current_view.saturating_sub(1)
+            ..=self.current_view.saturating_add(MAX_ANNOUNCED_VIEWS_AHEAD);
+        epoch == self.active_simplex_epoch()
+            && views.contains(&view)
+            && self.leader_of(epoch, view).as_ref() == Some(sender)
+            && self
+                .announced_blocks
+                .get(&view)
+                .is_none_or(|seen| seen.len() < MAX_ANNOUNCED_BLOCKS_PER_VIEW && !seen.contains(&digest))
+    }
+
+    /// Records an admitted block, so that announcing it again changes nothing.
+    fn note_announced(&mut self, view: u64, digest: Sha256Digest) -> bool {
+        if view.saturating_add(1) >= self.current_view {
+            let seen = self.announced_blocks.entry(view).or_default();
+            if !seen.contains(&digest) {
+                seen.push(digest);
+            }
+        }
+        true
+    }
+
+    /// A block too far above our tip to walk back to means that we fell behind: returns the
+    /// height to catch up from with finalized batches.
+    pub(super) fn sync_if_far_behind(
+        &mut self,
+        height: u64,
+        parent_digest: &[u8; 32],
+    ) -> Option<u64> {
+        if height <= self.canonical_chain.height
+            || self.within_backfill_window(height, parent_digest)
+        {
+            return None;
+        }
+        self.highest_announced_height = self.highest_announced_height.max(height);
+        self.next_sync_request()
+    }
+}
+
+impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
+    /// Fetches the block that `digest` is waiting for, unless it arrives by itself within `grace`.
+    ///
+    /// Asks `holder` first and a few other peers later: every answer is a whole block, so asking
+    /// everyone brings one copy per validator. Stops once the block is here or nobody needs it.
+    pub(super) fn fetch_block(
+        &self,
+        digest: Sha256Digest,
+        holder: Option<MlDsa65PublicKey>,
+        grace: Duration,
+    ) {
+        let (missing, mut holder) = {
+            let mut st = self.state.lock().unwrap();
+            let Some(missing) = st.awaited_missing(digest) else {
+                return;
+            };
+            if self.background.is_some() && !st.fetching.insert(missing) {
+                return;
+            }
+            let own = st.scheme.signing_key().map(|sk| sk.public_key());
+            // `holder` is known to have `digest`, not its ancestors.
+            (missing, holder.filter(|h| missing == digest && Some(h) != own.as_ref()))
+        };
+        let Some(background) = self.background.clone() else {
+            let targets = match holder {
+                Some(holder) => vec![holder],
+                None => self.state.lock().unwrap().pick_sync_peers(None),
+            };
+            self.request_block(missing, targets);
+            return;
+        };
+        let this = self.clone();
+        let sleep = Arc::clone(&background.sleep);
+        background.spawn(async move {
+            let mut wait = grace;
+            let mut retry = BLOCK_FETCH_RETRY;
+            loop {
+                sleep(wait).await;
+                let targets = {
+                    let mut st = this.state.lock().unwrap();
+                    if st.awaited_missing(missing) != Some(missing) {
+                        st.fetching.remove(&missing);
+                        return;
+                    }
+                    if st.blocks_in_progress.contains(&missing) {
+                        wait = BLOCK_IN_PROGRESS_POLL;
+                        continue;
+                    }
+                    match holder.take() {
+                        Some(holder) => vec![holder],
+                        None => st.pick_sync_peers(None),
+                    }
+                };
+                this.request_block(missing, targets);
+                wait = retry;
+                retry = (retry * 2).min(BLOCK_FETCH_MAX_RETRY);
+            }
+        });
+    }
+
+    fn request_block(&self, digest: Sha256Digest, targets: Vec<MlDsa65PublicKey>) {
+        self.send_backfill(
+            Recipients::Some(targets),
+            &BackfillMessage::RequestBlock {
+                digest: ByteArray::new(digest_bytes(&digest)),
+            },
+        );
+    }
+}

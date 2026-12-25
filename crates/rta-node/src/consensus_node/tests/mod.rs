@@ -259,6 +259,7 @@ fn finalization_certificate(
         .unwrap()
 }
 
+mod admission;
 mod backfill;
 mod batches;
 mod beacon;

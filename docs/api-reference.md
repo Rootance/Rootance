@@ -602,6 +602,8 @@ vetkd-ibe-ciphertext = {
 ; from the validator's zstd-compressed ColdCanonicalArchive + PrunableAuthArchive); certificate_hex finalizes certified_digest_hex.
 ; Validator-to-validator P2P channels: CH_BACKFILL (3) carries AnnounceBlock, RequestBlock, RequestFinalized, FinalizedBatch
 ; (hot certified or cold LandmarkAnchored), and AnnounceCompactProposal (~1.35 KB slice-referenced proposal);
+; blocks are unsigned, so a validator takes one only from the leader of its view (at most 2 per view) or while its own
+; consensus waits for that digest, and asks the leader before other peers for a missing one;
 ; CH_MEMPOOL_BATCH (9) carries primary 50 ms / backup 250 ms silent-dedup MicroBatch dissemination;
 ; CH_LANDMARK_WOTS (10) carries LandmarkWotsShare and 58-query FinalityAggregateAir StarkReady broadcasts.
 ; Optional signed PublicGenesis key 10 is [epoch: uint, validator_roots: [1* bstr .size 32]] in validator PK order.

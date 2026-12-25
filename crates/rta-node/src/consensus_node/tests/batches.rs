@@ -396,15 +396,12 @@ fn wave_l1_4_primary_backup_silent_dedup_failover_ghost_batch_and_prebuilt_propo
             })
             .unwrap();
         if leader3_idx != leader2_idx {
-            automatons[leader2_idx].send_backfill(
-                Recipients::One(participants[leader3_idx].clone()),
-                &BackfillMessage::AnnounceBlock { block: blk1.clone() },
-            );
-            automatons[leader2_idx].send_backfill(
-                Recipients::One(participants[leader3_idx].clone()),
-                &BackfillMessage::AnnounceBlock { block: blk2.clone() },
-            );
-            context.sleep(Duration::from_millis(30)).await;
+            // Whatever `leader3` could not assemble, it fetches once consensus certifies Block #2.
+            let certified = automatons[leader3_idx]
+                .clone()
+                .certify(Round::new(Epoch::new(0), View::new(2)), d2)
+                .await;
+            assert!(certified.await.unwrap());
         }
         assert!(
             automatons[leader3_idx]

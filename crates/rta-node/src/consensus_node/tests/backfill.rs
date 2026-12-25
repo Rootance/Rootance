@@ -129,8 +129,13 @@ fn lagging_validator_catches_up_from_archived_finalized_batches() {
 
         // A validator 70 blocks behind asks for finalized batches instead of walking 70
         // parents back, with one outstanding request at a time; a block within the walk
-        // range is buffered and its parent requested.
+        // range is buffered, and its parent requested once consensus needs the block.
         let mut lagging = ConsensusState::new(template.clone(), schemes[3].clone());
+        let (certify, _certified) = oneshot::channel();
+        let round = Round::new(Epoch::new(0), View::new(entry(3).view));
+        lagging
+            .pending_certifies
+            .insert(entry(3).digest, vec![(round, certify)]);
         let near = lagging.ingest_received_block(entry(3).simplex_block);
         assert_eq!(near.request_blocks, vec![entry(2).digest]);
         assert_eq!(near.request_finalized_from, None);
