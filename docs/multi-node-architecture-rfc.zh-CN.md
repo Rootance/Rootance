@@ -239,6 +239,7 @@ flowchart TB
 将单体 `rta-core` 按信任边界拆分为三个独立二进制进程：
 
 1. **`rta-validator`（L1 共识）**
+   - 如果乱序到达的交易占满单个发送者的额度，验证者会在该账户补交下一笔可执行交易时，优先移除该账户 nonce 最高的待处理交易。账户和全局上限保持不变。
    - 运行 Commonware `simplex`（对 `~460 B` `SimplexHeader::simplex_digest()` 投票、`1,024` 笔/块单遍三态 `MapSavepoint` 过滤、`RoundRobin` 下一任 Leader 投票空窗期预构建 `PrebuiltNextProposal`）+ `chain_kernel` + 四支柱 `StorageEngine`；
    - 内存仅保留最近的终局块（最多 `512` 个且不超过 `256 MiB`）、最多 `16,384` 笔的交易池（总计不超过 `64 MiB`，每个发送者约 `1 MiB`）、`<= 64 MiB` 的 `VerifiedBatchStore`，以及地标记录的小型索引；分离见证后的紧凑规范块归档于 `ColdCanonicalArchive`，最近 24 小时热窗口终局证书与见证包存放于 `PrunableAuthArchive`，每 30 槽生成的永久地标锚点 `L1LandmarkRecord`（在 `CH_LANDMARK_WOTS` 后台异步升级为 58-query Proven Johnson-Bound `FinalityAggregateAir` STARK）存放于 `LandmarkAnchorStore`。落后验证者可跨越热证书区间与 `> 24h` 已裁剪冷区间（`BatchFinalityAuth::LandmarkAnchored` + 无见证 `replay_canonical_block`）平滑追块，零死锁；
    - 启用可选的 WOTS 聚合时，每个验证者通过 `QTN_LANDMARK_WOTS_SEED` 读取独立的 32 字节十六进制种子。签署创世文件前，各验证者运行 `rta-validator --print-pubkey --peers <完整名单> --epoch <纪元>`，按 `validator_index` 升序将公开的 `wots_epoch_root_hex` 写入 `PublicGenesis` 的可选 CBOR 键 10，格式为 `[epoch, [root, ...]]`，每个根编码为 32 字节。验证者和委员会的创世投票均覆盖此字段，节点启动时核对本地根。种子仅在本机保存，每个网络和纪元独立使用。未配置根、纪元不匹配或槽位耗尽时，节点保留 ML-DSA 法定人数证书。备用证明者在 5 秒后可接手聚合。

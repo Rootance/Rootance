@@ -1569,13 +1569,7 @@ impl ConsensusState {
         }
         let is_priority =
             entry.tx.payload.is_emergency() || entry.tx.payload.is_governance_reveal();
-        let (digest, tx) = (entry.digest, entry.tx.clone());
-        self.mempool.push(entry)?;
-        self.mempool_seen.insert(digest);
-        if self.micro_batch_outbox.len() >= MAX_MEMPOOL_TXS {
-            self.micro_batch_outbox.pop_front();
-        }
-        self.micro_batch_outbox.push_back(tx);
+        self.push_pending_tx(entry, true)?;
         self.mempool_revision = self.mempool_revision.wrapping_add(1);
         if is_priority {
             self.emergency_mempool_revision = self.emergency_mempool_revision.wrapping_add(1);
@@ -1615,12 +1609,10 @@ impl ConsensusState {
             }
             let is_priority =
                 entry.tx.payload.is_emergency() || entry.tx.payload.is_governance_reveal();
-            let digest = entry.digest;
-            if self.mempool.push(entry).is_err() {
+            if self.push_pending_tx(entry, false).is_err() {
                 continue;
             }
             saw_priority |= is_priority;
-            self.mempool_seen.insert(digest);
             added += 1;
         }
         if added != 0 {

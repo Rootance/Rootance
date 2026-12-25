@@ -131,8 +131,15 @@ fn lagging_validator_catches_up_from_archived_finalized_batches() {
         // parents back, with one outstanding request at a time; a block within the walk
         // range is buffered, and its parent requested once consensus needs the block.
         let mut lagging = ConsensusState::new(template.clone(), schemes[3].clone());
-        let (certify, _certified) = oneshot::channel();
+        let (certify, mut certified) = oneshot::channel();
+        let (verify, mut verified) = oneshot::channel();
         let round = Round::new(Epoch::new(0), View::new(entry(3).view));
+        let ctx = SimplexContext {
+            round,
+            leader: leader.clone(),
+            parent: (View::new(entry(2).view), entry(2).digest),
+        };
+        lagging.pending_verifies.insert(entry(3).digest, vec![(ctx, verify)]);
         lagging
             .pending_certifies
             .insert(entry(3).digest, vec![(round, certify)]);
@@ -173,6 +180,11 @@ fn lagging_validator_catches_up_from_archived_finalized_batches() {
             .unwrap();
         assert_eq!(applied.committed.len(), 64);
         assert_eq!(applied.request_finalized_from, Some(65));
+        // The batch contained both the missing parent and its waiting child. Neither
+        // should remain a fetch target after the parent snapshot has been pruned.
+        assert_eq!(verified.try_recv(), Ok(true));
+        assert_eq!(certified.try_recv(), Ok(true));
+        assert_eq!(lagging.awaited_missing(entry(2).digest), None);
         let rest = source
             .lock()
             .unwrap()
@@ -317,6 +329,29 @@ fn cold_restart_bounds_mempool_and_resilient_sync_guards() {
             None,
         )
     };
+
+    // Pipelined requests can arrive before their nonce prefix. Even at the sender
+    // byte limit the missing next transaction must be able to unblock this queue.
+    for via_batch in [false, true] {
+        let mut st = ConsensusState::new(template.clone(), schemes[0].clone());
+        let mut future = burn(3, 10);
+        future.signature = vec![0; MAX_MEMPOOL_BYTES_PER_SENDER - 5_000].into();
+        let future_id = future.signing_digest();
+        assert!(st.submit_tx(future.clone()));
+        assert!(st.submit_tx(burn(2, 10)));
+        let first = burn(1, 10);
+        if via_batch {
+            let entry = MempoolTxEntry::new(first.clone(), first.signing_digest(), None);
+            assert_eq!(st.ingest_verified_micro_batch_entries(vec![entry]), 1);
+        } else {
+            assert_eq!(st.try_submit_tx(first.clone()), Ok(true));
+        }
+        assert!(!st.mempool_seen.contains(&future_id));
+        assert!(st.mempool_seen.contains(&first.signing_digest()));
+        assert!(st.mempool_seen.contains(&burn(2, 10).signing_digest()));
+        assert!(st.micro_batch_outbox.iter().all(|tx| tx.nonce != 3));
+        assert_eq!(st.try_submit_tx(future), Err("MEMPOOL_SENDER_FULL"));
+    }
 
     // 1. Out-of-order gap future nonce (3 before 1 & 2) must be rotated/preserved rather than
     //    evicted, and once nonce 2 arrives out-of-order (after 3), per-sender nonce sorting

@@ -1050,8 +1050,15 @@ impl CompactProposal {
                 missing.push((s.origin_validator_idx, *s.batch_digest));
             }
         }
-        let batched: usize = taken.values().map(|(txs, _)| txs.count_ones() as usize).sum();
-        if batched + self.inline_txs.len() != self.header.tx_count as usize {
+        let mut tx_count = self.inline_txs.len();
+        let mut op_count = self.inline_sys_ops.len();
+        for (txs, ops) in taken.values() {
+            tx_count += txs.count_ones() as usize;
+            op_count += ops.count_ones() as usize;
+        }
+        if tx_count != self.header.tx_count as usize
+            || op_count != self.header.system_op_count as usize
+        {
             return Err("COMPACT_PROPOSAL_ASSEMBLED_COUNT_MISMATCH".into());
         }
         if !missing.is_empty() {

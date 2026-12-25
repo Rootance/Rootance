@@ -857,6 +857,10 @@ The site key signs the canonical delegation under `QTN-PQII-SESSION-V1`. Fields 
 | `503` | *(JSON `{"error": …}`)* | `MEMPOOL_FULL`: the validator holds 16,384 pending transactions or 64 MiB of them. Submit again after some are in a block. `POST /chain/tx/batch` also reports it per transaction |
 | `503` | *(JSON `{"error": …}`, `Retry-After: 1`)* | `VALIDATOR_STORAGE_RECOVERING`: `rta-validator` is still recovering its storage after a cold boot. Until it finishes, `GET /health` also answers `503`, with `"status": "recovering_storage"` |
 
+For `POST /chain/tx/batch` and `POST /rpc/tx/batch`, check each item in `results`. Any acceptance yields `202`. If the validator rejects every transaction because of capacity limits or storage recovery, the response is `429` when at least one sender hit its limit and `503` otherwise. A batch with no acceptances and any invalid transaction returns `400`.
+
+When transactions arrive out of order and fill the sender's allowance, the validator can evict the highest pending nonces from that sender to admit the missing next nonce. Check inclusion and resubmit any displaced transactions in nonce order.
+
 Chain transaction errors (`POST /chain/tx`, JSON `{"error": …}`) use stable prefixes, e.g.
 `NO_STAKING_REWARDS`, `REWARD_POOL_INSOLVENT`, `QUANTUM_RATCHET_REJECTED`, `DACME_QUORUM_REQUIRED`,
 `UNBOND_COOLDOWN_ACTIVE`, `VETKD_HANDOVER_BOND_LOCKED`, `INVALID_REVOCATION_REASON`, `INVALID_REVOCATION_TIME`,

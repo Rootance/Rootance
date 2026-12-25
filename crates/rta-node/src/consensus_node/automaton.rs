@@ -480,7 +480,13 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
         let Some((prep_token, commitments)) = self
             .speculative_prepare_on_store(*block.parent_digest, block.height, delta_clone)
             .await
-            .inspect_err(|_| self.state.lock().unwrap().drop_requests_for(block))?
+            .inspect_err(|_| {
+                // Storage failure cancels the pending votes without returning a refusal.
+                self.state
+                    .lock()
+                    .unwrap()
+                    .take_requests_for(block.digest(), block);
+            })?
         else {
             return Err("storage commitments enabled but speculative prepare returned None".into());
         };

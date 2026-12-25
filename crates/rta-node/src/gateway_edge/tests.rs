@@ -948,9 +948,8 @@ fn mempool_sender_full_returns_429_without_spraying_other_validators_and_mempool
     .unwrap();
     let gw = gw_handle.local_addr.to_string();
 
-    // Pre-fill `user_acct`'s 1 MiB sender quota on all 4 validators? First pre-fill ONLY on
-    // `(primary, backup)` to verify `rta-gateway` returns `429 MEMPOOL_SENDER_FULL` immediately
-    // WITHOUT spraying the other 2 validators!
+    // Fill the primary and backup with a competing transaction at the next nonce.
+    // There is no nonce gap to close, so the gateway should return 429.
     let sorted_pks: Vec<MlDsa65PublicKey> = participants.iter().cloned().collect();
     let upstream_of = |part_idx: usize| -> usize {
         pks.iter().position(|pk| pk == &sorted_pks[part_idx]).unwrap()
@@ -962,7 +961,7 @@ fn mempool_sender_full_returns_429_without_spraying_other_validators_and_mempool
         chain_id: DEFAULT_CHAIN_ID.into(),
         sender: user_acct,
         cred_id: "user".into(),
-        nonce: 9_999,
+        nonce: 1,
         payload: SystemPrimitivePayload::TransferGas {
             to: user_acct,
             amount: 1,

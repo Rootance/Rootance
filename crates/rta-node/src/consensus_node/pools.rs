@@ -30,24 +30,76 @@ impl std::ops::Deref for Mempool {
     }
 }
 
-impl Mempool {
-    /// Appends `entry` unless a limit is reached.
-    pub fn push(&mut self, entry: MempoolTxEntry) -> Result<(), &'static str> {
-        let sender_bytes = self.bytes_by_sender.get(&entry.tx.sender).unwrap_or(&0);
-        let sender_bytes = sender_bytes.saturating_add(entry.wire_cost);
-        let bytes = self.bytes.saturating_add(entry.wire_cost);
-        if sender_bytes > MAX_MEMPOOL_BYTES_PER_SENDER {
+impl ConsensusState {
+    /// RPC and micro-batches share the same byte limits and nonce ordering.
+    pub(super) fn push_pending_tx(
+        &mut self,
+        entry: MempoolTxEntry,
+        broadcast: bool,
+    ) -> Result<(), &'static str> {
+        let pool = &mut self.mempool;
+        let sender = entry.tx.sender;
+        if entry.wire_cost > MAX_MEMPOOL_BYTES_PER_SENDER {
             return Err("MEMPOOL_SENDER_FULL");
         }
-        if self.entries.len() >= MAX_MEMPOOL_TXS || bytes > MAX_MEMPOOL_BYTES {
+        let mut sender_bytes =
+            pool.bytes_by_sender.get(&sender).copied().unwrap_or(0) + entry.wire_cost;
+        let mut bytes = pool.bytes + entry.wire_cost;
+        let mut evicted = BTreeSet::new();
+        if sender_bytes > MAX_MEMPOOL_BYTES_PER_SENDER {
+            // Future nonces cannot finalize until the missing next nonce gets in.
+            // Only that nonce may displace later entries of the same sender.
+            let next = self
+                .canonical_chain
+                .accounts
+                .get(&sender)
+                .and_then(|a| a.tx_nonce.checked_add(1));
+            if next != Some(entry.tx.nonce) {
+                return Err("MEMPOOL_SENDER_FULL");
+            }
+            let mut later = Vec::new();
+            for queued in pool.iter().filter(|e| e.tx.sender == sender) {
+                if queued.tx.nonce <= entry.tx.nonce {
+                    return Err("MEMPOOL_SENDER_FULL");
+                }
+                later.push(queued);
+            }
+            later.sort_unstable_by_key(|e| std::cmp::Reverse(e.tx.nonce));
+            for queued in later {
+                evicted.insert(queued.digest);
+                sender_bytes -= queued.wire_cost;
+                bytes -= queued.wire_cost;
+                if sender_bytes <= MAX_MEMPOOL_BYTES_PER_SENDER && bytes <= MAX_MEMPOOL_BYTES {
+                    break;
+                }
+            }
+        }
+        if pool.len() - evicted.len() >= MAX_MEMPOOL_TXS || bytes > MAX_MEMPOOL_BYTES {
             return Err("MEMPOOL_FULL");
         }
-        self.bytes = bytes;
-        self.bytes_by_sender.insert(entry.tx.sender, sender_bytes);
-        self.entries.push_back(entry);
+        if !evicted.is_empty() {
+            pool.entries.retain(|e| !evicted.contains(&e.digest));
+            self.micro_batch_outbox
+                .retain(|tx| tx.sender != sender || !evicted.contains(&tx.signing_digest()));
+            for digest in evicted {
+                self.mempool_seen.remove(&digest);
+            }
+        }
+        if broadcast {
+            if self.micro_batch_outbox.len() >= MAX_MEMPOOL_TXS {
+                self.micro_batch_outbox.pop_front();
+            }
+            self.micro_batch_outbox.push_back(entry.tx.clone());
+        }
+        pool.bytes = bytes;
+        pool.bytes_by_sender.insert(sender, sender_bytes);
+        self.mempool_seen.insert(entry.digest);
+        pool.entries.push_back(entry);
         Ok(())
     }
+}
 
+impl Mempool {
     /// Whether there is no room for the transactions of another micro-batch.
     pub fn is_full(&self) -> bool {
         self.entries.len() >= MAX_MEMPOOL_TXS

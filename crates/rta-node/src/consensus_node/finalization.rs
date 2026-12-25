@@ -465,17 +465,31 @@ impl ConsensusState {
         }
     }
 
-    /// Drops the waiting verify and certify requests for `block` without an answer.
-    pub(super) fn drop_requests_for(&mut self, block: &SimplexBlock) {
-        let (digest, parent) = (block.digest(), Sha256Digest::from(*block.parent_digest));
-        self.pending_verifies.remove(&digest);
-        self.pending_certifies.remove(&digest);
+    /// A batch can supply both the block and its missing parent. Collect both kinds of
+    /// waiters before finalization prunes the intermediate snapshots, leaving siblings alone.
+    pub(super) fn take_requests_for(
+        &mut self,
+        digest: Sha256Digest,
+        block: &SimplexBlock,
+    ) -> (Vec<PendingVerify>, Vec<PendingCertify>) {
+        let parent = Sha256Digest::from(*block.parent_digest);
+        let mut verifies = self.pending_verifies.remove(&digest).unwrap_or_default();
+        let mut certifies = self.pending_certifies.remove(&digest).unwrap_or_default();
         if let Some(waiters) = self.waiting_on_parent.get_mut(&parent) {
-            waiters.retain(|(d, _)| *d != digest);
+            verifies.extend(
+                waiters
+                    .extract_if(.., |(d, _)| *d == digest)
+                    .map(|(_, v)| v),
+            );
         }
         if let Some(waiters) = self.waiting_certifies_on_parent.get_mut(&parent) {
-            waiters.retain(|(d, _)| *d != digest);
+            certifies.extend(
+                waiters
+                    .extract_if(.., |(d, _)| *d == digest)
+                    .map(|(_, v)| v),
+            );
         }
+        (verifies, certifies)
     }
 
     /// Verifies the buffered blocks in `queue` whose parents are known, answering their pending
@@ -640,25 +654,20 @@ impl ConsensusState {
         for b in &blocks {
             self.verify_standalone_block_with_mode(b, witness_free)?;
         }
-        if !witness_free {
-            // Answer live verify requests for hot blocks while their parent snapshots are cached.
-            for (b, d) in blocks.iter().zip(&digests) {
-                if let Some(waiters) = self.pending_verifies.remove(d) {
-                    for (ctx, tx) in waiters {
-                        let ok = self.verify_block_against_context(&ctx, *d, b).is_ok();
-                        self.answer_pending_verify(tx, ok);
-                    }
-                }
-            }
-        }
         for (b, d) in blocks.iter().zip(&digests) {
-            if let Some(waiters) = self.pending_certifies.remove(d) {
-                for (round, tx) in waiters {
-                    let ok = self
-                        .verify_block_for_certification_with_mode(round, *d, b, witness_free)
-                        .is_ok();
+            let (verifies, certifies) = self.take_requests_for(*d, b);
+            // Only hot blocks have the witnesses required for a live vote.
+            if !witness_free {
+                for (ctx, tx) in verifies {
+                    let ok = self.verify_block_against_context(&ctx, *d, b).is_ok();
                     self.answer_pending_verify(tx, ok);
                 }
+            }
+            for (round, tx) in certifies {
+                let ok = self
+                    .verify_block_for_certification_with_mode(round, *d, b, witness_free)
+                    .is_ok();
+                self.answer_pending_verify(tx, ok);
             }
         }
         let mut committed = self

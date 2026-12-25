@@ -146,6 +146,12 @@ fn proposal_cannot_repeat_or_miscount_batch_entries() {
         repeated.try_assemble_block(&store, &pks).unwrap_err(),
         "COMPACT_PROPOSAL_REPEATED_ENTRY"
     );
+    let mut extra_op = proposal.clone();
+    extra_op.batch_slices[0].sysop_accept_mask = 1;
+    assert_eq!(
+        extra_op.try_assemble_block(&batch_store(), &pks).unwrap_err(),
+        "COMPACT_PROPOSAL_ASSEMBLED_COUNT_MISMATCH"
+    );
     let mut short = proposal;
     short.batch_slices[0].tx_accept_mask &= !1;
     // Refused before the missing batch is even asked for.

@@ -44,6 +44,7 @@ mod threshold;
 mod transactions;
 mod vetkd;
 pub(crate) use beacon::TipBeaconBundleCache;
+pub(crate) use transactions::{decode_tx_batch, tx_batch_status};
 
 /// Maximum HTTP request body accepted by `rta-validator` RPC (`512 KiB`).
 pub const MAX_RPC_BODY_BYTES: usize = 512 * 1024;

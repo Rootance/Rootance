@@ -1418,150 +1418,9 @@ fn handle_gateway_tx_batch(
     req: &SimpleHttpRequest,
     timeout: Duration,
 ) {
-    let txs: Vec<SignedPasskeyTx> = if req
-        .content_type
-        .to_ascii_lowercase()
-        .contains("application/cbor")
-    {
-        if let Err(Some(over_len)) = crate::validator_rpc::check_cbor_array_max_len(
-            &req.body,
-            crate::consensus_node::MAX_MICRO_BATCH_TXS,
-        ) {
-            write_json(
-                stream,
-                413,
-                "Payload Too Large",
-                json!({
-                    "error": format!(
-                        "tx batch count {over_len} exceeds MAX_MICRO_BATCH_TXS ({})",
-                        crate::consensus_node::MAX_MICRO_BATCH_TXS
-                    )
-                }),
-            );
-            return;
-        }
-        match cbor2::from_slice(&req.body) {
-            Ok(v) => v,
-            Err(e) => {
-                write_json(
-                    stream,
-                    400,
-                    "Bad Request",
-                    json!({ "error": format!("invalid CBOR Vec<SignedPasskeyTx>: {e}") }),
-                );
-                return;
-            }
-        }
-    } else {
-        let parsed_json: serde_json::Value = match serde_json::from_slice(&req.body) {
-            Ok(v) => v,
-            Err(e) => {
-                write_json(
-                    stream,
-                    400,
-                    "Bad Request",
-                    json!({ "error": format!("expected application/cbor or JSON {{txs_cbor_hex}}: {e}") }),
-                );
-                return;
-            }
-        };
-        let Some(arr) = parsed_json
-            .get("txs_cbor_hex")
-            .and_then(serde_json::Value::as_array)
-            .or_else(|| parsed_json.as_array())
-        else {
-            write_json(
-                stream,
-                400,
-                "Bad Request",
-                json!({ "error": "expected JSON {txs_cbor_hex: [...]}" }),
-            );
-            return;
-        };
-        if arr.len() > crate::consensus_node::MAX_MICRO_BATCH_TXS {
-            write_json(
-                stream,
-                413,
-                "Payload Too Large",
-                json!({
-                    "error": format!(
-                        "tx batch count {} exceeds MAX_MICRO_BATCH_TXS ({})",
-                        arr.len(),
-                        crate::consensus_node::MAX_MICRO_BATCH_TXS
-                    )
-                }),
-            );
-            return;
-        }
-        let mut decoded = Vec::with_capacity(arr.len());
-        for (i, item) in arr.iter().enumerate() {
-            let Some(h) = item.as_str() else {
-                write_json(
-                    stream,
-                    400,
-                    "Bad Request",
-                    json!({ "error": format!("txs_cbor_hex[{i}] must be a hex string") }),
-                );
-                return;
-            };
-            let Ok(raw) = hex::decode(h.trim()) else {
-                write_json(
-                    stream,
-                    400,
-                    "Bad Request",
-                    json!({ "error": format!("txs_cbor_hex[{i}] invalid hex") }),
-                );
-                return;
-            };
-            if raw.len() > MAX_TX_CBOR_BYTES {
-                write_json(
-                    stream,
-                    413,
-                    "Payload Too Large",
-                    json!({ "error": format!("tx[{i}] exceeds 1 MiB") }),
-                );
-                return;
-            }
-            match cbor2::from_slice::<SignedPasskeyTx>(&raw) {
-                Ok(tx) => decoded.push(tx),
-                Err(e) => {
-                    write_json(
-                        stream,
-                        400,
-                        "Bad Request",
-                        json!({ "error": format!("tx[{i}] invalid CBOR: {e}") }),
-                    );
-                    return;
-                }
-            }
-        }
-        decoded
+    let Some(txs) = crate::validator_rpc::decode_tx_batch(stream, req) else {
+        return;
     };
-
-    if txs.is_empty() {
-        write_json(
-            stream,
-            400,
-            "Bad Request",
-            json!({ "error": "tx batch must not be empty" }),
-        );
-        return;
-    }
-    if txs.len() > crate::consensus_node::MAX_MICRO_BATCH_TXS {
-        write_json(
-            stream,
-            413,
-            "Payload Too Large",
-            json!({
-                "error": format!(
-                    "tx batch count {} exceeds MAX_MICRO_BATCH_TXS ({})",
-                    txs.len(),
-                    crate::consensus_node::MAX_MICRO_BATCH_TXS
-                )
-            }),
-        );
-        return;
-    }
 
     let total_txs = txs.len();
     let mut grouped: BTreeMap<(usize, usize), Vec<(usize, SignedPasskeyTx)>> = BTreeMap::new();
@@ -1695,21 +1554,7 @@ fn handle_gateway_tx_batch(
         .into_iter()
         .map(|opt| opt.unwrap_or_else(|| json!({ "accepted": false, "error": "unprocessed" })))
         .collect();
-    let all_err = |pred: fn(&str) -> bool| {
-        !final_results.is_empty()
-            && final_results
-                .iter()
-                .all(|r| r.get("error").and_then(serde_json::Value::as_str).is_some_and(pred))
-    };
-    let (code, reason) = if accepted_count > 0 {
-        (202, "Accepted")
-    } else if all_err(|e| e == "MEMPOOL_FULL" || e.starts_with("VALIDATOR_STORAGE_RECOVERING")) {
-        (503, "Service Unavailable")
-    } else if all_err(|e| e == "MEMPOOL_SENDER_FULL") {
-        (429, "Too Many Requests")
-    } else {
-        (400, "Bad Request")
-    };
+    let (code, reason) = crate::validator_rpc::tx_batch_status(accepted_count, &final_results);
     write_json(
         stream,
         code,
