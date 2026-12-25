@@ -1740,15 +1740,34 @@ pub fn sign_passkey_tx_for_chain(
 /// and consumed by Stage-1 block execution (`verify_passkey_auth_stage1`) so already-verified
 /// `MicroBatch` / RPC transactions pay zero redundant `ML-DSA-65` signature verifications.
 ///
-/// It vouches only for the signature bytes hashed in `signature_digest`. `tx_digest` does not
-/// cover the outer signature, and the witnesses of a block are chosen by its proposer.
+/// Only admission can construct a token. The transaction ID does not cover the outer signature,
+/// and the same key epoch in two snapshots need not refer to the same credential.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PreverifiedTxAuth {
-    pub tx_digest: [u8; 32],
-    pub signature_digest: [u8; 32],
-    pub key_epoch: u64,
-    pub alg: CosePasskeyAlg,
-    pub q4: Option<crate::qvsp::Q4Schedule>,
+    tx_digest: [u8; 32],
+    signature_digest: [u8; 32],
+    credential_digest: [u8; 32],
+    key_epoch: u64,
+    alg: CosePasskeyAlg,
+    q4: Option<crate::qvsp::Q4Schedule>,
+}
+
+impl PreverifiedTxAuth {
+    pub fn tx_digest(&self) -> Hash256 {
+        self.tx_digest
+    }
+}
+
+fn credential_digest(cred: &PasskeyCredential) -> Hash256 {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update((cred.alg as i32).to_be_bytes());
+    h.update((cred.public_key_bytes.len() as u64).to_be_bytes());
+    h.update(&cred.public_key_bytes);
+    if let Some(rp) = cred.webauthn_rp_id_sha256 {
+        h.update(*rp);
+    }
+    h.finalize().into()
 }
 
 fn tx_signature_digest(tx: &SignedPasskeyTx) -> [u8; 32] {
@@ -1881,6 +1900,10 @@ impl ChainAuthSnapshot {
     /// (`acct.tx_nonce + 1 ..= acct.tx_nonce + MAX_MEMPOOL_NONCE_AHEAD`), `RegisterAccount` PoP,
     /// and any attached `dACME` replica attestation signatures outside the consensus lock.
     pub fn verify_mempool_tx_admission(&self, tx: &SignedPasskeyTx) -> Result<CosePasskeyAlg, String> {
+        self.verify_admission(tx).map(|(alg, _)| alg)
+    }
+
+    fn verify_admission(&self, tx: &SignedPasskeyTx) -> Result<(CosePasskeyAlg, Hash256), String> {
         if tx.payload.requires_g0() && self.g0_height.is_none_or(|h| self.height.saturating_add(1)<h) {
             return Err("G0 inactive".into());
         }
@@ -2043,7 +2066,7 @@ impl ChainAuthSnapshot {
             }
             _ => {}
         }
-        Ok(alg)
+        Ok((alg, digest))
     }
 
     /// Cryptographically verifies a transaction's `chain_id`, Passkey `COSE_Sign1` signature,
@@ -2085,7 +2108,7 @@ impl ChainAuthSnapshot {
         &self,
         tx: &SignedPasskeyTx,
     ) -> Result<PreverifiedTxAuth, String> {
-        let alg = self.verify_mempool_tx_admission(tx)?;
+        let (alg, tx_digest) = self.verify_admission(tx)?;
         let acct = self
             .get_account(&tx.sender)
             .ok_or_else(|| "unknown sender PasskeyAccount".to_string())?;
@@ -2093,8 +2116,9 @@ impl ChainAuthSnapshot {
             .qvsp
             .and_then(|q| q.q4_at(self.height.saturating_add(1)));
         Ok(PreverifiedTxAuth {
-            tx_digest: tx.signing_digest(),
+            tx_digest,
             signature_digest: tx_signature_digest(tx),
+            credential_digest: credential_digest(&acct.credentials[&tx.cred_id]),
             key_epoch: acct.key_epoch,
             alg,
             q4,
@@ -2286,22 +2310,27 @@ impl Chain {
             .par_iter()
             .enumerate()
             .map(|(idx, (tx, fee))| {
-                let hint = tx_hints
-                    .and_then(|h| h.get(idx))
-                    .and_then(|opt| *opt)
-                    .filter(|pv| pv.q4 == q4 && pv.signature_digest == tx_signature_digest(tx));
-                let (tx_digest, tx_sig_ok) = match hint {
-                    Some(pv) => (pv.tx_digest, Some((pv.key_epoch, pv.alg))),
-                    None => {
-                        let d = tx.signing_digest();
-                        let sig = base_accounts.get(&tx.sender).and_then(|acct| {
-                            Self::verify_signature_at(chain_id, acct, tx, &d, q4)
-                                .ok()
-                                .map(|alg| (acct.key_epoch, alg))
+                let tx_digest = tx.signing_digest();
+                let tx_sig_ok = base_accounts.get(&tx.sender).and_then(|acct| {
+                    let hint = tx_hints
+                        .and_then(|h| h.get(idx).copied().flatten())
+                        .filter(|pv| {
+                            pv.q4 == q4
+                                && pv.key_epoch == acct.key_epoch
+                                && pv.tx_digest == tx_digest
+                                && pv.signature_digest == tx_signature_digest(tx)
+                                && acct.credentials.get(&tx.cred_id).is_some_and(|cred| {
+                                    pv.credential_digest == credential_digest(cred)
+                                })
                         });
-                        (d, sig)
-                    }
-                };
+                    let alg = match hint {
+                        Some(pv) => pv.alg,
+                        None => {
+                            Self::verify_signature_at(chain_id, acct, tx, &tx_digest, q4).ok()?
+                        }
+                    };
+                    Some((acct.key_epoch, alg))
+                });
                 let fee_preverified = fee.as_ref().map(|proof| {
                     let fd = proof.signing_digest();
                     let fsig = base_accounts.get(&proof.sender).and_then(|acct| {

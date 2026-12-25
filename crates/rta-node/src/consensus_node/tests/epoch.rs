@@ -12,6 +12,108 @@ fn start(epoch: u64, height: u64, digest: [u8; 32]) -> EpochStart {
 }
 
 #[test]
+fn cross_epoch_landmark_uses_the_certifying_roster() {
+    let (template, schemes) = four_validator_setup(0xA9);
+    let mut state = ConsensusState::new(template, schemes[0].clone());
+    let propose = |state: &mut ConsensusState, epoch, parent| {
+        let ctx = SimplexContext {
+            round: Round::new(Epoch::new(epoch), View::new(1)),
+            leader: schemes[0].signing_key().unwrap().public_key(),
+            parent: (View::new(0), parent),
+        };
+        state.build_proposal(&ctx).unwrap()
+    };
+    let genesis = state.genesis_digest;
+    let (digest, boundary) = propose(&mut state, 0, genesis);
+    let (cut, descendant) = propose(&mut state, 1, digest);
+    let signed = start(1, 1, digest_bytes(&digest));
+    signed.check_block(&boundary).unwrap();
+    signed.check_block(&descendant).unwrap();
+    let different = start(1, 1, [7; 32]);
+    assert!(different.check_block(&boundary).is_err());
+    assert!(different.check_block(&descendant).is_err());
+    let cert = finalization_certificate(&schemes, &descendant, cut);
+    let lm = L1LandmarkRecord {
+        landmark_id: 1,
+        epoch: 0,
+        epoch_landmark_idx: 0,
+        tree_size: 1,
+        post_header_log_root: descendant.effective_simplex_header().parent_header_log_root,
+        prev_frontier_peaks: vec![],
+        header: boundary.effective_simplex_header(),
+        auth: L1LandmarkAuthProof::QuorumCert {
+            certified_epoch: 1,
+            certified_view: descendant.view,
+            certified_parent_view: descendant.parent_view,
+            certified_digest: digest_bytes(&cut).into(),
+            ancestry_proof: Some(SimplexAncestryProof {
+                certified_header: descendant.effective_simplex_header(),
+                inclusion_proof: ByteBuf::new(),
+            }),
+            signatures: extract_cert_signatures(&cert).unwrap(),
+        },
+    };
+    let current = state.validator_pks_sorted();
+    let old = vec![*MlDsa65PrivateKey::from_seed_bytes([0xAB; 32])
+        .public_key()
+        .as_array()];
+    state.register_historical_epoch_verifiers(0, old.clone(), None);
+    state.register_historical_epoch_verifiers(1, current.clone(), None);
+    state
+        .verify_landmark_batch_auth(&lm, &boundary, &[])
+        .unwrap();
+    state.register_historical_epoch_verifiers(0, current, None);
+    state.register_historical_epoch_verifiers(1, old, None);
+    assert!(state
+        .verify_landmark_batch_auth(&lm, &boundary, &[])
+        .is_err());
+}
+
+#[test]
+fn historical_beacon_uses_the_new_epoch_certificate_and_its_ancestry() {
+    use rta_core::light_client::{
+        compute_simplex_validator_set_digest, verify_randomness_beacon_proof_json_pinned,
+    };
+
+    let (template, schemes) = four_validator_setup(0xAA);
+    let mut state = ConsensusState::new(template, schemes[0].clone());
+    let leader = schemes[0].signing_key().unwrap().public_key();
+    for epoch in [0, 1] {
+        let ctx = SimplexContext {
+            round: Round::new(Epoch::new(epoch), View::new(1)),
+            leader: leader.clone(),
+            parent: (View::new(0), state.tip_digest),
+        };
+        let (digest, block) = state.build_proposal(&ctx).unwrap();
+        let cert = finalization_certificate(&schemes, &block, digest);
+        state
+            .try_commit_finalization(epoch, 1, digest, cert)
+            .unwrap();
+    }
+    let pin = compute_simplex_validator_set_digest(&state.validator_pks_sorted());
+    let rpc = crate::validator_rpc::spawn_validator_rpc_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::new(Mutex::new(state)),
+        leader,
+        None,
+    )
+    .unwrap();
+    let (status, _, _, body) = crate::gateway_edge::forward_http_once(
+        &rpc.local_addr.to_string(),
+        "GET",
+        "/rpc/randomness/1",
+        "application/json",
+        &[],
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    assert_eq!(status, 200);
+    let json = serde_json::from_slice(&body).unwrap();
+    let proof = verify_randomness_beacon_proof_json_pinned(&json, &pin, None).unwrap();
+    assert_eq!((proof.height, proof.proof_height), (1, 2));
+}
+
+#[test]
 fn signed_epoch_start_must_fit_the_committed_blocks() {
     let runner = deterministic::Runner::seeded(0x51AB_9903);
     runner.start(|context| async move {
@@ -40,6 +142,9 @@ fn signed_epoch_start_must_fit_the_committed_blocks() {
         assert_eq!(store.committed_height(), 5);
         store.check_epoch_start(&start(1, 3, old[2])).await.unwrap();
         store.check_epoch_start(&start(2, 5, new[1])).await.unwrap();
+        // All of these digests and the head epoch match. Only the transition height differs.
+        assert!(store.check_epoch_start(&start(1, 2, old[1])).await.is_err());
+        assert!(store.check_epoch_start(&start(1, 4, new[0])).await.is_err());
         assert!(store.check_epoch_start(&start(1, 3, old[1])).await.is_err());
         // The directory already left epoch 0, and epoch 1 did not end at block 3.
         assert!(store.check_epoch_start(&genesis).await.is_err());

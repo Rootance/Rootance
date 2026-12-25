@@ -1310,24 +1310,22 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 ));
             }
         }
-        let rec = self
-            .get_cold_block_record(head)
-            .await?
-            .ok_or_else(|| format!("missing archive record of committed block #{head}"))?;
-        let head_epoch =
-            cbor2::from_slice::<crate::consensus_node::SimplexBlock>(&rec.simplex_block)
-                .map_err(|e| format!("decode committed block #{head}: {e}"))?
-                .epoch;
-        let fits = if head > start.height {
-            head_epoch == start.epoch
-        } else {
-            head_epoch < start.epoch
-        };
-        if !fits {
-            return Err(format!(
-                "EPOCH_START_MISMATCH: local block #{head} belongs to epoch {head_epoch}, but epoch {} starts after block #{}",
-                start.epoch, start.height,
-            ));
+        // The head alone cannot distinguish a transition one block early or late.
+        // Check both sides while their bodies are retained. The permanent journal
+        // above still pins the boundary digest after archive pruning.
+        let boundary = [start.height, start.height.saturating_add(1)]
+            .into_iter()
+            .filter(|&h| start.height > 0 && h < head);
+        for height in boundary.chain(std::iter::once(head)) {
+            let Some(rec) = self.get_cold_block_record(height).await? else {
+                if height == head {
+                    return Err(format!("missing archive record of committed block #{head}"));
+                }
+                continue;
+            };
+            let block = cbor2::from_slice(&rec.simplex_block)
+                .map_err(|e| format!("decode committed block #{height}: {e}"))?;
+            start.check_block(&block)?;
         }
         Ok(())
     }

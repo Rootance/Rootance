@@ -2,6 +2,32 @@
 
 use super::*;
 
+#[test]
+fn hot_backfill_waits_for_storage_before_approving_a_pending_vote() {
+    let (template, schemes) = four_validator_setup(0xB9);
+    for durable in [false, true] {
+        let mut state = ConsensusState::new(template.clone(), schemes[0].clone());
+        let ctx = SimplexContext {
+            round: Round::new(Epoch::new(0), View::new(1)),
+            leader: schemes[0].signing_key().unwrap().public_key(),
+            parent: (View::new(0), state.genesis_digest),
+        };
+        let (digest, block) = state.build_proposal(&ctx).unwrap();
+        let cert = finalization_certificate(&schemes, &block, digest);
+        state.set_require_external_commitments(durable);
+        let (tx, rx) = oneshot::channel();
+        state.pending_verifies.insert(digest, vec![(ctx, tx)]);
+        let actions = state
+            .apply_finalized_batch(vec![block], &cert.encode())
+            .unwrap();
+        assert_eq!(actions.committed.len(), 1);
+        assert_eq!(state.unsynced_approvals.len(), usize::from(durable));
+        if !durable {
+            assert!(futures::executor::block_on(rx).unwrap());
+        }
+    }
+}
+
 /// Every validator crashes at the same moment, again and again, so no peer still holds the voted
 /// blocks in memory. Consensus continues from its last certified block, whether or not that block
 /// was finalized, so each validator must find it on its own disk.

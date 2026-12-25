@@ -1232,6 +1232,48 @@ fn cached_tx_auth_rejects_a_replaced_witness_signature() {
     let (_, block) = leader.build_proposal(&ctx).unwrap();
     assert_eq!(block.canonical_txs.len(), 1);
 
+    // The public filtered execution API accepts hints by position. Reordering or editing
+    // candidates must have the same outcome as running it without any hints.
+    let token = leader
+        .current_auth_snapshot()
+        .verify_mempool_tx_admission_with_token(&tx)
+        .unwrap();
+    let filtered = |state: &mut ConsensusState, candidate| {
+        state
+            .canonical_chain
+            .prepare_simplex_block_filtered_with_randao_and_hints(
+                block.proposer_account,
+                block.height,
+                block.timestamp_unix_ms,
+                block.view,
+                *block.block_entropy,
+                None,
+                vec![],
+                vec![],
+                vec![],
+                vec![candidate],
+                Some(&[Some(token)]),
+                true,
+            )
+            .unwrap()
+            .accepted_txs
+            .len()
+    };
+    let mut other = ConsensusState::new(template.clone(), schemes[1].clone());
+    assert_eq!(filtered(&mut other, tx.clone()), 1);
+    let mut edited = tx.clone();
+    if let SystemPrimitivePayload::BurnQtnForGas { gas_amount, .. } = &mut edited.payload {
+        *gas_amount += 1;
+    }
+    assert_eq!(filtered(&mut other, edited), 0);
+    // A different snapshot can have the same key epoch but a different credential.
+    {
+        let mut account = other.canonical_chain.accounts.get_mut(&user).unwrap();
+        account.credentials.get_mut("u-0").unwrap().public_key_bytes =
+            ctx.leader.as_array().to_vec().into();
+    }
+    assert_eq!(filtered(&mut other, tx.clone()), 0);
+
     let mut tampered = block.clone();
     let witnesses = tampered.detached_witnesses.as_mut().unwrap();
     witnesses.tx_witnesses[0].signature[16] ^= 0xFF;

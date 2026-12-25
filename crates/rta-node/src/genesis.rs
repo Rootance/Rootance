@@ -36,6 +36,30 @@ pub struct EpochStart {
     pub digest: Id,
 }
 
+impl EpochStart {
+    /// A validator may first encounter the signed boundary during catch-up or journal replay.
+    pub(crate) fn check_block(
+        &self,
+        block: &crate::consensus_node::SimplexBlock,
+    ) -> Result<(), String> {
+        let fits = if block.height <= self.height {
+            block.epoch < self.epoch
+                && (block.height != self.height
+                    || block.digest().as_ref() == self.digest.as_slice())
+        } else {
+            block.epoch == self.epoch
+                && (block.height != self.height + 1 || block.parent_digest == self.digest)
+        };
+        if !fits {
+            return Err(format!(
+                "EPOCH_START_MISMATCH: block #{} in epoch {} conflicts with epoch {} starting after #{}",
+                block.height, block.epoch, self.epoch, self.height,
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct PublicGenesis {
     #[cbor(key = 1)]

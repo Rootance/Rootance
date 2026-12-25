@@ -286,17 +286,17 @@ impl VerifiedBatchStore {
     /// executions skip re-verifying already-authenticated `ML-DSA-65` signatures.
     pub fn record_preverified_auth(&mut self, auth: rta_core::chain_kernel::PreverifiedTxAuth) {
         if let std::collections::btree_map::Entry::Vacant(e) =
-            self.preverified_tx_cache.entry(auth.tx_digest)
+            self.preverified_tx_cache.entry(auth.tx_digest())
         {
             e.insert(auth);
-            self.preverified_tx_fifo.push_back(auth.tx_digest);
+            self.preverified_tx_fifo.push_back(auth.tx_digest());
             while self.preverified_tx_fifo.len() > MAX_MEMPOOL_TXS * 2 {
                 if let Some(old_id) = self.preverified_tx_fifo.pop_front() {
                     self.preverified_tx_cache.remove(&old_id);
                 }
             }
         } else {
-            self.preverified_tx_cache.insert(auth.tx_digest, auth);
+            self.preverified_tx_cache.insert(auth.tx_digest(), auth);
         }
     }
 

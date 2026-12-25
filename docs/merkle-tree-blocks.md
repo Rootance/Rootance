@@ -137,7 +137,9 @@ QMDB proofs for accounts, certificates and arbitrary state keys also support the
 
 Validators catching up from `> 24h` behind receive `BatchFinalityAuth::LandmarkAnchored` batches, verify the landmark and RFC 9162 header inclusion path, and replay witness-free canonical blocks straight up to the hot window — and can immediately relay `LandmarkAnchored` batches to downstream peers as well.
 
-A quorum certificate authenticates only the landmark's header. The receiver therefore assigns `landmark_id` and `epoch_landmark_idx` by counting its own committed 30-slot boundaries, and refuses a landmark at any other height.
+A quorum certificate authenticates the boundary header directly or through a certified descendant. The receiver uses the validator set of the block that carries the certificate. It assigns `landmark_id` and `epoch_landmark_idx` by counting its own committed 30-slot boundaries and rejects any other height. If a cold batch ends before its covering landmark, the node keeps each boundary until a landmark or a later certificate covers it.
+
+When joining a later epoch, a validator checks the signed start block during catch-up and journal replay as well as at startup. The first block of the new epoch must extend that exact digest. If a hot batch supplies a block needed for a live vote, the validator waits for durable storage before approving the vote.
 
 ---
 

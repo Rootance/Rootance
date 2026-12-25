@@ -297,22 +297,39 @@ async fn persist_certified_landmark_from_parts<
     Ok(record)
 }
 
-async fn persist_certified_landmark<E: StorageContext + Spawner + Supervisor, S: Strategy>(
+/// Keep boundaries in height order until a local certificate or a synced landmark covers them.
+/// A failed append must not shift every later landmark ID and epoch slot.
+async fn persist_pending_boundaries<E: StorageContext + Spawner + Supervisor, S: Strategy>(
     store: &mut StorageEngine<E, S>,
-    header: SimplexHeader,
-    certified: &FinalizedSimplexEntry,
-) -> Result<L1LandmarkRecord, String> {
-    let mut cert_hdr = certified.simplex_block.effective_simplex_header();
-    cert_hdr.epoch = certified.epoch;
-    cert_hdr.view = certified.view;
-    persist_certified_landmark_from_parts(
-        store,
-        header,
-        cert_hdr,
-        digest_bytes(&certified.digest),
-        &certified.certificate,
-    )
-    .await
+    state: &Arc<Mutex<ConsensusState>>,
+    pending: &mut VecDeque<SimplexHeader>,
+    certified_header: SimplexHeader,
+    certified_digest: [u8; 32],
+    certificate: &MlDsa65Certificate,
+) {
+    while let Some(header) = pending.front() {
+        if header.height > certified_header.height {
+            break;
+        }
+        if header.height > store.max_landmark_covered_height() {
+            match persist_certified_landmark_from_parts(
+                store,
+                header.clone(),
+                certified_header.clone(),
+                certified_digest,
+                certificate,
+            )
+            .await
+            {
+                Ok(record) => state.lock().unwrap().notify_landmark_persisted(&record),
+                Err(e) => {
+                    eprintln!("[rta-validator] L1 landmark persistence failed: {e}");
+                    break;
+                }
+            }
+        }
+        pending.pop_front();
+    }
 }
 
 /// Genesis time that selects the landmark boundary rule.
@@ -375,7 +392,7 @@ async fn number_synced_landmark<E: StorageContext + Spawner + Supervisor, S: Str
 }
 
 /// Reconciles any committed landmark boundaries in `(max_landmark_covered_height + 1)..=committed_height`
-/// that were committed to `StateDb` before a crash interrupted `persist_certified_landmark` (or
+/// that were committed to `StateDb` before a crash interrupted landmark persistence (or
 /// whose certifying descendant had not yet committed), preventing cross-validator `landmark_id` /
 /// `epoch_landmark_idx` desynchronization on restart.
 async fn reconcile_unpersisted_landmarks_on_open<
@@ -385,8 +402,8 @@ async fn reconcile_unpersisted_landmarks_on_open<
     store: &mut StorageEngine<E, S>,
     state: &Arc<Mutex<ConsensusState>>,
     participants: usize,
-) -> Vec<SimplexHeader> {
-    let mut pending: Vec<SimplexHeader> = Vec::new();
+) -> VecDeque<SimplexHeader> {
+    let mut pending = VecDeque::new();
     let committed_top = store.committed_height();
     let start_h = store.max_landmark_covered_height().saturating_add(1);
     if start_h == 0 || start_h > committed_top {
@@ -413,7 +430,7 @@ async fn reconcile_unpersisted_landmarks_on_open<
             rec.summary.timestamp_unix_ms,
             rec.summary.emission_slots,
         ) {
-            pending.push(blk.effective_simplex_header());
+            pending.push_back(blk.effective_simplex_header());
         }
         if !pending.is_empty()
             && rec.certified_digest == rec.simplex_digest
@@ -422,27 +439,15 @@ async fn reconcile_unpersisted_landmarks_on_open<
             if let Ok(cert) =
                 MlDsa65Certificate::decode_cfg(rec.simplex_finality_cert.to_vec(), &participants)
             {
-                let cert_hdr = blk.effective_simplex_header();
-                let cert_digest = *rec.simplex_digest;
-                for boundary_hdr in pending.drain(..) {
-                    if boundary_hdr.height <= store.max_landmark_covered_height() {
-                        continue;
-                    }
-                    match persist_certified_landmark_from_parts(
-                        store,
-                        boundary_hdr,
-                        cert_hdr.clone(),
-                        cert_digest,
-                        &cert,
-                    )
-                    .await
-                    {
-                        Ok(record) => state.lock().unwrap().notify_landmark_persisted(&record),
-                        Err(e) => eprintln!(
-                            "[rta-validator] post-crash L1 landmark recovery failed: {e}"
-                        ),
-                    }
-                }
+                persist_pending_boundaries(
+                    store,
+                    state,
+                    &mut pending,
+                    blk.effective_simplex_header(),
+                    *rec.simplex_digest,
+                    &cert,
+                )
+                .await;
             }
         }
     }
@@ -515,7 +520,7 @@ where
         let mut priority_queue: VecDeque<ArchiveRequest> = VecDeque::new();
         let mut mtc_publish_queue: VecDeque<ArchiveRequest> = VecDeque::new();
         let mut read_queue: VecDeque<ArchiveRequest> = VecDeque::new();
-        let mut pending_landmark_boundaries: Vec<SimplexHeader> =
+        let mut pending_landmark_boundaries =
             reconcile_unpersisted_landmarks_on_open(&mut store, &state, participants).await;
         let mut closed = false;
         const MAX_QUEUED_MTC_PUBLISH: usize = 16;
@@ -622,50 +627,29 @@ where
                         match store.commit_entry(&mut entry, &delta).await {
                             Ok(summary) => {
                                 state.lock().unwrap().set_last_storage_commit(summary);
-                                if certified {
-                                    if entry.height > store.max_landmark_covered_height()
-                                        && !pending_landmark_boundaries
-                                            .iter()
-                                            .any(|h| h.height == entry.height)
-                                        && is_l1_landmark_boundary(
-                                            delta.global_economics.genesis_unix_ms,
-                                            entry.height,
-                                            entry.ledger_block.timestamp_unix_ms,
-                                            entry.ledger_block.emission_slots,
-                                        )
-                                    {
-                                        pending_landmark_boundaries
-                                            .push(entry.simplex_block.effective_simplex_header());
-                                    }
-                                    // Any self-certified finalized block authenticates all pending
-                                    // landmark boundaries at or below its height in ascending order.
-                                    if entry.certified_digest == entry.digest {
-                                        let mut remaining = Vec::new();
-                                        for header in pending_landmark_boundaries.drain(..) {
-                                            if header.height <= store.max_landmark_covered_height()
-                                            {
-                                                continue;
-                                            }
-                                            if header.height > entry.height {
-                                                remaining.push(header);
-                                                continue;
-                                            }
-                                            match persist_certified_landmark(
-                                                &mut store, header, &entry,
-                                            )
-                                            .await
-                                            {
-                                                Ok(record) => state
-                                                    .lock()
-                                                    .unwrap()
-                                                    .notify_landmark_persisted(&record),
-                                                Err(e) => eprintln!(
-                                                    "[rta-validator] L1 landmark persistence failed: {e}"
-                                                ),
-                                            }
-                                        }
-                                        pending_landmark_boundaries = remaining;
-                                    }
+                                // A cold batch can end before its covering landmark, then
+                                // switch to hot backfill. Count its boundaries just as on restart.
+                                if is_l1_landmark_boundary(
+                                    delta.global_economics.genesis_unix_ms,
+                                    entry.height,
+                                    entry.ledger_block.timestamp_unix_ms,
+                                    entry.ledger_block.emission_slots,
+                                ) {
+                                    pending_landmark_boundaries
+                                        .push_back(entry.simplex_block.effective_simplex_header());
+                                }
+                                if certified && entry.certified_digest == entry.digest
+                                    && !pending_landmark_boundaries.is_empty()
+                                {
+                                    persist_pending_boundaries(
+                                        &mut store,
+                                        &state,
+                                        &mut pending_landmark_boundaries,
+                                        entry.simplex_block.effective_simplex_header(),
+                                        digest_bytes(&entry.digest),
+                                        &entry.certificate,
+                                    )
+                                    .await;
                                 }
                                 if !delta.appended_mtc_entries.is_empty() {
                                     if let Some(ref mut publish_fn) = mtc_publisher {

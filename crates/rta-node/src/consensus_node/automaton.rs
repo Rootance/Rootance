@@ -339,7 +339,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
         }
     }
 
-    /// Answers the verify requests approved by `ConsensusState::cascade`.
+    /// Releases positive verification replies from announcements and hot backfill.
     pub(super) async fn release_approvals(&self) {
         let approvals = std::mem::take(&mut self.state.lock().unwrap().unsynced_approvals);
         if approvals.is_empty() || !self.sync_registered_blocks().await {

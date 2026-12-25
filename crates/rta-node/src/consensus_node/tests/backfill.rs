@@ -66,6 +66,35 @@ fn lagging_validator_catches_up_from_archived_finalized_batches() {
             &[forged]
         ));
 
+        // A cold batch stops at 30 before reaching its peer's landmark. A different peer
+        // serves a direct hot certificate at 31. We must retain the earlier boundary.
+        let cold = StorageEngine::open_simulation(context.child("mixed"), "sync-mixed")
+            .await
+            .unwrap();
+        let receiver = Arc::new(Mutex::new(ConsensusState::new(
+            template.clone(),
+            schemes[2].clone(),
+        )));
+        let (mixed, rx) = futures::channel::mpsc::unbounded();
+        spawn_qmdb_committer(context.child("mixed_archive"), cold, receiver, rx);
+        for (mut e, delta) in committed.iter().take(31).cloned() {
+            if e.height <= 30 {
+                e.encoded_certificate.clear();
+                e.simplex_block.detached_witnesses = None;
+            }
+            mixed
+                .unbounded_send(ArchiveRequest::Commit(Box::new(e), Box::new(delta)))
+                .unwrap();
+        }
+        let records = query_archive(Some(&mixed), ArchiveRequest::GetLandmarks)
+            .await
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!((records[0].landmark_id, records[0].tree_size), (1, 30));
+        let roster = source.lock().unwrap().validator_pks_sorted();
+        rta_core::light_client::verify_l1_landmark_record(&records[0], Some(&roster), None)
+            .unwrap();
+
         // Persist everything through the four-pillar StorageEngine archive task.
         let store = StorageEngine::open_simulation(context.child("store"), "sync-source")
             .await

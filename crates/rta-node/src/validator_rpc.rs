@@ -900,38 +900,13 @@ fn simplex_proof_parts(
     rta_core::light_client::SimplexProofAuthCbor,
     FinalizedBlockInfo,
 )> {
-    let (pks, active_epoch, info_opt, inmem_ancestry_opt) = {
+    let (pks, active_epoch, info_opt) = {
         let st = state.lock().unwrap();
-        let pks = st.validator_pks_sorted();
-        let info = st.finalized_info_at(target_height);
-        let inmem_anc = info.as_ref().and_then(|i| {
-            // Use the existing tiled log on storage-backed nodes. Reconstructing
-            // every previous block while holding the state lock blocks voting.
-            if archive.is_some() || i.digest == i.certified_digest {
-                return None;
-            }
-            let suffix = st.finalized_ancestry_suffix(
-                i.simplex_block.height,
-                i.digest,
-                i.certified_digest,
-            )?;
-            let cert_blk = suffix.last()?;
-            let cert_hdr = cert_blk.effective_simplex_header();
-            let mut log = rta_core::mtc_plants::L1HeaderTiledLog::new_in_memory();
-            for h in 1..cert_hdr.height {
-                let hi = st.finalized_info_at(h)?;
-                log.append_header_digest(&crate::consensus_node::digest_bytes(&hi.digest))
-                    .ok()?;
-            }
-            let proof_bytes = log
-                .build_inclusion_proof_at_size(cert_hdr.height - 1, target_height - 1)
-                .ok()?;
-            Some(rta_core::block::SimplexAncestryProof {
-                certified_header: cert_hdr,
-                inclusion_proof: serde_bytes::ByteBuf::from(proof_bytes),
-            })
-        });
-        (pks, st.active_simplex_epoch(), info, inmem_anc)
+        (
+            st.validator_pks_sorted(),
+            st.active_simplex_epoch(),
+            st.finalized_info_at(target_height),
+        )
     };
     let mut info = info_opt.or_else(|| {
         query_archive_blocking(archive, |tx| ArchiveRequest::Info(target_height, tx))
@@ -1002,20 +977,29 @@ fn simplex_proof_parts(
                 matches!(lm.auth, rta_core::block::L1LandmarkAuthProof::Stark { .. })
             }))
     {
-        let cut_opt = state
-            .lock()
-            .unwrap()
-            .latest_in_memory_self_certified_cut(target_height, active_epoch)
-            .or_else(|| {
-                query_archive_blocking(archive, |tx| ArchiveRequest::LatestSelfCertifiedCut {
-                    min_after_height: target_height,
-                    epoch: active_epoch,
-                    reply: tx,
+        // The committer needs the state lock to advance the tiled log. Release it
+        // before waiting for storage and only use cuts already visible to that log.
+        let cached_cut = {
+            let st = state.lock().unwrap();
+            st.latest_in_memory_self_certified_cut(target_height, active_epoch)
+                .filter(|cut| {
+                    archive.is_none()
+                        || st
+                            .last_storage_commit()
+                            .is_some_and(|s| s.height >= cut.simplex_block.height)
                 })
-            });
+        };
+        let cut_opt = cached_cut.or_else(|| {
+            query_archive_blocking(archive, |tx| ArchiveRequest::LatestSelfCertifiedCut {
+                min_after_height: target_height,
+                epoch: active_epoch,
+                reply: tx,
+            })
+        });
         if let Some(cut) = cut_opt {
             info.encoded_certificate = cut.encoded_certificate;
             info.certified_digest = cut.certified_digest;
+            info.certificate_signers = cut.certificate_signers;
         } else if target_header.epoch < active_epoch {
             // A previous roster's certificate cannot be paired with the active keys.
             info.encoded_certificate.clear();
@@ -1025,8 +1009,26 @@ fn simplex_proof_parts(
     if !info.encoded_certificate.is_empty() {
         let ancestry_proof = if info.digest == info.certified_digest {
             None
-        } else if let Some(anc) = inmem_ancestry_opt {
-            Some(anc)
+        } else if archive.is_none() {
+            // Build the path only after selecting the final certificate. Its
+            // descendant may differ from the one that originally finalized the block.
+            let st = state.lock().unwrap();
+            let suffix =
+                st.finalized_ancestry_suffix(target_height, info.digest, info.certified_digest)?;
+            let certified_header = suffix.last()?.effective_simplex_header();
+            let mut log = rta_core::mtc_plants::L1HeaderTiledLog::new_in_memory();
+            for h in 1..certified_header.height {
+                let hi = st.finalized_info_at(h)?;
+                log.append_header_digest(&crate::consensus_node::digest_bytes(&hi.digest))
+                    .ok()?;
+            }
+            let proof = log
+                .build_inclusion_proof_at_size(certified_header.height - 1, target_height - 1)
+                .ok()?;
+            Some(rta_core::block::SimplexAncestryProof {
+                certified_header,
+                inclusion_proof: proof.into(),
+            })
         } else {
             let cert_d = crate::consensus_node::digest_bytes(&info.certified_digest);
             Some(query_archive_blocking(archive, |tx| {

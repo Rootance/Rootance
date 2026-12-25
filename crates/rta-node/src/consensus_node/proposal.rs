@@ -421,6 +421,9 @@ impl ConsensusState {
             witness_free_replay,
             subtrees_preverified,
         )?;
+        if let Some(start) = self.template.trust.as_ref().and_then(|t| t.epoch_start) {
+            start.check_block(block)?;
+        }
         let (reconstructed_sys_ops, reconstructed_txs) = if witness_free_replay {
             (
                 block.reconstruct_witness_free_system_ops()?,

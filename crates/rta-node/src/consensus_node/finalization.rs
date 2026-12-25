@@ -140,7 +140,15 @@ impl ConsensusState {
         if landmark.header.chain_id != self.template.chain_id {
             return Err("SIMPLEX_SYNC: Landmark chain_id mismatch".into());
         }
-        let (pks, wots_root) = self.landmark_verifiers_for_epoch(landmark.epoch);
+        // A descendant can certify a boundary from the preceding epoch. A STARK
+        // belongs to the boundary itself, even after a roster change.
+        let signing_epoch = match &landmark.auth {
+            L1LandmarkAuthProof::QuorumCert {
+                certified_epoch, ..
+            } => *certified_epoch,
+            L1LandmarkAuthProof::Stark { .. } => landmark.epoch,
+        };
+        let (pks, wots_root) = self.landmark_verifiers_for_epoch(signing_epoch);
         if matches!(landmark.auth, L1LandmarkAuthProof::Stark { .. }) && wots_root.is_none() {
             return Err(
                 "SIMPLEX_SYNC: Stark landmark rejected because no wots_validator_set_root is pinned"
@@ -302,6 +310,16 @@ impl ConsensusState {
         queue.extend(ready_children);
     }
 
+    /// A hot batch and a late announcement can both satisfy a live verification.
+    /// In either case a positive answer must wait for the same storage barrier.
+    fn answer_pending_verify(&mut self, tx: oneshot::Sender<bool>, ok: bool) {
+        if ok && self.require_external_commitments {
+            self.unsynced_approvals.push(tx);
+        } else {
+            tx.send_lossy(ok);
+        }
+    }
+
     /// Verifies the buffered blocks in `queue` whose parents are known, answering their pending
     /// verify requests and cascading to their children. Returns the missing parent digests.
     /// With storage attached, approvals wait for `SimplexAutomaton::release_approvals`.
@@ -327,11 +345,7 @@ impl ConsensusState {
                 for (ctx, tx) in waiters {
                     let ok = standalone_ok
                         && self.verify_block_against_context(&ctx, d, &raw).is_ok();
-                    if ok && self.require_external_commitments {
-                        self.unsynced_approvals.push(tx);
-                    } else {
-                        tx.send_lossy(ok);
-                    }
+                    self.answer_pending_verify(tx, ok);
                 }
             }
             if standalone_ok {
@@ -420,7 +434,7 @@ impl ConsensusState {
                 if let Some(waiters) = self.pending_verifies.remove(d) {
                     for (ctx, tx) in waiters {
                         let ok = self.verify_block_against_context(&ctx, *d, b).is_ok();
-                        tx.send_lossy(ok);
+                        self.answer_pending_verify(tx, ok);
                     }
                 }
             }

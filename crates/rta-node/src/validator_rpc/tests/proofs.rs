@@ -56,6 +56,7 @@ fn validator_rpc_falls_back_to_verified_stark_across_epochs_without_cut() {
     st.set_validator_epoch(2);
     let state = Arc::new(Mutex::new(st));
     let (tx, mut rx) = futures::channel::mpsc::unbounded();
+    let committer_state = Arc::clone(&state);
     let worker = std::thread::spawn(move || {
         for lm in [stark.clone(), stark, old_qc] {
             let mut next = || futures::executor::block_on(rx.next()).unwrap();
@@ -80,6 +81,10 @@ fn validator_rpc_falls_back_to_verified_stark_across_epochs_without_cut() {
             else {
                 panic!("expected active epoch cut")
             };
+            assert!(
+                committer_state.try_lock().is_ok(),
+                "the committer must be able to publish a commit while RPC waits for a cut"
+            );
             reply.send_lossy(None);
         }
     });
