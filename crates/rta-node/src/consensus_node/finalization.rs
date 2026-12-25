@@ -29,14 +29,11 @@ impl ConsensusState {
             waiters.retain(|(_, (_, tx))| !tx.is_closed());
             !waiters.is_empty()
         });
-        if self.finalized_log.len() > self.finalized_log_cap {
-            let excess = self.finalized_log.len() - self.finalized_log_cap;
-            self.finalized_log.drain(..excess);
-        }
+        self.finalized_log.trim();
         // Keep `finalized_digests` bounded to the retained window plus `tip_digest`.
         self.finalized_digests.clear();
         self.finalized_digests.insert(tip_digest);
-        for e in &self.finalized_log {
+        for e in self.finalized_log.iter() {
             self.finalized_digests.insert(e.digest);
         }
     }
@@ -465,6 +462,19 @@ impl ConsensusState {
             self.unsynced_approvals.push(tx);
         } else {
             tx.send_lossy(ok);
+        }
+    }
+
+    /// Drops the waiting verify and certify requests for `block` without an answer.
+    pub(super) fn drop_requests_for(&mut self, block: &SimplexBlock) {
+        let (digest, parent) = (block.digest(), Sha256Digest::from(*block.parent_digest));
+        self.pending_verifies.remove(&digest);
+        self.pending_certifies.remove(&digest);
+        if let Some(waiters) = self.waiting_on_parent.get_mut(&parent) {
+            waiters.retain(|(d, _)| *d != digest);
+        }
+        if let Some(waiters) = self.waiting_certifies_on_parent.get_mut(&parent) {
+            waiters.retain(|(d, _)| *d != digest);
         }
     }
 

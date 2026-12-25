@@ -62,6 +62,7 @@ use commonware_storage::{
             },
         },
         value::VariableEncoding,
+        Error as QmdbError,
     },
     translator::EightCap,
     Context as StorageContext,
@@ -1073,8 +1074,7 @@ pub struct StorageEngine<E: StorageContext + Spawner + Supervisor, S: Strategy =
     mtc_journal_ordinals: u64,
     archive: Option<BlockArchiveBackend<E>>,
     auth_archive: Option<PrunableArchive<EightCap, E, FixedBytes<32>, StoredHotAuthRecord>>,
-    landmarks: BTreeMap<u64, L1LandmarkRecord>,
-    landmark_positions: BTreeMap<u64, u64>,
+    landmarks: BTreeMap<u64, landmarks::LandmarkIndex>,
     landmark_journal: Option<VariableJournal<E, Vec<u8>>>,
     hot_pruned_below_height: u64,
     head_meta: Option<Metadata<E, U64, Vec<u8>>>,
@@ -1120,7 +1120,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         self.commit_anchor.as_ref().map_or(0, |a| a.height)
     }
 
-    fn check_not_poisoned(&self) -> Result<(), String> {
+    pub(crate) fn check_not_poisoned(&self) -> Result<(), String> {
         if self.poisoned {
             Err("STORAGE_ENGINE_POISONED: reopen StorageEngine to recover after I/O failure"
                 .into())

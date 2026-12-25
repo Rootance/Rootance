@@ -296,3 +296,51 @@ fn a_missing_block_is_requested_late_and_from_the_leader_first() {
         assert!(automaton.state.lock().unwrap().fetching.is_empty());
     });
 }
+
+/// A storage error says nothing about the block. A refusal would make consensus give up on it.
+#[test]
+fn storage_errors_give_no_answer_instead_of_a_refusal() {
+    deterministic::Runner::seeded(0x51AB_9942).start(|context| async move {
+        let mut peers = Peers::connect(&context, 0xF0).await;
+        let leader = peers.leaders[0];
+        let (digest, block) = peers.first_block();
+        let ctx = peers.first_context();
+        for (offset, storage_works) in [(1, true), (2, false)] {
+            let index = (leader + offset) % 4;
+            let (tx, rx) = peers.channels[index].take().unwrap();
+            let state = Arc::new(Mutex::new(peers.state(index)));
+            let (archive, mut requests) = futures::channel::mpsc::unbounded();
+            context.child("storage").spawn(move |_| async move {
+                while let Some(request) = requests.next().await {
+                    if let ArchiveRequest::SpeculativePrepare { reply, .. } = request {
+                        // Commitments that do not match the block, or an I/O error.
+                        reply.send_lossy(if storage_works {
+                            Ok((1, ExternalBlockCommitments {
+                                state_root: [1; 32],
+                                block_mmb_root: [2; 32],
+                                ct_mmb_root: [3; 32],
+                            }))
+                        } else {
+                            Err("disk error".into())
+                        });
+                    }
+                }
+            });
+            let mut automaton = SimplexAutomaton::new(Arc::clone(&state), tx, Some(archive));
+            spawn_backfill_actor(context.child("backfill"), automaton.clone(), rx);
+            let expected = storage_works.then_some(false);
+
+            // Consensus asks before the block arrives.
+            let verified = automaton.verify(ctx.clone(), digest).await;
+            let certified = automaton.certify(ctx.round, digest).await;
+            peers.announce(leader, index, block.clone()).await;
+            assert_eq!((verified.await.ok(), certified.await.ok()), (expected, expected));
+
+            // And once it is here.
+            state.lock().unwrap().received_raw.insert(digest, block.clone());
+            let verified = automaton.verify(ctx.clone(), digest).await;
+            let certified = automaton.certify(ctx.round, digest).await;
+            assert_eq!((verified.await.ok(), certified.await.ok()), (expected, expected));
+        }
+    });
+}

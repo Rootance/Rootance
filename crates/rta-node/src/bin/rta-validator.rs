@@ -34,7 +34,7 @@ use rta_core::{
 };
 use rta_node::{
     consensus_node::{
-        spawn_backfill_actor, spawn_landmark_wots_actor, spawn_micro_batch_actor,
+        first_to_stop, spawn_backfill_actor, spawn_landmark_wots_actor, spawn_micro_batch_actor,
         spawn_qmdb_committer, start_simplex_engine_with_strategy, LandmarkWotsNodeConfig,
         ConsensusState, GenesisTemplate, SimplexAutomaton, SimplexTimingConfig,
     },
@@ -775,7 +775,7 @@ fn main() {
         }
         let pending_blocks = store.take_pending_blocks();
 
-        let _committer = spawn_qmdb_committer(
+        let committer = spawn_qmdb_committer(
             context.child("committer"),
             store,
             Arc::clone(&state),
@@ -799,8 +799,8 @@ fn main() {
         let automaton = SimplexAutomaton::new(Arc::clone(&state), bf_tx, Some(archive_tx))
             .with_slot_timer(context.child("slot_timer"));
         automaton.restore_pending_blocks(pending_blocks).await;
-        let _backfill = spawn_backfill_actor(context.child("backfill"), automaton.clone(), bf_rx);
-        let _micro_batch = spawn_micro_batch_actor(
+        let backfill = spawn_backfill_actor(context.child("backfill"), automaton.clone(), bf_rx);
+        let micro_batch = spawn_micro_batch_actor(
             context.child("micro_batch"),
             Arc::clone(&state),
             mb_tx,
@@ -832,8 +832,17 @@ fn main() {
             resolver,
         );
 
-        let _ = futures::join!(p2p_handle, engine_handle);
+        let stopped = first_to_stop(vec![
+            ("storage", committer),
+            ("block exchange", backfill),
+            ("micro-batch", micro_batch),
+            ("network", p2p_handle),
+            ("consensus", engine_handle),
+        ])
+        .await;
+        eprintln!(
+            "FATAL: the {stopped} task stopped, so the validator exits. Check the disk and the messages above. After a restart it continues from what is on disk."
+        );
+        std::process::exit(1);
     });
-
-    rpc_handle.shutdown();
 }

@@ -818,7 +818,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             committed_h,
         )
         .await?;
-        let mut journaled: BTreeMap<u64, (L1LandmarkRecord, u64)> = BTreeMap::new();
+        let mut landmarks: BTreeMap<u64, landmarks::LandmarkIndex> = BTreeMap::new();
         let lm_bounds = landmark_journal.bounds();
         if lm_bounds.start < lm_bounds.end {
             let mut cur_pos = lm_bounds.start;
@@ -833,7 +833,10 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 for raw in batch.items {
                     let rec = cbor2::from_slice::<L1LandmarkRecord>(&raw)
                         .map_err(|e| format!("decode journaled L1LandmarkRecord: {e}"))?;
-                    journaled.insert(rec.landmark_id, (rec, cur_pos));
+                    landmarks.insert(
+                        rec.landmark_id,
+                        landmarks::LandmarkIndex::new(&rec, cur_pos),
+                    );
                     cur_pos = cur_pos.saturating_add(1);
                 }
             }
@@ -850,7 +853,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 else {
                     continue;
                 };
-                if journaled.contains_key(lm_id) {
+                if landmarks.contains_key(lm_id) {
                     continue;
                 }
                 let (next_journal, pos) = landmark_journal
@@ -858,7 +861,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                     .await
                     .map_err(|e| format!("LandmarkAnchorStore migration append failed: {e}"))?;
                 landmark_journal = next_journal;
-                journaled.insert(*lm_id, (rec, pos));
+                landmarks.insert(*lm_id, landmarks::LandmarkIndex::new(&rec, pos));
             }
             landmark_journal = landmark_journal
                 .sync()
@@ -876,14 +879,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 .await
                 .map_err(|e| format!("HeadMeta landmark migration sync failed: {e}"))?;
         }
-        let mut landmarks: BTreeMap<u64, L1LandmarkRecord> = BTreeMap::new();
-        let mut landmark_positions: BTreeMap<u64, u64> = BTreeMap::new();
-        for (id, (rec, pos)) in journaled {
-            if rec.tree_size <= committed_h {
-                landmarks.insert(id, rec);
-                landmark_positions.insert(id, pos);
-            }
-        }
+        landmarks.retain(|_, r| r.tree_size <= committed_h);
         let max_covered = landmarks.values().map(|r| r.tree_size).max().unwrap_or(0);
         let hot_pruned_below_height = lm_meta.hot_pruned_below_height.min(max_covered + 1);
 
@@ -903,7 +899,6 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             archive: Some(archive),
             auth_archive: Some(auth_archive),
             landmarks,
-            landmark_positions,
             landmark_journal: Some(landmark_journal),
             hot_pruned_below_height,
             head_meta: Some(head_meta),

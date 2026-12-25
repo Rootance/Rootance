@@ -133,7 +133,7 @@ QMDB proofs for accounts, certificates and arbitrary state keys also support the
 
 1. **`ColdCanonicalArchive`**: zstd-compressed witness-stripped `StoredCanonicalBlock`s (`92%–96%` smaller);
 2. **`PrunableAuthArchive`**: 24-hour sliding hot window (`43,200` blocks) of per-block `MlDsa65Certificate`s and `DetachedWitnessBundle`s, strictly clamped to `<= max_landmark_covered_height + 1` so unanchored tip blocks are never pruned prematurely;
-3. **`LandmarkAnchorStore`**: dedicated append-only `VariableJournal` storing permanent `L1LandmarkRecord`s (and idempotent write-once STARK upgrades) without bloating per-block `HeadMeta` syncs.
+3. **`LandmarkAnchorStore`**: dedicated append-only `VariableJournal` storing permanent `L1LandmarkRecord`s (and idempotent write-once STARK upgrades) without bloating per-block `HeadMeta` syncs. Memory holds only a small index entry per landmark. Records are read from disk when needed.
 
 Validators catching up from `> 24h` behind receive `BatchFinalityAuth::LandmarkAnchored` batches, verify the landmark and RFC 9162 header inclusion path, and replay witness-free canonical blocks straight up to the hot window — and can immediately relay `LandmarkAnchored` batches to downstream peers as well.
 

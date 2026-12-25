@@ -180,38 +180,48 @@ async fn extend(
     count: u64,
 ) -> Vec<[u8; 32]> {
     let mut digests = Vec::new();
-    let mut parent = (View::new(0), state.tip_digest);
     for view in 1..=count {
-        let ctx = SimplexContext {
-            round: Round::new(Epoch::new(epoch), View::new(view)),
-            leader: schemes[0].signing_key().unwrap().public_key(),
-            parent,
-        };
-        let pending = state.prepare_proposal(&ctx).unwrap();
-        let (token, commitments) = store
-            .prepare_speculative_block(
-                digest_bytes(&parent.1),
-                pending.prepared.height(),
-                pending.prepared.state_delta(),
-            )
-            .await
-            .unwrap();
-        let (digest, block, header) = state
-            .finish_proposal(&ctx, pending, Some(commitments))
-            .unwrap();
-        store
-            .register_speculative_block(token, digest_bytes(&digest), header)
-            .unwrap();
-        let cert = finalization_certificate(schemes, &block, digest);
-        let mut committed = state
-            .try_commit_finalization(epoch, view, digest, cert)
-            .unwrap();
-        let (mut entry, delta) = committed.pop().unwrap();
+        let (mut entry, delta) = finalize_next(state, store, schemes, epoch, view).await;
         store.commit_entry(&mut entry, &delta).await.unwrap();
-        digests.push(digest_bytes(&digest));
-        parent = (View::new(view), digest);
+        digests.push(digest_bytes(&entry.digest));
     }
     digests
+}
+
+/// Finalizes the block of `view` on top of the tip, but leaves it to the caller to commit it.
+async fn finalize_next(
+    state: &mut ConsensusState,
+    store: &mut SimStore,
+    schemes: &[MlDsa65SimplexScheme],
+    epoch: u64,
+    view: u64,
+) -> (FinalizedSimplexEntry, StateDelta) {
+    let parent = (View::new(view - 1), state.tip_digest);
+    let ctx = SimplexContext {
+        round: Round::new(Epoch::new(epoch), View::new(view)),
+        leader: schemes[0].signing_key().unwrap().public_key(),
+        parent,
+    };
+    let pending = state.prepare_proposal(&ctx).unwrap();
+    let (token, commitments) = store
+        .prepare_speculative_block(
+            digest_bytes(&parent.1),
+            pending.prepared.height(),
+            pending.prepared.state_delta(),
+        )
+        .await
+        .unwrap();
+    let (digest, block, header) = state
+        .finish_proposal(&ctx, pending, Some(commitments))
+        .unwrap();
+    store
+        .register_speculative_block(token, digest_bytes(&digest), header)
+        .unwrap();
+    let cert = finalization_certificate(schemes, &block, digest);
+    let mut committed = state
+        .try_commit_finalization(epoch, view, digest, cert)
+        .unwrap();
+    committed.pop().unwrap()
 }
 
 fn four_validator_setup(seed: u8) -> (GenesisTemplate, Vec<MlDsa65SimplexScheme>) {
@@ -283,5 +293,6 @@ mod beacon;
 mod dissemination;
 mod epoch;
 mod landmark;
+mod limits;
 mod proposals;
 mod restart;

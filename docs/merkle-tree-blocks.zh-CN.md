@@ -147,7 +147,7 @@ Rootance 的外科手术式方案精准划定了边界：
 
 1. **`ColdCanonicalArchive`（冷规范块归档）**：持久化剥离大签名后的紧凑 `StoredCanonicalBlock`（体积缩减 `92%–96%`）；
 2. **`PrunableAuthArchive`（24 小时滑动热鉴权库）**：只保留最近 24 小时（`43,200` 块）内的 `MlDsa65Certificate` 与 `DetachedWitnessBundle`。**铁律水位保护**：裁剪水位永远被钳制在 `<= max_landmark_covered_height + 1`，任何尚未被永久地标覆盖的区块绝不允许提前裁掉证书；
-3. **`LandmarkAnchorStore`（独立追加式地标日志）**：所有 `L1LandmarkRecord`（及后续 STARK 升级帧）写入独立的追加式 `VariableJournal`，避免每块同步的 `HeadMeta` 随时间膨胀。
+3. **`LandmarkAnchorStore`（独立追加式地标日志）**：所有 `L1LandmarkRecord`（及后续 STARK 升级帧）写入独立的追加式 `VariableJournal`，避免每块同步的 `HeadMeta` 随时间膨胀。内存中每个地标只留一条很小的索引，完整记录在需要时从磁盘读取。
 
 当一台离线了几天甚至刚从零启动的新验证者请求追赶 24 小时以前的历史区块时，上游节点自动发送 **`BatchFinalityAuth::LandmarkAnchored`** 冷批次（紧凑规范块序列 + 覆盖该区间的永久地标 + 末尾块头通向地标根的 RFC 9162 包含路径）。新节点先核验地标与块头树根，再逐块执行无见证 `replay_canonical_block` 即可安全追平至热窗口，并在追平后同样具备继续为下一台新节点中继冷历史的能力。
 

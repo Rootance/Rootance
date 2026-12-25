@@ -106,6 +106,7 @@ pub enum ArchiveRequest {
     /// (clamped to `max_landmark_covered_height + 1`).
     PruneHotAuthUpTo(u64, oneshot::Sender<Option<Result<u64, String>>>),
     /// Lists all permanently retained [`L1LandmarkRecord`]s.
+    #[cfg(test)]
     GetLandmarks(oneshot::Sender<Option<Vec<L1LandmarkRecord>>>),
     /// Resolves a Landmark proof bundle `(landmark, post_root_inclusion_proof, optional_qc_ancestry_proof)`
     /// for `target_height` (`known_landmark_id` if specified, else earliest covering Landmark).
@@ -183,11 +184,12 @@ async fn archived_range<E: StorageContext + Spawner + Supervisor, S: Strategy>(
     }
 
     // Cold (>24h pruned) catch-up path anchored to the next permanent `L1LandmarkRecord`:
-    let first_landmark = store.covering_landmark_for_height(from_height)?.clone();
+    let first_id = store.covering_landmark(from_height, 0)?;
+    let first_tree_size = store.landmark_index(first_id)?.tree_size;
     let mut blocks = Vec::new();
     let mut bytes: usize = 0;
     let mut height = from_height;
-    while height <= first_landmark.tree_size && blocks.len() < MAX_SYNC_BATCH_BLOCKS {
+    while height <= first_tree_size && blocks.len() < MAX_SYNC_BATCH_BLOCKS {
         if from_height < store.hot_pruned_below_height()
             && height >= store.hot_pruned_below_height()
         {
@@ -226,13 +228,12 @@ async fn archived_range<E: StorageContext + Spawner + Supervisor, S: Strategy>(
             }
         }
     }
-    let landmark = if first_landmark.header.latest_strong_beacon_round >= max_pruned_seed_round {
-        first_landmark
+    let landmark_id = if store.landmark_index(first_id)?.beacon_round >= max_pruned_seed_round {
+        first_id
     } else {
-        store
-            .covering_landmark_for_height_and_round(last.height, max_pruned_seed_round)?
-            .clone()
+        store.covering_landmark(last.height, max_pruned_seed_round)?
     };
+    let landmark = store.read_landmark(landmark_id).await.ok()??;
     let end_proof = store
         .prove_header_inclusion_at_size(landmark.tree_size, last.height - 1)
         .ok()?;
@@ -296,11 +297,11 @@ async fn persist_certified_landmark_from_parts<
         })
     };
     let record = L1LandmarkRecord {
-        landmark_id: latest.map_or(1, |r| r.landmark_id.saturating_add(1)),
+        landmark_id: latest.map_or(1, |(id, _)| id.saturating_add(1)),
         epoch: header.epoch,
         epoch_landmark_idx: latest
-            .filter(|r| r.epoch == header.epoch)
-            .map_or(0, |r| r.epoch_landmark_idx.saturating_add(1)),
+            .filter(|(_, r)| r.epoch == header.epoch)
+            .map_or(0, |(_, r)| r.epoch_landmark_idx.saturating_add(1)),
         tree_size: height,
         post_header_log_root: store.header_log().historical_root(height)?.into(),
         prev_frontier_peaks: store.header_log().active_peaks_at_size(height - 1)?,
@@ -378,7 +379,7 @@ async fn number_synced_landmark<E: StorageContext + Spawner + Supervisor, S: Str
     let genesis_ms = landmark_genesis_ms(store).await?;
     let mut last = store
         .latest_landmark()
-        .map(|r| (r.tree_size, r.landmark_id, r.epoch, r.epoch_landmark_idx));
+        .map(|(id, r)| (r.tree_size, id, r.epoch, r.epoch_landmark_idx));
     for h in last.map_or(1, |(tree_size, ..)| tree_size + 1)..=lm.tree_size {
         let rec = store
             .get_cold_block_record(h)
@@ -424,23 +425,18 @@ async fn reconcile_unpersisted_landmarks_on_open<
     store: &mut StorageEngine<E, S>,
     state: &Arc<Mutex<ConsensusState>>,
     participants: usize,
-) -> VecDeque<SimplexHeader> {
+) -> Result<VecDeque<SimplexHeader>, String> {
     let mut pending = VecDeque::new();
     let committed_top = store.committed_height();
     let start_h = store.max_landmark_covered_height().saturating_add(1);
     if start_h == 0 || start_h > committed_top {
-        return pending;
+        return Ok(pending);
     }
     // Never guess: `0` would select the clockless rule and persist landmarks at other heights.
-    let genesis_ms = match landmark_genesis_ms(store).await {
-        Ok(ms) => ms,
-        Err(e) => {
-            eprintln!("[rta-validator] post-crash L1 landmark recovery skipped: {e}");
-            return pending;
-        }
-    };
+    let genesis_ms = landmark_genesis_ms(store).await?;
     for h in start_h..=committed_top {
-        let Ok(Some(rec)) = store.get_block_record(h).await else {
+        // A skipped boundary would shift the number of every later landmark.
+        let Some(rec) = store.get_block_record(h).await? else {
             continue;
         };
         let Ok(blk) = cbor2::from_slice::<SimplexBlock>(&rec.simplex_block) else {
@@ -473,7 +469,7 @@ async fn reconcile_unpersisted_landmarks_on_open<
             }
         }
     }
-    pending
+    Ok(pending)
 }
 
 /// Spawns the durable four-pillar [`StorageEngine`] task (`RFC-002 §4.1 & §5.2`):
@@ -508,6 +504,10 @@ where
 
 /// Spawns the durable four-pillar [`StorageEngine`] task with an optional automatic MTC
 /// checkpoint + landmark publisher (`R2-MT-03`).
+///
+/// The task ends at the first storage failure, or once nobody can send requests any more. It never
+/// skips a block that it could not commit: consensus would go on with a state that is not on disk.
+/// The validator must stop with it. After a restart it continues from what is on disk.
 pub fn spawn_qmdb_committer_with_mtc_publisher<E, S>(
     context: E,
     mut store: StorageEngine<E, S>,
@@ -520,557 +520,586 @@ where
     S: Strategy,
 {
     context.spawn(move |_| async move {
-        if store.commit_anchor().is_none() {
-            let (template, genesis_digest) = {
-                let st = state.lock().unwrap();
-                (st.template.clone(), st.genesis_digest)
-            };
-            if let Ok(genesis_chain) = template.instantiate_chain(&template.genesis_snapshot) {
-                if let Err(e) = store
-                    .seed_genesis_if_empty(&genesis_chain, digest_bytes(&genesis_digest))
-                    .await
-                {
-                    eprintln!("FATAL: StorageEngine genesis seed failed: {e}");
-                    if store.is_poisoned() {
-                        return;
-                    }
+        if let Err(e) = run_committer(&mut store, &state, &mut rx, &mut mtc_publisher).await {
+            eprintln!("FATAL: storage failed, nothing more is committed: {e}");
+        }
+    })
+}
+
+/// Waits for the first of a validator's tasks to end and returns its name. Each of them has to run
+/// for as long as the process does. Without storage, for example, consensus would go on in memory.
+pub async fn first_to_stop(tasks: Vec<(&'static str, Handle<()>)>) -> &'static str {
+    let tasks = tasks.into_iter().map(|(name, task)| {
+        Box::pin(async move {
+            let _ = task.await;
+            name
+        })
+    });
+    futures::future::select_all(tasks).await.0
+}
+
+/// The error in `result`, if it left the store unusable.
+fn fatal<E: StorageContext + Spawner + Supervisor, S: Strategy, T>(
+    store: &StorageEngine<E, S>,
+    result: &Result<T, String>,
+) -> Result<(), String> {
+    match result {
+        Err(e) if store.is_poisoned() => Err(e.clone()),
+        _ => Ok(()),
+    }
+}
+
+async fn run_committer<E, S>(
+    store: &mut StorageEngine<E, S>,
+    state: &Arc<Mutex<ConsensusState>>,
+    rx: &mut futures::channel::mpsc::UnboundedReceiver<ArchiveRequest>,
+    mtc_publisher: &mut Option<MtcCommitCheckpointFn>,
+) -> Result<(), String>
+where
+    E: StorageContext + Spawner + Supervisor,
+    S: Strategy,
+{
+    if store.commit_anchor().is_none() {
+        let (template, genesis_digest) = {
+            let st = state.lock().unwrap();
+            (st.template.clone(), st.genesis_digest)
+        };
+        if let Ok(genesis_chain) = template.instantiate_chain(&template.genesis_snapshot) {
+            store
+                .seed_genesis_if_empty(&genesis_chain, digest_bytes(&genesis_digest))
+                .await
+                .map_err(|e| format!("genesis seed: {e}"))?;
+        }
+    }
+
+    let participants = state.lock().unwrap().scheme.participants().len();
+    let mut priority_queue: VecDeque<ArchiveRequest> = VecDeque::new();
+    let mut mtc_publish_queue: VecDeque<ArchiveRequest> = VecDeque::new();
+    let mut read_queue: VecDeque<ArchiveRequest> = VecDeque::new();
+    let mut pending_landmark_boundaries =
+        reconcile_unpersisted_landmarks_on_open(store, state, participants)
+            .await
+            .map_err(|e| format!("L1 landmark recovery: {e}"))?;
+    let mut closed = false;
+    const MAX_QUEUED_MTC_PUBLISH: usize = 16;
+
+    let route = |req: ArchiveRequest,
+                 priority: &mut VecDeque<ArchiveRequest>,
+                 mtc_pub: &mut VecDeque<ArchiveRequest>,
+                 reads: &mut VecDeque<ArchiveRequest>| {
+        match req {
+            ArchiveRequest::SpeculativePrepare { .. }
+            | ArchiveRequest::SpeculativeRegister { .. }
+            | ArchiveRequest::SyncPendingBlocks(_)
+            | ArchiveRequest::SpeculativeDiscard(_)
+            | ArchiveRequest::Commit(_, _)
+            | ArchiveRequest::PersistLandmark(_)
+            | ArchiveRequest::UpgradeLandmarkStark { .. }
+            | ArchiveRequest::PruneHotAuthUpTo(_, _) => priority.push_back(req),
+            ArchiveRequest::PublishMtcCheckpoint { reply, .. }
+                if mtc_pub.len() >= MAX_QUEUED_MTC_PUBLISH =>
+            {
+                reply.send_lossy(Some(Err("MTC_PUBLISH_QUEUE_FULL".into())));
+            }
+            ArchiveRequest::PublishMtcCheckpoint { .. } => mtc_pub.push_back(req),
+            other => {
+                if reads.len() >= MAX_QUEUED_ARCHIVE_READS {
+                    let _ = reads.pop_front();
                 }
+                reads.push_back(other);
             }
         }
+    };
 
-        let participants = state.lock().unwrap().scheme.participants().len();
-        let mut priority_queue: VecDeque<ArchiveRequest> = VecDeque::new();
-        let mut mtc_publish_queue: VecDeque<ArchiveRequest> = VecDeque::new();
-        let mut read_queue: VecDeque<ArchiveRequest> = VecDeque::new();
-        let mut pending_landmark_boundaries =
-            reconcile_unpersisted_landmarks_on_open(&mut store, &state, participants).await;
-        let mut closed = false;
-        const MAX_QUEUED_MTC_PUBLISH: usize = 16;
-
-        let route = |req: ArchiveRequest,
-                     priority: &mut VecDeque<ArchiveRequest>,
-                     mtc_pub: &mut VecDeque<ArchiveRequest>,
-                     reads: &mut VecDeque<ArchiveRequest>| {
-            match req {
-                ArchiveRequest::SpeculativePrepare { .. }
-                | ArchiveRequest::SpeculativeRegister { .. }
-                | ArchiveRequest::SyncPendingBlocks(_)
-                | ArchiveRequest::SpeculativeDiscard(_)
-                | ArchiveRequest::Commit(_, _)
-                | ArchiveRequest::PersistLandmark(_)
-                | ArchiveRequest::UpgradeLandmarkStark { .. }
-                | ArchiveRequest::PruneHotAuthUpTo(_, _) => priority.push_back(req),
-                ArchiveRequest::PublishMtcCheckpoint { reply, .. }
-                    if mtc_pub.len() >= MAX_QUEUED_MTC_PUBLISH =>
-                {
-                    reply.send_lossy(Some(Err("MTC_PUBLISH_QUEUE_FULL".into())));
-                }
-                ArchiveRequest::PublishMtcCheckpoint { .. } => mtc_pub.push_back(req),
-                other => {
-                    if reads.len() >= MAX_QUEUED_ARCHIVE_READS {
-                        let _ = reads.pop_front();
-                    }
-                    reads.push_back(other);
-                }
-            }
-        };
-
+    loop {
+        // Landmark and MTC checkpoint writes have printed their own error by now.
+        store.check_not_poisoned()?;
         loop {
-            loop {
-                match rx.try_recv() {
-                    Ok(r) => route(r, &mut priority_queue, &mut mtc_publish_queue, &mut read_queue),
-                    Err(futures::channel::mpsc::TryRecvError::Closed) => {
-                        closed = true;
-                        break;
-                    }
-                    Err(futures::channel::mpsc::TryRecvError::Empty) => break,
-                }
-            }
-            if priority_queue.is_empty() && mtc_publish_queue.is_empty() && read_queue.is_empty() {
-                if let Err(e) = store.flush_head().await {
-                    eprintln!("FATAL: failed to flush storage head: {e}");
+            match rx.try_recv() {
+                Ok(r) => route(r, &mut priority_queue, &mut mtc_publish_queue, &mut read_queue),
+                Err(futures::channel::mpsc::TryRecvError::Closed) => {
+                    closed = true;
                     break;
                 }
-                if closed {
-                    break;
-                }
-                match rx.next().await {
-                    Some(r) => route(r, &mut priority_queue, &mut mtc_publish_queue, &mut read_queue),
-                    None => break,
-                }
-                continue;
+                Err(futures::channel::mpsc::TryRecvError::Empty) => break,
             }
-            if let Some(req) = priority_queue
-                .pop_front()
-                .or_else(|| mtc_publish_queue.pop_front())
-            {
-                match req {
-                    ArchiveRequest::SpeculativePrepare {
-                        parent_digest,
-                        height,
-                        delta,
-                        reply,
-                    } => {
-                        let res = store
-                            .prepare_speculative_block(parent_digest, height, &delta)
-                            .await;
-                        reply.send_lossy(res);
-                    }
-                    ArchiveRequest::SpeculativeRegister {
+        }
+        if priority_queue.is_empty() && mtc_publish_queue.is_empty() && read_queue.is_empty() {
+            store.flush_head().await?;
+            if closed {
+                return Ok(());
+            }
+            match rx.next().await {
+                Some(r) => route(r, &mut priority_queue, &mut mtc_publish_queue, &mut read_queue),
+                None => return Ok(()),
+            }
+            continue;
+        }
+        if let Some(req) = priority_queue
+            .pop_front()
+            .or_else(|| mtc_publish_queue.pop_front())
+        {
+            match req {
+                ArchiveRequest::SpeculativePrepare {
+                    parent_digest,
+                    height,
+                    delta,
+                    reply,
+                } => {
+                    let res = store
+                        .prepare_speculative_block(parent_digest, height, &delta)
+                        .await;
+                    let failure = fatal(store, &res);
+                    reply.send_lossy(res);
+                    failure?;
+                }
+                ArchiveRequest::SpeculativeRegister {
+                    prep_token,
+                    simplex_digest,
+                    header_hash,
+                    height,
+                    encoded_block,
+                } => {
+                    let _ = store.register_speculative_block(
                         prep_token,
                         simplex_digest,
                         header_hash,
-                        height,
-                        encoded_block,
-                    } => {
-                        let _ = store.register_speculative_block(
-                            prep_token,
-                            simplex_digest,
-                            header_hash,
-                        );
-                        if let Some(encoded) = encoded_block {
-                            if let Err(e) = store
-                                .append_pending_block(height, simplex_digest, encoded)
-                                .await
-                            {
-                                eprintln!("FATAL: {e}; halting committer task");
-                                break;
+                    );
+                    if let Some(encoded) = encoded_block {
+                        store
+                            .append_pending_block(height, simplex_digest, encoded)
+                            .await?;
+                    }
+                }
+                ArchiveRequest::SyncPendingBlocks(reply) => {
+                    let res = store.sync_pending_blocks().await;
+                    let failure = fatal(store, &res);
+                    reply.send_lossy(res);
+                    failure?;
+                }
+                ArchiveRequest::SpeculativeDiscard(prep_token) => {
+                    let _ = store.discard_prepared_batch(prep_token);
+                }
+                ArchiveRequest::Commit(mut entry, delta) => {
+                    let certified = !entry.encoded_certificate.is_empty();
+                    let summary = store
+                        .commit_entry(&mut entry, &delta)
+                        .await
+                        .map_err(|e| format!("commit block #{}: {e}", entry.height))?;
+                    state.lock().unwrap().set_last_storage_commit(summary);
+                    // A cold batch can end before its covering landmark, then
+                    // switch to hot backfill. Count its boundaries just as on restart.
+                    if is_l1_landmark_boundary(
+                        delta.global_economics.genesis_unix_ms,
+                        entry.height,
+                        entry.ledger_block.timestamp_unix_ms,
+                        entry.ledger_block.emission_slots,
+                    ) {
+                        pending_landmark_boundaries
+                            .push_back(entry.simplex_block.effective_simplex_header());
+                    }
+                    if certified && entry.certified_digest == entry.digest
+                        && !pending_landmark_boundaries.is_empty()
+                    {
+                        persist_pending_boundaries(
+                            store,
+                            state,
+                            &mut pending_landmark_boundaries,
+                            entry.simplex_block.effective_simplex_header(),
+                            digest_bytes(&entry.digest),
+                            &entry.certificate,
+                        )
+                        .await;
+                    }
+                    if !delta.appended_mtc_entries.is_empty() {
+                        if let Some(publish_fn) = mtc_publisher.as_mut() {
+                            let now_unix = (entry.ledger_block.timestamp_unix_ms / 1_000).max(1);
+                            for track in [
+                                rta_core::mtc_plants::MtcCaTrack::TrackAPublicWebPki,
+                                rta_core::mtc_plants::MtcCaTrack::TrackBSovereignAgent,
+                            ] {
+                                if !delta
+                                    .appended_mtc_entries
+                                    .iter()
+                                    .any(|(t, _)| *t == track)
+                                {
+                                    continue;
+                                }
+                                let cp_opt = {
+                                    let log_ref = store.mtc_tiled_store().current_log(track);
+                                    publish_fn(track, log_ref, now_unix)
+                                };
+                                match cp_opt {
+                                    Ok(Some(cp)) => {
+                                        let result = match store
+                                            .publish_mtc_checkpoint_durable(track, cp)
+                                            .await
+                                        {
+                                            Ok(()) => store
+                                                .allocate_mtc_landmark_durable(
+                                                    track,
+                                                    now_unix,
+                                                    track.default_max_lifetime_secs(),
+                                                )
+                                                .await
+                                                .map(|_| ())
+                                                .map_err(|e| format!("CHECKPOINT_COMMITTED_LANDMARK_PENDING: {e}")),
+                                            Err(e) => Err(e),
+                                        };
+                                        if let Err(e) = result {
+                                            eprintln!(
+                                                "[rta-validator] MTC auto-checkpoint publish failed for {}: {e}",
+                                                track.slug()
+                                            );
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        eprintln!(
+                                            "[rta-validator] MTC auto-checkpoint publish skipped for {}: {e}",
+                                            track.slug()
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
-                    ArchiveRequest::SyncPendingBlocks(reply) => {
-                        reply.send_lossy(store.sync_pending_blocks().await);
+                    let global = &delta.global_economics;
+                    if let Some(id) = global
+                        .qvsp
+                        .and_then(|q| q.required_halt(entry.height, global.last_block_timestamp_ms))
+                    {
+                        let hook = state.lock().unwrap().upgrade_halt;
+                        if let Some(halt) = hook {
+                            store.flush_head().await.map_err(|e| {
+                                format!("sync upgrade boundary #{}: {e}", entry.height)
+                            })?;
+                            halt(id);
+                            return Ok(());
+                        }
                     }
-                    ArchiveRequest::SpeculativeDiscard(prep_token) => {
-                        let _ = store.discard_prepared_batch(prep_token);
+                }
+                ArchiveRequest::PublishMtcCheckpoint {
+                    track,
+                    checkpoint,
+                    allocate_landmark,
+                    operator_token,
+                    landmark_ca_sig,
+                    now_unix,
+                    reply,
+                } => {
+                    let res = async {
+                        if !checkpoint.has_complete_note_meta() {
+                            return Err("MISSING_CHECKPOINT_NOTE_KEY_ID_META".to_string());
+                        }
+                        let _ = checkpoint.to_c2sp_checkpoint_text()?;
+                        let eff_now = now_unix.max(1);
+                        if allocate_landmark {
+                            store.authorize_external_mtc_landmark_alloc(
+                                track,
+                                &checkpoint,
+                                eff_now,
+                                operator_token.as_deref(),
+                                landmark_ca_sig.as_deref(),
+                            )?;
+                        }
+                        let log_number = checkpoint.log_number;
+                        store.publish_mtc_checkpoint_durable(track, checkpoint).await?;
+                        if allocate_landmark {
+                            let lm = store
+                                .allocate_mtc_landmark_for_log_durable(
+                                    track,
+                                    log_number,
+                                    eff_now,
+                                    track.default_max_lifetime_secs(),
+                                )
+                                .await
+                                .map_err(|e| format!("CHECKPOINT_COMMITTED_LANDMARK_PENDING: {e}"))?;
+                            if lm.is_some() {
+                                store.note_external_mtc_landmark_allocated(track, eff_now);
+                            }
+                            Ok(lm)
+                        } else {
+                            Ok(None)
+                        }
                     }
-                    ArchiveRequest::Commit(mut entry, delta) => {
-                        let certified = !entry.encoded_certificate.is_empty();
-                        match store.commit_entry(&mut entry, &delta).await {
-                            Ok(summary) => {
-                                state.lock().unwrap().set_last_storage_commit(summary);
-                                // A cold batch can end before its covering landmark, then
-                                // switch to hot backfill. Count its boundaries just as on restart.
-                                if is_l1_landmark_boundary(
-                                    delta.global_economics.genesis_unix_ms,
-                                    entry.height,
-                                    entry.ledger_block.timestamp_unix_ms,
-                                    entry.ledger_block.emission_slots,
-                                ) {
-                                    pending_landmark_boundaries
-                                        .push_back(entry.simplex_block.effective_simplex_header());
-                                }
-                                if certified && entry.certified_digest == entry.digest
-                                    && !pending_landmark_boundaries.is_empty()
-                                {
-                                    persist_pending_boundaries(
-                                        &mut store,
-                                        &state,
-                                        &mut pending_landmark_boundaries,
-                                        entry.simplex_block.effective_simplex_header(),
-                                        digest_bytes(&entry.digest),
-                                        &entry.certificate,
-                                    )
-                                    .await;
-                                }
-                                if !delta.appended_mtc_entries.is_empty() {
-                                    if let Some(ref mut publish_fn) = mtc_publisher {
-                                        let now_unix = (entry.ledger_block.timestamp_unix_ms / 1_000).max(1);
-                                        for track in [
-                                            rta_core::mtc_plants::MtcCaTrack::TrackAPublicWebPki,
-                                            rta_core::mtc_plants::MtcCaTrack::TrackBSovereignAgent,
-                                        ] {
-                                            if !delta
-                                                .appended_mtc_entries
-                                                .iter()
-                                                .any(|(t, _)| *t == track)
-                                            {
-                                                continue;
-                                            }
-                                            let cp_opt = {
-                                                let log_ref = store.mtc_tiled_store().current_log(track);
-                                                publish_fn(track, log_ref, now_unix)
-                                            };
-                                            match cp_opt {
-                                                Ok(Some(cp)) => {
-                                                    let result = match store
-                                                        .publish_mtc_checkpoint_durable(track, cp)
-                                                        .await
-                                                    {
-                                                        Ok(()) => store
-                                                            .allocate_mtc_landmark_durable(
-                                                                track,
-                                                                now_unix,
-                                                                track.default_max_lifetime_secs(),
-                                                            )
-                                                            .await
-                                                            .map(|_| ())
-                                                            .map_err(|e| format!("CHECKPOINT_COMMITTED_LANDMARK_PENDING: {e}")),
-                                                        Err(e) => Err(e),
-                                                    };
-                                                    if let Err(e) = result {
-                                                        eprintln!(
-                                                            "[rta-validator] MTC auto-checkpoint publish failed for {}: {e}",
-                                                            track.slug()
-                                                        );
-                                                    }
-                                                }
-                                                Ok(None) => {}
-                                                Err(e) => {
-                                                    eprintln!(
-                                                        "[rta-validator] MTC auto-checkpoint publish skipped for {}: {e}",
-                                                        track.slug()
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                let global = &delta.global_economics;
-                                if let Some(id) = global
-                                    .qvsp
-                                    .and_then(|q| q.required_halt(entry.height, global.last_block_timestamp_ms))
-                                {
-                                    let hook = state.lock().unwrap().upgrade_halt;
-                                    if let Some(halt) = hook {
-                                        if let Err(e) = store.flush_head().await {
-                                            eprintln!("Failed to sync upgrade boundary at #{}: {e}", entry.height);
-                                            return;
-                                        }
-                                        halt(id);
-                                        return;
-                                    }
-                                }
+                    .await;
+                    let failure = fatal(store, &res);
+                    reply.send_lossy(Some(res));
+                    failure?;
+                }
+                ArchiveRequest::PersistLandmark(mut lm) => {
+                    if store.max_landmark_covered_height() < lm.tree_size {
+                        let res = async {
+                            // A `Stark` binds its number through the signed checkpoint digest.
+                            if matches!(lm.auth, L1LandmarkAuthProof::QuorumCert { .. }) {
+                                number_synced_landmark(store, &mut lm).await?;
+                            }
+                            if store.landmark_index(lm.landmark_id).is_some() {
+                                return Err("L1_LANDMARK_ID_ALREADY_PERSISTED".into());
+                            }
+                            store.persist_l1_landmark((*lm).clone()).await
+                        }
+                        .await;
+                        match res {
+                            Ok(()) => {
+                                pending_landmark_boundaries
+                                    .retain(|h| h.height > lm.tree_size);
+                                state.lock().unwrap().notify_landmark_persisted(&lm);
                             }
                             Err(e) => {
-                                eprintln!(
-                                    "FATAL: StorageEngine commit_block #{} failed: {e}",
-                                    entry.height
-                                );
-                                if store.is_poisoned() {
-                                    eprintln!(
-                                        "FATAL: StorageEngine poisoned; halting committer task"
-                                    );
-                                    break;
-                                }
+                                eprintln!("[rta-validator] L1 landmark persistence failed: {e}")
                             }
                         }
                     }
-                    ArchiveRequest::PublishMtcCheckpoint {
-                        track,
-                        checkpoint,
-                        allocate_landmark,
-                        operator_token,
-                        landmark_ca_sig,
-                        now_unix,
-                        reply,
-                    } => {
-                        let res = async {
-                            if !checkpoint.has_complete_note_meta() {
-                                return Err("MISSING_CHECKPOINT_NOTE_KEY_ID_META".to_string());
-                            }
-                            let _ = checkpoint.to_c2sp_checkpoint_text()?;
-                            let eff_now = now_unix.max(1);
-                            if allocate_landmark {
-                                store.authorize_external_mtc_landmark_alloc(
-                                    track,
-                                    &checkpoint,
-                                    eff_now,
-                                    operator_token.as_deref(),
-                                    landmark_ca_sig.as_deref(),
-                                )?;
-                            }
-                            let log_number = checkpoint.log_number;
-                            store.publish_mtc_checkpoint_durable(track, checkpoint).await?;
-                            if allocate_landmark {
-                                let lm = store
-                                    .allocate_mtc_landmark_for_log_durable(
-                                        track,
-                                        log_number,
-                                        eff_now,
-                                        track.default_max_lifetime_secs(),
-                                    )
-                                    .await
-                                    .map_err(|e| format!("CHECKPOINT_COMMITTED_LANDMARK_PENDING: {e}"))?;
-                                if lm.is_some() {
-                                    store.note_external_mtc_landmark_allocated(track, eff_now);
-                                }
-                                Ok(lm)
-                            } else {
-                                Ok(None)
-                            }
-                        }
-                        .await;
-                        reply.send_lossy(Some(res));
-                    }
-                    ArchiveRequest::PersistLandmark(mut lm) => {
-                        if store.max_landmark_covered_height() < lm.tree_size {
-                            let res = async {
-                                // A `Stark` binds its number through the signed checkpoint digest.
-                                if matches!(lm.auth, L1LandmarkAuthProof::QuorumCert { .. }) {
-                                    number_synced_landmark(&store, &mut lm).await?;
-                                }
-                                if store.landmark_by_id(lm.landmark_id).is_some() {
-                                    return Err("L1_LANDMARK_ID_ALREADY_PERSISTED".into());
-                                }
-                                store.persist_l1_landmark((*lm).clone()).await
-                            }
-                            .await;
-                            match res {
-                                Ok(()) => {
-                                    pending_landmark_boundaries
-                                        .retain(|h| h.height > lm.tree_size);
-                                    state.lock().unwrap().notify_landmark_persisted(&lm);
-                                }
-                                Err(e) => {
-                                    eprintln!("[rta-validator] L1 landmark persistence failed: {e}")
-                                }
-                            }
-                        }
-                    }
-                    ArchiveRequest::UpgradeLandmarkStark {
-                        landmark_id,
-                        statement,
-                        stark_proof,
-                        reply,
-                    } => {
-                        let epoch = store
-                            .landmark_by_id(landmark_id)
-                            .map_or(0, |lm| lm.epoch);
-                        let (pks, root) = state.lock().unwrap().landmark_verifiers_for_epoch(epoch);
-                        let res = if let Some(pin) = root {
-                            store
-                                .upgrade_l1_landmark_stark(
-                                    landmark_id,
-                                    statement,
-                                    stark_proof,
-                                    &pks,
-                                    &pin,
-                                )
-                                .await
-                        } else {
-                            Err("L1_LANDMARK_MISSING_WOTS_VALIDATOR_SET_ROOT".into())
-                        };
-                        reply.send_lossy(Some(res));
-                    }
-                    ArchiveRequest::PruneHotAuthUpTo(cutoff, reply) => {
-                        let res = store.prune_hot_auth_up_to(cutoff).await;
-                        reply.send_lossy(Some(res));
-                    }
-                    _ => unreachable!(),
                 }
-            } else if let Some(req) = read_queue.pop_front() {
-                match req {
-                    ArchiveRequest::Block(digest, reply) => {
-                        let block = store
-                            .get_block_record_by_simplex_digest(&digest_bytes(&digest))
+                ArchiveRequest::UpgradeLandmarkStark {
+                    landmark_id,
+                    statement,
+                    stark_proof,
+                    reply,
+                } => {
+                    let epoch = store.landmark_index(landmark_id).map_or(0, |lm| lm.epoch);
+                    let (pks, root) = state.lock().unwrap().landmark_verifiers_for_epoch(epoch);
+                    let res = if let Some(pin) = root {
+                        store
+                            .upgrade_l1_landmark_stark(
+                                landmark_id,
+                                statement,
+                                stark_proof,
+                                &pks,
+                                &pin,
+                            )
                             .await
-                            .ok()
-                            .flatten()
-                            .and_then(|rec| cbor2::from_slice(&rec.simplex_block).ok());
-                        reply.send_lossy(block);
-                    }
-                    ArchiveRequest::Range(from_height, reply) => {
-                        reply.send_lossy(archived_range(&store, from_height).await);
-                    }
-                    ArchiveRequest::Info(height, reply) => {
-                        reply.send_lossy(archived_info(&store, height, participants).await);
-                    }
-                    ArchiveRequest::OrderStatus(id, reply) => {
-                        let status = async {
-                            for (kind, key) in [
-                                ("receipt", rta_core::state_delta::receipt_state_key(id)),
-                                ("pending", rta_core::state_delta::syscall_state_key(id)),
-                            ] {
-                                let proof = store.prove_state_key_anchored(&key).await.ok()?;
-                                if matches!(
-                                    proof.proof,
-                                    crate::storage_engine::VerifiableStateProof::Inclusion { .. }
-                                ) {
-                                    return Some(Some((kind, proof)));
-                                }
+                    } else {
+                        Err("L1_LANDMARK_MISSING_WOTS_VALIDATOR_SET_ROOT".into())
+                    };
+                    let failure = fatal(store, &res);
+                    reply.send_lossy(Some(res));
+                    failure?;
+                }
+                ArchiveRequest::PruneHotAuthUpTo(cutoff, reply) => {
+                    let res = store.prune_hot_auth_up_to(cutoff).await;
+                    let failure = fatal(store, &res);
+                    reply.send_lossy(Some(res));
+                    failure?;
+                }
+                _ => unreachable!(),
+            }
+        } else if let Some(req) = read_queue.pop_front() {
+            match req {
+                ArchiveRequest::Block(digest, reply) => {
+                    let block = store
+                        .get_block_record_by_simplex_digest(&digest_bytes(&digest))
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|rec| cbor2::from_slice(&rec.simplex_block).ok());
+                    reply.send_lossy(block);
+                }
+                ArchiveRequest::Range(from_height, reply) => {
+                    reply.send_lossy(archived_range(store, from_height).await);
+                }
+                ArchiveRequest::Info(height, reply) => {
+                    reply.send_lossy(archived_info(store, height, participants).await);
+                }
+                ArchiveRequest::OrderStatus(id, reply) => {
+                    let status = async {
+                        for (kind, key) in [
+                            ("receipt", rta_core::state_delta::receipt_state_key(id)),
+                            ("pending", rta_core::state_delta::syscall_state_key(id)),
+                        ] {
+                            let proof = store.prove_state_key_anchored(&key).await.ok()?;
+                            if matches!(
+                                proof.proof,
+                                crate::storage_engine::VerifiableStateProof::Inclusion { .. }
+                            ) {
+                                return Some(Some((kind, proof)));
                             }
-                            Some(None)
                         }
-                        .await;
-                        reply.send_lossy(status);
+                        Some(None)
                     }
-                    ArchiveRequest::ThresholdProofs(slot, id, history, masters, reply) => {
-                        reply.send_lossy(store.threshold_proofs_with_masters(slot, id, history, &masters).await.ok());
-                    }
-                    ArchiveRequest::ReadBeacon(key, reply) => {
-                        use rta_core::state_delta::{decode_state_db_entry, DecodedStateEntry};
-                        let value = match store.get_raw_state(&key).await {
-                            Ok(Some(raw)) => match decode_state_db_entry(&key, &raw) {
-                                Ok(DecodedStateEntry::BeaconEntry(entry)) => Some(Some(entry)),
-                                _ => None,
-                            },
-                            Ok(None) => Some(None),
-                            Err(_) => None,
-                        };
-                        reply.send_lossy(value);
-                    }
-                    ArchiveRequest::ProveState(state_key, reply) => {
-                        reply.send_lossy(store.prove_state_key_anchored(&state_key).await.ok());
-                    }
-                    ArchiveRequest::ProveStateMany(keys, reply) => {
-                        let out = async {
-                            let mut proofs = Vec::with_capacity(keys.len());
-                            for k in keys {
-                                proofs.push(store.prove_state_key_anchored(&k).await.ok()?);
-                            }
-                            Some(proofs)
+                    .await;
+                    reply.send_lossy(status);
+                }
+                ArchiveRequest::ThresholdProofs(slot, id, history, masters, reply) => {
+                    reply.send_lossy(store.threshold_proofs_with_masters(slot, id, history, &masters).await.ok());
+                }
+                ArchiveRequest::ReadBeacon(key, reply) => {
+                    use rta_core::state_delta::{decode_state_db_entry, DecodedStateEntry};
+                    let value = match store.get_raw_state(&key).await {
+                        Ok(Some(raw)) => match decode_state_db_entry(&key, &raw) {
+                            Ok(DecodedStateEntry::BeaconEntry(entry)) => Some(Some(entry)),
+                            _ => None,
+                        },
+                        Ok(None) => Some(None),
+                        Err(_) => None,
+                    };
+                    reply.send_lossy(value);
+                }
+                ArchiveRequest::ProveState(state_key, reply) => {
+                    reply.send_lossy(store.prove_state_key_anchored(&state_key).await.ok());
+                }
+                ArchiveRequest::ProveStateMany(keys, reply) => {
+                    let out = async {
+                        let mut proofs = Vec::with_capacity(keys.len());
+                        for k in keys {
+                            proofs.push(store.prove_state_key_anchored(&k).await.ok()?);
                         }
-                        .await;
-                        reply.send_lossy(out);
+                        Some(proofs)
                     }
-                    ArchiveRequest::ProveBlockMmb(leaf_idx, reply) => {
-                        reply.send_lossy(store.prove_block_inclusion_anchored(leaf_idx).await.ok());
-                    }
-                    ArchiveRequest::BuildAncestryProof {
-                        target_height,
-                        certified_digest,
-                        reply,
-                    } => {
-                        let out = async {
-                            let cert_rec = store
-                                .get_block_record_by_simplex_digest(&certified_digest)
-                                .await
-                                .ok()??;
-                            let cert_blk: SimplexBlock =
-                                cbor2::from_slice(&cert_rec.simplex_block).ok()?;
-                            let certified_header = cert_blk.effective_simplex_header();
-                            if target_height == 0 || target_height >= certified_header.height {
-                                return None;
-                            }
-                            let proof_bytes = store
-                                .prove_header_inclusion_at_size(
-                                    certified_header.height - 1,
-                                    target_height - 1,
-                                )
-                                .ok()?;
-                            Some(SimplexAncestryProof {
-                                certified_header,
-                                inclusion_proof: ByteBuf::from(proof_bytes),
-                            })
+                    .await;
+                    reply.send_lossy(out);
+                }
+                ArchiveRequest::ProveBlockMmb(leaf_idx, reply) => {
+                    reply.send_lossy(store.prove_block_inclusion_anchored(leaf_idx).await.ok());
+                }
+                ArchiveRequest::BuildAncestryProof {
+                    target_height,
+                    certified_digest,
+                    reply,
+                } => {
+                    let out = async {
+                        let cert_rec = store
+                            .get_block_record_by_simplex_digest(&certified_digest)
+                            .await
+                            .ok()??;
+                        let cert_blk: SimplexBlock =
+                            cbor2::from_slice(&cert_rec.simplex_block).ok()?;
+                        let certified_header = cert_blk.effective_simplex_header();
+                        if target_height == 0 || target_height >= certified_header.height {
+                            return None;
                         }
-                        .await;
-                        reply.send_lossy(out);
+                        let proof_bytes = store
+                            .prove_header_inclusion_at_size(
+                                certified_header.height - 1,
+                                target_height - 1,
+                            )
+                            .ok()?;
+                        Some(SimplexAncestryProof {
+                            certified_header,
+                            inclusion_proof: ByteBuf::from(proof_bytes),
+                        })
                     }
-                    ArchiveRequest::ProveMtcLog(track, log_opt, leaf_idx, reply) => {
-                        reply.send_lossy(
-                            store
-                                .prove_mtc_inclusion_anchored_for_log(track, log_opt, leaf_idx)
-                                .await
-                                .ok(),
-                        );
-                    }
-                    ArchiveRequest::ServeMtcTlog {
+                    .await;
+                    reply.send_lossy(out);
+                }
+                ArchiveRequest::ProveMtcLog(track, log_opt, leaf_idx, reply) => {
+                    reply.send_lossy(
+                        store
+                            .prove_mtc_inclusion_anchored_for_log(track, log_opt, leaf_idx)
+                            .await
+                            .ok(),
+                    );
+                }
+                ArchiveRequest::ServeMtcTlog {
+                    track,
+                    log_number,
+                    subpath,
+                    now_unix,
+                    reply,
+                } => {
+                    reply.send_lossy(Some(store.serve_mtc_http_resource(
                         track,
                         log_number,
-                        subpath,
+                        &subpath,
                         now_unix,
-                        reply,
-                    } => {
-                        reply.send_lossy(Some(store.serve_mtc_http_resource(
-                            track,
-                            log_number,
-                            &subpath,
-                            now_unix,
-                        )));
-                    }
-                    ArchiveRequest::GetLandmarks(reply) => {
-                        reply.send_lossy(Some(store.landmarks_list()));
-                    }
-                    ArchiveRequest::ResolveLandmarkAuth {
-                        target_height,
-                        known_landmark_id,
-                        reply,
-                    } => {
-                        let out = (|| {
-                            if target_height == 0 {
-                                return None;
-                            }
-                            let lm = match known_landmark_id {
-                                Some(id) => store
-                                    .landmark_by_id(id)
-                                    .filter(|r| target_height <= r.tree_size)?
-                                    .clone(),
-                                None => store.covering_landmark_for_height(target_height)?.clone(),
-                            };
-                            let post_proof = store
-                                .prove_header_inclusion_at_size(lm.tree_size, target_height - 1)
-                                .ok()?;
-                            let qc_anc = match &lm.auth {
-                                L1LandmarkAuthProof::QuorumCert { ancestry_proof, .. } => {
-                                    let cert_hdr = match ancestry_proof {
-                                        Some(anc) => anc.certified_header.clone(),
-                                        None => lm.header.clone(),
-                                    };
-                                    if target_height < cert_hdr.height {
-                                        let p = store
-                                            .prove_header_inclusion_at_size(
-                                                cert_hdr.height - 1,
-                                                target_height - 1,
-                                            )
-                                            .ok()?;
-                                        Some(SimplexAncestryProof {
-                                            certified_header: cert_hdr,
-                                            inclusion_proof: ByteBuf::from(p),
-                                        })
-                                    } else {
-                                        None
-                                    }
-                                }
-                                L1LandmarkAuthProof::Stark { .. } => None,
-                            };
-                            Some((lm, post_proof, qc_anc))
-                        })();
-                        reply.send_lossy(out);
-                    }
-                    ArchiveRequest::ServeL1HeaderTlog {
-                        subpath,
-                        want_cbor,
-                        reply,
-                    } => {
-                        reply.send_lossy(Some(store.serve_l1_header_tlog(&subpath, want_cbor)));
-                    }
-                    ArchiveRequest::LatestSelfCertifiedCut {
-                        min_after_height,
-                        epoch,
-                        reply,
-                    } => {
-                        let out = async {
-                            let top = store.committed_height();
-                            let floor = store
-                                .hot_pruned_below_height()
-                                .max(min_after_height.saturating_add(1))
-                                .max(top.saturating_sub(512));
-                            if top < floor {
-                                return None;
-                            }
-                            for h in (floor..=top).rev() {
-                                if let Some(info) = archived_info(&store, h, participants).await {
-                                    // Epochs never decrease with height: nothing older can match.
-                                    if info.simplex_block.epoch < epoch {
-                                        return None;
-                                    }
-                                    if info.simplex_block.epoch == epoch
-                                        && info.digest == info.certified_digest
-                                        && !info.encoded_certificate.is_empty()
-                                    {
-                                        return Some(info);
-                                    }
-                                }
-                            }
-                            None
-                        }
-                        .await;
-                        reply.send_lossy(out);
-                    }
-                    _ => unreachable!(),
+                    )));
                 }
+                #[cfg(test)]
+                ArchiveRequest::GetLandmarks(reply) => {
+                    reply.send_lossy(Some(store.landmarks_list().await));
+                }
+                ArchiveRequest::ResolveLandmarkAuth {
+                    target_height,
+                    known_landmark_id,
+                    reply,
+                } => {
+                    let out = async {
+                        if target_height == 0 {
+                            return None;
+                        }
+                        let id = match known_landmark_id {
+                            Some(id) => id,
+                            None => store.covering_landmark(target_height, 0)?,
+                        };
+                        store
+                            .landmark_index(id)
+                            .filter(|r| target_height <= r.tree_size)?;
+                        let lm = store.read_landmark(id).await.ok()??;
+                        let post_proof = store
+                            .prove_header_inclusion_at_size(lm.tree_size, target_height - 1)
+                            .ok()?;
+                        let qc_anc = match &lm.auth {
+                            L1LandmarkAuthProof::QuorumCert { ancestry_proof, .. } => {
+                                let cert_hdr = match ancestry_proof {
+                                    Some(anc) => anc.certified_header.clone(),
+                                    None => lm.header.clone(),
+                                };
+                                if target_height < cert_hdr.height {
+                                    let p = store
+                                        .prove_header_inclusion_at_size(
+                                            cert_hdr.height - 1,
+                                            target_height - 1,
+                                        )
+                                        .ok()?;
+                                    Some(SimplexAncestryProof {
+                                        certified_header: cert_hdr,
+                                        inclusion_proof: ByteBuf::from(p),
+                                    })
+                                } else {
+                                    None
+                                }
+                            }
+                            L1LandmarkAuthProof::Stark { .. } => None,
+                        };
+                        Some((lm, post_proof, qc_anc))
+                    }
+                    .await;
+                    reply.send_lossy(out);
+                }
+                ArchiveRequest::ServeL1HeaderTlog {
+                    subpath,
+                    want_cbor,
+                    reply,
+                } => {
+                    reply.send_lossy(Some(store.serve_l1_header_tlog(&subpath, want_cbor).await));
+                }
+                ArchiveRequest::LatestSelfCertifiedCut {
+                    min_after_height,
+                    epoch,
+                    reply,
+                } => {
+                    let out = async {
+                        let top = store.committed_height();
+                        let floor = store
+                            .hot_pruned_below_height()
+                            .max(min_after_height.saturating_add(1))
+                            .max(top.saturating_sub(512));
+                        if top < floor {
+                            return None;
+                        }
+                        for h in (floor..=top).rev() {
+                            if let Some(info) = archived_info(store, h, participants).await {
+                                // Epochs never decrease with height: nothing older can match.
+                                if info.simplex_block.epoch < epoch {
+                                    return None;
+                                }
+                                if info.simplex_block.epoch == epoch
+                                    && info.digest == info.certified_digest
+                                    && !info.encoded_certificate.is_empty()
+                                {
+                                    return Some(info);
+                                }
+                            }
+                        }
+                        None
+                    }
+                    .await;
+                    reply.send_lossy(out);
+                }
+                _ => unreachable!(),
             }
         }
-    })
+    }
 }

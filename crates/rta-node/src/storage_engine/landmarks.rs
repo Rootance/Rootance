@@ -1,5 +1,31 @@
 use super::*;
 
+/// What stays in memory of a persisted [`L1LandmarkRecord`]. The record itself takes ~142 KB while
+/// it carries a quorum certificate of 64 validators, and it is kept forever, so it stays on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LandmarkIndex {
+    pub tree_size: u64,
+    pub epoch: u64,
+    pub epoch_landmark_idx: u32,
+    pub beacon_round: u64,
+    pub is_stark: bool,
+    /// Position in the landmark journal.
+    pub(super) position: u64,
+}
+
+impl LandmarkIndex {
+    pub(super) fn new(record: &L1LandmarkRecord, position: u64) -> Self {
+        Self {
+            tree_size: record.tree_size,
+            epoch: record.epoch,
+            epoch_landmark_idx: record.epoch_landmark_idx,
+            beacon_round: record.header.latest_strong_beacon_round,
+            is_stark: matches!(record.auth, L1LandmarkAuthProof::Stark { .. }),
+            position,
+        }
+    }
+}
+
 impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> {
     /// Borrows the unified RFC 9162 `L1HeaderTiledLog` (`RFC-004` §3.1).
     pub fn header_log(&self) -> &L1HeaderTiledLog {
@@ -17,36 +43,49 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         self.hot_pruned_below_height
     }
 
-    /// Returns all permanently retained `L1LandmarkRecord`s in ascending `landmark_id` order.
-    pub fn landmarks_list(&self) -> Vec<L1LandmarkRecord> {
-        self.landmarks.values().cloned().collect()
+    /// All permanently retained `L1LandmarkRecord`s in ascending `landmark_id` order. Only for
+    /// tests: a node that has run for months has gigabytes of them.
+    #[cfg(test)]
+    pub(crate) async fn landmarks_list(&self) -> Vec<L1LandmarkRecord> {
+        let mut records = Vec::new();
+        for &id in self.landmarks.keys() {
+            records.push(self.read_landmark(id).await.unwrap().unwrap());
+        }
+        records
     }
 
-    pub(crate) fn latest_landmark(&self) -> Option<&L1LandmarkRecord> {
-        self.landmarks.values().next_back()
+    pub(crate) fn latest_landmark(&self) -> Option<(u64, LandmarkIndex)> {
+        self.landmarks.iter().next_back().map(|(id, r)| (*id, *r))
     }
 
-    /// Looks up a permanently retained `L1LandmarkRecord` by `landmark_id`.
-    pub fn landmark_by_id(&self, landmark_id: u64) -> Option<&L1LandmarkRecord> {
-        self.landmarks.get(&landmark_id)
+    pub(crate) fn landmark_index(&self, landmark_id: u64) -> Option<LandmarkIndex> {
+        self.landmarks.get(&landmark_id).copied()
     }
 
-    /// Returns the earliest permanently retained `L1LandmarkRecord` covering `height`
-    /// (`record.tree_size >= height`), enabling zero-deadlock `LandmarkAnchored` catch-up (`RFC-004` §4.3).
-    pub fn covering_landmark_for_height(&self, height: u64) -> Option<&L1LandmarkRecord> {
-        self.landmarks.values().find(|r| r.tree_size >= height)
+    /// Reads a permanently retained `L1LandmarkRecord` from disk.
+    pub async fn read_landmark(&self, landmark_id: u64) -> Result<Option<L1LandmarkRecord>, String> {
+        let Some(index) = self.landmarks.get(&landmark_id) else {
+            return Ok(None);
+        };
+        let raw = self
+            .landmark_journal
+            .as_ref()
+            .ok_or("STORAGE_ENGINE_POISONED: LandmarkAnchorStore journal handle missing")?
+            .read(index.position)
+            .await
+            .map_err(|e| format!("read L1 landmark {landmark_id}: {e}"))?;
+        cbor2::from_slice(&raw)
+            .map(Some)
+            .map_err(|e| format!("decode L1 landmark {landmark_id}: {e}"))
     }
 
-    /// Returns the earliest permanently retained `L1LandmarkRecord` covering both `height` and
-    /// `min_beacon_round` (`record.tree_size >= height && record.header.latest_strong_beacon_round >= min_beacon_round`).
-    pub fn covering_landmark_for_height_and_round(
-        &self,
-        height: u64,
-        min_beacon_round: u64,
-    ) -> Option<&L1LandmarkRecord> {
-        self.landmarks.values().find(|r| {
-            r.tree_size >= height && r.header.latest_strong_beacon_round >= min_beacon_round
-        })
+    /// Id of the earliest landmark that covers `height` (`record.tree_size >= height`) and has seen
+    /// `min_beacon_round`, enabling zero-deadlock `LandmarkAnchored` catch-up (`RFC-004` §4.3).
+    pub(crate) fn covering_landmark(&self, height: u64, min_beacon_round: u64) -> Option<u64> {
+        self.landmarks
+            .iter()
+            .find(|(_, r)| r.tree_size >= height && r.beacon_round >= min_beacon_round)
+            .map(|(id, _)| *id)
     }
 
     fn write_landmark_meta_to_head(&mut self) -> Result<(), String> {
@@ -102,8 +141,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 return Err(format!("LandmarkAnchorStore journal sync failed: {e}"));
             }
         }
-        self.landmark_positions.insert(record.landmark_id, pos);
-        self.landmarks.insert(record.landmark_id, record);
+        self.landmarks
+            .insert(record.landmark_id, LandmarkIndex::new(&record, pos));
         self.checkpoint_bodies = Default::default();
         self.landmark_bodies = Default::default();
         Ok(())
@@ -133,19 +172,24 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             .saturating_add(threshold)
             .min(bounds.end);
         let to_relocate: Vec<u64> = self
-            .landmark_positions
+            .landmarks
             .iter()
-            .filter_map(|(&id, &pos)| (pos < target_cutoff).then_some(id))
+            .filter_map(|(&id, index)| (index.position < target_cutoff).then_some(id))
             .collect();
         let mut journal = self.take_landmark_journal()?;
         for id in to_relocate {
-            if let Some(rec) = self.landmarks.get(&id) {
-                let raw = cbor2::to_canonical_vec(rec)
-                    .map_err(|e| format!("encode L1LandmarkRecord during compaction: {e}"))?;
+            if let Some(index) = self.landmarks.get_mut(&id) {
+                let raw = match journal.read(index.position).await {
+                    Ok(raw) => raw,
+                    Err(e) => {
+                        self.poisoned = true;
+                        return Err(format!("LandmarkAnchorStore compaction read failed: {e}"));
+                    }
+                };
                 match journal.append(&raw).await {
                     Ok((j, new_pos)) => {
                         journal = j;
-                        self.landmark_positions.insert(id, new_pos);
+                        index.position = new_pos;
                     }
                     Err(e) => {
                         self.poisoned = true;
@@ -162,9 +206,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             }
         };
         let min_active = self
-            .landmark_positions
+            .landmarks
             .values()
-            .copied()
+            .map(|index| index.position)
             .min()
             .unwrap_or(journal.bounds().end);
         match journal.prune(min_active).await {
@@ -201,12 +245,12 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         pinned_root: &[u8; 32],
     ) -> Result<bool, String> {
         self.check_not_poisoned()?;
-        let Some(mut existing) = self.landmarks.get(&landmark_id).cloned() else {
-            return Ok(false);
-        };
-        if matches!(existing.auth, L1LandmarkAuthProof::Stark { .. }) {
+        if self.landmarks.get(&landmark_id).is_none_or(|r| r.is_stark) {
             return Ok(false);
         }
+        let Some(mut existing) = self.read_landmark(landmark_id).await? else {
+            return Ok(false);
+        };
         existing.auth = L1LandmarkAuthProof::Stark {
             statement,
             stark_proof: ByteBuf::from(stark_proof),
@@ -328,7 +372,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
 
     /// Serves `/chain/tlog/{checkpoint,landmarks,tile/*}` directly from `L1HeaderTiledLog` and
     /// `LandmarkAnchorStore` (`RFC-004` §4.2).
-    pub fn serve_l1_header_tlog(
+    pub async fn serve_l1_header_tlog(
         &self,
         subpath: &str,
         want_cbor: bool,
@@ -380,18 +424,22 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 let after = subpath.split_once('?').and_then(|(_, query)| {
                     query.split('&').find_map(|kv| kv.strip_prefix("after="))
                 });
-                let mut list: Vec<_> = if let Some(raw) = after {
+                let mut ids: Vec<u64> = if let Some(raw) = after {
                     let id = raw.parse::<u64>().map_err(|_| "INVALID_LANDMARK_CURSOR")?;
                     self.landmarks
                         .range((std::ops::Bound::Excluded(id), std::ops::Bound::Unbounded))
                         .take(8)
-                        .map(|(_, record)| record)
+                        .map(|(id, _)| *id)
                         .collect()
                 } else {
-                    self.landmarks.values().rev().take(8).collect()
+                    self.landmarks.keys().rev().take(8).copied().collect()
                 };
                 if after.is_none() {
-                    list.reverse();
+                    ids.reverse();
+                }
+                let mut list = Vec::with_capacity(ids.len());
+                for id in ids {
+                    list.extend(self.read_landmark(id).await?);
                 }
                 if want_cbor {
                     let bytes = cbor2::to_canonical_vec(&list).map_err(|e| e.to_string())?;

@@ -579,7 +579,7 @@ fn four_pillar_storage_engine_speculative_pipeline_proofs_and_cold_restart() {
         assert_eq!(restored_chain.v8_state_root(), chain.v8_state_root());
         assert_eq!(restored_chain.cert_registry.root(), chain.cert_registry.root());
 
-        assert_eq!(reopened.landmarks_list(), vec![landmark(1), landmark(2)]);
+        assert_eq!(reopened.landmarks_list().await, vec![landmark(1), landmark(2)]);
         let meta = reopened.head_meta.as_ref().unwrap();
         assert!(meta.get(&meta_landmark_record_key(2)).is_none());
         let index: PersistedLandmarkStoreMeta =
@@ -589,7 +589,37 @@ fn four_pillar_storage_engine_speculative_pipeline_proofs_and_cold_restart() {
         let third = StorageEngine::open_simulation(context.child("store_run3"), "val-0")
             .await
             .unwrap();
-        assert_eq!(third.landmarks_list(), vec![landmark(1), landmark(2)]);
+        assert_eq!(third.landmarks_list().await, vec![landmark(1), landmark(2)]);
         assert_eq!(third.landmark_journal_len(), 2);
+
+        // Only the index is in memory, so it has to follow the records that compaction moves.
+        let mut third = third;
+        // Fills the first section of the journal (128 records), so that it can be deleted.
+        for _ in 0..130 {
+            third.persist_l1_landmark(landmark(2)).await.unwrap();
+        }
+        assert_eq!(third.landmark_journal_len(), 132);
+        assert!(third.compact_landmark_journal_if_needed().await.unwrap());
+        assert_eq!(third.landmark_journal_len(), 5);
+        assert_eq!(third.landmarks_list().await, vec![landmark(1), landmark(2)]);
+        assert_eq!(third.covering_landmark(1, 0), Some(1));
+        assert_eq!(third.covering_landmark(2, 0), None);
+        assert_eq!(third.read_landmark(3).await, Ok(None));
+        let page = |after: &str| format!("landmarks{after}");
+        for (path, expected) in [
+            (page(""), vec![landmark(1), landmark(2)]),
+            (page("?after=1"), vec![landmark(2)]),
+        ] {
+            let (_, _, body) = third.serve_l1_header_tlog(&path, true).await.unwrap();
+            assert_eq!(
+                cbor2::from_slice::<Vec<L1LandmarkRecord>>(&body).unwrap(),
+                expected
+            );
+        }
+        drop(third);
+        let fourth = StorageEngine::open_simulation(context.child("store_run4"), "val-0")
+            .await
+            .unwrap();
+        assert_eq!(fourth.landmarks_list().await, vec![landmark(1), landmark(2)]);
     });
 }

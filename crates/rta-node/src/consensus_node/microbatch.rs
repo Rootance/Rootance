@@ -1188,7 +1188,7 @@ where
                         .unwrap_or(Duration::ZERO);
                     let (epoch, newly_submitted, seed) = {
                         let mut st = state.lock().unwrap();
-                        mempool_full = st.mempool.len() >= MAX_MEMPOOL_TXS;
+                        mempool_full = st.mempool.is_full();
                         let round = st
                             .canonical_chain
                             .latest_strong_beacon_round
@@ -1417,7 +1417,7 @@ where
                             }
                             let mut st = state.lock().unwrap();
                             st.ingest_verified_micro_batch_entries(entries);
-                            mempool_full = st.mempool.len() >= MAX_MEMPOOL_TXS;
+                            mempool_full = st.mempool.is_full();
                         }
                         MicroBatchWireMessage::RequestMicroBatch { batch_digest, .. } => {
                             let found = batch_store

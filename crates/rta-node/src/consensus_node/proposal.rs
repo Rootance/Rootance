@@ -51,7 +51,7 @@ impl ConsensusState {
             .saturating_sub(pool_bytes);
         // Reserve complete nonce prefixes before truncating the ordinary queue.
         let mut next = BTreeMap::new();
-        for entry in &self.mempool {
+        for entry in self.mempool.iter() {
             if entry.tx.payload.is_emergency() || entry.tx.payload.is_governance_reveal() {
                 next.insert(entry.tx.sender, 0);
             }
@@ -268,17 +268,7 @@ impl ConsensusState {
             }
         }
         if !cleanup.deferred_digests.is_empty() {
-            let mut deferred_txs = Vec::new();
-            let mut kept = VecDeque::with_capacity(self.mempool.len());
-            while let Some(e) = self.mempool.pop_front() {
-                if cleanup.deferred_digests.contains(&e.digest) {
-                    deferred_txs.push(e);
-                } else {
-                    kept.push_back(e);
-                }
-            }
-            kept.extend(deferred_txs);
-            self.mempool = kept;
+            self.mempool.defer(&cleanup.deferred_digests);
         }
         for key in cleanup.stale_threshold_keys {
             self.threshold_pool.remove(&key);

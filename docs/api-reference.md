@@ -598,7 +598,7 @@ vetkd-ibe-ciphertext = {
 ; /pki/tsa/timestamp/{digest_hex}, and /mtc/{track}/{log_no}/* over a persistent HTTP/1.1 Keep-Alive connection pool
 ; (`UpstreamKeepAlivePool`) with sender-hashed `(primary, backup)` dual-delivery on `POST /chain/tx` & `POST /chain/tx/batch`
 ; (validator participant indices resolved via `/rpc/validators` + each upstream's `/rpc/status` `validator_pk_hex`).
-; GET /rpc/block/{height} serves any finalized height (the latest 512 from memory, older ones
+; GET /rpc/block/{height} serves any finalized height (up to 512 of the latest, at most 256 MiB, from memory, older ones
 ; from the validator's zstd-compressed ColdCanonicalArchive + PrunableAuthArchive); certificate_hex finalizes certified_digest_hex.
 ; Validator-to-validator P2P channels: CH_BACKFILL (3) carries AnnounceBlock, RequestBlock, RequestFinalized, FinalizedBatch
 ; (hot certified or cold LandmarkAnchored), and AnnounceCompactProposal (~1.35 KB slice-referenced proposal);
@@ -853,6 +853,7 @@ The site key signs the canonical delegation under `QTN-PQII-SESSION-V1`. Fields 
 | `429` | `urn:ietf:params:acme:error:rateLimited` | `BLOCK_RATE_LIMITED` (block production > 300 slots ahead of the wall clock) or `SYSTEM_OP_BACKLOG` |
 | `413` | `urn:ietf:params:acme:error:malformed` | HTTP body exceeds `4 MiB` on `rta-core` ACME gateway (`2 MiB` wire / `1 MiB` CBOR on `rta-validator`) |
 | `503` | *(empty body)* | Concurrency limit (`128` active connections) exceeded |
+| `503` | *(JSON `{"error": …}`)* | `MEMPOOL_FULL`: the validator holds 16,384 pending transactions or 64 MiB of them. `MEMPOOL_SENDER_FULL`: the pending transactions of this sender take about 1 MiB. Submit again after some are in a block. `POST /chain/tx/batch` reports both per transaction |
 | `503` | *(JSON `{"error": …}`, `Retry-After: 1`)* | `VALIDATOR_STORAGE_RECOVERING`: `rta-validator` is still recovering its storage after a cold boot. Until it finishes, `GET /health` also answers `503`, with `"status": "recovering_storage"` |
 
 Chain transaction errors (`POST /chain/tx`, JSON `{"error": …}`) use stable prefixes, e.g.
@@ -874,7 +875,7 @@ The routes below belong to `rta-gateway` and `rta-validator`. See [implementatio
 | POST | `/chain/threshold/order` | `/rpc/threshold/order` | Canonical CBOR `GatewayOrder` with signed request and optional payer transaction |
 | POST | `/chain/threshold` | `/rpc/threshold` | Canonical CBOR `Command` with the current call ID and authenticated action |
 | GET | `/chain/threshold/{call_id}` | `/rpc/threshold/{call_id}` | JSON `type` equal to `receipt` or `pending`, `call_id` and anchored Current inclusion proof |
-| GET | `/chain/threshold/finality/{height}` | `/rpc/threshold/finality/{height}` | CBOR `FinalityPacket` for a retained finalized block. Returns 404 outside the local window |
+| GET | `/chain/threshold/finality/{height}` | `/rpc/threshold/finality/{height}` | CBOR `FinalityPacket` for a retained finalized block. Returns 404 outside the local window, which holds up to 512 blocks and at most 256 MiB |
 | POST | Direct to validator | `/rpc/threshold/head` | Raw 32-byte challenge followed by a 32-byte action digest. Returns canonical CBOR `HeadReport` |
 | GET | Direct to validator | `/rpc/threshold/proofs/{slot}/0/{anchor}` | Current proofs for the immutable batch and its historical roster. The anchor is a hex-encoded 32-byte history record ID |
 | GET | Direct to validator | `/rpc/threshold/pending` | Finalized scheduler hints including height, `vetkd_epoch`, `vetkd_capacity`, `vetkd_threshold`, `vetkd_members` (full active roster), `vetkd_epoch_remaining_slots` and `pending_orders` |

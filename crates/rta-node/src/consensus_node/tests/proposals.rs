@@ -1161,7 +1161,7 @@ fn reconcile_unpersisted_landmarks_on_open_recovers_post_commit_crash_boundary()
             parent = (View::new(h), d);
         }
         assert_eq!(store.committed_height(), 30);
-        assert_eq!(store.landmarks_list().len(), 0, "simulated crash left 0 landmarks on disk");
+        assert_eq!(store.landmarks_list().await.len(), 0, "simulated crash left 0 landmarks on disk");
         drop(store);
 
         // Reopen `StorageEngine` and spawn `spawn_qmdb_committer` — startup reconciliation MUST

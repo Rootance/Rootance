@@ -101,7 +101,7 @@ use zeroize::Zeroizing;
 pub const MAX_BACKFILL_MSG_BYTES: usize = 4 * 1024 * 1024;
 
 /// Default number of most recent finalized entries kept in memory (older blocks are served from
-/// the QMDB archive).
+/// the QMDB archive). [`MAX_FINALIZED_LOG_BYTES`] can allow fewer.
 pub const MAX_FINALIZED_LOG_ENTRIES: usize = 512;
 
 /// Upper bound on pending transactions buffered in the local validator mempool (`RFC-004` §8).
@@ -122,6 +122,8 @@ pub use landmark::*;
 mod microbatch;
 pub use microbatch::*;
 mod orders;
+mod pools;
+pub use pools::{MAX_FINALIZED_LOG_BYTES, MAX_MEMPOOL_BYTES, MAX_MEMPOOL_BYTES_PER_SENDER};
 mod proposal;
 
 mod scheduling;
@@ -1140,7 +1142,7 @@ pub struct ConsensusState {
     /// `Automaton::verify` / `CertifiableAutomaton::certify` requests to approve once their blocks are on disk.
     unsynced_approvals: Vec<oneshot::Sender<bool>>,
     /// Pending user / fraud-proof transactions waiting for inclusion in a proposed block.
-    mempool: VecDeque<MempoolTxEntry>,
+    mempool: pools::Mempool,
     threshold_pool: BTreeMap<(u64, u8), rta_core::threshold::Command>,
     threshold_revision: u64,
     mempool_revision: u64,
@@ -1155,11 +1157,8 @@ pub struct ConsensusState {
     beacon_op_pool: Vec<(u64, Arc<SystemOp>)>,
     order_pool: BTreeMap<[u8; 32], rta_core::threshold::GatewayOrder>,
     mempool_seen: BTreeSet<[u8; 32]>,
-    /// Most recent canonical finalized chain entries (consecutive heights), capped at
-    /// `finalized_log_cap`.
-    finalized_log: Vec<FinalizedSimplexEntry>,
-    /// In-memory finalized window size (defaults to [`MAX_FINALIZED_LOG_ENTRIES`]).
-    finalized_log_cap: usize,
+    /// Most recent canonical finalized chain entries (consecutive heights).
+    finalized_log: pools::FinalizedLog,
     /// Total number of blocks finalized by this validator (not capped like `finalized_log`).
     finalized_total: usize,
     /// Digests of finalized blocks in the retained window plus `tip_digest` (bounded).
@@ -1320,7 +1319,7 @@ impl ConsensusState {
             pending_certifies: BTreeMap::new(),
             waiting_certifies_on_parent: BTreeMap::new(),
             unsynced_approvals: Vec::new(),
-            mempool: VecDeque::new(),
+            mempool: Default::default(),
             threshold_pool: BTreeMap::new(),
             threshold_revision: 0,
             mempool_revision: 0,
@@ -1337,8 +1336,7 @@ impl ConsensusState {
             beacon_op_pool: Vec::new(),
             order_pool: BTreeMap::new(),
             mempool_seen: BTreeSet::new(),
-            finalized_log: Vec::new(),
-            finalized_log_cap: MAX_FINALIZED_LOG_ENTRIES,
+            finalized_log: Default::default(),
             finalized_total: 0,
             finalized_digests: BTreeSet::new(),
             tip_digest: genesis_digest,
@@ -1491,7 +1489,8 @@ impl ConsensusState {
     }
 
     /// Enqueues a signed transaction into this validator's local mempool (deduplicated and capped
-    /// at [`MAX_MEMPOOL_TXS`]) and stages it for `CH_MEMPOOL_BATCH` primary/backup dissemination.
+    /// at [`MAX_MEMPOOL_TXS`] and [`MAX_MEMPOOL_BYTES`]) and stages it for `CH_MEMPOOL_BATCH`
+    /// primary/backup dissemination.
     pub fn submit_tx(&mut self, tx: SignedPasskeyTx) -> bool {
         self.try_submit_tx(tx).unwrap_or(false)
     }
@@ -1564,17 +1563,15 @@ impl ConsensusState {
         if self.mempool_seen.contains(&entry.digest) {
             return Ok(false);
         }
-        if self.mempool.len() >= MAX_MEMPOOL_TXS {
-            return Err("MEMPOOL_FULL");
-        }
         let is_priority =
             entry.tx.payload.is_emergency() || entry.tx.payload.is_governance_reveal();
-        self.mempool_seen.insert(entry.digest);
+        let (digest, tx) = (entry.digest, entry.tx.clone());
+        self.mempool.push(entry)?;
+        self.mempool_seen.insert(digest);
         if self.micro_batch_outbox.len() >= MAX_MEMPOOL_TXS {
             self.micro_batch_outbox.pop_front();
         }
-        self.micro_batch_outbox.push_back(entry.tx.clone());
-        self.mempool.push_back(entry);
+        self.micro_batch_outbox.push_back(tx);
         self.mempool_revision = self.mempool_revision.wrapping_add(1);
         if is_priority {
             self.emergency_mempool_revision = self.emergency_mempool_revision.wrapping_add(1);
@@ -1601,7 +1598,7 @@ impl ConsensusState {
         let mut added = 0usize;
         let mut saw_priority = false;
         for entry in entries {
-            if self.mempool_seen.contains(&entry.digest) || self.mempool.len() >= MAX_MEMPOOL_TXS {
+            if self.mempool_seen.contains(&entry.digest) {
                 continue;
             }
             if self
@@ -1612,10 +1609,14 @@ impl ConsensusState {
             {
                 continue;
             }
-            saw_priority |=
+            let is_priority =
                 entry.tx.payload.is_emergency() || entry.tx.payload.is_governance_reveal();
-            self.mempool_seen.insert(entry.digest);
-            self.mempool.push_back(entry);
+            let digest = entry.digest;
+            if self.mempool.push(entry).is_err() {
+                continue;
+            }
+            saw_priority |= is_priority;
+            self.mempool_seen.insert(digest);
             added += 1;
         }
         if added != 0 {
@@ -1765,10 +1766,9 @@ impl ConsensusState {
         self.finalized_total
     }
 
-    /// Returns the retained (most recent [`MAX_FINALIZED_LOG_ENTRIES`]) finalized L1 entries in
-    /// canonical order.
+    /// Returns the retained finalized L1 entries in canonical order.
     pub fn finalized_entries(&self) -> Vec<FinalizedSimplexEntry> {
-        self.finalized_log.clone()
+        self.finalized_log.to_vec()
     }
 
     /// Returns up to the last `n` retained finalized entries.
@@ -1780,7 +1780,7 @@ impl ConsensusState {
     /// Sets how many recent finalized blocks stay in memory (at least `1`); older ones are
     /// served from the QMDB archive.
     pub fn set_finalized_log_cap(&mut self, cap: usize) {
-        self.finalized_log_cap = cap.max(1);
+        self.finalized_log.max_entries = cap.max(1);
     }
 
     fn retained_entry(&self, height: u64) -> Option<&FinalizedSimplexEntry> {
@@ -2070,7 +2070,7 @@ impl ConsensusState {
         }
         let mut suffix = Vec::new();
         let mut expected_h = target_height.saturating_add(1);
-        for entry in &self.finalized_log {
+        for entry in self.finalized_log.iter() {
             if entry.height < expected_h {
                 continue;
             }

@@ -99,11 +99,21 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         for (k, opt_v) in delta.to_kv_writes()? {
             qmdb_unmerkleized = qmdb_unmerkleized.write(FixedBytes::new(k), opt_v);
         }
-        let qmdb_batch = qmdb_unmerkleized
+        let qmdb_batch = match qmdb_unmerkleized
             .with_metadata(Some(wal_meta_bytes))
             .merkleize(self.try_db_ref()?)
             .await
-            .map_err(|e| format!("speculative StateDb merkleize failed: {e}"))?;
+        {
+            Ok(batch) => batch,
+            Err(e) => {
+                // Expected on top of a fork that lost to a committed block. Otherwise the disk or
+                // the data on it is bad.
+                if !matches!(e, QmdbError::StaleBatch | QmdbError::StaleRead) {
+                    self.poisoned = true;
+                }
+                return Err(format!("speculative StateDb merkleize failed: {e}"));
+            }
+        };
         let state_root_arr: [u8; 32] = qmdb_batch.root().into();
 
         let token = self.next_prep_token;

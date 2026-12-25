@@ -1,5 +1,11 @@
 use super::*;
 
+/// Starts every error that comes from the storage task. Such an error says nothing about the
+/// block, so consensus gets no answer instead of a refusal, which it would remember for good.
+/// Either storage has failed and the validator is about to stop, or the block is on a branch that
+/// lost to a finalized one and no longer matters.
+const STORAGE_ERROR: &str = "storage: ";
+
 impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
     pub fn new(
         state: Arc<Mutex<ConsensusState>>,
@@ -286,11 +292,12 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
                 delta: Box::new(delta),
                 reply: reply_tx,
             })
-            .map_err(|_| "storage committer channel closed".to_string())?;
-        let res = reply_rx
+            .map_err(|_| format!("{STORAGE_ERROR}stopped"))?;
+        reply_rx
             .await
-            .map_err(|_| "storage committer dropped speculative prepare reply".to_string())??;
-        Ok(Some(res))
+            .map_err(|_| format!("{STORAGE_ERROR}stopped"))?
+            .map(Some)
+            .map_err(|e| format!("{STORAGE_ERROR}{e}"))
     }
 
     pub(super) fn speculative_register_on_store(
@@ -469,7 +476,8 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
         let delta_clone = prepared.state_delta().clone();
         let Some((prep_token, commitments)) = self
             .speculative_prepare_on_store(*block.parent_digest, block.height, delta_clone)
-            .await?
+            .await
+            .inspect_err(|_| self.state.lock().unwrap().drop_requests_for(block))?
         else {
             return Err("storage commitments enabled but speculative prepare returned None".into());
         };
@@ -890,8 +898,11 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
                 timer(target_ms).await;
             }
         }
-        let pre_ok = self.preverify_block_with_storage(&raw).await.is_ok();
-        let ok = pre_ok && {
+        let verified = self.preverify_block_with_storage(&raw).await;
+        if verified.as_ref().is_err_and(|e| e.starts_with(STORAGE_ERROR)) {
+            return;
+        }
+        let ok = verified.is_ok() && {
             let mut st = self.state.lock().unwrap();
             st.verify_block_against_context(&context, payload, &raw).is_ok()
         };
@@ -969,10 +980,8 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
             }
             CertifyAction::Ready(raw, tx) => {
                 let pre_res = self.preverify_block_with_storage(&raw).await;
-                if let Err(ref e) = pre_res {
-                    if e.starts_with("storage committer") {
-                        return;
-                    }
+                if pre_res.as_ref().is_err_and(|e| e.starts_with(STORAGE_ERROR)) {
+                    return;
                 }
                 let ok = pre_res.is_ok() && {
                     let mut st = self.state.lock().unwrap();
