@@ -69,7 +69,7 @@ impl Q4Schedule {
                 children: (0..5).collect(),
                 k,
             });
-            VerifyGuard { nodes }
+            VerifyGuard::new(nodes)
         };
         AppCollectionSpec {
             storage_bytes_per_gas: 0,
@@ -197,9 +197,7 @@ impl crate::chain_kernel::ChainLedgerSnapshot {
             origin_sha256: Hash256::from(Sha256::digest(origin.as_bytes())).into(),
         };
         config.check_accounts(&self.accounts)?;
-        let value = AppValue::Collection(AppCollectionValueWire {
-            spec: config.table(),
-        })
+        let value = AppValue::Collection(AppCollectionValueWire::new(config.table()))
         .priced()?;
         let AppValue::Collection(row) = &value else {
             unreachable!()

@@ -92,7 +92,9 @@ impl Chain {
 
         let q4 = staged.qvsp.and_then(|q| q.q4_at(new_height));
         let preverified_inputs = (!witness_free_replay
-            && (inputs.len() >= 4 || tx_auth_hints.is_some()))
+            && (inputs.len() >= 2
+                || tx_auth_hints.is_some()
+                || inputs.iter().any(|(tx, _)| tx.qvsp_witness.is_some())))
         .then(|| self.preverify_stage1_inputs_parallel(&inputs, tx_auth_hints, q4));
         let mut mutated_cred_accounts: BTreeSet<AccountId> = BTreeSet::new();
         let mut accepted_ordinal: usize = 0;
@@ -161,7 +163,17 @@ impl Chain {
                 SystemPrimitivePayload::RotateOrAddPasskey { .. }
                 | SystemPrimitivePayload::SetGuardianRecovery { .. }
                 | SystemPrimitivePayload::RevokePasskey { .. } => Some([Some(tx.sender), None]),
-                SystemPrimitivePayload::Qvsp { request } if request.rotation_keys().is_some() => {
+                SystemPrimitivePayload::Qvsp { request }
+                    if request.rotation_keys().is_some()
+                        || matches!(
+                            &request.action,
+                            crate::qvsp::QvspAction::GovernanceV1 { command }
+                                if matches!(
+                                    command.as_ref(),
+                                    crate::qvsp::GovernanceCommand::ExecuteGovernanceProposal { .. }
+                                )
+                        ) =>
+                {
                     Some([request.target.ns_owner.account().ok(), None])
                 }
                 SystemPrimitivePayload::ExecuteAccountRecovery {
@@ -279,7 +291,9 @@ impl Chain {
                         &staged.maps.accounts,
                         &mutated_cred_accounts,
                         &tx,
+                        &tx_digest_cached,
                         pv.and_then(|p| p.tx_sig_ok),
+                        pv.and_then(|p| p.qvsp_witness_ok.as_deref()),
                         q4,
                         witness_free_replay,
                     )?;
@@ -316,19 +330,19 @@ impl Chain {
                                 budget.read(db::vetkd_directory_state_key(), || {
                                     self.vetkd_directory
                                         .as_ref()
-                                        .map_or(Ok(vec![]), db::encode_vetkd_directory_value)
+                                        .map_or(Ok(0), db::vetkd_directory_wire_len)
                                 });
                             }
                             let owns_identity = |uri: &str, id: AccountId| {
                                 let reg = staged.maps.identities.get(uri);
                                 budget.read(db::ident_state_key(uri), || {
-                                    reg.map_or(Ok(vec![]), |r| db::encode_ident_value(uri, r))
+                                    reg.map_or(Ok(0), |r| db::ident_wire_len(uri, r))
                                 });
                                 reg.and_then(|reg| {
                                     let key = &*reg.record_key;
                                     let cert = staged.maps.smt.records.get(key);
                                     budget.read(db::cert_state_key(key), || {
-                                        cert.map_or(Ok(vec![]), |r| {
+                                        cert.map_or(Ok(0), |r| {
                                             db::encode_cert_value(
                                                 key,
                                                 &PersistedCertState {
@@ -346,6 +360,7 @@ impl Chain {
                                                         .cloned(),
                                                 },
                                             )
+                                            .map(|b| b.len())
                                         })
                                     });
                                     let cert = cert?;
@@ -372,34 +387,34 @@ impl Chain {
                                     masters: budget.map(
                                         &staged.maps.masters,
                                         db::vetkd_master_state_key,
-                                        db::encode_vetkd_master_value,
+                                        db::vetkd_master_wire_len,
                                     ),
                                     beacon: budget.map(
                                         &staged.maps.beacon_entries,
                                         |k| *k,
-                                        db::encode_beacon_entry_value,
+                                        db::beacon_entry_wire_len,
                                     ),
                                     accounts: budget.map(
                                         &staged.maps.accounts,
                                         db::acct_state_key,
-                                        db::encode_acct_value,
+                                        db::acct_wire_len,
                                     ),
                                     stake: budget.map(
                                         &staged.maps.stake,
                                         |k| k.state_key(),
-                                        StakeRow::encode,
+                                        StakeRow::wire_len,
                                     ),
                                     header: staged.maps.rewards.g0.as_deref_mut(),
                                     cutover: self.g0_cutover.as_deref(),
                                     committees: budget.map(
                                         &staged.maps.committee_epochs,
                                         |k| db::comm_state_key(*k),
-                                        db::encode_comm_value,
+                                        db::comm_wire_len,
                                     ),
                                     registrations: budget.map(
                                         &staged.maps.l2_signers,
                                         db::signer_state_key,
-                                        db::encode_signer_value,
+                                        db::signer_wire_len,
                                     ),
                                     gas_target: staged.gas_rate.target_gas_per_window,
                                     beacon_busy: staged.maps.beacon_buffer.iter().next().is_some()
@@ -414,9 +429,6 @@ impl Chain {
                             global.last_block_timestamp_ms = timestamp_unix_ms;
                             global.total_gas_supply = staged.total_gas_supply;
                             global.qvsp = staged.qvsp;
-                            if let Some(roster) = &staged.next_dacme {
-                                global.governed_dacme = Some(crate::qvsp::dacme_wire(roster));
-                            }
                             if let Some(roster) = &staged.next_beacon {
                                 global.beacon_l1_validators = roster.iter().copied().collect();
                             }
@@ -638,13 +650,21 @@ impl Chain {
                             _ => {}
                         }
                     }
+                    let fee_digest_cached = match (&fee, pv.and_then(|p| p.fee_preverified)) {
+                        (_, Some((fd, _))) => Some(fd),
+                        (Some(f), None) => Some(f.signing_digest()),
+                        (None, None) => None,
+                    };
                     let payer = if let Some(proof) = &fee {
+                        let fd = fee_digest_cached.unwrap();
                         Self::verify_passkey_auth_stage1(
                             &self.chain_id,
                             &staged.maps.accounts,
                             &mutated_cred_accounts,
                             proof,
+                            &fd,
                             pv.and_then(|p| p.fee_preverified.and_then(|(_, s)| s)),
+                            None,
                             q4,
                             witness_free_replay,
                         )?;
@@ -676,11 +696,7 @@ impl Chain {
                                 | SystemPrimitivePayload::RequestThresholdX509Cert { .. }
                         )
                     {
-                        let fee_digest_opt = match (&fee, pv.and_then(|p| p.fee_preverified)) {
-                            (_, Some((fd, _))) => Some(ByteArray::new(fd)),
-                            (Some(f), None) => Some(ByteArray::new(f.signing_digest())),
-                            (None, None) => None,
-                        };
+                        let fee_digest_opt = fee_digest_cached.map(ByteArray::new);
                         let receipt = rta_zk::threshold::hash(
                             "FeeReceipt",
                             &(
@@ -754,22 +770,26 @@ impl Chain {
                                 .checked_add(cur_reserved)
                                 .ok_or("insufficient refund headroom")?;
                         }
-                        for (reserved_payer, &reserved_amt) in &filter_pending_refunds_by_payer {
-                            if reserved_amt > 0 {
-                                let bal = staged
-                                    .maps
-                                    .accounts
-                                    .get(reserved_payer)
-                                    .map(|a| a.total_gas())
-                                    .ok_or("missing refund payer")?;
-                                let extra = if *reserved_payer == payer {
-                                    added_refund
-                                } else {
-                                    0
-                                };
-                                bal.checked_add(reserved_amt)
-                                    .and_then(|v| v.checked_add(extra))
-                                    .ok_or("insufficient refund headroom")?;
+                        for reserved_payer in staged.maps.accounts.savepoint_touched_keys() {
+                            if let Some(&reserved_amt) =
+                                filter_pending_refunds_by_payer.get(reserved_payer)
+                            {
+                                if reserved_amt > 0 {
+                                    let bal = staged
+                                        .maps
+                                        .accounts
+                                        .get(reserved_payer)
+                                        .map(|a| a.total_gas())
+                                        .ok_or("missing refund payer")?;
+                                    let extra = if *reserved_payer == payer {
+                                        added_refund
+                                    } else {
+                                        0
+                                    };
+                                    bal.checked_add(reserved_amt)
+                                        .and_then(|v| v.checked_add(extra))
+                                        .ok_or("insufficient refund headroom")?;
+                                }
                             }
                         }
                     }

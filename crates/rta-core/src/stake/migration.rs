@@ -565,10 +565,19 @@ impl Chain {
 impl ChainLedgerSnapshot {
     /// Rebuild indices independently from ACCT and DELEG and prove that both
     /// F1 reserves equal realized credit + unpaid entitlement + division dust.
+    #[cfg(test)]
     pub(crate) fn validate_g0(&self) -> Result<BTreeMap<StakeKey, StakeRow>, String> {
+        self.validate_g0_with_predecoded(None)
+    }
+
+    pub(crate) fn validate_g0_with_predecoded(
+        &self,
+        predecoded: Option<Vec<StakeRow>>,
+    ) -> Result<BTreeMap<StakeKey, StakeRow>, String> {
+        let has_rows =
+            !self.stake_rows.is_empty() || predecoded.as_ref().is_some_and(|p| !p.is_empty());
         let Some(h) = &self.staking_rewards.g0 else {
-            if self.accounts.iter().any(|a| a.stake_sheet.is_some()) || !self.stake_rows.is_empty()
-            {
+            if self.accounts.iter().any(|a| a.stake_sheet.is_some()) || has_rows {
                 return Err("G0 rows before cutover".into());
             }
             if let Some(plan) = &self.g0_cutover {
@@ -602,8 +611,13 @@ impl ChainLedgerSnapshot {
         let mut counts = BTreeMap::<WindowId, u64>::new();
         let mut rows = BTreeMap::new();
         let mut supply = 0;
-        for raw in &self.stake_rows {
-            let row = StakeRow::decode(raw)?;
+        let decoded_iter: Box<dyn Iterator<Item = Result<StakeRow, String>> + '_> =
+            match predecoded {
+                Some(list) => Box::new(list.into_iter().map(Ok)),
+                None => Box::new(self.stake_rows.iter().map(|raw| StakeRow::decode(raw))),
+            };
+        for item in decoded_iter {
+            let row = item?;
             match &row {
                 StakeRow::Delegation {
                     owner,

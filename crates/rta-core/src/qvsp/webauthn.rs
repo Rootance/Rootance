@@ -136,6 +136,29 @@ impl PasskeyCredential {
         index: u8,
         wire: &[u8],
     ) -> Result<(), String> {
+        self.verify_assertion_mode(q4, role, digest, index, wire, false)
+    }
+
+    pub(crate) fn verify_assertion_once(
+        &self,
+        q4: Option<Q4Schedule>,
+        role: &[u8],
+        digest: &Hash256,
+        index: u8,
+        wire: &[u8],
+    ) -> Result<(), String> {
+        self.verify_assertion_mode(q4, role, digest, index, wire, true)
+    }
+
+    fn verify_assertion_mode(
+        &self,
+        q4: Option<Q4Schedule>,
+        role: &[u8],
+        digest: &Hash256,
+        index: u8,
+        wire: &[u8],
+        raw_once: bool,
+    ) -> Result<(), String> {
         self.check_binding()?;
         self.check_rp(q4)?;
         let config = q4.ok_or("Q4 inactive")?;
@@ -181,7 +204,11 @@ impl PasskeyCredential {
         match (self.alg, keys.next(), a.pq_signature) {
             (CosePasskeyAlg::Es256Classical, None, None) => Ok(()),
             (CosePasskeyAlg::HybridBiometricPq, Some(pk), Some(sig)) => {
-                super::transaction::verify_sig(pk, &sig, &challenge, role)
+                if raw_once {
+                    super::transaction::verify_raw_sig_once(pk, &sig, &challenge, role)
+                } else {
+                    super::transaction::verify_sig(pk, &sig, &challenge, role)
+                }
             }
             _ => Err("WebAuthn signature set mismatch".into()),
         }

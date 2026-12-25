@@ -288,7 +288,7 @@ fn storage_gas_bond_at(payload_bytes: u64, permanent: bool, rate: u16) -> Result
         .ok_or_else(|| "QVSP bond overflow".into())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Cbor)]
 pub enum NamespaceOwner {
     Account {
         #[cbor(key = 1)]

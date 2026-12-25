@@ -11,7 +11,12 @@ pub const GOV_SIGNAL: u32 = 1;
 pub const GOV_RECORDS: u32 = 2;
 pub const GOV_POLICY: u32 = 4;
 pub const GOV_SPEND: u32 = 8;
+pub const MIN_TEAM_NATIVE_STAKE_DEPOSIT_GAS: u64 = 16;
 pub const GOV_EXECUTION_WINDOW_MS: u64 = 7 * DAY_MS;
+
+fn is_false_ref(b: &bool) -> bool {
+    !*b
+}
 pub const GOV_PROPOSAL_SCHEMA: [u8; 32] = *b"QTN-GOV-PROPOSAL-V1.............";
 pub const GOV_CONFIG_SCHEMA: [u8; 32] = *b"QTN-GOV-CONFIG-V1...............";
 pub const GOV_BALLOT_SCHEMA: [u8; 32] = *b"QTN-GOV-BALLOT-V1...............";
@@ -23,7 +28,7 @@ pub const GOV_EXECUTED: u8 = 4;
 pub const GOV_REJECTED: u8 = 5;
 pub const GOV_CANCELLED: u8 = 6;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Cbor)]
 pub enum ModuleRole {
     Config,
     Proposals,
@@ -52,7 +57,7 @@ impl ModuleRole {
         }
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Cbor)]
 pub struct ModuleBinding {
     #[cbor(key = 1)]
     pub instance_slug: String,
@@ -126,6 +131,9 @@ pub struct GovernanceState {
     pub roster_locked_until_ms: u64,
     #[cbor(key = 9)]
     pub config_pending: bool,
+    #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "is_false_ref")]
+    pub sealed_pending: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum GovernanceAction {
@@ -200,7 +208,7 @@ impl GovernanceAction {
     pub fn digest(&self) -> Result<Hash256, String> {
         Ok(Sha3_256::digest(encode(self)?).into())
     }
-    pub(super) fn target(&self) -> Option<&CollectionRef> {
+    pub(crate) fn target(&self) -> Option<&CollectionRef> {
         match self {
             Self::AppPutRecord {
                 target_collection, ..
@@ -538,6 +546,7 @@ impl GovernanceState {
             open_proposals: 0,
             roster_locked_until_ms: 0,
             config_pending: false,
+            sealed_pending: false,
         }
     }
     pub(super) fn validate(
@@ -546,10 +555,16 @@ impl GovernanceState {
         c: &GovernanceModuleConfig,
     ) -> Result<(), String> {
         owner.account()?;
-        let periods = if matches!(c.weight_source, VoteWeightSource::NativeL1MatureStake) {
+        let native_stake = matches!(c.weight_source, VoteWeightSource::NativeL1MatureStake);
+        let periods = if native_stake {
             1..=MAX_WINDOW_MS
         } else {
             3_600_000..=30 * DAY_MS
+        };
+        let min_deposit = if native_stake {
+            MIN_TEAM_NATIVE_STAKE_DEPOSIT_GAS
+        } else {
+            1
         };
         if self.immutable_max_permissions_mask
             & !(GOV_SIGNAL | GOV_RECORDS | GOV_POLICY | GOV_SPEND | GOV_ROTATE)
@@ -562,7 +577,8 @@ impl GovernanceState {
             || !periods.contains(&c.voting_period_ms)
             || (c.permissions_mask & GOV_ROTATE != 0 && c.timelock_delay_ms < 3 * DAY_MS)
             || (c.allow_sealed_ballots && c.voting_period_ms < 600_000)
-            || !(1..=crate::chain_kernel::MAX_BLOCK_GAS - 5).contains(&c.min_proposal_deposit_gas)
+            || !(min_deposit..=crate::chain_kernel::MAX_BLOCK_GAS - 5)
+                .contains(&c.min_proposal_deposit_gas)
             || [c.quorum_bps, c.pass_threshold_bps, c.veto_threshold_bps]
                 .iter()
                 .any(|n| !(1..=10_000).contains(n))
@@ -734,11 +750,10 @@ impl GovernanceTallyState {
         }
         let reaches =
             |n: u64, d: u64, bps: u16| u128::from(n) * 10_000 >= u128::from(d) * u128::from(bps);
-        let burn = reaches(self.veto, decisive, c.veto_threshold_bps);
+        let has_quorum = reaches(all, self.quorum_denominator, c.quorum_bps);
+        let burn = has_quorum && reaches(self.veto, decisive, c.veto_threshold_bps);
         Ok((
-            !burn
-                && reaches(all, self.quorum_denominator, c.quorum_bps)
-                && reaches(self.yes, decisive, c.pass_threshold_bps),
+            !burn && has_quorum && reaches(self.yes, decisive, c.pass_threshold_bps),
             burn,
         ))
     }
@@ -916,6 +931,7 @@ pub(super) fn reserve(r: &mut AppStateRecord) -> Result<(), String> {
             s.next_proposal_id = u64::MAX;
             s.open_proposals = u64::MAX;
             s.roster_locked_until_ms = u64::MAX;
+            s.sealed_pending = true;
             encode(&s)?
         }
         ModuleRole::Proposals => {

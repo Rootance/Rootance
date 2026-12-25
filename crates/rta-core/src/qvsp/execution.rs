@@ -195,7 +195,7 @@ impl QvspRequest {
         context: Option<GovernanceContext<'_, '_>>,
     ) -> Result<Plan, String> {
         use QvspAction::*;
-        let rows = &budget.map(rows, |k| *k, AppValue::encode);
+        let rows = &budget.map(rows, |k| *k, AppValue::wire_len);
         let mut next = economics
             .filter(|e| pos.height >= e.activation_height)
             .ok_or("QVSP inactive")?;
@@ -420,12 +420,16 @@ impl QvspRequest {
                         1
                     }
                     UpdateAppPolicy { policy } => {
+                        let allows_nonempty = matches!(
+                            s.mutation_mode,
+                            MutationMode::MonotonicSeq | MutationMode::RevocableClaim
+                        );
                         if sender != owner
                             || sender != s.vault_sponsor
-                            || s.active_record_count != 0
+                            || (!allows_nonempty && s.active_record_count != 0)
                         {
                             return Err(
-                                "QVSP policy change requires an empty owner-funded collection"
+                                "QVSP policy change requires an owner-funded compatible collection"
                                     .into(),
                             );
                         }
@@ -438,7 +442,7 @@ impl QvspRequest {
                     }
                     _ => exec.record(action, &mut s, &mut writes, false)?,
                 };
-                let v = AppValue::Collection(AppCollectionValueWire { spec: s }).priced()?;
+                let v = AppValue::Collection(AppCollectionValueWire::new(s)).priced()?;
                 writes.insert(key, Some(v));
                 gas
             }
@@ -517,7 +521,7 @@ impl Execution<'_, '_> {
                 policy_seq: 1,
                 allocated_record_bond_gas: 0,
             };
-            AppValue::Collection(AppCollectionValueWire { spec: spec.clone() }).priced()?;
+            AppValue::Collection(AppCollectionValueWire::new(spec.clone())).priced()?;
             specs.push((k, spec));
             fee = add(fee, 5)?;
         }
@@ -539,7 +543,7 @@ impl Execution<'_, '_> {
         for (k, spec) in specs {
             writes.insert(
                 k,
-                Some(AppValue::Collection(AppCollectionValueWire { spec }).priced()?),
+                Some(AppValue::Collection(AppCollectionValueWire::new(spec)).priced()?),
             );
         }
         Ok(fee)
@@ -672,6 +676,7 @@ impl Execution<'_, '_> {
                     slot_kind: STAGED_SLOT,
                     record_key: key.clone(),
                     instance_id: s.instance_id,
+                    cache: AppWireCache::default(),
                     candidate: StagedRecordCandidate {
                         storage_bytes_per_gas: s.storage_bytes_per_gas,
                         candidate_id: (pos.height << 16) | u64::from(pos.ordinal),

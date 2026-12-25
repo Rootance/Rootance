@@ -375,7 +375,10 @@ impl VerifiedHead {
         else {
             return Err("missing slot".into());
         };
-        let mut keys = vec![global_state_key()];
+        let DecodedStateEntry::Global(g) = self.lookup(proofs, global_state_key())? else {
+            return Err("wrong global proof".into());
+        };
+        let mut keys = Vec::new();
         if slot == rta_core::committee::ThresholdKeySlot::VetKd && id == 0 {
             use rta_core::state_delta::{beacon_batch_state_key, vetkd_directory_state_key, vetkd_master_state_key};
             if let Some(entry) = self.lookup_optional(proofs, vetkd_directory_state_key())? {
@@ -386,9 +389,6 @@ impl VerifiedHead {
                     keys.push(vetkd_master_state_key(&item.master_key_id));
                 }
             }
-            let DecodedStateEntry::Global(g) = self.lookup(proofs, global_state_key())? else {
-                return Err("wrong global proof".into());
-            };
             if let Some((batch, _)) = g.seeded_beacon_round.or_else(|| g.frozen_beacon.map(|(b,r,_)| (b,r))) {
                 keys.push(beacon_batch_state_key(batch));
             }
@@ -412,7 +412,58 @@ impl VerifiedHead {
                     &e.context.key_id,
                 ));
             }
+            if let Some(app) = call.app_derivation(&self.chain)? {
+                use rta_core::qvsp::{app_collection_state_key, AppValue, GuardNode};
+                let col_key = app.target.key()?;
+                keys.extend(app.deps.iter().map(|k| **k));
+                if let Some(entry) = self.lookup_optional(proofs, col_key)? {
+                    let DecodedStateEntry::App(AppValue::Collection(row)) = entry else {
+                        return Err("wrong app descriptor".into());
+                    };
+                    if let Some(policy) = row.spec.vetkd_read_guard {
+                        for node in policy.nodes {
+                            match node {
+                                GuardNode::DepRecordActive {
+                                    dep_idx,
+                                    expected_ns_owner,
+                                    expected_collection_slug,
+                                    ..
+                                } if usize::from(dep_idx) < app.deps.len() => {
+                                    keys.push(app_collection_state_key(
+                                        expected_ns_owner.as_ref().unwrap_or(&app.target.ns_owner),
+                                        &expected_collection_slug,
+                                    )?);
+                                }
+                                GuardNode::OwnsVerifiedIdentity { identity_uri, .. } => {
+                                    let ik = ident_state_key(&identity_uri);
+                                    if let Some(id_entry) = self.lookup_optional(proofs, ik)? {
+                                        let DecodedStateEntry::Identity { registration, .. } =
+                                            id_entry
+                                        else {
+                                            return Err("wrong identity proof".into());
+                                        };
+                                        keys.push(cert_state_key(&registration.record_key));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            if call
+                .execution()
+                .and_then(|e| e.self_test.as_ref())
+                .is_some_and(|t| t.rotation.is_some())
+            {
+                if let Some(g2) = g.qvsp.and_then(|q| q.g2_at(g.height)) {
+                    keys.extend(rta_core::qvsp::ActiveCommitteeMandate::keys(g2, slot)?);
+                }
+            }
             if let Some(spec) = call.execution().and_then(|e| e.spec.as_ref()) {
+                if g.qvsp.and_then(|q| q.protocol?.dacme_digest).is_some() {
+                    keys.push(rta_core::state_delta::dacme_roster_state_key());
+                }
                 if let Some(org) = &spec.org_claim_ref {
                     keys.extend(org.input().state_keys()?);
                 }
@@ -765,17 +816,32 @@ impl VerifiedHead {
                     return Err("identity changed".into());
                 }
                 self.check_org_order(&call, &global, proofs)?;
+                let governed_dacme_map = if global
+                    .qvsp
+                    .and_then(|q| q.protocol?.dacme_digest)
+                    .is_some()
+                {
+                    let DecodedStateEntry::GovernedDacme(roster) = self.lookup(
+                        proofs,
+                        rta_core::state_delta::dacme_roster_state_key(),
+                    )?
+                    else {
+                        return Err("missing governed dACME roster proof".into());
+                    };
+                    global
+                        .qvsp
+                        .ok_or("missing QVSP state")?
+                        .validate_dacme(Some(&roster))?;
+                    Some(rta_core::qvsp::dacme_map(&roster))
+                } else {
+                    None
+                };
                 crate::local_tbs::verify_order_policy(
                     &call,
                     spec,
                     self.height,
                     global.last_block_timestamp_ms / 1000,
-                    global
-                        .governed_dacme
-                        .as_ref()
-                        .map(rta_core::qvsp::dacme_map)
-                        .as_ref()
-                        .unwrap_or(&self.trust.attestors),
+                    governed_dacme_map.as_ref().unwrap_or(&self.trust.attestors),
                     attestations,
                 )?;
                 let key = rta_core::mtc_plants::cert_smt_key(

@@ -623,3 +623,159 @@ fn qvsp_q4_atomic_first_sync_under_continuous_blocks() {
     assert!(heights.len() > 1);
     eprintln!("QVSP 17-row HTTP batches: completed=4/4 retries={retries} heights={heights:?}");
 }
+
+#[test]
+fn qvsp_dmsg_device_renewal_and_nonempty_policy_upgrade() {
+    let (addr, shared) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19999, 0, false);
+    let (app, bob, chain, pin, h0) = {
+        let mut st = shared.lock().unwrap();
+        let c = &mut st.chain;
+        let mut snap = c.export_ledger_snapshot();
+        let activation = snap.height + 1;
+        snap.schedule_qvsp(activation).unwrap();
+        snap.schedule_qvsp_q1(activation).unwrap();
+        c.restore_ledger_snapshot(snap).unwrap();
+        c.clock = rta_core::clock::ChainClock::Manual;
+        let (app, bob) = (fund(c, 51), fund(c, 52));
+        c.produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
+            .unwrap();
+        (
+            app,
+            bob,
+            c.chain_id.clone(),
+            c.fast_consensus.pk.digest(),
+            c.height,
+        )
+    };
+    let client = LocalClient {
+        addr,
+        chain_id: &chain,
+        trust: SimplexVerifierTrust {
+            pinned_validator_set_digest: Some(&pin),
+            ..Default::default()
+        },
+    };
+    client
+        .submit(&sign(
+            &chain,
+            &app,
+            1,
+            blueprint(app.0, 100, 200, 400),
+            None,
+            None,
+        ))
+        .unwrap();
+    let devices_v1 = reference(app.0, "devices", 2, 1);
+    let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[53; 32]);
+    let device = Device {
+        xid: [7; 12].into(),
+        device_id: [21; 32].into(),
+        owner: bob.0,
+        role: 1,
+        capabilities: 3,
+        pq_signing: pk.into_bytes().to_vec().into(),
+        xwing: vec![9; 1216].into(),
+        ed25519: [8; 32].into(),
+        approval_key: None,
+        metadata: vec![1; 32].into(),
+    };
+    let now_ms = rta_core::clock::unix_now_ms();
+    let first = device.input(now_ms + 60_000).unwrap();
+    let key = first.record_key.clone();
+    client
+        .submit(&sign(
+            &chain,
+            &bob,
+            1,
+            request(devices_v1.clone(), QvspAction::PutAppRecord { value: first }, 20),
+            Some(&app),
+            Some((&device, &sk)),
+        ))
+        .unwrap();
+    assert_eq!(
+        read(&client, &devices_v1, &key, h0 + 2).unwrap(),
+        Entry::Device(device.clone())
+    );
+
+    // Upgrade non-empty `devices` collection (`policy_seq: 1 -> 2`) to permit owner + device renewal!
+    let existing = client
+        .read(
+            &AppQuery {
+                owner: devices_v1.ns_owner.clone(),
+                slug: "devices".into(),
+                key: None,
+            },
+            h0 + 2,
+        )
+        .unwrap()
+        .collection
+        .unwrap();
+    let mut renewable_nodes = existing.write_guard.nodes.clone();
+    // Replace node 1 (`Not { child: 0 }`) in the final `AllOf { children: [1, 2, 3, 4, 5] }` with `[2, 3, 4, 5]`.
+    if let Some(GuardNode::AllOf { children }) = renewable_nodes.last_mut() {
+        children.retain(|&c| c != 1);
+    }
+    renewable_nodes.remove(1);
+    renewable_nodes.remove(0);
+    for node in &mut renewable_nodes {
+        if let GuardNode::AllOf { children } = node {
+            for c in children {
+                *c -= 2;
+            }
+        }
+    }
+    client
+        .submit(&sign(
+            &chain,
+            &app,
+            2,
+            request(
+                devices_v1,
+                QvspAction::UpdateAppPolicy {
+                    policy: CollectionPolicy {
+                        write: VerifyGuard::new(renewable_nodes),
+                        revoke_or_delete: existing.revoke_or_delete_guard,
+                        veto: None,
+                        vetkd_read_guard: None,
+                    },
+                },
+                20,
+            ),
+            None,
+            None,
+        ))
+        .unwrap();
+
+    // Renew in place (`expected_seq_no = 1` -> `seq_no = 2`) and verify `check_for_cosign` + `read`!
+    let devices_v2 = reference(app.0, "devices", 2, 2);
+    let renewed = device.input_with_seq(1, now_ms + 120_000).unwrap();
+    let renew_req = request(
+        devices_v2.clone(),
+        QvspAction::PutAppRecord { value: renewed },
+        20,
+    );
+    let mut review = renew_req.clone();
+    review.projection.raw_signers.push(device.raw_claim());
+    assert_eq!(
+        check_for_cosign(&devices_v2, &review).unwrap(),
+        Entry::Device(device.clone())
+    );
+    client
+        .submit(&sign(
+            &chain,
+            &bob,
+            2,
+            request(
+                devices_v2.clone(),
+                renew_req.action,
+                20,
+            ),
+            Some(&app),
+            Some((&device, &sk)),
+        ))
+        .unwrap();
+    assert_eq!(
+        read(&client, &devices_v2, &key, h0 + 4).unwrap(),
+        Entry::Device(device)
+    );
+}

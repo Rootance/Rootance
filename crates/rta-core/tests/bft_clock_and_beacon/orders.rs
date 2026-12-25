@@ -360,26 +360,24 @@ fn exercise_registered_master(beacon: bool, app: bool) {
                     write: VerifyGuard::owner(alice),
                     revoke_or_delete: Some(VerifyGuard::owner(alice)),
                     veto: None,
-                    vetkd_read_guard: Some(VerifyGuard {
-                        nodes: vec![
-                            GuardNode::CallerMatches {
-                                subject: SubjectRef::PinnedAccount { account: alice },
-                            },
-                            GuardNode::DepRecordActive {
-                                dep_idx: 0,
-                                expected_ns_owner: None,
-                                expected_collection_slug: "docs".into(),
-                                expected_instance_id: 0,
-                                expected_policy_seq: 0,
-                                pinned_record_key: Some(b"disabled".to_vec().into()),
-                                expected_schema_id: None,
-                            },
-                            GuardNode::Not { child: 1 },
-                            GuardNode::AllOf {
-                                children: vec![0, 2],
-                            },
-                        ],
-                    }),
+                    vetkd_read_guard: Some(VerifyGuard::new(vec![
+                        GuardNode::CallerMatches {
+                            subject: SubjectRef::PinnedAccount { account: alice },
+                        },
+                        GuardNode::DepRecordActive {
+                            dep_idx: 0,
+                            expected_ns_owner: None,
+                            expected_collection_slug: "docs".into(),
+                            expected_instance_id: 0,
+                            expected_policy_seq: 0,
+                            pinned_record_key: Some(b"disabled".to_vec().into()),
+                            expected_schema_id: None,
+                        },
+                        GuardNode::Not { child: 1 },
+                        GuardNode::AllOf {
+                            children: vec![0, 2],
+                        },
+                    ])),
                 },
             };
             txs.push(app_tx(

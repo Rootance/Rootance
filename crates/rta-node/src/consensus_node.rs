@@ -1230,6 +1230,11 @@ pub struct ConsensusState {
     pub batch_store: Arc<Mutex<VerifiedBatchStore>>,
     /// Newly admitted local transactions awaiting routing by [`spawn_micro_batch_actor`].
     micro_batch_outbox: VecDeque<SignedPasskeyTx>,
+    /// Precomputed validator roster & SHA-256 digest so HTTP proof endpoints never clone or hash
+    /// `64 * 1,952 B` under `Mutex<ConsensusState>` (`Task 4.2`).
+    cached_validator_pks_sorted: Arc<Vec<[u8; PK_BYTES]>>,
+    cached_validator_pks_wire: Arc<Vec<ByteBuf>>,
+    cached_validator_set_digest: [u8; 32],
 }
 
 /// Cached next-leader speculative proposal built during the Notarize vote-aggregation RTT window
@@ -1305,6 +1310,20 @@ impl ConsensusState {
         let initial_auth_snapshot = Arc::new(RwLock::new(Arc::new(ChainAuthSnapshot::from_chain(
             &canonical_chain,
         ))));
+        let pks_sorted: Vec<[u8; PK_BYTES]> = scheme
+            .participants()
+            .iter()
+            .map(|pk| *pk.as_array())
+            .collect();
+        let cached_validator_set_digest =
+            rta_core::light_client::compute_simplex_validator_set_digest(&pks_sorted);
+        let cached_validator_pks_wire = Arc::new(
+            pks_sorted
+                .iter()
+                .map(|k| ByteBuf::from(k.to_vec()))
+                .collect(),
+        );
+        let cached_validator_pks_sorted = Arc::new(pks_sorted);
         Self {
             template: Arc::new(template),
             scheme,
@@ -1378,6 +1397,9 @@ impl ConsensusState {
             rpc_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             batch_store: Arc::new(Mutex::new(VerifiedBatchStore::new())),
             micro_batch_outbox: VecDeque::new(),
+            cached_validator_pks_sorted,
+            cached_validator_pks_wire,
+            cached_validator_set_digest,
         }
     }
 
@@ -1912,6 +1934,7 @@ impl ConsensusState {
         self.sync_view_cursor();
         self.finalized_total = usize::try_from(restored_height).unwrap_or(usize::MAX);
         let next_auth = Arc::new(ChainAuthSnapshot::from_chain(&restored_chain));
+        self.mempool.zero_gas_cooldown_until.clear();
         if !self.mempool.is_empty() || !self.micro_batch_outbox.is_empty() {
             self.mempool
                 .retain(|e| next_auth.verify_mempool_tx_admission(&e.tx).is_ok());
@@ -2031,11 +2054,18 @@ impl ConsensusState {
     /// Returns the strictly sorted L1 Simplex validator public keys (`1,952 B` each) for building
     /// portable `simplex-mldsa65-v1` light-client proofs (`B10`, `B11`, `R2-TB-04`).
     pub fn validator_pks_sorted(&self) -> Vec<[u8; PK_BYTES]> {
-        self.scheme
-            .participants()
-            .iter()
-            .map(|pk| *pk.as_array())
-            .collect()
+        (*self.cached_validator_pks_sorted).clone()
+    }
+
+    /// Zero-allocation access to `(validator_set_digest, sorted_pks, wire_pks)` (`Task 4.2`).
+    pub(crate) fn validator_roster_cached(
+        &self,
+    ) -> ([u8; 32], Arc<Vec<[u8; PK_BYTES]>>, Arc<Vec<ByteBuf>>) {
+        (
+            self.cached_validator_set_digest,
+            Arc::clone(&self.cached_validator_pks_sorted),
+            Arc::clone(&self.cached_validator_pks_wire),
+        )
     }
 
     /// Returns the newest in-memory self-certified finalized block strictly above `min_after_height`

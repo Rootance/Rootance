@@ -23,7 +23,8 @@ use crate::rewards::StakingRewardBalance;
 use crate::stake::{G0Header, StakeKey, StakeRow, TAG_STAKE_CHECKPOINT, TAG_STAKE_EDGE};
 pub use crate::stake::NS_STAKE_CHECKPOINT;
 use crate::stable_codec::{
-    from_compact_slice, to_canonical_compact_vec, to_canonical_compact_vec_into,
+    compact_serialized_size, from_compact_slice, to_canonical_compact_vec,
+    to_canonical_compact_vec_into,
 };
 use crate::system_ops::SystemOp;
 use crate::x509::DistinguishedName;
@@ -106,6 +107,7 @@ const TAG_VETKD_MASTER: u8 = 0x13;
 const TAG_VETKD_DIRECTORY: u8 = 0x14;
 pub const TAG_APP_COLLECTION: u8 = 0x15;
 pub const TAG_APP_RECORD: u8 = 0x16;
+pub const TAG_DACME_ROSTER: u8 = 0x19;
 
 /// Computes the canonical 32-byte `StateDb` key `Sha256("QTN-STATE-V8|<ns>|" || canonical_id)`.
 pub fn state_db_key(ns: &str, canonical_id: &[u8]) -> Hash256 {
@@ -153,6 +155,14 @@ pub fn ident_state_key(uri: &str) -> Hash256 {
 #[inline]
 pub fn dacme_state_key(attestation_digest: &Hash256) -> Hash256 {
     state_db_key(NS_DACME, attestation_digest)
+}
+
+/// Dedicated `StateDb` key for the governed `dACME` attestor public-key roster (`Task 2.3`),
+/// separated from `NS_GLOBAL` so the 25–125 KB roster is only written on `CompleteDacmeRosterUpdate`
+/// while `NS_GLOBAL` commits its 32-byte `ProtocolRuntime::dacme_digest`.
+#[inline]
+pub fn dacme_roster_state_key() -> Hash256 {
+    state_db_key(NS_DACME, b"")
 }
 
 #[inline]
@@ -391,7 +401,6 @@ pub struct PersistedCertState {
 /// (`REWARD`, `SYSCALL`, `RECEIPT`, `SYSOP`) so `GLOBAL` can never approach `QTN_STATE_MAX_VALUE_BYTES`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GlobalEconomicsState {
-    pub governed_dacme: Option<crate::qvsp::DacmeRoster>,
     pub g0: Option<Box<G0Header>>,
     pub height: u64,
     pub last_block_timestamp_ms: u64,
@@ -838,9 +847,6 @@ impl BeaconNamespaceEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 struct GlobalEconomicsStateWire {
-    #[cbor(key = 42)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    governed_dacme: Option<crate::qvsp::DacmeRoster>,
     #[cbor(key = 1)]
     height: u64,
     #[cbor(key = 2)]
@@ -954,7 +960,6 @@ impl GlobalEconomicsState {
         if let Some(h) = &self.g0 {
             h.validate(self.height, self.last_block_timestamp_ms)?;
         }
-        crate::qvsp::check_roster(self.qvsp, self.governed_dacme.as_ref())?;
         cbor2::to_canonical_vec_into(&self.wire()?, out)
             .map_err(|e| format!("encode GlobalEconomicsState: {e}"))
     }
@@ -970,7 +975,6 @@ impl GlobalEconomicsState {
     fn wire(&self) -> Result<GlobalEconomicsStateWire, String> {
         Ok(GlobalEconomicsStateWire {
             g0: self.g0.clone(),
-            governed_dacme: self.governed_dacme.clone(),
             qvsp: self.qvsp,
             height: self.height,
             last_block_timestamp_ms: self.last_block_timestamp_ms,
@@ -1007,7 +1011,6 @@ impl GlobalEconomicsState {
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, String> {
         let wire: GlobalEconomicsStateWire =
             cbor2::from_slice(bytes).map_err(|e| format!("decode GlobalEconomicsState: {e}"))?;
-        crate::qvsp::check_roster(wire.qvsp, wire.governed_dacme.as_ref())?;
         if let Some(h) = &wire.g0 {
             h.validate(wire.height, wire.last_block_timestamp_ms)?;
         }
@@ -1016,7 +1019,6 @@ impl GlobalEconomicsState {
         }
         Ok(Self {
             g0: wire.g0,
-            governed_dacme: wire.governed_dacme,
             qvsp: wire.qvsp,
             height: wire.height,
             last_block_timestamp_ms: wire.last_block_timestamp_ms,
@@ -1089,6 +1091,17 @@ pub fn encode_acct_value(acct: &PasskeyAccountState) -> Result<Vec<u8>, String> 
     Ok(out)
 }
 
+pub fn acct_wire_len(acct: &PasskeyAccountState) -> Result<usize, String> {
+    Ok(1 + compact_serialized_size(acct)?)
+}
+
+pub fn encode_dacme_roster_value(roster: &crate::qvsp::DacmeRoster) -> Result<Vec<u8>, String> {
+    let mut out = vec![TAG_DACME_ROSTER];
+    cbor2::to_canonical_vec_into(roster, &mut out)
+        .map_err(|e| format!("encode DACME roster: {e}"))?;
+    Ok(out)
+}
+
 pub fn decode_acct_value(expected_id: &AccountId, raw: &[u8]) -> Result<PasskeyAccountState, String> {
     if raw.first().copied() != Some(TAG_ACCT) {
         return Err("invalid ACCT record tag".into());
@@ -1157,6 +1170,14 @@ pub fn encode_ident_value(uri: &str, reg: &IdentityRegistration) -> Result<Vec<u
     Ok(out)
 }
 
+pub fn ident_wire_len(uri: &str, reg: &IdentityRegistration) -> Result<usize, String> {
+    let wire = IdentValueWire {
+        uri: uri.to_string(),
+        registration: reg.clone(),
+    };
+    Ok(1 + cbor2::serialized_size(&wire).map_err(|e| format!("size IDENT record: {e}"))? as usize)
+}
+
 pub fn encode_dacme_value(digest: &Hash256, expires_at_height: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(41);
     out.push(TAG_DACME);
@@ -1172,11 +1193,19 @@ pub fn encode_signer_value(reg: &L2SignerRegistration) -> Result<Vec<u8>, String
     Ok(out)
 }
 
+pub fn signer_wire_len(reg: &L2SignerRegistration) -> Result<usize, String> {
+    Ok(1 + cbor2::serialized_size(reg).map_err(|e| format!("size SIGNER record: {e}"))? as usize)
+}
+
 pub fn encode_comm_value(state: &CommitteeEpochState) -> Result<Vec<u8>, String> {
     let mut out = vec![TAG_COMM];
     cbor2::to_canonical_vec_into(state, &mut out)
         .map_err(|e| format!("encode COMM record: {e}"))?;
     Ok(out)
+}
+
+pub fn comm_wire_len(state: &CommitteeEpochState) -> Result<usize, String> {
+    Ok(1 + cbor2::serialized_size(state).map_err(|e| format!("size COMM record: {e}"))? as usize)
 }
 
 pub fn encode_slash_value(
@@ -1242,6 +1271,10 @@ pub fn encode_beacon_entry_value(entry: &BeaconNamespaceEntry) -> Result<Vec<u8>
     Ok(out)
 }
 
+pub fn beacon_entry_wire_len(entry: &BeaconNamespaceEntry) -> Result<usize, String> {
+    Ok(1 + cbor2::serialized_size(entry).map_err(|e| format!("size BEACON record: {e}"))? as usize)
+}
+
 pub fn encode_vetkd_budget_value(
     b: &crate::pq_vetkd::lifecycle::MasterBudget,
 ) -> Result<Vec<u8>, String> {
@@ -1251,11 +1284,21 @@ pub fn encode_vetkd_budget_value(
     Ok(out)
 }
 
+pub fn vetkd_budget_wire_len(
+    b: &crate::pq_vetkd::lifecycle::MasterBudget,
+) -> Result<usize, String> {
+    Ok(1 + cbor2::serialized_size(b).map_err(|e| format!("size VK budget record: {e}"))? as usize)
+}
+
 pub fn encode_vetkd_master_value(rec: &VetKdMasterRecord) -> Result<Vec<u8>, String> {
     let mut out = vec![TAG_VETKD_MASTER];
     cbor2::to_canonical_vec_into(rec, &mut out)
         .map_err(|e| format!("encode VK master record: {e}"))?;
     Ok(out)
+}
+
+pub fn vetkd_master_wire_len(rec: &VetKdMasterRecord) -> Result<usize, String> {
+    Ok(1 + cbor2::serialized_size(rec).map_err(|e| format!("size VK master record: {e}"))? as usize)
 }
 
 pub fn encode_vetkd_directory_value(dir: &VetKdDirectorySummary) -> Result<Vec<u8>, String> {
@@ -1265,11 +1308,17 @@ pub fn encode_vetkd_directory_value(dir: &VetKdDirectorySummary) -> Result<Vec<u
     Ok(out)
 }
 
+pub fn vetkd_directory_wire_len(dir: &VetKdDirectorySummary) -> Result<usize, String> {
+    Ok(1 + cbor2::serialized_size(dir)
+        .map_err(|e| format!("size VK directory record: {e}"))? as usize)
+}
+
 /// Decoded live entry from `StateDb::stream_range(..)`.
 #[derive(Clone, Debug)]
 pub enum DecodedStateEntry {
     Stake(StakeRow),
     Global(GlobalEconomicsState),
+    GovernedDacme(crate::qvsp::DacmeRoster),
     App(crate::qvsp::AppValue),
     VetKdBudget(crate::pq_vetkd::lifecycle::MasterBudget),
     VetKdMaster(VetKdMasterRecord),
@@ -1602,6 +1651,20 @@ pub fn decode_state_db_entry(
             }
             Ok(DecodedStateEntry::BeaconEntry(entry))
         }
+        TAG_DACME_ROSTER => {
+            if &dacme_roster_state_key() != expected_key {
+                return Err("corrupt StateDb DACME roster key mismatch".into());
+            }
+            let roster: crate::qvsp::DacmeRoster =
+                cbor2::from_slice(body).map_err(|e| format!("decode DACME roster: {e}"))?;
+            if roster.is_empty()
+                || cbor2::to_canonical_vec(&roster).map_err(|e| e.to_string())? != body
+            {
+                return Err("corrupt StateDb DACME roster".into());
+            }
+            let _ = crate::qvsp::dacme_commitment(&roster)?;
+            Ok(DecodedStateEntry::GovernedDacme(roster))
+        }
         other => Err(format!("corrupt StateDb entry: unknown tag 0x{other:02x}")),
     }
 }
@@ -1629,6 +1692,7 @@ pub struct ExternalBlockCommitments {
 pub struct StateDelta {
     pub stake_rows: BTreeMap<StakeKey, Option<StakeRow>>,
     pub app_rows: BTreeMap<Hash256, Option<crate::qvsp::AppValue>>,
+    pub governed_dacme: Option<Option<crate::qvsp::DacmeRoster>>,
     pub global_economics: GlobalEconomicsState,
     pub accounts: BTreeMap<AccountId, Option<PasskeyAccountState>>,
     pub delegations: BTreeMap<(AccountId, AccountId), Option<u64>>,
@@ -1664,6 +1728,7 @@ impl StateDelta {
     pub(crate) fn empty(global_economics: GlobalEconomicsState) -> Self {
         Self {
             global_economics,
+            governed_dacme: None,
             stake_rows: BTreeMap::new(),
             app_rows: BTreeMap::new(),
             accounts: BTreeMap::new(),
@@ -1693,9 +1758,11 @@ impl StateDelta {
     pub(crate) fn validate_app_keys(&self) -> Result<(), String> {
         let g = &self.global_economics;
         use crate::qvsp::AppValue;
-        crate::qvsp::check_roster(g.qvsp, g.governed_dacme.as_ref())?;
+        if let Some(ref roster_opt) = self.governed_dacme {
+            crate::qvsp::check_roster(g.qvsp, roster_opt.as_ref())?;
+        }
         let g1 = g.qvsp.is_some_and(|q| q.g1_active(g.height));
-        if (g.g0.is_none() && !self.stake_rows.is_empty())
+        if (g.g0.is_none() && self.stake_rows.values().any(Option::is_some))
             || (g.g0.is_some() && self.delegations.values().any(Option::is_some))
         {
             return Err("stake delta layout mismatch".into());
@@ -1721,7 +1788,7 @@ impl StateDelta {
                 }
             }
         }
-        if !self.app_rows.is_empty()
+        if self.app_rows.values().any(Option::is_some)
             && !g
                 .qvsp
                 .is_some_and(|q| g.height >= q.activation_height || q.q3.is_some() || q.q4.is_some() || q.g2.is_some())
@@ -1918,9 +1985,16 @@ impl StateDelta {
                 Some(encode_vetkd_directory_value(dir)?),
             );
         }
+        if let Some(ref roster_opt) = self.governed_dacme {
+            let val = roster_opt
+                .as_ref()
+                .map(encode_dacme_roster_value)
+                .transpose()?;
+            writes.insert(dacme_roster_state_key(), val);
+        }
         self.validate_app_keys()?;
         for (key, row) in &self.app_rows {
-            let value = row.as_ref().map(|v| v.encode()).transpose()?;
+            let value = row.as_ref().map(|v| v.trusted_wire_vec()).transpose()?;
             if writes.insert(*key, value).is_some() {
                 return Err("QVSP delta collision".into());
             }
@@ -2000,10 +2074,11 @@ fn qvsp_state_registry_has_unique_namespaces_and_tags() {
         TAG_APP_RECORD,
         TAG_STAKE_EDGE,
         TAG_STAKE_CHECKPOINT,
+        TAG_DACME_ROSTER,
     ];
     assert_eq!(std::collections::BTreeSet::from(namespaces).len(), 21);
     assert_eq!(
         std::collections::BTreeSet::from(tags),
-        (1..=0x18).collect()
+        (1..=0x19).collect()
     );
 }

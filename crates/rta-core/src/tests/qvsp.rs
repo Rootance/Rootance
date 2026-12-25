@@ -883,7 +883,7 @@ fn qvsp_guards_reject_ambiguous_dependencies_and_count_distinct_signers() {
             },
         ],
     ] {
-        assert!(VerifyGuard { nodes }.validate(GuardRole::Write).is_err());
+        assert!(VerifyGuard::new(nodes).validate(GuardRole::Write).is_err());
     }
     let projection = QvspTxProjection::default();
     let mut ctx = GuardContext {
@@ -898,33 +898,27 @@ fn qvsp_guards_reject_ambiguous_dependencies_and_count_distinct_signers() {
         timestamp_ms: 5,
         owns_identity: &|_, _| false,
     };
-    let two = VerifyGuard {
-        nodes: vec![
-            sig,
-            AccountSigned {
-                subject: SubjectRef::PinnedAccount { account: sender },
-                require_pq: false,
-            },
-            ThresholdKOfN {
-                children: vec![0, 1],
-                k: 2,
-            },
-        ],
-    };
+    let two = VerifyGuard::new(vec![
+        sig,
+        AccountSigned {
+            subject: SubjectRef::PinnedAccount { account: sender },
+            require_pq: false,
+        },
+        ThresholdKOfN {
+            children: vec![0, 1],
+            k: 2,
+        },
+    ]);
     assert!(!two.evaluate(GuardRole::Write, &ctx).unwrap());
-    let neg = VerifyGuard {
-        nodes: vec![dependency(3, 1), Not { child: 0 }],
-    };
+    let neg = VerifyGuard::new(vec![dependency(3, 1), Not { child: 0 }]);
     assert!(neg.evaluate(GuardRole::Write, &ctx).is_err());
-    let pos = VerifyGuard {
-        nodes: vec![
-            dependency(3, 0),
-            attr,
-            AllOf {
-                children: vec![0, 1],
-            },
-        ],
-    };
+    let pos = VerifyGuard::new(vec![
+        dependency(3, 0),
+        attr,
+        AllOf {
+            children: vec![0, 1],
+        },
+    ]);
     assert!(!pos.evaluate(GuardRole::Write, &ctx).unwrap());
     let mut next = projection.clone();
     let key = col.record_key(FORMAL_SLOT, b"r").unwrap();
@@ -954,9 +948,7 @@ fn qvsp_blueprint_local_refs_sponsor_transfer_sweep_and_pruning() {
     let a = User::fund(&mut c, 83);
     let b = User::fund(&mut c, 84);
     let mut second = draft("b", a.0, MutationMode::MonotonicSeq, 40);
-    second.policy.write = VerifyGuard {
-        nodes: vec![dependency(0, 0)],
-    };
+    second.policy.write = VerifyGuard::new(vec![dependency(0, 0)]);
     let bp = AppBlueprint {
         collections: vec![draft("a", a.0, MutationMode::RevocableClaim, 70), second],
         initial_records: vec![InitialRecord {
@@ -972,6 +964,7 @@ fn qvsp_blueprint_local_refs_sponsor_transfer_sweep_and_pruning() {
     c.produce_and_finalize_block(PROPOSER, vec![]).unwrap();
     let base = c.v8_state_root();
     let mut broken = bp.clone();
+    broken.collections[1].policy.write.invalidate_cache();
     broken.collections[1].policy.write.nodes[0] = dependency(0, 1);
     let mut failed_initial = bp.clone();
     failed_initial.initial_records.push(InitialRecord {
@@ -1285,25 +1278,23 @@ fn qvsp_q2_guarded_k0_revocation_cold_restore_and_refund() {
             require_pq: true,
         }],
     ] {
-        assert!(VerifyGuard { nodes: bad }
+        assert!(VerifyGuard::new(bad)
             .validate(GuardRole::VetKdRead)
             .is_err());
     }
-    target.policy.vetkd_read_guard = Some(VerifyGuard {
-        nodes: vec![
-            dependency(0, 0),
-            CallerMatches {
-                subject: SubjectRef::RecordAttrAccount {
-                    source: RecordSource::ReadDep { dep_idx: 0 },
-                    attr_slot: 0,
-                },
+    target.policy.vetkd_read_guard = Some(VerifyGuard::new(vec![
+        dependency(0, 0),
+        CallerMatches {
+            subject: SubjectRef::RecordAttrAccount {
+                source: RecordSource::ReadDep { dep_idx: 0 },
+                attr_slot: 0,
             },
-            prefix,
-            AllOf {
-                children: vec![0, 1, 2],
-            },
-        ],
-    });
+        },
+        prefix,
+        AllOf {
+            children: vec![0, 1, 2],
+        },
+    ]));
     let mut grant = input(0, 10);
     grant.attrs = vec![
         ScalarAttr::Account { id: reader.0 },
@@ -1714,7 +1705,7 @@ fn qvsp_vault_widths_and_refund_headroom_are_checked_before_admission() {
     nodes.push(GuardNode::AllOf {
         children: (0..30).collect(),
     });
-    v.spec.write_guard = VerifyGuard { nodes };
+    v.spec.write_guard = VerifyGuard::new(nodes);
     v.spec.spec_locked_bond_gas = 33;
     let mut len = cbor2::to_canonical_vec(&v).unwrap().len() + 1;
     for node in &mut v.spec.write_guard.nodes {
@@ -1736,6 +1727,7 @@ fn qvsp_vault_widths_and_refund_headroom_are_checked_before_admission() {
         }
     }
     assert_eq!(cbor2::to_canonical_vec(&v).unwrap().len() + 1, 4094);
+    v.spec.write_guard.invalidate_cache();
     d.policy.write = v.spec.write_guard;
     d.policy.write.validate(GuardRole::Write).unwrap();
     let bad = install(&c, d);
@@ -1822,5 +1814,165 @@ fn qvsp_budget_includes_full_blueprint_and_sweep_refund_to_another_account() {
     assert!(delta.accounts.contains_key(&cleaner.0));
     c.finalize_prepared_simplex_block(prepared, None).unwrap();
     assert!(c.accounts[&owner.0].received_gas > before);
+    assert_eq!(c.v8_state_root(), g0::cold(&c).v8_state_root());
+}
+
+#[test]
+fn qvsp_phase1_multi_schema_any_of_guard_and_nonempty_policy_evolution() {
+    let (mut c, u) = g0::setup(2, true);
+    let (owner, guest) = (&u[0], &u[1]);
+    let mut snap = c.export_ledger_snapshot();
+    snap.schedule_qvsp(1).unwrap();
+    snap.schedule_qvsp_q1(1).unwrap();
+    c.restore_ledger_snapshot(snap).unwrap();
+
+    // C-01: Heterogeneous multi-schema `AnyOf` guard where Branch A checks `slot 0: Uint64 >= 10`
+    // and Branch B checks `slot 0: Account == Caller` + `slot 1: ShortAscii == "ok"`.
+    let schema_a: serde_bytes::ByteArray<32> = [0xA1; 32].into();
+    let schema_b: serde_bytes::ByteArray<32> = [0xB2; 32].into();
+    let multi_guard = VerifyGuard::new(vec![
+        GuardNode::EnforceSchema {
+            schema_id: schema_a,
+            required_attr_kinds: vec![1],
+        },
+        GuardNode::AttrCompare {
+            lhs: AttrOperand::RecordAttr {
+                source: RecordSource::TargetNew,
+                attr_slot: 0,
+            },
+            op: CompareOp::Ge,
+            rhs: AttrOperand::Literal {
+                value: ScalarAttr::Uint64 { val: 10 },
+            },
+        },
+        GuardNode::AllOf {
+            children: vec![0, 1],
+        },
+        GuardNode::EnforceSchema {
+            schema_id: schema_b,
+            required_attr_kinds: vec![2, 4],
+        },
+        GuardNode::CallerMatches {
+            subject: SubjectRef::RecordAttrAccount {
+                source: RecordSource::TargetNew,
+                attr_slot: 0,
+            },
+        },
+        GuardNode::AttrCompare {
+            lhs: AttrOperand::RecordAttr {
+                source: RecordSource::TargetNew,
+                attr_slot: 1,
+            },
+            op: CompareOp::Eq,
+            rhs: AttrOperand::Literal {
+                value: ScalarAttr::ShortAscii { text: "ok".into() },
+            },
+        },
+        GuardNode::AllOf {
+            children: vec![3, 4, 5],
+        },
+        GuardNode::AnyOf {
+            children: vec![2, 6],
+        },
+    ]);
+    let bp = AppBlueprint {
+        collections: vec![CollectionDraft {
+            slug: "multi".into(),
+            mutation_mode: MutationMode::MonotonicSeq,
+            bond_mode: BondAccountingMode::CollectionVault,
+            initial_vault_gas: 100,
+            max_record_bytes: MAX_APP_RECORD_WIRE_BYTES as u16,
+            policy: CollectionPolicy {
+                write: multi_guard,
+                revoke_or_delete: None,
+                veto: None,
+                vetkd_read_guard: None,
+            },
+        }],
+        initial_records: vec![],
+    };
+    let install = owner.sign(
+        &c,
+        1,
+        owner.request("multi", 0, QvspAction::ApplyAppBlueprint { blueprint: bp }),
+    );
+    step(&mut c, vec![install]).unwrap();
+
+    // Schema A write (`[Uint64(15)]`, missing slot 1 and non-Account slot 0) succeeds via Branch A!
+    let rec_a = RecordInput {
+        record_key: b"k1".to_vec().into(),
+        expected_seq_no: 0,
+        schema_id: schema_a,
+        expires_at_unix_ms: 0,
+        attrs: vec![ScalarAttr::Uint64 { val: 15 }],
+        body: b"a".to_vec().into(),
+    };
+    let tx_a = guest.sign(
+        &c,
+        1,
+        owner.request("multi", 1, QvspAction::PutAppRecord { value: rec_a }),
+    );
+    step(&mut c, vec![tx_a]).unwrap();
+
+    // Schema B write (`[Account(guest), ShortAscii("ok")]`, non-Uint64 slot 0) succeeds via Branch B!
+    let rec_b = RecordInput {
+        record_key: b"k2".to_vec().into(),
+        expected_seq_no: 0,
+        schema_id: schema_b,
+        expires_at_unix_ms: 0,
+        attrs: vec![
+            ScalarAttr::Account { id: guest.0 },
+            ScalarAttr::ShortAscii { text: "ok".into() },
+        ],
+        body: b"b".to_vec().into(),
+    };
+    let tx_b = guest.sign(
+        &c,
+        2,
+        owner.request("multi", 1, QvspAction::PutAppRecord { value: rec_b }),
+    );
+    step(&mut c, vec![tx_b]).unwrap();
+
+    // Invalid Schema A (`val = 5 < 10`) and invalid Schema B (`text = "no"`) both fail!
+    let bad_a = RecordInput {
+        record_key: b"k3".to_vec().into(),
+        expected_seq_no: 0,
+        schema_id: schema_a,
+        expires_at_unix_ms: 0,
+        attrs: vec![ScalarAttr::Uint64 { val: 5 }],
+        body: vec![].into(),
+    };
+    let bad_tx = guest.sign(
+        &c,
+        3,
+        owner.request("multi", 1, QvspAction::PutAppRecord { value: bad_a }),
+    );
+    assert!(step(&mut c, vec![bad_tx]).is_err());
+
+    // C-05: Non-empty `MonotonicSeq` collection ("multi" now has 2 active records!) upgrades policy via `UpdateAppPolicy`!
+    let upgrade = owner.sign(
+        &c,
+        2,
+        owner.request(
+            "multi",
+            1,
+            QvspAction::UpdateAppPolicy {
+                policy: CollectionPolicy {
+                    write: VerifyGuard::owner(owner.0),
+                    revoke_or_delete: Some(VerifyGuard::owner(owner.0)),
+                    veto: None,
+                    vetkd_read_guard: None,
+                },
+            },
+        ),
+    );
+    step(&mut c, vec![upgrade]).unwrap();
+    let Some(AppValue::Collection(updated_col)) =
+        c.app_row(&owner.request("multi", 1, create(0)).target.key().unwrap())
+    else {
+        panic!("missing collection");
+    };
+    assert_eq!(updated_col.spec.policy_seq, 2);
+    assert_eq!(updated_col.spec.active_record_count, 2);
     assert_eq!(c.v8_state_root(), g0::cold(&c).v8_state_root());
 }

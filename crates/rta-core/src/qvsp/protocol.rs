@@ -591,7 +591,8 @@ impl ProtocolClass {
             Self::Authority | Self::Hotfix => (4000, 3340),
             Self::Upgrade => (5000, 2500),
         };
-        let burn = at(t.veto, decisive, veto);
+        let has_quorum = at(turnout, t.quorum_denominator, quorum);
+        let burn = has_quorum && at(t.veto, decisive, veto);
         let yes = if self == Self::Parameters {
             u128::from(t.yes) * 2 > u128::from(decisive)
         } else {
@@ -599,10 +600,7 @@ impl ProtocolClass {
         };
         let seats = self != Self::Upgrade
             || (!c.seats.is_empty() && at(c.yes.into(), c.seats.len() as u64, 6670));
-        Ok((
-            !burn && at(turnout, t.quorum_denominator, quorum) && yes && seats,
-            burn,
-        ))
+        Ok((!burn && has_quorum && yes && seats, burn))
     }
 }
 impl GovernanceProposal {

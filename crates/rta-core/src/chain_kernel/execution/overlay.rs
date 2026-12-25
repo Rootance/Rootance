@@ -321,7 +321,7 @@ impl ExecutionOverlay<'_> {
             history: self.history.clone(),
             next_call_id: self.next_call_id,
             accounting: changes_accounting.then(|| self.accounting.clone()),
-            gas_rate: self.gas_rate.clone(),
+            gas_rate: self.gas_rate,
             total_gas_supply: self.total_gas_supply,
             qvsp: self.qvsp,
             next_dacme: self.next_dacme.clone(),

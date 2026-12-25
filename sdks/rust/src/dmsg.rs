@@ -36,7 +36,7 @@ fn draft(
         max_record_bytes: MAX_APP_RECORD_WIRE_BYTES as u16,
         policy: CollectionPolicy {
             vetkd_read_guard: None,
-            write: VerifyGuard { nodes: write },
+            write: VerifyGuard::new(write),
             revoke_or_delete: revoke,
             veto: None,
         },
@@ -102,15 +102,13 @@ pub fn blueprint(app: AccountId, handle_gas: u64, device_gas: u64, limit: u64) -
                 children: vec![1, 2, 3, 4, 5],
             },
         ],
-        Some(VerifyGuard {
-            nodes: vec![
-                TargetExists,
-                owner(TargetCurrent),
-                AllOf {
-                    children: vec![0, 1],
-                },
-            ],
-        }),
+        Some(VerifyGuard::new(vec![
+            TargetExists,
+            owner(TargetCurrent),
+            AllOf {
+                children: vec![0, 1],
+            },
+        ])),
     );
     request(
         reference(app, "handles", 0, 0),
@@ -191,6 +189,9 @@ impl Handle {
 }
 impl Device {
     pub fn input(&self, expiry: u64) -> Result<RecordInput, String> {
+        self.input_with_seq(0, expiry)
+    }
+    pub fn input_with_seq(&self, seq: u64, expiry: u64) -> Result<RecordInput, String> {
         if self.owner.is_system_reserved()
             || self.pq_signing.len() != 1952
             || self.xwing.len() != 1216
@@ -202,7 +203,7 @@ impl Device {
         key.extend_from_slice(&*self.device_id);
         Ok(RecordInput {
             record_key: key.into(),
-            expected_seq_no: 0,
+            expected_seq_no: seq,
             schema_id: schema(b"DEVICE_V1"),
             expires_at_unix_ms: expiry,
             attrs: vec![
@@ -246,7 +247,10 @@ pub fn validate(slug: &str, input: &RecordInput) -> Result<Entry, String> {
         }
         "devices" => {
             let d: Device = cbor2::from_slice(&input.body).map_err(|e| e.to_string())?;
-            (d.input(input.expires_at_unix_ms)?, Entry::Device(d))
+            (
+                d.input_with_seq(input.expected_seq_no, input.expires_at_unix_ms)?,
+                Entry::Device(d),
+            )
         }
         _ => return Err("unknown dMsg collection".into()),
     };
@@ -295,11 +299,12 @@ pub fn read(
         return Err("inactive or rebound dMsg record".into());
     }
     let r = view.formal.ok_or("missing dMsg record")?;
+    let expected_seq_no = r.seq_no.checked_sub(1).ok_or("invalid zero dMsg seq_no")?;
     validate(
         &expected.collection_slug,
         &RecordInput {
             record_key: key.to_vec().into(),
-            expected_seq_no: r.seq_no - 1,
+            expected_seq_no,
             schema_id: r.schema_id,
             expires_at_unix_ms: r.expires_at_unix_ms,
             attrs: r.attrs,

@@ -173,8 +173,8 @@ impl OrgTestSchedule {
         } else {
             SCHEMA_RA_ACCRED_V1
         });
-        let read = audit.then(|| VerifyGuard {
-            nodes: vec![
+        let read = audit.then(|| {
+            VerifyGuard::new(vec![
                 DepRecordActive {
                     dep_idx: 0,
                     expected_ns_owner: None,
@@ -198,7 +198,7 @@ impl OrgTestSchedule {
                 AllOf {
                     children: vec![0, 1, 2],
                 },
-            ],
+            ])
         });
         AppCollectionSpec {
             storage_bytes_per_gas: 0,
@@ -210,13 +210,11 @@ impl OrgTestSchedule {
             vault_bond_gas: 0,
             vault_sponsor: self.sponsor,
             max_record_bytes: MAX_APP_RECORD_WIRE_BYTES as u16,
-            write_guard: VerifyGuard {
-                nodes: vec![EnforceSchema {
-                    schema_id,
-                    required_attr_kinds: if audit { vec![2, 4] } else { vec![2, 1, 1] },
-                }],
-            },
-            revoke_or_delete_guard: Some(VerifyGuard { nodes }),
+            write_guard: VerifyGuard::new(vec![EnforceSchema {
+                schema_id,
+                required_attr_kinds: if audit { vec![2, 4] } else { vec![2, 1, 1] },
+            }]),
+            revoke_or_delete_guard: Some(VerifyGuard::new(nodes)),
             veto_guard: None,
             vetkd_read_guard: read,
             spec_locked_bond_gas: 0,
@@ -420,6 +418,7 @@ impl crate::chain_kernel::ChainLedgerSnapshot {
                     instance_id: reference.expected_instance_id,
                     slot_kind: FORMAL_SLOT,
                     record_key: key.into(),
+                    cache: AppWireCache::default(),
                     record: AppStateRecord {
                         storage_bytes_per_gas: 0,
                         schema_id: schema.into(),
@@ -485,7 +484,7 @@ impl crate::chain_kernel::ChainLedgerSnapshot {
                     )?;
                 }
             }
-            let desc = AppValue::Collection(AppCollectionValueWire { spec }).priced()?;
+            let desc = AppValue::Collection(AppCollectionValueWire::new(spec)).priced()?;
             let AppValue::Collection(v) = &desc else {
                 unreachable!()
             };

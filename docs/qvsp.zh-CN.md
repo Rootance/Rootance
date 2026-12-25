@@ -211,14 +211,14 @@ if view.height < min_height {
 |---|---|---|
 | 每个构建编号对应一个固定摘要 | `ImmutableOnce` | 已占用的正式槽位不能覆盖。需要长期绑定时，采用永久记录，省略活跃记录删除规则。 |
 | 发布渠道指向最新构建 | `MonotonicSeq` | 每次 `PutAppRecord` 前先读取序号。记录被物理清理后，再插入会重新计数。 |
-| 登记设备或成员资格 | `RevocableClaim` | `RevokeAppRecord` 清除正文并留下墓碑。每次使用前都要检查状态。 |
-| 配置变更要留出复核时间 | `TimelockStaged` | 用 `StageAppRecord` 暂存，按需配置否决规则。延时结束后还需携带准确的候选 ID 提交 `ActivateStagedAppRecord` 才会生效。 |
+| 登记设备或成员资格 | `RevocableClaim` | `RevokeAppRecord` 清除正文并保留墓碑，墓碑期至少 30 天（外加 7 天付款人优先清理窗），期间同键不可覆盖；主键应附带独立设备或声明后缀而非裸 `AccountId`，每次使用前都要检查状态。 |
+| 配置变更要留出复核时间 | `TimelockStaged` | 每个键只有一个暂存候选槽（`StageAppRecord`）；共享配置键应收紧 `write_guard`，开放多主体提议时应按提交者派生子键以防单槽占坑。延时结束后还需携带准确的候选 ID 提交 `ActivateStagedAppRecord` 才会生效。 |
 
 ### 要求多方共同授权
 
 例如，用户名服务可以要求应用和用户共同签名才能注册，过户时由新旧号主共同签名。把号主放入有类型的属性，链上规则就可以检查它。读取端还要从正文重新计算键和属性，拒绝内容不一致的记录。
 
-1. 用 `ApplyAppBlueprint` 安装自定义 `VerifyGuard` 规则。一笔交易可以原子创建 1–8 个集合和最多 16 条初始记录。写入、吊销或删除、否决分别配置。先设计规则再接收数据，`UpdateAppPolicy` 要求集合为空且由所有者出资。
+1. 用 `ApplyAppBlueprint` 安装自定义 `VerifyGuard` 规则。一笔交易可以原子创建 1–8 个集合和最多 16 条初始记录。写入、吊销或删除、否决分别配置。`UpdateAppPolicy` 要求集合由所有者出资；`MonotonicSeq` 与 `RevocableClaim` 集合支持在非空状态下热升级守卫策略（`ImmutableOnce` 与 `TimelockStaged` 集合仍须先清空）。
 2. 如果规则依赖一条成员记录，将 `reference.record_key(FORMAL_SLOT, key)?` 放入 `projection.read_deps`，在 `read_collections` 对应位置填入精确的集合引用。按规则约定的顺序最多声明四个不同的正式记录键。
 3. 签名前填好 `projection.co_signers` 和 `projection.raw_signers`。每组最多八个不同主体，分别按账户字节和裸公钥摘要严格升序排列。各方先核对业务意图，再用相应的签名上下文签署同一交易 ID。按声明顺序附加签名见证。
 
@@ -228,7 +228,7 @@ if view.height < min_height {
 
 创建集合每个收取 5 Gas，另计存储押金。写入或暂存的手续费为 `2 + ceil(B / 1024) + 依赖数` Gas。`B` 是计费编码的字节数，包含外层结构，扣除押金字段。例如，计费长度为 256 字节、无依赖时，手续费为 3 Gas。按默认每 Gas 128 字节计算，首次写入一条永久普通记录还要锁定 `2 × ceil((256 + 128) / 128) = 6` Gas。自行出资的写入者需要准备 9 Gas。
 
-`RecordCreatorPayer` 由写入者承担记录押金，`CollectionVault` 从预先充值的集合托管池中锁定押金。释放的押金退回原付款人的接收 Gas 余额或原托管池。发送者签署的 `max_debit_gas` 需要覆盖手续费和本次净新增锁定额。初次建表并由所有者写入时，可用 `quote_owner_inserts_at_rate` 和目标网络的存储费率估算。候选记录和吊销预留规则见[费用与清理](qvsp-reference.zh-CN.md#记录生命周期费用与押金)。
+`RecordCreatorPayer` 由写入者承担记录押金（团队治理写入业务表时建议优先选用 `CollectionVault`，避免触发执行的个人垫付押金并取得 `bond_payer` 归属），`CollectionVault` 从预先充值的集合托管池中锁定押金。释放的押金退回原付款人的接收 Gas 余额或原托管池。发送者签署的 `max_debit_gas` 需要覆盖手续费和本次净新增锁定额。初次建表并由所有者写入时，可用 `quote_owner_inserts_at_rate` 和目标网络的存储费率估算。候选记录和吊销预留规则见[费用与清理](qvsp-reference.zh-CN.md#记录生命周期费用与押金)。
 
 ## 常见问题
 

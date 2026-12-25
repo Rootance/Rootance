@@ -80,7 +80,7 @@ use crate::rewards::{StakingRewardBalance, StakingRewardLedger};
 use crate::stake::{G0Header, StakeKey, StakeRow, StakeRows, StakeTime};
 pub use crate::state_delta::{
     acct_state_key, beacon_batch_state_key, beacon_buf_state_key, beacon_round_state_key,
-    cert_state_key, comm_state_key, dacme_state_key,
+    cert_state_key, comm_state_key, dacme_roster_state_key, dacme_state_key,
     decode_state_db_entry, deleg_state_key, fold_standalone_append_root, global_state_key,
     ident_state_key, receipt_state_key, reward_state_key,
     rvote_state_key, signer_state_key, slash_state_key, state_db_key, syscall_state_key,
@@ -168,6 +168,7 @@ mod economics;
 pub use economics::*;
 mod gateway;
 pub use gateway::*;
+pub mod paged_cache;
 mod presig;
 pub(crate) use presig::PresigCoordinator;
 mod simplex;
@@ -459,9 +460,11 @@ pub struct Chain {
     pub vetkd_masters: BTreeMap<Hash256, VetKdMasterRecord>,
     /// Authenticated activation schedule, allocator and total storage bonds.
     qvsp: Option<crate::qvsp::QvspEconomics>,
-    app_rows: BTreeMap<Hash256, crate::qvsp::AppValue>,
+    app_rows: TrackedMap<Hash256, crate::qvsp::AppValue>,
     pub(crate) g0_cutover: Option<Box<crate::stake::StakeCutover>>,
-    pub(crate) stake_rows: BTreeMap<StakeKey, StakeRow>,
+    pub(crate) stake_rows: TrackedMap<StakeKey, StakeRow>,
+    /// Optional byte-bounded hot row cache when QMDB (`StateDb`) is the sole full state store (`Phase 5`).
+    pub(crate) paged_cache: Option<Box<paged_cache::PagedChainCache>>,
     /// Authenticated on-chain multi-master `PQ-vetKD` directory summary (`NS_VETKD_KEY`, `id = [0]`).
     pub vetkd_directory: Option<VetKdDirectorySummary>,
     /// Optional local single-host proposer RANDAO master seed (zeroized on drop; runtime-only).
@@ -614,8 +617,9 @@ impl Chain {
             vetkd_masters: BTreeMap::new(),
             qvsp: None,
             g0_cutover: None,
-            stake_rows: BTreeMap::new(),
-            app_rows: BTreeMap::new(),
+            stake_rows: TrackedMap::default(),
+            app_rows: TrackedMap::default(),
+            paged_cache: None,
             vetkd_directory: None,
             local_randao_seed: zeroize::Zeroizing::new([0u8; 32]),
             next_call_id: 1,
@@ -1418,6 +1422,7 @@ pub(crate) struct DirtyStateTracker {
     pub beacon_entries: BTreeSet<Hash256>,
     pub vetkd_masters: BTreeSet<Hash256>,
     pub vetkd_directory_dirty: bool,
+    pub governed_dacme_dirty: bool,
     pub ct_events: Vec<CtCertRecord>,
     pub mtc_entries: Vec<(MtcCaTrack, MtcLogEntry)>,
     pub mtc_lifecycle_ops: Vec<crate::mtc_plants::tiled_log::MtcLifecycleOp>,
@@ -1445,6 +1450,7 @@ impl DirtyStateTracker {
         self.beacon_entries.extend(other.beacon_entries);
         self.vetkd_masters.extend(other.vetkd_masters);
         self.vetkd_directory_dirty |= other.vetkd_directory_dirty;
+        self.governed_dacme_dirty |= other.governed_dacme_dirty;
         self.ct_events.extend(other.ct_events);
         self.mtc_entries.extend(other.mtc_entries);
         self.mtc_lifecycle_ops.extend(other.mtc_lifecycle_ops);
@@ -1457,6 +1463,7 @@ pub const MAX_MEMPOOL_NONCE_AHEAD: u64 = 64;
 struct PreverifiedStage1Input {
     tx_digest: Hash256,
     tx_sig_ok: Option<(u64, CosePasskeyAlg)>,
+    qvsp_witness_ok: Option<Arc<crate::qvsp::PreverifiedQvspWitness>>,
     fee_preverified: Option<(Hash256, Option<(u64, CosePasskeyAlg)>)>,
     reg_pop_ok: bool,
     valid_dacme_digests: Option<BTreeSet<Hash256>>,
@@ -1811,6 +1818,7 @@ pub struct SimplexStateUndo {
     prev_stake_rows: BTreeMap<StakeKey, Option<StakeRow>>,
     prev_g0: Option<Box<G0Header>>,
     prev_app_rows: BTreeMap<Hash256, Option<crate::qvsp::AppValue>>,
+    prev_paged_cache: Option<paged_cache::PagedCacheUndo>,
     prev_dacme_roster: Option<crate::qvsp::DacmeMap>,
     prev_qvsp: Option<crate::qvsp::QvspEconomics>,
     prev_vetkd_masters: BTreeMap<Hash256, Option<VetKdMasterRecord>>,
@@ -1977,20 +1985,24 @@ impl SimplexStateUndo {
         }
         c.qvsp = self.prev_qvsp;
         c.staking_rewards.g0 = self.prev_g0;
-        for (key, row) in self.prev_stake_rows {
-            if let Some(r) = row {
-                c.stake_rows.insert(key, r);
-            } else {
-                c.stake_rows.remove(&key);
-            }
-        }
-        for (k, row) in self.prev_app_rows {
-            match row {
-                Some(v) => {
-                    c.app_rows.insert(k, v);
+        if let (Some(ref mut pc), Some(p_undo)) = (&mut c.paged_cache, self.prev_paged_cache) {
+            pc.rollback_undo(p_undo);
+        } else {
+            for (key, row) in self.prev_stake_rows {
+                if let Some(r) = row {
+                    c.stake_rows.insert(key, r);
+                } else {
+                    c.stake_rows.remove(&key);
                 }
-                None => {
-                    c.app_rows.remove(&k);
+            }
+            for (k, row) in self.prev_app_rows {
+                match row {
+                    Some(v) => {
+                        c.app_rows.insert(k, v);
+                    }
+                    None => {
+                        c.app_rows.remove(&k);
+                    }
                 }
             }
         }

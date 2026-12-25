@@ -95,6 +95,39 @@ impl Chain {
         replay: Option<&FinalizedPublicBlock>,
         simplex_slot: Option<(u64, u64, Hash256, u64)>,
         simplex_randao: Option<(Hash256, Hash256)>,
+        dirty_out: Option<&mut DirtyStateTracker>,
+        stage4_undo_out: Option<&mut Option<Stage4OverlayUndo>>,
+        filter_ctx: Option<&mut Stage12FilterContext>,
+        witness_free_replay: bool,
+        replay_settlement: Option<&StrongBeaconRecord>,
+    ) -> Result<BlockSealInputs, String> {
+        self.execute_tx_block_stage123_with_hints_and_prefetch(
+            proposer_account,
+            candidate_txs,
+            tx_auth_hints,
+            None,
+            replay,
+            simplex_slot,
+            simplex_randao,
+            dirty_out,
+            stage4_undo_out,
+            filter_ctx,
+            witness_free_replay,
+            replay_settlement,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn execute_tx_block_stage123_with_hints_and_prefetch(
+        &mut self,
+        proposer_account: AccountId,
+        candidate_txs: Vec<SignedPasskeyTx>,
+        tx_auth_hints: Option<&[Option<PreverifiedTxAuth>]>,
+        prefetch: Option<&paged_cache::BlockPrefetchContext>,
+        replay: Option<&FinalizedPublicBlock>,
+        simplex_slot: Option<(u64, u64, Hash256, u64)>,
+        simplex_randao: Option<(Hash256, Hash256)>,
         mut dirty_out: Option<&mut DirtyStateTracker>,
         mut stage4_undo_out: Option<&mut Option<Stage4OverlayUndo>>,
         mut filter_ctx: Option<&mut Stage12FilterContext>,
@@ -149,15 +182,21 @@ impl Chain {
                 processed_fraud_proofs: OverlaySet::new(&self.processed_fraud_proofs),
                 rewards: RewardLedgerOverlay::new(&self.staking_rewards),
                 masters: OverlayMap::new(&self.vetkd_masters),
-                stake: OverlayMap::new(&self.stake_rows),
-                apps: OverlayMap::new(&self.app_rows),
+                stake: match prefetch {
+                    Some(pf) => OverlayMap::with_prefetched(&pf.stake),
+                    None => OverlayMap::new(&self.stake_rows),
+                },
+                apps: match prefetch {
+                    Some(pf) => OverlayMap::with_prefetched(&pf.apps),
+                    None => OverlayMap::new(&self.app_rows),
+                },
                 reserve_votes: OverlayMap::new(&self.reserve_rate_votes),
             },
             amounts: BlockAmounts::default(),
             history: self.threshold_history.clone(),
             next_call_id: self.next_call_id,
             accounting: self.threshold_accounting.clone(),
-            gas_rate: self.gas_rate.clone(),
+            gas_rate: self.gas_rate,
             total_gas_supply: self.total_gas_supply,
             qvsp: self.qvsp,
             next_dacme: None,
@@ -260,7 +299,15 @@ impl Chain {
                 &mut tx_dirty.accounts,
                 timestamp_unix_ms,
             )?;
-            h.cleanup(&self.stake_rows, &mut staged.maps.stake, timestamp_unix_ms)?;
+            if let Some(pf) = prefetch {
+                h.cleanup_prefetched(
+                    &pf.expired_checkpoints,
+                    &mut staged.maps.stake,
+                    timestamp_unix_ms,
+                )?;
+            } else {
+                h.cleanup(&self.stake_rows, &mut staged.maps.stake, timestamp_unix_ms)?;
+            }
         }
         // Block time: stamped into revocation dates (never taken from transaction payloads).
         let block_time_utc = format_x509_time_from_unix(timestamp_unix_ms / 1_000);
@@ -837,6 +884,8 @@ impl Chain {
         tx_dirty
             .beacon_entries
             .extend(beacon_entries_delta.changes().map(|(k, _)| *k));
+
+        tx_dirty.governed_dacme_dirty |= next_dacme.is_some();
 
         // Commit staged overlays atomically in O(|BlockMutations| log N)
         if let Some(undo_slot) = stage4_undo_out.as_deref_mut() {

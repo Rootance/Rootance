@@ -12,29 +12,101 @@ fn zero32(x: &u32) -> bool {
     *x == 0
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub struct VerifyGuard {
-    #[cbor(key = 1)]
-    pub nodes: Vec<GuardNode>,
-}
-impl VerifyGuard {
-    pub fn owner(account: AccountId) -> Self {
-        Self {
-            nodes: vec![GuardNode::AccountSigned {
-                subject: SubjectRef::PinnedAccount { account },
-                require_pq: false,
-            }],
+#[derive(Default, Debug)]
+pub struct GuardRoleCache(std::sync::atomic::AtomicU64);
+
+impl GuardRoleCache {
+    #[inline]
+    pub(crate) fn has(&self, stamp56: u64, role: GuardRole) -> bool {
+        let cur = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        (cur & !0xFF) == stamp56 && (cur & (1u64 << (role as u8))) != 0
+    }
+    #[inline]
+    pub(crate) fn insert(&self, stamp56: u64, role: GuardRole) {
+        let bit = 1u64 << (role as u8);
+        let cur = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        if (cur & !0xFF) == stamp56 {
+            self.0.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.0
+                .store(stamp56 | bit, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+    #[inline]
+    pub(crate) fn clear(&self) {
+        self.0.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
+impl Clone for GuardRoleCache {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(std::sync::atomic::AtomicU64::new(
+            self.0.load(std::sync::atomic::Ordering::Relaxed),
+        ))
+    }
+}
+
+impl PartialEq for GuardRoleCache {
+    #[inline]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+impl Eq for GuardRoleCache {}
+
+impl std::hash::Hash for GuardRoleCache {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, _state: &mut H) {}
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Cbor)]
+pub struct VerifyGuard {
+    #[cbor(key = 1)]
+    pub nodes: Vec<GuardNode>,
+    #[serde(skip)]
+    pub validated_roles: GuardRoleCache,
+}
+impl VerifyGuard {
+    #[inline]
+    pub fn new(nodes: Vec<GuardNode>) -> Self {
+        Self {
+            nodes,
+            validated_roles: GuardRoleCache::default(),
+        }
+    }
+    #[inline]
+    pub(crate) fn nodes_stamp56(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.nodes.hash(&mut h);
+        // Never allow stamp56 == 0 to collide with Default (0).
+        let raw = h.finish() & !0xFF;
+        if raw == 0 {
+            0x100
+        } else {
+            raw
+        }
+    }
+    #[inline]
+    pub fn invalidate_cache(&self) {
+        self.validated_roles.clear();
+    }
+    pub fn owner(account: AccountId) -> Self {
+        Self::new(vec![GuardNode::AccountSigned {
+            subject: SubjectRef::PinnedAccount { account },
+            require_pq: false,
+        }])
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Cbor)]
 pub enum BondAccountingMode {
     CollectionVault,
     RecordCreatorPayer,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Cbor)]
 pub enum MutationMode {
     ImmutableOnce,
     MonotonicSeq,
@@ -45,7 +117,7 @@ pub enum MutationMode {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Cbor)]
 pub struct AppCollectionSpec {
     #[cbor(key = 1)]
     pub version: u8,
@@ -106,7 +178,7 @@ pub struct AppCollectionSpec {
     pub storage_bytes_per_gas: u16,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Cbor)]
 pub enum ScalarAttr {
     Uint64 {
         #[cbor(key = 1)]
@@ -126,7 +198,7 @@ pub enum ScalarAttr {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Cbor)]
 pub enum RecordLifecycleStatus {
     Active,
     Revoked {
@@ -137,7 +209,7 @@ pub enum RecordLifecycleStatus {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Cbor)]
 pub struct StagedRecordCandidate {
     #[cbor(key = 1)]
     pub candidate_id: u64,
@@ -169,7 +241,7 @@ pub struct StagedRecordCandidate {
     pub storage_bytes_per_gas: u16,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Cbor)]
 pub struct AppStateRecord {
     #[cbor(key = 1)]
     pub schema_id: ByteArray<32>,
@@ -210,13 +282,93 @@ pub struct AppStateRecord {
     pub storage_bytes_per_gas: u16,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+#[derive(Default, Debug)]
+pub struct AppWireCache {
+    stamp: std::sync::OnceLock<u64>,
+    wire: std::sync::OnceLock<std::sync::Arc<[u8]>>,
+    metrics: std::sync::OnceLock<(u64, usize)>,
+}
+
+impl AppWireCache {
+    #[inline]
+    fn set_all(
+        &mut self,
+        stamp: u64,
+        bytes: std::sync::Arc<[u8]>,
+        payload_bytes: u64,
+        max_future_wire_len: usize,
+    ) {
+        self.stamp = std::sync::OnceLock::from(stamp);
+        self.wire = std::sync::OnceLock::from(bytes);
+        self.metrics = std::sync::OnceLock::from((payload_bytes, max_future_wire_len));
+    }
+    #[inline]
+    fn get_wire(&self, expected_stamp: u64) -> Option<&std::sync::Arc<[u8]>> {
+        if self.stamp.get() == Some(&expected_stamp) {
+            self.wire.get()
+        } else {
+            None
+        }
+    }
+    #[inline]
+    fn get_metrics(&self, expected_stamp: u64) -> Option<(u64, usize)> {
+        if self.stamp.get() == Some(&expected_stamp) {
+            self.metrics.get().copied()
+        } else {
+            None
+        }
+    }
+}
+
+impl Clone for AppWireCache {
+    #[inline]
+    fn clone(&self) -> Self {
+        let out = Self::default();
+        if let Some(&s) = self.stamp.get() {
+            let _ = out.stamp.set(s);
+        }
+        if let Some(w) = self.wire.get() {
+            let _ = out.wire.set(std::sync::Arc::clone(w));
+        }
+        if let Some(&m) = self.metrics.get() {
+            let _ = out.metrics.set(m);
+        }
+        out
+    }
+}
+
+impl PartialEq for AppWireCache {
+    #[inline]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+impl Eq for AppWireCache {}
+
+impl std::hash::Hash for AppWireCache {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, _state: &mut H) {}
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Cbor)]
 pub struct AppCollectionValueWire {
     #[cbor(key = 1)]
     pub spec: AppCollectionSpec,
+    #[serde(skip)]
+    pub(crate) cache: AppWireCache,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+impl AppCollectionValueWire {
+    #[inline]
+    pub fn new(spec: AppCollectionSpec) -> Self {
+        Self {
+            spec,
+            cache: AppWireCache::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Cbor)]
 pub struct AppRecordValueWire {
     #[cbor(key = 1)]
     pub ns_owner: NamespaceOwner,
@@ -230,9 +382,11 @@ pub struct AppRecordValueWire {
     pub record: AppStateRecord,
     #[cbor(key = 6)]
     pub instance_id: u64,
+    #[serde(skip)]
+    pub(crate) cache: AppWireCache,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Cbor)]
 pub struct AppStagedValueWire {
     #[cbor(key = 1)]
     pub ns_owner: NamespaceOwner,
@@ -246,9 +400,11 @@ pub struct AppStagedValueWire {
     pub candidate: StagedRecordCandidate,
     #[cbor(key = 6)]
     pub instance_id: u64,
+    #[serde(skip)]
+    pub(crate) cache: AppWireCache,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum AppValue {
     Collection(AppCollectionValueWire),
     Record(AppRecordValueWire),
@@ -304,9 +460,74 @@ impl AppValue {
         Ok(out)
     }
 
+    #[inline]
+    fn structural_stamp(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.hash(&mut h);
+        h.finish()
+    }
+
+    #[inline]
+    fn wire_cache(&self) -> &AppWireCache {
+        match self {
+            Self::Collection(v) => &v.cache,
+            Self::Record(v) => &v.cache,
+            Self::Staged(v) => &v.cache,
+        }
+    }
+
+    #[inline]
+    fn wire_cache_mut(&mut self) -> &mut AppWireCache {
+        match self {
+            Self::Collection(v) => &mut v.cache,
+            Self::Record(v) => &mut v.cache,
+            Self::Staged(v) => &mut v.cache,
+        }
+    }
+
+    /// Fast `O(1)` canonical wire length for already-validated in-kernel `AppValue` rows
+    /// (`Budget::map` & `Plan::check_budget`), avoiding any `Vec<u8>` allocation or re-simulation.
+    pub fn wire_len(&self) -> Result<usize, String> {
+        let stamp = self.structural_stamp();
+        if let Some(w) = self.wire_cache().get_wire(stamp) {
+            return Ok(w.len());
+        }
+        let n = match self {
+            Self::Collection(v) => cbor2::serialized_size(v),
+            Self::Record(v) => cbor2::serialized_size(v),
+            Self::Staged(v) => cbor2::serialized_size(v),
+        }
+        .map_err(|e| e.to_string())?;
+        let total = 1 + n as usize;
+        if total > MAX_APP_RECORD_WIRE_BYTES {
+            return Err("QVSP wire exceeds 4096 bytes".into());
+        }
+        Ok(total)
+    }
+
+    /// Fast `O(1)` canonical wire bytes for validated in-kernel `AppValue` rows (`StateDelta::to_kv_writes`).
+    pub(crate) fn trusted_wire_vec(&self) -> Result<Vec<u8>, String> {
+        let stamp = self.structural_stamp();
+        if let Some(w) = self.wire_cache().get_wire(stamp) {
+            #[cfg(debug_assertions)]
+            debug_assert_eq!(w.as_ref(), self.encode()?.as_slice());
+            return Ok(w.as_ref().to_vec());
+        }
+        self.encode()
+    }
+
     /// Project away whole bond fields (including their map keys). Reserve the
     /// widest count so crossing a CBOR width boundary needs no extra Gas.
     pub fn payload_bytes(&self) -> Result<u64, String> {
+        let stamp = self.structural_stamp();
+        if let Some((pb, _)) = self.wire_cache().get_metrics(stamp) {
+            return Ok(pb);
+        }
+        self.compute_payload_bytes()
+    }
+
+    fn compute_payload_bytes(&self) -> Result<u64, String> {
         let mut v = self.clone();
         match &mut v {
             Self::Collection(v) => {
@@ -342,7 +563,17 @@ impl AppValue {
             }
             Self::Staged(v) => v.candidate.staged_bond_gas = 0,
         }
-        Ok(v.wire()?.len() as u64)
+        let n = match &v {
+            Self::Collection(c) => cbor2::serialized_size(c),
+            Self::Record(r) => cbor2::serialized_size(r),
+            Self::Staged(s) => cbor2::serialized_size(s),
+        }
+        .map_err(|e| e.to_string())?;
+        let total = 1 + n as usize;
+        if total > MAX_APP_RECORD_WIRE_BYTES {
+            return Err("QVSP wire exceeds 4096 bytes".into());
+        }
+        Ok(total as u64)
     }
 
     pub fn bond(&self) -> u64 {
@@ -360,7 +591,8 @@ impl AppValue {
             Self::Staged(v) => v.candidate.storage_bytes_per_gas,
         }
     }
-    pub fn required_bond(&self) -> Result<u64, String> {
+
+    fn compute_pricing_metrics(&self) -> Result<(u64, u64, usize), String> {
         let permanent = match self {
             Self::Collection(_) => false,
             Self::Record(v) => {
@@ -369,29 +601,38 @@ impl AppValue {
             }
             Self::Staged(v) => v.candidate.next_expires_at_unix_ms == 0,
         };
-        let bond = storage_gas_bond_at(self.payload_bytes()?, permanent, self.storage_rate())?;
+        let pb = self.compute_payload_bytes()?;
+        let bond = storage_gas_bond_at(pb, permanent, self.storage_rate())?;
         if let Self::Record(r) = self {
             if r.record.revocable && matches!(r.record.status, RecordLifecycleStatus::Active) {
                 let worst = r.tombstone(u64::MAX, u32::MAX, u64::MAX, u8::MAX)?;
-                return Ok(bond.max(worst.bond()));
+                let future_len = worst.wire_len()?;
+                return Ok((pb, bond.max(worst.bond()), future_len));
             }
         }
         if let Self::Staged(s) = self {
             let future = s.activate(u64::MAX, u32::MAX, u64::MAX, false)?;
-            return Ok(bond.max(future.bond()));
+            let future_len = future.wire_len()?;
+            return Ok((pb, bond.max(future.bond()), future_len));
         }
-        Ok(bond)
+        Ok((pb, bond, 0))
+    }
+
+    pub fn required_bond(&self) -> Result<u64, String> {
+        self.compute_pricing_metrics().map(|(_, bond, _)| bond)
     }
 
     pub(super) fn priced(mut self) -> Result<Self, String> {
-        let cost = self.required_bond()?;
+        let (pb, cost, future_len) = self.compute_pricing_metrics()?;
         match &mut self {
             Self::Collection(v) => v.spec.spec_locked_bond_gas = cost,
             Self::Record(v) => v.record.locked_bond_gas = cost,
             Self::Staged(v) => v.candidate.staged_bond_gas = cost,
         }
         self.validate()?;
-        self.wire()?;
+        let wire: std::sync::Arc<[u8]> = self.wire()?.into();
+        let stamp = self.structural_stamp();
+        self.wire_cache_mut().set_all(stamp, wire, pb, future_len);
         Ok(self)
     }
 
@@ -524,7 +765,7 @@ impl AppValue {
             return Err("QVSP wire exceeds 4096 bytes".into());
         }
         let (&tag, b) = raw.split_first().ok_or("empty QVSP row")?;
-        let value = match tag {
+        let mut value = match tag {
             TAG_APP_COLLECTION => {
                 Self::Collection(cbor2::from_slice(b).map_err(|e| e.to_string())?)
             }
@@ -534,9 +775,18 @@ impl AppValue {
             },
             _ => return Err("invalid QVSP tag".into()),
         };
-        if value.encode()? != raw {
+        value.validate()?;
+        let (pb, req_bond, future_len) = value.compute_pricing_metrics()?;
+        if value.bond() != req_bond {
+            return Err("QVSP bond mismatch".into());
+        }
+        if value.wire()? != raw {
             return Err("noncanonical QVSP value".into());
         }
+        let stamp = value.structural_stamp();
+        value
+            .wire_cache_mut()
+            .set_all(stamp, std::sync::Arc::from(raw), pb, future_len);
         Ok(value)
     }
 }
@@ -592,8 +842,15 @@ impl AppCollectionSpec {
             return Err("QVSP record price does not match collection".into());
         }
         let max = usize::from(self.max_record_bytes);
-        if value.encode()?.len() > max {
+        if value.wire_len()? > max {
             return Err("QVSP collection record limit".into());
+        }
+        let stamp = value.structural_stamp();
+        if let Some((_, future_len)) = value.wire_cache().get_metrics(stamp) {
+            if future_len > max {
+                return Err("QVSP future row exceeds limit".into());
+            }
+            return Ok(());
         }
         let future = match value {
             AppValue::Record(v)
@@ -606,7 +863,7 @@ impl AppCollectionSpec {
             _ => None,
         };
         if let Some(v) = future {
-            if v.wire()?.len() > max {
+            if v.wire_len()? > max {
                 return Err("QVSP future row exceeds limit".into());
             }
         }
@@ -629,6 +886,7 @@ impl AppStagedValueWire {
             slot_kind: FORMAL_SLOT,
             record_key: self.record_key.clone(),
             instance_id: self.instance_id,
+            cache: AppWireCache::default(),
             record: AppStateRecord {
                 storage_bytes_per_gas: c.storage_bytes_per_gas,
                 schema_id: c.next_schema_id,
@@ -655,8 +913,9 @@ impl AppStagedValueWire {
 
 /// Reconcile after the entire stream has been read. APPR may precede APPC.
 /// Do not publish partially restored state if any per-account or pool check fails.
-pub(crate) fn restore_rows(
+pub(crate) fn restore_rows_with_predecoded(
     rows: &[ByteBuf],
+    predecoded: Option<Vec<AppValue>>,
     accounts: &[AccountState],
     economics: Option<QvspEconomics>,
     height: u64,
@@ -664,8 +923,9 @@ pub(crate) fn restore_rows(
     total: u64,
 ) -> Result<BTreeMap<Hash256, AppValue>, String> {
     let mut values = BTreeMap::new();
+    let has_rows = !rows.is_empty() || predecoded.as_ref().is_some_and(|p| !p.is_empty());
     let Some(e) = economics else {
-        if !rows.is_empty()
+        if has_rows
             || accounts
                 .iter()
                 .any(|a| a.locked_storage_gas != 0 || a.locked_governance_gas != 0)
@@ -678,8 +938,12 @@ pub(crate) fn restore_rows(
     let mut instances = BTreeSet::new();
     let mut locked = BTreeMap::<AccountId, u64>::new();
     let mut counts = BTreeMap::<Hash256, (u64, u64)>::new();
-    for raw in rows {
-        let value = AppValue::decode(raw)?;
+    let decoded_iter: Box<dyn Iterator<Item = Result<AppValue, String>> + '_> = match predecoded {
+        Some(list) => Box::new(list.into_iter().map(Ok)),
+        None => Box::new(rows.iter().map(|raw| AppValue::decode(raw))),
+    };
+    for item in decoded_iter {
+        let value = item?;
         if let AppValue::Collection(v) = &value {
             let s = &v.spec;
             if s.storage_bytes_per_gas != 0 && e.g2_at(height).is_none() {

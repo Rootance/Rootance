@@ -194,10 +194,52 @@ fn g0_rollover_freezes_first_write_and_bounds_checkpoint_cleanup() {
     assert_eq!(account.unbonding_uqtn, 5);
     assert_eq!(full.windows[0].rows, MAX_CHECKPOINT_ROWS + 2);
     assert_eq!(full.global.principal, 140);
-    for n in 2..=8 {
+    for n in 2..=MAX_STAKE_WINDOWS as u64 {
         h.open(observe(n), t).unwrap();
     }
-    assert!(h.open(observe(9), t).is_err());
+    assert!(h.open(observe(MAX_STAKE_WINDOWS as u64 + 1), t).is_err());
+    // Scoped team vs protocol window & row quota isolation (`S-01`).
+    {
+        let mut isolated = G0Header {
+            activation_height: 1,
+            global: StakeWeight {
+                principal: 160,
+                warmup: ring.clone(),
+            },
+            ..Default::default()
+        };
+        let obs = |inst, prop| Observation {
+            id: WindowId {
+                instance: inst,
+                proposal: prop,
+            },
+            created_height: t.height,
+            created_tx_idx: prop as u32,
+            period_ms: MAX_WINDOW_MS,
+        };
+        for inst in 10..16 {
+            for prop in 1..=MAX_TEAM_INSTANCE_STAKE_WINDOWS as u64 {
+                isolated.open_scoped(obs(inst, prop), t, false).unwrap();
+            }
+            // Third concurrent window on the same team instance is rejected.
+            assert!(isolated
+                .open_scoped(obs(inst, MAX_TEAM_INSTANCE_STAKE_WINDOWS as u64 + 1), t, false)
+                .is_err());
+        }
+        // All 12 non-protocol team slots are now full; a 7th team is rejected.
+        assert_eq!(
+            isolated.windows.len(),
+            MAX_STAKE_WINDOWS - PROTOCOL_RESERVED_STAKE_WINDOWS
+        );
+        assert!(isolated.open_scoped(obs(99, 1), t, false).is_err());
+        // `sys:gov` protocol domain still opens all 4 reserved windows.
+        for prop in 1..=PROTOCOL_RESERVED_STAKE_WINDOWS as u64 {
+            isolated.open_scoped(obs(1, prop), t, true).unwrap();
+        }
+        assert!(isolated
+            .open_scoped(obs(1, PROTOCOL_RESERVED_STAKE_WINDOWS as u64 + 1), t, true)
+            .is_err());
+    }
     let day = now(17);
     h.adjust_global(
         &mut rows,
@@ -219,7 +261,8 @@ fn g0_rollover_freezes_first_write_and_bounds_checkpoint_cleanup() {
     }
     let mut table = BTreeMap::new();
     rows.detach().apply(&mut table);
-    assert_eq!(table.len(), 88);
+    let expected_rows = MAX_STAKE_WINDOWS * 11;
+    assert_eq!(table.len(), expected_rows);
     let mut total = 0;
     for row in table.values() {
         let wire = row.encode().unwrap();
@@ -237,17 +280,20 @@ fn g0_rollover_freezes_first_write_and_bounds_checkpoint_cleanup() {
             assert_eq!(*balance, FrozenStake::default());
         }
     }
-    let mut rows = StakeRows::new(&table);
-    h.cleanup(&table, &mut rows, t.timestamp_ms + MAX_WINDOW_MS)
-        .unwrap();
-    rows.detach().apply(&mut table);
-    assert_eq!(table.len(), 88 - CHECKPOINT_GC_PER_BLOCK);
-    let mut rows = StakeRows::new(&table);
-    h.cleanup(&table, &mut rows, t.timestamp_ms + MAX_WINDOW_MS)
-        .unwrap();
-    rows.detach().apply(&mut table);
+    assert!(encode(&h).unwrap().len() <= MAX_STAKE_ROW);
+    for remaining in [
+        expected_rows - CHECKPOINT_GC_PER_BLOCK,
+        expected_rows - 2 * CHECKPOINT_GC_PER_BLOCK,
+        0,
+    ] {
+        let mut rows = StakeRows::new(&table);
+        h.cleanup(&table, &mut rows, t.timestamp_ms + MAX_WINDOW_MS)
+            .unwrap();
+        rows.detach().apply(&mut table);
+        assert_eq!(table.len(), remaining);
+    }
     assert!(table.is_empty() && h.windows.is_empty());
-    eprintln!("G0 checkpoint fixture 8 windows, 88 rows, {total} tagged bytes, 64 + 24 removed");
+    eprintln!("G0 checkpoint fixture {MAX_STAKE_WINDOWS} windows, {expected_rows} rows, {total} tagged bytes");
 }
 
 #[test]

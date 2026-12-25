@@ -622,13 +622,11 @@ fn qvsp_q4_bound_es256_raw_guard_and_inactive_rp() {
     let pk = ByteArray::new(<[u8; 32]>::from(Sha256::digest(&d.cred.public_key_bytes)));
     let policy = |rp: &str| QvspAction::UpdateAppPolicy {
         policy: CollectionPolicy {
-            write: VerifyGuard {
-                nodes: vec![GuardNode::RawKeySigned {
-                    alg: d.cred.alg,
-                    key_source: RawKeySource::PinnedDigest { pubkey_sha256: pk },
-                    require_webauthn_rp_id: Some(rp.into()),
-                }],
-            },
+            write: VerifyGuard::new(vec![GuardNode::RawKeySigned {
+                alg: d.cred.alg,
+                key_source: RawKeySource::PinnedDigest { pubkey_sha256: pk },
+                require_webauthn_rp_id: Some(rp.into()),
+            }]),
             revoke_or_delete: None,
             veto: None,
             vetkd_read_guard: None,
@@ -718,22 +716,20 @@ fn qvsp_sender_credential_deduplicates_cosigner_and_raw_subkeys() {
             2,
             QvspAction::UpdateAppPolicy {
                 policy: CollectionPolicy {
-                    write: VerifyGuard {
-                        nodes: vec![
-                            GuardNode::AccountSigned {
-                                subject: SubjectRef::PinnedAccount { account: a.0 },
-                                require_pq: true,
-                            },
-                            GuardNode::AccountSigned {
-                                subject: SubjectRef::PinnedAccount { account: b.0 },
-                                require_pq: true,
-                            },
-                            GuardNode::ThresholdKOfN {
-                                k: 2,
-                                children: vec![0, 1],
-                            },
-                        ],
-                    },
+                    write: VerifyGuard::new(vec![
+                        GuardNode::AccountSigned {
+                            subject: SubjectRef::PinnedAccount { account: a.0 },
+                            require_pq: true,
+                        },
+                        GuardNode::AccountSigned {
+                            subject: SubjectRef::PinnedAccount { account: b.0 },
+                            require_pq: true,
+                        },
+                        GuardNode::ThresholdKOfN {
+                            k: 2,
+                            children: vec![0, 1],
+                        },
+                    ]),
                     revoke_or_delete: None,
                     veto: None,
                     vetkd_read_guard: None,
@@ -749,24 +745,22 @@ fn qvsp_sender_credential_deduplicates_cosigner_and_raw_subkeys() {
             3,
             QvspAction::UpdateAppPolicy {
                 policy: CollectionPolicy {
-                    write: VerifyGuard {
-                        nodes: vec![
-                            GuardNode::AccountSigned {
-                                subject: SubjectRef::PinnedAccount { account: a.0 },
-                                require_pq: true,
+                    write: VerifyGuard::new(vec![
+                        GuardNode::AccountSigned {
+                            subject: SubjectRef::PinnedAccount { account: a.0 },
+                            require_pq: true,
+                        },
+                        GuardNode::RawKeySigned {
+                            alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                            key_source: RawKeySource::PinnedDigest {
+                                pubkey_sha256: a_pk_hash,
                             },
-                            GuardNode::RawKeySigned {
-                                alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                                key_source: RawKeySource::PinnedDigest {
-                                    pubkey_sha256: a_pk_hash,
-                                },
-                                require_webauthn_rp_id: None,
-                            },
-                            GuardNode::AllOf {
-                                children: vec![0, 1],
-                            },
-                        ],
-                    },
+                            require_webauthn_rp_id: None,
+                        },
+                        GuardNode::AllOf {
+                            children: vec![0, 1],
+                        },
+                    ]),
                     revoke_or_delete: None,
                     veto: None,
                     vetkd_read_guard: None,
@@ -782,24 +776,22 @@ fn qvsp_sender_credential_deduplicates_cosigner_and_raw_subkeys() {
             4,
             QvspAction::UpdateAppPolicy {
                 policy: CollectionPolicy {
-                    write: VerifyGuard {
-                        nodes: vec![
-                            GuardNode::AccountSigned {
-                                subject: SubjectRef::PinnedAccount { account: a.0 },
-                                require_pq: true,
+                    write: VerifyGuard::new(vec![
+                        GuardNode::AccountSigned {
+                            subject: SubjectRef::PinnedAccount { account: a.0 },
+                            require_pq: true,
+                        },
+                        GuardNode::RawKeySigned {
+                            alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                            key_source: RawKeySource::PinnedDigest {
+                                pubkey_sha256: hybrid_pq_hash,
                             },
-                            GuardNode::RawKeySigned {
-                                alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                                key_source: RawKeySource::PinnedDigest {
-                                    pubkey_sha256: hybrid_pq_hash,
-                                },
-                                require_webauthn_rp_id: None,
-                            },
-                            GuardNode::AllOf {
-                                children: vec![0, 1],
-                            },
-                        ],
-                    },
+                            require_webauthn_rp_id: None,
+                        },
+                        GuardNode::AllOf {
+                            children: vec![0, 1],
+                        },
+                    ]),
                     revoke_or_delete: None,
                     veto: None,
                     vetkd_read_guard: None,
@@ -905,4 +897,219 @@ fn qvsp_sender_credential_deduplicates_cosigner_and_raw_subkeys() {
         ..Default::default()
     });
     assert!(step(&mut c, vec![dup_sub]).is_err());
+}
+
+#[test]
+fn qvsp_phase3_parallel_witness_preverify_and_same_block_rotation_fallback() {
+    let (mut c, u) = setup();
+    let (a, b) = (&u[0], &u[1]);
+    let (raw_pk, raw_sk) = ml_dsa_65::KG::keygen_from_seed(&[88; 32]);
+    let raw_pk_bytes: ByteBuf = raw_pk.into_bytes().to_vec().into();
+    let raw_pk_hash: ByteArray<32> = <[u8; 32]>::from(Sha256::digest(&raw_pk_bytes)).into();
+
+    // Give co-signer B a second PQ credential "k2" so B can revoke "k2" mid-block.
+    let (b2_pk, b2_sk) = ml_dsa_65::KG::keygen_from_seed(&[89; 32]);
+    let add_b2 = tx(
+        &c,
+        b,
+        P::RotateOrAddPasskey {
+            new_cred: PasskeyCredential {
+                cred_id: "k2".into(),
+                alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                public_key_bytes: b2_pk.into_bytes().to_vec().into(),
+                webauthn_rp_id_sha256: None,
+            },
+            enable_pq_lock: true,
+        },
+    );
+    let create_col = a.sign(
+        &c,
+        c.accounts[&a.0].tx_nonce + 1,
+        a.request("pv-col", 0, create(0)),
+    );
+    step(&mut c, vec![add_b2, create_col]).unwrap();
+    let col_inst = 2u64;
+
+    let policy_tx = a.sign(
+        &c,
+        c.accounts[&a.0].tx_nonce + 1,
+        a.request(
+            "pv-col",
+            col_inst,
+            QvspAction::UpdateAppPolicy {
+                policy: CollectionPolicy {
+                    write: VerifyGuard::new(vec![
+                        GuardNode::AccountSigned {
+                            subject: SubjectRef::PinnedAccount { account: a.0 },
+                            require_pq: true,
+                        },
+                        GuardNode::AccountSigned {
+                            subject: SubjectRef::PinnedAccount { account: b.0 },
+                            require_pq: true,
+                        },
+                        GuardNode::RawKeySigned {
+                            alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                            key_source: RawKeySource::PinnedDigest {
+                                pubkey_sha256: raw_pk_hash,
+                            },
+                            require_webauthn_rp_id: None,
+                        },
+                        GuardNode::AllOf {
+                            children: vec![0, 1, 2],
+                        },
+                    ]),
+                    revoke_or_delete: None,
+                    veto: None,
+                    vetkd_read_guard: None,
+                },
+            },
+        ),
+    );
+    step(&mut c, vec![policy_tx]).unwrap();
+
+    // 1. Pre-verify a multi-cosigner + raw-witness tx via ChainAuthSnapshot and execute with hints.
+    let make_put =
+        |chain: &Chain, b_cred: &str, b_signer: &ml_dsa_65::PrivateKey, rec_idx: usize| {
+            let mut req = a.request(
+                "pv-col",
+                col_inst,
+                QvspAction::PutAppRecord {
+                    value: input(0, rec_idx),
+                },
+            );
+            req.target.expected_policy_seq = 2;
+            req.projection.co_signers.push(AccountCoSignerClaim {
+                account: b.0,
+                cred_id: b_cred.into(),
+            });
+            req.projection.raw_signers.push(RawKeySignerClaim {
+                alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                pubkey_sha256: raw_pk_hash,
+                rp_id_sha256: None,
+            });
+            let mut signed = a.sign(chain, chain.accounts[&a.0].tx_nonce + 1, req);
+            let digest = signed.signing_digest();
+            let co_sig = b_signer
+                .try_sign_with_seed(&[9; 32], &digest, ACCOUNT_SIGNATURE_CONTEXT)
+                .unwrap()
+                .to_vec();
+            let raw_sig = raw_sk
+                .try_sign_with_seed(&[10; 32], &digest, RAW_SIGNATURE_CONTEXT)
+                .unwrap()
+                .to_vec();
+            signed.qvsp_witness = Some(QvspAuthWitnessBundle {
+                co_signatures: vec![co_sig.into()],
+                raw_witnesses: vec![RawKeyWitness {
+                    public_key: raw_pk_bytes.clone(),
+                    signature: raw_sig.into(),
+                }],
+                recovery_pops: Vec::new(),
+            });
+            signed
+        };
+
+    let put_ok = make_put(&c, "k2", &b2_sk, 1);
+    let snap = ChainAuthSnapshot::from_chain(&c);
+    let tok_ok = snap.verify_mempool_tx_admission_with_token(&put_ok).unwrap();
+
+    // Tampering with the witness bundle after pre-verification must invalidate witness_digest!
+    let mut put_tampered = put_ok.clone();
+    put_tampered.qvsp_witness.as_mut().unwrap().co_signatures[0][0] ^= 0xFF;
+    let h_tamper = c.height + 1;
+    let ts_tamper = c.last_block_timestamp_ms + 2_000;
+    let randao_tamper = c
+        .accounts
+        .get(&PROPOSER)
+        .map(|_| headless_gateway_randao(&c));
+    let out_tamper = c
+        .prepare_simplex_block_filtered_with_randao_and_hints(
+            PROPOSER,
+            h_tamper,
+            ts_tamper,
+            h_tamper,
+            [0x54; 32],
+            randao_tamper,
+            vec![],
+            vec![],
+            vec![],
+            vec![put_tampered],
+            Some(&[Some(tok_ok.clone())]),
+            false,
+        )
+        .unwrap();
+    assert!(out_tamper.accepted_txs.is_empty());
+    assert_eq!(out_tamper.rejected_txs.len(), 1);
+
+    let h1 = c.height + 1;
+    let ts1 = c.last_block_timestamp_ms + 2_000;
+    let randao1 = c
+        .accounts
+        .get(&PROPOSER)
+        .map(|_| headless_gateway_randao(&c));
+    let out1 = c
+        .prepare_simplex_block_filtered_with_randao_and_hints(
+            PROPOSER,
+            h1,
+            ts1,
+            h1,
+            [0x55; 32],
+            randao1,
+            vec![],
+            vec![],
+            vec![],
+            vec![put_ok],
+            Some(&[Some(tok_ok)]),
+            false,
+        )
+        .unwrap();
+    assert!(out1.rejected_txs.is_empty());
+    assert_eq!(out1.accepted_txs.len(), 1);
+    step(&mut c, out1.accepted_txs).unwrap();
+
+    // 2. Same-block co-signer credential revocation invalidates the pre-verified witness token!
+    let revoke_b2 = tx(
+        &c,
+        b,
+        P::RevokePasskey {
+            cred_id: "k2".into(),
+        },
+    );
+    let put_stale = make_put(&c, "k2", &b2_sk, 2);
+    let snap2 = ChainAuthSnapshot::from_chain(&c);
+    let tok_revoke = snap2
+        .verify_mempool_tx_admission_with_token(&revoke_b2)
+        .unwrap();
+    let tok_stale = snap2
+        .verify_mempool_tx_admission_with_token(&put_stale)
+        .unwrap();
+
+    let h2 = c.height + 1;
+    let ts2 = c.last_block_timestamp_ms + 2_000;
+    let randao2 = c
+        .accounts
+        .get(&PROPOSER)
+        .map(|_| headless_gateway_randao(&c));
+    let out2 = c
+        .prepare_simplex_block_filtered_with_randao_and_hints(
+            PROPOSER,
+            h2,
+            ts2,
+            h2,
+            [0x56; 32],
+            randao2,
+            vec![],
+            vec![],
+            vec![],
+            vec![revoke_b2, put_stale],
+            Some(&[Some(tok_revoke), Some(tok_stale)]),
+            false,
+        )
+        .unwrap();
+    assert_eq!(out2.accepted_txs.len(), 1, "only revoke_b2 must commit");
+    assert_eq!(out2.rejected_txs.len(), 1);
+    assert!(
+        out2.rejected_txs[0].4.contains("co-signer credential"),
+        "expected unbound co-signer credential rejection, got: {}",
+        out2.rejected_txs[0].4
+    );
 }

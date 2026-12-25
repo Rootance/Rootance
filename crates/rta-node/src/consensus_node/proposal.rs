@@ -1,6 +1,7 @@
 use super::*;
 
 impl ConsensusState {
+    #[cfg(test)]
     pub(crate) fn prepare_proposal(
         &mut self,
         context: &SimplexContext<Sha256Digest, MlDsa65PublicKey>,
@@ -8,11 +9,22 @@ impl ConsensusState {
         self.prepare_proposal_with_timestamp(context, None, true)
     }
 
+    #[cfg(test)]
     pub(crate) fn prepare_proposal_with_timestamp(
         &mut self,
         context: &SimplexContext<Sha256Digest, MlDsa65PublicKey>,
         explicit_ts_ms: Option<u64>,
         mutate_pools: bool,
+    ) -> Option<PendingProposal> {
+        self.prepare_proposal_with_timestamp_and_prefetch(context, explicit_ts_ms, mutate_pools, None)
+    }
+
+    pub(crate) fn prepare_proposal_with_timestamp_and_prefetch(
+        &mut self,
+        context: &SimplexContext<Sha256Digest, MlDsa65PublicKey>,
+        explicit_ts_ms: Option<u64>,
+        mutate_pools: bool,
+        prefetch: Option<&rta_core::chain_kernel::paged_cache::BlockPrefetchContext>,
     ) -> Option<PendingProposal> {
         let parent_digest = context.parent.1;
         let parent_meta = *self.snapshots.get(&parent_digest)?;
@@ -173,7 +185,7 @@ impl ConsensusState {
                     );
                 }
 
-                let outcome = chain.prepare_simplex_block_filtered_with_randao_and_hints(
+                let outcome = chain.prepare_simplex_block_filtered_with_randao_hints_and_prefetch(
                     proposer_account,
                     next_height,
                     next_ts,
@@ -185,6 +197,7 @@ impl ConsensusState {
                     selected_orders,
                     candidate_batch,
                     Some(&candidate_hints),
+                    prefetch,
                     need_standalone_v8,
                 )?;
 
@@ -261,6 +274,34 @@ impl ConsensusState {
 
     pub(crate) fn apply_proposal_pool_cleanup(&mut self, cleanup: ProposalPoolCleanup) {
         if !cleanup.permanently_rejected.is_empty() {
+            let tip_h = self.canonical_chain.height;
+            self.mempool
+                .zero_gas_cooldown_until
+                .retain(|_, &mut until| until > tip_h);
+            let until = tip_h.saturating_add(pools::ZERO_GAS_REJECT_COOLDOWN_BLOCKS);
+            let mut offenders = Vec::new();
+            for e in self.mempool.iter() {
+                if cleanup.permanently_rejected.contains(&e.digest) && e.tx.payload.is_zero_gas() {
+                    offenders.push(e.tx.sender);
+                }
+            }
+            for sender in offenders {
+                if self.mempool.zero_gas_cooldown_until.len()
+                    >= pools::MAX_ZERO_GAS_COOLDOWN_ACCOUNTS
+                    && !self.mempool.zero_gas_cooldown_until.contains_key(&sender)
+                {
+                    if let Some(first) = self
+                        .mempool
+                        .zero_gas_cooldown_until
+                        .keys()
+                        .next()
+                        .copied()
+                    {
+                        self.mempool.zero_gas_cooldown_until.remove(&first);
+                    }
+                }
+                self.mempool.zero_gas_cooldown_until.insert(sender, until);
+            }
             self.mempool
                 .retain(|e| !cleanup.permanently_rejected.contains(&e.digest));
             for d in &cleanup.permanently_rejected {
@@ -409,6 +450,23 @@ impl ConsensusState {
         witness_free_replay: bool,
         subtrees_preverified: bool,
     ) -> Result<Option<PreparedSimplexBlock>, String> {
+        self.prepare_standalone_verification_with_prefetch(
+            block,
+            need_standalone_v8,
+            witness_free_replay,
+            subtrees_preverified,
+            None,
+        )
+    }
+
+    pub(super) fn prepare_standalone_verification_with_prefetch(
+        &mut self,
+        block: &SimplexBlock,
+        need_standalone_v8: bool,
+        witness_free_replay: bool,
+        subtrees_preverified: bool,
+        prefetch: Option<&rta_core::chain_kernel::paged_cache::BlockPrefetchContext>,
+    ) -> Result<Option<PreparedSimplexBlock>, String> {
         block.verify_envelope_inner(
             &self.scheme,
             &self.template.chain_id,
@@ -486,7 +544,7 @@ impl ConsensusState {
             None
         };
         let prepared = self.with_parent_chain(parent_digest, |chain| {
-            chain.prepare_simplex_block_speculative_with_randao_mode_and_hints(
+            chain.prepare_simplex_block_speculative_with_randao_mode_hints_and_prefetch(
                 block.proposer_account,
                 block.height,
                 block.timestamp_unix_ms,
@@ -496,6 +554,7 @@ impl ConsensusState {
                 reconstructed_sys_ops,
                 reconstructed_txs,
                 tx_hints.as_deref(),
+                prefetch,
                 need_standalone_v8,
                 witness_free_replay,
                 block
@@ -622,5 +681,169 @@ impl ConsensusState {
             return Ok(digest);
         };
         self.finish_standalone_verification(block, prepared, None)
+    }
+
+    /// Snapshots the candidate inputs needed to prefetch QMDB keys outside `Mutex<ConsensusState>`
+    /// when `self.canonical_chain.is_paged_mode()` is active (`Task 5.2`).
+    #[allow(clippy::type_complexity)]
+    pub(super) fn snapshot_proposal_prefetch_inputs(
+        &mut self,
+        context: &SimplexContext<Sha256Digest, MlDsa65PublicKey>,
+        explicit_ts_ms: Option<u64>,
+    ) -> Option<(
+        AccountId,
+        u64,
+        Vec<SignedPasskeyTx>,
+        Vec<rta_core::threshold::GatewayOrder>,
+    )> {
+        if !self.canonical_chain.is_paged_mode() {
+            return None;
+        }
+        let parent_digest = context.parent.1;
+        let parent_meta = *self.snapshots.get(&parent_digest)?;
+        let proposer_account = self.proposer_account_for(&context.leader);
+        let min_ts = parent_meta
+            .last_block_timestamp_ms
+            .saturating_add(MIN_BLOCK_TIMESTAMP_STEP_MS);
+        let next_ts = match explicit_ts_ms {
+            Some(ts) => ts.max(min_ts),
+            None => self.next_proposal_timestamp_ms(parent_meta.last_block_timestamp_ms),
+        };
+        let txs: Vec<SignedPasskeyTx> = self.mempool.iter().map(|e| e.tx.clone()).collect();
+        let orders: Vec<rta_core::threshold::GatewayOrder> =
+            self.order_pool.values().cloned().collect();
+        Some((proposer_account, next_ts, txs, orders))
+    }
+
+    /// Builds a Round-1 prefetch plan + hits from `PagedChainCache` & unfinalized ancestor
+    /// `StateDelta`s under `parent_digest`, returning the cold `StateDb` keys to fetch outside the mutex.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn plan_paged_prefetch_round1(
+        &mut self,
+        parent_digest: Sha256Digest,
+        proposer_account: AccountId,
+        timestamp_unix_ms: u64,
+        candidate_txs: &[SignedPasskeyTx],
+        candidate_orders: &[rta_core::threshold::GatewayOrder],
+    ) -> Option<(
+        rta_core::chain_kernel::paged_cache::Round1PrefetchPlan,
+        BTreeMap<[u8; 32], Option<rta_core::qvsp::AppValue>>,
+        BTreeMap<rta_core::stake::StakeKey, Option<rta_core::stake::StakeRow>>,
+        Vec<[u8; 32]>,
+        Vec<(rta_core::stake::StakeKey, [u8; 32])>,
+        usize,
+        usize,
+        bool,
+        bool,
+    )> {
+        if !self.canonical_chain.is_paged_mode() {
+            return None;
+        }
+        self.with_parent_chain(parent_digest, |chain| {
+            let (strict, panic_miss, tot_apps, tot_stakes, plan) = {
+                let pc_ref = chain.paged_cache_ref().ok_or("missing paged cache")?;
+                let plan = rta_core::chain_kernel::paged_cache::collect_block_prefetch_round1(
+                    proposer_account,
+                    timestamp_unix_ms,
+                    chain.staking_rewards.g0.as_deref(),
+                    Some(&pc_ref.checkpoint_keys),
+                    None,
+                    candidate_txs,
+                    candidate_orders,
+                );
+                (
+                    pc_ref.strict_audit,
+                    pc_ref.panic_on_miss,
+                    pc_ref.total_app_rows,
+                    pc_ref.total_stake_rows,
+                    plan,
+                )
+            };
+            let pc = chain.paged_cache_mut().ok_or("missing paged cache")?;
+            let mut app_map = BTreeMap::new();
+            let mut missing_apps = Vec::new();
+            for &k in &plan.app_keys {
+                if !pc.live_app_keys.contains(&k) {
+                    app_map.insert(k, None);
+                } else if let Some(hit) = pc.app_cache.get(&k).cloned() {
+                    app_map.insert(k, Some(hit));
+                } else {
+                    missing_apps.push(k);
+                }
+            }
+            let mut stake_map = BTreeMap::new();
+            let mut missing_stakes = Vec::new();
+            for &sk in &plan.stake_keys {
+                if !pc.live_stake_keys.contains(&sk) {
+                    stake_map.insert(sk, None);
+                } else if let Some(hit) = pc.stake_cache.get(&sk).cloned() {
+                    stake_map.insert(sk, Some(hit));
+                } else {
+                    missing_stakes.push((sk, sk.state_key()));
+                }
+            }
+            Ok((
+                plan,
+                app_map,
+                stake_map,
+                missing_apps,
+                missing_stakes,
+                tot_apps,
+                tot_stakes,
+                strict,
+                panic_miss,
+            ))
+        })
+        .ok()
+    }
+
+    pub(super) fn resolve_paged_prefetch_round2_keys(
+        &mut self,
+        parent_digest: Sha256Digest,
+        extra_app_keys: &BTreeSet<[u8; 32]>,
+    ) -> (
+        BTreeMap<[u8; 32], Option<rta_core::qvsp::AppValue>>,
+        Vec<[u8; 32]>,
+    ) {
+        let mut hits = BTreeMap::new();
+        let mut misses = Vec::new();
+        let _ = self.with_parent_chain(parent_digest, |chain| {
+            let Some(pc) = chain.paged_cache_mut() else {
+                return Ok(());
+            };
+            for &k in extra_app_keys {
+                if !pc.live_app_keys.contains(&k) {
+                    hits.insert(k, None);
+                } else if let Some(hit) = pc.app_cache.get(&k).cloned() {
+                    hits.insert(k, Some(hit));
+                } else {
+                    misses.push(k);
+                }
+            }
+            Ok(())
+        });
+        (hits, misses)
+    }
+
+    pub(super) fn warm_paged_cache_from_prefetched(
+        &mut self,
+        fetched_apps: &[([u8; 32], rta_core::qvsp::AppValue)],
+        fetched_stakes: &[(rta_core::stake::StakeKey, rta_core::stake::StakeRow)],
+    ) {
+        let Some(pc) = self.canonical_chain.paged_cache_mut() else {
+            return;
+        };
+        for (k, v) in fetched_apps {
+            if pc.live_app_keys.contains(k) && pc.app_cache.peek(k).is_none() {
+                let wlen = v.wire_len().unwrap_or(256);
+                pc.app_cache.put(*k, wlen, v.clone());
+            }
+        }
+        for (sk, r) in fetched_stakes {
+            if pc.live_stake_keys.contains(sk) && pc.stake_cache.peek(sk).is_none() {
+                let wlen = r.wire_len().unwrap_or(128);
+                pc.stake_cache.put(*sk, wlen, r.clone());
+            }
+        }
     }
 }

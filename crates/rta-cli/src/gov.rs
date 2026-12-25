@@ -545,7 +545,58 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
                             role: vote_role(args)?,
                             choice: choice(&required(args, "--choice")?)?,
                         },
-                        "execute" => Cmd::ExecuteGovernanceProposal { proposal },
+                        "execute" => {
+                            if !system {
+                                if let GovernanceAction::AppPutRecord {
+                                    target_collection, ..
+                                }
+                                | GovernanceAction::AppStageRecord {
+                                    target_collection, ..
+                                } = &p.action
+                                {
+                                    let executor =
+                                        KeyFile::load(&required(args, "--key")?)?.account_id()?;
+                                    if executor != ns.account()?
+                                        && !has_flag(args, "--accept-record-bond-payer")
+                                    {
+                                        let vault_funded = if get_opt_checked(
+                                            args,
+                                            "--target-proof",
+                                        )?
+                                        .is_some()
+                                        {
+                                            let proof: AppProof = read(args, "--target-proof")?;
+                                            let tview = proof.verify(
+                                                &AppQuery {
+                                                    owner: target_collection.ns_owner.clone(),
+                                                    slug: target_collection
+                                                        .collection_slug
+                                                        .clone(),
+                                                    key: None,
+                                                },
+                                                &chain,
+                                                &pins.verifier(),
+                                            )?;
+                                            same_root(&config, &tview)?;
+                                            tview.collection.is_some_and(|c| {
+                                                &ref_for(&c) == target_collection
+                                                    && c.bond_mode
+                                                        == BondAccountingMode::CollectionVault
+                                            })
+                                        } else {
+                                            false
+                                        };
+                                        if !vault_funded {
+                                            return Err(
+                                                "non-owner executing AppPutRecord/AppStageRecord on a RecordCreatorPayer (or unverified) table pays personal storage bond and becomes bond_payer; pass --target-proof for a CollectionVault table or --accept-record-bond-payer to confirm"
+                                                    .into(),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            Cmd::ExecuteGovernanceProposal { proposal }
+                        }
                         "veto" => {
                             guard = if p.live_grant() {
                                 p.grant_veto
@@ -868,17 +919,15 @@ fn qvsp_g1_cli_propose_and_veto_pin_read_slots() {
         expected_instance_id: 2,
         ..target.clone()
     };
-    let guard = VerifyGuard {
-        nodes: vec![GuardNode::DepRecordActive {
-            dep_idx: 0,
-            expected_ns_owner: None,
-            expected_collection_slug: "members".into(),
-            expected_instance_id: 2,
-            expected_policy_seq: 2,
-            pinned_record_key: Some(sender.as_bytes().to_vec().into()),
-            expected_schema_id: None,
-        }],
-    };
+    let guard = VerifyGuard::new(vec![GuardNode::DepRecordActive {
+        dep_idx: 0,
+        expected_ns_owner: None,
+        expected_collection_slug: "members".into(),
+        expected_instance_id: 2,
+        expected_policy_seq: 2,
+        pinned_record_key: Some(sender.as_bytes().to_vec().into()),
+        expected_schema_id: None,
+    }]);
     let action = GovernanceAction::Signaling {
         memo_digest: [1; 32].into(),
     };

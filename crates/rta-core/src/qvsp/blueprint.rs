@@ -110,6 +110,7 @@ impl AppBlueprint {
         .into_iter()
         .flatten()
         {
+            guard.invalidate_cache();
             for node in &mut guard.nodes {
                 if let GuardNode::DepRecordActive {
                     expected_ns_owner,

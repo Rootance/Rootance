@@ -22,9 +22,16 @@ pub const MAX_REVEAL_BYTES: u64 = 8192;
 pub const SEALED_PLAINTEXT_BYTES: usize = 256;
 pub const MAX_ENVELOPE_BYTES: usize = 42_000;
 pub const MAX_RESERVED_REVEALS: u32 = 4096;
+pub const PROTOCOL_RESERVED_REVEALS: u32 = 1024;
+pub const MAX_TEAM_SEALED_PROPOSAL_VOTES: u32 = 512;
+pub const MAX_TEAM_SEALED_VOTING_MS: u64 = 7 * DAY_MS;
 const MAX_RESERVED_BYTES: u64 = 32 * 1024 * 1024;
 const BUCKET: u64 = DAY_MS / 2;
 pub const PULSE_FEE: u64 = GAS_COST_PQ_VETKD;
+
+fn zero_u32(x: &u32) -> bool {
+    *x == 0
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
 pub struct G3Schedule {
@@ -50,6 +57,9 @@ pub struct RevealCapacity {
     #[cbor(key = 6)]
     #[serde(default, skip_serializing_if = "zero")]
     pub older_served: u64,
+    #[cbor(key = 7)]
+    #[serde(default, skip_serializing_if = "zero_u32")]
+    pub team_slots: u32,
 }
 impl RevealCapacity {
     const MIN_BLOCKS: u32 = MAX_RESERVED_REVEALS.div_ceil(MAX_REVEALS_PER_BLOCK as u32);
@@ -79,18 +89,38 @@ impl RevealCapacity {
         let age = self.interval.checked_sub(open / BUCKET + 2)?;
         (age < 128).then(|| (self.history() >> age) & 1 != 0)
     }
-    pub(super) fn book(&mut self, n: u32, release: bool) -> Result<(), String> {
+    pub(super) fn book_scoped(
+        &mut self,
+        n: u32,
+        release: bool,
+        is_gov: bool,
+    ) -> Result<(), String> {
+        if n == 0 || (!is_gov && n > MAX_TEAM_SEALED_PROPOSAL_VOTES) {
+            return Err("G3_REVEAL_CAPACITY".into());
+        }
         let slots = if release {
             self.slots.checked_sub(n)
         } else {
             self.slots.checked_add(n)
         }
         .ok_or("G3 capacity overflow")?;
+        let team_slots = if is_gov {
+            self.team_slots
+        } else if release {
+            self.team_slots.checked_sub(n).ok_or("G3 capacity overflow")?
+        } else {
+            self.team_slots.checked_add(n).ok_or("G3 capacity overflow")?
+        };
         let bytes = u64::from(slots) * MAX_REVEAL_BYTES;
-        if n == 0 || slots > MAX_RESERVED_REVEALS || bytes > MAX_RESERVED_BYTES {
+        if slots > MAX_RESERVED_REVEALS
+            || team_slots > MAX_RESERVED_REVEALS - PROTOCOL_RESERVED_REVEALS
+            || team_slots > slots
+            || bytes > MAX_RESERVED_BYTES
+        {
             return Err("G3_REVEAL_CAPACITY".into());
         }
         self.slots = slots;
+        self.team_slots = team_slots;
         self.bytes = bytes;
         Ok(())
     }
@@ -110,6 +140,8 @@ impl QvspEconomics {
                         a.is_system_reserved() || base.council.contains(a) || base.reviewer == *a
                     })
                     || c.slots > MAX_RESERVED_REVEALS
+                    || c.team_slots > c.slots
+                    || c.team_slots > MAX_RESERVED_REVEALS - PROTOCOL_RESERVED_REVEALS
                     || c.bytes != u64::from(c.slots) * MAX_REVEAL_BYTES
                     || c.blocks > RevealCapacity::MIN_BLOCKS
                     || (height < g.activation_height && c != RevealCapacity::default())

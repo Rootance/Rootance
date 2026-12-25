@@ -16,11 +16,8 @@ pub(crate) struct Budget {
     reserved: BTreeMap<Hash256, usize>,
 }
 impl Budget {
-    pub(crate) fn read(&self, key: Hash256, encode: impl FnOnce() -> Result<Vec<u8>, String>) {
-        self.reads
-            .borrow_mut()
-            .entry(key)
-            .or_insert_with(|| encode().map(|b| b.len()));
+    pub(crate) fn read(&self, key: Hash256, measure: impl FnOnce() -> Result<usize, String>) {
+        self.reads.borrow_mut().entry(key).or_insert_with(measure);
     }
     /// A pulse expands to a named public extraction in the same savepoint.
     /// Reserve its queue entry and the two VK values before releasing escrow.
@@ -42,17 +39,15 @@ impl Budget {
         let bk = vetkd_budget_state_key(key);
         let spent = spent_pulse_state_key(key, pulse.end_secs);
         self.read(spent, || {
-            beacon
-                .get(&spent)
-                .map_or(Ok(vec![]), encode_beacon_entry_value)
+            beacon.get(&spent).map_or(Ok(0), beacon_entry_wire_len)
         });
         let slot = crate::committee::ThresholdKeySlot::VetKd;
         self.read(comm_state_key(slot), || {
-            committees.get(&slot).map_or(Ok(vec![]), encode_comm_value)
+            committees.get(&slot).map_or(Ok(0), comm_wire_len)
         });
         for (k, len) in [
-            (mk, encode_vetkd_master_value(master)?.len()),
-            (bk, encode_vetkd_budget_value(&master.budget)?.len()),
+            (mk, vetkd_master_wire_len(master)?),
+            (bk, vetkd_budget_wire_len(&master.budget)?),
         ] {
             self.reads.get_mut().insert(k, Ok(len));
             // A hold advances existing counters only.
@@ -68,13 +63,13 @@ impl Budget {
         &'a self,
         map: &'a OverlayMap<'b, K, V>,
         key: fn(&K) -> Hash256,
-        wire: fn(&V) -> Result<Vec<u8>, String>,
+        wire_len: fn(&V) -> Result<usize, String>,
     ) -> Metered<'a, 'b, K, V> {
         Metered {
             budget: self,
             map,
             key,
-            wire,
+            wire_len,
         }
     }
 
@@ -108,13 +103,13 @@ pub(crate) struct Metered<'a, 'b, K, V> {
     budget: &'a Budget,
     map: &'a OverlayMap<'b, K, V>,
     key: fn(&K) -> Hash256,
-    wire: fn(&V) -> Result<Vec<u8>, String>,
+    wire_len: fn(&V) -> Result<usize, String>,
 }
 impl<K: Ord + Clone, V: Clone> Metered<'_, '_, K, V> {
     pub(super) fn get(&self, key: &K) -> Option<&V> {
         let value = self.map.get(key);
         self.budget.read((self.key)(key), || {
-            value.map_or_else(|| Ok(vec![]), self.wire)
+            value.map_or(Ok(0), self.wire_len)
         });
         value
     }
@@ -123,7 +118,7 @@ impl<K: Ord + Clone, V: Clone> Metered<'_, '_, K, V> {
     }
     pub(super) fn values(&self) -> impl Iterator<Item = &V> {
         self.map.iter().map(|(k, v)| {
-            self.budget.read((self.key)(k), || (self.wire)(v));
+            self.budget.read((self.key)(k), || (self.wire_len)(v));
             v
         })
     }
@@ -142,8 +137,7 @@ impl Plan {
         for (&k, row) in &self.writes {
             writes.insert(
                 k,
-                row.as_ref()
-                    .map_or(Ok(0), |v| v.encode().map(|b| b.len()))?,
+                row.as_ref().map_or(Ok(0), AppValue::wire_len)?,
             );
         }
         budget
@@ -152,7 +146,11 @@ impl Plan {
             .insert(global_state_key(), global.projected_wire_len());
         global.qvsp = Some(self.next);
         if let Some(roster) = &self.effects.protocol.dacme {
-            global.governed_dacme = Some(dacme_wire(roster));
+            let wire_roster = dacme_wire(roster);
+            writes.insert(
+                dacme_roster_state_key(),
+                1 + cbor2::serialized_size(&wire_roster).map_err(|e| e.to_string())? as usize,
+            );
         }
         if let Some(beacon) = &self.effects.protocol.beacon {
             global.beacon_l1_validators = beacon.iter().copied().collect();
@@ -163,7 +161,7 @@ impl Plan {
             global_state_key(),
             global.projected_wire_len()? + crate::stake::MAX_STAKE_ROW + 512,
         );
-        let accounts = budget.map(accounts, acct_state_key, encode_acct_value);
+        let accounts = budget.map(accounts, acct_state_key, acct_wire_len);
         for signer in &request.projection.co_signers {
             accounts.get(&signer.account);
         }
@@ -178,7 +176,7 @@ impl Plan {
             let a = accounts.get(&id).ok_or("missing QVSP budget account")?;
             // Only replacement credentials can grow a variable-length account
             // field. The remaining changes touch at most eight u64 counters.
-            let len = encode_acct_value(a)?.len() + 8 * 10 + self.effects.credential_growth(id)?;
+            let len = acct_wire_len(a)? + 8 * 10 + self.effects.credential_growth(id)?;
             writes.insert(acct_state_key(&id), len);
         }
         budget.check(access, writes)
@@ -195,20 +193,20 @@ mod tests {
             writes: BTreeSet::from([[2; 32]]),
         };
         let b = Budget::default();
-        b.read([1; 32], || Ok(vec![0; MAX_READ_BYTES - 64]));
+        b.read([1; 32], || Ok(MAX_READ_BYTES - 64));
         b.read([1; 32], || panic!("duplicate read"));
         b.check(access(), BTreeMap::from([([2; 32], MAX_WRITE_BYTES - 32)]))
             .unwrap();
         assert!(b
             .check(access(), BTreeMap::from([([2; 32], MAX_WRITE_BYTES)]))
             .is_err());
-        b.read([3; 32], || Ok(vec![]));
+        b.read([3; 32], || Ok(0));
         assert!(b.check(access(), BTreeMap::new()).is_err());
         let b = Budget::default();
         let writes = (0..=MAX_WRITE_KEYS).map(|i| ([i as u8; 32], 0)).collect();
         assert!(b.check(access(), writes).is_err());
         for i in 0..=MAX_READ_KEYS {
-            b.read([i as u8; 32], || Ok(vec![]));
+            b.read([i as u8; 32], || Ok(0));
         }
         assert!(b.check(access(), BTreeMap::new()).is_err());
     }

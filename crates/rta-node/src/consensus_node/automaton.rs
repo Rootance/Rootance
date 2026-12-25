@@ -185,12 +185,9 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
                 leader: my_pk,
                 parent: (View::new(parent_view), parent_digest),
             };
-            let Some(pending) =
-                st.prepare_proposal_with_timestamp(&next_ctx, Some(predicted_ts_ms), false)
-            else {
-                return false;
-            };
-            Some((next_ctx, predicted_ts_ms, revisions, pending))
+            let prefetch_inputs =
+                st.snapshot_proposal_prefetch_inputs(&next_ctx, Some(predicted_ts_ms));
+            Some((next_ctx, predicted_ts_ms, revisions, prefetch_inputs))
         };
         let Some((
             next_ctx,
@@ -202,9 +199,32 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
                 order_revision,
                 beacon_op_revision,
             ),
-            mut pending,
+            prefetch_inputs,
         )) = setup
         else {
+            return false;
+        };
+        let prefetched = if let Some((prop_acct, next_ts, cand_txs, cand_orders)) = prefetch_inputs {
+            self.build_paged_block_prefetch(
+                next_ctx.parent.1,
+                prop_acct,
+                next_ts,
+                &cand_txs,
+                &cand_orders,
+            )
+            .await
+        } else {
+            None
+        };
+        let Some(mut pending) = ({
+            let mut st = self.state.lock().unwrap();
+            st.prepare_proposal_with_timestamp_and_prefetch(
+                &next_ctx,
+                Some(predicted_ts_ms),
+                false,
+                prefetched.as_ref(),
+            )
+        }) else {
             return false;
         };
         let cleanup = std::mem::take(&mut pending.cleanup);
@@ -432,6 +452,134 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
             .await
     }
 
+    /// Lock-free async 2-round QMDB batch prefetch for paged mode (`Task 5.2`).
+    pub(crate) async fn build_paged_block_prefetch(
+        &self,
+        parent_digest: Sha256Digest,
+        proposer_account: AccountId,
+        timestamp_unix_ms: u64,
+        candidate_txs: &[SignedPasskeyTx],
+        candidate_orders: &[rta_core::threshold::GatewayOrder],
+    ) -> Option<rta_core::chain_kernel::paged_cache::BlockPrefetchContext> {
+        use rta_core::chain_kernel::paged_cache::{collect_block_prefetch_round2, BlockPrefetchContext};
+        use rta_core::mtc_plants::PrefetchedBacking;
+        use rta_core::state_delta::{decode_state_db_entry, DecodedStateEntry};
+
+        let archive_tx = self.archive.as_ref()?;
+        let (
+            mut plan,
+            mut app_map,
+            mut stake_map,
+            missing_apps,
+            missing_stakes,
+            tot_apps,
+            tot_stakes,
+            strict,
+            panic_miss,
+        ) = {
+            let mut st = self.state.lock().unwrap();
+            st.plan_paged_prefetch_round1(
+                parent_digest,
+                proposer_account,
+                timestamp_unix_ms,
+                candidate_txs,
+                candidate_orders,
+            )?
+        };
+
+        let mut cold_fetched_apps = Vec::new();
+        let mut cold_fetched_stakes = Vec::new();
+        let mut r1_fetch_keys = Vec::with_capacity(missing_apps.len() + missing_stakes.len());
+        r1_fetch_keys.extend_from_slice(&missing_apps);
+        r1_fetch_keys.extend(missing_stakes.iter().map(|(_, k)| *k));
+        if !r1_fetch_keys.is_empty() {
+            let fetched = query_archive(Some(archive_tx), |tx| {
+                ArchiveRequest::PrefetchRawStates(r1_fetch_keys, tx)
+            })
+            .await?;
+            let (app_part, stake_part) = fetched.split_at(missing_apps.len());
+            for (k, raw_opt) in app_part {
+                let decoded = match raw_opt {
+                    Some(raw) => match decode_state_db_entry(k, raw).ok()? {
+                        DecodedStateEntry::App(v) => {
+                            cold_fetched_apps.push((*k, v.clone()));
+                            Some(v)
+                        }
+                        _ => None,
+                    },
+                    None => None,
+                };
+                app_map.insert(*k, decoded);
+            }
+            for ((sk, _), (_, raw_opt)) in missing_stakes.iter().zip(stake_part) {
+                let decoded = match raw_opt {
+                    Some(raw) => match decode_state_db_entry(&sk.state_key(), raw).ok()? {
+                        DecodedStateEntry::Stake(r) => {
+                            cold_fetched_stakes.push((*sk, r.clone()));
+                            Some(r)
+                        }
+                        _ => None,
+                    },
+                    None => None,
+                };
+                stake_map.insert(*sk, decoded);
+            }
+        }
+
+        // Up to 2 indirect discovery rounds for governance member tables / proposal target rows / Q2 guards.
+        for _ in 0..2 {
+            let (extra_apps, _) = collect_block_prefetch_round2(
+                app_map
+                    .iter()
+                    .filter_map(|(k, opt)| opt.as_ref().map(|v| (k, v))),
+                candidate_txs,
+                candidate_orders,
+                &plan.app_keys,
+            );
+            if extra_apps.is_empty() {
+                break;
+            }
+            for &ek in &extra_apps {
+                plan.app_keys.insert(ek);
+            }
+            let (hits, misses) = {
+                let mut st = self.state.lock().unwrap();
+                st.resolve_paged_prefetch_round2_keys(parent_digest, &extra_apps)
+            };
+            app_map.extend(hits);
+            if !misses.is_empty() {
+                let fetched = query_archive(Some(archive_tx), |tx| {
+                    ArchiveRequest::PrefetchRawStates(misses, tx)
+                })
+                .await?;
+                for (k, raw_opt) in fetched {
+                    let decoded = match raw_opt {
+                        Some(raw) => match decode_state_db_entry(&k, &raw).ok()? {
+                            DecodedStateEntry::App(v) => {
+                                cold_fetched_apps.push((k, v.clone()));
+                                Some(v)
+                            }
+                            _ => None,
+                        },
+                        None => None,
+                    };
+                    app_map.insert(k, decoded);
+                }
+            }
+        }
+
+        if !cold_fetched_apps.is_empty() || !cold_fetched_stakes.is_empty() {
+            let mut st = self.state.lock().unwrap();
+            st.warm_paged_cache_from_prefetched(&cold_fetched_apps, &cold_fetched_stakes);
+        }
+
+        Some(BlockPrefetchContext {
+            apps: PrefetchedBacking::new(app_map, tot_apps, strict, panic_miss),
+            stake: PrefetchedBacking::new(stake_map, tot_stakes, strict, panic_miss),
+            expired_checkpoints: plan.expired_checkpoints,
+        })
+    }
+
     pub(super) async fn preverify_block_with_storage_inner(
         &self,
         block: &SimplexBlock,
@@ -458,13 +606,42 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
         {
             return Err("oversized Simplex proposal".into());
         }
+        let is_paged = self.state.lock().unwrap().canonical_chain.is_paged_mode();
+        let prefetched = if is_paged {
+            let (sys_ops, txs) = if witness_free_replay {
+                (
+                    block.reconstruct_witness_free_system_ops()?,
+                    block.reconstruct_witness_free_txs()?,
+                )
+            } else {
+                (block.reconstruct_system_ops()?, block.reconstruct_txs()?)
+            };
+            let orders: Vec<_> = sys_ops
+                .into_iter()
+                .filter_map(|op| match op {
+                    SystemOp::EnqueueGatewayOrder { order } => Some(order),
+                    _ => None,
+                })
+                .collect();
+            self.build_paged_block_prefetch(
+                Sha256Digest::from(*block.parent_digest),
+                block.proposer_account,
+                block.timestamp_unix_ms,
+                &txs,
+                &orders,
+            )
+            .await
+        } else {
+            None
+        };
         let prep_opt = {
             let mut st = self.state.lock().unwrap();
-            st.prepare_standalone_verification_inner(
+            st.prepare_standalone_verification_with_prefetch(
                 block,
                 false,
                 witness_free_replay,
                 subtrees_preverified,
+                prefetched.as_ref(),
             )?
         };
         let Some(prepared) = prep_opt else {
@@ -814,9 +991,25 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
                 self.speculative_discard_on_store(tok);
             }
         }
+        let prefetch_inputs = {
+            let mut st = self.state.lock().unwrap();
+            st.snapshot_proposal_prefetch_inputs(&context, None)
+        };
+        let prefetched = if let Some((prop_acct, next_ts, cand_txs, cand_orders)) = prefetch_inputs {
+            self.build_paged_block_prefetch(
+                context.parent.1,
+                prop_acct,
+                next_ts,
+                &cand_txs,
+                &cand_orders,
+            )
+            .await
+        } else {
+            None
+        };
         let pending = {
             let mut st = self.state.lock().unwrap();
-            st.prepare_proposal(&context)
+            st.prepare_proposal_with_timestamp_and_prefetch(&context, None, true, prefetched.as_ref())
         };
         if let Some(pending) = pending {
             let spec = self

@@ -42,7 +42,7 @@ pub use ledger::{
     cert_smt_key, Bytes32, CertLifecycleStatus, CertRegistryLedger, CertRegistryOverlay,
     CertRegistryRead, CertRegistrySnapshot, CertRegistryUndo, CertRegistryWrite, CtCertRecord,
     Hash256, MapRead, MapWrite, OverlayMap, OverlayMapDelta, OverlaySet, OverlaySetDelta,
-    RewardLedgerOverlay, RewardLedgerUndo, CHROME_CQRP_SHORTLIVED_BLOCKS,
+    PrefetchedBacking, RewardLedgerOverlay, RewardLedgerUndo, CHROME_CQRP_SHORTLIVED_BLOCKS,
     DEFAULT_LEAF_VALIDITY_BLOCKS,
 };
 pub use subtree::{

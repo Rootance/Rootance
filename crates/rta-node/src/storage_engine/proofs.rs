@@ -8,6 +8,23 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             .map_err(|e| format!("StateDb get failed: {e}"))
     }
 
+    /// Batch point-fetch of raw `StateDb` entries for lock-free pre-block QMDB prefetch (`Task 5.2`).
+    pub async fn get_raw_states_batch(
+        &self,
+        keys: &[[u8; 32]],
+    ) -> Result<Vec<([u8; 32], Option<Vec<u8>>)>, String> {
+        let db = self.try_db_ref()?;
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            let val = db
+                .get(&FixedBytes::new(*key))
+                .await
+                .map_err(|e| format!("StateDb batch get failed: {e}"))?;
+            out.push((*key, val));
+        }
+        Ok(out)
+    }
+
     pub async fn get_global_economics(&self) -> Result<Option<GlobalEconomicsState>, String> {
         let key = global_state_key();
         match self.get_raw_state(&key).await? {
@@ -196,6 +213,14 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 self.extend_app_proof_keys(&app, &mut keys).await?;
             }
             if let Some(spec) = &e.spec {
+                if self
+                    .get_global_economics()
+                    .await?
+                    .and_then(|g| g.qvsp?.protocol?.dacme_digest)
+                    .is_some()
+                {
+                    keys.push(rta_core::state_delta::dacme_roster_state_key());
+                }
                 if let Some(org) = &spec.org_claim_ref {
                     keys.extend(org.input().state_keys()?);
                 }
@@ -295,7 +320,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
     }
 
     /// Generates an authenticated `KeyValueProof` (if `state_key` is active) or `ExclusionProof`
-    /// (if `state_key` is absent/deleted/never-issued) against `StateDb::root()` (`RFC-002 §8`).
+    /// (if `state_key` is absent/deleted/never-issued) against `StateDb::root()` (`RFC-002 §8`)
+    /// using a single `key_value_proof` probe instead of `get` + `key_value_proof` (`Task 4.1`).
     pub async fn prove_state_key(
         &self,
         state_key: &[u8; 32],
@@ -303,34 +329,50 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         let db = self.try_db_ref()?;
         let key_fb = FixedBytes::new(*state_key);
         let root = db.root();
-        if let Some(_existing) = db
-            .get(&key_fb)
-            .await
-            .map_err(|e| format!("StateDb get before proof failed: {e}"))?
-        {
-            let (proof, value) = db
-                .key_value_proof(&key_fb)
-                .await
-                .map_err(|e| format!("StateDb key_value_proof failed: {e}"))?;
-            Ok((
+        match db.key_value_proof(&key_fb).await {
+            Ok((proof, value)) => Ok((
                 root,
                 VerifiableStateProof::Inclusion {
                     encoded_value: ByteBuf::from(value),
                     proof_bytes: ByteBuf::from(proof.encode().to_vec()),
                 },
-            ))
-        } else {
-            let proof = db
-                .exclusion_proof(&key_fb)
-                .await
-                .map_err(|e| format!("StateDb exclusion_proof failed: {e}"))?;
-            Ok((
-                root,
-                VerifiableStateProof::Exclusion {
-                    proof_bytes: ByteBuf::from(proof.encode().to_vec()),
-                },
-            ))
+            )),
+            Err(QmdbError::KeyNotFound) => {
+                let proof = db
+                    .exclusion_proof(&key_fb)
+                    .await
+                    .map_err(|e| format!("StateDb exclusion_proof failed: {e}"))?;
+                Ok((
+                    root,
+                    VerifiableStateProof::Exclusion {
+                        proof_bytes: ByteBuf::from(proof.encode().to_vec()),
+                    },
+                ))
+            }
+            Err(e) => Err(format!("StateDb key_value_proof failed: {e}")),
         }
+    }
+
+    /// Generates an atomic batch of `StateDb` inclusion/exclusion proofs sharing a single
+    /// [`CommitAnchor`] without reading or decompressing `BlockArchive` (`Task 4.1`).
+    pub async fn prove_state_keys_batch_light(
+        &self,
+        keys: &[[u8; 32]],
+    ) -> Result<(CommitAnchor, Vec<([u8; 32], VerifiableStateProof)>), String> {
+        self.check_not_poisoned()?;
+        let anchor = self
+            .commit_anchor
+            .clone()
+            .ok_or_else(|| "store has no committed anchor yet".to_string())?;
+        let mut out = Vec::with_capacity(keys.len());
+        for state_key in keys {
+            let (root, proof) = self.prove_state_key(state_key).await?;
+            if <[u8; 32]>::from(root) != *anchor.state_root {
+                return Err("state_root diverged from CommitAnchor".into());
+            }
+            out.push((*state_key, proof));
+        }
+        Ok((anchor, out))
     }
 
     /// Generates an atomically anchored `StateDb` proof paired with the exact committed

@@ -463,6 +463,10 @@ impl<K: Ord + Clone, V> TrackedMap<K, V> {
         *self = Self::default();
     }
 
+    pub fn into_map(self) -> std::collections::BTreeMap<K, V> {
+        self.map
+    }
+
     /// Keys changed since the call that returned `cursor`, which is moved to now. `None` if that
     /// call was not the last one on this very map, so the caller must read all of it again.
     pub fn take_changes(&self, cursor: &mut u64) -> Option<BTreeSet<K>> {

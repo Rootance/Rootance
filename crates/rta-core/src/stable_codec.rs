@@ -67,6 +67,14 @@ pub fn to_canonical_compact_vec<T: StableCodec>(value: &T) -> Result<Vec<u8>, St
     cbor2::to_canonical_vec(&repr).map_err(|e| format!("compact CBOR encode error: {}", e))
 }
 
+/// Computes the exact canonical compact CBOR byte length without allocating an output `Vec<u8>`.
+pub fn compact_serialized_size<T: StableCodec>(value: &T) -> Result<usize, String> {
+    let repr = value.to_repr()?;
+    cbor2::serialized_size(&repr)
+        .map(|n| n as usize)
+        .map_err(|e| format!("compact CBOR size error: {e}"))
+}
+
 /// Appends deterministic RFC 8949 canonical CBOR for `value` directly into `out` via its compact
 /// `StableCodec::Repr`, avoiding an intermediate buffer allocation and copy.
 #[inline(never)]

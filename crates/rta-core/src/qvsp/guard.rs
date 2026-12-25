@@ -2,7 +2,7 @@
 //! Sub-identity constraints can only be evaluated for a state-only vetKD read.
 use super::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Cbor)]
 pub enum RecordSource {
     TargetCurrent,
     TargetNew,
@@ -12,7 +12,7 @@ pub enum RecordSource {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Cbor)]
 pub enum SubjectRef {
     TxSender,
     PinnedAccount {
@@ -27,7 +27,7 @@ pub enum SubjectRef {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Cbor)]
 pub enum RawKeySource {
     PinnedDigest {
         #[cbor(key = 1)]
@@ -41,7 +41,7 @@ pub enum RawKeySource {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Cbor)]
 pub enum AttrOperand {
     RecordAttr {
         #[cbor(key = 1)]
@@ -57,7 +57,7 @@ pub enum AttrOperand {
     CallerAccount,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Cbor)]
 pub enum CompareOp {
     Eq,
     Ne,
@@ -67,7 +67,7 @@ pub enum CompareOp {
     BitMaskAny,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Cbor)]
 pub enum GuardNode {
     AllOf {
         #[cbor(key = 1)]
@@ -218,7 +218,20 @@ fn check_source(
 
 impl VerifyGuard {
     /// Check every node, even if some other branch would already authorize the call.
+    /// Caches validated roles per-instance (`Task 2.2`) so repeated evaluations skip DAG traversal.
     pub fn validate(&self, role: GuardRole) -> Result<(), String> {
+        let stamp56 = self.nodes_stamp56();
+        if self.validated_roles.has(stamp56, role) {
+            #[cfg(debug_assertions)]
+            debug_assert!(self.validate_uncached(role).is_ok());
+            return Ok(());
+        }
+        self.validate_uncached(role)?;
+        self.validated_roles.insert(stamp56, role);
+        Ok(())
+    }
+
+    fn validate_uncached(&self, role: GuardRole) -> Result<(), String> {
         use GuardNode::*;
         if !(1..=32).contains(&self.nodes.len()) {
             return Err("invalid QVSP guard size".into());
@@ -481,12 +494,7 @@ impl GuardContext<'_> {
                 .filter(|r| r.record.active_at(self.timestamp_ms))
                 .map(|r| &r.record.attrs),
         };
-        attrs
-            .map(|a| {
-                a.get(slot as usize)
-                    .ok_or_else(|| "missing QVSP attribute".into())
-            })
-            .transpose()
+        Ok(attrs.and_then(|a| a.get(slot as usize)))
     }
     fn subject(&self, subject: SubjectRef) -> Result<Option<AccountId>, String> {
         match subject {
@@ -495,8 +503,7 @@ impl GuardContext<'_> {
             SubjectRef::RecordAttrAccount { source, attr_slot } => {
                 match self.attr(source, attr_slot)? {
                     Some(ScalarAttr::Account { id }) => Ok(Some(*id)),
-                    None => Ok(None),
-                    _ => Err("expected account attribute".into()),
+                    _ => Ok(None),
                 }
             }
         }
@@ -518,7 +525,7 @@ impl GuardContext<'_> {
             return Ok(false);
         };
         if std::mem::discriminant(&a) != std::mem::discriminant(&b) {
-            return Err("QVSP attribute type mismatch".into());
+            return Ok(false);
         }
         use CompareOp::*;
         match op {
@@ -532,7 +539,7 @@ impl GuardContext<'_> {
                     BitMaskAny => x & y != 0,
                     _ => unreachable!(),
                 }),
-                _ => Err("expected integer operands".into()),
+                _ => Ok(false),
             },
         }
     }
@@ -614,8 +621,7 @@ impl VerifyGuard {
                         RawKeySource::RecordAttrDigest { source, attr_slot } => {
                             match ctx.attr(*source, *attr_slot)? {
                                 Some(ScalarAttr::Bytes32 { digest }) => Some(**digest),
-                                None => None,
-                                _ => return Err("expected digest attribute".into()),
+                                _ => None,
                             }
                         }
                     };
@@ -690,8 +696,7 @@ impl VerifyGuard {
                     Some(ScalarAttr::ShortAscii { text }) => {
                         matches_prefix(sub, text.as_bytes(), *delimiter)
                     }
-                    None => false,
-                    _ => return Err("vetKD prefix expects ShortAscii".into()),
+                    _ => false,
                 },
                 VetKdSubIdPrefixKey {
                     dep_idx,

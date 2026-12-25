@@ -263,8 +263,17 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
                 .transpose()
                 .map_err(|e| e.to_string())?
                 .unwrap_or(0);
+            let raw_claim_key = claim_key()?;
+            if raw_claim_key.as_slice() == account.as_bytes()
+                && !has_flag(args, "--allow-raw-account-key")
+            {
+                return Err(
+                    "raw 16-byte subscriber AccountId claim_key freezes the key for 30+7 days after revocation; include a distinct claim suffix or pass --allow-raw-account-key"
+                        .into(),
+                );
+            }
             let value = dn.claim(
-                claim_key()?.into(),
+                raw_claim_key.into(),
                 seq,
                 account,
                 number(args, "--tier")?,
@@ -358,6 +367,13 @@ fn qvsp_q3_cli_separate_prepare_inspect_and_cosign() {
         "--out".into(),
         path("request"),
     ]);
+    // R-01: Bare 16-byte subscriber AccountId as `--claim-key` is rejected unless explicitly overridden.
+    let mut raw_key_args = args.clone();
+    let idx = raw_key_args.iter().position(|s| s == "0102").unwrap();
+    raw_key_args[idx] = hex::encode(subscriber.as_bytes());
+    assert!(run(&raw_key_args, "")
+        .unwrap_err()
+        .contains("allow-raw-account-key"));
     run(&args, "").unwrap();
     let tx: SignedPasskeyTx = read(&args, "--out").unwrap();
     let digest = tx.signing_digest();

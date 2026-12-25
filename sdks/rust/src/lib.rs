@@ -7,9 +7,12 @@ use rta_core::{
     qvsp::*,
 };
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
+    collections::{BTreeMap, VecDeque},
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
+    sync::{Mutex, OnceLock},
     time::Duration,
 };
 
@@ -20,6 +23,260 @@ pub mod pqii;
 #[cfg(feature = "mobile")]
 uniffi::setup_scaffolding!();
 
+const MAX_KEEPALIVE_ADDRS: usize = 32;
+const MAX_KEEPALIVE_PER_ADDR: usize = 4;
+const MAX_CACHED_VERIFIED_ANCHORS: usize = 16;
+
+fn keepalive_pool() -> &'static Mutex<BTreeMap<SocketAddr, Vec<TcpStream>>> {
+    static POOL: OnceLock<Mutex<BTreeMap<SocketAddr, Vec<TcpStream>>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn checkout_keepalive(addr: &SocketAddr) -> Option<TcpStream> {
+    let mut guard = keepalive_pool().lock().ok()?;
+    guard.get_mut(addr).and_then(Vec::pop)
+}
+
+fn checkin_keepalive(addr: SocketAddr, stream: TcpStream) {
+    let Ok(mut guard) = keepalive_pool().lock() else {
+        return;
+    };
+    if !guard.contains_key(&addr) && guard.len() >= MAX_KEEPALIVE_ADDRS {
+        if let Some(first_key) = guard.keys().next().copied() {
+            guard.remove(&first_key);
+        }
+    }
+    let bucket = guard.entry(addr).or_default();
+    if bucket.len() < MAX_KEEPALIVE_PER_ADDR {
+        bucket.push(stream);
+    }
+}
+
+type VerifiedAnchorCacheEntry = (([u8; 32], [u8; 32]), (u64, u64, [u8; 32]));
+
+fn verified_anchor_cache() -> &'static Mutex<VecDeque<VerifiedAnchorCacheEntry>> {
+    static CACHE: OnceLock<Mutex<VecDeque<VerifiedAnchorCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_CACHED_VERIFIED_ANCHORS)))
+}
+
+fn compute_trust_fingerprint(chain_id: &str, trust: &SimplexVerifierTrust<'_>) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"QTN-SDK-TRUST-FP-V1|");
+    h.update((chain_id.len() as u32).to_be_bytes());
+    h.update(chain_id.as_bytes());
+    h.update([u8::from(trust.allow_unpinned)]);
+    match trust.pinned_validator_set_digest {
+        Some(d) => {
+            h.update([1]);
+            h.update(d);
+        }
+        None => h.update([0]),
+    }
+    match trust.pinned_wots_validator_root {
+        Some(r) => {
+            h.update([1]);
+            h.update(r);
+        }
+        None => h.update([0]),
+    }
+    match trust.cached_validator_pks {
+        Some(pks) => {
+            h.update([1]);
+            h.update((pks.len() as u32).to_be_bytes());
+            for pk in pks {
+                h.update(pk);
+            }
+        }
+        None => h.update([0]),
+    }
+    match trust.trusted_landmarks {
+        Some(lms) => {
+            h.update([1]);
+            h.update((lms.len() as u32).to_be_bytes());
+            for (&id, lm) in lms {
+                h.update(id.to_be_bytes());
+                h.update((lm.chain_id.len() as u32).to_be_bytes());
+                h.update(lm.chain_id.as_bytes());
+                h.update(lm.landmark_id.to_be_bytes());
+                h.update(lm.tree_size.to_be_bytes());
+                h.update(*lm.post_header_log_root);
+            }
+        }
+        None => h.update([0]),
+    }
+    h.finalize().into()
+}
+
+enum HttpAttemptError {
+    Retryable(String),
+    Fatal(String),
+}
+
+fn exchange_over_stream(
+    conn: &mut TcpStream,
+    addr: SocketAddr,
+    path: &str,
+    payload: Option<&[u8]>,
+    cbor: bool,
+) -> Result<(Vec<u8>, bool), HttpAttemptError> {
+    if path
+        .bytes()
+        .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return Err(HttpAttemptError::Fatal(
+            "invalid control character in HTTP path".into(),
+        ));
+    }
+    let method = if payload.is_some() { "POST" } else { "GET" };
+    let body = payload.unwrap_or_default();
+    let accept = if cbor {
+        "application/cbor"
+    } else {
+        "application/json"
+    };
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Accept: {accept}\r\n\
+         Content-Type: application/cbor\r\n\
+         Content-Length: {}\r\n\
+         Connection: keep-alive\r\n\r\n",
+        body.len()
+    );
+    conn.write_all(head.as_bytes())
+        .map_err(|e| HttpAttemptError::Retryable(e.to_string()))?;
+    if !body.is_empty() {
+        conn.write_all(body)
+            .map_err(|e| HttpAttemptError::Retryable(e.to_string()))?;
+    }
+    conn.flush()
+        .map_err(|e| HttpAttemptError::Retryable(e.to_string()))?;
+
+    const MAX_HEADER_BYTES: usize = 64 * 1024;
+    const LIMIT: usize = 16 * 1024 * 1024;
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 8192];
+    let header_end = loop {
+        match conn.read(&mut chunk) {
+            Ok(0) => {
+                if raw.is_empty() {
+                    return Err(HttpAttemptError::Retryable(
+                        "idle keep-alive socket closed by server".into(),
+                    ));
+                }
+                return Err(HttpAttemptError::Fatal(
+                    "invalid HTTP response (EOF before headers)".into(),
+                ));
+            }
+            Ok(n) => {
+                let search_from = raw.len().saturating_sub(3);
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = raw[search_from..].windows(4).position(|s| s == b"\r\n\r\n") {
+                    break search_from + pos;
+                }
+                if raw.len() > MAX_HEADER_BYTES {
+                    return Err(HttpAttemptError::Fatal(
+                        "HTTP response headers exceeded 64 KiB".into(),
+                    ));
+                }
+            }
+            Err(e) => {
+                if raw.is_empty() {
+                    return Err(HttpAttemptError::Retryable(e.to_string()));
+                }
+                return Err(HttpAttemptError::Fatal(e.to_string()));
+            }
+        }
+    };
+
+    let header_str =
+        std::str::from_utf8(&raw[..header_end]).map_err(|e| HttpAttemptError::Fatal(e.to_string()))?;
+    let mut lines = header_str.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| HttpAttemptError::Fatal("missing HTTP status".into()))?;
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| HttpAttemptError::Fatal("missing HTTP status".into()))?
+        .to_string();
+
+    let mut content_length: Option<usize> = None;
+    let mut conn_close = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let kt = k.trim();
+            let vt = v.trim();
+            if kt.eq_ignore_ascii_case("transfer-encoding") {
+                return Err(HttpAttemptError::Fatal(
+                    "unsupported Transfer-Encoding in HTTP response".into(),
+                ));
+            } else if kt.eq_ignore_ascii_case("content-length") {
+                if content_length.is_some() {
+                    return Err(HttpAttemptError::Fatal(
+                        "duplicate Content-Length in HTTP response".into(),
+                    ));
+                }
+                let parsed = vt
+                    .parse::<usize>()
+                    .map_err(|_| HttpAttemptError::Fatal("invalid Content-Length".into()))?;
+                content_length = Some(parsed);
+            } else if kt.eq_ignore_ascii_case("connection") {
+                conn_close = vt.to_ascii_lowercase().contains("close");
+            }
+        }
+    }
+
+    let body_start = header_end + 4;
+    let (resp_bytes, can_recycle) = if let Some(cl) = content_length {
+        if cl > LIMIT {
+            return Err(HttpAttemptError::Fatal("oversized reply".into()));
+        }
+        let already = raw.len().saturating_sub(body_start);
+        if already > cl {
+            return Err(HttpAttemptError::Fatal(
+                "unexpected trailing bytes past Content-Length".into(),
+            ));
+        }
+        let target_total = body_start + cl;
+        while raw.len() < target_total {
+            let need = (target_total - raw.len()).min(chunk.len());
+            match conn.read(&mut chunk[..need]) {
+                Ok(0) => {
+                    return Err(HttpAttemptError::Fatal(
+                        "truncated HTTP response body".into(),
+                    ))
+                }
+                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                Err(e) => return Err(HttpAttemptError::Fatal(e.to_string())),
+            }
+        }
+        (raw[body_start..target_total].to_vec(), !conn_close)
+    } else {
+        loop {
+            match conn.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if (raw.len() - body_start).saturating_add(n) > LIMIT {
+                        return Err(HttpAttemptError::Fatal("oversized reply".into()));
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) => return Err(HttpAttemptError::Fatal(e.to_string())),
+            }
+        }
+        (raw[body_start..].to_vec(), false)
+    };
+
+    if !matches!(code.as_str(), "200" | "202") {
+        return Err(HttpAttemptError::Fatal(format!(
+            "HTTP {code} {}",
+            String::from_utf8_lossy(&resp_bytes)
+        )));
+    }
+    Ok((resp_bytes, can_recycle))
+}
+
 /// Local test transport. Remote deployments can use their own authenticated
 /// transport with the same canonical CBOR requests and AppProof verifier.
 pub struct LocalClient<'a> {
@@ -29,46 +286,90 @@ pub struct LocalClient<'a> {
 }
 
 impl LocalClient<'_> {
+    fn decorate_app_path(&self, base_path: &str, min_height: u64) -> String {
+        let mut params = Vec::new();
+        if self.trust.cached_validator_pks.is_some() {
+            params.push("omit_pks=1".to_string());
+        }
+        if let Some(lms) = self.trust.trusted_landmarks {
+            if let Some((&lm_id, lm)) = lms.last_key_value() {
+                if min_height <= lm.tree_size {
+                    params.push(format!("known_landmark={lm_id}"));
+                }
+            }
+        }
+        if params.is_empty() {
+            base_path.to_string()
+        } else {
+            let sep = if base_path.contains('?') { '&' } else { '?' };
+            format!("{base_path}{sep}{}", params.join("&"))
+        }
+    }
+
+    fn verify_proof_batch_cached(
+        &self,
+        proof: &AppProof,
+        queries: &[AppQuery],
+    ) -> Result<Vec<VerifiedAppView>, String> {
+        let anchor_bytes = cbor2::to_canonical_vec(&proof.anchor).map_err(|e| e.to_string())?;
+        let anchor_digest: [u8; 32] = Sha256::digest(&anchor_bytes).into();
+        let trust_fp = compute_trust_fingerprint(self.chain_id, &self.trust);
+        let key = (trust_fp, anchor_digest);
+        let cached_meta = verified_anchor_cache()
+            .lock()
+            .ok()
+            .and_then(|guard| guard.iter().rev().find(|(k, _)| *k == key).map(|(_, m)| *m));
+        let meta = match cached_meta {
+            Some(m) => m,
+            None => {
+                let verified = proof.anchor.verify_anchor(self.chain_id, &self.trust)?;
+                if let Ok(mut guard) = verified_anchor_cache().lock() {
+                    if !guard.iter().any(|(k, _)| *k == key) {
+                        if guard.len() >= MAX_CACHED_VERIFIED_ANCHORS {
+                            guard.pop_front();
+                        }
+                        guard.push_back((key, verified));
+                    }
+                }
+                verified
+            }
+        };
+        proof.verify_batch_at_verified_anchor(queries, meta)
+    }
+
     fn exchange(&self, path: &str, payload: Option<&[u8]>, cbor: bool) -> Result<Vec<u8>, String> {
         if !self.addr.ip().is_loopback() {
             return Err("local QVSP client requires loopback".into());
         }
         let timeout = Duration::from_secs(20);
         let io = |e: std::io::Error| e.to_string();
+        if let Some(mut pooled) = checkout_keepalive(&self.addr) {
+            let _ = pooled.set_read_timeout(Some(timeout));
+            let _ = pooled.set_write_timeout(Some(timeout));
+            match exchange_over_stream(&mut pooled, self.addr, path, payload, cbor) {
+                Ok((bytes, can_recycle)) => {
+                    if can_recycle {
+                        checkin_keepalive(self.addr, pooled);
+                    }
+                    return Ok(bytes);
+                }
+                Err(HttpAttemptError::Retryable(_)) => {}
+                Err(HttpAttemptError::Fatal(e)) => return Err(e),
+            }
+        }
         let mut conn = TcpStream::connect_timeout(&self.addr, timeout).map_err(io)?;
+        let _ = conn.set_nodelay(true);
         conn.set_read_timeout(Some(timeout)).map_err(io)?;
         conn.set_write_timeout(Some(timeout)).map_err(io)?;
-        let method = if payload.is_some() { "POST" } else { "GET" };
-        let body = payload.unwrap_or_default();
-        let accept = if cbor {
-            "application/cbor"
-        } else {
-            "application/json"
-        };
-        write!(conn,"{method} {path} HTTP/1.1\r\nHost: {}\r\nAccept: {accept}\r\nContent-Type: application/cbor\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",self.addr,body.len()).map_err(io)?;
-        conn.write_all(body).map_err(io)?;
-        let mut response = Vec::new();
-        const LIMIT: usize = 16 * 1024 * 1024;
-        conn.take(LIMIT as u64 + 1)
-            .read_to_end(&mut response)
-            .map_err(io)?;
-        if response.len() > LIMIT {
-            return Err("oversized reply".into());
+        match exchange_over_stream(&mut conn, self.addr, path, payload, cbor) {
+            Ok((bytes, can_recycle)) => {
+                if can_recycle {
+                    checkin_keepalive(self.addr, conn);
+                }
+                Ok(bytes)
+            }
+            Err(HttpAttemptError::Retryable(e) | HttpAttemptError::Fatal(e)) => Err(e),
         }
-        let n = response
-            .windows(4)
-            .position(|s| s == b"\r\n\r\n")
-            .ok_or("invalid HTTP response")?;
-        let header = std::str::from_utf8(&response[..n]).map_err(|e| e.to_string())?;
-        let code = header
-            .split_whitespace()
-            .nth(1)
-            .ok_or("missing HTTP status")?;
-        let bytes = &response[n + 4..];
-        if !matches!(code, "200" | "202") {
-            return Err(format!("HTTP {code} {}", String::from_utf8_lossy(bytes)));
-        }
-        Ok(bytes.to_vec())
     }
     pub fn submit(&self, tx: &SignedPasskeyTx) -> Result<Value, String> {
         let supported = match &tx.payload {
@@ -202,7 +503,10 @@ impl LocalClient<'_> {
             query(&claim.accreditation_ref, claim.ra_slug.as_bytes()),
             query(&claim.org_claims, &claim.claim_key),
         ];
-        let pair = self.proofs(&queries)?.0.split_batch(&queries)?;
+        let pair = self
+            .proofs_at(&queries, min_height)?
+            .0
+            .split_batch(&queries)?;
         let verified = verify_organization_claim(
             self.chain_id,
             &self.trust,
@@ -225,8 +529,9 @@ impl LocalClient<'_> {
         Ok(payload)
     }
 
-    fn proofs(&self, queries: &[AppQuery]) -> Result<(AppProof, usize), String> {
-        let path = AppQuery::batch_path(queries)?;
+    fn proofs_at(&self, queries: &[AppQuery], min_height: u64) -> Result<(AppProof, usize), String> {
+        let base = AppQuery::batch_path(queries)?;
+        let path = self.decorate_app_path(&base, min_height);
         for attempt in 0..3 {
             match self.exchange(&path, None, true) {
                 Err(e) if attempt < 2 && e.starts_with("HTTP 503 ") => continue,
@@ -252,20 +557,27 @@ impl LocalClient<'_> {
         queries: &[AppQuery],
         min_height: u64,
     ) -> Result<(Vec<VerifiedAppView>, usize), String> {
-        let (proofs, attempts) = self.proofs(queries)?;
-        let views = proofs.verify_batch(queries, self.chain_id, &self.trust)?;
+        let (proofs, attempts) = self.proofs_at(queries, min_height)?;
+        let views = self.verify_proof_batch_cached(&proofs, queries)?;
         if views.iter().any(|view| view.height < min_height) {
             return Err("stale QVSP batch".into());
         }
         Ok((views, attempts))
     }
     pub fn proof(&self, query: &AppQuery, cbor: bool) -> Result<Vec<u8>, String> {
-        self.exchange(&query.path()?, None, cbor)
+        self.proof_at(query, 0, cbor)
+    }
+    fn proof_at(&self, query: &AppQuery, min_height: u64, cbor: bool) -> Result<Vec<u8>, String> {
+        let path = self.decorate_app_path(&query.path()?, min_height);
+        self.exchange(&path, None, cbor)
     }
     pub fn read(&self, query: &AppQuery, min_height: u64) -> Result<VerifiedAppView, String> {
         let proof: AppProof =
-            cbor2::from_slice(&self.proof(query, true)?).map_err(|e| e.to_string())?;
-        let view = proof.verify(query, self.chain_id, &self.trust)?;
+            cbor2::from_slice(&self.proof_at(query, min_height, true)?).map_err(|e| e.to_string())?;
+        let view = self
+            .verify_proof_batch_cached(&proof, std::slice::from_ref(query))?
+            .pop()
+            .ok_or_else(|| "missing QVSP view".to_string())?;
         if view.height < min_height {
             return Err("stale QVSP proof".into());
         }
@@ -291,5 +603,116 @@ pub fn request(target: CollectionRef, action: QvspAction, max_debit_gas: u64) ->
         max_debit_gas,
         projection: Default::default(),
         read_collections: vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rta_core::{light_client::TrustedLandmarkAnchor, ring::PK_BYTES};
+    use serde_bytes::ByteArray;
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    #[test]
+    fn qvsp_phase4_sdk_rejects_truncated_body_reuses_keepalive_and_decorates_queries() {
+        // 1. Verify query parameter decoration (`?omit_pks=1` + `known_landmark=<max_id>`).
+        let dummy_pks = [[0x11u8; PK_BYTES]];
+        let mut lms = BTreeMap::new();
+        lms.insert(
+            3,
+            TrustedLandmarkAnchor {
+                chain_id: "qtn-test".into(),
+                landmark_id: 3,
+                tree_size: 64,
+                post_header_log_root: ByteArray::new([0x22; 32]),
+            },
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = LocalClient {
+            addr,
+            chain_id: "qtn-test",
+            trust: SimplexVerifierTrust {
+                cached_validator_pks: Some(&dummy_pks),
+                trusted_landmarks: Some(&lms),
+                ..Default::default()
+            },
+        };
+        assert_eq!(
+            client.decorate_app_path("/chain/app/collection/sys:gov/config/proof", 50),
+            "/chain/app/collection/sys:gov/config/proof?omit_pks=1&known_landmark=3"
+        );
+        // Above landmark tree_size (65 > 64), known_landmark is omitted so tip reads avoid redundant lookup.
+        assert_eq!(
+            client.decorate_app_path("/chain/app/collection/sys:gov/config/proof", 65),
+            "/chain/app/collection/sys:gov/config/proof?omit_pks=1"
+        );
+
+        // 2. Verify HTTP/1.1 Keep-Alive socket reuse across two requests + truncated Content-Length rejection (`R-05`).
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = Arc::clone(&accepts);
+        let srv = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            accepts_bg.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 1024];
+            for idx in 0..2 {
+                let mut head = Vec::new();
+                loop {
+                    let n = s1.read(&mut buf).unwrap();
+                    assert!(n > 0);
+                    head.extend_from_slice(&buf[..n]);
+                    if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let body = format!("{{\"req\":{idx}}}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                    body.len()
+                );
+                s1.write_all(resp.as_bytes()).unwrap();
+            }
+            // Drop s1 so the next request triggers transparent Keep-Alive reconnect onto s2!
+            drop(s1);
+
+            let (mut s2, _) = listener.accept().unwrap();
+            accepts_bg.fetch_add(1, Ordering::SeqCst);
+            let mut head = Vec::new();
+            loop {
+                let n = s2.read(&mut buf).unwrap();
+                assert!(n > 0);
+                head.extend_from_slice(&buf[..n]);
+                if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            // Declare Content-Length: 64, but close after 10 bytes (`R-05`).
+            s2.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 64\r\nConnection: keep-alive\r\n\r\n0123456789",
+            )
+            .unwrap();
+        });
+
+        let r0 = client.exchange("/test/0", None, false).unwrap();
+        assert_eq!(r0, br#"{"req":0}"#);
+        let r1 = client.exchange("/test/1", None, false).unwrap();
+        assert_eq!(r1, br#"{"req":1}"#);
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "second request must reuse pooled Keep-Alive socket"
+        );
+
+        let err = client.exchange("/test/truncated", None, true).unwrap_err();
+        assert!(
+            err.contains("truncated HTTP response body"),
+            "expected truncated body rejection, got: {err}"
+        );
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        srv.join().unwrap();
     }
 }

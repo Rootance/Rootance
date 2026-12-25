@@ -422,7 +422,6 @@ fn verify_vetkd_key_accepts_wots_root_landmarks_and_reports_retired_k0() {
         let mut accounting = rta_core::threshold::Accounting::genesis(key_id);
         accounting.master.retired = retired;
         let g = GlobalEconomicsState {
-            governed_dacme: None,
             height: header.height,
             last_block_timestamp_ms: header.timestamp_unix_ms,
             total_liquid_and_locked_supply_uqtn: 0,

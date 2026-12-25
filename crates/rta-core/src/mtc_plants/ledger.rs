@@ -697,15 +697,188 @@ impl<K, V> Default for MapSavepoint<K, V> {
 
 /// Copy-on-Write write-set overlay over an immutable `&'a BTreeMap<K, V>`.
 ///
+/// Pre-loaded key subset view built from `BoundedRowCache` + QMDB batch reads prior to block
+/// execution (`Task 5.1` & `Task 5.2`).
+///
+/// Every key in `entries` is explicitly bound to `Some(V)` (present) or `None` (absent in QMDB).
+/// When `strict_audit` is enabled, accessing any key omitted from `entries` records the missed
+/// key (and panics when `panic_on_miss` is true) so static + indirect key extraction is provably
+/// 100% complete across all transaction families.
+#[derive(Debug)]
+pub struct PrefetchedBacking<K, V> {
+    entries: BTreeMap<K, Option<V>>,
+    total_len: usize,
+    strict_audit: bool,
+    panic_on_miss: bool,
+    missed_keys: std::sync::Mutex<Vec<K>>,
+}
+
+impl<K: Clone, V: Clone> Clone for PrefetchedBacking<K, V> {
+    fn clone(&self) -> Self {
+        let missed = self
+            .missed_keys
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        Self {
+            entries: self.entries.clone(),
+            total_len: self.total_len,
+            strict_audit: self.strict_audit,
+            panic_on_miss: self.panic_on_miss,
+            missed_keys: std::sync::Mutex::new(missed),
+        }
+    }
+}
+
+impl<K: Ord + Clone + core::fmt::Debug, V> PrefetchedBacking<K, V> {
+    pub fn new(
+        entries: BTreeMap<K, Option<V>>,
+        total_len: usize,
+        strict_audit: bool,
+        panic_on_miss: bool,
+    ) -> Self {
+        Self {
+            entries,
+            total_len,
+            strict_audit,
+            panic_on_miss,
+            missed_keys: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.total_len
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.total_len == 0
+    }
+
+    pub fn prefetched_key_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn missed_keys(&self) -> Vec<K> {
+        self.missed_keys
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    #[inline]
+    pub fn get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ToOwned<Owned = K> + core::fmt::Debug + ?Sized,
+    {
+        match self.entries.get(key) {
+            Some(opt) => opt.as_ref(),
+            None => {
+                if self.strict_audit {
+                    if let Ok(mut guard) = self.missed_keys.lock() {
+                        let owned = key.to_owned();
+                        if !guard.contains(&owned) {
+                            guard.push(owned);
+                        }
+                    }
+                    assert!(
+                        !self.panic_on_miss,
+                        "PREFETCH_KEY_MISS: unprefetched key accessed during OverlayMap execution: {:?}",
+                        key
+                    );
+                }
+                None
+            }
+        }
+    }
+
+    #[inline]
+    pub fn get_borrowed<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        match self.entries.get(key) {
+            Some(opt) => opt.as_ref(),
+            None => {
+                assert!(
+                    !(self.strict_audit && self.panic_on_miss),
+                    "PREFETCH_KEY_MISS: unprefetched borrowed key accessed during OverlayMap execution"
+                );
+                None
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum OverlayBacking<'a, K, V> {
+    Full(&'a BTreeMap<K, V>),
+    Prefetched(&'a PrefetchedBacking<K, V>),
+}
+
+impl<'a, K: Ord + Clone, V> OverlayBacking<'a, K, V> {
+    #[inline]
+    fn get_exact(&self, key: &K) -> Option<&'a V> {
+        match self {
+            Self::Full(m) => m.get(key),
+            Self::Prefetched(p) => match p.entries.get(key) {
+                Some(opt) => opt.as_ref(),
+                None => {
+                    if p.strict_audit {
+                        if let Ok(mut guard) = p.missed_keys.lock() {
+                            if !guard.contains(key) {
+                                guard.push(key.clone());
+                            }
+                        }
+                        assert!(
+                            !p.panic_on_miss,
+                            "PREFETCH_KEY_MISS: unprefetched key accessed during OverlayMap execution"
+                        );
+                    }
+                    None
+                }
+            },
+        }
+    }
+
+    #[inline]
+    fn get<Q>(&self, key: &Q) -> Option<&'a V>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        match self {
+            Self::Full(m) => m.get(key),
+            Self::Prefetched(p) => match p.entries.get(key) {
+                Some(opt) => opt.as_ref(),
+                None => {
+                    if p.strict_audit {
+                        assert!(
+                            !p.panic_on_miss,
+                            "PREFETCH_KEY_MISS: unprefetched borrowed key accessed during OverlayMap execution"
+                        );
+                    }
+                    None
+                }
+            },
+        }
+    }
+}
+
 /// Setup is **`O(1)` with zero allocations**; `get_mut` clones ONLY the single touched `V` on its
 /// first mutation in the block; `commit_into` applies only `writes` in `O(|writes| log N)`.
 /// Supports `O(|tx_writes|)` three-state per-transaction savepoints via [`Self::begin_savepoint`],
-/// [`Self::commit_savepoint`], and [`Self::rollback_savepoint`].
+/// [`Self::commit_savepoint`], and [`Self::rollback_savepoint`], over either an in-memory
+/// `BTreeMap` or a QMDB-prefetched [`PrefetchedBacking`].
 #[derive(Clone, Debug)]
 pub struct OverlayMap<'a, K, V> {
-    base: &'a BTreeMap<K, V>,
+    base: OverlayBacking<'a, K, V>,
     writes: BTreeMap<K, Option<V>>,
     len: usize,
+    savepoint_prev_len: usize,
     savepoint_active: bool,
     savepoint_buf: Option<Box<MapSavepoint<K, V>>>,
 }
@@ -714,24 +887,36 @@ impl<'a, K: Ord + Clone, V: Clone> OverlayMap<'a, K, V> {
     #[inline]
     pub fn new(base: &'a BTreeMap<K, V>) -> Self {
         Self {
-            base,
+            base: OverlayBacking::Full(base),
             writes: BTreeMap::new(),
             len: base.len(),
+            savepoint_prev_len: 0,
             savepoint_active: false,
             savepoint_buf: None,
         }
     }
 
-    /// Starts a per-transaction three-state savepoint, reusing internal undo buffers across txs.
+    #[inline]
+    pub fn with_prefetched(base: &'a PrefetchedBacking<K, V>) -> Self {
+        Self {
+            base: OverlayBacking::Prefetched(base),
+            writes: BTreeMap::new(),
+            len: base.total_len,
+            savepoint_prev_len: 0,
+            savepoint_active: false,
+            savepoint_buf: None,
+        }
+    }
+
+    /// Starts a per-transaction three-state savepoint with zero heap allocation when untouched.
     #[inline]
     pub fn begin_savepoint(&mut self) {
-        let cur_len = self.len;
-        let sp = self
-            .savepoint_buf
-            .get_or_insert_with(|| Box::new(MapSavepoint::default()));
-        sp.prev_len = cur_len;
-        sp.recorded.clear();
-        sp.undo.clear();
+        self.savepoint_prev_len = self.len;
+        if let Some(ref mut sp) = self.savepoint_buf {
+            sp.prev_len = self.len;
+            sp.recorded.clear();
+            sp.undo.clear();
+        }
         self.savepoint_active = true;
     }
 
@@ -747,6 +932,15 @@ impl<'a, K: Ord + Clone, V: Clone> OverlayMap<'a, K, V> {
         }
     }
 
+    /// Yields all keys mutated within the currently active savepoint (`O(|tx_writes|)`).
+    #[inline]
+    pub fn savepoint_touched_keys(&self) -> impl Iterator<Item = &K> {
+        self.savepoint_buf
+            .iter()
+            .filter(move |_| self.savepoint_active)
+            .flat_map(|sp| sp.recorded.iter())
+    }
+
     /// Rolls back all mutations since [`Self::begin_savepoint`], restoring `self.writes` and
     /// `self.len` bit-for-bit without leaving phantom `None` tombstones.
     pub fn rollback_savepoint(&mut self) {
@@ -754,8 +948,8 @@ impl<'a, K: Ord + Clone, V: Clone> OverlayMap<'a, K, V> {
             return;
         }
         self.savepoint_active = false;
+        self.len = self.savepoint_prev_len;
         if let Some(ref mut sp) = self.savepoint_buf {
-            self.len = sp.prev_len;
             for (k, prior) in sp.undo.drain(..).rev() {
                 match prior {
                     None => {
@@ -773,10 +967,16 @@ impl<'a, K: Ord + Clone, V: Clone> OverlayMap<'a, K, V> {
     #[inline]
     fn record_for_savepoint(&mut self, key: &K) {
         if self.savepoint_active {
-            if let Some(ref mut sp) = self.savepoint_buf {
-                if sp.recorded.insert(key.clone()) {
-                    sp.undo.push((key.clone(), self.writes.get(key).cloned()));
-                }
+            let cur_prev_len = self.savepoint_prev_len;
+            let sp = self.savepoint_buf.get_or_insert_with(|| {
+                Box::new(MapSavepoint {
+                    prev_len: cur_prev_len,
+                    recorded: BTreeSet::new(),
+                    undo: Vec::new(),
+                })
+            });
+            if sp.recorded.insert(key.clone()) {
+                sp.undo.push((key.clone(), self.writes.get(key).cloned()));
             }
         }
     }
@@ -816,14 +1016,14 @@ impl<'a, K: Ord + Clone, V: Clone> OverlayMap<'a, K, V> {
         let exists = match self.writes.get(key) {
             Some(Some(_)) => true,
             Some(None) => false,
-            None => self.base.contains_key(key),
+            None => self.base.get_exact(key).is_some(),
         };
         if !exists {
             return None;
         }
         self.record_for_savepoint(key);
         if !self.writes.contains_key(key) {
-            let cloned = self.base.get(key)?.clone();
+            let cloned = self.base.get_exact(key)?.clone();
             self.writes.insert(key.clone(), Some(cloned));
         }
         self.writes
@@ -834,7 +1034,7 @@ impl<'a, K: Ord + Clone, V: Clone> OverlayMap<'a, K, V> {
     pub fn entry_or_insert_with(&mut self, key: K, default: impl FnOnce() -> V) -> &mut V {
         self.record_for_savepoint(&key);
         if !self.writes.contains_key(&key) {
-            match self.base.get(&key) {
+            match self.base.get_exact(&key) {
                 Some(existing) => {
                     self.writes.insert(key.clone(), Some(existing.clone()));
                 }
@@ -868,7 +1068,7 @@ impl<'a, K: Ord + Clone, V: Clone> OverlayMap<'a, K, V> {
                 self.len += 1;
                 None
             }
-            None => match self.base.get(&key) {
+            None => match self.base.get_exact(&key) {
                 Some(base_prev) => Some(base_prev.clone()),
                 None => {
                     self.len += 1;
@@ -883,18 +1083,22 @@ impl<'a, K: Ord + Clone, V: Clone> OverlayMap<'a, K, V> {
         K: Borrow<Q>,
         Q: Ord + ToOwned<Owned = K> + ?Sized,
     {
-        if !self.contains_key(key) {
+        let owned = key.to_owned();
+        let present = match self.writes.get(key) {
+            Some(opt) => opt.is_some(),
+            None => self.base.get_exact(&owned).is_some(),
+        };
+        if !present {
             return None;
         }
-        let owned = key.to_owned();
         self.record_for_savepoint(&owned);
-        match self.writes.insert(owned, None) {
+        match self.writes.insert(owned.clone(), None) {
             Some(Some(prev)) => {
                 self.len -= 1;
                 Some(prev)
             }
             Some(None) => None,
-            None => match self.base.get(key) {
+            None => match self.base.get_exact(&owned) {
                 Some(base_prev) => {
                     self.len -= 1;
                     Some(base_prev.clone())
@@ -909,8 +1113,12 @@ impl<'a, K: Ord + Clone, V: Clone> OverlayMap<'a, K, V> {
 
     /// Merged sorted iterator over `(key, value)` pairs without allocating any intermediate map.
     pub fn iter(&self) -> OverlayMapIter<'_, K, V> {
+        let base_it = match self.base {
+            OverlayBacking::Full(m) => OverlayBaseIter::Full(m.iter()),
+            OverlayBacking::Prefetched(p) => OverlayBaseIter::Prefetched(p.entries.iter()),
+        };
         OverlayMapIter {
-            base_it: self.base.iter().peekable(),
+            base_it: base_it.peekable(),
             write_it: self.writes.iter().peekable(),
         }
     }
@@ -1021,9 +1229,32 @@ where
     }
 }
 
+pub enum OverlayBaseIter<'a, K, V> {
+    Full(btree_map::Iter<'a, K, V>),
+    Prefetched(btree_map::Iter<'a, K, Option<V>>),
+}
+
+impl<'a, K, V> Iterator for OverlayBaseIter<'a, K, V> {
+    type Item = (&'a K, &'a V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Full(it) => it.next(),
+            Self::Prefetched(it) => {
+                for (k, opt) in it.by_ref() {
+                    if let Some(v) = opt {
+                        return Some((k, v));
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
 /// Zero-allocation sorted merge iterator over `OverlayMap`.
 pub struct OverlayMapIter<'a, K, V> {
-    base_it: Peekable<btree_map::Iter<'a, K, V>>,
+    base_it: Peekable<OverlayBaseIter<'a, K, V>>,
     write_it: Peekable<btree_map::Iter<'a, K, Option<V>>>,
 }
 
@@ -1101,11 +1332,10 @@ impl<'a, K: Ord + Clone> OverlaySet<'a, K> {
 
     #[inline]
     pub fn begin_savepoint(&mut self) {
-        let sp = self
-            .savepoint_buf
-            .get_or_insert_with(|| Box::new(SetSavepoint::default()));
-        sp.recorded.clear();
-        sp.undo.clear();
+        if let Some(ref mut sp) = self.savepoint_buf {
+            sp.recorded.clear();
+            sp.undo.clear();
+        }
         self.savepoint_active = true;
     }
 
@@ -1145,12 +1375,13 @@ impl<'a, K: Ord + Clone> OverlaySet<'a, K> {
     #[inline]
     fn record_for_savepoint(&mut self, value: &K) {
         if self.savepoint_active {
-            if let Some(ref mut sp) = self.savepoint_buf {
-                if sp.recorded.insert(value.clone()) {
-                    let was_added = self.added.contains(value);
-                    let was_removed = self.removed.contains(value);
-                    sp.undo.push((value.clone(), was_added, was_removed));
-                }
+            let sp = self
+                .savepoint_buf
+                .get_or_insert_with(|| Box::new(SetSavepoint::default()));
+            if sp.recorded.insert(value.clone()) {
+                let was_added = self.added.contains(value);
+                let was_removed = self.removed.contains(value);
+                sp.undo.push((value.clone(), was_added, was_removed));
             }
         }
     }
@@ -1681,7 +1912,8 @@ pub struct RewardLedgerOverlay<'a> {
     pub pending: OverlayMap<'a, AccountId, StakingRewardBalance>,
     pub validator_carry_uqtn: u64,
     pub signer_carry_uqtn: u64,
-    carry_savepoint: Option<(u64, u64, Option<Box<crate::stake::G0Header>>)>,
+    carry_savepoint: Option<(u64, u64, bool)>,
+    g0_savepoint_scratch: Option<Box<crate::stake::G0Header>>,
 }
 
 impl<'a> RewardLedgerOverlay<'a> {
@@ -1692,16 +1924,26 @@ impl<'a> RewardLedgerOverlay<'a> {
             validator_carry_uqtn: base.validator_carry_uqtn,
             signer_carry_uqtn: base.signer_carry_uqtn,
             carry_savepoint: None,
+            g0_savepoint_scratch: None,
         }
     }
 
     #[inline]
     pub fn begin_savepoint(&mut self) {
         self.pending.begin_savepoint();
+        let had_g0 = if let Some(ref cur) = self.g0 {
+            match self.g0_savepoint_scratch.as_mut() {
+                Some(buf) => buf.as_mut().clone_from(cur.as_ref()),
+                None => self.g0_savepoint_scratch = Some(cur.clone()),
+            }
+            true
+        } else {
+            false
+        };
         self.carry_savepoint = Some((
             self.validator_carry_uqtn,
             self.signer_carry_uqtn,
-            self.g0.clone(),
+            had_g0,
         ));
     }
 
@@ -1713,8 +1955,17 @@ impl<'a> RewardLedgerOverlay<'a> {
 
     pub fn rollback_savepoint(&mut self) {
         self.pending.rollback_savepoint();
-        if let Some((v, s, g0)) = self.carry_savepoint.take() {
-            self.g0 = g0;
+        if let Some((v, s, had_g0)) = self.carry_savepoint.take() {
+            if had_g0 {
+                if let Some(ref saved) = self.g0_savepoint_scratch {
+                    match self.g0.as_mut() {
+                        Some(cur) => cur.as_mut().clone_from(saved.as_ref()),
+                        None => self.g0 = Some(saved.clone()),
+                    }
+                }
+            } else {
+                self.g0 = None;
+            }
             self.validator_carry_uqtn = v;
             self.signer_carry_uqtn = s;
         }

@@ -102,7 +102,7 @@ impl Chain {
         if !self.accounts.contains_key(&recipient) {
             return Err("recipient account must be registered first".into());
         }
-        let mut next_rate = self.gas_rate.clone();
+        let mut next_rate = self.gas_rate;
         let effective_slot = if self.genesis_unix_ms > 0 {
             wall_slot(self.genesis_unix_ms, self.last_block_timestamp_ms)
         } else {
@@ -563,7 +563,7 @@ impl Chain {
             .unwrap_or(self.last_block_header_hash);
 
         let mut staged_accounts = OverlayMap::new(&self.accounts);
-        let mut staged_gas_rate = self.gas_rate.clone();
+        let mut staged_gas_rate = self.gas_rate;
         let mut staged_ema = self.emission_ema.clone();
         let mut staged_rewards = RewardLedgerOverlay::new(&self.staking_rewards);
         let mut staged_total_gas_supply = self.total_gas_supply;

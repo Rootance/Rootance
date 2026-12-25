@@ -1,0 +1,1101 @@
+//! Byte-bounded hot row cache and deterministic 2-round static + indirect prefetch planner
+//! for QMDB-backed single-source-of-truth execution (`Phase 5`: `Tasks 5.1` & `5.2`).
+
+use super::*;
+use crate::mtc_plants::PrefetchedBacking;
+use crate::pq_vetkd::VetKdIdentityScope;
+use crate::qvsp::{
+    accreditation_ref, app_collection_state_key, app_record_state_key, governance_proxy_key,
+    AppValue, GovernanceAction, GovernanceCommand, GovernanceProposal, GovernanceState, GuardNode,
+    ModuleRole, NamespaceOwner, QvspAction, SecurityAction, SystemGovAction, VoteRole,
+    VoteWeightSource, BULLETINS, CONFIG_KEY, COUNCIL, FORMAL_SLOT, G2_TABLES, MANDATES,
+    STAGED_SLOT, UPGRADE,
+};
+use crate::stake::{G0Header, StakeKey, StakeObject, StakeRow};
+
+/// Default hot row cache memory ceiling (`256 MiB`) for `APPC`/`APPR`/`STKE`/`STKCP` entries.
+pub const DEFAULT_PAGED_ROW_CACHE_BYTES: usize = 256 * 1024 * 1024;
+const ENTRY_META_OVERHEAD_BYTES: usize = 96;
+
+/// Deterministic byte-bounded LRU cache keyed by `K` (`O(log N)` hit/evict, zero external deps).
+#[derive(Clone, Debug)]
+pub struct BoundedRowCache<K, V> {
+    max_bytes: usize,
+    used_bytes: usize,
+    tick: u64,
+    entries: BTreeMap<K, (u64, usize, V)>,
+    order: BTreeSet<(u64, K)>,
+}
+
+impl<K: Ord + Clone, V: Clone> BoundedRowCache<K, V> {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            used_bytes: 0,
+            tick: 0,
+            entries: BTreeMap::new(),
+            order: BTreeSet::new(),
+        }
+    }
+
+    #[inline]
+    pub const fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    #[inline]
+    pub const fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn peek(&self, key: &K) -> Option<&V> {
+        self.entries.get(key).map(|(_, _, v)| v)
+    }
+
+    pub fn get(&mut self, key: &K) -> Option<&V> {
+        let (old_tick, _, _) = *self.entries.get(key)?;
+        self.order.remove(&(old_tick, key.clone()));
+        self.tick = self.tick.wrapping_add(1);
+        let new_tick = self.tick;
+        self.order.insert((new_tick, key.clone()));
+        let slot = self.entries.get_mut(key)?;
+        slot.0 = new_tick;
+        Some(&slot.2)
+    }
+
+    pub fn remove(&mut self, key: &K) -> Option<(usize, V)> {
+        let (old_tick, cost, val) = self.entries.remove(key)?;
+        self.order.remove(&(old_tick, key.clone()));
+        self.used_bytes = self.used_bytes.saturating_sub(cost);
+        Some((cost, val))
+    }
+
+    pub fn put(&mut self, key: K, wire_bytes: usize, val: V) {
+        let _ = self.remove(&key);
+        let cost = wire_bytes.saturating_add(ENTRY_META_OVERHEAD_BYTES);
+        if self.max_bytes == 0 || cost > self.max_bytes {
+            return;
+        }
+        while self.used_bytes.saturating_add(cost) > self.max_bytes {
+            let Some((_, oldest_k)) = self.order.pop_first() else {
+                break;
+            };
+            if let Some((_, evicted_cost, _)) = self.entries.remove(&oldest_k) {
+                self.used_bytes = self.used_bytes.saturating_sub(evicted_cost);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.order.insert((self.tick, key.clone()));
+        self.entries.insert(key, (self.tick, cost, val));
+        self.used_bytes = self.used_bytes.saturating_add(cost);
+    }
+}
+
+/// Paged cache state attached to `Chain` when QMDB is the sole full-dataset store (`Task 5.2`).
+#[derive(Clone, Debug)]
+pub struct PagedChainCache {
+    pub app_cache: BoundedRowCache<Hash256, AppValue>,
+    pub stake_cache: BoundedRowCache<StakeKey, StakeRow>,
+    /// Compact active G0 checkpoint key index (`<= 65,536` keys total) so `G0Header::cleanup`
+    /// selects expired checkpoints in `O(log C)` without holding `stake_rows` in RAM.
+    pub checkpoint_keys: BTreeSet<StakeKey>,
+    pub total_app_rows: usize,
+    pub total_stake_rows: usize,
+    /// Compact set of currently present `StateDb` `APPC`/`APPR` keys (mirrors `ChainAuthSnapshot`).
+    pub live_app_keys: BTreeSet<Hash256>,
+    pub live_stake_keys: BTreeSet<StakeKey>,
+    /// Active G3 sealed-ballot proposal rows retained so `ChainAuthSnapshot::from_chain` can
+    /// rebuild `RevealIndex` on fast paged restart without scanning all `app_rows`.
+    pub active_sealed_proposals: BTreeMap<Hash256, AppValue>,
+    pub strict_audit: bool,
+    pub panic_on_miss: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PagedCacheUndo {
+    prev_apps: Vec<(Hash256, bool, Option<AppValue>)>,
+    prev_stakes: Vec<(StakeKey, bool, Option<StakeRow>)>,
+    prev_total_app_rows: usize,
+    prev_total_stake_rows: usize,
+}
+
+impl PagedChainCache {
+    pub fn new(total_budget_bytes: usize, strict_audit: bool, panic_on_miss: bool) -> Self {
+        let app_budget = (total_budget_bytes / 4) * 3;
+        let stake_budget = total_budget_bytes.saturating_sub(app_budget);
+        Self {
+            app_cache: BoundedRowCache::new(app_budget),
+            stake_cache: BoundedRowCache::new(stake_budget),
+            checkpoint_keys: BTreeSet::new(),
+            total_app_rows: 0,
+            total_stake_rows: 0,
+            live_app_keys: BTreeSet::new(),
+            live_stake_keys: BTreeSet::new(),
+            active_sealed_proposals: BTreeMap::new(),
+            strict_audit,
+            panic_on_miss,
+        }
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        self.app_cache
+            .used_bytes()
+            .saturating_add(self.stake_cache.used_bytes())
+    }
+
+    pub fn seed_app_row(&mut self, key: Hash256, val: AppValue) {
+        if self.live_app_keys.insert(key) {
+            self.total_app_rows += 1;
+        }
+        Self::track_sealed_proposal(&mut self.active_sealed_proposals, key, Some(&val));
+        let wlen = val.wire_len().unwrap_or(256);
+        self.app_cache.put(key, wlen, val);
+    }
+
+    fn track_sealed_proposal(
+        map: &mut BTreeMap<Hash256, AppValue>,
+        key: Hash256,
+        opt: Option<&AppValue>,
+    ) {
+        let is_sealed = opt.is_some_and(|v| match v {
+            AppValue::Record(r) if r.record.module_role == Some(ModuleRole::Proposals) => {
+                GovernanceProposal::decode(&r.record)
+                    .ok()
+                    .is_some_and(|p| p.sealed.is_some())
+            }
+            _ => false,
+        });
+        if is_sealed {
+            map.insert(key, opt.unwrap().clone());
+        } else {
+            map.remove(&key);
+        }
+    }
+
+    pub fn seed_stake_row(&mut self, key: StakeKey, row: StakeRow) {
+        if self.live_stake_keys.insert(key) {
+            self.total_stake_rows += 1;
+        }
+        if matches!(key, StakeKey::Checkpoint(_, _)) {
+            self.checkpoint_keys.insert(key);
+        }
+        let wlen = row.wire_len().unwrap_or(128);
+        self.stake_cache.put(key, wlen, row);
+    }
+
+    pub fn apply_delta_reversible(
+        &mut self,
+        stake_delta: &BTreeMap<StakeKey, Option<StakeRow>>,
+        app_delta: &BTreeMap<Hash256, Option<AppValue>>,
+    ) -> PagedCacheUndo {
+        let mut undo = PagedCacheUndo {
+            prev_apps: Vec::with_capacity(app_delta.len()),
+            prev_stakes: Vec::with_capacity(stake_delta.len()),
+            prev_total_app_rows: self.total_app_rows,
+            prev_total_stake_rows: self.total_stake_rows,
+        };
+        for (&k, opt) in stake_delta {
+            let was_live = self.live_stake_keys.contains(&k);
+            let old_cached = self.stake_cache.peek(&k).cloned();
+            undo.prev_stakes.push((k, was_live, old_cached));
+            match opt {
+                Some(row) => {
+                    if self.live_stake_keys.insert(k) {
+                        self.total_stake_rows += 1;
+                    }
+                    if matches!(k, StakeKey::Checkpoint(_, _)) {
+                        self.checkpoint_keys.insert(k);
+                    }
+                    let wlen = row.wire_len().unwrap_or(128);
+                    self.stake_cache.put(k, wlen, row.clone());
+                }
+                None => {
+                    if self.live_stake_keys.remove(&k) {
+                        self.total_stake_rows = self.total_stake_rows.saturating_sub(1);
+                    }
+                    self.checkpoint_keys.remove(&k);
+                    let _ = self.stake_cache.remove(&k);
+                }
+            }
+        }
+        for (&k, opt) in app_delta {
+            let was_live = self.live_app_keys.contains(&k);
+            let old_cached = self
+                .app_cache
+                .peek(&k)
+                .cloned()
+                .or_else(|| self.active_sealed_proposals.get(&k).cloned());
+            undo.prev_apps.push((k, was_live, old_cached));
+            Self::track_sealed_proposal(&mut self.active_sealed_proposals, k, opt.as_ref());
+            match opt {
+                Some(val) => {
+                    if self.live_app_keys.insert(k) {
+                        self.total_app_rows += 1;
+                    }
+                    let wlen = val.wire_len().unwrap_or(256);
+                    self.app_cache.put(k, wlen, val.clone());
+                }
+                None => {
+                    if self.live_app_keys.remove(&k) {
+                        self.total_app_rows = self.total_app_rows.saturating_sub(1);
+                    }
+                    let _ = self.app_cache.remove(&k);
+                }
+            }
+        }
+        undo
+    }
+
+    pub fn rollback_undo(&mut self, undo: PagedCacheUndo) {
+        self.total_app_rows = undo.prev_total_app_rows;
+        self.total_stake_rows = undo.prev_total_stake_rows;
+        for (k, was_live, old_cached) in undo.prev_stakes.into_iter().rev() {
+            if was_live {
+                self.live_stake_keys.insert(k);
+                if matches!(k, StakeKey::Checkpoint(_, _)) {
+                    self.checkpoint_keys.insert(k);
+                }
+                if let Some(row) = old_cached {
+                    let wlen = row.wire_len().unwrap_or(128);
+                    self.stake_cache.put(k, wlen, row);
+                } else {
+                    let _ = self.stake_cache.remove(&k);
+                }
+            } else {
+                self.live_stake_keys.remove(&k);
+                self.checkpoint_keys.remove(&k);
+                let _ = self.stake_cache.remove(&k);
+            }
+        }
+        for (k, was_live, old_cached) in undo.prev_apps.into_iter().rev() {
+            Self::track_sealed_proposal(&mut self.active_sealed_proposals, k, old_cached.as_ref());
+            if was_live {
+                self.live_app_keys.insert(k);
+                if let Some(val) = old_cached {
+                    let wlen = val.wire_len().unwrap_or(256);
+                    self.app_cache.put(k, wlen, val);
+                } else {
+                    let _ = self.app_cache.remove(&k);
+                }
+            } else {
+                self.live_app_keys.remove(&k);
+                let _ = self.app_cache.remove(&k);
+            }
+        }
+    }
+}
+
+/// Pre-loaded block execution view passed into `Chain` (`Tasks 5.1` & `5.2`).
+#[derive(Clone, Debug)]
+pub struct BlockPrefetchContext {
+    pub apps: PrefetchedBacking<Hash256, AppValue>,
+    pub stake: PrefetchedBacking<StakeKey, StakeRow>,
+    pub expired_checkpoints: Vec<StakeKey>,
+}
+
+impl BlockPrefetchContext {
+    pub fn missed_app_keys(&self) -> Vec<Hash256> {
+        self.apps.missed_keys()
+    }
+
+    pub fn missed_stake_keys(&self) -> Vec<StakeKey> {
+        self.stake.missed_keys()
+    }
+}
+
+/// Static Round-1 key plan extracted from block candidates prior to QMDB batch fetch.
+#[derive(Clone, Debug, Default)]
+pub struct Round1PrefetchPlan {
+    pub app_keys: BTreeSet<Hash256>,
+    pub stake_keys: BTreeSet<StakeKey>,
+    pub account_ids: BTreeSet<AccountId>,
+    pub expired_checkpoints: Vec<StakeKey>,
+}
+
+fn add_open_window_stake_checkpoints(
+    g0: Option<&G0Header>,
+    stake_keys: &mut BTreeSet<StakeKey>,
+    primary: AccountId,
+    secondary: Option<AccountId>,
+) {
+    let Some(h) = g0 else {
+        return;
+    };
+    for w in &h.windows {
+        let id = w.observation.id;
+        stake_keys.insert(StakeKey::Checkpoint(id, StakeObject::Global));
+        if !primary.is_system_reserved() {
+            stake_keys.insert(StakeKey::Checkpoint(
+                id,
+                StakeObject::SelfBond { account: primary },
+            ));
+            stake_keys.insert(StakeKey::Checkpoint(
+                id,
+                StakeObject::Inbound { account: primary },
+            ));
+        }
+        if let Some(sec) = secondary.filter(|a| !a.is_system_reserved()) {
+            stake_keys.insert(StakeKey::Checkpoint(
+                id,
+                StakeObject::SelfBond { account: sec },
+            ));
+            stake_keys.insert(StakeKey::Checkpoint(
+                id,
+                StakeObject::Inbound { account: sec },
+            ));
+            if !primary.is_system_reserved() {
+                stake_keys.insert(StakeKey::Checkpoint(
+                    id,
+                    StakeObject::Edge {
+                        owner: primary,
+                        validator: sec,
+                    },
+                ));
+            }
+        }
+    }
+}
+
+fn add_governance_action_target_keys(
+    action: &GovernanceAction,
+    app_keys: &mut BTreeSet<Hash256>,
+    account_ids: &mut BTreeSet<AccountId>,
+) {
+    if let Some(t) = action.target() {
+        if let Ok(k) = t.key() {
+            app_keys.insert(k);
+        }
+        match action {
+            GovernanceAction::AppPutRecord { value, .. }
+            | GovernanceAction::AppStageRecord { value, .. } => {
+                if let Ok(fk) = t.record_key(FORMAL_SLOT, &value.record_key) {
+                    app_keys.insert(fk);
+                }
+                if let Ok(sk) = t.record_key(STAGED_SLOT, &value.record_key) {
+                    app_keys.insert(sk);
+                }
+            }
+            GovernanceAction::AppRevokeOrDeleteRecord { record_key, .. } => {
+                if let Ok(fk) = t.record_key(FORMAL_SLOT, record_key) {
+                    app_keys.insert(fk);
+                }
+                if let Ok(sk) = t.record_key(STAGED_SLOT, record_key) {
+                    app_keys.insert(sk);
+                }
+            }
+            _ => {}
+        }
+    }
+    match action {
+        GovernanceAction::AccountTreasurySpend { recipient, .. } => {
+            account_ids.insert(*recipient);
+        }
+        GovernanceAction::SignalingOrDecryptGrant {
+            authorized_subject, ..
+        } => {
+            account_ids.insert(*authorized_subject);
+        }
+        GovernanceAction::UpdateGovernanceModuleConfig { next_config } => {
+            if let VoteWeightSource::AppMemberCollection { collection, .. } =
+                &next_config.weight_source
+            {
+                if let Ok(k) = collection.key() {
+                    app_keys.insert(k);
+                }
+            }
+            for r in &next_config.allowed_target_collections {
+                if let Ok(k) = r.key() {
+                    app_keys.insert(k);
+                }
+            }
+        }
+        GovernanceAction::System { system_action: sys } => match sys.as_ref() {
+            SystemGovAction::DisburseSystemPool { recipient, .. } => {
+                account_ids.insert(*recipient);
+            }
+            SystemGovAction::AuthorizeCommitteeMandate { key_slot, .. } => {
+                let gov_ns = NamespaceOwner::gov();
+                if let Ok(ck) = app_collection_state_key(&gov_ns, MANDATES) {
+                    app_keys.insert(ck);
+                }
+                let slot_key = [*key_slot as u8];
+                for slot in [FORMAL_SLOT, STAGED_SLOT] {
+                    if let Ok(rk) = app_record_state_key(&gov_ns, MANDATES, slot, &slot_key) {
+                        app_keys.insert(rk);
+                    }
+                }
+            }
+            SystemGovAction::UpdateAuthorityRecord { target, value } => {
+                if let Ok(ck) = target.key() {
+                    app_keys.insert(ck);
+                }
+                for slot in [FORMAL_SLOT, STAGED_SLOT] {
+                    if let Ok(rk) = target.record_key(slot, &value.record_key) {
+                        app_keys.insert(rk);
+                    }
+                }
+            }
+            SystemGovAction::RotateSecurityCouncil { members } => {
+                account_ids.extend(members.iter().copied());
+                let gov_ns = NamespaceOwner::gov();
+                if let Ok(ck) = app_collection_state_key(&gov_ns, COUNCIL) {
+                    app_keys.insert(ck);
+                }
+                if let Ok(rk) = app_record_state_key(&gov_ns, COUNCIL, FORMAL_SLOT, CONFIG_KEY) {
+                    app_keys.insert(rk);
+                }
+            }
+            SystemGovAction::ManageSystemCollection { target, .. } => {
+                if let Ok(ck) = target.key() {
+                    app_keys.insert(ck);
+                }
+                let gov_ns = NamespaceOwner::gov();
+                if let Ok(bk) = app_collection_state_key(&gov_ns, BULLETINS) {
+                    app_keys.insert(bk);
+                }
+            }
+            SystemGovAction::ScheduleProtocolUpgrade { spec, .. } => {
+                let gov_ns = NamespaceOwner::gov();
+                if let Ok(ck) = app_collection_state_key(&gov_ns, UPGRADE) {
+                    app_keys.insert(ck);
+                }
+                for slot in [FORMAL_SLOT, STAGED_SLOT] {
+                    if let Ok(rk) = app_record_state_key(
+                        &gov_ns,
+                        UPGRADE,
+                        slot,
+                        &spec.upgrade_id.to_be_bytes(),
+                    ) {
+                        app_keys.insert(rk);
+                    }
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+fn collect_single_tx_round1(
+    tx: &SignedPasskeyTx,
+    g0: Option<&G0Header>,
+    plan: &mut Round1PrefetchPlan,
+) {
+    plan.account_ids.insert(tx.sender);
+    let global_k = crate::state_delta::global_state_key();
+    let sender_acct_k = crate::state_delta::acct_state_key(&tx.sender);
+
+    // Global stake adjustments (e.g. G0 activation / proposer / slashing) may touch Global checkpoint.
+    add_open_window_stake_checkpoints(g0, &mut plan.stake_keys, tx.sender, None);
+
+    match &tx.payload {
+        SystemPrimitivePayload::Qvsp { request } => {
+            for co in &request.projection.co_signers {
+                plan.account_ids.insert(co.account);
+            }
+            if let Ok(owner) = request.target.ns_owner.account() {
+                plan.account_ids.insert(owner);
+            }
+            if let Ok(access) = request.access_set(tx.sender) {
+                for k in access.reads.into_iter().chain(access.writes) {
+                    if k != global_k && k != sender_acct_k {
+                        plan.app_keys.insert(k);
+                    }
+                }
+            } else {
+                // Even if `access_set` rejects malformed input, prefetch target descriptor if syntactically valid.
+                if let Ok(k) = request.target.key() {
+                    plan.app_keys.insert(k);
+                }
+            }
+            match &request.action {
+                QvspAction::DeleteAppCollection => {
+                    for suffix in ["-ballots", "-config", "-proposals"] {
+                        if let Some(prefix) = request.target.collection_slug.strip_suffix(suffix) {
+                            if let Ok(cfg_slug) = ModuleRole::Config.slug(prefix) {
+                                if let Ok(ck) = app_collection_state_key(
+                                    &request.target.ns_owner,
+                                    &cfg_slug,
+                                ) {
+                                    plan.app_keys.insert(ck);
+                                }
+                                if let Ok(rk) = app_record_state_key(
+                                    &request.target.ns_owner,
+                                    &cfg_slug,
+                                    FORMAL_SLOT,
+                                    CONFIG_KEY,
+                                ) {
+                                    plan.app_keys.insert(rk);
+                                }
+                            }
+                        }
+                    }
+                    if request.target.ns_owner.is_gov() {
+                        if let Ok(ck) =
+                            app_collection_state_key(&NamespaceOwner::gov(), G2_TABLES[0])
+                        {
+                            plan.app_keys.insert(ck);
+                        }
+                        if let Ok(rk) = app_record_state_key(
+                            &NamespaceOwner::gov(),
+                            G2_TABLES[0],
+                            FORMAL_SLOT,
+                            CONFIG_KEY,
+                        ) {
+                            plan.app_keys.insert(rk);
+                        }
+                    }
+                }
+                QvspAction::ReplaceSponsor {
+                    current_sponsor,
+                    new_sponsor,
+                    ..
+                } => {
+                    plan.account_ids.extend([*current_sponsor, *new_sponsor]);
+                }
+                QvspAction::GovernanceV1 { command } => {
+                    let gov_ns = NamespaceOwner::gov();
+                    for slug in G2_TABLES.iter().copied().chain([BULLETINS]) {
+                        if let Ok(ck) = app_collection_state_key(&gov_ns, slug) {
+                            plan.app_keys.insert(ck);
+                        }
+                    }
+                    if let Ok(rk) =
+                        app_record_state_key(&gov_ns, G2_TABLES[0], FORMAL_SLOT, CONFIG_KEY)
+                    {
+                        plan.app_keys.insert(rk);
+                    }
+                    let ballots_slug_opt = if request.target.ns_owner.is_gov() {
+                        Some(G2_TABLES[2].to_owned())
+                    } else {
+                        request
+                            .target
+                            .collection_slug
+                            .strip_suffix("-config")
+                            .and_then(|n| ModuleRole::Ballots.slug(n).ok())
+                    };
+                    match command.as_ref() {
+                        GovernanceCommand::InstallAppModule { config, .. } => {
+                            for r in &config.allowed_target_collections {
+                                if let Ok(k) = r.key() {
+                                    plan.app_keys.insert(k);
+                                }
+                            }
+                        }
+                        GovernanceCommand::SetGovernanceMember { member, .. } => {
+                            plan.account_ids.insert(*member);
+                        }
+                        GovernanceCommand::SubmitGovernanceProposal { action, .. }
+                        | GovernanceCommand::SubmitSealedGovernanceProposal { action, .. } => {
+                            add_governance_action_target_keys(
+                                action,
+                                &mut plan.app_keys,
+                                &mut plan.account_ids,
+                            );
+                        }
+                        GovernanceCommand::CastGovernanceVote { role, .. }
+                        | GovernanceCommand::CastSealedGovernanceVote { role, .. } => {
+                            let val_opt = match role {
+                                VoteRole::Validator => Some(tx.sender),
+                                VoteRole::Delegator { validator } => {
+                                    plan.stake_keys
+                                        .insert(StakeKey::Delegation(tx.sender, *validator));
+                                    Some(*validator)
+                                }
+                                _ => None,
+                            };
+                            add_open_window_stake_checkpoints(
+                                g0,
+                                &mut plan.stake_keys,
+                                tx.sender,
+                                val_opt,
+                            );
+                        }
+                        GovernanceCommand::RevealGovernanceVote { proposal, opening } => {
+                            plan.account_ids.insert(opening.voter);
+                            let val_opt = match opening.role {
+                                VoteRole::Validator => Some(opening.voter),
+                                VoteRole::Delegator { validator } => {
+                                    plan.stake_keys
+                                        .insert(StakeKey::Delegation(opening.voter, validator));
+                                    Some(validator)
+                                }
+                                _ => None,
+                            };
+                            if let (Some(v), Some(ref b_slug)) = (val_opt, &ballots_slug_opt) {
+                                if let Ok(pk) = app_record_state_key(
+                                    &request.target.ns_owner,
+                                    b_slug,
+                                    FORMAL_SLOT,
+                                    &governance_proxy_key(proposal.proposal_id, v),
+                                ) {
+                                    plan.app_keys.insert(pk);
+                                }
+                            }
+                            add_open_window_stake_checkpoints(
+                                g0,
+                                &mut plan.stake_keys,
+                                opening.voter,
+                                val_opt,
+                            );
+                        }
+                        GovernanceCommand::EmergencyRestriction {
+                            restriction: SecurityAction::RevokeAuthority { slug, .. },
+                        } => {
+                            let ra = accreditation_ref();
+                            if let Ok(ck) = ra.key() {
+                                plan.app_keys.insert(ck);
+                            }
+                            for slot in [FORMAL_SLOT, STAGED_SLOT] {
+                                if let Ok(rk) = ra.record_key(slot, slug.as_bytes()) {
+                                    plan.app_keys.insert(rk);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        SystemPrimitivePayload::DeriveVetKdByKey {
+            scope,
+            app_read_deps,
+            ..
+        }
+        | SystemPrimitivePayload::DeriveVetKdIdentityKey {
+            scope,
+            app_read_deps,
+            ..
+        } => {
+            for dep in app_read_deps {
+                plan.app_keys.insert(**dep);
+            }
+            if let VetKdIdentityScope::AppStateGuarded {
+                ns_owner,
+                collection_slug,
+                ..
+            } = scope
+            {
+                if let Ok(ck) = app_collection_state_key(ns_owner, collection_slug) {
+                    plan.app_keys.insert(ck);
+                }
+            }
+        }
+        SystemPrimitivePayload::RequestThresholdX509Cert {
+            org_claim_ref: Some(claim),
+            ..
+        } => {
+            if let Ok(keys) = claim.state_keys() {
+                plan.app_keys.extend(keys);
+            }
+        }
+        SystemPrimitivePayload::DelegateStake {
+            validator_account, ..
+        }
+        | SystemPrimitivePayload::UndelegateStake {
+            validator_account, ..
+        } => {
+            plan.account_ids.insert(*validator_account);
+            plan.stake_keys
+                .insert(StakeKey::Delegation(tx.sender, *validator_account));
+            add_open_window_stake_checkpoints(
+                g0,
+                &mut plan.stake_keys,
+                tx.sender,
+                Some(*validator_account),
+            );
+        }
+        SystemPrimitivePayload::RedelegateStake {
+            validator_account,
+            new_validator_account,
+            ..
+        } => {
+            plan.account_ids
+                .extend([*validator_account, *new_validator_account]);
+            plan.stake_keys
+                .insert(StakeKey::Delegation(tx.sender, *validator_account));
+            plan.stake_keys
+                .insert(StakeKey::Delegation(tx.sender, *new_validator_account));
+            add_open_window_stake_checkpoints(
+                g0,
+                &mut plan.stake_keys,
+                tx.sender,
+                Some(*validator_account),
+            );
+            add_open_window_stake_checkpoints(
+                g0,
+                &mut plan.stake_keys,
+                tx.sender,
+                Some(*new_validator_account),
+            );
+        }
+        SystemPrimitivePayload::SubmitSigningFraudProof {
+            culprit_account, ..
+        } => {
+            plan.account_ids.insert(*culprit_account);
+            add_open_window_stake_checkpoints(
+                g0,
+                &mut plan.stake_keys,
+                *culprit_account,
+                None,
+            );
+        }
+        SystemPrimitivePayload::TransferQtn { to, .. }
+        | SystemPrimitivePayload::TransferGas { to, .. } => {
+            plan.account_ids.insert(*to);
+        }
+        SystemPrimitivePayload::BurnQtnForGas { recipient, .. } => {
+            plan.account_ids.insert(*recipient);
+        }
+        SystemPrimitivePayload::RegisterAccount {
+            new_account_id, ..
+        } => {
+            plan.account_ids.insert(*new_account_id);
+            add_open_window_stake_checkpoints(g0, &mut plan.stake_keys, *new_account_id, None);
+        }
+        SystemPrimitivePayload::StageAccountRecovery { recovery } => {
+            plan.account_ids.insert(recovery.target);
+            if let Some(g) = recovery.guardian_account {
+                plan.account_ids.insert(g);
+            }
+            if let Some(pref) = &recovery.policy_ref {
+                plan.app_keys.insert(*pref.collection_key);
+            }
+        }
+        SystemPrimitivePayload::ExecuteAccountRecovery {
+            recovery_target, ..
+        } => {
+            plan.account_ids.insert(*recovery_target);
+        }
+        SystemPrimitivePayload::SetGuardianRecovery {
+            guardian_account,
+            guardian_policy_ref,
+        } => {
+            if let Some(g) = guardian_account {
+                plan.account_ids.insert(*g);
+            }
+            if let Some(pref) = guardian_policy_ref {
+                plan.app_keys.insert(*pref.collection_key);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extracts all direct static Round-1 keys (`app_keys`, `stake_keys`, `account_ids`, and `<= 64`
+/// expired G0 checkpoint keys) for a block candidate set.
+pub fn collect_block_prefetch_round1(
+    proposer_account: AccountId,
+    timestamp_unix_ms: u64,
+    g0: Option<&G0Header>,
+    checkpoint_index: Option<&BTreeSet<StakeKey>>,
+    full_stake_base: Option<&BTreeMap<StakeKey, StakeRow>>,
+    candidate_txs: &[SignedPasskeyTx],
+    candidate_orders: &[crate::threshold::GatewayOrder],
+) -> Round1PrefetchPlan {
+    let mut plan = Round1PrefetchPlan::default();
+    plan.account_ids.insert(proposer_account);
+    add_open_window_stake_checkpoints(g0, &mut plan.stake_keys, proposer_account, None);
+
+    if let Some(h) = g0 {
+        if let Some(idx) = checkpoint_index {
+            plan.expired_checkpoints = h.select_expired_checkpoints(idx, timestamp_unix_ms);
+        } else if let Some(base) = full_stake_base {
+            let mut budget = crate::stake::CHECKPOINT_GC_PER_BLOCK;
+            for w in &h.windows {
+                if w.end_ms > timestamp_unix_ms || w.rows == 0 || budget == 0 {
+                    continue;
+                }
+                let id = w.observation.id;
+                let start = StakeKey::Checkpoint(id, StakeObject::Global);
+                for (&key, _) in base.range(start..).take(budget) {
+                    if !matches!(key, StakeKey::Checkpoint(k, _) if k == id) {
+                        break;
+                    }
+                    plan.expired_checkpoints.push(key);
+                    budget -= 1;
+                }
+            }
+        }
+        plan.stake_keys
+            .extend(plan.expired_checkpoints.iter().copied());
+    }
+
+    for tx in candidate_txs {
+        collect_single_tx_round1(tx, g0, &mut plan);
+    }
+    for ord in candidate_orders {
+        collect_single_tx_round1(&ord.request, g0, &mut plan);
+        if let Some(ref fee) = ord.fee {
+            collect_single_tx_round1(fee, g0, &mut plan);
+        }
+    }
+    plan
+}
+
+/// Extracts indirect Round-2 keys discovered by inspecting the Round-1 fetched `AppValue` rows
+/// (`GovernanceState` bound member collections & allowed targets, `GovernanceProposal` target
+/// records & deposit refund proposers, `AppCollectionSpec` `DepRecordActive` & module bindings).
+pub fn collect_block_prefetch_round2<'a>(
+    round1_apps: impl IntoIterator<Item = (&'a Hash256, &'a AppValue)>,
+    candidate_txs: &[SignedPasskeyTx],
+    candidate_orders: &[crate::threshold::GatewayOrder],
+    already_planned_apps: &BTreeSet<Hash256>,
+) -> (BTreeSet<Hash256>, BTreeSet<AccountId>) {
+    let mut extra_apps = BTreeSet::new();
+    let mut extra_accounts = BTreeSet::new();
+    let mut member_participants = Vec::new();
+    for tx in candidate_txs
+        .iter()
+        .chain(candidate_orders.iter().map(|o| &o.request))
+    {
+        member_participants.push(tx.sender);
+        if let SystemPrimitivePayload::Qvsp { request } = &tx.payload {
+            if let QvspAction::GovernanceV1 { command } = &request.action {
+                match command.as_ref() {
+                    GovernanceCommand::SetGovernanceMember { member, .. } => {
+                        member_participants.push(*member);
+                    }
+                    GovernanceCommand::RevealGovernanceVote { opening, .. } => {
+                        member_participants.push(opening.voter);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    member_participants.sort_unstable();
+    member_participants.dedup();
+
+    for (_k, val) in round1_apps {
+        match val {
+            AppValue::Collection(col_wire) => {
+                let s = &col_wire.spec;
+                if let Some(ref vg) = s.vetkd_read_guard {
+                    for node in &vg.nodes {
+                        if let GuardNode::DepRecordActive {
+                            expected_ns_owner,
+                            expected_collection_slug,
+                            ..
+                        } = node
+                        {
+                            let owner = expected_ns_owner.as_ref().unwrap_or(&s.ns_owner);
+                            if let Ok(ck) =
+                                app_collection_state_key(owner, expected_collection_slug)
+                            {
+                                if !already_planned_apps.contains(&ck) {
+                                    extra_apps.insert(ck);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(ref b) = s.module {
+                    let cfg_slug_opt = if s.ns_owner.is_gov() {
+                        Some(G2_TABLES[0].to_owned())
+                    } else {
+                        ModuleRole::Config.slug(&b.instance_slug).ok()
+                    };
+                    if let Some(cfg_slug) = cfg_slug_opt {
+                        if let Ok(ck) = app_collection_state_key(&s.ns_owner, &cfg_slug) {
+                            if !already_planned_apps.contains(&ck) {
+                                extra_apps.insert(ck);
+                            }
+                        }
+                        if let Ok(rk) =
+                            app_record_state_key(&s.ns_owner, &cfg_slug, FORMAL_SLOT, CONFIG_KEY)
+                        {
+                            if !already_planned_apps.contains(&rk) {
+                                extra_apps.insert(rk);
+                            }
+                        }
+                    }
+                }
+            }
+            AppValue::Record(rec_wire) => {
+                let r = &rec_wire.record;
+                if let Some(payer) = r.bond_payer {
+                    extra_accounts.insert(payer);
+                }
+                match r.module_role {
+                    Some(ModuleRole::Config) => {
+                        if let Ok(st) = GovernanceState::decode(r) {
+                            if let VoteWeightSource::AppMemberCollection { collection, .. } =
+                                &st.config.weight_source
+                            {
+                                if let Ok(ck) = collection.key() {
+                                    if !already_planned_apps.contains(&ck) {
+                                        extra_apps.insert(ck);
+                                    }
+                                }
+                                for acct in &member_participants {
+                                    if let Ok(mk) =
+                                        collection.record_key(FORMAL_SLOT, acct.as_bytes())
+                                    {
+                                        if !already_planned_apps.contains(&mk) {
+                                            extra_apps.insert(mk);
+                                        }
+                                    }
+                                }
+                            }
+                            for target_col in &st.config.allowed_target_collections {
+                                if let Ok(ck) = target_col.key() {
+                                    if !already_planned_apps.contains(&ck) {
+                                        extra_apps.insert(ck);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(ModuleRole::Proposals) => {
+                        if let Ok(p) = GovernanceProposal::decode(r) {
+                            extra_accounts.insert(p.proposer);
+                            let mut discovered = BTreeSet::new();
+                            add_governance_action_target_keys(
+                                &p.action,
+                                &mut discovered,
+                                &mut extra_accounts,
+                            );
+                            for dk in discovered {
+                                if !already_planned_apps.contains(&dk) {
+                                    extra_apps.insert(dk);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            AppValue::Staged(st_wire) => {
+                extra_accounts.insert(st_wire.candidate.proposer);
+                if let Some(p) = st_wire.candidate.staged_bond_payer {
+                    extra_accounts.insert(p);
+                }
+            }
+        }
+    }
+    (extra_apps, extra_accounts)
+}
+
+impl Chain {
+    /// Enables QMDB-backed paged row cache mode on `self`, clearing full in-RAM `app_rows` and
+    /// `stake_rows` mirrors into a byte-bounded [`PagedChainCache`] (`Task 5.2`).
+    pub fn enable_paged_row_cache(
+        &mut self,
+        total_budget_bytes: usize,
+        strict_audit: bool,
+        panic_on_miss: bool,
+    ) {
+        let mut pc = PagedChainCache::new(total_budget_bytes, strict_audit, panic_on_miss);
+        let old_apps = std::mem::take(&mut self.app_rows);
+        for (k, v) in old_apps.into_map() {
+            pc.seed_app_row(k, v);
+        }
+        let old_stake = std::mem::take(&mut self.stake_rows);
+        for (k, v) in old_stake.into_map() {
+            pc.seed_stake_row(k, v);
+        }
+        self.paged_cache = Some(Box::new(pc));
+    }
+
+    #[inline]
+    pub fn is_paged_mode(&self) -> bool {
+        self.paged_cache.is_some()
+    }
+
+    pub fn paged_cache_used_bytes(&self) -> usize {
+        self.paged_cache.as_ref().map_or(0, |pc| pc.used_bytes())
+    }
+
+    pub fn paged_cache_ref(&self) -> Option<&PagedChainCache> {
+        self.paged_cache.as_deref()
+    }
+
+    pub fn paged_cache_mut(&mut self) -> Option<&mut PagedChainCache> {
+        self.paged_cache.as_deref_mut()
+    }
+
+    /// Returns `(self.app_rows.len(), self.stake_rows.len())` — both are `0` at rest when
+    /// `is_paged_mode() == true`.
+    pub fn resident_unpaged_row_counts(&self) -> (usize, usize) {
+        (self.app_rows.len(), self.stake_rows.len())
+    }
+
+    /// Builds a strict 2-round [`BlockPrefetchContext`] from `self`'s in-memory maps so tests can
+    /// prove 100% static + indirect key coverage (`missed_keys == []`) on any block (`Task 5.1`).
+    pub fn build_in_memory_strict_prefetch_view(
+        &self,
+        proposer_account: AccountId,
+        timestamp_unix_ms: u64,
+        candidate_txs: &[SignedPasskeyTx],
+        candidate_orders: &[crate::threshold::GatewayOrder],
+        panic_on_miss: bool,
+    ) -> BlockPrefetchContext {
+        let mut r1 = collect_block_prefetch_round1(
+            proposer_account,
+            timestamp_unix_ms,
+            self.staking_rewards.g0.as_deref(),
+            None,
+            Some(&self.stake_rows),
+            candidate_txs,
+            candidate_orders,
+        );
+        let mut app_entries: BTreeMap<Hash256, Option<AppValue>> = BTreeMap::new();
+        for &k in &r1.app_keys {
+            app_entries.insert(k, self.app_rows.get(&k).cloned());
+        }
+        let (r2_apps, _r2_accts) = collect_block_prefetch_round2(
+            app_entries
+                .iter()
+                .filter_map(|(k, opt)| opt.as_ref().map(|v| (k, v))),
+            candidate_txs,
+            candidate_orders,
+            &r1.app_keys,
+        );
+        for k in r2_apps {
+            r1.app_keys.insert(k);
+            app_entries.insert(k, self.app_rows.get(&k).cloned());
+        }
+        // A proposal discovered in Round 2 can reference a member collection descriptor whose
+        // record keys are added once the GovernanceState was already seen in Round 1. Run one
+        // quick idempotent fixpoint pass over any newly fetched Round-2 rows as well.
+        let (r3_apps, _) = collect_block_prefetch_round2(
+            app_entries
+                .iter()
+                .filter_map(|(k, opt)| opt.as_ref().map(|v| (k, v))),
+            candidate_txs,
+            candidate_orders,
+            &r1.app_keys,
+        );
+        for k in r3_apps {
+            r1.app_keys.insert(k);
+            app_entries.insert(k, self.app_rows.get(&k).cloned());
+        }
+
+        let mut stake_entries: BTreeMap<StakeKey, Option<StakeRow>> = BTreeMap::new();
+        for &sk in &r1.stake_keys {
+            stake_entries.insert(sk, self.stake_rows.get(&sk).cloned());
+        }
+        BlockPrefetchContext {
+            apps: PrefetchedBacking::new(app_entries, self.app_rows.len(), true, panic_on_miss),
+            stake: PrefetchedBacking::new(
+                stake_entries,
+                self.stake_rows.len(),
+                true,
+                panic_on_miss,
+            ),
+            expired_checkpoints: r1.expired_checkpoints,
+        }
+    }
+}

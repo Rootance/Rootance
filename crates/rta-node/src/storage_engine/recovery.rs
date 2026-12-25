@@ -910,6 +910,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             next_prep_token: 1,
             prepared_batches: BTreeMap::new(),
             speculative_batches: BTreeMap::new(),
+            paged_core_index: None,
         };
         if repair_mtc {
             engine
@@ -1163,5 +1164,301 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         chain.cert_registry.mtc_logs = self.mtc_store.inner().to_frontier_only_clone();
         chain.header_log_frontier = self.header_log.frontier();
         Ok(Some(anchor))
+    }
+
+    pub(super) fn update_paged_core_index(
+        idx: &mut PersistedPagedCoreIndex,
+        height: u64,
+        state_root_arr: [u8; 32],
+        delta: &StateDelta,
+    ) -> Result<(), String> {
+        use rta_core::qvsp::{AppValue, GovernanceProposal, ModuleRole};
+        use rta_core::stake::StakeKey;
+        let app_keys_in_delta: std::collections::BTreeSet<[u8; 32]> =
+            delta.app_rows.keys().copied().collect();
+        let stake_keys_in_delta: std::collections::BTreeSet<[u8; 32]> =
+            delta.stake_rows.keys().map(|sk| sk.state_key()).collect();
+        for (k, opt_v) in delta.to_kv_writes()? {
+            if app_keys_in_delta.contains(&k) || stake_keys_in_delta.contains(&k) {
+                continue;
+            }
+            if opt_v.is_some() {
+                idx.core_keys.insert(ByteArray::new(k));
+            } else {
+                idx.core_keys.remove(&ByteArray::new(k));
+            }
+        }
+        for (&k, opt) in &delta.app_rows {
+            let kb = ByteArray::new(k);
+            match opt {
+                Some(val) => {
+                    idx.live_app_keys.insert(kb);
+                    let is_sealed = matches!(val, AppValue::Record(r)
+                        if r.record.module_role == Some(ModuleRole::Proposals)
+                            && GovernanceProposal::decode(&r.record).ok().is_some_and(|p| p.sealed.is_some()));
+                    if is_sealed {
+                        idx.active_sealed_proposal_keys.insert(kb);
+                    } else {
+                        idx.active_sealed_proposal_keys.remove(&kb);
+                    }
+                }
+                None => {
+                    idx.live_app_keys.remove(&kb);
+                    idx.active_sealed_proposal_keys.remove(&kb);
+                }
+            }
+        }
+        let mut deleg_set: std::collections::BTreeSet<(AccountId, AccountId)> =
+            idx.delegation_stake_keys.iter().copied().collect();
+        let mut cp_set: std::collections::BTreeSet<(u64, u64, rta_core::stake::StakeObject)> =
+            idx.checkpoint_keys.iter().copied().collect();
+        for (&sk, opt) in &delta.stake_rows {
+            match (sk, opt) {
+                (StakeKey::Delegation(d, v), Some(_)) => {
+                    deleg_set.insert((d, v));
+                }
+                (StakeKey::Delegation(d, v), None) => {
+                    deleg_set.remove(&(d, v));
+                }
+                (StakeKey::Checkpoint(w, obj), Some(_)) => {
+                    cp_set.insert((w.instance, w.proposal, obj));
+                }
+                (StakeKey::Checkpoint(w, obj), None) => {
+                    cp_set.remove(&(w.instance, w.proposal, obj));
+                }
+            }
+        }
+        idx.delegation_stake_keys = deleg_set.into_iter().collect();
+        idx.checkpoint_keys = cp_set.into_iter().collect();
+        idx.height = height;
+        idx.state_root = ByteArray::new(state_root_arr);
+        Ok(())
+    }
+
+    /// Restores `Chain` in QMDB-backed paged mode (`Task 5.2`) with resident `app_rows` and
+    /// `stake_rows` kept at `0` rows and hot memory bounded by `cache_budget_bytes`.
+    ///
+    /// Returns `(commit_anchor, used_fast_index)`. When a matching [`PersistedPagedCoreIndex`] is
+    /// already present in `HeadMeta`, skips `StateDb::stream_range(..)` over millions of
+    /// `APPC/APPR/STKE/STKCP` rows and restores only core consensus keys in milliseconds.
+    pub async fn restore_chain_paged(
+        &mut self,
+        chain: &mut Chain,
+        cache_budget_bytes: usize,
+        strict_audit: bool,
+        panic_on_miss: bool,
+    ) -> Result<(Option<CommitAnchor>, bool), String> {
+        use rta_core::chain_kernel::paged_cache::PagedChainCache;
+        use rta_core::qvsp::{AppValue, GovernanceProposal, ModuleRole};
+        use rta_core::stake::{StakeKey, WindowId};
+
+        if self
+            .try_head_meta_ref()?
+            .get(&U64::new(META_PREFIX_G0, 0))
+            .is_some()
+        {
+            return Err("validator keys required to restore a G0 approval".into());
+        }
+        let Some(anchor) = self.commit_anchor.clone() else {
+            return Ok((None, false));
+        };
+        if anchor.height == 0 && self.try_db_ref()?.is_empty() {
+            return Ok((None, false));
+        }
+        let static_anchor = self
+            .genesis_static_anchor()?
+            .ok_or("corrupt store: CommitAnchor exists without GenesisStaticAnchor in HeadMeta")?;
+
+        let saved_idx: Option<PersistedPagedCoreIndex> = self
+            .try_head_meta_ref()?
+            .get(&meta_paged_index_key())
+            .and_then(|raw| cbor2::from_slice(raw).ok())
+            .filter(|idx: &PersistedPagedCoreIndex| {
+                idx.height == anchor.height && idx.state_root == anchor.state_root
+            });
+
+        let used_fast_index = saved_idx.is_some();
+        if let Some(idx) = saved_idx {
+            let db = self.try_db_ref()?;
+            let mut pc = PagedChainCache::new(cache_budget_bytes, strict_audit, panic_on_miss);
+            pc.live_app_keys = idx.live_app_keys.iter().map(|b| **b).collect();
+            pc.total_app_rows = pc.live_app_keys.len();
+            for &(d, v) in &idx.delegation_stake_keys {
+                pc.live_stake_keys.insert(StakeKey::Delegation(d, v));
+            }
+            for &(inst, prop, obj) in &idx.checkpoint_keys {
+                let ck = StakeKey::Checkpoint(
+                    WindowId {
+                        instance: inst,
+                        proposal: prop,
+                    },
+                    obj,
+                );
+                pc.live_stake_keys.insert(ck);
+                pc.checkpoint_keys.insert(ck);
+            }
+            pc.total_stake_rows = pc.live_stake_keys.len();
+            for kb in &idx.active_sealed_proposal_keys {
+                let raw = db
+                    .get(&FixedBytes::new(**kb))
+                    .await
+                    .map_err(|e| format!("StateDb fast-index sealed proposal get failed: {e}"))?
+                    .ok_or("corrupt PersistedPagedCoreIndex: missing sealed proposal key")?;
+                let DecodedStateEntry::App(val) = decode_state_db_entry(kb, &raw)? else {
+                    return Err("corrupt PersistedPagedCoreIndex: non-App entry under sealed key".into());
+                };
+                pc.active_sealed_proposals.insert(**kb, val);
+            }
+            let mut core_entries = Vec::with_capacity(idx.core_keys.len());
+            for kb in &idx.core_keys {
+                let raw = db
+                    .get(&FixedBytes::new(**kb))
+                    .await
+                    .map_err(|e| format!("StateDb fast-index core get failed: {e}"))?
+                    .ok_or("corrupt PersistedPagedCoreIndex: missing core key")?;
+                core_entries.push((**kb, raw));
+            }
+            chain.restore_from_state_entries_paged(
+                &static_anchor,
+                *anchor.header_hash,
+                core_entries,
+                pc,
+            )?;
+            self.paged_core_index = Some(idx);
+        } else {
+            let mut pc = PagedChainCache::new(cache_budget_bytes, strict_audit, panic_on_miss);
+            let mut core_entries = Vec::new();
+            let mut built_idx = PersistedPagedCoreIndex {
+                height: anchor.height,
+                state_root: anchor.state_root,
+                ..Default::default()
+            };
+            {
+                let db = self.try_db_ref()?;
+                let stream = db.stream_range(..);
+                pin_mut!(stream);
+                while let Some(item) = stream.next().await {
+                    let (k, v) = item.map_err(|e| format!("StateDb stream_range failed: {e}"))?;
+                    let key_arr: [u8; 32] = k
+                        .as_ref()
+                        .try_into()
+                        .map_err(|_| "StateDb key is not 32 bytes".to_string())?;
+                    match decode_state_db_entry(&key_arr, &v)? {
+                        DecodedStateEntry::App(val) => {
+                            let ak = val.key()?;
+                            built_idx.live_app_keys.insert(ByteArray::new(ak));
+                            if matches!(&val, AppValue::Record(r)
+                                if r.record.module_role == Some(ModuleRole::Proposals)
+                                    && GovernanceProposal::decode(&r.record).ok().is_some_and(|p| p.sealed.is_some()))
+                            {
+                                built_idx.active_sealed_proposal_keys.insert(ByteArray::new(ak));
+                            }
+                            pc.seed_app_row(ak, val);
+                        }
+                        DecodedStateEntry::Stake(row) => {
+                            let sk = row.key();
+                            match sk {
+                                StakeKey::Delegation(d, v) => {
+                                    built_idx.delegation_stake_keys.push((d, v));
+                                }
+                                StakeKey::Checkpoint(w, obj) => {
+                                    built_idx.checkpoint_keys.push((w.instance, w.proposal, obj));
+                                }
+                            }
+                            pc.seed_stake_row(sk, row);
+                        }
+                        _ => {
+                            built_idx.core_keys.insert(ByteArray::new(key_arr));
+                            core_entries.push((key_arr, v));
+                        }
+                    }
+                }
+            }
+            built_idx.delegation_stake_keys.sort();
+            built_idx.checkpoint_keys.sort();
+            chain.restore_from_state_entries_paged(
+                &static_anchor,
+                *anchor.header_hash,
+                core_entries,
+                pc,
+            )?;
+            let idx_bytes = cbor2::to_canonical_vec(&built_idx)
+                .map_err(|e| format!("encode PersistedPagedCoreIndex: {e}"))?;
+            let mut meta = self.take_head_meta()?;
+            meta.put(meta_paged_index_key(), idx_bytes);
+            self.head_meta = Some(meta);
+            self.head_dirty = true;
+            self.flush_head().await?;
+            self.paged_core_index = Some(built_idx);
+        }
+
+        // Restore hot beacon witnesses (same as `restore_with_plan`).
+        let heights: std::collections::BTreeSet<_> = chain
+            .beacon_buffer
+            .values()
+            .map(|r| r.committed_height)
+            .collect();
+        for h in heights {
+            let rec = self
+                .get_block_record(h)
+                .await?
+                .ok_or("missing beacon commitment block")?;
+            let block: crate::consensus_node::SimplexBlock =
+                cbor2::from_slice(&rec.simplex_block).map_err(|e| e.to_string())?;
+            for op in &block.canonical_sys_ops {
+                if let rta_core::block::CanonicalSysOpEntry::Standard {
+                    op:
+                        rta_core::system_ops::SystemOp::SubmitEphemeralBeaconSeed {
+                            round,
+                            account,
+                            ephemeral_ciphertext,
+                        },
+                } = op
+                {
+                    if let Some(seed) = chain.beacon_buffer.get_mut(&(*round, *account)) {
+                        seed.restore_ephemeral_witness(ephemeral_ciphertext)?;
+                    }
+                }
+            }
+            if let Some(w) = &block.detached_witnesses {
+                for (op, witness) in block.canonical_sys_ops.iter().zip(&w.sysop_witnesses) {
+                    if let rta_core::block::CanonicalSysOpEntry::SubmitBeaconSeed {
+                        round,
+                        account,
+                        ..
+                    } = op
+                    {
+                        if let Some(seed) = chain.beacon_buffer.get_mut(&(*round, *account)) {
+                            let rta_core::block::SysOpWitnessEntry::BeaconSeed { ciphertext } =
+                                witness
+                            else {
+                                return Err("missing system seed witness".into());
+                            };
+                            seed.restore_witness(ciphertext)?;
+                        }
+                    }
+                }
+                for (tx, witness) in block.canonical_txs.iter().zip(&w.tx_witnesses) {
+                    if let rta_core::block::CanonicalTxPayload::SubmitBeaconSeed {
+                        beacon_round, ..
+                    } = tx.payload
+                    {
+                        if let Some(seed) =
+                            chain.beacon_buffer.get_mut(&(beacon_round, tx.sender))
+                        {
+                            seed.restore_witness(
+                                witness
+                                    .beacon_seed
+                                    .as_ref()
+                                    .ok_or("missing tx seed witness")?,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        chain.cert_registry.mtc_logs = self.mtc_store.inner().to_frontier_only_clone();
+        chain.header_log_frontier = self.header_log.frontier();
+        Ok((Some(anchor), used_fast_index))
     }
 }

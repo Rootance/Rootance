@@ -158,6 +158,21 @@ pub struct ChainLedgerSnapshot {
     pub governed_dacme: Option<crate::qvsp::DacmeRoster>,
 }
 
+impl ChainLedgerSnapshot {
+    /// Configures the initial 1-hour window Gas target (`target_gas_per_window`) on an unsealed
+    /// genesis snapshot (`R-02`), checking that `24 * target` fits within `u64` overhang arithmetic.
+    pub fn set_target_gas_per_window(&mut self, target: u64) -> Result<(), String> {
+        if self.height != 0 || *self.last_block_header_hash != [0; 32] || !self.block_summaries.is_empty() {
+            return Err("target_gas_per_window can only be configured on unsealed genesis".into());
+        }
+        if target == 0 || target.checked_mul(GAS_OVERHANG_BUFFER_WINDOWS).is_none() {
+            return Err("invalid target_gas_per_window".into());
+        }
+        self.gas_rate.target_gas_per_window = target;
+        Ok(())
+    }
+}
+
 impl Chain {
     /// Fallible canonical ledger snapshot export propagating `MtcDualTrackTiledStore` errors (`MT-01`).
     pub fn try_export_ledger_snapshot(&self) -> Result<ChainLedgerSnapshot, String> {
@@ -210,7 +225,7 @@ impl Chain {
             total_gas_supply: self.total_gas_supply,
             cumulative_gas_minted: self.cumulative_gas_minted,
             cumulative_gas_consumed: self.cumulative_gas_consumed,
-            gas_rate: self.gas_rate.clone(),
+            gas_rate: self.gas_rate,
             emission_ema: self.emission_ema.clone(),
             reserve_rate_votes: self
                 .reserve_rate_votes
@@ -295,6 +310,33 @@ impl Chain {
         &mut self,
         snap: ChainLedgerSnapshot,
         prebuilt_smt: Option<CertRegistryLedger>,
+    ) -> Result<(), String> {
+        self.restore_ledger_snapshot_inner_with_predecoded(snap, prebuilt_smt, None, None)
+    }
+
+    pub(super) fn restore_ledger_snapshot_inner_with_predecoded(
+        &mut self,
+        snap: ChainLedgerSnapshot,
+        prebuilt_smt: Option<CertRegistryLedger>,
+        predecoded_stake: Option<Vec<StakeRow>>,
+        predecoded_apps: Option<Vec<crate::qvsp::AppValue>>,
+    ) -> Result<(), String> {
+        self.restore_ledger_snapshot_inner_full_or_paged(
+            snap,
+            prebuilt_smt,
+            predecoded_stake,
+            predecoded_apps,
+            false,
+        )
+    }
+
+    pub(super) fn restore_ledger_snapshot_inner_full_or_paged(
+        &mut self,
+        snap: ChainLedgerSnapshot,
+        prebuilt_smt: Option<CertRegistryLedger>,
+        predecoded_stake: Option<Vec<StakeRow>>,
+        predecoded_apps: Option<Vec<crate::qvsp::AppValue>>,
+        skip_paged_rows_validation: bool,
     ) -> Result<(), String> {
         snap.threshold_accounting
             .validate(self.vetkd_mpk.master_key_id()?)?;
@@ -732,16 +774,28 @@ impl Chain {
             })
             .ok_or("corrupt snapshot: gas balance sum overflow")?;
         crate::qvsp::check_roster(snap.qvsp, snap.governed_dacme.as_ref())?;
-        let stake_rows = snap.validate_g0()?;
-        let app_rows = crate::qvsp::restore_rows(
-            &snap.app_rows,
-            &snap.accounts,
-            snap.qvsp,
-            snap.height,
-            snap.last_block_timestamp_ms,
-            snap.total_gas_supply,
-        )?;
-        crate::qvsp::governance_restore(&snap, &app_rows, &stake_rows)?;
+        let (stake_rows, app_rows) = if skip_paged_rows_validation {
+            if let Some(ref h) = snap.staking_rewards.g0 {
+                h.validate(snap.height, snap.last_block_timestamp_ms)?;
+            }
+            if let Some(q) = snap.qvsp {
+                q.validate(snap.height, snap.total_gas_supply)?;
+            }
+            (BTreeMap::new(), BTreeMap::new())
+        } else {
+            let sr = snap.validate_g0_with_predecoded(predecoded_stake)?;
+            let ar = crate::qvsp::restore_rows_with_predecoded(
+                &snap.app_rows,
+                predecoded_apps,
+                &snap.accounts,
+                snap.qvsp,
+                snap.height,
+                snap.last_block_timestamp_ms,
+                snap.total_gas_supply,
+            )?;
+            crate::qvsp::governance_restore(&snap, &ar, &sr)?;
+            (sr, ar)
+        };
         let storage_bonds = snap
             .qvsp
             .map(|q| q.locked_gas_supply())
@@ -828,8 +882,8 @@ impl Chain {
         }
         self.qvsp = snap.qvsp;
         self.g0_cutover = snap.g0_cutover;
-        self.stake_rows = stake_rows;
-        self.app_rows = app_rows;
+        self.stake_rows = stake_rows.into();
+        self.app_rows = app_rows.into();
         self.cumulative_gas_minted = snap.cumulative_gas_minted;
         self.cumulative_gas_consumed = snap.cumulative_gas_consumed;
         self.cumulative_gas_refunded = snap.cumulative_gas_refunded;

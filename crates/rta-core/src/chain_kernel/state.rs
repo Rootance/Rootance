@@ -16,6 +16,8 @@ pub(super) struct StateTreeCache {
 
 #[derive(Default)]
 struct TrackedCursors {
+    stake_rows: u64,
+    app_rows: u64,
     accounts: u64,
     records: u64,
     revocation_dates: u64,
@@ -26,6 +28,8 @@ struct TrackedCursors {
 }
 
 struct TrackedKeys {
+    stake_rows: BTreeSet<StakeKey>,
+    app_rows: BTreeSet<Hash256>,
     accounts: BTreeSet<AccountId>,
     certs: BTreeSet<Hash256>,
     identities: BTreeSet<String>,
@@ -82,10 +86,6 @@ impl Chain {
     pub fn export_global_economics_state(&self) -> GlobalEconomicsState {
         GlobalEconomicsState {
             g0: self.staking_rewards.g0.clone(),
-            governed_dacme: self
-                .qvsp
-                .and_then(|q| q.protocol?.dacme_digest)
-                .map(|_| crate::qvsp::dacme_wire(&self.dacme_attestor_pks)),
             qvsp: self.qvsp,
             height: self.height,
             last_block_timestamp_ms: self.last_block_timestamp_ms,
@@ -96,7 +96,7 @@ impl Chain {
             cumulative_gas_minted: self.cumulative_gas_minted,
             cumulative_gas_consumed: self.cumulative_gas_consumed,
             cumulative_gas_refunded: self.cumulative_gas_refunded,
-            gas_rate: self.gas_rate.clone(),
+            gas_rate: self.gas_rate,
             emission_ema: self.emission_ema.clone(),
             validator_reward_carry_uqtn: self.staking_rewards.validator_carry_uqtn,
             signer_reward_carry_uqtn: self.staking_rewards.signer_carry_uqtn,
@@ -129,6 +129,8 @@ impl Chain {
         let mut delta = self.export_untracked_state_delta();
         self.export_tracked_rows(
             &TrackedKeys {
+                stake_rows: self.stake_rows.keys().copied().collect(),
+                app_rows: self.app_rows.keys().copied().collect(),
                 accounts: self.accounts.keys().copied().collect(),
                 certs: self.cert_registry.records.keys().copied().collect(),
                 identities: self.identity_registry.keys().cloned().collect(),
@@ -144,6 +146,12 @@ impl Chain {
     /// express a missing row, so the caller handles removed certificates.
     fn export_tracked_rows(&self, keys: &TrackedKeys, delta: &mut StateDelta) {
         let certs = &self.cert_registry;
+        for k in &keys.stake_rows {
+            delta.stake_rows.insert(*k, self.stake_rows.get(k).cloned());
+        }
+        for k in &keys.app_rows {
+            delta.app_rows.insert(*k, self.app_rows.get(k).cloned());
+        }
         for id in &keys.accounts {
             delta.accounts.insert(*id, self.accounts.get(id).cloned());
         }
@@ -180,16 +188,12 @@ impl Chain {
     fn export_untracked_state_delta(&self) -> StateDelta {
         StateDelta {
             global_economics: self.export_global_economics_state(),
-            stake_rows: self
-                .stake_rows
-                .iter()
-                .map(|(k, r)| (*k, Some(r.clone())))
-                .collect(),
-            app_rows: self
-                .app_rows
-                .iter()
-                .map(|(k, v)| (*k, Some(v.clone())))
-                .collect(),
+            governed_dacme: self
+                .qvsp
+                .and_then(|q| q.protocol?.dacme_digest)
+                .map(|_| Some(crate::qvsp::dacme_wire(&self.dacme_attestor_pks))),
+            stake_rows: BTreeMap::new(),
+            app_rows: BTreeMap::new(),
             accounts: BTreeMap::new(),
             delegations: self
                 .delegations
@@ -315,6 +319,8 @@ impl Chain {
         let certs = &self.cert_registry;
         let c = &mut cache.cursors;
         // Take the changes of every map, so that all cursors are current whatever happens next.
+        let stake_rows = self.stake_rows.take_changes(&mut c.stake_rows);
+        let app_rows = self.app_rows.take_changes(&mut c.app_rows);
         let accounts = self.accounts.take_changes(&mut c.accounts);
         let records = certs.records.take_changes(&mut c.records);
         let dates = certs.revocation_dates.take_changes(&mut c.revocation_dates);
@@ -326,6 +332,8 @@ impl Chain {
         let delta = self.export_untracked_state_delta();
         let untracked = active_rows(&delta)?;
         let (
+            Some(stake_rows),
+            Some(app_rows),
             Some(accounts),
             Some(mut certs_changed),
             Some(dates),
@@ -333,7 +341,17 @@ impl Chain {
             Some(identities),
             Some(beacon_entries),
             Some(receipts),
-        ) = (accounts, records, dates, owners, identities, beacon_entries, receipts)
+        ) = (
+            stake_rows,
+            app_rows,
+            accounts,
+            records,
+            dates,
+            owners,
+            identities,
+            beacon_entries,
+            receipts,
+        )
         else {
             cache.tree = self.build_standalone_v8_kv_map()?.into_iter().collect();
             cache.untracked = untracked;
@@ -376,6 +394,8 @@ impl Chain {
         }
         cache.untracked = untracked;
         let keys = TrackedKeys {
+            stake_rows,
+            app_rows,
             accounts,
             certs: certs_changed,
             identities,
@@ -385,7 +405,20 @@ impl Chain {
         let mut changed = StateDelta::empty(delta.global_economics);
         self.export_tracked_rows(&keys, &mut changed);
         for (key, value) in changed.to_kv_writes()? {
-            cache.tree.write(key, value);
+            match value {
+                Some(bytes) => {
+                    cache.tree.insert(key, bytes);
+                }
+                None => {
+                    // During G0 cutover rollback, removing `StakeKey::Edge` shares `deleg_state_key`
+                    // with the restored legacy `delegations` entry in `cache.untracked`.
+                    if let Some(untracked_val) = cache.untracked.get(&key) {
+                        cache.tree.insert(key, untracked_val.clone());
+                    } else {
+                        cache.tree.remove(&key);
+                    }
+                }
+            }
         }
         Ok(cache)
     }
@@ -481,6 +514,36 @@ impl Chain {
         head_header_hash: Hash256,
         entries: impl IntoIterator<Item = (Hash256, Vec<u8>)>,
     ) -> Result<(), String> {
+        self.restore_from_state_entries_inner(anchor, head_header_hash, entries, None)
+    }
+
+    /// Reconstructs `Chain` in QMDB-backed paged mode (`Task 5.2`): keeps `self.app_rows` and
+    /// `self.stake_rows` at `0` resident rows in RAM while storing hot entries and compact
+    /// indices inside `paged_cache`.
+    #[inline(never)]
+    pub fn restore_from_state_entries_paged(
+        &mut self,
+        anchor: &GenesisStaticAnchor,
+        head_header_hash: Hash256,
+        entries: impl IntoIterator<Item = (Hash256, Vec<u8>)>,
+        paged_cache: paged_cache::PagedChainCache,
+    ) -> Result<(), String> {
+        self.restore_from_state_entries_inner(
+            anchor,
+            head_header_hash,
+            entries,
+            Some(paged_cache),
+        )
+    }
+
+    #[inline(never)]
+    fn restore_from_state_entries_inner(
+        &mut self,
+        anchor: &GenesisStaticAnchor,
+        head_header_hash: Hash256,
+        entries: impl IntoIterator<Item = (Hash256, Vec<u8>)>,
+        mut paged_cache_opt: Option<paged_cache::PagedChainCache>,
+    ) -> Result<(), String> {
         if let Some(expected_pk_sha) = anchor.ica_transcript_pk_sha256 {
             let actual_pk_sha: Hash256 =
                 <Sha256 as sha2::Digest>::digest(&self.ica_transcript.pk_bytes).into();
@@ -517,8 +580,9 @@ impl Chain {
         let mut beacon_entries: Vec<BeaconNamespaceEntry> = Vec::new();
         let mut vetkd_masters: Vec<VetKdMasterRecord> = Vec::new();
         let mut vetkd_directory: Option<VetKdDirectorySummary> = None;
-        let mut stake_rows = Vec::new();
-        let mut app_rows = Vec::new();
+        let mut governed_dacme: Option<crate::qvsp::DacmeRoster> = None;
+        let mut predecoded_stake: Vec<StakeRow> = Vec::new();
+        let mut predecoded_apps: Vec<crate::qvsp::AppValue> = Vec::new();
 
         let mut extra_budgets: BTreeMap<Hash256, crate::pq_vetkd::lifecycle::MasterBudget> =
             BTreeMap::new();
@@ -542,8 +606,26 @@ impl Chain {
                         return Err("corrupt StateDb: duplicate GLOBAL record".into());
                     }
                 }
-                DecodedStateEntry::Stake(_) => stake_rows.push(ByteBuf::from(raw)),
-                DecodedStateEntry::App(_) => app_rows.push(ByteBuf::from(raw)),
+                DecodedStateEntry::GovernedDacme(d) => {
+                    if governed_dacme.replace(d).is_some() {
+                        return Err("corrupt StateDb: duplicate DACME roster".into());
+                    }
+                }
+                DecodedStateEntry::Stake(row) => {
+                    if let Some(ref mut pc) = paged_cache_opt {
+                        pc.seed_stake_row(row.key(), row);
+                    } else {
+                        predecoded_stake.push(row);
+                    }
+                }
+                DecodedStateEntry::App(val) => {
+                    let k = val.key()?;
+                    if let Some(ref mut pc) = paged_cache_opt {
+                        pc.seed_app_row(k, val);
+                    } else {
+                        predecoded_apps.push(val);
+                    }
+                }
                 DecodedStateEntry::Account(acct) => accounts.push(acct),
                 DecodedStateEntry::Delegation {
                     delegator,
@@ -657,10 +739,10 @@ impl Chain {
         };
         let synthetic = ChainLedgerSnapshot {
             g0_cutover: anchor.g0_cutover.clone(),
-            stake_rows,
-            governed_dacme: g.governed_dacme,
+            stake_rows: Vec::new(),
+            governed_dacme,
             qvsp: g.qvsp,
-            app_rows,
+            app_rows: Vec::new(),
             chain_id: anchor.chain_id.clone(),
             height: g.height,
             total_liquid_and_locked_supply_uqtn: g.total_liquid_and_locked_supply_uqtn,
@@ -718,7 +800,14 @@ impl Chain {
             vetkd_masters,
             vetkd_directory,
         };
-        if let Err(e) = self.restore_ledger_snapshot_inner(synthetic, Some(rebuilt_smt)) {
+        let is_paged = paged_cache_opt.is_some();
+        if let Err(e) = self.restore_ledger_snapshot_inner_full_or_paged(
+            synthetic,
+            Some(rebuilt_smt),
+            (!is_paged).then_some(predecoded_stake),
+            (!is_paged).then_some(predecoded_apps),
+            is_paged,
+        ) {
             (
                 self.validator_pool_account,
                 self.signer_pool_account,
@@ -728,6 +817,7 @@ impl Chain {
             ) = prev_pools;
             return Err(e);
         }
+        self.paged_cache = paged_cache_opt.map(Box::new);
         self.ica_dn = anchor.ica_dn();
         self.ica_ski = anchor.ica_ski.into_array();
         self.root_cert_der = anchor.root_cert_der.to_vec();
@@ -867,8 +957,15 @@ impl Chain {
             .then(|| self.vetkd_directory.clone())
             .flatten();
 
+        let governed_dacme = dirty.governed_dacme_dirty.then(|| {
+            self.qvsp
+                .and_then(|q| q.protocol?.dacme_digest)
+                .map(|_| crate::qvsp::dacme_wire(&self.dacme_attestor_pks))
+        });
+
         StateDelta {
             global_economics: self.export_global_economics_state(),
+            governed_dacme,
             stake_rows: dirty
                 .stake_rows
                 .into_iter()

@@ -158,6 +158,7 @@ impl Execution<'_, '_> {
         g: G2Schedule,
         q: &mut QvspEconomics,
         ctx: &GovernanceContext<'_, '_>,
+        config: &mut AppCollectionSpec,
         p: &GovernanceProposal,
         writes: &mut Writes,
         effects: &mut Effects,
@@ -180,10 +181,11 @@ impl Execution<'_, '_> {
                 }
                 if let Some(n) = *target_gas_per_window {
                     if n == 0
-                        || u128::from(n.abs_diff(ctx.gas_target)) * 4 > u128::from(ctx.gas_target)
-                        || n.checked_mul(2).is_none()
+                        || u128::from(n) * 2 < u128::from(ctx.gas_target)
+                        || u128::from(n) > u128::from(ctx.gas_target) * 2
+                        || n.checked_mul(24).is_none()
                     {
-                        return Err("Gas target adjustment exceeds 25 percent".into());
+                        return Err("Gas target adjustment outside [50%, 200%] envelope".into());
                     }
                     effects.protocol.target_gas = Some(n);
                 }
@@ -319,6 +321,11 @@ impl Execution<'_, '_> {
                     if policy.veto.is_some() || policy.vetkd_read_guard.is_some() {
                         return Err("invalid bulletin policy".into());
                     }
+                    let old_bond = match self.rows.get(&k) {
+                        Some(AppValue::Collection(c)) => c.spec.total_bond()?,
+                        None => 0,
+                        _ => return Err("invalid bulletin descriptor".into()),
+                    };
                     let mut s = if target.expected_instance_id == 0
                         && target.expected_policy_seq == 0
                         && !self.rows.contains_key(&k)
@@ -345,8 +352,23 @@ impl Execution<'_, '_> {
                     };
                     s.write_guard = policy.write.clone();
                     s.revoke_or_delete_guard = policy.revoke_or_delete.clone();
-                    // The executor must be the sponsor for any additional lock.
-                    descriptor(writes, s)?;
+                    let value = AppValue::Collection(AppCollectionValueWire::new(s)).priced()?;
+                    let AppValue::Collection(priced) = &value else {
+                        unreachable!()
+                    };
+                    let new_bond = priced.spec.total_bond()?;
+                    if new_bond > old_bond {
+                        let need = new_bond - old_bond;
+                        config.vault_bond_gas = config
+                            .vault_bond_gas
+                            .checked_sub(need)
+                            .ok_or("insufficient system config vault for bulletin descriptor")?;
+                    } else if old_bond > new_bond {
+                        config.vault_bond_gas = add(config.vault_bond_gas, old_bond - new_bond)?;
+                    }
+                    if writes.insert(k, Some(value)).is_some() {
+                        return Err("conflicting module descriptors".into());
+                    }
                 } else {
                     let s = collection(self.rows, target)?;
                     if s.active_record_count != 0
@@ -355,6 +377,7 @@ impl Execution<'_, '_> {
                     {
                         return Err("nonempty authority table".into());
                     }
+                    config.vault_bond_gas = add(config.vault_bond_gas, s.total_bond()?)?;
                     writes.insert(k, None);
                 }
             }
@@ -460,11 +483,13 @@ impl Execution<'_, '_> {
         };
         self.prepare_seal(q, ctx, &mut p, false)?;
         let mut preview = q;
+        let mut preview_config = collection(self.rows, &g.config())?.clone();
         let mut writes = Writes::new();
         self.dispatch_system(
             g,
             &mut preview,
             ctx,
+            &mut preview_config,
             &p,
             &mut writes,
             &mut Effects::default(),
@@ -475,7 +500,7 @@ impl Execution<'_, '_> {
                 c.spec.check_rp_guards(q.q4_at(self.pos.height))?;
             }
         }
-        ctx.open(&mut p)?;
+        ctx.open(&mut p, true)?;
         if p.tally.quorum_denominator == 0 {
             return Err("no mature protocol electorate".into());
         }
@@ -490,6 +515,7 @@ impl Execution<'_, '_> {
         g: G2Schedule,
         q: &mut QvspEconomics,
         ctx: &GovernanceContext<'_, '_>,
+        config: &mut AppCollectionSpec,
         state: &mut GovernanceState,
         p: &mut GovernanceProposal,
         writes: &mut Writes,
@@ -523,7 +549,7 @@ impl Execution<'_, '_> {
         } else if a.needs_endorsement() && ctrl.review != ComplianceReview::Endorsed {
             p.status = GOV_REJECTED;
         } else {
-            self.dispatch_system(g, q, ctx, p, writes, effects, false)?;
+            self.dispatch_system(g, q, ctx, config, p, writes, effects, false)?;
             if let SystemGovAction::UpdateDacmeOrBeaconRoster {
                 next_dacme_attestor_pks_digest: Some(_),
                 roster_grant_ttl_ms,
@@ -686,9 +712,16 @@ impl Execution<'_, '_> {
                                 ComplianceReview::Vetoed
                             };
                         }
-                        Cmd::ExecuteGovernanceProposal { .. } => {
-                            self.execute_protocol(g, q, &ctx, &mut state, &mut p, writes, effects)?
-                        }
+                        Cmd::ExecuteGovernanceProposal { .. } => self.execute_protocol(
+                            g,
+                            q,
+                            &ctx,
+                            &mut config,
+                            &mut state,
+                            &mut p,
+                            writes,
+                            effects,
+                        )?,
                         Cmd::CompleteDacmeRosterUpdate { roster_pks, .. } => {
                             let SystemGovAction::UpdateDacmeOrBeaconRoster {
                                 next_dacme_attestor_pks_digest: Some(d),
@@ -754,7 +787,7 @@ impl Execution<'_, '_> {
             Some(p.proposer),
         )?;
         descriptor(writes, proposals)?;
-        self.settle_seal(q, &p, was_reserved, effects)?;
+        self.settle_seal(q, &mut state, &p, was_reserved, true, effects)?;
         if matches!(
             cmd,
             Cmd::SubmitGovernanceProposal { .. }

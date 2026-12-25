@@ -1456,7 +1456,6 @@ mod tests {
         use rta_core::threshold::{Accounting, MasterUsage, MASTER_LIMIT};
 
         let mut g = GlobalEconomicsState {
-            governed_dacme: None,
             height: 10,
             last_block_timestamp_ms: 20_000,
             total_liquid_and_locked_supply_uqtn: 0,

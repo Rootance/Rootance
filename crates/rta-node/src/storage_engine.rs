@@ -94,7 +94,7 @@ use rta_core::{
     },
 };
 use serde_bytes::{ByteArray, ByteBuf};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
@@ -133,6 +133,31 @@ const META_PREFIX_MTC_AUX: u8 = 3;
 const META_PREFIX_LANDMARK: u8 = 4;
 const META_PREFIX_G0: u8 = 5;
 const META_PREFIX_PENDING_MTC: u8 = 6;
+const META_PREFIX_PAGED_INDEX: u8 = 7;
+
+fn meta_paged_index_key() -> U64 {
+    U64::new(META_PREFIX_PAGED_INDEX, 0)
+}
+
+/// Compact `HeadMeta` index of core non-paged `StateDb` keys plus active QVSP/G0 key sets
+/// (`Task 5.2`: enables sub-second cold restarts without streaming millions of `APPC/APPR/STKE` rows).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Cbor)]
+struct PersistedPagedCoreIndex {
+    #[cbor(key = 1)]
+    height: u64,
+    #[cbor(key = 2)]
+    state_root: ByteArray<32>,
+    #[cbor(key = 3)]
+    core_keys: BTreeSet<ByteArray<32>>,
+    #[cbor(key = 4)]
+    live_app_keys: BTreeSet<ByteArray<32>>,
+    #[cbor(key = 5)]
+    delegation_stake_keys: Vec<(AccountId, AccountId)>,
+    #[cbor(key = 6)]
+    checkpoint_keys: Vec<(u64, u64, rta_core::stake::StakeObject)>,
+    #[cbor(key = 7)]
+    active_sealed_proposal_keys: BTreeSet<ByteArray<32>>,
+}
 
 fn meta_pending_mtc_key() -> U64 {
     U64::new(META_PREFIX_PENDING_MTC, 0)
@@ -1086,6 +1111,7 @@ pub struct StorageEngine<E: StorageContext + Spawner + Supervisor, S: Strategy =
     next_prep_token: u64,
     prepared_batches: BTreeMap<u64, PreparedSpeculativeBatch<S>>,
     speculative_batches: BTreeMap<[u8; 32], RegisteredSpeculativeBatch<S>>,
+    paged_core_index: Option<PersistedPagedCoreIndex>,
 }
 
 mod commit;

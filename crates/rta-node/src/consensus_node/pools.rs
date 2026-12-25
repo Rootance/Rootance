@@ -14,12 +14,20 @@ pub const MAX_MEMPOOL_BYTES_PER_SENDER: usize = crate::validator_rpc::MAX_TX_CBO
 /// Most bytes of finalized blocks kept in memory: at least the 32 newest, even if all are full.
 pub const MAX_FINALIZED_LOG_BYTES: usize = 256 * 1024 * 1024;
 
+/// Bounded per-account 0-Gas rejection cooldown entries (`S-03`).
+pub(super) const MAX_ZERO_GAS_COOLDOWN_ACCOUNTS: usize = 4_096;
+/// Blocks during which a sender whose 0-Gas tx permanently failed on finalized tip is barred from
+/// submitting new 0-Gas transactions (`S-03`; paid transactions remain unaffected).
+pub(super) const ZERO_GAS_REJECT_COOLDOWN_BLOCKS: u64 = 5;
+
 /// Pending transactions in arrival order.
 #[derive(Default)]
 pub(crate) struct Mempool {
     entries: VecDeque<MempoolTxEntry>,
     bytes: usize,
     bytes_by_sender: BTreeMap<AccountId, usize>,
+    pub(super) reveal_ballots: BTreeMap<([u8; 32], u64), [u8; 32]>,
+    pub(super) zero_gas_cooldown_until: BTreeMap<AccountId, u64>,
 }
 
 impl std::ops::Deref for Mempool {
@@ -37,8 +45,18 @@ impl ConsensusState {
         entry: MempoolTxEntry,
         broadcast: bool,
     ) -> Result<(), &'static str> {
+        let cur_height = self.canonical_chain.height;
         let pool = &mut self.mempool;
         let sender = entry.tx.sender;
+        if entry.tx.payload.is_zero_gas()
+            && pool
+                .zero_gas_cooldown_until
+                .get(&sender)
+                .is_some_and(|&until| cur_height < until)
+        {
+            return Err("MEMPOOL_ZERO_GAS_COOLDOWN");
+        }
+        let reveal_ballot = entry.tx.payload.governance_reveal_ballot_id();
         if entry.wire_cost > MAX_MEMPOOL_BYTES_PER_SENDER {
             return Err("MEMPOOL_SENDER_FULL");
         }
@@ -74,10 +92,20 @@ impl ConsensusState {
                 }
             }
         }
+        if let Some(ballot_id) = reveal_ballot {
+            if pool
+                .reveal_ballots
+                .get(&ballot_id)
+                .is_some_and(|existing| !evicted.contains(existing))
+            {
+                return Err("MEMPOOL_DUPLICATE_REVEAL");
+            }
+        }
         if pool.len() - evicted.len() >= MAX_MEMPOOL_TXS || bytes > MAX_MEMPOOL_BYTES {
             return Err("MEMPOOL_FULL");
         }
         if !evicted.is_empty() {
+            pool.reveal_ballots.retain(|_, d| !evicted.contains(d));
             pool.entries.retain(|e| !evicted.contains(&e.digest));
             self.micro_batch_outbox
                 .retain(|tx| tx.sender != sender || !evicted.contains(&tx.signing_digest()));
@@ -92,6 +120,9 @@ impl ConsensusState {
                 self.micro_batch_outbox.pop_front();
             }
             self.micro_batch_outbox.push_back(entry.tx.clone());
+        }
+        if let Some(ballot_id) = reveal_ballot {
+            pool.reveal_ballots.insert(ballot_id, entry.digest);
         }
         pool.bytes = bytes;
         pool.bytes_by_sender.insert(sender, sender_bytes);
@@ -113,6 +144,8 @@ impl Mempool {
             entries,
             bytes,
             bytes_by_sender,
+            reveal_ballots,
+            ..
         } = self;
         entries.retain(|entry| {
             let kept = keep(entry);
@@ -122,6 +155,11 @@ impl Mempool {
                     *used -= entry.wire_cost;
                     if *used == 0 {
                         bytes_by_sender.remove(&entry.tx.sender);
+                    }
+                }
+                if let Some(ballot_id) = entry.tx.payload.governance_reveal_ballot_id() {
+                    if reveal_ballots.get(&ballot_id) == Some(&entry.digest) {
+                        reveal_ballots.remove(&ballot_id);
                     }
                 }
             }

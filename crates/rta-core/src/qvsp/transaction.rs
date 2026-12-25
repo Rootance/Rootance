@@ -337,6 +337,64 @@ pub(super) fn verify_sig(
     Ok(())
 }
 
+/// Verifies a one-shot raw `ML-DSA-65` signature by parsing `pk` once on the stack without
+/// inserting into `cached_ml_dsa_65_pk` (`Task 3.1`: prevents cache thrashing and double parsing).
+pub(super) fn verify_raw_sig_once(
+    pk: &[u8],
+    signature: &[u8],
+    digest: &Hash256,
+    ctx: &[u8],
+) -> Result<(), String> {
+    use fips204::{ml_dsa_65, traits::SerDes};
+    let pk_arr: [u8; PK_BYTES] = pk
+        .try_into()
+        .map_err(|_| "invalid QVSP public key length")?;
+    let sig_arr: [u8; SIG_BYTES] = signature
+        .try_into()
+        .map_err(|_| "invalid QVSP signature length")?;
+    let parsed =
+        ml_dsa_65::PublicKey::try_from_bytes(pk_arr).map_err(|_| "invalid QVSP key")?;
+    if !parsed.verify(digest, &sig_arr, ctx) {
+        return Err("invalid QVSP signature".into());
+    }
+    Ok(())
+}
+
+/// Compact pre-verification evidence for `SignedPasskeyTx.qvsp_witness` & `tx.payload` (`Task 3.2`),
+/// binding every byte of the detached witness bundle plus the `(AccountId, key_epoch, pq_lock)`
+/// state of every account consulted during `verify_authorization`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PreverifiedQvspWitness {
+    pub witness_digest: Hash256,
+    pub watched_accounts: Box<[(AccountId, u64, bool)]>,
+}
+
+pub(crate) fn compute_qvsp_witness_digest(w: Option<&QvspAuthWitnessBundle>) -> Hash256 {
+    let Some(w) = w else {
+        return [0u8; 32];
+    };
+    let mut h = Sha256::new();
+    h.update(b"QTN-QVSP-WITNESS-DIGEST-V1|");
+    h.update((w.co_signatures.len() as u32).to_be_bytes());
+    for s in &w.co_signatures {
+        h.update((s.len() as u32).to_be_bytes());
+        h.update(s.as_slice());
+    }
+    h.update((w.raw_witnesses.len() as u32).to_be_bytes());
+    for rw in &w.raw_witnesses {
+        h.update((rw.public_key.len() as u32).to_be_bytes());
+        h.update(rw.public_key.as_slice());
+        h.update((rw.signature.len() as u32).to_be_bytes());
+        h.update(rw.signature.as_slice());
+    }
+    h.update((w.recovery_pops.len() as u32).to_be_bytes());
+    for p in &w.recovery_pops {
+        h.update((p.len() as u32).to_be_bytes());
+        h.update(p.as_slice());
+    }
+    h.finalize().into()
+}
+
 impl QvspAuthWitnessBundle {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() > 80 * 1024 {
@@ -413,8 +471,42 @@ pub(crate) fn verify_authorization<'a>(
     q4: Option<Q4Schedule>,
     account: impl Fn(&AccountId) -> Option<&'a AccountState>,
 ) -> Result<(), String> {
+    verify_authorization_inner(tx, digest, replay, q4, account, None)
+}
+
+pub(crate) fn verify_authorization_with_token<'a>(
+    tx: &SignedPasskeyTx,
+    digest: &Hash256,
+    q4: Option<Q4Schedule>,
+    account: impl Fn(&AccountId) -> Option<&'a AccountState>,
+) -> Result<PreverifiedQvspWitness, String> {
+    let mut watched: Vec<(AccountId, u64, bool)> = Vec::new();
+    verify_authorization_inner(tx, digest, false, q4, account, Some(&mut watched))?;
+    watched.sort_unstable_by_key(|(id, _, _)| *id);
+    watched.dedup_by_key(|(id, _, _)| *id);
+    Ok(PreverifiedQvspWitness {
+        witness_digest: compute_qvsp_witness_digest(tx.qvsp_witness.as_ref()),
+        watched_accounts: watched.into_boxed_slice(),
+    })
+}
+
+fn verify_authorization_inner<'a>(
+    tx: &SignedPasskeyTx,
+    digest: &Hash256,
+    replay: bool,
+    q4: Option<Q4Schedule>,
+    raw_account: impl Fn(&AccountId) -> Option<&'a AccountState>,
+    mut watched_out: Option<&mut Vec<(AccountId, u64, bool)>>,
+) -> Result<(), String> {
     use crate::chain_kernel::{validate_passkey_credential, PasskeyCredential};
     use SystemPrimitivePayload::*;
+    let mut account = |id: &AccountId| -> Option<&'a AccountState> {
+        let found = raw_account(id);
+        if let (Some(a), Some(w)) = (found, watched_out.as_deref_mut()) {
+            w.push((*id, a.key_epoch, a.pq_lock));
+        }
+        found
+    };
     if !replay {
         check_bundle(&tx.payload, tx.qvsp_witness.as_ref())?;
     }
@@ -534,27 +626,38 @@ pub(crate) fn verify_authorization<'a>(
             if Hash256::from(Sha256::digest(&raw.public_key)) != *claim.pubkey_sha256 {
                 return Err("QVSP key digest mismatch".into());
             }
-            let cred = PasskeyCredential {
-                cred_id: "raw".into(),
-                alg: claim.alg,
-                public_key_bytes: raw.public_key.clone(),
-                webauthn_rp_id_sha256: claim.rp_id_sha256,
-            };
-            validate_passkey_credential(&cred)?;
-            if cred
-                .subkeys()
-                .any(|k| !components.insert(Hash256::from(Sha256::digest(k))))
-            {
-                return Err("duplicate QVSP subkey".into());
-            }
-            if claim.rp_id_sha256.is_some() {
-                cred.verify_assertion(q4, RAW_SIGNATURE_CONTEXT, digest, i as u8, &raw.signature)?;
-            } else {
-                verify_sig(
+            if claim.alg == CosePasskeyAlg::MlDsa65PostQuantum && claim.rp_id_sha256.is_none() {
+                if !components.insert(*claim.pubkey_sha256) {
+                    return Err("duplicate QVSP subkey".into());
+                }
+                verify_raw_sig_once(
                     &raw.public_key,
                     &raw.signature,
                     digest,
                     RAW_SIGNATURE_CONTEXT,
+                )?;
+            } else {
+                let cred = PasskeyCredential {
+                    cred_id: "raw".into(),
+                    alg: claim.alg,
+                    public_key_bytes: raw.public_key.clone(),
+                    webauthn_rp_id_sha256: claim.rp_id_sha256,
+                };
+                if !claim.alg.raw_binding(claim.rp_id_sha256.is_some()) {
+                    return Err("invalid raw QVSP signer binding".into());
+                }
+                if cred
+                    .subkeys()
+                    .any(|k| !components.insert(Hash256::from(Sha256::digest(k))))
+                {
+                    return Err("duplicate QVSP subkey".into());
+                }
+                cred.verify_assertion_once(
+                    q4,
+                    RAW_SIGNATURE_CONTEXT,
+                    digest,
+                    i as u8,
+                    &raw.signature,
                 )?;
             }
         }
@@ -607,6 +710,36 @@ pub const EMERGENCY_RESERVE: usize = 32;
 impl SystemPrimitivePayload {
     pub fn is_governance_reveal(&self) -> bool {
         matches!(self,Self::Qvsp{request} if matches!(&request.action,QvspAction::GovernanceV1{command} if matches!(command.as_ref(), GovernanceCommand::RevealGovernanceVote{..})))
+    }
+    /// Unique `(ballot_appr_state_key, config_instance_id)` for a `RevealGovernanceVote` (`S-03`),
+    /// allowing mempools and block schedulers to deduplicate repeated openings of the same ballot.
+    pub fn governance_reveal_ballot_id(&self) -> Option<(Hash256, u64)> {
+        let Self::Qvsp { request } = self else {
+            return None;
+        };
+        let QvspAction::GovernanceV1 { command } = &request.action else {
+            return None;
+        };
+        let GovernanceCommand::RevealGovernanceVote { proposal, opening } = command.as_ref() else {
+            return None;
+        };
+        let t = &request.target;
+        let ballots_slug = if t.ns_owner.is_gov() {
+            if t.collection_slug != "config" {
+                return None;
+            }
+            "ballots".to_owned()
+        } else {
+            let name = t.collection_slug.strip_suffix("-config")?;
+            ModuleRole::Ballots.slug(name).ok()?
+        };
+        let key = governance_ballot_key(proposal.proposal_id, opening.voter, opening.role);
+        let state_key =
+            app_record_state_key(&t.ns_owner, &ballots_slug, FORMAL_SLOT, &key).ok()?;
+        Some((state_key, t.expected_instance_id))
+    }
+    pub fn is_zero_gas(&self) -> bool {
+        self.is_emergency() || self.is_background_maintenance()
     }
     pub(crate) fn governance_pulse(&self) -> Option<SealRequest> {
         if let Self::Qvsp { request } = self {

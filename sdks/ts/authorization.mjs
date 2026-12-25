@@ -5,6 +5,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 const random = () => randomBytes(32).toString("base64url");
 const s256 = (value) => createHash("sha256").update(value).digest("base64url");
 const opaque = (s) => typeof s === "string" && /^[A-Za-z0-9_-]{43}$/.test(s);
+export const MAX_PENDING_CODES = 16_384;
 function requireValue(ok) {
   if (!ok) throw new Error("invalid PQ-II authorization");
 }
@@ -59,8 +60,14 @@ export class AuthorizationServer {
   issue(request, verifiedSubject, now = Date.now()) {
     const { state, nonce, challenge } = this.validate(request);
     requireValue(typeof verifiedSubject === "string" && verifiedSubject.length > 0);
-    const { issuer, redirectUri } = this.#config;
+    const { issuer, redirectUri, maxPendingCodes = MAX_PENDING_CODES } = this.#config;
+    const cap = Math.max(1, maxPendingCodes);
     for (const [key, v] of this.#codes) if (v.expires <= now) this.#codes.delete(key);
+    while (this.#codes.size >= cap) {
+      const oldest = this.#codes.keys().next().value;
+      if (oldest === undefined) break;
+      this.#codes.delete(oldest);
+    }
     const code = random();
     this.#codes.set(code, { challenge, nonce, sub: verifiedSubject, expires: now + 60000 });
     const cb = new URL(redirectUri);

@@ -153,3 +153,39 @@ test("callback and verified token use separate clock samples", async () => {
     await assert.rejects(finish());
   }
 });
+
+test("authorization server bounds pending code table capacity", async () => {
+  const server = new AuthorizationServer({ ...config, maxPendingCodes: 2 });
+  const c1 = new AuthorizationClient(config);
+  const c2 = new AuthorizationClient(config);
+  const c3 = new AuthorizationClient(config);
+  const cb1 = server.issue(c1.start(0), "s1", 0);
+  const cb2 = server.issue(c2.start(1), "s2", 1);
+  const cb3 = server.issue(c3.start(2), "s3", 2);
+  await assert.rejects(
+    c1.finish(
+      cb1,
+      (b) => ({ id_token: server.redeem(b, 3) }),
+      (x) => x,
+      3,
+    ),
+  );
+  assert.equal(
+    await c2.finish(
+      cb2,
+      (b) => ({ id_token: server.redeem(b, 3) }),
+      (x) => x,
+      3,
+    ),
+    "s2",
+  );
+  assert.equal(
+    await c3.finish(
+      cb3,
+      (b) => ({ id_token: server.redeem(b, 3) }),
+      (x) => x,
+      3,
+    ),
+    "s3",
+  );
+});

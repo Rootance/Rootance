@@ -1,10 +1,13 @@
 //! First-write historical balances. The bounded index includes expired
 //! windows until their rows have been drained. No ballot authority here.
 use super::*;
-pub const MAX_STAKE_WINDOWS: usize = 8;
+pub const MAX_STAKE_WINDOWS: usize = 16;
+pub const PROTOCOL_RESERVED_STAKE_WINDOWS: usize = 4;
+pub const MAX_TEAM_INSTANCE_STAKE_WINDOWS: usize = 2;
 pub const MAX_WINDOW_MS: u64 = 7 * DAY_MS;
 pub const CHECKPOINT_GC_PER_BLOCK: usize = 64;
 pub const MAX_CHECKPOINT_ROWS: u64 = 65_536;
+pub const PROTOCOL_RESERVED_CHECKPOINT_ROWS: u64 = 16_384;
 pub const NS_STAKE_CHECKPOINT: &str = "STKCP";
 pub const TAG_STAKE_EDGE: u8 = 0x17;
 pub const TAG_STAKE_CHECKPOINT: u8 = 0x18;
@@ -194,6 +197,14 @@ impl StakeRow {
         }
         Ok(out)
     }
+    /// Exact canonical wire byte length (`1 + CBOR(self)`) without heap allocation.
+    pub fn wire_len(&self) -> Result<usize, String> {
+        let len = 1 + cbor2::serialized_size(self).map_err(|e| e.to_string())? as usize;
+        if len > MAX_STAKE_ROW {
+            return Err("G0 row too large".into());
+        }
+        Ok(len)
+    }
     pub fn decode(wire: &[u8]) -> Result<Self, String> {
         if !(2..=MAX_STAKE_ROW).contains(&wire.len()) {
             return Err("invalid G0 row size".into());
@@ -226,19 +237,48 @@ impl G0Header {
     /// A full cleanup queue closes admission only. Existing observations
     /// must keep capturing writes, including forced slashes and withdrawals.
     pub(crate) fn checkpoint_capacity(&self) -> bool {
-        self.windows.len() < MAX_STAKE_WINDOWS
+        self.checkpoint_capacity_scoped(true)
+    }
+    pub(crate) fn checkpoint_capacity_scoped(&self, is_protocol: bool) -> bool {
+        let max_windows = if is_protocol {
+            MAX_STAKE_WINDOWS
+        } else {
+            MAX_STAKE_WINDOWS - PROTOCOL_RESERVED_STAKE_WINDOWS
+        };
+        let max_rows = if is_protocol {
+            MAX_CHECKPOINT_ROWS
+        } else {
+            MAX_CHECKPOINT_ROWS - PROTOCOL_RESERVED_CHECKPOINT_ROWS
+        };
+        self.windows.len() < max_windows
             && self
                 .windows
                 .iter()
                 .try_fold(0u64, |n, w| n.checked_add(w.rows))
-                .is_some_and(|n| n < MAX_CHECKPOINT_ROWS)
+                .is_some_and(|n| n < max_rows)
     }
     pub(crate) fn open(&mut self, o: Observation, now: StakeTime) -> Result<(), String> {
+        self.open_scoped(o, now, true)
+    }
+    pub(crate) fn open_scoped(
+        &mut self,
+        o: Observation,
+        now: StakeTime,
+        is_protocol: bool,
+    ) -> Result<(), String> {
+        let team_limit_reached = !is_protocol
+            && self
+                .windows
+                .iter()
+                .filter(|w| w.observation.id.instance == o.id.instance)
+                .count()
+                >= MAX_TEAM_INSTANCE_STAKE_WINDOWS;
         if o.id.instance == 0
             || o.id.proposal == 0
             || o.created_height != now.height
             || !(1..=MAX_WINDOW_MS).contains(&o.period_ms)
-            || !self.checkpoint_capacity()
+            || !self.checkpoint_capacity_scoped(is_protocol)
+            || team_limit_reached
             || self.windows.iter().any(|w| w.observation.id == o.id)
         {
             return Err("stake checkpoint admission paused".into());
@@ -296,6 +336,58 @@ impl G0Header {
         self.freeze(rows, StakeObject::Global, &self.global.clone(), now)?;
         self.global.adjust(n, ring, now.day()?, plus)
     }
+    pub(crate) fn select_expired_checkpoints(
+        &self,
+        index: &BTreeSet<StakeKey>,
+        now: u64,
+    ) -> Vec<StakeKey> {
+        let mut out = Vec::new();
+        let mut budget = CHECKPOINT_GC_PER_BLOCK;
+        for w in &self.windows {
+            if w.end_ms > now || w.rows == 0 || budget == 0 {
+                continue;
+            }
+            let id = w.observation.id;
+            let start = StakeKey::Checkpoint(id, StakeObject::Global);
+            for &key in index.range(start..).take(budget) {
+                if !matches!(key, StakeKey::Checkpoint(k, _) if k == id) {
+                    break;
+                }
+                out.push(key);
+                budget -= 1;
+            }
+        }
+        out
+    }
+
+    pub(crate) fn cleanup_prefetched(
+        &mut self,
+        expired: &[StakeKey],
+        rows: &mut StakeRows<'_>,
+        now: u64,
+    ) -> Result<(), String> {
+        let mut idx = 0usize;
+        let mut budget = CHECKPOINT_GC_PER_BLOCK;
+        for w in &mut self.windows {
+            if w.end_ms > now || w.rows == 0 || budget == 0 {
+                continue;
+            }
+            let id = w.observation.id;
+            while idx < expired.len() && budget > 0 {
+                let key = expired[idx];
+                if !matches!(key, StakeKey::Checkpoint(k, _) if k == id) {
+                    break;
+                }
+                rows.remove(&key);
+                w.rows = sub(w.rows, 1)?;
+                budget -= 1;
+                idx += 1;
+            }
+        }
+        self.windows.retain(|w| w.end_ms > now || w.rows != 0);
+        Ok(())
+    }
+
     pub(crate) fn cleanup(
         &mut self,
         base: &BTreeMap<StakeKey, StakeRow>,
@@ -357,7 +449,12 @@ impl Chain {
         owner: AccountId,
         validator: AccountId,
     ) -> Option<&DelegatedStake> {
-        match self.stake_rows.get(&StakeKey::Delegation(owner, validator)) {
+        let key = StakeKey::Delegation(owner, validator);
+        match self
+            .stake_rows
+            .get(&key)
+            .or_else(|| self.paged_cache.as_ref()?.stake_cache.peek(&key))
+        {
             Some(StakeRow::Delegation { stake, .. }) => Some(stake),
             _ => None,
         }
@@ -374,7 +471,11 @@ impl Chain {
             w,
             obj,
             |id| self.accounts.get(id),
-            |key| self.stake_rows.get(key),
+            |key| {
+                self.stake_rows
+                    .get(key)
+                    .or_else(|| self.paged_cache.as_ref()?.stake_cache.peek(key))
+            },
         )
     }
 }

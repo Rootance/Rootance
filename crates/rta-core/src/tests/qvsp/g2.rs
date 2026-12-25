@@ -316,7 +316,31 @@ fn qvsp_g2_roster_requires_exact_bytes_and_survives_pruned_replay() {
     mixed[1] = mtc(&c, &u[7], &new);
     replay(&mut c, &mut peer, mixed);
     assert!(!proposal(&c, 1).pending_handover());
+    assert!(
+        crate::state_delta::encode_global_value(&c.export_global_economics_state())
+            .unwrap()
+            .len()
+            < 2048,
+        "NS_GLOBAL must exclude the full governed_dacme public-key roster"
+    );
+    assert!(c
+        .build_standalone_v8_kv_map()
+        .unwrap()
+        .contains_key(&crate::state_delta::dacme_roster_state_key()));
     assert_eq!(cold(&c).dacme_attestor_pks, dacme_map(&roster));
+    let idle_prep = c
+        .prepare_simplex_block_speculative(
+            PROPOSER,
+            c.height + 1,
+            c.last_block_timestamp_ms + 2000,
+            1,
+            [0xAB; 32],
+            vec![],
+            vec![],
+            false,
+        )
+        .unwrap();
+    assert!(idle_prep.state_delta().governed_dacme.is_none());
     assert_eq!(c.dacme_quorum(), 9);
     let after = c.export_ledger_snapshot();
     let mut wrong = after.clone();
@@ -785,17 +809,15 @@ fn qvsp_g2_decrypt_grant_binds_named_master_subject_path_and_live_status() {
         )
         .target;
     step(&mut c, vec![t]).unwrap();
-    let read_guard = VerifyGuard {
-        nodes: vec![GuardNode::DepRecordActive {
-            dep_idx: 0,
-            expected_ns_owner: None,
-            expected_collection_slug: collection.collection_slug.clone(),
-            pinned_record_key: None,
-            expected_schema_id: Some(GOV_PROPOSAL_SCHEMA.into()),
-            expected_instance_id: id + 1,
-            expected_policy_seq: 1,
-        }],
-    };
+    let read_guard = VerifyGuard::new(vec![GuardNode::DepRecordActive {
+        dep_idx: 0,
+        expected_ns_owner: None,
+        expected_collection_slug: collection.collection_slug.clone(),
+        pinned_record_key: None,
+        expected_schema_id: Some(GOV_PROPOSAL_SCHEMA.into()),
+        expected_instance_id: id + 1,
+        expected_policy_seq: 1,
+    }]);
     let change = QvspAction::UpdateAppPolicy {
         policy: CollectionPolicy {
             write: VerifyGuard::owner(a.0),

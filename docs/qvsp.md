@@ -211,14 +211,14 @@ Choose a mutation rule before publishing the first record.
 |---|---|---|
 | A digest per build ID | `ImmutableOnce` | An occupied formal slot cannot be overwritten. Use a permanent record and omit a live deletion guard for a lasting binding. |
 | A channel pointing to the latest build | `MonotonicSeq` | Read the sequence before each `PutAppRecord`. After physical cleanup a new insertion starts over. |
-| A device enrollment or membership | `RevocableClaim` | `RevokeAppRecord` clears the body and leaves a tombstone. Check status on every use. |
-| A configuration change with a review period | `TimelockStaged` | Use `StageAppRecord`. Configure a veto guard if needed. After the delay, send `ActivateStagedAppRecord` with the exact candidate ID. Time alone never publishes it. |
+| A device enrollment or membership | `RevocableClaim` | `RevokeAppRecord` clears the body and leaves a tombstone that reserves the key for at least 30 days (plus a 7-day payer sweep grace period). Include a distinct device or claim suffix in the key rather than a bare `AccountId`, and check status on every use. |
+| A configuration change with a review period | `TimelockStaged` | Each key has a single staged slot (`StageAppRecord`). Restrict `write_guard` on shared keys or derive per-submitter keys so an unauthorized party cannot occupy the candidate slot. Configure a veto guard if needed, and send `ActivateStagedAppRecord` with the exact candidate ID after the delay. |
 
 ### Require more than the owner’s signature
 
 For example, a name service can require the app and user to approve registration, then require the old and new owners to approve a transfer. Put the owner in a typed attribute so the chain can check it. Have readers derive the key and attributes from the decoded body and reject inconsistencies.
 
-1. Install custom `VerifyGuard` rules with `ApplyAppBlueprint`. A blueprint creates 1–8 collections and up to 16 initial records atomically. Write, revoke or delete, and veto rules are independent. Plan them before accepting data. `UpdateAppPolicy` requires an empty, owner-funded collection.
+1. Install custom `VerifyGuard` rules with `ApplyAppBlueprint`. A blueprint creates 1–8 collections and up to 16 initial records atomically. Write, revoke or delete, and veto rules are independent. `UpdateAppPolicy` requires an owner-funded collection; non-empty updates are supported on `MonotonicSeq` and `RevocableClaim` collections (`ImmutableOnce` and `TimelockStaged` collections must be empty).
 2. If a rule reads a membership record, add its `reference.record_key(FORMAL_SLOT, key)?` to `projection.read_deps` and its exact collection reference to `read_collections` at the same position. Declare at most four distinct formal keys in guard order.
 3. Declare `projection.co_signers` and `projection.raw_signers` before signing. Each list supports up to eight distinct entries. Sort by account bytes and raw public-key digest respectively. Each participant checks the application intent and signs the same transaction ID in the appropriate context. Attach witnesses in declaration order.
 
@@ -228,7 +228,7 @@ Follow the [dMsg handle and device implementation](../sdks/rust/src/dmsg.rs), it
 
 Creation costs 5 Gas per collection plus storage. A put or stage costs `2 + ceil(B / 1024) + dependency_count` Gas. Here `B` is the priced encoding including the wrapper and excluding bond fields. With a 256-byte priced value and no dependencies, the write fee is 3 Gas. At the default rate of 128 bytes per Gas, a new permanent ordinary record locks another `2 × ceil((256 + 128) / 128) = 6` Gas. A self-funded writer needs 9 Gas for that insert.
 
-`RecordCreatorPayer` charges the writer for the record bond. `CollectionVault` draws it from a prefunded collection balance. When storage is freed, the bond returns to the payer as received Gas or to the vault. The sender’s `max_debit_gas` covers execution plus their net new lock. Estimate initial owner-funded writes with `quote_owner_inserts_at_rate` and the network’s storage rate. See [fees and cleanup](qvsp-reference.md#lifecycle-fees-and-storage-bonds) for candidate and revocation reserves.
+`RecordCreatorPayer` charges the writer for the record bond (for team governance business writes, prefer `CollectionVault` so an executor does not personally lock and own the record bond). `CollectionVault` draws it from a prefunded collection balance. When storage is freed, the bond returns to the payer as received Gas or to the vault. The sender’s `max_debit_gas` covers execution plus their net new lock. Estimate initial owner-funded writes with `quote_owner_inserts_at_rate` and the network’s storage rate. See [fees and cleanup](qvsp-reference.md#lifecycle-fees-and-storage-bonds) for candidate and revocation reserves.
 
 ## Troubleshooting
 

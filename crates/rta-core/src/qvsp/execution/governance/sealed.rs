@@ -28,6 +28,13 @@ impl Execution<'_, '_> {
             }
         } else if !team_allowed {
             return Err("team has not opted into sealed voting".into());
+        } else {
+            if r.slots > MAX_TEAM_SEALED_PROPOSAL_VOTES {
+                return Err("G3_REVEAL_CAPACITY".into());
+            }
+            if p.deadline_ms.saturating_sub(p.start_ms) > MAX_TEAM_SEALED_VOTING_MS {
+                return Err("team sealed voting period exceeds 7 days".into());
+            }
         }
         let master = ctx.masters.get(&*r.master).ok_or("missing G3 UTC master")?;
         let entry = ctx
@@ -344,8 +351,10 @@ impl Execution<'_, '_> {
     pub(super) fn settle_seal(
         &self,
         q: &mut QvspEconomics,
+        state: &mut GovernanceState,
         p: &GovernanceProposal,
         was_reserved: bool,
+        is_gov: bool,
         effects: &mut Effects,
     ) -> Result<(), String> {
         let Some(s) = p.sealed.as_ref() else {
@@ -355,7 +364,10 @@ impl Execution<'_, '_> {
             return Ok(());
         }
         let cap = q.reveal_capacity.as_mut().ok_or("missing G3 budget")?;
-        cap.book(s.request.slots, was_reserved)?;
+        cap.book_scoped(s.request.slots, was_reserved, is_gov)?;
+        if !is_gov {
+            state.sealed_pending = !was_reserved;
+        }
         if was_reserved {
             if !s.pulse_paid {
                 effects.refund_pulse = Some(p.proposer);

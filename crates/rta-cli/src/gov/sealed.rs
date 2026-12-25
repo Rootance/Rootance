@@ -29,8 +29,13 @@ pub(super) fn proposal(args: &[String], cmd: Cmd) -> Result<Cmd, String> {
             .transpose()?
             .unwrap_or(86_400_000),
     };
-    if reservation.end_secs % 600 != 0
-        || !(1..=MAX_RESERVED_REVEALS).contains(&reservation.slots)
+    let max_slots = if matches!(action.as_ref(), GovernanceAction::System { .. }) {
+        MAX_RESERVED_REVEALS
+    } else {
+        MAX_TEAM_SEALED_PROPOSAL_VOTES
+    };
+    if !reservation.end_secs.is_multiple_of(600)
+        || !(1..=max_slots).contains(&reservation.slots)
         || !(86_400_000..=172_800_000).contains(&reservation.reveal_period_ms)
     {
         return Err("invalid G3 window or reservation".into());

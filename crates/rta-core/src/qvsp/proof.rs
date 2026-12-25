@@ -189,6 +189,43 @@ pub struct VerifiedAppView {
     pub state: Option<AppRecordState>,
 }
 
+impl AppAnchor {
+    /// Cryptographically verifies `self` against `chain` and `trust`, returning
+    /// `(height, timestamp_unix_ms, state_root)` (`Task 4.3`).
+    pub fn verify_anchor(
+        &self,
+        chain: &str,
+        trust: &SimplexVerifierTrust<'_>,
+    ) -> Result<(u64, u64, Hash256), String> {
+        match self {
+            AppAnchor::Simplex { header, auth } => {
+                if header.chain_id != chain || !auth.verify_header(header, trust)?.2 {
+                    return Err("untrusted QVSP finality".into());
+                }
+                Ok((header.height, header.timestamp_unix_ms, *header.state_root))
+            }
+            AppAnchor::Standalone {
+                block_json,
+                public_key,
+                signature,
+            } => {
+                let pin = trust
+                    .pinned_validator_set_digest
+                    .ok_or("missing QVSP consensus pin")?;
+                let block: Value =
+                    serde_json::from_slice(block_json).map_err(|e| e.to_string())?;
+                let proof = json!({"block":block,"consensusPublicKeyCborHex":hex::encode(public_key),"finalitySignatureCborHex":hex::encode(signature)});
+                let (id, h, t, root, _, _, _) =
+                    crate::light_client::verify_v8_block_and_finality(&proof, Some(pin))?;
+                if id != chain || h == 0 {
+                    return Err("wrong QVSP chain or height".into());
+                }
+                Ok((h, t, root))
+            }
+        }
+    }
+}
+
 impl AppProof {
     /// Reconstruct ordinary proof bundles. Each still requires verification
     /// against the original query, chain and locally pinned trust.
@@ -259,31 +296,30 @@ impl AppProof {
         if self.paths.len() != keys.len() {
             return Err("incomplete QVSP proof".into());
         }
-        let (height, now, root) = match &self.anchor {
-            AppAnchor::Simplex { header, auth } => {
-                if header.chain_id != chain || !auth.verify_header(header, trust)?.2 {
-                    return Err("untrusted QVSP finality".into());
-                }
-                (header.height, header.timestamp_unix_ms, *header.state_root)
-            }
-            AppAnchor::Standalone {
-                block_json,
-                public_key,
-                signature,
-            } => {
-                let pin = trust
-                    .pinned_validator_set_digest
-                    .ok_or("missing QVSP consensus pin")?;
-                let block: Value = serde_json::from_slice(block_json).map_err(|e| e.to_string())?;
-                let proof = json!({"block":block,"consensusPublicKeyCborHex":hex::encode(public_key),"finalitySignatureCborHex":hex::encode(signature)});
-                let (id, h, t, root, _, _, _) =
-                    crate::light_client::verify_v8_block_and_finality(&proof, Some(pin))?;
-                if id != chain || h == 0 {
-                    return Err("wrong QVSP chain or height".into());
-                }
-                (h, t, root)
-            }
-        };
+        let meta = self.anchor.verify_anchor(chain, trust)?;
+        self.verify_batch_with_keys_at_anchor(queries, &keys, meta)
+    }
+
+    /// Authenticates `queries` against an [`AppAnchor`] whose finality metadata `(height, now, root)`
+    /// was already cryptographically verified under the caller's exact `(chain, trust)` (`Task 4.3`).
+    pub fn verify_batch_at_verified_anchor(
+        &self,
+        queries: &[AppQuery],
+        anchor_meta: (u64, u64, Hash256),
+    ) -> Result<Vec<VerifiedAppView>, String> {
+        let keys = AppQuery::batch_keys(queries)?;
+        if self.paths.len() != keys.len() {
+            return Err("incomplete QVSP proof".into());
+        }
+        self.verify_batch_with_keys_at_anchor(queries, &keys, anchor_meta)
+    }
+
+    fn verify_batch_with_keys_at_anchor(
+        &self,
+        queries: &[AppQuery],
+        keys: &[Hash256],
+        (height, now, root): (u64, u64, Hash256),
+    ) -> Result<Vec<VerifiedAppView>, String> {
         let mut rows = BTreeMap::new();
         for (key, bytes) in keys.iter().zip(&self.paths) {
             let raw = match self.anchor {

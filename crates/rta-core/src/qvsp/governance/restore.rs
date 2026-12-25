@@ -43,6 +43,7 @@ pub(crate) fn reconcile_governance(
     let mut totals = BTreeMap::<u64, u64>::new();
     let mut open = BTreeMap::<u64, u64>::new();
     let mut changing = BTreeSet::new();
+    let mut sealed_open = BTreeSet::new();
     let mut deposits = BTreeMap::<AccountId, u64>::new();
     let mut proposals = BTreeMap::new();
     let mut ballots = BTreeMap::<WindowId, Vec<GovernanceBallot>>::new();
@@ -322,7 +323,10 @@ pub(crate) fn reconcile_governance(
                         return Err("inconsistent G3 proposal".into());
                     }
                     if p.reserves_capacity() {
-                        capacity.book(seal.request.slots, false)?;
+                        capacity.book_scoped(seal.request.slots, false, spec.ns_owner.is_gov())?;
+                        if !spec.ns_owner.is_gov() && !sealed_open.insert(inst) {
+                            return Err("multiple concurrent team sealed proposals".into());
+                        }
                         if !seal.pulse_paid {
                             let a = deposits.entry(p.proposer).or_default();
                             *a = sum(*a, PULSE_FEE)?;
@@ -375,7 +379,7 @@ pub(crate) fn reconcile_governance(
             }
         }
     }
-    for (&id, (_, c)) in &configs {
+    for (&id, (spec, c)) in &configs {
         let required = [
             ModuleRole::Config,
             ModuleRole::Proposals,
@@ -391,6 +395,7 @@ pub(crate) fn reconcile_governance(
             || roster != roles.contains(&(id, ModuleRole::Members as u8))
             || c.open_proposals != open.get(&id).copied().unwrap_or(0)
             || c.config_pending != changing.contains(&id)
+            || c.sealed_pending != (!spec.ns_owner.is_gov() && sealed_open.contains(&id))
         {
             return Err("inconsistent governance tables".into());
         }
@@ -429,9 +434,11 @@ pub(crate) fn reconcile_governance(
             }
         }
     }
-    if e.reveal_capacity
-        .is_some_and(|c| c.slots != capacity.slots || c.bytes != capacity.bytes)
-    {
+    if e.reveal_capacity.is_some_and(|c| {
+        c.slots != capacity.slots
+            || c.team_slots != capacity.team_slots
+            || c.bytes != capacity.bytes
+    }) {
         return Err("G3 reservation mismatch".into());
     }
     for (id, p) in proposals {

@@ -448,7 +448,41 @@ impl Chain {
         witness_free_replay: bool,
         replay_settlement: Option<&StrongBeaconRecord>,
     ) -> Result<PreparedSimplexBlock, String> {
-        self.check_simplex_parent_child_linkage(height, timestamp_unix_ms)?;
+        self.prepare_simplex_block_speculative_with_randao_mode_hints_and_prefetch(
+            proposer_account,
+            height,
+            timestamp_unix_ms,
+            view_round,
+            block_entropy,
+            randao_pair,
+            system_ops,
+            candidate_txs,
+            tx_auth_hints,
+            None,
+            precompute_standalone_v8,
+            witness_free_replay,
+            replay_settlement,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_simplex_block_speculative_with_randao_mode_hints_and_prefetch(
+        &mut self,
+        proposer_account: AccountId,
+        height: u64,
+        timestamp_unix_ms: u64,
+        view_round: u64,
+        block_entropy: Hash256,
+        randao_pair: Option<(Hash256, Hash256)>,
+        system_ops: Vec<SystemOp>,
+        candidate_txs: Vec<SignedPasskeyTx>,
+        tx_auth_hints: Option<&[Option<PreverifiedTxAuth>]>,
+        prefetch: Option<&paged_cache::BlockPrefetchContext>,
+        precompute_standalone_v8: bool,
+        witness_free_replay: bool,
+        replay_settlement: Option<&StrongBeaconRecord>,
+    ) -> Result<PreparedSimplexBlock, String> {
         self.clock
             .check_height(self.height, height, timestamp_unix_ms)
             .map_err(|e| format!("SIMPLEX_CLOCK: {e}"))?;
@@ -473,10 +507,11 @@ impl Chain {
             &mut dirty,
             witness_free_replay,
             |chain, dirty| {
-                chain.execute_tx_block_stage123_with_hints(
+                chain.execute_tx_block_stage123_with_hints_and_prefetch(
                     proposer_account,
                     candidate_txs,
                     tx_auth_hints,
+                    prefetch,
                     None,
                     Some((height, timestamp_unix_ms, block_entropy, view_round)),
                     randao_pair,
@@ -592,6 +627,41 @@ impl Chain {
         tx_auth_hints: Option<&[Option<PreverifiedTxAuth>]>,
         precompute_standalone_v8: bool,
     ) -> Result<SimplexProposalFilterOutcome, String> {
+        self.prepare_simplex_block_filtered_with_randao_hints_and_prefetch(
+            proposer_account,
+            height,
+            timestamp_unix_ms,
+            view_round,
+            block_entropy,
+            randao_pair,
+            pre_stage1_sys_ops,
+            candidate_threshold_cmds,
+            candidate_gateway_orders,
+            candidate_txs,
+            tx_auth_hints,
+            None,
+            precompute_standalone_v8,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_simplex_block_filtered_with_randao_hints_and_prefetch(
+        &mut self,
+        proposer_account: AccountId,
+        height: u64,
+        timestamp_unix_ms: u64,
+        view_round: u64,
+        block_entropy: Hash256,
+        randao_pair: Option<(Hash256, Hash256)>,
+        pre_stage1_sys_ops: Vec<SystemOp>,
+        candidate_threshold_cmds: Vec<crate::threshold::Command>,
+        candidate_gateway_orders: Vec<crate::threshold::GatewayOrder>,
+        candidate_txs: Vec<SignedPasskeyTx>,
+        tx_auth_hints: Option<&[Option<PreverifiedTxAuth>]>,
+        prefetch: Option<&paged_cache::BlockPrefetchContext>,
+        precompute_standalone_v8: bool,
+    ) -> Result<SimplexProposalFilterOutcome, String> {
         self.check_simplex_parent_child_linkage(height, timestamp_unix_ms)?;
         self.clock
             .check_height(self.height, height, timestamp_unix_ms)
@@ -674,10 +744,11 @@ impl Chain {
             deferred_threshold_keys: Vec::new(),
         };
         let mut stage4_undo: Option<Stage4OverlayUndo> = None;
-        let exec_res = self.execute_tx_block_stage123_with_hints(
+        let exec_res = self.execute_tx_block_stage123_with_hints_and_prefetch(
             proposer_account,
             candidate_txs,
             tx_auth_hints,
+            prefetch,
             None,
             Some((height, timestamp_unix_ms, block_entropy, view_round)),
             randao_pair,
@@ -795,6 +866,11 @@ impl Chain {
         {
             return Err("G0 cutover mismatch".into());
         }
+        let old_dacme_digest = self.qvsp.and_then(|q| q.protocol?.dacme_digest);
+        let new_dacme_digest = g.qvsp.and_then(|q| q.protocol?.dacme_digest);
+        if old_dacme_digest != new_dacme_digest && delta.governed_dacme.is_none() {
+            return Err("missing governed dACME roster in StateDelta".into());
+        }
         delta.validate_app_keys()?;
         let prev_mtc_logs_full =
             (!delta.mtc_lifecycle_ops.is_empty()).then(|| self.cert_registry.mtc_logs.clone());
@@ -836,7 +912,7 @@ impl Chain {
             cumulative_gas_minted: self.cumulative_gas_minted,
             cumulative_gas_consumed: self.cumulative_gas_consumed,
             cumulative_gas_refunded: self.cumulative_gas_refunded,
-            gas_rate: self.gas_rate.clone(),
+            gas_rate: self.gas_rate,
             emission_ema: self.emission_ema.clone(),
             validator_carry_uqtn: self.staking_rewards.validator_carry_uqtn,
             signer_carry_uqtn: self.staking_rewards.signer_carry_uqtn,
@@ -1018,27 +1094,30 @@ impl Chain {
         }
         let prev_g0 = std::mem::replace(&mut self.staking_rewards.g0, g.g0.clone());
         let mut prev_stake_rows = BTreeMap::new();
-        for (key, row) in &delta.stake_rows {
-            let old = match row {
-                Some(r) => self.stake_rows.insert(*key, r.clone()),
-                None => self.stake_rows.remove(key),
-            };
-            prev_stake_rows.insert(*key, old);
-        }
         let mut prev_app_rows = BTreeMap::new();
-        for (k, row) in &delta.app_rows {
-            let old = match row {
-                Some(v) => self.app_rows.insert(*k, v.clone()),
-                None => self.app_rows.remove(k),
-            };
-            prev_app_rows.insert(*k, old);
-        }
-        let prev_dacme_roster = g
-            .governed_dacme
-            .as_ref()
-            .filter(|_| self.qvsp.and_then(|q| q.protocol?.dacme_digest)
-                != g.qvsp.and_then(|q| q.protocol?.dacme_digest))
-            .map(|d| self.install_dacme_roster(crate::qvsp::dacme_map(d)));
+        let prev_paged_cache = if let Some(ref mut pc) = self.paged_cache {
+            Some(pc.apply_delta_reversible(&delta.stake_rows, &delta.app_rows))
+        } else {
+            for (key, row) in &delta.stake_rows {
+                let old = match row {
+                    Some(r) => self.stake_rows.insert(*key, r.clone()),
+                    None => self.stake_rows.remove(key),
+                };
+                prev_stake_rows.insert(*key, old);
+            }
+            for (k, row) in &delta.app_rows {
+                let old = match row {
+                    Some(v) => self.app_rows.insert(*k, v.clone()),
+                    None => self.app_rows.remove(k),
+                };
+                prev_app_rows.insert(*k, old);
+            }
+            None
+        };
+        let prev_dacme_roster = match &delta.governed_dacme {
+            Some(Some(d)) => Some(self.install_dacme_roster(crate::qvsp::dacme_map(d))),
+            Some(None) | None => None,
+        };
         let prev_qvsp = std::mem::replace(&mut self.qvsp, g.qvsp);
         let mut prev_vetkd_masters = BTreeMap::new();
         for (k, opt) in &delta.vetkd_masters {
@@ -1062,7 +1141,7 @@ impl Chain {
         self.cumulative_gas_minted = g.cumulative_gas_minted;
         self.cumulative_gas_consumed = g.cumulative_gas_consumed;
         self.cumulative_gas_refunded = g.cumulative_gas_refunded;
-        self.gas_rate = g.gas_rate.clone();
+        self.gas_rate = g.gas_rate;
         self.emission_ema = g.emission_ema.clone();
         self.staking_rewards.validator_carry_uqtn = g.validator_reward_carry_uqtn;
         self.staking_rewards.signer_carry_uqtn = g.signer_reward_carry_uqtn;
@@ -1119,6 +1198,7 @@ impl Chain {
             prev_g0,
             prev_stake_rows,
             prev_app_rows,
+            prev_paged_cache,
             prev_dacme_roster,
             prev_qvsp,
             prev_vetkd_masters,

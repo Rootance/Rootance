@@ -3,7 +3,7 @@
 use super::*;
 
 /// COSE Algorithm Identifiers supporting WebAuthn transition to Post-Quantum (`RFC 9964`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(i32)]
 pub enum CosePasskeyAlg {
     /// Classical WebAuthn `ES256` (NIST P-256 ECDSA, COSE alg `-7`) for legacy device onboarding.

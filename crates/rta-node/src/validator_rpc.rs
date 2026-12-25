@@ -595,6 +595,7 @@ pub fn spawn_validator_rpc_server(
             beacon::ProofCache::new(st.beacon_tip.clone()),
         )
     };
+    let app_anchors = state_proofs::TipAppAnchorCache::default();
 
     let join = thread::spawn(move || {
         serve_http(listener, &stop_bg, MAX_RPC_BODY_BYTES, |stream, req| {
@@ -607,6 +608,7 @@ pub fn spawn_validator_rpc_server(
                 archive.as_ref(),
                 &pk_hex,
                 &proofs,
+                &app_anchors,
             )
         });
     });
@@ -876,7 +878,7 @@ fn build_simplex_header_and_auth(
     rta_core::block::SimplexHeader,
     rta_core::light_client::SimplexProofAuthCbor,
 )> {
-    simplex_proof_parts(
+    build_simplex_header_and_auth_with_tip(
         state,
         archive,
         target_height,
@@ -884,6 +886,29 @@ fn build_simplex_header_and_auth(
         omit_pks,
         prefer_stark,
         false,
+    )
+}
+
+fn build_simplex_header_and_auth_with_tip(
+    state: &Arc<Mutex<ConsensusState>>,
+    archive: Option<&ArchiveSender>,
+    target_height: u64,
+    known_landmark_id: Option<u64>,
+    omit_pks: bool,
+    prefer_stark: bool,
+    direct_tip: bool,
+) -> Option<(
+    rta_core::block::SimplexHeader,
+    rta_core::light_client::SimplexProofAuthCbor,
+)> {
+    simplex_proof_parts(
+        state,
+        archive,
+        target_height,
+        known_landmark_id,
+        omit_pks,
+        prefer_stark,
+        direct_tip,
     )
     .map(|(header, auth, _)| (header, auth))
 }
@@ -901,10 +926,10 @@ fn simplex_proof_parts(
     rta_core::light_client::SimplexProofAuthCbor,
     FinalizedBlockInfo,
 )> {
-    let (pks, active_epoch, info_opt) = {
+    let ((pk_digest, pks_arc, pks_wire_arc), active_epoch, info_opt) = {
         let st = state.lock().unwrap();
         (
-            st.validator_pks_sorted(),
+            st.validator_roster_cached(),
             st.active_simplex_epoch(),
             st.finalized_info_at(target_height),
         )
@@ -960,13 +985,10 @@ fn simplex_proof_parts(
         }
     }
 
-    let pk_digest = compute_simplex_validator_set_digest(&pks);
     let pk_bufs = if omit_pks {
         Vec::new()
     } else {
-        pks.iter()
-            .map(|k| serde_bytes::ByteBuf::from(k.to_vec()))
-            .collect()
+        (*pks_wire_arc).clone()
     };
 
     // JSON clients use the ML-DSA roster. After a STARK upgrade and hot pruning,
@@ -1040,8 +1062,11 @@ fn simplex_proof_parts(
                 }
             })?)
         };
-        let cert =
-            MlDsa65Certificate::decode_cfg(info.encoded_certificate.clone(), &pks.len()).ok()?;
+        let cert = MlDsa65Certificate::decode_cfg(
+            info.encoded_certificate.clone(),
+            &pks_arc.len(),
+        )
+        .ok()?;
         let signatures = crate::consensus_node::extract_cert_signatures(&cert)?;
         return Some((
             target_header,
@@ -1167,6 +1192,7 @@ fn serialize_anchored_mtc_proof_json(anchored: &AnchoredMtcInclusionProof) -> se
     body
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_validator_rpc_connection(
     stream: &mut TcpStream,
     req: SimpleHttpRequest,
@@ -1176,6 +1202,7 @@ fn handle_validator_rpc_connection(
     archive: Option<&ArchiveSender>,
     validator_pk_hex: &str,
     proofs: &beacon::ProofCache,
+    app_anchors: &state_proofs::TipAppAnchorCache,
 ) {
     if !rpc_ready.load(Ordering::Acquire) {
         if req.method == "GET" && req.path == "/health" {
@@ -1260,7 +1287,7 @@ fn handle_validator_rpc_connection(
             proofs.serve(stream, &req, state, archive);
         }
         ("GET", p) if p.starts_with("/rpc/app/") || p.starts_with("/chain/app/") => {
-            state_proofs::app(stream, &req, state, archive, p)
+            state_proofs::app(stream, &req, state, archive, app_anchors, p)
         }
         ("GET", p) if p.starts_with("/rpc/state/proof/") => {
             state_proofs::state_proof(stream, &req, state, archive, p)

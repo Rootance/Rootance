@@ -121,7 +121,6 @@ fn threshold_proofs_omits_beacon_batch_when_unseeded_and_attaches_when_seeded_or
     use rta_core::threshold::{Accounting, MasterUsage, MASTER_LIMIT};
 
     let mut g = GlobalEconomicsState {
-        governed_dacme: None,
         height: 10,
         last_block_timestamp_ms: 20_000,
         total_liquid_and_locked_supply_uqtn: 0,

@@ -332,8 +332,11 @@ pub(super) fn batch(
         .map(|(tx, ver)| match ver {
             Ok(token) => {
                 let hex_id = hex::encode(token.tx_digest());
-                let entry =
-                    crate::consensus_node::MempoolTxEntry::new(tx, token.tx_digest(), Some(token));
+                let entry = crate::consensus_node::MempoolTxEntry::new(
+                    tx,
+                    token.tx_digest(),
+                    Some(token.clone()),
+                );
                 (hex_id, Ok((entry, token)))
             }
             Err(e) => {
@@ -531,7 +534,8 @@ pub(super) fn submit(
         }
     };
     let digest_hex = hex::encode(token.tx_digest());
-    let entry = crate::consensus_node::MempoolTxEntry::new(tx, token.tx_digest(), Some(token));
+    let entry =
+        crate::consensus_node::MempoolTxEntry::new(tx, token.tx_digest(), Some(token.clone()));
     let (submission, bs_arc) = {
         let mut st = state.lock().unwrap();
         (st.try_submit_mempool_entry(entry), Arc::clone(&st.batch_store))

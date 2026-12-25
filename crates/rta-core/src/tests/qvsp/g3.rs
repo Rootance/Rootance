@@ -412,7 +412,15 @@ fn qvsp_g3_capacity_rejects_overbooking_and_times_out_late_archive() {
     r.end_secs += 1;
     let bad = tx(&c, &u[0], &t, submit(1, r), &[]);
     rejected(&mut c, bad);
-    let p = start(&mut c, &u, &t, MAX_RESERVED_REVEALS);
+    let over = tx(
+        &c,
+        &u[0],
+        &t,
+        submit(1, reserve(&c, 2 * DAY_MS, MAX_TEAM_SEALED_PROPOSAL_VOTES + 1)),
+        &[],
+    );
+    rejected(&mut c, over);
+    let p = start(&mut c, &u, &t, MAX_TEAM_SEALED_PROPOSAL_VOTES);
     let r = p.seal().unwrap().request;
     let more = tx(&c, &u[0], &t, submit(2, reserve(&c, 2 * DAY_MS, 1)), &[]);
     rejected(&mut c, more);
@@ -717,4 +725,817 @@ fn qvsp_g3_sealed_record_ttl_includes_pulse_reveal_and_candidate_delay() {
             }
         }
     }
+}
+
+#[test]
+fn qvsp_phase1_security_and_governance_invariants() {
+    use crate::stake::{MAX_STAKE_WINDOWS, MAX_TEAM_INSTANCE_STAKE_WINDOWS, PROTOCOL_RESERVED_STAKE_WINDOWS};
+    use SystemGovAction as Sys;
+
+    // 1. R-02: Unsealed genesis `set_target_gas_per_window` & G2 `[50%, 200%]` adjustment envelope.
+    let (mut c, u) = g2::boot_profile(false, true);
+    {
+        let (mut fresh, _) = boot_headless_test_chain();
+        let mut snap = fresh.export_ledger_snapshot();
+        assert!(snap.set_target_gas_per_window(0).is_err());
+        assert!(snap.set_target_gas_per_window(u64::MAX / 10).is_err());
+        snap.set_target_gas_per_window(250_000).unwrap();
+        fresh.restore_ledger_snapshot(snap).unwrap();
+        assert_eq!(fresh.gas_rate.target_gas_per_window, 250_000);
+    }
+    let sys_target = c.qvsp_economics().unwrap().g2.unwrap().config();
+    let base_target = c.gas_rate.target_gas_per_window;
+    // > 200% rejected, == 200% accepted!
+    let too_high = g2::tx(
+        &c,
+        &u[0],
+        Cmd::SubmitGovernanceProposal {
+            proposal_id: 1,
+            action: Box::new(GovernanceAction::System {
+                system_action: Box::new(Sys::UpdateProtocolParams {
+                    target_gas_per_window: Some(base_target * 2 + 1),
+                    storage_bond_bytes_per_gas: None,
+                    beacon_window_slots: None,
+                }),
+            }),
+            deposit_gas: 200,
+        },
+    );
+    rejected(&mut c, too_high);
+    let double_ok = g2::tx(
+        &c,
+        &u[0],
+        Cmd::SubmitGovernanceProposal {
+            proposal_id: 1,
+            action: Box::new(GovernanceAction::System {
+                system_action: Box::new(Sys::UpdateProtocolParams {
+                    target_gas_per_window: Some(base_target * 2),
+                    storage_bond_bytes_per_gas: None,
+                    beacon_window_slots: None,
+                }),
+            }),
+            deposit_gas: 200,
+        },
+    );
+    step(&mut c, vec![double_ok]).unwrap();
+    let p1 = g2::proposal(&c, 1).reference().unwrap();
+    let votes: Vec<_> = u[..5]
+        .iter()
+        .map(|v| {
+            g2::tx(
+                &c,
+                v,
+                Cmd::CastGovernanceVote {
+                    proposal: p1,
+                    role: Role::Validator,
+                    choice: Choice::Yes,
+                },
+            )
+        })
+        .collect();
+    step(&mut c, votes).unwrap();
+    let unlock = g2::proposal(&c, 1).executable_after_unix_ms;
+    let exec_double = g2::tx(&c, &u[6], Cmd::ExecuteGovernanceProposal { proposal: p1 });
+    at(&mut c, unlock, vec![exec_double]).unwrap();
+    assert_eq!(c.gas_rate.target_gas_per_window, base_target * 2);
+
+    // 2. C-03: Permissionless third-party (`u[6] != g.sponsor u[0]`) executes `ManageSystemCollection`
+    //    to create and later delete `sys:gov/bulletins` via `sys:gov/config` vault transfer.
+    let mut bul_ref = CollectionRef {
+        ns_owner: NamespaceOwner::gov(),
+        collection_slug: BULLETINS.into(),
+        expected_instance_id: 0,
+        expected_policy_seq: 0,
+    };
+    let create_bul = g2::tx(
+        &c,
+        &u[0],
+        Cmd::SubmitGovernanceProposal {
+            proposal_id: 2,
+            action: Box::new(GovernanceAction::System {
+                system_action: Box::new(Sys::ManageSystemCollection {
+                    target: bul_ref.clone(),
+                    policy: Some(CollectionPolicy {
+                        write: VerifyGuard::owner(u[6].0),
+                        revoke_or_delete: Some(VerifyGuard::owner(u[6].0)),
+                        veto: None,
+                        vetkd_read_guard: None,
+                    }),
+                }),
+            }),
+            deposit_gas: 1000,
+        },
+    );
+    step(&mut c, vec![create_bul]).unwrap();
+    let p2 = g2::proposal(&c, 2).reference().unwrap();
+    let votes: Vec<_> = u[..5]
+        .iter()
+        .map(|v| {
+            g2::tx(
+                &c,
+                v,
+                Cmd::CastGovernanceVote {
+                    proposal: p2,
+                    role: Role::Validator,
+                    choice: Choice::Yes,
+                },
+            )
+        })
+        .collect();
+    step(&mut c, votes).unwrap();
+    bul_ref.expected_instance_id = c.qvsp_economics().unwrap().next_collection_instance_id;
+    bul_ref.expected_policy_seq = 1;
+    let unlock = g2::proposal(&c, 2).executable_after_unix_ms;
+    let sponsor_locked_before = c.accounts[&u[0].0].locked_storage_gas;
+    // Third-party `u[6]` (NOT `g.sponsor` `u[0]`) settles `ManageSystemCollection`!
+    let exec_bul = g2::tx(&c, &u[6], Cmd::ExecuteGovernanceProposal { proposal: p2 });
+    at(&mut c, unlock, vec![exec_bul]).unwrap();
+    assert!(c.app_row(&bul_ref.key().unwrap()).is_some());
+    assert_eq!(c.accounts[&u[0].0].locked_storage_gas, sponsor_locked_before);
+    assert_eq!(cold(&c).v8_state_root(), c.v8_state_root());
+
+    // 3. C-04 & R-04: Low-turnout `NoWithVeto` (< quorum) and early `VetoOrCancel` do NOT burn deposit;
+    //    stale `key_epoch` credential handover cancels immediately before `handover_until`.
+    {
+        let (mut tc, tu) = g2::boot_profile(false, false);
+        let owner = &tu[6];
+        let voter_small = &tu[7];
+        let mut cfg = g1::config(owner);
+        cfg.weight_source = VoteWeightSource::FixedAccountWeights {
+            weights: BTreeMap::from([(owner.0, 90), (voter_small.0, 10)]),
+        };
+        cfg.quorum_bps = 5000;
+        cfg.permissions_mask |= GOV_ROTATE;
+        cfg.timelock_delay_ms = 3 * DAY_MS;
+        let inst = tc.qvsp_economics().unwrap().next_collection_instance_id;
+        let t_ref = CollectionRef {
+            ns_owner: NamespaceOwner::Account {
+                owner_account: owner.0,
+            },
+            collection_slug: "dao-config".into(),
+            expected_instance_id: inst,
+            expected_policy_seq: 1,
+        };
+        let install_tx = tx(
+            &tc,
+            owner,
+            &owner.request("dao-config", 0, create(0)).target,
+            Cmd::InstallAppModule {
+                config: Box::new(cfg),
+                vault_bond_gas: 300,
+            },
+            &[],
+        );
+        step(&mut tc, vec![install_tx]).unwrap();
+        let sig_act = GovernanceAction::Signaling {
+            memo_digest: [0xAB; 32].into(),
+        };
+        let pref1 = ProposalRef {
+            proposal_id: 1,
+            action_digest: sig_act.digest().unwrap().into(),
+        };
+        // Proposal 1: 10% turnout votes NoWithVeto (< 50% quorum) -> rejected WITHOUT burning deposit!
+        let sub1 = tx(
+            &tc,
+            owner,
+            &t_ref,
+            Cmd::SubmitGovernanceProposal {
+                proposal_id: 1,
+                action: Box::new(sig_act.clone()),
+                deposit_gas: 17,
+            },
+            &[],
+        );
+        step(&mut tc, vec![sub1]).unwrap();
+        let v1 = tx(
+            &tc,
+            voter_small,
+            &t_ref,
+            Cmd::CastGovernanceVote {
+                proposal: pref1,
+                role: Role::Member,
+                choice: Choice::NoWithVeto,
+            },
+            &[],
+        );
+        step(&mut tc, vec![v1]).unwrap();
+        let dl1 = pending(&tc, &t_ref, 1).deadline_ms;
+        let close1 = tx(&tc, voter_small, &t_ref, Cmd::ExecuteGovernanceProposal { proposal: pref1 }, &[]);
+        at(&mut tc, dl1, vec![close1]).unwrap();
+        let closed1 = pending(&tc, &t_ref, 1);
+        assert_eq!(closed1.status, GOV_REJECTED);
+        assert!(!closed1.burned);
+
+        // Proposal 2: 100% turnout votes NoWithVeto, then security guard vetoes BEFORE `deadline_ms` -> NO burn!
+        let pref2 = ProposalRef {
+            proposal_id: 2,
+            action_digest: sig_act.digest().unwrap().into(),
+        };
+        let sub2 = tx(
+            &tc,
+            owner,
+            &t_ref,
+            Cmd::SubmitGovernanceProposal {
+                proposal_id: 2,
+                action: Box::new(sig_act),
+                deposit_gas: 17,
+            },
+            &[],
+        );
+        step(&mut tc, vec![sub2]).unwrap();
+        let v2a = tx(
+            &tc,
+            owner,
+            &t_ref,
+            Cmd::CastGovernanceVote {
+                proposal: pref2,
+                role: Role::Member,
+                choice: Choice::NoWithVeto,
+            },
+            &[],
+        );
+        step(&mut tc, vec![v2a]).unwrap();
+        let early_veto = tx(
+            &tc,
+            owner,
+            &t_ref,
+            Cmd::VetoOrCancelGovernanceProposal { proposal: pref2 },
+            &[],
+        );
+        step(&mut tc, vec![early_veto]).unwrap();
+        let closed2 = pending(&tc, &t_ref, 2);
+        assert_eq!(closed2.status, GOV_CANCELLED);
+        assert!(!closed2.burned);
+
+        // Proposal 3 (R-04): Pending `AccountRotateCredentials` handover immediately cancelled when `key_epoch` changes!
+        let (new_pk, _) = <ml_dsa_65::KG as fips204::traits::KeyGen>::keygen_from_seed(&[0xEE; 32]);
+        let new_pk_bytes: serde_bytes::ByteBuf = fips204::traits::SerDes::into_bytes(new_pk).to_vec().into();
+        let next_creds = vec![crate::chain_kernel::PasskeyCredential {
+            cred_id: "k".into(),
+            alg: CosePasskeyAlg::MlDsa65PostQuantum,
+            public_key_bytes: new_pk_bytes.clone(),
+            webauthn_rp_id_sha256: None,
+        }];
+        let rot_act = GovernanceAction::AccountRotateCredentials {
+            next_credentials_digest: credential_commitment(&next_creds).unwrap(),
+            enable_pq_lock: true,
+            grant_ttl_ms: 5 * DAY_MS,
+        };
+        let pref3 = ProposalRef {
+            proposal_id: 3,
+            action_digest: rot_act.digest().unwrap().into(),
+        };
+        let sub3 = tx(
+            &tc,
+            owner,
+            &t_ref,
+            Cmd::SubmitGovernanceProposal {
+                proposal_id: 3,
+                action: Box::new(rot_act),
+                deposit_gas: 17,
+            },
+            &[],
+        );
+        step(&mut tc, vec![sub3]).unwrap();
+        let v3 = tx(
+            &tc,
+            owner,
+            &t_ref,
+            Cmd::CastGovernanceVote {
+                proposal: pref3,
+                role: Role::Member,
+                choice: Choice::Yes,
+            },
+            &[],
+        );
+        step(&mut tc, vec![v3]).unwrap();
+        let unlock3 = pending(&tc, &t_ref, 3).executable_after_unix_ms;
+        let exec3 = tx(&tc, owner, &t_ref, Cmd::ExecuteGovernanceProposal { proposal: pref3 }, &[]);
+        at(&mut tc, unlock3, vec![exec3]).unwrap();
+        assert!(pending(&tc, &t_ref, 3).pending_handover());
+        // Advance `owner`'s `key_epoch` via `RotateOrAddPasskey` while `now < handover_until`.
+        let bump_epoch = g0::tx(
+            &tc,
+            owner,
+            nonce(&tc, owner),
+            SystemPrimitivePayload::RotateOrAddPasskey {
+                new_cred: crate::chain_kernel::PasskeyCredential {
+                    cred_id: "k2".into(),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: new_pk_bytes,
+                    webauthn_rp_id_sha256: None,
+                },
+                enable_pq_lock: true,
+            },
+        );
+        step(&mut tc, vec![bump_epoch]).unwrap();
+        assert!(tc.last_block_timestamp_ms < pending(&tc, &t_ref, 3).control.unwrap().handover_until);
+        // Any account (`voter_small`) can immediately close the stale handover without waiting 5 days!
+        let release_stale = tx(
+            &tc,
+            voter_small,
+            &t_ref,
+            Cmd::ExecuteGovernanceProposal { proposal: pref3 },
+            &[],
+        );
+        step(&mut tc, vec![release_stale]).unwrap();
+        assert_eq!(pending(&tc, &t_ref, 3).status, GOV_CANCELLED);
+        assert_eq!(cold(&tc).v8_state_root(), tc.v8_state_root());
+    }
+
+    // 4. S-01 & S-02: Cross-tenant quota isolation for G0 native stake windows and G3 sealed reveal slots.
+    {
+        let (mut ic, iu) = g2::boot_profile(false, true);
+        // Low-deposit team native stake module (< 16 Gas) must be rejected (`S-01`).
+        let mut cheap = g1::config(&iu[0]);
+        cheap.weight_source = VoteWeightSource::NativeL1MatureStake;
+        cheap.min_proposal_deposit_gas = 15;
+        let bad_install = tx(
+            &ic,
+            &iu[0],
+            &iu[0].request("cheap-config", 0, create(0)).target,
+            Cmd::InstallAppModule {
+                config: Box::new(cheap),
+                vault_bond_gas: 100,
+            },
+            &[],
+        );
+        rejected(&mut ic, bad_install);
+
+        // Fill all 6 * 512 = 3,072 non-protocol G3 reveal slots AND 6 * 2 = 12 non-protocol G0 windows!
+        let team_cap = (MAX_STAKE_WINDOWS - PROTOCOL_RESERVED_STAKE_WINDOWS) / MAX_TEAM_INSTANCE_STAKE_WINDOWS;
+        assert_eq!(team_cap, 6);
+        for (idx, owner) in iu.iter().take(team_cap).enumerate() {
+            let slug = format!("t{idx}-config");
+            let mut cfg = g1::config(owner);
+            cfg.weight_source = VoteWeightSource::NativeL1MatureStake;
+            cfg.allow_sealed_ballots = true;
+            cfg.voting_period_ms = 2 * DAY_MS;
+            let inst = ic.qvsp_economics().unwrap().next_collection_instance_id;
+            let install_tx = tx(
+                &ic,
+                owner,
+                &owner.request(&slug, 0, create(0)).target,
+                Cmd::InstallAppModule {
+                    config: Box::new(cfg),
+                    vault_bond_gas: 200,
+                },
+                &[],
+            );
+            step(&mut ic, vec![install_tx]).unwrap();
+            let tref = CollectionRef {
+                ns_owner: NamespaceOwner::Account {
+                    owner_account: owner.0,
+                },
+                collection_slug: slug,
+                expected_instance_id: inst,
+                expected_policy_seq: 1,
+            };
+            // First proposal: sealed with 512 votes (takes 1 G0 window + 512 G3 team reveal slots).
+            let r_seal = reserve(&ic, 2 * DAY_MS, MAX_TEAM_SEALED_PROPOSAL_VOTES);
+            let p_seal = tx(&ic, owner, &tref, submit(1, r_seal), &[]);
+            step(&mut ic, vec![p_seal]).unwrap();
+            // Second concurrent sealed proposal on same team must be rejected (`sealed_pending == true`).
+            let p_seal_dup = tx(&ic, owner, &tref, submit(2, reserve(&ic, 2 * DAY_MS, 1)), &[]);
+            rejected(&mut ic, p_seal_dup);
+            // Second transparent proposal on same team succeeds (2nd G0 window for this team).
+            let p_trans = tx(
+                &ic,
+                owner,
+                &tref,
+                Cmd::SubmitGovernanceProposal {
+                    proposal_id: 2,
+                    action: Box::new(GovernanceAction::Signaling {
+                        memo_digest: [idx as u8 + 1; 32].into(),
+                    }),
+                    deposit_gas: 17,
+                },
+                &[],
+            );
+            step(&mut ic, vec![p_trans]).unwrap();
+            // Third G0 window on same team is rejected (`MAX_TEAM_INSTANCE_STAKE_WINDOWS = 2`).
+            let p_third = tx(
+                &ic,
+                owner,
+                &tref,
+                Cmd::SubmitGovernanceProposal {
+                    proposal_id: 3,
+                    action: Box::new(GovernanceAction::Signaling {
+                        memo_digest: [99; 32].into(),
+                    }),
+                    deposit_gas: 17,
+                },
+                &[],
+            );
+            rejected(&mut ic, p_third);
+        }
+
+        // Now 12 G0 windows and 3,072 G3 reveal slots are held by teams.
+        // A 7th team cannot open EITHER a G0 native proposal OR a FixedAccountWeights G3 sealed proposal!
+        let seventh = &iu[6];
+        let mut cfg_native = g1::config(seventh);
+        cfg_native.weight_source = VoteWeightSource::NativeL1MatureStake;
+        let inst7 = ic.qvsp_economics().unwrap().next_collection_instance_id;
+        let install7 = tx(
+            &ic,
+            seventh,
+            &seventh.request("t7-config", 0, create(0)).target,
+            Cmd::InstallAppModule {
+                config: Box::new(cfg_native),
+                vault_bond_gas: 200,
+            },
+            &[],
+        );
+        step(&mut ic, vec![install7]).unwrap();
+        let tref7 = CollectionRef {
+            ns_owner: NamespaceOwner::Account {
+                owner_account: seventh.0,
+            },
+            collection_slug: "t7-config".into(),
+            expected_instance_id: inst7,
+            expected_policy_seq: 1,
+        };
+        let blocked_g0 = tx(
+            &ic,
+            seventh,
+            &tref7,
+            Cmd::SubmitGovernanceProposal {
+                proposal_id: 1,
+                action: Box::new(GovernanceAction::Signaling {
+                    memo_digest: [7; 32].into(),
+                }),
+                deposit_gas: 17,
+            },
+            &[],
+        );
+        rejected(&mut ic, blocked_g0);
+
+        let mut cfg_fixed_seal = g1::config(seventh);
+        cfg_fixed_seal.allow_sealed_ballots = true;
+        cfg_fixed_seal.voting_period_ms = 2 * DAY_MS;
+        let inst8 = ic.qvsp_economics().unwrap().next_collection_instance_id;
+        let install8 = tx(
+            &ic,
+            seventh,
+            &seventh.request("t8-config", 0, create(0)).target,
+            Cmd::InstallAppModule {
+                config: Box::new(cfg_fixed_seal),
+                vault_bond_gas: 200,
+            },
+            &[],
+        );
+        step(&mut ic, vec![install8]).unwrap();
+        let tref8 = CollectionRef {
+            ns_owner: NamespaceOwner::Account {
+                owner_account: seventh.0,
+            },
+            collection_slug: "t8-config".into(),
+            expected_instance_id: inst8,
+            expected_policy_seq: 1,
+        };
+        let blocked_g3 = tx(&ic, seventh, &tref8, submit(1, reserve(&ic, 2 * DAY_MS, 1)), &[]);
+        rejected(&mut ic, blocked_g3);
+
+        // Yet `sys:gov` protocol governance STILL succeeds for BOTH a sealed Class 2 proposal
+        // (using the reserved 1,024 protocol reveal slots + reserved G0 window) AND an emergency hotfix!
+        let sys_cfg = ic.qvsp_economics().unwrap().g2.unwrap().config();
+        let r_gov = reserve(&ic, 7 * DAY_MS, PROTOCOL_RESERVED_REVEALS);
+        let gov_sealed = tx(
+            &ic,
+            &iu[0],
+            &sys_cfg,
+            Cmd::SubmitSealedGovernanceProposal {
+                proposal_id: 1,
+                action: Box::new(GovernanceAction::System {
+                    system_action: Box::new(Sys::RotateSecurityCouncil {
+                        members: ic.qvsp_economics().unwrap().g2.unwrap().council,
+                    }),
+                }),
+                deposit_gas: 1000,
+                reservation: r_gov,
+            },
+            &[],
+        );
+        step(&mut ic, vec![gov_sealed]).unwrap();
+        let cap = ic.qvsp_economics().unwrap().reveal_capacity.unwrap();
+        assert_eq!((cap.slots, cap.team_slots), (MAX_RESERVED_REVEALS, 3072));
+
+        let hotfix = org::approve(
+            &iu[0],
+            &ic,
+            nonce(&ic, &iu[0]),
+            QvspRequest {
+                target: sys_cfg,
+                action: QvspAction::GovernanceV1 {
+                    command: Box::new(Cmd::SubmitGovernanceProposal {
+                        proposal_id: 2,
+                        action: Box::new(GovernanceAction::System {
+                            system_action: Box::new(g2::upgrade(&ic, 1, true, 0)),
+                        }),
+                        deposit_gas: 0,
+                    }),
+                },
+                read_collections: vec![],
+                projection: Default::default(),
+                max_debit_gas: 100,
+            },
+            &[&iu[1], &iu[2]],
+        );
+        step(&mut ic, vec![hotfix]).unwrap();
+        // Verify order-independent cold restore reconciliation (`reconcile_governance`)!
+        assert_eq!(cold(&ic).v8_state_root(), ic.v8_state_root());
+    }
+
+    // 5. S-03: `ChainAuthSnapshot` rejects zero-balance 0-Gas pipelining and missing 0-Gas targets.
+    {
+        let mut zc = cold(&c);
+        let broke = &u[7];
+        let drained = {
+            let mut acct = zc.accounts.get_mut(&broke.0).unwrap();
+            let d = acct.minted_gas + acct.received_gas;
+            acct.minted_gas = 0;
+            acct.received_gas = 0;
+            d
+        };
+        zc.total_gas_supply -= drained;
+        let snap = ChainAuthSnapshot::from_chain(&zc);
+        let n1 = zc.accounts[&broke.0].tx_nonce + 1;
+        // Missing cert serial at nonce == min_nonce -> rejected immediately at mempool admission!
+        let fake_cert = g0::tx(
+            &zc,
+            broke,
+            n1,
+            SystemPrimitivePayload::RevokeCert {
+                serial_be: vec![0x99; 16].into(),
+                reason_code: 0,
+                revocation_utc: String::new(),
+            },
+        );
+        assert!(snap
+            .verify_mempool_tx_admission(&fake_cert)
+            .unwrap_err()
+            .contains("ZERO_GAS_TARGET_MISSING"));
+        // Pipelined nonce `n1 + 1` from zero-balance account -> rejected immediately!
+        let pipelined = g0::tx(
+            &zc,
+            broke,
+            n1 + 1,
+            SystemPrimitivePayload::VetoAccountRecovery {
+                recovery_id: [1u8; 32].into(),
+            },
+        );
+        assert!(snap
+            .verify_mempool_tx_admission(&pipelined)
+            .unwrap_err()
+            .contains("ZERO_GAS_PIPELINE_DENIED"));
+        // Missing QVSP record revocation -> rejected immediately!
+        let fake_app = broke.sign(
+            &zc,
+            n1,
+            broke.request(
+                "nonexistent",
+                99,
+                QvspAction::RevokeAppRecord {
+                    record_key: b"missing".to_vec().into(),
+                    expected_seq_no: 1,
+                    reason_code: 1,
+                },
+            ),
+        );
+        assert!(snap
+            .verify_mempool_tx_admission(&fake_app)
+            .unwrap_err()
+            .contains("ZERO_GAS_TARGET_MISSING"));
+        let _ = sys_target;
+    }
+}
+
+#[test]
+fn qvsp_phase5_strict_prefetch_covers_all_tx_families_with_zero_misses() {
+    let (mut c, u) = g2::boot_profile(false, true);
+
+    // Helper: execute a block through `build_in_memory_strict_prefetch_view(..., panic_on_miss = true)`
+    // AND assert zero missed keys + identical `StateDelta` to unprefetched execution!
+    let step_strict_prefetch = |chain: &mut Chain, now_ms: u64, txs: Vec<SignedPasskeyTx>| {
+        let h = chain.height + 1;
+        let randao = chain
+            .accounts
+            .get(&PROPOSER)
+            .map(|_| headless_gateway_randao(chain));
+        let pf =
+            chain.build_in_memory_strict_prefetch_view(PROPOSER, now_ms, &txs, &[], true);
+        let out_pf = chain
+            .prepare_simplex_block_filtered_with_randao_hints_and_prefetch(
+                PROPOSER,
+                h,
+                now_ms,
+                h,
+                [0x61; 32],
+                randao,
+                vec![],
+                vec![],
+                vec![],
+                txs.clone(),
+                None,
+                Some(&pf),
+                false,
+            )
+            .unwrap();
+        assert!(
+            pf.missed_app_keys().is_empty(),
+            "unexpected missed app keys: {:?}",
+            pf.missed_app_keys()
+        );
+        assert!(
+            pf.missed_stake_keys().is_empty(),
+            "unexpected missed stake keys: {:?}",
+            pf.missed_stake_keys()
+        );
+        let out_ref = chain
+            .prepare_simplex_block_filtered_with_randao(
+                PROPOSER,
+                h,
+                now_ms,
+                h,
+                [0x61; 32],
+                randao,
+                vec![],
+                vec![],
+                vec![],
+                txs.clone(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(out_pf.accepted_txs.len(), out_ref.accepted_txs.len());
+        assert_eq!(
+            out_pf.prepared.state_delta().to_kv_writes().unwrap(),
+            out_ref.prepared.state_delta().to_kv_writes().unwrap()
+        );
+        chain
+            .execute_simplex_block_with_randao(
+                PROPOSER,
+                h,
+                now_ms,
+                h,
+                [0x61; 32],
+                randao,
+                vec![],
+                out_pf.accepted_txs,
+            )
+            .unwrap();
+    };
+
+    // 1. Q0/Q1 collections, member collection & G1 governance installation.
+    let owner = &u[4];
+    let first_inst = c.qvsp_economics().unwrap().next_collection_instance_id;
+    let t1 = c.last_block_timestamp_ms + 2_000;
+    let create_biz = owner.sign(
+        &c,
+        c.accounts[&owner.0].tx_nonce + 1,
+        owner.request("biz", 0, create(0)),
+    );
+    let create_mem = owner.sign(
+        &c,
+        c.accounts[&owner.0].tx_nonce + 2,
+        owner.request(
+            "members",
+            0,
+            QvspAction::GovernanceV1 {
+                command: Box::new(GovernanceCommand::CreateMemberCollection {
+                    weight_attr_slot: 0,
+                    vault_bond_gas: 40,
+                }),
+            },
+        ),
+    );
+    step_strict_prefetch(&mut c, t1, vec![create_biz, create_mem]);
+
+    let biz_ref = owner.request("biz", first_inst, create(0)).target;
+    let mem_ref = owner.request("members", first_inst + 1, create(0)).target;
+    let mut cfg_mod = g1::config(owner);
+    cfg_mod.weight_source = VoteWeightSource::AppMemberCollection {
+        collection: mem_ref.clone(),
+        weight_attr_slot: 0,
+    };
+    cfg_mod.voting_period_ms = DAY_MS;
+    cfg_mod.timelock_delay_ms = DAY_MS;
+    cfg_mod.allowed_target_collections = vec![biz_ref.clone()];
+    cfg_mod.allow_sealed_ballots = false;
+    let team_inst = c.qvsp_economics().unwrap().next_collection_instance_id;
+    let t2 = c.last_block_timestamp_ms + 2_000;
+    let install_gov = owner.sign(
+        &c,
+        c.accounts[&owner.0].tx_nonce + 1,
+        QvspRequest {
+            target: owner.request("team-config", 0, create(0)).target,
+            action: QvspAction::GovernanceV1 {
+                command: Box::new(GovernanceCommand::InstallAppModule {
+                    config: Box::new(cfg_mod.clone()),
+                    vault_bond_gas: 500,
+                }),
+            },
+            projection: Default::default(),
+            read_collections: vec![],
+            max_debit_gas: 1_000,
+        },
+    );
+    step_strict_prefetch(&mut c, t2, vec![install_gov]);
+
+    // 2. Indirect Round-2 lookups: `SetGovernanceMember`, `SubmitGovernanceProposal`,
+    //    `CastGovernanceVote` (reads member table via GovernanceState), `ExecuteGovernanceProposal`
+    //    (reads target record via GovernanceProposal), and G0 `DelegateStake`!
+    let team_cfg = owner.request("team-config", team_inst, create(0)).target;
+    let set_m1 = owner.sign(
+        &c,
+        c.accounts[&owner.0].tx_nonce + 1,
+        QvspRequest {
+            target: team_cfg.clone(),
+            action: QvspAction::GovernanceV1 {
+                command: Box::new(GovernanceCommand::SetGovernanceMember {
+                    member: owner.0,
+                    weight: Some(100),
+                    expected_seq_no: 0,
+                }),
+            },
+            projection: Default::default(),
+            read_collections: vec![],
+            max_debit_gas: 50,
+        },
+    );
+    let prop_action = GovernanceAction::AppPutRecord {
+        target_collection: biz_ref.clone(),
+        value: input(0, 1),
+    };
+    let prop_hash: serde_bytes::ByteArray<32> = prop_action.digest().unwrap().into();
+    let submit_prop = owner.sign(
+        &c,
+        c.accounts[&owner.0].tx_nonce + 2,
+        QvspRequest {
+            target: team_cfg.clone(),
+            action: QvspAction::GovernanceV1 {
+                command: Box::new(GovernanceCommand::SubmitGovernanceProposal {
+                    proposal_id: 1,
+                    action: Box::new(prop_action),
+                    deposit_gas: cfg_mod.min_proposal_deposit_gas,
+                }),
+            },
+            projection: Default::default(),
+            read_collections: vec![],
+            max_debit_gas: 200,
+        },
+    );
+    let deleg = g0::tx(
+        &c,
+        &u[5],
+        c.accounts[&u[5].0].tx_nonce + 1,
+        SystemPrimitivePayload::DelegateStake {
+            validator_account: u[0].0,
+            amount_uqtn: 5_000_000,
+        },
+    );
+    step_strict_prefetch(&mut c, t2 + 2_000, vec![set_m1, submit_prop, deleg]);
+
+    // Vote on proposal #1 (indirectly reads `members` table + voter member row!).
+    let cast_vote = owner.sign(
+        &c,
+        c.accounts[&owner.0].tx_nonce + 1,
+        QvspRequest {
+            target: team_cfg.clone(),
+            action: QvspAction::GovernanceV1 {
+                command: Box::new(GovernanceCommand::CastGovernanceVote {
+                    proposal: ProposalRef {
+                        proposal_id: 1,
+                        action_digest: prop_hash,
+                    },
+                    role: VoteRole::Member,
+                    choice: VoteChoice::Yes,
+                }),
+            },
+            projection: Default::default(),
+            read_collections: vec![],
+            max_debit_gas: 50,
+        },
+    );
+    step_strict_prefetch(&mut c, t2 + 4_000, vec![cast_vote]);
+
+    // Execute proposal #1 after voting + timelock (indirectly reads & writes `biz` formal/staged APPR!).
+    let exec_prop = owner.sign(
+        &c,
+        c.accounts[&owner.0].tx_nonce + 1,
+        QvspRequest {
+            target: team_cfg,
+            action: QvspAction::GovernanceV1 {
+                command: Box::new(GovernanceCommand::ExecuteGovernanceProposal {
+                    proposal: ProposalRef {
+                        proposal_id: 1,
+                        action_digest: prop_hash,
+                    },
+                }),
+            },
+            projection: Default::default(),
+            read_collections: vec![],
+            max_debit_gas: 200,
+        },
+    );
+    step_strict_prefetch(&mut c, t2 + 2 * DAY_MS + 10_000, vec![exec_prop]);
 }

@@ -969,18 +969,14 @@ fn qvsp_g1_proposer_and_veto_guards_read_real_proposal_attributes() {
         },
     };
     let mut cfg = config(owner);
-    cfg.proposer_guard = VerifyGuard {
-        nodes: vec![subject(RecordSource::TargetNew)],
-    };
-    cfg.security_veto_guard = Some(VerifyGuard {
-        nodes: vec![
-            GuardNode::TargetExists,
-            subject(RecordSource::TargetCurrent),
-            GuardNode::AllOf {
-                children: vec![0, 1],
-            },
-        ],
-    });
+    cfg.proposer_guard = VerifyGuard::new(vec![subject(RecordSource::TargetNew)]);
+    cfg.security_veto_guard = Some(VerifyGuard::new(vec![
+        GuardNode::TargetExists,
+        subject(RecordSource::TargetCurrent),
+        GuardNode::AllOf {
+            children: vec![0, 1],
+        },
+    ]));
     send(&mut c, owner, 0, install(cfg)).unwrap();
     let mut peer = cold(&c);
     let submit = gov(&c, owner, proposer, 1, 1, propose(1, signal()));

@@ -320,18 +320,17 @@ impl VerifiedBatchStore {
     /// Records a pre-verified transaction signature token so subsequent `Automaton::verify`
     /// executions skip re-verifying already-authenticated `ML-DSA-65` signatures.
     pub fn record_preverified_auth(&mut self, auth: rta_core::chain_kernel::PreverifiedTxAuth) {
-        if let std::collections::btree_map::Entry::Vacant(e) =
-            self.preverified_tx_cache.entry(auth.tx_digest())
-        {
+        let id = auth.tx_digest();
+        if let std::collections::btree_map::Entry::Vacant(e) = self.preverified_tx_cache.entry(id) {
             e.insert(auth);
-            self.preverified_tx_fifo.push_back(auth.tx_digest());
+            self.preverified_tx_fifo.push_back(id);
             while self.preverified_tx_fifo.len() > MAX_MEMPOOL_TXS * 2 {
                 if let Some(old_id) = self.preverified_tx_fifo.pop_front() {
                     self.preverified_tx_cache.remove(&old_id);
                 }
             }
         } else {
-            self.preverified_tx_cache.insert(auth.tx_digest(), auth);
+            self.preverified_tx_cache.insert(id, auth);
         }
     }
 
@@ -347,7 +346,7 @@ impl VerifiedBatchStore {
             .iter()
             .map(|c| {
                 let id = c.tx_id();
-                self.preverified_tx_cache.get(&id).copied()
+                self.preverified_tx_cache.get(&id).cloned()
             })
             .collect()
     }
@@ -1642,8 +1641,8 @@ where
                             {
                                 let mut bs = batch_store.lock().unwrap();
                                 for e in &entries {
-                                    if let Some(tok) = e.preverified_sig {
-                                        bs.record_preverified_auth(tok);
+                                    if let Some(ref tok) = e.preverified_sig {
+                                        bs.record_preverified_auth(tok.clone());
                                     }
                                 }
                                 if bs.should_store_announced_batch(

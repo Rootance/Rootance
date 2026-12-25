@@ -373,10 +373,11 @@ pub fn verify_organization_claim(
             record_key: key.to_vec().into(),
             record: v.formal.ok_or("missing claim or authority")?,
             instance_id: spec.instance_id,
+            cache: AppWireCache::default(),
         };
         rows.insert(
             reference.key()?,
-            AppValue::Collection(AppCollectionValueWire { spec }),
+            AppValue::Collection(AppCollectionValueWire::new(spec)),
         );
         rows.insert(
             reference.record_key(FORMAL_SLOT, key)?,

@@ -56,6 +56,7 @@ pub(super) fn select_entries(
     let mut result = Vec::new();
     let mut maintenance = 0usize;
     let mut emergency = 0usize;
+    let mut seen_reveal_ballots = std::collections::BTreeSet::new();
     // Always reserve emergencies first. Reveals then have a bounded share,
     // including any reveals in a required nonce prefix.
     let mut reveals = 0usize;
@@ -80,6 +81,14 @@ pub(super) fn select_entries(
             {
                 continue;
             }
+            if opening
+                && tx
+                    .payload
+                    .governance_reveal_ballot_id()
+                    .is_some_and(|id| seen_reveal_ballots.contains(&id))
+            {
+                continue;
+            }
             let Some(&start) = next.get(&tx.sender) else {
                 continue;
             };
@@ -92,6 +101,7 @@ pub(super) fn select_entries(
             let mut left = *budget;
             let mut count = maintenance;
             let mut pending_reveals = reveals;
+            let mut prefix_ballots = std::collections::BTreeSet::new();
             let mut prefix = Vec::new();
             for nonce in start..=tx.nonce {
                 let i = if nonce == tx.nonce {
@@ -101,6 +111,13 @@ pub(super) fn select_entries(
                 } else {
                     break;
                 };
+                if let Some(ballot_id) = pool[i].tx.payload.governance_reveal_ballot_id() {
+                    if seen_reveal_ballots.contains(&ballot_id)
+                        || !prefix_ballots.insert(ballot_id)
+                    {
+                        break;
+                    }
+                }
                 count += usize::from(q1 && pool[i].tx.payload.is_background_maintenance());
                 pending_reveals += usize::from(pool[i].tx.payload.is_governance_reveal());
                 if pending_reveals > MAX_REVEALS_PER_BLOCK
@@ -118,9 +135,10 @@ pub(super) fn select_entries(
             if prefix.last() != Some(&idx) {
                 continue;
             }
+            seen_reveal_ballots.extend(prefix_ballots);
             for i in prefix {
                 chosen[i] = true;
-                result.push((pool[i].tx.clone(), pool[i].preverified_sig));
+                result.push((pool[i].tx.clone(), pool[i].preverified_sig.clone()));
                 emergency += usize::from(pool[i].tx.payload.is_emergency());
             }
             *budget = left;
@@ -182,6 +200,11 @@ pub(super) fn select_entries(
             let reveal = tx.payload.is_governance_reveal();
             if (reveal && reveals == MAX_REVEALS_PER_BLOCK)
                 || (background && maintenance == MAX_BACKGROUND_TXS)
+                || (reveal
+                    && tx
+                        .payload
+                        .governance_reveal_ballot_id()
+                        .is_some_and(|id| seen_reveal_ballots.contains(&id)))
             {
                 sender_blocked[g] = true;
                 break;
@@ -190,6 +213,9 @@ pub(super) fn select_entries(
                 sender_blocked[g] = true;
                 break;
             };
+            if let Some(ballot_id) = tx.payload.governance_reveal_ballot_id() {
+                seen_reveal_ballots.insert(ballot_id);
+            }
             sender_queues[g].pop_front();
             chosen[idx] = true;
             if let Some(nonce) = next.get_mut(&tx.sender) {
@@ -198,7 +224,7 @@ pub(super) fn select_entries(
             maintenance += usize::from(background);
             reveals += usize::from(reveal);
             *budget = remaining;
-            result.push((tx.clone(), entry.preverified_sig));
+            result.push((tx.clone(), entry.preverified_sig.clone()));
         }
     }
     result
@@ -391,5 +417,83 @@ mod tests {
                 .count(),
             32
         );
+    }
+
+    #[test]
+    fn qvsp_g3_duplicate_ballot_reveals_cannot_starve_distinct_voters() {
+        let mut pool = VecDeque::new();
+        let mut next = BTreeMap::new();
+        let spammer = AccountId::from_u128((1 << 64) + 1);
+        next.insert(spammer, 1);
+        // Spammer queues 24 duplicate reveals for their OWN single ballot with consecutive nonces 1..=24.
+        for n in 1..=24 {
+            let mut t = tx(1, n, false);
+            t.payload = P::Qvsp {
+                request: Box::new(QvspRequest {
+                    target: CollectionRef {
+                        ns_owner: NamespaceOwner::gov(),
+                        collection_slug: "config".into(),
+                        expected_instance_id: 1,
+                        expected_policy_seq: 1,
+                    },
+                    action: QvspAction::GovernanceV1 {
+                        command: Box::new(GovernanceCommand::RevealGovernanceVote {
+                            proposal: ProposalRef {
+                                proposal_id: 1,
+                                action_digest: [7; 32].into(),
+                            },
+                            opening: BallotOpening {
+                                voter: spammer,
+                                role: VoteRole::Member,
+                                choice: VoteChoice::Yes,
+                                salt: [n as u8; 32].into(),
+                            },
+                        }),
+                    },
+                    projection: Default::default(),
+                    read_collections: vec![],
+                    max_debit_gas: 0,
+                }),
+            };
+            pool.push_back(t);
+        }
+        // 23 distinct honest voters each queue 1 reveal for their own ballot.
+        for i in 2..=24 {
+            let mut t = tx(i, 1, false);
+            t.payload = P::Qvsp {
+                request: Box::new(QvspRequest {
+                    target: CollectionRef {
+                        ns_owner: NamespaceOwner::gov(),
+                        collection_slug: "config".into(),
+                        expected_instance_id: 1,
+                        expected_policy_seq: 1,
+                    },
+                    action: QvspAction::GovernanceV1 {
+                        command: Box::new(GovernanceCommand::RevealGovernanceVote {
+                            proposal: ProposalRef {
+                                proposal_id: 1,
+                                action_digest: [7; 32].into(),
+                            },
+                            opening: BallotOpening {
+                                voter: t.sender,
+                                role: VoteRole::Member,
+                                choice: VoteChoice::No,
+                                salt: [8; 32].into(),
+                            },
+                        }),
+                    },
+                    projection: Default::default(),
+                    read_collections: vec![],
+                    max_debit_gas: 0,
+                }),
+            };
+            next.insert(t.sender, 1);
+            pool.push_back(t);
+        }
+        let mut left = usize::MAX;
+        let out = select(&pool, &mut left, next, true);
+        // Only 1 reveal from `spammer` + all 23 honest voters' reveals = 24 distinct ballots!
+        assert_eq!(out.len(), 24);
+        assert_eq!(out.iter().filter(|t| t.sender == spammer).count(), 1);
     }
 }

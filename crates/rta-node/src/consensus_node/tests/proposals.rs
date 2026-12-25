@@ -1263,7 +1263,7 @@ fn cached_tx_auth_rejects_a_replaced_witness_signature() {
                 vec![],
                 vec![],
                 vec![candidate],
-                Some(&[Some(token)]),
+                Some(&[Some(token.clone())]),
                 true,
             )
             .unwrap()

@@ -13,6 +13,7 @@ const SESSION: &[u8] = b"QTN-PQII-SESSION-V1";
 const LINK: &[u8] = b"QTN-PQII-GENERATION-LINK-V1";
 pub const MAX_SESSION_SECS: u64 = 8 * 3600;
 pub const MAX_CHALLENGE_SECS: u64 = 300;
+pub const MAX_PENDING_CHALLENGES: usize = 16_384;
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct PqIiSessionDelegation {
@@ -128,6 +129,7 @@ pub struct RelyingParty {
     origin: String,
     bindings: BTreeMap<String, SiteBinding>,
     challenges: BTreeMap<[u8; 32], (u64, u64)>,
+    max_challenges: usize,
 }
 
 impl RelyingParty {
@@ -141,10 +143,26 @@ impl RelyingParty {
             origin: origin.into(),
             bindings: Default::default(),
             challenges: Default::default(),
+            max_challenges: MAX_PENDING_CHALLENGES,
         })
+    }
+    pub fn with_max_challenges(mut self, max: usize) -> Self {
+        self.max_challenges = max.max(1);
+        self
     }
     pub fn challenge(&mut self, now: u64) -> Result<ByteBuf, String> {
         self.challenges.retain(|_, (_, end)| *end > now);
+        while self.challenges.len() >= self.max_challenges {
+            let Some(oldest) = self
+                .challenges
+                .iter()
+                .min_by_key(|(_, &(issued, end))| (end, issued))
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            self.challenges.remove(&oldest);
+        }
         let nonce = *fresh_site();
         let expires = now
             .checked_add(MAX_CHALLENGE_SECS)
@@ -253,5 +271,24 @@ impl RelyingParty {
             },
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qvsp_q4_rp_challenge_table_evicts_oldest_at_capacity() {
+        let mut rp = RelyingParty::new("qtn-test", "https://app.example.test")
+            .unwrap()
+            .with_max_challenges(2);
+        let c1: [u8; 32] = rp.challenge(10).unwrap().as_ref().try_into().unwrap();
+        let c2: [u8; 32] = rp.challenge(11).unwrap().as_ref().try_into().unwrap();
+        assert_eq!(rp.challenges.len(), 2);
+        let c3: [u8; 32] = rp.challenge(12).unwrap().as_ref().try_into().unwrap();
+        assert_eq!(rp.challenges.len(), 2);
+        assert!(!rp.challenges.contains_key(&c1));
+        assert!(rp.challenges.contains_key(&c2) && rp.challenges.contains_key(&c3));
     }
 }

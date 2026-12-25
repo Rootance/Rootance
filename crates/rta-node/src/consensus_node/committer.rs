@@ -33,8 +33,23 @@ pub enum ArchiveRequest {
     Info(u64, oneshot::Sender<Option<FinalizedBlockInfo>>),
     /// Atomically anchored verifiable `StateDb` proof (`KeyValueProof` or `ExclusionProof`).
     ProveState([u8; 32], oneshot::Sender<Option<AnchoredStateProof>>),
+    /// Priority raw state batch fetch for lock-free pre-block QMDB prefetch (`Task 5.2`).
+    PrefetchRawStates(
+        Vec<[u8; 32]>,
+        oneshot::Sender<Option<Vec<([u8; 32], Option<Vec<u8>>)>>>,
+    ),
     /// Multi-key `StateDb` proofs anchored to one atomic commit turn (no intervening commit).
     ProveStateMany(Vec<[u8; 32]>, oneshot::Sender<Option<Vec<AnchoredStateProof>>>),
+    /// Multi-key `StateDb` proofs without per-key `BlockArchive` lookups (`/rpc/app/*`, `Task 4.1`).
+    ProveStateManyLight(
+        Vec<[u8; 32]>,
+        oneshot::Sender<
+            Option<(
+                crate::storage_engine::CommitAnchor,
+                Vec<([u8; 32], crate::storage_engine::VerifiableStateProof)>,
+            )>,
+        >,
+    ),
     /// Point lookup for archive-only proof servers. No QMDB inclusion path is needed.
     ReadBeacon(
         [u8; 32],
@@ -592,6 +607,7 @@ where
             | ArchiveRequest::SpeculativeRegister { .. }
             | ArchiveRequest::SyncPendingBlocks(_)
             | ArchiveRequest::SpeculativeDiscard(_)
+            | ArchiveRequest::PrefetchRawStates(_, _)
             | ArchiveRequest::Commit(_, _)
             | ArchiveRequest::PersistLandmark(_)
             | ArchiveRequest::UpgradeLandmarkStark { .. }
@@ -679,6 +695,9 @@ where
                 }
                 ArchiveRequest::SpeculativeDiscard(prep_token) => {
                     let _ = store.discard_prepared_batch(prep_token);
+                }
+                ArchiveRequest::PrefetchRawStates(keys, reply) => {
+                    reply.send_lossy(store.get_raw_states_batch(&keys).await.ok());
                 }
                 ArchiveRequest::Commit(mut entry, delta) => {
                     let certified = !entry.encoded_certificate.is_empty();
@@ -941,15 +960,237 @@ where
                     reply.send_lossy(store.prove_state_key_anchored(&state_key).await.ok());
                 }
                 ArchiveRequest::ProveStateMany(keys, reply) => {
-                    let out = async {
-                        let mut proofs = Vec::with_capacity(keys.len());
-                        for k in keys {
-                            proofs.push(store.prove_state_key_anchored(&k).await.ok()?);
+                    let mut fatal_err: Option<String> = None;
+                    let mut proofs = Vec::with_capacity(keys.len());
+                    let mut ok = true;
+                    for (ci, chunk) in keys.chunks(4).enumerate() {
+                        if ci > 0 {
+                            loop {
+                                match rx.try_recv() {
+                                    Ok(r) => route(
+                                        r,
+                                        &mut priority_queue,
+                                        &mut mtc_publish_queue,
+                                        &mut read_queue,
+                                    ),
+                                    Err(futures::channel::mpsc::TryRecvError::Closed) => {
+                                        closed = true;
+                                        break;
+                                    }
+                                    Err(futures::channel::mpsc::TryRecvError::Empty) => break,
+                                }
+                            }
+                            while matches!(
+                                priority_queue.front(),
+                                Some(
+                                    ArchiveRequest::SpeculativePrepare { .. }
+                                        | ArchiveRequest::SpeculativeRegister { .. }
+                                        | ArchiveRequest::SyncPendingBlocks(_)
+                                        | ArchiveRequest::SpeculativeDiscard(_)
+                                )
+                            ) {
+                                match priority_queue.pop_front().unwrap() {
+                                    ArchiveRequest::SpeculativePrepare {
+                                        parent_digest,
+                                        height,
+                                        delta,
+                                        reply: prep_reply,
+                                    } => {
+                                        let res = store
+                                            .prepare_speculative_block(parent_digest, height, &delta)
+                                            .await;
+                                        let failure = fatal(store, &res);
+                                        prep_reply.send_lossy(res);
+                                        if let Err(e) = failure {
+                                            fatal_err = Some(e);
+                                            break;
+                                        }
+                                    }
+                                    ArchiveRequest::SpeculativeRegister {
+                                        prep_token,
+                                        simplex_digest,
+                                        header_hash,
+                                        height,
+                                        encoded_block,
+                                    } => {
+                                        let _ = store.register_speculative_block(
+                                            prep_token,
+                                            simplex_digest,
+                                            header_hash,
+                                        );
+                                        if let Some(encoded) = encoded_block {
+                                            if let Err(e) = store
+                                                .append_pending_block(height, simplex_digest, encoded)
+                                                .await
+                                            {
+                                                fatal_err = Some(e);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    ArchiveRequest::SyncPendingBlocks(sync_reply) => {
+                                        let res = store.sync_pending_blocks().await;
+                                        let failure = fatal(store, &res);
+                                        sync_reply.send_lossy(res);
+                                        if let Err(e) = failure {
+                                            fatal_err = Some(e);
+                                            break;
+                                        }
+                                    }
+                                    ArchiveRequest::SpeculativeDiscard(prep_token) => {
+                                        let _ = store.discard_prepared_batch(prep_token);
+                                    }
+                                    _ => unreachable!(),
+                                }
+                            }
+                            if fatal_err.is_some() {
+                                ok = false;
+                                break;
+                            }
                         }
-                        Some(proofs)
+                        for k in chunk {
+                            match store.prove_state_key_anchored(k).await {
+                                Ok(p) => proofs.push(p),
+                                Err(_) => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
                     }
-                    .await;
-                    reply.send_lossy(out);
+                    reply.send_lossy(ok.then_some(proofs));
+                    if let Some(e) = fatal_err {
+                        return Err(e);
+                    }
+                }
+                ArchiveRequest::ProveStateManyLight(keys, reply) => {
+                    let mut fatal_err: Option<String> = None;
+                    let anchor_opt = store.commit_anchor().cloned();
+                    let mut out = Vec::with_capacity(keys.len());
+                    let mut ok = anchor_opt.is_some() && store.check_not_poisoned().is_ok();
+                    if let Some(ref anchor) = anchor_opt {
+                        for (ci, chunk) in keys.chunks(4).enumerate() {
+                            if !ok {
+                                break;
+                            }
+                            if ci > 0 {
+                                loop {
+                                    match rx.try_recv() {
+                                        Ok(r) => route(
+                                            r,
+                                            &mut priority_queue,
+                                            &mut mtc_publish_queue,
+                                            &mut read_queue,
+                                        ),
+                                        Err(futures::channel::mpsc::TryRecvError::Closed) => {
+                                            closed = true;
+                                            break;
+                                        }
+                                        Err(futures::channel::mpsc::TryRecvError::Empty) => break,
+                                    }
+                                }
+                                while matches!(
+                                    priority_queue.front(),
+                                    Some(
+                                        ArchiveRequest::SpeculativePrepare { .. }
+                                            | ArchiveRequest::SpeculativeRegister { .. }
+                                            | ArchiveRequest::SyncPendingBlocks(_)
+                                            | ArchiveRequest::SpeculativeDiscard(_)
+                                    )
+                                ) {
+                                    match priority_queue.pop_front().unwrap() {
+                                        ArchiveRequest::SpeculativePrepare {
+                                            parent_digest,
+                                            height,
+                                            delta,
+                                            reply: prep_reply,
+                                        } => {
+                                            let res = store
+                                                .prepare_speculative_block(
+                                                    parent_digest,
+                                                    height,
+                                                    &delta,
+                                                )
+                                                .await;
+                                            let failure = fatal(store, &res);
+                                            prep_reply.send_lossy(res);
+                                            if let Err(e) = failure {
+                                                fatal_err = Some(e);
+                                                break;
+                                            }
+                                        }
+                                        ArchiveRequest::SpeculativeRegister {
+                                            prep_token,
+                                            simplex_digest,
+                                            header_hash,
+                                            height,
+                                            encoded_block,
+                                        } => {
+                                            let _ = store.register_speculative_block(
+                                                prep_token,
+                                                simplex_digest,
+                                                header_hash,
+                                            );
+                                            if let Some(encoded) = encoded_block {
+                                                if let Err(e) = store
+                                                    .append_pending_block(
+                                                        height,
+                                                        simplex_digest,
+                                                        encoded,
+                                                    )
+                                                    .await
+                                                {
+                                                    fatal_err = Some(e);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        ArchiveRequest::SyncPendingBlocks(sync_reply) => {
+                                            let res = store.sync_pending_blocks().await;
+                                            let failure = fatal(store, &res);
+                                            sync_reply.send_lossy(res);
+                                            if let Err(e) = failure {
+                                                fatal_err = Some(e);
+                                                break;
+                                            }
+                                        }
+                                        ArchiveRequest::SpeculativeDiscard(prep_token) => {
+                                            let _ = store.discard_prepared_batch(prep_token);
+                                        }
+                                        _ => unreachable!(),
+                                    }
+                                }
+                                if fatal_err.is_some() {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            for k in chunk {
+                                match store.prove_state_key(k).await {
+                                    Ok((root, proof))
+                                        if <[u8; 32]>::from(root) == *anchor.state_root =>
+                                    {
+                                        out.push((*k, proof));
+                                    }
+                                    _ => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    reply.send_lossy(if ok {
+                        anchor_opt.map(|a| (a, out))
+                    } else {
+                        None
+                    });
+                    if let Some(e) = fatal_err {
+                        return Err(e);
+                    }
                 }
                 ArchiveRequest::ProveBlockMmb(leaf_idx, reply) => {
                     reply.send_lossy(store.prove_block_inclusion_anchored(leaf_idx).await.ok());

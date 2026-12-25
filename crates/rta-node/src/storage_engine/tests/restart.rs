@@ -20,6 +20,29 @@ fn qvsp_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
         let budget = vetkd_budget_state_key(&snap.threshold_accounting.master.master_key_id);
         chain.restore_ledger_snapshot(snap).unwrap();
 
+        let mut extra_members = Vec::new();
+        for seed in [0x61u8, 0x62u8, 0x63u8] {
+            let (mpk, _) = ml_dsa_65::KG::keygen_from_seed(&[seed; 32]);
+            let mpk_bytes = mpk.into_bytes();
+            let mid = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &mpk_bytes, 0);
+            chain
+                .apply_system_op(SystemOp::RegisterAccount {
+                    account: mid,
+                    add_bond_uqtn: 100 * MICRO_QTN,
+                    add_liquid_uqtn: 100 * MICRO_QTN,
+                    credential: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
+                        cred_id: "m".into(),
+                        alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                        public_key_bytes: mpk_bytes.to_vec().into(),
+                    },
+                    derivation_nonce: 0,
+                    pq_lock: true,
+                })
+                .unwrap();
+            extra_members.push(mid);
+        }
+        chain.pending_system_ops.clear();
         let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[0x5D; 32]);
         let pk = pk.into_bytes();
         let alg = CosePasskeyAlg::MlDsa65PostQuantum;
@@ -39,6 +62,27 @@ fn qvsp_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
                 pq_lock: true,
             })
             .unwrap();
+        chain.committee_epochs.insert(
+            rta_core::committee::ThresholdKeySlot::VetKd,
+            rta_core::committee::CommitteeEpochState {
+                key_slot: rta_core::committee::ThresholdKeySlot::VetKd,
+                epoch: 1,
+                threshold: 3,
+                public_key_bytes: cbor2::to_canonical_vec(&chain.vetkd_mpk).unwrap().into(),
+                members: BTreeMap::from([
+                    (1, owner),
+                    (2, extra_members[0]),
+                    (3, extra_members[1]),
+                    (4, extra_members[2]),
+                ]),
+                share_commitments: (1..=4).map(|i| (i, [i as u8; 32].into())).collect(),
+                transport_keys: Default::default(),
+                pending_reshare: None,
+                pairwise_seed_commitments: Default::default(),
+                pair_versions: Default::default(),
+                active_signing_disputes: Default::default(),
+            },
+        );
         let mut store = StorageEngine::open_simulation(context.child("q0"), "qvsp")
             .await
             .unwrap();
@@ -96,34 +140,32 @@ fn qvsp_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
         // A proof that predates this block cannot satisfy a current guard.
         let (_, old_proof) = store.prove_state_key(&dep).await.unwrap();
         let uri = "urn:qvsp:reader";
-        let read = VerifyGuard {
-            nodes: vec![
-                GuardNode::DepRecordActive {
-                    dep_idx: 0,
-                    expected_ns_owner: None,
-                    expected_collection_slug: "a".into(),
-                    expected_instance_id: 1,
-                    expected_policy_seq: 1,
-                    pinned_record_key: Some(b"team:key".to_vec().into()),
-                    expected_schema_id: Some([1; 32].into()),
-                },
-                GuardNode::VetKdSubIdPrefixKey {
-                    dep_idx: 0,
-                    delimiter: b'/',
-                    key_delimiter: b':',
-                },
-                GuardNode::AllOf {
-                    children: vec![0, 1],
-                },
-                GuardNode::OwnsVerifiedIdentity {
-                    subject: SubjectRef::TxSender,
-                    identity_uri: uri.into(),
-                },
-                GuardNode::AnyOf {
-                    children: vec![2, 3],
-                },
-            ],
-        };
+        let read = VerifyGuard::new(vec![
+            GuardNode::DepRecordActive {
+                dep_idx: 0,
+                expected_ns_owner: None,
+                expected_collection_slug: "a".into(),
+                expected_instance_id: 1,
+                expected_policy_seq: 1,
+                pinned_record_key: Some(b"team:key".to_vec().into()),
+                expected_schema_id: Some([1; 32].into()),
+            },
+            GuardNode::VetKdSubIdPrefixKey {
+                dep_idx: 0,
+                delimiter: b'/',
+                key_delimiter: b':',
+            },
+            GuardNode::AllOf {
+                children: vec![0, 1],
+            },
+            GuardNode::OwnsVerifiedIdentity {
+                subject: SubjectRef::TxSender,
+                identity_uri: uri.into(),
+            },
+            GuardNode::AnyOf {
+                children: vec![2, 3],
+            },
+        ]);
         let mut docs = reference("docs", 3);
         docs.expected_policy_seq = 2;
         let (tpk, _) = rta_core::pq_vetkd::generate_transport_keypair(
@@ -158,7 +200,7 @@ fn qvsp_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
             }),
             sign(8, SystemPrimitivePayload::DeriveVetKdIdentityKey {
                 app_read_deps: vec![dep.into()],
-                scope: docs.into(),
+                scope: docs.clone().into(),
                 sub_identity: "team/doc".into(),
                 tpk,
                 dacme_attestations: vec![],
@@ -267,6 +309,39 @@ fn qvsp_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
         let current = proofs.insert(dep, old_proof).unwrap();
         assert!(check(&proofs).is_err(), "cannot mix state roots");
         proofs.insert(dep, current);
+        // S-04: `VerifiedHead::check_bundle` must accept `threshold_proofs` and reject any truncated Q2 `app_derivation` bundle!
+        let (_, mut full_bundle) = reopened
+            .threshold_proofs(
+                rta_core::committee::ThresholdKeySlot::VetKd,
+                call.call_id(),
+                None,
+            )
+            .await
+            .unwrap();
+        head.check_bundle(
+            rta_core::committee::ThresholdKeySlot::VetKd,
+            call.call_id(),
+            &full_bundle,
+        )
+        .unwrap();
+        for required_q2_key in [
+            docs.key().unwrap(),
+            dep,
+            reference("a", 1).key().unwrap(),
+            uri_key,
+        ] {
+            let saved = full_bundle.remove(&required_q2_key).unwrap();
+            assert!(
+                head.check_bundle(
+                    rta_core::committee::ThresholdKeySlot::VetKd,
+                    call.call_id(),
+                    &full_bundle,
+                )
+                .is_err(),
+                "check_bundle must reject bundle missing Q2 key"
+            );
+            full_bundle.insert(required_q2_key, saved);
+        }
         proofs.remove(&reference("a", 1).key().unwrap());
         assert!(
             check(&proofs).is_err(),
@@ -621,5 +696,476 @@ fn four_pillar_storage_engine_speculative_pipeline_proofs_and_cold_restart() {
             .await
             .unwrap();
         assert_eq!(fourth.landmarks_list().await, vec![landmark(1), landmark(2)]);
+    });
+}
+
+#[test]
+fn qvsp_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
+    use fips204::{ml_dsa_65, traits::KeyGen};
+    use rta_core::chain_kernel::{
+        derive_account_id, sign_passkey_tx_for_chain, CosePasskeyAlg, PasskeyCredential,
+        SystemPrimitivePayload,
+    };
+    use rta_core::qvsp::{
+        AppBlueprint, BondAccountingMode, CollectionDraft, CollectionPolicy, CollectionRef,
+        MAX_APP_RECORD_WIRE_BYTES, MutationMode, NamespaceOwner, QvspAction, QvspRequest,
+        RecordInput, ScalarAttr, VerifyGuard,
+    };
+
+    let runner = deterministic::Runner::seeded(20261225);
+    runner.start(|context| async move {
+        let mut ref_chain = make_small_chain(77);
+        let proposer = AccountId::GATEWAY_PROPOSER;
+        let (owner_pk, owner_sk) = ml_dsa_65::KG::keygen_from_seed(&[0x44; 32]);
+        let owner_cred = PasskeyCredential {
+            cred_id: "k".into(),
+            alg: CosePasskeyAlg::MlDsa65PostQuantum,
+            public_key_bytes: owner_pk.into_bytes().to_vec().into(),
+            webauthn_rp_id_sha256: None,
+        };
+        let owner = derive_account_id(
+            CosePasskeyAlg::MlDsa65PostQuantum,
+            &owner_cred.public_key_bytes,
+            0,
+        );
+        ref_chain.genesis_unix_ms = 1_750_000_000_000;
+        ref_chain.last_block_timestamp_ms = ref_chain.genesis_unix_ms;
+        ref_chain
+            .apply_system_op(SystemOp::RegisterAccount {
+                account: owner,
+                credential: owner_cred,
+                derivation_nonce: 0,
+                pq_lock: true,
+                add_bond_uqtn: 100 * MICRO_QTN,
+                add_liquid_uqtn: 1_000_000 * MICRO_QTN,
+            })
+            .unwrap();
+        ref_chain.pending_system_ops.clear();
+        let mut snap = ref_chain.export_ledger_snapshot();
+        snap.set_target_gas_per_window(100_000).unwrap();
+        snap.schedule_qvsp(1).unwrap();
+        snap.schedule_qvsp_q1(1).unwrap();
+        ref_chain.restore_ledger_snapshot(snap).unwrap();
+
+        let mut store = StorageEngine::open_simulation(context.child("paged_run1"), "val-p5")
+            .await
+            .unwrap();
+        let gen_digest = [0x10; 32];
+        store
+            .seed_genesis_if_empty(&ref_chain, gen_digest)
+            .await
+            .unwrap();
+
+        let mut parent_digest = gen_digest;
+        let prep_step = |chain: &mut Chain, txs: Vec<_>| {
+            let h = chain.height + 1;
+            let ts = chain.last_block_timestamp_ms + 2_000;
+            let prep = chain
+                .prepare_simplex_block(proposer, h, ts, h, [h as u8; 32], vec![], txs)
+                .unwrap();
+            (h, prep)
+        };
+
+        // Block 1: Mint plentiful Gas and create 2 collections ("hot-col", "cold-col").
+        let burn_tx = sign_passkey_tx_for_chain(
+            &ref_chain.chain_id,
+            owner,
+            "k",
+            1,
+            SystemPrimitivePayload::BurnQtnForGas {
+                recipient: owner,
+                gas_amount: 15_000,
+                max_burn_uqtn: 500_000 * MICRO_QTN,
+            },
+            Some(&owner_sk),
+            None,
+        );
+        let cid = ref_chain.chain_id.clone();
+        let mk_create = |nonce: u64, slug: &str| {
+            sign_passkey_tx_for_chain(
+                &cid,
+                owner,
+                "k",
+                nonce,
+                SystemPrimitivePayload::Qvsp {
+                    request: Box::new(QvspRequest {
+                        target: CollectionRef {
+                            ns_owner: NamespaceOwner::Account {
+                                owner_account: owner,
+                            },
+                            collection_slug: slug.into(),
+                            expected_instance_id: 0,
+                            expected_policy_seq: 0,
+                        },
+                        action: QvspAction::ApplyAppBlueprint {
+                            blueprint: AppBlueprint {
+                                collections: vec![CollectionDraft {
+                                    slug: slug.into(),
+                                    mutation_mode: MutationMode::MonotonicSeq,
+                                    bond_mode: BondAccountingMode::CollectionVault,
+                                    initial_vault_gas: 3_000,
+                                    max_record_bytes: MAX_APP_RECORD_WIRE_BYTES as u16,
+                                    policy: CollectionPolicy {
+                                        write: VerifyGuard::owner(owner),
+                                        revoke_or_delete: Some(VerifyGuard::owner(owner)),
+                                        veto: None,
+                                        vetkd_read_guard: None,
+                                    },
+                                }],
+                                initial_records: vec![],
+                            },
+                        },
+                        projection: Default::default(),
+                        read_collections: vec![],
+                        max_debit_gas: 3_500,
+                    }),
+                },
+                Some(&owner_sk),
+                None,
+            )
+        };
+        let (h1, prep1) = prep_step(
+            &mut ref_chain,
+            vec![burn_tx, mk_create(2, "hot-col"), mk_create(3, "cold-col")],
+        );
+        let (tok1, comm1) = store
+            .prepare_speculative_block(parent_digest, h1, prep1.state_delta())
+            .await
+            .unwrap();
+        let (blk1, delta1) = ref_chain
+            .finalize_prepared_simplex_block(prep1, Some(comm1))
+            .unwrap();
+        let sd1 = [0x21; 32];
+        store
+            .register_speculative_block(tok1, sd1, blk1.header_hash())
+            .unwrap();
+        store
+            .commit_block(
+                FinalizedBlockArchive {
+                    ledger_block: &blk1,
+                    simplex_digest: sd1,
+                    simplex_block: b"p5-1",
+                    certificate: b"cert",
+                    certified_digest: sd1,
+                },
+                &delta1,
+            )
+            .await
+            .unwrap();
+        parent_digest = sd1;
+
+        // Blocks 2..=6: Write 250 ~1 KB records (~250 KiB raw QVSP state >> 16 KiB cache budget!).
+        let mut next_nonce = 4u64;
+        for batch_idx in 0..5u64 {
+            let mut batch_txs = Vec::with_capacity(50);
+            for item_idx in 0..50u64 {
+                let rec_no = batch_idx * 50 + item_idx;
+                let (slug, inst) = if rec_no % 2 == 0 {
+                    ("hot-col", 1u64)
+                } else {
+                    ("cold-col", 2u64)
+                };
+                let key_bytes = format!("rec-{rec_no:04}").into_bytes();
+                let body_bytes = vec![(rec_no & 0xff) as u8; 900];
+                batch_txs.push(sign_passkey_tx_for_chain(
+                    &ref_chain.chain_id,
+                    owner,
+                    "k",
+                    next_nonce,
+                    SystemPrimitivePayload::Qvsp {
+                        request: Box::new(QvspRequest {
+                            target: CollectionRef {
+                                ns_owner: NamespaceOwner::Account {
+                                    owner_account: owner,
+                                },
+                                collection_slug: slug.into(),
+                                expected_instance_id: inst,
+                                expected_policy_seq: 1,
+                            },
+                            action: QvspAction::PutAppRecord {
+                                value: RecordInput {
+                                    record_key: key_bytes.into(),
+                                    expected_seq_no: 0,
+                                    schema_id: [7u8; 32].into(),
+                                    expires_at_unix_ms: 0,
+                                    attrs: vec![ScalarAttr::Uint64 { val: rec_no }],
+                                    body: body_bytes.into(),
+                                },
+                            },
+                            projection: Default::default(),
+                            read_collections: vec![],
+                            max_debit_gas: 50,
+                        }),
+                    },
+                    Some(&owner_sk),
+                    None,
+                ));
+                next_nonce += 1;
+            }
+            let (hb, prepb) = prep_step(&mut ref_chain, batch_txs);
+            let (tokb, commb) = store
+                .prepare_speculative_block(parent_digest, hb, prepb.state_delta())
+                .await
+                .unwrap();
+            let (blkb, deltab) = ref_chain
+                .finalize_prepared_simplex_block(prepb, Some(commb))
+                .unwrap();
+            let sdb = [(0x30 + batch_idx as u8); 32];
+            store
+                .register_speculative_block(tokb, sdb, blkb.header_hash())
+                .unwrap();
+            store
+                .commit_block(
+                    FinalizedBlockArchive {
+                        ledger_block: &blkb,
+                        simplex_digest: sdb,
+                        simplex_block: b"p5-b",
+                        certificate: b"cert",
+                        certified_digest: sdb,
+                    },
+                    &deltab,
+                )
+                .await
+                .unwrap();
+            parent_digest = sdb;
+        }
+        let qmdb_root_h6: [u8; 32] = store.try_state_root().unwrap().into();
+        drop(store);
+
+        // Cold restart #1 into paged mode with a tiny 16 KiB cache budget (< 7% of dataset!):
+        // builds `PersistedPagedCoreIndex` while keeping resident unpaged maps at 0 rows.
+        const TIGHT_BUDGET: usize = 16 * 1024;
+        let mut reopened1 = StorageEngine::open_simulation(context.child("paged_run2"), "val-p5")
+            .await
+            .unwrap();
+        let mut paged_chain1 = make_small_chain(77);
+        let (anchor1, fast1) = reopened1
+            .restore_chain_paged(&mut paged_chain1, TIGHT_BUDGET, true, true)
+            .await
+            .unwrap();
+        let anchor1 = anchor1.unwrap();
+        assert_eq!(*anchor1.state_root, qmdb_root_h6);
+        assert!(!fast1, "first paged boot builds PersistedPagedCoreIndex");
+        assert_eq!(paged_chain1.resident_unpaged_row_counts(), (0, 0));
+        assert!(paged_chain1.paged_cache_used_bytes() <= TIGHT_BUDGET);
+        drop(reopened1);
+
+        // Cold restart #2: hits `PersistedPagedCoreIndex` fast path (zero full-DB stream_range!).
+        let mut reopened2 = StorageEngine::open_simulation(context.child("paged_run3"), "val-p5")
+            .await
+            .unwrap();
+        let mut paged_chain = make_small_chain(77);
+        let (anchor2, fast2) = reopened2
+            .restore_chain_paged(&mut paged_chain, TIGHT_BUDGET, true, true)
+            .await
+            .unwrap();
+        let anchor2 = anchor2.unwrap();
+        assert!(fast2, "second paged boot must use fast PersistedPagedCoreIndex");
+        assert_eq!(paged_chain.resident_unpaged_row_counts(), (0, 0));
+        assert_eq!(paged_chain.paged_cache_used_bytes(), 0);
+        assert_eq!(*anchor2.state_root, qmdb_root_h6);
+        assert_eq!(
+            paged_chain.export_global_economics_state(),
+            ref_chain.export_global_economics_state()
+        );
+
+        // Execute Block 7 touching cold evicted records (rec-0000, rec-0001, rec-0199) + deleting
+        // rec-0050 via QMDB batch prefetch, and assert bit-for-bit root parity with full-RAM `ref_chain`!
+        let upd0 = sign_passkey_tx_for_chain(
+            &ref_chain.chain_id,
+            owner,
+            "k",
+            next_nonce,
+            SystemPrimitivePayload::Qvsp {
+                request: Box::new(QvspRequest {
+                    target: CollectionRef {
+                        ns_owner: NamespaceOwner::Account {
+                            owner_account: owner,
+                        },
+                        collection_slug: "hot-col".into(),
+                        expected_instance_id: 1,
+                        expected_policy_seq: 1,
+                    },
+                    action: QvspAction::PutAppRecord {
+                        value: RecordInput {
+                            record_key: b"rec-0000".to_vec().into(),
+                            expected_seq_no: 1,
+                            schema_id: [7u8; 32].into(),
+                            expires_at_unix_ms: 0,
+                            attrs: vec![ScalarAttr::Uint64 { val: 999 }],
+                            body: vec![0xAB; 920].into(),
+                        },
+                    },
+                    projection: Default::default(),
+                    read_collections: vec![],
+                    max_debit_gas: 50,
+                }),
+            },
+            Some(&owner_sk),
+            None,
+        );
+        let del50 = sign_passkey_tx_for_chain(
+            &ref_chain.chain_id,
+            owner,
+            "k",
+            next_nonce + 1,
+            SystemPrimitivePayload::Qvsp {
+                request: Box::new(QvspRequest {
+                    target: CollectionRef {
+                        ns_owner: NamespaceOwner::Account {
+                            owner_account: owner,
+                        },
+                        collection_slug: "hot-col".into(),
+                        expected_instance_id: 1,
+                        expected_policy_seq: 1,
+                    },
+                    action: QvspAction::DeleteOrSweepAppRecord {
+                        record_key: b"rec-0050".to_vec().into(),
+                        expected_seq_no: 1,
+                    },
+                    projection: Default::default(),
+                    read_collections: vec![],
+                    max_debit_gas: 0,
+                }),
+            },
+            Some(&owner_sk),
+            None,
+        );
+        let block7_txs = vec![upd0, del50];
+        let h7 = paged_chain.height + 1;
+        let ts7 = paged_chain.last_block_timestamp_ms + 2_000;
+
+        // Prefetch ONLY the static Round-1 keys from QMDB (`reopened2.get_raw_states_batch`)!
+        let r1 = rta_core::chain_kernel::paged_cache::collect_block_prefetch_round1(
+            proposer,
+            ts7,
+            paged_chain.staking_rewards.g0.as_deref(),
+            Some(&paged_chain.paged_cache_ref().unwrap().checkpoint_keys),
+            None,
+            &block7_txs,
+            &[],
+        );
+        let fetch_keys: Vec<[u8; 32]> = r1.app_keys.iter().copied().collect();
+        assert!(
+            fetch_keys.len() <= 8,
+            "must only prefetch touched block keys, got {}",
+            fetch_keys.len()
+        );
+        let raw_fetched = reopened2.get_raw_states_batch(&fetch_keys).await.unwrap();
+        let mut prefetched_apps = BTreeMap::new();
+        for (k, raw_opt) in raw_fetched {
+            let decoded = raw_opt.map(|raw| match decode_state_db_entry(&k, &raw).unwrap() {
+                DecodedStateEntry::App(v) => v,
+                _ => panic!("expected App entry"),
+            });
+            prefetched_apps.insert(k, decoded);
+        }
+        let pf_ctx = rta_core::chain_kernel::paged_cache::BlockPrefetchContext {
+            apps: rta_core::mtc_plants::PrefetchedBacking::new(
+                prefetched_apps,
+                paged_chain.paged_cache_ref().unwrap().total_app_rows,
+                true,
+                true,
+            ),
+            stake: rta_core::mtc_plants::PrefetchedBacking::new(BTreeMap::new(), 0, true, true),
+            expired_checkpoints: Vec::new(),
+        };
+
+        let paged_out = paged_chain
+            .prepare_simplex_block_filtered_with_randao_hints_and_prefetch(
+                proposer,
+                h7,
+                ts7,
+                h7,
+                [0x77; 32],
+                None,
+                vec![],
+                vec![],
+                vec![],
+                block7_txs.clone(),
+                None,
+                Some(&pf_ctx),
+                false,
+            )
+            .unwrap();
+        assert!(pf_ctx.missed_app_keys().is_empty());
+        assert_eq!(paged_out.accepted_txs.len(), 2);
+
+        let ref_out = ref_chain
+            .prepare_simplex_block_filtered_with_randao(
+                proposer,
+                h7,
+                ts7,
+                h7,
+                [0x77; 32],
+                None,
+                vec![],
+                vec![],
+                vec![],
+                block7_txs,
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            paged_out.prepared.state_delta().to_kv_writes().unwrap(),
+            ref_out.prepared.state_delta().to_kv_writes().unwrap()
+        );
+
+        let (tok7, comm7) = reopened2
+            .prepare_speculative_block(parent_digest, h7, paged_out.prepared.state_delta())
+            .await
+            .unwrap();
+        let (blk7, delta7) = paged_out
+            .prepared
+            .seal_standalone(&paged_chain.chain_id, Some(comm7))
+            .unwrap();
+        let sd7 = [0x78; 32];
+        reopened2
+            .register_speculative_block(tok7, sd7, blk7.header_hash())
+            .unwrap();
+        reopened2
+            .commit_block(
+                FinalizedBlockArchive {
+                    ledger_block: &blk7,
+                    simplex_digest: sd7,
+                    simplex_block: b"p5-7",
+                    certificate: b"cert",
+                    certified_digest: sd7,
+                },
+                &delta7,
+            )
+            .await
+            .unwrap();
+        paged_chain
+            .commit_finalized_state_delta(&delta7, blk7.header_hash(), blk7.to_summary("h7"))
+            .unwrap();
+        ref_chain
+            .commit_finalized_state_delta(&delta7, blk7.header_hash(), blk7.to_summary("h7"))
+            .unwrap();
+
+        assert_eq!(paged_chain.resident_unpaged_row_counts(), (0, 0));
+        assert!(paged_chain.paged_cache_used_bytes() <= TIGHT_BUDGET);
+        assert_eq!(
+            paged_chain.export_global_economics_state(),
+            ref_chain.export_global_economics_state()
+        );
+        assert_eq!(
+            <[u8; 32]>::from(reopened2.try_state_root().unwrap()),
+            blk7.state_root
+        );
+        drop(reopened2);
+
+        // Cold restart #3 into full-RAM mode: proves the QMDB state committed by the 16 KiB
+        // paged node reconstructs bit-for-bit identical `v8_state_root()` as full-RAM `ref_chain`!
+        let reopened3 = StorageEngine::open_simulation(context.child("paged_run4"), "val-p5")
+            .await
+            .unwrap();
+        let mut full_restored = make_small_chain(77);
+        let anchor3 = reopened3
+            .restore_chain_state(&mut full_restored)
+            .await
+            .unwrap();
+        assert_eq!(*anchor3.unwrap().state_root, blk7.state_root);
+        assert_eq!(full_restored.v8_state_root(), ref_chain.v8_state_root());
     });
 }

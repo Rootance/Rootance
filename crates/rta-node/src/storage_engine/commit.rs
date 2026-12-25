@@ -690,9 +690,21 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         };
         let anchor_bytes =
             cbor2::to_canonical_vec(&anchor).map_err(|e| format!("encode CommitAnchor: {e}"))?;
+        let paged_idx_bytes = if let Some(ref mut idx) = self.paged_core_index {
+            Self::update_paged_core_index(idx, height, state_root_arr, delta)?;
+            Some(
+                cbor2::to_canonical_vec(idx)
+                    .map_err(|e| format!("encode PersistedPagedCoreIndex: {e}"))?,
+            )
+        } else {
+            None
+        };
         {
             let mut meta = self.take_head_meta()?;
             meta.put(meta_commit_anchor_key(), anchor_bytes);
+            if let Some(idx_bytes) = paged_idx_bytes {
+                meta.put(meta_paged_index_key(), idx_bytes);
+            }
             self.head_meta = Some(meta);
             self.head_dirty = true;
             if height.is_multiple_of(16) || pruned_hot_auth {

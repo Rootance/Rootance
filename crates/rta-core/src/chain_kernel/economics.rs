@@ -210,7 +210,7 @@ impl EmissionEmaState {
 ///    (updated every 24h epoch, clamped `±12.5%`). Prevents cold-start collapse without a fiat oracle.
 /// 2. **Stock-Flow Dual-Pressure (`mint_rate_uqtn`)**: Adjusts every 1h window (`1,800` blocks) from
 ///    `max(minted, consumed) + overhang_pressure`, eliminating silent exact-target hoarding attacks.
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
 pub struct GasRateState {
     /// Active 1h rate-adjustment window index (`height / GAS_RATE_WINDOW_BLOCKS`).
     #[cbor(key = 1)]
@@ -390,7 +390,7 @@ impl GasRateState {
         liquid_gas_supply: u64,
         median_vote: Option<u64>,
     ) -> u64 {
-        let mut copy = self.clone();
+        let mut copy = *self;
         copy.advance_to_height_with_reserve(height, liquid_gas_supply, median_vote);
         copy.mint_rate_uqtn
     }

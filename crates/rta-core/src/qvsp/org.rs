@@ -208,67 +208,63 @@ impl OrgTemplate {
         };
         let a = &self.accreditation_ref;
         Ok(CollectionPolicy {
-            write: VerifyGuard {
-                nodes: vec![
-                    AccountSigned {
-                        subject: ra,
-                        require_pq: true,
+            write: VerifyGuard::new(vec![
+                AccountSigned {
+                    subject: ra,
+                    require_pq: true,
+                },
+                AccountSigned {
+                    subject: subscriber(RecordSource::TargetNew),
+                    require_pq: false,
+                },
+                DepRecordActive {
+                    dep_idx: 0,
+                    expected_ns_owner: Some(a.ns_owner.clone()),
+                    expected_collection_slug: a.collection_slug.clone(),
+                    expected_instance_id: a.expected_instance_id,
+                    expected_policy_seq: a.expected_policy_seq,
+                    pinned_record_key: Some(self.ra_slug.as_bytes().to_vec().into()),
+                    expected_schema_id: Some(SCHEMA_RA_ACCRED_V1.into()),
+                },
+                AttrCompare {
+                    lhs: dep(0),
+                    op: CompareOp::Eq,
+                    rhs: AttrOperand::Literal {
+                        value: ScalarAttr::Account { id: operator },
                     },
-                    AccountSigned {
-                        subject: subscriber(RecordSource::TargetNew),
-                        require_pq: false,
+                },
+                AttrCompare {
+                    lhs: dep(1),
+                    op: CompareOp::BitMaskAll,
+                    rhs: AttrOperand::RecordAttr {
+                        source: RecordSource::TargetNew,
+                        attr_slot: 1,
                     },
-                    DepRecordActive {
-                        dep_idx: 0,
-                        expected_ns_owner: Some(a.ns_owner.clone()),
-                        expected_collection_slug: a.collection_slug.clone(),
-                        expected_instance_id: a.expected_instance_id,
-                        expected_policy_seq: a.expected_policy_seq,
-                        pinned_record_key: Some(self.ra_slug.as_bytes().to_vec().into()),
-                        expected_schema_id: Some(SCHEMA_RA_ACCRED_V1.into()),
-                    },
-                    AttrCompare {
-                        lhs: dep(0),
-                        op: CompareOp::Eq,
-                        rhs: AttrOperand::Literal {
-                            value: ScalarAttr::Account { id: operator },
-                        },
-                    },
-                    AttrCompare {
-                        lhs: dep(1),
-                        op: CompareOp::BitMaskAll,
-                        rhs: AttrOperand::RecordAttr {
-                            source: RecordSource::TargetNew,
-                            attr_slot: 1,
-                        },
-                    },
-                    MaxRecordTtlMs {
-                        max_ttl_ms: ORG_MAX_TTL_MS,
-                    },
-                    EnforceSchema {
-                        schema_id: SCHEMA_ORG_CLAIM_V1.into(),
-                        required_attr_kinds: vec![2, 1, 4, 3],
-                    },
-                    AllOf {
-                        children: (0..7).collect(),
-                    },
-                ],
-            },
-            revoke_or_delete: Some(VerifyGuard {
-                nodes: vec![
-                    AccountSigned {
-                        subject: ra,
-                        require_pq: false,
-                    },
-                    AccountSigned {
-                        subject: subscriber(RecordSource::TargetCurrent),
-                        require_pq: false,
-                    },
-                    AnyOf {
-                        children: vec![0, 1],
-                    },
-                ],
-            }),
+                },
+                MaxRecordTtlMs {
+                    max_ttl_ms: ORG_MAX_TTL_MS,
+                },
+                EnforceSchema {
+                    schema_id: SCHEMA_ORG_CLAIM_V1.into(),
+                    required_attr_kinds: vec![2, 1, 4, 3],
+                },
+                AllOf {
+                    children: (0..7).collect(),
+                },
+            ]),
+            revoke_or_delete: Some(VerifyGuard::new(vec![
+                AccountSigned {
+                    subject: ra,
+                    require_pq: false,
+                },
+                AccountSigned {
+                    subject: subscriber(RecordSource::TargetCurrent),
+                    require_pq: false,
+                },
+                AnyOf {
+                    children: vec![0, 1],
+                },
+            ])),
             veto: None,
             vetkd_read_guard: None,
         })

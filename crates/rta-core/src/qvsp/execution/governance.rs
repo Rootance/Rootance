@@ -127,7 +127,7 @@ impl Effects {
 }
 
 impl GovernanceContext<'_, '_> {
-    fn open(&mut self, p: &mut GovernanceProposal) -> Result<(), String> {
+    fn open(&mut self, p: &mut GovernanceProposal, is_protocol: bool) -> Result<(), String> {
         let o = p.observation()?;
         if self
             .cutover
@@ -139,13 +139,14 @@ impl GovernanceContext<'_, '_> {
             .header
             .as_deref_mut()
             .ok_or("native governance requires G0")?;
-        h.open(
+        h.open_scoped(
             o,
             StakeTime {
                 height: p.created_height,
                 timestamp_ms: p.start_ms,
                 clocked: true,
             },
+            is_protocol,
         )?;
         p.tally.quorum_denominator = h.global.mature(p.tally.snapshot_gov_day)?;
         Ok(())
@@ -218,7 +219,7 @@ fn table(
     }
 }
 fn descriptor(writes: &mut Writes, s: AppCollectionSpec) -> Result<(), String> {
-    let value = AppValue::Collection(AppCollectionValueWire { spec: s }).priced()?;
+    let value = AppValue::Collection(AppCollectionValueWire::new(s)).priced()?;
     if writes.insert(value.key()?, Some(value)).is_some() {
         return Err("conflicting module descriptors".into());
     }
@@ -269,6 +270,7 @@ fn record(
         slot_kind: FORMAL_SLOT,
         record_key: key.to_vec().into(),
         instance_id: s.instance_id,
+        cache: AppWireCache::default(),
         record: AppStateRecord {
             storage_bytes_per_gas: s.storage_bytes_per_gas,
             schema_id: schema.into(),
@@ -861,11 +863,15 @@ impl Execution<'_, '_> {
                         }
                     }
                     AppUpdateGuard { policy, .. } => {
-                        if t.active_record_count != 0
+                        let allows_nonempty = matches!(
+                            t.mutation_mode,
+                            MutationMode::MonotonicSeq | MutationMode::RevocableClaim
+                        );
+                        if (!allows_nonempty && t.active_record_count != 0)
                             || (!next.q2_active(self.pos.height)
                                 && policy.vetkd_read_guard.is_some())
                         {
-                            return Err("policy needs empty target and active features".into());
+                            return Err("policy needs compatible target and active features".into());
                         }
                         let total = t.total_bond()?;
                         t.write_guard = policy.write.clone();
@@ -875,7 +881,7 @@ impl Execution<'_, '_> {
                         t.policy_seq = add(t.policy_seq, 1)?;
                         t.check_rp_guards(next.q4_at(self.pos.height))?;
                         let price =
-                            AppValue::Collection(AppCollectionValueWire { spec: t.clone() })
+                            AppValue::Collection(AppCollectionValueWire::new(t.clone()))
                                 .required_bond()?;
                         if t.bond_mode == BondAccountingMode::CollectionVault {
                             t.vault_bond_gas = total
@@ -1003,6 +1009,9 @@ impl Execution<'_, '_> {
             },
         };
         self.prepare_seal(next, ctx, &mut p, c.allow_sealed_ballots)?;
+        if p.sealed.is_some() && state.sealed_pending {
+            return Err("team sealed proposal already pending".into());
+        }
         let earliest = match p.sealed.as_deref() {
             Some(seal) => seal.window(p.deadline_ms)?.1,
             None => p.executable_after_unix_ms,
@@ -1025,7 +1034,7 @@ impl Execution<'_, '_> {
                 p.tally.quorum_denominator = self.roster(state, b)?.total_active_weight;
                 state.roster_locked_until_ms = state.roster_locked_until_ms.max(p.deadline_ms);
             }
-            VoteWeightSource::NativeL1MatureStake => ctx.open(&mut p)?,
+            VoteWeightSource::NativeL1MatureStake => ctx.open(&mut p, false)?,
         }
         if p.tally.quorum_denominator == 0 {
             return Err("empty governance electorate".into());
@@ -1117,6 +1126,7 @@ impl Execution<'_, '_> {
         if self.sender != config.ns_owner.account()?
             || state.open_proposals != 0
             || state.config_pending
+            || state.sealed_pending
             || self.pos.timestamp_ms < state.roster_locked_until_ms
             || config.active_record_count != 1
             || config.vault_bond_gas != 0
@@ -1163,10 +1173,18 @@ impl Execution<'_, '_> {
         effects: &mut Effects,
     ) -> Result<(), String> {
         let now = self.pos.timestamp_ms;
-        let (passed, burn) = p.tally.outcome(&state.config)?;
+        let (passed, mut burn) = p.tally.outcome(&state.config)?;
         if veto {
             if now >= p.executable_after_unix_ms {
                 return Err("governance veto window closed".into());
+            }
+            // Early cancellation before voting or sealed reveal has completed never burns deposit (`C-04`).
+            let voting_unfinished = now < p.deadline_ms
+                || p.sealed
+                    .as_ref()
+                    .is_some_and(|s| s.opened_ms == 0 || s.window(s.opened_ms).is_ok_and(|(close, _)| now < close));
+            if voting_unfinished {
+                burn = false;
             }
             p.status = GOV_CANCELLED;
             p.burned = burn;
@@ -1380,11 +1398,32 @@ impl Execution<'_, '_> {
                         return Err("wrong handover kind".into());
                     };
                     let ctrl = p.control.as_mut().ok_or("missing handover control")?;
-                    if self.pos.timestamp_ms >= ctrl.handover_until {
-                        if !matches!(cmd, Cmd::ExecuteGovernanceProposal { .. }) {
-                            return Err("expired key grant".into());
+                    let epoch_superseded = ctx
+                        .accounts
+                        .get(&owner)
+                        .is_none_or(|t| t.key_epoch != ctrl.source_key_epoch);
+                    if self.pos.timestamp_ms >= ctrl.handover_until || epoch_superseded {
+                        if matches!(cmd, Cmd::VetoOrCancelGovernanceProposal { .. }) {
+                            p.status = GOV_CANCELLED;
+                            self.proposal_guard(
+                                &config,
+                                state
+                                    .config
+                                    .security_veto_guard
+                                    .as_ref()
+                                    .ok_or("no team veto guard")?,
+                                GuardRole::Veto,
+                                &p,
+                            )?;
+                        } else if matches!(cmd, Cmd::ExecuteGovernanceProposal { .. }) {
+                            p.status = GOV_CANCELLED;
+                        } else {
+                            return Err(if epoch_superseded {
+                                "stale or mismatched credential grant".into()
+                            } else {
+                                "expired key grant".into()
+                            });
                         }
-                        p.status = GOV_CANCELLED;
                     } else {
                         let Cmd::CompleteGovCredentialRotation { credentials, .. } = cmd else {
                             return Err("credential ticket outstanding".into());
@@ -1445,7 +1484,7 @@ impl Execution<'_, '_> {
             encode(&p)?,
             Some(p.proposer),
         )?;
-        self.settle_seal(next, &p, was_reserved, effects)?;
+        self.settle_seal(next, &mut state, &p, was_reserved, false, effects)?;
         if !matches!(
             cmd,
             Cmd::CastGovernanceVote { .. }

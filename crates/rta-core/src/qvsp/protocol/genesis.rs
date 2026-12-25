@@ -102,6 +102,7 @@ pub(crate) fn system_row(
         slot_kind: 0,
         record_key: key.to_vec().into(),
         instance_id: spec.instance_id,
+        cache: AppWireCache::default(),
         record: AppStateRecord {
             storage_bytes_per_gas: spec.storage_bytes_per_gas,
             schema_id: if config {
@@ -191,7 +192,7 @@ impl ChainLedgerSnapshot {
             let mut s = schedule.descriptor(name)?;
             s.vault_bond_gas = match name {
                 "ballots" => ballot_vault,
-                MANDATES | UPGRADE | COUNCIL => 96,
+                "config" | MANDATES | UPGRADE | COUNCIL => 96,
                 _ => 0,
             };
             let body = match name {
@@ -239,7 +240,7 @@ impl ChainLedgerSnapshot {
                     extra.push(ByteBuf::from(v.encode()?));
                 }
             }
-            let v = AppValue::Collection(AppCollectionValueWire { spec: s }).priced()?;
+            let v = AppValue::Collection(AppCollectionValueWire::new(s)).priced()?;
             let AppValue::Collection(c) = &v else {
                 unreachable!()
             };
