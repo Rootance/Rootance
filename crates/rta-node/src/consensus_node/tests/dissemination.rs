@@ -233,7 +233,10 @@ fn requested_batch_is_kept_but_forged_transactions_are_not_indexed() {
 
         let batch = batch(peer as u16, 1, &[forged, other.clone()]);
         let digest = batch.batch_digest();
-        let msg = MicroBatchWireMessage::AnnounceMicroBatch { batch };
+        let msg = MicroBatchWireMessage::AnnounceMicroBatch {
+            batch,
+            proposal_view: None,
+        };
         let wire = cbor2::to_canonical_vec(&msg).unwrap();
         let mut send = || {
             let to = Recipients::One(ours.clone());
@@ -345,14 +348,270 @@ fn forwarded_certificates_are_enough_to_follow() {
                     .await;
             states.push(state);
         }
-        context.sleep(Duration::from_secs(20)).await;
+        for _ in 0..200 {
+            context.sleep(Duration::from_millis(100)).await;
+            let h1 = states[1].lock().unwrap().canonical_chain.height;
+            let h0 = states[0].lock().unwrap().canonical_chain.height;
+            if h1 >= 15 && h0 + 1 >= h1 {
+                break;
+            }
+        }
         let height = |i: usize| states[i].lock().unwrap().canonical_chain.height;
-        assert!(height(1) >= 5, "network finalized only {} blocks", height(1));
+        assert!(height(1) >= 15, "network finalized only {} blocks", height(1));
         assert!(
             height(0) + 1 >= height(1),
             "{} of {} blocks without votes",
             height(0),
             height(1)
+        );
+    });
+}
+
+#[test]
+fn with_leftovers_preserves_referenced_batches_when_proposer_cache_is_full() {
+    let (template, _) = four_validator_setup(0xE2);
+    let pks = public_keys(VALIDATORS as u8);
+    let mut leader = batch_store();
+    let mut follower = batch_store();
+
+    // Fill proposer 0's entire `4 MiB` per-validator budget with 16 full batches (`B_1..B_16`).
+    let mut first_batch_txs = Vec::new();
+    let mut first_digest = [0u8; 32];
+    let mut next_id = 1u128;
+    for seq in 1..=16u64 {
+        let txs: Vec<_> = (0..64)
+            .map(|_| {
+                let t = unsigned_tx(&template, next_id, 3_800);
+                next_id += 1;
+                t
+            })
+            .collect();
+        let b = batch(0, seq, &txs);
+        let d = leader.insert_verified_batch(b.clone());
+        if seq == 1 {
+            first_batch_txs = txs;
+            first_digest = d;
+            follower.insert_verified_batch(b);
+        }
+    }
+    assert!(
+        leader.contains_batch(&first_digest),
+        "oldest batch B_1 must still fit inside proposer 0's 4 MiB cache"
+    );
+
+    // Propose `B_1`'s 64 oldest txs plus 40 brand-new unbatched txs (`> 16` inline cap).
+    // Inserting leftovers must evict unreferenced newer batches (`B_2..`), NOT `B_1`!
+    let mut selected = first_batch_txs;
+    for _ in 0..40 {
+        selected.push(unsigned_tx(&template, next_id, 3_800));
+        next_id += 1;
+    }
+    let block = synthetic_block(&template, &pks[0], &selected);
+    let (proposal, leftovers) = CompactProposal::with_leftovers(&block, &mut leader)
+        .expect("referenced oldest batch must be protected while packing leftovers");
+    assert!(leader.contains_batch(&first_digest));
+    assert_eq!(leftovers.len(), 1);
+    assert_eq!(leftovers[0].tx_entries.len(), 40);
+    for b in leftovers {
+        follower.insert_verified_batch(b);
+    }
+    assert_eq!(
+        proposal.try_assemble_block(&follower, &pks).unwrap(),
+        Ok(block)
+    );
+
+    // Also cover the fragmented 4 MiB case where all 16 existing batches of proposer 0 contribute
+    // 2 surviving txs (`32 > 16` txs) so Pass 2 repacks any evicted dead-weight batch cleanly.
+    let mut fragmented = batch_store();
+    let mut follower_frag = batch_store();
+    let mut frag_selected = Vec::new();
+    for seq in 1..=16u64 {
+        let txs: Vec<_> = (0..64)
+            .map(|_| {
+                let t = unsigned_tx(&template, next_id, 3_800);
+                next_id += 1;
+                t
+            })
+            .collect();
+        frag_selected.extend_from_slice(&txs[..2]);
+        let b = batch(0, seq, &txs);
+        fragmented.insert_verified_batch(b.clone());
+        follower_frag.insert_verified_batch(b);
+    }
+    for _ in 0..60 {
+        frag_selected.push(unsigned_tx(&template, next_id, 3_800));
+        next_id += 1;
+    }
+    let frag_block = synthetic_block(&template, &pks[0], &frag_selected);
+    let (frag_prop, frag_leftovers) = CompactProposal::with_leftovers(&frag_block, &mut fragmented)
+        .expect("fragmented 4 MiB proposer cache must repack cleanly on second pass");
+    assert!(fragmented.total_bytes() <= fragmented.max_bytes_per_validator());
+    for b in frag_leftovers {
+        follower_frag.insert_verified_batch(b);
+    }
+    assert_eq!(
+        frag_prop.try_assemble_block(&follower_frag, &pks).unwrap(),
+        Ok(frag_block)
+    );
+}
+
+#[test]
+fn followers_keep_leader_leftovers_under_full_mempool_and_repackaged_primary_txs() {
+    deterministic::Runner::seeded(0x51AB_9932).start(|context| async move {
+        let (mut template, schemes) = four_validator_setup(0xE6);
+        let pks: Vec<MlDsa65PublicKey> = schemes[0].participants().iter().cloned().collect();
+        let leader_pk = ConsensusState::new(template.clone(), schemes[0].clone())
+            .leader_of(0, 1)
+            .unwrap();
+        let leader_idx = pks.iter().position(|pk| pk == &leader_pk).unwrap();
+        let follower_idx = (leader_idx + 1) % 4;
+
+        // Pick a user account whose deterministic `primary(sender)` is NOT `leader_idx` so
+        // `leader`'s leftover batch is a non-primary repackage of `primary`'s transactions.
+        let (user_key, account) = (1u8..=64)
+            .map(|s| {
+                let k = MlDsa65PrivateKey::from_seed_bytes([s; 32]);
+                let a = derive_account_id(
+                    CosePasskeyAlg::MlDsa65PostQuantum,
+                    k.public_key().as_array(),
+                    0,
+                );
+                (k, a)
+            })
+            .find(|(_, a)| primary_backup_validators_for_sender(a, 4).0 != leader_idx)
+            .unwrap();
+        let primary_idx = primary_backup_validators_for_sender(&account, 4).0;
+
+        let mut chain = template
+            .instantiate_chain(&template.genesis_snapshot)
+            .unwrap();
+        chain
+            .apply_system_op(SystemOp::RegisterAccount {
+                account,
+                add_bond_uqtn: 50 * MICRO_QTN,
+                add_liquid_uqtn: 50 * MICRO_QTN,
+                credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
+                    cred_id: "user".into(),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: user_key.public_key().as_array().to_vec().into(),
+                },
+                derivation_nonce: 0,
+                pq_lock: true,
+            })
+            .unwrap();
+        let mint_rate = chain.next_block_gas_mint_rate_uqtn();
+        template.set_genesis_state_from_chain(&mut chain);
+
+        let signer =
+            fips204::ml_dsa_65::PrivateKey::try_from_bytes(*user_key.raw_sk_bytes()).unwrap();
+        let txs: Vec<SignedPasskeyTx> = (1..=20u64)
+            .map(|nonce| {
+                sign_passkey_tx(
+                    account,
+                    "user",
+                    nonce,
+                    SystemPrimitivePayload::BurnQtnForGas {
+                        recipient: account,
+                        gas_amount: 1,
+                        max_burn_uqtn: 2 * mint_rate,
+                    },
+                    Some(&signer),
+                    None,
+                )
+            })
+            .collect();
+
+        let oracle = sim_network(&context, &schemes).await;
+        let quota = Quota::per_second(NZU32!(500));
+        let mut mb_chans = Vec::new();
+        let mut bf_chans = Vec::new();
+        for pk in &pks {
+            let ctrl = oracle.control(pk.clone());
+            mb_chans.push(Some(ctrl.register(CH_MEMPOOL_BATCH, quota).await.unwrap()));
+            bf_chans.push(Some(ctrl.register(CH_BACKFILL, quota).await.unwrap()));
+        }
+
+        // Leader holds the 20 txs directly in its mempool (no batch in `leader`'s store yet).
+        let mut leader_st = ConsensusState::new(template.clone(), schemes[leader_idx].clone());
+        for t in &txs {
+            assert_eq!(leader_st.try_submit_tx(t.clone()), Ok(true));
+        }
+        // Clear outbox so the 50 ms primary/backup tick doesn't race `with_leftovers`.
+        let _ = leader_st.drain_micro_batch_outbox(1024);
+        let leader_state = Arc::new(Mutex::new(leader_st));
+        let (l_mb_tx, l_mb_rx) = mb_chans[leader_idx].take().unwrap();
+        let (l_bf_tx, _l_bf_rx) = bf_chans[leader_idx].take().unwrap();
+        spawn_micro_batch_actor(
+            context.child("leader_mb"),
+            Arc::clone(&leader_state),
+            l_mb_tx,
+            l_mb_rx,
+        );
+        let mut leader_auto = SimplexAutomaton::new(Arc::clone(&leader_state), l_bf_tx, None)
+            .with_background(context.child("leader_bg"));
+
+        // Follower already holds `primary`'s batch for `txs`, AND its mempool is completely full
+        // (`64 MiB`) when `leader` broadcasts its `leftovers` + `CompactProposal`.
+        let mut follower_st = ConsensusState::new(template.clone(), schemes[follower_idx].clone());
+        let primary_batch = batch(primary_idx as u16, 1, &txs);
+        let primary_digest = follower_st
+            .batch_store
+            .lock()
+            .unwrap()
+            .insert_verified_batch(primary_batch);
+        for filler_id in 0..100u128 {
+            let filler = unsigned_tx(&template, 10_000 + filler_id, 1_000_000);
+            if follower_st.try_submit_tx(filler).is_err() {
+                break;
+            }
+        }
+        assert!(follower_st.mempool.is_full());
+        let _ = follower_st.drain_micro_batch_outbox(1024);
+        let follower_state = Arc::new(Mutex::new(follower_st));
+        let (f_mb_tx, f_mb_rx) = mb_chans[follower_idx].take().unwrap();
+        let (f_bf_tx, f_bf_rx) = bf_chans[follower_idx].take().unwrap();
+        spawn_micro_batch_actor(
+            context.child("follower_mb"),
+            Arc::clone(&follower_state),
+            f_mb_tx,
+            f_mb_rx,
+        );
+        // Let the follower's micro-batch actor observe `mempool_full = true` on its 50 ms tick.
+        context.sleep(Duration::from_millis(60)).await;
+
+        let mut follower_auto = SimplexAutomaton::new(Arc::clone(&follower_state), f_bf_tx, None)
+            .with_background(context.child("follower_bg"));
+        spawn_backfill_actor(
+            context.child("follower_bf"),
+            follower_auto.clone(),
+            f_bf_rx,
+        );
+
+        let ctx = SimplexContext {
+            round: Round::new(Epoch::new(0), View::new(1)),
+            leader: leader_pk,
+            parent: (View::new(0), template.genesis_digest()),
+        };
+        let proposed_digest = leader_auto.propose(ctx.clone()).await.await.unwrap();
+        let verified = follower_auto.verify(ctx, proposed_digest).await;
+        // Assemble immediately on arrival (< 40 ms < 50 ms fetch grace), with 0 pull round-trips!
+        context.sleep(Duration::from_millis(35)).await;
+        assert_eq!(
+            futures::FutureExt::now_or_never(verified),
+            Some(Ok(true)),
+            "follower must retain leader-tagged leftovers batch even when mempool_full and repackaged"
+        );
+        // Primary-sticky `tx_to_batch` mapping on follower must remain pinned to `primary_digest`.
+        assert_eq!(
+            follower_state
+                .lock()
+                .unwrap()
+                .batch_store
+                .lock()
+                .unwrap()
+                .batch_of(&txs[0].signing_digest()),
+            Some(primary_digest)
         );
     });
 }

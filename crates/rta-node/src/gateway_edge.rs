@@ -902,12 +902,12 @@ impl DeliveryPool {
 /// Runs `deliver(upstream, deadline)` for every upstream on `pool` and returns the replies as they
 /// arrive. Upstreams without a free thread are served here one by one, each within an equal share
 /// of the remaining time, so a stalled validator still leaves the next one its turn.
-fn fan_out(
+fn fan_out<E: Send + 'static>(
     pool: &DeliveryPool,
     upstreams: &[&str],
     deadline: Instant,
-    deliver: impl Fn(&str, Instant) -> Result<UpstreamHttpReply, String> + Clone + Send + 'static,
-) -> std::sync::mpsc::Receiver<Result<UpstreamHttpReply, String>> {
+    deliver: impl Fn(&str, Instant) -> Result<UpstreamHttpReply, E> + Clone + Send + 'static,
+) -> std::sync::mpsc::Receiver<Result<UpstreamHttpReply, E>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let mut inline = Vec::new();
     for &upstream in upstreams {
@@ -1001,6 +1001,23 @@ fn merge_tx_replies(
     }
 }
 
+enum UpstreamTxError {
+    Http5xx(UpstreamHttpReply),
+    Transport(String),
+}
+
+impl UpstreamTxError {
+    fn into_parts(self) -> (Option<UpstreamHttpReply>, String) {
+        match self {
+            Self::Http5xx(reply) => {
+                let msg = format!("upstream returned {} {}", reply.0, reply.1);
+                (Some(reply), msg)
+            }
+            Self::Transport(msg) => (None, msg),
+        }
+    }
+}
+
 fn deliver_single_upstream(
     upstream: &str,
     pool: &UpstreamKeepAlivePool,
@@ -1008,17 +1025,18 @@ fn deliver_single_upstream(
     content_type: &str,
     body: &[u8],
     attempt_deadline: Instant,
-) -> Result<UpstreamHttpReply, String> {
+) -> Result<UpstreamHttpReply, UpstreamTxError> {
     let left = attempt_deadline.saturating_duration_since(Instant::now());
     if left.is_zero() {
-        return Err("upstream delivery timed out".to_string());
-    }
-    let reply = pool.forward_http(upstream, "POST", path, content_type, "", body, left)?;
-    if reply.0 >= 500 {
-        return Err(format!(
-            "upstream {upstream} returned {} {}",
-            reply.0, reply.1
+        return Err(UpstreamTxError::Transport(
+            "upstream delivery timed out".to_string(),
         ));
+    }
+    let reply = pool
+        .forward_http(upstream, "POST", path, content_type, "", body, left)
+        .map_err(UpstreamTxError::Transport)?;
+    if reply.0 >= 500 {
+        return Err(UpstreamTxError::Http5xx(reply));
     }
     Ok(reply)
 }
@@ -1055,8 +1073,15 @@ fn deliver_to_primary_and_backup(
             deliver_single_upstream(upstream, &pool, &path, "application/cbor", &body, deadline)
         }
     };
+    let mut last_http_5xx: Option<UpstreamHttpReply> = None;
     let pair = if primary == backup {
-        deliver(&upstreams[primary], pair_deadline)
+        deliver(&upstreams[primary], pair_deadline).map_err(|e| {
+            let (http_5xx, msg) = e.into_parts();
+            if let Some(r) = http_5xx {
+                last_http_5xx = Some(r);
+            }
+            msg
+        })
     } else {
         let rx = fan_out(
             DeliveryPool::global(),
@@ -1085,11 +1110,21 @@ fn deliver_to_primary_and_backup(
                 }
             }
             Ok(Err(e1)) => {
+                let (r1, m1) = e1.into_parts();
+                if let Some(r) = r1 {
+                    last_http_5xx = Some(r);
+                }
                 let rem = pair_deadline.saturating_duration_since(Instant::now());
                 match rx.recv_timeout(rem) {
                     Ok(Ok(second)) => Ok(second),
-                    Ok(Err(e2)) => Err(format!("{e1}; {e2}")),
-                    Err(_) => Err(e1),
+                    Ok(Err(e2)) => {
+                        let (r2, m2) = e2.into_parts();
+                        if let Some(r) = r2 {
+                            last_http_5xx = Some(r);
+                        }
+                        Err(format!("{m1}; {m2}"))
+                    }
+                    Err(_) => Err(m1),
                 }
             }
             Err(_) => Err("upstream delivery timed out".to_string()),
@@ -1104,9 +1139,18 @@ fn deliver_to_primary_and_backup(
         if idx != primary && idx != backup && Instant::now() < deadline {
             match deliver(&upstreams[idx], deadline) {
                 Ok(reply) => return Ok(reply),
-                Err(e) => last_err = e,
+                Err(e) => {
+                    let (http_5xx, msg) = e.into_parts();
+                    if let Some(r) = http_5xx {
+                        last_http_5xx = Some(r);
+                    }
+                    last_err = msg;
+                }
             }
         }
+    }
+    if let Some(reply_5xx) = last_http_5xx {
+        return Ok(reply_5xx);
     }
     Err(format!("all upstream validators failed: {last_err}"))
 }
@@ -1651,8 +1695,18 @@ fn handle_gateway_tx_batch(
         .into_iter()
         .map(|opt| opt.unwrap_or_else(|| json!({ "accepted": false, "error": "unprocessed" })))
         .collect();
+    let all_err = |pred: fn(&str) -> bool| {
+        !final_results.is_empty()
+            && final_results
+                .iter()
+                .all(|r| r.get("error").and_then(serde_json::Value::as_str).is_some_and(pred))
+    };
     let (code, reason) = if accepted_count > 0 {
         (202, "Accepted")
+    } else if all_err(|e| e == "MEMPOOL_FULL" || e.starts_with("VALIDATOR_STORAGE_RECOVERING")) {
+        (503, "Service Unavailable")
+    } else if all_err(|e| e == "MEMPOOL_SENDER_FULL") {
+        (429, "Too Many Requests")
     } else {
         (400, "Bad Request")
     };
@@ -2389,6 +2443,7 @@ fn proxy_threshold_fanout(
                 deadline,
                 move |upstream: &str, deadline: Instant| {
                     deliver_single_upstream(upstream, &pool, &path, &ct, &body, deadline)
+                        .map_err(|e| e.into_parts().1)
                 },
             )
         };

@@ -344,3 +344,65 @@ fn storage_errors_give_no_answer_instead_of_a_refusal() {
         }
     });
 }
+
+/// An in-flight reply for an older deferred finalization must still be admitted and committed
+/// even after a newer view finalizes before the newer block itself arrives.
+#[test]
+fn earlier_deferred_finalization_stays_awaited_when_newer_view_finalizes() {
+    use commonware_consensus::simplex::types::Finalization;
+
+    deterministic::Runner::seeded(0x51AB_9943).start(|context| async move {
+        let mut peers = Peers::connect(&context, 0xF4).await;
+        let [leader1, leader2] = peers.leaders;
+        let victim = (0..4).find(|i| !peers.leaders.contains(i)).unwrap();
+        let helper = (0..4)
+            .find(|i| *i != victim && !peers.leaders.contains(i))
+            .unwrap();
+        let (mut automaton, rx) = peers.automaton(&context, victim);
+        spawn_backfill_actor(context.child("backfill"), automaton.clone(), rx);
+
+        let mut proposer = peers.state(leader1);
+        let ctx1 = peers.first_context();
+        let (d1, block1) = proposer.build_proposal(&ctx1).unwrap();
+        let cert1 = finalization_certificate(&peers.schemes, &block1, d1);
+
+        let ctx2 = SimplexContext {
+            round: Round::new(Epoch::new(0), View::new(2)),
+            leader: peers.pks[leader2].clone(),
+            parent: (View::new(1), d1),
+        };
+        let (d2, block2) = proposer.build_proposal(&ctx2).unwrap();
+        let cert2 = finalization_certificate(&peers.schemes, &block2, d2);
+
+        // Report finalization of view 1, then view 2 (advancing `current_view` to 3 so view 1 is
+        // outside `current_view - 1..=current_view + 8`) before `block1` or `block2` arrives.
+        let fin1 = Finalization {
+            proposal: Proposal::new(ctx1.round, View::new(0), d1),
+            certificate: cert1,
+        };
+        let fin2 = Finalization {
+            proposal: Proposal::new(ctx2.round, View::new(1), d2),
+            certificate: cert2,
+        };
+        automaton.report(Activity::Finalization(fin1));
+        context.sleep(Duration::from_millis(120)).await;
+        assert_eq!(peers.requests(leader1), [d1]);
+        automaton.report(Activity::Finalization(fin2));
+
+        // Non-leader `helper` delivers `block1` while `block2` is still missing: `block1` must be
+        // admitted as an awaited deferred finalization and committed right away.
+        peers.announce(helper, victim, block1).await;
+        context.sleep(Duration::from_millis(50)).await;
+        assert_eq!(automaton.state.lock().unwrap().canonical_chain.height, 1);
+
+        peers.announce(leader2, victim, block2).await;
+        context.sleep(Duration::from_millis(50)).await;
+        assert_eq!(automaton.state.lock().unwrap().canonical_chain.height, 2);
+        assert!(automaton
+            .state
+            .lock()
+            .unwrap()
+            .deferred_finalizations
+            .is_empty());
+    });
+}

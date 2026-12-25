@@ -115,7 +115,10 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
             CompactProposal::with_leftovers(&block, &mut bs).map(|(proposal, leftovers)| {
                 if let Some(outbox) = &bs.outbox {
                     for batch in leftovers {
-                        let msg = MicroBatchWireMessage::AnnounceMicroBatch { batch };
+                        let msg = MicroBatchWireMessage::AnnounceMicroBatch {
+                            batch,
+                            proposal_view: Some(block.view),
+                        };
                         let _ = outbox.unbounded_send((Recipients::All, msg));
                     }
                 }

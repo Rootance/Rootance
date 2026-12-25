@@ -335,7 +335,7 @@ fn saturated_delivery_pool_still_reaches_the_next_target_and_survives_panics() {
         &pool,
         &["stalled", "healthy"],
         Instant::now() + Duration::from_millis(400),
-        |upstream: &str, deadline: Instant| {
+        |upstream: &str, deadline: Instant| -> Result<UpstreamHttpReply, String> {
             if upstream == "stalled" {
                 thread::sleep(deadline.saturating_duration_since(Instant::now()));
                 return Err("stalled".into());
@@ -858,5 +858,267 @@ fn threshold_post_fans_out_across_validators_and_tolerates_lagging_peer() {
     stop.store(true, Ordering::SeqCst);
     for s in servers {
         let _ = s.join();
+    }
+}
+
+#[test]
+fn mempool_sender_full_returns_429_without_spraying_other_validators_and_mempool_full_preserves_503() {
+    use crate::mldsa_scheme::MlDsa65PublicKey;
+    use commonware_utils::TryCollect;
+    use fips204::traits::SerDes;
+    use rta_core::account_id::AccountId;
+
+    let sks: Vec<MlDsa65PrivateKey> = (0..4)
+        .map(|i| MlDsa65PrivateKey::from_seed_bytes([0x91 + i; 32]))
+        .collect();
+    let pks: Vec<MlDsa65PublicKey> = sks.iter().map(|s| s.public_key()).collect();
+    let participants: commonware_utils::ordered::Set<MlDsa65PublicKey> =
+        pks.iter().cloned().try_collect().unwrap();
+
+    let user_sk = MlDsa65PrivateKey::from_seed_bytes([0xA7; 32]);
+    let user_acct = derive_account_id(
+        CosePasskeyAlg::MlDsa65PostQuantum,
+        user_sk.public_key().as_array(),
+        0,
+    );
+    let mut val_accts = BTreeMap::new();
+    for pk in &pks {
+        val_accts.insert(
+            pk.clone(),
+            derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, pk.as_array(), 0),
+        );
+    }
+    let mut template = GenesisTemplate::deterministic(
+        DEFAULT_CHAIN_ID,
+        0x9191,
+        1_750_000_000_000,
+        val_accts,
+    );
+    let mut chain = template
+        .instantiate_chain(&template.genesis_snapshot)
+        .unwrap();
+    chain
+        .apply_system_op(SystemOp::RegisterAccount {
+            account: user_acct,
+            add_bond_uqtn: 50 * MICRO_QTN,
+            add_liquid_uqtn: 50 * MICRO_QTN,
+            credential: PasskeyCredential {
+                webauthn_rp_id_sha256: None,
+                cred_id: "user".into(),
+                alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                public_key_bytes: user_sk.public_key().as_array().to_vec().into(),
+            },
+            derivation_nonce: 0,
+            pq_lock: true,
+        })
+        .unwrap();
+    let mint_rate = chain.next_block_gas_mint_rate_uqtn();
+    template.set_genesis_state_from_chain(&mut chain);
+
+    let mut states = Vec::new();
+    let mut val_handles = Vec::new();
+    let mut upstream_urls = Vec::new();
+    for i in 0..4 {
+        let scheme = MlDsa65SimplexScheme::signer(
+            default_simplex_namespace(),
+            participants.clone(),
+            sks[i].clone(),
+        )
+        .unwrap();
+        let st = Arc::new(Mutex::new(ConsensusState::new(template.clone(), scheme)));
+        let h = spawn_validator_rpc_server(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&st),
+            pks[i].clone(),
+            None,
+        )
+        .unwrap();
+        upstream_urls.push(h.local_addr.to_string());
+        states.push(st);
+        val_handles.push(h);
+    }
+
+    let gw_handle = spawn_gateway_edge_server(GatewayEdgeConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        public_base_url: "https://edge-limits.qtn.test".into(),
+        upstream_validators: upstream_urls,
+        acme_upstream: None,
+        upstream_timeout: Duration::from_secs(3),
+    })
+    .unwrap();
+    let gw = gw_handle.local_addr.to_string();
+
+    // Pre-fill `user_acct`'s 1 MiB sender quota on all 4 validators? First pre-fill ONLY on
+    // `(primary, backup)` to verify `rta-gateway` returns `429 MEMPOOL_SENDER_FULL` immediately
+    // WITHOUT spraying the other 2 validators!
+    let sorted_pks: Vec<MlDsa65PublicKey> = participants.iter().cloned().collect();
+    let upstream_of = |part_idx: usize| -> usize {
+        pks.iter().position(|pk| pk == &sorted_pks[part_idx]).unwrap()
+    };
+    let (primary, backup) =
+        crate::consensus_node::primary_backup_validators_for_sender(&user_acct, 4);
+    let (p_up, b_up) = (upstream_of(primary), upstream_of(backup));
+    let filler_for_sender = SignedPasskeyTx {
+        chain_id: DEFAULT_CHAIN_ID.into(),
+        sender: user_acct,
+        cred_id: "user".into(),
+        nonce: 9_999,
+        payload: SystemPrimitivePayload::TransferGas {
+            to: user_acct,
+            amount: 1,
+        },
+        signature: serde_bytes::ByteBuf::from(vec![
+            0x5A;
+            crate::consensus_node::MAX_MEMPOOL_BYTES_PER_SENDER - 1_024
+        ]),
+        qvsp_witness: None,
+    };
+    for &idx in &[p_up, b_up] {
+        assert_eq!(
+            states[idx]
+                .lock()
+                .unwrap()
+                .try_submit_tx(filler_for_sender.clone()),
+            Ok(true)
+        );
+    }
+
+    let fips_sk =
+        fips204::ml_dsa_65::PrivateKey::try_from_bytes(*user_sk.raw_sk_bytes()).unwrap();
+    let signed_tx = sign_passkey_tx(
+        user_acct,
+        "user",
+        1,
+        SystemPrimitivePayload::BurnQtnForGas {
+            recipient: user_acct,
+            gas_amount: 5,
+            max_burn_uqtn: 10 * mint_rate,
+        },
+        Some(&fips_sk),
+        None,
+    );
+    let raw_tx = cbor2::to_canonical_vec(&signed_tx).unwrap();
+    let (status, _, body) = {
+        let (s, ty, _, b) = forward_http_once(
+            &gw,
+            "POST",
+            "/chain/tx",
+            "application/cbor",
+            &raw_tx,
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        (s, ty, b)
+    };
+    assert_eq!(status, 429);
+    let err_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(err_json["error"], "MEMPOOL_SENDER_FULL");
+    for idx in 0..4 {
+        if idx != p_up && idx != b_up {
+            assert_eq!(
+                states[idx].lock().unwrap().mempool_len(),
+                0,
+                "429 MEMPOOL_SENDER_FULL must not fail over and spray non-(primary, backup) validators"
+            );
+        }
+    }
+
+    // Batch route also returns 429 when all items hit `MEMPOOL_SENDER_FULL`:
+    let raw_batch = cbor2::to_canonical_vec(&vec![signed_tx.clone()]).unwrap();
+    let (b_status, _, _, b_body) = forward_http_once(
+        &gw,
+        "POST",
+        "/chain/tx/batch",
+        "application/cbor",
+        &raw_batch,
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    assert_eq!(b_status, 429);
+    let b_json: serde_json::Value = serde_json::from_slice(&b_body).unwrap();
+    assert_eq!(b_json["results"][0]["error"], "MEMPOOL_SENDER_FULL");
+
+    // Now clear `user_acct`'s quota and fill all 4 validators' total 64 MiB mempool with other
+    // senders (leaving < 2.1 KiB headroom so the ~3.4 KiB ML-DSA-65 `signed_tx` cannot fit):
+    // `POST /chain/tx` and `POST /chain/tx/batch` must preserve `503 MEMPOOL_FULL` rather than
+    // masking it as `502 Bad Gateway`!
+    for st in &states {
+        let mut g = st.lock().unwrap();
+        g.apply_proposal_pool_cleanup(crate::consensus_node::ProposalPoolCleanup {
+            permanently_rejected: std::collections::BTreeSet::from([
+                filler_for_sender.signing_digest(),
+            ]),
+            ..Default::default()
+        });
+        for id in 0..80u128 {
+            let other = AccountId::from_u128((1u128 << 64) + 50_000 + id);
+            let big = SignedPasskeyTx {
+                chain_id: DEFAULT_CHAIN_ID.into(),
+                sender: other,
+                cred_id: "k".into(),
+                nonce: 1,
+                payload: SystemPrimitivePayload::TransferGas {
+                    to: other,
+                    amount: 1,
+                },
+                signature: serde_bytes::ByteBuf::from(vec![0x5A; 1_000_000]),
+                qvsp_witness: None,
+            };
+            if g.try_submit_tx(big) == Err("MEMPOOL_FULL") {
+                break;
+            }
+        }
+        let mut hit_full = false;
+        for id in 0..1_000u128 {
+            let other = AccountId::from_u128((1u128 << 64) + 60_000 + id);
+            let top_off = SignedPasskeyTx {
+                chain_id: DEFAULT_CHAIN_ID.into(),
+                sender: other,
+                cred_id: "k".into(),
+                nonce: 1,
+                payload: SystemPrimitivePayload::TransferGas {
+                    to: other,
+                    amount: 1,
+                },
+                signature: serde_bytes::ByteBuf::from(vec![0x5A; 2_000]),
+                qvsp_witness: None,
+            };
+            if g.try_submit_tx(top_off) == Err("MEMPOOL_FULL") {
+                hit_full = true;
+                break;
+            }
+        }
+        assert!(hit_full, "validator mempool should be topped off to < 2.1 KiB headroom");
+    }
+
+    let (full_status, _, _, full_body) = forward_http_once(
+        &gw,
+        "POST",
+        "/chain/tx",
+        "application/cbor",
+        &raw_tx,
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    assert_eq!(full_status, 503);
+    let full_json: serde_json::Value = serde_json::from_slice(&full_body).unwrap();
+    assert_eq!(full_json["error"], "MEMPOOL_FULL");
+
+    let (bfull_status, _, _, bfull_body) = forward_http_once(
+        &gw,
+        "POST",
+        "/chain/tx/batch",
+        "application/cbor",
+        &raw_batch,
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    assert_eq!(bfull_status, 503);
+    let bfull_json: serde_json::Value = serde_json::from_slice(&bfull_body).unwrap();
+    assert_eq!(bfull_json["results"][0]["error"], "MEMPOOL_FULL");
+
+    gw_handle.shutdown();
+    for h in val_handles {
+        h.shutdown();
     }
 }

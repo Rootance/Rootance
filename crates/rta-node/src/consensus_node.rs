@@ -1123,8 +1123,10 @@ pub struct ConsensusState {
     /// Raw blocks received over `CH_BACKFILL` awaiting verification or parent resolution. Only
     /// blocks that pass [`Self::admit_block`] get here.
     received_raw: BTreeMap<Sha256Digest, SimplexBlock>,
-    /// The view consensus is in, as far as its reports show.
+    /// The epoch and view consensus is in, as far as its reports show.
+    view_epoch: u64,
     current_view: u64,
+    view_cursor: Arc<admission::ViewCursor>,
     /// Blocks admitted for each view from the one before `current_view` on.
     announced_blocks: BTreeMap<u64, Vec<Sha256Digest>>,
     /// Blocks being assembled or executed right now, so there is no need to ask peers for them.
@@ -1310,7 +1312,9 @@ impl ConsensusState {
             snapshots,
             verified_blocks: BTreeMap::new(),
             received_raw: BTreeMap::new(),
+            view_epoch: 0,
             current_view: 0,
+            view_cursor: Arc::new(admission::ViewCursor::default()),
             announced_blocks: BTreeMap::new(),
             blocks_in_progress: BTreeSet::new(),
             fetching: BTreeSet::new(),
@@ -1912,6 +1916,8 @@ impl ConsensusState {
         self.tip_digest = anchor_digest;
         self.tip_epoch = self.validator_epoch.unwrap_or(self.tip_epoch);
         self.tip_view = 0;
+        self.view_epoch = self.active_simplex_epoch();
+        self.sync_view_cursor();
         self.finalized_total = usize::try_from(restored_height).unwrap_or(usize::MAX);
         let next_auth = Arc::new(ChainAuthSnapshot::from_chain(&restored_chain));
         if !self.mempool.is_empty() || !self.micro_batch_outbox.is_empty() {
@@ -2024,7 +2030,10 @@ impl ConsensusState {
     /// including immediately after a cold restart with an empty live tip.
     pub fn set_validator_epoch(&mut self, epoch: u64) {
         self.validator_epoch = Some(epoch);
+        self.view_epoch = self.active_simplex_epoch();
         self.current_view = 0;
+        self.announced_blocks.clear();
+        self.sync_view_cursor();
     }
 
     /// Returns the strictly sorted L1 Simplex validator public keys (`1,952 B` each) for building

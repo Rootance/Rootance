@@ -851,9 +851,10 @@ The site key signs the canonical delegation under `QTN-PQII-SESSION-V1`. Fields 
 | `409` | `urn:ietf:params:acme:error:conflict` | `keyChange` target key already belongs to another account |
 | `425` | `urn:ietf:params:acme:error:rejectedIdentifier` | `TIMELOCK_LOCKED` (`unlock_unix_secs` has not yet been reached by finalized BFT wall-clock `last_block_timestamp_ms`; includes `Retry-After`) |
 | `429` | `urn:ietf:params:acme:error:rateLimited` | `BLOCK_RATE_LIMITED` (block production > 300 slots ahead of the wall clock) or `SYSTEM_OP_BACKLOG` |
+| `429` | *(JSON `{"error": …}`)* | `MEMPOOL_SENDER_FULL`: the pending transactions of this sender take about 1 MiB. Submit again after some are in a block. `POST /chain/tx/batch` also reports it per transaction |
 | `413` | `urn:ietf:params:acme:error:malformed` | HTTP body exceeds `4 MiB` on `rta-core` ACME gateway (`2 MiB` wire / `1 MiB` CBOR on `rta-validator`) |
 | `503` | *(empty body)* | Concurrency limit (`128` active connections) exceeded |
-| `503` | *(JSON `{"error": …}`)* | `MEMPOOL_FULL`: the validator holds 16,384 pending transactions or 64 MiB of them. `MEMPOOL_SENDER_FULL`: the pending transactions of this sender take about 1 MiB. Submit again after some are in a block. `POST /chain/tx/batch` reports both per transaction |
+| `503` | *(JSON `{"error": …}`)* | `MEMPOOL_FULL`: the validator holds 16,384 pending transactions or 64 MiB of them. Submit again after some are in a block. `POST /chain/tx/batch` also reports it per transaction |
 | `503` | *(JSON `{"error": …}`, `Retry-After: 1`)* | `VALIDATOR_STORAGE_RECOVERING`: `rta-validator` is still recovering its storage after a cold boot. Until it finishes, `GET /health` also answers `503`, with `"status": "recovering_storage"` |
 
 Chain transaction errors (`POST /chain/tx`, JSON `{"error": …}`) use stable prefixes, e.g.

@@ -4,11 +4,11 @@
 use super::*;
 
 /// How far ahead of our own view a leader may be when it announces a block.
-const MAX_ANNOUNCED_VIEWS_AHEAD: u64 = 8;
+pub(super) const MAX_ANNOUNCED_VIEWS_AHEAD: u64 = 8;
 
 /// Different blocks accepted from one leader for one view. A leader that restarts within its view
 /// can announce a second one.
-const MAX_ANNOUNCED_BLOCKS_PER_VIEW: usize = 2;
+pub(super) const MAX_ANNOUNCED_BLOCKS_PER_VIEW: usize = 2;
 
 /// How long a missing block may still arrive by itself before we ask for it.
 pub(super) const BLOCK_FETCH_GRACE: Duration = Duration::from_millis(100);
@@ -46,27 +46,67 @@ impl Background {
     }
 }
 
+/// Shared `(active_epoch, current_view)` cursor readable by [`spawn_micro_batch_actor`] without
+/// contending on `Mutex<ConsensusState>`.
+#[derive(Default)]
+pub(super) struct ViewCursor(Mutex<(u64, u64)>);
+
+impl ViewCursor {
+    pub(super) fn set(&self, epoch: u64, view: u64) {
+        *self.0.lock().unwrap() = (epoch, view);
+    }
+
+    pub(super) fn get(&self) -> (u64, u64) {
+        *self.0.lock().unwrap()
+    }
+}
+
+/// The leader that Commonware's `RoundRobin::<Sha256>` elects for `(epoch, view)`.
+pub(super) fn round_robin_leader(
+    scheme: &MlDsa65SimplexScheme,
+    epoch: u64,
+    view: u64,
+) -> Option<MlDsa65PublicKey> {
+    let participants = scheme.participants();
+    if participants.is_empty() {
+        return None;
+    }
+    let elector = <RoundRobin<Sha256> as ElectorConfig<MlDsa65SimplexScheme>>::build(
+        RoundRobin::<Sha256>::default(),
+        participants,
+    );
+    let leader = elector.elect(Round::new(Epoch::new(epoch), View::new(view)), ());
+    participants.get(usize::from(leader)).cloned()
+}
+
 impl ConsensusState {
+    pub(super) fn sync_view_cursor(&self) {
+        self.view_cursor
+            .set(self.active_simplex_epoch(), self.current_view);
+    }
+
     /// The leader that Commonware's `RoundRobin::<Sha256>` elects for `(epoch, view)`.
     pub(super) fn leader_of(&self, epoch: u64, view: u64) -> Option<MlDsa65PublicKey> {
-        let participants = self.scheme.participants();
-        if participants.is_empty() {
-            return None;
-        }
-        let elector = <RoundRobin<Sha256> as ElectorConfig<MlDsa65SimplexScheme>>::build(
-            RoundRobin::<Sha256>::default(),
-            participants,
-        );
-        let leader = elector.elect(Round::new(Epoch::new(epoch), View::new(view)), ());
-        participants.get(usize::from(leader)).cloned()
+        round_robin_leader(&self.scheme, epoch, view)
     }
 
     /// Follows the consensus view, and drops announced blocks of past views that nobody needs.
     pub(super) fn enter_view(&mut self, epoch: u64, view: u64) {
-        if epoch != self.active_simplex_epoch() || view <= self.current_view {
+        let active_epoch = self.active_simplex_epoch();
+        if epoch != active_epoch {
+            return;
+        }
+        if self.view_epoch != active_epoch {
+            self.view_epoch = active_epoch;
+            self.current_view = 0;
+            self.announced_blocks.clear();
+        }
+        if view <= self.current_view {
+            self.sync_view_cursor();
             return;
         }
         self.current_view = view;
+        self.sync_view_cursor();
         // The block of the view just left may still be on its way to being certified.
         let oldest = view.saturating_sub(1);
         self.announced_blocks = self.announced_blocks.split_off(&oldest);
@@ -99,12 +139,9 @@ impl ConsensusState {
                 roots.extend([*d, *parent]);
             }
         }
-        // The newest finalization also commits every older one.
-        let newest = self
-            .deferred_finalizations
-            .iter()
-            .max_by_key(|(epoch, view, ..)| (*epoch, *view));
-        roots.extend(newest.map(|(_, _, d, _)| *d));
+        // Keep every deferred finalization awaited so in-flight block replies for earlier views
+        // are not discarded when a newer view finalizes before the older block finishes arriving.
+        roots.extend(self.deferred_finalizations.iter().map(|(_, _, d, _)| *d));
 
         let mut awaited = BTreeSet::new();
         for mut d in roots {

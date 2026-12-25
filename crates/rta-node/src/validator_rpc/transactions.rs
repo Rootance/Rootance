@@ -331,6 +331,8 @@ pub(super) fn batch(
     let mut accepted_count = 0usize;
     let mut deduplicated_count = 0usize;
     let mut rejected_count = 0usize;
+    let mut all_mempool_full = true;
+    let mut all_sender_full = true;
     let mut results = Vec::with_capacity(entries_with_ver.len());
     let mut tokens_for_store = Vec::with_capacity(entries_with_ver.len());
     let batch_store_arc = {
@@ -354,6 +356,8 @@ pub(super) fn batch(
                     }));
                 }
                 Err(e) => {
+                    all_mempool_full &= e == "MEMPOOL_FULL";
+                    all_sender_full &= e == "MEMPOOL_SENDER_FULL";
                     rejected_count += 1;
                     results.push(json!({
                         "accepted": false,
@@ -371,11 +375,14 @@ pub(super) fn batch(
             bs.record_preverified_auth(tok);
         }
     }
-    let status_code = if accepted_count > 0 { 202 } else { 400 };
-    let reason = if accepted_count > 0 {
-        "Accepted"
+    let (status_code, reason) = if accepted_count > 0 {
+        (202, "Accepted")
+    } else if rejected_count > 0 && all_mempool_full {
+        (503, "Service Unavailable")
+    } else if rejected_count > 0 && all_sender_full {
+        (429, "Too Many Requests")
     } else {
-        "Bad Request"
+        (400, "Bad Request")
     };
     write_json(
         stream,
@@ -530,6 +537,15 @@ pub(super) fn submit(
         Ok(inserted) => {
             bs_arc.lock().unwrap().record_preverified_auth(token);
             inserted
+        }
+        Err("MEMPOOL_SENDER_FULL") => {
+            write_json(
+                stream,
+                429,
+                "Too Many Requests",
+                json!({ "error": "MEMPOOL_SENDER_FULL" }),
+            );
+            return;
         }
         Err(e) => {
             write_json(stream, 503, "Service Unavailable", json!({ "error": e }));
