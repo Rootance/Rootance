@@ -98,7 +98,7 @@ where
 {
     let (mut lm_rx, mut cfg_rx, initial_participants) = {
         let mut st = state.lock().unwrap();
-        st.set_wots_validator_set_root(cfg.wots_validator_set_root);
+        st.set_wots_validator_set_root_for_epoch(cfg.local_tree.epoch, cfg.wots_validator_set_root);
         let parts: Vec<MlDsa65PublicKey> = st.scheme.participants().iter().cloned().collect();
         (st.subscribe_landmarks(), st.subscribe_wots_configs(), parts)
     };

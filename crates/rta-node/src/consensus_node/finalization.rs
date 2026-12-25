@@ -21,6 +21,14 @@ impl ConsensusState {
             waiters.retain(|(_, (_, tx))| !tx.is_closed());
             !waiters.is_empty()
         });
+        self.pending_certifies.retain(|_, waiters| {
+            waiters.retain(|(_, tx)| !tx.is_closed());
+            !waiters.is_empty()
+        });
+        self.waiting_certifies_on_parent.retain(|_, waiters| {
+            waiters.retain(|(_, (_, tx))| !tx.is_closed());
+            !waiters.is_empty()
+        });
         if self.finalized_log.len() > self.finalized_log_cap {
             let excess = self.finalized_log.len() - self.finalized_log_cap;
             self.finalized_log.drain(..excess);
@@ -166,6 +174,140 @@ impl ConsensusState {
             .map_err(|e| format!("SIMPLEX_SYNC: Landmark header inclusion failed: {e}"))
     }
 
+    /// Validates a `BatchFinalityAuth::LandmarkAnchored` cold catch-up batch before replaying its
+    /// blocks without witnesses:
+    /// 1. Authenticates `landmark` and `last_block`'s RFC 9162 header inclusion path;
+    /// 2. Rejects witness-stripped MP12 `SubmitBeaconSeed`s whose `StrongBeacon` round has not yet
+    ///    settled or expired by `landmark.tree_size` (`round > landmark.header.latest_strong_beacon_round`),
+    ///    preserving `StorageEngine::prune_hot_auth_up_to_nosync`'s invariant so a Byzantine peer
+    ///    cannot wedge a catching-up validator on live `BEACON_SEED_WITNESS_MISSING` settlement;
+    /// 3. For `QuorumCert` landmarks (where any finalized header has a public quorum certificate),
+    ///    enforces the 30-slot landmark boundary rule upfront before committing witness-free blocks.
+    pub(crate) fn verify_landmark_batch_auth_for_blocks(
+        &self,
+        landmark: &L1LandmarkRecord,
+        blocks: &[SimplexBlock],
+        inclusion_proof: &[u8],
+    ) -> Result<(), String> {
+        let last_block = blocks
+            .last()
+            .ok_or("SIMPLEX_SYNC: empty LandmarkAnchored batch")?;
+        self.verify_landmark_batch_auth(landmark, last_block, inclusion_proof)?;
+
+        let settled_round = landmark.header.latest_strong_beacon_round;
+        for b in blocks {
+            for op in &b.canonical_sys_ops {
+                if let rta_core::block::CanonicalSysOpEntry::SubmitBeaconSeed { round, .. } = op {
+                    if *round > settled_round {
+                        return Err(format!(
+                            "SIMPLEX_SYNC: LandmarkAnchored batch strips witnesses for unsettled StrongBeacon round {} (landmark settled round {})",
+                            round, settled_round
+                        ));
+                    }
+                }
+            }
+            for tx in &b.canonical_txs {
+                if let rta_core::block::CanonicalTxPayload::SubmitBeaconSeed {
+                    beacon_round, ..
+                } = &tx.payload
+                {
+                    if *beacon_round > settled_round {
+                        return Err(format!(
+                            "SIMPLEX_SYNC: LandmarkAnchored batch strips tx witness for unsettled StrongBeacon round {} (landmark settled round {})",
+                            beacon_round, settled_round
+                        ));
+                    }
+                }
+            }
+        }
+
+        if matches!(landmark.auth, L1LandmarkAuthProof::QuorumCert { .. }) {
+            let genesis_ms = self.canonical_chain.genesis_unix_ms;
+            if genesis_ms == 0 {
+                if !is_l1_landmark_boundary(
+                    0,
+                    landmark.tree_size,
+                    landmark.header.timestamp_unix_ms,
+                    0,
+                ) {
+                    return Err(
+                        "SIMPLEX_SYNC: QuorumCert landmark is not at a 30-slot boundary".into(),
+                    );
+                }
+            } else if last_block.height == landmark.tree_size {
+                let prev_ts = if blocks.len() >= 2 {
+                    blocks[blocks.len() - 2].timestamp_unix_ms
+                } else {
+                    self.canonical_chain.last_block_timestamp_ms
+                };
+                if landmark.header.timestamp_unix_ms <= prev_ts {
+                    return Err("SIMPLEX_SYNC: non-monotonic QuorumCert landmark timestamp".into());
+                }
+                let emission_slots = rta_core::clock::wall_slot_emission_slots(
+                    genesis_ms,
+                    prev_ts,
+                    landmark.header.timestamp_unix_ms,
+                );
+                if !is_l1_landmark_boundary(
+                    genesis_ms,
+                    landmark.tree_size,
+                    landmark.header.timestamp_unix_ms,
+                    emission_slots,
+                ) {
+                    return Err(
+                        "SIMPLEX_SYNC: QuorumCert landmark is not at a 30-slot boundary".into(),
+                    );
+                }
+            } else {
+                let window = rta_core::chain_kernel::DEFAULT_STRONG_BEACON_WINDOW_SLOTS;
+                let last_slot =
+                    rta_core::clock::wall_slot(genesis_ms, last_block.timestamp_unix_ms);
+                let lm_slot =
+                    rta_core::clock::wall_slot(genesis_ms, landmark.header.timestamp_unix_ms);
+                if landmark.header.timestamp_unix_ms <= last_block.timestamp_unix_ms
+                    || lm_slot / window <= last_slot / window
+                {
+                    return Err(
+                        "SIMPLEX_SYNC: QuorumCert landmark does not cross a 30-slot boundary above batch"
+                            .into(),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Deterministic round + standalone block check for `CertifiableAutomaton::certify` (never
+    /// consults local wall-clock skew, ensuring identical verdicts across all honest validators
+    /// and post-crash restarts).
+    pub(super) fn verify_block_for_certification_with_mode(
+        &mut self,
+        round: Round,
+        digest: Sha256Digest,
+        block: &SimplexBlock,
+        witness_free: bool,
+    ) -> Result<(), String> {
+        if block.digest() != digest {
+            return Err("SIMPLEX_CERTIFY: block digest mismatch".into());
+        }
+        if block.epoch != round.epoch().get() || block.view != round.view().get() {
+            return Err("SIMPLEX_CERTIFY: round (epoch, view) mismatch".into());
+        }
+        if block.view <= block.parent_view {
+            return Err("SIMPLEX_CERTIFY: block view <= parent_view".into());
+        }
+        let proposer_pk = MlDsa65PublicKey::from_bytes(*block.proposer_pk)
+            .map_err(|_| "SIMPLEX_CERTIFY: invalid proposer public key".to_string())?;
+        if !self.scheme.participants().iter().any(|p| p == &proposer_pk) {
+            return Err("SIMPLEX_CERTIFY: proposer not in participant set".into());
+        }
+        if block.proposer_account != self.proposer_account_for(&proposer_pk) {
+            return Err("SIMPLEX_CERTIFY: proposer account mismatch".into());
+        }
+        self.verify_standalone_block_with_mode(block, witness_free)?;
+        Ok(())
+    }
+
     pub(super) fn verify_block_against_context(
         &mut self,
         context: &SimplexContext<Sha256Digest, MlDsa65PublicKey>,
@@ -248,7 +390,23 @@ impl ConsensusState {
         {
             return BackfillActions::default();
         }
-        self.received_raw.entry(digest).or_insert(block);
+        match self.received_raw.entry(digest) {
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(block);
+            }
+            std::collections::btree_map::Entry::Occupied(mut e) => {
+                // Allow a well-formed envelope preimage to replace an earlier malformed peer body.
+                if e.get()
+                    .verify_envelope(&self.scheme, &self.template.chain_id, false)
+                    .is_err()
+                    && block
+                        .verify_envelope(&self.scheme, &self.template.chain_id, false)
+                        .is_ok()
+                {
+                    e.insert(block);
+                }
+            }
+        }
         BackfillActions {
             request_blocks: self.cascade(VecDeque::from([digest])),
             request_finalized_from: None,
@@ -291,7 +449,7 @@ impl ConsensusState {
         }
     }
 
-    /// Queues verify requests and buffered blocks that were waiting on the verified block `d`.
+    /// Queues verify/certify requests and buffered blocks that were waiting on the verified block `d`.
     fn enqueue_ready_children(&mut self, d: Sha256Digest, queue: &mut VecDeque<Sha256Digest>) {
         if let Some(children) = self.waiting_on_parent.remove(&d) {
             for (child_d, pv) in children {
@@ -299,11 +457,22 @@ impl ConsensusState {
                 queue.push_back(child_d);
             }
         }
+        if let Some(children) = self.waiting_certifies_on_parent.remove(&d) {
+            for (child_d, pc) in children {
+                self.pending_certifies.entry(child_d).or_default().push(pc);
+                queue.push_back(child_d);
+            }
+        }
         let ready_children: Vec<Sha256Digest> = self
             .received_raw
             .iter()
             .filter(|(cd, b)| {
-                !self.verified_blocks.contains_key(*cd) && Sha256Digest::from(*b.parent_digest) == d
+                Sha256Digest::from(*b.parent_digest) == d
+                    && (!self.verified_blocks.contains_key(*cd)
+                        || self.pending_verifies.contains_key(*cd)
+                        || self.pending_certifies.contains_key(*cd)
+                        || self.waiting_on_parent.contains_key(*cd)
+                        || self.waiting_certifies_on_parent.contains_key(*cd))
             })
             .map(|(cd, _)| *cd)
             .collect();
@@ -321,20 +490,51 @@ impl ConsensusState {
     }
 
     /// Verifies the buffered blocks in `queue` whose parents are known, answering their pending
-    /// verify requests and cascading to their children. Returns the missing parent digests.
+    /// verify / certify requests and cascading to their children. Returns the missing digests to fetch.
     /// With storage attached, approvals wait for `SimplexAutomaton::release_approvals`.
     pub(super) fn cascade(&mut self, mut queue: VecDeque<Sha256Digest>) -> Vec<Sha256Digest> {
         let mut missing_parents = Vec::new();
+        let mut visited = BTreeSet::new();
         while let Some(d) = queue.pop_front() {
+            if !visited.insert(d) {
+                continue;
+            }
             let Some(raw) = self.received_raw.get(&d).cloned() else {
                 continue;
             };
+            let envelope_ok = self.verified_blocks.contains_key(&d)
+                || raw
+                    .verify_envelope(&self.scheme, &self.template.chain_id, false)
+                    .is_ok();
+            if !envelope_ok {
+                // Evict a malformed peer body whose subtrees do not match `SimplexHeader` (`d`).
+                // Live `verify` fails fast on invalid proposals, while `certify` (for an already
+                // notarized digest `d`) keeps waiting and re-requests the authentic preimage.
+                self.received_raw.remove(&d);
+                if let Some(waiters) = self.pending_verifies.remove(&d) {
+                    for (_, tx) in waiters {
+                        tx.send_lossy(false);
+                    }
+                }
+                if self.pending_certifies.contains_key(&d) {
+                    missing_parents.push(d);
+                }
+                continue;
+            }
             let parent_d = Sha256Digest::from(*raw.parent_digest);
             if !self.snapshots.contains_key(&parent_d) {
                 missing_parents.push(parent_d);
                 if let Some(waiters) = self.pending_verifies.remove(&d) {
                     for pv in waiters {
                         self.waiting_on_parent.entry(parent_d).or_default().push((d, pv));
+                    }
+                }
+                if let Some(waiters) = self.pending_certifies.remove(&d) {
+                    for pc in waiters {
+                        self.waiting_certifies_on_parent
+                            .entry(parent_d)
+                            .or_default()
+                            .push((d, pc));
                     }
                 }
                 continue;
@@ -345,6 +545,15 @@ impl ConsensusState {
                 for (ctx, tx) in waiters {
                     let ok = standalone_ok
                         && self.verify_block_against_context(&ctx, d, &raw).is_ok();
+                    self.answer_pending_verify(tx, ok);
+                }
+            }
+            if let Some(waiters) = self.pending_certifies.remove(&d) {
+                for (round, tx) in waiters {
+                    let ok = standalone_ok
+                        && self
+                            .verify_block_for_certification_with_mode(round, d, &raw, false)
+                            .is_ok();
                     self.answer_pending_verify(tx, ok);
                 }
             }
@@ -401,7 +610,11 @@ impl ConsensusState {
                 landmark,
                 end_header_inclusion_proof,
             }) => {
-                self.verify_landmark_batch_auth(landmark, last, end_header_inclusion_proof)?;
+                self.verify_landmark_batch_auth_for_blocks(
+                    landmark,
+                    &blocks,
+                    end_header_inclusion_proof,
+                )?;
                 if last.height == landmark.tree_size {
                     landmarks_to_persist.push((**landmark).clone());
                 }
@@ -436,6 +649,16 @@ impl ConsensusState {
                         let ok = self.verify_block_against_context(&ctx, *d, b).is_ok();
                         self.answer_pending_verify(tx, ok);
                     }
+                }
+            }
+        }
+        for (b, d) in blocks.iter().zip(&digests) {
+            if let Some(waiters) = self.pending_certifies.remove(d) {
+                for (round, tx) in waiters {
+                    let ok = self
+                        .verify_block_for_certification_with_mode(round, *d, b, witness_free)
+                        .is_ok();
+                    self.answer_pending_verify(tx, ok);
                 }
             }
         }

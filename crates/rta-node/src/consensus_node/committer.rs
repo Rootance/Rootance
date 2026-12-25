@@ -183,11 +183,11 @@ async fn archived_range<E: StorageContext + Spawner + Supervisor, S: Strategy>(
     }
 
     // Cold (>24h pruned) catch-up path anchored to the next permanent `L1LandmarkRecord`:
-    let landmark = store.covering_landmark_for_height(from_height)?.clone();
+    let first_landmark = store.covering_landmark_for_height(from_height)?.clone();
     let mut blocks = Vec::new();
     let mut bytes: usize = 0;
     let mut height = from_height;
-    while height <= landmark.tree_size && blocks.len() < MAX_SYNC_BATCH_BLOCKS {
+    while height <= first_landmark.tree_size && blocks.len() < MAX_SYNC_BATCH_BLOCKS {
         if from_height < store.hot_pruned_below_height()
             && height >= store.hot_pruned_below_height()
         {
@@ -211,6 +211,28 @@ async fn archived_range<E: StorageContext + Spawner + Supervisor, S: Strategy>(
         height += 1;
     }
     let last = blocks.last()?;
+    let mut max_pruned_seed_round = 0u64;
+    for b in &blocks {
+        for op in &b.canonical_sys_ops {
+            if let rta_core::block::CanonicalSysOpEntry::SubmitBeaconSeed { round, .. } = op {
+                max_pruned_seed_round = max_pruned_seed_round.max(*round);
+            }
+        }
+        for tx in &b.canonical_txs {
+            if let rta_core::block::CanonicalTxPayload::SubmitBeaconSeed { beacon_round, .. } =
+                &tx.payload
+            {
+                max_pruned_seed_round = max_pruned_seed_round.max(*beacon_round);
+            }
+        }
+    }
+    let landmark = if first_landmark.header.latest_strong_beacon_round >= max_pruned_seed_round {
+        first_landmark
+    } else {
+        store
+            .covering_landmark_for_height_and_round(last.height, max_pruned_seed_round)?
+            .clone()
+    };
     let end_proof = store
         .prove_header_inclusion_at_size(landmark.tree_size, last.height - 1)
         .ok()?;

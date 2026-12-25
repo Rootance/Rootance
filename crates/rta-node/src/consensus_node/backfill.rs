@@ -236,9 +236,9 @@ where
                                         end_header_inclusion_proof,
                                     }) => (linked
                                         && st
-                                            .verify_landmark_batch_auth(
+                                            .verify_landmark_batch_auth_for_blocks(
                                                 landmark,
-                                                last,
+                                                &cand,
                                                 end_header_inclusion_proof,
                                             )
                                             .is_ok())

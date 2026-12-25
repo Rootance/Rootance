@@ -937,7 +937,7 @@ pub struct FinalizedRange {
 }
 
 /// Follow-up work for the `CH_BACKFILL` actor after handling one message.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct BackfillActions {
     /// Missing parent digests to request from the peer.
     request_blocks: Vec<Sha256Digest>,
@@ -1077,6 +1077,8 @@ type PendingVerify = (
     oneshot::Sender<bool>,
 );
 
+type PendingCertify = (Round, oneshot::Sender<bool>);
+
 /// Lightweight read-only summary for `/rpc/status`, avoiding cloning the full [`ChainLedgerSnapshot`].
 #[derive(Clone, Debug)]
 pub struct ConsensusStatusSummary {
@@ -1115,7 +1117,11 @@ pub struct ConsensusState {
     pending_verifies: BTreeMap<Sha256Digest, Vec<PendingVerify>>,
     /// Pending `Automaton::verify` requests whose block arrived before its parent was verified.
     waiting_on_parent: BTreeMap<Sha256Digest, Vec<(Sha256Digest, PendingVerify)>>,
-    /// `Automaton::verify` requests to approve once their blocks are on disk.
+    /// Pending `CertifiableAutomaton::certify` requests waiting for a block digest to arrive.
+    pending_certifies: BTreeMap<Sha256Digest, Vec<PendingCertify>>,
+    /// Pending `CertifiableAutomaton::certify` requests waiting for a missing parent chain.
+    waiting_certifies_on_parent: BTreeMap<Sha256Digest, Vec<(Sha256Digest, PendingCertify)>>,
+    /// `Automaton::verify` / `CertifiableAutomaton::certify` requests to approve once their blocks are on disk.
     unsynced_approvals: Vec<oneshot::Sender<bool>>,
     /// Pending user / fraud-proof transactions waiting for inclusion in a proposed block.
     mempool: VecDeque<MempoolTxEntry>,
@@ -1291,6 +1297,8 @@ impl ConsensusState {
             received_raw: BTreeMap::new(),
             pending_verifies: BTreeMap::new(),
             waiting_on_parent: BTreeMap::new(),
+            pending_certifies: BTreeMap::new(),
+            waiting_certifies_on_parent: BTreeMap::new(),
             unsynced_approvals: Vec::new(),
             mempool: VecDeque::new(),
             threshold_pool: BTreeMap::new(),
@@ -1353,10 +1361,26 @@ impl ConsensusState {
 
     /// Pins the active epoch's WOTS-C `validator_set_root` (`FinalityAggregateAir` upper Merkle root).
     pub fn set_wots_validator_set_root(&mut self, root: [u8; 32]) {
-        self.wots_validator_set_root = Some(root);
         let ep = self.active_simplex_epoch();
+        self.set_wots_validator_set_root_for_epoch(ep, root);
+    }
+
+    /// Pins a WOTS-C `validator_set_root` under its exact signed `wots_epoch` (`PublicGenesis`
+    /// key 10). When the validator starts in a later Simplex epoch (`active_simplex_epoch() !=
+    /// wots_epoch`), historical `wots_epoch` STARK landmarks remain verifiable while the active
+    /// epoch retains no WOTS root unless explicitly rotated in.
+    pub fn set_wots_validator_set_root_for_epoch(&mut self, wots_epoch: u64, root: [u8; 32]) {
         let pks = self.validator_pks_sorted();
-        self.epoch_landmark_verifiers.insert(ep, (pks, Some(root)));
+        self.epoch_landmark_verifiers
+            .insert(wots_epoch, (pks.clone(), Some(root)));
+        let active_ep = self.active_simplex_epoch();
+        if wots_epoch == active_ep {
+            self.wots_validator_set_root = Some(root);
+        } else {
+            self.epoch_landmark_verifiers
+                .entry(active_ep)
+                .or_insert((pks, None));
+        }
     }
 
     /// Returns the pinned WOTS-C `validator_set_root`, if configured.

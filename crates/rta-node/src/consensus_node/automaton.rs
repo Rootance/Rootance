@@ -584,6 +584,16 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
                     set.insert(*d);
                 }
             }
+            for d in st.pending_certifies.keys() {
+                if !st.verified_blocks.contains_key(d) {
+                    set.insert(*d);
+                }
+            }
+            for d in st.waiting_certifies_on_parent.keys() {
+                if !st.snapshots.contains_key(d) {
+                    set.insert(*d);
+                }
+            }
             set.into_iter().collect()
         };
         for d in missing {
@@ -840,7 +850,132 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for SimplexAutomaton<
     }
 }
 
-impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> CertifiableAutomaton for SimplexAutomaton<S> {}
+impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> CertifiableAutomaton for SimplexAutomaton<S> {
+    async fn certify(&mut self, round: Round, payload: Self::Digest) -> oneshot::Receiver<bool> {
+        enum CertifyAction {
+            Finalized(bool, oneshot::Sender<bool>),
+            Ready(SimplexBlock, oneshot::Sender<bool>),
+            Fetch(Vec<Sha256Digest>),
+        }
+
+        let (tx, rx) = oneshot::channel();
+        let action = {
+            let mut st = self.state.lock().unwrap();
+            let is_final = payload == st.tip_digest || st.finalized_digests.contains(&payload);
+            let known = st.get_known_block(&payload);
+            match known {
+                Some(blk) => {
+                    let env_ok = is_final
+                        || st.verified_blocks.contains_key(&payload)
+                        || blk
+                            .verify_envelope(&st.scheme, &st.template.chain_id, false)
+                            .is_ok();
+                    if !env_ok {
+                        st.received_raw.remove(&payload);
+                        st.pending_certifies
+                            .entry(payload)
+                            .or_default()
+                            .push((round, tx));
+                        CertifyAction::Fetch(vec![payload])
+                    } else if is_final {
+                        let round_ok =
+                            blk.epoch == round.epoch().get() && blk.view == round.view().get();
+                        CertifyAction::Finalized(round_ok, tx)
+                    } else {
+                        let parent_d = Sha256Digest::from(*blk.parent_digest);
+                        if st.snapshots.contains_key(&parent_d) {
+                            CertifyAction::Ready(blk, tx)
+                        } else {
+                            st.waiting_certifies_on_parent
+                                .entry(parent_d)
+                                .or_default()
+                                .push((payload, (round, tx)));
+                            let mut reqs = vec![parent_d];
+                            let mut cursor = parent_d;
+                            for _ in 0..MAX_BACKWARD_WALK_BLOCKS {
+                                let Some(anc) = st.get_known_block(&cursor).filter(|b| {
+                                    st.verified_blocks.contains_key(&cursor)
+                                        || b.verify_envelope(
+                                            &st.scheme,
+                                            &st.template.chain_id,
+                                            false,
+                                        )
+                                        .is_ok()
+                                }) else {
+                                    break;
+                                };
+                                let next_p = Sha256Digest::from(*anc.parent_digest);
+                                if st.snapshots.contains_key(&next_p) {
+                                    break;
+                                }
+                                cursor = next_p;
+                            }
+                            if cursor != parent_d {
+                                reqs.push(cursor);
+                            }
+                            CertifyAction::Fetch(reqs)
+                        }
+                    }
+                }
+                None if is_final => CertifyAction::Finalized(true, tx),
+                None => {
+                    st.pending_certifies
+                        .entry(payload)
+                        .or_default()
+                        .push((round, tx));
+                    CertifyAction::Fetch(vec![payload])
+                }
+            }
+        };
+
+        match action {
+            CertifyAction::Finalized(round_ok, tx) => {
+                if round_ok {
+                    if self.sync_registered_blocks().await {
+                        tx.send_lossy(true);
+                    }
+                } else {
+                    tx.send_lossy(false);
+                }
+            }
+            CertifyAction::Ready(raw, tx) => {
+                let pre_res = self.preverify_block_with_storage(&raw).await;
+                if let Err(ref e) = pre_res {
+                    if e.starts_with("storage committer") {
+                        return rx;
+                    }
+                }
+                let ok = pre_res.is_ok() && {
+                    let mut st = self.state.lock().unwrap();
+                    st.verify_block_for_certification_with_mode(round, payload, &raw, false)
+                        .is_ok()
+                };
+                if ok && !self.sync_registered_blocks().await {
+                    return rx;
+                }
+                tx.send_lossy(ok);
+                if ok {
+                    if let Some(worker) = &mut self.prebuild_tx {
+                        let _ = worker.try_send((round.epoch().get(), round.view().get(), payload));
+                    }
+                }
+            }
+            CertifyAction::Fetch(request_digests) => {
+                // Block body or parent chain is not verified locally yet: keep `certify` pending
+                // (never return `false` on missing data) and fetch the missing block(s) first.
+                for d in request_digests {
+                    self.send_backfill(
+                        Recipients::All,
+                        &BackfillMessage::RequestBlock {
+                            digest: ByteArray::new(digest_bytes(&d)),
+                        },
+                    );
+                }
+            }
+        }
+        rx
+    }
+}
 
 impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Relay for SimplexAutomaton<S> {
     type Digest = Sha256Digest;

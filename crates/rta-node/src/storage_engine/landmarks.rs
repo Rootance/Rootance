@@ -37,6 +37,18 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         self.landmarks.values().find(|r| r.tree_size >= height)
     }
 
+    /// Returns the earliest permanently retained `L1LandmarkRecord` covering both `height` and
+    /// `min_beacon_round` (`record.tree_size >= height && record.header.latest_strong_beacon_round >= min_beacon_round`).
+    pub fn covering_landmark_for_height_and_round(
+        &self,
+        height: u64,
+        min_beacon_round: u64,
+    ) -> Option<&L1LandmarkRecord> {
+        self.landmarks.values().find(|r| {
+            r.tree_size >= height && r.header.latest_strong_beacon_round >= min_beacon_round
+        })
+    }
+
     fn write_landmark_meta_to_head(&mut self) -> Result<(), String> {
         let meta_obj = PersistedLandmarkStoreMeta {
             latest_landmark_id: 0,

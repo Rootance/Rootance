@@ -214,3 +214,103 @@ fn validators_behind_the_signed_start_join_the_next_epoch() {
         assert_eq!(first_blocks.len(), 1);
     });
 }
+
+#[test]
+fn later_epoch_startup_keeps_genesis_wots_root_scoped_to_its_signed_epoch() {
+    let runner = deterministic::Runner::seeded(0x51AB_9913);
+    runner.start(|context| async move {
+        let (template, schemes) = four_validator_setup(0xAD);
+        let participants: Vec<MlDsa65PublicKey> =
+            schemes[0].participants().iter().cloned().collect();
+        let seeds: Vec<[u8; 32]> = (0..4u8).map(|i| [0x50 + i; 32]).collect();
+
+        let build_cfgs = |epoch: u64| -> Vec<LandmarkWotsNodeConfig> {
+            let roots: Vec<[u8; 32]> = (0..4u32)
+                .map(|vid| {
+                    rta_zk::ValidatorWotsEpochTree::build_from_seed(
+                        &seeds[vid as usize],
+                        vid,
+                        epoch,
+                        rta_zk::WOTS_SLOT_TREE_DEPTH,
+                    )
+                    .unwrap()
+                    .wots_epoch_root
+                })
+                .collect();
+            (0..4u32)
+                .map(|vid| {
+                    LandmarkWotsNodeConfig::build_for_epoch(
+                        vid,
+                        epoch,
+                        seeds[vid as usize],
+                        roots.clone(),
+                        3,
+                    )
+                    .unwrap()
+                })
+                .collect()
+        };
+        let cfgs_ep0 = build_cfgs(0);
+        let cfgs_ep2 = build_cfgs(2);
+
+        let oracle = sim_network(&context, &schemes).await;
+        let quota = Quota::per_second(NZU32!(500));
+        let ctrl = oracle.control(participants[0].clone());
+        let (wots_tx, wots_rx) = ctrl
+            .register(crate::pq_transport::CH_LANDMARK_WOTS, quota)
+            .await
+            .unwrap();
+
+        // Validator boots in `--epoch 1` while `PublicGenesis` key 10 still carries epoch 0's WOTS roster.
+        let mut st = ConsensusState::new(template, schemes[0].clone());
+        st.set_validator_epoch(1);
+        let state = Arc::new(Mutex::new(st));
+        let (arch_tx, _arch_rx) = futures::channel::mpsc::unbounded();
+        let _actor = spawn_landmark_wots_actor(
+            context.child("wots_ep1_boot"),
+            cfgs_ep0[0].clone(),
+            Arc::clone(&state),
+            arch_tx,
+            wots_tx,
+            wots_rx,
+        );
+
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(
+                guard.wots_validator_set_root(),
+                None,
+                "active epoch 1 has no WOTS roster of its own and must retain None"
+            );
+            assert_eq!(
+                guard.landmark_verifiers_for_epoch(0).1,
+                Some(cfgs_ep0[0].wots_validator_set_root),
+                "historical epoch 0 STARK landmarks must stay pinned to epoch 0's WOTS root"
+            );
+            assert_eq!(
+                guard.landmark_verifiers_for_epoch(1).1,
+                None,
+                "epoch 1 must not inherit epoch 0's WOTS root"
+            );
+        }
+
+        // Rotating in an epoch 2 WOTS config must preserve epoch 0's historical WOTS anchor!
+        state
+            .lock()
+            .unwrap()
+            .rotate_landmark_wots_config(cfgs_ep2[0].clone(), participants);
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(
+                guard.landmark_verifiers_for_epoch(0).1,
+                Some(cfgs_ep0[0].wots_validator_set_root),
+                "epoch 0 WOTS anchor must remain intact after later rotation"
+            );
+            assert_eq!(guard.landmark_verifiers_for_epoch(1).1, None);
+            assert_eq!(
+                guard.landmark_verifiers_for_epoch(2).1,
+                Some(cfgs_ep2[0].wots_validator_set_root),
+            );
+        }
+    });
+}

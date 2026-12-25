@@ -595,3 +595,157 @@ fn finalized_batch_preverifies_buffered_children_with_storage_commitments() {
             .contains_key(&digests[3]));
     });
 }
+
+#[test]
+fn landmark_anchored_rejects_non_boundary_quorum_certs_and_unsettled_stripped_beacon_seeds() {
+    let runner = deterministic::Runner::seeded(0x51AB_9911);
+    runner.start(|context| async move {
+        let (mut template, schemes) = four_validator_setup(0x6C);
+        template.genesis_unix_ms = 1_750_000_000_000;
+        let mut g_chain = template
+            .instantiate_chain(&template.genesis_snapshot)
+            .unwrap();
+        g_chain.genesis_unix_ms = template.genesis_unix_ms;
+        g_chain.last_block_timestamp_ms = template.genesis_unix_ms;
+        template.set_genesis_state_from_chain(&mut g_chain);
+
+        let leader = schemes[0].signing_key().unwrap().public_key();
+        let mut source = ConsensusState::new(template.clone(), schemes[0].clone());
+        let mut store =
+            StorageEngine::open_simulation(context.child("lm_guard_src"), "lm-guard-src")
+                .await
+                .unwrap();
+        let init_chain = template
+            .instantiate_chain(&template.genesis_snapshot)
+            .unwrap();
+        store
+            .seed_genesis_if_empty(&init_chain, digest_bytes(&template.genesis_digest()))
+            .await
+            .unwrap();
+
+        let mut parent = (View::new(0), source.genesis_digest);
+        let mut cold_blocks = Vec::new();
+        let mut certs = Vec::new();
+        let mut digests = Vec::new();
+        for h in 1..=30u64 {
+            let ctx = SimplexContext {
+                round: Round::new(Epoch::new(0), View::new(h)),
+                leader: leader.clone(),
+                parent,
+            };
+            let (d, blk) = source.build_proposal(&ctx).unwrap();
+            let cert = finalization_certificate(&schemes, &blk, d);
+            let mut committed = source.try_commit_finalization(0, h, d, cert.clone()).unwrap();
+            let (mut entry, delta) = committed.pop().unwrap();
+            store.commit_entry(&mut entry, &delta).await.unwrap();
+            let mut stripped = blk.clone();
+            stripped.detached_witnesses = None;
+            cold_blocks.push(stripped);
+            certs.push(cert);
+            digests.push(d);
+            parent = (View::new(h), d);
+        }
+
+        let make_qc_landmark = |store: &SimStore, h: u64| L1LandmarkRecord {
+            landmark_id: 1,
+            epoch: 0,
+            epoch_landmark_idx: 0,
+            tree_size: h,
+            post_header_log_root: store.header_log().historical_root(h).unwrap().into(),
+            prev_frontier_peaks: store.header_log().active_peaks_at_size(h - 1).unwrap(),
+            header: cold_blocks[(h - 1) as usize].effective_simplex_header(),
+            auth: L1LandmarkAuthProof::QuorumCert {
+                certified_epoch: 0,
+                certified_view: h,
+                certified_parent_view: h - 1,
+                certified_digest: digest_bytes(&digests[(h - 1) as usize]).into(),
+                ancestry_proof: None,
+                signatures: extract_cert_signatures(&certs[(h - 1) as usize]).unwrap(),
+            },
+        };
+
+        // 1. A Byzantine peer wraps block #15's valid `MlDsa65Certificate` into a `QuorumCert`
+        //    landmark (`15` is not a 30-slot boundary) and strips witnesses from blocks 1..=15
+        //    (or truncates to 1..=14 with a valid inclusion proof into #15). Both MUST fail
+        //    before mutating `canonical_chain`.
+        let fake_lm15 = make_qc_landmark(&store, 15);
+        let proof_15_in_15 = store.prove_header_inclusion_at_size(15, 14).unwrap();
+        let mut victim = ConsensusState::new(template.clone(), schemes[1].clone());
+        let err_exact = victim
+            .apply_finalized_batch_with_auth(
+                cold_blocks[..15].to_vec(),
+                &[],
+                Some(&BatchFinalityAuth::LandmarkAnchored {
+                    landmark: Box::new(fake_lm15.clone()),
+                    end_header_inclusion_proof: ByteBuf::from(proof_15_in_15),
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            err_exact.contains("30-slot boundary"),
+            "unexpected error: {err_exact}"
+        );
+        assert_eq!(victim.canonical_chain.height, 0);
+
+        let proof_14_in_15 = store.prove_header_inclusion_at_size(15, 13).unwrap();
+        let err_partial = victim
+            .apply_finalized_batch_with_auth(
+                cold_blocks[..14].to_vec(),
+                &[],
+                Some(&BatchFinalityAuth::LandmarkAnchored {
+                    landmark: Box::new(fake_lm15),
+                    end_header_inclusion_proof: ByteBuf::from(proof_14_in_15),
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            err_partial.contains("30-slot boundary"),
+            "unexpected error: {err_partial}"
+        );
+        assert_eq!(victim.canonical_chain.height, 0);
+
+        // 2. Even at real boundary #30 (`latest_strong_beacon_round == 0`), a witness-stripped
+        //    batch carrying an unsettled MP12 `SubmitBeaconSeed { round: 1 }` MUST be rejected
+        //    so `beacon_buffer` is never poisoned with `ciphertext: None`.
+        let real_lm30 = make_qc_landmark(&store, 30);
+        let proof_30_in_30 = store.prove_header_inclusion_at_size(30, 29).unwrap();
+        let mut forged_unsettled_seed = cold_blocks.clone();
+        forged_unsettled_seed[9].canonical_sys_ops.push(
+            rta_core::block::CanonicalSysOpEntry::SubmitBeaconSeed {
+                round: 1,
+                account: AccountId::GATEWAY_PROPOSER,
+                ciphertext_digest: ByteArray::new([0xAA; 32]),
+            },
+        );
+        let err_seed = victim
+            .apply_finalized_batch_with_auth(
+                forged_unsettled_seed,
+                &[],
+                Some(&BatchFinalityAuth::LandmarkAnchored {
+                    landmark: Box::new(real_lm30.clone()),
+                    end_header_inclusion_proof: ByteBuf::from(proof_30_in_30.clone()),
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            err_seed.contains("unsettled StrongBeacon round 1"),
+            "unexpected error: {err_seed}"
+        );
+        assert_eq!(victim.canonical_chain.height, 0);
+
+        // 3. The authentic boundary #30 cold batch with no unsettled stripped seeds applies cleanly.
+        let ok_actions = victim
+            .apply_finalized_batch_with_auth(
+                cold_blocks,
+                &[],
+                Some(&BatchFinalityAuth::LandmarkAnchored {
+                    landmark: Box::new(real_lm30),
+                    end_header_inclusion_proof: ByteBuf::from(proof_30_in_30),
+                }),
+            )
+            .unwrap();
+        assert_eq!(ok_actions.committed.len(), 30);
+        assert_eq!(ok_actions.landmarks_to_persist.len(), 1);
+        assert_eq!(victim.canonical_chain.height, 30);
+    });
+}
