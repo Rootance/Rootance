@@ -195,7 +195,7 @@ fn wave_l1_3_hot_auth_pruning_landmark_wots_stark_and_cold_catchup_from_genesis(
                 .unwrap()
                 .finish_proposal(&ctx, pending, Some(commitments))
                 .unwrap();
-            val0_auto.speculative_register_on_store(tok, digest_bytes(&d), hdr);
+            val0_auto.speculative_register_on_store(tok, digest_bytes(&d), hdr, h, None);
             let cert = finalization_certificate(&schemes, &blk, d);
             let committed = val0_state
                 .lock()

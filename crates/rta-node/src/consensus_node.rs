@@ -1115,6 +1115,8 @@ pub struct ConsensusState {
     pending_verifies: BTreeMap<Sha256Digest, Vec<PendingVerify>>,
     /// Pending `Automaton::verify` requests whose block arrived before its parent was verified.
     waiting_on_parent: BTreeMap<Sha256Digest, Vec<(Sha256Digest, PendingVerify)>>,
+    /// `Automaton::verify` requests to approve once their blocks are on disk.
+    unsynced_approvals: Vec<oneshot::Sender<bool>>,
     /// Pending user / fraud-proof transactions waiting for inclusion in a proposed block.
     mempool: VecDeque<MempoolTxEntry>,
     threshold_pool: BTreeMap<(u64, u8), rta_core::threshold::Command>,
@@ -1289,6 +1291,7 @@ impl ConsensusState {
             received_raw: BTreeMap::new(),
             pending_verifies: BTreeMap::new(),
             waiting_on_parent: BTreeMap::new(),
+            unsynced_approvals: Vec::new(),
             mempool: VecDeque::new(),
             threshold_pool: BTreeMap::new(),
             threshold_revision: 0,

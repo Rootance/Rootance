@@ -304,6 +304,7 @@ impl ConsensusState {
 
     /// Verifies the buffered blocks in `queue` whose parents are known, answering their pending
     /// verify requests and cascading to their children. Returns the missing parent digests.
+    /// With storage attached, approvals wait for `SimplexAutomaton::release_approvals`.
     pub(super) fn cascade(&mut self, mut queue: VecDeque<Sha256Digest>) -> Vec<Sha256Digest> {
         let mut missing_parents = Vec::new();
         while let Some(d) = queue.pop_front() {
@@ -326,7 +327,11 @@ impl ConsensusState {
                 for (ctx, tx) in waiters {
                     let ok = standalone_ok
                         && self.verify_block_against_context(&ctx, d, &raw).is_ok();
-                    tx.send_lossy(ok);
+                    if ok && self.require_external_commitments {
+                        self.unsynced_approvals.push(tx);
+                    } else {
+                        tx.send_lossy(ok);
+                    }
                 }
             }
             if standalone_ok {

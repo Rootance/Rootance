@@ -477,6 +477,8 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
                 prep_token: tok1,
                 simplex_digest: sdigest1.as_ref().try_into().unwrap(),
                 header_hash: blk1.header_hash(),
+                height: blk1.height,
+                encoded_block: None,
             })
             .unwrap();
         let cert1 = sign_single_cert(&scheme, &sblock1, sdigest1);
@@ -593,6 +595,8 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
                 prep_token: tok2,
                 simplex_digest: sdigest2.as_ref().try_into().unwrap(),
                 header_hash: blk2.header_hash(),
+                height: blk2.height,
+                encoded_block: None,
             })
             .unwrap();
         let cert2 = sign_single_cert(&scheme, &sblock2, sdigest2);

@@ -16,6 +16,45 @@ use rta_core::{
 };
 
 
+/// Connects the validators of `schemes` over a lossless simulated network.
+async fn sim_network(
+    context: &deterministic::Context,
+    schemes: &[MlDsa65SimplexScheme],
+) -> Oracle<MlDsa65PublicKey, deterministic::Context> {
+    let pks: Vec<MlDsa65PublicKey> = schemes
+        .iter()
+        .map(|s| s.signing_key().unwrap().public_key())
+        .collect();
+    let (sim_net, oracle) = SimNetwork::new_with_peers(
+        context.child("sim_net"),
+        SimConfig {
+            max_size: 4 * 1024 * 1024,
+            max_peers_per_set: NZUsize!(8),
+            disconnect_on_block: true,
+            tracked_peer_sets: NZUsize!(2),
+        },
+        pks.clone(),
+    )
+    .await;
+    sim_net.start();
+    let link = Link {
+        latency: Duration::from_millis(15),
+        jitter: Duration::from_millis(5),
+        success_rate: probability!(1.0),
+    };
+    for a in &pks {
+        for b in &pks {
+            if a != b {
+                oracle
+                    .add_link(a.clone(), b.clone(), link.clone())
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+    oracle
+}
+
 /// Wires one validator into the simulated network: consensus state, QMDB/MMR archive task,
 /// `CH_BACKFILL` actor and Simplex engine.
 async fn spawn_sim_validator(
@@ -58,9 +97,11 @@ async fn spawn_sim_validator_at(
         .unwrap();
     restore_sim_node(&mut state, &mut store, template).await;
     store.check_epoch_start(start).await.unwrap();
+    let pending = store.take_pending_blocks();
     let state = Arc::new(Mutex::new(state));
     spawn_qmdb_committer(vctx.child("committer"), store, Arc::clone(&state), archive_rx);
     let automaton = SimplexAutomaton::new(Arc::clone(&state), bf_tx, Some(archive.clone()));
+    automaton.restore_pending_blocks(pending).await;
     spawn_backfill_actor(vctx.child("backfill"), automaton.clone(), bf_rx);
     let mut timing = SimplexTimingConfig::default();
     timing.epoch = start.epoch;
@@ -99,6 +140,65 @@ async fn restore_sim_node(
                 .unwrap();
         }
     }
+}
+
+type SimStore = StorageEngine<deterministic::Context>;
+
+/// Opens the store `name` and restores its committed blocks.
+async fn open_node(
+    context: deterministic::Context,
+    name: &str,
+    template: &GenesisTemplate,
+    scheme: MlDsa65SimplexScheme,
+) -> (ConsensusState, SimStore) {
+    let mut store = StorageEngine::open_simulation(context, name).await.unwrap();
+    let mut state = ConsensusState::new(template.clone(), scheme);
+    restore_sim_node(&mut state, &mut store, template).await;
+    (state, store)
+}
+
+/// Finalizes and commits `count` blocks of `epoch` on top of the tip. The same calls produce the
+/// same blocks on every node. Returns the digest of each block.
+async fn extend(
+    state: &mut ConsensusState,
+    store: &mut SimStore,
+    schemes: &[MlDsa65SimplexScheme],
+    epoch: u64,
+    count: u64,
+) -> Vec<[u8; 32]> {
+    let mut digests = Vec::new();
+    let mut parent = (View::new(0), state.tip_digest);
+    for view in 1..=count {
+        let ctx = SimplexContext {
+            round: Round::new(Epoch::new(epoch), View::new(view)),
+            leader: schemes[0].signing_key().unwrap().public_key(),
+            parent,
+        };
+        let pending = state.prepare_proposal(&ctx).unwrap();
+        let (token, commitments) = store
+            .prepare_speculative_block(
+                digest_bytes(&parent.1),
+                pending.prepared.height(),
+                pending.prepared.state_delta(),
+            )
+            .await
+            .unwrap();
+        let (digest, block, header) = state
+            .finish_proposal(&ctx, pending, Some(commitments))
+            .unwrap();
+        store
+            .register_speculative_block(token, digest_bytes(&digest), header)
+            .unwrap();
+        let cert = finalization_certificate(schemes, &block, digest);
+        let mut committed = state
+            .try_commit_finalization(epoch, view, digest, cert)
+            .unwrap();
+        let (mut entry, delta) = committed.pop().unwrap();
+        store.commit_entry(&mut entry, &delta).await.unwrap();
+        digests.push(digest_bytes(&digest));
+        parent = (View::new(view), digest);
+    }
+    digests
 }
 
 /// Four validators' signing schemes and a matching empty genesis template.
@@ -165,3 +265,4 @@ mod beacon;
 mod epoch;
 mod landmark;
 mod proposals;
+mod restart;

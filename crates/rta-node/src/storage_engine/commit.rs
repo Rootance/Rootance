@@ -665,6 +665,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         // Evict stale speculative sibling batches at or below `height`.
         self.speculative_batches.retain(|_, b| b.height > height);
         self.prepared_batches.retain(|_, b| b.height > height);
+        self.prune_pending_blocks(height).await?;
 
         let block_mmb_root_arr: [u8; 32] = block_mmb_root.into();
         let anchor = CommitAnchor {

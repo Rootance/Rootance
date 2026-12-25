@@ -269,6 +269,8 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
         prep_token: u64,
         simplex_digest: [u8; 32],
         header_hash: [u8; 32],
+        height: u64,
+        encoded_block: Option<Vec<u8>>,
     ) {
         if self.use_storage_commitments {
             if let Some(ref archive_tx) = self.archive {
@@ -276,7 +278,88 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
                     prep_token,
                     simplex_digest,
                     header_hash,
+                    height,
+                    encoded_block,
                 });
+            }
+        }
+    }
+
+    /// Waits until every block registered so far is on disk. No vote may leave before that:
+    /// after a restart consensus builds on certified blocks and expects their voters to have them.
+    async fn sync_registered_blocks(&self) -> bool {
+        let Some(archive_tx) = self
+            .archive
+            .as_ref()
+            .filter(|_| self.use_storage_commitments)
+        else {
+            return true;
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if archive_tx
+            .unbounded_send(ArchiveRequest::SyncPendingBlocks(reply_tx))
+            .is_err()
+        {
+            return false;
+        }
+        match reply_rx.await {
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => {
+                eprintln!("[rta-validator] vote withheld: {e}");
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Announces our own proposal and hands it to consensus once it is on disk.
+    async fn submit_proposal(
+        &self,
+        prep_token: Option<u64>,
+        digest: Sha256Digest,
+        header_hash: [u8; 32],
+        block: SimplexBlock,
+        proposed: oneshot::Sender<Sha256Digest>,
+    ) {
+        if let Some(token) = prep_token {
+            let Ok(encoded_block) = cbor2::to_canonical_vec(&block) else {
+                return;
+            };
+            self.speculative_register_on_store(
+                token,
+                digest_bytes(&digest),
+                header_hash,
+                block.height,
+                Some(encoded_block),
+            );
+        }
+        self.announce_proposal_or_block(block);
+        if self.sync_registered_blocks().await {
+            proposed.send_lossy(digest);
+        }
+    }
+
+    /// Answers the verify requests approved by `ConsensusState::cascade`.
+    pub(super) async fn release_approvals(&self) {
+        let approvals = std::mem::take(&mut self.state.lock().unwrap().unsynced_approvals);
+        if approvals.is_empty() || !self.sync_registered_blocks().await {
+            return;
+        }
+        for tx in approvals {
+            tx.send_lossy(true);
+        }
+    }
+
+    /// Loads the blocks this validator had verified before it stopped, parents first. Must finish
+    /// before the consensus engine starts, which proposes and votes on top of them.
+    pub async fn restore_pending_blocks(&self, blocks: Vec<SimplexBlock>) {
+        for block in blocks {
+            // Expected for a fork that the committed chain has left behind.
+            if let Err(e) = self.preverify_block_with_storage(&block).await {
+                eprintln!(
+                    "[rta-validator] dropped stored block #{} of view {}: {e}",
+                    block.height, block.view
+                );
             }
         }
     }
@@ -346,6 +429,12 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
         let Some(prepared) = prep_opt else {
             return Ok(block.digest());
         };
+        // Witness-free blocks come from finalized history and are committed right away.
+        let encoded_block = if witness_free_replay {
+            None
+        } else {
+            Some(cbor2::to_canonical_vec(block).map_err(|e| e.to_string())?)
+        };
         let delta_clone = prepared.state_delta().clone();
         let Some((prep_token, commitments)) = self
             .speculative_prepare_on_store(*block.parent_digest, block.height, delta_clone)
@@ -353,16 +442,17 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
         else {
             return Err("storage commitments enabled but speculative prepare returned None".into());
         };
-        let finish_res = {
-            let mut st = self.state.lock().unwrap();
-            st.finish_standalone_verification(block, prepared, Some(commitments))
-        };
-        match finish_res {
+        let mut st = self.state.lock().unwrap();
+        match st.finish_standalone_verification(block, prepared, Some(commitments)) {
             Ok(digest) => {
+                // Registered while holding `state`, so nobody can see the block as verified and
+                // vote for it before the storage task has it queued.
                 self.speculative_register_on_store(
                     prep_token,
                     digest_bytes(&digest),
                     *block.expected_header_hash,
+                    block.height,
+                    encoded_block,
                 );
                 Ok(digest)
             }
@@ -592,7 +682,8 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for SimplexAutomaton<
             }
         }
         // Check `PrebuiltNextProposal` zero-latency reuse gate (`RFC-004` §6.3):
-        if let Some(mut pre) = self.prebuilt_next.lock().unwrap().take() {
+        let prebuilt = self.prebuilt_next.lock().unwrap().take();
+        if let Some(mut pre) = prebuilt {
             let reuse_ok = {
                 let mut st = self.state.lock().unwrap();
                 let ts_ok = st
@@ -621,17 +712,10 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for SimplexAutomaton<
                 ok
             };
             if reuse_ok {
-                if let Some(tok) = pre.prep_token {
-                    self.speculative_register_on_store(
-                        tok,
-                        digest_bytes(&pre.digest),
-                        pre.header_hash,
-                    );
-                }
                 self.prebuilt_hits
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.announce_proposal_or_block(pre.block);
-                tx.send_lossy(pre.digest);
+                self.submit_proposal(pre.prep_token, pre.digest, pre.header_hash, pre.block, tx)
+                    .await;
                 return rx;
             } else if let Some(tok) = pre.prep_token {
                 self.speculative_discard_on_store(tok);
@@ -656,15 +740,9 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for SimplexAutomaton<
                     st.finish_proposal(&context, pending, external_commitments)
                 };
                 if let Some((digest, block, header_hash)) = finished {
-                    if let Some((prep_token, _)) = opt_spec {
-                        self.speculative_register_on_store(
-                            prep_token,
-                            digest_bytes(&digest),
-                            header_hash,
-                        );
-                    }
-                    self.announce_proposal_or_block(block);
-                    tx.send_lossy(digest);
+                    let prep_token = opt_spec.map(|(token, _)| token);
+                    self.submit_proposal(prep_token, digest, header_hash, block, tx)
+                        .await;
                 } else if let Some((prep_token, _)) = opt_spec {
                     self.speculative_discard_on_store(prep_token);
                 }
@@ -712,6 +790,9 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for SimplexAutomaton<
                 let mut st = self.state.lock().unwrap();
                 st.verify_block_against_context(&context, payload, &raw).is_ok()
             };
+            if ok && !self.sync_registered_blocks().await {
+                return rx;
+            }
             tx.send_lossy(ok);
             if ok {
                 if let Some(worker) = &mut self.prebuild_tx {

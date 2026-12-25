@@ -222,6 +222,8 @@ fn wave_l1_3_cbor_zero_signature_landmark_beacon_tsa_and_tx_proofs() {
                     prep_token: tok,
                     simplex_digest: sd_arr,
                     header_hash: blk.header_hash(),
+                    height: h,
+                    encoded_block: None,
                 })
                 .unwrap();
             let cert = sign_single_cert(&scheme, &sblock, sd);

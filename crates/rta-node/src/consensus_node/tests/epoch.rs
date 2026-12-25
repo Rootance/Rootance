@@ -3,65 +3,6 @@
 use super::*;
 use crate::genesis::EpochStart;
 
-type SimStore = StorageEngine<deterministic::Context>;
-
-/// Opens the store `name` and restores its committed blocks.
-async fn open_node(
-    context: deterministic::Context,
-    name: &str,
-    template: &GenesisTemplate,
-    scheme: MlDsa65SimplexScheme,
-) -> (ConsensusState, SimStore) {
-    let mut store = StorageEngine::open_simulation(context, name).await.unwrap();
-    let mut state = ConsensusState::new(template.clone(), scheme);
-    restore_sim_node(&mut state, &mut store, template).await;
-    (state, store)
-}
-
-/// Finalizes and commits `count` blocks of `epoch` on top of the tip. The same calls produce the
-/// same blocks on every node. Returns the digest of each block.
-async fn extend(
-    state: &mut ConsensusState,
-    store: &mut SimStore,
-    schemes: &[MlDsa65SimplexScheme],
-    epoch: u64,
-    count: u64,
-) -> Vec<[u8; 32]> {
-    let mut digests = Vec::new();
-    let mut parent = (View::new(0), state.tip_digest);
-    for view in 1..=count {
-        let ctx = SimplexContext {
-            round: Round::new(Epoch::new(epoch), View::new(view)),
-            leader: schemes[0].signing_key().unwrap().public_key(),
-            parent,
-        };
-        let pending = state.prepare_proposal(&ctx).unwrap();
-        let (token, commitments) = store
-            .prepare_speculative_block(
-                digest_bytes(&parent.1),
-                pending.prepared.height(),
-                pending.prepared.state_delta(),
-            )
-            .await
-            .unwrap();
-        let (digest, block, header) = state
-            .finish_proposal(&ctx, pending, Some(commitments))
-            .unwrap();
-        store
-            .register_speculative_block(token, digest_bytes(&digest), header)
-            .unwrap();
-        let cert = finalization_certificate(schemes, &block, digest);
-        let mut committed = state
-            .try_commit_finalization(epoch, view, digest, cert)
-            .unwrap();
-        let (mut entry, delta) = committed.pop().unwrap();
-        store.commit_entry(&mut entry, &delta).await.unwrap();
-        digests.push(digest_bytes(&digest));
-        parent = (View::new(view), digest);
-    }
-    digests
-}
-
 fn start(epoch: u64, height: u64, digest: [u8; 32]) -> EpochStart {
     EpochStart {
         epoch,
@@ -133,34 +74,7 @@ fn validators_behind_the_signed_start_join_the_next_epoch() {
         }
         let epoch_start = epoch_start.unwrap();
 
-        let pks: Vec<MlDsa65PublicKey> = schemes
-            .iter()
-            .map(|s| s.signing_key().unwrap().public_key())
-            .collect();
-        let (sim_net, oracle) = SimNetwork::new_with_peers(
-            context.child("sim_net"),
-            SimConfig {
-                max_size: 4 * 1024 * 1024,
-                max_peers_per_set: NZUsize!(8),
-                disconnect_on_block: true,
-                tracked_peer_sets: NZUsize!(2),
-            },
-            pks.clone(),
-        )
-        .await;
-        sim_net.start();
-        let link = Link {
-            latency: Duration::from_millis(15),
-            jitter: Duration::from_millis(5),
-            success_rate: probability!(1.0),
-        };
-        for a in &pks {
-            for b in &pks {
-                if a != b {
-                    oracle.add_link(a.clone(), b.clone(), link.clone()).await.unwrap();
-                }
-            }
-        }
+        let oracle = sim_network(&context, &schemes).await;
 
         let mut nodes = Vec::new();
         for (i, scheme) in schemes.iter().enumerate() {

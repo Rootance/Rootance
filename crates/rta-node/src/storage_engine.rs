@@ -21,6 +21,9 @@
 //!    every block, so the permanent `LandmarkAnchorStore` lives in its own append-only
 //!    `journal::contiguous::variable::Journal<E, Vec<u8>>` and `HeadMeta` keeps only the
 //!    `PrunableAuthArchive` pruning watermark (`RFC-004` §4.3).
+//!
+//! Beside the pillars, a small journal keeps the verified blocks above the committed height, so
+//! that consensus can continue after a restart (`storage_engine/pending.rs`).
 
 use crate::genesis::EpochStart;
 use crate::mtc_tiled_store::{MtcPendingLogBatch, MtcTiledLogStore};
@@ -45,6 +48,7 @@ use commonware_storage::{
             variable::{Config as VariableJournalConfig, Journal as VariableJournal},
             Contiguous as _,
         },
+        segmented::variable::{Config as SegmentedJournalConfig, Journal as SegmentedJournal},
     },
     metadata::{Config as MetadataConfig, Metadata},
     mmb,
@@ -1075,6 +1079,7 @@ pub struct StorageEngine<E: StorageContext + Spawner + Supervisor, S: Strategy =
     hot_pruned_below_height: u64,
     head_meta: Option<Metadata<E, U64, Vec<u8>>>,
     head_dirty: bool,
+    pending: pending::PendingBlocks<E>,
     profile: StorageProfile,
     commit_anchor: Option<CommitAnchor>,
     poisoned: bool,
@@ -1086,6 +1091,7 @@ pub struct StorageEngine<E: StorageContext + Spawner + Supervisor, S: Strategy =
 mod commit;
 mod journal;
 mod landmarks;
+mod pending;
 mod proofs;
 mod recovery;
 

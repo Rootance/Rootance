@@ -800,11 +800,24 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 replay_buffer: replay_buf,
                 compression: None,
                 codec_config: ((0..=MAX_MTC_AUX_BYTES).into(), ()),
-                page_cache,
+                page_cache: page_cache.clone(),
             },
         )
         .await
         .map_err(|e| format!("LandmarkAnchorStore journal init failed: {e}"))?;
+        let pending = pending::PendingBlocks::open(
+            context.child("pending_blocks"),
+            SegmentedJournalConfig {
+                partition: format!("{partition_prefix}-pending-blocks"),
+                compression: None,
+                codec_config: ((..).into(), ()),
+                page_cache,
+                write_buffer: write_buf,
+                replay_buffer: replay_buf,
+            },
+            committed_h,
+        )
+        .await?;
         let mut journaled: BTreeMap<u64, (L1LandmarkRecord, u64)> = BTreeMap::new();
         let lm_bounds = landmark_journal.bounds();
         if lm_bounds.start < lm_bounds.end {
@@ -895,6 +908,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             hot_pruned_below_height,
             head_meta: Some(head_meta),
             head_dirty: false,
+            pending,
             profile,
             commit_anchor,
             poisoned: false,

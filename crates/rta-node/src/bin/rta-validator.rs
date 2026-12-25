@@ -773,6 +773,7 @@ fn main() {
             eprintln!("refusing to start Simplex epoch {epoch}: {e}");
             std::process::exit(1);
         }
+        let pending_blocks = store.take_pending_blocks();
 
         let _committer = spawn_qmdb_committer(
             context.child("committer"),
@@ -797,6 +798,7 @@ fn main() {
         }
         let automaton = SimplexAutomaton::new(Arc::clone(&state), bf_tx, Some(archive_tx))
             .with_slot_timer(context.child("slot_timer"));
+        automaton.restore_pending_blocks(pending_blocks).await;
         let _backfill = spawn_backfill_actor(context.child("backfill"), automaton.clone(), bf_rx);
         let _micro_batch = spawn_micro_batch_actor(
             context.child("micro_batch"),

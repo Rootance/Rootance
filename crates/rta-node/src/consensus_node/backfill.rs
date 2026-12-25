@@ -138,6 +138,7 @@ where
                             .map(|h| (h, st.pick_sync_peers(Some(&sender_pk))));
                         (actions.request_blocks, req_fin)
                     };
+                    automaton.release_approvals().await;
                     automaton.run_network_actions(&sender_pk, req_blocks, req_fin);
                 }
                 BackfillMessage::RequestBlock { digest } => {
@@ -308,6 +309,7 @@ where
                             }
                         }
                     };
+                    automaton.release_approvals().await;
                     automaton.run_network_actions(&sender_pk, req_blocks, req_fin);
                 }
                 BackfillMessage::AnnounceCompactProposal { proposal } => {
@@ -351,6 +353,7 @@ where
                                     .map(|h| (h, st.pick_sync_peers(Some(&sender_pk))));
                                 (actions.request_blocks, req_fin)
                             };
+                            automaton.release_approvals().await;
                             automaton.run_network_actions(&sender_pk, req_blocks, req_fin);
                         }
                         Ok(Err(initial_missing)) => {
@@ -442,6 +445,7 @@ where
                                             .map(|h| (h, st.pick_sync_peers(Some(&proposer_peer))));
                                         (actions.request_blocks, req_fin)
                                     };
+                                    auto.release_approvals().await;
                                     auto.run_network_actions(&proposer_peer, req_blocks, req_fin);
                                 }
                             }));

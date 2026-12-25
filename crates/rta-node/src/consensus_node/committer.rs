@@ -11,11 +11,16 @@ pub enum ArchiveRequest {
         reply: oneshot::Sender<Result<(u64, ExternalBlockCommitments), String>>,
     },
     /// Phase 2 of speculative block registration (binds `(simplex_digest, header_hash)` to `prep_token`).
+    /// Also stores `encoded_block`, if given, for a restart before its `height` is final.
     SpeculativeRegister {
         prep_token: u64,
         simplex_digest: [u8; 32],
         header_hash: [u8; 32],
+        height: u64,
+        encoded_block: Option<Vec<u8>>,
     },
+    /// Answers once every block registered before this request is on disk.
+    SyncPendingBlocks(oneshot::Sender<Result<(), String>>),
     /// Discards an unsealed speculative batch after proposal sealing or verification fails.
     SpeculativeDiscard(u64),
     /// Atomically commits a newly finalized block and its incremental [`StateDelta`] across all 4 pillars.
@@ -522,6 +527,7 @@ where
             match req {
                 ArchiveRequest::SpeculativePrepare { .. }
                 | ArchiveRequest::SpeculativeRegister { .. }
+                | ArchiveRequest::SyncPendingBlocks(_)
                 | ArchiveRequest::SpeculativeDiscard(_)
                 | ArchiveRequest::Commit(_, _)
                 | ArchiveRequest::PersistLandmark(_)
@@ -587,12 +593,26 @@ where
                         prep_token,
                         simplex_digest,
                         header_hash,
+                        height,
+                        encoded_block,
                     } => {
                         let _ = store.register_speculative_block(
                             prep_token,
                             simplex_digest,
                             header_hash,
                         );
+                        if let Some(encoded) = encoded_block {
+                            if let Err(e) = store
+                                .append_pending_block(height, simplex_digest, encoded)
+                                .await
+                            {
+                                eprintln!("FATAL: {e}; halting committer task");
+                                break;
+                            }
+                        }
+                    }
+                    ArchiveRequest::SyncPendingBlocks(reply) => {
+                        reply.send_lossy(store.sync_pending_blocks().await);
                     }
                     ArchiveRequest::SpeculativeDiscard(prep_token) => {
                         let _ = store.discard_prepared_batch(prep_token);
