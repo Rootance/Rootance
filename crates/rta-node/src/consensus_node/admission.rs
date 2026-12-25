@@ -116,9 +116,31 @@ impl ConsensusState {
         });
     }
 
-    /// Every block that consensus is waiting for, with all unverified ancestors known so far.
+    /// Every block to take in when it arrives: the ones consensus is waiting for and all deferred
+    /// finalizations, so that a reply for an older view still counts after a newer one finalized.
     fn awaited_blocks(&self) -> BTreeSet<Sha256Digest> {
-        let mut roots = Vec::new();
+        let deferred = self.deferred_finalizations.iter().map(|(_, _, d, _)| *d);
+        self.blocks_needed_for(deferred)
+    }
+
+    /// The blocks to ask peers for. The newest finalization also commits every older one, so one
+    /// request at a time is enough. A validator far behind defers dozens of them, and every reply
+    /// is a whole block that it cannot use yet.
+    fn blocks_to_fetch(&self) -> BTreeSet<Sha256Digest> {
+        let newest = self
+            .deferred_finalizations
+            .iter()
+            .max_by_key(|(epoch, view, ..)| (*epoch, *view));
+        self.blocks_needed_for(newest.map(|(_, _, d, _)| *d))
+    }
+
+    /// `finalized` and the blocks of open verify and certify requests, with all unverified
+    /// ancestors known so far.
+    fn blocks_needed_for(
+        &self,
+        finalized: impl IntoIterator<Item = Sha256Digest>,
+    ) -> BTreeSet<Sha256Digest> {
+        let mut roots = Vec::from_iter(finalized);
         for (d, waiters) in &self.pending_verifies {
             for (ctx, _) in waiters.iter().filter(|(_, tx)| !tx.is_closed()) {
                 roots.extend([*d, ctx.parent.1]);
@@ -139,20 +161,16 @@ impl ConsensusState {
                 roots.extend([*d, *parent]);
             }
         }
-        // Keep every deferred finalization awaited so in-flight block replies for earlier views
-        // are not discarded when a newer view finalizes before the older block finishes arriving.
-        roots.extend(self.deferred_finalizations.iter().map(|(_, _, d, _)| *d));
-
-        let mut awaited = BTreeSet::new();
+        let mut needed = BTreeSet::new();
         for mut d in roots {
-            while !self.snapshots.contains_key(&d) && awaited.insert(d) {
+            while !self.snapshots.contains_key(&d) && needed.insert(d) {
                 let Some(block) = self.received_raw.get(&d) else {
                     break;
                 };
                 d = Sha256Digest::from(*block.parent_digest);
             }
         }
-        awaited
+        needed
     }
 
     /// The first block we do not have on the way from `digest` back to a verified one.
@@ -170,7 +188,7 @@ impl ConsensusState {
     /// The missing ancestor to fetch for `digest`, if consensus needs it.
     pub(super) fn awaited_missing(&self, digest: Sha256Digest) -> Option<Sha256Digest> {
         self.first_missing(digest)
-            .filter(|d| self.awaited_blocks().contains(d))
+            .filter(|d| self.blocks_to_fetch().contains(d))
     }
 
     /// Decides whether to execute and keep a block that `sender` sent us.

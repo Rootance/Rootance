@@ -859,6 +859,8 @@ The site key signs the canonical delegation under `QTN-PQII-SESSION-V1`. Fields 
 
 For `POST /chain/tx/batch` and `POST /rpc/tx/batch`, check each item in `results`. Any acceptance yields `202`. If the validator rejects every transaction because of capacity limits or storage recovery, the response is `429` when at least one sender hit its limit and `503` otherwise. A batch with no acceptances and any invalid transaction returns `400`.
 
+The gateway sends each transaction to the primary and backup validators of its sender. It tries other validators only if neither of them can answer. A single transaction also goes on to others after `MEMPOOL_FULL`, a batch does not.
+
 When transactions arrive out of order and fill the sender's allowance, the validator can evict the highest pending nonces from that sender to admit the missing next nonce. Check inclusion and resubmit any displaced transactions in nonce order.
 
 Chain transaction errors (`POST /chain/tx`, JSON `{"error": …}`) use stable prefixes, e.g.

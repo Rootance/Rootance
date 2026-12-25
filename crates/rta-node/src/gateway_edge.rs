@@ -940,6 +940,19 @@ fn is_full_success_tx_reply(path: &str, reply: &UpstreamHttpReply) -> bool {
     true
 }
 
+/// Whether a validator turned down a transaction batch because its mempool is full. Validators
+/// share their pending transactions, so the others are most likely full too, and each of them
+/// would check every signature in the batch before saying so.
+fn is_mempool_full_batch_reply(path: &str, reply: &UpstreamHttpReply) -> bool {
+    path == "/rpc/tx/batch"
+        && reply.0 == 503
+        && serde_json::from_slice::<serde_json::Value>(&reply.5).is_ok_and(|v| {
+            v.get("results")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|items| items.iter().any(|r| r["error"] == "MEMPOOL_FULL"))
+        })
+}
+
 fn merge_tx_replies(
     path: &str,
     first: UpstreamHttpReply,
@@ -994,7 +1007,7 @@ fn merge_tx_replies(
     }
     if first.0 < 400 {
         first
-    } else if second.0 < 400 {
+    } else if second.0 < 400 || first.0 >= 500 {
         second
     } else {
         first
@@ -1035,7 +1048,7 @@ fn deliver_single_upstream(
     let reply = pool
         .forward_http(upstream, "POST", path, content_type, "", body, left)
         .map_err(UpstreamTxError::Transport)?;
-    if reply.0 >= 500 {
+    if reply.0 >= 500 && !is_mempool_full_batch_reply(path, &reply) {
         return Err(UpstreamTxError::Http5xx(reply));
     }
     Ok(reply)

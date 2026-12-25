@@ -406,3 +406,42 @@ fn earlier_deferred_finalization_stays_awaited_when_newer_view_finalizes() {
             .is_empty());
     });
 }
+
+/// A validator far behind defers one finalization after another. Every reply is a whole block that
+/// it cannot use yet, so it asks for one of them at a time and catches up with batches instead.
+#[test]
+fn only_the_newest_finalized_block_is_requested() {
+    use commonware_consensus::simplex::types::Finalization;
+
+    deterministic::Runner::seeded(0x51AB_9944).start(|context| async move {
+        let mut peers = Peers::connect(&context, 0xF8).await;
+        let victim = (0..4).find(|i| !peers.leaders.contains(i)).unwrap();
+        let (mut automaton, rx) = peers.automaton(&context, victim);
+        spawn_backfill_actor(context.child("backfill"), automaton.clone(), rx);
+
+        let (digest, block) = peers.first_block();
+        let certificate = finalization_certificate(&peers.schemes, &block, digest);
+        let mut newest = digest;
+        for view in 1_001..=1_010 {
+            newest = made_up(&block, view, view, view).digest();
+            let round = Round::new(Epoch::new(0), View::new(view));
+            automaton.report(Activity::Finalization(Finalization {
+                proposal: Proposal::new(round, View::new(view - 1), newest),
+                certificate: certificate.clone(),
+            }));
+            context.sleep(Duration::from_secs(1)).await;
+        }
+        // Give the earlier requests time to notice that a newer finalization replaced them.
+        context.sleep(Duration::from_secs(5)).await;
+        let others = (0..4).filter(|i| *i != victim);
+        others.clone().for_each(|i| drop(peers.messages(i)));
+
+        context.sleep(Duration::from_secs(20)).await;
+        let requests: Vec<_> = others.flat_map(|i| peers.requests(i)).collect();
+        assert!(!requests.is_empty() && requests.iter().all(|d| *d == newest));
+        assert!(requests.len() <= 18, "{} requests in 20 s", requests.len());
+        let state = automaton.state.lock().unwrap();
+        assert_eq!(state.deferred_finalizations.len(), 10);
+        assert_eq!(state.fetching.len(), 1);
+    });
+}

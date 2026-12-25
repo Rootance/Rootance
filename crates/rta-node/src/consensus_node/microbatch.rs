@@ -445,6 +445,16 @@ impl VerifiedBatchStore {
         }
     }
 
+    /// Treats transactions that left the mempool as never sent. Batches that carry them stay, since
+    /// proposals may refer to those.
+    pub(super) fn forget_txs(&mut self, tx_ids: &BTreeSet<[u8; 32]>) {
+        for tx_id in tx_ids {
+            self.tx_to_batch.remove(tx_id);
+            self.observed_tx_ids.remove(tx_id);
+        }
+        self.observed_tx_fifo.retain(|id| !tx_ids.contains(id));
+    }
+
     /// Inserts an already-verified [`MicroBatch`] within the total and per-validator byte limits.
     pub fn insert_verified_batch(&mut self, batch: MicroBatch) -> [u8; 32] {
         self.insert_verified_batch_protecting(batch, &BTreeSet::new())

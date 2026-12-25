@@ -621,3 +621,90 @@ fn followers_keep_leader_leftovers_under_full_mempool_and_repackaged_primary_txs
         );
     });
 }
+
+/// The missing next nonce can push a sender's highest nonces out of every mempool. The batches that
+/// carried those are still around, which must not keep them from being sent again.
+#[test]
+fn displaced_transaction_reaches_every_validator_when_submitted_again() {
+    deterministic::Runner::seeded(0x51AB_9933).start(|context| async move {
+        let (mut template, schemes) = four_validator_setup(0xEA);
+        let user = MlDsa65PrivateKey::from_seed_bytes([33; 32]);
+        let account = derive_account_id(
+            CosePasskeyAlg::MlDsa65PostQuantum,
+            user.public_key().as_array(),
+            0,
+        );
+        let mut chain = template.instantiate_chain(&template.genesis_snapshot).unwrap();
+        chain
+            .apply_system_op(SystemOp::RegisterAccount {
+                account,
+                add_bond_uqtn: 50 * MICRO_QTN,
+                add_liquid_uqtn: 50 * MICRO_QTN,
+                credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
+                    cred_id: "user".into(),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: user.public_key().as_array().to_vec().into(),
+                },
+                derivation_nonce: 0,
+                pq_lock: true,
+            })
+            .unwrap();
+        template.set_genesis_state_from_chain(&mut chain);
+        let signer = fips204::ml_dsa_65::PrivateKey::try_from_bytes(*user.raw_sk_bytes()).unwrap();
+        // Large enough to reach the sender's limit within the 64 nonces that validators accept.
+        let sign = |nonce| {
+            let payload = SystemPrimitivePayload::ReportThresholdFraud {
+                header_evidence: vec![7; 30_000].into(),
+            };
+            sign_passkey_tx(account, "user", nonce, payload, Some(&signer), None)
+        };
+
+        let oracle = sim_network(&context, &schemes).await;
+        let pks: Vec<_> = schemes[0].participants().iter().cloned().collect();
+        let mut states = Vec::new();
+        for pk in &pks {
+            let own = |s: &&MlDsa65SimplexScheme| s.signing_key().unwrap().public_key() == *pk;
+            let scheme = schemes.iter().find(own).unwrap().clone();
+            let state = Arc::new(Mutex::new(ConsensusState::new(template.clone(), scheme)));
+            let quota = Quota::per_second(NZU32!(500));
+            let channel = oracle.control(pk.clone()).register(CH_MEMPOOL_BATCH, quota).await;
+            let (tx, rx) = channel.unwrap();
+            spawn_micro_batch_actor(context.child("batches"), Arc::clone(&state), tx, rx);
+            states.push(state);
+        }
+        // The gateway sends every transaction to the sender's primary and backup validators.
+        let (primary, backup) = primary_backup_validators_for_sender(&account, 4);
+        let submit = |tx: &SignedPasskeyTx| {
+            [primary, backup].map(|i| states[i].lock().unwrap().try_submit_tx(tx.clone()))
+        };
+        let holders = |tx: &SignedPasskeyTx| {
+            let id = tx.signing_digest();
+            let holds = |s: &&Arc<Mutex<ConsensusState>>| {
+                s.lock().unwrap().mempool.iter().any(|e| e.digest == id)
+            };
+            states.iter().filter(holds).count()
+        };
+
+        let mut highest = sign(2);
+        while submit(&highest) == [Ok(true); 2] {
+            highest = sign(highest.nonce + 1);
+        }
+        let highest = sign(highest.nonce - 1);
+        context.sleep(Duration::from_secs(1)).await;
+        assert_eq!(holders(&highest), 4);
+
+        let first = sign(1);
+        assert_eq!(submit(&first), [Ok(true); 2]);
+        context.sleep(Duration::from_secs(1)).await;
+        assert_eq!((holders(&first), holders(&highest)), (4, 0));
+
+        // Finalized blocks make room, and the sender tries again.
+        for state in &states {
+            state.lock().unwrap().mempool.retain(|e| e.tx.nonce > 5);
+        }
+        assert_eq!(submit(&highest), [Ok(true); 2]);
+        context.sleep(Duration::from_secs(1)).await;
+        assert_eq!(holders(&highest), 4);
+    });
+}

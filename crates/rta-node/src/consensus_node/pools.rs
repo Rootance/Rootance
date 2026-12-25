@@ -81,6 +81,8 @@ impl ConsensusState {
             pool.entries.retain(|e| !evicted.contains(&e.digest));
             self.micro_batch_outbox
                 .retain(|tx| tx.sender != sender || !evicted.contains(&tx.signing_digest()));
+            // Its sender may submit it again, and by then no mempool has it: send it once more.
+            self.batch_store.lock().unwrap().forget_txs(&evicted);
             for digest in evicted {
                 self.mempool_seen.remove(&digest);
             }

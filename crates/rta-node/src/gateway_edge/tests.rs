@@ -1121,3 +1121,66 @@ fn mempool_sender_full_returns_429_without_spraying_other_validators_and_mempool
         h.shutdown();
     }
 }
+
+/// Validators share their pending transactions: when one has no room, the others have none either,
+/// and asking each of them would have the whole network check the signatures of a rejected batch.
+#[test]
+fn batch_stays_with_primary_and_backup_when_mempool_is_full() {
+    // Delivers to validators 0 (primary) and 1 (backup) of four that give these answers. Returns
+    // the final status code and how often each validator was asked.
+    let deliver = |path: &str, answers: [(u16, serde_json::Value); 4]| {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut upstreams = Vec::new();
+        let servers = answers.map(|(code, body)| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            upstreams.push(listener.local_addr().unwrap().to_string());
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                let asked = Arc::new(AtomicUsize::new(0));
+                let counter = Arc::clone(&asked);
+                crate::validator_rpc::serve_http(
+                    listener,
+                    &stop,
+                    MAX_RPC_BODY_BYTES,
+                    move |stream, _| {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        write_json(stream, code, "Answer", body.clone());
+                    },
+                );
+                asked.load(Ordering::SeqCst)
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let pool = UpstreamKeepAlivePool::new();
+        let reply = deliver_to_primary_and_backup(&upstreams, &pool, 0, 1, path, b"tx", deadline);
+        stop.store(true, Ordering::Release);
+        (reply.unwrap().0, servers.map(|s| s.join().unwrap()))
+    };
+    let rejected = |code: u16, error: &str| {
+        let results = json!([{ "accepted": false, "error": error }]);
+        (code, json!({ "rejected_count": 1, "results": results }))
+    };
+    let full = || rejected(503, "MEMPOOL_FULL");
+    let recovering = || rejected(503, "VALIDATOR_STORAGE_RECOVERING: cold boot");
+    let accepted = || {
+        let results = json!([{ "accepted": true }]);
+        (202, json!({ "rejected_count": 0, "accepted_count": 1, "results": results }))
+    };
+
+    let batch = "/rpc/tx/batch";
+    assert_eq!(deliver(batch, [full(), full(), accepted(), accepted()]), (503, [1, 1, 0, 0]));
+    assert_eq!(deliver(batch, [recovering(), full(), accepted(), accepted()]), (503, [1, 1, 0, 0]));
+    assert_eq!(deliver(batch, [full(), accepted(), accepted(), accepted()]), (202, [1, 1, 0, 0]));
+    // An answer about the transactions says more than a full mempool.
+    let invalid = || rejected(400, "PASSKEY_AUTH_REJECTED");
+    assert_eq!(deliver(batch, [full(), invalid(), accepted(), accepted()]), (400, [1, 1, 0, 0]));
+
+    // Validators that cannot serve requests are still passed over.
+    assert_eq!(
+        deliver(batch, [recovering(), recovering(), accepted(), accepted()]),
+        (202, [1, 1, 1, 0])
+    );
+    // A single transaction still tries every validator.
+    let one = || (503, json!({ "error": "MEMPOOL_FULL" }));
+    assert_eq!(deliver("/rpc/tx", [one(), one(), one(), accepted()]), (202, [1, 1, 1, 1]));
+}
