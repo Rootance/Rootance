@@ -99,13 +99,22 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
         }
     }
 
-    /// Broadcasts `CompactProposal` (`~1.35 KB` for 1,000 txs) whenever `CH_MEMPOOL_BATCH` is active
-    /// and referenced micro-batches cover the block; otherwise broadcasts `AnnounceBlock`.
+    /// Broadcasts a `CompactProposal` (`~1.35 KB` for 1,000 txs) whenever `CH_MEMPOOL_BATCH` is
+    /// active, after the few micro-batches that peers cannot have yet. Broadcasts the whole block
+    /// only if a transaction is too large for a micro-batch.
     fn announce_proposal_or_block(&self, block: SimplexBlock) {
         let compact_opt = {
             let bs_arc = self.state.lock().unwrap().batch_store.clone();
-            let bs = bs_arc.lock().unwrap();
-            CompactProposal::for_announcement(&block, &bs)
+            let mut bs = bs_arc.lock().unwrap();
+            CompactProposal::with_leftovers(&block, &mut bs).map(|(proposal, leftovers)| {
+                if let Some(outbox) = &bs.outbox {
+                    for batch in leftovers {
+                        let msg = MicroBatchWireMessage::AnnounceMicroBatch { batch };
+                        let _ = outbox.unbounded_send((Recipients::All, msg));
+                    }
+                }
+                proposal
+            })
         };
         if let Some(proposal) = compact_opt {
             self.send_backfill(

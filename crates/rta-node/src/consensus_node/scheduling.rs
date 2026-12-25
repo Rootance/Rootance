@@ -10,11 +10,31 @@ pub(crate) fn tx_wire_cost(tx: &SignedPasskeyTx) -> Option<usize> {
     usize::try_from(bytes.max(split)).ok()
 }
 
+/// Arrival order, except that the rest of a micro-batch directly follows its first transaction.
+/// A compact proposal then refers to each batch once.
+fn batch_order(
+    pool: &VecDeque<MempoolTxEntry>,
+    batch_of: impl Fn(&[u8; 32]) -> Option<[u8; 32]>,
+) -> Vec<usize> {
+    let mut first = BTreeMap::new();
+    let mut order: Vec<(usize, usize)> = pool
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let rank = batch_of(&entry.digest).map_or(i, |batch| *first.entry(batch).or_insert(i));
+            (rank, i)
+        })
+        .collect();
+    order.sort_unstable();
+    order.into_iter().map(|(_, i)| i).collect()
+}
+
 pub(super) fn select_entries(
     pool: &VecDeque<MempoolTxEntry>,
     budget: &mut usize,
     mut next: BTreeMap<AccountId, u64>,
     q1: bool,
+    batch_of: impl Fn(&[u8; 32]) -> Option<[u8; 32]>,
 ) -> Vec<(SignedPasskeyTx, Option<rta_core::chain_kernel::PreverifiedTxAuth>)> {
     let mut groups = BTreeMap::<AccountId, usize>::new();
     let mut ordered = Vec::<Vec<usize>>::new();
@@ -111,7 +131,12 @@ pub(super) fn select_entries(
     }
     // Reuse all unreserved capacity while preserving `MicroBatch` arrival locality across senders
     // (`RFC-004` §6.2): each sender's own queue stays strictly sorted by `nonce`, while independent
-    // senders emit in wave/batch order (`front_idx <= scan_idx`) instead of interleaving batches.
+    // senders emit batch by batch (`position[front] <= scan`) instead of interleaving batches.
+    let order = batch_order(pool, batch_of);
+    let mut position = vec![0; pool.len()];
+    for (at, &idx) in order.iter().enumerate() {
+        position[idx] = at;
+    }
     let mut sender_queues: Vec<VecDeque<usize>> = ordered
         .into_iter()
         .map(|mut g| {
@@ -120,7 +145,7 @@ pub(super) fn select_entries(
         })
         .collect();
     let mut sender_blocked = vec![false; sender_queues.len()];
-    for scan_idx in 0..pool.len() {
+    for (scan, &scan_idx) in order.iter().enumerate() {
         if result.len() == MAX_PROPOSAL_USER_TXS {
             return result;
         }
@@ -136,7 +161,7 @@ pub(super) fn select_entries(
                 sender_queues[g].pop_front();
                 continue;
             }
-            if idx > scan_idx {
+            if position[idx] > scan {
                 break;
             }
             let entry = &pool[idx];
@@ -199,7 +224,7 @@ pub(super) fn select(
             MempoolTxEntry::new(tx, d, None)
         })
         .collect();
-    select_entries(&entries, budget, next, q1)
+    select_entries(&entries, budget, next, q1, |_| None)
         .into_iter()
         .map(|(tx, _)| tx)
         .collect()

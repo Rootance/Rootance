@@ -230,7 +230,7 @@ flowchart TB
 | **`commonware-storage`（`QMDB` / `MMR`）** | [storage.rs](../crates/rta-core/src/storage.rs) 单文件 `state.cbor` 与内存 128 块窗口 | 使用 **QMDB** 持久化账户、证书归属、身份注册表、委员会 Epoch 与罚没账本；使用 **MMR** 归档完整历史区块体与追加型透明日志，平滑衔接 Track A 向 IETF PLANTS 稠密追加型默克尔树证书演进。 |
 | **`commonware-runtime`** | 本机临时多线程与静态单测 | 生产运行 Tokio，CI 零改代码切换至 Commonware **确定性仿真运行时**，可在单机上确定性模拟 64 个 L1 节点 + 13 个 L2 节点的丢包、分区、时钟偏移、恶意发牌、恶意诬告、补偿篡改与崩溃重启，凭单一 `u64` seed 100% 复现任意故障。 |
 
-验证者每轮通过 `CH_MEMPOOL_BATCH` 预广播一次加密种子。接收方只允许已认证的来源验证者发布自己账户的一条 `SubmitBeaconSeed` 系统操作，并检查轮次作用域、身份、密文结构和承诺。每个来源的 16 个缓存位置优先保留当轮种子，所有批次共用 32 MiB 上限。紧凑提案用批次摘要和 `sysop_accept_mask` 引用已广播的种子。若本地缺批则直接内联，超过内联预算时发送完整块。接收方补齐缺失批次，在投票前校验规范条目根和见证根。新交易、门限命令和网关订单会唤醒空闲提议者，并使旧预构建提案失效。
+验证者每轮通过 `CH_MEMPOOL_BATCH` 预广播一次加密种子。接收方只允许已认证的来源验证者发布自己账户的一条 `SubmitBeaconSeed` 系统操作，并检查轮次作用域、身份、密文结构和承诺。所有批次共用 64 MiB 缓存，每个来源最多占用 4 MiB（验证者少于 16 个时更多），当轮种子最后才会被淘汰。紧凑提案用批次摘要和 `sysop_accept_mask` 引用已广播的种子。种子若本地缺批则直接内联。未入批的交易数量少时内联，数量多时另发微批并随提案广播，只有单笔交易大到装不进微批时才发送完整块。接收方补齐缺失批次，在投票前校验规范条目根和见证根。新交易、门限命令和网关订单会唤醒空闲提议者，并使旧预构建提案失效。
 
 ### 4.2 进程角色与最小权限隔离
 
@@ -238,7 +238,7 @@ flowchart TB
 
 1. **`rta-validator`（L1 共识）**
    - 运行 Commonware `simplex`（对 `~460 B` `SimplexHeader::simplex_digest()` 投票、`1,024` 笔/块单遍三态 `MapSavepoint` 过滤、`RoundRobin` 下一任 Leader 投票空窗期预构建 `PrebuiltNextProposal`）+ `chain_kernel` + 四支柱 `StorageEngine`；
-   - 内存仅保留最近 `512` 个终局块（及有界 `finalized_digests`、`16,384` 笔交易池与 `<= 32 MiB` `VerifiedBatchStore`）；分离见证后的紧凑规范块归档于 `ColdCanonicalArchive`，最近 24 小时热窗口终局证书与见证包存放于 `PrunableAuthArchive`，每 30 槽生成的永久地标锚点 `L1LandmarkRecord`（在 `CH_LANDMARK_WOTS` 后台异步升级为 58-query Proven Johnson-Bound `FinalityAggregateAir` STARK）存放于 `LandmarkAnchorStore`。落后验证者可跨越热证书区间与 `> 24h` 已裁剪冷区间（`BatchFinalityAuth::LandmarkAnchored` + 无见证 `replay_canonical_block`）平滑追块，零死锁；
+   - 内存仅保留最近 `512` 个终局块（及有界 `finalized_digests`、`16,384` 笔交易池与 `<= 64 MiB` `VerifiedBatchStore`）；分离见证后的紧凑规范块归档于 `ColdCanonicalArchive`，最近 24 小时热窗口终局证书与见证包存放于 `PrunableAuthArchive`，每 30 槽生成的永久地标锚点 `L1LandmarkRecord`（在 `CH_LANDMARK_WOTS` 后台异步升级为 58-query Proven Johnson-Bound `FinalityAggregateAir` STARK）存放于 `LandmarkAnchorStore`。落后验证者可跨越热证书区间与 `> 24h` 已裁剪冷区间（`BatchFinalityAuth::LandmarkAnchored` + 无见证 `replay_canonical_block`）平滑追块，零死锁；
    - 启用可选的 WOTS 聚合时，每个验证者通过 `QTN_LANDMARK_WOTS_SEED` 读取独立的 32 字节十六进制种子。签署创世文件前，各验证者运行 `rta-validator --print-pubkey --peers <完整名单> --epoch <纪元>`，按 `validator_index` 升序将公开的 `wots_epoch_root_hex` 写入 `PublicGenesis` 的可选 CBOR 键 10，格式为 `[epoch, [root, ...]]`，每个根编码为 32 字节。验证者和委员会的创世投票均覆盖此字段，节点启动时核对本地根。种子仅在本机保存，每个网络和纪元独立使用。未配置根、纪元不匹配或槽位耗尽时，节点保留 ML-DSA 法定人数证书。备用证明者在 5 秒后可接手聚合。
    - 纪元 0 从创世开始。使用 `--epoch N`（`N > 0`）时，`PublicGenesis` 必须包含 CBOR 键 11，格式为 `{1: 纪元, 2: 高度, 3: 摘要}`，指明新纪元接续哪个终局区块。先停止全部验证者，再让每个节点在旧纪元下单独运行（此时无法终局新区块），比较各自已提交的高度。取其中最高的区块，从 `/rpc/block/{height}` 读取它的 `digest_hex`。验证者以 BFT 法定人数签署 `PublicGenesis::validator_vote_digest()`，它覆盖创世摘要和键 11。创世摘要本身不变，因此委员会投票和验证者数据目录继续有效。若 `--epoch` 与签名的纪元不同、本地在该高度的区块不同，或本地已在其他纪元提交了更高的区块，验证者会拒绝启动。尚未到达该高度的验证者可以启动，并从对端补齐缺少的区块。
    - 每条轨道通过 `--mtc-trust FILE` 独立固定 CA 证书和镜像机构公钥。未配置该轨道时拒绝发布。WOTS 聚合器按本地地标进度保留最近 512 个已证明编号和最多 32 组提前到达的份额。

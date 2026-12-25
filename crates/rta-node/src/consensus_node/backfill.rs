@@ -380,9 +380,12 @@ where
                             in_flight.push(Box::pin(async move {
                                 let mut missing = initial_missing;
                                 let mut assembled: Option<SimplexBlock> = None;
-                                // 3 concurrent fetch waves (`0 ms`, `+150 ms`, `+300 ms`), polling every 25 ms:
-                                for wave in 0..3usize {
-                                    if wave > 0 {
+                                // The batches are usually on their way, so look before asking.
+                                // Then 3 fetch waves `150 ms` apart, polling every 25 ms:
+                                let mut wait_ms = COMPACT_PROPOSAL_FETCH_GRACE_MS;
+                                'waves: for wave in 0..=3usize {
+                                    for _ in 0..(wait_ms / 25).max(1) {
+                                        timer_ctx.sleep(Duration::from_millis(25)).await;
                                         let cur = {
                                             let bs = batch_store_arc.lock().unwrap();
                                             proposal.try_assemble_block(&bs, &participants)
@@ -390,15 +393,19 @@ where
                                         match cur {
                                             Ok(Ok(blk)) => {
                                                 assembled = Some(blk);
-                                                break;
+                                                break 'waves;
                                             }
                                             Ok(Err(m)) => missing = m,
-                                            Err(_) => break,
+                                            Err(_) => break 'waves,
                                         }
                                     }
+                                    if wave == 3 || missing.len() > MAX_PULLED_BATCHES {
+                                        break;
+                                    }
+                                    wait_ms = COMPACT_PROPOSAL_FETCH_RETRY_MS;
                                     {
                                         let bs = batch_store_arc.lock().unwrap();
-                                        if let Some(ref req_tx) = bs.requester {
+                                        if let Some(ref req_tx) = bs.outbox {
                                             for &(orig_idx, bd) in &missing {
                                                 let mut targets = vec![proposer_peer.clone()];
                                                 if let Some(orig_pk) =
@@ -409,7 +416,7 @@ where
                                                     }
                                                 }
                                                 let _ = req_tx.unbounded_send((
-                                                    targets,
+                                                    Recipients::Some(targets),
                                                     MicroBatchWireMessage::RequestMicroBatch {
                                                         origin_validator_idx: orig_idx,
                                                         batch_digest: ByteArray::new(bd),
@@ -417,21 +424,6 @@ where
                                                 ));
                                             }
                                         }
-                                    }
-                                    let polls = (COMPACT_PROPOSAL_FETCH_RETRY_MS / 25).max(1);
-                                    for _ in 0..polls {
-                                        timer_ctx.sleep(Duration::from_millis(25)).await;
-                                        let cur = {
-                                            let bs = batch_store_arc.lock().unwrap();
-                                            proposal.try_assemble_block(&bs, &participants)
-                                        };
-                                        if let Ok(Ok(blk)) = cur {
-                                            assembled = Some(blk);
-                                            break;
-                                        }
-                                    }
-                                    if assembled.is_some() {
-                                        break;
                                     }
                                 }
                                 pa_arc.lock().unwrap().remove(&round_key);

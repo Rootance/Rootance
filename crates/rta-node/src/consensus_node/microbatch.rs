@@ -215,14 +215,23 @@ struct StoredMicroBatch {
     tx_pos: BTreeMap<[u8; 32], usize>,
 }
 
-pub(super) type BatchFetchRequest = (Vec<MlDsa65PublicKey>, MicroBatchWireMessage);
+/// A message for [`spawn_micro_batch_actor`] to send.
+pub(super) type BatchMessage = (Recipients<MlDsa65PublicKey>, MicroBatchWireMessage);
 
-/// Dual-capped (`<= 32 MiB`, `<= 16` batches/validator) verified micro-batch cache (`RFC-004` §6.1–§6.2).
+/// Batches of one origin, oldest first, and their total size.
+#[derive(Default)]
+struct OriginBatches {
+    fifo: VecDeque<[u8; 32]>,
+    bytes: usize,
+}
+
+/// Verified micro-batch cache (`RFC-004` §6.1–§6.2), limited in bytes in total and per validator,
+/// so that no validator can push out the batches of others.
 #[derive(Default)]
 pub struct VerifiedBatchStore {
     batches: BTreeMap<[u8; 32], StoredMicroBatch>,
-    global_fifo: VecDeque<[u8; 32]>,
-    per_validator_fifo: BTreeMap<u16, VecDeque<[u8; 32]>>,
+    origins: BTreeMap<u16, OriginBatches>,
+    last_batch_seq: u64,
     tx_to_batch: BTreeMap<[u8; 32], ([u8; 32], usize)>,
     observed_tx_ids: BTreeSet<[u8; 32]>,
     observed_tx_fifo: VecDeque<[u8; 32]>,
@@ -232,7 +241,7 @@ pub struct VerifiedBatchStore {
     pub(super) validator_count: usize,
     pub(super) micro_batch_enabled: bool,
     pub(super) settled_beacon_round: u64,
-    pub(super) requester: Option<futures::channel::mpsc::UnboundedSender<BatchFetchRequest>>,
+    pub(super) outbox: Option<futures::channel::mpsc::UnboundedSender<BatchMessage>>,
     broadcast_count: u64,
     backup_failover_broadcast_count: u64,
     backup_silent_dedup_count: u64,
@@ -252,9 +261,30 @@ impl VerifiedBatchStore {
     }
 
     pub fn validator_batch_count(&self, validator_idx: u16) -> usize {
-        self.per_validator_fifo
-            .get(&validator_idx)
-            .map_or(0, VecDeque::len)
+        self.origins.get(&validator_idx).map_or(0, |o| o.fifo.len())
+    }
+
+    /// Most bytes kept for one validator.
+    pub(super) fn max_bytes_per_validator(&self) -> usize {
+        (MAX_VERIFIED_BATCH_STORE_BYTES / self.validator_count.max(1))
+            .max(MIN_BATCH_STORE_BYTES_PER_VALIDATOR)
+    }
+
+    /// Sequence number for the next batch of our own.
+    pub(super) fn next_batch_seq(&mut self) -> u64 {
+        self.last_batch_seq = self.last_batch_seq.saturating_add(1);
+        self.last_batch_seq
+    }
+
+    /// The batch that carries `tx_id`.
+    pub(super) fn batch_of(&self, tx_id: &[u8; 32]) -> Option<[u8; 32]> {
+        self.tx_to_batch.get(tx_id).map(|(digest, _)| *digest)
+    }
+
+    fn sent_in_batch_by(&self, origin: u16, tx_id: &[u8; 32]) -> bool {
+        self.batch_of(tx_id)
+            .and_then(|digest| self.get_batch(&digest))
+            .is_some_and(|batch| batch.origin_validator_idx == origin)
     }
 
     pub fn stats(&self) -> (u64, u64, u64) {
@@ -356,22 +386,26 @@ impl VerifiedBatchStore {
 
     // Keep at most one seed per origin for the active round within both
     // budgets. If only protected seeds remain, the hard byte cap still wins.
-    fn eviction_candidate(&self, fifo: &VecDeque<[u8; 32]>) -> Option<[u8; 32]> {
+    fn evict_oldest(&mut self, origin: u16) {
         let active = self.settled_beacon_round.saturating_add(1);
-        fifo.iter()
+        let fifo = &self.origins[&origin].fifo;
+        let oldest = fifo
+            .iter()
             .find(|d| self.get_batch(d).and_then(MicroBatch::seed_round) != Some(active))
             .or_else(|| fifo.front())
             .copied()
+            .expect("validator with batches");
+        self.evict_digest(&oldest);
     }
 
     fn evict_digest(&mut self, digest: &[u8; 32]) {
         if let Some(removed) = self.batches.remove(digest) {
             self.total_bytes = self.total_bytes.saturating_sub(removed.encoded_bytes);
-            if let Some(vf) = self
-                .per_validator_fifo
-                .get_mut(&removed.batch.origin_validator_idx)
-            {
-                vf.retain(|d| d != digest);
+            if let Some(origin) = self.origins.get_mut(&removed.batch.origin_validator_idx) {
+                origin.bytes = origin.bytes.saturating_sub(removed.encoded_bytes);
+                if let Some(at) = origin.fifo.iter().position(|d| d == digest) {
+                    origin.fifo.remove(at);
+                }
             }
             for tx_id in removed.tx_pos.keys() {
                 if self
@@ -383,25 +417,38 @@ impl VerifiedBatchStore {
                 }
             }
         }
-        self.global_fifo.retain(|d| d != digest);
     }
 
-    /// Inserts an already-verified [`MicroBatch`] while enforcing `<= 16` batches/validator and `<= 32 MiB` total.
+    /// Remembers transactions of a batch that is not kept, so that a backup does not send them.
+    fn note_observed(&mut self, tx_id: [u8; 32]) {
+        if self.observed_tx_ids.insert(tx_id) {
+            self.observed_tx_fifo.push_back(tx_id);
+            while self.observed_tx_fifo.len() > MAX_MEMPOOL_TXS * 2 {
+                if let Some(old_tx) = self.observed_tx_fifo.pop_front() {
+                    self.observed_tx_ids.remove(&old_tx);
+                }
+            }
+        }
+    }
+
+    /// Inserts an already-verified [`MicroBatch`] within the total and per-validator byte limits.
     pub fn insert_verified_batch(&mut self, batch: MicroBatch) -> [u8; 32] {
         let digest = batch.batch_digest();
         let ids: Vec<_> = batch
             .tx_entries
             .iter()
-            .map(CanonicalTxEntry::tx_id)
+            .map(|entry| Some(entry.tx_id()))
             .collect();
         self.insert_indexed(batch, digest, &ids)
     }
 
+    /// `ids` has no id for a transaction that we could not verify. We never look those up in this
+    /// batch: a forged copy must not take the place of the real transaction.
     fn insert_indexed(
         &mut self,
         batch: MicroBatch,
         digest: [u8; 32],
-        ids: &[[u8; 32]],
+        ids: &[Option<[u8; 32]>],
     ) -> [u8; 32] {
         debug_assert_eq!(batch.tx_entries.len(), ids.len());
         if self.batches.contains_key(&digest) {
@@ -418,10 +465,12 @@ impl VerifiedBatchStore {
             // A restarted origin may use a different sequence number. Never
             // let multiple announcements for one draw occupy multiple slots.
             if let Some(old) = self
-                .per_validator_fifo
+                .origins
                 .get(&batch.origin_validator_idx)
-                .and_then(|fifo| {
-                    fifo.iter()
+                .and_then(|origin| {
+                    origin
+                        .fifo
+                        .iter()
                         .find(|d| self.get_batch(d).and_then(MicroBatch::seed_round) == Some(round))
                 })
                 .copied()
@@ -429,21 +478,28 @@ impl VerifiedBatchStore {
                 self.evict_digest(&old);
             }
         }
-        while self.validator_batch_count(batch.origin_validator_idx) >= MAX_BATCHES_PER_VALIDATOR {
-            let fifo = &self.per_validator_fifo[&batch.origin_validator_idx];
-            let oldest = self
-                .eviction_candidate(fifo)
-                .expect("nonempty validator FIFO");
-            self.evict_digest(&oldest);
+        let origin = batch.origin_validator_idx;
+        let limit = self.max_bytes_per_validator();
+        while self
+            .origins
+            .get(&origin)
+            .is_some_and(|o| !o.fifo.is_empty() && o.bytes.saturating_add(encoded_bytes) > limit)
+        {
+            self.evict_oldest(origin);
         }
         while self.total_bytes.saturating_add(encoded_bytes) > MAX_VERIFIED_BATCH_STORE_BYTES {
-            let oldest = self
-                .eviction_candidate(&self.global_fifo)
-                .expect("nonempty batch FIFO");
-            self.evict_digest(&oldest);
+            // Make room at the expense of whoever uses the most.
+            let largest = self
+                .origins
+                .iter()
+                .max_by_key(|(_, o)| o.bytes)
+                .map(|(origin, _)| *origin)
+                .expect("nonempty batch store");
+            self.evict_oldest(largest);
         }
         let mut tx_pos = BTreeMap::new();
-        for (idx, &tx_id) in ids.iter().enumerate() {
+        for (idx, tx_id) in ids.iter().enumerate() {
+            let Some(tx_id) = *tx_id else { continue };
             tx_pos.insert(tx_id, idx);
             let can_bind = match self
                 .tx_to_batch
@@ -460,21 +516,12 @@ impl VerifiedBatchStore {
             if can_bind {
                 self.tx_to_batch.insert(tx_id, (digest, idx));
             }
-            if self.observed_tx_ids.insert(tx_id) {
-                self.observed_tx_fifo.push_back(tx_id);
-                while self.observed_tx_fifo.len() > MAX_MEMPOOL_TXS * 2 {
-                    if let Some(old_tx) = self.observed_tx_fifo.pop_front() {
-                        self.observed_tx_ids.remove(&old_tx);
-                    }
-                }
-            }
+            self.note_observed(tx_id);
         }
         self.total_bytes = self.total_bytes.saturating_add(encoded_bytes);
-        self.global_fifo.push_back(digest);
-        self.per_validator_fifo
-            .entry(batch.origin_validator_idx)
-            .or_default()
-            .push_back(digest);
+        let entry = self.origins.entry(origin).or_default();
+        entry.bytes = entry.bytes.saturating_add(encoded_bytes);
+        entry.fifo.push_back(digest);
         self.batches.insert(
             digest,
             StoredMicroBatch {
@@ -485,25 +532,118 @@ impl VerifiedBatchStore {
         );
         digest
     }
+
+    /// Where the store has exactly transaction `i` of `block`, signatures included.
+    fn locate(
+        &self,
+        block: &SimplexBlock,
+        witnesses: &DetachedWitnessBundle,
+        i: usize,
+    ) -> Option<([u8; 32], usize, &StoredMicroBatch)> {
+        let &(digest, pos) = self.tx_to_batch.get(&block.canonical_txs[i].tx_id())?;
+        let stored = self.batches.get(&digest)?;
+        (pos < 64
+            && stored.batch.tx_entries.get(pos) == Some(&block.canonical_txs[i])
+            && stored.batch.witnesses.tx_witnesses.get(pos) == Some(&witnesses.tx_witnesses[i]))
+        .then_some((digest, pos, stored))
+    }
+
+    /// Puts the transactions of our own `block` that no batch carries yet into new batches and
+    /// returns those. Empty if a transaction is too large for a batch.
+    fn batch_leftovers(&mut self, block: &SimplexBlock) -> Vec<MicroBatch> {
+        let (Some(header), Some(witnesses)) = (&block.header, &block.detached_witnesses) else {
+            return Vec::new();
+        };
+        if block.canonical_txs.len() != witnesses.tx_witnesses.len() {
+            return Vec::new();
+        }
+        let mut batches: Vec<MicroBatch> = Vec::new();
+        let mut last_bytes = 0;
+        for i in 0..block.canonical_txs.len() {
+            if self.locate(block, witnesses, i).is_some() {
+                continue;
+            }
+            let (entry, witness) = (&block.canonical_txs[i], &witnesses.tx_witnesses[i]);
+            let size = cbor2::serialized_size(&(entry, witness))
+                .ok()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n <= MAX_MICRO_BATCH_BYTES);
+            let Some(size) = size else {
+                return Vec::new();
+            };
+            if last_bytes + size > MAX_MICRO_BATCH_BYTES
+                || batches
+                    .last()
+                    .is_none_or(|b| b.tx_entries.len() >= MAX_MICRO_BATCH_TXS)
+            {
+                batches.push(MicroBatch {
+                    origin_validator_idx: header.proposer_validator_idx,
+                    epoch: header.epoch,
+                    batch_seq: self.next_batch_seq(),
+                    sys_ops: Vec::new(),
+                    tx_entries: Vec::new(),
+                    witnesses: DetachedWitnessBundle::default(),
+                });
+                last_bytes = 0;
+            }
+            let batch = batches.last_mut().expect("batch just added");
+            batch.tx_entries.push(entry.clone());
+            batch.witnesses.tx_witnesses.push(witness.clone());
+            last_bytes += size;
+        }
+        for batch in &batches {
+            self.insert_verified_batch(batch.clone());
+        }
+        batches
+    }
 }
 
 impl CompactProposal {
+    /// The compact form of our own `block`, and the batches to send along with it.
+    ///
+    /// Only a few transactions fit inline. If more of them are in no batch yet, sending these in
+    /// batches first costs their size, while the whole block would repeat what peers have.
+    pub(super) fn with_leftovers(
+        block: &SimplexBlock,
+        store: &mut VerifiedBatchStore,
+    ) -> Option<(Self, Vec<MicroBatch>)> {
+        if !store.micro_batch_enabled {
+            return None;
+        }
+        if let Some(proposal) = Self::from_block_and_store(block, store) {
+            return proposal.beats_whole_block().then(|| (proposal, Vec::new()));
+        }
+        let leftovers = store.batch_leftovers(block);
+        let proposal = Self::from_block_and_store(block, store);
+        if proposal.is_none() {
+            // Peers get the whole block, so they must not be referred to batches never sent.
+            for batch in &leftovers {
+                store.evict_digest(&batch.batch_digest());
+            }
+        }
+        proposal.map(|proposal| (proposal, leftovers))
+    }
+
+    #[cfg(test)]
     pub(super) fn for_announcement(block: &SimplexBlock, store: &VerifiedBatchStore) -> Option<Self> {
         if !store.micro_batch_enabled {
             return None;
         }
-        Self::from_block_and_store(block, store).filter(|cp| {
-            !cp.batch_slices.is_empty()
-                || cp
-                    .inline_sys_ops
-                    .iter()
-                    .any(|op| matches!(op, CanonicalSysOpEntry::SubmitBeaconSeed { .. }))
-        })
+        Self::from_block_and_store(block, store).filter(Self::beats_whole_block)
+    }
+
+    /// Whether anything is left out compared to the whole block.
+    fn beats_whole_block(&self) -> bool {
+        !self.batch_slices.is_empty()
+            || self
+                .inline_sys_ops
+                .iter()
+                .any(|op| matches!(op, CanonicalSysOpEntry::SubmitBeaconSeed { .. }))
     }
 
     /// Compresses a sealed [`SimplexBlock`] into a `~1.35 KB` [`CompactProposal`] referencing
     /// known [`MicroBatch`]es in `store` (`RFC-004` §6.2). Returns `None` if more than `16`
-    /// transactions (`> 64 KiB`) are unbatched so the caller can fall back to `AnnounceBlock`.
+    /// transactions (`> 64 KiB`) are unbatched.
     pub fn from_block_and_store(
         block: &SimplexBlock,
         store: &VerifiedBatchStore,
@@ -519,13 +659,13 @@ impl CompactProposal {
         // The proposer seed is a prefix, before threshold commands and gateway orders.
         // Match the exact witness as well as the canonical commitment.
         let mut op_cursor = 0;
-        if let Some(fifo) = store.per_validator_fifo.get(&header.proposer_validator_idx) {
+        if let Some(own) = store.origins.get(&header.proposer_validator_idx) {
             while matches!(
                 block.canonical_sys_ops.get(op_cursor),
                 Some(CanonicalSysOpEntry::SubmitBeaconSeed { .. })
             ) && batch_slices.len() < MAX_COMPACT_PROPOSAL_BATCH_SLICES
             {
-                let Some(slice) = fifo.iter().rev().find_map(|digest| {
+                let Some(slice) = own.fifo.iter().rev().find_map(|digest| {
                     let batch = store.get_batch(digest)?;
                     let i = batch
                         .sys_ops
@@ -554,20 +694,7 @@ impl CompactProposal {
         let mut inline_indices: Vec<usize> = Vec::new();
         let mut cursor = 0usize;
         while cursor < block.canonical_txs.len() {
-            let first_id = block.canonical_txs[cursor].tx_id();
-            let valid_batched = store
-                .tx_to_batch
-                .get(&first_id)
-                .and_then(|&(bd, first_pos)| {
-                    let stored = store.batches.get(&bd)?;
-                    (first_pos < 64
-                        && stored.batch.tx_entries.get(first_pos)
-                            == Some(&block.canonical_txs[cursor])
-                        && stored.batch.witnesses.tx_witnesses.get(first_pos)
-                            == Some(&witnesses.tx_witnesses[cursor]))
-                    .then_some((bd, first_pos, stored))
-                });
-            let Some((bd, first_pos, stored)) = valid_batched else {
+            let Some((bd, first_pos, stored)) = store.locate(block, witnesses, cursor) else {
                 if inline_indices.len() >= MAX_COMPACT_PROPOSAL_INLINE_TXS {
                     return None;
                 }
@@ -582,19 +709,12 @@ impl CompactProposal {
             let mut last_pos = first_pos;
             cursor += 1;
             while cursor < block.canonical_txs.len() {
-                let next_id = block.canonical_txs[cursor].tx_id();
-                let Some(&(nbd, npos)) = store.tx_to_batch.get(&next_id) else {
+                let Some((_, npos, _)) = store
+                    .locate(block, witnesses, cursor)
+                    .filter(|(nbd, npos, _)| *nbd == bd && *npos > last_pos)
+                else {
                     break;
                 };
-                if nbd != bd
-                    || npos <= last_pos
-                    || npos >= 64
-                    || stored.batch.tx_entries.get(npos) != Some(&block.canonical_txs[cursor])
-                    || stored.batch.witnesses.tx_witnesses.get(npos)
-                        != Some(&witnesses.tx_witnesses[cursor])
-                {
-                    break;
-                }
                 mask |= 1u64 << npos;
                 last_pos = npos;
                 cursor += 1;
@@ -728,16 +848,27 @@ impl CompactProposal {
             .get(prop_idx)
             .ok_or("COMPACT_PROPOSAL_PROPOSER_OUT_OF_RANGE")?;
 
+        // Count before copying anything: many slices could name the same large batch.
+        let mut taken: BTreeMap<&[u8; 32], (u64, u32)> = BTreeMap::new();
         let mut missing = Vec::new();
         for s in &self.batch_slices {
             if (s.origin_validator_idx as usize) >= participants.len() {
                 return Err("COMPACT_PROPOSAL_SLICE_ORIGIN_OUT_OF_RANGE".into());
             }
-            if !store.contains_batch(&s.batch_digest) {
-                if !missing.iter().any(|(_, d)| d == &*s.batch_digest) {
-                    missing.push((s.origin_validator_idx, *s.batch_digest));
-                }
+            let first = !taken.contains_key(&*s.batch_digest);
+            let (txs, sys_ops) = taken.entry(&s.batch_digest).or_default();
+            if *txs & s.tx_accept_mask != 0 || *sys_ops & s.sysop_accept_mask != 0 {
+                return Err("COMPACT_PROPOSAL_REPEATED_ENTRY".into());
             }
+            *txs |= s.tx_accept_mask;
+            *sys_ops |= s.sysop_accept_mask;
+            if first && !store.contains_batch(&s.batch_digest) {
+                missing.push((s.origin_validator_idx, *s.batch_digest));
+            }
+        }
+        let batched: usize = taken.values().map(|(txs, _)| txs.count_ones() as usize).sum();
+        if batched + self.inline_txs.len() != self.header.tx_count as usize {
+            return Err("COMPACT_PROPOSAL_ASSEMBLED_COUNT_MISMATCH".into());
         }
         if !missing.is_empty() {
             return Ok(Err(missing));
@@ -912,7 +1043,7 @@ where
     S: P2pSender<PublicKey = MlDsa65PublicKey>,
     R: P2pReceiver<PublicKey = MlDsa65PublicKey>,
 {
-    let (fetch_tx, mut fetch_rx) = futures::channel::mpsc::unbounded::<BatchFetchRequest>();
+    let (outbox_tx, mut outbox_rx) = futures::channel::mpsc::unbounded::<BatchMessage>();
     let (batch_store, auth_handle, template, participants, my_idx_opt) = {
         let st = state.lock().unwrap();
         let bs = Arc::clone(&st.batch_store);
@@ -922,7 +1053,7 @@ where
             g.validator_count = parts.len();
             g.micro_batch_enabled = true;
             g.settled_beacon_round = st.canonical_chain.latest_strong_beacon_round;
-            g.requester = Some(fetch_tx);
+            g.outbox = Some(outbox_tx);
         }
         (
             bs,
@@ -935,7 +1066,6 @@ where
     context.spawn(move |ctx| async move {
         let n_vals = participants.len().max(1);
         let mut announced_round = None;
-        let mut next_batch_seq: u64 = 1;
         let mut primary_queue: VecDeque<SignedPasskeyTx> = VecDeque::new();
         let mut backup_watch_queue: VecDeque<(Duration, [u8; 32], SignedPasskeyTx)> =
             VecDeque::new();
@@ -943,13 +1073,15 @@ where
         let flush_interval = Duration::from_millis(MICRO_BATCH_PRIMARY_WINDOW_MS);
         let mut next_flush = start_now + flush_interval;
         let mut requested_batches = VecDeque::new();
+        // As of the last time that we held the consensus state. Storing a batch must not wait for
+        // that lock: a proposal may need the batch while a block executes under it.
+        let mut mempool_full = false;
 
         let flush_chunks =
             |queue: &mut VecDeque<SignedPasskeyTx>,
              is_failover: bool,
              my_idx: u16,
              epoch: u64,
-             seq: &mut u64,
              bs_arc: &Arc<Mutex<VerifiedBatchStore>>,
              sender: &mut S| {
                 while !queue.is_empty() {
@@ -970,10 +1102,10 @@ where
                         chunk_bytes = chunk_bytes.saturating_add(sz);
                         chunk.push(queue.pop_front().unwrap());
                     }
+                    let seq = bs_arc.lock().unwrap().next_batch_seq();
                     if let Ok(batch) =
-                        MicroBatch::from_txs_and_sysops(my_idx, epoch, *seq, &[], &chunk)
+                        MicroBatch::from_txs_and_sysops(my_idx, epoch, seq, &[], &chunk)
                     {
-                        *seq = seq.saturating_add(1);
                         if let Ok(wire) = cbor2::to_canonical_vec(
                             &MicroBatchWireMessage::AnnounceMicroBatch { batch: batch.clone() },
                         ) {
@@ -999,17 +1131,17 @@ where
         loop {
             enum MbEvent<B> {
                 Tick,
-                Fetch(BatchFetchRequest),
+                Send(BatchMessage),
                 Net((MlDsa65PublicKey, B)),
                 Closed,
             }
             let ev = {
-                // Receiving a batch or a fetch request must not postpone the next flush.
+                // Receiving a batch or a message to send must not postpone the next flush.
                 let mut tick_fut = std::pin::pin!(ctx.sleep_until(next_flush));
-                let mut fetch_fut = std::pin::pin!(fetch_rx.next());
+                let mut send_fut = std::pin::pin!(outbox_rx.next());
                 let mut net_fut = std::pin::pin!(receiver.recv());
                 match futures::future::select(
-                    futures::future::select(tick_fut.as_mut(), fetch_fut.as_mut()),
+                    futures::future::select(tick_fut.as_mut(), send_fut.as_mut()),
                     net_fut.as_mut(),
                 )
                 .await
@@ -1020,7 +1152,7 @@ where
                     futures::future::Either::Left((
                         futures::future::Either::Right((Some(req), _)),
                         _,
-                    )) => MbEvent::Fetch(req),
+                    )) => MbEvent::Send(req),
                     futures::future::Either::Left((
                         futures::future::Either::Right((None, _)),
                         _,
@@ -1032,22 +1164,17 @@ where
 
             match ev {
                 MbEvent::Closed => break,
-                MbEvent::Fetch((targets, msg)) => {
-                    if !targets.is_empty() {
-                        if let MicroBatchWireMessage::RequestMicroBatch { batch_digest, .. } = &msg
+                MbEvent::Send((recipients, msg)) => {
+                    if let MicroBatchWireMessage::RequestMicroBatch { batch_digest, .. } = &msg {
+                        if requested_batches.len()
+                            >= MAX_PENDING_BATCH_ASSEMBLIES * MAX_PULLED_BATCHES
                         {
-                            if requested_batches.len()
-                                >= (MAX_PENDING_BATCH_ASSEMBLIES
-                                    * MAX_COMPACT_PROPOSAL_BATCH_SLICES)
-                                    .min(1024)
-                            {
-                                requested_batches.pop_front();
-                            }
-                            requested_batches.push_back(**batch_digest);
+                            requested_batches.pop_front();
                         }
-                        if let Ok(wire) = cbor2::to_canonical_vec(&msg) {
-                            let _ = sender.send(Recipients::Some(targets), IoBuf::from(wire), true);
-                        }
+                        requested_batches.push_back(**batch_digest);
+                    }
+                    if let Ok(wire) = cbor2::to_canonical_vec(&msg) {
+                        let _ = sender.send(recipients, IoBuf::from(wire), true);
                     }
                 }
                 MbEvent::Tick => {
@@ -1061,6 +1188,7 @@ where
                         .unwrap_or(Duration::ZERO);
                     let (epoch, newly_submitted, seed) = {
                         let mut st = state.lock().unwrap();
+                        mempool_full = st.mempool.len() >= MAX_MEMPOOL_TXS;
                         let round = st
                             .canonical_chain
                             .latest_strong_beacon_round
@@ -1094,14 +1222,14 @@ where
                         )
                     };
                     if let Some((round, op)) = seed {
+                        let seq = batch_store.lock().unwrap().next_batch_seq();
                         if let Ok(batch) = MicroBatch::from_txs_and_sysops(
                             my_idx,
                             epoch,
-                            next_batch_seq,
+                            seq,
                             std::slice::from_ref(op.as_ref()),
                             &[],
                         ) {
-                            next_batch_seq = next_batch_seq.saturating_add(1);
                             let msg = MicroBatchWireMessage::AnnounceMicroBatch {
                                 batch: batch.clone(),
                             };
@@ -1122,7 +1250,14 @@ where
                         let (primary, _backup) =
                             primary_backup_validators_for_sender(&tx.sender, n_vals);
                         if primary == my_idx as usize {
-                            primary_queue.push_back(tx);
+                            // A proposal of ours may have sent it in a batch already.
+                            let sent = batch_store
+                                .lock()
+                                .unwrap()
+                                .sent_in_batch_by(my_idx, &tx.signing_digest());
+                            if !sent {
+                                primary_queue.push_back(tx);
+                            }
                         } else if backup_watch_queue.len() < MAX_MEMPOOL_TXS {
                             backup_watch_queue.push_back((now_elapsed, tx.signing_digest(), tx));
                         }
@@ -1133,7 +1268,6 @@ where
                             false,
                             my_idx,
                             epoch,
-                            &mut next_batch_seq,
                             &batch_store,
                             &mut sender,
                         );
@@ -1180,7 +1314,6 @@ where
                                     true,
                                     my_idx,
                                     epoch,
-                                    &mut next_batch_seq,
                                     &batch_store,
                                     &mut sender,
                                 );
@@ -1234,7 +1367,7 @@ where
                             };
                             // Verify ALL Passkey + PoP + dACME signatures + wire costs in parallel OUTSIDE `Mutex<ConsensusState>`!
                             let auth_snap = auth_handle.read().unwrap().clone();
-                            let verified_entries: Option<Vec<MempoolTxEntry>> = {
+                            let verified: Vec<Option<MempoolTxEntry>> = {
                                 use rayon::prelude::*;
                                 txs.into_par_iter()
                                     .zip(ids.par_iter().copied())
@@ -1251,10 +1384,18 @@ where
                                     })
                                     .collect()
                             };
-                            let Some(entries) = verified_entries else {
+                            // A proposal refers to a requested batch by its digest, and the block
+                            // is verified as a whole. Our view of an account must not keep us
+                            // from assembling it.
+                            if !was_requested && verified.iter().any(Option::is_none) {
                                 continue;
-                            };
-                            let batch_tx_ids: BTreeSet<_> = ids.iter().copied().collect();
+                            }
+                            let ids: Vec<Option<[u8; 32]>> = verified
+                                .iter()
+                                .map(|entry| entry.as_ref().map(|e| e.digest))
+                                .collect();
+                            let entries: Vec<_> = verified.into_iter().flatten().collect();
+                            let batch_tx_ids: BTreeSet<_> = ids.iter().flatten().copied().collect();
                             let before_watch = backup_watch_queue.len();
                             backup_watch_queue.retain(|(_, id, _)| !batch_tx_ids.contains(id));
                             let removed_watch = (before_watch - backup_watch_queue.len()) as u64;
@@ -1265,13 +1406,18 @@ where
                                         bs.record_preverified_auth(tok);
                                     }
                                 }
-                                bs.insert_indexed(batch, digest, &ids);
+                                if was_requested || batch.tx_entries.is_empty() || !mempool_full {
+                                    bs.insert_indexed(batch, digest, &ids);
+                                } else {
+                                    // With a full mempool nobody proposes from this batch here, and
+                                    // it would push out batches whose transactions are waiting.
+                                    batch_tx_ids.iter().for_each(|id| bs.note_observed(*id));
+                                }
                                 bs.backup_silent_dedup_count += removed_watch;
                             }
-                            state
-                                .lock()
-                                .unwrap()
-                                .ingest_verified_micro_batch_entries(entries);
+                            let mut st = state.lock().unwrap();
+                            st.ingest_verified_micro_batch_entries(entries);
+                            mempool_full = st.mempool.len() >= MAX_MEMPOOL_TXS;
                         }
                         MicroBatchWireMessage::RequestMicroBatch { batch_digest, .. } => {
                             let found = batch_store

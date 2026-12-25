@@ -29,7 +29,7 @@ async fn sim_network(
         context.child("sim_net"),
         SimConfig {
             max_size: 4 * 1024 * 1024,
-            max_peers_per_set: NZUsize!(8),
+            max_peers_per_set: NZUsize!(16),
             disconnect_on_block: true,
             tracked_peer_sets: NZUsize!(2),
         },
@@ -77,6 +77,19 @@ async fn spawn_sim_validator_at(
     template: &GenesisTemplate,
     start: &crate::genesis::EpochStart,
 ) -> (Arc<Mutex<ConsensusState>>, ArchiveSender) {
+    let votes = CH_CONSENSUS_VOTES;
+    spawn_sim_validator_on(context, oracle, index, scheme, template, start, votes).await
+}
+
+async fn spawn_sim_validator_on(
+    context: &deterministic::Context,
+    oracle: &Oracle<MlDsa65PublicKey, deterministic::Context>,
+    index: usize,
+    scheme: MlDsa65SimplexScheme,
+    template: &GenesisTemplate,
+    start: &crate::genesis::EpochStart,
+    vote_channel: u64,
+) -> (Arc<Mutex<ConsensusState>>, ArchiveSender) {
     let quota = Quota::per_second(NZU32!(500));
     let pk = scheme
         .signing_key()
@@ -84,7 +97,7 @@ async fn spawn_sim_validator_at(
         .public_key();
     let vctx = context.child("validator").with_attribute("index", index);
     let ctrl = oracle.control(pk.clone());
-    let votes = ctrl.register(CH_CONSENSUS_VOTES, quota).await.unwrap();
+    let votes = ctrl.register(vote_channel, quota).await.unwrap();
     let certs = ctrl.register(CH_CONSENSUS_CERTS, quota).await.unwrap();
     let resolver = ctrl.register(CH_CONSENSUS_RESOLVER, quota).await.unwrap();
     let (bf_tx, bf_rx) = ctrl.register(CH_BACKFILL, quota).await.unwrap();
@@ -201,9 +214,13 @@ async fn extend(
     digests
 }
 
-/// Four validators' signing schemes and a matching empty genesis template.
 fn four_validator_setup(seed: u8) -> (GenesisTemplate, Vec<MlDsa65SimplexScheme>) {
-    let sks: Vec<MlDsa65PrivateKey> = (0..4u8)
+    validator_setup(seed, 4)
+}
+
+/// The validators' signing schemes and a matching empty genesis template.
+fn validator_setup(seed: u8, count: u8) -> (GenesisTemplate, Vec<MlDsa65SimplexScheme>) {
+    let sks: Vec<MlDsa65PrivateKey> = (0..count)
         .map(|i| MlDsa65PrivateKey::from_seed_bytes([seed.wrapping_add(i); 32]))
         .collect();
     let participants: Set<MlDsa65PublicKey> = sks
@@ -263,6 +280,7 @@ mod admission;
 mod backfill;
 mod batches;
 mod beacon;
+mod dissemination;
 mod epoch;
 mod landmark;
 mod proposals;

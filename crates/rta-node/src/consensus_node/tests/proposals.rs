@@ -691,15 +691,15 @@ fn compact_beacon_seed_batch_is_small_and_reconstructs_exact_witness() {
             )
             .unwrap()
         };
-        for seq in 2..=2 * MAX_BATCHES_PER_VALIDATOR as u64 {
+        store.validator_count = 64;
+        let limit = store.max_bytes_per_validator();
+        assert_eq!(limit, MIN_BATCH_STORE_BYTES_PER_VALIDATOR);
+        let size = cbor2::serialized_size(&ordinary(2)).unwrap() as usize;
+        for seq in 2..=(limit / size) as u64 + 20 {
             store.insert_verified_batch(ordinary(seq));
         }
-        assert_eq!(
-            store.validator_batch_count(origin),
-            MAX_BATCHES_PER_VALIDATOR
-        );
+        assert!(store.total_bytes() <= limit && store.total_bytes() + 2 * size > limit);
         assert!(store.contains_batch(&seed_digest));
-        assert!(store.total_bytes() <= MAX_VERIFIED_BATCH_STORE_BYTES);
         let cp = CompactProposal::for_announcement(&block, &store).unwrap();
         assert_eq!(*cp.batch_slices[0].batch_digest, seed_digest);
         let bytes = cbor2::to_canonical_vec(&cp).unwrap();
@@ -720,7 +720,7 @@ fn compact_beacon_seed_batch_is_small_and_reconstructs_exact_witness() {
             .unwrap()
             .unwrap();
         store.settled_beacon_round = 1;
-        store.insert_verified_batch(ordinary(100));
+        store.insert_verified_batch(ordinary(u64::MAX));
         assert!(!store.contains_batch(&seed_digest));
         assert_eq!(
             CompactProposal::for_announcement(&block, &store).unwrap(),
@@ -928,6 +928,80 @@ fn forged_stale_nonce_rejected_and_primary_sticky_tx_to_batch_resists_withholdin
     assert_eq!(*cp2.batch_slices[0].batch_digest, hd2);
 }
 
+/// A block of `txs` by validator 0 whose roots match its transactions. The rest is filler.
+pub(super) fn synthetic_block(
+    template: &GenesisTemplate,
+    proposer: &MlDsa65PublicKey,
+    txs: &[SignedPasskeyTx],
+) -> SimplexBlock {
+    let mut canonical_txs = Vec::with_capacity(txs.len());
+    let mut tx_witnesses = Vec::with_capacity(txs.len());
+    for tx in txs {
+        let (c, w) = tx.split_witness();
+        canonical_txs.push(c);
+        tx_witnesses.push(w);
+    }
+    let witnesses = rta_core::block::DetachedWitnessBundle {
+        sysop_witnesses: Vec::new(),
+        tx_witnesses,
+    };
+    let tx_ids: Vec<[u8; 32]> = canonical_txs.iter().map(|c| c.tx_id()).collect();
+    let header = SimplexHeader {
+        version: SIMPLEX_HEADER_VERSION,
+        chain_id: template.chain_id.clone(),
+        epoch: 0,
+        view: 1,
+        parent_view: 0,
+        parent_digest: ByteArray::new([0x11; 32]),
+        proposer_validator_idx: 0,
+        proposer_account: *template.validator_accounts.values().next().unwrap(),
+        height: 1,
+        timestamp_unix_ms: 1_750_000_002_000,
+        block_state_root: ByteArray::new([0x22; 32]),
+        header_hash: ByteArray::new([0x33; 32]),
+        state_root: ByteArray::new([0x44; 32]),
+        parent_header_log_root: ByteArray::new([0x55; 32]),
+        ct_mmb_root: ByteArray::new([0x66; 32]),
+        tx_subtree_root: ByteArray::new(compute_tx_subtree_root(&tx_ids)),
+        system_ops_subtree_root: ByteArray::new(rta_core::mtc_plants::EMPTY_TREE_SHA256),
+        receipts_subtree_root: ByteArray::new(rta_core::mtc_plants::EMPTY_TREE_SHA256),
+        witness_subtree_root: ByteArray::new(witnesses.subtree_root()),
+        tx_count: canonical_txs.len() as u32,
+        system_op_count: 0,
+        block_entropy: ByteArray::new([0x77; 32]),
+        randao_reveal: ByteArray::new([0x88; 32]),
+        next_randao_commit: ByteArray::new([0x99; 32]),
+        latest_strong_beacon: ByteArray::new([0xAA; 32]),
+        latest_strong_beacon_round: 0,
+        settled_strong_beacon: None,
+    };
+    SimplexBlock {
+        epoch: 0,
+        view: 1,
+        parent_view: 0,
+        parent_digest: header.parent_digest,
+        proposer_pk: ByteArray::new(*proposer.as_array()),
+        proposer_account: header.proposer_account,
+        height: 1,
+        timestamp_unix_ms: header.timestamp_unix_ms,
+        block_entropy: header.block_entropy,
+        system_ops: Vec::new(),
+        txs: Vec::new(),
+        expected_block_state_root: header.block_state_root,
+        expected_header_hash: header.header_hash,
+        randao_reveal: header.randao_reveal,
+        next_randao_commit: header.next_randao_commit,
+        latest_strong_beacon: header.latest_strong_beacon,
+        latest_strong_beacon_round: 0,
+        settled_strong_beacon: None,
+        chain_id: template.chain_id.clone(),
+        header: Some(header),
+        canonical_sys_ops: Vec::new(),
+        canonical_txs,
+        detached_witnesses: Some(witnesses),
+    }
+}
+
 #[test]
 fn wave_locality_64_batches_and_hoisted_inline_emergency_produce_compact_proposal() {
     let (template, _schemes) = four_validator_setup(0x89);
@@ -992,7 +1066,9 @@ fn wave_locality_64_batches_and_hoisted_inline_emergency_produce_compact_proposa
     let next_nonces = BTreeMap::from([(unbatched_emergency.sender, 1u64)]);
     let mut budget = usize::MAX;
     let selected: Vec<SignedPasskeyTx> =
-        super::super::scheduling::select_entries(&mempool, &mut budget, next_nonces, true)
+        super::super::scheduling::select_entries(&mempool, &mut budget, next_nonces, true, |id| {
+            store.batch_of(id)
+        })
             .into_iter()
             .map(|(t, _)| t)
             .collect();
@@ -1004,72 +1080,7 @@ fn wave_locality_64_batches_and_hoisted_inline_emergency_produce_compact_proposa
     assert!(selected[21..41].iter().all(|t| t.nonce == 2));
 
     // Seal a synthetic SimplexBlock with these 103 canonical txs (`64` batch slices + `1` inline at pos 0):
-    let mut canonical_txs = Vec::with_capacity(selected.len());
-    let mut tx_witnesses = Vec::with_capacity(selected.len());
-    for tx in &selected {
-        let (c, w) = tx.split_witness();
-        canonical_txs.push(c);
-        tx_witnesses.push(w);
-    }
-    let witnesses = rta_core::block::DetachedWitnessBundle {
-        sysop_witnesses: Vec::new(),
-        tx_witnesses,
-    };
-    let tx_ids: Vec<[u8; 32]> = canonical_txs.iter().map(|c| c.tx_id()).collect();
-    let header = SimplexHeader {
-        version: SIMPLEX_HEADER_VERSION,
-        chain_id: template.chain_id.clone(),
-        epoch: 0,
-        view: 1,
-        parent_view: 0,
-        parent_digest: ByteArray::new([0x11; 32]),
-        proposer_validator_idx: 0,
-        proposer_account: *template.validator_accounts.values().next().unwrap(),
-        height: 1,
-        timestamp_unix_ms: 1_750_000_002_000,
-        block_state_root: ByteArray::new([0x22; 32]),
-        header_hash: ByteArray::new([0x33; 32]),
-        state_root: ByteArray::new([0x44; 32]),
-        parent_header_log_root: ByteArray::new([0x55; 32]),
-        ct_mmb_root: ByteArray::new([0x66; 32]),
-        tx_subtree_root: ByteArray::new(compute_tx_subtree_root(&tx_ids)),
-        system_ops_subtree_root: ByteArray::new(rta_core::mtc_plants::EMPTY_TREE_SHA256),
-        receipts_subtree_root: ByteArray::new(rta_core::mtc_plants::EMPTY_TREE_SHA256),
-        witness_subtree_root: ByteArray::new(witnesses.subtree_root()),
-        tx_count: canonical_txs.len() as u32,
-        system_op_count: 0,
-        block_entropy: ByteArray::new([0x77; 32]),
-        randao_reveal: ByteArray::new([0x88; 32]),
-        next_randao_commit: ByteArray::new([0x99; 32]),
-        latest_strong_beacon: ByteArray::new([0xAA; 32]),
-        latest_strong_beacon_round: 0,
-        settled_strong_beacon: None,
-    };
-    let block = SimplexBlock {
-        epoch: 0,
-        view: 1,
-        parent_view: 0,
-        parent_digest: header.parent_digest,
-        proposer_pk: ByteArray::new(*pks[0].as_array()),
-        proposer_account: header.proposer_account,
-        height: 1,
-        timestamp_unix_ms: header.timestamp_unix_ms,
-        block_entropy: header.block_entropy,
-        system_ops: Vec::new(),
-        txs: Vec::new(),
-        expected_block_state_root: header.block_state_root,
-        expected_header_hash: header.header_hash,
-        randao_reveal: header.randao_reveal,
-        next_randao_commit: header.next_randao_commit,
-        latest_strong_beacon: header.latest_strong_beacon,
-        latest_strong_beacon_round: 0,
-        settled_strong_beacon: None,
-        chain_id: template.chain_id.clone(),
-        header: Some(header),
-        canonical_sys_ops: Vec::new(),
-        canonical_txs,
-        detached_witnesses: Some(witnesses),
-    };
+    let block = synthetic_block(&template, &pks[0], &selected);
 
     let cp = CompactProposal::from_block_and_store(&block, &store)
         .expect("64-batch wave-scheduled block with hoisted index-0 inline emergency must build CompactProposal");

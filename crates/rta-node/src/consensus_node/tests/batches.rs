@@ -155,10 +155,10 @@ fn wave_l1_4_primary_backup_silent_dedup_failover_ghost_batch_and_prebuilt_propo
         states[backup].lock().unwrap().submit_tx(tx1.clone());
         // Fetch traffic arrives more often than the flush interval.
         let store = states[primary].lock().unwrap().batch_store.clone();
-        let requester = store.lock().unwrap().requester.clone().unwrap();
+        let outbox = store.lock().unwrap().outbox.clone().unwrap();
         for _ in 0..16 {
-            requester.unbounded_send((
-                vec![],
+            outbox.unbounded_send((
+                Recipients::Some(vec![]),
                 MicroBatchWireMessage::RequestMicroBatch {
                     origin_validator_idx: primary as u16,
                     batch_digest: ByteArray::new([0xEE; 32]),

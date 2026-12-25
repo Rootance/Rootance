@@ -65,7 +65,11 @@ impl ConsensusState {
             }).ok()?;
         }
         let q1 = self.canonical_chain.qvsp_economics().is_some_and(|q| q.q1_active(next_height));
-        let selected_entries = scheduling::select_entries(&self.mempool, &mut budget, next, q1);
+        let selected_entries = {
+            let batches = self.batch_store.lock().unwrap();
+            let batch_of = |tx_id: &[u8; 32]| batches.batch_of(tx_id);
+            scheduling::select_entries(&self.mempool, &mut budget, next, q1, batch_of)
+        };
         let mut candidate_batch = Vec::with_capacity(selected_entries.len());
         let mut candidate_hints = Vec::with_capacity(selected_entries.len());
         for (tx, pv) in selected_entries {

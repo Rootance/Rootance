@@ -115,6 +115,8 @@ mod beacon;
 mod committer;
 pub use committer::*;
 mod finalization;
+mod gossip;
+pub use gossip::CERTIFICATE_FANOUT;
 mod landmark;
 pub use landmark::*;
 mod microbatch;
@@ -308,15 +310,16 @@ pub const MAX_MICRO_BATCH_SYSOPS: usize = 32;
 /// Soft wire-size cap of one [`MicroBatch`] (`256 KiB`, `RFC-004` §6.1).
 pub const MAX_MICRO_BATCH_BYTES: usize = 256 * 1024;
 
-/// Total memory ceiling of [`VerifiedBatchStore`] (`32 MiB`, `RFC-004` §8).
-pub const MAX_VERIFIED_BATCH_STORE_BYTES: usize = 32 * 1024 * 1024;
+/// Total memory ceiling of [`VerifiedBatchStore`] (`64 MiB`, `RFC-004` §8): enough for the
+/// transactions of a full mempool ([`MAX_MEMPOOL_TXS`]) with their post-quantum signatures.
+pub const MAX_VERIFIED_BATCH_STORE_BYTES: usize = 64 * 1024 * 1024;
 
-/// Per-validator batch retention cap in [`VerifiedBatchStore`] (`16` batches/validator, `RFC-004` §8).
-pub const MAX_BATCHES_PER_VALIDATOR: usize = 16;
+/// Least room that [`VerifiedBatchStore`] gives each validator: one full block.
+pub const MIN_BATCH_STORE_BYTES_PER_VALIDATOR: usize = 4 * 1024 * 1024;
 
-/// Hard upper bound on [`MicroBatchSliceRef`] references per [`CompactProposal`] (`128` slices,
-/// comfortably covering all `64` primary validators plus failover/pipelined waves in `< 7 KiB`).
-pub const MAX_COMPACT_PROPOSAL_BATCH_SLICES: usize = 128;
+/// Hard upper bound on [`MicroBatchSliceRef`] references per [`CompactProposal`]: one for each
+/// transaction, so that a block never has too many (`< 64 KiB`, and `~54 B` per batch usually).
+pub const MAX_COMPACT_PROPOSAL_BATCH_SLICES: usize = MAX_PROPOSAL_USER_TXS;
 
 /// Hard upper bound on unbatched inline tail transactions in a [`CompactProposal`] (`<= 16` txs).
 pub const MAX_COMPACT_PROPOSAL_INLINE_TXS: usize = 16;
@@ -330,8 +333,14 @@ pub const MICRO_BATCH_PRIMARY_WINDOW_MS: u64 = 50;
 /// Backup validator silent deduplication observation window (`250 ms`, `RFC-004` §6.1).
 pub const MICRO_BATCH_BACKUP_DEDUP_WINDOW_MS: u64 = 250;
 
+/// How long the batches of a [`CompactProposal`] may still arrive by themselves before we ask.
+pub const COMPACT_PROPOSAL_FETCH_GRACE_MS: u64 = 50;
+
 /// Retry interval for non-blocking missing `MicroBatch` pulls (`150 ms`, `RFC-004` §6.2).
 pub const COMPACT_PROPOSAL_FETCH_RETRY_MS: u64 = 150;
+
+/// Most missing batches pulled for one [`CompactProposal`]. With more, fetch the whole block.
+pub const MAX_PULLED_BATCHES: usize = 64;
 
 /// Global upper bound on concurrent [`CompactProposal`] assemblies awaiting missing micro-batches.
 pub const MAX_PENDING_BATCH_ASSEMBLIES: usize = 16;
@@ -2129,7 +2138,7 @@ impl Default for SimplexTimingConfig {
 /// `rta-validator`, `Sequential` in deterministic simulations, `RFC-002 §7.2`).
 #[allow(clippy::too_many_arguments)]
 pub fn start_simplex_engine_with_strategy<E, ST, B, SV, RV, SC, RC, SR, RR, SB>(
-    context: E,
+    mut context: E,
     partition: String,
     scheme: MlDsa65SimplexScheme,
     strategy: ST,
@@ -2157,6 +2166,7 @@ where
     let automaton = automaton
         .with_background(context.child("automaton"))
         .with_prebuild_worker(context.child("prebuild"));
+    let certs = (gossip::CertificateGossip::new(certs.0, &scheme, &mut context), certs.1);
     let cfg = simplex::Config {
         scheme,
         elector: RoundRobin::<Sha256>::default(),
