@@ -685,10 +685,9 @@ fn four_pillar_storage_engine_speculative_pipeline_proofs_and_cold_restart() {
             (page("?after=1"), vec![landmark(2)]),
         ] {
             let (_, _, body) = third.serve_l1_header_tlog(&path, true).await.unwrap();
-            assert_eq!(
-                cbor2::from_slice::<Vec<L1LandmarkRecord>>(&body).unwrap(),
-                expected
-            );
+            let page: rta_core::wire_codec::L1LandmarksPage = cbor2::from_slice(&body).unwrap();
+            assert_eq!(page.count, expected.len());
+            assert_eq!(page.landmarks, expected);
         }
         drop(third);
         let fourth = StorageEngine::open_simulation(context.child("store_run4"), "val-0")

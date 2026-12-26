@@ -130,6 +130,9 @@ fn test_http_acme_dacme_filters_by_dacme_attestor_pks_and_fails_closed() {
             while !stop.load(Ordering::Relaxed) {
                 match http01_listener.accept() {
                     Ok((mut conn, _)) => {
+                        // macOS sockets inherit the listener's non-blocking mode. Without this the
+                        // reply can precede the request and the close resets the connection.
+                        conn.set_nonblocking(false).unwrap();
                         let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut buf = [0u8; 1024];
                         let _ = conn.read(&mut buf);
@@ -363,6 +366,34 @@ fn test_http_acme_dacme_filters_by_dacme_attestor_pks_and_fails_closed() {
     }
     let mpk = shared_st.lock().unwrap().chain.vetkd_mpk.clone();
     let aid = *shared_st.lock().unwrap().accounts.keys().next().unwrap();
+
+    // An unusable `Accept` is refused before ICCSA registration or revocation settles a block.
+    let uri = format!("rta://{aid}/agent");
+    for (path, payload) in [
+        (
+            "/pki/iccsa/register",
+            serde_json::json!({ "identity_uri": uri, "spki_sha256_hex": "ab".repeat(32) }),
+        ),
+        ("/pki/iccsa/revoke", serde_json::json!({ "identity_uri": uri, "reason_code": 1 })),
+    ] {
+        let payload = payload.to_string();
+        let tip = || {
+            let st = shared_st.lock().unwrap();
+            (st.chain.height, st.chain.accounts[&aid].total_gas())
+        };
+        let before = tip();
+        let refused = http_req_headers(
+            "POST",
+            path,
+            &[("Accept", "text/plain")],
+            &sign_jws(path, Some(&kid), Some(&payload)),
+        );
+        assert_eq!(refused.0, 406, "{path}: {}", refused.2);
+        assert_eq!(tip(), before, "{path} settled a refused request");
+        let ok = http_req_headers("POST", path, &[], &sign_jws(path, Some(&kid), Some(&payload)));
+        assert_eq!(ok.0, 200, "{path}: {}", ok.2);
+        assert!(tip().0 > before.0);
+    }
     let chain_id = shared_st.lock().unwrap().chain.chain_id.clone();
     let scope = crate::pq_vetkd::vetkd_bind_chain_scope(&chain_id, "sys:vetkd::acme-gateway").unwrap();
     let ct = pq_vetkd_encrypt(&mpk, &scope, &format!("{}:k1", aid), b"hi", &mut rng);

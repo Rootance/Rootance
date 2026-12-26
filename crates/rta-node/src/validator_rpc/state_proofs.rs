@@ -1,5 +1,7 @@
 use super::*;
 
+/// The auth snapshot holds no rewards, votes or delegations, so those fields are omitted
+/// rather than reported as zero.
 fn account_state_to_view(
     a: &rta_core::chain_kernel::AccountState,
 ) -> rta_core::wire_codec::ChainAccountView {
@@ -18,7 +20,7 @@ fn account_state_to_view(
         stake_sheet: a.stake_sheet.clone(),
         unbond_unlock_unix_ms: a.unbond_unlock_unix_ms,
         delegated_uqtn: a.delegated_uqtn,
-        delegated_in_as_validator_uqtn: 0,
+        delegated_in_as_validator_uqtn: None,
         unbonding_uqtn: a.unbonding_uqtn,
         unbond_unlock_height: a.unbond_unlock_height,
         minted_gas: a.minted_gas,
@@ -31,8 +33,8 @@ fn account_state_to_view(
         pending_recovery: a.pending_recovery.clone(),
         recovery_frozen_until_unix_ms: a.recovery_frozen_until_unix_ms,
         reserve_rate_vote_uqtn: None,
-        pending_validator_rewards_uqtn: 0,
-        pending_signer_rewards_uqtn: 0,
+        pending_validator_rewards_uqtn: None,
+        pending_signer_rewards_uqtn: None,
         credential_count: creds.len(),
         credentials: creds,
         delegations: Vec::new(),

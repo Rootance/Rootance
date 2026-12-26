@@ -100,13 +100,13 @@ fn get(args: &[String], base_url: &str) -> Result<(), String> {
     } else {
         format!("{}/chain/randomness/latest", base_url)
     };
-    let (path, accept) = proof_request(path, args)?;
-    let r = http_request("GET", &path, None, Some(accept), &[])?;
+    let (path, fmt) = proof_request(path, args)?;
+    let r = http_request("GET", &path, None, Some(fmt.content_type()), &[])?;
     if r.status != 200 {
         return Err(format!(
             "beacon get failed HTTP {}: {}",
             r.status,
-            String::from_utf8_lossy(&r.body)
+            format_http_error_body(fmt, &r.body)
         ));
     }
     output_proof(&r.body, args)?;
@@ -134,7 +134,8 @@ fn verify(args: &[String]) -> Result<(), String> {
         &raw_proof,
         &owned_trust.verifier(),
         derive_arg,
-    )?;
+    )
+    .map_err(explain_unpinned)?;
     v.consensus_pk_pinned &= !owned_trust.unpinned_landmarks;
     let status = if v.consensus_pk_pinned {
         "VALID"
@@ -166,11 +167,7 @@ fn verify(args: &[String]) -> Result<(), String> {
         .unwrap()
     );
     if !v.consensus_pk_pinned && !allow_unpinned {
-        return Err(format!(
-            "BEACON_PROOF_UNPINNED: consensus key / validator set {} is not pinned. Re-run with --consensus-pk-digest {} (or --trusted-pk <file>) after confirming out of band, or pass --allow-unpinned for explicit TOFU.",
-            hex::encode(v.consensus_pk_digest),
-            hex::encode(v.consensus_pk_digest),
-        ));
+        return Err(explain_unpinned("BEACON_PROOF_UNPINNED".into()));
     }
     Ok(())
 }
@@ -201,11 +198,11 @@ fn tsa(args: &[String], base_url: &str) -> Result<(), String> {
         };
         submit_signed_tx_with_format(base_url, &chain_id, nonce, &kf, payload, fmt)?;
         // Poll GET /pki/tsa/timestamp/{digestHex} until the finalized block anchors it (`B11`).
-        let (poll_url, accept) =
+        let (poll_url, poll_fmt) =
             proof_request(format!("{base_url}/pki/tsa/timestamp/{digest_hex}"), args)?;
         let mut token_body: Option<Vec<u8>> = None;
         for _ in 0..30 {
-            let r = http_request("GET", &poll_url, None, Some(accept), &[])?;
+            let r = http_request("GET", &poll_url, None, Some(poll_fmt.content_type()), &[])?;
             if r.status == 200 {
                 token_body = Some(r.body);
                 break;
@@ -214,7 +211,7 @@ fn tsa(args: &[String], base_url: &str) -> Result<(), String> {
                 return Err(format!(
                     "beacon tsa poll failed HTTP {}: {}",
                     r.status,
-                    String::from_utf8_lossy(&r.body)
+                    format_http_error_body(poll_fmt, &r.body)
                 ));
             }
             std::thread::sleep(Duration::from_millis(500));
@@ -267,13 +264,13 @@ fn tsa_get(args: &[String], base_url: &str) -> Result<(), String> {
         return Err("beacon tsa-get requires --file <doc> or --digest-hex <64-hex>".into());
     };
     let url = format!("{}/pki/tsa/timestamp/{}", base_url, hex::encode(digest));
-    let (url, accept) = proof_request(url, args)?;
-    let r = http_request("GET", &url, None, Some(accept), &[])?;
+    let (url, fmt) = proof_request(url, args)?;
+    let r = http_request("GET", &url, None, Some(fmt.content_type()), &[])?;
     if r.status != 200 {
         return Err(format!(
             "beacon tsa-get failed HTTP {}: {}",
             r.status,
-            String::from_utf8_lossy(&r.body)
+            format_http_error_body(fmt, &r.body)
         ));
     }
     output_proof(&r.body, args)?;
@@ -305,7 +302,8 @@ pub(super) fn verify_tsa(args: &[String]) -> Result<(), String> {
         &raw_token,
         expected_digest.as_ref(),
         &owned_trust.verifier(),
-    )?;
+    )
+    .map_err(explain_unpinned)?;
     v.consensus_pk_pinned &= !owned_trust.unpinned_landmarks;
     let status = if v.consensus_pk_pinned {
         "VALID"
@@ -330,11 +328,7 @@ pub(super) fn verify_tsa(args: &[String]) -> Result<(), String> {
         .unwrap()
     );
     if !v.consensus_pk_pinned && !allow_unpinned {
-        return Err(format!(
-            "TSA_TOKEN_UNPINNED: consensus key / validator set {} is not pinned. Re-run with --consensus-pk-digest {} (or --trusted-pk <file>) after confirming out of band, or pass --allow-unpinned for explicit TOFU.",
-            hex::encode(v.consensus_pk_digest),
-            hex::encode(v.consensus_pk_digest),
-        ));
+        return Err(explain_unpinned("TSA_TOKEN_UNPINNED".into()));
     }
     Ok(())
 }

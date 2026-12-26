@@ -110,7 +110,7 @@ rta-cli tx unbond-l2 --key key.json --amount 1
 rta-cli tx redelegate --key key.json --validator "$FROM" --to-validator "$TO" --amount 1
 ```
 
-在 `stakeSheet` 查看各份额的截止时间。`tx claim` 领取可解锁份额，`tx claim-rewards` 提取已累积的整单位奖励。离线核对高度 1000 的父快照可用 `rta-cli stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001`。该命令只输出清单，不执行迁移。
+在 `stake_sheet` 查看各份额的截止时间。`tx claim` 领取可解锁份额，`tx claim-rewards` 提取已累积的整单位奖励。离线核对高度 1000 的父快照可用 `rta-cli stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001`。该命令只输出清单，不执行迁移。
 
 ### 既有账本的 G0 迁移
 

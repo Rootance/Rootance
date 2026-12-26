@@ -105,7 +105,7 @@ fn test_compact_cbor_keys_and_bstr_encoding_across_state_and_wire() {
     assert_eq!(tx_json_back, tx);
     let tx_wire_json = crate::wire_codec::WireFormat::Json.encode(&tx).unwrap();
     let tx_wire_val: serde_json::Value = serde_json::from_slice(&tx_wire_json).unwrap();
-    assert!(tx_wire_val["cose_sign1"].is_string());
+    assert!(tx_wire_val["signature"].is_string());
     let tx_wire_back: SignedPasskeyTx =
         crate::wire_codec::WireFormat::Json.decode(&tx_wire_json).unwrap();
     assert_eq!(tx_wire_back, tx);

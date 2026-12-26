@@ -157,13 +157,13 @@ dACME 的见证池共有 `n` 个节点，抽样数量为 `min(n, max(13, bft_quo
 
 1. **发送方 100% 离线零成本加密（`51.64 µs`，完全离线）**：只需本地持有 `MPK`，指定未来 Unix UTC 秒级时间戳（规范作用域 `"chain:<chain_id>|timelock-utc:<secs>"`，默认子身份 `"public"`）即可离线生成抗量子密文，无需注册链上账户或联网。
 2. **BFT 时钟严格看门（`HTTP 425 Too Early`）**：单机与多机路径统一以链上已终局 BFT 时钟（`last_block_timestamp_ms`）为准；在达到 `unlock_unix_secs * 1000` 之前，`GET /chain/timelock/utc/{secs}` 与 `POST /pki/vetkd/derive` 均严格拦截并返回 `425 Too Early` 及 `Retry-After` 倒计时响应头。
-3. **一次写死归档，全网 CDN 免费离线解密（纯格载荷 `26,880 B`）**：到点解锁后，首个使用 `--public-tpk` 触发提取的调用者（并发/重复提取自动去重）触发一次写死（write-once）链上归档 `PublicTimelockKeyRecord`（20-bit 偏移二进制 `PackedVetKdIdentityKeyV3` 纯格载荷 `26,880 B` 加紧凑 CBOR 元数据）至 `NS_BEACON`。此后全球读者访问 `GET /chain/timelock/utc/{secs}`（单机 JSON 响应带 `Cache-Control: public, max-age=60` + `Vary: Accept`，原始 CBOR `?format=cbor` 带 `Cache-Control: public, max-age=31536000, immutable`）即可 **`0 Gas` 免费**拿回解锁密钥并在本地以 **`59.36 µs`/条**的速度离线解密！
+3. **一次写死归档，全网 CDN 免费离线解密（纯格载荷 `26,880 B`）**：到点解锁后，首个使用 `--public-tpk` 触发提取的调用者（并发/重复提取自动去重）触发一次写死（write-once）链上归档 `PublicTimelockKeyRecord`（20-bit 偏移二进制 `PackedVetKdIdentityKeyV3` 纯格载荷 `26,880 B` 加紧凑 CBOR 元数据）至 `NS_BEACON`。此后全球读者访问 `GET /chain/timelock/utc/{secs}`（单机 JSON 响应带 `Cache-Control: public, max-age=60` + `Vary: Accept`，含状态证明的 CBOR 响应 `?format=cbor` 带 `Cache-Control: public, max-age=31536000, immutable`）即可 **`0 Gas` 免费**拿回解锁密钥并在本地以 **`59.36 µs`/条**的速度离线解密！
 
 离线加密与解密的耗时来自同一台 M1 Pro 上 64 字节消息的成对复测，使用已验证公钥及仓库 test 配置，报告 15 批均值的中位数。[实验方法和数据](research/pq-vetkd/README.md)
 
 ### 4.3 后量子可信时间戳服务（`AnchorTimestampDigest` / `POST /pki/tsa/timestamp`）
 
-传统 RFC 3161 时间戳中心依赖单一商业机构保管一把 RSA/ECDSA 私钥。Rootance 的原生后量子时间戳服务将任意合同、代码发布包或科研数据的 32 字节 `SHA3-256` 摘要写入 `NS_BEACON`（`TimestampAnchorRecord`）——单机通过 `POST /pki/tsa/timestamp`、多机通过签名 Passkey 交易 `AnchorTimestampDigest`（`rta-cli beacon tsa --multi-host`）及只读查询 `GET /pki/tsa/timestamp/{digestHex}`（`rta-cli beacon tsa-get`）提供。任何已认证账户重复 POST 同一摘要都会收到 `200 OK`、`alreadyAnchored: true` 和原提交人 `submitter` 的首份锚定证明，不再扣费。链上签名交易仍拒绝重复锚定（针对低熵文档建议使用加盐承诺 `SHA3-256(salt || document)` 防止暴力字典探测）。每张时间戳令牌**同时双向锁死时间窗口**：
+传统 RFC 3161 时间戳中心依赖单一商业机构保管一把 RSA/ECDSA 私钥。Rootance 的原生后量子时间戳服务将任意合同、代码发布包或科研数据的 32 字节 `SHA3-256` 摘要写入 `NS_BEACON`（`TimestampAnchorRecord`）——单机通过 `POST /pki/tsa/timestamp`、多机通过签名 Passkey 交易 `AnchorTimestampDigest`（`rta-cli beacon tsa --multi-host`）及只读查询 `GET /pki/tsa/timestamp/{digestHex}`（`rta-cli beacon tsa-get`）提供。任何已认证账户重复 POST 同一摘要都会收到 `200 OK`、`already_anchored: true` 和原提交人 `submitter` 的首份锚定证明，不再扣费。链上签名交易仍拒绝重复锚定（针对低熵文档建议使用加盐承诺 `SHA3-256(salt || document)` 防止暴力字典探测）。每张时间戳令牌**同时双向锁死时间窗口**：
 - **“不晚于区块时刻 $T$ 已存在（RFC 3161 上界语义）”**：`anchored_timestamp_unix_ms` 严格等于终局区块的 `timestamp_unix_ms`，由后量子共识法定人数（单机 `43/64` 或多机 `>= 2f+1` `ML-DSA-65` Simplex 证书）背书；
 - **“绝不可能在区块 $H$ 之前预先伪造”**：存证记录同时绑定该终局区块的 `(fast_beacon, latest_strong_beacon)`。
 
@@ -191,9 +191,9 @@ dACME 的见证池共有 `n` 个节点，抽样数量为 `min(n, max(13, bft_quo
 ./target/release/rta-cli keygen --alg mldsa65 --out /tmp/alice.json
 ./target/release/rta-cli faucet --key /tmp/alice.json --liquid 50 --bond 20 --pq-lock --gas 200
 # 注意：远程或生产环境必须从独立带外创世材料获取 `PK_PIN`（多机 Simplex 集群用 `--validator-set-digest`）！
-# `rta-cli beacon verify` 与 `verify timestamp-token` 缺省未钉扎公钥时返回 `"status": "UNPINNED"` 及非零退出码
-# （本地 TOFU 测试需显式传入 `--allow-unpinned`）。
-# CBOR 信标和时间戳证明缺少受信任的锚点时返回 SIMPLEX_PROOF_UNPINNED。
+# `rta-cli beacon verify` 与 `verify timestamp-token` 未钉扎公钥时以 `..._UNPINNED` 错误和非零退出码结束
+# （本地 TOFU 测试需显式传入 `--allow-unpinned`）。单机证明报 BEACON_PROOF_UNPINNED 或
+# TSA_TOKEN_UNPINNED，Simplex 证明报 SIMPLEX_PROOF_UNPINNED。
 # 间接终局跨越 Epoch 时，固定直签后继区块所属 Epoch 的验证者集合。
 PK_PIN=$(curl -s http://127.0.0.1:18880/chain/status | python3 -c 'import json,sys; print(json.load(sys.stdin)["consensusPkDigestHex"])')
 curl -s http://127.0.0.1:18880/pki/vetkd/mpk -o /tmp/mpk.json

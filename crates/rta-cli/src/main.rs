@@ -852,12 +852,28 @@ fn write_wire_file<T: Serialize>(
 
 fn format_http_error_body(fmt: WireFormat, body: &[u8]) -> String {
     if let Ok(err) = fmt.decode::<ApiError>(body) {
-        return err.error;
+        // Keep the detail, unlock time and retry hints when the server sent any.
+        if err == ApiError::new(err.error.clone()) {
+            return err.error;
+        }
+        if let Ok(v) = wire_codec::to_json_value(&err) {
+            return v.to_string();
+        }
     }
     if let Ok(v) = serde_json::from_slice::<Value>(body) {
         return v.to_string();
     }
     String::from_utf8_lossy(body).into_owned()
+}
+
+/// The verifiers reject a proof without a trust anchor. Tell the user how to supply one.
+fn explain_unpinned(e: String) -> String {
+    if !e.ends_with("_UNPINNED") {
+        return e;
+    }
+    format!(
+        "{e}: pass --consensus-pk-digest <64-hex> or --trusted-pk <file> obtained out of band (--wots-root <64-hex> for STARK proofs), or --allow-unpinned for explicit TOFU."
+    )
 }
 
 fn print_json_pretty<T: Serialize>(val: &T) -> Result<(), String> {
@@ -1466,30 +1482,6 @@ fn roster_to_pins(
     ))
 }
 
-#[allow(dead_code)]
-fn resolve_cli_pinned_consensus_digest(args: &[String]) -> Result<Option<[u8; 32]>, String> {
-    if let Some(pk_path) =
-        get_opt_checked(args, "--trusted-pk")?.or(get_opt_checked(args, "--validator-keys")?)
-    {
-        let raw = fs::read(&pk_path).map_err(|e| format!("read {}: {}", pk_path, e))?;
-        let (digest_opt, _, _) =
-            parse_trusted_roster_bytes(&raw).map_err(|e| format!("{pk_path}: {e}"))?;
-        if let Some(d) = digest_opt {
-            return Ok(Some(d));
-        }
-    }
-    if let Some(h) = get_opt_checked(args, "--consensus-pk-digest")?
-        .or(get_opt_checked(args, "--validator-set-digest")?)
-    {
-        let arr: [u8; 32] = hex::decode(h.trim())
-            .ok()
-            .and_then(|b| b.try_into().ok())
-            .ok_or("--consensus-pk-digest / --validator-set-digest must be 64 hex characters")?;
-        return Ok(Some(arr));
-    }
-    Ok(None)
-}
-
 #[derive(Default)]
 struct CliSimplexTrustOwned {
     allow_unpinned: bool,
@@ -1573,7 +1565,8 @@ fn decode_landmarks_wire(fmt: WireFormat, raw: &[u8]) -> Result<Vec<L1LandmarkRe
     fmt.decode::<Vec<L1LandmarkRecord>>(raw)
 }
 
-fn proof_request(mut path: String, args: &[String]) -> Result<(String, &'static str), String> {
+/// Returns the request URL and the format to ask for, which also decodes the reply.
+fn proof_request(mut path: String, args: &[String]) -> Result<(String, WireFormat), String> {
     let mut query = Vec::new();
     if let Some(id) = get_opt_checked(args, "--known-landmark")? {
         let id = id.parse::<u64>().map_err(|_| "invalid --known-landmark")?;
@@ -1590,7 +1583,7 @@ fn proof_request(mut path: String, args: &[String]) -> Result<(String, &'static 
         Some(ref p) => resolve_output_wire_format(args, p)?,
         None => cli_wire_format(args)?,
     };
-    Ok((path, fmt.content_type()))
+    Ok((path, fmt))
 }
 
 fn output_proof(body: &[u8], args: &[String]) -> Result<(), String> {
@@ -1703,16 +1696,16 @@ fn verify_cli_account_proof(args: &[String], base_url: &str) -> Result<Value, St
     } else {
         let id =
             expected.ok_or("verify account-proof requires --proof <file> or --id <22-b64url>")?;
-        let (url, accept) = proof_request(format!("{base_url}/chain/account/{id}/proof"), args)?;
-        let response = http_request("GET", &url, None, Some(accept), &[])?;
+        let (url, fmt) = proof_request(format!("{base_url}/chain/account/{id}/proof"), args)?;
+        let response = http_request("GET", &url, None, Some(fmt.content_type()), &[])?;
         if response.status != 200 {
             return Err(format!(
                 "proof fetch failed (HTTP {}): {}",
                 response.status,
-                String::from_utf8_lossy(&response.body)
+                format_http_error_body(fmt, &response.body)
             ));
         }
-        (cli_wire_format(args)?, response.body)
+        (fmt, response.body)
     };
     let owned = load_cli_simplex_trust_bundle(args)?;
     let trust = owned.verifier();

@@ -208,7 +208,7 @@ sequenceDiagram
 在启动多节点集群（或运行 `python3 -B scripts/e2e_threshold_nodes.py`）并产生首个 30 槽地标后，你可以直接用零外部依赖的 `rta-cli` 体验先同步一次地标锚点、随后以 **不到 `1 KB`、`0` 个公钥签名** 离线核验随机信标与文件可信时间戳：
 
 ```bash
-# 1. 拉取当前验证者名单（或记录 32 字节 WOTS 锚点 wots_validator_set_root_hex）
+# 1. 拉取当前验证者名单（或记录 32 字节 WOTS 锚点 wots_validator_set_root）
 curl -s http://127.0.0.1:18880/chain/validators > /tmp/validators.json
 
 # 2. 分页同步并密码学核验链上永久地标，保存为极简本地可信地标锚点缓存

@@ -160,7 +160,7 @@ fips204 = "0.5"
 sha2 = "0.11"
 ```
 
-Use `GET /chain/account/{id}` to look up the spendable balance and nonce. Standalone returns `totalGas` and `txNonce`. Simplex returns `total_gas` and `tx_nonce`. Verify the [account proof](api-reference.md#multi-host-account-certificate-and-state-proofs) at `GET /chain/account/{id}/proof` before relying on the values. With no outstanding transactions, the next nonce is the verified account nonce plus one.
+Use `GET /chain/account/{id}` to look up the spendable balance and nonce. Both deployments return `total_gas` and `tx_nonce`. Verify the [account proof](api-reference.md#isomorphic-account-certificate-and-state-proofs-accountproofresponse-certproofresponse-stateproofenvelope) at `GET /chain/account/{id}/proof` before relying on the values. With no outstanding transactions, the next nonce is the verified account nonce plus one.
 
 Keep your signing implementation separate. The example uses `fips204` for a temporary key. Use your account’s registered signer and require approval for the precise chain, target, action and spending cap.
 

@@ -110,7 +110,7 @@ rta-cli tx unbond-l2 --key key.json --amount 1
 rta-cli tx redelegate --key key.json --validator "$FROM" --to-validator "$TO" --amount 1
 ```
 
-Inspect `stakeSheet` for individual deadlines. `tx claim` releases eligible tranches and `tx claim-rewards` pays accrued whole units. For an offline review of a height-1000 parent, `rta-cli stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001` prints a reconciliation without applying the plan.
+Inspect `stake_sheet` for individual deadlines. `tx claim` releases eligible tranches and `tx claim-rewards` pays accrued whole units. For an offline review of a height-1000 parent, `rta-cli stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001` prints a reconciliation without applying the plan.
 
 ### Existing ledger G0 cutover
 

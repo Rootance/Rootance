@@ -114,16 +114,16 @@ fn account_tsa_and_beacon_fetch_use_the_same_proof_options() {
         "/pki/tsa/timestamp/00",
         "/chain/randomness/12",
     ] {
-        let (url, accept) = proof_request(path.into(), &args).unwrap();
+        let (url, fmt) = proof_request(path.into(), &args).unwrap();
         assert_eq!(url, format!("{path}?known_landmark=7&omit_pks=1"));
-        assert_eq!(accept, "application/cbor");
+        assert_eq!(fmt, WireFormat::Cbor);
     }
 
     // Extension inference on `--out *.cbor` must also negotiate `application/cbor`
     // and reject conflicting explicit `--format json`.
     let inferred = ["--out", "/tmp/proof.cbor"].map(String::from);
-    let (_, accept_inferred) = proof_request("/chain/randomness/latest".into(), &inferred).unwrap();
-    assert_eq!(accept_inferred, "application/cbor");
+    let (_, inferred_fmt) = proof_request("/chain/randomness/latest".into(), &inferred).unwrap();
+    assert_eq!(inferred_fmt, WireFormat::Cbor);
     let conflict = ["--format", "json", "--out", "/tmp/proof.cbor"].map(String::from);
     assert!(proof_request("/chain/randomness/latest".into(), &conflict).is_err());
 }
@@ -343,6 +343,27 @@ fn verify_account_proof_offline_authenticates_all_simplex_tiers() {
     let compact = cbor2::to_canonical_vec(&env).unwrap();
     assert!(compact.len() < 1024);
     fs::write(&file, compact).unwrap();
+
+    // A pinned digest must reject a STARK proof made by some other validator set.
+    let stark = AccountProofResponse {
+        account_id: id,
+        exists: true,
+        account_state_hash: None,
+        account: None,
+        proof: StateProofEnvelope::Simplex(SimplexStateProofCbor {
+            auth: SimplexProofAuthCbor::Stark {
+                landmark: Box::new(lm.clone()),
+                inclusion_proof: vec![].into(),
+            },
+            ..env.clone()
+        }),
+    };
+    assert!(!stark.verify_existing(Some(&id), None).unwrap().consensus_pk_pinned);
+    assert_eq!(
+        stark.verify_existing(Some(&id), Some(&[7; 32])).unwrap_err(),
+        "SIMPLEX_PROOF_UNPINNED"
+    );
+
     assert!(verify(&[]).is_err());
     check(verify(&["--landmarks", landmarks.to_str().unwrap()]).unwrap());
     check(verify(&["--landmarks", landmarks_json.to_str().unwrap()]).unwrap());
@@ -717,4 +738,24 @@ fn verify_vetkd_key_accepts_wots_root_landmarks_and_reports_retired_k0() {
     assert!(verify_cli_vetkd_key(&allow_flag, "http://127.0.0.1:9").is_err());
 
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cli_errors_keep_the_server_details_and_explain_missing_pins() {
+    let plain = WireFormat::Cbor.encode(&ApiError::new("NOPE")).unwrap();
+    assert_eq!(format_http_error_body(WireFormat::Cbor, &plain), "NOPE");
+    let locked = ApiError {
+        retry_after_secs: Some(9),
+        unlock_unix_secs: Some(1_800_000_000),
+        ..ApiError::new("TIMELOCK_LOCKED")
+    };
+    for fmt in [WireFormat::Json, WireFormat::Cbor] {
+        let text = format_http_error_body(fmt, &fmt.encode(&locked).unwrap());
+        for part in ["TIMELOCK_LOCKED", "1800000000", "\"retry_after_secs\":9"] {
+            assert!(text.contains(part), "{text}");
+        }
+    }
+    let hint = explain_unpinned("BEACON_PROOF_UNPINNED".into());
+    assert!(hint.starts_with("BEACON_PROOF_UNPINNED: ") && hint.contains("--consensus-pk-digest"));
+    assert_eq!(explain_unpinned("BEACON_PROOF_INVALID".into()), "BEACON_PROOF_INVALID");
 }

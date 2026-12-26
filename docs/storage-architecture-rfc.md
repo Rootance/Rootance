@@ -145,7 +145,7 @@ Before opening storage, validators check the directory marker. It binds the prot
 
 ## 7. Verifiable RPC Endpoints & Production Tuning
 
-`rta-validator` exposes `--page-cache-mb <MB>` (default `256` = `16 KiB × 16,384` SLRU pages), `--archive-mode` (`ImmutableArchive`), and `--threads <N>` (`commonware_parallel::Rayon` worker threads + `StateDb` `init_concurrency`), and serves **self-verifying** proof bundles (`proof_format: "qmdb-current-v8"`, carrying `anchor_height`, `block_summary`, `certified_digest_hex`, `certificate_hex`, and `simplex_block_cbor_hex`) over HTTP in `validator_rpc.rs` (proxied with automatic failover by stateless `rta-gateway` under `/chain/*`):
+`rta-validator` exposes `--page-cache-mb <MB>` (default `256` = `16 KiB × 16,384` SLRU pages), `--archive-mode` (`ImmutableArchive`), and `--threads <N>` (`commonware_parallel::Rayon` worker threads + `StateDb` `init_concurrency`), and serves **self-verifying** proof bundles over HTTP (`StateProofEnvelope` for accounts, certificates and state entries; MMB responses carry `anchor_height`, `block_summary`, `certified_digest`, `certificate` and `simplex_block`) in `validator_rpc.rs` (proxied with automatic failover by stateless `rta-gateway` under `/chain/*`):
 
 - `GET /rpc/account/{id}/proof` (gateway: `/chain/account/{id}/proof`): Self-verifying `StateDb` `KeyValueProof` (with decoded account state) or `ExclusionProof`.
 - `GET /rpc/cert/{smt_key_hex}/proof` (gateway: `/chain/cert/{smt_key_hex}/proof`): Self-verifying `StateDb` `KeyValueProof` (`"status": "active" | "revoked"`) or `ExclusionProof` (`"status": "never_issued"`).

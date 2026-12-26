@@ -235,13 +235,13 @@ flowchart LR
 - **身份与认证**：`account_id`（`AccountId`）、`credentials`（`BTreeMap<cred_id, PasskeyCredential>`）、`pq_lock`（`bool`，不可逆量子棘轮，开启后同时在 L1 交易与 ACME 网关永久禁止 `ES256`）、`key_epoch`（`u64`）、`tx_nonce`（`u64`）、`guardian_account`（`Option<AccountId>`，非自身、非保留区）。
 - **四态资金、分层质押与 `RANDAO` 状态（`1 QTN = 1_000_000 uQTN`）**：`liquid_uqtn`、`locked_bond_uqtn`、`delegated_uqtn`、`unbonding_uqtn` + `unbond_unlock_unix_ms`（CBOR key `26`，按 BFT 物理时钟强制执行的解锁毫秒时间戳；无墙钟快照回退 `unbond_unlock_height`）、`is_l2_signer: bool`（CBOR key `14`：L1 验证与委托解押冷却期 **14 天**，L2 门限-HSM 签名者自质押解押冷却期 **28 天**），以及提案者无状态种子 `RANDAO` 字段 `randao_nonce: u64`（key `24`）+ `randao_commit: [u8; 32]`（key `25`）。
 - **纯 BME 单跳 `Gas`**：`minted_gas: u64`（可转 1 次，由 `BurnQtnForGas` 100% 永久销毁 `QTN` 铸入）与 `received_gas: u64`（0 跳、仅可消费，由 `TransferGas` 转入；消费时**优先**于 `minted_gas`）。所有账户权利平等；质押**不**赠送免费 `Gas`。
-- [QVSP](qvsp.zh-CN.md) 的 `locked_storage_gas` 使用键 27，零值省略。此余额不可消费或转赠，解锁时只退回 `received_gas`。账户查询的 `totalGas` 仅含可用余额。
+- [QVSP](qvsp.zh-CN.md) 的 `locked_storage_gas` 使用键 27，零值省略。此余额不可消费或转赠，解锁时只退回 `received_gas`。账户查询的 `total_gas` 仅含可用余额。
 - [PQ-II](qvsp-reference.zh-CN.md#pq-ii-设备登录与恢复)为守护策略、未决换钥和否决冻结截止时间保留键 28–30。单一守护人与策略互斥。绑定 RP 的注册使用覆盖注册持有证明挑战的 Q4 断言。增添和恢复混合凭证都须出示两份签名。恢复后 16 字节账户 ID 不变。ACME JWS 仅接受未绑定 RP 的凭证。
 - [分源质押](qvsp-reference.zh-CN.md#分源质押)增加可选账户键 31，分别记录 L1 和 L2 本金、转出与转入委托、日期、解绑槽和两池分红游标。旧余额字段是可核对的投影。16 字节账户 ID 及其派生规则不变。 待封存的系统操作可在表内键 12 保存原验证者权重和剩余新增本金，执行块按父权重结算并清除此项。
 - [团队投票](qvsp-reference.zh-CN.md#团队透明投票)使用账户键 32 记录 `locked_governance_gas`，零值省略。非零时在账户摘要中追加 `QTN-GOV-LOCK-V1|` 和 8 字节大端金额。提案押金与键 27 的存储锁定额分账。退还时计入提案人可消费、不可转出的 `received_gas`。
 - 团队安装时可用权限位 16 和至少 72 小时延迟开启[凭证交割](qvsp-reference.zh-CN.md#协议治理)。票据绑定账户密钥纪元。每把新钥均需证明持有，交割保留 PQ 锁，替换整套凭证并立即使同块预验证缓存失效。
 - [密封投票](qvsp-reference.zh-CN.md#密封投票)提案人的治理锁定额还包含一笔具名公共提取的 50 Gas。成功入队只收取一次，未动用的部分在预约结束时退入原提案人的接收 Gas。
-- **质押奖励**在旧规则下按户记入 `REWARD`。G0 后该行保留旧账未领额，新增收益由质押表游标与 `GLOBAL` 指数共同确定。`GET /chain/account/{id}` 的 `pendingStakingRewards` 返回合并后的可领整单位（`validatorUqtn`、`signerUqtn`）。使用 `ClaimStakingRewards` 提取。
+- **质押奖励**在旧规则下按户记入 `REWARD`。G0 后该行保留旧账未领额，新增收益由质押表游标与 `GLOBAL` 指数共同确定。单机节点的 `GET /chain/account/{id}` 用 `pending_validator_rewards_uqtn` 和 `pending_signer_rewards_uqtn` 返回合并后的可领整单位。使用 `ClaimStakingRewards` 提取。
 - `derivation_nonce` 仅在开户时一次性校验，不常驻热状态 `AccountState`。
 
 ### 5.2 网关 `AcmeAccountMeta`（链下协议视图）

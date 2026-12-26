@@ -192,7 +192,7 @@ sequenceDiagram
 ### 5.2 Verify `< 1 KB` 0-Signature Landmark Proofs with `rta-cli`
 
 ```bash
-# 1. Fetch the active validator roster (or record its 32-byte wots_validator_set_root_hex)
+# 1. Fetch the active validator roster (or record its 32-byte wots_validator_set_root)
 curl -s http://127.0.0.1:18880/chain/validators > /tmp/validators.json
 
 # 2. Page through and cryptographically verify permanent L1 Landmarks into a compact local cache

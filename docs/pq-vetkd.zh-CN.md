@@ -72,7 +72,7 @@ rta-cli vetkd recover-key --mpk mpk.json --tsk tsk.json --delivery delivery.json
 | **`AccountPrivate`（账户私有域）** | `"chain:<chain_id>\|self:<AccountId>"` + `sub_identity` | 任何持有 `MPK` 的离线客户端（通常是用户自己的多台设备） | **仅限账户主人 `owner`**（凭 Passkey `COSE_Sign1` 签名授权；支持守护人社交恢复后找回） | Passkey 可恢复的加密云盘、跨设备端到端加密数据库密钥、确定性应用子密钥 |
 | **`VerifiedDomain`（已核验域名 / 智能体域）** | `"chain:<chain_id>\|dacme:<identity_uri>"` | 任何持有 `MPK`、知道目标域名或智能体 URI 的发送方 | **仅限通过 `dACME` 多视角 DNS / `IdentityRegistry` 证明拥有该域名或 URI 控制权的账户** | 在服务器或 AI 智能体（`agent://...`、`https://...`）首次启动前向其安全投递启动机密 |
 | **`TimeLock`（区块高度时间锁域）** | `"chain:<chain_id>\|timelock:<unlock_height>"` + `sub_identity` | 任何持有 `MPK` 的离线发送方 | 在 `height < unlock_height` 前**全宇宙无人可提取**；到达高度后**任何人均可免许可提取** | 按区块高度解锁的密封竞价、定时披露、失联开关 |
-| **`TimeLockUnixSec`（UTC 物理时间锁域）** | `"chain:<chain_id>\|timelock-utc:<secs>"`（默认子身份 `"public"`） | 任何持有 `MPK` 的离线发送方（指向任意未来 Unix UTC 秒级时间戳，完全离线） | 在 BFT 终局时钟达到 `unlock_unix_secs * 1000` 前返回 `HTTP 425 Too Early`；到点后**任何人可免许可提取**（首次 `--public-tpk` 提取一次写死归档入 `NS_BEACON`，纯格载荷 `26,880 B`；`GET /chain/timelock/utc/{secs}` 返回 JSON 带 `Cache-Control: public, max-age=60` + `Vary: Accept`，原始 CBOR `?format=cbor` 带 `Cache-Control: public, max-age=31536000, immutable`） | 后量子 `tlock`、定时安全漏洞/新闻解禁、密封治理投票、UTC 定时揭盲 |
+| **`TimeLockUnixSec`（UTC 物理时间锁域）** | `"chain:<chain_id>\|timelock-utc:<secs>"`（默认子身份 `"public"`） | 任何持有 `MPK` 的离线发送方（指向任意未来 Unix UTC 秒级时间戳，完全离线） | 在 BFT 终局时钟达到 `unlock_unix_secs * 1000` 前返回 `HTTP 425 Too Early`；到点后**任何人可免许可提取**（首次 `--public-tpk` 提取一次写死归档入 `NS_BEACON`，纯格载荷 `26,880 B`；`GET /chain/timelock/utc/{secs}` 返回 JSON 带 `Cache-Control: public, max-age=60` + `Vary: Accept`，含状态证明的 CBOR `?format=cbor` 带 `Cache-Control: public, max-age=31536000, immutable`） | 后量子 `tlock`、定时安全漏洞/新闻解禁、密封治理投票、UTC 定时揭盲 |
 | **`AppStateGuarded`** | `chain:<chain_id>\|app:self:<AccountId>:<slug>:<instance>:<policy>` | 持有已验证活跃身份主钥公钥的发送方 | 经[QVSP](qvsp-reference.zh-CN.md#条件密钥派生)读取守卫授权的申请人，限 Simplex 私有传输 | 团队文档 |
 | **`BeaconRound`（共识强信标保留域）** | `"chain:<chain_id>\|beacon-round:<round>"`（默认子身份 `"seed"`） | 已认证 L1 验证者（`beacon_l1_validators`，质押 `>= 10 QTN`）向 `NS_BEACON_BUF` 提交加密 32 B 随机熵种子 | **仅限共识内核自动触发（`0 Gas`）**，采用确定性公开传输密钥对 `tpk_pub`（`derive_public_transport_keypair`）；外部用户交易直接拒绝（`VETKD_RESERVED_BEACON_SCOPE`） | 跨签名子集结果恒定一致的后量子强随机信标（`StrongBeacon`） |
 
@@ -268,23 +268,23 @@ cargo run --release -p rta-cli -- vetkd decrypt \
 
 # 6. 后量子公共 UTC 时间锁（纯 CBOR `--format cbor` + `0x51` 类型化 `--envelope` 示例）
 curl -s -H "Accept: application/cbor" http://127.0.0.1:18880/pki/vetkd/mpk -o /tmp/mpk.cbor
-cargo run --release -p rta-cli -- --format cbor keygen --alg mldsa65 --out /tmp/alice.cbor
-cargo run --release -p rta-cli -- --format cbor faucet --key /tmp/alice.cbor --liquid 50 --bond 20 --pq-lock --gas 200
+cargo run --release -p rta-cli -- keygen --format cbor --alg mldsa65 --out /tmp/alice.cbor
+cargo run --release -p rta-cli -- faucet --format cbor --key /tmp/alice.cbor --liquid 50 --bond 20 --pq-lock --gas 200
 UNLOCK_UTC=$(($(date +%s) + 2))
-cargo run --release -p rta-cli -- --format cbor vetkd timelock-encrypt \
+cargo run --release -p rta-cli -- vetkd timelock-encrypt --format cbor \
   --mpk /tmp/mpk.cbor \
   --chain-id qtn-sovereign-devnet-5 \
   --unlock-utc "$UNLOCK_UTC" \
   --message "定时解禁的后量子安全公告！" \
   --envelope --out /tmp/timelock_ct.cbor
 sleep 3
-cargo run --release -p rta-cli -- --format cbor vetkd extract-key \
+cargo run --release -p rta-cli -- vetkd extract-key --format cbor \
   --key /tmp/alice.cbor \
   --mpk /tmp/mpk.cbor \
   --scope-timelock-utc "$UNLOCK_UTC" \
   --public-tpk \
   --out /tmp/timelock_sk.cbor
-cargo run --release -p rta-cli -- --format cbor vetkd timelock-decrypt \
+cargo run --release -p rta-cli -- vetkd timelock-decrypt --format cbor \
   --mpk /tmp/mpk.cbor \
   --chain-id qtn-sovereign-devnet-5 --ct /tmp/timelock_ct.cbor
 ```

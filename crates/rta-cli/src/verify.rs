@@ -29,13 +29,10 @@ pub(super) fn run(args: &[String], base_url: &str) -> Result<(), String> {
             mtc::verify(args, base_url)?;
         }
         "account-proof" => {
-            let report = verify_cli_account_proof(args, base_url)?;
+            let report = verify_cli_account_proof(args, base_url).map_err(explain_unpinned)?;
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
             if report["consensusKeyPinned"] != true && !has_flag(args, "--allow-unpinned") {
-                let digest = report["consensusPkDigestHex"].as_str().unwrap_or_default();
-                return Err(format!(
-                    "ACCOUNT_PROOF_UNPINNED: consensus key / validator set {digest} is not pinned. Re-run with --consensus-pk-digest {digest} (or --trusted-pk <file>) after confirming out of band, or pass --allow-unpinned for explicit TOFU.",
-                ));
+                return Err(explain_unpinned("ACCOUNT_PROOF_UNPINNED".into()));
             }
         }
         "timestamp-token" => {

@@ -129,9 +129,8 @@ pub(super) fn run(args: &[String], base_url: &str) -> Result<(), String> {
     if !(1..1 << 56).contains(&id) {
         return Err("invalid call id".into());
     }
-    let fmt = cli_wire_format(args)?;
-    let (url, accept) = proof_request(format!("{base_url}/chain/threshold/{id}"), args)?;
-    let response = http_until("GET", &url, None, Some(accept), &[], deadline)?;
+    let (url, fmt) = proof_request(format!("{base_url}/chain/threshold/{id}"), args)?;
+    let response = http_until("GET", &url, None, Some(fmt.content_type()), &[], deadline)?;
     if !matches!(response.status, 200 | 202) {
         return Err(format!(
             "threshold HTTP {}: {}",

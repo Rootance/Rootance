@@ -160,7 +160,7 @@ fips204 = "0.5"
 sha2 = "0.11"
 ```
 
-用 `GET /chain/account/{id}` 查询余额和交易序号。单机网关返回的字段为 `totalGas` 和 `txNonce`，Simplex 返回 `total_gas` 和 `tx_nonce`。使用前请验证 `GET /chain/account/{id}/proof` 返回的[账户证明](api-reference.md#multi-host-account-certificate-and-state-proofs)。没有在途交易时，下一个 nonce 等于已验证的账户交易序号加一。
+用 `GET /chain/account/{id}` 查询余额和交易序号。单机和多机部署都返回 `total_gas` 和 `tx_nonce`。使用前请验证 `GET /chain/account/{id}/proof` 返回的[账户证明](api-reference.md#isomorphic-account-certificate-and-state-proofs-accountproofresponse-certproofresponse-stateproofenvelope)。没有在途交易时，下一个 nonce 等于已验证的账户交易序号加一。
 
 签名逻辑应当独立管理。示例通过 `fips204` 生成临时密钥。真实应用应接入账户已登记的签名器，授权前确认链 ID、目标集合、动作和扣款上限。
 

@@ -282,7 +282,7 @@ Stop other tests before running the independent DKG example. Select one slot per
 ./target/release/rta-cli threshold status --call-id 1 --url http://127.0.0.1:8443
 ```
 
-Use the address of `rta-gateway`. The default marks the response as unverified. Add `--chain-id ID --validator-keys keys.json` with a locally pinned JSON array of hexadecimal keys. The sibling `rta-validator` verifies finality and inclusion at that height. Historical inclusion provides no freshness guarantee. HTTP 202 records admission only. Obtain the assigned ID from the finalized order and verify the receipt proof before use.
+Use the address of `rta-gateway`. The default marks the response as unverified. Add `--chain-id ID --validator-keys keys.json` with a locally pinned validator roster. `rta-cli` then verifies finality and inclusion at that height in-process. Historical inclusion provides no freshness guarantee. HTTP 202 records admission only. Obtain the assigned ID from the finalized order and verify the receipt proof before use.
 
 ## Measurements and release gates
 

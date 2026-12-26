@@ -1634,7 +1634,7 @@ impl AccountProofResponse {
         pinned_consensus_pk_digest: Option<&Hash256>,
     ) -> Result<VerifiedAccountProof, String> {
         let trust = SimplexVerifierTrust {
-            allow_unpinned: true,
+            allow_unpinned: pinned_consensus_pk_digest.is_none(),
             pinned_validator_set_digest: pinned_consensus_pk_digest,
             ..Default::default()
         };
@@ -1740,8 +1740,10 @@ pub struct StandaloneBeaconProof {
     pub height: u64,
     #[cbor(key = 4)]
     pub timestamp_unix_ms: u64,
+    /// Absent for `"round"`, whose record commits to no `FastBeacon`.
     #[cbor(key = 5)]
-    pub fast_beacon: ByteArray<32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_beacon: Option<ByteArray<32>>,
     #[cbor(key = 6)]
     pub strong_beacon_included: bool,
     #[cbor(key = 7)]
@@ -1809,7 +1811,9 @@ impl StandaloneBeaconProof {
             min_contributors,
         ) = match self.beacon_kind.as_str() {
             "latest" => {
-                let fast = *self.fast_beacon;
+                let fast = *self
+                    .fast_beacon
+                    .ok_or("BEACON_PROOF_MALFORMED: missing fast_beacon")?;
                 let strong = *self
                     .latest_strong_beacon
                     .ok_or("BEACON_PROOF_MALFORMED: missing latest_strong_beacon")?;
@@ -1863,7 +1867,9 @@ impl StandaloneBeaconProof {
                 )
             }
             "height" => {
-                let fast = *self.fast_beacon;
+                let fast = *self
+                    .fast_beacon
+                    .ok_or("BEACON_PROOF_MALFORMED: missing fast_beacon")?;
                 if self.height != block_height
                     || self.timestamp_unix_ms != block_ts_ms
                     || !ct_eq_bytes(&fast, &block_entropy)

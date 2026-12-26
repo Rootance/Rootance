@@ -72,7 +72,7 @@ Suppose you are building an encrypted cloud vault, an autonomous AI agent secret
 | **`AccountPrivate`** | `"chain:<chain_id>\|self:<AccountId>"` + `sub_identity` | Anyone offline with `MPK` (usually the account owner across devices) | **Only `owner`**, proven via a Passkey (`COSE_Sign1`) or account transaction (including after guardian social recovery) | Passkey-recoverable app vaults, cross-device E2EE database keys, deterministic agent sub-keys |
 | **`VerifiedDomain`** | `"chain:<chain_id>\|dacme:<identity_uri>"` | Anyone offline with `MPK` knowing the target domain or agent URI | **Only the account proving live `dACME` DNS / `IdentityRegistry` ownership** of that domain or URI | Bootstrapping secrets to a server or AI agent (`agent://...`, `https://...`) before its first boot |
 | **`TimeLock`** | `"chain:<chain_id>\|timelock:<unlock_height>"` + `sub_identity` | Anyone offline with `MPK` | **Nobody** before `height < unlock_height`; **anyone permissionlessly** once `height >= unlock_height` | Height-locked sealed-bid auctions, scheduled disclosures, dead-man switches |
-| **`TimeLockUnixSec`** | `"chain:<chain_id>\|timelock-utc:<secs>"` (default sub-identity `"public"`) | Anyone offline with `MPK` for any future Unix UTC timestamp (`0 Gas`) | **Nobody** before BFT finalized clock reaches `unlock_unix_secs * 1000` (`HTTP 425 Too Early`); **anyone permissionlessly** thereafter (first `--public-tpk` extraction writes once into `NS_BEACON` as a `26,880 B` 20-bit packed lattice payload; `GET /chain/timelock/utc/{secs}` serves JSON with `Cache-Control: public, max-age=60` + `Vary: Accept`, and raw CBOR `?format=cbor` with `Cache-Control: public, max-age=31536000, immutable`) | Post-quantum `tlock`, embargoed CVE/press releases, sealed governance ballots, UTC-scheduled decryption |
+| **`TimeLockUnixSec`** | `"chain:<chain_id>\|timelock-utc:<secs>"` (default sub-identity `"public"`) | Anyone offline with `MPK` for any future Unix UTC timestamp (`0 Gas`) | **Nobody** before BFT finalized clock reaches `unlock_unix_secs * 1000` (`HTTP 425 Too Early`); **anyone permissionlessly** thereafter (first `--public-tpk` extraction writes once into `NS_BEACON` as a `26,880 B` 20-bit packed lattice payload; `GET /chain/timelock/utc/{secs}` serves JSON with `Cache-Control: public, max-age=60` + `Vary: Accept`, and CBOR `?format=cbor` that carries the state proof with `Cache-Control: public, max-age=31536000, immutable`) | Post-quantum `tlock`, embargoed CVE/press releases, sealed governance ballots, UTC-scheduled decryption |
 | **`AppStateGuarded`** | `chain:<chain_id>\|app:self:<AccountId>:<slug>:<instance>:<policy>` | Senders with the verified active identity MPK | Callers authorized by the [QVSP read guard](qvsp-reference.md#guarded-key-extraction) using Simplex and private transport | Team documents |
 | **`BeaconRound`** | `"chain:<chain_id>\|beacon-round:<round>"` (default sub-identity `"seed"`) | Certified L1 validators (`beacon_l1_validators`, `>= 10 QTN` bond) submitting encrypted 32 B entropy seeds to `NS_BEACON_BUF` | **Consensus-only (`0 Gas` automatic syscall)** using deterministic public transport keypair `tpk_pub` (`derive_public_transport_keypair`); direct user transactions are rejected (`VETKD_RESERVED_BEACON_SCOPE`) | Subset-invariant post-quantum randomness beacon (`StrongBeacon`) |
 
@@ -268,23 +268,23 @@ cargo run --release -p rta-cli -- vetkd decrypt \
 
 # 6. Post-Quantum UTC Public Timelock (pure CBOR `--format cbor` + `0x51` typed `--envelope` example)
 curl -s -H "Accept: application/cbor" http://127.0.0.1:18880/pki/vetkd/mpk -o /tmp/mpk.cbor
-cargo run --release -p rta-cli -- --format cbor keygen --alg mldsa65 --out /tmp/alice.cbor
-cargo run --release -p rta-cli -- --format cbor faucet --key /tmp/alice.cbor --liquid 50 --bond 20 --pq-lock --gas 200
+cargo run --release -p rta-cli -- keygen --format cbor --alg mldsa65 --out /tmp/alice.cbor
+cargo run --release -p rta-cli -- faucet --format cbor --key /tmp/alice.cbor --liquid 50 --bond 20 --pq-lock --gas 200
 UNLOCK_UTC=$(($(date +%s) + 2))
-cargo run --release -p rta-cli -- --format cbor vetkd timelock-encrypt \
+cargo run --release -p rta-cli -- vetkd timelock-encrypt --format cbor \
   --mpk /tmp/mpk.cbor \
   --chain-id qtn-sovereign-devnet-5 \
   --unlock-utc "$UNLOCK_UTC" \
   --message "Embargoed post-quantum advisory!" \
   --envelope --out /tmp/timelock_ct.cbor
 sleep 3
-cargo run --release -p rta-cli -- --format cbor vetkd extract-key \
+cargo run --release -p rta-cli -- vetkd extract-key --format cbor \
   --key /tmp/alice.cbor \
   --mpk /tmp/mpk.cbor \
   --scope-timelock-utc "$UNLOCK_UTC" \
   --public-tpk \
   --out /tmp/timelock_sk.cbor
-cargo run --release -p rta-cli -- --format cbor vetkd timelock-decrypt \
+cargo run --release -p rta-cli -- vetkd timelock-decrypt --format cbor \
   --mpk /tmp/mpk.cbor \
   --chain-id qtn-sovereign-devnet-5 --ct /tmp/timelock_ct.cbor
 ```

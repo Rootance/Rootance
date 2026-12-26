@@ -434,9 +434,9 @@ fn extract_key(args: &[String], base_url: &str) -> Result<(), String> {
     let sk_cbor_len = if out_fmt == WireFormat::Cbor {
         sk_bytes.len()
     } else if use_public_tpk || has_flag(args, "--compact") {
-        sk_id.to_compact_cbor_bytes()?.len()
+        Zeroizing::new(sk_id.to_compact_cbor_bytes()?).len()
     } else {
-        sk_id.to_cbor_bytes()?.len()
+        Zeroizing::new(sk_id.to_cbor_bytes()?).len()
     };
     write_secret_0600(&out, &sk_bytes)?;
     println!(
@@ -473,6 +473,11 @@ fn recover_key(args: &[String], base_url: &str) -> Result<(), String> {
     let (mpk, agg) = vetkd_delivery::load(args, mpk, &scope_str, &id_str)?;
     let sk_id = client_recover_and_verify_identity_key(&mpk, &tsk, &scope_str, &id_str, &agg)?;
     let sk_bytes = Zeroizing::new(sk_id.to_wire_bytes(out_fmt)?);
+    let sk_cbor_len = if out_fmt == WireFormat::Cbor {
+        sk_bytes.len()
+    } else {
+        Zeroizing::new(sk_id.to_cbor_bytes()?).len()
+    };
     write_secret_0600(&out, &sk_bytes)?;
     println!(
         "{}",
@@ -482,7 +487,7 @@ fn recover_key(args: &[String], base_url: &str) -> Result<(), String> {
             "scope": scope_str,
             "identity": id_str,
             "skIdBytes": sk_bytes.len(),
-            "skIdCborBytes": sk_bytes.len(),
+            "skIdCborBytes": sk_cbor_len,
             "outPath": out,
         }))
         .unwrap()

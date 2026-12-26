@@ -665,6 +665,22 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
                 ..Default::default()
             };
 
+            // Fields the validator cannot know are omitted, never reported as zero.
+            let (code, _, _, body) = forward_http_once(
+                &addr_clone, "GET", &format!("/rpc/account/{val_acct}"), "", &[], Duration::from_secs(2),
+            )
+            .unwrap();
+            assert_eq!(code, 200);
+            let view: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(view["liquid_uqtn"].is_u64());
+            for unknown in [
+                "delegated_in_as_validator_uqtn",
+                "pending_validator_rewards_uqtn",
+                "pending_signer_rewards_uqtn",
+            ] {
+                assert!(view.get(unknown).is_none(), "{view}");
+            }
+
             // 1. Self-verifying Account inclusion proof (both JSON and CBOR):
             for fmt in [WireFormat::Json, WireFormat::Cbor] {
                 let (code, _, ct, _, _, body) = crate::gateway_edge::UpstreamKeepAlivePool::new()

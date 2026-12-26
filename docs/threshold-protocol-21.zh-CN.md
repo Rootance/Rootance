@@ -282,7 +282,7 @@ cargo test --release -j 1 -p rta-node --test threshold_workers -- --ignored --te
 ./target/release/rta-cli threshold status --call-id 1 --url http://127.0.0.1:8443
 ```
 
-示例 URL 指向 `rta-gateway`。命令默认标记响应未核验。加上 `--chain-id ID --validator-keys keys.json`，由同目录的 `rta-validator` 独立校验指定高度的终局证明和状态值。密钥文件是本地固定的验证者公钥十六进制 JSON 数组。历史包含证明不保证最新性。HTTP 202 仅表示受理。从终局订单获取实际调用编号，核验回执证明后才能使用结果。
+示例 URL 指向 `rta-gateway`。命令默认标记响应未核验。加上 `--chain-id ID --validator-keys keys.json`，`rta-cli` 会在进程内校验指定高度的终局证明和状态值。密钥文件是本地固定的验证者名单。历史包含证明不保证最新性。HTTP 202 仅表示受理。从终局订单获取实际调用编号，核验回执证明后才能使用结果。
 
 ## 实测与发布边界
 

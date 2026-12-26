@@ -98,10 +98,10 @@ impl WireFormat {
     }
 
     /// Negotiates the single response [`WireFormat`] for an HTTP exchange:
-    /// 1. Explicit `?format=json|cbor` query override (conflicts with an explicit opposite `Accept` return `Err` -> `406`).
+    /// 1. Explicit `?format=json|cbor` query override (`Err` -> `406` when `Accept` does not allow that format).
     /// 2. Explicit `Accept: application/cbor` or `Accept: application/json` (honoring `;q=` weights; `*/*` and `application/*` are wildcards).
     /// 3. For non-JWS `POST` / `PUT` / `PATCH` (when `Content-Type` is `application/json` or `application/cbor`),
-    ///    mirrors `Content-Type` when `Accept`/`?format=` is omitted or wildcard, and rejects cross-format mixing (`Err` -> `406`).
+    ///    mirrors `Content-Type` whenever `Accept` allows it, and rejects cross-format mixing (`Err` -> `406`).
     /// 4. Defaults to [`WireFormat::Json`] for human-friendly `GET` / `HEAD` inspection.
     pub fn negotiate_http(
         method: &str,
@@ -138,9 +138,9 @@ impl WireFormat {
             }
         };
 
-        let accept_pref = parse_accept_preference(accept_header)?;
+        let (accept_pref, accepts_both) = parse_accept_preference(accept_header)?;
         if let (Some(qf), Some(af)) = (query_pref, accept_pref) {
-            if qf != af {
+            if qf != af && !accepts_both {
                 return Err(format!(
                     "conflicting format selection: ?format={} vs Accept: {}",
                     qf.as_str(),
@@ -167,7 +167,7 @@ impl WireFormat {
                 }
             }
             if let Some(af) = accept_pref {
-                if af != req_fmt {
+                if af != req_fmt && !accepts_both {
                     return Err(format!(
                         "format mixing rejected: Content-Type is {} while Accept requests {}",
                         req_fmt.content_type(),
@@ -229,9 +229,13 @@ pub fn decode<T: DeserializeOwned>(format: WireFormat, bytes: &[u8]) -> Result<T
     format.decode(bytes)
 }
 
-fn parse_accept_preference(accept_header: Option<&str>) -> Result<Option<WireFormat>, String> {
+/// Returns the preferred format and whether the header also accepts the other one, either by
+/// name or through a wildcard. An explicit `?format=` or request body format then decides.
+fn parse_accept_preference(
+    accept_header: Option<&str>,
+) -> Result<(Option<WireFormat>, bool), String> {
     let Some(raw) = accept_header.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
+        return Ok((None, true));
     };
     let mut best_json: Option<u16> = None;
     let mut best_cbor: Option<u16> = None;
@@ -269,19 +273,20 @@ fn parse_accept_preference(accept_header: Option<&str>) -> Result<Option<WireFor
         }
     }
 
+    let wildcard = best_wildcard.is_some();
     match (best_json, best_cbor) {
         (Some(qj), Some(qc)) => {
             if qc > qj {
-                Ok(Some(WireFormat::Cbor))
+                Ok((Some(WireFormat::Cbor), true))
             } else {
-                Ok(Some(WireFormat::Json))
+                Ok((Some(WireFormat::Json), true))
             }
         }
-        (Some(_), None) => Ok(Some(WireFormat::Json)),
-        (None, Some(_)) => Ok(Some(WireFormat::Cbor)),
+        (Some(_), None) => Ok((Some(WireFormat::Json), wildcard)),
+        (None, Some(_)) => Ok((Some(WireFormat::Cbor), wildcard)),
         (None, None) => {
-            if best_wildcard.is_some() || !saw_non_zero {
-                Ok(None)
+            if wildcard || !saw_non_zero {
+                Ok((None, true))
             } else {
                 Err(format!(
                     "Not Acceptable: '{raw}' (supported: application/json, application/cbor)"
@@ -517,7 +522,8 @@ pub struct ChainAccountView {
     #[cbor(key = 12)]
     pub delegated_uqtn: u64,
     #[cbor(key = 13)]
-    pub delegated_in_as_validator_uqtn: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_in_as_validator_uqtn: Option<u64>,
     #[cbor(key = 14)]
     pub unbonding_uqtn: u64,
     #[cbor(key = 15)]
@@ -547,9 +553,11 @@ pub struct ChainAccountView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reserve_rate_vote_uqtn: Option<u64>,
     #[cbor(key = 26)]
-    pub pending_validator_rewards_uqtn: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_validator_rewards_uqtn: Option<u64>,
     #[cbor(key = 27)]
-    pub pending_signer_rewards_uqtn: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_signer_rewards_uqtn: Option<u64>,
     #[cbor(key = 28)]
     pub credential_count: usize,
     #[cbor(key = 29)]
@@ -1033,7 +1041,8 @@ impl<S: Serializer> Serializer for HexHumanSerializer<S> {
         self.inner.serialize_str(v)
     }
     fn serialize_bytes(self, v: &[u8]) -> Result<Self::Ok, Self::Error> {
-        self.inner.serialize_str(&hex::encode(v))
+        // The bytes may be key material, so do not leave the hex copy on the heap.
+        self.inner.serialize_str(&zeroize::Zeroizing::new(hex::encode(v)))
     }
     fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
         self.inner.serialize_none()
@@ -1693,6 +1702,23 @@ mod tests {
             WireFormat::negotiate_http("GET", Some("cbor"), Some("*/*"), None).unwrap(),
             WireFormat::Cbor
         );
+        // An Accept header that allows both formats never conflicts with the body or ?format=
+        for accept in [
+            "application/cbor, application/json",
+            "application/json, text/plain, */*",
+        ] {
+            for (query, body) in [(None, Some("application/cbor")), (Some("cbor"), None)] {
+                let method = if body.is_some() { "POST" } else { "GET" };
+                assert_eq!(
+                    WireFormat::negotiate_http(method, query, Some(accept), body).unwrap(),
+                    WireFormat::Cbor
+                );
+            }
+            assert_eq!(
+                WireFormat::negotiate_http("GET", None, Some(accept), None).unwrap(),
+                WireFormat::Json
+            );
+        }
         // Conflicting ?format=cbor and explicit Accept: application/json fails closed (406)
         assert!(
             WireFormat::negotiate_http("GET", Some("cbor"), Some("application/json"), None)

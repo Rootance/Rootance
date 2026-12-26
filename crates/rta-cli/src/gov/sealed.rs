@@ -3,7 +3,7 @@
 use super::*;
 use rta_core::{
     chain_kernel::SignedPasskeyTx,
-    light_client::SimplexStateProofCbor,
+    light_client::{SimplexStateProof, StateProofEnvelope},
     state_delta::{
         decode_state_db_entry, BeaconNamespaceEntry, DecodedStateEntry, PublicTimelockKeyRecord,
     },
@@ -229,13 +229,22 @@ pub(super) fn finish(args: &[String], url: &str, sub: &str) -> Result<(), String
     });
     submit_prepared_tx_with_format(url, &tx, cli_wire_format(args)?)
 }
+/// Reads the reply of `GET /chain/state/proof/{archive_key}`.
+fn archive_proof(args: &[String]) -> Result<SimplexStateProof, String> {
+    match read(args, "--archive-proof")? {
+        StateProofEnvelope::Simplex(proof) => Ok(proof),
+        StateProofEnvelope::Standalone(_) => {
+            Err("G3 archive proof must come from a Simplex validator".into())
+        }
+    }
+}
 fn archive(
     args: &[String],
     p: &GovernanceProposal,
     view: &VerifiedAppView,
 ) -> Result<Option<PublicTimelockKeyRecord>, String> {
     let seal = p.seal()?;
-    let proof: SimplexStateProofCbor = read(args, "--archive-proof")?;
+    let proof = archive_proof(args)?;
     let h = &proof.target_header;
     if h.chain_id != seal.chain
         || seal.chain != required(args, "--chain-id")?
@@ -403,6 +412,34 @@ mod tests {
             ["gov", "execute", "--sealed"],
         ] {
             assert!(run(&flags.map(String::from), "").is_err());
+        }
+    }
+    #[test]
+    fn qvsp_g3_cli_reads_the_archive_proof_the_gateway_serves() {
+        use rta_core::light_client::{QmdbStateProof, SimplexProofAuthCbor};
+        let proof = SimplexStateProof {
+            state_key: [1; 32].into(),
+            proof: QmdbStateProof::Exclusion {
+                proof_bytes: vec![2].into(),
+            },
+            target_header: crate::tests::first_header(),
+            auth: SimplexProofAuthCbor::Landmark {
+                landmark_id: 1,
+                landmark_tree_size: 1,
+                inclusion_proof: vec![].into(),
+            },
+        };
+        let served = StateProofEnvelope::Simplex(proof.clone());
+        for fmt in [WireFormat::Cbor, WireFormat::Json] {
+            let path = env::temp_dir().join(format!(
+                "qtn-g3-archive-{}.{}",
+                std::process::id(),
+                fmt.file_extension()
+            ));
+            fs::write(&path, fmt.encode(&served).unwrap()).unwrap();
+            let args = ["--archive-proof".into(), path.display().to_string()];
+            assert_eq!(archive_proof(&args).unwrap(), proof);
+            fs::remove_file(&path).unwrap();
         }
     }
     #[test]

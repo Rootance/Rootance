@@ -5,7 +5,7 @@ use rta_core::{
     light_client::{verify_app_master_wire, AppMasterUse, SimplexVerifierTrust},
     pq_vetkd::{PqTransportPublicKey, TransportKeyRef, VetKdEnvelope, VetKdIdentityScope},
     qvsp::*,
-    wire_codec::{to_json_value, AdmissionResponse, WireFormat},
+    wire_codec::{to_json_value, AdmissionResponse, ApiError, WireFormat},
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -278,10 +278,12 @@ fn exchange_over_stream(
     };
 
     if !matches!(code.as_str(), "200" | "202") {
-        return Err(HttpAttemptError::Fatal(format!(
-            "HTTP {code} {}",
-            String::from_utf8_lossy(&resp_bytes)
-        )));
+        let reason = fmt
+            .decode::<ApiError>(&resp_bytes)
+            .and_then(|e| to_json_value(&e))
+            .map(|v| v.to_string())
+            .unwrap_or_else(|_| String::from_utf8_lossy(&resp_bytes).into_owned());
+        return Err(HttpAttemptError::Fatal(format!("HTTP {code} {reason}")));
     }
     Ok((resp_bytes, can_recycle))
 }
@@ -753,6 +755,36 @@ mod tests {
             .unwrap();
         let result = exchange_over_stream(&mut conn, addr, "/chain/tx", Some(b"tx"), true);
         assert!(matches!(result, Err(HttpAttemptError::Fatal(_))));
+    }
+
+    #[test]
+    fn rejected_requests_report_the_decoded_api_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            // Drain the whole request, or closing the socket resets the connection.
+            let (mut seen, mut buf) = (Vec::new(), [0u8; 1024]);
+            while !seen.ends_with(b"\r\n\r\ntx") {
+                let n = s.read(&mut buf).unwrap();
+                assert!(n > 0);
+                seen.extend_from_slice(&buf[..n]);
+            }
+            let body = WireFormat::Cbor.encode(&ApiError::new("BAD_NONCE")).unwrap();
+            write!(
+                s,
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/cbor\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            s.write_all(&body).unwrap();
+        });
+        let mut conn = TcpStream::connect(addr).unwrap();
+        match exchange_over_stream(&mut conn, addr, "/chain/tx", Some(b"tx"), true) {
+            Err(HttpAttemptError::Fatal(e)) => assert_eq!(e, r#"HTTP 400 {"error":"BAD_NONCE"}"#),
+            _ => panic!("expected a fatal HTTP error"),
+        }
+        srv.join().unwrap();
     }
 
     #[test]

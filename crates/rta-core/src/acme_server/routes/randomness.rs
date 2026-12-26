@@ -52,7 +52,7 @@ pub(in crate::acme_server) fn latest(
                 chain_id,
                 height,
                 timestamp_unix_ms: last_ts,
-                fast_beacon: ByteArray::new(fast_beacon),
+                fast_beacon: Some(ByteArray::new(fast_beacon)),
                 strong_beacon_included: true,
                 latest_strong_beacon: Some(ByteArray::new(latest_strong)),
                 strong_beacon_round: Some(strong_round),
@@ -133,7 +133,7 @@ pub(in crate::acme_server) fn round(
                 chain_id,
                 height: strong_beacon.resolved_height,
                 timestamp_unix_ms: strong_beacon.resolved_timestamp_unix_ms,
-                fast_beacon: ByteArray::new([0u8; 32]),
+                fast_beacon: None,
                 strong_beacon_included: true,
                 latest_strong_beacon: Some(strong_beacon.beacon_output),
                 strong_beacon_round: Some(strong_beacon.round),
@@ -221,7 +221,7 @@ pub(in crate::acme_server) fn by_height(
         chain_id,
         height: blk.height,
         timestamp_unix_ms: blk.timestamp_unix_ms,
-        fast_beacon: ByteArray::new(blk.block_entropy),
+        fast_beacon: Some(ByteArray::new(blk.block_entropy)),
         strong_beacon_included: false,
         latest_strong_beacon: None,
         strong_beacon_round: None,
@@ -346,9 +346,11 @@ pub(in crate::acme_server) fn timelock(
             packed_sk,
             proof: idx_opt.map(|idx| state_proof_envelope_from_index(&idx, &tl_key)),
         };
-        let cache_ctl = match fmt {
-            crate::wire_codec::WireFormat::Json => "public, max-age=60",
-            crate::wire_codec::WireFormat::Cbor => "public, max-age=31536000, immutable",
+        // Never let a shared cache keep a reply that is missing its state proof.
+        let cache_ctl = if fmt == crate::wire_codec::WireFormat::Cbor && resp.proof.is_some() {
+            "public, max-age=31536000, immutable"
+        } else {
+            "public, max-age=60"
         };
         write_wire_response(
             stream,

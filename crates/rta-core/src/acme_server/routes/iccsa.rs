@@ -77,6 +77,10 @@ pub(in crate::acme_server) fn register(
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
+    // Reject an unusable `Accept` before the registration is settled and charged.
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
     let is_rotate = req.path == "/pki/iccsa/rotate";
     let mut st = shared_state.lock().unwrap();
     let (caller, payload) = match verify_acme_jws(&mut st, &req.path, &req.body, false) {
@@ -260,9 +264,6 @@ pub(in crate::acme_server) fn register(
             return;
         }
     };
-    let Some(fmt) = negotiate_or_406(stream, req) else {
-        return;
-    };
     st.persist_snapshot();
     let nonce = st.issue_nonce();
     drop(st);
@@ -281,6 +282,10 @@ pub(in crate::acme_server) fn revoke(
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
+    // Reject an unusable `Accept` before the revocation is settled.
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
     let mut st = shared_state.lock().unwrap();
     let (caller, payload) = match verify_acme_jws(&mut st, &req.path, &req.body, false) {
         Ok(v) => v,
@@ -383,9 +388,6 @@ pub(in crate::acme_server) fn revoke(
         );
         return;
     }
-    let Some(fmt) = negotiate_or_406(stream, req) else {
-        return;
-    };
     let nonce = st.issue_nonce();
     drop(st);
     let resp = crate::wire_codec::IccsaRevokeResponse {
