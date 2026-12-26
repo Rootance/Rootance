@@ -20,13 +20,32 @@ pub(super) const MAX_ZERO_GAS_COOLDOWN_ACCOUNTS: usize = 4_096;
 /// submitting new 0-Gas transactions (`S-03`; paid transactions remain unaffected).
 pub(super) const ZERO_GAS_REJECT_COOLDOWN_BLOCKS: u64 = 5;
 
+/// Whether the 0-Gas cooldown concerns this transaction. Admission already checks that a revoked
+/// certificate is live and that a reveal opens a pending ballot, so these only fail after losing a
+/// race. Besides, the revocation of a certificate must never be blocked.
+pub(super) fn cools_down(payload: &rta_core::chain_kernel::SystemPrimitivePayload) -> bool {
+    use rta_core::chain_kernel::SystemPrimitivePayload::RevokeCert;
+    payload.is_zero_gas()
+        && !payload.is_governance_reveal()
+        && !matches!(payload, RevokeCert { .. })
+}
+
+/// A sender and the ballot that it reveals.
+type RevealKey = (AccountId, ([u8; 32], u64));
+
+/// Each sender may have one pending reveal per ballot. After the timelock anyone can open any
+/// ballot, so without the sender one stuck transaction would keep everyone else's reveal out.
+fn reveal_key(tx: &SignedPasskeyTx) -> Option<RevealKey> {
+    Some((tx.sender, tx.payload.governance_reveal_ballot_id()?))
+}
+
 /// Pending transactions in arrival order.
 #[derive(Default)]
 pub(crate) struct Mempool {
     entries: VecDeque<MempoolTxEntry>,
     bytes: usize,
     bytes_by_sender: BTreeMap<AccountId, usize>,
-    pub(super) reveal_ballots: BTreeMap<([u8; 32], u64), [u8; 32]>,
+    reveal_ballots: BTreeMap<RevealKey, [u8; 32]>,
     pub(super) zero_gas_cooldown_until: BTreeMap<AccountId, u64>,
 }
 
@@ -48,7 +67,7 @@ impl ConsensusState {
         let cur_height = self.canonical_chain.height;
         let pool = &mut self.mempool;
         let sender = entry.tx.sender;
-        if entry.tx.payload.is_zero_gas()
+        if cools_down(&entry.tx.payload)
             && pool
                 .zero_gas_cooldown_until
                 .get(&sender)
@@ -56,7 +75,7 @@ impl ConsensusState {
         {
             return Err("MEMPOOL_ZERO_GAS_COOLDOWN");
         }
-        let reveal_ballot = entry.tx.payload.governance_reveal_ballot_id();
+        let reveal = reveal_key(&entry.tx);
         if entry.wire_cost > MAX_MEMPOOL_BYTES_PER_SENDER {
             return Err("MEMPOOL_SENDER_FULL");
         }
@@ -92,14 +111,11 @@ impl ConsensusState {
                 }
             }
         }
-        if let Some(ballot_id) = reveal_ballot {
-            if pool
-                .reveal_ballots
-                .get(&ballot_id)
-                .is_some_and(|existing| !evicted.contains(existing))
-            {
-                return Err("MEMPOOL_DUPLICATE_REVEAL");
-            }
+        if reveal
+            .and_then(|key| pool.reveal_ballots.get(&key))
+            .is_some_and(|existing| !evicted.contains(existing))
+        {
+            return Err("MEMPOOL_DUPLICATE_REVEAL");
         }
         if pool.len() - evicted.len() >= MAX_MEMPOOL_TXS || bytes > MAX_MEMPOOL_BYTES {
             return Err("MEMPOOL_FULL");
@@ -121,8 +137,8 @@ impl ConsensusState {
             }
             self.micro_batch_outbox.push_back(entry.tx.clone());
         }
-        if let Some(ballot_id) = reveal_ballot {
-            pool.reveal_ballots.insert(ballot_id, entry.digest);
+        if let Some(key) = reveal {
+            pool.reveal_ballots.insert(key, entry.digest);
         }
         pool.bytes = bytes;
         pool.bytes_by_sender.insert(sender, sender_bytes);
@@ -157,14 +173,27 @@ impl Mempool {
                         bytes_by_sender.remove(&entry.tx.sender);
                     }
                 }
-                if let Some(ballot_id) = entry.tx.payload.governance_reveal_ballot_id() {
-                    if reveal_ballots.get(&ballot_id) == Some(&entry.digest) {
-                        reveal_ballots.remove(&ballot_id);
+                if let Some(key) = reveal_key(&entry.tx) {
+                    if reveal_ballots.get(&key) == Some(&entry.digest) {
+                        reveal_ballots.remove(&key);
                     }
                 }
             }
             kept
         });
+    }
+
+    /// Pending reveals of the ballots that the finalized `txs` revealed. They can only fail now.
+    pub(super) fn superseded_reveals(&self, txs: &[SignedPasskeyTx]) -> Vec<[u8; 32]> {
+        let revealed: BTreeSet<_> = txs
+            .iter()
+            .filter_map(|tx| tx.payload.governance_reveal_ballot_id())
+            .collect();
+        self.reveal_ballots
+            .iter()
+            .filter(|((_, ballot), _)| revealed.contains(ballot))
+            .map(|(_, digest)| *digest)
+            .collect()
     }
 
     /// Moves the transactions in `digests` behind all others.

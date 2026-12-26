@@ -236,26 +236,28 @@ pub struct G0Header {
 impl G0Header {
     /// A full cleanup queue closes admission only. Existing observations
     /// must keep capturing writes, including forced slashes and withdrawals.
-    pub(crate) fn checkpoint_capacity(&self) -> bool {
-        self.checkpoint_capacity_scoped(true)
+    pub(crate) fn checkpoint_capacity(&self, instance: u64) -> bool {
+        self.checkpoint_capacity_scoped(instance, true)
     }
-    pub(crate) fn checkpoint_capacity_scoped(&self, is_protocol: bool) -> bool {
-        let max_windows = if is_protocol {
-            MAX_STAKE_WINDOWS
+    fn checkpoint_capacity_scoped(&self, instance: u64, is_protocol: bool) -> bool {
+        let (windows, rows) = (self.windows.len(), self.checkpoint_rows(None));
+        if is_protocol {
+            // Team windows keep growing after admission and may use up the total. That must not
+            // take away the rows reserved for the protocol's own windows.
+            windows < MAX_STAKE_WINDOWS
+                && (rows < MAX_CHECKPOINT_ROWS
+                    || self.checkpoint_rows(Some(instance)) < PROTOCOL_RESERVED_CHECKPOINT_ROWS)
         } else {
-            MAX_STAKE_WINDOWS - PROTOCOL_RESERVED_STAKE_WINDOWS
-        };
-        let max_rows = if is_protocol {
-            MAX_CHECKPOINT_ROWS
-        } else {
-            MAX_CHECKPOINT_ROWS - PROTOCOL_RESERVED_CHECKPOINT_ROWS
-        };
-        self.windows.len() < max_windows
-            && self
-                .windows
-                .iter()
-                .try_fold(0u64, |n, w| n.checked_add(w.rows))
-                .is_some_and(|n| n < max_rows)
+            windows < MAX_STAKE_WINDOWS - PROTOCOL_RESERVED_STAKE_WINDOWS
+                && rows < MAX_CHECKPOINT_ROWS - PROTOCOL_RESERVED_CHECKPOINT_ROWS
+        }
+    }
+    /// Rows of all windows, or only of those that belong to `instance`.
+    fn checkpoint_rows(&self, instance: Option<u64>) -> u64 {
+        self.windows
+            .iter()
+            .filter(|w| instance.is_none_or(|i| w.observation.id.instance == i))
+            .fold(0, |n, w| n.saturating_add(w.rows))
     }
     pub(crate) fn open(&mut self, o: Observation, now: StakeTime) -> Result<(), String> {
         self.open_scoped(o, now, true)
@@ -277,7 +279,7 @@ impl G0Header {
             || o.id.proposal == 0
             || o.created_height != now.height
             || !(1..=MAX_WINDOW_MS).contains(&o.period_ms)
-            || !self.checkpoint_capacity_scoped(is_protocol)
+            || !self.checkpoint_capacity_scoped(o.id.instance, is_protocol)
             || team_limit_reached
             || self.windows.iter().any(|w| w.observation.id == o.id)
         {

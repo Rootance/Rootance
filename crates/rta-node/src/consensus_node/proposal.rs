@@ -281,7 +281,9 @@ impl ConsensusState {
             let until = tip_h.saturating_add(pools::ZERO_GAS_REJECT_COOLDOWN_BLOCKS);
             let mut offenders = Vec::new();
             for e in self.mempool.iter() {
-                if cleanup.permanently_rejected.contains(&e.digest) && e.tx.payload.is_zero_gas() {
+                if cleanup.permanently_rejected.contains(&e.digest)
+                    && pools::cools_down(&e.tx.payload)
+                {
                     offenders.push(e.tx.sender);
                 }
             }

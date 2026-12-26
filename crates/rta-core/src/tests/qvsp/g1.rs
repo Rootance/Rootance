@@ -881,6 +881,11 @@ fn qvsp_g1_target_retention_stage_veto_revoke_and_guard_change() {
         r.record.status,
         RecordLifecycleStatus::Revoked { .. }
     ));
+    let put = a.request("notes", 3, QvspAction::PutAppRecord { value: input(0, 8) });
+    let t = a.sign(&c, c.accounts[&a.0].tx_nonce + 1, put);
+    step(&mut c, vec![t]).unwrap();
+    let before = spec(&c, a, "notes");
+    assert_ne!(before.allocated_record_bond_gas, 0);
     pass(
         &mut c,
         a,
@@ -898,6 +903,8 @@ fn qvsp_g1_target_retention_stage_veto_revoke_and_guard_change() {
     );
     assert_eq!(spec(&c, a, "notes").policy_seq, 2);
     assert_eq!(spec(&c, a, "notes").write_guard, VerifyGuard::owner(b.0));
+    // The bond of the record that is already there is neither charged again nor released.
+    assert_eq!(spec(&c, a, "notes").total_bond(), before.total_bond());
     invalid(
         &mut c,
         a,

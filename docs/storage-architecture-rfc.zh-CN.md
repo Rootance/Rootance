@@ -76,7 +76,7 @@ flowchart TB
 | `RVOTE` | `validator_account (16B)` | `u64`（归零或移除时 `delete`） | 证明验证者当前 `r_reserve` 底价选票 |
 | `CERT` | `cert_smt_key(issuer_ski, serial_be)`（`32 B`） | `PersistedCertState { owner, record, revocation_date }` | 单键统一证书状态与归属：`KeyValueProof` 证明当前 `Active` 或 `Revoked`；`ExclusionProof` 证明序列号从未签发 |
 | `IDENT` | `uri.as_bytes()` | `IdentityRegistration` | 证明身份 URI 当前绑定状态或未注册 |
-| `DACME` | `attestation_digest`（`32 B`） | `u64`（`expires_at_height`，到期即物理 `delete`） | 防单次 `dACME` 凭据重放并自动回收活跃集 |
+| `DACME` | `attestation_digest`（`32 B`），或空 `b""` | `u64`（`expires_at_height`，到期即物理 `delete`），或 `0x19` + 治理名录 | 防单次 `dACME` 凭据重放并自动回收活跃集。空原像对应的值证明治理名录中各证明者的公钥。 |
 | `SIGNER` | `AccountId`（`16 B`） | `L2SignerRegistration` | 证明 L2 门限签名者认证公钥与 `ML-KEM-768` 公钥 |
 | `COMM` | `[slot_tag]`（`1 B`：`Root` / `Ica` / `VetKd`） | `CommitteeEpochState` | 证明三大门限委员会当前 Epoch 成员与 Poseidon2 份额承诺 |
 | `VK` | `0x01 ‖ K`、`0x02 ‖ K`、`0x00` | `0x12` 预算、`0x13` 主密钥记录、`0x14` 目录 | 同一命名空间使用三个值标签，K 是 32 字节密钥 ID。 |
@@ -91,11 +91,11 @@ flowchart TB
 | `BBUF` | `round (8B 大端) \|\| validator (16B)` | `0x10` + `BeaconSeedCommitmentRecord`（`StrongBeacon` 轮次揭盲结算同块立即 `delete`） | 提交轮次、贡献者、高度和规范密文的 SHA3-256 摘要（结算后支持 `ExclusionProof` 验证零状态膨胀） |
 | `BEACON` | 子前缀 + `round (8B)` / `unlock_secs (8B)` / `digest (32B)` / `height ÷ 32 (8B)` | `0x11` + `BeaconNamespaceEntry`（`StrongBeaconRecord` / `PublicTimelockKeyRecord` 含 `26,880 B` 20-bit 紧凑私钥 / `TimestampAnchorRecord` / `DacmeCheckpoint`） | 保存 StrongBeacon 轮次输出、已归档公共 UTC 时间锁密钥、后量子 TSA 时间戳锚点和有期限的 dACME 抽样检查点 |
 
-[分源质押](qvsp-reference.zh-CN.md#分源质押)将键表扩至 21 个命名空间和 24 个值标签。`ACCT` 键 31 存放分源余额和分红游标，`GLOBAL` 键 41 承诺计划摘要、全网历史、两池指数和窗口目录。迁移时全量重写用户质押表，在原键替换旧委托边。后续增量只包含触及的键，包括检查点删除。恢复前核验静态计划、账户投影、分源总额、检查点计数和精确缩放后的池内储备。带标签的质押行和编码后的头部各自上限为 4,096 字节。 已有账本在 HeadMeta 前缀 5、索引 0 保存法定人数联署的批准文件。恢复时用固定验证者集合重验，原创世锚点保持不变。
+[分源质押](qvsp-reference.zh-CN.md#分源质押)将键表扩至 21 个命名空间和 25 个值标签。`ACCT` 键 31 存放分源余额和分红游标，`GLOBAL` 键 41 承诺计划摘要、全网历史、两池指数和窗口目录。迁移时全量重写用户质押表，在原键替换旧委托边。后续增量只包含触及的键，包括检查点删除。恢复前核验静态计划、账户投影、分源总额、检查点计数和精确缩放后的池内储备。带标签的质押行和编码后的头部各自上限为 4,096 字节。 已有账本在 HeadMeta 前缀 5、索引 0 保存法定人数联署的批准文件。恢复时用固定验证者集合重验，原创世锚点保持不变。
 
 [团队投票](qvsp-reference.zh-CN.md#团队透明投票)复用 `APPC` 键 15–17 记录模块绑定、成员权重槽和活跃总权重。`APPR` 以可选键 13 区分配置、提案、不可改写的选票及可更新的代理槽。账户键 32 和 `GLOBAL` 40/9 承诺提案押金。恢复时检查表实例、名册总额、未结计票、选票行数、在途押金和原生窗口。开发期存储封装已更新，请使用新数据目录并成套保留旧快照、日志和密钥。
 
-[协议治理](qvsp-reference.zh-CN.md#协议治理)预留六个连续的系统表。交割后 GLOBAL 字段 42 和账本快照字段 54 保留完整 dACME 名录。恢复时按 QVSP 字段 11 的运行状态核对摘要。APPC 键 22 和正式记录、候选记录的键 14、12 固定存储单价。旧单价的零值省略。启用前重建不兼容的原型快照。 dACME 检查点可选键 5 记录区间内名录变更的生效高度与编号列表。解密授权提案键 20 保存原否决守卫。
+[协议治理](qvsp-reference.zh-CN.md#协议治理)预留六个连续的系统表。交割后，完整 dACME 名录存放在独立的 `DACME` 键下（空原像，值标签 `0x19`），账本快照字段 54 也保留一份。`GLOBAL` 只在 QVSP 字段 11 的运行状态中承诺其摘要，恢复时据此核对名录。APPC 键 22 和正式记录、候选记录的键 14、12 固定存储单价。旧单价的零值省略。启用前重建不兼容的原型快照。 dACME 检查点可选键 5 记录区间内名录变更的生效高度与编号列表。解密授权提案键 20 保存原否决守卫。
 
 [密封投票](qvsp-reference.zh-CN.md#密封投票)在 QVSP 键 12、13 记录启用计划和揭晓预算。APPR 保存预约与镜像票据，密封选票只允许一次序号为 2 的揭晓。恢复时核对托管余额、席位、归档坐标、承诺及计票。完整密文由镜像保管。 容量账本按键 5、6 分别保存最近和更早的 64 个半日结果，高位字为零时省略。
 

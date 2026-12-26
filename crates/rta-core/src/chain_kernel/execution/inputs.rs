@@ -231,7 +231,7 @@ impl Chain {
                         for o in &plan.mapping.observations {
                             if o.created_height == new_height
                                 && o.created_tx_idx as usize == accepted_ordinal
-                                && h.checkpoint_capacity()
+                                && h.checkpoint_capacity(o.id.instance)
                             {
                                 h.open(*o, stake_time)?;
                             }

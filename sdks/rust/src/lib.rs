@@ -10,7 +10,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, VecDeque},
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::{SocketAddr, TcpStream},
     sync::{Mutex, OnceLock},
     time::Duration,
@@ -181,7 +181,9 @@ fn exchange_over_stream(
                 }
             }
             Err(e) => {
-                if raw.is_empty() {
+                // After a timeout the server may still be working on the request.
+                let timed_out = matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut);
+                if raw.is_empty() && !timed_out {
                     return Err(HttpAttemptError::Retryable(e.to_string()));
                 }
                 return Err(HttpAttemptError::Fatal(e.to_string()));
@@ -714,5 +716,17 @@ mod tests {
         );
         assert_eq!(accepts.load(Ordering::SeqCst), 2);
         srv.join().unwrap();
+    }
+
+    /// The server may still process the request, so it must not get the same request again.
+    #[test]
+    fn a_read_timeout_is_not_retryable() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut conn = TcpStream::connect(addr).unwrap();
+        conn.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let result = exchange_over_stream(&mut conn, addr, "/chain/tx", Some(b"tx"), true);
+        assert!(matches!(result, Err(HttpAttemptError::Fatal(_))));
     }
 }

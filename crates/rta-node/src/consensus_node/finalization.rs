@@ -751,8 +751,9 @@ impl ConsensusState {
         let mut committed = Vec::with_capacity(chain_digests.len());
         for d in chain_digests {
             let cached = self.verified_blocks.get(&d)?;
-            let tx_digests: BTreeSet<[u8; 32]> =
+            let mut tx_digests: BTreeSet<[u8; 32]> =
                 cached.simplex_block.tx_ids().into_iter().collect();
+            tx_digests.extend(self.mempool.superseded_reveals(&cached.ledger_block.txs));
             self.mempool
                 .retain(|e| !tx_digests.contains(&e.digest));
             for td in &tx_digests {

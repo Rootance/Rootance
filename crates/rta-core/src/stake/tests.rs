@@ -176,7 +176,7 @@ fn g0_rollover_freezes_first_write_and_bounds_checkpoint_cleanup() {
     h.open(observe(1), t).unwrap();
     let mut full = h.clone();
     full.windows[0].rows = MAX_CHECKPOINT_ROWS;
-    assert!(!full.checkpoint_capacity());
+    assert!(!full.checkpoint_capacity(1));
     assert!(full.open(observe(2), t).is_err());
     let mut backlog = StakeRows::new(&base);
     let mut account = crate::chain_kernel::test_account_template();
@@ -232,6 +232,8 @@ fn g0_rollover_freezes_first_write_and_bounds_checkpoint_cleanup() {
             MAX_STAKE_WINDOWS - PROTOCOL_RESERVED_STAKE_WINDOWS
         );
         assert!(isolated.open_scoped(obs(99, 1), t, false).is_err());
+        // Rows written to team windows after admission cannot use up the protocol's reserve.
+        isolated.windows[0].rows = MAX_CHECKPOINT_ROWS;
         // `sys:gov` protocol domain still opens all 4 reserved windows.
         for prop in 1..=PROTOCOL_RESERVED_STAKE_WINDOWS as u64 {
             isolated.open_scoped(obs(1, prop), t, true).unwrap();

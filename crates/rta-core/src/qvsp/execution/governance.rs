@@ -873,7 +873,8 @@ impl Execution<'_, '_> {
                         {
                             return Err("policy needs compatible target and active features".into());
                         }
-                        let total = t.total_bond()?;
+                        // Bonds already allocated to records stay where they are.
+                        let total = add(t.spec_locked_bond_gas, t.vault_bond_gas)?;
                         t.write_guard = policy.write.clone();
                         t.revoke_or_delete_guard = policy.revoke_or_delete.clone();
                         t.veto_guard = policy.veto.clone();

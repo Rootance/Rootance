@@ -1071,6 +1071,22 @@ fn qvsp_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
             expired_checkpoints: Vec::new(),
         };
 
+        // After a failed prefetch the block must not run on the empty resident tables.
+        let unprefetched = paged_chain.prepare_simplex_block_filtered_with_randao(
+            proposer,
+            h7,
+            ts7,
+            h7,
+            [0x77; 32],
+            None,
+            vec![],
+            vec![],
+            vec![],
+            block7_txs.clone(),
+            false,
+        );
+        assert_eq!(unprefetched.err().unwrap(), "PAGED_PREFETCH_MISSING");
+
         let paged_out = paged_chain
             .prepare_simplex_block_filtered_with_randao_hints_and_prefetch(
                 proposer,

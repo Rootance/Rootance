@@ -2,6 +2,7 @@
 
 use super::*;
 use commonware_runtime::deterministic::{FaultConfig, PartialWriteMode, WriteConfig};
+use rta_core::qvsp::*;
 
 /// A transaction with a signature of `bytes`. Its signature is not checked by the pool itself.
 fn tx(template: &GenesisTemplate, id: u128, nonce: u64, bytes: usize) -> SignedPasskeyTx {
@@ -73,6 +74,125 @@ fn mempool_is_limited_in_bytes_in_total_and_per_sender() {
     assert_eq!(state.try_submit_tx(second), Err("MEMPOOL_SENDER_FULL"));
     assert_eq!(state.try_submit_tx(tx(&template, 1, 2, 3_400)), Ok(true));
     assert_eq!(state.try_submit_tx(tx(&template, 2, 1, large)), Ok(true));
+}
+
+fn zero_gas_tx(
+    template: &GenesisTemplate,
+    id: u128,
+    nonce: u64,
+    collection: &str,
+    action: QvspAction,
+) -> SignedPasskeyTx {
+    let mut tx = tx(template, id, nonce, 64);
+    tx.payload = SystemPrimitivePayload::Qvsp {
+        request: Box::new(QvspRequest {
+            target: CollectionRef {
+                ns_owner: NamespaceOwner::gov(),
+                collection_slug: collection.into(),
+                expected_instance_id: 1,
+                expected_policy_seq: 1,
+            },
+            action,
+            projection: Default::default(),
+            read_collections: vec![],
+            max_debit_gas: 0,
+        }),
+    };
+    assert!(tx.payload.is_zero_gas());
+    tx
+}
+
+/// `id` reveals the ballot of `voter`.
+fn reveal(template: &GenesisTemplate, id: u128, nonce: u64, voter: u128) -> SignedPasskeyTx {
+    let command = GovernanceCommand::RevealGovernanceVote {
+        proposal: ProposalRef {
+            proposal_id: 1,
+            action_digest: [7; 32].into(),
+        },
+        opening: BallotOpening {
+            voter: AccountId::from_u128((1u128 << 64) + voter),
+            role: VoteRole::Member,
+            choice: VoteChoice::Yes,
+            salt: [8; 32].into(),
+        },
+    };
+    let command = Box::new(command);
+    zero_gas_tx(
+        template,
+        id,
+        nonce,
+        "config",
+        QvspAction::GovernanceV1 { command },
+    )
+}
+
+fn reject(state: &mut ConsensusState, tx: &SignedPasskeyTx) {
+    state.apply_proposal_pool_cleanup(ProposalPoolCleanup {
+        permanently_rejected: BTreeSet::from([tx.signing_digest()]),
+        ..Default::default()
+    });
+    assert!(!state.mempool.iter().any(|e| e.tx == *tx));
+}
+
+/// After the timelock anyone can open anyone's ballot. A reveal that never executes, because an
+/// earlier nonce is missing, used to keep the voter's own reveal out of every mempool.
+#[test]
+fn a_stuck_reveal_does_not_block_the_same_reveal_of_another_sender() {
+    let (template, schemes) = four_validator_setup(0xE5);
+    let mut state = ConsensusState::new(template.clone(), schemes[0].clone());
+    let (stuck, own) = (reveal(&template, 1, 7, 2), reveal(&template, 2, 1, 2));
+    let other = reveal(&template, 1, 8, 3);
+    for tx in [&stuck, &own, &other] {
+        assert_eq!(state.try_submit_tx(tx.clone()), Ok(true));
+    }
+    // A sender still cannot fill the lane with reveals of one ballot.
+    let again = reveal(&template, 1, 9, 2);
+    assert_eq!(
+        state.try_submit_tx(again.clone()),
+        Err("MEMPOOL_DUPLICATE_REVEAL")
+    );
+
+    // Once one of them is final, the others can only fail.
+    let mut superseded = state.mempool.superseded_reveals(std::slice::from_ref(&own));
+    superseded.sort_unstable();
+    let mut expected = vec![stuck.signing_digest(), own.signing_digest()];
+    expected.sort_unstable();
+    assert_eq!(superseded, expected);
+    reject(&mut state, &stuck);
+    assert_eq!(state.try_submit_tx(again), Ok(true));
+}
+
+#[test]
+fn zero_gas_cooldown_does_not_hold_back_revocations_and_reveals() {
+    let (template, schemes) = four_validator_setup(0xE6);
+    let mut state = ConsensusState::new(template.clone(), schemes[0].clone());
+    let revoke = |nonce| {
+        let mut tx = tx(&template, 1, nonce, 64);
+        tx.payload = SystemPrimitivePayload::RevokeCert {
+            serial_be: vec![1; 16].into(),
+            reason_code: 1,
+            revocation_utc: String::new(),
+        };
+        tx
+    };
+    let delete = |nonce| zero_gas_tx(&template, 1, nonce, "a", QvspAction::DeleteAppCollection);
+    // Losing a race against the same revocation or reveal is not an offense.
+    for lost in [revoke(1), reveal(&template, 1, 1, 2)] {
+        assert_eq!(state.try_submit_tx(lost.clone()), Ok(true));
+        reject(&mut state, &lost);
+    }
+    assert_eq!(state.try_submit_tx(delete(1)), Ok(true));
+    reject(&mut state, &delete(1));
+    assert_eq!(
+        state.try_submit_tx(delete(2)),
+        Err("MEMPOOL_ZERO_GAS_COOLDOWN")
+    );
+    let paid = tx(&template, 1, 4, 64);
+    for tx in [revoke(2), reveal(&template, 1, 3, 2), paid] {
+        assert_eq!(state.try_submit_tx(tx), Ok(true));
+    }
+    state.canonical_chain.height += pools::ZERO_GAS_REJECT_COOLDOWN_BLOCKS;
+    assert_eq!(state.try_submit_tx(delete(5)), Ok(true));
 }
 
 /// 512 full blocks would take 3.5 GB. The archive serves whatever memory has dropped.

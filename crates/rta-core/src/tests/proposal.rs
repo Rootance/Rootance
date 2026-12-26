@@ -209,6 +209,22 @@ fn test_wave_l1_1_single_pass_propose_filter_savepoint_and_gateway_order_exhaust
     assert_eq!(filtered_blk.state_root, strict_blk.state_root);
     assert_eq!(filtered_blk.block_state_root, strict_blk.block_state_root);
     assert_eq!(filtered_blk.header_hash(), strict_blk.header_hash());
+
+    // VerifyStrict also refuses a block that does not strictly extend the tip.
+    let (tip, tip_ts) = (chain.height, chain.last_block_timestamp_ms);
+    for (height, ts) in [(tip, next_ts), (next_h, tip_ts)] {
+        let refused = chain.prepare_simplex_block_speculative(
+            AccountId::GATEWAY_PROPOSER,
+            height,
+            ts,
+            1,
+            [0xAB; 32],
+            vec![],
+            vec![],
+            false,
+        );
+        assert!(refused.err().unwrap().starts_with("SIMPLEX_LINKAGE"));
+    }
 }
 
 #[test]

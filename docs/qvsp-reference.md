@@ -73,7 +73,7 @@ The proposer reserves room for 32 urgent transactions, including necessary nonce
 
 The price calculation omits bond fields. A separate size check includes the full descriptor with the widest counters and the largest encoding of any split of available and allocated vault Gas. Creation, policy changes and top-ups must pass that check so that a zero balance becoming positive cannot prevent a free revocation, veto or refund. This prototype pins the price per collection, including subsequent writes at that instance.
 
-The state registry now has 21 namespaces and 24 tags. `VK` still uses `0x12`, `0x13` and `0x14`. A collection wrapper has a single field, `1 = spec`. The two record wrappers use keys 1–6 for owner, slug, slot, record key, the matching payload below and instance ID. The slot byte must agree with the payload and hashed key.
+The state registry now has 21 namespaces and 25 tags. `VK` still uses `0x12`, `0x13` and `0x14`. A collection wrapper has a single field, `1 = spec`. The two record wrappers use keys 1–6 for owner, slug, slot, record key, the matching payload below and instance ID. The slot byte must agree with the payload and hashed key.
 
 | Payload | Canonical map keys |
 |---|---|
@@ -247,9 +247,9 @@ The optional cutover observations are test fixtures. Accepted stake-weighted pro
 
 Before the first change or day rotation, save principal and mature weight for the affected self, edge, inbound and global objects. A new edge has a frozen zero. Deletion leaves its checkpoint until expiry. `stake_at` falls back to the live object only when it has not changed. For example, a mature edge of 100 reduced by 30 still contributes 100 to the earlier window and 70 to the next one. The global mature denominator is fixed on opening.
 
-At most 16 windows including cleanup backlog are retained (with four windows and 16,384 checkpoint rows reserved exclusively for `sys:gov`, and at most two concurrent windows per team governance instance), each lasting at most seven days. At 65,536 indexed rows, admission pauses. Existing windows keep recording withdrawals and slashes. Expired rows are inaccessible immediately and drained by window ID, up to 64 per block. The [QMDB test](../crates/rta-node/src/storage_engine/tests/g0.rs) verifies both the updated edge and its checkpoint after restart. These bounded fixtures do not establish network-wide voting capacity.
+At most 16 windows including cleanup backlog are retained (with four windows and 16,384 checkpoint rows reserved exclusively for `sys:gov`, and at most two concurrent windows per team governance instance), each lasting at most seven days. Teams cannot open windows once 49,152 rows are indexed. For `sys:gov` the limit is 65,536, and even then it can open windows while its own hold fewer than 16,384 rows. Existing windows keep recording withdrawals and slashes. Expired rows are inaccessible immediately and drained by window ID, up to 64 per block. The [QMDB test](../crates/rta-node/src/storage_engine/tests/g0.rs) verifies both the updated edge and its checkpoint after restart. These bounded fixtures do not establish network-wide voting capacity.
 
-The [encoding and cleanup fixture](../crates/rta-core/src/stake/tests.rs) uses 16 wide day and amount pairs. Its ring takes 243 bytes and an eight-lot edge with former liabilities takes 2,430 bytes. Eight windows over 11 objects yield 88 checkpoints totaling 4,688 tagged value bytes, excluding keys and database overhead. Two blocks remove 64 and 24 rows after expiry.
+The [encoding and cleanup fixture](../crates/rta-core/src/stake/tests.rs) uses 16 wide day and amount pairs. Its ring takes 243 bytes and an eight-lot edge with former liabilities takes 2,430 bytes. Sixteen windows over 11 objects yield 176 checkpoints totaling 9,376 tagged value bytes, excluding keys and database overhead. Three blocks remove 64, 64 and 48 rows after expiry.
 
 ## Transparent team governance
 

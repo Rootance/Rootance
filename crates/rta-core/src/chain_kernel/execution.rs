@@ -137,6 +137,10 @@ impl Chain {
         if replay.is_none() && simplex_slot.is_none() {
             self.check_unjournaled_mutation_before_step();
         }
+        if self.paged_cache.is_some() && prefetch.is_none() {
+            // `app_rows` and `stake_rows` are empty in this mode.
+            return Err("PAGED_PREFETCH_MISSING".into());
+        }
         let (new_height, timestamp_unix_ms, mut block_entropy) = match simplex_slot {
             Some((h, ts, ent, _)) => (h, ts, ent),
             None => self.next_block_slot(None, replay)?,

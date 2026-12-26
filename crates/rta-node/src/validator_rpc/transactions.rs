@@ -157,6 +157,14 @@ pub(super) fn block(
     }
 }
 
+/// Whether only this sender has to wait. Trying other validators would not help.
+fn is_sender_limit(error: &str) -> bool {
+    matches!(
+        error,
+        "MEMPOOL_SENDER_FULL" | "MEMPOOL_ZERO_GAS_COOLDOWN" | "MEMPOOL_DUPLICATE_REVEAL"
+    )
+}
+
 /// Keep a sender-limited batch on the primary/backup pair even if another
 /// transaction also hit the node limit. Invalid items still take precedence.
 pub(crate) fn tx_batch_status(
@@ -166,16 +174,16 @@ pub(crate) fn tx_batch_status(
     if accepted > 0 {
         return (202, "Accepted");
     }
-    let mut sender_full = false;
+    let mut sender_limited = false;
     for result in results {
         match result.get("error").and_then(serde_json::Value::as_str) {
-            Some("MEMPOOL_SENDER_FULL") => sender_full = true,
+            Some(e) if is_sender_limit(e) => sender_limited = true,
             Some("MEMPOOL_FULL") => {}
             Some(e) if e.starts_with("VALIDATOR_STORAGE_RECOVERING") => {}
             _ => return (400, "Bad Request"),
         }
     }
-    if sender_full {
+    if sender_limited {
         (429, "Too Many Requests")
     } else {
         (503, "Service Unavailable")
@@ -275,6 +283,9 @@ fn tx_batch_status_keeps_mixed_limits_retryable() {
     let invalid = json!({"error": "PASSKEY_AUTH_REJECTED"});
     assert_eq!(tx_batch_status(0, &[node.clone(), recovery]).0, 503);
     assert_eq!(tx_batch_status(0, &[sender.clone(), node]).0, 429);
+    for code in ["MEMPOOL_ZERO_GAS_COOLDOWN", "MEMPOOL_DUPLICATE_REVEAL"] {
+        assert_eq!(tx_batch_status(0, &[json!({"error": code})]).0, 429);
+    }
     assert_eq!(tx_batch_status(0, &[invalid, sender.clone()]).0, 400);
     assert_eq!(
         tx_batch_status(1, &[sender, json!({"accepted": true})]).0,
@@ -545,13 +556,8 @@ pub(super) fn submit(
             bs_arc.lock().unwrap().record_preverified_auth(token);
             inserted
         }
-        Err("MEMPOOL_SENDER_FULL") => {
-            write_json(
-                stream,
-                429,
-                "Too Many Requests",
-                json!({ "error": "MEMPOOL_SENDER_FULL" }),
-            );
+        Err(e) if is_sender_limit(e) => {
+            write_json(stream, 429, "Too Many Requests", json!({ "error": e }));
             return;
         }
         Err(e) => {

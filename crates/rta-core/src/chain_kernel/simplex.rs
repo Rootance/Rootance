@@ -483,6 +483,7 @@ impl Chain {
         witness_free_replay: bool,
         replay_settlement: Option<&StrongBeaconRecord>,
     ) -> Result<PreparedSimplexBlock, String> {
+        self.check_simplex_parent_child_linkage(height, timestamp_unix_ms)?;
         self.clock
             .check_height(self.height, height, timestamp_unix_ms)
             .map_err(|e| format!("SIMPLEX_CLOCK: {e}"))?;
