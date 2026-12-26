@@ -825,3 +825,207 @@ fn cli_errors_keep_the_server_details_and_explain_missing_pins() {
     assert!(hint.starts_with("BEACON_PROOF_UNPINNED: ") && hint.contains("--consensus-pk-digest"));
     assert_eq!(explain_unpinned("BEACON_PROOF_INVALID".into()), "BEACON_PROOF_INVALID");
 }
+
+#[test]
+fn cbor_burn_gas_quotes_and_submits_in_selected_format_and_surfaces_http_errors() {
+    use std::io::{BufRead, BufReader};
+
+    let dir = env::temp_dir().join(format!("rta-cli-burn-gas-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let key_path = dir.join("alice.cbor");
+    keys::keygen(&[
+        "keygen".into(),
+        "--alg".into(),
+        "es256".into(),
+        "--out".into(),
+        key_path.to_str().unwrap().into(),
+    ])
+    .unwrap();
+    let kf = KeyFile::load(key_path.to_str().unwrap()).unwrap();
+    let acct_id = kf.account_id().unwrap();
+    let acct_path = format!("/chain/account/{}", kf.account_id);
+
+    let acct_view = ChainAccountView {
+        account_id: acct_id,
+        is_system_reserved: false,
+        system_id: None,
+        pq_lock: false,
+        is_l2_signer: false,
+        key_epoch: 1,
+        tx_nonce: 3,
+        liquid_uqtn: 10_000_000,
+        locked_bond_uqtn: 0,
+        stake_sheet: None,
+        unbond_unlock_unix_ms: 0,
+        delegated_uqtn: 0,
+        delegated_in_as_validator_uqtn: None,
+        unbonding_uqtn: 0,
+        unbond_unlock_height: 0,
+        minted_gas: 0,
+        received_gas: 0,
+        locked_governance_gas: 0,
+        locked_storage_gas: 0,
+        total_gas: 0,
+        guardian_account: None,
+        guardian_policy_ref: None,
+        pending_recovery: None,
+        recovery_frozen_until_unix_ms: 0,
+        reserve_rate_vote_uqtn: None,
+        pending_validator_rewards_uqtn: None,
+        pending_signer_rewards_uqtn: None,
+        credential_count: 1,
+        credentials: vec![],
+        delegations: vec![],
+    };
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let acct_path_srv = acct_path.clone();
+    let acct_body = WireFormat::Cbor.encode(&acct_view).unwrap();
+    let status_body = WireFormat::Cbor
+        .encode(&json!({
+            "chainId": "standalone",
+            "gas": { "nextBlockMintRateUqtn": 1_000u64 },
+        }))
+        .unwrap();
+    let adm_body = WireFormat::Cbor
+        .encode(&AdmissionResponse {
+            accepted: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let err_body = WireFormat::Cbor.encode(&ApiError::new("NODE_BUSY")).unwrap();
+
+    let server = std::thread::spawn(move || {
+        // First call: happy path (nonce status, nonce acct, quote status, quote acct, POST tx).
+        // Second call: quote status returns 503 CBOR ApiError (nonce status, nonce acct, 503 status).
+        let steps: Vec<(&str, &str, u16, &str, Vec<u8>)> = vec![
+            ("GET", "/chain/status", 200, "OK", status_body.clone()),
+            ("GET", &acct_path_srv, 200, "OK", acct_body.clone()),
+            ("GET", "/chain/status", 200, "OK", status_body.clone()),
+            ("GET", &acct_path_srv, 200, "OK", acct_body.clone()),
+            ("POST", "/chain/tx", 200, "OK", adm_body),
+            ("GET", "/chain/status", 200, "OK", status_body),
+            ("GET", &acct_path_srv, 200, "OK", acct_body),
+            ("GET", "/chain/status", 503, "Service Unavailable", err_body),
+        ];
+        for (method, path, code, reason, resp_body) in steps {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            assert_eq!(req_line.trim_end(), format!("{method} {path} HTTP/1.1"));
+            let mut headers = Vec::new();
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let trimmed = line.trim_end();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap();
+                    }
+                }
+                headers.push(trimmed.to_string());
+            }
+            assert!(
+                headers.iter().any(|h| h == "Accept: application/cbor"),
+                "{method} {path}: {headers:?}"
+            );
+            if method == "POST" {
+                assert!(
+                    headers.iter().any(|h| h == "Content-Type: application/cbor"),
+                    "{headers:?}"
+                );
+                let mut req_body = vec![0u8; content_len];
+                reader.read_exact(&mut req_body).unwrap();
+                let tx: rta_core::chain_kernel::SignedPasskeyTx =
+                    WireFormat::Cbor.decode(&req_body).unwrap();
+                assert_eq!(tx.nonce, 4);
+                match tx.payload {
+                    SystemPrimitivePayload::BurnQtnForGas {
+                        gas_amount,
+                        max_burn_uqtn,
+                        ..
+                    } => {
+                        assert_eq!(gas_amount, 5);
+                        // 0 gas on account => inline-mint 5 + 1 = 6 Gas @ 1000 uQTN + 12.5% slippage = 6750
+                        assert_eq!(max_burn_uqtn, 6_750);
+                    }
+                    other => panic!("unexpected payload: {other:?}"),
+                }
+            }
+            write!(
+                socket,
+                "HTTP/1.1 {code} {reason}\r\nContent-Type: application/cbor\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                resp_body.len()
+            )
+            .unwrap();
+            socket.write_all(&resp_body).unwrap();
+        }
+    });
+
+    let args = [
+        "tx",
+        "burn-gas",
+        "--key",
+        key_path.to_str().unwrap(),
+        "--gas",
+        "5",
+        "--cbor",
+    ]
+    .map(String::from);
+    chain::tx(&args, &url).unwrap();
+
+    let err = chain::tx(&args, &url).unwrap_err();
+    assert!(
+        err.contains("HTTP 503") && err.contains("NODE_BUSY"),
+        "expected HTTP 503 NODE_BUSY, got: {err}"
+    );
+    server.join().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn keygen_and_vanity_reject_format_extension_conflicts_early() {
+    let dir = env::temp_dir().join(format!("rta-cli-keys-conflict-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let json_key = dir.join("alice.json");
+
+    // Impossible 9-char vanity prefix proves validation happens before keygen/mining.
+    let err = keys::keygen(&[
+        "keygen".into(),
+        "--alg".into(),
+        "es256".into(),
+        "--format".into(),
+        "cbor".into(),
+        "--prefix".into(),
+        "ZZZZZZZZZ".into(),
+        "--out".into(),
+        json_key.to_str().unwrap().into(),
+    ])
+    .unwrap_err();
+    assert!(err.contains("conflicts"), "{err}");
+    assert!(!json_key.exists());
+
+    fs::write(&json_key, b"untouched").unwrap();
+    let err = keys::vanity(&[
+        "vanity".into(),
+        "--key".into(),
+        json_key.to_str().unwrap().into(),
+        "--format".into(),
+        "cbor".into(),
+        "--prefix".into(),
+        "ZZZZZZZZZ".into(),
+    ])
+    .unwrap_err();
+    assert!(err.contains("conflicts"), "{err}");
+    assert_eq!(fs::read(&json_key).unwrap(), b"untouched");
+
+    let _ = fs::remove_dir_all(&dir);
+}

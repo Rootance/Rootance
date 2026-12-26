@@ -258,26 +258,14 @@ pub(super) fn tx(args: &[String], base_url: &str) -> Result<(), String> {
                     .unwrap_or_else(|| "1250".into())
                     .parse()
                     .map_err(|_| "invalid --slippage-bps integer")?;
-                let st_r = http_request(
-                    "GET",
-                    &format!("{}/chain/status", base_url),
-                    None,
-                    Some("application/json"),
-                    &[],
-                )?;
-                let st_v: Value = serde_json::from_slice(&st_r.body).map_err(|e| e.to_string())?;
+                let st_raw = get_view(base_url, "/chain/status", fmt)?;
+                let st_v = status_value(fmt, &st_raw)?;
                 let rate = st_v["gas"]["nextBlockMintRateUqtn"]
                     .as_u64()
                     .or_else(|| st_v["gas"]["mintRateUqtn"].as_u64())
                     .ok_or("missing gas.nextBlockMintRateUqtn in /chain/status")?;
-                let ac_r = http_request(
-                    "GET",
-                    &format!("{}/chain/account/{}", base_url, kf.account_id),
-                    None,
-                    Some(fmt.content_type()),
-                    &[],
-                )?;
-                let ac_v: ChainAccountView = fmt.decode(&ac_r.body)?;
+                let ac_raw = get_view(base_url, &format!("/chain/account/{}", kf.account_id), fmt)?;
+                let ac_v: ChainAccountView = fmt.decode(&ac_raw)?;
                 let cur_gas = ac_v.total_gas;
                 let total_units = if cur_gas >= 1 {
                     gas_amount

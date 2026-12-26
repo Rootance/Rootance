@@ -550,6 +550,17 @@ pub(in crate::acme_server) fn faucet(
     let Some(resp_fmt) = negotiate_or_406(stream, req) else {
         return;
     };
+    if !shared_state.lock().unwrap().config.devnet_faucet_enabled {
+        write_wire_error(
+            stream,
+            resp_fmt,
+            403,
+            "Forbidden",
+            &[],
+            &ApiError::new("devnet faucet is disabled on this node"),
+        );
+        return;
+    }
     let Some(req_fmt) = request_wire_or_415(stream, req, resp_fmt) else {
         return;
     };
@@ -621,17 +632,6 @@ pub(in crate::acme_server) fn faucet(
         _ => None,
     };
     let mut st = shared_state.lock().unwrap();
-    if !st.config.devnet_faucet_enabled {
-        write_wire_error(
-            stream,
-            resp_fmt,
-            403,
-            "Forbidden",
-            &[],
-            &ApiError::new("devnet faucet is disabled on this node"),
-        );
-        return;
-    }
     let res = st.chain.settle_gateway_operation(
         GATEWAY_PROPOSER_ACCOUNT,
         GatewayOperation {
@@ -892,5 +892,72 @@ pub(in crate::acme_server) fn submit(
                 &ApiError::with_status(e, "rejected"),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn split_http_response(raw: &[u8]) -> (String, &[u8]) {
+        let sep = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP header separator");
+        let head = String::from_utf8(raw[..sep].to_vec()).unwrap();
+        (head, &raw[sep + 4..])
+    }
+
+    #[test]
+    fn disabled_faucet_rejects_with_403_before_parsing_request_body() {
+        let (_addr, shared) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19999, 0, false);
+        shared.lock().unwrap().config.devnet_faucet_enabled = false;
+
+        for (accept, content_type, expected_fmt) in [
+            (None, None, WireFormat::Json),
+            (Some("application/cbor"), Some("text/plain"), WireFormat::Cbor),
+        ] {
+            let mut headers = BTreeMap::new();
+            if let Some(a) = accept {
+                headers.insert("accept".into(), a.into());
+            }
+            if let Some(ct) = content_type {
+                headers.insert("content-type".into(), ct.into());
+            }
+            let req = HttpRequest {
+                method: "POST".into(),
+                path: "/chain/faucet".into(),
+                is_http11: true,
+                query: BTreeMap::new(),
+                headers,
+                body: b"not-valid-json-or-cbor".to_vec(),
+            };
+            let mut resp = ResponseBuf::default();
+            faucet(&mut resp, &req, &shared);
+            let (head, body) = split_http_response(resp.as_bytes());
+            assert!(head.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{head}");
+            assert!(
+                head.contains(&format!("Content-Type: {}\r\n", expected_fmt.content_type())),
+                "{head}"
+            );
+            let err: ApiError = expected_fmt.decode(body).unwrap();
+            assert_eq!(err.error, "devnet faucet is disabled on this node");
+        }
+
+        // Unacceptable Accept header still returns 406.
+        let mut headers = BTreeMap::new();
+        headers.insert("accept".into(), "text/plain".into());
+        let req = HttpRequest {
+            method: "POST".into(),
+            path: "/chain/faucet".into(),
+            is_http11: true,
+            query: BTreeMap::new(),
+            headers,
+            body: Vec::new(),
+        };
+        let mut resp = ResponseBuf::default();
+        faucet(&mut resp, &req, &shared);
+        let (head, _) = split_http_response(resp.as_bytes());
+        assert!(head.starts_with("HTTP/1.1 406 Not Acceptable\r\n"), "{head}");
     }
 }

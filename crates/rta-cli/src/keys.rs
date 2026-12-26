@@ -3,6 +3,7 @@ use super::*;
 pub(super) fn keygen(args: &[String]) -> Result<(), String> {
     let alg_in = get_opt(args, "--alg").unwrap_or_else(|| "mldsa65".to_string());
     let out = get_opt(args, "--out").ok_or("keygen requires --out <key.json>")?;
+    let saved_fmt = resolve_output_wire_format(args, &out)?;
     let prefix = get_opt(args, "--prefix").unwrap_or_default();
     let suffix = get_opt(args, "--suffix").unwrap_or_default();
     let ignore_case = has_flag(args, "--ignore-case");
@@ -86,7 +87,6 @@ pub(super) fn keygen(args: &[String]) -> Result<(), String> {
         secret_key: ByteBuf::from(sk_bytes.to_vec()),
         jwk,
     };
-    let saved_fmt = resolve_output_wire_format(args, &out)?;
     kf.save_with_args(args, &out)?;
     println!(
         "{}",
@@ -120,6 +120,8 @@ pub(super) fn vanity(args: &[String]) -> Result<(), String> {
     let filter = VanityFilter::new(&prefix, &suffix, ignore_case)?;
 
     if let Some(kp) = get_opt(args, "--key") {
+        let out_path = get_opt(args, "--out").unwrap_or_else(|| kp.clone());
+        let _ = resolve_output_wire_format(args, &out_path)?;
         let mut kf = KeyFile::load(&kp)?;
         let alg = kf.cose_alg()?;
         let t0 = Instant::now();
@@ -128,7 +130,6 @@ pub(super) fn vanity(args: &[String]) -> Result<(), String> {
         let elapsed_ms = t0.elapsed().as_millis() as u64;
         kf.account_id = acct_id.to_base64url();
         kf.derivation_nonce = dnonce.to_string();
-        let out_path = get_opt(args, "--out").unwrap_or(kp);
         kf.save_with_args(args, &out_path)?;
         println!(
             "{}",

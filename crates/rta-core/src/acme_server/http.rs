@@ -336,6 +336,11 @@ impl Write for ResponseBuf {
 }
 
 impl ResponseBuf {
+    #[cfg(test)]
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
     /// Sends the response under one overall deadline (10 s plus 1 s per 16 KiB), so a client that
     /// drains a few bytes at a time cannot hold a worker by restarting a per-write timeout.
     pub(super) fn send(&self, stream: &mut TcpStream) -> std::io::Result<()> {
