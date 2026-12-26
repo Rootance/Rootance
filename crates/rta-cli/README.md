@@ -2,7 +2,7 @@
 
 Standalone, zero-runtime-dependency user, developer, and validator operator CLI for **Rootance** (`github.com/Rootance/rootance`).
 
-Built strictly on top of `rta-core`'s public Rust APIs with **zero `commonware-*` dependencies** and no external HTTP or OpenSSL runtime dependencies. Generated key and extracted identity secret files are saved atomically with Unix mode `0600` and embed canonical RFC 9052 / RFC 9964 `COSE_Key` or RFC 8949 CBOR.
+Built strictly on top of `rta-core`'s public Rust APIs with **zero `commonware-*` dependencies** and no external HTTP or OpenSSL runtime dependencies. Supports global `--format <json|cbor>` (`RTA_FORMAT` env var, `--json` / `--cbor` aliases; defaults to human-readable `json`, rejecting mixed `--format` vs `.json`/`.cbor` file extensions). Generated key and extracted identity secret files are saved atomically with Unix mode `0600` in isomorphic JSON or RFC 8949 CBOR.
 
 ## Capabilities
 
@@ -110,4 +110,4 @@ Default node endpoint is `--url http://127.0.0.1:18880`.
 
 ## [Threshold protocol 21](../../docs/threshold-protocol-21.md)
 
-Use `threshold order --cbor-file order.cbor --url <gateway>` and `threshold status --call-id 1 --url <gateway>` for the asynchronous gateway. Without pinned keys, returned proof data is marked unverified. Add `--validator-keys keys.json --chain-id CHAIN` to the status command with a trusted array of hexadecimal public keys. Install the matching `rta-validator` executable beside the CLI. It checks finality and inclusion for the returned height offline. This does not establish that the height is the latest available.
+Use `threshold order --file order.json --url <gateway>` (or `--cbor-file order.cbor` with `--format cbor`) and `threshold status --call-id 1 --url <gateway>` for the asynchronous gateway. Without pinned keys, returned proof data is marked unverified. Add `--validator-keys keys.json --chain-id CHAIN` to the status command with a trusted validator roster; `rta-cli` verifies finality and QMDB inclusion proofs for the returned height directly in-process offline (with zero `rta-validator` runtime dependency). This does not establish that the height is the latest available.

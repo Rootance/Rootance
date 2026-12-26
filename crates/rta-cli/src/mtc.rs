@@ -533,8 +533,33 @@ pub(super) fn fetch(args: &[String], base_url: &str) -> Result<(), String> {
         .transpose()?
         .unwrap_or(MtcCaTrack::TrackAPublicWebPki);
     let log_no = mtc_log_number(track, get_opt_checked(args, "--log")?)?;
+    if sub == "tree-head" {
+        let out = get_opt_checked(args, "--out")?;
+        let fmt = if let Some(ref p) = out {
+            resolve_output_wire_format(args, p)?
+        } else {
+            cli_wire_format(args)?
+        };
+        let r = http_request(
+            "GET",
+            &format!("{}/pki/mtc/tree-head", base_url),
+            None,
+            Some(fmt.content_type()),
+            &[],
+        )?;
+        if r.status != 200 {
+            return Err(format!("mtc tree-head failed HTTP {}", r.status));
+        }
+        let head: MtcDualTrackTreeHead = fmt.decode(&r.body)?;
+        if let Some(ref out_p) = out {
+            fs::write(out_p, &r.body).map_err(|e| e.to_string())?;
+            println!("Saved {} bytes to {}", r.body.len(), out_p);
+        } else {
+            print_json_pretty(&head)?;
+        }
+        return Ok(());
+    }
     let url = match sub.as_str() {
-        "tree-head" => format!("{}/pki/mtc/tree-head", base_url),
         "ca" => format!("{}/pki/mtc/{}/ca.pem", base_url, track.slug()),
         "cosigners" => format!("{}/pki/mtc/{}/cosigners.json", base_url, track.slug()),
         "checkpoint" => format!("{}/mtc/{}/{}/checkpoint", base_url, track.slug(), log_no),

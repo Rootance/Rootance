@@ -46,12 +46,12 @@ pub struct FinalityPacket {
 }
 
 impl FinalityPacket {
-    pub fn encode(entry: &FinalizedSimplexEntry) -> Result<Vec<u8>, String> {
+    pub fn build(entry: &FinalizedSimplexEntry) -> Result<Self, String> {
         let l = &entry.ledger_block;
         if !l.gateway_fees.is_empty() {
             return Err("unexpected local settlement".into());
         }
-        let packet = Self {
+        Ok(Self {
             version: rta_zk::threshold::VERSION,
             block: entry.simplex_block.clone(),
             summary: l.to_summary(""),
@@ -67,9 +67,20 @@ impl FinalityPacket {
                 .map(StableCodec::to_repr)
                 .collect::<Result<_, _>>()?,
             fast_plane: l.fast_plane_finality_sig.clone(),
-        };
-        let bytes = cbor2::to_canonical_vec(&packet).map_err(|e| e.to_string())?;
-        if bytes.len() > MAX_FINALITY_PACKET {
+        })
+    }
+
+    pub fn encode(entry: &FinalizedSimplexEntry) -> Result<Vec<u8>, String> {
+        Self::encode_wire(entry, rta_core::wire_codec::WireFormat::Cbor)
+    }
+
+    pub fn encode_wire(
+        entry: &FinalizedSimplexEntry,
+        format: rta_core::wire_codec::WireFormat,
+    ) -> Result<Vec<u8>, String> {
+        let packet = Self::build(entry)?;
+        let bytes = format.encode(&packet)?;
+        if format == rta_core::wire_codec::WireFormat::Cbor && bytes.len() > MAX_FINALITY_PACKET {
             return Err("finality packet exceeds limit".into());
         }
         Ok(bytes)
@@ -85,6 +96,34 @@ impl FinalityPacket {
         suffix: &[SimplexBlock],
     ) -> Result<FinalizedSimplexEntry, String> {
         let packet: Self = rta_zk::threshold::decode(bytes, MAX_FINALITY_PACKET)?;
+        packet.verify_decoded(scheme, chain, height, suffix)
+    }
+
+    pub fn verify_wire(
+        format: rta_core::wire_codec::WireFormat,
+        bytes: &[u8],
+        scheme: &MlDsa65SimplexScheme,
+        chain: &str,
+        height: u64,
+        suffix: &[SimplexBlock],
+    ) -> Result<FinalizedSimplexEntry, String> {
+        let packet: Self = match format {
+            rta_core::wire_codec::WireFormat::Cbor => {
+                rta_zk::threshold::decode(bytes, MAX_FINALITY_PACKET)?
+            }
+            rta_core::wire_codec::WireFormat::Json => format.decode(bytes)?,
+        };
+        packet.verify_decoded(scheme, chain, height, suffix)
+    }
+
+    pub fn verify_decoded(
+        self,
+        scheme: &MlDsa65SimplexScheme,
+        chain: &str,
+        height: u64,
+        suffix: &[SimplexBlock],
+    ) -> Result<FinalizedSimplexEntry, String> {
+        let packet = self;
         let b = packet.block;
         let s = packet.summary;
         if packet.version != rta_zk::threshold::VERSION

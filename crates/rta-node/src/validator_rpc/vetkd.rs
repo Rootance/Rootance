@@ -7,12 +7,15 @@ pub(super) fn keys(
     archive: Option<&ArchiveSender>,
     p: &str,
 ) {
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
     let requested = p
         .strip_prefix("/pki/vetkd/keys/")
         .or_else(|| p.strip_prefix("/rpc/vetkd/keys/"));
     let known_lm = match parse_query_u64(&req.query, "known_landmark") {
         Ok(v) => v,
-        Err(e) => return write_json(stream, 400, "Bad Request", json!({ "error": e })),
+        Err(e) => return write_wire_error(stream, fmt, 400, "Bad Request", e),
     };
     let omit = wants_omit_pks(req);
     let (legacy_key_bytes, legacy_mpk) = state.lock().unwrap().legacy_vetkd_mpk();
@@ -29,12 +32,7 @@ pub(super) fn keys(
             )
         } else {
             let Ok(parsed) = parse_hex_32(req_id, "key_id") else {
-                return write_json(
-                    stream,
-                    404,
-                    "Not Found",
-                    json!({ "error": "UNKNOWN_MASTER" }),
-                );
+                return write_wire_error(stream, fmt, 404, "Not Found", "UNKNOWN_MASTER");
             };
             (
                 vec![
@@ -58,11 +56,12 @@ pub(super) fn keys(
     let Some(anchored_vec) = query_archive_blocking(archive, |tx| {
         ArchiveRequest::ProveStateMany(keys_to_prove, tx)
     }) else {
-        return write_json(
+        return write_wire_error(
             stream,
+            fmt,
             503,
             "Service Unavailable",
-            json!({ "error": "storage proof engine unavailable" }),
+            "storage proof engine unavailable",
         );
     };
     let primary = &anchored_vec[0];
@@ -74,144 +73,105 @@ pub(super) fn keys(
                     && h.simplex_digest() == *primary.anchor.simplex_digest
             })
     else {
-        return write_json(
+        return write_wire_error(
             stream,
+            fmt,
             503,
             "Service Unavailable",
-            json!({ "error": "state finality unavailable" }),
+            "state finality unavailable",
         );
     };
 
-    let serialize_leaf_only_state_proof_json = |anc: &AnchoredStateProof| -> serde_json::Value {
-        let proof_cbor_hex = cbor2::to_canonical_vec(&anc.proof)
-            .map(hex::encode)
-            .unwrap_or_default();
-        match &anc.proof {
-            VerifiableStateProof::Inclusion {
-                encoded_value,
-                proof_bytes,
-            } => json!({
-                "kind": "inclusion",
-                "anchor_height": anc.anchor.height,
-                "state_key_hex": hex::encode(anc.state_key),
-                "state_root_hex": hex::encode(*anc.anchor.state_root),
-                "encoded_value_hex": hex::encode(encoded_value.as_slice()),
-                "raw_proof_hex": hex::encode(proof_bytes.as_slice()),
-                "verifiable_proof_cbor_hex": proof_cbor_hex,
-            }),
-            VerifiableStateProof::Exclusion { proof_bytes } => json!({
-                "kind": "exclusion",
-                "anchor_height": anc.anchor.height,
-                "state_key_hex": hex::encode(anc.state_key),
-                "state_root_hex": hex::encode(*anc.anchor.state_root),
-                "raw_proof_hex": hex::encode(proof_bytes.as_slice()),
-                "verifiable_proof_cbor_hex": proof_cbor_hex,
-            }),
+    let primary_proof = rta_core::light_client::StateProofEnvelope::Simplex(
+        rta_core::light_client::SimplexStateProof {
+            state_key: ByteArray::new(primary.state_key),
+            proof: primary.proof.to_qmdb_proof(),
+            target_header: header,
+            auth,
+        },
+    );
+    let build_sub_proof = |anc: &AnchoredStateProof| -> rta_core::light_client::SubStateProof {
+        rta_core::light_client::SubStateProof::Simplex {
+            state_key: ByteArray::new(anc.state_key),
+            proof: anc.proof.to_qmdb_proof(),
         }
     };
-    let build_primary_proof_json = |anc: &AnchoredStateProof| -> Option<serde_json::Value> {
-        let mut v = serialize_leaf_only_state_proof_json(anc);
-        attach_simplex_auth(&mut v, header.clone(), auth.clone(), false, true).then_some(v)
-    };
 
-    let Some(mut body) = build_primary_proof_json(primary) else {
-        return write_json(
-            stream,
-            500,
-            "Internal Server Error",
-            json!({ "error": "encode state finality" }),
-        );
-    };
-    body["legacyMasterKeyId"] = json!(legacy_key_hex);
-
-    if let Some(target_id) = is_specific_registered {
+    let resp = if let Some(target_id) = is_specific_registered {
         let VerifiableStateProof::Inclusion { encoded_value, .. } = &primary.proof else {
-            return write_json(
-                stream,
-                404,
-                "Not Found",
-                json!({ "error": "UNKNOWN_MASTER" }),
-            );
+            return write_wire_error(stream, fmt, 404, "Not Found", "UNKNOWN_MASTER");
         };
         let Ok(DecodedStateEntry::VetKdMaster(rec)) =
             decode_state_db_entry(&primary.state_key, encoded_value.as_slice())
         else {
-            return write_json(
+            return write_wire_error(
                 stream,
+                fmt,
                 500,
                 "Internal Server Error",
-                json!({ "error": "corrupt VetKdMaster state entry" }),
+                "corrupt VetKdMaster state entry",
             );
         };
         if *rec.master_key_id != target_id {
-            return write_json(
-                stream,
-                404,
-                "Not Found",
-                json!({ "error": "UNKNOWN_MASTER" }),
-            );
+            return write_wire_error(stream, fmt, 404, "Not Found", "UNKNOWN_MASTER");
         }
-        body["masterKeyId"] = json!(hex::encode(*rec.master_key_id));
-        body["generation"] = json!(rec.generation);
-        body["activatedEpoch"] = json!(rec.activated_epoch);
-        body["status"] = json!(format!("{:?}", rec.status));
-        body["purpose"] = json!(format!("{:?}", rec.purpose));
-        if !rec.mpk.b_packed.is_empty() {
-            if let Ok(mpk_bytes) = cbor2::to_canonical_vec(&rec.mpk) {
-                body["mpkCborHex"] = json!(hex::encode(mpk_bytes));
+        let mpk = (!rec.mpk.b_packed.is_empty()).then(|| rec.mpk.clone());
+        let budget_proof = anchored_vec
+            .get(1)
+            .filter(|anc| matches!(anc.proof, VerifiableStateProof::Inclusion { .. }))
+            .map(build_sub_proof);
+        let (directory, directory_proof) = match anchored_vec.get(2) {
+            Some(dir_anc) if matches!(dir_anc.proof, VerifiableStateProof::Inclusion { .. }) => {
+                let dir_opt = match &dir_anc.proof {
+                    VerifiableStateProof::Inclusion { encoded_value, .. } => {
+                        match decode_state_db_entry(&dir_anc.state_key, encoded_value.as_slice()) {
+                            Ok(DecodedStateEntry::VetKdDirectory(dir)) => Some(dir),
+                            _ => None,
+                        }
+                    }
+                    VerifiableStateProof::Exclusion { .. } => None,
+                };
+                (dir_opt, Some(build_sub_proof(dir_anc)))
             }
-        }
-        if let Some(budget_anc) = anchored_vec.get(1) {
-            if matches!(budget_anc.proof, VerifiableStateProof::Inclusion { .. }) {
-                body["budgetProof"] = serialize_leaf_only_state_proof_json(budget_anc);
-            }
-        }
-        if let Some(dir_anc) = anchored_vec.get(2) {
-            if matches!(dir_anc.proof, VerifiableStateProof::Inclusion { .. }) {
-                body["directoryProof"] = serialize_leaf_only_state_proof_json(dir_anc);
-            }
+            _ => (None, None),
+        };
+        rta_core::light_client::VetKdKeysResponse {
+            legacy_master_key_id: ByteArray::new(legacy_key_bytes),
+            master_key_id: Some(rec.master_key_id),
+            mpk,
+            directory,
+            primary_proof,
+            directory_proof,
+            budget_proof,
         }
     } else {
-        if requested.is_some() {
-            if let Ok(mpk_bytes) = cbor2::to_canonical_vec(&legacy_mpk) {
-                body["mpkCborHex"] = json!(hex::encode(mpk_bytes));
-            }
-        }
-        if let Some(dir_anc) = anchored_vec.get(1) {
-            match &dir_anc.proof {
+        let mpk = requested.is_some().then_some(legacy_mpk);
+        let (directory, directory_proof) = match anchored_vec.get(1) {
+            Some(dir_anc) => match &dir_anc.proof {
                 VerifiableStateProof::Inclusion { encoded_value, .. } => {
-                    if let Ok(DecodedStateEntry::VetKdDirectory(dir)) =
-                        decode_state_db_entry(&dir_anc.state_key, encoded_value.as_slice())
-                    {
-                        body["directoryProof"] = serialize_leaf_only_state_proof_json(dir_anc);
-                        let entries: Vec<serde_json::Value> = dir
-                            .entries
-                            .iter()
-                            .map(|e| {
-                                json!({
-                                    "masterKeyId": hex::encode(*e.master_key_id),
-                                    "generation": e.generation,
-                                    "mpkDigestHex": hex::encode(*e.mpk_digest),
-                                    "activatedEpoch": e.activated_epoch,
-                                    "status": format!("{:?}", e.status),
-                                    "purpose": format!("{:?}", e.purpose),
-                                })
-                            })
-                            .collect();
-                        body["directoryVersion"] = json!(dir.version);
-                        body["activeIdentityKeyId"] =
-                            json!(dir.active_identity_key.map(|k| hex::encode(*k)));
-                        body["masters"] = json!(entries);
+                    match decode_state_db_entry(&dir_anc.state_key, encoded_value.as_slice()) {
+                        Ok(DecodedStateEntry::VetKdDirectory(dir)) => {
+                            (Some(dir), Some(build_sub_proof(dir_anc)))
+                        }
+                        _ => (None, None),
                     }
                 }
-                VerifiableStateProof::Exclusion { .. } => {
-                    body["directoryProof"] = serialize_leaf_only_state_proof_json(dir_anc);
-                    body["directoryVersion"] = json!(0);
-                    body["activeIdentityKeyId"] = serde_json::Value::Null;
-                    body["masters"] = json!([]);
-                }
-            }
+                VerifiableStateProof::Exclusion { .. } => (
+                    Some(rta_core::state_delta::VetKdDirectorySummary::default()),
+                    Some(build_sub_proof(dir_anc)),
+                ),
+            },
+            None => (None, None),
+        };
+        rta_core::light_client::VetKdKeysResponse {
+            legacy_master_key_id: ByteArray::new(legacy_key_bytes),
+            master_key_id: None,
+            mpk,
+            directory,
+            primary_proof,
+            directory_proof,
+            budget_proof: None,
         }
-    }
-    write_json(stream, 200, "OK", body);
+    };
+    write_wire(stream, fmt, 200, "OK", &resp);
 }

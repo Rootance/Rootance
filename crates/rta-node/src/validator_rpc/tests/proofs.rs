@@ -98,12 +98,25 @@ fn validator_rpc_falls_back_to_verified_stark_across_epochs_without_cut() {
     };
     assert_eq!(auth.verify_header(&header, &trust).unwrap(), (1, pin, true));
     let (header, auth) = build().unwrap();
-    let mut legacy_json = json!({});
-    assert!(
-        !attach_portable_simplex_proof_fields(&mut legacy_json, header, auth),
-        "legacy JSON beacon/TSA endpoints must fail closed rather than emit simplex-stark"
+    let stark_env = rta_core::light_client::BeaconProofEnvelope::Simplex(
+        rta_core::light_client::SimplexBeaconProofCbor {
+            version: 1,
+            beacon_kind: "height".into(),
+            target_header: header,
+            auth,
+        },
     );
-    assert!(legacy_json.get("proofFormat").is_none());
+    for fmt in [
+        rta_core::wire_codec::WireFormat::Json,
+        rta_core::wire_codec::WireFormat::Cbor,
+    ] {
+        let raw = fmt.encode(&stark_env).unwrap();
+        let verified =
+            rta_core::light_client::verify_randomness_beacon_proof_wire(fmt, &raw, &trust, None)
+                .unwrap();
+        assert_eq!(verified.height, 1);
+        assert!(verified.consensus_pk_pinned);
+    }
     assert!(
         build().is_none(),
         "old QC must not be paired with the new roster"
@@ -646,68 +659,38 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
                 std::thread::sleep(Duration::from_millis(10));
             }
 
-            let assert_certified_bundle = |v: &serde_json::Value| {
-                assert_eq!(v["proof_format"], "qmdb-current-v8");
-                assert_eq!(v["anchor_height"], 2);
-                let sb_bytes =
-                    hex::decode(v["simplex_block_cbor_hex"].as_str().unwrap()).unwrap();
-                let sb: SimplexBlock = cbor2::from_slice(&sb_bytes).unwrap();
-                let cert_bytes = hex::decode(v["certificate_hex"].as_str().unwrap()).unwrap();
-                let cert = MlDsa65Certificate::decode_cfg(cert_bytes, &1usize).unwrap();
-                assert!(
-                    verify_finalization(&verifier_scheme, &sb, sb.digest(), &cert),
-                    "attached ML-DSA-65 finality certificate must verify Simplex block"
-                );
-                assert_eq!(
-                    v["block_summary"]["header_hash_hex"].as_str().unwrap(),
-                    hex::encode(*sb.expected_header_hash),
-                    "block_summary header_hash must match certified Simplex block"
-                );
-            };
-
-            // 1. Self-verifying Account inclusion proof:
-            let (code, _, _, body) = forward_http_once(
-                &addr_clone,
-                "GET",
-                &format!("/rpc/account/{val_acct}/proof"),
-                "",
-                &[],
-                Duration::from_secs(2),
-            )
-            .unwrap();
-            assert_eq!(code, 200);
-            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_certified_bundle(&v);
-            let env = rta_core::light_client::SimplexStateProofCbor::from_json(&v).unwrap();
             let pin = rta_core::light_client::compute_simplex_validator_set_digest(&[*pk.as_array()]);
             let trust = rta_core::light_client::SimplexVerifierTrust {
                 pinned_validator_set_digest: Some(&pin),
                 ..Default::default()
             };
-            let account_bytes = VerifiableStateProof::verify_portable(
-                &env, &acct_state_key(&val_acct), &trust,
-            ).unwrap().unwrap();
-            assert_eq!(decode_acct_value(&val_acct, &account_bytes).unwrap().account_id, val_acct);
-            assert_eq!(v["kind"], "inclusion");
-            assert_eq!(v["exists"], true);
-            assert_eq!(
-                v["state_root_hex"], v["block_summary"]["state_root_hex"],
-                "proved state_root must match certified block header state_root"
-            );
-            let root_bytes: [u8; 32] = hex::decode(v["state_root_hex"].as_str().unwrap())
-                .unwrap()
-                .try_into()
+
+            // 1. Self-verifying Account inclusion proof (both JSON and CBOR):
+            for fmt in [WireFormat::Json, WireFormat::Cbor] {
+                let (code, _, ct, _, _, body) = crate::gateway_edge::UpstreamKeepAlivePool::new()
+                    .forward_http(
+                        &addr_clone,
+                        "GET",
+                        &format!("/rpc/account/{val_acct}/proof"),
+                        "",
+                        fmt.content_type(),
+                        &[],
+                        Duration::from_secs(2),
+                    )
+                    .unwrap();
+                assert_eq!(code, 200);
+                assert_eq!(ct, fmt.content_type());
+                let verified = rta_core::light_client::verify_account_proof_wire(
+                    fmt,
+                    &body,
+                    Some(&val_acct),
+                    &trust,
+                )
                 .unwrap();
-            let root_digest = Sha256Digest::from(root_bytes);
-            let proof: VerifiableStateProof = cbor2::from_slice(
-                &hex::decode(v["verifiable_proof_cbor_hex"].as_str().unwrap()).unwrap(),
-            )
-            .unwrap();
-            let key_bytes: [u8; 32] = hex::decode(v["state_key_hex"].as_str().unwrap())
-                .unwrap()
-                .try_into()
-                .unwrap();
-            assert!(proof.verify(&key_bytes, &root_digest).unwrap().is_some());
+                assert_eq!(verified.height, 2);
+                assert!(verified.consensus_pk_pinned);
+                assert_eq!(verified.account.unwrap().account_id, val_acct);
+            }
 
             {
                 use rta_core::qvsp::{AppProof, AppQuery, AppRecordState};
@@ -750,145 +733,150 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
                 }
             }
             // 2. Certificate active inclusion proof (via stateless gateway!) + never-issued exclusion proof:
-            let (code, _, _, body) = forward_http_once(
-                &gw_clone,
-                "GET",
-                &format!("/chain/cert/{}/proof", hex::encode(smt_key)),
-                "",
-                &[],
-                Duration::from_secs(2),
-            )
-            .unwrap();
-            assert_eq!(code, 200);
-            let cv: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_certified_bundle(&cv);
-            assert_eq!(cv["status"], "active");
-            assert_eq!(cv["subject_dn"], "CN=rpc-proof.qtn.network");
+            for fmt in [WireFormat::Json, WireFormat::Cbor] {
+                let (code, _, ct, _, _, body) = crate::gateway_edge::UpstreamKeepAlivePool::new()
+                    .forward_http(
+                        &gw_clone,
+                        "GET",
+                        &format!("/chain/cert/{}/proof", hex::encode(smt_key)),
+                        "",
+                        fmt.content_type(),
+                        &[],
+                        Duration::from_secs(2),
+                    )
+                    .unwrap();
+                assert_eq!(code, 200);
+                assert_eq!(ct, fmt.content_type());
+                let cv: rta_core::light_client::CertProofResponse = fmt.decode(&body).unwrap();
+                assert_eq!(cv.status, "active");
+                assert_eq!(cv.record.as_ref().unwrap().subject_dn, "CN=rpc-proof.qtn.network");
+                let verified_cert = cv.proof.verify_entry(Some(&cert_state_key(&smt_key)), &trust).unwrap();
+                assert_eq!(verified_cert.height, 2);
+                assert!(verified_cert.entry.is_some());
+            }
 
-            let (code, _, _, body) = forward_http_once(
-                &gw_clone,
-                "GET",
-                &format!("/chain/state/proof/{}", hex::encode(cert_state_key(&[0xEE; 32]))),
-                "",
-                &[],
-                Duration::from_secs(2),
-            )
-            .unwrap();
-            assert_eq!(code, 200);
-            let ev: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_certified_bundle(&ev);
-            assert_eq!(ev["kind"], "exclusion");
-            let eproof: VerifiableStateProof = cbor2::from_slice(
-                &hex::decode(ev["verifiable_proof_cbor_hex"].as_str().unwrap()).unwrap(),
-            )
-            .unwrap();
-            let ekey: [u8; 32] = hex::decode(ev["state_key_hex"].as_str().unwrap())
-                .unwrap()
-                .try_into()
+            let absent_key = cert_state_key(&[0xEE; 32]);
+            for fmt in [WireFormat::Json, WireFormat::Cbor] {
+                let (code, _, ct, _, _, body) = crate::gateway_edge::UpstreamKeepAlivePool::new()
+                    .forward_http(
+                        &gw_clone,
+                        "GET",
+                        &format!("/chain/state/proof/{}", hex::encode(absent_key)),
+                        "",
+                        fmt.content_type(),
+                        &[],
+                        Duration::from_secs(2),
+                    )
+                    .unwrap();
+                assert_eq!(code, 200);
+                assert_eq!(ct, fmt.content_type());
+                let ev = rta_core::light_client::verify_state_proof_wire(
+                    fmt,
+                    &body,
+                    Some(&absent_key),
+                    &trust,
+                )
                 .unwrap();
-            assert!(eproof.verify(&ekey, &root_digest).unwrap().is_none());
+                assert_eq!(ev.height, 2);
+                assert!(ev.entry.is_none());
+            }
 
             // 3. BlockMmb proof for historical Block #1 (`leaf_idx = 0`) anchored directly to
             //    certified Block #2's `block_summary.block_mmb_root_hex` (proxied via gateway!):
-            let (code, _, _, body) = forward_http_once(
-                &gw_clone,
-                "GET",
-                "/chain/mmb/block/0/proof",
-                "",
-                &[],
-                Duration::from_secs(2),
-            )
-            .unwrap();
-            assert_eq!(code, 200);
-            let bv: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_certified_bundle(&bv);
-            assert_eq!(bv["anchored_to_header_root"], true);
-            assert_eq!(
-                bv["block_mmb_root_hex"], bv["block_summary"]["block_mmb_root_hex"],
-                "historical BlockMmb proof must anchor directly to certified head block header"
-            );
-            let b_root = Sha256Digest::from(
-                <[u8; 32]>::try_from(
-                    hex::decode(bv["block_mmb_root_hex"].as_str().unwrap()).unwrap(),
+            for fmt in [WireFormat::Json, WireFormat::Cbor] {
+                let (code, _, ct, _, _, body) = crate::gateway_edge::UpstreamKeepAlivePool::new()
+                    .forward_http(
+                        &gw_clone,
+                        "GET",
+                        "/chain/mmb/block/0/proof",
+                        "",
+                        fmt.content_type(),
+                        &[],
+                        Duration::from_secs(2),
+                    )
+                    .unwrap();
+                assert_eq!(code, 200);
+                assert_eq!(ct, fmt.content_type());
+                let bv: AnchoredBlockMmbProofResponse = fmt.decode(&body).unwrap();
+                assert!(bv.anchored_to_header_root);
+                let sb = bv.simplex_block.as_ref().unwrap();
+                let cert = MlDsa65Certificate::decode_cfg(
+                    bv.certificate.as_ref().unwrap().to_vec(),
+                    &1usize,
                 )
-                .unwrap(),
-            );
-            let b_proof = crate::storage_engine::L1HeaderInclusionProof {
-                tree_size: bv["tree_size"].as_u64().unwrap(),
-                leaf_idx: 0,
-                proof_bytes: serde_bytes::ByteBuf::from(
-                    hex::decode(bv["proof_hex"].as_str().unwrap()).unwrap(),
-                ),
-            };
-            assert!(StorageEngine::<cw_tokio::Context>::verify_mmb_inclusion(
-                &b_proof,
-                0,
-                &sdigest1_bytes,
-                &b_root
-            ));
+                .unwrap();
+                assert!(verify_finalization(&verifier_scheme, sb, sb.digest(), &cert));
+                assert_eq!(
+                    hex::encode(*bv.block_mmb_root),
+                    bv.block_summary.as_ref().unwrap().block_mmb_root_hex,
+                    "historical BlockMmb proof must anchor directly to certified head block header"
+                );
+                let b_root = Sha256Digest::from(*bv.block_mmb_root);
+                let b_proof = crate::storage_engine::L1HeaderInclusionProof {
+                    tree_size: bv.tree_size,
+                    leaf_idx: 0,
+                    proof_bytes: bv.proof,
+                };
+                assert!(StorageEngine::<cw_tokio::Context>::verify_mmb_inclusion(
+                    &b_proof,
+                    0,
+                    &sdigest1_bytes,
+                    &b_root
+                ));
+            }
 
             // 4. Dual-Track MtcTiledLogStore RFC 9162 subtree inclusion proof anchored to
-            //    certified Block #2 `ct_mmb_root_hex` + C2SP tlog-tiles entry bundle via gateway!
-            let (code, _, _, body) = forward_http_once(
-                &gw_clone,
-                "GET",
-                "/chain/mmb/ct/0/proof?track=track-a",
-                "",
-                &[],
-                Duration::from_secs(2),
-            )
-            .unwrap();
-            assert_eq!(code, 200);
-            let ctv: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_certified_bundle(&ctv);
-            assert_eq!(ctv["anchored_to_header_root"], true);
-            assert_eq!(ctv["ct_mmb_root_hex"], ctv["block_summary"]["ct_mmb_root_hex"]);
-            let ct_root: [u8; 32] = hex::decode(ctv["ct_mmb_root_hex"].as_str().unwrap())
-                .unwrap()
-                .try_into()
-                .unwrap();
-            let inc_bytes = hex::decode(ctv["inclusion_proof_hex"].as_str().unwrap()).unwrap();
-            let reconstructed = AnchoredMtcInclusionProof {
-                anchor: CommitAnchor {
-                    height: 2,
-                    header_hash: ByteArray::new([0u8; 32]),
-                    simplex_digest: ByteArray::new([0u8; 32]),
-                    state_root: ByteArray::new([0u8; 32]),
-                    block_mmb_leaves: 2,
-                    block_mmb_root: ByteArray::new([0u8; 32]),
-                    ct_mmb_leaves: 1,
-                    ct_mmb_root: ByteArray::new(ct_root),
-                },
-                block_record: None,
-                pen: ctv["pen"].as_u64().unwrap(),
-                track: MtcCaTrack::TrackAPublicWebPki,
-                log_number: ctv["log_number"].as_u64().unwrap() as u16,
-                leaf_idx: ctv["leaf_idx"].as_u64().unwrap(),
-                tree_size: ctv["tree_size"].as_u64().unwrap(),
-                track_root_hash: hex::decode(ctv["track_root_hash_hex"].as_str().unwrap())
-                    .unwrap()
-                    .try_into()
-                    .unwrap(),
-                sibling_track_log_number: ctv["sibling_track_log_number"].as_u64().unwrap() as u16,
-                sibling_track_tree_size: ctv["sibling_track_tree_size"].as_u64().unwrap(),
-                sibling_track_root_hash: hex::decode(
-                    ctv["sibling_track_root_hash_hex"].as_str().unwrap(),
-                )
-                .unwrap()
-                .try_into()
-                .unwrap(),
-                historical_generations_digest: hex::decode(
-                    ctv["historical_generations_digest_hex"].as_str().unwrap(),
-                )
-                .unwrap()
-                .try_into()
-                .unwrap(),
-                historical_binding: None,
-                encoded_entry: hex::decode(ctv["encoded_entry_hex"].as_str().unwrap()).unwrap(),
-                inclusion_proof: inc_bytes,
-            };
-            assert_eq!(reconstructed.encoded_entry, expected_entry_bytes);
-            reconstructed.verify_against_ct_root(&ct_root).unwrap();
+            //    certified Block #2 `ct_mmb_root` + C2SP tlog-tiles entry bundle via gateway!
+            for fmt in [WireFormat::Json, WireFormat::Cbor] {
+                let (code, _, ct, _, _, body) = crate::gateway_edge::UpstreamKeepAlivePool::new()
+                    .forward_http(
+                        &gw_clone,
+                        "GET",
+                        "/chain/mmb/ct/0/proof?track=track-a",
+                        "",
+                        fmt.content_type(),
+                        &[],
+                        Duration::from_secs(2),
+                    )
+                    .unwrap();
+                assert_eq!(code, 200);
+                assert_eq!(ct, fmt.content_type());
+                let ctv: AnchoredMtcInclusionProofResponse = fmt.decode(&body).unwrap();
+                assert!(ctv.anchored_to_header_root);
+                assert_eq!(
+                    hex::encode(*ctv.ct_mmb_root),
+                    ctv.block_summary.as_ref().unwrap().ct_mmb_root_hex
+                );
+                let ct_root = *ctv.ct_mmb_root;
+                let reconstructed = AnchoredMtcInclusionProof {
+                    anchor: CommitAnchor {
+                        height: 2,
+                        header_hash: ByteArray::new([0u8; 32]),
+                        simplex_digest: ByteArray::new([0u8; 32]),
+                        state_root: ByteArray::new([0u8; 32]),
+                        block_mmb_leaves: 2,
+                        block_mmb_root: ByteArray::new([0u8; 32]),
+                        ct_mmb_leaves: 1,
+                        ct_mmb_root: ByteArray::new(ct_root),
+                    },
+                    block_record: None,
+                    pen: ctv.pen,
+                    track: MtcCaTrack::TrackAPublicWebPki,
+                    log_number: ctv.log_number,
+                    leaf_idx: ctv.leaf_idx,
+                    tree_size: ctv.tree_size,
+                    track_root_hash: *ctv.track_root_hash,
+                    sibling_track_log_number: ctv.sibling_track_log_number,
+                    sibling_track_tree_size: ctv.sibling_track_tree_size,
+                    sibling_track_root_hash: *ctv.sibling_track_root_hash,
+                    historical_generations_digest: *ctv.historical_generations_digest,
+                    historical_binding: None,
+                    encoded_entry: ctv.encoded_entry.into_vec(),
+                    inclusion_proof: ctv.inclusion_proof.into_vec(),
+                };
+                assert_eq!(reconstructed.encoded_entry, expected_entry_bytes);
+                reconstructed.verify_against_ct_root(&ct_root).unwrap();
+            }
 
             // Fetch C2SP tlog-tiles partial entry bundle directly through stateless gateway!
             let (tile_code, _, _, tile_body) = forward_http_once(
@@ -987,12 +975,34 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
             assert_eq!(k1_h, 2);
             assert_eq!(verified_rec.activated_epoch, 1);
             assert_eq!(verified_mpk.master_key_id(), k1_id);
-            // `[P2-8]`: `/pki/vetkd/keys*` omits legacy multi-MB `simplex_block_cbor_hex` and
-            // deduplicates header/finality proofs across nested `budgetProof` / `directoryProof`!
             assert!(k1_json.get("simplex_block_cbor_hex").is_none());
-            assert!(k1_json["budgetProof"].get("simplexHeaderCborHex").is_none());
-            assert!(k1_json["budgetProof"].get("simplexAuthCborHex").is_none());
-            assert!(k1_json["directoryProof"].get("simplexHeaderCborHex").is_none());
+            assert!(k1_json.get("mpkCborHex").is_none());
+            assert!(k1_json["budget_proof"]["Simplex"].get("target_header").is_none());
+            assert!(k1_json["directory_proof"]["Simplex"].get("target_header").is_none());
+            let (k1_cbor_code, _, k1_cbor_ct, _, _, k1_cbor_body) =
+                crate::gateway_edge::UpstreamKeepAlivePool::new()
+                    .forward_http(
+                        &gw_clone,
+                        "GET",
+                        &format!("/pki/vetkd/keys/{}", hex::encode(k1_id)),
+                        "",
+                        "application/cbor",
+                        &[],
+                        Duration::from_secs(2),
+                    )
+                    .unwrap();
+            assert_eq!((k1_cbor_code, k1_cbor_ct.as_str()), (200, "application/cbor"));
+            let (k1_ch, k1_crec, _) = rta_core::light_client::verify_vetkd_master_wire(
+                WireFormat::Cbor,
+                &k1_cbor_body,
+                &chain_id_for_rpc,
+                2,
+                &trust,
+                &k1_id,
+            )
+            .unwrap();
+            assert_eq!(k1_ch, 2);
+            assert_eq!(k1_crec.activated_epoch, 1);
 
             let (nf_code, _, _, _) = forward_http_once(
                 &gw_clone,
@@ -1043,8 +1053,8 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
 
             // `[P2-9]`: Direct `SignedPasskeyTx` JSON is routed properly through stateless gateway,
             // while non-`DeriveVetKdByKey` transactions are rejected with 400 on BOTH gateway & validator!
-            let derive_json = serde_json::to_vec(&derive_tx).unwrap();
-            let (drv_json_code, _, _, _) = forward_http_once(
+            let derive_json = WireFormat::Json.encode(&derive_tx).unwrap();
+            let (drv_json_code, _, drv_json_ct, drv_json_body) = forward_http_once(
                 &gw_clone,
                 "POST",
                 "/pki/vetkd/derive",
@@ -1053,7 +1063,13 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
                 Duration::from_secs(2),
             )
             .unwrap();
-            assert_eq!(drv_json_code, 202);
+            assert_eq!(
+                drv_json_code,
+                202,
+                "POST /pki/vetkd/derive JSON failed: {}",
+                String::from_utf8_lossy(&drv_json_body)
+            );
+            assert_eq!(drv_json_ct, "application/json");
 
             let wrong_tx = rta_core::chain_kernel::sign_passkey_tx_for_chain(
                 &chain_id_for_rpc,

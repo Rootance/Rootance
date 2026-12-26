@@ -79,12 +79,22 @@ fn main() {
         },
     );
     let order = GatewayOrder { request, fee: None };
+    let mint_json: serde_json::Value = serde_json::from_slice(
+        &rta_core::wire_codec::WireFormat::Json.encode(&mint).unwrap(),
+    )
+    .unwrap();
+    let order_json: serde_json::Value = serde_json::from_slice(
+        &rta_core::wire_codec::WireFormat::Json.encode(&order).unwrap(),
+    )
+    .unwrap();
     println!(
         "{}",
         serde_json::json!({
             "account":account.to_string(),
             "mint":hex::encode(cbor2::to_canonical_vec(&mint).unwrap()),
-            "order":hex::encode(cbor2::to_canonical_vec(&order).unwrap())
+            "mint_json":mint_json,
+            "order":hex::encode(cbor2::to_canonical_vec(&order).unwrap()),
+            "order_json":order_json
         })
     );
 }
@@ -92,63 +102,45 @@ fn main() {
 /// The local runner pins all four keys independently and supplies the proof
 /// returned by the gateway. No process seed is needed for verification.
 fn verify_proof() {
-    use commonware_cryptography::sha256::Digest;
-    use commonware_utils::{ordered::Set, TryCollect};
     use rta_core::{
         chain_kernel::ThresholdSyscallReceipt,
-        state_delta::{
-            decode_state_db_entry, receipt_state_key, syscall_state_key, DecodedStateEntry,
+        light_client::{
+            compute_simplex_validator_set_digest, SimplexVerifierTrust, ThresholdStatusResponse,
         },
-    };
-    use rta_node::{
-        consensus_node::SimplexBlock,
-        finality_wire::FinalityPacket,
-        mldsa_scheme::{default_simplex_namespace, MlDsa65PublicKey, MlDsa65SimplexScheme},
-        storage_engine::VerifiableStateProof,
+        ring::PK_BYTES,
+        state_delta::DecodedStateEntry,
+        wire_codec::WireFormat,
     };
     let j: serde_json::Value = serde_json::from_reader(std::io::stdin().lock()).unwrap();
-    let raw = |v: &serde_json::Value| hex::decode(v.as_str().unwrap()).unwrap();
-    let keys: Set<_> = j["keys"]
+    let mut raw_pks: Vec<[u8; PK_BYTES]> = j["keys"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|k| MlDsa65PublicKey::from_bytes(raw(k).try_into().unwrap()).unwrap())
-        .try_collect()
-        .unwrap();
-    assert_eq!(keys.len(), 4);
-    let scheme = MlDsa65SimplexScheme::verifier(default_simplex_namespace(), keys);
-    let suffix: Vec<SimplexBlock> = j["suffix"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|s| rta_zk::threshold::decode(&raw(s), 4 * 1024 * 1024).unwrap())
+        .map(|k| {
+            hex::decode(k.as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap()
+        })
         .collect();
-    let entry = FinalityPacket::verify(
-        &raw(&j["packet"]),
-        &scheme,
-        "qtn-e2e-21",
-        j["height"].as_u64().unwrap(),
-        &suffix,
-    )
-    .unwrap();
-    let proof: VerifiableStateProof =
-        rta_zk::threshold::decode(&raw(&j["proof"]), 2 * 1024 * 1024).unwrap();
-    let pending = j["kind"] == "pending";
-    let key = if pending {
-        syscall_state_key(1)
-    } else {
-        receipt_state_key(1)
+    assert_eq!(raw_pks.len(), 4);
+    raw_pks.sort_unstable();
+    let pin = compute_simplex_validator_set_digest(&raw_pks);
+    let trust = SimplexVerifierTrust {
+        pinned_validator_set_digest: Some(&pin),
+        cached_validator_pks: Some(&raw_pks),
+        ..Default::default()
     };
-    let value = proof
-        .verify(&key, &Digest::from(entry.ledger_block.state_root))
-        .unwrap()
-        .unwrap();
-    assert_eq!(hex::encode(value), j["value"].as_str().unwrap());
-    match decode_state_db_entry(&key, value).unwrap() {
+    let resp: ThresholdStatusResponse =
+        WireFormat::Json.decode(j["status"].to_string().as_bytes()).unwrap();
+    let pending = resp.kind == "pending";
+    let (height, decoded, _, pinned) = resp.verify(1, "qtn-e2e-21", &trust).unwrap();
+    assert!(pinned);
+    match decoded {
         DecodedStateEntry::PendingSyscall(c) if pending => {
             assert_eq!(c.call_id(), 1);
             assert_eq!(c.paid_gas(), 50);
-            assert!(c.execution().unwrap().context.expires_at_height > entry.height);
+            assert!(c.execution().unwrap().context.expires_at_height > height);
         }
         DecodedStateEntry::CompletedReceipt(ThresholdSyscallReceipt::Expired {
             call_id: 1,
@@ -156,7 +148,7 @@ fn verify_proof() {
             completed_height,
             ..
         }) if !pending => {
-            assert!(completed_height <= entry.height);
+            assert!(completed_height <= height);
         }
         _ => panic!("unexpected proven state"),
     }
@@ -171,9 +163,8 @@ fn verify_proof() {
 /// 4. Streamed `V12` witness verification (`<= 384 KiB` frames), `FinalityPacket` + `VerifiableStateProof`
 ///    receipt verification through `rta-gateway`, and Module-MP12 plaintext decryption.
 fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
-    use commonware_cryptography::{sha256::Digest, Signer as _};
+    use commonware_cryptography::Signer as _;
     use commonware_runtime::{tokio as cw, Runner as _, Supervisor as _};
-    use commonware_utils::{ordered::Set, TryCollect};
     use rta_core::{
         account_id::AccountId,
         chain_kernel::{
@@ -203,15 +194,9 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         },
     };
     use rta_node::{
-        consensus_node::SimplexBlock,
-        finality_wire::FinalityPacket,
         genesis::PublicGenesis,
-        mldsa_scheme::{
-            default_simplex_namespace, MlDsa65PrivateKey as Key, MlDsa65PublicKey,
-            MlDsa65SimplexScheme,
-        },
+        mldsa_scheme::MlDsa65PrivateKey as Key,
         signer_vault::{IsolatedSignerVault, SignerVaultData, SIGNER_PARTITION_PREFIX},
-        storage_engine::VerifiableStateProof,
         worker_rpc::{read_frame, stream_witness_to_worker, write_frame, Job, Reply, MAX_JOB},
     };
     use rta_zk::threshold::{decode, hash};
@@ -588,8 +573,13 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         let _ = stream.set_read_timeout(Some(read_timeout));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
         let method = if body.is_empty() { "GET" } else { "POST" };
+        let ct_hdr = if body.is_empty() {
+            "Accept: application/json\r\n"
+        } else {
+            "Content-Type: application/cbor\r\nAccept: application/cbor\r\n"
+        };
         let head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/cbor\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{ct_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
         stream.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
@@ -662,13 +652,21 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     };
     let read_current = |addr: &str, call_id: u64| -> Option<DecodedStateEntry> {
         let b = http_call(addr, &format!("/rpc/threshold/{call_id}"), &[])?;
-        let v: serde_json::Value = serde_json::from_slice(&b).ok()?;
-        let key = if v["type"] == "pending" {
+        let resp: rta_core::light_client::ThresholdStatusResponse =
+            rta_core::wire_codec::WireFormat::Json.decode(&b).ok()?;
+        let key = if resp.kind == "pending" {
             syscall_state_key(call_id)
         } else {
             receipt_state_key(call_id)
         };
-        decode_state_db_entry(&key, &hex::decode(v["encoded_value_hex"].as_str()?).ok()?).ok()
+        let rta_core::light_client::StateProofEnvelope::Simplex(sp) = resp.proof else {
+            return None;
+        };
+        let rta_core::light_client::QmdbStateProof::Inclusion { encoded_value, .. } = sp.proof
+        else {
+            return None;
+        };
+        decode_state_db_entry(&key, &encoded_value).ok()
     };
     let t_start = Instant::now();
     let wait_no = std::cell::Cell::new(0u32);
@@ -1212,49 +1210,33 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
             .then_some(())
     }));
 
-    // Verify receipt + finality certificate + QMDB Current proof through `rta-gateway`!
-    let status_raw = fetch_edge_finalized(&format!("/chain/threshold/{user_cid}"));
-    let status_json: serde_json::Value = serde_json::from_slice(&status_raw).unwrap();
-    assert_eq!(status_json["type"], "receipt");
-    let anchor_h = status_json["anchor_height"].as_u64().unwrap();
-    let packet_raw = fetch_edge_finalized(&format!("/chain/threshold/finality/{anchor_h}"));
-    let mut suffix_blocks: Vec<SimplexBlock> = Vec::new();
-    let mut cur_dig = status_json["simplex_digest_hex"].as_str().unwrap().to_string();
-    let cert_dig = status_json["certified_digest_hex"].as_str().unwrap();
-    while cur_dig != cert_dig {
-        let b_raw = fetch_edge_finalized(&format!(
-            "/chain/block/{}",
-            anchor_h + 1 + suffix_blocks.len() as u64
-        ));
-        let b_json: serde_json::Value = serde_json::from_slice(&b_raw).unwrap();
-        let sb = hex::decode(b_json["simplex_block_cbor_hex"].as_str().unwrap()).unwrap();
-        suffix_blocks.push(decode(&sb, 4 * 1024 * 1024).unwrap());
-        cur_dig = b_json["digest_hex"].as_str().unwrap().to_string();
-    }
-    let val_set: Set<MlDsa65PublicKey> = validators
+    // Verify receipt + Simplex finality + QMDB Current proof through `rta-gateway`!
+    let mut sorted_val_pks: Vec<[u8; rta_core::ring::PK_BYTES]> = validators
         .iter()
-        .map(|k| k.public_key())
-        .try_collect()
-        .unwrap();
-    let scheme = MlDsa65SimplexScheme::verifier(default_simplex_namespace(), val_set);
-    let fin_entry =
-        FinalityPacket::verify(&packet_raw, &scheme, LIVE_CHAIN, anchor_h, &suffix_blocks)
+        .map(|k| *k.raw_pk_bytes())
+        .collect();
+    sorted_val_pks.sort_unstable();
+    let val_pin = rta_core::light_client::compute_simplex_validator_set_digest(&sorted_val_pks);
+    let trust = rta_core::light_client::SimplexVerifierTrust {
+        pinned_validator_set_digest: Some(&val_pin),
+        cached_validator_pks: Some(&sorted_val_pks),
+        ..Default::default()
+    };
+    let status_raw = fetch_edge_finalized(&format!("/chain/threshold/{user_cid}"));
+    let status_resp: rta_core::light_client::ThresholdStatusResponse =
+        rta_core::wire_codec::WireFormat::Json
+            .decode(&status_raw)
             .unwrap();
-    let qmdb_proof: VerifiableStateProof = decode(
-        &hex::decode(status_json["verifiable_proof_cbor_hex"].as_str().unwrap()).unwrap(),
-        2 * 1024 * 1024,
-    )
-    .unwrap();
-    let rcpt_key = receipt_state_key(user_cid);
-    let proven_val = qmdb_proof
-        .verify(&rcpt_key, &Digest::from(fin_entry.ledger_block.state_root))
-        .unwrap()
+    assert_eq!(status_resp.kind, "receipt");
+    let (anchor_h, proven_entry, _, pinned) = status_resp
+        .verify(user_cid, LIVE_CHAIN, &trust)
         .unwrap();
+    assert!(pinned);
     let DecodedStateEntry::CompletedReceipt(Receipt::VetKdDerived {
         call_id: proven_cid,
         aggregated_share,
         ..
-    }) = decode_state_db_entry(&rcpt_key, proven_val).unwrap()
+    }) = proven_entry
     else {
         panic!("expected proven VetKdDerived receipt");
     };
@@ -1361,48 +1343,44 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     }));
 
     let round1_raw = fetch_edge_finalized("/chain/randomness/round/1");
-    let round1_json: serde_json::Value = serde_json::from_slice(&round1_raw).unwrap();
-    let sb_hex = round1_json["strong_beacon_hex"].as_str().unwrap().to_string();
+    let round1_env: rta_core::light_client::BeaconProofEnvelope =
+        rta_core::wire_codec::WireFormat::Json
+            .decode(&round1_raw)
+            .unwrap();
+    let verified_r1 = round1_env.verify(&trust, None).unwrap();
+    assert!(verified_r1.consensus_pk_pinned);
+    let sb_hex = hex::encode(verified_r1.latest_strong_beacon);
     assert_eq!(sb_hex.len(), 64);
     assert_ne!(sb_hex, "00".repeat(32));
-    assert!(round1_json["contributor_count"].as_u64().unwrap() >= 1);
-    assert_eq!(round1_json["slashed_count"].as_u64().unwrap(), 1);
+    assert!(verified_r1.contributor_count.unwrap() >= 1);
+    let rta_core::light_client::BeaconProofEnvelope::Simplex(ref r1_simplex) = round1_env else {
+        panic!("expected Simplex BeaconProofEnvelope");
+    };
+    let strong_beacon = r1_simplex
+        .target_header
+        .settled_strong_beacon
+        .clone()
+        .expect("settled_strong_beacon on round 1 block");
+    assert_eq!(strong_beacon.slashed_contributors, vec![val1_acct]);
 
-    // Independently verify the QMDB Current inclusion proof for `beacon_round_state_key(1)`!
-    let sb_anchor_h = round1_json["anchor_height"].as_u64().unwrap();
-    let sb_pkt_raw = fetch_edge_finalized(&format!("/chain/threshold/finality/{sb_anchor_h}"));
-    let mut sb_suffix: Vec<SimplexBlock> = Vec::new();
-    let mut sb_cur_dig = round1_json["simplex_digest_hex"].as_str().unwrap().to_string();
-    let sb_cert_dig = round1_json["certified_digest_hex"].as_str().unwrap();
-    while sb_cur_dig != sb_cert_dig {
-        let b_raw = fetch_edge_finalized(&format!(
-            "/chain/block/{}",
-            sb_anchor_h + 1 + sb_suffix.len() as u64
-        ));
-        let b_json: serde_json::Value = serde_json::from_slice(&b_raw).unwrap();
-        let sb = hex::decode(b_json["simplex_block_cbor_hex"].as_str().unwrap()).unwrap();
-        sb_suffix.push(decode(&sb, 4 * 1024 * 1024).unwrap());
-        sb_cur_dig = b_json["digest_hex"].as_str().unwrap().to_string();
-    }
-    let sb_fin_entry =
-        FinalityPacket::verify(&sb_pkt_raw, &scheme, LIVE_CHAIN, sb_anchor_h, &sb_suffix).unwrap();
-    let sb_qmdb_proof: VerifiableStateProof = decode(
-        &hex::decode(round1_json["verifiable_proof_cbor_hex"].as_str().unwrap()).unwrap(),
-        2 * 1024 * 1024,
+    // Also verify QMDB Current inclusion proof for `beacon_round_state_key(1)` directly!
+    let sb_key = beacon_round_state_key(1);
+    let sb_state_raw =
+        fetch_edge_finalized(&format!("/chain/state/proof/{}", hex::encode(sb_key)));
+    let verified_sb_state = rta_core::light_client::verify_state_proof_wire(
+        rta_core::wire_codec::WireFormat::Json,
+        &sb_state_raw,
+        Some(&sb_key),
+        &trust,
     )
     .unwrap();
-    let sb_key = beacon_round_state_key(1);
-    let sb_proven_val = sb_qmdb_proof
-        .verify(&sb_key, &Digest::from(sb_fin_entry.ledger_block.state_root))
-        .unwrap()
-        .unwrap();
-    let DecodedStateEntry::BeaconEntry(BeaconNamespaceEntry::StrongBeacon { strong_beacon }) =
-        decode_state_db_entry(&sb_key, sb_proven_val).unwrap()
+    let Some(DecodedStateEntry::BeaconEntry(BeaconNamespaceEntry::StrongBeacon {
+        strong_beacon: sb_from_qmdb,
+    })) = verified_sb_state.entry
     else {
-        panic!("expected proven StrongBeaconRecord round 1");
+        panic!("expected proven StrongBeaconRecord round 1 in QMDB");
     };
-    assert_eq!(hex::encode(*strong_beacon.beacon_output), sb_hex);
-    assert_eq!(strong_beacon.slashed_contributors, vec![val1_acct]);
+    assert_eq!(sb_from_qmdb, strong_beacon);
 
     // Cryptographically prove Round 1 `NS_BEACON_BUF` zero-residue via QMDB exclusion proofs on
     // every validator (independent of any Round 2 seeds auto-submitted in subsequent blocks).
@@ -1413,25 +1391,16 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         for a in rpc {
             let raw = http_call(a, &proof_path, &[])
                 .unwrap_or_else(|| panic!("failed fetching {proof_path} from {a}"));
-            let pj: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-            if pj["kind"] != "exclusion" {
-                round1_buf_remaining += 1;
-                continue;
-            }
-            let root_bytes: [u8; 32] = hex::decode(pj["state_root_hex"].as_str().unwrap())
-                .unwrap()
-                .try_into()
-                .unwrap();
-            let excl_proof: VerifiableStateProof = decode(
-                &hex::decode(pj["verifiable_proof_cbor_hex"].as_str().unwrap()).unwrap(),
-                2 * 1024 * 1024,
+            let verified_excl = rta_core::light_client::verify_state_proof_wire(
+                rta_core::wire_codec::WireFormat::Json,
+                &raw,
+                Some(&buf_key),
+                &trust,
             )
             .unwrap();
-            assert_eq!(
-                excl_proof.verify(&buf_key, &Digest::from(root_bytes)).unwrap(),
-                None,
-                "Round 1 NS_BEACON_BUF key for {acct} must be absent on {a}"
-            );
+            if verified_excl.entry.is_some() {
+                round1_buf_remaining += 1;
+            }
         }
     }
     assert_eq!(

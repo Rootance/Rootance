@@ -35,6 +35,7 @@ pub mod threshold;
 pub mod threshold_history;
 mod tcp_write;
 pub mod time_util;
+pub mod wire_codec;
 pub mod x509;
 
 #[cfg(test)]

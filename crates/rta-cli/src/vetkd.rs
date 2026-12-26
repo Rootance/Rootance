@@ -36,21 +36,24 @@ fn verify_key(args: &[String], base_url: &str) -> Result<(), String> {
 }
 
 fn keygen_tpk(args: &[String]) -> Result<(), String> {
-    let out_tpk = get_opt(args, "--out-tpk").ok_or("keygen-tpk requires --out-tpk <tpk.cbor>")?;
-    let out_tsk = get_opt(args, "--out-tsk").ok_or("keygen-tpk requires --out-tsk <tsk.cbor>")?;
+    let out_tpk =
+        get_opt(args, "--out-tpk").ok_or("keygen-tpk requires --out-tpk <tpk.json|cbor>")?;
+    let out_tsk =
+        get_opt(args, "--out-tsk").ok_or("keygen-tpk requires --out-tsk <tsk.json|cbor>")?;
     let mut rng = os_seeded_rng();
     let (tpk, tsk) = generate_transport_keypair(&mut rng);
     let tpk_id = rta_core::pq_vetkd::compute_transport_key_id(&tpk);
-    let tpk_bytes = cbor2::to_canonical_vec(&tpk).map_err(|e| e.to_string())?;
-    let tsk_bytes = tsk.to_cbor_bytes()?;
-    fs::write(&out_tpk, &tpk_bytes).map_err(|e| e.to_string())?;
+    let (tpk_fmt, tpk_len) = write_wire_file(args, &out_tpk, &tpk, false)?;
+    let tsk_fmt = resolve_output_wire_format(args, &out_tsk)?;
+    let tsk_bytes = Zeroizing::new(tsk.to_wire_bytes(tsk_fmt)?);
     write_secret_0600(&out_tsk, &tsk_bytes)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
             "status": "generated",
+            "format": tpk_fmt.as_str(),
             "tpkId": hex::encode(tpk_id),
-            "tpkBytes": tpk_bytes.len(),
+            "tpkBytes": tpk_len,
             "tskBytes": tsk_bytes.len(),
             "tpkPath": out_tpk,
             "tskPath": out_tsk,
@@ -62,10 +65,10 @@ fn keygen_tpk(args: &[String]) -> Result<(), String> {
 
 fn register_tpk(args: &[String], base_url: &str) -> Result<(), String> {
     let kf = KeyFile::load(
-        &get_opt_checked(args, "--key")?.ok_or("register-tpk requires --key <key.json>")?,
+        &get_opt_checked(args, "--key")?.ok_or("register-tpk requires --key <key.json|cbor>")?,
     )?;
     let tpk_path =
-        get_opt_checked(args, "--tpk")?.ok_or("register-tpk requires --tpk <tpk.cbor>")?;
+        get_opt_checked(args, "--tpk")?.ok_or("register-tpk requires --tpk <tpk.json|cbor>")?;
     let periods: u8 = match get_opt_checked(args, "--periods")? {
         Some(raw) => raw.parse().map_err(|_| "invalid --periods (1..=12)")?,
         None => 1,
@@ -76,23 +79,22 @@ fn register_tpk(args: &[String], base_url: &str) -> Result<(), String> {
             rta_core::pq_vetkd::lifecycle::MAX_TPK_PERIODS
         ));
     }
-    let tpk: PqTransportPublicKey =
-        cbor2::from_slice(&fs::read(&tpk_path).map_err(|e| e.to_string())?)
-            .map_err(|e| format!("decode tpk CBOR: {e}"))?;
+    let (_, tpk): (_, PqTransportPublicKey) = read_wire_file(&tpk_path)?;
     tpk.validate()?;
     let tpk_id = rta_core::pq_vetkd::compute_transport_key_id(&tpk);
     let owner = kf.account_id()?;
-    let (chain, nonce) = fetch_next_nonce(base_url, &owner.to_string())?;
+    let fmt = cli_wire_format(args)?;
+    let (chain, nonce) = fetch_next_nonce_with_format(base_url, &owner.to_string(), fmt)?;
     if get_opt_checked(args, "--chain-id")?.is_some_and(|expected| expected != chain) {
         return Err("chain id mismatch".into());
     }
-    submit_signed_tx(
+    submit_signed_tx_with_format(
         base_url,
         &chain,
         nonce,
         &kf,
         SystemPrimitivePayload::RegisterVetKdTransportKey { tpk, periods },
-        true,
+        fmt,
     )?;
     eprintln!("Submitted NS_TPK handle tpkId={}", hex::encode(tpk_id));
     Ok(())
@@ -100,7 +102,7 @@ fn register_tpk(args: &[String], base_url: &str) -> Result<(), String> {
 
 fn reserve_use(args: &[String], base_url: &str) -> Result<(), String> {
     let kf = KeyFile::load(
-        &get_opt_checked(args, "--key")?.ok_or("reserve-use requires --key <key.json>")?,
+        &get_opt_checked(args, "--key")?.ok_or("reserve-use requires --key <key.json|cbor>")?,
     )?;
     let master_hex = get_opt_checked(args, "--master-key-id")?
         .ok_or("reserve-use requires --master-key-id <64-hex>")?;
@@ -118,11 +120,12 @@ fn reserve_use(args: &[String], base_url: &str) -> Result<(), String> {
         ));
     }
     let owner = kf.account_id()?;
-    let (chain, nonce) = fetch_next_nonce(base_url, &owner.to_string())?;
+    let fmt = cli_wire_format(args)?;
+    let (chain, nonce) = fetch_next_nonce_with_format(base_url, &owner.to_string(), fmt)?;
     if get_opt_checked(args, "--chain-id")?.is_some_and(|expected| expected != chain) {
         return Err("chain id mismatch".into());
     }
-    submit_signed_tx(
+    submit_signed_tx_with_format(
         base_url,
         &chain,
         nonce,
@@ -132,9 +135,37 @@ fn reserve_use(args: &[String], base_url: &str) -> Result<(), String> {
             from_recovery: has_flag(args, "--from-recovery"),
             periods,
         },
-        true,
+        fmt,
     )?;
     Ok(())
+}
+
+#[derive(Cbor)]
+struct LegacyCiphertextJsonWrapper {
+    #[cbor(key = 1)]
+    #[serde(rename = "identitySuffix")]
+    identity_suffix: String,
+    #[cbor(key = 2)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope: Option<VetKdIdentityScope>,
+    #[cbor(key = 3)]
+    #[serde(rename = "enforcedScope")]
+    enforced_scope: String,
+    #[cbor(key = 4)]
+    #[serde(rename = "enforcedIdentity")]
+    enforced_identity: String,
+    #[cbor(key = 5)]
+    #[serde(rename = "compactWireBytes")]
+    compact_wire_bytes: usize,
+    #[cbor(key = 6)]
+    #[serde(
+        rename = "unlockUnixSecs",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    unlock_unix_secs: Option<u64>,
+    #[cbor(key = 7)]
+    ciphertext: PqVetKdCiphertext,
 }
 
 fn encrypt(args: &[String], base_url: &str) -> Result<(), String> {
@@ -144,6 +175,7 @@ fn encrypt(args: &[String], base_url: &str) -> Result<(), String> {
         .ok_or("encrypt requires --suffix <id>")?;
     let msg = get_opt(args, "--message").ok_or("encrypt requires --message <text>")?;
     let out = get_opt(args, "--out").ok_or("encrypt requires --out <ct.json|cbor>")?;
+    let out_fmt = resolve_output_wire_format(args, &out)?;
     let chain_id = vetkd_chain_id(args, base_url, true)?;
     let explicit_scope = resolve_cli_vetkd_scope(args)?;
     let (scope_str, identity_str, scope_opt) = if let Some(sc) = explicit_scope {
@@ -154,7 +186,7 @@ fn encrypt(args: &[String], base_url: &str) -> Result<(), String> {
     } else {
         rta_core::chain_kernel::validate_vetkd_identity_suffix(&suffix)?;
         let kp = get_opt(args, "--key").ok_or(
-            "encrypt requires --key <key.json> or an offline scope (--scope-account / --scope-domain / --scope-timelock)",
+            "encrypt requires --key <key.json|cbor> or an offline scope (--scope-account / --scope-domain / --scope-timelock)",
         )?;
         let kf = KeyFile::load(&kp)?;
         (
@@ -181,30 +213,37 @@ fn encrypt(args: &[String], base_url: &str) -> Result<(), String> {
             msg.as_bytes(),
             &mut rng,
         )?;
-        let bytes = cbor2::to_canonical_vec(&env).map_err(|e| e.to_string())?;
-        fs::write(&out, &bytes).map_err(|e| e.to_string())?;
+        let (saved_fmt, written_len) = write_wire_file(args, &out, &env, false)?;
         println!(
             "{}",
-            json!({"masterKeyId":hex::encode(&*env.master_key_id),
-            "suite":env.suite,"chainId":chain_id,"bytes":bytes.len(),"out":out})
+            json!({
+                "masterKeyId": hex::encode(&*env.master_key_id),
+                "suite": env.suite,
+                "chainId": chain_id,
+                "format": saved_fmt.as_str(),
+                "bytes": written_len,
+                "out": out,
+            })
         );
         return Ok(());
     }
     let ct = try_pq_vetkd_encrypt(&mpk, &scope_str, &identity_str, msg.as_bytes(), &mut rng)?;
     let wire_len = ct.compact_wire_bytes();
-    if out.ends_with(".cbor") {
+    if out_fmt == WireFormat::Cbor {
         let cbor = cbor2::to_canonical_vec(&ct).map_err(|e| e.to_string())?;
         fs::write(&out, &cbor).map_err(|e| e.to_string())?;
     } else {
-        let envelope = json!({
-            "identitySuffix": suffix,
-            "scope": scope_opt,
-            "enforcedScope": scope_str,
-            "enforcedIdentity": identity_str,
-            "compactWireBytes": wire_len,
-            "ciphertext": ct,
-        });
-        fs::write(&out, serde_json::to_vec(&envelope).unwrap()).map_err(|e| e.to_string())?;
+        let wrapper = LegacyCiphertextJsonWrapper {
+            identity_suffix: suffix,
+            scope: scope_opt,
+            enforced_scope: scope_str.clone(),
+            enforced_identity: identity_str.clone(),
+            compact_wire_bytes: wire_len,
+            unlock_unix_secs: None,
+            ciphertext: ct,
+        };
+        let encoded = WireFormat::Json.encode_pretty(&wrapper)?;
+        fs::write(&out, encoded).map_err(|e| e.to_string())?;
     }
     println!(
         "Encrypted {} bytes offline (Module-MP12 FO-IBE, 0 STARK, 0 Gas: {} / {}, packed {} B) -> {}",
@@ -221,13 +260,15 @@ fn request_key(args: &[String], base_url: &str) -> Result<(), String> {
     let kf = KeyFile::load(&get_opt_checked(args, "--key")?.ok_or("request-key requires --key")?)?;
     let (mpk, _) = timelock_mpk(args, base_url, true)?;
     let owner = kf.account_id()?;
-    let (chain, nonce) = fetch_next_nonce(base_url, &owner.to_string())?;
+    let fmt = cli_wire_format(args)?;
+    let (chain, nonce) = fetch_next_nonce_with_format(base_url, &owner.to_string(), fmt)?;
     if get_opt_checked(args, "--chain-id")?.is_some_and(|expected| expected != chain) {
         return Err("chain id mismatch".into());
     }
     let (scope, suffix) = if let Some(path) = get_opt_checked(args, "--app-envelope")? {
-        let raw = fs::read(path).map_err(|e| e.to_string())?;
-        let e = VetKdEnvelope::from_canonical_bytes(&raw)?;
+        let (_, raw_e): (_, VetKdEnvelope) = read_canonical_wire_file(&path)?;
+        let canon = cbor2::to_canonical_vec(&raw_e).map_err(|e| e.to_string())?;
+        let e = VetKdEnvelope::from_canonical_bytes(&canon)?;
         if e.chain_id != chain
             || *e.master_key_id != mpk.master_key_id()?
             || e.scope.app_reference()?.is_none()
@@ -263,8 +304,7 @@ fn request_key(args: &[String], base_url: &str) -> Result<(), String> {
         }
     } else {
         let path = tpk_opt.ok_or("request-key requires --tpk, --tpk-id or --public-tpk")?;
-        let tpk = cbor2::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
+        let (_, tpk): (_, PqTransportPublicKey) = read_wire_file(&path)?;
         let tr = TransportKeyRef::Inline { tpk };
         tr.resolve_legacy(&chain, &scope, identity)?;
         tr
@@ -272,7 +312,7 @@ fn request_key(args: &[String], base_url: &str) -> Result<(), String> {
     if matches!(transport, TransportKeyRef::PublicDeterministic) {
         transport.resolve_legacy(&chain, &scope, identity)?;
     }
-    submit_signed_tx(
+    submit_signed_tx_with_format(
         base_url,
         &chain,
         nonce,
@@ -284,13 +324,19 @@ fn request_key(args: &[String], base_url: &str) -> Result<(), String> {
             scope,
             transport,
         },
-        true,
+        fmt,
     )?;
     Ok(())
 }
 
+fn load_tsk_file(path: &str) -> Result<PqTransportSecretKey, String> {
+    let raw = Zeroizing::new(fs::read(path).map_err(|e| format!("read {path}: {e}"))?);
+    let fmt = detect_input_wire_format(path, &raw);
+    PqTransportSecretKey::from_wire_bytes(fmt, &raw)
+}
+
 fn extract_key(args: &[String], base_url: &str) -> Result<(), String> {
-    let kp = get_opt(args, "--key").ok_or("extract-key requires --key <key.json>")?;
+    let kp = get_opt(args, "--key").ok_or("extract-key requires --key <key.json|cbor>")?;
     let kf = KeyFile::load(&kp)?;
     let mpk = load_vetkd_mpk(args, base_url)?;
     let explicit_scope = resolve_cli_vetkd_scope(args)?;
@@ -303,7 +349,9 @@ fn extract_key(args: &[String], base_url: &str) -> Result<(), String> {
         None if is_utc_timelock => DEFAULT_PUBLIC_TIMELOCK_IDENTITY.to_string(),
         None => return Err("extract-key requires --suffix <id>".into()),
     };
-    let out = get_opt(args, "--out").ok_or("extract-key requires --out <sk_id.cbor>")?;
+    let out = get_opt(args, "--out").ok_or("extract-key requires --out <sk_id.json|cbor>")?;
+    let out_fmt = resolve_output_wire_format(args, &out)?;
+    let resp_fmt = cli_wire_format(args)?;
     let chain_id = vetkd_chain_id(args, base_url, false)?;
     let suffix = match &explicit_scope {
         Some(sc) => sc.extraction_input(&chain_id, &suffix)?.1.to_owned(),
@@ -336,18 +384,14 @@ fn extract_key(args: &[String], base_url: &str) -> Result<(), String> {
         let (tpk, tsk) = derive_public_transport_keypair(&chain_id, &scope_str, &id_str);
         (Some(tpk), None, tsk)
     } else if let Some(tpk_id) = registered_id {
-        let tsk_p = tsk_path.ok_or("--tpk-id requires --tsk <tsk.cbor>")?;
-        let tsk_raw = Zeroizing::new(fs::read(&tsk_p).map_err(|e| e.to_string())?);
-        let tsk = PqTransportSecretKey::from_cbor_bytes(&tsk_raw)?;
+        let tsk_p = tsk_path.ok_or("--tpk-id requires --tsk <tsk.json|cbor>")?;
+        let tsk = load_tsk_file(&tsk_p)?;
         (None, Some(tpk_id), tsk)
     } else {
         match (inline_tpk, tsk_path) {
             (Some(tpk_p), Some(tsk_p)) => {
-                let tpk: PqTransportPublicKey =
-                    cbor2::from_slice(&fs::read(&tpk_p).map_err(|e| e.to_string())?)
-                        .map_err(|e| format!("decode tpk CBOR: {}", e))?;
-                let tsk_raw = Zeroizing::new(fs::read(&tsk_p).map_err(|e| e.to_string())?);
-                let tsk = PqTransportSecretKey::from_cbor_bytes(&tsk_raw)?;
+                let (_, tpk): (_, PqTransportPublicKey) = read_wire_file(&tpk_p)?;
+                let tsk = load_tsk_file(&tsk_p)?;
                 rta_core::pq_vetkd::verify_transport_keypair(&tpk, &tsk)?;
                 (Some(tpk), None, tsk)
             }
@@ -377,25 +421,34 @@ fn extract_key(args: &[String], base_url: &str) -> Result<(), String> {
         &url,
         &pay,
         has_flag(args, "--async"),
+        resp_fmt,
     )
     .map_err(|e| format!("vetkd extract-key failed {e}"))?;
-    let agg: AggregatedEncryptedVetKdShare =
-        serde_json::from_slice(&resp_body).map_err(|e| e.to_string())?;
+    let agg: AggregatedEncryptedVetKdShare = resp_fmt.decode(&resp_body)?;
     let sk_id = client_recover_and_verify_identity_key(&mpk, &tsk, &scope_str, &id_str, &agg)?;
-    let sk_cbor = Zeroizing::new(if use_public_tpk || has_flag(args, "--compact") {
-        sk_id.to_compact_cbor_bytes()?
+    let sk_bytes = Zeroizing::new(if use_public_tpk || has_flag(args, "--compact") {
+        sk_id.to_compact_wire_bytes(out_fmt)?
     } else {
-        sk_id.to_cbor_bytes()?
+        sk_id.to_wire_bytes(out_fmt)?
     });
-    write_secret_0600(&out, &sk_cbor)?;
+    let sk_cbor_len = if out_fmt == WireFormat::Cbor {
+        sk_bytes.len()
+    } else if use_public_tpk || has_flag(args, "--compact") {
+        sk_id.to_compact_cbor_bytes()?.len()
+    } else {
+        sk_id.to_cbor_bytes()?.len()
+    };
+    write_secret_0600(&out, &sk_bytes)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
             "status": "extracted_and_verified",
+            "format": out_fmt.as_str(),
             "scope": scope_str,
             "identity": id_str,
             "publicTransportKey": use_public_tpk,
-            "skIdCborBytes": sk_cbor.len(),
+            "skIdBytes": sk_bytes.len(),
+            "skIdCborBytes": sk_cbor_len,
             "outPath": out,
         }))
         .unwrap()
@@ -408,26 +461,28 @@ fn recover_key(args: &[String], base_url: &str) -> Result<(), String> {
         return Err("offline --delivery requires a pinned --mpk".into());
     }
     let mpk = load_vetkd_mpk(args, base_url)?;
-    let tsk_p = get_opt(args, "--tsk").ok_or("recover-key requires --tsk <tsk.cbor>")?;
+    let tsk_p = get_opt(args, "--tsk").ok_or("recover-key requires --tsk <tsk.json|cbor>")?;
 
     let scope_str =
         get_opt(args, "--scope").ok_or("recover-key requires --scope <canonical_scope>")?;
     let id_str =
         get_opt(args, "--identity").ok_or("recover-key requires --identity <sub_identity>")?;
-    let out = get_opt(args, "--out").ok_or("recover-key requires --out <sk_id.cbor>")?;
-    let tsk_raw = Zeroizing::new(fs::read(&tsk_p).map_err(|e| e.to_string())?);
-    let tsk = PqTransportSecretKey::from_cbor_bytes(&tsk_raw)?;
+    let out = get_opt(args, "--out").ok_or("recover-key requires --out <sk_id.json|cbor>")?;
+    let out_fmt = resolve_output_wire_format(args, &out)?;
+    let tsk = load_tsk_file(&tsk_p)?;
     let (mpk, agg) = vetkd_delivery::load(args, mpk, &scope_str, &id_str)?;
     let sk_id = client_recover_and_verify_identity_key(&mpk, &tsk, &scope_str, &id_str, &agg)?;
-    let sk_cbor = Zeroizing::new(sk_id.to_cbor_bytes()?);
-    write_secret_0600(&out, &sk_cbor)?;
+    let sk_bytes = Zeroizing::new(sk_id.to_wire_bytes(out_fmt)?);
+    write_secret_0600(&out, &sk_bytes)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
             "status": "recovered_and_verified",
+            "format": out_fmt.as_str(),
             "scope": scope_str,
             "identity": id_str,
-            "skIdCborBytes": sk_cbor.len(),
+            "skIdBytes": sk_bytes.len(),
+            "skIdCborBytes": sk_bytes.len(),
             "outPath": out,
         }))
         .unwrap()
@@ -437,24 +492,35 @@ fn recover_key(args: &[String], base_url: &str) -> Result<(), String> {
 
 fn decrypt(args: &[String], base_url: &str) -> Result<(), String> {
     let mpk = load_vetkd_mpk(args, base_url)?;
-    let sk_p = get_opt(args, "--sk-id").ok_or("decrypt requires --sk-id <sk_id.cbor>")?;
-    let ct_p = get_opt(args, "--ct").ok_or("decrypt requires --ct <ct.cbor|json>")?;
+    let sk_p = get_opt(args, "--sk-id").ok_or("decrypt requires --sk-id <sk_id.json|cbor>")?;
+    let ct_p = get_opt(args, "--ct").ok_or("decrypt requires --ct <ct.json|cbor>")?;
     let sk_raw = Zeroizing::new(fs::read(&sk_p).map_err(|e| e.to_string())?);
-    let sk_id = VetKdDerivedIdentityKeyV3::from_cbor_bytes(&mpk, &sk_raw)?;
+    let sk_fmt = detect_input_wire_format(&sk_p, &sk_raw);
+    let sk_id = VetKdDerivedIdentityKeyV3::from_wire_bytes(&mpk, sk_fmt, &sk_raw)?;
     let ct_raw = fs::read(&ct_p).map_err(|e| e.to_string())?;
+    let ct_fmt = detect_input_wire_format(&ct_p, &ct_raw);
     let pt = Zeroizing::new(if has_flag(args, "--envelope") {
         let chain_id = vetkd_chain_id(args, base_url, true)?;
-        let env = VetKdEnvelope::from_canonical_bytes(&ct_raw)?;
+        let env: VetKdEnvelope = match ct_fmt {
+            WireFormat::Cbor => VetKdEnvelope::from_canonical_bytes(&ct_raw)?,
+            WireFormat::Json => {
+                let raw_e: VetKdEnvelope = WireFormat::Json.decode(&ct_raw)?;
+                let canon = cbor2::to_canonical_vec(&raw_e).map_err(|e| e.to_string())?;
+                VetKdEnvelope::from_canonical_bytes(&canon)?
+            }
+        };
         ValidatedVetKdMpk::try_new(mpk)?.open(&chain_id, &sk_id, env)?
     } else {
-        let ct: PqVetKdCiphertext = if ct_p.ends_with(".cbor") {
-            cbor2::from_slice(&ct_raw).map_err(|e| e.to_string())?
-        } else {
-            let env_v: Value = serde_json::from_slice(&ct_raw).map_err(|e| e.to_string())?;
-            if env_v.get("ciphertext").is_some() {
-                serde_json::from_value(env_v["ciphertext"].clone()).map_err(|e| e.to_string())?
-            } else {
-                serde_json::from_value(env_v).map_err(|e| e.to_string())?
+        let ct: PqVetKdCiphertext = match ct_fmt {
+            WireFormat::Cbor => WireFormat::Cbor.decode(&ct_raw)?,
+            WireFormat::Json => {
+                let mut env_v: Value = serde_json::from_slice(&ct_raw).map_err(|e| e.to_string())?;
+                let inner = env_v
+                    .get_mut("ciphertext")
+                    .map(Value::take)
+                    .unwrap_or(env_v);
+                let inner_bytes = serde_json::to_vec(&inner).map_err(|e| e.to_string())?;
+                WireFormat::Json.decode(&inner_bytes)?
             }
         };
         vetkd_ibe_decrypt(&mpk, &sk_id, &ct)?
@@ -472,26 +538,30 @@ fn decrypt(args: &[String], base_url: &str) -> Result<(), String> {
 }
 
 fn derive(args: &[String], base_url: &str) -> Result<(), String> {
-    let kp = get_opt(args, "--key").ok_or("vetkd derive requires --key <key.json>")?;
+    let kp = get_opt(args, "--key").ok_or("vetkd derive requires --key <key.json|cbor>")?;
     let kf = KeyFile::load(&kp)?;
     let mpk = load_vetkd_mpk(args, base_url)?;
-    let ct_path = get_opt(args, "--ct").ok_or("derive requires --ct <ct.json>")?;
-    let env_v: Value = serde_json::from_slice(&fs::read(&ct_path).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    let suffix = env_v["identitySuffix"]
-        .as_str()
-        .ok_or("missing identitySuffix")?
-        .to_string();
-    let scope_opt: Option<VetKdIdentityScope> = env_v
-        .get("scope")
-        .filter(|v| !v.is_null())
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|e| e.to_string())?;
-    let ct: PqVetKdCiphertext =
-        serde_json::from_value(env_v["ciphertext"].clone()).map_err(|e| e.to_string())?;
+    let ct_path = get_opt(args, "--ct").ok_or("derive requires --ct <ct.json|cbor>")?;
+    let ct_raw = fs::read(&ct_path).map_err(|e| e.to_string())?;
+    let ct_fmt = detect_input_wire_format(&ct_path, &ct_raw);
+    let resp_fmt = cli_wire_format(args)?;
     let chain_id = vetkd_chain_id(args, base_url, false)?;
+    let (suffix, scope_opt, ct) = match ct_fmt {
+        WireFormat::Json => {
+            let wrapper: LegacyCiphertextJsonWrapper = WireFormat::Json.decode(&ct_raw)?;
+            (wrapper.identity_suffix, wrapper.scope, wrapper.ciphertext)
+        }
+        WireFormat::Cbor => {
+            let ct: PqVetKdCiphertext = WireFormat::Cbor.decode(&ct_raw)?;
+            let prefix = format!("{}:", kf.account_id);
+            let suffix = ct
+                .identity
+                .strip_prefix(&prefix)
+                .unwrap_or(&ct.identity)
+                .to_string();
+            (suffix, resolve_cli_vetkd_scope(args)?, ct)
+        }
+    };
     let (expected_scope, expected_id) = match &scope_opt {
         Some(sc) => {
             let (s, id) = sc.extraction_input(&chain_id, &suffix)?;
@@ -509,9 +579,8 @@ fn derive(args: &[String], base_url: &str) -> Result<(), String> {
     let registered_id = vetkd_inputs::registered_tpk_id(args)?;
     let tsk_path = get_opt_checked(args, "--tsk")?;
     let (tpk_opt, registered_tpk_id, tsk) = if let Some(tpk_id) = registered_id {
-        let tsk_p = tsk_path.ok_or("--tpk-id requires --tsk <tsk.cbor>")?;
-        let tsk_raw = Zeroizing::new(fs::read(&tsk_p).map_err(|e| e.to_string())?);
-        let tsk = PqTransportSecretKey::from_cbor_bytes(&tsk_raw)?;
+        let tsk_p = tsk_path.ok_or("--tpk-id requires --tsk <tsk.json|cbor>")?;
+        let tsk = load_tsk_file(&tsk_p)?;
         (None, Some(tpk_id), tsk)
     } else {
         if tsk_path.is_some()
@@ -542,10 +611,10 @@ fn derive(args: &[String], base_url: &str) -> Result<(), String> {
         &url,
         &pay,
         has_flag(args, "--async"),
+        resp_fmt,
     )
     .map_err(|e| format!("vetkd derive failed {e}"))?;
-    let agg: AggregatedEncryptedVetKdShare =
-        serde_json::from_slice(&resp_body).map_err(|e| e.to_string())?;
+    let agg: AggregatedEncryptedVetKdShare = resp_fmt.decode(&resp_body)?;
     let pt = client_decrypt_with_vetkd_share(&mpk, &tsk, &ct, &agg)?;
     println!(
         "{}",
@@ -592,12 +661,14 @@ fn timelock_encrypt(args: &[String], base_url: &str) -> Result<(), String> {
     } else {
         return Err("timelock-encrypt requires --in <plain_file> or --message <text>".into());
     });
-    let out = get_opt(args, "--out").ok_or("timelock-encrypt requires --out <ct.cbor|json>")?;
+    let out = get_opt(args, "--out").ok_or("timelock-encrypt requires --out <ct.json|cbor>")?;
+    let out_fmt = resolve_output_wire_format(args, &out)?;
     let scope = VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs };
     let (scope_str, identity_str) = scope.extraction_input(&chain_id, &identity_str)?;
     let mut rng = os_seeded_rng();
     let mut result = json!({
         "status": "timelock_encrypted_offline",
+        "format": out_fmt.as_str(),
         "requestedUnixSecs": requested,
         "alignmentDelaySecs": unlock_unix_secs - requested,
         "unlockUnixSecs": unlock_unix_secs,
@@ -608,9 +679,6 @@ fn timelock_encrypt(args: &[String], base_url: &str) -> Result<(), String> {
         "outPath": out,
     });
     let bytes = if let Some(id) = master {
-        if out.ends_with(".json") {
-            return Err("timelock envelopes require CBOR output".into());
-        }
         let env = ValidatedVetKdMpk::try_new(mpk)?.seal(
             &chain_id,
             scope,
@@ -622,24 +690,28 @@ fn timelock_encrypt(args: &[String], base_url: &str) -> Result<(), String> {
         result["suite"] = json!(env.suite);
         result["compactWireBytes"] =
             json!(env.kem_packed.len() + env.encrypted_payload.len() + env.aead_tag.len());
-        cbor2::to_canonical_vec(&env).map_err(|e| e.to_string())?
+        match out_fmt {
+            WireFormat::Cbor => cbor2::to_canonical_vec(&env).map_err(|e| e.to_string())?,
+            WireFormat::Json => WireFormat::Json.encode_pretty(&env)?,
+        }
     } else {
         let ct = try_pq_vetkd_encrypt(&mpk, &scope_str, identity_str, &plain, &mut rng)?;
         let wire_len = ct.compact_wire_bytes();
         result["compactWireBytes"] = json!(wire_len);
-        if out.ends_with(".cbor") || out.ends_with(".ct") {
-            cbor2::to_canonical_vec(&ct).map_err(|e| e.to_string())?
-        } else {
-            serde_json::to_vec_pretty(&json!({
-                "identitySuffix": identity_str,
-                "unlockUnixSecs": unlock_unix_secs,
-                "scope": scope,
-                "enforcedScope": scope_str,
-                "enforcedIdentity": identity_str,
-                "compactWireBytes": wire_len,
-                "ciphertext": ct,
-            }))
-            .map_err(|e| e.to_string())?
+        match out_fmt {
+            WireFormat::Cbor => cbor2::to_canonical_vec(&ct).map_err(|e| e.to_string())?,
+            WireFormat::Json => {
+                let wrapper = LegacyCiphertextJsonWrapper {
+                    identity_suffix: identity_str.to_string(),
+                    scope: Some(scope),
+                    enforced_scope: scope_str,
+                    enforced_identity: identity_str.to_string(),
+                    compact_wire_bytes: wire_len,
+                    unlock_unix_secs: Some(unlock_unix_secs),
+                    ciphertext: ct,
+                };
+                WireFormat::Json.encode_pretty(&wrapper)?
+            }
         }
     };
     fs::write(&out, &bytes).map_err(|e| e.to_string())?;
@@ -651,7 +723,7 @@ fn timelock_encrypt(args: &[String], base_url: &str) -> Result<(), String> {
 fn timelock_decrypt(args: &[String], base_url: &str) -> Result<(), String> {
     let in_p = get_opt(args, "--in")
         .or_else(|| get_opt(args, "--ct"))
-        .ok_or("timelock-decrypt requires --in <ct.cbor|json>")?;
+        .ok_or("timelock-decrypt requires --in <ct.json|cbor>")?;
     let ct_raw = fs::read(&in_p).map_err(|e| format!("read {}: {}", in_p, e))?;
     let ct = TimelockCiphertext::decode(&ct_raw)?;
     let (mpk, master) = timelock_mpk(
@@ -666,38 +738,39 @@ fn timelock_decrypt(args: &[String], base_url: &str) -> Result<(), String> {
             return Err("--unlock-utc does not match the ciphertext".into());
         }
     }
-    let key_raw: Zeroizing<Vec<u8>> = if let Some(key_p) = get_opt_checked(args, "--key")? {
-        Zeroizing::new(fs::read(&key_p).map_err(|e| format!("read {}: {}", key_p, e))?)
+    let (key_fmt, key_raw): (WireFormat, Zeroizing<Vec<u8>>) =
+        if let Some(key_p) = get_opt_checked(args, "--key")? {
+            let raw = Zeroizing::new(fs::read(&key_p).map_err(|e| format!("read {}: {}", key_p, e))?);
+            let fmt = detect_input_wire_format(&key_p, &raw);
+            (fmt, raw)
+        } else {
+            if identity != DEFAULT_PUBLIC_TIMELOCK_IDENTITY {
+                return Err("custom timelock identities require --key".into());
+            }
+            let fmt = cli_wire_format(args)?;
+            let mut url = format!("{base_url}/chain/timelock/utc/{unlock_secs}");
+            if let Some(id) = master {
+                url.push_str(&format!("?key_id={}", hex::encode(id)));
+            }
+            let r = http_request("GET", &url, None, Some(fmt.content_type()), &[])?;
+            if r.status != 200 {
+                return Err(format!(
+                    "GET /chain/timelock/utc/{} returned HTTP {}: {}",
+                    unlock_secs,
+                    r.status,
+                    format_http_error_body(fmt, &r.body)
+                ));
+            }
+            (fmt, Zeroizing::new(r.body))
+        };
+    let sk_id = if let Ok(pub_resp) = key_fmt.decode::<PublicTimelockKeyResponse>(&key_raw) {
+        let packed_cbor = Zeroizing::new(
+            cbor2::to_canonical_vec(&pub_resp.packed_sk).map_err(|e| e.to_string())?,
+        );
+        VetKdDerivedIdentityKeyV3::from_cbor_bytes(&mpk, &packed_cbor)?
     } else {
-        if identity != DEFAULT_PUBLIC_TIMELOCK_IDENTITY {
-            return Err("custom timelock identities require --key".into());
-        }
-        let mut url = format!("{base_url}/chain/timelock/utc/{unlock_secs}");
-        if let Some(id) = master {
-            url.push_str(&format!("?key_id={}", hex::encode(id)));
-        }
-        let r = http_request("GET", &url, None, Some("application/json"), &[])?;
-        if r.status != 200 {
-            return Err(format!(
-                "GET /chain/timelock/utc/{} returned HTTP {}: {}",
-                unlock_secs,
-                r.status,
-                String::from_utf8_lossy(&r.body)
-            ));
-        }
-        Zeroizing::new(r.body)
+        VetKdDerivedIdentityKeyV3::from_wire_bytes(&mpk, key_fmt, &key_raw)?
     };
-    let sk_cbor: Zeroizing<Vec<u8>> = if let Ok(v) = serde_json::from_slice::<Value>(&key_raw) {
-        let hex_s = v
-            .get("packedSkCborHex")
-            .or_else(|| v.get("packed_sk_cbor_hex"))
-            .and_then(Value::as_str)
-            .ok_or("timelock key JSON missing packedSkCborHex")?;
-        Zeroizing::new(hex::decode(hex_s.trim()).map_err(|e| e.to_string())?)
-    } else {
-        key_raw
-    };
-    let sk_id = VetKdDerivedIdentityKeyV3::from_cbor_bytes(&mpk, &sk_cbor)?;
     let pt = Zeroizing::new(match ct {
         TimelockCiphertext::Envelope(env) => {
             ValidatedVetKdMpk::try_new(mpk)?.open(&chain_id, &sk_id, env)?

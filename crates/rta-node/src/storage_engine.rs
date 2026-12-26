@@ -980,6 +980,36 @@ pub enum VerifiableStateProof {
 }
 
 impl VerifiableStateProof {
+    pub fn to_qmdb_proof(&self) -> rta_core::light_client::QmdbStateProof {
+        match self {
+            Self::Inclusion {
+                encoded_value,
+                proof_bytes,
+            } => rta_core::light_client::QmdbStateProof::Inclusion {
+                encoded_value: encoded_value.clone(),
+                proof_bytes: proof_bytes.clone(),
+            },
+            Self::Exclusion { proof_bytes } => rta_core::light_client::QmdbStateProof::Exclusion {
+                proof_bytes: proof_bytes.clone(),
+            },
+        }
+    }
+
+    pub fn from_qmdb_proof(proof: &rta_core::light_client::QmdbStateProof) -> Self {
+        match proof {
+            rta_core::light_client::QmdbStateProof::Inclusion {
+                encoded_value,
+                proof_bytes,
+            } => Self::Inclusion {
+                encoded_value: encoded_value.clone(),
+                proof_bytes: proof_bytes.clone(),
+            },
+            rta_core::light_client::QmdbStateProof::Exclusion { proof_bytes } => Self::Exclusion {
+                proof_bytes: proof_bytes.clone(),
+            },
+        }
+    }
+
     /// Verify a CBOR envelope or the equivalent JSON response decoded by
     /// SimplexStateProofCbor::from_json. Exclusion returns None.
     pub fn verify_portable(
@@ -987,8 +1017,8 @@ impl VerifiableStateProof {
         expected_key: &[u8; 32],
         trust: &rta_core::light_client::SimplexVerifierTrust<'_>,
     ) -> Result<Option<Vec<u8>>, String> {
-        env.verify(expected_key, trust, |key, root, bytes| {
-            let proof: Self = cbor2::from_slice(bytes).map_err(|e| e.to_string())?;
+        env.verify(expected_key, trust, |key, root, qmdb_proof| {
+            let proof = Self::from_qmdb_proof(qmdb_proof);
             Ok(proof
                 .verify(key, &Sha256Digest::from(*root))?
                 .map(<[u8]>::to_vec))

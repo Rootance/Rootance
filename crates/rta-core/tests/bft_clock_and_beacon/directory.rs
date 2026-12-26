@@ -9,13 +9,9 @@ fn vetkd_directory_requires_a_pinned_finalized_key_and_fresh_height() {
     chain
         .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
         .unwrap();
-    let mut bundle = build_standalone_proof_bundle(&chain, &global_state_key());
+    let mut bundle = build_standalone_vetkd_directory_bundle(&chain);
     let key = chain.vetkd_mpk.master_key_id().unwrap();
     let pin = chain.fast_consensus.pk.digest();
-    bundle["legacyMasterKeyId"] = json!(hex::encode(key));
-    bundle["mpkCborHex"] = json!(hex::encode(
-        cbor2::to_canonical_vec(&chain.vetkd_mpk).unwrap()
-    ));
     let check = |body: &Value, height, digest| {
         verify_vetkd_legacy_key_json(body, &chain.chain_id, height, &digest, &key)
     };
@@ -25,7 +21,7 @@ fn vetkd_directory_requires_a_pinned_finalized_key_and_fresh_height() {
     );
     assert!(check(&bundle, chain.height + 1, pin).is_err());
     assert!(check(&bundle, chain.height, [0; 32]).is_err());
-    bundle["legacyMasterKeyId"] = json!(hex::encode([1; 32]));
+    bundle["legacy_master_key_id"] = json!(hex::encode([1; 32]));
     assert!(check(&bundle, chain.height, pin).is_err());
     let request = KeyedVetKdDeriveHttpRequest {
         master_key_id: hex::encode(key),

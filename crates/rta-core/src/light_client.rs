@@ -26,14 +26,14 @@ use crate::fast_plane::{ConsensusBlockSignature, ConsensusPublicKey, ConsensusPu
 use crate::mtc_plants::{evaluate_subtree_inclusion_proof, Hash256};
 use crate::ring::{ct_eq_bytes, PK_BYTES, SIG_BYTES};
 use crate::state_delta::{
-    acct_state_key, beacon_round_state_key, decode_state_db_entry, encode_acct_value,
-    global_state_key, tsa_digest_state_key, verify_standalone_v8_state_proof,
-    BeaconNamespaceEntry, DecodedStateEntry, StrongBeaconRecord, V8StateProof,
+    acct_state_key, beacon_round_state_key, decode_state_db_entry, global_state_key,
+    tsa_digest_state_key, verify_standalone_v8_state_proof, BeaconNamespaceEntry,
+    DecodedStateEntry, StrongBeaconRecord, V8StateProof,
 };
 use crate::system_ops::SystemOp;
+use crate::wire_codec::{self, WireFormat};
 use cbor2::Cbor;
-use fips204::ml_dsa_65;
-use fips204::traits::{SerDes, Verifier as FipsVerifier};
+use fips204::traits::Verifier as FipsVerifier;
 use serde_bytes::{ByteArray, ByteBuf};
 use serde_json::Value;
 use sha2::Sha256;
@@ -67,283 +67,74 @@ pub struct VerifiedV8StateProof {
     pub consensus_pk_pinned: bool,
 }
 
-fn field<'a>(v: &'a Value, name: &str) -> Result<&'a Value, String> {
-    v.get(name)
-        .ok_or_else(|| format!("ACCOUNT_PROOF_MALFORMED: missing field '{}'", name))
+/// Verifies an account-proof bundle (`GET /chain/account/{id}/proof` or `/rpc/account/{id}/proof`)
+/// encoded in either `application/json` or `application/cbor`.
+pub fn verify_account_proof_wire(
+    format: WireFormat,
+    raw: &[u8],
+    expected_account: Option<&AccountId>,
+    trust: &SimplexVerifierTrust<'_>,
+) -> Result<VerifiedAccountLookupProof, String> {
+    let env: AccountProofResponse =
+        wire_codec::decode(format, raw).map_err(|e| format!("ACCOUNT_PROOF_MALFORMED: {e}"))?;
+    env.verify(expected_account, trust)
 }
 
-fn str_field<'a>(v: &'a Value, name: &str) -> Result<&'a str, String> {
-    field(v, name)?
-        .as_str()
-        .ok_or_else(|| format!("ACCOUNT_PROOF_MALFORMED: '{}' must be a string", name))
-}
-
-fn u64_field(v: &Value, name: &str) -> Result<u64, String> {
-    field(v, name)?
-        .as_u64()
-        .ok_or_else(|| format!("ACCOUNT_PROOF_MALFORMED: '{}' must be an unsigned integer", name))
-}
-
-fn hex_field(v: &Value, name: &str) -> Result<Vec<u8>, String> {
-    hex::decode(str_field(v, name)?)
-        .map_err(|e| format!("ACCOUNT_PROOF_MALFORMED: '{}' is not hex: {}", name, e))
-}
-
-fn hash_field(v: &Value, name: &str) -> Result<Hash256, String> {
-    hex_field(v, name)?
-        .try_into()
-        .map_err(|_| format!("ACCOUNT_PROOF_MALFORMED: '{}' must be 32 bytes", name))
-}
-
-fn cbor_field<T: serde::de::DeserializeOwned>(v: &Value, name: &str) -> Result<T, String> {
-    cbor2::from_slice(&hex_field(v, name)?)
-        .map_err(|e| format!("ACCOUNT_PROOF_MALFORMED: '{}' CBOR decode failed: {}", name, e))
-}
-
-pub(crate) fn verify_v8_block_and_finality(
-    bundle: &Value,
-    pinned_consensus_pk_digest: Option<&Hash256>,
-) -> Result<(String, u64, u64, Hash256, Hash256, Hash256, bool), String> {
-    let blk = field(bundle, "block")?;
-    let state_root = hash_field(blk, "stateRootHex")?;
-    let block_mmb_root = hash_field(blk, "blockMmbRootHex")?;
-    let ct_mmb_root = hash_field(blk, "ctMmbRootHex")?;
-    let chain_id = str_field(blk, "chainId")?.to_string();
-    let height = u64_field(blk, "height")?;
-    let timestamp_unix_ms = u64_field(blk, "timestampUnixMs")?;
-    let (prev, txs, pending, receipts) = (
-        hash_field(blk, "prevBlockHashHex")?,
-        hash_field(blk, "txMerkleRootHex")?,
-        hash_field(blk, "pendingSyscallsRootHex")?,
-        hash_field(blk, "receiptsRootHex")?,
-    );
-    let (system_ops_root, block_entropy, accounting_root) = (
-        hash_field(blk, "systemOpsRootHex")?,
-        hash_field(blk, "blockEntropyHex")?,
-        hash_field(blk, "accountingRootHex")?,
-    );
-    let block_state_root = FinalizedPublicBlock::compute_state_root(&StateRootInputs {
-        chain_id: &chain_id,
-        height,
-        timestamp_unix_ms,
-        prev_block_hash: &prev,
-        state_root: &state_root,
-        block_mmb_root: &block_mmb_root,
-        ct_mmb_root: &ct_mmb_root,
-        tx_merkle_root: &txs,
-        pending_syscalls_root: &pending,
-        receipts_root: &receipts,
-        total_supply_uqtn: u64_field(blk, "totalSupplyUqtn")?,
-        cumulative_burned_uqtn: u64_field(blk, "cumulativeBurnedUqtn")?,
-        total_gas_supply: u64_field(blk, "totalGasSupply")?,
-        gas_mint_rate_uqtn: u64_field(blk, "gasMintRateUqtn")?,
-        reserve_rate_uqtn: u64_field(blk, "reserveRateUqtn")?,
-        gas_refunded: u64_field(blk, "gasRefunded")?,
-        emission_slots: u64_field(blk, "emissionSlots")?,
-        system_ops_root: &system_ops_root,
-        block_entropy: &block_entropy,
-        accounting_root: &accounting_root,
-    });
-    if !ct_eq_bytes(&block_state_root, &hash_field(blk, "blockStateRootHex")?) {
-        return Err("ACCOUNT_PROOF_INVALID: block fields do not recompute blockStateRootHex".into());
-    }
-
-    let pk: ConsensusPublicKey = cbor_field(bundle, "consensusPublicKeyCborHex")?;
-    let digest = pk.digest();
-    if let Some(pin) = pinned_consensus_pk_digest {
-        if !ct_eq_bytes(pin, &digest) {
-            return Err(format!(
-                "ACCOUNT_PROOF_UNTRUSTED_KEY: consensus key digest {} does not match the pinned {}",
-                hex::encode(digest),
-                hex::encode(pin)
-            ));
-        }
-    }
-    let sig: ConsensusBlockSignature = cbor_field(bundle, "finalitySignatureCborHex")?;
-    if sig.block_height != height || !ct_eq_bytes(&*sig.state_root, &block_state_root) {
-        return Err("ACCOUNT_PROOF_INVALID: finality signature covers a different block".into());
-    }
-    if !sig.verify_for(&pk, ConsensusPurpose::BlockFinality) {
-        return Err("ACCOUNT_PROOF_INVALID: 43-of-64 BlockFinality signature does not verify".into());
-    }
-    Ok((
-        chain_id,
-        height,
-        timestamp_unix_ms,
-        state_root,
-        block_state_root,
-        digest,
-        pinned_consensus_pk_digest.is_some(),
-    ))
-}
-
-/// Verifies an account-proof bundle (the JSON body of `GET /chain/account/{id}/proof`) against the
-/// Clean-Slate `V8` unified `state_root` and `block_state_root`.
+/// Verifies an account-proof JSON value (`GET /chain/account/{id}/proof`).
 pub fn verify_account_proof_json(
     bundle: &Value,
     expected_account: Option<&AccountId>,
     pinned_consensus_pk_digest: Option<&Hash256>,
 ) -> Result<VerifiedAccountProof, String> {
-    let account: AccountState = cbor_field(bundle, "accountCborHex")?;
-    let claimed: AccountId = str_field(bundle, "accountId")?
-        .parse()
-        .map_err(|e| format!("ACCOUNT_PROOF_MALFORMED: accountId: {}", e))?;
-    if account.account_id != claimed {
-        return Err("ACCOUNT_PROOF_INVALID: account CBOR belongs to a different AccountId".into());
-    }
-    if let Some(expected) = expected_account {
-        if *expected != claimed {
-            return Err(format!(
-                "ACCOUNT_PROOF_INVALID: proof is for {}, expected {}",
-                claimed, expected
-            ));
-        }
-    }
-    if account.credentials.iter().any(|(cid, cred)| cid != &cred.cred_id) {
-        return Err("ACCOUNT_PROOF_INVALID: credential map key does not match cred_id".into());
-    }
-    let state_hash = account.canonical_hash();
-    if !ct_eq_bytes(&state_hash, &hash_field(bundle, "accountStateHashHex")?) {
-        return Err(
-            "ACCOUNT_PROOF_INVALID: account CBOR does not hash to accountStateHashHex".into(),
-        );
-    }
-
-    let (
-        chain_id,
-        height,
-        timestamp_unix_ms,
-        state_root,
-        block_state_root,
-        consensus_pk_digest,
-        consensus_pk_pinned,
-    ) = verify_v8_block_and_finality(bundle, pinned_consensus_pk_digest)?;
-
-    let expected_key = acct_state_key(&claimed);
-    if let Some(key_val) = bundle.get("stateKeyHex") {
-        let reported_key: Hash256 = hex::decode(
-            key_val
-                .as_str()
-                .ok_or("ACCOUNT_PROOF_MALFORMED: stateKeyHex must be a string")?,
-        )
-        .map_err(|e| format!("ACCOUNT_PROOF_MALFORMED: stateKeyHex: {e}"))?
-        .try_into()
-        .map_err(|_| "ACCOUNT_PROOF_MALFORMED: stateKeyHex must be 32 bytes".to_string())?;
-        if !ct_eq_bytes(&reported_key, &expected_key) {
-            return Err("ACCOUNT_PROOF_INVALID: stateKeyHex does not match ACCT V8 key".into());
-        }
-    }
-    let expected_encoded = encode_acct_value(&account)?;
-    let proof: V8StateProof = cbor_field(bundle, "stateProofCborHex")?;
-    let proven_bytes = verify_standalone_v8_state_proof(&proof, &expected_key, &state_root)?
-        .ok_or("ACCOUNT_PROOF_INVALID: exclusion proof supplied for existing account")?;
-    if !ct_eq_bytes(proven_bytes, &expected_encoded) {
-        return Err("ACCOUNT_PROOF_INVALID: proven state value does not match account CBOR".into());
-    }
-
-    Ok(VerifiedAccountProof {
-        account,
-        chain_id,
-        height,
-        timestamp_unix_ms,
-        state_root,
-        block_state_root,
-        consensus_pk_digest,
-        consensus_pk_pinned,
-    })
+    let env: AccountProofResponse = wire_codec::from_json_value(bundle.clone())
+        .map_err(|e| format!("ACCOUNT_PROOF_MALFORMED: {e}"))?;
+    env.verify_existing(expected_account, pinned_consensus_pk_digest)
 }
 
-/// Verifies a unified `V8` state inclusion or exclusion proof bundle (`GET /chain/state/proof`).
+/// Verifies a unified `V8` / `Simplex` state inclusion or exclusion proof bundle
+/// (`GET /chain/state/proof/{key}` or `/rpc/state/proof/{key}`) in JSON or CBOR.
+pub fn verify_state_proof_wire(
+    format: WireFormat,
+    raw: &[u8],
+    expected_state_key: Option<&Hash256>,
+    trust: &SimplexVerifierTrust<'_>,
+) -> Result<VerifiedV8StateProof, String> {
+    let env: StateProofEnvelope =
+        wire_codec::decode(format, raw).map_err(|e| format!("V8_STATE_PROOF_MALFORMED: {e}"))?;
+    env.verify_entry(expected_state_key, trust)
+}
+
+/// Verifies a unified `V8` / `Simplex` state inclusion or exclusion proof JSON bundle.
 pub fn verify_v8_state_proof_json(
     bundle: &Value,
     expected_state_key: Option<&Hash256>,
     pinned_consensus_pk_digest: Option<&Hash256>,
 ) -> Result<VerifiedV8StateProof, String> {
-    let state_key = hash_field(bundle, "stateKeyHex")?;
-    if let Some(exp) = expected_state_key {
-        if !ct_eq_bytes(exp, &state_key) {
-            return Err("V8_STATE_PROOF_INVALID: stateKeyHex does not match expected key".into());
-        }
-    }
-    let (
-        chain_id,
-        height,
-        timestamp_unix_ms,
-        state_root,
-        block_state_root,
-        consensus_pk_digest,
-        consensus_pk_pinned,
-    ) = verify_v8_block_and_finality(bundle, pinned_consensus_pk_digest)?;
-    let proof: V8StateProof = cbor_field(bundle, "stateProofCborHex")?;
-    let entry = match verify_standalone_v8_state_proof(&proof, &state_key, &state_root)? {
-        Some(raw) => Some(decode_state_db_entry(&state_key, raw)?),
-        None => None,
+    let env: StateProofEnvelope = wire_codec::from_json_value(bundle.clone())
+        .map_err(|e| format!("V8_STATE_PROOF_MALFORMED: {e}"))?;
+    let trust = SimplexVerifierTrust {
+        allow_unpinned: pinned_consensus_pk_digest.is_none(),
+        pinned_validator_set_digest: pinned_consensus_pk_digest,
+        ..Default::default()
     };
-    Ok(VerifiedV8StateProof {
-        state_key,
-        entry,
-        chain_id,
-        height,
-        timestamp_unix_ms,
-        state_root,
-        block_state_root,
-        consensus_pk_digest,
-        consensus_pk_pinned,
-    })
+    env.verify_entry(expected_state_key, &trust)
 }
 
-/// Verifies either a standalone `V8` state proof JSON bundle or a multi-host Simplex QMDB state
-/// proof JSON bundle (`SimplexStateProofCbor::from_json_with_parent`) against `trust` (`P2-4`, `P2-7`, `P2-8`).
-fn verify_vetkd_state_entry_json_with_trust(
-    bundle: &Value,
-    parent: Option<&Value>,
-    expected_key: &Hash256,
+/// Verify the standalone or Simplex `K0` directory in JSON or CBOR against [`SimplexVerifierTrust`].
+pub fn verify_vetkd_legacy_key_status_wire(
+    format: WireFormat,
+    raw: &[u8],
+    chain: &str,
+    minimum_height: u64,
     trust: &SimplexVerifierTrust<'_>,
-) -> Result<(String, u64, u64, Hash256, Option<DecodedStateEntry>), String> {
-    if bundle.get("simplexHeaderCborHex").is_some()
-        || parent.is_some_and(|p| p.get("simplexHeaderCborHex").is_some())
-    {
-        let env = SimplexStateProofCbor::from_json_with_parent(bundle, parent)?;
-        let (opt_bytes, _, pinned) = env.verify(
-            expected_key,
-            trust,
-            verify_qmdb_verifiable_state_proof_cbor,
-        )?;
-        if !pinned && !trust.allow_unpinned {
-            return Err("SIMPLEX_PROOF_UNPINNED".into());
-        }
-        let entry = opt_bytes
-            .map(|raw| decode_state_db_entry(expected_key, &raw))
-            .transpose()?;
-        Ok((
-            env.target_header.chain_id,
-            env.target_header.height,
-            env.target_header.timestamp_unix_ms,
-            *env.target_header.state_root,
-            entry,
-        ))
-    } else {
-        if !trust.allow_unpinned && trust.pinned_validator_set_digest.is_none() {
-            return Err("V8_STATE_PROOF_UNPINNED".into());
-        }
-        let proof = verify_v8_state_proof_json(
-            bundle,
-            Some(expected_key),
-            trust.pinned_validator_set_digest,
-        )?;
-        Ok((
-            proof.chain_id,
-            proof.height,
-            proof.timestamp_unix_ms,
-            proof.state_root,
-            proof.entry,
-        ))
-    }
+    expected_key: &Hash256,
+) -> Result<(u64, bool, crate::pq_vetkd::ValidatedVetKdMpk), String> {
+    let resp: VetKdKeysResponse =
+        wire_codec::decode(format, raw).map_err(|e| format!("VETKD_KEYS_DECODE_FAILED: {e}"))?;
+    resp.verify_legacy_key_status(chain, minimum_height, trust, expected_key)
 }
 
-/// Verify the standalone or Simplex K0 directory against a full [`SimplexVerifierTrust`] context
-/// (`simplex-landmark`, `simplex-stark`, or `simplex-mldsa65` with optional cached PKs, `P2-3`, `P2-7`)
-/// and a caller-maintained minimum finalized height, also returning whether `K0` is retired.
+/// Verify the standalone or Simplex `K0` directory JSON response against [`SimplexVerifierTrust`].
 pub fn verify_vetkd_legacy_key_status_json_with_trust(
     bundle: &Value,
     chain: &str,
@@ -351,38 +142,12 @@ pub fn verify_vetkd_legacy_key_status_json_with_trust(
     trust: &SimplexVerifierTrust<'_>,
     expected_key: &Hash256,
 ) -> Result<(u64, bool, crate::pq_vetkd::ValidatedVetKdMpk), String> {
-    let (chain_id, height, timestamp_unix_ms, _, entry) = verify_vetkd_state_entry_json_with_trust(
-        bundle,
-        None,
-        &crate::state_delta::global_state_key(),
-        trust,
-    )?;
-    let Some(DecodedStateEntry::Global(g)) = entry else {
-        return Err("MISSING_VETKD_DIRECTORY".into());
-    };
-    if chain_id != chain
-        || height < minimum_height
-        || height != g.height
-        || timestamp_unix_ms != g.last_block_timestamp_ms
-        || hash_field(bundle, "legacyMasterKeyId")? != *expected_key
-        || *g.threshold_accounting.master.master_key_id != *expected_key
-    {
-        return Err("VETKD_DIRECTORY_MISMATCH".into());
-    }
-    let bytes = hex_field(bundle, "mpkCborHex")?;
-    let raw: crate::pq_vetkd::VetKdIbeMasterPublicKeyV3 =
-        rta_zk::threshold::decode(&bytes, crate::pq_vetkd::VETKD_MPK_B_PACKED_BYTES + 256)?;
-    // Verify expected master_key_id before expanding NTT / public matrix caches.
-    if raw.master_key_id()? != *expected_key {
-        return Err("UNKNOWN_MASTER".into());
-    }
-    let mpk = crate::pq_vetkd::ValidatedVetKdMpk::try_new(raw)?;
-    Ok((height, g.threshold_accounting.master.retired, mpk))
+    let resp: VetKdKeysResponse = wire_codec::from_json_value(bundle.clone())
+        .map_err(|e| format!("VETKD_KEYS_DECODE_FAILED: {e}"))?;
+    resp.verify_legacy_key_status(chain, minimum_height, trust, expected_key)
 }
 
-/// Verify the standalone or Simplex K0 directory against a full [`SimplexVerifierTrust`] context
-/// (`simplex-landmark`, `simplex-stark`, or `simplex-mldsa65` with optional cached PKs, `P2-7`)
-/// and a caller-maintained minimum finalized height.
+/// Verify the standalone or Simplex `K0` directory against a full [`SimplexVerifierTrust`] context.
 pub fn verify_vetkd_legacy_key_json_with_trust(
     bundle: &Value,
     chain: &str,
@@ -400,8 +165,7 @@ pub fn verify_vetkd_legacy_key_json_with_trust(
     Ok((height, mpk))
 }
 
-/// Verify the standalone or Simplex K0 directory against a pinned consensus key / validator-set
-/// digest and a caller-maintained minimum finalized height.
+/// Verify the standalone or Simplex `K0` directory against a pinned consensus key / validator-set digest.
 pub fn verify_vetkd_legacy_key_json(
     bundle: &Value,
     chain: &str,
@@ -416,60 +180,34 @@ pub fn verify_vetkd_legacy_key_json(
     verify_vetkd_legacy_key_json_with_trust(bundle, chain, minimum_height, &trust, expected_key)
 }
 
-/// Verifies a finalized V8 or Simplex state proof for the bounded on-chain multi-master `PQ-vetKD`
-/// directory (`GET /pki/vetkd/keys` -> `NS_VETKD_KEY` `id = [0]`, Phase 5) against `trust` (`P2-7`).
-///
-/// Accepts either the outer `/pki/vetkd/keys` response (containing `directoryProof`, including an
-/// authenticated `Exclusion` proof for an empty directory on a fresh `K0`-only chain) or a direct
-/// state proof bundle for `vetkd_directory_state_key()`.
+/// Verifies a finalized state proof for the bounded on-chain multi-master `PQ-vetKD`
+/// directory (`GET /pki/vetkd/keys`) in JSON or CBOR against `trust`.
+pub fn verify_vetkd_directory_wire(
+    format: WireFormat,
+    raw: &[u8],
+    chain: &str,
+    minimum_height: u64,
+    trust: &SimplexVerifierTrust<'_>,
+) -> Result<(u64, crate::state_delta::VetKdDirectorySummary), String> {
+    let resp: VetKdKeysResponse =
+        wire_codec::decode(format, raw).map_err(|e| format!("VETKD_KEYS_DECODE_FAILED: {e}"))?;
+    resp.verify_directory(chain, minimum_height, trust)
+}
+
+/// Verifies a finalized state proof for the bounded on-chain multi-master `PQ-vetKD`
+/// directory (`GET /pki/vetkd/keys`) against `trust`.
 pub fn verify_vetkd_directory_json_with_trust(
     bundle: &Value,
     chain: &str,
     minimum_height: u64,
     trust: &SimplexVerifierTrust<'_>,
 ) -> Result<(u64, crate::state_delta::VetKdDirectorySummary), String> {
-    let has_outer = bundle.get("directoryProof").is_some();
-    let dir_bundle = bundle.get("directoryProof").unwrap_or(bundle);
-    let (chain_id, height, _, state_root, entry) = verify_vetkd_state_entry_json_with_trust(
-        dir_bundle,
-        has_outer.then_some(bundle),
-        &crate::state_delta::vetkd_directory_state_key(),
-        trust,
-    )?;
-    let summary = match entry {
-        Some(DecodedStateEntry::VetKdDirectory(summary)) => summary,
-        None => crate::state_delta::VetKdDirectorySummary::default(),
-        Some(_) => return Err("MISSING_VETKD_DIRECTORY".into()),
-    };
-    if chain_id != chain
-        || height < minimum_height
-        || summary.entries.len() > crate::state_delta::MAX_ACTIVE_VETKD_MASTERS
-    {
-        return Err("VETKD_DIRECTORY_MISMATCH".into());
-    }
-    if has_outer {
-        let (g_chain, g_height, _, g_state_root, g_entry) =
-            verify_vetkd_state_entry_json_with_trust(
-                bundle,
-                None,
-                &crate::state_delta::global_state_key(),
-                trust,
-            )?;
-        let Some(DecodedStateEntry::Global(g)) = g_entry else {
-            return Err("MISSING_GLOBAL_STATE".into());
-        };
-        if g_chain != chain
-            || g_height != height
-            || g_state_root != state_root
-            || g_height != g.height
-        {
-            return Err("VETKD_DIRECTORY_HEIGHT_MISMATCH".into());
-        }
-    }
-    Ok((height, summary))
+    let resp: VetKdKeysResponse = wire_codec::from_json_value(bundle.clone())
+        .map_err(|e| format!("VETKD_KEYS_DECODE_FAILED: {e}"))?;
+    resp.verify_directory(chain, minimum_height, trust)
 }
 
-/// Verifies a finalized V8 or Simplex state proof for the bounded on-chain multi-master `PQ-vetKD`
+/// Verifies a finalized state proof for the bounded on-chain multi-master `PQ-vetKD`
 /// directory (`GET /pki/vetkd/keys`) against a pinned validator-set / consensus key digest.
 pub fn verify_vetkd_directory_json(
     bundle: &Value,
@@ -497,8 +235,22 @@ pub type VerifiedVetKdMaster = (
     crate::pq_vetkd::ValidatedVetKdMpk,
 );
 
+/// Require pinned finality and the identity directory at the very same state root (JSON or CBOR).
+pub fn verify_app_master_wire(
+    format: WireFormat,
+    raw: &[u8],
+    chain: &str,
+    minimum_height: u64,
+    trust: &SimplexVerifierTrust<'_>,
+    expected_key: &Hash256,
+    usage: AppMasterUse,
+) -> Result<VerifiedVetKdMaster, String> {
+    let resp: VetKdKeysResponse =
+        wire_codec::decode(format, raw).map_err(|e| format!("VETKD_KEYS_DECODE_FAILED: {e}"))?;
+    resp.verify_app_master(chain, minimum_height, trust, expected_key, usage)
+}
+
 /// Require pinned finality and the identity directory at the very same state root.
-/// For extraction, pass the original envelope key as the expected key.
 pub fn verify_app_master_json_with_trust(
     bundle: &Value,
     chain: &str,
@@ -507,24 +259,28 @@ pub fn verify_app_master_json_with_trust(
     expected_key: &Hash256,
     usage: AppMasterUse,
 ) -> Result<VerifiedVetKdMaster, String> {
-    if trust.allow_unpinned {
-        return Err("application master requires pinned finality".into());
-    }
-    verify_master_record(
-        bundle,
-        chain,
-        minimum_height,
-        trust,
-        expected_key,
-        Some(usage),
-    )
+    let resp: VetKdKeysResponse = wire_codec::from_json_value(bundle.clone())
+        .map_err(|e| format!("VETKD_KEYS_DECODE_FAILED: {e}"))?;
+    resp.verify_app_master(chain, minimum_height, trust, expected_key, usage)
 }
 
-/// Verifies a finalized V8 or Simplex state proof for a specific registered `PQ-vetKD` master key
-/// record (`GET /pki/vetkd/keys/{keyId}` -> `NS_VETKD_KEY` `id = [2, K]`, Phase 5) against `trust`
-/// (`P1-8`, `P2-7`, `P2-8`), returning the authenticated record (including `Retired` read-only
-/// historical masters for archived timelock verification) together with a
-/// [`ValidatedVetKdMpk`](crate::pq_vetkd::ValidatedVetKdMpk).
+/// Verifies a finalized state proof for a specific registered `PQ-vetKD` master key record
+/// (`GET /pki/vetkd/keys/{keyId}`) in JSON or CBOR against `trust`.
+pub fn verify_vetkd_master_wire(
+    format: WireFormat,
+    raw: &[u8],
+    chain: &str,
+    minimum_height: u64,
+    trust: &SimplexVerifierTrust<'_>,
+    expected_key: &Hash256,
+) -> Result<VerifiedVetKdMaster, String> {
+    let resp: VetKdKeysResponse =
+        wire_codec::decode(format, raw).map_err(|e| format!("VETKD_KEYS_DECODE_FAILED: {e}"))?;
+    resp.verify_master(chain, minimum_height, trust, expected_key)
+}
+
+/// Verifies a finalized state proof for a specific registered `PQ-vetKD` master key record
+/// (`GET /pki/vetkd/keys/{keyId}`) against `trust`.
 pub fn verify_vetkd_master_json_with_trust(
     bundle: &Value,
     chain: &str,
@@ -532,133 +288,20 @@ pub fn verify_vetkd_master_json_with_trust(
     trust: &SimplexVerifierTrust<'_>,
     expected_key: &Hash256,
 ) -> Result<VerifiedVetKdMaster, String> {
-    verify_master_record(bundle, chain, minimum_height, trust, expected_key, None)
+    let resp: VetKdKeysResponse = wire_codec::from_json_value(bundle.clone())
+        .map_err(|e| format!("VETKD_KEYS_DECODE_FAILED: {e}"))?;
+    resp.verify_master(chain, minimum_height, trust, expected_key)
 }
 
-fn verify_master_record(
-    bundle: &Value,
-    chain: &str,
-    minimum_height: u64,
-    trust: &SimplexVerifierTrust<'_>,
-    expected_key: &Hash256,
-    usage: Option<AppMasterUse>,
-) -> Result<VerifiedVetKdMaster, String> {
-    let (chain_id, height, _, state_root, entry) = verify_vetkd_state_entry_json_with_trust(
-        bundle,
-        None,
-        &crate::state_delta::vetkd_master_state_key(expected_key),
-        trust,
-    )?;
-    let Some(DecodedStateEntry::VetKdMaster(rec)) = entry else {
-        return Err("MISSING_VETKD_MASTER_RECORD".into());
-    };
-    if chain_id != chain
-        || height < minimum_height
-        || *rec.master_key_id != *expected_key
-    {
-        return Err("VETKD_MASTER_MISMATCH".into());
-    }
-    if let Some(hex_key) = bundle.get("masterKeyId").and_then(|v| v.as_str()) {
-        let parsed = hex::decode(hex_key)
-            .ok()
-            .and_then(|b| Hash256::try_from(b.as_slice()).ok())
-            .ok_or("INVALID_MASTER_KEY_ID_HEX")?;
-        if parsed != *expected_key {
-            return Err("VETKD_MASTER_MISMATCH".into());
-        }
-    }
-    if let Some(budget_proof) = bundle.get("budgetProof") {
-        let (b_chain, b_height, _, b_state_root, b_entry) =
-            verify_vetkd_state_entry_json_with_trust(
-                budget_proof,
-                Some(bundle),
-                &crate::state_delta::vetkd_budget_state_key(expected_key),
-                trust,
-            )?;
-        let Some(DecodedStateEntry::VetKdBudget(b)) = b_entry else {
-            return Err("VETKD_MASTER_BUDGET_PROOF_MISMATCH".into());
-        };
-        if b_chain != chain
-            || b_height != height
-            || b_state_root != state_root
-            || b != rec.budget
-        {
-            return Err("VETKD_MASTER_BUDGET_PROOF_MISMATCH".into());
-        }
-    }
-    if let Some(usage) = usage {
-        use crate::pq_vetkd::lifecycle::{MasterLifecycleStatus, Purpose};
-        let dir = bundle
-            .get("directoryProof")
-            .ok_or("missing application directory proof")?;
-        let (c, h, _, root, entry) = verify_vetkd_state_entry_json_with_trust(
-            dir,
-            Some(bundle),
-            &crate::state_delta::vetkd_directory_state_key(),
-            trust,
-        )?;
-        let Some(DecodedStateEntry::VetKdDirectory(directory)) = entry else {
-            return Err("missing application directory".into());
-        };
-        if c != chain
-            || h != height
-            || root != state_root
-            || rec.activated_height > h
-            || rec.purpose != Purpose::Identity
-            || directory.rho_a != rec.mpk.rho_a
-            || !directory.entries.iter().any(|e| {
-                e.master_key_id == rec.master_key_id
-                    && e.purpose == rec.purpose
-                    && e.generation == rec.generation
-                    && e.status == rec.status
-                    && e.activated_epoch == rec.activated_epoch
-                    && e.mpk_digest == rec.mpk.mpk_digest
-            })
-        {
-            return Err("application master directory mismatch".into());
-        }
-        match rec.status {
-            MasterLifecycleStatus::Active
-                if directory.active_identity_key == Some(rec.master_key_id) => {}
-            MasterLifecycleStatus::ExtractOnly { sunset_height }
-                if usage == AppMasterUse::Extract && h.saturating_add(1) < sunset_height => {}
-            _ => return Err("application master unavailable for selected operation".into()),
-        }
-    }
-    // Keep the proven record byte-exact. Only the client handle follows the
-    // authenticated handover, never an unproven threshold in the outer JSON.
-    let mpk = if let Some(authority) = &rec.authority {
-        rec.mpk.with_authenticated_roster(
-            *rec.master_key_id,
-            authority
-                .threshold
-                .try_into()
-                .map_err(|_| "invalid threshold")?,
-            authority.members.len(),
-        )?
-    } else {
-        rec.mpk.clone()
-    };
-    let validated = crate::pq_vetkd::ValidatedVetKdMpk::try_new(mpk)?;
-    Ok((height, rec, validated))
-}
-
-/// Verifies a finalized V8 or Simplex state proof for a specific registered `PQ-vetKD` master key
-/// record (`GET /pki/vetkd/keys/{keyId}`) against a pinned validator-set / consensus key digest.
+/// Verifies a finalized state proof for a specific registered `PQ-vetKD` master key record
+/// (`GET /pki/vetkd/keys/{keyId}`) against a pinned validator-set / consensus key digest.
 pub fn verify_vetkd_master_json(
     bundle: &Value,
     chain: &str,
     minimum_height: u64,
     pinned_consensus_pk_digest: &Hash256,
     expected_key: &Hash256,
-) -> Result<
-    (
-        u64,
-        crate::state_delta::VetKdMasterRecord,
-        crate::pq_vetkd::ValidatedVetKdMpk,
-    ),
-    String,
-> {
+) -> Result<VerifiedVetKdMaster, String> {
     let trust = SimplexVerifierTrust {
         pinned_validator_set_digest: Some(pinned_consensus_pk_digest),
         ..Default::default()
@@ -750,307 +393,8 @@ fn encode_commonware_varint_u64(mut val: u64, out: &mut Vec<u8>) {
     out.push(val as u8);
 }
 
-enum VerifiedSimplexTarget {
-    Header(SimplexHeader),
-    LegacyBlock(PortableSimplexBlock),
-}
-
-impl VerifiedSimplexTarget {
-    fn height(&self) -> u64 {
-        match self {
-            Self::Header(h) => h.height,
-            Self::LegacyBlock(b) => b.height,
-        }
-    }
-    fn timestamp_unix_ms(&self) -> u64 {
-        match self {
-            Self::Header(h) => h.timestamp_unix_ms,
-            Self::LegacyBlock(b) => b.timestamp_unix_ms,
-        }
-    }
-    fn block_entropy(&self) -> Hash256 {
-        match self {
-            Self::Header(h) => *h.block_entropy,
-            Self::LegacyBlock(b) => *b.block_entropy,
-        }
-    }
-    fn latest_strong_beacon(&self) -> Hash256 {
-        match self {
-            Self::Header(h) => *h.latest_strong_beacon,
-            Self::LegacyBlock(b) => *b.latest_strong_beacon,
-        }
-    }
-    fn latest_strong_beacon_round(&self) -> u64 {
-        match self {
-            Self::Header(h) => h.latest_strong_beacon_round,
-            Self::LegacyBlock(b) => b.latest_strong_beacon_round,
-        }
-    }
-    fn settled_strong_beacon(&self) -> Option<&StrongBeaconRecord> {
-        match self {
-            Self::Header(h) => h.settled_strong_beacon.as_ref(),
-            Self::LegacyBlock(b) => b.settled_strong_beacon.as_ref(),
-        }
-    }
-    fn block_state_root(&self) -> Hash256 {
-        match self {
-            Self::Header(h) => *h.block_state_root,
-            Self::LegacyBlock(b) => *b.expected_block_state_root,
-        }
-    }
-}
-
-fn verify_simplex_mldsa65_finality(
-    bundle: &Value,
-    pinned_consensus_pk_digest: Option<&Hash256>,
-) -> Result<(String, VerifiedSimplexTarget, u64, Hash256, bool), String> {
-    let chain_id = bundle
-        .get("chainId")
-        .or_else(|| bundle.get("chain_id"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or("SIMPLEX_PROOF_MALFORMED: missing chainId")?
-        .to_string();
-
-    let pks_arr = bundle
-        .get("validatorPublicKeysHex")
-        .or_else(|| bundle.get("validator_public_keys_hex"))
-        .and_then(Value::as_array)
-        .ok_or("SIMPLEX_PROOF_MALFORMED: missing validatorPublicKeysHex")?;
-    if pks_arr.is_empty() || pks_arr.len() > 1024 {
-        return Err("SIMPLEX_PROOF_MALFORMED: invalid validatorPublicKeysHex length".into());
-    }
-    let mut raw_pks: Vec<[u8; PK_BYTES]> = Vec::with_capacity(pks_arr.len());
-    let mut parsed_pks: Vec<ml_dsa_65::PublicKey> = Vec::with_capacity(pks_arr.len());
-    for (idx, v) in pks_arr.iter().enumerate() {
-        let s = v
-            .as_str()
-            .ok_or("SIMPLEX_PROOF_MALFORMED: validator public key must be hex string")?;
-        let bytes = hex::decode(s)
-            .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: validator pk[{idx}] hex: {e}"))?;
-        let arr: [u8; PK_BYTES] = bytes
-            .try_into()
-            .map_err(|_| format!("SIMPLEX_PROOF_MALFORMED: validator pk[{idx}] must be {PK_BYTES} B"))?;
-        if idx > 0 && arr <= raw_pks[idx - 1] {
-            return Err(
-                "SIMPLEX_PROOF_MALFORMED: validatorPublicKeysHex must be strictly sorted and unique"
-                    .into(),
-            );
-        }
-        let pk = ml_dsa_65::PublicKey::try_from_bytes(arr)
-            .map_err(|_| format!("SIMPLEX_PROOF_INVALID: malformed ML-DSA-65 validator pk[{idx}]"))?;
-        raw_pks.push(arr);
-        parsed_pks.push(pk);
-    }
-    let validator_set_digest = compute_simplex_validator_set_digest(&raw_pks);
-    if let Some(pin) = pinned_consensus_pk_digest {
-        if !ct_eq_bytes(pin, &validator_set_digest) {
-            return Err(format!(
-                "SIMPLEX_PROOF_UNTRUSTED_KEY: validator set digest {} does not match pinned {}",
-                hex::encode(validator_set_digest),
-                hex::encode(pin)
-            ));
-        }
-    }
-
-    let (
-        target,
-        certified_epoch,
-        certified_view,
-        certified_parent_view,
-        certified_height,
-        certified_digest,
-    ) = if let Some(hdr_hex_str) = bundle
-        .get("simplexHeaderCborHex")
-        .or_else(|| bundle.get("simplex_header_cbor_hex"))
-        .and_then(Value::as_str)
-    {
-        let raw_hdr = hex::decode(hdr_hex_str)
-            .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: simplexHeaderCborHex hex: {e}"))?;
-        let target_hdr: SimplexHeader = cbor2::from_slice(&raw_hdr)
-            .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: simplexHeaderCborHex CBOR: {e}"))?;
-        if target_hdr.version != SIMPLEX_HEADER_VERSION || target_hdr.chain_id != chain_id {
-            return Err("SIMPLEX_PROOF_INVALID: SimplexHeader version or chain_id mismatch".into());
-        }
-        if target_hdr.view <= target_hdr.parent_view {
-            return Err("SIMPLEX_PROOF_INVALID: target header view <= parent_view".into());
-        }
-        let target_digest = SimplexHeader::digest_of_raw_cbor(&raw_hdr);
-        if let Some(anc_hex_str) = bundle
-            .get("ancestryProofCborHex")
-            .or_else(|| bundle.get("ancestry_proof_cbor_hex"))
-            .and_then(Value::as_str)
-        {
-            let raw_anc = hex::decode(anc_hex_str)
-                .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: ancestryProofCborHex hex: {e}"))?;
-            let anc: SimplexAncestryProof = cbor2::from_slice(&raw_anc)
-                .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: ancestryProofCborHex CBOR: {e}"))?;
-            if (anc.certified_header.epoch == target_hdr.epoch
-                && target_hdr.proposer_validator_idx as usize >= raw_pks.len())
-                || (anc.certified_header.proposer_validator_idx as usize) >= raw_pks.len()
-                || anc.certified_header.view <= anc.certified_header.parent_view
-            {
-                return Err("SIMPLEX_PROOF_INVALID: certified header proposer/view invalid".into());
-            }
-            anc.verify_target(&target_hdr)
-                .map_err(|e| format!("SIMPLEX_PROOF_INVALID: {e}"))?;
-            let cert_d = anc.certified_header.simplex_digest();
-            let ch = &anc.certified_header;
-            (
-                VerifiedSimplexTarget::Header(target_hdr),
-                ch.epoch,
-                ch.view,
-                ch.parent_view,
-                ch.height,
-                cert_d,
-            )
-        } else {
-            if target_hdr.proposer_validator_idx as usize >= raw_pks.len() {
-                return Err(
-                    "SIMPLEX_PROOF_INVALID: target proposer_validator_idx out of bounds".into(),
-                );
-            }
-            let (ep, vw, pvw, ht) = (
-                target_hdr.epoch,
-                target_hdr.view,
-                target_hdr.parent_view,
-                target_hdr.height,
-            );
-            (
-                VerifiedSimplexTarget::Header(target_hdr),
-                ep,
-                vw,
-                pvw,
-                ht,
-                target_digest,
-            )
-        }
-    } else {
-        let raw_target = hex::decode(
-            bundle
-                .get("simplexBlockCborHex")
-                .or_else(|| bundle.get("simplex_block_cbor_hex"))
-                .and_then(Value::as_str)
-                .ok_or(
-                    "SIMPLEX_PROOF_MALFORMED: missing simplexHeaderCborHex / simplexBlockCborHex",
-                )?,
-        )
-        .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: simplexBlockCborHex hex: {e}"))?;
-        let target_block: PortableSimplexBlock = cbor2::from_slice(&raw_target)
-            .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: simplexBlockCborHex CBOR: {e}"))?;
-        if target_block.chain_id != chain_id {
-            return Err(
-                "SIMPLEX_PROOF_INVALID: target block committed chain_id mismatches bundle chainId"
-                    .into(),
-            );
-        }
-        let prev_digest = PortableSimplexBlock::digest_of_raw_cbor(&raw_target);
-        if !raw_pks
-            .iter()
-            .any(|pk| ct_eq_bytes(pk, &*target_block.proposer_pk))
-        {
-            return Err(
-                "SIMPLEX_PROOF_INVALID: target block proposer_pk not in validator set".into(),
-            );
-        }
-        if target_block.view <= target_block.parent_view {
-            return Err("SIMPLEX_PROOF_INVALID: target block view <= parent_view".into());
-        }
-        let (ep, vw, pvw, ht) = (
-            target_block.epoch,
-            target_block.view,
-            target_block.parent_view,
-            target_block.height,
-        );
-        (
-            VerifiedSimplexTarget::LegacyBlock(target_block),
-            ep,
-            vw,
-            pvw,
-            ht,
-            prev_digest,
-        )
-    };
-
-    let base_ns = match bundle
-        .get("simplexNamespaceHex")
-        .or_else(|| bundle.get("simplex_namespace_hex"))
-        .and_then(Value::as_str)
-    {
-        Some(h) => hex::decode(h)
-            .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: simplexNamespaceHex: {e}"))?,
-        None => QTN_SIMPLEX_BASE_NAMESPACE.to_vec(),
-    };
-    let mut finalize_ns = base_ns;
-    finalize_ns.extend_from_slice(b"_FINALIZE");
-    let mut msg = Vec::with_capacity(64);
-    encode_commonware_varint_u64(certified_epoch, &mut msg);
-    encode_commonware_varint_u64(certified_view, &mut msg);
-    encode_commonware_varint_u64(certified_parent_view, &mut msg);
-    msg.extend_from_slice(&certified_digest);
-    let payload = qtn_mldsa65_namespaced_payload(&finalize_ns, &msg);
-
-    let sigs_arr = bundle
-        .get("certificateSignatures")
-        .or_else(|| bundle.get("certificate_signatures"))
-        .and_then(Value::as_array)
-        .ok_or("SIMPLEX_PROOF_MALFORMED: missing certificateSignatures")?;
-    let required_quorum = bft_quorum(parsed_pks.len());
-    let mut seen_signers = BTreeSet::new();
-    for (i, entry) in sigs_arr.iter().enumerate() {
-        let signer_idx = entry
-            .get("signerIndex")
-            .or_else(|| entry.get("signer_index"))
-            .and_then(Value::as_u64)
-            .ok_or_else(|| format!("SIMPLEX_PROOF_MALFORMED: certificateSignatures[{i}].signerIndex"))?
-            as usize;
-        if signer_idx >= parsed_pks.len() {
-            return Err(format!(
-                "SIMPLEX_PROOF_INVALID: signerIndex {signer_idx} out of bounds"
-            ));
-        }
-        if !seen_signers.insert(signer_idx) {
-            return Err(format!(
-                "SIMPLEX_PROOF_INVALID: duplicate signerIndex {signer_idx}"
-            ));
-        }
-        let sig_hex = entry
-            .get("signatureHex")
-            .or_else(|| entry.get("signature_hex"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                format!("SIMPLEX_PROOF_MALFORMED: certificateSignatures[{i}].signatureHex")
-            })?;
-        let sig_bytes = hex::decode(sig_hex)
-            .map_err(|e| format!("SIMPLEX_PROOF_MALFORMED: signature[{i}] hex: {e}"))?;
-        let sig_arr: [u8; SIG_BYTES] = sig_bytes
-            .try_into()
-            .map_err(|_| format!("SIMPLEX_PROOF_MALFORMED: signature[{i}] must be {SIG_BYTES} B"))?;
-        if !parsed_pks[signer_idx].verify(&payload, &sig_arr, QTN_COMMONWARE_MLDSA65_CTX) {
-            return Err(format!(
-                "SIMPLEX_PROOF_INVALID: FIPS 204 ML-DSA-65 finality signature failed for validator {signer_idx}"
-            ));
-        }
-    }
-    if seen_signers.len() < required_quorum {
-        return Err(format!(
-            "SIMPLEX_PROOF_INVALID: insufficient Simplex finality signatures {}/{} (need >= 2f+1)",
-            seen_signers.len(),
-            required_quorum
-        ));
-    }
-
-    Ok((
-        chain_id,
-        target,
-        certified_height,
-        validator_set_digest,
-        pinned_consensus_pk_digest.is_some(),
-    ))
-}
-
 /// Offline verification result for `GET /chain/randomness/{latest,{height},round/{round}}`
-/// (supports both `"standalone-v8"` and multi-host `"simplex-mldsa65-v1"` proof formats).
+/// across both standalone `V8` and multi-host 3-tier Simplex finality.
 #[derive(Clone, Debug)]
 pub struct VerifiedRandomnessBeaconProof {
     pub kind: String,
@@ -1063,8 +407,8 @@ pub struct VerifiedRandomnessBeaconProof {
     pub latest_strong_beacon: Hash256,
     pub strong_beacon_round: u64,
     /// `true` when `latest_strong_beacon` & `strong_beacon_round` are cryptographically proven
-    /// at `height` (always `true` for `"latest"` / `"round"` / `"simplex-mldsa65-v1"`; may be
-    /// `false` for historical standalone `"height"` proofs without archived GLOBAL state proof).
+    /// at `height` (always `true` for `"latest"` / `"round"` / Simplex; may be `false` for
+    /// historical standalone `"height"` proofs without archived GLOBAL state proof).
     pub strong_beacon_verified: bool,
     /// `true` if a `"round"` record failed the `min_contributors` threshold (`R2-TB-03`).
     pub weak: bool,
@@ -1094,467 +438,33 @@ pub struct VerifiedTimestampToken {
     pub consensus_pk_pinned: bool,
 }
 
-/// Verifies a randomness beacon proof bundle (`GET /chain/randomness/{latest,{height},round/{round}}`
-/// or multi-host `/rpc/randomness/*`) offline against either the `V8` standalone 43-of-64
-/// `BlockFinality` signature or a multi-host `simplex-mldsa65-v1` quorum certificate (`B02`, `B03`,
-/// `B10`, `R2-TB-03`, `R2-TB-04`).
+/// Verifies a randomness beacon proof (`GET /chain/randomness/*` or `/rpc/randomness/*`)
+/// encoded in either `application/json` or `application/cbor`.
+pub fn verify_randomness_beacon_proof_wire(
+    format: WireFormat,
+    raw: &[u8],
+    trust: &SimplexVerifierTrust<'_>,
+    derive_domain_and_context: Option<(&str, &[u8])>,
+) -> Result<VerifiedRandomnessBeaconProof, String> {
+    let env: BeaconProofEnvelope =
+        wire_codec::decode(format, raw).map_err(|e| format!("BEACON_PROOF_MALFORMED: {e}"))?;
+    env.verify(trust, derive_domain_and_context)
+}
+
+/// Verifies a randomness beacon proof JSON value (`GET /chain/randomness/*` or `/rpc/randomness/*`).
 pub fn verify_randomness_beacon_proof_json(
     bundle: &Value,
     pinned_consensus_pk_digest: Option<&Hash256>,
     derive_domain_and_context: Option<(&str, &[u8])>,
 ) -> Result<VerifiedRandomnessBeaconProof, String> {
-    let beacon_kind = bundle
-        .get("beaconKind")
-        .or_else(|| bundle.get("beacon_kind"))
-        .and_then(Value::as_str)
-        .unwrap_or("latest")
-        .to_string();
-    let proof_format = bundle
-        .get("proofFormat")
-        .or_else(|| bundle.get("proof_format"))
-        .and_then(Value::as_str)
-        .unwrap_or("standalone-v8");
-
-    if matches!(proof_format, "simplex-mldsa65" | "simplex-mldsa65-v1")
-        || bundle.get("validatorPublicKeysHex").is_some()
-        || bundle.get("validator_public_keys_hex").is_some()
-    {
-        let (chain_id, target, certified_height, consensus_pk_digest, consensus_pk_pinned) =
-            verify_simplex_mldsa65_finality(bundle, pinned_consensus_pk_digest)?;
-        let block_state_root = target.block_state_root();
-        let state_root = match &target {
-            VerifiedSimplexTarget::Header(h) => *h.state_root,
-            VerifiedSimplexTarget::LegacyBlock(_) => bundle
-                .get("state_root_hex")
-                .or_else(|| bundle.get("stateRootHex"))
-                .and_then(Value::as_str)
-                .and_then(|s| hex::decode(s).ok())
-                .and_then(|b| <[u8; 32]>::try_from(b).ok())
-                .unwrap_or([0u8; 32]),
-        };
-        let (
-            target_height,
-            target_ts_ms,
-            fast_beacon,
-            latest_strong_beacon,
-            strong_beacon_round,
-            weak,
-            contributor_count,
-            min_contributors,
-        ) = match beacon_kind.as_str() {
-            "latest" | "height" => {
-                let fast = target.block_entropy();
-                let strong = target.latest_strong_beacon();
-                let round = target.latest_strong_beacon_round();
-                if let Some(h) = bundle.get("height").and_then(Value::as_u64) {
-                    if h != target.height() {
-                        return Err(
-                            "BEACON_PROOF_INVALID: height mismatches finalized Simplex block".into(),
-                        );
-                    }
-                }
-                if let Some(ts) = bundle
-                    .get("timestampUnixMs")
-                    .or_else(|| bundle.get("timestamp_unix_ms"))
-                    .and_then(Value::as_u64)
-                {
-                    if ts != target.timestamp_unix_ms() {
-                        return Err(
-                            "BEACON_PROOF_INVALID: timestamp mismatches finalized Simplex block"
-                                .into(),
-                        );
-                    }
-                }
-                if let Some(fh) = bundle
-                    .get("fastBeaconHex")
-                    .or_else(|| bundle.get("fast_beacon_hex"))
-                    .and_then(Value::as_str)
-                {
-                    let parsed: Hash256 = hex::decode(fh)
-                        .map_err(|_| "BEACON_PROOF_MALFORMED: fastBeaconHex")?
-                        .try_into()
-                        .map_err(|_| "BEACON_PROOF_MALFORMED: fastBeaconHex length")?;
-                    if !ct_eq_bytes(&parsed, &fast) {
-                        return Err(
-                            "BEACON_PROOF_INVALID: fastBeaconHex mismatches Simplex block_entropy"
-                                .into(),
-                        );
-                    }
-                }
-                if let Some(sh) = bundle
-                    .get("latestStrongBeaconHex")
-                    .or_else(|| bundle.get("latest_strong_beacon_hex"))
-                    .and_then(Value::as_str)
-                {
-                    let parsed: Hash256 = hex::decode(sh)
-                        .map_err(|_| "BEACON_PROOF_MALFORMED: latestStrongBeaconHex")?
-                        .try_into()
-                        .map_err(|_| "BEACON_PROOF_MALFORMED: latestStrongBeaconHex length")?;
-                    if !ct_eq_bytes(&parsed, &strong) {
-                        return Err(
-                            "BEACON_PROOF_INVALID: latestStrongBeaconHex mismatches Simplex block"
-                                .into(),
-                        );
-                    }
-                }
-                if let Some(r) = bundle
-                    .get("strongBeaconRound")
-                    .or_else(|| bundle.get("strong_beacon_round"))
-                    .and_then(Value::as_u64)
-                {
-                    if r != round {
-                        return Err(
-                            "BEACON_PROOF_INVALID: strongBeaconRound mismatches Simplex block"
-                                .into(),
-                        );
-                    }
-                }
-                (
-                    target.height(),
-                    target.timestamp_unix_ms(),
-                    fast,
-                    strong,
-                    round,
-                    false,
-                    None,
-                    None,
-                )
-            }
-            "round" => {
-                let sb = target.settled_strong_beacon().ok_or(
-                    "BEACON_PROOF_INVALID: finalized Simplex block does not carry settled_strong_beacon",
-                )?;
-                let round = bundle
-                    .get("strongBeaconRound")
-                    .or_else(|| bundle.get("strong_beacon_round"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(sb.round);
-                if sb.round != round
-                    || sb.resolved_height != target.height()
-                    || sb.resolved_timestamp_unix_ms != target.timestamp_unix_ms()
-                {
-                    return Err(
-                        "BEACON_PROOF_INVALID: settled StrongBeaconRecord mismatches finalized Simplex block"
-                            .into(),
-                    );
-                }
-                if let Some(sh) = bundle
-                    .get("strongBeaconHex")
-                    .or_else(|| bundle.get("strong_beacon_hex"))
-                    .and_then(Value::as_str)
-                {
-                    let parsed: Hash256 = hex::decode(sh)
-                        .map_err(|_| "BEACON_PROOF_MALFORMED: strongBeaconHex")?
-                        .try_into()
-                        .map_err(|_| "BEACON_PROOF_MALFORMED: strongBeaconHex length")?;
-                    if !ct_eq_bytes(&parsed, &*sb.beacon_output) {
-                        return Err(
-                            "BEACON_PROOF_INVALID: strongBeaconHex mismatches settled StrongBeaconRecord"
-                                .into(),
-                        );
-                    }
-                }
-                (
-                    sb.resolved_height,
-                    sb.resolved_timestamp_unix_ms,
-                    target.block_entropy(),
-                    *sb.beacon_output,
-                    sb.round,
-                    sb.weak,
-                    Some(sb.contributor_count),
-                    Some(sb.min_contributors),
-                )
-            }
-            other => {
-                return Err(format!(
-                    "BEACON_PROOF_MALFORMED: unknown beaconKind '{}'",
-                    other
-                ));
-            }
-        };
-
-        let derived_randomness = match derive_domain_and_context {
-            Some((domain, ctx)) => {
-                if beacon_kind == "round" {
-                    if weak {
-                        return Err(
-                            "BEACON_ROUND_WEAK: refusing application randomness derivation from under-threshold StrongBeacon round"
-                                .into(),
-                        );
-                    }
-                    Some(derive_strong_beacon_round_randomness(
-                        &chain_id,
-                        strong_beacon_round,
-                        target_height,
-                        &latest_strong_beacon,
-                        domain,
-                        ctx,
-                    ))
-                } else {
-                    Some(derive_onchain_randomness(
-                        &chain_id,
-                        target_height,
-                        &fast_beacon,
-                        &latest_strong_beacon,
-                        domain,
-                        ctx,
-                    ))
-                }
-            }
-            None => None,
-        };
-
-        return Ok(VerifiedRandomnessBeaconProof {
-            kind: beacon_kind,
-            chain_id,
-            height: target_height,
-            proof_height: certified_height,
-            timestamp_unix_ms: target_ts_ms,
-            fast_beacon,
-            latest_strong_beacon,
-            strong_beacon_round,
-            strong_beacon_verified: true,
-            weak,
-            contributor_count,
-            min_contributors,
-            derived_randomness,
-            state_root,
-            block_state_root,
-            consensus_pk_digest,
-            consensus_pk_pinned,
-        });
-    }
-
-    let (
-        chain_id,
-        block_height,
-        block_ts_ms,
-        state_root,
-        block_state_root,
-        consensus_pk_digest,
-        consensus_pk_pinned,
-    ) = verify_v8_block_and_finality(bundle, pinned_consensus_pk_digest)?;
-
-    let blk = field(bundle, "block")?;
-    let block_entropy = hash_field(blk, "blockEntropyHex")?;
-
-    let (
-        target_height,
-        target_ts_ms,
-        fast_beacon,
-        latest_strong_beacon,
-        strong_beacon_round,
-        strong_beacon_verified,
-        weak,
-        contributor_count,
-        min_contributors,
-    ) = match beacon_kind.as_str() {
-        "latest" => {
-            let fast = hash_field(bundle, "fastBeaconHex")?;
-            let strong = hash_field(bundle, "latestStrongBeaconHex")?;
-            let round = u64_field(bundle, "strongBeaconRound")?;
-            let h = u64_field(bundle, "height")?;
-            if h != block_height || !ct_eq_bytes(&fast, &block_entropy) {
-                return Err(
-                    "BEACON_PROOF_INVALID: fastBeaconHex or height mismatches finalized block header"
-                        .into(),
-                );
-            }
-            let expected_key = global_state_key();
-            let key = hash_field(bundle, "stateKeyHex")?;
-            if !ct_eq_bytes(&key, &expected_key) {
-                return Err(
-                    "BEACON_PROOF_INVALID: stateKeyHex does not match GLOBAL V8 key".into(),
-                );
-            }
-            let proof: V8StateProof = cbor_field(bundle, "stateProofCborHex")?;
-            let raw = verify_standalone_v8_state_proof(&proof, &expected_key, &state_root)?
-                .ok_or("BEACON_PROOF_INVALID: exclusion proof supplied for GLOBAL state")?;
-            let DecodedStateEntry::Global(g) = decode_state_db_entry(&expected_key, raw)? else {
-                return Err("BEACON_PROOF_INVALID: state entry is not Global".into());
-            };
-            if g.height != block_height
-                || !ct_eq_bytes(&*g.fast_beacon, &fast)
-                || !ct_eq_bytes(&*g.latest_strong_beacon, &strong)
-                || g.latest_strong_beacon_round != round
-            {
-                return Err(
-                    "BEACON_PROOF_INVALID: GlobalEconomicsState fields mismatch reported beacon"
-                        .into(),
-                );
-            }
-            (
-                block_height,
-                block_ts_ms,
-                fast,
-                strong,
-                round,
-                true,
-                false,
-                None,
-                None,
-            )
-        }
-        "height" => {
-            let fast = hash_field(bundle, "fastBeaconHex")?;
-            let h = u64_field(bundle, "height")?;
-            let ts = u64_field(bundle, "timestampUnixMs")?;
-            if h != block_height || ts != block_ts_ms || !ct_eq_bytes(&fast, &block_entropy) {
-                return Err(
-                    "BEACON_PROOF_INVALID: historical block header mismatches height/timestamp/fastBeaconHex"
-                        .into(),
-                );
-            }
-            // `B02` / `R2-TB-04`: NEVER accept unauthenticated `latestStrongBeaconHex` or default
-            // to `[0; 32]` for derivation! Strong beacon fields on a historical height are ONLY
-            // trusted when cryptographically proven by a `GLOBAL` `V8StateProof` at that exact `h`.
-            if bundle.get("stateProofCborHex").is_some() {
-                let strong = hash_field(bundle, "latestStrongBeaconHex")?;
-                let round = u64_field(bundle, "strongBeaconRound")?;
-                let expected_key = global_state_key();
-                let proof: V8StateProof = cbor_field(bundle, "stateProofCborHex")?;
-                let raw = verify_standalone_v8_state_proof(&proof, &expected_key, &state_root)?
-                    .ok_or("BEACON_PROOF_INVALID: exclusion proof supplied for GLOBAL state")?;
-                let DecodedStateEntry::Global(g) = decode_state_db_entry(&expected_key, raw)?
-                else {
-                    return Err("BEACON_PROOF_INVALID: state entry is not Global".into());
-                };
-                if g.height != h
-                    || !ct_eq_bytes(&*g.fast_beacon, &fast)
-                    || !ct_eq_bytes(&*g.latest_strong_beacon, &strong)
-                    || g.latest_strong_beacon_round != round
-                {
-                    return Err(
-                        "BEACON_PROOF_INVALID: GlobalEconomicsState mismatches tip height proof"
-                            .into(),
-                    );
-                }
-                (h, ts, fast, strong, round, true, false, None, None)
-            } else {
-                if bundle.get("latestStrongBeaconHex").is_some() {
-                    return Err(
-                        "BEACON_PROOF_MISSING_STRONG_BEACON_PROOF: latestStrongBeaconHex supplied without GLOBAL stateProofCborHex"
-                            .into(),
-                    );
-                }
-                (h, ts, fast, [0u8; 32], 0, false, false, None, None)
-            }
-        }
-        "round" => {
-            let round = u64_field(bundle, "strongBeaconRound")?;
-            let strong = hash_field(bundle, "strongBeaconHex")?;
-            let resolved_h = u64_field(bundle, "resolvedHeight")?;
-            let resolved_ts = u64_field(bundle, "resolvedTimestampUnixMs")?;
-            let expected_key = beacon_round_state_key(round);
-            let key = hash_field(bundle, "stateKeyHex")?;
-            if !ct_eq_bytes(&key, &expected_key) {
-                return Err(
-                    "BEACON_PROOF_INVALID: stateKeyHex does not match BEACON round key".into(),
-                );
-            }
-            let proof: V8StateProof = cbor_field(bundle, "stateProofCborHex")?;
-            let raw = verify_standalone_v8_state_proof(&proof, &expected_key, &state_root)?
-                .ok_or("BEACON_PROOF_INVALID: exclusion proof supplied for StrongBeacon round")?;
-            let DecodedStateEntry::BeaconEntry(BeaconNamespaceEntry::StrongBeacon {
-                strong_beacon,
-            }) = decode_state_db_entry(&expected_key, raw)?
-            else {
-                return Err("BEACON_PROOF_INVALID: state entry is not StrongBeacon".into());
-            };
-            if strong_beacon.round != round
-                || strong_beacon.resolved_height != resolved_h
-                || strong_beacon.resolved_timestamp_unix_ms != resolved_ts
-                || !ct_eq_bytes(&*strong_beacon.beacon_output, &strong)
-            {
-                return Err(
-                    "BEACON_PROOF_INVALID: proven StrongBeaconRecord mismatches bundle fields"
-                        .into(),
-                );
-            }
-            if resolved_h > block_height {
-                return Err(
-                    "BEACON_PROOF_INVALID: StrongBeacon resolvedHeight exceeds proving block height"
-                        .into(),
-                );
-            }
-            (
-                resolved_h,
-                resolved_ts,
-                [0u8; 32],
-                strong,
-                round,
-                true,
-                strong_beacon.weak,
-                Some(strong_beacon.contributor_count),
-                Some(strong_beacon.min_contributors),
-            )
-        }
-        other => {
-            return Err(format!(
-                "BEACON_PROOF_MALFORMED: unknown beaconKind '{}'",
-                other
-            ))
-        }
+    let env: BeaconProofEnvelope = wire_codec::from_json_value(bundle.clone())
+        .map_err(|e| format!("BEACON_PROOF_MALFORMED: {e}"))?;
+    let trust = SimplexVerifierTrust {
+        allow_unpinned: pinned_consensus_pk_digest.is_none(),
+        pinned_validator_set_digest: pinned_consensus_pk_digest,
+        ..Default::default()
     };
-
-    // `B02`, `B03`, `R2-TB-03`, `R2-TB-04`: Derive application randomness STRICTLY from
-    // immutable, authenticated inputs!
-    let derived_randomness = match derive_domain_and_context {
-        Some((domain, ctx)) => {
-            if beacon_kind == "round" {
-                if weak {
-                    return Err(
-                        "BEACON_ROUND_WEAK: refusing application randomness derivation from under-threshold StrongBeacon round"
-                            .into(),
-                    );
-                }
-                Some(derive_strong_beacon_round_randomness(
-                    &chain_id,
-                    strong_beacon_round,
-                    target_height,
-                    &latest_strong_beacon,
-                    domain,
-                    ctx,
-                ))
-            } else {
-                if !strong_beacon_verified {
-                    return Err(
-                        "BEACON_PROOF_MISSING_STRONG_BEACON_PROOF: cannot derive combined randomness without an authenticated GLOBAL state proof at target height"
-                            .into(),
-                    );
-                }
-                Some(derive_onchain_randomness(
-                    &chain_id,
-                    target_height,
-                    &fast_beacon,
-                    &latest_strong_beacon,
-                    domain,
-                    ctx,
-                ))
-            }
-        }
-        None => None,
-    };
-
-    Ok(VerifiedRandomnessBeaconProof {
-        kind: beacon_kind,
-        chain_id,
-        height: target_height,
-        proof_height: block_height,
-        timestamp_unix_ms: target_ts_ms,
-        fast_beacon,
-        latest_strong_beacon,
-        strong_beacon_round,
-        strong_beacon_verified,
-        weak,
-        contributor_count,
-        min_contributors,
-        derived_randomness,
-        state_root,
-        block_state_root,
-        consensus_pk_digest,
-        consensus_pk_pinned,
-    })
+    env.verify(&trust, derive_domain_and_context)
 }
 
 /// Closed-fail variant of [`verify_randomness_beacon_proof_json`] requiring an explicit pinned
@@ -1564,11 +474,14 @@ pub fn verify_randomness_beacon_proof_json_pinned(
     pinned_consensus_pk_digest: &Hash256,
     derive_domain_and_context: Option<(&str, &[u8])>,
 ) -> Result<VerifiedRandomnessBeaconProof, String> {
-    let verified = verify_randomness_beacon_proof_json(
-        bundle,
-        Some(pinned_consensus_pk_digest),
-        derive_domain_and_context,
-    )?;
+    let env: BeaconProofEnvelope = wire_codec::from_json_value(bundle.clone())
+        .map_err(|e| format!("BEACON_PROOF_MALFORMED: {e}"))?;
+    let trust = SimplexVerifierTrust {
+        allow_unpinned: false,
+        pinned_validator_set_digest: Some(pinned_consensus_pk_digest),
+        ..Default::default()
+    };
+    let verified = env.verify(&trust, derive_domain_and_context)?;
     if !verified.consensus_pk_pinned {
         return Err("BEACON_PROOF_UNPINNED".into());
     }
@@ -1582,265 +495,32 @@ pub fn sha3_256_digest(data: &[u8]) -> Hash256 {
 }
 
 /// Verifies a PQ Timestamp Authority token (`POST /pki/tsa/timestamp`, `GET /pki/tsa/timestamp/{digest}`,
-/// or multi-host `GET /rpc/tsa/{digest}`) offline against either the `V8` standalone `BlockFinality`
-/// signature or a multi-host `simplex-mldsa65-v1` quorum certificate (`R2-TB-06`, `B09`, `B11`).
+/// or multi-host `GET /rpc/tsa/{digest}`) encoded in either `application/json` or `application/cbor`.
+pub fn verify_timestamp_token_wire(
+    format: WireFormat,
+    raw: &[u8],
+    expected_digest: Option<&Hash256>,
+    trust: &SimplexVerifierTrust<'_>,
+) -> Result<VerifiedTimestampToken, String> {
+    let env: TimestampTokenEnvelope =
+        wire_codec::decode(format, raw).map_err(|e| format!("TSA_TOKEN_MALFORMED: {e}"))?;
+    env.verify(expected_digest, trust)
+}
+
+/// Verifies a PQ Timestamp Authority token JSON value.
 pub fn verify_timestamp_token_json(
     bundle: &Value,
     expected_digest: Option<&Hash256>,
     pinned_consensus_pk_digest: Option<&Hash256>,
 ) -> Result<VerifiedTimestampToken, String> {
-    let digest = hash_field(
-        bundle,
-        if bundle.get("digestHex").is_some() {
-            "digestHex"
-        } else {
-            "digest_hex"
-        },
-    )?;
-    if let Some(exp) = expected_digest {
-        if !ct_eq_bytes(exp, &digest) {
-            return Err(format!(
-                "TSA_TOKEN_INVALID: token covers digest {}, expected {}",
-                hex::encode(digest),
-                hex::encode(exp)
-            ));
-        }
-    }
-    let submitter: AccountId = str_field(bundle, "submitter")?
-        .parse()
-        .map_err(|e| format!("TSA_TOKEN_MALFORMED: submitter: {e}"))?;
-    let anchored_height = bundle
-        .get("anchoredHeight")
-        .or_else(|| bundle.get("anchored_height"))
-        .and_then(Value::as_u64)
-        .ok_or("TSA_TOKEN_MALFORMED: missing anchoredHeight")?;
-    let anchored_timestamp_unix_ms = bundle
-        .get("anchoredTimestampUnixMs")
-        .or_else(|| bundle.get("anchored_timestamp_unix_ms"))
-        .and_then(Value::as_u64)
-        .ok_or("TSA_TOKEN_MALFORMED: missing anchoredTimestampUnixMs")?;
-    let fast_beacon = hash_field(
-        bundle,
-        if bundle.get("fastBeaconHex").is_some() {
-            "fastBeaconHex"
-        } else {
-            "fast_beacon_hex"
-        },
-    )?;
-    let latest_strong_beacon = hash_field(
-        bundle,
-        if bundle.get("latestStrongBeaconHex").is_some() {
-            "latestStrongBeaconHex"
-        } else {
-            "latest_strong_beacon_hex"
-        },
-    )?;
-
-    let proof_format = bundle
-        .get("proofFormat")
-        .or_else(|| bundle.get("proof_format"))
-        .and_then(Value::as_str)
-        .unwrap_or("standalone-v8");
-
-    if matches!(proof_format, "simplex-mldsa65" | "simplex-mldsa65-v1")
-        || bundle.get("validatorPublicKeysHex").is_some()
-        || bundle.get("validator_public_keys_hex").is_some()
-    {
-        let (chain_id, target, certified_height, consensus_pk_digest, consensus_pk_pinned) =
-            verify_simplex_mldsa65_finality(bundle, pinned_consensus_pk_digest)?;
-        if target.height() != anchored_height
-            || target.timestamp_unix_ms() != anchored_timestamp_unix_ms
-            || !ct_eq_bytes(&target.block_entropy(), &fast_beacon)
-            || !ct_eq_bytes(&target.latest_strong_beacon(), &latest_strong_beacon)
-        {
-            return Err(
-                "TSA_TOKEN_INVALID: token height/timestamp/beacons mismatch finalized Simplex anchoring block"
-                    .into(),
-            );
-        }
-        let state_root = match &target {
-            VerifiedSimplexTarget::Header(hdr) => {
-                let field =
-                    |camel: &str, snake: &str| bundle.get(camel).or_else(|| bundle.get(snake));
-                let tx_fields = [
-                    field("tsaTxOrdinal", "tsa_tx_ordinal"),
-                    field("tsaTxEntryCborHex", "tsa_tx_entry_cbor_hex"),
-                    field("tsaTxInclusionProofHex", "tsa_tx_inclusion_proof_hex"),
-                ];
-                let op_fields = [
-                    field("tsaSysOpOrdinal", "tsa_sysop_ordinal"),
-                    field("tsaSysOpEntryCborHex", "tsa_sysop_entry_cbor_hex"),
-                    field("tsaSysOpInclusionProofHex", "tsa_sysop_inclusion_proof_hex"),
-                ];
-                let is_op = op_fields.iter().any(Option::is_some);
-                if is_op && tx_fields.iter().any(Option::is_some) {
-                    return Err("TSA_TOKEN_MALFORMED: ambiguous subtree".into());
-                }
-                let [ord, entry, path] = if is_op { op_fields } else { tx_fields };
-                let malformed = |e: &dyn std::fmt::Display| format!("TSA_TOKEN_MALFORMED: {e}");
-                let ordinal = ord
-                    .and_then(Value::as_u64)
-                    .ok_or("TSA_TOKEN_MALFORMED: ordinal")?;
-                let raw = hex::decode(
-                    entry
-                        .and_then(Value::as_str)
-                        .ok_or("TSA_TOKEN_MALFORMED: entry")?,
-                )
-                .map_err(|e| malformed(&e))?;
-                let proof = hex::decode(
-                    path.and_then(Value::as_str)
-                        .ok_or("TSA_TOKEN_MALFORMED: proof")?,
-                )
-                .map_err(|e| malformed(&e))?;
-                let (tx, op) = if is_op {
-                    (
-                        None,
-                        Some(cbor2::from_slice(&raw).map_err(|e| malformed(&e))?),
-                    )
-                } else {
-                    (
-                        Some(cbor2::from_slice(&raw).map_err(|e| malformed(&e))?),
-                        None,
-                    )
-                };
-                verify_tsa_leaf(
-                    hdr,
-                    &digest,
-                    submitter,
-                    ordinal,
-                    tx.as_ref(),
-                    op.as_ref(),
-                    &proof,
-                )?;
-                *hdr.state_root
-            }
-            VerifiedSimplexTarget::LegacyBlock(target_block) => {
-                let anchored_in_txs = target_block.txs.iter().any(|tx| {
-                    tx.sender == submitter
-                        && matches!(
-                            &tx.payload,
-                            SystemPrimitivePayload::AnchorTimestampDigest { digest: d }
-                                if ct_eq_bytes(&**d, &digest)
-                        )
-                });
-                let anchored_in_sysops = target_block.system_ops.iter().any(|op| {
-                    matches!(
-                        op,
-                        SystemOp::AnchorTimestampDigest {
-                            digest: d,
-                            height,
-                            timestamp_unix_ms,
-                            owner,
-                        } if ct_eq_bytes(&**d, &digest)
-                            && *owner == submitter
-                            && *height == target_block.height
-                            && *timestamp_unix_ms == target_block.timestamp_unix_ms
-                    )
-                });
-                if !anchored_in_txs && !anchored_in_sysops {
-                    return Err(
-                        "TSA_TOKEN_INVALID: finalized Simplex block does not contain matching AnchorTimestampDigest"
-                            .into(),
-                    );
-                }
-                bundle
-                    .get("state_root_hex")
-                    .or_else(|| bundle.get("stateRootHex"))
-                    .and_then(Value::as_str)
-                    .and_then(|s| hex::decode(s).ok())
-                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
-                    .unwrap_or([0u8; 32])
-            }
-        };
-        return Ok(VerifiedTimestampToken {
-            digest,
-            submitter,
-            anchored_height,
-            anchored_timestamp_unix_ms,
-            fast_beacon,
-            latest_strong_beacon,
-            chain_id,
-            proven_at_height: certified_height,
-            state_root,
-            block_state_root: target.block_state_root(),
-            consensus_pk_digest,
-            consensus_pk_pinned,
-        });
-    }
-
-    let (
-        chain_id,
-        proven_at_height,
-        block_ts_ms,
-        state_root,
-        block_state_root,
-        consensus_pk_digest,
-        consensus_pk_pinned,
-    ) = verify_v8_block_and_finality(bundle, pinned_consensus_pk_digest)?;
-
-    // `R2-TB-06` & `B09`: Bind `anchored_height` and `anchored_timestamp_unix_ms` against the
-    // authenticated finalized block header (`==` when proven at the anchoring block, strictly
-    // `<=` / `<= block_ts_ms` when proven at a later finalized block!).
-    if anchored_height > proven_at_height {
-        return Err(format!(
-            "TSA_TOKEN_INVALID: anchoredHeight {} exceeds proving block height {}",
-            anchored_height, proven_at_height
-        ));
-    }
-    if anchored_height == proven_at_height {
-        if anchored_timestamp_unix_ms != block_ts_ms {
-            return Err(format!(
-                "TSA_TOKEN_INVALID: anchoredTimestampUnixMs {} != finalized anchoring block timestamp {}",
-                anchored_timestamp_unix_ms, block_ts_ms
-            ));
-        }
-    } else if anchored_timestamp_unix_ms > block_ts_ms {
-        return Err(format!(
-            "TSA_TOKEN_INVALID: anchoredTimestampUnixMs {} > later proving block timestamp {}",
-            anchored_timestamp_unix_ms, block_ts_ms
-        ));
-    }
-
-    let expected_key = tsa_digest_state_key(&digest);
-    let key = hash_field(bundle, "stateKeyHex")?;
-    if !ct_eq_bytes(&key, &expected_key) {
-        return Err("TSA_TOKEN_INVALID: stateKeyHex does not match TSA V8 key".into());
-    }
-    let proof: V8StateProof = cbor_field(bundle, "stateProofCborHex")?;
-    let raw = verify_standalone_v8_state_proof(&proof, &expected_key, &state_root)?
-        .ok_or("TSA_TOKEN_INVALID: exclusion proof supplied for timestamp anchor")?;
-    let DecodedStateEntry::BeaconEntry(BeaconNamespaceEntry::TimestampAnchor {
-        timestamp_anchor,
-    }) = decode_state_db_entry(&expected_key, raw)?
-    else {
-        return Err("TSA_TOKEN_INVALID: state entry is not TimestampAnchor".into());
+    let env: TimestampTokenEnvelope = wire_codec::from_json_value(bundle.clone())
+        .map_err(|e| format!("TSA_TOKEN_MALFORMED: {e}"))?;
+    let trust = SimplexVerifierTrust {
+        allow_unpinned: pinned_consensus_pk_digest.is_none(),
+        pinned_validator_set_digest: pinned_consensus_pk_digest,
+        ..Default::default()
     };
-    if !ct_eq_bytes(&*timestamp_anchor.digest, &digest)
-        || timestamp_anchor.submitter != submitter
-        || timestamp_anchor.anchored_height != anchored_height
-        || timestamp_anchor.timestamp_unix_ms != anchored_timestamp_unix_ms
-        || !ct_eq_bytes(&*timestamp_anchor.fast_beacon, &fast_beacon)
-        || !ct_eq_bytes(&*timestamp_anchor.latest_strong_beacon, &latest_strong_beacon)
-    {
-        return Err(
-            "TSA_TOKEN_INVALID: proven TimestampAnchorRecord mismatches token metadata".into(),
-        );
-    }
-
-    Ok(VerifiedTimestampToken {
-        digest,
-        submitter,
-        anchored_height,
-        anchored_timestamp_unix_ms,
-        fast_beacon,
-        latest_strong_beacon,
-        chain_id,
-        proven_at_height,
-        state_root,
-        block_state_root,
-        consensus_pk_digest,
-        consensus_pk_pinned,
-    })
+    env.verify(expected_digest, &trust)
 }
 
 /// Closed-fail variant of [`verify_timestamp_token_json`] requiring an explicit pinned
@@ -1850,8 +530,14 @@ pub fn verify_timestamp_token_json_pinned(
     expected_digest: Option<&Hash256>,
     pinned_consensus_pk_digest: &Hash256,
 ) -> Result<VerifiedTimestampToken, String> {
-    let verified =
-        verify_timestamp_token_json(bundle, expected_digest, Some(pinned_consensus_pk_digest))?;
+    let env: TimestampTokenEnvelope = wire_codec::from_json_value(bundle.clone())
+        .map_err(|e| format!("TSA_TOKEN_MALFORMED: {e}"))?;
+    let trust = SimplexVerifierTrust {
+        allow_unpinned: false,
+        pinned_validator_set_digest: Some(pinned_consensus_pk_digest),
+        ..Default::default()
+    };
+    let verified = env.verify(expected_digest, &trust)?;
     if !verified.consensus_pk_pinned {
         return Err("TSA_TOKEN_UNPINNED".into());
     }
@@ -2364,76 +1050,53 @@ mod qmdb;
 #[cfg(feature = "dev-single-host")]
 #[doc(hidden)]
 pub use qmdb::{test_single_leaf_qmdb_exclusion_proof, test_single_leaf_qmdb_inclusion_proof};
-pub use qmdb::verify_qmdb_verifiable_state_proof_cbor;
+pub use qmdb::{verify_qmdb_verifiable_state_proof_cbor, QmdbStateProof};
 
-/// QMDB state inclusion/exclusion plus portable Simplex finality.
+pub type SimplexProofAuth = SimplexProofAuthCbor;
+
+/// QMDB state inclusion/exclusion plus portable Simplex finality (isomorphic across JSON and CBOR).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub struct SimplexStateProofCbor {
+pub struct SimplexStateProof {
     #[cbor(key = 1)]
     pub state_key: ByteArray<32>,
     #[cbor(key = 2)]
-    pub verifiable_proof_cbor: ByteBuf,
+    pub proof: QmdbStateProof,
     #[cbor(key = 3)]
     pub target_header: SimplexHeader,
     #[cbor(key = 4)]
     pub auth: SimplexProofAuthCbor,
 }
 
-impl SimplexStateProofCbor {
+pub type SimplexStateProofCbor = SimplexStateProof;
+
+impl SimplexStateProof {
     pub fn from_json(body: &Value) -> Result<Self, String> {
-        Self::from_json_with_parent(body, None)
+        crate::wire_codec::from_json_value(body.clone())
     }
 
-    /// Parses a Simplex state proof JSON object, inheriting shared `simplexHeaderCborHex`,
-    /// `simplexAuthCborHex`, `state_root_hex`, and `anchor_height` from `parent` when omitted on
-    /// nested sub-proofs (`budgetProof`, `directoryProof`, `P2-8`).
-    pub fn from_json_with_parent(body: &Value, parent: Option<&Value>) -> Result<Self, String> {
-        let header_src = if body.get("simplexHeaderCborHex").is_some() {
-            body
-        } else {
-            parent.ok_or("missing simplexHeaderCborHex")?
-        };
-        let auth_src = if body.get("simplexAuthCborHex").is_some() {
-            body
-        } else {
-            parent.ok_or("missing simplexAuthCborHex")?
-        };
-        let target_header: SimplexHeader =
-            cbor2::from_slice(&hex_field(header_src, "simplexHeaderCborHex")?)
-                .map_err(|e| e.to_string())?;
-        let root_src = if body.get("state_root_hex").is_some() {
-            body
-        } else {
-            parent.unwrap_or(body)
-        };
-        let anchor_h = body["anchor_height"]
-            .as_u64()
-            .or_else(|| parent.and_then(|p| p["anchor_height"].as_u64()));
-        if hex_field(root_src, "state_root_hex")? != *target_header.state_root
-            || anchor_h != Some(target_header.height)
-        {
-            return Err("SIMPLEX_STATE_ANCHOR_MISMATCH".into());
+    /// Verifies finality and the embedded [`QmdbStateProof`] directly in `rta-core`.
+    pub fn verify_qmdb(
+        &self,
+        expected_key: &Hash256,
+        trust: &SimplexVerifierTrust<'_>,
+    ) -> Result<(Option<Vec<u8>>, Hash256, bool), String> {
+        if *self.state_key != *expected_key {
+            return Err("SIMPLEX_STATE_KEY_MISMATCH".into());
         }
-        Ok(Self {
-            state_key: ByteArray::new(
-                hex_field(body, "state_key_hex")?
-                    .try_into()
-                    .map_err(|_| "INVALID_STATE_KEY")?,
-            ),
-            verifiable_proof_cbor: hex_field(body, "verifiable_proof_cbor_hex")?.into(),
-            target_header,
-            auth: cbor2::from_slice(&hex_field(auth_src, "simplexAuthCborHex")?)
-                .map_err(|e| e.to_string())?,
-        })
+        let (_, digest, pinned) = self.auth.verify_header(&self.target_header, trust)?;
+        if !pinned && !trust.allow_unpinned {
+            return Err("SIMPLEX_PROOF_UNPINNED".into());
+        }
+        let value = self.proof.verify(expected_key, &self.target_header.state_root)?;
+        Ok((value, digest, pinned))
     }
 
     /// Return the authenticated QMDB result, finality trust anchor digest and pin status.
-    /// Display fields from the accompanying JSON are unauthenticated.
     pub fn verify<T>(
         &self,
         expected_key: &Hash256,
         trust: &SimplexVerifierTrust<'_>,
-        verify_qmdb: impl FnOnce(&Hash256, &Hash256, &[u8]) -> Result<T, String>,
+        verify_qmdb: impl FnOnce(&Hash256, &Hash256, &QmdbStateProof) -> Result<T, String>,
     ) -> Result<(T, Hash256, bool), String> {
         if *self.state_key != *expected_key {
             return Err("SIMPLEX_STATE_KEY_MISMATCH".into());
@@ -2442,16 +1105,1372 @@ impl SimplexStateProofCbor {
         if !pinned && !trust.allow_unpinned {
             return Err("SIMPLEX_PROOF_UNPINNED".into());
         }
-        let value = verify_qmdb(
-            expected_key,
-            &self.target_header.state_root,
-            &self.verifiable_proof_cbor,
-        )?;
+        let value = verify_qmdb(expected_key, &self.target_header.state_root, &self.proof)?;
         Ok((value, digest, pinned))
     }
 }
 
-/// Compact binary CBOR randomness beacon proof (`Accept: application/cbor`, `~680 B` under `"simplex-landmark"`).
+/// Isomorphic standalone (`rta-core --serve`) finalized block header committed by [`StandaloneFinalityAnchor`].
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct StandaloneFinalityHeader {
+    #[cbor(key = 1)]
+    pub chain_id: String,
+    #[cbor(key = 2)]
+    pub height: u64,
+    #[cbor(key = 3)]
+    pub timestamp_unix_ms: u64,
+    #[cbor(key = 4)]
+    pub prev_block_hash: ByteArray<32>,
+    #[cbor(key = 5)]
+    pub state_root: ByteArray<32>,
+    #[cbor(key = 6)]
+    pub block_mmb_root: ByteArray<32>,
+    #[cbor(key = 7)]
+    pub ct_mmb_root: ByteArray<32>,
+    #[cbor(key = 8)]
+    pub tx_merkle_root: ByteArray<32>,
+    #[cbor(key = 9)]
+    pub pending_syscalls_root: ByteArray<32>,
+    #[cbor(key = 10)]
+    pub receipts_root: ByteArray<32>,
+    #[cbor(key = 11)]
+    pub total_supply_uqtn: u64,
+    #[cbor(key = 12)]
+    pub cumulative_burned_uqtn: u64,
+    #[cbor(key = 13)]
+    pub total_gas_supply: u64,
+    #[cbor(key = 14)]
+    pub gas_mint_rate_uqtn: u64,
+    #[cbor(key = 15)]
+    pub reserve_rate_uqtn: u64,
+    #[cbor(key = 16)]
+    pub gas_refunded: u64,
+    #[cbor(key = 17)]
+    pub emission_slots: u64,
+    #[cbor(key = 18)]
+    pub system_ops_root: ByteArray<32>,
+    #[cbor(key = 19)]
+    pub block_entropy: ByteArray<32>,
+    #[cbor(key = 20)]
+    pub accounting_root: ByteArray<32>,
+    #[cbor(key = 21)]
+    pub block_state_root: ByteArray<32>,
+}
+
+impl StandaloneFinalityHeader {
+    pub fn from_finalized_block(blk: &FinalizedPublicBlock) -> Self {
+        Self {
+            chain_id: blk.chain_id.clone(),
+            height: blk.height,
+            timestamp_unix_ms: blk.timestamp_unix_ms,
+            prev_block_hash: ByteArray::new(blk.prev_block_hash),
+            state_root: ByteArray::new(blk.state_root),
+            block_mmb_root: ByteArray::new(blk.block_mmb_root),
+            ct_mmb_root: ByteArray::new(blk.ct_mmb_root),
+            tx_merkle_root: ByteArray::new(blk.tx_merkle_root),
+            pending_syscalls_root: ByteArray::new(blk.pending_syscalls_root),
+            receipts_root: ByteArray::new(blk.receipts_root),
+            total_supply_uqtn: blk.total_supply_uqtn,
+            cumulative_burned_uqtn: blk.cumulative_burned_uqtn,
+            total_gas_supply: blk.total_gas_supply,
+            gas_mint_rate_uqtn: blk.gas_mint_rate_uqtn,
+            reserve_rate_uqtn: blk.reserve_rate_uqtn,
+            gas_refunded: blk.gas_refunded,
+            emission_slots: blk.emission_slots,
+            system_ops_root: ByteArray::new(blk.system_ops_root),
+            block_entropy: ByteArray::new(blk.block_entropy),
+            accounting_root: ByteArray::new(blk.accounting_root()),
+            block_state_root: ByteArray::new(blk.block_state_root),
+        }
+    }
+
+    pub fn recompute_block_state_root(&self) -> Hash256 {
+        FinalizedPublicBlock::compute_state_root(&StateRootInputs {
+            chain_id: &self.chain_id,
+            height: self.height,
+            timestamp_unix_ms: self.timestamp_unix_ms,
+            prev_block_hash: &self.prev_block_hash,
+            state_root: &self.state_root,
+            block_mmb_root: &self.block_mmb_root,
+            ct_mmb_root: &self.ct_mmb_root,
+            tx_merkle_root: &self.tx_merkle_root,
+            pending_syscalls_root: &self.pending_syscalls_root,
+            receipts_root: &self.receipts_root,
+            total_supply_uqtn: self.total_supply_uqtn,
+            cumulative_burned_uqtn: self.cumulative_burned_uqtn,
+            total_gas_supply: self.total_gas_supply,
+            gas_mint_rate_uqtn: self.gas_mint_rate_uqtn,
+            reserve_rate_uqtn: self.reserve_rate_uqtn,
+            gas_refunded: self.gas_refunded,
+            emission_slots: self.emission_slots,
+            system_ops_root: &self.system_ops_root,
+            block_entropy: &self.block_entropy,
+            accounting_root: &self.accounting_root,
+        })
+    }
+}
+
+/// Isomorphic standalone (`rta-core --serve`) `43-of-64` fast-plane finality anchor.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct StandaloneFinalityAnchor {
+    #[cbor(key = 1)]
+    pub header: StandaloneFinalityHeader,
+    #[cbor(key = 2)]
+    pub consensus_public_key: ConsensusPublicKey,
+    #[cbor(key = 3)]
+    pub finality_signature: ConsensusBlockSignature,
+    #[cbor(key = 4)]
+    pub consensus_pk_digest: ByteArray<32>,
+}
+
+impl StandaloneFinalityAnchor {
+    pub fn from_chain_block(blk: &FinalizedPublicBlock, pk: &ConsensusPublicKey) -> Self {
+        Self {
+            header: StandaloneFinalityHeader::from_finalized_block(blk),
+            consensus_public_key: pk.clone(),
+            finality_signature: blk.fast_plane_finality_sig.clone(),
+            consensus_pk_digest: ByteArray::new(pk.digest()),
+        }
+    }
+
+    pub fn verify(
+        &self,
+        pinned_consensus_pk_digest: Option<&Hash256>,
+    ) -> Result<(String, u64, u64, Hash256, Hash256, Hash256, bool), String> {
+        let block_state_root = self.header.recompute_block_state_root();
+        if !ct_eq_bytes(&block_state_root, &*self.header.block_state_root) {
+            return Err(
+                "ACCOUNT_PROOF_INVALID: block fields do not recompute block_state_root".into(),
+            );
+        }
+        let digest = self.consensus_public_key.digest();
+        if !ct_eq_bytes(&digest, &*self.consensus_pk_digest) {
+            return Err(
+                "ACCOUNT_PROOF_INVALID: consensus_pk_digest does not match consensus_public_key"
+                    .into(),
+            );
+        }
+        if let Some(pin) = pinned_consensus_pk_digest {
+            if !ct_eq_bytes(pin, &digest) {
+                return Err(format!(
+                    "ACCOUNT_PROOF_UNTRUSTED_KEY: consensus key digest {} does not match the pinned {}",
+                    hex::encode(digest),
+                    hex::encode(pin)
+                ));
+            }
+        }
+        if self.finality_signature.block_height != self.header.height
+            || !ct_eq_bytes(&*self.finality_signature.state_root, &block_state_root)
+        {
+            return Err("ACCOUNT_PROOF_INVALID: finality signature covers a different block".into());
+        }
+        if !self
+            .finality_signature
+            .verify_for(&self.consensus_public_key, ConsensusPurpose::BlockFinality)
+        {
+            return Err(
+                "ACCOUNT_PROOF_INVALID: 43-of-64 BlockFinality signature does not verify".into(),
+            );
+        }
+        Ok((
+            self.header.chain_id.clone(),
+            self.header.height,
+            self.header.timestamp_unix_ms,
+            *self.header.state_root,
+            block_state_root,
+            digest,
+            pinned_consensus_pk_digest.is_some(),
+        ))
+    }
+}
+
+/// Isomorphic standalone `V8` state inclusion or exclusion proof (`GET /chain/state/proof/{key}`).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct StandaloneStateProof {
+    #[cbor(key = 1)]
+    pub state_key: ByteArray<32>,
+    #[cbor(key = 2)]
+    pub proof: V8StateProof,
+    #[cbor(key = 3)]
+    pub finality: StandaloneFinalityAnchor,
+}
+
+impl StandaloneStateProof {
+    pub fn verify(
+        &self,
+        expected_state_key: Option<&Hash256>,
+        pinned_consensus_pk_digest: Option<&Hash256>,
+    ) -> Result<VerifiedV8StateProof, String> {
+        let state_key = *self.state_key;
+        if let Some(exp) = expected_state_key {
+            if !ct_eq_bytes(exp, &state_key) {
+                return Err("V8_STATE_PROOF_INVALID: state_key does not match expected key".into());
+            }
+        }
+        let (
+            chain_id,
+            height,
+            timestamp_unix_ms,
+            state_root,
+            block_state_root,
+            consensus_pk_digest,
+            consensus_pk_pinned,
+        ) = self.finality.verify(pinned_consensus_pk_digest)?;
+        let entry = match verify_standalone_v8_state_proof(&self.proof, &state_key, &state_root)? {
+            Some(raw) => Some(decode_state_db_entry(&state_key, raw)?),
+            None => None,
+        };
+        Ok(VerifiedV8StateProof {
+            state_key,
+            entry,
+            chain_id,
+            height,
+            timestamp_unix_ms,
+            state_root,
+            block_state_root,
+            consensus_pk_digest,
+            consensus_pk_pinned,
+        })
+    }
+}
+
+/// Unified isomorphic state proof (`GET /chain/state/proof/{key}` & `/rpc/state/proof/{key}`)
+/// across both multi-host Simplex and single-host Standalone deployments.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub enum StateProofEnvelope {
+    Simplex(SimplexStateProof),
+    Standalone(StandaloneStateProof),
+}
+
+impl StateProofEnvelope {
+    pub fn state_key(&self) -> Hash256 {
+        match self {
+            Self::Simplex(s) => *s.state_key,
+            Self::Standalone(s) => *s.state_key,
+        }
+    }
+
+    pub fn is_simplex(&self) -> bool {
+        matches!(self, Self::Simplex(_))
+    }
+
+    /// Verifies finality and state inclusion/exclusion against `trust`.
+    /// Returns `(chain_id, height, timestamp_unix_ms, state_root, block_state_root, trust_digest, pinned, opt_raw_value)`.
+    #[allow(clippy::type_complexity)]
+    pub fn verify_raw(
+        &self,
+        expected_key: Option<&Hash256>,
+        trust: &SimplexVerifierTrust<'_>,
+    ) -> Result<
+        (
+            String,
+            u64,
+            u64,
+            Hash256,
+            Hash256,
+            Hash256,
+            bool,
+            Option<Vec<u8>>,
+        ),
+        String,
+    > {
+        match self {
+            Self::Simplex(env) => {
+                let key = expected_key.copied().unwrap_or(*env.state_key);
+                let (opt_bytes, digest, pinned) = env.verify_qmdb(&key, trust)?;
+                Ok((
+                    env.target_header.chain_id.clone(),
+                    env.target_header.height,
+                    env.target_header.timestamp_unix_ms,
+                    *env.target_header.state_root,
+                    *env.target_header.block_state_root,
+                    digest,
+                    pinned,
+                    opt_bytes,
+                ))
+            }
+            Self::Standalone(env) => {
+                if !trust.allow_unpinned && trust.pinned_validator_set_digest.is_none() {
+                    return Err("V8_STATE_PROOF_UNPINNED".into());
+                }
+                let key = expected_key.copied().unwrap_or(*env.state_key);
+                if !ct_eq_bytes(&key, &*env.state_key) {
+                    return Err("V8_STATE_PROOF_INVALID: state_key mismatch".into());
+                }
+                let (chain_id, height, ts, state_root, block_state_root, digest, pinned) =
+                    env.finality.verify(trust.pinned_validator_set_digest)?;
+                let opt_bytes =
+                    verify_standalone_v8_state_proof(&env.proof, &key, &state_root)?
+                        .map(<[u8]>::to_vec);
+                Ok((
+                    chain_id,
+                    height,
+                    ts,
+                    state_root,
+                    block_state_root,
+                    digest,
+                    pinned,
+                    opt_bytes,
+                ))
+            }
+        }
+    }
+
+    pub fn verify_entry(
+        &self,
+        expected_key: Option<&Hash256>,
+        trust: &SimplexVerifierTrust<'_>,
+    ) -> Result<VerifiedV8StateProof, String> {
+        let state_key = expected_key.copied().unwrap_or_else(|| self.state_key());
+        let (
+            chain_id,
+            height,
+            timestamp_unix_ms,
+            state_root,
+            block_state_root,
+            consensus_pk_digest,
+            consensus_pk_pinned,
+            opt_raw,
+        ) = self.verify_raw(Some(&state_key), trust)?;
+        let entry = match opt_raw {
+            Some(raw) => Some(decode_state_db_entry(&state_key, &raw)?),
+            None => None,
+        };
+        Ok(VerifiedV8StateProof {
+            state_key,
+            entry,
+            chain_id,
+            height,
+            timestamp_unix_ms,
+            state_root,
+            block_state_root,
+            consensus_pk_digest,
+            consensus_pk_pinned,
+        })
+    }
+}
+
+/// Leaf-only sibling proof sharing the finalized `(height, state_root)` of an outer [`StateProofEnvelope`].
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub enum SubStateProof {
+    Simplex {
+        #[cbor(key = 1)]
+        state_key: ByteArray<32>,
+        #[cbor(key = 2)]
+        proof: QmdbStateProof,
+    },
+    Standalone {
+        #[cbor(key = 1)]
+        state_key: ByteArray<32>,
+        #[cbor(key = 2)]
+        proof: V8StateProof,
+    },
+}
+
+impl SubStateProof {
+    pub fn verify_at_root(
+        &self,
+        expected_key: &Hash256,
+        state_root: &Hash256,
+        expect_simplex: bool,
+    ) -> Result<Option<DecodedStateEntry>, String> {
+        let opt_raw = match (self, expect_simplex) {
+            (Self::Simplex { state_key, proof }, true) => {
+                if !ct_eq_bytes(&**state_key, expected_key) {
+                    return Err("SIMPLEX_SUBPROOF_KEY_MISMATCH".into());
+                }
+                proof.verify(expected_key, state_root)?
+            }
+            (Self::Standalone { state_key, proof }, false) => {
+                if !ct_eq_bytes(&**state_key, expected_key) {
+                    return Err("STANDALONE_SUBPROOF_KEY_MISMATCH".into());
+                }
+                verify_standalone_v8_state_proof(proof, expected_key, state_root)?
+                    .map(<[u8]>::to_vec)
+            }
+            _ => return Err("SUBPROOF_FINALITY_KIND_MISMATCH".into()),
+        };
+        opt_raw
+            .map(|raw| decode_state_db_entry(expected_key, &raw))
+            .transpose()
+    }
+}
+
+/// Verified outcome of an [`AccountProofResponse`] (inclusion or proven absence).
+#[derive(Clone, Debug)]
+pub struct VerifiedAccountLookupProof {
+    pub account_id: AccountId,
+    pub account: Option<AccountState>,
+    pub chain_id: String,
+    pub height: u64,
+    pub timestamp_unix_ms: u64,
+    pub state_root: Hash256,
+    pub block_state_root: Hash256,
+    pub consensus_pk_digest: Hash256,
+    pub consensus_pk_pinned: bool,
+}
+
+/// Isomorphic `GET /chain/account/{id}/proof` (`/rpc/account/{id}/proof`) response.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct AccountProofResponse {
+    #[cbor(key = 1)]
+    pub account_id: AccountId,
+    #[cbor(key = 2)]
+    pub exists: bool,
+    #[cbor(key = 3)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<AccountState>,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_state_hash: Option<ByteArray<32>>,
+    #[cbor(key = 5)]
+    pub proof: StateProofEnvelope,
+}
+
+impl AccountProofResponse {
+    pub fn verify(
+        &self,
+        expected_account: Option<&AccountId>,
+        trust: &SimplexVerifierTrust<'_>,
+    ) -> Result<VerifiedAccountLookupProof, String> {
+        if let Some(exp) = expected_account {
+            if *exp != self.account_id {
+                return Err(format!(
+                    "ACCOUNT_PROOF_INVALID: proof is for {}, expected {}",
+                    self.account_id, exp
+                ));
+            }
+        }
+        let expected_key = acct_state_key(&self.account_id);
+        let (
+            chain_id,
+            height,
+            timestamp_unix_ms,
+            state_root,
+            block_state_root,
+            consensus_pk_digest,
+            consensus_pk_pinned,
+            opt_raw,
+        ) = self.proof.verify_raw(Some(&expected_key), trust)?;
+        let proven_acct = match opt_raw {
+            Some(bytes) => Some(crate::state_delta::decode_acct_value(
+                &self.account_id,
+                &bytes,
+            )?),
+            None => None,
+        };
+        if self.exists != proven_acct.is_some() {
+            return Err("ACCOUNT_PROOF_INVALID: exists flag disagrees with proven state".into());
+        }
+        match (&proven_acct, &self.account) {
+            (Some(proven), Some(reported)) => {
+                if reported.account_id != self.account_id
+                    || reported
+                        .credentials
+                        .iter()
+                        .any(|(cid, cred)| cid != &cred.cred_id)
+                {
+                    return Err("ACCOUNT_PROOF_INVALID: malformed reported account".into());
+                }
+                let proven_hash = proven.canonical_hash();
+                if reported != proven || reported.canonical_hash() != proven_hash {
+                    return Err(
+                        "ACCOUNT_PROOF_INVALID: reported account disagrees with proven state leaf"
+                            .into(),
+                    );
+                }
+                if let Some(rep_hash) = &self.account_state_hash {
+                    if !ct_eq_bytes(&**rep_hash, &proven_hash) {
+                        return Err(
+                            "ACCOUNT_PROOF_INVALID: account_state_hash mismatches proven account"
+                                .into(),
+                        );
+                    }
+                }
+            }
+            (Some(_), None) => {
+                // Allowed if display fields were omitted; authoritative `proven_acct` is returned.
+                if self.account_state_hash.is_some() {
+                    let proven_hash = proven_acct.as_ref().unwrap().canonical_hash();
+                    if !ct_eq_bytes(&**self.account_state_hash.as_ref().unwrap(), &proven_hash) {
+                        return Err(
+                            "ACCOUNT_PROOF_INVALID: account_state_hash mismatches proven account"
+                                .into(),
+                        );
+                    }
+                }
+            }
+            (None, Some(_)) => {
+                return Err(
+                    "ACCOUNT_PROOF_INVALID: exclusion proof accompanied by non-empty account"
+                        .into(),
+                );
+            }
+            (None, None) => {
+                if self.account_state_hash.is_some() {
+                    return Err(
+                        "ACCOUNT_PROOF_INVALID: exclusion proof accompanied by account_state_hash"
+                            .into(),
+                    );
+                }
+            }
+        }
+        Ok(VerifiedAccountLookupProof {
+            account_id: self.account_id,
+            account: proven_acct,
+            chain_id,
+            height,
+            timestamp_unix_ms,
+            state_root,
+            block_state_root,
+            consensus_pk_digest,
+            consensus_pk_pinned,
+        })
+    }
+
+    pub fn verify_existing(
+        &self,
+        expected_account: Option<&AccountId>,
+        pinned_consensus_pk_digest: Option<&Hash256>,
+    ) -> Result<VerifiedAccountProof, String> {
+        let trust = SimplexVerifierTrust {
+            allow_unpinned: true,
+            pinned_validator_set_digest: pinned_consensus_pk_digest,
+            ..Default::default()
+        };
+        let res = self.verify(expected_account, &trust)?;
+        let account = res
+            .account
+            .ok_or("ACCOUNT_PROOF_INVALID: exclusion proof supplied for existing account")?;
+        Ok(VerifiedAccountProof {
+            account,
+            chain_id: res.chain_id,
+            height: res.height,
+            timestamp_unix_ms: res.timestamp_unix_ms,
+            state_root: res.state_root,
+            block_state_root: res.block_state_root,
+            consensus_pk_digest: res.consensus_pk_digest,
+            consensus_pk_pinned: res.consensus_pk_pinned,
+        })
+    }
+}
+
+/// Isomorphic `GET /chain/cert/{smt_key_hex}/proof` (`/rpc/cert/{smt_key_hex}/proof`) response.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct CertProofResponse {
+    #[cbor(key = 1)]
+    pub smt_key: ByteArray<32>,
+    #[cbor(key = 2)]
+    pub status: String,
+    #[cbor(key = 3)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation_reason_code: Option<u8>,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_account_id: Option<AccountId>,
+    #[cbor(key = 5)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<crate::mtc_plants::CtCertRecord>,
+    #[cbor(key = 6)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation_date: Option<String>,
+    #[cbor(key = 7)]
+    pub proof: StateProofEnvelope,
+}
+
+/// Isomorphic `GET /chain/threshold/{call_id}` (`/rpc/threshold/{call_id}`) status & delivery proof.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct ThresholdStatusResponse {
+    #[cbor(key = 1)]
+    pub call_id: u64,
+    /// `"pending"` or `"receipt"`
+    #[cbor(key = 2)]
+    #[serde(rename = "type", alias = "kind")]
+    pub kind: String,
+    #[cbor(key = 3)]
+    pub proof: StateProofEnvelope,
+}
+
+impl ThresholdStatusResponse {
+    pub fn verify(
+        &self,
+        expected_call_id: u64,
+        expected_chain: &str,
+        trust: &SimplexVerifierTrust<'_>,
+    ) -> Result<(u64, DecodedStateEntry, Hash256, bool), String> {
+        if self.call_id != expected_call_id || !(1..1 << 56).contains(&self.call_id) {
+            return Err("THRESHOLD_STATUS_CALL_ID_MISMATCH".into());
+        }
+        let expected_key = match self.kind.as_str() {
+            "pending" => crate::state_delta::syscall_state_key(self.call_id),
+            "receipt" => crate::state_delta::receipt_state_key(self.call_id),
+            _ => return Err("THRESHOLD_STATUS_INVALID_KIND".into()),
+        };
+        let (chain_id, height, _, _, _, digest, pinned, opt_raw) =
+            self.proof.verify_raw(Some(&expected_key), trust)?;
+        if chain_id != expected_chain {
+            return Err("THRESHOLD_STATUS_CHAIN_MISMATCH".into());
+        }
+        let raw = opt_raw.ok_or("THRESHOLD_STATUS_EXCLUSION_UNEXPECTED")?;
+        let decoded = decode_state_db_entry(&expected_key, &raw)?;
+        match (&decoded, self.kind.as_str()) {
+            (DecodedStateEntry::PendingSyscall(c), "pending")
+                if c.call_id() == self.call_id
+                    && c.execution().is_none_or(|e| {
+                        e.context.chain_id == expected_chain
+                            && e.context.enqueued_height <= height
+                            && height < e.context.expires_at_height
+                    }) => {}
+            (DecodedStateEntry::CompletedReceipt(r), "receipt")
+                if r.call_id() == self.call_id && r.completed_height() <= height => {}
+            _ => return Err("THRESHOLD_STATUS_VALUE_MISMATCH".into()),
+        }
+        Ok((height, decoded, digest, pinned))
+    }
+}
+
+/// Isomorphic standalone (`rta-core --serve`) randomness beacon proof.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct StandaloneBeaconProof {
+    #[cbor(key = 1)]
+    pub beacon_kind: String,
+    #[cbor(key = 2)]
+    pub chain_id: String,
+    #[cbor(key = 3)]
+    pub height: u64,
+    #[cbor(key = 4)]
+    pub timestamp_unix_ms: u64,
+    #[cbor(key = 5)]
+    pub fast_beacon: ByteArray<32>,
+    #[cbor(key = 6)]
+    pub strong_beacon_included: bool,
+    #[cbor(key = 7)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_strong_beacon: Option<ByteArray<32>>,
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strong_beacon_round: Option<u64>,
+    #[cbor(key = 9)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub randao_reveal: Option<ByteArray<32>>,
+    #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_randao_commit: Option<ByteArray<32>>,
+    #[cbor(key = 11)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strong_beacon: Option<StrongBeaconRecord>,
+    #[cbor(key = 12)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beacon_window_blocks: Option<u64>,
+    #[cbor(key = 13)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beacon_window_slots: Option<u64>,
+    #[cbor(key = 14)]
+    #[serde(default)]
+    pub threshold_entropy: bool,
+    #[cbor(key = 15)]
+    pub finality: StandaloneFinalityAnchor,
+    #[cbor(key = 16)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_key: Option<ByteArray<32>>,
+    #[cbor(key = 17)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_proof: Option<V8StateProof>,
+}
+
+impl StandaloneBeaconProof {
+    pub fn verify(
+        &self,
+        pinned_consensus_pk_digest: Option<&Hash256>,
+        derive_domain_and_context: Option<(&str, &[u8])>,
+    ) -> Result<VerifiedRandomnessBeaconProof, String> {
+        let (
+            chain_id,
+            block_height,
+            block_ts_ms,
+            state_root,
+            block_state_root,
+            consensus_pk_digest,
+            consensus_pk_pinned,
+        ) = self.finality.verify(pinned_consensus_pk_digest)?;
+        if self.chain_id != chain_id {
+            return Err("BEACON_PROOF_INVALID: chain_id mismatch".into());
+        }
+        let block_entropy = *self.finality.header.block_entropy;
+        let (
+            target_height,
+            target_ts_ms,
+            fast_beacon,
+            latest_strong_beacon,
+            strong_beacon_round,
+            strong_beacon_verified,
+            weak,
+            contributor_count,
+            min_contributors,
+        ) = match self.beacon_kind.as_str() {
+            "latest" => {
+                let fast = *self.fast_beacon;
+                let strong = *self
+                    .latest_strong_beacon
+                    .ok_or("BEACON_PROOF_MALFORMED: missing latest_strong_beacon")?;
+                let round = self
+                    .strong_beacon_round
+                    .ok_or("BEACON_PROOF_MALFORMED: missing strong_beacon_round")?;
+                if self.height != block_height || !ct_eq_bytes(&fast, &block_entropy) {
+                    return Err(
+                        "BEACON_PROOF_INVALID: fast_beacon or height mismatches finalized block header"
+                            .into(),
+                    );
+                }
+                let expected_key = global_state_key();
+                if let Some(sk) = &self.state_key {
+                    if !ct_eq_bytes(&**sk, &expected_key) {
+                        return Err(
+                            "BEACON_PROOF_INVALID: state_key does not match GLOBAL V8 key".into(),
+                        );
+                    }
+                }
+                let proof = self
+                    .state_proof
+                    .as_ref()
+                    .ok_or("BEACON_PROOF_MALFORMED: missing GLOBAL state_proof")?;
+                let raw = verify_standalone_v8_state_proof(proof, &expected_key, &state_root)?
+                    .ok_or("BEACON_PROOF_INVALID: exclusion proof supplied for GLOBAL state")?;
+                let DecodedStateEntry::Global(g) = decode_state_db_entry(&expected_key, raw)?
+                else {
+                    return Err("BEACON_PROOF_INVALID: state entry is not Global".into());
+                };
+                if g.height != block_height
+                    || !ct_eq_bytes(&*g.fast_beacon, &fast)
+                    || !ct_eq_bytes(&*g.latest_strong_beacon, &strong)
+                    || g.latest_strong_beacon_round != round
+                {
+                    return Err(
+                        "BEACON_PROOF_INVALID: GlobalEconomicsState fields mismatch reported beacon"
+                            .into(),
+                    );
+                }
+                (
+                    block_height,
+                    block_ts_ms,
+                    fast,
+                    strong,
+                    round,
+                    true,
+                    false,
+                    None,
+                    None,
+                )
+            }
+            "height" => {
+                let fast = *self.fast_beacon;
+                if self.height != block_height
+                    || self.timestamp_unix_ms != block_ts_ms
+                    || !ct_eq_bytes(&fast, &block_entropy)
+                {
+                    return Err(
+                        "BEACON_PROOF_INVALID: historical block header mismatches height/timestamp/fast_beacon"
+                            .into(),
+                    );
+                }
+                if let Some(proof) = &self.state_proof {
+                    let strong = *self
+                        .latest_strong_beacon
+                        .ok_or("BEACON_PROOF_MALFORMED: missing latest_strong_beacon")?;
+                    let round = self
+                        .strong_beacon_round
+                        .ok_or("BEACON_PROOF_MALFORMED: missing strong_beacon_round")?;
+                    let expected_key = global_state_key();
+                    let raw = verify_standalone_v8_state_proof(proof, &expected_key, &state_root)?
+                        .ok_or("BEACON_PROOF_INVALID: exclusion proof supplied for GLOBAL state")?;
+                    let DecodedStateEntry::Global(g) = decode_state_db_entry(&expected_key, raw)?
+                    else {
+                        return Err("BEACON_PROOF_INVALID: state entry is not Global".into());
+                    };
+                    if g.height != self.height
+                        || !ct_eq_bytes(&*g.fast_beacon, &fast)
+                        || !ct_eq_bytes(&*g.latest_strong_beacon, &strong)
+                        || g.latest_strong_beacon_round != round
+                    {
+                        return Err(
+                            "BEACON_PROOF_INVALID: GlobalEconomicsState mismatches tip height proof"
+                                .into(),
+                        );
+                    }
+                    (
+                        self.height,
+                        self.timestamp_unix_ms,
+                        fast,
+                        strong,
+                        round,
+                        true,
+                        false,
+                        None,
+                        None,
+                    )
+                } else {
+                    if self.strong_beacon_included || self.latest_strong_beacon.is_some() {
+                        return Err(
+                            "BEACON_PROOF_MISSING_STRONG_BEACON_PROOF: latest_strong_beacon supplied without GLOBAL state_proof"
+                                .into(),
+                        );
+                    }
+                    (
+                        self.height,
+                        self.timestamp_unix_ms,
+                        fast,
+                        [0u8; 32],
+                        0,
+                        false,
+                        false,
+                        None,
+                        None,
+                    )
+                }
+            }
+            "round" => {
+                let sb_claim = self
+                    .strong_beacon
+                    .as_ref()
+                    .ok_or("BEACON_PROOF_MALFORMED: missing strong_beacon record")?;
+                let round = sb_claim.round;
+                if self.strong_beacon_round.is_some_and(|r| r != round) {
+                    return Err("BEACON_PROOF_MALFORMED: strong_beacon_round mismatch".into());
+                }
+                let expected_key = beacon_round_state_key(round);
+                if let Some(sk) = &self.state_key {
+                    if !ct_eq_bytes(&**sk, &expected_key) {
+                        return Err(
+                            "BEACON_PROOF_INVALID: state_key does not match BEACON round key"
+                                .into(),
+                        );
+                    }
+                }
+                let proof = self
+                    .state_proof
+                    .as_ref()
+                    .ok_or("BEACON_PROOF_MALFORMED: missing round state_proof")?;
+                let raw = verify_standalone_v8_state_proof(proof, &expected_key, &state_root)?
+                    .ok_or(
+                        "BEACON_PROOF_INVALID: exclusion proof supplied for StrongBeacon round",
+                    )?;
+                let DecodedStateEntry::BeaconEntry(BeaconNamespaceEntry::StrongBeacon {
+                    strong_beacon,
+                }) = decode_state_db_entry(&expected_key, raw)?
+                else {
+                    return Err("BEACON_PROOF_INVALID: state entry is not StrongBeacon".into());
+                };
+                if &strong_beacon != sb_claim {
+                    return Err(
+                        "BEACON_PROOF_INVALID: proven StrongBeaconRecord mismatches bundle".into(),
+                    );
+                }
+                if strong_beacon.resolved_height > block_height {
+                    return Err(
+                        "BEACON_PROOF_INVALID: StrongBeacon resolved_height exceeds proving block height"
+                            .into(),
+                    );
+                }
+                (
+                    strong_beacon.resolved_height,
+                    strong_beacon.resolved_timestamp_unix_ms,
+                    [0u8; 32],
+                    *strong_beacon.beacon_output,
+                    round,
+                    true,
+                    strong_beacon.weak,
+                    Some(strong_beacon.contributor_count),
+                    Some(strong_beacon.min_contributors),
+                )
+            }
+            other => {
+                return Err(format!(
+                    "BEACON_PROOF_MALFORMED: unknown beacon_kind '{other}'"
+                ))
+            }
+        };
+
+        let derived_randomness = match derive_domain_and_context {
+            Some((domain, ctx)) => {
+                if self.beacon_kind == "round" {
+                    if weak {
+                        return Err(
+                            "BEACON_ROUND_WEAK: refusing application randomness derivation from under-threshold StrongBeacon round"
+                                .into(),
+                        );
+                    }
+                    Some(derive_strong_beacon_round_randomness(
+                        &chain_id,
+                        strong_beacon_round,
+                        target_height,
+                        &latest_strong_beacon,
+                        domain,
+                        ctx,
+                    ))
+                } else {
+                    if !strong_beacon_verified {
+                        return Err(
+                            "BEACON_PROOF_MISSING_STRONG_BEACON_PROOF: cannot derive combined randomness without an authenticated GLOBAL state proof at target height"
+                                .into(),
+                        );
+                    }
+                    Some(derive_onchain_randomness(
+                        &chain_id,
+                        target_height,
+                        &fast_beacon,
+                        &latest_strong_beacon,
+                        domain,
+                        ctx,
+                    ))
+                }
+            }
+            None => None,
+        };
+
+        Ok(VerifiedRandomnessBeaconProof {
+            kind: self.beacon_kind.clone(),
+            chain_id,
+            height: target_height,
+            proof_height: block_height,
+            timestamp_unix_ms: target_ts_ms,
+            fast_beacon,
+            latest_strong_beacon,
+            strong_beacon_round,
+            strong_beacon_verified,
+            weak,
+            contributor_count,
+            min_contributors,
+            derived_randomness,
+            state_root,
+            block_state_root,
+            consensus_pk_digest,
+            consensus_pk_pinned,
+        })
+    }
+}
+
+/// Unified isomorphic randomness beacon proof (`GET /chain/randomness/*`) across Simplex and Standalone.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub enum BeaconProofEnvelope {
+    Simplex(SimplexBeaconProofCbor),
+    Standalone(StandaloneBeaconProof),
+}
+
+impl BeaconProofEnvelope {
+    pub fn verify(
+        &self,
+        trust: &SimplexVerifierTrust<'_>,
+        derive_domain_and_context: Option<(&str, &[u8])>,
+    ) -> Result<VerifiedRandomnessBeaconProof, String> {
+        match self {
+            Self::Simplex(env) => env.verify(trust, derive_domain_and_context),
+            Self::Standalone(env) => {
+                if !trust.allow_unpinned && trust.pinned_validator_set_digest.is_none() {
+                    return Err("BEACON_PROOF_UNPINNED".into());
+                }
+                env.verify(trust.pinned_validator_set_digest, derive_domain_and_context)
+            }
+        }
+    }
+}
+
+/// Isomorphic standalone (`rta-core --serve`) PQ Timestamp Authority token.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct StandaloneTsaToken {
+    #[cbor(key = 1)]
+    pub digest: ByteArray<32>,
+    #[cbor(key = 2)]
+    pub submitter: AccountId,
+    #[cbor(key = 3)]
+    pub anchored_height: u64,
+    #[cbor(key = 4)]
+    pub anchored_timestamp_unix_ms: u64,
+    #[cbor(key = 5)]
+    pub fast_beacon: ByteArray<32>,
+    #[cbor(key = 6)]
+    pub latest_strong_beacon: ByteArray<32>,
+    #[cbor(key = 7)]
+    #[serde(default)]
+    pub idempotent_retry: bool,
+    #[cbor(key = 8)]
+    #[serde(default)]
+    pub already_anchored: bool,
+    #[cbor(key = 9)]
+    pub state_proof: StandaloneStateProof,
+}
+
+impl StandaloneTsaToken {
+    pub fn verify(
+        &self,
+        expected_digest: Option<&Hash256>,
+        pinned_consensus_pk_digest: Option<&Hash256>,
+    ) -> Result<VerifiedTimestampToken, String> {
+        let digest = *self.digest;
+        if let Some(exp) = expected_digest {
+            if !ct_eq_bytes(exp, &digest) {
+                return Err(format!(
+                    "TSA_TOKEN_INVALID: token covers digest {}, expected {}",
+                    hex::encode(digest),
+                    hex::encode(exp)
+                ));
+            }
+        }
+        let expected_key = tsa_digest_state_key(&digest);
+        let verified_proof = self
+            .state_proof
+            .verify(Some(&expected_key), pinned_consensus_pk_digest)?;
+        let proven_at_height = verified_proof.height;
+        let block_ts_ms = verified_proof.timestamp_unix_ms;
+        if self.anchored_height > proven_at_height {
+            return Err(format!(
+                "TSA_TOKEN_INVALID: anchored_height {} exceeds proving block height {}",
+                self.anchored_height, proven_at_height
+            ));
+        }
+        if self.anchored_height == proven_at_height {
+            if self.anchored_timestamp_unix_ms != block_ts_ms {
+                return Err(format!(
+                    "TSA_TOKEN_INVALID: anchored_timestamp_unix_ms {} != finalized anchoring block timestamp {}",
+                    self.anchored_timestamp_unix_ms, block_ts_ms
+                ));
+            }
+        } else if self.anchored_timestamp_unix_ms > block_ts_ms {
+            return Err(format!(
+                "TSA_TOKEN_INVALID: anchored_timestamp_unix_ms {} > later proving block timestamp {}",
+                self.anchored_timestamp_unix_ms, block_ts_ms
+            ));
+        }
+        let Some(DecodedStateEntry::BeaconEntry(BeaconNamespaceEntry::TimestampAnchor {
+            timestamp_anchor,
+        })) = verified_proof.entry
+        else {
+            return Err("TSA_TOKEN_INVALID: state entry is not TimestampAnchor".into());
+        };
+        if !ct_eq_bytes(&*timestamp_anchor.digest, &digest)
+            || timestamp_anchor.submitter != self.submitter
+            || timestamp_anchor.anchored_height != self.anchored_height
+            || timestamp_anchor.timestamp_unix_ms != self.anchored_timestamp_unix_ms
+            || !ct_eq_bytes(&*timestamp_anchor.fast_beacon, &*self.fast_beacon)
+            || !ct_eq_bytes(
+                &*timestamp_anchor.latest_strong_beacon,
+                &*self.latest_strong_beacon,
+            )
+        {
+            return Err(
+                "TSA_TOKEN_INVALID: proven TimestampAnchorRecord mismatches token metadata".into(),
+            );
+        }
+        Ok(VerifiedTimestampToken {
+            digest,
+            submitter: self.submitter,
+            anchored_height: self.anchored_height,
+            anchored_timestamp_unix_ms: self.anchored_timestamp_unix_ms,
+            fast_beacon: *self.fast_beacon,
+            latest_strong_beacon: *self.latest_strong_beacon,
+            chain_id: verified_proof.chain_id,
+            proven_at_height,
+            state_root: verified_proof.state_root,
+            block_state_root: verified_proof.block_state_root,
+            consensus_pk_digest: verified_proof.consensus_pk_digest,
+            consensus_pk_pinned: verified_proof.consensus_pk_pinned,
+        })
+    }
+}
+
+/// Unified isomorphic PQ Timestamp Authority token (`GET|POST /pki/tsa/timestamp*` & `/rpc/tsa/*`).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub enum TimestampTokenEnvelope {
+    Simplex(SimplexTsaProofCbor),
+    Standalone(StandaloneTsaToken),
+}
+
+impl TimestampTokenEnvelope {
+    pub fn verify(
+        &self,
+        expected_digest: Option<&Hash256>,
+        trust: &SimplexVerifierTrust<'_>,
+    ) -> Result<VerifiedTimestampToken, String> {
+        match self {
+            Self::Simplex(env) => env.verify(expected_digest, trust),
+            Self::Standalone(env) => {
+                if !trust.allow_unpinned && trust.pinned_validator_set_digest.is_none() {
+                    return Err("TSA_TOKEN_UNPINNED".into());
+                }
+                env.verify(expected_digest, trust.pinned_validator_set_digest)
+            }
+        }
+    }
+}
+
+/// Isomorphic `GET /pki/vetkd/keys` & `GET /pki/vetkd/keys/{keyId}` directory and master proof response.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct VetKdKeysResponse {
+    #[cbor(key = 1)]
+    pub legacy_master_key_id: ByteArray<32>,
+    #[cbor(key = 2)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_key_id: Option<ByteArray<32>>,
+    #[cbor(key = 3)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mpk: Option<crate::pq_vetkd::VetKdIbeMasterPublicKeyV3>,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<crate::state_delta::VetKdDirectorySummary>,
+    #[cbor(key = 5)]
+    pub primary_proof: StateProofEnvelope,
+    #[cbor(key = 6)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_proof: Option<SubStateProof>,
+    #[cbor(key = 7)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_proof: Option<SubStateProof>,
+}
+
+impl VetKdKeysResponse {
+    pub fn verify_directory(
+        &self,
+        chain: &str,
+        minimum_height: u64,
+        trust: &SimplexVerifierTrust<'_>,
+    ) -> Result<(u64, crate::state_delta::VetKdDirectorySummary), String> {
+        let is_simplex = self.primary_proof.is_simplex();
+        let (chain_id, height, _, state_root, _, _, _, opt_raw) = self
+            .primary_proof
+            .verify_raw(Some(&crate::state_delta::global_state_key()), trust)?;
+        let Some(raw) = opt_raw else {
+            return Err("MISSING_GLOBAL_STATE".into());
+        };
+        let DecodedStateEntry::Global(g) =
+            decode_state_db_entry(&crate::state_delta::global_state_key(), &raw)?
+        else {
+            return Err("MISSING_GLOBAL_STATE".into());
+        };
+        if chain_id != chain || height < minimum_height || height != g.height {
+            return Err("VETKD_DIRECTORY_HEIGHT_MISMATCH".into());
+        }
+        let dir_sub = self
+            .directory_proof
+            .as_ref()
+            .ok_or("MISSING_VETKD_DIRECTORY")?;
+        let entry = dir_sub.verify_at_root(
+            &crate::state_delta::vetkd_directory_state_key(),
+            &state_root,
+            is_simplex,
+        )?;
+        let summary = match entry {
+            Some(DecodedStateEntry::VetKdDirectory(summary)) => summary,
+            None => crate::state_delta::VetKdDirectorySummary::default(),
+            Some(_) => return Err("MISSING_VETKD_DIRECTORY".into()),
+        };
+        if summary.entries.len() > crate::state_delta::MAX_ACTIVE_VETKD_MASTERS {
+            return Err("VETKD_DIRECTORY_MISMATCH".into());
+        }
+        if let Some(reported) = &self.directory {
+            if reported != &summary {
+                return Err("VETKD_DIRECTORY_MISMATCH".into());
+            }
+        }
+        Ok((height, summary))
+    }
+
+    pub fn verify_legacy_key_status(
+        &self,
+        chain: &str,
+        minimum_height: u64,
+        trust: &SimplexVerifierTrust<'_>,
+        expected_key: &Hash256,
+    ) -> Result<(u64, bool, crate::pq_vetkd::ValidatedVetKdMpk), String> {
+        let (chain_id, height, ts_ms, _, _, _, _, opt_raw) = self
+            .primary_proof
+            .verify_raw(Some(&crate::state_delta::global_state_key()), trust)?;
+        let Some(raw) = opt_raw else {
+            return Err("MISSING_VETKD_DIRECTORY".into());
+        };
+        let DecodedStateEntry::Global(g) =
+            decode_state_db_entry(&crate::state_delta::global_state_key(), &raw)?
+        else {
+            return Err("MISSING_VETKD_DIRECTORY".into());
+        };
+        if chain_id != chain
+            || height < minimum_height
+            || height != g.height
+            || ts_ms != g.last_block_timestamp_ms
+            || *self.legacy_master_key_id != *expected_key
+            || *g.threshold_accounting.master.master_key_id != *expected_key
+        {
+            return Err("VETKD_DIRECTORY_MISMATCH".into());
+        }
+        let raw_mpk = self.mpk.clone().ok_or("MISSING_VETKD_MPK")?;
+        if raw_mpk.master_key_id()? != *expected_key {
+            return Err("UNKNOWN_MASTER".into());
+        }
+        let mpk = crate::pq_vetkd::ValidatedVetKdMpk::try_new(raw_mpk)?;
+        Ok((height, g.threshold_accounting.master.retired, mpk))
+    }
+
+    pub fn verify_legacy_key(
+        &self,
+        chain: &str,
+        minimum_height: u64,
+        trust: &SimplexVerifierTrust<'_>,
+        expected_key: &Hash256,
+    ) -> Result<(u64, crate::pq_vetkd::ValidatedVetKdMpk), String> {
+        let (h, _, mpk) =
+            self.verify_legacy_key_status(chain, minimum_height, trust, expected_key)?;
+        Ok((h, mpk))
+    }
+
+    pub fn verify_master(
+        &self,
+        chain: &str,
+        minimum_height: u64,
+        trust: &SimplexVerifierTrust<'_>,
+        expected_key: &Hash256,
+    ) -> Result<VerifiedVetKdMaster, String> {
+        self.verify_master_internal(chain, minimum_height, trust, expected_key, None)
+    }
+
+    pub fn verify_app_master(
+        &self,
+        chain: &str,
+        minimum_height: u64,
+        trust: &SimplexVerifierTrust<'_>,
+        expected_key: &Hash256,
+        usage: AppMasterUse,
+    ) -> Result<VerifiedVetKdMaster, String> {
+        if trust.allow_unpinned {
+            return Err("application master requires pinned finality".into());
+        }
+        self.verify_master_internal(chain, minimum_height, trust, expected_key, Some(usage))
+    }
+
+    fn verify_master_internal(
+        &self,
+        chain: &str,
+        minimum_height: u64,
+        trust: &SimplexVerifierTrust<'_>,
+        expected_key: &Hash256,
+        usage: Option<AppMasterUse>,
+    ) -> Result<VerifiedVetKdMaster, String> {
+        let is_simplex = self.primary_proof.is_simplex();
+        let master_state_key = crate::state_delta::vetkd_master_state_key(expected_key);
+        let (chain_id, height, _, state_root, _, _, _, opt_raw) = self
+            .primary_proof
+            .verify_raw(Some(&master_state_key), trust)?;
+        let Some(raw) = opt_raw else {
+            return Err("MISSING_VETKD_MASTER_RECORD".into());
+        };
+        let DecodedStateEntry::VetKdMaster(rec) = decode_state_db_entry(&master_state_key, &raw)?
+        else {
+            return Err("MISSING_VETKD_MASTER_RECORD".into());
+        };
+        if chain_id != chain || height < minimum_height || *rec.master_key_id != *expected_key {
+            return Err("VETKD_MASTER_MISMATCH".into());
+        }
+        if let Some(reported_id) = &self.master_key_id {
+            if **reported_id != *expected_key {
+                return Err("VETKD_MASTER_MISMATCH".into());
+            }
+        }
+        if let Some(budget_sub) = &self.budget_proof {
+            let b_entry = budget_sub
+                .verify_at_root(
+                    &crate::state_delta::vetkd_budget_state_key(expected_key),
+                    &state_root,
+                    is_simplex,
+                )
+                .map_err(|_| "VETKD_MASTER_BUDGET_PROOF_MISMATCH")?;
+            let Some(DecodedStateEntry::VetKdBudget(b)) = b_entry else {
+                return Err("VETKD_MASTER_BUDGET_PROOF_MISMATCH".into());
+            };
+            if b != rec.budget {
+                return Err("VETKD_MASTER_BUDGET_PROOF_MISMATCH".into());
+            }
+        }
+        if let Some(usage) = usage {
+            use crate::pq_vetkd::lifecycle::{MasterLifecycleStatus, Purpose};
+            let dir_sub = self
+                .directory_proof
+                .as_ref()
+                .ok_or("missing application directory proof")?;
+            let dir_entry = dir_sub
+                .verify_at_root(
+                    &crate::state_delta::vetkd_directory_state_key(),
+                    &state_root,
+                    is_simplex,
+                )
+                .map_err(|_| "application master directory mismatch")?;
+            let Some(DecodedStateEntry::VetKdDirectory(directory)) = dir_entry else {
+                return Err("missing application directory".into());
+            };
+            if rec.activated_height > height
+                || rec.purpose != Purpose::Identity
+                || directory.rho_a != rec.mpk.rho_a
+                || !directory.entries.iter().any(|e| {
+                    e.master_key_id == rec.master_key_id
+                        && e.purpose == rec.purpose
+                        && e.generation == rec.generation
+                        && e.status == rec.status
+                        && e.activated_epoch == rec.activated_epoch
+                        && e.mpk_digest == rec.mpk.mpk_digest
+                })
+            {
+                return Err("application master directory mismatch".into());
+            }
+            match rec.status {
+                MasterLifecycleStatus::Active
+                    if directory.active_identity_key == Some(rec.master_key_id) => {}
+                MasterLifecycleStatus::ExtractOnly { sunset_height }
+                    if usage == AppMasterUse::Extract && height.saturating_add(1) < sunset_height =>
+                {}
+                _ => return Err("application master unavailable for selected operation".into()),
+            }
+        }
+        let mpk = if let Some(authority) = &rec.authority {
+            rec.mpk.with_authenticated_roster(
+                *rec.master_key_id,
+                authority
+                    .threshold
+                    .try_into()
+                    .map_err(|_| "invalid threshold")?,
+                authority.members.len(),
+            )?
+        } else {
+            rec.mpk.clone()
+        };
+        let validated = crate::pq_vetkd::ValidatedVetKdMpk::try_new(mpk)?;
+        Ok((height, rec, validated))
+    }
+}
+
+/// Isomorphic `GET /chain/timelock/utc/{unlock_unix_secs}` (`/rpc/timelock/utc/{unlock_unix_secs}`) response.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct PublicTimelockKeyResponse {
+    #[cbor(key = 1)]
+    pub status: String,
+    #[cbor(key = 2)]
+    pub unlock_unix_secs: u64,
+    #[cbor(key = 3)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_key_id: Option<ByteArray<32>>,
+    #[cbor(key = 4)]
+    pub extracted_height: u64,
+    #[cbor(key = 5)]
+    pub extracted_timestamp_unix_ms: u64,
+    #[cbor(key = 6)]
+    pub mpk_digest: ByteArray<32>,
+    #[cbor(key = 7)]
+    pub enforced_scope: String,
+    #[cbor(key = 8)]
+    pub identity: String,
+    #[cbor(key = 9)]
+    pub packed_sk: crate::pq_vetkd::PackedVetKdIdentityKeyV3,
+    #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<StateProofEnvelope>,
+}
+
+/// Compact randomness beacon proof (`SimplexHeader` + 3-tier `SimplexProofAuth`, isomorphic in JSON & CBOR).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct SimplexBeaconProofCbor {
     #[cbor(key = 1)]
@@ -2569,101 +2588,192 @@ pub struct SimplexTxProofCbor {
     pub auth: SimplexProofAuthCbor,
 }
 
+pub type SimplexBeaconProof = SimplexBeaconProofCbor;
+pub type SimplexTsaProof = SimplexTsaProofCbor;
+pub type SimplexTxProof = SimplexTxProofCbor;
+
+impl SimplexBeaconProofCbor {
+    pub fn verify(
+        &self,
+        trust: &SimplexVerifierTrust<'_>,
+        derive_domain_and_context: Option<(&str, &[u8])>,
+    ) -> Result<VerifiedRandomnessBeaconProof, String> {
+        if self.version != 1 {
+            return Err("BEACON_CBOR_UNSUPPORTED_VERSION".into());
+        }
+        let (proof_height, consensus_pk_digest, consensus_pk_pinned) =
+            self.auth.verify_header(&self.target_header, trust)?;
+        let hdr = &self.target_header;
+        let (target_h, target_ts, fast, strong, round, weak, contrib, min_c) =
+            match self.beacon_kind.as_str() {
+                "latest" | "height" => (
+                    hdr.height,
+                    hdr.timestamp_unix_ms,
+                    *hdr.block_entropy,
+                    *hdr.latest_strong_beacon,
+                    hdr.latest_strong_beacon_round,
+                    false,
+                    None,
+                    None,
+                ),
+                "round" => {
+                    let sb = hdr
+                        .settled_strong_beacon
+                        .as_ref()
+                        .ok_or("BEACON_CBOR_MISSING_SETTLED_STRONG_BEACON")?;
+                    if sb.resolved_height != hdr.height
+                        || sb.resolved_timestamp_unix_ms != hdr.timestamp_unix_ms
+                    {
+                        return Err("BEACON_CBOR_SETTLED_RECORD_MISMATCH".into());
+                    }
+                    (
+                        sb.resolved_height,
+                        sb.resolved_timestamp_unix_ms,
+                        *hdr.block_entropy,
+                        *sb.beacon_output,
+                        sb.round,
+                        sb.weak,
+                        Some(sb.contributor_count),
+                        Some(sb.min_contributors),
+                    )
+                }
+                other => return Err(format!("BEACON_CBOR_UNKNOWN_KIND: {other}")),
+            };
+        let derived_randomness = match derive_domain_and_context {
+            Some((domain, ctx)) => {
+                if self.beacon_kind == "round" {
+                    if weak {
+                        return Err("BEACON_ROUND_WEAK".into());
+                    }
+                    Some(derive_strong_beacon_round_randomness(
+                        &hdr.chain_id,
+                        round,
+                        target_h,
+                        &strong,
+                        domain,
+                        ctx,
+                    ))
+                } else {
+                    Some(derive_onchain_randomness(
+                        &hdr.chain_id,
+                        target_h,
+                        &fast,
+                        &strong,
+                        domain,
+                        ctx,
+                    ))
+                }
+            }
+            None => None,
+        };
+        Ok(VerifiedRandomnessBeaconProof {
+            kind: self.beacon_kind.clone(),
+            chain_id: hdr.chain_id.clone(),
+            height: target_h,
+            proof_height,
+            timestamp_unix_ms: target_ts,
+            fast_beacon: fast,
+            latest_strong_beacon: strong,
+            strong_beacon_round: round,
+            strong_beacon_verified: true,
+            weak,
+            contributor_count: contrib,
+            min_contributors: min_c,
+            derived_randomness,
+            state_root: *hdr.state_root,
+            block_state_root: *hdr.block_state_root,
+            consensus_pk_digest,
+            consensus_pk_pinned,
+        })
+    }
+}
+
+impl SimplexTsaProofCbor {
+    pub fn verify(
+        &self,
+        expected_digest: Option<&Hash256>,
+        trust: &SimplexVerifierTrust<'_>,
+    ) -> Result<VerifiedTimestampToken, String> {
+        if self.version != 1 {
+            return Err("TSA_CBOR_UNSUPPORTED_VERSION".into());
+        }
+        if let Some(exp) = expected_digest {
+            if !ct_eq_bytes(exp, &*self.digest) {
+                return Err("TSA_CBOR_DIGEST_MISMATCH".into());
+            }
+        }
+        let (proven_at_height, consensus_pk_digest, consensus_pk_pinned) =
+            self.auth.verify_header(&self.target_header, trust)?;
+        verify_tsa_leaf(
+            &self.target_header,
+            &self.digest,
+            self.submitter,
+            self.tx_ordinal as u64,
+            self.tx_entry.as_ref(),
+            self.sysop_entry.as_ref(),
+            &self.tx_inclusion_proof,
+        )?;
+        Ok(VerifiedTimestampToken {
+            digest: *self.digest,
+            submitter: self.submitter,
+            anchored_height: self.target_header.height,
+            anchored_timestamp_unix_ms: self.target_header.timestamp_unix_ms,
+            fast_beacon: *self.target_header.block_entropy,
+            latest_strong_beacon: *self.target_header.latest_strong_beacon,
+            chain_id: self.target_header.chain_id.clone(),
+            proven_at_height,
+            state_root: *self.target_header.state_root,
+            block_state_root: *self.target_header.block_state_root,
+            consensus_pk_digest,
+            consensus_pk_pinned,
+        })
+    }
+}
+
+impl SimplexTxProofCbor {
+    pub fn verify(
+        &self,
+        trust: &SimplexVerifierTrust<'_>,
+    ) -> Result<(SimplexHeader, u32, CanonicalTxEntry, u64), String> {
+        if self.version != 1 {
+            return Err("TX_PROOF_CBOR_UNSUPPORTED_VERSION".into());
+        }
+        let (proven_at_height, _, pinned) = self.auth.verify_header(&self.target_header, trust)?;
+        if !pinned {
+            return Err("TX_PROOF_UNPINNED".into());
+        }
+        self.tx_entry.payload.validate_canonical()?;
+        if self.tx_entry.chain_id != self.target_header.chain_id {
+            return Err("TX_PROOF_CBOR_CHAIN_ID_MISMATCH".into());
+        }
+        verify_tx_inclusion_proof(
+            &self.target_header.tx_subtree_root,
+            self.target_header.tx_count as u64,
+            self.tx_ordinal as u64,
+            &self.tx_entry.tx_id(),
+            &self.tx_inclusion_proof,
+        )?;
+        Ok((
+            self.target_header.clone(),
+            self.tx_ordinal,
+            self.tx_entry.clone(),
+            proven_at_height,
+        ))
+    }
+}
+
 /// Verifies a binary CBOR randomness beacon proof (`Accept: application/cbor`) offline (`< 5 µs` on Landmark).
 pub fn verify_randomness_beacon_proof_cbor(
     raw_cbor: &[u8],
     trust: &SimplexVerifierTrust<'_>,
     derive_domain_and_context: Option<(&str, &[u8])>,
 ) -> Result<VerifiedRandomnessBeaconProof, String> {
-    let env: SimplexBeaconProofCbor =
-        cbor2::from_slice(raw_cbor).map_err(|e| format!("BEACON_CBOR_DECODE_FAILED: {e}"))?;
-    if env.version != 1 {
-        return Err("BEACON_CBOR_UNSUPPORTED_VERSION".into());
+    if let Ok(env) = wire_codec::decode::<BeaconProofEnvelope>(WireFormat::Cbor, raw_cbor) {
+        return env.verify(trust, derive_domain_and_context);
     }
-    let (proof_height, consensus_pk_digest, consensus_pk_pinned) =
-        env.auth.verify_header(&env.target_header, trust)?;
-    let hdr = &env.target_header;
-    let (target_h, target_ts, fast, strong, round, weak, contrib, min_c) =
-        match env.beacon_kind.as_str() {
-            "latest" | "height" => (
-                hdr.height,
-                hdr.timestamp_unix_ms,
-                *hdr.block_entropy,
-                *hdr.latest_strong_beacon,
-                hdr.latest_strong_beacon_round,
-                false,
-                None,
-                None,
-            ),
-            "round" => {
-                let sb = hdr
-                    .settled_strong_beacon
-                    .as_ref()
-                    .ok_or("BEACON_CBOR_MISSING_SETTLED_STRONG_BEACON")?;
-                if sb.resolved_height != hdr.height
-                    || sb.resolved_timestamp_unix_ms != hdr.timestamp_unix_ms
-                {
-                    return Err("BEACON_CBOR_SETTLED_RECORD_MISMATCH".into());
-                }
-                (
-                    sb.resolved_height,
-                    sb.resolved_timestamp_unix_ms,
-                    *hdr.block_entropy,
-                    *sb.beacon_output,
-                    sb.round,
-                    sb.weak,
-                    Some(sb.contributor_count),
-                    Some(sb.min_contributors),
-                )
-            }
-            other => return Err(format!("BEACON_CBOR_UNKNOWN_KIND: {other}")),
-        };
-    let derived_randomness = match derive_domain_and_context {
-        Some((domain, ctx)) => {
-            if env.beacon_kind == "round" {
-                if weak {
-                    return Err("BEACON_ROUND_WEAK".into());
-                }
-                Some(derive_strong_beacon_round_randomness(
-                    &hdr.chain_id,
-                    round,
-                    target_h,
-                    &strong,
-                    domain,
-                    ctx,
-                ))
-            } else {
-                Some(derive_onchain_randomness(
-                    &hdr.chain_id,
-                    target_h,
-                    &fast,
-                    &strong,
-                    domain,
-                    ctx,
-                ))
-            }
-        }
-        None => None,
-    };
-    Ok(VerifiedRandomnessBeaconProof {
-        kind: env.beacon_kind,
-        chain_id: hdr.chain_id.clone(),
-        height: target_h,
-        proof_height,
-        timestamp_unix_ms: target_ts,
-        fast_beacon: fast,
-        latest_strong_beacon: strong,
-        strong_beacon_round: round,
-        strong_beacon_verified: true,
-        weak,
-        contributor_count: contrib,
-        min_contributors: min_c,
-        derived_randomness,
-        state_root: *hdr.state_root,
-        block_state_root: *hdr.block_state_root,
-        consensus_pk_digest,
-        consensus_pk_pinned,
-    })
+    let env: SimplexBeaconProofCbor = wire_codec::decode(WireFormat::Cbor, raw_cbor)
+        .map_err(|e| format!("BEACON_CBOR_DECODE_FAILED: {e}"))?;
+    env.verify(trust, derive_domain_and_context)
 }
 
 /// Verifies a binary CBOR PQ Timestamp Authority token (`Accept: application/cbor`, `~1.1 KB`, `< 5 µs` on Landmark).
@@ -2672,41 +2782,23 @@ pub fn verify_timestamp_token_cbor(
     expected_digest: Option<&Hash256>,
     trust: &SimplexVerifierTrust<'_>,
 ) -> Result<VerifiedTimestampToken, String> {
-    let env: SimplexTsaProofCbor =
-        cbor2::from_slice(raw_cbor).map_err(|e| format!("TSA_CBOR_DECODE_FAILED: {e}"))?;
-    if env.version != 1 {
-        return Err("TSA_CBOR_UNSUPPORTED_VERSION".into());
+    if let Ok(env) = wire_codec::decode::<TimestampTokenEnvelope>(WireFormat::Cbor, raw_cbor) {
+        return env.verify(expected_digest, trust);
     }
-    if let Some(exp) = expected_digest {
-        if !ct_eq_bytes(exp, &*env.digest) {
-            return Err("TSA_CBOR_DIGEST_MISMATCH".into());
-        }
-    }
-    let (proven_at_height, consensus_pk_digest, consensus_pk_pinned) =
-        env.auth.verify_header(&env.target_header, trust)?;
-    verify_tsa_leaf(
-        &env.target_header,
-        &env.digest,
-        env.submitter,
-        env.tx_ordinal as u64,
-        env.tx_entry.as_ref(),
-        env.sysop_entry.as_ref(),
-        &env.tx_inclusion_proof,
-    )?;
-    Ok(VerifiedTimestampToken {
-        digest: *env.digest,
-        submitter: env.submitter,
-        anchored_height: env.target_header.height,
-        anchored_timestamp_unix_ms: env.target_header.timestamp_unix_ms,
-        fast_beacon: *env.target_header.block_entropy,
-        latest_strong_beacon: *env.target_header.latest_strong_beacon,
-        chain_id: env.target_header.chain_id,
-        proven_at_height,
-        state_root: *env.target_header.state_root,
-        block_state_root: *env.target_header.block_state_root,
-        consensus_pk_digest,
-        consensus_pk_pinned,
-    })
+    let env: SimplexTsaProofCbor = wire_codec::decode(WireFormat::Cbor, raw_cbor)
+        .map_err(|e| format!("TSA_CBOR_DECODE_FAILED: {e}"))?;
+    env.verify(expected_digest, trust)
+}
+
+/// Verifies a transaction inclusion proof (`GET /rpc/tx/{height}/{ordinal}/proof`) in JSON or CBOR.
+pub fn verify_tx_proof_wire(
+    format: WireFormat,
+    raw: &[u8],
+    trust: &SimplexVerifierTrust<'_>,
+) -> Result<(SimplexHeader, u32, CanonicalTxEntry, u64), String> {
+    let env: SimplexTxProofCbor =
+        wire_codec::decode(format, raw).map_err(|e| format!("TX_PROOF_DECODE_FAILED: {e}"))?;
+    env.verify(trust)
 }
 
 /// Verifies a binary CBOR transaction inclusion proof (`GET /rpc/tx/{height}/{ordinal}/proof`) offline.
@@ -2714,32 +2806,7 @@ pub fn verify_tx_proof_cbor(
     raw_cbor: &[u8],
     trust: &SimplexVerifierTrust<'_>,
 ) -> Result<(SimplexHeader, u32, CanonicalTxEntry, u64), String> {
-    let env: SimplexTxProofCbor =
-        cbor2::from_slice(raw_cbor).map_err(|e| format!("TX_PROOF_CBOR_DECODE_FAILED: {e}"))?;
-    if env.version != 1 {
-        return Err("TX_PROOF_CBOR_UNSUPPORTED_VERSION".into());
-    }
-    let (proven_at_height, _, pinned) = env.auth.verify_header(&env.target_header, trust)?;
-    if !pinned {
-        return Err("TX_PROOF_UNPINNED".into());
-    }
-    env.tx_entry.payload.validate_canonical()?;
-    if env.tx_entry.chain_id != env.target_header.chain_id {
-        return Err("TX_PROOF_CBOR_CHAIN_ID_MISMATCH".into());
-    }
-    verify_tx_inclusion_proof(
-        &*env.target_header.tx_subtree_root,
-        env.target_header.tx_count as u64,
-        env.tx_ordinal as u64,
-        &env.tx_entry.tx_id(),
-        &env.tx_inclusion_proof,
-    )?;
-    Ok((
-        env.target_header,
-        env.tx_ordinal,
-        env.tx_entry,
-        proven_at_height,
-    ))
+    verify_tx_proof_wire(WireFormat::Cbor, raw_cbor, trust)
 }
 
 #[test]
@@ -2775,7 +2842,6 @@ fn vetkd_master_proof_rejects_exclusion_or_mismatched_budget_subproof() {
     };
     use rand::SeedableRng;
     use rand_chacha::ChaCha20Rng;
-    use serde_json::json;
 
     let mut rng = ChaCha20Rng::from_seed([0x41; 32]);
     let books = setup_pairwise_prf_network(3, &mut rng);
@@ -2802,7 +2868,8 @@ fn vetkd_master_proof_rejects_exclusion_or_mismatched_budget_subproof() {
     };
     let master_key = vetkd_master_state_key(&key_id);
     let master_val = encode_vetkd_master_value(&rec).unwrap();
-    let (master_root, master_proof) = test_single_leaf_qmdb_inclusion_proof(&master_key, &master_val);
+    let (master_root, master_proof) =
+        test_single_leaf_qmdb_inclusion_proof(&master_key, &master_val);
 
     let mut header = crate::block::epoch_test_header();
     header.height = 1;
@@ -2820,70 +2887,61 @@ fn vetkd_master_proof_rejects_exclusion_or_mismatched_budget_subproof() {
         ..Default::default()
     };
 
-    let base_bundle = json!({
-        "masterKeyId": hex::encode(key_id),
-        "anchor_height": 1,
-        "state_root_hex": hex::encode(master_root),
-        "state_key_hex": hex::encode(master_key),
-        "verifiable_proof_cbor_hex": hex::encode(&master_proof),
-        "simplexHeaderCborHex": hex::encode(cbor2::to_canonical_vec(&header).unwrap()),
-        "simplexAuthCborHex": hex::encode(cbor2::to_canonical_vec(&auth).unwrap()),
-    });
-    let (h, verified_rec, _) =
-        verify_vetkd_master_json_with_trust(&base_bundle, &header.chain_id, 1, &trust, &key_id)
-            .unwrap();
-    assert_eq!(h, 1);
-    assert_eq!(verified_rec, rec);
-
-    // 1. An `Exclusion` `budgetProof` (even under its own valid finalized header) must be rejected (`P2-4`).
-    let budget_key = vetkd_budget_state_key(&key_id);
-    let (excl_root, excl_proof) = test_single_leaf_qmdb_exclusion_proof(&budget_key);
-    let mut excl_header = header.clone();
-    excl_header.state_root = excl_root.into();
-    let (excl_lm, _) = test_stark_landmark(&excl_header);
-    let excl_auth = SimplexProofAuthCbor::Stark {
-        landmark: Box::new(excl_lm),
-        inclusion_proof: vec![].into(),
+    let base_resp = VetKdKeysResponse {
+        legacy_master_key_id: [0x11; 32].into(),
+        master_key_id: Some(key_id.into()),
+        mpk: Some(rec.mpk.clone()),
+        directory: None,
+        primary_proof: StateProofEnvelope::Simplex(SimplexStateProof {
+            state_key: master_key.into(),
+            proof: master_proof,
+            target_header: header.clone(),
+            auth,
+        }),
+        directory_proof: None,
+        budget_proof: None,
     };
-    let mut with_exclusion = base_bundle.clone();
-    with_exclusion["budgetProof"] = json!({
-        "anchor_height": 1,
-        "state_root_hex": hex::encode(excl_root),
-        "state_key_hex": hex::encode(budget_key),
-        "verifiable_proof_cbor_hex": hex::encode(excl_proof),
-        "simplexHeaderCborHex": hex::encode(cbor2::to_canonical_vec(&excl_header).unwrap()),
-        "simplexAuthCborHex": hex::encode(cbor2::to_canonical_vec(&excl_auth).unwrap()),
-    });
-    assert_eq!(
-        verify_vetkd_master_json_with_trust(&with_exclusion, &header.chain_id, 1, &trust, &key_id)
-            .unwrap_err(),
-        "VETKD_MASTER_BUDGET_PROOF_MISMATCH"
-    );
+    for fmt in [WireFormat::Json, WireFormat::Cbor] {
+        let encoded = wire_codec::encode(fmt, &base_resp).unwrap();
+        let (h, verified_rec, _) =
+            verify_vetkd_master_wire(fmt, &encoded, &header.chain_id, 1, &trust, &key_id).unwrap();
+        assert_eq!(h, 1);
+        assert_eq!(verified_rec, rec);
+    }
 
-    // 2. An `Inclusion` `budgetProof` with matching budget value & height/chain, but from a
-    // different `state_root`, must also be rejected (`P2-4`).
+    // 1. An `Exclusion` `budget_proof` must be rejected (`P2-4`).
+    let budget_key = vetkd_budget_state_key(&key_id);
+    let (_, excl_proof) = test_single_leaf_qmdb_exclusion_proof(&budget_key);
+    let mut with_exclusion = base_resp.clone();
+    with_exclusion.budget_proof = Some(SubStateProof::Simplex {
+        state_key: budget_key.into(),
+        proof: excl_proof,
+    });
+    for fmt in [WireFormat::Json, WireFormat::Cbor] {
+        let encoded = wire_codec::encode(fmt, &with_exclusion).unwrap();
+        assert_eq!(
+            verify_vetkd_master_wire(fmt, &encoded, &header.chain_id, 1, &trust, &key_id)
+                .unwrap_err(),
+            "VETKD_MASTER_BUDGET_PROOF_MISMATCH"
+        );
+    }
+
+    // 2. An `Inclusion` `budget_proof` with matching budget value, but from a different
+    // `state_root`, must also be rejected (`P2-4`).
     let budget_val = encode_vetkd_budget_value(&rec.budget).unwrap();
     let (b_root, b_proof) = test_single_leaf_qmdb_inclusion_proof(&budget_key, &budget_val);
     assert_ne!(b_root, master_root);
-    let mut b_header = header.clone();
-    b_header.state_root = b_root.into();
-    let (b_lm, _) = test_stark_landmark(&b_header);
-    let b_auth = SimplexProofAuthCbor::Stark {
-        landmark: Box::new(b_lm),
-        inclusion_proof: vec![].into(),
-    };
-    let mut with_diff_root = base_bundle;
-    with_diff_root["budgetProof"] = json!({
-        "anchor_height": 1,
-        "state_root_hex": hex::encode(b_root),
-        "state_key_hex": hex::encode(budget_key),
-        "verifiable_proof_cbor_hex": hex::encode(b_proof),
-        "simplexHeaderCborHex": hex::encode(cbor2::to_canonical_vec(&b_header).unwrap()),
-        "simplexAuthCborHex": hex::encode(cbor2::to_canonical_vec(&b_auth).unwrap()),
+    let mut with_diff_root = base_resp;
+    with_diff_root.budget_proof = Some(SubStateProof::Simplex {
+        state_key: budget_key.into(),
+        proof: b_proof,
     });
-    assert_eq!(
-        verify_vetkd_master_json_with_trust(&with_diff_root, &header.chain_id, 1, &trust, &key_id)
-            .unwrap_err(),
-        "VETKD_MASTER_BUDGET_PROOF_MISMATCH"
-    );
+    for fmt in [WireFormat::Json, WireFormat::Cbor] {
+        let encoded = wire_codec::encode(fmt, &with_diff_root).unwrap();
+        assert_eq!(
+            verify_vetkd_master_wire(fmt, &encoded, &header.chain_id, 1, &trust, &key_id)
+                .unwrap_err(),
+            "VETKD_MASTER_BUDGET_PROOF_MISMATCH"
+        );
+    }
 }

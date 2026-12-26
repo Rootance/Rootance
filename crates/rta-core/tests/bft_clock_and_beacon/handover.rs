@@ -6,9 +6,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     use rta_core::light_client::{verify_vetkd_directory_json, verify_vetkd_master_json};
     use rta_core::pq_vetkd::lifecycle::{MasterBudget, MasterLifecycleStatus, Purpose};
     use rta_core::pq_vetkd::run_pq_vetkd_dkg_with_rho;
-    use rta_core::state_delta::{
-        vetkd_directory_state_key, vetkd_master_state_key, VetKdMasterRecord,
-    };
+    use rta_core::state_delta::VetKdMasterRecord;
 
     let (mut chain, mut rng) = build_headless_test_chain(0x5A5E_0005);
     let genesis_ms = 1_780_000_000_000u64;
@@ -332,9 +330,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         .resolve_vetkd_master_for_extraction(&k2_id, &app_scope)
         .unwrap();
     assert_eq!(old.master_key_id.as_slice(), k2_id);
-    let mut original = build_standalone_proof_bundle(&chain, &vetkd_master_state_key(&k2_id));
-    original["directoryProof"] =
-        build_standalone_proof_bundle(&chain, &vetkd_directory_state_key());
+    let original = build_standalone_vetkd_master_bundle(&chain, &k2_id, true);
     let original_pin = chain.fast_consensus.pk.digest();
     let trust = SimplexVerifierTrust {
         pinned_validator_set_digest: Some(&original_pin),
@@ -908,9 +904,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
 
     // 6. Verify light-client V8 state proofs for directory (`/pki/vetkd/keys`) and master (`/pki/vetkd/keys/{K3}`)!
     let pin = chain.fast_consensus.pk.digest();
-    let mut dir_outer = build_standalone_proof_bundle(&chain, &global_state_key());
-    dir_outer["directoryProof"] =
-        build_standalone_proof_bundle(&chain, &vetkd_directory_state_key());
+    let dir_outer = build_standalone_vetkd_directory_bundle(&chain);
     let (dir_h, verified_dir) =
         verify_vetkd_directory_json(&dir_outer, &chain.chain_id, chain.height, &pin).unwrap();
     assert_eq!(dir_h, chain.height);
@@ -918,8 +912,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     assert_eq!(verified_dir.active_identity_key, Some(ByteArray::new(k3_id)));
     assert!(verify_vetkd_directory_json(&dir_outer, &chain.chain_id, chain.height, &[0u8; 32]).is_err());
 
-    let mut k3_bundle = build_standalone_proof_bundle(&chain, &vetkd_master_state_key(&k3_id));
-    k3_bundle["masterKeyId"] = json!(hex::encode(k3_id));
+    let mut k3_bundle = build_standalone_vetkd_master_bundle(&chain, &k3_id, false);
     let (m_h, verified_rec, validated_mpk) =
         verify_vetkd_master_json(&k3_bundle, &chain.chain_id, chain.height, &pin, &k3_id).unwrap();
     assert_eq!(m_h, chain.height);
@@ -943,11 +936,11 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         )
     };
     assert!(app_master(&k3_bundle, &k3_id, AppMasterUse::Encrypt).is_err());
-    k3_bundle["directoryProof"] = dir_outer["directoryProof"].clone();
+    k3_bundle["directory_proof"] = dir_outer["directory_proof"].clone();
     assert!(app_master(&k3_bundle, &k3_id, AppMasterUse::Encrypt).is_ok());
     assert!(app_master(&k3_bundle, &k2_id, AppMasterUse::Extract).is_err());
     let mut mixed = k3_bundle.clone();
-    mixed["directoryProof"] = original["directoryProof"].clone();
+    mixed["directory_proof"] = original["directory_proof"].clone();
     assert!(app_master(&mixed, &k3_id, AppMasterUse::Encrypt).is_err());
     assert!(
         verify_vetkd_master_json(&k3_bundle, &chain.chain_id, chain.height, &pin, &k1_id).is_err()
@@ -955,9 +948,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
 
     // `[P1-8]`: Retired master `k2_id` remains light-client verifiable and returns its full
     // read-only `ValidatedVetKdMpk` for historical timelock decryption!
-    let mut k2_bundle = build_standalone_proof_bundle(&chain, &vetkd_master_state_key(&k2_id));
-    k2_bundle["masterKeyId"] = json!(hex::encode(k2_id));
-    k2_bundle["directoryProof"] = dir_outer["directoryProof"].clone();
+    let k2_bundle = build_standalone_vetkd_master_bundle(&chain, &k2_id, true);
     assert!(app_master(&k2_bundle, &k2_id, AppMasterUse::Extract).is_err());
     let (k2_h, k2_verified_rec, k2_validated_mpk) =
         verify_vetkd_master_json(&k2_bundle, &chain.chain_id, chain.height, &pin, &k2_id).unwrap();

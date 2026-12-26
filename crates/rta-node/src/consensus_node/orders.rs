@@ -428,8 +428,26 @@ impl ConsensusState {
         state: &Mutex<Self>,
         order: rta_core::threshold::GatewayOrder,
     ) -> Result<bool, String> {
+        Self::submit_gateway_order_with_archive(state, None, order)
+    }
+
+    pub fn submit_gateway_order_with_archive(
+        state: &Mutex<Self>,
+        archive: Option<&ArchiveSender>,
+        order: rta_core::threshold::GatewayOrder,
+    ) -> Result<bool, String> {
         let id = order.request.signing_digest();
-        let (expected_tip, chain_id, sender_accts, q4, proposer, view, fallback_entropy) = {
+        let (
+            expected_tip,
+            chain_id,
+            sender_accts,
+            q4,
+            proposer,
+            view,
+            fallback_entropy,
+            next_ts,
+            is_paged,
+        ) = {
             let st = state.lock().map_err(|_| "consensus unavailable")?;
             if st.order_pool.contains_key(&id) {
                 return Ok(false);
@@ -461,11 +479,29 @@ impl ConsensusState {
                 st.proposer_account_for(&pk),
                 view,
                 st.fallback_proposal_entropy(st.tip_epoch, view, &st.tip_digest),
+                st.next_proposal_timestamp_ms(st.canonical_chain.last_block_timestamp_ms),
+                st.canonical_chain.is_paged_mode(),
             )
         };
         for tx in std::iter::once(&order.request).chain(order.fee.as_ref()) {
             Chain::verify_auth_at(&chain_id, &sender_accts, tx, q4)?;
         }
+        let prefetch = if is_paged {
+            Some(
+                Self::build_paged_block_prefetch_blocking(
+                    state,
+                    archive,
+                    expected_tip,
+                    proposer,
+                    next_ts,
+                    &[],
+                    std::slice::from_ref(&order),
+                )
+                .ok_or("paged state prefetch unavailable, retry against new head")?,
+            )
+        } else {
+            None
+        };
         let mut st = state.lock().map_err(|_| "consensus unavailable")?;
         if st.tip_digest != expected_tip {
             return Err("head advanced, retry against new order".into());
@@ -479,7 +515,6 @@ impl ConsensusState {
             .height
             .checked_add(1)
             .ok_or("height overflow")?;
-        let next_ts = st.next_proposal_timestamp_ms(st.canonical_chain.last_block_timestamp_ms);
         let randao_pair = st.canonical_chain.accounts.get(&proposer).map(|acct| {
             rta_core::chain_kernel::derive_randao_step(
                 &st.randao_master_seed,
@@ -490,7 +525,7 @@ impl ConsensusState {
         });
         let _ = st
             .canonical_chain
-            .prepare_simplex_block_speculative_with_randao(
+            .prepare_simplex_block_speculative_with_randao_mode_hints_and_prefetch(
                 proposer,
                 next_h,
                 next_ts,
@@ -501,12 +536,142 @@ impl ConsensusState {
                     order: order.clone(),
                 }],
                 vec![],
+                None,
+                prefetch.as_ref(),
                 false,
+                false,
+                None,
             )?;
         st.order_pool.insert(id, order);
         st.order_revision = st.order_revision.wrapping_add(1);
         st.wake_proposer();
         Ok(true)
+    }
+
+    fn build_paged_block_prefetch_blocking(
+        state: &Mutex<Self>,
+        archive: Option<&ArchiveSender>,
+        parent_digest: Sha256Digest,
+        proposer_account: AccountId,
+        timestamp_unix_ms: u64,
+        candidate_txs: &[SignedPasskeyTx],
+        candidate_orders: &[rta_core::threshold::GatewayOrder],
+    ) -> Option<rta_core::chain_kernel::paged_cache::BlockPrefetchContext> {
+        use rta_core::chain_kernel::paged_cache::{
+            collect_block_prefetch_round2, BlockPrefetchContext,
+        };
+        use rta_core::mtc_plants::PrefetchedBacking;
+        use rta_core::state_delta::{decode_state_db_entry, DecodedStateEntry};
+
+        let (
+            tip_height_at_plan,
+            mut plan,
+            mut app_map,
+            mut stake_map,
+            missing_apps,
+            missing_stakes,
+            tot_apps,
+            tot_stakes,
+            strict,
+            panic_miss,
+        ) = {
+            let mut st = state.lock().ok()?;
+            st.plan_paged_prefetch_round1(
+                parent_digest,
+                proposer_account,
+                timestamp_unix_ms,
+                candidate_txs,
+                candidate_orders,
+            )?
+        };
+
+        let mut cold_fetched_apps = Vec::new();
+        let mut cold_fetched_stakes = Vec::new();
+        let mut r1_fetch_keys = Vec::with_capacity(missing_apps.len() + missing_stakes.len());
+        r1_fetch_keys.extend_from_slice(&missing_apps);
+        r1_fetch_keys.extend(missing_stakes.iter().map(|(_, k)| *k));
+        if !r1_fetch_keys.is_empty() {
+            let fetched = query_archive_blocking(archive, |tx| {
+                ArchiveRequest::PrefetchRawStates(r1_fetch_keys, tx)
+            })?;
+            let (app_part, stake_part) = fetched.split_at(missing_apps.len());
+            for (k, raw_opt) in app_part {
+                let decoded = match raw_opt {
+                    Some(raw) => match decode_state_db_entry(k, raw).ok()? {
+                        DecodedStateEntry::App(v) => Some(v),
+                        _ => None,
+                    },
+                    None => None,
+                };
+                cold_fetched_apps.push((*k, decoded.clone()));
+                app_map.insert(*k, decoded);
+            }
+            for ((sk, _), (_, raw_opt)) in missing_stakes.iter().zip(stake_part) {
+                let decoded = match raw_opt {
+                    Some(raw) => match decode_state_db_entry(&sk.state_key(), raw).ok()? {
+                        DecodedStateEntry::Stake(r) => Some(r),
+                        _ => None,
+                    },
+                    None => None,
+                };
+                cold_fetched_stakes.push((*sk, decoded.clone()));
+                stake_map.insert(*sk, decoded);
+            }
+        }
+
+        for _ in 0..2 {
+            let (extra_apps, _) = collect_block_prefetch_round2(
+                app_map
+                    .iter()
+                    .filter_map(|(k, opt)| opt.as_ref().map(|v| (k, v))),
+                candidate_txs,
+                candidate_orders,
+                &plan.app_keys,
+            );
+            if extra_apps.is_empty() {
+                break;
+            }
+            for &ek in &extra_apps {
+                plan.app_keys.insert(ek);
+            }
+            let (hits, misses) = {
+                let mut st = state.lock().ok()?;
+                st.resolve_paged_prefetch_round2_keys(parent_digest, &extra_apps)?
+            };
+            app_map.extend(hits);
+            if !misses.is_empty() {
+                let fetched = query_archive_blocking(archive, |tx| {
+                    ArchiveRequest::PrefetchRawStates(misses, tx)
+                })?;
+                for (k, raw_opt) in fetched {
+                    let decoded = match raw_opt {
+                        Some(raw) => match decode_state_db_entry(&k, &raw).ok()? {
+                            DecodedStateEntry::App(v) => Some(v),
+                            _ => None,
+                        },
+                        None => None,
+                    };
+                    cold_fetched_apps.push((k, decoded.clone()));
+                    app_map.insert(k, decoded);
+                }
+            }
+        }
+
+        if !cold_fetched_apps.is_empty() || !cold_fetched_stakes.is_empty() {
+            if let Ok(mut st) = state.lock() {
+                st.warm_paged_cache_from_prefetched(
+                    tip_height_at_plan,
+                    &cold_fetched_apps,
+                    &cold_fetched_stakes,
+                );
+            }
+        }
+
+        Some(BlockPrefetchContext {
+            apps: PrefetchedBacking::new(app_map, tot_apps, strict, panic_miss),
+            stake: PrefetchedBacking::new(stake_map, tot_stakes, strict, panic_miss),
+            expired_checkpoints: plan.expired_checkpoints,
+        })
     }
 
     pub fn head_report(

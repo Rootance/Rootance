@@ -1,7 +1,7 @@
 use super::*;
 use crate::consensus_node::{ConsensusState, GenesisTemplate};
 use crate::mldsa_scheme::{default_simplex_namespace, MlDsa65PrivateKey, MlDsa65SimplexScheme};
-use crate::validator_rpc::spawn_validator_rpc_server;
+use crate::validator_rpc::{spawn_validator_rpc_server, write_json};
 use commonware_cryptography::Signer as _;
 use commonware_utils::{ordered::Set, TryCollect};
 use fips204::traits::SerDes;
@@ -485,7 +485,7 @@ fn stateless_gateway_proxies_to_validator_with_failover_and_verifies_passkey_tx(
         None,
     );
     let tx_cbor = cbor2::to_canonical_vec(&tx).unwrap();
-    let (st, _, _, body) = forward_http_once(
+    let (st, _, resp_ct, body) = forward_http_once(
         &gw,
         "POST",
         "/chain/tx",
@@ -495,9 +495,28 @@ fn stateless_gateway_proxies_to_validator_with_failover_and_verifies_passkey_tx(
     )
     .unwrap();
     assert_eq!(st, 202);
-    let tx_resp: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(tx_resp["accepted"], true);
-    assert_eq!(tx_resp["deduplicated"], false);
+    assert_eq!(resp_ct, "application/cbor");
+    let tx_resp: rta_core::wire_codec::AdmissionResponse =
+        WireFormat::Cbor.decode(&body).unwrap();
+    assert!(tx_resp.accepted);
+    assert_eq!(tx_resp.deduplicated, Some(false));
+
+    // Symmetrical `application/json` submission returns `application/json`:
+    let tx_json = WireFormat::Json.encode(&tx).unwrap();
+    let (st_j, _, ct_j, body_j) = forward_http_once(
+        &gw,
+        "POST",
+        "/chain/tx",
+        "application/json",
+        &tx_json,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    assert_eq!((st_j, ct_j.as_str()), (202, "application/json"));
+    let tx_resp_j: rta_core::wire_codec::AdmissionResponse =
+        WireFormat::Json.decode(&body_j).unwrap();
+    assert!(tx_resp_j.accepted);
+    assert_eq!(tx_resp_j.deduplicated, Some(true));
 
     // The explicit-master endpoint uses the same verified transaction ingress, including
     // when an ACME upstream is absent. Only key derivation is admissible on this route.
@@ -728,7 +747,7 @@ fn wave_l1_4_gateway_keepalive_pool_and_sender_hashed_batch_dual_delivery() {
     // Include duplicate `tx0`, valid `b_tx1`, invalid `forged_tx`, valid `b_tx2`:
     let batch_vec = vec![tx0.clone(), b_tx1.clone(), forged_tx.clone(), b_tx2.clone()];
     let batch_cbor = cbor2::to_canonical_vec(&batch_vec).unwrap();
-    let (st, _, _, body) = forward_http_once(
+    let (st, _, ct_b, body) = forward_http_once(
         &gw,
         "POST",
         "/chain/tx/batch",
@@ -737,30 +756,28 @@ fn wave_l1_4_gateway_keepalive_pool_and_sender_hashed_batch_dual_delivery() {
         Duration::from_secs(3),
     )
     .unwrap();
-    assert_eq!(st, 202);
-    let resp: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(resp["accepted_count"], 3);
-    assert_eq!(resp["deduplicated_count"], 1);
-    assert_eq!(resp["rejected_count"], 1);
-    let results = resp["results"].as_array().unwrap();
-    assert_eq!(results.len(), 4);
-    assert_eq!(results[0]["accepted"], true);
-    assert_eq!(results[0]["deduplicated"], true);
+    assert_eq!((st, ct_b.as_str()), (202, "application/cbor"));
+    let resp: TxBatchResponse = WireFormat::Cbor.decode(&body).unwrap();
+    assert_eq!(resp.accepted, 3);
+    assert_eq!(resp.rejected, 1);
+    assert_eq!(resp.results.len(), 4);
+    assert!(resp.results[0].accepted);
+    assert_eq!(resp.results[0].deduplicated, Some(true));
     assert_eq!(
-        results[0]["tx_digest_hex"],
-        hex::encode(tx0.signing_digest())
+        resp.results[0].tx_id,
+        Some(serde_bytes::ByteArray::new(tx0.signing_digest()))
     );
-    assert_eq!(results[1]["accepted"], true);
-    assert_eq!(results[1]["deduplicated"], false);
+    assert!(resp.results[1].accepted);
+    assert_eq!(resp.results[1].deduplicated, Some(false));
     assert_eq!(
-        results[1]["tx_digest_hex"],
-        hex::encode(b_tx1.signing_digest())
+        resp.results[1].tx_id,
+        Some(serde_bytes::ByteArray::new(b_tx1.signing_digest()))
     );
-    assert_eq!(results[2]["accepted"], false);
-    assert_eq!(results[3]["accepted"], true);
+    assert!(!resp.results[2].accepted);
+    assert!(resp.results[3].accepted);
     assert_eq!(
-        results[3]["tx_digest_hex"],
-        hex::encode(b_tx2.signing_digest())
+        resp.results[3].tx_id,
+        Some(serde_bytes::ByteArray::new(b_tx2.signing_digest()))
     );
 
     // 3. Issue two `/gateway/status` probes and verify persistent HTTP/1.1 Keep-Alive connection reuse!
@@ -1010,8 +1027,8 @@ fn mempool_sender_full_returns_429_without_spraying_other_validators_and_mempool
         (s, ty, b)
     };
     assert_eq!(status, 429);
-    let err_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(err_json["error"], "MEMPOOL_SENDER_FULL");
+    let err_obj: ApiError = WireFormat::Cbor.decode(&body).unwrap();
+    assert_eq!(err_obj.error, "MEMPOOL_SENDER_FULL");
     for idx in 0..4 {
         if idx != p_up && idx != b_up {
             assert_eq!(
@@ -1034,8 +1051,11 @@ fn mempool_sender_full_returns_429_without_spraying_other_validators_and_mempool
     )
     .unwrap();
     assert_eq!(b_status, 429);
-    let b_json: serde_json::Value = serde_json::from_slice(&b_body).unwrap();
-    assert_eq!(b_json["results"][0]["error"], "MEMPOOL_SENDER_FULL");
+    let b_resp: TxBatchResponse = WireFormat::Cbor.decode(&b_body).unwrap();
+    assert_eq!(
+        b_resp.results[0].error.as_deref(),
+        Some("MEMPOOL_SENDER_FULL")
+    );
 
     // Now clear `user_acct`'s quota and fill all 4 validators' total 64 MiB mempool with other
     // senders (leaving < 2.1 KiB headroom so the ~3.4 KiB ML-DSA-65 `signed_tx` cannot fit):
@@ -1100,8 +1120,8 @@ fn mempool_sender_full_returns_429_without_spraying_other_validators_and_mempool
     )
     .unwrap();
     assert_eq!(full_status, 503);
-    let full_json: serde_json::Value = serde_json::from_slice(&full_body).unwrap();
-    assert_eq!(full_json["error"], "MEMPOOL_FULL");
+    let full_err: ApiError = WireFormat::Cbor.decode(&full_body).unwrap();
+    assert_eq!(full_err.error, "MEMPOOL_FULL");
 
     let (bfull_status, _, _, bfull_body) = forward_http_once(
         &gw,
@@ -1113,8 +1133,8 @@ fn mempool_sender_full_returns_429_without_spraying_other_validators_and_mempool
     )
     .unwrap();
     assert_eq!(bfull_status, 503);
-    let bfull_json: serde_json::Value = serde_json::from_slice(&bfull_body).unwrap();
-    assert_eq!(bfull_json["results"][0]["error"], "MEMPOOL_FULL");
+    let bfull_resp: TxBatchResponse = WireFormat::Cbor.decode(&bfull_body).unwrap();
+    assert_eq!(bfull_resp.results[0].error.as_deref(), Some("MEMPOOL_FULL"));
 
     gw_handle.shutdown();
     for h in val_handles {

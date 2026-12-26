@@ -85,8 +85,7 @@ pub(super) fn load_record(
     if has_flag(args, "--legacy-k0") || get_opt_checked(args, "--mpk")?.is_none() {
         return Err("--master-record needs a pinned --mpk and excludes --legacy-k0".into());
     }
-    let record: VetKdMasterRecord = cbor2::from_slice(&fs::read(file).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    let (_, record): (_, VetKdMasterRecord) = read_wire_file(&file)?;
     if record.status != MasterLifecycleStatus::Active
         || *record.master_key_id != mpk.master_key_id()?
         || record.mpk.master_key_id()? != *record.master_key_id

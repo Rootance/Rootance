@@ -15,32 +15,34 @@ pub(super) fn keygen(args: &[String]) -> Result<(), String> {
         None
     };
     let mut rng = os_seeded_rng();
-    let (cose_alg, alg_label, cred_id, pk_bytes, sk_hex, jwk) = match alg_in.to_lowercase().as_str()
+    let (cose_alg, alg_label, cred_id, pk_bytes, sk_bytes, jwk) = match alg_in.to_lowercase().as_str()
     {
         "mldsa65" | "ml-dsa-65" | "-49" => {
-            let mut xi = [0u8; 32];
-            rng.fill(&mut xi);
+            let mut xi = Zeroizing::new([0u8; 32]);
+            rng.fill(xi.as_mut_slice());
             let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&xi);
             let pk_b = pk.into_bytes();
+            let sk_b = Zeroizing::new(sk.into_bytes().to_vec());
             let cred_id = get_opt(args, "--cred-id").unwrap_or_else(|| "pq-key-1".into());
             (
                 CosePasskeyAlg::MlDsa65PostQuantum,
                 "ML-DSA-65".to_string(),
                 cred_id,
                 pk_b.to_vec(),
-                hex::encode(sk.into_bytes()),
+                sk_b,
                 AcmeJwk::from_mldsa65_pk(&pk_b),
             )
         }
         "es256" | "p256" | "-7" => {
             let sk = loop {
-                let mut b = [0u8; 32];
-                rng.fill(&mut b);
-                if let Ok(k) = P256SigningKey::from_slice(&b) {
+                let mut b = Zeroizing::new([0u8; 32]);
+                rng.fill(b.as_mut_slice());
+                if let Ok(k) = P256SigningKey::from_slice(&*b) {
                     break k;
                 }
             };
             let pk_sec1 = sk.verifying_key().to_sec1_point(true).as_bytes().to_vec();
+            let sk_b = Zeroizing::new(sk.to_bytes().to_vec());
             let cred_id = get_opt(args, "--cred-id").unwrap_or_else(|| "es256-key-1".into());
             let jwk = AcmeJwk::from_p256_sec1(&pk_sec1)?;
             (
@@ -48,7 +50,7 @@ pub(super) fn keygen(args: &[String]) -> Result<(), String> {
                 "ES256".to_string(),
                 cred_id,
                 pk_sec1,
-                hex::encode(sk.to_bytes()),
+                sk_b,
                 jwk,
             )
         }
@@ -65,6 +67,7 @@ pub(super) fn keygen(args: &[String]) -> Result<(), String> {
         alg: cose_alg,
         public_key_bytes: pk_bytes.clone().into(),
     };
+    let cose_key_len = cred.to_cose_key_cbor()?.len();
     let t0 = Instant::now();
     let (acct_id, dnonce, attempts) = if let Some(ref filter) = vanity_filter {
         mine_vanity_account_id(cose_alg, &pk_bytes, filter, threads)?
@@ -79,16 +82,17 @@ pub(super) fn keygen(args: &[String]) -> Result<(), String> {
         alg: alg_label,
         account_id: acct_id.to_base64url(),
         derivation_nonce: dnonce.to_string(),
-        public_key_hex: hex::encode(&pk_bytes),
-        secret_key_hex: sk_hex,
-        cose_key_cbor_hex: hex::encode(cred.to_cose_key_cbor()?),
+        public_key: ByteBuf::from(pk_bytes),
+        secret_key: ByteBuf::from(sk_bytes.to_vec()),
         jwk,
     };
-    kf.save(&out)?;
+    let saved_fmt = resolve_output_wire_format(args, &out)?;
+    kf.save_with_args(args, &out)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
             "savedTo": out,
+            "format": saved_fmt.as_str(),
             "alg": kf.alg,
             "credId": kf.cred_id,
             "accountId": kf.account_id,
@@ -99,7 +103,7 @@ pub(super) fn keygen(args: &[String]) -> Result<(), String> {
             "vanityAttempts": attempts,
             "elapsedMs": elapsed_ms,
             "jwkThumbprint": kf.jwk.rfc7638_thumbprint(),
-            "coseKeyCborBytes": kf.cose_key_cbor_hex.len() / 2,
+            "coseKeyCborBytes": cose_key_len,
         }))
         .unwrap()
     );
@@ -118,14 +122,14 @@ pub(super) fn vanity(args: &[String]) -> Result<(), String> {
     if let Some(kp) = get_opt(args, "--key") {
         let mut kf = KeyFile::load(&kp)?;
         let alg = kf.cose_alg()?;
-        let pk_raw = hex::decode(&kf.public_key_hex).map_err(|e| e.to_string())?;
         let t0 = Instant::now();
-        let (acct_id, dnonce, attempts) = mine_vanity_account_id(alg, &pk_raw, &filter, threads)?;
+        let (acct_id, dnonce, attempts) =
+            mine_vanity_account_id(alg, &kf.public_key, &filter, threads)?;
         let elapsed_ms = t0.elapsed().as_millis() as u64;
         kf.account_id = acct_id.to_base64url();
         kf.derivation_nonce = dnonce.to_string();
         let out_path = get_opt(args, "--out").unwrap_or(kp);
-        kf.save(&out_path)?;
+        kf.save_with_args(args, &out_path)?;
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({

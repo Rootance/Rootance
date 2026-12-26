@@ -1,56 +1,93 @@
 //! Carry the original receipt proof across handovers. Trust inputs always come from the caller.
 use super::*;
 use rta_core::chain_kernel::{ThresholdSyscallReceipt, VetKdDeliveryEpoch};
-use rta_core::state_delta::{decode_state_db_entry, receipt_state_key, DecodedStateEntry};
-use std::process::{Command, Stdio};
+use rta_core::state_delta::DecodedStateEntry;
 
-pub(super) fn verify(
-    proof: &Value,
-    file: &str,
-    dev: bool,
-    quiet: bool,
-) -> Result<Vec<u8>, String> {
-    if fs::metadata(file).map_err(|e| e.to_string())?.len() > 512 * 1024 {
-        return Err("oversized key list".into());
+fn build_delivery_trust(args: &[String]) -> Result<CliSimplexTrustOwned, String> {
+    if has_flag(args, "--allow-unpinned") {
+        return Err("threshold delivery verification requires pinned trust".into());
     }
-    let keys: Vec<String> = serde_json::from_slice(&fs::read(file).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    let mut input = proof.clone();
-    if !input.is_object() || input.get("keys").is_some() || input.get("dev").is_some() {
-        return Err("invalid portable proof".into());
+    let trust = load_cli_simplex_trust_bundle(args)?;
+    if trust.pinned_digest.is_none()
+        && trust.wots_root.is_none()
+        && trust.trusted_landmarks.is_empty()
+    {
+        return Err(
+            "threshold verification requires pinned trust (--validator-keys, --trusted-pk, --consensus-pk-digest, --wots-root, or --landmarks)"
+                .into(),
+        );
     }
-    input["keys"] = json!(keys);
-    input["dev"] = json!(dev);
-    let executable = env::current_exe()
-        .map_err(|e| e.to_string())?
-        .with_file_name(format!("rta-validator{}", env::consts::EXE_SUFFIX));
-    let mut verifier = Command::new(executable)
-        .arg("--verify-threshold-status")
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(if quiet {
-            Stdio::null()
-        } else {
-            Stdio::piped()
-        })
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|e| format!("local rta-validator verifier unavailable: {e}"))?;
-    let write = serde_json::to_writer(
-        verifier.stdin.take().ok_or("missing verifier pipe")?,
-        &input,
-    );
-    let output = verifier.wait_with_output().map_err(|e| e.to_string())?;
-    write.map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err("unverified threshold status".into());
+    if get_opt_checked(args, "--validator-keys")?.is_some() {
+        if let Some(ref pks) = trust.validator_pks {
+            let dev = has_flag(args, "--dev");
+            if pks.len() != 64 && !(dev && (4..64).contains(&pks.len())) {
+                return Err("invalid validator count".into());
+            }
+        }
     }
-    Ok(output.stdout)
+    Ok(trust)
 }
 
-// Call only after verify. All routing and quorum fields come from the proven state value.
-pub(super) fn receipt(
-    proof: &Value,
+pub(super) fn verify_status_in_process(
+    args: &[String],
+    status: &ThresholdStatusResponse,
+    id: u64,
+    chain: &str,
+) -> Result<Value, String> {
+    let owned = build_delivery_trust(args)?;
+    let (height, decoded, digest, pinned) = status.verify(id, chain, &owned.verifier())?;
+    if !pinned || owned.unpinned_landmarks {
+        return Err("unpinned threshold status".into());
+    }
+    let encoded_value = match &decoded {
+        DecodedStateEntry::PendingSyscall(c) => rta_core::state_delta::encode_syscall_value(c)?,
+        DecodedStateEntry::CompletedReceipt(r) => rta_core::state_delta::encode_receipt_value(r)?,
+        _ => return Err("unexpected threshold state entry".into()),
+    };
+    Ok(json!({
+        "verified": true,
+        "chain_id": chain,
+        "call_id": id,
+        "anchor_height": height,
+        "type": status.kind,
+        "consensus_pk_digest": hex::encode(digest),
+        "encoded_value_hex": hex::encode(encoded_value),
+    }))
+}
+
+pub(super) fn extract_vetkd_receipt_entry(
+    entry: DecodedStateEntry,
+    chain: &str,
+) -> Result<
+    (
+        VetKdDeliveryEpoch,
+        String,
+        String,
+        AggregatedEncryptedVetKdShare,
+    ),
+    String,
+> {
+    let DecodedStateEntry::CompletedReceipt(ThresholdSyscallReceipt::VetKdDerived {
+        delivery_epoch: Some(epoch),
+        enforced_scope,
+        identity,
+        aggregated_share,
+        ..
+    }) = entry
+    else {
+        return Err("expected a vetKD receipt with execution epoch".into());
+    };
+    if !enforced_scope.starts_with(&format!("chain:{chain}|")) {
+        return Err("receipt scope does not match chain".into());
+    }
+    epoch.validate()?;
+    aggregated_share.validate_for_threshold(epoch.threshold.into())?;
+    Ok((epoch, enforced_scope, identity, aggregated_share))
+}
+
+pub(super) fn verified_receipt(
+    status: &ThresholdStatusResponse,
+    args: &[String],
     id: u64,
     chain: &str,
 ) -> Result<
@@ -62,27 +99,34 @@ pub(super) fn receipt(
     ),
     String,
 > {
-    if proof["chain"] != chain || proof["id"].as_u64() != Some(id) || proof["kind"] != "receipt" {
+    if status.kind != "receipt" {
         return Err("wrong chain, call or receipt type".into());
     }
-    let raw = hex::decode(proof["value"].as_str().ok_or("missing receipt")?)
-        .map_err(|e| e.to_string())?;
-    let DecodedStateEntry::CompletedReceipt(ThresholdSyscallReceipt::VetKdDerived {
-        delivery_epoch: Some(epoch),
-        enforced_scope,
-        identity,
-        aggregated_share,
-        ..
-    }) = decode_state_db_entry(&receipt_state_key(id), &raw)?
-    else {
-        return Err("expected a vetKD receipt with execution epoch".into());
-    };
-    if !enforced_scope.starts_with(&format!("chain:{chain}|")) {
-        return Err("receipt scope does not match chain".into());
+    let owned = build_delivery_trust(args)?;
+    let (_, decoded, _, pinned) = status.verify(id, chain, &owned.verifier())?;
+    if !pinned || owned.unpinned_landmarks {
+        return Err("unpinned threshold receipt".into());
     }
-    epoch.validate()?;
-    aggregated_share.validate_for_threshold(epoch.threshold.into())?;
-    Ok((epoch, enforced_scope, identity, aggregated_share))
+    extract_vetkd_receipt_entry(decoded, chain)
+}
+
+#[cfg(test)]
+fn decode_verified_receipt_bytes(
+    raw: &[u8],
+    id: u64,
+    chain: &str,
+) -> Result<
+    (
+        VetKdDeliveryEpoch,
+        String,
+        String,
+        AggregatedEncryptedVetKdShare,
+    ),
+    String,
+> {
+    use rta_core::state_delta::{decode_state_db_entry, receipt_state_key};
+    let decoded = decode_state_db_entry(&receipt_state_key(id), raw)?;
+    extract_vetkd_receipt_entry(decoded, chain)
 }
 
 pub(super) fn load(
@@ -96,8 +140,6 @@ pub(super) fn load(
         get_opt_checked(args, "--agg-share")?,
     ) {
         (Some(file), None) => {
-            let pins =
-                get_opt_checked(args, "--validator-keys")?.ok_or("missing --validator-keys")?;
             let chain = get_opt_checked(args, "--chain-id")?.ok_or("missing --chain-id")?;
             let id = get_opt_checked(args, "--call-id")?
                 .ok_or("missing --call-id")?
@@ -105,7 +147,7 @@ pub(super) fn load(
                 .map_err(|_| "invalid call id")?;
             let mut bytes = Vec::new();
             let limit = 40 * 1024 * 1024;
-            fs::File::open(file)
+            fs::File::open(&file)
                 .map_err(|e| e.to_string())?
                 .take(limit + 1)
                 .read_to_end(&mut bytes)
@@ -113,9 +155,9 @@ pub(super) fn load(
             if bytes.len() as u64 > limit {
                 return Err("oversized delivery proof".into());
             }
-            let proof: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-            verify(&proof, &pins, has_flag(args, "--dev"), true)?;
-            let (epoch, tag, suffix, agg) = receipt(&proof, id, &chain)?;
+            let fmt = detect_input_wire_format(&file, &bytes);
+            let status: ThresholdStatusResponse = fmt.decode(&bytes)?;
+            let (epoch, tag, suffix, agg) = verified_receipt(&status, args, id, &chain)?;
             if tag != scope || suffix != identity {
                 return Err("delivery identity mismatch".into());
             }
@@ -127,12 +169,7 @@ pub(super) fn load(
             {
                 return Err("receipt verification requires --delivery".into());
             }
-            let bytes = fs::read(&path).map_err(|e| e.to_string())?;
-            let agg = if path.ends_with(".cbor") {
-                cbor2::from_slice(&bytes).map_err(|e| e.to_string())?
-            } else {
-                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?
-            };
+            let (_, agg): (_, AggregatedEncryptedVetKdShare) = read_wire_file(&path)?;
             Ok((mpk, agg))
         }
         _ => Err("choose exactly one of --delivery or --agg-share".into()),
@@ -214,14 +251,13 @@ mod tests {
                 delivery_epoch: Some(context),
             };
             let bytes = rta_core::state_delta::encode_receipt_value(&receipt).unwrap();
-            let packet =
-                json!({"chain":"test","kind":"receipt","value":hex::encode(bytes),"id":epoch});
-            receipts.push((epoch, packet, tsk));
+            receipts.push((epoch, bytes, tsk));
         }
-        for (id, packet, tsk) in receipts {
-            assert!(receipt(&packet, id + 1, "test").is_err());
-            assert!(receipt(&packet, id, "other").is_err());
-            let (mut ctx, scope_str, identity, agg) = receipt(&packet, id, "test").unwrap();
+        for (id, raw_bytes, tsk) in receipts {
+            assert!(decode_verified_receipt_bytes(&raw_bytes, id + 1, "test").is_err());
+            assert!(decode_verified_receipt_bytes(&raw_bytes, id, "other").is_err());
+            let (mut ctx, scope_str, identity, agg) =
+                decode_verified_receipt_bytes(&raw_bytes, id, "test").unwrap();
             assert_eq!(ctx.epoch, id);
             let mpk = current.for_delivery(&ctx).unwrap();
             let sk =

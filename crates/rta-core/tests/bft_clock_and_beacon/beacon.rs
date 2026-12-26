@@ -342,14 +342,27 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
     );
 
     let pk_pin = chain.fast_consensus.pk.digest();
-    let mut latest_bundle = build_standalone_proof_bundle(&chain, &global_state_key());
-    latest_bundle["beaconKind"] = json!("latest");
-    latest_bundle["chainId"] = json!(chain.chain_id);
-    latest_bundle["height"] = json!(chain.height);
-    latest_bundle["timestampUnixMs"] = json!(chain.last_block_timestamp_ms);
-    latest_bundle["fastBeaconHex"] = json!(hex::encode(chain.fast_beacon));
-    latest_bundle["latestStrongBeaconHex"] = json!(hex::encode(chain.latest_strong_beacon));
-    latest_bundle["strongBeaconRound"] = json!(chain.latest_strong_beacon_round);
+    let tip_blk = chain.finalized_chain.last().unwrap();
+    let latest_env = BeaconProofEnvelope::Standalone(StandaloneBeaconProof {
+        beacon_kind: "latest".into(),
+        chain_id: chain.chain_id.clone(),
+        height: chain.height,
+        timestamp_unix_ms: chain.last_block_timestamp_ms,
+        fast_beacon: ByteArray::new(chain.fast_beacon),
+        strong_beacon_included: true,
+        latest_strong_beacon: Some(ByteArray::new(chain.latest_strong_beacon)),
+        strong_beacon_round: Some(chain.latest_strong_beacon_round),
+        randao_reveal: None,
+        next_randao_commit: None,
+        strong_beacon: None,
+        beacon_window_blocks: Some(chain.beacon_window_blocks),
+        beacon_window_slots: Some(chain.beacon_window_slots),
+        threshold_entropy: true,
+        finality: StandaloneFinalityAnchor::from_chain_block(tip_blk, &chain.fast_consensus.pk),
+        state_key: Some(ByteArray::new(global_state_key())),
+        state_proof: Some(chain.v8_state_proof(&global_state_key()).unwrap()),
+    });
+    let latest_bundle = rta_core::wire_codec::to_json_value(&latest_env).unwrap();
     let v_latest = verify_randomness_beacon_proof_json(
         &latest_bundle,
         Some(&pk_pin),
@@ -378,12 +391,26 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
     let sb1 = sb1.clone();
     assert_eq!(sb1.contributor_count, 22);
     assert_eq!(sb1.slashed_contributors, vec![bad_val]);
-    let mut round_bundle = build_standalone_proof_bundle(&chain, &round_key);
-    round_bundle["beaconKind"] = json!("round");
-    round_bundle["strongBeaconRound"] = json!(1);
-    round_bundle["resolvedHeight"] = json!(sb1.resolved_height);
-    round_bundle["resolvedTimestampUnixMs"] = json!(sb1.resolved_timestamp_unix_ms);
-    round_bundle["strongBeaconHex"] = json!(hex::encode(*sb1.beacon_output));
+    let round_env = BeaconProofEnvelope::Standalone(StandaloneBeaconProof {
+        beacon_kind: "round".into(),
+        chain_id: chain.chain_id.clone(),
+        height: sb1.resolved_height,
+        timestamp_unix_ms: sb1.resolved_timestamp_unix_ms,
+        fast_beacon: ByteArray::new([0u8; 32]),
+        strong_beacon_included: true,
+        latest_strong_beacon: Some(sb1.beacon_output),
+        strong_beacon_round: Some(1),
+        randao_reveal: None,
+        next_randao_commit: None,
+        strong_beacon: Some(sb1.clone()),
+        beacon_window_blocks: None,
+        beacon_window_slots: None,
+        threshold_entropy: true,
+        finality: StandaloneFinalityAnchor::from_chain_block(tip_blk, &chain.fast_consensus.pk),
+        state_key: Some(ByteArray::new(round_key)),
+        state_proof: Some(chain.v8_state_proof(&round_key).unwrap()),
+    });
+    let round_bundle = rta_core::wire_codec::to_json_value(&round_env).unwrap();
     let v_round = verify_randomness_beacon_proof_json(&round_bundle, Some(&pk_pin), None).unwrap();
     assert_eq!(v_round.latest_strong_beacon, chain.latest_strong_beacon);
 
@@ -393,14 +420,18 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
     else {
         panic!("missing TimestampAnchorRecord");
     };
-    let mut tsa_bundle = build_standalone_proof_bundle(&chain, &tsa_key);
-    tsa_bundle["digestHex"] = json!(hex::encode(doc_digest));
-    tsa_bundle["submitter"] = json!(val1.to_string());
-    tsa_bundle["anchoredHeight"] = json!(timestamp_anchor.anchored_height);
-    tsa_bundle["anchoredTimestampUnixMs"] = json!(timestamp_anchor.timestamp_unix_ms);
-    tsa_bundle["fastBeaconHex"] = json!(hex::encode(*timestamp_anchor.fast_beacon));
-    tsa_bundle["latestStrongBeaconHex"] =
-        json!(hex::encode(*timestamp_anchor.latest_strong_beacon));
+    let tsa_env = TimestampTokenEnvelope::Standalone(StandaloneTsaToken {
+        digest: timestamp_anchor.digest,
+        submitter: val1,
+        anchored_height: timestamp_anchor.anchored_height,
+        anchored_timestamp_unix_ms: timestamp_anchor.timestamp_unix_ms,
+        fast_beacon: timestamp_anchor.fast_beacon,
+        latest_strong_beacon: timestamp_anchor.latest_strong_beacon,
+        idempotent_retry: false,
+        already_anchored: false,
+        state_proof: build_standalone_state_proof(&chain, &tsa_key),
+    });
+    let tsa_bundle = rta_core::wire_codec::to_json_value(&tsa_env).unwrap();
     let v_tsa =
         verify_timestamp_token_json(&tsa_bundle, Some(&doc_digest), Some(&pk_pin)).unwrap();
     assert_eq!(v_tsa.anchored_height, blk5.height);
@@ -420,49 +451,38 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
 
     // Historical `"height"` proof MUST NOT accept an unverified strong beacon claim (`B02`).
     let blk1 = &chain.finalized_chain[0];
-    let mut hist_bundle = json!({
-        "beaconKind": "height",
-        "proofFormat": "standalone-v8",
-        "chainId": blk1.chain_id,
-        "height": blk1.height,
-        "timestampUnixMs": blk1.timestamp_unix_ms,
-        "fastBeaconHex": hex::encode(blk1.block_entropy),
-        "latestStrongBeaconHex": hex::encode([0xAAu8; 32]),
-        "strongBeaconRound": 99,
-        "block": {
-            "chainId": blk1.chain_id,
-            "height": blk1.height,
-            "timestampUnixMs": blk1.timestamp_unix_ms,
-            "prevBlockHashHex": hex::encode(blk1.prev_block_hash),
-            "stateRootHex": hex::encode(blk1.state_root),
-            "blockMmbRootHex": hex::encode(blk1.block_mmb_root),
-            "ctMmbRootHex": hex::encode(blk1.ct_mmb_root),
-            "txMerkleRootHex": hex::encode(blk1.tx_merkle_root),
-            "pendingSyscallsRootHex": hex::encode(blk1.pending_syscalls_root),
-            "receiptsRootHex": hex::encode(blk1.receipts_root),
-            "systemOpsRootHex": hex::encode(blk1.system_ops_root),
-            "blockEntropyHex": hex::encode(blk1.block_entropy),
-            "accountingRootHex": hex::encode(blk1.accounting_root()),
-            "blockStateRootHex": hex::encode(blk1.block_state_root),
-            "totalSupplyUqtn": blk1.total_supply_uqtn,
-            "cumulativeBurnedUqtn": blk1.cumulative_burned_uqtn,
-            "totalGasSupply": blk1.total_gas_supply,
-            "gasMintRateUqtn": blk1.gas_mint_rate_uqtn,
-            "reserveRateUqtn": blk1.reserve_rate_uqtn,
-            "gasRefunded": blk1.gas_refunded,
-            "emissionSlots": blk1.emission_slots,
-        },
-        "finalitySignatureCborHex": hex::encode(cbor2::to_canonical_vec(&blk1.fast_plane_finality_sig).unwrap()),
-        "consensusPublicKeyCborHex": hex::encode(cbor2::to_canonical_vec(&chain.fast_consensus.pk).unwrap()),
-        "consensusPkDigestHex": hex::encode(pk_pin),
-    });
+    let mut hist_proof = StandaloneBeaconProof {
+        beacon_kind: "height".into(),
+        chain_id: blk1.chain_id.clone(),
+        height: blk1.height,
+        timestamp_unix_ms: blk1.timestamp_unix_ms,
+        fast_beacon: ByteArray::new(blk1.block_entropy),
+        strong_beacon_included: true,
+        latest_strong_beacon: Some(ByteArray::new([0xAAu8; 32])),
+        strong_beacon_round: Some(99),
+        randao_reveal: Some(blk1.pos_seal.randao_reveal),
+        next_randao_commit: Some(blk1.pos_seal.next_randao_commit),
+        strong_beacon: None,
+        beacon_window_blocks: None,
+        beacon_window_slots: None,
+        threshold_entropy: false,
+        finality: StandaloneFinalityAnchor::from_chain_block(blk1, &chain.fast_consensus.pk),
+        state_key: None,
+        state_proof: None,
+    };
+    let hist_bundle =
+        rta_core::wire_codec::to_json_value(&BeaconProofEnvelope::Standalone(hist_proof.clone()))
+            .unwrap();
     assert!(
         verify_randomness_beacon_proof_json(&hist_bundle, Some(&pk_pin), None)
             .unwrap_err()
             .contains("BEACON_PROOF_MISSING_STRONG_BEACON_PROOF")
     );
-    hist_bundle.as_object_mut().unwrap().remove("latestStrongBeaconHex");
-    hist_bundle.as_object_mut().unwrap().remove("strongBeaconRound");
+    hist_proof.strong_beacon_included = false;
+    hist_proof.latest_strong_beacon = None;
+    hist_proof.strong_beacon_round = None;
+    let hist_bundle =
+        rta_core::wire_codec::to_json_value(&BeaconProofEnvelope::Standalone(hist_proof)).unwrap();
     let v_hist = verify_randomness_beacon_proof_json(&hist_bundle, Some(&pk_pin), None).unwrap();
     assert!(!v_hist.strong_beacon_verified);
     assert_eq!(v_hist.fast_beacon, blk1.block_entropy);
@@ -692,12 +712,27 @@ fn r2_tb_strong_beacon_sybil_frozen_window_weak_round_and_unbond_lock() {
     assert_eq!(sb1.min_contributors, 2);
 
     let pk_pin = chain.fast_consensus.pk.digest();
-    let mut weak_bundle = build_standalone_proof_bundle(&chain, &r1_key);
-    weak_bundle["beaconKind"] = json!("round");
-    weak_bundle["strongBeaconRound"] = json!(1);
-    weak_bundle["resolvedHeight"] = json!(sb1.resolved_height);
-    weak_bundle["resolvedTimestampUnixMs"] = json!(sb1.resolved_timestamp_unix_ms);
-    weak_bundle["strongBeaconHex"] = json!(hex::encode(*sb1.beacon_output));
+    let tip = chain.finalized_chain.last().unwrap();
+    let weak_env = BeaconProofEnvelope::Standalone(StandaloneBeaconProof {
+        beacon_kind: "round".into(),
+        chain_id: chain.chain_id.clone(),
+        height: sb1.resolved_height,
+        timestamp_unix_ms: sb1.resolved_timestamp_unix_ms,
+        fast_beacon: ByteArray::new([0u8; 32]),
+        strong_beacon_included: true,
+        latest_strong_beacon: Some(sb1.beacon_output),
+        strong_beacon_round: Some(1),
+        randao_reveal: None,
+        next_randao_commit: None,
+        strong_beacon: Some(sb1.clone()),
+        beacon_window_blocks: None,
+        beacon_window_slots: None,
+        threshold_entropy: false,
+        finality: StandaloneFinalityAnchor::from_chain_block(tip, &chain.fast_consensus.pk),
+        state_key: Some(ByteArray::new(r1_key)),
+        state_proof: Some(chain.v8_state_proof(&r1_key).unwrap()),
+    });
+    let weak_bundle = rta_core::wire_codec::to_json_value(&weak_env).unwrap();
     let weak_derive_err = verify_randomness_beacon_proof_json(
         &weak_bundle,
         Some(&pk_pin),

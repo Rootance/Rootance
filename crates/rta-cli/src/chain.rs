@@ -1,14 +1,43 @@
 use super::*;
 
-pub(super) fn status(base_url: &str) -> Result<(), String> {
+pub(super) fn status(args: &[String], base_url: &str) -> Result<(), String> {
+    let fmt = cli_wire_format(args)?;
+    if let Some(out) = get_opt_checked(args, "--out")? {
+        let resolved = resolve_output_wire_format(args, &out)?;
+        let cs = http_request(
+            "GET",
+            &format!("{}/chain/status", base_url),
+            None,
+            Some(resolved.content_type()),
+            &[],
+        )?;
+        if cs.status != 200 {
+            return Err(format!("status failed HTTP {}", cs.status));
+        }
+        fs::write(&out, &cs.body).map_err(|e| format!("write {out}: {e}"))?;
+        if resolved == WireFormat::Cbor {
+            println!(
+                "{}",
+                json!({"format": "application/cbor", "bytes": cs.body.len(), "out": out})
+            );
+            return Ok(());
+        }
+    }
+    let _ = fmt;
     let cs = http_request(
         "GET",
         &format!("{}/chain/status", base_url),
         None,
-        None,
+        Some("application/json"),
         &[],
     )?;
-    let ps = http_request("GET", &format!("{}/pki/status", base_url), None, None, &[])?;
+    let ps = http_request(
+        "GET",
+        &format!("{}/pki/status", base_url),
+        None,
+        Some("application/json"),
+        &[],
+    )?;
     let cv: Value = serde_json::from_slice(&cs.body).unwrap_or(json!({}));
     let pv: Value = serde_json::from_slice(&ps.body).unwrap_or(json!({}));
     println!(
@@ -26,8 +55,9 @@ pub(super) fn status(base_url: &str) -> Result<(), String> {
 }
 
 pub(super) fn faucet(args: &[String], base_url: &str) -> Result<(), String> {
-    let key_path = get_opt(args, "--key").ok_or("faucet requires --key <key.json>")?;
+    let key_path = get_opt(args, "--key").ok_or("faucet requires --key <key.json|cbor>")?;
     let kf = KeyFile::load(&key_path)?;
+    let fmt = cli_wire_format(args)?;
     let liquid = parse_qtn_to_uqtn(&get_opt(args, "--liquid").unwrap_or_else(|| "100".into()))?;
     let bond = parse_qtn_to_uqtn(&get_opt(args, "--bond").unwrap_or_else(|| "20".into()))?;
     let add_gas: u64 = get_opt(args, "--gas")
@@ -39,42 +69,48 @@ pub(super) fn faucet(args: &[String], base_url: &str) -> Result<(), String> {
         "GET",
         &format!("{}/chain/status", base_url),
         None,
-        None,
+        Some("application/json"),
         &[],
     )?;
     let st_v: Value = serde_json::from_slice(&st_r.body).map_err(|e| e.to_string())?;
-    let chain_id = st_v["chainId"]
+    let chain_id = st_v["chain_id"]
         .as_str()
+        .or_else(|| st_v["chainId"].as_str())
         .unwrap_or(DEFAULT_CHAIN_ID)
         .to_string();
     // Mandatory COSE_Sign1 Proof-of-Possession (only consulted when opening a NEW account;
     // existing accounts are topped up and their credentials are never modified).
     let pop = kf.sign_registration_pop(&chain_id, pq_lock)?;
-    let body = serde_json::to_vec(&json!({
-        "account_id": kf.account_id,
-        "derivation_nonce": kf.derivation_nonce,
-        "cred_id": kf.cred_id,
-        "alg": kf.alg,
-        "public_key_hex": kf.public_key_hex,
-        "pop_hex": hex::encode(pop),
-        "pq_lock": pq_lock,
-        "add_bond_uqtn": bond,
-        "add_liquid_uqtn": liquid,
-        "add_gas": add_gas,
-    }))
-    .unwrap();
+    let req_obj = FaucetHttpRequest {
+        account_id: kf.account_id.clone(),
+        derivation_nonce: Some(kf.derivation_nonce.clone()),
+        cred_id: Some(kf.cred_id.clone()),
+        alg: Some(kf.alg.clone()),
+        public_key: Some(kf.public_key.clone()),
+        pq_lock,
+        pop: Some(ByteBuf::from(pop)),
+        add_bond_uqtn: bond,
+        add_liquid_uqtn: liquid,
+        add_gas,
+    };
+    let body = fmt.encode(&req_obj)?;
+    let ct = fmt.content_type();
     let r = http_request(
         "POST",
         &format!("{}/chain/faucet", base_url),
-        Some("application/json"),
-        None,
+        Some(ct),
+        Some(ct),
         &body,
     )?;
-    println!("{}", String::from_utf8_lossy(&r.body));
     if r.status != 200 {
-        return Err(format!("faucet error HTTP {}", r.status));
+        return Err(format!(
+            "faucet error HTTP {}: {}",
+            r.status,
+            format_http_error_body(fmt, &r.body)
+        ));
     }
-    Ok(())
+    let view: ChainAccountView = fmt.decode(&r.body)?;
+    print_json_pretty(&view)
 }
 
 pub(super) fn account(args: &[String], base_url: &str) -> Result<(), String> {
@@ -83,54 +119,77 @@ pub(super) fn account(args: &[String], base_url: &str) -> Result<(), String> {
     } else if let Some(id) = get_opt(args, "--id") {
         parse_account_id(&id)?.to_base64url()
     } else {
-        return Err("account requires --key <key.json> or --id <22-b64url>".into());
+        return Err("account requires --key <key.json|cbor> or --id <22-b64url>".into());
+    };
+    let out = get_opt_checked(args, "--out")?;
+    let fmt = if let Some(ref p) = out {
+        resolve_output_wire_format(args, p)?
+    } else {
+        cli_wire_format(args)?
     };
     let r = http_request(
         "GET",
         &format!("{}/chain/account/{}", base_url, id_str),
         None,
-        None,
+        Some(fmt.content_type()),
         &[],
     )?;
-    println!("{}", String::from_utf8_lossy(&r.body));
     if r.status != 200 {
-        return Err(format!("account lookup failed HTTP {}", r.status));
+        return Err(format!(
+            "account lookup failed HTTP {}: {}",
+            r.status,
+            format_http_error_body(fmt, &r.body)
+        ));
     }
-    Ok(())
+    let view: ChainAccountView = fmt.decode(&r.body)?;
+    if let Some(ref p) = out {
+        fs::write(p, &r.body).map_err(|e| format!("write {p}: {e}"))?;
+    }
+    print_json_pretty(&view)
 }
 
 pub(super) fn blocks(args: &[String], base_url: &str) -> Result<(), String> {
     let from = get_opt(args, "--from").unwrap_or_else(|| "0".into());
     let limit = get_opt(args, "--limit").unwrap_or_else(|| "20".into());
+    let fmt = cli_wire_format(args)?;
     let r = http_request(
         "GET",
         &format!("{}/chain/blocks?from={}&limit={}", base_url, from, limit),
         None,
-        None,
+        Some(fmt.content_type()),
         &[],
     )?;
-    println!("{}", String::from_utf8_lossy(&r.body));
-    Ok(())
+    if r.status != 200 {
+        return Err(format!(
+            "blocks lookup failed HTTP {}: {}",
+            r.status,
+            format_http_error_body(fmt, &r.body)
+        ));
+    }
+    let page: ChainBlocksPage = fmt.decode(&r.body)?;
+    print_json_pretty(&page)
 }
 
-pub(super) fn audit_smt(base_url: &str) -> Result<(), String> {
+pub(super) fn audit_smt(args: &[String], base_url: &str) -> Result<(), String> {
+    let _ = cli_wire_format(args)?;
     let r = http_request(
         "GET",
         &format!("{}/chain/audit/smt", base_url),
         None,
-        None,
+        Some("application/json"),
         &[],
     )?;
     println!("{}", String::from_utf8_lossy(&r.body));
     Ok(())
 }
 
-pub(super) fn reserve_votes(base_url: &str) -> Result<(), String> {
+pub(super) fn reserve_votes(args: &[String], base_url: &str) -> Result<(), String> {
+    let _ = cli_wire_format(args)?;
     let r = http_request(
         "GET",
         &format!("{}/chain/reserve-votes", base_url),
         None,
-        None,
+        Some("application/json"),
         &[],
     )?;
     println!("{}", String::from_utf8_lossy(&r.body));
@@ -142,36 +201,43 @@ pub(super) fn reserve_votes(base_url: &str) -> Result<(), String> {
 
 pub(super) fn tx(args: &[String], base_url: &str) -> Result<(), String> {
     let sub = args.get(1).ok_or("tx requires a subcommand (see --help)")?;
-    let kp = get_opt(args, "--key").ok_or("tx requires --key <key.json>")?;
+    let kp = get_opt(args, "--key").ok_or("tx requires --key <key.json|cbor>")?;
     let kf = KeyFile::load(&kp)?;
-    let use_cbor = has_flag(args, "--cbor")
-        || matches!(sub.as_str(), "replenish-vetkd" | "submit-vetkd-dispute");
-    let (chain_id, nonce) = fetch_next_nonce(base_url, &kf.account_id)?;
+    let fmt = match cli_explicit_wire_format(args)? {
+        Some(f) => f,
+        None if matches!(sub.as_str(), "replenish-vetkd" | "submit-vetkd-dispute") => {
+            if let Some(p) = get_opt(args, "--file").or_else(|| get_opt(args, "--cbor-file")) {
+                WireFormat::from_path_extension(&p).unwrap_or(cli_wire_format(args)?)
+            } else {
+                cli_wire_format(args)?
+            }
+        }
+        None => cli_wire_format(args)?,
+    };
+    let (chain_id, nonce) = fetch_next_nonce_with_format(base_url, &kf.account_id, fmt)?;
     let payload = match sub.as_str() {
         "replenish-vetkd" => {
-            let file = get_opt_checked(args, "--cbor-file")?.ok_or("expected --cbor-file")?;
-            let raw = fs::read(file).map_err(|e| e.to_string())?;
-            let payload: SystemPrimitivePayload =
-                cbor2::from_slice(&raw).map_err(|e| e.to_string())?;
+            let file = get_opt_checked(args, "--file")?
+                .or(get_opt_checked(args, "--cbor-file")?)
+                .ok_or("expected --file <pool.json|cbor> (or --cbor-file)")?;
+            let (_, payload): (_, SystemPrimitivePayload) = read_canonical_wire_file(&file)?;
             if !matches!(
                 payload,
                 SystemPrimitivePayload::ReplenishVetKdPerturbationPool { .. }
-            ) || cbor2::to_canonical_vec(&payload).map_err(|e| e.to_string())? != raw
-            {
+            ) {
                 return Err("expected canonical ReplenishVetKdPerturbationPool".into());
             }
             payload
         }
         "submit-vetkd-dispute" => {
-            let file = get_opt_checked(args, "--cbor-file")?.ok_or("expected --cbor-file")?;
-            let raw = fs::read(file).map_err(|e| e.to_string())?;
-            let payload: SystemPrimitivePayload =
-                cbor2::from_slice(&raw).map_err(|e| e.to_string())?;
+            let file = get_opt_checked(args, "--file")?
+                .or(get_opt_checked(args, "--cbor-file")?)
+                .ok_or("expected --file <dispute.json|cbor> (or --cbor-file)")?;
+            let (_, payload): (_, SystemPrimitivePayload) = read_canonical_wire_file(&file)?;
             if !matches!(
                 payload,
                 SystemPrimitivePayload::SubmitVetKdDisputeProof { .. }
-            ) || cbor2::to_canonical_vec(&payload).map_err(|e| e.to_string())? != raw
-            {
+            ) {
                 return Err("expected canonical SubmitVetKdDisputeProof".into());
             }
             payload
@@ -196,7 +262,7 @@ pub(super) fn tx(args: &[String], base_url: &str) -> Result<(), String> {
                     "GET",
                     &format!("{}/chain/status", base_url),
                     None,
-                    None,
+                    Some("application/json"),
                     &[],
                 )?;
                 let st_v: Value = serde_json::from_slice(&st_r.body).map_err(|e| e.to_string())?;
@@ -208,11 +274,11 @@ pub(super) fn tx(args: &[String], base_url: &str) -> Result<(), String> {
                     "GET",
                     &format!("{}/chain/account/{}", base_url, kf.account_id),
                     None,
-                    None,
+                    Some(fmt.content_type()),
                     &[],
                 )?;
-                let ac_v: Value = serde_json::from_slice(&ac_r.body).map_err(|e| e.to_string())?;
-                let cur_gas = ac_v["totalGas"].as_u64().unwrap_or(0);
+                let ac_v: ChainAccountView = fmt.decode(&ac_r.body)?;
+                let cur_gas = ac_v.total_gas;
                 let total_units = if cur_gas >= 1 {
                     gas_amount
                 } else {
@@ -322,6 +388,6 @@ pub(super) fn tx(args: &[String], base_url: &str) -> Result<(), String> {
         }
         other => return Err(format!("unknown tx subcommand '{}'", other)),
     };
-    submit_signed_tx(base_url, &chain_id, nonce, &kf, payload, use_cbor)?;
+    submit_signed_tx_with_format(base_url, &chain_id, nonce, &kf, payload, fmt)?;
     Ok(())
 }

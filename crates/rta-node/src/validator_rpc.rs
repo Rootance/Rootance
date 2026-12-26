@@ -6,13 +6,15 @@
 //! [`StorageEngine`](crate::storage_engine::StorageEngine).
 
 use crate::consensus_node::{
-    query_archive_blocking, ArchiveRequest, ArchiveSender, FinalizedBlockInfo, ConsensusState,
+    query_archive_blocking, ArchiveRequest, ArchiveSender, ConsensusState, FinalizedBlockInfo,
+    SimplexBlock,
 };
 use crate::mldsa_scheme::{MlDsa65Certificate, MlDsa65PublicKey};
 use crate::storage_engine::{
-    AnchoredMmbProof, AnchoredMtcInclusionProof, AnchoredStateProof, CommitAnchor,
-    VerifiableStateProof, StoredBlockRecord,
+    AnchoredMmbProof, AnchoredMtcInclusionProof, AnchoredStateProof, StoredBlockRecord,
+    VerifiableStateProof,
 };
+use cbor2::Cbor;
 use commonware_codec::Decode;
 use rta_core::{
     account_id::AccountId,
@@ -25,7 +27,9 @@ use rta_core::{
         tsa_digest_state_key, BeaconNamespaceEntry, DecodedStateEntry,
     },
     time_util::unix_now_secs,
+    wire_codec::{ApiError, WireFormat},
 };
+use serde_bytes::{ByteArray, ByteBuf};
 use serde_json::json;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -386,6 +390,129 @@ pub(crate) fn write_json(
     write_http_response(stream, status, reason, "application/json", &body);
 }
 
+pub(crate) fn negotiate_wire_parts(
+    method: &str,
+    query: &str,
+    accept: &str,
+    content_type: &str,
+) -> Result<WireFormat, String> {
+    let q_fmt = parse_query_str(query, "format");
+    let acc = (!accept.trim().is_empty()).then_some(accept);
+    let ct = (!content_type.trim().is_empty()).then_some(content_type);
+    WireFormat::negotiate_http(method, q_fmt, acc, ct)
+}
+
+pub(crate) fn negotiate_wire(req: &SimpleHttpRequest) -> Result<WireFormat, String> {
+    negotiate_wire_parts(&req.method, &req.query, &req.accept, &req.content_type)
+}
+
+/// Negotiates response [`WireFormat`] for internal binary framing routes (`/rpc/threshold/proofs/*`,
+/// `/rpc/threshold/finality/*`), defaulting to [`WireFormat::Cbor`] when `Accept` and `?format=`
+/// are omitted while honoring explicit `Accept: application/json` or `?format=json`.
+pub(crate) fn negotiate_binary_default_wire(req: &SimpleHttpRequest) -> Result<WireFormat, String> {
+    let q_fmt = parse_query_str(&req.query, "format");
+    let acc = (!req.accept.trim().is_empty()).then_some(req.accept.as_str());
+    WireFormat::negotiate_http_with_default("GET", q_fmt, acc, None, WireFormat::Cbor)
+}
+
+pub(crate) fn negotiate_or_406(
+    stream: &mut TcpStream,
+    req: &SimpleHttpRequest,
+) -> Option<WireFormat> {
+    match negotiate_wire(req) {
+        Ok(fmt) => Some(fmt),
+        Err(e) => {
+            let fallback =
+                WireFormat::from_content_type(&req.content_type).unwrap_or(WireFormat::Json);
+            write_wire_error(stream, fallback, 406, "Not Acceptable", e);
+            None
+        }
+    }
+}
+
+pub(crate) fn request_wire_or_415(
+    stream: &mut TcpStream,
+    req: &SimpleHttpRequest,
+    resp_fmt: WireFormat,
+) -> Option<WireFormat> {
+    match WireFormat::from_content_type(&req.content_type) {
+        Ok(fmt) => Some(fmt),
+        Err(e) => {
+            write_wire_error(stream, resp_fmt, 415, "Unsupported Media Type", e);
+            None
+        }
+    }
+}
+
+pub(crate) fn write_wire<T: serde::Serialize>(
+    stream: &mut TcpStream,
+    fmt: WireFormat,
+    status: u16,
+    reason: &str,
+    val: &T,
+) {
+    write_wire_with_headers(stream, fmt, status, reason, None, None, val);
+}
+
+pub(crate) fn write_wire_with_cache<T: serde::Serialize>(
+    stream: &mut TcpStream,
+    fmt: WireFormat,
+    status: u16,
+    reason: &str,
+    cache_control: Option<&str>,
+    val: &T,
+) {
+    write_wire_with_headers(stream, fmt, status, reason, cache_control, None, val);
+}
+
+pub(crate) fn write_wire_with_headers<T: serde::Serialize>(
+    stream: &mut TcpStream,
+    fmt: WireFormat,
+    status: u16,
+    reason: &str,
+    cache_control: Option<&str>,
+    retry_after: Option<&str>,
+    val: &T,
+) {
+    match fmt.encode(val) {
+        Ok(body) => write_http_response_with_headers(
+            stream,
+            status,
+            reason,
+            fmt.content_type(),
+            cache_control,
+            retry_after,
+            &body,
+        ),
+        Err(e) => {
+            let err = ApiError::new(format!("wire serialization failed: {e}"));
+            let body = fmt
+                .encode(&err)
+                .unwrap_or_else(|_| b"{\"error\":\"wire serialization failed\"}".to_vec());
+            write_http_response_with_headers(
+                stream,
+                500,
+                "Internal Server Error",
+                fmt.content_type(),
+                Some("no-store"),
+                None,
+                &body,
+            );
+        }
+    }
+}
+
+pub(crate) fn write_wire_error(
+    stream: &mut TcpStream,
+    fmt: WireFormat,
+    status: u16,
+    reason: &str,
+    error: impl Into<String>,
+) {
+    let payload = ApiError::new(error);
+    write_wire_with_headers(stream, fmt, status, reason, Some("no-store"), None, &payload);
+}
+
 /// Running handle for a background `rta-validator` HTTP RPC server.
 pub struct ValidatorRpcHandle {
     pub local_addr: SocketAddr,
@@ -620,28 +747,190 @@ pub fn spawn_validator_rpc_server(
     })
 }
 
-/// `/rpc/block/{height}` response body. The Simplex block's expected `V8` roots and entropy are
-/// the ones every validator re-derived when it verified the block.
-fn finalized_block_json(info: &FinalizedBlockInfo) -> serde_json::Value {
+/// Isomorphic `/rpc/block/{height}` (`/chain/block/{height}`) response.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct SimplexBlockResponse {
+    #[cbor(key = 1)]
+    pub height: u64,
+    #[cbor(key = 2)]
+    pub epoch: u64,
+    #[cbor(key = 3)]
+    pub view: u64,
+    #[cbor(key = 4)]
+    pub digest: ByteArray<32>,
+    #[cbor(key = 5)]
+    pub certified_digest: ByteArray<32>,
+    #[cbor(key = 6)]
+    pub block_state_root: ByteArray<32>,
+    #[cbor(key = 7)]
+    pub header_hash: ByteArray<32>,
+    #[cbor(key = 8)]
+    pub block_entropy: ByteArray<32>,
+    #[cbor(key = 9)]
+    pub timestamp_unix_ms: u64,
+    #[cbor(key = 10)]
+    pub tx_count: usize,
+    #[cbor(key = 11)]
+    pub certificate_signers: usize,
+    #[cbor(key = 12)]
+    pub certificate: ByteBuf,
+    #[cbor(key = 13)]
+    pub simplex_block: SimplexBlock,
+}
+
+fn finalized_block_response(info: &FinalizedBlockInfo) -> SimplexBlockResponse {
     let b = &info.simplex_block;
-    let simplex_block_cbor_hex = cbor2::to_canonical_vec(b)
-        .map(hex::encode)
-        .unwrap_or_default();
-    json!({
-        "height": b.height,
-        "epoch": b.epoch,
-        "view": b.view,
-        "digest_hex": hex::encode(info.digest.as_ref()),
-        "certified_digest_hex": hex::encode(info.certified_digest.as_ref()),
-        "block_state_root_hex": hex::encode(*b.expected_block_state_root),
-        "header_hash_hex": hex::encode(*b.expected_header_hash),
-        "block_entropy_hex": hex::encode(*b.block_entropy),
-        "timestamp_unix_ms": b.timestamp_unix_ms,
-        "tx_count": info.tx_count,
-        "certificate_signers": info.certificate_signers,
-        "certificate_hex": hex::encode(&info.encoded_certificate),
-        "simplex_block_cbor_hex": simplex_block_cbor_hex,
-    })
+    let digest: [u8; 32] = info.digest.as_ref().try_into().unwrap_or([0u8; 32]);
+    let cert_digest: [u8; 32] = info
+        .certified_digest
+        .as_ref()
+        .try_into()
+        .unwrap_or([0u8; 32]);
+    SimplexBlockResponse {
+        height: b.height,
+        epoch: b.epoch,
+        view: b.view,
+        digest: ByteArray::new(digest),
+        certified_digest: ByteArray::new(cert_digest),
+        block_state_root: b.expected_block_state_root,
+        header_hash: b.expected_header_hash,
+        block_entropy: b.block_entropy,
+        timestamp_unix_ms: b.timestamp_unix_ms,
+        tx_count: info.tx_count,
+        certificate_signers: info.certificate_signers,
+        certificate: ByteBuf::from(info.encoded_certificate.clone()),
+        simplex_block: b.clone(),
+    }
+}
+
+/// Isomorphic `/rpc/mmb/block/{leaf_idx}/proof` (`/chain/mmb/block/{leaf_idx}/proof`) response.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct AnchoredBlockMmbProofResponse {
+    #[cbor(key = 1)]
+    pub leaf_idx: u64,
+    #[cbor(key = 2)]
+    pub height: u64,
+    #[cbor(key = 3)]
+    pub tree_size: u64,
+    #[cbor(key = 4)]
+    pub anchored_to_header_root: bool,
+    #[cbor(key = 5)]
+    pub block_mmb_root: ByteArray<32>,
+    #[cbor(key = 6)]
+    pub post_commit_block_mmb_root: ByteArray<32>,
+    #[cbor(key = 7)]
+    pub proof: ByteBuf,
+    #[cbor(key = 8)]
+    pub anchor_height: u64,
+    #[cbor(key = 9)]
+    pub header_hash: ByteArray<32>,
+    #[cbor(key = 10)]
+    pub simplex_digest: ByteArray<32>,
+    #[cbor(key = 11)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_summary: Option<rta_core::block::FinalizedBlockSummary>,
+    #[cbor(key = 12)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certified_digest: Option<ByteArray<32>>,
+    #[cbor(key = 13)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<ByteBuf>,
+    #[cbor(key = 14)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simplex_block: Option<SimplexBlock>,
+}
+
+/// Historical generation log entry inside [`HistoricalMtcGenerationBindingView`].
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct HistoricalMtcLogView {
+    #[cbor(key = 1)]
+    pub log_number: u16,
+    #[cbor(key = 2)]
+    pub tree_size: u64,
+    #[cbor(key = 3)]
+    pub root_hash: ByteArray<32>,
+}
+
+/// Retired log range inside [`HistoricalMtcGenerationBindingView`].
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct RetiredMtcRangeView {
+    #[cbor(key = 1)]
+    pub start_inclusive: u64,
+    #[cbor(key = 2)]
+    pub end_inclusive: u64,
+}
+
+/// Isomorphic historical MTC generation binding inside [`AnchoredMtcInclusionProofResponse`].
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct HistoricalMtcGenerationBindingView {
+    #[cbor(key = 1)]
+    pub current_track_log_number: u16,
+    #[cbor(key = 2)]
+    pub current_track_tree_size: u64,
+    #[cbor(key = 3)]
+    pub current_track_root_hash: ByteArray<32>,
+    #[cbor(key = 4)]
+    pub track_a_historical_logs: Vec<HistoricalMtcLogView>,
+    #[cbor(key = 5)]
+    pub track_a_retired_ranges: Vec<RetiredMtcRangeView>,
+    #[cbor(key = 6)]
+    pub track_b_historical_logs: Vec<HistoricalMtcLogView>,
+    #[cbor(key = 7)]
+    pub track_b_retired_ranges: Vec<RetiredMtcRangeView>,
+}
+
+/// Isomorphic `/rpc/mmb/ct/{leaf_idx}/proof` (`/chain/mmb/ct/{leaf_idx}/proof`) response.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct AnchoredMtcInclusionProofResponse {
+    #[cbor(key = 1)]
+    pub pen: u64,
+    #[cbor(key = 2)]
+    pub track: String,
+    #[cbor(key = 3)]
+    pub log_number: u16,
+    #[cbor(key = 4)]
+    pub leaf_idx: u64,
+    #[cbor(key = 5)]
+    pub tree_size: u64,
+    #[cbor(key = 6)]
+    pub track_root_hash: ByteArray<32>,
+    #[cbor(key = 7)]
+    pub sibling_track_log_number: u16,
+    #[cbor(key = 8)]
+    pub sibling_track_tree_size: u64,
+    #[cbor(key = 9)]
+    pub sibling_track_root_hash: ByteArray<32>,
+    #[cbor(key = 10)]
+    pub historical_generations_digest: ByteArray<32>,
+    #[cbor(key = 11)]
+    pub encoded_entry: ByteBuf,
+    #[cbor(key = 12)]
+    pub inclusion_proof: ByteBuf,
+    #[cbor(key = 13)]
+    pub anchored_to_header_root: bool,
+    #[cbor(key = 14)]
+    pub ct_mmb_root: ByteArray<32>,
+    #[cbor(key = 15)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub historical_binding: Option<HistoricalMtcGenerationBindingView>,
+    #[cbor(key = 16)]
+    pub anchor_height: u64,
+    #[cbor(key = 17)]
+    pub header_hash: ByteArray<32>,
+    #[cbor(key = 18)]
+    pub simplex_digest: ByteArray<32>,
+    #[cbor(key = 19)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_summary: Option<rta_core::block::FinalizedBlockSummary>,
+    #[cbor(key = 20)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certified_digest: Option<ByteArray<32>>,
+    #[cbor(key = 21)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<ByteBuf>,
+    #[cbor(key = 22)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simplex_block: Option<SimplexBlock>,
 }
 
 fn parse_hex_32(hex_str: &str, label: &str) -> Result<[u8; 32], String> {
@@ -690,11 +979,6 @@ fn parse_query_u64(query: &str, key: &str) -> Result<Option<u64>, String> {
     Ok(None)
 }
 
-fn wants_cbor(req: &SimpleHttpRequest) -> bool {
-    parse_query_str(&req.query, "format") == Some("cbor")
-        || req.accept.to_ascii_lowercase().contains("application/cbor")
-}
-
 fn wants_omit_pks(req: &SimpleHttpRequest) -> bool {
     matches!(
         parse_query_str(&req.query, "omit_pks"),
@@ -702,46 +986,36 @@ fn wants_omit_pks(req: &SimpleHttpRequest) -> bool {
     )
 }
 
-fn attach_anchor_and_cert_fields(
-    body: &mut serde_json::Value,
-    anchor: &CommitAnchor,
+fn decode_anchor_block_record(
     block_record: Option<&StoredBlockRecord>,
+) -> (
+    Option<rta_core::block::FinalizedBlockSummary>,
+    Option<ByteArray<32>>,
+    Option<ByteBuf>,
+    Option<SimplexBlock>,
 ) {
-    body["proof_format"] = json!("qmdb-current-v8");
-    body["anchor_height"] = json!(anchor.height);
-    body["header_hash_hex"] = json!(hex::encode(*anchor.header_hash));
-    body["simplex_digest_hex"] = json!(hex::encode(*anchor.simplex_digest));
-    if let Some(rec) = block_record {
-        let summary_json = json!({
-            "height": rec.summary.height,
-            "header_hash_hex": rec.summary.header_hash_hex,
-            "block_state_root_hex": rec.summary.block_state_root_hex,
-            "state_root_hex": rec.summary.state_root_hex,
-            "block_mmb_root_hex": rec.summary.block_mmb_root_hex,
-            "ct_mmb_root_hex": rec.summary.ct_mmb_root_hex,
-            "timestamp_unix_ms": rec.summary.timestamp_unix_ms,
-            "tx_count": rec.summary.tx_count,
-        });
-        body["block_summary"] = summary_json;
-        body["certified_digest_hex"] = json!(hex::encode(*rec.certified_digest));
-        body["certificate_hex"] = json!(hex::encode(rec.simplex_finality_cert.as_slice()));
-        body["simplex_block_cbor_hex"] = json!(hex::encode(rec.simplex_block.as_slice()));
-    }
+    let Some(rec) = block_record else {
+        return (None, None, None, None);
+    };
+    let decoded_sb = cbor2::from_slice::<SimplexBlock>(rec.simplex_block.as_slice()).ok();
+    (
+        Some(rec.summary.clone()),
+        Some(rec.certified_digest),
+        Some(rec.simplex_finality_cert.clone()),
+        decoded_sb,
+    )
 }
 
-/// Serve state and account proofs from the same committed height as the QMDB root.
-fn write_state_proof(
-    stream: &mut TcpStream,
+/// Builds an isomorphic [`rta_core::light_client::StateProofEnvelope::Simplex`] from an
+/// [`AnchoredStateProof`] at the exact committed height of the QMDB root.
+fn build_simplex_state_proof_envelope(
     req: &SimpleHttpRequest,
     state: &Arc<Mutex<ConsensusState>>,
     archive: Option<&ArchiveSender>,
     anchored: &AnchoredStateProof,
-    decorate: impl FnOnce(&mut serde_json::Value),
-) {
-    let known = match parse_query_u64(&req.query, "known_landmark") {
-        Ok(v) => v,
-        Err(e) => return write_json(stream, 400, "Bad Request", json!({"error":e})),
-    };
+) -> Result<rta_core::light_client::StateProofEnvelope, (u16, &'static str, String)> {
+    let known = parse_query_u64(&req.query, "known_landmark")
+        .map_err(|e| (400, "Bad Request", e))?;
     let omit = wants_omit_pks(req);
     let Some((header, auth)) =
         build_simplex_header_and_auth(state, archive, anchored.anchor.height, known, omit, true)
@@ -751,116 +1025,20 @@ fn write_state_proof(
                     && h.simplex_digest() == *anchored.anchor.simplex_digest
             })
     else {
-        return write_json(
-            stream,
+        return Err((
             503,
             "Service Unavailable",
-            json!({"error":"state finality unavailable"}),
-        );
+            "state finality unavailable".to_string(),
+        ));
     };
-    if wants_cbor(req) {
-        let result = cbor2::to_canonical_vec(&anchored.proof).and_then(|bytes| {
-            cbor2::to_canonical_vec(&rta_core::light_client::SimplexStateProofCbor {
-                state_key: serde_bytes::ByteArray::new(anchored.state_key),
-                verifiable_proof_cbor: bytes.into(),
-                target_header: header,
-                auth,
-            })
-        });
-        return match result {
-            Ok(bytes) => write_http_response(stream, 200, "OK", "application/cbor", &bytes),
-            Err(e) => write_json(
-                stream,
-                500,
-                "Internal Server Error",
-                json!({"error":e.to_string()}),
-            ),
-        };
-    }
-    let mut body = serialize_anchored_state_proof_json(anchored);
-    decorate(&mut body);
-    if !attach_simplex_auth(&mut body, header, auth, !omit && known.is_none(), true) {
-        return write_json(
-            stream,
-            500,
-            "Internal Server Error",
-            json!({"error":"encode state finality"}),
-        );
-    }
-    write_json(stream, 200, "OK", body);
-}
-
-/// Attaches portable `simplex-mldsa65` (`RFC-004` §3.1 & §4.2) offline verification fields:
-/// sorted validator `ML-DSA-65` public keys, `~460 B` `SimplexHeader` CBOR, optional `< 1.1 KB`
-/// RFC 9162 `L1HeaderTiledLog` [`rta_core::block::SimplexAncestryProof`] (replacing multi-block
-/// `ancestorChainCborHex`), and decoded `(signerIndex, signatureHex)` quorum signatures.
-fn attach_portable_simplex_proof_fields(
-    body: &mut serde_json::Value,
-    header: rta_core::block::SimplexHeader,
-    auth: rta_core::light_client::SimplexProofAuthCbor,
-) -> bool {
-    if !matches!(auth, rta_core::light_client::SimplexProofAuthCbor::Mldsa65 { .. }) {
-        return false;
-    }
-    attach_simplex_auth(body, header, auth, false, false)
-}
-
-fn attach_simplex_auth(
-    body: &mut serde_json::Value,
-    header: rta_core::block::SimplexHeader,
-    auth: rta_core::light_client::SimplexProofAuthCbor,
-    legacy_block: bool,
-    state_proof: bool,
-) -> bool {
-    use rta_core::light_client::SimplexProofAuthCbor;
-    let Ok(target_hdr_cbor) = cbor2::to_canonical_vec(&header) else {
-        return false;
-    };
-    body["chainId"] = json!(header.chain_id);
-    body["simplexHeaderCborHex"] = json!(hex::encode(target_hdr_cbor));
-    let is_qc = matches!(auth, SimplexProofAuthCbor::Mldsa65 { .. });
-    if !legacy_block || !is_qc {
-        if let Some(fields) = body.as_object_mut() {
-            fields.remove("simplex_block_cbor_hex");
-            fields.remove("certificate_hex");
-        }
-    }
-    if state_proof || !is_qc {
-        let Ok(bytes) = cbor2::to_canonical_vec(&auth) else {
-            return false;
-        };
-        body["simplexAuthCborHex"] = json!(hex::encode(bytes));
-    }
-    let SimplexProofAuthCbor::Mldsa65 {
-        validator_set_digest,
-        validator_pks,
-        ancestry_proof,
-        signatures,
-    } = auth
-    else {
-        body["proofFormat"] = json!(if matches!(auth, SimplexProofAuthCbor::Landmark { .. }) {
-            "simplex-landmark"
-        } else {
-            "simplex-stark"
-        });
-        return true;
-    };
-    let pk_hexes: Vec<String> = validator_pks.iter().map(hex::encode).collect();
-    let sig_entries: Vec<_> = signatures
-        .into_iter()
-        .map(|(idx, sig)| json!({ "signerIndex": idx, "signatureHex": hex::encode(sig) }))
-        .collect();
-    body["proofFormat"] = json!("simplex-mldsa65");
-    body["validatorPublicKeysHex"] = json!(pk_hexes);
-    body["consensusPkDigestHex"] = json!(hex::encode(*validator_set_digest));
-    if let Some(anc) = ancestry_proof {
-        let Ok(anc_cbor) = cbor2::to_canonical_vec(&anc) else {
-            return false;
-        };
-        body["ancestryProofCborHex"] = json!(hex::encode(anc_cbor));
-    }
-    body["certificateSignatures"] = json!(sig_entries);
-    true
+    Ok(rta_core::light_client::StateProofEnvelope::Simplex(
+        rta_core::light_client::SimplexStateProof {
+            state_key: ByteArray::new(anchored.state_key),
+            proof: anchored.proof.to_qmdb_proof(),
+            target_header: header,
+            auth,
+        },
+    ))
 }
 
 /// Builds a binary CBOR `(SimplexHeader, SimplexProofAuthCbor)` pair (`RFC-004` §4.2):
@@ -1105,91 +1283,103 @@ fn simplex_proof_parts(
     Some((target_header, auth, info))
 }
 
-fn serialize_anchored_state_proof_json(anchored: &AnchoredStateProof) -> serde_json::Value {
-    let proof_cbor_hex = cbor2::to_canonical_vec(&anchored.proof)
-        .map(hex::encode)
-        .unwrap_or_default();
-    let mut body = match &anchored.proof {
-        VerifiableStateProof::Inclusion {
-            encoded_value,
-            proof_bytes,
-        } => json!({
-            "kind": "inclusion",
-            "state_key_hex": hex::encode(anchored.state_key),
-            "state_root_hex": hex::encode(*anchored.anchor.state_root),
-            "encoded_value_hex": hex::encode(encoded_value.as_slice()),
-            "raw_proof_hex": hex::encode(proof_bytes.as_slice()),
-            "verifiable_proof_cbor_hex": proof_cbor_hex,
-        }),
-        VerifiableStateProof::Exclusion { proof_bytes } => json!({
-            "kind": "exclusion",
-            "state_key_hex": hex::encode(anchored.state_key),
-            "state_root_hex": hex::encode(*anchored.anchor.state_root),
-            "raw_proof_hex": hex::encode(proof_bytes.as_slice()),
-            "verifiable_proof_cbor_hex": proof_cbor_hex,
-        }),
-    };
-    attach_anchor_and_cert_fields(&mut body, &anchored.anchor, anchored.block_record.as_ref());
-    body
-}
-
-fn serialize_anchored_mmb_proof_json(anchored: &AnchoredMmbProof) -> serde_json::Value {
+fn build_anchored_mmb_proof_response(anchored: &AnchoredMmbProof) -> AnchoredBlockMmbProofResponse {
     let tree_size = if anchored.anchored_to_header_root {
         anchored.anchor.block_mmb_leaves.saturating_sub(1)
     } else {
         anchored.anchor.block_mmb_leaves
     };
-    let mut body = json!({
-        "leaf_idx": anchored.leaf_idx,
-        "height": anchored.leaf_idx + 1,
-        "tree_size": tree_size,
-        "anchored_to_header_root": anchored.anchored_to_header_root,
-        "block_mmb_root_hex": hex::encode(anchored.root),
-        "post_commit_block_mmb_root_hex": hex::encode(*anchored.anchor.block_mmb_root),
-        "proof_hex": hex::encode(&anchored.proof_bytes),
-    });
-    attach_anchor_and_cert_fields(&mut body, &anchored.anchor, anchored.block_record.as_ref());
-    body
+    let root_arr: [u8; 32] = anchored.root.as_ref().try_into().unwrap_or([0u8; 32]);
+    let (block_summary, certified_digest, certificate, simplex_block) =
+        decode_anchor_block_record(anchored.block_record.as_ref());
+    AnchoredBlockMmbProofResponse {
+        leaf_idx: anchored.leaf_idx,
+        height: anchored.leaf_idx + 1,
+        tree_size,
+        anchored_to_header_root: anchored.anchored_to_header_root,
+        block_mmb_root: ByteArray::new(root_arr),
+        post_commit_block_mmb_root: anchored.anchor.block_mmb_root,
+        proof: ByteBuf::from(anchored.proof_bytes.clone()),
+        anchor_height: anchored.anchor.height,
+        header_hash: anchored.anchor.header_hash,
+        simplex_digest: anchored.anchor.simplex_digest,
+        block_summary,
+        certified_digest,
+        certificate,
+        simplex_block,
+    }
 }
 
-fn serialize_anchored_mtc_proof_json(anchored: &AnchoredMtcInclusionProof) -> serde_json::Value {
-    let mut body = json!({
-        "pen": anchored.pen,
-        "track": anchored.track.slug(),
-        "log_number": anchored.log_number,
-        "leaf_idx": anchored.leaf_idx,
-        "tree_size": anchored.tree_size,
-        "track_root_hash_hex": hex::encode(anchored.track_root_hash),
-        "sibling_track_log_number": anchored.sibling_track_log_number,
-        "sibling_track_tree_size": anchored.sibling_track_tree_size,
-        "sibling_track_root_hash_hex": hex::encode(anchored.sibling_track_root_hash),
-        "historical_generations_digest_hex": hex::encode(anchored.historical_generations_digest),
-        "encoded_entry_hex": hex::encode(&anchored.encoded_entry),
-        "inclusion_proof_hex": hex::encode(&anchored.inclusion_proof),
-        "anchored_to_header_root": true,
-        "ct_mmb_root_hex": hex::encode(*anchored.anchor.ct_mmb_root),
+fn build_anchored_mtc_proof_response(
+    anchored: &AnchoredMtcInclusionProof,
+) -> AnchoredMtcInclusionProofResponse {
+    let historical_binding = anchored.historical_binding.as_ref().map(|hb| {
+        HistoricalMtcGenerationBindingView {
+            current_track_log_number: hb.current_track_log_number,
+            current_track_tree_size: hb.current_track_tree_size,
+            current_track_root_hash: ByteArray::new(hb.current_track_root_hash),
+            track_a_historical_logs: hb
+                .track_a_historical_logs
+                .iter()
+                .map(|&(no, sz, r)| HistoricalMtcLogView {
+                    log_number: no,
+                    tree_size: sz,
+                    root_hash: ByteArray::new(r),
+                })
+                .collect(),
+            track_a_retired_ranges: hb
+                .track_a_retired_ranges
+                .iter()
+                .map(|&(s, e)| RetiredMtcRangeView {
+                    start_inclusive: s,
+                    end_inclusive: e,
+                })
+                .collect(),
+            track_b_historical_logs: hb
+                .track_b_historical_logs
+                .iter()
+                .map(|&(no, sz, r)| HistoricalMtcLogView {
+                    log_number: no,
+                    tree_size: sz,
+                    root_hash: ByteArray::new(r),
+                })
+                .collect(),
+            track_b_retired_ranges: hb
+                .track_b_retired_ranges
+                .iter()
+                .map(|&(s, e)| RetiredMtcRangeView {
+                    start_inclusive: s,
+                    end_inclusive: e,
+                })
+                .collect(),
+        }
     });
-    if let Some(ref hb) = anchored.historical_binding {
-        body["historical_binding"] = json!({
-            "current_track_log_number": hb.current_track_log_number,
-            "current_track_tree_size": hb.current_track_tree_size,
-            "current_track_root_hash_hex": hex::encode(hb.current_track_root_hash),
-            "track_a_historical_logs": hb.track_a_historical_logs.iter().map(|(no, sz, r)| {
-                json!({ "log_number": no, "tree_size": sz, "root_hash_hex": hex::encode(r) })
-            }).collect::<Vec<_>>(),
-            "track_a_retired_ranges": hb.track_a_retired_ranges.iter().map(|(s, e)| {
-                json!({ "start_inclusive": s, "end_inclusive": e })
-            }).collect::<Vec<_>>(),
-            "track_b_historical_logs": hb.track_b_historical_logs.iter().map(|(no, sz, r)| {
-                json!({ "log_number": no, "tree_size": sz, "root_hash_hex": hex::encode(r) })
-            }).collect::<Vec<_>>(),
-            "track_b_retired_ranges": hb.track_b_retired_ranges.iter().map(|(s, e)| {
-                json!({ "start_inclusive": s, "end_inclusive": e })
-            }).collect::<Vec<_>>(),
-        });
+    let (block_summary, certified_digest, certificate, simplex_block) =
+        decode_anchor_block_record(anchored.block_record.as_ref());
+    AnchoredMtcInclusionProofResponse {
+        pen: anchored.pen,
+        track: anchored.track.slug().to_string(),
+        log_number: anchored.log_number,
+        leaf_idx: anchored.leaf_idx,
+        tree_size: anchored.tree_size,
+        track_root_hash: ByteArray::new(anchored.track_root_hash),
+        sibling_track_log_number: anchored.sibling_track_log_number,
+        sibling_track_tree_size: anchored.sibling_track_tree_size,
+        sibling_track_root_hash: ByteArray::new(anchored.sibling_track_root_hash),
+        historical_generations_digest: ByteArray::new(anchored.historical_generations_digest),
+        encoded_entry: ByteBuf::from(anchored.encoded_entry.clone()),
+        inclusion_proof: ByteBuf::from(anchored.inclusion_proof.clone()),
+        anchored_to_header_root: true,
+        ct_mmb_root: anchored.anchor.ct_mmb_root,
+        historical_binding,
+        anchor_height: anchored.anchor.height,
+        header_hash: anchored.anchor.header_hash,
+        simplex_digest: anchored.anchor.simplex_digest,
+        block_summary,
+        certified_digest,
+        certificate,
+        simplex_block,
     }
-    attach_anchor_and_cert_fields(&mut body, &anchored.anchor, anchored.block_record.as_ref());
-    body
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1205,75 +1395,85 @@ fn handle_validator_rpc_connection(
     app_anchors: &state_proofs::TipAppAnchorCache,
 ) {
     if !rpc_ready.load(Ordering::Acquire) {
+        let Some(fmt) = negotiate_or_406(stream, &req) else {
+            return;
+        };
         if req.method == "GET" && req.path == "/health" {
-            write_json(
+            write_wire(
                 stream,
+                fmt,
                 503,
                 "Service Unavailable",
-                json!({
+                &json!({
                     "status": "recovering_storage",
                     "role": "rta-validator",
                     "version": env!("CARGO_PKG_VERSION"),
                 }),
             );
         } else {
-            let body = serde_json::to_vec(&json!({
-                "error": "VALIDATOR_STORAGE_RECOVERING: cold-boot storage recovery in progress"
-            }))
-            .unwrap_or_default();
-            write_http_response_with_headers(
+            let err = ApiError::new(
+                "VALIDATOR_STORAGE_RECOVERING: cold-boot storage recovery in progress",
+            );
+            write_wire_with_headers(
                 stream,
+                fmt,
                 503,
                 "Service Unavailable",
-                "application/json",
-                None,
+                Some("no-store"),
                 Some("1"),
-                &body,
+                &err,
             );
         }
         return;
     }
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => {
-            write_json(
-                stream,
-                200,
-                "OK",
-                json!({
-                    "status": "ok",
-                    "role": "rta-validator",
-                    "version": env!("CARGO_PKG_VERSION"),
-                }),
-            );
+            if let Some(fmt) = negotiate_or_406(stream, &req) {
+                write_wire(
+                    stream,
+                    fmt,
+                    200,
+                    "OK",
+                    &json!({
+                        "status": "ok",
+                        "role": "rta-validator",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }),
+                );
+            }
         }
-        ("GET", "/rpc/status") => status::summary(stream, state, validator_pk_hex),
-        ("GET", "/rpc/finalized") => status::finalized(stream, state),
+        ("GET", "/rpc/status") => status::summary(stream, &req, state, validator_pk_hex),
+        ("GET", "/rpc/finalized") => status::finalized(stream, &req, state),
         ("GET", p) if p.starts_with("/rpc/account/") && p.ends_with("/proof") => {
             state_proofs::account_proof(stream, &req, state, archive, p)
         }
         ("GET", p) if p.starts_with("/rpc/account/") => {
-            state_proofs::account(stream, auth_handle, p)
+            state_proofs::account(stream, &req, auth_handle, p)
         }
         ("GET", p) if p.starts_with("/rpc/cert/") && p.ends_with("/proof") => {
             state_proofs::certificate(stream, &req, state, archive, p)
         }
         ("GET", "/rpc/threshold/pending") => {
-            let body = state.lock().unwrap().pending_threshold_orders_summary();
-            write_json(stream, 200, "OK", body);
+            if let Some(fmt) = negotiate_or_406(stream, &req) {
+                let body = state.lock().unwrap().pending_threshold_orders_summary();
+                write_wire(stream, fmt, 200, "OK", &body);
+            }
         }
         ("GET", "/rpc/beacon/status") => {
-            let body = state.lock().unwrap().beacon_status_summary();
-            write_json(stream, 200, "OK", body);
+            if let Some(fmt) = negotiate_or_406(stream, &req) {
+                let body = state.lock().unwrap().beacon_status_summary();
+                write_wire(stream, fmt, 200, "OK", &body);
+            }
         }
         ("POST", "/rpc/beacon/op") => threshold::beacon_op(stream, &req, state),
         ("GET", p) if p.starts_with("/rpc/threshold/proofs/") => {
             threshold::proofs(stream, &req, state, archive, p)
         }
         ("GET", p) if p.starts_with("/rpc/threshold/finality/") => {
-            threshold::finality(stream, state, p)
+            threshold::finality(stream, &req, state, p)
         }
         ("GET", p) if p.starts_with("/rpc/threshold/") => {
-            threshold::order_status(stream, archive, p)
+            threshold::order_status(stream, &req, state, archive, p)
         }
         ("GET", "/rpc/validators" | "/chain/validators") => status::validators(stream, &req, state),
         ("GET", p) if p.starts_with("/rpc/tlog/") || p.starts_with("/chain/tlog/") => {
@@ -1293,7 +1493,7 @@ fn handle_validator_rpc_connection(
             state_proofs::state_proof(stream, &req, state, archive, p)
         }
         ("GET", p) if p.starts_with("/rpc/mmb/block/") && p.ends_with("/proof") => {
-            state_proofs::block_mmb(stream, archive, p)
+            state_proofs::block_mmb(stream, &req, archive, p)
         }
         ("GET", p) if p.starts_with("/rpc/mtc/") || p.starts_with("/mtc/") => {
             mtc::resource(stream, &req, archive, p)
@@ -1311,9 +1511,9 @@ fn handle_validator_rpc_connection(
             transactions::inclusion_proof(stream, &req, state, archive, p)
         }
         ("GET", p) if p.starts_with("/rpc/block/") => {
-            transactions::block(stream, state, archive, p)
+            transactions::block(stream, &req, state, archive, p)
         }
-        ("POST", "/rpc/threshold/order") => threshold::submit_order(stream, &req, state),
+        ("POST", "/rpc/threshold/order") => threshold::submit_order(stream, &req, state, archive),
         ("POST", "/rpc/threshold") => threshold::submit_command(stream, &req, state),
         ("POST", "/rpc/threshold/head") => threshold::head(stream, &req, state),
         ("POST", "/rpc/tx/batch" | "/chain/tx/batch") => {
@@ -1331,12 +1531,15 @@ fn handle_validator_rpc_connection(
             transactions::submit(stream, req, state, auth_handle)
         }
         _ => {
-            write_json(
-                stream,
-                404,
-                "Not Found",
-                json!({ "error": format!("unknown route {} {}", req.method, req.path) }),
-            );
+            if let Some(fmt) = negotiate_or_406(stream, &req) {
+                write_wire_error(
+                    stream,
+                    fmt,
+                    404,
+                    "Not Found",
+                    format!("unknown route {} {}", req.method, req.path),
+                );
+            }
         }
     }
 }

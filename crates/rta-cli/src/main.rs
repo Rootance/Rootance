@@ -15,6 +15,7 @@
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use cbor2::Cbor;
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes, Signer as FipsSigner};
 use p256::ecdsa::signature::Signer as P256Signer;
@@ -24,8 +25,8 @@ use rta_core::account_id::{
     try_derive_user_account_id, VanityFilter,
 };
 use rta_core::acme_server::{
-    AcmeJwk, IccsaRegisterRequest, IccsaRevokeRequest, KeyedVetKdDeriveHttpRequest,
-    VetKdDeriveHttpRequest,
+    AcmeJwk, FaucetHttpRequest, IccsaRegisterRequest, IccsaRevokeRequest,
+    KeyedVetKdDeriveHttpRequest, MtcDualTrackTreeHead, VetKdDeriveHttpRequest,
 };
 use rta_core::block::{L1LandmarkAuthProof, L1LandmarkRecord};
 use rta_core::chain_kernel::{
@@ -34,11 +35,11 @@ use rta_core::chain_kernel::{
 };
 use rta_core::csr::{parse_x509_cert_serial_and_pk, verify_and_extract_x509_cert_serial_and_pk};
 use rta_core::light_client::{
-    compute_simplex_validator_set_digest, sha3_256_digest, verify_account_proof_json,
-    verify_l1_landmark_record, verify_qmdb_verifiable_state_proof_cbor,
-    verify_randomness_beacon_proof_cbor, verify_randomness_beacon_proof_json,
-    verify_timestamp_token_cbor, verify_timestamp_token_json, SimplexStateProofCbor,
-    SimplexVerifierTrust, TrustedLandmarkAnchor,
+    compute_simplex_validator_set_digest, sha3_256_digest, verify_account_proof_wire,
+    verify_app_master_wire, verify_l1_landmark_record, verify_randomness_beacon_proof_wire,
+    verify_timestamp_token_wire, verify_vetkd_legacy_key_status_wire, verify_vetkd_master_wire,
+    AppMasterUse, PublicTimelockKeyResponse, SimplexStateProofCbor, SimplexVerifierTrust,
+    StateProofEnvelope, ThresholdStatusResponse, TrustedLandmarkAnchor,
 };
 use rta_core::mtc_plants::tiled_log::MtcCheckpoint;
 use rta_core::mtc_plants::{
@@ -55,12 +56,18 @@ use rta_core::pq_vetkd::{
     PqVetKdCiphertext, PqVetKdMasterPublicKey, TransportKeyRef, ValidatedVetKdMpk,
     VetKdDerivedIdentityKeyV3, VetKdEnvelope, VetKdIdentityScope, DEFAULT_PUBLIC_TIMELOCK_IDENTITY,
 };
+use rta_core::wire_codec::{
+    self, AdmissionResponse, ApiError, ChainAccountView, ChainBlocksPage, IccsaRevokeResponse,
+    L1LandmarksPage, ValidatorsRosterResponse, VetKdAsyncPendingResponse, WireFormat,
+};
 use zeroize::{Zeroize, Zeroizing};
 use rta_core::ring::os_seeded_rng;
 use rta_core::time_util::unix_now_secs;
 use rta_core::x509::from_pem;
 use rand::RngExt;
-use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_bytes::ByteBuf;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::env;
@@ -86,72 +93,71 @@ mod vetkd_inputs;
 
 const DEFAULT_URL: &str = "http://127.0.0.1:18880";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 struct KeyFile {
+    #[cbor(key = 1)]
     version: u32,
+    #[cbor(key = 2)]
     cred_id: String,
+    #[cbor(key = 3)]
     alg: String, // "ML-DSA-65" | "ES256"
+    #[cbor(key = 4)]
     account_id: String,
+    #[cbor(key = 5)]
     derivation_nonce: String,
-    public_key_hex: String,
-    secret_key_hex: String,
-    cose_key_cbor_hex: String,
+    #[cbor(key = 6)]
+    #[serde(alias = "public_key_hex")]
+    public_key: ByteBuf,
+    #[cbor(key = 7)]
+    #[serde(alias = "secret_key_hex")]
+    secret_key: ByteBuf,
+    #[cbor(key = 8)]
     jwk: AcmeJwk,
 }
 
 impl Drop for KeyFile {
     fn drop(&mut self) {
-        self.secret_key_hex.zeroize();
+        self.secret_key.as_mut_slice().zeroize();
     }
 }
 
 impl KeyFile {
     fn load(path: &str) -> Result<Self, String> {
-        let data = Zeroizing::new(
-            fs::read_to_string(path).map_err(|e| format!("read key file {}: {}", path, e))?,
+        let raw = Zeroizing::new(
+            fs::read(path).map_err(|e| format!("read key file {}: {}", path, e))?,
         );
-        if let Ok(raw_val) = serde_json::from_str::<Value>(&data) {
-            if let Some(v) = raw_val.get("version").and_then(Value::as_u64) {
-                if v != 5 {
-                    return Err(format!(
-                        "unsupported keyfile {} version {} (expected 5 for v0.5.0 unified AccountId; re-generate with `rta-cli keygen`)",
-                        path, v
-                    ));
+        let fmt = detect_input_wire_format(path, &raw);
+        if fmt == WireFormat::Json {
+            if let Ok(raw_val) = serde_json::from_slice::<Value>(&raw) {
+                if let Some(v) = raw_val.get("version").and_then(Value::as_u64) {
+                    if v != 5 {
+                        return Err(format!(
+                            "unsupported keyfile {} version {} (expected 5 for unified AccountId; re-generate with `rta-cli keygen`)",
+                            path, v
+                        ));
+                    }
                 }
             }
         }
-        serde_json::from_str(&data).map_err(|e| format!("parse key file {}: {}", path, e))
+        let kf: Self = fmt
+            .decode(&raw)
+            .map_err(|e| format!("parse key file {}: {}", path, e))?;
+        if kf.version != 5 {
+            return Err(format!(
+                "unsupported keyfile {} version {} (expected 5 for unified AccountId; re-generate with `rta-cli keygen`)",
+                path, kf.version
+            ));
+        }
+        Ok(kf)
     }
 
+    #[cfg(test)]
     fn save(&self, path: &str) -> Result<(), String> {
-        if let Some(parent) = Path::new(path).parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-        }
-        let body = Zeroizing::new(serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?);
-        // Create the secret key file with mode 0600 at open(2) time (no world-readable window),
-        // writing through a sibling temp file + rename so a crash never leaves a torn key file.
-        let tmp = format!("{}.tmp", path);
-        {
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut f = opts.open(&tmp).map_err(|e| format!("create {}: {}", tmp, e))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                f.set_permissions(fs::Permissions::from_mode(0o600))
-                    .map_err(|e| format!("chmod {}: {}", tmp, e))?;
-            }
-            f.write_all(&body).map_err(|e| format!("write {}: {}", tmp, e))?;
-            f.sync_all().map_err(|e| format!("fsync {}: {}", tmp, e))?;
-        }
-        fs::rename(&tmp, path).map_err(|e| format!("rename {} -> {}: {}", tmp, path, e))?;
+        self.save_with_args(&[], path)
+    }
+
+    fn save_with_args(&self, args: &[String], path: &str) -> Result<(), String> {
+        let _ = write_wire_file(args, path, self, true)?;
         Ok(())
     }
 
@@ -170,18 +176,15 @@ impl KeyFile {
     fn sign_registration_pop(&self, chain_id: &str, pq_lock: bool) -> Result<Vec<u8>, String> {
         let acct_id = self.account_id()?;
         let dnonce = self.derivation_nonce()?;
-        let mut sk_raw =
-            Zeroizing::new(hex::decode(&self.secret_key_hex).map_err(|e| e.to_string())?);
         let pop = match self.alg.as_str() {
             "ML-DSA-65" => {
-                let mut sk_arr: [u8; ml_dsa_65::SK_LEN] = sk_raw
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| "invalid ML-DSA-65 secret key length")?;
-                sk_raw.zeroize();
-                let sk_res = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr);
-                sk_arr.zeroize();
-                let sk = sk_res.map_err(|_| "malformed ML-DSA-65 secret key")?;
+                if self.secret_key.len() != ml_dsa_65::SK_LEN {
+                    return Err("invalid ML-DSA-65 secret key length".into());
+                }
+                let mut sk_arr = Zeroizing::new([0u8; ml_dsa_65::SK_LEN]);
+                sk_arr.copy_from_slice(&self.secret_key);
+                let sk = ml_dsa_65::PrivateKey::try_from_bytes(*sk_arr)
+                    .map_err(|_| "malformed ML-DSA-65 secret key")?;
                 sign_account_registration_pop(
                     chain_id,
                     acct_id,
@@ -193,7 +196,7 @@ impl KeyFile {
                 )
             }
             "ES256" => {
-                let sk = P256SigningKey::from_slice(&sk_raw)
+                let sk = P256SigningKey::from_slice(&self.secret_key)
                     .map_err(|_| "malformed NIST P-256 secret key")?;
                 sign_account_registration_pop(
                     chain_id,
@@ -223,9 +226,7 @@ impl KeyFile {
             webauthn_rp_id_sha256: None,
             cred_id: self.cred_id.clone(),
             alg: self.cose_alg()?,
-            public_key_bytes: hex::decode(&self.public_key_hex)
-                .map_err(|e| e.to_string())?
-                .into(),
+            public_key_bytes: self.public_key.clone(),
         })
     }
 
@@ -233,8 +234,11 @@ impl KeyFile {
         if self.alg != "ML-DSA-65" {
             return Err("expected ML-DSA-65 credential".into());
         }
+        if self.secret_key.len() != ml_dsa_65::SK_LEN {
+            return Err("invalid ML-DSA-65 secret key length".into());
+        }
         let mut secret = Zeroizing::new([0u8; ml_dsa_65::SK_LEN]);
-        hex::decode_to_slice(&self.secret_key_hex, &mut secret[..]).map_err(|e| e.to_string())?;
+        secret.copy_from_slice(&self.secret_key);
         let key = ml_dsa_65::PrivateKey::try_from_bytes(*secret).map_err(|e| e.to_string())?;
         Ok(key
             .try_sign(input, context)
@@ -246,9 +250,7 @@ impl KeyFile {
         match self.alg.as_str() {
             "ML-DSA-65" => self.sign_ml_dsa_bytes(signing_input, b""),
             "ES256" => {
-                let sk_raw =
-                    Zeroizing::new(hex::decode(&self.secret_key_hex).map_err(|e| e.to_string())?);
-                let sk = P256SigningKey::from_slice(&sk_raw)
+                let sk = P256SigningKey::from_slice(&self.secret_key)
                     .map_err(|_| "malformed NIST P-256 secret key")?;
                 let sig: P256Signature = sk.sign(signing_input);
                 Ok(sig.to_bytes().to_vec())
@@ -264,18 +266,15 @@ impl KeyFile {
         payload: SystemPrimitivePayload,
     ) -> Result<rta_core::chain_kernel::SignedPasskeyTx, String> {
         let sender = self.account_id()?;
-        let mut sk_raw =
-            Zeroizing::new(hex::decode(&self.secret_key_hex).map_err(|e| e.to_string())?);
         let tx = match self.alg.as_str() {
             "ML-DSA-65" => {
-                let mut sk_arr: [u8; ml_dsa_65::SK_LEN] = sk_raw
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| "invalid ML-DSA-65 secret key length")?;
-                sk_raw.zeroize();
-                let sk_res = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr);
-                sk_arr.zeroize();
-                let sk = sk_res.map_err(|_| "malformed ML-DSA-65 secret key")?;
+                if self.secret_key.len() != ml_dsa_65::SK_LEN {
+                    return Err("invalid ML-DSA-65 secret key length".into());
+                }
+                let mut sk_arr = Zeroizing::new([0u8; ml_dsa_65::SK_LEN]);
+                sk_arr.copy_from_slice(&self.secret_key);
+                let sk = ml_dsa_65::PrivateKey::try_from_bytes(*sk_arr)
+                    .map_err(|_| "malformed ML-DSA-65 secret key")?;
                 sign_passkey_tx_for_chain(
                     chain_id,
                     sender,
@@ -287,7 +286,7 @@ impl KeyFile {
                 )
             }
             "ES256" => {
-                let sk = P256SigningKey::from_slice(&sk_raw)
+                let sk = P256SigningKey::from_slice(&self.secret_key)
                     .map_err(|_| "malformed NIST P-256 secret key")?;
                 sign_passkey_tx_for_chain(
                     chain_id,
@@ -345,12 +344,14 @@ fn submit_idempotent_vetkd_derive_jws(
     url: &str,
     payload_json: &[u8],
     prefer_async: bool,
+    resp_fmt: WireFormat,
 ) -> Result<Vec<u8>, String> {
     let mut idem_preimage = Vec::with_capacity(22 + payload_json.len());
     idem_preimage.extend_from_slice(b"QTN-CLI-VETKD-IDEM-V1|");
     idem_preimage.extend_from_slice(payload_json);
     let idem_key = hex::encode(sha3_256_digest(&idem_preimage));
     let deadline = Instant::now() + Duration::from_secs(240);
+    let accept_ct = resp_fmt.content_type();
 
     let mut last_err = String::new();
     for attempt in 0..2 {
@@ -364,7 +365,7 @@ fn submit_idempotent_vetkd_derive_jws(
             "POST",
             url,
             Some("application/jose+json"),
-            Some("application/json"),
+            Some(accept_ct),
             &extra,
             &jws,
             deadline,
@@ -376,15 +377,22 @@ fn submit_idempotent_vetkd_derive_jws(
                     .get("location")
                     .cloned()
                     .or_else(|| {
+                        resp_fmt
+                            .decode::<VetKdAsyncPendingResponse>(&resp.body)
+                            .ok()
+                            .map(|p| p.poll_url)
+                    })
+                    .or_else(|| {
                         serde_json::from_slice::<Value>(&resp.body)
                             .ok()
                             .and_then(|v| {
-                                v.get("pollUrl")
+                                v.get("poll_url")
+                                    .or_else(|| v.get("pollUrl"))
                                     .and_then(Value::as_str)
                                     .map(ToOwned::to_owned)
                             })
                     })
-                    .ok_or_else(|| "202 Accepted missing Location / pollUrl".to_string())?;
+                    .ok_or_else(|| "202 Accepted missing Location / poll_url".to_string())?;
                 let poll_url = if poll_path.starts_with("http://") || poll_path.starts_with("https://") {
                     poll_path
                 } else {
@@ -401,7 +409,7 @@ fn submit_idempotent_vetkd_derive_jws(
                         "GET",
                         &poll_url,
                         None,
-                        Some("application/json"),
+                        Some(accept_ct),
                         &[],
                         &[],
                         deadline,
@@ -413,7 +421,7 @@ fn submit_idempotent_vetkd_derive_jws(
                         return Err(format!(
                             "vetkd derive poll failed HTTP {}: {}",
                             pr.status,
-                            String::from_utf8_lossy(&pr.body)
+                            format_http_error_body(resp_fmt, &pr.body)
                         ));
                     }
                 }
@@ -422,7 +430,7 @@ fn submit_idempotent_vetkd_derive_jws(
                 last_err = format!(
                     "HTTP {}: {}",
                     resp.status,
-                    String::from_utf8_lossy(&resp.body)
+                    format_http_error_body(resp_fmt, &resp.body)
                 );
                 std::thread::sleep(Duration::from_millis(250));
             }
@@ -430,7 +438,7 @@ fn submit_idempotent_vetkd_derive_jws(
                 return Err(format!(
                     "HTTP {}: {}",
                     resp.status,
-                    String::from_utf8_lossy(&resp.body)
+                    format_http_error_body(resp_fmt, &resp.body)
                 ));
             }
             Err(e) if attempt == 0 => {
@@ -722,12 +730,162 @@ fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
+fn cli_explicit_wire_format(args: &[String]) -> Result<Option<WireFormat>, String> {
+    let fmt_opt = match get_opt_checked(args, "--format")? {
+        Some(s) => Some(WireFormat::from_name(&s)?),
+        None => None,
+    };
+    let flag_json = has_flag(args, "--json");
+    let flag_cbor = has_flag(args, "--cbor");
+    if flag_json && flag_cbor {
+        return Err("conflicting wire format flags (--json and --cbor)".into());
+    }
+    let flag_fmt = if flag_cbor {
+        Some(WireFormat::Cbor)
+    } else if flag_json {
+        Some(WireFormat::Json)
+    } else {
+        None
+    };
+    match (fmt_opt, flag_fmt) {
+        (Some(a), Some(b)) if a != b => {
+            Err("conflicting wire format flags (choose either json or cbor)".into())
+        }
+        (Some(a), _) => Ok(Some(a)),
+        (None, b) => Ok(b),
+    }
+}
+
+fn cli_wire_format(args: &[String]) -> Result<WireFormat, String> {
+    if let Some(f) = cli_explicit_wire_format(args)? {
+        return Ok(f);
+    }
+    if let Ok(env_s) = env::var("RTA_FORMAT") {
+        let trimmed = env_s.trim();
+        if !trimmed.is_empty() {
+            return WireFormat::from_name(trimmed);
+        }
+    }
+    Ok(WireFormat::Json)
+}
+
+fn detect_input_wire_format(path: &str, raw: &[u8]) -> WireFormat {
+    if let Some(f) = WireFormat::from_path_extension(path) {
+        return f;
+    }
+    match raw.iter().copied().find(|b| !b.is_ascii_whitespace()) {
+        Some(b'{' | b'[' | b'"') => WireFormat::Json,
+        _ => WireFormat::Cbor,
+    }
+}
+
+fn resolve_output_wire_format(args: &[String], path: &str) -> Result<WireFormat, String> {
+    let ext = WireFormat::from_path_extension(path);
+    if let Some(cli_fmt) = cli_explicit_wire_format(args)? {
+        if let Some(ext_fmt) = ext {
+            if ext_fmt != cli_fmt {
+                return Err(format!(
+                    "wire format '{}' conflicts with file extension of '{}'",
+                    cli_fmt.as_str(),
+                    path
+                ));
+            }
+        }
+        return Ok(cli_fmt);
+    }
+    if let Some(ext_fmt) = ext {
+        return Ok(ext_fmt);
+    }
+    if path.ends_with(".ct") || path.ends_with(".envelope") {
+        return Ok(WireFormat::Cbor);
+    }
+    cli_wire_format(args)
+}
+
+fn read_wire_file<T: DeserializeOwned>(path: &str) -> Result<(WireFormat, T), String> {
+    let raw = fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
+    let fmt = detect_input_wire_format(path, &raw);
+    let val = fmt
+        .decode(&raw)
+        .map_err(|e| format!("decode {path} ({}): {e}", fmt.as_str()))?;
+    Ok((fmt, val))
+}
+
+fn read_canonical_wire_file<T: DeserializeOwned + Serialize>(
+    path: &str,
+) -> Result<(WireFormat, T), String> {
+    let raw = fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
+    let fmt = detect_input_wire_format(path, &raw);
+    let val = match fmt {
+        WireFormat::Cbor => wire_codec::from_canonical_cbor_slice(&raw)
+            .map_err(|e| format!("decode canonical CBOR {path}: {e}"))?,
+        WireFormat::Json => fmt
+            .decode(&raw)
+            .map_err(|e| format!("decode JSON {path}: {e}"))?,
+    };
+    Ok((fmt, val))
+}
+
+fn write_wire_file<T: Serialize>(
+    args: &[String],
+    path: &str,
+    val: &T,
+    secret_0600: bool,
+) -> Result<(WireFormat, usize), String> {
+    let fmt = resolve_output_wire_format(args, path)?;
+    let encoded = Zeroizing::new(match fmt {
+        WireFormat::Json => fmt.encode_pretty(val)?,
+        WireFormat::Cbor => fmt.encode(val)?,
+    });
+    if secret_0600 {
+        write_secret_0600(path, &encoded)?;
+    } else {
+        if let Some(parent) = Path::new(path).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        fs::write(path, &*encoded).map_err(|e| format!("write {path}: {e}"))?;
+    }
+    Ok((fmt, encoded.len()))
+}
+
+fn format_http_error_body(fmt: WireFormat, body: &[u8]) -> String {
+    if let Ok(err) = fmt.decode::<ApiError>(body) {
+        return err.error;
+    }
+    if let Ok(v) = serde_json::from_slice::<Value>(body) {
+        return v.to_string();
+    }
+    String::from_utf8_lossy(body).into_owned()
+}
+
+fn print_json_pretty<T: Serialize>(val: &T) -> Result<(), String> {
+    let bytes = WireFormat::Json.encode_pretty(val)?;
+    println!("{}", String::from_utf8_lossy(&bytes));
+    Ok(())
+}
+
 fn fetch_next_nonce(base_url: &str, account_id: &str) -> Result<(String, u64), String> {
-    let st_r = http_request("GET", &format!("{}/chain/status", base_url), None, None, &[])?;
+    fetch_next_nonce_with_format(base_url, account_id, WireFormat::Json)
+}
+
+fn fetch_next_nonce_with_format(
+    base_url: &str,
+    account_id: &str,
+    fmt: WireFormat,
+) -> Result<(String, u64), String> {
+    let st_r = http_request(
+        "GET",
+        &format!("{}/chain/status", base_url),
+        None,
+        Some("application/json"),
+        &[],
+    )?;
     let st_v: Value = serde_json::from_slice(&st_r.body).map_err(|e| e.to_string())?;
-    let chain_id = st_v["chainId"]
+    let chain_id = st_v["chain_id"]
         .as_str()
-        .or_else(|| st_v["chain_id"].as_str())
+        .or_else(|| st_v["chainId"].as_str())
         .unwrap_or(DEFAULT_CHAIN_ID)
         .to_string();
 
@@ -735,61 +893,59 @@ fn fetch_next_nonce(base_url: &str, account_id: &str) -> Result<(String, u64), S
         "GET",
         &format!("{}/chain/account/{}", base_url, account_id),
         None,
-        None,
+        Some(fmt.content_type()),
         &[],
     )?;
     if ac_r.status != 200 {
         return Err(format!(
             "account {} not found on chain (fund first via `rta-cli faucet`): {}",
             account_id,
-            String::from_utf8_lossy(&ac_r.body)
+            format_http_error_body(fmt, &ac_r.body)
         ));
     }
-    let ac_v: Value = serde_json::from_slice(&ac_r.body).map_err(|e| e.to_string())?;
-    let cur_nonce = ac_v["txNonce"]
-        .as_u64()
-        .or_else(|| ac_v["tx_nonce"].as_u64())
-        .ok_or("missing account nonce")?;
+    let ac_v: ChainAccountView = fmt.decode(&ac_r.body)?;
     Ok((
         chain_id,
-        cur_nonce.checked_add(1).ok_or("account nonce overflow")?,
+        ac_v.tx_nonce
+            .checked_add(1)
+            .ok_or("account nonce overflow")?,
     ))
 }
 
-fn submit_signed_tx(
+fn submit_signed_tx_with_format(
     base_url: &str,
     chain_id: &str,
     nonce: u64,
     key: &KeyFile,
     payload: SystemPrimitivePayload,
-    use_cbor: bool,
+    fmt: WireFormat,
 ) -> Result<(), String> {
     let tx = key.sign_passkey_tx_payload(chain_id, nonce, payload)?;
-    submit_prepared_tx(base_url, &tx, use_cbor)
+    submit_prepared_tx_with_format(base_url, &tx, fmt)
 }
 
-fn submit_prepared_tx(
+fn submit_prepared_tx_with_format(
     base_url: &str,
     tx: &rta_core::chain_kernel::SignedPasskeyTx,
-    use_cbor: bool,
+    fmt: WireFormat,
 ) -> Result<(), String> {
     let path = match &tx.payload {
         SystemPrimitivePayload::DeriveVetKdByKey { .. } => "/pki/vetkd/derive",
         _ => "/chain/tx",
     };
     let url = format!("{base_url}{path}");
-    let resp = if use_cbor {
-        let cbor = cbor2::to_canonical_vec(&tx).map_err(|e| e.to_string())?;
-        http_request("POST", &url, Some("application/cbor"), Some("application/json"), &cbor)?
-    } else {
-        let json_bytes = serde_json::to_vec(&tx).map_err(|e| e.to_string())?;
-        http_request("POST", &url, Some("application/json"), Some("application/json"), &json_bytes)?
-    };
-    println!("{}", String::from_utf8_lossy(&resp.body));
+    let body = fmt.encode(tx)?;
+    let ct = fmt.content_type();
+    let resp = http_request("POST", &url, Some(ct), Some(ct), &body)?;
     if !matches!(resp.status, 200 | 202) {
-        return Err(format!("transaction rejected (HTTP {})", resp.status));
+        return Err(format!(
+            "transaction rejected (HTTP {}): {}",
+            resp.status,
+            format_http_error_body(fmt, &resp.body)
+        ));
     }
-    Ok(())
+    let adm: AdmissionResponse = fmt.decode(&resp.body)?;
+    print_json_pretty(&adm)
 }
 
 fn print_help() {
@@ -808,7 +964,8 @@ fn print_help() {
     );
     println!(
         r#"GLOBAL FLAGS:
-  --url <URL>     Node HTTP base URL (default: http://127.0.0.1:18880)
+  --url <URL>          Node HTTP base URL (default: http://127.0.0.1:18880)
+  --format <json|cbor> Wire & artifact format (default: json; aliases: --json, --cbor, RTA_FORMAT)
 
 NOTE ON ACCOUNT IDS:
   Every account uses a single unified 16-byte AccountId encoded as 22 canonical Base64URL
@@ -1036,18 +1193,20 @@ fn load_vetkd_mpk(args: &[String], base_url: &str) -> Result<PqVetKdMasterPublic
         return Err("--envelope requires an authenticated local --mpk file".into());
     }
     let mpk: PqVetKdMasterPublicKey = if let Some(p) = get_opt(args, "--mpk") {
-        let raw = fs::read(&p).map_err(|e| format!("read MPK {}: {}", p, e))?;
-        if p.ends_with(".cbor") {
-            cbor2::from_slice(&raw).map_err(|e| format!("decode MPK CBOR: {}", e))?
-        } else {
-            serde_json::from_slice(&raw).map_err(|e| format!("decode MPK JSON: {}", e))?
-        }
+        read_wire_file(&p)?.1
     } else {
-        let mpk_r = http_request("GET", &format!("{}/pki/vetkd/mpk", base_url), None, None, &[])?;
+        let fmt = cli_wire_format(args)?;
+        let mpk_r = http_request(
+            "GET",
+            &format!("{}/pki/vetkd/mpk", base_url),
+            None,
+            Some(fmt.content_type()),
+            &[],
+        )?;
         if mpk_r.status != 200 {
             return Err(format!("GET /pki/vetkd/mpk failed HTTP {}", mpk_r.status));
         }
-        serde_json::from_slice(&mpk_r.body).map_err(|e| e.to_string())?
+        fmt.decode(&mpk_r.body)?
     };
     mpk.validate()?;
     Ok(mpk)
@@ -1100,13 +1259,17 @@ impl TimelockCiphertext {
                 .map_err(|e| e.to_string()),
             _ => {
                 let mut value: Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
+                if value.get("magic").is_some() || value.get("master_key_id").is_some() {
+                    let raw_env: VetKdEnvelope = WireFormat::Json.decode(raw)?;
+                    let canon = cbor2::to_canonical_vec(&raw_env).map_err(|e| e.to_string())?;
+                    return VetKdEnvelope::from_canonical_bytes(&canon).map(Self::Envelope);
+                }
                 let ct = value
                     .get_mut("ciphertext")
                     .map(Value::take)
                     .unwrap_or(value);
-                serde_json::from_value(ct)
-                    .map(Self::Legacy)
-                    .map_err(|e| e.to_string())
+                let ct_bytes = serde_json::to_vec(&ct).map_err(|e| e.to_string())?;
+                WireFormat::Json.decode(&ct_bytes).map(Self::Legacy)
             }
         }
     }
@@ -1164,67 +1327,156 @@ fn resolve_cli_vetkd_scope(args: &[String]) -> Result<Option<VetKdIdentityScope>
     }
 }
 
-fn resolve_cli_pinned_consensus_digest(args: &[String]) -> Result<Option<[u8; 32]>, String> {
-    if let Some(pk_path) = get_opt_checked(args, "--trusted-pk")? {
-        let raw = fs::read(&pk_path).map_err(|e| format!("read {}: {}", pk_path, e))?;
-        if let Ok(s) = std::str::from_utf8(&raw) {
-            if let Ok(bytes) = hex::decode(s.trim()) {
-                if let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) {
-                    return Ok(Some(arr));
-                }
-                if let Ok(pk) =
-                    cbor2::from_slice::<rta_core::fast_plane::ConsensusPublicKey>(&bytes)
-                {
-                    return Ok(Some(pk.digest()));
-                }
+fn parse_trusted_roster_bytes(
+    raw: &[u8],
+) -> Result<(Option<[u8; 32]>, Option<Vec<[u8; 1952]>>, Option<[u8; 32]>), String> {
+    if let Ok(s) = std::str::from_utf8(raw) {
+        if let Ok(bytes) = hex::decode(s.trim()) {
+            if let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) {
+                return Ok((Some(arr), None, None));
             }
-            if let Ok(v) = serde_json::from_str::<Value>(s) {
-                if let Some(hex_d) = v
-                    .get("consensusPkDigestHex")
-                    .or_else(|| v.get("consensus_pk_digest_hex"))
-                    .or_else(|| v.get("validatorSetDigestHex"))
-                    .or_else(|| v.get("validator_set_digest_hex"))
-                    .and_then(Value::as_str)
-                {
-                    let bytes = hex::decode(hex_d.trim())
-                        .map_err(|e| format!("decode pinned digest hex: {e}"))?;
-                    let arr: [u8; 32] = bytes
-                        .try_into()
-                        .map_err(|_| "pinned digest hex must be 32 bytes")?;
-                    return Ok(Some(arr));
-                }
-                let maybe_pks = v
-                    .as_array()
-                    .or_else(|| v.get("validatorPksHex").and_then(Value::as_array))
-                    .or_else(|| v.get("validator_public_keys_hex").and_then(Value::as_array))
-                    .or_else(|| v.get("validatorPublicKeysHex").and_then(Value::as_array))
-                    .or_else(|| v.get("validators").and_then(Value::as_array));
-                if let Some(arr) = maybe_pks {
-                    let mut pks: Vec<[u8; 1952]> = Vec::with_capacity(arr.len());
-                    for item in arr {
-                        let hex_s = item
-                            .as_str()
-                            .or_else(|| item.get("publicKeyHex").and_then(Value::as_str))
-                            .or_else(|| item.get("pkHex").and_then(Value::as_str))
-                            .ok_or("validator list entry missing hex public key")?;
-                        let raw_pk = hex::decode(hex_s.trim())
-                            .map_err(|e| format!("decode validator pk hex: {e}"))?;
-                        let pk_arr: [u8; 1952] = raw_pk.try_into().map_err(|_| {
-                            "validator ML-DSA-65 public key must be 1952 bytes".to_string()
-                        })?;
-                        pks.push(pk_arr);
-                    }
-                    if !pks.is_empty() {
-                        pks.sort();
-                        pks.dedup();
-                        return Ok(Some(compute_simplex_validator_set_digest(&pks)));
-                    }
-                }
+            if let Ok(pk) = cbor2::from_slice::<rta_core::fast_plane::ConsensusPublicKey>(&bytes) {
+                return Ok((Some(pk.digest()), None, None));
             }
         }
-        let pk: rta_core::fast_plane::ConsensusPublicKey = cbor2::from_slice(&raw)
-            .map_err(|e| format!("decode ConsensusPublicKey CBOR {}: {}", pk_path, e))?;
-        return Ok(Some(pk.digest()));
+    }
+    if let Ok(roster) = WireFormat::Cbor.decode::<ValidatorsRosterResponse>(raw) {
+        return roster_to_pins(roster);
+    }
+    if let Ok(raw_list) = WireFormat::Cbor.decode::<Vec<ByteBuf>>(raw) {
+        if !raw_list.is_empty() {
+            let mut pks = Vec::with_capacity(raw_list.len());
+            for b in raw_list {
+                let arr: [u8; 1952] = b
+                    .into_vec()
+                    .try_into()
+                    .map_err(|_| "validator ML-DSA-65 public key must be 1952 bytes".to_string())?;
+                pks.push(arr);
+            }
+            pks.sort();
+            pks.dedup();
+            let digest = compute_simplex_validator_set_digest(&pks);
+            return Ok((Some(digest), Some(pks), None));
+        }
+    }
+    if let Ok(pk) = WireFormat::Cbor.decode::<rta_core::fast_plane::ConsensusPublicKey>(raw) {
+        return Ok((Some(pk.digest()), None, None));
+    }
+    if let Ok(pk) = WireFormat::Json.decode::<rta_core::fast_plane::ConsensusPublicKey>(raw) {
+        return Ok((Some(pk.digest()), None, None));
+    }
+    if let Ok(roster) = WireFormat::Json.decode::<ValidatorsRosterResponse>(raw) {
+        if !roster.validator_public_keys.is_empty() {
+            return roster_to_pins(roster);
+        }
+    }
+    if let Ok(v) = serde_json::from_slice::<Value>(raw) {
+        let mut pinned_digest = None;
+        if let Some(hex_d) = v
+            .get("consensus_pk_digest")
+            .or_else(|| v.get("consensusPkDigestHex"))
+            .or_else(|| v.get("consensus_pk_digest_hex"))
+            .or_else(|| v.get("validatorSetDigestHex"))
+            .or_else(|| v.get("validator_set_digest_hex"))
+            .and_then(Value::as_str)
+        {
+            let bytes =
+                hex::decode(hex_d.trim()).map_err(|e| format!("decode pinned digest hex: {e}"))?;
+            let arr: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| "pinned digest hex must be 32 bytes")?;
+            pinned_digest = Some(arr);
+        }
+        let mut wots_root = None;
+        if let Some(wh) = v
+            .get("wots_validator_set_root")
+            .or_else(|| v.get("wots_validator_set_root_hex"))
+            .or_else(|| v.get("wotsValidatorSetRootHex"))
+            .and_then(Value::as_str)
+        {
+            if let Ok(arr) = hex::decode(wh.trim())
+                .ok()
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                .ok_or(())
+            {
+                wots_root = Some(arr);
+            }
+        }
+        let maybe_pks = v
+            .as_array()
+            .or_else(|| v.get("validator_public_keys").and_then(Value::as_array))
+            .or_else(|| v.get("validator_public_keys_hex").and_then(Value::as_array))
+            .or_else(|| v.get("validatorPublicKeysHex").and_then(Value::as_array))
+            .or_else(|| v.get("validatorPksHex").and_then(Value::as_array))
+            .or_else(|| v.get("validators").and_then(Value::as_array));
+        if let Some(arr) = maybe_pks {
+            let mut pks: Vec<[u8; 1952]> = Vec::with_capacity(arr.len());
+            for item in arr {
+                let hex_s = item
+                    .as_str()
+                    .or_else(|| item.get("publicKeyHex").and_then(Value::as_str))
+                    .or_else(|| item.get("public_key").and_then(Value::as_str))
+                    .or_else(|| item.get("pkHex").and_then(Value::as_str))
+                    .ok_or("validator list entry missing hex public key")?;
+                let raw_pk =
+                    hex::decode(hex_s.trim()).map_err(|e| format!("decode validator pk hex: {e}"))?;
+                let pk_arr: [u8; 1952] = raw_pk.try_into().map_err(|_| {
+                    "validator ML-DSA-65 public key must be 1952 bytes".to_string()
+                })?;
+                pks.push(pk_arr);
+            }
+            if !pks.is_empty() {
+                pks.sort();
+                pks.dedup();
+                let digest = compute_simplex_validator_set_digest(&pks);
+                if pinned_digest.is_some_and(|pin| pin != digest) {
+                    return Err("validator public keys do not match the pinned digest".into());
+                }
+                return Ok((Some(digest), Some(pks), wots_root));
+            }
+        }
+        if pinned_digest.is_some() || wots_root.is_some() {
+            return Ok((pinned_digest, None, wots_root));
+        }
+    }
+    Err("unable to decode trusted validator key / roster file".into())
+}
+
+fn roster_to_pins(
+    roster: ValidatorsRosterResponse,
+) -> Result<(Option<[u8; 32]>, Option<Vec<[u8; 1952]>>, Option<[u8; 32]>), String> {
+    let mut pks = Vec::with_capacity(roster.validator_public_keys.len());
+    for b in roster.validator_public_keys {
+        let arr: [u8; 1952] = b
+            .into_vec()
+            .try_into()
+            .map_err(|_| "validator ML-DSA-65 public key must be 1952 bytes".to_string())?;
+        pks.push(arr);
+    }
+    pks.sort();
+    pks.dedup();
+    let digest = compute_simplex_validator_set_digest(&pks);
+    if *roster.consensus_pk_digest != digest {
+        return Err("validator public keys do not match the pinned digest".into());
+    }
+    Ok((
+        Some(digest),
+        Some(pks),
+        roster.wots_validator_set_root.map(|w| *w),
+    ))
+}
+
+#[allow(dead_code)]
+fn resolve_cli_pinned_consensus_digest(args: &[String]) -> Result<Option<[u8; 32]>, String> {
+    if let Some(pk_path) =
+        get_opt_checked(args, "--trusted-pk")?.or(get_opt_checked(args, "--validator-keys")?)
+    {
+        let raw = fs::read(&pk_path).map_err(|e| format!("read {}: {}", pk_path, e))?;
+        let (digest_opt, _, _) =
+            parse_trusted_roster_bytes(&raw).map_err(|e| format!("{pk_path}: {e}"))?;
+        if let Some(d) = digest_opt {
+            return Ok(Some(d));
+        }
     }
     if let Some(h) = get_opt_checked(args, "--consensus-pk-digest")?
         .or(get_opt_checked(args, "--validator-set-digest")?)
@@ -1314,21 +1566,11 @@ impl CliSimplexTrustOwned {
     }
 }
 
-fn decode_landmarks_json(raw: &[u8]) -> Result<Vec<L1LandmarkRecord>, String> {
-    let v: Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
-    v.get("landmarks")
-        .unwrap_or(&v)
-        .as_array()
-        .ok_or("invalid landmarks JSON format")?
-        .iter()
-        .map(|item| {
-            let encoded = item["landmark_cbor_hex"]
-                .as_str()
-                .ok_or("missing landmark_cbor_hex")?;
-            let bytes = hex::decode(encoded).map_err(|e| e.to_string())?;
-            cbor2::from_slice(&bytes).map_err(|e| e.to_string())
-        })
-        .collect()
+fn decode_landmarks_wire(fmt: WireFormat, raw: &[u8]) -> Result<Vec<L1LandmarkRecord>, String> {
+    if let Ok(page) = fmt.decode::<L1LandmarksPage>(raw) {
+        return Ok(page.landmarks);
+    }
+    fmt.decode::<Vec<L1LandmarkRecord>>(raw)
 }
 
 fn proof_request(mut path: String, args: &[String]) -> Result<(String, &'static str), String> {
@@ -1344,20 +1586,23 @@ fn proof_request(mut path: String, args: &[String]) -> Result<(String, &'static 
         path.push('?');
         path.push_str(&query.join("&"));
     }
-    let accept = if has_flag(args, "--cbor") {
-        "application/cbor"
-    } else {
-        "application/json"
+    let fmt = match get_opt_checked(args, "--out")? {
+        Some(ref p) => resolve_output_wire_format(args, p)?,
+        None => cli_wire_format(args)?,
     };
-    Ok((path, accept))
+    Ok((path, fmt.content_type()))
 }
 
 fn output_proof(body: &[u8], args: &[String]) -> Result<(), String> {
     let out = get_opt_checked(args, "--out")?;
-    if let Some(name) = &out {
+    let fmt = if let Some(ref name) = out {
+        let resolved = resolve_output_wire_format(args, name)?;
         fs::write(name, body).map_err(|e| format!("write {name}: {e}"))?;
-    }
-    if has_flag(args, "--cbor") {
+        resolved
+    } else {
+        cli_wire_format(args)?
+    };
+    if fmt == WireFormat::Cbor {
         println!(
             "{}",
             json!({"format": "application/cbor", "bytes": body.len(), "out": out})
@@ -1371,9 +1616,18 @@ fn output_proof(body: &[u8], args: &[String]) -> Result<(), String> {
 fn load_cli_simplex_trust_bundle(args: &[String]) -> Result<CliSimplexTrustOwned, String> {
     let mut out = CliSimplexTrustOwned {
         allow_unpinned: has_flag(args, "--allow-unpinned"),
-        pinned_digest: resolve_cli_pinned_consensus_digest(args)?,
+        pinned_digest: None,
         ..Default::default()
     };
+    if let Some(h) = get_opt_checked(args, "--consensus-pk-digest")?
+        .or(get_opt_checked(args, "--validator-set-digest")?)
+    {
+        let arr: [u8; 32] = hex::decode(h.trim())
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or("--consensus-pk-digest / --validator-set-digest must be 64 hex characters")?;
+        out.pinned_digest = Some(arr);
+    }
     if let Some(w_hex) = get_opt_checked(args, "--wots-root")? {
         let arr: [u8; 32] = hex::decode(w_hex.trim())
             .ok()
@@ -1381,68 +1635,34 @@ fn load_cli_simplex_trust_bundle(args: &[String]) -> Result<CliSimplexTrustOwned
             .ok_or("--wots-root must be 64 hex characters")?;
         out.wots_root = Some(arr);
     }
-    if let Some(pk_path) = get_opt_checked(args, "--trusted-pk")? {
+    if let Some(pk_path) =
+        get_opt_checked(args, "--trusted-pk")?.or(get_opt_checked(args, "--validator-keys")?)
+    {
         let raw = fs::read(&pk_path).map_err(|e| format!("read {}: {}", pk_path, e))?;
-        if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
-            if out.wots_root.is_none() {
-                if let Some(wh) = v
-                    .get("wots_validator_set_root_hex")
-                    .or_else(|| v.get("wotsValidatorSetRootHex"))
-                    .and_then(Value::as_str)
-                {
-                    if let Ok(arr) = hex::decode(wh.trim())
-                        .ok()
-                        .and_then(|b| <[u8; 32]>::try_from(b).ok())
-                        .ok_or(())
-                    {
-                        out.wots_root = Some(arr);
-                    }
-                }
+        let (digest_opt, pks_opt, wots_opt) =
+            parse_trusted_roster_bytes(&raw).map_err(|e| format!("{pk_path}: {e}"))?;
+        if out.wots_root.is_none() {
+            out.wots_root = wots_opt;
+        }
+        if let Some(digest) = digest_opt {
+            if out.pinned_digest.is_some_and(|pin| pin != digest) {
+                return Err("validator public keys do not match the pinned digest".into());
             }
-            let maybe_pks = v
-                .as_array()
-                .or_else(|| v.get("validator_public_keys_hex").and_then(Value::as_array))
-                .or_else(|| v.get("validatorPublicKeysHex").and_then(Value::as_array))
-                .or_else(|| v.get("validatorPksHex").and_then(Value::as_array))
-                .or_else(|| v.get("validators").and_then(Value::as_array));
-            if let Some(arr) = maybe_pks {
-                let mut pks: Vec<[u8; 1952]> = Vec::with_capacity(arr.len());
-                for item in arr {
-                    if let Some(hex_s) = item
-                        .as_str()
-                        .or_else(|| item.get("publicKeyHex").and_then(Value::as_str))
-                        .or_else(|| item.get("pkHex").and_then(Value::as_str))
-                    {
-                        let raw_pk = hex::decode(hex_s.trim())
-                            .map_err(|e| format!("decode validator pk hex: {e}"))?;
-                        let pk_arr: [u8; 1952] = raw_pk.try_into().map_err(|_| {
-                            "validator ML-DSA-65 public key must be 1952 bytes".to_string()
-                        })?;
-                        pks.push(pk_arr);
-                    }
-                }
-                if !pks.is_empty() {
-                    pks.sort();
-                    pks.dedup();
-                    let digest = compute_simplex_validator_set_digest(&pks);
-                    if out.pinned_digest.is_some_and(|pin| pin != digest) {
-                        return Err("validator public keys do not match the pinned digest".into());
-                    }
-                    out.pinned_digest = Some(digest);
-                    out.validator_pks = Some(pks);
-                }
-            }
+            out.pinned_digest = Some(digest);
+        }
+        if let Some(pks) = pks_opt {
+            out.validator_pks = Some(pks);
         }
     }
     if let Some(lm_path) = get_opt_checked(args, "--landmarks")? {
         let raw = fs::read(&lm_path).map_err(|e| format!("read {}: {}", lm_path, e))?;
-        if let Ok(anchors) = cbor2::from_slice::<Vec<TrustedLandmarkAnchor>>(&raw) {
+        let fmt = detect_input_wire_format(&lm_path, &raw);
+        if let Ok(anchors) = fmt.decode::<Vec<TrustedLandmarkAnchor>>(&raw) {
             for a in anchors {
                 out.trusted_landmarks.insert(a.landmark_id, a);
             }
         } else {
-            let records = cbor2::from_slice::<Vec<L1LandmarkRecord>>(&raw)
-                .or_else(|_| decode_landmarks_json(&raw))?;
+            let records = decode_landmarks_wire(fmt, &raw)?;
             for r in &records {
                 let anchor = out.read_landmark(r, has_flag(args, "--allow-unpinned"))?;
                 out.trusted_landmarks.insert(anchor.landmark_id, anchor);
@@ -1477,8 +1697,9 @@ fn verify_cli_account_proof(args: &[String], base_url: &str) -> Result<Value, St
     let expected = get_opt_checked(args, "--id")?
         .map(|i| parse_account_id(&i))
         .transpose()?;
-    let raw = if let Some(path) = get_opt_checked(args, "--proof")? {
-        fs::read(&path).map_err(|e| format!("read {path}: {e}"))?
+    let (fmt, raw) = if let Some(path) = get_opt_checked(args, "--proof")? {
+        let bytes = fs::read(&path).map_err(|e| format!("read {path}: {e}"))?;
+        (detect_input_wire_format(&path, &bytes), bytes)
     } else {
         let id =
             expected.ok_or("verify account-proof requires --proof <file> or --id <22-b64url>")?;
@@ -1491,42 +1712,56 @@ fn verify_cli_account_proof(args: &[String], base_url: &str) -> Result<Value, St
                 String::from_utf8_lossy(&response.body)
             ));
         }
-        response.body
-    };
-    let env: SimplexStateProofCbor = if raw.trim_ascii_start().starts_with(b"{") {
-        let body: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
-        if body["proof_format"] != "qmdb-current-v8" && body.get("simplexHeaderCborHex").is_none() {
-            let pin = resolve_cli_pinned_consensus_digest(args)?;
-            let verified = verify_account_proof_json(&body, expected.as_ref(), pin.as_ref())?;
-            return Ok(json!({
-                "status": if verified.consensus_pk_pinned { "VALID" } else { "UNPINNED" },
-                "accountId": verified.account.account_id.to_string(),
-                "chainId": verified.chain_id,
-                "provenAtHeight": verified.height,
-                "blockTimestampUnixMs": verified.timestamp_unix_ms,
-                "blockStateRootHex": hex::encode(verified.block_state_root),
-                "consensusPkDigestHex": hex::encode(verified.consensus_pk_digest),
-                "consensusKeyPinned": verified.consensus_pk_pinned,
-                "account": account_summary(&verified.account),
-            }));
-        }
-        SimplexStateProofCbor::from_json(&body)?
-    } else {
-        cbor2::from_slice(&raw).map_err(|e| format!("decode SimplexStateProofCbor: {e}"))?
+        (cli_wire_format(args)?, response.body)
     };
     let owned = load_cli_simplex_trust_bundle(args)?;
+    let trust = owned.verifier();
+    let is_account_resp = match fmt {
+        WireFormat::Json => serde_json::from_slice::<Value>(&raw)
+            .ok()
+            .is_some_and(|v| v.get("account_id").is_some() && v.get("proof").is_some()),
+        WireFormat::Cbor => fmt
+            .decode::<rta_core::light_client::AccountProofResponse>(&raw)
+            .is_ok(),
+    };
+    if is_account_resp {
+        let verified = verify_account_proof_wire(fmt, &raw, expected.as_ref(), &trust)?;
+        let pinned = verified.consensus_pk_pinned && !owned.unpinned_landmarks;
+        return Ok(json!({
+            "status": if pinned { "VALID" } else { "UNPINNED" },
+            "accountId": verified.account_id.to_string(),
+            "chainId": verified.chain_id,
+            "provenAtHeight": verified.height,
+            "blockTimestampUnixMs": verified.timestamp_unix_ms,
+            "blockStateRootHex": hex::encode(verified.block_state_root),
+            "stateRootHex": hex::encode(verified.state_root),
+            "consensusPkDigestHex": hex::encode(verified.consensus_pk_digest),
+            "consensusKeyPinned": pinned,
+            "exists": verified.account.is_some(),
+            "account": verified.account.as_ref().map(account_summary),
+        }));
+    }
+    let env: StateProofEnvelope = if let Ok(e) = fmt.decode::<StateProofEnvelope>(&raw) {
+        e
+    } else {
+        let simplex: SimplexStateProofCbor = fmt.decode(&raw)?;
+        StateProofEnvelope::Simplex(simplex)
+    };
     let key = expected
         .as_ref()
         .map(acct_state_key)
-        .unwrap_or(*env.state_key);
-    let (value, digest, pinned) = env.verify(
-        &key,
-        &owned.verifier(),
-        verify_qmdb_verifiable_state_proof_cbor,
-    )?;
-    let pinned = pinned && !owned.unpinned_landmarks;
-    // With no requested ID, recover the preimage only from an authenticated ACCT
-    // record and check it against the proven state key. Absence has no preimage.
+        .unwrap_or_else(|| env.state_key());
+    let (
+        chain_id,
+        height,
+        timestamp_unix_ms,
+        state_root,
+        block_state_root,
+        digest,
+        pinned_raw,
+        value,
+    ) = env.verify_raw(Some(&key), &trust)?;
+    let pinned = pinned_raw && !owned.unpinned_landmarks;
     let (id, account) = match (expected, value) {
         (Some(id), Some(bytes)) => (id, Some(decode_acct_value(&id, &bytes)?)),
         (None, Some(bytes)) => {
@@ -1538,15 +1773,14 @@ fn verify_cli_account_proof(args: &[String], base_url: &str) -> Result<Value, St
         (Some(id), None) => (id, None),
         (None, None) => return Err("account exclusion proof requires --id".into()),
     };
-    let header = &env.target_header;
     Ok(json!({
         "status": if pinned { "VALID" } else { "UNPINNED" },
         "accountId": id.to_string(),
-        "chainId": header.chain_id,
-        "provenAtHeight": header.height,
-        "blockTimestampUnixMs": header.timestamp_unix_ms,
-        "blockStateRootHex": hex::encode(*header.block_state_root),
-        "stateRootHex": hex::encode(*header.state_root),
+        "chainId": chain_id,
+        "provenAtHeight": height,
+        "blockTimestampUnixMs": timestamp_unix_ms,
+        "blockStateRootHex": hex::encode(block_state_root),
+        "stateRootHex": hex::encode(state_root),
         "consensusPkDigestHex": hex::encode(digest),
         "consensusKeyPinned": pinned,
         "exists": account.is_some(),
@@ -1559,9 +1793,6 @@ fn verify_cli_vetkd_key(args: &[String], base_url: &str) -> Result<Value, String
         return Err(
             "verify-key writes a trusted local MPK and does not accept --allow-unpinned".into(),
         );
-    }
-    if has_flag(args, "--cbor") {
-        return Err("verify-key expects JSON directory proofs (omit --cbor)".into());
     }
     let chain = get_opt_checked(args, "--chain-id")?.ok_or("missing --chain-id")?;
     let key: [u8; 32] = hex::decode(get_opt_checked(args, "--key-id")?.ok_or("missing --key-id")?)
@@ -1582,63 +1813,82 @@ fn verify_cli_vetkd_key(args: &[String], base_url: &str) -> Result<Value, String
                 .into(),
         );
     }
-    let out = get_opt_checked(args, "--out")?
-        .filter(|p| p.ends_with(".cbor"))
-        .ok_or("verify-key requires --out <mpk.cbor>")?;
-    let (url, accept) =
-        proof_request(format!("{base_url}/pki/vetkd/keys/{}", hex::encode(key)), args)?;
-    let response = http_request("GET", &url, None, Some(accept), &[])?;
+    let out = get_opt_checked(args, "--out")?.ok_or("verify-key requires --out <mpk.json|cbor>")?;
+    let out_fmt = resolve_output_wire_format(args, &out)?;
+    if let Some(ref rec_file) = get_opt_checked(args, "--record-out")? {
+        if rec_file == &out {
+            return Err("--record-out and --out must be distinct".into());
+        }
+        let _ = resolve_output_wire_format(args, rec_file)?;
+    }
+    let req_fmt = cli_explicit_wire_format(args)?.unwrap_or(out_fmt);
+    let mut path = format!("{base_url}/pki/vetkd/keys/{}", hex::encode(key));
+    let mut query = Vec::new();
+    if let Some(id) = get_opt_checked(args, "--known-landmark")? {
+        let id = id.parse::<u64>().map_err(|_| "invalid --known-landmark")?;
+        query.push(format!("known_landmark={id}"));
+    }
+    if has_flag(args, "--omit-pks") {
+        query.push("omit_pks=1".into());
+    }
+    if !query.is_empty() {
+        path.push('?');
+        path.push_str(&query.join("&"));
+    }
+    let response = http_request("GET", &path, None, Some(req_fmt.content_type()), &[])?;
     if response.status != 200 {
         return Err(format!("vetKD key directory HTTP {}", response.status));
     }
-    let body: serde_json::Value =
-        serde_json::from_slice(&response.body).map_err(|e| e.to_string())?;
+    let decoded_resp: rta_core::light_client::VetKdKeysResponse =
+        req_fmt.decode(&response.body)?;
     let trust = trust_bundle.verifier();
-    use rta_core::light_client::{verify_app_master_json_with_trust, AppMasterUse};
     let app_use = match get_opt_checked(args, "--app-use")?.as_deref() {
         None => None,
         Some("encrypt") => Some(AppMasterUse::Encrypt),
         Some("extract") => Some(AppMasterUse::Extract),
         _ => return Err("--app-use expects encrypt or extract".into()),
     };
-    let (height, mpk, status_str) = if body.get("masterKeyId").is_some() || app_use.is_some() {
+    let (height, mpk, status_str) = if decoded_resp.master_key_id.is_some() || app_use.is_some() {
         let (h, rec, validated) = if let Some(usage) = app_use {
-            verify_app_master_json_with_trust(&body, &chain, minimum, &trust, &key, usage)?
-        } else {
-            rta_core::light_client::verify_vetkd_master_json_with_trust(
-                &body, &chain, minimum, &trust, &key,
+            verify_app_master_wire(
+                req_fmt,
+                &response.body,
+                &chain,
+                minimum,
+                &trust,
+                &key,
+                usage,
             )?
+        } else {
+            verify_vetkd_master_wire(req_fmt, &response.body, &chain, minimum, &trust, &key)?
         };
         let st = format!("{:?}", rec.status);
         if let Some(file) = get_opt_checked(args, "--record-out")? {
-            if file == out {
-                return Err("--record-out and --out must be distinct".into());
-            }
-            fs::write(
-                file,
-                cbor2::to_canonical_vec(&rec).map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| e.to_string())?;
+            write_wire_file(args, &file, &rec, false)?;
         }
         (h, validated, st)
     } else {
         if get_opt_checked(args, "--record-out")?.is_some() {
             return Err("legacy K0 has no registered master record".into());
         }
-        let (h, retired, validated) =
-            rta_core::light_client::verify_vetkd_legacy_key_status_json_with_trust(
-                &body, &chain, minimum, &trust, &key,
-            )?;
+        let (h, retired, validated) = verify_vetkd_legacy_key_status_wire(
+            req_fmt,
+            &response.body,
+            &chain,
+            minimum,
+            &trust,
+            &key,
+        )?;
         let st = if retired { "Retired" } else { "Active" }.to_string();
         (h, validated, st)
     };
-    let bytes = cbor2::to_canonical_vec(mpk.raw_mpk()).map_err(|e| e.to_string())?;
-    fs::write(&out, bytes).map_err(|e| e.to_string())?;
+    let (saved_fmt, _) = write_wire_file(args, &out, mpk.raw_mpk(), false)?;
     Ok(json!({
         "masterKeyId": hex::encode(key),
         "status": status_str,
         "chainId": chain,
         "height": height,
+        "format": saved_fmt.as_str(),
         "out": out,
     }))
 }
@@ -1723,12 +1973,12 @@ fn run() -> Result<(), String> {
         "threshold" => threshold::run(&args, &base_url)?,
         "keygen" => keys::keygen(&args)?,
         "vanity" => keys::vanity(&args)?,
-        "status" => chain::status(&base_url)?,
+        "status" => chain::status(&args, &base_url)?,
         "faucet" => chain::faucet(&args, &base_url)?,
         "account" => chain::account(&args, &base_url)?,
         "blocks" => chain::blocks(&args, &base_url)?,
-        "audit-smt" => chain::audit_smt(&base_url)?,
-        "reserve-votes" => chain::reserve_votes(&base_url)?,
+        "audit-smt" => chain::audit_smt(&args, &base_url)?,
+        "reserve-votes" => chain::reserve_votes(&args, &base_url)?,
         "tx" => chain::tx(&args, &base_url)?,
         "iccsa" => iccsa::run(&args, &base_url)?,
         "mtc" => mtc::fetch(&args, &base_url)?,

@@ -41,8 +41,20 @@ def addresses(n):
             s.close()
 
 
-def fetch(addr, path, payload=None):
-    request = Request("http://" + addr + path, data=payload, headers={"Content-Type": "application/cbor"})
+def fetch(addr, path, payload=None, headers=None):
+    if headers is not None:
+        req_headers = dict(headers)
+        body = payload
+    elif payload is None:
+        req_headers = {}
+        body = None
+    elif isinstance(payload, (dict, list)):
+        body = json.dumps(payload).encode("utf-8")
+        req_headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    else:
+        body = bytes(payload)
+        req_headers = {"Content-Type": "application/cbor", "Accept": "application/cbor"}
+    request = Request("http://" + addr + path, data=body, headers=req_headers)
     with urlopen(request, timeout=3) as response:
         data = response.read()
         return json.loads(data) if response.headers.get_content_type() == "application/json" else data
@@ -115,19 +127,19 @@ def run(directory):
                     raise
                 time.sleep(0.2)
 
+    def status_encoded_value(status):
+        return status["proof"]["Simplex"]["proof"]["Inclusion"]["encoded_value"]
+
+    def status_anchor_height(status):
+        return status["proof"]["Simplex"]["target_header"]["height"]
+
     def verify_status(status):
-        height = status["anchor_height"]
-        packet = fetch_finalized(f"/chain/threshold/finality/{height}")
-        suffix = []
-        digest = status["simplex_digest_hex"]
-        while digest != status["certified_digest_hex"]:
-            assert len(suffix) < 512
-            block = fetch_finalized(f"/chain/block/{height + 1 + len(suffix)}")
-            suffix.append(block["simplex_block_cbor_hex"])
-            digest = block["digest_hex"]
-        bundle = dict(keys=keys, height=height, packet=packet.hex(), suffix=suffix, kind=status["type"],
-                      proof=status["verifiable_proof_cbor_hex"], value=status["encoded_value_hex"])
-        subprocess.run([example, "verify"], input=json.dumps(bundle), text=True, check=True)
+        subprocess.run(
+            [example, "verify"],
+            input=json.dumps({"keys": keys, "status": status}),
+            text=True,
+            check=True,
+        )
 
     vault = directory / "vault"
     passphrase_file = directory / "signer.passphrase"
@@ -165,7 +177,31 @@ def run(directory):
                 assert err.code == 400
             else:
                 raise AssertionError(f"{route} accepted an unsigned request")
-        assert fetch(edge, "/chain/tx", bytes.fromhex(fixture["mint"]))["accepted"]
+        # Single-format HTTP contract: mixing CBOR body with JSON Accept returns 406;
+        # unsupported Content-Type returns 415.
+        try:
+            fetch(
+                edge,
+                "/chain/tx",
+                bytes.fromhex(fixture["mint"]),
+                headers={"Content-Type": "application/cbor", "Accept": "application/json"},
+            )
+        except HTTPError as err:
+            assert err.code == 406
+        else:
+            raise AssertionError("mixed Content-Type/Accept on /chain/tx must return 406")
+        try:
+            fetch(
+                edge,
+                "/chain/tx",
+                b"{}",
+                headers={"Content-Type": "text/plain", "Accept": "application/json"},
+            )
+        except HTTPError as err:
+            assert err.code == 415
+        else:
+            raise AssertionError("unsupported Content-Type on /chain/tx must return 415")
+        assert fetch(edge, "/chain/tx", fixture["mint_json"])["accepted"]
         wait_until(lambda: all(fetch(a, account)["tx_nonce"] == 1 for a in rpc))
         gas = fetch(rpc[0], account)["total_gas"]
         order_file = directory / "order.cbor"
@@ -174,7 +210,7 @@ def run(directory):
         gateway = ["--url", "http://" + edge]
         order_response = subprocess.check_output(client + ["order", "--cbor-file", order_file] + gateway)
         admitted = json.loads(order_response)
-        assert admitted["response"]["accepted"] and not admitted["verified"]
+        assert admitted["response"]["accepted"] and not admitted["verified"] and admitted["format"] == "cbor"
         wait_until(lambda: all(fetch(a, account)["tx_nonce"] == 2 for a in rpc))
         wait_until(lambda: fetch(edge, "/chain/threshold/1")["type"] == "pending")
         query = json.loads(subprocess.check_output(client + ["status", "--call-id", "1"] + gateway))
@@ -187,8 +223,7 @@ def run(directory):
         ] + gateway))
         assert verified["verified"] and verified["call_id"] == 1 and verified["type"] == "pending"
         pending = query["response"]
-        assert pending["kind"] == "inclusion" and pending["proof_format"] == "qmdb-current-v8"
-        assert pending["verifiable_proof_cbor_hex"] and pending["certificate_hex"]
+        assert pending["call_id"] == 1 and "Inclusion" in pending["proof"]["Simplex"]["proof"]
         verify_status(pending)
         assert fetch(rpc[0], account)["total_gas"] == gas - 50
         try:
@@ -198,49 +233,50 @@ def run(directory):
         else:
             raise AssertionError("duplicate order accepted after finality")
         h = min(fetch(a, "/rpc/status")["height"] for a in rpc)
-        old = fetch(rpc[0], f"/rpc/block/{h}")["digest_hex"]
+        old = fetch(rpc[0], f"/rpc/block/{h}")["digest"]
         stop(processes.pop("3"))
         wait_until(lambda: min(fetch(a, "/rpc/status")["height"] for a in rpc[:3]) >= h + 2)
         launch(3)
         wait_until(lambda: fetch(rpc[3], "/rpc/status")["height"] >= h + 2)
-        assert fetch(rpc[3], f"/rpc/block/{h}")["digest_hex"] == old
-        digests = [fetch(a, f"/rpc/block/{h+1}")["digest_hex"] for a in rpc]
+        assert fetch(rpc[3], f"/rpc/block/{h}")["digest"] == old
+        digests = [fetch(a, f"/rpc/block/{h+1}")["digest"] for a in rpc]
         assert len(set(digests)) == 1
-        wait_until(lambda: fetch(rpc[3], "/rpc/threshold/1")["kind"] == "inclusion")
+        wait_until(lambda: "Inclusion" in fetch(rpc[3], "/rpc/threshold/1")["proof"]["Simplex"]["proof"])
         restored = fetch(rpc[3], "/rpc/threshold/1")
         if restored["type"] == "pending":
-            assert restored["encoded_value_hex"] == pending["encoded_value_hex"]
+            assert status_encoded_value(restored) == status_encoded_value(pending)
         else:
             assert restored["type"] == "receipt" and fetch(rpc[3], account)["total_gas"] == gas
         # No L2 committee is active on this isolated genesis. Wait for a
         # terminal Expired receipt and check exactly one consume-only refund.
         wait_until(lambda: all(fetch(a, "/rpc/threshold/1")["type"] == "receipt" for a in rpc), 360)
         receipts = [fetch(a, "/rpc/threshold/1") for a in rpc]
-        assert len({receipt["encoded_value_hex"] for receipt in receipts}) == 1
+        assert len({status_encoded_value(receipt) for receipt in receipts}) == 1
         verify_status(receipts[0])
-        assert fetch(edge, "/chain/threshold/1")["encoded_value_hex"] == receipts[0]["encoded_value_hex"]
+        assert status_encoded_value(fetch(edge, "/chain/threshold/1")) == status_encoded_value(receipts[0])
         for addr in rpc:
             settled = fetch(addr, account)
             assert settled["total_gas"] == gas and settled["received_gas"] == 50
-        # Fetch through the gateway, then verify offline using only the local anchor cache.
+        # Fetch through the gateway in both CBOR and default JSON, then verify offline using only the local anchor cache.
         beacon = [BIN / "rta-cli", "beacon"]
-        anchors = directory / "landmarks.cbor"
-        proof = directory / "beacon.cbor"
-        landmarks = json.loads(subprocess.check_output(beacon + [
-            "landmarks", "--trusted-pk", pins, "--cbor", "--out", anchors,
-        ] + gateway, env=env))
-        assert landmarks["status"] == "VALID" and landmarks["count"] > 0
-        landmark = landmarks["landmarks"][0]
-        subprocess.check_call(beacon + [
-            "get", "--height", "1", "--known-landmark", str(landmark["landmarkId"]),
-            "--cbor", "--out", proof,
-        ] + gateway, stdout=subprocess.DEVNULL, env=env)
-        verified_beacon = json.loads(subprocess.check_output(beacon + [
-            "verify", "--proof", proof, "--landmarks", anchors,
-        ], env=env))
-        assert verified_beacon["status"] == "VALID" and verified_beacon["height"] == 1
-        assert verified_beacon["proofHeight"] == landmark["treeSize"]
-        print(f"Stage 1: Four validators agreed through height {receipts[0]['anchor_height']}. "
+        for ext, fmt_flags in (("cbor", ["--cbor"]), ("json", [])):
+            anchors = directory / f"landmarks.{ext}"
+            proof = directory / f"beacon.{ext}"
+            landmarks = json.loads(subprocess.check_output(beacon + [
+                "landmarks", "--trusted-pk", pins, *fmt_flags, "--out", anchors,
+            ] + gateway, env=env))
+            assert landmarks["status"] == "VALID" and landmarks["count"] > 0 and landmarks["format"] == ext
+            landmark = landmarks["landmarks"][0]
+            subprocess.check_call(beacon + [
+                "get", "--height", "1", "--known-landmark", str(landmark["landmarkId"]),
+                *fmt_flags, "--out", proof,
+            ] + gateway, stdout=subprocess.DEVNULL, env=env)
+            verified_beacon = json.loads(subprocess.check_output(beacon + [
+                "verify", "--proof", proof, "--landmarks", anchors,
+            ], env=env))
+            assert verified_beacon["status"] == "VALID" and verified_beacon["height"] == 1
+            assert verified_beacon["proofHeight"] == landmark["treeSize"]
+        print(f"Stage 1: Four validators agreed through height {status_anchor_height(receipts[0])}. "
               "Signed order, proof, replay rejection, restart, expiry, refund and offline landmark verification passed.")
     finally:
         for proc in processes.values():

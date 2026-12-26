@@ -1,9 +1,17 @@
 use super::*;
+use crate::wire_codec::{
+    AdmissionResponse, ApiError, ChainBlocksPage, StandaloneBlockBody, StandaloneBlockResponse,
+    WireFormat,
+};
 
 pub(in crate::acme_server) fn status(
     stream: &mut ResponseBuf,
+    req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
     let st = shared_state.lock().unwrap();
     let c = &st.chain;
     let vote_median = c.current_reserve_vote_median_uqtn();
@@ -119,7 +127,7 @@ pub(in crate::acme_server) fn status(
         "currentSlot": c.clock.slot_at(unix_now_ms()),
         "lastBlockTimestampMs": c.last_block_timestamp_ms,
     });
-    let body = serde_json::to_vec_pretty(&json!({
+    let payload = json!({
         "version": "0.5.0-devnet-prototype",
         "chainId": c.chain_id,
         "height": c.height,
@@ -151,15 +159,19 @@ pub(in crate::acme_server) fn status(
             "allowLoopbackHttp01": st.config.allow_loopback_http01,
             "dns01Enabled": st.config.dns_resolver.is_some(),
         }
-    }))
-    .unwrap();
-    write_http_response(stream, 200, "OK", "application/json", &[], &body);
+    });
+    drop(st);
+    write_wire_response(stream, fmt, 200, "OK", &[], &payload);
 }
 
 pub(in crate::acme_server) fn reserve_votes(
     stream: &mut ResponseBuf,
+    req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
     let st = shared_state.lock().unwrap();
     let c = &st.chain;
     let vote_median = c.current_reserve_vote_median_uqtn();
@@ -175,7 +187,7 @@ pub(in crate::acme_server) fn reserve_votes(
             })
         })
         .collect();
-    let body = serde_json::to_vec_pretty(&json!({
+    let payload = json!({
         "reserveRateUqtn": c.gas_rate.reserve_rate_uqtn,
         "reserveEpoch": c.gas_rate.reserve_epoch,
         "nextReserveEpochHeight": (c.gas_rate.reserve_epoch + 1).saturating_mul(EPOCH_BLOCKS),
@@ -185,9 +197,9 @@ pub(in crate::acme_server) fn reserve_votes(
         "maxMintRateUqtn": MAX_GAS_MINT_RATE_UQTN,
         "voteCount": votes.len(),
         "votes": votes,
-    }))
-    .unwrap();
-    write_http_response(stream, 200, "OK", "application/json", &[], &body);
+    });
+    drop(st);
+    write_wire_response(stream, fmt, 200, "OK", &[], &payload);
 }
 
 pub(in crate::acme_server) fn app(
@@ -195,60 +207,35 @@ pub(in crate::acme_server) fn app(
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
-    use crate::qvsp::{AppAnchor, AppProof, AppQuery};
-    let cbor = wants_cbor(req);
-    let result = (|| -> Result<Vec<u8>, (u16, String)> {
+    use crate::qvsp::{AppAnchor, AppProof, AppProofPath, AppQuery};
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
+    let result = (|| -> Result<AppProof, (u16, String)> {
         let keys = AppQuery::proof_keys(&req.path["/chain/app/".len()..]).map_err(|e| (400, e))?;
-        // Capture the same immutable finalized index for all three paths.
         let idx = shared_state.lock().unwrap().get_or_build_v8_proof_index()?;
         let anchor = AppAnchor::Standalone {
-            block_json: serde_json::to_vec(&idx.block_json)
-                .map_err(|e| (500, e.to_string()))?
-                .into(),
-            public_key: hex::decode(&idx.pk_cbor_hex)
-                .map_err(|e| (500, e.to_string()))?
-                .into(),
-            signature: hex::decode(&idx.sig_cbor_hex)
-                .map_err(|e| (500, e.to_string()))?
-                .into(),
+            finality: Box::new(idx.finality.clone()),
         };
         let mut paths = Vec::with_capacity(keys.len());
         for key in keys {
-            let proof = idx.tree.prove(&key);
-            paths.push(
-                cbor2::to_canonical_vec(&proof)
-                    .map_err(|e| (500, e.to_string()))?
-                    .into(),
-            );
+            paths.push(AppProofPath::V8(idx.tree.prove(&key)));
         }
-        AppProof { anchor, paths }
-            .response(cbor)
-            .map_err(|e| (500, e))
+        Ok(AppProof { anchor, paths })
     })();
     match result {
-        Ok(bytes) => write_http_response(
+        Ok(proof) => write_wire_response(stream, fmt, 200, "OK", &[], &proof),
+        Err((code, e)) => write_wire_error(
             stream,
-            200,
-            "OK",
-            if cbor {
-                "application/cbor"
-            } else {
-                "application/json"
-            },
-            &[],
-            &bytes,
-        ),
-        Err((code, e)) => write_http_response(
-            stream,
+            fmt,
             code,
             match code {
                 400 => "Bad Request",
                 409 => "Conflict",
                 _ => "Internal Server Error",
             },
-            "application/json",
             &[],
-            json!({"error":e}).to_string().as_bytes(),
+            &ApiError::new(e),
         ),
     }
 }
@@ -258,31 +245,43 @@ pub(in crate::acme_server) fn state_proof(
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
     let key_hex = req.path.strip_prefix("/chain/state/proof/").unwrap_or("");
-    let (code, body) = match hex::decode(key_hex)
+    let Some(state_key) = hex::decode(key_hex)
         .ok()
         .and_then(|b| <[u8; 32]>::try_from(b).ok())
-    {
-        None => (
+    else {
+        write_wire_error(
+            stream,
+            fmt,
             400,
-            json!({ "error": "state_key must be 32 bytes (64 hex chars)" }),
-        ),
-        Some(state_key) => {
-            let idx_res = shared_state.lock().unwrap().get_or_build_v8_proof_index();
-            match idx_res.and_then(|idx| state_proof_json_from_index(&idx, &state_key)) {
-                Ok(v) => (200, v),
-                Err((c, e)) => (c, json!({ "error": e })),
-            }
+            "Bad Request",
+            &[],
+            &ApiError::new("state_key must be 32 bytes (64 hex chars)"),
+        );
+        return;
+    };
+    let idx_res = shared_state.lock().unwrap().get_or_build_v8_proof_index();
+    match idx_res {
+        Ok(idx) => {
+            let env = state_proof_envelope_from_index(&idx, &state_key);
+            write_wire_response(stream, fmt, 200, "OK", &[], &env);
         }
-    };
-    let reason = match code {
-        200 => "OK",
-        400 => "Bad Request",
-        409 => "Conflict",
-        _ => "Internal Server Error",
-    };
-    let bytes = serde_json::to_vec_pretty(&body).unwrap();
-    write_http_response(stream, code, reason, "application/json", &[], &bytes);
+        Err((code, e)) => write_wire_error(
+            stream,
+            fmt,
+            code,
+            if code == 409 {
+                "Conflict"
+            } else {
+                "Internal Server Error"
+            },
+            &[],
+            &ApiError::new(e),
+        ),
+    }
 }
 
 pub(in crate::acme_server) fn account_proof(
@@ -290,27 +289,48 @@ pub(in crate::acme_server) fn account_proof(
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
     let raw_id = req
         .path
         .strip_prefix("/chain/account/")
         .and_then(|r| r.strip_suffix("/proof"))
         .unwrap_or("");
-    let st = shared_state.lock().unwrap();
-    let (code, body) = match parse_account_id_str(raw_id) {
-        Err(e) => (400, json!({ "error": e })),
-        Ok(id) => match account_proof_json(&st.chain, &id) {
-            Ok(v) => (200, v),
-            Err((c, e)) => (c, json!({ "error": e })),
-        },
+    let Ok(id) = parse_account_id_str(raw_id) else {
+        write_wire_error(
+            stream,
+            fmt,
+            400,
+            "Bad Request",
+            &[],
+            &ApiError::new("invalid AccountId"),
+        );
+        return;
     };
-    let reason = match code {
-        200 => "OK",
-        400 => "Bad Request",
-        404 => "Not Found",
-        _ => "Conflict",
+    let res = {
+        let st = shared_state.lock().unwrap();
+        if !st.chain.accounts.contains_key(&id) {
+            Err((404, "account not found".to_string()))
+        } else {
+            account_proof_response(&st.chain, &id)
+        }
     };
-    let bytes = serde_json::to_vec_pretty(&body).unwrap();
-    write_http_response(stream, code, reason, "application/json", &[], &bytes);
+    match res {
+        Ok(resp) => write_wire_response(stream, fmt, 200, "OK", &[], &resp),
+        Err((code, e)) => write_wire_error(
+            stream,
+            fmt,
+            code,
+            match code {
+                404 => "Not Found",
+                409 => "Conflict",
+                _ => "Internal Server Error",
+            },
+            &[],
+            &ApiError::new(e),
+        ),
+    }
 }
 
 pub(in crate::acme_server) fn account(
@@ -318,31 +338,31 @@ pub(in crate::acme_server) fn account(
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
     let raw_id = req.path.strip_prefix("/chain/account/").unwrap_or("");
     let acct_id = match parse_account_id_str(raw_id) {
         Ok(id) => id,
         Err(e) => {
-            let body = serde_json::to_vec_pretty(&json!({ "error": e })).unwrap();
-            write_http_response(stream, 400, "Bad Request", "application/json", &[], &body);
+            write_wire_error(stream, fmt, 400, "Bad Request", &[], &ApiError::new(e));
             return;
         }
     };
-    let st = shared_state.lock().unwrap();
-    match format_chain_account_json(&st.chain, &acct_id) {
-        Some(v) => {
-            let body = serde_json::to_vec_pretty(&v).unwrap();
-            write_http_response(stream, 200, "OK", "application/json", &[], &body);
-        }
-        None => {
-            write_http_response(
-                stream,
-                404,
-                "Not Found",
-                "application/json",
-                &[],
-                br#"{"error":"account not found"}"#,
-            );
-        }
+    let view = {
+        let st = shared_state.lock().unwrap();
+        build_chain_account_view(&st.chain, &acct_id)
+    };
+    match view {
+        Some(v) => write_wire_response(stream, fmt, 200, "OK", &[], &v),
+        None => write_wire_error(
+            stream,
+            fmt,
+            404,
+            "Not Found",
+            &[],
+            &ApiError::new("account not found"),
+        ),
     }
 }
 
@@ -351,6 +371,9 @@ pub(in crate::acme_server) fn blocks(
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
     let from_h: u64 = req
         .query
         .get("from")
@@ -362,23 +385,24 @@ pub(in crate::acme_server) fn blocks(
         .and_then(|v| v.parse().ok())
         .unwrap_or(50)
         .min(200);
-    let st = shared_state.lock().unwrap();
-    let slice: Vec<_> = st
-        .chain
-        .block_summaries
-        .iter()
-        .filter(|b| b.height >= from_h)
-        .take(limit)
-        .cloned()
-        .collect();
-    let body = serde_json::to_vec_pretty(&json!({
-        "chainId": st.chain.chain_id,
-        "currentHeight": st.chain.height,
-        "count": slice.len(),
-        "blocks": slice,
-    }))
-    .unwrap();
-    write_http_response(stream, 200, "OK", "application/json", &[], &body);
+    let page = {
+        let st = shared_state.lock().unwrap();
+        let slice: Vec<_> = st
+            .chain
+            .block_summaries
+            .iter()
+            .filter(|b| b.height >= from_h)
+            .take(limit)
+            .cloned()
+            .collect();
+        ChainBlocksPage {
+            chain_id: st.chain.chain_id.clone(),
+            current_height: st.chain.height,
+            count: slice.len(),
+            blocks: slice,
+        }
+    };
+    write_wire_response(stream, fmt, 200, "OK", &[], &page);
 }
 
 pub(in crate::acme_server) fn block(
@@ -386,35 +410,53 @@ pub(in crate::acme_server) fn block(
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
-    let h_str = req.path.strip_prefix("/chain/block/").unwrap_or("");
-    let Ok(h) = h_str.parse::<u64>() else {
-        write_http_response(stream, 400, "Bad Request", "text/plain", &[], b"bad height");
+    let Some(fmt) = negotiate_or_406(stream, req) else {
         return;
     };
-    let st = shared_state.lock().unwrap();
-    if let Some(summary) = st.chain.block_summaries.iter().find(|b| b.height == h) {
-        let mut v = serde_json::to_value(summary).unwrap();
-        // Full body while the block is retained in memory: the audit trail of every gateway
-        // system operation and user transaction behind the committed state root.
-        if let Some(full) = st.chain.finalized_chain.iter().find(|b| b.height == h) {
-            v["body"] = json!({
-                "blockEntropyHex": hex::encode(full.block_entropy),
-                "systemOps": full.system_ops,
-                "gatewayFees": full.gateway_fees,
-                "txs": full.txs,
-            });
-        }
-        let body = serde_json::to_vec_pretty(&v).unwrap();
-        write_http_response(stream, 200, "OK", "application/json", &[], &body);
-    } else {
-        write_http_response(
+    let h_str = req.path.strip_prefix("/chain/block/").unwrap_or("");
+    let Ok(h) = h_str.parse::<u64>() else {
+        write_wire_error(
             stream,
+            fmt,
+            400,
+            "Bad Request",
+            &[],
+            &ApiError::new("bad height"),
+        );
+        return;
+    };
+    let resp = {
+        let st = shared_state.lock().unwrap();
+        st.chain
+            .block_summaries
+            .iter()
+            .find(|b| b.height == h)
+            .cloned()
+            .map(|summary| {
+                let body = st
+                    .chain
+                    .finalized_chain
+                    .iter()
+                    .find(|b| b.height == h)
+                    .map(|full| StandaloneBlockBody {
+                        block_entropy: ByteArray::new(full.block_entropy),
+                        system_ops: full.system_ops.clone(),
+                        gateway_fees: full.gateway_fees.clone(),
+                        txs: full.txs.clone(),
+                    });
+                StandaloneBlockResponse { summary, body }
+            })
+    };
+    match resp {
+        Some(r) => write_wire_response(stream, fmt, 200, "OK", &[], &r),
+        None => write_wire_error(
+            stream,
+            fmt,
             404,
             "Not Found",
-            "text/plain",
             &[],
-            b"block not found",
-        );
+            &ApiError::new("block not found"),
+        ),
     }
 }
 
@@ -423,72 +465,81 @@ pub(in crate::acme_server) fn receipt(
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
     let id_str = req.path.strip_prefix("/chain/receipt/").unwrap_or("");
     let Ok(cid) = id_str.parse::<u64>() else {
-        write_http_response(
+        write_wire_error(
             stream,
+            fmt,
             400,
             "Bad Request",
-            "text/plain",
             &[],
-            b"bad call_id",
+            &ApiError::new("bad call_id"),
         );
         return;
     };
-    let st = shared_state.lock().unwrap();
-    if let Some(rec) = st.chain.completed_receipts.get(&cid) {
-        let body = serde_json::to_vec_pretty(rec).unwrap();
-        write_http_response(stream, 200, "OK", "application/json", &[], &body);
-    } else {
-        write_http_response(
+    let rec = {
+        let st = shared_state.lock().unwrap();
+        st.chain.completed_receipts.get(&cid).cloned()
+    };
+    match rec {
+        Some(r) => write_wire_response(stream, fmt, 200, "OK", &[], &r),
+        None => write_wire_error(
             stream,
+            fmt,
             404,
             "Not Found",
-            "text/plain",
             &[],
-            b"receipt not found",
-        );
+            &ApiError::new("receipt not found"),
+        ),
     }
 }
 
 pub(in crate::acme_server) fn audit_smt(
     stream: &mut ResponseBuf,
+    req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
-    let st = shared_state.lock().unwrap();
-    let entries: Vec<Value> = st
-        .chain
-        .cert_registry
-        .records
-        .iter()
-        .map(|(k, r)| {
-            json!({
-                "smtKeyHex": hex::encode(k),
-                "serialHex": hex::encode(&r.serial_bytes),
-                "subjectDn": r.subject_dn,
-                "spkiSha256Hex": hex::encode(*r.spki_sha256),
-                "loggedAtHeight": r.logged_at_height,
-                "updatedAtHeight": r.updated_at_height,
-                "expiresAtHeight": r.expires_at_height,
-                "status": match r.status {
-                    CertLifecycleStatus::PendingIssuance { call_id } => json!({"pending": call_id}),
-                    CertLifecycleStatus::CanceledIssuance { call_id, reason_code } => json!({"canceled":call_id,"reason":reason_code}),
-                    CertLifecycleStatus::Active => json!("active"),
-                    CertLifecycleStatus::Revoked { reason_code } => json!({"revoked": reason_code}),
-                },
-                "revocationDateUtc": st.chain.cert_registry.revocation_dates.get(k),
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
+    let payload = {
+        let st = shared_state.lock().unwrap();
+        let entries: Vec<Value> = st
+            .chain
+            .cert_registry
+            .records
+            .iter()
+            .map(|(k, r)| {
+                json!({
+                    "smtKeyHex": hex::encode(k),
+                    "serialHex": hex::encode(&r.serial_bytes),
+                    "subjectDn": r.subject_dn,
+                    "spkiSha256Hex": hex::encode(*r.spki_sha256),
+                    "loggedAtHeight": r.logged_at_height,
+                    "updatedAtHeight": r.updated_at_height,
+                    "expiresAtHeight": r.expires_at_height,
+                    "status": match r.status {
+                        CertLifecycleStatus::PendingIssuance { call_id } => json!({"pending": call_id}),
+                        CertLifecycleStatus::CanceledIssuance { call_id, reason_code } => json!({"canceled":call_id,"reason":reason_code}),
+                        CertLifecycleStatus::Active => json!("active"),
+                        CertLifecycleStatus::Revoked { reason_code } => json!({"revoked": reason_code}),
+                    },
+                    "revocationDateUtc": st.chain.cert_registry.revocation_dates.get(k),
+                })
             })
+            .collect();
+        json!({
+            "blockHeight": st.chain.height,
+            "smtRootHex": hex::encode(st.chain.cert_registry.root()),
+            "mtcWindowId": st.mtc_window_id,
+            "recordCount": entries.len(),
+            "records": entries,
         })
-        .collect();
-    let body = serde_json::to_vec_pretty(&json!({
-        "blockHeight": st.chain.height,
-        "smtRootHex": hex::encode(st.chain.cert_registry.root()),
-        "mtcWindowId": st.mtc_window_id,
-        "recordCount": entries.len(),
-        "records": entries,
-    }))
-    .unwrap();
-    write_http_response(stream, 200, "OK", "application/json", &[], &body);
+    };
+    write_wire_response(stream, fmt, 200, "OK", &[], &payload);
 }
 
 pub(in crate::acme_server) fn faucet(
@@ -496,34 +547,30 @@ pub(in crate::acme_server) fn faucet(
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
-    let mut st = shared_state.lock().unwrap();
-    if !st.config.devnet_faucet_enabled {
-        write_http_response(
-            stream,
-            403,
-            "Forbidden",
-            "application/json",
-            &[],
-            br#"{"error":"devnet faucet is disabled on this node"}"#,
-        );
+    let Some(resp_fmt) = negotiate_or_406(stream, req) else {
         return;
-    }
-    let Ok(freq) = serde_json::from_slice::<FaucetHttpRequest>(&req.body) else {
-        write_http_response(
-            stream,
-            400,
-            "Bad Request",
-            "application/json",
-            &[],
-            br#"{"error":"invalid faucet JSON payload"}"#,
-        );
+    };
+    let Some(req_fmt) = request_wire_or_415(stream, req, resp_fmt) else {
         return;
+    };
+    let freq: FaucetHttpRequest = match req_fmt.decode(&req.body) {
+        Ok(f) => f,
+        Err(e) => {
+            write_wire_error(
+                stream,
+                resp_fmt,
+                400,
+                "Bad Request",
+                &[],
+                &ApiError::new(format!("invalid faucet payload: {e}")),
+            );
+            return;
+        }
     };
     let acct_id = match parse_account_id_str(&freq.account_id) {
         Ok(id) => id,
         Err(e) => {
-            let body = serde_json::to_vec_pretty(&json!({ "error": e })).unwrap();
-            write_http_response(stream, 400, "Bad Request", "application/json", &[], &body);
+            write_wire_error(stream, resp_fmt, 400, "Bad Request", &[], &ApiError::new(e));
             return;
         }
     };
@@ -531,8 +578,7 @@ pub(in crate::acme_server) fn faucet(
         Some(ns) => match parse_u128_nonce_str(ns) {
             Ok(n) => n,
             Err(e) => {
-                let body = serde_json::to_vec_pretty(&json!({ "error": e })).unwrap();
-                write_http_response(stream, 400, "Bad Request", "application/json", &[], &body);
+                write_wire_error(stream, resp_fmt, 400, "Bad Request", &[], &ApiError::new(e));
                 return;
             }
         },
@@ -541,32 +587,21 @@ pub(in crate::acme_server) fn faucet(
     let opening = match (
         &freq.cred_id,
         &freq.alg,
-        &freq.public_key_hex,
-        &freq.pop_hex,
+        &freq.public_key,
+        &freq.pop,
     ) {
-        (Some(cid), Some(alg_s), Some(pk_hex), Some(pop_hex)) => {
-            let (Ok(pk_bytes), Ok(pop_bytes)) = (hex::decode(pk_hex), hex::decode(pop_hex)) else {
-                write_http_response(
-                    stream,
-                    400,
-                    "Bad Request",
-                    "application/json",
-                    &[],
-                    br#"{"error":"invalid public_key_hex or pop_hex"}"#,
-                );
-                return;
-            };
+        (Some(cid), Some(alg_s), Some(pk_bytes), Some(pop_bytes)) => {
             let alg = match alg_s.as_str() {
                 "ML-DSA-65" | "-49" | "mldsa65" => CosePasskeyAlg::MlDsa65PostQuantum,
                 "ES256" | "-7" | "es256" => CosePasskeyAlg::Es256Classical,
                 _ => {
-                    write_http_response(
+                    write_wire_error(
                         stream,
+                        resp_fmt,
                         400,
                         "Bad Request",
-                        "application/json",
                         &[],
-                        br#"{"error":"alg must be ML-DSA-65 or ES256"}"#,
+                        &ApiError::new("alg must be ML-DSA-65 or ES256"),
                     );
                     return;
                 }
@@ -576,16 +611,27 @@ pub(in crate::acme_server) fn faucet(
                     webauthn_rp_id_sha256: None,
                     cred_id: cid.clone(),
                     alg,
-                    public_key_bytes: ByteBuf::from(pk_bytes),
+                    public_key_bytes: pk_bytes.clone(),
                 },
                 derivation_nonce,
                 pq_lock: freq.pq_lock,
-                pop_cose_sign1: ByteBuf::from(pop_bytes),
+                pop_cose_sign1: pop_bytes.clone(),
             })
         }
         _ => None,
     };
-    // Recorded as a `FaucetCredit` system operation and sealed in its own block.
+    let mut st = shared_state.lock().unwrap();
+    if !st.config.devnet_faucet_enabled {
+        write_wire_error(
+            stream,
+            resp_fmt,
+            403,
+            "Forbidden",
+            &[],
+            &ApiError::new("devnet faucet is disabled on this node"),
+        );
+        return;
+    }
     let res = st.chain.settle_gateway_operation(
         GATEWAY_PROPOSER_ACCOUNT,
         GatewayOperation {
@@ -605,13 +651,13 @@ pub(in crate::acme_server) fn faucet(
         Ok(_) => {
             st.sync_block_header_snapshot();
             st.persist_snapshot();
-            let resp = format_chain_account_json(&st.chain, &acct_id).unwrap();
-            let body = serde_json::to_vec_pretty(&resp).unwrap();
-            write_http_response(stream, 200, "OK", "application/json", &[], &body);
+            let resp = build_chain_account_view(&st.chain, &acct_id).unwrap();
+            drop(st);
+            write_wire_response(stream, resp_fmt, 200, "OK", &[], &resp);
         }
         Err(e) => {
-            let body = serde_json::to_vec_pretty(&json!({ "error": e })).unwrap();
-            write_http_response(stream, 400, "Bad Request", "application/json", &[], &body);
+            drop(st);
+            write_wire_error(stream, resp_fmt, 400, "Bad Request", &[], &ApiError::new(e));
         }
     }
 }
@@ -650,23 +696,30 @@ pub(in crate::acme_server) fn submit(
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
-    let is_cbor = req
-        .headers
-        .get("content-type")
-        .is_some_and(|ct| ct.contains("application/cbor"));
-    let tx_res: Result<SignedPasskeyTx, String> = if is_cbor {
-        cbor2::from_slice(&req.body).map_err(|e| format!("CBOR tx decode error: {}", e))
-    } else {
-        serde_json::from_slice(&req.body).map_err(|e| format!("JSON tx decode error: {}", e))
+    let Some(resp_fmt) = negotiate_or_406(stream, req) else {
+        return;
     };
-    let tx = match tx_res {
+    let Some(req_fmt) = request_wire_or_415(stream, req, resp_fmt) else {
+        return;
+    };
+    let is_cbor = req_fmt == WireFormat::Cbor;
+    let tx: SignedPasskeyTx = match req_fmt.decode(&req.body) {
         Ok(t) => t,
         Err(e) => {
-            let body = serde_json::to_vec_pretty(&json!({ "error": e })).unwrap();
-            write_http_response(stream, 400, "Bad Request", "application/json", &[], &body);
+            write_wire_error(
+                stream,
+                resp_fmt,
+                400,
+                "Bad Request",
+                &[],
+                &ApiError::new(e),
+            );
             return;
         }
     };
+    let tx_sender = tx.sender;
+    let tx_nonce = tx.nonce;
+    let tx_id = tx.split_witness().0.tx_id();
     let mut st = shared_state.lock().unwrap();
     let mut revoked_serials: Vec<Vec<u8>> = match &tx.payload {
         SystemPrimitivePayload::RevokeCert { serial_be, .. } => vec![serial_be.to_vec()],
@@ -784,23 +837,18 @@ pub(in crate::acme_server) fn submit(
                 }
             }
             if let Err(persist_err) = st.try_persist_snapshot() {
-                let body = serde_json::to_vec_pretty(&json!({
-                    "error": format!("PERSISTENCE_FAILED: {persist_err}"),
-                }))
-                .unwrap();
-                write_http_response(
+                drop(st);
+                write_wire_error(
                     stream,
+                    resp_fmt,
                     503,
                     "Service Unavailable",
-                    "application/json",
                     &[],
-                    &body,
+                    &ApiError::new(format!("PERSISTENCE_FAILED: {persist_err}")),
                 );
                 return;
             }
             if let Some((target, registered_cert)) = registered_leaf {
-                // Cache the Standalone DER if available. Serial lookup can also assemble
-                // it later from the persisted key and log if this step is interrupted.
                 let (guard, ready) = ensure_checkpoint(shared_state, st, target, unix_now_secs());
                 st = guard;
                 if ready.is_ok() {
@@ -821,26 +869,28 @@ pub(in crate::acme_server) fn submit(
             } else {
                 "rpc-tx-json"
             });
-            if wants_cbor(req) {
-                let cbor = cbor2::to_canonical_vec(&summary).unwrap();
-                write_http_response(stream, 200, "OK", "application/cbor", &[], &cbor);
-            } else {
-                let body = serde_json::to_vec_pretty(&json!({
-                    "status": "finalized",
-                    "encoding": if is_cbor { "cbor" } else { "json" },
-                    "block": summary,
-                }))
-                .unwrap();
-                write_http_response(stream, 200, "OK", "application/json", &[], &body);
-            }
+            drop(st);
+            let resp = AdmissionResponse {
+                accepted: true,
+                status: Some("finalized".to_string()),
+                tx_id: Some(ByteArray::new(tx_id)),
+                sender: Some(tx_sender),
+                nonce: Some(tx_nonce),
+                block: Some(summary),
+                ..Default::default()
+            };
+            write_wire_response(stream, resp_fmt, 200, "OK", &[], &resp);
         }
         Err(e) => {
-            let body = serde_json::to_vec_pretty(&json!({
-                "status": "rejected",
-                "error": e,
-            }))
-            .unwrap();
-            write_http_response(stream, 400, "Bad Request", "application/json", &[], &body);
+            drop(st);
+            write_wire_error(
+                stream,
+                resp_fmt,
+                400,
+                "Bad Request",
+                &[],
+                &ApiError::with_status(e, "rejected"),
+            );
         }
     }
 }

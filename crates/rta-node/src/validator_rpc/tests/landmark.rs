@@ -287,8 +287,10 @@ fn wave_l1_3_cbor_zero_signature_landmark_beacon_tsa_and_tx_proofs() {
                 );
                 assert_eq!(lm_code, 200);
                 assert_eq!(lm_ct, "application/cbor");
-                let lms: Vec<rta_core::block::L1LandmarkRecord> =
+                let lm_page: rta_core::wire_codec::L1LandmarksPage =
                     cbor2::from_slice(&lm_body).unwrap();
+                assert_eq!(lm_page.count, 1);
+                let lms = lm_page.landmarks;
                 assert_eq!(lms.len(), 1);
                 let (page_code, _, page) = http_get_with_accept(
                     &gw_clone,
@@ -297,8 +299,9 @@ fn wave_l1_3_cbor_zero_signature_landmark_beacon_tsa_and_tx_proofs() {
                 );
                 assert_eq!(page_code, 200);
                 assert!(
-                    cbor2::from_slice::<Vec<rta_core::block::L1LandmarkRecord>>(&page)
+                    cbor2::from_slice::<rta_core::wire_codec::L1LandmarksPage>(&page)
                         .unwrap()
+                        .landmarks
                         .is_empty()
                 );
                 let anchor = rta_core::light_client::verify_l1_landmark_record(
@@ -322,7 +325,7 @@ fn wave_l1_3_cbor_zero_signature_landmark_beacon_tsa_and_tx_proofs() {
                 // The same envelope binds account and arbitrary QMDB proofs.
                 let key = cert_state_key(&[0xee; 32]);
                 for accept in ["application/cbor", "application/json"] {
-                    let (code, _, bytes) = http_get_with_accept(
+                    let (code, ct_hdr, bytes) = http_get_with_accept(
                         &gw_clone,
                         &format!(
                             "/chain/state/proof/{}?omit_pks=1&known_landmark=1",
@@ -331,15 +334,13 @@ fn wave_l1_3_cbor_zero_signature_landmark_beacon_tsa_and_tx_proofs() {
                         accept,
                     );
                     assert_eq!(code, 200, "{}", String::from_utf8_lossy(&bytes));
-                    let env: rta_core::light_client::SimplexStateProofCbor =
-                        if accept == "application/cbor" {
-                            cbor2::from_slice(&bytes).unwrap()
-                        } else {
-                            rta_core::light_client::SimplexStateProofCbor::from_json(
-                                &serde_json::from_slice(&bytes).unwrap(),
-                            )
-                            .unwrap()
-                        };
+                    assert_eq!(ct_hdr, accept);
+                    let fmt = rta_core::wire_codec::WireFormat::from_content_type(accept).unwrap();
+                    let outer: rta_core::light_client::StateProofEnvelope =
+                        fmt.decode(&bytes).unwrap();
+                    let rta_core::light_client::StateProofEnvelope::Simplex(env) = outer else {
+                        panic!("expected Simplex state proof envelope");
+                    };
                     assert!(VerifiableStateProof::verify_portable(&env, &key, &trust)
                         .unwrap()
                         .is_none());
@@ -531,12 +532,19 @@ fn wave_l1_3_cbor_zero_signature_landmark_beacon_tsa_and_tx_proofs() {
                     assert_eq!((code, ct.as_str()), (200, accept));
                     assert_eq!(http_get_with_accept(&gw_clone, &path, accept).2, bytes);
                     let token = if accept == "application/cbor" {
-                        let mut env: rta_core::light_client::SimplexTsaProofCbor =
+                        let outer: rta_core::light_client::TimestampTokenEnvelope =
                             cbor2::from_slice(&bytes).unwrap();
+                        let rta_core::light_client::TimestampTokenEnvelope::Simplex(mut env) = outer
+                        else {
+                            panic!("expected Simplex TSA envelope");
+                        };
                         assert!(env.tx_entry.is_none() && env.sysop_entry.is_some());
                         env.tx_ordinal += 1;
                         assert!(rta_core::light_client::verify_timestamp_token_cbor(
-                            &cbor2::to_canonical_vec(&env).unwrap(),
+                            &cbor2::to_canonical_vec(
+                                &rta_core::light_client::TimestampTokenEnvelope::Simplex(env)
+                            )
+                            .unwrap(),
                             Some(&op_digest),
                             &trust,
                         )
@@ -554,7 +562,7 @@ fn wave_l1_3_cbor_zero_signature_landmark_beacon_tsa_and_tx_proofs() {
                             Some(&op_digest),
                             Some(&pk_digest),
                         );
-                        body["tsaTxOrdinal"] = json!(0);
+                        body["Simplex"]["tx_ordinal"] = json!(99);
                         assert!(rta_core::light_client::verify_timestamp_token_json(
                             &body,
                             Some(&op_digest),

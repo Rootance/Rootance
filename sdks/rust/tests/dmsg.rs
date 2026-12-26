@@ -120,7 +120,10 @@ fn proof(client: &LocalClient, query: &AppQuery) -> AppProof {
         view.state,
         bytes.len(),
         json.len(),
-        p.paths.iter().map(|v| v.len()).collect::<Vec<_>>(),
+        p.paths
+            .iter()
+            .map(|v| cbor2::serialized_size(v).unwrap())
+            .collect::<Vec<_>>(),
         t.elapsed().as_micros()
     );
     p

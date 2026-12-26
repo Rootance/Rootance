@@ -5,6 +5,16 @@
 Default base URL: `http://127.0.0.1:18880` (override externally with `--public-url`).
 HTTP limits: max body **`4 MiB`** (`413 Payload Too Large` on `rta-core` ACME gateway; `2 MiB` wire / `1 MiB` decoded CBOR on `rta-validator` / `rta-gateway` transaction routes), max **64** headers, max **8 KiB** header line, **10 s** I/O timeouts, **128** concurrent connections, **`10,000`** active FIFO `Replay-Nonce`s.
 
+### Content Negotiation & Isomorphic JSON / CBOR Wire Contract
+
+All native Rootance HTTP endpoints (excluding RFC 8555 ACME v2, static PEM/CRL certificates, C2SP `mtc-tlog` tiles/signed-notes, and Prometheus `/metrics`) support **both** `application/json` and `application/cbor` symmetrically through [`WireFormat`](../crates/rta-core/src/wire_codec.rs) while enforcing a strict **single-format-per-exchange** rule:
+
+1. **Human-facing default (`application/json`)**: `GET` requests without an explicit `Accept` header (or with `Accept: */*`) default to `application/json`. Pass `Accept: application/cbor` or `?format=cbor` (`?format=json` also supported) to select CBOR. Negotiated responses include `Vary: Accept`.
+2. **No format mixing (`415` / `406`)**:
+   - Non-JWS `POST` routes require `Content-Type: application/json` or `Content-Type: application/cbor` (returning `415 Unsupported Media Type` otherwise) and require `Accept` (if present and not `*/*`) and `?format=` (if present) to match the request `Content-Type` (returning `406 Not Acceptable` if JSON and CBOR are mixed in the same HTTP exchange, or if `?format=` conflicts with an explicit `Accept`).
+   - ACME v2 routes (`/acme/*`) follow RFC 8555 (`Content-Type: application/jose+json`, errors as `application/problem+json`, certificates as `application/pem-certificate-chain(-with-properties)`). JWS-authenticated `/pki/{vetkd/derive,tsa/timestamp,iccsa/*}` routes accept RFC 8555 `application/jose+json` requests while negotiating `application/json` (default) or `application/cbor` for their structured response payloads.
+3. **1:1 Isomorphic Schemas (Zero `*CborHex` Russian-Doll Wrapping)**: Every native wire struct and light-client proof envelope (`StateProofEnvelope`, `AccountProofResponse`, `CertProofResponse`, `VetKdKeysResponse`, `PublicTimelockKeyResponse`, `BeaconProofEnvelope`, `TimestampTokenEnvelope`, `ThresholdStatusResponse`, `AppProof`, `MtcDualTrackTreeHead`, `ChainAccountView`, `SignedPasskeyTx`, `AdmissionResponse`, `TxBatchResponse`) derives `cbor2::Cbor` with positive integer CBOR keys in `application/cbor` (`ByteBuf` / `ByteArray<N>` encoded as raw `bstr`) and field-name keys in `application/json` (`ByteBuf` / `ByteArray<N>` encoded as lowercase hexadecimal strings via `HexHumanSerializer` / `HexHumanDeserializer`).
+
 ---
 
 ## 1. Endpoint Summary (50 Gateway Routes + 7 Simplex Threshold Protocol Routes)
@@ -33,7 +43,7 @@ HTTP limits: max body **`4 MiB`** (`413 Payload Too Large` on `rta-core` ACME ga
 
 | Method | Path | Auth | Content-Type | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `GET` | `/pki/mtc/tree-head` | Public | JSON or `application/cbor` (`?format=cbor` / `Accept`) | Dual-track IETF PLANTS MTC status (`trackA` `log=1..=32768`, `trackB` `log=32769..=65535`, `ctMmbRootHex`, `mirrorCosigners`), or canonical CBOR `MtcDualTrackTreeHeadCbor` (carrying both tracks' log numbers, sizes, roots, and optional `MtcCheckpoint`s) when `?format=cbor` |
+| `GET` | `/pki/mtc/tree-head` | Public | JSON or CBOR (`Accept` / `?format=`) | Isomorphic `MtcDualTrackTreeHead` status (`mtc_window_id`, `ct_mmb_root`, `mirror_cosigners`, `track_a` `log_number=1..=32768`, `track_b` `log_number=32769..=65535`, tree sizes, root hashes, latest landmarks, and optional `MtcCheckpoint`s) |
 | `GET` | `/pki/mtc/{track}/ca.pem` | Public | `application/x-pem-file` | RFC 9925 unsigned MTC CA trust-anchor certificate (`id-pe-mtcCertificationAuthority-SHA256 = 1.3.6.1.5.5.7.1.38`, plus non-critical C2SP log-prefix discovery extension `1.3.6.1.4.1.64829.2.2` encoded as ASN.1 `SEQUENCE OF IA5String` `{base_url}/mtc/{track}`) for `track-a` (`56555.1`) or `track-b` (`56555.2`) |
 | `GET` | `/pki/mtc/{track}/cosigners.json` | Public | `application/json` | Trusted CA Cosigner, independent Mirror Cosigner public keys, active Landmark subtrees aggregated across live + draining generations, and **CA-signed revocation, retired-generation & active-landmark feed** (`revokedSerials`, `retiredSerialRanges`, `activeLandmarkSubtrees`, `statusIssuedAtUnix`, `statusExpiresAtUnix`, `statusSignatureHex` over `"QTN-MTC-REVOCATION-STATUS-V3\n\0"`) |
 | `POST` | `/pki/mtc/{track}/advance-landmark` | Operator Bearer (`X-QTN-Operator-Token` / `Authorization: Bearer`) | `application/json` | Promotes the next Landmark strictly up to the latest policy-cosigned checkpoint (optional `?log=<log_number>` targets a draining generation; `403` when `--operator-token` is unset, `401` on missing token; periodic background scheduler runs automatically every `--mtc-landmark-interval-secs`) |
@@ -45,19 +55,19 @@ HTTP limits: max body **`4 MiB`** (`413 Payload Too Large` on `rta-core` ACME ga
 | `GET` | `/pki/ica.pem` | Public | `application/x-pem-file` | Issuing CA X.509v3 PEM (AIA `caIssuers` target) |
 | `GET` | `/pki/crl.pem` | Public | `application/pkix-crl` | The issuing CA signs this seven-day CRL for X.509 leaves. ACME leaf revocation triggers re-signing. MTC revocations appear in the track status feed. |
 | `GET` | `/pki/root-crl.pem` | Public | `application/pkix-crl` | Root-signed CRL for CA certificates (ICA distribution point `https://pki.rootance.org/root-crl.pem`). Fetching either CRL refreshes any list at least 3.5 days old. Each signature advances `cRLNumber`. |
-| `GET` | `/pki/consensus-pk` | Public | `application/json` | `43-of-64` 52-bit NTT consensus public key (`ConsensusPublicKey`) |
-| `GET` | `/pki/vetkd/keys` | Public | `application/json` | Finalized GLOBAL inclusion proof, `legacyMasterKeyId`, plus bounded multi-master directory proof (`directoryProof` over `NS_VETKD_KEY` `id = [0]`), `directoryVersion`, `activeIdentityKeyId`, and live `masters[]` summary when registered. Verify offline via `verify_vetkd_directory_json`. |
-| `GET` | `/pki/vetkd/keys/{keyId}` | Public | `application/json` | Finalized inclusion proof (`GLOBAL` for legacy K₀, or `NS_VETKD_KEY` `id = [2, K]` `VetKdMasterRecord` + optional `budgetProof` / `directoryProof` for registered multi-master keys) with cached `mpkCborHex`. Verify offline via `rta-cli vetkd verify-key` (`verify_vetkd_master_json` / `verify_vetkd_legacy_key_json`). Unknown keys return 404; unsealed state returns 409. |
-| `GET` | `/pki/vetkd/mpk` | Public | `application/json` | Module-MP12 true offline FO-IBE `PQ-vetKD` master public key (`VetKdIbeMasterPublicKeyV3`, `MPK = (rho_A, B)`) |
-| `GET` | `/pki/iccsa/credential/{hex_uri}` | Public | `application/json` | Fetch `PqIccsaCredential` (`hex_uri = hex(utf8(identity_uri))`) |
-| `GET` | `/pki/status` | Public | `application/json` | Cluster health, 13 P2P node states, WAL status, bundle queue depth, MTC window |
+| `GET` | `/pki/consensus-pk` | Public | JSON or CBOR | `43-of-64` 52-bit NTT consensus public key (`ConsensusPublicKey`) |
+| `GET` | `/pki/vetkd/keys` | Public | JSON or CBOR | Isomorphic `VetKdKeysResponse`: finalized `primary_proof` (`StateProofEnvelope` over `GLOBAL`), `legacy_master_key_id`, and optional bounded multi-master `directory` + `directory_proof` (`SubStateProof` over `NS_VETKD_KEY` `id = [0]`). Verify offline via `VetKdKeysResponse::verify_directory` / `verify_vetkd_directory_json`. |
+| `GET` | `/pki/vetkd/keys/{keyId}` | Public | JSON or CBOR | Isomorphic `VetKdKeysResponse`: finalized `primary_proof` (`GLOBAL` for legacy K₀, or `NS_VETKD_KEY` `id = [2, K]` `VetKdMasterRecord` + optional `budget_proof` / `directory_proof` for registered multi-master keys) with structured `mpk` (`VetKdIbeMasterPublicKeyV3`). Verify offline via `rta-cli vetkd verify-key` (`verify_vetkd_master_wire` / `verify_app_master_wire`). Unknown keys return `404`; unsealed state returns `409`. |
+| `GET` | `/pki/vetkd/mpk` | Public | JSON or CBOR | Module-MP12 true offline FO-IBE `PQ-vetKD` master public key (`VetKdIbeMasterPublicKeyV3`, `MPK = (rho_a, b_packed, mpk_digest)`) |
+| `GET` | `/pki/iccsa/credential/{hex_uri}` | Public | JSON or CBOR | Fetch `PqIccsaCredential` (`hex_uri = hex(utf8(identity_uri))`) |
+| `GET` | `/pki/status` | Public | JSON or CBOR | Cluster health, 13 P2P node states, WAL status, bundle queue depth, MTC window |
 | `POST` | `/pki/iccsa/register` | JWS (`kid`) | `application/jose+json` | Register a Track B `identity_uri` in the on-chain identity registry (`5 Gas`). `scheme://<dns-name>/…` and `did:web:<dns-name>` need a current ACME authorization of the SAME account for that host (a fresh proof also transfers ownership); `rta://<own AccountId>/…` is account-scoped; `urn:` / other `did:` methods are first-come, owner-only; `dns:` is reserved. Re-binding supersedes (revokes, reason 4) the previous record in the same block |
 | `POST` | `/pki/iccsa/rotate` | JWS (`kid`) | `application/jose+json` | Rotate `spki_sha256_hex` for an owned `identity_uri` (`5 Gas`; same rules, old record superseded) |
 | `POST` | `/pki/iccsa/revoke` | JWS (`kid`) | `application/jose+json` | Revoke an owned `identity_uri` (**`0 Gas`**, prepaid at registration; rolls MTC head) |
 | `POST` | `/pki/vetkd/derive` | JWS (`kid`) | `application/jose+json` | One-round dense-ternary `Z_Q[Y]/(Y^2048 + 1)` Ring-LWE transport-blinded Module-MP12 identity-key extraction (`50 Gas`): each participating replica runs active-secure oblivious `SampleG` (`mp12_mpc.rs`, `sample_g_draws = 1`) and releases a blinded share (`0` STARKs on the optimistic happy path; `58`-query Proven Johnson-Bound `112 × 4,096` `KoalaBear` `VetKdExtractShareAir` invoked strictly on dispute; `0` client ciphertext STARK; `ciphertext` is optional when extracting reusable `sk_id` across `AccountPrivate` / `VerifiedDomain` / `TimeLock` / `TimeLockUnixSec` scopes). For `"scope": "timelock-utc"` (`chain:<chain_id>\|timelock-utc:<secs>`, default sub-identity `"public"`; strictly gated on finalized `last_block_timestamp_ms < unlock_unix_secs * 1000` returning `425 Too Early` `TIMELOCK_LOCKED`), `"public_tpk": true` deduplicates concurrent requests and write-once archives the `26,880 B` 20-bit packed `PublicTimelockKeyRecord` into `NS_BEACON`. An optional `Idempotency-Key` header (1–128 visible ASCII bytes; without it the request fingerprint is the key) makes resubmission safe: a finished request returns its stored response with `X-VetKd-Idempotent-Replay: true`, and reusing a key with other parameters returns `409`. `Prefer: respond-async` or `?async=1` returns `202` with `Location: /pki/vetkd/derive/{requestId}` (`429` while 32 asynchronous jobs are running) |
-| `GET` | `/pki/vetkd/derive/{requestId}` | Public | `application/json` | Poll a derivation job: `200` with the encrypted aggregate, `202` while it runs, the stored `application/problem+json` error if it failed (the next `POST` retries it), or `404` `UNKNOWN_VETKD_REQUEST`. Jobs live in gateway memory and only the newest 256 finished entries are kept |
-| `POST` | `/pki/tsa/timestamp` | JWS (`kid`) | `application/jose+json` | Post-Quantum Trusted Timestamp Authority (**`1 Gas`**, `GAS_COST_LIGHT_STATE`): anchors a 32-byte `digest_hex` into `NS_BEACON` (`TimestampAnchorRecord` binding `anchored_height`, exact finalizing block `timestamp_unix_ms`, `fast_beacon`, `latest_strong_beacon`, and submitter `AccountId`) via `SystemOp::AnchorTimestampDigest`, returning an offline-verifiable `V8StateProof` + `BlockFinality` timestamp token. Any authenticated retry returns `200 OK`, `alreadyAnchored: true`, `idempotentRetry: true` and the original `submitter` without a second debit. Snapshot persistence errors return `503` |
-| `GET` | `/pki/tsa/timestamp/{digestHex}` | Public | `application/json` | Read-only lookup returning an offline-verifiable timestamp token (`standalone-v8` on `rta-core`, portable `simplex-mldsa65-v1` via `/rpc/tsa/{digestHex}` on `rta-gateway`/`rta-validator`) for any anchored 32-byte `SHA3-256` digest (`404` if not yet anchored) |
+| `GET` | `/pki/vetkd/derive/{requestId}` | Public | JSON or CBOR | Poll a derivation job: `200` with the encrypted aggregate (`VetKdDeriveHttpResponse`), `202` (`VetKdAsyncPendingResponse`) while it runs, the stored error if it failed (the next `POST` retries it), or `404` `UNKNOWN_VETKD_REQUEST`. Jobs live in gateway memory and only the newest 256 finished entries are kept |
+| `POST` | `/pki/tsa/timestamp` | JWS (`kid`) | Req: `application/jose+json` · Resp: JSON or CBOR | Post-Quantum Trusted Timestamp Authority (**`1 Gas`**, `GAS_COST_LIGHT_STATE`): anchors a 32-byte `digest` into `NS_BEACON` (`TimestampAnchorRecord` binding `anchored_height`, exact finalizing block `timestamp_unix_ms`, `fast_beacon`, `latest_strong_beacon`, and submitter `AccountId`) via `SystemOp::AnchorTimestampDigest`, returning an offline-verifiable `TimestampTokenEnvelope` (`Standalone(StandaloneTsaToken)`). Any authenticated retry returns `200 OK` with `already_anchored: true`, `idempotent_retry: true` (for the original submitter) and the original `submitter` without a second debit. Snapshot persistence errors return `503` |
+| `GET` | `/pki/tsa/timestamp/{digestHex}` | Public | JSON or CBOR | Read-only lookup returning an offline-verifiable isomorphic `TimestampTokenEnvelope` (`Standalone` on `rta-core`, `Simplex` via `/rpc/tsa/{digestHex}` on `rta-gateway`/`rta-validator`) for any anchored 32-byte `SHA3-256` digest (`404` if not yet anchored) |
 
 ### 1.3 Sovereign PoS-BFT Chain Ledger RPC, Randomness Beacon & Metrics (16 Routes)
 
@@ -65,22 +75,22 @@ HTTP limits: max body **`4 MiB`** (`413 Payload Too Large` on `rta-core` ACME ga
 | :--- | :--- | :--- | :--- | :--- |
 | `GET` | `/chain/status` | Public | `application/json` | `chainId`, `height`, `smtCtRootHex`, `totalSupplyUqtn`, `cumulativeBurnedUqtn`, `cumulativeSlashedUqtn`, `totalActiveStakeUqtn`, `gas` (`mintRateUqtn`, `nextBlockMintRateUqtn`, `projectedNextWindowRateUqtn`, `reserveRateUqtn`, `currentVoteMedianUqtn`, `projectedNextReserveRateUqtn`, `reserveEpoch`, `nextReserveEpochHeight`, `reserveVoteCount`, `overhangPressureGas`, window capacity metrics, `totalGasSupply`, `liquidGasSupply`, `lockedStorageGasSupply`, `lockedGovernanceGasSupply`, fixed `costs`), `emission` (smooth exponential base reward, `burnRecycledPerBlockUqtn`, 30d EMA burns, `poolSharesBps`, `treasuryMaxBps`, `insuranceCapBps`), 5 reward `pools` (incl. `insurancePoolCapUqtn`, `validatorPoolUqtn`, `validatorRewardsPendingUqtn` / `validatorRewardsCarryUqtn`, `signerRewardsPendingUqtn` / `signerRewardsCarryUqtn`), `clock` (`mode`, `genesisUnixMs`, `slotMs = 2000`, `currentSlot`, `lastBlockTimestampMs`), `beacon` (`fastBeaconHex`, `latestStrongBeaconHex`, `latestStrongBeaconRound`, `beaconWindowBlocks`, `bufferedSeedsCount`), `consensusPkDigestHex` (pin it for light clients), config |
 | `GET` | `/chain/reserve-votes` | Public | `application/json` | Mobile operator app endpoint: active `reserveRateUqtn`, `reserveEpoch`, `nextReserveEpochHeight`, `currentVoteMedianUqtn`, `projectedNextReserveRateUqtn`, `minMintRateUqtn`, `maxMintRateUqtn`, `voteCount`, and `votes: [{ validator, voteUqtn, effectiveStakeUqtn }]` |
-| `GET` | `/chain/account/{22-b64url}` | Public | `application/json` | Account balances (`accountId`, `isSystemReserved`, `systemId`), `liquidUqtn`, `lockedBondUqtn`, `delegatedUqtn`, `unbondingUqtn`, `mintedGas`, `receivedGas`, spendable `totalGas`, `lockedStorageGas`, `lockedGovernanceGas`, `txNonce`, `pqLock`, `isL2Signer`, `guardianAccount`, `reserveRateVoteUqtn`, `pendingStakingRewards` (`validatorUqtn`, `signerUqtn`), credentials (with `coseKeyCborHex`), delegations (`validator`, `amountUqtn`) |
-| `GET` | `/chain/account/{22-b64url}/proof` | Public | `application/json` | Light-client bundle (`proofFormat: "standalone-v8"`): account CBOR, its `V8StateProof` (`QTN-STATE-V8|ACCT|`) inclusion proof, the latest block's header fields (`stateRootHex`, `blockMmbRootHex`, `ctMmbRootHex`), the `BlockFinality` signature and consensus key (`409` while the account changed after the latest block). Verify with `rta-cli verify account-proof` |
-| `GET` | `/chain/app/collection/{ns_owner}/{collection}/proof` | Public | JSON or CBOR | One finalized APPC inclusion or exclusion. See [QVSP](#qvsp). |
-| `GET` | `/chain/app/record/{ns_owner}/{collection}/{key_hex}/proof` | Public | JSON or CBOR | One anchor and ordered APPC, formal APPR and staged APPR proofs, including exclusions. |
-| `GET` | `/chain/app/batch/{paths}` | Public | JSON or CBOR | 1–17 comma-separated relative collection or record proof paths under one anchor. |
-| `GET` | `/chain/state/proof/{64-hex}` | Public | `application/json` | Generic 32-byte `QTN-STATE-V8|<NS>|` light-client `V8StateProof` (`Inclusion` or `Exclusion`, `proofFormat: "standalone-v8"`) paired with the latest finalized block header fields and `BlockFinality` signature |
-| `GET` | `/chain/randomness/latest` | Public | `application/json` | Latest PQ-`drand` randomness beacon bundle (`beaconKind: "latest"`): `fastBeaconHex`, `latestStrongBeaconHex`, `strongBeaconRound`, `height`, `timestampUnixMs`, and offline-verifiable proof (`proofFormat: "standalone-v8"` on `rta-core`, or portable `"simplex-mldsa65-v1"` with `>= 2f+1` `ML-DSA-65` finality signatures on `rta-validator`/`rta-gateway`; returns `503` on archive outage) |
-| `GET` | `/chain/randomness/{height}` | Public | `application/json` | Historical per-block `FastBeacon` (`beaconKind: "height"`, `fastBeaconHex`, `timestampUnixMs`, `randaoRevealHex`, `nextRandaoCommitHex`, plus `strongBeaconIncluded: false` on standalone heights `< tip` where no archived GLOBAL state proof exists — never returns an unauthenticated tip strong beacon) |
-| `GET` | `/chain/randomness/round/{round}` | Public | `application/json` | Resolved `StrongBeaconRecord` (`beaconKind: "round"`, `strongBeaconHex`, `resolvedHeight`, `resolvedTimestampUnixMs`, `contributorCount`, `minContributors`, `weak`, `thresholdEntropy`, `seedSetRootHex`, `slashedContributors`, `skDigestHex`) with offline-verifiable proof (`standalone-v8` or `simplex-mldsa65-v1`); per-round derivation uses immutable `derive_strong_beacon_round_randomness` and rejects `weak == true` |
-| `GET` | `/chain/timelock/utc/{unlock_unix_secs}` | Public | `application/json` or `application/cbor` (`?format=cbor`) | Public UTC timelock decryption key lookup (`chain:<chain_id>\|timelock-utc:<secs>`, default sub-identity `"public"`): returns `425 Too Early` + `Retry-After` strictly while finalized `last_block_timestamp_ms < unlock_unix_secs * 1000`, `404` when unlocked and awaiting first `public_tpk` extraction, `503` on archive failure, and `200 OK` once write-once archived (`Cache-Control: public, max-age=60` + `Vary: Accept` on standalone JSON, `Cache-Control: public, max-age=31536000, immutable` + `Vary: Accept` on `?format=cbor` raw `26,880 B` lattice payload) |
-| `GET` | `/chain/blocks?from=H&limit=N` | Public | `application/json` | Paginated `FinalizedBlockSummary` list (`limit <= 200`; includes `timestamp_unix_ms`, `emission_slots`, `gas_refunded`, `aux_root_hex`, `system_ops_root_hex`, `system_op_kinds`) |
-| `GET` | `/chain/block/{height}` | Public | `application/json` | Single `FinalizedBlockSummary`, plus `body` (`systemOps`, `gatewayFees` (one record per operation in charging order, even for repeat payers), `txs`, `blockEntropyHex`) while the full block is retained in memory (last 128 blocks) |
-| `GET` | `/chain/receipt/{call_id}` | Public | `application/json` | Async post-finality threshold syscall receipt (`VetKdDerived` / `X509CertificateIssued`) |
-| `GET` | `/chain/audit/smt` | Public | `application/json` | Full SMT-CT leaf audit listing (status, expiry heights, historical `revocationDateUtc`) |
-| `POST` | `/chain/faucet` | Devnet flag | `application/json` | **Disabled by default** (enable with `--enable-faucet` or `--dev`, local only). Creates (mandatory `COSE_Sign1` PoP `pop_hex`, same digest as `RegisterAccount`) or tops up a Passkey account with `add_bond_uqtn` / `add_liquid_uqtn` / optional `add_gas`; never touches credentials of an existing account. Recorded as a `FaucetCredit` system operation in its own block |
-| `POST` | `/chain/tx` | `COSE_Sign1` | `application/cbor` **or** `application/json` | Atomically executes a `SignedPasskeyTx`, seals a PoS-BFT block (height = wall-clock slot; `BLOCK_RATE_LIMITED` when bursts run > 300 slots ahead), rolls MTC head on SMT change, persists `state.cbor`. Responds in CBOR if `?format=cbor` or `Accept: application/cbor` |
+| `GET` | `/chain/account/{22-b64url}` | Public | JSON or CBOR | Isomorphic `ChainAccountView` (`account_id`, `is_system_reserved`, `system_id`, `liquid_uqtn`, `locked_bond_uqtn`, `stake_sheet`, `delegated_uqtn`, `unbonding_uqtn`, `unbond_unlock_unix_ms`, `minted_gas`, `received_gas`, spendable `total_gas`, `locked_storage_gas`, `locked_governance_gas`, `tx_nonce`, `pq_lock`, `is_l2_signer`, `guardian_account`, `guardian_policy_ref`, `pending_recovery`, `recovery_frozen_until_unix_ms`, `reserve_rate_vote_uqtn`, `pending_validator_rewards_uqtn`, `pending_signer_rewards_uqtn`, `credentials`, `delegations`) |
+| `GET` | `/chain/account/{22-b64url}/proof` | Public | JSON or CBOR | Isomorphic `AccountProofResponse` (`account_id`, `exists`, optional `account: AccountState`, and `proof: StateProofEnvelope` — `Standalone(StandaloneStateProof)` or `Simplex(SimplexStateProofCbor)`; `409` on standalone while the account changed after the latest block). Verify with `verify_account_proof_wire` or `rta-cli verify account-proof` |
+| `GET` | `/chain/app/collection/{ns_owner}/{collection}/proof` | Public | JSON or CBOR | Isomorphic `AppProof` for one finalized APPC inclusion or exclusion. See [QVSP](#qvsp). |
+| `GET` | `/chain/app/record/{ns_owner}/{collection}/{key_hex}/proof` | Public | JSON or CBOR | Isomorphic `AppProof` with one `AppAnchor` and ordered APPC, formal APPR and staged APPR `AppProofPath`s, including exclusions. |
+| `GET` | `/chain/app/batch/{paths}` | Public | JSON or CBOR | Isomorphic `AppProof` for 1–17 comma-separated relative collection or record proof paths under one `AppAnchor`. |
+| `GET` | `/chain/state/proof/{64-hex}` | Public | JSON or CBOR | Isomorphic `StateProofEnvelope` (`Standalone(StandaloneStateProof)` with `V8StateProof` + `StandaloneFinalityAnchor`, or `Simplex(SimplexStateProofCbor)` with `QmdbStateProof` + `SimplexHeader` + `SimplexProofAuthCbor`) |
+| `GET` | `/chain/randomness/latest` | Public | JSON or CBOR | Latest PQ-`drand` randomness beacon `BeaconProofEnvelope` (`beacon_kind: "latest"`): `Standalone(StandaloneBeaconProof)` or `Simplex(SimplexBeaconProofCbor)` (`503` on archive outage). Verify with `verify_randomness_beacon_proof_wire` |
+| `GET` | `/chain/randomness/{height}` | Public | JSON or CBOR | Historical per-block `FastBeacon` `BeaconProofEnvelope` (`beacon_kind: "height"`; `strong_beacon_included: false` on standalone heights `< tip` where no archived GLOBAL state proof exists — never returns an unauthenticated tip strong beacon) |
+| `GET` | `/chain/randomness/round/{round}` | Public | JSON or CBOR | Resolved `StrongBeaconRecord` `BeaconProofEnvelope` (`beacon_kind: "round"`); per-round derivation uses immutable `derive_strong_beacon_round_randomness` and rejects `weak == true` |
+| `GET` | `/chain/timelock/utc/{unlock_unix_secs}` | Public | JSON or CBOR | Public UTC timelock decryption key lookup (`PublicTimelockKeyResponse` for `chain:<chain_id>\|timelock-utc:<secs>`, default sub-identity `"public"`): returns `425 Too Early` + `Retry-After` strictly while finalized `last_block_timestamp_ms < unlock_unix_secs * 1000`, `404` when unlocked and awaiting first `public_tpk` extraction, `503` on archive failure, and `200 OK` once write-once archived (`Cache-Control: public, max-age=60` + `Vary: Accept` on standalone JSON, `Cache-Control: public, max-age=31536000, immutable` + `Vary: Accept` on CBOR and multi-host responses) |
+| `GET` | `/chain/blocks?from=H&limit=N` | Public | JSON or CBOR | Isomorphic `ChainBlocksPage` (`limit <= 200`; `FinalizedBlockSummary` entries include `timestamp_unix_ms`, `emission_slots`, `gas_refunded`, `system_ops_root`, `system_op_kinds`) |
+| `GET` | `/chain/block/{height}` | Public | JSON or CBOR | Isomorphic `StandaloneBlockResponse` (`summary` + optional `body: { block_entropy, system_ops, gateway_fees, txs }` while retained in memory) or multi-host `SimplexBlockResponse` |
+| `GET` | `/chain/receipt/{call_id}` | Public | JSON or CBOR | Async post-finality `ThresholdSyscallReceipt` (`VetKdDerived` / `X509CertificateIssued` / `Expired`) |
+| `GET` | `/chain/audit/smt` | Public | JSON or CBOR | Full SMT-CT leaf audit listing (status, expiry heights, historical revocation dates) |
+| `POST` | `/chain/faucet` | Devnet flag | JSON or CBOR (single format) | **Disabled by default** (enable with `--enable-faucet` or `--dev`, local only). Accepts isomorphic `FaucetHttpRequest` (`public_key`, mandatory `COSE_Sign1` `pop`, `add_bond_uqtn`, `add_liquid_uqtn`, optional `add_gas`; `public_key_hex` / `pop_hex` aliases accepted in JSON) and returns `ChainAccountView` in the matching wire format |
+| `POST` | `/chain/tx` | `COSE_Sign1` | JSON or CBOR (single format) | Atomically executes an isomorphic `SignedPasskeyTx` (or submits to Simplex mempool on `rta-gateway`/`rta-validator`) and returns `AdmissionResponse` in the exact same wire format (`406` if `Content-Type` and `Accept` mix JSON and CBOR) |
 | `GET` | `/metrics` | Public | `text/plain; version=0.0.4` | Prometheus metrics exposition |
 
 ---
@@ -128,16 +138,16 @@ For unbound credentials, `SignedPasskeyTx.signature` is a tagged or untagged RFC
 
 ## 3. Selected Payload Examples
 
-### `POST /chain/faucet`
+### `POST /chain/faucet` (`application/json` or `application/cbor`)
 ```json
 {
   "account_id": "<22-char canonical Base64URL AccountId>",
-  "derivation_nonce": "0",
+  "derivation_nonce": 0,
   "cred_id": "pq-key-1",
   "alg": "ML-DSA-65",
-  "public_key_hex": "<3904-hex 1952B ML-DSA-65 PK>",
+  "public_key": "<3904-hex 1952B ML-DSA-65 PK>",
   "pq_lock": true,
-  "pop_hex": "<hex COSE_Sign1 PoP signed by the new key (mandatory for a new account)>",
+  "pop": "<hex COSE_Sign1 PoP signed by the new key (mandatory for a new account)>",
   "add_bond_uqtn": 20000000,
   "add_liquid_uqtn": 50000000,
   "add_gas": 0
@@ -175,30 +185,30 @@ For unbound credentials, `SignedPasskeyTx.signature` is a tagged or untagged RFC
 authorization for `planner.dmsg.net`. Opaque names such as `urn:dmsg:alice` need no DNS proof
 but stay owned by their first registrant (revocation keeps ownership).
 
-### Multi-host account, certificate and state proofs
+### Isomorphic Account, Certificate and State Proofs (`AccountProofResponse`, `CertProofResponse`, `StateProofEnvelope`)
 
-On `rta-validator`, `GET /rpc/account/{id}/proof`, `/rpc/cert/{smt_key_hex}/proof` and `/rpc/state/proof/{state_key_hex}` authenticate the current QMDB value or its absence. Use the same paths under `/chain` on `rta-gateway`. The standalone gateway retains its V8 JSON contract.
+On `rta-validator`, `GET /rpc/account/{id}/proof`, `/rpc/cert/{smt_key_hex}/proof` and `/rpc/state/proof/{state_key_hex}` authenticate the current QMDB value or its absence. Use the same paths under `/chain` on `rta-gateway` and standalone `rta-core --serve`. Both deployments share the exact same outer types (`AccountProofResponse`, `CertProofResponse`, `StateProofEnvelope`) in `application/json` (default) and `application/cbor` (`Accept: application/cbor` or `?format=cbor`).
 
-Request `Accept: application/cbor` or `?format=cbor` for `SimplexStateProofCbor`. A covering `?known_landmark=<id>` selects a locally verified landmark. Otherwise the node prefers a covering STARK and falls back to a quorum certificate. With `omit_pks=1`, supply the sorted validator roster locally. The size of a complete response also depends on the QMDB path and value. If the finalized header cannot be matched to the committed state, the server returns HTTP 503.
+On Simplex multi-host nodes, a covering `?known_landmark=<id>` selects a locally verified landmark (`SimplexProofAuthCbor::Landmark`, 0 signatures, `< 1 KB`). Otherwise the node prefers a covering 58-query STARK (`SimplexProofAuthCbor::Stark`) and falls back to an `ML-DSA-65` quorum certificate (`SimplexProofAuthCbor::Mldsa65`). With `omit_pks=1`, supply the sorted validator roster locally. If the finalized header cannot be matched to the committed state, the server returns HTTP 503.
 
-| CBOR key | Value | JSON equivalent |
+| `SimplexStateProofCbor` CBOR key | Structured type | JSON field name (1:1 isomorphic) |
 | --- | --- | --- |
-| 1 | Requested 32-byte state key | `state_key_hex` |
-| 2 | CBOR-encoded `VerifiableStateProof` in a byte string | `verifiable_proof_cbor_hex` |
-| 3 | `SimplexHeader` | `simplexHeaderCborHex` |
-| 4 | `SimplexProofAuthCbor` | `simplexAuthCborHex` |
+| 1 | `ByteArray<32>` (32-byte state key) | `state_key` (64-char lowercase hex) |
+| 2 | `QmdbStateProof` (`Inclusion { encoded_value, proof_bytes }` or `Exclusion { proof_bytes }`) | `proof` |
+| 3 | `SimplexHeader` | `target_header` |
+| 4 | `SimplexProofAuthCbor` (`Landmark` / `Stark` / `Mldsa65`) | `auth` |
 
-JSON retains `proof_format = qmdb-current-v8`. Its `proofFormat` selects `simplex-landmark`, `simplex-stark` or `simplex-mldsa65`. Decode it with `SimplexStateProofCbor::from_json`. For both encodings, pass the independently derived state key and locally pinned trust to `VerifiableStateProof::verify_portable` in `rta-node`. For clients without Commonware, call `env.verify(&key, &trust, verify_qmdb_verifiable_state_proof_cbor)` in `rta_core::light_client`. The result contains the authenticated value (`None` for exclusion), the finality anchor digest and the pin status. The CLI command `verify account-proof` accepts either encoding and derives the account key from `--id`. Offline inclusion can also recover the ID from the authenticated account record.
+Decode either encoding with `WireFormat::decode` (`WireFormat::Json` or `WireFormat::Cbor`) and verify without `commonware-*` dependencies via `verify_account_proof_wire`, `StateProofEnvelope::verify_raw`, or `SimplexStateProofCbor::verify` in `rta_core::light_client`. The CLI command `verify account-proof` auto-detects JSON or CBOR and derives the account key from `--id`. Offline inclusion can also recover the ID from the authenticated account record.
 
-For Simplex state proofs and for beacon and TSA CBOR verification, missing pins produce `SIMPLEX_PROOF_UNPINNED`. Diagnostics may explicitly set `allow_unpinned`. This never overrides a mismatched pin. Transaction verification requires pinned trust.
+For Simplex state proofs and for beacon and TSA verification, missing pins produce `SIMPLEX_PROOF_UNPINNED` (or `ACCOUNT_PROOF_UNPINNED` / `BEACON_PROOF_UNPINNED` / `TSA_TOKEN_UNPINNED`). Diagnostics may explicitly set `allow_unpinned`. This never overrides a mismatched pin. Transaction verification requires pinned trust.
 
-### Beacon, timestamp and UTC key proofs
+### Beacon, Timestamp and UTC Key Proofs (`BeaconProofEnvelope`, `TimestampTokenEnvelope`, `PublicTimelockKeyResponse`)
 
 Multi-host `/rpc/status` and its `/chain/status` proxy expose `clock_jump_events_total`, `last_clock_drift_ms` and `proposal_lag_warnings_total`. The first two describe host-wide clock jumps and the absolute size of the last one. The third counts live proposals more than 60 seconds late. The standalone `clock` object exposes `clockJumpEventsTotal` and `lastClockDriftMs`.
 
 `/rpc/randomness/latest` and locked `425` replies use `Cache-Control: no-store`. Successful historical height, settled round, anchored digest and unlocked timelock replies use `Cache-Control: public, max-age=31536000, immutable` with `Vary: Accept`. The gateway preserves the policy for JSON and CBOR. A cached proof authenticates a finalized observation, so its proof height can precede the current tip.
 
-`SimplexTsaProofCbor` uses keys 1 (version), 2 (digest), 3 (original submitter), 4 (finalized header), 5 (ordinal), 7 (inclusion path) and 8 (finality authentication). Exactly one of key 6 (`CanonicalTxEntry`) or 9 (`CanonicalSysOpEntry`) selects the transaction or system-operation subtree. JSON uses `tsaTxOrdinal`, `tsaTxEntryCborHex` and `tsaTxInclusionProofHex` or the corresponding `tsaSysOp` fields. `TimestampAnchorRecord` key 7 optionally records the source (`Tx` or `SysOp`, ordinal at key 1). The signed `AnchorTimestampDigest` transaction still rejects a second anchor.
+`TimestampTokenEnvelope` wraps either `Standalone(StandaloneTsaToken)` or `Simplex(SimplexTsaProofCbor)`. `SimplexTsaProofCbor` uses keys 1 (`version`), 2 (`digest`), 3 (`submitter`), 4 (`target_header`), 5 (`tx_ordinal`), 7 (`tx_inclusion_proof`) and 8 (`auth`), with exactly one of key 6 (`tx_entry: CanonicalTxEntry`) or 9 (`sysop_entry: CanonicalSysOpEntry`) selecting the transaction or system-operation subtree — rendered identically as structured fields in JSON and integer-keyed fields in CBOR. `TimestampAnchorRecord` key 7 optionally records the source (`Tx` or `SysOp`, ordinal at key 1). The signed `AnchorTimestampDigest` transaction still rejects a second anchor.
 
 A signed `SubmitBeaconSeed` costs 50 Gas. The signing digest feeds discriminator `0x24`, big-endian round and SHA3-256 of canonical ciphertext CBOR after the normal transaction prefix. The compact payload uses keys 83 and 84 for round and digest. The detached transaction witness carries the ciphertext at key 5. Proposer submissions are free. Their canonical system entry uses keys 5–7 for round, account and digest, and the `BeaconSeed` witness uses key 4. `ArchivePublicTimelockKey` stays in `CanonicalSysOpEntry::Standard`, including its packed key bytes. Its witness is `None`.
 
@@ -210,32 +220,34 @@ A signed `SubmitBeaconSeed` costs 50 Gas. The signing digest feeds discriminator
 
 `POST /rpc/mtc/{track}/publish-checkpoint?landmark=1` accepts a CBOR `MtcCheckpoint` with signed-note metadata. The operator pins each track independently using `rta-validator --mtc-trust FILE`. The JSON file contains `track` (`track-a` or `track-b`), `caDerHex` and `mirrorCosigners`, plus optional `operatorToken` and `minLandmarkIntervalSecs`. Each mirror specifies `cosignerIdRelOidHex`, `operatorOrg`, `publicKeyHex` and `alg` (`ML-DSA-44` or `ML-DSA-65`). An unconfigured track returns `MTC_COSIGNERS_NOT_PINNED`. Landmark promotion (`?landmark=1`) additionally requires either the validator's configured operator bearer token or `X-RTA-MTC-Landmark-Sig` signed by the Track's CA Cosigner over `"QTN-MTC-LANDMARK-ALLOC-V1\n\0"`. External promotions wait at least `minLandmarkIntervalSecs` apart (default 0, no minimum). Publication and promotion require the CA and at least two distinct authenticated mirror organizations on Track A or one on Track B. The full checkpoint and each nonempty covering subtree meet this quorum independently, with strictly increasing signer IDs per group. Full-tree witness times must fall within 300 seconds of the CA timestamp. The coverage follows the previous and current tree sizes. Covering signatures use timestamp zero and empty ranges carry no signatures. Checkpoint reads negotiate signed-note text or CBOR through the edge. Only immutable sealed tiles receive long-lived caching. `GET /rpc/mmb/ct/{track}/{leaf_idx}/proof` (and `/chain/mmb/ct/{track}/{leaf_idx}/proof`) accepts an optional `?log=<log_number>` query parameter to generate self-verifying `AnchoredMtcInclusionProof`s (carrying `historical_binding` into `historical_generations_digest`) for unretired draining generations.
 
-### `GET /chain/account/{id}/proof` (excerpt)
+### `GET /chain/account/{id}/proof` (`AccountProofResponse`, JSON excerpt)
 ```json
 {
-  "accountId": "<22-char AccountId>",
-  "accountCborHex": "<canonical CBOR AccountState>",
-  "accountStateKeyHex": "<64-hex Sha256(QTN-STATE-V8|ACCT| || id)>",
-  "v8StateProofCborHex": "<CBOR V8StateProof>",
-  "block": {
-    "chainId": "qtn-sovereign-devnet-5", "height": 1234, "timestampUnixMs": 1796000000000,
-    "prevBlockHashHex": "…", "smtCtRootHex": "…", "stateRootHex": "…",
-    "blockMmbRootHex": "…", "ctMmbRootHex": "…", "auxRootHex": "…",
-    "txMerkleRootHex": "…", "pendingSyscallsRootHex": "…", "receiptsRootHex": "…",
-    "totalSupplyUqtn": 0, "cumulativeBurnedUqtn": 0, "totalGasSupply": 0,
-    "gasMintRateUqtn": 10000, "reserveRateUqtn": 10000, "gasRefunded": 0, "emissionSlots": 1,
-    "systemOpsRootHex": "…", "blockEntropyHex": "…", "blockStateRootHex": "…"
-  },
-  "finalitySignatureCborHex": "<CBOR ConsensusBlockSignature, purpose 1>",
-  "consensusPublicKeyCborHex": "<CBOR ConsensusPublicKey>",
-  "consensusPkDigestHex": "<64-hex>"
+  "account_id": "<22-char AccountId>",
+  "exists": true,
+  "account": { "account_id": "<22-char AccountId>", "liquid_uqtn": 50000000, "tx_nonce": 1, "pq_lock": true, "..." : "..." },
+  "proof": {
+    "Standalone": {
+      "state_key": "<64-hex Sha256(QTN-STATE-V8|ACCT| || id)>",
+      "proof": { "Inclusion": { "state_key": "…", "value": "<hex>", "steps": [] } },
+      "finality": {
+        "header": {
+          "chain_id": "qtn-sovereign-devnet-5", "height": 1234, "timestamp_unix_ms": 1796000000000,
+          "prev_block_hash": "…", "state_root": "…", "block_mmb_root": "…", "ct_mmb_root": "…",
+          "tx_merkle_root": "…", "pending_syscalls_root": "…", "receipts_root": "…",
+          "total_supply_uqtn": 0, "cumulative_burned_uqtn": 0, "total_gas_supply": 0,
+          "gas_mint_rate_uqtn": 10000, "reserve_rate_uqtn": 10000, "gas_refunded": 0, "emission_slots": 1,
+          "system_ops_root": "…", "block_entropy": "…", "accounting_root": "…", "block_state_root": "…"
+        },
+        "consensus_public_key": { "..." : "..." },
+        "finality_signature": { "..." : "..." },
+        "consensus_pk_digest": "<64-hex>"
+      }
+    }
+  }
 }
 ```
-Verification: encode `encode_acct_value(account)` under `acct_state_key(&id)` → verify
-`V8StateProof` against `stateRootHex` → recompute `QTN-BLOCK-STATE-ROOT-V8|` from the block
-fields (committing `stateRootHex`, `blockMmbRootHex`, `ctMmbRootHex`) → verify `BlockFinality`
-signature over `(height, blockStateRootHex)`. Without a pinned `consensusPkDigestHex` the key is
-trusted on first use.
+Verification (`verify_account_proof_wire`): verify `V8StateProof` (or `QmdbStateProof` on `Simplex`) under `acct_state_key(&id)` against `state_root` → decode and check the authenticated `AccountState` → recompute `QTN-BLOCK-STATE-ROOT-V8|` (or verify `SimplexProofAuthCbor` over `SimplexHeader`) → verify finality against the pinned `consensus_pk_digest` / validator set / landmark.
 
 ---
 
@@ -774,13 +786,15 @@ The named input remains `Standard`, with discriminator `0x2a` and the existing o
 Proofs accept `self:<AccountId>` and a canonical slug. System queries support the designated `sys:ra` and `sys:gov` tables and `sys:ii-portal/releases`. Record keys use lowercase hexadecimal (1–128 decoded bytes). Validators also accept `/rpc/app/…`. Request `?format=cbor` or `Accept: application/cbor` for the compact envelope.
 
 ```cddl
-; Single collection, single record or batch. Match paths to the exact ordered query keys.
-qvsp-proof = { 1 => qvsp-anchor, 2 => [1*51 bstr] }
+; Single collection, single record or batch (`AppProof`). Match paths to the exact ordered query keys.
+qvsp-proof = { 1 => qvsp-anchor, 2 => [1*51 qvsp-path] }
 qvsp-anchor = { "Simplex": { 1 => any, 2 => any } } ; SimplexHeader, SimplexProofAuthCbor
-            / { "Standalone": { 3 => bstr, 4 => bstr, 5 => bstr } } ; block JSON, consensus key CBOR, signature CBOR
+            / { "Standalone": { 3 => standalone-finality-anchor } } ; StandaloneFinalityAnchor
+qvsp-path = { "Simplex": { 1 => qmdb-state-proof } }
+          / { "Standalone": { 2 => v8-state-proof } }
 ```
 
-JSON carries `anchorCborHex` and the ordered array `proofsCborHex`. Field 2 contains canonical proof bytes, using `V8StateProof` on standalone and `VerifiableStateProof` on Simplex. The collection endpoint returns a single path. A single record response always contains three paths under one root. For batches, require exactly the distinct paths in first-use order. A batch of 17 records from one collection needs 35 paths. The maximum of 51 occurs when all 17 records belong to different collections. A proven absence returns HTTP 200. Invalid queries return 400. Retry a standalone 409 or validator 503 when a stable authenticated view is unavailable. Verify the pinned header, query, version and application body before use. A proof establishes no freshness beyond the verified height.
+In JSON, `AppProof` uses the isomorphic structured fields `anchor` (`Simplex` or `Standalone`) and `paths` (`Vec<AppProofPath>`), without nested hex-CBOR blobs. The collection endpoint returns a single path. A single record response always contains three paths under one root. For batches, require exactly the distinct paths in first-use order. A batch of 17 records from one collection needs 35 paths. The maximum of 51 occurs when all 17 records belong to different collections. A proven absence returns HTTP 200. Invalid queries return 400. Retry a standalone 409 or validator 503 when a stable authenticated view is unavailable. Verify the pinned header, query, version and application body before use. A proof establishes no freshness beyond the verified height.
 
 #### PQ-II authentication and recovery
 

@@ -445,9 +445,9 @@ Senders encrypt offline with the authenticated master public key and target scop
 ./target/ci/rta-cli vetkd extract-key \
   --key ./alice.json \
   --suffix "vault-2026" \
-  --out ./alice_vault.sk.cbor
+  --out ./alice_vault.sk.json
 ./target/ci/rta-cli vetkd decrypt \
-  --sk-id ./alice_vault.sk.cbor \
+  --sk-id ./alice_vault.sk.json \
   --ct ./vault.ct.json
 
 # 2b. Or single-command convenience roundtrip:
@@ -466,7 +466,7 @@ sleep 3
   --key ./alice.json \
   --scope-timelock-utc "$UNLOCK_UTC" \
   --public-tpk \
-  --out ./timelock.sk.cbor
+  --out ./timelock.sk.json
 ./target/ci/rta-cli vetkd timelock-decrypt --ct ./timelock.ct.json
 
 # 4. PQ Randomness Beacon & Trusted Timestamp Authority (TSA):
@@ -507,7 +507,7 @@ The gateway selects the finality proof according to landmark availability. `--la
 
 ## 6. `rta-cli` & Passkey Account Reference
 
-Global flag: `--url <URL>` (default `http://127.0.0.1:18880`). On Unix, key files are written atomically with `0600` permissions and contain the standard RFC 9052 / RFC 9964 `COSE_Key` as CBOR hex.
+Global flags: `--url <URL>` (default `http://127.0.0.1:18880`) and `--format <json|cbor>` (`RTA_FORMAT` env var, `--json` / `--cbor` aliases; defaults to human-readable `json`, and rejects conflicting `--format` vs `.json`/`.cbor` file extensions). On Unix, key files are written atomically with `0600` permissions in isomorphic JSON or CBOR.
 
 | Command               | Purpose                                            | Key arguments                                                                                        |
 | :-------------------- | :------------------------------------------------- | :--------------------------------------------------------------------------------------------------- |
@@ -586,9 +586,9 @@ The current codebase cleanly distinguishes **three deployment & security tiers**
 
 ### Verifying a threshold order
 
-Submit a signed order with `rta-cli threshold order --cbor-file order.cbor --url URL`. The CLI checks all arguments before contacting the gateway. It accepts one order file and one optional URL. Use `--aggregate-out`, `--delivery-out` and verification options with `threshold status`.
+Submit a signed order with `rta-cli threshold order --file order.json --url URL` (or `--cbor-file order.cbor` with `--format cbor`). The CLI checks all arguments before contacting the gateway. It accepts one order file and one optional URL. Use `--aggregate-out`, `--delivery-out` and verification options with `threshold status`.
 
-Run `rta-cli threshold status --call-id 1 --url URL --chain-id CHAIN --validator-keys keys.json` with a trusted JSON array of hexadecimal validator public keys. Install a matching `rta-validator` beside the CLI. Without pinned keys the CLI marks results unverified. The proof establishes inclusion at the returned height, with no guarantee of freshness. Use `QTN_VALIDATOR_SEED` for a deployed validator. The `--key-seed` option requires `--dev`.
+Run `rta-cli threshold status --call-id 1 --url URL --chain-id CHAIN --validator-keys keys.json` with a trusted JSON or CBOR validator roster. Zero-dependency `rta-cli` verifies finality (`Landmark`, `Stark`, or `Mldsa65`) and QMDB state proofs directly in-process without needing an external `rta-validator` binary. Without pinned keys the CLI marks results unverified. The proof establishes inclusion at the returned height, with no guarantee of freshness. Use `QTN_VALIDATOR_SEED` for a deployed validator. The `--key-seed` option requires `--dev`.
 
 ## Extracting with a registered PQ-vetKD key
 
@@ -602,7 +602,7 @@ Run `rta-cli pq-ii vectors` to compare public test outputs with the [browser](..
 
 On an explicitly configured chain, the RA uses `rta-cli ov-ev create-claims` and `claim-prepare`. The subscriber reviews the exact transaction ID and fields with `claim-inspect` before using `claim-cosign`. After submission and finality, use `claim-verify` with the two record proofs at one head. Submit a signed CSR-derived order with `request-cert`. See the [commands](../crates/rta-cli/README.md#organization-test-orders) and [authorization requirements](qvsp-reference.md#organization-claims-and-issuance).
 
-Use `threshold status --delivery-out delivery.json` to save the verified delivery proof. After rotation, `vetkd recover-key --delivery delivery.json` uses the original execution epoch. Supply `--validator-keys`, `--chain-id` and `--call-id` for both steps and install the matching local `rta-validator`. Supply `--master-record` even for exact-second UTC encryption to check coverage before writing the ciphertext.
+Use `threshold status --delivery-out delivery.json` (or `delivery.cbor` with `--format cbor`) to save the verified delivery proof. After rotation, `vetkd recover-key --delivery delivery.json` uses the original execution epoch directly in `rta-cli`. Supply `--validator-keys`, `--chain-id` and `--call-id` for both steps. Supply `--master-record` even for exact-second UTC encryption to check coverage before writing the ciphertext.
 
 Use the authenticated master public key originally used for encryption. For a private scope, retain the secret half of the transport keypair created by `vetkd keygen-tpk` and send only the public half. Under the activated policy you can register the public half once with `vetkd register-tpk --key <f> --tpk <tpk.cbor> [--periods 1..12]` (30-day periods). After finalization, pass the printed handle as `--tpk-id <hex>`. Standalone `extract-key` and `derive` also require a typed scope and the matching `--tsk <tsk.cbor>`. `vetkd reserve-use --key <f> --master-key-id <hex> [--periods 1..36] [--from-recovery]` reserves a five-attempt slot for your next private extraction under that master. See the [API reference](api-reference.md) for limits. The Simplex gateway accepts a signed `vetkd request-key` transaction. For a public UTC lock, supply `--scope-timelock-utc` and `--public-tpk`. After delivery, `timelock-decrypt` uses the envelope's master and second to retrieve the public key. [Commands and proof verification](pq-vetkd.md)
 

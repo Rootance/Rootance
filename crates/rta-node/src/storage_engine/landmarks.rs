@@ -398,25 +398,24 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 bytes.clone(),
             ));
         }
+        let fmt = if want_cbor {
+            rta_core::wire_codec::WireFormat::Cbor
+        } else {
+            rta_core::wire_codec::WireFormat::Json
+        };
         let (ct, immutable, bytes): (&'static str, bool, Arc<[u8]>) = match clean {
             "checkpoint" => {
                 let sz = self.header_log.tree_size();
                 let root = self.header_log.root_hash();
                 let latest_lm = self.landmarks.keys().next_back().copied().unwrap_or(0);
-                if want_cbor {
-                    let bytes = cbor2::to_canonical_vec(&(sz, ByteArray::new(root), latest_lm))
-                        .map_err(|e| e.to_string())?;
-                    Ok(("application/cbor", false, bytes.into()))
-                } else {
-                    let body = serde_json::to_vec(&serde_json::json!({
-                        "tree_size": sz,
-                        "root_hash_hex": hex::encode(root),
-                        "latest_landmark_id": latest_lm,
-                        "hot_pruned_below_height": self.hot_pruned_below_height,
-                    }))
-                    .unwrap_or_default();
-                    Ok(("application/json", false, body.into()))
-                }
+                let cp = rta_core::wire_codec::L1HeaderTlogCheckpoint {
+                    tree_size: sz,
+                    root_hash: ByteArray::new(root),
+                    latest_landmark_id: latest_lm,
+                    hot_pruned_below_height: self.hot_pruned_below_height,
+                };
+                let bytes = fmt.encode(&cp)?;
+                Ok((fmt.content_type(), false, bytes.into()))
             }
             "landmarks" => {
                 // A 64-validator quorum certificate alone takes ~142 KB. Page
@@ -441,35 +440,12 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 for id in ids {
                     list.extend(self.read_landmark(id).await?);
                 }
-                if want_cbor {
-                    let bytes = cbor2::to_canonical_vec(&list).map_err(|e| e.to_string())?;
-                    Ok(("application/cbor", false, bytes.into()))
-                } else {
-                    let items: Vec<serde_json::Value> = list
-                        .iter()
-                        .map(|r| {
-                            let auth_kind = match &r.auth {
-                                L1LandmarkAuthProof::Stark { .. } => "simplex-stark",
-                                L1LandmarkAuthProof::QuorumCert { .. } => "simplex-mldsa65",
-                            };
-                            serde_json::json!({
-                                "landmark_id": r.landmark_id,
-                                "epoch": r.epoch,
-                                "epoch_landmark_idx": r.epoch_landmark_idx,
-                                "tree_size": r.tree_size,
-                                "post_header_log_root_hex": hex::encode(*r.post_header_log_root),
-                                "auth_kind": auth_kind,
-                                "landmark_cbor_hex": cbor2::to_canonical_vec(r).map(hex::encode).unwrap_or_default(),
-                            })
-                        })
-                        .collect();
-                    let body = serde_json::to_vec(&serde_json::json!({
-                        "count": items.len(),
-                        "landmarks": items,
-                    }))
-                    .unwrap_or_default();
-                    Ok(("application/json", false, body.into()))
-                }
+                let page = rta_core::wire_codec::L1LandmarksPage {
+                    count: list.len(),
+                    landmarks: list,
+                };
+                let bytes = fmt.encode(&page)?;
+                Ok((fmt.content_type(), false, bytes.into()))
             }
             p if p.starts_with("tile/") => {
                 let (is_immutable, bytes) = self.header_log.serve_c2sp_hash_tile_path(p)?;

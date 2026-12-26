@@ -397,14 +397,23 @@ fn test_audit_fixes_snapshot_pools_rewards_slash_replay_and_syscall_cleanup() {
     assert!(verify_finalized_block(&bad_hdr, None, &chain.fast_consensus.pk).is_err());
 
     // 8. AccountState::canonical_hash commits cred.cred_id & light_client rejects mismatch.
-    let mut proof_json = crate::acme_server::account_proof_json(&chain, &alice).unwrap();
-    verify_account_proof_json(&proof_json, Some(&alice), Some(&chain.fast_consensus.pk.digest())).unwrap();
+    let mut proof_resp = crate::acme_server::account_proof_response(&chain, &alice).unwrap();
+    let proof_json = crate::wire_codec::to_json_value(&proof_resp).unwrap();
+    verify_account_proof_json(
+        &proof_json,
+        Some(&alice),
+        Some(&chain.fast_consensus.pk.digest()),
+    )
+    .unwrap();
     let mut spoofed_acct = chain.accounts[&alice].clone();
     spoofed_acct.credentials.get_mut("a1").unwrap().cred_id = "spoofed".into();
-    assert_ne!(spoofed_acct.canonical_hash(), chain.accounts[&alice].canonical_hash());
-    proof_json["accountCborHex"] =
-        serde_json::Value::String(hex::encode(cbor2::to_canonical_vec(&spoofed_acct).unwrap()));
-    assert!(verify_account_proof_json(&proof_json, Some(&alice), None).is_err());
+    assert_ne!(
+        spoofed_acct.canonical_hash(),
+        chain.accounts[&alice].canonical_hash()
+    );
+    proof_resp.account = Some(spoofed_acct);
+    let tampered_json = crate::wire_codec::to_json_value(&proof_resp).unwrap();
+    assert!(verify_account_proof_json(&tampered_json, Some(&alice), None).is_err());
 
     // 9. Stage-2 ThresholdX509Sign failure revokes ghost Active SMT record & refunds same-window gas_consumed.
     let (sub_pk, _) = keygen_ml_dsa_65(&mut rng);

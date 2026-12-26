@@ -11,21 +11,33 @@ fn number(args: &[String], flag: &str) -> Result<u64, String> {
         .parse()
         .map_err(|_| format!("invalid {flag}"))
 }
+fn required_any(args: &[String], primary: &str, alias: &str) -> Result<String, String> {
+    get_opt_checked(args, primary)?
+        .or(get_opt_checked(args, alias)?)
+        .ok_or_else(|| format!("missing {primary}"))
+}
 fn read<T: serde::de::DeserializeOwned + serde::Serialize>(
     args: &[String],
     flag: &str,
 ) -> Result<T, String> {
-    let bytes = fs::read(required(args, flag)?).map_err(|e| e.to_string())?;
-    let value = cbor2::from_slice(&bytes).map_err(|e| e.to_string())?;
-    if cbor2::to_canonical_vec(&value).map_err(|e| e.to_string())? != bytes {
-        return Err(format!("expected canonical CBOR for {flag}"));
-    }
-    Ok(value)
+    Ok(read_canonical_wire_file(&required(args, flag)?)?.1)
+}
+fn read_any<T: serde::de::DeserializeOwned + serde::Serialize>(
+    args: &[String],
+    primary: &str,
+    alias: &str,
+) -> Result<T, String> {
+    Ok(read_canonical_wire_file(&required_any(args, primary, alias)?)?.1)
 }
 fn write(args: &[String], v: &impl serde::Serialize) -> Result<(), String> {
     use std::io::Write;
-    let bytes = cbor2::to_canonical_vec(v).map_err(|e| e.to_string())?;
-    fs::File::create_new(required(args, "--out")?)
+    let out_path = required(args, "--out")?;
+    let fmt = resolve_output_wire_format(args, &out_path)?;
+    let bytes = match fmt {
+        WireFormat::Json => fmt.encode_pretty(v)?,
+        WireFormat::Cbor => fmt.encode(v)?,
+    };
+    fs::File::create_new(out_path)
         .and_then(|mut f| f.write_all(&bytes))
         .map_err(|e| e.to_string())
 }
@@ -88,8 +100,8 @@ fn verify(args: &[String], chain: &str) -> Result<(), String> {
     let ra = parse_account_id(&required(args, "--ra-account")?)?;
     let subscriber = parse_account_id(&required(args, "--subscriber")?)?;
     let claim_key = hex::decode(required(args, "--claim-key")?).map_err(|e| e.to_string())?;
-    let proof: AppProof = read(args, "--proof-cbor")?;
-    let authorities: AppProof = read(args, "--ra-proof-cbor")?;
+    let proof: AppProof = read_any(args, "--proof", "--proof-cbor")?;
+    let authorities: AppProof = read_any(args, "--ra-proof", "--ra-proof-cbor")?;
     let pins = load_cli_simplex_trust_bundle(args)?;
     let trust = pins.verifier();
     let min = number(args, "--min-height")?;
@@ -151,7 +163,7 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
             {
                 return Err("missing subscriber consent".into());
             }
-            return submit_prepared_tx(url, &tx, true);
+            return submit_prepared_tx_with_format(url, &tx, cli_wire_format(args)?);
         }
         let key = KeyFile::load(&required(args, "--key")?)?;
         let digest = tx.signing_digest();
@@ -190,8 +202,10 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
     };
     if sub == "request-cert" {
         let csr = fs::read(required(args, "--csr-der")?).map_err(|e| e.to_string())?;
-        let evidence = if get_opt_checked(args, "--evidence-cbor")?.is_some() {
-            read(args, "--evidence-cbor")?
+        let evidence = if let Some(ev_path) =
+            get_opt_checked(args, "--evidence")?.or(get_opt_checked(args, "--evidence-cbor")?)
+        {
+            read_canonical_wire_file(&ev_path)?.1
         } else {
             vec![]
         };
@@ -201,7 +215,7 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
             &csr,
             evidence,
         )?;
-        return submit_signed_tx(url, &chain, nonce, &key, payload, true);
+        return submit_signed_tx_with_format(url, &chain, nonce, &key, payload, cli_wire_format(args)?);
     }
     let mut projection = QvspTxProjection::default();
     let mut read_collections = vec![];
@@ -238,7 +252,7 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
                 max,
             )
         } else {
-            let dn: VerifiedOrgSubjectDn = read(args, "--dn-cbor")?;
+            let dn: VerifiedOrgSubjectDn = read_any(args, "--dn", "--dn-cbor")?;
             let account = parse_account_id(&required(args, "--subscriber")?)?;
             projection.co_signers.push(AccountCoSignerClaim {
                 account,
@@ -306,7 +320,7 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
         println!("{}", inspect(&tx)?.1);
         write(args, &tx)
     } else {
-        submit_prepared_tx(url, &tx, true)
+        submit_prepared_tx_with_format(url, &tx, cli_wire_format(args)?)
     }
 }
 
@@ -330,9 +344,8 @@ fn qvsp_q3_cli_separate_prepare_inspect_and_cosign() {
             account_id: id.to_string(),
             alg: "ML-DSA-65".into(),
             derivation_nonce: "0".into(),
-            secret_key_hex: hex::encode(sk.into_bytes()),
-            public_key_hex: hex::encode(bytes),
-            cose_key_cbor_hex: String::new(),
+            secret_key: ByteBuf::from(sk.into_bytes().to_vec()),
+            public_key: ByteBuf::from(bytes.to_vec()),
             jwk: AcmeJwk::from_mldsa65_pk(&bytes),
         }
         .save(&path(file))

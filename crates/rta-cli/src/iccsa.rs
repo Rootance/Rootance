@@ -4,6 +4,7 @@ pub(super) fn run(args: &[String], base_url: &str) -> Result<(), String> {
     let sub = args
         .get(1)
         .ok_or("iccsa requires register|rotate|get|revoke")?;
+    let fmt = cli_wire_format(args)?;
     match sub.as_str() {
         "register" | "rotate" => {
             let kp = get_opt(args, "--key").ok_or("requires --key")?;
@@ -19,11 +20,23 @@ pub(super) fn run(args: &[String], base_url: &str) -> Result<(), String> {
             })
             .unwrap();
             let jws = make_jws_with_base(&kf, base_url, &url, &nonce, false, &pay)?;
-            let r = http_request("POST", &url, Some("application/jose+json"), None, &jws)?;
-            println!("{}", String::from_utf8_lossy(&r.body));
+            let r = http_request(
+                "POST",
+                &url,
+                Some("application/jose+json"),
+                Some(fmt.content_type()),
+                &jws,
+            )?;
             if r.status != 200 {
-                return Err(format!("iccsa {} failed HTTP {}", sub, r.status));
+                return Err(format!(
+                    "iccsa {} failed HTTP {}: {}",
+                    sub,
+                    r.status,
+                    format_http_error_body(fmt, &r.body)
+                ));
             }
+            let cred: rta_core::fast_plane::PqIccsaCredential = fmt.decode(&r.body)?;
+            print_json_pretty(&cred)?;
         }
         "get" => {
             let uri = get_opt(args, "--uri").ok_or("requires --uri")?;
@@ -32,11 +45,16 @@ pub(super) fn run(args: &[String], base_url: &str) -> Result<(), String> {
                 base_url,
                 hex::encode(uri.as_bytes())
             );
-            let r = http_request("GET", &url, None, None, &[])?;
-            println!("{}", String::from_utf8_lossy(&r.body));
+            let r = http_request("GET", &url, None, Some(fmt.content_type()), &[])?;
             if r.status != 200 {
-                return Err(format!("iccsa get failed HTTP {}", r.status));
+                return Err(format!(
+                    "iccsa get failed HTTP {}: {}",
+                    r.status,
+                    format_http_error_body(fmt, &r.body)
+                ));
             }
+            let cred: rta_core::fast_plane::PqIccsaCredential = fmt.decode(&r.body)?;
+            print_json_pretty(&cred)?;
         }
         "revoke" => {
             let kp = get_opt(args, "--key").ok_or("requires --key")?;
@@ -54,11 +72,22 @@ pub(super) fn run(args: &[String], base_url: &str) -> Result<(), String> {
             })
             .unwrap();
             let jws = make_jws_with_base(&kf, base_url, &url, &nonce, false, &pay)?;
-            let r = http_request("POST", &url, Some("application/jose+json"), None, &jws)?;
-            println!("{}", String::from_utf8_lossy(&r.body));
+            let r = http_request(
+                "POST",
+                &url,
+                Some("application/jose+json"),
+                Some(fmt.content_type()),
+                &jws,
+            )?;
             if r.status != 200 {
-                return Err(format!("iccsa revoke failed HTTP {}", r.status));
+                return Err(format!(
+                    "iccsa revoke failed HTTP {}: {}",
+                    r.status,
+                    format_http_error_body(fmt, &r.body)
+                ));
             }
+            let rev: IccsaRevokeResponse = fmt.decode(&r.body)?;
+            print_json_pretty(&rev)?;
         }
         other => return Err(format!("unknown iccsa subcommand '{}'", other)),
     }

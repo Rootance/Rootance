@@ -1,18 +1,24 @@
 use super::*;
+use crate::light_client::VetKdKeysResponse;
+use crate::pq_vetkd::AggregatedEncryptedVetKdShare;
+use crate::wire_codec::{ApiError, VetKdAsyncPendingResponse};
 
 pub(in crate::acme_server) fn keys(
     stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
-    let result = (|| -> Result<Value, (u16, String)> {
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
+    let result = (|| -> Result<VetKdKeysResponse, (u16, String)> {
         let requested = req.path.strip_prefix("/pki/vetkd/keys/");
         let (idx, legacy_key, mpk, dir_opt, master_rec_opt) = {
             let st = shared_state.lock().unwrap();
-            let legacy_key = hex::encode(*st.chain.threshold_accounting.master.master_key_id);
+            let legacy_key = *st.chain.threshold_accounting.master.master_key_id;
             let dir_opt = st.chain.vetkd_directory.clone();
             if let Some(req_id) = requested {
-                if req_id == legacy_key {
+                if req_id == hex::encode(legacy_key) {
                     (
                         st.get_or_build_v8_proof_index()?,
                         legacy_key,
@@ -49,75 +55,79 @@ pub(in crate::acme_server) fn keys(
                 )
             }
         };
-        let mut body = if let Some(ref rec) = master_rec_opt {
-            state_proof_json_from_index(
+        let primary_proof = if let Some(ref rec) = master_rec_opt {
+            state_proof_envelope_from_index(
                 &idx,
                 &crate::state_delta::vetkd_master_state_key(&rec.master_key_id),
-            )?
+            )
         } else {
-            state_proof_json_from_index(&idx, &crate::state_delta::global_state_key())?
+            state_proof_envelope_from_index(&idx, &crate::state_delta::global_state_key())
         };
-        body["legacyMasterKeyId"] = json!(legacy_key);
-        body["directoryProof"] =
-            state_proof_json_from_index(&idx, &crate::state_delta::vetkd_directory_state_key())?;
-        if let Some(dir) = dir_opt {
-            let entries: Vec<Value> = dir
-                .entries
-                .iter()
-                .map(|e| {
-                    json!({
-                        "masterKeyId": hex::encode(*e.master_key_id),
-                        "generation": e.generation,
-                        "mpkDigestHex": hex::encode(*e.mpk_digest),
-                        "activatedEpoch": e.activated_epoch,
-                        "status": format!("{:?}", e.status),
-                        "purpose": format!("{:?}", e.purpose),
-                    })
-                })
-                .collect();
-            body["directoryVersion"] = json!(dir.version);
-            body["activeIdentityKeyId"] = json!(dir.active_identity_key.map(|k| hex::encode(*k)));
-            body["masters"] = json!(entries);
-        }
-        if let Some(ref rec) = master_rec_opt {
-            body["masterKeyId"] = json!(hex::encode(*rec.master_key_id));
-            body["generation"] = json!(rec.generation);
-            body["activatedEpoch"] = json!(rec.activated_epoch);
-            body["status"] = json!(format!("{:?}", rec.status));
-            body["purpose"] = json!(format!("{:?}", rec.purpose));
-            if let Ok(b_proof) = state_proof_json_from_index(
+        let directory_proof = Some(sub_state_proof_from_index(
+            &idx,
+            &crate::state_delta::vetkd_directory_state_key(),
+        ));
+        let budget_proof = master_rec_opt.as_ref().map(|rec| {
+            sub_state_proof_from_index(
                 &idx,
                 &crate::state_delta::vetkd_budget_state_key(&rec.master_key_id),
-            ) {
-                body["budgetProof"] = b_proof;
-            }
-        }
-        if let Some(mpk) = mpk {
-            body["mpkCborHex"] = json!(cached_mpk_cbor_hex(&mpk)?);
-        }
-        Ok(body)
+            )
+        });
+        Ok(VetKdKeysResponse {
+            legacy_master_key_id: ByteArray::new(legacy_key),
+            master_key_id: master_rec_opt.as_ref().map(|rec| rec.master_key_id),
+            mpk,
+            directory: dir_opt,
+            primary_proof,
+            directory_proof,
+            budget_proof,
+        })
     })();
-    let (code, reason, body) = match result {
-        Ok(v) => (200, "OK", v),
-        Err((404, e)) => (404, "Not Found", json!({"error":e})),
-        Err((409, e)) => (409, "Conflict", json!({"error":e})),
-        Err((_, e)) => (500, "Internal Server Error", json!({"error":e})),
-    };
-    write_http_response(
-        stream,
-        code,
-        reason,
-        "application/json",
-        &[("Cache-Control", "no-store".to_string())],
-        &serde_json::to_vec(&body).unwrap(),
-    );
+    match result {
+        Ok(resp) => write_wire_response(
+            stream,
+            fmt,
+            200,
+            "OK",
+            &[("Cache-Control", "no-store".to_string())],
+            &resp,
+        ),
+        Err((404, e)) => write_wire_error(
+            stream,
+            fmt,
+            404,
+            "Not Found",
+            &[("Cache-Control", "no-store".to_string())],
+            &ApiError::new(e),
+        ),
+        Err((409, e)) => write_wire_error(
+            stream,
+            fmt,
+            409,
+            "Conflict",
+            &[("Cache-Control", "no-store".to_string())],
+            &ApiError::new(e),
+        ),
+        Err((_, e)) => write_wire_error(
+            stream,
+            fmt,
+            500,
+            "Internal Server Error",
+            &[("Cache-Control", "no-store".to_string())],
+            &ApiError::new(e),
+        ),
+    }
 }
 
 pub(in crate::acme_server) fn mpk(
     stream: &mut ResponseBuf,
+    req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
-    let body = {
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
+    let mpk = {
         let st = shared_state.lock().unwrap();
         let mut mpk = st.chain.vetkd_mpk.clone();
         if let Some(state) = st
@@ -128,9 +138,9 @@ pub(in crate::acme_server) fn mpk(
             mpk.threshold = state.threshold;
             mpk.num_parties = state.members.len();
         }
-        serde_json::to_vec(&mpk).unwrap()
+        mpk
     };
-    write_http_response(stream, 200, "OK", "application/json", &[], &body);
+    write_wire_response(stream, fmt, 200, "OK", &[], &mpk);
 }
 
 pub(in crate::acme_server) fn derive(
@@ -138,6 +148,9 @@ pub(in crate::acme_server) fn derive(
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
     let parsed = {
         let mut st = shared_state.lock().unwrap();
         let (caller, payload) = match verify_acme_jws(&mut st, &req.path, &req.body, false) {
@@ -150,7 +163,7 @@ pub(in crate::acme_server) fn derive(
         let VerifiedJwsCaller::ExistingAccount(acct) = caller else {
             return;
         };
-        let vreq = match serde_json::from_slice::<KeyedVetKdDeriveHttpRequest>(&payload) {
+        let vreq = match crate::wire_codec::from_json_slice::<KeyedVetKdDeriveHttpRequest>(&payload) {
             Ok(keyed)
                 if hex::decode(&keyed.master_key_id)
                     .ok()
@@ -194,7 +207,7 @@ pub(in crate::acme_server) fn derive(
                 }
             }
             Err(_) => {
-                let Ok(legacy) = serde_json::from_slice::<VetKdDeriveHttpRequest>(&payload) else {
+                let Ok(legacy) = crate::wire_codec::from_json_slice::<VetKdDeriveHttpRequest>(&payload) else {
                     send_acme_problem(
                         stream,
                         &mut st,
@@ -436,43 +449,44 @@ pub(in crate::acme_server) fn derive(
                 return;
             }
             match &existing.status {
-                VetKdHttpJobStatus::Completed { response_json } => {
-                    let body = response_json.clone();
+                VetKdHttpJobStatus::Completed { output } => {
+                    let out = Arc::clone(output);
                     let nonce = st.issue_nonce();
-                    write_http_response(
+                    drop(st);
+                    write_wire_response(
                         stream,
+                        fmt,
                         200,
                         "OK",
-                        "application/json",
                         &[
                             ("Replay-Nonce", nonce),
                             ("Location", poll_url),
                             ("X-VetKd-Idempotent-Replay", "true".to_string()),
                         ],
-                        &body,
+                        out.as_ref(),
                     );
                     return;
                 }
                 VetKdHttpJobStatus::InFlight { waiter } => {
                     if prefer_async {
                         let nonce = st.issue_nonce();
-                        let pending_body = serde_json::to_vec(&json!({
-                            "status": "pending",
-                            "requestId": request_id,
-                            "pollUrl": poll_url,
-                        }))
-                        .unwrap();
-                        write_http_response(
+                        drop(st);
+                        let pending = VetKdAsyncPendingResponse {
+                            status: "pending".to_string(),
+                            request_id,
+                            poll_url: poll_url.clone(),
+                        };
+                        write_wire_response(
                             stream,
+                            fmt,
                             202,
                             "Accepted",
-                            "application/json",
                             &[
                                 ("Replay-Nonce", nonce),
                                 ("Location", poll_url),
                                 ("Retry-After", "1".to_string()),
                             ],
-                            &pending_body,
+                            &pending,
                         );
                         return;
                     }
@@ -481,19 +495,20 @@ pub(in crate::acme_server) fn derive(
                     let outcome = wait_for_inflight_vetkd_job(&waiter);
                     let mut st = shared_state.lock().unwrap();
                     match outcome {
-                        Ok(body) => {
+                        Ok(out) => {
                             let nonce = st.issue_nonce();
-                            write_http_response(
+                            drop(st);
+                            write_wire_response(
                                 stream,
+                                fmt,
                                 200,
                                 "OK",
-                                "application/json",
                                 &[
                                     ("Replay-Nonce", nonce),
                                     ("Location", poll_url),
                                     ("X-VetKd-Idempotent-Replay", "true".to_string()),
                                 ],
-                                &body,
+                                out.as_ref(),
                             );
                         }
                         Err((code, kind, detail)) => {
@@ -670,23 +685,23 @@ pub(in crate::acme_server) fn derive(
         match spawn_res {
             Ok(_) => {
                 let nonce = st.issue_nonce();
-                let pending_body = serde_json::to_vec(&json!({
-                    "status": "pending",
-                    "requestId": request_id,
-                    "pollUrl": poll_url,
-                }))
-                .unwrap();
-                write_http_response(
+                drop(st);
+                let pending = VetKdAsyncPendingResponse {
+                    status: "pending".to_string(),
+                    request_id,
+                    poll_url: poll_url.clone(),
+                };
+                write_wire_response(
                     stream,
+                    fmt,
                     202,
                     "Accepted",
-                    "application/json",
                     &[
                         ("Replay-Nonce", nonce),
                         ("Location", poll_url),
                         ("Retry-After", "1".to_string()),
                     ],
-                    &pending_body,
+                    &pending,
                 );
             }
             Err(e) => {
@@ -729,15 +744,16 @@ pub(in crate::acme_server) fn derive(
     );
     let mut st = shared_state.lock().unwrap();
     match outcome {
-        Ok(body) => {
+        Ok(out) => {
             let nonce = st.issue_nonce();
-            write_http_response(
+            drop(st);
+            write_wire_response(
                 stream,
+                fmt,
                 200,
                 "OK",
-                "application/json",
                 &[("Replay-Nonce", nonce), ("Location", poll_url)],
-                &body,
+                out.as_ref(),
             );
         }
         Err((code, kind, detail)) => {
@@ -856,7 +872,7 @@ fn compute_vetkd_http_request_id_from_key(account_id: AccountId, idem_key: &str)
 
 fn wait_for_inflight_vetkd_job(
     waiter: &VetKdHttpWaiter,
-) -> Result<Vec<u8>, (u16, &'static str, String)> {
+) -> Result<Arc<AggregatedEncryptedVetKdShare>, (u16, &'static str, String)> {
     let (lock, cvar) = &**waiter;
     let guard = lock.lock().unwrap();
     let (guard, _) = cvar
@@ -884,7 +900,7 @@ fn execute_standalone_vetkd_job(
     enforced_identity: String,
     vreq: VetKdDeriveHttpRequest,
     public_utc: Option<(u64, crate::pq_vetkd::PqTransportSecretKey)>,
-) -> Result<Vec<u8>, (u16, &'static str, String)> {
+) -> Result<Arc<AggregatedEncryptedVetKdShare>, (u16, &'static str, String)> {
     let public_timelock_secs = public_utc.as_ref().map(|(secs, _)| *secs);
     let mut vetkd_guard = InflightVetKdGuard {
         state: Arc::clone(shared_state),
@@ -1007,7 +1023,7 @@ fn execute_standalone_vetkd_job(
                             st.sync_block_header_snapshot();
                             st.metrics_vetkd_derived += 1;
                             st.persist_snapshot();
-                            Ok(serde_json::to_vec(&agg).unwrap())
+                            Ok(Arc::new(agg))
                         }
                         Err(e) => {
                             let (code, kind) = gateway_op_problem(&e);
@@ -1020,8 +1036,8 @@ fn execute_standalone_vetkd_job(
             Err(e) => Err((403, "urn:ietf:params:acme:error:unauthorized", e)),
         };
         let status = match &res {
-            Ok(body) => VetKdHttpJobStatus::Completed {
-                response_json: body.clone(),
+            Ok(out) => VetKdHttpJobStatus::Completed {
+                output: Arc::clone(out),
             },
             Err((code, kind, detail)) => VetKdHttpJobStatus::Failed {
                 code: *code,
@@ -1045,19 +1061,21 @@ pub(in crate::acme_server) fn derive_status(
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
     let Some(request_id) = req
         .path
         .strip_prefix("/pki/vetkd/derive/")
         .filter(|s| !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_hexdigit()))
     else {
-        let body = serde_json::to_vec(&json!({ "error": "INVALID_VETKD_REQUEST_ID" })).unwrap();
-        write_http_response(
+        write_wire_error(
             stream,
+            fmt,
             400,
             "Bad Request",
-            "application/json",
             &[("Cache-Control", "no-store".to_string())],
-            &body,
+            &ApiError::new("INVALID_VETKD_REQUEST_ID"),
         );
         return;
     };
@@ -1066,9 +1084,9 @@ pub(in crate::acme_server) fn derive_status(
         let st = shared_state.lock().unwrap();
         match st.vetkd_http_jobs.entries.get(request_id) {
             Some(VetKdHttpJobEntry {
-                status: VetKdHttpJobStatus::Completed { response_json },
+                status: VetKdHttpJobStatus::Completed { output },
                 ..
-            }) => Some(Ok(response_json.clone())),
+            }) => Some(Ok(Arc::clone(output))),
             Some(VetKdHttpJobEntry {
                 status: VetKdHttpJobStatus::InFlight { .. },
                 ..
@@ -1081,50 +1099,45 @@ pub(in crate::acme_server) fn derive_status(
         }
     };
     match lookup {
-        Some(Ok(body)) => {
-            write_http_response(
+        Some(Ok(out)) => {
+            write_wire_response(
                 stream,
+                fmt,
                 200,
                 "OK",
-                "application/json",
                 &[
                     ("Cache-Control", "no-store".to_string()),
                     ("Location", poll_url),
                 ],
-                &body,
+                out.as_ref(),
             );
         }
         Some(Err(Some((code, kind, detail)))) => {
-            let problem = serde_json::to_vec_pretty(&json!({
-                "type": kind,
-                "detail": detail,
-                "status": code,
-            }))
-            .unwrap();
-            write_http_response(
+            let mut err = ApiError::new(detail);
+            err.status = Some(kind.to_string());
+            write_wire_error(
                 stream,
+                fmt,
                 code,
                 "Error",
-                "application/problem+json",
                 &[
                     ("Cache-Control", "no-store".to_string()),
                     ("Location", poll_url),
                 ],
-                &problem,
+                &err,
             );
         }
         Some(Err(None)) => {
-            let pending = serde_json::to_vec(&json!({
-                "status": "pending",
-                "requestId": request_id,
-                "pollUrl": poll_url,
-            }))
-            .unwrap();
-            write_http_response(
+            let pending = VetKdAsyncPendingResponse {
+                status: "pending".to_string(),
+                request_id: request_id.to_string(),
+                poll_url: poll_url.clone(),
+            };
+            write_wire_response(
                 stream,
+                fmt,
                 202,
                 "Accepted",
-                "application/json",
                 &[
                     ("Cache-Control", "no-store".to_string()),
                     ("Location", poll_url),
@@ -1134,15 +1147,13 @@ pub(in crate::acme_server) fn derive_status(
             );
         }
         None => {
-            let body =
-                serde_json::to_vec(&json!({ "error": "UNKNOWN_VETKD_REQUEST" })).unwrap();
-            write_http_response(
+            write_wire_error(
                 stream,
+                fmt,
                 404,
                 "Not Found",
-                "application/json",
                 &[("Cache-Control", "no-store".to_string())],
-                &body,
+                &ApiError::new("UNKNOWN_VETKD_REQUEST"),
             );
         }
     }

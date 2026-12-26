@@ -434,13 +434,19 @@ def main():
         print(f"[1. ACME Directory + Profiles]   version={directory['meta']['version']} | algs=ML-DSA-65,ES256 | dns-01=ON")
 
         # 1b. IETF PLANTS Dual-Track MTC Tree Head, CA Trust Anchor & Mirror Cosigner Metadata
-        code, _, th_body = http_req("GET", f"{BASE_URL}/pki/mtc/tree-head")
-        assert code == 200
+        code, th_hdrs, th_body = http_req("GET", f"{BASE_URL}/pki/mtc/tree-head")
+        assert code == 200 and "Accept" in (get_header_ci(th_hdrs, "Vary") or "")
         th_json = json.loads(th_body)
-        assert len(th_json["mirrorCosigners"]) == 2
-        assert th_json["trackA"]["logNumber"] == 1 and th_json["trackB"]["logNumber"] == 0x8001
+        assert len(th_json["mirror_cosigners"]) == 2
+        assert th_json["track_a"]["log_number"] == 1 and th_json["track_b"]["log_number"] == 0x8001
+        th_cbor_code, th_cbor_hdrs, th_cbor_body = http_req(
+            "GET", f"{BASE_URL}/pki/mtc/tree-head", accept="application/cbor"
+        )
+        assert th_cbor_code == 200 and "application/cbor" in (get_header_ci(th_cbor_hdrs, "Content-Type") or "")
+        assert len(th_cbor_body) > 32
+        assert http_req("GET", f"{BASE_URL}/pki/mtc/tree-head", accept="application/xml")[0] == 406
         assert "0 0" in run_cli("mtc", "landmarks", "--track", "track-b", "--url", BASE_URL)
-        init_win = th_json["mtcWindowId"]
+        init_win = th_json["mtc_window_id"]
         ca_c, _, ca_b = http_req("GET", f"{BASE_URL}/pki/mtc/track-a/ca.pem")
         assert ca_c == 200 and b"BEGIN CERTIFICATE" in ca_b
         cs_c, _, cs_b = http_req("GET", f"{BASE_URL}/pki/mtc/track-a/cosigners.json")
@@ -928,14 +934,29 @@ def main():
         legacy_pq_k = os.path.join(cli_tmp, "legacy_pq.json")
         alice_info = json.loads(run_cli("keygen", "--alg", "mldsa65", "--prefix", "QT", "--out", alice_k))
         assert len(alice_info["accountId"]) == 22 and alice_info["accountId"].startswith("QT")
-        # Zero-private-key outsourced vanity miner smoke test
+        # Zero-private-key outsourced vanity miner smoke test + CBOR keyfile & conflict check
         with open(alice_k) as f:
             alice_kf = json.load(f)
-        van_out = json.loads(run_cli("vanity", "--alg", "mldsa65", "--pubkey", alice_kf["public_key_hex"], "--prefix", "AB"))
+        van_out = json.loads(run_cli("vanity", "--alg", "mldsa65", "--pubkey", alice_kf["public_key"], "--prefix", "AB"))
         assert van_out["mode"] == "zero-private-key" and van_out["accountId"].startswith("AB")
+        cbor_key_path = os.path.join(cli_tmp, "ephemeral_key.cbor")
+        cbor_key_info = json.loads(run_cli("keygen", "--alg", "es256", "--out", cbor_key_path))
+        assert cbor_key_info["format"] == "cbor"
+        conflict_kf = subprocess.run(
+            [QTN_CLI_BIN, "keygen", "--alg", "es256", "--format", "json", "--out", cbor_key_path],
+            capture_output=True, text=True,
+        )
+        assert conflict_kf.returncode != 0 and "conflicts with file extension" in conflict_kf.stderr
 
         bob_info = json.loads(run_cli("keygen", "--alg", "mldsa65", "--out", bob_k))
         carol_info = json.loads(run_cli("keygen", "--alg", "mldsa65", "--prefix", "CA", "--out", carol_k))
+        # Single-format HTTP enforcement on standalone gateway: mixed Content-Type/Accept -> 406, bad Content-Type -> 415
+        assert http_req(
+            "POST", f"{BASE_URL}/chain/faucet",
+            json.dumps({"account_id": alice_info["accountId"], "add_liquid_uqtn": 1}).encode(),
+            "application/json", accept="application/cbor",
+        )[0] == 406
+        assert http_req("POST", f"{BASE_URL}/chain/tx", b"{}", "text/plain", accept="application/json")[0] == 415
         run_cli("faucet", "--url", BASE_URL, "--key", alice_k, "--liquid", "50", "--bond", "20", "--pq-lock")
         run_cli("faucet", "--url", BASE_URL, "--key", bob_k, "--liquid", "1", "--bond", "10", "--pq-lock")
         # Pure BME zero-soft-lock Gas bootstrap: Alice has 0 Gas and burns QTN -> 200 Gas on-chain!
@@ -948,15 +969,15 @@ def main():
         topup_out = json.loads(run_cli("tx", "burn-gas", "--url", BASE_URL, "--key", alice_k, f"--to={carol_info['accountId']}", "--gas", "10", "--cbor"))
         assert topup_out["status"] == "finalized"
         carol_acct = json.loads(run_cli("account", "--url", BASE_URL, f"--id={carol_info['accountId']}"))
-        assert carol_acct["accountId"] == carol_info["accountId"] and carol_acct["liquidUqtn"] == 2_000_000
-        assert carol_acct["mintedGas"] == 10 and carol_acct["receivedGas"] == 0 and carol_acct["totalGas"] == 10
-        # Voluntary 1-hop refund: Carol returns 9 Gas back to Alice (1 Gas tx fee; lands in alice.receivedGas)!
+        assert carol_acct["account_id"] == carol_info["accountId"] and carol_acct["liquid_uqtn"] == 2_000_000
+        assert carol_acct["minted_gas"] == 10 and carol_acct["received_gas"] == 0 and carol_acct["total_gas"] == 10
+        # Voluntary 1-hop refund: Carol returns 9 Gas back to Alice (1 Gas tx fee; lands in alice.received_gas)!
         refund_out = json.loads(run_cli("tx", "transfer-gas", "--url", BASE_URL, "--key", carol_k, f"--to={alice_info['accountId']}", "--gas", "9", "--cbor"))
         assert refund_out["status"] == "finalized"
         alice_after_refund = json.loads(run_cli("account", "--url", BASE_URL, f"--id={alice_info['accountId']}"))
-        assert alice_after_refund["receivedGas"] == 9
+        assert alice_after_refund["received_gas"] == 9
         carol_after_refund = json.loads(run_cli("account", "--url", BASE_URL, f"--id={carol_info['accountId']}"))
-        assert carol_after_refund["totalGas"] == 0
+        assert carol_after_refund["total_gas"] == 0
 
         # Decision 3 + Reserved ID guard: faucet & transfer to SIGNER_POOL (AAAAAAAAAAAAAAAAAAAAAQ) MUST fail!
         bad_f_code, _, _ = http_req("POST", f"{BASE_URL}/chain/faucet", json.dumps({"account_id": "AAAAAAAAAAAAAAAAAAAAAQ", "add_liquid_uqtn": 1}).encode(), "application/json")
@@ -970,11 +991,12 @@ def main():
         run_cli("tx", "bond", "--url", BASE_URL, "--key", alice_k, "--amount", "10", "--cbor")
         # E-RoT mobile-ready validator reserve rate Passkey vote (`SetReserveGasRateVote`) + query!
         vote_out = json.loads(run_cli("tx", "set-reserve-rate", "--url", BASE_URL, "--key", alice_k, "--rate", "0.012", "--cbor"))
-        assert vote_out["status"] == "finalized" and vote_out["encoding"] == "cbor"
+        assert vote_out["accepted"] is True and vote_out["status"] == "finalized"
         rv_out = json.loads(run_cli("reserve-votes", "--url", BASE_URL))
         assert rv_out["voteCount"] == 1 and rv_out["currentVoteMedianUqtn"] == 12_000
-        tx_out = json.loads(run_cli("tx", "transfer", "--url", BASE_URL, "--key", alice_k, f"--to={bob_info['accountId']}", "--amount", "5", "--cbor"))
-        assert tx_out["status"] == "finalized" and tx_out["encoding"] == "cbor"
+        # Exercise default human-facing pure JSON transaction submission (`POST /chain/tx` with application/json)
+        tx_out = json.loads(run_cli("tx", "transfer", "--url", BASE_URL, "--key", alice_k, f"--to={bob_info['accountId']}", "--amount", "5"))
+        assert tx_out["accepted"] is True and tx_out["status"] == "finalized"
         # Identity registry: DNS-authority URIs need a current ACME authorization for the host.
         squat = subprocess.run(
             [QTN_CLI_BIN, "iccsa", "register", "--url", BASE_URL, "--key", alice_k,
@@ -1017,12 +1039,12 @@ def main():
         assert not os.path.exists(invalid_ct_path)
         ct_path = os.path.join(cli_tmp, "secret.ct.json")
         ct2_path = os.path.join(cli_tmp, "secret2.ct.json")
-        sk_id_path = os.path.join(cli_tmp, "alice_box1.sk.cbor")
+        sk_id_path = os.path.join(cli_tmp, "alice_box1.sk.json")
         run_cli("vetkd", "encrypt", "--url", BASE_URL, "--key", alice_k, "--suffix", "box-1", "--message", "hello-pq-world", "--out", ct_path)
         run_cli("vetkd", "encrypt", "--url", BASE_URL, "--key", alice_k, "--suffix", "box-1", "--message", "second-offline-msg", "--out", ct2_path)
         # Two independently generated pairs, with one file selected from each.
         # Both this mistake and a wrong local master pin must fail before billing.
-        pairs = [(os.path.join(cli_tmp, f"test-{i}.tpk"), os.path.join(cli_tmp, f"test-{i}.tsk"))
+        pairs = [(os.path.join(cli_tmp, f"test-{i}.tpk.json"), os.path.join(cli_tmp, f"test-{i}.tsk.json"))
                  for i in (1, 2)]
         for pk, sk in pairs:
             run_cli("vetkd", "keygen-tpk", "--out-tpk", pk, "--out-tsk", sk)
@@ -1033,7 +1055,7 @@ def main():
             _, _, metrics_body = http_req("GET", f"{BASE_URL}/metrics")
             gauges = dict(line.split() for line in metrics_body.decode().splitlines()
                           if line.startswith("qtn_vetkd_"))
-            return (account["totalGas"], chain["pendingSyscalls"], chain["completedReceipts"],
+            return (account["total_gas"], chain["pendingSyscalls"], chain["completedReceipts"],
                     gauges["qtn_vetkd_perturbation_slots_available"], gauges["qtn_vetkd_derived_total"])
 
         before = extraction_state()
@@ -1101,18 +1123,18 @@ def main():
         assert v_mtc_lm["trustPinned"] is True and v_mtc_lm["authentication"]["asymmetricSignaturesVerified"] == 0
         # Staking rewards: Alice's bond earned a pro-rata share of the 35% validator pool.
         alice_pre = json.loads(run_cli("account", "--url", BASE_URL, f"--id={alice_info['accountId']}"))
-        pending = alice_pre["pendingStakingRewards"]["validatorUqtn"] + alice_pre["pendingStakingRewards"]["signerUqtn"]
-        assert pending > 0, alice_pre["pendingStakingRewards"]
+        pending = alice_pre["pending_validator_rewards_uqtn"] + alice_pre["pending_signer_rewards_uqtn"]
+        assert pending > 0, (alice_pre["pending_validator_rewards_uqtn"], alice_pre["pending_signer_rewards_uqtn"])
         claim_out = json.loads(run_cli("tx", "claim-rewards", "--url", BASE_URL, "--key", alice_k, "--cbor"))
         assert claim_out["status"] == "finalized"
         alice_post = json.loads(run_cli("account", "--url", BASE_URL, f"--id={alice_info['accountId']}"))
-        assert alice_post["liquidUqtn"] == alice_pre["liquidUqtn"] + pending
+        assert alice_post["liquid_uqtn"] == alice_pre["liquid_uqtn"] + pending
         # Light-client account proof pinned to the consensus key digest from /chain/status.
         _, _, st_b = http_req("GET", f"{BASE_URL}/chain/status")
         pk_digest = json.loads(st_b)["consensusPkDigestHex"]
         proof = json.loads(run_cli("verify", "account-proof", "--url", BASE_URL, f"--id={alice_info['accountId']}", "--consensus-pk-digest", pk_digest))
         assert proof["status"] == "VALID" and proof["consensusKeyPinned"] is True
-        assert proof["account"]["liquidUqtn"] == alice_post["liquidUqtn"]
+        assert proof["account"]["liquidUqtn"] == alice_post["liquid_uqtn"]
         bad_pin = subprocess.run(
             [QTN_CLI_BIN, "verify", "account-proof", "--url", BASE_URL, f"--id={alice_info['accountId']}", "--consensus-pk-digest", "00" * 32],
             capture_output=True, text=True,
@@ -1186,19 +1208,20 @@ def main():
         assert tl_ext["publicTransportKey"] is True and 26_880 <= tl_ext["skIdCborBytes"] < 27_500
         # K0 is explicitly selected even when an immutable archive hit already exists.
         vetkd_directory = json.loads(http_req("GET", f"{BASE_URL}/pki/vetkd/keys")[2])
-        key_id = vetkd_directory["legacyMasterKeyId"]
+        key_id = vetkd_directory["legacy_master_key_id"]
+        vetkd_hdr = vetkd_directory["primary_proof"]["Standalone"]["finality"]["header"]
         detail = json.loads(http_req("GET", f"{BASE_URL}/pki/vetkd/keys/{key_id}")[2])
-        assert detail["kind"] == "inclusion" and detail["mpkCborHex"]
+        assert "Inclusion" in detail["primary_proof"]["Standalone"]["proof"] and detail["mpk"]["rho_a"]
         assert http_req("GET", f"{BASE_URL}/pki/vetkd/keys/{'00' * 32}")[0] == 404
         assert http_req("GET", f"{BASE_URL}/chain/timelock/utc/{unlock_utc}?key_id={'00' * 32}")[0] == 404
         assert http_req("GET", f"{BASE_URL}/chain/timelock/utc/{unlock_utc}?key_id={key_id}")[0] == 200
         verified_path = os.path.join(cli_tmp, "verified.cbor")
         verified = json.loads(run_cli("vetkd", "verify-key", "--url", BASE_URL,
-                                      "--chain-id", vetkd_directory["block"]["chainId"],
-                                      "--min-height", str(vetkd_directory["block"]["height"]),
+                                      "--chain-id", vetkd_hdr["chain_id"],
+                                      "--min-height", str(vetkd_hdr["height"]),
                                       "--key-id", key_id, "--consensus-pk-digest", pk_digest,
                                       "--out", verified_path))
-        assert verified["masterKeyId"] == key_id
+        assert verified["masterKeyId"] == key_id and verified["format"] == "cbor"
         typed_path = os.path.join(cli_tmp, "typed.cbor")
         enc = json.loads(run_cli("vetkd", "encrypt", "--mpk", verified_path, "--envelope",
                                  "--scope-timelock-utc", str(unlock_utc), "--suffix", "public",
@@ -1233,50 +1256,56 @@ def main():
         )
         assert tl_dec["status"] == "timelock_decrypted_offline"
         assert open(tl_dec_path, "rb").read() == tl_plain_bytes
-        check_timelock_envelope(cli_tmp, verified_path, vetkd_directory["block"]["chainId"],
+        check_timelock_envelope(cli_tmp, verified_path, vetkd_hdr["chain_id"],
                                 key_id, unlock_utc, tl_plain_path, tl_plain_bytes, tl_sk_path,
                                 tl_pub_body, tl_ct_path)
 
         tsa_doc_path = os.path.join(cli_tmp, "tsa_contract.bin")
         tsa_tok_path = os.path.join(cli_tmp, "tsa_token.json")
+        tsa_cbor_path = os.path.join(cli_tmp, "tsa_token.cbor")
         open(tsa_doc_path, "wb").write(b"Rootance post-quantum timestamped artifact 2026")
         tsa_tok = json.loads(
             run_cli("beacon", "tsa", "--url", BASE_URL, "--key", alice_k, "--file", tsa_doc_path, "--out", tsa_tok_path)
-        )
-        assert tsa_tok["status"] == "anchored"
+        )["Standalone"]
+        assert tsa_tok["anchored_height"] >= 1 and not tsa_tok.get("idempotent_retry", False)
         # Same-submitter retry is idempotent (HTTP 200, zero double Gas debit, B21).
         retry_tsa = json.loads(
             run_cli("beacon", "tsa", "--url", BASE_URL, "--key", alice_k, "--file", tsa_doc_path)
-        )
-        assert retry_tsa["status"] == "anchored" and retry_tsa.get("idempotentRetry") is True
-        # Read-only lookup via `beacon tsa-get` (`GET /pki/tsa/timestamp/{digestHex}`, B21).
+        )["Standalone"]
+        assert retry_tsa["idempotent_retry"] is True and retry_tsa["anchored_height"] == tsa_tok["anchored_height"]
+        # Read-only lookup via `beacon tsa-get` in both JSON and inferred `.cbor` (`GET /pki/tsa/timestamp/{digestHex}`, B21).
         fetched_tsa = json.loads(
             run_cli("beacon", "tsa-get", "--url", BASE_URL, "--file", tsa_doc_path)
+        )["Standalone"]
+        assert fetched_tsa["anchored_height"] == tsa_tok["anchored_height"]
+        cbor_tsa_meta = json.loads(
+            run_cli("beacon", "tsa-get", "--url", BASE_URL, "--file", tsa_doc_path, "--out", tsa_cbor_path)
         )
-        assert fetched_tsa["anchoredHeight"] == tsa_tok["anchoredHeight"]
+        assert cbor_tsa_meta["format"] == "application/cbor" and cbor_tsa_meta["bytes"] > 64
         # Every authenticated reader gets the first public timestamp, without paying again.
         bob_before = json.loads(run_cli("account", "--url", BASE_URL, "--key", bob_k))
-        dup_tsa = json.loads(run_cli("beacon", "tsa", "--url", BASE_URL, "--key", bob_k, "--file", tsa_doc_path))
-        assert dup_tsa["alreadyAnchored"] is True
-        for field in ("submitter", "anchoredHeight", "anchoredTimestampUnixMs", "digestHex"):
+        dup_tsa = json.loads(run_cli("beacon", "tsa", "--url", BASE_URL, "--key", bob_k, "--file", tsa_doc_path))["Standalone"]
+        assert dup_tsa["already_anchored"] is True
+        for field in ("submitter", "anchored_height", "anchored_timestamp_unix_ms", "digest"):
             assert dup_tsa[field] == tsa_tok[field]
         bob_after = json.loads(run_cli("account", "--url", BASE_URL, "--key", bob_k))
-        assert bob_after["totalGas"] == bob_before["totalGas"]
+        assert bob_after["total_gas"] == bob_before["total_gas"]
         # Unpinned CLI verification MUST return non-zero with `UNPINNED` unless `--allow-unpinned` is passed (B20).
         unpinned_tsa = subprocess.run(
             [QTN_CLI_BIN, "beacon", "verify-tsa", "--token", tsa_tok_path, "--file", tsa_doc_path],
             capture_output=True, text=True,
         )
         assert unpinned_tsa.returncode != 0 and "UNPINNED" in (unpinned_tsa.stdout + unpinned_tsa.stderr)
-        v_tsa = json.loads(
-            run_cli(
-                "beacon", "verify-tsa",
-                "--token", tsa_tok_path,
-                "--file", tsa_doc_path,
-                "--consensus-pk-digest", pk_digest,
+        for tok_file in (tsa_tok_path, tsa_cbor_path):
+            v_tsa = json.loads(
+                run_cli(
+                    "beacon", "verify-tsa",
+                    "--token", tok_file,
+                    "--file", tsa_doc_path,
+                    "--consensus-pk-digest", pk_digest,
+                )
             )
-        )
-        assert v_tsa["status"] == "VALID" and v_tsa["consensusKeyPinned"] is True
+            assert v_tsa["status"] == "VALID" and v_tsa["consensusKeyPinned"] is True
         print(f"[14. rta-cli Full Workflow OK]   vanity({alice_info['accountId']}) · PoP register · reserved block · no split-brain · vetkd · beacon+timelock+TSA · verify mtc · rewards {pending/1e6:.3f} QTN · account proof")
 
         # 15. Verify `/chain/status` burns & Prometheus `/metrics` BEFORE cold restart
@@ -1304,7 +1333,7 @@ def main():
             assert kind in op_kinds, f"missing system op {kind}: {sorted(op_kinds)}"
         faucet_h = next(blk["height"] for blk in blocks if "FaucetCredit" in blk.get("system_op_kinds", []))
         _, _, fb = http_req("GET", f"{BASE_URL}/chain/block/{faucet_h}")
-        assert "FaucetCredit" in json.loads(fb)["body"]["systemOps"][0]
+        assert "FaucetCredit" in json.loads(fb)["body"]["system_ops"][0]
         mc, _, mb = http_req("GET", f"{BASE_URL}/metrics")
         expected_issued = 3 + len(landmark_paths)  # TLS, wildcard, mTLS and each finalized MTC
         assert mc == 200 and b"qtn_gas_reserve_rate_uqtn 10000" in mb
@@ -1330,7 +1359,7 @@ def main():
         tl_after_code, _, _ = http_req("GET", f"{BASE_URL}/chain/timelock/utc/{unlock_utc}")
         assert tl_after_code == 200, "archived public timelock key must survive cold restart"
         bob_acct = json.loads(run_cli("account", "--url", BASE_URL, "--key", bob_k))
-        assert bob_acct["liquidUqtn"] == 6_000_000  # 1 faucet + 5 transferred!
+        assert bob_acct["liquid_uqtn"] == 6_000_000  # 1 faucet + 5 transferred!
         rv_after = json.loads(run_cli("reserve-votes", "--url", BASE_URL))
         assert rv_after["voteCount"] == 1 and rv_after["currentVoteMedianUqtn"] == 12_000
         # `M05`: Post-cold-restart MTC Landmark MUST remain HTTP 200 immediately (zero regression to 202)

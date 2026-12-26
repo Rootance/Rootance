@@ -371,17 +371,23 @@ impl GatewayShutdownHandle {
 
 /// Dual-algorithm ACME JWK supporting BOTH **RFC 9964 `ML-DSA-65` (`kty = "AKP"`)** AND
 /// standard **RFC 7518 `ES256` (`kty = "EC", crv = "P-256"`)** for Certbot / Caddy / Lego!
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct AcmeJwk {
+    #[cbor(key = 1)]
     pub kty: String,
+    #[cbor(key = 2)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alg: Option<String>,
+    #[cbor(key = 3)]
     #[serde(rename = "pub", default, skip_serializing_if = "Option::is_none")]
     pub pub_b64: Option<String>,
+    #[cbor(key = 4)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crv: Option<String>,
+    #[cbor(key = 5)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x: Option<String>,
+    #[cbor(key = 6)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y: Option<String>,
 }
@@ -955,55 +961,87 @@ pub struct SettledMtcOrderProgress {
     pub fee_receipt_json: String,
 }
 
-/// Dual-track CBOR response returned by `GET /pki/mtc/tree-head?format=cbor` (`A09`).
+/// Independent mirror cosigner summary inside [`MtcDualTrackTreeHead`].
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub struct MtcDualTrackTreeHeadCbor {
+pub struct MtcMirrorCosignerInfo {
+    #[cbor(key = 1)]
+    pub cosigner_id_rel_oid: ByteBuf,
+    #[cbor(key = 2)]
+    pub operator_org: String,
+    #[cbor(key = 3)]
+    pub alg: String,
+    #[cbor(key = 4)]
+    pub public_key: ByteBuf,
+}
+
+/// Per-track transparency tree-head state inside [`MtcDualTrackTreeHead`].
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct MtcTrackHeadInfo {
+    #[cbor(key = 1)]
+    pub ca_id_rel_oid: ByteBuf,
+    #[cbor(key = 2)]
+    pub log_number: u16,
+    #[cbor(key = 3)]
+    pub tree_size: u64,
+    #[cbor(key = 4)]
+    pub root_hash: ByteArray<32>,
+    #[cbor(key = 5)]
+    pub latest_landmark: u64,
+    #[cbor(key = 6)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<MtcCheckpoint>,
+}
+
+/// Isomorphic dual-track response returned by `GET /pki/mtc/tree-head` in JSON and CBOR.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct MtcDualTrackTreeHead {
     #[cbor(key = 1)]
     pub mtc_window_id: u64,
     #[cbor(key = 2)]
     pub ct_mmb_root: ByteArray<32>,
     #[cbor(key = 3)]
-    pub track_a_log_number: u16,
+    pub mirror_cosigners: Vec<MtcMirrorCosignerInfo>,
     #[cbor(key = 4)]
-    pub track_a_tree_size: u64,
+    pub track_a: MtcTrackHeadInfo,
     #[cbor(key = 5)]
-    pub track_a_root_hash: ByteArray<32>,
-    #[cbor(key = 6)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub track_a_checkpoint: Option<MtcCheckpoint>,
-    #[cbor(key = 7)]
-    pub track_b_log_number: u16,
-    #[cbor(key = 8)]
-    pub track_b_tree_size: u64,
-    #[cbor(key = 9)]
-    pub track_b_root_hash: ByteArray<32>,
-    #[cbor(key = 10)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub track_b_checkpoint: Option<MtcCheckpoint>,
+    pub track_b: MtcTrackHeadInfo,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-struct FaucetHttpRequest {
-    account_id: String,
+pub type MtcDualTrackTreeHeadCbor = MtcDualTrackTreeHead;
+
+/// Isomorphic devnet faucet request (`POST /chain/faucet`) in `application/json` or `application/cbor`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Cbor)]
+pub struct FaucetHttpRequest {
+    #[cbor(key = 1)]
+    pub account_id: String,
+    #[cbor(key = 2)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derivation_nonce: Option<String>,
+    #[cbor(key = 3)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cred_id: Option<String>,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alg: Option<String>, // "ML-DSA-65" | "ES256"
+    #[cbor(key = 5)]
+    #[serde(default, alias = "public_key_hex", skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<ByteBuf>,
+    #[cbor(key = 6)]
     #[serde(default)]
-    derivation_nonce: Option<String>,
+    pub pq_lock: bool,
+    /// `COSE_Sign1` Proof-of-Possession (mandatory when the account does not exist yet).
+    #[cbor(key = 7)]
+    #[serde(default, alias = "pop_hex", skip_serializing_if = "Option::is_none")]
+    pub pop: Option<ByteBuf>,
+    #[cbor(key = 8)]
     #[serde(default)]
-    cred_id: Option<String>,
+    pub add_bond_uqtn: u64,
+    #[cbor(key = 9)]
     #[serde(default)]
-    alg: Option<String>, // "ML-DSA-65" | "ES256"
+    pub add_liquid_uqtn: u64,
+    #[cbor(key = 10)]
     #[serde(default)]
-    public_key_hex: Option<String>,
-    #[serde(default)]
-    pq_lock: bool,
-    /// Hex `COSE_Sign1` Proof-of-Possession (mandatory when the account does not exist yet).
-    #[serde(default)]
-    pop_hex: Option<String>,
-    #[serde(default)]
-    add_bond_uqtn: u64,
-    #[serde(default)]
-    add_liquid_uqtn: u64,
-    #[serde(default)]
-    add_gas: u64,
+    pub add_gas: u64,
 }
 
 /// Complete CBOR-serializable gateway + chain snapshot stored atomically at `<data_dir>/state.cbor`.
@@ -1178,18 +1216,15 @@ impl InflightVetKdGuard {
 }
 
 /// Cached read-only `V8` proof snapshot for the latest finalized block (`B17`).
-/// Built at most once per `(height, header_hash)` and shared via `Arc` so proofs & JSON encode
-/// completely outside the global gateway mutex.
+/// Built at most once per `(height, header_hash)` and shared via `Arc` so proofs & wire responses
+/// encode completely outside the global gateway mutex.
 #[derive(Debug)]
 struct CachedV8ProofIndex {
     height: u64,
     header_hash: Hash256,
     state_root: Hash256,
     tree: StateTree,
-    block_json: Value,
-    sig_cbor_hex: String,
-    pk_cbor_hex: String,
-    pk_digest_hex: String,
+    finality: crate::light_client::StandaloneFinalityAnchor,
 }
 
 impl Drop for InflightVetKdGuard {
@@ -1204,7 +1239,14 @@ impl Drop for InflightVetKdGuard {
 }
 
 pub(crate) type VetKdHttpWaiter = Arc<(
-    Mutex<Option<Result<Vec<u8>, (u16, &'static str, String)>>>,
+    Mutex<
+        Option<
+            Result<
+                Arc<crate::pq_vetkd::AggregatedEncryptedVetKdShare>,
+                (u16, &'static str, String),
+            >,
+        >,
+    >,
     std::sync::Condvar,
 )>;
 
@@ -1213,7 +1255,7 @@ pub(crate) enum VetKdHttpJobStatus {
         waiter: VetKdHttpWaiter,
     },
     Completed {
-        response_json: Vec<u8>,
+        output: Arc<crate::pq_vetkd::AggregatedEncryptedVetKdShare>,
     },
     Failed {
         code: u16,
@@ -2182,42 +2224,11 @@ fn gateway_op_problem(e: &str) -> (u16, &'static str) {
     }
 }
 
-fn finalized_block_proof_header_json(blk: &crate::block::FinalizedPublicBlock) -> Value {
-    json!({
-        "chainId": blk.chain_id,
-        "height": blk.height,
-        "timestampUnixMs": blk.timestamp_unix_ms,
-        "prevBlockHashHex": hex::encode(blk.prev_block_hash),
-        "stateRootHex": hex::encode(blk.state_root),
-        "blockMmbRootHex": hex::encode(blk.block_mmb_root),
-        "ctMmbRootHex": hex::encode(blk.ct_mmb_root),
-        "txMerkleRootHex": hex::encode(blk.tx_merkle_root),
-        "pendingSyscallsRootHex": hex::encode(blk.pending_syscalls_root),
-        "receiptsRootHex": hex::encode(blk.receipts_root),
-        "totalSupplyUqtn": blk.total_supply_uqtn,
-        "cumulativeBurnedUqtn": blk.cumulative_burned_uqtn,
-        "totalGasSupply": blk.total_gas_supply,
-        "gasMintRateUqtn": blk.gas_mint_rate_uqtn,
-        "reserveRateUqtn": blk.reserve_rate_uqtn,
-        "gasRefunded": blk.gas_refunded,
-        "emissionSlots": blk.emission_slots,
-        "systemOpsRootHex": hex::encode(blk.system_ops_root),
-        "blockEntropyHex": hex::encode(blk.block_entropy),
-        "accountingRootHex": hex::encode(blk.accounting_root()),
-        "blockStateRootHex": hex::encode(blk.block_state_root),
-    })
-}
-
-/// JSON account-proof bundle for `GET /chain/account/{id}/proof` (verified by
-/// [`crate::light_client::verify_account_proof_json`]).
-pub(crate) fn account_proof_json(
+/// Isomorphic account-proof response for `GET /chain/account/{id}/proof`.
+pub(crate) fn account_proof_response(
     chain: &Chain,
     id: &AccountId,
-) -> Result<Value, (u16, String)> {
-    let acct = chain
-        .accounts
-        .get(id)
-        .ok_or((404, "account not found".to_string()))?;
+) -> Result<crate::light_client::AccountProofResponse, (u16, String)> {
     let blk = chain
         .finalized_chain
         .last()
@@ -2228,28 +2239,58 @@ pub(crate) fn account_proof_json(
             "account state changed after the latest block; retry after the next block".to_string(),
         ));
     }
-    let (state_hash, proof) = chain
-        .account_proof(id)
-        .ok_or((404, "account not found".to_string()))?;
-    let account_cbor = cbor2::to_canonical_vec(acct).map_err(|e| (500, e.to_string()))?;
-    let proof_cbor = cbor2::to_canonical_vec(&proof).map_err(|e| (500, e.to_string()))?;
-    let sig_cbor =
-        cbor2::to_canonical_vec(&blk.fast_plane_finality_sig).map_err(|e| (500, e.to_string()))?;
-    let pk_cbor =
-        cbor2::to_canonical_vec(&chain.fast_consensus.pk).map_err(|e| (500, e.to_string()))?;
-    let block_json = finalized_block_proof_header_json(blk);
-    Ok(json!({
-        "proofFormat": "standalone-v8",
-        "accountId": id,
-        "stateKeyHex": hex::encode(acct_state_key(id)),
-        "accountCborHex": hex::encode(account_cbor),
-        "accountStateHashHex": hex::encode(state_hash),
-        "stateProofCborHex": hex::encode(proof_cbor),
-        "block": block_json,
-        "finalitySignatureCborHex": hex::encode(sig_cbor),
-        "consensusPublicKeyCborHex": hex::encode(pk_cbor),
-        "consensusPkDigestHex": hex::encode(chain.fast_consensus.pk.digest()),
-    }))
+    let finality = crate::light_client::StandaloneFinalityAnchor::from_chain_block(
+        blk,
+        &chain.fast_consensus.pk,
+    );
+    let key = acct_state_key(id);
+    if let Some(acct) = chain.accounts.get(id) {
+        let (state_hash, proof) = chain
+            .account_proof(id)
+            .ok_or((404, "account not found".to_string()))?;
+        Ok(crate::light_client::AccountProofResponse {
+            account_id: *id,
+            exists: true,
+            account: Some(acct.clone()),
+            account_state_hash: Some(ByteArray::new(state_hash)),
+            proof: crate::light_client::StateProofEnvelope::Standalone(
+                crate::light_client::StandaloneStateProof {
+                    state_key: ByteArray::new(key),
+                    proof,
+                    finality,
+                },
+            ),
+        })
+    } else {
+        let proof = chain.v8_state_proof(&key).map_err(|e| (500, e))?;
+        Ok(crate::light_client::AccountProofResponse {
+            account_id: *id,
+            exists: false,
+            account: None,
+            account_state_hash: None,
+            proof: crate::light_client::StateProofEnvelope::Standalone(
+                crate::light_client::StandaloneStateProof {
+                    state_key: ByteArray::new(key),
+                    proof,
+                    finality,
+                },
+            ),
+        })
+    }
+}
+
+/// JSON account-proof bundle for `GET /chain/account/{id}/proof` (verified by
+/// [`crate::light_client::verify_account_proof_json`]).
+#[cfg(test)]
+pub(crate) fn account_proof_json(
+    chain: &Chain,
+    id: &AccountId,
+) -> Result<Value, (u16, String)> {
+    if !chain.accounts.contains_key(id) {
+        return Err((404, "account not found".to_string()));
+    }
+    let resp = account_proof_response(chain, id)?;
+    crate::wire_codec::to_json_value(&resp).map_err(|e| (500, e))
 }
 
 impl AcmeGatewayState {
@@ -2290,142 +2331,92 @@ impl AcmeGatewayState {
                     .to_string(),
             ));
         }
-        let sig_cbor = cbor2::to_canonical_vec(&blk.fast_plane_finality_sig)
-            .map_err(|e| (500, e.to_string()))?;
-        let pk_cbor = cbor2::to_canonical_vec(&self.chain.fast_consensus.pk)
-            .map_err(|e| (500, e.to_string()))?;
+        let finality = crate::light_client::StandaloneFinalityAnchor::from_chain_block(
+            blk,
+            &self.chain.fast_consensus.pk,
+        );
         let idx = Arc::new(CachedV8ProofIndex {
             height: blk.height,
             header_hash,
             state_root: root,
             tree,
-            block_json: finalized_block_proof_header_json(blk),
-            sig_cbor_hex: hex::encode(sig_cbor),
-            pk_cbor_hex: hex::encode(pk_cbor),
-            pk_digest_hex: hex::encode(self.chain.fast_consensus.pk.digest()),
+            finality,
         });
         *self.cached_v8_proof_index.lock().unwrap() = Some(Arc::clone(&idx));
         Ok(idx)
     }
 }
 
-fn cached_mpk_cbor_hex(mpk: &VetKdIbeMasterPublicKeyV3) -> Result<String, (u16, String)> {
-    use std::collections::VecDeque;
-    use std::sync::{Mutex, OnceLock};
-    type Key = (u8, [u8; 32], [u8; 32], usize, usize, usize);
-    static CACHE: OnceLock<Mutex<VecDeque<(Key, Arc<String>)>>> = OnceLock::new();
-    let key = (
-        mpk.version,
-        *mpk.rho_a,
-        *mpk.mpk_digest,
-        mpk.threshold,
-        mpk.num_parties,
-        mpk.dealer_count,
-    );
-    let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
-    if let Some(hit) = cache
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|(k, _)| *k == key)
-        .map(|(_, v)| Arc::clone(v))
-    {
-        return Ok((*hit).clone());
-    }
-    let bytes = cbor2::to_canonical_vec(mpk).map_err(|e| (500, e.to_string()))?;
-    let encoded = Arc::new(hex::encode(bytes));
-    let mut guard = cache.lock().unwrap();
-    if !guard.iter().any(|(k, _)| *k == key) {
-        if guard.len() >= 16 {
-            guard.pop_back();
-        }
-        guard.push_front((key, Arc::clone(&encoded)));
-    }
-    Ok((*encoded).clone())
-}
-
-fn state_proof_json_from_index(
+fn standalone_state_proof_from_index(
     idx: &CachedV8ProofIndex,
     state_key: &Hash256,
-) -> Result<Value, (u16, String)> {
-    let proof = idx.tree.prove(state_key);
-    let kind = match &proof {
-        crate::state_delta::V8StateProof::Inclusion(_) => "inclusion",
-        crate::state_delta::V8StateProof::Exclusion { .. } => "exclusion",
-    };
-    let proof_cbor = cbor2::to_canonical_vec(&proof).map_err(|e| (500, e.to_string()))?;
-    Ok(json!({
-        "proofFormat": "standalone-v8",
-        "kind": kind,
-        "stateKeyHex": hex::encode(state_key),
-        "stateProofCborHex": hex::encode(proof_cbor),
-        "block": idx.block_json.clone(),
-        "finalitySignatureCborHex": idx.sig_cbor_hex.clone(),
-        "consensusPublicKeyCborHex": idx.pk_cbor_hex.clone(),
-        "consensusPkDigestHex": idx.pk_digest_hex.clone(),
-    }))
+) -> crate::light_client::StandaloneStateProof {
+    crate::light_client::StandaloneStateProof {
+        state_key: ByteArray::new(*state_key),
+        proof: idx.tree.prove(state_key),
+        finality: idx.finality.clone(),
+    }
 }
 
-fn format_chain_account_json(chain: &Chain, acct_id: &AccountId) -> Option<Value> {
+fn state_proof_envelope_from_index(
+    idx: &CachedV8ProofIndex,
+    state_key: &Hash256,
+) -> crate::light_client::StateProofEnvelope {
+    crate::light_client::StateProofEnvelope::Standalone(standalone_state_proof_from_index(
+        idx, state_key,
+    ))
+}
+
+fn sub_state_proof_from_index(
+    idx: &CachedV8ProofIndex,
+    state_key: &Hash256,
+) -> crate::light_client::SubStateProof {
+    crate::light_client::SubStateProof::Standalone {
+        state_key: ByteArray::new(*state_key),
+        proof: idx.tree.prove(state_key),
+    }
+}
+
+fn build_chain_account_view(
+    chain: &Chain,
+    acct_id: &AccountId,
+) -> Option<crate::wire_codec::ChainAccountView> {
     let a = chain.accounts.get(acct_id)?;
     let rewards = chain.staking_reward_balance(acct_id).ok()?;
-    let creds: Vec<Value> = a
-        .credentials
-        .values()
-        .map(|c| {
-            json!({
-                "credId": c.cred_id,
-                "coseAlg": c.alg as i32,
-                "algName": match c.alg {
-                    CosePasskeyAlg::HybridBiometricPq => "QTN-HYBRID",
-                    CosePasskeyAlg::Es256Classical => "ES256",
-                    CosePasskeyAlg::MlDsa65PostQuantum => "ML-DSA-65",
-                },
-                "rpIdSha256Hex": c.webauthn_rp_id_sha256.map(|rp| hex::encode(*rp)),
-                "publicKeyBytesLen": c.public_key_bytes.len(),
-                "coseKeyCborHex": c.to_cose_key_cbor().map(hex::encode).unwrap_or_default(),
-            })
-        })
-        .collect();
-    let dels: Vec<Value> = chain
-        .delegations_for(*acct_id)
-        .ok()?
-        .into_iter()
-        .map(|(v, amt)| json!({ "validator": v, "amountUqtn": amt }))
-        .collect();
-    Some(json!({
-        "accountId": a.account_id,
-        "isSystemReserved": a.account_id.is_system_reserved(),
-        "systemId": a.account_id.as_system_u32(),
-        "pqLock": a.pq_lock,
-        "isL2Signer": a.is_l2_signer,
-        "keyEpoch": a.key_epoch,
-        "txNonce": a.tx_nonce,
-        "liquidUqtn": a.liquid_uqtn,
-        "lockedBondUqtn": a.locked_bond_uqtn,
-        "stakeSheet": a.stake_sheet,
-        "unbondUnlockUnixMs": a.unbond_unlock_unix_ms,
-        "delegatedUqtn": a.delegated_uqtn,
-        "delegatedInAsValidatorUqtn": chain.validator_delegated_stake_uqtn(acct_id),
-        "unbondingUqtn": a.unbonding_uqtn,
-        "unbondUnlockHeight": a.unbond_unlock_height,
-        "mintedGas": a.minted_gas,
-        "receivedGas": a.received_gas,
-        "lockedGovernanceGas": a.locked_governance_gas,
-        "lockedStorageGas": a.locked_storage_gas,
-        "totalGas": a.total_gas(),
-        "guardianAccount": a.guardian_account,
-        "guardianPolicyRef": a.guardian_policy_ref,
-        "pendingRecovery": a.pending_recovery,
-        "recoveryFrozenUntilUnixMs": a.recovery_frozen_until_unix_ms,
-        "reserveRateVoteUqtn": chain.reserve_rate_votes.get(acct_id),
-        "pendingStakingRewards": {
-            "validatorUqtn": rewards.validator_uqtn,
-            "signerUqtn": rewards.signer_uqtn,
-        },
-        "credentials": creds,
-        "delegations": dels,
-    }))
+    let creds: Vec<PasskeyCredential> = a.credentials.values().cloned().collect();
+    let dels = chain.delegations_for(*acct_id).ok()?;
+    Some(crate::wire_codec::ChainAccountView {
+        account_id: a.account_id,
+        is_system_reserved: a.account_id.is_system_reserved(),
+        system_id: a.account_id.as_system_u32(),
+        pq_lock: a.pq_lock,
+        is_l2_signer: a.is_l2_signer,
+        key_epoch: a.key_epoch,
+        tx_nonce: a.tx_nonce,
+        liquid_uqtn: a.liquid_uqtn,
+        locked_bond_uqtn: a.locked_bond_uqtn,
+        stake_sheet: a.stake_sheet.clone(),
+        unbond_unlock_unix_ms: a.unbond_unlock_unix_ms,
+        delegated_uqtn: a.delegated_uqtn,
+        delegated_in_as_validator_uqtn: chain.validator_delegated_stake_uqtn(acct_id),
+        unbonding_uqtn: a.unbonding_uqtn,
+        unbond_unlock_height: a.unbond_unlock_height,
+        minted_gas: a.minted_gas,
+        received_gas: a.received_gas,
+        locked_governance_gas: a.locked_governance_gas,
+        locked_storage_gas: a.locked_storage_gas,
+        total_gas: a.total_gas(),
+        guardian_account: a.guardian_account,
+        guardian_policy_ref: a.guardian_policy_ref.clone(),
+        pending_recovery: a.pending_recovery.clone(),
+        recovery_frozen_until_unix_ms: a.recovery_frozen_until_unix_ms,
+        reserve_rate_vote_uqtn: chain.reserve_rate_votes.get(acct_id).copied(),
+        pending_validator_rewards_uqtn: rewards.validator_uqtn,
+        pending_signer_rewards_uqtn: rewards.signer_uqtn,
+        credential_count: creds.len(),
+        credentials: creds,
+        delegations: dels,
+    })
 }
 
 fn parse_account_id_str(s: &str) -> Result<AccountId, String> {
@@ -2707,7 +2698,7 @@ fn dispatch_single_http_request(
     }
 
     if req.method == "GET" && req.path == "/pki/consensus-pk" {
-        return pki::consensus_key(&mut stream, &shared_state);
+        return pki::consensus_key(&mut stream, &req, &shared_state);
     }
 
     // Project legacy K0 from GLOBAL and any registered bounded multi-master directory
@@ -2719,7 +2710,7 @@ fn dispatch_single_http_request(
     }
 
     if req.method == "GET" && req.path == "/pki/vetkd/mpk" {
-        return vetkd::mpk(&mut stream, &shared_state);
+        return vetkd::mpk(&mut stream, &req, &shared_state);
     }
 
     if req.method == "GET" && req.path.starts_with("/pki/iccsa/credential/") {
@@ -2727,7 +2718,7 @@ fn dispatch_single_http_request(
     }
 
     if req.method == "GET" && req.path == "/pki/status" {
-        return pki::status(&mut stream, &shared_state);
+        return pki::status(&mut stream, &req, &shared_state);
     }
 
     if req.method == "GET" && req.path == "/metrics" {
@@ -2738,11 +2729,11 @@ fn dispatch_single_http_request(
     // 3. Sovereign PoS-BFT Chain Ledger RPC (`/chain/*`)
     // -------------------------------------------------------------------------
     if req.method == "GET" && req.path == "/chain/status" {
-        return chain::status(&mut stream, &shared_state);
+        return chain::status(&mut stream, &req, &shared_state);
     }
 
     if req.method == "GET" && req.path == "/chain/reserve-votes" {
-        return chain::reserve_votes(&mut stream, &shared_state);
+        return chain::reserve_votes(&mut stream, &req, &shared_state);
     }
 
     if req.method == "GET" && req.path.starts_with("/chain/app/") {
@@ -2756,7 +2747,7 @@ fn dispatch_single_http_request(
 
     // Public PQ-drand randomness beacon endpoints (`QTN-BFT-CLOCK-BEACON-V1` §4.1; `B02`, `B03`, `B17`, `R2-TB-03`).
     if req.method == "GET" && req.path == "/chain/randomness/latest" {
-        return randomness::latest(&mut stream, &shared_state);
+        return randomness::latest(&mut stream, &req, &shared_state);
     }
 
     if req.method == "GET" && req.path.starts_with("/chain/randomness/round/") {
@@ -2799,7 +2790,7 @@ fn dispatch_single_http_request(
     }
 
     if req.method == "GET" && req.path == "/chain/audit/smt" {
-        return chain::audit_smt(&mut stream, &shared_state);
+        return chain::audit_smt(&mut stream, &req, &shared_state);
     }
 
     if req.method == "POST" && req.path == "/chain/faucet" {

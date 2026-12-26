@@ -9,10 +9,14 @@
 //! - Serves RFC 8555 `/acme/directory` metadata referencing this stateless edge.
 
 use crate::validator_rpc::{
-    write_http_response_with_headers, write_json, SimpleHttpRequest, MAX_RPC_BODY_BYTES,
-    MAX_TX_CBOR_BYTES,
+    negotiate_or_406, negotiate_wire, negotiate_wire_parts, request_wire_or_415,
+    write_http_response_with_headers, write_wire, write_wire_error, write_wire_with_headers,
+    SimpleHttpRequest, MAX_RPC_BODY_BYTES, MAX_TX_CBOR_BYTES,
 };
-use rta_core::chain_kernel::SignedPasskeyTx;
+use rta_core::{
+    chain_kernel::SignedPasskeyTx,
+    wire_codec::{AdmissionResponse, ApiError, TxBatchItemResult, TxBatchResponse, WireFormat},
+};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -325,10 +329,12 @@ fn send_and_read_keepalive_http(
         ));
     }
     let mut conn = crate::deadline_io::Timed::until(stream, deadline);
-    let ct_header = if content_type.is_empty() {
-        "application/json"
+    let ct_line = if !content_type.is_empty() {
+        format!("Content-Type: {content_type}\r\n")
+    } else if !body.is_empty() {
+        "Content-Type: application/json\r\n".to_string()
     } else {
-        content_type
+        String::new()
     };
     let accept_line = if accept.is_empty() {
         String::new()
@@ -338,7 +344,7 @@ fn send_and_read_keepalive_http(
     let req_head = format!(
         "{method} {path} HTTP/1.1\r\n\
          Host: {host_port}\r\n\
-         Content-Type: {ct_header}\r\n\
+         {ct_line}\
          {accept_line}\
          Content-Length: {}\r\n\
          Connection: keep-alive\r\n\r\n",
@@ -616,10 +622,12 @@ fn forward_http_once_with_headers_and_accept(
     .map_err(|e| format!("connect {host_port}: {e}"))?;
     let mut conn = crate::deadline_io::Timed::until(&mut conn, deadline);
 
-    let ct_header = if content_type.is_empty() {
-        "application/json"
+    let ct_line = if !content_type.is_empty() {
+        format!("Content-Type: {content_type}\r\n")
+    } else if !body.is_empty() {
+        "Content-Type: application/json\r\n".to_string()
     } else {
-        content_type
+        String::new()
     };
     let accept_line = if accept.is_empty() {
         String::new()
@@ -629,7 +637,7 @@ fn forward_http_once_with_headers_and_accept(
     let req_head = format!(
         "{method} {path} HTTP/1.1\r\n\
          Host: {host_port}\r\n\
-         Content-Type: {ct_header}\r\n\
+         {ct_line}\
          {accept_line}\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n",
@@ -786,33 +794,42 @@ fn forward_with_failover_accept(
     missing.ok_or_else(|| format!("all upstream validators failed: {last_err}"))
 }
 
-fn decode_single_tx_for_routing(req: &SimpleHttpRequest) -> Option<(SignedPasskeyTx, Vec<u8>)> {
-    if req
-        .content_type
-        .to_ascii_lowercase()
-        .contains("application/cbor")
-    {
-        if req.body.len() > MAX_TX_CBOR_BYTES {
-            return None;
-        }
-        let tx: SignedPasskeyTx = cbor2::from_slice(&req.body).ok()?;
-        Some((tx, req.body.clone()))
-    } else if let Ok(tx) = serde_json::from_slice::<SignedPasskeyTx>(&req.body) {
-        let raw = cbor2::to_canonical_vec(&tx).ok()?;
-        if raw.len() > MAX_TX_CBOR_BYTES {
-            return None;
-        }
-        Some((tx, raw))
-    } else {
-        let v: serde_json::Value = serde_json::from_slice(&req.body).ok()?;
-        let hex_str = v.get("tx_cbor_hex")?.as_str()?;
-        let raw = hex::decode(hex_str.trim()).ok()?;
-        if raw.len() > MAX_TX_CBOR_BYTES {
-            return None;
-        }
-        let tx: SignedPasskeyTx = cbor2::from_slice(&raw).ok()?;
-        Some((tx, raw))
+fn decode_single_tx_for_routing(
+    req_fmt: WireFormat,
+    body: &[u8],
+) -> Result<(SignedPasskeyTx, Vec<u8>), (u16, &'static str, String)> {
+    if req_fmt == WireFormat::Cbor && body.len() > MAX_TX_CBOR_BYTES {
+        return Err((
+            413,
+            "Payload Too Large",
+            "transaction exceeds 1 MiB".to_string(),
+        ));
     }
+    let tx: SignedPasskeyTx = req_fmt.decode(body).map_err(|e| {
+        (
+            400,
+            "Bad Request",
+            format!("invalid SignedPasskeyTx {}: {e}", req_fmt.as_str()),
+        )
+    })?;
+    let raw = match req_fmt {
+        WireFormat::Cbor => body.to_vec(),
+        WireFormat::Json => cbor2::to_canonical_vec(&tx).map_err(|e| {
+            (
+                400,
+                "Bad Request",
+                format!("invalid SignedPasskeyTx CBOR encoding: {e}"),
+            )
+        })?,
+    };
+    if raw.len() > MAX_TX_CBOR_BYTES {
+        return Err((
+            413,
+            "Payload Too Large",
+            "transaction exceeds 1 MiB".to_string(),
+        ));
+    }
+    Ok((tx, raw))
 }
 
 /// Maximum short grace period waited for the sibling (`backup` or `primary`) leg after the first
@@ -927,15 +944,46 @@ fn fan_out<E: Send + 'static>(
     rx
 }
 
+fn decode_upstream_batch_response(reply: &UpstreamHttpReply) -> Option<TxBatchResponse> {
+    let fmt = WireFormat::from_content_type(&reply.2).unwrap_or(WireFormat::Json);
+    if let Ok(parsed) = fmt.decode::<TxBatchResponse>(&reply.5) {
+        return Some(parsed);
+    }
+    if fmt == WireFormat::Json {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&reply.5) {
+            let results_arr = v.get("results")?.as_array()?;
+            let results: Vec<TxBatchItemResult> = results_arr
+                .iter()
+                .enumerate()
+                .map(|(i, r)| TxBatchItemResult {
+                    index: r.get("index").and_then(|x| x.as_u64()).unwrap_or(i as u64) as usize,
+                    accepted: r.get("accepted").and_then(|x| x.as_bool()).unwrap_or(false),
+                    deduplicated: r.get("deduplicated").and_then(|x| x.as_bool()),
+                    tx_id: None,
+                    sender: None,
+                    nonce: None,
+                    error: r.get("error").and_then(|x| x.as_str()).map(str::to_owned),
+                })
+                .collect();
+            let accepted = results.iter().filter(|r| r.accepted).count();
+            let rejected = results.len() - accepted;
+            return Some(TxBatchResponse {
+                accepted,
+                rejected,
+                mempool_len: None,
+                results,
+            });
+        }
+    }
+    None
+}
+
 fn is_full_success_tx_reply(path: &str, reply: &UpstreamHttpReply) -> bool {
     if reply.0 >= 400 {
         return false;
     }
     if path == "/rpc/tx/batch" {
-        return serde_json::from_slice::<serde_json::Value>(&reply.5)
-            .ok()
-            .and_then(|v| v.get("rejected_count")?.as_u64())
-            == Some(0);
+        return decode_upstream_batch_response(reply).is_some_and(|r| r.rejected == 0);
     }
     true
 }
@@ -946,10 +994,10 @@ fn is_full_success_tx_reply(path: &str, reply: &UpstreamHttpReply) -> bool {
 fn is_mempool_full_batch_reply(path: &str, reply: &UpstreamHttpReply) -> bool {
     path == "/rpc/tx/batch"
         && reply.0 == 503
-        && serde_json::from_slice::<serde_json::Value>(&reply.5).is_ok_and(|v| {
-            v.get("results")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|items| items.iter().any(|r| r["error"] == "MEMPOOL_FULL"))
+        && decode_upstream_batch_response(reply).is_some_and(|r| {
+            r.results
+                .iter()
+                .any(|item| item.error.as_deref() == Some("MEMPOOL_FULL"))
         })
 }
 
@@ -959,48 +1007,44 @@ fn merge_tx_replies(
     second: UpstreamHttpReply,
 ) -> UpstreamHttpReply {
     if path == "/rpc/tx/batch" && first.0 < 400 && second.0 < 400 {
-        if let (Ok(v1), Ok(v2)) = (
-            serde_json::from_slice::<serde_json::Value>(&first.5),
-            serde_json::from_slice::<serde_json::Value>(&second.5),
+        if let (Some(v1), Some(v2)) = (
+            decode_upstream_batch_response(&first),
+            decode_upstream_batch_response(&second),
         ) {
-            if let (Some(r1), Some(r2)) = (
-                v1.get("results").and_then(serde_json::Value::as_array),
-                v2.get("results").and_then(serde_json::Value::as_array),
-            ) {
-                if r1.len() == r2.len() {
-                    let mut merged = Vec::with_capacity(r1.len());
-                    let mut accepted_count = 0usize;
-                    let mut deduplicated_count = 0usize;
-                    let mut rejected_count = 0usize;
-                    for (a, b) in r1.iter().zip(r2.iter()) {
-                        let a_ok = a.get("accepted").and_then(serde_json::Value::as_bool) == Some(true);
-                        let b_ok = b.get("accepted").and_then(serde_json::Value::as_bool) == Some(true);
-                        let pick = if a_ok || !b_ok { a.clone() } else { b.clone() };
-                        if a_ok || b_ok {
-                            accepted_count += 1;
-                            if pick.get("deduplicated").and_then(serde_json::Value::as_bool)
-                                == Some(true)
-                            {
-                                deduplicated_count += 1;
-                            }
-                        } else {
-                            rejected_count += 1;
-                        }
-                        merged.push(pick);
+            if v1.results.len() == v2.results.len() {
+                let mut merged = Vec::with_capacity(v1.results.len());
+                let mut accepted_count = 0usize;
+                let mut rejected_count = 0usize;
+                for (a, b) in v1.results.into_iter().zip(v2.results.into_iter()) {
+                    let pick = if a.accepted || !b.accepted { a } else { b };
+                    if pick.accepted {
+                        accepted_count += 1;
+                    } else {
+                        rejected_count += 1;
                     }
-                    if let Ok(body) = serde_json::to_vec(&json!({
-                        "accepted_count": accepted_count,
-                        "deduplicated_count": deduplicated_count,
-                        "rejected_count": rejected_count,
-                        "results": merged,
-                    })) {
-                        let (code, reason) = if accepted_count > 0 {
-                            (202, "Accepted".to_string())
-                        } else {
-                            (first.0, first.1)
-                        };
-                        return (code, reason, first.2, first.3, first.4, body);
-                    }
+                    merged.push(pick);
+                }
+                let out_fmt = WireFormat::from_content_type(&first.2).unwrap_or(WireFormat::Json);
+                let resp = TxBatchResponse {
+                    accepted: accepted_count,
+                    rejected: rejected_count,
+                    mempool_len: v1.mempool_len.or(v2.mempool_len),
+                    results: merged,
+                };
+                if let Ok(body) = out_fmt.encode(&resp) {
+                    let (code, reason) = if accepted_count > 0 {
+                        (202, "Accepted".to_string())
+                    } else {
+                        (first.0, first.1)
+                    };
+                    return (
+                        code,
+                        reason,
+                        out_fmt.content_type().to_string(),
+                        first.3,
+                        first.4,
+                        body,
+                    );
                 }
             }
         }
@@ -1036,6 +1080,7 @@ fn deliver_single_upstream(
     pool: &UpstreamKeepAlivePool,
     path: &str,
     content_type: &str,
+    accept: &str,
     body: &[u8],
     attempt_deadline: Instant,
 ) -> Result<UpstreamHttpReply, UpstreamTxError> {
@@ -1046,7 +1091,7 @@ fn deliver_single_upstream(
         ));
     }
     let reply = pool
-        .forward_http(upstream, "POST", path, content_type, "", body, left)
+        .forward_http(upstream, "POST", path, content_type, accept, body, left)
         .map_err(UpstreamTxError::Transport)?;
     if reply.0 >= 500 && !is_mempool_full_batch_reply(path, &reply) {
         return Err(UpstreamTxError::Http5xx(reply));
@@ -1060,6 +1105,29 @@ fn deliver_to_primary_and_backup(
     primary: usize,
     backup: usize,
     path: &str,
+    cbor_body: &[u8],
+    deadline: Instant,
+) -> Result<UpstreamHttpReply, String> {
+    deliver_to_primary_and_backup_with_accept(
+        upstreams,
+        pool,
+        primary,
+        backup,
+        path,
+        "application/cbor",
+        cbor_body,
+        deadline,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_to_primary_and_backup_with_accept(
+    upstreams: &[String],
+    pool: &UpstreamKeepAlivePool,
+    primary: usize,
+    backup: usize,
+    path: &str,
+    accept: &str,
     cbor_body: &[u8],
     deadline: Instant,
 ) -> Result<UpstreamHttpReply, String> {
@@ -1081,9 +1149,22 @@ fn deliver_to_primary_and_backup(
         .min(deadline);
 
     let deliver = {
-        let (pool, path, body) = (pool.clone(), path.to_string(), Arc::<[u8]>::from(cbor_body));
+        let (pool, path, accept, body) = (
+            pool.clone(),
+            path.to_string(),
+            accept.to_string(),
+            Arc::<[u8]>::from(cbor_body),
+        );
         move |upstream: &str, deadline: Instant| {
-            deliver_single_upstream(upstream, &pool, &path, "application/cbor", &body, deadline)
+            deliver_single_upstream(
+                upstream,
+                &pool,
+                &path,
+                "application/cbor",
+                &accept,
+                &body,
+                deadline,
+            )
         }
     };
     let mut last_http_5xx: Option<UpstreamHttpReply> = None;
@@ -1297,8 +1378,9 @@ fn resolve_participant_routes(
         if rem.is_zero() {
             return None;
         }
-        get_json(upstream, "/rpc/validators", timeout.min(rem))?
-            .get("validator_public_keys_hex")?
+        let v = get_json(upstream, "/rpc/validators", timeout.min(rem))?;
+        v.get("validator_public_keys")
+            .or_else(|| v.get("validator_public_keys_hex"))?
             .as_array()?
             .iter()
             .map(|pk| pk.as_str().map(str::to_ascii_lowercase))
@@ -1314,7 +1396,8 @@ fn resolve_participant_routes(
                     let rem = overall_deadline.saturating_duration_since(Instant::now());
                     get_json(upstream, "/rpc/status", timeout.min(rem)).and_then(|status| {
                         status
-                            .get("validator_pk_hex")?
+                            .get("validator_pk")
+                            .or_else(|| status.get("validator_pk_hex"))?
                             .as_str()
                             .map(str::to_ascii_lowercase)
                     })
@@ -1363,64 +1446,114 @@ fn route_by_participant_slots(
 fn proxy_tx_primary_backup(
     stream: &mut TcpStream,
     upstreams: &[String],
-    rr_cursor: &AtomicUsize,
+    _rr_cursor: &AtomicUsize,
     pool: &UpstreamKeepAlivePool,
     routes: &ParticipantRoutes,
     req: &SimpleHttpRequest,
     timeout: Duration,
 ) {
-    let keyed = req.path == "/pki/vetkd/derive";
-    let Some((tx, raw_cbor)) = decode_single_tx_for_routing(req) else {
-        if keyed {
-            write_json(stream, 400, "Bad Request", json!({"error":"expected signed DeriveVetKdByKey transaction"}));
-            return;
-        }
-        // Malformed payload: forward once so validator returns its canonical 400/413 error JSON.
-        proxy_to_validators(
-            stream,
-            upstreams,
-            rr_cursor,
-            pool,
-            "POST",
-            "/rpc/tx",
-            &req.content_type,
-            &req.body,
-            timeout,
-        );
+    let Some(resp_fmt) = negotiate_or_406(stream, req) else {
         return;
     };
-    if keyed && !matches!(tx.payload, rta_core::chain_kernel::SystemPrimitivePayload::DeriveVetKdByKey { .. }) {
-        write_json(stream, 400, "Bad Request", json!({"error":"expected signed DeriveVetKdByKey transaction"}));
+    let Some(req_fmt) = request_wire_or_415(stream, req, resp_fmt) else {
+        return;
+    };
+    let keyed = req.path == "/pki/vetkd/derive";
+    let (tx, raw_cbor) = match decode_single_tx_for_routing(req_fmt, &req.body) {
+        Ok(pair) => pair,
+        Err((code, reason, msg)) => {
+            if keyed && code == 400 {
+                write_wire_error(
+                    stream,
+                    resp_fmt,
+                    400,
+                    "Bad Request",
+                    "expected signed DeriveVetKdByKey transaction",
+                );
+            } else {
+                write_wire_error(stream, resp_fmt, code, reason, msg);
+            }
+            return;
+        }
+    };
+    if keyed
+        && !matches!(
+            tx.payload,
+            rta_core::chain_kernel::SystemPrimitivePayload::DeriveVetKdByKey { .. }
+        )
+    {
+        write_wire_error(
+            stream,
+            resp_fmt,
+            400,
+            "Bad Request",
+            "expected signed DeriveVetKdByKey transaction",
+        );
         return;
     }
     let (primary, backup) = routes.route(&tx.sender, upstreams, pool, timeout);
     let Some(deadline) = Instant::now().checked_add(timeout) else {
-        write_json(
-            stream,
-            502,
-            "Bad Gateway",
-            json!({ "error": "invalid timeout" }),
-        );
+        write_wire_error(stream, resp_fmt, 502, "Bad Gateway", "invalid timeout");
         return;
     };
     match deliver_to_primary_and_backup(
-        upstreams, pool, primary, backup, "/rpc/tx", &raw_cbor, deadline,
+        upstreams,
+        pool,
+        primary,
+        backup,
+        "/rpc/tx",
+        &raw_cbor,
+        deadline,
     ) {
-        Ok((status, reason, ct, cc, ra, resp_body)) => {
-            write_http_response_with_headers(
-                stream,
-                status,
-                &reason,
-                &ct,
-                cc.as_deref(),
-                ra.as_deref(),
-                &resp_body,
-            );
+        Ok(reply) => {
+            write_upstream_admission_reply(stream, resp_fmt, reply);
         }
         Err(e) => {
-            write_json(stream, 502, "Bad Gateway", json!({ "error": e }));
+            write_wire_error(stream, resp_fmt, 502, "Bad Gateway", e);
         }
     }
+}
+
+fn write_upstream_admission_reply(
+    stream: &mut TcpStream,
+    resp_fmt: WireFormat,
+    (status, reason, ct, cc, ra, resp_body): UpstreamHttpReply,
+) {
+    if resp_fmt == WireFormat::Json && ct.starts_with("application/cbor") {
+        if let Ok(adm) = WireFormat::Cbor.decode::<AdmissionResponse>(&resp_body) {
+            write_wire_with_headers(
+                stream,
+                WireFormat::Json,
+                status,
+                &reason,
+                cc.as_deref(),
+                ra.as_deref(),
+                &adm,
+            );
+            return;
+        }
+        if let Ok(err) = WireFormat::Cbor.decode::<ApiError>(&resp_body) {
+            write_wire_with_headers(
+                stream,
+                WireFormat::Json,
+                status,
+                &reason,
+                cc.as_deref(),
+                ra.as_deref(),
+                &err,
+            );
+            return;
+        }
+    }
+    write_http_response_with_headers(
+        stream,
+        status,
+        &reason,
+        &ct,
+        cc.as_deref(),
+        ra.as_deref(),
+        &resp_body,
+    );
 }
 
 fn handle_gateway_tx_batch(
@@ -1431,7 +1564,10 @@ fn handle_gateway_tx_batch(
     req: &SimpleHttpRequest,
     timeout: Duration,
 ) {
-    let Some(txs) = crate::validator_rpc::decode_tx_batch(stream, req) else {
+    let Some(resp_fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
+    let Some(txs) = crate::validator_rpc::decode_tx_batch(stream, req, resp_fmt) else {
         return;
     };
 
@@ -1443,18 +1579,12 @@ fn handle_gateway_tx_batch(
     }
 
     let Some(deadline) = Instant::now().checked_add(timeout) else {
-        write_json(
-            stream,
-            502,
-            "Bad Gateway",
-            json!({ "error": "invalid timeout" }),
-        );
+        write_wire_error(stream, resp_fmt, 502, "Bad Gateway", "invalid timeout");
         return;
     };
 
-    let mut ordered_results: Vec<Option<serde_json::Value>> = vec![None; total_txs];
+    let mut ordered_results: Vec<Option<TxBatchItemResult>> = vec![None; total_txs];
     let mut accepted_count = 0usize;
-    let mut deduplicated_count = 0usize;
     let mut rejected_count = 0usize;
 
     let mut prepared_groups = Vec::with_capacity(grouped.len());
@@ -1462,11 +1592,12 @@ fn handle_gateway_tx_batch(
         let indices: Vec<usize> = entries.iter().map(|(i, _)| *i).collect();
         let sub_txs: Vec<SignedPasskeyTx> = entries.into_iter().map(|(_, t)| t).collect();
         let Ok(sub_cbor) = cbor2::to_canonical_vec(&sub_txs) else {
-            write_json(
+            write_wire_error(
                 stream,
+                resp_fmt,
                 500,
                 "Internal Server Error",
-                json!({ "error": "encode sub-batch CBOR failed" }),
+                "encode sub-batch CBOR failed",
             );
             return;
         };
@@ -1483,12 +1614,13 @@ fn handle_gateway_tx_batch(
     for (primary, backup, indices, sub_txs, sub_cbor) in prepared_groups {
         let (tx, upstreams, pool) = (tx.clone(), Arc::clone(&upstreams), pool.clone());
         let job: DeliveryJob = Box::new(move || {
-            let res = deliver_to_primary_and_backup(
+            let res = deliver_to_primary_and_backup_with_accept(
                 &upstreams,
                 &pool,
                 primary,
                 backup,
                 "/rpc/tx/batch",
+                "application/cbor",
                 &sub_cbor,
                 deadline,
             );
@@ -1510,52 +1642,55 @@ fn handle_gateway_tx_batch(
         let reply = match reply_res {
             Ok(r) => r,
             Err(e) => {
-                write_json(stream, 502, "Bad Gateway", json!({ "error": e }));
+                write_wire_error(stream, resp_fmt, 502, "Bad Gateway", e);
                 return;
             }
         };
-        let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&reply.5) else {
-            write_json(
+        let Some(parsed) = decode_upstream_batch_response(&reply) else {
+            let upstream_fmt = WireFormat::from_content_type(&reply.2).unwrap_or(WireFormat::Json);
+            if let Ok(api_err) = upstream_fmt.decode::<ApiError>(&reply.5) {
+                for (local_i, &orig_idx) in indices.iter().enumerate() {
+                    rejected_count += 1;
+                    ordered_results[orig_idx] = Some(TxBatchItemResult {
+                        index: orig_idx,
+                        accepted: false,
+                        deduplicated: None,
+                        tx_id: Some(serde_bytes::ByteArray::new(
+                            sub_txs[local_i].signing_digest(),
+                        )),
+                        sender: Some(sub_txs[local_i].sender),
+                        nonce: Some(sub_txs[local_i].nonce),
+                        error: Some(api_err.error.clone()),
+                    });
+                }
+                continue;
+            }
+            write_wire_error(
                 stream,
+                resp_fmt,
                 502,
                 "Bad Gateway",
-                json!({ "error": "invalid JSON reply from upstream /rpc/tx/batch" }),
+                "invalid reply from upstream /rpc/tx/batch",
             );
             return;
         };
-        let Some(sub_results) = parsed.get("results").and_then(serde_json::Value::as_array) else {
-            // Upstream returned a top-level 4xx error without per-item `results`.
-            let err_msg = parsed
-                .get("error")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("batch rejected by validator");
-            for (local_i, &orig_idx) in indices.iter().enumerate() {
-                rejected_count += 1;
-                ordered_results[orig_idx] = Some(json!({
-                    "accepted": false,
-                    "tx_digest_hex": hex::encode(sub_txs[local_i].signing_digest()),
-                    "error": err_msg,
-                }));
-            }
-            continue;
-        };
         for (local_i, &orig_idx) in indices.iter().enumerate() {
-            let item = sub_results.get(local_i).cloned().unwrap_or_else(|| {
-                json!({
-                    "accepted": false,
-                    "tx_digest_hex": hex::encode(sub_txs[local_i].signing_digest()),
-                    "error": "missing per-tx result from validator",
-                })
-            });
-            if item.get("accepted").and_then(serde_json::Value::as_bool) == Some(true) {
-                accepted_count += 1;
-                if item
-                    .get("deduplicated")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true)
-                {
-                    deduplicated_count += 1;
+            let mut item = parsed.results.get(local_i).cloned().unwrap_or_else(|| {
+                TxBatchItemResult {
+                    index: orig_idx,
+                    accepted: false,
+                    deduplicated: None,
+                    tx_id: Some(serde_bytes::ByteArray::new(
+                        sub_txs[local_i].signing_digest(),
+                    )),
+                    sender: Some(sub_txs[local_i].sender),
+                    nonce: Some(sub_txs[local_i].nonce),
+                    error: Some("missing per-tx result from validator".to_string()),
                 }
+            });
+            item.index = orig_idx;
+            if item.accepted {
+                accepted_count += 1;
             } else {
                 rejected_count += 1;
             }
@@ -1563,22 +1698,26 @@ fn handle_gateway_tx_batch(
         }
     }
 
-    let final_results: Vec<serde_json::Value> = ordered_results
+    let final_results: Vec<TxBatchItemResult> = ordered_results
         .into_iter()
-        .map(|opt| opt.unwrap_or_else(|| json!({ "accepted": false, "error": "unprocessed" })))
+        .enumerate()
+        .map(|(idx, opt)| {
+            opt.unwrap_or_else(|| TxBatchItemResult {
+                index: idx,
+                accepted: false,
+                error: Some("unprocessed".to_string()),
+                ..Default::default()
+            })
+        })
         .collect();
     let (code, reason) = crate::validator_rpc::tx_batch_status(accepted_count, &final_results);
-    write_json(
-        stream,
-        code,
-        reason,
-        json!({
-            "accepted_count": accepted_count,
-            "deduplicated_count": deduplicated_count,
-            "rejected_count": rejected_count,
-            "results": final_results,
-        }),
-    );
+    let resp = TxBatchResponse {
+        accepted: accepted_count,
+        rejected: rejected_count,
+        mempool_len: None,
+        results: final_results,
+    };
+    write_wire(stream, resp_fmt, code, reason, &resp);
 }
 
 /// Spawns the stateless `rta-gateway` HTTP edge server on `config.bind_addr`.
@@ -1646,35 +1785,40 @@ fn proxy_to_acme_upstream(
     method: &str,
     path_and_query: &str,
     content_type: &str,
+    accept: &str,
     body: &[u8],
     timeout: Duration,
 ) {
+    let err_fmt = negotiate_wire_parts(method, "", accept, content_type).unwrap_or(WireFormat::Json);
     let Ok(mut addrs) = acme_host.to_socket_addrs() else {
-        write_json(
+        write_wire_error(
             stream,
+            err_fmt,
             502,
             "Bad Gateway",
-            json!({ "error": format!("resolve ACME upstream '{acme_host}' failed") }),
+            format!("resolve ACME upstream '{acme_host}' failed"),
         );
         return;
     };
     let Some(addr) = addrs.next() else {
-        write_json(
+        write_wire_error(
             stream,
+            err_fmt,
             502,
             "Bad Gateway",
-            json!({ "error": format!("no address for ACME upstream '{acme_host}'") }),
+            format!("no address for ACME upstream '{acme_host}'"),
         );
         return;
     };
     let mut conn = match TcpStream::connect_timeout(&addr, timeout) {
         Ok(c) => c,
         Err(e) => {
-            write_json(
+            write_wire_error(
                 stream,
+                err_fmt,
                 502,
                 "Bad Gateway",
-                json!({ "error": format!("connect ACME upstream {acme_host}: {e}") }),
+                format!("connect ACME upstream {acme_host}: {e}"),
             );
             return;
         }
@@ -1688,13 +1832,17 @@ fn proxy_to_acme_upstream(
     if !content_type.is_empty() {
         req_buf.push_str(&format!("Content-Type: {content_type}\r\n"));
     }
+    if !accept.is_empty() {
+        req_buf.push_str(&format!("Accept: {accept}\r\n"));
+    }
     req_buf.push_str("\r\n");
     if conn.write_all(req_buf.as_bytes()).is_err() || (!body.is_empty() && conn.write_all(body).is_err()) {
-        write_json(
+        write_wire_error(
             stream,
+            err_fmt,
             502,
             "Bad Gateway",
-            json!({ "error": "write to ACME upstream failed" }),
+            "write to ACME upstream failed",
         );
         return;
     }
@@ -1706,48 +1854,52 @@ fn proxy_to_acme_upstream(
             Ok(0) => break,
             Ok(n) => {
                 if raw.len().saturating_add(n) > limit {
-                    write_json(
+                    write_wire_error(
                         stream,
+                        err_fmt,
                         502,
                         "Bad Gateway",
-                        json!({ "error": "ACME upstream response exceeded size bound" }),
+                        "ACME upstream response exceeded size bound",
                     );
                     return;
                 }
                 raw.extend_from_slice(&chunk[..n]);
             }
             Err(_) => {
-                write_json(
+                write_wire_error(
                     stream,
+                    err_fmt,
                     502,
                     "Bad Gateway",
-                    json!({ "error": "read from ACME upstream failed" }),
+                    "read from ACME upstream failed",
                 );
                 return;
             }
         }
     }
     let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-        write_json(
+        write_wire_error(
             stream,
+            err_fmt,
             502,
             "Bad Gateway",
-            json!({ "error": "malformed ACME upstream HTTP response" }),
+            "malformed ACME upstream HTTP response",
         );
         return;
     };
     let Ok(head_str) = std::str::from_utf8(&raw[..header_end]) else {
-        write_json(
+        write_wire_error(
             stream,
+            err_fmt,
             502,
             "Bad Gateway",
-            json!({ "error": "non-UTF8 ACME upstream headers" }),
+            "non-UTF8 ACME upstream headers",
         );
         return;
     };
     let mut lines = head_str.split("\r\n");
     let Some(status_line) = lines.next() else {
-        write_json(stream, 502, "Bad Gateway", json!({ "error": "missing status line" }));
+        write_wire_error(stream, err_fmt, 502, "Bad Gateway", "missing status line");
         return;
     };
     let mut parts = status_line.splitn(3, ' ');
@@ -1803,27 +1955,33 @@ fn handle_gateway_connection(
 ) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => {
-            write_json(
-                stream,
-                200,
-                "OK",
-                json!({
-                    "status": "ok",
-                    "role": "rta-gateway",
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "stateless": true,
-                    "holds_private_keys": false,
-                    "upstream_validators": upstreams,
-                    "acme_upstream_configured": acme_upstream.is_some(),
-                }),
-            );
+            if let Some(fmt) = negotiate_or_406(stream, &req) {
+                write_wire(
+                    stream,
+                    fmt,
+                    200,
+                    "OK",
+                    &json!({
+                        "status": "ok",
+                        "role": "rta-gateway",
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "stateless": true,
+                        "holds_private_keys": false,
+                        "upstream_validators": upstreams,
+                        "acme_upstream_configured": acme_upstream.is_some(),
+                    }),
+                );
+            }
         }
         ("GET", "/gateway/status") => {
+            let Some(fmt) = negotiate_or_406(stream, &req) else {
+                return;
+            };
             let mut healthy = Vec::new();
             let mut unreachable = Vec::new();
             let mut max_height = 0u64;
             for u in upstreams {
-                match pool.forward_http(u, "GET", "/rpc/status", "", "", &[], timeout) {
+                match pool.forward_http(u, "GET", "/rpc/status", "", "application/json", &[], timeout) {
                     Ok((200, _, _, _, _, body)) => {
                         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
                             if let Some(h) = v.get("height").and_then(|x| x.as_u64()) {
@@ -1835,11 +1993,12 @@ fn handle_gateway_connection(
                     _ => unreachable.push(u.clone()),
                 }
             }
-            write_json(
+            write_wire(
                 stream,
+                fmt,
                 200,
                 "OK",
-                json!({
+                &json!({
                     "role": "rta-gateway",
                     "stateless": true,
                     "holds_private_keys": false,
@@ -1874,12 +2033,7 @@ fn handle_gateway_connection(
         }
         ("POST", "/pki/vetkd/derive")
             if acme_upstream.is_none()
-                || req
-                    .content_type
-                    .split(';')
-                    .next()
-                    .is_some_and(|ty| ty.trim().eq_ignore_ascii_case("application/cbor"))
-                || decode_single_tx_for_routing(&req).is_some() =>
+                || WireFormat::from_content_type(&req.content_type).is_ok() =>
         {
             proxy_tx_primary_backup(stream, upstreams, rr_cursor, pool, routes, &req, timeout);
         }
@@ -1910,45 +2064,57 @@ fn handle_gateway_connection(
                     &req.method,
                     &target,
                     &req.content_type,
+                    &req.accept,
                     &req.body,
                     timeout,
                 );
             } else {
-                write_json(
+                let fmt = negotiate_wire(&req).unwrap_or(WireFormat::Json);
+                write_wire(
                     stream,
+                    fmt,
                     501,
                     "Not Implemented",
-                    json!({
-                        "error": "ACME_UPSTREAM_NOT_CONFIGURED",
-                        "message": "This stateless rta-gateway serves Chain RPC and C2SP /mtc/* tiles; pass --acme-upstream <HOST:PORT> to enable RFC 8555 ACME issuance and revocation.",
-                        "publicBaseUrl": public_base_url,
-                        "servedPrefixes": ["/health", "/gateway/status", "/chain/*", "/mtc/*"],
-                    }),
+                    &ApiError {
+                        error: "ACME_UPSTREAM_NOT_CONFIGURED".into(),
+                        detail: Some(format!(
+                            "This stateless rta-gateway ({public_base_url}) serves Chain RPC and C2SP /mtc/* tiles; pass --acme-upstream <HOST:PORT> to enable RFC 8555 ACME issuance and revocation."
+                        )),
+                        ..Default::default()
+                    },
                 );
             }
         }
-        ("GET", "/chain/status") => proxy_to_validators(
-            stream,
-            upstreams,
-            rr_cursor,
-            pool,
-            "GET",
-            "/rpc/status",
-            "",
-            &[],
-            timeout,
-        ),
-        ("GET", "/chain/finalized") => proxy_to_validators(
-            stream,
-            upstreams,
-            rr_cursor,
-            pool,
-            "GET",
-            "/rpc/finalized",
-            "",
-            &[],
-            timeout,
-        ),
+        ("GET", "/chain/status") => {
+            let upstream_path = append_query("/rpc/status".to_string(), &req.query);
+            proxy_to_validators_accept(
+                stream,
+                upstreams,
+                rr_cursor,
+                pool,
+                "GET",
+                &upstream_path,
+                "",
+                &req.accept,
+                &[],
+                timeout,
+            );
+        }
+        ("GET", "/chain/finalized") => {
+            let upstream_path = append_query("/rpc/finalized".to_string(), &req.query);
+            proxy_to_validators_accept(
+                stream,
+                upstreams,
+                rr_cursor,
+                pool,
+                "GET",
+                &upstream_path,
+                "",
+                &req.accept,
+                &[],
+                timeout,
+            );
+        }
         ("GET", p) if p.starts_with("/chain/account/") => {
             let upstream_path = append_query(
                 format!("/rpc/account/{}", &p["/chain/account/".len()..]),
@@ -2147,29 +2313,41 @@ fn handle_gateway_connection(
                 format!("/rpc/threshold/{}", &p["/chain/threshold/".len()..]),
                 &req.query,
             );
-            proxy_to_validators(
-                stream, upstreams, rr_cursor, pool, "GET", &path, "", &[], timeout,
+            proxy_to_validators_accept(
+                stream,
+                upstreams,
+                rr_cursor,
+                pool,
+                "GET",
+                &path,
+                "",
+                &req.accept,
+                &[],
+                timeout,
             )
         }
-        ("GET", "/chain/beacon/status") => proxy_to_validators(
-            stream,
-            upstreams,
-            rr_cursor,
-            pool,
-            "GET",
-            "/rpc/beacon/status",
-            "",
-            &[],
-            timeout,
-        ),
+        ("GET", "/chain/beacon/status") => {
+            let upstream_path = append_query("/rpc/beacon/status".to_string(), &req.query);
+            proxy_to_validators_accept(
+                stream,
+                upstreams,
+                rr_cursor,
+                pool,
+                "GET",
+                &upstream_path,
+                "",
+                &req.accept,
+                &[],
+                timeout,
+            );
+        }
         ("POST", "/chain/beacon/op") => proxy_threshold_fanout(
             stream,
             upstreams,
             rr_cursor,
             pool,
             "/rpc/beacon/op",
-            &req.content_type,
-            &req.body,
+            &req,
             timeout,
             MAX_BEACON_FANOUT,
         ),
@@ -2179,8 +2357,7 @@ fn handle_gateway_connection(
             rr_cursor,
             pool,
             "/rpc/threshold/order",
-            &req.content_type,
-            &req.body,
+            &req,
             timeout,
             MAX_THRESHOLD_FANOUT,
         ),
@@ -2190,8 +2367,7 @@ fn handle_gateway_connection(
             rr_cursor,
             pool,
             "/rpc/threshold",
-            &req.content_type,
-            &req.body,
+            &req,
             timeout,
             MAX_THRESHOLD_FANOUT,
         ),
@@ -2202,12 +2378,15 @@ fn handle_gateway_connection(
             proxy_tx_primary_backup(stream, upstreams, rr_cursor, pool, routes, &req, timeout);
         }
         _ => {
-            write_json(
-                stream,
-                404,
-                "Not Found",
-                json!({ "error": format!("unknown gateway route {} {}", req.method, req.path) }),
-            );
+            if let Some(fmt) = negotiate_or_406(stream, &req) {
+                write_wire_error(
+                    stream,
+                    fmt,
+                    404,
+                    "Not Found",
+                    format!("unknown gateway route {} {}", req.method, req.path),
+                );
+            }
         }
     }
 }
@@ -2227,18 +2406,27 @@ fn proxy_threshold_fanout(
     rr_cursor: &AtomicUsize,
     pool: &UpstreamKeepAlivePool,
     upstream_path: &str,
-    content_type: &str,
-    body: &[u8],
+    req: &SimpleHttpRequest,
     timeout: Duration,
     max_fanout: usize,
 ) {
+    let Some(resp_fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
+    let Some(req_fmt) = request_wire_or_415(stream, req, resp_fmt) else {
+        return;
+    };
+    let mut forwarded_body: Option<Vec<u8>> = None;
     if upstream_path == "/rpc/beacon/op" {
-        if body.len() > crate::consensus_node::MAX_PROPOSAL_BEACON_OP_BYTES {
-            return write_json(
+        if req_fmt == WireFormat::Cbor
+            && req.body.len() > crate::consensus_node::MAX_PROPOSAL_BEACON_OP_BYTES
+        {
+            return write_wire_error(
                 stream,
+                resp_fmt,
                 413,
                 "Payload Too Large",
-                json!({"error":"beacon op too large"}),
+                "beacon op too large",
             );
         }
         // Charge malformed requests before decoding or canonicalizing up to 1 MiB.
@@ -2246,30 +2434,46 @@ fn proxy_threshold_fanout(
             .peer_addr()
             .is_ok_and(|addr| pool.admit_beacon_op(addr.ip()))
         {
-            return write_json(
+            return write_wire_error(
                 stream,
+                resp_fmt,
                 429,
                 "Too Many Requests",
-                json!({"error":"beacon op rate limit"}),
+                "beacon op rate limit",
             );
         }
-        if !cbor2::from_slice::<rta_core::system_ops::SystemOp>(body).is_ok_and(|op| {
-            crate::consensus_node::beacon_op_rank(&op).is_some()
-                && cbor2::to_canonical_vec(&op).is_ok_and(|raw| raw == body)
-        }) {
-            return write_json(
+        let valid_cbor = match req_fmt {
+            WireFormat::Cbor => cbor2::from_slice::<rta_core::system_ops::SystemOp>(&req.body)
+                .ok()
+                .filter(|op| crate::consensus_node::beacon_op_rank(op).is_some())
+                .and_then(|op| cbor2::to_canonical_vec(&op).ok())
+                .filter(|raw| raw == &req.body),
+            WireFormat::Json => req_fmt
+                .decode::<rta_core::system_ops::SystemOp>(&req.body)
+                .ok()
+                .filter(|op| crate::consensus_node::beacon_op_rank(op).is_some())
+                .and_then(|op| cbor2::to_canonical_vec(&op).ok()),
+        };
+        let Some(canon) = valid_cbor else {
+            return write_wire_error(stream, resp_fmt, 400, "Bad Request", "invalid beacon op");
+        };
+        if canon.len() > crate::consensus_node::MAX_PROPOSAL_BEACON_OP_BYTES {
+            return write_wire_error(
                 stream,
-                400,
-                "Bad Request",
-                json!({"error":"invalid beacon op"}),
+                resp_fmt,
+                413,
+                "Payload Too Large",
+                "beacon op too large",
             );
         }
+        forwarded_body = Some(canon);
     }
-    let ct = if content_type.is_empty() {
-        "application/cbor"
+    let (ct, accept) = if forwarded_body.is_some() {
+        ("application/cbor", "application/cbor")
     } else {
-        content_type
+        (req_fmt.content_type(), resp_fmt.content_type())
     };
+    let body: &[u8] = forwarded_body.as_deref().unwrap_or(&req.body);
     let res = if upstreams.len() <= 1 {
         forward_with_failover_accept(
             upstreams,
@@ -2278,14 +2482,14 @@ fn proxy_threshold_fanout(
             "POST",
             upstream_path,
             ct,
-            "",
+            accept,
             body,
             timeout,
         )
     } else {
         let fanout = upstreams.len().min(max_fanout);
         let Some(deadline) = Instant::now().checked_add(timeout) else {
-            write_json(stream, 502, "Bad Gateway", json!({ "error": "invalid timeout" }));
+            write_wire_error(stream, resp_fmt, 502, "Bad Gateway", "invalid timeout");
             return;
         };
         let start = rr_cursor.fetch_add(1, Ordering::Relaxed) % upstreams.len();
@@ -2293,14 +2497,19 @@ fn proxy_threshold_fanout(
             .map(|offset| upstreams[(start + offset) % upstreams.len()].as_str())
             .collect();
         let rx = {
-            let (pool, path, ct) = (pool.clone(), upstream_path.to_string(), ct.to_string());
+            let (pool, path, ct, acc) = (
+                pool.clone(),
+                upstream_path.to_string(),
+                ct.to_string(),
+                accept.to_string(),
+            );
             let body = Arc::<[u8]>::from(body);
             fan_out(
                 DeliveryPool::global(),
                 &targets,
                 deadline,
                 move |upstream: &str, deadline: Instant| {
-                    deliver_single_upstream(upstream, &pool, &path, &ct, &body, deadline)
+                    deliver_single_upstream(upstream, &pool, &path, &ct, &acc, &body, deadline)
                         .map_err(|e| e.into_parts().1)
                 },
             )
@@ -2349,8 +2558,15 @@ fn proxy_threshold_fanout(
                     break;
                 }
                 let idx = (start + offset) % upstreams.len();
-                match pool.forward_http(&upstreams[idx], "POST", upstream_path, ct, "", body, left)
-                {
+                match pool.forward_http(
+                    &upstreams[idx],
+                    "POST",
+                    upstream_path,
+                    ct,
+                    accept,
+                    body,
+                    left,
+                ) {
                     Ok(reply) if reply.0 < 500 => {
                         fallback = Ok(reply);
                         break;
@@ -2372,47 +2588,13 @@ fn proxy_threshold_fanout(
         }
     };
     match res {
-        Ok((status, reason, ct, cc, ra, resp_body)) => {
-            write_http_response_with_headers(
-                stream,
-                status,
-                &reason,
-                &ct,
-                cc.as_deref(),
-                ra.as_deref(),
-                &resp_body,
-            );
+        Ok(reply) => {
+            write_upstream_admission_reply(stream, resp_fmt, reply);
         }
         Err(e) => {
-            write_json(stream, 502, "Bad Gateway", json!({ "error": e }));
+            write_wire_error(stream, resp_fmt, 502, "Bad Gateway", e);
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn proxy_to_validators(
-    stream: &mut TcpStream,
-    upstreams: &[String],
-    rr_cursor: &AtomicUsize,
-    pool: &UpstreamKeepAlivePool,
-    method: &str,
-    upstream_path: &str,
-    content_type: &str,
-    body: &[u8],
-    timeout: Duration,
-) {
-    proxy_to_validators_accept(
-        stream,
-        upstreams,
-        rr_cursor,
-        pool,
-        method,
-        upstream_path,
-        content_type,
-        "",
-        body,
-        timeout,
-    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2440,11 +2622,20 @@ fn proxy_to_validators_accept(
             || upstream_path.starts_with("/rpc/timelock/")
             || (upstream_path.starts_with("/rpc/randomness/")
                 && !upstream_path.starts_with("/rpc/randomness/latest")));
-    let cache_key = if proof {
-        format!(
-            "{}|{upstream_path}",
-            accept.to_ascii_lowercase().contains("application/cbor")
-        )
+    let query_part = upstream_path.split_once('?').map_or("", |(_, q)| q);
+    let negotiated_proof_fmt = if proof {
+        match negotiate_wire_parts(method, query_part, accept, content_type) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                write_wire_error(stream, WireFormat::Json, 406, "Not Acceptable", e);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let cache_key = if let Some(f) = negotiated_proof_fmt {
+        format!("{}|{upstream_path}", f.as_str())
     } else {
         upstream_path.to_owned()
     };
@@ -2506,7 +2697,9 @@ fn proxy_to_validators_accept(
             );
         }
         Err(e) => {
-            write_json(stream, 502, "Bad Gateway", json!({ "error": e }));
+            let err_fmt = negotiate_wire_parts(method, query_part, accept, content_type)
+                .unwrap_or(WireFormat::Json);
+            write_wire_error(stream, err_fmt, 502, "Bad Gateway", e);
         }
     }
 }

@@ -1045,6 +1045,11 @@ impl PqTransportSecretKey {
 
     /// Serializes this transport secret key into canonical RFC 8949 CBOR (`0600` local CLI keyfile).
     pub fn to_cbor_bytes(&self) -> Result<Vec<u8>, String> {
+        self.to_wire_bytes(crate::wire_codec::WireFormat::Cbor)
+    }
+
+    /// Serializes this transport secret key into `format` (`application/json` or `application/cbor`).
+    pub fn to_wire_bytes(&self, format: crate::wire_codec::WireFormat) -> Result<Vec<u8>, String> {
         #[derive(Cbor)]
         struct TskWire {
             #[cbor(key = 1)]
@@ -1073,10 +1078,19 @@ impl PqTransportSecretKey {
             version: 3,
             trits: ByteBuf::from(core::mem::take(&mut *raw)),
         };
-        cbor2::to_canonical_vec(&wire).map_err(|e| format!("ENCODE_TSK_CBOR_FAILED: {e}"))
+        format
+            .encode_pretty(&wire)
+            .map_err(|e| format!("ENCODE_TSK_WIRE_FAILED: {e}"))
     }
 
     pub fn from_cbor_bytes(bytes: &[u8]) -> Result<Self, String> {
+        Self::from_wire_bytes(crate::wire_codec::WireFormat::Cbor, bytes)
+    }
+
+    pub fn from_wire_bytes(
+        format: crate::wire_codec::WireFormat,
+        bytes: &[u8],
+    ) -> Result<Self, String> {
         #[derive(Cbor)]
         struct TskWire {
             #[cbor(key = 1)]
@@ -1089,10 +1103,11 @@ impl PqTransportSecretKey {
                 self.trits.as_mut().zeroize();
             }
         }
-        let w: TskWire =
-            cbor2::from_slice(bytes).map_err(|e| format!("DECODE_TSK_CBOR_FAILED: {e}"))?;
+        let w: TskWire = format
+            .decode(bytes)
+            .map_err(|e| format!("DECODE_TSK_WIRE_FAILED: {e}"))?;
         if w.version != 3 || w.trits.len() != VETKD_TPK_BLOCKS * VETKD_K_TPK * MP12_N {
-            return Err("INVALID_TSK_CBOR_ENVELOPE".into());
+            return Err("INVALID_TSK_WIRE_ENVELOPE".into());
         }
         let mut s_blocks: Box<[[[i8; MP12_N]; VETKD_K_TPK]; VETKD_TPK_BLOCKS]> =
             box_array([[0i8; MP12_N]; VETKD_K_TPK]);

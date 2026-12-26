@@ -98,11 +98,17 @@ fn test_compact_cbor_keys_and_bstr_encoding_across_state_and_wire() {
     assert!(matches!(find_key(&tx_entries, 6, "tx"), CborValue::Bytes(b) if b.len() > SIG_BYTES));
     let tx_back: SignedPasskeyTx = cbor2::from_slice(&tx_cbor).unwrap();
     assert_eq!(tx_back, tx);
-    // JSON roundtrip preserves field names too
+    // JSON roundtrip preserves field names too, and wire_codec serializes byte fields as hex!
     let tx_json_val: serde_json::Value = serde_json::to_value(&tx).unwrap();
     assert!(tx_json_val.get("chain_id").is_some());
     let tx_json_back: SignedPasskeyTx = serde_json::from_value(tx_json_val).unwrap();
     assert_eq!(tx_json_back, tx);
+    let tx_wire_json = crate::wire_codec::WireFormat::Json.encode(&tx).unwrap();
+    let tx_wire_val: serde_json::Value = serde_json::from_slice(&tx_wire_json).unwrap();
+    assert!(tx_wire_val["cose_sign1"].is_string());
+    let tx_wire_back: SignedPasskeyTx =
+        crate::wire_codec::WireFormat::Json.decode(&tx_wire_json).unwrap();
+    assert_eq!(tx_wire_back, tx);
 
     // 3b. AuthenticatedP2pRpcEnvelope + WirePublicBundle use integer keys + bstr (not u8 arrays)
     let wire_pub = WirePublicBundle {

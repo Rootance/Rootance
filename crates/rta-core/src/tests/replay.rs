@@ -117,10 +117,10 @@ fn test_wall_clock_slots_staking_rewards_claims_and_merkle_account_proofs() {
     let mut inflated = chain.accounts[&val].clone();
     inflated.liquid_uqtn += 1_000 * MICRO_QTN;
     for (path, value) in [
-        ("/accountCborHex", serde_json::json!(hex::encode(cbor2::to_canonical_vec(&inflated).unwrap()))),
-        ("/accountStateHashHex", serde_json::json!(hex::encode(inflated.canonical_hash()))),
-        ("/block/totalSupplyUqtn", serde_json::json!(last.total_supply_uqtn + 1)),
-        ("/block/height", serde_json::json!(last.height + 1)),
+        ("/account", crate::wire_codec::to_json_value(&inflated).unwrap()),
+        ("/account_state_hash", serde_json::json!(hex::encode(inflated.canonical_hash()))),
+        ("/proof/Standalone/finality/header/total_supply_uqtn", serde_json::json!(last.total_supply_uqtn + 1)),
+        ("/proof/Standalone/finality/header/height", serde_json::json!(last.height + 1)),
     ] {
         let mut forged = bundle.clone();
         *forged.pointer_mut(path).unwrap() = value;

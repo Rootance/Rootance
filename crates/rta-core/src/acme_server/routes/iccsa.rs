@@ -5,26 +5,29 @@ pub(in crate::acme_server) fn credential(
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
     let hex_uri = req.path.strip_prefix("/pki/iccsa/credential/").unwrap();
     let Ok(uri_bytes) = hex::decode(hex_uri) else {
-        write_http_response(
+        write_wire_error(
             stream,
+            fmt,
             400,
             "Bad Request",
-            "text/plain",
             &[],
-            b"bad hex uri",
+            &crate::wire_codec::ApiError::new("bad hex uri"),
         );
         return;
     };
     let Ok(uri_str) = String::from_utf8(uri_bytes) else {
-        write_http_response(
+        write_wire_error(
             stream,
+            fmt,
             400,
             "Bad Request",
-            "text/plain",
             &[],
-            b"bad utf8 uri",
+            &crate::wire_codec::ApiError::new("bad utf8 uri"),
         );
         return;
     };
@@ -35,33 +38,37 @@ pub(in crate::acme_server) fn credential(
         .get(&uri_str)
         .map(|r| *r.record_key)
     else {
-        write_http_response(stream, 404, "Not Found", "text/plain", &[], b"not found");
+        write_wire_error(
+            stream,
+            fmt,
+            404,
+            "Not Found",
+            &[],
+            &crate::wire_codec::ApiError::new("not found"),
+        );
         return;
     };
     let Some(rec) = st.chain.cert_registry.records.get(&smt_key).cloned() else {
-        write_http_response(
+        write_wire_error(
             stream,
+            fmt,
             404,
             "Not Found",
-            "text/plain",
             &[],
-            b"missing record",
+            &crate::wire_codec::ApiError::new("missing record"),
         );
         return;
     };
     match st.build_iccsa_credential(uri_str, &smt_key, &rec) {
-        Ok(cred) => {
-            if wants_cbor(req) {
-                let cbor = cbor2::to_canonical_vec(&cred).unwrap();
-                write_http_response(stream, 200, "OK", "application/cbor", &[], &cbor);
-            } else {
-                let body = serde_json::to_vec(&cred).unwrap();
-                write_http_response(stream, 200, "OK", "application/json", &[], &body);
-            }
-        }
-        Err(e) => {
-            write_http_response(stream, 500, "Error", "text/plain", &[], e.as_bytes());
-        }
+        Ok(cred) => write_wire_response(stream, fmt, 200, "OK", &[], &cred),
+        Err(e) => write_wire_error(
+            stream,
+            fmt,
+            500,
+            "Internal Server Error",
+            &[],
+            &crate::wire_codec::ApiError::new(e),
+        ),
     }
 }
 
@@ -82,7 +89,7 @@ pub(in crate::acme_server) fn register(
     let VerifiedJwsCaller::ExistingAccount(acct) = caller else {
         return;
     };
-    let Ok(reg_req) = serde_json::from_slice::<IccsaRegisterRequest>(&payload) else {
+    let Ok(reg_req) = crate::wire_codec::from_json_slice::<IccsaRegisterRequest>(&payload) else {
         send_acme_problem(
             stream,
             &mut st,
@@ -253,29 +260,20 @@ pub(in crate::acme_server) fn register(
             return;
         }
     };
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
     st.persist_snapshot();
     let nonce = st.issue_nonce();
-    if wants_cbor(req) {
-        let cbor = cbor2::to_canonical_vec(&cred).unwrap();
-        write_http_response(
-            stream,
-            200,
-            "OK",
-            "application/cbor",
-            &[("Replay-Nonce", nonce)],
-            &cbor,
-        );
-    } else {
-        let body = serde_json::to_vec(&cred).unwrap();
-        write_http_response(
-            stream,
-            200,
-            "OK",
-            "application/json",
-            &[("Replay-Nonce", nonce)],
-            &body,
-        );
-    }
+    drop(st);
+    write_wire_response(
+        stream,
+        fmt,
+        200,
+        "OK",
+        &[("Replay-Nonce", nonce)],
+        &cred,
+    );
 }
 
 pub(in crate::acme_server) fn revoke(
@@ -294,7 +292,7 @@ pub(in crate::acme_server) fn revoke(
     let VerifiedJwsCaller::ExistingAccount(acct) = caller else {
         return;
     };
-    let Ok(rreq) = serde_json::from_slice::<IccsaRevokeRequest>(&payload) else {
+    let Ok(rreq) = crate::wire_codec::from_json_slice::<IccsaRevokeRequest>(&payload) else {
         send_acme_problem(
             stream,
             &mut st,
@@ -385,21 +383,24 @@ pub(in crate::acme_server) fn revoke(
         );
         return;
     }
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
     let nonce = st.issue_nonce();
-    let body = serde_json::to_vec_pretty(&json!({
-        "status": "revoked",
-        "identityUri": rreq.identity_uri,
-        "revokedAtUtc": rev_utc,
-        "blockHeight": target_height,
-        "feeReceipt": fee_rcpt,
-    }))
-    .unwrap();
-    write_http_response(
+    drop(st);
+    let resp = crate::wire_codec::IccsaRevokeResponse {
+        status: "revoked".to_string(),
+        identity_uri: rreq.identity_uri,
+        revoked_at_utc: rev_utc,
+        block_height: target_height,
+        fee_receipt: fee_rcpt,
+    };
+    write_wire_response(
         stream,
+        fmt,
         200,
         "OK",
-        "application/json",
         &[("Replay-Nonce", nonce)],
-        &body,
+        &resp,
     );
 }

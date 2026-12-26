@@ -23,12 +23,7 @@ fn read<T: serde::de::DeserializeOwned + Serialize>(
     args: &[String],
     flag: &str,
 ) -> Result<T, String> {
-    let wire = fs::read(required(args, flag)?).map_err(|e| e.to_string())?;
-    let v: T = cbor2::from_slice(&wire).map_err(|e| e.to_string())?;
-    if cbor2::to_canonical_vec(&v).map_err(|e| e.to_string())? != wire {
-        return Err(format!("expected canonical CBOR for {flag}"));
-    }
-    Ok(v)
+    Ok(read_canonical_wire_file(&required(args, flag)?)?.1)
 }
 fn same_root(a: &VerifiedAppView, b: &VerifiedAppView) -> Result<(), String> {
     if (a.height, a.timestamp_ms, a.state_root) != (b.height, b.timestamp_ms, b.state_root) {
@@ -240,8 +235,7 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
             config.allow_sealed_ballots = true;
             config.voting_period_ms = 2 * 86_400_000;
         }
-        let data = cbor2::to_canonical_vec(&config).map_err(|e| e.to_string())?;
-        return save(args, &data);
+        return save_structured(args, &config);
     }
     let chain = required(args, "--chain-id")?;
     let name = if system {
@@ -738,10 +732,7 @@ fn submit(
         },
     )?;
     if get_opt_checked(args, "--out")?.is_some() {
-        save(
-            args,
-            &cbor2::to_canonical_vec(&tx).map_err(|e| e.to_string())?,
-        )?;
+        save_structured(args, &tx)?;
         println!("{}", hex::encode(tx.signing_digest()));
         return Ok(());
     }
@@ -766,7 +757,19 @@ fn submit(
             });
         }
     }
-    submit_prepared_tx(url, &tx, true)
+    submit_prepared_tx_with_format(url, &tx, cli_wire_format(args)?)
+}
+
+fn save_structured(args: &[String], val: &impl Serialize) -> Result<(), String> {
+    let out_path = required(args, "--out")?;
+    let fmt = resolve_output_wire_format(args, &out_path)?;
+    let bytes = match fmt {
+        WireFormat::Json => fmt.encode_pretty(val)?,
+        WireFormat::Cbor => fmt.encode(val)?,
+    };
+    fs::File::create_new(out_path)
+        .and_then(|mut f| f.write_all(&bytes))
+        .map_err(|e| e.to_string())
 }
 
 fn save(args: &[String], bytes: &[u8]) -> Result<(), String> {
@@ -812,7 +815,7 @@ fn sign_detached(args: &[String], sub: &str) -> Result<(), String> {
         let i = u8::try_from(number(args, "--index")?).map_err(|_| "invalid key index")?;
         let c = credentials.get(usize::from(i)).ok_or("invalid key index")?;
         if c.alg != rta_core::chain_kernel::CosePasskeyAlg::MlDsa65PostQuantum
-            || hex::encode(&c.public_key_bytes) != key.public_key_hex
+            || c.public_key_bytes != key.public_key
         {
             return Err("expected the replacement ML-DSA-65 key".into());
         }

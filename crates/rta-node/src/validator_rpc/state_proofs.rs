@@ -1,5 +1,44 @@
 use super::*;
 
+fn account_state_to_view(
+    a: &rta_core::chain_kernel::AccountState,
+) -> rta_core::wire_codec::ChainAccountView {
+    let creds: Vec<rta_core::chain_kernel::PasskeyCredential> =
+        a.credentials.values().cloned().collect();
+    rta_core::wire_codec::ChainAccountView {
+        account_id: a.account_id,
+        is_system_reserved: a.account_id.is_system_reserved(),
+        system_id: a.account_id.as_system_u32(),
+        pq_lock: a.pq_lock,
+        is_l2_signer: a.is_l2_signer,
+        key_epoch: a.key_epoch,
+        tx_nonce: a.tx_nonce,
+        liquid_uqtn: a.liquid_uqtn,
+        locked_bond_uqtn: a.locked_bond_uqtn,
+        stake_sheet: a.stake_sheet.clone(),
+        unbond_unlock_unix_ms: a.unbond_unlock_unix_ms,
+        delegated_uqtn: a.delegated_uqtn,
+        delegated_in_as_validator_uqtn: 0,
+        unbonding_uqtn: a.unbonding_uqtn,
+        unbond_unlock_height: a.unbond_unlock_height,
+        minted_gas: a.minted_gas,
+        received_gas: a.received_gas,
+        locked_governance_gas: a.locked_governance_gas,
+        locked_storage_gas: a.locked_storage_gas,
+        total_gas: a.total_gas(),
+        guardian_account: a.guardian_account,
+        guardian_policy_ref: a.guardian_policy_ref.clone(),
+        pending_recovery: a.pending_recovery.clone(),
+        recovery_frozen_until_unix_ms: a.recovery_frozen_until_unix_ms,
+        reserve_rate_vote_uqtn: None,
+        pending_validator_rewards_uqtn: 0,
+        pending_signer_rewards_uqtn: 0,
+        credential_count: creds.len(),
+        credentials: creds,
+        delegations: Vec::new(),
+    }
+}
+
 pub(super) fn account_proof(
     stream: &mut TcpStream,
     req: &SimpleHttpRequest,
@@ -7,15 +46,19 @@ pub(super) fn account_proof(
     archive: Option<&ArchiveSender>,
     p: &str,
 ) {
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
     let id_str = &p["/rpc/account/".len()..p.len() - "/proof".len()];
     let acct_id = match AccountId::from_base64url(id_str) {
         Ok(a) => a,
         Err(e) => {
-            write_json(
+            write_wire_error(
                 stream,
+                fmt,
                 400,
                 "Bad Request",
-                json!({ "error": format!("invalid AccountId: {e}") }),
+                format!("invalid AccountId: {e}"),
             );
             return;
         }
@@ -24,90 +67,81 @@ pub(super) fn account_proof(
     let Some(anchored) =
         query_archive_blocking(archive, |tx| ArchiveRequest::ProveState(state_key, tx))
     else {
-        write_json(
+        write_wire_error(
             stream,
+            fmt,
             503,
             "Service Unavailable",
-            json!({ "error": "storage proof engine unavailable" }),
+            "storage proof engine unavailable",
         );
         return;
     };
-    write_state_proof(stream, req, state, archive, &anchored, |body| {
-        body["account_id"] = json!(acct_id.to_string());
-        let decoded_acct = match &anchored.proof {
-            VerifiableStateProof::Inclusion { encoded_value, .. } => {
-                decode_acct_value(&acct_id, encoded_value.as_slice()).ok()
-            }
-            VerifiableStateProof::Exclusion { .. } => None,
-        };
-        if let Some(a) = decoded_acct {
-            body["exists"] = json!(true);
-            body["account"] = json!({
-                "account_id": a.account_id.to_string(),
-                "liquid_uqtn": a.liquid_uqtn,
-                "locked_bond_uqtn": a.locked_bond_uqtn,
-                "locked_governance_gas": a.locked_governance_gas,
-                "stake_sheet": a.stake_sheet,
-                "minted_gas": a.minted_gas,
-                "received_gas": a.received_gas,
-                "total_gas": a.total_gas(),
-                "tx_nonce": a.tx_nonce,
-                "pq_lock": a.pq_lock,
-                "is_l2_signer": a.is_l2_signer,
-                "credential_count": a.credentials.len(),
-            });
-        } else {
-            body["exists"] = json!(false);
+    let proof_env = match build_simplex_state_proof_envelope(req, state, archive, &anchored) {
+        Ok(env) => env,
+        Err((code, reason, msg)) => {
+            write_wire_error(stream, fmt, code, reason, msg);
+            return;
         }
-    });
+    };
+    let opt_acct = match &anchored.proof {
+        VerifiableStateProof::Inclusion { encoded_value, .. } => {
+            match decode_acct_value(&acct_id, encoded_value.as_slice()) {
+                Ok(a) => Some(a),
+                Err(e) => {
+                    write_wire_error(
+                        stream,
+                        fmt,
+                        500,
+                        "Internal Server Error",
+                        format!("corrupt AccountState entry: {e}"),
+                    );
+                    return;
+                }
+            }
+        }
+        VerifiableStateProof::Exclusion { .. } => None,
+    };
+    let resp = rta_core::light_client::AccountProofResponse {
+        account_id: acct_id,
+        exists: opt_acct.is_some(),
+        account_state_hash: opt_acct
+            .as_ref()
+            .map(|a| ByteArray::new(a.canonical_hash())),
+        account: opt_acct,
+        proof: proof_env,
+    };
+    write_wire(stream, fmt, 200, "OK", &resp);
 }
 
 pub(super) fn account(
     stream: &mut TcpStream,
+    req: &SimpleHttpRequest,
     auth_handle: &RwLock<Arc<ChainAuthSnapshot>>,
     p: &str,
 ) {
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
     let id_str = &p["/rpc/account/".len()..];
     let acct_id = match AccountId::from_base64url(id_str) {
         Ok(a) => a,
         Err(e) => {
-            write_json(
+            write_wire_error(
                 stream,
+                fmt,
                 400,
                 "Bad Request",
-                json!({ "error": format!("invalid AccountId: {e}") }),
+                format!("invalid AccountId: {e}"),
             );
             return;
         }
     };
     let auth_snap = auth_handle.read().unwrap().clone();
     if let Some(a) = auth_snap.get_account(&acct_id) {
-        write_json(
-            stream,
-            200,
-            "OK",
-            json!({
-                "account_id": a.account_id.to_string(),
-                "liquid_uqtn": a.liquid_uqtn,
-                "locked_bond_uqtn": a.locked_bond_uqtn,
-                "locked_governance_gas": a.locked_governance_gas,
-                "stake_sheet": a.stake_sheet,
-                "minted_gas": a.minted_gas,
-                "received_gas": a.received_gas,
-                "total_gas": a.total_gas(),
-                "tx_nonce": a.tx_nonce,
-                "pq_lock": a.pq_lock,
-                "is_l2_signer": a.is_l2_signer,
-                "credential_count": a.credentials.len(),
-            }),
-        );
+        let view = account_state_to_view(a);
+        write_wire(stream, fmt, 200, "OK", &view);
     } else {
-        write_json(
-            stream,
-            404,
-            "Not Found",
-            json!({ "error": "account not found" }),
-        );
+        write_wire_error(stream, fmt, 404, "Not Found", "account not found");
     }
 }
 
@@ -118,11 +152,14 @@ pub(super) fn certificate(
     archive: Option<&ArchiveSender>,
     p: &str,
 ) {
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
     let smt_hex = &p["/rpc/cert/".len()..p.len() - "/proof".len()];
     let smt_key = match parse_hex_32(smt_hex, "smt_key") {
         Ok(k) => k,
         Err(e) => {
-            write_json(stream, 400, "Bad Request", json!({ "error": e }));
+            write_wire_error(stream, fmt, 400, "Bad Request", e);
             return;
         }
     };
@@ -130,44 +167,70 @@ pub(super) fn certificate(
     let Some(anchored) =
         query_archive_blocking(archive, |tx| ArchiveRequest::ProveState(state_key, tx))
     else {
-        write_json(
+        write_wire_error(
             stream,
+            fmt,
             503,
             "Service Unavailable",
-            json!({ "error": "storage proof engine unavailable" }),
+            "storage proof engine unavailable",
         );
         return;
     };
-    write_state_proof(stream, req, state, archive, &anchored, |body| {
-        body["smt_key_hex"] = json!(hex::encode(smt_key));
-        let decoded_cert = match &anchored.proof {
-            VerifiableStateProof::Inclusion { encoded_value, .. } => {
-                decode_cert_value(&smt_key, encoded_value.as_slice()).ok()
-            }
-            VerifiableStateProof::Exclusion { .. } => None,
-        };
-        if let Some(cs) = decoded_cert {
-            let (status, reason_code) = match cs.record.status {
-                CertLifecycleStatus::PendingIssuance { .. } => ("pending", None),
-                CertLifecycleStatus::CanceledIssuance { reason_code, .. } => {
-                    ("canceled", Some(reason_code))
-                }
-                CertLifecycleStatus::Active => ("active", None),
-                CertLifecycleStatus::Revoked { reason_code } => ("revoked", Some(reason_code)),
-            };
-            body["status"] = json!(status);
-            body["revocation_reason_code"] = json!(reason_code);
-            body["owner_account_id"] = json!(cs.owner.map(|o| o.to_string()));
-            body["serial_hex"] = json!(hex::encode(&cs.record.serial_bytes));
-            body["subject_dn"] = json!(cs.record.subject_dn);
-            body["logged_at_height"] = json!(cs.record.logged_at_height);
-            body["updated_at_height"] = json!(cs.record.updated_at_height);
-            body["expires_at_height"] = json!(cs.record.expires_at_height);
-            body["revocation_date"] = json!(cs.revocation_date);
-        } else {
-            body["status"] = json!("never_issued");
+    let proof_env = match build_simplex_state_proof_envelope(req, state, archive, &anchored) {
+        Ok(env) => env,
+        Err((code, reason, msg)) => {
+            write_wire_error(stream, fmt, code, reason, msg);
+            return;
         }
-    });
+    };
+    let decoded_cert = match &anchored.proof {
+        VerifiableStateProof::Inclusion { encoded_value, .. } => {
+            match decode_cert_value(&smt_key, encoded_value.as_slice()) {
+                Ok(cs) => Some(cs),
+                Err(e) => {
+                    write_wire_error(
+                        stream,
+                        fmt,
+                        500,
+                        "Internal Server Error",
+                        format!("corrupt PersistedCertState entry: {e}"),
+                    );
+                    return;
+                }
+            }
+        }
+        VerifiableStateProof::Exclusion { .. } => None,
+    };
+    let resp = if let Some(cs) = decoded_cert {
+        let (status, reason_code) = match cs.record.status {
+            CertLifecycleStatus::PendingIssuance { .. } => ("pending", None),
+            CertLifecycleStatus::CanceledIssuance { reason_code, .. } => {
+                ("canceled", Some(reason_code))
+            }
+            CertLifecycleStatus::Active => ("active", None),
+            CertLifecycleStatus::Revoked { reason_code } => ("revoked", Some(reason_code)),
+        };
+        rta_core::light_client::CertProofResponse {
+            smt_key: ByteArray::new(smt_key),
+            status: status.to_string(),
+            revocation_reason_code: reason_code,
+            owner_account_id: cs.owner,
+            record: Some(cs.record),
+            revocation_date: cs.revocation_date,
+            proof: proof_env,
+        }
+    } else {
+        rta_core::light_client::CertProofResponse {
+            smt_key: ByteArray::new(smt_key),
+            status: "never_issued".to_string(),
+            revocation_reason_code: None,
+            owner_account_id: None,
+            record: None,
+            revocation_date: None,
+            proof: proof_env,
+        }
+    };
+    write_wire(stream, fmt, 200, "OK", &resp);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -230,18 +293,21 @@ pub(super) fn app(
     app_anchors: &TipAppAnchorCache,
     p: &str,
 ) {
-    use rta_core::qvsp::{AppAnchor, AppProof, AppQuery};
+    use rta_core::qvsp::{AppAnchor, AppProof, AppProofPath, AppQuery};
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
     let path = p.split_once("/app/").unwrap().1;
     let keys = match AppQuery::proof_keys(path) {
         Ok(keys) => keys,
-        Err(e) => return write_json(stream, 400, "Bad Request", json!({"error":e})),
+        Err(e) => return write_wire_error(stream, fmt, 400, "Bad Request", e),
     };
     let known = match parse_query_u64(&req.query, "known_landmark") {
         Ok(v) => v,
-        Err(e) => return write_json(stream, 400, "Bad Request", json!({"error":e})),
+        Err(e) => return write_wire_error(stream, fmt, 400, "Bad Request", e),
     };
     let omit_pks = wants_omit_pks(req);
-    let cbor = wants_cbor(req);
+    let cbor = fmt == WireFormat::Cbor;
     let result = (|| -> Result<Vec<u8>, String> {
         let (a, rows) = query_archive_blocking(archive, |tx| {
             ArchiveRequest::ProveStateManyLight(keys.clone(), tx)
@@ -255,11 +321,7 @@ pub(super) fn app(
             if rk != key {
                 return Err("QVSP commit changed during proof assembly".into());
             }
-            paths.push(
-                cbor2::to_canonical_vec(&proof)
-                    .map_err(|e| e.to_string())?
-                    .into(),
-            );
+            paths.push(AppProofPath::Qmdb(proof.to_qmdb_proof()));
         }
         let cache_key = AppAnchorCacheKey {
             height: a.height,
@@ -296,18 +358,8 @@ pub(super) fn app(
         AppProof { anchor, paths }.response(cbor)
     })();
     match result {
-        Ok(bytes) => write_http_response(
-            stream,
-            200,
-            "OK",
-            if cbor {
-                "application/cbor"
-            } else {
-                "application/json"
-            },
-            &bytes,
-        ),
-        Err(e) => write_json(stream, 503, "Service Unavailable", json!({"error": e})),
+        Ok(bytes) => write_http_response(stream, 200, "OK", fmt.content_type(), &bytes),
+        Err(e) => write_wire_error(stream, fmt, 503, "Service Unavailable", e),
     }
 }
 
@@ -318,54 +370,61 @@ pub(super) fn state_proof(
     archive: Option<&ArchiveSender>,
     p: &str,
 ) {
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
     let key_hex = &p["/rpc/state/proof/".len()..];
     let state_key = match parse_hex_32(key_hex, "state_key") {
         Ok(k) => k,
         Err(e) => {
-            write_json(stream, 400, "Bad Request", json!({ "error": e }));
+            write_wire_error(stream, fmt, 400, "Bad Request", e);
             return;
         }
     };
     let Some(anchored) =
         query_archive_blocking(archive, |tx| ArchiveRequest::ProveState(state_key, tx))
     else {
-        write_json(
+        write_wire_error(
             stream,
+            fmt,
             503,
             "Service Unavailable",
-            json!({ "error": "storage proof engine unavailable" }),
+            "storage proof engine unavailable",
         );
         return;
     };
-    write_state_proof(stream, req, state, archive, &anchored, |_| {});
+    match build_simplex_state_proof_envelope(req, state, archive, &anchored) {
+        Ok(env) => write_wire(stream, fmt, 200, "OK", &env),
+        Err((code, reason, msg)) => write_wire_error(stream, fmt, code, reason, msg),
+    }
 }
 
-pub(super) fn block_mmb(stream: &mut TcpStream, archive: Option<&ArchiveSender>, p: &str) {
+pub(super) fn block_mmb(
+    stream: &mut TcpStream,
+    req: &SimpleHttpRequest,
+    archive: Option<&ArchiveSender>,
+    p: &str,
+) {
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
     let idx_str = &p["/rpc/mmb/block/".len()..p.len() - "/proof".len()];
     let Ok(leaf_idx) = idx_str.parse::<u64>() else {
-        write_json(
-            stream,
-            400,
-            "Bad Request",
-            json!({ "error": "invalid BlockMmb leaf_idx" }),
-        );
+        write_wire_error(stream, fmt, 400, "Bad Request", "invalid BlockMmb leaf_idx");
         return;
     };
     let Some(anchored) =
         query_archive_blocking(archive, |tx| ArchiveRequest::ProveBlockMmb(leaf_idx, tx))
     else {
-        write_json(
+        write_wire_error(
             stream,
+            fmt,
             404,
             "Not Found",
-            json!({ "error": format!("BlockMmb leaf {leaf_idx} proof not found") }),
+            format!("BlockMmb leaf {leaf_idx} proof not found"),
         );
         return;
     };
-    write_json(
-        stream,
-        200,
-        "OK",
-        serialize_anchored_mmb_proof_json(&anchored),
-    );
+    let resp = build_anchored_mmb_proof_response(&anchored);
+    write_wire(stream, fmt, 200, "OK", &resp);
 }

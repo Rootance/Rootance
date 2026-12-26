@@ -540,8 +540,8 @@ fn four_pillar_storage_engine_speculative_pipeline_proofs_and_cold_restart() {
         let post_root = store.header_log().historical_root(1).unwrap();
         {
             use rta_core::light_client::{
-                verify_qmdb_verifiable_state_proof_cbor, SimplexProofAuthCbor,
-                SimplexStateProofCbor, SimplexVerifierTrust, TrustedLandmarkAnchor,
+                SimplexProofAuthCbor, SimplexStateProofCbor, SimplexVerifierTrust,
+                TrustedLandmarkAnchor,
             };
             let anchors = BTreeMap::from([(
                 1,
@@ -571,7 +571,7 @@ fn four_pillar_storage_engine_speculative_pipeline_proofs_and_cold_restart() {
             ] {
                 let env = SimplexStateProofCbor {
                     state_key: key.into(),
-                    verifiable_proof_cbor: cbor2::to_canonical_vec(proof).unwrap().into(),
+                    proof: proof.to_qmdb_proof(),
                     target_header: header1.clone(),
                     auth: SimplexProofAuthCbor::Landmark {
                         landmark_id: 1,
@@ -580,8 +580,7 @@ fn four_pillar_storage_engine_speculative_pipeline_proofs_and_cold_restart() {
                     },
                 };
                 let native = VerifiableStateProof::verify_portable(&env, &key, &trust);
-                let portable =
-                    env.verify(&key, &trust, verify_qmdb_verifiable_state_proof_cbor);
+                let portable = env.verify(&key, &trust, |k, r, p| p.verify(k, r));
                 assert_eq!(native.is_ok(), valid);
                 assert_eq!(portable.is_ok(), valid);
                 if valid {

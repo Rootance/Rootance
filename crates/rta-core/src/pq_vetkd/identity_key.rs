@@ -149,14 +149,29 @@ impl VetKdDerivedIdentityKeyV3 {
     /// Serializes this verified identity key into the compact 20-bit CBOR format (`version = 5`,
     /// `~26.3 KiB`), compatible with [`Self::from_cbor_bytes`].
     pub fn to_compact_cbor_bytes(&self) -> Result<Vec<u8>, String> {
+        self.to_compact_wire_bytes(crate::wire_codec::WireFormat::Cbor)
+    }
+
+    /// Serializes this verified identity key into the compact 20-bit representation (`version = 5`)
+    /// encoded in `format` (`application/json` or `application/cbor`).
+    pub fn to_compact_wire_bytes(
+        &self,
+        format: crate::wire_codec::WireFormat,
+    ) -> Result<Vec<u8>, String> {
         let packed = PackedVetKdIdentityKeyV3::from_derived_key(self)?;
-        cbor2::to_canonical_vec(&packed)
-            .map_err(|e| format!("ENCODE_COMPACT_SK_ID_CBOR_FAILED: {e}"))
+        format
+            .encode_pretty(&packed)
+            .map_err(|e| format!("ENCODE_COMPACT_SK_ID_WIRE_FAILED: {e}"))
     }
 
     /// Serializes this verified offline identity key (`sk_id ∈ R^{42}`) to canonical RFC 8949 CBOR
     /// (`~40.4 KiB` bit-packed `960 B`/poly) for local `0600` persistence and infinite offline reuse.
     pub fn to_cbor_bytes(&self) -> Result<Vec<u8>, String> {
+        self.to_wire_bytes(crate::wire_codec::WireFormat::Cbor)
+    }
+
+    /// Serializes this verified offline identity key (`sk_id ∈ R^{42}`) in `format` (`Json` or `Cbor`).
+    pub fn to_wire_bytes(&self, format: crate::wire_codec::WireFormat) -> Result<Vec<u8>, String> {
         #[derive(Cbor)]
         struct SkIdWire<'a> {
             #[cbor(key = 1)]
@@ -198,7 +213,9 @@ impl VetKdDerivedIdentityKeyV3 {
             identity: id_str,
             sk_packed: ByteBuf::from(core::mem::take(&mut *packed)),
         };
-        cbor2::to_canonical_vec(&wire).map_err(|e| format!("ENCODE_SK_ID_CBOR_FAILED: {e}"))
+        format
+            .encode_pretty(&wire)
+            .map_err(|e| format!("ENCODE_SK_ID_WIRE_FAILED: {e}"))
     }
 
     /// Loads and re-verifies `[A_0 | B] * sk_id ≡ H_id (mod Q_MP12)` + `||sk_id||_∞ <= VETKD_BETA_SK`
@@ -206,6 +223,16 @@ impl VetKdDerivedIdentityKeyV3 {
     /// 30-bit or `version = 5` compact 20-bit [`PackedVetKdIdentityKeyV3`]).
     pub fn from_cbor_bytes(
         mpk: &VetKdIbeMasterPublicKeyV3,
+        bytes: &[u8],
+    ) -> Result<Self, String> {
+        Self::from_wire_bytes(mpk, crate::wire_codec::WireFormat::Cbor, bytes)
+    }
+
+    /// Loads and algebraically re-verifies `sk_id` from `format` (`Json` or `Cbor`), supporting
+    /// both `version = 3` (30-bit) and `version = 5` (compact 20-bit [`PackedVetKdIdentityKeyV3`]).
+    pub fn from_wire_bytes(
+        mpk: &VetKdIbeMasterPublicKeyV3,
+        format: crate::wire_codec::WireFormat,
         bytes: &[u8],
     ) -> Result<Self, String> {
         #[derive(Cbor)]
@@ -219,6 +246,7 @@ impl VetKdDerivedIdentityKeyV3 {
             #[cbor(key = 4)]
             identity: String,
             #[cbor(key = 5)]
+            #[serde(alias = "sk_packed_22bit")]
             sk_packed: ByteBuf,
         }
         impl Drop for SkIdWire {
@@ -226,8 +254,9 @@ impl VetKdDerivedIdentityKeyV3 {
                 self.sk_packed.as_mut().zeroize();
             }
         }
-        let w: SkIdWire =
-            cbor2::from_slice(bytes).map_err(|e| format!("DECODE_SK_ID_CBOR_FAILED: {e}"))?;
+        let w: SkIdWire = format
+            .decode(bytes)
+            .map_err(|e| format!("DECODE_SK_ID_WIRE_FAILED: {e}"))?;
         if w.mpk_digest != mpk.mpk_digest {
             return Err("SK_ID_MPK_DIGEST_OR_VERSION_MISMATCH".into());
         }

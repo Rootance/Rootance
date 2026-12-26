@@ -14,31 +14,31 @@ CLI 的 `vetkd encrypt` 和 `vetkd decrypt` 可同时选用 `--envelope --mpk <�
 
 对 UTC 文件，`vetkd timelock-encrypt --envelope` 输出规范 CBOR。也可指定 `--master-key-id <64个十六进制字符>` 选择同一格式，并校验主钥标识与本地公钥一致。请提供独立认证过的 `--mpk` 和预期的 `--chain-id`。`timelock-decrypt` 自动识别信封，核对链、主钥及 UTC 作用域后，为公共身份查询 `/chain/timelock/utc/{secs}?key_id={K}`。离线解密或使用自定义后缀时须提供 `--key`。显式要求信封或主钥标识时拒绝旧密文。省略这两个选项时，加密沿用旧格式，解密也接受旧 JSON 和 CBOR。
 
-单机节点的目录可通过下面的命令校验。链标识、预期 K₀、最低可信高度及共识公钥摘要应由独立渠道获得。输出文件用于显式信封。
+单机节点的目录可通过下面的命令校验。链标识、预期 K₀、最低可信高度及共识公钥摘要应由独立渠道获得。`rta-cli` 面向人机交互默认使用同构 JSON（`.json`），同时完整支持纯二进制 CBOR（`--format cbor` / `.cbor`），同一条工作流应统一选用其中一种格式，不要混用 `.json` 与 `.cbor` 产物。
 
 ```sh
-rta-cli vetkd verify-key --chain-id "$CHAIN" --key-id "$K0" --min-height "$HEIGHT" --consensus-pk-digest "$PIN" --out mpk.cbor
+rta-cli vetkd verify-key --chain-id "$CHAIN" --key-id "$K0" --min-height "$HEIGHT" --consensus-pk-digest "$PIN" --out mpk.json
 ```
 
 通过多机网关发起公共 UTC 提取时，先取得认证主公钥，再由付款账户签署订单。私密身份使用本地生成的传输密钥对及 `--tpk`。网关先返回交易受理结果，公共密钥在交付终局后按 K 和 UTC 秒归档。
 
 ```sh
-rta-cli vetkd request-key --url "$GATEWAY" --key alice.json --mpk mpk.cbor \
+rta-cli vetkd request-key --url "$GATEWAY" --key alice.json --mpk mpk.json \
   --master-key-id "$K" --scope-timelock-utc "$UTC" --public-tpk
 ```
 
-对私密身份，使用已终局的调用编号导出加密聚合份额。用验证者公钥固定状态证明，再用原作用域、主公钥和传输私钥在本地恢复并校验。
+对私密身份，使用已终局的调用编号导出已核验交付证明（`ThresholdStatusResponse`）。`rta-cli` 内置零依赖离线终局与 QMDB 状态证明核验（无需额外部署 `rta-validator`），再用原作用域、主公钥和传输私钥在本地恢复并校验：
 
 ```sh
 rta-cli threshold status --url "$GATEWAY" --call-id "$CALL" --chain-id "$CHAIN" \
   --validator-keys validators.json --delivery-out delivery.json \
-  --aggregate-out agg.cbor
-rta-cli vetkd recover-key --mpk mpk.cbor --tsk tsk.cbor --delivery delivery.json \
+  --aggregate-out agg.json
+rta-cli vetkd recover-key --mpk mpk.json --tsk tsk.json --delivery delivery.json \
   --validator-keys validators.json --chain-id "$CHAIN" --call-id "$CALL" \
-  --scope "$CANONICAL_SCOPE" --identity "$IDENTITY" --out identity.cbor
+  --scope "$CANONICAL_SCOPE" --identity "$IDENTITY" --out identity.json
 ```
 
-导出和离线恢复时，CLI 同目录都需要匹配的 `rta-validator`。`delivery.json` 内含终局包、祖先路径和状态证明。接收方独立提供链 ID、调用号和可信验证者公钥，核验后按原交付届次的 K、门限和成员数恢复。`--aggregate-out` 可省略。旧回执用 `--agg-share agg.cbor` 配合原届次的可信 MPK，不能从聚合份额数推断门限。
+若选用纯二进制 CBOR 工作流，只需统一加上 `--format cbor` 并将产物后缀改为 `.cbor`。`ThresholdStatusResponse`（`delivery.json` 或 `delivery.cbor`）内含三层终局证明（`Landmark`、`Stark` 或 `Mldsa65`）与 QMDB 状态证明。接收方独立提供链 ID、调用号和可信验证者公钥，核验后按原交付届次的 K、门限和成员数恢复。`--aggregate-out` 可省略。旧回执用 `--agg-share` 配合原届次的可信 MPK，不能从聚合份额数推断门限。
 
 对已注册 UTC 主钥，保存 `verify-key --record-out master.cbor` 的认证记录并传给 `timelock-encrypt --master-record master.cbor`。精确秒与脉冲模式都检查主钥状态、用途和最终秒数，窗口右端点属于下一窗口。仅凭裸 MPK 无法确认覆盖期。单机 `extract-key` 在派生前检查内联传输密钥文件的配对，显式私有作用域也发送 K。`register-tpk` 交易终局后，`request-key` 可传入 `--tpk-id <hex>`。单机 `extract-key` 或 `derive` 使用该句柄时，还需指定对应的 `--tsk <文件>` 和结构化作用域。公共 UTC 的密钥恢复、归档构造或原子结算失败时，不收取派生费。
 
@@ -249,40 +249,43 @@ cargo run --release -p rta-cli -- vetkd encrypt \
   --message "来自后量子离线身份加密的机密消息！" \
   --out /tmp/cipher.json
 
-# 4. 生成一次性 RLWE-2048 传输密钥对，盲化提取一次身份私钥并完成本地代数自检
-cargo run --release -p rta-cli -- vetkd keygen-tpk --out-tpk /tmp/tpk.cbor --out-tsk /tmp/tsk.cbor
+# 4. 生成一次性 RLWE-2048 传输密钥对，盲化提取一次身份私钥并完成本地代数自检（默认纯 JSON；纯 CBOR 可加 `--format cbor` 并使用 `.cbor` 后缀）
+cargo run --release -p rta-cli -- vetkd keygen-tpk --out-tpk /tmp/tpk.json --out-tsk /tmp/tsk.json
 cargo run --release -p rta-cli -- vetkd extract-key \
   --key /tmp/alice.json \
   --mpk /tmp/mpk.json \
   --scope-account "$ALICE_ID" \
   --suffix "vault/notes" \
-  --tpk /tmp/tpk.cbor \
-  --tsk /tmp/tsk.cbor \
-  --out /tmp/sk_id.cbor
+  --tpk /tmp/tpk.json \
+  --tsk /tmp/tsk.json \
+  --out /tmp/sk_id.json
 
 # 5. 用已验证的身份密钥在本地解密。
 cargo run --release -p rta-cli -- vetkd decrypt \
   --mpk /tmp/mpk.json \
-  --sk-id /tmp/sk_id.cbor \
+  --sk-id /tmp/sk_id.json \
   --ct /tmp/cipher.json
 
-# 6. 后量子公共 UTC 时间锁（离线指向 Unix 时间戳加密；到点归档后全网离线解密）
+# 6. 后量子公共 UTC 时间锁（纯 CBOR `--format cbor` + `0x51` 类型化 `--envelope` 示例）
+curl -s -H "Accept: application/cbor" http://127.0.0.1:18880/pki/vetkd/mpk -o /tmp/mpk.cbor
+cargo run --release -p rta-cli -- --format cbor keygen --alg mldsa65 --out /tmp/alice.cbor
+cargo run --release -p rta-cli -- --format cbor faucet --key /tmp/alice.cbor --liquid 50 --bond 20 --pq-lock --gas 200
 UNLOCK_UTC=$(($(date +%s) + 2))
-cargo run --release -p rta-cli -- vetkd timelock-encrypt \
-  --mpk /tmp/mpk.json \
+cargo run --release -p rta-cli -- --format cbor vetkd timelock-encrypt \
+  --mpk /tmp/mpk.cbor \
   --chain-id qtn-sovereign-devnet-5 \
   --unlock-utc "$UNLOCK_UTC" \
   --message "定时解禁的后量子安全公告！" \
   --envelope --out /tmp/timelock_ct.cbor
 sleep 3
-cargo run --release -p rta-cli -- vetkd extract-key \
-  --key /tmp/alice.json \
-  --mpk /tmp/mpk.json \
+cargo run --release -p rta-cli -- --format cbor vetkd extract-key \
+  --key /tmp/alice.cbor \
+  --mpk /tmp/mpk.cbor \
   --scope-timelock-utc "$UNLOCK_UTC" \
   --public-tpk \
   --out /tmp/timelock_sk.cbor
-cargo run --release -p rta-cli -- vetkd timelock-decrypt \
-  --mpk /tmp/mpk.json \
+cargo run --release -p rta-cli -- --format cbor vetkd timelock-decrypt \
+  --mpk /tmp/mpk.cbor \
   --chain-id qtn-sovereign-devnet-5 --ct /tmp/timelock_ct.cbor
 ```
 

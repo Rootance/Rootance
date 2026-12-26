@@ -2,9 +2,10 @@
 //! separate from consensus and authenticate every read against local pins.
 use rta_core::{
     chain_kernel::{AccountId, SignedPasskeyTx, SystemPrimitivePayload},
-    light_client::{verify_app_master_json_with_trust, AppMasterUse, SimplexVerifierTrust},
+    light_client::{verify_app_master_wire, AppMasterUse, SimplexVerifierTrust},
     pq_vetkd::{PqTransportPublicKey, TransportKeyRef, VetKdEnvelope, VetKdIdentityScope},
     qvsp::*,
+    wire_codec::{to_json_value, AdmissionResponse, WireFormat},
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -129,16 +130,22 @@ fn exchange_over_stream(
     }
     let method = if payload.is_some() { "POST" } else { "GET" };
     let body = payload.unwrap_or_default();
-    let accept = if cbor {
-        "application/cbor"
+    let fmt = if cbor {
+        WireFormat::Cbor
     } else {
-        "application/json"
+        WireFormat::Json
+    };
+    let accept = fmt.content_type();
+    let ct_header = if payload.is_some() {
+        format!("Content-Type: {accept}\r\n")
+    } else {
+        String::new()
     };
     let head = format!(
         "{method} {path} HTTP/1.1\r\n\
          Host: {addr}\r\n\
          Accept: {accept}\r\n\
-         Content-Type: application/cbor\r\n\
+         {ct_header}\
          Content-Length: {}\r\n\
          Connection: keep-alive\r\n\r\n",
         body.len()
@@ -415,8 +422,9 @@ impl LocalClient<'_> {
             return Err("unexpected chain or action".into());
         }
         let bytes = cbor2::to_canonical_vec(tx).map_err(|e| e.to_string())?;
-        serde_json::from_slice(&self.exchange("/chain/tx", Some(&bytes), false)?)
-            .map_err(|e| e.to_string())
+        let resp_bytes = self.exchange("/chain/tx", Some(&bytes), true)?;
+        let adm: AdmissionResponse = WireFormat::Cbor.decode(&resp_bytes)?;
+        to_json_value(&adm)
     }
     /// Authenticate the current identity master before writing a new envelope.
     /// The key id can come from discovery. The directory proof must select it.
@@ -472,10 +480,10 @@ impl LocalClient<'_> {
         usage: AppMasterUse,
     ) -> Result<rta_core::light_client::VerifiedVetKdMaster, String> {
         let path = format!("/pki/vetkd/keys/{}", hex::encode(key));
-        let bundle = serde_json::from_slice(&self.exchange(&path, None, false)?)
-            .map_err(|e| e.to_string())?;
-        verify_app_master_json_with_trust(
-            &bundle,
+        let raw = self.exchange(&path, None, true)?;
+        verify_app_master_wire(
+            WireFormat::Cbor,
+            &raw,
             self.chain_id,
             min_height,
             &self.trust,

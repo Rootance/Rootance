@@ -14,31 +14,31 @@ Pass `--envelope --mpk <file> --chain-id <chain>` to both `vetkd encrypt` and `v
 
 For UTC files, `vetkd timelock-encrypt --envelope` writes canonical CBOR. The alternative `--master-key-id <64hex>` selects the same format and checks the ID against the local MPK. Pass an independently authenticated `--mpk` and the expected `--chain-id`. `timelock-decrypt` detects the envelope, checks the chain, master and UTC scope, then queries `/chain/timelock/utc/{secs}?key_id={K}` for the public identity. Supply `--key` for offline opening or a custom suffix. An explicit envelope flag or ID rejects legacy input. Without either flag, encryption still uses the legacy format and decryption also accepts legacy JSON and CBOR.
 
-Verify a standalone K₀ entry using an independently obtained chain ID, expected K₀, minimum trusted height and consensus key digest. The output is suitable for explicit envelopes.
+Verify a standalone K₀ entry using an independently obtained chain ID, expected K₀, minimum trusted height and consensus key digest. `rta-cli` defaults to human-readable JSON (`.json`) and supports pure CBOR (`--format cbor` / `.cbor`) end-to-end — choose one format per workflow rather than mixing `.json` and `.cbor` artifacts.
 
 ```sh
-rta-cli vetkd verify-key --chain-id "$CHAIN" --key-id "$K0" --min-height "$HEIGHT" --consensus-pk-digest "$PIN" --out mpk.cbor
+rta-cli vetkd verify-key --chain-id "$CHAIN" --key-id "$K0" --min-height "$HEIGHT" --consensus-pk-digest "$PIN" --out mpk.json
 ```
 
 To enqueue a public UTC order through a multi-host gateway, obtain the certified MPK and sign with the paying account. A private extraction uses a locally generated transport keypair and `--tpk`. The gateway returns transaction admission. After finalization the public archive is addressable by K and UTC second.
 
 ```sh
-rta-cli vetkd request-key --url "$GATEWAY" --key alice.json --mpk mpk.cbor \
+rta-cli vetkd request-key --url "$GATEWAY" --key alice.json --mpk mpk.json \
   --master-key-id "$K" --scope-timelock-utc "$UTC" --public-tpk
 ```
 
-For a private identity, use the finalized call ID to export the encrypted aggregate. The validator keys pin the status proof. Recover and verify locally with the original scope, MPK and transport secret.
+For a private identity, use the finalized call ID to export the verified delivery proof (`ThresholdStatusResponse`). The validator keys pin the status proof directly inside zero-dependency `rta-cli` (no external `rta-validator` binary is required). Recover and verify locally with the original scope, MPK and transport secret:
 
 ```sh
 rta-cli threshold status --url "$GATEWAY" --call-id "$CALL" --chain-id "$CHAIN" \
   --validator-keys validators.json --delivery-out delivery.json \
-  --aggregate-out agg.cbor
-rta-cli vetkd recover-key --mpk mpk.cbor --tsk tsk.cbor --delivery delivery.json \
+  --aggregate-out agg.json
+rta-cli vetkd recover-key --mpk mpk.json --tsk tsk.json --delivery delivery.json \
   --validator-keys validators.json --chain-id "$CHAIN" --call-id "$CALL" \
-  --scope "$CANONICAL_SCOPE" --identity "$IDENTITY" --out identity.cbor
+  --scope "$CANONICAL_SCOPE" --identity "$IDENTITY" --out identity.json
 ```
 
-Install the matching `rta-validator` beside the CLI for export and offline verification. The portable JSON carries the finality packet, ancestry and receipt proof. Supply the expected chain, call ID and trusted validator keys independently. Recovery uses K, threshold and member count from the proven execution epoch. The raw `--aggregate-out` is optional. For older receipts use `--agg-share agg.cbor` with the authenticated MPK parameters from the original epoch. The share count alone cannot establish the threshold.
+Pass `--format cbor` (with `.cbor` file extensions throughout) to run the exact same workflow in pure binary CBOR. The portable `ThresholdStatusResponse` (`delivery.json` or `delivery.cbor`) carries the finality proof (`Landmark`, `Stark`, or `Mldsa65`) and QMDB inclusion proof. Supply the expected chain, call ID and trusted validator keys independently. Recovery uses K, threshold and member count from the proven execution epoch. The raw `--aggregate-out` is optional. For older receipts use `--agg-share` with the authenticated MPK parameters from the original epoch. The share count alone cannot establish the threshold.
 
 For registered UTC masters, save the authenticated record with `verify-key --record-out master.cbor` and use `timelock-encrypt --master-record master.cbor`. Both exact and pulse modes check status, purpose and the effective second. The right endpoint belongs to the next window. A bare MPK cannot establish coverage. Standalone `extract-key` checks supplied inline transport files as a pair before derivation and includes K for typed private scopes. Once `register-tpk` is finalized, use `--tpk-id <hex>` in `request-key`, or supply the matching `--tsk <file>` and a typed scope for standalone `extract-key` or `derive`. A failed public UTC key recovery, archive construction or atomic settlement incurs no derivation fee.
 
@@ -249,40 +249,43 @@ cargo run --release -p rta-cli -- vetkd encrypt \
   --message "Post-quantum offline secret!" \
   --out /tmp/cipher.json
 
-# 4. Generate an ephemeral RLWE-2048 transport keypair & extract + self-verify sk_id once
-cargo run --release -p rta-cli -- vetkd keygen-tpk --out-tpk /tmp/tpk.cbor --out-tsk /tmp/tsk.cbor
+# 4. Generate an ephemeral RLWE-2048 transport keypair & extract + self-verify sk_id once (pure JSON default; pass `--format cbor` with `.cbor` files for pure CBOR)
+cargo run --release -p rta-cli -- vetkd keygen-tpk --out-tpk /tmp/tpk.json --out-tsk /tmp/tsk.json
 cargo run --release -p rta-cli -- vetkd extract-key \
   --key /tmp/alice.json \
   --mpk /tmp/mpk.json \
   --scope-account "$ALICE_ID" \
   --suffix "vault/notes" \
-  --tpk /tmp/tpk.cbor \
-  --tsk /tmp/tsk.cbor \
-  --out /tmp/sk_id.cbor
+  --tpk /tmp/tpk.json \
+  --tsk /tmp/tsk.json \
+  --out /tmp/sk_id.json
 
 # 5. Decrypt locally using the verified identity key.
 cargo run --release -p rta-cli -- vetkd decrypt \
   --mpk /tmp/mpk.json \
-  --sk-id /tmp/sk_id.cbor \
+  --sk-id /tmp/sk_id.json \
   --ct /tmp/cipher.json
 
-# 6. Post-Quantum UTC Public Timelock (encrypt offline to a Unix timestamp; anyone decrypts once unlocked)
+# 6. Post-Quantum UTC Public Timelock (pure CBOR `--format cbor` + `0x51` typed `--envelope` example)
+curl -s -H "Accept: application/cbor" http://127.0.0.1:18880/pki/vetkd/mpk -o /tmp/mpk.cbor
+cargo run --release -p rta-cli -- --format cbor keygen --alg mldsa65 --out /tmp/alice.cbor
+cargo run --release -p rta-cli -- --format cbor faucet --key /tmp/alice.cbor --liquid 50 --bond 20 --pq-lock --gas 200
 UNLOCK_UTC=$(($(date +%s) + 2))
-cargo run --release -p rta-cli -- vetkd timelock-encrypt \
-  --mpk /tmp/mpk.json \
+cargo run --release -p rta-cli -- --format cbor vetkd timelock-encrypt \
+  --mpk /tmp/mpk.cbor \
   --chain-id qtn-sovereign-devnet-5 \
   --unlock-utc "$UNLOCK_UTC" \
   --message "Embargoed post-quantum advisory!" \
   --envelope --out /tmp/timelock_ct.cbor
 sleep 3
-cargo run --release -p rta-cli -- vetkd extract-key \
-  --key /tmp/alice.json \
-  --mpk /tmp/mpk.json \
+cargo run --release -p rta-cli -- --format cbor vetkd extract-key \
+  --key /tmp/alice.cbor \
+  --mpk /tmp/mpk.cbor \
   --scope-timelock-utc "$UNLOCK_UTC" \
   --public-tpk \
   --out /tmp/timelock_sk.cbor
-cargo run --release -p rta-cli -- vetkd timelock-decrypt \
-  --mpk /tmp/mpk.json \
+cargo run --release -p rta-cli -- --format cbor vetkd timelock-decrypt \
+  --mpk /tmp/mpk.cbor \
   --chain-id qtn-sovereign-devnet-5 --ct /tmp/timelock_ct.cbor
 ```
 

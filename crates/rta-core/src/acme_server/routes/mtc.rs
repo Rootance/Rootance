@@ -198,69 +198,54 @@ pub(in crate::acme_server) fn tree_head(
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
-    let st = shared_state.lock().unwrap();
-    let log_a = st
-        .chain
-        .cert_registry
-        .mtc_logs
-        .current_log(MtcCaTrack::TrackAPublicWebPki);
-    let log_b = st
-        .chain
-        .cert_registry
-        .mtc_logs
-        .current_log(MtcCaTrack::TrackBSovereignAgent);
-    if wants_cbor(req) {
-        let payload = MtcDualTrackTreeHeadCbor {
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
+    let payload = {
+        let st = shared_state.lock().unwrap();
+        let log_a = st
+            .chain
+            .cert_registry
+            .mtc_logs
+            .current_log(MtcCaTrack::TrackAPublicWebPki);
+        let log_b = st
+            .chain
+            .cert_registry
+            .mtc_logs
+            .current_log(MtcCaTrack::TrackBSovereignAgent);
+        let mirror_cosigners: Vec<MtcMirrorCosignerInfo> = st
+            .mtc_mirrors
+            .iter()
+            .map(|m| MtcMirrorCosignerInfo {
+                cosigner_id_rel_oid: ByteBuf::from(m.cosigner_id.as_bytes().to_vec()),
+                operator_org: m.operator_org.clone(),
+                alg: "ML-DSA-44".to_string(),
+                public_key: ByteBuf::from(m.pk_bytes.to_vec()),
+            })
+            .collect();
+        MtcDualTrackTreeHead {
             mtc_window_id: st.mtc_window_id,
             ct_mmb_root: ByteArray::new(st.chain.cert_registry.root()),
-            track_a_log_number: log_a.log_number,
-            track_a_tree_size: log_a.tree_size(),
-            track_a_root_hash: ByteArray::new(log_a.root_hash()),
-            track_a_checkpoint: log_a.latest_checkpoint.clone(),
-            track_b_log_number: log_b.log_number,
-            track_b_tree_size: log_b.tree_size(),
-            track_b_root_hash: ByteArray::new(log_b.root_hash()),
-            track_b_checkpoint: log_b.latest_checkpoint.clone(),
-        };
-        let cbor = cbor2::to_canonical_vec(&payload).unwrap();
-        write_http_response(stream, 200, "OK", "application/cbor", &[], &cbor);
-        return;
-    }
-    let mirrors_json: Vec<Value> = st
-        .mtc_mirrors
-        .iter()
-        .map(|m| {
-            json!({
-                "cosignerIdRelOidHex": hex::encode(m.cosigner_id.as_bytes()),
-                "operatorOrg": m.operator_org,
-                "alg": "ML-DSA-44",
-                "publicKeyHex": hex::encode(m.pk_bytes),
-            })
-        })
-        .collect();
-    let track_a_json = json!({
-        "caIdRelOidHex": hex::encode(log_a.ca_id.as_bytes()),
-        "logNumber": log_a.log_number,
-        "treeSize": log_a.tree_size(),
-        "rootHashHex": hex::encode(log_a.root_hash()),
-        "latestLandmark": log_a.landmarks.latest_landmark_number(),
-    });
-    let track_b_json = json!({
-        "caIdRelOidHex": hex::encode(log_b.ca_id.as_bytes()),
-        "logNumber": log_b.log_number,
-        "treeSize": log_b.tree_size(),
-        "rootHashHex": hex::encode(log_b.root_hash()),
-        "latestLandmark": log_b.landmarks.latest_landmark_number(),
-    });
-    let body = serde_json::to_vec_pretty(&json!({
-        "mtcWindowId": st.mtc_window_id,
-        "ctMmbRootHex": hex::encode(st.chain.cert_registry.root()),
-        "mirrorCosigners": mirrors_json,
-        "trackA": track_a_json,
-        "trackB": track_b_json,
-    }))
-    .unwrap();
-    write_http_response(stream, 200, "OK", "application/json", &[], &body);
+            mirror_cosigners,
+            track_a: MtcTrackHeadInfo {
+                ca_id_rel_oid: ByteBuf::from(log_a.ca_id.as_bytes().to_vec()),
+                log_number: log_a.log_number,
+                tree_size: log_a.tree_size(),
+                root_hash: ByteArray::new(log_a.root_hash()),
+                latest_landmark: log_a.landmarks.latest_landmark_number(),
+                checkpoint: log_a.latest_checkpoint.clone(),
+            },
+            track_b: MtcTrackHeadInfo {
+                ca_id_rel_oid: ByteBuf::from(log_b.ca_id.as_bytes().to_vec()),
+                log_number: log_b.log_number,
+                tree_size: log_b.tree_size(),
+                root_hash: ByteArray::new(log_b.root_hash()),
+                latest_landmark: log_b.landmarks.latest_landmark_number(),
+                checkpoint: log_b.latest_checkpoint.clone(),
+            },
+        }
+    };
+    write_wire_response(stream, fmt, 200, "OK", &[], &payload);
 }
 
 pub(in crate::acme_server) fn by_track(

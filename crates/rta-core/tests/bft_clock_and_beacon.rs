@@ -23,7 +23,9 @@ use rta_core::dkg::run_distributed_keygen;
 use rta_core::fast_plane::FastConsensusPlane;
 use rta_core::light_client::{
     compute_simplex_validator_set_digest, verify_randomness_beacon_proof_json,
-    verify_timestamp_token_json, PortableSimplexBlock,
+    verify_timestamp_token_json, BeaconProofEnvelope, StandaloneBeaconProof,
+    StandaloneFinalityAnchor, StandaloneStateProof, StandaloneTsaToken, StateProofEnvelope,
+    SubStateProof, TimestampTokenEnvelope, VetKdKeysResponse,
 };
 use rta_core::mtc_plants::CertRegistryLedger;
 use rta_core::p2p_node::NetworkedP2pCluster;
@@ -37,7 +39,7 @@ use rta_core::pq_vetkd::{
 use rta_core::shamir::setup_pairwise_prf_network;
 use rta_core::state_delta::{
     beacon_buf_state_key, beacon_round_state_key, global_state_key, timelock_utc_state_key,
-    tsa_digest_state_key, verify_standalone_v8_state_proof, BeaconNamespaceEntry, V8StateProof,
+    tsa_digest_state_key, verify_standalone_v8_state_proof, BeaconNamespaceEntry,
 };
 use rta_core::system_ops::SystemOp;
 use rta_core::x509::DistinguishedName;
@@ -132,48 +134,66 @@ fn register_pq_account(
     (acct, pk_bytes, sk)
 }
 
-fn build_standalone_proof_bundle(chain: &Chain, state_key: &[u8; 32]) -> Value {
+fn build_standalone_state_proof(chain: &Chain, state_key: &[u8; 32]) -> StandaloneStateProof {
     let blk = chain.finalized_chain.last().expect("finalized block");
     let proof = chain.v8_state_proof(state_key).unwrap();
-    let kind = match &proof {
-        V8StateProof::Inclusion(_) => "inclusion",
-        V8StateProof::Exclusion { .. } => "exclusion",
+    StandaloneStateProof {
+        state_key: ByteArray::new(*state_key),
+        proof,
+        finality: StandaloneFinalityAnchor::from_chain_block(blk, &chain.fast_consensus.pk),
+    }
+}
+
+fn build_standalone_subproof(chain: &Chain, state_key: &[u8; 32]) -> SubStateProof {
+    SubStateProof::Standalone {
+        state_key: ByteArray::new(*state_key),
+        proof: chain.v8_state_proof(state_key).unwrap(),
+    }
+}
+
+fn build_standalone_vetkd_directory_bundle(chain: &Chain) -> Value {
+    let resp = VetKdKeysResponse {
+        legacy_master_key_id: chain.threshold_accounting.master.master_key_id,
+        master_key_id: None,
+        mpk: Some(chain.vetkd_mpk.clone()),
+        directory: chain.vetkd_directory.clone(),
+        primary_proof: StateProofEnvelope::Standalone(build_standalone_state_proof(
+            chain,
+            &global_state_key(),
+        )),
+        directory_proof: Some(build_standalone_subproof(
+            chain,
+            &rta_core::state_delta::vetkd_directory_state_key(),
+        )),
+        budget_proof: None,
     };
-    let proof_cbor = cbor2::to_canonical_vec(&proof).unwrap();
-    let sig_cbor = cbor2::to_canonical_vec(&blk.fast_plane_finality_sig).unwrap();
-    let pk_cbor = cbor2::to_canonical_vec(&chain.fast_consensus.pk).unwrap();
-    json!({
-        "proofFormat": "standalone-v8",
-        "kind": kind,
-        "stateKeyHex": hex::encode(state_key),
-        "stateProofCborHex": hex::encode(proof_cbor),
-        "block": {
-            "chainId": blk.chain_id,
-            "height": blk.height,
-            "timestampUnixMs": blk.timestamp_unix_ms,
-            "prevBlockHashHex": hex::encode(blk.prev_block_hash),
-            "stateRootHex": hex::encode(blk.state_root),
-            "blockMmbRootHex": hex::encode(blk.block_mmb_root),
-            "ctMmbRootHex": hex::encode(blk.ct_mmb_root),
-            "txMerkleRootHex": hex::encode(blk.tx_merkle_root),
-            "pendingSyscallsRootHex": hex::encode(blk.pending_syscalls_root),
-            "receiptsRootHex": hex::encode(blk.receipts_root),
-            "systemOpsRootHex": hex::encode(blk.system_ops_root),
-            "blockEntropyHex": hex::encode(blk.block_entropy),
-            "accountingRootHex": hex::encode(blk.accounting_root()),
-            "blockStateRootHex": hex::encode(blk.block_state_root),
-            "totalSupplyUqtn": blk.total_supply_uqtn,
-            "cumulativeBurnedUqtn": blk.cumulative_burned_uqtn,
-            "totalGasSupply": blk.total_gas_supply,
-            "gasMintRateUqtn": blk.gas_mint_rate_uqtn,
-            "reserveRateUqtn": blk.reserve_rate_uqtn,
-            "gasRefunded": blk.gas_refunded,
-            "emissionSlots": blk.emission_slots,
-        },
-        "finalitySignatureCborHex": hex::encode(sig_cbor),
-        "consensusPublicKeyCborHex": hex::encode(pk_cbor),
-        "consensusPkDigestHex": hex::encode(chain.fast_consensus.pk.digest()),
-    })
+    rta_core::wire_codec::to_json_value(&resp).unwrap()
+}
+
+fn build_standalone_vetkd_master_bundle(
+    chain: &Chain,
+    key_id: &[u8; 32],
+    include_dir: bool,
+) -> Value {
+    let mpk = chain.vetkd_masters.get(key_id).map(|r| r.mpk.clone());
+    let resp = VetKdKeysResponse {
+        legacy_master_key_id: chain.threshold_accounting.master.master_key_id,
+        master_key_id: Some(ByteArray::new(*key_id)),
+        mpk,
+        directory: include_dir.then(|| chain.vetkd_directory.clone()).flatten(),
+        primary_proof: StateProofEnvelope::Standalone(build_standalone_state_proof(
+            chain,
+            &rta_core::state_delta::vetkd_master_state_key(key_id),
+        )),
+        directory_proof: include_dir.then(|| {
+            build_standalone_subproof(chain, &rta_core::state_delta::vetkd_directory_state_key())
+        }),
+        budget_proof: Some(build_standalone_subproof(
+            chain,
+            &rta_core::state_delta::vetkd_budget_state_key(key_id),
+        )),
+    };
+    rta_core::wire_codec::to_json_value(&resp).unwrap()
 }
 
 fn setup_2_of_4_l2_committee(

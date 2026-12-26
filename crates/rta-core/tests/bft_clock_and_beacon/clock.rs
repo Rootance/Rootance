@@ -332,8 +332,10 @@ fn r2_tb_clock_jump_recovery_wall_block_verify_cross_day_burn_and_portable_simpl
     )
     .is_err());
 
-    // 3. Portable `"simplex-mldsa65-v1"` multi-host offline verifier for Randomness Beacon & TSA (`B10`, `B11`, `R2-TB-04`)!
+    // 3. Portable `"simplex-mldsa65"` multi-host offline verifier for Randomness Beacon & TSA (`B10`, `B11`, `R2-TB-04`)!
     use fips204::traits::Signer as FipsSigner;
+    use rta_core::block::{build_tx_inclusion_proof, compute_tx_subtree_root, SimplexHeader, SIMPLEX_HEADER_VERSION};
+    use rta_core::light_client::{SimplexBeaconProofCbor, SimplexProofAuthCbor, SimplexTsaProofCbor};
     let mut vals: Vec<([u8; ml_dsa_65::PK_LEN], ml_dsa_65::PrivateKey)> = (0..4u8)
         .map(|i| {
             let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[0xC0 + i; 32]);
@@ -344,67 +346,70 @@ fn r2_tb_clock_jump_recovery_wall_block_verify_cross_day_burn_and_portable_simpl
     let sorted_pks: Vec<[u8; ml_dsa_65::PK_LEN]> = vals.iter().map(|(pk, _)| *pk).collect();
     let val_set_digest = compute_simplex_validator_set_digest(&sorted_pks);
 
-    let pblock = PortableSimplexBlock {
+    let (canonical_tsa_tx, _) = tsa_tx.split_witness();
+    let tx_ids = [canonical_tsa_tx.tx_id()];
+    let tx_subtree_root = compute_tx_subtree_root(&tx_ids);
+    let tx_inc_proof = build_tx_inclusion_proof(&tx_ids, 0).unwrap();
+
+    let simplex_hdr = SimplexHeader {
+        version: SIMPLEX_HEADER_VERSION,
+        chain_id: chain.chain_id.clone(),
         epoch: 0,
         view: 1,
         parent_view: 0,
         parent_digest: ByteArray::new([0u8; 32]),
-        proposer_pk: ByteArray::new(sorted_pks[0]),
+        proposer_validator_idx: 0,
         proposer_account: alice,
         height: 1,
         timestamp_unix_ms: blk1.timestamp_unix_ms,
+        block_state_root: ByteArray::new(blk1.block_state_root),
+        header_hash: ByteArray::new(blk1.header_hash()),
+        state_root: ByteArray::new(blk1.state_root),
+        parent_header_log_root: ByteArray::new([0u8; 32]),
+        ct_mmb_root: ByteArray::new(blk1.ct_mmb_root),
+        tx_subtree_root: ByteArray::new(tx_subtree_root),
+        system_ops_subtree_root: ByteArray::new([0u8; 32]),
+        receipts_subtree_root: ByteArray::new([0u8; 32]),
+        witness_subtree_root: ByteArray::new([0u8; 32]),
+        tx_count: 1,
+        system_op_count: 0,
         block_entropy: ByteArray::new(blk1.block_entropy),
-        system_ops: vec![],
-        txs: vec![tsa_tx],
-        expected_block_state_root: ByteArray::new(blk1.block_state_root),
-        expected_header_hash: ByteArray::new(blk1.header_hash()),
         randao_reveal: ByteArray::new(*blk1.pos_seal.randao_reveal),
         next_randao_commit: ByteArray::new(*blk1.pos_seal.next_randao_commit),
         latest_strong_beacon: ByteArray::new([0x77; 32]),
         latest_strong_beacon_round: 2,
         settled_strong_beacon: None,
-        chain_id: chain.chain_id.clone(),
     };
-    let pblock_cbor = cbor2::to_canonical_vec(&pblock).unwrap();
-    let pblock_digest = PortableSimplexBlock::digest_of_raw_cbor(&pblock_cbor);
-    // Construct Commonware Simplex FINALIZE certificate (`base_ns || b"_FINALIZE"`, `leb128(epoch) || leb128(view) || leb128(parent_view) || digest`).
-    let base_ns = b"QTN-SIMPLEX-TEST";
-    let mut fin_ns = base_ns.to_vec();
+    let hdr_digest = simplex_hdr.simplex_digest();
+    let mut fin_ns = rta_core::committee::QTN_SIMPLEX_BASE_NAMESPACE.to_vec();
     fin_ns.extend_from_slice(b"_FINALIZE");
     let mut fin_msg = Vec::new();
     fin_msg.push(0u8); // epoch = 0
     fin_msg.push(1u8); // view = 1
     fin_msg.push(0u8); // parent_view = 0
-    fin_msg.extend_from_slice(&pblock_digest);
+    fin_msg.extend_from_slice(&hdr_digest);
     let fin_payload = rta_core::committee::qtn_mldsa65_namespaced_payload(&fin_ns, &fin_msg);
-    // Sign by 3 of 4 validators (`quorum = 3 >= 2f+1`).
-    let mut sigs_json = Vec::new();
+    let mut signatures = Vec::new();
     for (idx, (_, sk)) in vals.iter().take(3).enumerate() {
         let sig = sk
             .try_sign(&fin_payload, rta_core::committee::QTN_COMMONWARE_MLDSA65_CTX)
             .unwrap();
-        sigs_json.push(json!({
-            "signerIndex": idx,
-            "signatureHex": hex::encode(sig),
-        }));
+        signatures.push((idx as u16, ByteBuf::from(sig.to_vec())));
     }
-    let validator_pks_hex: Vec<String> = sorted_pks.iter().map(hex::encode).collect();
+    let auth = SimplexProofAuthCbor::Mldsa65 {
+        validator_set_digest: ByteArray::new(val_set_digest),
+        validator_pks: sorted_pks.iter().map(|pk| ByteBuf::from(pk.to_vec())).collect(),
+        ancestry_proof: None,
+        signatures,
+    };
 
-    let simplex_beacon_bundle = json!({
-        "proofFormat": "simplex-mldsa65-v1",
-        "beaconKind": "latest",
-        "chainId": chain.chain_id,
-        "height": 1,
-        "timestampUnixMs": blk1.timestamp_unix_ms,
-        "fastBeaconHex": hex::encode(blk1.block_entropy),
-        "latestStrongBeaconHex": hex::encode([0x77u8; 32]),
-        "strongBeaconRound": 2,
-        "simplexBlockCborHex": hex::encode(&pblock_cbor),
-        "simplexNamespaceHex": hex::encode(base_ns),
-        "certificateSignatures": sigs_json,
-        "validatorPublicKeysHex": validator_pks_hex,
-        "validatorSetDigestHex": hex::encode(val_set_digest),
+    let simplex_beacon_env = BeaconProofEnvelope::Simplex(SimplexBeaconProofCbor {
+        version: 1,
+        beacon_kind: "latest".into(),
+        target_header: simplex_hdr.clone(),
+        auth: auth.clone(),
     });
+    let simplex_beacon_bundle = rta_core::wire_codec::to_json_value(&simplex_beacon_env).unwrap();
     let sv_beacon = verify_randomness_beacon_proof_json(
         &simplex_beacon_bundle,
         Some(&val_set_digest),
@@ -415,8 +420,17 @@ fn r2_tb_clock_jump_recovery_wall_block_verify_cross_day_burn_and_portable_simpl
     assert!(sv_beacon.strong_beacon_verified);
     assert_eq!(sv_beacon.latest_strong_beacon, [0x77; 32]);
     assert_eq!(sv_beacon.strong_beacon_round, 2);
-    let mut spoofed_chain_bundle = simplex_beacon_bundle.clone();
-    spoofed_chain_bundle["chainId"] = json!("spoofed-chain-id");
+    let mut spoofed_hdr = simplex_hdr.clone();
+    spoofed_hdr.chain_id = "spoofed-chain-id".into();
+    let spoofed_chain_bundle = rta_core::wire_codec::to_json_value(&BeaconProofEnvelope::Simplex(
+        SimplexBeaconProofCbor {
+            version: 1,
+            beacon_kind: "latest".into(),
+            target_header: spoofed_hdr,
+            auth: auth.clone(),
+        },
+    ))
+    .unwrap();
     assert!(verify_randomness_beacon_proof_json(
         &spoofed_chain_bundle,
         Some(&val_set_digest),
@@ -424,21 +438,18 @@ fn r2_tb_clock_jump_recovery_wall_block_verify_cross_day_burn_and_portable_simpl
     )
     .is_err());
 
-    let simplex_tsa_bundle = json!({
-        "proofFormat": "simplex-mldsa65-v1",
-        "chainId": chain.chain_id,
-        "digestHex": hex::encode(anchor_digest),
-        "submitter": alice.to_string(),
-        "anchoredHeight": 1,
-        "anchoredTimestampUnixMs": blk1.timestamp_unix_ms,
-        "fastBeaconHex": hex::encode(blk1.block_entropy),
-        "latestStrongBeaconHex": hex::encode([0x77u8; 32]),
-        "simplexBlockCborHex": hex::encode(&pblock_cbor),
-        "simplexNamespaceHex": hex::encode(base_ns),
-        "certificateSignatures": sigs_json,
-        "validatorPublicKeysHex": validator_pks_hex,
-        "validatorSetDigestHex": hex::encode(val_set_digest),
+    let simplex_tsa_env = TimestampTokenEnvelope::Simplex(SimplexTsaProofCbor {
+        version: 1,
+        digest: ByteArray::new(anchor_digest),
+        submitter: alice,
+        target_header: simplex_hdr,
+        tx_ordinal: 0,
+        tx_entry: Some(canonical_tsa_tx),
+        tx_inclusion_proof: ByteBuf::from(tx_inc_proof),
+        auth,
+        sysop_entry: None,
     });
+    let simplex_tsa_bundle = rta_core::wire_codec::to_json_value(&simplex_tsa_env).unwrap();
     let sv_tsa = verify_timestamp_token_json(
         &simplex_tsa_bundle,
         Some(&anchor_digest),

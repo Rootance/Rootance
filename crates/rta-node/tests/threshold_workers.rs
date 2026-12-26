@@ -364,11 +364,12 @@ fn votes(procs: &mut [ChildProcess], j: &Job) -> Votes {
     result
 }
 fn fetch(addr: &str, path: &str, body: &[u8]) -> Option<Vec<u8>> {
+    let is_post = !body.is_empty();
     let (code, _, _, raw) = forward_http_once(
         addr,
-        if body.is_empty() { "GET" } else { "POST" },
+        if is_post { "POST" } else { "GET" },
         path,
-        "application/cbor",
+        if is_post { "application/cbor" } else { "" },
         body,
         Duration::from_secs(4),
     )
@@ -401,13 +402,20 @@ fn wait<T>(mut read: impl FnMut() -> Option<T>) -> T {
 }
 fn current(addr: &str, id: u64) -> Option<DecodedStateEntry> {
     let b = fetch(addr, &format!("/rpc/threshold/{id}"), &[])?;
-    let v: serde_json::Value = serde_json::from_slice(&b).ok()?;
-    let key = if v["type"] == "pending" {
+    let resp: rta_core::light_client::ThresholdStatusResponse =
+        rta_core::wire_codec::WireFormat::Json.decode(&b).ok()?;
+    let key = if resp.kind == "pending" {
         syscall_state_key(id)
     } else {
         receipt_state_key(id)
     };
-    decode_state_db_entry(&key, &hex::decode(v["encoded_value_hex"].as_str()?).ok()?).ok()
+    let rta_core::light_client::StateProofEnvelope::Simplex(sp) = resp.proof else {
+        return None;
+    };
+    let rta_core::light_client::QmdbStateProof::Inclusion { encoded_value, .. } = sp.proof else {
+        return None;
+    };
+    decode_state_db_entry(&key, &encoded_value).ok()
 }
 
 #[test]

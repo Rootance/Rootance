@@ -527,18 +527,18 @@ fn qvsp_q4_portal_release_quorum_veto_activation_and_quote() {
     proof_chain
         .produce_and_finalize_block(PROPOSER, vec![])
         .unwrap();
-    let response = crate::acme_server::account_proof_json(&proof_chain, &u[0].0).unwrap();
-    let decode = |name: &str| ByteBuf::from(hex::decode(response[name].as_str().unwrap()).unwrap());
+    let blk = proof_chain.finalized_chain.last().unwrap();
     let anchor = AppAnchor::Standalone {
-        block_json: serde_json::to_vec(&response["block"]).unwrap().into(),
-        public_key: decode("consensusPublicKeyCborHex"),
-        signature: decode("finalitySignatureCborHex"),
+        finality: Box::new(crate::light_client::StandaloneFinalityAnchor::from_chain_block(
+            blk,
+            &proof_chain.fast_consensus.pk,
+        )),
     };
     let paths = query
         .state_keys()
         .unwrap()
         .iter()
-        .map(|key| wire(&proof_chain.v8_state_proof(key).unwrap()))
+        .map(|key| crate::qvsp::AppProofPath::V8(proof_chain.v8_state_proof(key).unwrap()))
         .collect();
     let mut proof = AppProof { anchor, paths };
     let pin = proof_chain.fast_consensus.pk.digest();

@@ -227,7 +227,7 @@ pub(super) fn finish(args: &[String], url: &str, sub: &str) -> Result<(), String
         co_signatures,
         ..Default::default()
     });
-    submit_prepared_tx(url, &tx, true)
+    submit_prepared_tx_with_format(url, &tx, cli_wire_format(args)?)
 }
 fn archive(
     args: &[String],
@@ -249,7 +249,7 @@ fn archive(
     let (raw, _, pinned) = proof.verify(
         &k,
         &load_cli_simplex_trust_bundle(args)?.verifier(),
-        verify_qmdb_verifiable_state_proof_cbor,
+        |key, root, qmdb| qmdb.verify(key, root),
     )?;
     if !pinned {
         return Err("unpinned archive".into());

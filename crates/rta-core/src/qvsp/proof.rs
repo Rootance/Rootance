@@ -1,10 +1,8 @@
 //! One authenticated anchor for the descriptor and both record slots.
 use super::*;
-use crate::light_client::{
-    verify_qmdb_verifiable_state_proof_cbor, SimplexProofAuthCbor, SimplexVerifierTrust,
-};
+use crate::light_client::{SimplexProofAuthCbor, SimplexVerifierTrust};
 use crate::state_delta::{verify_standalone_v8_state_proof, V8StateProof};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppQuery {
@@ -152,12 +150,15 @@ pub enum AppAnchor {
     },
     Standalone {
         #[cbor(key = 3)]
-        block_json: ByteBuf,
-        #[cbor(key = 4)]
-        public_key: ByteBuf,
-        #[cbor(key = 5)]
-        signature: ByteBuf,
+        finality: Box<crate::light_client::StandaloneFinalityAnchor>,
     },
+}
+
+/// Authenticated state-tree path inside [`AppProof`] (represented isomorphically in JSON and CBOR).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub enum AppProofPath {
+    Qmdb(crate::light_client::QmdbStateProof),
+    V8(V8StateProof),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -166,7 +167,7 @@ pub struct AppProof {
     pub anchor: AppAnchor,
     /// Ordered APPC, then formal and staged APPR. The queried keys are computed locally.
     #[cbor(key = 2)]
-    pub paths: Vec<ByteBuf>,
+    pub paths: Vec<AppProofPath>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,19 +205,11 @@ impl AppAnchor {
                 }
                 Ok((header.height, header.timestamp_unix_ms, *header.state_root))
             }
-            AppAnchor::Standalone {
-                block_json,
-                public_key,
-                signature,
-            } => {
+            AppAnchor::Standalone { finality } => {
                 let pin = trust
                     .pinned_validator_set_digest
                     .ok_or("missing QVSP consensus pin")?;
-                let block: Value =
-                    serde_json::from_slice(block_json).map_err(|e| e.to_string())?;
-                let proof = json!({"block":block,"consensusPublicKeyCborHex":hex::encode(public_key),"finalitySignatureCborHex":hex::encode(signature)});
-                let (id, h, t, root, _, _, _) =
-                    crate::light_client::verify_v8_block_and_finality(&proof, Some(pin))?;
+                let (id, h, t, root, _, _, _) = finality.verify(Some(pin))?;
                 if id != chain || h == 0 {
                     return Err("wrong QVSP chain or height".into());
                 }
@@ -250,28 +243,15 @@ impl AppProof {
             .collect()
     }
     pub fn response(&self, cbor: bool) -> Result<Vec<u8>, String> {
-        if cbor {
-            return encode(self);
-        }
-        let paths = self.paths.iter().map(hex::encode).collect::<Vec<_>>();
-        serde_json::to_vec(
-            &json!({"anchorCborHex":hex::encode(encode(&self.anchor)?),"proofsCborHex":paths}),
-        )
-        .map_err(|e| e.to_string())
+        let fmt = if cbor {
+            crate::wire_codec::WireFormat::Cbor
+        } else {
+            crate::wire_codec::WireFormat::Json
+        };
+        fmt.encode(self)
     }
     pub fn from_json(value: &Value) -> Result<Self, String> {
-        let bytes = |v: &Value| {
-            hex::decode(v.as_str().ok_or("missing QVSP proof")?).map_err(|e| e.to_string())
-        };
-        let anchor =
-            cbor2::from_slice(&bytes(&value["anchorCborHex"])?).map_err(|e| e.to_string())?;
-        let paths = value["proofsCborHex"]
-            .as_array()
-            .ok_or("missing QVSP paths")?
-            .iter()
-            .map(|v| bytes(v).map(ByteBuf::from))
-            .collect::<Result<_, _>>()?;
-        Ok(Self { anchor, paths })
+        crate::wire_codec::from_json_value(value.clone())
     }
     /// Always require a trusted pin, including for exclusions. All time comes from the header.
     pub fn verify(
@@ -321,15 +301,15 @@ impl AppProof {
         (height, now, root): (u64, u64, Hash256),
     ) -> Result<Vec<VerifiedAppView>, String> {
         let mut rows = BTreeMap::new();
-        for (key, bytes) in keys.iter().zip(&self.paths) {
-            let raw = match self.anchor {
-                AppAnchor::Simplex { .. } => {
-                    verify_qmdb_verifiable_state_proof_cbor(key, &root, bytes)?
+        for (key, path) in keys.iter().zip(&self.paths) {
+            let raw = match (&self.anchor, path) {
+                (AppAnchor::Simplex { .. }, AppProofPath::Qmdb(qmdb_proof)) => {
+                    qmdb_proof.verify(key, &root)?
                 }
-                AppAnchor::Standalone { .. } => {
-                    let path: V8StateProof = cbor2::from_slice(bytes).map_err(|e| e.to_string())?;
-                    verify_standalone_v8_state_proof(&path, key, &root)?.map(<[u8]>::to_vec)
+                (AppAnchor::Standalone { .. }, AppProofPath::V8(v8_proof)) => {
+                    verify_standalone_v8_state_proof(v8_proof, key, &root)?.map(<[u8]>::to_vec)
                 }
+                _ => return Err("mismatched QVSP anchor and path kind".into()),
             };
             let row = raw.as_deref().map(AppValue::decode).transpose()?;
             if let Some(v) = &row {

@@ -12,6 +12,7 @@ use rta_core::{
     },
     pq_vetkd::{TransportKeyRef, VetKdIdentityScope},
     threshold::GatewayOrder,
+    wire_codec::{AdmissionResponse, WireFormat},
 };
 
 #[test]
@@ -57,6 +58,8 @@ fn invalid_order_arguments_never_submit_a_signed_order() {
             }
             assert!(line.starts_with("POST /chain/threshold/order "));
             let mut length = None;
+            let mut content_type = None;
+            let mut accept = None;
             loop {
                 line.clear();
                 assert!(reader.read_line(&mut line).unwrap() > 0);
@@ -66,14 +69,32 @@ fn invalid_order_arguments_never_submit_a_signed_order() {
                 if let Some((key, value)) = line.split_once(':') {
                     if key.eq_ignore_ascii_case("Content-Length") {
                         length = Some(value.trim().parse::<usize>().unwrap());
+                    } else if key.eq_ignore_ascii_case("Content-Type") {
+                        content_type = Some(value.trim().to_string());
+                    } else if key.eq_ignore_ascii_case("Accept") {
+                        accept = Some(value.trim().to_string());
                     }
                 }
             }
+            assert_eq!(content_type.as_deref(), Some("application/cbor"));
+            assert_eq!(accept.as_deref(), Some("application/cbor"));
             let mut body = vec![0; length.unwrap()];
             reader.read_exact(&mut body).unwrap();
             assert_eq!(body, bytes);
             posts += 1;
-            stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"accepted\":true}").unwrap();
+            let reply = WireFormat::Cbor
+                .encode(&AdmissionResponse {
+                    accepted: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 202 Accepted\r\nContent-Type: application/cbor\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                reply.len()
+            )
+            .unwrap();
+            stream.write_all(&reply).unwrap();
         }
         posts
     });

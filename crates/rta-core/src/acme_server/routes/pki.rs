@@ -62,16 +62,24 @@ pub(in crate::acme_server) fn crl(
 
 pub(in crate::acme_server) fn consensus_key(
     stream: &mut ResponseBuf,
+    req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
-    let body = serde_json::to_vec(&shared_state.lock().unwrap().chain.fast_consensus.pk).unwrap();
-    write_http_response(stream, 200, "OK", "application/json", &[], &body);
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
+    let pk = shared_state.lock().unwrap().chain.fast_consensus.pk.clone();
+    write_wire_response(stream, fmt, 200, "OK", &[], &pk);
 }
 
 pub(in crate::acme_server) fn status(
     stream: &mut ResponseBuf,
+    req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
     let (health, height, smt_root, active, revoked, q_len, mtc_win, persisted, burned) = {
         let st = shared_state.lock().unwrap();
         let h = st.chain.p2p_cluster.query_cluster_health();
@@ -89,7 +97,7 @@ pub(in crate::acme_server) fn status(
             st.chain.cumulative_burned_uqtn,
         )
     };
-    let body = serde_json::to_vec_pretty(&json!({
+    let payload = json!({
         "version": "0.5.0-devnet-prototype",
         "blockHeight": height,
         "smtCtStateRoot": smt_root,
@@ -104,7 +112,6 @@ pub(in crate::acme_server) fn status(
         "p2pRpcAuthEnforced": true,
         "onlineP2pNodes": health.len(),
         "nodes": health,
-    }))
-    .unwrap();
-    write_http_response(stream, 200, "OK", "application/json", &[], &body);
+    });
+    write_wire_response(stream, fmt, 200, "OK", &[], &payload);
 }

@@ -1,21 +1,29 @@
 use super::*;
+use crate::light_client::{StandaloneTsaToken, TimestampTokenEnvelope};
+use crate::wire_codec::ApiError;
 
 pub(in crate::acme_server) fn lookup(
     stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
     let raw_hex = req.path.strip_prefix("/pki/tsa/timestamp/").unwrap_or("");
     let Ok(digest) = hex::decode(raw_hex.trim())
         .ok()
         .and_then(|b| <[u8; 32]>::try_from(b).ok())
         .ok_or(())
     else {
-        let body = serde_json::to_vec_pretty(&json!({
-            "error": "digestHex must be 32 bytes (64 hex chars)"
-        }))
-        .unwrap();
-        write_http_response(stream, 400, "Bad Request", "application/json", &[], &body);
+        write_wire_error(
+            stream,
+            fmt,
+            400,
+            "Bad Request",
+            &[],
+            &ApiError::new("digestHex must be 32 bytes (64 hex chars)"),
+        );
         return;
     };
     let tsa_key = crate::state_delta::tsa_digest_state_key(&digest);
@@ -31,31 +39,46 @@ pub(in crate::acme_server) fn lookup(
     let (anchor, idx_res) = match fetched {
         Ok(v) => v,
         Err(()) => {
-            let body = serde_json::to_vec_pretty(&json!({
-                "error": "TSA_DIGEST_NOT_FOUND: digest has not been timestamped on-chain"
-            }))
-            .unwrap();
-            write_http_response(stream, 404, "Not Found", "application/json", &[], &body);
+            write_wire_error(
+                stream,
+                fmt,
+                404,
+                "Not Found",
+                &[],
+                &ApiError::new("TSA_DIGEST_NOT_FOUND: digest has not been timestamped on-chain"),
+            );
             return;
         }
     };
-    let (code, reason, body) =
-        match idx_res.and_then(|idx| state_proof_json_from_index(&idx, &tsa_key)) {
-            Ok(mut token) => {
-                token["status"] = json!("anchored");
-                token["digestHex"] = json!(hex::encode(*anchor.digest));
-                token["submitter"] = json!(anchor.submitter.to_string());
-                token["anchoredHeight"] = json!(anchor.anchored_height);
-                token["anchoredTimestampUnixMs"] = json!(anchor.timestamp_unix_ms);
-                token["fastBeaconHex"] = json!(hex::encode(*anchor.fast_beacon));
-                token["latestStrongBeaconHex"] = json!(hex::encode(*anchor.latest_strong_beacon));
-                (200, "OK", token)
-            }
-            Err((409, e)) => (409, "Conflict", json!({ "error": e })),
-            Err((c, e)) => (c, "Internal Server Error", json!({ "error": e })),
-        };
-    let bytes = serde_json::to_vec_pretty(&body).unwrap();
-    write_http_response(stream, code, reason, "application/json", &[], &bytes);
+    match idx_res {
+        Ok(idx) => {
+            let env = TimestampTokenEnvelope::Standalone(StandaloneTsaToken {
+                digest: anchor.digest,
+                submitter: anchor.submitter,
+                anchored_height: anchor.anchored_height,
+                anchored_timestamp_unix_ms: anchor.timestamp_unix_ms,
+                fast_beacon: anchor.fast_beacon,
+                latest_strong_beacon: anchor.latest_strong_beacon,
+                idempotent_retry: false,
+                already_anchored: false,
+                state_proof: standalone_state_proof_from_index(&idx, &tsa_key),
+            });
+            write_wire_response(stream, fmt, 200, "OK", &[], &env);
+        }
+        Err((409, e)) => {
+            write_wire_error(stream, fmt, 409, "Conflict", &[], &ApiError::new(e));
+        }
+        Err((c, e)) => {
+            write_wire_error(
+                stream,
+                fmt,
+                c,
+                "Internal Server Error",
+                &[],
+                &ApiError::new(e),
+            );
+        }
+    }
 }
 
 pub(in crate::acme_server) fn timestamp(
@@ -63,6 +86,9 @@ pub(in crate::acme_server) fn timestamp(
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
     let mut st = shared_state.lock().unwrap();
     let (caller, payload) = match verify_acme_jws(&mut st, &req.path, &req.body, false) {
         Ok(v) => v,
@@ -87,6 +113,7 @@ pub(in crate::acme_server) fn timestamp(
     let raw_hex = p_json
         .get("digestHex")
         .or_else(|| p_json.get("digest_hex"))
+        .or_else(|| p_json.get("digest"))
         .and_then(Value::as_str)
         .unwrap_or("");
     let Ok(digest) = hex::decode(raw_hex.trim())
@@ -133,37 +160,24 @@ pub(in crate::acme_server) fn timestamp(
         };
         let nonce = st.issue_nonce();
         drop(st);
-        let mut token = match state_proof_json_from_index(&idx, &tsa_key) {
-            Ok(v) => v,
-            Err((c, e)) => {
-                let mut st = shared_state.lock().unwrap();
-                send_acme_problem(
-                    stream,
-                    &mut st,
-                    c,
-                    "urn:ietf:params:acme:error:serverInternal",
-                    &e,
-                );
-                return;
-            }
-        };
-        token["status"] = json!("anchored");
-        token["idempotentRetry"] = json!(true);
-        token["alreadyAnchored"] = json!(true);
-        token["digestHex"] = json!(hex::encode(*timestamp_anchor.digest));
-        token["submitter"] = json!(timestamp_anchor.submitter.to_string());
-        token["anchoredHeight"] = json!(timestamp_anchor.anchored_height);
-        token["anchoredTimestampUnixMs"] = json!(timestamp_anchor.timestamp_unix_ms);
-        token["fastBeaconHex"] = json!(hex::encode(*timestamp_anchor.fast_beacon));
-        token["latestStrongBeaconHex"] = json!(hex::encode(*timestamp_anchor.latest_strong_beacon));
-        let body = serde_json::to_vec_pretty(&token).unwrap();
-        write_http_response(
+        let env = TimestampTokenEnvelope::Standalone(StandaloneTsaToken {
+            digest: timestamp_anchor.digest,
+            submitter: timestamp_anchor.submitter,
+            anchored_height: timestamp_anchor.anchored_height,
+            anchored_timestamp_unix_ms: timestamp_anchor.timestamp_unix_ms,
+            fast_beacon: timestamp_anchor.fast_beacon,
+            latest_strong_beacon: timestamp_anchor.latest_strong_beacon,
+            idempotent_retry: true,
+            already_anchored: true,
+            state_proof: standalone_state_proof_from_index(&idx, &tsa_key),
+        });
+        write_wire_response(
             stream,
+            fmt,
             200,
             "OK",
-            "application/json",
             &[("Replay-Nonce", nonce)],
-            &body,
+            &env,
         );
         return;
     }
@@ -176,7 +190,6 @@ pub(in crate::acme_server) fn timestamp(
         }
     };
     let sponsor = st.resolve_sponsor(&acct);
-    // `B09` / `R2-TB-06`: `execute_fee_block` stamps the exact sealed block's `(height, timestamp_unix_ms, fast_beacon)`.
     if let Err(e) = st.chain.settle_gateway_operation(
         GATEWAY_PROPOSER_ACCOUNT,
         GatewayOperation {
@@ -238,34 +251,23 @@ pub(in crate::acme_server) fn timestamp(
     };
     let nonce = st.issue_nonce();
     drop(st);
-    let mut token = match state_proof_json_from_index(&idx, &tsa_key) {
-        Ok(v) => v,
-        Err((c, e)) => {
-            let mut st = shared_state.lock().unwrap();
-            send_acme_problem(
-                stream,
-                &mut st,
-                c,
-                "urn:ietf:params:acme:error:serverInternal",
-                &e,
-            );
-            return;
-        }
-    };
-    token["status"] = json!("anchored");
-    token["digestHex"] = json!(hex::encode(*timestamp_anchor.digest));
-    token["submitter"] = json!(timestamp_anchor.submitter.to_string());
-    token["anchoredHeight"] = json!(timestamp_anchor.anchored_height);
-    token["anchoredTimestampUnixMs"] = json!(timestamp_anchor.timestamp_unix_ms);
-    token["fastBeaconHex"] = json!(hex::encode(*timestamp_anchor.fast_beacon));
-    token["latestStrongBeaconHex"] = json!(hex::encode(*timestamp_anchor.latest_strong_beacon));
-    let body = serde_json::to_vec_pretty(&token).unwrap();
-    write_http_response(
+    let env = TimestampTokenEnvelope::Standalone(StandaloneTsaToken {
+        digest: timestamp_anchor.digest,
+        submitter: timestamp_anchor.submitter,
+        anchored_height: timestamp_anchor.anchored_height,
+        anchored_timestamp_unix_ms: timestamp_anchor.timestamp_unix_ms,
+        fast_beacon: timestamp_anchor.fast_beacon,
+        latest_strong_beacon: timestamp_anchor.latest_strong_beacon,
+        idempotent_retry: false,
+        already_anchored: false,
+        state_proof: standalone_state_proof_from_index(&idx, &tsa_key),
+    });
+    write_wire_response(
         stream,
+        fmt,
         200,
         "OK",
-        "application/json",
         &[("Replay-Nonce", nonce)],
-        &body,
+        &env,
     );
 }

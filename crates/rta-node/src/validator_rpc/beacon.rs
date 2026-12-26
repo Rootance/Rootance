@@ -4,11 +4,13 @@ use super::*;
 use rta_core::{
     block::{CanonicalSysOpEntry, CanonicalTxEntry, CanonicalTxPayload, SimplexHeader},
     chain_kernel::{Chain, SystemPrimitivePayload},
-    light_client::{SimplexBeaconProofCbor, SimplexTsaProofCbor},
-    mtc_plants::mtc_node_hash,
-    state_delta::{
-        timelock_utc_key_scoped_state_key, TimestampAnchorRecord, TimestampSource,
+    light_client::{
+        BeaconProofEnvelope, PublicTimelockKeyResponse, SimplexBeaconProofCbor,
+        SimplexStateProof, SimplexTsaProofCbor, StateProofEnvelope, TimestampTokenEnvelope,
     },
+    mtc_plants::mtc_node_hash,
+    pq_vetkd::{PackedVetKdIdentityKeyV3, VetKdIdentityScope, DEFAULT_PUBLIC_TIMELOCK_IDENTITY},
+    state_delta::{timelock_utc_key_scoped_state_key, TimestampAnchorRecord, TimestampSource},
     system_ops::SystemOp,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -82,7 +84,7 @@ struct Key {
 }
 
 impl Key {
-    fn parse(req: &SimpleHttpRequest) -> RpcResult<Self> {
+    fn parse(req: &SimpleHttpRequest, fmt: WireFormat) -> RpcResult<Self> {
         let path = &req.path;
         let positive = |raw: &str| {
             raw.parse::<u64>()
@@ -109,21 +111,20 @@ impl Key {
             let scoped = match parse_query_str(&req.query, "key_id") {
                 Some(raw) => Some(
                     parse_hex_32(raw, "key_id")
-                        .map_err(|_| Error::Missing(json!({"error":"UNKNOWN_MASTER"})))?,
+                        .map_err(|_| Error::Missing(ApiError::new("UNKNOWN_MASTER")))?,
                 ),
                 None => None,
             };
             Target::Timelock(secs, scoped)
         };
-        let cbor = wants_cbor(req);
+        let cbor = fmt == WireFormat::Cbor;
         let landmark = parse_query_u64(&req.query, "known_landmark")
             .map_err(|_| Error::Bad("invalid known_landmark"))?;
-        let portable = cbor && !matches!(target, Target::Timelock(_, _));
         Ok(Self {
             target,
             cbor,
-            landmark: landmark.filter(|_| portable),
-            omit_pks: portable && wants_omit_pks(req),
+            landmark,
+            omit_pks: wants_omit_pks(req),
         })
     }
 }
@@ -173,8 +174,8 @@ pub(super) struct ProofCache {
 enum Error {
     Bad(&'static str),
     Unavailable,
-    Missing(serde_json::Value),
-    Locked(u64, serde_json::Value),
+    Missing(ApiError),
+    Locked(u64, ApiError),
 }
 
 impl ProofCache {
@@ -193,7 +194,10 @@ impl ProofCache {
         state: &Arc<Mutex<ConsensusState>>,
         archive: Option<&ArchiveSender>,
     ) {
-        let result = Key::parse(req).and_then(|key| {
+        let Some(fmt) = negotiate_or_406(stream, req) else {
+            return;
+        };
+        let result = Key::parse(req, fmt).and_then(|key| {
             let mut key = key;
             let tip = self.tip.read().unwrap().clone();
             // Enforce the explicit key even on immutable-cache hits.
@@ -201,7 +205,7 @@ impl ProofCache {
                 if id == tip.legacy_key {
                     key.target = Target::Timelock(secs, None);
                 } else if tip.height != 0 && !tip.known_masters.contains(&id) {
-                    return Err(Error::Missing(json!({"error":"UNKNOWN_MASTER"})));
+                    return Err(Error::Missing(ApiError::new("UNKNOWN_MASTER")));
                 }
             }
             let build = || {
@@ -227,34 +231,29 @@ impl ProofCache {
                 };
                 (bytes, IMMUTABLE)
             };
-            let ct = if key.cbor {
-                "application/cbor"
-            } else {
-                "application/json"
-            };
-            write_http_response_with_cache(stream, 200, "OK", ct, Some(policy), &bytes);
+            write_http_response_with_cache(stream, 200, "OK", fmt.content_type(), Some(policy), &bytes);
             Ok(())
         });
         if let Err(err) = result {
-            let (status, reason, retry, body) = match err {
-                Error::Bad(msg) => (400, "Bad Request", None, json!({"error":msg})),
+            let (status, reason, retry, api_err) = match err {
+                Error::Bad(msg) => (400, "Bad Request", None, ApiError::new(msg)),
                 Error::Unavailable => (
                     503,
                     "Service Unavailable",
                     None,
-                    json!({"error":"finalized proof unavailable"}),
+                    ApiError::new("finalized proof unavailable"),
                 ),
                 Error::Missing(body) => (404, "Not Found", None, body),
                 Error::Locked(wait, body) => (425, "Too Early", Some(wait.to_string()), body),
             };
-            write_http_response_with_headers(
+            write_wire_with_headers(
                 stream,
+                fmt,
                 status,
                 reason,
-                "application/json",
                 Some("no-store"),
                 retry.as_deref(),
-                &serde_json::to_vec(&body).unwrap(),
+                &api_err,
             );
         }
     }
@@ -266,36 +265,107 @@ impl ProofCache {
         key: Key,
         tip: &TipBeaconBundleCache,
     ) -> RpcResult<(Vec<u8>, u64)> {
-        let prove = |k| {
-            query_archive_blocking(archive, |tx| ArchiveRequest::ProveState(k, tx))
-                .ok_or(Error::Unavailable)
+        let fmt = if key.cbor {
+            WireFormat::Cbor
+        } else {
+            WireFormat::Json
         };
-        let mut body = json!({});
+        if let Target::Timelock(t, scoped) = key.target {
+            let k = match scoped {
+                Some(kid) => timelock_utc_key_scoped_state_key(&kid, t),
+                None => timelock_utc_state_key(t),
+            };
+            let anchored = query_archive_blocking(archive, |tx| ArchiveRequest::ProveState(k, tx))
+                .ok_or(Error::Unavailable)?;
+            let entry = match &anchored.proof {
+                VerifiableStateProof::Inclusion { encoded_value, .. } => {
+                    let Ok(DecodedStateEntry::BeaconEntry(e)) =
+                        decode_state_db_entry(&k, encoded_value)
+                    else {
+                        return Err(Error::Unavailable);
+                    };
+                    Some(e)
+                }
+                VerifiableStateProof::Exclusion { .. } => None,
+            };
+            match entry {
+                Some(BeaconNamespaceEntry::PublicTimelockKey { timelock_key: tl })
+                    if tl.unlock_unix_secs == t =>
+                {
+                    let (hdr, auth) = build_simplex_header_and_auth(
+                        state,
+                        archive,
+                        anchored.anchor.height,
+                        key.landmark,
+                        key.omit_pks,
+                        true,
+                    )
+                    .filter(|(h, _)| {
+                        h.height == anchored.anchor.height
+                            && h.state_root == anchored.anchor.state_root
+                            && h.simplex_digest() == *anchored.anchor.simplex_digest
+                    })
+                    .ok_or(Error::Unavailable)?;
+                    let packed_sk: PackedVetKdIdentityKeyV3 =
+                        cbor2::from_slice(&tl.packed_sk_cbor).map_err(|_| Error::Unavailable)?;
+                    let enforced_scope =
+                        VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs: t }
+                            .canonical_scope_for_chain(&hdr.chain_id);
+                    let resp = PublicTimelockKeyResponse {
+                        status: "unlocked".to_string(),
+                        unlock_unix_secs: t,
+                        master_key_id: tl.master_key_id,
+                        extracted_height: tl.resolved_height,
+                        extracted_timestamp_unix_ms: tl.resolved_timestamp_unix_ms,
+                        mpk_digest: tl.mpk_digest,
+                        enforced_scope,
+                        identity: DEFAULT_PUBLIC_TIMELOCK_IDENTITY.to_string(),
+                        packed_sk,
+                        proof: Some(StateProofEnvelope::Simplex(SimplexStateProof {
+                            state_key: ByteArray::new(k),
+                            proof: anchored.proof.to_qmdb_proof(),
+                            target_header: hdr,
+                            auth,
+                        })),
+                    };
+                    let bytes = fmt.encode(&resp).map_err(|_| Error::Unavailable)?;
+                    return Ok((bytes, tl.resolved_height));
+                }
+                None => {
+                    let s = state.lock().unwrap().status_summary();
+                    let wait = t.saturating_sub(s.last_block_timestamp_ms / 1000);
+                    if wait > 0 {
+                        return Err(Error::Locked(
+                            wait,
+                            ApiError {
+                                error: "TIMELOCK_LOCKED".into(),
+                                status: Some("locked".into()),
+                                retry_after_secs: Some(wait),
+                                unlock_unix_secs: Some(t),
+                                bft_timestamp_unix_ms: Some(s.last_block_timestamp_ms),
+                                finalized_height: Some(s.height),
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                    return Err(Error::Missing(ApiError {
+                        error: "TIMELOCK_NOT_ARCHIVED_YET".into(),
+                        status: Some("awaiting_extraction".into()),
+                        unlock_unix_secs: Some(t),
+                        bft_timestamp_unix_ms: Some(s.last_block_timestamp_ms),
+                        finalized_height: Some(s.height),
+                        ..Default::default()
+                    }));
+                }
+                _ => return Err(Error::Unavailable),
+            }
+        }
+
         let mut anchor = None;
         let (height, kind) = match key.target {
             Target::Latest => {
                 let mut height = tip.height;
-                if !key.cbor {
-                    let proof = prove(global_state_key())?;
-                    let VerifiableStateProof::Inclusion { encoded_value, .. } = &proof.proof
-                    else {
-                        return Err(Error::Unavailable);
-                    };
-                    let Ok(DecodedStateEntry::Global(g)) =
-                        decode_state_db_entry(&global_state_key(), encoded_value)
-                    else {
-                        return Err(Error::Unavailable);
-                    };
-                    // QMDB may trail or overtake the tip loaded above. Its own
-                    // anchored height is authoritative for this JSON proof.
-                    if g.height != proof.anchor.height {
-                        return Err(Error::Unavailable);
-                    }
-                    height = g.height;
-                    body = serialize_anchored_state_proof_json(&proof);
-                    body["beacon_window_blocks"] = json!(g.beacon_window_blocks);
-                    body["beacon_window_slots"] = json!(g.beacon_window_slots);
-                } else if height == 0 {
+                if height == 0 {
                     height = state
                         .lock()
                         .unwrap()
@@ -313,7 +383,7 @@ impl ProofCache {
                         .last_storage_commit()
                         .is_none_or(|s| s.height < height)
                 {
-                    return Err(Error::Missing(json!({"error":"finalized block not found"})));
+                    return Err(Error::Missing(ApiError::new("finalized block not found")));
                 }
                 (height, "height")
             }
@@ -321,60 +391,20 @@ impl ProofCache {
                 let k = match target {
                     Target::Round(r) => beacon_round_state_key(r),
                     Target::Timestamp(d) => tsa_digest_state_key(&d),
-                    Target::Timelock(t, Some(kid)) => timelock_utc_key_scoped_state_key(&kid, t),
-                    Target::Timelock(t, None) => timelock_utc_state_key(t),
                     _ => unreachable!(),
                 };
-                let entry = if key.cbor {
-                    // The authoritative, finalized ledger already indexes the immutable records.
-                    let local = state.lock().unwrap().beacon_entry(&k);
-                    if local.is_none() && tip.height == 0 {
-                        query_archive_blocking(archive, |tx| ArchiveRequest::ReadBeacon(k, tx))
-                            .ok_or(Error::Unavailable)?
-                    } else {
-                        local
-                    }
+                let local = state.lock().unwrap().beacon_entry(&k);
+                let entry = if local.is_some() {
+                    local
                 } else {
-                    let proof = prove(k)?;
-                    body = serialize_anchored_state_proof_json(&proof);
-                    match &proof.proof {
-                        VerifiableStateProof::Inclusion { encoded_value, .. } => {
-                            let Ok(DecodedStateEntry::BeaconEntry(e)) =
-                                decode_state_db_entry(&k, encoded_value)
-                            else {
-                                return Err(Error::Unavailable);
-                            };
-                            Some(e)
-                        }
-                        _ => None,
-                    }
+                    query_archive_blocking(archive, |tx| ArchiveRequest::ReadBeacon(k, tx))
+                        .ok_or(Error::Unavailable)?
                 };
                 match (target, entry) {
                     (
                         Target::Round(r),
                         Some(BeaconNamespaceEntry::StrongBeacon { strong_beacon: b }),
-                    ) if b.round == r => {
-                        if !key.cbor {
-                            body["strong_beacon_round"] = json!(r);
-                            body["strongBeaconRound"] = json!(r);
-                            body["target_height"] = json!(b.target_height);
-                            body["resolved_height"] = json!(b.resolved_height);
-                            body["resolvedHeight"] = json!(b.resolved_height);
-                            body["resolved_timestamp_unix_ms"] =
-                                json!(b.resolved_timestamp_unix_ms);
-                            body["resolvedTimestampUnixMs"] = json!(b.resolved_timestamp_unix_ms);
-                            body["strong_beacon_hex"] = json!(hex::encode(*b.beacon_output));
-                            body["strongBeaconHex"] = json!(hex::encode(*b.beacon_output));
-                            body["contributor_count"] = json!(b.contributor_count);
-                            body["min_contributors"] = json!(b.min_contributors);
-                            body["weak"] = json!(b.weak);
-                            body["seed_set_root_hex"] = json!(hex::encode(*b.seed_set_root));
-                            body["slashed_count"] = json!(b.slashed_contributors.len());
-                            body["slashed_contributors"] = json!(b.slashed_contributors);
-                            body["sk_digest_hex"] = json!(hex::encode(*b.sk_digest));
-                        }
-                        (b.resolved_height, "round")
-                    }
+                    ) if b.round == r => (b.resolved_height, "round"),
                     (
                         Target::Timestamp(d),
                         Some(BeaconNamespaceEntry::TimestampAnchor {
@@ -385,57 +415,24 @@ impl ProofCache {
                         anchor = Some(a);
                         (height, "timestamp")
                     }
-                    (
-                        Target::Timelock(t, _),
-                        Some(BeaconNamespaceEntry::PublicTimelockKey { timelock_key: tl }),
-                    ) if tl.unlock_unix_secs == t => {
-                        let resolved = tl.resolved_height;
-                        if key.cbor {
-                            return Ok((tl.packed_sk_cbor.into_vec(), resolved));
-                        }
-                        body["status"] = json!("unlocked");
-                        body["unlock_unix_secs"] = json!(t);
-                        body["extracted_height"] = json!(tl.resolved_height);
-                        body["extracted_timestamp_unix_ms"] = json!(tl.resolved_timestamp_unix_ms);
-                        body["mpk_digest_hex"] = json!(hex::encode(*tl.mpk_digest));
-                        if let Some(kid) = tl.master_key_id {
-                            body["master_key_id"] = json!(hex::encode(*kid));
-                        }
-                        body["packed_sk_bytes"] = json!(tl.packed_sk_cbor.len());
-                        body["packed_sk_cbor_hex"] = json!(hex::encode(&tl.packed_sk_cbor));
-                        return serde_json::to_vec(&body)
-                            .map(|bytes| (bytes, resolved))
-                            .map_err(|_| Error::Unavailable);
+                    (Target::Round(_), None) => {
+                        return Err(Error::Missing(ApiError::new("strong beacon round not found")))
                     }
-                    (Target::Timelock(t, _), None) => {
-                        let s = state.lock().unwrap().status_summary();
-                        let wait = t.saturating_sub(s.last_block_timestamp_ms / 1000);
-                        let mut err = json!({
-                            "unlock_unix_secs": t, "finalized_height": s.height,
-                            "bft_timestamp_unix_ms": s.last_block_timestamp_ms,
-                        });
-                        if wait > 0 {
-                            err["status"] = json!("locked");
-                            err["error"] = json!("TIMELOCK_LOCKED");
-                            err["retry_after_secs"] = json!(wait);
-                            return Err(Error::Locked(wait, err));
-                        }
-                        err["status"] = json!("awaiting_extraction");
-                        err["error"] = json!("TIMELOCK_NOT_ARCHIVED_YET");
-                        return Err(Error::Missing(err));
+                    (Target::Timestamp(_), None) => {
+                        return Err(Error::Missing(ApiError::new("timestamp digest not anchored")))
                     }
-                    (_, None) => return Err(Error::Missing(body)),
                     _ => return Err(Error::Unavailable),
                 }
             }
         };
+
         let (hdr, auth, info) = simplex_proof_parts(
             state,
             archive,
             height,
             key.landmark,
             key.omit_pks,
-            key.cbor,
+            true,
             key.target == Target::Latest,
         )
         .ok_or(Error::Unavailable)?;
@@ -460,81 +457,34 @@ impl ProofCache {
             let (ord, entry, path) = self
                 .path(info.simplex_block, &hdr, &a)
                 .ok_or(Error::Unavailable)?;
-            if key.cbor {
-                let (tx_entry, sysop_entry) = match entry {
-                    Leaf::Tx(t) => (Some(t), None),
-                    Leaf::Op(op) => (None, Some(op)),
-                };
-                return cbor2::to_canonical_vec(&SimplexTsaProofCbor {
-                    version: 1,
-                    digest: a.digest,
-                    submitter: a.submitter,
-                    target_header: hdr,
-                    tx_ordinal: ord,
-                    tx_entry,
-                    sysop_entry,
-                    tx_inclusion_proof: path.into(),
-                    auth,
-                })
+            let (tx_entry, sysop_entry) = match entry {
+                Leaf::Tx(t) => (Some(t), None),
+                Leaf::Op(op) => (None, Some(op)),
+            };
+            let env = TimestampTokenEnvelope::Simplex(SimplexTsaProofCbor {
+                version: 1,
+                digest: a.digest,
+                submitter: a.submitter,
+                target_header: hdr,
+                tx_ordinal: ord,
+                tx_entry,
+                sysop_entry,
+                tx_inclusion_proof: path.into(),
+                auth,
+            });
+            return fmt
+                .encode(&env)
                 .map(|bytes| (bytes, height))
                 .map_err(|_| Error::Unavailable);
-            }
-            body["status"] = json!("anchored");
-            body["digestHex"] = json!(hex::encode(*a.digest));
-            body["submitter"] = json!(a.submitter.to_string());
-            body["anchoredHeight"] = json!(height);
-            body["anchoredTimestampUnixMs"] = json!(hdr.timestamp_unix_ms);
-            body["fastBeaconHex"] = json!(hex::encode(*hdr.block_entropy));
-            body["latestStrongBeaconHex"] = json!(hex::encode(*hdr.latest_strong_beacon));
-            let (prefix, raw) = match entry {
-                Leaf::Tx(t) => ("tsaTx", cbor2::to_canonical_vec(&t)),
-                Leaf::Op(op) => ("tsaSysOp", cbor2::to_canonical_vec(&op)),
-            };
-            body[format!("{prefix}Ordinal")] = json!(ord);
-            body[format!("{prefix}EntryCborHex")] =
-                json!(hex::encode(raw.map_err(|_| Error::Unavailable)?));
-            body[format!("{prefix}InclusionProofHex")] = json!(hex::encode(path));
-        } else if key.cbor {
-            return cbor2::to_canonical_vec(&SimplexBeaconProofCbor {
-                version: 1,
-                beacon_kind: kind.into(),
-                target_header: hdr,
-                auth,
-            })
-            .map(|bytes| (bytes, height))
-            .map_err(|_| Error::Unavailable);
-        } else {
-            body["beacon_kind"] = json!(kind);
-            body["beaconKind"] = json!(kind);
-            if kind != "round" {
-                body["height"] = json!(height);
-                body["timestamp_unix_ms"] = json!(hdr.timestamp_unix_ms);
-                body["timestampUnixMs"] = json!(hdr.timestamp_unix_ms);
-                body["fast_beacon_hex"] = json!(hex::encode(*hdr.block_entropy));
-                body["fastBeaconHex"] = json!(hex::encode(*hdr.block_entropy));
-                body["latest_strong_beacon_hex"] = json!(hex::encode(*hdr.latest_strong_beacon));
-                body["latestStrongBeaconHex"] = json!(hex::encode(*hdr.latest_strong_beacon));
-                body["strong_beacon_round"] = json!(hdr.latest_strong_beacon_round);
-                body["strongBeaconRound"] = json!(hdr.latest_strong_beacon_round);
-            }
-            if kind == "height" {
-                body["epoch"] = json!(hdr.epoch);
-                body["view"] = json!(hdr.view);
-                body["digest_hex"] = json!(hex::encode(info.digest.as_ref()));
-                body["certified_digest_hex"] = json!(hex::encode(info.certified_digest.as_ref()));
-                body["certificate_signers"] = json!(info.certificate_signers);
-                body["block_state_root_hex"] = json!(hex::encode(*hdr.block_state_root));
-                body["header_hash_hex"] = json!(hex::encode(*hdr.header_hash));
-                body["block_entropy_hex"] = json!(hex::encode(*hdr.block_entropy));
-                body["tx_count"] = json!(hdr.tx_count);
-                body["randao_reveal_hex"] = json!(hex::encode(*hdr.randao_reveal));
-                body["next_randao_commit_hex"] = json!(hex::encode(*hdr.next_randao_commit));
-            }
         }
-        if !attach_portable_simplex_proof_fields(&mut body, hdr, auth) {
-            return Err(Error::Unavailable);
-        }
-        serde_json::to_vec(&body)
+
+        let env = BeaconProofEnvelope::Simplex(SimplexBeaconProofCbor {
+            version: 1,
+            beacon_kind: kind.into(),
+            target_header: hdr,
+            auth,
+        });
+        fmt.encode(&env)
             .map(|bytes| (bytes, height))
             .map_err(|_| Error::Unavailable)
     }

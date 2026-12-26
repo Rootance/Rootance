@@ -3932,6 +3932,7 @@ dependencies = [
  "rand 0.10.5",
  "rta-core",
  "serde",
+ "serde_bytes",
  "serde_json",
  "zeroize",
 ]

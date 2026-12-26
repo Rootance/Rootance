@@ -390,7 +390,7 @@ pub fn sample_sparse_poly_qc(seed: &[u8; 32], domain: &[u8], weight: usize) -> P
     Poly64(c)
 }
 
-#[derive(Clone, Cbor)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct ConsensusPublicKey {
     #[cbor(key = 1)]
     pub rho: ByteArray<32>,
@@ -476,7 +476,7 @@ pub struct ConsensusSession {
 /// NOT have a FROST-style binding factor, so resistance to ROS / Wagner-style concurrent-session
 /// attacks is not established. Round 1 is bound to the full statement (purpose, height, view,
 /// root) and is single-use.
-#[derive(Clone, Debug, Cbor)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct ConsensusBlockSignature {
     #[cbor(key = 1)]
     pub block_height: u64,

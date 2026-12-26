@@ -207,7 +207,7 @@ curl -s http://127.0.0.1:18880/pki/vetkd/mpk -o /tmp/mpk.json
   --domain "lottery-draw-v1" \
   --context "round-42"
 
-# 4. Post-quantum UTC time-lock encryption (encrypt 100% offline -> wait for UTC unlock -> archive & decrypt offline)
+# 4. Post-quantum UTC time-lock encryption (encrypt 100% offline -> wait for UTC unlock -> archive & decrypt offline in pure JSON)
 UNLOCK_UTC=$(($(date +%s) + 3))
 ./target/release/rta-cli vetkd timelock-encrypt \
   --mpk /tmp/mpk.json \
@@ -221,7 +221,7 @@ sleep 4
   --mpk /tmp/mpk.json \
   --scope-timelock-utc "$UNLOCK_UTC" \
   --public-tpk \
-  --out /tmp/timelock.sk.cbor
+  --out /tmp/timelock.sk.json
 ./target/release/rta-cli vetkd timelock-decrypt --mpk /tmp/mpk.json --ct /tmp/sealed.ct.json
 
 # 5. Post-quantum Trusted Timestamp Authority ( use `--multi-host` on Simplex clusters, `tsa-get` to fetch existing tokens)
@@ -253,7 +253,7 @@ sleep 4
 | [`crates/rta-core/src/beacon_pke.rs`](../crates/rta-core/src/beacon_pke.rs) | Batch ephemeral RLWE-PKE with 4,720-byte ciphertexts, a single reveal round, committed share verification and a conditional honest-decoding bound |
 | [`crates/rta-core/src/pq_vetkd.rs`](../crates/rta-core/src/pq_vetkd.rs) | `derive_public_transport_keypair` (`tpk_pub`), `VetKdIdentityScope::{TimeLockUnixSec, BeaconRound}`, `Purpose::UtcLong` 30-year tiered pulses, and `26,880 B` 20-bit `PackedVetKdIdentityKeyV3` |
 | [`crates/rta-core/src/state_delta.rs`](../crates/rta-core/src/state_delta.rs) | `NS_GLOBAL` (`GlobalEconomicsState` optional key 38 `frozen_beacon` and key 39 `seeded_beacon_round` `(batch_id, round)`), `NS_BEACON_BUF` (`0x10`, pruned on resolution), `NS_BEACON` (`0x11`: `StrongBeaconRecord`, `BeaconPkBatchRecord` `"EBATCH|"`, legacy & key-scoped `"TL2|"` `PublicTimelockKeyRecord`, `TimestampAnchorRecord`), and `NS_VETKD_KEY` (`0x12`/`0x13`/`0x14`) |
-| [`crates/rta-core/src/light_client.rs`](../crates/rta-core/src/light_client.rs) | Standalone offline verifiers `verify_randomness_beacon_proof_json`, `verify_timestamp_token_json`, `verify_vetkd_directory_json`, and `verify_vetkd_master_json` |
+| [`crates/rta-core/src/light_client.rs`](../crates/rta-core/src/light_client.rs) | Standalone dual-format (`WireFormat::Json` / `WireFormat::Cbor`) offline verifiers `verify_randomness_beacon_proof_wire`, `verify_timestamp_token_wire`, `verify_vetkd_master_wire`, and `verify_app_master_wire` |
 
 ---
 

@@ -445,9 +445,9 @@ curl -s http://127.0.0.1:18880/pki/root-crl.pem -o root-crl.pem
 ./target/ci/rta-cli vetkd extract-key \
   --key ./alice.json \
   --suffix "vault-2026" \
-  --out ./alice_vault.sk.cbor
+  --out ./alice_vault.sk.json
 ./target/ci/rta-cli vetkd decrypt \
-  --sk-id ./alice_vault.sk.cbor \
+  --sk-id ./alice_vault.sk.json \
   --ct ./vault.ct.json
 
 # 2b. 或使用单命令便捷一步派生解密：
@@ -466,7 +466,7 @@ sleep 3
   --key ./alice.json \
   --scope-timelock-utc "$UNLOCK_UTC" \
   --public-tpk \
-  --out ./timelock.sk.cbor
+  --out ./timelock.sk.json
 ./target/ci/rta-cli vetkd timelock-decrypt --ct ./timelock.ct.json
 
 # 4. 后量子随机信标与可信时间戳服务（PQ TSA）：
@@ -507,7 +507,7 @@ sleep 3
 
 ## 6. `rta-cli` 命令行与 Passkey 账户手册
 
-全局参数：`--url <URL>`（默认 `http://127.0.0.1:18880`）。所有私钥文件在 Unix 系统上以 `0600` 权限原子写入，并内含 RFC 9052 / RFC 9964 标准 `COSE_Key` CBOR 十六进制编码。
+全局参数：`--url <URL>`（默认 `http://127.0.0.1:18880`）与 `--format <json|cbor>`（兼容 `RTA_FORMAT` 环境变量与 `--json` / `--cbor` 别名；面向人机交互默认为 `json`，并自动拒绝 `--format` 与 `.json`/`.cbor` 文件扩展名冲突的混用调用）。所有私钥文件在 Unix 系统上以 `0600` 权限按同构 JSON 或 CBOR 原子写入。
 
 | 命令                  | 用途                                               | 关键参数                                                                                             |
 | :-------------------- | :------------------------------------------------- | :--------------------------------------------------------------------------------------------------- |
@@ -586,9 +586,9 @@ sleep 3
 
 ### 核验门限订单状态
 
-使用 `rta-cli threshold order --cbor-file order.cbor --url URL` 提交签名订单。CLI 在联系网关前检查所有参数。提交命令接受一个订单文件和一个可选 URL。请在 `threshold status` 中使用 `--aggregate-out`、`--delivery-out` 和核验参数。
+使用 `rta-cli threshold order --file order.json --url URL`（或 `--format cbor` 搭配 `--cbor-file order.cbor`）提交签名订单。CLI 在联系网关前检查所有参数。提交命令接受一个订单文件和一个可选 URL。请在 `threshold status` 中使用 `--aggregate-out`、`--delivery-out` 和核验参数。
 
-用 `rta-cli threshold status --call-id 1 --url URL --chain-id CHAIN --validator-keys keys.json` 核验指定高度的包含证明。固定本地信任的验证者公钥十六进制 JSON 数组，并在 CLI 同目录安装相同版本的 `rta-validator`。省略密钥列表时输出标明未核验。历史证明不能证明状态仍是最新。部署验证者通过 `QTN_VALIDATOR_SEED` 传入种子。`--key-seed` 只供 `--dev` 使用。
+用 `rta-cli threshold status --call-id 1 --url URL --chain-id CHAIN --validator-keys keys.json` 核验指定高度的包含证明。固定本地信任的验证者公钥列表（JSON 或 CBOR），零依赖 `rta-cli` 直接在进程内离线核验终局证明（`Landmark`、`Stark` 或 `Mldsa65`）与 QMDB 状态证明，无需额外部署 `rta-validator`。省略密钥列表时输出标明未核验。历史证明不能证明状态仍是最新。部署验证者通过 `QTN_VALIDATOR_SEED` 传入种子。`--key-seed` 只供 `--dev` 使用。
 
 ## 使用注册主钥提取 PQ-vetKD 密钥
 
@@ -602,7 +602,7 @@ sleep 3
 
 在已显式启用的隔离链上，RA 用 `rta-cli ov-ev create-claims` 建表，再以 `claim-prepare` 准备待联署文件。企业用 `claim-inspect` 核对声明和交易 ID，通过 `claim-cosign` 联署。提交并终局后，以同一头的组织和准入证明运行 `claim-verify`。最后用 `request-cert` 提交 CSR 对应的签名订单。详见[命令示例](../crates/rta-cli/README.md#organization-test-orders)和[授权要求](qvsp-reference.zh-CN.md#组织认证与证书签发)。
 
-用 `threshold status --delivery-out delivery.json` 保存已核验的交付证明。换届后，`vetkd recover-key --delivery delivery.json` 按回执里的执行届次恢复。两步都要提供 `--validator-keys`、`--chain-id` 和 `--call-id`，并安装同版本的本地 `rta-validator`。精确秒 UTC 加密也应传入 `--master-record`，以便在写盘前检查有效范围。
+用 `threshold status --delivery-out delivery.json`（或 `--format cbor` 下的 `delivery.cbor`）保存已核验的交付证明。换届后，`vetkd recover-key --delivery delivery.json` 直接在 `rta-cli` 进程内按回执里的执行届次离线核验并恢复。两步都要提供 `--validator-keys`、`--chain-id` 和 `--call-id`。精确秒 UTC 加密也应传入 `--master-record`，以便在写盘前检查有效范围。
 
 使用加密时的原始认证主公钥。对私密作用域，妥善保存 `vetkd keygen-tpk` 生成的传输私钥，只提交对应公钥。启用相应策略后，也可先用 `vetkd register-tpk --key <f> --tpk <tpk.cbor> [--periods 1..12]`（每期 30 天）把公钥登记上链。交易终局后，以输出的句柄 `--tpk-id <hex>` 发起提取。单机 `extract-key` 和 `derive` 还需结构化作用域及对应的 `--tsk <tsk.cbor>`。`vetkd reserve-use --key <f> --master-key-id <hex> [--periods 1..36] [--from-recovery]` 为该主钥下的下一次私密提取预留一个含 5 次尝试的槽位，限额见 [API 参考](api-reference.md)。Simplex 网关接受 `vetkd request-key` 签署的交易。公共 UTC 时间锁使用 `--scope-timelock-utc` 和 `--public-tpk`。交付后，`timelock-decrypt` 按信封中的主钥和 UTC 秒获取公开密钥。[完整命令与证明校验](pq-vetkd.zh-CN.md)
 

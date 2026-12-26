@@ -206,7 +206,7 @@ curl -s http://127.0.0.1:18880/pki/vetkd/mpk -o /tmp/mpk.json
   --domain "lottery-draw-v1" \
   --context "round-42"
 
-# 4. 后量子公共 UTC 时间锁（100% 离线指向未来时间戳加密 -> 到点提取归档 -> 免私钥离线解密）
+# 4. 后量子公共 UTC 时间锁（100% 离线指向未来时间戳加密 -> 到点提取归档 -> 免私钥离线解密，全程统一 JSON 格式）
 UNLOCK_UTC=$(($(date +%s) + 3))
 ./target/release/rta-cli vetkd timelock-encrypt \
   --mpk /tmp/mpk.json \
@@ -220,7 +220,7 @@ sleep 4
   --mpk /tmp/mpk.json \
   --scope-timelock-utc "$UNLOCK_UTC" \
   --public-tpk \
-  --out /tmp/timelock.sk.cbor
+  --out /tmp/timelock.sk.json
 ./target/release/rta-cli vetkd timelock-decrypt --mpk /tmp/mpk.json --ct /tmp/sealed.ct.json
 
 # 5. 后量子可信时间戳服务 PQ TSA（多机 Simplex 集群加 `--multi-host`，`tsa-get` 可重查已锚定令牌）
@@ -252,7 +252,7 @@ sleep 4
 | [`crates/rta-core/src/beacon_pke.rs`](../crates/rta-core/src/beacon_pke.rs) | 批次一次性 RLWE-PKE，4,720 字节密文，一轮揭示；核验已承诺份额及诚实解码的条件误差界 |
 | [`crates/rta-core/src/pq_vetkd.rs`](../crates/rta-core/src/pq_vetkd.rs) | 确定性公开传输密钥对 `derive_public_transport_keypair`（`tpk_pub`）、`VetKdIdentityScope::{TimeLockUnixSec, BeaconRound}`、`Purpose::UtcLong` 30 年分层时间锁与 `26,880 B` 20-bit `PackedVetKdIdentityKeyV3` |
 | [`crates/rta-core/src/state_delta.rs`](../crates/rta-core/src/state_delta.rs) | `NS_GLOBAL`（`GlobalEconomicsState` 可选键 38 `frozen_beacon` 与键 39 `seeded_beacon_round` `(batch_id, round)`）、`NS_BEACON_BUF`（`0x10`，结算同块清理）、`NS_BEACON`（`0x11`：`StrongBeaconRecord`、`"EBATCH|"` `BeaconPkBatchRecord`、旧版及按主密钥隔离的 `"TL2|"` `PublicTimelockKeyRecord`、`TimestampAnchorRecord`）与 `NS_VETKD_KEY`（`0x12`/`0x13`/`0x14`） |
-| [`crates/rta-core/src/light_client.rs`](../crates/rta-core/src/light_client.rs) | 零依赖离线验证函数 `verify_randomness_beacon_proof_json`、`verify_timestamp_token_json`、`verify_vetkd_directory_json` 与 `verify_vetkd_master_json` |
+| [`crates/rta-core/src/light_client.rs`](../crates/rta-core/src/light_client.rs) | 零依赖同构双格式（`WireFormat::Json` / `WireFormat::Cbor`）离线验证函数 `verify_randomness_beacon_proof_wire`、`verify_timestamp_token_wire`、`verify_vetkd_master_wire` 与 `verify_app_master_wire` |
 
 ---
 

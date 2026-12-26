@@ -208,6 +208,115 @@ pub(super) fn wants_cbor(req: &HttpRequest) -> bool {
             .is_some_and(|a| a.contains("application/cbor"))
 }
 
+pub(super) fn negotiate_wire(req: &HttpRequest) -> Result<crate::wire_codec::WireFormat, String> {
+    crate::wire_codec::WireFormat::negotiate_http(
+        &req.method,
+        req.query.get("format").map(String::as_str),
+        req.headers.get("accept").map(String::as_str),
+        req.headers.get("content-type").map(String::as_str),
+    )
+}
+
+pub(super) fn negotiate_or_406(
+    stream: &mut impl Write,
+    req: &HttpRequest,
+) -> Option<crate::wire_codec::WireFormat> {
+    match negotiate_wire(req) {
+        Ok(fmt) => Some(fmt),
+        Err(msg) => {
+            let err = crate::wire_codec::ApiError::new(msg);
+            let bytes = crate::wire_codec::WireFormat::Json
+                .encode_pretty(&err)
+                .unwrap_or_default();
+            write_http_response(
+                stream,
+                406,
+                "Not Acceptable",
+                "application/json",
+                &[("Vary", "Accept".to_string())],
+                &bytes,
+            );
+            None
+        }
+    }
+}
+
+pub(super) fn request_wire_or_415(
+    stream: &mut impl Write,
+    req: &HttpRequest,
+    err_fmt: crate::wire_codec::WireFormat,
+) -> Option<crate::wire_codec::WireFormat> {
+    let ct = req
+        .headers
+        .get("content-type")
+        .map(String::as_str)
+        .unwrap_or("");
+    match crate::wire_codec::WireFormat::from_content_type(ct) {
+        Ok(fmt) => Some(fmt),
+        Err(msg) => {
+            write_wire_error(
+                stream,
+                err_fmt,
+                415,
+                "Unsupported Media Type",
+                &[],
+                &crate::wire_codec::ApiError::new(msg),
+            );
+            None
+        }
+    }
+}
+
+pub(super) fn write_wire_response<T: serde::Serialize>(
+    stream: &mut impl Write,
+    fmt: crate::wire_codec::WireFormat,
+    status_code: u16,
+    status_text: &str,
+    extra_headers: &[(&str, String)],
+    value: &T,
+) {
+    let mut hdrs = Vec::with_capacity(extra_headers.len() + 1);
+    hdrs.extend_from_slice(extra_headers);
+    if !hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("Vary")) {
+        hdrs.push(("Vary", "Accept".to_string()));
+    }
+    match fmt.encode_pretty(value) {
+        Ok(body) => {
+            write_http_response(
+                stream,
+                status_code,
+                status_text,
+                fmt.content_type(),
+                &hdrs,
+                &body,
+            );
+        }
+        Err(e) => {
+            let fallback = crate::wire_codec::ApiError::new(e);
+            let body = fmt.encode_pretty(&fallback).unwrap_or_default();
+            write_http_response(
+                stream,
+                500,
+                "Internal Server Error",
+                fmt.content_type(),
+                &hdrs,
+                &body,
+            );
+        }
+    }
+}
+
+pub(super) fn write_wire_error(
+    stream: &mut impl Write,
+    fmt: crate::wire_codec::WireFormat,
+    status_code: u16,
+    status_text: &str,
+    extra_headers: &[(&str, String)],
+    err: &crate::wire_codec::ApiError,
+) {
+    write_wire_response(stream, fmt, status_code, status_text, extra_headers, err);
+}
+
 /// A complete response held in memory until its handler has returned and dropped the gateway
 /// lock. Handlers never touch the socket, so a client that stops reading only blocks itself.
 #[derive(Default)]
