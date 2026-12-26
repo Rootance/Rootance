@@ -1168,6 +1168,16 @@ pub fn start_gateway_with_config(
             .max(min_next_root_bundle_id)
             .max(snap.mtc_window_id.saturating_add(16));
     } else {
+        if let Some(target) = config.target_gas_per_window {
+            if target == 0
+                || target
+                    .checked_mul(crate::chain_kernel::GAS_OVERHANG_BUFFER_WINDOWS)
+                    .is_none()
+            {
+                return Err("invalid target_gas_per_window".into());
+            }
+            chain.gas_rate.target_gas_per_window = target;
+        }
         // The slot window is committed in GLOBAL. Set the wall-slot default only
         // at fresh genesis so a restart never changes the committed cadence.
         chain.beacon_window_slots = crate::chain_kernel::DEFAULT_STRONG_BEACON_WINDOW_SLOTS;

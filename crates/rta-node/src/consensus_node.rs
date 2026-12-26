@@ -1076,8 +1076,8 @@ pub(crate) struct ProposalPoolCleanup {
 pub(crate) struct PendingProposal {
     parent_digest: Sha256Digest,
     proposer_account: AccountId,
-    accepted_txs: Vec<SignedPasskeyTx>,
-    prepared: PreparedSimplexBlock,
+    pub(crate) accepted_txs: Vec<SignedPasskeyTx>,
+    pub(crate) prepared: PreparedSimplexBlock,
     pub(crate) cleanup: ProposalPoolCleanup,
 }
 
@@ -1195,6 +1195,14 @@ pub struct ConsensusState {
     finality_waiters: Vec<(usize, oneshot::Sender<FinalizedSimplexEntry>)>,
     /// Latest four-pillar storage commit summary (when durable storage is attached).
     last_storage_commit: Option<StorageCommitSummary>,
+    /// Finalized `(height, app_rows, stake_rows)` deltas not yet durably acknowledged by
+    /// [`Self::set_last_storage_commit`], bridging the async window between consensus finalization
+    /// and QMDB `StateDb::commit()` in paged mode.
+    pub(super) inflight_paged_commits: VecDeque<(
+        u64,
+        BTreeMap<[u8; 32], Option<rta_core::qvsp::AppValue>>,
+        BTreeMap<rta_core::stake::StakeKey, Option<rta_core::stake::StakeRow>>,
+    )>,
     upgrade_halt: Option<fn(u64)>,
     /// When `true` (storage-backed consensus node), synchronous `verify_standalone_block`
     /// MUST reject any un-preverified block instead of silently hashing standalone V8 roots.
@@ -1379,6 +1387,7 @@ impl ConsensusState {
             equivocations: Vec::new(),
             finality_waiters: Vec::new(),
             last_storage_commit: None,
+            inflight_paged_commits: VecDeque::new(),
             upgrade_halt: None,
             require_external_commitments: false,
             randao_master_seed,
@@ -1849,6 +1858,8 @@ impl ConsensusState {
 
     /// Records the latest four-pillar storage commit summary.
     pub fn set_last_storage_commit(&mut self, summary: StorageCommitSummary) {
+        self.inflight_paged_commits
+            .retain(|(h, _, _)| *h > summary.height);
         self.last_storage_commit = Some(summary);
     }
     /// Installed only by the live validator. A speculative batch, failed
@@ -1945,6 +1956,7 @@ impl ConsensusState {
             self.emergency_mempool_revision = self.emergency_mempool_revision.wrapping_add(1);
         }
         *self.auth_snapshot.write().unwrap() = next_auth;
+        self.inflight_paged_commits.clear();
         self.canonical_chain = restored_chain;
         self.publish_beacon_tip();
     }

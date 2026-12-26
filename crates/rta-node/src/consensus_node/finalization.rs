@@ -765,6 +765,19 @@ impl ConsensusState {
                     .ledger_block
                     .to_summary(format!("simplex-e{epoch}-v{view}")),
             );
+            if self.canonical_chain.is_paged_mode()
+                && (!cached.state_delta.app_rows.is_empty()
+                    || !cached.state_delta.stake_rows.is_empty())
+            {
+                if self.inflight_paged_commits.len() >= 256 {
+                    self.inflight_paged_commits.pop_front();
+                }
+                self.inflight_paged_commits.push_back((
+                    cached.ledger_block.height,
+                    cached.state_delta.app_rows.clone(),
+                    cached.state_delta.stake_rows.clone(),
+                ));
+            }
             self.canonical_chain
                 .commit_finalized_state_delta(&cached.state_delta, header_hash, summary)
                 .ok()?;

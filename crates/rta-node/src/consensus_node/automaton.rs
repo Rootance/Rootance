@@ -295,7 +295,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
         }
     }
 
-    pub(super) async fn speculative_prepare_on_store(
+    pub(crate) async fn speculative_prepare_on_store(
         &self,
         parent_digest: [u8; 32],
         height: u64,
@@ -435,7 +435,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
 
     /// Verifies `block` against speculative `StorageEngine` commitments (when storage is
     /// attached) and registers its `MerkleizedBatch` so `Reporter::report` commits with zero re-hashing.
-    pub(super) async fn preverify_block_with_storage(
+    pub(crate) async fn preverify_block_with_storage(
         &self,
         block: &SimplexBlock,
     ) -> Result<Sha256Digest, String> {
@@ -467,6 +467,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
 
         let archive_tx = self.archive.as_ref()?;
         let (
+            tip_height_at_plan,
             mut plan,
             mut app_map,
             mut stake_map,
@@ -501,27 +502,23 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
             for (k, raw_opt) in app_part {
                 let decoded = match raw_opt {
                     Some(raw) => match decode_state_db_entry(k, raw).ok()? {
-                        DecodedStateEntry::App(v) => {
-                            cold_fetched_apps.push((*k, v.clone()));
-                            Some(v)
-                        }
+                        DecodedStateEntry::App(v) => Some(v),
                         _ => None,
                     },
                     None => None,
                 };
+                cold_fetched_apps.push((*k, decoded.clone()));
                 app_map.insert(*k, decoded);
             }
             for ((sk, _), (_, raw_opt)) in missing_stakes.iter().zip(stake_part) {
                 let decoded = match raw_opt {
                     Some(raw) => match decode_state_db_entry(&sk.state_key(), raw).ok()? {
-                        DecodedStateEntry::Stake(r) => {
-                            cold_fetched_stakes.push((*sk, r.clone()));
-                            Some(r)
-                        }
+                        DecodedStateEntry::Stake(r) => Some(r),
                         _ => None,
                     },
                     None => None,
                 };
+                cold_fetched_stakes.push((*sk, decoded.clone()));
                 stake_map.insert(*sk, decoded);
             }
         }
@@ -544,7 +541,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
             }
             let (hits, misses) = {
                 let mut st = self.state.lock().unwrap();
-                st.resolve_paged_prefetch_round2_keys(parent_digest, &extra_apps)
+                st.resolve_paged_prefetch_round2_keys(parent_digest, &extra_apps)?
             };
             app_map.extend(hits);
             if !misses.is_empty() {
@@ -555,14 +552,12 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
                 for (k, raw_opt) in fetched {
                     let decoded = match raw_opt {
                         Some(raw) => match decode_state_db_entry(&k, &raw).ok()? {
-                            DecodedStateEntry::App(v) => {
-                                cold_fetched_apps.push((k, v.clone()));
-                                Some(v)
-                            }
+                            DecodedStateEntry::App(v) => Some(v),
                             _ => None,
                         },
                         None => None,
                     };
+                    cold_fetched_apps.push((k, decoded.clone()));
                     app_map.insert(k, decoded);
                 }
             }
@@ -570,7 +565,11 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
 
         if !cold_fetched_apps.is_empty() || !cold_fetched_stakes.is_empty() {
             let mut st = self.state.lock().unwrap();
-            st.warm_paged_cache_from_prefetched(&cold_fetched_apps, &cold_fetched_stakes);
+            st.warm_paged_cache_from_prefetched(
+                tip_height_at_plan,
+                &cold_fetched_apps,
+                &cold_fetched_stakes,
+            );
         }
 
         Some(BlockPrefetchContext {

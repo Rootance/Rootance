@@ -710,6 +710,7 @@ pub struct PrefetchedBacking<K, V> {
     total_len: usize,
     strict_audit: bool,
     panic_on_miss: bool,
+    missed_count: std::sync::atomic::AtomicUsize,
     missed_keys: std::sync::Mutex<Vec<K>>,
 }
 
@@ -725,6 +726,9 @@ impl<K: Clone, V: Clone> Clone for PrefetchedBacking<K, V> {
             total_len: self.total_len,
             strict_audit: self.strict_audit,
             panic_on_miss: self.panic_on_miss,
+            missed_count: std::sync::atomic::AtomicUsize::new(
+                self.missed_count.load(std::sync::atomic::Ordering::Relaxed),
+            ),
             missed_keys: std::sync::Mutex::new(missed),
         }
     }
@@ -742,6 +746,7 @@ impl<K: Ord + Clone + core::fmt::Debug, V> PrefetchedBacking<K, V> {
             total_len,
             strict_audit,
             panic_on_miss,
+            missed_count: std::sync::atomic::AtomicUsize::new(0),
             missed_keys: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -758,6 +763,11 @@ impl<K: Ord + Clone + core::fmt::Debug, V> PrefetchedBacking<K, V> {
 
     pub fn prefetched_key_count(&self) -> usize {
         self.entries.len()
+    }
+
+    #[inline]
+    pub fn missed_count(&self) -> usize {
+        self.missed_count.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn missed_keys(&self) -> Vec<K> {
@@ -777,6 +787,8 @@ impl<K: Ord + Clone + core::fmt::Debug, V> PrefetchedBacking<K, V> {
             Some(opt) => opt.as_ref(),
             None => {
                 if self.strict_audit {
+                    self.missed_count
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if let Ok(mut guard) = self.missed_keys.lock() {
                         let owned = key.to_owned();
                         if !guard.contains(&owned) {
@@ -803,10 +815,14 @@ impl<K: Ord + Clone + core::fmt::Debug, V> PrefetchedBacking<K, V> {
         match self.entries.get(key) {
             Some(opt) => opt.as_ref(),
             None => {
-                assert!(
-                    !(self.strict_audit && self.panic_on_miss),
-                    "PREFETCH_KEY_MISS: unprefetched borrowed key accessed during OverlayMap execution"
-                );
+                if self.strict_audit {
+                    self.missed_count
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    assert!(
+                        !self.panic_on_miss,
+                        "PREFETCH_KEY_MISS: unprefetched borrowed key accessed during OverlayMap execution"
+                    );
+                }
                 None
             }
         }
@@ -828,6 +844,8 @@ impl<'a, K: Ord + Clone, V> OverlayBacking<'a, K, V> {
                 Some(opt) => opt.as_ref(),
                 None => {
                     if p.strict_audit {
+                        p.missed_count
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if let Ok(mut guard) = p.missed_keys.lock() {
                             if !guard.contains(key) {
                                 guard.push(key.clone());
@@ -856,6 +874,8 @@ impl<'a, K: Ord + Clone, V> OverlayBacking<'a, K, V> {
                 Some(opt) => opt.as_ref(),
                 None => {
                     if p.strict_audit {
+                        p.missed_count
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         assert!(
                             !p.panic_on_miss,
                             "PREFETCH_KEY_MISS: unprefetched borrowed key accessed during OverlayMap execution"

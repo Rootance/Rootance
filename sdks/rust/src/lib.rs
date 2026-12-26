@@ -566,16 +566,33 @@ impl LocalClient<'_> {
         }
         Ok((views, attempts))
     }
+    /// Fetches a complete, self-contained proof (`validator_pks` included, no landmark elision)
+    /// suitable for offline archiving or forwarding to verifiers without local session caches.
     pub fn proof(&self, query: &AppQuery, cbor: bool) -> Result<Vec<u8>, String> {
-        self.proof_at(query, 0, cbor)
+        self.exchange(&query.path()?, None, cbor)
     }
-    fn proof_at(&self, query: &AppQuery, min_height: u64, cbor: bool) -> Result<Vec<u8>, String> {
+
+    /// Fetches a complete, self-contained batch proof suitable for standalone offline verification.
+    pub fn proofs(&self, queries: &[AppQuery], cbor: bool) -> Result<Vec<u8>, String> {
+        self.exchange(&AppQuery::batch_path(queries)?, None, cbor)
+    }
+
+    /// Fetches a compact session-decorated proof (`?omit_pks=1` and/or `known_landmark=<id>` when
+    /// configured in [`Self::trust`]) for immediate verification against `self.trust`.
+    pub fn proof_compact(
+        &self,
+        query: &AppQuery,
+        min_height: u64,
+        cbor: bool,
+    ) -> Result<Vec<u8>, String> {
         let path = self.decorate_app_path(&query.path()?, min_height);
         self.exchange(&path, None, cbor)
     }
+
     pub fn read(&self, query: &AppQuery, min_height: u64) -> Result<VerifiedAppView, String> {
         let proof: AppProof =
-            cbor2::from_slice(&self.proof_at(query, min_height, true)?).map_err(|e| e.to_string())?;
+            cbor2::from_slice(&self.proof_compact(query, min_height, true)?)
+                .map_err(|e| e.to_string())?;
         let view = self
             .verify_proof_batch_cached(&proof, std::slice::from_ref(query))?
             .pop()
@@ -728,5 +745,75 @@ mod tests {
             .unwrap();
         let result = exchange_over_stream(&mut conn, addr, "/chain/tx", Some(b"tx"), true);
         assert!(matches!(result, Err(HttpAttemptError::Fatal(_))));
+    }
+
+    #[test]
+    fn proof_exports_standalone_path_while_proof_compact_decorates() {
+        let dummy_pks = [[0x11u8; PK_BYTES]];
+        let mut lms = BTreeMap::new();
+        lms.insert(
+            3,
+            TrustedLandmarkAnchor {
+                chain_id: "qtn-test".into(),
+                landmark_id: 3,
+                tree_size: 64,
+                post_header_log_root: ByteArray::new([0x22; 32]),
+            },
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = LocalClient {
+            addr,
+            chain_id: "qtn-test",
+            trust: SimplexVerifierTrust {
+                cached_validator_pks: Some(&dummy_pks),
+                trusted_landmarks: Some(&lms),
+                ..Default::default()
+            },
+        };
+        let query = AppQuery {
+            owner: NamespaceOwner::gov(),
+            slug: "config".into(),
+            key: None,
+        };
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut seen_paths = Vec::new();
+            let mut buf = [0u8; 1024];
+            for _ in 0..2 {
+                let mut head = Vec::new();
+                loop {
+                    let n = s.read(&mut buf).unwrap();
+                    assert!(n > 0);
+                    head.extend_from_slice(&buf[..n]);
+                    if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let first_line = String::from_utf8_lossy(&head)
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .to_string();
+                seen_paths.push(first_line);
+                s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/cbor\r\nContent-Length: 1\r\nConnection: keep-alive\r\n\r\n\xa0",
+                )
+                .unwrap();
+            }
+            seen_paths
+        });
+
+        let _ = client.proof(&query, true).unwrap();
+        let _ = client.proof_compact(&query, 50, true).unwrap();
+        let seen = srv.join().unwrap();
+        assert_eq!(
+            seen[0],
+            "GET /chain/app/collection/sys:gov/config/proof HTTP/1.1"
+        );
+        assert_eq!(
+            seen[1],
+            "GET /chain/app/collection/sys:gov/config/proof?omit_pks=1&known_landmark=3 HTTP/1.1"
+        );
     }
 }

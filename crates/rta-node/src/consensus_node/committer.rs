@@ -370,7 +370,89 @@ async fn persist_pending_boundaries<E: StorageContext + Spawner + Supervisor, S:
     }
 }
 
-/// Genesis time that selects the landmark boundary rule.
+/// Services any newly arrived non-root-mutating high-priority speculative consensus requests
+/// (`SpeculativePrepare`, `SpeculativeRegister`, `SyncPendingBlocks`, `SpeculativeDiscard`)
+/// between 4-key batch proof chunks so large proof batches never stall live Simplex voting.
+async fn yield_to_non_committing_priority_requests<
+    E: StorageContext + Spawner + Supervisor,
+    S: Strategy,
+>(
+    store: &mut StorageEngine<E, S>,
+    rx: &mut futures::channel::mpsc::UnboundedReceiver<ArchiveRequest>,
+    priority_queue: &mut VecDeque<ArchiveRequest>,
+    mtc_publish_queue: &mut VecDeque<ArchiveRequest>,
+    read_queue: &mut VecDeque<ArchiveRequest>,
+    closed: &mut bool,
+    route: impl Fn(
+        ArchiveRequest,
+        &mut VecDeque<ArchiveRequest>,
+        &mut VecDeque<ArchiveRequest>,
+        &mut VecDeque<ArchiveRequest>,
+    ),
+) -> Result<(), String> {
+    loop {
+        match rx.try_recv() {
+            Ok(r) => route(r, priority_queue, mtc_publish_queue, read_queue),
+            Err(futures::channel::mpsc::TryRecvError::Closed) => {
+                *closed = true;
+                break;
+            }
+            Err(futures::channel::mpsc::TryRecvError::Empty) => break,
+        }
+    }
+    while matches!(
+        priority_queue.front(),
+        Some(
+            ArchiveRequest::SpeculativePrepare { .. }
+                | ArchiveRequest::SpeculativeRegister { .. }
+                | ArchiveRequest::SyncPendingBlocks(_)
+                | ArchiveRequest::SpeculativeDiscard(_)
+        )
+    ) {
+        match priority_queue.pop_front().unwrap() {
+            ArchiveRequest::SpeculativePrepare {
+                parent_digest,
+                height,
+                delta,
+                reply: prep_reply,
+            } => {
+                let res = store
+                    .prepare_speculative_block(parent_digest, height, &delta)
+                    .await;
+                let failure = fatal(store, &res);
+                prep_reply.send_lossy(res);
+                failure?;
+            }
+            ArchiveRequest::SpeculativeRegister {
+                prep_token,
+                simplex_digest,
+                header_hash,
+                height,
+                encoded_block,
+            } => {
+                let _ = store.register_speculative_block(prep_token, simplex_digest, header_hash);
+                if let Some(encoded) = encoded_block {
+                    store
+                        .append_pending_block(height, simplex_digest, encoded)
+                        .await?;
+                }
+            }
+            ArchiveRequest::SyncPendingBlocks(sync_reply) => {
+                let res = store.sync_pending_blocks().await;
+                let failure = fatal(store, &res);
+                sync_reply.send_lossy(res);
+                failure?;
+            }
+            ArchiveRequest::SpeculativeDiscard(prep_token) => {
+                let _ = store.discard_prepared_batch(prep_token);
+            }
+            _ => unreachable!(),
+        }
+    }
+    Ok(())
+}
+
+///Genesis time that selects the landmark boundary rule.
 async fn landmark_genesis_ms<E: StorageContext + Spawner + Supervisor, S: Strategy>(
     store: &StorageEngine<E, S>,
 ) -> Result<u64, String> {
@@ -965,85 +1047,18 @@ where
                     let mut ok = true;
                     for (ci, chunk) in keys.chunks(4).enumerate() {
                         if ci > 0 {
-                            loop {
-                                match rx.try_recv() {
-                                    Ok(r) => route(
-                                        r,
-                                        &mut priority_queue,
-                                        &mut mtc_publish_queue,
-                                        &mut read_queue,
-                                    ),
-                                    Err(futures::channel::mpsc::TryRecvError::Closed) => {
-                                        closed = true;
-                                        break;
-                                    }
-                                    Err(futures::channel::mpsc::TryRecvError::Empty) => break,
-                                }
-                            }
-                            while matches!(
-                                priority_queue.front(),
-                                Some(
-                                    ArchiveRequest::SpeculativePrepare { .. }
-                                        | ArchiveRequest::SpeculativeRegister { .. }
-                                        | ArchiveRequest::SyncPendingBlocks(_)
-                                        | ArchiveRequest::SpeculativeDiscard(_)
-                                )
-                            ) {
-                                match priority_queue.pop_front().unwrap() {
-                                    ArchiveRequest::SpeculativePrepare {
-                                        parent_digest,
-                                        height,
-                                        delta,
-                                        reply: prep_reply,
-                                    } => {
-                                        let res = store
-                                            .prepare_speculative_block(parent_digest, height, &delta)
-                                            .await;
-                                        let failure = fatal(store, &res);
-                                        prep_reply.send_lossy(res);
-                                        if let Err(e) = failure {
-                                            fatal_err = Some(e);
-                                            break;
-                                        }
-                                    }
-                                    ArchiveRequest::SpeculativeRegister {
-                                        prep_token,
-                                        simplex_digest,
-                                        header_hash,
-                                        height,
-                                        encoded_block,
-                                    } => {
-                                        let _ = store.register_speculative_block(
-                                            prep_token,
-                                            simplex_digest,
-                                            header_hash,
-                                        );
-                                        if let Some(encoded) = encoded_block {
-                                            if let Err(e) = store
-                                                .append_pending_block(height, simplex_digest, encoded)
-                                                .await
-                                            {
-                                                fatal_err = Some(e);
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    ArchiveRequest::SyncPendingBlocks(sync_reply) => {
-                                        let res = store.sync_pending_blocks().await;
-                                        let failure = fatal(store, &res);
-                                        sync_reply.send_lossy(res);
-                                        if let Err(e) = failure {
-                                            fatal_err = Some(e);
-                                            break;
-                                        }
-                                    }
-                                    ArchiveRequest::SpeculativeDiscard(prep_token) => {
-                                        let _ = store.discard_prepared_batch(prep_token);
-                                    }
-                                    _ => unreachable!(),
-                                }
-                            }
-                            if fatal_err.is_some() {
+                            if let Err(e) = yield_to_non_committing_priority_requests(
+                                store,
+                                rx,
+                                &mut priority_queue,
+                                &mut mtc_publish_queue,
+                                &mut read_queue,
+                                &mut closed,
+                                route,
+                            )
+                            .await
+                            {
+                                fatal_err = Some(e);
                                 ok = false;
                                 break;
                             }
@@ -1077,93 +1092,18 @@ where
                                 break;
                             }
                             if ci > 0 {
-                                loop {
-                                    match rx.try_recv() {
-                                        Ok(r) => route(
-                                            r,
-                                            &mut priority_queue,
-                                            &mut mtc_publish_queue,
-                                            &mut read_queue,
-                                        ),
-                                        Err(futures::channel::mpsc::TryRecvError::Closed) => {
-                                            closed = true;
-                                            break;
-                                        }
-                                        Err(futures::channel::mpsc::TryRecvError::Empty) => break,
-                                    }
-                                }
-                                while matches!(
-                                    priority_queue.front(),
-                                    Some(
-                                        ArchiveRequest::SpeculativePrepare { .. }
-                                            | ArchiveRequest::SpeculativeRegister { .. }
-                                            | ArchiveRequest::SyncPendingBlocks(_)
-                                            | ArchiveRequest::SpeculativeDiscard(_)
-                                    )
-                                ) {
-                                    match priority_queue.pop_front().unwrap() {
-                                        ArchiveRequest::SpeculativePrepare {
-                                            parent_digest,
-                                            height,
-                                            delta,
-                                            reply: prep_reply,
-                                        } => {
-                                            let res = store
-                                                .prepare_speculative_block(
-                                                    parent_digest,
-                                                    height,
-                                                    &delta,
-                                                )
-                                                .await;
-                                            let failure = fatal(store, &res);
-                                            prep_reply.send_lossy(res);
-                                            if let Err(e) = failure {
-                                                fatal_err = Some(e);
-                                                break;
-                                            }
-                                        }
-                                        ArchiveRequest::SpeculativeRegister {
-                                            prep_token,
-                                            simplex_digest,
-                                            header_hash,
-                                            height,
-                                            encoded_block,
-                                        } => {
-                                            let _ = store.register_speculative_block(
-                                                prep_token,
-                                                simplex_digest,
-                                                header_hash,
-                                            );
-                                            if let Some(encoded) = encoded_block {
-                                                if let Err(e) = store
-                                                    .append_pending_block(
-                                                        height,
-                                                        simplex_digest,
-                                                        encoded,
-                                                    )
-                                                    .await
-                                                {
-                                                    fatal_err = Some(e);
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                        ArchiveRequest::SyncPendingBlocks(sync_reply) => {
-                                            let res = store.sync_pending_blocks().await;
-                                            let failure = fatal(store, &res);
-                                            sync_reply.send_lossy(res);
-                                            if let Err(e) = failure {
-                                                fatal_err = Some(e);
-                                                break;
-                                            }
-                                        }
-                                        ArchiveRequest::SpeculativeDiscard(prep_token) => {
-                                            let _ = store.discard_prepared_batch(prep_token);
-                                        }
-                                        _ => unreachable!(),
-                                    }
-                                }
-                                if fatal_err.is_some() {
+                                if let Err(e) = yield_to_non_committing_priority_requests(
+                                    store,
+                                    rx,
+                                    &mut priority_queue,
+                                    &mut mtc_publish_queue,
+                                    &mut read_queue,
+                                    &mut closed,
+                                    route,
+                                )
+                                .await
+                                {
+                                    fatal_err = Some(e);
                                     ok = false;
                                     break;
                                 }

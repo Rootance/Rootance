@@ -717,8 +717,23 @@ impl ConsensusState {
         Some((proposer_account, next_ts, txs, orders))
     }
 
-    /// Builds a Round-1 prefetch plan + hits from `PagedChainCache` & unfinalized ancestor
-    /// `StateDelta`s under `parent_digest`, returning the cold `StateDb` keys to fetch outside the mutex.
+    /// Collects unfinalized verified ancestor deltas from `parent_digest` back to `self.tip_digest`
+    /// in **newest-ancestor-first** order so unfinalized writes override `tip_digest` cache & QMDB
+    /// even when evicted from `BoundedRowCache`.
+    fn unfinalized_ancestor_deltas(&self, parent_digest: Sha256Digest) -> Option<Vec<StateDelta>> {
+        let mut out = Vec::new();
+        let mut cursor = parent_digest;
+        while cursor != self.tip_digest {
+            let cached = self.verified_blocks.get(&cursor)?;
+            let p_next = Sha256Digest::from(*cached.simplex_block.parent_digest);
+            out.push(cached.state_delta.clone());
+            cursor = p_next;
+        }
+        Some(out)
+    }
+
+    /// Builds a Round-1 prefetch plan + hits from unfinalized ancestor `StateDelta`s, in-flight
+    /// finalized commits, and `PagedChainCache`, returning cold `StateDb` keys to fetch outside the mutex.
     #[allow(clippy::type_complexity)]
     pub(super) fn plan_paged_prefetch_round1(
         &mut self,
@@ -728,6 +743,7 @@ impl ConsensusState {
         candidate_txs: &[SignedPasskeyTx],
         candidate_orders: &[rta_core::threshold::GatewayOrder],
     ) -> Option<(
+        u64,
         rta_core::chain_kernel::paged_cache::Round1PrefetchPlan,
         BTreeMap<[u8; 32], Option<rta_core::qvsp::AppValue>>,
         BTreeMap<rta_core::stake::StakeKey, Option<rta_core::stake::StakeRow>>,
@@ -741,8 +757,9 @@ impl ConsensusState {
         if !self.canonical_chain.is_paged_mode() {
             return None;
         }
-        self.with_parent_chain(parent_digest, |chain| {
-            let (strict, panic_miss, tot_apps, tot_stakes, plan) = {
+        let ancestors = self.unfinalized_ancestor_deltas(parent_digest)?;
+        let (strict, panic_miss, tot_apps, tot_stakes, plan) = self
+            .with_parent_chain(parent_digest, |chain| {
                 let pc_ref = chain.paged_cache_ref().ok_or("missing paged cache")?;
                 let plan = rta_core::chain_kernel::paged_cache::collect_block_prefetch_round1(
                     proposer_account,
@@ -753,98 +770,126 @@ impl ConsensusState {
                     candidate_txs,
                     candidate_orders,
                 );
-                (
+                Ok((
                     pc_ref.strict_audit,
                     pc_ref.panic_on_miss,
                     pc_ref.total_app_rows,
                     pc_ref.total_stake_rows,
                     plan,
-                )
-            };
-            let pc = chain.paged_cache_mut().ok_or("missing paged cache")?;
-            let mut app_map = BTreeMap::new();
-            let mut missing_apps = Vec::new();
-            for &k in &plan.app_keys {
-                if !pc.live_app_keys.contains(&k) {
-                    app_map.insert(k, None);
-                } else if let Some(hit) = pc.app_cache.get(&k).cloned() {
-                    app_map.insert(k, Some(hit));
-                } else {
-                    missing_apps.push(k);
-                }
+                ))
+            })
+            .ok()?;
+
+        let tip_height = self.canonical_chain.height;
+        let inflight = &self.inflight_paged_commits;
+        let pc = self.canonical_chain.paged_cache_mut()?;
+        let mut app_map = BTreeMap::new();
+        let mut missing_apps = Vec::new();
+        for &k in &plan.app_keys {
+            if let Some(opt) = ancestors.iter().find_map(|d| d.app_rows.get(&k)) {
+                app_map.insert(k, opt.clone());
+            } else if let Some(opt) = inflight
+                .iter()
+                .rev()
+                .find_map(|(_, apps, _)| apps.get(&k))
+            {
+                app_map.insert(k, opt.clone());
+            } else if let Some(cached_opt) = pc.app_cache.get(&k).cloned() {
+                app_map.insert(k, cached_opt);
+            } else {
+                missing_apps.push(k);
             }
-            let mut stake_map = BTreeMap::new();
-            let mut missing_stakes = Vec::new();
-            for &sk in &plan.stake_keys {
-                if !pc.live_stake_keys.contains(&sk) {
-                    stake_map.insert(sk, None);
-                } else if let Some(hit) = pc.stake_cache.get(&sk).cloned() {
-                    stake_map.insert(sk, Some(hit));
-                } else {
-                    missing_stakes.push((sk, sk.state_key()));
-                }
+        }
+        let mut stake_map = BTreeMap::new();
+        let mut missing_stakes = Vec::new();
+        for &sk in &plan.stake_keys {
+            if let Some(opt) = ancestors.iter().find_map(|d| d.stake_rows.get(&sk)) {
+                stake_map.insert(sk, opt.clone());
+            } else if let Some(opt) = inflight
+                .iter()
+                .rev()
+                .find_map(|(_, _, stakes)| stakes.get(&sk))
+            {
+                stake_map.insert(sk, opt.clone());
+            } else if let Some(cached_opt) = pc.stake_cache.get(&sk).cloned() {
+                stake_map.insert(sk, cached_opt);
+            } else {
+                missing_stakes.push((sk, sk.state_key()));
             }
-            Ok((
-                plan,
-                app_map,
-                stake_map,
-                missing_apps,
-                missing_stakes,
-                tot_apps,
-                tot_stakes,
-                strict,
-                panic_miss,
-            ))
-        })
-        .ok()
+        }
+        Some((
+            tip_height,
+            plan,
+            app_map,
+            stake_map,
+            missing_apps,
+            missing_stakes,
+            tot_apps,
+            tot_stakes,
+            strict,
+            panic_miss,
+        ))
     }
 
     pub(super) fn resolve_paged_prefetch_round2_keys(
         &mut self,
         parent_digest: Sha256Digest,
         extra_app_keys: &BTreeSet<[u8; 32]>,
-    ) -> (
+    ) -> Option<(
         BTreeMap<[u8; 32], Option<rta_core::qvsp::AppValue>>,
         Vec<[u8; 32]>,
-    ) {
+    )> {
+        let ancestors = self.unfinalized_ancestor_deltas(parent_digest)?;
+        let inflight = &self.inflight_paged_commits;
+        let pc = self.canonical_chain.paged_cache_mut()?;
         let mut hits = BTreeMap::new();
         let mut misses = Vec::new();
-        let _ = self.with_parent_chain(parent_digest, |chain| {
-            let Some(pc) = chain.paged_cache_mut() else {
-                return Ok(());
-            };
-            for &k in extra_app_keys {
-                if !pc.live_app_keys.contains(&k) {
-                    hits.insert(k, None);
-                } else if let Some(hit) = pc.app_cache.get(&k).cloned() {
-                    hits.insert(k, Some(hit));
-                } else {
-                    misses.push(k);
-                }
+        for &k in extra_app_keys {
+            if let Some(opt) = ancestors.iter().find_map(|d| d.app_rows.get(&k)) {
+                hits.insert(k, opt.clone());
+            } else if let Some(opt) = inflight
+                .iter()
+                .rev()
+                .find_map(|(_, apps, _)| apps.get(&k))
+            {
+                hits.insert(k, opt.clone());
+            } else if let Some(cached_opt) = pc.app_cache.get(&k).cloned() {
+                hits.insert(k, cached_opt);
+            } else {
+                misses.push(k);
             }
-            Ok(())
-        });
-        (hits, misses)
+        }
+        Some((hits, misses))
     }
 
     pub(super) fn warm_paged_cache_from_prefetched(
         &mut self,
-        fetched_apps: &[([u8; 32], rta_core::qvsp::AppValue)],
-        fetched_stakes: &[(rta_core::stake::StakeKey, rta_core::stake::StakeRow)],
+        tip_height_at_plan: u64,
+        fetched_apps: &[([u8; 32], Option<rta_core::qvsp::AppValue>)],
+        fetched_stakes: &[(rta_core::stake::StakeKey, Option<rta_core::stake::StakeRow>)],
     ) {
+        if self.canonical_chain.height != tip_height_at_plan {
+            return;
+        }
         let Some(pc) = self.canonical_chain.paged_cache_mut() else {
             return;
         };
-        for (k, v) in fetched_apps {
-            if pc.live_app_keys.contains(k) && pc.app_cache.peek(k).is_none() {
-                let wlen = v.wire_len().unwrap_or(256);
-                pc.app_cache.put(*k, wlen, v.clone());
+        for (k, opt) in fetched_apps {
+            if pc.app_cache.peek(k).is_none() {
+                let wlen = opt
+                    .as_ref()
+                    .and_then(|v| v.wire_len().ok())
+                    .unwrap_or(0);
+                pc.app_cache.put(*k, wlen, opt.clone());
             }
         }
-        for (sk, r) in fetched_stakes {
-            if pc.live_stake_keys.contains(sk) && pc.stake_cache.peek(sk).is_none() {
-                let wlen = r.wire_len().unwrap_or(128);
-                pc.stake_cache.put(*sk, wlen, r.clone());
+        for (sk, opt) in fetched_stakes {
+            if pc.stake_cache.peek(sk).is_none() {
+                let wlen = opt
+                    .as_ref()
+                    .and_then(|r| r.wire_len().ok())
+                    .unwrap_or(0);
+                pc.stake_cache.put(*sk, wlen, opt.clone());
             }
         }
     }

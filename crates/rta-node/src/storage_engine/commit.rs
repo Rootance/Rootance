@@ -690,24 +690,61 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         };
         let anchor_bytes =
             cbor2::to_canonical_vec(&anchor).map_err(|e| format!("encode CommitAnchor: {e}"))?;
-        let paged_idx_bytes = if let Some(ref mut idx) = self.paged_core_index {
-            Self::update_paged_core_index(idx, height, state_root_arr, delta)?;
-            Some(
-                cbor2::to_canonical_vec(idx)
-                    .map_err(|e| format!("encode PersistedPagedCoreIndex: {e}"))?,
-            )
-        } else {
-            None
-        };
+        let mut compacted_paged_pos: Option<u64> = None;
+        if let Some(mut idx) = self.paged_core_index.take() {
+            let delta_entry =
+                match Self::update_paged_core_index(&mut idx, height, state_root_arr, delta) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        self.paged_core_index = Some(idx);
+                        return Err(e);
+                    }
+                };
+            if do_periodic_maintenance {
+                let frame = PagedIndexJournalFrame::Snapshot {
+                    snapshot: idx.clone(),
+                };
+                let frame_bytes = cbor2::to_canonical_vec(&frame)
+                    .map_err(|e| format!("encode PagedIndex Snapshot: {e}"))?;
+                let journal = self.take_paged_index_journal()?;
+                let (journal, snap_pos) = journal.append(&frame_bytes).await.map_err(|e| {
+                    self.poisoned = true;
+                    format!("PagedIndex journal snapshot append failed: {e}")
+                })?;
+                let journal = journal.sync().await.map_err(|e| {
+                    self.poisoned = true;
+                    format!("PagedIndex journal snapshot sync failed: {e}")
+                })?;
+                let (journal, _) = journal.prune(snap_pos).await.map_err(|e| {
+                    self.poisoned = true;
+                    format!("PagedIndex journal prune failed: {e}")
+                })?;
+                self.paged_index_journal = Some(journal);
+                self.paged_index_dirty = false;
+                compacted_paged_pos = Some(snap_pos);
+            } else {
+                let frame = PagedIndexJournalFrame::Delta { delta: delta_entry };
+                let frame_bytes = cbor2::to_canonical_vec(&frame)
+                    .map_err(|e| format!("encode PagedIndex Delta: {e}"))?;
+                let journal = self.take_paged_index_journal()?;
+                let (journal, _) = journal.append(&frame_bytes).await.map_err(|e| {
+                    self.poisoned = true;
+                    format!("PagedIndex journal delta append failed: {e}")
+                })?;
+                self.paged_index_journal = Some(journal);
+                self.paged_index_dirty = true;
+            }
+            self.paged_core_index = Some(idx);
+        }
         {
             let mut meta = self.take_head_meta()?;
             meta.put(meta_commit_anchor_key(), anchor_bytes);
-            if let Some(idx_bytes) = paged_idx_bytes {
-                meta.put(meta_paged_index_key(), idx_bytes);
+            if let Some(snap_pos) = compacted_paged_pos {
+                meta.put(meta_paged_index_key(), snap_pos.to_be_bytes().to_vec());
             }
             self.head_meta = Some(meta);
             self.head_dirty = true;
-            if height.is_multiple_of(16) || pruned_hot_auth {
+            if height.is_multiple_of(16) || pruned_hot_auth || compacted_paged_pos.is_some() {
                 self.flush_head().await?;
             }
         }

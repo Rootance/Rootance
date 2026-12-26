@@ -102,20 +102,20 @@ impl<K: Ord + Clone, V: Clone> BoundedRowCache<K, V> {
 }
 
 /// Paged cache state attached to `Chain` when QMDB is the sole full-dataset store (`Task 5.2`).
+///
+/// Caches `Option<V>` (`Some(V)` for hot live rows, `None` for negative lookups) within a hard
+/// byte ceiling so validator memory remains `O(1)` regardless of total `APPC`/`APPR`/`STKE` count.
 #[derive(Clone, Debug)]
 pub struct PagedChainCache {
-    pub app_cache: BoundedRowCache<Hash256, AppValue>,
-    pub stake_cache: BoundedRowCache<StakeKey, StakeRow>,
+    pub app_cache: BoundedRowCache<Hash256, Option<AppValue>>,
+    pub stake_cache: BoundedRowCache<StakeKey, Option<StakeRow>>,
     /// Compact active G0 checkpoint key index (`<= 65,536` keys total) so `G0Header::cleanup`
     /// selects expired checkpoints in `O(log C)` without holding `stake_rows` in RAM.
     pub checkpoint_keys: BTreeSet<StakeKey>,
     pub total_app_rows: usize,
     pub total_stake_rows: usize,
-    /// Compact set of currently present `StateDb` `APPC`/`APPR` keys (mirrors `ChainAuthSnapshot`).
-    pub live_app_keys: BTreeSet<Hash256>,
-    pub live_stake_keys: BTreeSet<StakeKey>,
-    /// Active G3 sealed-ballot proposal rows retained so `ChainAuthSnapshot::from_chain` can
-    /// rebuild `RevealIndex` on fast paged restart without scanning all `app_rows`.
+    /// Active G3 sealed-ballot proposal rows (`<= 4,096`) retained so `ChainAuthSnapshot::from_chain`
+    /// can rebuild `RevealIndex` on fast paged restart without scanning all `app_rows`.
     pub active_sealed_proposals: BTreeMap<Hash256, AppValue>,
     pub strict_audit: bool,
     pub panic_on_miss: bool,
@@ -123,8 +123,8 @@ pub struct PagedChainCache {
 
 #[derive(Clone, Debug, Default)]
 pub struct PagedCacheUndo {
-    prev_apps: Vec<(Hash256, bool, Option<AppValue>)>,
-    prev_stakes: Vec<(StakeKey, bool, Option<StakeRow>)>,
+    prev_apps: Vec<(Hash256, Option<Option<AppValue>>, Option<AppValue>)>,
+    prev_stakes: Vec<(StakeKey, bool, Option<Option<StakeRow>>)>,
     prev_total_app_rows: usize,
     prev_total_stake_rows: usize,
 }
@@ -139,8 +139,6 @@ impl PagedChainCache {
             checkpoint_keys: BTreeSet::new(),
             total_app_rows: 0,
             total_stake_rows: 0,
-            live_app_keys: BTreeSet::new(),
-            live_stake_keys: BTreeSet::new(),
             active_sealed_proposals: BTreeMap::new(),
             strict_audit,
             panic_on_miss,
@@ -154,12 +152,10 @@ impl PagedChainCache {
     }
 
     pub fn seed_app_row(&mut self, key: Hash256, val: AppValue) {
-        if self.live_app_keys.insert(key) {
-            self.total_app_rows += 1;
-        }
+        self.total_app_rows += 1;
         Self::track_sealed_proposal(&mut self.active_sealed_proposals, key, Some(&val));
         let wlen = val.wire_len().unwrap_or(256);
-        self.app_cache.put(key, wlen, val);
+        self.app_cache.put(key, wlen, Some(val));
     }
 
     fn track_sealed_proposal(
@@ -183,14 +179,12 @@ impl PagedChainCache {
     }
 
     pub fn seed_stake_row(&mut self, key: StakeKey, row: StakeRow) {
-        if self.live_stake_keys.insert(key) {
-            self.total_stake_rows += 1;
-        }
+        self.total_stake_rows += 1;
         if matches!(key, StakeKey::Checkpoint(_, _)) {
             self.checkpoint_keys.insert(key);
         }
         let wlen = row.wire_len().unwrap_or(128);
-        self.stake_cache.put(key, wlen, row);
+        self.stake_cache.put(key, wlen, Some(row));
     }
 
     pub fn apply_delta_reversible(
@@ -205,51 +199,51 @@ impl PagedChainCache {
             prev_total_stake_rows: self.total_stake_rows,
         };
         for (&k, opt) in stake_delta {
-            let was_live = self.live_stake_keys.contains(&k);
+            let was_checkpoint = self.checkpoint_keys.contains(&k);
             let old_cached = self.stake_cache.peek(&k).cloned();
-            undo.prev_stakes.push((k, was_live, old_cached));
+            undo.prev_stakes.push((k, was_checkpoint, old_cached.clone()));
             match opt {
                 Some(row) => {
-                    if self.live_stake_keys.insert(k) {
+                    if matches!(old_cached, Some(None)) {
                         self.total_stake_rows += 1;
                     }
                     if matches!(k, StakeKey::Checkpoint(_, _)) {
+                        if !was_checkpoint && old_cached.is_none() {
+                            self.total_stake_rows += 1;
+                        }
                         self.checkpoint_keys.insert(k);
                     }
                     let wlen = row.wire_len().unwrap_or(128);
-                    self.stake_cache.put(k, wlen, row.clone());
+                    self.stake_cache.put(k, wlen, Some(row.clone()));
                 }
                 None => {
-                    if self.live_stake_keys.remove(&k) {
+                    if was_checkpoint || matches!(old_cached, Some(Some(_))) {
                         self.total_stake_rows = self.total_stake_rows.saturating_sub(1);
                     }
                     self.checkpoint_keys.remove(&k);
-                    let _ = self.stake_cache.remove(&k);
+                    self.stake_cache.put(k, 0, None);
                 }
             }
         }
         for (&k, opt) in app_delta {
-            let was_live = self.live_app_keys.contains(&k);
-            let old_cached = self
-                .app_cache
-                .peek(&k)
-                .cloned()
-                .or_else(|| self.active_sealed_proposals.get(&k).cloned());
-            undo.prev_apps.push((k, was_live, old_cached));
+            let old_cached = self.app_cache.peek(&k).cloned();
+            let old_sealed = self.active_sealed_proposals.get(&k).cloned();
+            undo.prev_apps
+                .push((k, old_cached.clone(), old_sealed.clone()));
             Self::track_sealed_proposal(&mut self.active_sealed_proposals, k, opt.as_ref());
             match opt {
                 Some(val) => {
-                    if self.live_app_keys.insert(k) {
+                    if matches!(old_cached, Some(None)) {
                         self.total_app_rows += 1;
                     }
                     let wlen = val.wire_len().unwrap_or(256);
-                    self.app_cache.put(k, wlen, val.clone());
+                    self.app_cache.put(k, wlen, Some(val.clone()));
                 }
                 None => {
-                    if self.live_app_keys.remove(&k) {
+                    if old_sealed.is_some() || matches!(old_cached, Some(Some(_))) {
                         self.total_app_rows = self.total_app_rows.saturating_sub(1);
                     }
-                    let _ = self.app_cache.remove(&k);
+                    self.app_cache.put(k, 0, None);
                 }
             }
         }
@@ -259,37 +253,42 @@ impl PagedChainCache {
     pub fn rollback_undo(&mut self, undo: PagedCacheUndo) {
         self.total_app_rows = undo.prev_total_app_rows;
         self.total_stake_rows = undo.prev_total_stake_rows;
-        for (k, was_live, old_cached) in undo.prev_stakes.into_iter().rev() {
-            if was_live {
-                self.live_stake_keys.insert(k);
-                if matches!(k, StakeKey::Checkpoint(_, _)) {
-                    self.checkpoint_keys.insert(k);
-                }
-                if let Some(row) = old_cached {
+        for (k, was_checkpoint, old_cached) in undo.prev_stakes.into_iter().rev() {
+            if was_checkpoint {
+                self.checkpoint_keys.insert(k);
+            } else {
+                self.checkpoint_keys.remove(&k);
+            }
+            match old_cached {
+                Some(Some(row)) => {
                     let wlen = row.wire_len().unwrap_or(128);
-                    self.stake_cache.put(k, wlen, row);
-                } else {
+                    self.stake_cache.put(k, wlen, Some(row));
+                }
+                Some(None) => {
+                    self.stake_cache.put(k, 0, None);
+                }
+                None => {
                     let _ = self.stake_cache.remove(&k);
                 }
-            } else {
-                self.live_stake_keys.remove(&k);
-                self.checkpoint_keys.remove(&k);
-                let _ = self.stake_cache.remove(&k);
             }
         }
-        for (k, was_live, old_cached) in undo.prev_apps.into_iter().rev() {
-            Self::track_sealed_proposal(&mut self.active_sealed_proposals, k, old_cached.as_ref());
-            if was_live {
-                self.live_app_keys.insert(k);
-                if let Some(val) = old_cached {
+        for (k, old_cached, old_sealed) in undo.prev_apps.into_iter().rev() {
+            if let Some(sealed_val) = old_sealed {
+                self.active_sealed_proposals.insert(k, sealed_val);
+            } else {
+                self.active_sealed_proposals.remove(&k);
+            }
+            match old_cached {
+                Some(Some(val)) => {
                     let wlen = val.wire_len().unwrap_or(256);
-                    self.app_cache.put(k, wlen, val);
-                } else {
+                    self.app_cache.put(k, wlen, Some(val));
+                }
+                Some(None) => {
+                    self.app_cache.put(k, 0, None);
+                }
+                None => {
                     let _ = self.app_cache.remove(&k);
                 }
-            } else {
-                self.live_app_keys.remove(&k);
-                let _ = self.app_cache.remove(&k);
             }
         }
     }
@@ -304,6 +303,12 @@ pub struct BlockPrefetchContext {
 }
 
 impl BlockPrefetchContext {
+    pub fn total_miss_count(&self) -> usize {
+        self.apps
+            .missed_count()
+            .saturating_add(self.stake.missed_count())
+    }
+
     pub fn missed_app_keys(&self) -> Vec<Hash256> {
         self.apps.missed_keys()
     }

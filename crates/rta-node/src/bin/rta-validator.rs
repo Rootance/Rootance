@@ -46,7 +46,10 @@ use rta_node::{
         CH_CONSENSUS_VOTES, CH_DACME, CH_LANDMARK_WOTS, CH_MEMPOOL_BATCH, CH_MPC_OFFLINE,
         CH_RESHARE, CH_SIGNING, CH_VETKD,
     },
-    storage_engine::{StorageEngine, StorageProfile, DEFAULT_PRODUCTION_PAGE_CACHE_MB},
+    storage_engine::{
+        StorageEngine, StorageProfile, DEFAULT_PRODUCTION_APP_CACHE_MB,
+        DEFAULT_PRODUCTION_PAGE_CACHE_MB,
+    },
     validator_rpc::spawn_validator_rpc_server,
 };
 use std::collections::BTreeMap;
@@ -77,6 +80,8 @@ OPTIONS:
   --epoch <U64>                    Simplex consensus epoch (default: 0). Later epochs need a --genesis
                                    file whose validator votes cover the epoch start block
   --page-cache-mb <MB>             Shared 16 KiB SLRU page cache budget in MiB (default: 256)
+  --app-cache-mb <MB>              Bounded QVSP/G0 hot row cache in MiB (default: 128; 0 = unpaged full-RAM)
+  --target-gas-per-window <GAS>    Initial 1-hour window Gas target (--dev without --genesis only)
   --archive-mode                   Retain full genesis-to-tip immutable BlockArchive (disables 28-day validator pruning)
   --threads <N>                    Rayon parallel worker threads for StateDb/MMB merkleization & ML-DSA-65 batch verify
   --verify-threshold-status        Verify a local CLI status proof on stdin and exit
@@ -213,6 +218,8 @@ fn main() {
     let mut chain_id = DEFAULT_CHAIN_ID.to_string();
     let mut epoch: u64 = 0;
     let mut page_cache_mb: usize = DEFAULT_PRODUCTION_PAGE_CACHE_MB;
+    let mut app_cache_mb: usize = DEFAULT_PRODUCTION_APP_CACHE_MB;
+    let mut target_gas_per_window: Option<u64> = None;
     let mut archive_mode = false;
     let mut threads: usize = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -387,6 +394,31 @@ fn main() {
                 }
                 idx += 1;
             }
+            "--app-cache-mb" => {
+                idx += 1;
+                let v = args.get(idx).unwrap_or_else(|| {
+                    eprintln!("error: --app-cache-mb requires a MiB value (0 = full-RAM)");
+                    std::process::exit(2);
+                });
+                app_cache_mb = v.parse::<usize>().unwrap_or_else(|e| {
+                    eprintln!("error: invalid --app-cache-mb '{v}': {e}");
+                    std::process::exit(2);
+                });
+                idx += 1;
+            }
+            "--target-gas-per-window" => {
+                idx += 1;
+                let v = args.get(idx).unwrap_or_else(|| {
+                    eprintln!("error: --target-gas-per-window requires a positive u64");
+                    std::process::exit(2);
+                });
+                let parsed = v.parse::<u64>().unwrap_or_else(|e| {
+                    eprintln!("error: invalid --target-gas-per-window '{v}': {e}");
+                    std::process::exit(2);
+                });
+                target_gas_per_window = Some(parsed);
+                idx += 1;
+            }
             "--threads" => {
                 idx += 1;
                 let v = args.get(idx).unwrap_or_else(|| {
@@ -511,6 +543,13 @@ fn main() {
             std::process::exit(2);
         }
     }
+    if target_gas_per_window.is_some() && (!dev || genesis_file.is_some()) {
+        eprintln!(
+            "error: --target-gas-per-window is only valid with --dev when --genesis is omitted \
+             (set target_gas_per_window on signed genesis snapshots via `rta-cli genesis set-target-gas`)"
+        );
+        std::process::exit(2);
+    }
     let (template, genesis_chain) = if dev && genesis_file.is_none() {
         let mut template = GenesisTemplate::deterministic(
             &chain_id,
@@ -518,6 +557,15 @@ fn main() {
             1_750_000_000_000,
             val_accts.clone(),
         );
+        if let Some(target_gas) = target_gas_per_window {
+            template
+                .genesis_snapshot
+                .set_target_gas_per_window(target_gas)
+                .unwrap_or_else(|e| {
+                    eprintln!("error: {e}");
+                    std::process::exit(2);
+                });
+        }
         let mut genesis_chain = template
             .instantiate_chain(&template.genesis_snapshot)
             .expect("instantiate genesis chain");
@@ -653,7 +701,7 @@ fn main() {
 
     let storage_profile = StorageProfile::production(page_cache_mb, archive_mode, threads);
     println!(
-        "rta-validator {} starting | account={} | p2p={} | rpc={} | peers={} | threads={} | page_cache_mb={} | archive_mode={} | data_dir={}",
+        "rta-validator {} starting | account={} | p2p={} | rpc={} | peers={} | threads={} | page_cache_mb={} | app_cache_mb={} | archive_mode={} | data_dir={}",
         env!("CARGO_PKG_VERSION"),
         acct,
         p2p_bind,
@@ -661,6 +709,7 @@ fn main() {
         participants.len(),
         threads,
         storage_profile.effective_page_cache_mb(),
+        app_cache_mb,
         archive_mode,
         data_dir.display(),
     );
@@ -718,40 +767,92 @@ fn main() {
             .expect("instantiate base chain for cold-boot recovery");
         state.lock().unwrap().on_durable_upgrade(stop_for_upgrade);
         let voters: Vec<_> = template.validator_accounts.keys().map(|pk| *pk.as_array()).collect();
-        match store.restore_validator_state(
-            &mut restored_chain, genesis_digest_bytes, &voters, g0_import.as_deref(), g0_withdraw,
-        ).await {
-            Ok(Some(anchor)) if anchor.height > 0 => {
-                if let Some(id) = restored_chain
-                    .qvsp_economics()
-                    .and_then(|q| q.required_halt(anchor.height, restored_chain.last_block_timestamp_ms))
-                {
-                    if let Err(e) = store.flush_head().await {
-                        eprintln!("Failed to sync restored upgrade boundary: {e}");
-                        std::process::exit(1);
-                    }
-                    stop_for_upgrade(id);
+        let app_cache_bytes = app_cache_mb.saturating_mul(1024 * 1024);
+        let recovered = if app_cache_bytes > 0 {
+            match store
+                .restore_validator_state_paged(
+                    &mut restored_chain,
+                    genesis_digest_bytes,
+                    &voters,
+                    g0_import.as_deref(),
+                    g0_withdraw,
+                    app_cache_bytes,
+                    true,
+                    false,
+                )
+                .await
+            {
+                Ok((Some(anchor), _)) => Ok(Some(anchor)),
+                Ok((None, _)) => {
+                    store
+                        .seed_genesis_if_empty(&genesis_chain, genesis_digest_bytes)
+                        .await
+                        .unwrap_or_else(|e| {
+                            eprintln!("error: failed to seed genesis state into StorageEngine: {e}");
+                            std::process::exit(1);
+                        });
+                    store
+                        .restore_validator_state_paged(
+                            &mut restored_chain,
+                            genesis_digest_bytes,
+                            &voters,
+                            g0_import.as_deref(),
+                            g0_withdraw,
+                            app_cache_bytes,
+                            true,
+                            false,
+                        )
+                        .await
+                        .map(|(a, _)| a)
                 }
-                println!(
-                    "rta-validator recovered StorageEngine state at height #{} | state_root={}",
-                    anchor.height,
-                    hex::encode(*anchor.state_root),
-                );
+                Err(e) => Err(e),
+            }
+        } else {
+            store
+                .restore_validator_state(
+                    &mut restored_chain,
+                    genesis_digest_bytes,
+                    &voters,
+                    g0_import.as_deref(),
+                    g0_withdraw,
+                )
+                .await
+        };
+        match recovered {
+            Ok(Some(anchor)) => {
+                if anchor.height > 0 {
+                    if let Some(id) = restored_chain.qvsp_economics().and_then(|q| {
+                        q.required_halt(anchor.height, restored_chain.last_block_timestamp_ms)
+                    }) {
+                        if let Err(e) = store.flush_head().await {
+                            eprintln!("Failed to sync restored upgrade boundary: {e}");
+                            std::process::exit(1);
+                        }
+                        stop_for_upgrade(id);
+                    }
+                    println!(
+                        "rta-validator recovered StorageEngine state at height #{} | state_root={} | paged={}",
+                        anchor.height,
+                        hex::encode(*anchor.state_root),
+                        app_cache_bytes > 0,
+                    );
+                }
                 let mut st = state.lock().unwrap();
                 st.restore_checkpoint_chain(
                     Sha256Digest::from(*anchor.simplex_digest),
                     restored_chain,
                 );
-                st.set_last_storage_commit(rta_node::storage_engine::StorageCommitSummary {
-                    height: anchor.height,
-                    state_root: Sha256Digest::from(*anchor.state_root),
-                    block_mmb_root: Sha256Digest::from(*anchor.block_mmb_root),
-                    block_mmb_leaves: anchor.block_mmb_leaves,
-                    ct_mmb_root: Sha256Digest::from(*anchor.ct_mmb_root),
-                    ct_mmb_leaves: anchor.ct_mmb_leaves,
-                });
+                if anchor.height > 0 {
+                    st.set_last_storage_commit(rta_node::storage_engine::StorageCommitSummary {
+                        height: anchor.height,
+                        state_root: Sha256Digest::from(*anchor.state_root),
+                        block_mmb_root: Sha256Digest::from(*anchor.block_mmb_root),
+                        block_mmb_leaves: anchor.block_mmb_leaves,
+                        ct_mmb_root: Sha256Digest::from(*anchor.ct_mmb_root),
+                        ct_mmb_leaves: anchor.ct_mmb_leaves,
+                    });
+                }
             }
-            Ok(Some(_)) => {}
             Ok(None) => {
                 store
                     .seed_genesis_if_empty(&genesis_chain, genesis_digest_bytes)

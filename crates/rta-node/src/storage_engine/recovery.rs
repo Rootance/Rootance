@@ -811,13 +811,27 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 partition: format!("{partition_prefix}-pending-blocks"),
                 compression: None,
                 codec_config: ((..).into(), ()),
-                page_cache,
+                page_cache: page_cache.clone(),
                 write_buffer: write_buf,
                 replay_buffer: replay_buf,
             },
             committed_h,
         )
         .await?;
+        let paged_index_journal = VariableJournal::<E, Vec<u8>>::init(
+            context.child("paged_index_journal"),
+            VariableJournalConfig {
+                partition: format!("{partition_prefix}-paged-index-journal"),
+                items_per_section: archive_items_per_section,
+                write_buffer: write_buf,
+                replay_buffer: replay_buf,
+                compression: None,
+                codec_config: ((0..=MAX_MTC_AUX_BYTES).into(), ()),
+                page_cache,
+            },
+        )
+        .await
+        .map_err(|e| format!("PagedIndex journal init failed: {e}"))?;
         let mut landmarks: BTreeMap<u64, landmarks::LandmarkIndex> = BTreeMap::new();
         let lm_bounds = landmark_journal.bounds();
         if lm_bounds.start < lm_bounds.end {
@@ -911,6 +925,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             prepared_batches: BTreeMap::new(),
             speculative_batches: BTreeMap::new(),
             paged_core_index: None,
+            paged_index_journal: Some(paged_index_journal),
+            paged_index_dirty: false,
         };
         if repair_mtc {
             engine
@@ -1171,79 +1187,224 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         height: u64,
         state_root_arr: [u8; 32],
         delta: &StateDelta,
-    ) -> Result<(), String> {
+    ) -> Result<PagedIndexDeltaEntry, String> {
         use rta_core::qvsp::{AppValue, GovernanceProposal, ModuleRole};
         use rta_core::stake::StakeKey;
         let app_keys_in_delta: std::collections::BTreeSet<[u8; 32]> =
             delta.app_rows.keys().copied().collect();
         let stake_keys_in_delta: std::collections::BTreeSet<[u8; 32]> =
             delta.stake_rows.keys().map(|sk| sk.state_key()).collect();
+        let mut entry = PagedIndexDeltaEntry {
+            height,
+            state_root: ByteArray::new(state_root_arr),
+            ..Default::default()
+        };
         for (k, opt_v) in delta.to_kv_writes()? {
             if app_keys_in_delta.contains(&k) || stake_keys_in_delta.contains(&k) {
                 continue;
             }
+            let kb = ByteArray::new(k);
             if opt_v.is_some() {
-                idx.core_keys.insert(ByteArray::new(k));
-            } else {
-                idx.core_keys.remove(&ByteArray::new(k));
+                if idx.core_keys.insert(kb) {
+                    entry.core_upserts.push(kb);
+                }
+            } else if idx.core_keys.remove(&kb) {
+                entry.core_deletes.push(kb);
             }
         }
         for (&k, opt) in &delta.app_rows {
             let kb = ByteArray::new(k);
             match opt {
                 Some(val) => {
-                    idx.live_app_keys.insert(kb);
                     let is_sealed = matches!(val, AppValue::Record(r)
                         if r.record.module_role == Some(ModuleRole::Proposals)
                             && GovernanceProposal::decode(&r.record).ok().is_some_and(|p| p.sealed.is_some()));
                     if is_sealed {
-                        idx.active_sealed_proposal_keys.insert(kb);
-                    } else {
-                        idx.active_sealed_proposal_keys.remove(&kb);
+                        if idx.active_sealed_proposal_keys.insert(kb) {
+                            entry.sealed_upserts.push(kb);
+                        }
+                    } else if idx.active_sealed_proposal_keys.remove(&kb) {
+                        entry.sealed_deletes.push(kb);
                     }
                 }
                 None => {
-                    idx.live_app_keys.remove(&kb);
-                    idx.active_sealed_proposal_keys.remove(&kb);
+                    if idx.active_sealed_proposal_keys.remove(&kb) {
+                        entry.sealed_deletes.push(kb);
+                    }
                 }
             }
         }
-        let mut deleg_set: std::collections::BTreeSet<(AccountId, AccountId)> =
-            idx.delegation_stake_keys.iter().copied().collect();
-        let mut cp_set: std::collections::BTreeSet<(u64, u64, rta_core::stake::StakeObject)> =
-            idx.checkpoint_keys.iter().copied().collect();
         for (&sk, opt) in &delta.stake_rows {
-            match (sk, opt) {
-                (StakeKey::Delegation(d, v), Some(_)) => {
-                    deleg_set.insert((d, v));
-                }
-                (StakeKey::Delegation(d, v), None) => {
-                    deleg_set.remove(&(d, v));
-                }
-                (StakeKey::Checkpoint(w, obj), Some(_)) => {
-                    cp_set.insert((w.instance, w.proposal, obj));
-                }
-                (StakeKey::Checkpoint(w, obj), None) => {
-                    cp_set.remove(&(w.instance, w.proposal, obj));
+            if let StakeKey::Checkpoint(w, obj) = sk {
+                let tup = (w.instance, w.proposal, obj);
+                if opt.is_some() {
+                    if idx.checkpoint_keys.insert(tup) {
+                        entry.checkpoint_upserts.push(tup);
+                    }
+                } else if idx.checkpoint_keys.remove(&tup) {
+                    entry.checkpoint_deletes.push(tup);
                 }
             }
         }
-        idx.delegation_stake_keys = deleg_set.into_iter().collect();
-        idx.checkpoint_keys = cp_set.into_iter().collect();
         idx.height = height;
         idx.state_root = ByteArray::new(state_root_arr);
-        Ok(())
+        Ok(entry)
+    }
+
+    fn apply_paged_index_delta(idx: &mut PersistedPagedCoreIndex, d: PagedIndexDeltaEntry) {
+        for kb in d.core_upserts {
+            idx.core_keys.insert(kb);
+        }
+        for kb in d.core_deletes {
+            idx.core_keys.remove(&kb);
+        }
+        for tup in d.checkpoint_upserts {
+            idx.checkpoint_keys.insert(tup);
+        }
+        for tup in d.checkpoint_deletes {
+            idx.checkpoint_keys.remove(&tup);
+        }
+        for kb in d.sealed_upserts {
+            idx.active_sealed_proposal_keys.insert(kb);
+        }
+        for kb in d.sealed_deletes {
+            idx.active_sealed_proposal_keys.remove(&kb);
+        }
+        idx.height = d.height;
+        idx.state_root = d.state_root;
+    }
+
+    /// Restores validator state in QMDB-backed paged mode (`cache_budget_bytes > 0`) while
+    /// preserving the exact G0 quorum approval verification rules of [`Self::restore_validator_state`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn restore_validator_state_paged(
+        &mut self,
+        chain: &mut Chain,
+        genesis: [u8; 32],
+        validators: &[[u8; rta_core::ring::PK_BYTES]],
+        import: Option<&[u8]>,
+        withdraw: Option<[u8; 32]>,
+        cache_budget_bytes: usize,
+        strict_audit: bool,
+        panic_on_miss: bool,
+    ) -> Result<(Option<CommitAnchor>, bool), String> {
+        use rta_core::stake::G0Approval;
+        let key = U64::new(META_PREFIX_G0, 0);
+        let saved = self.try_head_meta_ref()?.get(&key).cloned();
+        if import.is_some() && withdraw.is_some() {
+            return Err("choose one G0 operation".into());
+        }
+        let Some(bytes) = saved.as_deref().or(import) else {
+            if withdraw.is_some() {
+                return Err("no G0 approval to withdraw".into());
+            }
+            return self
+                .restore_with_plan_paged(chain, None, cache_budget_bytes, strict_audit, panic_on_miss)
+                .await;
+        };
+        if self
+            .try_head_meta_ref()?
+            .get(&meta_genesis_digest_key())
+            .map(Vec::as_slice)
+            != Some(genesis.as_slice())
+        {
+            return Err("G0 genesis differs from durable genesis".into());
+        }
+        let approval = G0Approval::verify(bytes, genesis, validators)?;
+        let digest = approval.digest()?;
+        if let Some(other) = import.filter(|_| saved.is_some()) {
+            if G0Approval::verify(other, genesis, validators)?.digest()? != digest {
+                return Err("conflicting G0 approval".into());
+            }
+        }
+        let head = self
+            .commit_anchor
+            .as_ref()
+            .ok_or("G0 import requires durable H-1")?;
+        let at_parent = head.height.checked_add(1) == Some(approval.plan.height)
+            && head.header_hash == approval.plan.parent;
+        if (saved.is_none() && !at_parent)
+            || (withdraw.is_some() && (!at_parent || withdraw != Some(digest)))
+        {
+            return Err("G0 import or withdrawal requires the exact approved H-1 parent".into());
+        }
+        if at_parent && withdraw.is_none() {
+            use rta_core::chain_kernel::{derive_account_id, CosePasskeyAlg};
+            for vk in validators {
+                let id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, vk, 0);
+                if approval
+                    .plan
+                    .mapping
+                    .accounts
+                    .get(&id)
+                    .is_none_or(|s| s.l1_self == 0)
+                {
+                    return Err("G0 plan missing validator L1 bond".into());
+                }
+            }
+        }
+        let plan = if withdraw.is_some() {
+            None
+        } else {
+            Some(&approval.plan)
+        };
+        let (restored, fast) = self
+            .restore_with_plan_paged(chain, plan, cache_budget_bytes, strict_audit, panic_on_miss)
+            .await?;
+        if at_parent && withdraw.is_none() {
+            let mapping = &approval.plan.mapping;
+            for (&id, reg) in &chain.l2_signers {
+                if reg.active
+                    && mapping
+                        .accounts
+                        .get(&id)
+                        .is_none_or(|s| s.l2_self < rta_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN)
+                {
+                    return Err("G0 plan missing active signer L2 bond".into());
+                }
+            }
+        }
+        if saved.is_none() || withdraw.is_some() {
+            let meta = self.head_meta.as_mut().ok_or("missing G0 metadata")?;
+            if withdraw.is_some() {
+                meta.remove(&key);
+            } else {
+                meta.put(key, bytes.to_vec());
+            }
+            self.head_dirty = true;
+            self.flush_head().await?;
+        }
+        Ok((restored, fast))
     }
 
     /// Restores `Chain` in QMDB-backed paged mode (`Task 5.2`) with resident `app_rows` and
     /// `stake_rows` kept at `0` rows and hot memory bounded by `cache_budget_bytes`.
     ///
-    /// Returns `(commit_anchor, used_fast_index)`. When a matching [`PersistedPagedCoreIndex`] is
-    /// already present in `HeadMeta`, skips `StateDb::stream_range(..)` over millions of
-    /// `APPC/APPR/STKE/STKCP` rows and restores only core consensus keys in milliseconds.
+    /// Returns `(commit_anchor, used_fast_index)`. Replays [`PagedIndexJournalFrame`]s from
+    /// `paged_index_journal` so cold restarts avoid `StateDb::stream_range(..)` without ever
+    /// rewriting the core index per block.
     pub async fn restore_chain_paged(
         &mut self,
         chain: &mut Chain,
+        cache_budget_bytes: usize,
+        strict_audit: bool,
+        panic_on_miss: bool,
+    ) -> Result<(Option<CommitAnchor>, bool), String> {
+        if self
+            .try_head_meta_ref()?
+            .get(&U64::new(META_PREFIX_G0, 0))
+            .is_some()
+        {
+            return Err("validator keys required to restore a G0 approval".into());
+        }
+        self.restore_with_plan_paged(chain, None, cache_budget_bytes, strict_audit, panic_on_miss)
+            .await
+    }
+
+    async fn restore_with_plan_paged(
+        &mut self,
+        chain: &mut Chain,
+        plan: Option<&rta_core::stake::StakeCutover>,
         cache_budget_bytes: usize,
         strict_audit: bool,
         panic_on_miss: bool,
@@ -1252,40 +1413,72 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         use rta_core::qvsp::{AppValue, GovernanceProposal, ModuleRole};
         use rta_core::stake::{StakeKey, WindowId};
 
-        if self
-            .try_head_meta_ref()?
-            .get(&U64::new(META_PREFIX_G0, 0))
-            .is_some()
-        {
-            return Err("validator keys required to restore a G0 approval".into());
-        }
         let Some(anchor) = self.commit_anchor.clone() else {
             return Ok((None, false));
         };
         if anchor.height == 0 && self.try_db_ref()?.is_empty() {
             return Ok((None, false));
         }
-        let static_anchor = self
+        let mut static_anchor = self
             .genesis_static_anchor()?
             .ok_or("corrupt store: CommitAnchor exists without GenesisStaticAnchor in HeadMeta")?;
+        if let Some(plan) = plan {
+            if static_anchor.g0_cutover.is_some() {
+                return Err("G0 already pinned in genesis".into());
+            }
+            static_anchor.g0_cutover = Some(Box::new(plan.clone()));
+        }
 
-        let saved_idx: Option<PersistedPagedCoreIndex> = self
+        let start_hint = self
             .try_head_meta_ref()?
             .get(&meta_paged_index_key())
-            .and_then(|raw| cbor2::from_slice(raw).ok())
-            .filter(|idx: &PersistedPagedCoreIndex| {
-                idx.height == anchor.height && idx.state_root == anchor.state_root
-            });
+            .and_then(|raw| <[u8; 8]>::try_from(raw.as_slice()).ok())
+            .map(u64::from_be_bytes)
+            .unwrap_or(0);
+        let mut replayed_idx: Option<PersistedPagedCoreIndex> = None;
+        if let Some(ref journal) = self.paged_index_journal {
+            let bounds = journal.bounds();
+            let replay_start = start_hint.max(bounds.start);
+            if replay_start < bounds.end {
+                if let Ok(stream) = journal
+                    .replay(replay_start..bounds.end, NZUsize!(64 * 1024), ReadOptions::default())
+                    .await
+                {
+                    pin_mut!(stream);
+                    while let Some(Ok(batch)) = stream.next().await {
+                        for raw in batch.items {
+                            match cbor2::from_slice::<PagedIndexJournalFrame>(&raw) {
+                                Ok(PagedIndexJournalFrame::Snapshot { snapshot })
+                                    if snapshot.height <= anchor.height =>
+                                {
+                                    replayed_idx = Some(snapshot);
+                                }
+                                Ok(PagedIndexJournalFrame::Delta { delta }) => {
+                                    if let Some(ref mut cur) = replayed_idx {
+                                        if delta.height == cur.height + 1
+                                            && delta.height <= anchor.height
+                                        {
+                                            Self::apply_paged_index_delta(cur, delta);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let saved_idx = replayed_idx.filter(|idx| {
+            idx.height == anchor.height && idx.state_root == anchor.state_root
+        });
 
         let used_fast_index = saved_idx.is_some();
         if let Some(idx) = saved_idx {
             let db = self.try_db_ref()?;
             let mut pc = PagedChainCache::new(cache_budget_bytes, strict_audit, panic_on_miss);
-            pc.live_app_keys = idx.live_app_keys.iter().map(|b| **b).collect();
-            pc.total_app_rows = pc.live_app_keys.len();
-            for &(d, v) in &idx.delegation_stake_keys {
-                pc.live_stake_keys.insert(StakeKey::Delegation(d, v));
-            }
+            pc.total_app_rows = idx.total_app_rows as usize;
+            pc.total_stake_rows = idx.total_stake_rows as usize;
             for &(inst, prop, obj) in &idx.checkpoint_keys {
                 let ck = StakeKey::Checkpoint(
                     WindowId {
@@ -1294,10 +1487,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                     },
                     obj,
                 );
-                pc.live_stake_keys.insert(ck);
                 pc.checkpoint_keys.insert(ck);
             }
-            pc.total_stake_rows = pc.live_stake_keys.len();
             for kb in &idx.active_sealed_proposal_keys {
                 let raw = db
                     .get(&FixedBytes::new(**kb))
@@ -1346,7 +1537,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                     match decode_state_db_entry(&key_arr, &v)? {
                         DecodedStateEntry::App(val) => {
                             let ak = val.key()?;
-                            built_idx.live_app_keys.insert(ByteArray::new(ak));
+                            built_idx.total_app_rows += 1;
                             if matches!(&val, AppValue::Record(r)
                                 if r.record.module_role == Some(ModuleRole::Proposals)
                                     && GovernanceProposal::decode(&r.record).ok().is_some_and(|p| p.sealed.is_some()))
@@ -1357,13 +1548,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                         }
                         DecodedStateEntry::Stake(row) => {
                             let sk = row.key();
-                            match sk {
-                                StakeKey::Delegation(d, v) => {
-                                    built_idx.delegation_stake_keys.push((d, v));
-                                }
-                                StakeKey::Checkpoint(w, obj) => {
-                                    built_idx.checkpoint_keys.push((w.instance, w.proposal, obj));
-                                }
+                            built_idx.total_stake_rows += 1;
+                            if let StakeKey::Checkpoint(w, obj) = sk {
+                                built_idx.checkpoint_keys.insert((w.instance, w.proposal, obj));
                             }
                             pc.seed_stake_row(sk, row);
                         }
@@ -1374,18 +1561,30 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                     }
                 }
             }
-            built_idx.delegation_stake_keys.sort();
-            built_idx.checkpoint_keys.sort();
             chain.restore_from_state_entries_paged(
                 &static_anchor,
                 *anchor.header_hash,
                 core_entries,
                 pc,
             )?;
-            let idx_bytes = cbor2::to_canonical_vec(&built_idx)
-                .map_err(|e| format!("encode PersistedPagedCoreIndex: {e}"))?;
+            let frame = PagedIndexJournalFrame::Snapshot {
+                snapshot: built_idx.clone(),
+            };
+            let frame_bytes = cbor2::to_canonical_vec(&frame)
+                .map_err(|e| format!("encode PagedIndex Snapshot: {e}"))?;
+            let journal = self.take_paged_index_journal()?;
+            let (journal, snap_pos) = journal.append(&frame_bytes).await.map_err(|e| {
+                self.poisoned = true;
+                format!("PagedIndex initial snapshot append failed: {e}")
+            })?;
+            let (journal, _) = journal.prune(snap_pos).await.map_err(|e| {
+                self.poisoned = true;
+                format!("PagedIndex initial snapshot prune failed: {e}")
+            })?;
+            self.paged_index_journal = Some(journal);
+            self.paged_index_dirty = true;
             let mut meta = self.take_head_meta()?;
-            meta.put(meta_paged_index_key(), idx_bytes);
+            meta.put(meta_paged_index_key(), snap_pos.to_be_bytes().to_vec());
             self.head_meta = Some(meta);
             self.head_dirty = true;
             self.flush_head().await?;

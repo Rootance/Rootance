@@ -1539,3 +1539,107 @@ fn qvsp_phase5_strict_prefetch_covers_all_tx_families_with_zero_misses() {
     );
     step_strict_prefetch(&mut c, t2 + 2 * DAY_MS + 10_000, vec![exec_prop]);
 }
+
+#[test]
+fn revoke_cert_admission_validates_reason_utc_and_pipelined_nonces() {
+    use crate::mtc_plants::{cert_smt_key, CertLifecycleStatus, CtCertRecord};
+    use crate::system_ops::SystemOp;
+
+    let (mut c, u) = g0::setup(2, true);
+    let (owner, stranger) = (&u[0], &u[1]);
+    let serial: Vec<u8> = vec![0x01, 0x23, 0x45, 0x67, 0x89];
+    let smt_key = cert_smt_key(&c.ica_ski, &serial);
+    let h = c.next_block_height().unwrap();
+    c.apply_system_op(SystemOp::UpsertCertRecord {
+        record_key: smt_key.into(),
+        height: h,
+        record: CtCertRecord {
+            serial_bytes: serial.clone().into(),
+            subject_dn: "CN=rev-test.example".into(),
+            spki_sha256: [0x42; 32].into(),
+            logged_at_height: h,
+            updated_at_height: h,
+            expires_at_height: h + 100_000,
+            status: CertLifecycleStatus::Active,
+            expires_at_unix_secs: 0,
+        },
+    })
+    .unwrap();
+    c.apply_system_op(SystemOp::SetCertOwner {
+        serial_be: serial.clone().into(),
+        owner: owner.0,
+    })
+    .unwrap();
+    c.pending_system_ops.clear();
+
+    let snap = ChainAuthSnapshot::from_chain(&c);
+    let min_nonce = c.accounts[&owner.0].tx_nonce + 1;
+    assert!(c.accounts[&owner.0].total_gas() > 0);
+
+    for n in [min_nonce, min_nonce + 1] {
+        // Invalid subscriber revocation reason (`99`) rejected at any pipelined nonce.
+        let bad_reason = g0::tx(
+            &c,
+            owner,
+            n,
+            SystemPrimitivePayload::RevokeCert {
+                serial_be: serial.clone().into(),
+                reason_code: 99,
+                revocation_utc: String::new(),
+            },
+        );
+        assert!(snap.verify_mempool_tx_admission(&bad_reason).is_err());
+
+        // Invalid RFC 5280 `revocation_utc` rejected at any pipelined nonce.
+        let bad_utc = g0::tx(
+            &c,
+            owner,
+            n,
+            SystemPrimitivePayload::RevokeCert {
+                serial_be: serial.clone().into(),
+                reason_code: 1,
+                revocation_utc: "not-a-timestamp".into(),
+            },
+        );
+        assert!(snap.verify_mempool_tx_admission(&bad_utc).is_err());
+
+        // Unknown serial rejected even at future pipelined nonce on a funded account.
+        let missing_serial = g0::tx(
+            &c,
+            owner,
+            n,
+            SystemPrimitivePayload::RevokeCert {
+                serial_be: vec![0xFF; 8].into(),
+                reason_code: 1,
+                revocation_utc: String::new(),
+            },
+        );
+        assert!(snap.verify_mempool_tx_admission(&missing_serial).is_err());
+
+        // Valid owner revocation passes at both `min_nonce` and `min_nonce + 1`.
+        let valid = g0::tx(
+            &c,
+            owner,
+            n,
+            SystemPrimitivePayload::RevokeCert {
+                serial_be: serial.clone().into(),
+                reason_code: 1,
+                revocation_utc: String::new(),
+            },
+        );
+        assert!(snap.verify_mempool_tx_admission(&valid).is_ok());
+    }
+
+    // Non-owner revocation is rejected at admission.
+    let unowned = g0::tx(
+        &c,
+        stranger,
+        c.accounts[&stranger.0].tx_nonce + 1,
+        SystemPrimitivePayload::RevokeCert {
+            serial_be: serial.into(),
+            reason_code: 1,
+            revocation_utc: String::new(),
+        },
+    );
+    assert!(snap.verify_mempool_tx_admission(&unowned).is_err());
+}

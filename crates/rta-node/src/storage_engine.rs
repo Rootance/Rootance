@@ -126,6 +126,9 @@ pub const AUTH_HOT_RETENTION_BLOCKS: u64 = 43_200;
 /// Default production page-cache budget (`256 MiB` = `16,384` × `16 KiB` pages, `RFC-002 §7.1`).
 pub const DEFAULT_PRODUCTION_PAGE_CACHE_MB: usize = 256;
 
+/// Default production QVSP / G0 hot row cache budget (`128 MiB`; `0` disables paged mode).
+pub const DEFAULT_PRODUCTION_APP_CACHE_MB: usize = 128;
+
 const META_PREFIX_GENESIS: u8 = 0;
 const META_PREFIX_ANCHOR: u8 = 1;
 const META_PREFIX_GENESIS_DIGEST: u8 = 2;
@@ -139,8 +142,8 @@ fn meta_paged_index_key() -> U64 {
     U64::new(META_PREFIX_PAGED_INDEX, 0)
 }
 
-/// Compact `HeadMeta` index of core non-paged `StateDb` keys plus active QVSP/G0 key sets
-/// (`Task 5.2`: enables sub-second cold restarts without streaming millions of `APPC/APPR/STKE` rows).
+/// Compact snapshot of core non-paged `StateDb` keys plus bounded G0/G3 active sets
+/// (`Task 5.2`: written only on initial build and periodic compaction, never per-block).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Cbor)]
 struct PersistedPagedCoreIndex {
     #[cbor(key = 1)]
@@ -149,14 +152,56 @@ struct PersistedPagedCoreIndex {
     state_root: ByteArray<32>,
     #[cbor(key = 3)]
     core_keys: BTreeSet<ByteArray<32>>,
-    #[cbor(key = 4)]
-    live_app_keys: BTreeSet<ByteArray<32>>,
-    #[cbor(key = 5)]
-    delegation_stake_keys: Vec<(AccountId, AccountId)>,
     #[cbor(key = 6)]
-    checkpoint_keys: Vec<(u64, u64, rta_core::stake::StakeObject)>,
+    checkpoint_keys: BTreeSet<(u64, u64, rta_core::stake::StakeObject)>,
     #[cbor(key = 7)]
     active_sealed_proposal_keys: BTreeSet<ByteArray<32>>,
+    #[cbor(key = 8)]
+    #[serde(default)]
+    total_app_rows: u64,
+    #[cbor(key = 9)]
+    #[serde(default)]
+    total_stake_rows: u64,
+}
+
+/// Incremental `O(|delta|)` per-block journal frame (`~100–400 B`) appended to
+/// `paged_index_journal` so `PersistedPagedCoreIndex` is never serialized per block.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Cbor)]
+struct PagedIndexDeltaEntry {
+    #[cbor(key = 1)]
+    height: u64,
+    #[cbor(key = 2)]
+    state_root: ByteArray<32>,
+    #[cbor(key = 3)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    core_upserts: Vec<ByteArray<32>>,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    core_deletes: Vec<ByteArray<32>>,
+    #[cbor(key = 5)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    checkpoint_upserts: Vec<(u64, u64, rta_core::stake::StakeObject)>,
+    #[cbor(key = 6)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    checkpoint_deletes: Vec<(u64, u64, rta_core::stake::StakeObject)>,
+    #[cbor(key = 7)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sealed_upserts: Vec<ByteArray<32>>,
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sealed_deletes: Vec<ByteArray<32>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+enum PagedIndexJournalFrame {
+    Snapshot {
+        #[cbor(key = 1)]
+        snapshot: PersistedPagedCoreIndex,
+    },
+    Delta {
+        #[cbor(key = 2)]
+        delta: PagedIndexDeltaEntry,
+    },
 }
 
 fn meta_pending_mtc_key() -> U64 {
@@ -1112,6 +1157,8 @@ pub struct StorageEngine<E: StorageContext + Spawner + Supervisor, S: Strategy =
     prepared_batches: BTreeMap<u64, PreparedSpeculativeBatch<S>>,
     speculative_batches: BTreeMap<[u8; 32], RegisteredSpeculativeBatch<S>>,
     paged_core_index: Option<PersistedPagedCoreIndex>,
+    paged_index_journal: Option<VariableJournal<E, Vec<u8>>>,
+    paged_index_dirty: bool,
 }
 
 mod commit;
@@ -1162,8 +1209,23 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             .ok_or_else(|| "STORAGE_ENGINE_POISONED: StateDb handle missing".into())
     }
 
+    fn take_paged_index_journal(&mut self) -> Result<VariableJournal<E, Vec<u8>>, String> {
+        self.check_not_poisoned()?;
+        self.paged_index_journal
+            .take()
+            .ok_or_else(|| "STORAGE_ENGINE_POISONED: PagedIndex journal handle missing".into())
+    }
+
     /// Flush the recoverable mirror when the queue drains or closes.
     pub async fn flush_head(&mut self) -> Result<(), String> {
+        if self.paged_index_dirty {
+            let journal = self.take_paged_index_journal()?;
+            self.paged_index_journal = Some(journal.sync().await.map_err(|e| {
+                self.poisoned = true;
+                format!("PagedIndex journal sync failed: {e}")
+            })?);
+            self.paged_index_dirty = false;
+        }
         if self.head_dirty {
             let meta = self.take_head_meta()?;
             self.head_meta = Some(meta.sync().await.map_err(|e| {

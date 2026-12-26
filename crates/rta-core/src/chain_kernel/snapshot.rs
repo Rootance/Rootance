@@ -159,6 +159,102 @@ pub struct ChainLedgerSnapshot {
 }
 
 impl ChainLedgerSnapshot {
+    /// Constructs a canonical empty unsealed genesis snapshot (`height == 0`) with the five
+    /// reserved Proof-of-Service system pool accounts initialized.
+    pub fn empty_unsealed_genesis(chain_id: impl Into<String>, master_key_id: [u8; 32]) -> Self {
+        let accounts = [
+            AccountId::VALIDATOR_POOL,
+            AccountId::SIGNER_POOL,
+            AccountId::ARCHIVE_POOL,
+            AccountId::INSURANCE_POOL,
+            AccountId::TREASURY_POOL,
+        ]
+        .into_iter()
+        .map(|sys_acct| PasskeyAccountState {
+            account_id: sys_acct,
+            credentials: BTreeMap::new(),
+            pq_lock: true,
+            key_epoch: 1,
+            tx_nonce: 0,
+            locked_bond_uqtn: 0,
+            delegated_uqtn: 0,
+            unbonding_uqtn: 0,
+            unbond_unlock_height: 0,
+            liquid_uqtn: 0,
+            minted_gas: 0,
+            received_gas: 0,
+            guardian_account: None,
+            guardian_policy_ref: None,
+            pending_recovery: None,
+            recovery_frozen_until_unix_ms: 0,
+            is_l2_signer: false,
+            randao_nonce: 0,
+            randao_commit: ByteArray::new([0u8; 32]),
+            unbond_unlock_unix_ms: 0,
+            stake_sheet: None,
+            locked_governance_gas: 0,
+            locked_storage_gas: 0,
+        })
+        .collect();
+        let reg = CertRegistryLedger::new();
+        Self {
+            chain_id: chain_id.into(),
+            height: 0,
+            total_liquid_and_locked_supply_uqtn: 0,
+            cumulative_burned_uqtn: 0,
+            cumulative_slashed_uqtn: 0,
+            accounts,
+            delegations: Vec::new(),
+            cert_owners: Vec::new(),
+            smt_snapshot: reg.to_snapshot(),
+            threshold_accounting: crate::threshold::Accounting::genesis(master_key_id),
+            threshold_history: crate::threshold_history::History::default(),
+            next_call_id: 1,
+            next_bundle_id: 1,
+            last_block_header_hash: ByteArray::new([0u8; 32]),
+            block_summaries: Vec::new(),
+            completed_receipts: Vec::new(),
+            pending_syscalls: Vec::new(),
+            total_gas_supply: 0,
+            cumulative_gas_minted: 0,
+            cumulative_gas_consumed: 0,
+            gas_rate: GasRateState::genesis(0),
+            emission_ema: EmissionEmaState::genesis(0),
+            reserve_rate_votes: Vec::new(),
+            cumulative_gas_refunded: 0,
+            identity_registry: Vec::new(),
+            clock_genesis_unix_ms: 0,
+            last_block_timestamp_ms: 0,
+            staking_rewards: StakingRewardLedger::default(),
+            pending_system_ops: Vec::new(),
+            used_dacme_attestations: Vec::new(),
+            l2_signers: Vec::new(),
+            committee_epochs: Vec::new(),
+            processed_fraud_proofs: Vec::new(),
+            genesis_unix_ms: 0,
+            fast_beacon: ByteArray::new([0u8; 32]),
+            latest_strong_beacon: ByteArray::new([0u8; 32]),
+            latest_strong_beacon_round: 0,
+            beacon_window_blocks: 0,
+            beacon_buffer: Vec::new(),
+            beacon_entries: Vec::new(),
+            beacon_l1_validators: Vec::new(),
+            beacon_window_slots: 0,
+            active_beacon_round_start_height: 0,
+            active_beacon_round_start_slot: 0,
+            header_log_peaks: Vec::new(),
+            header_log_tree_size: 0,
+            active_beacon_batch_id: None,
+            vetkd_masters: Vec::new(),
+            vetkd_directory: None,
+            qvsp: None,
+            app_rows: Vec::new(),
+            g0_cutover: None,
+            stake_rows: Vec::new(),
+            governed_dacme: None,
+        }
+    }
+
     /// Configures the initial 1-hour window Gas target (`target_gas_per_window`) on an unsealed
     /// genesis snapshot (`R-02`), checking that `24 * target` fits within `u64` overhang arithmetic.
     pub fn set_target_gas_per_window(&mut self, target: u64) -> Result<(), String> {

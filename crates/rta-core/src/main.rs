@@ -672,6 +672,7 @@ SERVE OPTIONS (secure defaults: public-DNS HTTP-01 + SSRF guard, no faucet, no g
   --mtc-landmark-interval-secs <SECS>  Promote MTC landmarks this often (default: 3600; 0 = off)
   --mtc-max-log-age-days <DAYS> Start a new MTC log this long after its first landmark (default: 30; 0 = off)
   --mtc-max-log-entries <N>     Start a new MTC log at this many entries (default: 0 = off)
+  --target-gas-per-window <GAS> Initial 1-hour window Gas target on fresh genesis (default: 10000)
   --sponsor-eab <KID:SECRET>    Register an RFC 8555 EAB HMAC-SHA256 sponsor (repeatable)
 
 LOCAL DEVELOPMENT ONLY (never on a network-reachable node; all single-host Root/ICA & vetKD keys derive from genesis_seed):
@@ -776,6 +777,23 @@ fn parse_serve_config(args: &[String]) -> Result<GatewayConfig, String> {
                 cfg.mtc_landmark_interval_secs = s
                     .parse()
                     .map_err(|_| format!("invalid --mtc-landmark-interval-secs '{}'", s))?;
+            }
+            "--target-gas-per-window" => {
+                i += 1;
+                let s = args
+                    .get(i)
+                    .ok_or("--target-gas-per-window requires <GAS>")?;
+                let val: u64 = s
+                    .parse()
+                    .map_err(|_| format!("invalid --target-gas-per-window '{s}'"))?;
+                if val == 0
+                    || val
+                        .checked_mul(rta_core::chain_kernel::GAS_OVERHANG_BUFFER_WINDOWS)
+                        .is_none()
+                {
+                    return Err(format!("out-of-range --target-gas-per-window '{val}'"));
+                }
+                cfg.target_gas_per_window = Some(val);
             }
             "--mtc-max-log-entries" | "--mtc-max-log-age-days" => {
                 let flag = args[i].clone();

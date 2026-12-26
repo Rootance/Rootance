@@ -1087,6 +1087,36 @@ fn qvsp_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
         );
         assert_eq!(unprefetched.err().unwrap(), "PAGED_PREFETCH_MISSING");
 
+        // An incomplete prefetch (`strict_audit = true, panic_on_miss = false`) MUST return a
+        // clean `PAGED_PREFETCH_KEY_MISS` error instead of silently returning `None` or panicking!
+        let incomplete_pf = rta_core::chain_kernel::paged_cache::BlockPrefetchContext {
+            apps: rta_core::mtc_plants::PrefetchedBacking::new(BTreeMap::new(), 0, true, false),
+            stake: rta_core::mtc_plants::PrefetchedBacking::new(BTreeMap::new(), 0, true, false),
+            expired_checkpoints: Vec::new(),
+        };
+        let miss_err = paged_chain
+            .prepare_simplex_block_filtered_with_randao_hints_and_prefetch(
+                proposer,
+                h7,
+                ts7,
+                h7,
+                [0x77; 32],
+                None,
+                vec![],
+                vec![],
+                vec![],
+                block7_txs.clone(),
+                None,
+                Some(&incomplete_pf),
+                false,
+            )
+            .err()
+            .expect("incomplete prefetch must error");
+        assert!(
+            miss_err.starts_with("PAGED_PREFETCH_KEY_MISS"),
+            "unexpected miss error: {miss_err}"
+        );
+
         let paged_out = paged_chain
             .prepare_simplex_block_filtered_with_randao_hints_and_prefetch(
                 proposer,
@@ -1169,7 +1199,30 @@ fn qvsp_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
             <[u8; 32]>::from(reopened2.try_state_root().unwrap()),
             blk7.state_root
         );
+        reopened2.flush_head().await.unwrap();
         drop(reopened2);
+
+        // Cold restart #2b into paged mode after incremental `PagedIndexJournalFrame::Delta` (Block 7):
+        // proves per-block delta journal replays on top of H=6 snapshot without rewriting the snapshot!
+        let mut reopened_delta =
+            StorageEngine::open_simulation(context.child("paged_run3_delta"), "val-p5")
+                .await
+                .unwrap();
+        let mut paged_chain_h7 = make_small_chain(77);
+        let (anchor_delta, fast_delta) = reopened_delta
+            .restore_chain_paged(&mut paged_chain_h7, TIGHT_BUDGET, true, false)
+            .await
+            .unwrap();
+        assert!(
+            fast_delta,
+            "incremental PagedIndexJournalFrame::Delta must replay on fast boot"
+        );
+        assert_eq!(*anchor_delta.unwrap().state_root, blk7.state_root);
+        assert_eq!(
+            paged_chain_h7.export_global_economics_state(),
+            ref_chain.export_global_economics_state()
+        );
+        drop(reopened_delta);
 
         // Cold restart #3 into full-RAM mode: proves the QMDB state committed by the 16 KiB
         // paged node reconstructs bit-for-bit identical `v8_state_root()` as full-RAM `ref_chain`!
@@ -1183,5 +1236,293 @@ fn qvsp_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
             .unwrap();
         assert_eq!(*anchor3.unwrap().state_root, blk7.state_root);
         assert_eq!(full_restored.v8_state_root(), ref_chain.v8_state_root());
+    });
+}
+
+#[test]
+fn qvsp_paged_unfinalized_ancestor_write_survives_cache_eviction() {
+    use crate::consensus_node::{
+        spawn_qmdb_committer, ConsensusState, GenesisTemplate, SimplexAutomaton,
+    };
+    use crate::mldsa_scheme::{
+        default_simplex_namespace, MlDsa65PrivateKey, MlDsa65SimplexScheme,
+    };
+    use commonware_cryptography::{sha256::Digest as Sha256Digest, Signer as _};
+    use commonware_p2p::simulated::{Config as SimNetCfg, Network as SimNet};
+    use commonware_runtime::Quota;
+    use commonware_utils::{ordered::Set, TryCollect, NZU32};
+    use rta_core::qvsp::{
+        AppBlueprint, BondAccountingMode, CollectionDraft, CollectionPolicy, CollectionRef,
+        MAX_APP_RECORD_WIRE_BYTES, MutationMode, NamespaceOwner, QvspAction, QvspRequest,
+        RecordInput, ScalarAttr, VerifyGuard,
+    };
+
+    deterministic::Runner::seeded(20261226).start(|context| async move {
+        let sk0 = MlDsa65PrivateKey::from_seed_bytes([0x51; 32]);
+        let (_, fips_sk0) = ml_dsa_65::KG::keygen_from_seed(&[0x51; 32]);
+        let pk0 = sk0.public_key();
+        let val_acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, pk0.as_array(), 0);
+        let participants: Set<_> = vec![pk0.clone()].into_iter().try_collect().unwrap();
+        let mut val_map = BTreeMap::new();
+        val_map.insert(pk0.clone(), val_acct);
+
+        let mut template =
+            GenesisTemplate::deterministic("qtn-paged-anc", 0x77, 1_750_000_000_000, val_map);
+        template
+            .genesis_snapshot
+            .set_target_gas_per_window(100_000)
+            .unwrap();
+        template.genesis_snapshot.schedule_qvsp(1).unwrap();
+        template.genesis_snapshot.schedule_qvsp_q1(1).unwrap();
+        let mut gchain = template
+            .instantiate_chain(&template.genesis_snapshot)
+            .unwrap();
+        gchain
+            .apply_system_op(SystemOp::RegisterAccount {
+                account: val_acct,
+                credential: PasskeyCredential {
+                    cred_id: "v0".into(),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: pk0.as_array().to_vec().into(),
+                    webauthn_rp_id_sha256: None,
+                },
+                derivation_nonce: 0,
+                pq_lock: true,
+                add_bond_uqtn: 1_000 * MICRO_QTN,
+                add_liquid_uqtn: 1_000_000 * MICRO_QTN,
+            })
+            .unwrap();
+        template.set_genesis_state_from_chain(&mut gchain);
+        let gen_digest = template.genesis_digest();
+        let gen_bytes = crate::consensus_node::digest_bytes(&gen_digest);
+
+        let mut store = StorageEngine::open_simulation(context.child("anc_store"), "anc")
+            .await
+            .unwrap();
+        store.seed_genesis_if_empty(&gchain, gen_bytes).await.unwrap();
+        let mut paged_chain = template
+            .instantiate_chain(&template.genesis_snapshot)
+            .unwrap();
+        // Ultra-tiny 1,536 B cache budget: fits at most ONE ~1 KB record at a time!
+        let (anchor0, _) = store
+            .restore_chain_paged(&mut paged_chain, 1_536, true, false)
+            .await
+            .unwrap();
+        let anchor0 = anchor0.unwrap();
+
+        let scheme =
+            MlDsa65SimplexScheme::signer(default_simplex_namespace(), participants, sk0.clone())
+                .unwrap();
+        let state = Arc::new(std::sync::Mutex::new(ConsensusState::new(
+            template.clone(),
+            scheme,
+        )));
+        state
+            .lock()
+            .unwrap()
+            .restore_checkpoint_chain(Sha256Digest::from(*anchor0.simplex_digest), paged_chain);
+
+        let (archive_tx, archive_rx) = futures::channel::mpsc::unbounded();
+        let _committer = spawn_qmdb_committer(
+            context.child("anc_committer"),
+            store,
+            Arc::clone(&state),
+            archive_rx,
+        );
+        let (net, oracle) = SimNet::new(
+            context.child("anc_net"),
+            SimNetCfg {
+                max_size: 4 * 1024 * 1024,
+                max_peers_per_set: commonware_utils::NZUsize!(4),
+                disconnect_on_block: false,
+                tracked_peer_sets: commonware_utils::NZUsize!(4),
+            },
+        );
+        let _net_h = net.start();
+        let (bf_tx, _bf_rx) = oracle
+            .control(pk0.clone())
+            .register(0, Quota::per_second(NZU32!(100)))
+            .await
+            .unwrap();
+        let automaton = SimplexAutomaton::new(Arc::clone(&state), bf_tx, Some(archive_tx));
+
+        let sign_v = |nonce: u64, payload: SystemPrimitivePayload| {
+            rta_core::chain_kernel::sign_passkey_tx_for_chain(
+                "qtn-paged-anc",
+                val_acct,
+                "v0",
+                nonce,
+                payload,
+                Some(&fips_sk0),
+                None,
+            )
+        };
+        let put_rec = |nonce: u64, key: &[u8], expected_seq: u64, val: u64| {
+            sign_v(
+                nonce,
+                SystemPrimitivePayload::Qvsp {
+                    request: Box::new(QvspRequest {
+                        target: CollectionRef {
+                            ns_owner: NamespaceOwner::Account {
+                                owner_account: val_acct,
+                            },
+                            collection_slug: "hot".into(),
+                            expected_instance_id: 1,
+                            expected_policy_seq: 1,
+                        },
+                        action: QvspAction::PutAppRecord {
+                            value: RecordInput {
+                                record_key: key.to_vec().into(),
+                                expected_seq_no: expected_seq,
+                                schema_id: [9u8; 32].into(),
+                                expires_at_unix_ms: 0,
+                                attrs: vec![ScalarAttr::Uint64 { val }],
+                                body: vec![val as u8; 900].into(),
+                            },
+                        },
+                        projection: Default::default(),
+                        read_collections: vec![],
+                        max_debit_gas: 50,
+                    }),
+                },
+            )
+        };
+
+        // Block 1 (UNFINALIZED!): Mint Gas, create "hot", write `rec-target` (`seq=1`), AND write
+        // 4 more ~900 B records so `rec-target` is EVICTED from the 1.5 KiB `BoundedRowCache` while
+        // QMDB `StateDb` is STILL at genesis height 0 (where `rec-target` does NOT exist!).
+        let b1_txs = vec![
+            sign_v(
+                1,
+                SystemPrimitivePayload::BurnQtnForGas {
+                    recipient: val_acct,
+                    gas_amount: 10_000,
+                    max_burn_uqtn: 200_000 * MICRO_QTN,
+                },
+            ),
+            sign_v(
+                2,
+                SystemPrimitivePayload::Qvsp {
+                    request: Box::new(QvspRequest {
+                        target: CollectionRef {
+                            ns_owner: NamespaceOwner::Account {
+                                owner_account: val_acct,
+                            },
+                            collection_slug: "hot".into(),
+                            expected_instance_id: 0,
+                            expected_policy_seq: 0,
+                        },
+                        action: QvspAction::ApplyAppBlueprint {
+                            blueprint: AppBlueprint {
+                                collections: vec![CollectionDraft {
+                                    slug: "hot".into(),
+                                    mutation_mode: MutationMode::MonotonicSeq,
+                                    bond_mode: BondAccountingMode::CollectionVault,
+                                    initial_vault_gas: 2_000,
+                                    max_record_bytes: MAX_APP_RECORD_WIRE_BYTES as u16,
+                                    policy: CollectionPolicy {
+                                        write: VerifyGuard::owner(val_acct),
+                                        revoke_or_delete: Some(VerifyGuard::owner(val_acct)),
+                                        veto: None,
+                                        vetkd_read_guard: None,
+                                    },
+                                }],
+                                initial_records: vec![],
+                            },
+                        },
+                        projection: Default::default(),
+                        read_collections: vec![],
+                        max_debit_gas: 2_500,
+                    }),
+                },
+            ),
+            put_rec(3, b"rec-target", 0, 11),
+            put_rec(4, b"rec-evict-1", 0, 21),
+            put_rec(5, b"rec-evict-2", 0, 22),
+            put_rec(6, b"rec-evict-3", 0, 23),
+            put_rec(7, b"rec-evict-4", 0, 24),
+        ];
+
+        // Propose & verify Block 1 directly in PAGED MODE on `state` + `automaton` WITHOUT finalizing!
+        use commonware_consensus::{
+            simplex::types::Context as SimplexContext,
+            types::{Epoch, Round, View},
+        };
+        {
+            let mut st = state.lock().unwrap();
+            for tx in &b1_txs {
+                st.submit_tx(tx.clone());
+            }
+        }
+        let ts1 = gchain.last_block_timestamp_ms + 2_000;
+        let ctx1 = SimplexContext {
+            round: Round::new(Epoch::new(0), View::new(1)),
+            leader: pk0.clone(),
+            parent: (View::new(0), gen_digest),
+        };
+        let pf1 = automaton
+            .build_paged_block_prefetch(gen_digest, val_acct, ts1, &b1_txs, &[])
+            .await
+            .unwrap();
+        let pending1 = state
+            .lock()
+            .unwrap()
+            .prepare_proposal_with_timestamp_and_prefetch(&ctx1, Some(ts1), true, Some(&pf1))
+            .unwrap();
+        assert_eq!(pending1.accepted_txs.len(), b1_txs.len());
+        let (_, comm1) = automaton
+            .speculative_prepare_on_store(gen_bytes, 1, pending1.prepared.state_delta().clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let (d1, _sblk1, _) = state
+            .lock()
+            .unwrap()
+            .finish_proposal(&ctx1, pending1, Some(comm1))
+            .unwrap();
+
+        // Notice: Block 1 (`d1`) is VERIFIED in `verified_blocks`, NOT finalized in QMDB `StateDb`!
+        // Now prefetch AND propose Block 2 on top of unfinalized parent `d1`, updating `rec-target` at
+        // `expected_seq_no = 1` (which would FAIL if `build_paged_block_prefetch` read `None` from QMDB!).
+        let b2_txs = vec![put_rec(8, b"rec-target", 1, 99)];
+        {
+            let mut st = state.lock().unwrap();
+            for tx in &b2_txs {
+                st.submit_tx(tx.clone());
+            }
+        }
+        let ts2 = ts1 + 2_000;
+        let pf2 = automaton
+            .build_paged_block_prefetch(d1, val_acct, ts2, &b2_txs, &[])
+            .await
+            .unwrap();
+        let target_key = rta_core::qvsp::app_record_state_key(
+            &NamespaceOwner::Account {
+                owner_account: val_acct,
+            },
+            "hot",
+            rta_core::qvsp::FORMAL_SLOT,
+            b"rec-target",
+        )
+        .unwrap();
+        let resolved = pf2.apps.get(&target_key).expect("unfinalized rec-target must resolve");
+        match resolved {
+            rta_core::qvsp::AppValue::Record(r) => {
+                assert_eq!(r.record.seq_no, 1);
+                assert_eq!(r.record.attrs, vec![ScalarAttr::Uint64 { val: 11 }]);
+            }
+            other => panic!("expected Record, got {other:?}"),
+        }
+        let ctx2 = SimplexContext {
+            round: Round::new(Epoch::new(0), View::new(2)),
+            leader: pk0.clone(),
+            parent: (View::new(1), d1),
+        };
+        let pending2 = state
+            .lock()
+            .unwrap()
+            .prepare_proposal_with_timestamp_and_prefetch(&ctx2, Some(ts2), true, Some(&pf2))
+            .unwrap();
+        assert_eq!(pending2.accepted_txs.len(), 1);
     });
 }

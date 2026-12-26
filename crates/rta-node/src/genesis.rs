@@ -238,6 +238,18 @@ impl PublicGenesis {
         if to_canonical_compact_vec(&snapshot)? != g.snapshot.as_slice()
             || snapshot.chain_id != chain_id
             || snapshot.height != 0
+            || snapshot.gas_rate.window_index != 0
+            || snapshot.gas_rate.window_gas_minted != 0
+            || snapshot.gas_rate.window_gas_consumed != 0
+            || snapshot.gas_rate.reserve_epoch != 0
+            || snapshot.gas_rate.window_open_height != 0
+            || snapshot.gas_rate.mint_rate_uqtn < snapshot.gas_rate.reserve_rate_uqtn
+            || snapshot.gas_rate.target_gas_per_window == 0
+            || snapshot
+                .gas_rate
+                .target_gas_per_window
+                .checked_mul(rta_core::chain_kernel::GAS_OVERHANG_BUFFER_WINDOWS)
+                .is_none()
             || snapshot.g0_cutover != g.anchor.g0_cutover
             || snapshot.header_log_tree_size != 0
             || !snapshot.header_log_peaks.is_empty()

@@ -229,6 +229,8 @@ pub struct GatewayConfig {
     pub genesis_template_dir: Option<PathBuf>,
     /// Whether to sign initial ICA & Root CRLs eagerly during startup (default `true`).
     pub eager_initial_crls: bool,
+    /// Optional initial 1-hour window `Gas` target (`target_gas_per_window`) applied on fresh genesis.
+    pub target_gas_per_window: Option<u64>,
 }
 
 impl Default for GatewayConfig {
@@ -254,6 +256,7 @@ impl Default for GatewayConfig {
             vetkd_pool_slots: DEFAULT_PERTURBATION_POOL_SLOTS,
             genesis_template_dir: None,
             eager_initial_crls: true,
+            target_gas_per_window: None,
         }
     }
 }

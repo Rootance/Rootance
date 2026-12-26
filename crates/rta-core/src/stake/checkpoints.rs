@@ -455,7 +455,7 @@ impl Chain {
         match self
             .stake_rows
             .get(&key)
-            .or_else(|| self.paged_cache.as_ref()?.stake_cache.peek(&key))
+            .or_else(|| self.paged_cache.as_ref()?.stake_cache.peek(&key).and_then(Option::as_ref))
         {
             Some(StakeRow::Delegation { stake, .. }) => Some(stake),
             _ => None,
@@ -476,7 +476,7 @@ impl Chain {
             |key| {
                 self.stake_rows
                     .get(key)
-                    .or_else(|| self.paged_cache.as_ref()?.stake_cache.peek(key))
+                    .or_else(|| self.paged_cache.as_ref()?.stake_cache.peek(key).and_then(Option::as_ref))
             },
         )
     }

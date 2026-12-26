@@ -817,6 +817,7 @@ NOTE ON ACCOUNT IDS:
   --id=-xxx or --to=-xxx.
 
 COMMANDS:
+  genesis set-target-gas --snapshot <in.cbor> --out <out.cbor> --target-gas-per-window <gas>
   pq-ii vectors    Print public cross-platform PQ-II test vectors
   ov-ev create-claims --key <ra.json> --chain-id <id> --ra-slug <slug> --vault-gas <n> --max-gas <n>
   ov-ev claim-prepare --key <ra.json> --chain-id <id> --instance <n> --ra-slug <slug> --subscriber <id> --subscriber-cred <name> --tier <1|2|4|8> --claim-key <hex> --dn-cbor <file> --dossier-sha3 <hex> --expires-ms <n> --max-gas <n> --out <request.cbor>
@@ -1642,6 +1643,50 @@ fn verify_cli_vetkd_key(args: &[String], base_url: &str) -> Result<Value, String
     }))
 }
 
+fn run_genesis_cli(args: &[String]) -> Result<(), String> {
+    if args.get(1).map(String::as_str) != Some("set-target-gas") {
+        return Err(
+            "usage: rta-cli genesis set-target-gas --snapshot <in.cbor> --out <out.cbor> --target-gas-per-window <gas>"
+                .into(),
+        );
+    }
+    let input = get_opt_checked(args, "--snapshot")?.ok_or("missing --snapshot <in.cbor>")?;
+    let output = get_opt_checked(args, "--out")?.ok_or("missing --out <out.cbor>")?;
+    if Path::new(&input) == Path::new(&output) {
+        return Err("--snapshot and --out must refer to distinct files".into());
+    }
+    let target_str = get_opt_checked(args, "--target-gas-per-window")?
+        .ok_or("missing --target-gas-per-window <gas>")?;
+    let target: u64 = target_str
+        .parse()
+        .map_err(|_| format!("invalid --target-gas-per-window '{target_str}'"))?;
+    let raw = fs::read(&input).map_err(|e| format!("read {input}: {e}"))?;
+    let mut snap: rta_core::chain_kernel::ChainLedgerSnapshot =
+        rta_core::stable_codec::from_compact_slice(&raw)?;
+    let previous = snap.gas_rate.target_gas_per_window;
+    snap.set_target_gas_per_window(target)?;
+    let encoded = rta_core::stable_codec::to_canonical_compact_vec(&snap)?;
+    if let Some(parent) = Path::new(&output).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let tmp = format!("{output}.tmp");
+    fs::write(&tmp, &encoded).map_err(|e| format!("write {tmp}: {e}"))?;
+    fs::rename(&tmp, &output).map_err(|e| format!("rename {tmp} -> {output}: {e}"))?;
+    println!(
+        "{}",
+        json!({
+            "chainId": snap.chain_id,
+            "previousTargetGasPerWindow": previous,
+            "targetGasPerWindow": snap.gas_rate.target_gas_per_window,
+            "out": output,
+            "bytes": encoded.len(),
+        })
+    );
+    Ok(())
+}
+
 fn load_cert_der(path: &str) -> Result<Vec<u8>, String> {
     let raw = fs::read(path).map_err(|e| format!("read {}: {}", path, e))?;
     if raw.starts_with(b"-----BEGIN ") {
@@ -1668,6 +1713,7 @@ fn run() -> Result<(), String> {
         .to_string();
 
     match args[0].as_str() {
+        "genesis" => run_genesis_cli(&args)?,
         "stake-audit" => println!("{}", stake::audit(&args)?),
         "pq-ii" if args.len() == 2 && args[1] == "vectors" => {
             println!("{}", rta_core::qvsp::pqii_vectors()?);
@@ -1710,4 +1756,63 @@ fn qvsp_q4_cli_interop_vectors() {
     let expected: serde_json::Value =
         serde_json::from_str(include_str!("../../../sdks/pqii-vectors.json")).unwrap();
     assert_eq!(rta_core::qvsp::pqii_vectors().unwrap(), expected);
+}
+
+#[test]
+fn genesis_cli_sets_target_gas_and_protects_source_snapshot() {
+    let snap = rta_core::chain_kernel::ChainLedgerSnapshot::empty_unsealed_genesis(
+        "qtn-cli-gen",
+        [0x33; 32],
+    );
+    let dir = std::env::temp_dir().join(format!("rta-cli-gen-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let in_path = dir.join("in.cbor");
+    let out_path = dir.join("out.cbor");
+    let in_bytes = rta_core::stable_codec::to_canonical_compact_vec(&snap).unwrap();
+    fs::write(&in_path, &in_bytes).unwrap();
+
+    // Rejects overwriting `--snapshot` in place.
+    let same_args = vec![
+        "genesis".to_string(),
+        "set-target-gas".to_string(),
+        "--snapshot".to_string(),
+        in_path.to_str().unwrap().to_string(),
+        "--out".to_string(),
+        in_path.to_str().unwrap().to_string(),
+        "--target-gas-per-window".to_string(),
+        "250000".to_string(),
+    ];
+    assert!(run_genesis_cli(&same_args).is_err());
+
+    // Rejects `0`.
+    let zero_args = vec![
+        "genesis".to_string(),
+        "set-target-gas".to_string(),
+        "--snapshot".to_string(),
+        in_path.to_str().unwrap().to_string(),
+        "--out".to_string(),
+        out_path.to_str().unwrap().to_string(),
+        "--target-gas-per-window".to_string(),
+        "0".to_string(),
+    ];
+    assert!(run_genesis_cli(&zero_args).is_err());
+
+    // Valid target writes canonical compact CBOR snapshot with updated `target_gas_per_window`.
+    let ok_args = vec![
+        "genesis".to_string(),
+        "set-target-gas".to_string(),
+        "--snapshot".to_string(),
+        in_path.to_str().unwrap().to_string(),
+        "--out".to_string(),
+        out_path.to_str().unwrap().to_string(),
+        "--target-gas-per-window".to_string(),
+        "250000".to_string(),
+    ];
+    run_genesis_cli(&ok_args).unwrap();
+    assert_eq!(fs::read(&in_path).unwrap(), in_bytes);
+    let updated: rta_core::chain_kernel::ChainLedgerSnapshot =
+        rta_core::stable_codec::from_compact_slice(&fs::read(&out_path).unwrap()).unwrap();
+    assert_eq!(updated.gas_rate.target_gas_per_window, 250_000);
+    let _ = fs::remove_dir_all(&dir);
 }

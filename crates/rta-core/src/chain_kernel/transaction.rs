@@ -1776,13 +1776,13 @@ fn tx_signature_digest(tx: &SignedPasskeyTx) -> [u8; 32] {
 }
 
 const MLDSA_PK_CACHE_SHARDS: usize = 256;
-const MLDSA_PK_CACHE_PER_SHARD: usize = 64;
+const MLDSA_PK_CACHE_PER_SHARD: usize = 16;
 
 type MlDsaPkShard =
     std::sync::RwLock<Vec<(u64, Box<[u8; PK_BYTES]>, Arc<ml_dsa_65::PublicKey>)>>;
 
-/// 256-shard (`16,384`-slot) bounded cache of parsed FIPS 204 `ML-DSA-65` public keys
-/// (`tr = SHAKE256(pk)` + 6-poly NTT `t1_d2_hat_mont`), using an inline 64-bit tag to skip
+/// 256-shard (`4,096`-slot) bounded cache of parsed FIPS 204 `ML-DSA-65` public keys
+/// (`tr = SHAKE256(pk)` + expanded NTT matrices), using an inline 64-bit tag to skip
 /// non-matching entries without dereferencing `Box<[u8; 1952]>` (`Task 3.1`).
 pub(crate) fn cached_ml_dsa_65_pk(raw: &[u8]) -> Result<Arc<ml_dsa_65::PublicKey>, &'static str> {
     static CACHE: std::sync::OnceLock<Box<[MlDsaPkShard]>> = std::sync::OnceLock::new();
@@ -1818,36 +1818,6 @@ pub(crate) fn cached_ml_dsa_65_pk(raw: &[u8]) -> Result<Arc<ml_dsa_65::PublicKey
     Ok(parsed)
 }
 
-#[derive(Clone)]
-struct ParsedMlDsaPk(Arc<ml_dsa_65::PublicKey>);
-
-impl std::fmt::Debug for ParsedMlDsaPk {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ParsedMlDsaPk(..)")
-    }
-}
-
-impl std::ops::Deref for ParsedMlDsaPk {
-    type Target = ml_dsa_65::PublicKey;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-fn preparsed_account_pks(
-    acct: &PasskeyAccountState,
-) -> Option<Arc<BTreeMap<String, ParsedMlDsaPk>>> {
-    let mut map = BTreeMap::new();
-    for (cid, cred) in &acct.credentials {
-        if cred.alg == CosePasskeyAlg::MlDsa65PostQuantum && cred.webauthn_rp_id_sha256.is_none() {
-            if let Ok(pk) = cached_ml_dsa_65_pk(&cred.public_key_bytes) {
-                map.insert(cid.clone(), ParsedMlDsaPk(pk));
-            }
-        }
-    }
-    (!map.is_empty()).then(|| Arc::new(map))
-}
-
 /// Lock-free immutable account-credential & `dACME` snapshot backed by persistent
 /// [`rpds::RedBlackTreeMapSync`] (`RFC-004` §5.3).
 ///
@@ -1859,24 +1829,21 @@ pub struct ChainAuthSnapshot {
     reveals: crate::qvsp::RevealIndex,
     ica_ski: [u8; 20],
     live_certs: rpds::RedBlackTreeMapSync<Hash256, AccountId>,
-    live_app_keys: rpds::RedBlackTreeSetSync<Hash256>,
+    /// Present only in full-RAM mode; `None` in paged QMDB mode so `ChainAuthSnapshot` never holds
+    /// an unbounded `O(N_apps)` key set in memory.
+    live_app_keys: Option<rpds::RedBlackTreeSetSync<Hash256>>,
     g0_height: Option<u64>,
     pub chain_id: String,
     pub height: u64,
     qvsp: Option<crate::qvsp::QvspEconomics>,
     accounts: rpds::RedBlackTreeMapSync<AccountId, Arc<PasskeyAccountState>>,
-    parsed_pks: rpds::RedBlackTreeMapSync<AccountId, Arc<BTreeMap<String, ParsedMlDsaPk>>>,
     dacme_attestor_pks: Arc<BTreeMap<NodeId, [u8; PK_BYTES]>>,
 }
 
 impl ChainAuthSnapshot {
     pub fn from_chain(chain: &Chain) -> Self {
         let mut accounts = rpds::RedBlackTreeMapSync::new_sync();
-        let mut parsed_pks = rpds::RedBlackTreeMapSync::new_sync();
         for (id, acct) in chain.accounts.iter() {
-            if let Some(pks) = preparsed_account_pks(acct) {
-                parsed_pks.insert_mut(*id, pks);
-            }
             accounts.insert_mut(*id, Arc::new(acct.clone()));
         }
         let mut live_certs = rpds::RedBlackTreeMapSync::new_sync();
@@ -1895,12 +1862,8 @@ impl ChainAuthSnapshot {
                 live_certs.insert_mut(smt_key, *owner);
             }
         }
-        let mut live_app_keys = rpds::RedBlackTreeSetSync::new_sync();
         let mut reveals = crate::qvsp::RevealIndex::default();
-        if let Some(ref pc) = chain.paged_cache {
-            for k in &pc.live_app_keys {
-                live_app_keys.insert_mut(*k);
-            }
+        let live_app_keys = if let Some(ref pc) = chain.paged_cache {
             if chain.qvsp.is_some_and(|q| q.g3.is_some()) {
                 reveals.apply(
                     chain.last_block_timestamp_ms,
@@ -1908,9 +1871,11 @@ impl ChainAuthSnapshot {
                     chain.beacon_entries.iter().map(|(k, v)| (k, Some(v))),
                 );
             }
+            None
         } else {
+            let mut set = rpds::RedBlackTreeSetSync::new_sync();
             for k in chain.app_rows.keys() {
-                live_app_keys.insert_mut(*k);
+                set.insert_mut(*k);
             }
             if chain.qvsp.is_some_and(|q| q.g3.is_some()) {
                 reveals.apply(
@@ -1919,7 +1884,8 @@ impl ChainAuthSnapshot {
                     chain.beacon_entries.iter().map(|(k, v)| (k, Some(v))),
                 );
             }
-        }
+            Some(set)
+        };
         Self {
             reveals,
             ica_ski: chain.ica_ski,
@@ -1930,7 +1896,6 @@ impl ChainAuthSnapshot {
             g0_height: chain.g0_cutover.as_ref().map(|p| p.height),
             qvsp: chain.qvsp,
             accounts,
-            parsed_pks,
             dacme_attestor_pks: Arc::new(chain.dacme_attestor_pks.clone()),
         }
     }
@@ -1939,20 +1904,12 @@ impl ChainAuthSnapshot {
     /// without touching or locking any concurrent reader.
     pub fn updated_with_delta(&self, delta: &StateDelta) -> Self {
         let mut next = self.accounts.clone();
-        let mut next_pks = self.parsed_pks.clone();
         for (id, opt) in &delta.accounts {
             match opt {
                 Some(acct) => {
-                    match preparsed_account_pks(acct) {
-                        Some(pks) => next_pks.insert_mut(*id, pks),
-                        None => {
-                            next_pks.remove_mut(id);
-                        }
-                    }
                     next.insert_mut(*id, Arc::new(acct.clone()));
                 }
                 None => {
-                    next_pks.remove_mut(id);
                     next.remove_mut(id);
                 }
             }
@@ -1969,14 +1926,17 @@ impl ChainAuthSnapshot {
                 live_certs.remove_mut(smt_key);
             }
         }
-        let mut live_app_keys = self.live_app_keys.clone();
-        for (k, opt) in &delta.app_rows {
-            if opt.is_some() {
-                live_app_keys.insert_mut(*k);
-            } else {
-                live_app_keys.remove_mut(k);
+        let live_app_keys = self.live_app_keys.as_ref().map(|prev_set| {
+            let mut set = prev_set.clone();
+            for (k, opt) in &delta.app_rows {
+                if opt.is_some() {
+                    set.insert_mut(*k);
+                } else {
+                    set.remove_mut(k);
+                }
             }
-        }
+            set
+        });
         let mut reveals = self.reveals.clone();
         if self.qvsp.is_some_and(|q| q.g3.is_some()) {
             reveals.apply(
@@ -1995,7 +1955,6 @@ impl ChainAuthSnapshot {
             g0_height: self.g0_height,
             qvsp: delta.global_economics.qvsp,
             accounts: next,
-            parsed_pks: next_pks,
             dacme_attestor_pks: match &delta.governed_dacme {
                 Some(Some(d)) => Arc::new(crate::qvsp::dacme_map(d)),
                 _ => Arc::clone(&self.dacme_attestor_pks),
@@ -2050,7 +2009,9 @@ impl ChainAuthSnapshot {
                         .into(),
                 );
             }
-            if tx.nonce == min_nonce {
+            if tx.nonce == min_nonce
+                || matches!(tx.payload, SystemPrimitivePayload::RevokeCert { .. })
+            {
                 self.check_zero_gas_target_exists(acct, tx)?;
             }
         }
@@ -2058,13 +2019,7 @@ impl ChainAuthSnapshot {
         let q4 = self
             .qvsp
             .and_then(|q| q.q4_at(self.height.saturating_add(1)));
-        let pre_pk = self
-            .parsed_pks
-            .get(&tx.sender)
-            .and_then(|m| m.get(&tx.cred_id))
-            .map(std::ops::Deref::deref);
-        let alg =
-            Chain::verify_signature_at_with_pk(&self.chain_id, acct, tx, &digest, q4, pre_pk)?;
+        let alg = Chain::verify_signature_at(&self.chain_id, acct, tx, &digest, q4)?;
         if let SystemPrimitivePayload::DeriveVetKdByKey {
             scope,
             app_read_deps,
@@ -2232,9 +2187,20 @@ impl ChainAuthSnapshot {
                     return Err("ZERO_GAS_TARGET_MISSING: no matching pending recovery".into());
                 }
             }
-            SystemPrimitivePayload::RevokeCert { serial_be, .. } => {
+            SystemPrimitivePayload::RevokeCert {
+                serial_be,
+                reason_code,
+                revocation_utc,
+            } => {
                 if serial_be.is_empty() || serial_be.len() > 32 {
                     return Err("ZERO_GAS_TARGET_MISSING: invalid certificate serial".into());
+                }
+                validate_subscriber_revocation_reason(*reason_code)?;
+                if !revocation_utc.is_empty() && parse_x509_time(revocation_utc).is_none() {
+                    return Err(
+                        "INVALID_REVOCATION_TIME: revocation_utc must be empty or an RFC 5280 UTCTime/GeneralizedTime (the kernel stamps the block time)"
+                            .into(),
+                    );
                 }
                 let smt_key = crate::mtc_plants::leaf_or_mtc_cert_smt_key(
                     &self.ica_ski,
@@ -2249,13 +2215,16 @@ impl ChainAuthSnapshot {
                 }
             }
             SystemPrimitivePayload::Qvsp { request } => {
+                let Some(ref live_app_keys) = self.live_app_keys else {
+                    return Ok(());
+                };
                 let target_col = request.target.key()?;
                 match &request.action {
                     QvspAction::RevokeAppRecord { record_key, .. }
                     | QvspAction::DeleteOrSweepAppRecord { record_key, .. } => {
                         let k = request.target.record_key(FORMAL_SLOT, record_key)?;
-                        if !self.live_app_keys.contains(&target_col)
-                            || !self.live_app_keys.contains(&k)
+                        if !live_app_keys.contains(&target_col)
+                            || !live_app_keys.contains(&k)
                         {
                             return Err("ZERO_GAS_TARGET_MISSING: absent QVSP formal record".into());
                         }
@@ -2263,8 +2232,8 @@ impl ChainAuthSnapshot {
                     QvspAction::VetoStagedAppRecord { record_key, .. }
                     | QvspAction::SweepStagedAppRecord { record_key, .. } => {
                         let k = request.target.record_key(STAGED_SLOT, record_key)?;
-                        if !self.live_app_keys.contains(&target_col)
-                            || !self.live_app_keys.contains(&k)
+                        if !live_app_keys.contains(&target_col)
+                            || !live_app_keys.contains(&k)
                         {
                             return Err(
                                 "ZERO_GAS_TARGET_MISSING: absent QVSP staged candidate".into(),
@@ -2272,13 +2241,13 @@ impl ChainAuthSnapshot {
                         }
                     }
                     QvspAction::DeleteAppCollection => {
-                        if !self.live_app_keys.contains(&target_col) {
+                        if !live_app_keys.contains(&target_col) {
                             return Err("ZERO_GAS_TARGET_MISSING: absent QVSP collection".into());
                         }
                     }
                     QvspAction::GovernanceV1 { command } => match command.as_ref() {
                         Gov::UninstallAppModule => {
-                            if !self.live_app_keys.contains(&target_col) {
+                            if !live_app_keys.contains(&target_col) {
                                 return Err(
                                     "ZERO_GAS_TARGET_MISSING: absent governance module".into(),
                                 );
@@ -2302,8 +2271,8 @@ impl ChainAuthSnapshot {
                                 FORMAL_SLOT,
                                 &proposal.proposal_id.to_be_bytes(),
                             )?;
-                            if !self.live_app_keys.contains(&target_col)
-                                || !self.live_app_keys.contains(&k)
+                            if !live_app_keys.contains(&target_col)
+                                || !live_app_keys.contains(&k)
                             {
                                 return Err(
                                     "ZERO_GAS_TARGET_MISSING: absent governance proposal".into(),
@@ -2327,8 +2296,8 @@ impl ChainAuthSnapshot {
                                 FORMAL_SLOT,
                                 &proposal_id.to_be_bytes(),
                             )?;
-                            if !self.live_app_keys.contains(&target_col)
-                                || !self.live_app_keys.contains(&k)
+                            if !live_app_keys.contains(&target_col)
+                                || !live_app_keys.contains(&k)
                             {
                                 return Err(
                                     "ZERO_GAS_TARGET_MISSING: absent governance proposal".into(),
@@ -2340,7 +2309,7 @@ impl ChainAuthSnapshot {
                         } => {
                             let k = accreditation_ref()
                                 .record_key(FORMAL_SLOT, slug.as_bytes())?;
-                            if !self.live_app_keys.contains(&k) {
+                            if !live_app_keys.contains(&k) {
                                 return Err(
                                     "ZERO_GAS_TARGET_MISSING: absent RA accreditation".into(),
                                 );
@@ -2368,13 +2337,7 @@ impl ChainAuthSnapshot {
         let q4 = self
             .qvsp
             .and_then(|q| q.q4_at(self.height.saturating_add(1)));
-        let pre_pk = self
-            .parsed_pks
-            .get(&tx.sender)
-            .and_then(|m| m.get(&tx.cred_id))
-            .map(std::ops::Deref::deref);
-        let alg =
-            Chain::verify_signature_at_with_pk(&self.chain_id, acct, tx, &digest, q4, pre_pk)?;
+        let alg = Chain::verify_signature_at(&self.chain_id, acct, tx, &digest, q4)?;
         crate::qvsp::verify_authorization(tx, &digest, false, q4, |id| self.get_account(id))?;
         Ok(alg)
     }
@@ -2456,17 +2419,6 @@ impl Chain {
         precomputed_digest: &[u8; 32],
         q4: Option<crate::qvsp::Q4Schedule>,
     ) -> Result<CosePasskeyAlg, String> {
-        Self::verify_signature_at_with_pk(chain_id, acct, tx, precomputed_digest, q4, None)
-    }
-
-    fn verify_signature_at_with_pk(
-        chain_id: &str,
-        acct: &PasskeyAccountState,
-        tx: &SignedPasskeyTx,
-        precomputed_digest: &[u8; 32],
-        q4: Option<crate::qvsp::Q4Schedule>,
-        preparsed_pk: Option<&ml_dsa_65::PublicKey>,
-    ) -> Result<CosePasskeyAlg, String> {
         if tx.chain_id != chain_id {
             return Err(format!(
                 "wrong chain_id: expected '{}', got '{}'",
@@ -2503,18 +2455,11 @@ impl Chain {
         let verified_msg = match cred.alg {
             CosePasskeyAlg::HybridBiometricPq => return Err("missing WebAuthn RP".into()),
             CosePasskeyAlg::MlDsa65PostQuantum => {
-                if let Some(pk) = preparsed_pk {
-                    let verifier = PasskeyMlDsaVerifier { pk };
-                    Sign1Message::verify_and_decode(&verifier, &tx.signature, Some(&aad)).map_err(
-                        |e| format!("COSE_Sign1 (-49 ML-DSA-65) verification failed: {}", e),
-                    )?
-                } else {
-                    let pk = cached_ml_dsa_65_pk(&cred.public_key_bytes)?;
-                    let verifier = PasskeyMlDsaVerifier { pk: &pk };
-                    Sign1Message::verify_and_decode(&verifier, &tx.signature, Some(&aad)).map_err(
-                        |e| format!("COSE_Sign1 (-49 ML-DSA-65) verification failed: {}", e),
-                    )?
-                }
+                let pk = cached_ml_dsa_65_pk(&cred.public_key_bytes)?;
+                let verifier = PasskeyMlDsaVerifier { pk: &pk };
+                Sign1Message::verify_and_decode(&verifier, &tx.signature, Some(&aad)).map_err(
+                    |e| format!("COSE_Sign1 (-49 ML-DSA-65) verification failed: {}", e),
+                )?
             }
             CosePasskeyAlg::Es256Classical => {
                 let vk = P256VerifyingKey::from_sec1_bytes(&cred.public_key_bytes)

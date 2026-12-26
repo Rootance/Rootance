@@ -555,6 +555,15 @@ impl Chain {
                 filter_ctx,
                 &mut system_ops,
             )?;
+            if let Some(pf) = prefetch {
+                let app_misses = pf.apps.missed_count();
+                let stake_misses = pf.stake.missed_count();
+                if app_misses > 0 || stake_misses > 0 {
+                    return Err(format!(
+                        "PAGED_PREFETCH_KEY_MISS: missed {app_misses} app keys and {stake_misses} stake keys"
+                    ));
+                }
+            }
             Ok((txs, ready))
         });
         self.pending_system_ops = system_ops;
