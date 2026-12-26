@@ -1,45 +1,74 @@
 use super::*;
 
-pub(super) fn status(args: &[String], base_url: &str) -> Result<(), String> {
-    let fmt = cli_wire_format(args)?;
-    if let Some(out) = get_opt_checked(args, "--out")? {
-        let resolved = resolve_output_wire_format(args, &out)?;
-        let cs = http_request(
-            "GET",
-            &format!("{}/chain/status", base_url),
-            None,
-            Some(resolved.content_type()),
-            &[],
-        )?;
-        if cs.status != 200 {
-            return Err(format!("status failed HTTP {}", cs.status));
+fn get_view(base_url: &str, path: &str, fmt: WireFormat) -> Result<Vec<u8>, String> {
+    let r = http_request(
+        "GET",
+        &format!("{base_url}{path}"),
+        None,
+        Some(fmt.content_type()),
+        &[],
+    )?;
+    if r.status != 200 {
+        return Err(format!(
+            "GET {path} failed HTTP {}: {}",
+            r.status,
+            format_http_error_body(fmt, &r.body)
+        ));
+    }
+    Ok(r.body)
+}
+
+fn status_value(fmt: WireFormat, raw: &[u8]) -> Result<Value, String> {
+    // Validator CBOR has integer keys. Standalone status uses the same text keys in both formats.
+    if fmt == WireFormat::Cbor {
+        if let Ok(view) = fmt.decode::<wire_codec::ValidatorStatusResponse>(raw) {
+            return wire_codec::to_json_value(&view);
         }
-        fs::write(&out, &cs.body).map_err(|e| format!("write {out}: {e}"))?;
-        if resolved == WireFormat::Cbor {
+    }
+    fmt.decode(raw)
+}
+
+pub(super) fn chain_id(base_url: &str, fmt: WireFormat) -> Result<String, String> {
+    let raw = get_view(base_url, "/chain/status", fmt)?;
+    let status = status_value(fmt, &raw)?;
+    status["chain_id"]
+        .as_str()
+        .or_else(|| status["chainId"].as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| "missing chain ID in /chain/status".into())
+}
+
+pub(super) fn status(args: &[String], base_url: &str) -> Result<(), String> {
+    let out = get_opt_checked(args, "--out")?;
+    let fmt = match &out {
+        Some(path) => resolve_output_wire_format(args, path)?,
+        None => cli_wire_format(args)?,
+    };
+    let raw = get_view(base_url, "/chain/status", fmt)?;
+    let cv = status_value(fmt, &raw)?;
+    if let Some(out) = out {
+        fs::write(&out, &raw).map_err(|e| format!("write {out}: {e}"))?;
+        if fmt == WireFormat::Cbor {
             println!(
                 "{}",
-                json!({"format": "application/cbor", "bytes": cs.body.len(), "out": out})
+                json!({"format": "application/cbor", "bytes": raw.len(), "out": out})
             );
             return Ok(());
         }
     }
-    let _ = fmt;
-    let cs = http_request(
-        "GET",
-        &format!("{}/chain/status", base_url),
-        None,
-        Some("application/json"),
-        &[],
-    )?;
+    // The stateless gateway may have no PKI upstream.
     let ps = http_request(
         "GET",
-        &format!("{}/pki/status", base_url),
+        &format!("{base_url}/pki/status"),
         None,
-        Some("application/json"),
+        Some(fmt.content_type()),
         &[],
     )?;
-    let cv: Value = serde_json::from_slice(&cs.body).unwrap_or(json!({}));
-    let pv: Value = serde_json::from_slice(&ps.body).unwrap_or(json!({}));
+    let pv: Value = if ps.status == 200 {
+        fmt.decode(&ps.body)?
+    } else {
+        Value::Null
+    };
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
@@ -65,19 +94,7 @@ pub(super) fn faucet(args: &[String], base_url: &str) -> Result<(), String> {
         .parse()
         .map_err(|_| "invalid --gas integer")?;
     let pq_lock = has_flag(args, "--pq-lock");
-    let st_r = http_request(
-        "GET",
-        &format!("{}/chain/status", base_url),
-        None,
-        Some("application/json"),
-        &[],
-    )?;
-    let st_v: Value = serde_json::from_slice(&st_r.body).map_err(|e| e.to_string())?;
-    let chain_id = st_v["chain_id"]
-        .as_str()
-        .or_else(|| st_v["chainId"].as_str())
-        .unwrap_or(DEFAULT_CHAIN_ID)
-        .to_string();
+    let chain_id = chain_id(base_url, fmt)?;
     // Mandatory COSE_Sign1 Proof-of-Possession (only consulted when opening a NEW account;
     // existing accounts are topped up and their credentials are never modified).
     let pop = kf.sign_registration_pop(&chain_id, pq_lock)?;
@@ -171,32 +188,15 @@ pub(super) fn blocks(args: &[String], base_url: &str) -> Result<(), String> {
 }
 
 pub(super) fn audit_smt(args: &[String], base_url: &str) -> Result<(), String> {
-    let _ = cli_wire_format(args)?;
-    let r = http_request(
-        "GET",
-        &format!("{}/chain/audit/smt", base_url),
-        None,
-        Some("application/json"),
-        &[],
-    )?;
-    println!("{}", String::from_utf8_lossy(&r.body));
-    Ok(())
+    let fmt = cli_wire_format(args)?;
+    let raw = get_view(base_url, "/chain/audit/smt", fmt)?;
+    print_json_pretty(&fmt.decode::<Value>(&raw)?)
 }
 
 pub(super) fn reserve_votes(args: &[String], base_url: &str) -> Result<(), String> {
-    let _ = cli_wire_format(args)?;
-    let r = http_request(
-        "GET",
-        &format!("{}/chain/reserve-votes", base_url),
-        None,
-        Some("application/json"),
-        &[],
-    )?;
-    println!("{}", String::from_utf8_lossy(&r.body));
-    if r.status != 200 {
-        return Err(format!("reserve-votes failed HTTP {}", r.status));
-    }
-    Ok(())
+    let fmt = cli_wire_format(args)?;
+    let raw = get_view(base_url, "/chain/reserve-votes", fmt)?;
+    print_json_pretty(&fmt.decode::<Value>(&raw)?)
 }
 
 pub(super) fn tx(args: &[String], base_url: &str) -> Result<(), String> {

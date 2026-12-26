@@ -1820,9 +1820,12 @@ impl StandaloneBeaconProof {
                 let round = self
                     .strong_beacon_round
                     .ok_or("BEACON_PROOF_MALFORMED: missing strong_beacon_round")?;
-                if self.height != block_height || !ct_eq_bytes(&fast, &block_entropy) {
+                if self.height != block_height
+                    || self.timestamp_unix_ms != block_ts_ms
+                    || !ct_eq_bytes(&fast, &block_entropy)
+                {
                     return Err(
-                        "BEACON_PROOF_INVALID: fast_beacon or height mismatches finalized block header"
+                        "BEACON_PROOF_INVALID: latest height, timestamp or fast_beacon mismatches finalized block header"
                             .into(),
                     );
                 }
@@ -1966,7 +1969,15 @@ impl StandaloneBeaconProof {
                 else {
                     return Err("BEACON_PROOF_INVALID: state entry is not StrongBeacon".into());
                 };
-                if &strong_beacon != sb_claim {
+                if &strong_beacon != sb_claim
+                    || self.height != strong_beacon.resolved_height
+                    || self.timestamp_unix_ms != strong_beacon.resolved_timestamp_unix_ms
+                    || self.latest_strong_beacon != Some(strong_beacon.beacon_output)
+                    || !self.strong_beacon_included
+                    || self.fast_beacon.is_some()
+                    || self.threshold_entropy
+                        != (!strong_beacon.weak && strong_beacon.contributor_count > 0)
+                {
                     return Err(
                         "BEACON_PROOF_INVALID: proven StrongBeaconRecord mismatches bundle".into(),
                     );

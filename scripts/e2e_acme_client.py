@@ -956,6 +956,11 @@ def main():
             json.dumps({"account_id": alice_info["accountId"], "add_liquid_uqtn": 1}).encode(),
             "application/json", accept="application/cbor",
         )[0] == 406
+        code, headers, _ = http_req(
+            "POST", f"{BASE_URL}/chain/tx", b"\xa0", "application/cbor",
+            accept="application/cbor;q=0, */*",
+        )
+        assert code == 406 and get_header_ci(headers, "Content-Type") == "application/cbor"
         assert http_req("POST", f"{BASE_URL}/chain/tx", b"{}", "text/plain", accept="application/json")[0] == 415
         run_cli("faucet", "--url", BASE_URL, "--key", alice_k, "--liquid", "50", "--bond", "20", "--pq-lock")
         run_cli("faucet", "--url", BASE_URL, "--key", bob_k, "--liquid", "1", "--bond", "10", "--pq-lock")

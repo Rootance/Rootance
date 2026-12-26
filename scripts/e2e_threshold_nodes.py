@@ -208,6 +208,8 @@ def run(directory):
         order_file.write_bytes(bytes.fromhex(fixture["order"]))
         client = [BIN / "rta-cli", "threshold"]
         gateway = ["--url", "http://" + edge]
+        status = json.loads(subprocess.check_output([BIN / "rta-cli", "status", "--cbor", *gateway], env=env))
+        assert status["chain"]["chain_id"] == "qtn-e2e-21"
         order_response = subprocess.check_output(client + ["order", "--cbor-file", order_file] + gateway)
         admitted = json.loads(order_response)
         assert admitted["response"]["accepted"] and not admitted["verified"] and admitted["format"] == "cbor"

@@ -3,6 +3,22 @@ use super::*;
 use rta_core::chain_kernel::{ThresholdSyscallReceipt, VetKdDeliveryEpoch};
 use rta_core::state_delta::DecodedStateEntry;
 
+pub(super) fn has_pins(args: &[String]) -> Result<bool, String> {
+    for flag in [
+        "--validator-keys",
+        "--trusted-pk",
+        "--consensus-pk-digest",
+        "--validator-set-digest",
+        "--wots-root",
+        "--landmarks",
+    ] {
+        if get_opt_checked(args, flag)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn build_delivery_trust(args: &[String]) -> Result<CliSimplexTrustOwned, String> {
     if has_flag(args, "--allow-unpinned") {
         return Err("threshold delivery verification requires pinned trust".into());
@@ -164,9 +180,7 @@ pub(super) fn load(
             Ok((mpk.for_delivery(&epoch)?, agg))
         }
         (None, Some(path)) => {
-            if get_opt_checked(args, "--validator-keys")?.is_some()
-                || get_opt_checked(args, "--call-id")?.is_some()
-            {
+            if has_pins(args)? || get_opt_checked(args, "--call-id")?.is_some() {
                 return Err("receipt verification requires --delivery".into());
             }
             let (_, agg): (_, AggregatedEncryptedVetKdShare) = read_wire_file(&path)?;
@@ -193,6 +207,20 @@ mod tests {
         let b = [2, 3, 5, 6, 7, 8];
         let books = setup_pairwise_prf_network_for_ids(&a, &mut rng);
         let (first, mut shares) = run_pq_vetkd_dkg_with_ids(1, 3, &a, 1, &books, &mut rng).unwrap();
+        for pin in [
+            "--trusted-pk",
+            "--validator-set-digest",
+            "--wots-root",
+            "--landmarks",
+        ] {
+            let args = ["--agg-share", "share.json", pin, "pin"].map(String::from);
+            assert_eq!(
+                load(&args, first.clone(), "scope", "identity")
+                    .err()
+                    .unwrap(),
+                "receipt verification requires --delivery"
+            );
+        }
         let scope = VetKdIdentityScope::VerifiedDomain {
             identity_uri: "https://example.org".into(),
         };

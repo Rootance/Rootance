@@ -38,7 +38,7 @@ rta-cli vetkd recover-key --mpk mpk.json --tsk tsk.json --delivery delivery.json
   --scope "$CANONICAL_SCOPE" --identity "$IDENTITY" --out identity.json
 ```
 
-若选用纯二进制 CBOR 工作流，只需统一加上 `--format cbor` 并将产物后缀改为 `.cbor`。`ThresholdStatusResponse`（`delivery.json` 或 `delivery.cbor`）内含三层终局证明（`Landmark`、`Stark` 或 `Mldsa65`）与 QMDB 状态证明。接收方独立提供链 ID、调用号和可信验证者公钥，核验后按原交付届次的 K、门限和成员数恢复。`--aggregate-out` 可省略。旧回执用 `--agg-share` 配合原届次的可信 MPK，不能从聚合份额数推断门限。
+若选用纯二进制 CBOR 工作流，只需统一加上 `--format cbor` 并将产物后缀改为 `.cbor`。`ThresholdStatusResponse`（`delivery.json` 或 `delivery.cbor`）内含三层终局证明（`Landmark`、`Stark` 或 `Mldsa65`）与 QMDB 状态证明。接收方独立提供链 ID、调用号和可信验证者公钥，核验后按原交付届次的 K、门限和成员数恢复。`--aggregate-out` 可省略。旧回执用 `--agg-share` 配合原届次的可信 MPK，不能从聚合份额数推断门限。原始聚合份额不含回执证明，因此指定回执信任锚或 `--call-id` 时须使用 `--delivery`。
 
 对已注册 UTC 主钥，保存 `verify-key --record-out master.cbor` 的认证记录并传给 `timelock-encrypt --master-record master.cbor`。精确秒与脉冲模式都检查主钥状态、用途和最终秒数，窗口右端点属于下一窗口。仅凭裸 MPK 无法确认覆盖期。单机 `extract-key` 在派生前检查内联传输密钥文件的配对，显式私有作用域也发送 K。`register-tpk` 交易终局后，`request-key` 可传入 `--tpk-id <hex>`。单机 `extract-key` 或 `derive` 使用该句柄时，还需指定对应的 `--tsk <文件>` 和结构化作用域。公共 UTC 的密钥恢复、归档构造或原子结算失败时，不收取派生费。
 

@@ -40,12 +40,17 @@ fn keygen_tpk(args: &[String]) -> Result<(), String> {
         get_opt(args, "--out-tpk").ok_or("keygen-tpk requires --out-tpk <tpk.json|cbor>")?;
     let out_tsk =
         get_opt(args, "--out-tsk").ok_or("keygen-tpk requires --out-tsk <tsk.json|cbor>")?;
+    if Path::new(&out_tpk) == Path::new(&out_tsk) {
+        return Err("--out-tpk and --out-tsk must be distinct".into());
+    }
+    // Validate both paths before replacing either half of an existing pair.
+    let tsk_fmt = resolve_output_wire_format(args, &out_tsk)?;
+    resolve_output_wire_format(args, &out_tpk)?;
     let mut rng = os_seeded_rng();
     let (tpk, tsk) = generate_transport_keypair(&mut rng);
     let tpk_id = rta_core::pq_vetkd::compute_transport_key_id(&tpk);
-    let (tpk_fmt, tpk_len) = write_wire_file(args, &out_tpk, &tpk, false)?;
-    let tsk_fmt = resolve_output_wire_format(args, &out_tsk)?;
     let tsk_bytes = Zeroizing::new(tsk.to_wire_bytes(tsk_fmt)?);
+    let (tpk_fmt, tpk_len) = write_wire_file(args, &out_tpk, &tpk, false)?;
     write_secret_0600(&out_tsk, &tsk_bytes)?;
     println!(
         "{}",

@@ -1,6 +1,72 @@
 use super::*;
 
 #[test]
+fn vetkd_output_conflict_preserves_the_existing_transport_key_pair() {
+    let dir = env::temp_dir().join(format!("rta-cli-keypair-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let public = dir.join("public.json");
+    let secret = dir.join("secret.cbor");
+    fs::write(&public, b"old public").unwrap();
+    fs::write(&secret, b"old secret").unwrap();
+    let args = [
+        "vetkd",
+        "keygen-tpk",
+        "--format",
+        "json",
+        "--out-tpk",
+        public.to_str().unwrap(),
+        "--out-tsk",
+        secret.to_str().unwrap(),
+    ]
+    .map(String::from);
+    assert!(vetkd::run(&args, "").unwrap_err().contains("conflicts"));
+    let preserved =
+        fs::read(&public).unwrap() == b"old public" && fs::read(&secret).unwrap() == b"old secret";
+    fs::remove_file(public).unwrap();
+    fs::remove_file(secret).unwrap();
+    fs::remove_dir(dir).unwrap();
+    assert!(preserved);
+}
+
+#[test]
+fn cbor_chain_queries_use_the_selected_format() {
+    use std::io::{BufRead, BufReader};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for path in [
+            "/chain/status",
+            "/pki/status",
+            "/chain/audit/smt",
+            "/chain/reserve-votes",
+            "/chain/status",
+        ] {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut req = BufReader::new(&socket).lines().map(Result::unwrap);
+            assert_eq!(req.next().unwrap(), format!("GET {path} HTTP/1.1"));
+            let headers: Vec<_> = req.take_while(|s| !s.is_empty()).collect();
+            assert!(headers.iter().any(|s| s == "Accept: application/cbor"));
+            let body = WireFormat::Cbor
+                .encode(&json!({"chainId": "standalone"}))
+                .unwrap();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/cbor\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            socket.write_all(&body).unwrap();
+        }
+    });
+    let args = ["--format=cbor".to_owned()];
+    chain::status(&args, &url).unwrap();
+    chain::audit_smt(&args, &url).unwrap();
+    chain::reserve_votes(&args, &url).unwrap();
+    assert_eq!(vetkd_chain_id(&args, &url, false).unwrap(), "standalone");
+    server.join().unwrap();
+}
+
+#[test]
 fn vetkd_chain_id_online_checks_gateway_and_zero_deadline_expires_cleanly() {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;

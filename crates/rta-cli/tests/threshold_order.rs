@@ -117,6 +117,7 @@ fn invalid_order_arguments_never_submit_a_signed_order() {
         &["--typo"],
         &["--url="],
         &["--cbor-file", "another.cbor"],
+        &["--format", "cbor", "--format=json"],
         &["stray"],
     ] {
         let output = run(extra);

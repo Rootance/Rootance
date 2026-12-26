@@ -731,6 +731,14 @@ fn has_flag(args: &[String], flag: &str) -> bool {
 }
 
 fn cli_explicit_wire_format(args: &[String]) -> Result<Option<WireFormat>, String> {
+    if args
+        .iter()
+        .filter(|a| *a == "--format" || a.starts_with("--format="))
+        .count()
+        > 1
+    {
+        return Err("duplicate --format option".into());
+    }
     let fmt_opt = match get_opt_checked(args, "--format")? {
         Some(s) => Some(WireFormat::from_name(&s)?),
         None => None,
@@ -882,29 +890,12 @@ fn print_json_pretty<T: Serialize>(val: &T) -> Result<(), String> {
     Ok(())
 }
 
-fn fetch_next_nonce(base_url: &str, account_id: &str) -> Result<(String, u64), String> {
-    fetch_next_nonce_with_format(base_url, account_id, WireFormat::Json)
-}
-
 fn fetch_next_nonce_with_format(
     base_url: &str,
     account_id: &str,
     fmt: WireFormat,
 ) -> Result<(String, u64), String> {
-    let st_r = http_request(
-        "GET",
-        &format!("{}/chain/status", base_url),
-        None,
-        Some("application/json"),
-        &[],
-    )?;
-    let st_v: Value = serde_json::from_slice(&st_r.body).map_err(|e| e.to_string())?;
-    let chain_id = st_v["chain_id"]
-        .as_str()
-        .or_else(|| st_v["chainId"].as_str())
-        .unwrap_or(DEFAULT_CHAIN_ID)
-        .to_string();
-
+    let chain_id = chain::chain_id(base_url, fmt)?;
     let ac_r = http_request(
         "GET",
         &format!("{}/chain/account/{}", base_url, account_id),
@@ -1183,16 +1174,7 @@ fn vetkd_chain_id(args: &[String], base_url: &str, offline: bool) -> Result<Stri
     } else if offline && get_opt_checked(args, "--mpk")?.is_some() {
         return Ok(DEFAULT_CHAIN_ID.to_owned());
     }
-    let response = http_request("GET", &format!("{base_url}/chain/status"), None, None, &[])?;
-    if response.status != 200 {
-        return Err(format!("GET /chain/status failed HTTP {}", response.status));
-    }
-    let status: Value = serde_json::from_slice(&response.body).map_err(|e| e.to_string())?;
-    let live = status["chainId"]
-        .as_str()
-        .or_else(|| status["chain_id"].as_str())
-        .map(str::to_owned)
-        .ok_or_else(|| "missing chainId, specify --chain-id".to_string())?;
+    let live = chain::chain_id(base_url, cli_wire_format(args)?)?;
     if let Some(expected) = explicit {
         if expected != live {
             return Err(format!(

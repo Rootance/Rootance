@@ -129,6 +129,14 @@ pub(super) fn run(args: &[String], base_url: &str) -> Result<(), String> {
     if !(1..1 << 56).contains(&id) {
         return Err("invalid call id".into());
     }
+    let delivery = get_opt_checked(args, "--delivery-out")?;
+    let aggregate_out = get_opt_checked(args, "--aggregate-out")?;
+    if delivery.is_some() && delivery == aggregate_out {
+        return Err("--delivery-out and --aggregate-out must be distinct".into());
+    }
+    for path in delivery.iter().chain(&aggregate_out) {
+        resolve_output_wire_format(args, path)?;
+    }
     let (url, fmt) = proof_request(format!("{base_url}/chain/threshold/{id}"), args)?;
     let response = http_until("GET", &url, None, Some(fmt.content_type()), &[], deadline)?;
     if !matches!(response.status, 200 | 202) {
@@ -139,18 +147,7 @@ pub(super) fn run(args: &[String], base_url: &str) -> Result<(), String> {
         ));
     }
     let status: ThresholdStatusResponse = fmt.decode(&response.body)?;
-    let delivery = get_opt_checked(args, "--delivery-out")?;
-    let aggregate_out = get_opt_checked(args, "--aggregate-out")?;
-    if delivery.is_some() && delivery == aggregate_out {
-        return Err("--delivery-out and --aggregate-out must be distinct".into());
-    }
-    let has_pins = get_opt_checked(args, "--validator-keys")?.is_some()
-        || get_opt_checked(args, "--trusted-pk")?.is_some()
-        || get_opt_checked(args, "--consensus-pk-digest")?.is_some()
-        || get_opt_checked(args, "--validator-set-digest")?.is_some()
-        || get_opt_checked(args, "--wots-root")?.is_some()
-        || get_opt_checked(args, "--landmarks")?.is_some();
-    if has_pins {
+    if vetkd_delivery::has_pins(args)? {
         let chain = get_opt_checked(args, "--chain-id")?.ok_or("expected --chain-id")?;
         if delivery.is_some() && status.kind != "receipt" {
             return Err("wrong chain, call or receipt type".into());

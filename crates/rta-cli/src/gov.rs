@@ -699,7 +699,8 @@ fn submit(
     let nonce = if get_opt_checked(args, "--nonce")?.is_some() {
         number(args, "--nonce")?
     } else {
-        let (remote, n) = fetch_next_nonce(url, &sender.to_string())?;
+        let (remote, n) =
+            fetch_next_nonce_with_format(url, &sender.to_string(), cli_wire_format(args)?)?;
         if remote != chain {
             return Err("chain id mismatch".into());
         }

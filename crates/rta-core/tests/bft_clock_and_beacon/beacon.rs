@@ -370,6 +370,9 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
     )
     .unwrap();
     assert!(v_latest.consensus_pk_pinned);
+    let mut inconsistent = latest_bundle.clone();
+    inconsistent["Standalone"]["timestamp_unix_ms"] = json!(chain.last_block_timestamp_ms + 1);
+    assert!(verify_randomness_beacon_proof_json(&inconsistent, Some(&pk_pin), None).is_err());
     assert_eq!(
         v_latest.derived_randomness.unwrap(),
         derive_onchain_randomness(
@@ -413,6 +416,23 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
     let round_bundle = rta_core::wire_codec::to_json_value(&round_env).unwrap();
     let v_round = verify_randomness_beacon_proof_json(&round_bundle, Some(&pk_pin), None).unwrap();
     assert_eq!(v_round.latest_strong_beacon, chain.latest_strong_beacon);
+    for (field, value) in [
+        ("height", json!(sb1.resolved_height + 1)),
+        (
+            "timestamp_unix_ms",
+            json!(sb1.resolved_timestamp_unix_ms + 1),
+        ),
+        ("latest_strong_beacon", json!("00".repeat(32))),
+        ("fast_beacon", json!("00".repeat(32))),
+        ("threshold_entropy", json!(false)),
+    ] {
+        let mut inconsistent = round_bundle.clone();
+        inconsistent["Standalone"][field] = value;
+        assert!(
+            verify_randomness_beacon_proof_json(&inconsistent, Some(&pk_pin), None).is_err(),
+            "inconsistent {field}"
+        );
+    }
 
     let tsa_key = tsa_digest_state_key(&doc_digest);
     let Some(BeaconNamespaceEntry::TimestampAnchor { timestamp_anchor }) =

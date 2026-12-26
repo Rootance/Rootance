@@ -76,7 +76,7 @@ impl WireFormat {
             .trim()
             .to_ascii_lowercase();
         match essence.as_str() {
-            "application/json" | "application/problem+json" => Ok(Self::Json),
+            "application/json" => Ok(Self::Json),
             "application/cbor" => Ok(Self::Cbor),
             "" => Err("missing Content-Type header (expected application/json or application/cbor)".into()),
             other => Err(format!(
@@ -239,8 +239,8 @@ fn parse_accept_preference(
     };
     let mut best_json: Option<u16> = None;
     let mut best_cbor: Option<u16> = None;
-    let mut best_wildcard: Option<u16> = None;
-    let mut saw_non_zero = false;
+    let mut application: Option<u16> = None;
+    let mut wildcard: Option<u16> = None;
 
     for item in raw.split(',') {
         let mut parts = item.split(';');
@@ -255,45 +255,33 @@ fn parse_accept_preference(
                 q_milli = parse_q_weight(q_str.trim()).unwrap_or(0);
             }
         }
-        if q_milli == 0 {
-            continue;
-        }
-        saw_non_zero = true;
-        match essence.as_str() {
-            "application/json" | "application/problem+json" => {
-                best_json = Some(best_json.map_or(q_milli, |prev| prev.max(q_milli)));
-            }
-            "application/cbor" => {
-                best_cbor = Some(best_cbor.map_or(q_milli, |prev| prev.max(q_milli)));
-            }
-            "*/*" | "application/*" => {
-                best_wildcard = Some(best_wildcard.map_or(q_milli, |prev| prev.max(q_milli)));
-            }
-            _ => {}
-        }
+        let weight = match essence.as_str() {
+            "application/json" => &mut best_json,
+            "application/cbor" => &mut best_cbor,
+            "application/*" => &mut application,
+            "*/*" => &mut wildcard,
+            _ => continue,
+        };
+        *weight = Some(weight.unwrap_or(0).max(q_milli));
     }
 
-    let wildcard = best_wildcard.is_some();
-    match (best_json, best_cbor) {
-        (Some(qj), Some(qc)) => {
-            if qc > qj {
-                Ok((Some(WireFormat::Cbor), true))
-            } else {
-                Ok((Some(WireFormat::Json), true))
-            }
-        }
-        (Some(_), None) => Ok((Some(WireFormat::Json), wildcard)),
-        (None, Some(_)) => Ok((Some(WireFormat::Cbor), wildcard)),
-        (None, None) => {
-            if wildcard || !saw_non_zero {
-                Ok((None, true))
-            } else {
-                Err(format!(
-                    "Not Acceptable: '{raw}' (supported: application/json, application/cbor)"
-                ))
-            }
-        }
+    // A more specific range sets the quality even when it explicitly excludes a format.
+    let fallback = application.or(wildcard).unwrap_or(0);
+    let json = best_json.unwrap_or(fallback);
+    let cbor = best_cbor.unwrap_or(fallback);
+    if json == 0 && cbor == 0 {
+        return Err(format!(
+            "Not Acceptable: '{raw}' (supported: application/json, application/cbor)"
+        ));
     }
+    let preferred = if best_json.is_none() && best_cbor.is_none() {
+        None
+    } else if (cbor, best_cbor.is_some()) > (json, best_json.is_some()) {
+        Some(WireFormat::Cbor)
+    } else {
+        Some(WireFormat::Json)
+    };
+    Ok((preferred, json > 0 && cbor > 0))
 }
 
 fn parse_q_weight(s: &str) -> Option<u16> {
@@ -449,6 +437,75 @@ pub struct TxBatchResponse {
     pub mempool_len: Option<usize>,
     #[cbor(key = 4)]
     pub results: Vec<TxBatchItemResult>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct StorageCommitSummaryView {
+    #[cbor(key = 1)]
+    pub height: u64,
+    #[cbor(key = 2)]
+    pub state_root: serde_bytes::ByteArray<32>,
+    #[cbor(key = 3)]
+    pub block_mmb_root: serde_bytes::ByteArray<32>,
+    #[cbor(key = 4)]
+    pub block_mmb_leaves: u64,
+    #[cbor(key = 5)]
+    pub ct_mmb_root: serde_bytes::ByteArray<32>,
+    #[cbor(key = 6)]
+    pub ct_mmb_leaves: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct ValidatorStatusResponse {
+    #[cbor(key = 1)]
+    pub version: String,
+    #[cbor(key = 2)]
+    pub role: String,
+    #[cbor(key = 3)]
+    pub protocol_version: u32,
+    #[cbor(key = 4)]
+    pub storage_schema_version: u32,
+    #[cbor(key = 5)]
+    pub chain_id: String,
+    #[cbor(key = 6)]
+    pub height: u64,
+    #[cbor(key = 7)]
+    pub finalized_count: usize,
+    #[cbor(key = 8)]
+    pub genesis_unix_ms: u64,
+    #[cbor(key = 9)]
+    pub last_block_timestamp_ms: u64,
+    #[cbor(key = 10)]
+    pub validator_pk: serde_bytes::ByteBuf,
+    #[cbor(key = 11)]
+    pub last_block_header_hash: serde_bytes::ByteArray<32>,
+    #[cbor(key = 12)]
+    pub fast_beacon: serde_bytes::ByteArray<32>,
+    #[cbor(key = 13)]
+    pub latest_strong_beacon: serde_bytes::ByteArray<32>,
+    #[cbor(key = 14)]
+    pub latest_strong_beacon_round: u64,
+    #[cbor(key = 15)]
+    pub beacon_window_blocks: u64,
+    #[cbor(key = 16)]
+    pub beacon_window_slots: u64,
+    #[cbor(key = 17)]
+    pub beacon_buffer_count: usize,
+    #[cbor(key = 18)]
+    pub clock_jump_events_total: u64,
+    #[cbor(key = 19)]
+    pub last_clock_drift_ms: u64,
+    #[cbor(key = 20)]
+    pub proposal_lag_warnings_total: u64,
+    #[cbor(key = 21)]
+    pub total_supply_uqtn: u64,
+    #[cbor(key = 22)]
+    pub total_gas_supply: u64,
+    #[cbor(key = 23)]
+    pub observed_equivocations: usize,
+    #[cbor(key = 24)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_storage_commit: Option<StorageCommitSummaryView>,
 }
 
 /// Isomorphic validator roster payload (`GET /chain/validators` & `GET /rpc/validators`,
@@ -1669,6 +1726,27 @@ mod tests {
         let cbor_bytes = WireFormat::Cbor.encode(&orig).unwrap();
         let from_cbor: SampleWireStruct = WireFormat::Cbor.decode(&cbor_bytes).unwrap();
         assert_eq!(from_cbor, orig);
+    }
+
+    #[test]
+    fn accept_applies_the_most_specific_weight_before_choosing_a_format() {
+        let get = |accept| WireFormat::negotiate_http("GET", None, Some(accept), None);
+        assert!(get("*/*;q=0").is_err());
+        assert!(get("application/json;q=0, application/cbor;q=0").is_err());
+        assert!(get("application/*;q=0, */*").is_err());
+        assert_eq!(get("application/json;q=0, */*").unwrap(), WireFormat::Cbor);
+        assert_eq!(
+            get("application/json;q=0.3, application/*;q=0.8").unwrap(),
+            WireFormat::Cbor
+        );
+        assert_eq!(get("application/cbor, */*").unwrap(), WireFormat::Cbor);
+        let no_cbor = Some("application/cbor;q=0, */*");
+        assert!(WireFormat::negotiate_http("GET", Some("cbor"), no_cbor, None).is_err());
+        assert!(
+            WireFormat::negotiate_http("POST", None, no_cbor, Some("application/cbor")).is_err()
+        );
+        assert!(get("application/problem+json").is_err());
+        assert!(WireFormat::from_content_type("application/problem+json").is_err());
     }
 
     #[test]

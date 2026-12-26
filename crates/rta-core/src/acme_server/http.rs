@@ -224,17 +224,19 @@ pub(super) fn negotiate_or_406(
     match negotiate_wire(req) {
         Ok(fmt) => Some(fmt),
         Err(msg) => {
-            let err = crate::wire_codec::ApiError::new(msg);
-            let bytes = crate::wire_codec::WireFormat::Json
-                .encode_pretty(&err)
+            use crate::wire_codec::{ApiError, WireFormat};
+            let fmt = req
+                .headers
+                .get("content-type")
+                .and_then(|ct| WireFormat::from_content_type(ct).ok())
                 .unwrap_or_default();
-            write_http_response(
+            write_wire_error(
                 stream,
+                fmt,
                 406,
                 "Not Acceptable",
-                "application/json",
-                &[("Vary", "Accept".to_string())],
-                &bytes,
+                &[],
+                &ApiError::new(msg),
             );
             None
         }
