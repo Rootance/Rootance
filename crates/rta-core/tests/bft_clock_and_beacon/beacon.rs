@@ -370,9 +370,21 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
     )
     .unwrap();
     assert!(v_latest.consensus_pk_pinned);
-    let mut inconsistent = latest_bundle.clone();
-    inconsistent["Standalone"]["timestamp_unix_ms"] = json!(chain.last_block_timestamp_ms + 1);
-    assert!(verify_randomness_beacon_proof_json(&inconsistent, Some(&pk_pin), None).is_err());
+    for (field, value) in [
+        ("timestamp_unix_ms", json!(chain.last_block_timestamp_ms + 1)),
+        ("strong_beacon_included", json!(false)),
+        ("threshold_entropy", json!(false)),
+        ("beacon_window_blocks", json!(chain.beacon_window_blocks + 1)),
+        ("beacon_window_slots", json!(chain.beacon_window_slots + 1)),
+        ("randao_reveal", json!("11".repeat(32))),
+    ] {
+        let mut inconsistent = latest_bundle.clone();
+        inconsistent["Standalone"][field] = value;
+        assert!(
+            verify_randomness_beacon_proof_json(&inconsistent, Some(&pk_pin), None).is_err(),
+            "inconsistent latest {field}"
+        );
+    }
     assert_eq!(
         v_latest.derived_randomness.unwrap(),
         derive_onchain_randomness(
@@ -423,7 +435,10 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
             json!(sb1.resolved_timestamp_unix_ms + 1),
         ),
         ("latest_strong_beacon", json!("00".repeat(32))),
+        ("strong_beacon_round", Value::Null),
         ("fast_beacon", json!("00".repeat(32))),
+        ("randao_reveal", json!("22".repeat(32))),
+        ("beacon_window_blocks", json!(30)),
         ("threshold_entropy", json!(false)),
     ] {
         let mut inconsistent = round_bundle.clone();
@@ -506,6 +521,60 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
     let v_hist = verify_randomness_beacon_proof_json(&hist_bundle, Some(&pk_pin), None).unwrap();
     assert!(!v_hist.strong_beacon_verified);
     assert_eq!(v_hist.fast_beacon, blk1.block_entropy);
+    for (field, value) in [
+        ("strong_beacon_round", json!(1)),
+        ("threshold_entropy", json!(true)),
+        ("state_key", json!("33".repeat(32))),
+        ("beacon_window_slots", json!(30)),
+        (
+            "strong_beacon",
+            rta_core::wire_codec::to_json_value(&sb1).unwrap(),
+        ),
+    ] {
+        let mut inconsistent = hist_bundle.clone();
+        inconsistent["Standalone"][field] = value;
+        assert!(
+            verify_randomness_beacon_proof_json(&inconsistent, Some(&pk_pin), None).is_err(),
+            "inconsistent unverified height {field}"
+        );
+    }
+
+    // Tip `"height"` proof with `GLOBAL` state_proof must also validate `state_key`, flags, and window metadata.
+    let tip_blk = chain.finalized_chain.last().unwrap();
+    let tip_height_env = BeaconProofEnvelope::Standalone(StandaloneBeaconProof {
+        beacon_kind: "height".into(),
+        chain_id: tip_blk.chain_id.clone(),
+        height: tip_blk.height,
+        timestamp_unix_ms: tip_blk.timestamp_unix_ms,
+        fast_beacon: Some(ByteArray::new(tip_blk.block_entropy)),
+        strong_beacon_included: true,
+        latest_strong_beacon: Some(ByteArray::new(chain.latest_strong_beacon)),
+        strong_beacon_round: Some(chain.latest_strong_beacon_round),
+        randao_reveal: Some(tip_blk.pos_seal.randao_reveal),
+        next_randao_commit: Some(tip_blk.pos_seal.next_randao_commit),
+        strong_beacon: None,
+        beacon_window_blocks: None,
+        beacon_window_slots: None,
+        threshold_entropy: true,
+        finality: StandaloneFinalityAnchor::from_chain_block(tip_blk, &chain.fast_consensus.pk),
+        state_key: Some(ByteArray::new(global_state_key())),
+        state_proof: Some(chain.v8_state_proof(&global_state_key()).unwrap()),
+    });
+    let tip_height_bundle = rta_core::wire_codec::to_json_value(&tip_height_env).unwrap();
+    assert!(verify_randomness_beacon_proof_json(&tip_height_bundle, Some(&pk_pin), None).is_ok());
+    for (field, value) in [
+        ("state_key", json!("44".repeat(32))),
+        ("strong_beacon_included", json!(false)),
+        ("threshold_entropy", json!(false)),
+        ("beacon_window_blocks", json!(chain.beacon_window_blocks + 1)),
+    ] {
+        let mut inconsistent = tip_height_bundle.clone();
+        inconsistent["Standalone"][field] = value;
+        assert!(
+            verify_randomness_beacon_proof_json(&inconsistent, Some(&pk_pin), None).is_err(),
+            "inconsistent tip height {field}"
+        );
+    }
 
     // `"round"` proof derives immutable randomness independent of proof height (`B03`).
     let v_round_derived = verify_randomness_beacon_proof_json(

@@ -201,46 +201,45 @@ pub(super) fn reserve_votes(args: &[String], base_url: &str) -> Result<(), Strin
 
 pub(super) fn tx(args: &[String], base_url: &str) -> Result<(), String> {
     let sub = args.get(1).ok_or("tx requires a subcommand (see --help)")?;
-    let kp = get_opt(args, "--key").ok_or("tx requires --key <key.json|cbor>")?;
+    let kp = get_opt_checked(args, "--key")?.ok_or("tx requires --key <key.json|cbor>")?;
     let kf = KeyFile::load(&kp)?;
-    let fmt = match cli_explicit_wire_format(args)? {
-        Some(f) => f,
-        None if matches!(sub.as_str(), "replenish-vetkd" | "submit-vetkd-dispute") => {
-            if let Some(p) = get_opt(args, "--file").or_else(|| get_opt(args, "--cbor-file")) {
-                WireFormat::from_path_extension(&p).unwrap_or(cli_wire_format(args)?)
-            } else {
-                cli_wire_format(args)?
-            }
-        }
-        None => cli_wire_format(args)?,
-    };
-    let (chain_id, nonce) = fetch_next_nonce_with_format(base_url, &kf.account_id, fmt)?;
-    let payload = match sub.as_str() {
+    let (fmt, staged_payload) = match sub.as_str() {
         "replenish-vetkd" => {
             let file = get_opt_checked(args, "--file")?
                 .or(get_opt_checked(args, "--cbor-file")?)
                 .ok_or("expected --file <pool.json|cbor> (or --cbor-file)")?;
-            let (_, payload): (_, SystemPrimitivePayload) = read_canonical_wire_file(&file)?;
+            check_input_extension_conflict(args, &file)?;
+            let (file_fmt, payload): (_, SystemPrimitivePayload) = read_canonical_wire_file(&file)?;
+            let fmt = resolve_input_wire_format(args, &file, file_fmt)?;
             if !matches!(
                 payload,
                 SystemPrimitivePayload::ReplenishVetKdPerturbationPool { .. }
             ) {
                 return Err("expected canonical ReplenishVetKdPerturbationPool".into());
             }
-            payload
+            (fmt, Some(payload))
         }
         "submit-vetkd-dispute" => {
             let file = get_opt_checked(args, "--file")?
                 .or(get_opt_checked(args, "--cbor-file")?)
                 .ok_or("expected --file <dispute.json|cbor> (or --cbor-file)")?;
-            let (_, payload): (_, SystemPrimitivePayload) = read_canonical_wire_file(&file)?;
+            check_input_extension_conflict(args, &file)?;
+            let (file_fmt, payload): (_, SystemPrimitivePayload) = read_canonical_wire_file(&file)?;
+            let fmt = resolve_input_wire_format(args, &file, file_fmt)?;
             if !matches!(
                 payload,
                 SystemPrimitivePayload::SubmitVetKdDisputeProof { .. }
             ) {
                 return Err("expected canonical SubmitVetKdDisputeProof".into());
             }
-            payload
+            (fmt, Some(payload))
+        }
+        _ => (cli_wire_format(args)?, None),
+    };
+    let (chain_id, nonce) = fetch_next_nonce_with_format(base_url, &kf.account_id, fmt)?;
+    let payload = match sub.as_str() {
+        "replenish-vetkd" | "submit-vetkd-dispute" => {
+            staged_payload.expect("loaded before nonce fetch")
         }
         "burn-gas" => {
             let gas_amount: u64 = get_opt(args, "--gas")

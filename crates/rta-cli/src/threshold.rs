@@ -77,12 +77,13 @@ fn submit_threshold_order(full_args: &[String], order_args: &[String]) -> Result
         *slot = Some(value);
     }
     let file_path = file.ok_or("expected --file <order.json|cbor> (or --cbor-file)")?;
+    check_input_extension_conflict(full_args, file_path)?;
     if fs::metadata(file_path).map_err(|e| e.to_string())?.len() > 1024 * 1024 {
         return Err("order exceeds 1 MiB".into());
     }
     let (file_fmt, order): (WireFormat, rta_core::threshold::GatewayOrder) =
         read_canonical_wire_file(file_path)?;
-    let fmt = cli_explicit_wire_format(full_args)?.unwrap_or(file_fmt);
+    let fmt = resolve_input_wire_format(full_args, file_path, file_fmt)?;
     let body = fmt.encode(&order)?;
     if body.len() > 1024 * 1024 {
         return Err("order exceeds 1 MiB".into());

@@ -810,6 +810,67 @@ fn resolve_output_wire_format(args: &[String], path: &str) -> Result<WireFormat,
     cli_wire_format(args)
 }
 
+fn check_input_extension_conflict(args: &[String], path: &str) -> Result<(), String> {
+    let explicit = cli_explicit_wire_format(args)?;
+    let _ = cli_wire_format(args)?;
+    if let (Some(cli_fmt), Some(ext_fmt)) = (explicit, WireFormat::from_path_extension(path)) {
+        if cli_fmt != ext_fmt {
+            return Err(format!(
+                "wire format '{}' conflicts with file extension of '{}'",
+                cli_fmt.as_str(),
+                path
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_input_wire_format_with_env(
+    args: &[String],
+    env_format: Option<&str>,
+    path: &str,
+    file_fmt: WireFormat,
+) -> Result<WireFormat, String> {
+    let explicit = cli_explicit_wire_format(args)?;
+    let env_fmt = match env_format.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => Some(WireFormat::from_name(s)?),
+        None => None,
+    };
+    if let Some(cli_fmt) = explicit {
+        if cli_fmt != file_fmt {
+            return Err(format!(
+                "wire format '{}' conflicts with {} input '{}'",
+                cli_fmt.as_str(),
+                file_fmt.as_str(),
+                path
+            ));
+        }
+        return Ok(cli_fmt);
+    }
+    if WireFormat::from_path_extension(path).is_none() {
+        if let Some(ef) = env_fmt {
+            if ef != file_fmt {
+                return Err(format!(
+                    "RTA_FORMAT '{}' conflicts with {} input '{}'",
+                    ef.as_str(),
+                    file_fmt.as_str(),
+                    path
+                ));
+            }
+        }
+    }
+    Ok(file_fmt)
+}
+
+fn resolve_input_wire_format(
+    args: &[String],
+    path: &str,
+    file_fmt: WireFormat,
+) -> Result<WireFormat, String> {
+    let env_val = env::var("RTA_FORMAT").ok();
+    resolve_input_wire_format_with_env(args, env_val.as_deref(), path, file_fmt)
+}
+
 fn read_wire_file<T: DeserializeOwned>(path: &str) -> Result<(WireFormat, T), String> {
     let raw = fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
     let fmt = detect_input_wire_format(path, &raw);

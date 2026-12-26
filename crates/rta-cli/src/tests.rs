@@ -1027,5 +1027,133 @@ fn keygen_and_vanity_reject_format_extension_conflicts_early() {
     assert!(err.contains("conflicts"), "{err}");
     assert_eq!(fs::read(&json_key).unwrap(), b"untouched");
 
+    // Trailing or value-less `--out` on `vanity --key` must fail instead of overwriting `--key`.
+    for bad_args in [
+        vec![
+            "vanity".into(),
+            "--prefix".into(),
+            "A".into(),
+            "--key".into(),
+            json_key.to_str().unwrap().into(),
+            "--out".into(),
+        ],
+        vec![
+            "vanity".into(),
+            "--prefix".into(),
+            "A".into(),
+            "--key".into(),
+            json_key.to_str().unwrap().into(),
+            "--out".into(),
+            "--json".into(),
+        ],
+    ] {
+        let err = keys::vanity(&bad_args).unwrap_err();
+        assert!(err.contains("--out"), "{err}");
+        assert_eq!(fs::read(&json_key).unwrap(), b"untouched");
+    }
+
+    let missing_out = keys::keygen(&["keygen".into(), "--out".into()]).unwrap_err();
+    assert!(missing_out.contains("--out"), "{missing_out}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn threshold_order_and_staged_tx_reject_cross_format_mixing_and_honor_rta_format() {
+    let dir = env::temp_dir().join(format!("rta-cli-order-fmt-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // Validate `resolve_input_wire_format_with_env` directly without mutating process-wide env.
+    assert!(
+        resolve_input_wire_format_with_env(&[], Some("xml"), "order.cbor", WireFormat::Cbor)
+            .is_err()
+    );
+    assert_eq!(
+        resolve_input_wire_format_with_env(&[], Some("json"), "order.cbor", WireFormat::Cbor)
+            .unwrap(),
+        WireFormat::Cbor
+    );
+    assert!(
+        resolve_input_wire_format_with_env(&[], Some("json"), "order_blob", WireFormat::Cbor)
+            .is_err()
+    );
+    assert_eq!(
+        resolve_input_wire_format_with_env(&[], Some("cbor"), "order_blob", WireFormat::Cbor)
+            .unwrap(),
+        WireFormat::Cbor
+    );
+
+    let key_path = dir.join("alice.json");
+    keys::keygen(&[
+        "keygen".into(),
+        "--alg".into(),
+        "es256".into(),
+        "--out".into(),
+        key_path.to_str().unwrap().into(),
+    ])
+    .unwrap();
+
+    let order_cbor = dir.join("order.cbor");
+    let order_json = dir.join("order.json");
+    fs::write(&order_cbor, b"not-read-on-ext-conflict").unwrap();
+    fs::write(&order_json, b"{}").unwrap();
+
+    let err_cbor_vs_json = threshold::run(
+        &[
+            "threshold".into(),
+            "order".into(),
+            "--format".into(),
+            "json".into(),
+            "--cbor-file".into(),
+            order_cbor.to_str().unwrap().into(),
+            "--url".into(),
+            "http://127.0.0.1:9".into(),
+        ],
+        "http://127.0.0.1:9",
+    )
+    .unwrap_err();
+    assert!(err_cbor_vs_json.contains("conflicts"), "{err_cbor_vs_json}");
+
+    let err_json_vs_cbor = threshold::run(
+        &[
+            "threshold".into(),
+            "order".into(),
+            "--cbor".into(),
+            "--file".into(),
+            order_json.to_str().unwrap().into(),
+            "--url".into(),
+            "http://127.0.0.1:9".into(),
+        ],
+        "http://127.0.0.1:9",
+    )
+    .unwrap_err();
+    assert!(err_json_vs_cbor.contains("conflicts"), "{err_json_vs_cbor}");
+
+    // Staged `tx replenish-vetkd` must also reject format conflicts before fetching account nonce.
+    let pool_payload = SystemPrimitivePayload::ReplenishVetKdPerturbationPool {
+        epoch: 1,
+        new_capacity: 16,
+        new_share_commitments: BTreeMap::new(),
+        votes: BTreeMap::new(),
+    };
+    let pool_blob = dir.join("pool_no_ext");
+    fs::write(&pool_blob, WireFormat::Cbor.encode(&pool_payload).unwrap()).unwrap();
+    let err_tx_mix = chain::tx(
+        &[
+            "tx".into(),
+            "replenish-vetkd".into(),
+            "--key".into(),
+            key_path.to_str().unwrap().into(),
+            "--file".into(),
+            pool_blob.to_str().unwrap().into(),
+            "--format".into(),
+            "json".into(),
+        ],
+        "http://127.0.0.1:9",
+    )
+    .unwrap_err();
+    assert!(err_tx_mix.contains("conflicts"), "{err_tx_mix}");
+
     let _ = fs::remove_dir_all(&dir);
 }

@@ -1,15 +1,59 @@
 use super::*;
 
+fn is_keys_cli_flag(token: &str) -> bool {
+    let name = token.split_once('=').map_or(token, |(k, _)| k);
+    matches!(
+        name,
+        "--out"
+            | "--key"
+            | "--alg"
+            | "--prefix"
+            | "--suffix"
+            | "--ignore-case"
+            | "--threads"
+            | "--cred-id"
+            | "--pubkey"
+            | "--format"
+            | "--cbor"
+            | "--json"
+            | "--url"
+    )
+}
+
+/// Like [`get_opt_checked`], and also rejects space-separated `--flag --other-flag` where a
+/// missing option value would otherwise consume the next CLI flag as a path or parameter.
+fn get_keys_opt(args: &[String], flag: &str) -> Result<Option<String>, String> {
+    let eq_prefix = format!("{flag}=");
+    for i in 0..args.len() {
+        if let Some(val) = args[i].strip_prefix(&eq_prefix) {
+            if val.is_empty() {
+                return Err(format!("flag '{flag}' requires a non-empty value"));
+            }
+            return Ok(Some(val.to_string()));
+        }
+        if args[i] == flag {
+            return match args.get(i + 1) {
+                Some(next) if !is_keys_cli_flag(next) => Ok(Some(next.clone())),
+                _ => Err(format!("flag '{flag}' requires a value")),
+            };
+        }
+    }
+    Ok(None)
+}
+
 pub(super) fn keygen(args: &[String]) -> Result<(), String> {
-    let alg_in = get_opt(args, "--alg").unwrap_or_else(|| "mldsa65".to_string());
-    let out = get_opt(args, "--out").ok_or("keygen requires --out <key.json>")?;
+    let alg_in = get_keys_opt(args, "--alg")?.unwrap_or_else(|| "mldsa65".to_string());
+    let out = get_keys_opt(args, "--out")?.ok_or("keygen requires --out <key.json>")?;
     let saved_fmt = resolve_output_wire_format(args, &out)?;
-    let prefix = get_opt(args, "--prefix").unwrap_or_default();
-    let suffix = get_opt(args, "--suffix").unwrap_or_default();
+    let prefix = get_opt_checked(args, "--prefix")?.unwrap_or_default();
+    let suffix = get_opt_checked(args, "--suffix")?.unwrap_or_default();
     let ignore_case = has_flag(args, "--ignore-case");
-    let threads: usize = get_opt(args, "--threads")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
+    let threads: usize = match get_keys_opt(args, "--threads")? {
+        Some(v) => v
+            .parse()
+            .map_err(|_| format!("invalid --threads '{v}'"))?,
+        None => 0,
+    };
     let vanity_filter = if !prefix.is_empty() || !suffix.is_empty() {
         Some(VanityFilter::new(&prefix, &suffix, ignore_case)?)
     } else {
@@ -24,7 +68,7 @@ pub(super) fn keygen(args: &[String]) -> Result<(), String> {
             let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&xi);
             let pk_b = pk.into_bytes();
             let sk_b = Zeroizing::new(sk.into_bytes().to_vec());
-            let cred_id = get_opt(args, "--cred-id").unwrap_or_else(|| "pq-key-1".into());
+            let cred_id = get_keys_opt(args, "--cred-id")?.unwrap_or_else(|| "pq-key-1".into());
             (
                 CosePasskeyAlg::MlDsa65PostQuantum,
                 "ML-DSA-65".to_string(),
@@ -44,7 +88,8 @@ pub(super) fn keygen(args: &[String]) -> Result<(), String> {
             };
             let pk_sec1 = sk.verifying_key().to_sec1_point(true).as_bytes().to_vec();
             let sk_b = Zeroizing::new(sk.to_bytes().to_vec());
-            let cred_id = get_opt(args, "--cred-id").unwrap_or_else(|| "es256-key-1".into());
+            let cred_id =
+                get_keys_opt(args, "--cred-id")?.unwrap_or_else(|| "es256-key-1".into());
             let jwk = AcmeJwk::from_p256_sec1(&pk_sec1)?;
             (
                 CosePasskeyAlg::Es256Classical,
@@ -111,16 +156,19 @@ pub(super) fn keygen(args: &[String]) -> Result<(), String> {
 }
 
 pub(super) fn vanity(args: &[String]) -> Result<(), String> {
-    let prefix = get_opt(args, "--prefix").unwrap_or_default();
-    let suffix = get_opt(args, "--suffix").unwrap_or_default();
+    let prefix = get_opt_checked(args, "--prefix")?.unwrap_or_default();
+    let suffix = get_opt_checked(args, "--suffix")?.unwrap_or_default();
     let ignore_case = has_flag(args, "--ignore-case");
-    let threads: usize = get_opt(args, "--threads")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
+    let threads: usize = match get_keys_opt(args, "--threads")? {
+        Some(v) => v
+            .parse()
+            .map_err(|_| format!("invalid --threads '{v}'"))?,
+        None => 0,
+    };
     let filter = VanityFilter::new(&prefix, &suffix, ignore_case)?;
 
-    if let Some(kp) = get_opt(args, "--key") {
-        let out_path = get_opt(args, "--out").unwrap_or_else(|| kp.clone());
+    if let Some(kp) = get_keys_opt(args, "--key")? {
+        let out_path = get_keys_opt(args, "--out")?.unwrap_or_else(|| kp.clone());
         let _ = resolve_output_wire_format(args, &out_path)?;
         let mut kf = KeyFile::load(&kp)?;
         let alg = kf.cose_alg()?;
@@ -144,8 +192,8 @@ pub(super) fn vanity(args: &[String]) -> Result<(), String> {
             }))
             .unwrap()
         );
-    } else if let Some(pk_hex) = get_opt(args, "--pubkey") {
-        let alg_in = get_opt(args, "--alg").unwrap_or_else(|| "mldsa65".to_string());
+    } else if let Some(pk_hex) = get_keys_opt(args, "--pubkey")? {
+        let alg_in = get_keys_opt(args, "--alg")?.unwrap_or_else(|| "mldsa65".to_string());
         let alg = match alg_in.to_lowercase().as_str() {
             "mldsa65" | "ml-dsa-65" | "-49" => CosePasskeyAlg::MlDsa65PostQuantum,
             "es256" | "p256" | "-7" => CosePasskeyAlg::Es256Classical,

@@ -1820,6 +1820,16 @@ impl StandaloneBeaconProof {
                 let round = self
                     .strong_beacon_round
                     .ok_or("BEACON_PROOF_MALFORMED: missing strong_beacon_round")?;
+                if !self.strong_beacon_included
+                    || self.strong_beacon.is_some()
+                    || self.randao_reveal.is_some()
+                    || self.next_randao_commit.is_some()
+                {
+                    return Err(
+                        "BEACON_PROOF_INVALID: latest bundle carries inconsistent summary flags or unexpected fields"
+                            .into(),
+                    );
+                }
                 if self.height != block_height
                     || self.timestamp_unix_ms != block_ts_ms
                     || !ct_eq_bytes(&fast, &block_entropy)
@@ -1847,10 +1857,18 @@ impl StandaloneBeaconProof {
                 else {
                     return Err("BEACON_PROOF_INVALID: state entry is not Global".into());
                 };
+                let expected_threshold_entropy = round > 0 && strong != [0u8; 32];
                 if g.height != block_height
                     || !ct_eq_bytes(&*g.fast_beacon, &fast)
                     || !ct_eq_bytes(&*g.latest_strong_beacon, &strong)
                     || g.latest_strong_beacon_round != round
+                    || self.threshold_entropy != expected_threshold_entropy
+                    || self
+                        .beacon_window_blocks
+                        .is_some_and(|w| w != g.beacon_window_blocks)
+                    || self
+                        .beacon_window_slots
+                        .is_some_and(|w| w != g.beacon_window_slots)
                 {
                     return Err(
                         "BEACON_PROOF_INVALID: GlobalEconomicsState fields mismatch reported beacon"
@@ -1873,6 +1891,12 @@ impl StandaloneBeaconProof {
                 let fast = *self
                     .fast_beacon
                     .ok_or("BEACON_PROOF_MALFORMED: missing fast_beacon")?;
+                if self.strong_beacon.is_some() {
+                    return Err(
+                        "BEACON_PROOF_INVALID: height bundle must not carry a StrongBeaconRecord"
+                            .into(),
+                    );
+                }
                 if self.height != block_height
                     || self.timestamp_unix_ms != block_ts_ms
                     || !ct_eq_bytes(&fast, &block_entropy)
@@ -1883,6 +1907,12 @@ impl StandaloneBeaconProof {
                     );
                 }
                 if let Some(proof) = &self.state_proof {
+                    if !self.strong_beacon_included {
+                        return Err(
+                            "BEACON_PROOF_INVALID: height bundle with GLOBAL state_proof must set strong_beacon_included"
+                                .into(),
+                        );
+                    }
                     let strong = *self
                         .latest_strong_beacon
                         .ok_or("BEACON_PROOF_MALFORMED: missing latest_strong_beacon")?;
@@ -1890,16 +1920,32 @@ impl StandaloneBeaconProof {
                         .strong_beacon_round
                         .ok_or("BEACON_PROOF_MALFORMED: missing strong_beacon_round")?;
                     let expected_key = global_state_key();
+                    if let Some(sk) = &self.state_key {
+                        if !ct_eq_bytes(&**sk, &expected_key) {
+                            return Err(
+                                "BEACON_PROOF_INVALID: state_key does not match GLOBAL V8 key"
+                                    .into(),
+                            );
+                        }
+                    }
                     let raw = verify_standalone_v8_state_proof(proof, &expected_key, &state_root)?
                         .ok_or("BEACON_PROOF_INVALID: exclusion proof supplied for GLOBAL state")?;
                     let DecodedStateEntry::Global(g) = decode_state_db_entry(&expected_key, raw)?
                     else {
                         return Err("BEACON_PROOF_INVALID: state entry is not Global".into());
                     };
+                    let expected_threshold_entropy = round > 0 && strong != [0u8; 32];
                     if g.height != self.height
                         || !ct_eq_bytes(&*g.fast_beacon, &fast)
                         || !ct_eq_bytes(&*g.latest_strong_beacon, &strong)
                         || g.latest_strong_beacon_round != round
+                        || self.threshold_entropy != expected_threshold_entropy
+                        || self
+                            .beacon_window_blocks
+                            .is_some_and(|w| w != g.beacon_window_blocks)
+                        || self
+                            .beacon_window_slots
+                            .is_some_and(|w| w != g.beacon_window_slots)
                     {
                         return Err(
                             "BEACON_PROOF_INVALID: GlobalEconomicsState mismatches tip height proof"
@@ -1918,9 +1964,22 @@ impl StandaloneBeaconProof {
                         None,
                     )
                 } else {
-                    if self.strong_beacon_included || self.latest_strong_beacon.is_some() {
+                    if self.strong_beacon_included
+                        || self.latest_strong_beacon.is_some()
+                        || self.strong_beacon_round.is_some()
+                        || self.threshold_entropy
+                    {
                         return Err(
                             "BEACON_PROOF_MISSING_STRONG_BEACON_PROOF: latest_strong_beacon supplied without GLOBAL state_proof"
+                                .into(),
+                        );
+                    }
+                    if self.state_key.is_some()
+                        || self.beacon_window_blocks.is_some()
+                        || self.beacon_window_slots.is_some()
+                    {
+                        return Err(
+                            "BEACON_PROOF_INVALID: unverified state metadata supplied without GLOBAL state_proof"
                                 .into(),
                         );
                     }
@@ -1943,7 +2002,7 @@ impl StandaloneBeaconProof {
                     .as_ref()
                     .ok_or("BEACON_PROOF_MALFORMED: missing strong_beacon record")?;
                 let round = sb_claim.round;
-                if self.strong_beacon_round.is_some_and(|r| r != round) {
+                if self.strong_beacon_round != Some(round) {
                     return Err("BEACON_PROOF_MALFORMED: strong_beacon_round mismatch".into());
                 }
                 let expected_key = beacon_round_state_key(round);
@@ -1975,6 +2034,10 @@ impl StandaloneBeaconProof {
                     || self.latest_strong_beacon != Some(strong_beacon.beacon_output)
                     || !self.strong_beacon_included
                     || self.fast_beacon.is_some()
+                    || self.randao_reveal.is_some()
+                    || self.next_randao_commit.is_some()
+                    || self.beacon_window_blocks.is_some()
+                    || self.beacon_window_slots.is_some()
                     || self.threshold_entropy
                         != (!strong_beacon.weak && strong_beacon.contributor_count > 0)
                 {
