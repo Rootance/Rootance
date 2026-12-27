@@ -1244,7 +1244,16 @@ where
     R: P2pReceiver<Name = MlDsa65PublicKey>,
 {
     let (outbox_tx, mut outbox_rx) = futures::channel::mpsc::unbounded::<BatchMessage>();
-    let (batch_store, auth_handle, template, scheme, view_cursor, participants, my_idx_opt) = {
+    let (
+        batch_store,
+        auth_handle,
+        archive_sender,
+        template,
+        scheme,
+        view_cursor,
+        participants,
+        my_idx_opt,
+    ) = {
         let st = state.lock().unwrap();
         let bs = Arc::clone(&st.batch_store);
         let parts: Vec<MlDsa65PublicKey> = st.scheme.participants().iter().cloned().collect();
@@ -1258,6 +1267,7 @@ where
         (
             bs,
             st.auth_snapshot_handle(),
+            st.archive_sender.clone(),
             Arc::clone(&st.template),
             st.scheme.clone(),
             Arc::clone(&st.view_cursor),
@@ -1605,6 +1615,36 @@ where
                             };
                             // Verify ALL Passkey + PoP + dACME signatures + wire costs in parallel OUTSIDE `Mutex<ConsensusState>`!
                             let auth_snap = auth_handle.read().unwrap().clone();
+                            let cold_ids = auth_snap.missing_cold_accounts_for_txs(&txs);
+                            if !cold_ids.is_empty() {
+                                if let Some(ref arch_tx) = archive_sender {
+                                    let keys: Vec<[u8; 32]> = cold_ids
+                                        .iter()
+                                        .map(rta_core::state_delta::acct_state_key)
+                                        .collect();
+                                    if let Some(fetched) =
+                                        committer::query_archive(Some(arch_tx), |reply| {
+                                            ArchiveRequest::PrefetchRawStates(keys, reply)
+                                        })
+                                        .await
+                                    {
+                                        let decoded: Vec<_> = cold_ids
+                                            .into_iter()
+                                            .zip(fetched)
+                                            .map(|(aid, (k, raw_opt))| {
+                                                let acct = raw_opt.and_then(|raw| {
+                                                    match rta_core::state_delta::decode_state_db_entry(&k, &raw).ok()? {
+                                                        rta_core::state_delta::DecodedStateEntry::Account(a) => Some(a),
+                                                        _ => None,
+                                                    }
+                                                });
+                                                (aid, acct)
+                                            })
+                                            .collect();
+                                        auth_snap.seed_cold_accounts(&decoded);
+                                    }
+                                }
+                            }
                             let verified: Vec<Option<MempoolTxEntry>> = {
                                 use rayon::prelude::*;
                                 txs.into_par_iter()

@@ -95,7 +95,14 @@ impl Chain {
             && (inputs.len() >= 2
                 || tx_auth_hints.is_some()
                 || inputs.iter().any(|(tx, _)| tx.qvsp_witness.is_some())))
-        .then(|| self.preverify_stage1_inputs_parallel(&inputs, tx_auth_hints, q4));
+        .then(|| {
+            self.preverify_stage1_inputs_parallel(
+                &inputs,
+                &staged.maps.accounts,
+                tx_auth_hints,
+                q4,
+            )
+        });
         let mut mutated_cred_accounts: BTreeSet<AccountId> = BTreeSet::new();
         let mut accepted_ordinal: usize = 0;
         let mut background_count = 0usize;
@@ -159,10 +166,10 @@ impl Chain {
                 .unwrap_or_else(|| tx.signing_digest());
 
             let tx_for_record = is_candidate.then(|| tx.clone());
-            let cred_mutated_accounts: Option<[Option<AccountId>; 2]> = match &tx.payload {
+            let cred_mutated_accounts: Vec<AccountId> = match &tx.payload {
                 SystemPrimitivePayload::RotateOrAddPasskey { .. }
                 | SystemPrimitivePayload::SetGuardianRecovery { .. }
-                | SystemPrimitivePayload::RevokePasskey { .. } => Some([Some(tx.sender), None]),
+                | SystemPrimitivePayload::RevokePasskey { .. } => vec![tx.sender],
                 SystemPrimitivePayload::Qvsp { request }
                     if request.rotation_keys().is_some()
                         || matches!(
@@ -174,15 +181,21 @@ impl Chain {
                                 )
                         ) =>
                 {
-                    Some([request.target.ns_owner.account().ok(), None])
+                    request.target.ns_owner.account().ok().into_iter().collect()
                 }
                 SystemPrimitivePayload::ExecuteAccountRecovery {
                     recovery_target, ..
-                } => Some([Some(*recovery_target), None]),
+                } => vec![*recovery_target],
                 SystemPrimitivePayload::RegisterAccount { new_account_id, .. } => {
-                    Some([Some(tx.sender), Some(*new_account_id)])
+                    vec![tx.sender, *new_account_id]
                 }
-                _ => None,
+                SystemPrimitivePayload::BatchRegisterAccounts { reg_items, .. } => {
+                    let mut out = Vec::with_capacity(1 + reg_items.len());
+                    out.push(tx.sender);
+                    out.extend(reg_items.iter().map(|i| i.new_account_id));
+                    out
+                }
+                _ => Vec::new(),
             };
             let pulse = tx.payload.governance_pulse();
             let reveal = tx.payload.is_governance_reveal();
@@ -899,10 +912,8 @@ impl Chain {
             match step_res {
                 Ok((item_dirty, payer_id, paid_gas_cost)) => {
                     block_dirty.extend(item_dirty);
-                    if let Some(ids) = cred_mutated_accounts {
-                        for id in ids.into_iter().flatten() {
-                            mutated_cred_accounts.insert(id);
-                        }
+                    for id in cred_mutated_accounts {
+                        mutated_cred_accounts.insert(id);
                     }
                     if let Some(is_tkd) = syscall_kind {
                         if is_filtering && simplex {
@@ -999,7 +1010,9 @@ impl Chain {
             | SystemPrimitivePayload::VetoAccountRecovery { .. }
             | SystemPrimitivePayload::ExecuteAccountRecovery { .. }
             | SystemPrimitivePayload::SetGuardianRecovery { .. }
-            | SystemPrimitivePayload::RegisterAccount { .. } => {
+            | SystemPrimitivePayload::RegisterAccount { .. }
+            | SystemPrimitivePayload::SetInlinePqAuthAnchor { .. }
+            | SystemPrimitivePayload::BatchRegisterAccounts { .. } => {
                 ActionPlan::Credentials(self.plan_credentials(ctx, tx, staged)?)
             }
             SystemPrimitivePayload::BurnQtnForGas { .. }
@@ -1103,6 +1116,12 @@ impl Chain {
             }
             SystemPrimitivePayload::RegisterAccount { new_account_id, .. } => {
                 vec![tx.sender, *new_account_id]
+            }
+            SystemPrimitivePayload::BatchRegisterAccounts { reg_items, .. } => {
+                let mut out = Vec::with_capacity(1 + reg_items.len());
+                out.push(tx.sender);
+                out.extend(reg_items.iter().map(|i| i.new_account_id));
+                out
             }
             _ => vec![tx.sender],
         };

@@ -745,10 +745,13 @@ impl ConsensusState {
     ) -> Option<(
         u64,
         rta_core::chain_kernel::paged_cache::Round1PrefetchPlan,
+        BTreeMap<AccountId, Option<PasskeyAccountState>>,
         BTreeMap<[u8; 32], Option<rta_core::qvsp::AppValue>>,
         BTreeMap<rta_core::stake::StakeKey, Option<rta_core::stake::StakeRow>>,
+        Vec<(AccountId, [u8; 32])>,
         Vec<[u8; 32]>,
         Vec<(rta_core::stake::StakeKey, [u8; 32])>,
+        usize,
         usize,
         usize,
         bool,
@@ -758,10 +761,10 @@ impl ConsensusState {
             return None;
         }
         let ancestors = self.unfinalized_ancestor_deltas(parent_digest)?;
-        let (strict, panic_miss, tot_apps, tot_stakes, plan) = self
+        let (strict, panic_miss, tot_accts, tot_apps, tot_stakes, plan, resident_hit_ids) = self
             .with_parent_chain(parent_digest, |chain| {
                 let pc_ref = chain.paged_cache_ref().ok_or("missing paged cache")?;
-                let plan = rta_core::chain_kernel::paged_cache::collect_block_prefetch_round1(
+                let mut plan = rta_core::chain_kernel::paged_cache::collect_block_prefetch_round1(
                     proposer_account,
                     timestamp_unix_ms,
                     chain.staking_rewards.g0.as_deref(),
@@ -770,12 +773,21 @@ impl ConsensusState {
                     candidate_txs,
                     candidate_orders,
                 );
+                chain.collect_ambient_prefetch_accounts(&[], &mut plan.account_ids);
+                let resident_hits: BTreeSet<AccountId> = plan
+                    .account_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| chain.accounts.contains_key(id))
+                    .collect();
                 Ok((
                     pc_ref.strict_audit,
                     pc_ref.panic_on_miss,
+                    pc_ref.total_paged_accounts,
                     pc_ref.total_app_rows,
                     pc_ref.total_stake_rows,
                     plan,
+                    resident_hits,
                 ))
             })
             .ok()?;
@@ -783,6 +795,26 @@ impl ConsensusState {
         let tip_height = self.canonical_chain.height;
         let inflight = &self.inflight_paged_commits;
         let pc = self.canonical_chain.paged_cache_mut()?;
+        let mut acct_map = BTreeMap::new();
+        let mut missing_accts = Vec::new();
+        for &id in &plan.account_ids {
+            if resident_hit_ids.contains(&id) {
+                continue;
+            }
+            if let Some(opt) = ancestors.iter().find_map(|d| d.accounts.get(&id)) {
+                acct_map.insert(id, opt.clone());
+            } else if let Some(opt) = inflight
+                .iter()
+                .rev()
+                .find_map(|(_, accts, _, _)| accts.get(&id))
+            {
+                acct_map.insert(id, opt.clone());
+            } else if let Some(cached_opt) = pc.account_cache.get(&id).cloned() {
+                acct_map.insert(id, cached_opt);
+            } else {
+                missing_accts.push((id, rta_core::state_delta::acct_state_key(&id)));
+            }
+        }
         let mut app_map = BTreeMap::new();
         let mut missing_apps = Vec::new();
         for &k in &plan.app_keys {
@@ -791,7 +823,7 @@ impl ConsensusState {
             } else if let Some(opt) = inflight
                 .iter()
                 .rev()
-                .find_map(|(_, apps, _)| apps.get(&k))
+                .find_map(|(_, _, apps, _)| apps.get(&k))
             {
                 app_map.insert(k, opt.clone());
             } else if let Some(cached_opt) = pc.app_cache.get(&k).cloned() {
@@ -808,7 +840,7 @@ impl ConsensusState {
             } else if let Some(opt) = inflight
                 .iter()
                 .rev()
-                .find_map(|(_, _, stakes)| stakes.get(&sk))
+                .find_map(|(_, _, _, stakes)| stakes.get(&sk))
             {
                 stake_map.insert(sk, opt.clone());
             } else if let Some(cached_opt) = pc.stake_cache.get(&sk).cloned() {
@@ -820,10 +852,13 @@ impl ConsensusState {
         Some((
             tip_height,
             plan,
+            acct_map,
             app_map,
             stake_map,
+            missing_accts,
             missing_apps,
             missing_stakes,
+            tot_accts,
             tot_apps,
             tot_stakes,
             strict,
@@ -831,15 +866,28 @@ impl ConsensusState {
         ))
     }
 
+    #[allow(clippy::type_complexity)]
     pub(super) fn resolve_paged_prefetch_round2_keys(
         &mut self,
         parent_digest: Sha256Digest,
         extra_app_keys: &BTreeSet<[u8; 32]>,
+        extra_account_ids: &BTreeSet<AccountId>,
     ) -> Option<(
         BTreeMap<[u8; 32], Option<rta_core::qvsp::AppValue>>,
         Vec<[u8; 32]>,
+        BTreeMap<AccountId, Option<PasskeyAccountState>>,
+        Vec<(AccountId, [u8; 32])>,
     )> {
         let ancestors = self.unfinalized_ancestor_deltas(parent_digest)?;
+        let resident_hits: BTreeSet<AccountId> = self
+            .with_parent_chain(parent_digest, |chain| {
+                Ok(extra_account_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| chain.accounts.contains_key(id))
+                    .collect())
+            })
+            .ok()?;
         let inflight = &self.inflight_paged_commits;
         let pc = self.canonical_chain.paged_cache_mut()?;
         let mut hits = BTreeMap::new();
@@ -850,7 +898,7 @@ impl ConsensusState {
             } else if let Some(opt) = inflight
                 .iter()
                 .rev()
-                .find_map(|(_, apps, _)| apps.get(&k))
+                .find_map(|(_, _, apps, _)| apps.get(&k))
             {
                 hits.insert(k, opt.clone());
             } else if let Some(cached_opt) = pc.app_cache.get(&k).cloned() {
@@ -859,21 +907,62 @@ impl ConsensusState {
                 misses.push(k);
             }
         }
-        Some((hits, misses))
+        let mut acct_hits = BTreeMap::new();
+        let mut acct_misses = Vec::new();
+        for &id in extra_account_ids {
+            if resident_hits.contains(&id) {
+                continue;
+            }
+            if let Some(opt) = ancestors.iter().find_map(|d| d.accounts.get(&id)) {
+                acct_hits.insert(id, opt.clone());
+            } else if let Some(opt) = inflight
+                .iter()
+                .rev()
+                .find_map(|(_, accts, _, _)| accts.get(&id))
+            {
+                acct_hits.insert(id, opt.clone());
+            } else if let Some(cached_opt) = pc.account_cache.get(&id).cloned() {
+                acct_hits.insert(id, cached_opt);
+            } else {
+                acct_misses.push((id, rta_core::state_delta::acct_state_key(&id)));
+            }
+        }
+        Some((hits, misses, acct_hits, acct_misses))
     }
 
     pub(super) fn warm_paged_cache_from_prefetched(
         &mut self,
         tip_height_at_plan: u64,
+        fetched_accts: &[(AccountId, Option<PasskeyAccountState>)],
         fetched_apps: &[([u8; 32], Option<rta_core::qvsp::AppValue>)],
         fetched_stakes: &[(rta_core::stake::StakeKey, Option<rta_core::stake::StakeRow>)],
     ) {
         if self.canonical_chain.height != tip_height_at_plan {
             return;
         }
+        let resident_ids: BTreeSet<AccountId> = fetched_accts
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| self.canonical_chain.accounts.contains_key(id))
+            .collect();
         let Some(pc) = self.canonical_chain.paged_cache_mut() else {
             return;
         };
+        for (id, opt) in fetched_accts {
+            if !resident_ids.contains(id) && pc.account_cache.peek(id).is_none() {
+                let wlen = opt
+                    .as_ref()
+                    .map(|a| {
+                        224 + a
+                            .credentials
+                            .values()
+                            .map(|c| c.cred_id.len() + c.public_key_bytes.len() + 48)
+                            .sum::<usize>()
+                    })
+                    .unwrap_or(0);
+                pc.account_cache.put(*id, wlen, opt.clone());
+            }
+        }
         for (k, opt) in fetched_apps {
             if pc.app_cache.peek(k).is_none() {
                 let wlen = opt

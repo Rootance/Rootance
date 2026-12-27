@@ -188,7 +188,7 @@ impl RecoveryRequest {
 }
 
 impl AccountState {
-    pub(crate) fn validate_recovery(&self, now: u64, q4: Option<Q4Schedule>) -> Result<(), String> {
+    pub fn validate_recovery(&self, now: u64, q4: Option<Q4Schedule>) -> Result<(), String> {
         if (self.guardian_policy_ref.is_some() && self.guardian_account.is_some())
             || self
                 .guardian_account

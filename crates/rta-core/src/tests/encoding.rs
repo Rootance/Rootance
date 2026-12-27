@@ -427,6 +427,7 @@ fn test_compact_cbor_keys_and_bstr_encoding_across_state_and_wire() {
         randao_nonce: 0,
         randao_commit: ByteArray::new([0u8; 32]),
         unbond_unlock_unix_ms: 0,
+        inline_pq_auth_anchor: None,
     };
     assert!(crate::chain_kernel::AccountState::from_repr(bad_acct).is_err());
 }

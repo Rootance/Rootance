@@ -195,6 +195,7 @@ impl Chain {
             stake_rows: BTreeMap::new(),
             app_rows: BTreeMap::new(),
             accounts: BTreeMap::new(),
+            newly_created_accounts: BTreeSet::new(),
             delegations: self
                 .delegations
                 .iter()
@@ -817,6 +818,22 @@ impl Chain {
             ) = prev_pools;
             return Err(e);
         }
+        if is_paged {
+            if let Some(ref mut pc) = paged_cache_opt {
+                let to_evict: Vec<AccountId> = self
+                    .accounts
+                    .iter()
+                    .filter(|(_, a)| !is_resident_core_account(a))
+                    .map(|(&id, _)| id)
+                    .collect();
+                for id in to_evict {
+                    if let Some(acct) = self.accounts.remove(&id) {
+                        let wlen = paged_cache::approx_account_wire_bytes(&acct);
+                        pc.account_cache.put(id, wlen, Some(acct));
+                    }
+                }
+            }
+        }
         self.paged_cache = paged_cache_opt.map(Box::new);
         self.ica_dn = anchor.ica_dn();
         self.ica_ski = anchor.ica_ski.into_array();
@@ -977,6 +994,7 @@ impl Chain {
                 .map(|k| (k, self.app_rows.get(&k).cloned()))
                 .collect(),
             accounts,
+            newly_created_accounts: dirty.newly_created_accounts,
             delegations,
             reserve_rate_votes,
             cert_states,

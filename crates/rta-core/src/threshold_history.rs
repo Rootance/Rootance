@@ -255,6 +255,18 @@ pub fn tkd_delivery_anchor_id(
 }
 
 impl Record {
+    /// Accounts whose balances may be credited or refunded when this evidence record resolves.
+    pub fn referenced_accounts(&self) -> [Option<AccountId>; 2] {
+        match &self.body {
+            EvidenceRecord::TkdDelivery {
+                requester,
+                debited_account,
+                ..
+            } => [Some(*requester), *debited_account],
+            _ => [None, None],
+        }
+    }
+
     pub fn new(height: u64, body: EvidenceRecord) -> Result<Self, String> {
         let id = match &body {
             EvidenceRecord::Slash { event } => *event,

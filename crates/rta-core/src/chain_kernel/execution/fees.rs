@@ -65,7 +65,20 @@ impl FeePlan {
             | SystemPrimitivePayload::ChallengeDeliveredTkd { .. }
             | SystemPrimitivePayload::SubmitTkdDisputeProof { .. }
             | SystemPrimitivePayload::FinalizeTkdChallenge { .. }
-            | SystemPrimitivePayload::AnchorTimestampDigest { .. } => GAS_COST_LIGHT_STATE,
+            | SystemPrimitivePayload::AnchorTimestampDigest { .. }
+            | SystemPrimitivePayload::SetInlinePqAuthAnchor { .. } => GAS_COST_LIGHT_STATE,
+            SystemPrimitivePayload::BatchRegisterAccounts { reg_items, .. } => {
+                if !(1..=MAX_BATCH_REGISTER_ACCOUNTS).contains(&reg_items.len()) {
+                    return Err("INVALID_BATCH_REGISTER_ACCOUNTS: count out of 1..=32".into());
+                }
+                let anchor_count = reg_items
+                    .iter()
+                    .filter(|i| i.inline_pq_auth_anchor.is_some())
+                    .count() as u64;
+                GAS_COST_LIGHT_STATE
+                    + (reg_items.len() as u64) * GAS_COST_LIGHT_STATE
+                    + anchor_count * GAS_COST_LIGHT_STATE
+            }
             SystemPrimitivePayload::RegisterTkdTransportKey { periods, .. } => {
                 if !(1..=crate::pq_tkd::lifecycle::MAX_TPK_PERIODS).contains(periods) {
                     return Err("INVALID_TKD_TPK_PERIODS".into());
@@ -230,6 +243,14 @@ impl FeePlan {
                 } => initial_bond_uqtn
                     .checked_add(*initial_liquid_uqtn)
                     .ok_or("funding overflow")?,
+                SystemPrimitivePayload::BatchRegisterAccounts { reg_items, .. } => {
+                    reg_items.iter().try_fold(0u64, |acc, item| {
+                        item.initial_bond_uqtn
+                            .checked_add(item.initial_liquid_uqtn)
+                            .and_then(|v| acc.checked_add(v))
+                            .ok_or_else(|| "batch funding overflow".to_string())
+                    })?
+                }
                 _ => 0,
             };
             if acct.total_gas() < gas_cost {

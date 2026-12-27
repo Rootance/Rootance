@@ -1196,17 +1196,49 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             delta.app_rows.keys().copied().collect();
         let stake_keys_in_delta: std::collections::BTreeSet<[u8; 32]> =
             delta.stake_rows.keys().map(|sk| sk.state_key()).collect();
+        let acct_keys_in_delta: std::collections::BTreeSet<[u8; 32]> = delta
+            .accounts
+            .keys()
+            .map(rta_core::state_delta::acct_state_key)
+            .collect();
         let mut entry = PagedIndexDeltaEntry {
             height,
             state_root: ByteArray::new(state_root_arr),
             ..Default::default()
         };
         for (k, opt_v) in delta.to_kv_writes()? {
-            if app_keys_in_delta.contains(&k) || stake_keys_in_delta.contains(&k) {
+            if app_keys_in_delta.contains(&k)
+                || stake_keys_in_delta.contains(&k)
+                || acct_keys_in_delta.contains(&k)
+            {
                 continue;
             }
             let kb = ByteArray::new(k);
             if opt_v.is_some() {
+                if idx.core_keys.insert(kb) {
+                    entry.core_upserts.push(kb);
+                }
+            } else if idx.core_keys.remove(&kb) {
+                entry.core_deletes.push(kb);
+            }
+        }
+        for (id, opt_acct) in &delta.accounts {
+            let kb = ByteArray::new(rta_core::state_delta::acct_state_key(id));
+            let was_resident = idx.core_keys.contains(&kb);
+            let is_created = delta.newly_created_accounts.contains(id);
+            let was_paged = !was_resident && !is_created;
+            let keep_resident = opt_acct
+                .as_ref()
+                .is_some_and(rta_core::chain_kernel::is_resident_core_account);
+            let now_paged = opt_acct.is_some() && !keep_resident;
+            if !was_paged && now_paged {
+                entry.paged_accounts_delta += 1;
+                idx.total_paged_accounts = idx.total_paged_accounts.saturating_add(1);
+            } else if was_paged && !now_paged {
+                entry.paged_accounts_delta -= 1;
+                idx.total_paged_accounts = idx.total_paged_accounts.saturating_sub(1);
+            }
+            if keep_resident {
                 if idx.core_keys.insert(kb) {
                     entry.core_upserts.push(kb);
                 }
@@ -1271,6 +1303,15 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         }
         for kb in d.sealed_deletes {
             idx.active_sealed_proposal_keys.remove(&kb);
+        }
+        if d.paged_accounts_delta >= 0 {
+            idx.total_paged_accounts = idx
+                .total_paged_accounts
+                .saturating_add(d.paged_accounts_delta as u64);
+        } else {
+            idx.total_paged_accounts = idx
+                .total_paged_accounts
+                .saturating_sub(d.paged_accounts_delta.unsigned_abs());
         }
         idx.height = d.height;
         idx.state_root = d.state_root;
@@ -1479,6 +1520,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         if let Some(idx) = saved_idx {
             let db = self.try_db_ref()?;
             let mut pc = PagedChainCache::new(cache_budget_bytes, strict_audit, panic_on_miss);
+            pc.total_paged_accounts = idx.total_paged_accounts as usize;
             pc.total_app_rows = idx.total_app_rows as usize;
             pc.total_stake_rows = idx.total_stake_rows as usize;
             for &(inst, prop, obj) in &idx.checkpoint_keys {
@@ -1503,13 +1545,51 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 pc.active_sealed_proposals.insert(**kb, val);
             }
             let mut core_entries = Vec::with_capacity(idx.core_keys.len());
+            let mut extra_syscall_acct_keys = std::collections::BTreeSet::new();
             for kb in &idx.core_keys {
                 let raw = db
                     .get(&FixedBytes::new(**kb))
                     .await
                     .map_err(|e| format!("StateDb fast-index core get failed: {e}"))?
                     .ok_or("corrupt PersistedPagedCoreIndex: missing core key")?;
+                match decode_state_db_entry(kb, &raw) {
+                    Ok(DecodedStateEntry::PendingSyscall(call)) => {
+                        let ck = ByteArray::new(rta_core::state_delta::acct_state_key(
+                            &call.caller_account(),
+                        ));
+                        if !idx.core_keys.contains(&ck) {
+                            extra_syscall_acct_keys.insert(ck);
+                        }
+                        if let Some(e) = call.execution() {
+                            let pk = ByteArray::new(rta_core::state_delta::acct_state_key(
+                                &e.debited_account,
+                            ));
+                            if !idx.core_keys.contains(&pk) {
+                                extra_syscall_acct_keys.insert(pk);
+                            }
+                        }
+                    }
+                    Ok(DecodedStateEntry::ThresholdHistory(rec)) => {
+                        for aid in rec.referenced_accounts().into_iter().flatten() {
+                            let ak =
+                                ByteArray::new(rta_core::state_delta::acct_state_key(&aid));
+                            if !idx.core_keys.contains(&ak) {
+                                extra_syscall_acct_keys.insert(ak);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 core_entries.push((**kb, raw));
+            }
+            for kb in extra_syscall_acct_keys {
+                if let Some(raw) = db
+                    .get(&FixedBytes::new(*kb))
+                    .await
+                    .map_err(|e| format!("StateDb fast-index pending syscall account get failed: {e}"))?
+                {
+                    core_entries.push((*kb, raw));
+                }
             }
             chain.restore_from_state_entries_paged(
                 &static_anchor,
@@ -1521,6 +1601,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         } else {
             let mut pc = PagedChainCache::new(cache_budget_bytes, strict_audit, panic_on_miss);
             let mut core_entries = Vec::new();
+            let mut syscall_needed_accts = std::collections::BTreeSet::new();
+            let mut resident_acct_ids = std::collections::BTreeSet::new();
+            let mut paged_gas_sum = 0u64;
             let mut built_idx = PersistedPagedCoreIndex {
                 height: anchor.height,
                 state_root: anchor.state_root,
@@ -1556,10 +1639,68 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                             }
                             pc.seed_stake_row(sk, row);
                         }
+                        DecodedStateEntry::Account(acct)
+                            if !rta_core::chain_kernel::is_resident_core_account(&acct) =>
+                        {
+                            acct.validate_recovery(0, None).ok();
+                            if let Some(ref inline) = acct.inline_pq_auth_anchor {
+                                inline.validate()?;
+                            }
+                            for c in acct.credentials.values() {
+                                rta_core::chain_kernel::validate_passkey_credential(c)?;
+                            }
+                            rta_core::chain_kernel::check_credential_invariants(&acct)?;
+                            let acct_gas = acct
+                                .minted_gas
+                                .checked_add(acct.received_gas)
+                                .ok_or("corrupt StateDb: paged account gas overflow")?;
+                            paged_gas_sum = paged_gas_sum
+                                .checked_add(acct_gas)
+                                .ok_or("corrupt StateDb: total paged gas overflow")?;
+                            built_idx.total_paged_accounts += 1;
+                            let aid = acct.account_id;
+                            pc.seed_account_row(aid, acct);
+                        }
+                        DecodedStateEntry::Account(ref acct) => {
+                            resident_acct_ids.insert(acct.account_id);
+                            built_idx.core_keys.insert(ByteArray::new(key_arr));
+                            core_entries.push((key_arr, v));
+                        }
+                        DecodedStateEntry::PendingSyscall(ref call) => {
+                            syscall_needed_accts.insert(call.caller_account());
+                            if let Some(e) = call.execution() {
+                                syscall_needed_accts.insert(e.debited_account);
+                            }
+                            built_idx.core_keys.insert(ByteArray::new(key_arr));
+                            core_entries.push((key_arr, v));
+                        }
+                        DecodedStateEntry::ThresholdHistory(ref rec) => {
+                            for aid in rec.referenced_accounts().into_iter().flatten() {
+                                syscall_needed_accts.insert(aid);
+                            }
+                            built_idx.core_keys.insert(ByteArray::new(key_arr));
+                            core_entries.push((key_arr, v));
+                        }
                         _ => {
                             built_idx.core_keys.insert(ByteArray::new(key_arr));
                             core_entries.push((key_arr, v));
                         }
+                    }
+                }
+            }
+            if !syscall_needed_accts.is_empty() {
+                let db = self.try_db_ref()?;
+                for aid in syscall_needed_accts {
+                    if resident_acct_ids.contains(&aid) {
+                        continue;
+                    }
+                    let k_arr = rta_core::state_delta::acct_state_key(&aid);
+                    if let Some(raw_v) = db
+                        .get(&FixedBytes::new(k_arr))
+                        .await
+                        .map_err(|e| format!("StateDb stream_range pending account get failed: {e}"))?
+                    {
+                        core_entries.push((k_arr, raw_v));
                     }
                 }
             }
@@ -1569,6 +1710,34 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 core_entries,
                 pc,
             )?;
+            // Verify exact global Gas conservation across resident + paged accounts + storage bonds!
+            // Note: non-staker accounts temporarily passed in `core_entries` for `check_refund_headroom`
+            // are already evicted back out of `chain.accounts` by `restore_from_state_entries_paged`,
+            // so `chain.accounts` holds strictly `is_resident_core_account` rows (`unpromoted_paged_gas == paged_gas_sum`).
+            let resident_gas = chain
+                .accounts
+                .values()
+                .try_fold(0u64, |acc, a| {
+                    a.minted_gas
+                        .checked_add(a.received_gas)
+                        .and_then(|t| acc.checked_add(t))
+                })
+                .ok_or("corrupt StateDb: resident gas overflow")?;
+            let storage_bonds = chain
+                .qvsp_economics()
+                .map(|q| q.locked_gas_supply())
+                .transpose()?
+                .unwrap_or(0);
+            let full_gas = resident_gas
+                .checked_add(paged_gas_sum)
+                .and_then(|s| s.checked_add(storage_bonds))
+                .ok_or("corrupt StateDb: full gas conservation overflow")?;
+            if full_gas != chain.total_gas_supply {
+                return Err(format!(
+                    "corrupt StateDb: resident gas {} + paged gas {} + storage bonds {} != total_gas_supply {}",
+                    resident_gas, paged_gas_sum, storage_bonds, chain.total_gas_supply
+                ));
+            }
             let frame = PagedIndexJournalFrame::Snapshot {
                 snapshot: built_idx.clone(),
             };

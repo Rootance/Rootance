@@ -1014,6 +1014,10 @@ pub enum CanonicalTxPayload {
         #[cbor(key = 11)]
         initial_liquid_uqtn: u64,
     },
+    BatchRegisterAccounts {
+        #[cbor(key = 153)]
+        reg_items: Vec<crate::chain_kernel::AccountRegistrationItem>,
+    },
     DeriveTkdIdentityKey {
         #[cbor(key = 147)]
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1102,7 +1106,20 @@ impl CanonicalTxPayload {
                 return Err("unexpected dACME evidence on application order".into());
             }
         }
+        if let Self::BatchRegisterAccounts { reg_items } = self {
+            if !(1..=crate::chain_kernel::MAX_BATCH_REGISTER_ACCOUNTS).contains(&reg_items.len()) {
+                return Err("INVALID_BATCH_REGISTER_ACCOUNTS: count out of 1..=32".into());
+            }
+            for item in reg_items {
+                if let Some(ref anchor) = item.inline_pq_auth_anchor {
+                    anchor.validate()?;
+                }
+            }
+        }
         if let Self::Standard { payload } = self {
+            if let SystemPrimitivePayload::SetInlinePqAuthAnchor { inline_anchor } = payload {
+                inline_anchor.validate()?;
+            }
             if let SystemPrimitivePayload::DeriveTkdByKey {
                 scope,
                 app_read_deps,
@@ -1114,6 +1131,7 @@ impl CanonicalTxPayload {
             if matches!(
                 payload,
                 SystemPrimitivePayload::RegisterAccount { .. }
+                    | SystemPrimitivePayload::BatchRegisterAccounts { .. }
                     | SystemPrimitivePayload::SubmitBeaconSeed { .. }
                     | SystemPrimitivePayload::DeriveTkdIdentityKey { .. }
                     | SystemPrimitivePayload::RegisterMtcCert { .. }
@@ -1163,6 +1181,9 @@ pub struct TxWitnessEntry {
     #[cbor(key = 5)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beacon_seed: Option<crate::pq_tkd::PqTkdCiphertext>,
+    #[cbor(key = 6)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub batch_initial_pops: Vec<ByteBuf>,
 }
 
 struct Sha256Writer<'a>(&'a mut sha2::Sha256);
@@ -1198,7 +1219,7 @@ impl TxWitnessEntry {
 impl SignedPasskeyTx {
     /// Splits this signed transaction into a compact [`CanonicalTxEntry`] and its detached [`TxWitnessEntry`].
     pub fn split_witness(&self) -> (CanonicalTxEntry, TxWitnessEntry) {
-        let (payload, initial_pop, dacme_signatures) = match &self.payload {
+        let (payload, initial_pop, dacme_signatures, batch_initial_pops) = match &self.payload {
             SystemPrimitivePayload::SubmitBeaconSeed {
                 beacon_round,
                 ciphertext,
@@ -1208,6 +1229,7 @@ impl SignedPasskeyTx {
                     ciphertext_digest: ciphertext.beacon_digest(),
                 },
                 None,
+                Vec::new(),
                 Vec::new(),
             ),
             SystemPrimitivePayload::RegisterAccount {
@@ -1229,6 +1251,18 @@ impl SignedPasskeyTx {
                 },
                 Some(initial_pop.clone()),
                 Vec::new(),
+                Vec::new(),
+            ),
+            SystemPrimitivePayload::BatchRegisterAccounts {
+                reg_items,
+                reg_initial_pops,
+            } => (
+                CanonicalTxPayload::BatchRegisterAccounts {
+                    reg_items: reg_items.clone(),
+                },
+                None,
+                Vec::new(),
+                reg_initial_pops.clone(),
             ),
             SystemPrimitivePayload::DeriveTkdIdentityKey {
                 app_read_deps,
@@ -1252,6 +1286,7 @@ impl SignedPasskeyTx {
                     .iter()
                     .map(|a| a.signature.clone())
                     .collect(),
+                Vec::new(),
             ),
             SystemPrimitivePayload::RegisterMtcCert {
                 root_track,
@@ -1277,6 +1312,7 @@ impl SignedPasskeyTx {
                     .iter()
                     .map(|a| a.signature.clone())
                     .collect(),
+                Vec::new(),
             ),
             SystemPrimitivePayload::RequestThresholdX509Cert {
                 org_claim_ref,
@@ -1310,12 +1346,14 @@ impl SignedPasskeyTx {
                     .iter()
                     .map(|a| a.signature.clone())
                     .collect(),
+                Vec::new(),
             ),
             other => (
                 CanonicalTxPayload::Standard {
                     payload: other.clone(),
                 },
                 None,
+                Vec::new(),
                 Vec::new(),
             ),
         };
@@ -1340,6 +1378,7 @@ impl SignedPasskeyTx {
                     }
                     _ => None,
                 },
+                batch_initial_pops,
             },
         )
     }
@@ -1385,6 +1424,11 @@ impl CanonicalTxEntry {
             .as_ref()
             .map(|bytes| crate::qvsp::QvspAuthWitnessBundle::decode(bytes))
             .transpose()?;
+        if !w.batch_initial_pops.is_empty()
+            != matches!(self.payload, CanonicalTxPayload::BatchRegisterAccounts { .. })
+        {
+            return Err("TX_WITNESS_MISMATCH: batch_initial_pops presence".into());
+        }
         let payload = match &self.payload {
             CanonicalTxPayload::SubmitBeaconSeed {
                 beacon_round,
@@ -1432,6 +1476,19 @@ impl CanonicalTxEntry {
                     pq_lock: *pq_lock,
                     initial_bond_uqtn: *initial_bond_uqtn,
                     initial_liquid_uqtn: *initial_liquid_uqtn,
+                }
+            }
+            CanonicalTxPayload::BatchRegisterAccounts { reg_items } => {
+                if w.initial_pop.is_some()
+                    || !w.dacme_signatures.is_empty()
+                    || w.batch_initial_pops.len() != reg_items.len()
+                    || w.batch_initial_pops.iter().any(|p| p.is_empty())
+                {
+                    return Err("TX_WITNESS_MISMATCH: invalid BatchRegisterAccounts witnesses".into());
+                }
+                SystemPrimitivePayload::BatchRegisterAccounts {
+                    reg_items: reg_items.clone(),
+                    reg_initial_pops: w.batch_initial_pops.clone(),
                 }
             }
             CanonicalTxPayload::DeriveTkdIdentityKey {
@@ -1541,6 +1598,12 @@ impl CanonicalTxEntry {
                 initial_bond_uqtn: *initial_bond_uqtn,
                 initial_liquid_uqtn: *initial_liquid_uqtn,
             },
+            CanonicalTxPayload::BatchRegisterAccounts { reg_items } => {
+                SystemPrimitivePayload::BatchRegisterAccounts {
+                    reg_items: reg_items.clone(),
+                    reg_initial_pops: vec![ByteBuf::new(); reg_items.len()],
+                }
+            }
             CanonicalTxPayload::DeriveTkdIdentityKey {
                 app_read_deps,
                 scope,
@@ -2196,6 +2259,7 @@ fn streaming_witness_leaf_hash_and_parallel_bundle_subtree_match_canonical_cbor(
             dacme_signatures: Vec::new(),
             qvsp_auth_bundle: None,
             beacon_seed: None,
+            batch_initial_pops: Vec::new(),
         },
         TxWitnessEntry {
             signature: ByteBuf::from(vec![0xBB; 64]),
@@ -2203,6 +2267,7 @@ fn streaming_witness_leaf_hash_and_parallel_bundle_subtree_match_canonical_cbor(
             dacme_signatures: vec![ByteBuf::from(vec![0xDD; 48])],
             qvsp_auth_bundle: Some(ByteBuf::from(vec![0xEE; 72])),
             beacon_seed: None,
+            batch_initial_pops: vec![ByteBuf::from(vec![0x55; 64]), ByteBuf::from(vec![0x66; 64])],
         },
         TxWitnessEntry {
             signature: ByteBuf::from(vec![0x11; 64]),
@@ -2212,6 +2277,7 @@ fn streaming_witness_leaf_hash_and_parallel_bundle_subtree_match_canonical_cbor(
             beacon_seed: Some(crate::pq_tkd::PqTkdCiphertext::pruned_seed(
                 ByteArray::new([0x77; 32]),
             )),
+            batch_initial_pops: Vec::new(),
         },
     ];
     for w in &samples {

@@ -229,6 +229,10 @@ pub struct AccountState {
     #[cbor(key = 32)]
     #[serde(default, skip_serializing_if = "crate::qvsp::zero")]
     pub locked_governance_gas: u64,
+    /// Optional inline PQ-Auth root ciphertext anchor (`RFC-005` §5.2, zero extra `StateDb` keys).
+    #[cbor(key = 33)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_pq_auth_anchor: Option<crate::qvsp::InlinePqAuthAnchor>,
 }
 
 /// Compatibility alias for [`AccountState`].
@@ -414,6 +418,26 @@ pub fn check_credential_invariants(acct: &AccountState) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// Returns `true` iff `acct` holds consensus/staking/system-pool state that must remain permanently
+/// resident in `Chain.accounts` in QMDB paged mode (`RFC-005` §4.2).
+///
+/// Ordinary `PQ-Auth` / `ACME` / `QVSP` user accounts (`99.99%+` of billion-user populations) have
+/// `is_resident_core_account == false` and are served on demand from `StateDb` + `PagedChainCache`.
+pub fn is_resident_core_account(acct: &AccountState) -> bool {
+    acct.account_id.is_system_reserved()
+        || crate::rewards::validator_weight(acct) > 0
+        || crate::rewards::signer_weight(acct) > 0
+        || acct.locked_bond_uqtn > 0
+        || acct.delegated_uqtn > 0
+        || acct.unbonding_uqtn > 0
+        || acct.is_l2_signer
+        || acct.locked_governance_gas > 0
+        || acct
+            .stake_sheet
+            .as_deref()
+            .is_some_and(|s| *s != crate::stake::StakeSheet::default())
 }
 
 /// Derived reward index. Only the account map is serialized. Restrict mutable

@@ -179,6 +179,112 @@ impl Chain {
                     .checked_add(*initial_liquid_uqtn)
                     .ok_or("initial account funding overflow")?;
             }
+            SystemPrimitivePayload::SetInlinePqAuthAnchor { inline_anchor } => {
+                let acct = staged
+                    .maps
+                    .accounts
+                    .get(&tx.sender)
+                    .ok_or("unknown sender")?;
+                if !acct.pq_lock && !acct.credentials.values().any(|c| c.alg.is_pq()) {
+                    return Err(
+                        "INLINE_PQ_AUTH_REQUIRES_PQ_CRED: account must hold at least one PQ credential"
+                            .into(),
+                    );
+                }
+                inline_anchor.validate_transition_from(acct.inline_pq_auth_anchor.as_ref())?;
+            }
+            SystemPrimitivePayload::BatchRegisterAccounts {
+                reg_items,
+                reg_initial_pops,
+            } => {
+                if !(1..=MAX_BATCH_REGISTER_ACCOUNTS).contains(&reg_items.len())
+                    || reg_items.len() != reg_initial_pops.len()
+                {
+                    return Err(
+                        "INVALID_BATCH_REGISTER_ACCOUNTS: count out of 1..=32 or PoP count mismatch"
+                            .into(),
+                    );
+                }
+                let mut seen_new = BTreeSet::new();
+                let mut total_qtn = 0u64;
+                let mut total_seed_gas = 0u64;
+                for (item, pop) in reg_items.iter().zip(reg_initial_pops) {
+                    if item.new_account_id == tx.sender || !seen_new.insert(item.new_account_id) {
+                        return Err(
+                            "INVALID_BATCH_REGISTER_ACCOUNTS: duplicate or self new_account_id"
+                                .into(),
+                        );
+                    }
+                    validate_passkey_credential(&item.initial_cred)?;
+                    verify_user_account_derivation(
+                        item.new_account_id,
+                        item.initial_cred.alg,
+                        &item.initial_cred.public_key_bytes,
+                        item.derivation_nonce,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if staged.maps.accounts.contains_key(&item.new_account_id) {
+                        return Err(
+                            "ACCOUNT_ID_ALREADY_EXISTS: new_account_id is already registered"
+                                .into(),
+                        );
+                    }
+                    if item.pq_lock && !item.initial_cred.alg.is_pq() {
+                        return Err(
+                            "cannot enable pq_lock on new account without COSE -49 ML-DSA-65 credential"
+                                .into(),
+                        );
+                    }
+                    if let Some(ref anchor) = item.inline_pq_auth_anchor {
+                        anchor.validate()?;
+                        if !item.pq_lock && !item.initial_cred.alg.is_pq() {
+                            return Err("inline_pq_auth_anchor requires PQ credential".into());
+                        }
+                    }
+                    if !witness_free_replay && !pv.is_some_and(|p| p.reg_pop_ok) {
+                        verify_registration_item_at(
+                            &self.chain_id,
+                            item.new_account_id,
+                            item.derivation_nonce,
+                            &item.initial_cred,
+                            item.pq_lock,
+                            item.initial_received_gas,
+                            item.inline_pq_auth_anchor.as_ref(),
+                            pop,
+                            q4,
+                        )?;
+                    }
+                    let item_qtn = item
+                        .initial_bond_uqtn
+                        .checked_add(item.initial_liquid_uqtn)
+                        .ok_or("initial account funding overflow")?;
+                    total_qtn = total_qtn
+                        .checked_add(item_qtn)
+                        .ok_or("batch account funding overflow")?;
+                    total_seed_gas = total_seed_gas
+                        .checked_add(item.initial_received_gas)
+                        .ok_or("batch initial_received_gas overflow")?;
+                }
+                if total_seed_gas > 0 {
+                    let sender_acct = staged
+                        .maps
+                        .accounts
+                        .get(&tx.sender)
+                        .ok_or("unknown sender")?;
+                    let fee_gas = super::fees::FeePlan::quote(&tx.payload, None, staged, ctx.block)?;
+                    let fee_from_minted = fee_gas.saturating_sub(sender_acct.received_gas);
+                    let required_minted = fee_from_minted
+                        .checked_add(total_seed_gas)
+                        .ok_or("batch minted_gas requirement overflow")?;
+                    if sender_acct.minted_gas < required_minted {
+                        return Err(format!(
+                            "INSUFFICIENT_MINTED_GAS: need {} 1-hop minted_gas (after fee), have {}",
+                            total_seed_gas,
+                            sender_acct.minted_gas.saturating_sub(fee_from_minted)
+                        ));
+                    }
+                }
+            }
             _ => return Err("invalid credentials action".into()),
         }
         Ok(Plan { pending_recovery })
@@ -274,6 +380,7 @@ impl Chain {
                 ..
             } => {
                 tx_dirty.accounts.insert(new_account_id);
+                tx_dirty.newly_created_accounts.insert(new_account_id);
                 let total_fund = initial_bond_uqtn + initial_liquid_uqtn;
                 staged
                     .maps
@@ -313,6 +420,7 @@ impl Chain {
                         stake_sheet: None,
                         locked_governance_gas: 0,
                         locked_storage_gas: 0,
+                        inline_pq_auth_anchor: None,
                     },
                 );
                 if let Some(h) = staged.maps.rewards.g0.as_mut() {
@@ -326,6 +434,79 @@ impl Chain {
                             false,
                             stake_time,
                         )?;
+                    }
+                }
+            }
+            SystemPrimitivePayload::SetInlinePqAuthAnchor { inline_anchor } => {
+                let acct = staged.maps.accounts.get_mut(&tx.sender).unwrap();
+                acct.inline_pq_auth_anchor = Some(inline_anchor);
+            }
+            SystemPrimitivePayload::BatchRegisterAccounts { reg_items, .. } => {
+                let mut total_qtn = 0u64;
+                let mut total_seed_gas = 0u64;
+                for item in &reg_items {
+                    total_qtn += item.initial_bond_uqtn + item.initial_liquid_uqtn;
+                    total_seed_gas += item.initial_received_gas;
+                }
+                {
+                    let sender_acct = staged.maps.accounts.get_mut(&tx.sender).unwrap();
+                    sender_acct.liquid_uqtn -= total_qtn;
+                    if total_seed_gas > 0 {
+                        if sender_acct.minted_gas < total_seed_gas {
+                            return Err("INSUFFICIENT_MINTED_GAS: batch 1-hop seed underflow".into());
+                        }
+                        sender_acct.minted_gas -= total_seed_gas;
+                    }
+                }
+                let g0_active = staged.maps.rewards.g0.is_some();
+                for item in reg_items {
+                    tx_dirty.accounts.insert(item.new_account_id);
+                    tx_dirty
+                        .newly_created_accounts
+                        .insert(item.new_account_id);
+                    let mut credentials = BTreeMap::new();
+                    credentials.insert(item.initial_cred.cred_id.clone(), item.initial_cred);
+                    staged.maps.accounts.insert(
+                        item.new_account_id,
+                        PasskeyAccountState {
+                            account_id: item.new_account_id,
+                            credentials,
+                            pq_lock: item.pq_lock,
+                            key_epoch: 1,
+                            tx_nonce: 0,
+                            locked_bond_uqtn: if g0_active { 0 } else { item.initial_bond_uqtn },
+                            delegated_uqtn: 0,
+                            unbonding_uqtn: 0,
+                            unbond_unlock_height: 0,
+                            liquid_uqtn: item.initial_liquid_uqtn,
+                            minted_gas: 0,
+                            received_gas: item.initial_received_gas,
+                            guardian_account: None,
+                            guardian_policy_ref: None,
+                            pending_recovery: None,
+                            recovery_frozen_until_unix_ms: 0,
+                            is_l2_signer: false,
+                            randao_nonce: 0,
+                            randao_commit: ByteArray::new([0u8; 32]),
+                            unbond_unlock_unix_ms: 0,
+                            stake_sheet: None,
+                            locked_governance_gas: 0,
+                            locked_storage_gas: 0,
+                            inline_pq_auth_anchor: item.inline_pq_auth_anchor,
+                        },
+                    );
+                    if let Some(h) = staged.maps.rewards.g0.as_mut() {
+                        let a = staged.maps.accounts.get_mut(&item.new_account_id).unwrap();
+                        a.stake_sheet = Some(Box::default());
+                        if item.initial_bond_uqtn != 0 {
+                            h.bond(
+                                &mut staged.maps.stake,
+                                a,
+                                item.initial_bond_uqtn,
+                                false,
+                                stake_time,
+                            )?;
+                        }
                     }
                 }
             }

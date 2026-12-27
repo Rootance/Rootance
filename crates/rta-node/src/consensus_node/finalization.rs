@@ -766,7 +766,8 @@ impl ConsensusState {
                     .to_summary(format!("simplex-e{epoch}-v{view}")),
             );
             if self.canonical_chain.is_paged_mode()
-                && (!cached.state_delta.app_rows.is_empty()
+                && (!cached.state_delta.accounts.is_empty()
+                    || !cached.state_delta.app_rows.is_empty()
                     || !cached.state_delta.stake_rows.is_empty())
             {
                 if self.inflight_paged_commits.len() >= 256 {
@@ -774,6 +775,7 @@ impl ConsensusState {
                 }
                 self.inflight_paged_commits.push_back((
                     cached.ledger_block.height,
+                    cached.state_delta.accounts.clone(),
                     cached.state_delta.app_rows.clone(),
                     cached.state_delta.stake_rows.clone(),
                 ));

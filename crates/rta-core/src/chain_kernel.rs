@@ -531,6 +531,7 @@ impl Chain {
                     stake_sheet: None,
                     locked_governance_gas: 0,
                     locked_storage_gas: 0,
+                    inline_pq_auth_anchor: None,
                 },
             );
         }
@@ -692,6 +693,7 @@ impl Chain {
                 stake_sheet: self.staking_rewards.g0.as_ref().map(|_| Box::default()),
                 locked_governance_gas: 0,
                 locked_storage_gas: 0,
+                inline_pq_auth_anchor: None,
             },
         );
         Ok(())
@@ -1405,6 +1407,7 @@ pub(crate) struct DirtyStateTracker {
     pub stake_rows: BTreeSet<StakeKey>,
     pub app_rows: BTreeSet<Hash256>,
     pub accounts: BTreeSet<AccountId>,
+    pub newly_created_accounts: BTreeSet<AccountId>,
     pub delegations: BTreeSet<(AccountId, AccountId)>,
     pub reserve_rate_votes: BTreeSet<AccountId>,
     pub certs: BTreeSet<Hash256>,
@@ -1433,6 +1436,8 @@ impl DirtyStateTracker {
         self.stake_rows.extend(other.stake_rows);
         self.app_rows.extend(other.app_rows);
         self.accounts.extend(other.accounts);
+        self.newly_created_accounts
+            .extend(other.newly_created_accounts);
         self.delegations.extend(other.delegations);
         self.reserve_rate_votes.extend(other.reserve_rate_votes);
         self.certs.extend(other.certs);

@@ -391,7 +391,9 @@ impl LocalClient<'_> {
             | SystemPrimitivePayload::SetGuardianRecovery { .. }
             | SystemPrimitivePayload::StageAccountRecovery { .. }
             | SystemPrimitivePayload::VetoAccountRecovery { .. }
-            | SystemPrimitivePayload::ExecuteAccountRecovery { .. } => true,
+            | SystemPrimitivePayload::ExecuteAccountRecovery { .. }
+            | SystemPrimitivePayload::SetInlinePqAuthAnchor { .. }
+            | SystemPrimitivePayload::BatchRegisterAccounts { .. } => true,
             SystemPrimitivePayload::RequestThresholdX509Cert {
                 org_claim_ref: Some(claim),
                 validity_days_override,

@@ -169,7 +169,10 @@ impl Chain {
         // =========================================================================
         let mut staged = ExecutionOverlay {
             maps: LedgerMaps {
-                accounts: OverlayMap::new(&self.accounts),
+                accounts: match prefetch {
+                    Some(pf) => OverlayMap::with_resident_and_prefetched(&self.accounts, &pf.accounts),
+                    None => OverlayMap::new(&self.accounts),
+                },
                 delegations: OverlayMap::new(&self.delegations),
                 smt: CertRegistryOverlay::new(&self.cert_registry),
                 cert_owners: OverlayMap::new(&self.cert_owners),
@@ -556,11 +559,12 @@ impl Chain {
                 &mut system_ops,
             )?;
             if let Some(pf) = prefetch {
+                let acct_misses = pf.accounts.missed_count();
                 let app_misses = pf.apps.missed_count();
                 let stake_misses = pf.stake.missed_count();
-                if app_misses > 0 || stake_misses > 0 {
+                if acct_misses > 0 || app_misses > 0 || stake_misses > 0 {
                     return Err(format!(
-                        "PAGED_PREFETCH_KEY_MISS: missed {app_misses} app keys and {stake_misses} stake keys"
+                        "PAGED_PREFETCH_KEY_MISS: missed {acct_misses} account keys, {app_misses} app keys and {stake_misses} stake keys"
                     ));
                 }
             }

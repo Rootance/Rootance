@@ -1195,14 +1195,16 @@ pub struct ConsensusState {
     finality_waiters: Vec<(usize, oneshot::Sender<FinalizedSimplexEntry>)>,
     /// Latest four-pillar storage commit summary (when durable storage is attached).
     last_storage_commit: Option<StorageCommitSummary>,
-    /// Finalized `(height, app_rows, stake_rows)` deltas not yet durably acknowledged by
+    /// Finalized `(height, accounts, app_rows, stake_rows)` deltas not yet durably acknowledged by
     /// [`Self::set_last_storage_commit`], bridging the async window between consensus finalization
     /// and QMDB `StateDb::commit()` in paged mode.
     pub(super) inflight_paged_commits: VecDeque<(
         u64,
+        BTreeMap<AccountId, Option<PasskeyAccountState>>,
         BTreeMap<[u8; 32], Option<rta_core::qvsp::AppValue>>,
         BTreeMap<rta_core::stake::StakeKey, Option<rta_core::stake::StakeRow>>,
     )>,
+    pub(super) archive_sender: Option<ArchiveSender>,
     upgrade_halt: Option<fn(u64)>,
     /// When `true` (storage-backed consensus node), synchronous `verify_standalone_block`
     /// MUST reject any un-preverified block instead of silently hashing standalone V8 roots.
@@ -1388,6 +1390,7 @@ impl ConsensusState {
             finality_waiters: Vec::new(),
             last_storage_commit: None,
             inflight_paged_commits: VecDeque::new(),
+            archive_sender: None,
             upgrade_halt: None,
             require_external_commitments: false,
             randao_master_seed,
@@ -1859,7 +1862,7 @@ impl ConsensusState {
     /// Records the latest four-pillar storage commit summary.
     pub fn set_last_storage_commit(&mut self, summary: StorageCommitSummary) {
         self.inflight_paged_commits
-            .retain(|(h, _, _)| *h > summary.height);
+            .retain(|(h, _, _, _)| *h > summary.height);
         self.last_storage_commit = Some(summary);
     }
     /// Installed only by the live validator. A speculative batch, failed

@@ -946,6 +946,7 @@ fn qvsp_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
         assert_eq!(*anchor1.state_root, qmdb_root_h6);
         assert!(!fast1, "first paged boot builds PersistedPagedCoreIndex");
         assert_eq!(paged_chain1.resident_unpaged_row_counts(), (0, 0));
+        assert_eq!(paged_chain1.resident_non_staker_account_count(), 0);
         assert!(paged_chain1.paged_cache_used_bytes() <= TIGHT_BUDGET);
         drop(reopened1);
 
@@ -961,6 +962,7 @@ fn qvsp_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
         let anchor2 = anchor2.unwrap();
         assert!(fast2, "second paged boot must use fast PersistedPagedCoreIndex");
         assert_eq!(paged_chain.resident_unpaged_row_counts(), (0, 0));
+        assert_eq!(paged_chain.resident_non_staker_account_count(), 0);
         assert_eq!(paged_chain.paged_cache_used_bytes(), 0);
         assert_eq!(*anchor2.state_root, qmdb_root_h6);
         assert_eq!(
@@ -1044,22 +1046,47 @@ fn qvsp_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
             &block7_txs,
             &[],
         );
-        let fetch_keys: Vec<[u8; 32]> = r1.app_keys.iter().copied().collect();
+        let non_res_acct_ids: Vec<AccountId> = r1
+            .account_ids
+            .iter()
+            .copied()
+            .filter(|id| !paged_chain.accounts.contains_key(id))
+            .collect();
+        let mut fetch_keys: Vec<[u8; 32]> = non_res_acct_ids
+            .iter()
+            .map(rta_core::state_delta::acct_state_key)
+            .collect();
+        fetch_keys.extend(r1.app_keys.iter().copied());
         assert!(
-            fetch_keys.len() <= 8,
+            fetch_keys.len() <= 10,
             "must only prefetch touched block keys, got {}",
             fetch_keys.len()
         );
         let raw_fetched = reopened2.get_raw_states_batch(&fetch_keys).await.unwrap();
+        let (raw_accts, raw_apps) = raw_fetched.split_at(non_res_acct_ids.len());
+        let mut prefetched_accts = BTreeMap::new();
+        for (aid, (k, raw_opt)) in non_res_acct_ids.iter().zip(raw_accts) {
+            let decoded = raw_opt.as_ref().map(|raw| match decode_state_db_entry(k, raw).unwrap() {
+                DecodedStateEntry::Account(a) => a,
+                _ => panic!("expected Account entry"),
+            });
+            prefetched_accts.insert(*aid, decoded);
+        }
         let mut prefetched_apps = BTreeMap::new();
-        for (k, raw_opt) in raw_fetched {
-            let decoded = raw_opt.map(|raw| match decode_state_db_entry(&k, &raw).unwrap() {
+        for (k, raw_opt) in raw_apps {
+            let decoded = raw_opt.as_ref().map(|raw| match decode_state_db_entry(k, raw).unwrap() {
                 DecodedStateEntry::App(v) => v,
                 _ => panic!("expected App entry"),
             });
-            prefetched_apps.insert(k, decoded);
+            prefetched_apps.insert(*k, decoded);
         }
         let pf_ctx = rta_core::chain_kernel::paged_cache::BlockPrefetchContext {
+            accounts: rta_core::mtc_plants::PrefetchedBacking::new(
+                prefetched_accts,
+                paged_chain.paged_cache_ref().unwrap().total_paged_accounts,
+                true,
+                true,
+            ),
             apps: rta_core::mtc_plants::PrefetchedBacking::new(
                 prefetched_apps,
                 paged_chain.paged_cache_ref().unwrap().total_app_rows,
@@ -1089,6 +1116,7 @@ fn qvsp_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
         // An incomplete prefetch (`strict_audit = true, panic_on_miss = false`) MUST return a
         // clean `PAGED_PREFETCH_KEY_MISS` error instead of silently returning `None` or panicking!
         let incomplete_pf = rta_core::chain_kernel::paged_cache::BlockPrefetchContext {
+            accounts: rta_core::mtc_plants::PrefetchedBacking::new(BTreeMap::new(), 0, true, false),
             apps: rta_core::mtc_plants::PrefetchedBacking::new(BTreeMap::new(), 0, true, false),
             stake: rta_core::mtc_plants::PrefetchedBacking::new(BTreeMap::new(), 0, true, false),
             expired_checkpoints: Vec::new(),
@@ -1189,6 +1217,7 @@ fn qvsp_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
             .unwrap();
 
         assert_eq!(paged_chain.resident_unpaged_row_counts(), (0, 0));
+        assert_eq!(paged_chain.resident_non_staker_account_count(), 0);
         assert!(paged_chain.paged_cache_used_bytes() <= TIGHT_BUDGET);
         assert_eq!(
             paged_chain.export_global_economics_state(),
@@ -1523,5 +1552,568 @@ fn qvsp_paged_unfinalized_ancestor_write_survives_cache_eviction() {
             .prepare_proposal_with_timestamp_and_prefetch(&ctx2, Some(ts2), true, Some(&pf2))
             .unwrap();
         assert_eq!(pending2.accepted_txs.len(), 1);
+    });
+}
+
+#[test]
+fn rfc005_wave_s1_paged_accounts_8kib_cache_staker_promotion_and_cold_restart() {
+    use rta_core::chain_kernel::{
+        sign_account_registration_item_pop, sign_passkey_tx_for_chain, AccountRegistrationItem,
+        ChainAuthSnapshot, MAX_BATCH_REGISTER_ACCOUNTS,
+    };
+    use rta_core::qvsp::InlinePqAuthAnchor;
+
+    deterministic::Runner::seeded(20261227).start(|context| async move {
+        let mut gchain = make_small_chain(88);
+        let proposer = AccountId::GATEWAY_PROPOSER;
+        let (f_pk, f_sk) = ml_dsa_65::KG::keygen_from_seed(&[0x91; 32]);
+        let f_pk_bytes = f_pk.into_bytes();
+        let faucet = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &f_pk_bytes, 0);
+        gchain
+            .apply_system_op(SystemOp::RegisterAccount {
+                account: faucet,
+                credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
+                    cred_id: "faucet".into(),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: f_pk_bytes.to_vec().into(),
+                },
+                derivation_nonce: 0,
+                pq_lock: true,
+                add_bond_uqtn: 100 * MICRO_QTN,
+                add_liquid_uqtn: 500_000 * MICRO_QTN,
+            })
+            .unwrap();
+        gchain.pending_system_ops.clear();
+        gchain.genesis_unix_ms = 1_000;
+        gchain.last_block_timestamp_ms = 1_000;
+
+        let genesis_digest = [0x61; 32];
+        let mut store = StorageEngine::open_simulation(context.child("s1_run1"), "val-s1")
+            .await
+            .unwrap();
+        store
+            .seed_genesis_if_empty(&gchain, genesis_digest)
+            .await
+            .unwrap();
+
+        let gen_snap = gchain.export_ledger_snapshot();
+        let mut ref_chain = make_small_chain(88);
+        ref_chain
+            .restore_ledger_snapshot(gen_snap.clone())
+            .unwrap();
+        let mut paged_chain = make_small_chain(88);
+        paged_chain.restore_ledger_snapshot(gen_snap).unwrap();
+        const TINY_ACCT_CACHE_BUDGET: usize = 8 * 1024;
+        paged_chain.enable_paged_row_cache(TINY_ACCT_CACHE_BUDGET, true, true);
+        assert_eq!(paged_chain.resident_non_staker_account_count(), 0);
+
+        macro_rules! build_prefetch {
+            ($st:expr, $pc_chain:expr, $ts:expr, $txs:expr) => {{
+                let mut r1 = rta_core::chain_kernel::paged_cache::collect_block_prefetch_round1(
+                    proposer,
+                    $ts,
+                    $pc_chain.staking_rewards.g0.as_deref(),
+                    Some(&$pc_chain.paged_cache_ref().unwrap().checkpoint_keys),
+                    None,
+                    &$txs,
+                    &[],
+                );
+                $pc_chain.collect_ambient_prefetch_accounts(&[], &mut r1.account_ids);
+                let non_res: Vec<AccountId> = r1
+                    .account_ids
+                    .into_iter()
+                    .filter(|id| !$pc_chain.accounts.contains_key(id))
+                    .collect();
+                let keys: Vec<[u8; 32]> = non_res
+                    .iter()
+                    .map(rta_core::state_delta::acct_state_key)
+                    .collect();
+                let raw = $st.get_raw_states_batch(&keys).await.unwrap();
+                let mut map = BTreeMap::new();
+                for (aid, (k, opt)) in non_res.into_iter().zip(raw) {
+                    let dec = opt.map(|v| match decode_state_db_entry(&k, &v).unwrap() {
+                        DecodedStateEntry::Account(a) => a,
+                        _ => panic!("expected Account"),
+                    });
+                    map.insert(aid, dec);
+                }
+                rta_core::chain_kernel::paged_cache::BlockPrefetchContext {
+                    accounts: rta_core::mtc_plants::PrefetchedBacking::new(
+                        map,
+                        $pc_chain.paged_cache_ref().unwrap().total_paged_accounts,
+                        true,
+                        true,
+                    ),
+                    apps: rta_core::mtc_plants::PrefetchedBacking::new(
+                        BTreeMap::new(),
+                        0,
+                        true,
+                        true,
+                    ),
+                    stake: rta_core::mtc_plants::PrefetchedBacking::new(
+                        BTreeMap::new(),
+                        0,
+                        true,
+                        true,
+                    ),
+                    expired_checkpoints: Vec::new(),
+                }
+            }};
+        }
+
+        // Block 1: Mint Gas + BatchRegisterAccounts (3 batches * 32 = 96 non-staker PQ-Auth users!)
+        let mut b1_txs = vec![sign_passkey_tx_for_chain(
+            &ref_chain.chain_id,
+            faucet,
+            "faucet",
+            1,
+            SystemPrimitivePayload::BurnQtnForGas {
+                recipient: faucet,
+                gas_amount: 2_000,
+                max_burn_uqtn: 100_000 * MICRO_QTN,
+            },
+            Some(&f_sk),
+            None,
+        )];
+        let mut users = Vec::with_capacity(96);
+        for batch_i in 0..3u64 {
+            let mut reg_items = Vec::with_capacity(MAX_BATCH_REGISTER_ACCOUNTS);
+            let mut reg_pops = Vec::with_capacity(MAX_BATCH_REGISTER_ACCOUNTS);
+            for slot_i in 0..MAX_BATCH_REGISTER_ACCOUNTS {
+                let idx = (batch_i as usize) * MAX_BATCH_REGISTER_ACCOUNTS + slot_i;
+                let seed = [0xA0u8.wrapping_add(idx as u8); 32];
+                let (upk, usk) = ml_dsa_65::KG::keygen_from_seed(&seed);
+                let upk_bytes = upk.into_bytes();
+                let uid =
+                    derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &upk_bytes, idx as u128);
+                let item = AccountRegistrationItem {
+                    new_account_id: uid,
+                    initial_cred: PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
+                        cred_id: "u".into(),
+                        alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                        public_key_bytes: upk_bytes.to_vec().into(),
+                    },
+                    derivation_nonce: idx as u128,
+                    pq_lock: true,
+                    initial_bond_uqtn: 0,
+                    initial_liquid_uqtn: if idx == 0 { 50 * MICRO_QTN } else { 0 },
+                    initial_received_gas: 4,
+                    inline_pq_auth_anchor: Some(
+                        InlinePqAuthAnchor::new(
+                            1,
+                            [0x10u8.wrapping_add(idx as u8); 32],
+                            [0x55; 32],
+                            rta_core::pq_tkd::ENVELOPE_FORMAT,
+                            rta_core::pq_tkd::EXACT_SUITE,
+                            vec![],
+                        )
+                        .unwrap(),
+                    ),
+                };
+                let pop =
+                    sign_account_registration_item_pop(&ref_chain.chain_id, &item, Some(&usk), None);
+                reg_items.push(item);
+                reg_pops.push(pop.into());
+                users.push((uid, usk));
+            }
+            b1_txs.push(sign_passkey_tx_for_chain(
+                &ref_chain.chain_id,
+                faucet,
+                "faucet",
+                2 + batch_i,
+                SystemPrimitivePayload::BatchRegisterAccounts {
+                    reg_items,
+                    reg_initial_pops: reg_pops,
+                },
+                Some(&f_sk),
+                None,
+            ));
+        }
+
+        let pf1 = build_prefetch!(store, paged_chain, 2_000, b1_txs);
+        let paged_out1 = paged_chain
+            .prepare_simplex_block_filtered_with_randao_hints_and_prefetch(
+                proposer,
+                1,
+                2_000,
+                1,
+                [0x11; 32],
+                None,
+                vec![],
+                vec![],
+                vec![],
+                b1_txs.clone(),
+                None,
+                Some(&pf1),
+                false,
+            )
+            .unwrap();
+        assert_eq!(paged_out1.accepted_txs.len(), 4);
+        let ref_out1 = ref_chain
+            .prepare_simplex_block_filtered_with_randao(
+                proposer, 1, 2_000, 1, [0x11; 32], None, vec![], vec![], vec![], b1_txs, false,
+            )
+            .unwrap();
+        assert_eq!(
+            paged_out1.prepared.state_delta().to_kv_writes().unwrap(),
+            ref_out1.prepared.state_delta().to_kv_writes().unwrap()
+        );
+        let (tok1, comm1) = store
+            .prepare_speculative_block(genesis_digest, 1, paged_out1.prepared.state_delta())
+            .await
+            .unwrap();
+        let (blk1, delta1) = paged_out1
+            .prepared
+            .seal_standalone(&paged_chain.chain_id, Some(comm1))
+            .unwrap();
+        let sd1 = [0x12; 32];
+        store
+            .register_speculative_block(tok1, sd1, blk1.header_hash())
+            .unwrap();
+        store
+            .commit_block(
+                FinalizedBlockArchive {
+                    ledger_block: &blk1,
+                    simplex_digest: sd1,
+                    simplex_block: b"s1-1",
+                    certificate: b"cert",
+                    certified_digest: sd1,
+                },
+                &delta1,
+            )
+            .await
+            .unwrap();
+        paged_chain
+            .commit_finalized_state_delta(&delta1, blk1.header_hash(), blk1.to_summary("h1"))
+            .unwrap();
+        ref_chain
+            .commit_finalized_state_delta(&delta1, blk1.header_hash(), blk1.to_summary("h1"))
+            .unwrap();
+
+        // All 96 non-staker users were evicted out of resident `Chain.accounts`, and cache stays <= 8 KiB!
+        assert_eq!(paged_chain.resident_non_staker_account_count(), 0);
+        assert_eq!(paged_chain.paged_cache_ref().unwrap().total_paged_accounts, 96);
+        assert!(paged_chain.paged_cache_used_bytes() <= TINY_ACCT_CACHE_BUDGET);
+        store.flush_head().await.unwrap();
+        drop(store);
+
+        // Cold restart #1 (builds `PersistedPagedCoreIndex` excluding all 96 ordinary accounts)
+        // followed by Cold restart #2 (hits fast `PersistedPagedCoreIndex` path!):
+        let mut store_re1 = StorageEngine::open_simulation(context.child("s1_run2"), "val-s1")
+            .await
+            .unwrap();
+        let mut tmp_chain = make_small_chain(88);
+        let (_, fast_first) = store_re1
+            .restore_chain_paged(&mut tmp_chain, TINY_ACCT_CACHE_BUDGET, true, true)
+            .await
+            .unwrap();
+        assert!(!fast_first);
+        assert_eq!(tmp_chain.resident_non_staker_account_count(), 0);
+        assert_eq!(tmp_chain.paged_cache_ref().unwrap().total_paged_accounts, 96);
+        drop(store_re1);
+
+        let mut store = StorageEngine::open_simulation(context.child("s1_run3"), "val-s1")
+            .await
+            .unwrap();
+        let mut paged_chain = make_small_chain(88);
+        let (anc, fast_second) = store
+            .restore_chain_paged(&mut paged_chain, TINY_ACCT_CACHE_BUDGET, true, true)
+            .await
+            .unwrap();
+        assert!(fast_second, "second paged boot must hit fast PersistedPagedCoreIndex");
+        assert_eq!(*anc.unwrap().state_root, blk1.state_root);
+        assert_eq!(paged_chain.resident_non_staker_account_count(), 0);
+
+        // Verify `ChainAuthSnapshot` cold-account seeding for an evicted ordinary user (`users[5]`)
+        // AND staker promotion (`users[0]` runs `BondStake` -> promoted to resident `accounts`!):
+        let auth_snap = ChainAuthSnapshot::from_chain(&paged_chain);
+        let tx_u5_anchor = sign_passkey_tx_for_chain(
+            &ref_chain.chain_id,
+            users[5].0,
+            "u",
+            1,
+            SystemPrimitivePayload::SetInlinePqAuthAnchor {
+                inline_anchor: InlinePqAuthAnchor::new(
+                    2,
+                    [0xEE; 32],
+                    [0x56; 32],
+                    rta_core::pq_tkd::ENVELOPE_FORMAT,
+                    rta_core::pq_tkd::EXACT_SUITE,
+                    vec![],
+                )
+                .unwrap(),
+            },
+            Some(&users[5].1),
+            None,
+        );
+        let tx_u0_bond = sign_passkey_tx_for_chain(
+            &ref_chain.chain_id,
+            users[0].0,
+            "u",
+            1,
+            SystemPrimitivePayload::BondStake {
+                amount_uqtn: 20 * MICRO_QTN,
+            },
+            Some(&users[0].1),
+            None,
+        );
+        let b2_txs = vec![tx_u5_anchor, tx_u0_bond];
+        let cold_missing = auth_snap.missing_cold_accounts_for_txs(&b2_txs);
+        assert_eq!(cold_missing.len(), 2);
+        let raw_cold = store
+            .get_raw_states_batch(
+                &cold_missing
+                    .iter()
+                    .map(rta_core::state_delta::acct_state_key)
+                    .collect::<Vec<_>>(),
+            )
+            .await
+            .unwrap();
+        let seeded: Vec<_> = cold_missing
+            .into_iter()
+            .zip(raw_cold)
+            .map(|(aid, (k, opt))| {
+                let acct = opt.map(|v| match decode_state_db_entry(&k, &v).unwrap() {
+                    DecodedStateEntry::Account(a) => a,
+                    _ => panic!("expected Account"),
+                });
+                (aid, acct)
+            })
+            .collect();
+        auth_snap.seed_cold_accounts(&seeded);
+        for tx in &b2_txs {
+            auth_snap.verify_mempool_tx_admission(tx).unwrap();
+        }
+
+        let pf2 = build_prefetch!(store, paged_chain, 4_000, b2_txs);
+        let paged_out2 = paged_chain
+            .prepare_simplex_block_filtered_with_randao_hints_and_prefetch(
+                proposer,
+                2,
+                4_000,
+                2,
+                [0x22; 32],
+                None,
+                vec![],
+                vec![],
+                vec![],
+                b2_txs.clone(),
+                None,
+                Some(&pf2),
+                false,
+            )
+            .unwrap();
+        assert_eq!(paged_out2.accepted_txs.len(), 2);
+        let ref_out2 = ref_chain
+            .prepare_simplex_block_filtered_with_randao(
+                proposer, 2, 4_000, 2, [0x22; 32], None, vec![], vec![], vec![], b2_txs, false,
+            )
+            .unwrap();
+        assert_eq!(
+            paged_out2.prepared.state_delta().to_kv_writes().unwrap(),
+            ref_out2.prepared.state_delta().to_kv_writes().unwrap()
+        );
+        let (tok2, comm2) = store
+            .prepare_speculative_block(sd1, 2, paged_out2.prepared.state_delta())
+            .await
+            .unwrap();
+        let (blk2, delta2) = paged_out2
+            .prepared
+            .seal_standalone(&paged_chain.chain_id, Some(comm2))
+            .unwrap();
+        let sd2 = [0x23; 32];
+        store
+            .register_speculative_block(tok2, sd2, blk2.header_hash())
+            .unwrap();
+        store
+            .commit_block(
+                FinalizedBlockArchive {
+                    ledger_block: &blk2,
+                    simplex_digest: sd2,
+                    simplex_block: b"s1-2",
+                    certificate: b"cert",
+                    certified_digest: sd2,
+                },
+                &delta2,
+            )
+            .await
+            .unwrap();
+        paged_chain
+            .commit_finalized_state_delta(&delta2, blk2.header_hash(), blk2.to_summary("h2"))
+            .unwrap();
+        ref_chain
+            .commit_finalized_state_delta(&delta2, blk2.header_hash(), blk2.to_summary("h2"))
+            .unwrap();
+
+        // `users[0]` is now an active staker (resident!), so `total_paged_accounts` dropped 96 -> 95!
+        assert!(paged_chain.accounts.contains_key(&users[0].0));
+        assert!(!paged_chain.accounts.contains_key(&users[5].0));
+        assert_eq!(paged_chain.resident_non_staker_account_count(), 0);
+        assert_eq!(paged_chain.paged_cache_ref().unwrap().total_paged_accounts, 95);
+
+        // Block 3 + Block 4: `users[0]` unbonds (`InitiateUnbond`) and claims after 14d cooldown
+        // (`ClaimUnbonded`), demoting back out of resident `Chain.accounts` into `PagedChainCache` (`95 -> 96`)!
+        let b3_txs = vec![sign_passkey_tx_for_chain(
+            &ref_chain.chain_id,
+            users[0].0,
+            "u",
+            2,
+            SystemPrimitivePayload::InitiateUnbond {
+                amount_uqtn: 20 * MICRO_QTN,
+            },
+            Some(&users[0].1),
+            None,
+        )];
+        let pf3 = build_prefetch!(store, paged_chain, 6_000, b3_txs);
+        let paged_out3 = paged_chain
+            .prepare_simplex_block_filtered_with_randao_hints_and_prefetch(
+                proposer,
+                3,
+                6_000,
+                3,
+                [0x33; 32],
+                None,
+                vec![],
+                vec![],
+                vec![],
+                b3_txs.clone(),
+                None,
+                Some(&pf3),
+                false,
+            )
+            .unwrap();
+        let ref_out3 = ref_chain
+            .prepare_simplex_block_filtered_with_randao(
+                proposer, 3, 6_000, 3, [0x33; 32], None, vec![], vec![], vec![], b3_txs, false,
+            )
+            .unwrap();
+        assert_eq!(
+            paged_out3.prepared.state_delta().to_kv_writes().unwrap(),
+            ref_out3.prepared.state_delta().to_kv_writes().unwrap()
+        );
+        let (tok3, comm3) = store
+            .prepare_speculative_block(sd2, 3, paged_out3.prepared.state_delta())
+            .await
+            .unwrap();
+        let (blk3, delta3) = paged_out3
+            .prepared
+            .seal_standalone(&paged_chain.chain_id, Some(comm3))
+            .unwrap();
+        let sd3 = [0x34; 32];
+        store
+            .register_speculative_block(tok3, sd3, blk3.header_hash())
+            .unwrap();
+        store
+            .commit_block(
+                FinalizedBlockArchive {
+                    ledger_block: &blk3,
+                    simplex_digest: sd3,
+                    simplex_block: b"s1-3",
+                    certificate: b"cert",
+                    certified_digest: sd3,
+                },
+                &delta3,
+            )
+            .await
+            .unwrap();
+        paged_chain
+            .commit_finalized_state_delta(&delta3, blk3.header_hash(), blk3.to_summary("h3"))
+            .unwrap();
+        ref_chain
+            .commit_finalized_state_delta(&delta3, blk3.header_hash(), blk3.to_summary("h3"))
+            .unwrap();
+        // While `unbonding_uqtn > 0`, `users[0]` stays resident (`is_resident_core_account == true`):
+        assert!(paged_chain.accounts.contains_key(&users[0].0));
+
+        // Block 4 (after 14-day BFT wall-clock cooldown): `ClaimUnbonded` zeroes `users[0]`'s
+        // stake/unbonding weight, demoting `users[0]` back out of resident `Chain.accounts` into
+        // `PagedChainCache` (`total_paged_accounts: 95 -> 96`)!
+        let ts4 = 6_000 + rta_core::chain_kernel::UNBOND_COOLDOWN_MS + 2_000;
+        let b4_txs = vec![sign_passkey_tx_for_chain(
+            &ref_chain.chain_id,
+            users[0].0,
+            "u",
+            3,
+            SystemPrimitivePayload::ClaimUnbonded,
+            Some(&users[0].1),
+            None,
+        )];
+        let pf4 = build_prefetch!(store, paged_chain, ts4, b4_txs);
+        let paged_out4 = paged_chain
+            .prepare_simplex_block_filtered_with_randao_hints_and_prefetch(
+                proposer,
+                4,
+                ts4,
+                4,
+                [0x44; 32],
+                None,
+                vec![],
+                vec![],
+                vec![],
+                b4_txs.clone(),
+                None,
+                Some(&pf4),
+                false,
+            )
+            .unwrap();
+        let ref_out4 = ref_chain
+            .prepare_simplex_block_filtered_with_randao(
+                proposer, 4, ts4, 4, [0x44; 32], None, vec![], vec![], vec![], b4_txs, false,
+            )
+            .unwrap();
+        assert_eq!(
+            paged_out4.prepared.state_delta().to_kv_writes().unwrap(),
+            ref_out4.prepared.state_delta().to_kv_writes().unwrap()
+        );
+        let (tok4, comm4) = store
+            .prepare_speculative_block(sd3, 4, paged_out4.prepared.state_delta())
+            .await
+            .unwrap();
+        let (blk4, delta4) = paged_out4
+            .prepared
+            .seal_standalone(&paged_chain.chain_id, Some(comm4))
+            .unwrap();
+        let sd4 = [0x45; 32];
+        store
+            .register_speculative_block(tok4, sd4, blk4.header_hash())
+            .unwrap();
+        store
+            .commit_block(
+                FinalizedBlockArchive {
+                    ledger_block: &blk4,
+                    simplex_digest: sd4,
+                    simplex_block: b"s1-4",
+                    certificate: b"cert",
+                    certified_digest: sd4,
+                },
+                &delta4,
+            )
+            .await
+            .unwrap();
+        paged_chain
+            .commit_finalized_state_delta(&delta4, blk4.header_hash(), blk4.to_summary("h4"))
+            .unwrap();
+        ref_chain
+            .commit_finalized_state_delta(&delta4, blk4.header_hash(), blk4.to_summary("h4"))
+            .unwrap();
+        assert!(!paged_chain.accounts.contains_key(&users[0].0));
+        assert_eq!(paged_chain.resident_non_staker_account_count(), 0);
+        assert_eq!(paged_chain.paged_cache_ref().unwrap().total_paged_accounts, 96);
+
+        store.flush_head().await.unwrap();
+        drop(store);
+
+        // Cold restart #3 into full-RAM mode confirms bit-for-bit `v8_state_root()` parity!
+        let store_full = StorageEngine::open_simulation(context.child("s1_run4"), "val-s1")
+            .await
+            .unwrap();
+        let mut restored_full = make_small_chain(88);
+        store_full
+            .restore_chain_state(&mut restored_full)
+            .await
+            .unwrap();
+        assert_eq!(restored_full.v8_state_root(), ref_chain.v8_state_root());
     });
 }

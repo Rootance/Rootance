@@ -218,9 +218,8 @@ impl Vault<'_> {
             shortfall: required.saturating_sub(liquid),
         })
     }
-    fn check(self, obj: Object, r: &VaultEnvelopeRef) -> Result<(), String> {
+    fn check_envelope(self, obj: Object, r: &VaultEnvelopeRef) -> Result<(), String> {
         if self.owner.is_system_reserved()
-            || self.instance == 0
             || self.generation == 0
             || r.format != ENVELOPE_FORMAT
             || r.suite != EXACT_SUITE
@@ -234,6 +233,12 @@ impl Vault<'_> {
         }
         r.scope.extraction_input(self.chain, &r.identity)?;
         Ok(())
+    }
+    fn check(self, obj: Object, r: &VaultEnvelopeRef) -> Result<(), String> {
+        if self.instance == 0 {
+            return Err("wrong PQ-Auth vault binding".into());
+        }
+        self.check_envelope(obj, r)
     }
     /// Offline with a previously authenticated active identity master.
     pub fn seal(
@@ -252,11 +257,15 @@ impl Vault<'_> {
             secret,
             &mut os_seeded_rng(),
         )?;
-        self.check(obj, &(&e).into())?;
+        self.check_envelope(obj, &(&e).into())?;
         encode(&e)
     }
     /// All chunks are immutable-by-convention first writes, keyed by the
     /// full new envelope digest. A failed refresh cannot overwrite the old set.
+    ///
+    /// Note (`RFC-005` §5.1): Mode 1 (`on_chain == true`, 16-chunk `StateDb` ciphertext storage)
+    /// is restricted to local isolated `dev`/`test` chains; production public networks require
+    /// Mode 0 off-chain ciphertext mirrors paired with [`Self::inline_anchor`].
     pub fn publish(
         self,
         obj: Object,
@@ -265,6 +274,12 @@ impl Vault<'_> {
         on_chain: bool,
         expected_seq_no: u64,
     ) -> Result<Publication, String> {
+        if on_chain && !self.chain.contains("test") && !self.chain.contains("dev") {
+            return Err(
+                "PQ_AUTH_MODE1_DISABLED_ON_PUBLIC_NET: on-chain 16-chunk vault storage is disabled on public chains; use inline_anchor (Mode 0)"
+                    .into(),
+            );
+        }
         hints(&mirror_hints)?;
         let e = TkdEnvelope::from_canonical_bytes(wire)?;
         let envelope = VaultEnvelopeRef::from(&e);
@@ -330,6 +345,109 @@ impl Vault<'_> {
             body: body.into(),
         };
         Ok(Publication { chunks, anchor })
+    }
+
+    /// Builds a zero-table compact [`InlinePqAuthAnchor`] (`RFC-005` §5.2, `1` `StateDb` key per
+    /// user instead of `3`) from a canonical Mode-0 root [`TkdEnvelope`].
+    pub fn inline_anchor(
+        self,
+        wire: &[u8],
+        mirror_hints: Vec<String>,
+    ) -> Result<InlinePqAuthAnchor, String> {
+        let e = TkdEnvelope::from_canonical_bytes(wire)?;
+        let envelope = VaultEnvelopeRef::from(&e);
+        self.check_envelope(Object::Root, &envelope)?;
+        if e.encrypted_payload.len() != Object::Root.len() {
+            return Err("invalid PQ-Auth root envelope payload length".into());
+        }
+        let digest = *hash(wire);
+        InlinePqAuthAnchor::new(
+            self.generation,
+            digest,
+            *envelope.master_key_id,
+            envelope.format,
+            envelope.suite,
+            mirror_hints,
+        )
+    }
+
+    /// Resolves and authenticates a Mode-0 root [`TkdEnvelope`] directly against a verified
+    /// [`InlinePqAuthAnchor`] (`RFC-005` §5.2 & §9.2, zero `NS_APP_COLLECTION` / `NS_APP_RECORD` proofs).
+    pub fn resolve_inline(
+        self,
+        anchor: &InlinePqAuthAnchor,
+        verified_height: u64,
+        mut fetch: impl FnMut(&str) -> Result<Vec<u8>, String>,
+    ) -> Result<VerifiedEnvelope, String> {
+        anchor.validate()?;
+        if anchor.active_gen != self.generation {
+            return Err("inline PQ-Auth generation mismatch".into());
+        }
+        let expected_header = VaultEnvelopeRef {
+            format: anchor.format(),
+            suite: anchor.suite(),
+            scope: TkdIdentityScope::AccountPrivate { owner: self.owner },
+            chain_id: self.chain.to_owned(),
+            identity: anchor.sub_identity(),
+            master_key_id: anchor.master_key_id,
+        };
+        self.check_envelope(Object::Root, &expected_header)?;
+        let verify = |bytes: &[u8]| {
+            if hash(bytes) != anchor.master_ibe_ct_sha3 {
+                return Err("wrong PQ-Auth envelope digest".to_owned());
+            }
+            let e = TkdEnvelope::from_canonical_bytes(bytes)?;
+            if e.encrypted_payload.len() != Object::Root.len()
+                || VaultEnvelopeRef::from(&e) != expected_header
+            {
+                return Err("PQ-Auth header mismatch".into());
+            }
+            Ok(VerifiedEnvelope {
+                envelope: e,
+                height: verified_height,
+            })
+        };
+        for name in anchor
+            .mirror_hints
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(""))
+        {
+            if let Ok(w) = fetch(name) {
+                if let Ok(e) = verify(&w) {
+                    return Ok(e);
+                }
+            }
+        }
+        Err("no intact PQ-Auth copy".into())
+    }
+
+    /// Dual-mode root resolver (`RFC-005` §9.2): prefers the zero-table [`InlinePqAuthAnchor`] on
+    /// `AccountProof` when present, falling back to the legacy `self:<owner>/pq-auth-vault` table.
+    pub fn resolve_root_prefer_inline(
+        self,
+        inline_anchor: Option<&InlinePqAuthAnchor>,
+        verified_height: u64,
+        min_seq: u64,
+        read: impl FnMut(ByteBuf) -> Result<VerifiedAppView, String>,
+        fetch: impl FnMut(&str) -> Result<Vec<u8>, String>,
+    ) -> Result<VerifiedEnvelope, String> {
+        if let Some(anchor) = inline_anchor {
+            self.resolve_inline(anchor, verified_height, fetch)
+        } else {
+            self.resolve(Object::Root, min_seq, read, fetch)
+        }
+    }
+
+    /// Constructs a `1-Gas` [`SystemPrimitivePayload::SetInlinePqAuthAnchor`] transaction payload.
+    pub fn set_inline_payload(
+        self,
+        wire: &[u8],
+        mirror_hints: Vec<String>,
+    ) -> Result<SystemPrimitivePayload, String> {
+        Ok(SystemPrimitivePayload::SetInlinePqAuthAnchor {
+            inline_anchor: self.inline_anchor(wire, mirror_hints)?,
+        })
     }
     fn row(self, view: VerifiedAppView) -> Result<AppStateRecord, String> {
         let s = view.collection.ok_or("missing vault")?;
@@ -481,6 +599,9 @@ pub struct VerifiedEnvelope {
     height: u64,
 }
 impl VerifiedEnvelope {
+    pub fn height(&self) -> u64 {
+        self.height
+    }
     pub fn header(&self) -> VaultEnvelopeRef {
         (&self.envelope).into()
     }

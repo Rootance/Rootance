@@ -162,6 +162,9 @@ struct PersistedPagedCoreIndex {
     #[cbor(key = 9)]
     #[serde(default)]
     total_stake_rows: u64,
+    #[cbor(key = 10)]
+    #[serde(default)]
+    total_paged_accounts: u64,
 }
 
 /// Incremental `O(|delta|)` per-block journal frame (`~100–400 B`) appended to
@@ -190,6 +193,14 @@ struct PagedIndexDeltaEntry {
     #[cbor(key = 8)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sealed_deletes: Vec<ByteArray<32>>,
+    #[cbor(key = 9)]
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    paged_accounts_delta: i64,
+}
+
+#[inline]
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]

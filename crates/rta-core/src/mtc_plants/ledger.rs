@@ -833,6 +833,10 @@ impl<K: Ord + Clone + core::fmt::Debug, V> PrefetchedBacking<K, V> {
 enum OverlayBacking<'a, K, V> {
     Full(&'a BTreeMap<K, V>),
     Prefetched(&'a PrefetchedBacking<K, V>),
+    ResidentAndPrefetched {
+        resident: &'a BTreeMap<K, V>,
+        paged: &'a PrefetchedBacking<K, V>,
+    },
 }
 
 impl<'a, K: Ord + Clone, V> OverlayBacking<'a, K, V> {
@@ -840,6 +844,31 @@ impl<'a, K: Ord + Clone, V> OverlayBacking<'a, K, V> {
     fn get_exact(&self, key: &K) -> Option<&'a V> {
         match self {
             Self::Full(m) => m.get(key),
+            Self::ResidentAndPrefetched { resident, paged } => {
+                if let Some(v) = resident.get(key) {
+                    return Some(v);
+                }
+                match paged.entries.get(key) {
+                    Some(opt) => opt.as_ref(),
+                    None => {
+                        if paged.strict_audit {
+                            paged
+                                .missed_count
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if let Ok(mut guard) = paged.missed_keys.lock() {
+                                if !guard.contains(key) {
+                                    guard.push(key.clone());
+                                }
+                            }
+                            assert!(
+                                !paged.panic_on_miss,
+                                "PREFETCH_KEY_MISS: unprefetched key accessed during OverlayMap execution"
+                            );
+                        }
+                        None
+                    }
+                }
+            }
             Self::Prefetched(p) => match p.entries.get(key) {
                 Some(opt) => opt.as_ref(),
                 None => {
@@ -870,6 +899,26 @@ impl<'a, K: Ord + Clone, V> OverlayBacking<'a, K, V> {
     {
         match self {
             Self::Full(m) => m.get(key),
+            Self::ResidentAndPrefetched { resident, paged } => {
+                if let Some(v) = resident.get(key) {
+                    return Some(v);
+                }
+                match paged.entries.get(key) {
+                    Some(opt) => opt.as_ref(),
+                    None => {
+                        if paged.strict_audit {
+                            paged
+                                .missed_count
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            assert!(
+                                !paged.panic_on_miss,
+                                "PREFETCH_KEY_MISS: unprefetched borrowed key accessed during OverlayMap execution"
+                            );
+                        }
+                        None
+                    }
+                }
+            }
             Self::Prefetched(p) => match p.entries.get(key) {
                 Some(opt) => opt.as_ref(),
                 None => {
@@ -922,6 +971,21 @@ impl<'a, K: Ord + Clone, V: Clone> OverlayMap<'a, K, V> {
             base: OverlayBacking::Prefetched(base),
             writes: BTreeMap::new(),
             len: base.total_len,
+            savepoint_prev_len: 0,
+            savepoint_active: false,
+            savepoint_buf: None,
+        }
+    }
+
+    #[inline]
+    pub fn with_resident_and_prefetched(
+        resident: &'a BTreeMap<K, V>,
+        paged: &'a PrefetchedBacking<K, V>,
+    ) -> Self {
+        Self {
+            base: OverlayBacking::ResidentAndPrefetched { resident, paged },
+            writes: BTreeMap::new(),
+            len: resident.len().saturating_add(paged.total_len),
             savepoint_prev_len: 0,
             savepoint_active: false,
             savepoint_buf: None,
@@ -1136,6 +1200,13 @@ impl<'a, K: Ord + Clone, V: Clone> OverlayMap<'a, K, V> {
         let base_it = match self.base {
             OverlayBacking::Full(m) => OverlayBaseIter::Full(m.iter()),
             OverlayBacking::Prefetched(p) => OverlayBaseIter::Prefetched(p.entries.iter()),
+            OverlayBacking::ResidentAndPrefetched {
+                resident,
+                paged,
+            } => OverlayBaseIter::ResidentAndPrefetched {
+                resident: resident.iter().peekable(),
+                prefetched: paged.entries.iter().peekable(),
+            },
         };
         OverlayMapIter {
             base_it: base_it.peekable(),
@@ -1252,9 +1323,13 @@ where
 pub enum OverlayBaseIter<'a, K, V> {
     Full(btree_map::Iter<'a, K, V>),
     Prefetched(btree_map::Iter<'a, K, Option<V>>),
+    ResidentAndPrefetched {
+        resident: Peekable<btree_map::Iter<'a, K, V>>,
+        prefetched: Peekable<btree_map::Iter<'a, K, Option<V>>>,
+    },
 }
 
-impl<'a, K, V> Iterator for OverlayBaseIter<'a, K, V> {
+impl<'a, K: Ord, V> Iterator for OverlayBaseIter<'a, K, V> {
     type Item = (&'a K, &'a V);
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -1268,12 +1343,41 @@ impl<'a, K, V> Iterator for OverlayBaseIter<'a, K, V> {
                 }
                 None
             }
+            Self::ResidentAndPrefetched {
+                resident,
+                prefetched,
+            } => loop {
+                while let Some(&(_, None)) = prefetched.peek() {
+                    prefetched.next();
+                }
+                match (resident.peek(), prefetched.peek()) {
+                    (None, None) => return None,
+                    (Some(_), None) => return resident.next(),
+                    (None, Some(_)) => {
+                        let (pk, popt) = prefetched.next().unwrap();
+                        return popt.as_ref().map(|pv| (pk, pv));
+                    }
+                    (Some(&(rk, _)), Some(&(pk, _))) => match rk.cmp(pk) {
+                        Ordering::Less => return resident.next(),
+                        Ordering::Equal => {
+                            let _ = prefetched.next();
+                            return resident.next();
+                        }
+                        Ordering::Greater => {
+                            let (pk, popt) = prefetched.next().unwrap();
+                            if let Some(pv) = popt {
+                                return Some((pk, pv));
+                            }
+                        }
+                    },
+                }
+            },
         }
     }
 }
 
 /// Zero-allocation sorted merge iterator over `OverlayMap`.
-pub struct OverlayMapIter<'a, K, V> {
+pub struct OverlayMapIter<'a, K: Ord, V> {
     base_it: Peekable<OverlayBaseIter<'a, K, V>>,
     write_it: Peekable<btree_map::Iter<'a, K, Option<V>>>,
 }

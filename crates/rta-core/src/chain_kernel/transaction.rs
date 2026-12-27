@@ -16,6 +16,38 @@ pub struct TkdInvalidDeliveryProof {
     pub tsk_cbor: ByteBuf,
 }
 
+/// Maximum new user accounts opened atomically in a single [`SystemPrimitivePayload::BatchRegisterAccounts`]
+/// transaction (`RFC-005` §5.3).
+pub const MAX_BATCH_REGISTER_ACCOUNTS: usize = 32;
+
+/// Single account creation item inside [`SystemPrimitivePayload::BatchRegisterAccounts`] (`RFC-005` §5.3).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct AccountRegistrationItem {
+    #[cbor(key = 1)]
+    pub new_account_id: AccountId,
+    #[cbor(key = 2)]
+    pub initial_cred: PasskeyCredential,
+    #[cbor(key = 3)]
+    #[serde(with = "serde_u128_nonce")]
+    pub derivation_nonce: u128,
+    #[cbor(key = 4)]
+    pub pq_lock: bool,
+    #[cbor(key = 5)]
+    #[serde(default, skip_serializing_if = "crate::qvsp::zero")]
+    pub initial_bond_uqtn: u64,
+    #[cbor(key = 6)]
+    #[serde(default, skip_serializing_if = "crate::qvsp::zero")]
+    pub initial_liquid_uqtn: u64,
+    /// Strict 1-hop `Gas` transfer (`tx.sender.minted_gas -> new_account.received_gas`, consume-only).
+    #[cbor(key = 7)]
+    #[serde(default, skip_serializing_if = "crate::qvsp::zero")]
+    pub initial_received_gas: u64,
+    /// Optional inline PQ-Auth root ciphertext anchor bound into this item's `initial_pop` digest.
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_pq_auth_anchor: Option<crate::qvsp::InlinePqAuthAnchor>,
+}
+
 /// First-class On-Chain System Primitives (`sys::qtn`).
 /// Calling module scope (`caller_module_id`) is kernel-injected — never user-spoofable.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -537,6 +569,21 @@ pub enum SystemPrimitivePayload {
         #[cbor(key = 151)]
         periods: u8,
     },
+    /// Updates or sets the caller's compact inline PQ-Auth root ciphertext anchor (`1 Gas`,
+    /// monotonic `active_gen` or same-gen `master_key_id` re-seal, zero extra `StateDb` keys; `RFC-005` §5.2).
+    SetInlinePqAuthAnchor {
+        #[cbor(key = 152)]
+        inline_anchor: crate::qvsp::InlinePqAuthAnchor,
+    },
+    /// Atomically opens `1..=32` new accounts funded from `sender` (optional 1-hop `initial_received_gas`
+    /// from `sender.minted_gas -> new_account.received_gas` and optional inline PQ-Auth anchor;
+    /// `reg_initial_pops` are detached into `DetachedWitnessBundle` under `RFC-004` / `RFC-005` §5.3).
+    BatchRegisterAccounts {
+        #[cbor(key = 153)]
+        reg_items: Vec<AccountRegistrationItem>,
+        #[cbor(key = 154)]
+        reg_initial_pops: Vec<ByteBuf>,
+    },
 }
 
 pub(crate) fn hash_str(h: &mut Sha3_256, s: &str) {
@@ -661,6 +708,9 @@ pub(crate) fn canonical_tx_digest(tx: &CanonicalTxEntry) -> Hash256 {
             initial_bond_uqtn,
             initial_liquid_uqtn,
         ),
+        CanonicalTxPayload::BatchRegisterAccounts { reg_items } => {
+            hash_batch_registrations(&mut h, reg_items);
+        }
         CanonicalTxPayload::DeriveTkdIdentityKey {
             scope,
             sub_identity,
@@ -742,6 +792,11 @@ fn hash_registration(
     if let Some(rp) = initial_cred.webauthn_rp_id_sha256 {
         sha3::Digest::update(h, *rp);
     }
+}
+
+fn hash_batch_registrations(h: &mut Sha3_256, reg_items: &[AccountRegistrationItem]) {
+    sha3::Digest::update(h, [0x35]);
+    hash_ordered_cbor(h, &reg_items);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1380,6 +1435,13 @@ fn signed_payload_digest(
             sha3::Digest::update(&mut h, &**master_key_id);
             sha3::Digest::update(&mut h, [u8::from(*from_recovery), *periods]);
         }
+        SystemPrimitivePayload::SetInlinePqAuthAnchor { inline_anchor } => {
+            sha3::Digest::update(&mut h, [0x34]);
+            hash_ordered_cbor(&mut h, inline_anchor);
+        }
+        SystemPrimitivePayload::BatchRegisterAccounts { reg_items, .. } => {
+            hash_batch_registrations(&mut h, reg_items);
+        }
     }
     sha3::Digest::finalize(h).into()
 }
@@ -1501,6 +1563,29 @@ pub fn account_registration_pop_digest(
     cred_id: &str,
     pq_lock: bool,
 ) -> [u8; 32] {
+    account_registration_item_pop_digest(
+        chain_id,
+        new_account_id,
+        derivation_nonce,
+        cred_id,
+        pq_lock,
+        0,
+        None,
+    )
+}
+
+/// Extended registration PoP digest committing optional `initial_received_gas` and
+/// `inline_pq_auth_anchor` (`RFC-005` §5.3). Bit-identical to [`account_registration_pop_digest`]
+/// when `initial_received_gas == 0 && inline_pq_auth_anchor.is_none()`.
+pub fn account_registration_item_pop_digest(
+    chain_id: &str,
+    new_account_id: AccountId,
+    derivation_nonce: u128,
+    cred_id: &str,
+    pq_lock: bool,
+    initial_received_gas: u64,
+    inline_pq_auth_anchor: Option<&crate::qvsp::InlinePqAuthAnchor>,
+) -> [u8; 32] {
     let mut h = <Sha3_256 as sha3::Digest>::new();
     sha3::Digest::update(&mut h, b"QTN-ACCOUNT-POP-V5|");
     hash_str(&mut h, chain_id);
@@ -1508,6 +1593,17 @@ pub fn account_registration_pop_digest(
     sha3::Digest::update(&mut h, derivation_nonce.to_be_bytes());
     hash_str(&mut h, cred_id);
     sha3::Digest::update(&mut h, [u8::from(pq_lock)]);
+    if initial_received_gas != 0 || inline_pq_auth_anchor.is_some() {
+        sha3::Digest::update(&mut h, b"|RFC005-EXT|");
+        sha3::Digest::update(&mut h, initial_received_gas.to_be_bytes());
+        match inline_pq_auth_anchor {
+            Some(anchor) => {
+                sha3::Digest::update(&mut h, [1u8]);
+                hash_ordered_cbor(&mut h, anchor);
+            }
+            None => sha3::Digest::update(&mut h, [0u8]),
+        }
+    }
     sha3::Digest::finalize(h).into()
 }
 
@@ -1585,6 +1681,44 @@ pub fn verify_account_registration_pop(
     )
 }
 
+/// Signs the mandatory `COSE_Sign1` Proof-of-Possession envelope for a [`AccountRegistrationItem`].
+#[inline(never)]
+pub fn sign_account_registration_item_pop(
+    chain_id: &str,
+    item: &AccountRegistrationItem,
+    mldsa_sk: Option<&ml_dsa_65::PrivateKey>,
+    p256_sk: Option<&P256SigningKey>,
+) -> Vec<u8> {
+    let digest = account_registration_item_pop_digest(
+        chain_id,
+        item.new_account_id,
+        item.derivation_nonce,
+        &item.initial_cred.cred_id,
+        item.pq_lock,
+        item.initial_received_gas,
+        item.inline_pq_auth_anchor.as_ref(),
+    );
+    let aad = account_pop_cose_aad(chain_id, item.new_account_id, item.derivation_nonce);
+    let mut msg = Sign1Message::new(Some(digest.to_vec()));
+    if let Some(sk) = mldsa_sk {
+        let signer = PasskeyMlDsaSigner {
+            kid: item.initial_cred.cred_id.as_bytes(),
+            sk,
+        };
+        msg.sign_and_encode(&signer, Some(&aad))
+            .expect("encode COSE_Sign1 PoP (-49)")
+    } else if let Some(sk) = p256_sk {
+        let signer = PasskeyEs256Signer {
+            kid: item.initial_cred.cred_id.as_bytes(),
+            sk,
+        };
+        msg.sign_and_encode(&signer, Some(&aad))
+            .expect("encode COSE_Sign1 PoP (-7)")
+    } else {
+        panic!("sign_account_registration_item_pop requires mldsa_sk or p256_sk");
+    }
+}
+
 pub(super) fn verify_registration_at(
     chain_id: &str,
     new_account_id: AccountId,
@@ -1594,15 +1728,42 @@ pub(super) fn verify_registration_at(
     pop_sig: &[u8],
     q4: Option<crate::qvsp::Q4Schedule>,
 ) -> Result<(), String> {
+    verify_registration_item_at(
+        chain_id,
+        new_account_id,
+        derivation_nonce,
+        cred,
+        pq_lock,
+        0,
+        None,
+        pop_sig,
+        q4,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_registration_item_at(
+    chain_id: &str,
+    new_account_id: AccountId,
+    derivation_nonce: u128,
+    cred: &PasskeyCredential,
+    pq_lock: bool,
+    initial_received_gas: u64,
+    inline_pq_auth_anchor: Option<&crate::qvsp::InlinePqAuthAnchor>,
+    pop_sig: &[u8],
+    q4: Option<crate::qvsp::Q4Schedule>,
+) -> Result<(), String> {
     if pop_sig.is_empty() {
         return Err("INVALID_ACCOUNT_POP: missing mandatory COSE_Sign1 Proof-of-Possession".into());
     }
-    let digest = account_registration_pop_digest(
+    let digest = account_registration_item_pop_digest(
         chain_id,
         new_account_id,
         derivation_nonce,
         &cred.cred_id,
         pq_lock,
+        initial_received_gas,
+        inline_pq_auth_anchor,
     );
     if cred.webauthn_rp_id_sha256.is_some() {
         return cred.verify_assertion(q4, crate::qvsp::REGISTER_CONTEXT, &digest, 0, pop_sig);
@@ -1818,8 +1979,21 @@ pub(crate) fn cached_ml_dsa_65_pk(raw: &[u8]) -> Result<Arc<ml_dsa_65::PublicKey
     Ok(parsed)
 }
 
+/// Maximum non-staker hot accounts kept in `ChainAuthSnapshot`'s lock-free `rpds` ring when
+/// `Chain` runs in QMDB paged mode (`RFC-005` §4.4, `~35 MiB` hard ceiling).
+pub const MAX_HOT_AUTH_PAGED_ACCOUNTS: usize = 16_384;
+/// Byte ceiling (`64 MiB`) for cold accounts seeded on demand from QMDB during RPC / `MicroBatch`
+/// lock-free admission.
+pub const DEFAULT_COLD_AUTH_SEED_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+fn self_paged_hot_iter(
+    pc: &paged_cache::PagedChainCache,
+) -> impl Iterator<Item = (&AccountId, &Option<PasskeyAccountState>)> {
+    pc.account_cache.iter()
+}
+
 /// Lock-free immutable account-credential & `dACME` snapshot backed by persistent
-/// [`rpds::RedBlackTreeMapSync`] (`RFC-004` §5.3).
+/// [`rpds::RedBlackTreeMapSync`] (`RFC-004` §5.3 & `RFC-005` §4.4).
 ///
 /// Updated incrementally in `O(|StateDelta.accounts| log A)` on block finalization so RPC worker
 /// threads and `MicroBatchActor` verify `ML-DSA-65`, `ES256`, `RegisterAccount` PoP, and `dACME`
@@ -1836,16 +2010,47 @@ pub struct ChainAuthSnapshot {
     pub chain_id: String,
     pub height: u64,
     qvsp: Option<crate::qvsp::QvspEconomics>,
+    is_paged: bool,
     accounts: rpds::RedBlackTreeMapSync<AccountId, Arc<PasskeyAccountState>>,
+    hot_paged_order: Arc<VecDeque<AccountId>>,
+    cold_seeded_accounts: Option<
+        Arc<
+            std::sync::RwLock<
+                paged_cache::BoundedRowCache<AccountId, Option<Arc<PasskeyAccountState>>>,
+            >,
+        >,
+    >,
     dacme_attestor_pks: Arc<BTreeMap<NodeId, [u8; PK_BYTES]>>,
 }
 
 impl ChainAuthSnapshot {
     pub fn from_chain(chain: &Chain) -> Self {
+        let is_paged = chain.is_paged_mode();
         let mut accounts = rpds::RedBlackTreeMapSync::new_sync();
         for (id, acct) in chain.accounts.iter() {
             accounts.insert_mut(*id, Arc::new(acct.clone()));
         }
+        let mut hot_order = VecDeque::new();
+        let cold_seeded_accounts = if let Some(ref pc) = chain.paged_cache {
+            let mut seeded =
+                paged_cache::BoundedRowCache::new(DEFAULT_COLD_AUTH_SEED_CACHE_BYTES);
+            for (&id, acct_opt) in self_paged_hot_iter(pc) {
+                if let Some(acct) = acct_opt {
+                    if hot_order.len() < MAX_HOT_AUTH_PAGED_ACCOUNTS
+                        && !accounts.contains_key(&id)
+                    {
+                        accounts.insert_mut(id, Arc::new(acct.clone()));
+                        hot_order.push_back(id);
+                    } else {
+                        let wlen = paged_cache::approx_account_wire_bytes(acct);
+                        seeded.put(id, wlen, Some(Arc::new(acct.clone())));
+                    }
+                }
+            }
+            Some(Arc::new(std::sync::RwLock::new(seeded)))
+        } else {
+            None
+        };
         let mut live_certs = rpds::RedBlackTreeMapSync::new_sync();
         for (serial, owner) in chain.cert_owners.iter() {
             let smt_key = crate::mtc_plants::leaf_or_mtc_cert_smt_key(
@@ -1895,7 +2100,10 @@ impl ChainAuthSnapshot {
             height: chain.height,
             g0_height: chain.g0_cutover.as_ref().map(|p| p.height),
             qvsp: chain.qvsp,
+            is_paged,
             accounts,
+            hot_paged_order: Arc::new(hot_order),
+            cold_seeded_accounts,
             dacme_attestor_pks: Arc::new(chain.dacme_attestor_pks.clone()),
         }
     }
@@ -1904,13 +2112,46 @@ impl ChainAuthSnapshot {
     /// without touching or locking any concurrent reader.
     pub fn updated_with_delta(&self, delta: &StateDelta) -> Self {
         let mut next = self.accounts.clone();
+        let mut next_hot_order = if self.is_paged && !delta.accounts.is_empty() {
+            (*self.hot_paged_order).clone()
+        } else {
+            VecDeque::new()
+        };
         for (id, opt) in &delta.accounts {
             match opt {
                 Some(acct) => {
                     next.insert_mut(*id, Arc::new(acct.clone()));
+                    if self.is_paged && !is_resident_core_account(acct) {
+                        if !next_hot_order.contains(id) {
+                            while next_hot_order.len() >= MAX_HOT_AUTH_PAGED_ACCOUNTS {
+                                if let Some(evicted) = next_hot_order.pop_front() {
+                                    if next
+                                        .get(&evicted)
+                                        .is_some_and(|a| !is_resident_core_account(a))
+                                    {
+                                        next.remove_mut(&evicted);
+                                    }
+                                }
+                            }
+                            next_hot_order.push_back(*id);
+                        }
+                    }
+                    if let Some(ref cold) = self.cold_seeded_accounts {
+                        if let Ok(mut guard) = cold.write() {
+                            let _ = guard.remove(id);
+                        }
+                    }
                 }
                 None => {
                     next.remove_mut(id);
+                    if self.is_paged {
+                        next_hot_order.retain(|x| x != id);
+                    }
+                    if let Some(ref cold) = self.cold_seeded_accounts {
+                        if let Ok(mut guard) = cold.write() {
+                            guard.put(*id, 0, None);
+                        }
+                    }
                 }
             }
         }
@@ -1945,6 +2186,11 @@ impl ChainAuthSnapshot {
                 delta.beacon_entries.iter().map(|(k, v)| (k, v.as_ref())),
             );
         }
+        let hot_paged_order = if self.is_paged && !delta.accounts.is_empty() {
+            Arc::new(next_hot_order)
+        } else {
+            Arc::clone(&self.hot_paged_order)
+        };
         Self {
             reveals,
             ica_ski: self.ica_ski,
@@ -1954,7 +2200,10 @@ impl ChainAuthSnapshot {
             height: delta.global_economics.height,
             g0_height: self.g0_height,
             qvsp: delta.global_economics.qvsp,
+            is_paged: self.is_paged,
             accounts: next,
+            hot_paged_order,
+            cold_seeded_accounts: self.cold_seeded_accounts.clone(),
             dacme_attestor_pks: match &delta.governed_dacme {
                 Some(Some(d)) => Arc::new(crate::qvsp::dacme_map(d)),
                 _ => Arc::clone(&self.dacme_attestor_pks),
@@ -1963,8 +2212,98 @@ impl ChainAuthSnapshot {
     }
 
     #[inline]
+    pub fn is_paged(&self) -> bool {
+        self.is_paged
+    }
+
+    #[inline]
+    pub fn get_account_arc(&self, id: &AccountId) -> Option<Arc<PasskeyAccountState>> {
+        if let Some(a) = self.accounts.get(id) {
+            return Some(Arc::clone(a));
+        }
+        let cold = self.cold_seeded_accounts.as_ref()?;
+        let guard = cold.read().ok()?;
+        guard.peek(id).and_then(|opt| opt.as_ref().cloned())
+    }
+
+    #[inline]
     pub fn get_account(&self, id: &AccountId) -> Option<&PasskeyAccountState> {
         self.accounts.get(id).map(Arc::as_ref)
+    }
+
+    /// Returns any account IDs needed to preverify `txs` (`sender`, `co_signers`, `recovery.target`)
+    /// that are not currently resident in `self.accounts` or `cold_seeded_accounts` (`RFC-005` §4.4).
+    pub fn missing_cold_accounts_for_txs(&self, txs: &[SignedPasskeyTx]) -> Vec<AccountId> {
+        if !self.is_paged {
+            return Vec::new();
+        }
+        let mut needed = BTreeSet::new();
+        let is_known = |id: &AccountId| -> bool {
+            if self.accounts.contains_key(id) {
+                return true;
+            }
+            self.cold_seeded_accounts
+                .as_ref()
+                .and_then(|c| c.read().ok())
+                .is_some_and(|g| g.peek(id).is_some())
+        };
+        for tx in txs {
+            if !is_known(&tx.sender) {
+                needed.insert(tx.sender);
+            }
+            match &tx.payload {
+                SystemPrimitivePayload::Qvsp { request } => {
+                    for co in &request.projection.co_signers {
+                        if !is_known(&co.account) {
+                            needed.insert(co.account);
+                        }
+                    }
+                    if request.rotation_keys().is_some() {
+                        if let Ok(owner) = request.target.ns_owner.account() {
+                            if !is_known(&owner) {
+                                needed.insert(owner);
+                            }
+                        }
+                    }
+                }
+                SystemPrimitivePayload::StageAccountRecovery { recovery } => {
+                    if !is_known(&recovery.target) {
+                        needed.insert(recovery.target);
+                    }
+                    for co in &recovery.projection.co_signers {
+                        if !is_known(&co.account) {
+                            needed.insert(co.account);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        needed.into_iter().collect()
+    }
+
+    /// Inserts cold accounts fetched from QMDB into the bounded admission seed cache (`64 MiB`).
+    pub fn seed_cold_accounts(&self, fetched: &[(AccountId, Option<PasskeyAccountState>)]) {
+        let Some(ref cold) = self.cold_seeded_accounts else {
+            return;
+        };
+        let Ok(mut guard) = cold.write() else {
+            return;
+        };
+        for (id, opt) in fetched {
+            if self.accounts.contains_key(id) || guard.peek(id).is_some() {
+                continue;
+            }
+            match opt {
+                Some(acct) => {
+                    let wlen = paged_cache::approx_account_wire_bytes(acct);
+                    guard.put(*id, wlen, Some(Arc::new(acct.clone())));
+                }
+                None => {
+                    guard.put(*id, 0, None);
+                }
+            }
+        }
     }
 
     /// Verifies Passkey `COSE_Sign1` auth, `pq_lock`, bounded pipelined nonce
@@ -1988,9 +2327,10 @@ impl ChainAuthSnapshot {
         if tx.payload.requires_g0() && self.g0_height.is_none_or(|h| self.height.saturating_add(1)<h) {
             return Err("G0 inactive".into());
         }
-        let acct = self
-            .get_account(&tx.sender)
+        let acct_arc = self
+            .get_account_arc(&tx.sender)
             .ok_or_else(|| "unknown sender PasskeyAccount".to_string())?;
+        let acct = acct_arc.as_ref();
         let min_nonce = acct
             .tx_nonce
             .checked_add(1)
@@ -2102,11 +2442,43 @@ impl ChainAuthSnapshot {
                 return Err("QVSP Q1 inactive".into());
             }
         }
+        let mut local_extra_arcs: BTreeMap<AccountId, Arc<PasskeyAccountState>> = BTreeMap::new();
+        if self.is_paged {
+            match &tx.payload {
+                SystemPrimitivePayload::Qvsp { request } => {
+                    for co in &request.projection.co_signers {
+                        if let Some(a) = self.get_account_arc(&co.account) {
+                            local_extra_arcs.insert(co.account, a);
+                        }
+                    }
+                    if let Ok(owner) = request.target.ns_owner.account() {
+                        if let Some(a) = self.get_account_arc(&owner) {
+                            local_extra_arcs.insert(owner, a);
+                        }
+                    }
+                }
+                SystemPrimitivePayload::StageAccountRecovery { recovery } => {
+                    if let Some(a) = self.get_account_arc(&recovery.target) {
+                        local_extra_arcs.insert(recovery.target, a);
+                    }
+                    for co in &recovery.projection.co_signers {
+                        if let Some(a) = self.get_account_arc(&co.account) {
+                            local_extra_arcs.insert(co.account, a);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            local_extra_arcs.insert(tx.sender, Arc::clone(&acct_arc));
+        }
         let qvsp_tok = Arc::new(crate::qvsp::verify_authorization_with_token(
             tx,
             &digest,
             q4,
-            |id| self.get_account(id),
+            |id| {
+                self.get_account(id)
+                    .or_else(|| local_extra_arcs.get(id).map(Arc::as_ref))
+            },
         )?);
         match &tx.payload {
             SystemPrimitivePayload::RegisterAccount {
@@ -2134,6 +2506,56 @@ impl ChainAuthSnapshot {
                     initial_pop,
                     q4,
                 )?;
+            }
+            SystemPrimitivePayload::SetInlinePqAuthAnchor { inline_anchor } => {
+                inline_anchor.validate()?;
+            }
+            SystemPrimitivePayload::BatchRegisterAccounts {
+                reg_items,
+                reg_initial_pops,
+            } => {
+                if !(1..=MAX_BATCH_REGISTER_ACCOUNTS).contains(&reg_items.len())
+                    || reg_items.len() != reg_initial_pops.len()
+                {
+                    return Err("INVALID_BATCH_REGISTER_ACCOUNTS: count out of 1..=32 or PoP count mismatch".into());
+                }
+                let mut seen_new = BTreeSet::new();
+                for (item, pop) in reg_items.iter().zip(reg_initial_pops) {
+                    if item.new_account_id == tx.sender || !seen_new.insert(item.new_account_id) {
+                        return Err("INVALID_BATCH_REGISTER_ACCOUNTS: duplicate or self new_account_id".into());
+                    }
+                    validate_passkey_credential(&item.initial_cred)?;
+                    verify_user_account_derivation(
+                        item.new_account_id,
+                        item.initial_cred.alg,
+                        &item.initial_cred.public_key_bytes,
+                        item.derivation_nonce,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if item.pq_lock && !item.initial_cred.alg.is_pq() {
+                        return Err(
+                            "cannot enable pq_lock on new account without COSE -49 ML-DSA-65 credential"
+                                .into(),
+                        );
+                    }
+                    if let Some(ref anchor) = item.inline_pq_auth_anchor {
+                        anchor.validate()?;
+                        if !item.pq_lock && !item.initial_cred.alg.is_pq() {
+                            return Err("inline_pq_auth_anchor requires PQ credential".into());
+                        }
+                    }
+                    verify_registration_item_at(
+                        &self.chain_id,
+                        item.new_account_id,
+                        item.derivation_nonce,
+                        &item.initial_cred,
+                        item.pq_lock,
+                        item.initial_received_gas,
+                        item.inline_pq_auth_anchor.as_ref(),
+                        pop,
+                        q4,
+                    )?;
+                }
             }
             SystemPrimitivePayload::DeriveTkdIdentityKey {
                 dacme_attestations, ..
@@ -2330,9 +2752,10 @@ impl ChainAuthSnapshot {
     /// nonce window (used to authenticate recently finalized in-flight duplicates inside a
     /// `MicroBatch` without opening an unsigned stale-nonce bypass).
     pub fn verify_tx_signature_only(&self, tx: &SignedPasskeyTx) -> Result<CosePasskeyAlg, String> {
-        let acct = self
-            .get_account(&tx.sender)
+        let acct_arc = self
+            .get_account_arc(&tx.sender)
             .ok_or_else(|| "unknown sender PasskeyAccount".to_string())?;
+        let acct = acct_arc.as_ref();
         let digest = tx.signing_digest();
         let q4 = self
             .qvsp
@@ -2365,9 +2788,10 @@ impl ChainAuthSnapshot {
         tx: &SignedPasskeyTx,
     ) -> Result<PreverifiedTxAuth, String> {
         let (alg, tx_digest, qvsp_tok) = self.verify_admission(tx)?;
-        let acct = self
-            .get_account(&tx.sender)
+        let acct_arc = self
+            .get_account_arc(&tx.sender)
             .ok_or_else(|| "unknown sender PasskeyAccount".to_string())?;
+        let acct = acct_arc.as_ref();
         let q4 = self
             .qvsp
             .and_then(|q| q.q4_at(self.height.saturating_add(1)));
@@ -2521,6 +2945,7 @@ impl Chain {
                 | SystemPrimitivePayload::SetGuardianRecovery { .. }
                 | SystemPrimitivePayload::RotateOrAddPasskey { .. }
                 | SystemPrimitivePayload::RegisterAccount { .. }
+                | SystemPrimitivePayload::BatchRegisterAccounts { .. }
         ) || tx.qvsp_witness.is_some()
         {
             let fast_qvsp_ok = !witness_free_replay
@@ -2571,21 +2996,24 @@ impl Chain {
         Self::verify_signature_at(chain_id, acct, tx, precomputed_digest, q4)
     }
 
-    pub(super) fn preverify_stage1_inputs_parallel(
+    pub(super) fn preverify_stage1_inputs_parallel<A>(
         &self,
         inputs: &[(SignedPasskeyTx, Option<SignedPasskeyTx>)],
+        base_accounts: &A,
         tx_hints: Option<&[Option<PreverifiedTxAuth>]>,
         q4: Option<crate::qvsp::Q4Schedule>,
-    ) -> Vec<PreverifiedStage1Input> {
+    ) -> Vec<PreverifiedStage1Input>
+    where
+        A: MapRead<AccountId, PasskeyAccountState> + Sync,
+    {
         let chain_id = &self.chain_id;
-        let base_accounts = &self.accounts;
         let dacme_pks = &self.dacme_attestor_pks;
         inputs
             .par_iter()
             .enumerate()
             .map(|(idx, (tx, fee))| {
                 let tx_digest = tx.signing_digest();
-                let matched_hint = base_accounts.get(&tx.sender).and_then(|acct| {
+                let matched_hint = base_accounts.map_get(&tx.sender).and_then(|acct| {
                     tx_hints
                         .and_then(|h| h.get(idx).and_then(Option::as_ref))
                         .filter(|pv| {
@@ -2598,7 +3026,7 @@ impl Chain {
                                 })
                         })
                 });
-                let tx_sig_ok = base_accounts.get(&tx.sender).and_then(|acct| {
+                let tx_sig_ok = base_accounts.map_get(&tx.sender).and_then(|acct| {
                     let alg = match matched_hint {
                         Some(pv) => pv.alg,
                         None => {
@@ -2616,6 +3044,7 @@ impl Chain {
                         | SystemPrimitivePayload::SetGuardianRecovery { .. }
                         | SystemPrimitivePayload::RotateOrAddPasskey { .. }
                         | SystemPrimitivePayload::RegisterAccount { .. }
+                        | SystemPrimitivePayload::BatchRegisterAccounts { .. }
                 ) || tx.qvsp_witness.is_some();
                 let qvsp_witness_ok = if needs_qvsp {
                     let from_hint = matched_hint
@@ -2627,14 +3056,14 @@ impl Chain {
                                 )
                                 && qw.watched_accounts.iter().all(|&(id, ep, pq)| {
                                     base_accounts
-                                        .get(&id)
+                                        .map_get(&id)
                                         .is_some_and(|a| a.key_epoch == ep && a.pq_lock == pq)
                                 })
                         })
                         .cloned();
                     from_hint.or_else(|| {
                         crate::qvsp::verify_authorization_with_token(tx, &tx_digest, q4, |id| {
-                            base_accounts.get(id)
+                            base_accounts.map_get(id)
                         })
                         .ok()
                         .map(Arc::new)
@@ -2644,7 +3073,7 @@ impl Chain {
                 };
                 let fee_preverified = fee.as_ref().map(|proof| {
                     let fd = proof.signing_digest();
-                    let fsig = base_accounts.get(&proof.sender).and_then(|acct| {
+                    let fsig = base_accounts.map_get(&proof.sender).and_then(|acct| {
                         Self::verify_signature_at(chain_id, acct, proof, &fd, q4)
                             .ok()
                             .map(|alg| (acct.key_epoch, alg))
@@ -2669,6 +3098,27 @@ impl Chain {
                         q4,
                     )
                     .is_ok(),
+                    SystemPrimitivePayload::BatchRegisterAccounts {
+                        reg_items,
+                        reg_initial_pops,
+                    } if (1..=MAX_BATCH_REGISTER_ACCOUNTS).contains(&reg_items.len())
+                        && reg_items.len() == reg_initial_pops.len() =>
+                    {
+                        reg_items.iter().zip(reg_initial_pops).all(|(item, pop)| {
+                            verify_registration_item_at(
+                                chain_id,
+                                item.new_account_id,
+                                item.derivation_nonce,
+                                &item.initial_cred,
+                                item.pq_lock,
+                                item.initial_received_gas,
+                                item.inline_pq_auth_anchor.as_ref(),
+                                pop,
+                                q4,
+                            )
+                            .is_ok()
+                        })
+                    }
                     _ => false,
                 };
                 let dacme_slice = match &tx.payload {

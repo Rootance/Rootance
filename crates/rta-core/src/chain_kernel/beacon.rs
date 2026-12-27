@@ -391,6 +391,7 @@ impl Chain {
                             stake_sheet: None,
                             locked_governance_gas: 0,
                             locked_storage_gas: 0,
+                            inline_pq_auth_anchor: None,
                         },
                     );
                     if let Some(d) = dirty.as_deref_mut() {

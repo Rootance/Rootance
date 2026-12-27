@@ -1979,3 +1979,241 @@ fn qvsp_phase1_multi_schema_any_of_guard_and_nonempty_policy_evolution() {
     assert_eq!(updated_col.spec.active_record_count, 2);
     assert_eq!(c.v8_state_root(), g0::cold(&c).v8_state_root());
 }
+
+#[test]
+fn rfc005_wave_s1_batch_register_accounts_inline_anchor_and_witness_free_replay() {
+    use crate::chain_kernel::{
+        sign_account_registration_item_pop, AccountRegistrationItem, PasskeyCredential,
+        MAX_BATCH_REGISTER_ACCOUNTS,
+    };
+    let (mut c, _) = boot_headless_test_chain();
+    let faucet = User::fund(&mut c, 0xB100);
+    let relay_only_received = User::fund(&mut c, 0xB101);
+    c.produce_and_finalize_block(PROPOSER, vec![]).unwrap();
+    let mut replica = boot_headless_replica_from(&c);
+    replica
+        .restore_ledger_snapshot(c.export_ledger_snapshot())
+        .unwrap();
+
+    // Give `relay_only_received` 0 `minted_gas` by transferring all its `minted_gas` away, then
+    // sending it `received_gas` from `faucet` (1-hop `TransferGas`):
+    let relay_minted = c.accounts[&relay_only_received.0].minted_gas;
+    let drain_tx = sign_passkey_tx_for_chain(
+        &c.chain_id,
+        relay_only_received.0,
+        "k",
+        1,
+        SystemPrimitivePayload::TransferGas {
+            to: faucet.0,
+            amount: relay_minted - 1,
+        },
+        Some(&relay_only_received.1),
+        None,
+    );
+    let feed_received_tx = sign_passkey_tx_for_chain(
+        &c.chain_id,
+        faucet.0,
+        "k",
+        1,
+        SystemPrimitivePayload::TransferGas {
+            to: relay_only_received.0,
+            amount: 200,
+        },
+        Some(&faucet.1),
+        None,
+    );
+    replay(&mut c, &mut replica, vec![drain_tx, feed_received_tx]);
+    assert_eq!(c.accounts[&relay_only_received.0].minted_gas, 0);
+    assert_eq!(c.accounts[&relay_only_received.0].received_gas, 200);
+
+    // Build 32 new PQ-Auth accounts with inline root anchors and 1-hop `initial_received_gas = 3`:
+    let mut items = Vec::with_capacity(MAX_BATCH_REGISTER_ACCOUNTS);
+    let mut pops: Vec<serde_bytes::ByteBuf> = Vec::with_capacity(MAX_BATCH_REGISTER_ACCOUNTS);
+    let mut user_keys = Vec::with_capacity(MAX_BATCH_REGISTER_ACCOUNTS);
+    for idx in 0..MAX_BATCH_REGISTER_ACCOUNTS {
+        let (pk, sk) = keygen_ml_dsa_65(&mut ChaCha20Rng::seed_from_u64(0xC000 + idx as u64));
+        let pk_bytes = pk.into_bytes();
+        let aid = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk_bytes, idx as u128);
+        let anchor = InlinePqAuthAnchor::new(
+            1,
+            [0x10 + idx as u8; 32],
+            [0x80; 32],
+            crate::pq_tkd::ENVELOPE_FORMAT,
+            crate::pq_tkd::EXACT_SUITE,
+            vec!["https://cdn.rootance.test/v1".into()],
+        )
+        .unwrap();
+        let item = AccountRegistrationItem {
+            new_account_id: aid,
+            initial_cred: PasskeyCredential {
+                webauthn_rp_id_sha256: None,
+                cred_id: "device-0".into(),
+                alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                public_key_bytes: pk_bytes.to_vec().into(),
+            },
+            derivation_nonce: idx as u128,
+            pq_lock: true,
+            initial_bond_uqtn: 0,
+            initial_liquid_uqtn: 0,
+            initial_received_gas: 3,
+            inline_pq_auth_anchor: Some(anchor),
+        };
+        let pop = sign_account_registration_item_pop(&c.chain_id, &item, Some(&sk), None);
+        items.push(item);
+        pops.push(pop.into());
+        user_keys.push((aid, sk));
+    }
+
+    // 1. Attempting 2-hop Gas injection from `relay_only_received` (who has 200 `received_gas`
+    //    but 0 `minted_gas`) MUST be rejected!
+    let illegal_2hop_tx = sign_passkey_tx_for_chain(
+        &c.chain_id,
+        relay_only_received.0,
+        "k",
+        2,
+        SystemPrimitivePayload::BatchRegisterAccounts {
+            reg_items: vec![items[0].clone()],
+            reg_initial_pops: vec![pops[0].clone()],
+        },
+        Some(&relay_only_received.1),
+        None,
+    );
+    let err_2hop = step(&mut c, vec![illegal_2hop_tx]).unwrap_err();
+    assert!(
+        err_2hop.contains("INSUFFICIENT_MINTED_GAS"),
+        "expected 1-hop minted_gas rejection, got: {err_2hop}"
+    );
+
+    // 2. Tampering an item's `inline_pq_auth_anchor` after the user signed `initial_pop` MUST fail!
+    let mut tampered_item = items[0].clone();
+    tampered_item.inline_pq_auth_anchor = Some(
+        InlinePqAuthAnchor::new(
+            1,
+            [0xFF; 32],
+            [0x80; 32],
+            crate::pq_tkd::ENVELOPE_FORMAT,
+            crate::pq_tkd::EXACT_SUITE,
+            vec![],
+        )
+        .unwrap(),
+    );
+    let tampered_tx = sign_passkey_tx_for_chain(
+        &c.chain_id,
+        faucet.0,
+        "k",
+        2,
+        SystemPrimitivePayload::BatchRegisterAccounts {
+            reg_items: vec![tampered_item],
+            reg_initial_pops: vec![pops[0].clone()],
+        },
+        Some(&faucet.1),
+        None,
+    );
+    assert!(step(&mut c, vec![tampered_tx]).is_err());
+
+    // 3. Valid 32-account atomic `BatchRegisterAccounts` from `faucet`:
+    //    Execution fee = `1 + 32 + 32 = 65 Gas`, plus `32 * 3 = 96` 1-hop `initial_received_gas`!
+    let faucet_gas_before = c.accounts[&faucet.0].total_gas();
+    let total_gas_before = c.total_gas_supply;
+    let batch_tx = sign_passkey_tx_for_chain(
+        &c.chain_id,
+        faucet.0,
+        "k",
+        2,
+        SystemPrimitivePayload::BatchRegisterAccounts {
+            reg_items: items.clone(),
+            reg_initial_pops: pops,
+        },
+        Some(&faucet.1),
+        None,
+    );
+    let (canon_entry, wit_entry) = batch_tx.split_witness();
+    assert_eq!(wit_entry.batch_initial_pops.len(), 32);
+    assert_eq!(canon_entry.tx_id(), batch_tx.signing_digest());
+    // `replay` seals the block AND verifies surgical PQ SegWit witness-free `replay_canonical_block`!
+    replay(&mut c, &mut replica, vec![batch_tx]);
+    assert_eq!(c.total_gas_supply, total_gas_before - 65);
+    assert_eq!(c.accounts[&faucet.0].total_gas(), faucet_gas_before - 65 - 96);
+    for (idx, (aid, _)) in user_keys.iter().enumerate() {
+        let acct = &c.accounts[aid];
+        assert_eq!(acct.received_gas, 3);
+        assert_eq!(acct.minted_gas, 0);
+        assert_eq!(
+            *acct.inline_pq_auth_anchor.as_ref().unwrap().master_ibe_ct_sha3,
+            [0x10 + idx as u8; 32]
+        );
+    }
+
+    // 4. `SetInlinePqAuthAnchor` lifecycle:
+    //    - Same generation + new `master_key_id` (`ExtractOnly` silent re-seal) succeeds (`1 Gas`);
+    //    - Monotonic `active_gen` rotation (`1 -> 2`) succeeds (`1 Gas`);
+    //    - Generation rollback (`2 -> 1`) is rejected!
+    let (u0_id, ref u0_sk) = user_keys[0];
+    let reseal_tx = sign_passkey_tx_for_chain(
+        &c.chain_id,
+        u0_id,
+        "device-0",
+        1,
+        SystemPrimitivePayload::SetInlinePqAuthAnchor {
+            inline_anchor: InlinePqAuthAnchor::new(
+                1,
+                [0xA1; 32],
+                [0x81; 32],
+                crate::pq_tkd::ENVELOPE_FORMAT,
+                crate::pq_tkd::EXACT_SUITE,
+                vec![],
+            )
+            .unwrap(),
+        },
+        Some(u0_sk),
+        None,
+    );
+    let rotate_gen_tx = sign_passkey_tx_for_chain(
+        &c.chain_id,
+        u0_id,
+        "device-0",
+        2,
+        SystemPrimitivePayload::SetInlinePqAuthAnchor {
+            inline_anchor: InlinePqAuthAnchor::new(
+                2,
+                [0xA2; 32],
+                [0x81; 32],
+                crate::pq_tkd::ENVELOPE_FORMAT,
+                crate::pq_tkd::EXACT_SUITE,
+                vec![],
+            )
+            .unwrap(),
+        },
+        Some(u0_sk),
+        None,
+    );
+    replay(&mut c, &mut replica, vec![reseal_tx, rotate_gen_tx]);
+    assert_eq!(c.accounts[&u0_id].received_gas, 1);
+    assert_eq!(
+        c.accounts[&u0_id].inline_pq_auth_anchor.as_ref().unwrap().active_gen,
+        2
+    );
+
+    let rollback_tx = sign_passkey_tx_for_chain(
+        &c.chain_id,
+        u0_id,
+        "device-0",
+        3,
+        SystemPrimitivePayload::SetInlinePqAuthAnchor {
+            inline_anchor: InlinePqAuthAnchor::new(
+                1,
+                [0xA3; 32],
+                [0x82; 32],
+                crate::pq_tkd::ENVELOPE_FORMAT,
+                crate::pq_tkd::EXACT_SUITE,
+                vec![],
+            )
+            .unwrap(),
+        },
+        Some(u0_sk),
+        None,
+    );
+    assert!(step(&mut c, vec![rollback_tx]).is_err());
+    assert_eq!(c.v8_state_root(), replica.v8_state_root());
+    assert_eq!(c.v8_state_root(), g0::cold(&c).v8_state_root());
+}

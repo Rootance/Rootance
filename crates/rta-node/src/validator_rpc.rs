@@ -1540,7 +1540,7 @@ fn handle_validator_rpc_connection(
         ("POST", "/rpc/threshold") => threshold::submit_command(stream, &req, state),
         ("POST", "/rpc/threshold/head") => threshold::head(stream, &req, state),
         ("POST", "/rpc/tx/batch" | "/chain/tx/batch") => {
-            transactions::batch(stream, &req, state, auth_handle)
+            transactions::batch(stream, &req, state, auth_handle, archive)
         }
         ("GET", p)
             if p == "/pki/tkd/keys"
@@ -1551,7 +1551,7 @@ fn handle_validator_rpc_connection(
             tkd::keys(stream, &req, state, archive, p)
         }
         ("POST", "/rpc/tx" | "/chain/tx" | "/pki/tkd/derive") => {
-            transactions::submit(stream, req, state, auth_handle)
+            transactions::submit(stream, req, state, auth_handle, archive)
         }
         _ => {
             if let Some(fmt) = negotiate_or_406(stream, &req) {

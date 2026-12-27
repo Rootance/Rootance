@@ -430,3 +430,84 @@ fn qvsp_q4_first_sync_real_extraction_mirrors_migration_chunks_and_100_sites() {
         Some(2_532)
     );
 }
+
+#[test]
+fn rfc005_wave_s1_vault_inline_anchor_and_public_net_mode1_guard() {
+    let mut rng = os_seeded_rng();
+    let (mpk, reps) =
+        run_pq_tkd_dkg_with_rho(1, 2, &[1, 2, 3], 1, &BTreeMap::new(), [82; 32], &mut rng)
+            .unwrap();
+    let active = ValidatedTkdMpk::try_new(mpk.clone()).unwrap();
+    // Zero-table user (`instance == 0`: never created `NS_APP_COLLECTION`!).
+    let v = Vault {
+        chain: "rootance-mainnet-1",
+        owner: owner(),
+        instance: 0,
+        generation: 1,
+    };
+    let root = fresh_root(None);
+    let wire = v.seal(Object::Root, &active, &root[..]).unwrap();
+
+    // Public-net Mode-1 16-chunk storage MUST be rejected!
+    let err = v
+        .publish(Object::Root, &wire, vec![], true, 0)
+        .err()
+        .expect("Mode 1 must be disabled on public chains");
+    assert!(
+        err.contains("PQ_AUTH_MODE1_DISABLED_ON_PUBLIC_NET"),
+        "unexpected error: {err}"
+    );
+
+    // Zero-table inline anchor builds, validates, resolves with mirror failover, and decrypts:
+    let anchor = v
+        .inline_anchor(
+            &wire,
+            vec!["https://mirror-a.example/ct".into(), "ipfs://cid".into()],
+        )
+        .unwrap();
+    let payload = v
+        .set_inline_payload(&wire, anchor.mirror_hints.clone())
+        .unwrap();
+    assert_eq!(
+        payload,
+        rta_core::chain_kernel::SystemPrimitivePayload::SetInlinePqAuthAnchor {
+            inline_anchor: anchor.clone(),
+        }
+    );
+
+    let mut bad_wire = wire.clone();
+    bad_wire[10] ^= 0xFF;
+    let verified = v
+        .resolve_root_prefer_inline(
+            Some(&anchor),
+            42,
+            1,
+            |_| panic!("must not query legacy APPC/APPR when inline_anchor is present"),
+            |hint| match hint {
+                "https://mirror-a.example/ct" => Ok(bad_wire.clone()),
+                "ipfs://cid" => Ok(wire.clone()),
+                _ => Err("unavailable".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(verified.height(), 42);
+    let header = verified.header();
+    let tag = header.scope.canonical_scope_for_chain("rootance-mainnet-1");
+    let (tpk, tsk) = generate_transport_keypair(&mut rng);
+    let (shares, _) = derive_quorum_encrypted_tkd_shares(
+        &reps,
+        &[1, 2],
+        1,
+        0,
+        &tag,
+        &header.identity,
+        None,
+        &tpk,
+        &mut rng,
+    )
+    .unwrap();
+    let agg = aggregate_encrypted_tkd_shares(&shares, 2).unwrap();
+    let key =
+        client_recover_and_verify_identity_key(&mpk, &tsk, &tag, &header.identity, &agg).unwrap();
+    assert_eq!(verified.open(&active, &key).unwrap()[..], root[..]);
+}

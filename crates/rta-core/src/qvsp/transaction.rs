@@ -544,6 +544,12 @@ fn verify_authorization_inner<'a>(
             return Ok(());
         }
         RegisterAccount { initial_cred, .. } => return initial_cred.check_rp(q4),
+        BatchRegisterAccounts { reg_items, .. } => {
+            for item in reg_items {
+                item.initial_cred.check_rp(q4)?;
+            }
+            return Ok(());
+        }
         StageAccountRecovery { recovery } => {
             validate_projection(&recovery.projection, tx.sender, 0)?;
             let target = account(&recovery.target).ok_or("missing recovery target")?;

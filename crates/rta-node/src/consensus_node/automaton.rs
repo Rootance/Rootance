@@ -16,6 +16,7 @@ impl<S: P2pSender<Name = MlDsa65PublicKey>> SimplexAutomaton<S> {
         let pace_proposals = {
             let mut st = state.lock().unwrap();
             st.set_require_external_commitments(use_storage_commitments);
+            st.archive_sender = archive.clone();
             st.template.trust.is_some()
         };
         Self {
@@ -469,10 +470,13 @@ impl<S: P2pSender<Name = MlDsa65PublicKey>> SimplexAutomaton<S> {
         let (
             tip_height_at_plan,
             mut plan,
+            mut acct_map,
             mut app_map,
             mut stake_map,
+            missing_accts,
             missing_apps,
             missing_stakes,
+            tot_accts,
             tot_apps,
             tot_stakes,
             strict,
@@ -488,9 +492,13 @@ impl<S: P2pSender<Name = MlDsa65PublicKey>> SimplexAutomaton<S> {
             )?
         };
 
+        let mut cold_fetched_accts = Vec::new();
         let mut cold_fetched_apps = Vec::new();
         let mut cold_fetched_stakes = Vec::new();
-        let mut r1_fetch_keys = Vec::with_capacity(missing_apps.len() + missing_stakes.len());
+        let mut r1_fetch_keys = Vec::with_capacity(
+            missing_accts.len() + missing_apps.len() + missing_stakes.len(),
+        );
+        r1_fetch_keys.extend(missing_accts.iter().map(|(_, k)| *k));
         r1_fetch_keys.extend_from_slice(&missing_apps);
         r1_fetch_keys.extend(missing_stakes.iter().map(|(_, k)| *k));
         if !r1_fetch_keys.is_empty() {
@@ -498,7 +506,19 @@ impl<S: P2pSender<Name = MlDsa65PublicKey>> SimplexAutomaton<S> {
                 ArchiveRequest::PrefetchRawStates(r1_fetch_keys, tx)
             })
             .await?;
-            let (app_part, stake_part) = fetched.split_at(missing_apps.len());
+            let (acct_part, rest) = fetched.split_at(missing_accts.len());
+            let (app_part, stake_part) = rest.split_at(missing_apps.len());
+            for ((aid, k), (_, raw_opt)) in missing_accts.iter().zip(acct_part) {
+                let decoded = match raw_opt {
+                    Some(raw) => match decode_state_db_entry(k, raw).ok()? {
+                        DecodedStateEntry::Account(a) => Some(a),
+                        _ => None,
+                    },
+                    None => None,
+                };
+                cold_fetched_accts.push((*aid, decoded.clone()));
+                acct_map.insert(*aid, decoded);
+            }
             for (k, raw_opt) in app_part {
                 let decoded = match raw_opt {
                     Some(raw) => match decode_state_db_entry(k, raw).ok()? {
@@ -525,7 +545,7 @@ impl<S: P2pSender<Name = MlDsa65PublicKey>> SimplexAutomaton<S> {
 
         // Up to 2 indirect discovery rounds for governance member tables / proposal target rows / Q2 guards.
         for _ in 0..2 {
-            let (extra_apps, _) = collect_block_prefetch_round2(
+            let (extra_apps, raw_extra_accts) = collect_block_prefetch_round2(
                 app_map
                     .iter()
                     .filter_map(|(k, opt)| opt.as_ref().map(|v| (k, v))),
@@ -533,46 +553,74 @@ impl<S: P2pSender<Name = MlDsa65PublicKey>> SimplexAutomaton<S> {
                 candidate_orders,
                 &plan.app_keys,
             );
-            if extra_apps.is_empty() {
+            let extra_accts: BTreeSet<AccountId> = raw_extra_accts
+                .into_iter()
+                .filter(|id| !plan.account_ids.contains(id))
+                .collect();
+            if extra_apps.is_empty() && extra_accts.is_empty() {
                 break;
             }
             for &ek in &extra_apps {
                 plan.app_keys.insert(ek);
             }
-            let (hits, misses) = {
+            for &aid in &extra_accts {
+                plan.account_ids.insert(aid);
+            }
+            let (hits, misses, acct_hits, acct_misses) = {
                 let mut st = self.state.lock().unwrap();
-                st.resolve_paged_prefetch_round2_keys(parent_digest, &extra_apps)?
+                st.resolve_paged_prefetch_round2_keys(parent_digest, &extra_apps, &extra_accts)?
             };
             app_map.extend(hits);
-            if !misses.is_empty() {
+            acct_map.extend(acct_hits);
+            if !misses.is_empty() || !acct_misses.is_empty() {
+                let mut r2_keys = Vec::with_capacity(misses.len() + acct_misses.len());
+                r2_keys.extend_from_slice(&misses);
+                r2_keys.extend(acct_misses.iter().map(|(_, k)| *k));
                 let fetched = query_archive(Some(archive_tx), |tx| {
-                    ArchiveRequest::PrefetchRawStates(misses, tx)
+                    ArchiveRequest::PrefetchRawStates(r2_keys, tx)
                 })
                 .await?;
-                for (k, raw_opt) in fetched {
+                let (app_r2, acct_r2) = fetched.split_at(misses.len());
+                for (k, raw_opt) in app_r2 {
                     let decoded = match raw_opt {
-                        Some(raw) => match decode_state_db_entry(&k, &raw).ok()? {
+                        Some(raw) => match decode_state_db_entry(k, raw).ok()? {
                             DecodedStateEntry::App(v) => Some(v),
                             _ => None,
                         },
                         None => None,
                     };
-                    cold_fetched_apps.push((k, decoded.clone()));
-                    app_map.insert(k, decoded);
+                    cold_fetched_apps.push((*k, decoded.clone()));
+                    app_map.insert(*k, decoded);
+                }
+                for ((aid, k), (_, raw_opt)) in acct_misses.iter().zip(acct_r2) {
+                    let decoded = match raw_opt {
+                        Some(raw) => match decode_state_db_entry(k, raw).ok()? {
+                            DecodedStateEntry::Account(a) => Some(a),
+                            _ => None,
+                        },
+                        None => None,
+                    };
+                    cold_fetched_accts.push((*aid, decoded.clone()));
+                    acct_map.insert(*aid, decoded);
                 }
             }
         }
 
-        if !cold_fetched_apps.is_empty() || !cold_fetched_stakes.is_empty() {
+        if !cold_fetched_accts.is_empty()
+            || !cold_fetched_apps.is_empty()
+            || !cold_fetched_stakes.is_empty()
+        {
             let mut st = self.state.lock().unwrap();
             st.warm_paged_cache_from_prefetched(
                 tip_height_at_plan,
+                &cold_fetched_accts,
                 &cold_fetched_apps,
                 &cold_fetched_stakes,
             );
         }
 
         Some(BlockPrefetchContext {
+            accounts: PrefetchedBacking::new(acct_map, tot_accts, strict, panic_miss),
             apps: PrefetchedBacking::new(app_map, tot_apps, strict, panic_miss),
             stake: PrefetchedBacking::new(stake_map, tot_stakes, strict, panic_miss),
             expired_checkpoints: plan.expired_checkpoints,

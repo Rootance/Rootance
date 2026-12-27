@@ -25,6 +25,7 @@ pub(crate) fn test_account_template() -> AccountState {
         stake_sheet: None,
         locked_governance_gas: 0,
         locked_storage_gas: 0,
+        inline_pq_auth_anchor: None,
     }
 }
 
@@ -388,6 +389,40 @@ fn block_canonical_transaction_ids_cover_all_payloads() {
             refund_proof: Default::default(),
         },
         P::AnchorTimestampDigest { digest: hash },
+        P::SetInlinePqAuthAnchor {
+            inline_anchor: crate::qvsp::InlinePqAuthAnchor::new(
+                1,
+                [7; 32],
+                [8; 32],
+                crate::pq_tkd::ENVELOPE_FORMAT,
+                crate::pq_tkd::EXACT_SUITE,
+                vec!["https://m.example.test/v1".into()],
+            )
+            .unwrap(),
+        },
+        P::BatchRegisterAccounts {
+            reg_items: vec![AccountRegistrationItem {
+                new_account_id: id,
+                initial_cred: cred.clone(),
+                derivation_nonce: 42,
+                pq_lock: true,
+                initial_bond_uqtn: 0,
+                initial_liquid_uqtn: 10,
+                initial_received_gas: 3,
+                inline_pq_auth_anchor: Some(
+                    crate::qvsp::InlinePqAuthAnchor::new(
+                        1,
+                        [7; 32],
+                        [8; 32],
+                        crate::pq_tkd::ENVELOPE_FORMAT,
+                        crate::pq_tkd::EXACT_SUITE,
+                        vec![],
+                    )
+                    .unwrap(),
+                ),
+            }],
+            reg_initial_pops: vec![vec![1, 2, 3].into()],
+        },
     ];
     for payload in fixtures {
         if let P::SubmitTkdDisputeProof {

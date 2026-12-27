@@ -616,6 +616,7 @@ impl Chain {
                 add_liquid_uqtn,
                 add_gas,
             } => {
+                let was_new = !self.accounts.contains_key(account);
                 self.faucet_credit_devnet(
                     *account,
                     opening.clone(),
@@ -626,6 +627,9 @@ impl Chain {
                 self.system_stake_change(*account, *add_bond_uqtn, 0, dirty.as_deref_mut())?;
                 if let Some(d) = dirty.as_deref_mut() {
                     d.accounts.insert(*account);
+                    if was_new {
+                        d.newly_created_accounts.insert(*account);
+                    }
                 }
             }
             SystemOp::RegisterAccount {
@@ -647,6 +651,7 @@ impl Chain {
                 self.system_stake_change(*account, *add_bond_uqtn, 0, dirty.as_deref_mut())?;
                 if let Some(d) = dirty.as_deref_mut() {
                     d.accounts.insert(*account);
+                    d.newly_created_accounts.insert(*account);
                 }
             }
             SystemOp::SeedSponsorAccount {
@@ -666,6 +671,7 @@ impl Chain {
                 self.system_stake_change(*account, *add_bond_uqtn, 0, dirty.as_deref_mut())?;
                 if let Some(d) = dirty.as_deref_mut() {
                     d.accounts.insert(*account);
+                    d.newly_created_accounts.insert(*account);
                 }
             }
             SystemOp::MintGasByBurn {

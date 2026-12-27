@@ -303,6 +303,9 @@ pub struct AccountStateRepr {
     #[cbor(key = 32)]
     #[serde(default, skip_serializing_if = "crate::qvsp::zero")]
     pub locked_governance_gas: u64,
+    #[cbor(key = 33)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_pq_auth_anchor: Option<crate::qvsp::InlinePqAuthAnchor>,
 }
 
 impl AccountStateRepr {
@@ -335,6 +338,7 @@ impl AccountStateRepr {
             stake_sheet: acct.stake_sheet.clone(),
             locked_governance_gas: acct.locked_governance_gas,
             locked_storage_gas: acct.locked_storage_gas,
+            inline_pq_auth_anchor: acct.inline_pq_auth_anchor.clone(),
         }
     }
 
@@ -368,6 +372,7 @@ impl AccountStateRepr {
             stake_sheet: self.stake_sheet,
             locked_governance_gas: self.locked_governance_gas,
             locked_storage_gas: self.locked_storage_gas,
+            inline_pq_auth_anchor: self.inline_pq_auth_anchor,
         };
         account.check_projection()?;
         Ok(account)

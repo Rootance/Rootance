@@ -62,6 +62,10 @@ impl<K: Ord + Clone, V: Clone> BoundedRowCache<K, V> {
         self.entries.get(key).map(|(_, _, v)| v)
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.entries.iter().map(|(k, (_, _, v))| (k, v))
+    }
+
     pub fn get(&mut self, key: &K) -> Option<&V> {
         let (old_tick, _, _) = *self.entries.get(key)?;
         self.order.remove(&(old_tick, key.clone()));
@@ -107,11 +111,13 @@ impl<K: Ord + Clone, V: Clone> BoundedRowCache<K, V> {
 /// byte ceiling so validator memory remains `O(1)` regardless of total `APPC`/`APPR`/`STKE` count.
 #[derive(Clone, Debug)]
 pub struct PagedChainCache {
+    pub account_cache: BoundedRowCache<AccountId, Option<PasskeyAccountState>>,
     pub app_cache: BoundedRowCache<Hash256, Option<AppValue>>,
     pub stake_cache: BoundedRowCache<StakeKey, Option<StakeRow>>,
     /// Compact active G0 checkpoint key index (`<= 65,536` keys total) so `G0Header::cleanup`
     /// selects expired checkpoints in `O(log C)` without holding `stake_rows` in RAM.
     pub checkpoint_keys: BTreeSet<StakeKey>,
+    pub total_paged_accounts: usize,
     pub total_app_rows: usize,
     pub total_stake_rows: usize,
     /// Active G3 sealed-ballot proposal rows (`<= 4,096`) retained so `ChainAuthSnapshot::from_chain`
@@ -123,20 +129,35 @@ pub struct PagedChainCache {
 
 #[derive(Clone, Debug, Default)]
 pub struct PagedCacheUndo {
+    prev_accounts: Vec<(AccountId, Option<Option<PasskeyAccountState>>)>,
     prev_apps: Vec<(Hash256, Option<Option<AppValue>>, Option<AppValue>)>,
     prev_stakes: Vec<(StakeKey, bool, Option<Option<StakeRow>>)>,
+    prev_total_paged_accounts: usize,
     prev_total_app_rows: usize,
     prev_total_stake_rows: usize,
 }
 
+pub(crate) fn approx_account_wire_bytes(acct: &PasskeyAccountState) -> usize {
+    let cred_bytes: usize = acct
+        .credentials
+        .values()
+        .map(|c| c.cred_id.len() + c.public_key_bytes.len() + 48)
+        .sum();
+    224usize.saturating_add(cred_bytes)
+}
+
 impl PagedChainCache {
     pub fn new(total_budget_bytes: usize, strict_audit: bool, panic_on_miss: bool) -> Self {
-        let app_budget = (total_budget_bytes / 4) * 3;
-        let stake_budget = total_budget_bytes.saturating_sub(app_budget);
+        let account_budget = total_budget_bytes / 3;
+        let rem = total_budget_bytes.saturating_sub(account_budget);
+        let app_budget = (rem / 4) * 3;
+        let stake_budget = rem.saturating_sub(app_budget);
         Self {
+            account_cache: BoundedRowCache::new(account_budget),
             app_cache: BoundedRowCache::new(app_budget),
             stake_cache: BoundedRowCache::new(stake_budget),
             checkpoint_keys: BTreeSet::new(),
+            total_paged_accounts: 0,
             total_app_rows: 0,
             total_stake_rows: 0,
             active_sealed_proposals: BTreeMap::new(),
@@ -146,9 +167,16 @@ impl PagedChainCache {
     }
 
     pub fn used_bytes(&self) -> usize {
-        self.app_cache
+        self.account_cache
             .used_bytes()
+            .saturating_add(self.app_cache.used_bytes())
             .saturating_add(self.stake_cache.used_bytes())
+    }
+
+    pub fn seed_account_row(&mut self, id: AccountId, acct: PasskeyAccountState) {
+        self.total_paged_accounts += 1;
+        let wlen = approx_account_wire_bytes(&acct);
+        self.account_cache.put(id, wlen, Some(acct));
     }
 
     pub fn seed_app_row(&mut self, key: Hash256, val: AppValue) {
@@ -189,15 +217,41 @@ impl PagedChainCache {
 
     pub fn apply_delta_reversible(
         &mut self,
+        paged_account_delta: &BTreeMap<AccountId, Option<PasskeyAccountState>>,
+        paged_count_delta: isize,
         stake_delta: &BTreeMap<StakeKey, Option<StakeRow>>,
         app_delta: &BTreeMap<Hash256, Option<AppValue>>,
     ) -> PagedCacheUndo {
         let mut undo = PagedCacheUndo {
+            prev_accounts: Vec::with_capacity(paged_account_delta.len()),
             prev_apps: Vec::with_capacity(app_delta.len()),
             prev_stakes: Vec::with_capacity(stake_delta.len()),
+            prev_total_paged_accounts: self.total_paged_accounts,
             prev_total_app_rows: self.total_app_rows,
             prev_total_stake_rows: self.total_stake_rows,
         };
+        if paged_count_delta >= 0 {
+            self.total_paged_accounts = self
+                .total_paged_accounts
+                .saturating_add(paged_count_delta as usize);
+        } else {
+            self.total_paged_accounts = self
+                .total_paged_accounts
+                .saturating_sub(paged_count_delta.unsigned_abs());
+        }
+        for (&id, opt) in paged_account_delta {
+            let old_cached = self.account_cache.peek(&id).cloned();
+            undo.prev_accounts.push((id, old_cached));
+            match opt {
+                Some(acct) => {
+                    let wlen = approx_account_wire_bytes(acct);
+                    self.account_cache.put(id, wlen, Some(acct.clone()));
+                }
+                None => {
+                    self.account_cache.put(id, 0, None);
+                }
+            }
+        }
         for (&k, opt) in stake_delta {
             let was_checkpoint = self.checkpoint_keys.contains(&k);
             let old_cached = self.stake_cache.peek(&k).cloned();
@@ -251,8 +305,23 @@ impl PagedChainCache {
     }
 
     pub fn rollback_undo(&mut self, undo: PagedCacheUndo) {
+        self.total_paged_accounts = undo.prev_total_paged_accounts;
         self.total_app_rows = undo.prev_total_app_rows;
         self.total_stake_rows = undo.prev_total_stake_rows;
+        for (id, old_cached) in undo.prev_accounts.into_iter().rev() {
+            match old_cached {
+                Some(Some(acct)) => {
+                    let wlen = approx_account_wire_bytes(&acct);
+                    self.account_cache.put(id, wlen, Some(acct));
+                }
+                Some(None) => {
+                    self.account_cache.put(id, 0, None);
+                }
+                None => {
+                    let _ = self.account_cache.remove(&id);
+                }
+            }
+        }
         for (k, was_checkpoint, old_cached) in undo.prev_stakes.into_iter().rev() {
             if was_checkpoint {
                 self.checkpoint_keys.insert(k);
@@ -297,6 +366,7 @@ impl PagedChainCache {
 /// Pre-loaded block execution view passed into `Chain` (`Tasks 5.1` & `5.2`).
 #[derive(Clone, Debug)]
 pub struct BlockPrefetchContext {
+    pub accounts: PrefetchedBacking<AccountId, PasskeyAccountState>,
     pub apps: PrefetchedBacking<Hash256, AppValue>,
     pub stake: PrefetchedBacking<StakeKey, StakeRow>,
     pub expired_checkpoints: Vec<StakeKey>,
@@ -304,9 +374,14 @@ pub struct BlockPrefetchContext {
 
 impl BlockPrefetchContext {
     pub fn total_miss_count(&self) -> usize {
-        self.apps
+        self.accounts
             .missed_count()
+            .saturating_add(self.apps.missed_count())
             .saturating_add(self.stake.missed_count())
+    }
+
+    pub fn missed_account_ids(&self) -> Vec<AccountId> {
+        self.accounts.missed_keys()
     }
 
     pub fn missed_app_keys(&self) -> Vec<Hash256> {
@@ -769,6 +844,17 @@ fn collect_single_tx_round1(
             plan.account_ids.insert(*new_account_id);
             add_open_window_stake_checkpoints(g0, &mut plan.stake_keys, *new_account_id, None);
         }
+        SystemPrimitivePayload::BatchRegisterAccounts { reg_items, .. } => {
+            for item in reg_items {
+                plan.account_ids.insert(item.new_account_id);
+                add_open_window_stake_checkpoints(
+                    g0,
+                    &mut plan.stake_keys,
+                    item.new_account_id,
+                    None,
+                );
+            }
+        }
         SystemPrimitivePayload::StageAccountRecovery { recovery } => {
             plan.account_ids.insert(recovery.target);
             if let Some(g) = recovery.guardian_account {
@@ -994,8 +1080,60 @@ pub fn collect_block_prefetch_round2<'a>(
 }
 
 impl Chain {
-    /// Enables QMDB-backed paged row cache mode on `self`, clearing full in-RAM `app_rows` and
-    /// `stake_rows` mirrors into a byte-bounded [`PagedChainCache`] (`Task 5.2`).
+    /// Collects ambient accounts referenced by in-flight pending threshold syscalls, active
+    /// dispute records, and queued/block `SystemOp`s so Stage 1–3 never miss an unpaged caller/payer.
+    pub fn collect_ambient_prefetch_accounts(
+        &self,
+        extra_sys_ops: &[SystemOp],
+        account_ids: &mut BTreeSet<AccountId>,
+    ) {
+        for call in &self.pending_syscalls {
+            account_ids.insert(call.caller_account());
+            if let Some(e) = call.execution() {
+                account_ids.insert(e.debited_account);
+            }
+        }
+        for (_, rec) in self.threshold_history.iter() {
+            for payer in rec.referenced_accounts().into_iter().flatten() {
+                account_ids.insert(payer);
+            }
+        }
+        for op in self.pending_system_ops.iter().chain(extra_sys_ops.iter()) {
+            match op {
+                SystemOp::FaucetCredit { account, .. }
+                | SystemOp::RegisterAccount { account, .. }
+                | SystemOp::SeedSponsorAccount { account, .. }
+                | SystemOp::RotateCredential { account, .. }
+                | SystemOp::SlashValidator { account, .. }
+                | SystemOp::SubmitBeaconSeed { account, .. }
+                | SystemOp::SubmitEphemeralBeaconSeed { account, .. } => {
+                    account_ids.insert(*account);
+                }
+                SystemOp::MintGasByBurn {
+                    payer, recipient, ..
+                } => {
+                    account_ids.insert(*payer);
+                    account_ids.insert(*recipient);
+                }
+                SystemOp::SetCertOwner { owner, .. }
+                | SystemOp::BindIdentity { owner, .. }
+                | SystemOp::AppendMtcLogEntry { owner, .. } => {
+                    account_ids.insert(*owner);
+                }
+                SystemOp::EnqueueGatewayOrder { order } => {
+                    account_ids.insert(order.request.sender);
+                    if let Some(ref f) = order.fee {
+                        account_ids.insert(f.sender);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Enables QMDB-backed paged row cache mode on `self`, clearing full in-RAM `app_rows`,
+    /// `stake_rows`, and non-staker `accounts` mirrors into a byte-bounded [`PagedChainCache`]
+    /// (`Task 5.2` + `RFC-005` §4.2).
     pub fn enable_paged_row_cache(
         &mut self,
         total_budget_bytes: usize,
@@ -1003,6 +1141,17 @@ impl Chain {
         panic_on_miss: bool,
     ) {
         let mut pc = PagedChainCache::new(total_budget_bytes, strict_audit, panic_on_miss);
+        let non_resident_ids: Vec<AccountId> = self
+            .accounts
+            .iter()
+            .filter(|(_, a)| !is_resident_core_account(a))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in non_resident_ids {
+            if let Some(acct) = self.accounts.remove(&id) {
+                pc.seed_account_row(id, acct);
+            }
+        }
         let old_apps = std::mem::take(&mut self.app_rows);
         for (k, v) in old_apps.into_map() {
             pc.seed_app_row(k, v);
@@ -1012,6 +1161,15 @@ impl Chain {
             pc.seed_stake_row(k, v);
         }
         self.paged_cache = Some(Box::new(pc));
+    }
+
+    /// Count of non-staker ordinary user accounts currently resident in `self.accounts`
+    /// (`0` at rest when `is_paged_mode() == true`).
+    pub fn resident_non_staker_account_count(&self) -> usize {
+        self.accounts
+            .values()
+            .filter(|a| !is_resident_core_account(a))
+            .count()
     }
 
     #[inline]
@@ -1060,7 +1218,7 @@ impl Chain {
         for &k in &r1.app_keys {
             app_entries.insert(k, self.app_rows.get(&k).cloned());
         }
-        let (r2_apps, _r2_accts) = collect_block_prefetch_round2(
+        let (r2_apps, r2_accts) = collect_block_prefetch_round2(
             app_entries
                 .iter()
                 .filter_map(|(k, opt)| opt.as_ref().map(|v| (k, v))),
@@ -1068,6 +1226,7 @@ impl Chain {
             candidate_orders,
             &r1.app_keys,
         );
+        r1.account_ids.extend(r2_accts);
         for k in r2_apps {
             r1.app_keys.insert(k);
             app_entries.insert(k, self.app_rows.get(&k).cloned());
@@ -1075,7 +1234,7 @@ impl Chain {
         // A proposal discovered in Round 2 can reference a member collection descriptor whose
         // record keys are added once the GovernanceState was already seen in Round 1. Run one
         // quick idempotent fixpoint pass over any newly fetched Round-2 rows as well.
-        let (r3_apps, _) = collect_block_prefetch_round2(
+        let (r3_apps, r3_accts) = collect_block_prefetch_round2(
             app_entries
                 .iter()
                 .filter_map(|(k, opt)| opt.as_ref().map(|v| (k, v))),
@@ -1083,16 +1242,33 @@ impl Chain {
             candidate_orders,
             &r1.app_keys,
         );
+        r1.account_ids.extend(r3_accts);
         for k in r3_apps {
             r1.app_keys.insert(k);
             app_entries.insert(k, self.app_rows.get(&k).cloned());
         }
+
+        self.collect_ambient_prefetch_accounts(&[], &mut r1.account_ids);
+        let mut account_entries: BTreeMap<AccountId, Option<PasskeyAccountState>> = BTreeMap::new();
+        for &id in &r1.account_ids {
+            if !self.accounts.contains_key(&id) {
+                account_entries.insert(id, None);
+            } else if !is_resident_core_account(&self.accounts[&id]) {
+                account_entries.insert(id, self.accounts.get(&id).cloned());
+            }
+        }
+        let non_res_count = self
+            .accounts
+            .values()
+            .filter(|a| !is_resident_core_account(a))
+            .count();
 
         let mut stake_entries: BTreeMap<StakeKey, Option<StakeRow>> = BTreeMap::new();
         for &sk in &r1.stake_keys {
             stake_entries.insert(sk, self.stake_rows.get(&sk).cloned());
         }
         BlockPrefetchContext {
+            accounts: PrefetchedBacking::new(account_entries, non_res_count, true, panic_on_miss),
             apps: PrefetchedBacking::new(app_entries, self.app_rows.len(), true, panic_on_miss),
             stake: PrefetchedBacking::new(
                 stake_entries,

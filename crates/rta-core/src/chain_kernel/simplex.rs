@@ -937,12 +937,48 @@ impl Chain {
         };
 
         let mut prev_accounts = BTreeMap::new();
-        for (id, opt) in &delta.accounts {
-            let old = match opt {
-                Some(v) => self.accounts.insert(*id, v.clone()),
-                None => self.accounts.remove(id),
-            };
-            prev_accounts.insert(*id, old);
+        let mut paged_account_delta = BTreeMap::new();
+        let mut paged_count_delta: isize = 0;
+        if self.paged_cache.is_some() {
+            for (id, opt) in &delta.accounts {
+                let was_resident = self.accounts.contains_key(id);
+                let is_created = delta.newly_created_accounts.contains(id);
+                let was_paged = !was_resident && !is_created;
+                let now_resident = opt.as_ref().is_some_and(is_resident_core_account);
+                let now_paged = opt.is_some() && !now_resident;
+                if !was_paged && now_paged {
+                    paged_count_delta += 1;
+                } else if was_paged && !now_paged {
+                    paged_count_delta -= 1;
+                }
+                match opt {
+                    Some(v) if now_resident => {
+                        let old = self.accounts.insert(*id, v.clone());
+                        if old.is_none() {
+                            paged_account_delta.insert(*id, None);
+                        }
+                        prev_accounts.insert(*id, old);
+                    }
+                    Some(v) => {
+                        let old = self.accounts.remove(id);
+                        prev_accounts.insert(*id, old);
+                        paged_account_delta.insert(*id, Some(v.clone()));
+                    }
+                    None => {
+                        let old = self.accounts.remove(id);
+                        prev_accounts.insert(*id, old);
+                        paged_account_delta.insert(*id, None);
+                    }
+                }
+            }
+        } else {
+            for (id, opt) in &delta.accounts {
+                let old = match opt {
+                    Some(v) => self.accounts.insert(*id, v.clone()),
+                    None => self.accounts.remove(id),
+                };
+                prev_accounts.insert(*id, old);
+            }
         }
         let mut prev_delegations = BTreeMap::new();
         for (pair, opt) in &delta.delegations {
@@ -1097,7 +1133,12 @@ impl Chain {
         let mut prev_stake_rows = BTreeMap::new();
         let mut prev_app_rows = BTreeMap::new();
         let prev_paged_cache = if let Some(ref mut pc) = self.paged_cache {
-            Some(pc.apply_delta_reversible(&delta.stake_rows, &delta.app_rows))
+            Some(pc.apply_delta_reversible(
+                &paged_account_delta,
+                paged_count_delta,
+                &delta.stake_rows,
+                &delta.app_rows,
+            ))
         } else {
             for (key, row) in &delta.stake_rows {
                 let old = match row {

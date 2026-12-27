@@ -194,6 +194,7 @@ impl ChainLedgerSnapshot {
             stake_sheet: None,
             locked_governance_gas: 0,
             locked_storage_gas: 0,
+            inline_pq_auth_anchor: None,
         })
         .collect();
         let reg = CertRegistryLedger::new();
@@ -897,7 +898,17 @@ impl Chain {
             .map(|q| q.locked_gas_supply())
             .transpose()?
             .unwrap_or(0);
-        if summed_gas.checked_add(storage_bonds) != Some(snap.total_gas_supply) {
+        let accounted_gas = summed_gas
+            .checked_add(storage_bonds)
+            .ok_or("corrupt snapshot: resident gas + storage bonds overflow")?;
+        if skip_paged_rows_validation {
+            if accounted_gas > snap.total_gas_supply {
+                return Err(format!(
+                    "corrupt paged snapshot: resident gas {} plus storage bonds {} exceeds total_gas_supply={}",
+                    summed_gas, storage_bonds, snap.total_gas_supply
+                ));
+            }
+        } else if accounted_gas != snap.total_gas_supply {
             return Err(format!(
                 "corrupt snapshot: liquid gas {} plus storage and governance bonds != total_gas_supply={}",
                 summed_gas, snap.total_gas_supply
@@ -909,6 +920,15 @@ impl Chain {
                 snap.last_block_timestamp_ms,
                 snap.qvsp.and_then(|q| q.q4_at(snap.height)),
             )?;
+            if let Some(ref anchor) = a.inline_pq_auth_anchor {
+                anchor.validate()?;
+                if !a.pq_lock && !a.credentials.values().any(|c| c.alg.is_pq()) {
+                    return Err(format!(
+                        "corrupt snapshot: account {} holds inline_pq_auth_anchor without PQ credential",
+                        a.account_id
+                    ));
+                }
+            }
             for c in a.credentials.values() {
                 validate_passkey_credential(c)?;
             }

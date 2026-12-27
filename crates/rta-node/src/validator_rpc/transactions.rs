@@ -294,11 +294,46 @@ fn tx_batch_decoding_checks_each_transaction_before_admission() {
     );
 }
 
+fn warm_cold_auth_accounts_blocking(
+    auth_snap: &ChainAuthSnapshot,
+    txs: &[SignedPasskeyTx],
+    archive: Option<&ArchiveSender>,
+) {
+    let cold_ids = auth_snap.missing_cold_accounts_for_txs(txs);
+    if cold_ids.is_empty() {
+        return;
+    }
+    let keys: Vec<[u8; 32]> = cold_ids
+        .iter()
+        .map(rta_core::state_delta::acct_state_key)
+        .collect();
+    let Some(fetched) = query_archive_blocking(archive, |reply| {
+        ArchiveRequest::PrefetchRawStates(keys, reply)
+    }) else {
+        return;
+    };
+    let decoded: Vec<_> = cold_ids
+        .into_iter()
+        .zip(fetched)
+        .map(|(aid, (k, raw_opt))| {
+            let acct = raw_opt.and_then(|raw| {
+                match rta_core::state_delta::decode_state_db_entry(&k, &raw).ok()? {
+                    rta_core::state_delta::DecodedStateEntry::Account(a) => Some(a),
+                    _ => None,
+                }
+            });
+            (aid, acct)
+        })
+        .collect();
+    auth_snap.seed_cold_accounts(&decoded);
+}
+
 pub(super) fn batch(
     stream: &mut TcpStream,
     req: &SimpleHttpRequest,
     state: &Arc<Mutex<ConsensusState>>,
     auth_handle: &RwLock<Arc<ChainAuthSnapshot>>,
+    archive: Option<&ArchiveSender>,
 ) {
     let Some(resp_fmt) = negotiate_or_406(stream, req) else {
         return;
@@ -309,6 +344,7 @@ pub(super) fn batch(
 
     // Parallel Rayon signature verification completely OUTSIDE `Mutex<ConsensusState>`!
     let auth_snap = auth_handle.read().unwrap().clone();
+    warm_cold_auth_accounts_blocking(&auth_snap, &txs, archive);
     let verifications = auth_snap.preverify_tx_batch_tokens_parallel(&txs);
     let entries_with_ver: Vec<_> = txs
         .into_iter()
@@ -401,6 +437,7 @@ pub(super) fn submit(
     req: SimpleHttpRequest,
     state: &Arc<Mutex<ConsensusState>>,
     auth_handle: &RwLock<Arc<ChainAuthSnapshot>>,
+    archive: Option<&ArchiveSender>,
 ) {
     let Some(resp_fmt) = negotiate_or_406(stream, &req) else {
         return;
@@ -471,6 +508,7 @@ pub(super) fn submit(
 
     // Verify ML-DSA-65 / ES256 / PoP / dACME + wire cost completely OUTSIDE `Mutex<ConsensusState>`!
     let auth_snap = auth_handle.read().unwrap().clone();
+    warm_cold_auth_accounts_blocking(&auth_snap, std::slice::from_ref(&tx), archive);
     let token = match auth_snap.verify_mempool_tx_admission_with_token(&tx) {
         Ok(tok) => tok,
         Err(e) => {

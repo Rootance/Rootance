@@ -62,6 +62,7 @@ fn portable_qmdb_matches_native_across_graft_boundaries() {
             stake_sheet: None,
             locked_governance_gas: 0,
             locked_storage_gas: 0,
+            inline_pq_auth_anchor: None,
         };
         let key = acct_state_key(&account.account_id);
         let value = rta_core::state_delta::encode_acct_value(&account).unwrap();
