@@ -262,7 +262,15 @@ fn qvsp_q4_first_sync_real_extraction_mirrors_migration_chunks_and_100_sites() {
         basic.required,
         8 + basic.inserts.rows.iter().map(|r| r.bond_gas).sum::<u64>()
     );
-    eprintln!("PQAUTH_QUOTE={basic:?}");
+    // Match the published APPC and manifest APPR fixture regardless of state-key order.
+    let mut sizes: Vec<_> = basic
+        .inserts
+        .rows
+        .iter()
+        .map(|r| (r.wire_bytes, r.priced_bytes, r.bond_gas))
+        .collect();
+    sizes.sort_unstable();
+    assert_eq!(sizes, [(171, 177, 3), (361, 359, 8)]);
     let read = |k| view(&records, k);
     assert!(v
         .resolve(Object::Root, 1, read, |_| Ok(migr.clone()))
@@ -417,9 +425,8 @@ fn qvsp_q4_first_sync_real_extraction_mirrors_migration_chunks_and_100_sites() {
     assert_eq!(all.inserts.rows.len(), 118);
     assert_eq!(all.required, 7525);
     assert!(all.inserts.rows.iter().all(|r| r.wire_bytes <= 4096));
-    eprintln!(
-        "PQAUTH_100_SITES={} max_wire={}",
-        all.required,
-        all.inserts.rows.iter().map(|r| r.wire_bytes).max().unwrap()
+    assert_eq!(
+        all.inserts.rows.iter().map(|r| r.wire_bytes).max(),
+        Some(2_532)
     );
 }

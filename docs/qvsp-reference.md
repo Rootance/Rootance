@@ -73,7 +73,7 @@ The proposer reserves room for 32 urgent transactions, including necessary nonce
 
 The price calculation omits bond fields. A separate size check includes the full descriptor with the widest counters and the largest encoding of any split of available and allocated vault Gas. Creation, policy changes and top-ups must pass that check so that a zero balance becoming positive cannot prevent a free revocation, veto or refund. This prototype pins the price per collection, including subsequent writes at that instance.
 
-The state registry now has **22 namespaces and 25 value tags** (`0x01..=0x19`; `TPK` shares `0x11`, and the governed `DACME` roster uses `0x19`). `VK` still uses `0x12`, `0x13` and `0x14`. A collection wrapper has a single field, `1 = spec`. The two record wrappers use keys 1–6 for owner, slug, slot, record key, the matching payload below and instance ID. The slot byte must agree with the payload and hashed key.
+The state registry now has **22 namespaces and 25 value tags** (`0x01..=0x19`; `TPK` shares `0x11`, and the governed `DACME` roster uses `0x19`). `TKD` still uses `0x12`, `0x13` and `0x14`. A collection wrapper has a single field, `1 = spec`. The two record wrappers use keys 1–6 for owner, slug, slot, record key, the matching payload below and instance ID. The slot byte must agree with the payload and hashed key.
 
 | Payload | Canonical map keys |
 |---|---|
@@ -400,7 +400,7 @@ For a second vector use the same sender, credential and nonce on chain `q2`. Com
 | `AppStateGuarded` | K0 | `78d437bb1f26aa58e9466e658a4a20eb30821ed505d34a601f3c0d0292d6547b` |
 | `AppStateGuarded` | `ByKey` | `332edd77845e8c5c33ea6e4a89e0863a888e11402a0dd13e8d54e46ae9e6894d` |
 
-For these vectors the canonical transaction entry, excluding detached witnesses, grows from 84,628 to 84,687 bytes on K0 and from 84,678 to 84,737 bytes on a named key. The application reference and one dependency add 59 bytes in this example. The inline transport key dominates the payload. Capacity planning should account for both transaction bytes and the remaining attempts per master.
+For these vectors the canonical transaction entry, excluding detached witnesses, grows from 84,626 to 84,685 bytes on K0 and from 84,676 to 84,735 bytes on a named key. The application reference and one dependency add 59 bytes in this example. The inline transport key dominates the payload. Capacity planning should account for both transaction bytes and the remaining attempts per master.
 
 ## Local measurements
 
@@ -431,9 +431,9 @@ The complete tagged device value used 3,757 B and its tombstone used 297 B. One 
 
 ### PQ-Auth fixture
 
-The [SDK test](../sdks/rust/tests/pq_auth.rs) starts with no subsidy. The mode 0 fixture uses two one-byte hints, instance 2, generation 7 and the chain `qtn-test`. Its APPC and manifest APPR occupy 169 and 357 bytes. The pricing projections are 175 and 355 bytes. The corresponding locks are 3 and 8 Gas. With 8 Gas in fees, an existing account needs **19 Gas**.
+The [SDK test](../sdks/rust/tests/pq_auth.rs) starts with no subsidy. The mode 0 fixture uses two one-byte hints, instance 2, generation 7 and the chain `qtn-test`. Its APPC and manifest APPR occupy 171 and 361 bytes. The pricing projections are 177 and 359 bytes. The corresponding locks are 3 and 8 Gas. With 8 Gas in fees, an existing account needs **19 Gas**.
 
-Mode 1 with two 128-byte hints requires 88 Gas for execution and 687 for locks. Registration and one extraction bring the sample total to 826 Gas. Adding 100 independently anchored sites and pricing 101 extractions without registration gives 7,525 Gas. The largest tagged record is 2,530 bytes. These are fixture values. Use the planner for each publication.
+Mode 1 with two 128-byte hints requires 88 Gas for execution and 687 for locks. Registration and one extraction bring the sample total to 826 Gas. Adding 100 independently anchored sites and pricing 101 extractions without registration gives 7,525 Gas. The largest tagged record is 2,532 bytes. These are fixture values. Use the planner for each publication.
 
 On local HTTPS, Chromium, Firefox and WebKit each completed nine full-page and nine popup-requested sessions. With the portal at `unsafe-none`, the RP at `unsafe-none` or `same-origin-allow-popups` received a message. Seven other combinations per browser fell back to full-page. The tests use local tokens and synthetic PRF input. They do not establish physical authenticator or mobile browser support.
 

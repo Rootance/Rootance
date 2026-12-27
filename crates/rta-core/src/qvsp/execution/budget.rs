@@ -20,7 +20,7 @@ impl Budget {
         self.reads.borrow_mut().entry(key).or_insert_with(measure);
     }
     /// A pulse expands to a named public extraction in the same savepoint.
-    /// Reserve its queue entry and the two VK values before releasing escrow.
+    /// Reserve its queue entry and the two TKD values before releasing escrow.
     pub(crate) fn reserve_pulse(
         &mut self,
         pulse: SealRequest,

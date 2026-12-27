@@ -106,11 +106,11 @@ The conditional honest-decryption calculation in `analyze.py` assumes an already
 
 The CSVs beside the manuscript and original entries in [validation.txt](validation.txt) preserve earlier runs. The December 20 tables in the [paper](paper.zh-CN.md) use the [published measurements](#published-measurements). The engineering review was written against `d0bd045`. The `1336420` control predates that review and includes a different slot format.
 
-The deliberate slow-response CLI regression runs from the paper revision using its original crate and test name. In the current workspace, use `rta-cli` and `tests::synchronous_tkd_waits_for_a_delayed_response_without_reposting`. A loopback server reads one POST and waits 92 seconds before returning HTTP 503. The test requires the CLI to deliver that response with no second request.
+Run the slow-response CLI regression from the current workspace. To reproduce the archived run at `9e2e1b1`, use `qtn-cli` for both the package and binary and select `tests::synchronous_vetkd_waits_for_a_delayed_response_without_reposting` on that revision. A loopback server reads one POST and waits 92 seconds before returning HTTP 503. The test requires the CLI to deliver that response with no second request.
 
 ```sh
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo test --locked -p qtn-cli --bin qtn-cli \
-  tests::synchronous_vetkd_waits_for_a_delayed_response_without_reposting -- --ignored --exact --test-threads=1
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo test --locked -p rta-cli --bin rta-cli \
+  tests::long_post_waits_for_a_delayed_response_without_reposting -- --ignored --exact --test-threads=1
 ```
 
 ## Worker maintenance repeat

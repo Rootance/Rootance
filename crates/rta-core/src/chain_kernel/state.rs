@@ -590,7 +590,7 @@ impl Chain {
             match decode_state_db_entry(&key, &raw)? {
                 DecodedStateEntry::TkdBudget(b) => {
                     if extra_budgets.insert(*b.key_id, b).is_some() {
-                        return Err("corrupt StateDb: duplicate VK budget".into());
+                        return Err("corrupt StateDb: duplicate TKD budget".into());
                     }
                 }
                 DecodedStateEntry::TkdMaster(rec) => {
@@ -598,7 +598,7 @@ impl Chain {
                 }
                 DecodedStateEntry::TkdDirectory(dir) => {
                     if tkd_directory.replace(dir).is_some() {
-                        return Err("corrupt StateDb: duplicate VK directory".into());
+                        return Err("corrupt StateDb: duplicate TKD directory".into());
                     }
                 }
                 DecodedStateEntry::Global(g) => {
@@ -685,22 +685,22 @@ impl Chain {
         let g = global_opt.ok_or("corrupt StateDb: missing GLOBAL record")?;
         if let Some(expected) = g.threshold_accounting.tkd_budget()? {
             if extra_budgets.remove(&*expected.key_id).as_ref() != Some(&expected) {
-                return Err("corrupt StateDb: VK budget mismatch".into());
+                return Err("corrupt StateDb: TKD budget mismatch".into());
             }
         } else if extra_budgets.contains_key(&*g.threshold_accounting.master.master_key_id)
             && !tkd_masters
                 .iter()
                 .any(|m| m.master_key_id == g.threshold_accounting.master.master_key_id)
         {
-            return Err("corrupt StateDb: unexpected VK budget for legacy K0".into());
+            return Err("corrupt StateDb: unexpected TKD budget for legacy K0".into());
         }
         for m in &tkd_masters {
             if extra_budgets.remove(&*m.master_key_id).as_ref() != Some(&m.budget) {
-                return Err("corrupt StateDb: multi-master VK budget mismatch".into());
+                return Err("corrupt StateDb: multi-master TKD budget mismatch".into());
             }
         }
         if !extra_budgets.is_empty() {
-            return Err("corrupt StateDb: orphan VK budget record".into());
+            return Err("corrupt StateDb: orphan TKD budget record".into());
         }
         pending_syscalls.sort_by_key(QueuedThresholdSyscall::call_id);
         completed_receipts.sort_by_key(|(id, _)| *id);

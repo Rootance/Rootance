@@ -676,7 +676,7 @@ fn signer_vault_refuses_overwrite_supports_independent_sub_slots_and_handles_wri
 }
 
 #[test]
-fn vault_v23_rejects_v22_headers_and_mismatched_tkd_openings() {
+fn vault_rejects_old_headers_and_mismatched_tkd_openings() {
     use rta_core::committee::tkd_share_to_vault_bytes;
     use rta_core::pq_tkd::run_pq_tkd_dkg_with_ids;
     use rta_core::shamir::setup_pairwise_prf_network;
@@ -704,12 +704,11 @@ fn vault_v23_rejects_v22_headers_and_mismatched_tkd_openings() {
     // Downgrading the vault header to an older format MUST be rejected immediately at open (`Z07`, `X-03`),
     // and `kdf_rounds == 0` must fail closed:
     assert!(encrypt_vault_bytes(&good_tkd, b"v24-pass", 0).is_err());
-    raw_enc[8..10].copy_from_slice(&23u16.to_be_bytes());
-    let ver23_err = decrypt_vault_bytes(&raw_enc, b"v23-pass", 50).unwrap_err();
-    assert!(ver23_err.contains("VAULT_UNSUPPORTED_VERSION: 23"));
-    raw_enc[8..10].copy_from_slice(&22u16.to_be_bytes());
-    let ver_err = decrypt_vault_bytes(&raw_enc, b"v23-pass", 50).unwrap_err();
-    assert!(ver_err.contains("VAULT_UNSUPPORTED_VERSION: 22"));
+    for version in [22u16, 23, 27] {
+        raw_enc[8..10].copy_from_slice(&version.to_be_bytes());
+        let err = decrypt_vault_bytes(&raw_enc, b"v23-pass", 50).unwrap_err();
+        assert_eq!(err, format!("VAULT_UNSUPPORTED_VERSION: {version}"));
+    }
 
     // Tkd vault carrying legacy u64 `share_coeffs` MUST be rejected (`Z07`):
     let legacy_stuffed = SignerVaultData::generate_fresh(

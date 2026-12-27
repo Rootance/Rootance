@@ -1538,25 +1538,29 @@ fn qvsp_q2_application_and_legacy_signing_vectors() {
         b_tpk_packed: std::sync::Arc::new(vec![0; 84_480].into()),
     };
     let old = Scope::AccountPrivate { owner: sender };
-    for (named, scope, expect) in [
+    for (named, scope, canonical_len, expect) in [
         (
             false,
             old.clone(),
+            84_626,
             "7a8e0db70d9e6be9d10a9ea554f748e254fe75f9d6b3e1a73abfd06b6a7c84a4",
         ),
         (
             true,
             old,
+            84_676,
             "1629819ff9ee4dfc7618aa1ba5096279e10f60b53bfb7264bc416166f3c8a350",
         ),
         (
             false,
             app.clone(),
+            84_685,
             "78d437bb1f26aa58e9466e658a4a20eb30821ed505d34a601f3c0d0292d6547b",
         ),
         (
             true,
             app,
+            84_735,
             "332edd77845e8c5c33ea6e4a89e0863a888e11402a0dd13e8d54e46ae9e6894d",
         ),
     ] {
@@ -1599,10 +1603,9 @@ fn qvsp_q2_application_and_legacy_signing_vectors() {
         let (canonical, witness) = tx.split_witness();
         assert_eq!(canonical.tx_id(), tx.signing_digest());
         assert_eq!(canonical.reattach_witness(&witness).unwrap(), tx);
-        eprintln!(
-            "app={guarded} named={named} tx_without_signature={} canonical={}",
-            bytes.len(),
-            cbor2::to_canonical_vec(&canonical).unwrap().len()
+        assert_eq!(
+            cbor2::to_canonical_vec(&canonical).unwrap().len(),
+            canonical_len
         );
     }
 }

@@ -79,7 +79,7 @@ flowchart TB
 | `DACME` | `attestation_digest`（`32 B`），或空 `b""` | `u64`（`expires_at_height`，到期即物理 `delete`），或 `0x19` + 治理名录 | 防单次 `dACME` 凭据重放并自动回收活跃集。空原像对应的值证明治理名录中各证明者的公钥。 |
 | `SIGNER` | `AccountId`（`16 B`） | `L2SignerRegistration` | 证明 L2 门限签名者认证公钥与 `ML-KEM-768` 公钥 |
 | `COMM` | `[slot_tag]`（`1 B`：`Root` / `Ica` / `Tkd`） | `CommitteeEpochState` | 证明三大门限委员会当前 Epoch 成员与 Poseidon2 份额承诺 |
-| `VK` | `0x01 ‖ K`、`0x02 ‖ K`、`0x00` | `0x12` 预算、`0x13` 主密钥记录、`0x14` 目录 | 同一命名空间使用三个值标签，K 是 32 字节密钥 ID。 |
+| `TKD` | `0x01 ‖ K`、`0x02 ‖ K`、`0x00` | `0x12` 预算、`0x13` 主密钥记录、`0x14` 目录 | 同一命名空间使用三个值标签，K 是 32 字节密钥 ID。 |
 | `APPC` | 所有者 ‖ 带长度的集合名 | `0x15` 集合 | [QVSP](qvsp.zh-CN.md) 的实例、策略序号、行数、托管池和可选派生守卫（键 12）及固定组织模板摘要（键 21）。 |
 | `APPR` | APPC 前像 ‖ 槽号 ‖ 带长度的记录键 | `0x16` 记录 | 正式槽 `0x00` 与暂存槽 `0x01` 分别证明，恢复时核对键前像和所属实例。 |
 | `SLASH` | `tag (1B) \|\| bundle_id (8B) \|\| slot_idx (4B) \|\| culprit (16B)` | `[1u8]` | 防同一欺诈证据重复裁决罚没 |
@@ -91,6 +91,8 @@ flowchart TB
 | `BBUF` | `round (8B 大端) \|\| validator (16B)` | `0x10` + `BeaconSeedCommitmentRecord`（`StrongBeacon` 轮次揭盲结算同块立即 `delete`） | 提交轮次、贡献者、高度和规范密文的 SHA3-256 摘要（结算后支持 `ExclusionProof` 验证零状态膨胀） |
 | `BEACON` | 子前缀 + `round (8B)` / `unlock_secs (8B)` / `digest (32B)` / `height ÷ 32 (8B)` / `batch_id (8B)` | `0x11` + `BeaconNamespaceEntry`（`StrongBeaconRecord` / `PublicTimelockKeyRecord` 含 `26,880 B` 20-bit 紧凑私钥 / `TimestampAnchorRecord` / `DacmeCheckpoint` / `EphemeralBatch` / `TkdUseReservation` / `PlannedTkdMaster`） | 保存 StrongBeacon 输出、已归档公共 UTC 时间锁密钥、后量子 TSA 时间戳锚点、有期限的 dACME 抽样检查点、临时信标批次、TKD 预留槽位与计划主钥 |
 | `TPK` | `tpk_id`（`32 B`） | `0x11` + `BeaconNamespaceEntry::RegisteredTransportKey` | 存储按内容寻址的 `84.5 KiB` Ring-LWE 已注册传输公钥（`RegisterTkdTransportKey`） |
+
+在 `BEACON` 命名空间下，TKD 预留记录的键原像为 `"TKR|" ‖ K ‖ account_16B`，主钥计划的键原像为 `"TKP|" ‖ purpose_tag ‖ generation_be8`。用途标签占 1 字节，代号按大端序编码。
 
 [分源质押](qvsp-reference.zh-CN.md#分源质押)连同 `NS_TPK` 将键表扩至 **22 个命名空间和 25 个值标签**（`0x01..=0x19`；`TPK` 共用 `0x11`）。`ACCT` 键 31 存放分源余额和分红游标，`GLOBAL` 键 41 承诺计划摘要、全网历史、两池指数和窗口目录。迁移时全量重写用户质押表，在原键替换旧委托边。后续增量只包含触及的键，包括检查点删除。恢复前核验静态计划、账户投影、分源总额、检查点计数和精确缩放后的池内储备。带标签的质押行和编码后的头部各自上限为 4,096 字节。 已有账本在 HeadMeta 前缀 5、索引 0 保存法定人数联署的批准文件。恢复时用固定验证者集合重验，原创世锚点保持不变。
 
@@ -137,7 +139,7 @@ flowchart TB
 `crates/rta-node/src/signer_vault.rs`（`IsolatedSignerVault<E>` / `SignerVault<E>`）全面迁入 Commonware 存储抽象：
 - **128 字节 WAL 帧**采用大端序。字节 0–3 为帧版本号（公开测试网启动时重置为 `1`）、类型、密钥槽和标志。字节 4–31 为届次、主编号、子操作号、16 槽累积位图（`rta_zk::threshold::SLOTS = 16`）和 4 个保留字节。字节 32–127 为密钥标识、请求摘要和绑定摘要。页校验另计。释放前执行追加与同步，同步失败停用密钥库。重启核验持久化高水位并烧掉未完成的预留。详见[Simplex 门限协议](threshold-protocol-21.zh-CN.md)。门限历史在内存中使用共享树节点的有序映射，导入时从认证记录重建到期索引。Metadata 分开加密存放最多 32 包 nonce 和 1,024 批投递种子。工作接口核验投诉签名后仅揭示指定收件人的种子。经验证的检查点清理过期记录。换届原子替换经校验的 ML-KEM 密钥对并清除旧记录。备份擦除仍需独立处理。Simplex 门限协议的加密密钥库键 11 保存 DKG 上下文，日志类型 11–16 分别记录自测投票、尝试投票、离线启动、预处理、创世联署和仅发送者的批次推进。在线库存保存在内存，重启作废。密钥库键 (0,3–5) 保存加密旧份额、待决轮换编号和日志最高届次。前缀 19 保存认证后的分配期限。关闭时回收剩余槽位，投诉材料按独立期限处理。
 - **双 Blob 乒乓加密密钥库**：`ChaCha20-Poly1305` + 内存困难型 RFC 9106 `Argon2id`（`64 MiB`, `t = 3`, `p = 1`）加密的密钥库密文（通过 `0600` 权限 `--passphrase-file` 或 `--passphrase-stdin` 解锁；公开测试网启动时密钥库格式版本号将重置为 `1`）存入位于 `0700` 权限 `--vault-dir`（Unix）下的 `Metadata<E, U64, Vec<u8>>`；`IsolatedSignerVault::create` 拒绝覆盖已存在密钥库（`VAULT_ALREADY_EXISTS`），`rotate_epoch` 保证轮换并 `Zeroize` 旧份额具备断电原子性，且存储写故障时优雅中毒（`SIGNER_VAULT_POISONED`）而不 panic。
-- 现役和暂存届的 nonce 库存独立存放在 `nonce_stock` 分区。WAL 同步后在内存中移除已消费槽，重启先重放日志再使用库存。元数据同步时更新日志水位，可检测低于该水位的截断，无法发现仅回滚水位之后记录的情形。`dispute_seeds` 分区使用 17 字节键，包含批次标签、完整届次和包编号。每个信封认证完整头摘要和投递路径。未过期的种子跨届保留。TKD 以完整会话编号索引并核验完整决策摘要。旧开发版密钥库需重新配置。
+- 现役和暂存届的 nonce 库存独立存放在 `nonce_stock` 分区。WAL 同步后在内存中移除已消费槽，重启先重放日志再使用库存。元数据同步时更新日志水位，可检测低于该水位的截断，无法发现仅回滚水位之后记录的情形。`dispute_seeds` 分区使用 17 字节键，包含批次标签、完整届次和包编号。每个信封认证完整头摘要和投递路径。未过期的种子跨届保留。TKD 以完整会话编号索引并核验完整决策摘要。PQ-TKD 更名改变了 CBOR 密钥槽名称和存储分区名。所有签名槽共用一个密钥库格式版本。升级时请保留旧密钥库及配套 WAL，在空目录中重新配置签名节点。
 - `TkdSession` 的 `sub_slot` 保存主密钥终身单调使用序号（换届不重置），`bitmap` 保存届内真实槽号（每届重置），两者独立防重放。密钥库先同步 WAL，再按需解密目标槽位。在多主密钥隔离模式（`signer_tkd_masters.rs`）中，静态密态 `SLOT` 槽位（每槽约 `80.8 KiB`）落盘存储于每 64 槽分块的 Commonware `Storage` Blob（`VSK1 || epoch || chunk_id || master`），`tkd_slots` Metadata 内仅保留每槽 `20 B` 的紧凑 `SLOT_INDEX`（`tag = 48`，同时兼容旧 `tag = 43` 只读回退），配合内存态 `ScopedMasterRuntime` LRU 缓存（最多 16 把在役主密钥）与零解密过期索引，大幅降低 Metadata 内存与写放大。返回份额前以持久化 `retention_key` 封装并同步保存 `BINDING` 争议凭证；Metadata 同步落盘后回收空分块，物理删除失败时重试。跨届批量交接（`rotate_scoped_masters_batch`）在提交 `vault_meta` 前原子写入所有在役主密钥的新届分块与头记录，随后擦除旧届秘密头与分块，同时严格保留 `retention_key` 封装的旧届 `BINDING` 争议证据直至 `retain_through`。
 - 导入多钥时，49 字节键依次包含类型、两个大端 64 位坐标和完整的 32 字节 K。类型 43–47 分别标识槽、份额头、交付绑定、退役墓碑和分配进度。元数据的 32 MiB 解码上限适用于单个值。各主钥共用一条 WAL，按 `(K, session_id)` 计数并防止重放。旧会话使用独立命名空间。
 - 槽和份额头使用届内密钥。绑定和分配进度使用独立的持久密钥。检查点按各 `(K, epoch)` 首次确认的分配前缀清理未绑定槽，须严格超过尝试有效期。超过 `retain_through` 才能在同一次同步中移除交付绑定和对应槽。核验外部退役决定后，按 K 检查各届保留期，清理所有届次的记录并写入墓碑。WAL 中的消费记录仍然有效。worker 在一次交接中启用全部在役主钥已核验的新届份额。退役提供逻辑删除。

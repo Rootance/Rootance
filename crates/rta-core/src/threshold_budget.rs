@@ -468,7 +468,7 @@ pub struct TkdPolicy {
 }
 
 // U and the epoch cursors remain authoritative in Accounting. Never maintain
-// a second writable copy. VK is a checked, independently provable projection.
+// a second writable copy. TKD is a checked, independently provable projection.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 struct Holds {
     #[cbor(key = 1)]

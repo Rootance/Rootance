@@ -281,7 +281,7 @@ pub fn registered_tpk_state_key(tpk_id: &Hash256) -> Hash256 {
     state_db_key(NS_TPK, tpk_id)
 }
 
-/// Per-account targeted `PQ-TKD` attempt reservation record (`"VKR|" || master_key_id || account_16B`).
+/// Per-account targeted `PQ-TKD` attempt reservation record (`"TKR|" || master_key_id || account_16B`).
 #[inline]
 pub fn tkd_reservation_state_key(master_key_id: &Hash256, owner: &AccountId) -> Hash256 {
     let mut id = [0u8; 52];
@@ -291,7 +291,7 @@ pub fn tkd_reservation_state_key(master_key_id: &Hash256, owner: &AccountId) -> 
     state_db_key(NS_BEACON, &id)
 }
 
-/// Committee-planned successor `PQ-TKD` master DKG intent (`"VKP|" || purpose_tag || generation_be8`).
+/// Committee-planned successor `PQ-TKD` master DKG intent (`"TKP|" || purpose_tag || generation_be8`).
 #[inline]
 pub fn tkd_plan_state_key(purpose: crate::pq_tkd::lifecycle::Purpose, target_generation: u64) -> Hash256 {
     let tag: u8 = match purpose {
@@ -1280,37 +1280,37 @@ pub fn encode_tkd_budget_value(
 ) -> Result<Vec<u8>, String> {
     let mut out = vec![TAG_TKD_BUDGET];
     cbor2::to_canonical_vec_into(b, &mut out)
-        .map_err(|e| format!("encode VK budget record: {e}"))?;
+        .map_err(|e| format!("encode TKD budget record: {e}"))?;
     Ok(out)
 }
 
 pub fn tkd_budget_wire_len(
     b: &crate::pq_tkd::lifecycle::MasterBudget,
 ) -> Result<usize, String> {
-    Ok(1 + cbor2::serialized_size(b).map_err(|e| format!("size VK budget record: {e}"))? as usize)
+    Ok(1 + cbor2::serialized_size(b).map_err(|e| format!("size TKD budget record: {e}"))? as usize)
 }
 
 pub fn encode_tkd_master_value(rec: &TkdMasterRecord) -> Result<Vec<u8>, String> {
     let mut out = vec![TAG_TKD_MASTER];
     cbor2::to_canonical_vec_into(rec, &mut out)
-        .map_err(|e| format!("encode VK master record: {e}"))?;
+        .map_err(|e| format!("encode TKD master record: {e}"))?;
     Ok(out)
 }
 
 pub fn tkd_master_wire_len(rec: &TkdMasterRecord) -> Result<usize, String> {
-    Ok(1 + cbor2::serialized_size(rec).map_err(|e| format!("size VK master record: {e}"))? as usize)
+    Ok(1 + cbor2::serialized_size(rec).map_err(|e| format!("size TKD master record: {e}"))? as usize)
 }
 
 pub fn encode_tkd_directory_value(dir: &TkdDirectorySummary) -> Result<Vec<u8>, String> {
     let mut out = vec![TAG_TKD_DIRECTORY];
     cbor2::to_canonical_vec_into(dir, &mut out)
-        .map_err(|e| format!("encode VK directory record: {e}"))?;
+        .map_err(|e| format!("encode TKD directory record: {e}"))?;
     Ok(out)
 }
 
 pub fn tkd_directory_wire_len(dir: &TkdDirectorySummary) -> Result<usize, String> {
     Ok(1 + cbor2::serialized_size(dir)
-        .map_err(|e| format!("size VK directory record: {e}"))? as usize)
+        .map_err(|e| format!("size TKD directory record: {e}"))? as usize)
 }
 
 /// Decoded live entry from `StateDb::stream_range(..)`.
@@ -1393,18 +1393,18 @@ pub fn decode_state_db_entry(
         }
         TAG_TKD_BUDGET => {
             let b: crate::pq_tkd::lifecycle::MasterBudget =
-                cbor2::from_slice(body).map_err(|e| format!("decode VK budget: {e}"))?;
+                cbor2::from_slice(body).map_err(|e| format!("decode TKD budget: {e}"))?;
             b.free()?;
             if &tkd_budget_state_key(&b.key_id) != expected_key
                 || cbor2::to_canonical_vec(&b).map_err(|e| e.to_string())? != body
             {
-                return Err("corrupt StateDb VK budget".into());
+                return Err("corrupt StateDb TKD budget".into());
             }
             Ok(DecodedStateEntry::TkdBudget(b))
         }
         TAG_TKD_MASTER => {
             let rec: TkdMasterRecord =
-                cbor2::from_slice(body).map_err(|e| format!("decode VK master: {e}"))?;
+                cbor2::from_slice(body).map_err(|e| format!("decode TKD master: {e}"))?;
             rec.budget.free()?;
             let is_retired = matches!(
                 rec.status,
@@ -1441,17 +1441,17 @@ pub fn decode_state_db_entry(
                 || rec.invalid_epoch_capacities()
                 || rec.budget.key_id != rec.master_key_id
             {
-                return Err("corrupt StateDb VK master".into());
+                return Err("corrupt StateDb TKD master".into());
             }
             Ok(DecodedStateEntry::TkdMaster(rec))
         }
         TAG_TKD_DIRECTORY => {
             let dir: TkdDirectorySummary =
-                cbor2::from_slice(body).map_err(|e| format!("decode VK directory: {e}"))?;
+                cbor2::from_slice(body).map_err(|e| format!("decode TKD directory: {e}"))?;
             if &tkd_directory_state_key() != expected_key
                 || dir.entries.len() > MAX_ACTIVE_TKD_MASTERS
             {
-                return Err("corrupt StateDb VK directory".into());
+                return Err("corrupt StateDb TKD directory".into());
             }
             Ok(DecodedStateEntry::TkdDirectory(dir))
         }

@@ -56,7 +56,8 @@ mod masters;
 pub(crate) use masters::{DisputeInput, RotationCleanup, StagedMasterPoolInfo};
 
 const VAULT_MAGIC: &[u8; 8] = b"QTNVLT21";
-const VAULT_FORMAT_VERSION: u16 = 27;
+// PQ-TKD changed the CBOR key slot name and the detached slot and metadata partitions.
+const VAULT_FORMAT_VERSION: u16 = 28;
 const VAULT_HEADER_LEN: usize = 8 + 2 + 16 + 12; // magic + version + salt + nonce = 38 B
 pub const VAULT_KDF_ROUNDS: u32 = 100_000;
 /// Partition prefix of the `rta-signer` vault, nonce WAL and slot stores.
