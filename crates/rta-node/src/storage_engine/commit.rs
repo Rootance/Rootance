@@ -651,19 +651,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
 
         let mut pruned_hot_auth = false;
         if do_periodic_maintenance {
-            if let ArchiveMode::ValidatorPrunable { retention_blocks } = self.profile.archive_mode()
-            {
-                if height > retention_blocks {
-                    let arch = self.take_archive()?;
-                    match arch.prune_if_supported(height - retention_blocks).await {
-                        Ok(a) => self.archive = Some(a),
-                        Err(e) => {
-                            self.poisoned = true;
-                            return Err(format!("BlockArchive prune failed: {e}"));
-                        }
-                    }
-                }
-            }
+            self.prune_block_archive(height).await?;
             if height > AUTH_HOT_RETENTION_BLOCKS && self.max_landmark_covered_height() > 0 {
                 let prev_cutoff = self.hot_pruned_below_height;
                 let target_cutoff = height - AUTH_HOT_RETENTION_BLOCKS;

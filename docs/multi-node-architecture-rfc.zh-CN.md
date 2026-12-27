@@ -228,7 +228,7 @@ flowchart TB
 | Commonware 原语 | 替换单机模拟器中的组件 | 具体集成设计 |
 | :--- | :--- | :--- |
 | **`commonware-consensus::simplex`** | 进程内 `rta-core::fast_plane`（`43-of-64`）与 `rta-core::chain_kernel` 单机出块循环 | 实现封装 FIPS 204 `ML-DSA-65` 的自定义后量子可归因 **`Scheme`**（支持逐验证者双签罚没）；以 `Chain` 实现 `Automaton`（复用 `replay_block` 确定性核验）；通过 `Marshal` 实现终局区块有序交付与追块同步（2 跳公证、3 跳终局，稳定落入 `2.0 s` 墙钟槽位）。 |
-| **`commonware-p2p`** | `rta-core::p2p_node` 星型本机明文 TCP | 拆分独立多路复用 Channel（`CH_CONSENSUS_*`、`CH_BACKFILL`、`CH_DACME`、`CH_RESHARE`、`CH_SIGNING`、`CH_MPC_OFFLINE`、`CH_TKD`、`CH_MEMPOOL_BATCH = 9`、`CH_LANDMARK_WOTS = 10`），将主备静默去重微批分发（`primary 50 ms` / `backup 250 ms`）、`CompactProposal` 拼装、地标 WOTS 顺风车 STARK 聚合与离线 MPC 流量同共识投票物理隔离；传输层启用后量子混合加密（`X25519MLKEM768` / `Noise_PQ`），应用层回包强制携带 `COSE_Sign1` 签名。 |
+| **`commonware-p2p`** | `rta-core::p2p_node` 星型本机明文 TCP | 拆分独立多路复用 Channel（`CH_CONSENSUS_*`、`CH_BACKFILL`、`CH_DACME`、`CH_RESHARE`、`CH_SIGNING`、`CH_MPC_OFFLINE`、`CH_TKD`、`CH_MEMPOOL_BATCH = 9`、`CH_LANDMARK_WOTS = 10`），将主备静默去重微批分发（`primary 50 ms` / `backup 250 ms`）、`CompactProposal` 拼装、地标 WOTS 顺风车 STARK 聚合与离线 MPC 流量同共识投票隔离。验证者通过 SAKE 执行 `X25519 + ML-KEM-768` 密钥交换和 `ML-DSA-65` 身份认证，随后用 CUPS 和 `ChaCha20-Poly1305` 加密传输。副本响应携带 `COSE_Sign1` 签名。 |
 | **`commonware-storage`（四支柱 `StorageEngine`）** | `rta-core::storage` 单文件 `state.cbor` 与内存 128 块窗口 | 使用基于 `mmb::Family` 的 `p64k` `QMDB Current` 保存活跃状态，高度-8 RFC 9162 `L1HeaderTiledLog` 保存区块头祖先证明，双轨 `MtcTiledLogStore` 保存证书日志，以及 `ColdCanonicalArchive` / 24h `PrunableAuthArchive` / `LandmarkAnchorStore` 分层保存区块与锚点。 |
 | **`commonware-runtime`** | 本机临时多线程与静态单测 | 生产运行 Tokio，CI 零改代码切换至 Commonware **确定性仿真运行时**，可在单机上确定性模拟 64 个 L1 节点 + 13 个 L2 节点的丢包、分区、时钟偏移、恶意发牌、恶意诬告、补偿篡改与崩溃重启，凭单一 `u64` seed 100% 复现任意故障。 |
 

@@ -6,6 +6,10 @@ Built on [Commonware](https://commonware.xyz) (`2026.12.0`, `simplex` BFT, `auth
 
 > **Platform & Mainnet Notice**: `rta-node` targets Unix hosts (**Linux** and **macOS**) because `commonware-runtime` uses Unix positioned I/O (`FileExt` / `preadv2` / `io_uring`). **Do not deploy active pre-testnet baseline on mainnet or to hold real funds before external audits**—independent third-party cryptographic audits, multi-ASN domain validation, and certified FIPS 140-3 Level 3 HSM / CCADB compliance remain explicit mainnet gates ([RFC-001](../../docs/multi-node-architecture-rfc.md), [RFC-002](../../docs/storage-architecture-rfc.md)).
 
+## Upgrading validators
+
+The first signed SAKE message now carries both the X25519 and ML-KEM-768 public keys. Validators using the previous two-stage handshake cannot connect to upgraded peers. Coordinate the rollout so a quorum runs the same handshake. Finalization pauses if neither group has a quorum. Keep each validator's existing data directory and vote journal.
+
 ## Isolated Binaries (Strict Privilege Separation)
 
 | Binary | Role & Key Custody Boundary |

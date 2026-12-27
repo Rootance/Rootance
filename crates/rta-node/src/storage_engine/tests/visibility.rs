@@ -285,3 +285,58 @@ fn window_a_hot_only_crash_keeps_certificate_and_digest_paired() {
         assert_eq!(got.simplex_finality_cert.as_slice(), expected);
     });
 }
+
+#[test]
+fn validator_archive_keeps_the_same_prune_boundary_after_restart() {
+    deterministic::Runner::seeded(0x90DB_0005).start(|context| async move {
+        let profile = StorageProfile::Simulation {
+            archive_mode: ArchiveMode::ValidatorPrunable {
+                retention_blocks: 2,
+            },
+            prune_interval_blocks: 2,
+        };
+        let mut chain = make_small_chain(88);
+        let mut store = StorageEngine::open(context.child("live"), "window", Sequential, profile)
+            .await
+            .unwrap();
+        store.seed_genesis_if_empty(&chain, [0; 32]).await.unwrap();
+        let proposer = AccountId::GATEWAY_PROPOSER;
+        for h in 1..=5 {
+            let digest = [h as u8; 32];
+            let prep = chain
+                .prepare_simplex_block(proposer, h, h * 2_000, h, digest, vec![], vec![])
+                .unwrap();
+            let (block, delta) = chain.finalize_prepared_simplex_block(prep, None).unwrap();
+            store
+                .commit_block(
+                    FinalizedBlockArchive {
+                        ledger_block: &block,
+                        simplex_digest: digest,
+                        simplex_block: b"block",
+                        certificate: b"cert",
+                        certified_digest: digest,
+                    },
+                    &delta,
+                )
+                .await
+                .unwrap();
+        }
+
+        // Maintenance at height 4 hides block 1 but keeps block 2 in the same section.
+        // Restart at height 5 must neither resurrect block 1 nor prune block 2 early.
+        assert!(store.get_block_record(1).await.unwrap().is_none());
+        assert!(store.get_block_record(2).await.unwrap().is_some());
+        drop(store);
+        let reopened = StorageEngine::open(context.child("reopen"), "window", Sequential, profile)
+            .await
+            .unwrap();
+        assert!(reopened.get_block_record(1).await.unwrap().is_none());
+        assert!(reopened.get_block_record(2).await.unwrap().is_some());
+        assert!(reopened
+            .get_block_record_by_simplex_digest(&[1; 32])
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(reopened.next_archive_gap(1), (None, Some(2)));
+    });
+}

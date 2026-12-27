@@ -1295,6 +1295,29 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             .ok_or_else(|| "STORAGE_ENGINE_POISONED: BlockArchive handle missing".into())
     }
 
+    /// Restore the last scheduled cutoff even when reopening between maintenance blocks.
+    /// Commonware deletes whole sections, but hides a partial section only until restart.
+    async fn prune_block_archive(&mut self, height: u64) -> Result<(), String> {
+        let ArchiveMode::ValidatorPrunable { retention_blocks } = self.profile.archive_mode()
+        else {
+            return Ok(());
+        };
+        let last_maintenance = height - height % self.profile.prune_interval_blocks();
+        if last_maintenance <= retention_blocks {
+            return Ok(());
+        }
+        let archive = self.take_archive()?;
+        let cutoff = last_maintenance - retention_blocks;
+        match archive.prune_if_supported(cutoff).await {
+            Ok(pruned) => self.archive = Some(pruned),
+            Err(e) => {
+                self.poisoned = true;
+                return Err(format!("BlockArchive prune failed: {e}"));
+            }
+        }
+        Ok(())
+    }
+
     fn take_head_meta(&mut self) -> Result<Metadata<E, U64, Vec<u8>>, String> {
         self.check_not_poisoned()?;
         self.head_meta

@@ -850,6 +850,13 @@ mod tests {
             &Sequential,
         ));
 
+        // A failed entry must not suppress or reorder the other results in the batch.
+        let batch = [&p2, &p1].map(|proposal| (SimplexSubject::Notarize { proposal }, &decoded));
+        assert_eq!(
+            verifier.verify_certificates(&mut rng, &batch, &Sequential),
+            [false, true]
+        );
+
         // ConflictingNotarize -> on-chain L1ConsensusEquivocation verification!
         let n_b = Notarize::sign(&schemes[0], p2.clone()).unwrap();
         let cn = Activity::ConflictingNotarize(ConflictingNotarize::new(n_a, n_b));

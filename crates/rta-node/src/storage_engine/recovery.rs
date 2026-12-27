@@ -929,6 +929,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             paged_index_journal: Some(paged_index_journal),
             paged_index_dirty: false,
         };
+        engine.prune_block_archive(committed_h).await?;
         if repair_mtc {
             engine
                 .head_meta
